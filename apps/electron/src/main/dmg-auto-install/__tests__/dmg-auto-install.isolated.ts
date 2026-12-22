@@ -2,19 +2,25 @@
  * POO-484 — dmg-auto-install 模块单测（isolated：不 import electron，外部
  * 进程全部走注入的 InstallRuntime fake；fs 用 tmpdir 真目录断言真实状态）。
  *
- * 覆盖（plan.md「测试」节）：
+ * 覆盖（plan.md「测试」节 + POO-484 独立审查修复）：
  * - classify 全矩阵（每个 reasonCode 至少一例）；
- * - bundle 路径反推 / App Translocation / /Volumes 解析 / 已在 Applications；
+ * - bundle 路径反推 / App Translocation（env 兜底路径必须真实存在）/ /Volumes
+ *   解析 / 已在 Applications；
+ * - 只读兜底收窄矩阵（translocated→弹、/Volumes 只读无标记→不弹、有标记→自安装、
+ *   EROFS 非 /Volumes→弹、可写→不弹）；
  * - POSIX 单引号 + AppleScript 字符串转义、osascript 命令拼装、提权脚本内容
  *   与脚本本体在 /bin/sh 下的真实执行（darwin）；
  * - argv 豁免集合（--type/--version/--help/--polo-cli/--polo-terminal-integration/deeplink）；
- * - 并发锁 acquire / 活持有者 / 陈旧锁清理 / 只删自己的锁；
- * - 停旧 PID 解析（喂 ps 输出样本，含排除自身）与 SIGTERM→SIGKILL 链；
+ * - 并发锁：acquire(JSON {pid,phase,at}) / 活持有者（installing/handed_off 两态）/
+ *   陈旧锁认领（重装 vs recent_handoff 冷却窗聚焦）/ 损坏锁 mtime 裁决 /
+ *   claimStaleInstallLock 原子认领（并发只有一方成功）/ markHandedOff / 只删自己的锁；
+ * - 停旧 PID 解析（精确前缀，`X.app copy.app` 不误杀；排除自身）、ps 失败
+ *   fail-closed、SIGTERM 40×200ms 宽限轮询→SIGKILL 链；
  * - locale zh/en 键集合一致 + 覆盖全部 reasonCode 的文案；
- * - 目标降级链三条路径（fake runtime）：/Applications 直装成功、权限转提权
- *   （fake osascript 校验语句形态并模拟装成）、提权取消落 ~/Applications。
- *   附：复制失败（copy/disk_full）、校验失败、替换失败、停旧打不死、启动
- *   降级链、弹卷把关。
+ * - 目标降级链三条路径（fake runtime）+ 失败路径暂存清理 + 外部命令超时
+ *   （ditto 15min/xattr 60s/ps 10s）+ backup leftoverBackupPath；
+ * - 启动降级链（CFBundleExecutable 解析、spawn 带清洗 env）、launch 后
+ *   waitForLaunchedProcess 确认窗口、弹卷把关、进度窗阶段文案缓存。
  *
  * 运行：cd apps/electron && bun test ./src/main/dmg-auto-install/__tests__/dmg-auto-install.isolated.ts
  */
@@ -28,6 +34,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -43,14 +50,20 @@ import {
   isPathReadOnly,
   markerPathForBundle,
   needsStartupHandoff,
+  readOnlyMoveDecision,
   resolveVolumeRoot,
   shouldPromptReadOnlyMove,
   MARKER_FILE_NAME,
   ORIGINAL_EXECUTABLE_ENV,
+  type ResolvedLaunchContext,
 } from '../context'
 import {
   acquireInstallLock,
+  claimStaleInstallLock,
+  CORRUPT_LOCK_STALE_AFTER_MS,
+  HANDOFF_FOCUS_COOLDOWN_MS,
   installLockPathFor,
+  readLockContents,
   readLockHolderPid,
 } from '../process-lock'
 import {
@@ -62,15 +75,24 @@ import {
 import {
   buildEjectShellCommand,
   cleanedLaunchEnvironment,
+  DITTO_TIMEOUT_MS,
   installBundle,
+  LAUNCH_VERIFY_POLL_MS,
+  LAUNCH_VERIFY_WINDOW_MS,
   launchInstalledBundle,
   parseRunningPids,
+  PS_TIMEOUT_MS,
+  resolveBundleExecutableName,
   resolveEjectTarget,
+  SIGTERM_POLL_ROUNDS,
   spawnDeferredEject,
   stopRunningInstances,
+  waitForLaunchedProcess,
+  XATTR_TIMEOUT_MS,
   type InstallRequest,
   type InstallRuntime,
 } from '../installer'
+import { createStageTextBuffer } from '../progress-stage-buffer'
 import {
   failureHint,
   installCopyFor,
@@ -110,6 +132,12 @@ interface ExecCall {
   options?: { timeout?: number; env?: NodeJS.ProcessEnv }
 }
 
+interface SpawnCall {
+  file: string
+  args: string[]
+  env?: NodeJS.ProcessEnv
+}
+
 type PrivilegedBehavior =
   | { kind: 'cancel' }
   | { kind: 'fail' }
@@ -119,37 +147,56 @@ type PrivilegedBehavior =
 interface FakeRuntime {
   runtime: InstallRuntime
   calls: ExecCall[]
-  spawns: ExecCall[]
+  spawns: SpawnCall[]
   signals: Array<{ pid: number; signal: string }>
   osascriptStatements: string[]
+  sleepCount: number
   setPsOutput(output: string): void
-  setDittoBehavior(behavior: 'copy' | 'noop' | 'explode'): void
+  setPsBehavior(behavior: 'ok' | 'explode'): void
+  setDittoBehavior(behavior: 'copy' | 'noop' | 'copy_junk' | 'copy_then_explode' | 'explode'): void
   setPrivilegedBehavior(behavior: PrivilegedBehavior): void
   setOpenBehavior(behavior: 'ok' | 'explode'): void
 }
 
 function makeFakeRuntime(): FakeRuntime {
   const calls: ExecCall[] = []
-  const spawns: ExecCall[] = []
+  const spawns: SpawnCall[] = []
   const signals: Array<{ pid: number; signal: string }> = []
   const osascriptStatements: string[] = []
   let psOutput = ''
-  let dittoBehavior: 'copy' | 'noop' | 'explode' = 'copy'
+  let psBehavior: 'ok' | 'explode' = 'ok'
+  let dittoBehavior: 'copy' | 'noop' | 'copy_junk' | 'copy_then_explode' | 'explode' = 'copy'
   let privileged: PrivilegedBehavior = null
   let openBehavior: 'ok' | 'explode' = 'ok'
   let tokenCounter = 0
+  let sleepCount = 0
 
   const runtime: InstallRuntime = {
     execFile: async (file, args, options) => {
       calls.push({ file, args, options })
       if (file === '/usr/bin/ditto') {
         if (dittoBehavior === 'explode') throw Object.assign(new Error('ditto exploded'), { code: 'EIO' })
+        if (dittoBehavior === 'copy_then_explode') {
+          // 先拷出残缺内容再炸：制造「暂存目录已存在但安装失败」的清理场景。
+          mkdirSync(args[2], { recursive: true })
+          writeFileSync(join(args[2], 'partial.bin'), 'partial')
+          throw Object.assign(new Error('ditto exploded mid-copy'), { code: 'EIO' })
+        }
         if (dittoBehavior === 'noop') return { stdout: '', stderr: '' }
+        if (dittoBehavior === 'copy_junk') {
+          // 拷出非 bundle 内容：暂存存在但校验不过。
+          mkdirSync(args[2], { recursive: true })
+          writeFileSync(join(args[2], 'junk.bin'), 'junk')
+          return { stdout: '', stderr: '' }
+        }
         cpSync(args[1], args[2], { recursive: true })
         return { stdout: '', stderr: '' }
       }
       if (file === '/usr/bin/xattr') return { stdout: '', stderr: '' }
-      if (file === '/bin/ps') return { stdout: psOutput, stderr: '' }
+      if (file === '/bin/ps') {
+        if (psBehavior === 'explode') throw Object.assign(new Error('ps exploded'), { code: 1 })
+        return { stdout: psOutput, stderr: '' }
+      }
       if (file === '/usr/bin/osascript') {
         osascriptStatements.push(args[1] ?? '')
         if (!privileged) return { stdout: '', stderr: '' }
@@ -179,14 +226,14 @@ function makeFakeRuntime(): FakeRuntime {
       }
       throw new Error(`unexpected execFile: ${file} ${args.join(' ')}`)
     },
-    spawnDetached: (file, args) => {
-      spawns.push({ file, args })
+    spawnDetached: (file, args, env) => {
+      spawns.push({ file, args, env })
     },
     signalPid: (pid, signal) => {
       signals.push({ pid, signal })
     },
     isPidAlive: () => false,
-    sleep: async () => { /* 测试不等真实时间 */ },
+    sleep: async () => { sleepCount += 1 /* 测试不等真实时间 */ },
     randomToken: () => `t${String(tokenCounter++).padStart(7, '0')}`,
     log: () => { /* 静默 */ },
   }
@@ -197,7 +244,11 @@ function makeFakeRuntime(): FakeRuntime {
     spawns,
     signals,
     osascriptStatements,
+    get sleepCount() {
+      return sleepCount
+    },
     setPsOutput: output => { psOutput = output },
+    setPsBehavior: behavior => { psBehavior = behavior },
     setDittoBehavior: behavior => { dittoBehavior = behavior },
     setPrivilegedBehavior: behavior => { privileged = behavior },
     setOpenBehavior: behavior => { openBehavior = behavior },
@@ -408,16 +459,23 @@ describe('context：bundle 路径反推与解析', () => {
     expect(isInsideApplications('/Users/u/Desktop/Polo AI.app/Contents/MacOS/x', { userAppsDir: '/Users/u/Applications' })).toBe(false)
   })
 
-  it('Translocation：有 POLO_MAC_ORIGINAL_EXECUTABLE_PATH 用原始路径，无则退回当前', () => {
+  it('Translocation：有 POLO_MAC_ORIGINAL_EXECUTABLE_PATH 且路径真实存在才用原始路径，否则退回当前（审查 P2-12）', () => {
     const translocatedExec = '/private/var/folders/x/C/AppTranslocation/d/com.apple.installer/Polo AI.app/Contents/MacOS/Polo AI'
-    const originalExec = '/Volumes/DMG/Polo AI.app/Contents/MacOS/Polo AI'
-
+    // 原始 bundle 真实存在（tmpdir 造的 DMG 结构）→ 用原始路径。
+    const real = makeSourceBundle(join(root, 'DMG'))
     const withEnv = inspectTestContext({
       execPath: translocatedExec,
-      env: { [ORIGINAL_EXECUTABLE_ENV]: originalExec },
+      env: { [ORIGINAL_EXECUTABLE_ENV]: join(real, 'Contents/MacOS/Polo AI') },
     })
-    expect(withEnv.bundlePath).toBe('/Volumes/DMG/Polo AI.app')
-    expect(withEnv.volumeRoot).toBe('/Volumes/DMG')
+    expect(withEnv.bundlePath).toBe(real)
+    expect(withEnv.volumeRoot).toBeNull() // tmpdir 不在 /Volumes
+
+    // env 指向的位置已不存在（卷已弹出等）→ 不信 env，退回影子路径。
+    const staleEnv = inspectTestContext({
+      execPath: translocatedExec,
+      env: { [ORIGINAL_EXECUTABLE_ENV]: '/Volumes/Gone/Polo AI.app/Contents/MacOS/Polo AI' },
+    })
+    expect(staleEnv.bundlePath).toBe('/private/var/folders/x/C/AppTranslocation/d/com.apple.installer/Polo AI.app')
 
     const withoutEnv = inspectTestContext({
       execPath: translocatedExec,
@@ -497,6 +555,80 @@ describe('context：触发判定（needsStartupHandoff 三条件）', () => {
       userAppsDir: join(root, 'UserApps'),
     })).toBe(false)
   })
+
+  // Translocation env 兜底（原始路径必须真实存在，审查 P2-12）已在
+  // 「bundle 路径反推与解析」的 Translocation 用例中覆盖。
+})
+
+describe('context：只读兜底收窄矩阵（审查 P1-4，readOnlyMoveDecision 纯函数）', () => {
+  /** 构造 ResolvedLaunchContext，只填判定相关的字段。 */
+  function makeContext(overrides: Partial<ResolvedLaunchContext>): ResolvedLaunchContext {
+    return {
+      bundlePath: '/somewhere/Polo AI.app',
+      bundleDir: '/somewhere',
+      translocated: false,
+      volumeRoot: null,
+      inApplications: false,
+      markerPresent: false,
+      readOnlyVolume: false,
+      ...overrides,
+    }
+  }
+
+  it('translocated（无标记、不在 Applications）→ 弹', () => {
+    expect(readOnlyMoveDecision(makeContext({ translocated: true }))).toBe(true)
+    // Translocation 且路径还能解析出 /Volumes（env 兜底找回原卷路径）→ 仍弹。
+    expect(readOnlyMoveDecision(makeContext({ translocated: true, volumeRoot: '/Volumes/DMG' }))).toBe(true)
+  })
+
+  it('/Volumes 只读无标记 → 不弹（回退 DMG = 老拖拽版行为，PKG-D-03/A06）', () => {
+    expect(readOnlyMoveDecision(makeContext({
+      bundlePath: '/Volumes/DMG/Polo AI.app',
+      volumeRoot: '/Volumes/DMG',
+      readOnlyVolume: true,
+    }))).toBe(false)
+  })
+
+  it('/Volumes 只读有标记 → 走自安装不弹（markerPresent 让 needsStartupHandoff 通过、兜底不触发）', () => {
+    // 纯判定层：有标记时兜底一票否决。
+    expect(readOnlyMoveDecision(makeContext({
+      bundlePath: '/Volumes/DMG/Polo AI.app',
+      volumeRoot: '/Volumes/DMG',
+      readOnlyVolume: true,
+      markerPresent: true,
+    }))).toBe(false)
+    // 集成层：tmpdir 真标记（/Volumes 造不出来，EROFS 分支已由纯函数覆盖；
+    // markerPresent 分支在只读之前，语义等价）→ 自安装触发且不弹兜底框。
+    const src = makeSourceBundle(join(root, 'DMG'))
+    writeFileSync(markerPathForBundle(src), 'x')
+    const execPath = join(src, 'Contents/MacOS/Polo AI')
+    expect(handoffCheck({ execPath, env: {} })).toBe(true)
+    expect(shouldPromptReadOnlyMove({
+      platform: 'darwin',
+      isPackaged: true,
+      homeDir: root,
+      systemAppsDir: join(root, 'Apps'),
+      userAppsDir: join(root, 'UserApps'),
+      argv: ['Polo AI'],
+      execPath,
+      env: {},
+    })).toBe(false)
+  })
+
+  it('EROFS 非 /Volumes（volumeRoot 解析不出）→ 弹', () => {
+    expect(readOnlyMoveDecision(makeContext({
+      bundlePath: '/usr/local/Polo AI.app',
+      bundleDir: '/usr/local',
+      readOnlyVolume: true,
+    }))).toBe(true)
+  })
+
+  it('可写 → 不弹；已在 Applications / 带标记 → 不弹', () => {
+    expect(readOnlyMoveDecision(makeContext({}))).toBe(false)
+    expect(readOnlyMoveDecision(makeContext({ readOnlyVolume: true, translocated: true, inApplications: true }))).toBe(false)
+    expect(readOnlyMoveDecision(makeContext({ readOnlyVolume: true, translocated: true, markerPresent: true }))).toBe(false)
+    expect(readOnlyMoveDecision(makeContext({ bundlePath: null }))).toBe(false)
+  })
 })
 
 // ── argv 豁免集合 ────────────────────────────────────────────────────────────
@@ -534,23 +666,53 @@ describe('process-lock：acquire / 活持有者 / 陈旧清理（DMG-A09 的单�
     expect(installLockPathFor('Polo AI', root)).toBe(join(root, 'polo-dmg-install-Polo_AI.lock'))
   })
 
-  it('acquire → 写入 pid；release → 删除', () => {
+  it('acquire → 写入 JSON {pid, phase:installing, at}；release → 删除', () => {
+    const before = Date.now()
     const result = acquireInstallLock({ lockDir: root, currentPid: 100, isPidAlive: () => true })
     expect(result.status).toBe('acquired')
     if (result.status !== 'acquired') return
-    expect(readFileSync(result.path, 'utf8')).toBe('100')
+    const record = JSON.parse(readFileSync(result.path, 'utf8'))
+    expect(record).toMatchObject({ pid: 100, phase: 'installing', installedPath: null })
+    expect(record.at).toBeGreaterThanOrEqual(before)
+    expect(readLockContents(result.path)).toMatchObject({ pid: 100, phase: 'installing' })
     expect(readLockHolderPid(result.path)).toBe(100)
     result.release()
     expect(existsSync(result.path)).toBe(false)
   })
 
-  it('活持有者 → held 并带回 holderPid（快速双击第二实例的去重依据）', () => {
+  it('活持有者 → held 并带回 holderPid 与 phase=installing（快速双击第二实例的去重依据）', () => {
     acquireInstallLock({ lockDir: root, currentPid: 200, isPidAlive: () => true })
     const second = acquireInstallLock({ lockDir: root, currentPid: 300, isPidAlive: () => true })
-    expect(second).toMatchObject({ status: 'held', holderPid: 200, staleCleaned: false })
+    expect(second).toMatchObject({
+      status: 'held',
+      holderPid: 200,
+      staleCleaned: false,
+      phase: 'installing',
+      installedPath: null,
+    })
   })
 
-  it('陈旧锁（持有 pid 已死）→ 删锁重抢成功', () => {
+  it('活持有者 phase=handed_off → held 带回 phase 与 installedPath（编排层据此聚焦而非安静退出）', () => {
+    const lockPath = installLockPathFor('Polo AI', root)
+    writeFileSync(lockPath, JSON.stringify({
+      pid: 200,
+      phase: 'handed_off',
+      installedPath: '/Applications/Polo AI.app',
+      at: Date.now(),
+    }))
+    const second = acquireInstallLock({ lockDir: root, currentPid: 300, isPidAlive: () => true })
+    expect(second).toMatchObject({
+      status: 'held',
+      holderPid: 200,
+      phase: 'handed_off',
+      installedPath: '/Applications/Polo AI.app',
+      staleCleaned: false,
+    })
+    // 锁原样保留。
+    expect(readLockContents(lockPath)).toMatchObject({ pid: 200, phase: 'handed_off' })
+  })
+
+  it('陈旧锁（持有 pid 已死，旧版纯 pid 文本兼容）→ 认领重抢成功', () => {
     const lockPath = installLockPathFor('Polo AI', root)
     writeFileSync(lockPath, '42421')
     const result = acquireInstallLock({
@@ -560,6 +722,163 @@ describe('process-lock：acquire / 活持有者 / 陈旧清理（DMG-A09 的单�
     })
     expect(result.status).toBe('acquired')
     expect(readLockHolderPid(lockPath)).toBe(400)
+  })
+
+  it('陈旧锁（JSON，phase=installing，持有 pid 已死）→ 认领重抢（重装而非聚焦）', () => {
+    const lockPath = installLockPathFor('Polo AI', root)
+    writeFileSync(lockPath, JSON.stringify({ pid: 42421, phase: 'installing', installedPath: null, at: Date.now() }))
+    const result = acquireInstallLock({
+      lockDir: root,
+      currentPid: 400,
+      isPidAlive: () => false,
+      now: () => Date.now(),
+    })
+    expect(result.status).toBe('acquired')
+    expect(readLockContents(lockPath)).toMatchObject({ pid: 400, phase: 'installing' })
+    // 认领快照无残留。
+    expect(readdirSync(root).filter(name => name.includes('.claim-'))).toEqual([])
+  })
+
+  it('陈旧锁 phase=handed_off 且 installedPath 仍在且未过冷却窗 → recent_handoff（不清锁、不重装）', () => {
+    const fixedNow = 1_000_000_000_000
+    const installed = join(root, 'Apps', 'Polo AI.app')
+    mkdirSync(installed, { recursive: true })
+    const lockPath = installLockPathFor('Polo AI', root)
+    writeFileSync(lockPath, JSON.stringify({
+      pid: 42421,
+      phase: 'handed_off',
+      installedPath: installed,
+      at: fixedNow - 5_000, // 冷却窗（30s）内
+    }))
+    const result = acquireInstallLock({
+      lockDir: root,
+      currentPid: 400,
+      isPidAlive: () => false,
+      now: () => fixedNow,
+    })
+    expect(result).toMatchObject({ status: 'recent_handoff', holderPid: 42421, installedPath: installed })
+    // 锁未被清、未被改写：后来者仍能读到同一裁决。
+    expect(readLockContents(lockPath)).toMatchObject({ pid: 42421, phase: 'handed_off', at: fixedNow - 5_000 })
+  })
+
+  it('陈旧锁 phase=handed_off 但超过冷却窗 → 认领重装', () => {
+    const fixedNow = 1_000_000_000_000
+    const installed = join(root, 'Apps', 'Polo AI.app')
+    mkdirSync(installed, { recursive: true })
+    const lockPath = installLockPathFor('Polo AI', root)
+    writeFileSync(lockPath, JSON.stringify({
+      pid: 42421,
+      phase: 'handed_off',
+      installedPath: installed,
+      at: fixedNow - HANDOFF_FOCUS_COOLDOWN_MS - 1,
+    }))
+    const result = acquireInstallLock({
+      lockDir: root,
+      currentPid: 400,
+      isPidAlive: () => false,
+      now: () => fixedNow,
+    })
+    expect(result.status).toBe('acquired')
+    expect(readLockContents(lockPath)).toMatchObject({ pid: 400, phase: 'installing' })
+  })
+
+  it('陈旧锁 phase=handed_off 冷却窗内但已装路径消失 → 认领重装', () => {
+    const fixedNow = 1_000_000_000_000
+    const lockPath = installLockPathFor('Polo AI', root)
+    writeFileSync(lockPath, JSON.stringify({
+      pid: 42421,
+      phase: 'handed_off',
+      installedPath: join(root, 'Apps', 'gone', 'Polo AI.app'), // 不存在
+      at: fixedNow - 1_000,
+    }))
+    const result = acquireInstallLock({
+      lockDir: root,
+      currentPid: 400,
+      isPidAlive: () => false,
+      now: () => fixedNow,
+    })
+    expect(result.status).toBe('acquired')
+    expect(readLockContents(lockPath)).toMatchObject({ pid: 400 })
+  })
+
+  it('损坏锁（pid 不可解析）mtime 年轻 → held 只退出（绝不永久静默）', () => {
+    const lockPath = installLockPathFor('Polo AI', root)
+    writeFileSync(lockPath, 'not-a-pid{{')
+    const result = acquireInstallLock({
+      lockDir: root,
+      currentPid: 400,
+      isPidAlive: () => false,
+      now: () => Date.now(),
+    })
+    expect(result).toMatchObject({ status: 'held', holderPid: null, phase: null, staleCleaned: false })
+    expect(existsSync(lockPath)).toBe(true)
+  })
+
+  it(`损坏锁 mtime 超过 ${CORRUPT_LOCK_STALE_AFTER_MS}ms → 认领重抢`, () => {
+    const lockPath = installLockPathFor('Polo AI', root)
+    writeFileSync(lockPath, '')
+    const old = new Date(Date.now() - CORRUPT_LOCK_STALE_AFTER_MS - 1_000)
+    utimesSync(lockPath, old, old)
+    const result = acquireInstallLock({
+      lockDir: root,
+      currentPid: 400,
+      isPidAlive: () => false,
+      now: () => Date.now(),
+    })
+    expect(result.status).toBe('acquired')
+    expect(readLockContents(lockPath)).toMatchObject({ pid: 400, phase: 'installing' })
+  })
+
+  it('claimStaleInstallLock：陈旧锁认领成功后原文件消失；重复认领失败', () => {
+    const lockPath = installLockPathFor('Polo AI', root)
+    writeFileSync(lockPath, JSON.stringify({ pid: 42421, phase: 'installing', installedPath: null, at: 1 }))
+    const judged = readFileSync(lockPath, 'utf8')
+    expect(claimStaleInstallLock(lockPath, judged)).toBe(true)
+    expect(existsSync(lockPath)).toBe(false)
+    expect(readdirSync(root).filter(name => name.includes('.claim-'))).toEqual([])
+    // 第二次认领：文件已不在 → 失败（并发另一方抢到的语义）。
+    expect(claimStaleInstallLock(lockPath, judged)).toBe(false)
+  })
+
+  it('claimStaleInstallLock：判定后内容已被继任者重写 → 认领失败且新锁原样保留（并发只有一方成功）', () => {
+    const lockPath = installLockPathFor('Polo AI', root)
+    // 实例 B 判定陈旧时读到的原文。
+    const judgedRaw = JSON.stringify({ pid: 42421, phase: 'installing', installedPath: null, at: 1 })
+    // 实例 A 先一步认领并写了自己的新锁。
+    const freshRaw = JSON.stringify({ pid: 999, phase: 'installing', installedPath: null, at: 2 })
+    writeFileSync(lockPath, freshRaw)
+    // B 拿着旧的 judgedRaw 来认领：link 到的是 A 的新锁，内容不一致 → 放弃。
+    expect(claimStaleInstallLock(lockPath, judgedRaw)).toBe(false)
+    expect(readFileSync(lockPath, 'utf8')).toBe(freshRaw)
+    expect(readLockContents(lockPath)).toMatchObject({ pid: 999 })
+    // 快照无残留。
+    expect(readdirSync(root).filter(name => name.includes('.claim-'))).toEqual([])
+  })
+
+  it('markHandedOff → 锁转 handed_off 并记录 installedPath；冷却窗内后来者聚焦不重装', () => {
+    const fixedNow = 1_000_000_000_000
+    const installed = join(root, 'Apps', 'Polo AI.app')
+    const first = acquireInstallLock({
+      lockDir: root,
+      currentPid: 100,
+      isPidAlive: () => true,
+      now: () => fixedNow,
+    })
+    if (first.status !== 'acquired') throw new Error('expected acquired')
+    first.markHandedOff(installed)
+    expect(readLockContents(first.path)).toMatchObject({
+      pid: 100,
+      phase: 'handed_off',
+      installedPath: installed,
+    })
+    // 路径尚不存在 → 不进 recent_handoff，直接认领重装（目标消失裁决）。
+    const second = acquireInstallLock({
+      lockDir: root,
+      currentPid: 200,
+      isPidAlive: () => false,
+      now: () => fixedNow + 1_000,
+    })
+    expect(second.status).toBe('acquired')
   })
 
   it('release 只删自己的锁（内容已是别人 pid 时不删）', () => {
@@ -577,7 +896,7 @@ describe('process-lock：acquire / 活持有者 / 陈旧清理（DMG-A09 的单�
 describe('stopRunningInstances：ps 解析与信号链（DMG-A04 的单测层）', () => {
   const TARGET = '/Applications/Polo AI.app'
 
-  it('parseRunningPids：前缀匹配目标 bundle、排除自身、放过别家与卷路径', () => {
+  it('parseRunningPids：精确前缀匹配目标 bundle、排除自身、放过别家与卷路径与同前缀兄弟目录', () => {
     const psOutput = [
       `  123 ${TARGET}/Contents/MacOS/Polo AI`,
       `  124 ${TARGET}/Contents/MacOS/Polo AI --type=gpu-process`,
@@ -586,9 +905,47 @@ describe('stopRunningInstances：ps 解析与信号链（DMG-A04 的单测层）
       '  210 /Applications/PoloNot.app/Contents/MacOS/PoloNot',
       '  220 /bin/zsh -l',
       `${process.pid} ${TARGET}/Contents/MacOS/Polo AI`,
+      // 前缀碰撞（审查 P2-5）：共享文本前缀的兄弟 bundle 绝不能误杀。
+      `  240 ${TARGET} copy.app/Contents/MacOS/Polo AI`,
+      `  250 ${TARGET}.backup/Contents/MacOS/Polo AI`,
       '',
     ].join('\n')
     expect(parseRunningPids(psOutput, TARGET, process.pid)).toEqual([123, 124, 130])
+    // 命令行恰好等于目标路径本身也算（防御形态）。
+    expect(parseRunningPids(`  300 ${TARGET}\n`, TARGET, process.pid)).toEqual([300])
+  })
+
+  it('ps 执行失败 → fail-closed 抛 stop_running_failed 中止替换（审查 P2-6）', async () => {
+    const fake = makeFakeRuntime()
+    const target = join(root, 'Apps', 'Polo AI.app')
+    mkdirSync(join(target, 'Contents', 'MacOS'), { recursive: true })
+    fake.setPsBehavior('explode')
+    try {
+      await stopRunningInstances(fake.runtime, target, process.pid)
+      throw new Error('should have thrown')
+    } catch (error) {
+      expect(error).toBeInstanceOf(DmgInstallError)
+      expect((error as DmgInstallError).phase).toBe('replacing')
+      expect((error as DmgInstallError).reasonCode).toBe('stop_running_failed')
+    }
+  })
+
+  it(`SIGTERM 宽限轮询 = ${SIGTERM_POLL_ROUNDS} 轮（40×200ms = 8s，审查 P1-3）：第 40 轮才退出则不升级 SIGKILL`, async () => {
+    const fake = makeFakeRuntime()
+    fake.setPsOutput(`  123 ${TARGET}/Contents/MacOS/Polo AI\n`)
+    let polls = 0
+    // 前 39 轮探活为真，第 40 轮（polls=40）为假：恰好卡在宽限窗边缘。
+    fake.runtime.isPidAlive = () => polls < SIGTERM_POLL_ROUNDS
+    const originalSleep = fake.runtime.sleep
+    fake.runtime.sleep = async ms => {
+      polls += 1
+      await originalSleep(ms)
+    }
+    await stopRunningInstances(fake.runtime, TARGET, process.pid)
+    expect(fake.signals.map(s => s.signal)).toEqual(['SIGTERM'])
+    // 40 轮各睡一次（200ms），一轮不少 —— 宽限窗确实被拉长到 8s。
+    expect(fake.sleepCount).toBe(SIGTERM_POLL_ROUNDS)
+    expect(SIGTERM_POLL_ROUNDS).toBe(40)
   })
 
   it('SIGTERM 后退出 → 不升级 SIGKILL', async () => {
@@ -876,6 +1233,134 @@ describe('installBundle：目标降级链三条路径', () => {
   })
 })
 
+describe('installBundle：失败路径清理暂存 / 超时常量 / backup leftover（审查 P1-1、P2-15、P2-9）', () => {
+  /** 目标目录里不允许有 .polo-install- / .polo-backup- 前缀的残留。 */
+  function expectNoResidue(dir: string): void {
+    expect(readdirSync(dir).filter(name => name.startsWith('.Polo AI.app.polo-'))).toEqual([])
+  }
+
+  it('ditto 拷一半失败 → copy_failed 且暂存目录被递归清理', async () => {
+    const fake = makeFakeRuntime()
+    makeSourceBundle(join(root, 'DMG'))
+    mkdirSync(join(root, 'Apps'), { recursive: true })
+    fake.setDittoBehavior('copy_then_explode')
+    try {
+      await installBundle(fake.runtime, makeRequest(), () => {})
+      throw new Error('should have thrown')
+    } catch (error) {
+      expect((error as DmgInstallError).reasonCode).toBe('copy_failed')
+      expect((error as DmgInstallError).phase).toBe('copying')
+    }
+    expectNoResidue(join(root, 'Apps'))
+  })
+
+  it('暂存校验失败（拷出非 bundle 内容）→ verify_failed 且暂存被清理', async () => {
+    const fake = makeFakeRuntime()
+    makeSourceBundle(join(root, 'DMG'))
+    mkdirSync(join(root, 'Apps'), { recursive: true })
+    fake.setDittoBehavior('copy_junk')
+    try {
+      await installBundle(fake.runtime, makeRequest(), () => {})
+      throw new Error('should have thrown')
+    } catch (error) {
+      expect((error as DmgInstallError).reasonCode).toBe('verify_failed')
+    }
+    expectNoResidue(join(root, 'Apps'))
+  })
+
+  it('停旧打不死 → stop_running_failed 且暂存被清理、旧目标原地不动', async () => {
+    const fake = makeFakeRuntime()
+    const src = makeSourceBundle(join(root, 'DMG'))
+    mkdirSync(join(root, 'Apps'), { recursive: true })
+    // 旧目标在跑（SIGTERM/SIGKILL 都打不死）。
+    cpSync(src, join(root, 'Apps', 'Polo AI.app'), { recursive: true })
+    const target = join(root, 'Apps', 'Polo AI.app')
+    fake.setPsOutput(`  4242 ${target}/Contents/MacOS/Polo AI\n`)
+    fake.runtime.isPidAlive = () => true
+    try {
+      await installBundle(fake.runtime, makeRequest(), () => {})
+      throw new Error('should have thrown')
+    } catch (error) {
+      expect((error as DmgInstallError).reasonCode).toBe('stop_running_failed')
+      expect((error as DmgInstallError).phase).toBe('replacing')
+    }
+    expectNoResidue(join(root, 'Apps'))
+    expect(existsSync(join(target, 'Contents', 'MacOS', 'Polo AI'))).toBe(true)
+  })
+
+  it('backup rename 失败（ENOTEMPTY）→ replace_failed 且暂存被清理', async () => {
+    const fake = makeFakeRuntime()
+    const src = makeSourceBundle(join(root, 'DMG'))
+    mkdirSync(join(root, 'Apps'), { recursive: true })
+    cpSync(src, join(root, 'Apps', 'Polo AI.app'), { recursive: true })
+    const originalExec = fake.runtime.execFile
+    fake.runtime.execFile = async (file, args, options) => {
+      const result = await originalExec(file, args, options)
+      if (file === '/usr/bin/ditto') {
+        // 提前占住 backup 路径（非空目录），让 backup rename 报 ENOTEMPTY。
+        const backupDir = join(root, 'Apps', '.Polo AI.app.polo-backup-t0000000')
+        mkdirSync(join(backupDir, 'junk'), { recursive: true })
+        writeFileSync(join(backupDir, 'junk', 'f'), 'x')
+      }
+      return result
+    }
+    try {
+      await installBundle(fake.runtime, makeRequest(), () => {})
+      throw new Error('should have thrown')
+    } catch (error) {
+      expect((error as DmgInstallError).reasonCode).toBe('replace_failed')
+    }
+    // 暂存清掉了；被占位的 backup 是测试自己造的场景（非安装器产物），旧目标原样。
+    expect(readdirSync(join(root, 'Apps')).filter(name => name.startsWith('.Polo AI.app.polo-install-'))).toEqual([])
+    expect(existsSync(join(root, 'Apps', 'Polo AI.app'))).toBe(true)
+  })
+
+  it('ditto/xattr/ps 走 runtime timeout：15min / 60s / 10s（审查 P2-15）', async () => {
+    const fake = makeFakeRuntime()
+    makeSourceBundle(join(root, 'DMG'))
+    mkdirSync(join(root, 'Apps'), { recursive: true })
+    await installBundle(fake.runtime, makeRequest(), () => {})
+    expect(DITTO_TIMEOUT_MS).toBe(15 * 60 * 1000)
+    expect(XATTR_TIMEOUT_MS).toBe(60 * 1000)
+    expect(PS_TIMEOUT_MS).toBe(10 * 1000)
+    expect(fake.calls.find(call => call.file === '/usr/bin/ditto')?.options?.timeout).toBe(DITTO_TIMEOUT_MS)
+    expect(fake.calls.find(call => call.file === '/usr/bin/xattr')?.options?.timeout).toBe(XATTR_TIMEOUT_MS)
+  })
+
+  it('旧 bundle backup 删除失败（目录不可写）→ 安装成功 + mainLog 告警 + leftoverBackupPath（审查接受项 P2-9）', async () => {
+    const fake = makeFakeRuntime()
+    const logs: Array<{ level: string; message: string; meta?: unknown }> = []
+    fake.runtime.log = (level, message, meta) => logs.push({ level, message, meta })
+    const src = makeSourceBundle(join(root, 'DMG'))
+    mkdirSync(join(root, 'Apps'), { recursive: true })
+    const oldTarget = join(root, 'Apps', 'Polo AI.app')
+    cpSync(src, oldTarget, { recursive: true })
+    // 旧 bundle 里埋一个不可写子目录，让 rmSync -r 删 backup 时 EACCES。
+    const lockedDir = join(oldTarget, 'Contents', 'MacOS', 'locked')
+    mkdirSync(lockedDir)
+    writeFileSync(join(lockedDir, 'f'), 'x')
+    chmodSync(lockedDir, 0o500)
+    const token = `t${'0'.repeat(7)}` // fake runtime 的首个 token
+    const backupPath = join(root, 'Apps', `.Polo AI.app.polo-backup-${token}`)
+    try {
+      const outcome = await installBundle(fake.runtime, makeRequest(), () => {})
+      expect(outcome.installedPath).toBe(oldTarget)
+      expect(outcome.scope).toBe('system')
+      expect(outcome.leftoverBackupPath).toBe(backupPath)
+      expect(existsSync(outcome.leftoverBackupPath ?? '')).toBe(true)
+      expect(logs.some(entry => entry.level === 'warn' && entry.message.includes('backup cleanup failed'))).toBe(true)
+    } finally {
+      // locked 目录随旧目标被 rename 成 backup；两处都尝试恢复，给 afterEach 留条能删的路。
+      for (const candidate of [lockedDir, join(backupPath, 'Contents', 'MacOS', 'locked')]) {
+        try {
+          chmodSync(candidate, 0o700)
+        } catch { /* 已随 swap 换名/清走 */ }
+      }
+    }
+    // leftover 是本用例的预期结果（删除失败不掩盖成功），不算暂存残留。
+  })
+})
+
 // ── 启动降级链与 env 清洗 ────────────────────────────────────────────────────
 
 describe('launchInstalledBundle：lsregister → open -n → open → spawn 降级链', () => {
@@ -925,12 +1410,48 @@ describe('launchInstalledBundle：lsregister → open -n → open → spawn 降�
     expect(fake.spawns).toEqual([])
   })
 
-  it('open 全败 → spawnDetached 指向 Contents/MacOS 可执行', async () => {
+  it('open 全败 → spawnDetached 指向 Contents/MacOS 可执行，并带清洗后的 env（审查 P2-7）', async () => {
     const fake = makeFakeRuntime()
     const appPath = makeInstalledBundle()
     fake.setOpenBehavior('explode')
+    await launchInstalledBundle(fake.runtime, appPath, {
+      PATH: '/usr/bin:/bin',
+      POLO_AI_INSTANCE: '9',
+      [ORIGINAL_EXECUTABLE_ENV]: '/Volumes/DMG/Polo AI.app/Contents/MacOS/Polo AI',
+    })
+    expect(fake.spawns).toEqual([{
+      file: join(appPath, 'Contents', 'MacOS', 'Polo AI'),
+      args: [],
+      env: { PATH: '/usr/bin:/bin' },
+    }])
+  })
+
+  it('直启兜底可执行名读 Info.plist 的 CFBundleExecutable（审查 P2-8）；读不到退第一个条目', async () => {
+    const fake = makeFakeRuntime()
+    const appPath = join(root, 'Apps', 'Polo AI.app')
+    mkdirSync(join(appPath, 'Contents', 'MacOS'), { recursive: true })
+    writeFileSync(join(appPath, 'Contents', 'Info.plist'), '<?xml version="1.0"?>\n<plist version="1.0"><dict><key>CFBundleExecutable</key><string>PoloCore</string></dict></plist>')
+    // 目录里放两个条目：CFBundleExecutable 指向后者（不是第一个），证明真的读了 plist。
+    writeFileSync(join(appPath, 'Contents', 'MacOS', 'bootstrap'), '#!/bin/sh\n')
+    writeFileSync(join(appPath, 'Contents', 'MacOS', 'PoloCore'), '#!/bin/sh\n')
+    fake.setOpenBehavior('explode')
     await launchInstalledBundle(fake.runtime, appPath, {})
-    expect(fake.spawns).toEqual([{ file: join(appPath, 'Contents', 'MacOS', 'Polo AI'), args: [] }])
+    expect(fake.spawns).toEqual([{
+      file: join(appPath, 'Contents', 'MacOS', 'PoloCore'),
+      args: [],
+      env: {},
+    }])
+
+    // 声明的可执行名带路径分隔符时只取 basename，不引出 MacOS 目录。
+    expect(resolveBundleExecutableName(appPath)).toBe('PoloCore')
+    const weird = join(root, 'Weird.app')
+    mkdirSync(join(weird, 'Contents', 'MacOS'), { recursive: true })
+    writeFileSync(join(weird, 'Contents', 'Info.plist'), '<plist><dict><key>CFBundleExecutable</key><string>../Escape/Bin</string></dict></plist>')
+    expect(resolveBundleExecutableName(weird)).toBe('Bin')
+    // 无声明 → 退 MacOS 目录第一个条目（与 readdir 对齐，不假设目录序）；目录缺失 → null。
+    writeFileSync(join(appPath, 'Contents', 'Info.plist'), '<plist><dict/></plist>')
+    expect(resolveBundleExecutableName(appPath)).toBe(readdirSync(join(appPath, 'Contents', 'MacOS'))[0])
+    expect(resolveBundleExecutableName(join(root, 'Missing.app'))).toBeNull()
   })
 
   it('cleanedLaunchEnvironment：拷贝底表、只剥清单键', () => {
@@ -938,6 +1459,30 @@ describe('launchInstalledBundle：lsregister → open -n → open → spawn 降�
       PATH: '/bin', HOME: '/u', POLO_AI_INSTANCE_NUMBER: '2', POLO_AI_APP_NAME: 'dev',
     })
     expect(cleaned).toEqual({ PATH: '/bin', HOME: '/u' })
+  })
+
+  it(`waitForLaunchedProcess：目标 bundle 进程出现即 true（排除自身，窗口 ${LAUNCH_VERIFY_WINDOW_MS}ms，审查 P2-13）`, async () => {
+    const fake = makeFakeRuntime()
+    const installed = join(root, 'Apps', 'Polo AI.app')
+    // 第一轮 ps 就看到新副本 → true，只查一次。
+    fake.setPsOutput(`  777 ${installed}/Contents/MacOS/Polo AI\n`)
+    expect(await waitForLaunchedProcess(fake.runtime, installed, process.pid)).toBe(true)
+    expect(fake.calls.filter(call => call.file === '/bin/ps')).toHaveLength(1)
+    // ps 查询带 10s 超时（审查 P2-15）。
+    expect(fake.calls.find(call => call.file === '/bin/ps')?.options?.timeout).toBe(PS_TIMEOUT_MS)
+
+    // 只有自身和无关进程 → 轮询满整个窗口后 false。
+    const quiet = makeFakeRuntime()
+    quiet.setPsOutput(`${process.pid} ${installed}/Contents/MacOS/Polo AI\n  500 /bin/zsh\n`)
+    expect(await waitForLaunchedProcess(quiet.runtime, installed, process.pid)).toBe(false)
+    expect(quiet.sleepCount).toBe(LAUNCH_VERIFY_WINDOW_MS / LAUNCH_VERIFY_POLL_MS + 1)
+    expect(LAUNCH_VERIFY_WINDOW_MS).toBe(3000)
+    expect(LAUNCH_VERIFY_POLL_MS).toBe(200)
+
+    // ps 全程失败 → false（不抛）。
+    const broken = makeFakeRuntime()
+    broken.setPsBehavior('explode')
+    expect(await waitForLaunchedProcess(broken.runtime, installed, process.pid)).toBe(false)
   })
 })
 
@@ -968,5 +1513,27 @@ describe('弹卷：/Volumes/<一级> 把关与 detached shell', () => {
     expect(spawnDeferredEject(fake.runtime, null, false)).toBe(false)
     expect(spawnDeferredEject(fake.runtime, '/Volumes/DMG', false)).toBe(true)
     expect(fake.spawns).toEqual([{ file: '/bin/sh', args: ['-c', expect.any(String)] }])
+  })
+})
+
+// ── 进度窗阶段文案缓存 ───────────────────────────────────────────────────────
+
+describe('progress-stage-buffer：最新文案缓存（审查 P2-16 的纯逻辑）', () => {
+  it('初值为 null；set/current 存最新一条，重复 set 覆盖', () => {
+    const buffer = createStageTextBuffer()
+    expect(buffer.current()).toBeNull()
+    buffer.set('正在准备…')
+    expect(buffer.current()).toBe('正在准备…')
+    buffer.set('正在拷贝…')
+    buffer.set('正在启动…')
+    expect(buffer.current()).toBe('正在启动…')
+  })
+
+  it('实例间互不串扰', () => {
+    const a = createStageTextBuffer()
+    const b = createStageTextBuffer()
+    a.set('A 阶段')
+    expect(b.current()).toBeNull()
+    expect(a.current()).toBe('A 阶段')
   })
 })

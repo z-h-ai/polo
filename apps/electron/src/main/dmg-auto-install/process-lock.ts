@@ -1,16 +1,40 @@
 /**
- * POO-484 — DMG 双击自动安装：并发进程锁（独立文件锁）。
+ * POO-484 — DMG 双击自动安装：并发进程锁（独立文件锁，带「阶段」语义）。
  *
  * 不能借 Electron 的单实例锁：已装旧版正在运行时它持着那把锁，安装交接
  * 恰恰要在抢那把锁**之前**完成（facts.md §9 的移植关键约束）。这里用
- * os.tmpdir() 下的 O_EXCL 文件锁 + 持有者 pid 存活检测：
- * - 抢到 → 安装；
- * - 被活着的持有者占用（Finder 快速双击的另一个实例）→ 调用方聚焦已装
- *   副本后 exit(0)；
- * - 锁是陈旧的（持有 pid 已死）→ 删锁重试一次。
+ * os.tmpdir() 下的 O_EXCL 文件锁 + 持有者 pid 存活检测，锁内容是 JSON：
+ * `{ pid, phase: 'installing'|'handed_off', installedPath?, at }`。
+ *
+ * 裁决表（POO-484 审查 P1-2）：
+ * - 抢到 → phase=installing，安装；
+ * - 持有者存活且 phase=installing → 后来者只安静退出（**不** `open -a`
+ *   拉起旧副本，避免打断正在进行的交接）；
+ * - 持有者已死但 phase=handed_off、installedPath 仍在、距 at 未过冷却窗
+ *   （30s）→ 返回 recent_handoff：调用方聚焦 installedPath 后退出，
+ *   **不清锁重装**；
+ * - 超过冷却窗 / installedPath 消失 / phase=installing 且持有者死 → 原子
+ *   认领（link 快照校验内容未变后移除原名，两个实例同时判陈旧只有一方
+ *   成功）后重抢，走重装；
+ * - 空/损坏锁（pid 不可解析）：mtime 超过 10s 才认领；10s 内视为短暂
+ *   held 只退出 —— 绝不永久静默退出。
+ *
+ * 兼容：旧版本的纯 pid 文本锁按 `{pid, phase:null}` 读取；持有者死则照旧
+ * 认领重装。
  */
 
-import { closeSync, openSync, readFileSync, rmSync, unlinkSync, writeSync } from 'node:fs'
+import {
+  closeSync,
+  existsSync,
+  linkSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+  writeSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -23,11 +47,52 @@ export interface InstallLockOptions {
   currentPid?: number
   /** pid 存活探测，默认 kill(pid,0)（测试注入）。 */
   isPidAlive?: (pid: number) => boolean
+  /** 现在的时间（epoch ms），默认 Date.now（测试注入，冷却窗判定用）。 */
+  now?: () => number
 }
 
+/** 锁记录的阶段：installing = 安装进行中；handed_off = 已交接完（进程即将退出）。 */
+export type InstallLockPhase = 'installing' | 'handed_off'
+
+/** handed_off 锁的聚焦冷却窗：窗内后来者聚焦已装副本退出，过期才清锁重装。 */
+export const HANDOFF_FOCUS_COOLDOWN_MS = 30_000
+/** pid 不可解析的锁文件：mtime 超过该时长才认领；之内视为短暂 held（只退出）。 */
+export const CORRUPT_LOCK_STALE_AFTER_MS = 10_000
+
+interface InstallLockRecord {
+  pid: number
+  phase: InstallLockPhase | null
+  installedPath: string | null
+  at: number | null
+}
+
+/** 锁文件内容的解析视图（含旧版纯 pid 文本的兼容）；null = 文件读不到/解析不出。 */
+export interface InstallLockContents extends InstallLockRecord {}
+
 export type InstallLockResult =
-  | { status: 'acquired'; path: string; release: () => void }
-  | { status: 'held'; path: string; holderPid: number | null; staleCleaned: boolean }
+  | {
+      status: 'acquired'
+      path: string
+      release: () => void
+      /** 交接完成后打标：锁转 phase=handed_off 并记录已装路径（冷却窗内引导后来者聚焦）。 */
+      markHandedOff: (installedPath: string) => void
+    }
+  | {
+      status: 'held'
+      path: string
+      holderPid: number | null
+      staleCleaned: boolean
+      /** 持有者声明的阶段；null = 旧版锁或损坏锁。 */
+      phase: InstallLockPhase | null
+      installedPath: string | null
+    }
+  | {
+      /** 锁陈旧但刚交接完且已装副本仍在：聚焦该副本退出，不清锁重装。 */
+      status: 'recent_handoff'
+      path: string
+      holderPid: number
+      installedPath: string
+    }
 
 /** `polo-dmg-install-<sanitize('Polo AI')>.lock`；非文件名字符折成 '_'。 */
 export function installLockPathFor(appName: string, lockDir?: string): string {
@@ -45,20 +110,52 @@ export function defaultIsPidAlive(pid: number): boolean {
   }
 }
 
-export function readLockHolderPid(lockPath: string): number | null {
+/** 读锁文件原文（不存在/读失败返回 null）。认领时用它做「内容未变」校验。 */
+function readLockRaw(lockPath: string): string | null {
   try {
-    const raw = readFileSync(lockPath, 'utf8').trim()
-    const pid = Number.parseInt(raw, 10)
-    return Number.isFinite(pid) && pid > 0 ? pid : null
+    return readFileSync(lockPath, 'utf8')
   } catch {
     return null
   }
 }
 
-function writeLockFile(lockPath: string, pid: number): void {
+/** 锁文件 → 结构化记录。JSON 优先；旧版纯 pid 文本按 {pid, phase:null} 兼容。 */
+export function readLockContents(lockPath: string): InstallLockContents | null {
+  const raw = readLockRaw(lockPath)
+  if (raw === null) return null
+  const text = raw.trim()
+  if (!text) return null
+  try {
+    const parsed: unknown = JSON.parse(text)
+    if (parsed && typeof parsed === 'object') {
+      const record = parsed as Partial<InstallLockRecord>
+      const holderPid = record.pid
+      if (typeof holderPid !== 'number' || !Number.isFinite(holderPid) || holderPid <= 0) return null
+      return {
+        pid: holderPid,
+        phase: record.phase === 'installing' || record.phase === 'handed_off' ? record.phase : null,
+        installedPath: typeof record.installedPath === 'string' ? record.installedPath : null,
+        at: typeof record.at === 'number' && Number.isFinite(record.at) ? record.at : null,
+      }
+    }
+  } catch {
+    // 非 JSON：落到旧版纯 pid 兼容。
+  }
+  const legacyPid = Number.parseInt(text, 10)
+  return Number.isFinite(legacyPid) && legacyPid > 0
+    ? { pid: legacyPid, phase: null, installedPath: null, at: null }
+    : null
+}
+
+/** 兼容旧 API：锁持有者 pid（读不出/损坏 → null）。 */
+export function readLockHolderPid(lockPath: string): number | null {
+  return readLockContents(lockPath)?.pid ?? null
+}
+
+function writeLockFile(lockPath: string, record: InstallLockRecord): void {
   const fd = openSync(lockPath, 'wx') // O_EXCL：存在即抛 EEXIST
   try {
-    writeSync(fd, String(pid))
+    writeSync(fd, JSON.stringify(record))
   } finally {
     closeSync(fd)
   }
@@ -77,19 +174,65 @@ function makeRelease(lockPath: string, ownerPid: number): () => void {
   }
 }
 
+/** 认领用的唯一快照名（同目录，link 必须同文件系统）。 */
+let claimCounter = 0
+function claimPathFor(lockPath: string): string {
+  claimCounter += 1
+  return `${lockPath}.claim-${process.pid}-${Date.now()}-${claimCounter}`
+}
+
 /**
- * 抢锁。`held` 结果里带持有者 pid 与「是否清理过一次陈旧锁」：
- * 陈旧锁（pid 不存活）删除后重试一次，仍失败按 held 处理。
+ * 原子认领陈旧锁（POO-484 审查 P2-10）：`judgedRaw` 是判陈旧时读到的原文。
+ * 先 link 出同内容快照（原文件被并发替换/删除则 link 或内容校验失败），
+ * 校验快照原文与判定时一致后，再移除原文件名 —— 两个实例同时判陈旧，
+ * 只有读到同一份内容的一方认领成功，另一方要么 link 失败要么校验失败按
+ * held 处理。认领残留的快照文件总是被清掉。
+ */
+export function claimStaleInstallLock(lockPath: string, judgedRaw: string): boolean {
+  const snapshot = claimPathFor(lockPath)
+  try {
+    linkSync(lockPath, snapshot)
+  } catch {
+    return false // 原文件已消失（被并发认领）→ 认领失败
+  }
+  try {
+    if (readLockRaw(snapshot) !== judgedRaw) {
+      // 内容已变（原锁被继任者重写）→ 放弃认领，绝不动新锁。
+      return false
+    }
+    unlinkSync(lockPath)
+    return true
+  } finally {
+    try {
+      unlinkSync(snapshot)
+    } catch { /* 快照清理：名字唯一且无人再读，失败无副作用 */ }
+  }
+}
+
+/** 锁文件 mtime 距 now 的毫秒数；读不到按 0（最老，可认领）。 */
+function lockFileAgeMs(lockPath: string, now: () => number): number {
+  try {
+    return Math.max(0, now() - statSync(lockPath).mtimeMs)
+  } catch {
+    return Number.POSITIVE_INFINITY
+  }
+}
+
+/**
+ * 抢锁。`held` 结果带持有者 pid/阶段/已装路径；陈旧锁（持有 pid 已死）按
+ * 裁决表处理：handed_off 冷却窗内且目标仍在 → recent_handoff（不清锁）；
+ * 否则原子认领后重抢一次。损坏锁按 mtime 年轻/老化二分。
  */
 export function acquireInstallLock(options: InstallLockOptions = {}): InstallLockResult {
   const appName = options.appName ?? 'Polo AI'
   const currentPid = options.currentPid ?? process.pid
   const isPidAlive = options.isPidAlive ?? defaultIsPidAlive
+  const now = options.now ?? Date.now
   const lockPath = installLockPathFor(appName, options.lockDir)
 
   const tryWrite = (): boolean => {
     try {
-      writeLockFile(lockPath, currentPid)
+      writeLockFile(lockPath, { pid: currentPid, phase: 'installing', installedPath: null, at: now() })
       return true
     } catch (error) {
       if ((error as NodeJS.ErrnoException | null)?.code !== 'EEXIST') throw error
@@ -97,28 +240,80 @@ export function acquireInstallLock(options: InstallLockOptions = {}): InstallLoc
     }
   }
 
-  if (tryWrite()) {
-    return { status: 'acquired', path: lockPath, release: makeRelease(lockPath, currentPid) }
-  }
+  const acquired = (): InstallLockResult => ({
+    status: 'acquired',
+    path: lockPath,
+    release: makeRelease(lockPath, currentPid),
+    markHandedOff: (installedPath: string) => {
+      try {
+        // 覆盖写自己的锁：phase 转 handed_off，冷却窗内引导后来者聚焦已装副本。
+        writeFileSync(lockPath, JSON.stringify({
+          pid: currentPid,
+          phase: 'handed_off',
+          installedPath,
+          at: now(),
+        }))
+      } catch {
+        // 打标失败 = 锁保持 installing：持有者死后走认领重装，行为可接受。
+      }
+    },
+  })
 
-  const holderPid = readLockHolderPid(lockPath)
-  if (holderPid !== null && !isPidAlive(holderPid)) {
-    // 陈旧锁：持有进程已死，删掉重抢一次（调用方语义：重装而非聚焦退出）。
-    try {
-      unlinkSync(lockPath)
-    } catch {
-      // 删不掉（被并发清走等）→ 直接重抢，O_EXCL 仍会把关。
-    }
-    if (tryWrite()) {
-      return { status: 'acquired', path: lockPath, release: makeRelease(lockPath, currentPid) }
-    }
+  if (tryWrite()) return acquired()
+
+  const judgedRaw = readLockRaw(lockPath)
+  const contents = readLockContents(lockPath)
+
+  // 持有者存活：按 held 交调用方裁决（phase=installing → 安静退出；
+  // phase=handed_off → 聚焦已装副本）。
+  if (contents !== null && isPidAlive(contents.pid)) {
     return {
       status: 'held',
       path: lockPath,
-      holderPid: readLockHolderPid(lockPath),
-      staleCleaned: true,
+      holderPid: contents.pid,
+      staleCleaned: false,
+      phase: contents.phase,
+      installedPath: contents.installedPath,
     }
   }
 
-  return { status: 'held', path: lockPath, holderPid, staleCleaned: false }
+  // 锁陈旧（持有者死）但刚交接完且已装副本仍在：聚焦不清锁重装。
+  if (
+    contents !== null
+    && contents.phase === 'handed_off'
+    && contents.installedPath !== null
+    && existsSync(contents.installedPath)
+    && contents.at !== null
+    && now() - contents.at < HANDOFF_FOCUS_COOLDOWN_MS
+  ) {
+    return { status: 'recent_handoff', path: lockPath, holderPid: contents.pid, installedPath: contents.installedPath }
+  }
+
+  // pid 不可解析（空/损坏锁）：mtime 年轻 → 短暂 held 只退出（绝不永久静默）；
+  // 老了 → 落到认领重装。
+  if (contents === null && lockFileAgeMs(lockPath, now) < CORRUPT_LOCK_STALE_AFTER_MS) {
+    return {
+      status: 'held',
+      path: lockPath,
+      holderPid: null,
+      staleCleaned: false,
+      phase: null,
+      installedPath: null,
+    }
+  }
+
+  // 陈旧锁（死持有者 / 冷却窗已过 / 目标消失 / 损坏且老化）：原子认领后重抢。
+  if (judgedRaw !== null && claimStaleInstallLock(lockPath, judgedRaw)) {
+    if (tryWrite()) return acquired()
+  }
+  // 认领失败（被并发认领/重写）→ 重读一次按 held 处理，绝不无限重试。
+  const fresh = readLockContents(lockPath)
+  return {
+    status: 'held',
+    path: lockPath,
+    holderPid: fresh?.pid ?? null,
+    staleCleaned: true,
+    phase: fresh?.phase ?? null,
+    installedPath: fresh?.installedPath ?? null,
+  }
 }

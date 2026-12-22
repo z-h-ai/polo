@@ -51,6 +51,7 @@ import {
   installBundle,
   launchInstalledBundle,
   spawnDeferredEject,
+  waitForLaunchedProcess,
   type InstallRequest,
   type InstallRuntime,
 } from './installer'
@@ -199,14 +200,16 @@ function installedBundleName(context: ResolvedLaunchContext | null): string {
 
 /**
  * 聚焦已装副本（`open -a`）：并发锁拿不到 / 交接后抢不到单实例锁时，把
- * 已装的 Polo 拉到前台（DMG-A09 的「第二实例聚焦退出」）。尽力而为，不抛。
+ * 已装的 Polo 拉到前台（DMG-A09 的「第二实例聚焦退出」）。knownPath 非空且
+ * 存在时优先用它（锁记录的 handed_off installedPath）；否则按 bundle 名在
+ * 系统/用户 Applications 目录里找。尽力而为，不抛。
  */
-export function focusInstalledCopyIfKnown(): void {
+export function focusInstalledCopyIfKnown(knownPath?: string): void {
   try {
     const name = installedBundleName(inspectLaunchContext(launchContextInput()))
     const { systemAppsDir, userAppsDir } = installTargetDirs()
-    const candidate = [systemAppsDir, userAppsDir]
-      .map(dir => join(dir, name))
+    const candidate = [knownPath, systemAppsDir, userAppsDir]
+      .filter((path): path is string => typeof path === 'string')
       .find(path => existsSync(path))
     if (!candidate) return
     spawn('/usr/bin/open', ['-a', candidate], { detached: true, stdio: 'ignore' }).unref()
@@ -214,6 +217,43 @@ export function focusInstalledCopyIfKnown(): void {
     mainLog.warn('[dmg-install] focus installed copy failed (non-fatal)', {
       error: error instanceof Error ? error.message : String(error),
     })
+  }
+}
+
+/**
+ * 交接期间禁止退出（审查 P2-14）：交接进行中（handoffInProgress）时
+ * before-quit 一律 preventDefault，交接收尾自身走 app.exit(0)（绕过
+ * before-quit，不受影响）；用户在失败对话框选「仍打开」等 continue 路径
+ * 结束交接时移除守卫，正常启动与正常退出不受影响。
+ * 真机覆盖点（无编排层测试基建）：交接中 Cmd+Q / 菜单退出被吞；交接完成
+ * 后 Cmd+Q 正常生效；SIGTERM 4s 兜底仍能强退（main index.ts）。
+ */
+let handoffInProgress = false
+let handoffQuitGuardInstalled = false
+const blockQuitDuringHandoff = (event: { preventDefault(): void }): void => {
+  if (!handoffInProgress) return
+  event.preventDefault()
+  mainLog.info('[dmg-install] quit requested during handoff; deferred until handoff settles')
+}
+function installHandoffQuitGuard(): void {
+  if (handoffQuitGuardInstalled) return
+  handoffQuitGuardInstalled = true
+  try {
+    app.on('before-quit', blockQuitDuringHandoff)
+  } catch (error) {
+    // 守卫挂不上只是退化为旧行为（交接中可被退出），不影响安装本身。
+    mainLog.warn('[dmg-install] handoff quit guard unavailable', {
+      error: error instanceof Error ? error.message : String(error),
+    })
+  }
+}
+function setHandoffInProgress(active: boolean): void {
+  handoffInProgress = active
+  if (!active && handoffQuitGuardInstalled) {
+    try {
+      app.removeListener('before-quit', blockQuitDuringHandoff)
+    } catch { /* 尽力而为 */ }
+    handoffQuitGuardInstalled = false
   }
 }
 
@@ -251,12 +291,27 @@ export async function runStartupHandoff(
     lock = null
   }
   if (lock && lock.status === 'held') {
-    mainLog.info('[dmg-install] another handoff holds the lock; focusing installed copy', {
+    // 持有者存活的裁决（审查 P1-2）：phase=installing → 只安静退出，**不**
+    // open -a 拉起旧副本（另一个交接正在进行，拉起会把它带前台打断安装）；
+    // phase=handed_off → 持有者正要退出，聚焦它刚装好的副本。
+    mainLog.info('[dmg-install] another handoff holds the lock', {
       holderPid: lock.holderPid,
+      phase: lock.phase,
       staleCleaned: lock.staleCleaned,
     })
-    focusInstalledCopyIfKnown()
+    if (lock.phase === 'handed_off') focusInstalledCopyIfKnown(lock.installedPath ?? undefined)
     finalizeHandoffExit('second_instance')
+    return 'handed_off'
+  }
+  if (lock && lock.status === 'recent_handoff') {
+    // 锁陈旧但刚交接完（冷却窗内）且已装副本仍在：聚焦已装副本退出，
+    // 不清锁重装（审查 P1-2）。
+    mainLog.info('[dmg-install] recent handoff detected; focusing installed copy', {
+      holderPid: lock.holderPid,
+      installedPath: lock.installedPath,
+    })
+    focusInstalledCopyIfKnown(lock.installedPath)
+    finalizeHandoffExit('focus_recent_handoff')
     return 'handed_off'
   }
 
@@ -279,6 +334,9 @@ export async function runStartupHandoff(
     }
 
     const progress: ProgressUiHandle = createInstallProgressUi(copy)
+    // 交接主体开始：挂 before-quit 守卫（审查 P2-14），交接结束解除。
+    installHandoffQuitGuard()
+    setHandoffInProgress(true)
     try {
       const { systemAppsDir, userAppsDir } = installTargetDirs()
       const request: InstallRequest = {
@@ -300,17 +358,29 @@ export async function runStartupHandoff(
       mainLog.info('[dmg-install] installed', {
         installedPath: outcome.installedPath,
         scope: outcome.scope,
+        ...(outcome.leftoverBackupPath ? { leftoverBackupPath: outcome.leftoverBackupPath } : {}),
       })
 
       progress.setStage('launching')
       await launchInstalledBundle(runtime, outcome.installedPath, process.env)
+      // 启动确认（审查 P2-13）：3 秒内新副本进程没出现 = 真实启动失败，
+      // 走 launch_failed 失败对话框，而不是静默收场。
+      const launched = await waitForLaunchedProcess(runtime, outcome.installedPath, process.pid)
+      if (!launched) {
+        throw new DmgInstallError('launching', 'launch_failed', 'new instance did not appear within launch verify window')
+      }
       spawnDeferredEject(runtime, request.volumeRootToEject, request.skipEject)
 
+      // 交接完成：锁打 handed_off 标（冷却窗内引导后来者聚焦已装副本而非
+      // 重装），**不释放** —— 锁由下一次触发按冷却窗裁决清理。
+      if (lock?.status === 'acquired') lock.markHandedOff(outcome.installedPath)
       progress.close()
+      setHandoffInProgress(false)
       finalizeHandoffExit('installed')
       return 'handed_off'
     } catch (error) {
       progress.close()
+      setHandoffInProgress(false)
       const phase = error instanceof DmgInstallError ? error.phase : 'preparing'
       const reasonCode: InstallReasonCode = classifyInstallError(phase, error)
       mainLog.error('[dmg-install] install failed', {

@@ -9,10 +9,16 @@
  * alwaysOnTop、显示但不抢焦点；中央两行 = 标题「正在安装 Polo AI」+ 阶段
  * 副标题；白/深色随系统（CSS prefers-color-scheme）。交接期间给应用设极简
  * 菜单（关于/隐藏/退出，本地化）。app.exit 前由交接编排器先调 close()。
+ *
+ * 交接期间禁止退出（审查 P2-14）：窗口 closable:false（用户不可点关）；
+ * app 层的 before-quit 拦截在编排器（index.ts）里做。did-finish-load 后会把
+ * 缓存的最新阶段文案补发一次（审查 P2-16）：加载完成前发出的阶段刷新会被
+ * 页面重载冲掉，补发保证副标题不落后。
  */
 
 import { BrowserWindow, Menu, app } from 'electron'
 import { stageLabel, type InstallCopy, type ProgressStageKey } from './locale'
+import { createStageTextBuffer } from './progress-stage-buffer'
 import { mainLog } from '../logger'
 
 export interface ProgressUiHandle {
@@ -85,11 +91,20 @@ function applyMinimalMenu(copy: InstallCopy): void {
 /**
  * 创建进度窗。失败 → NOOP（无 UI 继续安装）。窗口是交接期间唯一可见窗口；
  * 被意外关掉也不会退出应用（darwin 的 window-all-closed 不退出）。
+ * 交接期间 closable:false（审查 P2-14）：交接未完成前用户不能关掉它。
  */
 export function createInstallProgressUi(copy: InstallCopy): ProgressUiHandle {
-  let win: BrowserWindow | null = null
+  // 菜单与窗口各自兜底（审查接受项的顺手修）：菜单失败不该连累窗口创建。
   try {
     applyMinimalMenu(copy)
+  } catch (error) {
+    mainLog.warn('[dmg-install] progress menu unavailable (non-fatal)', {
+      error: error instanceof Error ? error.message : String(error),
+    })
+  }
+
+  let win: BrowserWindow | null = null
+  try {
     win = new BrowserWindow({
       width: WINDOW_WIDTH,
       height: WINDOW_HEIGHT,
@@ -99,7 +114,7 @@ export function createInstallProgressUi(copy: InstallCopy): ProgressUiHandle {
       minimizable: false,
       maximizable: false,
       fullscreenable: false,
-      closable: true,
+      closable: false,
       skipTaskbar: false,
       alwaysOnTop: true,
       center: true,
@@ -127,14 +142,30 @@ export function createInstallProgressUi(copy: InstallCopy): ProgressUiHandle {
   }
 
   const windowRef = win
+  // 最新阶段文案缓存：did-finish-load 后补发一次（审查 P2-16），加载完成前
+  // 发出的刷新会被页面加载冲掉。
+  const stageText = createStageTextBuffer()
+  const sendStage = (text: string): void => {
+    void windowRef.webContents
+      .executeJavaScript(`window.__setStage(${JSON.stringify(text)})`, false)
+      .catch(() => { /* 阶段刷新失败降级 */ })
+  }
+  try {
+    windowRef.webContents.on('did-finish-load', () => {
+      try {
+        const text = stageText.current()
+        if (text !== null && !windowRef.isDestroyed()) sendStage(text)
+      } catch { /* 补发失败降级 */ }
+    })
+  } catch { /* 事件挂不上只影响补发，不影响安装 */ }
+
   return {
     setStage(stage: ProgressStageKey): void {
       try {
-        if (windowRef.isDestroyed()) return
         const text = stageLabel(copy, stage)
-        void windowRef.webContents
-          .executeJavaScript(`window.__setStage(${JSON.stringify(text)})`, false)
-          .catch(() => { /* 阶段刷新失败降级 */ })
+        stageText.set(text)
+        if (windowRef.isDestroyed()) return
+        sendStage(text)
       } catch (error) {
         mainLog.warn('[dmg-install] progress stage update failed (non-fatal)', {
           error: error instanceof Error ? error.message : String(error),

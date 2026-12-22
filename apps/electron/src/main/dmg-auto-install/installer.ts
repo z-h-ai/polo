@@ -7,12 +7,18 @@
  * 2. 原子装：暂存目录 `.Polo AI.app.polo-install-<8位随机>` → `ditto --rsrc`
  *    → `xattr -dr com.apple.quarantine`（失败不致命）→ 校验（Info.plist 可读
  *    + Contents/MacOS 非空）→ 停旧实例 → 旧目标 rename→backup → 暂存
- *    rename→目标（失败回滚）→ 删 backup。
- * 3. 停旧：`ps -axo pid=,command=` 前缀匹配目标 bundle、排除自身；SIGTERM
- *    轮询 15×200ms → SIGKILL 5×200ms。
+ *    rename→目标（失败回滚）→ 删 backup。暂存目录创建后任一步失败都会
+ *    递归清理暂存（best-effort，POO-484 审查 P1-1），失败仅告警不掩盖原错。
+ * 3. 停旧：`ps -axo pid=,command=` 精确前缀匹配目标 bundle（`=== target` 或
+ *    `target + '/'` 开头，防 `X.app copy.app` 误杀）、排除自身；ps 本身失败
+ *    按 fail-closed 抛错中止替换（审查 P2-6）；SIGTERM 轮询 40×200ms（8s，
+ *    给被停实例的 app.quit 刷盘留时间，审查 P1-3）→ SIGKILL 5×200ms。
  * 4. 启动：`lsregister -f`（3s 尽力）→ `open -n`（15s，env 清洗）→ 退化
- *    `open` → detached spawn 可执行 → 全败抛 launch_failed。
- * 5. 弹卷：detached `sh -c 'sleep 2; hdiutil detach -quiet 卷 || (sleep 3;
+ *    `open` → detached spawn 可执行（env 同样清洗，可执行名读 Info.plist 的
+ *    CFBundleExecutable，退第一个条目）→ 全败抛 launch_failed。
+ * 5. 启动确认：launch 后 3s 内轮询 ps 确认新副本进程出现（审查 P2-13），
+ *    未出现返回 false 由编排层走 launch_failed 失败对话框。
+ * 6. 弹卷：detached `sh -c 'sleep 2; hdiutil detach -quiet 卷 || (sleep 3;
  *    hdiutil detach -force -quiet 卷)'`；仅接受 /Volumes/<一级>；失败绝不影响结果。
  *
  * 外部进程一律走可注入的 InstallRuntime（execFile 类操作不散落
@@ -48,8 +54,8 @@ export interface InstallRuntime {
     args: string[],
     options?: { timeout?: number; env?: NodeJS.ProcessEnv },
   ): Promise<{ stdout: string; stderr: string }>
-  /** 不等待、不接 stdio 的 detached spawn。 */
-  spawnDetached(file: string, args: string[]): void
+  /** 不等待、不接 stdio 的 detached spawn；env 为清洗后的启动环境。 */
+  spawnDetached(file: string, args: string[], env?: NodeJS.ProcessEnv): void
   /** 对 pid 发信号（ESRCH 时静默即可，由调用方探活兜底）。 */
   signalPid(pid: number, signal: 'SIGTERM' | 'SIGKILL'): void
   isPidAlive(pid: number): boolean
@@ -82,6 +88,8 @@ export type InstallScope = 'system' | 'system_privileged' | 'user'
 export interface InstallOutcome {
   installedPath: string
   scope: InstallScope
+  /** 旧 bundle backup 删除失败时残留的路径（best-effort 清理失败不掩盖成功）。 */
+  leftoverBackupPath?: string
 }
 
 export type PhaseCallback = (
@@ -93,11 +101,19 @@ const XATTR = '/usr/bin/xattr'
 const PS = '/bin/ps'
 const OPEN = '/usr/bin/open'
 const LSREGISTER = '/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister'
-const SIGTERM_POLL_ROUNDS = 15
-const SIGKILL_POLL_ROUNDS = 5
-const POLL_INTERVAL_MS = 200
-const LSREGISTER_TIMEOUT_MS = 3000
-const OPEN_TIMEOUT_MS = 15000
+/** SIGTERM 宽限：40×200ms = 8s（原 15×200ms；给 app.quit 刷盘留时间，审查 P1-3）。 */
+export const SIGTERM_POLL_ROUNDS = 40
+export const SIGKILL_POLL_ROUNDS = 5
+export const POLL_INTERVAL_MS = 200
+export const LSREGISTER_TIMEOUT_MS = 3000
+export const OPEN_TIMEOUT_MS = 15000
+/** 外部命令超时（经 runtime execFile 的 timeout 机制，审查 P2-15）。 */
+export const DITTO_TIMEOUT_MS = 15 * 60 * 1000
+export const XATTR_TIMEOUT_MS = 60 * 1000
+export const PS_TIMEOUT_MS = 10 * 1000
+/** 启动确认窗口：launch 后 3s 内轮询 ps 确认新副本进程出现（审查 P2-13）。 */
+export const LAUNCH_VERIFY_WINDOW_MS = 3000
+export const LAUNCH_VERIFY_POLL_MS = 200
 
 /** 新副本启动环境里要剥掉的键：交接痕迹与开发多实例注入（facts.md §5 env 清洗）。 */
 export const LAUNCH_ENV_STRIPPED_KEYS: readonly string[] = [
@@ -115,8 +131,10 @@ export function cleanedLaunchEnvironment(baseEnv: NodeJS.ProcessEnv): NodeJS.Pro
 }
 
 /**
- * ps 输出 → 需要停掉的 pid 列表：命令行以目标 bundle 路径为前缀、排除自身
- * （DMG 副本自身的前缀是卷路径，永远不会撞目标前缀，selfPid 只是双保险）。
+ * ps 输出 → 需要停掉的 pid 列表：命令行恰好等于目标 bundle 路径、或以
+ * `目标路径 + '/'` 为前缀（排除自身；`X.app copy.app` 这类只共享前缀文本的
+ * 目录绝不能误杀，POO-484 审查 P2-5）。DMG 副本自身的前缀是卷路径，永远不会
+ * 撞目标前缀，selfPid 只是双保险。
  */
 export function parseRunningPids(
   psOutput: string,
@@ -124,6 +142,7 @@ export function parseRunningPids(
   selfPid: number,
 ): number[] {
   const pids: number[] = []
+  const commandPrefix = targetBundlePath.endsWith('/') ? targetBundlePath : `${targetBundlePath}/`
   for (const rawLine of psOutput.split('\n')) {
     const line = rawLine.trim()
     if (!line) continue
@@ -131,12 +150,16 @@ export function parseRunningPids(
     if (!match) continue
     const pid = Number.parseInt(match[1], 10)
     if (!Number.isFinite(pid) || pid === selfPid) continue
-    if (match[2].startsWith(targetBundlePath)) pids.push(pid)
+    if (match[2] === targetBundlePath || match[2].startsWith(commandPrefix)) pids.push(pid)
   }
   return pids
 }
 
-/** 停掉正在运行的目标 bundle 实例（DMG-A04：不弹确认）。无人可停时静默返回。 */
+/**
+ * 停掉正在运行的目标 bundle 实例（DMG-A04：不弹确认）。无人可停时静默返回；
+ * ps 本身失败按 fail-closed 抛错中止替换（审查 P2-6：定位不到旧实例就替换，
+ * 可能造成新旧混跑的不一致状态）。
+ */
 export async function stopRunningInstances(
   runtime: InstallRuntime,
   targetAppPath: string,
@@ -145,13 +168,13 @@ export async function stopRunningInstances(
   if (!existsSync(targetAppPath)) return
   let psOutput: string
   try {
-    psOutput = (await runtime.execFile(PS, ['-axo', 'pid=,command='])).stdout
+    psOutput = (await runtime.execFile(PS, ['-axo', 'pid=,command='], { timeout: PS_TIMEOUT_MS })).stdout
   } catch (error) {
-    // ps 失败 → 无法定位旧实例，替换继续（旧实例最多被单实例锁保护，不影响安装）。
-    runtime.log('warn', '[dmg-install] ps failed while stopping old instances', {
-      error: errorText(error),
-    })
-    return
+    throw new DmgInstallError(
+      'replacing',
+      'stop_running_failed',
+      `ps failed while locating old instances: ${errorText(error)}`,
+    )
   }
   const pids = parseRunningPids(psOutput, targetAppPath, selfPid)
   if (pids.length === 0) return
@@ -200,6 +223,9 @@ function assertBundleShape(appPath: string): boolean {
 /**
  * 单目录原子安装（直装与用户目录共用）。返回目标 bundle 路径。
  * 提权分支不走这里 —— 同一套逻辑在 privileged.ts 里拼 shell。
+ *
+ * 暂存目录创建后的任何一步（ditto/校验/停旧/两次 rename）失败都会先递归
+ * 清理暂存再重抛（best-effort：删除失败仅告警，不掩盖原错，审查 P1-1）。
  */
 async function atomicInstallInto(
   runtime: InstallRuntime,
@@ -207,7 +233,7 @@ async function atomicInstallInto(
   targetDir: string,
   scope: Exclude<InstallScope, 'system_privileged'>,
   onPhase: PhaseCallback,
-): Promise<string> {
+): Promise<{ installedPath: string; leftoverBackupPath?: string }> {
   onPhase('preparing')
   if (!assertBundleShape(request.sourceAppPath)) {
     throw new DmgInstallError('preparing', 'source_missing', `incomplete source bundle ${request.sourceAppPath}`)
@@ -226,68 +252,89 @@ async function atomicInstallInto(
   const stagingDir = join(targetDir, `.${appName}.polo-install-${token}`)
   const backupPath = join(targetDir, `.${appName}.polo-backup-${token}`)
 
-  onPhase('copying')
-  rmSync(stagingDir, { recursive: true, force: true })
   try {
-    await runtime.execFile(DITTO, ['--rsrc', request.sourceAppPath, stagingDir])
-  } catch (error) {
-    const reason = classifyNodeError('copying', error)
-    throw new DmgInstallError(
-      'copying',
-      reason === 'unknown_error' ? 'copy_failed' : reason,
-      `ditto failed: ${errorText(error)}`,
-    )
-  }
-  try {
-    // 剥隔离标记：失败不致命（facts.md §4），只是已装副本可能再弹一次 Gatekeeper。
-    await runtime.execFile(XATTR, ['-dr', 'com.apple.quarantine', stagingDir])
-  } catch (error) {
-    runtime.log('warn', '[dmg-install] quarantine strip failed (non-fatal)', { error: errorText(error) })
-  }
-
-  onPhase('verifying')
-  if (!assertBundleShape(stagingDir)) {
-    throw new DmgInstallError('verifying', 'verify_failed', `staged bundle failed verification at ${stagingDir}`)
-  }
-
-  onPhase('replacing')
-  await stopRunningInstances(runtime, targetAppPath, request.selfPid)
-
-  if (existsSync(targetAppPath)) {
+    onPhase('copying')
+    rmSync(stagingDir, { recursive: true, force: true })
     try {
-      renameSync(targetAppPath, backupPath)
+      await runtime.execFile(DITTO, ['--rsrc', request.sourceAppPath, stagingDir], { timeout: DITTO_TIMEOUT_MS })
     } catch (error) {
+      const reason = classifyNodeError('copying', error)
+      throw new DmgInstallError(
+        'copying',
+        reason === 'unknown_error' ? 'copy_failed' : reason,
+        `ditto failed: ${errorText(error)}`,
+      )
+    }
+    try {
+      // 剥隔离标记：失败不致命（facts.md §4），只是已装副本可能再弹一次 Gatekeeper。
+      await runtime.execFile(XATTR, ['-dr', 'com.apple.quarantine', stagingDir], { timeout: XATTR_TIMEOUT_MS })
+    } catch (error) {
+      runtime.log('warn', '[dmg-install] quarantine strip failed (non-fatal)', { error: errorText(error) })
+    }
+
+    onPhase('verifying')
+    if (!assertBundleShape(stagingDir)) {
+      throw new DmgInstallError('verifying', 'verify_failed', `staged bundle failed verification at ${stagingDir}`)
+    }
+
+    onPhase('replacing')
+    await stopRunningInstances(runtime, targetAppPath, request.selfPid)
+
+    if (existsSync(targetAppPath)) {
+      try {
+        renameSync(targetAppPath, backupPath)
+      } catch (error) {
+        const reason = classifyNodeError('replacing', error)
+        throw new DmgInstallError(
+          'replacing',
+          reason === 'permission_denied' ? 'permission_denied' : 'replace_failed',
+          `backup rename failed: ${errorText(error)}`,
+        )
+      }
+    }
+    try {
+      renameSync(stagingDir, targetAppPath)
+    } catch (error) {
+      // swap 失败回滚：backup 还原成目标（尽力），然后报 replace_failed。
+      try {
+        if (existsSync(backupPath)) renameSync(backupPath, targetAppPath)
+      } catch (rollbackError) {
+        runtime.log('error', '[dmg-install] rollback of old bundle failed', { error: errorText(rollbackError) })
+      }
       const reason = classifyNodeError('replacing', error)
       throw new DmgInstallError(
         'replacing',
         reason === 'permission_denied' ? 'permission_denied' : 'replace_failed',
-        `backup rename failed: ${errorText(error)}`,
+        `staging rename failed: ${errorText(error)}`,
       )
     }
-  }
-  try {
-    renameSync(stagingDir, targetAppPath)
   } catch (error) {
-    // swap 失败回滚：backup 还原成目标（尽力），然后报 replace_failed。
+    // 失败路径清理暂存（审查 P1-1）：best-effort，删除失败仅告警不掩盖原错。
     try {
-      if (existsSync(backupPath)) renameSync(backupPath, targetAppPath)
-    } catch (rollbackError) {
-      runtime.log('error', '[dmg-install] rollback of old bundle failed', { error: errorText(rollbackError) })
+      rmSync(stagingDir, { recursive: true, force: true })
+    } catch (cleanupError) {
+      runtime.log('warn', '[dmg-install] staging cleanup after failure failed (non-fatal)', {
+        stagingDir,
+        error: errorText(cleanupError),
+      })
     }
-    const reason = classifyNodeError('replacing', error)
-    throw new DmgInstallError(
-      'replacing',
-      reason === 'permission_denied' ? 'permission_denied' : 'replace_failed',
-      `staging rename failed: ${errorText(error)}`,
-    )
+    throw error
   }
+
+  let leftoverBackupPath: string | undefined
   try {
     rmSync(backupPath, { recursive: true, force: true })
   } catch (error) {
-    runtime.log('warn', '[dmg-install] backup cleanup failed (non-fatal)', { error: errorText(error) })
+    // 旧 bundle 删除失败：保持 best-effort（审查接受项 P2-9），但告警可见，
+    // 并把残留路径带回结果，与 Today 的 leftover 语义一致。
+    runtime.log('warn', '[dmg-install] backup cleanup failed (non-fatal)', {
+      backupPath,
+      error: errorText(error),
+    })
+    leftoverBackupPath = backupPath
   }
 
-  return targetAppPath
+  return { installedPath: targetAppPath, leftoverBackupPath }
 }
 
 /**
@@ -303,8 +350,8 @@ export async function installBundle(
 
   // 1. /Applications 可写 → 直装。
   if (isDirWritable(request.systemAppsDir)) {
-    const installedPath = await atomicInstallInto(runtime, request, request.systemAppsDir, 'system', onPhase)
-    return { installedPath, scope: 'system' }
+    const direct = await atomicInstallInto(runtime, request, request.systemAppsDir, 'system', onPhase)
+    return { installedPath: direct.installedPath, scope: 'system', leftoverBackupPath: direct.leftoverBackupPath }
   }
 
   // 2. 不可写：权限类（含 root/MDM 属主、App Management 保护）→ 提权；
@@ -349,13 +396,33 @@ export async function installBundle(
   )
 
   // 3. 取消/失败 → 静默落 ~/Applications（mkdir -p；行为完全一致）。
-  const userPath = await atomicInstallInto(runtime, request, request.userAppsDir, 'user', onPhase)
-  return { installedPath: userPath, scope: 'user' }
+  const userInstall = await atomicInstallInto(runtime, request, request.userAppsDir, 'user', onPhase)
+  return { installedPath: userInstall.installedPath, scope: 'user', leftoverBackupPath: userInstall.leftoverBackupPath }
+}
+
+/**
+ * 直启兜底的可执行文件名：优先读 Info.plist 的 CFBundleExecutable（真实主
+ * 可执行名可能与 bundle 名不同，审查 P2-8），读不到/没声明再退 MacOS 目录
+ * 第一个条目。只取 basename，防止异常 plist 把路径引出 MacOS 目录。
+ */
+export function resolveBundleExecutableName(appPath: string): string | null {
+  try {
+    const plist = readFileSync(join(appPath, 'Contents', 'Info.plist'), 'utf8')
+    const match = /<key>\s*CFBundleExecutable\s*<\/key>\s*<string>([^<]*)<\/string>/.exec(plist)
+    const declared = match?.[1]?.trim()
+    if (declared) return basename(declared)
+  } catch {
+    // plist 读不了 → 落到目录扫描。
+  }
+  const macOsDir = join(appPath, 'Contents', 'MacOS')
+  if (!existsSync(macOsDir)) return null
+  return readdirSync(macOsDir)[0] ?? null
 }
 
 /**
  * 启动新装副本（facts.md §5 的降级链）。全败抛 launch_failed。
- * 启动环境先清洗：剥掉交接痕迹 env 与开发多实例注入。
+ * 启动环境先清洗：剥掉交接痕迹 env 与开发多实例注入；detached spawn 传入
+ * 同一份清洗后的 env（审查 P2-7：不能把交接痕迹带进新副本）。
  */
 export async function launchInstalledBundle(
   runtime: InstallRuntime,
@@ -385,15 +452,39 @@ export async function launchInstalledBundle(
   }
 
   const macOsDir = join(installedPath, 'Contents', 'MacOS')
-  const executableName = existsSync(macOsDir) ? readdirSync(macOsDir)[0] : undefined
+  const executableName = resolveBundleExecutableName(installedPath)
   if (!executableName) {
     throw new DmgInstallError('launching', 'launch_failed', `no executable under ${macOsDir}`)
   }
   try {
-    runtime.spawnDetached(join(macOsDir, executableName), [])
+    runtime.spawnDetached(join(macOsDir, executableName), [], env)
   } catch (error) {
     throw new DmgInstallError('launching', 'launch_failed', `direct spawn failed: ${errorText(error)}`)
   }
+}
+
+/**
+ * 启动确认（审查 P2-13）：LAUNCH_VERIFY_WINDOW_MS 内轮询 ps，确认有目标
+ * bundle（`<installedPath>/Contents/MacOS/` 前缀）的新进程且排除自身。
+ * ps 单轮失败按「本轮未确认」继续轮询；全程未出现返回 false，编排层据此
+ * 走 launch_failed 失败对话框（真实失败而非静默收场）。
+ */
+export async function waitForLaunchedProcess(
+  runtime: InstallRuntime,
+  installedPath: string,
+  selfPid: number,
+): Promise<boolean> {
+  const executableDir = join(installedPath, 'Contents', 'MacOS')
+  for (let elapsed = 0; elapsed <= LAUNCH_VERIFY_WINDOW_MS; elapsed += LAUNCH_VERIFY_POLL_MS) {
+    try {
+      const psOutput = (await runtime.execFile(PS, ['-axo', 'pid=,command='], { timeout: PS_TIMEOUT_MS })).stdout
+      if (parseRunningPids(psOutput, executableDir, selfPid).length > 0) return true
+    } catch (error) {
+      runtime.log('warn', '[dmg-install] launch verification ps failed this round', { error: errorText(error) })
+    }
+    await runtime.sleep(LAUNCH_VERIFY_POLL_MS)
+  }
+  return false
 }
 
 /** 弹卷目标把关：只接受恰好 /Volumes/<一级>（多级或非 /Volumes 一律拒绝）。 */

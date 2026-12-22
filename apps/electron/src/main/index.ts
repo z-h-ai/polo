@@ -2013,6 +2013,23 @@ process.on('unhandledRejection', (reason, promise) => {
   Sentry.captureException(reason instanceof Error ? reason : new Error(String(reason)))
 })
 
+// POO-484: SIGTERM（DMG 安装器停旧实例 / 系统关停）改走与用户退出同一条
+// app.quit() 清理链（before-quit 清理 → will-quit 里 shutdownDiagEvents 清
+// run marker），被停的实例不再留下 app_prev_run_abnormal_exit。默认行为是
+// 立即死，清理链完全没机会跑。4 秒兜底：清理链卡住（比如某个 before-quit
+// 异步步骤悬挂）时强制退出；timer unref，正常退出不受它影响。
+let sigtermForceExitTimer: NodeJS.Timeout | null = null
+process.on('SIGTERM', () => {
+  mainLog.info('SIGTERM received, quitting gracefully')
+  if (sigtermForceExitTimer) return
+  sigtermForceExitTimer = setTimeout(() => {
+    mainLog.warn('SIGTERM graceful quit did not settle within 4s, forcing exit')
+    app.exit(0)
+  }, 4000)
+  sigtermForceExitTimer.unref()
+  app.quit()
+})
+
 // Last-resort synchronous cleanup for initialization failures and forced exits.
 process.on('exit', () => {
   if (publishedElectronRuntime) {

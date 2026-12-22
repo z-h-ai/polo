@@ -163,8 +163,9 @@ export function inspectLaunchContext(input: LaunchContextInput = {}): ResolvedLa
   if (translocated) {
     const originalExecPath = env[ORIGINAL_EXECUTABLE_ENV]
     const originalBundle = originalExecPath ? bundlePathFromExecPath(originalExecPath) : null
-    // 原始路径找回失败（没设 / 解析不出）→ 退回当前影子路径。
-    bundlePath = originalBundle ?? bundlePath
+    // 原始路径找回失败（没设 / 解析不出 / 指向的位置已不存在——例如卷已弹出
+    // 或 DMG 换了挂载点）→ 退回当前影子路径，走只读卷兜底。
+    bundlePath = originalBundle !== null && existsSync(originalBundle) ? originalBundle : bundlePath
   }
 
   const bundleDir = dirname(bundlePath)
@@ -207,15 +208,28 @@ export function needsStartupHandoff(input: LaunchContextInput = {}): boolean {
 }
 
 /**
- * 只读卷兜底的适用条件（DMG-A07）：macOS + 已打包 + 不在 Applications +
- * 无标记 + 卷只读或处于 App Translocation。此时该弹「移到应用程序？」确认框。
+ * 只读卷兜底的适用条件（DMG-A07，POO-484 审查收窄）：macOS + 已打包 +
+ * 不在 Applications + 无标记，且满足以下之一：
+ * - 处于 App Translocation（影子目录里没有标记文件，唯一线索就是 Translocation 本身）；
+ * - 目录只读（EROFS）且**不在 /Volumes 挂载卷上** —— 无标记的回退 DMG
+ *   （在 /Volumes 上、EROFS、未 Translocation）双击不弹框，保持老拖拽版
+ *   行为（PKG-D-03/A06）。
  */
 export function shouldPromptReadOnlyMove(input: LaunchContextInput = {}): boolean {
   const argv = input.argv ?? process.argv
   if (hasNonInteractiveArgv(argv, input.env?.POLO_AI_DEEPLINK_SCHEME)) return false
 
   const context = inspectLaunchContext(input)
+  return readOnlyMoveDecision(context)
+}
+
+/**
+ * 只读兜底判定的纯逻辑部分（不碰 fs）：给定已解析的上下文决定是否弹
+ * 「移到应用程序？」。单测用它构造 EROFS 等 tmpdir 里造不出来的场景。
+ */
+export function readOnlyMoveDecision(context: ResolvedLaunchContext): boolean {
   if (context.bundlePath === null) return false
   if (context.inApplications || context.markerPresent) return false
-  return context.readOnlyVolume || context.translocated
+  if (context.translocated) return true
+  return context.readOnlyVolume && context.volumeRoot === null
 }
