@@ -35,11 +35,13 @@ import type {
 import { isValidThinkingLevel, normalizeThinkingLevel, THINKING_LEVEL_IDS } from '@polo-ai/shared/agent/thinking-levels'
 import { rememberedGrantsStore } from '@polo-ai/shared/agent/core/remembered-grants-store'
 import {
+  asWebsiteGrantCategory,
   parseRememberedGrantScopeKey,
   REMEMBERED_GRANT_KINDS,
   type RememberedGrantKind,
   type RememberedGrantScope,
 } from '@polo-ai/shared/agent/core/remembered-grants'
+import { getSyncTrustedProductSpaceAccountId } from './trusted-product-space-account'
 
 const VALID_THINKING_LEVELS_LIST = THINKING_LEVEL_IDS.map(id => `'${id}'`).join(', ')
 import { getWorkspaceOrThrow } from '@polo-ai/server-core/handlers'
@@ -98,6 +100,8 @@ export const HANDLED_CHANNELS = [
   RPC_CHANNELS.dialog.OPEN_FOLDER,
   RPC_CHANNELS.permissions.LIST_REMEMBERED_GRANTS,
   RPC_CHANNELS.permissions.DELETE_REMEMBERED_GRANT,
+  RPC_CHANNELS.permissions.LIST_WEBSITE_GRANTS,
+  RPC_CHANNELS.permissions.DELETE_WEBSITE_GRANT,
 ] as const
 
 /**
@@ -634,5 +638,46 @@ export function registerSettingsHandlers(server: RpcServer, deps: HandlerDeps): 
       throw new Error('Invalid remembered-grant pattern')
     }
     return rememberedGrantsStore.remove(scope, { kind, pattern })
+  })
+
+  // POO-474: the「网站」group's data channel — the current account's
+  // website/localSite forever records (list) and their dedicated revoke
+  // paths (delete; the store rejects website/localSite kinds on the generic
+  // remove, so both rows route here). Same routing class as
+  // LIST/DELETE_REMEMBERED_GRANT above: the store lives on the server that
+  // owns the sessions. The ACCOUNT is the current synchronous trusted login
+  // — the same mirror the browser wiring's browserScope().accountId resolves
+  // through — never an RPC argument; switching accounts re-keys every call,
+  // so the page only ever sees the logged-in account's records (AUTHZ-SET-03).
+  // Guards: no trusted login lists empty (nothing to show) and refuses the
+  // delete (nothing may be revoked on behalf of no account).
+  server.handle(RPC_CHANNELS.permissions.LIST_WEBSITE_GRANTS, async () => {
+    const accountId = getSyncTrustedProductSpaceAccountId()
+    return accountId === null ? [] : rememberedGrantsStore.listWebsiteGrants(accountId)
+  })
+
+  server.handle(RPC_CHANNELS.permissions.DELETE_WEBSITE_GRANT, async (_ctx, kind: string, origin: string, category?: string) => {
+    const accountId = getSyncTrustedProductSpaceAccountId()
+    if (accountId === null) {
+      throw new Error('Website-grant revocation requires a trusted account')
+    }
+    // `website` rows revoke through removeWebsiteGrant (origin + category);
+    // `localSite` rows through removeLocalSiteGrant (origin only — the grant
+    // has no category dimension). A kind/category mismatch is a caller bug
+    // and fails loudly instead of silently removing nothing.
+    if (kind === 'website') {
+      const legalCategory = asWebsiteGrantCategory(category)
+      if (legalCategory === null) {
+        throw new Error(`Invalid website-grant category: ${String(category)}`)
+      }
+      return rememberedGrantsStore.removeWebsiteGrant(accountId, origin, legalCategory)
+    }
+    if (kind === 'localSite') {
+      if (category !== undefined) {
+        throw new Error('A localSite grant carries no category')
+      }
+      return rememberedGrantsStore.removeLocalSiteGrant(accountId, origin)
+    }
+    throw new Error(`Invalid website-grant kind: ${String(kind)}. Valid kinds: website, localSite`)
   })
 }

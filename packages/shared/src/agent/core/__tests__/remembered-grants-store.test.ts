@@ -294,8 +294,10 @@ describe('remembered grants store', () => {
 
       const records = store.listWebsiteGrants(ACCOUNT);
       expect(records).toHaveLength(2);
-      expect(records[0]).toMatchObject({ origin: 'https://app.example.test', category: 'script' });
-      expect(records[1]).toMatchObject({ origin: LOOPBACK });
+      // POO-474: each row names its tier explicitly (the settings page keys
+      // the delete call and the 本机页面 badge off `kind`).
+      expect(records[0]).toMatchObject({ kind: 'website', origin: 'https://app.example.test', category: 'script' });
+      expect(records[1]).toMatchObject({ kind: 'localSite', origin: LOOPBACK });
       expect(records[1]?.category).toBeUndefined();
 
       // The dedicated revoke path removes exactly the localSite record.
@@ -350,7 +352,7 @@ describe('remembered grants store', () => {
 
       const records = reader.listWebsiteGrants(ACCOUNT);
       expect(records).toHaveLength(1);
-      expect(records[0]).toMatchObject({ origin: ORIGIN, category: 'script', label: ORIGIN });
+      expect(records[0]).toMatchObject({ kind: 'website', origin: ORIGIN, category: 'script', label: ORIGIN });
       expect(typeof records[0]?.createdAt).toBe('number');
     });
 

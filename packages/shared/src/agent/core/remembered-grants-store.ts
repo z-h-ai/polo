@@ -235,6 +235,13 @@ export interface RemoveGrantKey {
 
 /** One settings-page website record (POO-474 consumes the listing). */
 export interface WebsiteGrantRecord {
+  /**
+   * Which persistent tier the row came from (POO-474: the settings page
+   * keys its delete call and its「本机页面」badge off this instead of
+   * inferring from `category` presence). `website` = 账号+网站+类别 forever
+   * grant; `localSite` = 账号+loopback origin, no category.
+   */
+  kind: 'website' | 'localSite';
   /** The site's http(s) origin (the persisted pattern). */
   origin: string;
   /**
@@ -540,11 +547,11 @@ export function createRememberedGrantsStore(options: CreateRememberedGrantsStore
         // the same settings-page listing (category-less rows).
         if (grant.kind === 'localSite') {
           if (websiteGrantOriginPattern(grant.pattern) === null) continue;
-          records.push({ origin: grant.pattern, label: grant.label, createdAt: grant.createdAt });
+          records.push({ kind: 'localSite', origin: grant.pattern, label: grant.label, createdAt: grant.createdAt });
           continue;
         }
         if (grant.kind !== 'website' || grant.category === undefined) continue;
-        records.push({ origin: grant.pattern, category: grant.category, label: grant.label, createdAt: grant.createdAt });
+        records.push({ kind: 'website', origin: grant.pattern, category: grant.category, label: grant.label, createdAt: grant.createdAt });
       }
       return records;
     },

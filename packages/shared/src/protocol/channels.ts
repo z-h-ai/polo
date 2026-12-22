@@ -505,6 +505,13 @@ export const RPC_CHANNELS = {
     // server — same routing class as sessions:respondToPermission.
     LIST_REMEMBERED_GRANTS: 'permissions:listRememberedGrants',
     DELETE_REMEMBERED_GRANT: 'permissions:deleteRememberedGrant',
+    // POO-474: the same section's「网站」group — the account-scoped
+    // website/localSite forever records and their dedicated revoke paths.
+    // Same routing class as LIST/DELETE_REMEMBERED_GRANT (the store lives on
+    // the session-owning server; the account is the server-side trusted
+    // login, never an RPC argument).
+    LIST_WEBSITE_GRANTS: 'permissions:listWebsiteGrants',
+    DELETE_WEBSITE_GRANT: 'permissions:deleteWebsiteGrant',
   },
   skills: {
     GET: 'skills:get',
