@@ -517,9 +517,13 @@ export function MarkdownFileEditor({ onEditorHandle }: MarkdownFileEditorProps) 
           value={sourceDraft}
           onChange={onSourceChange}
           onSelect={onSourceSelect}
-          disabled={!editableNow}
+          // D8 review: `readOnly`, not `disabled` — a disabled control does not
+          // dispatch select events, so the >512KB source-only capture state had
+          // NO selection capture (指着说 with a marked range). readOnly keeps
+          // the non-editable semantics while the select path stays live.
+          readOnly={!editableNow}
           spellCheck={false}
-          className="min-h-0 w-full flex-1 resize-none rounded-[6px] border border-border bg-background p-3 font-mono text-[12.5px] leading-5 text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-70"
+          className="min-h-0 w-full flex-1 resize-none rounded-[6px] border border-border bg-background p-3 font-mono text-[12.5px] leading-5 text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring read-only:opacity-70"
         />
       )}
     </div>

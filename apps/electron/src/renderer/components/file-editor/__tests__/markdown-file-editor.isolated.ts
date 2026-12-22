@@ -676,4 +676,52 @@ describe('POO-450 D8 (staging): the lease-held markdown face stays the capture s
     await act(async () => { h.handle.current?.selectRange(18, 18) })
     expect(h.context.current?.currentSelection).toBeNull()
   })
+
+  it('the read-only SOURCE face (guard-downgraded + held-by-other) stays readOnly (NOT disabled) and still captures source selections (D8 review)', async () => {
+    setEditLeaseClockForTests(new ManualClock())
+    // A guard-failing table (→ the source phase at mount) + a held lease
+    // (→ directEdit closed): the one realizable read-only SOURCE state —
+    // the textarea renders, the policy closes only direct edit (capture
+    // stays allowed; a >512KB+lease mount instead lands the read-only
+    // WYSIWYG face, directEditMode 'none').
+    const tableFile = '| a | b |\n| --- | --- |\n| 1 | 2 |\n'
+    const h = await mountMarkdownFileEditor({ fileContent: tableFile, leaseHeldByOther: true })
+
+    expect(h.textarea()).not.toBeNull()
+    expect(h.view.container.querySelector('[data-testid="markdown-guard-notice"]')?.textContent).toBe(
+      'fileEditor.md.guardDowngraded',
+    )
+
+    // D8 review: `readOnly`, NOT `disabled` — a disabled control never
+    // dispatches select events, so the read-only capture state had NO
+    // selection capture (指着说 dead in the source phase).
+    const area = h.textarea()!
+    expect(area.readOnly).toBe(true)
+    expect(area.disabled).toBe(false)
+
+    // A selection in the read-only source textarea lands in the U8 context
+    // ('| a | b |…' — "b" of the header row at offsets 6..7: line 1, col 7).
+    await act(async () => {
+      area.setSelectionRange(6, 7)
+      fireEvent.select(area)
+    })
+    const selection = h.context.current?.currentSelection as {
+      anchor: { kind: string; line: number; col: number }
+      text: string
+      format: string
+    } | null
+    expect(selection).not.toBeNull()
+    expect(selection?.text).toBe('b')
+    expect(selection?.anchor.kind).toBe('text')
+    expect(selection?.anchor.line).toBe(1)
+    expect(selection?.anchor.col).toBe(7)
+    expect(selection?.format).toBe('markdown')
+
+    // Collapse → clear.
+    await act(async () => {
+      area.setSelectionRange(6, 6)
+      fireEvent.select(area)
+    })
+    expect(h.context.current?.currentSelection).toBeNull()
+  })
 })
