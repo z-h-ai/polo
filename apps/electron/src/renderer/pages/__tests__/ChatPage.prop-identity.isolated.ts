@@ -116,6 +116,7 @@ const stableContextValue = {
   onMarkSessionRead: noop,
   onMarkSessionUnread: noop,
   onSetActiveViewingSession: noop,
+  onClearActiveViewingSession: noop,
   getDraft: () => undefined,
   hydrateDraftAttachments: async () => {},
   onInputChange: noop,

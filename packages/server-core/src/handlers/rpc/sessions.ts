@@ -783,20 +783,40 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
     'goalEnd',
   ])
 
-  // Session commands - consolidated handler for session operations
-  server.handle(RPC_CHANNELS.sessions.COMMAND, async (
-    ctx,
-    sessionId: string,
-    command: import('@polo-ai/shared/protocol').SessionCommand
-  ) => {
-    assertSessionScopeAllowed(sessionManager, sessionId, resolveCallerWorkspaceId(ctx))
-    // R38-3: post-authorization CAS before any command executes.
-    const commandScopeToken = captureCompleteTrustedSessionScopeToken(resolveCallerWorkspaceId(ctx))
-    assertSessionScopeTokenCurrent(commandScopeToken)
-    if (OFFLINE_MUTATING_COMMANDS.has(command.type)) {
-      assertOnlineBusinessSurface()
-    }
-    switch (command.type) {
+    // Session commands - consolidated handler for session operations
+    server.handle(RPC_CHANNELS.sessions.COMMAND, async (
+      ctx,
+      sessionId: string,
+      command: import('@polo-ai/shared/protocol').SessionCommand
+    ) => {
+      // [leak fix] P1-3: clearActiveViewing is allowed through BEFORE the
+      // session-scope assertion — the token CAS is safe by construction
+      // (scoped to the token's own binding, no session lookup needed) and the
+      // session may legitimately have been deleted while its view stayed
+      // registered. The workspace-context guard below still applies.
+      if (command.type === 'clearActiveViewing') {
+        const activeWorkspaceId = ctx.workspaceId
+          ?? (
+            ctx.webContentsId === null
+              ? null
+              : deps.windowManager?.getWorkspaceForWindow(ctx.webContentsId) ?? null
+          )
+        if (!activeWorkspaceId || command.workspaceId !== activeWorkspaceId) {
+          throw Object.assign(
+            new Error('Active session does not belong to the RPC client workspace'),
+            { code: 'workspace_context_mismatch' },
+          )
+        }
+        return sessionManager.clearActiveViewingSession(command.token, command.sessionId, command.workspaceId)
+      }
+      assertSessionScopeAllowed(sessionManager, sessionId, resolveCallerWorkspaceId(ctx))
+      // R38-3: post-authorization CAS before any command executes.
+      const commandScopeToken = captureCompleteTrustedSessionScopeToken(resolveCallerWorkspaceId(ctx))
+      assertSessionScopeTokenCurrent(commandScopeToken)
+      if (OFFLINE_MUTATING_COMMANDS.has(command.type)) {
+        assertOnlineBusinessSurface()
+      }
+      switch (command.type) {
       case 'flag':
         return sessionManager.flagSession(sessionId)
       case 'unflag':
@@ -839,8 +859,9 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
           // session-scoped mutations such as Creator Skill installation.
           bindClientActiveSession(ctx.clientId, activeWorkspaceId, sessionId)
         }
-        // Track which session user is actively viewing (for unread state machine).
-        return sessionManager.setActiveViewingSession(sessionId, command.workspaceId)
+        // Track which session user is actively viewing (shell-owned token
+        // registration, for unread state machine + viewing-leave ownership).
+        return sessionManager.setActiveViewingSession(sessionId, command.workspaceId, command.token)
       case 'setPermissionMode':
         return sessionManager.setSessionPermissionMode(sessionId, command.mode)
       case 'setThinkingLevel':

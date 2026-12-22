@@ -175,6 +175,7 @@ const shellValue = {
     onMarkSessionRead: noop,
     onMarkSessionUnread: noop,
     onSetActiveViewingSession: noop,
+    onClearActiveViewingSession: noop,
     onSessionStatusChange: noop,
     onDeleteSession: noopAsyncTrue,
     onRespondToPermission: noop,

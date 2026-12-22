@@ -558,7 +558,8 @@ export type SessionCommand =
   | { type: 'setSessionStatus'; state: SessionStatus }
   | { type: 'markRead' }
   | { type: 'markUnread' }
-  | { type: 'setActiveViewing'; workspaceId: string }
+  | { type: 'setActiveViewing'; token: string; workspaceId: string }
+  | { type: 'clearActiveViewing'; sessionId: string; token: string; workspaceId: string }
   | { type: 'setPermissionMode'; mode: PermissionMode }
   | { type: 'setThinkingLevel'; level: ThinkingLevel }
   | { type: 'updateWorkingDirectory'; dir: string }

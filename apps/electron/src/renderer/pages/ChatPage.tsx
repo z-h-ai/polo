@@ -111,7 +111,6 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     onRespondToQuestion,
     onMarkSessionRead,
     onMarkSessionUnread,
-    onSetActiveViewingSession,
     getDraft,
     hydrateDraftAttachments,
     onInputChange,
@@ -144,7 +143,6 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     isSearchModeActive,
     chatDisplayRef,
     onChatMatchInfoChange,
-    isFocusedPanel,
     filePreview,
     filePreviewVisible,
   } = useAppShellContext()
@@ -250,25 +248,14 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     }
   }, [sessionId, session])
 
-  // Track window focus state for marking session as read when app regains focus
-  const [isWindowFocused, setIsWindowFocused] = React.useState(true)
-  React.useEffect(() => {
-    window.electronAPI.getWindowFocusState().then(setIsWindowFocused)
-    const cleanup = window.electronAPI.onWindowFocusChange(setIsWindowFocused)
-    return cleanup
-  }, [])
-
-  // Track which session user is viewing (for unread state machine).
-  // This tells main process user is looking at this session, so:
-  // 1. If not processing → clear hasUnread immediately
-  // 2. If processing → when it completes, main process will clear hasUnread
-  // The main process handles all the logic; we just report viewing state.
-  React.useEffect(() => {
-    if (session && isWindowFocused && isFocusedPanel !== false) {
-      onSetActiveViewingSession(session.id)
-    }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [session?.id, isWindowFocused, isFocusedPanel, onSetActiveViewingSession])
+  // [leak fix] Viewing registration is SHELL-OWNED (AppShell watches
+  // navState.details — the authoritative "which chat view is displayed" —
+  // and is the single emitter). ChatPage used to emit setActiveViewing from a
+  // focus-gated effect (a blurred window pinned the old session) and
+  // clearActiveViewing from unmount (which never fires when ChatPage stays
+  // mounted 0x0 after "home") — both removed, along with the window-focus
+  // tracking that only fed them. ChatPage may stay mounted here; the shell
+  // decides who is "viewing".
 
   // Get pending permission and credential for this session
   const pendingPermission = usePendingPermission(sessionId)
