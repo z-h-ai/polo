@@ -52,6 +52,7 @@ perl -e 'alarm 2400; exec @ARGV' bun apps/electron/e2e/poo450-universal-editor/r
 | `UEE-04` | 04 | mini-input.ts | 选区→小输入框；10 行真实键入；Shift+回车换行不误发；回车发送→pending 卡 + 桥接日志带第 8 参（fileEdit.target + fileSelectionReferences）；5s 无结果→「助手没有改文件」 |
 | `UEE-06` | 06 | checklist.ts | **真实引擎** apply 6 处 whole-file 替换 + 合成事件带真实 records→结果卡→对照→安静标记点开清单（6 行全勾）→取消两处→「撤销未勾选的（2）」一次 applyEdits(reason undo)→盘上恰好还原那两处、其余 4 处保留 |
 | `UEE-07` | 07 | checklist.ts（与 06 同流） | 「全部撤销」→盘上逐字节还原初始内容；安静标记归零隐藏 |
+| `UEE-06-DIAG` | — | checklist-diag.ts（status manual，显式跑） | 诊断：第二个勾选框点击折叠定责——坐标点击（elementFromPoint 前后取证）vs 可信 DOM click（el.click()，无 pointer 事件），window 捕获层 instrumentation 全程记录目标链；结论进 EVIDENCE §2.1 |
 | `UEE-08` | 08 | quiet-undo.ts | office 改动集栈：pptx 第 3 页标题真实引擎改写（需 office 运行时）→安静标记 1 处→真实 ⌘Z→恰好一条 applyEdits(undo)→标题还原、标记消失；**引擎不可用时**为生产正确的失败分支：失败卡 + 无标记 + ⌘Z 捕获门负断言（两条分支都记 `engineAvailable` 证据，不 skip） |
 | `UEE-12` | 12 | markdown-direct.ts | 点进正文→真实打字→1s 已保存 + 盘上落字；⌘Z（contentEditable 内=编辑器自身撤销）→还原再写回；切源码/切回所见即所得往返一致；未编辑的文件零写回 |
 | `UEE-13` | 13 | markdown-direct.ts | 真实双击选词→格式条加粗→`**roadmap**` 自动保存；标题级别 select 用真实键盘步进（Esc 收起原生弹层 + 方向键）→`### ` 自动保存 |

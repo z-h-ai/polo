@@ -23,9 +23,12 @@ export interface Scenario {
   title: string
   unit: string
   /** 'implemented' runs in the default set; 'defined' is a placeholder that
-   * fails loudly when explicitly selected. U14 ships everything implemented —
-   * this harness never skips. */
-  status: 'implemented' | 'defined'
+   * fails loudly when explicitly selected; 'manual' (UEE-06-DIAG precedent)
+   * is an explicit-run-only diagnostic — never in the default set, selected
+   * by id (POO450_SCENARIOS=UEE-06-DIAG) when its evidence is needed. U14
+   * acceptance scenarios ship everything implemented — this harness never
+   * skips. */
+  status: 'implemented' | 'defined' | 'manual'
   run: (ctx: ScenarioContext) => Promise<void>
 }
 

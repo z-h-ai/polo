@@ -99,21 +99,48 @@ UEE-22（清单 30 处滚动）按 README 口径由 UEE-06 的清单断言 + U9 
 
 ## 2.1 排查中的已知产品观察（不改产品，仅记录）
 
-- **UEE-06 双击勾选框的整面收起**：第二次勾选框点击（含可信 DOM click 实
-  验）会把结果卡+清单整个收回到安静标记 chip——首跑后期两种注入方式都复
-  现，最终流程以「先点 ✕ 关对照、再按 DOM 序两次勾选」的顺序稳定通过
-  （多次复跑全绿）。若产品侧认为「点第二个勾选框不应收回面板」，值得产品
-  复核；harness 已按稳定顺序锁定口径，不构成场景阻塞。
+- **UEE-06 双击勾选框的整面收起——已定责（2026-12-22 诊断场景
+  UEE-06-DIAG，run-20261222-074135-67147 / run-20261222-074543-25792，
+  两轮一致）**：首跑/ staging 曾观察到「清单里点第二个勾选框 → 结果卡+
+  清单整个收回到安静标记」。诊断场景 `checklist-diag.ts`（status
+  'manual'，显式 `POO450_SCENARIOS=UEE-06-DIAG`，不进默认全集）按 UEE-06
+  同一装配（applyAndInject 六处 → 结果卡 → 安静标记点开清单，6 行全勾）
+  对「第二个勾选框点击」做三种注入取证，每腿前后各记
+  getBoundingClientRect + document.elementFromPoint 目标链 + 清单存活，
+  window 级捕获层 instrumentation（pointerdown/mousedown/click 等，
+  isTrusted/defaultPrevented/目标链）全程在场：
+  - **坐标点击腿**：读点 (987,649) 的 elementFromPoint 链命中
+    `BUTTON[file-editor-ai-review-check]`（inPanel=true，inCard=true），
+    真实 trusted pointerdown（isTrusted=true, inCard=true,
+    defaultPrevented=false）落点在面板内；点击后面板仍在（reviewPanel=1），
+    勾选翻转生效（unchecked=1），安静标记未回归。
+  - **可信 DOM click 腿**：`el.click()` 只发单一 click（isTrusted=false，
+    脚本直发）、无任何 pointer 事件——outside-pointerdown 保护机制上不可
+    能触发；点击后面板仍在，勾选翻转生效。
+  - **结论（定责）**：两腿均不折叠 → **harness 伪影 / 首跑脆弱序列瞬态，
+    产品无缺陷证据**。坐标点击被证明精确命中面板内勾选框（排除「坐标漂移
+    落到面板外触发设计内点外面收起」在当前装配下的存在），可信 click 也不
+    折叠（排除产品缺陷分支）。首跑观察与其已记录的 brittleness 韧性循环
+    （首跑口径修正 17）同源：脆弱序列下的瞬态，现行稳定顺序多次复跑全绿。
+    若该现象再现，同一场景（显式跑）会自动产出折叠腿的 pointerdown 目标链
+    与 defaultPrevented 状态，定责结论随之翻转。
 - **UEE-13 原生 select 的 macOS 键盘不可达**：OS 弹层吃掉一切注入键（限制
   而非缺陷；产品如需键盘可达可考虑自定义下拉）。
+- **宿主页与 POO-449 修复的构建兼容**：57d94dbe0 让 useAreaFindBar 读
+  `process.platform`，宿主页面主世界无 `process`（sandbox 窗口），页面
+  加载即整页崩溃。harness 侧 build.mjs 以 build-time define 烘入平台
+  （仓库既有 build:main esbuild --define 同款纪律），产品代码不动；生产
+  renderer bundle 的同一引用需产品侧跟进（见 poo449 EVIDENCE §9.2）。
 
 ## 3. 跑法
 
 ```sh
-# 全部 UEE 场景（默认 = 全部 implemented，现含 UEE-07）
+# 全部 UEE 场景（默认 = 全部 implemented，现含 UEE-07；诊断场景 UEE-06-DIAG 不在内）
 bun apps/electron/e2e/poo450-universal-editor/run.mjs
 # 单场景
 POO450_SCENARIOS=UEE-08 bun apps/electron/e2e/poo450-universal-editor/run.mjs
+# 诊断场景（UEE-06-DIAG，status manual：显式跑，勾选框折叠定责取证）
+POO450_SCENARIOS=UEE-06-DIAG bun apps/electron/e2e/poo450-universal-editor/run.mjs
 # harness 类型检查（poo450 + poo449）
 cd apps/electron && ../../node_modules/.bin/tsc --noEmit -p e2e/poo450-universal-editor/tsconfig.harness.json && ../../node_modules/.bin/tsc --noEmit -p e2e/poo449-pane-view/tsconfig.harness.json
 ```

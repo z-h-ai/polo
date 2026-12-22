@@ -305,6 +305,15 @@ const dedupe = ['react', 'react-dom']
 // lane; poo449 parity). Default OFF: production semantics.
 const reactDevDefine = process.env.POO450_REACT_DEV === '1' ? { 'process.env.NODE_ENV': '"development"' } : {}
 
+// 57d94dbe0（POO-449 UEV-11）让 useAreaFindBar 在 renderer 里直接读
+// `process.platform`——本 harness 的宿主页面也挂 RightSidebarPane，主世界无
+// `process`（sandbox 窗口；非 sandbox + contextIsolation 主世界同样没有，
+// 本机探针双向实测），页面加载即整页崩溃。对齐仓库 build-time define 纪律
+// （build:main 的 esbuild --define:process.env.*）：build 时平台烘进 bundle，
+// 产品代码不动（生产 renderer bundle 的同一引用是否需要产品侧跟进，见
+// poo449 EVIDENCE 的记录）。
+const rendererDefine = { ...reactDevDefine, 'process.platform': JSON.stringify(process.platform) }
+
 // 1. Host page: production TabShell + AppShell + the file preview/editor
 //    surfaces over the IPC fixture, with production styles. Rebuilt on EVERY
 //    run — a stale host page is what later scenarios would test unnoticed.
@@ -315,7 +324,7 @@ await viteBuild({
   worker: { format: 'es' },
   plugins: [poloResolver, react(), tailwind(), worktreeOnlyAssertionVite()],
   resolve: { alias, dedupe },
-  define: reactDevDefine,
+  define: rendererDefine,
   build: {
     target: 'esnext',
     outDir: join(build, 'pages', 'host'),
@@ -336,7 +345,7 @@ await viteBuild({
   worker: { format: 'es' },
   plugins: [poloResolver, react(), tailwind(), officeXlsxWorkerPlugin(), worktreeOnlyAssertionVite()],
   resolve: { alias, dedupe },
-  define: reactDevDefine,
+  define: rendererDefine,
   build: {
     target: 'esnext',
     outDir: join(build, 'renderer'),
