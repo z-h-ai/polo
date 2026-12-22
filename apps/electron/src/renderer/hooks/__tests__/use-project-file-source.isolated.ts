@@ -446,6 +446,49 @@ describe('POO-450 U13: the version recheck gains includeEditLease + the dirty gu
     resetU13State()
   })
 
+  it('R3 review (D1 B-side): a NEVER-published viewer copy meets a newer version with a REAL checksum → clean auto-rebind (was: 恒 dirty → three-option)', async () => {
+    resetU13State()
+    // A pure viewer copy bound at v3 — the registry baseline carries the REAL
+    // v3 checksum (the describe rev); this renderer never published anything,
+    // so B never sees the assistant's file_edit_result. (Every earlier case
+    // answered checksumSha256: null, which is why the bug hid.)
+    registry.register(BOUND_PATH)
+    registry.markLoaded(BOUND_PATH, { content: 'v3 bytes\n', rev: 'c'.repeat(64), eol: 'lf', bom: false, describe: null })
+    projectFileSync.attachProjectFileSync(BOUND_PATH, { workspaceId: 'ws-1', productSpaceId: 'ps-1', projectId: 'pj-1', assetId: 'asset-1' })
+    // A colleague published v4; the recheck's read answers its real checksum.
+    assetQueue = [{ asset: { current: { version: 4, checksumSha256: 'd'.repeat(64) }, revision: 61, trashedAt: null } }]
+    fetchQueue = [{ path: BOUND_PATH, version: 4, name: '报表.md', reused: false }]
+    await renderAndWaitPhase(boundTab(), 'ready')
+    // No local bytes → the silent 换新 path (the copy matched the version it
+    // confirmed); the three-option never fires, the copy re-downloads.
+    await waitFor(() => expect(fetchCalls).toHaveLength(1))
+    expect(openFileCalls).toHaveLength(1)
+    const snapshot = projectFileSync.getSnapshot(BOUND_PATH)
+    expect(snapshot?.incoming ?? null).toBeNull()
+    expect(snapshot?.updatedFlashAt).not.toBeNull()
+    resetU13State()
+  })
+
+  it('R3 review (D1 B-side): a never-published copy with locally SAVED bytes meets a newer version → three-option (真有本地字节)', async () => {
+    resetU13State()
+    registry.register(BOUND_PATH)
+    registry.markLoaded(BOUND_PATH, { content: 'v3 bytes\n', rev: 'c'.repeat(64), eol: 'lf', bom: false, describe: null })
+    projectFileSync.attachProjectFileSync(BOUND_PATH, { workspaceId: 'ws-1', productSpaceId: 'ps-1', projectId: 'pj-1', assetId: 'asset-1' })
+    // A previous recheck confirmed the v3 checksum to THIS copy…
+    projectFileSync.noteServerAsset(BOUND_PATH, { revision: 50, version: 3, checksumSha256: 'c'.repeat(64) })
+    // …then the user saved local bytes (a write that has not published).
+    registry.markLoaded(BOUND_PATH, { content: 'my local edit\n', rev: 'e'.repeat(64), eol: 'lf', bom: false, describe: null })
+    assetQueue = [{ asset: { current: { version: 4, checksumSha256: 'd'.repeat(64) }, revision: 61, trashedAt: null } }]
+    await renderAndWaitPhase(boundTab(), 'ready')
+    // The disk rev differs from the copy's OWN confirmed checksum → real
+    // local-only bytes → the three-option owns the decision; no overwrite.
+    await waitFor(() => expect(projectFileSync.getSnapshot(BOUND_PATH)?.incoming?.version).toBe(4))
+    expect(projectFileSync.getSnapshot(BOUND_PATH)?.incoming?.revision).toBe(61)
+    expect(fetchCalls).toHaveLength(0)
+    expect(openFileCalls).toHaveLength(0)
+    resetU13State()
+  })
+
   it('the 60s periodic timer re-runs the recheck after the dedup window', async () => {
     resetU13State()
     const realNow = Date.now

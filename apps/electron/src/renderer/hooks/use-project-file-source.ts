@@ -394,6 +394,13 @@ export function useProjectFileSource({ tab, sessionId, workspaceId }: UseProject
       })
       if (disposedRef.current) return
       const boundPath = currentTab.url
+      // R3 review fix: capture what the server confirmed to THIS copy BEFORE
+      // the noteServerAsset call below refreshes the knowledge —
+      // hasUnpublishedLocalWrite's never-published branch compares the local
+      // rev against THIS, not against the checksum this very read just
+      // learned (that comparison flagged every clean viewer copy as
+      // local-only bytes the moment anyone else published a newer version).
+      const confirmedServerChecksumBefore = projectFileSync.confirmedServerChecksumOf(boundPath)
       const revision = typeof detail.asset.revision === 'number' ? detail.asset.revision : null
       const serverVersion = detail.asset.current.version
       const checksum = detail.asset.current.checksumSha256
@@ -417,7 +424,7 @@ export function useProjectFileSource({ tab, sessionId, workspaceId }: UseProject
       const dirty = fileEditorRegistry.hasUnwrittenChanges(
         fileEditorRegistry.getWrittenBaseline(boundPath)?.content ?? null,
         fileEditorRegistry.getPendingContent(boundPath),
-      ) || projectFileSync.hasUnpublishedLocalWrite(boundPath)
+      ) || projectFileSync.hasUnpublishedLocalWrite(boundPath, confirmedServerChecksumBefore)
       if (dirty) {
         // A pending publish conflict/incoming decision owns the file — do
         // not stack a second card on it.

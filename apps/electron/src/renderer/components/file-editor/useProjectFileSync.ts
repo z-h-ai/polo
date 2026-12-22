@@ -346,6 +346,20 @@ export function noteServerAsset(realPath: string, knowledge: ServerAssetKnowledg
 }
 
 /**
+ * The server checksum THIS copy last CONFIRMED (the previous recheck's read;
+ * null before the first). R3 review fix (D1 只修一半): runRecheck captures it
+ * BEFORE `noteServerAsset` refreshes the knowledge — the never-published
+ * dirty comparison must judge 「本地字节 vs 我确认过的服务器版本」, not
+ * 「本地字节 vs 刚在服务器上出现的新版本」. Against the refreshed checksum
+ * every clean viewer copy (B 端收不到 file_edit_result，lastPublishedRev 恒
+ * null) read dirty the moment anyone else published — the three-option fired
+ * instead of the silent 换新.
+ */
+export function confirmedServerChecksumOf(realPath: string): string | null {
+  return entries.get(realPath)?.knownServerChecksum ?? null
+}
+
+/**
  * D1 (staging acceptance): the assistant's own `edit_file_at` turn WROTE AND
  * PUBLISHED these bytes from the trusted side — the `file_edit_result`
  * event's `rev` is the checksum of v(N+1), which the server now holds. The
@@ -423,7 +437,7 @@ export function actionSeqOf(realPath: string): number {
  * unpublished content (it raises the three-option instead — the decision is
  * the user's, never a silent discard).
  */
-export function hasUnpublishedLocalWrite(realPath: string): boolean {
+export function hasUnpublishedLocalWrite(realPath: string, confirmedServerChecksum?: string | null): boolean {
   const entry = entries.get(realPath)
   if (!entry?.project) return false
   if (entry.conflict || entry.incoming) return true // a decision owns the file
@@ -431,9 +445,14 @@ export function hasUnpublishedLocalWrite(realPath: string): boolean {
   const writtenRev = fileEditorRegistry.getSnapshot(realPath)?.lastWrittenRev ?? null
   if (writtenRev === null) return false
   if (entry.lastPublishedRev !== null && writtenRev !== entry.lastPublishedRev) return true
-  // No publish knowledge yet (never published from here): compare against the
-  // server checksum the recheck learned — a mismatch means local-only bytes.
-  if (entry.lastPublishedRev === null && entry.knownServerChecksum && writtenRev !== entry.knownServerChecksum) return true
+  // No publish knowledge yet (never published from here): compare the disk
+  // rev against the server checksum THIS COPY last confirmed — the recheck
+  // passes its PRE-read knowledge (R3 review fix). Omitted (other callers)
+  // falls back to the last-known server checksum as before. A copy that
+  // never confirmed a server checksum (first recheck) asserts nothing: its
+  // bytes came from the server, so there is no local-write evidence.
+  const confirmed = confirmedServerChecksum !== undefined ? confirmedServerChecksum : entry.knownServerChecksum
+  if (confirmed && writtenRev !== confirmed) return true
   return false
 }
 
