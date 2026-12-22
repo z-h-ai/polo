@@ -11,7 +11,9 @@
  * project-skills、project-prompts、automations、onboarding、product-space、
  * messaging、workspace、support、apisetup、settings、tab-browser 十二棵树 +
  * projects/ProjectSettingsView.tsx + pages/ChatPage.tsx + pages/settings/** +
- * pages/SkillInfoPage.tsx + App.tsx + utils/session.ts。
+ * pages/SkillInfoPage.tsx + App.tsx + utils/session.ts。POO-453 复审小尾巴：
+ * 与 hardcoded-color-guard 扫描面同步——projects / files / markdown /
+ * preview / app-menu / icons 六棵树与 components 根文件。
  *
  * 永久排除（Plan 审查修正节 D7；Q18 死代码不改不删）：
  * - `__tests__` 自身（契约测试断言合法引用旧类名字面量）；
@@ -151,7 +153,22 @@ const WALK_DIRS = [
   'apisetup',
   'settings',
   'tab-browser',
+  // POO-453 复审小尾巴：与 hardcoded-color-guard 的扫描面同步六棵树。
+  'projects',
+  'files',
+  'markdown',
+  'preview',
+  'app-menu',
+  'icons',
 ].map(d => join(C, d))
+
+/** components 根文件（POO-453 复审小尾巴：与颜色守卫同步入扫描面）。 */
+function walkComponentsRoot(): string[] {
+  return readdirSync(C)
+    .filter(entry => /\.(ts|tsx)$/.test(entry))
+    .map(entry => join(C, entry))
+}
+
 const SINGLE_FILES = [
   join(C, 'projects/ProjectSettingsView.tsx'),
   join(RENDERER, 'pages/ChatPage.tsx'),
@@ -160,6 +177,9 @@ const SINGLE_FILES = [
   join(RENDERER, 'pages/SkillInfoPage.tsx'),
   join(RENDERER, 'App.tsx'),
   join(RENDERER, 'utils/session.ts'),
+  // POO-453 复审小尾巴：components 根文件（projects/ProjectSettingsView.tsx
+  // 已单列，根文件遍历会重复覆盖同一文件，等值断言不受影响）。
+  ...walkComponentsRoot(),
 ]
 
 function walkSettingsPages(): string[] {

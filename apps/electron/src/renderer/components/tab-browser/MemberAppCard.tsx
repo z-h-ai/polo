@@ -128,7 +128,9 @@ export function MemberAppCard({
         }
       >
         {running && (
-          <span className="inline-flex min-h-[20px] items-center gap-[5px] whitespace-nowrap rounded-sm bg-info/10 px-[7px] text-[14px] font-medium text-info">
+          // D3 复审小尾巴：徽章文字 text-info-text；运行中的点位是显式
+          // bg-info 色块，保留不动。
+          <span className="inline-flex min-h-[20px] items-center gap-[5px] whitespace-nowrap rounded-sm bg-info/10 px-[7px] text-[14px] font-medium text-info-text">
             <span className="size-[5px] rounded-full bg-info" aria-hidden="true" />
             {t('homeApps.status.running')}
           </span>

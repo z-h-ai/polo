@@ -3289,7 +3289,9 @@ function MessageBubble({
           <div className="text-xs text-info/50 mb-0.5 font-semibold">
             Warning
           </div>
-          <p className="text-sm text-info">{message.content}</p>
+          {/* D3 复审小尾巴：警告正文文字 text-info-text；上方 text-info/50
+          小标签（半透明装饰字）与 bg-info/10 色块不动。 */}
+          <p className="text-sm text-info-text">{message.content}</p>
         </div>
       </div>
     )

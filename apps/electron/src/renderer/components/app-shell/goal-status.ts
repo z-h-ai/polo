@@ -52,11 +52,12 @@ export const GOAL_BADGE_META: Record<GoalBadgeState, GoalBadgeMeta> = {
   },
   'paused-no-progress': {
     labelKey: 'goal.statusPausedNoProgress',
-    className: 'bg-info/10 text-info',
+    // D3 复审小尾巴：徽章承载文字（裸 text-info 浅色 2.08:1 不达标）。
+    className: 'bg-info/10 text-info-text',
   },
   'paused-restart-required': {
     labelKey: 'goal.statusPausedRestartRequired',
-    className: 'bg-info/10 text-info',
+    className: 'bg-info/10 text-info-text',
   },
   paused: {
     labelKey: 'goal.statusPaused',

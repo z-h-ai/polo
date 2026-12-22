@@ -154,7 +154,7 @@ export function ProductSpaceSwitchDialog() {
                           ? 'text-[14px] font-medium text-destructive'
                           : status === 'stopped'
                             ? 'text-[14px] font-medium text-success'
-                            : 'text-[14px] font-medium text-info'
+                            : 'text-[14px] font-medium text-info-text'
                       }
                     >
                       {status === 'failed'
