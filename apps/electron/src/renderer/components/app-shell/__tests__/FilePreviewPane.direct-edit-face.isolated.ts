@@ -121,7 +121,14 @@ describe('POO-450 U10 pane dispatch (接线)', () => {
     installElectronApi({ [MD_PATH]: MD_SOURCE })
     const view = await mountPane({ state: { type: 'markdown', filePath: MD_PATH, content: MD_SOURCE }, withHost: true })
 
-    expect(view.container.querySelector('[data-testid="markdown-file-editor"]')).not.toBeNull()
+    // F1 懒加载边界：编辑面经 React.lazy 首载，冷进程下 chunk 解析不在同步
+    // 帧内完成（Suspense 先出 Spinner）——轮询到面落位再断言。
+    let face: Element | null = null
+    for (let i = 0; i < 100 && !face; i++) {
+      face = view.container.querySelector('[data-testid="markdown-file-editor"]')
+      if (!face) await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+    expect(face).not.toBeNull()
     expect(view.container.querySelector('[data-testid="markdown-file-editor-loading"]')).toBeNull()
     expect(view.container.querySelector('[data-testid="format-strip"]')).not.toBeNull()
     // The pane chrome stayed: the file preview pane testid + header badge.

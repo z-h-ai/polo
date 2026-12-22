@@ -426,6 +426,8 @@ export function OfficePreview({ kind, bytes, fileName, isDark, onClose, onOpenLi
         <MoveHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
         {t('overlay.fitWidth')}
       </button>
+      <button
+        type="button"
         data-testid="office-prev-slide"
         aria-label={t('viewer.prevSlide')}
         title={t('viewer.prevSlide')}

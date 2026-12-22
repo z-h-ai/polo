@@ -222,8 +222,13 @@ export function ProjectFileLibraryBase({ scope, active = true, uploadSignal = 0,
 
   // POO-449 U2: the no-session preview overlay (ViewportPortal body float)
   // registers while `preview` is open — the surface owner closes through the
-  // same `setPreview(null)` the overlay's own onClose runs.
-  useRegisterBodyLayer(preview !== null, () => setPreview(null), 'ProjectFileLibraryPreview')
+  // same `setPreview(null)` the overlay's own onClose runs. The close callback
+  // is useCallback-stable: the body-layer registration effect keys on it, and
+  // a fresh closure per render re-registered (and re-rendered consumers) every
+  // pass — breaking the POO-421 memo bail-out for this component
+  // (ChatDisplay.static-siblings isolated caught it on the release merge).
+  const closePreviewForBodyLayer = React.useCallback(() => setPreview(null), [])
+  useRegisterBodyLayer(preview !== null, closePreviewForBodyLayer, 'ProjectFileLibraryPreview')
 
   /* ── POO-328: the merged facts half (hook + filter state) ─────────────── */
 

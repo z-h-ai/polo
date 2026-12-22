@@ -69,9 +69,25 @@ mock.module('@polo-ai/ui', async () => {
     Markdown: () => null,
     classifyFile: real.classifyFile,
     isPreviewableFileName: real.isPreviewableFileName,
+    // v0.88.0 合并后 ProjectFileViewer 从桶里引 legacyOfficeKind（旧格式转换
+    // 分派）——本测的图不覆盖旧格式面，恒 null 让转换分支不进。
+    legacyOfficeKind: () => null,
     OfficePreview: () => null,
     OfficeTextVersion: () => null,
     usePlatform: () => ({ onOpenFileExternal: async () => {}, onRevealInFinder: async () => {} }),
+    // v0.88.0 合并后 lib/error-reporting 链路从同桶引 chunk 助手——链接期桩
+    // （本套件不触发上报）。
+    loadChunkWithFreshUrl: (loader: () => Promise<unknown>) => loader(),
+    pickChunkExport: (module: Record<string, unknown>, name: string) => module[name],
+    // 同链还挂 U9 改动高亮助手与预览组件——链接期桩（本套件不读它们）。
+    applyChangeHighlights: () => {},
+    clearChangeHighlights: () => {},
+    ensureFileEditorHighlightStyles: () => {},
+    findTextRange: () => null,
+    revealTextRange: () => {},
+    PdfPagedViewer: () => null,
+    ViewerStateKeyProvider: ({ children }: { children?: unknown }) => children ?? null,
+    Spinner: () => null,
   }
 })
 // Radix dropdown/portal vocabulary — inert stand-ins keep every menu item in
