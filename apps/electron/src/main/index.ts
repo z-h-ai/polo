@@ -2177,6 +2177,9 @@ process.on('SIGTERM', () => {
     return
   }
   mainLog.info('SIGTERM received, quitting gracefully')
+  // POO-469：SIGTERM 是外部停机（DMG 安装器停旧实例/系统关停），无人应答确认框——
+  // 自动放行（一次性标记，被 gate 读取即消费），清理链照跑、被掐断会话照写记录。
+  markQuitAutoConfirmed()
   setTimeout(() => {
     mainLog.warn('SIGTERM graceful quit did not settle within 4s, forcing exit', {
       reason: 'sigterm_grace_timeout',
