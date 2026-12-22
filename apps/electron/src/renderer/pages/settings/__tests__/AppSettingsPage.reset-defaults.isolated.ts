@@ -144,7 +144,8 @@ let failPermissionDefaultsWrite = false
 
 function setElectronApi(): void {
   ;(window as unknown as { electronAPI: Record<string, unknown> }).electronAPI = {
-    getKeepAwakeWhileRunning: async () => !configReset,
+    // POO-469: the shipped default is ON, so the non-default device row is OFF.
+    getKeepAwakeWhileRunning: async () => configReset,
     getLaunchAtLogin: async () => (configReset ? { supported: true, enabled: false } : { supported: true, enabled: true }),
     getNetworkProxySettings: async () => (configReset ? { enabled: false } : { enabled: true, httpProxy: 'http://proxy:8080' }),
     getRuntimeEnvironment: () => 'electron',
@@ -167,7 +168,7 @@ function setElectronApi(): void {
 
 async function renderPage(): Promise<void> {
   render(createElement(I18nextProvider, { i18n }, createElement(AppSettingsPage) as ReactElement))
-  await screen.findByTestId('toggle:Keep screen awake')
+  await screen.findByTestId('toggle:Prevent sleep while tasks run')
   await act(async () => {})
 }
 
@@ -254,8 +255,9 @@ describe('M3: a partial failure still leaves every row in sync with the ACTUAL c
     failPermissionDefaultsWrite = true
     await renderPage()
 
-    // Before the reset the device rows are non-defaults.
-    expect(screen.getByTestId('toggle:Keep screen awake').getAttribute('data-checked')).toBe('true')
+    // Before the reset the device rows are non-defaults (keep-awake's
+    // POO-469 default is ON, so its non-default row reads OFF).
+    expect(screen.getByTestId('toggle:Prevent sleep while tasks run').getAttribute('data-checked')).toBe('false')
     expect(screen.getByTestId('toggle:Launch at login').getAttribute('data-checked')).toBe('true')
     expect(screen.getByTestId('toggle:Use proxy').getAttribute('data-checked')).toBe('true')
 
@@ -266,7 +268,7 @@ describe('M3: a partial failure still leaves every row in sync with the ACTUAL c
     expect(toastSuccesses).toEqual([])
     // …but the config side already reset: the `finally` re-read makes every
     // row follow the ACTUAL config (no「看着没改其实改了」the other way round).
-    expect(screen.getByTestId('toggle:Keep screen awake').getAttribute('data-checked')).toBe('false')
+    expect(screen.getByTestId('toggle:Prevent sleep while tasks run').getAttribute('data-checked')).toBe('true')
     expect(screen.getByTestId('toggle:Launch at login').getAttribute('data-checked')).toBe('false')
     expect(screen.getByTestId('toggle:Use proxy').getAttribute('data-checked')).toBe('false')
     expect(store.get(notificationsEnabledAtom)).toBe(true)
