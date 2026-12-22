@@ -358,6 +358,7 @@
   "browserAuthorization.outcomeTitle": "核对操作结果",
   "browserAuthorization.scope.alwaysAsk": "这类操作每次都会询问",
   "browserAuthorization.scope.once": "仅这一次，不会记住",
+  "browserAuthorization.scope.rememberable": "「允许一次」只管本次；「这次对话都允许」管本次对话；「始终允许」以后都不问这个网站的这类操作，可在 设置 → 权限 收回",
   "browserAuthorization.scope.turnAndSession": "“允许”本轮有效，“始终允许”本会话内不再询问这个页面",
   "browserAuthorization.title": "确认浏览器操作",
   "browserDownload.completed": "已下载「{{filename}}」",

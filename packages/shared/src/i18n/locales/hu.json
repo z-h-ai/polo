@@ -358,6 +358,7 @@
   "browserAuthorization.outcomeTitle": "Eredmény ellenőrzése",
   "browserAuthorization.scope.alwaysAsk": "Az ilyen műveleteket minden alkalommal meg kell erősíteni",
   "browserAuthorization.scope.once": "Csak ez az egyszer; nem lesz megjegyezve",
+  "browserAuthorization.scope.rememberable": "Az „Egyszeri engedélyezés” csak erre az egyre él; az „Engedélyezés erre a beszélgetésre” a beszélgetésre él; a „Mindig engedélyezés” többé nem kérdezi rá az ilyen műveletre ezen az oldalon — a Beállítások → Engedélyek pontban vonható vissza",
   "browserAuthorization.scope.turnAndSession": "Az „Engedélyezés” erre a körre szól; az „Engedélyezés mindig” ezen belül többé nem kérdez rá erre az oldalra",
   "browserAuthorization.title": "Böngészőművelet megerősítése",
   "browserDownload.completed": "„{{filename}}” letöltve",

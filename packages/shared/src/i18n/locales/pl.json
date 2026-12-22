@@ -358,6 +358,7 @@
   "browserAuthorization.outcomeTitle": "Sprawdź wynik działania",
   "browserAuthorization.scope.alwaysAsk": "Ten rodzaj działania jest potwierdzany za każdym razem",
   "browserAuthorization.scope.once": "Tylko ten raz; nie zostanie zapamiętane",
+  "browserAuthorization.scope.rememberable": "„Zezwól raz” dotyczy tylko tej jednej czynności; „Zezwól w tej rozmowie” dotyczy tej rozmowy; „Zawsze zezwalaj” nie pyta ponownie o ten rodzaj czynności na tej stronie — można cofnąć w Ustawienia → Uprawnienia",
   "browserAuthorization.scope.turnAndSession": "„Zezwól” obowiązuje w tej turze; „Zezwalaj zawsze” przestaje pytać o tę stronę w tej sesji",
   "browserAuthorization.title": "Potwierdź działanie przeglądarki",
   "browserDownload.completed": "Pobrano „{{filename}}”",

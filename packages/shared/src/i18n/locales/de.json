@@ -358,6 +358,7 @@
   "browserAuthorization.outcomeTitle": "Ergebnis der Aktion prüfen",
   "browserAuthorization.scope.alwaysAsk": "Diese Art von Aktion wird jedes Mal bestätigt",
   "browserAuthorization.scope.once": "Nur dieses eine Mal; wird nicht gemerkt",
+  "browserAuthorization.scope.rememberable": "„Einmal erlauben“ gilt nur für dieses eine Mal; „Für diesen Chat erlauben“ gilt für diesen Chat; „Immer erlauben“ fragt diese Art von Aktion auf dieser Website nicht mehr — widerrufbar unter Einstellungen → Berechtigungen",
   "browserAuthorization.scope.turnAndSession": "„Erlauben“ gilt für diese Runde; „Immer erlauben“ fragt in dieser Sitzung nicht mehr nach dieser Seite",
   "browserAuthorization.title": "Browseraktion bestätigen",
   "browserDownload.completed": "„{{filename}}\" heruntergeladen",

@@ -436,6 +436,26 @@ function externalCardFactRows(facts: BrowserActionFacts, main: BrowserActionMain
         rows.push({ key: 'frame', value: new URL(facts.frameUrl).host });
     return rows;
 }
+/** POO-473 交付物 3（凭证打码）：the mask shown wherever a credential card's
+ *  input value would appear — main sentence, technical-details command and the
+ *  legacy fields command row all derive from the masked parts, so the
+ *  plaintext never reaches the card face. Presentation ONLY: the digest, the
+ *  model signal and the dispatcher keep the original parts. */
+const CREDENTIAL_VALUE_MASK = '●●●●●●●●';
+function maskCredentialParts(parts: string[], isCredentialTarget: boolean): string[] {
+    if (!isCredentialTarget)
+        return parts;
+    const verb = parts[0]?.toLowerCase() ?? '';
+    // The value-carrying verbs: fill keeps its target ref, type/paste/select
+    // collapse to verb (+ref) + the single mask token — the same shape the
+    // runtime's parameter views (fillInputValue/typedInputText/
+    // selectInputValue) read the value from.
+    if (verb === 'fill' || verb === 'select')
+        return [parts[0]!, parts[1] ?? '', CREDENTIAL_VALUE_MASK];
+    if (verb === 'type' || verb === 'paste')
+        return [parts[0]!, CREDENTIAL_VALUE_MASK];
+    return parts;
+}
 /** POO-400 rule 8/9: the external card — plain-language main sentence, fact
  *  rows, the FULL original command in the details, `once` scope only (no
  *  session grant is ever offered or written for an external page).
@@ -835,6 +855,11 @@ export class BrowserActionAuthorization {
             : verb === 'type' || verb === 'paste' ? typedInputText(parts)
                 : verb === 'select' ? selectInputValue(parts)
                     : '';
+        // POO-473 交付物 3（打码）：凭证卡（密码/验证码目标，或即将输入的值是
+        // 16–19 位卡号）的输入值绝不以明文上卡面 —— legacy fields 的命令行与
+        // card.main / card.command（技术细节）里的输入值统一替换为 ●×8。判定与
+        // digest 仍用原始 parts（打码只在呈现，见 presentation 调用点）。
+        const isCredentialTarget = (facts.display?.isCredentialTarget ?? false) || /^\d{16,19}$/.test(signalInputValue.replace(/\s+/g, '').replace(/-/g, ''));
         // ------------------------------------------------------------------
         // POO-472（spec §4 记住维度 = 账号 + 网站 + 动作类别）：审查修复（upload
         // 授权查询类别隔离）—— 两阶段判定，可记类别与模型的命中项一一对应
@@ -871,7 +896,7 @@ export class BrowserActionAuthorization {
                     keyName: verb === 'key' ? parts[1] ?? '' : '',
                     // 第四轮（审查 P3）：去空白后再去连字符 —— 「4111-1111-1111-1111」
                     // 的连字符分组书写与空格分组同样命中。
-                    isCredentialTarget: (facts.display?.isCredentialTarget ?? false) || /^\d{16,19}$/.test(signalInputValue.replace(/\s+/g, '').replace(/-/g, '')),
+                    isCredentialTarget,
                     factsIncomplete: facts.incomplete === true,
                     opsWords: policy.policy.dangerousWords,
                     deniedThisTurn: this.deniedCommands.has(denialKey),
@@ -1094,7 +1119,9 @@ export class BrowserActionAuthorization {
                         offersForeverGrant: recordableCard,
                     });
                     try {
-                        this.deps.confirm({ requestId: requestId!, scope, actionDigest: digest, description: i18n.t('browserAuthorization.description'), browserAction: presentation(kind, facts, digest, parts, localAlwaysConfirm, externalCardPath, recordableCard) });
+                        // POO-473 交付物 3（打码）：只有呈现层拿到打码后的 parts ——
+                        // digest、模型信号与派发全部仍用原始 parts。
+                        this.deps.confirm({ requestId: requestId!, scope, actionDigest: digest, description: i18n.t('browserAuthorization.description'), browserAction: presentation(kind, facts, digest, maskCredentialParts(parts, isCredentialTarget), localAlwaysConfirm, externalCardPath, recordableCard) });
                     }
                     catch (e) {
                         abort();

@@ -1453,3 +1453,59 @@ describe('POO-400: two-model agreement and the external confirmation card',()=>{
   expect(f.request).toBeUndefined();expect(f.effects).toBe(1)
   expect((f.audits.filter(e=>(e as any).result==='dispatched').at(-1) as any)?.reason).toBe('two_model_agreement')})
 })
+
+// ---------------------------------------------------------------------------
+// POO-473 交付物 3（凭证打码）: a credential card (password/OTP target probe,
+// or a 16–19 digit input value) carries ●×8 wherever the fill value would
+// appear — card.main, card.command (technical details) and the legacy fields
+// command row. Presentation only: the digest is unchanged, so approving the
+// masked card still dispatches the REAL value.
+// ---------------------------------------------------------------------------
+const fieldOf473=(req:BrowserActionConfirmation,label:string)=>req.browserAction.fields.find(([l])=>l===label)?.[1]
+describe('Host browser authorization — POO-473 credential masking',()=>{
+	test('a credential-target fill card masks the value on the face, in the details and in the legacy fields',async()=>{
+		const f=fixture()
+		f.facts.display={isCredentialTarget:true}
+		f.facts.tag='input';f.facts.inputType='password';f.facts.role='';f.facts.name='';f.facts.formText=''
+		const run=f.auth.perform(['fill','@e4','p@ssw0rd-明文'],f.dispatch)
+		const req=await pending(f)
+		const card=req.browserAction.card!
+		expect(card.scope).toBe('once')
+		expect(card.main).toEqual({key:'fillUnnamed',value:'●●●●●●●●'})
+		expect(card.command).toBe('fill @e4 ●●●●●●●●')
+		expect(fieldOf473(req,'Command')).toBe('fill @e4 ●●●●●●●●')
+		// The plaintext appears NOWHERE in the presented card.
+		expect(JSON.stringify(req.browserAction)).not.toContain('p@ssw0rd')
+		// Approving the masked card dispatches the REAL value (digest untouched).
+		expect(approve(f,req)).toBe(true);expect(await run).toBe(1);expect(f.effects).toBe(1)
+	})
+	test('a grouped 16–19 digit card number masks like a credential',async()=>{
+		const f=fixture()
+		f.facts.display={isCredentialTarget:false}
+		f.facts.tag='input';f.facts.inputType='text';f.facts.role='';f.facts.name='';f.facts.formText=''
+		const run=f.auth.perform(['fill','@e5','4111 1111 1111 1111'],f.dispatch)
+		const req=await pending(f)
+		expect(req.browserAction.card!.command).toBe('fill @e5 ●●●●●●●●')
+		expect(JSON.stringify(req.browserAction)).not.toContain('4111')
+		f.abort.abort();await expect(run).rejects.toThrow('denied or cancelled')
+	})
+	test('a plain fill card keeps its value verbatim (no over-masking)',async()=>{
+		const f=fixture()
+		f.facts.incomplete=true
+		f.facts.tag='input';f.facts.inputType='text';f.facts.role='';f.facts.name='';f.facts.formText=''
+		const run=f.auth.perform(['fill','@e6','hello world'],f.dispatch)
+		const req=await pending(f)
+		expect(req.browserAction.card!.command).toBe('fill @e6 hello world')
+		expect(req.browserAction.card!.main).toEqual({key:'fillUnnamed',value:'hello world'})
+		f.abort.abort();await expect(run).rejects.toThrow('denied or cancelled')
+	})
+	test('a typed card number masks too (type verb)',async()=>{
+		const f=fixture()
+		f.facts.tag='input';f.facts.inputType='text';f.facts.role='';f.facts.name='';f.facts.formText=''
+		const run=f.auth.perform(['type','4111111111111111'],f.dispatch)
+		const req=await pending(f)
+		expect(req.browserAction.card!.command).toBe('type ●●●●●●●●')
+		expect(JSON.stringify(req.browserAction)).not.toContain('4111111111111111')
+		f.abort.abort();await expect(run).rejects.toThrow('denied or cancelled')
+	})
+})

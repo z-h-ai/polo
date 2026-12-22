@@ -358,6 +358,7 @@
   "browserAuthorization.outcomeTitle": "Comprobar el resultado",
   "browserAuthorization.scope.alwaysAsk": "Este tipo de acción se confirma cada vez",
   "browserAuthorization.scope.once": "Solo esta vez; no se recordará",
+  "browserAuthorization.scope.rememberable": "«Permitir una vez» cubre solo esta acción; «Permitir en este chat» cubre esta conversación; «Permitir siempre» no vuelve a preguntar por este tipo de acción en este sitio — se revoca en Ajustes → Permisos",
   "browserAuthorization.scope.turnAndSession": "«Permitir» vale para este turno; «Permitir siempre» deja de preguntar por esta página en esta sesión",
   "browserAuthorization.title": "Confirmar acción del navegador",
   "browserDownload.completed": "«{{filename}}» descargado",

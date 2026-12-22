@@ -358,6 +358,7 @@
   "browserAuthorization.outcomeTitle": "操作結果の確認",
   "browserAuthorization.scope.alwaysAsk": "この種の操作は毎回確認されます",
   "browserAuthorization.scope.once": "今回のみ。記憶されません",
+  "browserAuthorization.scope.rememberable": "「今回だけ許可」は今回だけ有効；「この会話の間は許可」はこの会話の間有効；「常に許可」はこのサイトのこの種類の操作に今後確認しません — 設定 → 権限 で取り消せます",
   "browserAuthorization.scope.turnAndSession": "「許可」はこのターン内のみ有効。「常に許可」はこのセッション中、このページへの確認を止めます",
   "browserAuthorization.title": "ブラウザー操作の確認",
   "browserDownload.completed": "「{{filename}}」をダウンロードしました",

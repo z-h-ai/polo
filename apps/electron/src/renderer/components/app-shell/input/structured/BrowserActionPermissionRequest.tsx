@@ -201,8 +201,25 @@ function CardLayout({ request, card, actionDigest, phase, onResponse, unstyled }
     const detailsId = `browser-action-details-${request.requestId}`;
     const mainParts = mainSentenceParts(card.main);
     const showAlwaysAllow = card.scope === 'turnAndSession';
+    // POO-473: the rememberable scope renders the unified four-key card
+    // (允许一次 / 这次对话都允许 / 始终允许 / 不允许). The remember buttons
+    // speak the generic permission card's chat.permission.* keys so one
+    // decision (「始终允许」) means the same thing on every card.
+    const showRememberableSet = card.scope === 'rememberable';
+    const handleAllowOnce = () => {
+        onResponse({ type: 'permission', allowed: true, alwaysAllow: false, browserActionDigest: actionDigest, browserActionPhase: phase });
+    };
     const handleAllow = () => {
         onResponse({ type: 'permission', allowed: true, alwaysAllow: false, browserActionDigest: actionDigest, browserActionPhase: phase });
+    };
+    const handleAllowSession = () => {
+        onResponse({ type: 'permission', allowed: true, alwaysAllow: true, browserActionDigest: actionDigest, browserActionPhase: phase });
+    };
+    // POO-473: 始终允许 writes the long-lived website grant (POO-472 store,
+    // 「网站」kind) — the persistent option marks the answer as a permanent
+    // grant, same wire shape as the generic card's project-level answer.
+    const handleAllowAlways = () => {
+        onResponse({ type: 'permission', allowed: true, alwaysAllow: true, options: { persistent: true }, browserActionDigest: actionDigest, browserActionPhase: phase });
     };
     const handleAlwaysAllow = () => {
         onResponse({ type: 'permission', allowed: true, alwaysAllow: true, browserActionDigest: actionDigest, browserActionPhase: phase });
@@ -272,36 +289,78 @@ function CardLayout({ request, card, actionDigest, phase, onResponse, unstyled }
             {isBusiness && card.targetLabel !== undefined && card.targetLabel !== '' && (
               <div className="mb-1 text-xs text-muted-foreground break-words">{card.targetLabel}</div>
             )}
-            {/* Rule 9: the FULL original command, never truncated; whitespace verbatim */}
+            {/* Rule 9: the FULL original command, never truncated; whitespace verbatim.
+                POO-473: credential cards pass an already-masked command, so the
+                plaintext never appears here either. */}
             <div className="font-mono text-xs whitespace-pre-wrap break-all max-h-40 overflow-y-auto text-foreground/90">{card.command}</div>
           </div>
         )}
       </div>
 
-      {/* Action buttons - rules 10/12/19: scope decides the button set */}
+      {/* Action buttons - rules 10/12/19 + POO-473: scope decides the button set */}
       <div className="shrink-0 flex flex-wrap items-center gap-2 px-3 py-2 border-t border-border/50">
-        <Button size="sm" variant="default" className="h-7 gap-1.5" onClick={handleAllow} data-tutorial="permission-allow-button">
-          <Check className="h-3.5 w-3.5"/>
-          {t('browserAuthorization.allow')}
-        </Button>
-        {showAlwaysAllow && (
-          <Button size="sm" variant="ghost" className="h-7 gap-1.5 border border-foreground/10 hover:bg-foreground/5 active:bg-foreground/10" onClick={handleAlwaysAllow}>
-            <RefreshCw className="h-3.5 w-3.5"/>
-            {t('browserAuthorization.alwaysAllowSession')}
-          </Button>
+        {showRememberableSet ? (
+          <>
+            <Button size="sm" variant="default" className="h-7 gap-1.5" onClick={handleAllowOnce} data-tutorial="permission-allow-button">
+              <Check className="h-3.5 w-3.5"/>
+              {t('chat.permission.allowOnce')}
+            </Button>
+            <Button size="sm" variant="ghost" className="h-7 gap-1.5 border border-foreground/10 hover:bg-foreground/5 active:bg-foreground/10" onClick={handleAllowSession}>
+              <RefreshCw className="h-3.5 w-3.5"/>
+              {t('chat.permission.allowSession')}
+            </Button>
+            <Button size="sm" variant="ghost" className="h-7 gap-1.5 border border-foreground/10 hover:bg-foreground/5 active:bg-foreground/10" onClick={handleAllowAlways}>
+              <RefreshCw className="h-3.5 w-3.5"/>
+              {t('chat.permission.allowProject')}
+            </Button>
+            <Button size="sm" variant="ghost" className="h-7 gap-1.5 text-destructive hover:text-destructive border border-dashed border-destructive/50 hover:bg-destructive/10 hover:border-destructive/70 active:bg-destructive/20" onClick={handleDeny}>
+              <X className="h-3.5 w-3.5"/>
+              {t('chat.permission.denyOnce')}
+            </Button>
+          </>
+        ) : card.scope === 'turnAndSession' ? (
+          <>
+            <Button size="sm" variant="default" className="h-7 gap-1.5" onClick={handleAllow} data-tutorial="permission-allow-button">
+              <Check className="h-3.5 w-3.5"/>
+              {t('browserAuthorization.allow')}
+            </Button>
+            {showAlwaysAllow && (
+              <Button size="sm" variant="ghost" className="h-7 gap-1.5 border border-foreground/10 hover:bg-foreground/5 active:bg-foreground/10" onClick={handleAlwaysAllow}>
+                <RefreshCw className="h-3.5 w-3.5"/>
+                {t('browserAuthorization.alwaysAllowSession')}
+              </Button>
+            )}
+            <Button size="sm" variant="ghost" className="h-7 gap-1.5 text-destructive hover:text-destructive border border-dashed border-destructive/50 hover:bg-destructive/10 hover:border-destructive/70 active:bg-destructive/20" onClick={handleDeny}>
+              <X className="h-3.5 w-3.5"/>
+              {t('browserAuthorization.deny')}
+            </Button>
+          </>
+        ) : (
+          // POO-473 交付物 2: 不可记的卡（alwaysAsk / once）只有
+          // 允许一次 / 不允许 两键，没有任何记住入口。
+          <>
+            <Button size="sm" variant="default" className="h-7 gap-1.5" onClick={handleAllowOnce} data-tutorial="permission-allow-button">
+              <Check className="h-3.5 w-3.5"/>
+              {t('chat.permission.allowOnce')}
+            </Button>
+            <Button size="sm" variant="ghost" className="h-7 gap-1.5 text-destructive hover:text-destructive border border-dashed border-destructive/50 hover:bg-destructive/10 hover:border-destructive/70 active:bg-destructive/20" onClick={handleDeny}>
+              <X className="h-3.5 w-3.5"/>
+              {t('chat.permission.denyOnce')}
+            </Button>
+          </>
         )}
-        <Button size="sm" variant="ghost" className="h-7 gap-1.5 text-destructive hover:text-destructive border border-dashed border-destructive/50 hover:bg-destructive/10 hover:border-destructive/70 active:bg-destructive/20" onClick={handleDeny}>
-          <X className="h-3.5 w-3.5"/>
-          {t('browserAuthorization.deny')}
-        </Button>
 
-        {/* Scope note - rules 11/12/19 */}
+        {/* Scope note - rules 11/12/19 + POO-473: the rememberable note spells
+            out how long each allow level lasts (「始终允许」= this website +
+            this action category, revocable in 设置 → 权限). */}
         <span className="min-w-0 flex-1 basis-full text-[14px] text-muted-foreground sm:basis-auto sm:text-right">
-          {card.scope === 'turnAndSession'
-            ? t('browserAuthorization.scope.turnAndSession')
-            : card.scope === 'alwaysAsk'
-              ? t('browserAuthorization.scope.alwaysAsk')
-              : t('browserAuthorization.scope.once')}
+          {showRememberableSet
+            ? t('browserAuthorization.scope.rememberable')
+            : card.scope === 'turnAndSession'
+              ? t('browserAuthorization.scope.turnAndSession')
+              : card.scope === 'alwaysAsk'
+                ? t('browserAuthorization.scope.alwaysAsk')
+                : t('browserAuthorization.scope.once')}
         </span>
       </div>
     </div>);

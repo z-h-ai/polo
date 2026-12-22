@@ -358,6 +358,7 @@
   "browserAuthorization.outcomeTitle": "Check action outcome",
   "browserAuthorization.scope.alwaysAsk": "This kind of action is confirmed every time",
   "browserAuthorization.scope.once": "Just this once; it will not be remembered",
+  "browserAuthorization.scope.rememberable": "“Allow once” covers this action only; “Allow for this chat” covers this conversation; “Always Allow” never asks again for this kind of action on this site — revoke in Settings → Permissions",
   "browserAuthorization.scope.turnAndSession": "“Allow” lasts for this turn; “Always allow” stops asking about this site for the rest of this session",
   "browserAuthorization.title": "Confirm browser action",
   "browserDownload.completed": "Downloaded \"{{filename}}\"",
