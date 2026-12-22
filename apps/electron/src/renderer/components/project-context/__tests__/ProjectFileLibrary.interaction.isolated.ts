@@ -72,6 +72,11 @@ mock.module('@polo-ai/ui', async () => {
     ensureFileEditorHighlightStyles: () => {},
     findTextRange: () => null,
     revealTextRange: () => {},
+    // POO-450 review R6: FilePreviewPane's lazy-face boundary reports through
+    // lib/error-reporting, which imports these two chunk helpers from the same
+    // barrel — link-time stubs only (no report fires in this suite).
+    loadChunkWithFreshUrl: (loader: () => Promise<unknown>) => loader(),
+    pickChunkExport: (module: Record<string, unknown>, name: string) => module[name],
     // POO-328: FactDetailPanel (merged into this graph) pulls SourceNoticeIcon,
     // whose tooltip primitives come from the same barrel — inert stand-ins.
     Tooltip: ({ children }: { children?: ReactNode }) => createElement('div', null, children),

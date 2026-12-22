@@ -130,6 +130,11 @@ mock.module('@polo-ai/ui', () => {
   const ensureFileEditorHighlightStyles = () => {}
   const findTextRange = () => null
   const revealTextRange = () => {}
+  // POO-450 review R6: FilePreviewPane's lazy-face boundary reports through
+  // lib/error-reporting, which imports these two chunk helpers from the same
+  // barrel — link-time stubs only (no report fires in this suite).
+  const loadChunkWithFreshUrl = (loader: () => Promise<unknown>) => loader()
+  const pickChunkExport = (module: Record<string, unknown>, name: string) => module[name]
   const classifyFile = (path: string) =>
     path.endsWith('.zip')
       ? { canPreview: false, type: null }
@@ -154,7 +159,7 @@ mock.module('@polo-ai/ui', () => {
   const isPreviewableFileName = () => true
   // POO-449 (U10): FileTabContent's graph name-imports this from the barrel.
   const legacyOfficeKind = () => null
-  return { BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent, TooltipProvider, CodeBlock, FullscreenOverlayBaseHeader, CodePreviewOverlay, ImagePreviewOverlay, JSONPreviewOverlay, PDFPreviewOverlay, PdfPagedViewer, Spinner, ViewerStateKeyProvider, Markdown, OfficePreview, OfficeTextVersion, classifyFile, isPreviewableFileName, legacyOfficeKind, usePlatform, applyChangeHighlights, clearChangeHighlights, ensureFileEditorHighlightStyles, findTextRange, revealTextRange }
+  return { BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent, TooltipProvider, CodeBlock, FullscreenOverlayBaseHeader, CodePreviewOverlay, ImagePreviewOverlay, JSONPreviewOverlay, PDFPreviewOverlay, PdfPagedViewer, Spinner, ViewerStateKeyProvider, Markdown, OfficePreview, OfficeTextVersion, classifyFile, isPreviewableFileName, legacyOfficeKind, usePlatform, applyChangeHighlights, clearChangeHighlights, ensureFileEditorHighlightStyles, findTextRange, revealTextRange, loadChunkWithFreshUrl, pickChunkExport }
 })
 
 const toastCalls: Record<string, string | undefined> = {}

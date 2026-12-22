@@ -62,6 +62,11 @@ mock.module('@polo-ai/ui', () => {
     ensureFileEditorHighlightStyles: () => {},
     findTextRange: () => null,
     revealTextRange: () => {},
+    // POO-450 review R6: FilePreviewPane's lazy-face boundary reports through
+    // lib/error-reporting, which imports these two chunk helpers from the same
+    // barrel — link-time stubs only (no report fires in this suite).
+    loadChunkWithFreshUrl: (loader: () => Promise<unknown>) => loader(),
+    pickChunkExport: (module: Record<string, unknown>, name: string) => module[name],
     classifyFile: (filePath: string) => (/\.md$/i.test(filePath) ? { type: 'markdown', canPreview: true } : { type: null, canPreview: false }),
     usePlatform: () => ({ onOpenFileExternal: async () => {}, onRevealInFinder: async () => {} }),
     OfficePreview: passthrough('div'),

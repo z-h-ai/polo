@@ -92,6 +92,11 @@ mock.module('@polo-ai/ui', async () => {
     ensureFileEditorHighlightStyles: () => {},
     findTextRange: () => null,
     revealTextRange: () => {},
+    // POO-450 review R6: FilePreviewPane's lazy-face boundary reports through
+    // lib/error-reporting, which imports these two chunk helpers from the same
+    // barrel — link-time stubs only (no report fires in this suite).
+    loadChunkWithFreshUrl: (loader: () => Promise<unknown>) => loader(),
+    pickChunkExport: (module: Record<string, unknown>, name: string) => module[name],
     classifyFile: real.classifyFile,
     isPreviewableFileName: real.isPreviewableFileName,
     legacyOfficeKind: real.legacyOfficeKind, // POO-449 (U10) real pure module.
