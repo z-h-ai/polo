@@ -1141,8 +1141,17 @@ describe('BrowserCDP', () => {
         '<input id="debit-ph" placeholder="Debit card">',
         '<input id="digits" inputmode="numeric" name="member-card" value="6222021234567890">',
         '<input id="digits-spaced" inputmode="numeric" name="member-card" value="4111 1111 1111 1111">',
+        // Fourth-round review P3: hyphen-grouped spellings hit too (hyphens
+        // stripped after whitespace before the 16-19 digit match).
+        '<input id="digits-hyphen" inputmode="numeric" name="member-card" value="4111-1111-1111-1111">',
         '<input id="digits-short" inputmode="numeric" name="member-card" value="12345">',
         '<input id="digits-noname" inputmode="numeric" value="6222021234567890">',
+        // Fourth-round review P3: the cardHOLDER field is not a credential —
+        // the Credit/Debit card annotation gets a (?!\…holder) guard ("Credit
+        // cardholder" names the cardholder, not the card number).
+        '<input id="holder-credit" placeholder="Credit cardholder">',
+        '<label for="holder-for">Credit Card Holder</label><input id="holder-for" name="fullname">',
+        '<input id="holder-plain" name="cardholder">',
         '<textarea id="note" placeholder="备注"></textarea>',
         '<input id="plain" placeholder="搜索关键词">',
       ].join('')
@@ -1172,6 +1181,16 @@ describe('BrowserCDP', () => {
       // P3-1: grouped digit spellings hit too (spaces stripped before the
       // 16-19 digit match).
       expect(probe.call(q('digits-spaced'), 'fill', '')).toMatchObject({ isCredentialTarget: true })
+      // Fourth-round P3: hyphen-grouped spellings hit as well (hyphens
+      // stripped after whitespace).
+      expect(probe.call(q('digits-hyphen'), 'fill', '')).toMatchObject({ isCredentialTarget: true })
+      // Fourth-round P3: the cardholder field is NOT a credential — the
+      // Credit/Debit card annotation no longer swallows "Credit cardholder"
+      // (number qualifiers still require number/no/num/#, so only this
+      // annotation branch needed the holder guard).
+      expect(probe.call(q('holder-credit'), 'fill', '')).toMatchObject({ isCredentialTarget: false })
+      expect(probe.call(q('holder-for'), 'fill', '')).toMatchObject({ isCredentialTarget: false })
+      expect(probe.call(q('holder-plain'), 'fill', '')).toMatchObject({ isCredentialTarget: false })
       // Too short → not the digits arm; the card qualifier wording does not
       // hit 'member-card' either (no number/no/# qualifier).
       expect(probe.call(q('digits-short'), 'fill', '')).toMatchObject({ isCredentialTarget: false })
@@ -1304,6 +1323,68 @@ describe('BrowserCDP', () => {
       }
       // A non-key verb never carries region text.
       expect(probe.call(q('elsewhere'), 'click', '', false)).toMatchObject({ regionText: '' })
+    })
+
+    it('regionText fourth round: submit labels LEAD (long draft keeps 发送), own text capped at 120; a/input role=button destructive controls stay out; explicit submit priority', async () => {
+      const { wc, clueDeclaration } = captureClueProbe()
+      const cdp = new BrowserCDP(wc as any)
+      await cdp.inspectAction(['key', 'Enter'])
+      const win = new Window()
+      win.document.body.innerHTML = [
+        // ~480-char draft: own-text-first squeezed 「发送」 out of the 300-char
+        // window and Enter missed the outbound card. Submit labels now lead.
+        '<form id="long-chat"><textarea id="long-msg" placeholder="输入消息"></textarea>'
+        + '<button id="long-send" type="submit">发送</button></form>',
+        // NO explicit submit control in the form → role=button fallback runs.
+        // The fallback excludes links AND non-submit inputs: 删除草稿 stays out
+        // in BOTH its <a role=button> and <input type=button role=button>
+        // forms, while the [role=button] 发送 span still joins.
+        '<form id="role-form"><textarea id="role-msg" placeholder="输入消息"></textarea>'
+        + '<a id="draft-a" role="button">删除草稿</a>'
+        + '<input id="draft-input" type="button" role="button" value="删除草稿">'
+        + '<span id="role-send" role="button">发送</span></form>',
+        // Explicit submit priority: with a real submit button present the
+        // role=button control does NOT join even when it carries an outbound
+        // -looking label.
+        '<form id="mixed"><textarea id="mixed-msg" placeholder="输入消息"></textarea>'
+        + '<button id="mixed-send" type="submit">发送</button>'
+        + '<span id="mixed-destroy" role="button">清空全部</span></form>',
+      ].join('')
+      const probe = evalClueProbe(clueDeclaration(), win)
+      const q = (id: string): any => win.document.querySelector('#' + id)
+      const long = q('long-msg') as any
+      long.value = '草'.repeat(480)
+      long.focus()
+      if (win.document.activeElement === long) {
+        const keyed = probe.call(long, 'key', '', false) as { regionText: string }
+        // The submit label LEADS — 「发送」 survives the 300-char window even
+        // with a 480-char draft (Enter → outbound card no longer missed).
+        expect(keyed.regionText.startsWith('发送')).toBe(true)
+        expect(keyed.regionText).toContain('发送')
+        // The own text is capped at 120 separately: 121 consecutive draft
+        // characters can never appear, and the whole region still fits.
+        expect(keyed.regionText).not.toContain('草'.repeat(121))
+        expect(keyed.regionText.length).toBeLessThanOrEqual(300)
+      }
+      const roleMsg = q('role-msg') as any
+      roleMsg.focus()
+      if (win.document.activeElement === roleMsg) {
+        const keyed = probe.call(roleMsg, 'key', '', false) as { regionText: string }
+        // Fallback (no explicit submit control): the role=button 发送 span
+        // joins, but 删除草稿 stays out in both its <a role=button> and
+        // <input type=button role=button> forms.
+        expect(keyed.regionText).toContain('发送')
+        expect(keyed.regionText).not.toContain('删除草稿')
+      }
+      const mixedMsg = q('mixed-msg') as any
+      mixedMsg.focus()
+      if (win.document.activeElement === mixedMsg) {
+        const keyed = probe.call(mixedMsg, 'key', '', false) as { regionText: string }
+        // Explicit submit controls take priority: only the real submit button
+        // joins; the role=button 「清空全部」 control does not dye the region.
+        expect(keyed.regionText).toContain('发送')
+        expect(keyed.regionText).not.toContain('清空全部')
+      }
     })
 
     it('inspectAction attaches only meaningful clue keys and tolerates a failing probe', async () => {

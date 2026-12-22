@@ -1121,7 +1121,12 @@ export class BrowserCDP {
                 if (wrapping) labelText += ' ' + trim(wrapping.textContent);
               }
               const identity = trim([target.getAttribute('name'), target.getAttribute('id'), target.getAttribute('placeholder'), target.getAttribute('aria-label'), labelText].join(' ')).toLowerCase();
-              const words = /密码|验证码|卡号|安全码|password|passcode|otp|(?:card|cc)[\\s._#-]*(?:number|no|num|#)|(?:credit|debit)[\\s._#-]*card/i;
+              // Fourth round (review P3): the Credit/Debit card annotation must
+              // NOT swallow the cardHOLDER field — "Credit cardholder" names the
+              // cardholder, not the card number. The number-qualifier branch
+              // already requires number/no/num/# after card/cc, so only this
+              // annotation branch needs the (?!\…holder) guard.
+              const words = /密码|验证码|卡号|安全码|password|passcode|otp|(?:card|cc)[\\s._#-]*(?:number|no|num|#)|(?:credit|debit)[\\s._#-]*card(?![\\s._#-]*holder)/i;
               const inputMode = trim(target.getAttribute('inputmode')).toLowerCase();
               isCredentialTarget = (target.localName === 'input' && type === 'password')
                 || ['password', 'cc-number', 'cc-csc', 'one-time-code'].some(marker => autocomplete.includes(marker))
@@ -1129,8 +1134,9 @@ export class BrowserCDP {
                 || ((inputMode === 'numeric' || inputMode === 'text')
                   // \\s strip + \\d on purpose: this source lives in a template
                   // literal — a single backslash would evaluate away before
-                  // dispatch.
-                  && /^\\d{16,19}$/.test(trim(target.value).replace(/\\s+/g, ''))
+                  // dispatch. Fourth round (review P3): hyphens stripped after
+                  // whitespace — "4111-1111-1111-1111" groups hit too.
+                  && /^\\d{16,19}$/.test(trim(target.value).replace(/\\s+/g, '').replace(/-/g, ''))
                   && /卡|card|卡号/i.test(trim(target.getAttribute('name') + ' ' + target.getAttribute('placeholder'))));
             }
             // ③ icon clues: class names + icon attributes + svg-use hrefs (≤500).
@@ -1159,20 +1165,24 @@ export class BrowserCDP {
             const targetText = trim(targetLabelText) || trim(target.innerText);
             if (/(?:确认|确定|\b(?:ok|confirm)\b)/i.test(targetText))
               containerText = visibleText(target.closest('dialog,[role="dialog"]')).slice(0, 300);
-            // ⑤ key region text (review P3-④, third-round review P1-C widened):
-            // the focused editable element's OWN text (placeholder / value /
-            // label / aria-label) PLUS the labels of the SUBMIT controls in its
-            // nearest form/[role=dialog]. The own-text-only read missed the
-            // chat composer: an 「输入消息」 placeholder plus the form's
-            // 「发送」 button — Enter bypassed the outbound card. Only
-            // submit-class controls join: input[type=submit]'s value, a
-            // <button> whose type is submit or default (explicit type=button
-            // and type=reset are NOT submit), and [role=button] submit-class
-            // controls (accessibility name = visible text, aria-label
-            // fallback). Plain links and non-submit buttons stay out — the
-            // 「删除草稿」 link beside a composer must not dye the region. The
-            // older whole-container read dyed a chat Enter with unrelated page
-            // words; this read is scoped to submit controls only.
+            // ⑤ key region text (review P3-④, third-round review P1-C widened,
+            // fourth-round review P1): the labels of the SUBMIT controls in the
+            // focused editable element's nearest form/[role=dialog] FIRST, then
+            // the editable's OWN text (placeholder / value / label /
+            // aria-label). The own-text-first order squeezed 「发送」 out of
+            // the 300-char window on a long draft and Enter missed the outbound
+            // card — submit labels are short, so they lead and the own text is
+            // capped at 120 separately. Only submit-class controls join.
+            // EXPLICIT submit controls take priority: input[type=submit]'s
+            // value and a <button> whose type is submit or default (explicit
+            // type=button and type=reset are NOT submit). [role=button]
+            // controls join ONLY when the container has NO explicit submit
+            // control, and even then links (<a role=button>) and non-submit
+            // inputs (<input type=button role=button>) stay out — the
+            // 「删除草稿」 link/button beside a composer must not dye the
+            // region (accessibility name = visible text, aria-label fallback).
+            // The older whole-container read dyed a chat Enter with unrelated
+            // page words; this read is scoped to submit controls only.
             let regionText = '';
             if (verb === 'key') {
               const editable = (document.activeElement || target).closest('[contenteditable=""],[contenteditable="true"],[contenteditable="plaintext-only"],textarea,input');
@@ -1187,22 +1197,38 @@ export class BrowserCDP {
                 const submitLabels = [];
                 const region = editable.closest('form,[role="dialog"]');
                 if (region && typeof region.querySelectorAll === 'function') {
-                  for (const control of region.querySelectorAll('input[type="submit"],button,[role="button"]')) {
+                  const explicitLabels = [];
+                  for (const control of region.querySelectorAll('input[type="submit"],button')) {
                     const controlTag = String(control.localName || '').toLowerCase();
-                    if (controlTag === 'input') {
-                      const submitValue = trim(control.getAttribute('value'));
-                      if (submitValue) submitLabels.push(submitValue);
-                      continue;
-                    }
                     if (controlTag === 'button') {
                       const buttonType = trim(control.getAttribute('type')).toLowerCase();
                       if (buttonType === 'button' || buttonType === 'reset') continue;
+                      const controlLabel = trim(control.innerText) || trim(control.getAttribute('aria-label'));
+                      if (controlLabel) explicitLabels.push(controlLabel);
+                    } else {
+                      const submitValue = trim(control.getAttribute('value'));
+                      if (submitValue) explicitLabels.push(submitValue);
                     }
-                    const controlLabel = trim(control.innerText) || trim(control.getAttribute('aria-label'));
-                    if (controlLabel) submitLabels.push(controlLabel);
+                  }
+                  if (explicitLabels.length > 0) {
+                    submitLabels.push(...explicitLabels);
+                  } else {
+                    for (const control of region.querySelectorAll('[role="button"]')) {
+                      const controlTag = String(control.localName || '').toLowerCase();
+                      if (controlTag === 'a') continue;
+                      if (controlTag === 'input') {
+                        if (trim(control.getAttribute('type')).toLowerCase() !== 'submit') continue;
+                        const submitValue = trim(control.getAttribute('value'));
+                        if (submitValue) submitLabels.push(submitValue);
+                        continue;
+                      }
+                      const controlLabel = trim(control.innerText) || trim(control.getAttribute('aria-label'));
+                      if (controlLabel) submitLabels.push(controlLabel);
+                    }
                   }
                 }
-                regionText = [ownPlaceholder, ownValue, ownLabelText, ownAriaLabel, ...submitLabels].filter(Boolean).join(' ').slice(0, 300);
+                const ownText = [ownPlaceholder, ownValue, ownLabelText, ownAriaLabel].filter(Boolean).join(' ').slice(0, 120);
+                regionText = [...submitLabels, ownText].filter(Boolean).join(' ').slice(0, 300);
               }
             }
             return { isCredentialTarget, iconClueText, containerText, regionText };

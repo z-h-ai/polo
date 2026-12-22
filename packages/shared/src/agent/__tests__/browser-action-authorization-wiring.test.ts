@@ -319,6 +319,17 @@ describe('POO-477 审查修复 P1-1：规格词目标完全访问下全部出卡
 		await expectCard(f, f.auth.perform(['fill', '@e1', '4111 1111 1111 1111'], f.dispatch), { reasonKey: 'blacklist:credential', blacklistItem: 'credential' })
 	})
 
+	test('fill 16 位分组卡号（带连字符）：核心 16-19 位判断去空白后再去连字符（第四轮 P3）', async () => {
+		// 「4111-1111-1111-1111」的连字符分组书写同样命中 —— 信号构造处对
+		// inputValue 去空白后再去连字符再跑 /^\d{16,19}$/。
+		const f = wiringFixture({ mode: 'allow-all' })
+		f.setFacts(f2 => {
+			f2.tag = 'input'; f2.role = ''; f2.inputType = 'text'
+			f2.display = { pageTitle: '结账', targetLabel: '收件地址' }
+		})
+		await expectCard(f, f.auth.perform(['fill', '@e1', '4111-1111-1111-1111'], f.dispatch), { reasonKey: 'blacklist:credential', blacklistItem: 'credential' })
+	})
+
 	test('「保存」完整要素完全访问下不再出业务卡（Q7）：豁免运营词 → OTHER → 黑名单制放行', async () => {
 		const f = wiringFixture({ mode: 'allow-all' })
 		f.setFacts(f2 => {
@@ -537,5 +548,50 @@ describe('POO-477 审查修复 P1-2/P1-A：协商 auto 遇模型黑名单卡压�
 			expect(f.effects).toBe(1)
 			expect(auditOf(f, 'dispatching')).toMatchObject({ reason: 'two_model_agreement' })
 		}
+	})
+})
+
+// ---------------------------------------------------------------------------
+// 第四轮（审查 P3）：模型 execute（browse / OTHER 放行 / 记住的授权）时 act
+// 'auto' 不再强制出卡 —— agreementForcedCard 的 auto 臂加 !externalModelAuto，
+// 否则 act auto + 已记住的 evaluate「记住脚本」形同虚设（模型已放行，卡还拦）。
+// 'confirm' 的强制卡语义保留（act 明确要问用户时模型放行也出卡）；模型 card
+// 时照旧出卡。
+// ---------------------------------------------------------------------------
+describe('POO-477 审查修复 第四轮 P3：模型放行不触发 act auto 强制卡', () => {
+	test('act auto + evaluate + 记住 forever → 模型放行直接派发，无卡，审计 model:grant:forever', async () => {
+		const f = wiringFixture({ mode: 'ask', hints: () => ({ grant: { session: false, forever: true }, deniedThisTurn: false }) })
+		f.enableAutoAccept()
+		expect(await f.auth.perform(['evaluate', 'window.writes++'], f.dispatch, { automatic: true, agreement: 'auto' })).toBe(1)
+		expect(f.request).toBeUndefined()
+		expect(f.effects).toBe(1)
+		expect(f.audits.filter(e => e.result === 'confirmation_requested')).toHaveLength(0)
+		expect(auditOf(f, 'dispatching')).toMatchObject({ reason: 'model:grant:forever', reasonKey: 'grant:forever' })
+		expect(auditOf(f, 'dispatched')).toMatchObject({ reason: 'model:grant:forever' })
+	})
+
+	test('act auto + evaluate 无记住授权 → 模型 script 卡照旧出卡（模型 card 不受影响）', async () => {
+		const f = wiringFixture({ mode: 'ask' })
+		f.enableAutoAccept()
+		const run = f.auth.perform(['evaluate', 'document.title'], f.dispatch, { automatic: true, agreement: 'auto' })
+		const req = await pending(f)
+		expect(f.effects).toBe(0)
+		expect(req.browserAction.card?.variant).toBe('external')
+		expect(auditOf(f, 'confirmation_requested')).toMatchObject({ reasonKey: 'blacklist:script', blacklistItem: 'script' })
+		f.auth.resolve(req.requestId, f.scope, { allowed: false, actionDigest: req.actionDigest })
+		await expect(run).rejects.toThrow('denied')
+	})
+
+	test('act confirm + evaluate（模型已放行 grant.forever）→ 仍强制卡（confirm 语义保留）', async () => {
+		const f = wiringFixture({ mode: 'ask', hints: () => ({ grant: { session: false, forever: true }, deniedThisTurn: false }) })
+		f.enableAutoAccept()
+		const run = f.auth.perform(['evaluate', 'window.writes++'], f.dispatch, { automatic: true, agreement: 'confirm' })
+		const req = await pending(f)
+		expect(f.effects).toBe(0)
+		expect(req.browserAction.card?.variant).toBe('external')
+		// 卡由 act confirm 强制；审计 reasonKey 恒跟模型裁决（此处模型已放行）。
+		expect(auditOf(f, 'confirmation_requested')).toMatchObject({ reasonKey: 'grant:forever', blacklistItem: 'script' })
+		f.auth.resolve(req.requestId, f.scope, { allowed: false, actionDigest: req.actionDigest })
+		await expect(run).rejects.toThrow('denied')
 	})
 })

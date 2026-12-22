@@ -1401,7 +1401,18 @@ describe('POO-400: two-model agreement and the external confirmation card',()=>{
    f.abort.abort();await expect(run).rejects.toThrow('cancelled')
   }
  })
- test('an agreed navigation is never auto-executed; perform forces the card',async()=>{const f=fixture();enableAutoAccept(f);makeExternal(f);const run=f.auth.perform(['navigate','https://example.test/help'],f.dispatch,{automatic:true,agreement:'auto'});const req=await pending(f);expect(f.effects).toBe(0);expect(req.browserAction.card?.variant).toBe('external');expect(req.browserAction.card?.main).toEqual({key:'navigate',url:'https://example.test/help'});expect(approve(f,req)).toBe(true);expect(await run).toBe(1);expect(f.effects).toBe(1)})
+ test('an agreed navigation with a model-execute verdict dispatches cardless (fourth round: browse skips the forced card)',async()=>{
+  // Fourth-round review P3 REVERSAL of the old "perform forces the card" pin:
+  // when the MODEL executes (clean navigate → browse), act 'auto' no longer
+  // forces the card — otherwise every remembered-grant/browse allow would be
+  // re-asked. The navigation still never rides the AGREEMENT itself (verdict
+  // 'navigation', so the audit reason is model:browse, NOT two_model_agreement),
+  // and agreement:'confirm' keeps forcing the card (pinned below).
+  const f=fixture();enableAutoAccept(f);makeExternal(f)
+  expect(await f.auth.perform(['navigate','https://example.test/help'],f.dispatch,{automatic:true,agreement:'auto'})).toBe(1)
+  expect(f.request).toBeUndefined();expect(f.effects).toBe(1)
+  expect(f.audits.filter(e=>(e as any).result==='confirmation_requested')).toHaveLength(0)
+  expect((f.audits.find(e=>(e as any).result==='dispatching')as any)?.reason).toBe('model:browse')})
  test('a dangerous agreed target shows the card and dispatches once allowed',async()=>{const f=fixture();enableAutoAccept(f);makeExternal(f);f.facts.name='保存';f.facts.fields={};const run=f.auth.perform(['click','@e1'],f.dispatch,{automatic:true,agreement:'auto'});const req=await pending(f);expect(f.effects).toBe(0);expect(req.browserAction.card?.main).toEqual({key:'click',target:'保存'});expect(f.audits).toMatchObject([{kind:'save',result:'confirmation_requested'}]);expect(approve(f,req)).toBe(true);expect(await run).toBe(1);expect(f.effects).toBe(1);expect(f.audits.some(e=>(e as any).result==='dispatching'&&(e as any).reason==='confirmed')).toBe(true)})
  test('the managed switch and the automatic flag both gate the agreement',async()=>{
   // switch off + automatic: the retained policy error (compat rule)

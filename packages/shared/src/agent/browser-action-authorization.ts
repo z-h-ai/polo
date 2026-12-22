@@ -808,7 +808,9 @@ export class BrowserActionAuthorization {
                     // 模型只对激活键（回车/空格）把它并入匹配文本。
                     regionText: verb === 'key' ? facts.display?.regionText ?? '' : '',
                     keyName: verb === 'key' ? parts[1] ?? '' : '',
-                    isCredentialTarget: (facts.display?.isCredentialTarget ?? false) || /^\d{16,19}$/.test(signalInputValue.replace(/\s+/g, '')),
+                    // 第四轮（审查 P3）：去空白后再去连字符 —— 「4111-1111-1111-1111」
+                    // 的连字符分组书写与空格分组同样命中。
+                    isCredentialTarget: (facts.display?.isCredentialTarget ?? false) || /^\d{16,19}$/.test(signalInputValue.replace(/\s+/g, '').replace(/-/g, '')),
                     factsIncomplete: facts.incomplete === true,
                     opsWords: policy.policy.dangerousWords,
                     grant: authzHints?.grant ?? { session: false, forever: false },
@@ -913,7 +915,12 @@ export class BrowserActionAuthorization {
         // or it asked 'auto' but this second check refused (rule 5: no
         // execution without agreement; the user decides instead). Local pages
         // ignore `agreement` entirely (rule 1): both flags stay false there.
-        const agreementForcedCard = external && !agreementAuto && (options.agreement === 'confirm' || options.agreement === 'auto');
+        // 第四轮（审查 P3）：模型 execute（browse / OTHER 放行 / 记住的授权）时
+        // 'auto' 不再强制出卡 —— act auto + 已记住的 evaluate 否则「记住脚本」
+        // 形同虚设（模型已放行，卡还拦）。'confirm' 的强制卡语义保留：act 明确
+        // 要问用户时即使模型放行也出卡；模型 card 时照旧出卡（上方分支不变）。
+        const agreementForcedCard = external && !agreementAuto
+            && (options.agreement === 'confirm' || (options.agreement === 'auto' && !externalModelAuto));
         // POO-400: the new external presentation serves the blocked-action
         // card paths (opaque consequence, missing business facts, agreement
         // -forced). A business action with COMPLETE facts keeps its existing
