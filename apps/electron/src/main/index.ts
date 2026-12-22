@@ -94,7 +94,7 @@ import { getGenUiCarrierSessionId } from './webview-security'
 import { WindowManager } from './window-manager'
 import { dedupeSavedWindows, loadWindowState, saveWindowState } from './window-state'
 import { consumeInterruptedSessions, recordInterruptedSessions, writeLastFreshNotifications } from './interrupted-sessions'
-import { interceptQuitForRunningSessions, markQuitAutoConfirmed, resetQuitConfirmation } from './quit-confirm'
+import { interceptQuitForRunningSessions, markQuitAutoConfirmed, resetQuitConfirmation, shouldRecreateWindowAfterQuitCancel } from './quit-confirm'
 import {
   addWorkspace,
   getWorkspaces,
@@ -1815,8 +1815,12 @@ const beforeQuitCleanup = new BeforeQuitCleanupCoordinator()
  * last-window close IS the quit request, so a cancelled quit-confirm leaves
  * zero windows — without a rebuild the app lingers as a headless zombie.
  * No-op when the window manager is not ready or no workspace exists.
+ * Review minor-1: a headless runtime (POO_AI_HEADLESS) must never grow a GUI
+ * window — every caller ('activate', second-instance, quit-confirm recovery)
+ * funnels through here, so the guard lives at the top.
  */
 function recreateMainWindowFromSavedState(): void {
+  if (process.env.POLO_AI_HEADLESS) return  // headless runtime never builds GUI windows
   if (!windowManager) return
   // Open first workspace or last focused
   const workspaces = getWorkspaces()
@@ -1829,6 +1833,23 @@ function recreateMainWindowFromSavedState(): void {
   } else {
     windowManager.createWindow({ workspaceId: workspaces[0].id })
   }
+}
+
+/**
+ * POO-469 review minor-3: recover the zero-window state after a cancelled
+ * quit that leaves the app ALIVE — the quit-cancelled dialog's「继续使用」
+ * choice and the cleanup-chain failure catch both funnel here (the quit-confirm
+ * cancel branch already does the same via its deps). Windows/Linux treat the
+ * last-window close AS the quit request, so "confirmed quit → cleanup failed
+ * → keep using the app" leaves ZERO windows; without this rebuild the app
+ * lingers as a headless zombie. macOS deliberately runs windowless (dock
+ * 'activate' reopens), so it never rebuilds — same decision as the quit-confirm
+ * cancel branch (shouldRecreateWindowAfterQuitCancel).
+ */
+function recreateMainWindowAfterQuitCancelled(): void {
+  if (!shouldRecreateWindowAfterQuitCancel(process.platform, BrowserWindow.getAllWindows().length)) return
+  mainLog.info('[quit-confirm] app alive with zero windows after cancelled quit; recreating main window')
+  recreateMainWindowFromSavedState()
 }
 
 /**
@@ -1931,7 +1952,13 @@ app.on('before-quit', (event) => {
         handleQuitCancellation('local-app-runtime', {
           info: message => mainLog.info(message),
           error: (message, error) => mainLog.error(message, error),
-        }, undefined, () => resetQuitConfirmation())
+        }, undefined, () => {
+          resetQuitConfirmation()
+          // Review minor-3: the user is back in control — on Win/Linux the
+          // quit may have closed the last window; rebuild instead of leaving
+          // the app alive with zero windows.
+          recreateMainWindowAfterQuitCancelled()
+        })
         return false
       }
     }
@@ -1944,7 +1971,11 @@ app.on('before-quit', (event) => {
       handleQuitCancellation('cli-managed-broker', {
         info: message => mainLog.info(message),
         error: (message, error) => mainLog.error(message, error),
-      }, undefined, () => resetQuitConfirmation())
+      }, undefined, () => {
+        resetQuitConfirmation()
+        // Review minor-3: see the local-app-runtime branch.
+        recreateMainWindowAfterQuitCancelled()
+      })
       return false
     }
 
@@ -2048,6 +2079,9 @@ app.on('before-quit', (event) => {
     // confirm again (same「继续使用」semantics; the retry path above is the
     // contrast case and keeps the marker).
     resetQuitConfirmation()
+    // Review minor-3: same「继续使用」semantics — a Win/Linux quit in flight
+    // may have closed the last window; don't linger as a zero-window zombie.
+    recreateMainWindowAfterQuitCancelled()
     mainLog.error('Quit preparation failed:', error)
   })
 })

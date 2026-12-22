@@ -69,17 +69,18 @@ export const quitConfirmPrompts = new QuitConfirmPromptCoordinator()
 const QUIT_CONFIRM_DETAIL_MAX = 5
 
 /**
- * 「项目 · 标题」 detail rows for the confirmation dialog (m4), first N only.
- * A row falls back to whichever name exists; entries with neither are dropped.
+ * 「项目 · 标题」 detail rows for the confirmation dialog (m4): the first N
+ * NON-empty rows only (empty rows are dropped before the cap). A row falls
+ * back to whichever name exists; entries with neither are dropped.
  */
 export function buildQuitConfirmDetail(sessions: readonly QuitConfirmSessionEntry[]): string {
   return sessions
-    .slice(0, QUIT_CONFIRM_DETAIL_MAX)
     .map(({ workspaceName, title }) => {
       if (workspaceName && title) return `${workspaceName} · ${title}`
-      return workspaceName ?? title ?? ''
+      return workspaceName || title || ''
     })
     .filter(line => line.length > 0)
+    .slice(0, QUIT_CONFIRM_DETAIL_MAX)
     .join('\n')
 }
 
@@ -157,9 +158,7 @@ export interface QuitConfirmRequestDeps {
  * One-shot confirmation marker. Once the user confirmed a quit with running
  * tasks, the re-entered app.quit() fires before-quit AGAIN while the tasks
  * are still up (the cleanup chain stops them later) — this flag lets that
- * event pass without re-prompting. The macOS powerMonitor 'shutdown' handler
- * (m3) flips it too: an OS-commanded shutdown must never be blocked by an
- * unanswerable dialog.
+ * event pass without re-prompting.
  *
  * Reset timing (m1): only when the app hands control back for good — the
  * quit-cancelled dialog's「继续使用」('continue') choice and the cleanup-chain
@@ -174,18 +173,33 @@ export function isQuitConfirmed(): boolean {
 
 export function resetQuitConfirmation(): void {
   quitConfirmed = false
+  quitAutoConfirmed = false
 }
 
 /**
- * m3: macOS system shutdown/reboot fires before-quit with the tasks still
- * up — a confirmation dialog there may be unanswerable (the UI is going
- * down) and would block the OS power off. The 'shutdown' event lands BEFORE
- * that before-quit pass, so flipping the one-shot marker here lets the gate
- * through without prompting; a cancelled cleanup still resets it through the
- * quit-cancelled dialog's「继续使用」choice.
+ * m3 (review minor-4): macOS system shutdown/reboot fires before-quit with
+ * the tasks still up — a confirmation dialog there may be unanswerable (the
+ * UI is going down) and would block the OS power off. The 'shutdown' event
+ * lands BEFORE that before-quit pass, so this marker lets the gate through
+ * without prompting.
+ *
+ * Deliberately SEPARATE from `quitConfirmed` and consumed when the gate
+ * reads it: the auto-confirm covers only the quit it was set for. It never
+ * lingers past that read, so a later quit with running tasks (e.g. after the
+ * shutdown quit was cancelled) confirms again instead of silently passing —
+ * no residue on a rejected quit.
  */
+let quitAutoConfirmed = false
+
 export function markQuitAutoConfirmed(): void {
-  quitConfirmed = true
+  quitAutoConfirmed = true
+}
+
+/** Read-and-clear the auto-confirm marker (the gate is its only consumer). */
+function consumeQuitAutoConfirmed(): boolean {
+  if (!quitAutoConfirmed) return false
+  quitAutoConfirmed = false
+  return true
 }
 
 /**
@@ -197,6 +211,10 @@ export function markQuitAutoConfirmed(): void {
  */
 export function interceptQuitForRunningSessions(deps: QuitConfirmRequestDeps): boolean {
   if (deps.isUpdateInProgress()) return false
+  // m3 (review minor-4): the shutdown auto-confirm passes the gate ONCE and
+  // is consumed by that read — checked before `quitConfirmed` so a stale
+  // marker can never linger behind a user-confirmed quit either.
+  if (consumeQuitAutoConfirmed()) return false
   if (isQuitConfirmed()) return false
   const sessions = deps.getRunningSessions()
   if (sessions.length <= 0) return false
@@ -217,9 +235,8 @@ export function interceptQuitForRunningSessions(deps: QuitConfirmRequestDeps): b
       // B1 (Q4A): the quit may have been triggered by closing the LAST window
       // (Windows/Linux window-all-closed → app.quit()) — the cancelled quit
       // then leaves ZERO windows and the app would linger as a zombie.
-      // Rebuild the main window (same logic as the macOS 'activate'
-      // handler); macOS deliberately runs windowless (dock activate reopens),
-      // so only the zero-window case recovers there.
+      // Windows/Linux rebuild ONLY in that zero-window case; macOS NEVER
+      // rebuilds here (dock 'activate' reopens a window by design).
       if (shouldRecreateWindowAfterQuitCancel(deps.platform, deps.getWindowCount())) {
         deps.logger.info('[quit-confirm] zero windows after cancelled quit; recreating main window')
         deps.recreateMainWindow()

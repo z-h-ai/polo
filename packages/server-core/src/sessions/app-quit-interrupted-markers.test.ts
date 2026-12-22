@@ -31,8 +31,9 @@ const WORKSPACE_ID = 'ws_test'
 // - the call is idempotent TAIL-ONLY (M1): a second run never stacks a second
 //   marker while the first one is still the LAST message, but an older marker
 //   mid-history with fresh turns after it does NOT suppress a new marker;
-// - a session whose restore re-armed queued messages / the answer→resume is
-//   skipped (m2): its work will still run after the restart;
+// - a session whose restore re-armed queued messages / an ARMED answer→resume
+//   is skipped (m2): its work will still run after the restart — a TERMINAL
+//   (completed) resume is dead state and does NOT suppress (review nit-3);
 // - the return value carries the POO-467 bell seam metadata
 //   (messageId / at / summary) per marked session;
 // - an unreadable history is skipped without throwing.
@@ -249,14 +250,43 @@ describe('markSessionsInterruptedByAppQuit (POO-469)', () => {
     expect(managed.messageQueue).toHaveLength(1)
   })
 
-  it('m2: skips a session whose restore re-armed the answer→resume', async () => {
-    // A persisted pendingAgentResume is re-armed during the lazy load inside
-    // the backfill call itself (TERMINAL here so the replay after these
-    // assertions only clears it durably — never re-executes a turn).
-    const filePath = getSessionFilePath(tmpRoot, 'quit-mk-resume')
+  it('m2: skips a session with an ARMED (not-yet-completed) answer→resume (its work will still run)', async () => {
+    // The m2 guard reads the resume re-armed by the restore. Here the lazy
+    // load's OUTPUT is preset in memory (`messagesLoaded` stamped + the
+    // loaded history + the ARMED resume) so the backfill's lazy load
+    // short-circuits — seeding an ARMED resume on disk would make the restore
+    // schedule a real resume execution, which this guard test must not do.
+    const managed = seedSession('quit-mk-resume', [USER_MSG])
+    ;(managed as unknown as { messagesLoaded: boolean }).messagesLoaded = true
+    ;(managed as unknown as { messages: unknown[] }).messages = [
+      { id: 'u-1', role: 'user', content: 'do the thing', timestamp: 1700000000000 },
+    ]
+    ;(managed as unknown as { pendingAgentResume?: unknown }).pendingAgentResume = {
+      messageId: 'u-1',
+      attempts: 1,
+      completed: false,
+    }
+
+    const marked = await sm.markSessionsInterruptedByAppQuit([
+      { sessionId: 'quit-mk-resume', workspaceId: WORKSPACE_ID },
+    ])
+
+    expect(marked).toHaveLength(0)
+    const reloaded = rawMessages('quit-mk-resume') as unknown as { messages: unknown[]; pendingAgentResume?: unknown }
+    // No marker was appended; the ARMED resume is untouched (its turn will
+    // still run after the restart — that is exactly why we skip).
+    expect(reloaded.messages).toHaveLength(1)
+    expect(reloaded.pendingAgentResume).toBeDefined()
+  })
+
+  it('review nit-3: a TERMINAL (completed) answer→resume does NOT skip — the marker is appended', async () => {
+    // A persisted TERMINAL resume is dead state: the restore only clears it
+    // durably without re-executing the answer turn, so nothing will run after
+    // the restart — the 「上次没跑完」 marker must still land.
+    const filePath = getSessionFilePath(tmpRoot, 'quit-mk-resume-terminal')
     mkdirSync(dirname(filePath), { recursive: true })
     writeSessionJsonl(filePath, {
-      id: 'quit-mk-resume',
+      id: 'quit-mk-resume-terminal',
       workspaceRootPath: tmpRoot,
       name: 'app-quit session',
       createdAt: Date.now(),
@@ -266,23 +296,22 @@ describe('markSessionsInterruptedByAppQuit (POO-469)', () => {
       pendingAgentResume: { messageId: 'u-1', attempts: 1, completed: true },
     } as StoredSession)
     const managed = createManagedSession(
-      { id: 'quit-mk-resume', name: 'app-quit session', createdAt: Date.now() },
+      { id: 'quit-mk-resume-terminal', name: 'app-quit session', createdAt: Date.now() },
       buildWorkspace(),
       { productSpaceId: TEST_SPACE_ID, accountId: TEST_ACCOUNT_ID },
     )
-    ;(sm as unknown as { sessions: Map<string, unknown> }).sessions.set('quit-mk-resume', managed)
-    seededSessionIds.add('quit-mk-resume')
+    ;(sm as unknown as { sessions: Map<string, unknown> }).sessions.set('quit-mk-resume-terminal', managed)
+    seededSessionIds.add('quit-mk-resume-terminal')
 
     const marked = await sm.markSessionsInterruptedByAppQuit([
-      { sessionId: 'quit-mk-resume', workspaceId: WORKSPACE_ID },
+      { sessionId: 'quit-mk-resume-terminal', workspaceId: WORKSPACE_ID },
     ])
 
-    expect(marked).toHaveLength(0)
-    const reloaded = rawMessages('quit-mk-resume') as unknown as { messages: unknown[]; pendingAgentResume?: unknown }
-    // No marker was appended; the restore re-armed the resume (the durable
-    // clear runs after these assertions — that is exactly why we skip).
-    expect(reloaded.messages).toHaveLength(1)
-    expect(reloaded.pendingAgentResume).toBeDefined()
+    expect(marked).toHaveLength(1)
+    const reloaded = rawMessages('quit-mk-resume-terminal')
+    expect(reloaded.messages).toHaveLength(2)
+    expect(reloaded.messages[1]!.statusType).toBe('response_interrupted')
+    expect(reloaded.messages[1]!.interruptReason).toBe('app-quit')
   })
 
   it('skips a session whose history is unreadable instead of throwing', async () => {

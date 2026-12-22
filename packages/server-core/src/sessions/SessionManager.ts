@@ -5481,13 +5481,15 @@ export class SessionManager implements ISessionManager {
         sessionLog.error(`[interrupted-sessions] skip ${entry.sessionId}: history unreadable (messagesLoadFailed)`)
         continue
       }
-      // POO-469 m2: a session whose restore re-armed QUEUED messages or the
-      // answer→resume still has work that will run after the restart — the
-      // 「上次没跑完」marker would lie (and the resumed turn plus a manual
-      // 「让它接着做」could double-send). The queue/resume re-arm happens
+      // POO-469 m2 (review nit-3): a session whose restore re-armed QUEUED
+      // messages or an ARMED (not-yet-completed) answer→resume still has work
+      // that will run after the restart — the 「上次没跑完」marker would lie
+      // (and the resumed turn plus a manual 「让它接着做」could double-send).
+      // A TERMINAL (completed) resume is dead state — nothing will run — so
+      // it must NOT suppress the marker. The queue/resume re-arm happens
       // inside the lazy load above, synchronously before it returns, so this
       // check is deterministic (it always observes the re-arm).
-      if (managed.messageQueue.length > 0 || managed.pendingAgentResume !== undefined) {
+      if (managed.messageQueue.length > 0 || (managed.pendingAgentResume !== undefined && !managed.pendingAgentResume.completed)) {
         sessionLog.info(`[interrupted-sessions] skip ${entry.sessionId}: restored queue/resume will still run`)
         continue
       }

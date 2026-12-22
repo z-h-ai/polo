@@ -84,6 +84,11 @@ export const quitCancelPrompts = new QuitCancelPromptCoordinator()
  *「重试退出」('retry') path does NOT reset: the user already confirmed that
  * quit, and the re-entered app.quit() must not pop the confirmation dialog a
  * second time.
+ *
+ * POO-469 review minor-2: a dialog that REJECTS (message box itself failed)
+ * falls back to the same「继续使用」semantics — the app must end up fully
+ * interactive with the confirmation marker reset, never stuck half-quitting
+ * behind a broken dialog.
  */
 export function handleQuitCancellation(
   reason: QuitCancelReason,
@@ -106,5 +111,8 @@ export function handleQuitCancellation(
     }
   }).catch((error) => {
     logger.error('Quit-cancelled dialog failed:', error)
+    // Same「继续使用」semantics as an explicit 'continue' choice: hand
+    // control back to the user (reset the quit-confirmation marker).
+    onContinue()
   })
 }

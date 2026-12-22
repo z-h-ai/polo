@@ -9,9 +9,11 @@
  * came from the last-window close (B1 zero-window zombie); confirm sets the
  * one-shot flag and re-enters quit (the re-entered before-quit is NOT gated
  * again); update installs are never gated; macOS system shutdown bypasses the
- * prompt (m3); repeated quit requests while the dialog is open never stack a
- * second dialog; the one-shot flag re-arms only where the app hands control
- * back for good (quit-cancelled 「继续使用」 / cleanup-chain failure catch — m1).
+ * prompt (m3) with the auto-confirm CONSUMED by that gate read (review
+ * minor-4 — no residue: the next quit with tasks confirms again); repeated
+ * quit requests while the dialog is open never stack a second dialog; the
+ * one-shot flag re-arms only where the app hands control back for good
+ * (quit-cancelled 「继续使用」 / cleanup-chain failure catch — m1).
  */
 
 import { describe, it, expect, mock, beforeEach } from 'bun:test'
@@ -240,6 +242,23 @@ describe('interceptQuitForRunningSessions', () => {
     expect(interceptQuitForRunningSessions(deps)).toBe(false)
     expect(calls.preventQuit).toBe(0)
     expect(dialogCalls).toHaveLength(0)
+  })
+
+  it('m3 review minor-4: the auto-confirm is consumed by the gate — the next quit with tasks confirms again', () => {
+    // powerMonitor 'shutdown' fired, and the gate reads the marker exactly once.
+    markQuitAutoConfirmed()
+    const first = makeDeps({ runningCount: 3 })
+    expect(interceptQuitForRunningSessions(first.deps)).toBe(false)
+    expect(first.calls.preventQuit).toBe(0)
+    expect(dialogCalls).toHaveLength(0)
+
+    // The marker is gone after that read: a fresh quit with tasks still
+    // running (the shutdown quit was rejected somewhere below the gate)
+    // must confirm again — no residue on a rejected quit.
+    const second = makeDeps({ runningCount: 3 })
+    expect(interceptQuitForRunningSessions(second.deps)).toBe(true)
+    expect(second.calls.preventQuit).toBe(1)
+    expect(dialogCalls).toHaveLength(1)
   })
 
   it('is single-flight: a repeated quit while the dialog is open never stacks a second dialog', async () => {
