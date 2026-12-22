@@ -1015,6 +1015,15 @@ async function main(): Promise<number> {
     getWorkspaceForWindow: (id: number) => auxiliary.get(id) ?? (host && !host.isDestroyed() && id === host.webContents.id ? WORKSPACE_ID : null),
     getWindowByWorkspace: () => host,
     getAllWindows: () => (host && !host.isDestroyed() ? [{ window: host, workspaceId: WORKSPACE_ID }] : []),
+    // UEV-11 三跑修正：补齐生产 windowManager 的主窗口钩子——BrowserAreaManager
+    // attach() 靠它们把 attachHostShortcutListener 挂到主窗口 webContents 上
+    // （生产主窗口的 ⌘F/⌘W 通路：Main before-input-event → nudge → IPC →
+    // useBrowserAreaSync → handleFindRequested）。stub 缺这两个钩子时，宿主
+    // 窗口的 ⌘F 没有 Main 侧拦截，会被页面 AppShell 的 ActionRegistry
+    // （app.search hotkey mod+f，window capture）先吃掉——生产主窗口上用户
+    // 实际走的是 Main 侧通路。生产语义对齐，产品代码不动。
+    getMainWindowWebContents: () => (host && !host.isDestroyed() ? [host] : []),
+    onMainWindowCreated: (_cb: (win: BrowserWindow) => void) => () => {},
     trackWindow() {},
     untrackWindow() {},
     registerAuxRenderer: (id: number, _hostWindow: BrowserWindow, ws: string) => auxiliary.set(id, ws),
@@ -1036,6 +1045,25 @@ async function main(): Promise<number> {
     listWorkspaces: () => [{ id: WORKSPACE_ID, remoteServer: null }],
   })
   browserArea.attach()
+  // POO449_KEYBOARD_TRACE=1: log every keyDown the host window's wc sees at
+  // the Main-side input pipe (before-input-event) — the keyboard-trace lane
+  // for ⌘F-delivery questions (UEV-11: does an injected meta+f even reach
+  // Main? does anything preventDefault it before the renderer document?).
+  if (process.env.POO449_KEYBOARD_TRACE === '1') {
+    const attachTrace = () => {
+      const wc = host && !host.isDestroyed() ? host.webContents : null
+      if (!wc || (wc as unknown as { __kbdTrace?: boolean }).__kbdTrace) return
+      ;(wc as unknown as { __kbdTrace?: boolean }).__kbdTrace = true
+      wc.on('before-input-event', (event, input) => {
+        if (input.type !== 'keyDown' && input.type !== 'rawKeyDown') return
+        console.log(`[kbd-trace] host wc=${wc.id} key=${input.key} code=${input.code} meta=${input.meta} ctrl=${input.control} shift=${input.shift} alt=${input.alt} defaultPrevented=${event.defaultPrevented ? 'yes' : 'no'}`)
+      })
+    }
+    attachTrace()
+    app.on('web-contents-created', (_e, wc) => {
+      if (wc.getType() === 'window') attachTrace()
+    })
+  }
   bpm.setAreaFocusRedirect((id) => browserArea?.focusPopoutForTab(id) ?? false)
   bpm.setAreaPopoutHostsProvider(() => browserArea?.getPopoutWindows() ?? [])
 

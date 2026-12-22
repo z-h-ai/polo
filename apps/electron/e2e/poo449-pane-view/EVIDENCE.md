@@ -4,7 +4,8 @@
 > 产品三处 + ④ 断言口径）之后，REPRO 6/6、默认全集（implemented 9 条）与
 > 三条 partial 显式跑（UEV-10/11/15）全部真机绿；过程中修的均为 harness
 > 场景/等待/输入口径，未动产品代码；一处疑似产品缺口（UEV-11 ⌘F 宿主窗口
-> 路由）已留证待裁决。
+> 路由）已留证待裁决——**已翻全：产品修复 57d94dbe0 落地后 UEV-11 升回
+> implemented 并三连绿，见 §9。**
 
 ## 1. 修前基线：缺失（如实记录）
 
@@ -46,7 +47,7 @@ digest 进证据 JSON。
 | 08 | `markdown-code.ts::MARKDOWN_OUTLINE` | U7 | implemented | 真实开关/条目点击 | 8 条标题、点击后**目标标题进入滚动容器可视区（完整可见）**——短文档可达口径，不假断言「滚到顶」（复查口径修正）、**点击前 scrollTop 快照且点击后严格增大**（复查弱点段：夹具在 900px 固定窗口下溢出滚动容器，跳最后一条必须真滚动） |
 | 09 | `markdown-code.ts::CODE_COPY` | U4+U8 | implemented | 真实点击复制 | 真实剪贴板 = 文件全文 + **CopyButton 真实成功信号**（aria-live「已复制」可见翻转 + 按钮 title 跟随——`code-preview-copy` 无 overlay-header-copied testid，复查口径修正） |
 | 10 | `preview-zoom.ts::PREVIEW_ZOOM` | U4+U9 | **partial** | 真实页签切换 | 内嵌代码查看器**无**缩放控件（U9 契约）+ `viewer-zoom` 家族与头部同源；**全屏放大分支未覆盖**（需带 tool-output 的夹具消息，见 §5） |
-| 11 | `find-gating.ts::FIND_GATING` | U3+U6b | implemented | 真实 ⌘F（sendInputEvent，经 Main before-input-event） | PDF 页签无 FindBar/面板；PPT 页签开搜索面板并聚焦输入；网页页签出 FindBar |
+| 11 | `find-gating.ts::FIND_GATING` | U3+U6b | implemented | 真实 ⌘F（sendInputEvent，经 Main before-input-event；宿主窗口 FILE 页签腿经生产宿主快捷通路） | PDF 页签无 FindBar/面板；**宿主窗口 PPT 文件页签 ⌘F 开搜索面板并聚焦输入（翻全，见 §9）**；网页页签出 FindBar；**网页腿收尾后 FindBar ✕ 关闭（三跑卫生修正）** |
 | 12 | `legacy-office.ts::LEGACY_OFFICE` | U10 | implemented | 真实确认/取消点击 + 真实 IPC/引擎（结案复查改3：harness 已接真转换通道） | **按转换通道能力分流**：本 harness 的 `convertLegacyOffice` 已接 server-core 真引擎链（产物落工作区 `legacy-office-converted/`、源只读）→ 确认后真转开新 .docx 页签 + **旧页签关闭之后**页签数守恒；无通道机器走产品 `!result` 路径 = failed 面、**不发 toast**（结案复查改2，原 toast 断言改 failed 面文案断言）、页签不增、源不变、说明面按钮有去向；.ppt 同口径（无 LibreOffice → unavailable 面）+ LibreOffice 分支等终端面或产品页签再读 |
 | 13 | `popout.ts::POPOUT_CARRIER` | U3/U5/U6b/U8 | implemented | carrier 内真实 DOM 点击 + 真实 ⌘F（carrier webContents） | carrier 内 PDF 翻页/缩放、PPT ⌘F 面板、代码复制全文 |
 | 14 | `i18n-narrow.ts::I18N_LANGS` | U11 | implemented | setLang(en\|ja) | 7 个新控件可访问名 = `t(key)`；en 头部无 CJK |
@@ -193,7 +194,7 @@ POO449_SCENARIOS=UEV-15 bun apps/electron/e2e/poo449-pane-view/run.mjs
 | UEV-08 | PASS | 同上 |
 | UEV-09 | PASS | 同上 |
 | UEV-10（partial，显式跑） | PASS | `run-20261222-011729-40505` |
-| UEV-11（partial，显式跑） | PASS | `run-20261222-011621-39121` |
+| UEV-11（partial，显式跑） | PASS | `run-20261222-011621-39121`（翻全后见 §9） |
 | UEV-12 | PASS | `run-20261222-012112-46078`（.ppt 夹具缺席按设计记录） |
 | UEV-13 | PASS | 同上 |
 | UEV-14 | PASS | 同上 |
@@ -251,7 +252,8 @@ POO449_SCENARIOS=UEV-15 bun apps/electron/e2e/poo449-pane-view/run.mjs
   不落输入框，证据 `UEV-11-ppt-host-no-route`）。网页页签 ⌘F 改走真实
   路径（guest BrowserView webContents 的真实按键，`UEV-11-web-guest`）真跑绿；
   PDF 页签零面板/零 FindBar 保持绿。**疑似产品缺口（宿主窗口 ⌘F 路由缺失），
-  待裁决；harness 不补产品代码。**
+  待裁决；harness 不补产品代码。——已翻全：57d94dbe0 后升回 implemented，
+  见 §9。**
 - **UEV-15 → partial**：「240px 地板 + 窄档两档」不可达——键盘地板是
   `CANVAS_PANE_MIN_RATIO(0.25) × 1440 = 360px`，restore 也按带钳制
   （canvas-pane.ts）；压窄窗口到 960/1080 触发 POO-398 让位链把右栏整个
@@ -268,3 +270,69 @@ POO449_SCENARIOS=UEV-15 bun apps/electron/e2e/poo449-pane-view/run.mjs
   注释设想的「Main 只在焦点于右栏根内时拦截 ⌘F」并未实现；如需达成
   「PPT 页签 ⌘F 开搜索面板」，需要产品侧在宿主窗口（或右栏根聚焦时）补
   ⌘F 拦截→nudge 的路由。
+  **【2026-12-22 翻全复核，见 §9】该缺口已由产品修复 57d94dbe0 关闭：生产
+  主窗口本就有 `attachHostShortcutListener` 的 ⌘F 拦截（browser-area-manager
+  ——harness 的 wm stub 缺 `getMainWindowWebContents`/`onMainWindowCreated`
+  两个钩子才让它缺席，五跑补齐）；57d94dbe0 另补的 renderer document
+  capture 在挂载 AppShell 的表面会被 ActionRegistry 的 `app.search`
+  （mod+f，window capture）先吞——主窗口上用户实际走的是 Main 侧通路，
+  该 capture 只在无 AppShell registry 的表面（如 carrier 页）可达。scenario
+  门禁断言用户可见结果（面板打开+聚焦输入），不绑内部送达层。
+
+## 9. UEV-11 翻全（2026-12-22，产品修复 57d94dbe0 后真机三连绿）
+
+产品修复 57d94dbe0（useAreaFindBar 内补 document keydown capture：darwin
+meta/他端 ctrl、可编辑目标豁免 → handleFindRequested，路由复用既有
+web/pptx 分发）落地后，本 harness 只改 harness 侧（场景 + 装配 + 构建定义），
+产品代码零改动，UEV-11 由 partial 升回 **implemented** 并真机全绿：
+
+| 轮次 | 结果 | run id | 备注 |
+|---|---|---|---|
+| 五跑 | PASS 1/1 | `run-20261222-072842-64368` | 首轮全绿，带 `POO449_KEYBOARD_TRACE=1` 键盘追踪 |
+| 六跑 | PASS 1/1 | `run-20261222-074102-67095` | 干净复跑（无追踪 env） |
+| 七跑 | PASS 1/1 | `run-20261222-074302-80951` | 干净复跑（无追踪 env）——连绿确认 |
+
+证据根 `/tmp/poo449-pane-view-a6d9156c/evidence/`（截图
+`UEV-11-ppt-host-find.png`、焦点前提 `UEV-11-ppt-host-focus.json`、键盘
+取证 `UEV-11-ppt-chord-keylog.json`）。
+
+### 9.1 本轮修的三处 harness 口径（现象 → 根因 → 修法，均非产品缺陷）
+
+1. **网页腿 guest 发现竞态（二跑）**：host DOM 已见 web 容器时 guest 的
+   首次导航仍在途（证据时间戳早于 did-navigate 日志，`guest.getURL()` 停在
+   about:blank → `found:false` → 和弦发空）。→ guest 发现改 `until` 轮询。
+2. **网页腿 FindBar 残留（三跑卫生修正）**：FindBar 随页签切换仍保持渲染
+   （首跑/二跑/三跑一致；首跑 §8.3 的「无 FindBar」note 与它自己的 probe
+   数据 `findBar:1` 矛盾——实为上一腿残留）。残留 bar 的自动聚焦输入框会把
+   后续宿主 ⌘F 变成可编辑目标（产品捕获按设计豁免）。→ 网页腿收尾真实点击
+   bar 自己的 ✕（本地化 aria-label），断言其卸载。
+3. **宿主窗口 ⌘F 通路装配缺口（三~五跑定位，五跑修正）**：补齐 harness wm
+   stub 的 `getMainWindowWebContents`/`onMainWindowCreated` 两个钩子——
+   `BrowserAreaManager.attach()` 靠它们把生产 `attachHostShortcutListener`
+   挂上宿主 webContents。此前 stub 缺钩子 → 生产主窗口的 ⌘F Main 侧拦截
+   在 harness 缺席 → 注入的 ⌘F（`POO449_KEYBOARD_TRACE=1` 实证：到达
+   Main `before-input-event`、`defaultPrevented=no`）被宿主页面 AppShell
+   ActionRegistry 的 `app.search`（mod+f，window capture，无 when 子句）
+   先吞，进不了任何 document 级监听。装配补齐后 trace 显示
+   `key=f meta=true defaultPrevented=yes`——与生产主窗口一致：⌘F（焦点在
+   区域内）由 Main 拦截 → `emitNudge('find')` → FIND_REQUESTED →
+   useBrowserAreaSync → handleFindRequested → pptx nonce → 面板开 + 输入框
+   聚焦。
+
+### 9.2 产品侧观察（如实记录，未改动产品）
+
+- **57d94dbe0 的 renderer document capture 在挂载 AppShell 的表面被
+  `app.search`（mod+f）遮蔽**：ActionRegistry 在 window capture 层
+  preventDefault + stopPropagation，document capture（含 57d94dbe0 新加的）
+  永远收不到 ⌘F。主窗口上用户 ⌘F 实际由 `attachHostShortcutListener` 的
+  Main 侧通路服务（面板/FindBar 照常打开——用户可见行为达成）；该 capture
+  只在无 AppShell registry 的表面（如 popout carrier 页）可达。
+  **连带发现（建议产品跟进）**：`use-area-find-bar.ts` 新加代码直接读
+  `process.platform`——生产 renderer bundle 无 define、页面主世界无
+  `process`（sandbox:false + contextIsolation:true + bootstrap preload，
+  本机探针双向实测 `typeof process === 'undefined'`），该模块在生产主窗口/
+  carrier 首次挂载即抛 `process is not defined`（harness 宿主页同因整页
+  崩溃，run-20261222-070356-73580 日志为证）。harness 侧以 build define
+  对齐仓库既有 build-time define 纪律烘入平台（build.mjs `rendererDefine`）
+  绕开；产品侧建议 apps/electron vite.config.ts 补 define 或改走 preload
+  暴露的平台标记。

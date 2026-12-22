@@ -350,6 +350,16 @@ const dedupe = ['react', 'react-dom']
 // 2026-12-05, was pinned this way). Default OFF: production semantics.
 const reactDevDefine = process.env.POO449_REACT_DEV === '1' ? { 'process.env.NODE_ENV': '"development"' } : {}
 
+// 57d94dbe0 (UEV-11 宿主窗口 ⌘F 通路) 让 useAreaFindBar 在 renderer 里直接读
+// `process.platform`。宿主/carrier 页运行的窗口主世界没有 `process`（sandbox
+// renderer 没有；非 sandbox + contextIsolation 的主世界也没有——本机探针双
+// 向实测），宿主页面加载即整页崩溃（ReferenceError: process is not defined，
+// 首次 UEV-11 复跑日志为证）。harness 侧对齐仓库既有 build-time define 纪律
+// （build:main 的 esbuild --define:process.env.*）：把 build 时平台烘进页面
+// bundle——本机 darwin 编译出 darwin 语义，与产品同机运行时意图一致；产品
+// 代码不动（生产 renderer bundle 的同一引用是否需要产品侧跟进，见 EVIDENCE）。
+const rendererDefine = { ...reactDevDefine, 'process.platform': JSON.stringify(process.platform) }
+
 // 1. Host page: production RightSidebarPane + useBrowserAreaSync +
 //    useBrowserPaneEvents + the shared chat-link openers
 //    (lib/chat-link-routing) + the POO-368 reference row
@@ -366,7 +376,7 @@ await viteBuild({
   worker: { format: 'es' },
   plugins: [poloResolver, react(), tailwind(), worktreeOnlyAssertionVite()],
   resolve: { alias, dedupe },
-  define: reactDevDefine,
+  define: rendererDefine,
   build: {
     target: 'esnext',
     outDir: join(build, 'pages', 'host'),
@@ -391,7 +401,7 @@ await viteBuild({
   worker: { format: 'es' },
   plugins: [poloResolver, react(), tailwind(), officeXlsxWorkerPlugin(), worktreeOnlyAssertionVite()],
   resolve: { alias, dedupe },
-  define: reactDevDefine,
+  define: rendererDefine,
   build: {
     target: 'esnext',
     outDir: join(build, 'renderer'),
