@@ -68,15 +68,31 @@ describe('POO-479 unit 3 — preSendCompactionDue (threshold / no usage / stalen
 
 describe('POO-479 unit 3 — overflowProximity (finalized rule, proximity half)', () => {
   it('near the window → true; below → false', () => {
-    expect(overflowProximity(fakeSession([assistantUsage(131_100, 1)]), 16_384)).toBe(true);
-    expect(overflowProximity(fakeSession([assistantUsage(130_000, 1)]), 16_384)).toBe(false);
-    expect(overflowProximity(fakeSession([assistantUsage(999_999, 1)], 0), 16_384)).toBe(false);
+    expect(overflowProximity(fakeSession([assistantUsage(131_100, 1)]), 16_384, false)).toBe(true);
+    expect(overflowProximity(fakeSession([assistantUsage(130_000, 1)]), 16_384, false)).toBe(false);
+    expect(overflowProximity(fakeSession([assistantUsage(999_999, 1)], 0), 16_384, false)).toBe(false);
   });
 
-  it('staleness guard (review): usage read from BEFORE a finished compaction never counts as near', () => {
-    // The errored turn after a compaction: the rebuilt state still carries the
-    // pre-compaction usage — without the guard this would misroute any
-    // overflow-shaped error into a recovery.
+  it('staleness guard (review ruling ②, N5): a compaction IN THIS TURN freezes the reading', () => {
+    // This turn compacted (pre-send or recovery): the rebuilt state still
+    // carries the PRE-compaction usage — without the guard this would misroute
+    // any overflow-shaped error into a recovery.
+    const messages = [
+      userMessage(1, 'long ago'),
+      assistantUsage(200_000, 100),
+      compactionSummary(200),
+      userMessage(300, 'fresh turn'),
+      assistantUsage(0, 400, 'error'),
+    ];
+    expect(overflowProximity(fakeSession(messages), 16_384, true)).toBe(false);
+    expect(overflowProximity(fakeSession([assistantUsage(131_100, 1)]), 16_384, true)).toBe(false);
+  });
+
+  it('the marker is TURN-LOCAL (N5): a compaction from BEFORE this turn no longer gates the verdict', () => {
+    // The same stale-usage shape — but this turn did NOT compact (a manual
+    // /compact or a previous turn's pre-send produced the summary). The
+    // stale-but-best-available usage is still the occupancy evidence: the
+    // old message-timestamp guard that froze these judgments is gone.
     const messages = [
       userMessage(1, 'long ago'),
       assistantUsage(200_000, 100),
@@ -85,11 +101,7 @@ describe('POO-479 unit 3 — overflowProximity (finalized rule, proximity half)'
       assistantUsage(0, 400, 'error'),
     ];
     expect(hasCompactionAfterLastUsage(messages)).toBe(true);
-    expect(overflowProximity(fakeSession(messages), 16_384)).toBe(false);
-    // The same occupancy WITHOUT an intervening compaction still reads near —
-    // the guard narrows the stale reading, not the rule.
-    const withoutCompaction = messages.filter(message => (message as { role?: string }).role !== 'compactionSummary');
-    expect(overflowProximity(fakeSession(withoutCompaction), 16_384)).toBe(true);
+    expect(overflowProximity(fakeSession(messages), 16_384, false)).toBe(true);
   });
 });
 

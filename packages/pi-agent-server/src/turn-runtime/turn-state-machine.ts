@@ -45,8 +45,14 @@ export type TurnReason =
   | 'empty_response'
   | 'context_overflow'
   | 'tool_call_truncated'
-  /** A compaction operation failed (pre-send or recovery) — review I4 leaves the trace on reasons, not only stderr. */
-  | 'compaction_failed';
+  /** A PRE-SEND compaction failed (review I4 leaves the trace on reasons, not only stderr); the turn still sends. */
+  | 'compaction_failed_presend'
+  /** The RECOVERY compaction on a true overflow failed → the turn ends `compaction_failed`. */
+  | 'compaction_failed_recovery'
+  /** Legacy exit (review I2): rejected at the FIFO entry, before its turn runtime existed. */
+  | 'prompt_turn_rejected'
+  /** Legacy exit (review I2): failed between admission and the turn runtime taking over. */
+  | 'runtime_setup_failed';
 
 /**
  * The auto counters reported on every `polo_turn_end` (plan §3). Unit 3 only
@@ -243,7 +249,7 @@ export interface TurnWatchdogCallbacks {
   onFirstEventTimeout(): void;
   /** Request in flight and no stream data within streamIdleTimeoutMs. */
   onStreamIdleTimeout(): void;
-  /** Compaction finished but the resend produced no first event within compactResendStartTimeoutMs. */
+  /** Compaction finished but the follow-up request was not ISSUED within compactResendStartTimeoutMs (once issued, the first-event watchdog owns the silence — plan §7 ruling ③). */
   onResendStartTimeout(): void;
   /** One compaction operation exceeded compactionDeadlineMs. */
   onCompactionDeadline(): void;

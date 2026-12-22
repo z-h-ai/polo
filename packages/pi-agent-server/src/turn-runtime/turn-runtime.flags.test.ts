@@ -1,4 +1,4 @@
-import { describe, expect, it, mock } from 'bun:test';
+import { afterEach, describe, expect, it, mock } from 'bun:test';
 import { TURN_RUNTIME_FLAGS } from '../../../shared/src/turn-runtime-flags.ts';
 import type { AgentMessage } from '@mariozechner/pi-agent-core';
 import type { TurnClock, TurnOutcome } from './turn-state-machine.ts';
@@ -19,8 +19,16 @@ import type { TurnClock, TurnOutcome } from './turn-state-machine.ts';
  * imported; every test mutates the SAME object the runtime reads.
  */
 
+// Review N9: restore the flags in ONE afterEach instead of trailing restore
+// lines — a failing assertion mid-test used to leak the mutated flag into the
+// next test. The defaults must be a PRISTINE copy: after mock.module the
+// imported TURN_RUNTIME_FLAGS IS the mutated `flags` object, so restoring
+// "from itself" would be a no-op.
+const FLAGS_DEFAULTS = { ...TURN_RUNTIME_FLAGS };
 const flags = { ...TURN_RUNTIME_FLAGS };
 mock.module('../../../shared/src/turn-runtime-flags.ts', () => ({ TURN_RUNTIME_FLAGS: flags }));
+
+afterEach(() => { Object.assign(flags, FLAGS_DEFAULTS); });
 
 const { createTurnRuntime } = await import('./turn-runtime.ts');
 
@@ -122,7 +130,6 @@ async function outcomeOf(events: Array<Record<string, unknown>>): Promise<TurnOu
 describe('POO-479 review B2 — overflowRecovery flag', () => {
   it('false: an overflow-shaped error takes the plain error path — no compaction, no resend', async () => {
     flags.overflowRecovery = false;
-    flags.watchdogs = true;
     const state = { messages: [] as AgentMessage[] };
     const session = fakeSession({
       state,
@@ -142,12 +149,9 @@ describe('POO-479 review B2 — overflowRecovery flag', () => {
     expect(end.auto?.overflowResends).toBe(0);
     expect(end.reasons).toContain('context_overflow'); // classified, just not recovered
     expect(record.errors).toHaveLength(0);
-    flags.overflowRecovery = true;
   });
 
   it('true (same script): the recovery runs — compact → drop → continue → completed', async () => {
-    flags.overflowRecovery = true;
-    flags.watchdogs = true;
     const state = { messages: [] as AgentMessage[] };
     const session = fakeSession({
       state,
@@ -186,7 +190,6 @@ describe('POO-479 review B2 — overflowRecovery flag', () => {
 
 describe('POO-479 review B2 — watchdogs flag', () => {
   it('false: no first-event timer is armed — a late reply still completes', async () => {
-    flags.overflowRecovery = true;
     flags.watchdogs = false;
     const state = { messages: [] as AgentMessage[] };
     let release!: () => void;
@@ -208,11 +211,9 @@ describe('POO-479 review B2 — watchdogs flag', () => {
     release();
     await done;
     expect(await outcomeOf(record.events)).toBe('completed'); // NOT no_response
-    flags.watchdogs = true;
   });
 
   it('true (contrast): the same silence halts as no_response, and the halt deadline finalizes even when abort wedges (review I1)', async () => {
-    flags.watchdogs = true;
     const state = { messages: [] as AgentMessage[] };
     const session = fakeSession({
       state,
@@ -234,7 +235,6 @@ describe('POO-479 review B2 — watchdogs flag', () => {
 
 describe('POO-479 review I1 — requestAbort is truly bounded', () => {
   it('the timer starts BEFORE session.abort: a wedged abort still finalizes aborted within the deadline', async () => {
-    flags.watchdogs = true;
     const state = { messages: [] as AgentMessage[] };
     const session = fakeSession({
       state,
@@ -251,7 +251,6 @@ describe('POO-479 review I1 — requestAbort is truly bounded', () => {
   });
 
   it('a settling abort still wins the race (loop finalizes through the abort agent_end)', async () => {
-    flags.watchdogs = true;
     const state = { messages: [] as AgentMessage[] };
     let releasePrompt!: () => void;
     const gate = new Promise<void>(resolve => { releasePrompt = resolve; });

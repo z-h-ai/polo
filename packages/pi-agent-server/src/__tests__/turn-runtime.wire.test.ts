@@ -119,8 +119,8 @@ interface WireIo {
   send: (msg: unknown) => void
   /** Waits for an outbound protocol message matching the predicate. */
   waitFor: (pred: (m: Outbound) => boolean, ms?: number) => Promise<Outbound>
-  /** Waits for a tool_execute_request and returns its requestId. */
-  waitForToolRequest: () => Promise<string>
+  /** Waits for THIS turn's tool_execute_request and returns its requestId (review N8: the predicate carries the turnId). */
+  waitForToolRequest: (turnId: string) => Promise<string>
   captured: () => Captured[]
   outbound: Outbound[]
 }
@@ -235,8 +235,8 @@ async function withWireWorker(options: WorkerOptions, run: (io: WireIo) => Promi
     },
     send,
     waitFor,
-    waitForToolRequest: async (): Promise<string> => {
-      const msg = await waitFor(m => m.type === 'tool_execute_request')
+    waitForToolRequest: async (turnId: string): Promise<string> => {
+      const msg = await waitFor(m => m.type === 'tool_execute_request' && m.canonicalTurnId === turnId)
       return msg.requestId as string
     },
     captured: () => captured,
@@ -401,7 +401,7 @@ test('W3 (S5 shape) the RECOVERY compaction fails on a true overflow → compact
     // compaction_failed (plan Q3; 真超窗且恢复整理失败).
     const end = expectTurnContract(turn.turnId, turn.events, 'compaction_failed', { overflowResends: 1, compactions: 0 })
     expect(end.reasons).toContain('context_overflow')
-    expect(end.reasons).toContain('compaction_failed') // review I4: the trace on reasons
+    expect(end.reasons).toContain('compaction_failed_recovery') // review I4: the trace on reasons (N6 split)
     // The follow-up turn still sees the overflow-shaped transcript (the
     // failed recovery left it in place), so ITS pre-send compaction fires and
     // fails too (send-anyway) — at least the recovery summary ran once.
@@ -479,7 +479,7 @@ test('W7 a long tool execution arms nothing: the turn completes despite a tool s
   }, async io => {
     const started = io.startTurn('tool turn')
     // Hold the tool for LONGER than both tightened watchdogs.
-    const requestId = await io.waitForToolRequest()
+    const requestId = await io.waitForToolRequest(started.turnId)
     await new Promise(resolve => setTimeout(resolve, 4500))
     io.send({ type: 'tool_execute_response', requestId, result: { content: 'tool result', isError: false } })
     const turn = { turnId: started.turnId, events: (await started.done).events }
@@ -527,8 +527,10 @@ test('W8 (B1) long-session loop: pre-send compaction keeps judging THIS turn —
     const turn = await io.promptTurn('turn whose history gets compacted first')
     expectTurnContract(turn.turnId, turn.events, 'completed', { compactions: 1 })
     const captured = io.captured().slice(before)
-    // ONE compaction step; the POO-435 thinking pin may re-issue the summary
-    // request once on a long history, so accept 1-2 upstream summary calls.
+    // Up to TWO compaction summary requests: the SDK's checkpoint summary plus
+    // the split-turn turn-prefix summary (long histories get split). The
+    // POO-435 thinking pin only sets BOTH summaries' thinking to disabled —
+    // it never re-issues a request.
     const summaryRequests = captured.filter(c => isCompactionRequest(c.body))
     expect(summaryRequests.length).toBeGreaterThanOrEqual(1)
     expect(summaryRequests.length).toBeLessThanOrEqual(2)
@@ -716,7 +718,8 @@ test('W14 (I4) a FAILED pre-send compaction still sends: turn completes and polo
     // Plan Q3: a failed PRE-SEND compaction never ends the turn — record and
     // send anyway; the trace lives on reasons (review I4), not just stderr.
     const end = expectTurnContract(turn.turnId, turn.events, 'completed', { compactions: 0 })
-    expect(end.reasons).toContain('compaction_failed')
+    expect(end.reasons).toContain('compaction_failed_presend') // review I4: the trace on reasons (N6 split)
+    expect(end.reasons).not.toContain('compaction_failed_recovery')
     expect(end.reasons).not.toContain('context_overflow')
     expect(summaryRequests).toBe(1)
     expect(streamingRequests).toBe(2) // both replies went out

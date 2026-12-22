@@ -1781,25 +1781,31 @@ async function handlePrompt(msg: Extract<InboundMessage, { type: 'prompt' }>): P
   // The SDK followUp queue can return before a queued prompt executes. Admit
   // FIFO here so each SDK invocation and its tools retain their own context.
   let drainEvents: (() => Promise<void>) | undefined;
+  // Review N7: once the turn's runtime has settled, ITS polo_turn_end was
+  // already sent — the legacy catches below must not append a second one.
+  // (The legacy error + synthetic agent_end still go out: the baseline's
+  // double agent_end behaviour is unchanged by the review.)
+  const runtimeState = { settled: false };
   try {
     await promptTurns.run(msg.canonicalTurnId, () => handleAdmittedPrompt(msg, session => {
       // Capture this invocation's producer before it starts; the drain is the
       // FIFO settlement tail — bounded by drainDeadlineMs (unit 3), never an
       // unbounded wait.
       drainEvents = createPiPromptEventDrain(session, { deadlineMs: resolveTurnRuntimeParams().drainDeadlineMs });
-    }), async () => { await drainEvents?.(); });
+    }, runtimeState), async () => { await drainEvents?.(); });
   }
   catch (error) {
     // Legacy exit 1 (review I2): rejected at the FIFO entry — typically a
     // queued turn aborted before its admission (its context was closed while
-    // it waited behind an earlier turn).
-    emitLegacyTurnEnd(msg.canonicalTurnId, 'prompt_turn_rejected');
+    // it waited behind an earlier turn). A runtime-settled turn already sent
+    // its own polo_turn_end (N7): only the error + agent_end follow.
+    if (!runtimeState.settled) emitLegacyTurnEnd(msg.canonicalTurnId, 'prompt_turn_rejected');
     send({ type: 'error', canonicalTurnId: msg.canonicalTurnId, message: error instanceof Error ? error.message : String(error), code: 'prompt_error' });
     send({ type: 'event', canonicalTurnId: msg.canonicalTurnId, event: { type: 'agent_end', messages: [] } });
   }
 }
 
-async function handleAdmittedPrompt(msg: Extract<InboundMessage, { type: 'prompt' }>, bindProducer: (session: AgentSession) => void): Promise<void> {
+async function handleAdmittedPrompt(msg: Extract<InboundMessage, { type: 'prompt' }>, bindProducer: (session: AgentSession) => void, runtimeState: { settled: boolean }): Promise<void> {
   // POO-348 U2a: settle the interceptor's session-tool registry BEFORE any
   // await (the first one below is ensureSession()) so this turn's request
   // headers are filtered with this turn's resident set. Absent field →
@@ -1868,16 +1874,25 @@ async function handleAdmittedPrompt(msg: Extract<InboundMessage, { type: 'prompt
       handleSessionEvent(event, originalTurn);
     });
 
-    await runtime.run();
+    try {
+      await runtime.run();
+    } finally {
+      // Review N7: the runtime settled (resolve or reject) — its own
+      // polo_turn_end went out before any terminal, so the legacy catches
+      // must not append a second one.
+      runtimeState.settled = true;
+    }
   } catch (error) {
     // Failures BEFORE the runtime started (session creation, subscription
     // setup) keep the legacy exit (review I2: now WITH the turn's
     // polo_turn_end): error channel + synthetic agent_end so the main
     // process event queue unblocks. Runtime failures finalize inside the
-    // runtime and never reach this catch.
+    // runtime and never reach this catch — and when a settle-tail failure
+    // DOES surface after a settled runtime, its polo_turn_end is already on
+    // the wire (N7): only the error + agent_end follow.
     const errorMsg = error instanceof Error ? error.message : String(error);
     debugLog(`Prompt failed: ${errorMsg}`);
-    emitLegacyTurnEnd(msg.canonicalTurnId, 'runtime_setup_failed');
+    if (!runtimeState.settled) emitLegacyTurnEnd(msg.canonicalTurnId, 'runtime_setup_failed');
     send({ type: 'error', canonicalTurnId: msg.canonicalTurnId, message: errorMsg, code: 'prompt_error' });
     send({ type: 'event', canonicalTurnId: msg.canonicalTurnId, event: { type: 'agent_end', messages: [] } });
   } finally {

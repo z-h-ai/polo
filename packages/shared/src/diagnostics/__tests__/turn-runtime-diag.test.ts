@@ -2,9 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
 import { flushTurnRuntimeDiagStderr, setTurnRuntimeDiagWriter, writeTurnRuntimeDiagEvent } from '../turn-runtime-diag.ts';
 
 /**
- * POO-479 review P3 — the worker stderr sink for hook failures: consecutive
- * same-kind events merge into ONE line with a count, and a normal turn (no
- * hook failures) writes zero lines. The installed-writer path (Electron main)
+ * POO-479 review P3 — the worker stderr sink for hook failures: the FIRST
+ * occurrence of a line writes DIRECTLY (a SIGKILLed worker runs no exit
+ * handler, so a single failure must not wait in a streak buffer), and only
+ * consecutive DUPLICATES merge into one counted line; a normal turn (no hook
+ * failures) writes zero lines. The installed-writer path (Electron main)
  * bypasses stderr entirely.
  */
 
@@ -39,39 +41,50 @@ describe('turn-runtime-diag stderr sink (review P3)', () => {
     expect(stderr!.mock.calls).toHaveLength(0);
   });
 
-  it('consecutive same-kind events merge into one counted line when the streak ends', () => {
-    for (let i = 0; i < 5; i++) writeTurnRuntimeDiagEvent({ event: 'turn_runtime_hook_failed', hook: 'onProviderEvent', reason: 'boom' });
-    expect(stderr!.mock.calls).toHaveLength(0); // streak held, not one line each
+  it('the first occurrence writes directly; only consecutive duplicates merge', () => {
+    writeTurnRuntimeDiagEvent({ event: 'turn_runtime_hook_failed', hook: 'onProviderEvent', reason: 'boom' });
+    expect(capturedLines()).toEqual(['[turn-runtime] hook failed: onProviderEvent: boom']);
+    for (let i = 0; i < 4; i++) writeTurnRuntimeDiagEvent({ event: 'turn_runtime_hook_failed', hook: 'onProviderEvent', reason: 'boom' });
+    expect(stderr!.mock.calls).toHaveLength(1); // duplicates held, not one line each
     writeTurnRuntimeDiagEvent({ event: 'turn_runtime_hook_failed', hook: 'onRequestEnd', reason: 'different' });
     const written = capturedLines();
-    // Only the ENDED streak is flushed (with its count); the new streak stays pending.
-    expect(written).toEqual(['[turn-runtime] hook failed: onProviderEvent: boom (x5)']);
-    expect(stderr!.mock.calls).toHaveLength(1);
-    flushTurnRuntimeDiagStderr(); // the new streak flushes un-counted (count 1)
-    expect(capturedLines()).toContain('[turn-runtime] hook failed: onRequestEnd: different');
+    // The ended streak's duplicate count flushes, then the new first writes directly.
+    expect(written).toEqual([
+      '[turn-runtime] hook failed: onProviderEvent: boom',
+      '[turn-runtime] hook failed: onProviderEvent: boom (x4)',
+      '[turn-runtime] hook failed: onRequestEnd: different',
+    ]);
   });
 
-  it('a single event stays a single un-counted line', () => {
+  it('a single event is written at once — a SIGKILL cannot take it (N4)', () => {
     writeTurnRuntimeDiagEvent({ event: 'turn_runtime_hook_failed', hook: 'onRequestIssued', reason: 'once' });
+    expect(capturedLines()).toEqual(['[turn-runtime] hook failed: onRequestIssued: once']);
+    // A different line also writes at once — nothing is held across kinds.
     writeTurnRuntimeDiagEvent({ event: 'turn_runtime_hook_failed', hook: 'onRequestIssued', reason: 'other reason' });
-    const written = capturedLines();
-    expect(written).toEqual(['[turn-runtime] hook failed: onRequestIssued: once']);
+    expect(capturedLines()).toEqual([
+      '[turn-runtime] hook failed: onRequestIssued: once',
+      '[turn-runtime] hook failed: onRequestIssued: other reason',
+    ]);
   });
 
   it('a long streak flushes at the cap so nothing waits forever', () => {
     for (let i = 0; i < 250; i++) writeTurnRuntimeDiagEvent({ event: 'turn_runtime_hook_failed', hook: 'onProviderEvent', reason: 'flood' });
     const written = capturedLines();
-    // 100 + 100 flushed at the cap, 50 still pending at the end.
+    // First write direct, then 100 + 100 duplicates flushed at the cap, 49 still held.
     expect(written.filter(line => line.includes('(x100)'))).toHaveLength(2);
     writeTurnRuntimeDiagEvent({ event: 'turn_runtime_hook_failed', hook: 'other', reason: 'end' });
-    expect(capturedLines()).toContain('[turn-runtime] hook failed: onProviderEvent: flood (x50)');
+    expect(capturedLines()).toContain('[turn-runtime] hook failed: onProviderEvent: flood (x49)');
   });
 
-  it('the held streak is flushed on demand (the exit handlers share this path)', () => {
+  it('held duplicates flush on demand (the exit handlers share this path)', () => {
     writeTurnRuntimeDiagEvent({ event: 'turn_runtime_hook_failed', hook: 'onProviderEvent', reason: 'held' });
-    expect(stderr!.mock.calls).toHaveLength(0);
-    flushTurnRuntimeDiagStderr();
+    writeTurnRuntimeDiagEvent({ event: 'turn_runtime_hook_failed', hook: 'onProviderEvent', reason: 'held' });
     expect(capturedLines()).toEqual(['[turn-runtime] hook failed: onProviderEvent: held']);
+    flushTurnRuntimeDiagStderr();
+    expect(capturedLines()).toEqual([
+      '[turn-runtime] hook failed: onProviderEvent: held',
+      '[turn-runtime] hook failed: onProviderEvent: held (x1)',
+    ]);
   });
 
   it('the installed writer path never touches stderr', () => {

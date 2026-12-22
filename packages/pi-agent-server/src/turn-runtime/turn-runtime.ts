@@ -130,6 +130,13 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
   // compaction — see reanchorJudgmentBaseline().
   let judgmentBaseline = deps.session.agent.state.messages.length;
 
+  // N5 (review ruling ②, turn-local staleness): whether THIS turn already
+  // compacted successfully. It gates the overflow proximity reading for the
+  // rest of the turn — a compaction BEFORE this turn (manual /compact, a
+  // previous turn's pre-send) no longer freezes the verdict (see
+  // overflowProximity).
+  let compactedThisTurn = false;
+
   let finalized = false;
   let finalizedResolve: (() => void) | undefined;
   const finalizedPromise = new Promise<void>(resolve => { finalizedResolve = resolve; });
@@ -167,7 +174,10 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
       halt('no_response', `no first provider event within ${params.firstEventTimeoutMs}ms of the issued request`);
     },
     onStreamIdleTimeout: () => halt('stalled', `no stream data for ${params.streamIdleTimeoutMs}ms while a request was in flight`),
-    onResendStartTimeout: () => halt('no_response', `the post-compaction reply did not start within ${params.compactResendStartTimeoutMs}ms`),
+    // Ruling ③ (plan §7): this timer guards ONLY the Polo-internal gap between
+    // "compaction ended" and "the resend REQUEST was issued" — once the request
+    // is out, the first-event watchdog owns the silence.
+    onResendStartTimeout: () => halt('no_response', `the post-compaction resend request was not issued within ${params.compactResendStartTimeoutMs}ms`),
     onCompactionDeadline: () => {
       // runCompactionWithDeadline rejects at the same moment and owns the
       // caller-visible failure; this callback only keeps the log line.
@@ -276,18 +286,32 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
 
   async function runCompactionStep(kind: 'pre-send' | 'overflow-recovery'): Promise<boolean> {
     // User abort wins (review P3): never start a NEW summary request once the
-    // turn has been asked to stop.
+    // turn has been asked to stop. Checked twice — here (fast path, before
+    // even queueing) and inside the chain lambda below (an abort that arrives
+    // while this step is queued behind a manual compaction must not start a
+    // summary request once the slot opens).
     if (checkAborted()) return false;
     debug(`${kind} compaction starting`);
     watchdogs.onCompactionStarted();
     try {
-      await deps.compactionChain.run(() => runCompactionWithDeadline(deps.session, {
-        customInstructions: deps.compactionInstructions,
-        deadlineMs: params.compactionDeadlineMs,
-        clock,
-        onDeadline: () => debug(`${kind} compaction exceeded its deadline`),
-      }));
+      await deps.compactionChain.run(() => {
+        // The chain-slot re-check (review N1): the pre-queue check above may
+        // be minutes stale when a manual /compact holds the chain.
+        if (checkAborted()) {
+          return Promise.reject(new Error('turn aborted before the compaction request could start'));
+        }
+        return runCompactionWithDeadline(deps.session, {
+          customInstructions: deps.compactionInstructions,
+          deadlineMs: params.compactionDeadlineMs,
+          clock,
+          onDeadline: () => debug(`${kind} compaction exceeded its deadline`),
+        });
+      });
       counters.compactions += 1;
+      // N5 (review ruling ②, turn-local scope): the rebuilt state carries the
+      // PRE-compaction usage until a fresh reply lands — the overflow
+      // proximity reading must not trust it for the REST of this turn.
+      compactedThisTurn = true;
       // The reply that follows must START within compactResendStartTimeoutMs
       // (disarmed when the resend request is issued — see createTurnWatchdogs).
       watchdogs.onCompactionEnded(true);
@@ -295,11 +319,15 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
       return true;
     } catch (error) {
       watchdogs.onCompactionEnded(false);
-      // Review I4: the failure is recorded on polo_turn_end.reasons, not just
-      // stderr (a failed PRE-SEND compaction still ends the turn 'completed'
-      // after the reply — the reason is the only trace on the event stream).
-      reasons.add('compaction_failed');
-      debug(`${kind} compaction failed: ${error instanceof Error ? error.message : String(error)}`);
+      // Review I4 + N2: a genuine failure is recorded on polo_turn_end.reasons
+      // (a failed PRE-SEND compaction still ends the turn 'completed' after the
+      // reply — the reason is the only trace on the event stream), split per
+      // kind (N6). A user abort — or a watchdog/timeout finalize that already
+      // closed the turn mid-compaction — is NOT a compaction failure: no reason.
+      if (!abortRequested && !finalized) {
+        reasons.add(kind === 'pre-send' ? 'compaction_failed_presend' : 'compaction_failed_recovery');
+      }
+      debug(`${kind} compaction ${abortRequested || finalized ? 'dropped (turn already stopping)' : 'failed'}: ${error instanceof Error ? error.message : String(error)}`);
       return false;
     }
   }
@@ -386,7 +414,7 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
             // Single source of truth for the finalized rule (review P3):
             // word-list match (already established by the verdict) AND the
             // window proximity from the message state.
-            && isTrueOverflow(overflowPatterns, RATE_LIMIT_ERROR_PATTERNS, snapshot.errorMessage, overflowProximity(deps.session, deps.reserveTokens()))) {
+            && isTrueOverflow(overflowPatterns, RATE_LIMIT_ERROR_PATTERNS, snapshot.errorMessage, overflowProximity(deps.session, deps.reserveTokens(), compactedThisTurn))) {
             // --- recovering: true overflow (word list AND near the window) ---
             counters.overflowResends += 1;
             const compacted = await runCompactionStep('overflow-recovery');

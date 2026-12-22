@@ -38,32 +38,35 @@ export function setTurnRuntimeDiagWriter(installed: TurnRuntimeDiagWriter | null
   writer = installed;
 }
 
-// --- stderr sink (review P3): consecutive same-kind events merge into ONE
-// line with a count. A poisoned hook fails once per provider event, which
-// would otherwise flood stderr with thousands of identical lines; a streak is
-// held and flushed when a different line arrives, at a 100-event cap, or at
-// process exit ('exit' also fires after an uncaught crash, so a streak is
-// never silently droppable). A normal turn has no hook failures → zero
-// lines. ---
+// --- stderr sink (review P3; N4 re-merge): the FIRST occurrence of a line
+// writes DIRECTLY — a worker killed by SIGKILL runs no exit handler, so a
+// held line would be lost; a single failure must reach stderr immediately.
+// Only CONSECUTIVE DUPLICATES are held and merged into one "(xN)" count line
+// (N = occurrences after the first), flushed when a different line arrives,
+// at a 100-duplicate cap, or at process exit ('exit' also fires after an
+// uncaught crash, so a held duplicate count is never silently droppable). A
+// poisoned hook failing once per provider event still cannot flood stderr,
+// and a normal turn has no hook failures → zero lines. ---
 
 const STDERR_MERGE_CAP = 100;
 let pendingLine: string | null = null;
-let pendingCount = 0;
+/** Duplicates of `pendingLine` held since its first DIRECT write. */
+let pendingDuplicates = 0;
 let exitFlushInstalled = false;
 
-/** Writes the held streak (with its count); exported for the exit handlers and tests. */
-export function flushTurnRuntimeDiagStderr(): void {
-  if (pendingLine === null) return;
-  const line = pendingCount > 1
-    ? `${pendingLine.slice(0, -1)} (x${pendingCount})\n`
-    : pendingLine;
-  pendingLine = null;
-  pendingCount = 0;
+function writeStderrLine(line: string): void {
   try {
     process.stderr.write(line);
   } catch {
     // stderr itself may be gone — drop.
   }
+}
+
+/** Writes the held duplicate count (if any); exported for the exit handlers and tests. */
+export function flushTurnRuntimeDiagStderr(): void {
+  if (pendingLine === null || pendingDuplicates === 0) return;
+  writeStderrLine(`${pendingLine.slice(0, -1)} (x${pendingDuplicates})\n`);
+  pendingDuplicates = 0;
 }
 
 function installExitFlush(): void {
@@ -77,13 +80,14 @@ function writeStderrHookFailure(event: TurnRuntimeDiagEvent): void {
   installExitFlush();
   const line = `[turn-runtime] hook failed: ${event.hook}: ${event.reason}\n`;
   if (pendingLine === line) {
-    pendingCount += 1;
-    if (pendingCount >= STDERR_MERGE_CAP) flushTurnRuntimeDiagStderr();
+    pendingDuplicates += 1;
+    if (pendingDuplicates >= STDERR_MERGE_CAP) flushTurnRuntimeDiagStderr();
     return;
   }
-  flushTurnRuntimeDiagStderr();
+  flushTurnRuntimeDiagStderr(); // the previous streak's duplicate count
   pendingLine = line;
-  pendingCount = 1;
+  pendingDuplicates = 0;
+  writeStderrLine(line); // the FIRST occurrence goes out immediately
 }
 
 export function writeTurnRuntimeDiagEvent(event: TurnRuntimeDiagEvent): void {

@@ -132,17 +132,26 @@ export function preSendCompactionDue(
 
 /**
  * The finalized overflow rule's proximity half at judgment time: usage near
- * the window, with the SAME staleness guard as the pre-send check (review:
- * right after a compaction the rebuilt state still carries the PRE-compaction
- * usage — reading it as current occupancy would call a small post-compaction
- * context "near" and misroute non-overflow errors into recovery). When no
- * valid usage exists the occupancy reads 0, which is "near" only for a window
- * smaller than reserveTokens.
+ * the window. Staleness guard (review ruling ②, N5 — TURN-LOCAL scope): the
+ * caller reports whether THIS turn already compacted successfully; while it
+ * did, the rebuilt state still carries the PRE-compaction usage — reading it
+ * as current occupancy would call a small post-compaction context "near" and
+ * misroute non-overflow errors into recovery, so the reading is frozen for
+ * the rest of the turn. A compaction from BEFORE this turn (a manual
+ * /compact, a previous turn's pre-send) no longer gates the verdict: the
+ * message-timestamp heuristic used here previously also froze those turns'
+ * judgments even though their stale-but-best-available usage is the only
+ * occupancy evidence. When no valid usage exists the occupancy reads 0,
+ * which is "near" only for a window smaller than reserveTokens.
  */
-export function overflowProximity(session: Parameters<typeof windowReadings>[0], reserveTokens: number): boolean {
+export function overflowProximity(
+  session: Parameters<typeof windowReadings>[0],
+  reserveTokens: number,
+  compactedThisTurn: boolean,
+): boolean {
+  if (compactedThisTurn) return false;
   const readings = windowReadings(session);
   if (!readings) return false;
-  if (hasCompactionAfterLastUsage(session.agent.state.messages)) return false;
   return isNearWindow(readings.contextTokens, readings.contextWindow, reserveTokens);
 }
 
