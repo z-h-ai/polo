@@ -425,11 +425,15 @@ export function confirmServerBytes(realPath: string, serverChecksum: string | nu
   // carrying nothing unwritten, clear it; with unwritten content the user's
   // decision stays up.
   //
-  // R5 G5② 遗留观察（现状与去向，不改行为）：确认清卡并不删除可信侧 journal
-  // 里对应的条目——条目会在下一次 syncPending 补传中成功发布后被可信侧自行
-  // removePendingUpload（即使卡已清，补传重复上传也以 checksum 去重/新版本
-  // 收敛），渲染器侧则因 assistantOwned 跳过 + 确认闭环（lastPublishedRev
-  // 已推进）不再对这批字节发任何 CAS，天然收敛，无需在此删条目。
+  // R5 G5② 遗留观察（现状与去向，不改行为；R7 复审如实更正）：确认清卡并
+  // 不删除可信侧 journal 里对应的条目，且条目并不会「补传成功后自行收敛」
+  // ——服务器已持有我们字节的条目（陈旧 CAS token / 陈旧 baseline）每轮
+  // 补传都会再次 pc_revision_conflict / baseline mismatch（不是成功发布，
+  // removePendingUpload 永不触达），attempts 爬到 10 后被永久跳过，条目永
+  // 远留在 journal（探针 r7g G1/G2 实证）。这是 R7 复审遗留清单第 1 条
+  // 「journal 条目无退役路径」（既有 P2 记卡）：确认清卡只是把卡片的前提
+  // 摘掉，条目本身的退役需要可信侧在补传前先比对服务器 checksum 的独立
+  // 修复，不在本函数职责内。
   const cleanFace = !fileEditorRegistry.hasUnwrittenChanges(
     fileEditorRegistry.getWrittenBaseline(realPath)?.content ?? null,
     fileEditorRegistry.getPendingContent(realPath),
