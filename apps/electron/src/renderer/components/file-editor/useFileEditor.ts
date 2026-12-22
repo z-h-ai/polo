@@ -13,14 +13,14 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { FileEditRequest, FileEditResponse } from '@polo-ai/shared/protocol'
+import type { FileEditRequest, FileEditResponse, PcEditLeaseDto } from '@polo-ai/shared/protocol'
 import { resolveFileEditorPolicy } from './editability'
 import type { FileEditorPolicy, FileEditorPolicyInput } from './editability'
 import { notifyEditorContentChanged, flushEditorSave } from './useAutoSave'
 import * as fileEditorRegistry from './fileEditorRegistry'
 import type { FileEditorDescribeInfo, FileEditorRegistrySnapshot } from './fileEditorRegistry'
 import { useEditLease } from './useEditLease'
-import type { EditLeaseController, EditLeaseScope } from './useEditLease'
+import type { EditLeaseController, EditLeaseScope, EditLeaseState } from './useEditLease'
 import { ensureFileEditorEventBridge } from './session-events'
 import { useProjectFileSync, getSnapshot as getSyncSnapshot } from './useProjectFileSync'
 import type { ProjectFileSyncController } from './useProjectFileSync'
@@ -60,6 +60,21 @@ export interface FileEditorMountOptions {
    * appliedAfterWait attention flash; absent mounts skip the flash.
    */
   tabId?: string
+  /**
+   * D6 (staging acceptance): the tab recheck's OWN `pcGetAsset
+   * includeEditLease` read — fed INTO the lease controller so its state
+   * stays the single source (the controller's mount refresh answers the same
+   * call once; the recheck re-reads every 60s while the tab lives). Absent
+   * mounts (session/local files, the overlay) run on the controller's own
+   * reads as before.
+   */
+  observedEditLease?: PcEditLeaseDto | null
+  /**
+   * D6: the lease state published UP to the host surface (the project tab's
+   * 「XX 正在编辑」 banner reads it in the top notice slot). Optional —
+   * mounts without it behave exactly as before.
+   */
+  onLeaseStateChange?: (state: EditLeaseState) => void
 }
 
 export interface FileEditorController {
@@ -316,6 +331,20 @@ export function useFileEditor(options: FileEditorMountOptions, hooks: UseFileEdi
     uploadPending: leaseUploadPending,
     assistantEditInFlight: leaseAssistantEditInFlight,
   })
+
+  // ── D6: the recheck lease channel in, the lease state out ─────────────
+  // The tab recheck's pcGetAsset includeEditLease read lands here (the ONE
+  // lease state source); the controller's state publishes up for the tab's
+  // banner. Both channels are optional per mount.
+  const onLeaseStateChangeRef = useRef(options.onLeaseStateChange)
+  onLeaseStateChangeRef.current = options.onLeaseStateChange
+  useEffect(() => {
+    onLeaseStateChangeRef.current?.(lease.state)
+  }, [lease.state])
+  useEffect(() => {
+    lease.noteObservedLease(options.observedEditLease)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [options.observedEditLease])
 
   const policy = useMemo(
     () => resolveFileEditorPolicy(buildPolicyInput(

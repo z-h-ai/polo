@@ -42,7 +42,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import type { BrowserAreaOpenFileRef } from '@polo-ai/shared/protocol'
+import type { BrowserAreaOpenFileRef, PcEditLeaseDto } from '@polo-ai/shared/protocol'
 import type { BrowserAreaTabInfo } from '../../shared/types'
 import { readRpcErrorCode } from '../../shared/rpc-error-bridge'
 import { useConfirmDialog } from '../components/ui/confirm-dialog'
@@ -83,6 +83,11 @@ export interface ProjectFileSourceState {
    * marker came from the offline fallback or was reset) — the notice bar shows
    * 「没有权限 / 已删除」 for a definite verdict and the generic line otherwise. */
   recheckFailureReason: ProjectFileFailureReason | null
+  /** D6 (staging acceptance): the edit-lease marker the last successful
+   * recheck's detail read observed (null when the asset carried none) — the
+   * tab feeds it to the edit-lease controller (the 「XX 正在编辑」 banner's
+   * single state source). A FAILED recheck keeps the previous read. */
+  recheckEditLease: PcEditLeaseDto | null
   /** Re-runs the flow (the failure face's 重试). */
   retry: () => void
   /** The Radix confirm dialog element — the host renders it beside the content. */
@@ -162,6 +167,11 @@ export function useProjectFileSource({ tab, sessionId, workspaceId }: UseProject
   const [unverified, setUnverified] = useState(false)
   // P3 review: the failed recheck's own verdict (see the state interface).
   const [recheckFailureReason, setRecheckFailureReason] = useState<ProjectFileFailureReason | null>(null)
+  // D6 (staging acceptance): the lease marker the recheck's detail read saw —
+  // the hook already carries `includeEditLease` on every recheck; surfacing
+  // it lets the tab feed the edit-lease controller (the 「XX 正在编辑」
+  // banner's single state source). A failed recheck keeps the last read.
+  const [recheckEditLease, setRecheckEditLease] = useState<PcEditLeaseDto | null>(null)
 
   // The LIVE tab / session / workspace ride refs — the flow reads identity
   // through them so the callbacks stay stable across broadcasts.
@@ -387,6 +397,10 @@ export function useProjectFileSource({ tab, sessionId, workspaceId }: UseProject
       const revision = typeof detail.asset.revision === 'number' ? detail.asset.revision : null
       const serverVersion = detail.asset.current.version
       const checksum = detail.asset.current.checksumSha256
+      // D6: the recheck's lease observation joins the same read (the hook
+      // carries includeEditLease since U12) — the tab feeds it to the lease
+      // controller below.
+      setRecheckEditLease(detail.asset?.editLease ?? null)
       if (revision !== null) {
         projectFileSync.noteServerAsset(boundPath, {
           revision,
@@ -496,6 +510,7 @@ export function useProjectFileSource({ tab, sessionId, workspaceId }: UseProject
     versionNotice,
     unverified,
     recheckFailureReason,
+    recheckEditLease,
     retry,
     confirmElement,
   }

@@ -175,6 +175,18 @@ export function ProjectFileTabContent({ tab, sessionId, workspaceId, embedded }:
   const [versionNoticeDismissed, setVersionNoticeDismissed] = useState(false)
   const [unverifiedDismissed, setUnverifiedDismissed] = useState(false)
   const [readonlyNoticeDismissed, setReadonlyNoticeDismissed] = useState(false)
+  // D6 (staging acceptance): the 「XX 正在编辑」 banner — the edit-lease
+  // controller's state (the ONE source; fed by its mount read AND the
+  // recheck's observed lease below) publishes up through onLeaseStateChange.
+  // Dismissal is THIS tab's memory state only; a NEW holder re-arms it.
+  const [leaseHolderBanner, setLeaseHolderBanner] = useState<string | 'generic' | null>(null)
+  const [leaseBannerDismissed, setLeaseBannerDismissed] = useState(false)
+  const handleLeaseStateChange = useCallback((state: { phase: string; holderName: string | null }) => {
+    setLeaseHolderBanner(state.phase === 'held-by-other'
+      ? (state.holderName ?? 'generic')
+      : null)
+  }, [])
+  useEffect(() => { setLeaseBannerDismissed(false) }, [leaseHolderBanner])
   // A NEW notice value re-arms its bar (the dismissal is per value, the same
   // per-identity discipline as the recovered notice's per-path memory).
   const versionNoticeKey = source.versionNotice
@@ -280,6 +292,16 @@ export function ProjectFileTabContent({ tab, sessionId, workspaceId, embedded }:
               {t('fileEditor.sync.updated')}
             </div>
           )}
+          {leaseHolderBanner !== null && !leaseBannerDismissed && (
+            <NoticeBar
+              testId="browser-area-file-project-lease-banner"
+              onDismiss={() => setLeaseBannerDismissed(true)}
+            >
+              {leaseHolderBanner === 'generic'
+                ? t('fileEditor.lease.heldByOtherGeneric')
+                : t('fileEditor.lease.heldByOther', { name: leaseHolderBanner })}
+            </NoticeBar>
+          )}
           {readonlyNoticeKey && !readonlyNoticeDismissed && (
             <NoticeBar
               testId="browser-area-file-project-readonly-notice"
@@ -335,6 +357,10 @@ export function ProjectFileTabContent({ tab, sessionId, workspaceId, embedded }:
                 },
                 planMode,
                 workspaceId,
+                // D6: the recheck's observed lease read feeds the lease
+                // controller; the controller's state feeds this tab's banner.
+                observedEditLease: source.recheckEditLease,
+                onLeaseStateChange: handleLeaseStateChange,
               }}
             />
           </div>

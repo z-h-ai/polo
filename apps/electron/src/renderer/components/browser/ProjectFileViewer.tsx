@@ -30,6 +30,8 @@ import { buildInitialTextState, type FilePreviewState } from '@/hooks/useLinkInt
 import { hardenProjectPreviewHtml } from '@/lib/harden-project-preview-html'
 import { FileEditorMount, localPreviewFormat } from '@/components/file-editor/FileEditorMount'
 import type { FileEditorMountOptions } from '@/components/file-editor/useFileEditor'
+import type { EditLeaseState } from '@/components/file-editor/useEditLease'
+import type { PcEditLeaseDto } from '@polo-ai/shared/protocol'
 import { UnsupportedFileNotice } from './UnsupportedFileNotice'
 import { loadPdfDataViaApi } from '@/lib/electron-file-loaders'
 import { LegacyOfficeConvertFace } from './LegacyOfficeConvertFace'
@@ -37,12 +39,17 @@ import { ImageUnsupportedFace, OfficeDocumentView, officePreviewKind, useTransco
 
 /** POO-450 (U8): the mount-enriching inputs the callers know better than the
  * viewer — the project identity, the policy/plan-mode policy fields and the
- * workspace for the lease scope + no-session creation. */
+ * workspace for the lease scope + no-session creation.
+ * D6 (staging acceptance): the tab recheck's observed lease read (into the
+ * lease controller) and the lease state publisher (out, for the tab's
+ * 「XX 正在编辑」 banner) ride the same input. */
 export interface ProjectFileViewerFileEditorInput {
   project?: { productSpaceId: string; projectId: string; assetId: string }
   projectPolicy?: FileEditorMountOptions['projectPolicy']
   planMode?: boolean
   workspaceId?: string | null
+  observedEditLease?: PcEditLeaseDto | null
+  onLeaseStateChange?: (state: EditLeaseState) => void
 }
 
 export interface ProjectFileViewerProps {
@@ -143,6 +150,8 @@ export function ProjectFileViewer({ path, onClose, sessionId, sizeBytes, tabId, 
 
   // POO-450 (U8): the 指着说 mount options — the bound copy's identity plus
   // whatever the caller enriched (policy fields / plan mode / workspace).
+  // D6: the recheck's observed lease read feeds the lease controller, the
+  // controller's state publishes back for the tab banner.
   const fileEditorOptions: FileEditorMountOptions = {
     realPath: path,
     fileName: path.replaceAll('\\', '/').split('/').pop() ?? path,
@@ -151,6 +160,8 @@ export function ProjectFileViewer({ path, onClose, sessionId, sizeBytes, tabId, 
     ...(fileEditor?.projectPolicy ? { projectPolicy: fileEditor.projectPolicy } : {}),
     ...(fileEditor?.planMode ? { planMode: true } : {}),
     ...(tabId ? { tabId } : {}),
+    ...(fileEditor?.observedEditLease !== undefined ? { observedEditLease: fileEditor.observedEditLease } : {}),
+    ...(fileEditor?.onLeaseStateChange ? { onLeaseStateChange: fileEditor.onLeaseStateChange } : {}),
   }
 
   // The OFFICE dispatch — docx/xlsx/pptx render through the shared entry with

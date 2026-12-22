@@ -183,6 +183,12 @@ export interface EditLeaseController {
   noteInteraction(): void
   /** Non-mutating re-read via pcGetAsset includeEditLease (mount/周期复核). */
   refresh(): void
+  /** D6: feed the tab recheck's OWN pcGetAsset includeEditLease read into
+   * this controller (the ONE lease state source). The controller's mount
+   * refresh answers the same call once; the recheck re-reads every 60s while
+   * the tab lives — without this channel a lease acquired AFTER the mount
+   * would never reach the banner/capability inputs until an edit intent. */
+  noteObservedLease(dto: PcEditLeaseDto | null | undefined): void
 }
 
 export function useEditLease(scope: EditLeaseScope | null, renewInputs?: Partial<EditLeaseRenewInputs>): EditLeaseController {
@@ -449,6 +455,34 @@ export function useEditLease(scope: EditLeaseScope | null, renewInputs?: Partial
     if (stateRef.current.phase === 'idle') void acquire()
   }, [scheduleRenew, acquire])
 
+  // D6: the tab recheck's observed lease read — refresh()'s dto semantics,
+  // minus the RPC (the recheck already made the read; this only adopts its
+  // answer). While WE hold the lease an observed marker is ours, not 「他人」;
+  // while dormant there is no lease layer to feed.
+  const noteObservedLease = useCallback((dto: PcEditLeaseDto | null | undefined) => {
+    const current = stateRef.current
+    if (current.phase === 'held' || current.phase === 'dormant') return
+    if (dto) {
+      const holderName = holderNameOf(dto)
+      const expiresAt = Date.parse(dto.expiresAt)
+      lastSeenOtherRef.current = { holderName, expiresAt }
+      if (current.phase === 'held-by-other' && current.holderName === holderName && current.expiresAt === expiresAt) return
+      setState({
+        phase: 'held-by-other',
+        holderName,
+        holderDeviceName: dto.holderDeviceName ?? null,
+        expiresAt,
+        interruptedHolderName: null,
+      })
+      return
+    }
+    // Empty read while not held: the observed lease is gone — a normal leave
+    // (the 「已中断」 message, if any, survives the phase reset).
+    lastSeenOtherRef.current = null
+    if (current.phase === 'idle' && current.holderName === null && current.expiresAt === null) return
+    setState((prev) => ({ ...IDLE_LEASE_STATE, interruptedHolderName: prev.interruptedHolderName }))
+  }, [])
+
   const leaseInput = useMemo<FileEditorLeaseInput | null>(() => {
     if (state.phase === 'dormant') return null
     if (state.phase === 'held-by-other') return { availability: 'available', heldByOther: true }
@@ -458,5 +492,5 @@ export function useEditLease(scope: EditLeaseScope | null, renewInputs?: Partial
     return { availability: 'unavailable' }
   }, [state.phase])
 
-  return { state, leaseInput, requestForDirectEdit, requestForInstruction, noteInteraction, refresh }
+  return { state, leaseInput, requestForDirectEdit, requestForInstruction, noteInteraction, refresh, noteObservedLease }
 }

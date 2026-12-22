@@ -402,3 +402,82 @@ describe('POO-450 review P2: 停续后继续输入重新取租约', () => {
     expect(calls.ops.map((o) => o.op)).toEqual(['acquire'])
   })
 })
+
+describe('POO-450 D6 (staging): the recheck lease read feeds the controller', () => {
+  it('an observed lease dto on an idle controller lands held-by-other with the holder name (banner state ready)', async () => {
+    installElectronApi(calls, { assetEditLease: null })
+    await renderLease()
+    expect(captured?.state.phase).toBe('idle')
+
+    // The tab recheck's pcGetAsset includeEditLease read saw another user's
+    // marker — fed through noteObservedLease (no extra RPC).
+    await act(async () => { captured?.noteObservedLease(LEASE(new Date(clock.now() + 300_000).toISOString())) })
+    expect(captured?.state.phase).toBe('held-by-other')
+    expect(captured?.state.holderName).toBe('阿珍')
+    expect(captured?.leaseInput).toEqual({ availability: 'available', heldByOther: true })
+    // No RPC was made — the read already happened in the recheck.
+    expect(calls.ops).toEqual([])
+
+    // The capability matrix under this input: direct edit closed, 指着说 and
+    // capture untouched (the same verdicts the banner rides).
+    const policy = resolveFileEditorPolicy({ format: 'markdown', lease: captured?.leaseInput ?? null })
+    expect(policy.directEditMode).toBe('none')
+    expect(policy.selectionAllowed).toBe(true)
+    expect(policy.pointAndSay).toBe(true)
+  })
+
+  it('a second observation of the SAME marker does not churn the state; a NEW holder updates it', async () => {
+    installElectronApi(calls, { assetEditLease: null })
+    await renderLease()
+    const dto = LEASE(new Date(clock.now() + 300_000).toISOString())
+    await act(async () => { captured?.noteObservedLease(dto) })
+    expect(captured?.state.phase).toBe('held-by-other')
+    await act(async () => { captured?.noteObservedLease(dto) })
+    expect(captured?.state.phase).toBe('held-by-other')
+    expect(captured?.state.holderName).toBe('阿珍')
+
+    const other = LEASE(new Date(clock.now() + 300_000).toISOString(), '老王')
+    await act(async () => { captured?.noteObservedLease(other) })
+    expect(captured?.state.holderName).toBe('老王')
+  })
+
+  it('an empty observed read returns to idle; while WE hold, an observed marker is ignored', async () => {
+    installElectronApi(calls, { assetEditLease: null })
+    calls.answers = [leaseFor(300_000)]
+    await renderLease()
+    await act(async () => { captured?.requestForDirectEdit() })
+    await settle()
+    expect(captured?.state.phase).toBe('held')
+    // An observed dto while WE hold is OUR marker — not 「他人正在编辑」.
+    await act(async () => { captured?.noteObservedLease(LEASE(new Date(clock.now() + 300_000).toISOString())) })
+    expect(captured?.state.phase).toBe('held')
+
+    // The first tick (t=30) sits INSIDE the acquire's interaction window —
+    // it renews. The ManualClock fires it at job.at, so settle flushes the
+    // renew (and its re-armed timer) before the next advance.
+    await act(async () => {
+      clock.advance(EDIT_LEASE_RENEW_INTERVAL_MS)
+      await settle()
+    })
+    expect(calls.ops.map((o) => o.op)).toEqual(['acquire', 'renew'])
+
+    // 停续: the next tick fires past the 60s interaction window → idle; an
+    // empty observed read then keeps idle (no state churn).
+    await act(async () => {
+      clock.advance(EDIT_LEASE_INTERACTION_WINDOW_MS + EDIT_LEASE_RENEW_INTERVAL_MS)
+      await settle()
+    })
+    expect(captured?.state.phase).toBe('idle')
+    await act(async () => { captured?.noteObservedLease(null) })
+    expect(captured?.state.phase).toBe('idle')
+  })
+
+  it('a dormant controller (no scope) ignores observed reads entirely', async () => {
+    installElectronApi(calls, { assetEditLease: null })
+    await renderLease(null)
+    expect(captured?.state.phase).toBe('dormant')
+    await act(async () => { captured?.noteObservedLease(LEASE(new Date(clock.now() + 300_000).toISOString())) })
+    expect(captured?.state.phase).toBe('dormant')
+    expect(captured?.leaseInput).toBeNull()
+  })
+})
