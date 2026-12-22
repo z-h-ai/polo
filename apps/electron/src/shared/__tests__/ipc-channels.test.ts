@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'bun:test'
 import { RPC_CHANNELS, type BroadcastEventMap } from '../types'
+import { isLocalOnly } from '@polo-ai/shared/protocol'
 
 function flattenValues(obj: Record<string, unknown>): string[] {
   return Object.values(obj).flatMap(v =>
@@ -331,6 +332,7 @@ const EXPECTED_CHANNELS: string[] = [
   "notification:getSoundEnabled",
   "notification:getSupport",
   "notification:navigate",
+  "notification:nudge",
   "notification:setEnabled",
   "notification:setSoundEnabled",
   "notification:show",
@@ -511,6 +513,7 @@ const EXPECTED_CHANNELS: string[] = [
   "sessions:migratePersonalHistory",
   "sessions:notificationCenterChanged",
   "sessions:prewarmAgent",
+  "sessions:registerDisplayNames",
   "sessions:respondToCredential",
   "sessions:respondToPermission",
   "sessions:respondToQuestion",
@@ -688,6 +691,16 @@ describe('BroadcastEventMap payload shapes', () => {
     expect(_check).toBe(true)
   })
 
+  it('notification:nudge carries (payload) with the POO-468 shape', () => {
+    type Payload = BroadcastEventMap[typeof RPC_CHANNELS.notification.NUDGE]
+    const _check: AssertTuple<Payload, 1> = true
+    expect(_check).toBe(true)
+    // kind is the two-value reminder taxonomy — 做完了 never nudges (N5-B).
+    type Kind = Payload[0]['kind']
+    const kind: Kind = 'needs'
+    expect(kind === 'needs' || kind === 'failed').toBe(true)
+  })
+
   it('badge:draw carries (data) with the POO-467 optional accent', () => {
     type Payload = BroadcastEventMap[typeof RPC_CHANNELS.badge.DRAW]
     const _check: AssertTuple<Payload, 1> = true
@@ -696,5 +709,20 @@ describe('BroadcastEventMap payload shapes', () => {
     type Data = Payload[0]
     const accent: Data extends { accent?: infer A } ? A : never = 'needs'
     expect(accent === 'needs' || accent === 'neutral').toBe(true)
+  })
+})
+
+// ── POO-468 review t4: the two new channels are LOCAL_ONLY ───────────────
+// Same assertion shape as the routed-client isLocalOnly consistency suite.
+// The in-app nudge push and the display-name registry are served by THIS
+// machine's main process — proxying either to a remote workspace server
+// would deliver nothing (the remote server has no decider and no registry).
+describe('POO-468 reminder channels routing (review t4)', () => {
+  it('notification:nudge is LOCAL_ONLY', () => {
+    expect(isLocalOnly(RPC_CHANNELS.notification.NUDGE)).toBe(true)
+  })
+
+  it('sessions:registerDisplayNames is LOCAL_ONLY', () => {
+    expect(isLocalOnly(RPC_CHANNELS.sessions.REGISTER_DISPLAY_NAMES)).toBe(true)
   })
 })

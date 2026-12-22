@@ -946,6 +946,51 @@ export interface MarkNotificationsSeenResult {
   marked: string[]
 }
 
+// ---------------------------------------------------------------------------
+// POO-468 reminder channels (system notification + in-app nudge)
+// ---------------------------------------------------------------------------
+
+/** POO-468: payload of `notification:nudge` — the in-app 轻提示 the renderer
+ *  draws (sonner toast, N6-A) while a Polo window has focus. Copy is composed
+ *  in the MAIN process (one decision point; the system notification carries
+ *  the same title/body). `kind: 'needs'` covers permission/question/credential
+ *  waits-on-user; 'failed' is the 没跑成 turn. 做完了 never nudges (N5-B). */
+export interface NotificationNudgePayload {
+  sessionId: string
+  /** Message the toast deep links to (the fresh event's message id; absent
+   *  on some needs rows). */
+  messageId?: string
+  kind: 'needs' | 'failed'
+  /** Display name: the project name (registry) or the session name. */
+  title: string
+  /** What happened — 「等你授权：…」/「没跑成：…」 copy, UI language. */
+  body: string
+  /** Session title for the toast's second line (「项目 · 对话」) — the
+   *  renderer's session metadata may not hold this session yet. */
+  sessionName?: string
+}
+
+/** POO-468: one registry row the renderer pushes on session-metadata changes:
+ *  the display names the MAIN process needs to title reminders (Q9B: title =
+ *  project name). In-memory on the main side; a session not present here
+ *  falls back to its session name. Review m2: pushes MERGE — a row not
+ *  carried by a push is retained, so a row is only ever cleared explicitly. */
+export interface SessionDisplayName {
+  /** Owning project name; absent when the renderer cannot resolve one (the
+   *  main side then retains the last-known value). */
+  projectName?: string
+  /** Session title at push time. */
+  sessionName?: string
+  /** Tombstone (review m2): the session was deleted — the only removal path
+   *  for a registry row on the main side. */
+  deleted?: boolean
+}
+
+/** `sessions:registerDisplayNames` payload: registry updates merge into the
+ *  main-side map (rows without a tombstone are never dropped for going
+ *  quiet). */
+export type SessionDisplayNameRegistry = Record<string, SessionDisplayName>
+
 export interface ShareResult {
   success: boolean
   url?: string

@@ -1060,6 +1060,16 @@ app.whenReady().then(async () => {
             updateBadgeCount,
             onSessionStarted,
             onSessionStopped,
+            // POO-468: the reminder decider — the main process owns the
+            // viewing/focus/switch decision; the session layer only reports
+            // the FACT after its state is durable. Review n3: the rejected
+            // dynamic import (or a throw inside the decider) is logged here —
+            // an unhandled rejection must not be the only trace.
+            onReminderEvent: (event) => {
+              void import('./notification-decider')
+                .then(({ decideReminder }) => decideReminder(event))
+                .catch((error) => mainLog.warn('Reminder decider dispatch failed:', error))
+            },
             captureException: (error, context) => {
               Sentry.captureException(error instanceof Error ? error : new Error(String(error)), {
                 tags: {

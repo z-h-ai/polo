@@ -297,13 +297,42 @@ interface SessionRuntimeHooks {
   /** POO-467: `meta.hasNeeds` marks the red 「等你处理」 accent (undefined =
    *  legacy callers that only know the count). */
   updateBadgeCount: (count: number, meta?: { hasNeeds?: boolean }) => void
+  /** POO-468: a "something happened" reminder point — a finished/failed turn
+   *  (fresh) or a newly-waiting permission/question/credential. The HOST (the
+   *  desktop main process) decides whether a reminder goes out at all (the
+   *  viewing/focus/switch decisions live there); the session layer only
+   *  reports the FACT, after the state is durable. */
+  onReminderEvent: (event: SessionReminderEvent) => void
   captureException: (error: unknown, context?: { errorSource?: string; sessionId?: string }) => void
   onSessionStarted: () => void
   onSessionStopped: () => void
 }
 
+/**
+ * POO-468: one "something happened" event for the reminder decider. The
+ * summary/messageId reuse the 467 bell metadata (lastFresh / needsSummary) —
+ * one source of copy for bell row, system notification and nudge.
+ */
+export interface SessionReminderEvent {
+  sessionId: string
+  workspaceId: string
+  /** 'done' / 'failed' turn settlement; 'permission' / 'question' /
+   *  'credential' waits-on-user. */
+  kind: 'done' | 'failed' | 'permission' | 'question' | 'credential'
+  /** WHAT happened (truncated), same copy the bell row shows. */
+  summary: string
+  /** Deep-link target message id (fresh events). */
+  messageId?: string
+  /** Fallback display name when the host registry has none. */
+  sessionName?: string
+  /** True = the conversation is on screen — the host stays silent (spec Q2C:
+   *  提醒看你在不在看). The session layer knows this authoritatively. */
+  isViewing: boolean
+}
+
 const defaultSessionRuntimeHooks: SessionRuntimeHooks = {
   updateBadgeCount: () => {},
+  onReminderEvent: () => {},
   onSessionStarted: () => {},
   onSessionStopped: () => {},
   captureException: (error, context) => {
@@ -10744,6 +10773,39 @@ export class SessionManager implements ISessionManager {
       sessionLog.warn(`Failed to persist needs-attention state for session ${managed.id}:`, error)
     }
     this.emitNotificationCenterChanged()
+    // POO-468: remind AFTER the persist attempt — the fire sits past the
+    // try/catch above, so a FAILED durable write still reminds (the stamp is
+    // best-effort; the reminder does not depend on it). The question paths
+    // PRE-STAMP (their commit carries the fields), so their setNeedsAttention
+    // call no-ops here — the shared handoff tail fires the reminder instead
+    // (exactly one fire per committed event either way).
+    this.fireReminderEvent(managed, kind, summary)
+  }
+
+  /** POO-468: report a "something happened" reminder FACT to the host — after
+   *  the state behind it is durable. Hidden sessions (mini agents) and
+   *  archived ones never remind. Fire-and-forget: a hook error must never
+   *  break turn settlement or card delivery. */
+  private fireReminderEvent(
+    managed: ManagedSession,
+    kind: SessionReminderEvent['kind'],
+    summary: string,
+    messageId?: string,
+  ): void {
+    if (managed.hidden || managed.isArchived) return
+    try {
+      sessionRuntimeHooks.onReminderEvent({
+        sessionId: managed.id,
+        workspaceId: managed.workspace.id,
+        kind,
+        summary: SessionManager.summarizeText(summary),
+        messageId,
+        sessionName: managed.name ?? undefined,
+        isViewing: this.isSessionBeingViewed(managed.id, managed.workspace.id),
+      })
+    } catch (error) {
+      sessionLog.warn(`Failed to fire reminder event for session ${managed.id}:`, error)
+    }
   }
 
   /**
@@ -14321,6 +14383,11 @@ export class SessionManager implements ISessionManager {
           ? this.buildDoneFresh(managed, currentFinalMessageId!)
           : this.buildFailedFresh(managed)
         const becameUnread = !managed.hasUnread
+        // Review m5 (POO-468): the reminder fires on the unread TRANSITION
+        // only — a session that is ALREADY unread (the user never came back)
+        // and completes again just refreshes its lastFresh row / badge. One
+        // conversation = one live reminder (「同一对话算 1 件」).
+        const freshAppeared = !managed.lastFresh
         const freshChanged = managed.lastFresh?.messageId !== fresh.messageId
           || managed.lastFresh?.kind !== fresh.kind
           || managed.lastFresh?.at !== fresh.at
@@ -14348,6 +14415,14 @@ export class SessionManager implements ISessionManager {
           this.emitUnreadSummaryChanged()
           // POO-467: the bell aggregate changed (new fresh row).
           this.emitNotificationCenterChanged()
+          // POO-468 (review m5): report the reminder fact ('done' or
+          // 'failed') on the TRANSITION only — fresh 从无到有 or the session
+          // became unread. A repeat completion over an already-unread session
+          // stays on the badge; the host decides what a fired fact becomes
+          // (system notification, nudge, or just the badge).
+          if (becameUnread || freshAppeared) {
+            this.fireReminderEvent(managed, fresh.kind, fresh.summary, fresh.messageId)
+          }
         }
       }
     }
@@ -15106,6 +15181,10 @@ export class SessionManager implements ISessionManager {
     // learn about the question — push unconditionally after the stamp.
     await this.setNeedsAttention(managed, 'question', this.deriveQuestionNeedsSummary(request))
     this.emitNotificationCenterChanged()
+    // POO-468: the durable commit already carried the stamp, so the
+    // setNeedsAttention above no-ops — fire the reminder HERE (exactly once
+    // per committed question handoff).
+    this.fireReminderEvent(managed, 'question', this.deriveQuestionNeedsSummary(request))
 
     this.sendEvent({
       type: 'question_request',
@@ -16168,6 +16247,9 @@ export class SessionManager implements ISessionManager {
       // the question actually reaches the panel.
       await this.setNeedsAttention(managed, 'question', this.deriveQuestionNeedsSummary(request))
       this.emitNotificationCenterChanged()
+      // POO-468: the commit carried the stamp (setNeedsAttention no-oped) —
+      // fire the reminder here for this chain path.
+      this.fireReminderEvent(managed, 'question', this.deriveQuestionNeedsSummary(request))
       if (toolMsg) {
         this.emitChatTransferToolResultEvent(managed, toolMsg)
       }

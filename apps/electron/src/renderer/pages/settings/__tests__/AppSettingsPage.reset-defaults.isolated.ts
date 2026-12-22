@@ -126,7 +126,9 @@ mock.module('@/components/settings', () => ({
 
 const { cleanup, render, screen, act } = await import('@testing-library/react')
 const { default: AppSettingsPage } = await import('../AppSettingsPage')
-const { notificationsEnabledAtom, inputSettingsAtom, uiZoomLevelAtom } = await import('@/atoms/app-settings')
+// POO-468 review m7: notificationsEnabledAtom removed — the desktop-notifications
+// master switch lives in the shared config, read at send time by main.
+const { inputSettingsAtom, uiZoomLevelAtom } = await import('@/atoms/app-settings')
 
 const store = getDefaultStore()
 
@@ -199,7 +201,6 @@ beforeEach(() => {
   toastSuccesses.length = 0
   toastWarnings.length = 0
   setElectronApi()
-  store.set(notificationsEnabledAtom, false)
   store.set(inputSettingsAtom, { autoCapitalisation: true, sendMessageKey: 'cmd-enter', spellCheck: true })
   store.set(uiZoomLevelAtom, 1.224)
 })
@@ -235,11 +236,10 @@ describe('H1: the theme layer restores through one merged write', () => {
 })
 
 describe('M3: shared atoms land on their defaults after the reset', () => {
-  it('the three shared atoms are reset even though this page loaded non-default values', async () => {
+  it('the shared atoms are reset even though this page loaded non-default values (POO-468 m7: no notifications atom)', async () => {
     await renderPage()
     await resetThroughDialog()
 
-    expect(store.get(notificationsEnabledAtom)).toBe(true)
     expect(store.get(inputSettingsAtom)).toEqual({
       autoCapitalisation: false,
       sendMessageKey: 'enter',
@@ -271,7 +271,6 @@ describe('M3: a partial failure still leaves every row in sync with the ACTUAL c
     expect(screen.getByTestId('toggle:Prevent sleep while tasks run').getAttribute('data-checked')).toBe('true')
     expect(screen.getByTestId('toggle:Launch at login').getAttribute('data-checked')).toBe('false')
     expect(screen.getByTestId('toggle:Use proxy').getAttribute('data-checked')).toBe('false')
-    expect(store.get(notificationsEnabledAtom)).toBe(true)
     expect(store.get(uiZoomLevelAtom)).toBeNull()
   })
 

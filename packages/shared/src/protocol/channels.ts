@@ -28,6 +28,11 @@ export const RPC_CHANNELS = {
     GET_NOTIFICATION_CENTER: 'sessions:getNotificationCenter',
     NOTIFICATION_CENTER_CHANGED: 'sessions:notificationCenterChanged',
     MARK_NOTIFICATIONS_SEEN: 'sessions:markNotificationsSeen',
+    /** POO-468: renderer → main display-name registry (sessionId →
+     *  {projectName, sessionName}) so the reminder decider can title system
+     *  notifications with the project name (Q9B) — the main process has no
+     *  project names of its own. In-memory; survives window close. */
+    REGISTER_DISPLAY_NAMES: 'sessions:registerDisplayNames',
     CREATE: 'sessions:create',
     // POO-438: the renderer's project new-conversation page asks the local
     // server to pre-spawn ONE managed-desktop assistant subprocess so the
@@ -716,6 +721,11 @@ export const RPC_CHANNELS = {
   notification: {
     SHOW: 'notification:show',
     NAVIGATE: 'notification:navigate',
+    /** POO-468: the in-app nudge push (main → renderer) shown while a Polo
+     *  window HAS focus — the system notification's focused-window sibling
+     *  (Q2C / N5-B: only 等你处理／没跑成 nudge; 做完了 just updates the
+     *  badge). */
+    NUDGE: 'notification:nudge',
     GET_ENABLED: 'notification:getEnabled',
     SET_ENABLED: 'notification:setEnabled',
     /** POO-391 U2: whether reminders play a sound (config `notificationSoundEnabled`). */
