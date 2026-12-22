@@ -11,6 +11,7 @@ import { createElement } from 'react'
 import { I18nextProvider } from 'react-i18next'
 import { i18n, setupI18n } from '@polo-ai/shared/i18n'
 import type { RememberedGrantGroup } from '@polo-ai/shared/agent/core/remembered-grants'
+import type { WebsiteGrantRecord } from '@polo-ai/shared/agent/core/remembered-grants-store'
 
 GlobalRegistrator.register()
 setupI18n()
@@ -19,9 +20,15 @@ setupI18n()
 // must render persisted grants grouped by project/workspace, delete a row
 // through the RPC channel and refresh, and degrade to explicit empty/error
 // rows instead of a blank card.
+// POO-474: the same card's「网站」group — the current account's
+// website/localSite forever records via the dedicated channels, per-row
+// revoke through deleteWebsiteGrant, a group-scoped 清空 entry, and the
+// section-level 全部清除 staying scoped to the project/workspace records.
 
 const listMock = mock(async (): Promise<RememberedGrantGroup[]> => [])
 const deleteMock = mock(async (_scopeKey: string, _kind: string, _pattern: string) => ({ removed: true }))
+const websiteListMock = mock(async (): Promise<WebsiteGrantRecord[]> => [])
+const websiteDeleteMock = mock(async (_kind: string, _origin: string, _category?: string) => ({ removed: true }))
 const toastErrorMock = mock((_message: string) => {})
 
 mock.module('sonner', () => ({
@@ -81,6 +88,8 @@ Object.defineProperty(window, 'electronAPI', {
   value: {
     listRememberedGrants: listMock,
     deleteRememberedGrant: deleteMock,
+    listWebsiteGrants: websiteListMock,
+    deleteWebsiteGrant: websiteDeleteMock,
   },
 })
 
@@ -100,8 +109,12 @@ beforeEach(async () => {
   await i18n.changeLanguage('en')
   listMock.mockImplementation(async () => groupsFixture)
   deleteMock.mockImplementation(async () => ({ removed: true }))
+  websiteListMock.mockImplementation(async () => [])
+  websiteDeleteMock.mockImplementation(async () => ({ removed: true }))
   listMock.mockClear()
   deleteMock.mockClear()
+  websiteListMock.mockClear()
+  websiteDeleteMock.mockClear()
   toastErrorMock.mockClear()
 })
 
@@ -262,5 +275,214 @@ describe('RememberedGrantsSection', () => {
     await waitFor(() =>
       expect(screen.getByTestId('remembered-grants-clear-all').hasAttribute('disabled')).toBe(false),
     )
+  })
+})
+
+// ---------------------------------------------------------------------------
+// POO-474: the「网站」group in the SAME card.
+// ---------------------------------------------------------------------------
+
+const websiteRowsFixture: WebsiteGrantRecord[] = [
+  { kind: 'website', origin: 'https://www.feishu.cn', category: 'outbound', label: 'https://www.feishu.cn', createdAt: new Date('2026-12-21T09:41:00').getTime() },
+  { kind: 'website', origin: 'https://docs.example.com', category: 'upload', label: 'https://docs.example.com', createdAt: new Date('2026-12-20T15:08:00').getTime() },
+  { kind: 'localSite', origin: 'http://127.0.0.1:4173', label: 'http://127.0.0.1:4173', createdAt: new Date('2026-12-19T11:00:00').getTime() },
+]
+
+const otherAccountRows: WebsiteGrantRecord[] = [
+  { kind: 'website', origin: 'https://other.example.org', category: 'script', label: 'https://other.example.org', createdAt: new Date('2026-12-18T08:00:00').getTime() },
+]
+
+describe('RememberedGrantsSection「网站」group (POO-474)', () => {
+  it('renders website/localSite rows with category badges, origin and time, above the old groups', async () => {
+    websiteListMock.mockImplementation(async () => websiteRowsFixture)
+    renderSection()
+
+    await waitFor(() => expect(websiteListMock).toHaveBeenCalledTimes(1))
+
+    expect(screen.getByText('Website')).toBeTruthy()
+    const rows = screen.getAllByTestId('remembered-grant-row')
+    expect(rows).toHaveLength(6)
+
+    // The「网站」group sits at the top of the card, before project groups.
+    const groupHeaders = screen.getAllByTestId('remembered-grant-group')
+    expect(groupHeaders[0]?.textContent).toContain('Website')
+    expect(groupHeaders[1]?.textContent).toContain('Project: My Project')
+
+    const outboundRow = rows[0]!
+    expect(within(outboundRow).getByText('Send messages, post, comment')).toBeTruthy()
+    expect(within(outboundRow).getByText('https://www.feishu.cn')).toBeTruthy()
+    expect(within(outboundRow).getByText(/Allowed/)).toBeTruthy()
+    expect(within(rows[1]!).getByText('Upload files')).toBeTruthy()
+    // A category-less localSite row badges as 本机页面 (Local site).
+    expect(within(rows[2]!).getByText('Local site')).toBeTruthy()
+    // Old groups keep their kind badges below.
+    expect(within(rows[3]!).getByText('App data')).toBeTruthy()
+  })
+
+  it('deleting a website row calls deleteWebsiteGrant with (kind, origin, category) and refreshes', async () => {
+    const user = userEvent.setup()
+    let listCalls = 0
+    websiteListMock.mockImplementation(async () => {
+      listCalls += 1
+      return listCalls === 1 ? websiteRowsFixture : websiteRowsFixture.slice(1)
+    })
+    renderSection()
+    const rows = await waitFor(() => screen.getAllByTestId('remembered-grant-row'))
+    expect(rows).toHaveLength(6)
+
+    await user.click(within(rows[0]!).getByRole('button', { name: 'Delete this remembered grant' }))
+
+    await waitFor(() =>
+      expect(websiteDeleteMock).toHaveBeenCalledWith('website', 'https://www.feishu.cn', 'outbound'),
+    )
+    await waitFor(() => expect(websiteListMock).toHaveBeenCalledTimes(2))
+    expect(toastErrorMock).not.toHaveBeenCalled()
+    expect(screen.queryByText('https://www.feishu.cn')).toBeNull()
+    // The other rows stay.
+    expect(screen.getAllByTestId('remembered-grant-row')).toHaveLength(5)
+  })
+
+  it('deletes a localSite row without a category', async () => {
+    const user = userEvent.setup()
+    websiteListMock.mockImplementation(async () => websiteRowsFixture)
+    renderSection()
+    const rows = await waitFor(() => screen.getAllByTestId('remembered-grant-row'))
+
+    await user.click(within(rows[2]!).getByRole('button', { name: 'Delete this remembered grant' }))
+
+    await waitFor(() =>
+      expect(websiteDeleteMock).toHaveBeenCalledWith('localSite', 'http://127.0.0.1:4173', undefined),
+    )
+    expect(deleteMock).not.toHaveBeenCalled()
+  })
+
+  it('toasts and keeps the row when the website delete fails', async () => {
+    const user = userEvent.setup()
+    websiteListMock.mockImplementation(async () => websiteRowsFixture)
+    websiteDeleteMock.mockImplementation(async () => {
+      throw new Error('write failed')
+    })
+
+    renderSection()
+    const rows = await waitFor(() => screen.getAllByTestId('remembered-grant-row'))
+
+    await user.click(within(rows[0]!).getByRole('button', { name: 'Delete this remembered grant' }))
+
+    await waitFor(() =>
+      expect(toastErrorMock).toHaveBeenCalledWith('Couldn’t remove this grant. Please try again.'),
+    )
+    expect(screen.getAllByTestId('remembered-grant-row')).toHaveLength(6)
+  })
+
+  it('shows only the section empty state when there are no website rows either', async () => {
+    listMock.mockImplementation(async () => [])
+    renderSection()
+
+    expect(
+      await screen.findByText('No remembered grants yet. When you choose “Always Allow” on a permission prompt, it appears here.'),
+    ).toBeTruthy()
+    expect(screen.queryByTestId('remembered-grant-row')).toBeNull()
+    expect(screen.queryByTestId('remembered-grants-website-clear')).toBeNull()
+  })
+
+  it('renders the website group alone when only website records exist', async () => {
+    listMock.mockImplementation(async () => [])
+    websiteListMock.mockImplementation(async () => websiteRowsFixture)
+    renderSection()
+
+    expect(await screen.findByText('Website')).toBeTruthy()
+    expect(screen.getAllByTestId('remembered-grant-row')).toHaveLength(3)
+    // No old-group headers next to the website group.
+    const headers = screen.getAllByTestId('remembered-grant-group')
+    expect(headers).toHaveLength(1)
+    expect(screen.queryByText(/No remembered grants yet/)).toBeNull()
+  })
+
+  it('clearing the website group asks first, then revokes every website row in one round', async () => {
+    const user = userEvent.setup()
+    websiteListMock.mockImplementation(async () => websiteRowsFixture)
+    renderSection()
+    await waitFor(() => expect(websiteListMock).toHaveBeenCalledTimes(1))
+
+    await user.click(screen.getByTestId('remembered-grants-website-clear'))
+    expect(await screen.findByTestId('remembered-grants-website-clear-confirm')).toBeTruthy()
+    expect(screen.getByText('Clear website records?')).toBeTruthy()
+
+    // Cancel deletes nothing.
+    await user.click(screen.getByTestId('confirm-dialog-cancel'))
+    expect(websiteDeleteMock).not.toHaveBeenCalled()
+
+    await user.click(screen.getByTestId('remembered-grants-website-clear'))
+    await user.click(await screen.findByTestId('remembered-grants-website-clear-confirm'))
+    await user.click(await screen.findByTestId('confirm-dialog-action'))
+
+    await waitFor(() => expect(websiteDeleteMock).toHaveBeenCalledTimes(3))
+    // Only website rows were revoked; the old channel was never touched (不混).
+    expect(deleteMock).not.toHaveBeenCalled()
+    // The website group is gone; the project/workspace groups of the same
+    // card remain (no section-level empty message while those exist).
+    expect(screen.queryByTestId('remembered-grants-website-clear')).toBeNull()
+    expect(screen.getAllByTestId('remembered-grant-row')).toHaveLength(3)
+  })
+
+  it('keeps the failed website rows and reports the failed count', async () => {
+    const user = userEvent.setup()
+    websiteListMock.mockImplementation(async () => websiteRowsFixture)
+    websiteDeleteMock.mockImplementation(async (_kind, origin) => {
+      if (origin === 'https://docs.example.com') throw new Error('locked')
+      return { removed: true }
+    })
+
+    renderSection()
+    await waitFor(() => expect(websiteListMock).toHaveBeenCalledTimes(1))
+
+    await user.click(screen.getByTestId('remembered-grants-website-clear'))
+    await user.click(await screen.findByTestId('remembered-grants-website-clear-confirm'))
+    await user.click(await screen.findByTestId('confirm-dialog-action'))
+
+    expect(await screen.findByTestId('remembered-grants-website-clear-failed')).toBeTruthy()
+    // The failed website row stays (beside the three untouched old rows).
+    const rows = screen.getAllByTestId('remembered-grant-row')
+    expect(rows).toHaveLength(4)
+    const failedRows = rows.filter((row) => row.textContent?.includes('https://docs.example.com'))
+    expect(failedRows).toHaveLength(1)
+    expect(within(failedRows[0]!).getByText('Upload files')).toBeTruthy()
+  })
+
+  it('the section-level 全部清除 never touches website rows (scopes stay unmixed)', async () => {
+    const user = userEvent.setup()
+    websiteListMock.mockImplementation(async () => websiteRowsFixture)
+    renderSection()
+    await waitFor(() => expect(listMock).toHaveBeenCalledTimes(1))
+
+    await user.click(screen.getByTestId('remembered-grants-clear-all'))
+    await user.click(await screen.findByTestId('confirm-dialog-action'))
+
+    await waitFor(() => expect(deleteMock).toHaveBeenCalledTimes(3))
+    expect(websiteDeleteMock).not.toHaveBeenCalled()
+    // The website rows survive the old section's clear-all.
+    expect(screen.getAllByTestId('remembered-grant-row')).toHaveLength(3)
+    expect(screen.getByText('Website')).toBeTruthy()
+  })
+
+  it('switching accounts re-fetches through the channel and shows only the new account’s rows', async () => {
+    websiteListMock.mockImplementation(async () => websiteRowsFixture)
+    renderSection()
+    await waitFor(() => expect(screen.getByText('Website')).toBeTruthy())
+    expect(screen.getByText('https://www.feishu.cn')).toBeTruthy()
+
+    // The account resolves server-side per call: a fresh mount (the settings
+    // page remounts on navigation) re-queries and answers the NEW account.
+    cleanup()
+    websiteListMock.mockImplementation(async () => otherAccountRows)
+    renderSection()
+
+    await waitFor(() => expect(screen.getByText('https://other.example.org')).toBeTruthy())
+    expect(screen.queryByText('https://www.feishu.cn')).toBeNull()
+    // Only the new account's website row (plus the account-independent old
+    // fixture rows of the same card).
+    const rows = screen.getAllByTestId('remembered-grant-row')
+    expect(rows).toHaveLength(4)
+    expect(within(rows[0]!).getByText('Run scripts')).toBeTruthy()
   })
 })
