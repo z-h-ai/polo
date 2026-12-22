@@ -121,6 +121,18 @@ export interface BrowserLifecycleActionResult {
   reason?: string
 }
 
+/**
+ * POO-478: the read-only `read` command result. `text` carries the visible
+ * text (whole page or one element); `truncated` marks a read past the cap
+ * that mirrors the `evaluate` command's rendered-output cap; `totalLength`
+ * is the PRE-truncation length so the model can gauge what was cut.
+ */
+export interface BrowserReadTextResult {
+  text: string
+  truncated: boolean
+  totalLength: number
+}
+
 // ============================================================================
 // Agent browser control (POO-265 U3a, decision E)
 // ============================================================================
@@ -177,6 +189,13 @@ export interface BrowserPaneFns {
   goBack: () => Promise<void>;
   goForward: () => Promise<void>;
   evaluate: (expression: string) => Promise<unknown>;
+  /**
+   * POO-478: read-only visible text of the page (`ref` omitted) or of one
+   * snapshot element (`ref` = "@eN"). The innerText getter never fires page
+   * logic, so this channel never asks and never mutates the page — same
+   * tier as `snapshot`. The result is capped like the `evaluate` output.
+   */
+  readText: (ref?: string) => Promise<BrowserReadTextResult>;
   focusWindow: (instanceId?: string) => Promise<{ instanceId: string; title: string; url: string }>;
   releaseControl: (instanceId?: string) => Promise<BrowserLifecycleActionResult>;
   closeWindow: (instanceId?: string) => Promise<BrowserLifecycleActionResult>;
@@ -239,6 +258,7 @@ Examples:
 - \`navigate https://example.com\`
 - \`snapshot\`
 - \`find login button\` — search elements by keyword
+- \`read\` / \`read @e12\` — read-only visible text of the page or one element (never asks; prefer it for reading long content, and only run \`evaluate\` when reading alone cannot get what you need)
 - \`act 打开项目详情\` — run one planned sub-step; auto-executes only when both fast models agree, the target has no dangerous word and Admin enabled it; otherwise it asks the user with a confirmation card or returns guidance
 - \`suggest 点击「登录」\` — ask the fast decider to locate a planned sub-step (read-only suggestion; verify then run the command yourself)
 - \`click @e12\`

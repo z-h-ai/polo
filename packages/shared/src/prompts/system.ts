@@ -606,6 +606,7 @@ Use the browser as an **alternative/fallback** path when source setup is fragile
 - \`browser_tool click-at 350 200\` — click at pixel coordinates (for canvas-based UIs like Google Sheets)
 - \`browser_tool drag 100 200 300 400\` — drag from (100,200) to (300,400)
 - \`browser_tool find login button\` — search elements by keyword across role/name/value/description
+- \`browser_tool read [@eN]\` — read-only visible text of the page or one element; never asks. Read long content with \`read\` first — only run \`evaluate\` when reading alone cannot get what you need
 - \`browser_tool type Hello World\` — type into currently focused element (no ref needed)
 - \`browser_tool set-clipboard Name\\tAge\\nAlice\\t30\` — write text to page clipboard
 - \`browser_tool get-clipboard\` — read clipboard text content

@@ -870,6 +870,49 @@ export class BrowserCDP {
     return result?.result?.value ?? null
   }
 
+  /** POO-478: the read-only `read` command's page probe — visible text of the
+   *  whole page (document.body.innerText) or of one snapshot ref element
+   *  (element.innerText, resolved through the refMap like click/fill). The
+   *  innerText GETTER runs no page logic and nothing here dispatches input,
+   *  so the command stays a pure read (never reaches the authorization
+   *  layer). The cap mirrors the evaluate command's rendered-output cap
+   *  (6000 chars in browser-tool-runtime); a longer read truncates and the
+   *  flag tells the model-facing formatter to attach the hint footer. */
+  async readText(ref?: string): Promise<import('@polo-ai/shared/agent/browser-tools').BrowserReadTextResult> {
+    const READ_TEXT_MAX = 6000
+    let text: unknown
+    if (ref) {
+      const backendNodeId = this.refMap.get(ref)
+      if (!backendNodeId) {
+        throw new Error(`Browser target reference expired. Run browser_snapshot first to get current element refs.`)
+      }
+      const { object } = await this.send('DOM.resolveNode', { backendNodeId })
+      const result = await this.send('Runtime.callFunctionOn', {
+        objectId: object.objectId,
+        returnByValue: true,
+        functionDeclaration: 'function() { return String(this.innerText ?? \'\'); }',
+      })
+      if (result?.exceptionDetails) {
+        throw new Error(`${PAGE_ERROR_MARKER} ${describePageException(result.exceptionDetails)}`)
+      }
+      text = result?.result?.value
+    } else {
+      const result = await this.send('Runtime.evaluate', {
+        expression: 'document.body ? String(document.body.innerText ?? \'\') : \'\'',
+        returnByValue: true,
+      })
+      if (result?.exceptionDetails) {
+        throw new Error(`${PAGE_ERROR_MARKER} ${describePageException(result.exceptionDetails)}`)
+      }
+      text = result?.result?.value
+    }
+    const full = typeof text === 'string' ? text : ''
+    if (full.length > READ_TEXT_MAX) {
+      return { text: full.slice(0, READ_TEXT_MAX), truncated: true, totalLength: full.length }
+    }
+    return { text: full, truncated: false, totalLength: full.length }
+  }
+
   async clickElement(ref: string): Promise<ElementGeometry> {
     const backendNodeId = this.refMap.get(ref)
     if (!backendNodeId) {

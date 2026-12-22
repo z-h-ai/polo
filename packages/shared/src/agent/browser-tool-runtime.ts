@@ -80,6 +80,7 @@ export function getBrowserToolHelp(): string {
     '  navigate <url>',
     '  snapshot',
     '  find <query>                                   search elements by keyword (matches role, name, value)',
+    '  read [@eN]                                     read-only visible text of the page (or one element); never asks — prefer it over evaluate for reading long content',
     '  act <sub-step>                                run one sub-step; auto-executes only when both fast models agree, the target has no dangerous word and Admin enabled it; otherwise asks the user or returns guidance',
     '  suggest <sub-step>                             ask the fast decider to locate a planned sub-step (read-only suggestion)',
     '  click <ref> [none|navigation|network-idle] [timeoutMs]',
@@ -131,6 +132,7 @@ export function getBrowserToolHelp(): string {
     'Examples:',
     '  navigate https://example.com',
     '  click @e12',
+    '  read @e3',
     '  click-at 350 200',
     '  drag 100 200 300 400',
     '  fill @e5 user@example.com',
@@ -1494,6 +1496,35 @@ async function executeSingleCommand(args: {
     }
     if (scored.length > 20) {
       lines.push(`  ... and ${scored.length - 20} more. Narrow your search.`);
+    }
+    return { output: lines.join('\n'), appendReleaseHint: true };
+  }
+
+  if (cmd === 'read') {
+    // POO-478: the read-only "read page content" command. NOT in the effects
+    // set — like snapshot/find it never reaches the authorization layer and
+    // never asks, in any permission mode. READ-ONLY on purpose: the page-side
+    // probe is an innerText getter (browser-cdp.readText), it fires no page
+    // logic and dispatches no input.
+    const ref = parts[1];
+    if (parts.length > 2) {
+      throw new Error('read accepts at most one optional argument: read [@eN]');
+    }
+    if (ref !== undefined && !/^@e\d+$/.test(ref)) {
+      throw new Error('read accepts an optional element ref from the last snapshot. Examples: read, read @e3');
+    }
+    if (!fns.readText) {
+      throw new Error('Reading page text requires an updated desktop');
+    }
+    const result = await fns.readText(ref);
+    const header = ref
+      ? `Read element ${ref} text (${result.totalLength} character${result.totalLength === 1 ? '' : 's'})`
+      : `Read page text (${result.totalLength} character${result.totalLength === 1 ? '' : 's'})`;
+    const lines = [header, result.text];
+    if (result.text.length === 0) {
+      lines.push('The page has no visible text. It may be empty or canvas-based — use "snapshot", "find" or a screenshot instead.');
+    } else if (result.truncated) {
+      lines.push(`... (truncated at ${result.text.length} of ${result.totalLength} characters — read a smaller region with "read @eN" on a specific element, or scroll and read again)`);
     }
     return { output: lines.join('\n'), appendReleaseHint: true };
   }

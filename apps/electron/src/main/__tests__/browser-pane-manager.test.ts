@@ -2461,3 +2461,34 @@ describe('POO-404 rule 13 (承接于 POO-477) + review P2-3: browser upload narr
     }
   })
 })
+
+describe('POO-478: readText passthrough', () => {
+  it('readText forwards to the instance CDP probe and returns its result', async () => {
+    const manager = new BrowserPaneManager()
+    manager.createInstance('read-passthrough')
+    const instance = manager.getInstance('read-passthrough')! as any
+    try {
+      const calls: Array<string | undefined> = []
+      instance.cdp.readText = mock(async (ref?: string) => {
+        calls.push(ref)
+        return { text: ref ? 'element text' : 'whole page text', truncated: false, totalLength: 15 }
+      })
+      await expect(manager.readText('read-passthrough')).resolves.toEqual({ text: 'whole page text', truncated: false, totalLength: 15 })
+      await expect(manager.readText('read-passthrough', '@e3')).resolves.toEqual({ text: 'element text', truncated: false, totalLength: 15 })
+      expect(calls).toEqual([undefined, '@e3'])
+      // The read never dispatches native input — only the CDP probe runs.
+      expect(instance.pageView.webContents.executeJavaScript).not.toHaveBeenCalled()
+    } finally {
+      manager.destroyAll()
+    }
+  })
+
+  it('readText on an unknown/destroyed instance fails like the other methods', async () => {
+    const manager = new BrowserPaneManager()
+    try {
+      await expect(manager.readText('missing-instance')).rejects.toThrow()
+    } finally {
+      manager.destroyAll()
+    }
+  })
+})

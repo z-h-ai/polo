@@ -54,6 +54,9 @@ export type BrowserCapabilityMethod =
   | 'scroll'
   | 'waitFor'
   | 'evaluate'
+  // POO-478: read-only visible text behind the `read` command. Read-only by
+  // construction, so it rides the capability without the evaluate gate.
+  | 'readText'
   // Clipboard
   | 'setClipboard'
   | 'getClipboard'

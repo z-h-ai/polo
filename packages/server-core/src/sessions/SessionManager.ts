@@ -9034,6 +9034,13 @@ export class SessionManager implements ISessionManager {
               const instanceId = await resolveSessionBrowserInstance('browser_evaluate')
               return bpm.evaluate(instanceId, expression)
             },
+            // POO-478: the read-only `read` command's channel — like snapshot
+            // it reads without dispatching, so it never reaches the
+            // authorization layer and never asks.
+            readText: async (ref) => {
+              const instanceId = await resolveSessionBrowserInstance('browser_read')
+              return bpm.readText(instanceId, ref)
+            },
             // POO-265 U1b (decision B): focus / release / close / hide / list
             // come from createBrowserWindowLifecycleFns (moved verbatim, with
             // the agent-visibility filter applied) — see the spread below.

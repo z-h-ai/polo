@@ -45,7 +45,7 @@ let inputAreaAwaiting = false;
 let permissionMode: PermissionMode | undefined;
 const sessionGrants = new Set<string>();
 const sid = 'poo113-browser-authorization';
-const titles = ['项目', '报表', '日程', '联系人', '笔记', '收藏', '订单', '消息', '文件', '自动保存', '页面变化', '取消恢复', '完全访问', '计划模式', '始终允许', '危险词', '脚本报错', '字符串求值', '外网脚本', '外网按键', '外网拒绝', '外网逐次', '外网开关', '外网保存', '外网上传', '外网一致', '输入卡片', '一致输入', '授权输入', '黑名单脚本', '黑名单发送', '黑名单上传', '黑名单支付', '黑名单删除', '黑名单凭证', '黑名单付款页', '黑名单写作页', '黑名单拖拽'];
+const titles = ['项目', '报表', '日程', '联系人', '笔记', '收藏', '订单', '消息', '文件', '自动保存', '页面变化', '取消恢复', '完全访问', '计划模式', '始终允许', '危险词', '脚本报错', '字符串求值', '外网脚本', '外网按键', '外网拒绝', '外网逐次', '外网开关', '外网保存', '外网上传', '外网一致', '输入卡片', '一致输入', '授权输入', '黑名单脚本', '黑名单发送', '黑名单上传', '黑名单支付', '黑名单删除', '黑名单凭证', '黑名单付款页', '黑名单写作页', '黑名单拖拽', '读取'];
 /** POO-378 U8: business trajectories are served through a fake domain mapped to
  *  127.0.0.1 via host-resolver-rules. The address bar / top-level URL then shows
  *  the fake host, so isLoopbackPage classifies them as EXTERNAL and the business
@@ -117,6 +117,13 @@ const server = createServer(async (req, res) => {
         return;
     }
     if(req.url==='/zoom-case'){res.setHeader('content-type','text/html;charset=utf-8');res.end(`<!doctype html><meta charset="utf-8"><style>button{position:absolute;width:100px;height:50px}#target{left:200px;top:200px}#other{left:125px;top:125px}</style><button id="target" onclick="window.zoomTarget++">打开缩放详情</button><button id="other" onclick="window.writes++">支付订单</button><script>window.zoomTarget=0;window.writes=0;window.opens=1;window.searches=0</script>`);return}
+    if (req.url === '/read-long') {
+        // POO-478 truncation fixture — visible text far beyond the read/evaluate
+        // output cap (6000 chars): the read must truncate and append the note.
+        res.setHeader('content-type', 'text/html;charset=utf-8');
+        res.end(`<!doctype html><meta charset="utf-8"><title>POO-478 读取截断页</title><style>body{font:18px system-ui;padding:30px}</style><h1>读取截断夹具</h1><p>超长可见正文。${'这一段正文用来把页面可见文字推过读取上限，验证按上限截断并附提示。'.repeat(240)}</p>`);
+        return;
+    }
     if (req.url === '/long-title') {
         // POO-378 U8: rule 8 screenshot fixture — a page whose <title> exceeds the
         // renderer's fact-value expand threshold so the card shows the collapsed
@@ -339,10 +346,10 @@ async function main() {
             finally {
                 lease.signal?.removeEventListener('abort', cancel);
             }
-        }, snapshot: () => bpm.getAccessibilitySnapshot(id), evaluate: expression => bpm.evaluate(id, expression), detectChallenge: () => bpm.detectSecurityChallenge(id), getNetworkLogs: async () => [], click: ref => bpm.clickElement(id, ref), fill: (ref, value) => bpm.fillElement(id, ref, value), type: text => bpm.typeText(id, text), select: (ref, value) => bpm.selectOption(id, ref, value), sendKey: args => bpm.sendKey(id, args), setClipboard: text => bpm.setClipboard(id, text), getClipboard: () => bpm.getClipboard(id), clickAt: (x, y) => bpm.clickAtCoordinates(id, x, y), navigate: url => bpm.navigate(id, url).catch(error => { appendFileSync(join(out, 'native-errors.jsonl'), JSON.stringify({ method: 'navigate', error: String(error) }) + '\n'); throw error; }), goBack: () => bpm.goBack(id), goForward: () => bpm.goForward(id), scroll: (direction, amount) => bpm.scroll(id, direction, amount) } as BrowserPaneFns;
+        }, snapshot: () => bpm.getAccessibilitySnapshot(id), evaluate: expression => bpm.evaluate(id, expression), readText: (ref) => bpm.readText(id, ref), detectChallenge: () => bpm.detectSecurityChallenge(id), getNetworkLogs: async () => [], click: ref => bpm.clickElement(id, ref), fill: (ref, value) => bpm.fillElement(id, ref, value), type: text => bpm.typeText(id, text), select: (ref, value) => bpm.selectOption(id, ref, value), sendKey: args => bpm.sendKey(id, args), setClipboard: text => bpm.setClipboard(id, text), getClipboard: () => bpm.getClipboard(id), clickAt: (x, y) => bpm.clickAtCoordinates(id, x, y), navigate: url => bpm.navigate(id, url).catch(error => { appendFileSync(join(out, 'native-errors.jsonl'), JSON.stringify({ method: 'navigate', error: String(error) }) + '\n'); throw error; }), goBack: () => bpm.goBack(id), goForward: () => bpm.goForward(id), scroll: (direction, amount) => bpm.scroll(id, direction, amount) } as BrowserPaneFns;
     registerSessionScopedToolCallbacks(sid, { browserPaneFns: fns, browserFastDecider: grounding }, "poo113-native-fixture-owner");
     const claude = createBrowserTools({ sessionId: sid, getBrowserPaneFns: () => fns, getFastDecider: () => grounding }).find((tool: any) => tool.name === 'browser_tool') as any;
-    const run = async (command: string, backend: 'claude' | 'pi') => {
+    const run = async (command: string | string[], backend: 'claude' | 'pi') => {
         if (backend === 'claude') {
             const r = await claude.handler({ command });
             const text = r.content.filter((item: any) => item.type === 'text').map((item: any) => item.text).join('\n');
@@ -385,7 +392,7 @@ async function main() {
         lastAudit: auditEvents.at(-1)?.result ?? null,
         lastDispatchReason: auditEvents.filter(e => e.result === 'dispatched').at(-1)?.reason ?? null,
     });
-    for (let n = 0; n < 38; n++) {
+    for (let n = 0; n < 39; n++) {
         const backend = n % 2 === 0 ? 'claude' : 'pi';
         const steps: unknown[] = [];
         let status = 'passed';
@@ -1404,6 +1411,57 @@ async function main() {
                 await respondOnHost!(askCard.requestId, false, askCard.actionDigest);
                 steps.push(await askPending);
                 steps.push({ allowed: cardRow(undefined), askCard: cardRow(askCard), permissionMode: 'allow-all→undefined' });
+            }
+            if (n === 38) {
+                // POO-478 (AUTHZ-READ-01/02/03): the read-only `read` command —
+                // whole page and one element return the matching visible text,
+                // the page fingerprint is untouched, NEITHER the default ask
+                // mode NOR allow-all pops a card, and a super-long page
+                // truncates at the shared 6000-char cap with a note. The
+                // external page is on purpose: reading must stay cardless
+                // exactly where scripts and clicks ask.
+                permissionMode = undefined;
+                request = undefined;
+                const fingerprint = () => bpm.evaluate(id, 'JSON.stringify({opens:window.opens,searches:window.searches,writes:window.writes,pages:window.pages,hash:location.href})');
+                const before = await fingerprint();
+                // 询问档：整页 read 不出卡。
+                const pageRead = await run('read', backend);
+                steps.push({ command: 'read whole page', ...pageRead, output: String(pageRead.output).slice(0, 300) });
+                assert(!pageRead.isError, 'the whole-page read must succeed: ' + String(pageRead.output).slice(0, 240));
+                assert(!request, 'the whole-page read must not pop a card in the ask mode');
+                assert(String(pageRead.output).includes('独立受控对象 case-39'), 'the page read must return the visible page text: ' + String(pageRead.output).slice(0, 240));
+                // 询问档：read @eN 不出卡（字符串与数组两种写法同义）。
+                const detailRef = await ref('打开读取详情');
+                const elementRead = await run('read ' + detailRef, backend);
+                steps.push({ command: 'read element', ...elementRead, output: String(elementRead.output).slice(0, 200) });
+                assert(!elementRead.isError && !request, 'the element read must succeed cardless');
+                assert(String(elementRead.output).includes('Read element ' + detailRef) && String(elementRead.output).includes('打开读取详情'), 'the element read must return the element text: ' + String(elementRead.output).slice(0, 240));
+                const arrayRead = await run(['read', detailRef], backend);
+                steps.push({ command: ['read', detailRef], ...arrayRead, output: String(arrayRead.output).slice(0, 200) });
+                assert(!arrayRead.isError && !request, 'the array-mode read must behave like the string form');
+                assert(String(arrayRead.output).includes('打开读取详情'), 'the array-mode read must return the element text');
+                // 页面无变化：读取前后指纹一致。
+                assert((await fingerprint()) === before, 'reading must not change the page');
+                // 完全访问：同样不出卡，且完全绕过授权/审计流（无任何事件）。
+                const auditsBefore = auditEvents.length;
+                permissionMode = 'allow-all';
+                const allowRead = await run('read', backend);
+                steps.push({ command: 'read under allow-all', ...allowRead, output: String(allowRead.output).slice(0, 200) });
+                assert(!allowRead.isError && !request, 'the allow-all read must be cardless');
+                assert(auditEvents.length === auditsBefore, 'reading must not touch the authorization/audit stream: ' + JSON.stringify(auditEvents.slice(auditsBefore).map(e => [e.result, e.reason])));
+                // 超长页：按上限截断并附提示（AUTHZ-READ-03），全程无卡。
+                await bpm.navigate(id, businessOrigin + '/read-long');
+                for (let ready = 0; ready < 150; ready++) {
+                    const length = await bpm.evaluate(id, 'document.body.innerText.length').catch(() => 0);
+                    if (Number(length) > 6000) break;
+                    await new Promise(r => setTimeout(r, 20));
+                }
+                const longRead = await run('read', backend);
+                steps.push({ command: 'read long page', ...longRead, output: String(longRead.output).slice(0, 200) });
+                assert(!longRead.isError && !request, 'the long-page read must succeed cardless');
+                assert(String(longRead.output).includes('truncated at 6000 of'), 'the super-long page must truncate at the cap with the note: ' + String(longRead.output).slice(-200));
+                assert(String(longRead.output).includes('read @eN'), 'the truncation note must point at the element read');
+                steps.push({ pageRead: cardRow(undefined), mode: 'undefined→allow-all', longPage: 'truncated' });
             }
         }
         catch (error) {

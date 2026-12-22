@@ -54,6 +54,8 @@ browser_tool({ command: "open --foreground" })
 browser_tool({ command: "navigate https://example.com" })
 browser_tool({ command: "snapshot" })
 browser_tool({ command: "find login button" })
+browser_tool({ command: "read" })
+browser_tool({ command: "read @e12" })
 browser_tool({ command: "suggest 点击「登录」" })
 browser_tool({ command: "act 收起产品面板" })
 browser_tool({ command: "click @e12" })
@@ -128,10 +130,18 @@ Returns an accessibility tree with refs and element metadata.
 ### `find <query>`
 Performs keyword search over the snapshot accessibility nodes (`role`, `name`, `value`, `description`) and returns matching refs.
 
+### `read [@eN]`
+Read-only visible text. Without an argument it returns the whole page's visible text (`document.body.innerText`); with a ref from `snapshot` it returns that element's text (`read @e12`). Array mode synonyms: `["read"]` and `["read", "@e2"]`.
+
+- READ-ONLY by design: the read is an `innerText` getter — it never fires page logic, never mutates the page, and never pops a confirmation card in any permission mode (same tier as `snapshot`/`find`). This is the preferred way to read long content; only run `evaluate` when reading alone cannot get what you need.
+- The result is capped at the same limit as `evaluate` output (6000 characters). Longer reads truncate and append a `... (truncated ...)` note — read a smaller region with `read @eN`, or scroll and read again.
+- An empty result reports zero characters (empty body or canvas-based content) — fall back to `snapshot`/`find` or a screenshot.
+- A stale ref fails with `Browser target reference expired` — re-run `snapshot` and retry with a fresh ref.
+
 ### `act <sub-step>`
 Run ONE planned sub-step through the two-model fast layer and Host authorization. It auto-executes only when BOTH fast models agree on the same command, the target exists in the snapshot, the target and arguments contain no dangerous word, and Admin enabled automatic execution; otherwise it asks the user with a confirmation card or returns guidance (no agreement, no local match, or the switch is off) — replan and dispatch the command directly instead.
 
-On EXTERNAL pages (top-level origin is not 127.0.0.1 / localhost / [::1]) the Host authorization follows a nine-item blacklist: in the default FULL ACCESS mode only these nine pop a confirmation card, everything else executes without asking — browsing, ordinary clicks, paging, scrolling, typing, saving/submitting, dragging, key presses, and anything unrecognized. The nine items are: paying (支付/下单/pay/checkout…), deleting (删除/移除/clear…), credentials (typing into a password, verification-code or bank-card field), operator-configured dangerous words, opening a URL that carries a money/deletion word (支付/pay/delete… in the address), and a page whose facts cannot be fully read — these six ask EVERY time; sending or publishing a message, uploading a file, and running an arbitrary script ask ONCE PER SITE and can be remembered with 「始终允许」 (remembered site grants are stored per account+site+category and can be removed in Settings → Permissions). Reading long page content will get a dedicated read-only command that never asks (forthcoming) — prefer it over `evaluate` for reading once available, so a script only runs when you actually need to change or inspect the page. In the ASK and PLAN modes the behavior is unchanged: only recognized browsing and ordinary operations skip the card, everything else still asks.
+On EXTERNAL pages (top-level origin is not 127.0.0.1 / localhost / [::1]) the Host authorization follows a nine-item blacklist: in the default FULL ACCESS mode only these nine pop a confirmation card, everything else executes without asking — browsing, ordinary clicks, paging, scrolling, typing, saving/submitting, dragging, key presses, and anything unrecognized. The nine items are: paying (支付/下单/pay/checkout…), deleting (删除/移除/clear…), credentials (typing into a password, verification-code or bank-card field), operator-configured dangerous words, opening a URL that carries a money/deletion word (支付/pay/delete… in the address), and a page whose facts cannot be fully read — these six ask EVERY time; sending or publishing a message, uploading a file, and running an arbitrary script ask ONCE PER SITE and can be remembered with 「始终允许」 (remembered site grants are stored per account+site+category and can be removed in Settings → Permissions). Reading long page content uses the dedicated read-only `read` command, which never asks on any page and in any permission mode — prefer it over `evaluate` for reading, so a script only runs when reading alone cannot get what you actually need. In the ASK and PLAN modes the behavior is unchanged: only recognized browsing and ordinary operations skip the card, everything else still asks.
 
 ### `suggest <sub-step>`
 Ask the fast decider layer to locate a planned sub-step on the current page. Input the sub-step you already planned (e.g. `suggest 点击「登录」`); two fast models run in parallel against the current snapshot and the tool returns:

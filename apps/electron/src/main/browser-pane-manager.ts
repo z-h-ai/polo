@@ -4378,6 +4378,15 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     return instance.cdp.evaluateExpression(expression)
   }
 
+  /** POO-478: read-only visible text (whole page or one snapshot ref) for the
+   *  `read` command. Pure passthrough — the read-only guarantees live in the
+   *  CDP probe (innerText getter, no input dispatch), and unlike `evaluate`
+   *  this channel needs no remote gate: it reads, it never executes. */
+  async readText(id: string, ref?: string): Promise<import('@polo-ai/shared/agent/browser-tools').BrowserReadTextResult> {
+    const instance = this.requireAliveInstance(id)
+    return instance.cdp.readText(ref)
+  }
+
   async detectSecurityChallenge(id: string): Promise<{ detected: boolean; provider: string; signals: string[] }> {
     const instance = this.instances.get(id)
     if (!instance || !this.isInstanceAlive(instance)) return { detected: false, provider: 'none', signals: [] }
@@ -6305,6 +6314,14 @@ export class BrowserPaneManager implements IBrowserPaneManager {
             'JavaScript evaluation from remote agents is disabled in this client.')
         }
         return this.evaluate(instanceId, expression)
+      }
+      // POO-478: the read-only text read rides the remote capability WITHOUT
+      // the evaluate gate — like getAccessibilitySnapshot it is a read, it
+      // never executes anything on the page.
+      case 'readText': {
+        const [instanceId, ref] = args as [string, string | undefined]
+        this.requireOwnedInstance(instanceId, ownerKey)
+        return this.readText(instanceId, ref)
       }
 
       // -- Clipboard -----------------------------------------------------------

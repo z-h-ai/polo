@@ -622,6 +622,99 @@ describe('BrowserCDP', () => {
     })
   })
 
+  describe('readText (POO-478 read-only page text)', () => {
+    /** A snapshot mock that keeps ONE element ref (@e1) so the element read
+     *  path can resolve it through the refMap exactly like click/fill. */
+    function snapshotWc(overrides: { callFunctionOn?: (params: any) => any; evaluate?: (params: any) => any } = {}) {
+      return createMockWebContents(async (method, params) => {
+        if (method === 'Accessibility.getFullAXTree') {
+          return {
+            nodes: [{
+              nodeId: 1,
+              backendDOMNodeId: 42,
+              role: { value: 'button' },
+              name: { value: '打开详情' },
+            }],
+          }
+        }
+        if (method === 'DOM.resolveNode') {
+          expect(params.backendNodeId).toBe(42)
+          return { object: { objectId: 'obj-1' } }
+        }
+        if (method === 'Runtime.callFunctionOn') {
+          return overrides.callFunctionOn ? overrides.callFunctionOn(params) : { result: { value: '打开详情' } }
+        }
+        if (method === 'Runtime.evaluate') {
+          return overrides.evaluate ? overrides.evaluate(params) : { result: { value: '整页可见文字 body text' } }
+        }
+        return {}
+      })
+    }
+
+    it('whole page: reads document.body.innerText via Runtime.evaluate', async () => {
+      const wc = snapshotWc()
+      const cdp = new BrowserCDP(wc as any)
+      const result = await cdp.readText()
+      expect(result).toEqual({ text: '整页可见文字 body text', truncated: false, totalLength: 16 })
+      // The evaluate call must ask for the BODY innerText only — a getter,
+      // never a script the page can observe as an action.
+      const call = (wc.debugger.sendCommand as any).mock.calls.find((c: any[]) => c[0] === 'Runtime.evaluate')
+      expect(call[1].expression).toContain('document.body.innerText')
+      expect(call[1].returnByValue).toBe(true)
+    })
+
+    it('element: resolves the ref through the refMap and reads its innerText via Runtime.callFunctionOn', async () => {
+      const wc = snapshotWc({
+        callFunctionOn: params => {
+          expect(params.objectId).toBe('obj-1')
+          expect(params.functionDeclaration).toContain('innerText')
+          expect(params.returnByValue).toBe(true)
+          return { result: { value: '打开详情' } }
+        },
+      })
+      const cdp = new BrowserCDP(wc as any)
+      await cdp.getAccessibilitySnapshot()
+      const result = await cdp.readText('@e1')
+      expect(result).toEqual({ text: '打开详情', truncated: false, totalLength: 4 })
+    })
+
+    it('truncates a page longer than the evaluate-output cap (6000) and reports the full length', async () => {
+      const wc = snapshotWc({ evaluate: async () => ({ result: { value: '长'.repeat(6123) } }) })
+      const cdp = new BrowserCDP(wc as any)
+      const result = await cdp.readText()
+      expect(result.truncated).toBe(true)
+      expect(result.totalLength).toBe(6123)
+      expect(result.text.length).toBe(6000)
+      expect(result.text).toBe('长'.repeat(6000))
+    })
+
+    it('keeps a page exactly at the cap untruncated', async () => {
+      const wc = snapshotWc({ evaluate: async () => ({ result: { value: 'a'.repeat(6000) } }) })
+      const cdp = new BrowserCDP(wc as any)
+      const result = await cdp.readText()
+      expect(result.truncated).toBe(false)
+      expect(result.totalLength).toBe(6000)
+    })
+
+    it('a stale ref fails with the expired-reference error (no dispatch attempted)', async () => {
+      const wc = snapshotWc()
+      const cdp = new BrowserCDP(wc as any)
+      await cdp.getAccessibilitySnapshot()
+      const err = await rejectionOf(cdp.readText('@e99'))
+      expect(err.message).toContain('Browser target reference expired')
+      // The refusal happened BEFORE any node resolution or page call.
+      const methods = (wc.debugger.sendCommand as any).mock.calls.map((c: any[]) => c[0])
+      expect(methods).not.toContain('DOM.resolveNode')
+    })
+
+    it('coerces a non-string page answer to the empty read', async () => {
+      const wc = snapshotWc({ evaluate: async () => ({ result: { value: null } }) })
+      const cdp = new BrowserCDP(wc as any)
+      const result = await cdp.readText()
+      expect(result).toEqual({ text: '', truncated: false, totalLength: 0 })
+    })
+  })
+
   describe('inspectAction display facts', () => {
     /** CDP mock covering the full inspectAction flow for a non-ref command
      *  (objectId comes from document.activeElement). The display probes are
