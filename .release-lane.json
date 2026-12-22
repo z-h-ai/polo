@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "enabled": true,
+  "online_version": [
+    "sh",
+    "-c",
+    "curl -fsS --max-time 20 --resolve updates.polo.z-h-ai.com:443:111.230.240.195 https://updates.polo.z-h-ai.com/electron/latest/release-contract.json | bun -e 'const contract = JSON.parse(await Bun.stdin.text()); if (typeof contract.version !== \"string\") { console.error(\"release-contract.json has no version field\"); process.exit(1); } console.log(contract.version);'"
+  ],
+  "ci_running": [
+    "gh",
+    "run",
+    "list",
+    "--repo",
+    "z-h-ai/polo",
+    "--workflow",
+    "electron-release.yml",
+    "--branch",
+    "{version}",
+    "--limit",
+    "5",
+    "--json",
+    "status,headBranch"
+  ],
+  "stale_after_minutes": 180,
+  "version_paths": [
+    ".agents/skills/*/assets/source-baseline/**",
+    ".agents/skills/*/tools/source-baseline/**"
+  ]
+}
