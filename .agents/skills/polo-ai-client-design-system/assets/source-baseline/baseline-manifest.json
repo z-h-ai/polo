@@ -3,7 +3,7 @@
   "entry": "entries/baseline.html",
   "entry_self_contained": "entries/baseline.html inlines its JS and CSS (vite inlineDynamicImports + single-file transform), so it opens and runs directly from file:// with no server and no external request.",
   "files": {
-    "entries/baseline.html": "de4c19f5a72046190230efd32099ee46b66cfca7a3cccd2b322f64adc1dba8bf"
+    "entries/baseline.html": "4e8c9e58c2e958deabb59e25cb099aa71fc24b7671c31ef269c46db0117529ea"
   },
   "fixture_scope": "Fixtures replace BACKEND DATA only (playground mock + baseline fixtures); every rendered element comes from the renderer sources consumed by this build. They do not represent real backend behavior.",
   "generator": {
@@ -42,7 +42,7 @@
     "typecheck_exit": 0,
     "vite_exit": 0
   },
-  "input_fingerprint": "1ccff44f52598fb793d246cd3ba4878915e2e919d5b4bb86d6226d4fcce3e7da",
+  "input_fingerprint": "6e37e0c583c51908d39491ff119617798f3302808fcb503a4aef766cbf373c52",
   "inputs": {
     "lockfiles": {
       "bun.lock": "6faf3ae26fc5ac3e5b887bd6c89ca743737e6615fa8cf7d1c590874ab5e1bd59",
@@ -1421,7 +1421,7 @@
       "packages/shared/src/i18n/locales/hu.json": "03d1e111ceb9de8aaf565882ab4ebdcbd236c85da8bc7aae482132064728955a",
       "packages/shared/src/i18n/locales/ja.json": "088c6d8a04d1960bfc959510a85a378f5407685a6c2fda0f82cd361a7d321139",
       "packages/shared/src/i18n/locales/pl.json": "661efe0b978df947fdb997f3ff814dedfcc7a899ccce0484649f57fbb48b68e4",
-      "packages/shared/src/i18n/locales/zh-Hans.json": "786f4ecea049bfa705019a32895ba0be7e3df5ae7c8b14c2b03feda534c27a61",
+      "packages/shared/src/i18n/locales/zh-Hans.json": "ec01f295985e5ef647f1a3008603f8785dc00cc1df6131c3157c08d0788c84d4",
       "packages/shared/src/i18n/messages-static.ts": "ea0066fdc8e0d51d02f55064847c27b3d47b3f043bd1870d01b306638ce583b7",
       "packages/shared/src/i18n/registry.ts": "2442373f65fd194a07cb394c51e42aa553043c02579b480d0173a8699f57be2c",
       "packages/shared/src/i18n/setupI18n.ts": "a50b49f0d849269921249385a5b7acd168cb8f76de90758dc33c9fae8383aee9",
@@ -1996,8 +1996,10 @@
   ],
   "schema_version": 2,
   "snapshot": {
-    "head": "3a8b7a9292be715f9eb450029dc1389e6078aedb",
-    "head_dirty": [],
+    "head": "62544dd03853dfbe981bea3576577952449022cd",
+    "head_dirty": [
+      "packages/shared/src/i18n/locales/zh-Hans.json"
+    ],
     "note": "Input state at the time the inputs LAST changed (git head plus uncommitted/untracked input paths of THIS build). Currency is proven by inputs hashes + regeneration, not by comparing this snapshot to the current git state."
   }
 }
