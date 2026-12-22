@@ -2835,6 +2835,7 @@
   "projectContext.saveToProject.naming.save": "Guardar",
   "projectContext.saveToProject.naming.title": "Guardar en archivos del proyecto",
   "projectContext.saveToProject.readFailed": "No se pudo leer el archivo. Comprueba que sigue en su ubicación original e inténtalo de nuevo.",
+  "projectContext.saveToProject.toast.alreadyLatest": "Los archivos del proyecto ya están actualizados",
   "projectContext.saveToProject.toast.failed": "No se pudo subir «{{name}}»: {{reason}}",
   "projectContext.saveToProject.toast.retry": "Reintentar",
   "projectContext.saveToProject.toast.saved": "«{{name}}» guardado en los archivos del proyecto",

@@ -2835,6 +2835,7 @@
   "projectContext.saveToProject.naming.save": "Mentés",
   "projectContext.saveToProject.naming.title": "Mentés projektfájlokba",
   "projectContext.saveToProject.readFailed": "A fájl nem olvasható. Ellenőrizd, hogy még az eredeti helyén van-e, majd próbáld újra.",
+  "projectContext.saveToProject.toast.alreadyLatest": "A projektfájlok már naprakészek",
   "projectContext.saveToProject.toast.failed": "„{{name}}” feltöltése nem sikerült: {{reason}}",
   "projectContext.saveToProject.toast.retry": "Újra",
   "projectContext.saveToProject.toast.saved": "„{{name}}” mentve a projektfájlokba",

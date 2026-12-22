@@ -2835,6 +2835,7 @@
   "projectContext.saveToProject.naming.save": "Speichern",
   "projectContext.saveToProject.naming.title": "In Projektdateien speichern",
   "projectContext.saveToProject.readFailed": "Die Datei konnte nicht gelesen werden. Prüfe, ob sie noch am ursprünglichen Ort liegt, und versuche es erneut.",
+  "projectContext.saveToProject.toast.alreadyLatest": "Die Projektdateien sind bereits aktuell",
   "projectContext.saveToProject.toast.failed": "„{{name}}“ konnte nicht hochgeladen werden: {{reason}}",
   "projectContext.saveToProject.toast.retry": "Erneut versuchen",
   "projectContext.saveToProject.toast.saved": "„{{name}}“ wurde in den Projektdateien gespeichert",
