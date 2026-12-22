@@ -13,20 +13,29 @@
  * B3 通用扫描（D3 语义色映射 + D4-3 warning 假令牌）：
  * - 色相清单：amber / yellow / orange / emerald / green / red / blue / sky 的
  *   Tailwind 调色板类（`text-amber-600`、`bg-red-500/20`、`hover:border-sky-300`…）；
+ *   POO-453 复审补强：清单扩到 violet / purple / indigo / teal / cyan（旧品牌
+ *   紫 #8B5CF6 即 violet 系）；
  * - `warning` 假令牌：`bg-warning` / `text-warning` / `border-warning` /
  *   `ring-warning` 无令牌、dist CSS 不生成（D4-3 呈现类缺陷），一律改 info 家族；
- * - `white` / `black`（46 处）本批不计，记遗留（审查修正③）。
+ * - `white` / `black`（46 处）本批不计，记遗留（审查修正③）；
+ * - 遗留登记（POO-453 复审）：hex 字面量与内联 style 颜色不在本扫描内——
+ *   成本高（颜色语义需逐处人工判品牌/图片兜底），本批只登记不实现；现批内
+ *   已知 hex 均带 uio3-exempt 品牌豁免（MessagingPlatformIcon / project-visuals）。
+ *   后续批次如做，需带逐处豁免清单再上。
  *
  * 行内豁免标记：违规类名同行带 `uio3-exempt: <原因>` 注释即放行（D3 永久豁免：
  * 品牌色 MessagingPlatformIcon / SessionItem、应用图标兜底底 project-visuals、
  * 搜索高亮黄 SessionItem / utils/session.ts）。
  *
  * 扫描范围（B2 七棵树 + B3 D7 十二棵树 + 单文件）：与 rounded-scale-guard 同款，
- * 另含 components/ResetConfirmationDialog.tsx（§4 改动表）。
+ * 另含 components/ResetConfirmationDialog.tsx（§4 改动表）。POO-453 复审补强：
+ * 扫描面扩 projects / files / markdown / preview / app-menu / icons 六棵树与
+ * components 根文件（含 settings-page-boundary.tsx）。
  *
  * 永久排除（Q18 死代码不改不删，Plan D7）：AllAppsView / ManageHomeAppsDialog /
- * OrganizationAppCard / AppIcon / SettingsEditRow / WorkspaceCreationScreen /
- * ConnectionIcon + `__tests__` 自身。
+ * OrganizationAppCard / AppIcon / SettingsEditRow / WorkspaceCreationScreen
+ * + `__tests__` 自身。（POO-453 复审：ConnectionIcon 从本表移出——icons/ 已入
+ * 扫描面，该文件不含调色板类，空条目失去意义。）
  *
  * 豁免表随单元收缩：U0 落地时列全量待改文件（U1–U6 各组）；对应单元落地时
  * 删除对应行；U6 收口时表清空并恢复空断言。
@@ -73,7 +82,9 @@ describe('POO-452 B2 D4 — 头像与发送进度描边跟主题强调色（无�
 // --- B3 通用扫描 -------------------------------------------------------------
 
 // 拼接以免本文件自匹配。透明度后缀 /30、/15 合法（D3：透明度沿用原值）。
-const HUE = '(?:amber|yellow|orange|emerald|green|red|blue|sky)'
+// POO-453 复审补强：色相清单补 violet / purple / indigo / teal / cyan——
+// 被替换掉的旧品牌紫 #8B5CF6 正是 violet 系，换汤不换药的调色板类一并抓。
+const HUE = '(?:amber|yellow|orange|emerald|green|red|blue|sky|violet|purple|indigo|teal|cyan)'
 const PALETTE_PATTERN = new RegExp(
   [
     '(?<![A-Za-z0-9_-])',
@@ -86,7 +97,13 @@ const PALETTE_PATTERN = new RegExp(
 const WARNING_PATTERN = /(?<![A-Za-z0-9_-])(?:text|bg|border|ring)-warning(?:\/\d{1,3})?/g
 const EXEMPT_MARKER = 'uio3-exempt'
 
-/** 剥注释但保留带豁免标记的注释原文（标记同行放行靠它；其余 prose 照剥）。 */
+/**
+ * 剥注释但保留带豁免标记的注释原文（标记同行放行靠它；其余 prose 照剥）。
+ * POO-453 复审收紧：标记只在注释区间内识别——代码区（字符串字面量 / JSX
+ * 属性值 / JSX 文本）里的「uio3-exempt」字样剥除，不触发放行（语义：标记
+ * 必须写成注释才生效）。被剥的注释按原行数补换行，多行块注释不再让后续
+ * 违规的 L 行号偏小。
+ */
 function stripCommentsKeepMarker(source: string): string {
   const sf = ts.createSourceFile('hardcoded-color-guard-probe.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
   const text = sf.text
@@ -103,14 +120,18 @@ function stripCommentsKeepMarker(source: string): string {
   let out = ''
   let cursor = 0
   let lastEnd = -1
-  for (const { pos, end } of cuts.sort((a, b) => a.pos - b.pos)) {
+  // 末尾补一个空哨兵切点：最后一条注释之后的代码段（以及无注释文件的全文）
+  // 也要走同一套剥标记逻辑。
+  const orderedCuts = [...cuts.sort((a, b) => a.pos - b.pos), { pos: text.length, end: text.length }]
+  for (const { pos, end } of orderedCuts) {
     if (pos < lastEnd) continue
     const segment = text.slice(pos, end)
-    out += text.slice(cursor, pos) + (segment.includes(EXEMPT_MARKER) ? ` ${segment} ` : ' ')
+    out += text.slice(cursor, pos).split(EXEMPT_MARKER).join('')
+      + (segment.includes(EXEMPT_MARKER) ? ` ${segment} ` : '\n'.repeat((segment.match(/\n/g) ?? []).length))
     cursor = end
     lastEnd = end
   }
-  return out + text.slice(cursor)
+  return out
 }
 
 /** 逐行提取调色板色与 warning 违规（剥注释防 prose 误报；标记同行放行）。 */
@@ -147,6 +168,13 @@ const WALK_DIRS = [
   'apisetup',
   'settings',
   'tab-browser',
+  // POO-453 复审补强六棵树。
+  'projects',
+  'files',
+  'markdown',
+  'preview',
+  'app-menu',
+  'icons',
 ].map(d => join(C, d))
 
 function walkSettingsPages(): string[] {
@@ -156,16 +184,25 @@ function walkSettingsPages(): string[] {
     .map(entry => join(dir, entry))
 }
 
+/** components 根文件（POO-453 复审补强：不在任何树里的散件一并入扫描面）。 */
+function walkComponentsRoot(): string[] {
+  return readdirSync(C)
+    .filter(entry => /\.(ts|tsx)$/.test(entry))
+    .map(entry => join(C, entry))
+}
+
 const SINGLE_FILES = [
   join(RENDERER, 'App.tsx'),
   join(RENDERER, 'utils/session.ts'),
   join(RENDERER, 'pages/SkillInfoPage.tsx'),
-  // §4 改动表散件（components 根，不在任何树里）。
-  join(C, 'ResetConfirmationDialog.tsx'),
+  // §4 改动表散件 + components 根文件（walkComponentsRoot 覆盖
+  // ResetConfirmationDialog.tsx，不再单列）。
+  ...walkComponentsRoot(),
   ...walkSettingsPages(),
 ]
 
-/** 永久排除（相对 RENDERER；Q18 死代码不改不删，Plan D7）。 */
+/** 永久排除（相对 RENDERER；Q18 死代码不改不删，Plan D7）。
+ * POO-453 复审：ConnectionIcon 条目清理——icons/ 已入扫描面且该文件无调色板类。 */
 const PERMANENT_EXCLUSIONS = [
   'components/tab-browser/AllAppsView.tsx',
   'components/tab-browser/ManageHomeAppsDialog.tsx',
@@ -173,7 +210,6 @@ const PERMANENT_EXCLUSIONS = [
   'components/tab-browser/AppIcon.tsx',
   'components/settings/SettingsEditRow.tsx',
   'components/workspace/WorkspaceCreationScreen.tsx',
-  'components/icons/ConnectionIcon.tsx',
 ]
 
 /**
@@ -283,6 +319,12 @@ describe('POO-453 B3 D7 自测 — 色相清单、warning 模式与行内豁免�
       ['sky 系', `const a = 'bg-sky-100'`, 1],
       ['warning 底', `const a = 'bg-warning'`, 1],
       ['warning 文字带透明度', `const a = 'text-warning/80'`, 1],
+      // POO-453 复审补强色相：violet / purple / indigo / teal / cyan。
+      ['violet 系（旧品牌紫 #8B5CF6 的调色板形态）', `const a = 'bg-violet-500'`, 1],
+      ['purple 系', `const a = 'text-purple-700'`, 1],
+      ['indigo 渐变（OrganizationAppCard 死代码形态）', `const a = 'from-indigo-600'`, 1],
+      ['teal 系', `const a = 'border-teal-300'`, 1],
+      ['cyan 系', `const a = 'to-cyan-600'`, 1],
     ]
     for (const [name, source, expected] of caught) {
       expect(colorOffenders(source).length, `${name}：应命中`).toBe(expected)
@@ -311,5 +353,24 @@ describe('POO-453 B3 D7 自测 — 色相清单、warning 模式与行内豁免�
       expect.stringContaining('text-amber-700'),
     ])
     expect(colorOffenders(`const a = 'bg-amber-500/10 text-amber-700' // uio3-exempt: 品牌组合`)).toEqual([])
+  })
+
+  it('行内豁免标记收紧（POO-453 复审）：标记必须写成注释——代码区字样不触发放行', () => {
+    // className 字符串里的标记字样不放行。
+    expect(colorOffenders(`const a = 'bg-amber-500/10 uio3-exempt'`).length).toBe(1)
+    // data 属性值里的标记字样不放行。
+    expect(
+      colorOffenders(`const el = <div data-x="uio3-exempt" className="bg-amber-500/10" />`).length
+    ).toBe(1)
+    // JSX 文本（界面文案）里的标记字样不放行。
+    expect(
+      colorOffenders(`const el = <div className="bg-amber-500/10">uio3-exempt</div>`).length
+    ).toBe(1)
+    // 对照：同样的违规，标记写成同行注释即放行（收紧不误伤既有豁免）。
+    expect(colorOffenders(`const a = 'bg-amber-500/10' /* uio3-exempt: 品牌色 */`)).toEqual([])
+    // 行号保真：多行块注释剥除后，后续违规的 L 行号不偏小。
+    expect(
+      colorOffenders(`const a = 1\n/* 头两行\n   注释占两行 */\nconst b = 'bg-amber-500/10'`)
+    ).toEqual(['L4: bg-amber-500/10'])
   })
 })

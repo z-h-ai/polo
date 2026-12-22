@@ -83,14 +83,14 @@ export function MemberCircleRow({ model, onOpen, testId = 'circle-row' }: Member
         : t('poo70.c3.count.none')
   return (
     // Review cascade: grid 52px / minmax(0,1fr) / auto, gap 20, padding 24,
-    // radius 20; base card surface + minimal shadow; hover lifts border toward
-    // accent. The row is NOT itself a navigation surface — only the explicit
+    // radius 20; base card surface + minimal shadow; hover lifts the shadow a
+    // step. The row is NOT itself a navigation surface — only the explicit
     // 查看详情 action opens detail.
     <article
       data-testid={testId}
       data-circle-id={model.circleId}
       data-entitlement-state={model.entitlementState}
-      className="grid grid-cols-[52px_minmax(0,1fr)_auto] items-center gap-[20px] rounded-2xl bg-surface client-material-card p-[24px] shadow-xs transition-[border-color,box-shadow] hover:border-accent/35 hover:shadow-middle max-[850px]:grid-cols-[44px_minmax(0,1fr)_auto] max-[850px]:gap-[14px] max-[850px]:p-[20px]"
+      className="grid grid-cols-[52px_minmax(0,1fr)_auto] items-center gap-[20px] rounded-2xl bg-surface client-material-card p-[24px] shadow-xs hover:shadow-middle max-[850px]:grid-cols-[44px_minmax(0,1fr)_auto] max-[850px]:gap-[14px] max-[850px]:p-[20px]"
     >
       <span
         aria-hidden="true"

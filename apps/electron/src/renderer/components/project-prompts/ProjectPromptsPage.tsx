@@ -396,11 +396,15 @@ export function ProjectPromptsPage({
         )}
 
         {!loadFailed && prompts.length === 0 && (
+          // POO-453 复审：列表空态的「新建」与 ProjectPromptsEmptyState 覆层空态
+          // 的「新建」曾经同 testid——BUG-048 双入口形态下两块会同时挂载
+          // （列表在导航位、覆层在主区），getByTestId 会撞车；列表侧改用
+          // `-list-` 命名区分。
           <div data-testid="project-prompts-empty" className="flex flex-col items-center gap-3 px-4 py-8 text-center">
             <span className="text-[14px] leading-[1.5] text-muted-foreground">{t('projectPrompts.empty')}</span>
             <button
               type="button"
-              data-testid="project-prompts-empty-create"
+              data-testid="project-prompts-list-empty-create"
               onClick={onCreate}
               className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border/70 bg-background px-3 text-[13px] font-medium text-foreground hover:bg-foreground/[0.04]"
             >

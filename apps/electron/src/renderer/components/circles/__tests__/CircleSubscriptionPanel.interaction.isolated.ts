@@ -364,7 +364,9 @@ describe('P70-SUBSCRIPTION-01: identity, single occurrence, authoritative period
   it('shows circle identity and effective status in the header; monthly wording from preview', async () => {
     const membership = membershipFixture()
     renderPanel({ membership })
-    // POO-453 B3 U7 (DEV-26): 圈子名/状态由页头展示一次，分区头不再重复。
+    // POO-453 B3 U7 (DEV-26，POO-453 复审校正措辞)：圈子名由页头展示一次；
+    // 状态 pill 是整体移除（不是搬去页头）——分区根只留 data-status 属性，
+    // 非 active 的视觉承载才在页头。
     expect(screen.queryByTestId('circle-subscription-circle-name')).toBeNull()
     const status = await screen.findByTestId('circle-subscription-panel')
     expect(status.getAttribute('data-status')).toBe('active')
@@ -633,6 +635,9 @@ describe('P70-SUBSCRIPTION-03: expired recovery, order display, exit region', ()
     // face below — the panel no longer renders a status pill (DEV-26).
     // The validity row carries the revocation fact, not the contradictory
     // future date; the 续费恢复 recovery entry stays.
+    // (POO-453 复审补位：原「待恢复」分区脸断言删除后的替代——恢复词汇必须
+    // 出现在分区根的可见文本上，而不是只活在页头。)
+    expect(status.textContent).toContain('续费恢复')
     const validity = await screen.findByTestId('circle-subscription-validity-revoked')
     expect(validity.textContent).toContain('授权已撤销')
     expect(screen.getByTestId('circle-subscription-validity-value').textContent)
@@ -732,10 +737,12 @@ describe('cross-circle isolation: switching circles drops state and invalidates 
     })
     switchToB(view)
     await screen.findByTestId('circle-subscription-renew')
-    // The previous circle's order receipt is gone; B's identity shows.
+    // The previous circle's order receipt is gone; B's OWN identity shows —
+    // B's preview payload renders its 年度订阅 cycle. (POO-453 复审：DEV-26 把
+    // 圈子名移去页头后分区根不再有 name testid，B 圈正向判别改骑 period 事实
+    // ——「存在」判别，不只是 A 圈数据已消失。)
     expect(screen.queryByTestId('circle-subscription-order')).toBeNull()
     expect(screen.queryByTestId('circle-subscription-order-id')).toBeNull()
-    expect(screen.queryByTestId('circle-subscription-circle-name')).toBeNull()
     expect(screen.getByTestId('circle-subscription-period-value').textContent).toContain('年度订阅')
   })
 
@@ -767,7 +774,9 @@ describe('cross-circle isolation: switching circles drops state and invalidates 
     })
     expect(screen.queryByTestId('circle-subscription-order')).toBeNull()
     expect(screen.queryByTestId('circle-subscription-order-id')).toBeNull()
-    expect(screen.queryByTestId('circle-subscription-circle-name')).toBeNull()
+    // POO-453 复审：B 圈正向判别——stale 回执被丢的同时，B 自己的预览事实
+    // （年度订阅周期）确实渲染在分区下，不是只剩一片空白。
+    expect(screen.getByTestId('circle-subscription-period-value').textContent).toContain('年度订阅')
   })
 
   it('a late openUrl rejection resolved AFTER the switch never renders a dead banner (in-flight guard)', async () => {
@@ -800,7 +809,8 @@ describe('cross-circle isolation: switching circles drops state and invalidates 
     // B's own renewal CTA is live, not stuck in the previous opening state.
     const renewB = screen.getByTestId('circle-subscription-renew')
     expect((renewB as HTMLButtonElement).disabled).toBe(false)
-    expect(screen.queryByTestId('circle-subscription-circle-name')).toBeNull()
+    // POO-453 复审：B 圈正向判别——B 自己的预览事实（年度订阅周期）已渲染。
+    expect(screen.getByTestId('circle-subscription-period-value').textContent).toContain('年度订阅')
   })
 })
 
@@ -833,8 +843,11 @@ describe('R4FIX current entitlement in subscription status', () => {
       }) })
       const status = screen.getByTestId('circle-subscription-panel')
       if (effectivePaymentStatus === 'refunded' || effectivePaymentStatus === 'disputed') {
-        expect(status.getAttribute('data-status')).not.toBe('active')
-        expect(status.className).not.toContain('bg-success')
+        // POO-453 复审：原「分区根 className 不含 bg-success」在 DEV-26 摘除
+        // 状态 pill 后成了空断言（面板内该类 0 处）——改为有效判别：修正态
+        // （accessState 判 restore）在分区根落在 expired 恢复脸，与 else 分支
+        // 的 active 形成真实的两侧区分。
+        expect(status.getAttribute('data-status')).toBe('expired')
       } else expect(status.getAttribute('data-status')).toBe('active')
     })
   }

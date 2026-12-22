@@ -99,7 +99,10 @@ describe('TopBar logout confirmation (UX danger guard)', () => {
     const dialog = await screen.findByTestId('topbar-logout-confirm')
     expect(screen.getByText('Log out Alice?')).toBeTruthy()
     expect(dialog.textContent).toContain('stops any running executions')
-    expect(dialog.textContent).toContain("cloud data won't be affected")
+    // POO-453 复审随修：U7(930da9d9c) 改了登出确认文案（won't be affected →
+    // is unaffected）但漏同步本断言——非本审查清单项，同类数据/断言失配的
+    // 批内欠账补齐。
+    expect(dialog.textContent).toContain('cloud data is unaffected')
     expect(adminLogoutMock).not.toHaveBeenCalled()
   })
 

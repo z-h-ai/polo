@@ -27,7 +27,9 @@
  *
  * 行内豁免标记（B3 D1 唯一圆角豁免：应用图标 tile 42px 方 + 13px 角，Q14-A，
  * 角是图标形状的组成部分）：类名同行带 `uio3-exempt: <原因>` 注释即放行，
- * 仅同行生效；原因是文字引用的注释不算标记。
+ * 仅同行生效；原因是文字引用的注释不算标记。POO-453 复审收紧：标记只在
+ * 真实注释区间内识别——字符串字面量 / JSX 属性值 / JSX 文本里的标记字样
+ * 不放行（探针入库为自测）。
  *
  * 豁免表随单元收缩（B3 D7）：U0 落地时列全量待改文件（U1–U6 各组）；
  * 对应单元落地时删除对应行；U6 收口时表清空并恢复「表为空」断言。
@@ -94,15 +96,23 @@ function stripComments(source: string): string {
   let out = ''
   let cursor = 0
   let lastEnd = -1
-  for (const { pos, end } of cuts.sort((a, b) => a.pos - b.pos)) {
+  // 末尾补一个空哨兵切点：最后一条注释之后的代码段（以及无注释文件的全文）
+  // 也要走同一套剥标记逻辑。
+  const orderedCuts = [...cuts.sort((a, b) => a.pos - b.pos), { pos: text.length, end: text.length }]
+  for (const { pos, end } of orderedCuts) {
     if (pos < lastEnd) continue
     const segment = text.slice(pos, end)
     // B3：带行内豁免标记的注释保留原文（标记行放行靠它；其余 prose 照剥）。
-    out += text.slice(cursor, pos) + (segment.includes(EXEMPT_MARKER) ? ` ${segment} ` : ' ')
+    // POO-453 复审收紧：标记只在注释区间内识别——代码区（字符串字面量 /
+    // JSX 属性值 / JSX 文本）里的「uio3-exempt」字样剥除，不触发放行
+    // （语义：标记必须写成注释才生效）。被剥的注释按原行数补换行，
+    // 多行块注释不再让后续违规的 L 行号偏小。
+    out += text.slice(cursor, pos).split(EXEMPT_MARKER).join('')
+      + (segment.includes(EXEMPT_MARKER) ? ` ${segment} ` : '\n'.repeat((segment.match(/\n/g) ?? []).length))
     cursor = end
     lastEnd = end
   }
-  return out + text.slice(cursor)
+  return out
 }
 
 function invalidRoundedTokens(content: string): string[] {
@@ -326,5 +336,24 @@ describe('POO-452 B2 D7 复审加固 — stripComments 与刻度白名单自测�
     expect(
       arbitraryRoundedOffenders(`const a = 'rounded-[13px]' /* uio3-exempt: x */\nconst b = 'rounded-[9px]'`).length
     ).toBe(1)
+  })
+
+  it('行内豁免标记收紧（POO-453 复审）：标记必须写成注释——代码区字样不触发放行', () => {
+    // className 字符串里的标记字样不放行。
+    expect(arbitraryRoundedOffenders(`const a = 'rounded-[13px] uio3-exempt'`).length).toBe(1)
+    // data 属性值里的标记字样不放行。
+    expect(
+      arbitraryRoundedOffenders(`const el = <div data-x="uio3-exempt" className="rounded-[13px]" />`).length
+    ).toBe(1)
+    // JSX 文本（界面文案）里的标记字样不放行。
+    expect(
+      arbitraryRoundedOffenders(`const el = <div className="rounded-[13px]">uio3-exempt</div>`).length
+    ).toBe(1)
+    // 对照：同样的类名，标记写成同行注释即放行（收紧不误伤既有豁免）。
+    expect(arbitraryRoundedOffenders(`const el = <div data-x="uio3-exempt" className="rounded-[13px]" /> /* uio3-exempt: Q14-A */`)).toEqual([])
+    // 行号保真：多行块注释剥除后，后续违规的 L 行号不偏小。
+    expect(
+      arbitraryRoundedOffenders(`const a = 1\n/* 头两行\n   注释占两行 */\nconst b = 'rounded-[9px]'`)
+    ).toEqual(['L4: rounded-[9px]'])
   })
 })
