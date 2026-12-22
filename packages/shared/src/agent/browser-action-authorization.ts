@@ -7,6 +7,11 @@ import { fillInputValue, keyStroke, selectInputValue, typedInputText } from './b
 // POO-400: the agreement verdict is re-derived HERE (zero-dependency policy
 // module) — the act branch's 'auto' is only a request, never an authorization.
 import { agreementBlock } from './browser-agreement-policy.ts';
+// POO-477: the black-list decision model (POO-471). On an EXTERNAL page the
+// kindOf 'unknown' path — the one that previously ALWAYS showed a card — is
+// decided by the model instead: black-list first, remembered grant second,
+// mode third. Loopback pages never reach it (spec §7 keeps the local rules).
+import { decideBrowserAuthorization, type BrowserAuthSignal, type BrowserAuthVerb, type BrowserAuthzDecision } from './browser-authorization-model.ts';
 import type { PermissionMode } from './mode-types';
 import type { BrowserActionCard, BrowserActionMain } from '@polo-ai/core/types';
 export interface BrowserActionFacts {
@@ -33,8 +38,26 @@ export interface BrowserActionFacts {
      *  unverifiable submit button still asks). */
     inForm?: boolean;
     /** POO-378 rule 7/8: display-only probes (top-level page title, control
-     *  display label). Volatile page text — NEVER part of the action digest. */
-    display?: { pageTitle?: string; targetLabel?: string };
+     *  display label). Volatile page text — NEVER part of the action digest.
+     *  POO-477 adds the classification CLUE probes (spec §5): credential
+     *  markers, icon names, dialog/region container text, key-region text.
+     *  Clues feed the black-list model's classification only — they are never
+     *  shown on a card and never enter the digest (digestFacts strips the
+     *  whole `display` block, so existing confirmation cards stay valid). */
+    display?: {
+        pageTitle?: string;
+        targetLabel?: string;
+        /** POO-477 clue ①: password / OTP / bank-card-number field (spec §5 rule 1). */
+        isCredentialTarget?: boolean;
+        /** POO-477 clue ③: class names + icon attributes + svg-use hrefs (≤500 chars). */
+        iconClueText?: string;
+        /** POO-477 clue ④/⑤: confirm-type button's dialog text or an auto-submitting
+         *  input's container text (≤300 chars); '' outside those two cases. */
+        containerText?: string;
+        /** POO-477 clue ⑤ (key verb only): visible text around the focused editable
+         *  region (≤300 chars); '' for every other verb. */
+        regionText?: string;
+    };
 }
 export interface BrowserActionScope {
     accountId: string;
@@ -81,6 +104,16 @@ export interface BrowserActionAudit {
     confirmationRequestId?: string;
     result: string;
     reason?: string;
+    /** POO-477: the black-list model's audit keys. `reasonKey` mirrors the
+     *  model's AuthzReasonKey for the decision that produced this event
+     *  (card: the blacklist reason; execute: the model grant/browse reason
+     *  lands in `reason` via grantReason). `blacklistItem`/`matchedWord`/
+     *  `matchedList` name the hit word list entry when a blacklist item
+     *  decided the card — the 命中词 stays visible in the audit stream. */
+    reasonKey?: string;
+    blacklistItem?: string;
+    matchedWord?: string | null;
+    matchedList?: string | null;
 }
 export interface BrowserActionDispatchLease {
     id: string;
@@ -584,6 +617,14 @@ export class BrowserActionAuthorization {
         // POO-378 rule 10: session-scoped grants for loopback origins, hosted
         // by the caller so they survive per-turn authorization rebuilds.
         sessionGrant?: { has(origin: string): boolean; add(origin: string): void };
+        // POO-477: remembered-grant signals for the external-page model
+        // decision (spec §4 — the 账号+网站+类别 query). POO-472 wires the real
+        // remembered-grants store; while it is absent the default is SAFE both
+        // ways: grant stays {session:false, forever:false} (nothing rides a
+        // grant that does not exist) and deniedThisTurn falls back to THIS
+        // core's own turn-denial list (deniedCommands, keyed by the same
+        // verb+target+argument denial key the agreement uses).
+        authzSignalHints?: () => { grant: { session: boolean; forever: boolean }; deniedThisTurn: boolean };
         // Pacing for the bounded pre-dispatch re-authorization retries; tests inject an immediate no-op.
         retryDelay?: (ms: number) => void | Promise<void>;
     }) { }
@@ -672,6 +713,12 @@ export class BrowserActionAuthorization {
         // external frame keeps today's conservative refusal (rule 1 keeps it a
         // local page for every other rule).
         const external = loopbackPageOrigin(facts.url) === null;
+        // POO-378 rule 1: the session permission mode is read fresh on every
+        // perform() entry (moved above the POO-477 external wiring — still
+        // exactly one fresh read per perform()). A missing callback or an
+        // undefined mode never frees an action; for the external model below it
+        // maps to the conservative 'ask' semantics (认不出就问).
+        const mode = this.deps.permissionMode?.();
         const missingFacts = kind !== 'ordinary' && kind !== 'unknown' && kind !== 'local' && REQUIRED_FIELDS[kind].some(key => !facts.fields[key]);
         // Rule 2: the two hard refusals below (missing business facts, opaque
         // consequence) only remain for non-external pages. On an external page
@@ -686,11 +733,91 @@ export class BrowserActionAuthorization {
                 throw Error('Browser action consequence unclear: re-observe and replan; ask the user if still unclear. Nothing was executed.');
             }
         }
-        // POO-378 rule 1: the session permission mode is read fresh on every
-        // perform() entry. allow-all frees 'local' (loopback page) actions —
+        // POO-400 rules 3/4/6 re-derived views (hoisted above the POO-477 model
+        // wiring so the model signal and the agreement verdict share ONE set of
+        // parameter views — review P1-A): the same parsed values the dispatch
+        // handlers send. No behavior change for the agreement itself.
+        const verb = parts[0]?.toLowerCase() ?? '';
+        const pageLevelTarget = verb === 'evaluate' || facts.tag === 'body' || facts.tag === 'html';
+        const agreementTargetText = pageLevelTarget ? '' : facts.display?.targetLabel || facts.name;
+        const agreementArgumentText = verb === 'fill' ? fillInputValue(parts)
+            : verb === 'select' ? selectInputValue(parts)
+                : verb === 'key' ? keyStroke(parts).key
+                    : '';
+        const agreementVerdict = agreementBlock(verb, agreementTargetText, agreementArgumentText, policy.policy.dangerousWords);
+        // Review F3: the turn denial list is keyed by verb + target text +
+        // arguments — the SAME views as the agreement match. A re-render that
+        // moves the same button to a new @eN ref cannot ride the agreement
+        // again; page-level targets and argument-less verbs fall back to the
+        // raw command digest. One expression serves both the write (denial)
+        // and this read — and the POO-477 model's deniedThisTurn fallback.
+        const denialKey = agreementTargetText || agreementArgumentText
+            ? browserActionDigest({ verb, targetText: agreementTargetText, argumentText: agreementArgumentText })
+            : auditBase.commandDigest;
+        // ------------------------------------------------------------------
+        // POO-477: 判定核心接线（spec §1 判定顺序）。EXTERNAL 页面上原本必出卡的
+        // kindOf 'unknown' 路径改由黑名单判定模型（POO-471）裁决：
+        //   黑名单前六项先判（任何记住的授权、任何档位都盖不过）→ 查记住的授权 →
+        //   查档位 → 出卡。本机 loopback 页面不进模型（kindOf 先答 'local'，
+        //   spec §7 本机规则一行不改）；ordinary 直通、业务卡（pay/send/delete/
+        //   save 完整要素）、两模型协商通道全部保持不动——模型只在 unknown 路径
+        //   上接管。evaluate 的脚本正文由模型在动词层面强制排除。
+        // 档位映射（fail-safe）：undefined / 未知值 → 'ask'（现状 undefined 永不
+        // frees；ask 语义 = 认不出就问，保守出卡）。
+        // ------------------------------------------------------------------
+        // 凭证旁路封堵（spec §1：凭证是前六项，任何档位每次问、任何授权盖不过）：
+        // kindOf 对「干净输入」答 ordinary——它读不到凭证线索（isCredentialTarget 是
+        // 非 digest 的 display 线索，分类从不读 display）。若只在 unknown 路径问模型，
+        // 往密码框/验证码/银行卡号栏的干净 fill 会被 ordinary 直通放行，凭证黑名单
+        // 形同虚设。因此对 external 的输入类动词，凭证线索命中时同样问模型；模型对
+        // 凭证目标恒出卡（credential 属 ALWAYS_ASK，任何 grant 都盖不过）。
+        const externalCredentialOverride = external && kind === 'ordinary'
+            && ['fill', 'type', 'paste', 'select'].includes(verb)
+            && facts.display?.isCredentialTarget === true;
+        const externalModelDecision: BrowserAuthzDecision | null = external && (kind === 'unknown' || externalCredentialOverride)
+            ? (() => {
+                const authzHints = this.deps.authzSignalHints?.();
+                const signal: BrowserAuthSignal = {
+                    pageType: 'external',
+                    mode: mode === 'allow-all' ? 'allow-all' : mode === 'safe' ? 'safe' : 'ask',
+                    verb: verb as BrowserAuthVerb,
+                    // evaluate / body/html 页级目标不带元素文字（facts.name 是页面正文）。
+                    targetText: pageLevelTarget ? '' : facts.display?.targetLabel || facts.name,
+                    inputValue: verb === 'fill' ? fillInputValue(parts)
+                        : verb === 'type' || verb === 'paste' ? typedInputText(parts)
+                            : verb === 'select' ? selectInputValue(parts)
+                                : '',
+                    destinationText: verb === 'navigate' ? parts.slice(1).join(' ') : '',
+                    // 区域文字是主进程线索（POO-477 第 2 步探测，非 digest 块）；
+                    // 模型只对激活键（回车/空格）把它并入匹配文本。
+                    regionText: verb === 'key' ? facts.display?.regionText ?? '' : '',
+                    keyName: verb === 'key' ? parts[1] ?? '' : '',
+                    isCredentialTarget: facts.display?.isCredentialTarget ?? false,
+                    factsIncomplete: facts.incomplete === true,
+                    opsWords: policy.policy.dangerousWords,
+                    grant: authzHints?.grant ?? { session: false, forever: false },
+                    deniedThisTurn: authzHints ? authzHints.deniedThisTurn : this.deniedCommands.has(denialKey),
+                    tag: facts.tag,
+                    href: facts.href,
+                    hasInlineMutation: facts.hasInlineMutation,
+                    formText: facts.formText,
+                    iconClueText: facts.display?.iconClueText,
+                    containerText: facts.display?.containerText,
+                    role: facts.role,
+                };
+                return decideBrowserAuthorization(signal);
+            })()
+            : null;
+        const externalModelAuto = externalModelDecision?.kind === 'execute';
+        // 审计理由映射：模型放行的三个来源（浏览 / 完全访问非黑名单 / 记住的授权）
+        // 各占一个 grantReason 值，沿用 model 的 reasonKey 加 'model:' 前缀。
+        const externalModelGrantReason = externalModelAuto
+            ? ({ browse: 'model:browse', 'other:allow-all': 'model:allow-all-other', 'grant:session': 'model:grant:session', 'grant:forever': 'model:grant:forever' } as const)[externalModelDecision!.reasonKey as 'browse' | 'other:allow-all' | 'grant:session' | 'grant:forever']
+            : undefined;
+        // POO-378 rule 1: allow-all frees 'local' (loopback page) actions —
         // INCLUDING dangerous-word targets (rule 2, same trust level as the
-        // user's own shell). A missing callback or undefined mode never frees.
-        const mode = this.deps.permissionMode?.();
+        // user's own shell). It never frees an external action here: the
+        // external page follows the model above (spec §1 黑名单制).
         const modeFree = kind === 'local' && mode === 'allow-all';
         // 'local' dispatches without re-asking only while the grant was created
         // under the same scope and the same original user message (same turn).
@@ -718,30 +845,13 @@ export class BrowserActionAuthorization {
         // business kind never rides the agreement), the zero-dependency
         // verdict is clean (never-automatic verbs, navigation, dangerous words
         // from the default AND admin lists), and the user has not explicitly
-        // denied this command earlier in the turn.
-        const verb = parts[0]?.toLowerCase() ?? '';
-        const pageLevelTarget = verb === 'evaluate' || facts.tag === 'body' || facts.tag === 'html';
-        const agreementTargetText = pageLevelTarget ? '' : facts.display?.targetLabel || facts.name;
-        // Review P1-A parameter views: the same parsed values the dispatch
-        // handlers send (plan problem 5: fill value, select option, key name).
-        const agreementArgumentText = verb === 'fill' ? fillInputValue(parts)
-            : verb === 'select' ? selectInputValue(parts)
-                : verb === 'key' ? keyStroke(parts).key
-                    : '';
-        const agreementVerdict = agreementBlock(verb, agreementTargetText, agreementArgumentText, policy.policy.dangerousWords);
+        // denied this command earlier in the turn. The verb/target/argument
+        // views and the denial key are derived ONCE above the POO-477 model
+        // wiring and shared with it.
         // Review F1: an incomplete probe (an oversized field was truncated)
         // makes kindOf answer 'unknown' BEFORE any dangerous-word check — the
         // agreement must never fire on a half-read page; the forced card
         // decides instead (宁多弹卡).
-        // Review F3: the turn denial list is keyed by verb + target text +
-        // arguments — the SAME views as the agreement match. A re-render that
-        // moves the same button to a new @eN ref must not ride the agreement
-        // again; page-level targets and argument-less verbs fall back to the
-        // raw command digest. One expression serves both the write (denial)
-        // and this read.
-        const denialKey = agreementTargetText || agreementArgumentText
-            ? browserActionDigest({ verb, targetText: agreementTargetText, argumentText: agreementArgumentText })
-            : auditBase.commandDigest;
         // Review F5: for kind 'unknown' the classifier's OWN text view
         // (actionText — label + href + form text + arguments) must also be
         // checked against the admin word list, or a direct dispatch (card)
@@ -772,6 +882,9 @@ export class BrowserActionAuthorization {
             && (kind === 'ordinary' || (kind === 'unknown' && !hitsConfiguredDanger(actionText(parts, facts), policy)))
             && agreementVerdict === null
             && !isSubmitControl
+            // POO-477: a credential target always asks (spec §1 前六项凌驾一切——
+            // 两模型的 auto 一致也不是用户授权，不能盖过凭证黑名单)。
+            && !(externalCredentialOverride && externalModelDecision?.kind === 'card')
             && !this.deniedCommands.has(denialKey);
         // POO-400 rules 4/7: the FORCED card — act already decided 'confirm',
         // or it asked 'auto' but this second check refused (rule 5: no
@@ -787,8 +900,12 @@ export class BrowserActionAuthorization {
         // Rule 13: the audit records the authorization source. Precedence:
         // the most immediate source wins; a two-model agreement outranks the
         // passive grants; 'confirmed' means the user clicked a card for THIS
-        // action (requestId exists).
-        const grantReason: 'permission_mode' | 'session_grant' | 'turn_grant' | 'two_model_agreement' | undefined = agreementAuto ? 'two_model_agreement' : modeFree ? 'permission_mode' : sessionGranted ? 'session_grant' : turnGrant ? 'turn_grant' : undefined;
+        // action (requestId exists). POO-477 adds the model's execute reasons
+        // (model:browse / model:allow-all-other / model:grant:session /
+        // model:grant:forever) at the tail — the model only rules on external
+        // 'unknown' kinds, which none of the earlier sources can cover (they
+        // all require kind 'local').
+        const grantReason: 'permission_mode' | 'session_grant' | 'turn_grant' | 'two_model_agreement' | 'model:browse' | 'model:allow-all-other' | 'model:grant:session' | 'model:grant:forever' | undefined = agreementAuto ? 'two_model_agreement' : modeFree ? 'permission_mode' : sessionGranted ? 'session_grant' : turnGrant ? 'turn_grant' : externalModelGrantReason;
         const digest = browserActionDigest({ scope, parts, facts: digestFacts(facts), userSource, policyVersion: policy.configVersion, policyDigest: policy.policyDigest });
         // Business identity survives redirects; an uncertain dispatch cannot be retried as a new click.
         // A dangerous 'local' action never dedupes across occurrences — each click
@@ -809,12 +926,30 @@ export class BrowserActionAuthorization {
         if (this.operations.size >= 256)
             throw Error('Browser action history capacity reached; start a new turn');
         let requestId: string | undefined;
-        const audit = (result: string, reason?: string) => this.deps.audit?.({ ...auditBase, kind, policyVersion: policy.configVersion, actionDigest: digest, confirmationRequestId: requestId, result, reason });
+        // POO-477: when the black-list model decided this external action, its
+        // verdict travels on EVERY audit event of the action — the reasonKey
+        // and, for a card, the blacklist item with the matched word and its
+        // list (审计记录判定理由：黑名单命中项可见).
+        const modelAudit = externalModelDecision === null ? {} : {
+            reasonKey: externalModelDecision.reasonKey,
+            ...(externalModelDecision.blacklistItem ? {
+                blacklistItem: externalModelDecision.blacklistItem.item,
+                matchedWord: externalModelDecision.blacklistItem.matchedWord,
+                matchedList: externalModelDecision.blacklistItem.matchedList,
+            } : {}),
+        };
+        const audit = (result: string, reason?: string) => this.deps.audit?.({ ...auditBase, kind, policyVersion: policy.configVersion, actionDigest: digest, confirmationRequestId: requestId, result, reason, ...modelAudit });
         const run = async () => {
             // POO-400: an agreement auto-execution skips the card entirely;
             // the forced card and every non-ordinary kind still ask. Local
             // grants/modes/freedoms behave exactly as before (rule 1).
-            if (!agreementAuto && (agreementForcedCard || kind !== 'ordinary') && !turnGrant && !modeFree && !sessionGranted && !originalAuthority(kind, facts, this.deps.userMessages())) {
+            // POO-477: an external 'unknown' action the MODEL executed (black
+            // -list clean, or a remembered grant / allow-all OTHER) skips the
+            // card too — an agreement-forced card still wins (act explicitly
+            // asked for the user; 协商通道照旧). The credential override is the
+            // one ordinary-path exception: the model's credential card shows
+            // even though kindOf said ordinary (spec §1 前六项每次问).
+            if (!agreementAuto && (agreementForcedCard || (kind !== 'ordinary' && !externalModelAuto) || (externalCredentialOverride && externalModelDecision?.kind === 'card')) && !turnGrant && !modeFree && !sessionGranted && !originalAuthority(kind, facts, this.deps.userMessages())) {
                 requestId = 'browser-action-' + randomUUID();
                 await audit('confirmation_requested');
                 assertNotCancelled();

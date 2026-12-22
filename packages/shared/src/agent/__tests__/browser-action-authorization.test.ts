@@ -407,7 +407,11 @@ describe('permission mode frees loopback actions only',()=>{
 		expect(req.browserAction.card?.scope).toBe('turnAndSession')
 		f.abort.abort();await expect(run).rejects.toThrow('cancelled')
 	})
-	test('external kinds behave identically under allow-all and safe (table over pay/send/delete/save/unknown/ordinary + incomplete/drag/upload/navigate)',async()=>{
+	test('external kinds under allow-all vs safe (POO-477): blacklist-mirrored cases stay identical, model-governed cases diverge',async()=>{
+		// POO-477 (spec §1/§2): 完全访问=黑名单制。业务卡（pay/send/delete/save 完整
+		// 要素）、黑名单项（upload/evaluate 无记住授权、页面读不全）、missing facts
+		// 依旧两种档位都出卡；「认不出」的路径改由判定模型裁决 —— allow-all 放行
+		// （OTHER），safe/ask 照旧出卡。本机页四条 P3-B 事实不变。
 		const cases:[
 			string,
 			(f:ReturnType<typeof fixture>)=>void,
@@ -418,7 +422,6 @@ describe('permission mode frees loopback actions only',()=>{
 			['send',f=>{f.facts.name='Send';f.facts.formText='Send';f.facts.fields={recipient:'Ann',content:'hello'}},{asksCard:true}],
 			['delete',f=>{f.facts.name='Delete';f.facts.formText='Delete item';f.facts.fields={objectId:'item-1'}},{asksCard:true}],
 			['save',f=>{f.facts.name='保存';f.facts.formText='Save draft';f.facts.fields={objectId:'draft-1'}},{asksCard:true}],
-			['unknown',f=>{f.facts.name='继续';f.facts.formText='';f.facts.fields={}},{asksCard:true}],
 			['ordinary',f=>{f.facts.name='打开项目详情';f.facts.formText='';f.facts.fields={}},{dispatches:true}],
 			// review P3-B: the four facts whose behavior the review pinned —
 			// identical under allow-all and safe. incomplete stays unknown even
@@ -427,11 +430,8 @@ describe('permission mode frees loopback actions only',()=>{
 			['drag',f=>{makeLocal(f)},{error:'consequence unclear'},['drag','@e1','@e2']],
 			['upload',f=>{makeLocal(f)},{error:'consequence unclear'},['upload','@e2','/tmp/owned']],
 			['navigate',f=>{makeLocal(f)},{dispatches:true},['navigate','https://example.test/app']],
-			// POO-400: the same blocked actions on an EXTERNAL page (the default
-			// fixture URL) present the confirmation card instead of erroring —
-			// identical under allow-all and safe (rule 8: external pages never
-			// follow the permission mode).
-			['external drag',f=>{},{asksCard:true},['drag','@e1','@e2']],
+			// POO-477: black-list items keep asking in BOTH modes when nothing is
+			// remembered (spec §1 前六项+后三项；本卡外网卡仍 once，POO-472 才写记住).
 			['external upload',f=>{},{asksCard:true},['upload','@e2','/tmp/owned']],
 			['external evaluate',f=>{},{asksCard:true},['evaluate','document.title']],
 			['external incomplete',f=>{f.facts.incomplete=true},{asksCard:true}],
@@ -455,26 +455,54 @@ describe('permission mode frees loopback actions only',()=>{
 			if(c[2].error){expect(underAllowAll.asked).toBe(false);expect(underAllowAll.error).toContain(c[2].error)}
 			if(c[2].dispatches){expect(underAllowAll.asked).toBe(false);expect(underAllowAll.effects).toBe(1);expect(underAllowAll.error).toBe('none')}
 		}
+		// POO-477 model-governed divergence: an unrecognizable external action
+		// is OTHER for the model — allow-all executes it cardless (audit
+		// model:allow-all-other), safe/ask keep the confirmation card.
+		const unrecognizable=(x:ReturnType<typeof fixture>)=>{x.facts.name='继续';x.facts.formText='';x.facts.fields={}}
+		for(const [label,parts] of [['external drag',['drag','@e1','@e2']] as const,['external unknown click',['click','@e1']] as const]){
+			const f=fixture();f.setMode('allow-all');unrecognizable(f)
+			expect(await f.auth.perform([...parts],f.dispatch)).toBe(1)
+			expect(f.request).toBeUndefined();expect(f.effects).toBe(1)
+			expect((f.audits.find(e=>(e as any).result==='dispatching') as any)?.reason).toBe('model:allow-all-other')
+			const g=fixture();g.setMode('safe');unrecognizable(g)
+			const run=g.auth.perform([...parts],g.dispatch)
+			const req=await pending(g);expect(g.effects).toBe(0)
+			expect(req.browserAction.card?.variant).toBe('external')
+			g.abort.abort();await expect(run).rejects.toThrow('denied or cancelled')
+		}
 	})
-	test('lookalike and mixed-frame pages are never freed by allow-all',async()=>{
-		// external top-level with a loopback frame claim (review P1-1): the
-		// EXTERNAL card asks instead (POO-400 rule 2); allow-all never frees an
-		// external action (rule 8).
+	test('lookalike and mixed-frame pages follow the external model under allow-all; the loopback refusal stays',async()=>{
+		// POO-477 (spec §1/§7): the trust anchor stays the TOP-LEVEL origin. An
+		// external top-level page (loopback frame claim OR lookalike host) is
+		// governed by the black-list model — an unrecognizable clean click is
+		// OTHER and allow-all executes it cardless; under safe it still asks.
+		// The loopback top-level with an external frame keeps its conservative
+		// refusal (rule 1, unchanged).
 		const f=fixture();f.setMode('allow-all');f.facts.frameUrl='http://localhost:5173/';f.facts.name='计算';f.facts.formText='';f.facts.fields={};f.facts.href=''
-		const runF=f.auth.perform(['click','@e1'],f.dispatch)
-		const reqF=await pending(f);expect(f.effects).toBe(0)
-		expect(reqF.browserAction.card?.variant).toBe('external')
-		f.abort.abort();await expect(runF).rejects.toThrow('denied or cancelled')
+		await f.auth.perform(['click','@e1'],f.dispatch)
+		expect(f.request).toBeUndefined();expect(f.effects).toBe(1)
+		expect((f.audits.find(e=>(e as any).result==='dispatching') as any)?.reason).toBe('model:allow-all-other')
+		// same page under safe asks through the external card
+		const f2=fixture();f2.setMode('safe');f2.facts.frameUrl='http://localhost:5173/';f2.facts.name='计算';f2.facts.formText='';f2.facts.fields={};f2.facts.href=''
+		const run2=f2.auth.perform(['click','@e1'],f2.dispatch)
+		const req2=await pending(f2);expect(f2.effects).toBe(0)
+		expect(req2.browserAction.card?.variant).toBe('external')
+		f2.abort.abort();await expect(run2).rejects.toThrow('denied or cancelled')
 		// loopback top-level with an external frame (conservative refusal, rule 1)
 		const g=fixture();g.setMode('allow-all');makeLocal(g);g.facts.frameUrl='https://evil.example/'
 		await expect(g.auth.perform(['click','@e1'],g.dispatch)).rejects.toThrow('consequence unclear')
-		// lookalike host: external card, never freed
+		// lookalike host: external top-level → model-governed; allow-all frees a
+		// clean unrecognizable click, safe still asks
 		const h=fixture();h.setMode('allow-all');h.facts.url='http://127.0.0.1.evil.com/';h.facts.frameUrl='http://127.0.0.1:5173/';h.facts.name='计算';h.facts.formText='';h.facts.fields={};h.facts.href=''
-		const runH=h.auth.perform(['click','@e1'],h.dispatch)
-		const reqH=await pending(h);expect(h.effects).toBe(0)
-		expect(reqH.browserAction.card?.variant).toBe('external')
-		h.abort.abort();await expect(runH).rejects.toThrow('denied or cancelled')
-		expect(f.effects+g.effects+h.effects).toBe(0)
+		await h.auth.perform(['click','@e1'],h.dispatch)
+		expect(h.request).toBeUndefined();expect(h.effects).toBe(1)
+		expect((h.audits.find(e=>(e as any).result==='dispatching') as any)?.reason).toBe('model:allow-all-other')
+		const h2=fixture();h2.setMode('safe');h2.facts.url='http://127.0.0.1.evil.com/';h2.facts.frameUrl='http://127.0.0.1:5173/';h2.facts.name='计算';h2.facts.formText='';h2.facts.fields={};h2.facts.href=''
+		const runH2=h2.auth.perform(['click','@e1'],h2.dispatch)
+		const reqH2=await pending(h2);expect(h2.effects).toBe(0)
+		expect(reqH2.browserAction.card?.variant).toBe('external')
+		h2.abort.abort();await expect(runH2).rejects.toThrow('denied or cancelled')
+		expect(f.effects+g.effects+h.effects).toBe(2)
 	})
 	test('a missing or unknown mode never frees an action',async()=>{
 		// installed callback returning undefined
