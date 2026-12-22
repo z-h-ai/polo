@@ -135,12 +135,21 @@ function handleNotificationClick(workspaceId: string, sessionId: string, message
   }
 
   // Find or create window for this workspace
-  let window = windowManager.getWindowByWorkspace(workspaceId)
+  const window = windowManager.getWindowByWorkspace(workspaceId)
 
   if (!window) {
-    // Create a new window for this workspace
-    windowManager.createWindow({ workspaceId })
-    window = windowManager.getWindowByWorkspace(workspaceId)
+    // Review m4 (POO-468): every Polo window is closed — the notification
+    // click creates the window. A fresh renderer has NO listeners yet, so the
+    // NAVIGATE push below would be silently lost (the click would focus but
+    // never navigate). Hand main the route as an initialDeepLink instead:
+    // the window manager completes it once the renderer is ready (the same
+    // ready-to-show pipeline an external deep link uses). Session-level
+    // focus only — the deep-link pipeline carries no focusMessage query.
+    windowManager.createWindow({
+      workspaceId,
+      initialDeepLink: `poloai://allSessions/session/${sessionId}`,
+    })
+    return
   }
 
   if (window && !window.isDestroyed() && !window.webContents.isDestroyed()) {

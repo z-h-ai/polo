@@ -973,15 +973,22 @@ export interface NotificationNudgePayload {
 /** POO-468: one registry row the renderer pushes on session-metadata changes:
  *  the display names the MAIN process needs to title reminders (Q9B: title =
  *  project name). In-memory on the main side; a session not present here
- *  falls back to its session name. */
+ *  falls back to its session name. Review m2: pushes MERGE — a row not
+ *  carried by a push is retained, so a row is only ever cleared explicitly. */
 export interface SessionDisplayName {
-  /** Owning project name; absent when the renderer cannot resolve one. */
+  /** Owning project name; absent when the renderer cannot resolve one (the
+   *  main side then retains the last-known value). */
   projectName?: string
   /** Session title at push time. */
   sessionName?: string
+  /** Tombstone (review m2): the session was deleted — the only removal path
+   *  for a registry row on the main side. */
+  deleted?: boolean
 }
 
-/** `sessions:registerDisplayNames` payload: the full registry snapshot. */
+/** `sessions:registerDisplayNames` payload: registry updates merge into the
+ *  main-side map (rows without a tombstone are never dropped for going
+ *  quiet). */
 export type SessionDisplayNameRegistry = Record<string, SessionDisplayName>
 
 export interface ShareResult {

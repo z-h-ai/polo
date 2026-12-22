@@ -15,6 +15,14 @@
  * the copy (Q9B: title = project name, body = what happened). The master
  * switch (设置「桌面通知」) gates BOTH channels (Q10A: no new toggles).
  *
+ * POO-468 review M1: this decision path covers LOCAL sessions. A remote
+ * workspace's (Connect remote) sessions run on the remote server, whose
+ * `onReminderEvent` hook is the default no-op — their reminders keep the
+ * pre-468 RENDERER path instead (useNotifications' fallback, armed only for
+ * remote workspaces). The two paths can never double-fire: a session is
+ * either local (this decider, renderer fallback disarmed) or remote (no
+ * hook fact at all, renderer fallback armed).
+ *
  * Project names do not exist in the main process — the renderer registers a
  * sessionId → {projectName, sessionName} map over
  * `sessions:registerDisplayNames` (in-memory; survives window close). A
@@ -39,16 +47,29 @@ let displayNames: SessionDisplayNameRegistry = {}
  *  (a registry entry is ~100 bytes; 5000 sessions is already absurd). */
 const DISPLAY_NAME_REGISTRY_CAP = 5000
 
-/** POO-468: renderer → main display-name registry (full snapshot replaces). */
+/** POO-468: renderer → main display-name registry. Review m2 — MERGE, not
+ *  replace: a push updates the entries it carries (retaining the last-known
+ *  projectName when the push cannot resolve one — the project tab just
+ *  closed and the title must not degrade to the conversation name), keeps
+ *  entries it does NOT carry (another window's sessions, transient states),
+ *  and drops a row only on an explicit tombstone (the session was deleted). */
 export function setSessionDisplayNames(registry: SessionDisplayNameRegistry): void {
   if (!registry || typeof registry !== 'object') return
   const entries = Object.entries(registry)
     .filter(([sessionId, value]) => typeof sessionId === 'string' && sessionId.length > 0 && !!value && typeof value === 'object')
     .slice(0, DISPLAY_NAME_REGISTRY_CAP)
-  const next: SessionDisplayNameRegistry = {}
+  const next: SessionDisplayNameRegistry = { ...displayNames }
   for (const [sessionId, value] of entries) {
+    if (value.deleted === true) {
+      delete next[sessionId]
+      continue
+    }
+    const previous = next[sessionId]
     next[sessionId] = {
-      projectName: typeof value.projectName === 'string' && value.projectName.length > 0 ? value.projectName : undefined,
+      projectName: typeof value.projectName === 'string' && value.projectName.length > 0
+        ? value.projectName
+        // Retain the last-known project name (review m2).
+        : previous?.projectName,
       sessionName: typeof value.sessionName === 'string' && value.sessionName.length > 0 ? value.sessionName : undefined,
     }
   }
@@ -99,11 +120,19 @@ function resolveBody(event: SessionReminderEvent): string {
 }
 
 /**
- * The decision (see the header comment). Synchronous, fire-and-forget — the
- * session layer's hook contract forbids reminders from breaking turn
- * settlement or card delivery.
+ * The decision (see the header comment). Review n3 — accuracy: this function
+ * itself runs synchronously, but the host reaches it through a dynamic
+ * import (index.ts), whose rejection is caught there; the session layer
+ * wraps the hook call in its own try/catch. So no path here can break turn
+ * settlement or card delivery — but the FIRST reminder after startup is
+ * dispatched asynchronously, and a throw inside this function surfaces as a
+ * rejected import promise, not a synchronous error.
  */
 export function decideReminder(event: SessionReminderEvent): void {
+  // Review m1: a headless runtime (POO_AI_HEADLESS) has no GUI — no system
+  // notifications and no nudge targets (same guard as
+  // recreateMainWindowFromSavedState in index.ts).
+  if (process.env.POLO_AI_HEADLESS) return
   // The master switch gates BOTH channels (questions.md assumption 5).
   if (!getNotificationsEnabled()) return
   // Q2C: watching that conversation → nothing at all. (补充二: once the user

@@ -37,6 +37,10 @@ export function useDisplayNamesRegistry(): void {
   )
 
   const lastPushedJson = useRef<string>('')
+  /** Review m2: ids THIS window pushed before — a session that left the
+   *  metadata map since the last push was DELETED, and its removal travels
+   *  as a tombstone row (the only way a main-side registry row is cleared). */
+  const lastPushedIds = useRef<Set<string>>(new Set())
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   useEffect(() => {
@@ -51,9 +55,18 @@ export function useDisplayNamesRegistry(): void {
           sessionName: getSessionTitle(meta),
         }
       }
+      // Review m2: tombstones for deleted sessions — rows this window pushed
+      // before that have no metadata row anymore. Once acked they are dropped
+      // from this set (the main side already cleared the row).
+      for (const id of lastPushedIds.current) {
+        if (!registry[id]) registry[id] = { deleted: true }
+      }
       const json = JSON.stringify(registry)
       if (json === lastPushedJson.current) return
       lastPushedJson.current = json
+      lastPushedIds.current = new Set(
+        Object.entries(registry).filter(([, row]) => row.deleted !== true).map(([id]) => id),
+      )
       void api.registerDisplayNames(registry).catch(() => {})
     }
 

@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'bun:test'
 import { RPC_CHANNELS, type BroadcastEventMap } from '../types'
+import { isLocalOnly } from '@polo-ai/shared/protocol'
 
 function flattenValues(obj: Record<string, unknown>): string[] {
   return Object.values(obj).flatMap(v =>
@@ -632,7 +633,6 @@ const EXPECTED_CHANNELS: string[] = [
   "workspaces:updateRemote"
 ]
 
-
 const EXPECTED_COUNT = EXPECTED_CHANNELS.length
 // End auto-generated
 
@@ -709,5 +709,20 @@ describe('BroadcastEventMap payload shapes', () => {
     type Data = Payload[0]
     const accent: Data extends { accent?: infer A } ? A : never = 'needs'
     expect(accent === 'needs' || accent === 'neutral').toBe(true)
+  })
+})
+
+// ── POO-468 review t4: the two new channels are LOCAL_ONLY ───────────────
+// Same assertion shape as the routed-client isLocalOnly consistency suite.
+// The in-app nudge push and the display-name registry are served by THIS
+// machine's main process — proxying either to a remote workspace server
+// would deliver nothing (the remote server has no decider and no registry).
+describe('POO-468 reminder channels routing (review t4)', () => {
+  it('notification:nudge is LOCAL_ONLY', () => {
+    expect(isLocalOnly(RPC_CHANNELS.notification.NUDGE)).toBe(true)
+  })
+
+  it('sessions:registerDisplayNames is LOCAL_ONLY', () => {
+    expect(isLocalOnly(RPC_CHANNELS.sessions.REGISTER_DISPLAY_NAMES)).toBe(true)
   })
 })
