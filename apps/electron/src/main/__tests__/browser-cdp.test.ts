@@ -713,6 +713,36 @@ describe('BrowserCDP', () => {
       const result = await cdp.readText()
       expect(result).toEqual({ text: '', truncated: false, totalLength: 0 })
     })
+
+    it('a document mid-navigation (body not yet parsed) returns the notReady shape instead of a plain empty read', async () => {
+      const expressions: string[] = []
+      const wc = snapshotWc({
+        evaluate: async params => {
+          expressions.push(String(params.expression))
+          if (String(params.expression).includes('document.body.innerText')) return { result: { value: '' } }
+          return { result: { value: true } } // the '!document.body' probe: body IS missing
+        },
+      })
+      const cdp = new BrowserCDP(wc as any)
+      const result = await cdp.readText()
+      expect(result).toEqual({ text: '', truncated: false, totalLength: 0, notReady: true })
+      // The body-presence probe ran only AFTER the empty read came back —
+      // non-empty reads never pay for it.
+      expect(expressions[0]).toContain('document.body.innerText')
+      expect(expressions[1]).toBe('!document.body')
+    })
+
+    it('a rendered page with a body but no visible text keeps the plain empty read (no notReady)', async () => {
+      const wc = snapshotWc({
+        evaluate: async params => {
+          if (String(params.expression).includes('document.body.innerText')) return { result: { value: '' } }
+          return { result: { value: false } } // the probe: body IS present
+        },
+      })
+      const cdp = new BrowserCDP(wc as any)
+      const result = await cdp.readText()
+      expect(result).toEqual({ text: '', truncated: false, totalLength: 0 })
+    })
   })
 
   describe('inspectAction display facts', () => {
@@ -1514,6 +1544,31 @@ describe('BrowserCDP', () => {
       if (win.document.activeElement === defaultMsg) {
         const keyed = probe.call(defaultMsg, 'key', '', false) as { regionText: string }
         expect(keyed.regionText).toContain('发送')
+      }
+    })
+
+    it('regionText fallback round also excludes an explicit <button type="reset" role="button"> (关卡前小修: same口径 as the explicit round)', async () => {
+      const { wc, clueDeclaration } = captureClueProbe()
+      const cdp = new BrowserCDP(wc as any)
+      await cdp.inspectAction(['key', 'Enter'])
+      const win = new Window()
+      win.document.body.innerHTML = [
+        // No explicit submit control → the role=button fallback runs (the
+        // reset button is a BUTTON but the explicit round already skips
+        // type=reset). Reset clears a form, it never submits — without the
+        // fallback-round skip its 清空 label dyed the key region and Enter
+        // asked a deletion card the explicit round would never have asked.
+        '<form id="reset-form"><textarea id="reset-msg" placeholder="输入消息"></textarea>'
+        + '<button id="reset-clear" type="reset" role="button">清空全部</button>'
+        + '<span id="reset-send" role="button">发送</span></form>',
+      ].join('')
+      const probe = evalClueProbe(clueDeclaration(), win)
+      const focused = win.document.querySelector('#reset-msg') as any
+      focused.focus()
+      if (win.document.activeElement === focused) {
+        const keyed = probe.call(focused, 'key', '', false) as { regionText: string }
+        expect(keyed.regionText).toContain('发送')
+        expect(keyed.regionText).not.toContain('清空全部')
       }
     })
 

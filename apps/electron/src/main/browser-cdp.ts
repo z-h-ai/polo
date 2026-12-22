@@ -907,6 +907,25 @@ export class BrowserCDP {
       text = result?.result?.value
     }
     const full = typeof text === 'string' ? text : ''
+    // POO-478 关卡前小修: a document mid-navigation has not parsed its <body>
+    // yet, so the whole-page read comes back EMPTY — indistinguishable from a
+    // rendered page that genuinely has no visible text, which made the runtime
+    // hint "canvas-based page" while the page was simply still loading. One
+    // extra evaluate, ONLY on the empty no-ref path, separates the two:
+    // body missing → `notReady` (runtime says "still loading, read again"),
+    // body present with no text → the plain empty read. Element reads are out
+    // of scope: a stale ref already fails loudly in the refMap lookup.
+    if (!ref && full === '') {
+      try {
+        const probe = await this.send('Runtime.evaluate', {
+          expression: '!document.body',
+          returnByValue: true,
+        })
+        if (!probe?.exceptionDetails && probe?.result?.value === true) {
+          return { text: '', truncated: false, totalLength: 0, notReady: true }
+        }
+      } catch { /* probe failure keeps the plain empty read */ }
+    }
     if (full.length > READ_TEXT_MAX) {
       return { text: full.slice(0, READ_TEXT_MAX), truncated: true, totalLength: full.length }
     }
@@ -1263,7 +1282,10 @@ export class BrowserCDP {
                       // role="button"> is NOT submit-class either — without this
                       // skip its label dyed the key region and Enter asked a
                       // card the explicit round would never have asked.
-                      if (controlTag === 'button' && trim(control.getAttribute('type')).toLowerCase() === 'button') continue;
+                      // 关卡前小修: type=reset joins the same skip so the
+                      // fallback round matches the explicit round's口径
+                      // (reset clears a form, it never submits).
+                      if (controlTag === 'button' && (trim(control.getAttribute('type')).toLowerCase() === 'button' || trim(control.getAttribute('type')).toLowerCase() === 'reset')) continue;
                       if (controlTag === 'input') {
                         if (trim(control.getAttribute('type')).toLowerCase() !== 'submit') continue;
                         const submitValue = trim(control.getAttribute('value'));

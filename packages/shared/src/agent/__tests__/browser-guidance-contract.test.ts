@@ -102,6 +102,7 @@ describe('POO-400 model guidance contract (five surfaces)', () => {
     expect(doc).toContain('never asks')
     expect(doc).toContain('prefer it over `evaluate`')
     expect(doc).not.toContain('forthcoming')
+    expect(doc).not.toContain('POO-')
     expect(sys).toContain('evaluate')
     expect(sys).toContain('browser_tool read [@eN]')
     expect(sys).toContain('Dragging is not on the blacklist')

@@ -1521,10 +1521,19 @@ async function executeSingleCommand(args: {
       ? `Read element ${ref} text (${result.totalLength} character${result.totalLength === 1 ? '' : 's'})`
       : `Read page text (${result.totalLength} character${result.totalLength === 1 ? '' : 's'})`;
     const lines = [header, result.text];
-    if (result.text.length === 0) {
+    if (result.notReady) {
+      // 关卡前小修: the whole-page read found NO document body — a navigation
+      // is still in flight, not a rendered empty page. The retry is what the
+      // model wants here; "no visible text" would push it toward canvas
+      // workarounds that answer nothing.
+      lines.push('The page is still loading — wait a moment and read again.');
+    } else if (result.text.length === 0) {
       lines.push('The page has no visible text. It may be empty or canvas-based — use "snapshot", "find" or a screenshot instead.');
     } else if (result.truncated) {
-      lines.push(`... (truncated at ${result.text.length} of ${result.totalLength} characters — read a smaller region with "read @eN" on a specific element, or scroll and read again)`);
+      // 关卡前小修: "scroll and read again" was misleading — the cap is on the
+      // WHOLE-page read and scrolling does not lift it. The two things that
+      // actually work are a smaller region or a script read.
+      lines.push(`... (truncated at ${result.text.length} of ${result.totalLength} characters — read a smaller region with "read @eN" on a specific element, or read the content with a script)`);
     }
     return { output: lines.join('\n'), appendReleaseHint: true };
   }

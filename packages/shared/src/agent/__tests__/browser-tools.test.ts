@@ -1196,8 +1196,14 @@ describe('createBrowserTools', () => {
       }) as never
     }
 
-    it('reads the whole page without a ref and never reaches authorization', async () => {
+    // 关卡前小修 (审查建议): pin EVERY read test, not just the two that used
+    // to call forbidAuthorization() by hand — the outer beforeEach rebuilds
+    // mockFns first, so this runs after it and covers all nine cases.
+    beforeEach(() => {
       forbidAuthorization()
+    })
+
+    it('reads the whole page without a ref and never reaches authorization', async () => {
       let calledRef: string | undefined = 'sentinel-not-called'
       mockFns.readText = async (ref?: string) => {
         calledRef = ref
@@ -1273,8 +1279,16 @@ describe('createBrowserTools', () => {
       expect(result.content[0].text).toContain('no visible text')
     })
 
+    it('hints at still-loading when the read reports notReady (body not parsed yet)', async () => {
+      mockFns.readText = async () => ({ text: '', truncated: false, totalLength: 0, notReady: true })
+      const result = await executeTool(tools, 'browser_tool', { command: 'read' })
+      expect(result.content[0].text).toContain('Read page text (0 characters)')
+      expect(result.content[0].text).toContain('The page is still loading')
+      // The loading state must NOT read as a rendered empty page.
+      expect(result.content[0].text).not.toContain('no visible text')
+    })
+
     it('reports a missing readText channel as an explicit error', async () => {
-      forbidAuthorization()
       const original = mockFns.readText
       delete (mockFns as Partial<BrowserPaneFns>).readText
       try {

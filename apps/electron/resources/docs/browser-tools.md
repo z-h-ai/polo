@@ -134,8 +134,8 @@ Performs keyword search over the snapshot accessibility nodes (`role`, `name`, `
 Read-only visible text. Without an argument it returns the whole page's visible text (`document.body.innerText`); with a ref from `snapshot` it returns that element's text (`read @e12`). Array mode synonyms: `["read"]` and `["read", "@e2"]`.
 
 - READ-ONLY by design: the read is an `innerText` getter — it never fires page logic, never mutates the page, and never pops a confirmation card in any permission mode (same tier as `snapshot`/`find`). This is the preferred way to read long content; only run `evaluate` when reading alone cannot get what you need.
-- The result is capped at the same limit as `evaluate` output (6000 characters). Longer reads truncate and append a `... (truncated ...)` note — read a smaller region with `read @eN`, or scroll and read again.
-- An empty result reports zero characters (empty body or canvas-based content) — fall back to `snapshot`/`find` or a screenshot.
+- The result is capped at the same limit as `evaluate` output (6000 characters). Longer reads truncate and append a `... (truncated ...)` note — read a smaller region with `read @eN`, or read the content with a script.
+- An empty result reports zero characters. When the page is still loading (no document body yet) the note says so — wait a moment and read again; a rendered page with no visible text (empty body or canvas-based content) points at `snapshot`/`find` or a screenshot instead.
 - A stale ref fails with `Browser target reference expired` — re-run `snapshot` and retry with a fresh ref.
 
 ### `act <sub-step>`

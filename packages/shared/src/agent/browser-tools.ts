@@ -126,11 +126,17 @@ export interface BrowserLifecycleActionResult {
  * text (whole page or one element); `truncated` marks a read past the cap
  * that mirrors the `evaluate` command's rendered-output cap; `totalLength`
  * is the PRE-truncation length so the model can gauge what was cut.
+ *
+ * `notReady` distinguishes the two empty whole-page reads: the document has
+ * not parsed its <body> yet (a navigation is in flight), versus a rendered
+ * page that truly has no visible text. The runtime turns the first into a
+ * "still loading, retry" hint instead of the misleading "no visible text".
  */
 export interface BrowserReadTextResult {
   text: string
   truncated: boolean
   totalLength: number
+  notReady?: boolean
 }
 
 // ============================================================================
