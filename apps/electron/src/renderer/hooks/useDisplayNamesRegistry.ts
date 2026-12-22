@@ -1,0 +1,69 @@
+/**
+ * POO-468 — the renderer's display-name registry push.
+ *
+ * The main process owns the reminder decision (system notifications still
+ * fire after every window is closed) but has NO project names: Q9B wants the
+ * notification titled with the project. So on every session-metadata change
+ * the renderer pushes the full `sessionId → {projectName, sessionName}`
+ * snapshot over `sessions:registerDisplayNames` — an in-memory map on the
+ * main side that deliberately survives window close.
+ *
+ * Project names resolve from the open project tabs (the same source the bell
+ * panel uses); a session whose project is not open (or has no project) falls
+ * back to its session name on the main side.
+ */
+import { useEffect, useMemo, useRef } from 'react'
+import { useAtomValue } from 'jotai'
+import { sessionMetaMapAtom } from '@/atoms/sessions'
+import { openTabsAtom } from '@/atoms/tab-browser'
+import { getSessionTitle } from '@/utils/session'
+import type { SessionDisplayNameRegistry } from '../../shared/types'
+
+/** Coalesce metadata bursts (a completing turn rewrites several fields). */
+const PUSH_DEBOUNCE_MS = 300
+
+export function useDisplayNamesRegistry(): void {
+  const sessionMetaMap = useAtomValue(sessionMetaMapAtom)
+  const openTabs = useAtomValue(openTabsAtom)
+
+  // Project-tab names, resolved per push (tabs open/close rarely).
+  const projectNameByProjectId = useMemo(
+    () => new Map(
+      openTabs
+        .filter((tab) => tab.type === 'project' && tab.project?.projectId && tab.project?.name)
+        .map((tab) => [tab.project!.projectId, tab.project!.name]),
+    ),
+    [openTabs],
+  )
+
+  const lastPushedJson = useRef<string>('')
+  const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  useEffect(() => {
+    const push = () => {
+      const api = window.electronAPI
+      if (typeof api?.registerDisplayNames !== 'function') return
+      const registry: SessionDisplayNameRegistry = {}
+      for (const meta of sessionMetaMap.values()) {
+        if (meta.hidden) continue
+        registry[meta.id] = {
+          projectName: meta.projectId ? projectNameByProjectId.get(meta.projectId) : undefined,
+          sessionName: getSessionTitle(meta),
+        }
+      }
+      const json = JSON.stringify(registry)
+      if (json === lastPushedJson.current) return
+      lastPushedJson.current = json
+      void api.registerDisplayNames(registry).catch(() => {})
+    }
+
+    if (debounceRef.current) clearTimeout(debounceRef.current)
+    debounceRef.current = setTimeout(push, PUSH_DEBOUNCE_MS)
+    return () => {
+      if (debounceRef.current) {
+        clearTimeout(debounceRef.current)
+        debounceRef.current = null
+      }
+    }
+  }, [sessionMetaMap, openTabs, projectNameByProjectId])
+}

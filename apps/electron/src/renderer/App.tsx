@@ -60,7 +60,9 @@ import { applyAttachmentStoreProgress, beginAttachmentStoreProgress, endAttachme
 import { applyChatTransferProgress, clearChatTransferProgress } from './atoms/chat-transfer-progress'
 import type { EditPopoverRestoreOutcome } from './components/ui/useEditPopoverSessionRestore'
 import { applySnapshotUnderGuard, clearPendingQuestionForDeletedSession, PendingQuestionTerminalGuard, questionResolutionRequestId, removePendingQuestionForSession, setPendingQuestionForSession, syncPendingQuestionFromSession } from './lib/pending-questions'
-import { stripMarkdown } from './utils/text'
+// POO-468: reminder consumers — in-app nudge toast + display-name registry.
+import { useNotificationNudge } from '@/components/app-shell/NotificationNudgeToast'
+import { useDisplayNamesRegistry } from '@/hooks/useDisplayNamesRegistry'
 import { coerceInputText } from './lib/input-text'
 import { createChatFileLinkOpener, createChatLinkOpener } from './lib/chat-link-routing'
 import { getSessionsToRefreshAfterStaleReconnect } from './lib/reconnect-recovery'
@@ -728,8 +730,9 @@ export default function App() {
   // Notifications enabled state (from app settings). POO-391 U2: mirrored in
   // the window-level atom so a settings-page change applies to the
   // notification path immediately — the value here is no longer a
-  // startup-time snapshot.
-  const notificationsEnabled = useAtomValue(notificationsEnabledAtom)
+  // startup-time snapshot. POO-468: the atom stays the settings mirror (the
+  // settings page writes it); the reminder gating itself moved to the main
+  // process, so App no longer reads the value.
   const setNotificationsEnabled = useSetAtom(notificationsEnabledAtom)
 
   // Sources and skills for badge extraction
@@ -2024,18 +2027,24 @@ export default function App() {
   }, [])
 
   // Notification system - shows native OS notifications and badge count
-  const handleNavigateToSession = useCallback((sessionId: string) => {
-    // Navigate to the session via central routing (uses allSessions filter)
-    navigate(routes.view.allSessions(sessionId))
+  // POO-468: notification click → session (+ the fresh event's message) —
+  // the focusMessage param rides the same deep link the bell row click uses;
+  // NavigationContext strips it into the focus atom and ChatDisplay scrolls
+  // to (and expands) that turn.
+  const handleNavigateToSession = useCallback((sessionId: string, messageId?: string) => {
+    navigate(routes.view.allSessions(sessionId, messageId ? { focusMessage: messageId } : undefined))
   }, [])
 
-  const { isWindowFocused, showSessionNotification } = useNotifications({
-    workspaceId: windowWorkspaceId,
-    // NOTE: sessions removed - hook now uses sessionMetaMapAtom internally
-    // to prevent closures from retaining full message arrays
+  // Notification system — POO-468: the renderer keeps only the badge drawing
+  // and the system-notification click routing; reminders (system notification
+  // + in-app nudge) are decided and sent by the main process.
+  useNotifications({
     onNavigateToSession: handleNavigateToSession,
-    enabled: notificationsEnabled,
   })
+  // The in-app 轻提示 (N6-A): 等你处理／没跑成 pushes from the main process.
+  useNotificationNudge(handleNavigateToSession)
+  // The main process's only project-name source (Q9B notification titles).
+  useDisplayNamesRegistry()
 
   // Load workspaces, sessions, model, notifications setting, and drafts when app is ready
   useEffect(() => {
@@ -2148,25 +2157,9 @@ export default function App() {
               return next
             })
 
-            // Native notification for approval-required pauses (same gating as completion notifications)
-            // POO-378: skipped for settled card-bearing browser requests too —
-            // they never enter the queue (same condition as upsertPendingPermission),
-            // so there is nothing awaiting the user's click.
-            const settledCardedBrowser = Boolean(
-              effect.request.browserAction?.card
-              && effect.request.browserAction.phase !== 'awaiting_authorization',
-            )
-            const notifySession = store.get(sessionAtomFamily(sessionId))
-            if (notifySession && !notifySession.hidden && !settledCardedBrowser) {
-              // POO-391 U2: copy is composed here in the UI language
-              // (i18n.t — same reason as the question notification below: this
-              // subscription outlives language switches).
-              const isAdminPrompt = effect.request.type === 'admin_approval'
-              const promptBody = isAdminPrompt
-                ? i18n.t('chat.adminApprovalRequiredNotification', { name: effect.request.appName || effect.request.toolName })
-                : i18n.t('chat.permissionRequiredNotification', { name: effect.request.toolName })
-              showSessionNotification(notifySession, promptBody)
-            }
+            // POO-468: no renderer-side system notification here anymore —
+            // the main process decides (viewing / focus) and sends the system
+            // notification or the in-app nudge off the SAME permission event.
             break
           }
           case 'permission_mode_changed': {
@@ -2207,11 +2200,8 @@ export default function App() {
             // A new requestId replaces any previous pending question —
             // the old card's local answers are dropped with it.
             applyPendingQuestions(prev => setPendingQuestionForSession(prev, sessionId, effect.request, pendingQuestionGuardRef.current))
-            // Native notification (same gating as permission notifications)
-            const notifySession = store.get(sessionAtomFamily(sessionId))
-            if (notifySession && !notifySession.hidden) {
-              showSessionNotification(notifySession, i18n.t('chat.questionNotification'))
-            }
+            // POO-468: the reminder (system notification / nudge) is decided
+            // in the main process — see notification-decider.ts.
             break
           }
           case 'question_resolved': {
@@ -2309,25 +2299,13 @@ export default function App() {
         // Handle background task events
         handleBackgroundTaskEvent(store, sessionId, agentEvent, agentEvent)
 
-        // For handoff events: notify on complete. (The metadata map needs no
-        // handoff-specific write: updateSessionDirect above commits metadata
-        // value-compared on EVERY event — POO-416 C1 — so the former
-        // handoff-only re-commit here was provably a no-op: same store, same
-        // updatedSession, deterministic extraction.)
-        if (isHandoff) {
-          // Show notification on complete (when window is not focused)
-          // Skip hidden sessions (mini-agent sessions) - they shouldn't trigger notifications
-          if (agentEvent.type === 'complete' && !updatedSession.hidden) {
-            // Get the last assistant/plan message as preview
-            const lastMessage = updatedSession.messages.findLast(
-              m => (m.role === 'assistant' || m.role === 'plan') && !m.isIntermediate
-            )
-            // Strip markdown so OS notifications display clean plain text
-            const rawPreview = lastMessage?.content?.substring(0, 200) || undefined
-            const preview = rawPreview ? stripMarkdown(rawPreview).substring(0, 100) || undefined : undefined
-            showSessionNotification(updatedSession, preview)
-          }
-        }
+        // For handoff events, no renderer-side notification anymore (the
+        // metadata map needs no handoff-specific write: updateSessionDirect
+        // above commits metadata value-compared on EVERY event — POO-416 C1).
+        // POO-468: completion reminders are decided in the MAIN process — a
+        // watched conversation stays silent, a focused Polo gets the badge
+        // only (N5-B: 做完了 never nudges), an unfocused one gets the system
+        // notification. See notification-decider.ts.
 
         return
       }
@@ -2521,7 +2499,6 @@ export default function App() {
     store,
     updateSessionDirect,
     replaceLoadedSession,
-    showSessionNotification,
     initializeSessions,
     addSession,
     removeSession,

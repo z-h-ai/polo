@@ -191,7 +191,11 @@ const electronApiExplicit: Record<string, unknown> = {
   // POO-467: the bell aggregate RPC + push — the TopBar bell consumes both on mount.
   getNotificationCenter: async () => ({ needs: [], fresh: [], seen: [], runningCount: 0 }),
   markNotificationsSeen: async () => ({ marked: [] }),
+  // POO-468: the display-name registry push (reminder titles).
+  registerDisplayNames: async () => {},
   onNotificationCenterChanged: (_cb: unknown) => () => {},
+  // POO-468: the in-app nudge push (main → renderer).
+  onNotificationNudge: (_cb: unknown) => () => {},
   // Theme
   getTheme: async () => 'light',
   // Workspaces
