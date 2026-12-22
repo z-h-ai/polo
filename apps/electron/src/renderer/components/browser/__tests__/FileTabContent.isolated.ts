@@ -53,6 +53,9 @@ mock.module('@/context/ThemeContext', () => ({
   useOptionalTheme: () => undefined,
   useTheme: () => { throw new Error('useTheme must be used within a ThemeProvider') },
 }))
+// Captures the props the pane passes to the paged PDF viewer across renders
+// (POO-449 flicker regression: loadPdfData identity must be stable).
+const pdfPaneProps: Array<Record<string, unknown>> = []
 mock.module('@polo-ai/ui', async () => {
   const passthrough = (tag: string) => ({ children }: any) => (createElement as any)(tag, null, children ?? null)
   // POO-368 rule 10: the project-file interception keys on the POO-304 type
@@ -68,7 +71,10 @@ mock.module('@polo-ai/ui', async () => {
     PDFPreviewOverlay: passthrough('div'),
     // POO-449 (U5): the real FilePreviewPane now imports the paged PDF
     // viewer and the viewer-state provider from '@polo-ai/ui'.
-    PdfPagedViewer: passthrough('div'),
+    PdfPagedViewer: (props: Record<string, unknown>) => {
+      if (props?.filePath) pdfPaneProps.push(props)
+      return (createElement as any)('div', null)
+    },
     ViewerStateKeyProvider: passthrough('div'),
     Markdown: passthrough('div'),
     // The .cmd case (rule 10) must reach the cannot-render branch — every
@@ -76,7 +82,9 @@ mock.module('@polo-ai/ui', async () => {
     // the component before this runs).
     classifyFile: (filePath: string) => (/\.cmd$/i.test(filePath)
       ? { type: null, canPreview: false }
-      : { canPreview: true, type: 'text' }),
+      : /\.pdf$/i.test(filePath)
+        ? { type: 'pdf' as const, canPreview: true }
+        : { canPreview: true, type: 'text' }),
     isPreviewableFileName: real.isPreviewableFileName,
     // POO-449 (U10): the legacy converter dispatch keys on the same real pure module.
     legacyOfficeKind: real.legacyOfficeKind,
@@ -301,6 +309,25 @@ describe('POO-368 rule 10: the unified cannot-preview faces', () => {
     // download exit does not exist here.
     expect(screen.getByTestId('browser-area-file-no-preview-reveal')).toBeTruthy()
     expect(screen.queryByTestId('browser-area-file-no-preview-download-local')).toBeNull()
+  })
+
+  it('POO-449 flicker regression: loadPdfData identity is STABLE across re-renders', async () => {
+    pdfPaneProps.length = 0
+    const tab = { id: 'tab-pdf-1', kind: 'file-html' as const, role: 'user' as const, title: '指南.pdf', url: '/tmp/ws/fixtures/指南.pdf' } as never
+    const view1 = render(createElement(FileTabContent, { tab, sessionId: 'sess-1' } as never))
+    await waitFor(() => expect(pdfPaneProps.length).toBeGreaterThan(0))
+    const first = pdfPaneProps[0]
+    expect(typeof first.loadPdfData).toBe('function')
+    // A parent re-render (any tab-strip / version-notice state change) must
+    // NOT hand the viewer a new loader identity — a new identity re-runs the
+    // load effect (bytes cleared → re-read) and the PDF visibly flashes.
+    view1.rerender(createElement(FileTabContent, { tab, sessionId: 'sess-1' } as never))
+    await waitFor(() => expect(pdfPaneProps.length).toBeGreaterThan(1))
+    // Compare against the LATEST push — the post-rerender render is the one
+    // that would carry a fresh inline-arrow identity (the regression).
+    expect(pdfPaneProps[pdfPaneProps.length - 1].loadPdfData).toBe(first.loadPdfData)
+    view1.unmount()
+    pdfPaneProps.length = 0
   })
 })
 

@@ -80,6 +80,17 @@ export interface FileTabContentProps {
   workspaceId?: string | null
 }
 
+/**
+ * POO-449 review (user-reported flicker): an INLINE loader arrow gives the
+ * viewer a NEW function identity on every parent render; the PDF viewer's
+ * load effect lists it as a dependency, so every re-render (version-notice
+ * state, tab-strip updates, typing in the tab header) cleared the bytes and
+ * re-read them — the PDF visibly flashed/reloaded. `window.electronAPI` is
+ * read at CALL time, so a module-level arrow is safe and its identity never
+ * changes.
+ */
+const loadPdfDataViaApi = (loadPath: string) => window.electronAPI.readFileBinary(loadPath)
+
 export function FileTabContent({
   tab,
   host = 'sidebar',
@@ -726,7 +737,7 @@ function FileViewerSlot({ tab, sessionId }: { tab: BrowserAreaTabInfo; sessionId
       onClose={closeTab}
       onRetry={() => setReloadToken((token) => token + 1)}
       loadDataUrl={guardedLoadDataUrl}
-      loadPdfData={(loadPath) => window.electronAPI.readFileBinary(loadPath)}
+      loadPdfData={loadPdfDataViaApi}
       isDark={isDark}
     />
   )
