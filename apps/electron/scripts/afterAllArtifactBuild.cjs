@@ -1,5 +1,6 @@
 const path = require('path');
 const { spawnSync } = require('child_process');
+const { writeDmgAutoInstallMarker } = require('./dmg-auto-install-marker.cjs');
 
 function requireMacNotaryCredentials(env) {
   const credentials = {
@@ -68,6 +69,19 @@ async function afterAllArtifactBuild(context) {
     throw new Error(
       'POO-14 full artifact validation requires POLO_AI_PREVIOUS_ARTIFACT',
     );
+  }
+
+  // POO-485 double-click auto-install: bake the marker into every darwin DMG
+  // BEFORE the outer notarization below — repacking rewrites the image and
+  // its file hash, which would invalidate an already stapled notary ticket
+  // (PKG-D05). Runs in every darwin mode including smoke: local E2E consumes
+  // smoke DMGs and needs the marker too. POO_DMG_AUTO_INSTALL=0 skips it
+  // (drag-to-install fallback build, PKG-D03).
+  if (process.platform === 'darwin') {
+    const dmgPaths = artifactPaths.filter((artifact) => path.extname(artifact).toLowerCase() === '.dmg');
+    for (const dmgPath of dmgPaths) {
+      writeDmgAutoInstallMarker(dmgPath);
+    }
   }
 
   // Development smoke builds deliberately disable notarization. Production
