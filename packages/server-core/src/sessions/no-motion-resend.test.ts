@@ -6,6 +6,9 @@ import { dirname, join } from 'path'
 const { SessionManager, createManagedSession } = await import('./SessionManager.ts')
 const { getSessionFilePath, writeSessionJsonl } = await import('@polo-ai/shared/sessions')
 type StoredSession = import('@polo-ai/shared/sessions').StoredSession
+type AgentEvent = import('@polo-ai/shared/agent').AgentEvent
+const { sessionPersistenceQueue } = await import('@polo-ai/shared/sessions/persistence-queue')
+const { AbortReason } = await import('@polo-ai/shared/agent')
 const { enableDiagLog, disableDiagLog } = await import('@polo-ai/shared/diagnostics')
 // The same module instance SessionManager reads — flipping `watchdogs` here
 // drives the real P1-2 gate (single definition, review P1-2).
@@ -132,7 +135,7 @@ describe('no-motion watchdog: silent replay once, then no_response (POO-479)', (
   function queueBehindRunningTurn(managed: Record<string, unknown>, messageId: string, content: string): void {
     const typed = managed as unknown as {
       messageQueue: Array<{ message: string; messageId?: string }>
-      messages: Array<{ id?: string; role?: string; content?: string; isQueued?: boolean }>
+      messages: Array<{ id?: string; role?: string; content?: string; isQueued?: boolean; timestamp?: number }>
     }
     typed.messageQueue.push({ message: content, messageId })
     typed.messages.push({ id: messageId, role: 'user', content, isQueued: true, timestamp: Date.now() })
@@ -230,8 +233,13 @@ describe('no-motion watchdog: silent replay once, then no_response (POO-479)', (
     const interrupted = events.find(event => event.type === 'interrupted') as { queuedMessages?: string[] } | undefined
     expect(interrupted).toBeDefined()
     expect(interrupted!.queuedMessages).toBeUndefined()
-    // No replay failure reached the renderer.
-    expect(events.some(event => (event as { code?: string }).code === 'queued_message_replay_failed')).toBe(false)
+    // The replay has NOT run on this path — the wedged turn's own exit owns
+    // it — so no queued entry was dequeued into a processing announce yet.
+    expect(events.some(event =>
+      event.type === 'user_message'
+      && (event as { status?: string }).status === 'processing'
+      && (event as { message?: { id?: string } }).message?.id === TEST_MESSAGE_ID,
+    )).toBe(false)
   })
 
   it('an already-idle session kicks the replay immediately: the same message id goes back out', async () => {
@@ -344,9 +352,9 @@ describe('no-motion watchdog: silent replay once, then no_response (POO-479)', (
       { type: 'usage_update', usage: { inputTokens: 1 } },
       { type: 'turn_outcome', outcome: 'completed', auto: {}, reasons: [] },
       { type: 'complete' },
-    ]) {
+    ] as Array<Pick<AgentEvent, 'type'>>) {
       sm['noteTurnEventForNoMotionWatch'](managed as never, event, loopContext())
-      sm['noteTurnEventForNoMotionWatch'](managed as never, { type: 'text_delta', text: 'x' }, loopContext())
+      sm['noteTurnEventForNoMotionWatch'](managed as never, { type: 'text_delta', text: 'x' } as AgentEvent, loopContext())
       expect(typedManaged.noMotionWatch).toBeUndefined()
     }
     sm['handleNoMotionTimeout']('sess-no-motion-motion')
@@ -509,5 +517,140 @@ describe('no-motion replay continues a goal-bound turn (P2-1)', () => {
     expect(typed._abortCalls).toHaveLength(1)
     // The stale marker is consumed.
     expect(typed.noMotionReplayForGoalTurn).toBeUndefined()
+  })
+
+  it('the skip is one-shot: a SECOND abnormal exit on the same (still unbound) binding fires the failure pause', async () => {
+    // P3: the replayed send can fail BEFORE binding its own goal turn (e.g.
+    // a pre-chat bootstrap failure) — the exit then carries the SAME stale
+    // binding, and the skip consumed above must not swallow its failure
+    // pause too (the goal may not keep running with nobody driving it).
+    const managed = seedStoppedTurn('sess-goal-replay-twice')
+    const typed = managed as unknown as { noMotionReplayForGoalTurn?: unknown; goalRuntime?: { turn?: unknown }; _abortCalls?: Array<unknown> }
+    typed.noMotionReplayForGoalTurn = typed.goalRuntime!.turn
+
+    // First exit: the flagged binding skips onTurnAborted…
+    await sm['onProcessingStopped']('sess-goal-replay-twice', 'interrupted')
+    await new Promise(r => setTimeout(r, 20))
+    expect(typed._abortCalls).toHaveLength(0)
+    // …and consumes the marker with the skip.
+    expect(typed.noMotionReplayForGoalTurn).toBeUndefined()
+
+    // Second exit (the replay failed before binding its own turn): the SAME
+    // binding now gets the failure pause.
+    await sm['onProcessingStopped']('sess-goal-replay-twice', 'error')
+    await new Promise(r => setTimeout(r, 20))
+    expect(typed._abortCalls).toHaveLength(1)
+  })
+})
+
+// POO-479 unit 4 review — the ruling-⑦ started latch must die with the turn
+// on EVERY exit, including the UI handoff exits. Plan submission / auth
+// request / structured question leave the chat loop through
+// interruptForHandoff + setProcessing(false) and NEVER reach
+// onProcessingStopped (the only place that cleared noMotionStartedSeen), so
+// the latch survived a handoff and the NEXT turn's prompt_dispatched refused
+// to arm the watchdog (the maybeArmNoMotionWatch gate) — a wedged next turn
+// would hang silently with no resend and no no_response. Driven through the
+// REAL send path with a fake agent (sendmessage-turn-timing harness shape);
+// the structured-question shape is the one this harness can drive end to
+// end — the generator first yields the real arming/latching events, then
+// emulates what the loop's question-handoff handler leaves behind
+// (isProcessing already false) before throwing the abort the handler's
+// interruptForHandoff produces.
+describe('no-motion started latch dies with the handoff exit (unit 4 review)', () => {
+  let tmpRoot: string
+  let sm: InstanceType<typeof import('./SessionManager').SessionManager>
+  let seen: Record<string, unknown>
+  const seededSessionIds = new Set<string>()
+
+  beforeEach(() => {
+    tmpRoot = mkdtempSync(join(tmpdir(), 'sm-no-motion-handoff-'))
+    sm = new SessionManager()
+    seen = {}
+    sm.setEventSink(((_channel: string, _target: unknown, _event: Record<string, unknown>) => { }) as never)
+    enableDiagLog({ filePath: join(tmpRoot, 'diag.log') })
+  })
+
+  afterEach(async () => {
+    disableDiagLog()
+    ;(sm as unknown as { sessions: Map<string, unknown> }).sessions.clear()
+    const queue = (sm as unknown as { sessionStorage: { persistenceQueue: { cancel: (id: string) => void } } }).sessionStorage.persistenceQueue
+    for (const id of seededSessionIds) {
+      try { queue.cancel(id) } catch { /* ignore */ }
+    }
+    seededSessionIds.clear()
+    // The send path has fire-and-forget lifecycle writes whose last hops can
+    // land after this test returned — flush while the directory still exists
+    // (same hygiene as sendmessage-turn-timing.test.ts).
+    await sessionPersistenceQueue.flushAll().catch(() => { })
+    rmSync(tmpRoot, { recursive: true, force: true })
+  })
+
+  it('a turn that signaled started and exits through a question handoff leaves NO latch: the next turn prompt_dispatched arms the watch', async () => {
+    const sessionId = 'sess-no-motion-handoff'
+    const managed = createManagedSession(
+      { id: sessionId, name: 'handoff latch test' },
+      { id: 'ws_no_motion_handoff', name: 'Handoff', rootPath: tmpRoot, createdAt: Date.now() } as never,
+      { messagesLoaded: true },
+    )
+    ;(sm as unknown as { sessions: Map<string, unknown> }).sessions.set(sessionId, managed)
+    seededSessionIds.add(sessionId)
+    const typedManaged = managed as unknown as {
+      noMotionWatch?: unknown
+      noMotionStartedSeen?: boolean
+    }
+    ;(sm as unknown as { getOrCreateAgent: (m: { agent?: unknown }) => Promise<unknown> }).getOrCreateAgent = async m => {
+      if (m.agent) return m.agent
+      const agent = {
+        allowRequestUserInput: false,
+        allowRenderUi: false,
+        allowGenerateApp: false,
+        allowGoalUpdate: false,
+        allowLocalFolderAsking: false,
+        allowProjectContext: false,
+        supportsBranching: true,
+        setCurrentTurnInvocationSource: () => { },
+        getModel: () => 'fake-model',
+        getSessionId: () => null,
+        isProcessing: () => false,
+        setAllSources: () => { },
+        setSourceServers: async () => { },
+        getSummarizeCallback: () => undefined,
+        setSessionTurnGeneration: () => { },
+        interruptForHandoff: () => { },
+        forceAbort: () => { },
+        chat: async function* () {
+          yield { type: 'prompt_dispatched' }
+          seen.armedAfterDispatch = typedManaged.noMotionWatch !== undefined
+          yield { type: 'turn_started' }
+          seen.latchedAfterStarted = typedManaged.noMotionStartedSeen === true
+          seen.disarmedAfterStarted = typedManaged.noMotionWatch === undefined
+          // The structured-question handoff: the loop's handler has already
+          // torn down processing (setProcessing(false)) and its
+          // interruptForHandoff aborts this generator — the exit that skips
+          // onProcessingStopped entirely.
+          ;(managed as unknown as { isProcessing: boolean }).isProcessing = false
+          const abort = new Error('Request was aborted.')
+          abort.name = 'AbortError'
+          ;(abort as unknown as { cause: unknown }).cause = AbortReason.QuestionRequested
+          throw abort
+        },
+      }
+      m.agent = agent
+      return agent
+    }
+
+    await sm.sendMessage(sessionId, 'first message', undefined, undefined, { invocationSource: 'desktop' })
+
+    // The turn armed from prompt_dispatched, then the worker's started signal
+    // latched and disarmed — exactly the state a handoff exit inherits.
+    expect(seen.armedAfterDispatch).toBe(true)
+    expect(seen.latchedAfterStarted).toBe(true)
+    expect(seen.disarmedAfterStarted).toBe(true)
+    // The fix: the latch died with the handoff exit in send's finally.
+    expect(typedManaged.noMotionStartedSeen).toBeUndefined()
+    // 交接后的下一回合：prompt_dispatched 会起表（不再被遗留的闩拦下）。
+    sm['noteTurnEventForNoMotionWatch'](managed as never, { type: 'prompt_dispatched' }, { turnMessageId: 'user-msg-2', message: 'next turn after the handoff' })
+    expect(typedManaged.noMotionWatch).toBeDefined()
   })
 })

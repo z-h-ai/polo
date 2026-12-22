@@ -29,6 +29,13 @@
  * request would carry the error message; plan §8 最易做错 #3) →
  * session.agent.continue().
  *
+ * POO-479 unit 4 review: an overflow-shaped error message_end is HELD from
+ * the main process until the recovery verdict is known — the SDK fires it
+ * before the loop can judge — and only a SUCCESSFUL recovery discards it
+ * (TC-BASE-03: the user never sees the red card for a recovered turn). Every
+ * other exit releases it verbatim BEFORE polo_turn_end so the baseline error
+ * presentation (and the error-path order) is unchanged.
+ *
  * Judgment baseline INVARIANT (POO-479 review B1): 判定集＝本回合 user 消息
  * 之后产生的 assistant，整理重建后重锚 — the verdict set is the assistant
  * messages produced AFTER this turn's user message, anchored by an index
@@ -57,6 +64,7 @@ import { CONTINUATION_LIMITS, resolveTurnRuntimeParams, type TurnRuntimeParams }
 import { RATE_LIMIT_ERROR_PATTERNS } from './output-limit.ts';
 import {
   createTurnWatchdogs,
+  isOverflowShaped,
   isTrueOverflow,
   judgeStep,
   outcomeFor,
@@ -103,7 +111,11 @@ export interface TurnRuntimeDeps {
 
 export interface TurnRuntime {
   readonly turnId: string;
-  /** Subscription gate: true = forward, false = hold (agent_end) / drop (post-terminal). */
+  /**
+   * Subscription gate: true = forward, false = hold (agent_end, and an
+   * overflow-shaped error message_end awaiting the recovery verdict) /
+   * drop (post-terminal).
+   */
   observe(event: AgentSessionEvent): boolean;
   /** Bridge surface for the output-limit streamFn hooks (watchdogs + counters). */
   onRequestIssued(): void;
@@ -141,6 +153,23 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
   let finalizedResolve: (() => void) | undefined;
   const finalizedPromise = new Promise<void>(resolve => { finalizedResolve = resolve; });
   let heldAgentEnd: AgentSessionEvent | null = null;
+  /**
+   * POO-479 unit 4 review: an overflow-SHAPED error message_end, held back
+   * from the main process until this turn's recovery verdict is known. The
+   * recovery (整理 → drop → continue) only runs AFTER the SDK fired this
+   * event, so forwarding it verbatim would draw the error red card for a turn
+   * the worker is about to recover silently — the baseline surfaced it first
+   * and hid nothing (TC-BASE-03: a successful recovery is invisible to the
+   * user). Hold gate = the overflow word list ONLY (the same list the state
+   * machine judges with, via isOverflowShaped); the finalized rule's window
+   * proximity half is decided in the loop. Released verbatim before the
+   * terminal on every non-success exit (recovery failed, abort, watchdog
+   * halt, no-recovery verdict — the red card then lands on the baseline error
+   * path); DISCARDED forever once the recovery resend is committed (an error
+   * the resent request itself produces repopulates the slot fresh and keeps
+   * its own red card).
+   */
+  let heldOverflowError: AgentSessionEvent | null = null;
   let abortRequested = false;
   let pendingFinalOutcome: TurnOutcome | null = null;
   let promptError: string | undefined;
@@ -231,6 +260,15 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
   /** The single exit: polo_turn_end FIRST, then the one final agent_end. */
   function finalize(outcome: TurnOutcome): void {
     if (finalized) return;
+    // A held overflow error message_end still here at finalize time means the
+    // recovery did NOT complete (compaction failed, continue failed, abort,
+    // watchdog halt, or the finalized rule said no recovery): release it
+    // BEFORE polo_turn_end so the main process's error presentation (red
+    // card) rides this turn's baseline error path, in the same event order
+    // the pre-holding worker produced. Only a SUCCESSFUL recovery discards it.
+    const heldError = heldOverflowError;
+    heldOverflowError = null;
+    if (heldError) deps.forwardEvent(heldError);
     finalized = true;
     if (haltBailHandle !== undefined) {
       clock.clearTimeout(haltBailHandle);
@@ -354,6 +392,20 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
         heldAgentEnd = event;
         return false;
       }
+      // POO-479 unit 4 review: hold an overflow-shaped ERROR message_end
+      // until the recovery verdict is known (see heldOverflowError). Held
+      // events produce no adapter output — in particular NO text_complete —
+      // and no pi_turn_anchor, matching the order contract. Released before
+      // the terminal unless the recovery succeeds (then never forwarded).
+      if (event.type === 'message_end') {
+        const msg = (event as { message?: { role?: string; stopReason?: string; errorMessage?: string } }).message;
+        if (msg?.role === 'assistant'
+          && msg.stopReason === 'error'
+          && isOverflowShaped(overflowPatterns, RATE_LIMIT_ERROR_PATTERNS, msg.errorMessage)) {
+          heldOverflowError = event;
+          return false;
+        }
+      }
       return true;
     },
 
@@ -454,10 +506,19 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
             // the resent reply must be scanned from HERE (the old anchor would
             // sit above it and the recovery's outcome would be misjudged).
             reanchorJudgmentBaseline();
+            // The recovery resend is COMMITTED: the ORIGINAL overflow error
+            // never surfaces now — a successful recovery is invisible to the
+            // user (TC-BASE-03). Discard it HERE (not after the await): an
+            // error the resent request itself produces fires DURING
+            // continue(), repopulates the hold slot fresh, and must survive
+            // to finalize for its own red card.
+            heldOverflowError = null;
             try {
               await deps.session.agent.continue();
             } catch (error) {
               debug(`recovery continue failed: ${error instanceof Error ? error.message : String(error)}`);
+              // finalize releases any still-held error before the terminal —
+              // the red card lands on the baseline error path.
               finalize('error');
               return;
             }

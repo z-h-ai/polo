@@ -289,9 +289,11 @@ export class PiEventAdapter extends BaseEventAdapter {
         // turn's FIRST producing event — text, thinking or tool-call args —
         // re-emits the `started` liveness signal even if the worker's own
         // hook-fired signal was lost or never sent (older worker). Idempotent:
-        // at most one `turn_started` per turn; covers the pure tool-call-args
-        // case where NO other adapted event would reach the SessionManager
-        // (a >30s parameter stream must not look like a dead turn).
+        // once per SDK turn (turn_end clears the flag); the main process
+        // keeps its own per-turn latch on top, so a redundant re-emission
+        // inside one turn is harmless. Covers the pure tool-call-args case
+        // where NO other adapted event would reach the SessionManager (a
+        // >30s parameter stream must not look like a dead turn).
         if (!this.turnStartedSignaled) {
           this.turnStartedSignaled = true;
           yield { type: 'turn_started' };

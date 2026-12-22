@@ -17,6 +17,11 @@
  *    (word list + proximity) recovers once (W9); word list without
  *    proximity → plain error, no compaction (W13); a fresh pre-send
  *    compaction makes the stale usage evidence ineligible (W2);
+ *  - the held overflow error message_end (unit 4 review, TC-BASE-03): a
+ *    recovery SUCCESS never forwards it — zero error red cards reach the
+ *    main process (W9); a recovery FAILURE releases it verbatim before
+ *    polo_turn_end so the baseline error presentation is unchanged (W3,
+ *    W13);
  *  - a failed RECOVERY compaction on a true overflow → `compaction_failed`
  *    with the trace on reasons (W3), a failed PRE-SEND compaction still
  *    sends with the trace on reasons (W14);
@@ -402,6 +407,13 @@ test('W3 (S5 shape) the RECOVERY compaction fails on a true overflow → compact
     const end = expectTurnContract(turn.turnId, turn.events, 'compaction_failed', { overflowResends: 1, compactions: 0 })
     expect(end.reasons).toContain('context_overflow')
     expect(end.reasons).toContain('compaction_failed_recovery') // review I4: the trace on reasons (N6 split)
+    // Unit 4 review: the held overflow error message_end is RELEASED when the
+    // recovery fails — the red card lands on the baseline error path, BEFORE
+    // the terminal (message_end(error) → polo_turn_end → agent_end).
+    const turnEvents = turn.events.filter(m => m.type === 'event' && m.canonicalTurnId === turn.turnId)
+    const errorEndIndex = turnEvents.findIndex(m => m.event?.type === 'message_end' && m.event.message?.stopReason === 'error')
+    expect(errorEndIndex).toBeGreaterThan(0)
+    expect(errorEndIndex).toBeLessThan(turnEvents.findIndex(m => m.event?.type === 'polo_turn_end'))
     // The follow-up turn still sees the overflow-shaped transcript (the
     // failed recovery left it in place), so ITS pre-send compaction fires and
     // fails too (send-anyway) — at least the recovery summary ran once.
@@ -582,10 +594,13 @@ test('W9 (B1) true overflow on a long session: recovery resend completes the tur
     expect(userMsgs.filter((m: any) => JSON.stringify(m.content).includes('OVERFLOW TURN')).length).toBe(
       resend.filter((m: any) => m.role === 'user' && JSON.stringify(m.content).includes('OVERFLOW TURN')).length,
     )
-    // The errored message_end is forwarded mid-turn; the FINAL assistant
-    // message_end carries the recovered reply.
+    // The held overflow error message_end is NEVER forwarded (unit 4 review):
+    // recovery success is invisible to the user — no error red card reaches
+    // the main process and the turn carries no error protocol message. The
+    // FINAL assistant message_end carries the recovered reply.
     const messageEnds = turn.events.filter(m => m.event?.type === 'message_end' && m.event.message?.role === 'assistant')
-    expect(messageEnds.some(m => m.event.message.stopReason === 'error')).toBe(true)
+    expect(messageEnds.some(m => m.event.message.stopReason === 'error')).toBe(false)
+    expect(io.outbound.filter(m => m.type === 'error' && m.canonicalTurnId === turn.turnId)).toHaveLength(0)
     expect(messageEnds.at(-1)!.event.message.stopReason).toBe('stop')
     expect(messageEnds.at(-1)!.event.message.content?.[0]?.text).toContain('reply')
   })
@@ -696,6 +711,12 @@ test('W13 (I4) overflow word-list hit WITHOUT window proximity → plain error, 
     const captured = io.captured().slice(before)
     expect(captured.filter(c => isCompactionRequest(c.body))).toHaveLength(0) // …but NOT compacted
     expect(captured.filter(c => isStreamingRequest(c.body) && !isCompactionRequest(c.body))).toHaveLength(1) // no resend
+    // Held then RELEASED (unit 4 review): the finalized rule said no recovery,
+    // so the original error surfaces verbatim before the terminal.
+    const turnEvents = turn.events.filter(m => m.type === 'event' && m.canonicalTurnId === turn.turnId)
+    const errorEndIndex = turnEvents.findIndex(m => m.event?.type === 'message_end' && m.event.message?.stopReason === 'error')
+    expect(errorEndIndex).toBeGreaterThan(0)
+    expect(errorEndIndex).toBeLessThan(turnEvents.findIndex(m => m.event?.type === 'polo_turn_end'))
   })
 }, 120_000)
 

@@ -13125,6 +13125,14 @@ export class SessionManager implements ISessionManager {
       // POO-479 unit 4: whatever exit the turn took, its no-motion watchdog
       // dies with it (a stale 30 s timer must never fire into the next turn).
       this.disarmNoMotionWatch(managed)
+      // POO-479 unit 4 review (ruling ⑦): the started latch dies with the
+      // turn too. The onProcessingStopped clearing covers the ordinary exits,
+      // but the UI handoff exits (plan submission / auth request / structured
+      // question) leave through interruptForHandoff + setProcessing(false)
+      // WITHOUT onProcessingStopped — without this line such a turn would
+      // stay latched as "started" forever and the NEXT turn's
+      // prompt_dispatched would refuse to arm the watchdog.
+      managed.noMotionStartedSeen = undefined
       // Backend completion, failure or UI handoff consumes this wake-up.
       // Bootstrap failures never reach this boundary and remain recoverable.
       if (taskWakeMessage && this.sessions.get(sessionId) === managed) {
@@ -13180,9 +13188,12 @@ export class SessionManager implements ISessionManager {
    * @param options - POO-479 unit 4 review: the no-motion watchdog's silent
    * cancel is NOT a user stop. `preserveQueuedMessages` keeps unrelated
    * queued messages queued (their bubbles stay persisted, nothing is
-   * restored to the input box); `restoreWasInterrupted` leaves the
-   *「previous response was cut short」context note untouched — a silent
-   * replay must not brand the turn as user-interrupted (review P3).
+   * restored to the input box); `restoreWasInterrupted` (naming is historical
+   * — it RESTORES nothing) means "do NOT set wasInterrupted": the flag keeps
+   * whatever value it already had. On the silent-replay path the turn was not
+   * really user-interrupted, so it must not be newly branded as such; if a
+   * queued scenario already had `wasInterrupted: true`, that stays true
+   * (kept, not recomputed) — review P3.
    */
   async cancelProcessing(
     sessionId: string,
@@ -13271,9 +13282,11 @@ export class SessionManager implements ISessionManager {
 
     // Track interruption so the next user message gets a context note
     // telling the LLM the previous response was cut short.
-    // POO-479 review (P3): the no-motion RESEND cancel restores the prior
-    // value — the turn was not really user-interrupted, it is being silently
-    // replayed.
+    // POO-479 review (P3): `restoreWasInterrupted` restores nothing — it
+    // means "leave wasInterrupted untouched". The no-motion RESEND cancel
+    // passes it because that turn was not really user-interrupted; when a
+    // queued scenario already had the flag true it stays true (kept as-is,
+    // not recomputed from this cancel).
     if (!options?.restoreWasInterrupted) {
       managed.wasInterrupted = true
     }
@@ -13834,6 +13847,11 @@ export class SessionManager implements ISessionManager {
     // binding so the cancelled turn's exit skips the goal's failure pause
     // (the replayed turn binds its own goalRuntime.turn; step 8 compares
     // identities, so the skip covers exactly this hand-off).
+    // Review P3: this enqueue racing the cancelled turn's own exit (which
+    // would replay the SAME entry at step 5) is deliberately left to
+    // microtask ordering — the exit resumes from the abort's generator pull,
+    // which always lands after this synchronous block. No explicit
+    // synchronization: reviewer-verified stable across 5 consecutive runs.
     const goalTurnBinding = managed.goalRuntime?.turn
     if (goalTurnBinding) managed.noMotionReplayForGoalTurn = goalTurnBinding
     managed.messageQueue.unshift({
@@ -14074,6 +14092,12 @@ export class SessionManager implements ISessionManager {
       const noMotionReplayContinues = !!managed.noMotionReplayForGoalTurn
         && managed.noMotionReplayForGoalTurn === goalBinding
       if (noMotionReplayContinues) {
+        // One-shot (review P3): the marker is consumed WITH the skip. If the
+        // replayed send fails before binding its own goal turn (pre-chat
+        // bootstrap failure), this same exit shape arrives a second time
+        // carrying the SAME stale binding — and then the failure pause must
+        // fire, not skip again.
+        managed.noMotionReplayForGoalTurn = undefined
         sessionLog.info(`Goal turn for session ${sessionId} continues through the no-motion silent replay — failure pause skipped`)
       } else if (managed.noMotionReplayForGoalTurn) {
         // Stale marker (the replay already bound its own turn): consume it.

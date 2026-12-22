@@ -115,4 +115,12 @@ export const OUTPUT_LIMITS = {
  *     gap is normally milliseconds; if a real environment (slow disk
  *     rebuilding agent state, big kept-recent sets) can exceed 10s, raise
  *     the constant HERE.
+ *  5. (POO-479 unit 4 review) The p95 of SESSION RESTORE (ensureSessionReady
+ *     / worker session rebuild) → request issued. The main process's 30s
+ *     「prompt written → request issued」watch spans the WHOLE gap INCLUDING
+ *     that restore (the worker emits `started` only once the request is
+ *     actually issued), so a slow rebuild (big session file, cold caches,
+ *     slow disk) eats into the same budget — measure it; if a healthy
+ *     restore can approach 30s, raise the main-process constant (or split
+ *     the phase) rather than letting restores kill turns.
  */
