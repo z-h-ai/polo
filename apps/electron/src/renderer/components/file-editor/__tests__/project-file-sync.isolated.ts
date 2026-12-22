@@ -63,9 +63,12 @@ import {
   openConflictDiff,
   keepBothVersions,
   getSnapshot,
+  hasUnpublishedLocalWrite,
+  noteAssistantEditApplied,
   setProjectFileSyncBridgeForTests,
   __resetProjectFileSyncForTests,
 } from '../useProjectFileSync'
+import { dispatchFileEditorSessionEvent } from '../session-events'
 import type { ProjectFileSyncBridge } from '../useProjectFileSync'
 import type { FileEditRequest, FileEditResponse, FileWriteTextResult, PcFetchProjectFileOutput } from '@polo-ai/shared/protocol'
 
@@ -691,5 +694,93 @@ describe('POO-450 U13: the tab recheck knowledge flows in', () => {
     // and the trusted side validates it against the server's current bytes.
     expect(calls.syncPending[0]?.expectedRevision).toBeUndefined()
     expect(calls.syncPending[0]?.baselineChecksumSha256).toBe(REV1)
+  })
+})
+
+describe('POO-450 D1 (staging): the assistant edit result advances publish knowledge', () => {
+  /** The staging repro: the tab bound v1 (the recheck knows the server
+   * checksum), then the assistant's edit_file_at wrote AND published v2 from
+   * the trusted side. The applied event carries the v2 rev. */
+  function applyAssistantEdit(rev: string, extra: Partial<Parameters<typeof dispatchFileEditorSessionEvent>[0]> = {}): void {
+    dispatchFileEditorSessionEvent({
+      type: 'file_edit_result',
+      sessionId: 's1',
+      toolUseId: 'tool-d1',
+      path: PATH,
+      status: 'applied',
+      rev,
+      changes: [],
+      ...extra,
+    })
+  }
+
+  it('a) after the applied event the recheck dirty guard is CLEAN (was: dirty forever → three-option)', () => {
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+    noteServerAsset(PATH, { revision: 40, version: 6, checksumSha256: REV1 })
+    applyAssistantEdit(REV2)
+
+    // The registry adopted the applied event's rev as the known baseline rev.
+    expect(registry.getSnapshot(PATH)?.lastWrittenRev).toBe(REV2)
+    // Pre-fix: lastWrittenRev (v2) never equalled the entry's publish
+    // knowledge — hasUnpublishedLocalWrite read TRUE forever and every 60s
+    // recheck quizzed the user about the assistant's OWN upload.
+    expect(hasUnpublishedLocalWrite(PATH)).toBe(false)
+  })
+
+  it('b) the recheck\'s composed dirty guard takes the auto-rebind branch (silent re-fetch + 「已更新」)', () => {
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+    noteServerAsset(PATH, { revision: 40, version: 6, checksumSha256: REV1 })
+    applyAssistantEdit(REV2)
+    // The recheck just learned the server now holds v2 (noteServerAsset) —
+    // exactly runRecheck's decision input:
+    noteServerAsset(PATH, { revision: 41, version: 7, checksumSha256: REV2 })
+
+    const dirty = registry.hasUnwrittenChanges(
+      registry.getWrittenBaseline(PATH)?.content ?? null,
+      registry.getPendingContent(PATH),
+    ) || hasUnpublishedLocalWrite(PATH)
+    expect(dirty).toBe(false)
+    // → runRecheck proceeds to the clean auto-rebind (UEE-18), never the
+    // 「文件有新版本」 three-option.
+  })
+
+  it('c) the ai-edit publish the event arms dedupes against the assistant\'s own upload', async () => {
+    const clock = new ManualClock()
+    setFileEditorClockForTests(clock)
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+    noteServerAsset(PATH, { revision: 40, version: 6, checksumSha256: REV1 })
+    applyAssistantEdit(REV2)
+    // The trusted-side write is on disk (v2 bytes) — describe answers it.
+    diskContent = 'v2\n'
+    diskRev = REV2
+
+    publishNow(PATH, 'ai-edit')
+    await settleMicrotasks()
+    // lastPublishedRev (the adopted event rev) === disk rev → clean, NO CAS
+    // round against the assistant's own bytes (a round that would land a
+    // spurious pc_revision_conflict three-option).
+    expect(calls.syncPending.length).toBe(0)
+    expect(getSnapshot(PATH)?.phase).toBe('idle')
+    expect(getSnapshot(PATH)?.conflict).toBeNull()
+  })
+
+  it('d) noteAssistantEditApplied ignores non-project paths and rev-less events', async () => {
+    const clock = new ManualClock()
+    setFileEditorClockForTests(clock)
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+    // A forked event is filtered in the dispatch; a rev-less event asserts
+    // nothing about the server bytes — neither may move the knowledge.
+    noteAssistantEditApplied(PATH, null)
+    noteAssistantEditApplied(PATH, undefined)
+    noteAssistantEditApplied('/tmp/other/never-attached.md', REV2)
+    diskContent = 'v1\n'
+    diskRev = REV1
+
+    publishNow(PATH, 'ai-edit')
+    await settleMicrotasks()
+    // No adoption happened → the publish attempt RUNS (the server dedupes it
+    // on identical bytes); had an empty rev been adopted as the disk rev the
+    // publish would have been skipped locally.
+    expect(calls.syncPending.length).toBe(1)
   })
 })

@@ -13,6 +13,7 @@
 
 import type { FileEditChangeRecord, FileEditNotDone } from '@polo-ai/shared/protocol'
 import * as fileEditorRegistry from './fileEditorRegistry'
+import { noteAssistantEditApplied } from './useProjectFileSync'
 
 /** Interface D: the assistant finished an `edit_file_at` turn on this file. */
 export interface FileEditResultEvent {
@@ -77,6 +78,15 @@ function openInSidebar(event: { sessionId?: string; path: string; title?: string
 export function dispatchFileEditorSessionEvent(event: FileEditorQueuedEvent): void {
   if (event.type === 'file_edit_result') {
     fileEditorRegistry.queueFileEditResult(event)
+    // D1 (staging acceptance): an applied/partial turn wrote AND published
+    // its bytes from the trusted side — the event's `rev` is what the server
+    // now holds. Adopt it as the sync entry's publish knowledge so the 60s
+    // recheck's dirty guard goes clean (auto-rebind + 「已更新」) instead of
+    // quizzing the user about the assistant's OWN upload. A forked write left
+    // the ORIGINAL untouched — its publish knowledge must not move.
+    if ((event.status === 'applied' || event.status === 'partial') && !event.forkedPath) {
+      noteAssistantEditApplied(event.path, event.rev)
+    }
     // U9 rule 3 (fork): the applied turn wrote a FORK — the original file the
     // user asked on must hear about it (its pending card closes and the
     // 「已另出一份新文件」 notice takes its place) and the fork opens as its

@@ -345,6 +345,30 @@ export function noteServerAsset(realPath: string, knowledge: ServerAssetKnowledg
   emit(realPath)
 }
 
+/**
+ * D1 (staging acceptance): the assistant's own `edit_file_at` turn WROTE AND
+ * PUBLISHED these bytes from the trusted side — the `file_edit_result`
+ * event's `rev` is the checksum of v(N+1), which the server now holds. The
+ * renderer must adopt it as PUBLISH knowledge: without it the entry's
+ * `lastPublishedRev` stays at the renderer's own last publish while the
+ * registry's `lastWrittenRev` moves to the new rev, so
+ * `hasUnpublishedLocalWrite` reads dirty forever and every 60s recheck
+ * raises the 「文件有新版本」 three-option against the assistant's OWN
+ * upload (应静默换新 + 「已更新」). It also dedupes the ai-edit publish the
+ * applied event arms (the publish finds lastPublishedRev == disk rev and
+ * returns clean — no spurious CAS round against our own bytes).
+ *
+ * Project-file entries only; session-events filters applied/partial and
+ * forked writes before calling. A missing/empty rev keeps the old knowledge
+ * (nothing can be asserted about the server bytes).
+ */
+export function noteAssistantEditApplied(realPath: string, rev: string | null | undefined): void {
+  const entry = entries.get(realPath)
+  if (!entry?.project) return
+  if (typeof rev !== 'string' || rev.length === 0) return
+  patchEntry(realPath, { lastPublishedRev: rev })
+}
+
 /** 「已更新」 badge — armed by the tab recheck's clean auto-rebind. */
 export function noteUpdatedFlash(realPath: string): void {
   const entry = ensureEntry(realPath)
