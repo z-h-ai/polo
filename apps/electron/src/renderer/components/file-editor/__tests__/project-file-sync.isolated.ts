@@ -671,6 +671,21 @@ describe('POO-450 U13: 退出冲洗 (pagehide flush)', () => {
     expect(calls.syncPending.length).toBe(1)
     expect(getSnapshot(PATH)?.phase).toBe('idle')
   })
+
+  it('R4 G5: the flush enqueues WITHOUT the admin probe — no network RPC may delay the journal enqueue', async () => {
+    const clock = new ManualClock()
+    setFileEditorClockForTests(clock)
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+    // Unpublished bytes on disk — the flush force-publishes them.
+    diskContent = 'v2\n'
+    diskRev = REV2
+    await flushAllProjectFileSyncs()
+    // The pcGetAsset admin round-trip (NETWORK) never fired: the journal
+    // enqueue (the local syncPending IPC) is the first thing that matters
+    // during pagehide — the before-quit drain has usually already run.
+    expect(calls.pcGetAsset).toBe(0)
+    expect(calls.syncPending.length).toBe(1)
+  })
 })
 
 describe('POO-450 U13: the tab recheck knowledge flows in', () => {
@@ -858,6 +873,48 @@ describe('POO-450 F-B: 发布知识以服务端确认为准（复核确认制，
     expect(getSnapshot(PATH)?.phase).toBe('idle')
     expect(getSnapshot(PATH)?.lastError).toBeNull()
     expect(hasUnpublishedLocalWrite(PATH)).toBe(false)
+  })
+
+  it('R4 G5: journal 补传最终落地后复核确认 → 陈旧 conflict 卡清掉（无未写改动），发布不再被挡', async () => {
+    const clock = new ManualClock()
+    setFileEditorClockForTests(clock)
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+    // The publish CAS-conflicted: the structured card owns the file…
+    syncPendingOutcome = 'conflict'
+    publishNow(PATH, 'self-save')
+    await settleMicrotasks()
+    expect(getSnapshot(PATH)?.conflict).not.toBeNull()
+    // …but the journal retry landed our bytes anyway; the next recheck's
+    // confirm reads the server holding exactly lastWrittenRev (REV1).
+    noteServerAsset(PATH, { revision: 41, version: 7, checksumSha256: REV1 })
+    confirmServerBytes(PATH, REV1)
+    // The card's premise is gone — it cleared with the confirmation.
+    expect(getSnapshot(PATH)?.conflict).toBeNull()
+    expect(getSnapshot(PATH)?.phase).toBe('idle')
+    expect(hasUnpublishedLocalWrite(PATH)).toBe(false)
+    // And publishing is unblocked again: new bytes on disk get a CAS round.
+    diskContent = 'v2\n'
+    diskRev = REV2
+    syncPendingOutcome = 'published'
+    publishNow(PATH, 'self-save')
+    await settleMicrotasks()
+    expect(calls.syncPending.length).toBe(2)
+  })
+
+  it('R4 G5: 有未写改动时确认不清 conflict 卡（用户仍持有决定权）', async () => {
+    const clock = new ManualClock()
+    setFileEditorClockForTests(clock)
+    attachProjectFileSync(PATH, { workspaceId: 'ws', productSpaceId: 'sp', projectId: 'pj', assetId: 'asset-1' })
+    syncPendingOutcome = 'conflict'
+    publishNow(PATH, 'self-save')
+    await settleMicrotasks()
+    expect(getSnapshot(PATH)?.conflict).not.toBeNull()
+    // The editor face holds unwritten content while the confirm lands.
+    registry.setPendingContent(PATH, 'my unsaved edit\n')
+    noteServerAsset(PATH, { revision: 41, version: 7, checksumSha256: REV1 })
+    confirmServerBytes(PATH, REV1)
+    // The decision stays up — the user owns the card over unwritten content.
+    expect(getSnapshot(PATH)?.conflict).not.toBeNull()
   })
 
   it('g) bind 落戳的观看副本遇新版本 → writtenRev == 落戳 → clean（主路径直接用例，P2-3）', () => {

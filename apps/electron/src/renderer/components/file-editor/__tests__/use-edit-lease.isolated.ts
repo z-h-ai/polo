@@ -28,7 +28,7 @@ import { createElement } from 'react'
 import { useEditLease, leaseInputFromPcEditLeaseResult, leaseInputFromAssetLease, EDIT_LEASE_RENEW_INTERVAL_MS, EDIT_LEASE_INTERACTION_WINDOW_MS } from '../useEditLease'
 import type { EditLeaseController, EditLeaseScope } from '../useEditLease'
 import { resolveFileEditorPolicy } from '../editability'
-import { __resetEditLeaseIdentityForTests } from '../editLeaseIdentity'
+import { __resetEditLeaseIdentityForTests, noteHeldLeaseIdentity, isOwnResidualLease } from '../editLeaseIdentity'
 import { ManualClock } from './manual-clock'
 import type { PcEditLeaseInput, PcEditLeaseResult } from '@polo-ai/shared/protocol'
 
@@ -762,5 +762,32 @@ describe('POO-450 review R4 G3: release 网络失败形态保留残留身份', (
     expect(captured?.state.phase).toBe('held-by-other')
     expect(captured?.state.holderName).toBe('阿珍')
     expect(captured?.leaseInput).toEqual({ availability: 'available', heldByOther: true })
+  })
+})
+
+/* ------------------------------------------------------------------ */
+/* POO-450 review R4 G5: 身份表 FIFO 封顶（对齐 LAST_RECHECK_ENTRIES_MAX） */
+/* ------------------------------------------------------------------ */
+
+describe('POO-450 review R4 G5: editLeaseIdentity 封顶 200', () => {
+  const key = (n: number) => `ws:sp:pj:asset-${n}`
+  const dto = (acquiredAt: string) => ({ holderUserId: 'u-me', acquiredAt })
+
+  it('第 201 条记录逐出最久未刷新的 scope；续期刷新位置后不被逐出', () => {
+    __resetEditLeaseIdentityForTests()
+    for (let i = 0; i < 200; i++) noteHeldLeaseIdentity(key(i), dto(`t${i}`))
+    // Full table: the oldest record still answers.
+    expect(isOwnResidualLease(key(0), dto('t0'))).toBe(true)
+    // The 201st record evicts asset-0 (longest idle).
+    noteHeldLeaseIdentity(key(201), dto('t201'))
+    expect(isOwnResidualLease(key(0), dto('t0'))).toBe(false)
+    expect(isOwnResidualLease(key(201), dto('t201'))).toBe(true)
+    // A renew REFRESHES the record's position (delete+set) — asset-1 survives.
+    noteHeldLeaseIdentity(key(1), dto('t1-renewed'))
+    noteHeldLeaseIdentity(key(202), dto('t202'))
+    expect(isOwnResidualLease(key(1), dto('t1-renewed'))).toBe(true)
+    // asset-2 is now the longest-idle and took the eviction instead.
+    expect(isOwnResidualLease(key(2), dto('t2'))).toBe(false)
+    expect(isOwnResidualLease(key(202), dto('t202'))).toBe(true)
   })
 })

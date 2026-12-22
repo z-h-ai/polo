@@ -341,8 +341,10 @@ web/pptx 分发）落地后，本 harness 只改 harness 侧（场景 + 装配 +
 
 复审指出 §9 的三连绿 build 均含 57d94dbe0（该提交在集成线已被 revert，
 33d7e5ced），UEV-11 的取证需在最终 HEAD 重采。POO-450 F-A/F-B 修复落地后
-（sourceRef=`2a9a1d3de`，与 `git rev-parse HEAD` 一致），产品通路未动（⌘F
-路由在 Main 侧 `attachHostShortcutListener`），UEV-11 与 REPRO 回归重跑：
+（sourceRef=`2a9a1d3de`；重采时 HEAD 为 `06f1c1a7b`，该提交仅增补本文档、
+不改产品代码，sourceRef 对应其 HEAD~1 `2a9a1d3de` 的产品代码），产品通路
+未动（⌘F 路由在 Main 侧 `attachHostShortcutListener`），UEV-11 与 REPRO
+回归重跑：
 
 | 场景 | 结果 | run id | 备注 |
 |---|---|---|---|

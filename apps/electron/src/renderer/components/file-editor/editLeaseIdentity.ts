@@ -15,7 +15,12 @@
  * Identity = holderUserId + acquiredAt. `expiresAt` is deliberately NOT
  * part of the equality: a renew whose ANSWER was lost (the server extended
  * the marker anyway) must still match, and a different instance of the same
- * account always carries a fresh acquiredAt (never misjudged as ours).
+ * account always carries a fresh acquiredAt (never misjudged as ours) —
+ * 后端假设: every acquire (and every re-acquire by another instance of the
+ * same account) is answered with a NEWLY GENERATED acquiredAt; the marker
+ * it minted keeps that acquiredAt across renews. If the backend ever
+ * started reusing acquiredAt values across acquires, this equality would
+ * misjudge another instance's lease as ours.
  *
  * Scope switches need no explicit invalidation — the map is keyed per
  * scope, so a controller never consults another scope's entry. Records
@@ -35,6 +40,14 @@ export interface EditLeaseIdentity {
   acquiredAt: string
 }
 
+/** R4 G5: capped like LAST_RECHECK_ENTRIES_MAX (use-project-file-source) —
+ * tab/asset ids never repeat within a session, so without the cap the map
+ * grew by one entry per visited asset for the whole session. FIFO, oldest
+ * evicted; a live lease's record is refreshed on every renew, so an evicted
+ * record implies a long-idle scope whose marker has almost certainly
+ * expired anyway. */
+const IDENTITIES_MAX = 200
+
 const identities = new Map<string, EditLeaseIdentity>()
 
 /** The stable scope identity string (object identity churns). */
@@ -49,7 +62,15 @@ export function scopeKeyOf(scope: {
 
 /** Record the identity of a lease WE hold (an acquire/renew answered held). */
 export function noteHeldLeaseIdentity(scopeKey: string, identity: EditLeaseIdentity): void {
+  // Re-insertion moves the key to the END of the insertion order, so the
+  // eviction below always drops the LONGEST-idle scope (the same discipline
+  // as the recheck-dedup map's cap).
+  identities.delete(scopeKey)
   identities.set(scopeKey, { holderUserId: identity.holderUserId, acquiredAt: identity.acquiredAt })
+  if (identities.size > IDENTITIES_MAX) {
+    const oldest = identities.keys().next().value
+    if (oldest !== undefined) identities.delete(oldest)
+  }
 }
 
 /** The lease is definitively gone (a held-by-other answer / a release). */

@@ -374,8 +374,10 @@ export function confirmedServerChecksumOf(realPath: string): string | null {
  * here (their outcomes otherwise never reach the renderer) — P1-2's 假三选一
  * closes because the confirmed equality clears the conservative dirty
  * verdict. A stale `failed` phase clears too: with the server confirmed to
- * hold our bytes, the 「未同步到项目」 chip would be a lie. An active
- * conflict decision is left alone (the user owns the card).
+ * hold our bytes, the 「未同步到项目」 chip would be a lie. A STALE conflict
+ * card clears too when the editor face carries nothing unwritten (R4 G5 —
+ * the journal retry landed our bytes, the card's premise is gone); a card
+ * over unwritten content stays (the user owns the decision).
  */
 export function confirmServerBytes(realPath: string, serverChecksum: string | null | undefined): void {
   const entry = entries.get(realPath)
@@ -384,9 +386,20 @@ export function confirmServerBytes(realPath: string, serverChecksum: string | nu
   const writtenRev = fileEditorRegistry.getSnapshot(realPath)?.lastWrittenRev ?? null
   if (writtenRev === null || writtenRev !== serverChecksum) return
   if (entry.lastPublishedRev === writtenRev && entry.phase !== 'failed') return
+  // R4 G5: a STALE conflict card outlives its premise when the journal retry
+  // eventually lands the bytes — the card blocks both further publishes
+  // (publishEntry's decision-owns-file guard) and the rebind dirty guard.
+  // With the server CONFIRMED to hold exactly our bytes and the editor face
+  // carrying nothing unwritten, clear it; with unwritten content the user's
+  // decision stays up.
+  const cleanFace = !fileEditorRegistry.hasUnwrittenChanges(
+    fileEditorRegistry.getWrittenBaseline(realPath)?.content ?? null,
+    fileEditorRegistry.getPendingContent(realPath),
+  )
   patchEntry(realPath, {
     lastPublishedRev: writtenRev,
     ...(entry.phase === 'failed' ? { phase: 'idle' as const, lastError: null } : {}),
+    ...(cleanFace && entry.conflict ? { conflict: null } : {}),
   })
 }
 
@@ -524,11 +537,15 @@ async function currentDiskRev(realPath: string): Promise<string | null> {
  * revision (never publishes blind); a `pc_revision_conflict` lands as the
  * structured conflict for the three-option card. `force` skips the
  * dirty-for-publish dedupe (the merge flow already swapped the bytes).
+ * `probe: false` (R4 G5) skips the pcGetAsset admin round-trip — the
+ * pagehide flush uses it so no NETWORK RPC can delay the journal enqueue
+ * (the before-quit drain runs before pagehide fires; a late-enqueued entry
+ * would sit until the next launch's 启动补传).
  */
 export async function publishEntry(
   realPath: string,
   reason: FileEditorUploadReason | 'self-save',
-  options: { force?: boolean } = {},
+  options: { force?: boolean; probe?: boolean } = {},
 ): Promise<'published' | 'conflict' | 'failed' | 'clean'> {
   const entry = entries.get(realPath)
   if (!entry?.project) return 'clean'
@@ -583,26 +600,28 @@ export async function publishEntry(
   // (it would launder a stale copy into a "current" verdict, R3 #2).
   let revision = entry.knownRevision
   let serverChecksum = entry.knownServerChecksum
-  try {
-    const detail = await syncBridge().pcGetAsset({ ...entry.project })
-    const version = detail?.asset?.current?.version ?? detail?.asset?.currentVersion
-    if (typeof version === 'number' && version >= 1) {
-      patchEntry(realPath, { knownVersion: version })
+  if (options.probe !== false) {
+    try {
+      const detail = await syncBridge().pcGetAsset({ ...entry.project })
+      const version = detail?.asset?.current?.version ?? detail?.asset?.currentVersion
+      if (typeof version === 'number' && version >= 1) {
+        patchEntry(realPath, { knownVersion: version })
+      }
+      const freshChecksum = detail?.asset?.current?.checksumSha256
+      if (typeof freshChecksum === 'string' && freshChecksum.length > 0) serverChecksum = freshChecksum
+    } catch (error) {
+      if (revision === null) {
+        // No revision knowledge either — the publish would be blind (the
+        // trusted side fails it closed anyway).
+        patchEntry(realPath, {
+          phase: 'failed',
+          lastError: error instanceof Error ? error.message : String(error),
+        })
+        return 'failed'
+      }
+      // With revision knowledge the attempt proceeds on the stale knowledge —
+      // an honest conflict beats skipping the publish.
     }
-    const freshChecksum = detail?.asset?.current?.checksumSha256
-    if (typeof freshChecksum === 'string' && freshChecksum.length > 0) serverChecksum = freshChecksum
-  } catch (error) {
-    if (revision === null) {
-      // No revision knowledge either — the publish would be blind (the
-      // trusted side fails it closed anyway).
-      patchEntry(realPath, {
-        phase: 'failed',
-        lastError: error instanceof Error ? error.message : String(error),
-      })
-      return 'failed'
-    }
-    // With revision knowledge the attempt proceeds on the stale knowledge —
-    // an honest conflict beats skipping the publish.
   }
 
   // Already published: the server copy's bytes ARE our bytes — no version.
@@ -730,6 +749,10 @@ export function syncStartupPending(): void {
  * pagehide / quit flush: publish every project file with unpublished
  * content. Each publish enqueues into the trusted journal BEFORE the upload,
  * so even a quit that cuts the upload short is retried by the next launch.
+ * R4 G5: the publish runs WITHOUT the pcGetAsset probe — the admin round-
+ * trip is a NETWORK RPC that must never delay the journal enqueue (the
+ * before-quit drain has usually already run by the time pagehide fires; an
+ * entry enqueued too late rides the next launch's 启动补传 instead).
  */
 export function flushAllProjectFileSyncs(): Promise<void> {
   const promises: Array<Promise<unknown>> = []
@@ -738,7 +761,7 @@ export function flushAllProjectFileSyncs(): Promise<void> {
     if (entry.conflict || entry.incoming) continue
     fileEditorRegistry.engineTimerClear(entry.timers.debounce)
     entry.timers.debounce = null
-    promises.push(publishEntry(realPath, 'self-save', { force: true }).catch(() => { /* the journal keeps it */ }))
+    promises.push(publishEntry(realPath, 'self-save', { force: true, probe: false }).catch(() => { /* the journal keeps it */ }))
   }
   return Promise.all(promises).then(() => undefined)
 }
