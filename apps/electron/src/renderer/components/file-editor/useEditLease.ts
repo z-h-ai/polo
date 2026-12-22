@@ -24,6 +24,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { PcEditLeaseDto, PcEditLeaseInput, PcEditLeaseResult } from '@polo-ai/shared/protocol'
 import type { FileEditorLeaseInput } from './editability'
+import * as leaseIdentity from './editLeaseIdentity'
 
 /** Renew cadence while we hold the lease (mechanism 6: 编辑中每 30 秒续期). */
 export const EDIT_LEASE_RENEW_INTERVAL_MS = 30_000
@@ -208,16 +209,14 @@ export function useEditLease(scope: EditLeaseScope | null, renewInputs?: Partial
   // The last OTHER-lease we saw (held-by-other): its expiry decides
   // 「已中断」 (past expiry + empty read) vs 「正常离开」 (empty read before).
   const lastSeenOtherRef = useRef<{ holderName: string | null; expiresAt: number } | null>(null)
-  // D6 review fix: the identity of the last lease WE held (the acquire/renew
-  // answer's dto). 停续 (renewing stops) does NOT release — the marker stays
-  // valid server-side for its TTL, so a recheck read (refresh /
-  // noteObservedLease) still returns OUR dto. Without this record the
-  // controller read its own residual marker as held-by-other → 「【自己】正在
-  // 编辑」 banner + direct edit locked for up to the TTL, and (phase no longer
-  // idle) noteInteraction could not re-acquire to self-heal. Identity compares
-  // the server-stable fields ONLY — holderDisplayName/holderDeviceName resolve
-  // at read time and must not participate.
-  const lastHeldIdentityRef = useRef<{ holderUserId: string; acquiredAt: string; expiresAt: string } | null>(null)
+  // R3 review fix (D6): the identity of the last lease WE held lives in the
+  // MODULE-level registry (editLeaseIdentity.ts), keyed by scopeKey. A
+  // per-instance ref died with the tab switch that unmounted the controller
+  // — the remounted controller then read its own residual marker (停续 left
+  // it valid server-side for the TTL) as held-by-other WITH OUR OWN NAME,
+  // and the read-only surface could not focus to re-acquire and self-heal.
+  // The module record survives every remount; holderDisplayName /
+  // holderDeviceName resolve at read time and never participate.
   const renewTimerRef = useRef<unknown>(null)
   const aliveRef = useRef(true)
   const inFlightOpRef = useRef(false)
@@ -238,13 +237,10 @@ export function useEditLease(scope: EditLeaseScope | null, renewInputs?: Partial
   /** D6 review fix: does this observed dto carry OUR OWN residual marker?
    * Matching reads are ignored — the surface stays idle, no banner, and
    * nothing lands in lastSeenOtherRef (a later self-acquire must not read as
-   * 「自己的编辑已中断」). */
+   * 「自己的编辑已中断」). The identity lives in the module-level registry
+   * (per scopeKey) so it survives the tab-switch remount. */
   const isOwnResidualLease = useCallback((dto: PcEditLeaseDto | null | undefined): boolean => {
-    const identity = lastHeldIdentityRef.current
-    if (!identity || !dto) return false
-    return dto.holderUserId === identity.holderUserId
-      && dto.acquiredAt === identity.acquiredAt
-      && dto.expiresAt === identity.expiresAt
+    return leaseIdentity.isOwnResidualLease(leaseIdentity.scopeKeyOf(scopeRef.current), dto)
   }, [])
 
   const scheduleRenew = useCallback(() => {
@@ -282,13 +278,14 @@ export function useEditLease(scope: EditLeaseScope | null, renewInputs?: Partial
       if (!('status' in result)) return
       switch (result.status) {
         case 'held': {
-          // Still ours — refresh the residual identity from the live answer.
-          if (result.lease) {
-            lastHeldIdentityRef.current = {
+          // Still ours — refresh the module-level residual identity from the
+          // live answer (any controller instance must recognize it later).
+          const scopeKey = leaseIdentity.scopeKeyOf(currentScope)
+          if (scopeKey && result.lease) {
+            leaseIdentity.noteHeldLeaseIdentity(scopeKey, {
               holderUserId: result.lease.holderUserId,
               acquiredAt: result.lease.acquiredAt,
-              expiresAt: result.lease.expiresAt,
-            }
+            })
           }
           setState((prev) => ({
             ...prev,
@@ -303,7 +300,10 @@ export function useEditLease(scope: EditLeaseScope | null, renewInputs?: Partial
         case 'held-by-other': {
           // We lost the lease mid-renew — someone else holds it now; our
           // residual identity is definitely gone.
-          lastHeldIdentityRef.current = null
+          {
+            const scopeKey = leaseIdentity.scopeKeyOf(currentScope)
+            if (scopeKey) leaseIdentity.clearHeldLeaseIdentity(scopeKey)
+          }
           lastSeenOtherRef.current = result.lease
             ? { holderName: holderNameOf(result.lease), expiresAt: Date.parse(result.lease.expiresAt) }
             : null
@@ -360,15 +360,16 @@ export function useEditLease(scope: EditLeaseScope | null, renewInputs?: Partial
           const seen = lastSeenOtherRef.current
           const interrupted = seen !== null && clock.now() > seen.expiresAt
           lastSeenOtherRef.current = null
-          // (Re)acquired — record the lease identity for the residual check
-          // (D6 review fix): while 停续 leaves our marker valid server-side,
-          // recheck reads of it must not read as 「他人正在编辑」.
-          if (result.lease) {
-            lastHeldIdentityRef.current = {
+          // (Re)acquired — record the lease identity in the module-level
+          // registry (D6 review fix): while 停续 leaves our marker valid
+          // server-side, ANY controller instance (including a remounted one)
+          // must recognize recheck reads of it as our own, not 「他人正在编辑」.
+          const scopeKey = leaseIdentity.scopeKeyOf(currentScope)
+          if (scopeKey && result.lease) {
+            leaseIdentity.noteHeldLeaseIdentity(scopeKey, {
               holderUserId: result.lease.holderUserId,
               acquiredAt: result.lease.acquiredAt,
-              expiresAt: result.lease.expiresAt,
-            }
+            })
           }
           setState({
             phase: 'held',
@@ -385,7 +386,10 @@ export function useEditLease(scope: EditLeaseScope | null, renewInputs?: Partial
         case 'held-by-other': {
           // The server affirms someone else holds it now — our residual
           // identity is gone.
-          lastHeldIdentityRef.current = null
+          {
+            const scopeKey = leaseIdentity.scopeKeyOf(currentScope)
+            if (scopeKey) leaseIdentity.clearHeldLeaseIdentity(scopeKey)
+          }
           lastSeenOtherRef.current = result.lease
             ? { holderName: holderNameOf(result.lease), expiresAt: Date.parse(result.lease.expiresAt) }
             : null
@@ -423,6 +427,12 @@ export function useEditLease(scope: EditLeaseScope | null, renewInputs?: Partial
     if (!currentScope || !api) return
     try {
       await api.pcEditLease({ ...currentScope, op: 'release' })
+      // Confirmed release: the marker is gone server-side — the residual
+      // identity must not outlive it. A LOST release (throw above) keeps the
+      // record: the marker may still be alive, and a remount must still
+      // recognize it (it expires on its own either way).
+      const scopeKey = leaseIdentity.scopeKeyOf(currentScope)
+      if (scopeKey) leaseIdentity.clearHeldLeaseIdentity(scopeKey)
     } catch {
       // Idempotent server-side; a lost release expires on its own.
     }
@@ -471,7 +481,10 @@ export function useEditLease(scope: EditLeaseScope | null, renewInputs?: Partial
       return
     }
     setState(IDLE_LEASE_STATE)
-    lastHeldIdentityRef.current = null
+    // R3 (D6): no per-instance identity reset here — the residual-identity
+    // registry is module-level and keyed by scopeKey, so a REMOUNT of the
+    // same scope must keep its record (that is the whole fix); another
+    // scope's record is never consulted.
     refresh()
     return () => {
       aliveRef.current = false

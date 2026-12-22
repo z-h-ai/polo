@@ -28,6 +28,7 @@ import { createElement } from 'react'
 import { useEditLease, leaseInputFromPcEditLeaseResult, leaseInputFromAssetLease, EDIT_LEASE_RENEW_INTERVAL_MS, EDIT_LEASE_INTERACTION_WINDOW_MS } from '../useEditLease'
 import type { EditLeaseController, EditLeaseScope } from '../useEditLease'
 import { resolveFileEditorPolicy } from '../editability'
+import { __resetEditLeaseIdentityForTests } from '../editLeaseIdentity'
 import { ManualClock } from './manual-clock'
 import type { PcEditLeaseInput, PcEditLeaseResult } from '@polo-ai/shared/protocol'
 
@@ -105,6 +106,10 @@ beforeEach(() => {
   clock = new ManualClock()
   const { setEditLeaseClockForTests } = require('../useEditLease') as typeof import('../useEditLease')
   setEditLeaseClockForTests(clock)
+  // The residual-identity registry is MODULE-level — it must not leak
+  // between tests (an earlier test's record would mask a later test's
+  // other-holder marker on the same fixture scope).
+  __resetEditLeaseIdentityForTests()
   calls = { ops: [], getAssetIncludeLease: 0, answers: [], failNext: false }
   captured = null
 })
@@ -113,6 +118,7 @@ afterEach(() => {
   cleanup()
   const { setEditLeaseClockForTests } = require('../useEditLease') as typeof import('../useEditLease')
   setEditLeaseClockForTests(null)
+  __resetEditLeaseIdentityForTests()
   captured = null
   return settle()
 })
@@ -551,5 +557,153 @@ describe('POO-450 review R2 (D6): 自己的残留租约不是「他人正在编�
     await renderLease()
     expect(captured?.state.phase).toBe('held-by-other')
     expect(captured?.state.holderName).toBe('小周')
+  })
+})
+
+describe('POO-450 review R3 (D6): 租约身份跨重挂载存活——切页签回来不误判自己', () => {
+  /** The dto the server answered OUR acquire/renew with — the marker that
+   * stays live server-side for the TTL after 停续 (the whole premise of the
+   * residual-lease window: no release op was ever sent). */
+  const OWN_ACQUIRED_AT = '2026-01-01T00:00:00Z'
+  const ownLease = (expiresAt: string, acquiredAt = OWN_ACQUIRED_AT, name = '我自己') => ({
+    holderUserId: 'u-other', // whatever the acquire answer said WE are
+    holderDisplayName: name,
+    holderDeviceName: '这台 Mac',
+    acquiredAt,
+    expiresAt,
+  })
+
+  /** acquire → first tick renews (the marker's expiresAt moves) → 停续
+   * (phase idle, renew loop stopped, NO release). */
+  async function driveToStalledIdle(dirty = false): Promise<void> {
+    calls.answers = [leaseFor(300_000), leaseFor(330_000)]
+    await renderLease(SCOPE, { dirty: () => dirty })
+    await act(async () => { captured?.requestForDirectEdit() })
+    await settle()
+    expect(captured?.state.phase).toBe('held')
+    await act(async () => {
+      clock.advance(EDIT_LEASE_RENEW_INTERVAL_MS)
+      await settle()
+    })
+    expect(calls.ops.map((o) => o.op)).toEqual(['acquire', 'renew'])
+    await act(async () => {
+      clock.advance(EDIT_LEASE_INTERACTION_WINDOW_MS + EDIT_LEASE_RENEW_INTERVAL_MS)
+      await settle()
+    })
+    expect(captured?.state.phase).toBe('idle')
+  }
+
+  it('a) 停续 → 切页签卸载（无 release）→ 重挂载读回自己的残留标记 → 保持 idle 不出横幅，交互自愈保留', async () => {
+    installElectronApi(calls, { assetEditLease: null })
+    await driveToStalledIdle()
+    // Tab switch: the editor host unmounts while idle → the cleanup does NOT
+    // release; the RENEWED marker stays valid server-side until t=330s.
+    await act(async () => { cleanup() })
+    await settle()
+    expect(calls.ops).not.toContain('release')
+
+    // Tab switch back: a NEW controller instance; the server answers OUR
+    // residual marker (the renewed expiresAt).
+    installElectronApi(calls, { assetEditLease: ownLease(new Date(330_000).toISOString()) })
+    await renderLease(SCOPE, { dirty: () => false })
+    expect(captured?.state.phase).toBe('idle')
+    expect(captured?.state.holderName).toBeNull()
+    expect(captured?.leaseInput).toEqual({ availability: 'available', heldByOther: false })
+    const policy = resolveFileEditorPolicy({ format: 'markdown', lease: captured?.leaseInput ?? null })
+    expect(policy.directEditMode).not.toBe('none')
+
+    // The recheck's observed read of the same marker is ignored too.
+    await act(async () => { captured?.noteObservedLease(ownLease(new Date(330_000).toISOString())) })
+    expect(captured?.state.phase).toBe('idle')
+
+    // Nothing landed in the interrupt machinery: resuming to type re-acquires
+    // cleanly with no 「【自己】的编辑已中断」.
+    calls.answers = [leaseFor(900_000)]
+    await act(async () => { captured?.noteInteraction() })
+    await settle()
+    expect(captured?.state.phase).toBe('held')
+    expect(captured?.state.interruptedHolderName).toBeNull()
+  })
+
+  it('b) 非干净卸载（held + dirty 离开，无 release）→ 重挂载读回自己的标记 → idle', async () => {
+    installElectronApi(calls, { assetEditLease: null })
+    calls.answers = [leaseFor(300_000)]
+    const view = await renderLease(SCOPE, { dirty: () => true })
+    await act(async () => { captured?.requestForDirectEdit() })
+    await settle()
+    expect(captured?.state.phase).toBe('held')
+    // A dirty departure keeps the marker (the write may still land) — no
+    // release op, phase held at unmount.
+    await act(async () => { view.cleanup() })
+    await settle()
+    expect(calls.ops.map((o) => o.op)).toEqual(['acquire'])
+
+    installElectronApi(calls, { assetEditLease: ownLease(new Date(300_000).toISOString()) })
+    await renderLease(SCOPE, { dirty: () => false })
+    expect(captured?.state.phase).toBe('idle')
+    expect(captured?.state.holderName).toBeNull()
+    expect(captured?.leaseInput).toEqual({ availability: 'available', heldByOther: false })
+  })
+
+  it('c) 续期应答丢失（服务端已续但应答在途丢失）→ 读回带 EXTENDED expiresAt 的标记 → 仍忽略', async () => {
+    installElectronApi(calls, { assetEditLease: null })
+    calls.answers = [leaseFor(300_000)]
+    await renderLease(SCOPE, { dirty: () => false })
+    await act(async () => { captured?.requestForDirectEdit() })
+    await settle()
+    expect(captured?.state.phase).toBe('held')
+    // The renew request REACHED the server (expiresAt extended server-side)
+    // but the ANSWER was lost — our record still carries the acquire's
+    // expiresAt. Identity must not compare expiresAt.
+    calls.failNext = true
+    await act(async () => {
+      clock.advance(EDIT_LEASE_RENEW_INTERVAL_MS)
+      await settle()
+    })
+    expect(calls.ops.map((o) => o.op)).toEqual(['acquire', 'renew'])
+    expect(captured?.state.phase).toBe('held') // network → keep the last state
+    calls.failNext = false
+    await act(async () => {
+      clock.advance(EDIT_LEASE_INTERACTION_WINDOW_MS + EDIT_LEASE_RENEW_INTERVAL_MS)
+      await settle()
+    })
+    expect(captured?.state.phase).toBe('idle')
+    // The read-back marker carries the EXTENDED expiry with the SAME
+    // holderUserId + acquiredAt — our own residual lease, not 「他人」.
+    await act(async () => { captured?.noteObservedLease(ownLease(new Date(360_000).toISOString())) })
+    expect(captured?.state.phase).toBe('idle')
+    expect(captured?.state.holderName).toBeNull()
+    expect(captured?.leaseInput).toEqual({ availability: 'available', heldByOther: false })
+  })
+
+  it('d) 同账号另一实例标记（holderUserId 相同、acquiredAt 不同）→ 正常横幅（身份放宽不得遮蔽真实他持）', async () => {
+    installElectronApi(calls, { assetEditLease: null })
+    await driveToStalledIdle()
+    // Another instance of the SAME account took the lease: a fresh acquire
+    // always carries a NEW acquiredAt — a genuine other-lease even though
+    // holderUserId matches ours.
+    await act(async () => {
+      captured?.noteObservedLease(ownLease(new Date(clock.now() + 300_000).toISOString(), '2026-02-02T00:00:00Z'))
+    })
+    expect(captured?.state.phase).toBe('held-by-other')
+    expect(captured?.state.holderName).toBe('我自己')
+    expect(captured?.leaseInput).toEqual({ availability: 'available', heldByOther: true })
+    const policy = resolveFileEditorPolicy({ format: 'markdown', lease: captured?.leaseInput ?? null })
+    expect(policy.directEditMode).toBe('none')
+  })
+
+  it('e) 重挂载后读回「他人」标记 → 照常出横幅（修复不得遮蔽他人）', async () => {
+    installElectronApi(calls, { assetEditLease: null })
+    await driveToStalledIdle()
+    await act(async () => { cleanup() })
+    await settle()
+    // A colleague holds the lease now.
+    installElectronApi(calls, {
+      assetEditLease: { ...LEASE(new Date(clock.now() + 300_000).toISOString()), holderUserId: 'u-someone-else', holderDisplayName: '老王' },
+    })
+    await renderLease(SCOPE, { dirty: () => false })
+    expect(captured?.state.phase).toBe('held-by-other')
+    expect(captured?.state.holderName).toBe('老王')
+    expect(captured?.leaseInput).toEqual({ availability: 'available', heldByOther: true })
   })
 })
