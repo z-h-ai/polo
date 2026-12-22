@@ -14,23 +14,41 @@
  * (suppressed from forwarding) and exactly ONE final agent_end is released
  * AFTER polo_turn_end. Nothing is forwarded after the terminal. On user or
  * system abort nothing is flushed — the renderer already holds the streamed
- * text. Usage of multiple segments merges via the state machine's mergeUsage
- * rules (input/cacheRead/cacheWrite/totalTokens from the last segment;
- * output and cost summed) once unit 6 wires continuations.
+ * text. (Merged multi-segment usage arrives with unit 6's continuation
+ * paths; unit 3 keeps the per-turn counters on polo_turn_end only.)
  *
- * Overflow verdict = the FINALIZED rule (POO-479 review round): the error
- * matches the SDK overflow word list AND the context occupancy is nearing
- * the window (`contextTokens > contextWindow - reserveTokens`, same formula
- * as the pre-send check). A ladder-exhausted output-limit rejection
- * (limitDowngrades > 0, usage NOT near the window) surfaces the original
- * error verbatim and NEVER compacts. A true overflow recovers ONCE per turn:
- * drop the trailing error assistant → session.compact() → drop the trailing
- * error assistant again (compact rebuilt agent state from the session file
- * where the error persists) → session.agent.continue().
+ * Overflow verdict = the FINALIZED rule (POO-479 review round), via the
+ * shared `isTrueOverflow` (single source of truth): the error matches the SDK
+ * overflow word list AND the context occupancy is nearing the window
+ * (`contextTokens > contextWindow - reserveTokens`, same formula as the
+ * pre-send check). A ladder-exhausted output-limit rejection (usage NOT near
+ * the window) surfaces the original error verbatim and NEVER compacts. A
+ * true overflow recovers ONCE per turn: session.compact() (it reads the
+ * session ENTRIES, which still hold the error) → drop the trailing error
+ * assistant from the REBUILT agent state ONCE (without this the resent
+ * request would carry the error message; plan §8 最易做错 #3) →
+ * session.agent.continue().
+ *
+ * Judgment baseline INVARIANT (POO-479 review B1): 判定集＝本回合 user 消息
+ * 之后产生的 assistant，整理重建后重锚 — the verdict set is the assistant
+ * messages produced AFTER this turn's user message, anchored by an index
+ * into `agent.state.messages` and RE-ANCHORED after every successful
+ * compaction (pre-send, and the recovery drop). compact() rebuilds the
+ * agent state from the session file, so any index recorded before it can
+ * point below/above this turn's reply (long session: array shrinks below the
+ * old anchor → the reply is missed → false no_response; short session: array
+ * grows and a PREVIOUS turn's assistant lands above the old anchor → with a
+ * failed prompt precheck it is misjudged as this turn's completion).
  *
  * Unit 3 deliberately does NOT continue truncated replies: every `length`
  * classification ends the turn as `incomplete` with the classification in
  * `polo_turn_end.reasons` (autoContinue flag preset, path arrives in unit 6/7).
+ *
+ * Rollback flags (shared/src/turn-runtime-flags.ts): `overflowRecovery:false`
+ * = an overflow-shaped error goes straight down the existing error path (no
+ * compaction, no resend); `watchdogs:false` = no first-event / stream-idle /
+ * post-compaction timers (the compaction OPERATION keeps its own
+ * runCompactionWithDeadline deadline — bounded waits are not a watchdog).
  */
 import type { AgentSession, AgentSessionEvent } from '@mariozechner/pi-coding-agent';
 import { getOverflowPatterns } from '@mariozechner/pi-ai';
@@ -39,6 +57,7 @@ import { CONTINUATION_LIMITS, resolveTurnRuntimeParams, type TurnRuntimeParams }
 import { RATE_LIMIT_ERROR_PATTERNS } from './output-limit.ts';
 import {
   createTurnWatchdogs,
+  isTrueOverflow,
   judgeStep,
   outcomeFor,
   reasonFor,
@@ -47,6 +66,7 @@ import {
   type TurnClock,
   type TurnOutcome,
   type TurnReason,
+  type TurnWatchdogs,
   type StepVerdict,
   realTurnClock,
   zeroAutoCounters,
@@ -105,8 +125,10 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
   const counters: TurnAutoCounters = zeroAutoCounters();
   const reasons = new Set<TurnReason>();
 
-  // Baseline so judging only ever sees messages THIS turn produced.
-  const baselineMessageCount = deps.session.agent.state.messages.length;
+  // Judgment baseline (see the header INVARIANT): only assistant messages at
+  // or after this index are THIS turn's. Re-anchored after every successful
+  // compaction — see reanchorJudgmentBaseline().
+  let judgmentBaseline = deps.session.agent.state.messages.length;
 
   let finalized = false;
   let finalizedResolve: (() => void) | undefined;
@@ -115,10 +137,30 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
   let abortRequested = false;
   let pendingFinalOutcome: TurnOutcome | null = null;
   let promptError: string | undefined;
+  /** Watchdog halt's secondary deadline (review I1) — cleared by finalize. */
+  let haltBailHandle: unknown;
 
   const debug = (message: string): void => deps.debug(`[turn ${deps.turnId}] ${message}`);
 
-  const watchdogs = createTurnWatchdogs({
+  /** Every assistant produced after this moment is THIS turn's (B1). */
+  function reanchorJudgmentBaseline(): void {
+    judgmentBaseline = deps.session.agent.state.messages.length;
+    debug(`judgment baseline re-anchored at ${judgmentBaseline}`);
+  }
+
+  // POO-479 review B2: the rollback flag removes the three WATCHDOG timers
+  // (first event / stream idle / post-compaction resend start). It does NOT
+  // remove the compaction operation's own runCompactionWithDeadline deadline
+  // — bounded waits are an invariant, not a watchdog.
+  const noopWatchdogs: TurnWatchdogs = {
+    onRequestIssued() { },
+    onProviderEvent() { },
+    onRequestEnd() { },
+    onCompactionStarted() { },
+    onCompactionEnded() { },
+    dispose() { },
+  };
+  const watchdogs = TURN_RUNTIME_FLAGS.watchdogs ? createTurnWatchdogs({
     onFirstEventTimeout: () => {
       // Ruling (plan §7 #1): the request WAS issued — no automatic resend;
       // end the turn as no_response (calibration owns the 30s constant).
@@ -131,13 +173,21 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
       // caller-visible failure; this callback only keeps the log line.
       debug('compaction deadline reached');
     },
-  }, clock, params);
+  }, clock, params) : noopWatchdogs;
 
   function halt(outcome: TurnOutcome, why: string): void {
     if (finalized || abortRequested) return;
     debug(`watchdog: ${why} → ${outcome}`);
     pendingFinalOutcome = outcome;
     void abortSession();
+    // Secondary deadline (review I1): the watchdog's own session.abort() can
+    // wedge — if the loop has not finalized through the abort's agent_end
+    // within drainDeadlineMs, finalize DIRECTLY instead of waiting forever.
+    clock.clearTimeout(haltBailHandle);
+    haltBailHandle = clock.setTimeout(() => {
+      haltBailHandle = undefined;
+      if (!finalized) finalize(outcome);
+    }, params.drainDeadlineMs);
   }
 
   async function abortSession(): Promise<void> {
@@ -161,6 +211,10 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
   function finalize(outcome: TurnOutcome): void {
     if (finalized) return;
     finalized = true;
+    if (haltBailHandle !== undefined) {
+      clock.clearTimeout(haltBailHandle);
+      haltBailHandle = undefined;
+    }
     watchdogs.dispose();
     const finalOutcome = pendingFinalOutcome ?? outcome;
     emitPoloTurnEnd(finalOutcome);
@@ -191,7 +245,9 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
 
   function lastAssistantSnapshot(): AssistantSnapshot | undefined {
     const messages = deps.session.agent.state.messages;
-    for (let index = messages.length - 1; index >= baselineMessageCount; index--) {
+    // B1 invariant: scan only from the judgment baseline — everything at or
+    // after it was produced by THIS turn (see the header).
+    for (let index = messages.length - 1; index >= judgmentBaseline; index--) {
       const message = messages[index] as { role?: string } | undefined;
       if (message?.role !== 'assistant') continue;
       const shaped = message as unknown as {
@@ -211,13 +267,17 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
     return undefined;
   }
 
-  function judgeCurrentRun(): StepVerdict | null {
+  /** Latest THIS-turn assistant snapshot plus its verdict (null = none yet). */
+  function judgeCurrentRun(): { verdict: StepVerdict; snapshot: AssistantSnapshot } | null {
     const snapshot = lastAssistantSnapshot();
     if (!snapshot) return null;
-    return judgeStep(snapshot, overflowPatterns, RATE_LIMIT_ERROR_PATTERNS);
+    return { verdict: judgeStep(snapshot, overflowPatterns, RATE_LIMIT_ERROR_PATTERNS), snapshot };
   }
 
   async function runCompactionStep(kind: 'pre-send' | 'overflow-recovery'): Promise<boolean> {
+    // User abort wins (review P3): never start a NEW summary request once the
+    // turn has been asked to stop.
+    if (checkAborted()) return false;
     debug(`${kind} compaction starting`);
     watchdogs.onCompactionStarted();
     try {
@@ -229,12 +289,16 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
       }));
       counters.compactions += 1;
       // The reply that follows must START within compactResendStartTimeoutMs
-      // (disarmed by its first provider event — see createTurnWatchdogs).
+      // (disarmed when the resend request is issued — see createTurnWatchdogs).
       watchdogs.onCompactionEnded(true);
       debug(`${kind} compaction finished`);
       return true;
     } catch (error) {
       watchdogs.onCompactionEnded(false);
+      // Review I4: the failure is recorded on polo_turn_end.reasons, not just
+      // stderr (a failed PRE-SEND compaction still ends the turn 'completed'
+      // after the reply — the reason is the only trace on the event stream).
+      reasons.add('compaction_failed');
       debug(`${kind} compaction failed: ${error instanceof Error ? error.message : String(error)}`);
       return false;
     }
@@ -270,10 +334,16 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
           if (!ok) {
             if (checkAborted()) return;
             // Plan Q3: a failed PRE-SEND compaction never ends the turn —
-            // record and send anyway. `compaction_failed` is reserved for a
-            // failed RECOVERY compaction on a true overflow.
+            // record (polo_turn_end.reasons, review I4) and send anyway.
+            // `compaction_failed` as an OUTCOME is reserved for a failed
+            // RECOVERY compaction on a true overflow.
           } else if (checkAborted()) {
             return;
+          } else {
+            // B1 re-anchor #1: compact() rebuilt agent.state.messages from
+            // the session entries — the old index no longer points past this
+            // turn's user message. Everything from HERE on is this turn's.
+            reanchorJudgmentBaseline();
           }
         }
 
@@ -297,21 +367,26 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
           await drainTurnEvents();
           if (checkHalted()) return;
 
-          const verdict = judgeCurrentRun();
-          debug(`verdict: ${verdict?.kind ?? 'none'}${promptError ? ' (prompt failed)' : ''}`);
+          const judged = judgeCurrentRun();
+          debug(`verdict: ${judged?.verdict.kind ?? 'none'}${promptError ? ' (prompt failed)' : ''}`);
 
-          if (!verdict) {
+          if (!judged) {
             if (promptError) deps.emitError(promptError, 'prompt_error');
             finalize(pendingFinalOutcome ?? (promptError ? 'error' : 'no_response'));
             return;
           }
 
+          const { verdict, snapshot } = judged;
           const reason = reasonFor(verdict);
           if (reason) reasons.add(reason);
 
-          if (verdict.kind === 'overflow_error'
+          if (TURN_RUNTIME_FLAGS.overflowRecovery
+            && verdict.kind === 'overflow_error'
             && counters.overflowResends < CONTINUATION_LIMITS.overflowRecoveries
-            && overflowProximity(deps.session, deps.reserveTokens())) {
+            // Single source of truth for the finalized rule (review P3):
+            // word-list match (already established by the verdict) AND the
+            // window proximity from the message state.
+            && isTrueOverflow(overflowPatterns, RATE_LIMIT_ERROR_PATTERNS, snapshot.errorMessage, overflowProximity(deps.session, deps.reserveTokens()))) {
             // --- recovering: true overflow (word list AND near the window) ---
             counters.overflowResends += 1;
             const compacted = await runCompactionStep('overflow-recovery');
@@ -323,10 +398,15 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
               return;
             }
             if (checkAborted()) return;
-            // Drop the trailing error assistant AGAIN: compact() rebuilt the
-            // agent state from the session file, where the error message was
-            // persisted for history (plan §8 最易做错 #3).
+            // Drop the trailing error assistant from the REBUILT agent state
+            // (compact() read the session entries, where the error message is
+            // persisted for history — without this the resent request would
+            // carry it; plan §8 最易做错 #3).
             dropTrailingErrorAssistant(deps.session);
+            // B1 re-anchor #2: the drop itself shortens the rebuilt array, so
+            // the resent reply must be scanned from HERE (the old anchor would
+            // sit above it and the recovery's outcome would be misjudged).
+            reanchorJudgmentBaseline();
             try {
               await deps.session.agent.continue();
             } catch (error) {
@@ -338,10 +418,10 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
           }
 
           if (verdict.kind === 'overflow_error') {
-            // Word-list match WITHOUT window proximity → the finalized rule
-            // calls it an output-limit rejection: the original error surfaces
-            // verbatim, no compaction (limits also land here once exhausted).
-            debug('overflow-shaped error without window proximity (or recovery budget spent) — surfacing as a plain error');
+            // The finalized rule said NO recovery: the flag is off (rollback
+            // B2), the budget is spent, or the usage reading is not near the
+            // window — the original error surfaces verbatim, no compaction.
+            debug('overflow-shaped error without recovery (flag/budget/proximity) — surfacing as a plain error');
           }
 
           finalize(outcomeFor(verdict));
@@ -350,6 +430,9 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         debug(`turn loop failed: ${message}`);
+        // A watchdog/abort finalize may already have closed the turn while an
+        // in-flight step rejected — the terminal stays theirs (review P3).
+        if (finalized) return;
         deps.emitError(message, 'prompt_error');
         finalize('error');
       }
@@ -358,19 +441,24 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
     async requestAbort() {
       if (finalized) return;
       abortRequested = true;
-      await abortSession();
-      // The loop finalizes on the abort's agent_end (held → judged →
-      // finalized); bound that wait so a wedged SDK cannot hang the abort
-      // RPC either.
+      // Review I1 — the bound starts BEFORE session.abort() and races the
+      // WHOLE abort path: the loop normally finalizes on the abort's
+      // agent_end (held → judged → finalized), but a wedged session.abort()
+      // must not hang the abort RPC either. On timeout this function
+      // finalizes 'aborted' DIRECTLY; an abort that settles later is
+      // harmless (post-terminal events are dropped by the observe gate), so
+      // it is deliberately not awaited past the race.
       let wake: (() => void) | undefined;
       const timeoutGate = new Promise<void>(resolve => { wake = resolve; });
       const timeoutHandle = clock.setTimeout(() => wake?.(), params.drainDeadlineMs);
+      const aborting = abortSession();
       try {
         await Promise.race([finalizedPromise, timeoutGate]);
       } finally {
         clock.clearTimeout(timeoutHandle);
       }
       if (!finalized) finalize('aborted');
+      void aborting;
     },
 
     dispose() {

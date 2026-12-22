@@ -109,4 +109,10 @@ export const OUTPUT_LIMITS = {
  *     (needed to keep the overflow verdict's word list honest — the
  *     downgrade ladder's empty-body 400 shape must stay distinguishable
  *     from it).
+ *  4. The delay from a compaction END to the follow-up request being issued
+ *     (`compactResendStartTimeoutMs` guards exactly that gap — review I3;
+ *     first-event latency after the request is item 2's measurement). The
+ *     gap is normally milliseconds; if a real environment (slow disk
+ *     rebuilding agent state, big kept-recent sets) can exceed 10s, raise
+ *     the constant HERE.
  */

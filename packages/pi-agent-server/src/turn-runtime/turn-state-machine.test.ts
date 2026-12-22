@@ -7,7 +7,6 @@ import {
   isOverflowShaped,
   isTrueOverflow,
   judgeStep,
-  mergeUsage,
   outcomeFor,
   realTurnClock,
   reasonFor,
@@ -18,11 +17,11 @@ import {
 
 /**
  * POO-479 unit 3 — the PURE decision core: the nine-row verdict table, the
- * finalized overflow rule (word list AND window proximity), usage merging and
- * the watchdog thresholds. All thresholds are exercised through an injectable
- * FAKE CLOCK, so the four time constants (30s first event / 10min stream
- * idle / 10s post-compaction resend start / 300s compaction deadline) are
- * each tested at all four boundary points without waiting.
+ * finalized overflow rule (word list AND window proximity) and the watchdog
+ * thresholds. All thresholds are exercised through an injectable FAKE CLOCK,
+ * so the four time constants (30s first event / 10min stream idle / 10s
+ * post-compaction resend start / 300s compaction deadline) are each tested at
+ * all four boundary points without waiting.
  */
 
 const OVERFLOW_PATTERNS = [
@@ -120,26 +119,14 @@ describe('POO-479 unit 3 — finalized overflow rule (word list AND window proxi
   });
 });
 
-describe('POO-479 unit 3 — usage merging (plan §3 顺序契约)', () => {
-  it('last segment owns input/cacheRead/cacheWrite/totalTokens; output and cost sum across segments', () => {
-    const merged = mergeUsage([
-      { input: 100, output: 50, cacheRead: 10, cacheWrite: 5, totalTokens: 165, cost: { input: 1, output: 2, cacheRead: 0.1, cacheWrite: 0.2, total: 3.3 } },
-      { input: 300, output: 70, cacheRead: 20, cacheWrite: 8, totalTokens: 398, cost: { input: 3, output: 4, cacheRead: 0.3, cacheWrite: 0.4, total: 7.7 } },
-    ])!;
-    expect(merged.input).toBe(300);
-    expect(merged.cacheRead).toBe(20);
-    expect(merged.cacheWrite).toBe(8);
-    expect(merged.totalTokens).toBe(398);
-    expect(merged.output).toBe(120);
-    expect(merged.cost.input).toBeCloseTo(4);
-    expect(merged.cost.output).toBeCloseTo(6);
-    expect(merged.cost.cacheRead).toBeCloseTo(0.4);
-    expect(merged.cost.cacheWrite).toBeCloseTo(0.6);
-    expect(merged.cost.total).toBeCloseTo(11);
-  });
-
-  it('empty segment list merges to nothing', () => {
-    expect(mergeUsage([])).toBeUndefined();
+describe('POO-479 unit 3 — finalized-rule single source of truth (review P3)', () => {
+  // isTrueOverflow is what the turn runtime's recovery branch CALLS — these
+  // rows pin the exact function the production code path consumes.
+  it('the runtime-consumed verdict: proximity + word list together, never either alone', () => {
+    const message = 'input token count (999999) exceeds the maximum number of tokens allowed (3000)';
+    expect(isTrueOverflow(OVERFLOW_PATTERNS, RATE_LIMIT_PATTERNS, message, true)).toBe(true);
+    expect(isTrueOverflow(OVERFLOW_PATTERNS, RATE_LIMIT_PATTERNS, message, false)).toBe(false);
+    expect(isTrueOverflow(OVERFLOW_PATTERNS, RATE_LIMIT_PATTERNS, '429 too many requests', true)).toBe(false);
   });
 });
 
@@ -250,32 +237,37 @@ describe('POO-479 unit 3 — watchdog thresholds on a fake clock (plan Q6)', () 
     dogs.dispose();
   });
 
-  it('post-compaction resend start: armed at compaction end, survives request issue, clears at the first provider event, fires at 10s otherwise', () => {
-    // 10s silence after compaction → fires.
+  it('post-compaction resend start (review I3): guards ONLY compaction end → request issue; the first-event watchdog owns the silence after issuing', () => {
+    // 10s gap between compaction end and the follow-up request → fires.
     const clock = fakeClock();
     const { fired, callbacks } = recordingCallbacks();
     const dogs = createTurnWatchdogs(callbacks, clock);
     dogs.onCompactionStarted();
     clock.advance(1000);
     dogs.onCompactionEnded(true);
-    dogs.onRequestIssued(); // resend issued but silent — the wait SURVIVES issuing
     clock.advance(9_999);
     expect(fired).toEqual([]);
     clock.advance(1);
     expect(fired).toEqual(['resendStart']);
     dogs.dispose();
 
-    // First provider event clears it.
+    // The request being ISSUED ends the gap: the wait disarms there, and a
+    // silent reply is the first-event watchdog's business (not resendStart).
     const clock2 = fakeClock();
     const fired2: string[] = [];
-    const dogs2 = createTurnWatchdogs({ ...callbacks, onResendStartTimeout: () => fired2.push('resendStart') }, clock2);
+    const dogs2 = createTurnWatchdogs({
+      ...callbacks,
+      onResendStartTimeout: () => fired2.push('resendStart'),
+      onFirstEventTimeout: () => fired2.push('firstEvent'),
+    }, clock2);
     dogs2.onCompactionEnded(true);
-    dogs2.onProviderEvent();
+    dogs2.onRequestIssued();
     clock2.advance(60_000);
-    expect(fired2).toEqual([]);
+    expect(fired2).toEqual(['firstEvent']);
     dogs2.dispose();
 
-    // The reply's own deltas keep resetting stream idle while the resend wait is gone.
+    // Provider events no longer affect the (already disarmed) resend wait;
+    // they still drive stream idle as before.
     const clock3 = fakeClock();
     const fired3: string[] = [];
     const dogs3 = createTurnWatchdogs({
@@ -289,6 +281,17 @@ describe('POO-479 unit 3 — watchdog thresholds on a fake clock (plan Q6)', () 
     clock3.advance(600_000);
     expect(fired3).toEqual(['streamIdle']);
     dogs3.dispose();
+
+    // Request end also closes the gap (e.g. the request failed before any event).
+    const clock4 = fakeClock();
+    const fired4: string[] = [];
+    const dogs4 = createTurnWatchdogs({ ...callbacks, onResendStartTimeout: () => fired4.push('resendStart') }, clock4);
+    dogs4.onCompactionEnded(true);
+    dogs4.onRequestIssued();
+    dogs4.onRequestEnd();
+    clock4.advance(600_000);
+    expect(fired4).toEqual([]);
+    dogs4.dispose();
   });
 
   it('compaction deadline: armed at step start, fires at 300s, cleared by completion', () => {

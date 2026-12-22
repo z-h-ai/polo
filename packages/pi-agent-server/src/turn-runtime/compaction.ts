@@ -18,9 +18,10 @@
  *     settings manager (real values live there — retry-policy.ts keeps
  *     reserveTokens/keepRecentTokens).
  *  3. The overflow-recovery message surgery — drop the trailing error
- *     assistant (twice: before AND after compact, because compact rebuilds
- *     agent state from the session entries where the error message is
- *     persisted for history; plan §8 最易做错 #3).
+ *     assistant from the REBUILT agent state ONCE, after compact()
+ *     (compact() reads the session entries, where the error message stays
+ *     persisted for history; without the post-compact drop the resent
+ *     request would carry it — plan §8 最易做错 #3).
  */
 import {
   calculateContextTokens,
@@ -37,20 +38,6 @@ export const DEFAULT_COMPACTION_RESERVE_TOKENS = 16_384;
 export interface WindowReadings {
   contextTokens: number;
   contextWindow: number;
-}
-
-/**
- * The last assistant message that carries a usable usage record (error and
- * aborted messages do not — same rule as the SDK's getAssistantUsage).
- */
-export function lastValidAssistantUsageMessage(messages: readonly AgentMessage[]): AgentMessage | undefined {
-  for (let index = messages.length - 1; index >= 0; index--) {
-    const message = messages[index] as { role?: string; stopReason?: string; usage?: unknown } | undefined;
-    if (message?.role !== 'assistant') continue;
-    if (message.stopReason === 'aborted' || message.stopReason === 'error') continue;
-    if (message.usage && typeof message.usage === 'object') return messages[index];
-  }
-  return undefined;
 }
 
 /**
@@ -145,20 +132,25 @@ export function preSendCompactionDue(
 
 /**
  * The finalized overflow rule's proximity half at judgment time: usage near
- * the window (no staleness guard — the errored turn's own context IS the
- * evidence). When no valid usage exists the occupancy reads 0, which is
- * "near" only for a window smaller than reserveTokens.
+ * the window, with the SAME staleness guard as the pre-send check (review:
+ * right after a compaction the rebuilt state still carries the PRE-compaction
+ * usage — reading it as current occupancy would call a small post-compaction
+ * context "near" and misroute non-overflow errors into recovery). When no
+ * valid usage exists the occupancy reads 0, which is "near" only for a window
+ * smaller than reserveTokens.
  */
 export function overflowProximity(session: Parameters<typeof windowReadings>[0], reserveTokens: number): boolean {
   const readings = windowReadings(session);
   if (!readings) return false;
+  if (hasCompactionAfterLastUsage(session.agent.state.messages)) return false;
   return isNearWindow(readings.contextTokens, readings.contextWindow, reserveTokens);
 }
 
 /**
  * Drop the trailing error assistant message from agent state (the SDK
- * recovery's own move). The session entry PERSISTS — that is why the caller
- * must drop again after compact() rebuilds agent state from the session.
+ * recovery's own move). The session entry PERSISTS — compact() reads the
+ * session entries, so the drop happens AFTER compact() rebuilt agent state
+ * from them (exactly once; see the module header).
  */
 export function dropTrailingErrorAssistant(session: { agent: { state: { messages: AgentMessage[] } } }): boolean {
   const messages = session.agent.state.messages;
@@ -175,26 +167,17 @@ export function dropTrailingErrorAssistant(session: { agent: { state: { messages
 export interface SerializedCompactions {
   /** Run `operation` strictly after every previously enqueued one settled. */
   run<T>(operation: () => Promise<T>): Promise<T>;
-  /** True while an operation is queued or running (diagnostics/tests). */
-  busy(): boolean;
 }
 
 /** One promise chain serializing manual and runtime compactions on a session. */
 export function createCompactionChain(): SerializedCompactions {
   let tail: Promise<unknown> = Promise.resolve();
-  let running = 0;
   return {
     run<T>(operation: () => Promise<T>): Promise<T> {
       const result = tail.then(operation, operation);
-      running += 1;
-      tail = result.then(() => {
-        running -= 1;
-      }, () => {
-        running -= 1;
-      });
+      tail = result.then(() => { }, () => { });
       return result;
     },
-    busy: () => running > 0,
   };
 }
 

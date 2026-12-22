@@ -44,7 +44,9 @@ export type TurnReason =
   | 'output_limit_thinking'
   | 'empty_response'
   | 'context_overflow'
-  | 'tool_call_truncated';
+  | 'tool_call_truncated'
+  /** A compaction operation failed (pre-send or recovery) — review I4 leaves the trace on reasons, not only stderr. */
+  | 'compaction_failed';
 
 /**
  * The auto counters reported on every `polo_turn_end` (plan §3). Unit 3 only
@@ -205,7 +207,11 @@ export function isOverflowShaped(
   return overflowPatterns.some(pattern => pattern.test(errorMessage));
 }
 
-/** The finalized TRUE-overflow verdict: word list match AND window proximity. */
+/**
+ * The finalized TRUE-overflow verdict: word list match AND window proximity.
+ * The SINGLE source of truth — the turn runtime's recovery branch calls this
+ * instead of re-inlining the two conditions (POO-479 review: dead-code round).
+ */
 export function isTrueOverflow(
   overflowPatterns: readonly RegExp[],
   excludedPatterns: readonly RegExp[],
@@ -213,41 +219,6 @@ export function isTrueOverflow(
   nearWindow: boolean,
 ): boolean {
   return nearWindow && isOverflowShaped(overflowPatterns, excludedPatterns, errorMessage);
-}
-
-// ---------------------------------------------------------------------------
-// Usage merging (plan §3 顺序契约: 合并 usage) — consumed by the forwarding
-// layer once continuation segments exist (unit 6); the runtime already keeps
-// the turn's merged record.
-// ---------------------------------------------------------------------------
-
-export interface UsageSegment {
-  input: number;
-  output: number;
-  cacheRead: number;
-  cacheWrite: number;
-  totalTokens: number;
-  cost: { input: number; output: number; cacheRead: number; cacheWrite: number; total: number };
-}
-
-/**
- * `input/cacheRead/cacheWrite/totalTokens` from the LAST segment (they
- * describe the accumulated context, not per-segment work); `output` and every
- * `cost` field are summed across segments.
- */
-export function mergeUsage(segments: readonly UsageSegment[]): UsageSegment | undefined {
-  if (segments.length === 0) return undefined;
-  const last = segments[segments.length - 1]!;
-  const sumCost = (key: 'input' | 'output' | 'cacheRead' | 'cacheWrite' | 'total') =>
-    segments.reduce((total, segment) => total + (segment.cost?.[key] ?? 0), 0);
-  return {
-    input: last.input,
-    output: segments.reduce((total, segment) => total + (segment.output ?? 0), 0),
-    cacheRead: last.cacheRead,
-    cacheWrite: last.cacheWrite,
-    totalTokens: last.totalTokens,
-    cost: { input: sumCost('input'), output: sumCost('output'), cacheRead: sumCost('cacheRead'), cacheWrite: sumCost('cacheWrite'), total: sumCost('total') },
-  };
 }
 
 // ---------------------------------------------------------------------------
@@ -279,9 +250,9 @@ export interface TurnWatchdogCallbacks {
 }
 
 export interface TurnWatchdogs {
-  /** A model request was actually issued (streamFn wrapper invoked). */
+  /** A model request was actually issued (streamFn wrapper invoked). Arms firstEvent; disarms the post-compaction resend-start wait (review I3). */
   onRequestIssued(): void;
-  /** A provider event arrived (first event disarms firstEvent AND the resend-start wait; every event resets idle). */
+  /** A provider event arrived (first event converts to stream idle; every event resets idle). */
   onProviderEvent(): void;
   /** The request finished — nothing is in flight, all request-scoped timers clear. */
   onRequestEnd(): void;
@@ -304,11 +275,10 @@ export function createTurnWatchdogs(
   /**
    * Two slots. The phase slot follows the request/compaction lifecycle — its
    * kinds are mutually exclusive (firstEvent → streamIdle within one request;
-   * compactionDeadline while nothing is in flight). The resend-start slot is
-   * INDEPENDENT: it must survive the resend request being issued (plan Q6
-   * calls wrapper invocation "request issued") and only clears when the model
-   * actually starts replying — "整理后等待 10 秒内没开始" judges the reply,
-   * not the socket.
+   * compactionDeadline while nothing is in flight). The resend-start slot
+   * guards ONLY the gap between "compaction ended" and "the follow-up request
+   * was issued" (review I3: once the request IS issued, the first-event
+   * watchdog owns the silence) — it disarms at onRequestIssued.
    */
   let phase: { kind: PhaseTimerKind; handle: unknown } | null = null;
   let resendStart: { handle: unknown } | null = null;
@@ -349,6 +319,9 @@ export function createTurnWatchdogs(
 
   return {
     onRequestIssued() {
+      // The follow-up request IS out — the resend-start gap is over (I3);
+      // firstEvent now owns the request's silence.
+      clearResendStart();
       armPhase('firstEvent', params.firstEventTimeoutMs, callbacks.onFirstEventTimeout);
     },
     onProviderEvent() {
@@ -356,8 +329,6 @@ export function createTurnWatchdogs(
         // Every event resets the idle window; the first one converts firstEvent → streamIdle.
         armPhase('streamIdle', params.streamIdleTimeoutMs, callbacks.onStreamIdleTimeout);
       }
-      // Any provider event means the post-compaction reply HAS started.
-      clearResendStart();
     },
     onRequestEnd() {
       if (phase?.kind === 'firstEvent' || phase?.kind === 'streamIdle') clearPhase();
