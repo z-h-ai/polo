@@ -405,7 +405,8 @@ function classify(signal: BrowserAuthSignal): Classification {
   //    第二轮：非激活键已被上面的按键门提前归 OTHER）。
   if (signal.isCredentialTarget && CREDENTIAL_VERBS.includes(verb))
     return blacklisted('credential', false);
-  // 6. 匹配文本按动词组合（见 matchingText）；key 回车的区域文字已并入同一文本（P1-1）。
+  // 6. 匹配文本按动词组合（见 matchingText）；key 激活键（回车/空格）的区域文字已并入同一文本
+  //    （P1-1/第二轮 P1）。
   const text = matchingText(verb, signal);
   // 7. 不可记词链：资金 → 删除 → 运营强制词（先到先得）。navigate 命中记为
   //    dangerousUrl（带钱/删除字样的网址；词与所属清单随命中记录）。
