@@ -54,7 +54,12 @@ const KIND_LABEL_KEYS: Record<RememberedGrantKind, string> = {
 
 // POO-474: the website grant's remembered ACTION CATEGORY as the row badge,
 // in UI wording (474-body 交付物 1; the localSite badge uses KIND_LABEL_KEYS).
-const WEBSITE_CATEGORY_KEYS: Record<WebsiteGrantCategory, string> = {
+// Partial because `WebsiteGrantCategory` is TYPE-level the model's full
+// BlacklistItem union (RECORDABLE_ITEMS is annotated `readonly BlacklistItem[]`)
+// while its RUNTIME values are exactly the three recordable categories — the
+// store's write validation rejects everything else, and an out-of-map value
+// (unreachable today) falls back to the kind label instead of crashing.
+const WEBSITE_CATEGORY_KEYS: Partial<Record<WebsiteGrantCategory, string>> = {
   outbound: 'settings.permissions.rememberedGrants.websiteCategory.outbound',
   upload: 'settings.permissions.rememberedGrants.websiteCategory.upload',
   script: 'settings.permissions.rememberedGrants.websiteCategory.script',
@@ -317,7 +322,7 @@ export default function RememberedGrantsSection() {
                             origin is not rendered twice. */}
                         <span className="text-xs font-mono text-muted-foreground bg-muted px-2 py-0.5 rounded shrink-0">
                           {record.kind === 'website' && record.category !== undefined
-                            ? t(WEBSITE_CATEGORY_KEYS[record.category])
+                            ? t(WEBSITE_CATEGORY_KEYS[record.category] ?? KIND_LABEL_KEYS.website)
                             : t(KIND_LABEL_KEYS[record.kind])}
                         </span>
                         {record.label !== record.origin && (

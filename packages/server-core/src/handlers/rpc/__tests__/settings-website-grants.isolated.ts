@@ -26,6 +26,7 @@ const { registerSettingsHandlers } = await import('../settings')
 const { RPC_CHANNELS } = await import('@polo-ai/shared/protocol')
 const { rememberedGrantsStore } = await import('@polo-ai/shared/agent/core/remembered-grants-store')
 const { createWebsiteGrantHints } = await import('../../../sessions/browser-local-grants')
+import type { WebsiteGrantRecord } from '@polo-ai/shared/agent/core/remembered-grants-store'
 import type { RpcServer } from '@polo-ai/server-core/transport'
 import type { RequestContext } from '@polo-ai/server-core/transport'
 import type { HandlerDeps } from '../../handler-deps'
@@ -53,7 +54,8 @@ const { setSyncTrustedProductSpaceAccountId } = await import('../trusted-product
 const server = makeFakeServer()
 registerSettingsHandlers(server, { sessionManager: {}, platform: { appRootPath: scratchConfigDir, resourcesPath: scratchConfigDir, isPackaged: false } } as unknown as HandlerDeps)
 
-const list = async () => server.handlers.get(RPC_CHANNELS.permissions.LIST_WEBSITE_GRANTS)!({} as RequestContext)
+const list = async (): Promise<WebsiteGrantRecord[]> =>
+  (await server.handlers.get(RPC_CHANNELS.permissions.LIST_WEBSITE_GRANTS)!({} as RequestContext)) as WebsiteGrantRecord[]
 const remove = async (kind: string, origin: string, category?: string) =>
   server.handlers.get(RPC_CHANNELS.permissions.DELETE_WEBSITE_GRANT)!({} as RequestContext, kind as never, origin as never, category as never)
 
