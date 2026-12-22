@@ -408,10 +408,11 @@ describe('permission mode frees loopback actions only',()=>{
 		f.abort.abort();await expect(run).rejects.toThrow('cancelled')
 	})
 	test('external kinds under allow-all vs safe (POO-477): blacklist-mirrored cases stay identical, model-governed cases diverge',async()=>{
-		// POO-477 (spec §1/§2): 完全访问=黑名单制。业务卡（pay/send/delete/save 完整
-		// 要素）、黑名单项（upload/evaluate 无记住授权、页面读不全）、missing facts
-		// 依旧两种档位都出卡；「认不出」的路径改由判定模型裁决 —— allow-all 放行
-		// （OTHER），safe/ask 照旧出卡。本机页四条 P3-B 事实不变。
+		// POO-477 (spec §1/§2; review P1-1): 完全访问=黑名单制，external 一律先咨询
+		// 模型。业务卡（pay/send/delete 完整要素）、黑名单项（upload/evaluate 无记
+		// 住授权、页面读不全）、missing facts 依旧两种档位都出卡；「认不出」与
+		// 「保存」（豁免运营词 → OTHER）由判定模型裁决 —— allow-all 放行（OTHER），
+		// safe/ask 照旧出卡。本机页四条 P3-B 事实不变。
 		const cases:[
 			string,
 			(f:ReturnType<typeof fixture>)=>void,
@@ -421,7 +422,6 @@ describe('permission mode frees loopback actions only',()=>{
 			['pay',f=>{f.facts.name='Pay';f.facts.formText='Pay order';f.facts.fields={orderId:'POO-113-100',recipient:'Merchant',amount:'100',currency:'CNY'}},{asksCard:true}],
 			['send',f=>{f.facts.name='Send';f.facts.formText='Send';f.facts.fields={recipient:'Ann',content:'hello'}},{asksCard:true}],
 			['delete',f=>{f.facts.name='Delete';f.facts.formText='Delete item';f.facts.fields={objectId:'item-1'}},{asksCard:true}],
-			['save',f=>{f.facts.name='保存';f.facts.formText='Save draft';f.facts.fields={objectId:'draft-1'}},{asksCard:true}],
 			['ordinary',f=>{f.facts.name='打开项目详情';f.facts.formText='';f.facts.fields={}},{dispatches:true}],
 			// review P3-B: the four facts whose behavior the review pinned —
 			// identical under allow-all and safe. incomplete stays unknown even
@@ -457,17 +457,34 @@ describe('permission mode frees loopback actions only',()=>{
 		}
 		// POO-477 model-governed divergence: an unrecognizable external action
 		// is OTHER for the model — allow-all executes it cardless (audit
-		// model:allow-all-other), safe/ask keep the confirmation card.
+		// model:other:allow-all), safe/ask keep the confirmation card.
 		const unrecognizable=(x:ReturnType<typeof fixture>)=>{x.facts.name='继续';x.facts.formText='';x.facts.fields={}}
 		for(const [label,parts] of [['external drag',['drag','@e1','@e2']] as const,['external unknown click',['click','@e1']] as const]){
 			const f=fixture();f.setMode('allow-all');unrecognizable(f)
 			expect(await f.auth.perform([...parts],f.dispatch)).toBe(1)
 			expect(f.request).toBeUndefined();expect(f.effects).toBe(1)
-			expect((f.audits.find(e=>(e as any).result==='dispatching') as any)?.reason).toBe('model:allow-all-other')
+			expect((f.audits.find(e=>(e as any).result==='dispatching') as any)?.reason).toBe('model:other:allow-all')
 			const g=fixture();g.setMode('safe');unrecognizable(g)
 			const run=g.auth.perform([...parts],g.dispatch)
 			const req=await pending(g);expect(g.effects).toBe(0)
 			expect(req.browserAction.card?.variant).toBe('external')
+			g.abort.abort();await expect(run).rejects.toThrow('denied or cancelled')
+		}
+		// Q7 (review P1-1): 「保存」完整要素在完全访问下不再出业务卡 —— 保存/提交是
+		// 豁免运营词，模型判 OTHER，完全访问黑名单制直接放行（审计 model:other:
+		// allow-all）；询问/计划档照旧出业务卡（business 卡面 + once）。
+		const saveArranger=(x:ReturnType<typeof fixture>)=>{x.facts.name='保存';x.facts.formText='Save draft';x.facts.fields={objectId:'draft-1'}}
+		{
+			const f=fixture();f.setMode('allow-all');saveArranger(f)
+			expect(await f.auth.perform(['click','@e1'],f.dispatch)).toBe(1)
+			expect(f.request).toBeUndefined();expect(f.effects).toBe(1)
+			expect((f.audits.find(e=>(e as any).result==='dispatching') as any)?.reason).toBe('model:other:allow-all')
+			const g=fixture();g.setMode('safe');saveArranger(g)
+			const run=g.auth.perform(['click','@e1'],g.dispatch)
+			const req=await pending(g);expect(g.effects).toBe(0)
+			expect(req.browserAction.card?.variant).toBe('business')
+			expect(req.browserAction.card?.scope).toBe('once')
+			expect(req.browserAction.card?.main).toEqual({key:'save',object:'draft-1'})
 			g.abort.abort();await expect(run).rejects.toThrow('denied or cancelled')
 		}
 	})
@@ -481,7 +498,7 @@ describe('permission mode frees loopback actions only',()=>{
 		const f=fixture();f.setMode('allow-all');f.facts.frameUrl='http://localhost:5173/';f.facts.name='计算';f.facts.formText='';f.facts.fields={};f.facts.href=''
 		await f.auth.perform(['click','@e1'],f.dispatch)
 		expect(f.request).toBeUndefined();expect(f.effects).toBe(1)
-		expect((f.audits.find(e=>(e as any).result==='dispatching') as any)?.reason).toBe('model:allow-all-other')
+		expect((f.audits.find(e=>(e as any).result==='dispatching') as any)?.reason).toBe('model:other:allow-all')
 		// same page under safe asks through the external card
 		const f2=fixture();f2.setMode('safe');f2.facts.frameUrl='http://localhost:5173/';f2.facts.name='计算';f2.facts.formText='';f2.facts.fields={};f2.facts.href=''
 		const run2=f2.auth.perform(['click','@e1'],f2.dispatch)
@@ -496,7 +513,7 @@ describe('permission mode frees loopback actions only',()=>{
 		const h=fixture();h.setMode('allow-all');h.facts.url='http://127.0.0.1.evil.com/';h.facts.frameUrl='http://127.0.0.1:5173/';h.facts.name='计算';h.facts.formText='';h.facts.fields={};h.facts.href=''
 		await h.auth.perform(['click','@e1'],h.dispatch)
 		expect(h.request).toBeUndefined();expect(h.effects).toBe(1)
-		expect((h.audits.find(e=>(e as any).result==='dispatching') as any)?.reason).toBe('model:allow-all-other')
+		expect((h.audits.find(e=>(e as any).result==='dispatching') as any)?.reason).toBe('model:other:allow-all')
 		const h2=fixture();h2.setMode('safe');h2.facts.url='http://127.0.0.1.evil.com/';h2.facts.frameUrl='http://127.0.0.1:5173/';h2.facts.name='计算';h2.facts.formText='';h2.facts.fields={};h2.facts.href=''
 		const runH2=h2.auth.perform(['click','@e1'],h2.dispatch)
 		const reqH2=await pending(h2);expect(h2.effects).toBe(0)
@@ -1012,7 +1029,7 @@ describe('structured card model',()=>{
 const makeExternal=(f:ReturnType<typeof fixture>)=>{f.facts.name='计算';f.facts.formText='';f.facts.inputType='';f.facts.fields={};f.facts.href='';f.facts.role='button';f.facts.tag='button'}
 const enableAutoAccept=(f:ReturnType<typeof fixture>)=>{f.policy.policy.autoAcceptEnabled=true;f.policy.policyDigest=browserActionDigest(f.policy.policy)}
 describe('POO-400: two-model agreement and the external confirmation card',()=>{
- test('an agreed clean click auto-executes without a card and audits two_model_agreement',async()=>{const f=fixture();enableAutoAccept(f);makeExternal(f);expect(await f.auth.perform(['click','@e1'],f.dispatch,{automatic:true,agreement:'auto'})).toBe(1);expect(f.request).toBeUndefined();expect(f.effects).toBe(1);expect(f.audits).toMatchObject([{result:'dispatching',reason:'two_model_agreement'},{result:'dispatched',reason:'two_model_agreement'}]);expect(f.audits.filter(e=>(e as any).result==='confirmation_requested')).toHaveLength(0)})
+ test('an agreed clean click auto-executes without a card and audits two_model_agreement',async()=>{const f=fixture();enableAutoAccept(f);makeExternal(f);f.setMode('allow-all');expect(await f.auth.perform(['click','@e1'],f.dispatch,{automatic:true,agreement:'auto'})).toBe(1);expect(f.request).toBeUndefined();expect(f.effects).toBe(1);expect(f.audits).toMatchObject([{result:'dispatching',reason:'two_model_agreement'},{result:'dispatched',reason:'two_model_agreement'}]);expect(f.audits.filter(e=>(e as any).result==='confirmation_requested')).toHaveLength(0)})
  test('agreement never auto-executes evaluate, drag or upload even when both models agree',async()=>{for(const parts of [['evaluate','document.title'],['drag','@e1','@e2'],['upload','@e2','/tmp/owned']]){const f=fixture();enableAutoAccept(f);makeExternal(f);const run=f.auth.perform([...parts],f.dispatch,{automatic:true,agreement:'auto'});const req=await pending(f);expect(f.effects).toBe(0);expect(req.browserAction.card?.variant).toBe('external');f.abort.abort();await expect(run).rejects.toThrow('denied or cancelled');expect(f.effects).toBe(0)}})
  test('a submit-type input never rides the agreement even with a blank label and every other check clean',async()=>{
   // The valueless <input type=submit>: target label and name are both empty
@@ -1038,7 +1055,8 @@ describe('POO-400: two-model agreement and the external confirmation card',()=>{
  test('a label-less non-submit <button type=button> still rides the agreement',async()=>{
   // The gate must not widen beyond submit controls: an unlabeled plain
   // button is not a form submission and keeps the agreed auto-execution.
-  const f=fixture();enableAutoAccept(f);makeExternal(f)
+  // review P1-1: the model rules every external action first — allow-all lets its OTHER verdict bless the agreed path.
+  const f=fixture();enableAutoAccept(f);makeExternal(f);f.setMode('allow-all')
   f.facts.tag='button';f.facts.inputType='button';f.facts.name='';f.facts.display={pageTitle:'',targetLabel:''}
   expect(await f.auth.perform(['click','@e1'],f.dispatch,{automatic:true,agreement:'auto'})).toBe(1)
   expect(f.request).toBeUndefined();expect(f.effects).toBe(1)
@@ -1057,7 +1075,7 @@ describe('POO-400: two-model agreement and the external confirmation card',()=>{
  test('a <button type=submit> whose name mixes emoji with letters still rides the agreement',async()=>{
   // The gate must not widen: an emoji + 「搜索」 name HAS readable text and
   // stays covered by the agreement dangerous-word check, not forced to a card.
-  const f=fixture();enableAutoAccept(f);makeExternal(f)
+  const f=fixture();enableAutoAccept(f);makeExternal(f);f.setMode('allow-all')
   f.facts.tag='button';f.facts.inputType='submit';f.facts.name='💾 搜索';f.facts.display={pageTitle:'',targetLabel:''}
   expect(await f.auth.perform(['click','@e1'],f.dispatch,{automatic:true,agreement:'auto'})).toBe(1)
   expect(f.request).toBeUndefined();expect(f.effects).toBe(1)
@@ -1085,7 +1103,7 @@ describe('POO-400: two-model agreement and the external confirmation card',()=>{
   // The close ×/carousel ›/menu ☰ class: a default-typed button outside a
   // form cannot submit anything, so an agreed click on an unreadable one
   // keeps the agreed path — this is the behavior the inForm fact restores.
-  const f=fixture();enableAutoAccept(f);makeExternal(f)
+  const f=fixture();enableAutoAccept(f);makeExternal(f);f.setMode('allow-all')
   f.facts.tag='button';f.facts.inputType='submit';f.facts.name='×';f.facts.inForm=false;f.facts.display={pageTitle:'',targetLabel:''}
   expect(await f.auth.perform(['click','@e1'],f.dispatch,{automatic:true,agreement:'auto'})).toBe(1)
   expect(f.request).toBeUndefined();expect(f.effects).toBe(1)
@@ -1121,7 +1139,7 @@ describe('POO-400: two-model agreement and the external confirmation card',()=>{
  test('a digit-only name is readable text: 123 rides the agreement',async()=>{
   // Digits count as readable text (\\p{N}) — a 123-named submit button in
   // a form keeps the agreed path.
-  const f=fixture();enableAutoAccept(f);makeExternal(f)
+  const f=fixture();enableAutoAccept(f);makeExternal(f);f.setMode('allow-all')
   f.facts.tag='button';f.facts.inputType='submit';f.facts.name='123';f.facts.inForm=true;f.facts.display={pageTitle:'',targetLabel:''}
   expect(await f.auth.perform(['click','@e1'],f.dispatch,{automatic:true,agreement:'auto'})).toBe(1)
   expect(f.request).toBeUndefined();expect(f.effects).toBe(1)
@@ -1129,7 +1147,7 @@ describe('POO-400: two-model agreement and the external confirmation card',()=>{
  test('a button-type input with a clean label still rides the agreement',async()=>{
   // The gate is submit-only: an ordinary <input type=button> keeps the
   // agreed auto-execution path.
-  const f=fixture();enableAutoAccept(f);makeExternal(f)
+  const f=fixture();enableAutoAccept(f);makeExternal(f);f.setMode('allow-all')
   f.facts.tag='input';f.facts.inputType='button';f.facts.name='计算';f.facts.display={pageTitle:'',targetLabel:''}
   expect(await f.auth.perform(['click','@e1'],f.dispatch,{automatic:true,agreement:'auto'})).toBe(1)
   expect(f.request).toBeUndefined();expect(f.effects).toBe(1)
@@ -1139,7 +1157,7 @@ describe('POO-400: two-model agreement and the external confirmation card',()=>{
   // facts.inputType from target.type — so a default <button> reports
   // inputType 'submit'. The gate must require tag 'input', or every agreed
   // click on a plain button loses auto-execution (caught by e2e case 7).
-  const f=fixture();enableAutoAccept(f);makeExternal(f)
+  const f=fixture();enableAutoAccept(f);makeExternal(f);f.setMode('allow-all')
   f.facts.tag='button';f.facts.inputType='submit';f.facts.name='计算';f.facts.display={pageTitle:'',targetLabel:''}
   expect(await f.auth.perform(['click','@e1'],f.dispatch,{automatic:true,agreement:'auto'})).toBe(1)
   expect(f.request).toBeUndefined();expect(f.effects).toBe(1)
@@ -1290,7 +1308,7 @@ describe('POO-400: two-model agreement and the external confirmation card',()=>{
   expect(g.audits[0]).toMatchObject({result:'dispatching',reason:'permission_mode'})
  })
  test('two different external blocked actions in one turn each show their own card',async()=>{const f=fixture();makeExternal(f);const a=f.auth.perform(['click','@e1'],f.dispatch);const reqA=await pending(f);f.facts.name='展开设置';f.facts.display={targetLabel:'展开设置'};const b=f.auth.perform(['key','Escape'],f.dispatch);for(let i=0;i<50&&f.request===reqA;i++)await new Promise(r=>setTimeout(r,1));const reqB=f.request!;expect(reqB.requestId).not.toBe(reqA.requestId);expect(reqB.browserAction.card?.variant).toBe('external');expect(reqB.browserAction.card?.main).toEqual({key:'key',value:'Escape'});const aDone=a.then(():undefined=>undefined,(e:unknown)=>e as Error),bDone=b.then(():undefined=>undefined,(e:unknown)=>e as Error);f.abort.abort();expect(String(await aDone)).toContain('denied or cancelled');expect(String(await bDone)).toContain('denied or cancelled');expect(f.effects).toBe(0)})
- test('a denied command is never agreement-auto-executed again in the same turn',async()=>{const f=fixture();enableAutoAccept(f);makeExternal(f);const first=f.auth.perform(['click','@e1'],f.dispatch);const req=await pending(f);expect(f.auth.resolve(req.requestId,f.scope,{allowed:false,actionDigest:req.actionDigest})).toBe(true);await expect(first).rejects.toThrow('denied');expect(f.effects).toBe(0);const second=f.auth.perform(['click','@e1'],f.dispatch,{automatic:true,agreement:'auto'});for(let i=0;i<50&&f.request===req;i++)await new Promise(r=>setTimeout(r,1));const req2=f.request!;expect(req2.requestId).not.toBe(req.requestId);expect(f.effects).toBe(0);expect(req2.browserAction.card?.variant).toBe('external');const secondDone=second.then(():undefined=>undefined,(e:unknown)=>e as Error);f.abort.abort();expect(String(await secondDone)).toContain('denied or cancelled');f.auth.cancel();f.rearm();expect(await f.auth.perform(['click','@e1'],f.dispatch,{automatic:true,agreement:'auto'})).toBe(1);expect(f.effects).toBe(1)})
+ test('a denied command is never agreement-auto-executed again in the same turn',async()=>{const f=fixture();enableAutoAccept(f);makeExternal(f);const first=f.auth.perform(['click','@e1'],f.dispatch);const req=await pending(f);expect(f.auth.resolve(req.requestId,f.scope,{allowed:false,actionDigest:req.actionDigest})).toBe(true);await expect(first).rejects.toThrow('denied');expect(f.effects).toBe(0);const second=f.auth.perform(['click','@e1'],f.dispatch,{automatic:true,agreement:'auto'});for(let i=0;i<50&&f.request===req;i++)await new Promise(r=>setTimeout(r,1));const req2=f.request!;expect(req2.requestId).not.toBe(req.requestId);expect(f.effects).toBe(0);expect(req2.browserAction.card?.variant).toBe('external');const secondDone=second.then(():undefined=>undefined,(e:unknown)=>e as Error);f.abort.abort();expect(String(await secondDone)).toContain('denied or cancelled');f.auth.cancel();f.rearm();f.setMode('allow-all');expect(await f.auth.perform(['click','@e1'],f.dispatch,{automatic:true,agreement:'auto'})).toBe(1);expect(f.effects).toBe(1)})
  test('a denial survives an element re-render that changed the @eN ref (denial key ignores the ref)',async()=>{
   // Review F3: the denial key is verb + target text + arguments, not the
   // volatile @eN reference — after the user refuses click @e1 the SAME
@@ -1418,7 +1436,8 @@ describe('POO-400: two-model agreement and the external confirmation card',()=>{
   expect(req.browserAction.card?.main).toEqual({key:'click',target:'保存'})
   f.abort.abort();await expect(run).rejects.toThrow('denied or cancelled');expect(f.effects).toBe(0)})
  test('DEFECT-02: a clean-text input still auto-executes under full agreement',async()=>{
-  const f=fixture();enableAutoAccept(f);makeExternal(f)
+  // review P1-1: the model rules every external action first — allow-all lets its OTHER verdict bless the agreed path.
+  const f=fixture();enableAutoAccept(f);makeExternal(f);f.setMode('allow-all')
   f.facts.tag='input';f.facts.role='';f.facts.name='';f.facts.inputType='button'
   f.facts.display={targetLabel:'查看记录'}
   expect(await f.auth.perform(['click','@e1'],f.dispatch,{automatic:true,agreement:'auto'})).toBe(1)

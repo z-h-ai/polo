@@ -7,10 +7,13 @@ import { fillInputValue, keyStroke, selectInputValue, typedInputText } from './b
 // POO-400: the agreement verdict is re-derived HERE (zero-dependency policy
 // module) — the act branch's 'auto' is only a request, never an authorization.
 import { agreementBlock } from './browser-agreement-policy.ts';
-// POO-477: the black-list decision model (POO-471). On an EXTERNAL page the
-// kindOf 'unknown' path — the one that previously ALWAYS showed a card — is
-// decided by the model instead: black-list first, remembered grant second,
-// mode third. Loopback pages never reach it (spec §7 keeps the local rules).
+// POO-477 (review P1-1): the black-list decision model (POO-471). On an
+// EXTERNAL page EVERY action is consulted with the model first — not just the
+// kindOf 'unknown' path: link/tab/browse-word/input-value/destination spec
+// words and the business-card path used to bypass it. Model execute → direct
+// dispatch; model card → business card when the business fields are complete,
+// the external card otherwise. Loopback pages never reach it (spec §7 keeps
+// the local rules).
 import { decideBrowserAuthorization, type BrowserAuthSignal, type BrowserAuthVerb, type BrowserAuthzDecision } from './browser-authorization-model.ts';
 import type { PermissionMode } from './mode-types';
 import type { BrowserActionCard, BrowserActionMain } from '@polo-ai/core/types';
@@ -755,26 +758,32 @@ export class BrowserActionAuthorization {
             ? browserActionDigest({ verb, targetText: agreementTargetText, argumentText: agreementArgumentText })
             : auditBase.commandDigest;
         // ------------------------------------------------------------------
-        // POO-477: 判定核心接线（spec §1 判定顺序）。EXTERNAL 页面上原本必出卡的
-        // kindOf 'unknown' 路径改由黑名单判定模型（POO-471）裁决：
-        //   黑名单前六项先判（任何记住的授权、任何档位都盖不过）→ 查记住的授权 →
-        //   查档位 → 出卡。本机 loopback 页面不进模型（kindOf 先答 'local'，
-        //   spec §7 本机规则一行不改）；ordinary 直通、业务卡（pay/send/delete/
-        //   save 完整要素）、两模型协商通道全部保持不动——模型只在 unknown 路径
-        //   上接管。evaluate 的脚本正文由模型在动词层面强制排除。
+        // POO-477（审查 P1-1 修订）：判定核心接线（spec §1 判定顺序）。EXTERNAL
+        // 页面上所有动作一律先咨询黑名单判定模型（POO-471）——不只 kindOf
+        // 'unknown'：链接/标签页/浏览词目标/输入框标签或值/网址上的规格词与业务
+        // 卡路径此前都被 kindOf 的 ordinary/业务分类绕过，现在统一由模型裁决。
+        //   模型 execute → 直接派发（ordinary 直通语义由模型的 browse/other 判定
+        //   承接，行为不变）；模型 card → 业务要素齐全（pay/send/delete/save 的
+        //   REQUIRED_FIELDS 完整）沿用现有业务卡呈现，否则现有 external 卡；
+        //   originalAuthority（用户原话模板授权）在模型 card 之后、业务要素齐全
+        //   时仍生效（保持 POO-113 语义，审计 confirmed）。kindOf 保留用于业务
+        //   要素与本机分类，但不再决定「问不问」。本机 loopback 页面不进模型
+        //   （kindOf 先答 'local'，spec §7 本机规则一行不改）；两模型协商通道
+        //   照旧，但模型裁决为 card 时一律不自动执行（审查 P1-2：协商不得越过
+        //   模型）。evaluate 的脚本正文由模型在动词层面强制排除。
         // 档位映射（fail-safe）：undefined / 未知值 → 'ask'（现状 undefined 永不
         // frees；ask 语义 = 认不出就问，保守出卡）。
         // ------------------------------------------------------------------
-        // 凭证旁路封堵（spec §1：凭证是前六项，任何档位每次问、任何授权盖不过）：
-        // kindOf 对「干净输入」答 ordinary——它读不到凭证线索（isCredentialTarget 是
-        // 非 digest 的 display 线索，分类从不读 display）。若只在 unknown 路径问模型，
-        // 往密码框/验证码/银行卡号栏的干净 fill 会被 ordinary 直通放行，凭证黑名单
-        // 形同虚设。因此对 external 的输入类动词，凭证线索命中时同样问模型；模型对
-        // 凭证目标恒出卡（credential 属 ALWAYS_ASK，任何 grant 都盖不过）。
-        const externalCredentialOverride = external && kind === 'ordinary'
-            && ['fill', 'type', 'paste', 'select'].includes(verb)
-            && facts.display?.isCredentialTarget === true;
-        const externalModelDecision: BrowserAuthzDecision | null = external && (kind === 'unknown' || externalCredentialOverride)
+        // 凭证识别（spec §1：凭证是前六项，任何档位每次问、任何授权盖不过）：
+        // 密码框/验证码/银行卡号栏来自 display 线索（cdp 探测）；「即将输入的值」
+        // 的 16–19 位连续数字在这里判（审查 P1-3③：探测只能看到旧值，正在输入
+        // 的卡号只能在授权核心的信号构造处判）。模型对凭证目标恒出卡（credential
+        // 属 ALWAYS_ASK，任何 grant 都盖不过）。
+        const signalInputValue = verb === 'fill' ? fillInputValue(parts)
+            : verb === 'type' || verb === 'paste' ? typedInputText(parts)
+                : verb === 'select' ? selectInputValue(parts)
+                    : '';
+        const externalModelDecision: BrowserAuthzDecision | null = external
             ? (() => {
                 const authzHints = this.deps.authzSignalHints?.();
                 const signal: BrowserAuthSignal = {
@@ -783,16 +792,13 @@ export class BrowserActionAuthorization {
                     verb: verb as BrowserAuthVerb,
                     // evaluate / body/html 页级目标不带元素文字（facts.name 是页面正文）。
                     targetText: pageLevelTarget ? '' : facts.display?.targetLabel || facts.name,
-                    inputValue: verb === 'fill' ? fillInputValue(parts)
-                        : verb === 'type' || verb === 'paste' ? typedInputText(parts)
-                            : verb === 'select' ? selectInputValue(parts)
-                                : '',
+                    inputValue: signalInputValue,
                     destinationText: verb === 'navigate' ? parts.slice(1).join(' ') : '',
                     // 区域文字是主进程线索（POO-477 第 2 步探测，非 digest 块）；
                     // 模型只对激活键（回车/空格）把它并入匹配文本。
                     regionText: verb === 'key' ? facts.display?.regionText ?? '' : '',
                     keyName: verb === 'key' ? parts[1] ?? '' : '',
-                    isCredentialTarget: facts.display?.isCredentialTarget ?? false,
+                    isCredentialTarget: (facts.display?.isCredentialTarget ?? false) || /^\d{16,19}$/.test(signalInputValue),
                     factsIncomplete: facts.incomplete === true,
                     opsWords: policy.policy.dangerousWords,
                     grant: authzHints?.grant ?? { session: false, forever: false },
@@ -809,10 +815,12 @@ export class BrowserActionAuthorization {
             })()
             : null;
         const externalModelAuto = externalModelDecision?.kind === 'execute';
-        // 审计理由映射：模型放行的三个来源（浏览 / 完全访问非黑名单 / 记住的授权）
-        // 各占一个 grantReason 值，沿用 model 的 reasonKey 加 'model:' 前缀。
+        const externalModelCard = externalModelDecision?.kind === 'card';
+        // 审计理由映射（审查 P3-①）：统一按 `model:${reasonKey}` 组合 —— 模型放行
+        // 的三个来源（浏览 / 完全访问非黑名单 / 记住的授权）各占一个 grantReason
+        // 值，词序与模型的 reasonKey 逐字一致。
         const externalModelGrantReason = externalModelAuto
-            ? ({ browse: 'model:browse', 'other:allow-all': 'model:allow-all-other', 'grant:session': 'model:grant:session', 'grant:forever': 'model:grant:forever' } as const)[externalModelDecision!.reasonKey as 'browse' | 'other:allow-all' | 'grant:session' | 'grant:forever']
+            ? `model:${externalModelDecision!.reasonKey}` as 'model:browse' | 'model:other:allow-all' | 'model:grant:session' | 'model:grant:forever'
             : undefined;
         // POO-378 rule 1: allow-all frees 'local' (loopback page) actions —
         // INCLUDING dangerous-word targets (rule 2, same trust level as the
@@ -882,9 +890,10 @@ export class BrowserActionAuthorization {
             && (kind === 'ordinary' || (kind === 'unknown' && !hitsConfiguredDanger(actionText(parts, facts), policy)))
             && agreementVerdict === null
             && !isSubmitControl
-            // POO-477: a credential target always asks (spec §1 前六项凌驾一切——
-            // 两模型的 auto 一致也不是用户授权，不能盖过凭证黑名单)。
-            && !(externalCredentialOverride && externalModelDecision?.kind === 'card')
+            // POO-477（审查 P1-2）：模型裁决为 card 时协商一律不自动执行（不只凭证
+            // 旁路——spec §1 前六项凌驾一切，两模型的 auto 一致也不是用户授权，不能
+            // 盖过任何模型出卡裁决）。模型 execute 时协商通道照旧。
+            && !externalModelCard
             && !this.deniedCommands.has(denialKey);
         // POO-400 rules 4/7: the FORCED card — act already decided 'confirm',
         // or it asked 'auto' but this second check refused (rule 5: no
@@ -894,18 +903,24 @@ export class BrowserActionAuthorization {
         // POO-400: the new external presentation serves the blocked-action
         // card paths (opaque consequence, missing business facts, agreement
         // -forced). A business action with COMPLETE facts keeps its existing
-        // business card and legacy fields untouched.
+        // business card and legacy fields untouched — the model's card verdict
+        // only chooses BETWEEN the business card and the external card.
         const businessComplete = kind !== 'ordinary' && kind !== 'unknown' && kind !== 'local' && !missingFacts;
         const externalCardPath = external && !businessComplete;
+        // POO-477（审查 P1-1）：originalAuthority（用户原话模板授权）在模型 card
+        // 之后、业务要素齐全时仍生效（保持 POO-113 语义）——REQUIRED_FIELDS 全部
+        // 在 facts.fields 上逐字比对，天然蕴含 !missingFacts，这里显式落在
+        // businessComplete 上。
+        const originalAuthorityApplies = businessComplete && originalAuthority(kind, facts, this.deps.userMessages());
         // Rule 13: the audit records the authorization source. Precedence:
         // the most immediate source wins; a two-model agreement outranks the
         // passive grants; 'confirmed' means the user clicked a card for THIS
         // action (requestId exists). POO-477 adds the model's execute reasons
-        // (model:browse / model:allow-all-other / model:grant:session /
-        // model:grant:forever) at the tail — the model only rules on external
-        // 'unknown' kinds, which none of the earlier sources can cover (they
-        // all require kind 'local').
-        const grantReason: 'permission_mode' | 'session_grant' | 'turn_grant' | 'two_model_agreement' | 'model:browse' | 'model:allow-all-other' | 'model:grant:session' | 'model:grant:forever' | undefined = agreementAuto ? 'two_model_agreement' : modeFree ? 'permission_mode' : sessionGranted ? 'session_grant' : turnGrant ? 'turn_grant' : externalModelGrantReason;
+        // (model:browse / model:other:allow-all / model:grant:session /
+        // model:grant:forever) at the tail — every EXTERNAL action is ruled by
+        // the model first (review P1-1), and none of the earlier sources can
+        // cover an external action (they all require kind 'local').
+        const grantReason: 'permission_mode' | 'session_grant' | 'turn_grant' | 'two_model_agreement' | 'model:browse' | 'model:other:allow-all' | 'model:grant:session' | 'model:grant:forever' | undefined = agreementAuto ? 'two_model_agreement' : modeFree ? 'permission_mode' : sessionGranted ? 'session_grant' : turnGrant ? 'turn_grant' : externalModelGrantReason;
         const digest = browserActionDigest({ scope, parts, facts: digestFacts(facts), userSource, policyVersion: policy.configVersion, policyDigest: policy.policyDigest });
         // Business identity survives redirects; an uncertain dispatch cannot be retried as a new click.
         // A dangerous 'local' action never dedupes across occurrences — each click
@@ -943,13 +958,14 @@ export class BrowserActionAuthorization {
             // POO-400: an agreement auto-execution skips the card entirely;
             // the forced card and every non-ordinary kind still ask. Local
             // grants/modes/freedoms behave exactly as before (rule 1).
-            // POO-477: an external 'unknown' action the MODEL executed (black
-            // -list clean, or a remembered grant / allow-all OTHER) skips the
-            // card too — an agreement-forced card still wins (act explicitly
-            // asked for the user; 协商通道照旧). The credential override is the
-            // one ordinary-path exception: the model's credential card shows
-            // even though kindOf said ordinary (spec §1 前六项每次问).
-            if (!agreementAuto && (agreementForcedCard || (kind !== 'ordinary' && !externalModelAuto) || (externalCredentialOverride && externalModelDecision?.kind === 'card')) && !turnGrant && !modeFree && !sessionGranted && !originalAuthority(kind, facts, this.deps.userMessages())) {
+            // POO-477（审查 P1-1）: an external action the MODEL executed
+            // (browse / allow-all OTHER / a remembered grant) skips the card —
+            // an agreement-forced card still wins (act explicitly asked for the
+            // user; 协商通道照旧), and a MODEL CARD asks with the business face
+            // when the business fields are complete, the external face otherwise.
+            // originalAuthority survives the model card on complete business
+            // facts (POO-113, audited as confirmed).
+            if (!agreementAuto && (agreementForcedCard || (kind !== 'ordinary' && !externalModelAuto) || externalModelCard) && !turnGrant && !modeFree && !sessionGranted && !originalAuthorityApplies) {
                 requestId = 'browser-action-' + randomUUID();
                 await audit('confirmation_requested');
                 assertNotCancelled();
@@ -1027,7 +1043,7 @@ export class BrowserActionAuthorization {
                     throw Error('Browser action or policy changed before dispatch; nothing was executed');
                 }
                 this.deps.assertCurrent(scope);
-                await audit('dispatching', grantReason ?? (requestId ? 'confirmed' : undefined));
+                await audit('dispatching', grantReason ?? (requestId || originalAuthorityApplies ? 'confirmed' : undefined));
                 assertNotCancelled();
                 this.deps.assertCurrent(scope);
                 if (browserActionDigest(parts)!==auditBase.commandDigest || browserActionDigest(this.deps.userMessages()) !== userSource)
@@ -1040,7 +1056,7 @@ export class BrowserActionAuthorization {
                 this.dispatches.add(controller);
                 try {
                     const result = await dispatch(latestFacts, { id: randomUUID(), issuedAt: Date.now(), expiresAt: Date.now() + 120000, scope, signal: controller.signal });
-                    await audit('dispatched', grantReason ?? (requestId ? 'confirmed' : undefined));
+                    await audit('dispatched', grantReason ?? (requestId || originalAuthorityApplies ? 'confirmed' : undefined));
                     return result;
                 }
                 catch (e) {

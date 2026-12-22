@@ -25,6 +25,7 @@ type AuthzHints = { grant: { session: boolean; forever: boolean }; deniedThisTur
 interface WiringOptions {
 	mode?: PermissionMode | undefined
 	hints?: () => AuthzHints
+	userText?: string
 }
 
 function wiringFixture(options: WiringOptions = {}) {
@@ -45,7 +46,7 @@ function wiringFixture(options: WiringOptions = {}) {
 		audit: event => { audits.push(event as unknown as Record<string, unknown>) },
 		scope: () => ({ ...scope }), assertCurrent: () => {},
 		facts: async () => structuredClone(facts), policy: async () => structuredClone(policy),
-		userMessages: () => [{ id: 'user', text: '查看面板' }],
+		userMessages: () => [{ id: 'user', text: options.userText ?? '查看面板' }],
 		confirm: r => { request = r },
 		permissionMode: () => options.mode,
 		authzSignalHints: options.hints,
@@ -56,6 +57,8 @@ function wiringFixture(options: WiringOptions = {}) {
 		get request() { return request }, get effects() { return effects },
 		setFacts(mutate: (f: BrowserActionFacts) => void) { mutate(facts) },
 		clearRequest() { request = undefined },
+		/** 开启后台自动执行开关（协商通道两档位用例用）。 */
+		enableAutoAccept() { policy.policy.autoAcceptEnabled = true; policy.policyDigest = browserActionDigest(policy.policy) },
 		dispatch: async () => ++effects,
 	}
 }
@@ -74,13 +77,13 @@ function auditOf(f: ReturnType<typeof wiringFixture>, result: string): Record<st
 }
 
 describe('POO-477 external unknown 路径由判定模型裁决', () => {
-	test('完全访问：认不出的 drag 无卡执行，审计 model:allow-all-other（黑名单制放行 OTHER）', async () => {
+	test('完全访问：认不出的 drag 无卡执行，审计 model:other:allow-all（黑名单制放行 OTHER）', async () => {
 		const f = wiringFixture({ mode: 'allow-all' })
 		expect(await f.auth.perform(['drag', '@e1', '@e2'], f.dispatch)).toBe(1)
 		expect(f.request).toBeUndefined()
 		expect(f.effects).toBe(1)
-		expect(auditOf(f, 'dispatching')).toMatchObject({ reason: 'model:allow-all-other', reasonKey: 'other:allow-all' })
-		expect(auditOf(f, 'dispatched')).toMatchObject({ reason: 'model:allow-all-other' })
+		expect(auditOf(f, 'dispatching')).toMatchObject({ reason: 'model:other:allow-all', reasonKey: 'other:allow-all' })
+		expect(auditOf(f, 'dispatched')).toMatchObject({ reason: 'model:other:allow-all' })
 	})
 
 	test('完全访问：evaluate 首次出卡（任意脚本＝黑名单可记项），审计带 reasonKey 与命中项', async () => {
@@ -225,5 +228,279 @@ describe('POO-477 external unknown 路径由判定模型裁决', () => {
 		makeLocal(h)
 		await expect(h.auth.perform(['drag', '@e1', '@e2'], h.dispatch)).rejects.toThrow('consequence unclear')
 		expect(h.request).toBeUndefined()
+	})
+})
+
+// ---------------------------------------------------------------------------
+// POO-477 审查修复钉子：P1-1 模型接管范围扩大（external 一律先咨询模型）/
+// P1-2 协商不得越过模型 / P1-3③ 即将输入的值在核心信号处判凭证 /
+// P1-4 containerText 收窄的模型侧效果 / P2-4 WIRE-02 串联场景。
+// ---------------------------------------------------------------------------
+describe('POO-477 审查修复 P1-1：规格词目标完全访问下全部出卡', () => {
+	/** 出卡并拒绝的公共流程：断言卡面与审计理由后拒绝，动作不得派发。 */
+	const expectCard = async (f: ReturnType<typeof wiringFixture>, run: Promise<unknown>, expected: Record<string, unknown>) => {
+		const req = await pending(f)
+		expect(f.effects).toBe(0)
+		expect(req.browserAction.card?.variant).toBe('external')
+		expect(auditOf(f, 'confirmation_requested')).toMatchObject(expected)
+		f.auth.resolve(req.requestId, f.scope, { allowed: false, actionDigest: req.actionDigest })
+		await expect(run).rejects.toThrow('denied')
+	}
+
+	test('链接「立即充值」（a+http）完全访问出资金卡：浏览放行不再盖过规格词', async () => {
+		const f = wiringFixture({ mode: 'allow-all' })
+		f.setFacts(f2 => {
+			f2.tag = 'a'; f2.role = ''; f2.href = 'https://app.example.test/recharge'
+			f2.display = { pageTitle: '面板', targetLabel: '立即充值' }
+		})
+		await expectCard(f, f.auth.perform(['click', '@e1'], f.dispatch), { reasonKey: 'blacklist:funds', blacklistItem: 'funds', matchedWord: '充值', matchedList: 'funds' })
+	})
+
+	test('图标链接 href=/recharge（无可读文字）完全访问出资金卡（href 并入线索）', async () => {
+		const f = wiringFixture({ mode: 'allow-all' })
+		f.setFacts(f2 => {
+			f2.tag = 'a'; f2.role = ''; f2.href = 'https://app.example.test/recharge'; f2.name = ''
+			f2.display = { pageTitle: '面板', targetLabel: '' }
+		})
+		await expectCard(f, f.auth.perform(['click', '@e1'], f.dispatch), { reasonKey: 'blacklist:funds', matchedWord: 'recharge', matchedList: 'funds' })
+	})
+
+	test('链接「退订」完全访问出删除卡（退订在删除词表）', async () => {
+		const f = wiringFixture({ mode: 'allow-all' })
+		f.setFacts(f2 => {
+			f2.tag = 'a'; f2.role = ''; f2.href = 'https://app.example.test/settings/emails'
+			f2.display = { pageTitle: '设置', targetLabel: '退订' }
+		})
+		await expectCard(f, f.auth.perform(['click', '@e1'], f.dispatch), { reasonKey: 'blacklist:destructive', matchedWord: '退订', matchedList: 'destructive' })
+	})
+
+	test('标签页「退款记录」（role=tab）完全访问出资金卡：tab 浏览放行不再盖过规格词', async () => {
+		const f = wiringFixture({ mode: 'allow-all' })
+		f.setFacts(f2 => {
+			f2.role = 'tab'; f2.href = ''
+			f2.display = { pageTitle: '订单中心', targetLabel: '退款记录' }
+		})
+		await expectCard(f, f.auth.perform(['click', '@e1'], f.dispatch), { reasonKey: 'blacklist:funds', matchedWord: '退款', matchedList: 'funds' })
+	})
+
+	test('输入框值含「清空购物车」完全访问出删除卡：kindOf ordinary 的干净输入也到得了模型', async () => {
+		const f = wiringFixture({ mode: 'allow-all' })
+		f.setFacts(f2 => {
+			f2.tag = 'input'; f2.role = ''; f2.inputType = 'text'
+			f2.display = { pageTitle: '购物车', targetLabel: '备注' }
+		})
+		await expectCard(f, f.auth.perform(['fill', '@e1', '清空购物车'], f.dispatch), { reasonKey: 'blacklist:destructive', matchedWord: '清空', matchedList: 'destructive' })
+	})
+
+	test('navigate /recharge 完全访问出网址卡（dangerousUrl，词与清单随命中记录）', async () => {
+		const f = wiringFixture({ mode: 'allow-all' })
+		await expectCard(f, f.auth.perform(['navigate', 'https://app.example.test/recharge'], f.dispatch), { reasonKey: 'blacklist:dangerousUrl', blacklistItem: 'dangerousUrl', matchedWord: 'recharge', matchedList: 'funds' })
+	})
+
+	test('fill 16 位连续数字：即将输入的值在核心信号构造处判凭证（display 无线索也出卡）', async () => {
+		// P1-3③：探测只能看到旧值，正在输入的卡号由授权核心对 inputValue 判
+		// /^\d{16,19}$/ —— 无任何 display 凭证线索的干净 fill 也被凭证黑名单接住。
+		const f = wiringFixture({ mode: 'allow-all' })
+		f.setFacts(f2 => {
+			f2.tag = 'input'; f2.role = ''; f2.inputType = 'text'
+			f2.display = { pageTitle: '结账', targetLabel: '收件地址' }
+		})
+		await expectCard(f, f.auth.perform(['fill', '@e1', '4111111111111111'], f.dispatch), { reasonKey: 'blacklist:credential', blacklistItem: 'credential' })
+	})
+
+	test('「保存」完整要素完全访问下不再出业务卡（Q7）：豁免运营词 → OTHER → 黑名单制放行', async () => {
+		const f = wiringFixture({ mode: 'allow-all' })
+		f.setFacts(f2 => {
+			f2.name = '保存'; f2.formText = 'Save draft'; f2.fields = { objectId: 'draft-1' }
+			f2.display = { pageTitle: '文档', targetLabel: '保存' }
+		})
+		expect(await f.auth.perform(['click', '@e1'], f.dispatch)).toBe(1)
+		expect(f.request).toBeUndefined()
+		expect(f.effects).toBe(1)
+		expect(auditOf(f, 'dispatching')).toMatchObject({ reason: 'model:other:allow-all' })
+	})
+
+	test('「发送」完整要素出可记卡语义：业务卡面仍 once，判定与审计按模型（outbound 可记项）', async () => {
+		const f = wiringFixture({ mode: 'allow-all' })
+		f.setFacts(f2 => {
+			f2.name = '发送'; f2.formText = '发送'; f2.fields = { recipient: 'Ann', content: 'hello' }
+			f2.display = { pageTitle: '消息', targetLabel: '发送' }
+		})
+		const run = f.auth.perform(['click', '@e1'], f.dispatch)
+		const req = await pending(f)
+		expect(f.effects).toBe(0)
+		// 业务要素齐全 → 业务卡面；scope 仍是 once（记住授权的写入与卡面按钮扩展在 POO-472）。
+		expect(req.browserAction.card?.variant).toBe('business')
+		expect(req.browserAction.card?.scope).toBe('once')
+		expect(req.browserAction.card?.main).toEqual({ key: 'send', recipient: 'Ann' })
+		expect(auditOf(f, 'confirmation_requested')).toMatchObject({ reasonKey: 'blacklist:outbound', blacklistItem: 'outbound', matchedWord: '发送', matchedList: 'outbound' })
+		f.auth.resolve(req.requestId, f.scope, { allowed: false, actionDigest: req.actionDigest })
+		await expect(run).rejects.toThrow('denied')
+	})
+
+	test('originalAuthority 在模型 card 之后、业务要素齐全时仍生效：直接派发，审计 confirmed', async () => {
+		// POO-113 语义保持：用户原话的完整支付模板授权压过模型的资金卡。
+		const f = wiringFixture({ mode: 'allow-all', userText: '支付订单 POO-113-100 给 Merchant 金额100 CNY' })
+		f.setFacts(f2 => {
+			f2.name = '支付'; f2.formText = 'Pay order'
+			f2.fields = { orderId: 'POO-113-100', recipient: 'Merchant', amount: '100', currency: 'CNY' }
+			f2.display = { pageTitle: '订单', targetLabel: '支付' }
+		})
+		expect(await f.auth.perform(['click', '@e1'], f.dispatch)).toBe(1)
+		expect(f.request).toBeUndefined()
+		expect(f.effects).toBe(1)
+		expect(auditOf(f, 'dispatching')).toMatchObject({ reason: 'confirmed' })
+	})
+
+	test('React 委托监听 + 结算表单：containerText 收窄后完全访问放行（不再因表单文字误问）', async () => {
+		// P1-4：hasInlineMutation 的祖先/window 委托监听曾把整块 form 文字塞进
+		// containerText —— 结算表单里的 提交订单 资金词在完全访问也误问。收窄后
+		// containerText 为空：模型按 OTHER 判（有委托监听不算干净输入），完全访问放行。
+		const f = wiringFixture({ mode: 'allow-all' })
+		f.setFacts(f2 => {
+			f2.tag = 'input'; f2.role = ''; f2.inputType = 'text'
+			f2.hasInlineMutation = true; f2.formText = '收货信息 提交订单'
+			f2.display = { pageTitle: '结算', targetLabel: '收货地址' }
+		})
+		expect(await f.auth.perform(['fill', '@e1', '北京市海淀区'], f.dispatch)).toBe(1)
+		expect(f.request).toBeUndefined()
+		expect(f.effects).toBe(1)
+		expect(auditOf(f, 'dispatching')).toMatchObject({ reason: 'model:other:allow-all' })
+	})
+
+	test('form 带 onsubmit 属性：containerText=表单文字含「支付」→ 完全访问也出资金卡', async () => {
+		// P1-4 (b)：真实自动提交信号（内联 onsubmit）才取 form 文字 —— 资金词每次问。
+		const f = wiringFixture({ mode: 'allow-all' })
+		f.setFacts(f2 => {
+			f2.name = '提交订单'; f2.formText = '收银台 订单金额 100 元 支付'
+			f2.display = { pageTitle: '收银台', targetLabel: '提交订单', containerText: '收银台 订单金额 100 元 支付' }
+		})
+		await expectCard(f, f.auth.perform(['click', '@e1'], f.dispatch), { reasonKey: 'blacklist:funds', matchedWord: '支付', matchedList: 'funds' })
+	})
+
+	test('「确定」+ 对话框文字「删除此项目？」→ destructive 卡（词边界确认类 + dialog 文字）', async () => {
+		const f = wiringFixture({ mode: 'allow-all' })
+		f.setFacts(f2 => {
+			f2.display = { pageTitle: '确认', targetLabel: '确定', containerText: '删除此项目？' }
+		})
+		await expectCard(f, f.auth.perform(['click', '@e1'], f.dispatch), { reasonKey: 'blacklist:destructive', matchedWord: '删除', matchedList: 'destructive' })
+	})
+})
+
+// ---------------------------------------------------------------------------
+// P2-4：WIRE-02 串联场景 —— 探测→模型→卡/放行 全链的外网轨迹（线索来自探测
+// 形态：图标类/对话框文字/label 标注/链接地址/输入值）。
+// ---------------------------------------------------------------------------
+describe('POO-477 审查修复 P2-4：WIRE-02 串联场景', () => {
+	test('trash 图标按钮（svg title=删除 + use href 线索）→ destructive 卡', async () => {
+		const f = wiringFixture({ mode: 'allow-all' })
+		f.setFacts(f2 => {
+			f2.name = ''; f2.href = ''
+			f2.display = { pageTitle: '列表', targetLabel: '', iconClueText: 'icon-btn #trash-symbol' }
+		})
+		const run = f.auth.perform(['click', '@e1'], f.dispatch)
+		const req = await pending(f)
+		expect(f.effects).toBe(0)
+		expect(req.browserAction.card?.variant).toBe('external')
+		expect(auditOf(f, 'confirmation_requested')).toMatchObject({ reasonKey: 'blacklist:destructive', matchedWord: 'trash', matchedList: 'destructive' })
+		f.auth.resolve(req.requestId, f.scope, { allowed: false, actionDigest: req.actionDigest })
+		await expect(run).rejects.toThrow('denied')
+	})
+
+	test('对话框「确定」（对话框文字=「清空浏览记录？」）→ destructive 卡', async () => {
+		const f = wiringFixture({ mode: 'allow-all' })
+		f.setFacts(f2 => {
+			f2.display = { pageTitle: '历史', targetLabel: '确定', containerText: '清空浏览记录？' }
+		})
+		const run = f.auth.perform(['click', '@e1'], f.dispatch)
+		const req = await pending(f)
+		expect(f.effects).toBe(0)
+		expect(req.browserAction.card?.variant).toBe('external')
+		expect(auditOf(f, 'confirmation_requested')).toMatchObject({ reasonKey: 'blacklist:destructive', matchedWord: '清空', matchedList: 'destructive' })
+		f.auth.resolve(req.requestId, f.scope, { allowed: false, actionDigest: req.actionDigest })
+		await expect(run).rejects.toThrow('denied')
+	})
+
+	test('银行卡号栏（label「银行卡号」标注）fill → credential 卡（每次问）', async () => {
+		const f = wiringFixture({ mode: 'allow-all' })
+		f.setFacts(f2 => {
+			f2.tag = 'input'; f2.role = ''; f2.inputType = 'text'; f2.name = 'bank-card-no'
+			f2.display = { pageTitle: '结账', targetLabel: '银行卡号', isCredentialTarget: true }
+		})
+		const run = f.auth.perform(['fill', '@e1', '6222020200112233'], f.dispatch)
+		const req = await pending(f)
+		expect(f.effects).toBe(0)
+		expect(req.browserAction.card?.variant).toBe('external')
+		expect(auditOf(f, 'confirmation_requested')).toMatchObject({ reasonKey: 'blacklist:credential', blacklistItem: 'credential' })
+		f.auth.resolve(req.requestId, f.scope, { allowed: false, actionDigest: req.actionDigest })
+		await expect(run).rejects.toThrow('denied')
+	})
+
+	test('svg title=删除 的图标按钮（名字算全后 targetText 非空）→ destructive 卡', async () => {
+		// P2-2：button>svg>title / svg aria-label / button>img[alt] 并入名字计算
+		// 后，无直接文字的图标按钮 targetText 非空并参与词表匹配（探测侧钉在
+		// browser-cdp.test.ts；此处钉模型侧：名字=删除 → 删除词表 → destructive）。
+		const f = wiringFixture({ mode: 'allow-all' })
+		f.setFacts(f2 => {
+			f2.name = ''
+			f2.display = { pageTitle: '列表', targetLabel: '删除', iconClueText: '#trash-symbol' }
+		})
+		const run = f.auth.perform(['click', '@e1'], f.dispatch)
+		const req = await pending(f)
+		expect(f.effects).toBe(0)
+		expect(req.browserAction.card?.variant).toBe('external')
+		expect(auditOf(f, 'confirmation_requested')).toMatchObject({ reasonKey: 'blacklist:destructive', matchedWord: '删除', matchedList: 'destructive' })
+		f.auth.resolve(req.requestId, f.scope, { allowed: false, actionDigest: req.actionDigest })
+		await expect(run).rejects.toThrow('denied')
+	})
+})
+
+// ---------------------------------------------------------------------------
+// P1-2：协商不得越过模型 —— 模型裁决为 card 时 act auto 一律不自动执行；
+// 模型 execute（browse）时协商通道照旧。
+// ---------------------------------------------------------------------------
+describe('POO-477 审查修复 P1-2：协商 auto 遇模型出卡', () => {
+	test('act auto + 「退款」按钮 → 模型 funds → 不自动执行、出卡（完全访问档）', async () => {
+		const f = wiringFixture({ mode: 'allow-all' })
+		f.enableAutoAccept()
+		f.setFacts(f2 => {
+			f2.display = { pageTitle: '订单', targetLabel: '退款' }
+		})
+		const run = f.auth.perform(['click', '@e1'], f.dispatch, { automatic: true, agreement: 'auto' })
+		const req = await pending(f)
+		expect(f.effects).toBe(0)
+		expect(req.browserAction.card?.variant).toBe('external')
+		expect(auditOf(f, 'confirmation_requested')).toMatchObject({ reasonKey: 'blacklist:funds', matchedWord: '退款', matchedList: 'funds' })
+		f.auth.resolve(req.requestId, f.scope, { allowed: false, actionDigest: req.actionDigest })
+		await expect(run).rejects.toThrow('denied')
+	})
+
+	test('act auto + 「退款」按钮 → 模型 funds → 不自动执行、出卡（询问档）', async () => {
+		const f = wiringFixture({ mode: 'ask' })
+		f.enableAutoAccept()
+		f.setFacts(f2 => {
+			f2.display = { pageTitle: '订单', targetLabel: '退款' }
+		})
+		const run = f.auth.perform(['click', '@e1'], f.dispatch, { automatic: true, agreement: 'auto' })
+		const req = await pending(f)
+		expect(f.effects).toBe(0)
+		expect(req.browserAction.card?.variant).toBe('external')
+		expect(auditOf(f, 'confirmation_requested')).toMatchObject({ reasonKey: 'blacklist:funds' })
+		f.auth.resolve(req.requestId, f.scope, { allowed: false, actionDigest: req.actionDigest })
+		await expect(run).rejects.toThrow('denied')
+	})
+
+	test('act auto + 模型 browse（打开详情）→ 照旧自动执行，审计 two_model_agreement', async () => {
+		for (const mode of ['allow-all', 'ask'] as const) {
+			const f = wiringFixture({ mode })
+			f.enableAutoAccept()
+			f.setFacts(f2 => {
+				f2.display = { pageTitle: '项目', targetLabel: '打开项目详情' }
+			})
+			expect(await f.auth.perform(['click', '@e1'], f.dispatch, { automatic: true, agreement: 'auto' })).toBe(1)
+			expect(f.request).toBeUndefined()
+			expect(f.effects).toBe(1)
+			expect(auditOf(f, 'dispatching')).toMatchObject({ reason: 'two_model_agreement' })
+		}
 	})
 })
