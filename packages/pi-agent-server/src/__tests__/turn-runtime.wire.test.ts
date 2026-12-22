@@ -5,24 +5,33 @@
  * thinking-level-compaction.wire.test.ts (real subprocess, Bun.serve
  * upstream, compaction requests identified by pi's SUMMARIZATION_SYSTEM_PROMPT).
  *
- * Contracts pinned here (plan §4 unit 3):
+ * Contracts pinned here (plan §4 unit 3 + POO-479 review round):
  *  - the compaction THRESHOLD at four usage points (130,978 / 131,100 /
  *    151,000 / 171,000 against window 147456 → threshold 131,072): below it
  *    the next turn sends directly; above it the turn runtime PRE-SENDS a
  *    compaction first (the engine is pinned OFF and fires nothing);
- *  - TRUE overflow (error matches the SDK word list AND usage near the
- *    window) → drop trailing error assistant → compact → drop again →
- *    agent.continue() → the turn COMPLETES with overflowResends=1;
- *  - a failed RECOVERY compaction on a true overflow → `compaction_failed`,
- *    and the next message still works;
- *  - the post-compaction reply not starting within compactResendStartTimeoutMs
- *    → `no_response` (the reply is judged, not the socket — see
- *    turn-state-machine.ts resend-start semantics);
+ *  - the review-B1 judgment-baseline invariant: a reply AFTER a compaction
+ *    (pre-send W8, recovery resend W9, length stop W10) is still judged —
+ *    the verdict set is re-anchored because compact() rebuilds agent state;
+ *  - the finalized overflow rule BOTH halves end to end: true overflow
+ *    (word list + proximity) recovers once (W9); word list without
+ *    proximity → plain error, no compaction (W13); a fresh pre-send
+ *    compaction makes the stale usage evidence ineligible (W2);
+ *  - a failed RECOVERY compaction on a true overflow → `compaction_failed`
+ *    with the trace on reasons (W3), a failed PRE-SEND compaction still
+ *    sends with the trace on reasons (W14);
+ *  - post-compaction silence: the request was issued → the first-event
+ *    watchdog ends the turn (review I3 narrowed the 10s resend-start timer
+ *    to the compaction-end → request-issue gap) (W4);
  *  - first-event watchdog (request issued, silence) → `no_response`, with
- *    NO automatic resend (plan §7 ruling #1: exactly one upstream request);
- *  - stream-idle watchdog (data then silence) → `stalled`;
+ *    NO automatic resend (plan §7 ruling #1: exactly one upstream request) (W5);
+ *  - stream-idle watchdog (data then silence) → `stalled` (W6);
  *  - a long TOOL execution arms nothing: the turn completes even when the
- *    tool takes longer than the tightened watchdog constants;
+ *    tool takes longer than the tightened watchdog constants (W7);
+ *  - user abort mid-request (W11) and mid-COMPACTION (W12): exactly one
+ *    polo_turn_end(aborted) + one agent_end, no further requests;
+ *  - a queued turn aborted BEFORE admission ends exactly once through the
+ *    legacy exit: admitted > polo_turn_end(error) > error > agent_end (W15, review I2);
  *  - order contract on every turn: polo_turn_status(admitted) first,
  *    exactly ONE polo_turn_end, released BEFORE the final agent_end, and
  *    mid-turn agent_ends are suppressed (exactly one agent_end per turn).
@@ -51,11 +60,11 @@ const isStreamingRequest = (body: any) => body?.stream === true
 /** openai-completions usage the SDK will read as totalTokens = P + C. */
 const usage = (totalTokens: number) => ({ prompt_tokens: totalTokens - 4, completion_tokens: 4 })
 
-function sseStop(text: string, totalTokens: number): string {
-  const chunk = (delta: unknown, finish: string | null, withUsage?: unknown) =>
-    `data: ${JSON.stringify({ id: 'c1', object: 'chat.completion.chunk', created: 1, model: 'm', ...(withUsage ? { usage: withUsage } : {}), choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`
+function sseStop(text: string, totalTokens: number, finish = 'stop'): string {
+  const chunk = (delta: unknown, finishReason: string | null, withUsage?: unknown) =>
+    `data: ${JSON.stringify({ id: 'c1', object: 'chat.completion.chunk', created: 1, model: 'm', ...(withUsage ? { usage: withUsage } : {}), choices: [{ index: 0, delta, finish_reason: finishReason }] })}\n\n`
   return chunk({ role: 'assistant', content: text }, null)
-    + chunk({}, 'stop', usage(totalTokens))
+    + chunk({}, finish, usage(totalTokens))
     + 'data: [DONE]\n\n'
 }
 
@@ -106,8 +115,10 @@ interface WireIo {
   promptTurn: (label: string, message?: string) => Promise<{ turnId: string; events: Outbound[] }>
   /** Sends the prompt without waiting for the end (for mid-turn exchanges). */
   startTurn: (label: string, message?: string) => { turnId: string; done: Promise<{ events: Outbound[] }> }
-  /** Sends raw protocol messages (register_tools …). */
+  /** Sends raw protocol messages (register_tools, abort …). */
   send: (msg: unknown) => void
+  /** Waits for an outbound protocol message matching the predicate. */
+  waitFor: (pred: (m: Outbound) => boolean, ms?: number) => Promise<Outbound>
   /** Waits for a tool_execute_request and returns its requestId. */
   waitForToolRequest: () => Promise<string>
   captured: () => Captured[]
@@ -184,14 +195,19 @@ async function withWireWorker(options: WorkerOptions, run: (io: WireIo) => Promi
   const send = (msg: unknown) => child.stdin.write(JSON.stringify(msg) + '\n')
   const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
   const waitFor = async (pred: (m: Outbound) => boolean, ms = 60_000): Promise<Outbound> => {
-    const start = outbound.length
     const t0 = Date.now()
     while (Date.now() - t0 < ms) {
-      for (let k = start; k < outbound.length; k++) if (pred(outbound[k]!)) return outbound[k]!
+      // Scan the WHOLE buffer every poll: several protocol messages can land
+      // between two waitFor calls (e.g. two turns ending back-to-back), so a
+      // "new arrivals only" cursor would miss already-buffered matches. Each
+      // harness serves ONE test with distinct canonicalTurnIds, so an older
+      // entry can only match when it IS the event this wait is for.
+      const hit = outbound.find(pred)
+      if (hit) return hit
       if (child.exitCode !== null) throw new Error(`worker exited early code=${child.exitCode}\n${stderr.join('').slice(-2500)}`)
       await sleep(20)
     }
-    throw new Error(`timeout; outbound types: ${outbound.map(o => o.type + (o.event ? ':' + o.event.type : '')).join(',')}\nstderr tail:\n${stderr.join('').slice(-2500)}`)
+    throw new Error(`timeout; outbound: ${outbound.map(o => o.type + (o.event ? ':' + o.event.type + ':' + String(o.canonicalTurnId).slice(0, 8) : '')).join(',')}\nstderr tail:\n${stderr.join('').slice(-2500)}`)
   }
 
   let turn = 10
@@ -218,6 +234,7 @@ async function withWireWorker(options: WorkerOptions, run: (io: WireIo) => Promi
       return { turnId: started.turnId, events: result.events }
     },
     send,
+    waitFor,
     waitForToolRequest: async (): Promise<string> => {
       const msg = await waitFor(m => m.type === 'tool_execute_request')
       return msg.requestId as string
@@ -318,82 +335,93 @@ test('W1 compaction threshold at four usage points: 130,978 sends directly; 131,
   })
 }, 180_000)
 
-test('W2 true overflow → drop error assistant → compact → resend → turn completes with overflowResends=1', async () => {
-  let overflowSeen = 0
+test('W2 an overflow-shaped error right after a FRESH pre-send compaction reads STALE usage → plain error, NO recovery (finalized rule + staleness guard)', async () => {
   let streamingRequests = 0
+  let summaryRequests = 0
   await withWireWorker({
-    contextWindow: 3000, // window − reserveTokens < 0 → any occupancy is "near the window"
+    contextWindow: 3000, // window − reserveTokens < 0 → any occupancy reading is "near"
     upstream: (body) => {
-      if (isCompactionRequest(body)) return summaryOkResponse()
+      if (isCompactionRequest(body)) {
+        summaryRequests++
+        return summaryOkResponse()
+      }
       streamingRequests++
-      // Warm-up streaming request replies normally; the NEXT streaming
-      // request (the overflow turn's own reply request) errors; anything
-      // after that is the recovery resend.
-      if (streamingRequests === 2) { overflowSeen++; return overflowResponse() }
-      return new Response(sseStop(streamingRequests <= 1 ? 'first ok' : 'recovered after compaction', streamingRequests <= 1 ? 100 : 120), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      // Warm-up replies normally; the overflow turn's own reply request
+      // errors with an overflow-shaped 400.
+      if (streamingRequests === 2) return overflowResponse()
+      return new Response(sseStop(streamingRequests <= 1 ? 'first ok' : 'never reached', streamingRequests <= 1 ? 100 : 100), { status: 200, headers: { 'content-type': 'text/event-stream' } })
     },
   }, async io => {
     await io.promptTurn('warm-up turn')
     const before = io.captured().length
-    const turn = await io.promptTurn('overflow turn')
-    // Two compactions this turn: the PRE-SEND one (usage 100 is already
-    // "near" the tiny window) AND the recovery one after the true overflow.
-    const end = expectTurnContract(turn.turnId, turn.events, 'completed', { overflowResends: 1, compactions: 2 })
+    const turn = await io.promptTurn('overflow turn after a fresh compaction')
+    // The turn's pre-send compaction ran (usage 100 is near the tiny window);
+    // the subsequent overflow-shaped error can only cite the PRE-compaction
+    // usage — the staleness guard forbids calling that "near the window", so
+    // the finalized rule surfaces the ORIGINAL error without recovery.
+    const end = expectTurnContract(turn.turnId, turn.events, 'error', { overflowResends: 0, compactions: 1 })
     expect(end.reasons).toContain('context_overflow')
     const captured = io.captured().slice(before)
-    expect(captured.filter(c => isStreamingRequest(c.body) && !isCompactionRequest(c.body)).length).toBe(2) // errored + resend
-    expect(captured.filter(c => isCompactionRequest(c.body)).length).toBe(2) // pre-send + recovery
-    expect(overflowSeen).toBe(1)
-    // The errored message_end is still forwarded mid-turn (status quo), the
-    // final assistant message_end carries the recovered reply.
-    const messageEnds = turn.events.filter(m => m.event?.type === 'message_end' && m.event.message?.role === 'assistant')
-    expect(messageEnds.some(m => m.event.message.stopReason === 'error')).toBe(true)
-    expect(messageEnds.at(-1)!.event.message.content?.[0]?.text).toBe('recovered after compaction')
+    expect(captured.filter(c => isStreamingRequest(c.body) && !isCompactionRequest(c.body)).length).toBe(1) // errored reply, NO resend
+    expect(summaryRequests).toBe(1) // only the pre-send compaction
   })
 }, 120_000)
 
-test('W3 recovery compaction fails on a true overflow → compaction_failed, and the next message still works', async () => {
+test('W3 (S5 shape) the RECOVERY compaction fails on a true overflow → compaction_failed, and the next message still works', async () => {
+  const FILLERS = 30
+  const OVERFLOW_MSG = 'OVERFLOW TURN ' + 'y'.repeat(524_000) // ~131k estimated tokens once in state
   let streamingRequests = 0
   let summaryRequests = 0
+  let overflowed = false
   await withWireWorker({
-    contextWindow: 3000,
+    contextWindow: 147_456,
     upstream: (body) => {
       if (isCompactionRequest(body)) {
         summaryRequests++
-        // Summary #1 = the overflow turn's PRE-SEND compaction (succeeds;
-        // a failed pre-send must NOT end the turn). Summary #2 = the
-        // RECOVERY compaction — THAT is the one that fails.
-        if (summaryRequests === 2) {
-          return new Response(JSON.stringify({ error: { message: 'summary backend exploded' } }), { status: 500, headers: { 'content-type': 'application/json', 'x-should-retry': 'false' } })
-        }
-        return summaryOkResponse()
+        // EVERY summary request fails — pre-send AND recovery alike.
+        return new Response(JSON.stringify({ error: { message: 'summary backend exploded' } }), { status: 500, headers: { 'content-type': 'application/json', 'x-should-retry': 'false' } })
       }
       streamingRequests++
-      if (streamingRequests === 2) return overflowResponse()
-      return new Response(sseStop(streamingRequests <= 1 ? 'first ok' : 'next message ok', streamingRequests <= 1 ? 100 : 140), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      // Only the FIRST transcript containing the huge message errors; the
+      // follow-up turn (still carrying it, compactions failed) replies fine.
+      if (JSON.stringify(body).includes('OVERFLOW TURN') && !overflowed) {
+        overflowed = true
+        return overflowResponse()
+      }
+      return new Response(sseStop(`reply ${streamingRequests} ${'x'.repeat(6000)}`, 100), { status: 200, headers: { 'content-type': 'text/event-stream' } })
     },
   }, async io => {
-    await io.promptTurn('warm-up turn')
-    const turn = await io.promptTurn('overflow turn with failing compaction')
-    // The turn's PRE-SEND compaction (summary #1) succeeds; the RECOVERY
-    // compaction (summary #2) is the one that fails → compaction_failed.
-    const end = expectTurnContract(turn.turnId, turn.events, 'compaction_failed', { overflowResends: 1, compactions: 1 })
+    for (let i = 0; i < FILLERS; i++) {
+      const filler = await io.promptTurn(`filler ${i}`)
+      expectTurnContract(filler.turnId, filler.events, 'completed')
+    }
+    const turn = await io.promptTurn('the overflowing turn', OVERFLOW_MSG)
+    // True overflow (word list + the huge message near the window) → recovery
+    // budget spent (overflowResends=1), the recovery compaction FAILS →
+    // compaction_failed (plan Q3; 真超窗且恢复整理失败).
+    const end = expectTurnContract(turn.turnId, turn.events, 'compaction_failed', { overflowResends: 1, compactions: 0 })
     expect(end.reasons).toContain('context_overflow')
-    // 下一条消息正常: pre-send compaction now succeeds and the reply arrives.
+    expect(end.reasons).toContain('compaction_failed') // review I4: the trace on reasons
+    // The follow-up turn still sees the overflow-shaped transcript (the
+    // failed recovery left it in place), so ITS pre-send compaction fires and
+    // fails too (send-anyway) — at least the recovery summary ran once.
+    expect(summaryRequests).toBeGreaterThanOrEqual(1)
+    // 下一条消息正常: the reply arrives despite the failed compactions.
     const next = await io.promptTurn('follow-up turn')
     expectTurnContract(next.turnId, next.events, 'completed')
   })
-}, 120_000)
+}, 240_000)
 
-test('W4 the post-compaction reply not starting within compactResendStartTimeoutMs → no_response', async () => {
+test('W4 the post-compaction reply request issued but silent → no_response via the first-event watchdog (review I3: the 10s resend-start timer only covers compaction end → request issue)', async () => {
   await withWireWorker({
     contextWindow: 147_456,
-    paramsOverride: { compactResendStartTimeoutMs: 1500, firstEventTimeoutMs: 60_000, streamIdleTimeoutMs: 600_000 },
+    paramsOverride: { compactResendStartTimeoutMs: 600_000, firstEventTimeoutMs: 2500, streamIdleTimeoutMs: 600_000 },
     upstream: (_body, index) => {
       if (isCompactionRequest(_body)) {
         return new Response(JSON.stringify({ id: 'c', object: 'chat.completion', created: 1, model: 'm', choices: [{ index: 0, message: { role: 'assistant', content: 'summary ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 3, total_tokens: 13 } }), { status: 200, headers: { 'content-type': 'application/json' } })
       }
-      // Turn 1 replies normally; turn 2's POST-COMPACTION reply never starts.
+      // Turn 1 replies normally; turn 2's POST-COMPACTION reply request is
+      // issued but never produces a single event.
       if (index === 0) return new Response(sseStop('first ok', 131_100), { status: 200, headers: { 'content-type': 'text/event-stream' } })
       return heldResponse()
     },
@@ -404,7 +432,9 @@ test('W4 the post-compaction reply not starting within compactResendStartTimeout
     const end = expectTurnContract(turn.turnId, turn.events, 'no_response')
     void end
     const elapsed = Date.now() - t0
-    // Fired by the 1.5s resend-start watchdog, not the 60s first-event one.
+    // The resend request IS issued within milliseconds of the compaction, so
+    // the I3-narrowed 10s resend-start gap is long gone; the silence after
+    // issuing belongs to the tightened 2.5s first-event watchdog.
     expect(elapsed).toBeLessThan(15_000)
     expect(elapsed).toBeGreaterThan(500)
   })
@@ -456,3 +486,279 @@ test('W7 a long tool execution arms nothing: the turn completes despite a tool s
     expectTurnContract(turn.turnId, turn.events, 'completed', { compactions: 0 })
   })
 }, 90_000)
+
+// ---------------------------------------------------------------------------
+// Review round (POO-479 B1/I2/I4) — the judgment baseline after compactions,
+// the exactly-once contract on the legacy exits, and the abort/word-list
+// shapes end to end.
+// ---------------------------------------------------------------------------
+
+test('W8 (B1) long-session loop: pre-send compaction keeps judging THIS turn — the reply is judged completed and the request SHRINKS', async () => {
+  const WINDOW = 147_456 // threshold 131,072
+  const FILLERS = 30 // ~1500 tokens of reply text per turn (chars/4)
+  let streamingRequests = 0
+  let lastFillerRequestMessages = 0
+  await withWireWorker({
+    contextWindow: WINDOW,
+    upstream: (body) => {
+      if (isCompactionRequest(body)) return summaryOkResponse()
+      streamingRequests++
+      if (streamingRequests <= FILLERS) {
+        const reported = streamingRequests === FILLERS ? 131_100 : 100
+        return new Response(sseStop(`reply ${streamingRequests} ${'x'.repeat(6000)}`, reported), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      }
+      return new Response(sseStop(`compacted-turn reply ${'x'.repeat(200)}`, 100), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    },
+  }, async io => {
+    // Record each filler reply request's message count at the transport.
+    const fillerCounts: number[] = []
+    for (let i = 0; i < FILLERS; i++) {
+      const before = io.captured().length
+      const filler = await io.promptTurn(`filler ${i}`)
+      expectTurnContract(filler.turnId, filler.events, 'completed')
+      const reply = io.captured().slice(before).filter(c => isStreamingRequest(c.body) && !isCompactionRequest(c.body))
+      expect(reply).toHaveLength(1)
+      fillerCounts.push(reply[0]!.body.messages.length as number)
+    }
+    lastFillerRequestMessages = fillerCounts.at(-1)!
+    // The compacted turn: pre-send compaction fires (usage 131,100 crossed the
+    // threshold). With the B1 re-anchor the NEW reply must still be judged.
+    const before = io.captured().length
+    const turn = await io.promptTurn('turn whose history gets compacted first')
+    expectTurnContract(turn.turnId, turn.events, 'completed', { compactions: 1 })
+    const captured = io.captured().slice(before)
+    // ONE compaction step; the POO-435 thinking pin may re-issue the summary
+    // request once on a long history, so accept 1-2 upstream summary calls.
+    const summaryRequests = captured.filter(c => isCompactionRequest(c.body))
+    expect(summaryRequests.length).toBeGreaterThanOrEqual(1)
+    expect(summaryRequests.length).toBeLessThanOrEqual(2)
+    const replies = captured.filter(c => isStreamingRequest(c.body) && !isCompactionRequest(c.body))
+    expect(replies).toHaveLength(1)
+    // The compacted request carries summary + recent tail — strictly smaller
+    // than the filler request it replaced.
+    expect(replies[0]!.body.messages.length as number).toBeLessThan(lastFillerRequestMessages)
+  })
+}, 240_000)
+
+test('W9 (B1) true overflow on a long session: recovery resend completes the turn with overflowResends=1 (S5 shape)', async () => {
+  const WINDOW = 147_456
+  const FILLERS = 30
+  const OVERFLOW_MSG = 'OVERFLOW TURN ' + 'y'.repeat(524_000) // ~131k estimated tokens once in state
+  let streamingRequests = 0
+  let overflowed = false
+  await withWireWorker({
+    contextWindow: WINDOW,
+    upstream: (body) => {
+      if (isCompactionRequest(body)) return summaryOkResponse()
+      streamingRequests++
+      if (JSON.stringify(body).includes('OVERFLOW TURN') && !overflowed) {
+        overflowed = true
+        return overflowResponse()
+      }
+      return new Response(sseStop(`reply ${streamingRequests} ${'x'.repeat(6000)}`, 100), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    },
+  }, async io => {
+    for (let i = 0; i < FILLERS; i++) {
+      const filler = await io.promptTurn(`filler ${i}`)
+      expectTurnContract(filler.turnId, filler.events, 'completed')
+    }
+    const before = io.captured().length
+    const turn = await io.promptTurn('the overflowing turn', OVERFLOW_MSG)
+    // The recovery compaction rebuilds agent state; WITHOUT the B1 re-anchor
+    // the resent reply lands below the old judgment baseline and the turn is
+    // misjudged no_response (the reviewer's S5 failure shape).
+    const end = expectTurnContract(turn.turnId, turn.events, 'completed', { overflowResends: 1, compactions: 1 })
+    expect(end.reasons).toContain('context_overflow')
+    const captured = io.captured().slice(before)
+    const replies = captured.filter(c => isStreamingRequest(c.body) && !isCompactionRequest(c.body))
+    expect(replies).toHaveLength(2) // errored + recovery resend
+    expect(captured.filter(c => isCompactionRequest(c.body))).toHaveLength(1)
+    // The user message is NOT re-sent/duplicated by the recovery.
+    const resend = replies[1]!.body.messages
+    const userMsgs = resend.filter((m: any) => m.role === 'user')
+    expect(userMsgs.filter((m: any) => JSON.stringify(m.content).includes('OVERFLOW TURN'))).toHaveLength(1)
+    expect(userMsgs.filter((m: any) => JSON.stringify(m.content).includes('OVERFLOW TURN')).length).toBe(
+      resend.filter((m: any) => m.role === 'user' && JSON.stringify(m.content).includes('OVERFLOW TURN')).length,
+    )
+    // The errored message_end is forwarded mid-turn; the FINAL assistant
+    // message_end carries the recovered reply.
+    const messageEnds = turn.events.filter(m => m.event?.type === 'message_end' && m.event.message?.role === 'assistant')
+    expect(messageEnds.some(m => m.event.message.stopReason === 'error')).toBe(true)
+    expect(messageEnds.at(-1)!.event.message.stopReason).toBe('stop')
+    expect(messageEnds.at(-1)!.event.message.content?.[0]?.text).toContain('reply')
+  })
+}, 240_000)
+
+test('W10 (B1) a length stop AFTER a compaction still classifies: incomplete + output_limit_text (the classification is no longer lost)', async () => {
+  const WINDOW = 147_456
+  const FILLERS = 30
+  let streamingRequests = 0
+  await withWireWorker({
+    contextWindow: WINDOW,
+    upstream: (body) => {
+      if (isCompactionRequest(body)) return summaryOkResponse()
+      streamingRequests++
+      if (streamingRequests <= FILLERS) {
+        const reported = streamingRequests === FILLERS ? 131_100 : 100
+        return new Response(sseStop(`filler ${streamingRequests} ${'x'.repeat(6000)}`, reported), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      }
+      // The compacted turn's reply hits the output limit WITH body text.
+      return new Response(sseStop('truncated reply ' + 'x'.repeat(6000), 200, 'length'), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    },
+  }, async io => {
+    for (let i = 0; i < FILLERS; i++) {
+      const filler = await io.promptTurn(`filler ${i}`)
+      expectTurnContract(filler.turnId, filler.events, 'completed')
+    }
+    const turn = await io.promptTurn('compacted turn truncated by length')
+    const end = expectTurnContract(turn.turnId, turn.events, 'incomplete', { compactions: 1 })
+    expect(end.reasons).toContain('output_limit_text')
+    expect(end.reasons).not.toContain('context_overflow')
+  })
+}, 240_000)
+
+test('W11 (I4) user abort while the model request is in flight: exactly one polo_turn_end(aborted) + one agent_end, content untouched, next turn fine', async () => {
+  let streamingRequests = 0
+  await withWireWorker({
+    contextWindow: 200_000,
+    upstream: () => {
+      streamingRequests++
+      return streamingRequests === 1 ? heldResponse() : new Response(sseStop('after abort ok', 100), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    },
+  }, async io => {
+    const started = io.startTurn('turn to abort')
+    await io.waitFor(() => io.captured().length >= 1)
+    await new Promise(resolve => setTimeout(resolve, 500))
+    io.send({ type: 'abort', canonicalTurnId: started.turnId })
+    const { events } = await started.done
+    expectTurnContract(started.turnId, events, 'aborted')
+    const turnEvents = events.filter(m => m.type === 'event' && m.canonicalTurnId === started.turnId)
+    // Nothing after the terminal, and no error event wiping the held content.
+    expect(turnEvents.at(-1)!.event.type).toBe('agent_end')
+    expect(io.outbound.filter(m => m.type === 'error' && m.canonicalTurnId === started.turnId)).toHaveLength(0)
+    // The session stays usable.
+    const next = await io.promptTurn('turn after abort')
+    expectTurnContract(next.turnId, next.events, 'completed')
+  })
+}, 120_000)
+
+test('W12 (I4) abort DURING the pre-send compaction: aborted once, the held summary dies, no reply request, next turn fine', async () => {
+  let streamingRequests = 0
+  let summaryRequests = 0
+  await withWireWorker({
+    contextWindow: 147_456,
+    upstream: (body) => {
+      if (isCompactionRequest(body)) {
+        summaryRequests++
+        return summaryRequests === 1 ? heldResponse() : summaryOkResponse()
+      }
+      streamingRequests++
+      return new Response(sseStop('ok', streamingRequests === 1 ? 131_100 : 100), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    },
+  }, async io => {
+    await io.promptTurn('turn that crosses the threshold')
+    const before = io.captured().length
+    const started = io.startTurn('turn whose compaction gets aborted')
+    await io.waitFor(() => io.captured().length > before && isCompactionRequest(io.captured().at(-1)!.body))
+    await new Promise(resolve => setTimeout(resolve, 300))
+    io.send({ type: 'abort', canonicalTurnId: started.turnId })
+    const { events } = await started.done
+    expectTurnContract(started.turnId, events, 'aborted')
+    await new Promise(resolve => setTimeout(resolve, 500))
+    const captured = io.captured().slice(before)
+    // The held summary is aborted, NOT retried, and the turn never replies.
+    expect(captured.filter(c => isCompactionRequest(c.body))).toHaveLength(1)
+    expect(captured.filter(c => isStreamingRequest(c.body) && !isCompactionRequest(c.body))).toHaveLength(0)
+    // The next turn compacts successfully and completes.
+    const next = await io.promptTurn('turn after compaction abort')
+    expectTurnContract(next.turnId, next.events, 'completed')
+  })
+}, 120_000)
+
+test('W13 (I4) overflow word-list hit WITHOUT window proximity → plain error, NO compaction (the finalized rule, second half)', async () => {
+  let streamingRequests = 0
+  await withWireWorker({
+    contextWindow: 200_000, // threshold 183,616 — the tiny usage is far away
+    upstream: (body) => {
+      if (isCompactionRequest(body)) return summaryOkResponse()
+      streamingRequests++
+      if (streamingRequests === 2) return overflowResponse()
+      return new Response(sseStop(streamingRequests <= 1 ? 'first ok' : 'unreachable', 100), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    },
+  }, async io => {
+    await io.promptTurn('warm-up turn')
+    const before = io.captured().length
+    const turn = await io.promptTurn('turn that hits the word list on a small context')
+    const end = expectTurnContract(turn.turnId, turn.events, 'error', { overflowResends: 0, compactions: 0 })
+    expect(end.reasons).toContain('context_overflow') // classified as overflow-shaped…
+    const captured = io.captured().slice(before)
+    expect(captured.filter(c => isCompactionRequest(c.body))).toHaveLength(0) // …but NOT compacted
+    expect(captured.filter(c => isStreamingRequest(c.body) && !isCompactionRequest(c.body))).toHaveLength(1) // no resend
+  })
+}, 120_000)
+
+test('W14 (I4) a FAILED pre-send compaction still sends: turn completes and polo_turn_end.reasons carries the compaction trace', async () => {
+  let summaryRequests = 0
+  let streamingRequests = 0
+  await withWireWorker({
+    contextWindow: 147_456,
+    upstream: (body) => {
+      if (isCompactionRequest(body)) {
+        summaryRequests++
+        return new Response(JSON.stringify({ error: { message: 'summary backend exploded' } }), { status: 500, headers: { 'content-type': 'application/json', 'x-should-retry': 'false' } })
+      }
+      streamingRequests++
+      return new Response(sseStop(`reply ${streamingRequests}`, streamingRequests === 1 ? 131_100 : 100), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    },
+  }, async io => {
+    await io.promptTurn('turn that crosses the threshold')
+    const turn = await io.promptTurn('turn whose pre-send compaction fails')
+    // Plan Q3: a failed PRE-SEND compaction never ends the turn — record and
+    // send anyway; the trace lives on reasons (review I4), not just stderr.
+    const end = expectTurnContract(turn.turnId, turn.events, 'completed', { compactions: 0 })
+    expect(end.reasons).toContain('compaction_failed')
+    expect(end.reasons).not.toContain('context_overflow')
+    expect(summaryRequests).toBe(1)
+    expect(streamingRequests).toBe(2) // both replies went out
+  })
+}, 120_000)
+
+test('W15 (I2) a queued turn aborted BEFORE admission still ends exactly once: admitted > polo_turn_end(error) > error > agent_end', async () => {
+  let streamingRequests = 0
+  await withWireWorker({
+    contextWindow: 200_000,
+    upstream: () => {
+      streamingRequests++
+      const n = streamingRequests
+      return new Promise<Response>(resolve => {
+        setTimeout(() => resolve(new Response(sseStop(`reply ${n}`, 100), { status: 200, headers: { 'content-type': 'text/event-stream' } })), n === 1 ? 1500 : 0)
+      })
+    },
+  }, async io => {
+    const a = uuid(10)
+    const b = uuid(11)
+    io.send({ type: 'prompt', id: 'pA', canonicalTurnId: a, message: 'hello A', systemPrompt: 'x' })
+    await new Promise(resolve => setTimeout(resolve, 500)) // A's request is in flight
+    io.send({ type: 'prompt', id: 'pB', canonicalTurnId: b, message: 'hello B', systemPrompt: 'x' })
+    await new Promise(resolve => setTimeout(resolve, 200))
+    io.send({ type: 'abort', canonicalTurnId: b }) // B is still queued behind A
+    await io.waitFor(m => m.type === 'event' && m.event?.type === 'agent_end' && m.canonicalTurnId === a)
+    await io.waitFor(m => m.type === 'event' && m.event?.type === 'agent_end' && m.canonicalTurnId === b)
+    await new Promise(resolve => setTimeout(resolve, 300))
+    const forB = io.outbound.filter(m => m.canonicalTurnId === b)
+    const kinds = forB.map(m => m.type === 'event' ? String(m.event?.type) : m.type)
+    // Exactly-once, in the plan order: polo_turn_end BEFORE the synthetic agent_end.
+    expect(kinds.filter(kind => kind === 'polo_turn_status')).toHaveLength(1)
+    expect(kinds.filter(kind => kind === 'polo_turn_end')).toHaveLength(1)
+    expect(kinds.filter(kind => kind === 'agent_end')).toHaveLength(1)
+    const end = forB.find(m => m.event?.type === 'polo_turn_end')!.event
+    expect(end.outcome).toBe('error')
+    expect(Array.isArray(end.reasons)).toBe(true)
+    expect(end.reasons.length).toBeGreaterThan(0)
+    expect(kinds.indexOf('polo_turn_end')).toBeLessThan(kinds.indexOf('agent_end'))
+    expect(forB.some(m => m.type === 'error')).toBe(true)
+    // A completed normally through the runtime.
+    const endA = io.outbound.filter(m => m.canonicalTurnId === a && m.event?.type === 'polo_turn_end').at(-1)!.event
+    expect(endA.outcome).toBe('completed')
+  })
+}, 120_000)

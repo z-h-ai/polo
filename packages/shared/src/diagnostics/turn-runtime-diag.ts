@@ -38,6 +38,54 @@ export function setTurnRuntimeDiagWriter(installed: TurnRuntimeDiagWriter | null
   writer = installed;
 }
 
+// --- stderr sink (review P3): consecutive same-kind events merge into ONE
+// line with a count. A poisoned hook fails once per provider event, which
+// would otherwise flood stderr with thousands of identical lines; a streak is
+// held and flushed when a different line arrives, at a 100-event cap, or at
+// process exit ('exit' also fires after an uncaught crash, so a streak is
+// never silently droppable). A normal turn has no hook failures → zero
+// lines. ---
+
+const STDERR_MERGE_CAP = 100;
+let pendingLine: string | null = null;
+let pendingCount = 0;
+let exitFlushInstalled = false;
+
+/** Writes the held streak (with its count); exported for the exit handlers and tests. */
+export function flushTurnRuntimeDiagStderr(): void {
+  if (pendingLine === null) return;
+  const line = pendingCount > 1
+    ? `${pendingLine.slice(0, -1)} (x${pendingCount})\n`
+    : pendingLine;
+  pendingLine = null;
+  pendingCount = 0;
+  try {
+    process.stderr.write(line);
+  } catch {
+    // stderr itself may be gone — drop.
+  }
+}
+
+function installExitFlush(): void {
+  if (exitFlushInstalled) return;
+  exitFlushInstalled = true;
+  process.once('beforeExit', flushTurnRuntimeDiagStderr);
+  process.once('exit', flushTurnRuntimeDiagStderr);
+}
+
+function writeStderrHookFailure(event: TurnRuntimeDiagEvent): void {
+  installExitFlush();
+  const line = `[turn-runtime] hook failed: ${event.hook}: ${event.reason}\n`;
+  if (pendingLine === line) {
+    pendingCount += 1;
+    if (pendingCount >= STDERR_MERGE_CAP) flushTurnRuntimeDiagStderr();
+    return;
+  }
+  flushTurnRuntimeDiagStderr();
+  pendingLine = line;
+  pendingCount = 1;
+}
+
 export function writeTurnRuntimeDiagEvent(event: TurnRuntimeDiagEvent): void {
   if (writer) {
     try {
@@ -48,9 +96,5 @@ export function writeTurnRuntimeDiagEvent(event: TurnRuntimeDiagEvent): void {
     return;
   }
   // No diag log in this process: stderr, always on (no environment gate).
-  try {
-    process.stderr.write(`[turn-runtime] hook failed: ${event.hook}: ${event.reason}\n`);
-  } catch {
-    // stderr itself may be gone — drop.
-  }
+  writeStderrHookFailure(event);
 }

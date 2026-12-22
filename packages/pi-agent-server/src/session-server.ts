@@ -28,6 +28,7 @@ import { PromptTurnContexts, createPiPromptEventDrain, type PromptTurnContext } 
 import { createPoloRetrySettingsManager } from './retry-policy.ts';
 import { createOutputLimitPolicy, installOutputLimitStream, type OutputLimitHooks } from './turn-runtime/output-limit.ts';
 import { DEFAULT_COMPACTION_RESERVE_TOKENS, createCompactionChain, runCompactionWithDeadline } from './turn-runtime/compaction.ts';
+import { zeroAutoCounters } from './turn-runtime/turn-state-machine.ts';
 import { createTurnRuntime, type TurnRuntime } from './turn-runtime/turn-runtime.ts';
 import { resolveTurnRuntimeParams } from './turn-runtime/params.ts';
 import { stripMessageSnapshot } from './event-forwarding.ts';
@@ -1746,6 +1747,27 @@ async function handleInit(msg: Extract<InboundMessage, { type: 'init' }>): Promi
   });
 }
 
+/**
+ * POO-479 review I2: the LEGACY exits (rejected at the FIFO entry, or failed
+ * before the turn runtime was created) still owe the turn its exactly-once
+ * `polo_turn_end` (plan §3) — emit it (outcome error, the cause in reasons)
+ * BEFORE the error + synthetic agent_end so the main process sees the same
+ * polo_turn_end → agent_end order a runtime-owned turn produces. A turn that
+ * died before its runtime MUST still end with a terminal, never silently.
+ */
+function emitLegacyTurnEnd(canonicalTurnId: string, reason: string): void {
+  send({
+    type: 'event',
+    canonicalTurnId,
+    event: {
+      type: 'polo_turn_end',
+      outcome: 'error',
+      auto: zeroAutoCounters(),
+      reasons: [reason],
+    } as unknown as OutboundAgentEvent,
+  });
+}
+
 async function handlePrompt(msg: Extract<InboundMessage, { type: 'prompt' }>): Promise<void> {
   // POO-479 unit 3: the turn contract starts at ADMISSION — the status goes
   // out synchronously at the entry of handlePrompt, before the FIFO wait,
@@ -1768,6 +1790,10 @@ async function handlePrompt(msg: Extract<InboundMessage, { type: 'prompt' }>): P
     }), async () => { await drainEvents?.(); });
   }
   catch (error) {
+    // Legacy exit 1 (review I2): rejected at the FIFO entry — typically a
+    // queued turn aborted before its admission (its context was closed while
+    // it waited behind an earlier turn).
+    emitLegacyTurnEnd(msg.canonicalTurnId, 'prompt_turn_rejected');
     send({ type: 'error', canonicalTurnId: msg.canonicalTurnId, message: error instanceof Error ? error.message : String(error), code: 'prompt_error' });
     send({ type: 'event', canonicalTurnId: msg.canonicalTurnId, event: { type: 'agent_end', messages: [] } });
   }
@@ -1845,11 +1871,13 @@ async function handleAdmittedPrompt(msg: Extract<InboundMessage, { type: 'prompt
     await runtime.run();
   } catch (error) {
     // Failures BEFORE the runtime started (session creation, subscription
-    // setup) keep the legacy exit: error channel + synthetic agent_end so the
-    // main process event queue unblocks. Runtime failures finalize inside the
+    // setup) keep the legacy exit (review I2: now WITH the turn's
+    // polo_turn_end): error channel + synthetic agent_end so the main
+    // process event queue unblocks. Runtime failures finalize inside the
     // runtime and never reach this catch.
     const errorMsg = error instanceof Error ? error.message : String(error);
     debugLog(`Prompt failed: ${errorMsg}`);
+    emitLegacyTurnEnd(msg.canonicalTurnId, 'runtime_setup_failed');
     send({ type: 'error', canonicalTurnId: msg.canonicalTurnId, message: errorMsg, code: 'prompt_error' });
     send({ type: 'event', canonicalTurnId: msg.canonicalTurnId, event: { type: 'agent_end', messages: [] } });
   } finally {

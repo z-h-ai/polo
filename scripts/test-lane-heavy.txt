@@ -5,7 +5,7 @@ apps/cli/src/credential-reflection.integration.test.ts
 packages/pi-agent-server/src/__tests__/host-completion.test.ts
 packages/pi-agent-server/src/__tests__/host-production-bundle.test.ts
 packages/pi-agent-server/src/__tests__/host-bootstrap.test.ts
-# POO-479 unit 3 — real worker-subprocess loopback (7 个子进程 spawn，文件 ~17s)
+# POO-479 unit 3 — real worker-subprocess loopback (15 个子进程 spawn，文件 ~30s)
 packages/pi-agent-server/src/__tests__/turn-runtime.wire.test.ts
 packages/server-core/src/sessions/project-model-context.acceptance.test.ts
 packages/server-core/src/sessions/request-user-input-acceptance.test.ts
