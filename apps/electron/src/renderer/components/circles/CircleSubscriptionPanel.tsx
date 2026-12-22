@@ -348,12 +348,7 @@ export function CircleSubscriptionPanel({
     currentPeriodEnd: currentPeriodEnd ?? null,
   }, now)
 
-  const accessState = memberCircleAccessState(membership, circle, now)
-  const statusLabel = accessState === 'valid'
-    ? t('poo70.c6.status.active')
-    : accessState === 'expired'
-      ? t('poo70.c6.status.expired')
-      : t('poo70.c3.entitlement.restore')
+  // POO-453 B3 U7 (DEV-26)：状态 pill 移除后状态文案由页头承载，这里不再计算。
 
   // Price rendering follows the resolved i18n language for a stable locale.
   const locale = i18n.resolvedLanguage ?? undefined
@@ -385,36 +380,23 @@ export function CircleSubscriptionPanel({
       className="mt-[34px]"
       data-testid="circle-subscription-panel"
       data-circle-id={circle.circle.circleId}
+      data-status={status}
     >
       {/* 页头 region (P70-SUBSCRIPTION-01): circle identity + effective status.
       The detail page shell (C9) may render its own page heading; this region
       keeps the subscription-section header facts authoritative and single. */}
+      {/* POO-453 B3 U7 (BUG-026→DEV-26): 圈子名与状态只由页头展示一次
+          （CircleDetailPage 的 circle-detail-title / circle-detail-status），
+          分区头不再重复（Spec §13.13 各展示一次）。 */}
       <div className="flex flex-wrap items-center gap-[10px]">
         <h2 className="m-0 text-[15px] font-semibold tracking-[-0.01em] text-foreground">
           {t('poo70.c6.title')}
         </h2>
-        <span
-          className="m-0 text-[14px] font-medium text-foreground"
-          data-testid="circle-subscription-circle-name"
-        >
-          {circle.circle.name}
-        </span>
-        <span
-          className={`inline-flex min-h-[20px] items-center rounded-full px-[8px] text-[14px] font-medium ${
-            status === 'active'
-              ? 'bg-success/10 text-success-text'
-              : 'bg-foreground/6 text-muted-foreground'
-          }`}
-          data-testid="circle-subscription-status"
-          data-status={status}
-        >
-          {statusLabel}
-        </span>
       </div>
 
       {suspensionReason && status === 'suspended' && (
         <p
-          className="m-0 mt-[8px] rounded-[13px] border border-destructive/25 bg-destructive/8 px-4 py-3 text-xs text-destructive"
+          className="m-0 mt-[8px] rounded-xl border border-destructive/25 bg-destructive/8 px-4 py-3 text-xs text-destructive"
           data-testid="circle-subscription-suspended-reason"
           role="alert"
         >
@@ -424,7 +406,7 @@ export function CircleSubscriptionPanel({
 
       {/* Detail rows: price / period / validity each appear EXACTLY ONCE
       (Spec §13.13 订阅页文案去重). */}
-      <dl className="m-0 mt-[14px] rounded-[13px] border border-border bg-surface client-material-card px-4 py-3 text-xs">
+      <dl className="m-0 mt-[14px] rounded-xl border border-border bg-surface client-material-card px-4 py-3 text-xs">
         <div className="flex flex-wrap items-baseline justify-between gap-[8px]">
           <dt className="m-0 text-muted-foreground">{t('poo70.c6.detail.periodLabel')}</dt>
           <dd
@@ -495,7 +477,7 @@ export function CircleSubscriptionPanel({
       Suppressed for the leave/early-termination state (POO-70 visual review
       R1 F3): a projected 续期 would contradict the revoked authorization. */}
       {isPaid && readyPreview && !endedBeforePeriodEnd && (
-        <div className="mt-[14px] rounded-[13px] border border-border bg-surface client-material-card px-4 py-3 text-xs">
+        <div className="mt-[14px] rounded-xl border border-border bg-surface client-material-card px-4 py-3 text-xs">
           <p className="m-0 text-muted-foreground">{t('poo70.c6.preview.projectedTermLabel')}</p>
           <p
             className="m-0 mt-[4px] text-[14px] font-medium text-foreground"
@@ -522,7 +504,7 @@ export function CircleSubscriptionPanel({
 
       {isPaid && preview.phase === 'loading' && (
         <div
-          className="mt-[14px] rounded-[13px] border border-info/20 bg-info/8 px-4 py-3 text-xs text-info-text"
+          className="mt-[14px] rounded-xl border border-info/20 bg-info/8 px-4 py-3 text-xs text-info-text"
           data-testid="circle-subscription-preview-loading"
           role="status"
         >
@@ -532,7 +514,7 @@ export function CircleSubscriptionPanel({
 
       {isPaid && preview.phase === 'failed' && (
         <div
-          className="mt-[14px] flex flex-wrap items-center justify-between gap-[10px] rounded-[13px] border border-info/20 bg-info/8 px-4 py-3 text-xs text-info-text"
+          className="mt-[14px] flex flex-wrap items-center justify-between gap-[10px] rounded-xl border border-info/20 bg-info/8 px-4 py-3 text-xs text-info-text"
           data-testid="circle-subscription-preview-error"
           role="alert"
         >
@@ -541,7 +523,7 @@ export function CircleSubscriptionPanel({
             <button
               type="button"
               data-testid="circle-subscription-preview-retry"
-              className="inline-flex min-h-[28px] shrink-0 items-center justify-center whitespace-nowrap rounded-[8px] border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
+              className="inline-flex min-h-[28px] shrink-0 items-center justify-center whitespace-nowrap rounded-lg border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
               onClick={handleRetryPreview}
             >
               {t('poo70.c3.action.retry')}
@@ -555,7 +537,7 @@ export function CircleSubscriptionPanel({
       expired membership — 到期不显示为购买上限. */}
       {showCap && (
         <div
-          className="mt-[14px] rounded-[13px] border border-border bg-surface client-material-card px-4 py-3 text-xs"
+          className="mt-[14px] rounded-xl border border-border bg-surface client-material-card px-4 py-3 text-xs"
           data-testid="circle-subscription-cap"
           role="status"
         >
@@ -578,7 +560,7 @@ export function CircleSubscriptionPanel({
             <button
               type="button"
               data-testid="circle-subscription-view-order"
-              className="mt-[10px] inline-flex min-h-[28px] items-center justify-center rounded-[8px] border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
+              className="mt-[10px] inline-flex min-h-[28px] items-center justify-center rounded-lg border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
               onClick={handleViewOriginalOrder}
             >
               {t('poo70.c6.action.viewOriginalOrder')}
@@ -609,7 +591,7 @@ export function CircleSubscriptionPanel({
             <button
               type="button"
               data-testid="circle-subscription-view-order-cta"
-              className="inline-flex min-h-[32px] items-center justify-center rounded-[8px] border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
+              className="inline-flex min-h-[32px] items-center justify-center rounded-lg border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
               onClick={handleViewOriginalOrder}
             >
               {t('poo70.c6.action.viewOriginalOrder')}
@@ -621,7 +603,7 @@ export function CircleSubscriptionPanel({
       {/* Fail-closed handoff banner: the raw URL is NEVER opened. */}
       {isPaid && readyPreview && canRenew && handoff?.state === 'blocked' && (
         <div
-          className="mt-[14px] rounded-[13px] border border-destructive/25 bg-destructive/8 px-4 py-3 text-xs text-destructive"
+          className="mt-[14px] rounded-xl border border-destructive/25 bg-destructive/8 px-4 py-3 text-xs text-destructive"
           data-testid="circle-subscription-handoff-blocked"
           role="alert"
         >
@@ -639,7 +621,7 @@ export function CircleSubscriptionPanel({
       held, so the retry re-opens WITHOUT a second preview GET. */}
       {launch.phase === 'open-failed' && (
         <div
-          className="mt-[14px] flex flex-wrap items-center justify-between gap-[10px] rounded-[13px] border border-info/20 bg-info/8 px-4 py-3 text-xs text-info-text"
+          className="mt-[14px] flex flex-wrap items-center justify-between gap-[10px] rounded-xl border border-info/20 bg-info/8 px-4 py-3 text-xs text-info-text"
           data-testid="circle-subscription-open-failed"
           role="alert"
         >
@@ -647,7 +629,7 @@ export function CircleSubscriptionPanel({
           <button
             type="button"
             data-testid="circle-subscription-open-retry"
-            className="inline-flex min-h-[28px] shrink-0 items-center justify-center whitespace-nowrap rounded-[8px] border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
+            className="inline-flex min-h-[28px] shrink-0 items-center justify-center whitespace-nowrap rounded-lg border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
             onClick={handleRetryLaunch}
           >
             {t('poo70.c3.action.retry')}
@@ -659,7 +641,7 @@ export function CircleSubscriptionPanel({
       entitlement judgment (G5). */}
       {order.phase === 'loading' && (
         <div
-          className="mt-[14px] rounded-[13px] border border-border bg-surface client-material-card px-4 py-3 text-xs text-muted-foreground"
+          className="mt-[14px] rounded-xl border border-border bg-surface client-material-card px-4 py-3 text-xs text-muted-foreground"
           data-testid="circle-subscription-order-loading"
           role="status"
         >
@@ -669,7 +651,7 @@ export function CircleSubscriptionPanel({
 
       {order.phase === 'failed' && (
         <div
-          className="mt-[14px] flex flex-wrap items-center justify-between gap-[10px] rounded-[13px] border border-info/20 bg-info/8 px-4 py-3 text-xs text-info-text"
+          className="mt-[14px] flex flex-wrap items-center justify-between gap-[10px] rounded-xl border border-info/20 bg-info/8 px-4 py-3 text-xs text-info-text"
           data-testid="circle-subscription-order-failed"
           role="alert"
         >
@@ -677,7 +659,7 @@ export function CircleSubscriptionPanel({
           <button
             type="button"
             data-testid="circle-subscription-order-retry"
-            className="inline-flex min-h-[28px] shrink-0 items-center justify-center whitespace-nowrap rounded-[8px] border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
+            className="inline-flex min-h-[28px] shrink-0 items-center justify-center whitespace-nowrap rounded-lg border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
             onClick={handleViewOriginalOrder}
           >
             {t('poo70.c3.action.retry')}
@@ -687,7 +669,7 @@ export function CircleSubscriptionPanel({
 
       {order.phase === 'ready' && (
         <div
-          className="mt-[14px] rounded-[13px] border border-border bg-surface client-material-card px-4 py-3 text-xs"
+          className="mt-[14px] rounded-xl border border-border bg-surface client-material-card px-4 py-3 text-xs"
           data-testid="circle-subscription-order"
         >
           <p className="m-0 font-medium text-foreground">{t('poo70.c6.order.title')}</p>

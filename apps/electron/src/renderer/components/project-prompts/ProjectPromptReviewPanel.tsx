@@ -102,7 +102,7 @@ export function ProjectPromptReviewPanel({
             type="button"
             data-testid="project-prompt-review-back"
             onClick={onBack}
-            className="titlebar-no-drag inline-flex items-center gap-1 h-7 px-2 rounded-[6px] text-[12.5px] text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground transition-colors"
+            className="titlebar-no-drag inline-flex items-center gap-1 h-7 px-2 rounded-md text-[12.5px] text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground transition-colors"
           >
             <ArrowLeft className="size-3.5" aria-hidden="true" />
             <span>{t('projectPrompts.backToList')}</span>
@@ -121,14 +121,14 @@ export function ProjectPromptReviewPanel({
           {conflictStale && !loading && (
             <div
               data-testid="project-prompt-review-conflict-reload"
-              className="flex items-center justify-between gap-2 rounded-[8px] border border-amber-500/30 bg-amber-500/[0.06] px-3 py-2 text-[13px] text-amber-700 dark:text-amber-400"
+              className="flex items-center justify-between gap-2 rounded-lg border border-info/30 bg-info/[0.06] px-3 py-2 text-[13px] text-info-text"
             >
               <span className="min-w-0 flex-1">{t('projectPrompts.submit.versionConflict')}</span>
               <button
                 type="button"
                 data-testid="project-prompt-review-reload"
                 onClick={() => { void loadProposals(); onDecided?.() }}
-                className="shrink-0 rounded-[6px] px-2 py-1 text-[13px] font-medium text-foreground hover:bg-foreground/5"
+                className="shrink-0 rounded-md px-2 py-1 text-[13px] font-medium text-foreground hover:bg-foreground/5"
               >
                 {t('projectPrompts.review.reload')}
               </button>
@@ -152,7 +152,7 @@ export function ProjectPromptReviewPanel({
               <div
                 key={proposal.id}
                 data-testid="project-prompt-review-item"
-                className="rounded-[10px] border border-border/60 bg-background p-3.5 shadow-minimal space-y-3"
+                className="rounded-xl bg-background p-3.5 shadow-minimal space-y-3"
               >
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0">
@@ -163,7 +163,7 @@ export function ProjectPromptReviewPanel({
                       >
                         {proposal.promptName}
                       </span>
-                      <span className="shrink-0 rounded-[6px] bg-amber-500/10 px-2 py-0.5 text-[11px] font-semibold text-amber-700 dark:text-amber-400">
+                      <span className="shrink-0 rounded-md bg-info/10 px-2 py-0.5 text-[11px] font-semibold text-info-text">
                         {t('projectPrompts.review.pendingBadge')}
                       </span>
                     </div>
@@ -177,7 +177,7 @@ export function ProjectPromptReviewPanel({
                       data-testid="project-prompt-review-reject"
                       disabled={decidingId !== null}
                       onClick={() => void handleDecide(proposal.id, 'reject')}
-                      className="h-7 px-2.5 rounded-[6px] border border-border/70 bg-background text-[12px] font-medium text-muted-foreground hover:bg-foreground/[0.04] disabled:opacity-40"
+                      className="h-7 px-2.5 rounded-md border border-border/70 bg-background text-[12px] font-medium text-muted-foreground hover:bg-foreground/[0.04] disabled:opacity-40"
                     >
                       {t('projectPrompts.review.reject')}
                     </button>
@@ -186,7 +186,7 @@ export function ProjectPromptReviewPanel({
                       data-testid="project-prompt-review-adopt"
                       disabled={decidingId !== null}
                       onClick={() => void handleDecide(proposal.id, 'adopt')}
-                      className="h-7 px-2.5 rounded-[6px] border border-border/70 bg-background text-[12px] font-medium text-foreground hover:bg-foreground/[0.04] disabled:opacity-40"
+                      className="h-7 px-2.5 rounded-md border border-border/70 bg-background text-[12px] font-medium text-foreground hover:bg-foreground/[0.04] disabled:opacity-40"
                     >
                       {t('projectPrompts.review.adopt')}
                     </button>
@@ -202,7 +202,7 @@ export function ProjectPromptReviewPanel({
                 {/* 当前 → 建议 body comparison (the CURRENT body rides the
                     prompt directory; a deleted prompt reads as such) */}
                 <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
-                  <div className="rounded-[8px] border border-border/60 bg-foreground/[0.02] p-2.5">
+                  <div className="rounded-lg border border-border/60 bg-foreground/[0.02] p-2.5">
                     <div className="mb-1 flex items-center gap-1 text-[11px] font-medium text-muted-foreground">
                       <span>{t('projectPrompts.review.currentLabel')}</span>
                     </div>
@@ -210,7 +210,7 @@ export function ProjectPromptReviewPanel({
                       {prompts.find((prompt) => prompt.id === proposal.promptId)?.body ?? t('projectPrompts.review.currentDeleted')}
                     </pre>
                   </div>
-                  <div className="rounded-[8px] border border-border/60 bg-foreground/[0.02] p-2.5">
+                  <div className="rounded-lg border border-border/60 bg-foreground/[0.02] p-2.5">
                     <div className="mb-1 flex items-center gap-1 text-[11px] font-medium text-muted-foreground">
                       <ArrowRight className="size-3" aria-hidden="true" />
                       <span>{t('projectPrompts.review.suggestedLabel')}</span>

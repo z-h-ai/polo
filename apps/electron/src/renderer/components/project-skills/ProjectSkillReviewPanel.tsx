@@ -168,7 +168,7 @@ export function ProjectSkillReviewPanel({
             type="button"
             data-testid="project-skill-review-back"
             onClick={onBack}
-            className="titlebar-no-drag inline-flex items-center gap-1 h-7 px-2 rounded-[6px] text-[12.5px] text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground transition-colors"
+            className="titlebar-no-drag inline-flex items-center gap-1 h-7 px-2 rounded-md text-[12.5px] text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground transition-colors"
           >
             <ArrowLeft className="size-3.5" aria-hidden="true" />
             <span>{t('projectSkills.backToSkillsList')}</span>
@@ -187,7 +187,7 @@ export function ProjectSkillReviewPanel({
           ) : loadFailed ? (
             <div
               data-testid="project-skill-review-error"
-              className="rounded-[10px] border border-border bg-foreground/[0.03] px-3 py-2.5 text-[12px] text-muted-foreground"
+              className="rounded-xl border border-border bg-foreground/[0.03] px-3 py-2.5 text-[12px] text-muted-foreground"
             >
               {t('projectSkills.loadFailed')}
             </div>
@@ -205,11 +205,11 @@ export function ProjectSkillReviewPanel({
                 <section
                   key={proposal.id}
                   data-testid={`project-skill-review-card-${proposal.id}`}
-                  className="flex flex-col gap-2.5 rounded-[10px] bg-background px-3.5 py-3 shadow-minimal"
+                  className="flex flex-col gap-2.5 rounded-xl bg-background px-3.5 py-3 shadow-minimal"
                 >
                   {/* Skill hero */}
                   <div className="flex items-center gap-3">
-                    <div className="flex size-11 shrink-0 items-center justify-center rounded-[10px] bg-background text-[22px] shadow-minimal">
+                    <div className="flex size-11 shrink-0 items-center justify-center rounded-xl bg-background text-[22px] shadow-minimal">
                       {proposal.skillIcon ? <span>{proposal.skillIcon}</span> : <FileText className="size-4 text-muted-foreground" />}
                     </div>
                     <div className="min-w-0">
@@ -249,7 +249,7 @@ export function ProjectSkillReviewPanel({
                     </h3>
                     <div
                       data-testid={`project-skill-review-card-note-${proposal.id}`}
-                      className="rounded-[8px] bg-foreground/[0.03] px-2.5 py-2 text-[12.5px] leading-[1.5] text-foreground/90"
+                      className="rounded-lg bg-foreground/[0.03] px-2.5 py-2 text-[12.5px] leading-[1.5] text-foreground/90"
                     >
                       {proposal.note}
                     </div>
@@ -269,7 +269,7 @@ export function ProjectSkillReviewPanel({
                     {preview ? (
                       <div
                         data-testid={`project-skill-review-card-preview-${proposal.id}`}
-                        className="rounded-[10px] bg-background px-4 py-3.5 shadow-minimal"
+                        className="rounded-xl bg-background px-4 py-3.5 shadow-minimal"
                       >
                         {preview.skillMdBody ? (
                           <Info_Markdown maxHeight={360}>
@@ -288,7 +288,7 @@ export function ProjectSkillReviewPanel({
                             {preview.companionFiles.map((file) => (
                               <li
                                 key={file.path}
-                                className="inline-flex items-center gap-1.5 h-7 rounded-[7px] bg-foreground/[0.03] px-2.5 text-[12px] text-foreground/80"
+                                className="inline-flex items-center gap-1.5 h-7 rounded-lg bg-foreground/[0.03] px-2.5 text-[12px] text-foreground/80"
                               >
                                 <FileText className="size-3 text-muted-foreground shrink-0" aria-hidden="true" />
                                 <span className="truncate font-mono">{file.path}</span>
@@ -298,7 +298,7 @@ export function ProjectSkillReviewPanel({
                         )}
                       </div>
                     ) : (
-                      <div className="rounded-[10px] bg-background px-4 py-3 text-[12px] text-muted-foreground shadow-minimal">
+                      <div className="rounded-xl bg-background px-4 py-3 text-[12px] text-muted-foreground shadow-minimal">
                         …
                       </div>
                     )}
@@ -311,7 +311,7 @@ export function ProjectSkillReviewPanel({
                       data-testid={`project-skill-review-reject-${proposal.id}`}
                       disabled={decidingId !== null}
                       onClick={() => void handleDecide(proposal, 'reject')}
-                      className="inline-flex items-center gap-1 h-7 px-2.5 rounded-[8px] border border-border/70 bg-background text-[12px] font-medium text-foreground hover:bg-foreground/[0.04] disabled:opacity-40 transition-colors"
+                      className="inline-flex items-center gap-1 h-7 px-2.5 rounded-lg border border-border/70 bg-background text-[12px] font-medium text-foreground hover:bg-foreground/[0.04] disabled:opacity-40 transition-colors"
                     >
                       <X className="size-3" aria-hidden="true" />
                       {t('projectSkills.reject')}
@@ -321,7 +321,7 @@ export function ProjectSkillReviewPanel({
                       data-testid={`project-skill-review-adopt-${proposal.id}`}
                       disabled={decidingId !== null}
                       onClick={() => void handleDecide(proposal, 'adopt')}
-                      className="inline-flex items-center gap-1 h-7 px-2.5 rounded-[8px] bg-accent text-[12px] font-medium text-accent-foreground hover:opacity-90 disabled:opacity-40 transition-opacity"
+                      className="inline-flex items-center gap-1 h-7 px-2.5 rounded-lg bg-accent text-[12px] font-medium text-accent-foreground hover:opacity-90 disabled:opacity-40 transition-opacity"
                     >
                       <Check className="size-3" aria-hidden="true" />
                       {t('projectSkills.adoptAndUpdate')}

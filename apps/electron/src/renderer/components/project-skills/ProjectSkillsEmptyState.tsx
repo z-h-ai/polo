@@ -52,7 +52,7 @@ export function ProjectSkillsEmptyState({ onCreateInChat, onImport, onBack, clas
             type="button"
             data-testid="project-skills-empty-back"
             onClick={onBack}
-            className="titlebar-no-drag inline-flex items-center gap-1 h-7 px-2 rounded-[6px] text-[12.5px] text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground transition-colors"
+            className="titlebar-no-drag inline-flex items-center gap-1 h-7 px-2 rounded-md text-[12.5px] text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground transition-colors"
           >
             <ArrowLeft className="size-3.5" aria-hidden="true" />
             <span>{t('projectSkills.backToChat')}</span>
@@ -60,7 +60,7 @@ export function ProjectSkillsEmptyState({ onCreateInChat, onImport, onBack, clas
         </div>
       ) : null}
       <div className="flex flex-1 flex-col items-center justify-center gap-2 px-8 text-center">
-        <span className="inline-flex size-14 items-center justify-center rounded-[14px] bg-background text-muted-foreground shadow-minimal">
+        <span className="inline-flex size-14 items-center justify-center rounded-2xl bg-background text-muted-foreground shadow-minimal">
           <Zap className="size-6" aria-hidden="true" />
         </span>
         <h3
@@ -80,7 +80,7 @@ export function ProjectSkillsEmptyState({ onCreateInChat, onImport, onBack, clas
             type="button"
             data-testid="project-skills-empty-create-chat"
             onClick={onCreateInChat}
-            className="inline-flex items-center gap-1.5 h-8 px-3 rounded-[8px] border border-accent bg-accent text-[12.5px] font-semibold text-accent-foreground shadow-minimal hover:bg-accent/90 transition-[background-color,box-shadow] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-accent text-[12.5px] font-semibold text-accent-foreground shadow-minimal hover:bg-accent/90 transition-[background-color,box-shadow] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           >
             <Sparkles className="size-3.5" aria-hidden="true" />
             {t('projectSkills.emptyCreateInChat')}
@@ -89,7 +89,7 @@ export function ProjectSkillsEmptyState({ onCreateInChat, onImport, onBack, clas
             type="button"
             data-testid="project-skills-empty-import"
             onClick={onImport}
-            className="inline-flex items-center gap-1.5 h-8 px-3 rounded-[8px] border border-border/70 bg-background text-[12.5px] font-medium text-foreground hover:bg-foreground/[0.04] transition-colors"
+            className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border border-border/70 bg-background text-[12.5px] font-medium text-foreground hover:bg-foreground/[0.04] transition-colors"
           >
             <Upload className="size-3.5" aria-hidden="true" />
             {t('projectSkills.emptyImport')}

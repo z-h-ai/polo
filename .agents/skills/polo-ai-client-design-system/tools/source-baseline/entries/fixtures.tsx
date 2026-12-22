@@ -19,6 +19,12 @@ import type {
   MemberCircleEntitlement,
 } from '@polo-ai/shared/admin'
 import type { LoadedSkill } from '@polo-ai/shared/skills/types'
+import type {
+  ProjectSkill,
+  ProjectSkillEnablement,
+  ProjectSkillLocalState,
+} from '@polo-ai/shared/protocol'
+import type { ProjectPrompt } from '@polo-ai/shared/protocol'
 import { ProductSpaceCatalogEntrySchema, ProductSpaceSummarySchema } from '@polo-ai/shared/product-spaces'
 import { mockSources } from '@/playground/mock-utils'
 import {
@@ -361,6 +367,201 @@ export const fixtureInstalledSkills: LoadedSkill[] = [
     },
   } satisfies LoadedSkill,
 ]
+
+// ---------------------------------------------------------------------------
+// POO-453 B3 U0 gate scenes — project skills / project prompts / circle
+// support fixtures. Same protocol as everything above: real shared types,
+// backend data only. Shapes mirror the isolated-test fixtures (makeSkill /
+// makeEnablement in ProjectSkillsListPanel.isolated.ts, makePrompt in
+// ProjectPromptsPage.isolated.ts).
+// ---------------------------------------------------------------------------
+
+export const fixtureProjectSkillsScope = {
+  workspaceId: 'playground-workspace',
+  productSpaceId: 'personal-space',
+  projectId: 'prj_33333333-3333-4333-8333-333333333333',
+}
+
+function projectSkillFixture(input: {
+  id: string
+  slug: string
+  name: string
+  description: string
+  icon: string
+  source: ProjectSkill['source']
+  version: number
+  canDirectEdit: boolean
+  pendingProposalCount: number
+}): ProjectSkill {
+  return {
+    id: input.id,
+    projectId: fixtureProjectSkillsScope.projectId,
+    slug: input.slug,
+    name: input.name,
+    description: input.description,
+    icon: input.icon,
+    source: input.source,
+    files: [{ path: 'SKILL.md', sizeBytes: 512, sha256: 'a'.repeat(64) }],
+    checksum: `sha256:${'a'.repeat(64)}`,
+    createdByAccountId: '22222222-2222-4222-8222-222222222222',
+    createdAt: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-08T00:00:00.000Z',
+    version: input.version,
+    versionCount: input.version,
+    canDirectEdit: input.canDirectEdit,
+    pendingProposalCount: input.pendingProposalCount,
+  } satisfies ProjectSkill
+}
+
+export const fixtureProjectSkills: ProjectSkill[] = [
+  // v4 with a dirty machine-local working copy — the「本地改动」dot (amber →
+  // info token after U1) comes from THIS row.
+  projectSkillFixture({
+    id: '44444444-4444-4444-8444-444444444441',
+    slug: 'sales-playbook',
+    name: '销售话术助手',
+    description: '用于整理区域客户沟通口径与常见异议应对。',
+    icon: '⚡',
+    source: 'chat',
+    version: 4,
+    canDirectEdit: true,
+    pendingProposalCount: 0,
+  }),
+  // Clean synced copy — the「已保存」face.
+  projectSkillFixture({
+    id: '44444444-4444-4444-8444-444444444442',
+    slug: 'weekly-report',
+    name: '周报整理',
+    description: '把本周会话与任务进展整理成结构化周报草稿。',
+    icon: '📈',
+    source: 'chat',
+    version: 2,
+    canDirectEdit: true,
+    pendingProposalCount: 0,
+  }),
+  // Awaiting review — the 待审核 badge + proposal flow.
+  projectSkillFixture({
+    id: '44444444-4444-4444-8444-444444444443',
+    slug: 'deploy-sop',
+    name: '部署 SOP',
+    description: '按团队规范生成部署检查单与回滚步骤。',
+    icon: '🚀',
+    source: 'import',
+    version: 1,
+    canDirectEdit: false,
+    pendingProposalCount: 1,
+  }),
+]
+
+export const fixtureProjectEnablements: ProjectSkillEnablement[] = [
+  {
+    accountId: '22222222-2222-4222-8222-222222222222',
+    projectId: fixtureProjectSkillsScope.projectId,
+    skillRefKind: 'project',
+    skillRefId: fixtureProjectSkills[0].id,
+    enabled: true,
+    updatedAt: '2026-12-02T00:00:00.000Z',
+  },
+  {
+    accountId: '22222222-2222-4222-8222-222222222222',
+    projectId: fixtureProjectSkillsScope.projectId,
+    skillRefKind: 'project',
+    skillRefId: fixtureProjectSkills[1].id,
+    enabled: true,
+    updatedAt: '2026-12-03T00:00:00.000Z',
+  },
+  {
+    accountId: '22222222-2222-4222-8222-222222222222',
+    projectId: fixtureProjectSkillsScope.projectId,
+    skillRefKind: 'project',
+    skillRefId: fixtureProjectSkills[2].id,
+    enabled: false,
+    updatedAt: '2026-12-04T00:00:00.000Z',
+  },
+]
+
+/** Row 0 dirty (本地改动 dot), row 1 clean synced (已保存 face). */
+export const fixtureProjectSkillLocalStates: Record<string, ProjectSkillLocalState> = {
+  [fixtureProjectSkills[0].id]: {
+    slug: fixtureProjectSkills[0].slug,
+    skillId: fixtureProjectSkills[0].id,
+    path: '/Users/baseline/.polo-ai/skills/working-copies/sales-playbook',
+    baseVersion: 4,
+    dirty: true,
+    pending: null,
+    serverHasNewerVersion: false,
+    localError: null,
+    localErrorCode: null,
+  },
+  [fixtureProjectSkills[1].id]: {
+    slug: fixtureProjectSkills[1].slug,
+    skillId: fixtureProjectSkills[1].id,
+    path: '/Users/baseline/.polo-ai/skills/working-copies/weekly-report',
+    baseVersion: 2,
+    dirty: false,
+    pending: null,
+    serverHasNewerVersion: false,
+    localError: null,
+    localErrorCode: null,
+  },
+}
+
+export const fixtureSpaceSkills = [
+  {
+    slug: 'circle-growth-playbook',
+    name: '增长打法手册',
+    description: '晨星增长圈分发：每月更新的增长实验清单。',
+    icon: '🌱',
+  },
+]
+
+export const fixtureSystemSkill = {
+  slug: 'team-weekly-report',
+  name: '团队周报助手',
+  description: '随客户端内置：把会话整理成周报草稿。',
+  icon: '📊',
+}
+
+export const fixtureProjectPrompts: ProjectPrompt[] = [
+  {
+    id: '55555555-5555-4555-8555-555555555551',
+    projectId: fixtureProjectSkillsScope.projectId,
+    name: '周报开头',
+    description: '生成周报的固定开头段。',
+    body: '请根据本周会话记录，整理一段不超过三句的进展概述，突出已完成的里程碑。',
+    checksum: `sha256:${'b'.repeat(64)}`,
+    version: 3,
+    createdByAccountId: '22222222-2222-4222-8222-222222222222',
+    createdAt: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-06T00:00:00.000Z',
+    canDirectEdit: true,
+    canDelete: true,
+    pendingProposalCount: 0,
+  },
+  {
+    id: '55555555-5555-4555-8555-555555555552',
+    projectId: fixtureProjectSkillsScope.projectId,
+    name: '客户回访话术',
+    description: '客户回访邮件的开场白模板。',
+    body: '你好，上周我们完成了你提到的调整，想约十五分钟回访确认效果。',
+    checksum: `sha256:${'c'.repeat(64)}`,
+    version: 1,
+    createdByAccountId: '66666666-6666-4666-8666-666666666666',
+    createdAt: '2026-12-05T00:00:00.000Z',
+    updatedAt: '2026-12-05T00:00:00.000Z',
+    canDirectEdit: false,
+    canDelete: false,
+    pendingProposalCount: 1,
+  },
+]
+
+export const fixtureCircleSupportTarget = {
+  kind: 'circle' as const,
+  circleId: 'circle-baseline-monthly',
+  orderId: null,
+  circleName: '晨星增长圈',
+  issueSummary: '内容分区提示 upstream_pending（契约缺口 G4），需要人工核对更新状态。',
+}
 
 export function installBaselineApiFixtures(api: Record<string, unknown>) {
   // Must run before any component reads the shared mockSources array.

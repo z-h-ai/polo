@@ -242,7 +242,7 @@ function CardLayout({ request, card, actionDigest, phase, onResponse, unstyled }
                     {needsExpand && !expanded ? (
                       <span className="align-bottom">
                         <span className="line-clamp-2 break-words">{fact.value}</span>
-                        <button type="button" className="text-info hover:underline" onClick={() => expandFact(fact.key)}>
+                        <button type="button" className="text-info-text hover:underline" onClick={() => expandFact(fact.key)}>
                           {t('browserAuthorization.expand')}
                         </button>
                       </span>

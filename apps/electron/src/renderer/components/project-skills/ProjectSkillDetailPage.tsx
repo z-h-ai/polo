@@ -404,7 +404,7 @@ export function ProjectSkillDetailPage({
       disabled={disabled}
       title={t('projectSkills.editWithAi')}
       aria-label={t('projectSkills.editWithAi')}
-      className="inline-flex size-6 items-center justify-center rounded-[6px] text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40 transition-colors"
+      className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40 transition-colors"
     >
       <Pencil className="size-3.5" aria-hidden="true" />
     </button>
@@ -429,7 +429,7 @@ export function ProjectSkillDetailPage({
             type="button"
             data-testid="project-skill-detail-back"
             onClick={backTargetsList ? onBackToList : onBack}
-            className="titlebar-no-drag inline-flex items-center gap-1 h-7 px-2 rounded-[6px] text-[12.5px] text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground transition-colors"
+            className="titlebar-no-drag inline-flex items-center gap-1 h-7 px-2 rounded-md text-[12.5px] text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground transition-colors"
           >
             <ArrowLeft className="size-3.5" aria-hidden="true" />
             <span>{t(backTargetsList ? 'projectSkills.backToSkillsList' : 'projectSkills.backToChat')}</span>
@@ -447,7 +447,7 @@ export function ProjectSkillDetailPage({
               type="button"
               data-testid="project-skill-detail-history"
               onClick={onOpenHistory}
-              className="titlebar-no-drag inline-flex items-center gap-1.5 h-7 px-2.5 rounded-[6px] border border-border/70 bg-background text-[12px] font-medium text-foreground hover:bg-foreground/[0.04] transition-colors"
+              className="titlebar-no-drag inline-flex items-center gap-1.5 h-7 px-2.5 rounded-md border border-border/70 bg-background text-[12px] font-medium text-foreground hover:bg-foreground/[0.04] transition-colors"
             >
               <History className="size-3.5" aria-hidden="true" />
               {t('projectSkills.historyVersions')}
@@ -462,7 +462,7 @@ export function ProjectSkillDetailPage({
           {/* Hero: avatar + name (+ dirty tag / space badge) + slug + enable switch */}
           <div className="flex items-start justify-between gap-4">
             <div className="flex min-w-0 items-center gap-3.5">
-              <div className="flex size-12 shrink-0 items-center justify-center rounded-[12px] bg-background text-2xl shadow-minimal">
+              <div className="flex size-12 shrink-0 items-center justify-center rounded-xl bg-background text-2xl shadow-minimal">
                 {displayIcon ? <span>{displayIcon}</span> : <Zap className="size-5 text-muted-foreground" />}
               </div>
               <div className="min-w-0">
@@ -476,16 +476,16 @@ export function ProjectSkillDetailPage({
                   {isSpaceVariant ? (
                     <span
                       data-testid="project-skill-space-badge"
-                      className="shrink-0 rounded-[6px] bg-foreground/[0.06] px-2 py-0.5 text-[11px] font-semibold text-muted-foreground"
+                      className="shrink-0 rounded-md bg-foreground/[0.06] px-2 py-0.5 text-[11px] font-semibold text-muted-foreground"
                     >
                       {t('projectSkills.spaceReadonlyBadge')}
                     </span>
                   ) : (isDirty && !localError) ? (
                     <span
                       data-testid="project-skill-local-tag"
-                      className="inline-flex shrink-0 items-center gap-1.5 rounded-[6px] bg-amber-500/10 px-2 py-0.5 text-[11px] font-semibold text-amber-700 dark:text-amber-400"
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-md bg-info/10 px-2 py-0.5 text-[11px] font-semibold text-info-text"
                     >
-                      <span className="inline-block size-1.5 rounded-full bg-amber-500" aria-hidden="true" />
+                      <span className="inline-block size-1.5 rounded-full bg-info" aria-hidden="true" />
                       {t('projectSkills.localChangesTag')}
                     </span>
                   ) : null}
@@ -527,7 +527,7 @@ export function ProjectSkillDetailPage({
           {localError ? (
             <div
               data-testid="project-skill-local-error-bar"
-              className="flex items-center gap-2.5 rounded-[10px] border border-border/60 bg-foreground/[0.03] px-3 py-2 text-[12.5px] text-muted-foreground"
+              className="flex items-center gap-2.5 rounded-xl border border-border/60 bg-foreground/[0.03] px-3 py-2 text-[12.5px] text-muted-foreground"
             >
               <Sparkles className="size-3.5 shrink-0" aria-hidden="true" />
               <span className="min-w-0 flex-1" title={localError}>
@@ -538,7 +538,7 @@ export function ProjectSkillDetailPage({
                 data-testid="project-skill-local-error-discard"
                 disabled={discarding}
                 onClick={() => void handleDiscard()}
-                className="inline-flex shrink-0 items-center gap-1 h-7 px-2.5 rounded-[8px] border border-border/70 bg-background text-[12px] font-medium text-foreground hover:bg-foreground/[0.04] disabled:opacity-40 transition-colors"
+                className="inline-flex shrink-0 items-center gap-1 h-7 px-2.5 rounded-lg border border-border/70 bg-background text-[12px] font-medium text-foreground hover:bg-foreground/[0.04] disabled:opacity-40 transition-colors"
               >
                 <Undo2 className="size-3" aria-hidden="true" />
                 {t('projectSkills.discardLocal')}
@@ -550,7 +550,7 @@ export function ProjectSkillDetailPage({
               {serverAhead && (isDirty || localState?.pending) && (
                 <div
                   data-testid="project-skill-server-ahead-bar"
-                  className="flex items-center gap-2.5 rounded-[10px] border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[12.5px] text-amber-700 dark:text-amber-300"
+                  className="flex items-center gap-2.5 rounded-xl border border-info/30 bg-info/10 px-3 py-2 text-[12.5px] text-info-text"
                 >
                   <Sparkles className="size-3.5 shrink-0" aria-hidden="true" />
                   <span className="min-w-0 flex-1">{t('projectSkills.serverAheadBar')}</span>
@@ -559,7 +559,7 @@ export function ProjectSkillDetailPage({
                     data-testid="project-skill-server-ahead-discard"
                     disabled={discarding}
                     onClick={() => void handleDiscard()}
-                    className="inline-flex shrink-0 items-center gap-1 h-7 px-2.5 rounded-[8px] border border-border/70 bg-background text-[12px] font-medium text-foreground hover:bg-foreground/[0.04] disabled:opacity-40 transition-colors"
+                    className="inline-flex shrink-0 items-center gap-1 h-7 px-2.5 rounded-lg border border-border/70 bg-background text-[12px] font-medium text-foreground hover:bg-foreground/[0.04] disabled:opacity-40 transition-colors"
                   >
                     <Undo2 className="size-3" aria-hidden="true" />
                     {t('projectSkills.discardLocal')}
@@ -571,9 +571,9 @@ export function ProjectSkillDetailPage({
               {!serverAhead && isDirty && (
                 <div
                   data-testid="project-skill-local-bar"
-                  className="flex items-center gap-2.5 rounded-[10px] border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[12.5px] text-foreground"
+                  className="flex items-center gap-2.5 rounded-xl border border-info/30 bg-info/10 px-3 py-2 text-[12.5px] text-foreground"
                 >
-                  <Sparkles className="size-3.5 shrink-0 text-amber-700 dark:text-amber-400" aria-hidden="true" />
+                  <Sparkles className="size-3.5 shrink-0 text-info" aria-hidden="true" />
                   <span className="min-w-0 flex-1 truncate">
                     <b className="font-semibold">{t('projectSkills.localChangesBarStrong')}</b>
                     {isPersonalSpace ? t('projectSkills.localChangesBarPersonal') : t('projectSkills.localChangesBar')}
@@ -583,7 +583,7 @@ export function ProjectSkillDetailPage({
                     data-testid="project-skill-local-discard"
                     disabled={discarding}
                     onClick={() => void handleDiscard()}
-                    className="inline-flex shrink-0 items-center gap-1 h-7 px-2.5 rounded-[8px] border border-border/70 bg-background text-[12px] font-medium text-foreground hover:bg-foreground/[0.04] disabled:opacity-40 transition-colors"
+                    className="inline-flex shrink-0 items-center gap-1 h-7 px-2.5 rounded-lg border border-border/70 bg-background text-[12px] font-medium text-foreground hover:bg-foreground/[0.04] disabled:opacity-40 transition-colors"
                   >
                     <Undo2 className="size-3" aria-hidden="true" />
                     {t('projectSkills.discardLocal')}
@@ -597,7 +597,7 @@ export function ProjectSkillDetailPage({
                       data-testid="project-skill-local-submit"
                       disabled={submitting}
                       onClick={handleSubmitClick}
-                      className="inline-flex shrink-0 items-center h-7 px-2.5 rounded-[8px] bg-accent text-[12px] font-medium text-accent-foreground hover:opacity-90 disabled:opacity-40 transition-opacity"
+                      className="inline-flex shrink-0 items-center h-7 px-2.5 rounded-lg bg-accent text-[12px] font-medium text-accent-foreground hover:opacity-90 disabled:opacity-40 transition-opacity"
                     >
                       {t('projectSkills.submitUpdate')}
                     </button>
@@ -611,7 +611,7 @@ export function ProjectSkillDetailPage({
           {localState?.pending && (
             <div
               data-testid="project-skill-pending-bar"
-              className="flex items-center gap-2.5 rounded-[10px] border border-accent/30 bg-accent/10 px-3 py-2 text-[12.5px] text-foreground"
+              className="flex items-center gap-2.5 rounded-xl border border-accent/30 bg-accent/10 px-3 py-2 text-[12.5px] text-foreground"
             >
               <Check className="size-3.5 shrink-0 text-accent" aria-hidden="true" />
               <span className="min-w-0 flex-1 truncate">
@@ -628,7 +628,7 @@ export function ProjectSkillDetailPage({
           {hasPendingProposal && canDirectEdit && typeof onOpenReview === 'function' && (
             <div
               data-testid="project-skill-review-bar"
-              className="flex items-center gap-2.5 rounded-[10px] border border-accent/30 bg-accent/10 px-3 py-2 text-[12.5px] text-foreground"
+              className="flex items-center gap-2.5 rounded-xl border border-accent/30 bg-accent/10 px-3 py-2 text-[12.5px] text-foreground"
             >
               <Check className="size-3.5 shrink-0 text-accent" aria-hidden="true" />
               <span className="min-w-0 flex-1 truncate">
@@ -638,7 +638,7 @@ export function ProjectSkillDetailPage({
                 type="button"
                 data-testid="project-skill-review-bar-goto"
                 onClick={onOpenReview}
-                className="inline-flex shrink-0 items-center h-7 px-2.5 rounded-[8px] border border-border/70 bg-background text-[12px] font-medium text-foreground hover:bg-foreground/[0.04] transition-colors"
+                className="inline-flex shrink-0 items-center h-7 px-2.5 rounded-lg border border-border/70 bg-background text-[12px] font-medium text-foreground hover:bg-foreground/[0.04] transition-colors"
               >
                 {t('projectSkills.goToReview')}
               </button>
@@ -649,7 +649,7 @@ export function ProjectSkillDetailPage({
           {!isSpaceVariant && currentSkill && (
             <div
               data-testid="project-skill-detail-meta"
-              className="grid grid-cols-[auto_1fr_auto_1fr] items-baseline gap-x-4 gap-y-2 rounded-[10px] bg-background px-4 py-3 text-[12.5px] shadow-minimal"
+              className="grid grid-cols-[auto_1fr_auto_1fr] items-baseline gap-x-4 gap-y-2 rounded-xl bg-background px-4 py-3 text-[12.5px] shadow-minimal"
             >
               <span className="text-muted-foreground">{t('projectSkills.metaCreatedBy')}</span>
               <span data-testid="project-skill-meta-created-by" className="truncate text-foreground">
@@ -679,7 +679,7 @@ export function ProjectSkillDetailPage({
           {isSpaceVariant && (
             <div
               data-testid="project-skill-space-bar"
-              className="flex items-center gap-2.5 rounded-[10px] border border-border/60 bg-foreground/[0.03] px-3 py-2 text-[12.5px] text-muted-foreground"
+              className="flex items-center gap-2.5 rounded-xl border border-border/60 bg-foreground/[0.03] px-3 py-2 text-[12.5px] text-muted-foreground"
             >
               <Copy className="size-3.5 shrink-0" aria-hidden="true" />
               <span>{t('projectSkills.spaceReadonlyBar')}</span>
@@ -690,7 +690,7 @@ export function ProjectSkillDetailPage({
           {isSystemVariant && (
             <div
               data-testid="project-skill-system-bar"
-              className="flex items-center gap-2.5 rounded-[10px] border border-border/60 bg-foreground/[0.03] px-3 py-2 text-[12.5px] text-muted-foreground"
+              className="flex items-center gap-2.5 rounded-xl border border-border/60 bg-foreground/[0.03] px-3 py-2 text-[12.5px] text-muted-foreground"
             >
               <Sparkles className="size-3.5 shrink-0" aria-hidden="true" />
               <span>{t('projectSkills.systemReadonlyBar')}</span>
@@ -720,7 +720,7 @@ export function ProjectSkillDetailPage({
               </div>
               <div
                 data-testid="project-skill-description-text"
-                className="rounded-[10px] bg-background px-4 py-3 text-[13px] leading-[1.6] text-foreground/90 shadow-minimal"
+                className="rounded-xl bg-background px-4 py-3 text-[13px] leading-[1.6] text-foreground/90 shadow-minimal"
               >
                 {currentSkill.description}
               </div>
@@ -747,21 +747,21 @@ export function ProjectSkillDetailPage({
             {sourceLoading ? (
               <div
                 data-testid="project-skill-source-loading"
-                className="rounded-[10px] bg-background px-4 py-3 text-[12px] text-muted-foreground shadow-minimal"
+                className="rounded-xl bg-background px-4 py-3 text-[12px] text-muted-foreground shadow-minimal"
               >
                 {t('projectSkills.detailSourceLoading')}
               </div>
             ) : sourceError ? (
               <div
                 data-testid="project-skill-source-error"
-                className="flex items-center justify-between gap-2 rounded-[10px] border border-border bg-foreground/[0.03] px-3 py-2.5 text-[12px] text-muted-foreground"
+                className="flex items-center justify-between gap-2 rounded-xl border border-border bg-foreground/[0.03] px-3 py-2.5 text-[12px] text-muted-foreground"
               >
                 <span>{sourceError}</span>
                 <button
                   type="button"
                   data-testid="project-skill-source-retry"
                   onClick={() => setSourceReloadTick((n) => n + 1)}
-                  className="inline-flex shrink-0 items-center gap-1 h-7 px-2.5 rounded-[6px] text-[12px] font-medium bg-foreground/[0.08] text-foreground hover:bg-foreground/[0.12] transition-colors"
+                  className="inline-flex shrink-0 items-center gap-1 h-7 px-2.5 rounded-md text-[12px] font-medium bg-foreground/[0.08] text-foreground hover:bg-foreground/[0.12] transition-colors"
                 >
                   {t('projectSkills.detailSourceRetry')}
                 </button>
@@ -769,7 +769,7 @@ export function ProjectSkillDetailPage({
             ) : (
               <div
                 data-testid="project-skill-instructions-preview"
-                className="rounded-[10px] bg-background px-4 py-3.5 shadow-minimal"
+                className="rounded-xl bg-background px-4 py-3.5 shadow-minimal"
               >
                 <Info_Markdown maxHeight={420}>
                   {isSpaceVariant
@@ -802,7 +802,7 @@ export function ProjectSkillDetailPage({
                   {currentSkill.files.map((file) => (
                     <li
                       key={file.path}
-                      className="inline-flex items-center gap-1.5 h-7 rounded-[7px] bg-background px-2.5 text-[12px] text-foreground/80 shadow-minimal"
+                      className="inline-flex items-center gap-1.5 h-7 rounded-lg bg-background px-2.5 text-[12px] text-foreground/80 shadow-minimal"
                       title={formatSkillFileSize(file.sizeBytes)}
                     >
                       <FileText className="size-3 text-muted-foreground shrink-0" aria-hidden="true" />
@@ -829,7 +829,7 @@ export function ProjectSkillDetailPage({
                     data-testid="project-skill-copy-to-project"
                     disabled={copying}
                     onClick={() => void runCopySpaceSkill()}
-                    className="inline-flex items-center gap-1.5 h-8 px-3 rounded-[8px] border border-border/70 bg-background text-[12.5px] font-medium text-foreground hover:bg-foreground/[0.04] disabled:opacity-40 transition-colors"
+                    className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border border-border/70 bg-background text-[12.5px] font-medium text-foreground hover:bg-foreground/[0.04] disabled:opacity-40 transition-colors"
                   >
                     <Copy className="size-3.5" aria-hidden="true" />
                     {t('projectSkills.copyToProjectAndEdit')}
@@ -843,7 +843,7 @@ export function ProjectSkillDetailPage({
                     data-testid="project-skill-detail-export"
                     disabled={exporting}
                     onClick={() => void handleExport()}
-                    className="inline-flex items-center gap-1.5 h-8 px-3 rounded-[8px] border border-border/70 bg-background text-[12.5px] font-medium text-foreground hover:bg-foreground/[0.04] disabled:opacity-40 transition-colors"
+                    className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border border-border/70 bg-background text-[12.5px] font-medium text-foreground hover:bg-foreground/[0.04] disabled:opacity-40 transition-colors"
                   >
                     <Download className="size-3.5" aria-hidden="true" />
                     {t('projectSkills.menuExport')}
@@ -854,7 +854,7 @@ export function ProjectSkillDetailPage({
                     disabled={!canDelete || deleting}
                     title={!canDelete ? t('projectSkills.deleteForbidden') : undefined}
                     onClick={() => void handleDelete()}
-                    className="inline-flex items-center gap-1.5 h-8 px-3 rounded-[8px] text-[12.5px] font-medium text-destructive hover:bg-destructive/10 disabled:cursor-not-allowed disabled:opacity-40 transition-colors"
+                    className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg text-[12.5px] font-medium text-destructive hover:bg-destructive/10 disabled:cursor-not-allowed disabled:opacity-40 transition-colors"
                   >
                     <Trash2 className="size-3.5" aria-hidden="true" />
                     {t('projectSkills.menuDelete')}
@@ -909,13 +909,13 @@ export function ProjectSkillDetailPage({
             // name — the IPC carries no name parameter), so the placeholder
             // must say slug, not 技能名称.
             placeholder={t('projectSkills.copyConflictSlugPlaceholder')}
-            className="w-full rounded-[6px] border border-border bg-background px-2.5 py-1.5 text-[13px] text-foreground outline-none focus:ring-1 focus:ring-ring"
+            className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-[13px] text-foreground outline-none focus:ring-1 focus:ring-ring"
           />
           <div className="flex justify-end gap-2 pt-2">
             <button
               type="button"
               onClick={() => setCopyConflictOpen(false)}
-              className="h-8 px-3 rounded-[6px] text-[13px] text-muted-foreground hover:bg-foreground/[0.05]"
+              className="h-8 px-3 rounded-md text-[13px] text-muted-foreground hover:bg-foreground/[0.05]"
             >
               {t('projectSkills.detailCancel')}
             </button>
@@ -924,7 +924,7 @@ export function ProjectSkillDetailPage({
               data-testid="project-skill-copy-conflict-confirm"
               disabled={!copyConflictInput.trim() || copyRetrying}
               onClick={() => void handleRetryCopyWithSlug()}
-              className="h-8 px-3 rounded-[6px] text-[13px] font-medium bg-foreground text-background disabled:opacity-40"
+              className="h-8 px-3 rounded-md text-[13px] font-medium bg-foreground text-background disabled:opacity-40"
             >
               {t('projectSkills.detailSave')}
             </button>

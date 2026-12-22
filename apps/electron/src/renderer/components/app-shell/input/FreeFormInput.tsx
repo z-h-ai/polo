@@ -2250,7 +2250,8 @@ export function FreeFormInput({
               <circle cx="12" cy="12" r="10" />
               <path d="M12 16v-4M12 8h.01" />
             </svg>
-            <span className="min-w-0 flex-1">{gateNotice}</span>
+            {/* D3 复审小尾巴：正文文字 text-info-text，容器色留给图标。 */}
+            <span className="min-w-0 flex-1 text-info-text">{gateNotice}</span>
           </div>
         )}
 

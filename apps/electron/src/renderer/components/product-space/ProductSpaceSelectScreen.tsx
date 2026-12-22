@@ -113,8 +113,8 @@ export function ProductSpaceSelectScreen({
 
   return (
     <div style={style} className={clientWorkbenchFocusClassName + ' flex h-full items-center justify-center overflow-y-auto bg-background p-[32px]'} data-testid="product-space-select-screen">
-      <section className="w-full max-w-[520px] rounded-[20px] border border-border bg-surface p-[30px] text-center shadow-modal-small">
-        <span className="mx-auto mb-[18px] grid size-[52px] place-items-center rounded-[14px] bg-[var(--info-soft)] text-info" aria-hidden="true">
+      <section className="w-full max-w-[520px] rounded-2xl border border-border bg-surface p-[30px] text-center">
+        <span className="mx-auto mb-[18px] grid size-[52px] place-items-center rounded-2xl bg-[var(--info-soft)] text-info" aria-hidden="true">
           <Building2 className="size-[25px]" />
         </span>
         <h1 className="m-0 text-[24px] font-[720] tracking-[-0.035em] text-foreground">{t('spaceSelect.title')}</h1>
@@ -154,14 +154,14 @@ export function ProductSpaceSelectScreen({
                 onClick={() => setSelectedId(space.id)}
                 className={cn(
                   // 方案 A 行组合（原型 .space-row）：两行 meta（名称 + 标记），52px 最小行高。
-                  'flex min-h-[52px] w-full items-center gap-[11px] rounded-[10px] border border-transparent px-[12px] py-[9px] text-left transition-colors',
+                  'flex min-h-[52px] w-full items-center gap-[11px] rounded-xl border border-transparent px-[12px] py-[9px] text-left transition-colors',
                   'hover:bg-foreground-5 focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent',
                   isSelected && 'border-accent/30 bg-foreground-5 client-material-selected',
                 )}
               >
                 <span
                   className={cn(
-                    'flex size-[26px] shrink-0 items-center justify-center rounded-[6px] text-[14px] font-semibold text-accent',
+                    'flex size-[26px] shrink-0 items-center justify-center rounded-md text-[14px] font-semibold text-accent',
                     'bg-[var(--accent-soft)]',
                   )}
                   aria-hidden="true"
@@ -206,7 +206,7 @@ export function ProductSpaceSelectScreen({
 
         {selectedRestricted && selected ? (
           <p
-            className="mt-[14px] m-0 flex items-start gap-[8px] rounded-[10px] bg-[var(--destructive-soft)] px-[12px] py-[10px] text-left text-[14px] leading-[1.55] text-destructive"
+            className="mt-[14px] m-0 flex items-start gap-[8px] rounded-xl bg-[var(--destructive-soft)] px-[12px] py-[10px] text-left text-[14px] leading-[1.55] text-destructive"
             role="status"
             data-testid="product-space-select-restricted-note"
           >

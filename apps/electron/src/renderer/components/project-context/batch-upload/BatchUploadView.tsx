@@ -53,7 +53,7 @@ function EntryStatusBadge({ entry }: { entry: BatchUploadEntry }) {
     )
   }
   if (entry.status === 'success') {
-    return <Check className="h-3.5 w-3.5 text-emerald-600" aria-hidden="true" data-testid="pc-batch-entry-status" data-status="success" />
+    return <Check className="h-3.5 w-3.5 text-success" aria-hidden="true" data-testid="pc-batch-entry-status" data-status="success" />
   }
   if (entry.status === 'failed') {
     return <X className="h-3.5 w-3.5 text-destructive" aria-hidden="true" data-testid="pc-batch-entry-status" data-status="failed" />
@@ -147,7 +147,7 @@ export function BatchUploadView({ controller, onBack, onClose, maxUploadBytes }:
       </div>
 
       {(truncated || defaultedDown || hiddenCount > 0) && !uploading && (
-        <p className="text-[12px] text-amber-600" role="status" data-testid="pc-batch-budget-note">
+        <p className="text-[12px] text-info-text" role="status" data-testid="pc-batch-budget-note">
           {truncated && t('projectContext.upload.batch.truncated')}
           {truncated && (defaultedDown || hiddenCount > 0) && ' '}
           {defaultedDown && t('projectContext.upload.batch.submitCapped', { max: PC_BATCH_SUBMIT_MAX })}

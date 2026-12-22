@@ -131,11 +131,13 @@ import {
   type PendingUsedSkillSelect,
 } from "@/components/project-skills/project-skills-utils"
 import { ProjectPromptsPage, ProjectPromptDetailPage, ProjectPromptEditorDialog } from "@/components/project-prompts/ProjectPromptsPage"
+import { ProjectPromptsEmptyState } from "@/components/project-prompts/ProjectPromptsEmptyState"
 import { ProjectPromptReviewPanel } from "@/components/project-prompts/ProjectPromptReviewPanel"
 import { useProjectPrompts, refreshProjectPrompts, usePromptsViewClosedWhileSkillsViewOpen } from "@/atoms/projectPrompts"
 import {
   extractPpromptErrorCode,
   getPpromptErrorMessage,
+  isProjectPromptsDirectoryReady,
   resolveProjectPromptsEscapeTarget,
   resolveProjectPromptsSelection,
   subscribeOpenProjectPromptsView,
@@ -2796,12 +2798,12 @@ function AppShellContent({
     return {
       id: "nav:projectSkillReviews",
       title: (
-        <span className="font-semibold text-amber-700 dark:text-amber-400">
+        <span className="font-semibold text-info-text">
           {t("projectSkills.reviewsNavCount", { count: projectSkillsPendingReviewCount })}
         </span>
       ),
       icon: Check,
-      iconColor: "text-amber-700 dark:text-amber-400",
+      iconColor: "text-info-text",
       variant: (projectSkillsViewOpen && projectSkillsMain === 'review') ? "default" : "ghost",
       onClick: () => {
         openProjectSkillsView('review')
@@ -3336,10 +3338,28 @@ function AppShellContent({
         />
       )
     }
-    // Desktop 'empty': the navigator list already shows the project's empty
-    // state with its 新建 entry — no duplicate overlay (deviation from the
-    // skills view's dual-entry empty page, noted in the card report).
-    return null
+    // Desktop 'empty': POO-453 B3 U7 (BUG-048) — the navigator list shows the
+    // empty list with its 新建 entry AND the content overlay now carries the
+    // prompts empty face (same dual-entry language as the skills view; the
+    // blank right column was the registered BUG-048 inconsistency).
+    // POO-453 复审（BUG-048 闭环）: the face is only truthful for a LOADED
+    // directory — while the first load is in flight, or after it failed (the
+    // list shows its 不可用+重试 face), rendering 还没有常用提示词 would
+    // contradict the navigator and flash on non-empty projects. The gate is
+    // the pure three-state reducer (loadedAt distinguishes the idle
+    // `loadFailed: false` from a real clean load).
+    if (!isProjectPromptsDirectoryReady({
+      loadFailed: projectPromptsDirectory.loadFailed,
+      loadedAt: projectPromptsDirectory.loadedAt,
+    })) {
+      return null
+    }
+    return (
+      <ProjectPromptsEmptyState
+        onBack={handleProjectPromptsCloseView}
+        onCreate={() => { setProjectPromptsCreateOpen(true); setProjectPromptsCreateError(null) }}
+      />
+    )
   }, [
     isProjectTab,
     isAutoCompact,
@@ -3348,6 +3368,8 @@ function AppShellContent({
     projectPromptsOverlayState,
     projectPromptsMain,
     projectPromptsDirectory.prompts,
+    projectPromptsDirectory.loadFailed,
+    projectPromptsDirectory.loadedAt,
     selectedProjectPrompt,
     activeProject,
     resolveProjectMemberName,

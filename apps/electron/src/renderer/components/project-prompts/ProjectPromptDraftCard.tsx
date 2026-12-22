@@ -119,12 +119,12 @@ function ProjectPromptDraftCardItem({
     <div
       data-testid={`project-prompt-draft-card-${draft.draftId}`}
       data-draft-card="true"
-      className="rounded-[10px] border border-border bg-background/95 p-3.5 shadow-minimal space-y-3"
+      className="rounded-xl bg-background/95 p-3.5 shadow-minimal space-y-3"
     >
       {/* Header: icon + display-only name + badge (POO-324: the editable
           description input is gone; the name stays the baseline h4) */}
       <div className="flex items-start gap-2.5">
-        <div className="mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-[8px] bg-foreground/[0.06]">
+        <div className="mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-lg bg-foreground/[0.06]">
           <NotebookPen className="size-4 text-muted-foreground" aria-hidden="true" />
         </div>
 
@@ -141,7 +141,7 @@ function ProjectPromptDraftCardItem({
               className={cn(
                 'shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium',
                 isSaved
-                  ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                  ? 'bg-success/15 text-success-text'
                   : 'bg-foreground/[0.06] text-muted-foreground',
               )}
             >
@@ -174,7 +174,7 @@ function ProjectPromptDraftCardItem({
       )}
 
       {/* Collapsible body preview */}
-      <div className="rounded-[8px] border border-border/60 bg-foreground/[0.02]">
+      <div className="rounded-lg border border-border/60 bg-foreground/[0.02]">
         <button
           type="button"
           data-testid="project-prompt-draft-preview-toggle"
@@ -202,7 +202,7 @@ function ProjectPromptDraftCardItem({
         <div className="flex items-center justify-between gap-2 pt-1 border-t border-border/50">
           <span
             data-testid="project-prompt-draft-saved-status"
-            className="inline-flex items-center gap-1 text-[12px] text-emerald-600 dark:text-emerald-400"
+            className="inline-flex items-center gap-1 text-[12px] text-success-text"
           >
             <Check className="size-3.5 shrink-0" aria-hidden="true" />
             <span>{t('projectPrompts.draft.savedMessage')}</span>
@@ -211,7 +211,7 @@ function ProjectPromptDraftCardItem({
             type="button"
             data-testid="project-prompt-draft-view-prompt"
             onClick={() => onViewPrompt?.(savedPrompt!)}
-            className="inline-flex items-center gap-1 h-7 px-2.5 rounded-[6px] text-[12px] font-medium bg-foreground/[0.08] text-foreground hover:bg-foreground/[0.12] transition-colors"
+            className="inline-flex items-center gap-1 h-7 px-2.5 rounded-md text-[12px] font-medium bg-foreground/[0.08] text-foreground hover:bg-foreground/[0.12] transition-colors"
           >
             <span>{t('projectPrompts.draft.viewPrompt')}</span>
             <ExternalLink className="size-3" aria-hidden="true" />
@@ -224,7 +224,7 @@ function ProjectPromptDraftCardItem({
             data-testid="project-prompt-draft-dismiss"
             disabled={saving}
             onClick={handleContinueEditing}
-            className="inline-flex items-center h-7 px-2.5 rounded-[6px] text-[12px] text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground disabled:opacity-40 transition-colors"
+            className="inline-flex items-center h-7 px-2.5 rounded-md text-[12px] text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground disabled:opacity-40 transition-colors"
           >
             {t('projectPrompts.draft.dismiss')}
           </button>
@@ -233,7 +233,7 @@ function ProjectPromptDraftCardItem({
             data-testid="project-prompt-draft-save"
             disabled={saving || editableName.trim().length === 0 || precheckIssues.length > 0}
             onClick={() => void handleSave()}
-            className="inline-flex items-center gap-1 h-7 px-3 rounded-[6px] text-[12px] font-medium bg-foreground text-background hover:opacity-90 disabled:opacity-40 transition-opacity"
+            className="inline-flex items-center gap-1 h-7 px-3 rounded-md text-[12px] font-medium bg-foreground text-background hover:opacity-90 disabled:opacity-40 transition-opacity"
           >
             {saving ? t('projectPrompts.draft.saving') : t('projectPrompts.draft.save')}
           </button>

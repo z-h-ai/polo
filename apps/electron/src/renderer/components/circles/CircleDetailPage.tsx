@@ -169,7 +169,7 @@ function CircleUnavailableState({
   if (phase === 'loading') {
     return (
       <div
-        className="mt-[16px] flex items-center gap-[8px] rounded-[13px] border border-border px-4 py-3 text-xs text-muted-foreground"
+        className="mt-[16px] flex items-center gap-[8px] rounded-xl border border-border px-4 py-3 text-xs text-muted-foreground"
         data-testid="circle-detail-unavailable-loading"
       >
         <LoaderCircle className="size-4 animate-spin" aria-hidden="true" />
@@ -180,7 +180,7 @@ function CircleUnavailableState({
   if (phase === 'idle') {
     return (
       <div
-        className="mt-[16px] rounded-[13px] border border-border bg-surface client-material-card px-4 py-3 text-xs text-muted-foreground"
+        className="mt-[16px] rounded-xl border border-border bg-surface client-material-card px-4 py-3 text-xs text-muted-foreground"
         data-testid="circle-detail-unavailable-idle"
       >
         {t('poo70.c3.state.idle')}
@@ -190,7 +190,7 @@ function CircleUnavailableState({
   if (phase === 'denied') {
     return (
       <div
-        className="mt-[16px] rounded-[13px] border border-destructive/25 bg-destructive/8 px-4 py-3 text-xs text-destructive"
+        className="mt-[16px] rounded-xl border border-destructive/25 bg-destructive/8 px-4 py-3 text-xs text-destructive"
         data-testid="circle-detail-unavailable-denied"
       >
         {t('homeApps.organization.accessError')}
@@ -207,8 +207,8 @@ function CircleUnavailableState({
       <div
         className={
           phase === 'error'
-            ? 'mt-[16px] flex flex-wrap items-center justify-between gap-[10px] rounded-[13px] border border-destructive/25 bg-destructive/8 px-4 py-3 text-xs text-destructive'
-            : 'mt-[16px] flex flex-wrap items-center justify-between gap-[10px] rounded-[13px] border border-info/20 bg-info/8 px-4 py-3 text-xs text-info-text'
+            ? 'mt-[16px] flex flex-wrap items-center justify-between gap-[10px] rounded-xl border border-destructive/25 bg-destructive/8 px-4 py-3 text-xs text-destructive'
+            : 'mt-[16px] flex flex-wrap items-center justify-between gap-[10px] rounded-xl border border-info/20 bg-info/8 px-4 py-3 text-xs text-info-text'
         }
         data-testid={`circle-detail-unavailable-${phase}`}
       >
@@ -217,7 +217,7 @@ function CircleUnavailableState({
           <button
             type="button"
             data-testid="circle-detail-unavailable-retry"
-            className="inline-flex min-h-[28px] shrink-0 items-center justify-center whitespace-nowrap rounded-[8px] border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
+            className="inline-flex min-h-[28px] shrink-0 items-center justify-center whitespace-nowrap rounded-lg border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
             onClick={onRetry}
           >
             {t('homeApps.actions.tryAgain')}
@@ -230,10 +230,10 @@ function CircleUnavailableState({
   // scope's authoritative rows — the exited fact, same wording as C4.
   return (
     <div
-      className="mt-[16px] grid justify-items-center gap-[10px] rounded-[20px] border border-dashed border-border px-[20px] py-[34px] text-center"
+      className="mt-[16px] grid justify-items-center gap-[10px] rounded-2xl border border-dashed border-border px-[20px] py-[34px] text-center"
       data-testid="circle-detail-unavailable-exited"
     >
-      <span className="grid size-[52px] place-items-center rounded-[14px] bg-muted text-muted-foreground">
+      <span className="grid size-[52px] place-items-center rounded-2xl bg-muted text-muted-foreground">
         <UserRoundX className="size-[25px]" aria-hidden="true" />
       </span>
       <h2 className="m-0 text-[18px] font-bold tracking-[-0.02em]">
@@ -464,7 +464,7 @@ export function CircleDetailPage({
             type="button"
             data-testid="circle-detail-back"
             onClick={handleBack}
-            className="inline-flex min-h-[30px] w-fit shrink-0 items-center gap-[5px] rounded-[6px] border-0 bg-transparent px-[8px] text-[14px] font-medium text-foreground-60 hover:bg-foreground-5 hover:text-foreground"
+            className="inline-flex min-h-[30px] w-fit shrink-0 items-center gap-[5px] rounded-md border-0 bg-transparent px-[8px] text-[14px] font-medium text-foreground-60 hover:bg-foreground-5 hover:text-foreground"
           >
             {t('poo70.c9.page.back')}
           </button>
@@ -540,8 +540,8 @@ export function CircleDetailPage({
               onClick={() => handleSectionChange(entry)}
               className={
                 section === entry
-                  ? 'inline-flex min-h-[32px] items-center justify-center rounded-[8px] border border-transparent bg-[var(--accent-soft)] px-[12px] text-[14px] font-medium text-accent'
-                  : 'inline-flex min-h-[32px] items-center justify-center rounded-[8px] border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5'
+                  ? 'inline-flex min-h-[32px] items-center justify-center rounded-lg border border-transparent bg-[var(--accent-soft)] px-[12px] text-[14px] font-medium text-accent'
+                  : 'inline-flex min-h-[32px] items-center justify-center rounded-lg border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5'
               }
             >
               {t(sectionTabKey(entry))}
@@ -557,7 +557,7 @@ export function CircleDetailPage({
               type="button"
               data-testid="circle-detail-support-entry"
               onClick={() => setSupportOpen(true)}
-              className="inline-flex min-h-[30px] items-center gap-[6px] rounded-[8px] border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
+              className="inline-flex min-h-[30px] items-center gap-[6px] rounded-lg border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5"
             >
               <LifeBuoy className="size-[14px]" aria-hidden="true" />
               {t('poo70.c9.support.entry')}
@@ -619,7 +619,7 @@ export function CircleDetailPage({
                     type="button"
                     data-testid="circle-detail-exit"
                     onClick={handleRequestLeave}
-                    className="inline-flex min-h-[32px] items-center justify-center rounded-[8px] border border-destructive bg-transparent px-[12px] text-[14px] font-medium text-destructive hover:bg-destructive/8"
+                    className="inline-flex min-h-[32px] items-center justify-center rounded-lg border border-destructive bg-transparent px-[12px] text-[14px] font-medium text-destructive hover:bg-destructive/8"
                   >
                     {t('poo70.c9.exit.button')}
                   </button>
@@ -630,7 +630,7 @@ export function CircleDetailPage({
               panel switches to its restore state on its own. */}
               {leave.state.outcome?.kind === 'left' && (
                 <div
-                  className="mt-[14px] rounded-[13px] border border-border bg-surface client-material-card px-4 py-3 text-xs"
+                  className="mt-[14px] rounded-xl border border-border bg-surface client-material-card px-4 py-3 text-xs"
                   data-testid="circle-detail-leave-outcome"
                   data-verification={leave.state.outcome.verification}
                 >
@@ -657,7 +657,7 @@ export function CircleDetailPage({
                     data-testid="circle-detail-leave-reverify"
                     disabled={leave.state.reverifying}
                     onClick={leave.reverify}
-                    className="mt-[10px] inline-flex min-h-[28px] items-center justify-center rounded-[8px] border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5 disabled:cursor-not-allowed disabled:opacity-50"
+                    className="mt-[10px] inline-flex min-h-[28px] items-center justify-center rounded-lg border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground hover:bg-foreground-5 disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     {t('poo70.c7.result.reverify')}
                   </button>

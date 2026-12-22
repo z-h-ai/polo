@@ -83,18 +83,18 @@ export function MemberCircleRow({ model, onOpen, testId = 'circle-row' }: Member
         : t('poo70.c3.count.none')
   return (
     // Review cascade: grid 52px / minmax(0,1fr) / auto, gap 20, padding 24,
-    // radius 20; base card surface + minimal shadow; hover lifts border toward
-    // accent. The row is NOT itself a navigation surface — only the explicit
+    // radius 20; base card surface + minimal shadow; hover lifts the shadow a
+    // step. The row is NOT itself a navigation surface — only the explicit
     // 查看详情 action opens detail.
     <article
       data-testid={testId}
       data-circle-id={model.circleId}
       data-entitlement-state={model.entitlementState}
-      className="grid grid-cols-[52px_minmax(0,1fr)_auto] items-center gap-[20px] rounded-[20px] border border-border bg-surface client-material-card p-[24px] shadow-xs transition-[border-color,box-shadow] hover:border-accent/35 hover:shadow-middle max-[850px]:grid-cols-[44px_minmax(0,1fr)_auto] max-[850px]:gap-[14px] max-[850px]:p-[20px]"
+      className="grid grid-cols-[52px_minmax(0,1fr)_auto] items-center gap-[20px] rounded-2xl bg-surface client-material-card p-[24px] shadow-xs hover:shadow-middle max-[850px]:grid-cols-[44px_minmax(0,1fr)_auto] max-[850px]:gap-[14px] max-[850px]:p-[20px]"
     >
       <span
         aria-hidden="true"
-        className={`grid size-[52px] flex-none place-items-center rounded-[16px] text-[20px] font-bold max-[850px]:size-[44px] max-[850px]:rounded-[14px] max-[850px]:text-[18px] ${AVATAR_TONE_CLASSES[model.avatarTone]}`}
+        className={`grid size-[52px] flex-none place-items-center rounded-2xl text-[20px] font-bold max-[850px]:size-[44px] max-[850px]:rounded-2xl max-[850px]:text-[18px] ${AVATAR_TONE_CLASSES[model.avatarTone]}`}
       >
         {model.avatarChar}
       </span>
@@ -124,7 +124,7 @@ export function MemberCircleRow({ model, onOpen, testId = 'circle-row' }: Member
       <button
         type="button"
         data-testid="circle-row-open"
-        className="inline-flex min-h-[32px] items-center justify-center whitespace-nowrap self-center rounded-[8px] border-0 bg-transparent px-[12px] text-[14px] font-medium text-accent hover:bg-[color-mix(in_srgb,var(--accent)_7%,transparent)]"
+        className="inline-flex min-h-[32px] items-center justify-center whitespace-nowrap self-center rounded-lg border-0 bg-transparent px-[12px] text-[14px] font-medium text-accent hover:bg-[color-mix(in_srgb,var(--accent)_7%,transparent)]"
         onClick={() => onOpen(model)}
       >
         {t('poo70.c3.row.open')}

@@ -428,8 +428,10 @@ function SidebarQuotaSection({ quota }: { quota: SidebarUserQuota }) {
         />
       </div>
       {isWarning && (
-        <div className="mt-1.5 flex items-center gap-1 text-[14px] text-info">
-          <AlertTriangle className="h-2.5 w-2.5" />
+        // D3 复审小尾巴：配额警示是文字（2.08:1 不达标）→ text-info-text；
+        // 图标显式保留裸 text-info。
+        <div className="mt-1.5 flex items-center gap-1 text-[14px] text-info-text">
+          <AlertTriangle className="h-2.5 w-2.5 text-info" />
           {t('sidebar.userMenu.quotaWarning', { percent: usagePct })}
         </div>
       )}

@@ -1497,9 +1497,12 @@ it('R7 actual clock expiry agrees in list, heading and subscription without a ne
   membershipsByAccount['account-a'] = [member]
   await renderAssembly()
   await act(async () => { probeClientPage!.navigate({ kind: 'circle-detail', circleId: 'circle-1', section: 'subscription' }) })
-  await screen.findByTestId('circle-subscription-status')
+  // POO-453 B3 U7 (DEV-26)：分区状态 pill 移除，状态由页头文案 + 分区根
+  // data-status（机器可读）共同承载。
+  await screen.findByTestId('circle-subscription-panel')
   expect(screen.getByTestId('circle-detail-status').textContent).toBe('有效')
-  await waitFor(() => expect(screen.getByTestId('circle-subscription-status').textContent).toBe('已到期'), { timeout: 2500 })
+  expect(screen.getByTestId('circle-subscription-panel').getAttribute('data-status')).toBe('active')
+  await waitFor(() => expect(screen.getByTestId('circle-subscription-panel').getAttribute('data-status')).toBe('expired'), { timeout: 2500 })
   expect(screen.getByTestId('circle-detail-status').textContent).toBe('已到期')
   await act(async () => { probeClientPage!.navigate({ kind: 'circles' }) })
   await screen.findByTestId('my-circles-page')

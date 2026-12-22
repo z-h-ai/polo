@@ -23,7 +23,7 @@ export function SourceNoticeIcon({ notice, className }: { notice: PcEntrySourceN
           data-testid="pc-source-notice-icon"
           data-notice={notice}
         >
-          <TriangleAlert className="h-3.5 w-3.5 text-amber-500" aria-hidden="true" />
+          <TriangleAlert className="h-3.5 w-3.5 text-info" aria-hidden="true" />
         </span>
       </TooltipTrigger>
       <TooltipContent>

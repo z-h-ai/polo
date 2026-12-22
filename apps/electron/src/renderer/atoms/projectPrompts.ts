@@ -101,6 +101,9 @@ export interface UseProjectPromptsReturn {
   prompts: ProjectPromptsState['prompts']
   canReview: boolean
   loadFailed: boolean
+  /** Last successful load's timestamp (0 = never loaded) — the "has this
+   * scope's directory actually arrived" half of the empty-state gate. */
+  loadedAt: number
   reload: () => void
 }
 
@@ -229,7 +232,7 @@ export function useProjectPrompts(
   // 30s window only governs the AUTOMATIC mount/scope/focus triggers.
   const reload = React.useCallback(() => load({ force: true }), [load])
 
-  return { prompts: state.prompts, canReview: state.canReview, loadFailed: state.loadFailed, reload }
+  return { prompts: state.prompts, canReview: state.canReview, loadFailed: state.loadFailed, loadedAt: state.loadedAt, reload }
 }
 
 /**

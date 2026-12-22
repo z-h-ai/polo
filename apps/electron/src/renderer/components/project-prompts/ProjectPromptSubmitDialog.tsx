@@ -99,7 +99,7 @@ export function ProjectPromptSubmitDialog({
               value={name}
               disabled={submitting}
               onChange={(e) => setName(e.target.value)}
-              className="w-full rounded-[8px] border border-border bg-background px-2.5 py-2 text-[13px] text-foreground outline-none focus:ring-1 focus:ring-ring disabled:opacity-50"
+              className="w-full rounded-lg border border-border bg-background px-2.5 py-2 text-[13px] text-foreground outline-none focus:ring-1 focus:ring-ring disabled:opacity-50"
             />
           </div>
           <div className="space-y-1.5">
@@ -113,7 +113,7 @@ export function ProjectPromptSubmitDialog({
               disabled={submitting}
               onChange={(e) => setBody(e.target.value)}
               rows={8}
-              className="w-full min-h-[160px] resize-y rounded-[8px] border border-border bg-background px-2.5 py-2 font-mono text-[13px] text-foreground outline-none focus:ring-1 focus:ring-ring disabled:opacity-50"
+              className="w-full min-h-[160px] resize-y rounded-lg border border-border bg-background px-2.5 py-2 font-mono text-[13px] text-foreground outline-none focus:ring-1 focus:ring-ring disabled:opacity-50"
             />
           </div>
         </div>
@@ -123,7 +123,7 @@ export function ProjectPromptSubmitDialog({
             data-testid="project-prompt-submit-cancel"
             disabled={submitting}
             onClick={onCancel}
-            className="h-8 px-3 rounded-[6px] text-[13px] text-muted-foreground hover:bg-foreground/[0.05] disabled:opacity-40"
+            className="h-8 px-3 rounded-md text-[13px] text-muted-foreground hover:bg-foreground/[0.05] disabled:opacity-40"
           >
             {t('common.cancel')}
           </button>
@@ -132,7 +132,7 @@ export function ProjectPromptSubmitDialog({
             data-testid="project-prompt-submit-confirm"
             disabled={!canSubmit}
             onClick={() => onSubmit(buildProjectPromptWriteInput({ name, body }))}
-            className="h-8 px-3 rounded-[6px] text-[13px] font-medium bg-accent text-accent-foreground disabled:opacity-40 hover:opacity-90"
+            className="h-8 px-3 rounded-md text-[13px] font-medium bg-accent text-accent-foreground disabled:opacity-40 hover:opacity-90"
           >
             {t('projectPrompts.submit.confirm')}
           </button>

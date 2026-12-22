@@ -9,6 +9,7 @@
  * pointed at this function in a later unit.
  */
 
+// 应用图标彩色兜底底：平台/来源识别色板，非装饰色（Q14-A；uio3-exempt 永久豁免）。
 const FALLBACK_COLORS = [
   'bg-emerald-500',
   'bg-sky-500',

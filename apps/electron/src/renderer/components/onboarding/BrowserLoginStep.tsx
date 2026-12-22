@@ -71,7 +71,7 @@ export function BrowserLoginStep({
       {isWaiting ? (
         <div
           data-testid="admin-browser-login-waiting"
-          className="mt-[20px] grid gap-[15px] rounded-[12px] border border-border bg-foreground-3 px-[16px] py-[18px]"
+          className="mt-[20px] grid gap-[15px] rounded-xl border border-border bg-foreground-3 px-[16px] py-[18px]"
           role="status"
         >
           <div className="flex items-center gap-[10px] text-[14px] font-medium text-foreground">
@@ -88,7 +88,7 @@ export function BrowserLoginStep({
           data-testid="admin-browser-login-start"
           onClick={onStart}
           disabled={disabled}
-          className="mt-[20px] inline-flex min-h-[48px] w-full items-center justify-center whitespace-nowrap rounded-[10px] border border-accent bg-accent px-[14px] text-[15px] font-medium text-white transition-colors hover:bg-[color-mix(in_srgb,var(--accent)_86%,black)] disabled:pointer-events-none disabled:opacity-50 client-material-control"
+          className="mt-[20px] inline-flex min-h-[48px] w-full items-center justify-center whitespace-nowrap rounded-xl border border-accent bg-accent px-[14px] text-[15px] font-medium text-white transition-colors hover:bg-[color-mix(in_srgb,var(--accent)_86%,black)] disabled:pointer-events-none disabled:opacity-50 client-material-control"
         >
           {t("onboarding.adminLogin.browserLogin.openAction")}
         </button>
@@ -103,7 +103,7 @@ export function BrowserLoginStep({
           data-testid="admin-browser-login-copy-link"
           onClick={() => { void copyLink() }}
           disabled={!isWaiting}
-          className="inline-flex min-h-[36px] w-full items-center justify-center gap-[6px] whitespace-nowrap rounded-[8px] border border-border px-[12px] text-[13px] font-medium text-foreground transition-colors hover:bg-foreground-5 disabled:pointer-events-none disabled:opacity-50 client-material-control"
+          className="inline-flex min-h-[36px] w-full items-center justify-center gap-[6px] whitespace-nowrap rounded-lg border border-border px-[12px] text-[13px] font-medium text-foreground transition-colors hover:bg-foreground-5 disabled:pointer-events-none disabled:opacity-50 client-material-control"
         >
           {copied ? (
             <>
@@ -124,7 +124,7 @@ export function BrowserLoginStep({
           type="button"
           data-testid="admin-browser-login-cancel"
           onClick={onCancel}
-          className="inline-flex min-h-[40px] items-center justify-center rounded-[8px] border border-border px-[12px] text-[14px] font-medium hover:bg-foreground-5"
+          className="inline-flex min-h-[40px] items-center justify-center rounded-lg border border-border px-[12px] text-[14px] font-medium hover:bg-foreground-5"
         >
           {t('common.cancel')}
         </button>

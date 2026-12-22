@@ -179,7 +179,7 @@ export function ProjectSkillHistoryDrawer({
             data-testid="project-skill-history-close"
             aria-label={t('common.close')}
             onClick={onClose}
-            className="inline-flex size-7 items-center justify-center rounded-[6px] text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground transition-colors"
+            className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground transition-colors"
           >
             <X className="size-4" aria-hidden="true" />
           </button>
@@ -198,7 +198,7 @@ export function ProjectSkillHistoryDrawer({
           ) : loadFailed ? (
             <div
               data-testid="project-skill-history-error"
-              className="rounded-[10px] border border-border bg-foreground/[0.03] px-3 py-2.5 text-[12px] text-muted-foreground"
+              className="rounded-xl border border-border bg-foreground/[0.03] px-3 py-2.5 text-[12px] text-muted-foreground"
             >
               {t('projectSkills.historyLoadFailed')}
             </div>
@@ -214,7 +214,7 @@ export function ProjectSkillHistoryDrawer({
                     key={version.version}
                     data-testid={`project-skill-history-row-v${version.version}`}
                     className={cn(
-                      'flex flex-col gap-1 rounded-[10px] bg-background px-3 py-2.5 text-[12.5px] shadow-minimal',
+                      'flex flex-col gap-1 rounded-xl bg-background px-3 py-2.5 text-[12.5px] shadow-minimal',
                       isCurrent && 'shadow-tinted',
                     )}
                   >
@@ -223,7 +223,7 @@ export function ProjectSkillHistoryDrawer({
                       {isCurrent && (
                         <span
                           data-testid="project-skill-history-current-tag"
-                          className="rounded-[5px] bg-accent/10 px-1.5 py-0 text-[10.5px] font-bold text-accent"
+                          className="rounded-md bg-accent/10 px-1.5 py-0 text-[10.5px] font-bold text-accent"
                         >
                           {t('projectSkills.currentVersion')}
                         </span>
@@ -235,7 +235,7 @@ export function ProjectSkillHistoryDrawer({
                           data-testid={`project-skill-history-rollback-v${version.version}`}
                           disabled={rollingBackVersion !== null}
                           onClick={() => void handleRollback(version)}
-                          className="inline-flex items-center gap-1 h-7 px-2 rounded-[6px] border border-border/70 bg-background text-[12px] font-medium text-foreground hover:bg-foreground/[0.04] disabled:opacity-40 transition-colors"
+                          className="inline-flex items-center gap-1 h-7 px-2 rounded-md border border-border/70 bg-background text-[12px] font-medium text-foreground hover:bg-foreground/[0.04] disabled:opacity-40 transition-colors"
                         >
                           <Undo2 className="size-3" aria-hidden="true" />
                           {t('projectSkills.rollbackToVersion')}

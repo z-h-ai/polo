@@ -458,3 +458,238 @@ EditPopover 内联 16 → `rounded-2xl`、annotations/lazy 两漏收件收刻度
 正则字面量/JSX 文本内的 `//`、注释开始符不吞其后真实类名，复核方三条注入探针
 入库为自测），白名单补逻辑方位前缀 s/e/ss/se/es/ee，ui 侧补扫 annotations/lazy
 （两文件第一轮已收刻度）。两豁免表仍为空。
+
+# POO-453 第 3 批（B3）——设置、应用、技能、登录、计费、企业圈子收安静纸面
+
+## U0 · 准备（2026-12-21，分支 POO-453/feat/quiet-paper-batch3，基线 667769314）
+
+**两边界**：`build.py --check` 与 `prototype_refresh --check --boundary {new-task,main-integration}`
+在 HEAD 均为 current。注意：`build.py --check` 需要发布时同款环境变量
+`VITE_BIN=/Users/wow/project/z-h-ai/polo-dir/main/node_modules/.bin/vite`——该值经
+vite `import.meta.env` 内联进 entries/baseline.html，缺省时 bundle 差 74 字节报 drift
+（本工作树首次直跑即因此失败；带该变量逐字节再生通过）。
+
+**守卫扩建（D7 + 审查修正①②③，跨单元串行改）**：
+- `rounded-scale-guard.test.ts`：WALK_DIRS 加 B3 十二棵树；SINGLE_FILES 加
+  `pages/settings/**`（18 文件）、`pages/SkillInfoPage.tsx`、`App.tsx`、`utils/session.ts`；
+  永久排除补 Q18 六文件（AllAppsView/ManageHomeAppsDialog/OrganizationAppCard/AppIcon/
+  SettingsEditRow/WorkspaceCreationScreen/ConnectionIcon）；豁免表列全量 50 文件
+  （U1 16 + U2 12 + U3 17 + U4 1 + U5 3 + U6 1）；「表为空」断言改为
+  「表全量登记（非空）」；行内豁免标记 `uio3-exempt:` 同行生效（stripComments
+  保留带标记注释），自测探针入库。8 pass。
+- `hardcoded-color-guard.test.ts`：由双文件契约扩为通用扫描（保留 b2 两文件契约
+  测试）。色相清单 amber/yellow/orange/emerald/green/red/blue/sky + warning 令牌
+  （修正③）；扫描范围与圆角守卫同款 + `components/ResetConfirmationDialog.tsx`；
+  豁免表列全量 32 文件（U1 11 + U2 7 + U3 3 + U4 1 + U6 10；MessagingPlatformIcon
+  品牌色为 hex 字面量不入调色板类扫描，U2 改码时按 D3 加行内标记）；
+  新增 warning 零出现与 `--on-accent` 调用点零出现断言（修正①：限 renderer，
+  排除 lib/client-workbench-style.ts 继承声明；残余表 U6 清空）。9 pass。
+
+**场景与出图**：scenes.tsx 新增 8 场景（project-skills-list / project-prompts-page /
+automations-list-panel / automation-info-page / product-space-select /
+messaging-pairing-code-dialog / messaging-whatsapp-connect-dialog / circle-detail-support），
+自动化与消息五场景整体复用 playground 注册（registryEntryScene，条目无 wrapper 时
+补挂 NavigationProvider——AutomationInfoPage 走 useNavigation，playground 全局有、
+基线场景层需自挂）；fixtures.tsx 增技能/提示词/支持分区夹具（本地改动点、已保存态、
+待审核徽标各有承载行）。capture.js 同名键 41 个 + 圈子深路由就绪选择器。
+改前图 `before-b3/` 82 张（41 场景 × 浅深）已逐张目检：技能列表本地改动琥珀点与
+待审核徽标、自动化详情琥珀/绿徽标、空间选择受限红标与紫 CTA、WhatsApp 二维码、
+设置 18 页、登录四态、圈子三分区、画廊、对话/回复卡/genui 卡全部挂载正常。
+
+**D9 复核冻结（决定 28 延续，七条全部在 HEAD 复现）**：
+| 项 | HEAD 复核 | U7 动作 |
+|---|---|---|
+| DEV-18 | zh-Hans creatorSkills 段仍写「Skill」（新建 Skill 草稿/Skill slug/type.skill/slugPlaceholder） | 文案统一「技能」，7 语言核对 |
+| DEV-24 | MessagingSettingsPage.tsx:894 `settings.messaging.<platform>.notConnected` zh-Hans 缺键回退英文 | 补 7 语言键 |
+| DEV-26 | CircleSubscriptionPanel.tsx:400/:411 分区头与页头重复圈子名+状态 pill | 去分区头重复 |
+| BUG-037 | ProjectSkillsListPanel 待审核徽标无数字替代组数量（isolated:370 钉现状） | 徽标带数字；断言随单元更新（修正⑥） |
+| BUG-048 | ProjectPromptsPage 空态右栏留白（技能页有完整空态） | 空态面对齐技能页 |
+| BUG-060 | CrashFallback.tsx:19-25 标题「请重启」按钮「重新加载」；上报关闭仍写已上报 | 文案对齐实况 |
+| DEV-13 | zh-Hans.json:4293 退出确认框写「清空本机…本地数据」实际全保留 | 文案对齐实况（7 语言） |
+
+**13 道产品拍板项**：只整理待问清单（编号/现状/问题/改前图引用）交编排方统一问
+（决定 30），本批不加入口不改行为；答复除纯文案外转功能缺陷卡（修正⑦）。
+
+## U1 · 技能（2026-12-21）
+
+**改动**（118 处替换，全部带计数断言落地）：
+- 圆角收刻度 79（project-skills 7 文件）+ 34（project-prompts 4 文件）+ 5（automations
+  5 文件）；映射 4→sm、5/6→md、7/8→lg、10/12→xl、14→2xl。
+- 语义色：amber/orange→info 家族、emerald→success 家族（ProjectSkillDetailPage 五处、
+  ProjectSkillsListPanel 徽标与改动点、ProjectSkillDraftCard/PromptDraftCard 已保存态、
+  ProjectPromptReviewPanel 冲突条与待审徽标、ProjectPromptsPage 待审入口、SkillInfoPage
+  三条警示条、app-shell/SkillsListPanel:162 安全过期徽标）；warning 假令牌 5 处改 info
+  （AutomationAvatar ×2 组、AutomationEventTimeline blocked）；成对 dark: 变体删除。
+- 双线 5 处去 `border border-*` 留细线类（ProjectSkillDraftCard:124、PromptDraftCard:122、
+  PromptReviewPanel:155、ProjectPromptsPage:687、ProjectSkillsEmptyState:83 只删
+  `border border-accent`——shadow-minimal 被测试钉住保留，Plan D2 细则）。
+- `shadow-panel-focused`（HistoryDrawer 抽屉）按 Plan 保留不动。
+
+**守卫**：两表删 U1 组行（圆角 16、颜色 11+SINGLE_FILES 恢复 SkillInfoPage 扫描行——
+首版脚本误删已复原）；守卫 17 pass。
+
+**定向测试**：project-skills 7 文件 105、project-prompts 3 文件 46、automations 3 文件
+25、SkillInfoPage 2 文件 7、SkillsListPanel 13——全 0 fail。typecheck:all / lint /
+i18n 三项全过；再生链七步全绿（build.py 52 场景再生；check_design_system 与
+build.py --check 需带发布时 VITE_BIN 环境变量——check_design_system 内部裸跑
+build.py --check，U0 记录适用）。
+
+**闸门图**：after-u1-b3/ 10 张（5 场景浅深）逐张目检通过。深色对比重点：本地改动小标
+与待审核徽标换 text-info-text 后暗部亮度与改前 dark:text-amber-400 相当（逐像素
+ΔB≈+6，清晰可读）；已保存态 text-success-text 在深浅两态均清晰。默认主题 --info
+本身即琥珀（hue 70），故浅色外观与改前一致属预期（联动换主题才是差异点）。
+
+## U2 · 圈子与企业（2026-12-21）
+
+**改动**：circles 10 文件圆角 98 处收刻度（13px×48→xl、14/16/20px→2xl、8px→lg、
+10/12→xl、6→md，与 Plan 锚点计数一致）；双线 2 行去 `border border-border` 留细线
+（MemberCircleRow:93 shadow-xs、CircleReturnPanel:164 shadow-middle）；messaging 语义
+色 8 处（三连接对话框已连接态 emerald→success、AccessModeBanner amber→info、
+BindingAllowListPopover 选中勾、OwnersListEditor 成员徽标）；workspace 8 色收口
+（ConnectRemote 连接成功×2→success-text、旧服务警示 yellow→info 家族）；primitives
+`shadow-strong` 改 `border border-border bg-surface`（D2-3）；MessagingPlatformIcon
+2 处 `rounded-[3px]`→sm + 品牌色 3 行加 `// uio3-exempt` 行内标记（D3）。
+
+**守卫**：两表删 U2 组行（圆角 12、颜色 7）；守卫 17 pass。
+
+**定向测试**：circles 8 文件 157、messaging 1 文件 6、workspace 1 文件 3——全 0 fail。
+typecheck:all / lint / i18n 三项过；再生链七步全绿。
+
+**闸门图**：after-u2-b3/ 16 张（8 场景浅深）逐张目检通过：我的圈子与详情三分区
+平涂白面细边、无双线无真阴影；设置·消息页平台图标品牌色不变（Telegram 蓝/
+WhatsApp 绿/Lark 青）；配对码与 WhatsApp 二维码对话框正常；「Not connected」英文
+回退为已冻结的 DEV-24（U7 补文案）。
+
+## U3 · 启动登录与空间（2026-12-21）
+
+**改动**：页面级 `shadow-modal-small` ×7 删除（OnboardingWizard:139、AdminLoginStep:223、
+AdminKickedStep:14、ContractGate:39、ErrorScreen:16、PreparationScreen:44、
+SelectScreen:116——卡片均已有 border border-border）；AdminKickedStep 毛玻璃卡改
+`rounded-2xl border border-border bg-surface p-7 text-center`（blur/border-white/20/
+bg-background/72 删）；ApiKeyInput:734 真浮层 shadow-modal-small 保留（红线）；
+onboarding 21 + product-space 16 + apisetup 3 + App.tsx 1 + utils/session.ts 1 圆角收
+刻度（含 24/18/17/14→2xl、3→sm、2→xs）；ResetConfirmationDialog amber→info 家族 2 处；
+GitBashWarning text-red-500→text-destructive；utils/session.ts 搜索高亮黄 rounding 收
+xs 并加 `// uio3-exempt` 行内标记（b2 D4 遗留）。
+
+**守卫**：两表删 U3 组行（圆角 17、颜色 3）；守卫 17 pass。
+
+**定向测试**：onboarding 4 文件 23、product-space 5 文件 53、apisetup 1 文件 13、
+utils 2 文件 55、transport banner 7——全 0 fail。typecheck:all / lint / i18n 三项过；
+再生链七步全绿。
+
+**闸门图**：after-u3-b3/ 12 张（6 场景浅深）逐张目检通过：登录四态卡白面细边无投影；
+空间选择卡投影消失（改前后对比 before-b3/before-product-space-select-*.png 底部
+投影差可见）；输入框弹出层保留轻投影（ApiKeyInput 真浮层不动）。
+
+## U4 · 设置收尾（2026-12-21）
+
+**改动**（Plan D6：只 2 处圆角 + ServerSettingsPage warning）：SettingsNavigator
+:110/:143 `rounded-[8px]`→`rounded-lg`（导航骨架不动）；ServerSettingsPage:187/:266
+`bg-warning` 假令牌条改 `bg-info/10 border-info/20 text-info`（D4-3；warning 类无
+令牌、改前 CSS 不生成，属呈现缺陷修复）。SettingsEditRow 无引用不动（Q18）。
+
+**守卫**：两表删 U4 组行（各 1）；守卫 17 pass。
+
+**定向测试**：pages/settings/__tests__ 17 文件 103 用例全 0 fail（含
+SettingsNavigator.assistant-shortcut）。typecheck:all / lint / i18n 三项过；再生链
+七步全绿。
+
+**闸门图**：after-u4-b3/ 36 张（settings×18 浅深）与 before-b3/ 逐张像素对照：
+全部 0 个 >3Δ 像素——与「仅 2 处圆角变化」一致（0.5px 刻度差的抗锯齿低于阈值）；
+警示条是条件态（开关后才出现），补交互探针图
+u4-settings-server-warnings-{light,dark}.png：真实点击「启用服务器模式」后两条
+警示条（needsRestart + 未启用 TLS）以 info 家族样式渲染，深浅可读。
+
+## U5 · 首页遗留（2026-12-21）
+
+**改动**：b1 欠账 50 处任意值圆角收刻度——HomePage 40（横幅 13px×4→xl）+
+MemberAppCard 5 + HomeAppErrorToastDescription 1；42px 应用图标 tile `rounded-[13px]`
+保留并加 `// uio3-exempt: Q14-A` 行内标记（HomePage 3 处 + MemberAppCard 1 处，
+见下方偏离记录）；lib/project-visuals.ts 兜底色板加豁免注释（D3 永久豁免，lib 不在
+守卫扫描内）。
+
+**偏离 Plan 记录**：Plan/审查修正写「豁免仅应用图标 tile 2 处」（HomePage:538、
+MemberAppCard:111）；HEAD 实际同款 42px `rounded-[13px]` tile 活代码共 4 处
+（HomePage 另有 :3148 设备本地卡、:3208 我的应用字母 tile）。Q14-A「角是图标形状
+组成部分」对四处同等成立，改 15px 会 visibly 改图标形状——按派发规则 6 就地修正：
+四处全部带标记保留，「豁免 2 处」为侦察计数漏，请在验收时按 4 处核对。
+
+**守卫**：圆角表删 U5 组行（3）；守卫 17 pass（标记识别放行 4 处 tile）。
+
+**定向测试**：tab-browser HomePage 11 文件 191、MemberAppCard 26、
+project-visuals.isolated 5（预期不红清单项）——全 0 fail。typecheck:all / lint /
+i18n 三项过；再生链七步全绿。
+
+**闸门图**：after-u5-b3/ 6 张（home-page、workspace-home、workspace-circle-detail
+浅深）目检通过：首页与工作台整页正常，guide/项目卡圆角在刻度上，创建项目按钮
+规格不回退。
+
+## U6 · 全产品写死色收口（2026-12-21）
+
+**改动**：b1/b2 域残留调色板色 30 处清零——app-shell（AppShell 2、SessionItem 4 标记、
+SourcesListPanel 1、TransportConnectionBanner 2、ImageSupportWarningBanner 2）、
+project-context（AssetRow 2、AssetUploadDialog 1、ProjectFileLibrary 2、SourceNoticeIcon 1、
+BatchUploadView 2）、info/Info_GroupedList warning→info；warning 假令牌全产品清零；
+`--on-accent` 调用点 3 处改 `text-accent-foreground`（client-workbench.ts:19、
+ProjectMembersPanel:713、packages/ui DistillSuggestionCard:462——renderer 扫描零残留；
+Checkbox.tsx:21 不改登记遗留，修正①）；support/ReportProblemDialog 圆角 7 处收刻度。
+品牌/搜索高亮黄行内标记补齐：SessionItem 4 处（平台 pill ×2 + 搜索高亮 ×2）、
+MessagingPlatformIcon 3 处（U2）、utils/session.ts 1 处（U3）、project-visuals.ts 注释（U5）。
+
+**守卫收口（D7 串行改终点）**：两表删 U6 组行（圆角 1、颜色 11）并清空；「表为空」
+断言在两守卫恢复；ON_ACCENT_RESIDUAL 清空、`--on-accent` 零出现转绝对断言。
+守卫 17 pass：**renderer 活代码任意值圆角 0（豁免仅 4 处 42px 应用图标 tile 行内
+标记）、调色板色与 warning 0（豁免仅品牌/搜索高亮行内标记）**——UIO3-11 成立。
+
+**定向测试**：transport 7、history-error 2、tab sidebar 31、static-siblings 3、
+FileLibrary 38、AssetRow 17、UploadDialog 13、MembersPanel 15、BatchUpload 9、
+ReportProblemDialog 26、DistillSuggestionCard 14——175 用例全 0 fail。
+typecheck:all / lint / i18n 三项过；再生链七步全绿。
+
+**回归图**：after-u6-b3/ 8 张（conversation、chat-turn-card、genui-card、
+product-space-select 浅深）目检通过；client-workbench 主按钮（空间选择 CTA）
+`text-accent-foreground` 默认主题零视觉变化（修正④单独回归面）。
+
+## U7 · 体验项（D9 冻结清单，2026-12-21）
+
+| 项 | 落地 |
+|---|---|
+| DEV-18 | zh-Hans 20 处「Skill/Creator Skill/workspace Skill」→「技能」（creatorSkills 段 18 值 + project.entry.emptyHint + projectSkills.emptyBody；其余 6 语言本就合法） |
+| DEV-24 | 补 `settings.messaging.{telegram,whatsapp,lark}.notConnected` × 7 语言（:894 的英文回退消除） |
+| DEV-26 | CircleSubscriptionPanel 分区头去重：圈子名+状态 pill 删除（页头 circle-detail-title/status 承载一次）；分区根加 `data-status` 机器可读状态 |
+| BUG-037 | 待审核徽标改 `projectSkills.reviewsNavCount`（带数字「待审核 (N)」；AppShell 同款键复用，无新键） |
+| BUG-048 | 新组件 ProjectPromptsEmptyState（镜像技能空态双入口语言）+ AppShell empty overlay 接线（原返回 null 留白处）；4 新键 × 7 语言 |
+| BUG-060 | errors.crash.description 7 语言改「界面出现问题。重新加载即可恢复。」（去「请重启」与「错误已被上报」两处不实文案） |
+| DEV-13 | topbar.account.logoutConfirmDescription 7 语言改「本机的会话与草稿会保留，云端数据不受影响」（对齐 PC-F09 实况） |
+
+**随单元更新的断言**（修正⑥口径，逐条）：ProjectSkillsListPanel.isolated 徽标
+`'待审核'`→`'待审核 (2)'`、拖入安装文案两处 Skill→技能；CircleSubscriptionPanel
+.interaction 17 处 status pill 引用改分区根 `data-status`/去重断言；
+CircleDetailPage.interaction R7 时钟到期断言同改。行为断言（validity/restore/cap/
+suspension/价格单次）全部保留。
+
+**定向测试**：skills list 14、prompts page 33、新 ProjectPromptsEmptyState 2、
+subscription 41、CircleDetailPage 30、Messaging forget 4——全 0 fail。i18n 三项过
+（parity 4435 键 × 6、sorted、coverage）；typecheck:all / lint / 再生链七步全绿。
+
+**证据图**：after-u7-b3/ 4 张——skills 徽标带数、订阅分区头仅「订阅与权益」一次。
+提示词空态面挂在真实 AppShell 覆盖层，基线场景（面板直挂）不可达，留真机出图清单；
+其 face 由新增孤立测试钉住。
+
+## 批次终稿摘要（POO-453 B3，2026-12-21）
+
+提交序列（分支 POO-453/feat/quiet-paper-batch3，基线 667769314）：
+723471dbe（U0 守卫扩建+8 场景+before-b3 82 张+D9 冻结）→ 7e0acb100（U1 技能）→
+c41cd8cd9（U2 圈子与企业）→ 0637aaa19（U3 启动登录与空间）→ 429afcbb6（U4 设置
+收尾）→ 72a87bdd6（U5 首页遗留）→ d4c360d34（U6 全产品写死色收口+守卫清空）→
+930da9d9c（U7 D9 冻结七条）→ U8（本提交：spec.md §13.17 + 绑定再生 + 终稿）。
+
+出图清单：before-b3/ 82、after-u1-b3/ 10、after-u2-b3/ 16、after-u3-b3/ 12、
+after-u4-b3/ 38（36 对照 + 2 探针）、after-u5-b3/ 6、after-u6-b3/ 8、after-u7-b3/ 4。
+逐张目检结论见各单元节。
+
+终批门禁状态：renderer 任意值圆角 0（豁免 4 处应用图标 tile 行内标记）、调色板色与
+warning 0（豁免品牌/搜索高亮行内标记）——两守卫豁免表为空且钉住；两边界 current
+（build.py --check 需发布时 VITE_BIN 指向 main 工作树 vite，环境要求见 U0 节）。
+全量泳道、隔离全量、electron:build 与 e2e 重跑按派发留给编排方统一跑。
