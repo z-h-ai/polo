@@ -1996,10 +1996,8 @@
   ],
   "schema_version": 2,
   "snapshot": {
-    "head": "62544dd03853dfbe981bea3576577952449022cd",
-    "head_dirty": [
-      "packages/shared/src/i18n/locales/zh-Hans.json"
-    ],
+    "head": "a0806f786bd138909fd4f5c1b7656ba9a8c44886",
+    "head_dirty": [],
     "note": "Input state at the time the inputs LAST changed (git head plus uncommitted/untracked input paths of THIS build). Currency is proven by inputs hashes + regeneration, not by comparing this snapshot to the current git state."
   }
 }
