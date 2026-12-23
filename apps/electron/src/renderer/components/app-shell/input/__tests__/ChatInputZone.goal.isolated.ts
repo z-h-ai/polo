@@ -308,6 +308,64 @@ describe('ChatInputZone × Plan 接线（POO-481 U6）', () => {
     expect(screen.queryByTestId('plan-strip')).toBeNull()
   })
 
+  it('清单已暂停 + goal 运行中：折叠行不显示 doing（paused 优先于 running，plan 所有者裁决）', () => {
+    const p = projection()
+    store.set(goalProjectionAtomFamily(p.sessionId), p)
+    store.set(planProjectionAtomFamily(p.sessionId), {
+      revision: 1,
+      sessionId: p.sessionId,
+      plan: planRecord({ status: 'paused', pauseReason: 'user_stop' }),
+    })
+    renderZone(p.sessionId)
+    // The user sent an unrelated plain message while the list is paused — the
+    // collapsed line keeps the plain step copy, never the doing copy.
+    expect(screen.getByTestId('goal-strip-summary').textContent).toBe('Write the hero copy')
+    expect(screen.getByTestId('goal-strip-plan-count').textContent).toBe('Step 2 of 3')
+    // PlanStrip still yields the slot to the live goal record.
+    expect(screen.queryByTestId('plan-strip')).toBeNull()
+  })
+
+  it('goal 暂停 + 清单 in_progress/awaiting 并存：折叠行取首个 awaiting 项文案（P2 边缘态）', () => {
+    const p = projection({
+      goal: {
+        id: 'goal-1',
+        sessionId: 'zone-anything',
+        anchorMessageId: 'm1',
+        objective: 'Ship the renderer',
+        supplementMessageIds: [],
+        status: 'paused',
+        pauseReason: 'manual',
+        version: 2,
+        runGeneration: 1,
+        elapsedMs: 1200,
+        criteria: [],
+        todos: [],
+        createdAt: 1,
+        updatedAt: 2,
+      },
+    })
+    store.set(goalProjectionAtomFamily(p.sessionId), p)
+    store.set(planProjectionAtomFamily(p.sessionId), {
+      revision: 1,
+      sessionId: p.sessionId,
+      plan: planRecord({
+        items: [
+          planItem('Lay out the header', 'completed'),
+          planItem('Write the hero copy', 'in_progress'),
+          planItem('Pick the hero image', 'awaiting_confirmation'),
+          planItem('Wire the signup form', 'pending'),
+        ],
+      }),
+    })
+    renderZone(p.sessionId)
+    // The live goal owns the slot (PlanStrip renders nothing) and the FIRST
+    // awaiting item carries the collapsed line — the upstream in_progress
+    // item must not swallow the awaiting row into the plain row.
+    expect(screen.queryByTestId('plan-strip')).toBeNull()
+    expect(screen.getByTestId('goal-strip-summary').textContent).toBe('Pick the hero image · waiting for you')
+    expect(screen.getByTestId('goal-strip-plan-count')).not.toBeNull()
+  })
+
   it('goal 展开面板首行放回原话', () => {
     const p = projection()
     store.set(goalProjectionAtomFamily(p.sessionId), p)

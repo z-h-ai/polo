@@ -668,6 +668,7 @@
   "chat.permissionRequired": "Permiso requerido",
   "chat.permissionRequiredNotification": "Necesita tu autorización: {{name}}",
   "chat.plan.awaitingStep": "{{step}} · esperando tu confirmación",
+  "chat.plan.commandFailed": "Falló la acción de la lista de tareas: {{error}}",
   "chat.plan.doing": "{{step}}…",
   "chat.plan.doneLine": "Se completaron {{total}} pasos",
   "chat.plan.pausedRemaining_one": "En pausa · queda {{count}} paso",

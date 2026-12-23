@@ -1,10 +1,12 @@
 /** POO-481 U6: PlanStrip contract — the read-only task-list bar above the
  * chat input. Pins the locked condition table (no list / terminal /
  * remaining=0 / stopped → nothing; a live goal yields the slot to GoalStrip;
- * processing → doing copy + running badge; idle awaiting → awaiting copy +
- * reply badge; paused and the active fallback → step + count + paused badge +
- * the single 继续 action), the narrow-window classes (truncate label,
- * shrink-0 count/badge, nowrap row), and the fire-and-forget resume wiring.
+ * paused BEFORE processing (U6 review, plan-owner ruling: a paused list is
+ * never being worked on) → step + count + paused badge + the single 继续
+ * action; processing → doing copy + running badge; an awaiting item → the
+ * FIRST awaiting item's copy + reply badge; idle active fallback → same as
+ * paused), the narrow-window classes (truncate label, shrink-0 count/badge,
+ * nowrap row), and the fire-and-forget resume wiring.
  * Renders the real component with real i18n; no App/AppShell dependencies. */
 import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
@@ -176,6 +178,25 @@ describe('PlanStrip 四态文案与徽标（POO-481 U6 条件表 3-6）', () => 
     expect(screen.queryByTestId('plan-strip-resume')).toBeNull()
   })
 
+  it('边缘态（P2）：in_progress 与 awaiting 并存 → 取首个 awaiting 项，不落已暂停', () => {
+    render(tree(plan({
+      status: 'active',
+      items: [
+        item('Lay out the header', 'completed'),
+        item('Write the hero copy', 'in_progress'),
+        item('Pick the hero image', 'awaiting_confirmation'),
+        item('Wire the signup form', 'pending'),
+      ],
+    })))
+    // The still-in_progress item upstream must not swallow the row into the
+    // paused branch — the FIRST awaiting item carries the copy.
+    expect(screen.getByTestId('plan-strip-label').textContent).toBe('Pick the hero image · waiting for you')
+    expect(screen.getByTestId('plan-strip-status').textContent).toBe('Reply to continue')
+    expect(screen.queryByTestId('plan-strip-count')).toBeNull()
+    expect(screen.queryByTestId('plan-strip-resume')).toBeNull()
+    expect(screen.getByTestId('plan-strip-status').textContent).not.toContain('Paused')
+  })
+
   it('已暂停：主文案 current.content + 步数，徽标 pausedRemaining(remaining)，继续按钮发 onResume', () => {
     const onResume = mock(() => {})
     render(tree(plan({ status: 'paused', pauseReason: 'user_stop' }), { onResume }))
@@ -207,6 +228,32 @@ describe('PlanStrip 四态文案与徽标（POO-481 U6 条件表 3-6）', () => 
       ],
     })))
     expect(screen.getByTestId('plan-strip-status').textContent).toBe('Paused · 1 step left')
+  })
+})
+
+describe('PlanStrip paused 优先于 isProcessing（U6 审查，plan 所有者裁决）', () => {
+  it('已暂停清单 + 处理中：仍显示已暂停行，不误报「正在做某步 · 进行中」', () => {
+    // The user sent an unrelated plain message while the list is paused —
+    // the list is NOT being worked on, so the paused row wins regardless of
+    // isProcessing (a resume turn is unaffected: planResume flips the record
+    // to active before the send, taking the doing row).
+    render(tree(plan({ status: 'paused', pauseReason: 'user_stop' }), { isProcessing: true }))
+    expect(screen.getByTestId('plan-strip-label').textContent).toBe('Write the hero copy')
+    expect(screen.getByTestId('plan-strip-count').textContent).toBe('Step 2 of 3')
+    expect(screen.getByTestId('plan-strip-status').textContent).toBe('Paused · 2 steps left')
+    expect(screen.getByTestId('plan-strip-resume')).not.toBeNull()
+    expect(screen.getByTestId('plan-strip-status').textContent).not.toContain('Running')
+  })
+
+  it('已暂停清单 + 非处理中：已暂停行（顺序调整回归）', () => {
+    const onResume = mock(() => {})
+    render(tree(plan({ status: 'paused', pauseReason: 'user_stop' }), { onResume }))
+    expect(screen.getByTestId('plan-strip-label').textContent).toBe('Write the hero copy')
+    expect(screen.getByTestId('plan-strip-count').textContent).toBe('Step 2 of 3')
+    expect(screen.getByTestId('plan-strip-status').textContent).toBe('Paused · 2 steps left')
+    expect(screen.getByTestId('plan-strip-resume')).not.toBeNull()
+    fireEvent.click(screen.getByTestId('plan-strip-resume'))
+    expect(onResume).toHaveBeenCalledTimes(1)
   })
 })
 

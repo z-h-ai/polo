@@ -9,10 +9,14 @@
  *   1. no list / terminal status (completed, superseded) / remaining = 0 /
  *      status stopped                     → render nothing
  *   2. a live (non-terminal) goal record → render nothing (GoalStrip owns the slot)
- *   3. isProcessing                      → chat.plan.doing(step) + goal.statusRunning
- *   4. idle with an awaiting item        → chat.plan.awaitingStep(step) + goal.statusAwaitingUser
- *   5. idle + paused                     → step + chat.plan.stepCount +
+ *   3. status paused                     → step + chat.plan.stepCount +
  *                                          chat.plan.pausedRemaining(remaining) + goal.resume
+ *                                          — even while isProcessing (U6 review,
+ *                                          plan-owner ruling: a paused list is
+ *                                          never being worked on)
+ *   4. isProcessing                      → chat.plan.doing(step) + goal.statusRunning
+ *   5. an awaiting item                  → chat.plan.awaitingStep(first awaiting
+ *                                          item) + goal.statusAwaitingUser
  *   6. idle + active (fallback)          → same as paused
  *
  * Narrow windows: the label truncates (`min-w-0 truncate`), the count and
@@ -89,8 +93,26 @@ export function PlanStrip({ plan, goal, isProcessing = false, onResume }: PlanSt
     // 2. a live goal owns this slot until its record ends
     if (goal && !isGoalTerminal(goal.status)) return null
 
+    // 3/6. paused, and the active fallback (idle + still-active list reads as
+    // paused — the resume affordance is the honest recovery path either way).
+    // Paused wins over isProcessing: a paused list is NEVER being worked on,
+    // whatever unrelated message the user sends meanwhile (U6 review,
+    // plan-owner ruling). A resume turn is unaffected — planResume flips the
+    // record to active BEFORE the send, so that turn still hits the doing row.
+    const pausedView: PlanStripView = {
+      label: current?.content ?? plan.objective,
+      showCount: true,
+      currentIndex,
+      total: plan.items.length,
+      badge: {
+        label: t('chat.plan.pausedRemaining', { count: remaining }),
+        className: GOAL_BADGE_META.paused.className,
+      },
+      withResume: true,
+    }
+    if (plan.status === 'paused') return pausedView
     if (isProcessing) {
-      // 3. running — the worker is executing the current step
+      // 4. running — the worker is executing the current step
       const step = current?.activeForm ?? current?.content ?? ''
       return {
         label: t('chat.plan.doing', { step }),
@@ -104,12 +126,16 @@ export function PlanStrip({ plan, goal, isProcessing = false, onResume }: PlanSt
         withResume: false,
       }
     }
-    if (hasAwaiting && current?.status === 'awaiting_confirmation') {
-      // 4. waiting on the user — reply continues the list
+    if (hasAwaiting) {
+      // 5. waiting on the user — the FIRST awaiting item carries the copy, so
+      // an in_progress item upstream can't swallow the row into the paused
+      // branch (P2: in_progress + awaiting coexisting is an awaiting edge
+      // state, not a paused one).
+      const awaitingItem = plan.items.find(item => item.status === 'awaiting_confirmation')
       return {
-        label: t('chat.plan.awaitingStep', { step: current.content }),
+        label: t('chat.plan.awaitingStep', { step: awaitingItem?.content ?? '' }),
         showCount: false,
-        currentIndex,
+        currentIndex: awaitingItem ? plan.items.indexOf(awaitingItem) + 1 : 0,
         total: plan.items.length,
         badge: {
           label: t(GOAL_BADGE_META['awaiting-user'].labelKey),
@@ -119,19 +145,8 @@ export function PlanStrip({ plan, goal, isProcessing = false, onResume }: PlanSt
         withResume: false,
       }
     }
-    // 5/6. paused, and the active fallback (idle + still-active list reads as
-    // paused — the resume affordance is the honest recovery path either way)
-    return {
-      label: current?.content ?? plan.objective,
-      showCount: true,
-      currentIndex,
-      total: plan.items.length,
-      badge: {
-        label: t('chat.plan.pausedRemaining', { count: remaining }),
-        className: GOAL_BADGE_META.paused.className,
-      },
-      withResume: true,
-    }
+    // 6. idle + still-active fallback
+    return pausedView
   }, [plan, goal, isProcessing, t])
 
   // view is derived from plan, so both guards agree; the explicit plan check

@@ -8,7 +8,9 @@
  * the pre-U6 HEAD (61f7e6aa0) with the exact harness below. Regenerate ONLY
  * deliberately via `POLO_PLAN_PIXEL_CAPTURE=1` (same rule as a snapshot
  * update flag); the committed mode always asserts strict equality, so any
- * plan-driven DOM drift in a chat-only session fails here. */
+ * plan-driven DOM drift in a chat-only session fails here. A capture run is
+ * NEVER a pass: it asserts the fresh sample is still the no-strip shape,
+ * writes it, then fails on purpose — re-run WITHOUT the flag to verify. */
 import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
 import { createElement } from 'react'
@@ -85,9 +87,21 @@ describe('ChatInputZone plan 像素契约（POO-481 PLAN-UI-09）', () => {
     const html = container.innerHTML
 
     if (process.env.POLO_PLAN_PIXEL_CAPTURE === '1') {
+      // U6 review hardening: the capture branch used to write the sample and
+      // return, skipping the no-strip assertions — a run with the variable
+      // left set silently rewrote the golden and counted as green. Now the
+      // fresh sample is asserted BEFORE it touches disk, and the capture run
+      // FAILS on purpose afterwards: capturing is a deliberate two-step
+      // operation (capture, then re-run WITHOUT the flag to verify green).
+      expect(html).not.toContain('plan-strip')
+      expect(html).not.toContain('goal-strip')
       writeFileSync(GOLDEN_PATH, html)
       console.log(`[plan-pixel] golden sample written: ${GOLDEN_PATH}`)
-      return
+      throw new Error(
+        '[plan-pixel] 金样已重写（chat-input-zone-no-plan.golden.html）。'
+        + '这是刻意的显式失败：去掉 POLO_PLAN_PIXEL_CAPTURE 重跑本用例，'
+        + '确认不带变量时为绿，金样再生才算完成。',
+      )
     }
 
     const golden = readFileSync(GOLDEN_PATH, 'utf8')

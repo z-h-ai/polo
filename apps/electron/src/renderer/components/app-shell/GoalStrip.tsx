@@ -147,6 +147,17 @@ export function GoalStrip({ sessionId, goal, onPause, onResume, onOpenFile, plan
     if (!plan || isPlanTerminal(plan.status) || plan.status === 'stopped') return null
     const { current, currentIndex, remaining, hasAwaiting } = planCurrentStep(plan.items)
     if (!current) return null
+    // U6 review (plan-owner ruling): a paused list is never being worked on —
+    // the paused row wins over the goal's running signal, whatever unrelated
+    // message the user sends meanwhile. Mirrors PlanStrip's condition table.
+    if (plan.status === 'paused') {
+      return {
+        label: current.content,
+        currentIndex,
+        total: plan.items.length,
+        remaining,
+      }
+    }
     // The goal strip is mounted while this session's goal lifecycle runs —
     // its running state is the processing signal here (the plan under a live
     // goal is being worked on exactly then).
@@ -158,9 +169,12 @@ export function GoalStrip({ sessionId, goal, onPause, onResume, onOpenFile, plan
         remaining,
       }
     }
-    if (hasAwaiting && current.status === 'awaiting_confirmation') {
+    // U6 review P2: the FIRST awaiting item carries the copy — an in_progress
+    // item upstream must not swallow the awaiting row into the plain row.
+    if (hasAwaiting) {
+      const awaitingItem = plan.items.find(item => item.status === 'awaiting_confirmation')
       return {
-        label: t('chat.plan.awaitingStep', { step: current.content }),
+        label: t('chat.plan.awaitingStep', { step: awaitingItem?.content ?? current.content }),
         currentIndex,
         total: plan.items.length,
         remaining,

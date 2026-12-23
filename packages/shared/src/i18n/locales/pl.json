@@ -672,6 +672,7 @@
   "chat.permissionRequired": "Wymagane uprawnienie",
   "chat.permissionRequiredNotification": "Wymaga Twojej zgody: {{name}}",
   "chat.plan.awaitingStep": "{{step}} · czeka na Ciebie",
+  "chat.plan.commandFailed": "Nie udało się wykonać operacji na liście zadań: {{error}}",
   "chat.plan.doing": "{{step}}…",
   "chat.plan.doneLine": "Ukończono {{total}} kroków",
   "chat.plan.pausedRemaining_few": "Wstrzymano · pozostały {{count}} kroki",

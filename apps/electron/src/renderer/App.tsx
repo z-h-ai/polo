@@ -3671,10 +3671,10 @@ export default function App() {
           && (result as { ok?: unknown }).ok === false
         ) {
           const errorText = (result as { error?: string }).error ?? ''
-          toast.error(i18n.t('goal.commandFailed', { error: errorText }), { duration: 5000 })
+          toast.error(i18n.t('chat.plan.commandFailed', { error: errorText }), { duration: 5000 })
         }
       } catch (error) {
-        toast.error(i18n.t('goal.commandFailed', {
+        toast.error(i18n.t('chat.plan.commandFailed', {
           error: error instanceof Error ? error.message : String(error),
         }), { duration: 5000 })
       }

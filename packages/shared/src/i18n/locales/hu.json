@@ -668,6 +668,7 @@
   "chat.permissionRequired": "Engedély szükséges",
   "chat.permissionRequiredNotification": "Engedélyedre van szükség: {{name}}",
   "chat.plan.awaitingStep": "{{step}} · rád vár",
+  "chat.plan.commandFailed": "A feladatlista-művelet sikertelen: {{error}}",
   "chat.plan.doing": "{{step}}…",
   "chat.plan.doneLine": "{{total}} lépés elkészült",
   "chat.plan.pausedRemaining_one": "Szüneteltetve · {{count}} lépés van hátra",

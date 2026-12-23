@@ -668,6 +668,7 @@
   "chat.permissionRequired": "需要权限",
   "chat.permissionRequiredNotification": "需要你的授权：{{name}}",
   "chat.plan.awaitingStep": "{{step}} · 等你确认",
+  "chat.plan.commandFailed": "清单操作失败：{{error}}",
   "chat.plan.doing": "{{step}}…",
   "chat.plan.doneLine": "已完成 {{total}} 步",
   "chat.plan.pausedRemaining_one": "已暂停 · 还有 {{count}} 步没做",
