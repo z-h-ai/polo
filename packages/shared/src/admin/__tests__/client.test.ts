@@ -3407,3 +3407,125 @@ describe('AdminClient POO-487/IDNC-02 r4 identity negotiation (colleague options
     expect(fetchCalls[0]!.url).toContain(R4_QUERY);
   });
 });
+
+describe('AdminClient POO-487 poo205 r4 negotiation (project members + organization colleagues)', () => {
+  const MEMBERS_URL_MATCHER = '/api/client/organizations/org-1/projects/proj-1/members?';
+  const COLLEAGUES_URL_MATCHER = '/api/client/organizations/org-1/colleagues?';
+  /** Every negotiated request carries the exact r4 literal (unknown values are
+   * the admin side's deterministic 409, so the client must send ONLY this). */
+  const R4_QUERY = 'clientEnterpriseContract=poo196-client-enterprise-r4';
+  /** The frozen legacy literal these poo205 routes announce — an OLD admin
+   * answers it even when the request negotiated r4. */
+  const R1_QUERY_VALUE = 'poo205-contract-r1';
+
+  const r4MembersBody = {
+    contractVersion: 'poo196-client-enterprise-r4',
+    projectId: 'proj-1',
+    members: [{
+      accountId: 'acc-1',
+      displayName: '李明（华东区组织）',
+      role: 'member',
+      createdAt: '2026-11-08T00:00:00.000Z',
+      avatarUrl: '/api/avatars/acc-1?v=beef02',
+    }],
+  };
+  /** The frozen r1 shape: the r1 version literal, NO avatarUrl key. */
+  const legacyMembersBody = {
+    contractVersion: R1_QUERY_VALUE,
+    projectId: 'proj-1',
+    members: [{
+      accountId: 'acc-1',
+      displayName: '李明',
+      role: 'member',
+      createdAt: '2026-11-08T00:00:00.000Z',
+    }],
+  };
+  const r4ColleaguesBody = {
+    contractVersion: 'poo196-client-enterprise-r4',
+    organizationEnterpriseId: 'org-1',
+    colleagues: [{
+      accountId: 'acc-2',
+      displayName: '王芳（华东区组织）',
+      organizationRole: 'member',
+      avatarUrl: '/api/avatars/acc-2?v=cafe01',
+    }],
+  };
+  const legacyColleaguesBody = {
+    contractVersion: R1_QUERY_VALUE,
+    organizationEnterpriseId: 'org-1',
+    colleagues: [{
+      accountId: 'acc-2',
+      displayName: '王芳',
+      organizationRole: 'member',
+    }],
+  };
+
+  beforeEach(() => { originalFetch = globalThis.fetch; });
+  afterEach(() => { globalThis.fetch = originalFetch; });
+
+  it('listProjectMembers negotiates r4, parses the versioned envelope, and returns the contractVersion', async () => {
+    mockJsonFetch(r4MembersBody);
+    const client = new AdminClient('https://admin.example.com');
+    const response = await client.listProjectMembers('access-token', 'org-1', 'proj-1');
+    expect('contractVersion' in response && response.contractVersion).toBe('poo196-client-enterprise-r4');
+    expect(response.members[0]).toMatchObject({
+      displayName: '李明（华东区组织）',
+      avatarUrl: '/api/avatars/acc-1?v=beef02',
+    });
+    expect(fetchCalls).toHaveLength(1);
+    expect(fetchCalls[0]!.url).toContain(MEMBERS_URL_MATCHER);
+    expect(fetchCalls[0]!.url).toContain(R4_QUERY);
+  });
+
+  it('listProjectMembers falls back to the frozen r1 schema when an old admin answers the legacy literal', async () => {
+    mockJsonFetch(legacyMembersBody);
+    const client = new AdminClient('https://admin.example.com');
+    const response = await client.listProjectMembers('access-token', 'org-1', 'proj-1');
+    expect('contractVersion' in response && response.contractVersion).toBe(R1_QUERY_VALUE);
+    // The legacy wire never carries avatarUrl; the tolerant key reads null.
+    expect(response.members[0]).toMatchObject({ displayName: '李明', avatarUrl: null });
+    expect(fetchCalls[0]!.url).toContain(R4_QUERY);
+  });
+
+  it('listProjectMembers fails closed on an unknown contract version instead of downgrading to legacy', async () => {
+    mockJsonFetch({ ...r4MembersBody, contractVersion: 'poo205-contract-r9' });
+    await expect(new AdminClient('https://admin.example.com').listProjectMembers('access-token', 'org-1', 'proj-1'))
+      .rejects.toMatchObject({ errorCode: 'SERVER_ERROR' });
+    mockJsonFetch({ ...legacyMembersBody, contractVersion: 'poo196-client-enterprise-r5' });
+    await expect(new AdminClient('https://admin.example.com').listProjectMembers('access-token', 'org-1', 'proj-1'))
+      .rejects.toMatchObject({ errorCode: 'SERVER_ERROR' });
+  });
+
+  it('listOrganizationColleagues negotiates r4, falls back to r1, and fails closed on an unknown version', async () => {
+    mockJsonFetch(r4ColleaguesBody);
+    const client = new AdminClient('https://admin.example.com');
+    const negotiated = await client.listOrganizationColleagues('access-token', 'org-1');
+    expect('contractVersion' in negotiated && negotiated.contractVersion).toBe('poo196-client-enterprise-r4');
+    expect(negotiated.colleagues[0]).toMatchObject({
+      displayName: '王芳（华东区组织）',
+      avatarUrl: '/api/avatars/acc-2?v=cafe01',
+    });
+    expect(fetchCalls[0]!.url).toContain(COLLEAGUES_URL_MATCHER);
+    expect(fetchCalls[0]!.url).toContain(R4_QUERY);
+
+    mockJsonFetch(legacyColleaguesBody);
+    const legacy = await client.listOrganizationColleagues('access-token', 'org-1');
+    expect('contractVersion' in legacy && legacy.contractVersion).toBe(R1_QUERY_VALUE);
+    expect(legacy.colleagues[0]).toMatchObject({ displayName: '王芳', avatarUrl: null });
+    expect(fetchCalls[0]!.url).toContain(R4_QUERY);
+
+    mockJsonFetch({ ...r4ColleaguesBody, contractVersion: 'poo205-contract-r9' });
+    await expect(client.listOrganizationColleagues('access-token', 'org-1'))
+      .rejects.toMatchObject({ errorCode: 'SERVER_ERROR' });
+  });
+
+  it('the roster MUTATIONS stay frozen legacy — no negotiation parameter on their wire', async () => {
+    mockJsonFetch(legacyMembersBody);
+    const client = new AdminClient('https://admin.example.com');
+    await client.addProjectMembers('access-token', 'org-1', 'proj-1', { accountIds: ['acc-2'], role: 'member' });
+    // The frozen mutation URL carries NO query string at all — the admin
+    // answers the byte-identical legacy r1 body for it.
+    expect(fetchCalls[0]!.url).toContain('/api/client/organizations/org-1/projects/proj-1/members');
+    expect(fetchCalls[0]!.url).not.toContain('?');
+  });
+});

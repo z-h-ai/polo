@@ -1867,11 +1867,16 @@ export interface ElectronAPI {
   pmListProjects(input: import('@polo-ai/shared/protocol').PmListProjectsInputR2): Promise<import('@polo-ai/shared/protocol').ListProjectsResponse | import('@polo-ai/shared/protocol').ListPersonalProjectsResponse>
   pmCreateProject(input: import('@polo-ai/shared/protocol').PmCreateProjectInputR2): Promise<import('@polo-ai/shared/protocol').ProjectMutationResponse | import('@polo-ai/shared/protocol').PersonalProjectMutationResponse>
   pmUpdateProject(input: import('@polo-ai/shared/protocol').PmUpdateProjectInputR2): Promise<import('@polo-ai/shared/protocol').ProjectMutationResponse | import('@polo-ai/shared/protocol').PersonalProjectMutationResponse>
-  pmListProjectMembers(input: import('@polo-ai/shared/protocol').PmListProjectMembersInput): Promise<import('@polo-ai/shared/protocol').ListProjectMembersResponse>
+  // POO-487: both roster reads negotiate the poo205 r4 identity projection
+  // (`?clientEnterpriseContract=`) — the answer is the r4 envelope (space
+  // display names + real avatarUrl) or the frozen r1 shape (old admin),
+  // value-branched in the shared AdminClient; an unknown version fails
+  // closed there.
+  pmListProjectMembers(input: import('@polo-ai/shared/protocol').PmListProjectMembersInput): Promise<import('@polo-ai/shared/protocol').ListProjectMembersResponse | import('@polo-ai/shared/protocol').ListProjectMembersResponseR4>
   pmAddProjectMembers(input: import('@polo-ai/shared/protocol').PmAddProjectMembersInput): Promise<import('@polo-ai/shared/protocol').ListProjectMembersResponse>
   pmUpdateProjectMember(input: import('@polo-ai/shared/protocol').PmUpdateProjectMemberInput): Promise<import('@polo-ai/shared/protocol').UpdateProjectMemberResponse>
   pmRemoveProjectMember(input: import('@polo-ai/shared/protocol').PmRemoveProjectMemberInput): Promise<import('@polo-ai/shared/protocol').RemoveProjectMemberResponse>
-  pmListOrganizationColleagues(input: import('@polo-ai/shared/protocol').PmListOrganizationColleaguesInput): Promise<import('@polo-ai/shared/protocol').ListOrganizationColleaguesResponse>
+  pmListOrganizationColleagues(input: import('@polo-ai/shared/protocol').PmListOrganizationColleaguesInput): Promise<import('@polo-ai/shared/protocol').ListOrganizationColleaguesResponse | import('@polo-ai/shared/protocol').ListOrganizationColleaguesResponseR4>
 
   // POO-240: the first-entry default-project command. One structured result —
   // `created` / `none` / `aborted`; the name is the renderer-supplied

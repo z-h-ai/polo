@@ -149,8 +149,10 @@ import {
   CreateProjectInputSchema,
   DeleteMyAppResponseSchema,
   ListMyAppsResponseSchema,
+  ListOrganizationColleaguesResponseR4Schema,
   ListOrganizationColleaguesResponseSchema,
   ListPersonalProjectsResponseSchema,
+  ListProjectMembersResponseR4Schema,
   ListProjectMembersResponseSchema,
   ListProjectsResponseNegotiatedSchema,
   ListProjectsResponseSchema,
@@ -173,8 +175,10 @@ import {
   type DeleteMyAppResponse,
   type ListMyAppsResponse,
   type ListOrganizationColleaguesResponse,
+  type ListOrganizationColleaguesResponseR4,
   type ListPersonalProjectsResponse,
   type ListProjectMembersResponse,
+  type ListProjectMembersResponseR4,
   type ListProjectsResponse,
   type ListProjectsResponseNegotiated,
   type PersonalProjectMutationResponse,
@@ -3269,6 +3273,36 @@ export class AdminClient {
     return 'contractVersion' in (data as Record<string, unknown>);
   }
 
+  /** POO-487 poo205 r4 (spec: integration/poo205-r4-spec.md): the
+   * `contractVersion` VALUE a raw response body announces, or undefined when
+   * it carries no such key. poo205's frozen legacy bodies DO announce a
+   * version (the r1 literal), so — unlike `respondsWithContractVersion` above
+   * — the negotiated-vs-legacy discriminator for the organization roster
+   * reads is the VALUE, not key presence. */
+  private static announcedProjectContractVersion(data: unknown): unknown {
+    if (!data || typeof data !== 'object') return undefined;
+    return (data as Record<string, unknown>)['contractVersion'];
+  }
+
+  /** The parse branch shared by the two negotiated poo205 organization
+   * roster reads: an announced R4 literal parses through the R4 envelope; the
+   * frozen r1 literal (what an OLD admin answers when it ignores the
+   * negotiation parameter) falls back to the strict legacy schema. The two
+   * schemas are mutually exclusive (both are `.strict()` with disjoint
+   * version literals), so any OTHER announced value — a missing key included
+   * — fails the legacy parse closed (SERVER_ERROR): an unknown version is a
+   * contract breach, never a silent downgrade to legacy. */
+  private readOrganizationRosterResponse<R4Response, LegacyResponse>(
+    response: unknown,
+    r4Schema: ZodType<R4Response>,
+    legacySchema: ZodType<LegacyResponse>,
+  ): R4Response | LegacyResponse {
+    if (AdminClient.announcedProjectContractVersion(response) === CLIENT_ENTERPRISE_CONTRACT_VERSION_R4) {
+      return this.readSuccessResponse(response, r4Schema);
+    }
+    return this.readSuccessResponse(response, legacySchema);
+  }
+
   // -------------------------------------------------------------------------
   // Projects & my-apps (POO-205) — the organization-scoped project control
   // plane and the per-space member app surface. Creating a project is a
@@ -3402,17 +3436,25 @@ export class AdminClient {
     return this.readSuccessResponse(response, PersonalProjectMutationResponseSchema);
   }
 
-  /** GET /api/client/organizations/{orgId}/projects/{projectId}/members. */
+  /** GET /api/client/organizations/{orgId}/projects/{projectId}/members
+   * ?clientEnterpriseContract=poo196-client-enterprise-r4 — POO-487/POO-205
+   * r4: the request ALWAYS negotiates the r4 identity projection (displayName
+   * = the organization space's name, avatarUrl carried for real). An OLD
+   * admin ignores the parameter and answers the frozen r1 shape; the parse
+   * branches on the announced `contractVersion` VALUE (see
+   * readOrganizationRosterResponse) — r4 → the R4 envelope, r1 → the legacy
+   * schema, any other version fails closed (SERVER_ERROR), never a silent
+   * downgrade. */
   async listProjectMembers(
     accessToken: string,
     organizationEnterpriseId: string,
     projectId: string,
-  ): Promise<ListProjectMembersResponse> {
+  ): Promise<ListProjectMembersResponse | ListProjectMembersResponseR4> {
     const response = await this.request<unknown>(
-      this.organizationProjectsPath(organizationEnterpriseId, `/projects/${encodeURIComponent(projectId)}/members`),
+      `${this.organizationProjectsPath(organizationEnterpriseId, `/projects/${encodeURIComponent(projectId)}/members`)}${AdminClient.clientEnterpriseQuery({ [CLIENT_ENTERPRISE_LIST_CONTRACT_QUERY_PARAMETER]: CLIENT_ENTERPRISE_CONTRACT_VERSION_R4 })}`,
       { method: 'GET', accessToken },
     );
-    return this.readSuccessResponse(response, ListProjectMembersResponseSchema);
+    return this.readOrganizationRosterResponse(response, ListProjectMembersResponseR4Schema, ListProjectMembersResponseSchema);
   }
 
   /** POST .../members — bulk add; every account must already belong to the organization. */
@@ -3460,18 +3502,21 @@ export class AdminClient {
     return this.readSuccessResponse(response, RemoveProjectMemberResponseSchema);
   }
 
-  /** GET /api/client/organizations/{orgId}/colleagues — the ONLY roster a
+  /** GET /api/client/organizations/{orgId}/colleagues
+   * ?clientEnterpriseContract=poo196-client-enterprise-r4 — the ONLY roster a
    * project may pick members from (organization membership is admin-console
-   * managed; the client never invites outside the organization). */
+   * managed; the client never invites outside the organization). Same r4
+   * negotiation and explicit value-branched parse (R4 envelope / frozen r1
+   * legacy / unknown version fails closed) as `listProjectMembers` above. */
   async listOrganizationColleagues(
     accessToken: string,
     organizationEnterpriseId: string,
-  ): Promise<ListOrganizationColleaguesResponse> {
+  ): Promise<ListOrganizationColleaguesResponse | ListOrganizationColleaguesResponseR4> {
     const response = await this.request<unknown>(
-      this.organizationProjectsPath(organizationEnterpriseId, '/colleagues'),
+      `${this.organizationProjectsPath(organizationEnterpriseId, '/colleagues')}${AdminClient.clientEnterpriseQuery({ [CLIENT_ENTERPRISE_LIST_CONTRACT_QUERY_PARAMETER]: CLIENT_ENTERPRISE_CONTRACT_VERSION_R4 })}`,
       { method: 'GET', accessToken },
     );
-    return this.readSuccessResponse(response, ListOrganizationColleaguesResponseSchema);
+    return this.readOrganizationRosterResponse(response, ListOrganizationColleaguesResponseR4Schema, ListOrganizationColleaguesResponseSchema);
   }
 
   /** GET /api/client/migrations/poo-205/mapping — old project-space → upgraded
