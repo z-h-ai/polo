@@ -63,7 +63,10 @@ import { applyChatTransferProgress, clearChatTransferProgress } from './atoms/ch
 import type { EditPopoverRestoreOutcome } from './components/ui/useEditPopoverSessionRestore'
 import { applySnapshotUnderGuard, clearPendingQuestionForDeletedSession, PendingQuestionTerminalGuard, questionResolutionRequestId, removePendingQuestionForSession, setPendingQuestionForSession, syncPendingQuestionFromSession } from './lib/pending-questions'
 // POO-468: reminder consumers — in-app nudge toast + display-name registry.
-import { useNotificationNudge } from '@/components/app-shell/NotificationNudgeToast'
+// The nudge SUBSCRIPTION is this light hook; the toast itself (sonner call +
+// component) loads behind a dynamic import on the first nudge (first-screen
+// closure budget).
+import { useNotificationNudge } from '@/hooks/useNotificationNudge'
 import { useDisplayNamesRegistry } from '@/hooks/useDisplayNamesRegistry'
 import { coerceInputText } from './lib/input-text'
 import { stripMarkdown } from './utils/text'

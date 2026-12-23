@@ -1,5 +1,5 @@
 /**
- * POO-468 — the in-app 轻提示 (N6-A) and its subscription hook.
+ * POO-468 — the in-app 轻提示 (N6-A) toast.
  *
  * Shown while a Polo window HAS focus for 等你处理／没跑成 events the user is
  * not watching (N5-B: 做完了 only updates the badge — the main process never
@@ -11,12 +11,16 @@
  * Candidate pitfall (README): sonner 2.x `toast.custom` takes a FUNCTION
  * `(t) => ReactNode` — passing JSX throws `e is not a function`. Duration
  * follows the existing toast convention (5000 ms).
+ *
+ * PERF (POO-467/468 首屏闭包预算闸): this module is LAZY — reached only
+ * through the dynamic `import()` in hooks/useNotificationNudge.ts when the
+ * first nudge arrives. The subscription hook moved there precisely so this
+ * file's sonner/lucide imports stay off the first-screen static closure.
  */
-import { useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import { CircleAlert, ShieldAlert } from 'lucide-react'
-import type { ElectronAPI, NotificationNudgePayload } from '../../../shared/types'
+import type { NotificationNudgePayload } from '../../../shared/types'
 import { sessionMetaMapAtom } from '@/atoms/sessions'
 import { getSessionTitle } from '@/utils/session'
 import { useAtomValue } from 'jotai'
@@ -97,37 +101,30 @@ export function NotificationNudgeToast({
 }
 
 /**
- * Consume `notification:nudge` pushes (capability-gated, same style as
- * useNotificationCenter) and surface each as a sonner custom toast.
+ * Surface ONE nudge payload as a sonner custom toast — the whole sonner
+ * interaction extracted so the lazy import in hooks/useNotificationNudge.ts
+ * can deliver a payload with a single call. Contract unchanged from the
+ * pre-split hook: the custom renderer MUST be a function (sonner 2.x — see
+ * the header comment), the id dedupes per conversation+event (a repeat of the
+ * SAME event replaces, not stacks), 去看看 dismisses and deep links with
+ * (sessionId, messageId), duration 5000 ms.
  */
-export function useNotificationNudge(onOpenSession: (sessionId: string, messageId?: string) => void): void {
-  const onOpenSessionRef = useRef(onOpenSession)
-  useEffect(() => {
-    onOpenSessionRef.current = onOpenSession
-  }, [onOpenSession])
-
-  useEffect(() => {
-    const api = window.electronAPI as Partial<ElectronAPI> | undefined
-    const subscribe = api?.onNotificationNudge
-    if (typeof subscribe !== 'function') return
-
-    const cleanup = subscribe.call(api, (payload: NotificationNudgePayload) => {
-      toast.custom(
-        // MUST be a function (sonner 2.x) — see the header comment.
-        (t) => (
-          <NotificationNudgeToast
-            payload={payload}
-            onOpen={() => {
-              toast.dismiss(t)
-              onOpenSessionRef.current(payload.sessionId, payload.messageId)
-            }}
-            onClose={() => toast.dismiss(t)}
-          />
-        ),
-        { id: nudgeToastId(payload), duration: NUDGE_DURATION_MS },
-      )
-    })
-
-    return cleanup
-  }, [])
+export function showNotificationNudgeToast(
+  payload: NotificationNudgePayload,
+  onOpenSession: (sessionId: string, messageId?: string) => void,
+): void {
+  toast.custom(
+    // MUST be a function (sonner 2.x) — see the header comment.
+    (t) => (
+      <NotificationNudgeToast
+        payload={payload}
+        onOpen={() => {
+          toast.dismiss(t)
+          onOpenSession(payload.sessionId, payload.messageId)
+        }}
+        onClose={() => toast.dismiss(t)}
+      />
+    ),
+    { id: nudgeToastId(payload), duration: NUDGE_DURATION_MS },
+  )
 }
