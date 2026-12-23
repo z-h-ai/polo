@@ -7,7 +7,7 @@ import { spawn, type Subprocess } from "bun";
 import { existsSync, rmSync, cpSync, readFileSync, statSync, mkdirSync } from "fs";
 import { join, basename } from "path";
 import * as esbuild from "esbuild";
-import { downloadLarkCli, downloadUv, type Platform, type Arch } from "./build/common";
+import { downloadDwsCli, downloadLarkCli, downloadUv, type Platform, type Arch } from "./build/common";
 
 import { piAgentServerBuildArgs } from "./build/pi-build-args.ts";
 
@@ -89,6 +89,33 @@ async function ensureBundledLarkCliForCurrentPlatform(): Promise<void> {
 
   console.log(`⬇️  Bundled lark-cli missing, bootstrapping ${platformKey}...`);
   await downloadLarkCli({
+    platform,
+    arch,
+    upload: false,
+    uploadLatest: false,
+    uploadScript: false,
+    rootDir: ROOT_DIR,
+    electronDir: ELECTRON_DIR,
+  });
+}
+
+// POO-486 U3: the DingTalk connector spawns the BUNDLED dws CLI — dev boots
+// the same pinned binary the packaged app ships (npm tarball carries every
+// platform archive; ~20MB per platform, cached).
+async function ensureBundledDwsCliForCurrentPlatform(): Promise<void> {
+  const platform = resolveBuildPlatform();
+  const arch = resolveBuildArch();
+  const platformKey = `${platform}-${arch}`;
+  const cliBinary = platform === "win32" ? "dws.exe" : "dws";
+  const cliPath = join(ELECTRON_DIR, "resources", "bin", platformKey, cliBinary);
+
+  if (existsSync(cliPath)) {
+    console.log(`✅ Bundled dws present: ${cliPath}`);
+    return;
+  }
+
+  console.log(`⬇️  Bundled dws missing, bootstrapping ${platformKey}...`);
+  await downloadDwsCli({
     platform,
     arch,
     upload: false,
@@ -427,6 +454,8 @@ async function main(): Promise<void> {
   await ensureBundledUvForCurrentPlatform();
 
   await ensureBundledLarkCliForCurrentPlatform();
+
+  await ensureBundledDwsCliForCurrentPlatform();
 
   copyResources();
 

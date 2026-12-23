@@ -40,6 +40,30 @@ describe('computeConnectorToolsEligibility (POO-486 U2 + U1)', () => {
     expect(verdict).toBe(true)
   })
 
+  it('arms on a DingTalk-connected turn (U3 joins the group)', () => {
+    const verdict = computeConnectorToolsEligibility({
+      ...DESKTOP,
+      sessionProductSpaceId: 'space-1',
+      activeProductSpaceId: 'space-1',
+      feishuConnected: false,
+      folderConnected: false,
+      dingtalkConnected: true,
+    })
+    expect(verdict).toBe(true)
+  })
+
+  it('arms on a WeCom-connected turn (U3 joins the group)', () => {
+    const verdict = computeConnectorToolsEligibility({
+      ...DESKTOP,
+      sessionProductSpaceId: 'space-1',
+      activeProductSpaceId: 'space-1',
+      feishuConnected: false,
+      folderConnected: false,
+      wecomConnected: true,
+    })
+    expect(verdict).toBe(true)
+  })
+
   it('fails closed when feishu is NOT connected (the connected gate comes first)', () => {
     const verdict = computeConnectorToolsEligibility({
       ...DESKTOP,
@@ -50,13 +74,15 @@ describe('computeConnectorToolsEligibility (POO-486 U2 + U1)', () => {
     expect(verdict).toBe(false)
   })
 
-  it('fails closed with NO connector connected at all (feishu + folders idle)', () => {
+  it('fails closed with NO connector connected at all (feishu + folders + dingtalk + wecom idle)', () => {
     const verdict = computeConnectorToolsEligibility({
       ...DESKTOP,
       sessionProductSpaceId: 'space-1',
       activeProductSpaceId: 'space-1',
       feishuConnected: false,
       folderConnected: false,
+      dingtalkConnected: false,
+      wecomConnected: false,
     })
     expect(verdict).toBe(false)
   })

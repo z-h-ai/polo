@@ -219,9 +219,15 @@ export {
   CONNECTOR_FOLDER_READ_TOOL_NAME,
   CONNECTOR_FOLDER_SEARCH_TOOL_NAME,
   CONNECTOR_FOLDER_PUT_TO_LIBRARY_TOOL_NAME,
+  CONNECTOR_DINGTALK_SEARCH_TOOL_NAME,
+  CONNECTOR_DINGTALK_FETCH_TOOL_NAME,
+  CONNECTOR_WECOM_SEARCH_TOOL_NAME,
+  CONNECTOR_WECOM_FETCH_TOOL_NAME,
   CONNECTOR_TOOL_NAMES,
   CONNECTOR_TOOL_NAME_SET,
   CONNECTOR_FEISHU_TOOL_NAME_SET,
+  CONNECTOR_DINGTALK_TOOL_NAME_SET,
+  CONNECTOR_WECOM_TOOL_NAME_SET,
   CONNECTOR_LIBRARY_KINDS,
   ConnectorFeishuSearchArgsSchema,
   ConnectorFeishuFetchArgsSchema,
@@ -229,6 +235,10 @@ export {
   ConnectorFolderReadArgsSchema,
   ConnectorFolderSearchArgsSchema,
   ConnectorFolderPutToLibraryArgsSchema,
+  ConnectorDingtalkSearchArgsSchema,
+  ConnectorDingtalkFetchArgsSchema,
+  ConnectorWecomSearchArgsSchema,
+  ConnectorWecomFetchArgsSchema,
 } from './connector-tools-types.ts';
 
 export type {

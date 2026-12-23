@@ -90,6 +90,36 @@ export function connectorInstanceKey(
  */
 export type FolderConnectFailureReason = 'user_denied' | 'timeout' | 'path_missing'
 
+/**
+ * POO-486 U3: how the DingTalk device-code flow can end without 'connected'.
+ * `admin_pending` = the session ended while still waiting for the admin's
+ * one-click approval of the org's CLI access (the CLI exited / the user gave
+ * up first), `cli_error` = the bundled dws CLI itself failed.
+ */
+export type DingtalkConnectFailureReason =
+  | 'user_cancelled'
+  | 'timeout'
+  | 'admin_pending'
+  | 'cli_error'
+  | 'spawn_failed'
+
+/**
+ * POO-486 U3: how the WeCom robot long-connection attempt can end without
+ * 'connected'. `auth_failed` = the BotID/Secret handshake was refused,
+ * `network_error` = the WebSocket channel never came up.
+ */
+export type WecomConnectFailureReason = 'user_cancelled' | 'timeout' | 'auth_failed' | 'network_error'
+
+/**
+ * Every terminal connect failure the CHANGED push can carry across the
+ * bundles (U1 folders + U3 dingtalk/wecom). One union so the renderer's
+ * single toast mapping stays exhaustive.
+ */
+export type ConnectorConnectFailureReason =
+  | FolderConnectFailureReason
+  | DingtalkConnectFailureReason
+  | WecomConnectFailureReason
+
 /** Payload of the `connectors:changed` push (main → every renderer). */
 export interface ConnectorInstancesChanged {
   accountId: string
@@ -97,9 +127,9 @@ export interface ConnectorInstancesChanged {
   /** The FULL instance list of that scope after the change (small: ≤ 8 rows). */
   instances: ConnectionInstance[]
   /**
-   * POO-486 U1: the terminal failure of the folder connect flow that CAUSED
-   * this push (the row already went back to idle in `instances`). Absent for
+   * POO-486 U1: the terminal failure of the connect flow that CAUSED this
+   * push (the row already went back to idle in `instances`). Absent for
    * plain connect/disconnect pushes — the renderer turns it into one toast.
    */
-  lastConnectFailure?: { connectorId: ConnectorId; reason: FolderConnectFailureReason }
+  lastConnectFailure?: { connectorId: ConnectorId; reason: ConnectorConnectFailureReason }
 }

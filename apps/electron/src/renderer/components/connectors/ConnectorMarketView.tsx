@@ -18,11 +18,13 @@ import { CONNECTOR_CATALOG, isFolderConnectorId, type ConnectorId } from '@polo-
 import { useConnectors } from '@/hooks/useConnectors'
 import { ConnectCard } from './ConnectCard'
 import { WechatConnectModal } from './WechatConnectModal'
+import { WeComConnectModal } from './WeComConnectModal'
 
 export function ConnectorMarketView() {
   const { t } = useTranslation()
   const { instances, connect, disconnect } = useConnectors()
   const [wechatModalOpen, setWechatModalOpen] = useState(false)
+  const [wecomModalOpen, setWecomModalOpen] = useState(false)
 
   const instanceOf = (id: ConnectorId) =>
     instances.find(row => row.connectorId === id) ?? null
@@ -41,14 +43,28 @@ export function ConnectorMarketView() {
       // POO-486 U2: Feishu's authorization happens in the SYSTEM browser —
       // tell the user where to go while the card spins「正在连接」.
       if (id === 'feishu') toast.info(t('connector.feishu.authorizeOpening'))
+      // POO-486 U3: DingTalk's device-code page ALSO opens in the system
+      // browser; when the org hasn't enabled CLI access yet the card shows
+      // the explicit「等待管理员确认」line by itself (approval auto-flips
+      // the card green through the same polling).
+      if (id === 'dingtalk') toast.info(t('connector.dingtalk.authorizeOpening'))
       // POO-486 U1: folders connect through a reachability probe; on macOS
       // the FIRST access puts up the system authorization dialog (TCC).
       if (isFolderConnectorId(id)) toast.info(t('connector.folder.authorizeHint'))
-    } catch {
+    } catch (error) {
       // The card keeps/returns its previous state; surface the failure
       // honestly (never a fabricated green). The next push or refresh
       // re-syncs the view.
       if (id === 'feishu') toast.error(t('connector.feishu.connectFailed'))
+      else if (id === 'dingtalk') toast.error(t('connector.dingtalk.connectFailed'))
+      else if (id === 'wecom') {
+        // U3: a connect without saved credentials fails closed before the
+        // card spins — point back at the modal (说人话).
+        const message = error instanceof Error ? error.message : ''
+        toast.error(message.includes('CREDENTIALS')
+          ? t('connector.wecom.credentialsRequired')
+          : t('connector.wecom.connectFailed'))
+      }
     }
   }
 
@@ -72,9 +88,11 @@ export function ConnectorMarketView() {
               entry={entry}
               instance={instanceOf(entry.id)}
               onConnect={() => {
-                // WeChat rides its own modal (U0 stub flow); every other
-                // bundle connects straight away.
+                // WeChat rides its own modal (U0 stub flow); WeCom rides the
+                // U3 credentials modal; every other bundle connects straight
+                // away.
                 if (entry.id === 'wechat') setWechatModalOpen(true)
+                else if (entry.id === 'wecom') setWecomModalOpen(true)
                 else void handleConnect(entry.id)
               }}
               onDisconnect={() => void handleDisconnect(entry.id, disconnect)}
@@ -92,6 +110,18 @@ export function ConnectorMarketView() {
         onOpenChange={setWechatModalOpen}
         instance={instanceOf('wechat')}
         onConnect={() => handleConnect('wechat')}
+      />
+
+      <WeComConnectModal
+        open={wecomModalOpen}
+        onOpenChange={setWecomModalOpen}
+        instance={instanceOf('wecom')}
+        onConnect={async (credentials) => {
+          // 保存即测即存: the handshake already passed in the modal; Save
+          // persists the credentials main-side AND starts the connection.
+          await connect('wecom', { wecomCredentials: credentials })
+          toast.info(t('connector.modal.wecom.waiting'))
+        }}
       />
     </div>
   )

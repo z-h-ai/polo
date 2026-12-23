@@ -177,6 +177,7 @@ const EXPECTED_CHANNELS: string[] = [
   "connectors:connect",
   "connectors:disconnect",
   "connectors:get",
+  "connectors:testWecom",
   "copilot:cancelOAuth",
   "copilot:deviceCode",
   "copilot:getAuthStatus",

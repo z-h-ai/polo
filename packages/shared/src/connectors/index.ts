@@ -12,12 +12,15 @@ export {
   FOLDER_CONNECTOR_IDS,
   isFolderConnectorId,
   type ConnectionInstance,
+  type ConnectorConnectFailureReason,
   type ConnectorId,
   type ConnectorInstancesChanged,
   type ConnectorScope,
   type ConnectorStatus,
+  type DingtalkConnectFailureReason,
   type FolderConnectorId,
   type FolderConnectFailureReason,
+  type WecomConnectFailureReason,
 } from './types'
 export {
   CONNECTOR_CATALOG,

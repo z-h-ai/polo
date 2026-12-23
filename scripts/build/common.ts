@@ -745,6 +745,228 @@ export async function downloadLarkCli(config: BuildConfig): Promise<void> {
   }
 }
 
+// ---------------------------------------------------------------------------
+// dws CLI (POO-486 U3) — pinned DingTalk Workspace CLI bundled beside lark-cli
+// at resources/bin/<platformKey>/dws(.exe). Unlike lark-cli, the official
+// release ships ONLY as the npm package `dingtalk-workspace-cli`, whose
+// tarball carries EVERY platform archive under assets/ (plus checksums.txt
+// and its own install.js). So the download wraps the npm tarball and the
+// checksum pin covers BOTH layers: the whole tarball AND the extracted
+// platform archive AND the final binary.
+// ---------------------------------------------------------------------------
+
+/**
+ * dws CLI version to bundle with the app (npm dist-tag `latest` at pin time).
+ * Upgrading = bump this, refresh scripts/dws-runtime-lock.json from the
+ * release's assets/checksums.txt (published inside the npm tarball) and re-pin
+ * the npm-tarball + extracted-binary hashes.
+ */
+export const DWS_CLI_VERSION = '1.0.73';
+
+export const DWS_CLI_NPM_PACKAGE = 'dingtalk-workspace-cli';
+
+interface DwsCliReleaseTarget {
+  asset: string;
+  archiveSha256: string;
+  binarySha256: string;
+}
+
+interface DwsCliRuntimeLock {
+  schemaVersion: 1;
+  version: string;
+  npmPackage: string;
+  npmTarballSha256: string;
+  targets: Record<string, DwsCliReleaseTarget>;
+}
+
+export const DWS_CLI_RUNTIME_LOCK = JSON.parse(
+  readFileSync(join(import.meta.dir, '..', 'dws-runtime-lock.json'), 'utf8'),
+) as DwsCliRuntimeLock;
+
+if (DWS_CLI_RUNTIME_LOCK.schemaVersion !== 1 || DWS_CLI_RUNTIME_LOCK.version !== DWS_CLI_VERSION) {
+  throw new Error(
+    `dws runtime lock version mismatch: expected ${DWS_CLI_VERSION}, got ${DWS_CLI_RUNTIME_LOCK.version}`,
+  );
+}
+
+/**
+ * The platform-archive asset filename for a platform/arch pair — the exact
+ * naming inside the npm tarball's assets/ directory: darwin/linux ship
+ * .tar.gz, windows ships .zip; arch is amd64/arm64.
+ */
+export function getDwsCliAssetName(platform: Platform, arch: Arch): string {
+  const cliPlatform = platform === 'win32' ? 'windows' : platform;
+  const cliArch = arch === 'x64' ? 'amd64' : 'arm64';
+  const extension = platform === 'win32' ? 'zip' : 'tar.gz';
+  return `dws-${cliPlatform}-${cliArch}.${extension}`;
+}
+
+export function getDwsCliReleaseTarget(platform: Platform, arch: Arch): DwsCliReleaseTarget {
+  const platformKey = getPlatformKey(platform, arch);
+  const target = DWS_CLI_RUNTIME_LOCK.targets[platformKey];
+  if (!target) {
+    throw new Error(`dws runtime lock does not contain ${platformKey}`);
+  }
+  if (target.asset !== getDwsCliAssetName(platform, arch)) {
+    throw new Error(`dws runtime lock asset mismatch for ${platformKey}: ${target.asset}`);
+  }
+  return target;
+}
+
+/** True when the file at binaryPath IS the pinned release binary (same header validation as uv/lark-cli). */
+export function isPinnedDwsCliRuntime(
+  binaryPath: string,
+  platform: Platform,
+  arch: Arch,
+): boolean {
+  try {
+    verifyUvBinaryArchitecture(binaryPath, platform, arch);
+    return sha256File(binaryPath) === getDwsCliReleaseTarget(platform, arch).binarySha256;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Swap a checksum-verified dws binary into resources/bin/<platformKey>/
+ * atomically (same install discipline as installPinnedLarkCliBinary).
+ */
+export function installPinnedDwsCliBinary(
+  config: BuildConfig,
+  verifiedSourcePath: string,
+): string {
+  const { platform, arch, electronDir } = config;
+  const target = getDwsCliReleaseTarget(platform, arch);
+  verifyUvBinaryArchitecture(verifiedSourcePath, platform, arch);
+  if (sha256File(verifiedSourcePath) !== target.binarySha256) {
+    throw new Error(`dws source binary checksum mismatch for ${getPlatformKey(platform, arch)}`);
+  }
+
+  const binaryName = platform === 'win32' ? 'dws.exe' : 'dws';
+  const targetDir = join(electronDir, 'resources', 'bin', getPlatformKey(platform, arch));
+  const targetPath = join(targetDir, binaryName);
+  const replacementPath = join(
+    targetDir,
+    `.${binaryName}.${process.pid}.${Date.now()}.tmp`,
+  );
+  mkdirSync(targetDir, { recursive: true });
+  try {
+    copyFileSync(verifiedSourcePath, replacementPath);
+    if (platform !== 'win32') chmodSync(replacementPath, 0o755);
+    verifyUvBinaryArchitecture(replacementPath, platform, arch);
+    if (sha256File(replacementPath) !== target.binarySha256) {
+      throw new Error(`dws replacement checksum mismatch for ${getPlatformKey(platform, arch)}`);
+    }
+    renameSync(replacementPath, targetPath);
+    return targetPath;
+  } finally {
+    rmSync(replacementPath, { force: true });
+  }
+}
+
+/**
+ * Download and verify the pinned dws release, then install it to
+ * resources/bin/<platformKey>/dws(.exe).
+ *
+ * Download order mirrors the official installer's own sources: the npm
+ * registry tarball first, the public npmmirror registry as the fallback
+ * (the China-safe path). The tarball is checksum-pinned against the runtime
+ * lock BEFORE extraction; the extracted platform archive and the final
+ * binary are pinned again, so any stale/tampered mirror fails the build.
+ */
+export async function downloadDwsCli(config: BuildConfig): Promise<void> {
+  const { platform, arch, electronDir } = config;
+  const releaseTarget = getDwsCliReleaseTarget(platform, arch);
+  const assetName = releaseTarget.asset;
+  const binaryName = platform === 'win32' ? 'dws.exe' : 'dws';
+  const platformKey = getPlatformKey(platform, arch);
+
+  const targetDir = join(electronDir, 'resources', 'bin', platformKey);
+  const targetPath = join(targetDir, binaryName);
+
+  // Reuse only an exact byte-for-byte match for the pinned release.
+  if (existsSync(targetPath) && isPinnedDwsCliRuntime(targetPath, platform, arch)) {
+    console.log(`dws ${DWS_CLI_VERSION} verified from pinned cache at ${targetPath}`);
+    return;
+  }
+  if (existsSync(targetPath)) {
+    console.log(`Replacing untrusted or stale dws cache at ${targetPath}`);
+  }
+
+  console.log(`Downloading dws ${DWS_CLI_VERSION} for ${platformKey}...`);
+
+  mkdirSync(targetDir, { recursive: true });
+  const tempDir = mkdtempSync(join(electronDir, '.dws-download-temp-'));
+
+  try {
+    const tarballName = `${DWS_CLI_RUNTIME_LOCK.npmPackage}-${DWS_CLI_VERSION}.tgz`;
+    const urls = [
+      `https://registry.npmjs.org/${DWS_CLI_RUNTIME_LOCK.npmPackage}/-/${tarballName}`,
+      `https://registry.npmmirror.com/${DWS_CLI_RUNTIME_LOCK.npmPackage}/-/${tarballName}`,
+    ];
+    const tarballPath = join(tempDir, tarballName);
+    const extractDir = join(tempDir, 'extract');
+
+    let verified = false;
+    for (const tarballUrl of urls) {
+      try {
+        console.log(`  Downloading ${tarballUrl}...`);
+        await $`curl -fsSL --retry 3 --retry-delay 2 -o ${tarballPath} ${tarballUrl}`;
+      } catch (error) {
+        console.log(`  Download failed: ${error instanceof Error ? error.message : String(error)}`);
+        continue;
+      }
+      console.log('  Verifying npm tarball checksum...');
+      if (!(await verifySha256(tarballPath, DWS_CLI_RUNTIME_LOCK.npmTarballSha256))) {
+        // A mirror that serves different bytes is NEVER installed — try the
+        // next source and fail the build if none matches the pinned lock.
+        console.log('  npm tarball checksum mismatch against pinned lock, trying next source');
+        continue;
+      }
+      verified = true;
+      break;
+    }
+    if (!verified) {
+      throw new Error(`dws npm tarball download failed checksum verification for ${platformKey}`);
+    }
+    console.log('  Checksum verified ✓');
+
+    mkdirSync(extractDir, { recursive: true });
+    await $`tar -xzf ${tarballPath} -C ${extractDir}`;
+
+    const assetsDir = join(extractDir, 'package', 'assets');
+    const assetPath = join(assetsDir, assetName);
+    if (!existsSync(assetPath)) {
+      throw new Error(`dws npm tarball does not contain ${assetName}`);
+    }
+    if (!(await verifySha256(assetPath, releaseTarget.archiveSha256))) {
+      throw new Error(`dws platform archive checksum mismatch for ${platformKey}`);
+    }
+
+    const platformExtractDir = join(tempDir, 'platform');
+    mkdirSync(platformExtractDir, { recursive: true });
+    if (assetName.endsWith('.zip')) {
+      // Use PowerShell on Windows for consistent extraction support.
+      await $`powershell -NoProfile -ExecutionPolicy Bypass -Command "Expand-Archive -LiteralPath '${assetPath}' -DestinationPath '${platformExtractDir}' -Force"`;
+    } else {
+      await $`tar -xzf ${assetPath} -C ${platformExtractDir}`;
+    }
+
+    const extractedCli = findFileRecursive(platformExtractDir, binaryName);
+    if (!extractedCli) {
+      throw new Error(`Unable to locate ${binaryName} in extracted archive`);
+    }
+
+    // Keep the old cache in place until a complete verified replacement is
+    // ready, then atomically swap the file within the destination directory.
+    installPinnedDwsCliBinary(config, extractedCli);
+
+    console.log(`  dws installed to ${targetPath} ✓`);
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+}
+
 /**
  * Clean previous build artifacts
  */

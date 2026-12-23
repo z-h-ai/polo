@@ -143,6 +143,8 @@ import {
   PROJECT_CONTEXT_TOOL_NAME_SET,
   CONNECTOR_TOOL_NAME_SET,
   CONNECTOR_FEISHU_TOOL_NAME_SET,
+  CONNECTOR_DINGTALK_TOOL_NAME_SET,
+  CONNECTOR_WECOM_TOOL_NAME_SET,
   LOAD_TOOLS_TOOL_NAME,
   USE_TOOL_TOOL_NAME,
   USE_TOOL_TOOL_NAME_PREFIXED,
@@ -3132,15 +3134,20 @@ export class PiAgent extends BaseAgent {
           isError: true,
         };
       }
-      // POO-486 U2 + U1: connector tools only exist on turns whose session's
-      // space has a CONNECTED connector instance — a stale registration (or a
-      // use_tool dispatch) must never reach the handler when the gate is off.
-      // The message names the family the invoked tool belongs to (飞书 vs 文件夹).
+      // POO-486 U2 + U1 + U3: connector tools only exist on turns whose
+      // session's space has a CONNECTED connector instance — a stale
+      // registration (or a use_tool dispatch) must never reach the handler
+      // when the gate is off. The message names the family the invoked tool
+      // belongs to (飞书 / 文件夹 / 钉钉 / 企业微信).
       if (CONNECTOR_TOOL_NAME_SET.has(toolName) && !this.allowConnectorTools) {
         return {
           content: CONNECTOR_FEISHU_TOOL_NAME_SET.has(toolName)
             ? '当前会话的空间还没有连接飞书。你可以在连接器页面点击飞书卡片完成连接，连接后再试一次。'
-            : '当前会话的空间还没有连接文件夹。你可以在连接器页面连接「下载 / 桌面 / 文稿 / 其他文件夹」后再试一次。',
+            : CONNECTOR_DINGTALK_TOOL_NAME_SET.has(toolName)
+              ? '当前会话的空间还没有连接钉钉。你可以在连接器页面点击钉钉卡片完成连接，连接后再试一次。'
+              : CONNECTOR_WECOM_TOOL_NAME_SET.has(toolName)
+                ? '当前会话的空间还没有连接企业微信。你可以在连接器页面点击企业微信卡片完成连接，连接后再试一次。'
+                : '当前会话的空间还没有连接文件夹。你可以在连接器页面连接「下载 / 桌面 / 文稿 / 其他文件夹」后再试一次。',
           isError: true,
         };
       }

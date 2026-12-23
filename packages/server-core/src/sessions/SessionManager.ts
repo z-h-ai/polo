@@ -1834,11 +1834,11 @@ export function computeFileEditAtEligibility(params: {
  * - the session must be bound to the CURRENTLY committed enterprise Product
  *   Space (the runtime fence's active space) — personal-space, unbound and
  *   drifted sessions fail closed;
- * - the session's space must have a CONNECTED connector instance — Feishu
- *   OR any of the four folders (the electron bridge answers from the
- *   connector store; a probe failure reads NOT connected — never fail
- *   open). ONE visibility flag carries the group; each call re-judges its
- *   own connector behind the facade.
+ * - the session's space must have a CONNECTED connector instance — Feishu,
+ *   any of the four folders, DingTalk OR WeCom (the electron bridge answers
+ *   from the connector store; a probe failure reads NOT connected — never
+ *   fail open). ONE visibility flag carries the group; each call re-judges
+ *   its own connector behind the facade.
  *
  * VISIBILITY only: the facade re-judges the connection state and the project
  * binding on every call (per-call re-authorization).
@@ -1854,8 +1854,12 @@ export function computeConnectorToolsEligibility(params: {
   feishuConnected: boolean
   /** POO-486 U1: the bridge's any-folder-connected verdict (default false). */
   folderConnected?: boolean
+  /** POO-486 U3: the bridge's DingTalk connected verdict (default false). */
+  dingtalkConnected?: boolean
+  /** POO-486 U3: the bridge's WeCom connected verdict (default false). */
+  wecomConnected?: boolean
 }): boolean {
-  if (!params.feishuConnected && !params.folderConnected) return false
+  if (!params.feishuConnected && !params.folderConnected && !params.dingtalkConnected && !params.wecomConnected) return false
   if (!params.sessionProductSpaceId || params.sessionProductSpaceId !== params.activeProductSpaceId) return false
   return computeRequestUserInputEligibility(params.invocationSource, params.hidden, params.isMini, params.origin)
 }
@@ -13480,11 +13484,12 @@ export class SessionManager implements ISessionManager {
       if (agent.allowProjectContext !== allowProjectContextNow) {
         agent.allowProjectContext = allowProjectContextNow
       }
-      // POO-486 U2 + U1: the connector tools ride the same per-turn matrix
-      // plus the connected verdict for THIS session's account+space (the
-      // electron bridge; a missing bridge or empty scope reads NOT
-      // connected). ONE visibility flag covers Feishu AND the folders —
-      // each call re-judges its own connector behind the facade.
+      // POO-486 U2 + U1 + U3: the connector tools ride the same per-turn
+      // matrix plus the connected verdict for THIS session's account+space
+      // (the electron bridge; a missing bridge or empty scope reads NOT
+      // connected). ONE visibility flag covers Feishu, the folders,
+      // DingTalk AND WeCom — each call re-judges its own connector behind
+      // the facade.
       const connectorScope = {
         accountId: managed.accountId ?? getRuntimeActiveProductSpaceScope()?.accountId ?? '',
         productSpaceId: managed.productSpaceId ?? '',
@@ -13502,6 +13507,12 @@ export class SessionManager implements ISessionManager {
         folderConnected: this.connectorToolsDataPlane !== null
           && !!managed.productSpaceId
           && this.connectorToolsDataPlane.folderConnected(connectorScope),
+        dingtalkConnected: this.connectorToolsDataPlane !== null
+          && !!managed.productSpaceId
+          && this.connectorToolsDataPlane.dingtalkConnected(connectorScope),
+        wecomConnected: this.connectorToolsDataPlane !== null
+          && !!managed.productSpaceId
+          && this.connectorToolsDataPlane.wecomConnected(connectorScope),
       })
       if (agent.allowConnectorTools !== allowConnectorToolsNow) {
         agent.allowConnectorTools = allowConnectorToolsNow

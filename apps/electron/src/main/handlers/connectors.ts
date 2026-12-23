@@ -3,14 +3,18 @@ import type { RpcServer } from '@polo-ai/server-core/transport'
 import { pushTyped } from '@polo-ai/server-core/transport'
 // Catalog guards come from the renderer-safe barrel; the node-only instance
 // storage rides its own subpath (never pulled into the renderer bundle).
-import { getConnectorCatalogEntry, isConnectorId, isFolderConnectorId, type ConnectionInstance, type ConnectorId } from '@polo-ai/shared/connectors'
+import { getConnectorCatalogEntry, isConnectorId, isFolderConnectorId, type ConnectionInstance, type ConnectorConnectFailureReason, type ConnectorId } from '@polo-ai/shared/connectors'
 import { readConnectorInstances, removeConnectorInstance, upsertConnectorInstance } from '@polo-ai/shared/connectors/storage'
 import { getCredentialManager } from '@polo-ai/shared/credentials'
 import { writeDiagEvent } from '@polo-ai/shared/diagnostics'
+import { getDingtalkConnectorDriver } from '../connectors/dingtalk-data-plane'
+import type { DingtalkConnectSession } from '../connectors/dingtalk-driver'
 import { getFolderConnectorDriver } from '../connectors/folder-data-plane'
 import type { FolderConnectSession } from '../connectors/folder-driver'
 import { getFeishuConnectorDriver } from '../connectors/feishu-data-plane'
 import type { FeishuConnectSession } from '../connectors/feishu-driver'
+import { getWecomConnectorDriver } from '../connectors/wecom-data-plane'
+import { parseWecomCredentialValue, type WecomConnectSession, type WecomCredentials } from '../connectors/wecom-driver'
 import type { HandlerDeps } from './handler-deps'
 import { deriveTrustedScopeTriple } from './tab-browser'
 
@@ -18,20 +22,27 @@ export const HANDLED_CHANNELS = [
   RPC_CHANNELS.connectors.GET,
   RPC_CHANNELS.connectors.CONNECT,
   RPC_CHANNELS.connectors.DISCONNECT,
+  RPC_CHANNELS.connectors.TEST_WECOM,
 ] as const
 
 export interface ConnectorHandlerDeps {
   windowManager?: HandlerDeps['windowManager']
 }
 
-/** Optional CONNECT payload (POO-486 U1): the folder-custom picked directory. */
+/**
+ * Optional CONNECT payload (POO-486 U1/U3): the folder-custom picked
+ * directory, and the WeCom robot credentials the modal's Test→Save gate
+ * hands over (saved main-side into the credential store; never logged).
+ */
 export interface ConnectorConnectOptions {
   /** folder-custom only: the absolute directory the user picked in the dialog. */
   folderPath?: string
+  /** wecom only: the robot credentials to save before connecting. */
+  wecomCredentials?: { botId: string; secret: string; docMcpUrl?: string }
 }
 
 /**
- * POO-486 U0/U1/U2 — connector instance handlers (LOCAL_ONLY, GUI group).
+ * POO-486 U0/U1/U2/U3 — connector instance handlers (LOCAL_ONLY, GUI group).
  *
  * Scope discipline is the tab-browser/payment one: the trusted
  * account+ProductSpace+Workspace triple is derived Main-side on EVERY call
@@ -61,6 +72,12 @@ const pendingFeishuSessions = new Map<string, FeishuConnectSession>()
 /** Live folder probe sessions, keyed like the instances they flip. */
 const pendingFolderSessions = new Map<string, FolderConnectSession>()
 
+/** POO-486 U3: live DingTalk device-code sessions, keyed like the instances. */
+const pendingDingtalkSessions = new Map<string, DingtalkConnectSession>()
+
+/** POO-486 U3: live WeCom long connections, keyed like the instances. */
+const pendingWecomSessions = new Map<string, WecomConnectSession>()
+
 function clearPendingConnect(key: string): void {
   const timer = pendingConnectTimers.get(key)
   if (timer) {
@@ -69,6 +86,8 @@ function clearPendingConnect(key: string): void {
   }
   pendingFeishuSessions.get(key)?.cancel()
   pendingFolderSessions.get(key)?.cancel()
+  pendingDingtalkSessions.get(key)?.cancel()
+  pendingWecomSessions.get(key)?.cancel()
 }
 
 function pushInstancesChanged(
@@ -76,7 +95,7 @@ function pushInstancesChanged(
   accountId: string,
   productSpaceId: string,
   instances: ConnectionInstance[],
-  lastConnectFailure?: { connectorId: ConnectorId; reason: 'user_denied' | 'timeout' | 'path_missing' },
+  lastConnectFailure?: { connectorId: ConnectorId; reason: ConnectorConnectFailureReason },
 ): void {
   pushTyped(server, RPC_CHANNELS.connectors.CHANGED, { to: 'all' }, {
     accountId,
@@ -141,6 +160,27 @@ export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHand
     if (connectorId === 'folder-custom' && (typeof folderPath !== 'string' || folderPath.trim().length === 0)) {
       throw new Error('CONNECTORS_FOLDER_PATH_REQUIRED')
     }
+    // POO-486 U3: the WeCom connect FAILS CLOSED BEFORE the row flips — a
+    // credential-less connect (or a failed save) must never leave a stuck
+    // 'connecting' card. The modal's Test→Save gate hands the credentials
+    // over on the connect call (即测即存); they are persisted first.
+    if (connectorId === 'wecom') {
+      if (options.wecomCredentials) {
+        const credentials = parseWecomTestCredentials(options.wecomCredentials)
+        if (!credentials) throw new Error('CONNECTORS_WECOM_CREDENTIALS_INVALID')
+        try {
+          await getCredentialManager().set({
+            type: 'connector',
+            accountId: triple.accountId,
+            spaceId: triple.productSpaceId,
+            connectorId: 'wecom',
+          }, { value: JSON.stringify(credentials) })
+        } catch (error) {
+          throw new Error(error instanceof Error ? error.message : 'CONNECTORS_WECOM_CREDENTIALS_SAVE_FAILED')
+        }
+      }
+      await requireWecomCredentials(triple.accountId, triple.productSpaceId)
+    }
     const instances = upsertConnectorInstance(triple.accountId, triple.productSpaceId, {
       connectorId,
       status: 'connecting',
@@ -151,6 +191,13 @@ export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHand
       // the driver (one live session per instance); a second click on the
       // card while one is running fails closed.
       startFeishuConnect(server, deps, triple.accountId, triple.productSpaceId)
+    } else if (connectorId === 'dingtalk') {
+      // POO-486 U3: the REAL dws device-code flow (admin-approval aware).
+      startDingtalkConnect(server, deps, triple.accountId, triple.productSpaceId)
+    } else if (connectorId === 'wecom') {
+      // POO-486 U3: the REAL robot long connection (credentials checked
+      // above — the row only now flips to connecting).
+      void startWecomConnect(server, triple.accountId, triple.productSpaceId)
     } else if (isFolderConnectorId(connectorId)) {
       // POO-486 U1: the REAL probe flow (10s budget; macOS TCC dialog).
       startFolderConnect(server, triple.accountId, triple.productSpaceId, connectorId, folderPath)
@@ -181,6 +228,36 @@ export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHand
       } catch {
         // A missing key must not fail the disconnect.
       }
+    } else if (rawConnectorId === 'dingtalk') {
+      // POO-486 U3: same scorched-earth discipline as Feishu — the session
+      // cancels, the instance-isolated dws config home burns, the credential
+      // key (none today; dws tokens live in the config home + OS keychain)
+      // is cleared when present.
+      getDingtalkConnectorDriver().removeInstanceHome(triple.accountId, triple.productSpaceId)
+      try {
+        await getCredentialManager().delete({
+          type: 'connector',
+          accountId: triple.accountId,
+          spaceId: triple.productSpaceId,
+          connectorId: 'dingtalk',
+        })
+      } catch {
+        // A missing key must not fail the disconnect.
+      }
+    } else if (rawConnectorId === 'wecom') {
+      // POO-486 U3: the long connection closes, the stored BotID/Secret
+      // credential burns (无键时为 no-op)。
+      getWecomConnectorDriver().cancelActiveSession(triple.accountId, triple.productSpaceId)
+      try {
+        await getCredentialManager().delete({
+          type: 'connector',
+          accountId: triple.accountId,
+          spaceId: triple.productSpaceId,
+          connectorId: 'wecom',
+        })
+      } catch {
+        // A missing key must not fail the disconnect.
+      }
     }
     // Folders (U1): 断开 = 清状态 only — the session cancels above, the row
     // (and with it folder-custom's stored path) drops below; the USER'S files
@@ -188,6 +265,43 @@ export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHand
     const instances = removeConnectorInstance(triple.accountId, triple.productSpaceId, rawConnectorId)
     pushInstancesChanged(server, triple.accountId, triple.productSpaceId, instances)
   })
+
+  // POO-486 U3: the WeCom modal's Test→Save gate (对齐 LarkConnectDialog).
+  // One-shot subscribe handshake against the official long-connection
+  // endpoint — NOTHING is stored and no session is registered on a bare
+  // test. The trusted triple is derived per call like every other channel.
+  server.handle(RPC_CHANNELS.connectors.TEST_WECOM, async (ctx, rawCredentials: unknown) => {
+    const triple = await deriveTrustedScopeTriple(ctx.webContentsId, deps.windowManager)
+    if (!triple) throw new Error('CONNECTORS_SCOPE_REQUIRED')
+    const credentials = parseWecomTestCredentials(rawCredentials)
+    if (!credentials) throw new Error('CONNECTORS_WECOM_CREDENTIALS_INVALID')
+    const result = await getWecomConnectorDriver().verifyCredentials(credentials)
+    return result.ok
+      ? { success: true }
+      : { success: false, ...(result.message ? { error: result.message } : {}), ...(result.reason ? { reason: result.reason } : {}) }
+  })
+}
+
+/** The TEST_WECOM payload shape (strict: no fields, no connection). */
+function parseWecomTestCredentials(raw: unknown): WecomCredentials | null {
+  if (!raw || typeof raw !== 'object') return null
+  return parseWecomCredentialValue(JSON.stringify(raw))
+}
+
+/** Fail the CONNECT before the row flips when no valid credential is saved. */
+async function requireWecomCredentials(accountId: string, productSpaceId: string): Promise<void> {
+  try {
+    const stored = await getCredentialManager().get({
+      type: 'connector',
+      accountId,
+      spaceId: productSpaceId,
+      connectorId: 'wecom',
+    })
+    if (stored?.value && parseWecomCredentialValue(stored.value)) return
+  } catch {
+    // Fall through to the explicit failure below.
+  }
+  throw new Error('CONNECTORS_WECOM_CREDENTIALS_REQUIRED')
 }
 
 /**
@@ -322,5 +436,183 @@ function startFolderConnect(
     })
     .finally(() => {
       pendingFolderSessions.delete(`${accountId}::${productSpaceId}::${connectorId}`)
+    })
+}
+
+/**
+ * POO-486 U3 — the DingTalk device-code connect flow (bundled dws CLI,
+ * `auth login --device`). The card sits on 'connecting' while the driver
+ * runs the device flow and polls `auth status`; outcomes drive the rows:
+ * - connected → upsert 'connected' (卡片翻绿),
+ * - user_cancelled / any failure → back to 未连接 (row removed); the reason
+ *   family (user_cancelled / timeout / admin_pending / cli_error /
+ *   spawn_failed) rides the CHANGED push's lastConnectFailure for the one
+ *   renderer toast;
+ * - 审批卡住态: when the org's CLI access still awaits the admin's approval,
+ *   the row flips to 'connecting' + error 'admin_pending' (a stable machine
+ *   marker, not free text) — the card shows the explicit「等待管理员确认」
+ *   state line with forwardable copy text; approval then flips it green
+ *   through the SAME polling, with no further user action in Polo.
+ * Analytics (开始/完成/时长) ride the diag log — counts and codes only.
+ */
+function startDingtalkConnect(
+  server: RpcServer,
+  deps: ConnectorHandlerDeps,
+  accountId: string,
+  productSpaceId: string,
+): void {
+  const driver = getDingtalkConnectorDriver()
+  const session = driver.startConnect(accountId, productSpaceId, {
+    onVerificationUrl: (url) => {
+      // The device-code page opens in the SYSTEM BROWSER through the
+      // window-manager funnel (same classification as renderer opens).
+      deps.windowManager?.openExternalUrl(url, 'connector-dingtalk')
+    },
+    onAdminPending: () => {
+      // Mirror the stall into the row so the card can show the wait line.
+      // The store-vanished tolerance matches every other upsert here.
+      try {
+        const instances = upsertConnectorInstance(accountId, productSpaceId, {
+          connectorId: 'dingtalk',
+          status: 'connecting',
+          error: 'admin_pending',
+        })
+        pushInstancesChanged(server, accountId, productSpaceId, instances)
+      } catch {
+        // Same store-vanished tolerance as above.
+      }
+    },
+  })
+  pendingDingtalkSessions.set(`${accountId}::${productSpaceId}::dingtalk`, session)
+  writeDiagEvent({ event: 'connector_connect_started', connector: 'dingtalk' })
+  void session.done
+    .then((outcome) => {
+      if (outcome.outcome === 'connected') {
+        try {
+          const instances = upsertConnectorInstance(accountId, productSpaceId, {
+            connectorId: 'dingtalk',
+            status: 'connected',
+            connectedAt: new Date().toISOString(),
+          })
+          pushInstancesChanged(server, accountId, productSpaceId, instances)
+        } catch {
+          // The scope store vanished mid-connect — the next GET re-syncs.
+        }
+        writeDiagEvent({ event: 'connector_connect_finished', connector: 'dingtalk', ok: true, durationMs: outcome.durationMs })
+      } else {
+        try {
+          const instances = removeConnectorInstance(accountId, productSpaceId, 'dingtalk')
+          pushInstancesChanged(server, accountId, productSpaceId, instances, {
+            connectorId: 'dingtalk',
+            reason: outcome.reason,
+          })
+        } catch {
+          // Same store-vanished tolerance as above.
+        }
+        writeDiagEvent({
+          event: 'connector_connect_finished',
+          connector: 'dingtalk',
+          ok: false,
+          reason: outcome.reason,
+          durationMs: outcome.durationMs,
+        })
+      }
+    })
+    .finally(() => {
+      pendingDingtalkSessions.delete(`${accountId}::${productSpaceId}::dingtalk`)
+    })
+}
+
+/**
+ * POO-486 U3 — the WeCom robot long-connection flow. Reads the SAVED
+ * credentials (the modal's Test→Save gate wrote them); a missing/invalid
+ * credential fails closed with CONNECTORS_WECOM_CREDENTIALS_REQUIRED (the
+ * row stays untouched). The session whitelist lives in the driver; the auth
+ * verdict flips the row green and later drops (after the bounded reconnect)
+ * return it to 未连接 with the network_error family.
+ */
+async function startWecomConnect(
+  server: RpcServer,
+  accountId: string,
+  productSpaceId: string,
+): Promise<void> {
+  const driver = getWecomConnectorDriver()
+  let credentials: WecomCredentials | null = null
+  try {
+    const stored = await getCredentialManager().get({
+      type: 'connector',
+      accountId,
+      spaceId: productSpaceId,
+      connectorId: 'wecom',
+    })
+    credentials = stored?.value ? parseWecomCredentialValue(stored.value) : null
+  } catch {
+    credentials = null
+  }
+  if (!credentials) throw new Error('CONNECTORS_WECOM_CREDENTIALS_REQUIRED')
+
+  let session: WecomConnectSession
+  try {
+    session = driver.startConnect(accountId, productSpaceId, credentials, {
+      onDisconnected: () => {
+        // The bounded reconnect gave up (another client took the robot's
+        // single connection slot, or the network died): back to 未连接.
+        try {
+          const instances = removeConnectorInstance(accountId, productSpaceId, 'wecom')
+          pushInstancesChanged(server, accountId, productSpaceId, instances, {
+            connectorId: 'wecom',
+            reason: 'network_error',
+          })
+        } catch {
+          // Same store-vanished tolerance as above.
+        }
+        writeDiagEvent({ event: 'connector_connect_finished', connector: 'wecom', ok: false, reason: 'network_error' })
+      },
+    })
+  } catch (error) {
+    if (error instanceof Error && error.message === 'CONNECT_SESSION_EXISTS') throw error
+    throw new Error('CONNECTORS_WECOM_CONNECT_FAILED')
+  }
+  pendingWecomSessions.set(`${accountId}::${productSpaceId}::wecom`, session)
+  writeDiagEvent({ event: 'connector_connect_started', connector: 'wecom' })
+  void session.done
+    .then((outcome) => {
+      if (outcome.outcome === 'connected') {
+        try {
+          const instances = upsertConnectorInstance(accountId, productSpaceId, {
+            connectorId: 'wecom',
+            status: 'connected',
+            connectedAt: new Date().toISOString(),
+          })
+          pushInstancesChanged(server, accountId, productSpaceId, instances)
+        } catch {
+          // The scope store vanished mid-connect — the next GET re-syncs.
+        }
+        writeDiagEvent({ event: 'connector_connect_finished', connector: 'wecom', ok: true, durationMs: outcome.durationMs })
+        return
+      }
+      if (outcome.outcome === 'cancelled') {
+        // The disconnect owns the row/push — nothing to add here.
+        return
+      }
+      try {
+        const instances = removeConnectorInstance(accountId, productSpaceId, 'wecom')
+        pushInstancesChanged(server, accountId, productSpaceId, instances, {
+          connectorId: 'wecom',
+          reason: outcome.reason,
+        })
+      } catch {
+        // Same store-vanished tolerance as above.
+      }
+      writeDiagEvent({
+        event: 'connector_connect_finished',
+        connector: 'wecom',
+        ok: false,
+        reason: outcome.reason,
+        durationMs: outcome.durationMs,
+      })
+    })
+    .finally(() => {
+      pendingWecomSessions.delete(`${accountId}::${productSpaceId}::wecom`)
     })
 }

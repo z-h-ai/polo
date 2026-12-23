@@ -1019,9 +1019,12 @@ export interface ElectronAPI {
   // with the full scope list (U1: a failed folder connect additionally
   // carries `lastConnectFailure` for the one explanatory toast).
   connectorsGet(): Promise<import('@polo-ai/shared/connectors').ConnectionInstance[]>
-  /** U1: folder-custom connects the user-picked directory (options.folderPath). */
-  connectorsConnect(connectorId: import('@polo-ai/shared/connectors').ConnectorId, options?: { folderPath?: string }): Promise<import('@polo-ai/shared/connectors').ConnectionInstance | null>
+  /** U1: folder-custom connects the user-picked directory (options.folderPath).
+   *  U3: wecom connects with the modal's Test→Save credentials (options.wecomCredentials, saved main-side). */
+  connectorsConnect(connectorId: import('@polo-ai/shared/connectors').ConnectorId, options?: { folderPath?: string; wecomCredentials?: { botId: string; secret: string; docMcpUrl?: string } }): Promise<import('@polo-ai/shared/connectors').ConnectionInstance | null>
   connectorsDisconnect(connectorId: import('@polo-ai/shared/connectors').ConnectorId): Promise<void>
+  /** U3: the WeCom modal's Test gate — one-shot credential handshake, nothing stored. */
+  connectorsTestWecom(creds: { botId: string; secret: string; docMcpUrl?: string }): Promise<{ success: boolean; error?: string; reason?: 'auth_failed' | 'network_error' | 'timeout' }>
   onConnectorsChanged(callback: (update: import('@polo-ai/shared/connectors').ConnectorInstancesChanged) => void): () => void
 
   // Generative UI canvas apps — append a pin record to the session's audit log.

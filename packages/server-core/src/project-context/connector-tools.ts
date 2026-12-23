@@ -93,6 +93,38 @@ export interface ConnectorToolsDataPlane {
     folderDirName?: string
     error?: string
   }>
+  /** POO-486 U3: is the DingTalk instance connected for THIS space? */
+  dingtalkConnected(input: { accountId: string; productSpaceId: string }): boolean
+  /** U3: `dws doc search --format json` through the instance-isolated CLI home. */
+  dingtalkSearch(input: { accountId: string; productSpaceId: string; query: string }): Promise<{
+    ok: boolean
+    hits?: ConnectorFeishuSearchHit[]
+    error?: string
+  }>
+  /** U3: `dws doc read --node <url|id> --format json`. */
+  dingtalkFetchDocument(input: { accountId: string; productSpaceId: string; urlOrToken: string }): Promise<{
+    ok: boolean
+    title?: string
+    url?: string
+    markdown?: string
+    error?: string
+  }>
+  /** POO-486 U3: is the WeCom robot connected for THIS space? */
+  wecomConnected(input: { accountId: string; productSpaceId: string }): boolean
+  /** U3: the robot channel's search surface (boundary-aware). */
+  wecomSearch(input: { accountId: string; productSpaceId: string; query: string }): Promise<{
+    ok: boolean
+    hits?: ConnectorFeishuSearchHit[]
+    error?: string
+  }>
+  /** U3: read ONE bot-authorized document through the official MCP surface. */
+  wecomFetchDocument(input: { accountId: string; productSpaceId: string; urlOrToken: string }): Promise<{
+    ok: boolean
+    title?: string
+    url?: string
+    markdown?: string
+    error?: string
+  }>
 }
 
 export interface ConnectorToolsFacadeInput {
@@ -288,6 +320,56 @@ export function createConnectorToolsFacade(input: ConnectorToolsFacadeInput): Co
         }
       } catch {
         return { ok: false, message: '暂时无法写入资料库，请稍后再试。' }
+      }
+    },
+
+    // --------------------------------------------------------------
+    // POO-486 U3: the DingTalk + WeCom read pairs. Same fail-closed
+    // discipline — the data plane re-judges the connected verdict on EVERY
+    // call; this facade only re-checks the cheap scope pre-conditions.
+    // --------------------------------------------------------------
+
+    async dingtalkSearch(query: string): Promise<ConnectorFeishuSearchResult> {
+      const scope = scopeGuard()
+      if (!scope) return { ok: false, hits: [], error: '当前会话的空间还没有连接钉钉。' }
+      try {
+        const result = await dataPlane.dingtalkSearch({ ...scope, query })
+        if (!result.ok) return { ok: false, hits: [], error: result.error || '钉钉搜索暂时不可用，请稍后再试。' }
+        return { ok: true, hits: result.hits ?? [] }
+      } catch (error) {
+        return { ok: false, hits: [], error: error instanceof Error ? error.message : '钉钉搜索暂时不可用。' }
+      }
+    },
+
+    async dingtalkFetch(urlOrToken: string): Promise<ConnectorFeishuFetchResult> {
+      const scope = scopeGuard()
+      if (!scope) return { ok: false, error: '当前会话的空间还没有连接钉钉。' }
+      try {
+        return await dataPlane.dingtalkFetchDocument({ ...scope, urlOrToken })
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : '钉钉文档读取暂时不可用。' }
+      }
+    },
+
+    async wecomSearch(query: string): Promise<ConnectorFeishuSearchResult> {
+      const scope = scopeGuard()
+      if (!scope) return { ok: false, hits: [], error: '当前会话的空间还没有连接企业微信。' }
+      try {
+        const result = await dataPlane.wecomSearch({ ...scope, query })
+        if (!result.ok) return { ok: false, hits: [], error: result.error || '企业微信搜索暂时不可用，请稍后再试。' }
+        return { ok: true, hits: result.hits ?? [] }
+      } catch (error) {
+        return { ok: false, hits: [], error: error instanceof Error ? error.message : '企业微信搜索暂时不可用。' }
+      }
+    },
+
+    async wecomFetch(urlOrToken: string): Promise<ConnectorFeishuFetchResult> {
+      const scope = scopeGuard()
+      if (!scope) return { ok: false, error: '当前会话的空间还没有连接企业微信。' }
+      try {
+        return await dataPlane.wecomFetchDocument({ ...scope, urlOrToken })
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : '企业微信文档读取暂时不可用。' }
       }
     },
 

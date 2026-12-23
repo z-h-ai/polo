@@ -351,6 +351,7 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   RPC_CHANNELS.connectors.GET,
   RPC_CHANNELS.connectors.CONNECT,
   RPC_CHANNELS.connectors.DISCONNECT,
+  RPC_CHANNELS.connectors.TEST_WECOM,
   RPC_CHANNELS.connectors.CHANGED,
 
   // genui — canvas app pin audit writes the local session directory; card

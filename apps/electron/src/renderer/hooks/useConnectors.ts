@@ -24,9 +24,27 @@ export interface ConnectorsApi {
   /** Non-idle instances of the CURRENT scope ('connecting'/'connected'). */
   instances: ConnectionInstance[]
   loading: boolean
-  /** U1: folder-custom passes the user-picked directory via options.folderPath. */
-  connect: (connectorId: ConnectorId, options?: { folderPath?: string }) => Promise<void>
+  /** U1: folder-custom passes the user-picked directory via options.folderPath.
+   *  U3: wecom passes the modal's Test→Save credentials via options.wecomCredentials. */
+  connect: (connectorId: ConnectorId, options?: { folderPath?: string; wecomCredentials?: { botId: string; secret: string; docMcpUrl?: string } }) => Promise<void>
   disconnect: (connectorId: ConnectorId) => Promise<void>
+}
+
+/**
+ * POO-486 U1/U3: the failure-family → toast-key map (one honest sentence
+ * per family). Unknown families degrade to the generic key — never a
+ * fabricated success.
+ */
+const FAILURE_TOAST_KEYS: Record<string, string> = {
+  user_denied: 'connector.folder.fail.userDenied',
+  timeout: 'connector.folder.fail.timeout',
+  path_missing: 'connector.folder.fail.pathMissing',
+  user_cancelled: 'connector.fail.userCancelled',
+  admin_pending: 'connector.dingtalk.fail.adminPending',
+  cli_error: 'connector.fail.cliError',
+  spawn_failed: 'connector.fail.spawnFailed',
+  auth_failed: 'connector.wecom.fail.authFailed',
+  network_error: 'connector.wecom.fail.networkError',
 }
 
 export function useConnectors(): ConnectorsApi {
@@ -91,18 +109,16 @@ export function useConnectors(): ConnectorsApi {
       setInstances(Array.isArray(update.instances) ? update.instances : [])
       const failure = update.lastConnectFailure
       if (failure) {
-        const key = failure.reason === 'user_denied'
-          ? 'connector.folder.fail.userDenied'
-          : failure.reason === 'timeout'
-            ? 'connector.folder.fail.timeout'
-            : 'connector.folder.fail.pathMissing'
+        // POO-486 U1/U3: one honest toast per failure family — the card
+        // itself just returns to「未连接」.
+        const key = FAILURE_TOAST_KEYS[failure.reason] ?? 'connector.fail.generic'
         toast.error(t(key))
       }
     })
     return off
   }, [t])
 
-  const connect = useCallback(async (connectorId: ConnectorId, options?: { folderPath?: string }): Promise<void> => {
+  const connect = useCallback(async (connectorId: ConnectorId, options?: { folderPath?: string; wecomCredentials?: { botId: string; secret: string; docMcpUrl?: string } }): Promise<void> => {
     if (!scopeRef.current) return
     // The transition itself arrives via connectors:changed (and the direct
     // return value is only a same-tick backstop for a dropped push).

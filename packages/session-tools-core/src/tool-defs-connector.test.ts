@@ -1,7 +1,8 @@
 /**
- * POO-486 U2 + U1 — the connector tools: registration gating, safe-mode
+ * POO-486 U2 + U1 + U3 — the connector tools: registration gating, safe-mode
  * classification and the fail-closed handler behavior (Feishu trio + the U1
- * local-folder trio, ONE visibility group).
+ * local-folder trio + the U3 DingTalk/WeCom read pairs, ONE visibility
+ * group).
  */
 
 import { describe, it, expect } from 'bun:test';
@@ -14,6 +15,10 @@ import {
   CONNECTOR_FOLDER_READ_TOOL_NAME,
   CONNECTOR_FOLDER_SEARCH_TOOL_NAME,
   CONNECTOR_FOLDER_PUT_TO_LIBRARY_TOOL_NAME,
+  CONNECTOR_DINGTALK_SEARCH_TOOL_NAME,
+  CONNECTOR_DINGTALK_FETCH_TOOL_NAME,
+  CONNECTOR_WECOM_SEARCH_TOOL_NAME,
+  CONNECTOR_WECOM_FETCH_TOOL_NAME,
 } from './connector-tools-types.ts';
 import {
   SESSION_TOOL_DEFS,
@@ -29,6 +34,10 @@ import {
   handleConnectorFolderRead,
   handleConnectorFolderSearch,
   handleConnectorFolderPutToLibrary,
+  handleConnectorDingtalkSearch,
+  handleConnectorDingtalkFetch,
+  handleConnectorWecomSearch,
+  handleConnectorWecomFetch,
 } from './handlers/connector-tools.ts';
 
 const CONNECTOR_SEARCH_DEF = SESSION_TOOL_DEFS.find(def => def.name === CONNECTOR_FEISHU_SEARCH_TOOL_NAME);
@@ -37,16 +46,24 @@ const CONNECTOR_PUT_DEF = SESSION_TOOL_DEFS.find(def => def.name === CONNECTOR_P
 const FOLDER_READ_DEF = SESSION_TOOL_DEFS.find(def => def.name === CONNECTOR_FOLDER_READ_TOOL_NAME);
 const FOLDER_SEARCH_DEF = SESSION_TOOL_DEFS.find(def => def.name === CONNECTOR_FOLDER_SEARCH_TOOL_NAME);
 const FOLDER_PUT_DEF = SESSION_TOOL_DEFS.find(def => def.name === CONNECTOR_FOLDER_PUT_TO_LIBRARY_TOOL_NAME);
+const DINGTALK_SEARCH_DEF = SESSION_TOOL_DEFS.find(def => def.name === CONNECTOR_DINGTALK_SEARCH_TOOL_NAME);
+const DINGTALK_FETCH_DEF = SESSION_TOOL_DEFS.find(def => def.name === CONNECTOR_DINGTALK_FETCH_TOOL_NAME);
+const WECOM_SEARCH_DEF = SESSION_TOOL_DEFS.find(def => def.name === CONNECTOR_WECOM_SEARCH_TOOL_NAME);
+const WECOM_FETCH_DEF = SESSION_TOOL_DEFS.find(def => def.name === CONNECTOR_WECOM_FETCH_TOOL_NAME);
 
-describe('connector session tools (POO-486 U2 + U1)', () => {
-  it('registers the six tools in the canonical registry', () => {
+describe('connector session tools (POO-486 U2 + U1 + U3)', () => {
+  it('registers the ten tools in the canonical registry', () => {
     expect(CONNECTOR_SEARCH_DEF).toBeDefined();
     expect(CONNECTOR_FETCH_DEF).toBeDefined();
     expect(CONNECTOR_PUT_DEF).toBeDefined();
     expect(FOLDER_READ_DEF).toBeDefined();
     expect(FOLDER_SEARCH_DEF).toBeDefined();
     expect(FOLDER_PUT_DEF).toBeDefined();
-    expect(CONNECTOR_TOOL_NAMES).toHaveLength(6);
+    expect(DINGTALK_SEARCH_DEF).toBeDefined();
+    expect(DINGTALK_FETCH_DEF).toBeDefined();
+    expect(WECOM_SEARCH_DEF).toBeDefined();
+    expect(WECOM_FETCH_DEF).toBeDefined();
+    expect(CONNECTOR_TOOL_NAMES).toHaveLength(10);
     for (const name of CONNECTOR_TOOL_NAMES) {
       expect(CONNECTOR_TOOL_NAME_SET.has(name)).toBe(true);
     }
@@ -94,6 +111,15 @@ describe('connector session tools (POO-486 U2 + U1)', () => {
     expect(FOLDER_SEARCH_DEF?.readOnly).toBe(true);
     expect(FOLDER_PUT_DEF?.safeMode).toBe('block');
     expect(FOLDER_PUT_DEF?.readOnly).toBe(false);
+    // POO-486 U3: the DingTalk/WeCom read pairs are read-only lookups.
+    expect(DINGTALK_SEARCH_DEF?.safeMode).toBe('allow');
+    expect(DINGTALK_SEARCH_DEF?.readOnly).toBe(true);
+    expect(DINGTALK_FETCH_DEF?.safeMode).toBe('allow');
+    expect(DINGTALK_FETCH_DEF?.readOnly).toBe(true);
+    expect(WECOM_SEARCH_DEF?.safeMode).toBe('allow');
+    expect(WECOM_SEARCH_DEF?.readOnly).toBe(true);
+    expect(WECOM_FETCH_DEF?.safeMode).toBe('allow');
+    expect(WECOM_FETCH_DEF?.readOnly).toBe(true);
   });
 
   it('the descriptions carry the connection gate in model-visible text', () => {
@@ -103,6 +129,22 @@ describe('connector session tools (POO-486 U2 + U1)', () => {
     for (const def of [FOLDER_READ_DEF, FOLDER_SEARCH_DEF, FOLDER_PUT_DEF]) {
       expect(def?.description).toContain('仅当对应文件夹已连接时可用');
     }
+    for (const def of [DINGTALK_SEARCH_DEF, DINGTALK_FETCH_DEF]) {
+      expect(def?.description).toContain('仅当钉钉已连接时可用');
+    }
+    for (const def of [WECOM_SEARCH_DEF, WECOM_FETCH_DEF]) {
+      expect(def?.description).toContain('仅当企业微信已连接时可用');
+    }
+  });
+
+  it('the U3 descriptions state the read identity and the WeCom boundary', () => {
+    // DingTalk reads run as the CONNECTED USER (--as user semantics).
+    expect(DINGTALK_SEARCH_DEF?.description).toContain('--as user');
+    expect(DINGTALK_FETCH_DEF?.description).toContain('--as user');
+    // WeCom states the known read boundary in model-visible text.
+    expect(WECOM_SEARCH_DEF?.description).toContain('KNOWN BOUNDARY');
+    expect(WECOM_FETCH_DEF?.description).toContain('admin-configured app');
+    expect(WECOM_FETCH_DEF?.description).toContain('7 days');
   });
 
   it('the folder descriptions state the containment boundary (never outside connected roots)', () => {
@@ -195,6 +237,93 @@ describe('connector tool handlers', () => {
     expect(put.isError).toBe(true);
     const putText = (put.content as Array<{ type: string; text: string }>)[0]?.text ?? '';
     expect(putText).toContain('不在项目里');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// POO-486 U3: the DingTalk/WeCom read pairs — same fail-closed + forwarding
+// ---------------------------------------------------------------------------
+
+describe('dingtalk/wecom tool handlers (POO-486 U3)', () => {
+  it('fail closed with the connect hint when no facade resolves', async () => {
+    const dingtalkSearch = await handleConnectorDingtalkSearch(EMPTY_CTX, { query: '方案' });
+    expect(dingtalkSearch.isError).toBe(true);
+    const dingtalkFetch = await handleConnectorDingtalkFetch(EMPTY_CTX, { url_or_token: 'https://x' });
+    expect(dingtalkFetch.isError).toBe(true);
+    const wecomSearch = await handleConnectorWecomSearch(EMPTY_CTX, { query: '方案' });
+    expect(wecomSearch.isError).toBe(true);
+    const wecomFetch = await handleConnectorWecomFetch(EMPTY_CTX, { url_or_token: 'https://x' });
+    expect(wecomFetch.isError).toBe(true);
+    const dingtalkText = (dingtalkSearch.content as Array<{ type: string; text: string }>)[0]?.text ?? '';
+    expect(dingtalkText).toContain('还没有连接钉钉');
+    const wecomText = (wecomSearch.content as Array<{ type: string; text: string }>)[0]?.text ?? '';
+    expect(wecomText).toContain('还没有连接企业微信');
+  });
+
+  it('forward to the facade (dingtalk search/fetch hit the facade verbatim)', async () => {
+    const calls: string[] = [];
+    const ctx = {
+      ...EMPTY_CTX,
+      getConnectorTools: () => ({
+        dingtalkSearch: async (query: string) => {
+          calls.push(`dingtalk-search:${query}`);
+          return { ok: true, hits: [{ title: '产品方案', url: 'https://alidocs.example/1', snippet: '第一段' }] };
+        },
+        dingtalkFetch: async (urlOrToken: string) => {
+          calls.push(`dingtalk-fetch:${urlOrToken}`);
+          return { ok: true, title: '产品方案', url: 'https://alidocs.example/1', markdown: '# 正文' };
+        },
+        wecomSearch: async () => ({ ok: true, hits: [] }),
+        wecomFetch: async () => ({ ok: true, markdown: '' }),
+      }),
+    } as unknown as SessionToolContext;
+
+    const search = await handleConnectorDingtalkSearch(ctx, { query: '方案' });
+    expect(search.isError).toBe(false);
+    const searchText = (search.content as Array<{ type: string; text: string }>)[0]?.text ?? '';
+    expect(searchText).toContain('产品方案');
+    expect(searchText).toContain('connector_dingtalk_fetch');
+    const fetch = await handleConnectorDingtalkFetch(ctx, { url_or_token: 'https://alidocs.example/1' });
+    expect(fetch.isError).toBe(false);
+    const fetchText = (fetch.content as Array<{ type: string; text: string }>)[0]?.text ?? '';
+    expect(fetchText).toContain('# 正文');
+    expect(calls).toEqual([
+      'dingtalk-search:方案',
+      'dingtalk-fetch:https://alidocs.example/1',
+    ]);
+  });
+
+  it('surface the WeCom boundary sentence verbatim (search + refused fetch)', async () => {
+    const ctx = {
+      ...EMPTY_CTX,
+      getConnectorTools: () => ({
+        dingtalkSearch: async () => ({ ok: true, hits: [] }),
+        dingtalkFetch: async () => ({ ok: true, markdown: '' }),
+        wecomSearch: async () => ({ ok: false, hits: [], error: '企业微信机器人通道暂时没有搜索公司文档的接口：机器人只能读写它自己被授权的文档。' }),
+        wecomFetch: async () => ({ ok: false, error: '没能读到这份文档的内容：机器人通道只能读取它自己被授权（创建）的文档；公司已有文档需要管理员在管理后台配置后才能读取。' }),
+      }),
+    } as unknown as SessionToolContext;
+
+    const search = await handleConnectorWecomSearch(ctx, { query: '周报' });
+    expect(search.isError).toBe(true);
+    const searchText = (search.content as Array<{ type: string; text: string }>)[0]?.text ?? '';
+    expect(searchText).toContain('没有搜索公司文档的接口');
+
+    const fetch = await handleConnectorWecomFetch(ctx, { url_or_token: 'https://x' });
+    expect(fetch.isError).toBe(true);
+    const fetchText = (fetch.content as Array<{ type: string; text: string }>)[0]?.text ?? '';
+    expect(fetchText).toContain('管理员在管理后台配置');
+  });
+
+  it('reject malformed arguments (unknown keys / empty query)', async () => {
+    const ctx = {
+      ...EMPTY_CTX,
+      getConnectorTools: () => null,
+    } as unknown as SessionToolContext;
+    const badSearch = await handleConnectorDingtalkSearch(ctx, { query: '', rogue: true });
+    expect(badSearch.isError).toBe(true);
+    const badFetch = await handleConnectorWecomFetch(ctx, { url_or_token: 123 });
+    expect(badFetch.isError).toBe(true);
   });
 });
 

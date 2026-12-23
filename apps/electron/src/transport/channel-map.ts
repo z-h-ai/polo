@@ -187,6 +187,7 @@ export const CHANNEL_MAP = {
   connectorsGet: invoke(RPC_CHANNELS.connectors.GET),
   connectorsConnect: invoke(RPC_CHANNELS.connectors.CONNECT),
   connectorsDisconnect: invoke(RPC_CHANNELS.connectors.DISCONNECT),
+  connectorsTestWecom: invoke(RPC_CHANNELS.connectors.TEST_WECOM),
   onConnectorsChanged: listener(RPC_CHANNELS.connectors.CHANGED),
 
   // Generative UI canvas apps

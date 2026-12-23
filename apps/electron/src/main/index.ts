@@ -155,8 +155,10 @@ import {
 } from './local-app-runtime'
 import { resolveBundledBunPath } from './local-app-runtime/runtime-paths'
 // POO-486 U2: the Feishu connector bridge for the session tools' facade.
+import { createDingtalkConnectorDataPlane } from './connectors/dingtalk-data-plane'
 import { createFeishuConnectorDataPlane } from './connectors/feishu-data-plane'
 import { createFolderConnectorDataPlane } from './connectors/folder-data-plane'
+import { createWecomConnectorDataPlane } from './connectors/wecom-data-plane'
 import {
   removeElectronRuntimeDiscovery,
   writeElectronRuntimeDiscovery,
@@ -1143,13 +1145,16 @@ app.whenReady().then(async () => {
           installAssistantHostToolExecutor()
           const sm = new SessionManager()
           sm.setBrowserPaneManager(browserPaneManager!)
-          // POO-486 U2 + U1: the connector bridge — the session tools'
+          // POO-486 U2 + U1 + U3: the connector bridge — the session tools'
           // connector_* facade resolves through this data plane (the bundled
-          // lark-cli, the folder fs + the connector store all live in THIS
-          // process). The Feishu and folder halves compose into one plane.
+          // lark-cli/dws, the folder fs + the connector store all live in
+          // THIS process). The Feishu/folder/DingTalk/WeCom halves compose
+          // into one plane.
           sm.setConnectorToolsDataPlane({
             ...createFeishuConnectorDataPlane(),
             ...createFolderConnectorDataPlane(),
+            ...createDingtalkConnectorDataPlane(),
+            ...createWecomConnectorDataPlane(),
           })
           // POO-265 U5 r1 (review M1): the BPM teardown chain cannot see a
           // canvas-ONLY area (the canvas tab has no BPM instance) — wire the

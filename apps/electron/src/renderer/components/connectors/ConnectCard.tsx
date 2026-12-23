@@ -9,8 +9,9 @@
  * privacy line promises "你可以随时断开连接").
  */
 
-import { ArrowDownToLine, Check, FolderOpen, FolderPlus, Monitor, Plus } from 'lucide-react'
+import { ArrowDownToLine, Check, ClipboardCopy, FolderOpen, FolderPlus, Monitor, Plus } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
+import { toast } from 'sonner'
 import { Spinner } from '@polo-ai/ui'
 import type { ConnectorCatalogEntry } from '@polo-ai/shared/connectors'
 import type { ConnectionInstance } from '@polo-ai/shared/connectors'
@@ -35,6 +36,23 @@ export function ConnectCard({ entry, instance, onConnect, onDisconnect }: Connec
   const { t } = useTranslation()
   const status = instance?.status === 'connecting' || instance?.status === 'connected' ? instance.status : 'idle'
   const brand = BRAND_GLYPHS[entry.id]
+  // POO-486 U3 审批卡住态: the DingTalk device-code flow is parked on the
+  // admin's one-click CLI-access approval. The card shows an explicit wait
+  // line (NOT the plain spinner) plus a copy button with forwardable text —
+  // what happened, what the admin needs to read. Approval flips the card
+  // green through the SAME polling with no further user action.
+  const adminPending = entry.id === 'dingtalk'
+    && status === 'connecting'
+    && instance?.error === 'admin_pending'
+
+  const handleCopyAdminPending = async (): Promise<void> => {
+    try {
+      await navigator.clipboard.writeText(t('connector.dingtalk.adminPendingCopyText'))
+      toast.success(t('connector.dingtalk.adminPendingCopied'))
+    } catch {
+      // Clipboard unavailable (permissions) — the state line stays visible.
+    }
+  }
 
   return (
     <div
@@ -78,10 +96,25 @@ export function ConnectCard({ entry, instance, onConnect, onDisconnect }: Connec
           <Plus className="size-[16px]" strokeWidth={1.5} />
         </button>
       )}
-      {status === 'connecting' && (
+      {status === 'connecting' && !adminPending && (
         <span className="flex flex-none items-center gap-[6px] self-center text-[12px] text-muted-foreground">
           <Spinner className="text-[14px]" />
           {t('common.connecting')}
+        </span>
+      )}
+      {adminPending && (
+        <span className="flex flex-none items-center gap-[6px] self-center text-[12px] text-muted-foreground">
+          <Spinner className="text-[14px]" />
+          {t('connector.dingtalk.adminPending')}
+          <button
+            type="button"
+            className="grid size-[24px] place-items-center rounded-md border border-border bg-transparent text-muted-foreground outline-none transition-colors duration-150 hover:border-accent hover:text-accent focus-visible:outline-[3px] focus-visible:outline-[color-mix(in_srgb,var(--accent)_24%,transparent)] focus-visible:outline-offset-[2px]"
+            aria-label={t('connector.dingtalk.adminPendingCopyTitle')}
+            title={t('connector.dingtalk.adminPendingCopyTitle')}
+            onClick={() => void handleCopyAdminPending()}
+          >
+            <ClipboardCopy className="size-[14px]" strokeWidth={1.5} />
+          </button>
         </span>
       )}
       {status === 'connected' && (

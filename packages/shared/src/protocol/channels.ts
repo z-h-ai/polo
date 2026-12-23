@@ -258,6 +258,10 @@ export const RPC_CHANNELS = {
     GET: 'connectors:get',
     CONNECT: 'connectors:connect',
     DISCONNECT: 'connectors:disconnect',
+    /** POO-486 U3: one-shot WeCom credential check (the modal's Test→Save
+     * gate) — the subscribe handshake against the official long-connection
+     * endpoint; no state is stored on a bare test. */
+    TEST_WECOM: 'connectors:testWecom',
     /** Main → renderer push after every instance change (payload:
      * ConnectorInstancesChanged — the full scope instance list). */
     CHANGED: 'connectors:changed',

@@ -99,10 +99,11 @@ describe('extractBunArchive source contract (win32 branch, not executable on thi
     expect(afterReturn).toContain('unzip -o')
   })
 
-  it('pins the full PowerShell command, the same one downloadUv()/downloadLarkCli() use (exactly 3 occurrences)', () => {
+  it('pins the full PowerShell command, the same one downloadUv()/downloadLarkCli()/downloadDwsCli() use (exactly 4 occurrences)', () => {
     const powershellPrefix = 'powershell -NoProfile -ExecutionPolicy Bypass -Command "Expand-Archive -LiteralPath \''
     // POO-486 U2: the third occurrence is downloadLarkCli()'s — same command.
-    expect(source.split(powershellPrefix).length - 1).toBe(3)
+    // POO-486 U3: the fourth occurrence is downloadDwsCli()'s — same command.
+    expect(source.split(powershellPrefix).length - 1).toBe(4)
 
     // Variable placeholders stay literal so the exact command strings are pinned.
     const bunCommand =
@@ -111,14 +112,20 @@ describe('extractBunArchive source contract (win32 branch, not executable on thi
       'powershell -NoProfile -ExecutionPolicy Bypass -Command "Expand-Archive -LiteralPath \'${assetPath}\' -DestinationPath \'${extractDir}\' -Force"'
     const larkCliCommand =
       'powershell -NoProfile -ExecutionPolicy Bypass -Command "Expand-Archive -LiteralPath \'${assetPath}\' -DestinationPath \'${extractDir}\' -Force"'
+    const dwsCliCommand =
+      'powershell -NoProfile -ExecutionPolicy Bypass -Command "Expand-Archive -LiteralPath \'${assetPath}\' -DestinationPath \'${platformExtractDir}\' -Force"'
     expect(extractBody).toContain(bunCommand)
     expect(downloadUvBody).toContain(uvCommand)
     expect(downloadLarkCliBody).toContain(larkCliCommand)
+
+    const downloadDwsCliBody = functionBody(source, 'export async function downloadDwsCli')
+    expect(downloadDwsCliBody).toContain(dwsCliCommand)
 
     // Same flag set, in the same order, at all call sites.
     const normalize = (command: string) => command.replace(/\$\{[^}]+\}/g, '<path>')
     expect(normalize(bunCommand)).toBe(normalize(uvCommand))
     expect(normalize(uvCommand)).toBe(normalize(larkCliCommand))
+    expect(normalize(larkCliCommand)).toBe(normalize(dwsCliCommand))
   })
 
   it('downloadBun calls extractBunArchive and no longer shells out to unzip directly', () => {
