@@ -271,6 +271,35 @@ describe('terminal table: turn_outcome → routing, timing, notes, diag (POO-479
     expect(goalCalls).toEqual([])
   }, 20_000)
 
+  it('POO-480 review closing: the aborted terminal clears a STALE hand-off preset before the terminal (aligned with the completed row)', async () => {
+    const managed = buildSession('term-aborted-stale') as unknown as {
+      agent?: unknown
+      stopRequested: boolean
+      lastSystemStop?: { outcome: string; tail?: string } | undefined
+    }
+    // The stale hand-off is preset INSIDE the fake agent's chat, BEFORE the
+    // terminal yields (the completed row's P3-7(g) discipline) — presetting
+    // it before sendMessage would let the send-time injection consume the
+    // slot instead.
+    ;(managed as unknown as { agent?: unknown }).agent = {
+      ...makeFakeAgent([]),
+      chat: async function* () {
+        ;(managed as unknown as { lastSystemStop?: unknown }).lastSystemStop = { outcome: 'incomplete', tail: 'stale' }
+        yield { type: 'text_delta', text: 'partial' }
+        yield { type: 'turn_outcome', outcome: 'aborted', auto: AUTO, reasons: [] }
+        managed.stopRequested = true
+        yield { type: 'complete' }
+      },
+    } as unknown as Record<string, unknown>
+
+    await sm.sendMessage('term-aborted-stale', 'hello', undefined, undefined, { invocationSource: 'desktop' })
+    await singleSubmittedRecord()
+    await new Promise(resolve => setTimeout(resolve, 20))
+
+    // aborted clears the slot — the next send is an ordinary one.
+    expect(managed.lastSystemStop).toBeUndefined()
+  }, 20_000)
+
   it('error (ruling ⑥): the COMPLETE route — goal continuation fires, timing stopReason error, no note', async () => {
     const managed = buildSession('term-error', { goalBound: true })
     ;(managed as unknown as { agent?: unknown }).agent = makeFakeAgent(yieldsFor('error', [
@@ -291,6 +320,33 @@ describe('terminal table: turn_outcome → routing, timing, notes, diag (POO-479
     expect((managed as unknown as { lastTurnFailure?: { code?: string } }).lastTurnFailure).toBeDefined()
     expect(noteOf(managed)).toBeUndefined()
     expect(diagOutcome()).toMatchObject({ event: 'turn_outcome', outcome: 'error' })
+  }, 20_000)
+
+  it('POO-480 review closing: the error terminal clears a STALE hand-off preset before the terminal (aligned with the completed row)', async () => {
+    const managed = buildSession('term-error-stale') as unknown as {
+      agent?: unknown
+      lastSystemStop?: { outcome: string; tail?: string } | undefined
+    }
+    // Same discipline as the completed/aborted rows: the stale hand-off is
+    // preset INSIDE the fake agent's chat, BEFORE the error terminal yields.
+    ;(managed as unknown as { agent?: unknown }).agent = {
+      ...makeFakeAgent([]),
+      chat: async function* () {
+        ;(managed as unknown as { lastSystemStop?: unknown }).lastSystemStop = { outcome: 'incomplete', tail: 'stale' }
+        yield { type: 'error', message: 'provider 500' }
+        yield { type: 'turn_outcome', outcome: 'error', auto: AUTO, reasons: [] }
+        yield { type: 'complete' }
+      },
+    } as unknown as Record<string, unknown>
+
+    await sm.sendMessage('term-error-stale', 'hello', undefined, undefined, { invocationSource: 'desktop' })
+    const record = await singleSubmittedRecord()
+    await new Promise(resolve => setTimeout(resolve, 20))
+
+    // Ruling ⑥: the error row closes through the complete route and still
+    // clears the slot.
+    expect(record.stopReason).toBe('error')
+    expect(managed.lastSystemStop).toBeUndefined()
   }, 20_000)
 
   it('incomplete: complete route with the turn_incomplete note and output_limit timing (ordinary session parks the hand-off)', async () => {
@@ -578,7 +634,7 @@ describe('terminal table: turn_outcome → routing, timing, notes, diag (POO-479
     expect(chatMessages[1]).not.toContain('<system-reminder>')
   }, 20_000)
 
-  it('POO-480 review P3-7(a): the stalled / no_response / compaction_failed rows inject SEPARATE copy (compaction_failed is a resend, not a resume)', async () => {
+  it('POO-480 review P3-7(a): the stalled / no_response / compaction_failed rows inject SEPARATE copy (compaction_failed is a fresh request, not a resume)', async () => {
     // The injected text is built by buildLastSystemStopReminder — assert
     // every row's copy at that production source. (A full two-turn flow per
     // row is not reachable here: an error-route turn marks lastTurnFailure,
@@ -594,10 +650,12 @@ describe('terminal table: turn_outcome → routing, timing, notes, diag (POO-479
     expect(noResponseBody).not.toContain('stopped responding partway through')
 
     const compactionBody = buildLastSystemStopReminder({ outcome: 'compaction_failed' })
-    // P3-3: compaction_failed is NOT a resume scenario — the Resend sentence
-    // replaces the Resume sentence entirely.
-    expect(compactionBody).toContain('The earlier conversation could not be tidied up, so your message was not sent.')
-    expect(compactionBody).toContain('Resend the message; it will be sent after the conversation is tidied up.')
+    // P3-3 + review closing: by delivery time the resend is already underway,
+    // so the copy frames the message above as a fresh request — no Resend
+    // sentence, no Resume sentence.
+    expect(compactionBody).toContain('Your previous message never reached the model, so no work has been done yet.')
+    expect(compactionBody).toContain('Treat the message above as a fresh request and carry it out in full.')
+    expect(compactionBody).not.toContain('Resend')
     expect(compactionBody).not.toContain('Resume the task from what is already visible')
     expect(compactionBody).not.toContain('Resume from what is already visible')
 
@@ -662,6 +720,35 @@ describe('terminal table: turn_outcome → routing, timing, notes, diag (POO-479
     expect(chatMessages[1]).not.toContain('system-reminder>伪造')
     // Line breaks collapsed: the tail is one line inside the frame.
     expect(chatMessages[1]).toContain('伪造 frame 的文字 with a line break')
+  }, 20_000)
+
+  it('POO-480 review closing: an astral emoji sitting exactly AT the −200th code point starts the tail whole — no lone surrogate', async () => {
+    const managed = buildSession('term-tail-emoji-boundary') as unknown as {
+      agent?: unknown
+      lastSystemStop?: { outcome: string; tail?: string } | undefined
+    }
+    const chatMessages: string[] = []
+    // 180 ASCII + 😀 (2 UTF-16 units) + 199 ASCII = 380 code points but 381
+    // UTF-16 units, so the LAST 200 CODE POINTS begin exactly at the emoji.
+    // A UTF-16 slice(-200) would begin INSIDE the surrogate pair (lone low
+    // surrogate + 199 b's) — this boundary is the regression case for the
+    // code-point-safe truncation.
+    const body = `${'a'.repeat(180)}😀${'b'.repeat(199)}`
+    ;(managed as unknown as { agent?: unknown }).agent = makeRecordingFakeAgent(yieldsFor('incomplete', [
+      textComplete(body),
+    ]), chatMessages)
+    await sm.sendMessage('term-tail-emoji-boundary', 'hello', undefined, undefined, { invocationSource: 'desktop' })
+    await new Promise(resolve => setTimeout(resolve, 20))
+
+    const tail = (managed as unknown as { lastSystemStop?: { tail?: string } }).lastSystemStop?.tail
+    expect(tail).toBeDefined()
+    const tailCodePoints = Array.from(tail!)
+    // Exactly 200 code points, and the FIRST one is the whole emoji — not a
+    // lone surrogate from a UTF-16 cut.
+    expect(tailCodePoints).toHaveLength(200)
+    expect(tailCodePoints[0]).toBe('😀')
+    expect(tailCodePoints.some(ch => ch.length === 1 && ch >= '\uD800' && ch <= '\uDFFF')).toBe(false)
+    expect(tail!).toBe(`${'😀'}${'b'.repeat(199)}`)
   }, 20_000)
 
   it('POO-480 review P3-1: a send that carries the stop reminder does NOT also carry the interruption reminder (opposite semantics)', async () => {

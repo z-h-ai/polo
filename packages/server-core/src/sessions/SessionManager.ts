@@ -271,6 +271,7 @@ import { DEFAULT_CLOSED_STATUS_IDS, TaskSubscriptionManager, loadTaskChains, tra
 import { buildBackendRuntimeSignature, buildRestartRequiredSignature, filterAttachmentsForModelInput } from './runtime-config'
 import { hydrateStoredPathAttachmentBytes } from './attachment-model-input'
 import { startTurnTiming, type TurnTimingExitKind, type TurnTimingStopReason, type TurnTimingTracker } from './turn-timing'
+import { sanitizeLastStopTail } from './last-stop-sanitize'
 
 // Import from server-core domain utilities
 import { sanitizeForTitle, shouldActivateBrowserOverlay, normalizeBrowserToolName, rollbackFailedBranchCreation, releaseBrowserOwnershipOnForcedStop } from '@polo-ai/server-core/domain'
@@ -1834,35 +1835,37 @@ const LAST_SYSTEM_STOP_FOLLOWS_SENTENCE = "The user's new message is above; if i
  * The per-outcome body of the parked-stop reminder. The three error-route
  * rows are written SEPARATELY (POO-480 review P3): a stall is the model's
  * reply dying partway, no_response is a message that never got ANY reply,
- * and compaction_failed is not a resume scenario at all — the user's
- * message never reached the model, so the next turn must resend it, not
- * continue. stalled/no_response share the visible-conversation resume
- * sentence; compaction_failed swaps it for the resend instruction.
+ * and compaction_failed means the user's message never reached the model —
+ * nothing was produced. By the time this reminder is delivered the resend
+ * is already underway (this reminder rides the resent send), so the row
+ * must NOT tell the model to "Resend" (review closing): it frames the
+ * message above as a fresh request to carry out in full.
  */
 const LAST_SYSTEM_STOP_ERROR_ROUTE_BODIES: Record<'stalled' | 'no_response' | 'compaction_failed', string> = {
   stalled: `Your previous reply stopped responding partway through. Resume the task from what is already visible in the conversation — do not restart from scratch. Break the remaining work into smaller pieces. ${LAST_SYSTEM_STOP_FOLLOWS_SENTENCE}`,
   no_response: `Your previous message did not get a response. Resume the task from what is already visible in the conversation — do not restart from scratch. Break the remaining work into smaller pieces. ${LAST_SYSTEM_STOP_FOLLOWS_SENTENCE}`,
-  compaction_failed: `The earlier conversation could not be tidied up, so your message was not sent. Resend the message; it will be sent after the conversation is tidied up. Break the remaining work into smaller pieces. ${LAST_SYSTEM_STOP_FOLLOWS_SENTENCE}`,
+  compaction_failed: `Your previous message never reached the model, so no work has been done yet. Treat the message above as a fresh request and carry it out in full. ${LAST_SYSTEM_STOP_FOLLOWS_SENTENCE}`,
 }
 
 /**
  * Build the one-shot reminder for the parked stop. The tail is assistant-
  * authored text, but it still rides the SAME reminder-frame fence as every
- * other quoted context (sanitizeGenUiWidgetContext: the marker text stripped,
- * line breaks collapsed) so it cannot close — or forge structure inside — the
- * `<system-reminder>` frame; the fence is applied HERE, on the consumer side,
- * so every parked tail is fenced wherever it is embedded. Only the incomplete
- * variant carries the tail: it is the one outcome where the model must resume
- * an exact point (stalled/no_response/compaction_failed resume from the
- * visible conversation, and thinking_only/empty_response have no useful
- * written point).
+ * other quoted context (`sanitizeLastStopTail`, the shared module: both
+ * frames' marker texts stripped, line breaks collapsed) so it cannot close —
+ * or forge structure inside — the `<system-reminder>` frame; the fence is
+ * applied HERE, on the consumer side, so every parked tail is fenced wherever
+ * it is embedded. Only the incomplete variant carries the tail: it is the one
+ * outcome where the model must resume an exact point
+ * (stalled/no_response/compaction_failed resume from the visible
+ * conversation, and thinking_only/empty_response have no useful written
+ * point).
  */
 export function buildLastSystemStopReminder(lastStop: LastSystemStop): string | null {
   const body = (() => {
     switch (lastStop.outcome) {
       case 'incomplete': {
         const tail = lastStop.tail
-          ? ` It ended with: "${sanitizeGenUiWidgetContext(lastStop.tail)}"`
+          ? ` It ended with: "${sanitizeLastStopTail(lastStop.tail)}"`
           : ''
         return `Your previous reply stopped before finishing (output limit reached). Continue from the exact point where it stopped — no apology, no recap. If it stopped mid-sentence, continue that sentence. Break the remaining work into smaller pieces and write them one at a time.${tail} ${LAST_SYSTEM_STOP_FOLLOWS_SENTENCE}`
       }

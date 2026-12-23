@@ -192,14 +192,17 @@ describe('POO-480 unit 6 — mergeUsage (plan §3 / §7 ruling ④)', () => {
     });
   });
 
-  it('P3-2: input reads the LAST NON-ZERO segment (a trailing aborted segment reports all-zero context)', () => {
-    // POO-480 unit 8 review P3-5: the four-field criterion — the aborted
-    // segment is non-empty only when one of input/cacheRead/cacheWrite/
-    // totalTokens is non-zero, so the fixture models it all-zero (the shape
-    // its own comment describes: "reports zeros across the board").
+  it('P3-2: input reads the LAST NON-ZERO segment (a trailing output-only segment has an empty context)', () => {
+    // POO-480 unit 8 review P3-5, corrected in the review closing: the
+    // non-empty criterion is input/cacheRead/cacheWrite — NOT totalTokens,
+    // which pi-ai computes as input + output + cacheRead + cacheWrite
+    // (openai-completions.js:813). The aborted segment here billed only its
+    // output: input 0 / output 3 / totalTokens 3 — an empty CONTEXT that must
+    // be skipped backwards, not taken as the context carrier (under the old
+    // totalTokens-inclusive criterion this fixture zeroed the merged input).
     const merged = mergeUsage([
       { input: 150, output: 50, cacheRead: 10, cacheWrite: 0, totalTokens: 210, cost: { total: 0.01 } },
-      { input: 0, output: 3, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { total: 0 } },
+      { input: 0, output: 3, cacheRead: 0, cacheWrite: 0, totalTokens: 3, cost: { total: 0 } },
     ]);
     expect(merged!.input).toBe(150);
     // Output stays summed across segments (each request billed its own).
@@ -209,11 +212,12 @@ describe('POO-480 unit 6 — mergeUsage (plan §3 / §7 ruling ④)', () => {
   it('POO-480 review closing (probe N13): every context field reads the LAST NON-ZERO segment — an aborted continuation segment must not zero the reading', () => {
     // The probe N13 shape: the first segment billed the real context
     // (cacheRead 4800), the continuation segment died on an abort before its
-    // request was billed (all-zero context) — the merged reply must still
-    // reflect the context that was actually live.
+    // request was billed (all-zero CONTEXT; totalTokens 2 = its own output)
+    // — the merged reply must still reflect the context that was actually
+    // live.
     const merged = mergeUsage([
       { input: 2000, output: 900, cacheRead: 4800, cacheWrite: 256, totalTokens: 7956, cost: { total: 0.02 } },
-      { input: 0, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { total: 0 } },
+      { input: 0, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { total: 0 } },
     ]);
     expect(merged).toMatchObject({
       input: 2000,
@@ -224,11 +228,13 @@ describe('POO-480 unit 6 — mergeUsage (plan §3 / §7 ruling ④)', () => {
     });
   });
 
-  it('POO-480 unit 8 review P3-5: a FULLY-CACHED segment (input 0, cacheRead billed) is NOT skipped — any of the four context fields counts', () => {
+  it('POO-480 unit 8 review P3-5: a FULLY-CACHED segment (input 0, cacheRead billed) is NOT skipped — any context field other than totalTokens counts', () => {
     // pi-ai's accounting: input = prompt − cacheRead − cacheWrite. A segment
     // served entirely from cache reports input 0 with cacheRead carrying the
     // real context — an input-only non-zero test would treat it as an empty
     // segment, skip backwards past it, and misreport the merged context.
+    // totalTokens does NOT count (review closing): it includes the segment's
+    // own output, so it can be non-zero on an empty-context segment.
     const merged = mergeUsage([
       { input: 120, output: 40, cacheRead: 0, cacheWrite: 0, totalTokens: 160, cost: { total: 0.01 } },
       { input: 0, output: 30, cacheRead: 5000, cacheWrite: 0, totalTokens: 5030, cost: { total: 0.02 } },

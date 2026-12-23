@@ -43,6 +43,7 @@ import type {
 import { computeGoalElapsedMs, isGoalRunning, isGoalTerminal } from '@polo-ai/shared/protocol'
 import type { LLMQueryOptions, LLMQueryRequest, LLMQueryResult } from '@polo-ai/shared/agent/llm-tool'
 import type { GoalUpdateReport } from '@polo-ai/session-tools-core'
+import { sanitizeLastStopTail } from './last-stop-sanitize'
 
 // ============================================================
 // Constants
@@ -364,9 +365,11 @@ const LAST_STOP_SUMMARY: Record<LastSystemStop['outcome'], string> = {
  * Written separately — an incomplete round resumes the exact point, a
  * thinking-only round must lead with the conclusion, stalled/no_response
  * resume from what is visible (never from scratch), and compaction_failed
- * is not a resume scenario at all: the message never reached the model, so
- * it must be resent. empty_response keeps the generic visible-conversation
- * resume (review P3-3/P3-4 do not change that row).
+ * means nothing was produced: the goal continuation IS the resend path, so
+ * the directive is to carry the work out now (review closing — the old
+ * "Resend the message" copy addressed a send that had not happened yet).
+ * empty_response keeps the generic visible-conversation resume (review
+ * P3-3/P3-4 do not change that row).
  */
 const LAST_STOP_GOAL_DIRECTIVE: Record<LastSystemStop['outcome'], string> = {
   incomplete: 'Continue from the exact point where it stopped.',
@@ -374,22 +377,17 @@ const LAST_STOP_GOAL_DIRECTIVE: Record<LastSystemStop['outcome'], string> = {
   empty_response: 'Resume the task from what is already visible in the conversation — do not restart from scratch.',
   stalled: 'Resume from what is already visible in the conversation; do not restart from scratch.',
   no_response: 'Resume from what is already visible in the conversation; do not restart from scratch.',
-  compaction_failed: 'Resend the message; it will be sent after the conversation is tidied up.',
+  compaction_failed: 'The previous turn produced nothing; carry out the remaining work now.',
 }
 
 /**
  * The parked tail rides the same reminder-frame fence as every other quoted
- * context (tag-marker text stripped, line breaks collapsed) so it cannot
- * close — or forge structure inside — the `<goal_continuation>` frame. The
- * mirror of SessionManager's sanitizeGenUiWidgetContext, applied on the
- * CONSUMER side (POO-480 review P3-6 moved the fence here from the parking
- * site; this prompt is the tail's other consumer).
+ * context — `sanitizeLastStopTail` from the shared module (both frames'
+ * marker texts stripped, line breaks collapsed), applied on the CONSUMER
+ * side (POO-480 review P3-6 moved the fence here from the parking site; this
+ * prompt is one of the tail's two consumers, SessionManager's hidden
+ * reminder the other).
  */
-function sanitizeLastStopTail(tail: string): string {
-  return tail
-    .replace(/system-reminder/gi, '')
-    .replace(/\r\n?|\n/g, ' ')
-}
 
 /**
  * The continuation prompt injected for an internal Goal continuation turn.
@@ -440,9 +438,9 @@ export function buildGoalContinuationPrompt(
   // the「上一轮停在哪、为什么」hand-off rides THIS prompt instead of the
   // user-send hidden reminder (plan §7 ruling ⑧). POO-480 review P3-3/P3-4:
   // the follow-up directive is written PER OUTCOME (see
-  // LAST_STOP_GOAL_DIRECTIVE) — compaction_failed resends instead of
-  // resuming, thinking_only leads with the conclusion, incomplete continues
-  // the exact point.
+  // LAST_STOP_GOAL_DIRECTIVE) — compaction_failed means nothing was produced
+  // (carry the work out now), thinking_only leads with the conclusion,
+  // incomplete continues the exact point.
   if (lastStop) {
     lines.push('')
     lines.push(`The previous round ended early — ${LAST_STOP_SUMMARY[lastStop.outcome]}. ${LAST_STOP_GOAL_DIRECTIVE[lastStop.outcome]}${lastStop.tail ? ` The previous reply ended with: "${sanitizeLastStopTail(lastStop.tail)}"` : ''} Break the remaining work into smaller pieces and write them one at a time.`)

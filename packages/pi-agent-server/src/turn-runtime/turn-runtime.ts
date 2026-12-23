@@ -181,12 +181,17 @@ export function mergeUsage(usages: readonly MergedUsage[]): MergedUsage | undefi
   // (e.g. the probe N13 shape: the first segment's cacheRead 4800 was the
   // real context, the continuation segment died on an abort before its
   // request was billed).
-  // Unit 8 review P3-5: a segment counts as billed when ANY of the four
-  // context fields is non-zero — NOT input alone. In pi-ai's accounting
-  // input = prompt − cacheRead − cacheWrite, so a segment fully served from
-  // cache reports input 0 with cacheRead/totalTokens carrying the real
-  // context; an input-only test would skip that segment and zero the merged
-  // reading.
+  // Unit 8 review P3-5, corrected in the review closing: a segment counts as
+  // non-empty when ANY of input/cacheRead/cacheWrite is non-zero — NOT input
+  // alone, and NOT totalTokens. In pi-ai's accounting input = prompt −
+  // cacheRead − cacheWrite, so a segment fully served from cache reports
+  // input 0 with cacheRead/cacheWrite carrying the real context; an
+  // input-only test would skip that segment and zero the merged reading.
+  // totalTokens is excluded because pi-ai computes it as
+  // totalTokens = input + output + cacheRead + cacheWrite
+  // (openai-completions.js:813): an output-only segment (input 0, output 3,
+  // totalTokens 3) has an EMPTY context — counting it non-empty would select
+  // it as the context carrier and zero the merged reading again.
   let lastNonZero = last;
   for (let index = usages.length - 1; index >= 0; index--) {
     const usage = usages[index]!;
@@ -194,7 +199,6 @@ export function mergeUsage(usages: readonly MergedUsage[]): MergedUsage | undefi
       (usage.input ?? 0) !== 0
       || (usage.cacheRead ?? 0) !== 0
       || (usage.cacheWrite ?? 0) !== 0
-      || (usage.totalTokens ?? 0) !== 0
     ) {
       lastNonZero = usage;
       break;
