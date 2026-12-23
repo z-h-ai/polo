@@ -26,6 +26,12 @@
  */
 import { PLAN_LIMITS } from './params.ts';
 import type { PlanItem, PlanItemStatus } from '../../../shared/src/protocol/plan.ts';
+import { planItemMarker } from '../../../shared/src/protocol/plan.ts';
+
+// The `[x] [~] [ ] [!]` marker moved to the shared protocol (POO-481 U4: the
+// main process' re-injection reminder renders the same lines) — re-exported
+// here so the worker's existing importers keep their import path.
+export { planItemMarker };
 
 /** One `todo` tool call entry — exactly the wire shape the model sends (plan §1). */
 export interface PlanSnapshotEntry {
@@ -69,16 +75,6 @@ export const PLAN_TOOL_DESCRIPTION =
   + '(only when a step needs the user\'s decision, approval or answer — then ask and stop). '
   + 'activeForm: optional present-progressive label for the user while in_progress, in the user\'s language, ending with … '
   + '(e.g. 正在写患者建档页…). Existing steps cannot be removed; to rename or reorder one, pass its id. Max 50 steps.'
-
-/** The `[x] [~] [ ] [!]` marker of one plan item (plan §1 返回文本 / §8 提醒). */
-export function planItemMarker(status: PlanItemStatus): string {
-  switch (status) {
-    case 'completed': return '[x]';
-    case 'in_progress': return '[~]';
-    case 'awaiting_confirmation': return '[!]';
-    default: return '[ ]';
-  }
-}
 
 /** One rendered line of the list body: `[t3] [~] 内容`. */
 export function renderPlanItemLine(item: Pick<PlanItem, 'id' | 'content' | 'status'>): string {

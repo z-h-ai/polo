@@ -60,6 +60,9 @@ export const RPC_CHANNELS = {
     // late joiners converge with the event stream via the same per-session
     // monotonic revision; never mutates anything.
     GET_GOAL_PROJECTION: 'sessions:goalProjection',
+    // POO-481 U4: read-only hydration pull for the session's plan (task
+    // list) projection — same shape of contract as the goal pull above.
+    GET_PLAN_PROJECTION: 'sessions:planProjection',
     EVENT: 'session:event',
     GET_MODEL: 'session:getModel',
     SET_MODEL: 'session:setModel',

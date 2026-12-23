@@ -37,6 +37,8 @@ export type {
   FileSelectionReference,
   // POO-481: plan (task list) event payload mirror
   PlanRecordSnapshot,
+  // POO-481 U4: the plan_completed row's expandable final-list snapshot
+  PlanMessageSummary,
   AnnotationAuthor,
   AnnotationBody,
   AnnotationIntent,

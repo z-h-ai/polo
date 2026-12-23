@@ -744,6 +744,9 @@ export const REMOTE_ELIGIBLE_CHANNELS = new Set<string>([
   RPC_CHANNELS.sessions.GET_PENDING_PLAN_EXECUTION,
   RPC_CHANNELS.sessions.GET_PERMISSION_MODE_STATE,
   RPC_CHANNELS.sessions.GET_GOAL_PROJECTION,
+  // POO-481 U4: the plan projection pull rides the same sessions:* class as
+  // the goal pull (the runtime that owns the session answers it).
+  RPC_CHANNELS.sessions.GET_PLAN_PROJECTION,
   RPC_CHANNELS.sessions.EVENT,
   RPC_CHANNELS.sessions.GET_MODEL,
   RPC_CHANNELS.sessions.SET_MODEL,

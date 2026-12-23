@@ -667,6 +667,10 @@ export async function updateSessionMetadata(
     | 'goal'
     | 'goalHistory'
     | 'goalProjectionRevision'
+    // POO-481: cold-start plan recovery (active → paused(app_quit)) — the
+    // same header-only discipline.
+    | 'plan'
+    | 'planProjectionRevision'
   >>,
   storage: SessionStorage = defaultWorkspaceSessionStorage,
 ): Promise<void> {
@@ -702,6 +706,10 @@ export async function updateSessionMetadata(
   if ('goal' in updates) session.goal = updates.goal;
   if ('goalHistory' in updates) session.goalHistory = updates.goalHistory;
   if ('goalProjectionRevision' in updates) session.goalProjectionRevision = updates.goalProjectionRevision;
+  // POO-481: same 'in updates' contract for the plan record + projection
+  // revision (a null plan is representable).
+  if ('plan' in updates) session.plan = updates.plan;
+  if ('planProjectionRevision' in updates) session.planProjectionRevision = updates.planProjectionRevision;
 
   // POO-417 (U2 review M1 residue): the save must land in the SAME store the
   // record was loaded from. The persistence queue materializes at the record's

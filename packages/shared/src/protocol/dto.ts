@@ -26,6 +26,7 @@ import type {
   CredentialAuthRequest as SharedCredentialAuthRequest,
 } from '../agent/index'
 import type { GoalProjection } from './goal'
+import type { PlanProjection } from './plan'
 import type { ProjectAssetReference } from './project-context'
 import type { FileEditChangeRecord, FileEditNotDone } from './file-edit'
 // POO-331 S3: the appDecision payload shape is canonicalized in the
@@ -398,7 +399,7 @@ export type SessionEvent =
   // four turn-stop markers the renderer maps to chat.turnStop.* copy.
   // POO-481: status gains 'verifying' (正在核对是否都做到了 phase).
   | { type: 'status'; sessionId: string; message: string; statusType?: 'compacting' | 'continuing' | 'verifying' }
-  | { type: 'info'; sessionId: string; message: string; statusType?: 'compaction_complete' | 'no_response' | 'turn_incomplete' | 'turn_stalled' | 'compaction_failed'; level?: 'info' | 'warning' | 'error' | 'success'; timestamp?: number }
+  | { type: 'info'; sessionId: string; message: string; statusType?: 'compaction_complete' | 'no_response' | 'turn_incomplete' | 'turn_stalled' | 'compaction_failed' | 'plan_no_progress' | 'plan_paused' | 'plan_completed'; level?: 'info' | 'warning' | 'error' | 'success'; timestamp?: number; planRemaining?: number; planSummary?: import('@polo-ai/core/types').PlanMessageSummary }
   | { type: 'title_generated'; sessionId: string; title: string }
   | { type: 'title_regenerating'; sessionId: string; isRegenerating: boolean }
   | { type: 'async_operation'; sessionId: string; isOngoing: boolean }
@@ -435,6 +436,10 @@ export type SessionEvent =
   | { type: 'usage_update'; sessionId: string; tokenUsage: { inputTokens: number; contextWindow?: number } }
   | { type: 'message_annotations_updated'; sessionId: string; messageId: string; annotations: AnnotationV1[] }
   | { type: 'goal_projection'; sessionId: string; projection: GoalProjection }
+  // POO-481 U4: the session's plan (task list) projection — mirrors the goal
+  // projection pipeline (monotonic per-session revision is the ONLY ordering
+  // consumers may trust; late joiners pull sessions:planProjection).
+  | { type: 'plan_projection'; sessionId: string; projection: PlanProjection }
   | { type: 'working_directory_error'; sessionId: string; error: string }
   // P0-2 render_ui skeleton streaming (Wave-1): partial tool input for an
   // in-flight render_ui call, so the chat can preview "building <type> —
@@ -673,6 +678,9 @@ export type SessionCommand =
   | { type: 'goalPause' }
   | { type: 'goalResume' }
   | { type: 'goalEnd' }
+  // POO-481 U4: explicit resume of a paused/stopped plan (task list) — sets
+  // it active, zeroes the counters, and sends the visible「继续」message.
+  | { type: 'planResume' }
 
 export interface NewChatActionParams {
   input?: string

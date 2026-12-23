@@ -425,8 +425,16 @@ export interface Message {
   // message the same way 'compacting' always has.
   // POO-481: gains 'verifying' (the 正在核对是否都做到了 status line; the
   // renderer ignores unknown statusTypes and falls back to stored content).
+  // U4 gains the three plan info markers: plan_no_progress (the two-rounds
+  // stop note), plan_paused (the Stop-button / app-quit paused marker) and
+  // plan_completed (the done-fold summary row).
   statusType?: 'compacting' | 'compaction_complete' | 'response_interrupted' | 'continuing' | 'verifying'
-    | 'no_response' | 'turn_incomplete' | 'turn_stalled' | 'compaction_failed';
+    | 'no_response' | 'turn_incomplete' | 'turn_stalled' | 'compaction_failed'
+    | 'plan_no_progress' | 'plan_paused' | 'plan_completed';
+  /** POO-481 U4: remaining (non-completed) step count at note time — the note's second line renders it. */
+  planRemaining?: number;
+  /** POO-481 U4: the final list snapshot a plan_completed row can expand to. */
+  planSummary?: PlanMessageSummary;
   // POO-469: why this turn was interrupted. 'app-quit' marks a turn killed by
   // quitting the app (marker pushed on the next launch) — the transcript
   // renders a 「让它接着做」 affordance for it instead of the plain resend one.
@@ -473,6 +481,18 @@ export interface Message {
   questionResponse?: QuestionResponseMetadata;   // Structured answer payload
   // Question cancellation record (user chose "skip for now")
   questionResolution?: QuestionResolutionMetadata;
+}
+
+/**
+ * POO-481 U4: the bounded final-list snapshot carried by a `plan_completed`
+ * info row — total, each step's content + status, and the trace rows the
+ * renderer renders as user-comprehensible lines. Structural (core stays a
+ * leaf); mirrors `PlanTraceRow` from `@polo-ai/shared/protocol/plan.ts`.
+ */
+export interface PlanMessageSummary {
+  total: number;
+  items: Array<{ content: string; status: 'pending' | 'in_progress' | 'completed' | 'awaiting_confirmation' }>;
+  trace: Array<{ kind: 'continue' | 'compact' | 'nudge' | 'verify_failed'; phase?: 'pre' | 'mid'; done: number }>;
 }
 
 /** Structured metadata persisted on user messages that answer a question request. */
@@ -534,8 +554,18 @@ export interface StoredMessage {
   // Turn grouping - critical for TurnCard rendering after reload
   isIntermediate?: boolean;
   turnId?: string;
-  // Status type for compaction messages (persisted for reload)
-  statusType?: 'compacting' | 'compaction_complete';
+  // Status type for compaction messages (persisted for reload).
+  // POO-481 U4: widened to the POO-479 turn-stop markers + the three plan
+  // info markers + POO-481 'verifying' so a reloaded transcript renders the
+  // same localized rows it streamed (writeSessionJsonl serializes the whole
+  // message; this union documents what reload consumers may switch on).
+  statusType?: 'compacting' | 'compaction_complete' | 'response_interrupted' | 'continuing' | 'verifying'
+    | 'no_response' | 'turn_incomplete' | 'turn_stalled' | 'compaction_failed'
+    | 'plan_no_progress' | 'plan_paused' | 'plan_completed';
+  /** POO-481 U4: remaining (non-completed) step count at note time (persisted for reload). */
+  planRemaining?: number;
+  /** POO-481 U4: the final list snapshot a plan_completed row can expand to (persisted for reload). */
+  planSummary?: PlanMessageSummary;
   // Info level for info messages (persisted for reload)
   infoLevel?: 'info' | 'warning' | 'error' | 'success';
   // Error display fields

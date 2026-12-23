@@ -518,6 +518,7 @@ const EXPECTED_CHANNELS: string[] = [
   "sessions:markNotificationsSeen",
   "sessions:migratePersonalHistory",
   "sessions:notificationCenterChanged",
+  "sessions:planProjection",
   "sessions:prewarmAgent",
   "sessions:registerDisplayNames",
   "sessions:respondToCredential",
@@ -636,7 +637,7 @@ const EXPECTED_CHANNELS: string[] = [
   "workspaces:checkSlug",
   "workspaces:create",
   "workspaces:get",
-  "workspaces:updateRemote"
+  "workspaces:updateRemote",
 ]
 
 const EXPECTED_COUNT = EXPECTED_CHANNELS.length

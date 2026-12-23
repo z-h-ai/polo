@@ -131,6 +131,20 @@ export function isPlanTerminal(status: PlanStatus): boolean {
   return status === 'completed' || status === 'superseded'
 }
 
+/**
+ * The `[x] [~] [ ] [!]` marker of one plan item (plan §1/§6/§8) — the single
+ * source shared by the worker's tool-return text, the worker's hidden
+ * reminders and the main process' re-injection reminder (POO-481 U4).
+ */
+export function planItemMarker(status: PlanItemStatus): string {
+  switch (status) {
+    case 'completed': return '[x]'
+    case 'in_progress': return '[~]'
+    case 'awaiting_confirmation': return '[!]'
+    default: return '[ ]'
+  }
+}
+
 /** Steps that are not `completed` — the strip's "remaining" count and the nudge/verify decisions all read this predicate. */
 export function hasUncompletedItems(items: readonly PlanItem[]): boolean {
   return items.some(item => item.status !== 'completed')
