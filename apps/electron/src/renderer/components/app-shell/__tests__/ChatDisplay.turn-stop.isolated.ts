@@ -312,6 +312,52 @@ describe('POO-481 plan_paused marker (plan §9)', () => {
     expect(resumed).toBe(0)
   })
 
+  it('the button flips clickable → disabled when a user message lands after the initial render (memo comparator)', async () => {
+    let resumed = 0
+    shellOverrides.onPlanResume = () => { resumed += 1 }
+    const markerOnly = planSession([
+      { id: 'u1', timestamp: 1, role: 'user', content: 'build the thing' },
+      { id: 'a1', timestamp: 2, role: 'assistant', content: 'partial progress' },
+      planPausedMarker,
+    ])
+    const view = await act(async () => render(h(ChatDisplay, chatProps(markerOnly))))
+    const button = view.getByTestId('chat-plan-continue') as HTMLButtonElement
+    expect(button.disabled).toBe(false)
+    // The user's reply lands AFTER the marker was on screen (the transcript
+    // moved past it) — the planResumeDisabled flip must re-render the bubble
+    // through the memo comparator, not get swallowed by it.
+    const withReply = planSession([
+      ...markerOnly.messages,
+      { id: 'u2', timestamp: 4, role: 'user', content: '先别做了' },
+    ])
+    await act(async () => view.rerender(h(ChatDisplay, chatProps(withReply))))
+    const flipped = view.getByTestId('chat-plan-continue') as HTMLButtonElement
+    expect(flipped.disabled).toBe(true)
+    fireEvent.click(flipped)
+    expect(resumed).toBe(0)
+  })
+
+  it('the app-quit backfill marker (interruptReason ride-along) renders「继续」and never「重新发送」', async () => {
+    let resumed = 0
+    shellOverrides.onPlanResume = () => { resumed += 1 }
+    const session = planSession([
+      { id: 'u1', timestamp: 1, role: 'user', content: 'build the thing' },
+      { id: 'a1', timestamp: 2, role: 'assistant', content: 'partial progress' },
+      // The quit backfill keeps interruptReason 'app-quit' for bookkeeping
+      // (SessionManager interrupted-sessions sweep) — the marker is still a
+      // plan_paused one, so the「继续」affordance wins and the interrupted
+      // marker's「重新发送」must not ride the reason.
+      { ...planPausedMarker, interruptReason: 'app-quit' as const },
+    ])
+    const view = await act(async () => render(h(ChatDisplay, chatProps(session))))
+    expect(text()).toContain('已暂停 · 还有 3 步没做')
+    const button = view.getByTestId('chat-plan-continue') as HTMLButtonElement
+    expect(button.textContent).toBe('继续')
+    expect(view.queryByTestId('chat-interrupted-resend')).toBeNull()
+    fireEvent.click(button)
+    expect(resumed).toBe(1)
+  })
+
   it('a host without onPlanResume renders the marker without the affordance', async () => {
     const session = planSession([
       { id: 'u1', timestamp: 1, role: 'user', content: 'build the thing' },
@@ -377,13 +423,16 @@ describe('POO-481 plan_completed fold (plan §9)', () => {
         ],
         // The four trace shapes of plan §9 — done≥1 → .after, done=0 →
         // .during, compact pre → .before (n=done+1), compact mid → the
-        // shared rule; verify_failed counts total − done reopened steps.
+        // shared rule; verify_failed reads the row's failedCount when it has
+        // one (the redo round may grow the list) and falls back to
+        // total − done on rows written before the field existed.
         trace: [
           { kind: 'continue', done: 2 },
           { kind: 'nudge', done: 0 },
           { kind: 'compact', phase: 'pre', done: 3 },
           { kind: 'compact', phase: 'mid', done: 0 },
           { kind: 'verify_failed', done: 2 },
+          { kind: 'verify_failed', done: 4, failedCount: 1 },
         ],
       },
     },
@@ -417,7 +466,12 @@ describe('POO-481 plan_completed fold (plan §9)', () => {
     expect(details.textContent).toContain('自动继续 · 第 1 步进行中')   // done=0 → .during n=1
     expect(details.textContent).toContain('整理对话 · 第 4 步开始前')   // compact pre → .before n=done+1
     expect(details.textContent).toContain('整理对话 · 第 1 步进行中')   // compact mid done=0 → .during n=1
-    expect(details.textContent).toContain('核对 · 有 2 步没做到，已重新打开') // verify_failed: total−done
+    expect(details.textContent).toContain('核对 · 有 2 步没做到，已重新打开') // verify_failed without failedCount: total−done fallback
+    // verify_failed WITH failedCount: the row's own count wins — here the
+    // redo round grew the list back to full (done=total) and the old
+    // total−done estimate would have read「0 步没做到」instead of「1 步」.
+    expect(details.textContent).toContain('核对 · 有 1 步没做到，已重新打开')
+    expect(details.textContent).not.toContain('有 0 步没做到')
     expect(details.textContent).not.toContain('chat.plan.trace')
   })
 })

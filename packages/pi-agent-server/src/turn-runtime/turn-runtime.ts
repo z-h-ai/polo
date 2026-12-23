@@ -1046,9 +1046,12 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
     }
     // --- NOT passed (plan §3 核验不通过): reopen the failed items, bump both
     // counters, trace verify_failed; either counter ≥2 stops the list,
-    // otherwise the redo reminder keeps the loop going. ---
+    // otherwise the redo reminder keeps the loop going. The trace row carries
+    // THIS verification's failed count — the redo round may grow the list
+    // (same-record updates allow adding steps), so the renderer's total −
+    // done estimate from the post-reopen snapshot is not authoritative.
     const { items, reopened } = deps.plan!.reopenVerificationFailures(outcome.failedIds, deps.turnId);
-    recordPlanTrace({ kind: 'verify_failed', done: countDone(items) });
+    recordPlanTrace({ kind: 'verify_failed', done: countDone(items), failedCount: outcome.failedIds.length });
     reasons.add('plan_verify_failed');
     debug(`plan verify failed: reopened=${reopened} failed=[${outcome.failedIds.join(', ')}]`);
     const updated = deps.plan!.getRecord();

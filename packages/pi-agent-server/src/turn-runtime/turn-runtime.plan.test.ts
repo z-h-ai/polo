@@ -715,8 +715,10 @@ describe('POO-481 U3 — 独立核验线缆 (plan §4/§5; U5 换真核验)', ()
     expect(store.getRecord()!.status).toBe('completed');
     expect(store.getRecord()!.verificationFailures).toBe(1);
     expect(store.getRecord()!.items.find(entry => entry.id === 't2')).toMatchObject({ status: 'completed', credited: true });
-    // trace verify_failed with the post-reopen done count (1).
-    expect(store.getRecord()!.trace.map(row => [row.kind, row.done])).toEqual([['verify_failed', 1]]);
+    // trace verify_failed with the post-reopen done count (1) and THIS
+    // verification's own failed count (1 — t2): the renderer reads the row's
+    // failedCount because the redo round may grow the list.
+    expect(store.getRecord()!.trace.map(row => [row.kind, row.done, row.failedCount])).toEqual([['verify_failed', 1, 1]]);
     expect(turnEndOf(events)).toMatchObject({ outcome: 'completed' });
     expect(turnEndOf(events)!.reasons).toContain('plan_verify_failed');
     expect(turnEndOf(events)!.auto).toMatchObject({ planNudges: 1 });
@@ -742,6 +744,9 @@ describe('POO-481 U3 — 独立核验线缆 (plan §4/§5; U5 换真核验)', ()
     expect(store.getRecord()!.status).toBe('stopped');
     expect(store.getRecord()!.stopReason).toBe('no_progress');
     expect(store.getRecord()!.verificationFailures).toBe(2);
+    // Both failure rows carry the verification's own failed count (t2 both times).
+    expect(store.getRecord()!.trace.map(row => [row.kind, row.done, row.failedCount]))
+      .toEqual([['verify_failed', 1, 1], ['verify_failed', 1, 1]]);
     expect(turnEndOf(events)).toMatchObject({ outcome: 'completed' });
     expect(turnEndOf(events)!.reasons).toContain('plan_verify_failed');
     expect(turnEndOf(events)!.reasons).toContain('plan_no_progress');

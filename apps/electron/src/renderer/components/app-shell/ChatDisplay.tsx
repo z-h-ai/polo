@@ -3437,13 +3437,15 @@ const PLAN_TRACE_DURING_KEYS = {
  * 「第 n 步进行中」 (the work was still on step 1); a compaction that ran
  * BEFORE the current step reads 「第 n 步开始前」 with n = done + 1, and a
  * mid-step compaction follows the shared rule. verify_failed counts the
- * reopened steps: verification only runs when every step was completed, so
- * total − done (taken AFTER the failed steps were reopened) is exactly the
- * count that didn't hold up.
+ * steps that failed THAT verification — the row's own failedCount (written
+ * at reopen time), because the redo round may grow the list and break the
+ * old total − done estimate. Rows written before the field existed fall
+ * back to it (verification only ran at all-done back then, so the distance
+ * was exactly the reopened count for those).
  */
 export function planTraceLine(row: PlanTraceEntry, total: number): { key: string; values: Record<string, number> } {
   if (row.kind === 'verify_failed') {
-    return { key: 'chat.plan.trace.verifyFailed', values: { count: Math.max(total - row.done, 0) } }
+    return { key: 'chat.plan.trace.verifyFailed', values: { count: Math.max(row.failedCount ?? total - row.done, 0) } }
   }
   if (row.kind === 'compact' && row.phase === 'pre') {
     return { key: 'chat.plan.trace.compact.before', values: { n: row.done + 1 } }
@@ -3865,6 +3867,14 @@ const MemoizedMessageBubble = React.memo(MessageBubble, (prev, next) => {
     readMessageFileSelectionRefs(prev.message) === readMessageFileSelectionRefs(next.message) &&
     prev.message.skillMentions === next.message.skillMentions &&
     prev.compactMode === next.compactMode &&
+    // POO-481 U7 review (maintainability): the plan info rows read statusType
+    // (branch selector), planRemaining (the second line) and planSummary (the
+    // fold payload) — an in-place update that flips any of them must
+    // re-render. planSummary is object-identical per info message (built once
+    // at push time), so shallow comparison matches this comparator's style.
+    prev.message.statusType === next.message.statusType &&
+    prev.message.planRemaining === next.message.planRemaining &&
+    prev.message.planSummary === next.message.planSummary &&
     // POO-481 U7: the「继续」affordance turns inert when a user message lands
     // after the marker — the flag flip must re-render the bubble. The
     // callback is the shell's stable useCallback'd context function.

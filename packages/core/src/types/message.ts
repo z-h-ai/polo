@@ -492,7 +492,7 @@ export interface Message {
 export interface PlanMessageSummary {
   total: number;
   items: Array<{ content: string; status: 'pending' | 'in_progress' | 'completed' | 'awaiting_confirmation' }>;
-  trace: Array<{ kind: 'continue' | 'compact' | 'nudge' | 'verify_failed'; phase?: 'pre' | 'mid'; done: number }>;
+  trace: Array<{ kind: 'continue' | 'compact' | 'nudge' | 'verify_failed'; phase?: 'pre' | 'mid'; done: number; failedCount?: number }>;
 }
 
 /** Structured metadata persisted on user messages that answer a question request. */
@@ -894,7 +894,7 @@ export interface PlanRecordSnapshot {
   }>;
   noProgressRounds: number;
   verificationFailures: number;
-  trace: Array<{ kind: 'continue' | 'compact' | 'nudge' | 'verify_failed'; phase?: 'pre' | 'mid'; done: number }>;
+  trace: Array<{ kind: 'continue' | 'compact' | 'nudge' | 'verify_failed'; phase?: 'pre' | 'mid'; done: number; failedCount?: number }>;
   writtenPaths: string[];
   facts: Array<{ seq: number; toolName: string; inputSummary: string; resultSummary?: string; isError?: boolean }>;
   createdAt: number;

@@ -64,6 +64,14 @@ export interface PlanTraceRow {
   phase?: 'pre' | 'mid'
   /** How many steps were done at the trace point. */
   done: number
+  /**
+   * verify_failed rows only: how many items failed THAT verification (the
+   * failedIds.length at reopen time). Written since the field existed — the
+   * redo round may GROW the list, which breaks the renderer's old
+   * total − done estimate; rows without the field (old sessions) still fall
+   * back to it.
+   */
+  failedCount?: number
 }
 
 /**

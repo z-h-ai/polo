@@ -201,6 +201,7 @@ describe("POO-481 plan-copy audit (locale-turn-stop-copy style)", () => {
       "chat.plan.trace.continue.during",
       "chat.plan.trace.nudge.after",
       "chat.plan.trace.nudge.during",
+      "chat.plan.trace.verifyFailed",
     ]) {
       expect(chatDisplay).toContain("'" + key + "'");
     }
