@@ -93,6 +93,7 @@ import { getDefaultSummarizationModel } from '../../shared/src/config/models.ts'
 import { createWebFetchTool } from './tools/web-fetch.ts';
 import { resolveSearchProvider } from './tools/search/resolve-provider.ts';
 import { createSearchTool } from './tools/search/create-search-tool.ts';
+import type { SearchRecency } from './tools/search/types.ts';
 import { allowPoloAiMetadataProperties, stripPoloAiMetadata } from './polo-ai-metadata-schema.ts';
 import { applySystemPromptOverride } from './system-prompt-override.ts';
 import { sanitizeShellToolInput } from '../../shared/src/agent/tool-env-sanitizer.ts';
@@ -665,8 +666,14 @@ async function ensureSession(): Promise<AgentSession> {
     get name() {
       return resolveSearchProvider(initConfig?.piAuth, initConfig?.credentialProxy).name;
     },
-    async search(query: string, count: number) {
-      return resolveSearchProvider(initConfig?.piAuth, initConfig?.credentialProxy).search(query, count);
+    // POO-488: intra-provider degradation notes (primary→backup channel) ride
+    // on the resolved provider and are forwarded to the tool's output text.
+    lastSearchNote: undefined as string | undefined,
+    async search(query: string, count: number, recency?: SearchRecency) {
+      const provider = resolveSearchProvider(initConfig?.piAuth, initConfig?.credentialProxy);
+      const results = await provider.search(query, count, recency);
+      searchProvider.lastSearchNote = provider.lastSearchNote;
+      return results;
     },
   };
   const managed = initConfig.toolExecutionPolicy === 'managed-file-only';

@@ -4,6 +4,7 @@ import { ResponsesApiSearchProvider } from './providers/openai.ts';
 import { ChatGPTBackendSearchProvider } from './providers/chatgpt.ts';
 import { GoogleSearchProvider } from './providers/google.ts';
 import { DDGSearchProvider } from './providers/ddg.ts';
+import { ManagedSearchProvider } from './providers/search-proxy.ts';
 
 /** Build a minimal JWT with a chatgpt_account_id claim. */
 function makeJwt(accountId: string): string {
@@ -17,6 +18,44 @@ function makeJwt(accountId: string): string {
 }
 
 describe('resolveSearchProvider', () => {
+  // --- Managed (credential proxy present, POO-488) ---
+
+  it('selects ManagedSearchProvider whenever the credential proxy is present', () => {
+    const provider = resolveSearchProvider(
+      { provider: 'openai', credential: { type: 'api_key', key: 'sk-test' } },
+      { baseUrl: 'http://127.0.0.1:45832/v1', capability: 'polo-cap-test-capability-value' },
+    );
+
+    expect(provider).toBeInstanceOf(ManagedSearchProvider);
+    expect(provider.name).toBe('Managed Search');
+  });
+
+  it('selects ManagedSearchProvider for managed openai-codex turns (proxy wins over ChatGPT backend)', () => {
+    const provider = resolveSearchProvider(
+      {
+        provider: 'openai-codex',
+        credential: {
+          type: 'oauth',
+          access: makeJwt('acc_123'),
+          refresh: 'r',
+          expires: Date.now() + 60_000,
+        },
+      },
+      { baseUrl: 'http://127.0.0.1:45832', capability: 'polo-cap-test-capability-value' },
+    );
+
+    expect(provider).toBeInstanceOf(ManagedSearchProvider);
+  });
+
+  it('selects ManagedSearchProvider even without piAuth when the proxy is present', () => {
+    const provider = resolveSearchProvider(
+      undefined,
+      { baseUrl: 'http://127.0.0.1:45832/v1', capability: 'polo-cap-test-capability-value' },
+    );
+
+    expect(provider).toBeInstanceOf(ManagedSearchProvider);
+  });
+
   // --- OpenAI (API key) ---
 
   it('selects ResponsesApiSearchProvider for openai + api_key', () => {

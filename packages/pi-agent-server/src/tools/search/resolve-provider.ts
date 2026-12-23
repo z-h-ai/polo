@@ -2,8 +2,10 @@
  * Resolves the best web search provider based on the user's LLM connection.
  *
  * Priority:
- *   1. Provider-native search (OpenAI, ChatGPT, OpenRouter, Google) — best quality
- *   2. DuckDuckGo — universal fallback, no API key required
+ *   1. Managed search via the credential proxy (hosted turns) — gateway
+ *      channels with automatic DeepSeek→Kimi failover (POO-488)
+ *   2. Provider-native search (OpenAI, ChatGPT, OpenRouter, Google) — best quality
+ *   3. DuckDuckGo — universal fallback, no API key required
  *
  * To add a new Responses API-compatible provider:
  *   1. Add a case here with the provider name and apiBase URL
@@ -15,6 +17,7 @@ import { ResponsesApiSearchProvider } from './providers/openai.ts';
 import { ChatGPTBackendSearchProvider, extractChatGptAccountId } from './providers/chatgpt.ts';
 import { GoogleSearchProvider } from './providers/google.ts';
 import { DDGSearchProvider } from './providers/ddg.ts';
+import { ManagedSearchProvider } from './providers/search-proxy.ts';
 
 export type SearchProviderCredential =
   | { type: 'api_key'; key: string }
@@ -62,22 +65,32 @@ export function resolveSearchProvider(
   const apiKey = getApiKey(piAuth);
   const openAiCodexAccess = getOpenAiCodexAccessToken(piAuth);
 
+  // Hosted (managed) turns route search through the credential proxy to the
+  // gateway's managed search channels (POO-488). The credential proxy only
+  // admits the fixed managed routes, so the previous openai→Responses API
+  // mapping was a dead end here: the request was rejected and every search
+  // degraded to DuckDuckGo.
+  if (credentialProxy) {
+    return new ManagedSearchProvider(credentialProxy);
+  }
+
   // OpenAI with API key → standard Responses API
   if (provider === 'openai' && apiKey) {
     return new ResponsesApiSearchProvider({
-      apiBase: credentialProxy?.baseUrl ?? 'https://api.openai.com/v1',
-      apiKey: credentialProxy?.capability ?? apiKey,
+      apiBase: 'https://api.openai.com/v1',
+      apiKey,
     });
   }
 
   // ChatGPT Plus (OpenAI OAuth bearer token) → ChatGPT backend endpoint
   // Supports both oauth.access and api_key.key token shapes.
+  // POO-488: credentialProxy is consumed by the managed branch above, so the
+  // non-managed branches use their direct defaults (same behavior as before —
+  // the proxy fallbacks here were only reachable with a proxy present).
   if (provider === 'openai-codex' && openAiCodexAccess) {
     const accountId = extractChatGptAccountId(openAiCodexAccess);
     if (accountId) {
-      return new ChatGPTBackendSearchProvider(openAiCodexAccess, accountId, {
-        apiBase: credentialProxy ? `${credentialProxy.baseUrl.replace(/\/$/, '')}/codex` : undefined,
-      });
+      return new ChatGPTBackendSearchProvider(openAiCodexAccess, accountId);
     }
     // Can't extract accountId (malformed/non-JWT token) → fall through to DDG
   }
@@ -85,18 +98,15 @@ export function resolveSearchProvider(
   // OpenRouter → same Responses API format, different base URL
   if (provider === 'openrouter' && apiKey) {
     return new ResponsesApiSearchProvider({
-      apiBase: credentialProxy?.baseUrl ?? 'https://openrouter.ai/api/v1',
-      apiKey: credentialProxy?.capability ?? apiKey,
+      apiBase: 'https://openrouter.ai/api/v1',
+      apiKey,
       model: 'openai/gpt-4o-mini',
     });
   }
 
   // Google → Gemini API with native Google Search grounding
   if (provider === 'google' && apiKey) {
-    return new GoogleSearchProvider(
-      credentialProxy?.capability ?? apiKey,
-      credentialProxy?.baseUrl,
-    );
+    return new GoogleSearchProvider(apiKey);
   }
 
   // Vercel AI Gateway is currently not wired to provider-native search routing.

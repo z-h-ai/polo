@@ -99,4 +99,100 @@ describe('createSearchTool', () => {
     expect((result.content[0] as any).text).toContain('Search failed');
     expect((result.content[0] as any).text).toContain('ddg boom');
   });
+
+  // --- POO-488: recency window, enrichment fields, degradation note ---
+
+  it('accepts recency in the schema and passes it to the provider', async () => {
+    let capturedRecency: string | undefined;
+    let capturedCount = 0;
+    const provider: WebSearchProvider = {
+      name: 'Managed Search',
+      async search(_query, count, recency) {
+        capturedCount = count;
+        capturedRecency = recency;
+        return [{ title: 'Recent', url: 'https://example.com/recent', description: 'fresh' }];
+      },
+    };
+
+    const tool = createSearchTool(provider);
+    expect(tool.parameters.properties).toHaveProperty('recency');
+
+    await tool.execute('tool-5', { query: 'latest news', recency: 'oneWeek' });
+    expect(capturedRecency).toBe('oneWeek');
+    expect(capturedCount).toBe(5);
+
+    await tool.execute('tool-6', { query: 'latest news' });
+    expect(capturedRecency).toBeUndefined();
+  });
+
+  it('formats date, site name, and authority only when present', async () => {
+    const provider: WebSearchProvider = {
+      name: 'Managed Search',
+      async search() {
+        return [
+          {
+            title: 'Enriched',
+            url: 'https://example.com/enriched',
+            description: 'full metadata',
+            date: '2026-12-20',
+            siteName: 'example.com',
+            authority: 87,
+          },
+          { title: 'Plain', url: 'https://example.com/plain', description: 'bare' },
+        ];
+      },
+    };
+
+    const tool = createSearchTool(provider);
+    const result = await tool.execute('tool-7', { query: 'craft' });
+    const text = (result.content[0] as any).text as string;
+
+    expect(text).toContain('date: 2026-12-20');
+    expect(text).toContain('site: example.com');
+    expect(text).toContain('authority: 87');
+    const plainSection = text.split('2. **Plain**')[1] ?? '';
+    expect(plainSection).not.toContain('date:');
+    expect(plainSection).not.toContain('authority:');
+  });
+
+  it('includes the intra-provider degradation note in the output text', async () => {
+    const provider: WebSearchProvider = {
+      name: 'Managed Search',
+      lastSearchNote: 'The primary search channel was unavailable, so these results came from the backup channel.',
+      async search() {
+        return [{ title: 'Backup hit', url: 'https://example.com/backup', description: 'ok' }];
+      },
+    };
+
+    const tool = createSearchTool(provider);
+    const result = await tool.execute('tool-8', { query: 'craft' });
+
+    expect(result.details?.isError).toBeUndefined();
+    expect((result.content[0] as any).text).toContain('backup channel');
+    expect((result.content[0] as any).text).toContain('(via Managed Search)');
+  });
+
+  it('surfaces the aggregated managed-channel failure through the fallback chain text', async () => {
+    const provider: WebSearchProvider = {
+      name: 'Managed Search',
+      async search() {
+        throw new Error('Both managed search channels failed: deepseek-web-search: unavailable; kimi-web-search: unavailable');
+      },
+    };
+    const fallbackProvider: WebSearchProvider = {
+      name: 'DuckDuckGo',
+      async search() {
+        return [{ title: 'DDG hit', url: 'https://ddg.example/hit', description: 'ok' }];
+      },
+    };
+
+    const tool = createSearchTool(provider, fallbackProvider);
+    const result = await tool.execute('tool-9', { query: 'craft' });
+
+    const text = (result.content[0] as any).text as string;
+    expect(result.details?.isError).toBeUndefined();
+    expect(text).toContain('Primary search provider (Managed Search) failed');
+    expect(text).toContain('automatically fell back to DuckDuckGo');
+    expect(text).toContain('Both managed search channels failed');
+  });
 });
