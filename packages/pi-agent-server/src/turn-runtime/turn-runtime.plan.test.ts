@@ -75,6 +75,8 @@ interface PlanHarness {
   finalSnapshots: Array<{ turnId: string; record: PlanRecord }>
   /** The `polo_plan_verify` requestIds the runtime emitted. */
   verifyRequests: string[]
+  /** The held reply excerpts that rode the `polo_plan_verify` calls (parallel to verifyRequests; U5 review 必修2). */
+  verifyReplyExcerpts: Array<string | undefined>
   /** The requestIds the runtime gave up waiting on (deadline / abort — review 建议5). */
   abandonedRequests: string[]
   /** Set by harness(): lets the final-snapshot marker ride the ordered event log. */
@@ -92,6 +94,7 @@ function makePlanHarness(seedRecord: PlanRecord | null, continuation: boolean, t
   const updates: PlanRecordUpdate[] = [];
   const finalSnapshots: Array<{ turnId: string; record: PlanRecord }> = [];
   const verifyRequests: string[] = [];
+  const verifyReplyExcerpts: Array<string | undefined> = [];
   const abandonedRequests: string[] = [];
   const store = createPlanStore({
     now: () => 1_000,
@@ -105,6 +108,7 @@ function makePlanHarness(seedRecord: PlanRecord | null, continuation: boolean, t
     updates,
     finalSnapshots,
     verifyRequests,
+    verifyReplyExcerpts,
     abandonedRequests,
     turnId,
     plan: {
@@ -114,8 +118,9 @@ function makePlanHarness(seedRecord: PlanRecord | null, continuation: boolean, t
       countNoProgressRound: (progressed, tid) => store.countNoProgressRound(progressed, tid),
       reopenVerificationFailures: (failedIds, tid) => store.reopenVerificationFailures(failedIds, tid),
       recordTrace: (row, tid) => store.recordTrace(row, tid),
-      planVerify: requestId => {
+      planVerify: (requestId, replyExcerpt) => {
         verifyRequests.push(requestId);
+        verifyReplyExcerpts.push(replyExcerpt);
         if (verifyHangs) return new Promise(() => { });
         return Promise.resolve(verifyResponse ?? { ok: false, error: 'no response configured' });
       },
@@ -881,6 +886,55 @@ describe('POO-481 U3 — 独立核验线缆 (plan §4/§5; U5 换真核验)', ()
     expect(reminders).toHaveLength(0);
     expect(store.getRecord()!.status).toBe('completed');
     expect(turnEndOf(events)).toMatchObject({ outcome: 'completed' });
+  });
+});
+
+describe('POO-481 U5 review 必修2 — polo_plan_verify 随行被扣回复摘录 (held reply excerpt)', () => {
+  // The hold gate parks the run-final reply through the whole verification
+  // wait — the main process' transcript has NOTHING at request time, so the
+  // reply can only reach the verifier ON the request. These tests drive the
+  // REAL merge layer: the natural verify flow holds the final text in
+  // pendingSegment (single run) / the merge buffer (multi-segment), and the
+  // excerpt must be exactly `releaseMergedReply`'s text, capped at 2 000
+  // chars. (The seed is the natural verify shape: one step completes through
+  // the todo tool in-round, the final stop predicts verify.)
+  const oneLeftRecord = (): PlanRecord => planRecord({
+    items: [item('t1', 'write the intro', 'completed', true), item('t2', 'write the body', 'in_progress')],
+  });
+  const completeAllNow = [{ id: 't1', content: 'write the intro', status: 'completed' }, { id: 't2', content: 'write the body', status: 'completed' }];
+
+  it('the natural verify flow attaches the HELD final reply as replyExcerpt (single held segment)', async () => {
+    const { env, store, setVerifyResponse } = makePlanHarness(oneLeftRecord(), true);
+    setVerifyResponse({ ok: true, verdict: PASS_VERDICT(['t1', 't2']) });
+    const { session } = scriptedSession([
+      { todo: completeAllNow, assistant: [assistantMessage({ text: 'everything is done', stopReason: 'stop', id: 'seg-1' })] },
+    ], store, env.turnId);
+    const { runtime, events } = harness(session, env);
+    await runtime.run();
+
+    expect(env.verifyRequests).toHaveLength(1);
+    // The held reply's text — the same content releaseMergedReply forwards
+    // at finalize, riding the request instead of the (still empty) wire.
+    expect(env.verifyReplyExcerpts).toEqual(['everything is done']);
+    // And the turn still completes with the reply released at finalize
+    // (exactly one assistant message_end — the held one, verbatim-equivalent).
+    expect(turnEndOf(events)).toMatchObject({ outcome: 'completed' });
+    expect(assistantEndsOf(events).map(event => (event.message as { content: Array<{ text?: string }> }).content
+      .map(block => block.text ?? '').join(''))).toContain('everything is done');
+  });
+
+  it('the excerpt is capped at 2000 chars (the material budget the verifier slices to)', async () => {
+    const { env, store, setVerifyResponse } = makePlanHarness(oneLeftRecord(), true);
+    setVerifyResponse({ ok: true, verdict: PASS_VERDICT(['t1', 't2']) });
+    const long = 'y'.repeat(5000);
+    const { session } = scriptedSession([
+      { todo: completeAllNow, assistant: [assistantMessage({ text: long, stopReason: 'stop', id: 'seg-1' })] },
+    ], store, env.turnId);
+    const { runtime } = harness(session, env);
+    await runtime.run();
+
+    expect(env.verifyRequests).toHaveLength(1);
+    expect(env.verifyReplyExcerpts[0]).toBe('y'.repeat(2000));
   });
 });
 

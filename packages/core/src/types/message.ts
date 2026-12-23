@@ -1005,8 +1005,12 @@ export type AgentEvent =
   | { type: 'plan_update'; supersededId?: string; snapshot: PlanRecordSnapshot }
   // The worker asks the main process to run the independent plan
   // verification (U5 wires the real query; the pi chat loop answers
-  // `plan_verify_response` on the worker protocol).
-  | { type: 'plan_verify_request'; requestId: string };
+  // `plan_verify_response` on the worker protocol). `replyExcerpt` (U5
+  // review 必修2) carries the first 2 000 chars of the worker's HELD merged
+  // reply — the final text is not released until the verification settles,
+  // so the material can only get it ON the request. Optional: an older
+  // worker omits it and the material marks the gap (no transcript fallback).
+  | { type: 'plan_verify_request'; requestId: string; replyExcerpt?: string };
 
 /**
  * Generate a unique message ID

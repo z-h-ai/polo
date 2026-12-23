@@ -279,8 +279,14 @@ export interface TurnRuntimePlanDeps {
   reopenVerificationFailures(failedIds: readonly string[], turnId: string): { items: PlanItem[]; reopened: number }
   /** Append one bounded trace row (plan §2). No-op without a live record. */
   recordTrace(row: PlanTraceRow, turnId: string): void
-  /** The verification wire (plan §4): emits `polo_plan_verify {requestId}` and resolves with the main process' `plan_verify_response`. */
-  planVerify(requestId: string): Promise<{ ok: boolean; verdict?: unknown; error?: string }>
+  /**
+   * The verification wire (plan §4): emits `polo_plan_verify {requestId}` and
+   * resolves with the main process' `plan_verify_response`. `replyExcerpt`
+   * carries the first 2 000 chars of the HELD merged reply (plan §5 持有门:
+   * the final text is not released until the verification settles, so it can
+   * only reach the verifier ON the request — U5 review 必修2).
+   */
+  planVerify(requestId: string, replyExcerpt?: string): Promise<{ ok: boolean; verdict?: unknown; error?: string }>
   /**
    * POO-481 review (建议5): the wait ended WITHOUT a response (the 300s
    * deadline, or an abort give-up) — the wire may drop the request's resolver
@@ -490,6 +496,12 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
   let creditedAtRoundStart = new Set<string>();
   /** Plan verification correlation counter (`polo_plan_verify {requestId}`). */
   let planVerifySeq = 0;
+  /**
+   * The held reply's excerpt budget on `polo_plan_verify` — the SAME 2 000
+   * chars the main process' verification material gives the reply section
+   * (plan §6 材料; U5 review 必修2).
+   */
+  const PLAN_VERIFY_REPLY_EXCERPT_CHARS = 2_000;
   /** Resolves the in-flight verification wait on requestAbort (plan §5 中止: 放弃等待). */
   let verifyAbortWake: (() => void) | null = null;
 
@@ -620,6 +632,25 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
     if (!record || record.items.length === 0) return false;
     const prediction = predictPlanAction(record.items, record.noProgressRounds, { verificationEnabled: TURN_RUNTIME_FLAGS.planVerification });
     return prediction.kind === 'nudge' || prediction.kind === 'verify';
+  }
+
+  /**
+   * U5 review 必修2: the first 2 000 chars of the reply the merge layer is
+   * CURRENTLY holding (`mergeBuffer` segments + the pending segment — the
+   * exact content `releaseMergedReply` will forward at finalize). The hold
+   * gate keeps the final text off the wire through the whole verification
+   * wait, so the main process' verifier can only see it ON the
+   * `polo_plan_verify` request; a read of the transcript at that moment
+   * would find the PREVIOUS turn's reply or nothing. Read-only — the
+   * pending segment stays parked for the real release. Empty hold →
+   * undefined (the field is omitted on the wire).
+   */
+  function heldReplyExcerpt(): string | undefined {
+    const parts: string[] = mergeBuffer.map(segment => segment.text);
+    if (pendingSegment) parts.push(extractMessageText(pendingSegment.message));
+    const text = parts.join('');
+    if (text.length === 0) return undefined;
+    return text.slice(0, PLAN_VERIFY_REPLY_EXCERPT_CHARS);
   }
 
   // ---------------------------------------------------------------------------
@@ -840,12 +871,12 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
     | { kind: 'abort' };
 
   /**
-   * Emit `polo_plan_verify` and wait for `plan_verify_response` (via the
-   * deps' resolver table) bounded by planVerifyTimeoutMs (300s shipped,
-   * POLO_TURN_RUNTIME_PARAMS-overridable for the wire tests), giving up
-   * immediately on requestAbort (plan §5).
+   * Emit `polo_plan_verify` (with the held reply's excerpt, 必修2) and wait
+   * for `plan_verify_response` (via the deps' resolver table) bounded by
+   * planVerifyTimeoutMs (300s shipped, POLO_TURN_RUNTIME_PARAMS-overridable
+   * for the wire tests), giving up immediately on requestAbort (plan §5).
    */
-  function awaitPlanVerify(requestId: string): Promise<PlanVerifyWait> {
+  function awaitPlanVerify(requestId: string, replyExcerpt?: string): Promise<PlanVerifyWait> {
     return new Promise<PlanVerifyWait>(resolve => {
       let settled = false;
       const finish = (result: PlanVerifyWait): void => {
@@ -873,7 +904,7 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
         finish({ kind: 'abort' });
         return;
       }
-      deps.plan!.planVerify(requestId).then(
+      deps.plan!.planVerify(requestId, replyExcerpt).then(
         response => finish({ kind: 'response', response }),
         error => {
           debug(`planVerify dep rejected: ${error instanceof Error ? error.message : String(error)} — treating the wait as timed out`);
@@ -968,7 +999,12 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
     if (checkAborted()) return 'finalized';
     deps.emitEvent({ type: 'polo_turn_status', phase: 'verifying' });
     const requestId = `${deps.turnId}:plan-verify-${++planVerifySeq}`;
-    const wait = await awaitPlanVerify(requestId);
+    // U5 review 必修2: the held reply has NOT been forwarded yet (the hold
+    // gate keeps it parked until finalize) — attach its excerpt so the main
+    // process' verifier sees THIS turn's final text, not the previous turn's.
+    const replyExcerpt = heldReplyExcerpt();
+    if (replyExcerpt !== undefined) debug(`plan verify: attaching the held reply excerpt (${replyExcerpt.length} chars)`);
+    const wait = await awaitPlanVerify(requestId, replyExcerpt);
     // POO-481 review P1-b ② (defensive): under the current wiring nothing can
     // finalize WHILE this wait is parked — no watchdog timer is armed here
     // (the watchdogs run around model requests), and a direct abort bail

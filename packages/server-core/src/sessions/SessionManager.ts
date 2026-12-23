@@ -300,6 +300,8 @@ import { sanitizeLastStopTail, LAST_SYSTEM_STOP_FOLLOWS_SENTENCE } from './last-
 // POO-481 U4: the main-process plan (task list) controller — persisted copy,
 // turn-start resolution, re-injection reminder, pause/resume/cold-start.
 import {
+  PLAN_MAX_FACTS,
+  PLAN_MAX_WRITTEN_PATHS,
   PlanController,
   buildPlanReminder,
   countRemainingPlanItems,
@@ -3117,6 +3119,15 @@ export class SessionManager implements ISessionManager {
    * `plan_verify_request` and answer on the worker protocol. Called INLINE
    * from the chat loop (the worker holds its turn on the answer).
    *
+   * Material inputs (U5 review): `replyExcerpt` is the HELD merged reply the
+   * worker attached to the request — the transcript has no final text yet
+   * while the hold gate parks it, so there is NO session-level fallback
+   * read. `turnFacts` / `turnWrittenPaths` are THIS turn's still-staged
+   * rows: the request arrives mid-loop, before the turn-end
+   * `mergeTurnFacts`, and the material concatenates them with the persisted
+   * record (seq renumbered, paths deduped — the merge arithmetic WITHOUT the
+   * merge; the turn-end path stays the only writer).
+   *
    * Cancellation contract (plan §3/§5): `cancelProcessing` and agent teardown
    * abort `managed.planVerify.controller`; this method answers ONLY when the
    * run settles un-aborted. A cancelled or timed-out run responds NOTHING —
@@ -3130,9 +3141,25 @@ export class SessionManager implements ISessionManager {
    * as PASSED (按通过处理) — and the attempt lands on the `plan_verify` diag
    * family plus the session log (trace).
    */
-  private async runPlanVerifyAndRespond(managed: ManagedSession, requestId: string, lastAssistantText: string): Promise<void> {
+  private async runPlanVerifyAndRespond(
+    managed: ManagedSession,
+    requestId: string,
+    replyExcerpt: string | undefined,
+    turnFacts: readonly PlanFact[],
+    turnWrittenPaths: readonly string[],
+  ): Promise<void> {
     const plan = managed.plan
     const agent = managed.agent
+    // U5 review 建议1: a Stop that landed BEFORE the loop consumed the
+    // request leaves no `managed.planVerify` controller for cancelProcessing
+    // to abort — without this gate the paid query would still run and its
+    // answer would be dropped (the worker's abort path has already given up
+    // the wait). Same ruling as a mid-query cancel: diag + no answer.
+    if (managed.stopRequested) {
+      sessionLog.info(`[plan] verify ${requestId}: the turn is already stop-requested — skipping the query unanswered`)
+      writeDiagEvent({ event: 'plan_verify', ok: false, outcome: 'cancelled', durationMs: 0, errorSummary: 'skipped — the turn was stop-requested before the verification ran' })
+      return
+    }
     // The worker never asks without a live list; a missing one is a main-side
     // regression — answer the error ruling (never a fabricated verdict).
     if (!plan || plan.items.length === 0) {
@@ -3158,12 +3185,24 @@ export class SessionManager implements ISessionManager {
     const startedAt = performance.now()
     try {
       if (controller.signal.aborted) return
+      // The material's fact/path view: the persisted record PLUS this
+      // turn's still-staged rows (必修1). The staging renames nothing —
+      // mergeTurnFacts's exact arithmetic applied to a THROWAWAY copy:
+      // staged facts renumbered to continue the record's seq (the staged
+      // seq is turn-local and would collide with the record's), paths
+      // deduped by exact string, then the SAME record bounds so the
+      // material never shows more than a turn-end merge would keep.
+      const seenPaths = new Set(plan.writtenPaths)
+      const materialFacts = [...plan.facts, ...turnFacts.map((fact, index) => ({ ...fact, seq: plan.facts.length + index + 1 }))]
+        .slice(-PLAN_MAX_FACTS)
+      const materialWrittenPaths = [...plan.writtenPaths, ...turnWrittenPaths.filter(path => !seenPaths.has(path))]
+        .slice(-PLAN_MAX_WRITTEN_PATHS)
       const run = await runPlanVerification({
         objective: plan.objective,
         items: plan.items,
-        facts: plan.facts,
-        writtenPaths: plan.writtenPaths,
-        lastAssistantText,
+        facts: materialFacts,
+        writtenPaths: materialWrittenPaths,
+        replyExcerpt,
         model: managed.model ?? agent.getModel() ?? undefined,
         queryLlm: (request, options) => agent.queryLlm(request, options),
         inspectFile: rawPath => this.inspectEvidenceFileInFence(managed, rawPath),
@@ -14871,14 +14910,16 @@ export class SessionManager implements ISessionManager {
         // the turn; an ok:false born from a cancel would read as a
         // verification error and mark the list completed mid-abort.
         if (event.type === 'plan_verify_request') {
-          // The last assistant message: THIS turn's final text was already
-          // pushed into the transcript by processEvent (the worker emits the
-          // request after its final reply), so read it from there — final,
-          // top-level messages only (the same shape POO-480's tail uses).
-          const lastAssistantText = [...managed.messages].reverse().find(m =>
-            m.role === 'assistant' && !m.isIntermediate && !m.parentToolUseId
-          )?.content ?? ''
-          await this.runPlanVerifyAndRespond(managed, event.requestId, lastAssistantText)
+          // U5 review 必修2: the reply excerpt RIDES the request. The old
+          // comment claimed the worker emits this after its final reply —
+          // the opposite is true: the hold gate keeps the merged reply
+          // parked until the verification settles, so the transcript here
+          // holds the PREVIOUS turn's reply or nothing. A session-level
+          // scan (the read POO-480's review explicitly bans) is gone for
+          // good; a worker without the field leaves the material section
+          // honestly marked as missing. The staged facts/writtenPaths ride
+          // along too (必修1 — the turn-end merge has not happened yet).
+          await this.runPlanVerifyAndRespond(managed, event.requestId, event.replyExcerpt, planFacts, planWrittenPaths)
           continue
         }
         // Log events (skip noisy text_delta)

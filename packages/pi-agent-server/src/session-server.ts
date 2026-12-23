@@ -445,12 +445,15 @@ function planRuntimeDeps(turnId: string): TurnRuntimePlanDeps {
     countNoProgressRound: (progressed, tid) => store.countNoProgressRound(progressed, tid),
     reopenVerificationFailures: (failedIds, tid) => store.reopenVerificationFailures(failedIds, tid),
     recordTrace: (row, tid) => store.recordTrace(row, tid),
-    planVerify: requestId => new Promise<{ ok: boolean; verdict?: unknown; error?: string }>(resolve => {
+    planVerify: (requestId, replyExcerpt) => new Promise<{ ok: boolean; verdict?: unknown; error?: string }>(resolve => {
       pendingPlanVerifies.set(requestId, resolve);
       send({
         type: 'event',
         canonicalTurnId: turnId,
-        event: { type: 'polo_plan_verify', requestId } as unknown as OutboundAgentEvent,
+        // replyExcerpt (U5 review 必修2): the held merged reply's first
+        // 2 000 chars — optional, so an older runtime that never passes it
+        // produces the exact pre-U5-review wire shape.
+        event: { type: 'polo_plan_verify', requestId, ...(replyExcerpt ? { replyExcerpt } : {}) } as unknown as OutboundAgentEvent,
       });
     }),
     // POO-481 review (建议5): the runtime gave up on the wait (300s deadline

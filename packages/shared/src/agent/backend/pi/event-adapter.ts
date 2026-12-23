@@ -48,7 +48,7 @@ type PoloWorkerTurnEvent =
   | { type: 'polo_turn_status'; phase?: string; reason?: string; attempt?: number }
   | { type: 'polo_turn_end'; outcome?: string; auto?: Record<string, number>; reasons?: string[] }
   | { type: 'polo_plan_update'; supersededId?: string; snapshot?: unknown }
-  | { type: 'polo_plan_verify'; requestId?: string };
+  | { type: 'polo_plan_verify'; requestId?: string; replyExcerpt?: string };
 
 /**
  * Combined event type the adapter can handle.
@@ -665,9 +665,20 @@ export class PiEventAdapter extends BaseEventAdapter {
         // independent plan verification. Internal AgentEvent
         // (`plan_verify_request`) — the chat loop answers with
         // `plan_verify_response`; never forwarded to the renderer.
-        const verifyEvent = event as unknown as { requestId?: unknown };
+        // replyExcerpt (U5 review 必修2): the held merged reply's first
+        // 2 000 chars ride through — the transcript has no final text yet
+        // while the verification waits. Optional: an older worker without
+        // the field maps to a request without it (the material marks the
+        // gap; no session-level fallback).
+        const verifyEvent = event as unknown as { requestId?: unknown; replyExcerpt?: unknown };
         if (typeof verifyEvent.requestId === 'string') {
-          yield { type: 'plan_verify_request', requestId: verifyEvent.requestId };
+          yield {
+            type: 'plan_verify_request',
+            requestId: verifyEvent.requestId,
+            ...(typeof verifyEvent.replyExcerpt === 'string' && verifyEvent.replyExcerpt.length > 0
+              ? { replyExcerpt: verifyEvent.replyExcerpt }
+              : {}),
+          };
         }
         break;
       }

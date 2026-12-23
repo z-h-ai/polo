@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'bun:test'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'fs'
-import { tmpdir } from 'os'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs'
+import { homedir, tmpdir } from 'os'
 import { dirname, join } from 'path'
 
 const { SessionManager, createManagedSession } = await import('./SessionManager.ts')
@@ -1175,16 +1175,41 @@ describe('plan (task list) at the SessionManager level (POO-481 U4)', () => {
     }
   }
 
-  it('U5 round-trip: a passed verdict answers ok:true, the worker completes the list, and the plan_completed row lands', async () => {
+  it('U5 round-trip (REAL order): the verify request arrives BEFORE the merged reply — the reply excerpt plus THIS turn\'s facts and written file ride the material; a passed verdict answers ok:true and the plan_completed row lands', async () => {
     const chatCalls: ChatCall[] = []
     const responses: VerifyResponse[] = []
     const queryCalls: QueryCall[] = []
     const diag = startDiagCapture()
+    // The file this turn "wrote" — a REAL file the fenced evidence reader can
+    // read back into the material (the 必修1 regression pin needs a readable
+    // excerpt, not just a path). It lives under a homedir scratch so the
+    // fence's built-in allowed set admits it: macOS os.tmpdir() spells
+    // /var/folders/… while the file's realpath is /private/var/folders/… and
+    // the raw-prefix containment compares DIFFERENT spellings (the test
+    // workspace is not registered in the config registry, so no extraDirs
+    // rescue). homedir() has no such symlink, and afterEach cleans it up.
+    const evidenceRoot = mkdtempSync(join(homedir(), '.polo-plan-verify-evidence-'))
     try {
+      const writtenAbs = join(evidenceRoot, 'notes', 'report.md')
+      mkdirSync(dirname(writtenAbs), { recursive: true })
+      writeFileSync(writtenAbs, 'REPORT_MARKER quarterly numbers', 'utf8')
       const managed = buildSession('plan-verify-pass', { plan: allDoneActivePlan() })
       ;(managed as unknown as { agent: unknown }).agent = makeFakeAgent([
+        // THIS turn's tool evidence, captured at the real execution point
+        // into the turn-local staging arrays (planFacts / planWrittenPaths).
+        { type: 'tool_start', toolName: 'Write', toolUseId: 'w1', input: { file_path: writtenAbs, content: 'x' } },
+        { type: 'tool_result', toolUseId: 'w1', toolName: 'Write', result: 'ok', isError: false },
+        // THE REAL WORKER ORDER (U5 review 必修2): the hold gate keeps the
+        // merged reply parked through the whole verification wait, so the
+        // request arrives BEFORE any final text reaches the transcript —
+        // the reply excerpt rides the request itself. The probe that caught
+        // the bug: with the OLD fake order (text_complete first) the
+        // transcript read happened to find the reply and everything looked
+        // green; in this order the old code's material said "(empty)" and
+        // the strict rules failed every item.
+        { type: 'plan_verify_request', requestId: 'rv-pass-1', replyExcerpt: 'I wrote the report; every step is done.' },
+        // The merged reply is only released at finalize (after the verdict).
         { type: 'text_complete', text: 'All steps are done.', isIntermediate: false, turnId: 't1' },
-        { type: 'plan_verify_request', requestId: 'rv-pass-1' },
         // The worker resumes AFTER the response: the passed verdict → the
         // completed snapshot → the normal terminal.
         { type: 'plan_update', snapshot: completedSnapshot() },
@@ -1209,11 +1234,23 @@ describe('plan (task list) at the SessionManager level (POO-481 U4)', () => {
       expect(request.temperature).toBe(0)
       expect(request.outputSchema).toMatchObject({ properties: { overall: { enum: ['passed', 'failed'] } } })
       expect(options.isolation).toBe('no-tools')
-      // The material rode along: the objective, the list ids and THIS turn's
-      // final assistant text (the last assistant message, top-level).
-      expect(String(request.prompt)).toContain('Build the report app')
-      expect(String(request.prompt)).toContain('t1 [x] Write the shell')
-      expect(String(request.prompt)).toContain('All steps are done.')
+
+      const prompt = String(request.prompt)
+      // The objective and the list ids ride as before.
+      expect(prompt).toContain('Build the report app')
+      expect(prompt).toContain('t1 [x] Write the shell')
+      // 必修2 regression pin: the reply reached the material THROUGH the
+      // request's replyExcerpt. No final text had landed in the transcript
+      // when the material was assembled — the removed session-level
+      // last-assistant scan would have produced "(empty)" here.
+      expect(prompt).toContain('I wrote the report; every step is done.')
+      // 必修1 regression pin: THIS turn's staged evidence is in the material
+      // even though the turn-end merge has not run — the Write's fact row
+      // AND the fenced excerpt of the file the turn wrote.
+      expect(prompt).toContain('#1 Write')
+      expect(prompt).toContain('[file] ')
+      expect(prompt).toContain(realpathSync(writtenAbs))
+      expect(prompt).toContain('REPORT_MARKER quarterly numbers')
 
       // The WORKER's completed snapshot merged onto the persisted copy —
       // the main process never flips the status itself.
@@ -1231,6 +1268,7 @@ describe('plan (task list) at the SessionManager level (POO-481 U4)', () => {
       expect(diagRecord?.failedCount).toBeUndefined()
     } finally {
       diag.stop()
+      rmSync(evidenceRoot, { recursive: true, force: true })
     }
   })
 
@@ -1403,6 +1441,68 @@ describe('plan (task list) at the SessionManager level (POO-481 U4)', () => {
       // The diag records the cancellation (never a verdict).
       const diagRecord = diag.records.find(record => record.event === 'plan_verify')
       expect(diagRecord).toMatchObject({ ok: false, outcome: 'cancelled' })
+    } finally {
+      diag.stop()
+    }
+  })
+
+  it('U5 review 建议1: a Stop landing BEFORE the verify request is consumed skips the query unanswered — no paid call, no response, cancelled diag', async () => {
+    const chatCalls: ChatCall[] = []
+    const responses: VerifyResponse[] = []
+    const queryCalls: QueryCall[] = []
+    const diag = startDiagCapture()
+    try {
+      const managed = buildSession('plan-verify-stop-early', { plan: allDoneActivePlan() })
+      ;(managed as unknown as { agent: unknown }).agent = {
+        ...(makeFakeAgent([], chatCalls, undefined, {
+          responses,
+          queryCalls,
+          // The paid query would answer a perfect pass — the trap: without
+          // the stopRequested gate the request would still be consumed, the
+          // query would run, and an ok:true would ride out that the worker
+          // (already aborted) drops on the floor.
+          queryLlm: async () => ({ text: passedVerdict() }),
+        }) as Record<string, unknown>),
+        chat: async function* (message: string, _attachments: unknown, options: Record<string, unknown>) {
+          chatCalls.push({ message, options })
+          yield { type: 'text_delta', text: 'wrapping up…' }
+          // The user's Stop lands BEFORE the verify request is even yielded —
+          // cancelProcessing finds no `managed.planVerify` controller to
+          // abort (the probe that caught this: the slot was still empty).
+          const state = managed as unknown as { stopRequested: boolean }
+          const deadline = Date.now() + 4000
+          while (!state.stopRequested && Date.now() < deadline) {
+            await new Promise(resolve => setTimeout(resolve, 10))
+          }
+          yield { type: 'plan_verify_request', requestId: 'rv-stop-early-1' }
+          // The worker gives the wait up on its own abort path and finalizes
+          // aborted; the held reply still lands.
+          yield { type: 'text_complete', text: 'All steps are done.', isIntermediate: false, turnId: 't1' }
+          yield { type: 'turn_outcome', outcome: 'aborted', auto: WORKER_AUTO, reasons: [] }
+          yield { type: 'complete' }
+        },
+      }
+
+      const sendPromise = sm.sendMessage('plan-verify-stop-early', 'finish it', undefined, undefined, { invocationSource: 'desktop' })
+      await waitFor(() => (managed as unknown as { isProcessing: boolean }).isProcessing)
+      await sm.cancelProcessing('plan-verify-stop-early', false)
+      await sendPromise
+
+      // THE gate: the query never ran (zero paid calls) and NOTHING answered
+      // the request — the worker owns the aborted turn.
+      expect(queryCalls).toHaveLength(0)
+      expect(responses).toHaveLength(0)
+
+      // The early skip lands the cancelled diag (same取消口径 as a mid-query
+      // cancel), with no verdict-shaped record.
+      const diagRecord = diag.records.find(record => record.event === 'plan_verify')
+      expect(diagRecord).toMatchObject({ ok: false, outcome: 'cancelled' })
+
+      // The list was NOT completed — and on an ALL-DONE list the U4 pause
+      // does not apply either (it requires uncompleted steps): the aborted
+      // turn leaves the status untouched (plan §3 aborted 不动状态).
+      const plan = (managed as { plan?: PlanRecord }).plan
+      expect(plan?.status).toBe('active')
     } finally {
       diag.stop()
     }

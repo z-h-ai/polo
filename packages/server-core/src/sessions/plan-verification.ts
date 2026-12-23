@@ -9,10 +9,17 @@
  * other end of the wire (`resolveVerificationOutcome`, moved to
  * `@polo-ai/shared/protocol/plan`).
  *
- * Material (plan §6 核验): the objective, the WHOLE item list, this turn's
- * collected facts, fenced excerpts of the `writtenPaths` files (single file
- * 24 000 chars, 96 000 chars total — the same budget arithmetic the goal
- * verifier uses) and the first 2 000 chars of the last assistant message.
+ * Material (plan §6 核验): the objective, the WHOLE item list, the turn's
+ * collected facts (the persisted record's rows PLUS the still-staged rows of
+ * the in-flight turn, concatenated by the caller — the request arrives
+ * mid-loop, before the turn-end merge), fenced excerpts of the
+ * `writtenPaths` files (single file 24 000 chars, 96 000 chars total — the
+ * same budget arithmetic the goal verifier uses; files that cannot be read
+ * or that the budget cuts short are LISTED, never silently dropped) and the
+ * first 2 000 chars of the worker's HELD merged reply, attached to the
+ * `polo_plan_verify` request itself (the hold gate keeps the final text off
+ * the wire until the verification settles — a transcript read at request
+ * time would find the PREVIOUS turn's reply or nothing).
  * File reads ride the SessionManager's fenced evidence reader (the goal
  * host's `inspectEvidenceFile` implementation, extracted so both verifications
  * share ONE fence) — injected here as `inspectFile`.
@@ -49,16 +56,18 @@ import type { LLMQueryOptions, LLMQueryRequest, LLMQueryResult } from '@polo-ai/
 export const PLAN_VERIFY_MAX_FILE_CHARS = 24_000
 /** Total excerpt budget across ALL writtenPaths (plan §6). */
 export const PLAN_VERIFY_MAX_TOTAL_CHARS = 96_000
-/** The last assistant message's excerpt budget (plan §6). */
+/** The held reply excerpt's budget (plan §6; the worker attaches the first 2 000 chars on the request). */
 export const PLAN_VERIFY_LAST_MESSAGE_CHARS = 2_000
 /**
- * Main-process deadline for the verification query. The WORKER gives up on
- * `planVerifyTimeoutMs` (300s shipped) and treats the wait as passed; this
- * deadline is armed AFTER the worker's (the request reaches the main loop
- * later), so it is purely the janitor that releases the main chat loop when
- * the model never answers — by then the worker has already finalized and a
- * late response would be dropped on the wire. Expiry aborts WITHOUT a
- * response (same discipline as a user cancel).
+ * Main-process deadline for the verification query. HONEST PREMISE (U5
+ * review 建议2): through the Pi channel the query is already bounded by the
+ * shared `queryLlm` timeout (`LLM_QUERY_TIMEOUT_MS`, 120s —
+ * shared/src/agent/llm-tool.ts) — this 300s
+ * janitor can never fire there; the worker's own 300s give-up ALWAYS wins
+ * first on that channel. It stays as the belt for OTHER query backends
+ * without a built-in bound: when it DOES fire, expiry aborts WITHOUT a
+ * response (same discipline as a user cancel — the worker treats the wait as
+ * passed and finalizes; a late answer would be dropped on the wire).
  */
 export const PLAN_VERIFICATION_TIMEOUT_MS = 300_000
 
@@ -100,12 +109,18 @@ export interface PlanVerificationInput {
   objective: string
   /** The WHOLE current list (plan §6: 全部清单项). */
   items: readonly PlanItem[]
-  /** This turn's collected facts (bounded server-captured summaries). */
+  /** The turn's collected facts — the caller concatenates the persisted record's rows with the still-staged rows of the in-flight turn. */
   facts: readonly PlanFact[]
-  /** Written paths the turn produced — each is read through `inspectFile`. */
+  /** Written paths — same concatenation, deduped by the caller. Each is read through `inspectFile`. */
   writtenPaths: readonly string[]
-  /** The last assistant message's text (sliced to 2 000 chars here). */
-  lastAssistantText: string
+  /**
+   * The worker's HELD merged reply, first 2 000 chars, attached to the
+   * `polo_plan_verify` request (U5 review 必修2). Undefined = the worker did
+   * not attach one (older worker, or nothing was held) — the material marks
+   * the gap; it NEVER falls back to a session-level transcript read (the
+   * transcript holds the PREVIOUS turn's reply at this point, or nothing).
+   */
+  replyExcerpt?: string
   /** `managed.model ?? agent.getModel()` — undefined = backend default. */
   model?: string
   /** The agent-native no-tools query (agent.queryLlm). */
@@ -152,17 +167,24 @@ type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K>
  * The verification prompt: objective, the full list (with the SAME
  * `[x] [~] [ ] [!]` markers the model has seen all along), the collected
  * facts, the fenced file excerpts (single-file 24 000 / total 96 000 char
- * budgets, the goal verifier's arithmetic) and the last assistant text
- * (first 2 000 chars). The instructions pin: judge every item id EXACTLY
- * once; an unsupported item is passed=false; overall is 'passed' only when
- * every item passes; answer with ONLY the JSON object.
+ * budgets, the goal verifier's arithmetic), the honest gap lists
+ * (unreadable / budget-truncated — U5 review 建议3: the verifier must be
+ * able to tell "no file written" from "written but unreadable/over budget")
+ * and the worker-held reply excerpt (first 2 000 chars; a missing excerpt is
+ * NAMED, never replaced by a transcript read). The instructions pin: judge
+ * every item id EXACTLY once; an unsupported item is passed=false; overall
+ * is 'passed' only when every item passes; answer with ONLY the JSON object.
  */
 export function buildPlanVerificationPrompt(material: {
   objective: string
   items: readonly PlanItem[]
   facts: readonly PlanFact[]
   fileExcerpts: ReadonlyArray<{ path: string; excerpt: string; bytes: number; sha256: string }>
-  lastAssistantText: string
+  /** Written paths whose fenced read failed (U5 review 建议3). */
+  unreadable?: ReadonlyArray<{ path: string; reason: string }>
+  /** Written paths the budget cut short or left out entirely (U5 review 建议3). */
+  truncated?: readonly string[]
+  replyExcerpt?: string
 }): string {
   const lines: string[] = []
   lines.push('You are an independent completion verifier for a task list. You have NO tools: judge ONLY from the material below.')
@@ -197,9 +219,24 @@ export function buildPlanVerificationPrompt(material: {
   } else {
     lines.push('Files the turn wrote: (none readable — judge without file material)')
   }
+  // U5 review 建议3: the gap lists are part of the material — "written but
+  // unreadable" and "written but over budget" must be distinguishable from
+  // "never wrote a file" (the strict unsupported-step rule would otherwise
+  // read a failed READ as a failed STEP with no counter-evidence).
+  if ((material.unreadable?.length ?? 0) > 0) {
+    lines.push(`Files the turn wrote that could NOT be read (${material.unreadable!.length} — no content shown):`)
+    for (const file of material.unreadable!) {
+      lines.push(`- ${file.path} (${file.reason})`)
+    }
+  }
+  if ((material.truncated?.length ?? 0) > 0) {
+    lines.push(`Files whose excerpt was cut short or left out by the material budget: ${material.truncated!.join(', ')}`)
+  }
   lines.push('')
-  lines.push('The assistant\'s last message (first 2000 chars):')
-  lines.push(material.lastAssistantText.slice(0, PLAN_VERIFY_LAST_MESSAGE_CHARS) || '(empty)')
+  lines.push('The assistant\'s final reply for this turn (first 2000 chars, attached by the worker):')
+  lines.push(material.replyExcerpt !== undefined && material.replyExcerpt.length > 0
+    ? material.replyExcerpt.slice(0, PLAN_VERIFY_LAST_MESSAGE_CHARS)
+    : '(not attached — the worker did not include the reply excerpt for this request; judge without it)')
   lines.push('')
   lines.push('Answer with ONLY a JSON object, no prose, matching:')
   lines.push('{"overall":"passed"|"failed","items":[{"id":"<exact list id>","passed":true|false,"note":"<short reason>"}],"summary":"<one paragraph verdict>"}')
@@ -207,30 +244,56 @@ export function buildPlanVerificationPrompt(material: {
   return lines.join('\n')
 }
 
+/** What the fenced walk collected — successes AND the honest gap lists (U5 review 建议3). */
+export interface CollectedPlanFileMaterial {
+  /** The successful fenced excerpts (budget-cut to the 24k/96k arithmetic). */
+  excerpts: Array<{ path: string; excerpt: string; bytes: number; sha256: string }>
+  /** Written paths whose fenced read FAILED, with the reader's reason — listed so "wrote but unreadable" is distinguishable from "never wrote". */
+  unreadable: Array<{ path: string; reason: string }>
+  /** Written paths the budget cut short (partial excerpt) or left out entirely (budget exhausted before the read). */
+  truncated: string[]
+}
+
 /**
  * Read the writtenPaths through the injected fence with the SAME budget
  * arithmetic the goal verifier uses: per file `min(24 000, remaining)`
- * chars, 96 000 chars total. An unreadable file degrades to a noted gap in
- * the material (the verification continues — the ruling treats a failed
- * query leniently, and a missing excerpt is material absence, not a verdict).
+ * chars, 96 000 chars total. An unreadable file and a budget-cut or
+ * budget-skipped file are LISTED (U5 review 建议3) instead of silently
+ * dropped — the verification continues (the ruling treats a failed query
+ * leniently, and a missing excerpt is material absence, not a verdict), but
+ * the verifier sees exactly which paths have no / partial content.
  */
 export async function collectPlanFileExcerpts(
   writtenPaths: readonly string[],
   inspectFile: PlanVerificationInput['inspectFile'],
-): Promise<Array<{ path: string; excerpt: string; bytes: number; sha256: string }>> {
-  const excerpts: Array<{ path: string; excerpt: string; bytes: number; sha256: string }> = []
+): Promise<CollectedPlanFileMaterial> {
+  const excerpts: CollectedPlanFileMaterial['excerpts'] = []
+  const unreadable: CollectedPlanFileMaterial['unreadable'] = []
+  const truncated: string[] = []
   let totalChars = 0
   for (const rawPath of writtenPaths) {
-    if (totalChars >= PLAN_VERIFY_MAX_TOTAL_CHARS) break
+    if (totalChars >= PLAN_VERIFY_MAX_TOTAL_CHARS) {
+      // The budget ran out before this path could even be read — list it
+      // (and every later one) rather than dropping it silently.
+      truncated.push(rawPath)
+      continue
+    }
     const inspected = await inspectFile(rawPath)
-    if (!inspected.ok) continue
+    if (!inspected.ok) {
+      unreadable.push({ path: rawPath, reason: inspected.reason })
+      continue
+    }
     const budget = Math.max(0, Math.min(PLAN_VERIFY_MAX_FILE_CHARS, PLAN_VERIFY_MAX_TOTAL_CHARS - totalChars))
-    if (budget === 0) break
+    if (budget === 0) {
+      truncated.push(inspected.absolutePath)
+      continue
+    }
     const excerpt = inspected.excerpt.slice(0, budget)
+    if (excerpt.length < inspected.excerpt.length) truncated.push(inspected.absolutePath)
     totalChars += excerpt.length
     excerpts.push({ path: inspected.absolutePath, excerpt, bytes: inspected.bytes, sha256: inspected.sha256 })
   }
-  return excerpts
+  return { excerpts, unreadable, truncated }
 }
 
 /**
@@ -266,13 +329,15 @@ export async function runPlanVerification(input: PlanVerificationInput): Promise
     return finish({ kind: 'error', error: 'plan verification was cancelled', phase: 'query_failed', ...(input.model ? { model: input.model } : {}) })
   }
 
-  const excerpts = await collectPlanFileExcerpts(input.writtenPaths, input.inspectFile)
+  const collected = await collectPlanFileExcerpts(input.writtenPaths, input.inspectFile)
   const prompt = buildPlanVerificationPrompt({
     objective: input.objective,
     items: input.items,
     facts: input.facts,
-    fileExcerpts: excerpts,
-    lastAssistantText: input.lastAssistantText,
+    fileExcerpts: collected.excerpts,
+    unreadable: collected.unreadable,
+    truncated: collected.truncated,
+    replyExcerpt: input.replyExcerpt,
   })
 
   let result: LLMQueryResult

@@ -13,9 +13,12 @@ import type { PlanFact, PlanItem } from '@polo-ai/shared/protocol'
 
 // POO-481 U5 — the main-process independent plan verification's pure faces:
 //  - material assembly: objective + the FULL list (shared planItemMarker
-//    rendering) + facts + fenced file excerpts + the last assistant text;
+//    rendering) + facts (the caller's record+staged concatenation) + fenced
+//    file excerpts (with the honest unreadable / truncated gap lists) + the
+//    worker-held reply excerpt (a missing excerpt is NAMED — never a
+//    transcript fallback, U5 review 必修2);
 //  - the fenced budgets: single file 24 000 chars, 96 000 chars total, the
-//    last assistant message 2 000 chars (plan §6);
+//    reply excerpt 2 000 chars (plan §6);
 //  - the query contract: temperature 0, the outputSchema pin, isolation
 //    'no-tools', the caller's signal and model passthrough;
 //  - the strict parse: the verdict resolves through the SHARED
@@ -40,7 +43,7 @@ function baseInput(overrides: Partial<PlanVerificationInput> = {}): PlanVerifica
     items,
     facts: [],
     writtenPaths: [],
-    lastAssistantText: 'All steps are done.',
+    replyExcerpt: 'All steps are done.',
     model: 'fake-model',
     queryLlm: async () => {
       throw new Error('no query scripted')
@@ -59,7 +62,7 @@ function scriptedQuery(text: string, calls: Array<{ request: unknown; options: u
 }
 
 describe('POO-481 U5 — plan verification material assembly (plan §6 材料)', () => {
-  it('the prompt carries the objective, the full list with the shared markers, facts, files and the last assistant text', () => {
+  it('the prompt carries the objective, the full list with the shared markers, facts, files and the worker-held reply excerpt', () => {
     const prompt = buildPlanVerificationPrompt({
       objective: 'Build the report app',
       items: [
@@ -70,7 +73,7 @@ describe('POO-481 U5 — plan verification material assembly (plan §6 材料)',
       ],
       facts: [fact(1, 'Write', 'file /ws/src/app.ts', 'ok'), fact(2, 'Bash', 'run command: npm test', '3 passed', true)],
       fileExcerpts: [{ path: '/ws/src/app.ts', excerpt: 'export const app = 1', bytes: 20, sha256: 'a'.repeat(64) }],
-      lastAssistantText: 'Finished the pages.',
+      replyExcerpt: 'Finished the pages.',
     })
     expect(prompt).toContain('Build the report app')
     expect(prompt).toContain('t1 [x] Write the shell')
@@ -93,25 +96,56 @@ describe('POO-481 U5 — plan verification material assembly (plan §6 材料)',
       items: [item('t1', 'Only step', 'completed')],
       facts: [],
       fileExcerpts: [],
-      lastAssistantText: '',
+      replyExcerpt: '',
     })
     expect(prompt).toContain('(none recorded)')
     expect(prompt).toContain('(none recorded this turn)')
     expect(prompt).toContain('(none readable — judge without file material)')
-    expect(prompt).toContain('(empty)')
   })
 
-  it('the last assistant text is sliced to 2000 chars', () => {
+  it('U5 review 必修2: a missing replyExcerpt is NAMED in the material — never a fabricated or transcript-read reply', () => {
+    const prompt = buildPlanVerificationPrompt({
+      objective: 'o',
+      items: [item('t1', 's', 'completed')],
+      facts: [],
+      fileExcerpts: [],
+      // undefined = the worker (old wire shape) attached nothing.
+      replyExcerpt: undefined,
+    })
+    expect(prompt).toContain('(not attached — the worker did not include the reply excerpt for this request; judge without it)')
+  })
+
+  it('the reply excerpt is sliced to 2000 chars', () => {
     const long = 'x'.repeat(5000)
     const prompt = buildPlanVerificationPrompt({
       objective: 'o',
       items: [item('t1', 's', 'completed')],
       facts: [],
       fileExcerpts: [],
-      lastAssistantText: long,
+      replyExcerpt: long,
     })
     expect(prompt).toContain('x'.repeat(PLAN_VERIFY_LAST_MESSAGE_CHARS))
     expect(prompt).not.toContain('x'.repeat(PLAN_VERIFY_LAST_MESSAGE_CHARS + 1))
+  })
+
+  it('U5 review 建议3: unreadable and truncated paths are LISTED — "wrote but unreadable" is distinguishable from "never wrote"', () => {
+    const prompt = buildPlanVerificationPrompt({
+      objective: 'o',
+      items: [item('t1', 's', 'completed')],
+      facts: [],
+      fileExcerpts: [{ path: '/ws/shown.ts', excerpt: 'content', bytes: 7, sha256: 'b'.repeat(64) }],
+      unreadable: [
+        { path: '/ws/gone.ts', reason: 'no such file or directory' },
+        { path: '/ws/blocked.ts', reason: 'path outside the allowed directories' },
+      ],
+      truncated: ['/ws/big.md'],
+    })
+    expect(prompt).toContain('could NOT be read (2 — no content shown):')
+    expect(prompt).toContain('- /ws/gone.ts (no such file or directory)')
+    expect(prompt).toContain('- /ws/blocked.ts (path outside the allowed directories)')
+    expect(prompt).toContain('cut short or left out by the material budget: /ws/big.md')
+    // The successfully-read file still rides with its excerpt.
+    expect(prompt).toContain('[file] /ws/shown.ts (7 bytes, sha256 bbbbbbbbbbbbbbbb…):')
   })
 })
 
@@ -124,30 +158,42 @@ describe('POO-481 U5 — fenced excerpt budgets (24 000 / 96 000, plan §6)', ()
     }
   }
 
-  it('one file is truncated to 24 000 chars', async () => {
+  it('one file is truncated to 24 000 chars — and the cut is LISTED in `truncated`', async () => {
     const big = 'a'.repeat(PLAN_VERIFY_MAX_FILE_CHARS + 6_000)
-    const excerpts = await collectPlanFileExcerpts(['/ws/big.md'], readerOf({ '/ws/big.md': big }))
-    expect(excerpts).toHaveLength(1)
-    expect(excerpts[0]!.excerpt).toHaveLength(PLAN_VERIFY_MAX_FILE_CHARS)
-    expect(excerpts[0]!.excerpt).toBe(big.slice(0, PLAN_VERIFY_MAX_FILE_CHARS))
+    const collected = await collectPlanFileExcerpts(['/ws/big.md'], readerOf({ '/ws/big.md': big }))
+    expect(collected.excerpts).toHaveLength(1)
+    expect(collected.excerpts[0]!.excerpt).toHaveLength(PLAN_VERIFY_MAX_FILE_CHARS)
+    expect(collected.excerpts[0]!.excerpt).toBe(big.slice(0, PLAN_VERIFY_MAX_FILE_CHARS))
+    // U5 review 建议3: the budget cut is honest, not silent.
+    expect(collected.truncated).toEqual(['/ws/big.md'])
+    expect(collected.unreadable).toEqual([])
   })
 
-  it('the total is capped at 96 000 chars across files — per-file the 24k budget, the exhausted remainder stops the walk', async () => {
+  it('the total is capped at 96 000 chars across files — per-file the 24k budget, the exhausted remainder is listed as truncated', async () => {
     const file = 'b'.repeat(30_000)
-    const excerpts = await collectPlanFileExcerpts(['/1', '/2', '/3', '/4', '/5'], readerOf({
+    const collected = await collectPlanFileExcerpts(['/1', '/2', '/3', '/4', '/5'], readerOf({
       '/1': file, '/2': file, '/3': file, '/4': file, '/5': file,
     }))
     // Each file is min(24k, remaining): four full 24k excerpts exhaust the
-    // 96k total; the fifth gets a zero budget and the walk stops.
-    expect(excerpts.map(excerpt => excerpt.path)).toEqual(['/1', '/2', '/3', '/4'])
-    expect(excerpts.map(excerpt => excerpt.excerpt.length)).toEqual([24_000, 24_000, 24_000, 24_000])
-    expect(excerpts.reduce((sum, excerpt) => sum + excerpt.excerpt.length, 0)).toBe(PLAN_VERIFY_MAX_TOTAL_CHARS)
+    // 96k total; the fifth gets a zero budget and the walk stops — but the
+    // skipped paths stay LISTED (U5 review 建议3), never silently dropped.
+    expect(collected.excerpts.map(excerpt => excerpt.path)).toEqual(['/1', '/2', '/3', '/4'])
+    expect(collected.excerpts.map(excerpt => excerpt.excerpt.length)).toEqual([24_000, 24_000, 24_000, 24_000])
+    expect(collected.excerpts.reduce((sum, excerpt) => sum + excerpt.excerpt.length, 0)).toBe(PLAN_VERIFY_MAX_TOTAL_CHARS)
+    // Every 30k file lost 6k to the per-file budget AND /5 was skipped — all
+    // five are listed, not just the skipped one.
+    expect(collected.truncated).toEqual(['/1', '/2', '/3', '/4', '/5'])
+    expect(collected.unreadable).toEqual([])
   })
 
-  it('an unreadable file is skipped — the rest still ride', async () => {
-    const excerpts = await collectPlanFileExcerpts(['/missing', '/present'], readerOf({ '/present': 'content' }))
-    expect(excerpts.map(excerpt => excerpt.path)).toEqual(['/present'])
-    expect(excerpts[0]!.excerpt).toBe('content')
+  it('an unreadable file is skipped — the rest still ride, and the failure is LISTED with its reason', async () => {
+    const collected = await collectPlanFileExcerpts(['/missing', '/present'], readerOf({ '/present': 'content' }))
+    expect(collected.excerpts.map(excerpt => excerpt.path)).toEqual(['/present'])
+    expect(collected.excerpts[0]!.excerpt).toBe('content')
+    // U5 review 建议3: the unreadable path + the reader's reason ride the
+    // material instead of vanishing (a failed READ is not a failed STEP).
+    expect(collected.unreadable).toEqual([{ path: '/missing', reason: 'not found' }])
+    expect(collected.truncated).toEqual([])
   })
 
   it('the assembled run prompt carries the truncated excerpts (single-file budget through runPlanVerification)', async () => {
