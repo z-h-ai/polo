@@ -246,6 +246,10 @@ export const HANDLED_CHANNELS = [
   RPC_CHANNELS.sessions.GET_PENDING_PLAN_EXECUTION,
   RPC_CHANNELS.sessions.GET_PERMISSION_MODE_STATE,
   RPC_CHANNELS.sessions.GET_GOAL_PROJECTION,
+  // POO-481 U4: read-only plan projection hydration pull — declared here
+  // alongside the goal pull per the POO-134 precedent; the handler registers
+  // below next to GET_GOAL_PROJECTION.
+  RPC_CHANNELS.sessions.GET_PLAN_PROJECTION,
   RPC_CHANNELS.sessions.SEARCH_CONTENT,
   RPC_CHANNELS.sessions.GET_FILES,
   RPC_CHANNELS.sessions.GET_NOTES,
