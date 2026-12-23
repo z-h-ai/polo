@@ -86,7 +86,7 @@ describe('POO-481 U1 — snapshot matching (plan §1)', () => {
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     expect(result.items.map(i => i.id)).toEqual(['t2', 't1']);
-    expect(result.lines).toEqual(['t2 [ ] second', 't1 [ ] first']);
+    expect(result.lines).toEqual(['[t2] [ ] second', '[t1] [ ] first']);
   });
 
   it('mixed: matched steps update in place, unmatched entries append with fresh ids', () => {
@@ -100,6 +100,29 @@ describe('POO-481 U1 — snapshot matching (plan §1)', () => {
     expect(result.items.map(i => i.id)).toEqual(['t1', 't2']);
     expect(result.nextSeq).toBe(3);
     expect(result.superseded).toBe(false);
+  });
+
+  it('an entry with an id that matches nothing falls back to content matching', () => {
+    const state: PlanStateInput = { items: [item('t1', 'step one', 'pending')], nextSeq: 2 };
+    const result = applyTodoSnapshot(state, [todo('step one', 'completed', { id: 't99' })]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    // The content hit keeps the server id — no supersede, no duplicate item.
+    expect(result.superseded).toBe(false);
+    expect(result.items.map(i => i.id)).toEqual(['t1']);
+    expect(result.items[0]!.credited).toBe(true);
+    expect(result.newlyCompleted).toBe(1);
+  });
+
+  it('omitting activeForm keeps the previous label', () => {
+    const state: PlanStateInput = {
+      items: [{ id: 't1', content: 'write the plan', status: 'in_progress', credited: false, activeForm: 'Writing the plan…' }],
+      nextSeq: 2,
+    };
+    const result = applyTodoSnapshot(state, [todo('write the plan', 'in_progress')]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.items[0]!.activeForm).toBe('Writing the plan…');
   });
 });
 
@@ -116,9 +139,9 @@ describe('POO-481 U1 — rejection semantics (plan §1 拒绝，状态不变)', 
     expect(result.ok).toBe(false);
     if (result.ok) return;
     expect(result.error).toContain('[t2] step two');
-    expect(result.error).toContain('t1 [x] step one');
-    expect(result.error).toContain('t2 [ ] step two');
-    expect(result.error).toContain('t3 [ ] step three');
+    expect(result.error).toContain('[t1] [x] step one');
+    expect(result.error).toContain('[t2] [ ] step two');
+    expect(result.error).toContain('[t3] [ ] step three');
   });
 
   it('a snapshot missing ALL steps of a non-empty list is a supersede, not a rejection', () => {
@@ -289,10 +312,10 @@ describe('POO-481 U1 — render lines & tool result text (plan §1)', () => {
       item('t4', 'asking step', 'awaiting_confirmation'),
     ]);
     expect(lines).toEqual([
-      't1 [x] done step',
-      't2 [~] running step',
-      't3 [ ] queued step',
-      't4 [!] asking step',
+      '[t1] [x] done step',
+      '[t2] [~] running step',
+      '[t3] [ ] queued step',
+      '[t4] [!] asking step',
     ]);
   });
 
@@ -301,12 +324,12 @@ describe('POO-481 U1 — render lines & tool result text (plan §1)', () => {
     const update = buildTodoToolResultText(items, false);
     expect(update.split('\n')[0]).toBe('Task list updated — 1 of 3 done.');
     expect(update).not.toContain('Follow-through');
-    expect(update).toContain('t2 [~] b');
+    expect(update).toContain('[t2] [~] b');
 
     const fresh = buildTodoToolResultText([item('t1', 'only', 'pending')], true);
     expect(fresh.split('\n')[0]).toBe('Task list updated — 0 of 1 done.');
     expect(fresh.split('\n')[1]).toBe('Follow-through is on: keep working until every step is completed; do not stop to ask whether to continue.');
-    expect(fresh.split('\n')[2]).toBe('t1 [ ] only');
+    expect(fresh.split('\n')[2]).toBe('[t1] [ ] only');
   });
 
   it('the tool description is the plan §1 verbatim contract', () => {

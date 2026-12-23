@@ -9,6 +9,7 @@
  * messages.js). The texts below are the plan's FIXED copy — verbatim, never
  * re-worded here or at call sites.
  */
+import { planItemMarker } from './plan-state.ts';
 
 /** Fixed customType of every worker-injected reminder entry. */
 export const TURN_REMINDER_CUSTOM_TYPE = 'polo.turn-reminder';
@@ -54,16 +55,6 @@ export const TURN_REMINDER_TEXTS: Record<TurnReminderKind, string> = {
 // carry the still-open steps, so they are BUILT per send (U3 wires the send);
 // plan-split is fully static.
 // ---------------------------------------------------------------------------
-
-/** The `[x] [~] [ ] [!]` marker of one plan item — shared by every plan renderer (plan §1 返回文本, §6 回灌, §8 提醒). */
-export function planItemMarker(status: 'pending' | 'in_progress' | 'completed' | 'awaiting_confirmation'): string {
-  switch (status) {
-    case 'completed': return '[x]';
-    case 'in_progress': return '[~]';
-    case 'awaiting_confirmation': return '[!]';
-    default: return '[ ]';
-  }
-}
 
 /**
  * plan-nudge (plan §8): the runtime's silent keep-going reminder when the

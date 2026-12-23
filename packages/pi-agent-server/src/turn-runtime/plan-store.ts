@@ -78,6 +78,18 @@ function deriveNextSeq(items: readonly { id: string }[]): number {
   return max + 1;
 }
 
+/**
+ * Numeric suffix of a worker-assigned id — `plan-<n>` for plan record ids
+ * (plan §2, what `freshRecord` mints) or `t<n>` for item ids (plan §1).
+ * Both forms are accepted on the id we adopt so a foreign-shaped id can
+ * never silently rewind the counter; anything else returns null and leaves
+ * the counters alone.
+ */
+function parseIdSeq(id: string): number | null {
+  const match = /^(?:plan-|t)(\d+)$/.exec(id);
+  return match ? Number(match[1]) : null;
+}
+
 export function createPlanStore(deps: PlanStoreDeps): WorkerPlanStore {
   let record: PlanRecord | null = null;
   /** The most recent supersede, reported once on the apply that caused it. */
@@ -104,8 +116,11 @@ export function createPlanStore(deps: PlanStoreDeps): WorkerPlanStore {
       createdAt: now,
       updatedAt: now,
       // The creating applySnapshot bumps to 1 right after — creation IS the
-      // first list change (plan §2: worker 每次改清单 +1).
-      revision: 0,
+      // first list change (plan §2: worker 每次改清单 +1). A list replacing
+      // an adopted record continues from THAT record's revision, so the new
+      // plan id's revisions never start below what the main process has
+      // already seen (review P1-a: adopted revision 7 must not reset to 1).
+      revision: record?.revision ?? 0,
       turnId,
     };
   }
@@ -115,11 +130,27 @@ export function createPlanStore(deps: PlanStoreDeps): WorkerPlanStore {
       // No `plan` field (plan §11): the worker keeps its list for recording +
       // reporting but this turn never auto-continues.
       turnContinuation = plan?.continuation ?? false;
-      if (plan?.record) {
+      if (plan !== undefined && plan.record === null) {
+        // Explicit "no live list" (plan §3 resolvePlanTurn: 无清单或
+        // completed / superseded → record:null). Drop the local copy so a
+        // stale completed/superseded list can neither feed the continuation
+        // judgement (review P1-b: completed→核验 misread) nor reject a
+        // brand-new list through the missing-steps rule; `continuation`
+        // stays valid — a list created in THIS turn applies at once.
+        record = null;
+        debug('cleared local record (main sent record:null)');
+      } else if (plan?.record) {
         // Adopt the main process' persisted copy as the live state (e.g.
         // after a worker restart). The worker copy never carries main-owned
         // data — facts / writtenPaths reset to empty on this side.
         record = { ...plan.record, facts: [], writtenPaths: [] };
+        // Keep the id counter AHEAD of the adopted id: a worker restarted
+        // mid-list must never mint the same plan id again — a zero-overlap
+        // replacement would otherwise emit id === supersededId (self-refer-
+        // encing) and, on the main side, hit the same-id merge instead of
+        // the supersede path (review P1-a).
+        const adoptedSeq = parseIdSeq(record.id);
+        if (adoptedSeq !== null && adoptedSeq > planSeq) planSeq = adoptedSeq;
         debug(`adopted plan ${record.id} (status=${record.status}, items=${record.items.length}, continuation=${turnContinuation})`);
       }
       if (record) record.turnId = turnId;

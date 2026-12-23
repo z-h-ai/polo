@@ -235,25 +235,22 @@ test('PLAN-01 full policy: todo visible and callable, pre-tool-use under TodoWri
     const toolText = JSON.stringify(toolMessages)
     expect(toolText).toContain('Task list updated — 0 of 1 done.')
     expect(toolText).toContain('Follow-through is on: keep working until every step is completed; do not stop to ask whether to continue.')
-    expect(toolText).toContain('t1 [~] write the plan')
+    expect(toolText).toContain('[t1] [~] write the plan')
 
     // PLAN-02 (no-plan byte contract): the FIRST request's user message is
     // the raw prompt bytes; no <system-reminder> was injected anywhere; the
-    // system prompt is forwarded verbatim; the only toolset delta vs the
-    // v0.91.0 full set is the single `todo` entry.
+    // system prompt is forwarded VERBATIM (exactly one system message whose
+    // full text is the `prompt.systemPrompt` bytes); the toolset is exactly
+    // the v0.91.0 full set plus the single `todo` entry — no other delta.
     const first = io.captured()[0]!.body
     const userMessages = (first.messages as Array<{ role: string; content: unknown }>).filter(m => m.role === 'user')
     expect(messageText(userMessages.at(-1)!.content)).toBe(RAW_MESSAGE)
     expect(JSON.stringify(first.messages)).not.toContain('<system-reminder>')
-    // The system prompt is forwarded verbatim (Pi's openai-completions wire
-    // shape carries it as a system-role message).
     const systemMessages = (first.messages as Array<{ role: string; content: unknown }>).filter(m => m.role === 'system')
-    expect(JSON.stringify(systemMessages)).toContain('plan wire probe assistant')
+    expect(systemMessages).toHaveLength(1)
+    expect(messageText(systemMessages[0]!.content)).toBe('You are a plan wire probe assistant.')
     const names = requestToolNames(first)
-    expect(names.filter(name => name === 'todo')).toHaveLength(1)
-    for (const builtin of ['read', 'bash', 'edit', 'write', 'grep', 'find', 'ls']) {
-      expect(names).toContain(builtin)
-    }
+    expect(names).toEqual(['read', 'bash', 'edit', 'write', 'grep', 'find', 'ls', 'todo', 'web_search', 'web_fetch'])
 
     // Supersede (plan §1): the second turn's zero-overlap list replaces the
     // first — the update event carries supersededId and a NEW plan id.
@@ -303,10 +300,14 @@ test('PLAN-13 managed-file-only (Polo CLI): no todo tool, v0.91.0 toolset byte-p
     expect(names).toEqual(['read', 'edit', 'write', 'ls'])
     // No plan events anywhere on the wire.
     expect(io.outbound.filter(m => m.type === 'event' && m.event?.type?.startsWith('polo_plan'))).toHaveLength(0)
-    // Byte contract: raw user message, no injection.
+    // Byte contract: raw user message, no injection, and the system prompt
+    // forwarded verbatim (exactly one system message, full equality).
     const first = io.captured()[0]!.body
     const userMessages = (first.messages as Array<{ role: string; content: unknown }>).filter(m => m.role === 'user')
     expect(messageText(userMessages.at(-1)!.content)).toBe(RAW_MESSAGE)
     expect(JSON.stringify(first.messages)).not.toContain('<system-reminder>')
+    const systemMessages = (first.messages as Array<{ role: string; content: unknown }>).filter(m => m.role === 'system')
+    expect(systemMessages).toHaveLength(1)
+    expect(messageText(systemMessages[0]!.content)).toBe('You are a plan wire probe assistant.')
   })
 }, 120_000)

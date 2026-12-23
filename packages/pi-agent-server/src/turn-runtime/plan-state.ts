@@ -82,7 +82,7 @@ export function planItemMarker(status: PlanItemStatus): string {
 
 /** One rendered line of the list body: `[t3] [~] 内容`. */
 export function renderPlanItemLine(item: Pick<PlanItem, 'id' | 'content' | 'status'>): string {
-  return `${item.id} ${planItemMarker(item.status)} ${item.content}`;
+  return `[${item.id}] ${planItemMarker(item.status)} ${item.content}`;
 }
 
 export function renderPlanItemLines(items: readonly PlanItem[]): string[] {
