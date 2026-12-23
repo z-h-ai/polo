@@ -156,6 +156,7 @@ import {
 import { resolveBundledBunPath } from './local-app-runtime/runtime-paths'
 // POO-486 U2: the Feishu connector bridge for the session tools' facade.
 import { createFeishuConnectorDataPlane } from './connectors/feishu-data-plane'
+import { createFolderConnectorDataPlane } from './connectors/folder-data-plane'
 import {
   removeElectronRuntimeDiscovery,
   writeElectronRuntimeDiscovery,
@@ -1142,10 +1143,14 @@ app.whenReady().then(async () => {
           installAssistantHostToolExecutor()
           const sm = new SessionManager()
           sm.setBrowserPaneManager(browserPaneManager!)
-          // POO-486 U2: the Feishu connector bridge — the session tools'
+          // POO-486 U2 + U1: the connector bridge — the session tools'
           // connector_* facade resolves through this data plane (the bundled
-          // lark-cli + the connector store live in THIS process).
-          sm.setConnectorToolsDataPlane(createFeishuConnectorDataPlane())
+          // lark-cli, the folder fs + the connector store all live in THIS
+          // process). The Feishu and folder halves compose into one plane.
+          sm.setConnectorToolsDataPlane({
+            ...createFeishuConnectorDataPlane(),
+            ...createFolderConnectorDataPlane(),
+          })
           // POO-265 U5 r1 (review M1): the BPM teardown chain cannot see a
           // canvas-ONLY area (the canvas tab has no BPM instance) — wire the
           // area manager's direct, idempotent session-teardown entry beside it.

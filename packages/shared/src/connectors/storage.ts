@@ -71,10 +71,12 @@ function assertValidInstance(instance: ConnectionInstance): ConnectionInstance {
   if (instance.status !== 'connecting' && instance.status !== 'connected') throw new Error('CONNECTORS_INSTANCE_INVALID')
   const badOptional = (instance.connectedAt !== undefined && typeof instance.connectedAt !== 'string')
     || (instance.error !== undefined && typeof instance.error !== 'string')
+    || (instance.path !== undefined && (typeof instance.path !== 'string' || instance.path.length === 0))
   if (badOptional) throw new Error('CONNECTORS_INSTANCE_INVALID')
   const normalized: ConnectionInstance = { connectorId: instance.connectorId as ConnectorId, status: instance.status }
   if (typeof instance.connectedAt === 'string') normalized.connectedAt = instance.connectedAt
   if (typeof instance.error === 'string') normalized.error = instance.error
+  if (typeof instance.path === 'string' && instance.path.length > 0) normalized.path = instance.path
   return normalized
 }
 

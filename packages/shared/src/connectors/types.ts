@@ -39,6 +39,29 @@ export interface ConnectionInstance {
   connectedAt?: string
   /** Non-secret failure note for a failed/stalled connect attempt (U2+). */
   error?: string
+  /**
+   * POO-486 U1: the device-local absolute root path of a CONNECTED folder
+   * bundle (folder-* instances only). The fixed folders re-derive it from the
+   * OS on every boot; only `folder-custom` PERSISTS the user-chosen directory
+   * so the connection survives a restart. Never secret — it names a directory
+   * the user explicitly connected.
+   */
+  path?: string
+}
+
+/** The four local-folder bundles (POO-486 U1). */
+export const FOLDER_CONNECTOR_IDS = [
+  'folder-downloads',
+  'folder-desktop',
+  'folder-documents',
+  'folder-custom',
+] as const satisfies readonly ConnectorId[]
+
+export type FolderConnectorId = (typeof FOLDER_CONNECTOR_IDS)[number]
+
+/** True when the id names one of the four local-folder bundles. */
+export function isFolderConnectorId(id: string): id is FolderConnectorId {
+  return (FOLDER_CONNECTOR_IDS as readonly string[]).includes(id)
 }
 
 /** Scope tuple every connector instance belongs to. */
@@ -60,10 +83,23 @@ export function connectorInstanceKey(
   return `${accountId}::${productSpaceId}::${connectorId}`
 }
 
+/**
+ * How ONE folder connect attempt ended without 'connected' (POO-486 U1).
+ * `user_denied` = the OS authorization was refused (macOS TCC), `timeout` =
+ * no answer within the probe budget, `path_missing` = the directory is gone.
+ */
+export type FolderConnectFailureReason = 'user_denied' | 'timeout' | 'path_missing'
+
 /** Payload of the `connectors:changed` push (main → every renderer). */
 export interface ConnectorInstancesChanged {
   accountId: string
   productSpaceId: string
   /** The FULL instance list of that scope after the change (small: ≤ 8 rows). */
   instances: ConnectionInstance[]
+  /**
+   * POO-486 U1: the terminal failure of the folder connect flow that CAUSED
+   * this push (the row already went back to idle in `instances`). Absent for
+   * plain connect/disconnect pushes — the renderer turns it into one toast.
+   */
+  lastConnectFailure?: { connectorId: ConnectorId; reason: FolderConnectFailureReason }
 }

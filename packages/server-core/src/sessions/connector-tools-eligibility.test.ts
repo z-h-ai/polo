@@ -1,9 +1,10 @@
 /**
- * POO-486 U2 — the connector tools' per-turn eligibility verdict.
+ * POO-486 U2 + U1 — the connector tools' per-turn eligibility verdict.
  *
  * Pure matrix test: the whole visibility decision folds into
  * computeConnectorToolsEligibility (desktop matrix × committed-space binding
- * × connected verdict), mirroring the POO-196 project-context precedent.
+ * × connected verdict — Feishu OR any folder, one flag for the group),
+ * mirroring the POO-196 project-context precedent.
  */
 
 import { describe, it, expect } from 'bun:test'
@@ -17,7 +18,7 @@ const DESKTOP = {
   origin: undefined,
 }
 
-describe('computeConnectorToolsEligibility (POO-486 U2)', () => {
+describe('computeConnectorToolsEligibility (POO-486 U2 + U1)', () => {
   it('arms on a desktop turn bound to the committed space with feishu connected', () => {
     const verdict = computeConnectorToolsEligibility({
       ...DESKTOP,
@@ -28,12 +29,34 @@ describe('computeConnectorToolsEligibility (POO-486 U2)', () => {
     expect(verdict).toBe(true)
   })
 
+  it('arms on a folder-connected turn even without Feishu (U1 joins the group)', () => {
+    const verdict = computeConnectorToolsEligibility({
+      ...DESKTOP,
+      sessionProductSpaceId: 'space-1',
+      activeProductSpaceId: 'space-1',
+      feishuConnected: false,
+      folderConnected: true,
+    })
+    expect(verdict).toBe(true)
+  })
+
   it('fails closed when feishu is NOT connected (the connected gate comes first)', () => {
     const verdict = computeConnectorToolsEligibility({
       ...DESKTOP,
       sessionProductSpaceId: 'space-1',
       activeProductSpaceId: 'space-1',
       feishuConnected: false,
+    })
+    expect(verdict).toBe(false)
+  })
+
+  it('fails closed with NO connector connected at all (feishu + folders idle)', () => {
+    const verdict = computeConnectorToolsEligibility({
+      ...DESKTOP,
+      sessionProductSpaceId: 'space-1',
+      activeProductSpaceId: 'space-1',
+      feishuConnected: false,
+      folderConnected: false,
     })
     expect(verdict).toBe(false)
   })

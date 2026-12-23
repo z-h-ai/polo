@@ -1,5 +1,5 @@
 /**
- * POO-486 U2 — the connector tools facade (server-core side).
+ * POO-486 U2 + U1 — the connector tools facade (server-core side).
  *
  * Assembles the per-call re-authorized `ConnectorToolsFacade` the session
  * tools ride:
@@ -10,7 +10,11 @@
  *   the EXISTING pc pipeline: a document becomes a read-only markdown copy
  *   via `chatTransferUploadOneFile` (same-name conflict = new version on the
  *   existing asset, no stall — spec §5.4), a sheet/file becomes a
- *   `pcCreateEntry` placeholder with the「在飞书中查看」back-link.
+ *   `pcCreateEntry` placeholder with the「在飞书中查看」back-link;
+ * - the U1 folder trio forwards to the SAME data plane (the Electron main
+ *   owns the folder fs, the connected roots and the containment boundary —
+ *   server-core never walks user folders itself) and the folder put archives
+ *   a file through the same upload pipeline with the「来自文件夹」provenance.
  *
  * Fail-closed everywhere: null dataPlane, null scope, or a non-project
  * session degrades to an explicit human message — never a partial write.
@@ -26,6 +30,8 @@ import type {
   ConnectorFeishuSearchHit,
   ConnectorFeishuSearchResult,
   ConnectorFeishuFetchResult,
+  ConnectorFolderReadResult,
+  ConnectorFolderSearchResult,
   ConnectorPutToLibraryResult,
   ConnectorToolsFacade,
 } from '@polo-ai/session-tools-core'
@@ -37,8 +43,10 @@ import { fetchSameNameAssetIndex } from './chat-transfer-registry'
 
 /**
  * The Electron-main-provided bridge: per-space connected state plus the two
- * read operations over the bundled lark-cli. Implemented in
- * apps/electron/src/main/connectors/feishu-data-plane.ts.
+ * read operations over the bundled lark-cli, and the U1 local-folder surface
+ * (connected verdicts, bounded reads/searches INSIDE the connected roots,
+ * upload pre-checks). Implemented in
+ * apps/electron/src/main/connectors/{feishu,folder}-data-plane.ts.
  */
 export interface ConnectorToolsDataPlane {
   /** Per-turn visibility verdict: is Feishu connected for THIS space? */
@@ -55,6 +63,34 @@ export interface ConnectorToolsDataPlane {
     title?: string
     url?: string
     markdown?: string
+    error?: string
+  }>
+  /** U1: is ANY folder bundle connected for THIS space? */
+  folderConnected(input: { accountId: string; productSpaceId: string }): boolean
+  /** U1: read ONE file or list ONE directory inside a connected folder. */
+  folderRead(input: { accountId: string; productSpaceId: string; path?: string }): Promise<{
+    ok: boolean
+    text?: string
+    error?: string
+  }>
+  /** U1: search file names and text content under ONE folder path. */
+  folderSearch(input: { accountId: string; productSpaceId: string; path?: string; query: string }): Promise<{
+    ok: boolean
+    text?: string
+    error?: string
+  }>
+  /**
+   * U1: upload pre-check — resolve the path INSIDE a connected folder and
+   * vet it (real file, ≤50MB); the facade uploads the returned real path
+   * through the existing pc pipeline.
+   */
+  folderResolveForUpload(input: { accountId: string; productSpaceId: string; path: string }): Promise<{
+    ok: boolean
+    filePath?: string
+    fileName?: string
+    sizeBytes?: number
+    /** The connected folder's directory name (the provenance note). */
+    folderDirName?: string
     error?: string
   }>
 }
@@ -78,10 +114,15 @@ const NOT_IN_PROJECT_MESSAGE = '现在无法放进资料库：当前会话不在
  * null source whose body carries the back-link. The GENERATED admin contract
  * (owned by the polo-admin repo) only knows file|url|session, so no new kind
  * is introduced client-side; a dedicated kind would need a polo-admin-side
- * card first.
+ * card first. POO-486 U1 reuses the exact same surface for folder files:
+ * note「来自文件夹：<目录名>」 + a「来自文件夹」tag.
  */
 const CONNECTOR_SOURCE_TAG = '来自飞书'
 const CONNECTOR_SOURCE_NOTE = '来自飞书'
+const FOLDER_SOURCE_TAG = '来自文件夹'
+
+/** The scope-triple message when the FOLDER tools resolve outside a scope. */
+const FOLDER_SCOPE_MESSAGE = '当前会话的空间还没有连接文件夹。'
 
 /** Minimal RequestContext for the service path (same discipline as tool-facade). */
 function connectorRequestContext(workspaceId: string): RequestContext {
@@ -244,6 +285,115 @@ export function createConnectorToolsFacade(input: ConnectorToolsFacadeInput): Co
           ok: true,
           ...(entryId ? { entryId } : {}),
           message: `已在资料库为《${put.name}》建了占位条目，正文带「在飞书中查看」的回源链接。`,
+        }
+      } catch {
+        return { ok: false, message: '暂时无法写入资料库，请稍后再试。' }
+      }
+    },
+
+    // --------------------------------------------------------------
+    // POO-486 U1: the local-folder trio. Same fail-closed discipline —
+    // the data plane re-judges the connected verdict and the containment
+    // boundary on EVERY call; this facade only re-checks the cheap scope
+    // pre-conditions and (for the put) drives the EXISTING upload pipeline.
+    // --------------------------------------------------------------
+
+    async folderRead(path: string | undefined): Promise<ConnectorFolderReadResult> {
+      const scope = scopeGuard()
+      if (!scope) return { ok: false, error: FOLDER_SCOPE_MESSAGE }
+      try {
+        return await dataPlane.folderRead({ ...scope, ...(path !== undefined ? { path } : {}) })
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : '暂时无法读取文件夹内容，请稍后再试。' }
+      }
+    },
+
+    async folderSearch(path: string | undefined, query: string): Promise<ConnectorFolderSearchResult> {
+      const scope = scopeGuard()
+      if (!scope) return { ok: false, error: FOLDER_SCOPE_MESSAGE }
+      try {
+        return await dataPlane.folderSearch({ ...scope, ...(path !== undefined ? { path } : {}), query })
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : '暂时无法搜索文件夹内容，请稍后再试。' }
+      }
+    },
+
+    async folderPutToLibrary(put: { path: string; name?: string }): Promise<ConnectorPutToLibraryResult> {
+      const scope = scopeGuard()
+      if (!scope) return { ok: false, message: FOLDER_SCOPE_MESSAGE }
+      const { projectId } = input.resolveScope()
+      if (!projectId) return { ok: false, message: NOT_IN_PROJECT_MESSAGE }
+
+      // The main-side pre-check: connected + contained + real file ≤ 50MB.
+      let resolved: {
+        ok: boolean
+        filePath?: string
+        fileName?: string
+        sizeBytes?: number
+        folderDirName?: string
+        error?: string
+      }
+      try {
+        resolved = await dataPlane.folderResolveForUpload({ ...scope, path: put.path })
+      } catch (error) {
+        return { ok: false, message: error instanceof Error ? error.message : '无法读取这个文件，请确认后重试。' }
+      }
+      if (!resolved.ok || !resolved.filePath || !resolved.fileName || typeof resolved.sizeBytes !== 'number') {
+        return { ok: false, message: resolved.error || '无法读取这个文件，请确认后重试。' }
+      }
+
+      const name = (put.name ?? resolved.fileName).trim().slice(0, 200) || resolved.fileName
+      try {
+        const sizeBytes = resolved.sizeBytes
+        const checksumSha256 = sha256File(resolved.filePath)
+        // Same-name conflict = new version over the existing asset (mode
+        // replace, no confirmation card, no stall) — the U2 put discipline.
+        const sameName = await fetchSameNameAssetIndex(async (pageQuery) => {
+          const page = await pcListAssets(deps, connectorRequestContext(workspaceId), {
+            workspaceId,
+            productSpaceId: scope.productSpaceId,
+            projectId,
+            ...pageQuery,
+          })
+          const payload = page as { assets?: Array<{ id: string; name: string; revision: number }>; nextCursor?: string | null }
+          return {
+            assets: (payload.assets ?? []).map(asset => ({ id: asset.id, name: asset.name, revision: asset.revision })),
+            nextCursor: payload.nextCursor ?? undefined,
+          }
+        })
+        const binding = sameName.get(name)
+        const result = await chatTransferUploadOneFile(
+          deps as Parameters<typeof chatTransferUploadOneFile>[0],
+          connectorRequestContext(workspaceId),
+          {
+            workspaceId,
+            productSpaceId: scope.productSpaceId,
+            projectId,
+            filePath: resolved.filePath,
+            name,
+            sizeBytes,
+            checksumSha256,
+            ...(binding
+              ? { mode: 'replace' as const, assetId: binding.assetId, expectedRevision: binding.revision }
+              : {
+                mode: 'create' as const,
+                // Provenance rides the EXISTING 'file' source kind (U2 form):
+                // note「来自文件夹：<目录名>」 + the「来自文件夹」tag.
+                assetSourceKind: 'file' as const,
+                sourceNote: `来自文件夹：${resolved.folderDirName ?? ''}`.trimEnd(),
+                tags: [FOLDER_SOURCE_TAG],
+              }),
+          },
+        )
+        if (!result.ok) {
+          return { ok: false, message: connectorUploadFailureMessage(result.reason) }
+        }
+        return {
+          ok: true,
+          assetId: result.assetId,
+          message: binding
+            ? `已把《${name}》放进资料库：同名文件已有新版本覆盖（来自文件夹）。`
+            : `已把《${name}》放进资料库，标记为来自文件夹，团队现在都能读了。`,
         }
       } catch {
         return { ok: false, message: '暂时无法写入资料库，请稍后再试。' }

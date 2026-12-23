@@ -142,6 +142,7 @@ import {
   GOAL_UPDATE_TOOL_NAME,
   PROJECT_CONTEXT_TOOL_NAME_SET,
   CONNECTOR_TOOL_NAME_SET,
+  CONNECTOR_FEISHU_TOOL_NAME_SET,
   LOAD_TOOLS_TOOL_NAME,
   USE_TOOL_TOOL_NAME,
   USE_TOOL_TOOL_NAME_PREFIXED,
@@ -899,8 +900,9 @@ export class PiAgent extends BaseAgent {
   // turns only).
   private _lastRegisteredAllowProjectContext: boolean = false;
 
-  // POO-486 U2: last allowConnectorTools value sent to the subprocess — same
-  // drift detection for the connector_* tools (feishu-connected turns only).
+  // POO-486 U2 + U1: last allowConnectorTools value sent to the subprocess —
+  // same drift detection for the connector_* tools (feishu OR folder
+  // connected turns only).
   private _lastRegisteredAllowConnectorTools: boolean = false;
 
   // POO-358: last projectFilesWritable value sent to the subprocess — drift
@@ -1614,8 +1616,9 @@ export class PiAgent extends BaseAgent {
     const gapDrifted = this._lastRegisteredAllowGenerateApp !== this.allowGenerateApp;
     const goalDrifted = this._lastRegisteredAllowGoalUpdate !== this.allowGoalUpdate;
     const pctxDrifted = this._lastRegisteredAllowProjectContext !== this.allowProjectContext;
-    // POO-486 U2: the connector tools' flag drifts when Feishu connects or
-    // disconnects for the session's space — either direction re-registers.
+    // POO-486 U2 + U1: the connector tools' flag drifts when Feishu OR any
+    // folder connects/disconnects for the session's space — either direction
+    // re-registers.
     const cntDrifted = this._lastRegisteredAllowConnectorTools !== this.allowConnectorTools;
     const pfwDrifted = this._lastRegisteredProjectFilesWritable !== this.projectFilesWritable;
     // POO-450 (U6): the file-editor tools' armed flag drifts between an
@@ -3129,12 +3132,15 @@ export class PiAgent extends BaseAgent {
           isError: true,
         };
       }
-      // POO-486 U2: connector tools only exist on turns whose session's space
-      // has a CONNECTED Feishu instance — a stale registration (or a use_tool
-      // dispatch) must never reach the handler when the gate is off.
+      // POO-486 U2 + U1: connector tools only exist on turns whose session's
+      // space has a CONNECTED connector instance — a stale registration (or a
+      // use_tool dispatch) must never reach the handler when the gate is off.
+      // The message names the family the invoked tool belongs to (飞书 vs 文件夹).
       if (CONNECTOR_TOOL_NAME_SET.has(toolName) && !this.allowConnectorTools) {
         return {
-          content: '当前会话的空间还没有连接飞书。你可以在连接器页面点击飞书卡片完成连接，连接后再试一次。',
+          content: CONNECTOR_FEISHU_TOOL_NAME_SET.has(toolName)
+            ? '当前会话的空间还没有连接飞书。你可以在连接器页面点击飞书卡片完成连接，连接后再试一次。'
+            : '当前会话的空间还没有连接文件夹。你可以在连接器页面连接「下载 / 桌面 / 文稿 / 其他文件夹」后再试一次。',
           isError: true,
         };
       }

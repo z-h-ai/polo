@@ -1,15 +1,18 @@
 /**
  * connector_feishu_search / connector_feishu_fetch / connector_put_to_library
- * Handlers (POO-486 U2)
+ * Handlers (POO-486 U2) + the U1 folder trio
+ * (connector_folder_read / connector_folder_search /
+ * connector_folder_put_to_library).
  *
  * The handlers NEVER authorize anything themselves: they resolve the facade
  * once per call via ctx.getConnectorTools() and forward to it. Null/absent
  * facade = the current session's space has no connected Feishu instance (or
- * the host has no connector bridge) — fail closed with a human message that
- * points at the connection page (never fabricated content).
+ * folder, for the U1 trio) — fail closed with a human message that points at
+ * the connection page (never fabricated content).
  *
- * All authorization (per-space instance state, driver access, the project
- * library write pipeline) lives behind the facade, server-side.
+ * All authorization (per-space instance state, driver access, the folder
+ * containment boundary, the project library write pipeline) lives behind the
+ * facade, server-side.
  */
 
 import type { SessionToolContext } from '../context.ts';
@@ -21,12 +24,18 @@ import { parseSessionToolArgs, type SessionToolArgsSchema } from '../arg-parse.t
 import {
   ConnectorFeishuFetchArgsSchema,
   ConnectorFeishuSearchArgsSchema,
+  ConnectorFolderPutToLibraryArgsSchema,
+  ConnectorFolderReadArgsSchema,
+  ConnectorFolderSearchArgsSchema,
   ConnectorPutToLibraryArgsSchema,
   type ConnectorFeishuSearchHit,
 } from '../connector-tools-types.ts';
 
 /** The fail-closed message when the facade never resolves (not connected). */
 const CONNECTOR_TOOLS_UNAVAILABLE = '当前会话的空间还没有连接飞书。你可以在连接器页面点击飞书卡片完成连接，连接后再试一次。';
+
+/** The U1 fail-closed message for the folder trio (no folder connected). */
+const FOLDER_TOOLS_UNAVAILABLE = '当前会话的空间还没有连接文件夹。你可以在连接器页面连接「下载 / 桌面 / 文稿 / 其他文件夹」后再试一次。';
 
 const PUT_TO_LIBRARY_UNAVAILABLE = '现在无法放进资料库：当前会话不在项目里。请在一个项目会话中再说一次，内容会落到这个项目的资料库。';
 
@@ -140,6 +149,84 @@ export async function handleConnectorPutToLibrary(ctx: SessionToolContext, args:
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     return errorResponse(`connector_put_to_library failed: ${message}`);
+  }
+
+  if (!result.ok) {
+    return errorResponse(result.message || PUT_TO_LIBRARY_UNAVAILABLE);
+  }
+  return successResponse(result.message);
+}
+
+// ============================================================
+// POO-486 U1: the local-folder trio
+// ============================================================
+
+export async function handleConnectorFolderRead(ctx: SessionToolContext, args: unknown): Promise<ToolResult> {
+  const facade = ctx.getConnectorTools?.();
+  if (!facade) {
+    return errorResponse(FOLDER_TOOLS_UNAVAILABLE);
+  }
+
+  const parsed = parseToolArgs(ctx, 'connector_folder_read', ConnectorFolderReadArgsSchema, args);
+  if (!parsed.ok) return parsed.response;
+
+  let result;
+  try {
+    result = await facade.folderRead(parsed.data.path);
+  } catch (error) {
+    // The facade contract is "no throw" — an unexpected rejection is still
+    // fail-closed: report it without leaking or inventing folder content.
+    const message = error instanceof Error ? error.message : String(error);
+    return errorResponse(`connector_folder_read failed: ${message}`);
+  }
+
+  if (!result.ok) {
+    return errorResponse(result.error || '暂时无法读取文件夹内容，请稍后再试。');
+  }
+  return successResponse(result.text ?? '');
+}
+
+export async function handleConnectorFolderSearch(ctx: SessionToolContext, args: unknown): Promise<ToolResult> {
+  const facade = ctx.getConnectorTools?.();
+  if (!facade) {
+    return errorResponse(FOLDER_TOOLS_UNAVAILABLE);
+  }
+
+  const parsed = parseToolArgs(ctx, 'connector_folder_search', ConnectorFolderSearchArgsSchema, args);
+  if (!parsed.ok) return parsed.response;
+
+  let result;
+  try {
+    result = await facade.folderSearch(parsed.data.path, parsed.data.query);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return errorResponse(`connector_folder_search failed: ${message}`);
+  }
+
+  if (!result.ok) {
+    return errorResponse(result.error || '暂时无法搜索文件夹内容，请稍后再试。');
+  }
+  return successResponse(result.text ?? '');
+}
+
+export async function handleConnectorFolderPutToLibrary(ctx: SessionToolContext, args: unknown): Promise<ToolResult> {
+  const facade = ctx.getConnectorTools?.();
+  if (!facade) {
+    return errorResponse(FOLDER_TOOLS_UNAVAILABLE);
+  }
+
+  const parsed = parseToolArgs(ctx, 'connector_folder_put_to_library', ConnectorFolderPutToLibraryArgsSchema, args);
+  if (!parsed.ok) return parsed.response;
+
+  let result;
+  try {
+    result = await facade.folderPutToLibrary({
+      path: parsed.data.path,
+      ...(parsed.data.name !== undefined ? { name: parsed.data.name } : {}),
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return errorResponse(`connector_folder_put_to_library failed: ${message}`);
   }
 
   if (!result.ok) {

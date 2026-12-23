@@ -9,11 +9,15 @@
  */
 export {
   connectorInstanceKey,
+  FOLDER_CONNECTOR_IDS,
+  isFolderConnectorId,
   type ConnectionInstance,
   type ConnectorId,
   type ConnectorInstancesChanged,
   type ConnectorScope,
   type ConnectorStatus,
+  type FolderConnectorId,
+  type FolderConnectFailureReason,
 } from './types'
 export {
   CONNECTOR_CATALOG,

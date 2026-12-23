@@ -1821,9 +1821,12 @@ export function computeFileEditAtEligibility(params: {
 }
 
 /**
- * POO-486 U2: per-turn eligibility for the connector tools
- * (connector_feishu_search / connector_feishu_fetch / connector_put_to_library).
- * The POO-196 matrix PLUS the connected verdict:
+ * POO-486 U2 + U1: per-turn eligibility for the connector tools
+ * (connector_feishu_search / connector_feishu_fetch /
+ * connector_put_to_library and the U1 folder trio
+ * connector_folder_read / connector_folder_search /
+ * connector_folder_put_to_library). The POO-196 matrix PLUS the connected
+ * verdict:
  *
  * - the same desktop/hidden/mini matrix as request_user_input — the tools
  *   ride the interactive desktop surface; messaging, automation, headless/CLI
@@ -1831,9 +1834,11 @@ export function computeFileEditAtEligibility(params: {
  * - the session must be bound to the CURRENTLY committed enterprise Product
  *   Space (the runtime fence's active space) — personal-space, unbound and
  *   drifted sessions fail closed;
- * - the session's space must have a CONNECTED Feishu instance (the electron
- *   bridge answers from the connector store; a probe failure reads NOT
- *   connected — never fail open).
+ * - the session's space must have a CONNECTED connector instance — Feishu
+ *   OR any of the four folders (the electron bridge answers from the
+ *   connector store; a probe failure reads NOT connected — never fail
+ *   open). ONE visibility flag carries the group; each call re-judges its
+ *   own connector behind the facade.
  *
  * VISIBILITY only: the facade re-judges the connection state and the project
  * binding on every call (per-call re-authorization).
@@ -1845,10 +1850,12 @@ export function computeConnectorToolsEligibility(params: {
   origin: import('@polo-ai/shared/protocol').SessionOrigin | undefined
   sessionProductSpaceId: string | null | undefined
   activeProductSpaceId: string | null | undefined
-  /** The electron bridge's connected verdict for this account+space. */
+  /** The electron bridge's Feishu connected verdict for this account+space. */
   feishuConnected: boolean
+  /** POO-486 U1: the bridge's any-folder-connected verdict (default false). */
+  folderConnected?: boolean
 }): boolean {
-  if (!params.feishuConnected) return false
+  if (!params.feishuConnected && !params.folderConnected) return false
   if (!params.sessionProductSpaceId || params.sessionProductSpaceId !== params.activeProductSpaceId) return false
   return computeRequestUserInputEligibility(params.invocationSource, params.hidden, params.isMini, params.origin)
 }
@@ -13473,9 +13480,15 @@ export class SessionManager implements ISessionManager {
       if (agent.allowProjectContext !== allowProjectContextNow) {
         agent.allowProjectContext = allowProjectContextNow
       }
-      // POO-486 U2: the connector tools ride the same per-turn matrix plus the
-      // connected verdict for THIS session's account+space (the electron
-      // bridge; a missing bridge or empty scope reads NOT connected).
+      // POO-486 U2 + U1: the connector tools ride the same per-turn matrix
+      // plus the connected verdict for THIS session's account+space (the
+      // electron bridge; a missing bridge or empty scope reads NOT
+      // connected). ONE visibility flag covers Feishu AND the folders —
+      // each call re-judges its own connector behind the facade.
+      const connectorScope = {
+        accountId: managed.accountId ?? getRuntimeActiveProductSpaceScope()?.accountId ?? '',
+        productSpaceId: managed.productSpaceId ?? '',
+      }
       const allowConnectorToolsNow = computeConnectorToolsEligibility({
         invocationSource,
         hidden: managed.hidden,
@@ -13485,10 +13498,10 @@ export class SessionManager implements ISessionManager {
         activeProductSpaceId: getRuntimeActiveProductSpace(),
         feishuConnected: this.connectorToolsDataPlane !== null
           && !!managed.productSpaceId
-          && this.connectorToolsDataPlane.feishuConnected({
-            accountId: managed.accountId ?? getRuntimeActiveProductSpaceScope()?.accountId ?? '',
-            productSpaceId: managed.productSpaceId,
-          }),
+          && this.connectorToolsDataPlane.feishuConnected(connectorScope),
+        folderConnected: this.connectorToolsDataPlane !== null
+          && !!managed.productSpaceId
+          && this.connectorToolsDataPlane.folderConnected(connectorScope),
       })
       if (agent.allowConnectorTools !== allowConnectorToolsNow) {
         agent.allowConnectorTools = allowConnectorToolsNow

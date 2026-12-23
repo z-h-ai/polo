@@ -100,4 +100,19 @@ describe('connector instance storage', () => {
     // Nothing was written by the failed upserts.
     expect(readConnectorInstances(ACCOUNT_A, SPACE_1).map(row => row.connectorId).sort()).toEqual(['feishu', 'folder-desktop'])
   })
+
+  it('persists the folder root path (U1 folder-custom survives a restart) and drops it on disconnect', () => {
+    upsertConnectorInstance(ACCOUNT_A, SPACE_2, instance('folder-custom', 'connected', { path: '/Users/x/项目资料' }))
+    const stored = readConnectorInstances(ACCOUNT_A, SPACE_2).find(row => row.connectorId === 'folder-custom')
+    expect(stored?.path).toBe('/Users/x/项目资料')
+
+    // A wrong-typed path is a caller bug and throws (strict write path).
+    expect(() => upsertConnectorInstance(ACCOUNT_A, SPACE_2, instance('folder-custom', 'connected', { path: 42 } as unknown as Partial<ConnectionInstance>))).toThrow()
+
+    // 断开 = 清状态: the row (and the stored path with it) disappears; nothing
+    // else in the account file is touched.
+    const after = removeConnectorInstance(ACCOUNT_A, SPACE_2, 'folder-custom')
+    expect(after.map(row => row.connectorId)).toEqual(['feishu'])
+    expect(after.some(row => row.path !== undefined)).toBe(false)
+  })
 })

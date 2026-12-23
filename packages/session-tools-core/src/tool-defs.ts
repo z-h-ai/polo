@@ -62,17 +62,30 @@ import {
   handleEmitTaskEvent,
 } from './handlers/task-events.ts';
 import { handleProjectContextSearch, handleProjectContextRead, handleProjectContextSuggest, handleProposeProjectSkill, handleProposeProjectPrompt, handleInspectProjectSkill, handleInstallProjectSkill, handleUploadProjectFiles, handleProjectContextGrep, handleProjectContextReadLines } from './handlers/project-context.ts';
-// POO-486 U2: the Feishu connector tools (leaf module + handlers).
+// POO-486 U2 + U1: the connector tools (leaf module + handlers).
 import {
   CONNECTOR_FEISHU_SEARCH_TOOL_NAME,
   CONNECTOR_FEISHU_FETCH_TOOL_NAME,
   CONNECTOR_PUT_TO_LIBRARY_TOOL_NAME,
+  CONNECTOR_FOLDER_READ_TOOL_NAME,
+  CONNECTOR_FOLDER_SEARCH_TOOL_NAME,
+  CONNECTOR_FOLDER_PUT_TO_LIBRARY_TOOL_NAME,
   CONNECTOR_TOOL_NAME_SET,
   ConnectorFeishuSearchArgsSchema,
   ConnectorFeishuFetchArgsSchema,
   ConnectorPutToLibraryArgsSchema,
+  ConnectorFolderReadArgsSchema,
+  ConnectorFolderSearchArgsSchema,
+  ConnectorFolderPutToLibraryArgsSchema,
 } from './connector-tools-types.ts';
-import { handleConnectorFeishuSearch, handleConnectorFeishuFetch, handleConnectorPutToLibrary } from './handlers/connector-tools.ts';
+import {
+  handleConnectorFeishuSearch,
+  handleConnectorFeishuFetch,
+  handleConnectorPutToLibrary,
+  handleConnectorFolderRead,
+  handleConnectorFolderSearch,
+  handleConnectorFolderPutToLibrary,
+} from './handlers/connector-tools.ts';
 import { ProjectContextSearchArgsSchema, ProjectContextReadArgsSchema, ProjectContextSuggestArgsSchema, ProposeProjectSkillArgsSchema, ProposeProjectPromptArgsSchema, InspectProjectSkillArgsSchema, InstallProjectSkillArgsSchema, UploadProjectFilesArgsSchema, ProjectContextGrepArgsSchema, ProjectContextReadLinesArgsSchema, PROPOSE_PROJECT_SKILL_TOOL_NAME, PROPOSE_PROJECT_PROMPT_TOOL_NAME, INSPECT_PROJECT_SKILL_TOOL_NAME, INSTALL_PROJECT_SKILL_TOOL_NAME, UPLOAD_PROJECT_FILES_TOOL_NAME, PROJECT_CONTEXT_GREP_TOOL_NAME, PROJECT_CONTEXT_READ_LINES_TOOL_NAME, PROJECT_CONTEXT_TOOL_NAME_SET } from './project-context-types.ts';
 // POO-450 U6: the file-editor session tools — schemas + facade contract live
 // in the dependency-free file-edit-types.ts (shared protocol shapes are
@@ -1374,6 +1387,23 @@ The full readable text comes back as markdown (title and source link included wh
 
 \`kind\` selects the form: \`document\` files a read-only markdown COPY of the doc (full text lands in the library, tagged as coming from Feishu); \`sheet\` or \`file\` creates a placeholder entry with the title and a「在飞书中查看」back-link instead (the content stays in Feishu). \`name\` is the library display name; \`source_ref\` is the doc URL from search/fetch. A same-name item is overwritten as a NEW VERSION (recorded) — the call never stalls waiting for a conflict decision.`,
 
+  // POO-486 U1: the local-folder connector tools. ONLY available when the
+  // session's space has a CONNECTED folder instance (下载/桌面/文稿/其他) —
+  // that gate rides the description (惯例：门控描述内嵌) so the model
+  // explains the unavailability instead of retrying; the paths themselves
+  // stay fenced inside the connected folders main-side.
+  connector_folder_read: `Read ONE file or list ONE directory inside the user's CONNECTED folder (下载 / 桌面 / 文稿 / 其他文件夹). 仅当对应文件夹已连接时可用：this tool ONLY exists in sessions whose space has at least one connected folder; when none is, tell the user to connect a folder on the connectors page — do not retry.
+
+\`path\` accepts an ABSOLUTE path inside any connected folder, or a path relative to the first connected folder's root; omit it to list the root. The result's header lists every connected folder with its absolute path — use those to address the others. A directory answer is a bounded listing; a file answer is its text content (binary files and files over 50MB are reported, not read). The path MUST stay inside a connected folder — anything else (including \.\. escapes or other user directories) is refused; never fabricate entries that were not returned.`,
+
+  connector_folder_search: `Search file names AND text content under ONE directory of the user's CONNECTED folder (下载 / 桌面 / 文稿 / 其他文件夹). 仅当对应文件夹已连接时可用：ONLY in sessions whose space has at least one connected folder; when none is, tell the user to connect a folder on the connectors page — do not retry.
+
+\`query\` is matched case-insensitively as a substring (file names, and the first matching line of text files ≤1MB); \`path\` scopes the walk (absolute inside a connected folder, or relative to the first connected root; omitted = the root). Dot-directories, node_modules, directory symlinks and binary files are skipped. Returns up to 20 hits with relative paths and snippets — read the full file with \`connector_folder_read\` using the given absolute path. The search never leaves the connected folder; never invent hits that were not returned.`,
+
+  connector_folder_put_to_library: `Archive ONE file from the user's CONNECTED folder into the CURRENT project's library so the whole team can read it. 仅当对应文件夹已连接时可用：ONLY in sessions whose space has at least one connected folder; and it only works INSIDE a project session — outside one it answers with a hint instead of writing anything.
+
+\`path\` is the file inside a connected folder (absolute, or relative to the first connected root); \`name\` optionally renames it in the library (defaults to the file's own name). The library copy is tagged as coming from the folder; a same-name item is overwritten as a NEW VERSION (recorded) — the call never stalls waiting for a conflict decision. Files over 50MB are refused.`,
+
 } as const;
 
 // ============================================================
@@ -1568,6 +1598,14 @@ export const SESSION_TOOL_DEFS: SessionToolDef[] = [
   { name: CONNECTOR_FEISHU_SEARCH_TOOL_NAME, description: TOOL_DESCRIPTIONS.connector_feishu_search, inputSchema: ConnectorFeishuSearchArgsSchema, executionMode: 'registry', safeMode: 'allow', readOnly: true, handler: handleConnectorFeishuSearch },
   { name: CONNECTOR_FEISHU_FETCH_TOOL_NAME, description: TOOL_DESCRIPTIONS.connector_feishu_fetch, inputSchema: ConnectorFeishuFetchArgsSchema, executionMode: 'registry', safeMode: 'allow', readOnly: true, handler: handleConnectorFeishuFetch },
   { name: CONNECTOR_PUT_TO_LIBRARY_TOOL_NAME, description: TOOL_DESCRIPTIONS.connector_put_to_library, inputSchema: ConnectorPutToLibraryArgsSchema, executionMode: 'registry', safeMode: 'block', readOnly: false, handler: handleConnectorPutToLibrary },
+  // POO-486 U1: the local-folder connector tools — the SAME visibility group
+  // as the Feishu trio (allowConnectorTools; each call re-judges its own
+  // connector behind the facade). read/search are read-only lookups
+  // (safe-mode allowed); the put tool OPENS a write into the project library
+  // — safe-mode blocked and NOT readOnly, exactly like connector_put_to_library.
+  { name: CONNECTOR_FOLDER_READ_TOOL_NAME, description: TOOL_DESCRIPTIONS.connector_folder_read, inputSchema: ConnectorFolderReadArgsSchema, executionMode: 'registry', safeMode: 'allow', readOnly: true, handler: handleConnectorFolderRead },
+  { name: CONNECTOR_FOLDER_SEARCH_TOOL_NAME, description: TOOL_DESCRIPTIONS.connector_folder_search, inputSchema: ConnectorFolderSearchArgsSchema, executionMode: 'registry', safeMode: 'allow', readOnly: true, handler: handleConnectorFolderSearch },
+  { name: CONNECTOR_FOLDER_PUT_TO_LIBRARY_TOOL_NAME, description: TOOL_DESCRIPTIONS.connector_folder_put_to_library, inputSchema: ConnectorFolderPutToLibraryArgsSchema, executionMode: 'registry', safeMode: 'block', readOnly: false, handler: handleConnectorFolderPutToLibrary },
   // POO-356 Plan A Step 3a: the use_tool dispatcher entry — the ONE invocation
   // gate for on-demand tools delivered without a header mutation. Registered
   // ONLY when the caller passes includeUseTool: true (wired in the Pi host to
@@ -1638,13 +1676,18 @@ export interface SessionToolFilterOptions {
    */
   allowProjectContext?: boolean;
   /**
-   * POO-486 U2: only a turn whose session's CURRENT space has a CONNECTED
-   * Feishu instance exposes connector_feishu_search / connector_feishu_fetch /
-   * connector_put_to_library. Fail-closed by default — the session layer sets
-   * this per turn (drift-detected like the other capability flags); messaging,
-   * automation, headless/CLI, hidden/mini and not-connected turns all fail
-   * closed. The per-call facade (SessionToolContext.getConnectorTools) is the
-   * second gate — this flag is only tool VISIBILITY.
+   * POO-486 U2 + U1: only a turn whose session's CURRENT space has a CONNECTED
+   * connector instance (Feishu, or any of the four folders) exposes the
+   * connector tools (connector_feishu_search / connector_feishu_fetch /
+   * connector_put_to_library / connector_folder_read /
+   * connector_folder_search / connector_folder_put_to_library). ONE flag
+   * carries the whole group; each call re-judges ITS OWN connector's
+   * connection behind the per-call facade (SessionToolContext
+   * .getConnectorTools), so a visible-but-not-connected tool answers with the
+   * connect hint instead of content. Fail-closed by default — the session
+   * layer sets this per turn (drift-detected like the other capability
+   * flags); messaging, automation, headless/CLI, hidden/mini and
+   * not-connected turns all fail closed. This flag is only tool VISIBILITY.
    */
   allowConnectorTools?: boolean;
   /**
@@ -1766,8 +1809,9 @@ export function getSessionToolDefs(options?: SessionToolFilterOptions): SessionT
     if (!allowProjectContext && PROJECT_CONTEXT_TOOL_NAME_SET.has(def.name)) {
       return false;
     }
-    // POO-486 U2: the Feishu connector tools stay hidden unless the caller
-    // opted in for this turn (feishu connected for the session's space).
+    // POO-486 U2 + U1: the connector tools (Feishu trio + folder trio) stay
+    // hidden unless the caller opted in for this turn (a connector connected
+    // for the session's space); each call re-judges its own connector.
     if (!allowConnectorTools && CONNECTOR_TOOL_NAME_SET.has(def.name)) {
       return false;
     }

@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useTranslation } from 'react-i18next'
+import { toast } from 'sonner'
 import type { ConnectionInstance, ConnectorId } from '@polo-ai/shared/connectors'
 import { useOptionalProductSpaceContext } from '@/context/ProductSpaceContext'
 
@@ -13,16 +15,22 @@ import { useOptionalProductSpaceContext } from '@/context/ProductSpaceContext'
  * scope switch. A missing ProductSpace context (legacy local-account window,
  * isolated test mounts) degrades to an empty idle view, never to fabricated
  * rows.
+ *
+ * POO-486 U1: a failed folder connect rides the push's `lastConnectFailure`
+ * and surfaces ONE explanatory toast (授权拒绝 / 超时 / 目录不存在) — the
+ * card itself just returns to「未连接」.
  */
 export interface ConnectorsApi {
   /** Non-idle instances of the CURRENT scope ('connecting'/'connected'). */
   instances: ConnectionInstance[]
   loading: boolean
-  connect: (connectorId: ConnectorId) => Promise<void>
+  /** U1: folder-custom passes the user-picked directory via options.folderPath. */
+  connect: (connectorId: ConnectorId, options?: { folderPath?: string }) => Promise<void>
   disconnect: (connectorId: ConnectorId) => Promise<void>
 }
 
 export function useConnectors(): ConnectorsApi {
+  const { t } = useTranslation()
   const spaceContext = useOptionalProductSpaceContext()
   const accountId = spaceContext?.accountId ?? null
   const productSpaceId = spaceContext?.activeProductSpaceId ?? null
@@ -73,22 +81,32 @@ export function useConnectors(): ConnectorsApi {
     }
   }, [accountId, productSpaceId, refresh])
 
-  // Live sync: only THIS scope's transitions are applied.
+  // Live sync: only THIS scope's transitions are applied. A folder connect
+  // that ended in denial/timeout/missing path surfaces one honest toast.
   useEffect(() => {
     const off = window.electronAPI?.onConnectorsChanged?.((update) => {
       const scope = scopeRef.current
       if (!scope) return
       if (update.accountId !== scope.accountId || update.productSpaceId !== scope.productSpaceId) return
       setInstances(Array.isArray(update.instances) ? update.instances : [])
+      const failure = update.lastConnectFailure
+      if (failure) {
+        const key = failure.reason === 'user_denied'
+          ? 'connector.folder.fail.userDenied'
+          : failure.reason === 'timeout'
+            ? 'connector.folder.fail.timeout'
+            : 'connector.folder.fail.pathMissing'
+        toast.error(t(key))
+      }
     })
     return off
-  }, [])
+  }, [t])
 
-  const connect = useCallback(async (connectorId: ConnectorId): Promise<void> => {
+  const connect = useCallback(async (connectorId: ConnectorId, options?: { folderPath?: string }): Promise<void> => {
     if (!scopeRef.current) return
     // The transition itself arrives via connectors:changed (and the direct
     // return value is only a same-tick backstop for a dropped push).
-    const instance = await window.electronAPI.connectorsConnect(connectorId)
+    const instance = await window.electronAPI.connectorsConnect(connectorId, options)
     const scope = scopeRef.current
     if (instance && scope) {
       setInstances(current => {

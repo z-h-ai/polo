@@ -47,9 +47,13 @@ export function isFeishuConnected(accountId: string, productSpaceId: string): bo
 /**
  * The server-core bridge. Every method re-reads the CURRENT store state —
  * nothing caches the connected verdict, so a disconnect mid-session stops
- * resolving on the next call.
+ * resolving on the next call. Returns only the Feishu HALF of the plane —
+ * the boot composes it with the U1 folder half (folder-data-plane.ts).
  */
-export function createFeishuConnectorDataPlane(): ConnectorToolsDataPlane {
+export function createFeishuConnectorDataPlane(): Pick<
+  ConnectorToolsDataPlane,
+  'feishuConnected' | 'feishuSearch' | 'feishuFetchDocument'
+> {
   const driver = getFeishuConnectorDriver()
   return {
     feishuConnected: ({ accountId, productSpaceId }) => isFeishuConnected(accountId, productSpaceId),

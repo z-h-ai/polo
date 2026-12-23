@@ -14,7 +14,7 @@
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
-import { CONNECTOR_CATALOG, type ConnectorId } from '@polo-ai/shared/connectors'
+import { CONNECTOR_CATALOG, isFolderConnectorId, type ConnectorId } from '@polo-ai/shared/connectors'
 import { useConnectors } from '@/hooks/useConnectors'
 import { ConnectCard } from './ConnectCard'
 import { WechatConnectModal } from './WechatConnectModal'
@@ -29,10 +29,21 @@ export function ConnectorMarketView() {
 
   const handleConnect = async (id: ConnectorId): Promise<void> => {
     try {
-      await connect(id)
+      // POO-486 U1: 其他文件夹 first asks WHICH directory to connect — the
+      // existing native folder dialog; a cancel aborts the connect quietly.
+      let folderPath: string | undefined
+      if (id === 'folder-custom') {
+        const picked = await window.electronAPI?.openFolderDialog?.()
+        if (!picked) return
+        folderPath = picked
+      }
+      await connect(id, folderPath ? { folderPath } : undefined)
       // POO-486 U2: Feishu's authorization happens in the SYSTEM browser —
       // tell the user where to go while the card spins「正在连接」.
       if (id === 'feishu') toast.info(t('connector.feishu.authorizeOpening'))
+      // POO-486 U1: folders connect through a reachability probe; on macOS
+      // the FIRST access puts up the system authorization dialog (TCC).
+      if (isFolderConnectorId(id)) toast.info(t('connector.folder.authorizeHint'))
     } catch {
       // The card keeps/returns its previous state; surface the failure
       // honestly (never a fabricated green). The next push or refresh
