@@ -413,21 +413,6 @@ export function FactDetailPanel({ scope, selection, createMode = false, onBack, 
               <span>{t('projectContext.entry.sourceEmpty')}</span>
             ) : current.source.kind === 'session' ? (
               <span>{t('projectContext.entry.sourceFromSession', { title: current.source.title ?? '' })}</span>
-            ) : current.source.kind === 'connector' ? (
-              /* POO-486: connector placeholder — the note names the bundle,
-                  the back-link opens the source doc in the system browser. */
-              <>
-                <span>{current.source.note?.trim() ? current.source.note.trim() : t('projectContext.entry.sourceFromConnector')}</span>
-                <a
-                  href={current.source.url}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="cursor-pointer font-medium text-accent underline underline-offset-2 hover:text-accent/80"
-                  data-testid="pc-fact-detail-view-in-source"
-                >
-                  {t('projectContext.entry.viewInSource')}
-                </a>
-              </>
             ) : (
               <>
                 <span className="min-w-0 truncate">

@@ -1,6 +1,6 @@
 import * as React from 'react'
 import { useTranslation } from 'react-i18next'
-import { Check, ChevronDown, CircleSlash, FileText, MessagesSquare, Plug } from 'lucide-react'
+import { Check, ChevronDown, CircleSlash, FileText, MessagesSquare } from 'lucide-react'
 import { toast } from 'sonner'
 import type { PcAssetDto, PcEntryDto, PcEntrySource } from '@polo-ai/shared/protocol'
 import { PC_ENTRY_BODY_MAX_CHARS, PC_ENTRY_TITLE_MAX_CHARS, PC_LIST_LIMIT_MAX } from '@polo-ai/shared/protocol'
@@ -180,11 +180,8 @@ export function EntryEditor({ scope, entry, onSaved, onCancel, onWriteForbidden 
     ? t('projectContext.entry.sourceEmpty')
     : source.kind === 'session'
       ? t('projectContext.entry.sourceFromSession', { title: source.title ?? '' })
-      : source.kind === 'connector'
-        // POO-486: connector placeholders carry their provenance in `note`.
-        ? (source.note?.trim() ? source.note.trim() : t('projectContext.entry.sourceFromConnector'))
-        : (assetFiles.files.find((file) => file.id === source.assetId)?.name
-          ?? t('projectContext.entry.sourceFromFile', { name: `#${source.assetId.slice(0, 8)}` }))
+      : (assetFiles.files.find((file) => file.id === source.assetId)?.name
+        ?? t('projectContext.entry.sourceFromFile', { name: `#${source.assetId.slice(0, 8)}` }))
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3" data-testid="pc-entry-editor" data-mode={editing ? 'edit' : 'create'}>
@@ -262,15 +259,6 @@ export function EntryEditor({ scope, entry, onSaved, onCancel, onWriteForbidden 
               <StyledDropdownMenuItem disabled data-testid="pc-entry-source-session">
                 <MessagesSquare className="h-3.5 w-3.5" />
                 <span className="flex-1">{t('projectContext.entry.sourceFromSession', { title: source.title ?? '' })}</span>
-                <Check className="h-3.5 w-3.5 text-accent" />
-              </StyledDropdownMenuItem>
-            )}
-            {/* POO-486: a connector placeholder source is preserved the same
-                way — shown, never re-pickable (the connector owns it). */}
-            {source?.kind === 'connector' && (
-              <StyledDropdownMenuItem disabled data-testid="pc-entry-source-connector">
-                <Plug className="h-3.5 w-3.5" />
-                <span className="flex-1">{source.note?.trim() ? source.note.trim() : t('projectContext.entry.sourceFromConnector')}</span>
                 <Check className="h-3.5 w-3.5 text-accent" />
               </StyledDropdownMenuItem>
             )}

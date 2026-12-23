@@ -71,7 +71,16 @@ export interface ConnectorToolsFacadeInput {
 /** The scope-triple message when the tools resolve outside a bound project. */
 const NOT_IN_PROJECT_MESSAGE = '现在无法放进资料库：当前会话不在项目里。请在一个项目会话中再说一次，内容会落到这个项目的资料库。'
 
-/** The source note stamped onto connector-sourced uploads (server-side copy, mirrors 「来自对话」). */
+/**
+ * POO-486 U2 (zero-cross-repo form): the「来自飞书」provenance rides the
+ * EXISTING contract surface only — a 'file'-kind asset with note
+ * 「来自飞书 · <url>」 and a「来自飞书」tag, and placeholder entries with a
+ * null source whose body carries the back-link. The GENERATED admin contract
+ * (owned by the polo-admin repo) only knows file|url|session, so no new kind
+ * is introduced client-side; a dedicated kind would need a polo-admin-side
+ * card first.
+ */
+const CONNECTOR_SOURCE_TAG = '来自飞书'
 const CONNECTOR_SOURCE_NOTE = '来自飞书'
 
 /** Minimal RequestContext for the service path (same discipline as tool-facade). */
@@ -176,11 +185,17 @@ export function createConnectorToolsFacade(input: ConnectorToolsFacadeInput): Co
               sizeBytes,
               checksumSha256,
               mime: 'text/markdown',
-              // A brand-new connector-sourced asset carries the 'connector'
-              // source kind (contract extension) + the「来自飞书」note.
+              // A brand-new connector-sourced asset rides the EXISTING
+              // 'file' source kind — note「来自飞书 · <回源链接>」 plus the
+              //「来自飞书」tag carry the provenance (no contract change).
               ...(binding
                 ? { mode: 'replace' as const, assetId: binding.assetId, expectedRevision: binding.revision }
-                : { mode: 'create' as const, sourceKind: 'connector' as const, sourceNote: CONNECTOR_SOURCE_NOTE }),
+                : {
+                  mode: 'create' as const,
+                  assetSourceKind: 'file' as const,
+                  sourceNote: `${CONNECTOR_SOURCE_NOTE} · ${put.sourceRef}`,
+                  tags: [CONNECTOR_SOURCE_TAG],
+                }),
             },
           )
           if (!result.ok) {
@@ -203,8 +218,11 @@ export function createConnectorToolsFacade(input: ConnectorToolsFacadeInput): Co
       }
 
       // Sheets / attachments: a placeholder entry with the back-link — the
-      // content stays in Feishu (spec §5.4 second form).
-      const body = `在飞书中查看：${put.sourceRef}`
+      // content stays in Feishu (spec §5.4 second form). Zero-cross-repo:
+      // the entry source stays null (the GENERATED contract knows only
+      // session|asset); the「来自飞书」label and the back-link live in the
+      // body, back-link on the first line.
+      const body = `${put.sourceRef}\n来自飞书 · 在飞书中查看`
       try {
         const result = await pcCreateEntry(
           deps as Parameters<typeof pcCreateEntry>[0],
@@ -216,7 +234,7 @@ export function createConnectorToolsFacade(input: ConnectorToolsFacadeInput): Co
             input: {
               title: put.name,
               body,
-              source: { kind: 'connector', url: put.sourceRef, note: CONNECTOR_SOURCE_NOTE },
+              source: null,
             },
           },
         )

@@ -192,7 +192,7 @@ export const PcUploadFileInputSchema = z.object({
   name: nonBlank(512),
   tags: z.array(z.string().min(1).max(64)).max(8).default([]),
   source: z.object({
-    kind: z.enum(['file', 'url', 'session', 'connector']),
+    kind: z.enum(['file', 'url', 'session']),
     note: z.string().max(512).optional(),
   }).strict().optional(),
   sizeBytes: z.number().int().min(1),
