@@ -87,8 +87,13 @@ export interface ISessionManager {
    * 真机验证过的 leak-fix chain). Each registration carries a FRESH token so
    * out-of-order shell events resolve independently — the CAS clear of the
    * old token can never hurt the successor's binding.
+   * POO-467 整合修复: `webContentsId` (from the RPC context) records the
+   * token's OWNING WINDOW — the bell's attention layer requires that window
+   * to hold focus (失焦＝不看了); the ownership return chain never reads it.
+   * Null/undefined (headless callers) keeps the legacy "registered = viewed"
+   * semantics.
    */
-  setActiveViewingSession(sessionId: string, workspaceId: string, token: string): void
+  setActiveViewingSession(sessionId: string, workspaceId: string, token: string, webContentsId?: number | null): void
   /**
    * Session-scoped token CAS clear: only removes the binding when `token` is
    * currently bound to `sessionId` in `workspaceId`.

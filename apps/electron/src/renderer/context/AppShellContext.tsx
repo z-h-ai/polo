@@ -202,11 +202,14 @@ export interface AppShellContextType {
   onSetActiveViewingSession: (sessionId: string, token: string) => void
   /**
    * Viewing left: scoped token CAS clear + hands the runtime back.
-   * POO-467 (A5): the window/panel STOPPED looking at this session — chat
-   * page unmount, window blur, or the chat panel losing focus. Complements
-   * onSetActiveViewingSession: without the clear, a conversation left
-   * mid-reading stays "viewing" forever and its next completion never rings
-   * the bell (BUG-032 fake unread).
+   * POO-467 (A5): the shell STOPPED DISPLAYING this session — view switch,
+   * tab leave, teardown (the effect above reacts to `viewedSessionId`).
+   * Complements onSetActiveViewingSession: without the clear, a conversation
+   * left mid-reading stays "viewing" forever and its next completion never
+   * rings the bell (BUG-032 fake unread). Window blur is deliberately NOT a
+   * clear (blur ≠ leave; the token stays bound) — the bell's 失焦＝不看了
+   * answer is the main process's window-focus attention layer instead
+   * (整合修复: token 活 且 所属窗口有焦点).
    */
   onClearActiveViewingSession: (sessionId: string, token: string) => void
   onSessionStatusChange: (sessionId: string, state: SessionStatus) => void

@@ -431,6 +431,12 @@ const MAX_ADMIN_REMEMBER_MINUTES = 60
 const MAX_ANNOTATIONS_PER_MESSAGE = 200
 const MAX_ANNOTATION_JSON_BYTES = 32 * 1024
 
+// POO-467 整合修复: the late-set tombstone is a bounded LRU — 200 dead
+// registrations is far beyond any real leave/rebind burst (one chat view
+// change mints exactly one token), so an evicted entry means the token is
+// minutes-old history, not a live race.
+const VIEWING_TOKEN_TOMBSTONE_CAP = 200
+
 // Window during which fs.watch metadata-revert events from our own atomic write
 // are ignored, so the watcher does not roll back the in-memory mutation we
 // just persisted. See onSessionMetadataChange.
@@ -3260,8 +3266,34 @@ export class SessionManager implements ISessionManager {
    * independent registration, so a stale clear can never clobber a successor
    * binding and a same-view late set cannot resurrect a cleared binding
    * (per-client RPC ordering puts the clear after its own set).
+   *
+   * POO-467 整合修复 (attention vs ownership): the value also records the
+   * OWNING WINDOW (`webContentsId`, carried by the setActiveViewing RPC
+   * context). Ownership is the token itself (the leak-fix return chain reads
+   * only the bindings); ATTENTION — what the bell's isSessionBeingViewed
+   * answers — additionally requires the owning window to hold focus
+   * (spec 补充二: 失焦＝不看了). A registration whose caller carries no
+   * window (headless/test callers) keeps the legacy "registered = viewed"
+   * semantics.
    */
-  private activeViewingTokens: Map<string, { sessionId: string; workspaceId: string }> = new Map()
+  private activeViewingTokens: Map<string, { sessionId: string; workspaceId: string; webContentsId?: number }> = new Map()
+  /**
+   * POO-467 整合修复 (attention layer): the windows currently holding focus,
+   * pushed by the host window-manager's focus/blur/closed events
+   * (setWindowFocused). A window-bound viewing token means "the user is
+   * looking at that conversation" ONLY while its window is in here.
+   */
+  private focusedWindowIds: Set<number> = new Set()
+  /**
+   * POO-467 整合修复 (late-set tombstone): tokens whose registration ENDED in
+   * a clear. Tokens are single-registration (the shell mints a fresh one per
+   * view change and set precedes clear per token), so once a clear for a
+   * token has arrived, ANY later set for the same token is an out-of-order
+   * replay — the loadMessagesFromDisk async window in the setActiveViewing
+   * RPC can park a set between its clear and its own binding — and must not
+   * resurrect a dead registration. Bounded LRU (oldest entry evicted).
+   */
+  private clearedViewingTokens: Map<string, true> = new Map()
   /** Coordinates startup initialization waiters from IPC handlers. */
   private initGate = new InitGate()
   // O(1) index: taskId → sessionId for background task output lookup (avoids O(n) session scan)
@@ -10904,15 +10936,33 @@ export class SessionManager implements ISessionManager {
    * POO-467 (M3 review, adapted to the token model): when this registration
    * CHANGES which session the token shows, the viewed set moved — the newly
    * watched conversation must leave the bell at once, so re-broadcast.
+   * POO-467 整合修复 (attention vs ownership): `webContentsId` records the
+   * OWNING WINDOW so the bell can require the window to hold focus (失焦＝
+   * 不看了); the ownership return chain below never reads it. A caller with
+   * no window (null/undefined — headless and the pre-existing tests) keeps
+   * the legacy "registered = viewed" semantics.
    */
-  setActiveViewingSession(sessionId: string, workspaceId: string, token: string): void {
+  setActiveViewingSession(sessionId: string, workspaceId: string, token: string, webContentsId?: number | null): void {
     // [leak fix] observability (真机排查): every registration reaching the main
     // process is logged with the token prefix so leave/rebind sequences can be
     // reconstructed from logs.
     sessionLog.debug(`[viewing-token] set sessionId=${sessionId} token=${token.slice(0, 8)} workspace=${workspaceId}`)
+    // POO-467 整合修复 (late-set tombstone): the registration already ended in
+    // a clear — an out-of-order replay (the setActiveViewing RPC parks its set
+    // behind the getSession/loadMessagesFromDisk await while the clear lands)
+    // must neither resurrect this binding nor displace the successor. The
+    // shell mints a fresh token per registration, so ignoring is lossless.
+    if (this.clearedViewingTokens.has(token)) {
+      sessionLog.debug(`[viewing-token] set ignored (tombstoned) token=${token.slice(0, 8)}`)
+      return
+    }
     const previous = this.activeViewingTokens.get(token)
     const moved = previous?.sessionId !== sessionId || previous?.workspaceId !== workspaceId
-    this.activeViewingTokens.set(token, { sessionId, workspaceId })
+    this.activeViewingTokens.set(token, {
+      sessionId,
+      workspaceId,
+      ...(webContentsId != null ? { webContentsId } : {}),
+    })
     if (previous && previous.sessionId !== sessionId) {
       this.handleSessionLostLastViewingToken(previous.sessionId)
     }
@@ -10957,6 +11007,12 @@ export class SessionManager implements ISessionManager {
    * still resolves independently and Y is never touched.
    * POO-467 (M3 review, adapted): an EFFECTIVE clear moves the viewed set —
    * the conversation nobody watches rings again, so re-broadcast.
+   * POO-467 整合修复 (late-set tombstone): the tombstone is written on EVERY
+   * arrival of this clear for `token` — matched or not. A CAS miss is either
+   * a stale replay or the loadMessagesFromDisk async window (the matching
+   * set is still parked behind its getSession await): both mean the
+   * registration is over, so a late set for the same token must bind
+   * nothing. Tokens are never reused (fresh per registration).
    */
   clearActiveViewingSession(token: string, scopedSessionId: string, workspaceId: string): void {
     const bound = this.activeViewingTokens.get(token)
@@ -10965,6 +11021,7 @@ export class SessionManager implements ISessionManager {
     // CAS misses — the matched flag distinguishes real leaves from stale/no-op
     // events when reconstructing a leave/rebind sequence from logs.
     sessionLog.debug(`[viewing-token] clear sessionId=${scopedSessionId} token=${token.slice(0, 8)} workspace=${workspaceId} matched=${matched}`)
+    this.tombstoneViewingToken(token)
     if (!matched) return
     this.activeViewingTokens.delete(token)
     this.handleSessionLostLastViewingToken(scopedSessionId)
@@ -10985,6 +11042,7 @@ export class SessionManager implements ISessionManager {
     for (const [token, bound] of [...this.activeViewingTokens]) {
       if (bound.workspaceId !== workspaceId) continue
       this.activeViewingTokens.delete(token)
+      this.tombstoneViewingToken(token)
       cleared++
       this.handleSessionLostLastViewingToken(bound.sessionId)
     }
@@ -10992,12 +11050,56 @@ export class SessionManager implements ISessionManager {
     if (cleared > 0) this.emitNotificationCenterChanged()
   }
 
+  /** POO-467 整合修复: record a dead registration (bounded LRU). */
+  private tombstoneViewingToken(token: string): void {
+    this.clearedViewingTokens.delete(token) // refresh LRU recency
+    this.clearedViewingTokens.set(token, true)
+    if (this.clearedViewingTokens.size > VIEWING_TOKEN_TOMBSTONE_CAP) {
+      const oldest = this.clearedViewingTokens.keys().next().value
+      if (oldest !== undefined) this.clearedViewingTokens.delete(oldest)
+    }
+  }
+
   /**
-   * Check if a session is currently being viewed by the user
+   * POO-467 整合修复 (attention vs ownership): the host window-manager pushes
+   * focus/blur transitions here (window closed arrives as focused=false —
+   * attention gone; the tokens themselves stay registered, the leak-fix
+   * return chain is untouched). Every EFFECTIVE change re-broadcasts the
+   * bell aggregate — M3 semantics for the focus dimension: blurring (or
+   * closing) the window makes the conversation nobody is looking at ring
+   * again at once, re-focusing restores the silence.
+   */
+  setWindowFocused(webContentsId: number, focused: boolean): void {
+    const before = this.focusedWindowIds.has(webContentsId)
+    if (focused === before) return
+    if (focused) this.focusedWindowIds.add(webContentsId)
+    else this.focusedWindowIds.delete(webContentsId)
+    sessionLog.debug(`[window-focus] webContents=${webContentsId} focused=${focused}`)
+    this.emitNotificationCenterChanged()
+  }
+
+  /**
+   * Check if a session is currently being viewed by the user.
+   *
+   * POO-467 整合修复 (attention vs ownership): "being viewed" now splits —
+   * OWNERSHIP is the live token (this map, feeding the leak-fix return
+   * chain); ATTENTION additionally requires the token's OWNING WINDOW to
+   * hold focus (spec 补充二: 失焦＝不看了; spec :76: 切走/失焦→红铃铛; spec
+   * :84: 关窗后跑完也要提醒). A window-bound token whose window is blurred
+   * or closed keeps its ownership (the handback chain still sees it) but no
+   * longer counts as watched — the unread state machine and the bell
+   * aggregate treat the conversation as unwatched, so a completion marks
+   * unread and the reminder fact leaves with isViewing=false (the host's
+   * decider turns that into a system notification when no Polo window is
+   * focused). Registrations without a window claim (null/undefined —
+   * headless callers and the pre-existing tests) keep the legacy
+   * "registered = viewed" semantics.
    */
   private isSessionBeingViewed(sessionId: string, workspaceId: string): boolean {
     for (const bound of this.activeViewingTokens.values()) {
-      if (bound.sessionId === sessionId && bound.workspaceId === workspaceId) return true
+      if (bound.sessionId !== sessionId || bound.workspaceId !== workspaceId) continue
+      if (bound.webContentsId === undefined) return true
+      if (this.focusedWindowIds.has(bound.webContentsId)) return true
     }
     return false
   }
@@ -11582,12 +11684,17 @@ export class SessionManager implements ISessionManager {
    *  runs the same leave boundary as the shell's own CAS clear (runtime
    *  handback when the session loses its LAST token), and any effective
    *  removal re-broadcasts the bell aggregate (M3: the conversation nobody
-   *  watches rings again). */
+   *  watches rings again).
+   *  NOTE (整合修复 review): production has NO caller — only the tests
+   *  below exercise it (the shell's per-token CAS clear and the workspace
+   *  switch cover the live paths). Kept for interface stability and as the
+   *  session-scoped bulk clear the A5 stale-clear guard is pinned against. */
   clearActiveViewingSessionFor(sessionId: string, workspaceId: string): void {
     let cleared = 0
     for (const [token, bound] of [...this.activeViewingTokens]) {
       if (bound.sessionId !== sessionId || bound.workspaceId !== workspaceId) continue
       this.activeViewingTokens.delete(token)
+      this.tombstoneViewingToken(token)
       cleared++
       this.handleSessionLostLastViewingToken(sessionId)
     }
@@ -15032,7 +15139,7 @@ export class SessionManager implements ISessionManager {
         // enters the notification center — spec rule: a conversation the
         // user is looking at does not ring the bell).
         await this.markSessionRead(sessionId)
-      if (!current()) return
+        if (!current()) return
       } else {
         // User is not watching - mark as unread for NEW badge, and record
         // WHAT happened (lastFresh) so the bell panel shows the event

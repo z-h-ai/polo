@@ -1408,6 +1408,20 @@ app.whenReady().then(async () => {
       oauthFlowStore = instance.oauthFlowStore
       moduleSink = instance.wsServer.push.bind(instance.wsServer)
       moduleClientResolver = resolveClientId
+
+      // POO-467 整合修复 (失焦＝不看了): window focus/blur/closed drive the
+      // session layer's attention set — the bell answers 「token 活 且 所属
+      // 窗口有焦点」(spec 补充二/:76/:84). Ownership is untouched: a closed
+      // window only drops the ATTENTION, the token return chain still sees
+      // its registrations. Seed the CURRENT focus state — windows focused
+      // before the bootstrap resolved recorded themselves in the
+      // window-manager's own set (the listener above was not wired yet).
+      windowManager?.setWindowFocusListener((webContentsId, focused) => {
+        instance.sessionManager.setWindowFocused(webContentsId, focused)
+      })
+      for (const focusedId of windowManager?.getFocusedWindowIds() ?? []) {
+        instance.sessionManager.setWindowFocused(focusedId, true)
+      }
       // POO-265 U3b: endpoint for the overlay capsule's loopback invoker
       // (browser-overlay-control) — same instance fields the admin resume
       // check uses.

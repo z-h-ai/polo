@@ -2800,13 +2800,19 @@ export default function App() {
   }, [updateSessionById, windowWorkspaceId])
 
   /**
-   * POO-467 (A5): the window/panel stopped looking at the session — in the
+   * POO-467 (A5): the window/panel stopped displaying the session — in the
    * token model this is the shell-owned clear when the displayed chat view
    * moves off the session (view switch, tab leave, teardown). Main process
    * CASes the clear against the token's own binding, so a stale clear can
    * never clobber the conversation the user just switched to. No optimistic
    * hasUnread flip: leaving a conversation does not make it unread; the bell
    * only learns about it when something actually happens.
+   * 注意力/所有权分工 (整合修复): this clear is the shell's display boundary
+   * only — window blur/close never come through here. Blur is handled
+   * main-side by the window-focus attention layer (the bell answers
+   * 「token 活 且 所属窗口有焦点」), while the token itself stays bound for
+   * the ownership return chain until the next set/clear or workspace
+   * switch.
    */
   const handleClearActiveViewingSession = useCallback((sessionId: string, token: string) => {
     window.electronAPI.sessionCommand(sessionId, { type: 'clearActiveViewing', sessionId, token, workspaceId: windowWorkspaceId ?? '' }).catch(() => {})

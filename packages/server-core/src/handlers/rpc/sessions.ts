@@ -921,7 +921,11 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
         // each view's registration carries its own fresh token and the CAS
         // clear resolves per-token, so a stale set cannot resurrect a
         // cleared binding (same-view events are ordered per client).
-        return sessionManager.setActiveViewingSession(sessionId, command.workspaceId, command.token)
+        // POO-467 整合修复: the caller's webContentsId rides along as the
+        // token's OWNING WINDOW — the bell's attention layer (失焦＝不看了)
+        // requires it to hold focus; the ownership return chain never reads
+        // it.
+        return sessionManager.setActiveViewingSession(sessionId, command.workspaceId, command.token, ctx.webContentsId)
       case 'setPermissionMode':
         return sessionManager.setSessionPermissionMode(sessionId, command.mode)
       case 'setThinkingLevel':

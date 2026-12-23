@@ -21,6 +21,7 @@ const SKIPPED_DIRECTORIES = new Set([
   'dist',
   'node_modules',
   'out',
+  'release',
 ])
 
 export interface TranslationReference {

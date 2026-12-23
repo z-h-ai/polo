@@ -106,6 +106,14 @@ export class WindowManager {
   private webviewSecurityInitialized = false
   private newWindowRequests = new Map<number, Promise<NewWindowResult>>()
   private workbenchReadyListeners = new Map<number, Set<() => void>>()
+  // POO-467 整合修复 (失焦＝不看了): windows currently holding focus, kept in
+  // sync by the per-window focus/blur/closed handlers below. The session
+  // layer's attention set is fed from here (setWindowFocusListener) — the
+  // set updates UNCONDITIONALLY, so focus changes that fire before the
+  // server bootstrap wires the listener are never lost (the wiring seeds the
+  // session layer from getFocusedWindowIds).
+  private focusedWindows: Set<number> = new Set()  // webContents.id of focused windows
+  private windowFocusListener: ((webContentsId: number, focused: boolean) => void) | null = null
 
   getWindowLaunchContext(webContentsId: number): WorkbenchWindowContext | null {
     return this.windows.get(webContentsId)?.launchContext ?? null
@@ -643,9 +651,16 @@ export class WindowManager {
 
     // Handle focus/blur to broadcast window focus state
     window.on('focus', () => {
+      // POO-467 整合修复 (失焦＝不看了): feed the session layer's attention
+      // set (window-manager's own tracking is unconditional — the listener
+      // may not be wired yet during bootstrap).
+      this.focusedWindows.add(webContentsId)
+      this.windowFocusListener?.(webContentsId, true)
       this.pushToWindow(window, RPC_CHANNELS.window.FOCUS_STATE, true)
     })
     window.on('blur', () => {
+      this.focusedWindows.delete(webContentsId)
+      this.windowFocusListener?.(webContentsId, false)
       this.pushToWindow(window, RPC_CHANNELS.window.FOCUS_STATE, false)
     })
 
@@ -739,6 +754,13 @@ export class WindowManager {
       nativeTheme.removeListener('updated', themeHandler)
       this.windows.delete(webContentsId)
       this.focusedModeWindows.delete(webContentsId)
+      // POO-467 整合修复 (attention vs ownership): a closed window loses its
+      // ATTENTION — the session layer treats its viewing tokens as unwatched
+      // (spec :84: 关窗后跑完也要提醒). The tokens themselves STAY
+      // registered: the ownership return chain (P0-1 gated handback / quit
+      // fallback) is untouched.
+      this.focusedWindows.delete(webContentsId)
+      this.windowFocusListener?.(webContentsId, false)
       // Re-apply window-title policy — surviving windows revert from workspace
       // name back to app name when the count drops from 2 → 1.
       this.refreshWindowTitles()
@@ -797,6 +819,23 @@ export class WindowManager {
   getWorkspaceForWindow(webContentsId: number): string | null {
     const managed = this.windows.get(webContentsId)
     return managed?.workspaceId ?? this.auxiliaryRenderers.get(webContentsId)?.workspaceId ?? null
+  }
+
+  /**
+   * POO-467 整合修复 (失焦＝不看了): subscribe to window focus/blur/closed
+   * transitions — the session layer's attention set (the bell's
+   * 「所属窗口有焦点」 half) is driven from here. Wired after the server
+   * bootstrap in index.ts; events that fired before wiring were still
+   * recorded in {@link focusedWindows}, so the wiring seeds from
+   * {@link getFocusedWindowIds} and nothing is lost. Pass null to detach.
+   */
+  setWindowFocusListener(listener: ((webContentsId: number, focused: boolean) => void) | null): void {
+    this.windowFocusListener = listener
+  }
+
+  /** POO-467 整合修复: snapshot of the currently focused window ids. */
+  getFocusedWindowIds(): number[] {
+    return [...this.focusedWindows]
   }
 
   /**
