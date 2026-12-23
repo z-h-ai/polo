@@ -243,3 +243,51 @@ describe('includeCoAuthoredBy handling', () => {
     expect(prompt).toContain(CO_AUTHOR_TRAILER)
   })
 })
+
+describe('POO-480 unit 8 — chunked output and finish-the-task guidance', () => {
+  const CHUNK_SENTENCE = 'Write Large Outputs In Chunks'
+  const FINISH_SENTENCE = 'Finish The Task'
+  const CHUNK_BODY = 'write it in smaller pieces'
+  const FINISH_BODY = 'instead of stopping to ask whether you should continue'
+
+  it('the pre-existing Interaction Guidelines items keep their original wording (unit 8 only ADDS 8/9)', () => {
+    // POO-480 unit 8 review P2: the two added sentences must not silently
+    // rewrite the neighbouring items — the website clause of item 5 is the
+    // exact original text, asserted verbatim so a future edit cannot swap
+    // "starting with" for "starting from" (or vice versa) unnoticed.
+    const prompt = getSystemPrompt(undefined, undefined, '/tmp/workspace', '/tmp/workspace')
+    const section = prompt.slice(prompt.indexOf('## Interaction Guidelines'))
+    expect(section).toContain('A website: write the full address starting with http:// or https://.')
+    expect(section).not.toContain('starting from http://')
+    expect(section).toContain('6. **Nice Markdown Formatting**')
+    expect(section).toContain('7. **Math Delimiters**')
+  })
+
+  it('the default prompt carries both sentences in the Interaction Guidelines', () => {
+    const prompt = getSystemPrompt(undefined, undefined, '/tmp/workspace', '/tmp/workspace')
+
+    const section = prompt.slice(prompt.indexOf('## Interaction Guidelines'))
+    expect(section).toContain(`8. **${CHUNK_SENTENCE}**`)
+    expect(section).toContain(CHUNK_BODY)
+    expect(section).toContain(`9. **${FINISH_SENTENCE}**`)
+    expect(section).toContain(FINISH_BODY)
+  })
+
+  it('the compact variant carries the same two sentences (the section is variant-invariant)', () => {
+    const prompt = getSystemPrompt(undefined, undefined, '/tmp/workspace', '/tmp/workspace', undefined, 'Polo AI Backend', false, { compact: true })
+
+    expect(prompt).toContain(CHUNK_SENTENCE)
+    expect(prompt).toContain(CHUNK_BODY)
+    expect(prompt).toContain(FINISH_SENTENCE)
+    expect(prompt).toContain(FINISH_BODY)
+  })
+
+  it('the mini preset does NOT carry them', () => {
+    const mini = getSystemPrompt(undefined, undefined, '/tmp/workspace', '/tmp/workspace', 'mini')
+
+    expect(mini).not.toContain(CHUNK_SENTENCE)
+    expect(mini).not.toContain(CHUNK_BODY)
+    expect(mini).not.toContain(FINISH_SENTENCE)
+    expect(mini).not.toContain(FINISH_BODY)
+  })
+})

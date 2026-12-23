@@ -4,14 +4,19 @@
  * request goes out at the session level again.
  *
  * The pin lives in the session worker (session-server.ts
- * handleCompactionThinkingPin) via pi's PUBLIC event stream: both compaction
- * paths — the public compact() and pi's private auto-compaction — emit
+ * handleCompactionThinkingPin) via pi's PUBLIC event stream: every compaction
+ * path — the public compact() used by BOTH the manual /compact RPC and the
+ * turn runtime's pre-send/overflow-recovery compaction — emits
  * `compaction_start` synchronously before reading the level and
  * `compaction_end` on every outcome, so one session-lifetime watcher covers
- * both. This file PROVES the auto-compaction claim end to end: the auto
- * scenario really triggers pi's threshold auto-compaction (tiny contextWindow
- * override → shouldCompact fires after the first turn) and the summarization
- * request goes out `disabled`.
+ * all of them.
+ *
+ * POO-479 unit 3 rewrote this file around the PRE-SEND compaction: a second
+ * prompt past the compaction threshold makes the TURN RUNTIME (not the
+ * engine — autonomy is pinned OFF since unit 2) compact before sending, the
+ * summary request goes out with thinking pinned off, and the post-compaction
+ * reply goes out at the session level again. The manual-compact tests below
+ * still prove the /compact RPC path end to end.
  *
  * Runs the REAL `session-server.ts` subprocess against a loopback fake
  * upstream only; throwaway HOME + POLO_AI_CONFIG_DIR; no real model endpoint.
@@ -213,21 +218,26 @@ test('manual compact: deepseek summarization request is disabled, the next promp
   expect(thinkingShape(afterBody)).toEqual({ thinking: { type: 'enabled' }, reasoning_effort: 'xhigh', enable_thinking: null })
 }, 120_000)
 
-test('AUTO compact (pi threshold): deepseek summarization request is disabled, the next prompt is back at xhigh', async () => {
-  let firstTurnBody: any
-  let compactionBody: any
-  let afterBody: any
-  await runCompactionScenario({ modelId: 'deepseek-flash', contextWindow: 2000, replyChars: 120_000 }, async io => {
-    // contextWindow 2000 < reserveTokens 16384: after this turn reports usage,
-    // pi's private threshold auto-compaction MUST fire — this call is the
-    // proof that the auto path flows through the public-event-stream pin.
-    firstTurnBody = await io.prompt('1 turn before auto compaction')
-    compactionBody = await io.waitForCompactionRequest()
-    afterBody = await io.prompt('2 after auto compaction')
+test('POO-479 unit 3: the second turn past the threshold PRE-SENDS compaction through the thinking pin, then replies at the session level', async () => {
+  // The turn runtime (not the engine — autonomy is pinned OFF since unit 2)
+  // owns "when to compact". With a tiny declared window (2000 < reserve
+  // 16384) the threshold formula `contextTokens > contextWindow -
+  // reserveTokens` fires for ANY usage, so the SECOND prompt pre-sends a
+  // compaction first. The summary request must carry the pinned OFF shape
+  // and arrive BEFORE the turn's own reply request; the reply itself goes
+  // out at the session level (pin restored on compaction_end).
+  const captured = await runCompactionScenario({ modelId: 'deepseek-flash', contextWindow: 2000, replyChars: 120_000 }, async io => {
+    await io.prompt('1 turn that fills the window')
+    await io.prompt('2 second turn — pre-send compaction expected')
   })
-  expect(thinkingShape(firstTurnBody)).toEqual({ thinking: { type: 'enabled' }, reasoning_effort: 'xhigh', enable_thinking: null })
-  expect(thinkingShape(compactionBody)).toEqual({ thinking: { type: 'disabled' }, reasoning_effort: null, enable_thinking: null })
-  expect(thinkingShape(afterBody)).toEqual({ thinking: { type: 'enabled' }, reasoning_effort: 'xhigh', enable_thinking: null })
+  const secondTurn = captured.filter(c => c.label === '2 second turn — pre-send compaction expected')
+  expect(secondTurn.length).toBeGreaterThanOrEqual(2)
+  expect(isCompactionRequest(secondTurn[0]!.body)).toBe(true)
+  // The pre-send summary rides the thinking pin: OFF, no reasoning_effort.
+  expect(thinkingShape(secondTurn[0]!.body)).toEqual({ thinking: { type: 'disabled' }, reasoning_effort: null, enable_thinking: null })
+  // The turn's own reply came AFTER the summary, at the restored session level.
+  expect(isCompactionRequest(secondTurn[1]!.body)).toBe(false)
+  expect(thinkingShape(secondTurn[1]!.body)).toEqual({ thinking: { type: 'enabled' }, reasoning_effort: 'xhigh', enable_thinking: null })
 }, 120_000)
 
 test('manual compact: glm summarization request carries enable_thinking false, the next prompt true', async () => {
