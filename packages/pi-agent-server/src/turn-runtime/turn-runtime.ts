@@ -281,6 +281,14 @@ export interface TurnRuntimePlanDeps {
   recordTrace(row: PlanTraceRow, turnId: string): void
   /** The verification wire (plan §4): emits `polo_plan_verify {requestId}` and resolves with the main process' `plan_verify_response`. */
   planVerify(requestId: string): Promise<{ ok: boolean; verdict?: unknown; error?: string }>
+  /**
+   * POO-481 review (建议5): the wait ended WITHOUT a response (the 300s
+   * deadline, or an abort give-up) — the wire may drop the request's resolver
+   * so a late `plan_verify_response` cannot linger forever. Optional (the
+   * scripted-session tests have no resolver table); session-server implements
+   * it as a delete on `pendingPlanVerifies`.
+   */
+  planVerifyAbandoned?(requestId: string): void
   /** The finalize-time FINAL snapshot emission (plan §4: one `polo_plan_update` before `polo_turn_end`). */
   emitFinalSnapshot(turnId: string): void
 }
@@ -506,6 +514,28 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
       && deps.plan.continuationActive();
   }
 
+  /**
+   * POO-481 review P1-a: the outcomes that migrate the list to
+   * `stopped(stopReason)` at finalize — the non-autonomous terminals. Exactly
+   * the PlanStopReason vocabulary minus `no_progress` (that one is written by
+   * the loop's own no-progress / verify-failure stops); `completed` and
+   * `aborted` are excluded by plan §3 (completed is judged by
+   * planCompletedExit, aborted 不动状态).
+   */
+  const PLAN_STOP_OUTCOMES: ReadonlySet<TurnOutcome> = new Set([
+    'incomplete',
+    'thinking_only',
+    'empty_response',
+    'stalled',
+    'no_response',
+    'compaction_failed',
+    'error',
+  ]);
+
+  function isPlanStopOutcome(outcome: TurnOutcome): outcome is Exclude<TurnOutcome, 'completed' | 'aborted'> {
+    return PLAN_STOP_OUTCOMES.has(outcome);
+  }
+
   /** The credited-id set at the START of the current round (see creditedAtRoundStart). */
   function captureRoundStartCredited(): void {
     const items = deps.plan?.getRecord()?.items ?? [];
@@ -519,6 +549,15 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
 
   /** plan §2: one bounded trace row on the live record (no-op without one). */
   function recordPlanTrace(row: PlanTraceRow): void {
+    // POO-481 review (建议4): gate on the plan LOOP, not just on deps.plan.
+    // A prompt without the `plan` field keeps an existing/adopted list for
+    // record+report (plan-store beginTurn), but THIS turn never continues
+    // from it (continuationActive false → planLoopActive false). Its text
+    // continuations and compactions are the pre-plan recovery machinery —
+    // writing trace rows here would bump the revision and emit
+    // polo_plan_update events the no-plan baseline never sent (plan §11:
+    // byte-for-byte). Gated = baseline bytes unchanged.
+    if (!planLoopActive()) return;
     deps.plan?.recordTrace(row, deps.turnId);
   }
 
@@ -814,10 +853,24 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
         settled = true;
         verifyAbortWake = null;
         clock.clearTimeout(handle);
+        // POO-481 review (建议5): the wait is over WITHOUT a response — let the
+        // wire drop its resolver (a late plan_verify_response must not keep the
+        // entry alive until the process exits).
+        if (result.kind !== 'response') deps.plan?.planVerifyAbandoned?.(requestId);
         resolve(result);
       };
       const handle = clock.setTimeout(() => finish({ kind: 'timeout' }), params.planVerifyTimeoutMs);
       verifyAbortWake = () => finish({ kind: 'abort' });
+      // POO-481 review P1-b ③: the abort may have been requested BEFORE this
+      // wait registered its wake (requestAbort fires verifyAbortWake once, at
+      // an instant when it could still be null). Re-check immediately so the
+      // wait gives up at once instead of parking to the 300s deadline with
+      // nobody left to wake it — the next message must not be blocked by a
+      // dead wait.
+      if (abortRequested) {
+        finish({ kind: 'abort' });
+        return;
+      }
       deps.plan!.planVerify(requestId).then(
         response => finish({ kind: 'response', response }),
         error => {
@@ -849,6 +902,12 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
    * before polo_turn_end.
    */
   async function planCompletedExit(): Promise<PlanExit> {
+    // POO-481 review P1-b ①: an abort that landed in the drain gap (after the
+    // events settled, before this judgment) must not enter the plan exit at
+    // all — no verifying status, no polo_plan_verify, no list mutation. The
+    // text path performs the same re-check at the top of performRecovery.
+    // checkAborted finalizes 'aborted' (the held reply still lands).
+    if (checkAborted()) return 'finalized';
     if (!planLoopActive()) return 'passthrough';
     const record = deps.plan!.getRecord();
     if (!record || record.items.length === 0) return 'passthrough';
@@ -898,20 +957,30 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
     deps.emitEvent({ type: 'polo_turn_status', phase: 'verifying' });
     const requestId = `${deps.turnId}:plan-verify-${++planVerifySeq}`;
     const wait = await awaitPlanVerify(requestId);
+    // POO-481 review P1-b ②: a watchdog halt / direct bail may have finalized
+    // the turn WHILE this wait was parked. The verdict is dead either way —
+    // return without touching the list (a post-terminal setStatus would
+    // violate aborted/paused 不动状态 and emit after the terminal).
+    if (checkHalted()) return 'finalized';
     if (wait.kind === 'abort') {
       // plan §5 中止: give up the wait — the user stopped the turn.
       if (checkAborted()) return 'finalized'; // finalized 'aborted'; the held reply still lands
     }
     if (wait.kind !== 'response') {
       // plan §3: 核验出错（超时、解析失败、无 agent）→ 按通过处理，只写 diag（不卡用户）。
+      // POO-481 review (建议1): the diag rides polo_turn_end.reasons.
       debug(`plan verify unavailable (${wait.kind}) — treating as passed per plan §3`);
+      reasons.add('plan_verify_error');
       return finalizePlanCompleted();
     }
     const outcome = resolveVerificationOutcome(wait.response.verdict, record.items);
     if (!wait.response.ok || outcome.kind === 'error') {
       // ok:false (the U2 placeholder / a main-process failure) or a verdict
       // that failed the strict parse — an ERROR: treat as passed + diag.
+      // POO-481 review (建议1): ok:false and unparseable verdict each land
+      // the same reason — the two non-timeout error paths of the three.
       debug(`plan verify error (ok=${wait.response.ok}${wait.response.error ? `, error=${wait.response.error}` : ''}${outcome.kind === 'error' ? ', unparseable verdict' : ''}) — treating as passed per plan §3`);
+      reasons.add('plan_verify_error');
       return finalizePlanCompleted();
     }
     if (outcome.kind === 'passed') {
@@ -1123,7 +1192,25 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
     // terminal — the main process' persisted copy is exact when polo_turn_end
     // routes the turn. Continuation turns only: without the plan loop the
     // event stream stays byte-identical (plan §11 / PLAN-02).
-    if (planLoopActive()) deps.plan?.emitFinalSnapshot(deps.turnId);
+    if (planLoopActive()) {
+      // POO-481 review P1-a: a NON-autonomous terminal (watchdog halt, budget
+      // exhaustion, reminder-send failure, …) must migrate the list off
+      // `active` — the loop is not coming back this turn, and a list left
+      // active would look resumable to the strip while nothing will drive it.
+      // plan §3 (aborted 不动状态): `aborted` and `completed` are NOT in the
+      // set — completed owns its own judgment (planCompletedExit), aborted is
+      // the user's stop and the main process owns the pause. The transition
+      // (its own polo_plan_update) precedes the final snapshot so the
+      // snapshot the main process persists last already carries `stopped`.
+      const record = deps.plan?.getRecord();
+      if (record && record.status === 'active'
+        && hasUncompletedItems(record.items)
+        && isPlanStopOutcome(finalOutcome)) {
+        debug(`plan: non-autonomous terminal ${finalOutcome} — stopping the list`);
+        deps.plan!.setStatus('stopped', { stopReason: finalOutcome }, deps.turnId);
+      }
+      deps.plan?.emitFinalSnapshot(deps.turnId);
+    }
     emitPoloTurnEnd(finalOutcome);
     const held = heldAgentEnd;
     heldAgentEnd = null;
@@ -1238,13 +1325,20 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
 
     observe(event) {
       if (finalized) return false; // 终态之后不再转发任何事件
-      if (event.type === 'tool_execution_start') {
+      if (event.type === 'tool_execution_start' || event.type === 'tool_execution_end') {
         // POO-481 (plan §5 按段预算): a tool boundary while the list still has
         // uncompleted items resets the PER-SEGMENT continuation budget — each
         // part of a split-out task gets its own ≤3 continuations. Without an
         // open list (or without the plan loop) it never resets, which keeps
         // the budget identical to the pre-plan turn-total; counters.
         // continuations keeps accumulating for diag either way.
+        // POO-481 review P2: the check runs on BOTH boundaries. At a `todo`
+        // call's START the store still holds the PRE-call list (the snapshot
+        // applies during execute) — a split→列清单 turn whose previous list
+        // was empty/absent had ZERO fresh budget for the new list's first
+        // segment. At tool_execution_END the accepted snapshot is visible,
+        // so the new list's uncompleted items reset the budget right where
+        // it becomes true.
         const items = deps.plan?.getRecord()?.items;
         if (planLoopActive() && items && hasUncompletedItems(items) && continuationsThisSegment > 0) {
           debug(`plan segment budget reset at a tool boundary (was ${continuationsThisSegment})`);

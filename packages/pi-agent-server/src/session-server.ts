@@ -453,6 +453,17 @@ function planRuntimeDeps(turnId: string): TurnRuntimePlanDeps {
         event: { type: 'polo_plan_verify', requestId } as unknown as OutboundAgentEvent,
       });
     }),
+    // POO-481 review (建议5): the runtime gave up on the wait (300s deadline
+    // / abort give-up) — drop the resolver so the entry cannot leak until
+    // process exit; a late plan_verify_response hits the "no pending request"
+    // drop below.
+    planVerifyAbandoned: requestId => {
+      const resolver = pendingPlanVerifies.get(requestId);
+      if (resolver) {
+        pendingPlanVerifies.delete(requestId);
+        resolver({ ok: false, error: 'plan verification wait abandoned' });
+      }
+    },
     emitFinalSnapshot: tid => {
       const record = store.getRecord();
       if (record) emitPlanUpdate(record, undefined, tid);
@@ -2177,6 +2188,12 @@ function releasePendingWaitsForAbort(): void {
   pendingPreToolUse.clear();
   for (const [, pending] of pendingToolExecutions) pending.resolve({ content: 'Tool execution cancelled', isError: true });
   pendingToolExecutions.clear();
+  // POO-481 review (建议5): an in-flight plan verification wait is given up
+  // by the abort (the runtime's verifyAbortWake) — its resolver must not
+  // outlive the turn. Resolving is a no-op for the runtime (its wait already
+  // settled via the abort wake) and frees the entry either way.
+  for (const [, resolver] of pendingPlanVerifies) resolver({ ok: false, error: 'Aborted' });
+  pendingPlanVerifies.clear();
   prefetchCache.clear();
 }
 
@@ -2594,6 +2611,11 @@ function handleShutdown(): void {
     pending.resolve({ content: 'Server shutting down', isError: true });
   }
   pendingToolExecutions.clear();
+
+  // POO-481 review (建议5): same cleanup on shutdown — symmetric with
+  // releasePendingWaitsForAbort, the wait never comes back after exit.
+  for (const [, resolver] of pendingPlanVerifies) resolver({ ok: false, error: 'Server shutting down' });
+  pendingPlanVerifies.clear();
 
   process.exit(0);
 }

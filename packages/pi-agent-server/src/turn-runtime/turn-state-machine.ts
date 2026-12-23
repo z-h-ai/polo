@@ -57,7 +57,9 @@ export type TurnReason =
   /** POO-481 (plan §3/§4): the list stopped after two no-progress self-stops (or failed verifications). */
   | 'plan_no_progress'
   /** POO-481 (plan §3/§4): the independent verification rejected the list. */
-  | 'plan_verify_failed';
+  | 'plan_verify_failed'
+  /** POO-481 review (建议1): the verification itself ERRORED (deadline / ok:false / unparseable verdict) and was treated as passed per plan §3 — diag only, the turn still completes. The main-process aggregation is unit U4. */
+  | 'plan_verify_error';
 
 /**
  * The auto counters reported on every `polo_turn_end` (plan §3). Unit 3 only

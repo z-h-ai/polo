@@ -58,7 +58,13 @@ interface ScriptedRun {
   assistant: FakeMessage[];
   /** A custom message_end emitted before the run's assistant (the reminder). */
   reminder?: FakeMessage;
-  /** A `todo` snapshot the model sent (applied through the plan store at run start, like the real tool call). */
+  /**
+   * A `todo` snapshot the model sent. Applied through the plan store at run
+   * start — UNLESS the run's assistant carries a `todo` toolCall block, in
+   * which case it applies AT THAT BLOCK's execution (real SDK order:
+   * tool_execution_start → the tool applies the snapshot → tool_execution_end),
+   * which is what the per-segment budget's end-boundary check reads.
+   */
   todo?: Array<Record<string, unknown>>;
 }
 
@@ -69,6 +75,8 @@ interface PlanHarness {
   finalSnapshots: Array<{ turnId: string; record: PlanRecord }>
   /** The `polo_plan_verify` requestIds the runtime emitted. */
   verifyRequests: string[]
+  /** The requestIds the runtime gave up waiting on (deadline / abort — review 建议5). */
+  abandonedRequests: string[]
   /** Set by harness(): lets the final-snapshot marker ride the ordered event log. */
   onFinalSnapshot?: (record: PlanRecord) => void
   turnId: string
@@ -84,6 +92,7 @@ function makePlanHarness(seedRecord: PlanRecord | null, continuation: boolean, t
   const updates: PlanRecordUpdate[] = [];
   const finalSnapshots: Array<{ turnId: string; record: PlanRecord }> = [];
   const verifyRequests: string[] = [];
+  const abandonedRequests: string[] = [];
   const store = createPlanStore({
     now: () => 1_000,
     currentUserMessage: () => 'the user objective',
@@ -96,6 +105,7 @@ function makePlanHarness(seedRecord: PlanRecord | null, continuation: boolean, t
     updates,
     finalSnapshots,
     verifyRequests,
+    abandonedRequests,
     turnId,
     plan: {
       continuationActive: () => store.continuationActive(),
@@ -109,6 +119,7 @@ function makePlanHarness(seedRecord: PlanRecord | null, continuation: boolean, t
         if (verifyHangs) return new Promise(() => { });
         return Promise.resolve(verifyResponse ?? { ok: false, error: 'no response configured' });
       },
+      planVerifyAbandoned: requestId => { abandonedRequests.push(requestId); },
       emitFinalSnapshot: tid => {
         const current = store.getRecord();
         if (current) {
@@ -128,6 +139,10 @@ function makePlanHarness(seedRecord: PlanRecord | null, continuation: boolean, t
 
 function scriptedSession(runs: ScriptedRun[], store: StoreLike, turnId: string, options: {
   holdContinuation?: boolean;
+  /** Every reminder send throws (the plan §5 send-failure path). */
+  failReminderSends?: boolean;
+  /** The SDK event queue parks on a deferred the test controls (abort-in-drain-gap). */
+  gateDrain?: boolean;
 } = {}) {
   const state = { messages: [] as AgentMessage[] };
   let subscriber: ((event: unknown) => void) | null = null;
@@ -135,12 +150,27 @@ function scriptedSession(runs: ScriptedRun[], store: StoreLike, turnId: string, 
   const reminders: Array<{ message: FakeMessage; options: FakeMessage }> = [];
   let releaseContinuation: (() => void) | null = null;
   const continuationGate = new Promise<void>(resolve => { releaseContinuation = resolve; });
+  let releaseDrain: () => void = () => { };
+  const drainQueue: PromiseLike<unknown> = options.gateDrain
+    ? new Promise<void>(resolve => { releaseDrain = resolve; })
+    : Promise.resolve();
+
+  const applyTodo = (run: ScriptedRun): void => {
+    if (!run.todo) return;
+    const applied = store.applySnapshot(run.todo, turnId);
+    if (process.env.PLAN_TEST_DEBUG) console.error(`[plan-test] todo applied: ok=${applied.ok} items=${JSON.stringify(store.getRecord()?.items.map(entry => [entry.id, entry.status, entry.credited]))}`);
+  };
 
   const emitRun = (run: ScriptedRun): void => {
-    if (run.todo) {
-      const applied = store.applySnapshot(run.todo, turnId);
-      if (process.env.PLAN_TEST_DEBUG) console.error(`[plan-test] todo applied: ok=${applied.ok} items=${JSON.stringify(store.getRecord()?.items.map(entry => [entry.id, entry.status, entry.credited]))}`);
-    }
+    // A run whose assistant carries a `todo` toolCall applies its snapshot at
+    // that block's execution (the real SDK order); runs without the block keep
+    // the run-start apply the older tests rely on.
+    const todoBlock = run.todo
+      ? run.assistant
+        .flatMap(message => (Array.isArray(message.content) ? message.content : []) as Array<{ type?: string; id?: string; name?: string }>)
+        .find(block => block?.type === 'toolCall' && block.name === 'todo')
+      : undefined;
+    if (run.todo && !todoBlock) applyTodo(run);
     subscriber?.({ type: 'agent_start' });
     subscriber?.({ type: 'turn_start' });
     if (run.reminder) {
@@ -152,10 +182,14 @@ function scriptedSession(runs: ScriptedRun[], store: StoreLike, turnId: string, 
       subscriber?.({ type: 'message_end', message });
       state.messages.push(message as unknown as AgentMessage);
       // The SDK executes toolCall blocks between assistant messages: one
-      // tool_execution_start per call (the per-segment budget reads these).
+      // tool_execution_start per call (the per-segment budget reads these),
+      // then tool_execution_end after the tool's execute() ran — the point
+      // where a `todo` snapshot has become visible on the store.
       for (const block of (Array.isArray(message.content) ? message.content : []) as Array<{ type?: string; id?: string; name?: string }>) {
         if (block?.type === 'toolCall') {
           subscriber?.({ type: 'tool_execution_start', id: `exec-${block.id ?? 'x'}`, name: block.name ?? 'tool', callId: block.id });
+          if (block === todoBlock) applyTodo(run);
+          subscriber?.({ type: 'tool_execution_end', toolCallId: block.id ?? 'x', toolName: block.name ?? 'tool', result: null, isError: false });
         }
       }
     }
@@ -185,6 +219,7 @@ function scriptedSession(runs: ScriptedRun[], store: StoreLike, turnId: string, 
       if (run) emitRun(run);
     },
     sendCustomMessage: async (message: FakeMessage, sendOptions: FakeMessage) => {
+      if (options.failReminderSends) throw new Error('reminder send failed (scripted)');
       reminders.push({ message, options: sendOptions });
       if (options.holdContinuation) await continuationGate;
       const run = nextRun();
@@ -203,12 +238,13 @@ function scriptedSession(runs: ScriptedRun[], store: StoreLike, turnId: string, 
       return () => { subscriber = null; };
     },
     sessionManager: { getLeafId: () => 'leaf-1' },
-    _agentEventQueue: Promise.resolve(),
+    _agentEventQueue: drainQueue,
   };
   return {
     session: session as unknown as Parameters<typeof createTurnRuntime>[0]['session'],
     reminders,
     state,
+    releaseDrain,
   };
 }
 
@@ -343,6 +379,14 @@ describe('POO-481 U3 — 催 (plan §5 持有门 + merge + nudge)', () => {
     expect(reminders.every(reminder => reminder.message.customType === TURN_REMINDER_CUSTOM_TYPE)).toBe(true);
     // 催不发状态事件 (plan §4): no continuing status anywhere.
     expect(statusesOf(events, 'continuing')).toHaveLength(0);
+    // ONE user-visible turn across all three runs (inRecovery 语义 — review
+    // 建议2): exactly one agent_start/turn_start boundary pair reaches the
+    // main process (the continuation runs' boundaries are suppressed), one
+    // turn_end (P2-2 hold) and one final agent_end.
+    expect(events.filter(event => event.type === 'agent_start')).toHaveLength(1);
+    expect(events.filter(event => event.type === 'turn_start')).toHaveLength(1);
+    expect(events.filter(event => event.type === 'turn_end')).toHaveLength(1);
+    expect(events.filter(event => event.type === 'agent_end')).toHaveLength(1);
     // Verification ran over the wire, then the plan completed.
     expect(env.verifyRequests).toHaveLength(1);
     expect(env.verifyRequests[0]).toBe(`${env.turnId}:plan-verify-1`);
@@ -379,6 +423,11 @@ describe('POO-481 U3 — 催 (plan §5 持有门 + merge + nudge)', () => {
     const messageEnds = assistantEndsOf(events);
     expect(messageEnds).toHaveLength(1);
     expect((messageEnds[0]!.message as FakeMessage).stopReason).toBe('stop');
+    // 持有门突变钉 (review 建议2): an awaiting stop must NOT be held. The
+    // runtime-held release is the only path that emits pi_turn_anchor in this
+    // harness, so a wrongly-held (awaiting also holds) mutation shows up as
+    // exactly one synthesized anchor here.
+    expect(events.filter(event => event.type === 'pi_turn_anchor')).toHaveLength(0);
     expect(statusesOf(events, 'verifying')).toHaveLength(0);
     expect(env.verifyRequests).toHaveLength(0);
     expect(turnEndOf(events)).toMatchObject({ outcome: 'completed' });
@@ -699,6 +748,8 @@ describe('POO-481 U3 — 独立核验线缆 (plan §4/§5; U5 换真核验)', ()
     expect(statusesOf(events, 'continuing')).toHaveLength(0);
     expect(store.getRecord()!.status).toBe('completed');
     expect(turnEndOf(events)).toMatchObject({ outcome: 'completed' });
+    // POO-481 review (建议1): ok:false lands the diag reason on the terminal.
+    expect(turnEndOf(events)!.reasons).toContain('plan_verify_error');
   });
 
   it('an unparseable verdict is an error: treated as passed per plan §3', async () => {
@@ -714,6 +765,8 @@ describe('POO-481 U3 — 独立核验线缆 (plan §4/§5; U5 换真核验)', ()
     expect(reminders).toHaveLength(0);
     expect(store.getRecord()!.status).toBe('completed');
     expect(turnEndOf(events)).toMatchObject({ outcome: 'completed' });
+    // POO-481 review (建议1): the parse failure is the third error path.
+    expect(turnEndOf(events)!.reasons).toContain('plan_verify_error');
   });
 
   it('the verification deadline gives up and treats the verification as passed (real clock, tightened planVerifyTimeoutMs)', async () => {
@@ -730,6 +783,10 @@ describe('POO-481 U3 — 独立核验线缆 (plan §4/§5; U5 换真核验)', ()
     expect(reminders).toHaveLength(0);
     expect(store.getRecord()!.status).toBe('completed');
     expect(turnEndOf(events)).toMatchObject({ outcome: 'completed' });
+    // POO-481 review (建议1): the deadline is an error path — diag reason.
+    expect(turnEndOf(events)!.reasons).toContain('plan_verify_error');
+    // POO-481 review (建议5): the give-up reached the wire (resolver drop).
+    expect(env.abandonedRequests).toEqual([`${env.turnId}:plan-verify-1`]);
   });
 
   it('an abort during the verification wait gives up the wait, finalizes aborted, and does NOT touch the plan status', async () => {
@@ -748,6 +805,10 @@ describe('POO-481 U3 — 独立核验线缆 (plan §4/§5; U5 换真核验)', ()
     expect(turnEndOf(events)).toMatchObject({ outcome: 'aborted' });
     // plan §3: aborted 不动状态 — the main process owns the pause.
     expect(store.getRecord()!.status).toBe('active');
+    // An abort give-up is NOT a verification error (no diag reason)…
+    expect(turnEndOf(events)!.reasons).not.toContain('plan_verify_error');
+    // …but it IS an abandoned wait on the wire (review 建议5).
+    expect(env.abandonedRequests).toEqual([`${env.turnId}:plan-verify-1`]);
     // The held reply still landed before the terminal.
     const messageEnds = assistantEndsOf(events);
     expect(messageEnds).toHaveLength(1);
@@ -833,5 +894,239 @@ describe('POO-481 U3 — abort 中途与关闭项', () => {
     expect(store.getRecord()!.status).toBe('active');
     expect(store.getRecord()!.noProgressRounds).toBe(0);
     expect(turnEndOf(events)).toMatchObject({ outcome: 'completed' });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// POO-481 U3 review fixes (P1-a / P1-b / P2 + the hardening batch).
+// ---------------------------------------------------------------------------
+
+describe('POO-481 U3 review P1-a — 非自主终态迁移清单状态 (stopped stopReason=outcome)', () => {
+  it('an open list + 4×length (budget exhausted) → outcome incomplete AND the final snapshot carries stopped/incomplete before polo_turn_end', async () => {
+    const { env, store } = makePlanHarness(planRecord(), true); // t1 in_progress, t2 pending
+    const { session, reminders } = scriptedSession([
+      { assistant: [assistantMessage({ text: 's1', stopReason: 'length', id: 'seg-1' })] },
+      { assistant: [assistantMessage({ text: 's2', stopReason: 'length', id: 'seg-2' })] },
+      { assistant: [assistantMessage({ text: 's3', stopReason: 'length', id: 'seg-3' })] },
+      { assistant: [assistantMessage({ text: 's4', stopReason: 'length', id: 'seg-4' })] },
+    ], store, env.turnId);
+    const { runtime, events } = harness(session, env);
+    await runtime.run();
+
+    // The turn itself is the plain budget-exhaustion terminal…
+    expect(reminderKinds(reminders)).toEqual(['continue', 'continue', 'plan-split']);
+    expect(turnEndOf(events)).toMatchObject({ outcome: 'incomplete' });
+    expect(turnEndOf(events)!.reasons).toContain('output_limit_text');
+    // …but the LIST migrated off active: stopped with the outcome as the
+    // reason (review P1-a), and the FINAL snapshot — the last plan state the
+    // main process persists for the turn — already carries it.
+    expect(store.getRecord()!.status).toBe('stopped');
+    expect(store.getRecord()!.stopReason).toBe('incomplete');
+    expect(env.finalSnapshots).toHaveLength(1);
+    expect(env.finalSnapshots[0]!.record.status).toBe('stopped');
+    expect(env.finalSnapshots[0]!.record.stopReason).toBe('incomplete');
+    const finalIndex = events.findIndex(event => event.type === '__plan_final_snapshot');
+    expect(finalIndex).toBeLessThan(events.findIndex(event => event.type === 'polo_turn_end'));
+    // The transition emitted its own update before the final snapshot.
+    expect(env.updates.some(update => update.record.status === 'stopped' && update.record.stopReason === 'incomplete')).toBe(true);
+  });
+
+  it('a failed plan reminder send → outcome error AND the list stops with stopReason=error', async () => {
+    const { env, store } = makePlanHarness(planRecord(), true);
+    const { session, reminders } = scriptedSession([
+      { assistant: [assistantMessage({ text: 'held for the nudge', stopReason: 'stop', id: 'seg-1' })] },
+    ], store, env.turnId, { failReminderSends: true });
+    const { runtime, events } = harness(session, env);
+    await runtime.run();
+
+    expect(reminders).toHaveLength(0);
+    expect(turnEndOf(events)).toMatchObject({ outcome: 'error' });
+    expect(turnEndOf(events)!.auto).toMatchObject({ planNudges: 1 });
+    // The held reply still landed (the merge released it before the terminal),
+    // then the list stopped with the error outcome.
+    const messageEnds = assistantEndsOf(events);
+    expect(messageEnds).toHaveLength(1);
+    expect((messageEnds[0]!.message as FakeMessage).content).toEqual([{ type: 'text', text: 'held for the nudge' }]);
+    expect(store.getRecord()!.status).toBe('stopped');
+    expect(store.getRecord()!.stopReason).toBe('error');
+    expect(env.finalSnapshots[0]!.record.status).toBe('stopped');
+    expect(env.finalSnapshots[0]!.record.stopReason).toBe('error');
+    const finalIndex = events.findIndex(event => event.type === '__plan_final_snapshot');
+    expect(finalIndex).toBeLessThan(events.findIndex(event => event.type === 'polo_turn_end'));
+  });
+
+  it('an aborted turn still leaves the list untouched (plan §3) even with uncompleted items', async () => {
+    const { env, store } = makePlanHarness(planRecord(), true);
+    const { session } = scriptedSession([
+      { assistant: [assistantMessage({ text: 'kept', stopReason: 'stop', id: 'seg-1' })] },
+      { assistant: [assistantMessage({ text: 'partial', stopReason: 'stop', id: 'seg-2' })] },
+    ], store, env.turnId, { holdContinuation: true });
+    const { runtime, events } = harness(session, env, { clock: realTurnClock });
+    const done = runtime.run();
+    await new Promise(resolve => setTimeout(resolve, 30)); // parked on the nudge continuation
+    await runtime.requestAbort();
+    await done;
+
+    expect(turnEndOf(events)).toMatchObject({ outcome: 'aborted' });
+    // aborted is NOT in the P1-a migration set — no stopped transition.
+    expect(store.getRecord()!.status).toBe('active');
+    expect(store.getRecord()!.stopReason).toBeUndefined();
+  });
+});
+
+describe('POO-481 U3 review P1-b — 核验分支的 abort 复查 (drain 间隙)', () => {
+  it('an abort landing in the drain gap of an all-done turn: no polo_plan_verify, no verifying status, list untouched, no 300s hang', async () => {
+    const { env, store, hangVerify } = makePlanHarness(planRecord({
+      items: [item('t1', 'write the intro', 'completed', true), item('t2', 'write the body', 'completed', true)],
+    }), true);
+    hangVerify(); // even a wedged verify must not matter — the request never goes out
+    const { session, releaseDrain } = scriptedSession([
+      { todo: [{ id: 't1', content: 'write the intro', status: 'completed' }, { id: 't2', content: 'write the body', status: 'completed' }], assistant: [assistantMessage({ text: 'all done', stopReason: 'stop', id: 'seg-1' })] },
+    ], store, env.turnId, { gateDrain: true });
+    const { runtime, events } = harness(session, env, { clock: realTurnClock });
+    const done = runtime.run();
+    await new Promise(resolve => setTimeout(resolve, 30)); // the loop parks INSIDE drainTurnEvents
+    expect(env.verifyRequests).toHaveLength(0);
+    expect(statusesOf(events, 'verifying')).toHaveLength(0);
+
+    const started = Date.now();
+    const aborting = runtime.requestAbort(); // abort requested while still parked in the drain
+    releaseDrain(); // …and the drain only completes afterwards
+    await Promise.all([aborting, done]);
+    expect(Date.now() - started).toBeLessThan(5_000); // no 300s-deadline hold on the next message
+
+    expect(turnEndOf(events)).toMatchObject({ outcome: 'aborted' });
+    expect(env.verifyRequests).toHaveLength(0); // P1-b ①: the plan exit never entered
+    expect(statusesOf(events, 'verifying')).toHaveLength(0);
+    expect(env.abandonedRequests).toHaveLength(0); // no wait was ever registered
+    // aborted 不动状态: the completed list stays exactly as the todo left it.
+    expect(store.getRecord()!.status).toBe('active');
+    expect(store.getRecord()!.items.map(entry => entry.status)).toEqual(['completed', 'completed']);
+    // The held reply still landed before the terminal.
+    const messageEnds = assistantEndsOf(events);
+    expect(messageEnds).toHaveLength(1);
+    expect((messageEnds[0]!.message as FakeMessage).content).toEqual([{ type: 'text', text: 'all done' }]);
+  });
+});
+
+describe('POO-481 U3 review P2 — split→列清单→纯文本的按段预算 (验收 7)', () => {
+  it('after the split reminder the todo-created list resets the budget: the NEXT length continues (not a terminal)', async () => {
+    const { env, store } = makePlanHarness(null, true); // no list yet — the model creates it after the split
+    const twoSteps = [{ id: 't1', content: 'step one', status: 'pending' }, { id: 't2', content: 'step two', status: 'pending' }];
+    const todoCallMessage = (): FakeMessage => ({
+      role: 'assistant',
+      content: [
+        { type: 'text', text: 'breaking the rest into steps' },
+        { type: 'toolCall', id: 'call-todo', name: 'todo', arguments: { todos: twoSteps } },
+      ],
+      stopReason: 'toolUse',
+      id: 'todo-call',
+    });
+    const { session, reminders } = scriptedSession([
+      { assistant: [assistantMessage({ text: 's1', stopReason: 'length', id: 'seg-1' })] },
+      { assistant: [assistantMessage({ text: 's2', stopReason: 'length', id: 'seg-2' })] },
+      { assistant: [assistantMessage({ text: 's3', stopReason: 'length', id: 'seg-3' })] },
+      // The split segment: lists the steps through the todo tool, then keeps
+      // writing — the snapshot applies BETWEEN tool_execution_start and end,
+      // so only the END boundary sees the new open list.
+      { todo: twoSteps, assistant: [todoCallMessage(), assistantMessage({ text: 's4', stopReason: 'length', id: 'seg-4' })] },
+      { assistant: [assistantMessage({ text: 's5', stopReason: 'length', id: 'seg-5' })] },
+      { assistant: [assistantMessage({ text: 's6', stopReason: 'length', id: 'seg-6' })] },
+    ], store, env.turnId);
+    const { runtime, events } = harness(session, env);
+    await runtime.run();
+
+    // The 4th continuation fires normally after the todo boundary (fresh
+    // budget) — without the end-boundary reset it would be a terminal
+    // incomplete right here.
+    expect(reminderKinds(reminders)).toEqual(['continue', 'continue', 'plan-split', 'continue', 'continue', 'plan-split']);
+    expect(turnEndOf(events)).toMatchObject({ outcome: 'incomplete' });
+    expect(turnEndOf(events)!.auto).toMatchObject({ continuations: 6 });
+    // The todo-created list exists (fresh id, two pending steps) and — composed
+    // with P1-a — the non-autonomous terminal stopped it.
+    const record = store.getRecord()!;
+    expect(record.id).not.toBe('plan-seed-1');
+    expect(record.items.map(entry => [entry.id, entry.status])).toEqual([['t1', 'pending'], ['t2', 'pending']]);
+    expect(record.status).toBe('stopped');
+    expect(record.stopReason).toBe('incomplete');
+  });
+});
+
+describe('POO-481 U3 review — 持有门不持有的钉 (无进展停)', () => {
+  it('an adopted rounds-exhausted list: the run-final stop flows LIVE (no hold), the list stops no_progress', async () => {
+    const { env, store } = makePlanHarness(planRecord({ noProgressRounds: 2 }), true);
+    const { session, reminders } = scriptedSession([
+      { assistant: [assistantMessage({ text: 'still no progress', stopReason: 'stop', id: 'seg-1' })] },
+    ], store, env.turnId);
+    const { runtime, events } = harness(session, env);
+    await runtime.run();
+
+    expect(reminders).toHaveLength(0);
+    const messageEnds = assistantEndsOf(events);
+    expect(messageEnds).toHaveLength(1);
+    expect((messageEnds[0]!.message as FakeMessage).stopReason).toBe('stop');
+    // Same hold-gate mutation pin as the awaiting case: a wrongly-held
+    // no-progress stop would release through the merge layer and synthesize
+    // the anchor.
+    expect(events.filter(event => event.type === 'pi_turn_anchor')).toHaveLength(0);
+    expect(store.getRecord()!.status).toBe('stopped');
+    expect(store.getRecord()!.stopReason).toBe('no_progress');
+    expect(turnEndOf(events)).toMatchObject({ outcome: 'completed' });
+    expect(turnEndOf(events)!.reasons).toContain('plan_no_progress');
+  });
+});
+
+describe('POO-481 U3 review — trace 行上限 (PLAN_LIMITS.trace=40)', () => {
+  it('a long tool-boundary continuation chain records far more rows than are kept: the trace is capped at 40', async () => {
+    const { env, store } = makePlanHarness(planRecord(), true);
+    const toolCallMessage = (id: string): FakeMessage => ({
+      role: 'assistant',
+      content: [{ type: 'text', text: `wrote ${id}` }, { type: 'toolCall', id, name: 'write', arguments: { path: 'x' } }],
+      stopReason: 'toolUse',
+      id,
+    });
+    const runs = Array.from({ length: 45 }, (_, index) => ({
+      assistant: [toolCallMessage(`call-${index}`), assistantMessage({ text: `p${index}`, stopReason: 'length', id: `len-${index}` })],
+    }));
+    const { session, reminders } = scriptedSession(runs, store, env.turnId);
+    const { runtime } = harness(session, env);
+    await runtime.run();
+
+    // Every tool boundary reset the per-segment budget, so the chain ran well
+    // past 40 continuation trace rows…
+    expect(reminders.length).toBeGreaterThan(40);
+    expect(reminders.every(reminder => ['continue', 'plan-split'].includes(reminderKinds([reminder])[0]!))).toBe(true);
+    // …and the record kept exactly the LAST 40.
+    const trace = store.getRecord()!.trace;
+    expect(trace).toHaveLength(40);
+    expect(trace.every(row => row.kind === 'continue')).toBe(true);
+  });
+});
+
+describe('POO-481 U3 review — 无 plan 字段 + 存量清单的续写路径 (recordPlanTrace 门控)', () => {
+  it('a continuation turn WITHOUT the plan field: plain text continuations run, but no trace row / update / snapshot ever reaches the wire', async () => {
+    const { env, store } = makePlanHarness(planRecord(), false); // adopted list, continuation false
+    const { session, reminders } = scriptedSession([
+      { assistant: [assistantMessage({ text: 'x1', stopReason: 'length', id: 'seg-1' })] },
+      { assistant: [assistantMessage({ text: 'x2', stopReason: 'length', id: 'seg-2' })] },
+      { assistant: [assistantMessage({ text: 'x3', stopReason: 'length', id: 'seg-3' })] },
+      { assistant: [assistantMessage({ text: 'x4', stopReason: 'length', id: 'seg-4' })] },
+    ], store, env.turnId);
+    const { runtime, events } = harness(session, env);
+    await runtime.run();
+
+    // The continuation machinery itself is the pre-plan behaviour (autoContinue
+    // is not plan-gated): 3 plain continuations, then the budget terminal.
+    expect(reminderKinds(reminders)).toEqual(['continue', 'continue', 'continue']);
+    expect(turnEndOf(events)).toMatchObject({ outcome: 'incomplete' });
+    // …but the PLAN side stays byte-silent (review 建议4 gating): every trace
+    // write would bump the revision and emit polo_plan_update — events the
+    // no-plan baseline never sent.
+    expect(env.updates).toHaveLength(0);
+    expect(store.getRecord()!.trace).toHaveLength(0);
+    expect(store.getRecord()!.status).toBe('active');
+    expect(store.getRecord()!.noProgressRounds).toBe(0);
+    expect(env.finalSnapshots).toHaveLength(0);
+    expect(env.verifyRequests).toHaveLength(0);
   });
 });
