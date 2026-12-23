@@ -114,12 +114,13 @@ function roleBadgeClass(): string {
  * POO-487: the shared person avatar (image → initials block colored by the
  * stable name hash). Square shape keeps the roster's established look.
  */
-function AvatarGlyph({ name, avatarUrl }: { name: string | null; avatarUrl?: string | null }) {
+function AvatarGlyph({ name, avatarUrl, accountId }: { name: string | null; avatarUrl?: string | null; accountId?: string | null }) {
   const { t } = useTranslation()
   return (
     <UserAvatar
       name={resolveRosterMemberLabel(name, t('projectMembers.roster.unnamed'))}
       avatarUrl={avatarUrl ?? null}
+      userId={accountId}
       shape="square"
       className="size-[24px] shrink-0"
       textClassName="text-[11px] font-semibold"
@@ -543,7 +544,7 @@ export function ProjectMembersPanel({
                     className="border-b border-border last:border-b-0"
                   >
                     <div className="flex items-center gap-[10px] px-[11px] py-[8px]">
-                      <AvatarGlyph name={member.displayName} avatarUrl={member.avatarUrl} />
+                      <AvatarGlyph name={member.displayName} avatarUrl={member.avatarUrl} accountId={member.accountId} />
                       <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-foreground">
                         {member.displayName ?? t('projectMembers.roster.unnamed')}
                       </span>
@@ -718,7 +719,7 @@ export function ProjectMembersPanel({
                             !selectable && 'cursor-not-allowed opacity-40',
                           )}
                         >
-                          <AvatarGlyph name={colleague.displayName} avatarUrl={colleague.avatarUrl} />
+                          <AvatarGlyph name={colleague.displayName} avatarUrl={colleague.avatarUrl} accountId={colleague.accountId} />
                           <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-foreground">{name}</span>
                           <span
                             aria-hidden="true"

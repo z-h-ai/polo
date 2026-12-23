@@ -43,13 +43,19 @@ export function initialOf(name: string | null | undefined): string {
 }
 
 /**
- * Avatar palette index for a person. Hash input is the trimmed display name;
- * a person without any name hashes from their masked phone, and only a
- * person with neither falls to the neutral default (index stays stable for
- * the same input, everywhere).
+ * Avatar palette index for a person. POO-487 model adjudication (spec r2):
+ * the hash keys on the account's STABLE userId FIRST — the same account is
+ * the same color across spaces and surfaces even where its display name
+ * differs (per-space names, renames). A surface without a userId falls back
+ * to the trimmed display name, then the masked phone; a person with neither
+ * falls to the neutral default (index stays stable for the same input).
  */
-export function avatarColorIndex(name: string | null | undefined, maskedPhone?: string | null): number {
-  const seed = (name ?? '').trim() || (maskedPhone ?? '').trim()
+export function avatarColorIndex(
+  name: string | null | undefined,
+  maskedPhone?: string | null,
+  userId?: string | null,
+): number {
+  const seed = (userId ?? '').trim() || (name ?? '').trim() || (maskedPhone ?? '').trim()
   if (!seed) return 0
   return fnv1a32(seed) % 8
 }

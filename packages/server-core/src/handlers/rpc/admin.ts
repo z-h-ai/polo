@@ -41,6 +41,7 @@ import {
   clearPromptIdentityProfile,
   installPromptIdentityNameReader,
   isPromptIdentityProfileFresh,
+  registerPromptIdentityRefresher,
 } from '../../runtime/prompt-identity'
 import type { AvatarMutationResponse, MeProfile } from '@polo-ai/shared/admin/me-profile'
 import { isAvatarImagePath } from '@polo-ai/shared/admin/me-profile'
@@ -2318,24 +2319,35 @@ export function registerAdminHandlers(
     return { success: true }
   })
 
+  // POO-487 review D5/C1: the shared prompt-identity refresh — SESSION-FENCED
+  // (ensureValidTokens + the per-session authenticated client + an isCurrent
+  // re-check after the awaited read) so a swapped account's late profile is
+  // dropped instead of cached, and the cache key is the fenced session's own
+  // userId. Registered so the synchronous resolver can trigger it on staleness.
+  const refreshPromptIdentityProfile = async (expectedUserId?: string): Promise<void> => {
+    const adminUrl = requireAdminUrl()
+    const mgr = getCredentialManager()
+    const tokenResult = await ensureValidTokens(adminUrl, mgr, sessions, deps)
+    if (!tokenResult.tokens) return
+    if (expectedUserId && tokenResult.session.tokens.userId !== expectedUserId) return
+    const client = createAuthenticatedAdminClient(adminUrl, mgr, sessions, { session: tokenResult.session })
+    const fresh = await client.getMyProfile(tokenResult.tokens.accessToken)
+    if (!(await sessions.isCurrent(mgr, tokenResult.session))) return
+    cachePromptIdentityProfile(tokenResult.session.tokens.userId, fresh)
+  }
+  registerPromptIdentityRefresher(refreshPromptIdentityProfile)
+
   server.handle(RPC_CHANNELS.admin.GET_STATUS, async () => {
     const manager = getCredentialManager()
     const tokens = await manager.getAdminTokens()
 
     // POO-487: keep the prompt-identity projection warm (TTL-gated,
-    // best-effort — the status read never waits for it).
+    // best-effort — the status read never waits for it). The warm-up rides the
+    // session-fenced refresh above, never a bare public client.
     if (tokens?.userId && !isPromptIdentityProfileFresh(tokens.userId)) {
-      void (async () => {
-        try {
-          const adminUrl = getAdminUrl()
-          if (!adminUrl) return
-          const fresh = await createPublicAdminClient(adminUrl)
-            .getMyProfile(tokens.accessToken)
-          cachePromptIdentityProfile(tokens.userId, fresh)
-        } catch {
-          // Warm-up only; the cache keeps its previous value.
-        }
-      })()
+      void refreshPromptIdentityProfile(tokens.userId).catch(() => {
+        // Warm-up only; the cache keeps its previous value.
+      })
     }
 
     return {

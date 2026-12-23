@@ -598,6 +598,7 @@ export function TopBar() {
               <UserAvatar
                 name={selfIdentity.label}
                 avatarUrl={selfIdentity.avatarUrl}
+                userId={user?.userId ?? null}
                 className="size-[28px] text-[14px]"
                 textClassName="text-[14px] font-semibold"
                 alt={t("topbar.account.label")}

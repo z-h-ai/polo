@@ -302,7 +302,12 @@ export default function ProfileSettingsPage() {
   const effectiveNameDraft = nameDraft ?? displayName
   const nameDirty = nameDraft !== null && nameDraft !== displayName
 
+  // POO-487 review D3: after an EXPLICIT save failure the blur handler must
+  // NOT auto-resend the same failing value — retrying is the user's explicit
+  // act (Enter / save). Typing anew re-arms blur-save (a fresh intent).
+  const nameSaveFailedRef = useRef(false)
   const saveDisplayName = useCallback(async (value: string) => {
+    nameSaveFailedRef.current = false
     const check = validateSelfDisplayName(value)
     if (!check.ok) {
       setNameError(nameValidationError(check.reason, t))
@@ -320,11 +325,15 @@ export default function ProfileSettingsPage() {
       if (result.success) {
         setProfile(result.profile)
         appShell?.onMyProfileEdited?.(result.profile)
-        setNameDraft(null)
+        // Draft version check: clear the draft ONLY if the user has not kept
+        // typing past the saved value — a newer edit survives the save.
+        setNameDraft(prev => (prev === value ? null : prev))
       } else {
+        nameSaveFailedRef.current = true
         setNameError(t(profileFailureErrorKey(result.errorCode, 'settings.profile.nameSaveFailed')))
       }
     } catch {
+      nameSaveFailedRef.current = true
       setNameError(t('settings.profile.nameSaveFailed'))
     } finally {
       setNameSaving(false)
@@ -340,7 +349,10 @@ export default function ProfileSettingsPage() {
     if (avatarBusy) return
     setAvatarBusy(true)
     try {
-      const paths = await window.electronAPI.openFileDialog()
+      // POO-487 review D2: the system box is SINGLE-select, image formats
+      // only — the old all-files multi-select box let input problems reach
+      // the upload at all.
+      const paths = await window.electronAPI.openFileDialog({ scope: 'avatar-image' })
       const path = paths?.[0]
       if (!path) return // dialog cancelled
       const lower = path.toLowerCase()
@@ -349,7 +361,15 @@ export default function ProfileSettingsPage() {
         toast.error(t('settings.profile.avatarTypeError'))
         return
       }
-      const bytes = await window.electronAPI.readFileBinary(path)
+      // The read is a distinct failure face: a stat/read refusal or an empty
+      // file is an IMAGE problem (avatarReadError), never 「头像保存失败」.
+      let bytes: Uint8Array
+      try {
+        bytes = await window.electronAPI.readFileBinary(path)
+      } catch {
+        toast.error(t('settings.profile.avatarReadError'))
+        return
+      }
       if (!bytes || bytes.byteLength === 0) {
         toast.error(t('settings.profile.avatarReadError'))
         return
@@ -433,8 +453,8 @@ export default function ProfileSettingsPage() {
   }, [spaceDrafts])
 
   const saveSpaceName = useCallback(async (space: MeProfileSpace) => {
-    const value = spaceNameOf(space)
-    const check = validateSelfDisplayName(value)
+    const draftAtSave = spaceNameOf(space)
+    const check = validateSelfDisplayName(draftAtSave)
     if (!check.ok) {
       setSpaceErrors(prev => ({ ...prev, [space.enterpriseId]: nameValidationError(check.reason, t) }))
       return
@@ -455,7 +475,10 @@ export default function ProfileSettingsPage() {
       if (result.success) {
         setProfile(result.profile)
         appShell?.onMyProfileEdited?.(result.profile)
+        // Draft version check: the row's draft clears ONLY if the user has
+        // not kept typing past the saved value.
         setSpaceDrafts(prev => {
+          if (prev[space.enterpriseId] !== draftAtSave) return prev
           const next = { ...prev }
           delete next[space.enterpriseId]
           return next
@@ -526,6 +549,7 @@ export default function ProfileSettingsPage() {
                       <UserAvatar
                         name={displayName || maskedPhone}
                         avatarUrl={profile?.avatarUrl ?? user.avatarUrl ?? null}
+                        userId={user.userId ?? null}
                         className="size-[56px] text-[22px]"
                         textClassName="text-[22px] font-semibold"
                       />
@@ -554,8 +578,16 @@ export default function ProfileSettingsPage() {
                           onChange={event => {
                             setNameDraft(event.target.value)
                             setNameError(null)
+                            // A fresh keystroke re-arms blur-save (new intent).
+                            nameSaveFailedRef.current = false
                           }}
-                          onBlur={() => { if (nameDirty && !nameSaving) void saveDisplayName(effectiveNameDraft) }}
+                          onBlur={() => {
+                            // Review D3: an explicitly failed save does NOT
+                            // auto-resend on blur — retry is explicit (Enter).
+                            if (nameDirty && !nameSaving && !nameSaveFailedRef.current) {
+                              void saveDisplayName(effectiveNameDraft)
+                            }
+                          }}
                           onKeyDown={event => {
                             if (event.key === 'Enter' && nameDirty && !nameSaving) {
                               event.preventDefault()

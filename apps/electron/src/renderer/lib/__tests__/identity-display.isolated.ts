@@ -74,6 +74,21 @@ describe('POO-487 avatar color stability (IDNC-08)', () => {
     expect(seen.size).toBeGreaterThanOrEqual(5)
   })
 
+  it('review D6: the hash keys on the account userId FIRST — same account, same color everywhere', () => {
+    // A userId overrides any name: the per-space name variants hash to the
+    // SAME index because the userId is the seed.
+    const byUser = avatarColorIndex('王工（道客）', null, 'user-uuid-1')
+    expect(byUser).toBe(avatarColorIndex('王工', null, 'user-uuid-1'))
+    expect(byUser).toBe(avatarColorIndex('Alex', null, 'user-uuid-1'))
+    // Without a userId the name hash applies (fallback surfaces keep color).
+    expect(avatarColorIndex('王工')).toBe(avatarColorIndex('王工', null, null))
+    // Two different accounts NEVER collide through a shared name.
+    expect(avatarColorIndex('同名', null, 'user-uuid-1'))
+      .not.toBe(avatarColorIndex('同名', null, 'user-uuid-2'))
+    // A blank userId falls through to the name (blank = no seed from it).
+    expect(avatarColorIndex('王工', null, '   ')).toBe(avatarColorIndex('王工'))
+  })
+
   it('the palette has exactly 8 token-derived entries and the style getter is stable', () => {
     expect(AVATAR_COLOR_PALETTE).toHaveLength(8)
     expect(avatarColorStyle(3)).toBe(AVATAR_COLOR_PALETTE[3])

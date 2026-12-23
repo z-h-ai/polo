@@ -19,14 +19,28 @@ import { useEffect, useState } from 'react'
 import { isAvatarImagePath } from '@polo-ai/shared/admin/me-profile'
 
 const objectUrlCache = new Map<string, string>()
-const failedPaths = new Set<string>()
+/** POO-487 review D1: failures are negative-cached with a short TTL — the
+ * initials block shows without refetch storms, but a path that failed during
+ * a transient outage (or before sign-in completed) retries after the window. */
+const failedPaths = new Map<string, number>()
+const FAILED_PATH_TTL_MS = 60_000
 const inFlight = new Map<string, Promise<string | null>>()
 const MAX_CACHED_OBJECT_URLS = 200
+
+function isNegativelyCached(path: string): boolean {
+  const failedAt = failedPaths.get(path)
+  if (failedAt === undefined) return false
+  if (Date.now() - failedAt >= FAILED_PATH_TTL_MS) {
+    failedPaths.delete(path)
+    return false
+  }
+  return true
+}
 
 async function resolveAvatarObjectUrl(path: string): Promise<string | null> {
   const cached = objectUrlCache.get(path)
   if (cached) return cached
-  if (failedPaths.has(path)) return null
+  if (isNegativelyCached(path)) return null
   const pending = inFlight.get(path)
   if (pending) return pending
 
@@ -39,7 +53,7 @@ async function resolveAvatarObjectUrl(path: string): Promise<string | null> {
         adminFetchAvatarImage: (path: string) => Promise<{ success: boolean; bytes?: Uint8Array; mime?: string | null }>
       }).adminFetchAvatarImage(path)
       if (!result.success || !result.bytes || result.bytes.byteLength === 0) {
-        failedPaths.add(path)
+        failedPaths.set(path, Date.now())
         return null
       }
       // Copy into a plain ArrayBuffer-backed view (≤4MB) — BlobPart-compatible.
@@ -56,7 +70,7 @@ async function resolveAvatarObjectUrl(path: string): Promise<string | null> {
       objectUrlCache.set(path, url)
       return url
     } catch {
-      failedPaths.add(path)
+      failedPaths.set(path, Date.now())
       return null
     } finally {
       inFlight.delete(path)
@@ -95,10 +109,18 @@ export function useAvatarImageSrc(path: string | null | undefined): string | nul
   return src
 }
 
-/** Test seam: drop every cached object URL (revokes the URLs). */
-export function __resetAvatarImageCacheForTests(): void {
+/** POO-487 review D1: the cached bytes were read under the PREVIOUS account's
+ * session bearer — on any account session change (login/logout/kick) the
+ * whole avatar cache is dropped so no old-account image can survive into the
+ * next account's surfaces. */
+export function clearAvatarImageCacheForAccountChange(): void {
   for (const url of objectUrlCache.values()) URL.revokeObjectURL(url)
   objectUrlCache.clear()
   failedPaths.clear()
   inFlight.clear()
+}
+
+/** Test seam: drop every cached object URL (revokes the URLs). */
+export function __resetAvatarImageCacheForTests(): void {
+  clearAvatarImageCacheForAccountChange()
 }

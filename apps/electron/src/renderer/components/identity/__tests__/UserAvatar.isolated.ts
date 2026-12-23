@@ -45,6 +45,21 @@ describe('UserAvatar (IDNC-02/08)', () => {
     expect(screen.getByTestId('user-avatar').getAttribute('data-avatar-color')).toBe(String(expectedIndex))
   })
 
+  it('review D6: the userId prop drives the stable color index (same account, same color)', () => {
+    renderAvatar({ name: '王工（道客）', avatarUrl: null, userId: 'user-uuid-9' })
+    const expected = avatarColorIndex('王工（道客）', undefined, 'user-uuid-9')
+    expect(screen.getByTestId('user-avatar').getAttribute('data-avatar-color')).toBe(String(expected))
+    cleanup()
+    // The SAME account under a DIFFERENT space name keeps the SAME index.
+    renderAvatar({ name: 'Alex', avatarUrl: null, userId: 'user-uuid-9' })
+    expect(screen.getByTestId('user-avatar').getAttribute('data-avatar-color')).toBe(String(expected))
+    cleanup()
+    // A DIFFERENT account hashes differently even with an identical name.
+    renderAvatar({ name: 'Alex', avatarUrl: null, userId: 'user-uuid-8' })
+    expect(screen.getByTestId('user-avatar').getAttribute('data-avatar-color'))
+      .not.toBe(String(expected))
+  })
+
   it('different people get different glyph initials; a nameless person gets the neutral glyph', () => {
     renderAvatar({ name: '王芳', avatarUrl: null })
     expect(screen.getByTestId('user-avatar').querySelector('span[aria-hidden="true"]')?.textContent).toBe('王')

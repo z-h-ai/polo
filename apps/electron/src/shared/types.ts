@@ -899,7 +899,7 @@ export interface ElectronAPI {
    * decided trusted-side (the app's data dir), and the source file is never
    * modified. Closed status set; a raw converter error never crosses. */
   convertLegacyOffice(path: string): Promise<import('@polo-ai/shared/utils').ConvertLegacyOfficeResult>
-  openFileDialog(): Promise<string[]>
+  openFileDialog(options?: { scope?: 'avatar-image' }): Promise<string[]>
   readFileAttachment(path: string): Promise<FileAttachment | null>
   /** Re-read a user-attached file by absolute path (bypasses workspace-dir validation).
    *  Used only by draft hydration for paths the user explicitly picked via OS dialog / drag. */

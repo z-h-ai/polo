@@ -51,6 +51,33 @@ export function isPromptIdentityProfileFresh(accountId: string): boolean {
   return !!cached && Date.now() - cached.fetchedAt < PROMPT_IDENTITY_TTL_MS
 }
 
+/** POO-487 review D5: the admin RPC layer registers the session-fenced
+ * refresher here (this module has no client access). The resolver stays
+ * SYNCHRONOUS — a stale cache only TRIGGERS the refresh. */
+type PromptIdentityRefresher = (accountId: string) => Promise<void>
+let promptIdentityRefresher: PromptIdentityRefresher | null = null
+const refreshInFlight = new Set<string>()
+
+export function registerPromptIdentityRefresher(refresh: PromptIdentityRefresher | null): void {
+  promptIdentityRefresher = refresh
+}
+
+/** Fire-and-forget single-flight refresh for one stale account: while the
+ * refresh runs, further stale reads do NOT stack another one. */
+function noteStaleIdentityForRefresh(accountId: string): void {
+  if (!promptIdentityRefresher || refreshInFlight.has(accountId)) return
+  refreshInFlight.add(accountId)
+  void (async () => {
+    try {
+      await promptIdentityRefresher?.(accountId)
+    } catch {
+      // Refresh is best-effort; the cache keeps its previous value.
+    } finally {
+      refreshInFlight.delete(accountId)
+    }
+  })()
+}
+
 /**
  * The synchronous resolver installed into the shared prompt seam.
  * Enterprise space → membership name in THAT space; personal/no space →
@@ -63,6 +90,12 @@ export const resolvePromptIdentityForScope: PromptIdentityNameReader = (
   if (!accountId) return null
   const cached = identityProfileCache.get(accountId)
   if (!cached) return null
+  // POO-487 review D5: a stale projection still answers THIS call from the
+  // cached value (the shared prompt seam is synchronous) but triggers one
+  // single-flight async refresh so the next turn reads fresh data.
+  if (!isPromptIdentityProfileFresh(accountId)) {
+    noteStaleIdentityForRefresh(accountId)
+  }
   const { profile } = cached
 
   let enterpriseId: string | null = null

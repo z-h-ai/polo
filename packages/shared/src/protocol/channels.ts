@@ -400,7 +400,7 @@ export const RPC_CHANNELS = {
     // trusted session scope (project landing page mount). Read-only over the
     // existing resolver; every failure is swallowed on the main side.
     PREFETCH_COMPUTE_SELECTION: 'admin:prefetchComputeSelection',
-    // POO-487: self identity (polo-admin POL-401 §2). All five resolve on the
+    // POO-487: self identity (polo-admin POL-401 §2). All six resolve on the
     // device's own trusted Admin session — the subject is the session, never
     // a renderer-supplied id; avatar bytes travel renderer→local only.
     GET_ME_PROFILE: 'admin:getMeProfile',

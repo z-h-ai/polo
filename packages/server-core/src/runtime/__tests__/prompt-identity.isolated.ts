@@ -28,7 +28,13 @@ mock.module('@polo-ai/shared/config', () => ({
   formatPreferencesForPrompt: realFormatPreferencesForPrompt,
 }))
 
-const { cachePromptIdentityProfile, resolvePromptIdentityForScope } = await import('../prompt-identity')
+const {
+  cachePromptIdentityProfile,
+  clearPromptIdentityProfile,
+  isPromptIdentityProfileFresh,
+  registerPromptIdentityRefresher,
+  resolvePromptIdentityForScope,
+} = await import('../prompt-identity')
 
 const PROFILE = {
   displayName: '王工',
@@ -80,6 +86,66 @@ describe('resolvePromptIdentityForScope (IDNC-07)', () => {
     // No cached profile at all → null.
     expect(resolvePromptIdentityForScope('user-never-cached', 'space-ent-1')).toBeNull()
     expect(resolvePromptIdentityForScope(undefined, 'space-ent-1')).toBeNull()
+  })
+})
+
+// POO-487 review D5/C3: the synchronous resolver answers a STALE cache from
+// the old value but triggers ONE single-flight refresher; once it lands, the
+// next turn reads fresh.
+describe('prompt-identity freshness + stale refresh (review D5/C3)', () => {
+  it('a stale cache answers from the old value and triggers exactly one refresh', async () => {
+    cachePromptIdentityProfile('user-9', PROFILE)
+    fakeSpaces = [PERSONAL]
+    const refreshes: string[] = []
+    let release!: () => void
+    const gate = new Promise<void>(done => { release = done })
+    registerPromptIdentityRefresher(async accountId => {
+      refreshes.push(accountId)
+      await gate
+      cachePromptIdentityProfile(accountId, { ...PROFILE, displayName: '王工新鲜' })
+    })
+    const realNow = Date.now
+    Date.now = () => realNow() + 10 * 60_000
+    try {
+      expect(isPromptIdentityProfileFresh('user-9')).toBe(false)
+      // THIS call still answers from the cached value (the seam is synchronous).
+      expect(resolvePromptIdentityForScope('user-9', 'space-personal')).toBe('王工')
+      // In flight: a second stale read does NOT stack another refresh.
+      expect(resolvePromptIdentityForScope('user-9', 'space-personal')).toBe('王工')
+      release()
+      await gate
+      await new Promise(resolve => setTimeout(resolve, 0))
+      expect(refreshes).toEqual(['user-9'])
+      // The refreshed projection feeds the NEXT read.
+      expect(isPromptIdentityProfileFresh('user-9')).toBe(true)
+      expect(resolvePromptIdentityForScope('user-9', 'space-personal')).toBe('王工新鲜')
+    } finally {
+      Date.now = realNow
+      registerPromptIdentityRefresher(null)
+      clearPromptIdentityProfile('user-9')
+    }
+  })
+
+  it('an empty enterprise membership name still falls back to the account name while stale', async () => {
+    cachePromptIdentityProfile('user-10', {
+      displayName: '王工',
+      avatarUrl: null,
+      phoneMasked: null,
+      spaces: [{ enterpriseId: 'ent-1', enterpriseName: '道客', name: null }],
+    })
+    fakeSpaces = [ENTERPRISE1]
+    const realNow = Date.now
+    Date.now = () => realNow() + 10 * 60_000
+    registerPromptIdentityRefresher(async () => {})
+    try {
+      expect(isPromptIdentityProfileFresh('user-10')).toBe(false)
+      // The stale-trigger refresh fires async; THIS call keeps the fallback order.
+      expect(resolvePromptIdentityForScope('user-10', 'space-ent-1')).toBe('王工')
+    } finally {
+      Date.now = realNow
+      registerPromptIdentityRefresher(null)
+      clearPromptIdentityProfile('user-10')
+    }
   })
 })
 

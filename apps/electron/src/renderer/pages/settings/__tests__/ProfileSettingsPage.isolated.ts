@@ -24,8 +24,8 @@ GlobalRegistrator.register()
 setupI18n()
 await i18n.changeLanguage('en')
 
-const toastError = mock(() => {})
-const toastSuccess = mock(() => {})
+const toastError = mock((_message?: string) => {})
+const toastSuccess = mock((_message?: string) => {})
 mock.module('sonner', () => ({
   toast: { error: toastError, success: toastSuccess },
 }))
@@ -96,6 +96,10 @@ const spacePatchCalls: Array<{ enterpriseId: string; name: string }> = []
 const avatarUploadCalls: Array<{ size: number; mime: string }> = []
 const avatarDeleteCalls: number[] = []
 const avatarImageFetches: string[] = []
+const dialogCalls: unknown[][] = []
+const binaryReadCalls: string[] = []
+let dialogResult: () => string[] = () => ['/tmp/pictures/me.png']
+let binaryReadResult: () => Uint8Array = () => new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3])
 let profilePatchResult: () => { success: boolean; profile?: MeProfile; errorCode?: string; message?: string }
 let spacePatchResult: () => { success: boolean; profile?: MeProfile; errorCode?: string; message?: string }
 
@@ -110,7 +114,7 @@ mock.module('@/context/ProductSpaceContext', () => ({
   useOptionalProductSpaceContext: () => null,
 }))
 
-const { cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react')
+const { act, cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react')
 const { default: ProfileSettingsPage } = await import('../ProfileSettingsPage')
 
 type WriteResult = Awaited<ReturnType<typeof window.electronAPI.writePreferences>>
@@ -166,8 +170,14 @@ function setElectronApi(): void {
       avatarImageFetches.push(path)
       return { success: false }
     },
-    openFileDialog: async () => ['/tmp/pictures/me.png'],
-    readFileBinary: async () => new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]),
+    openFileDialog: async (...args: unknown[]) => {
+      dialogCalls.push(args)
+      return dialogResult()
+    },
+    readFileBinary: async (path: string) => {
+      binaryReadCalls.push(path)
+      return binaryReadResult()
+    },
   }
 }
 
@@ -205,6 +215,10 @@ beforeEach(() => {
       space.enterpriseId === last?.enterpriseId ? { ...space, name: last?.name ?? null } : space)
     return { success: true, profile: { ...profile!, spaces } }
   }
+  dialogCalls.length = 0
+  binaryReadCalls.length = 0
+  dialogResult = () => ['/tmp/pictures/me.png']
+  binaryReadResult = () => new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3])
   setElectronApi()
 })
 
@@ -269,6 +283,62 @@ describe('account card (IDNC-01/05)', () => {
     expect(screen.getByTestId('profile-name-error').textContent).not.toContain('route not found')
   })
 
+  it('review D3: an explicit failure does NOT auto-resend on blur; typing anew re-arms blur-save', async () => {
+    profilePatchResult = () => ({ success: false, errorCode: 'SERVER_ERROR' })
+    renderPage()
+    const name = await screen.findByTestId(NAME_INPUT)
+    await sleep(120)
+    fireEvent.change(name, { target: { value: '王小工' } })
+    fireEvent.blur(name)
+    await waitFor(() => {
+      expect(profilePatchCalls).toEqual(['王小工'])
+    }, { timeout: 3000 })
+    expect(screen.getByTestId('profile-name-error')).toBeTruthy()
+
+    // Blur again WITHOUT typing: the failed save is never auto-resent.
+    fireEvent.blur(name)
+    await sleep(150)
+    expect(profilePatchCalls).toEqual(['王小工'])
+    // The error stays visible.
+    expect(screen.getByTestId('profile-name-error')).toBeTruthy()
+
+    // A fresh keystroke re-arms blur-save (new intent, blur sends it).
+    fireEvent.change(name, { target: { value: '王小新' } })
+    fireEvent.blur(name)
+    await waitFor(() => {
+      expect(profilePatchCalls).toEqual(['王小工', '王小新'])
+    }, { timeout: 3000 })
+  })
+
+  it('review D3: typing during an in-flight save keeps the newer draft instead of wiping it', async () => {
+    profilePatchResult = () => {
+      return { success: true, profile: { ...profile!, displayName: '保存值' } }
+    }
+    // Slow the PATCH so typing lands while it is in flight.
+    const originalPatch = profilePatchResult
+    const gate = Promise.withResolvers<void>()
+    window.electronAPI.adminUpdateMyProfile = async (displayName: string) => {
+      profilePatchCalls.push(displayName)
+      await gate.promise
+      const result = originalPatch()
+      if (result.success && result.profile) profile = result.profile
+      return result as { success: true; profile: MeProfile }
+    }
+    renderPage()
+    const name = await screen.findByTestId(NAME_INPUT)
+    await sleep(120)
+    fireEvent.change(name, { target: { value: '第一版' } })
+    fireEvent.blur(name)
+    // While the PATCH is in flight the user keeps typing.
+    fireEvent.change(name, { target: { value: '第一版继续改' } })
+    await act(async () => { gate.resolve() })
+    await waitFor(() => {
+      expect(profilePatchCalls).toEqual(['第一版'])
+    }, { timeout: 3000 })
+    // The newer draft SURVIVES the save (no wipe-back to the server value).
+    expect((screen.getByTestId(NAME_INPUT) as HTMLInputElement).value).toBe('第一版继续改')
+  })
+
   it('IDNC-01: blank and over-long names fail locally with human copy — no PATCH', async () => {
     renderPage()
     const name = await screen.findByTestId(NAME_INPUT)
@@ -307,6 +377,25 @@ describe('account card (IDNC-01/05)', () => {
 })
 
 describe('avatar (IDNC-02)', () => {
+  it('review D2: the avatar dialog is a single-select image-scope box and the read failure speaks the read copy', async () => {
+    renderPage()
+    await screen.findByTestId(NAME_INPUT)
+    fireEvent.click(screen.getByTestId('profile-avatar-trigger'))
+    await waitFor(() => expect(avatarUploadCalls).toHaveLength(1), { timeout: 3000 })
+    // The avatar scope rides the dialog request (single-select, images only —
+    // the native box cannot offer anything else).
+    expect(dialogCalls).toEqual([[{ scope: 'avatar-image' }]])
+
+    // A stat/read refusal (main-side bounds, vanished file) is an IMAGE
+    // problem — the localized read copy, never 「头像保存失败」.
+    binaryReadResult = () => { throw new Error('file exceeds 104857600 bytes') }
+    fireEvent.click(screen.getByTestId('profile-avatar-trigger'))
+    await waitFor(() => {
+      expect(toastError).toHaveBeenCalledWith(i18n.t('settings.profile.avatarReadError'))
+    }, { timeout: 3000 })
+    expect(toastError.mock.calls.some(call => String(call[0]).includes(i18n.t('settings.profile.avatarSaveFailed')))).toBe(false)
+  })
+
   it('replace: file box → bytes → PUT, then the projection carries the new path', async () => {
     renderPage()
     await screen.findByTestId(NAME_INPUT)

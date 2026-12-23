@@ -30,7 +30,7 @@ let fetchResult: () => { success: boolean; bytes?: Uint8Array; mime?: string | n
 
 const { renderHook, cleanup, act } = await import('@testing-library/react')
 const avatarImage = await import('../avatar-image')
-const { useAvatarImageSrc, __resetAvatarImageCacheForTests } = avatarImage
+const { useAvatarImageSrc, clearAvatarImageCacheForAccountChange, __resetAvatarImageCacheForTests } = avatarImage
 
 const PATH_A = '/api/avatars/user-a?v=aaaa01'
 const PATH_B = '/api/avatars/user-b?v=bbbb02'
@@ -40,6 +40,65 @@ afterEach(() => {
   __resetAvatarImageCacheForTests()
   fetchCalls.length = 0
   fetchResult = () => ({ success: true, bytes: new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]), mime: 'image/png' })
+})
+
+describe('review D1: negative-cache TTL + account-change clear', () => {
+  it('a failed path retries after the 60s negative TTL (mocked clock)', async () => {
+    fetchResult = () => ({ success: false })
+    const { result } = renderHook(() => useAvatarImageSrc(PATH_A))
+    await act(async () => { await Promise.resolve() })
+    expect(result.current).toBeNull()
+    expect(fetchCalls).toEqual([PATH_A])
+    rerenderHookTwice()
+    // Still inside the TTL: no retry.
+    function rerenderHookTwice() {
+      const again = renderHook(() => useAvatarImageSrc(PATH_A))
+      void again
+    }
+
+    // Jump past the 60s window: a fresh mount retries the fetch.
+    const realNow = Date.now
+    Date.now = () => realNow() + 61_000
+    try {
+      fetchResult = () => ({ success: true, bytes: new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]), mime: 'image/png' })
+      const retry = renderHook(() => useAvatarImageSrc(PATH_A))
+      await act(async () => { await Promise.resolve() })
+      expect(retry.result.current).toMatch(/^blob:/)
+      expect(fetchCalls).toEqual([PATH_A, PATH_A])
+    } finally {
+      Date.now = realNow
+    }
+  })
+
+  it('clearAvatarImageCacheForAccountChange drops cached URLs, failures and in-flight state', async () => {
+    const first = renderHook(() => useAvatarImageSrc(PATH_A))
+    await act(async () => { await Promise.resolve() })
+    expect(first.result.current).toMatch(/^blob:/)
+
+    act(() => { clearAvatarImageCacheForAccountChange() })
+
+    // The next mount refetches from scratch (the old object URL is gone).
+    const second = renderHook(() => useAvatarImageSrc(PATH_A))
+    await act(async () => { await Promise.resolve() })
+    expect(second.result.current).toMatch(/^blob:/)
+    expect(second.result.current).not.toBe(first.result.current)
+    expect(fetchCalls).toEqual([PATH_A, PATH_A])
+  })
+
+  it('a negative-cached failure also dies with the account change (immediate retry)', async () => {
+    fetchResult = () => ({ success: false })
+    const failed = renderHook(() => useAvatarImageSrc(PATH_B))
+    await act(async () => { await Promise.resolve() })
+    expect(failed.result.current).toBeNull()
+    expect(fetchCalls).toEqual([PATH_B])
+
+    act(() => { clearAvatarImageCacheForAccountChange() })
+    fetchResult = () => ({ success: true, bytes: new Uint8Array([0x89, 0x50, 0x4e, 0x47, 9]), mime: 'image/png' })
+    const retry = renderHook(() => useAvatarImageSrc(PATH_B))
+    await act(async () => { await Promise.resolve() })
+    expect(retry.result.current).toMatch(/^blob:/)
+    expect(fetchCalls).toEqual([PATH_B, PATH_B])
+  })
 })
 
 describe('useAvatarImageSrc (path-style avatarUrl → object URL)', () => {

@@ -176,6 +176,7 @@ export function WorkbenchAccountMenu({ onNewWindow, canOpenPayment, onOpenPaymen
           <UserAvatar
             name={userLabel}
             avatarUrl={selfIdentity.avatarUrl}
+            userId={user?.userId ?? null}
             className="size-[28px] shrink-0"
             textClassName="text-[14px] font-semibold"
           />

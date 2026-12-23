@@ -17,6 +17,9 @@ export type ProductSpaceSelectAccount = {
    * display chain so a nameless account never shows the raw number here. */
   avatarUrl?: string | null
   maskedPhone?: string | null
+  /** POO-487 review D6: the avatar color hash keys on this stable id first
+   * (same account = same color on every surface); falls back to the name. */
+  userId?: string | null
 }
 
 function spaceRoleKey(kind: 'personal' | 'enterprise', role: string): string {
@@ -247,6 +250,7 @@ export function ProductSpaceSelectScreen({
           <UserAvatar
             name={accountLabel}
             avatarUrl={account?.avatarUrl ?? null}
+            userId={account?.userId ?? null}
             className="size-[28px] shrink-0 text-[14px]"
             textClassName="text-[14px]"
             alt={t('spaceSelect.accountAriaLabel')}

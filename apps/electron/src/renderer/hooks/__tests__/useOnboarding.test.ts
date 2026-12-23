@@ -514,6 +514,8 @@ function installElectronApi(overrides: Record<string, unknown> = {}): void {
     checkGitBash: async () => ({ platform: 'darwin', found: true }),
     adminGetAuthConfig: async () => ({ phoneAuthEnabled: false, browserLoginEnabled: true }),
     clearClaudeOAuthState: async () => undefined,
+    // POO-487 review D4: the ask-name step retires the legacy prefs.name.
+    writePreferences: async () => ({ success: true as const, path: '/tmp/preferences.json' }),
   }
   ;(window as unknown as { electronAPI: unknown }).electronAPI = { ...base, ...overrides }
 }
@@ -592,6 +594,40 @@ describe('POO-487 IDNC-06 identity step', () => {
     expect(profileUpdates).toEqual(['王小工'])
     expect(onAdminAuthenticated).toHaveBeenCalledTimes(1)
     expect(onAdminAuthenticated.mock.calls[0]![0].accountId).toBe('user-a')
+  }, 20_000)
+
+  it('review D4: the PATCH and the prefs retirement land BEFORE the auth handoff; the profile publishes to the shell', async () => {
+    const order: string[] = []
+    installElectronApi({
+      ...browserLoginApi(readyPollUser({ displayName: null })),
+      adminUpdateMyProfile: async (displayName: string) => {
+        order.push('patch')
+        return { success: true as const, profile: { displayName, avatarUrl: null, phoneMasked: null, spaces: [] } }
+      },
+      writePreferences: async () => {
+        order.push('prefs')
+        return { success: true as const, path: '/tmp/preferences.json' }
+      },
+    })
+    const onAdminAuthenticated = mock((_intent: { accountId: string; isCurrent: () => boolean }) => {
+      order.push('handoff')
+    })
+    const onMyProfileEdited = mock((_profile: { displayName: string | null }) => {})
+    const { result } = renderHook(() => useOnboarding({
+      onComplete: () => {},
+      onAdminAuthenticated,
+      initialSetupNeeds: ADMIN_SETUP_NEEDS,
+      allowIdentityStep: true,
+      onMyProfileEdited,
+    }))
+    await act(async () => { await result.current.handleAdminBrowserLogin() })
+    expect(result.current.state.step).toBe('profile-name')
+    await act(async () => { result.current.handleProfileNameSubmit('王小工') })
+    // Completion order: the PATCH lands, prefs.name retires, THEN the handoff
+    // starts the bootstrap (the migration effect will see the retired name).
+    expect(order).toEqual(['patch', 'prefs', 'handoff'])
+    // The returned profile publishes into the shell before the bootstrap.
+    expect(onMyProfileEdited).toHaveBeenCalledWith(expect.objectContaining({ displayName: '王小工' }))
   }, 20_000)
 
   it('skipping (or a blank input) completes without a PATCH', async () => {

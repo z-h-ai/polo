@@ -33,6 +33,10 @@ export interface UserAvatarProps {
   /** Font size class for the initial glyph. */
   textClassName?: string
   alt?: string
+  /** POO-487 model adjudication: the account's stable userId — the color
+   * hash keys on IT first (same account = same color everywhere), falling
+   * back to the name hash only when absent. */
+  userId?: string | null
 }
 
 export function UserAvatar({
@@ -42,9 +46,11 @@ export function UserAvatar({
   shape = 'circle',
   textClassName,
   alt,
+  userId,
 }: UserAvatarProps) {
   const initial = initialOf(name)
-  const color = avatarColorStyle(avatarColorIndex(name))
+  const colorIndex = avatarColorIndex(name, undefined, userId)
+  const color = avatarColorStyle(colorIndex)
   const rounded = shape === 'circle' ? 'rounded-full' : 'rounded-md'
   // POO-487 (协调点): the path-style URL resolves to a local object URL
   // through the bearer-authenticated wrapper; until it lands (or forever on
@@ -56,7 +62,7 @@ export function UserAvatar({
     // avatar element itself. data-avatar-color exposes the STABLE palette
     // index (IDNC-08) — the color-mix values themselves do not survive
     // happy-dom's CSSOM in tests.
-    <span data-testid="user-avatar" className="contents" data-avatar-color={String(avatarColorIndex(name))}>
+    <span data-testid="user-avatar" className="contents" data-avatar-color={String(colorIndex)}>
     <CrossfadeAvatar
       src={resolvedSrc}
       alt={alt ?? name ?? ''}

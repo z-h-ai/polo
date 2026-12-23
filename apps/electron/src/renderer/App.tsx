@@ -3,6 +3,7 @@ import { ProductSpacePreparationScreen } from '@/components/product-space/Produc
 import { ProductSpaceSelectScreen } from '@/components/product-space/ProductSpaceSelectScreen'
 import type { MeProfile } from '@polo-ai/shared/admin/me-profile'
 import { runLegacyNameMigration } from '@/lib/identity-migration'
+import { clearAvatarImageCacheForAccountChange } from '@/lib/avatar-image'
 import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 import { i18n } from '@polo-ai/shared/i18n'
@@ -606,7 +607,13 @@ export default function App() {
             return patched
           },
           clearLegacyName: async () => {
-            await window.electronAPI.writePreferences(JSON.stringify({ name: '', updatedAt: Date.now() }))
+            try {
+              await window.electronAPI.writePreferences(JSON.stringify({ name: '', updatedAt: Date.now() }))
+            } catch (error) {
+              // Review D7: the retirement failure is no longer fully silent —
+              // one diagnostic line (the migration still retries next launch).
+              console.warn('[App] legacy prefs.name retirement failed:', error instanceof Error ? error.message : error)
+            }
           },
         })
         if (!isCurrentAccount()) return
@@ -638,8 +645,11 @@ export default function App() {
     let cancelled = false
     window.electronAPI.adminGetMyProfile()
       .then(result => {
+        // Review D7: the extra self-comparison here compared the SAME render's
+        // closure values (always false — never fired). `cancelled` IS the
+        // fence: the effect re-runs per account change and the cleanup flips
+        // it, so a superseded account's late profile never lands.
         if (cancelled || !result.success) return
-        if (currentAdminUser?.userId !== accountId) return
         setMyProfile(result.profile)
       })
       .catch(() => {
@@ -992,6 +1002,10 @@ export default function App() {
     ;(window.electronAPI as { browserPaneDestroyAll?: () => Promise<void> } | undefined)
       ?.browserPaneDestroyAll?.()
       ?.catch(() => undefined)
+    // POO-487 review D1: cached avatar bytes were read under the leaving
+    // account's session bearer — they die with the session (old-account
+    // images never survive into the next account's surfaces).
+    clearAvatarImageCacheForAccountChange()
   }, [
     applyPendingQuestions,
     clearLateDeltaTargets,
@@ -1773,6 +1787,10 @@ export default function App() {
     initialSetupNeeds: setupNeeds || undefined,
     // POO-487: the 「怎么称呼你」 step is a FIRST-RUN-only affordance (G3).
     allowIdentityStep: identityStepAllowed,
+    // POO-487 review D4: the ask-name step's PATCH lands BEFORE completion —
+    // its returned profile publishes through the same shell bridge as edits,
+    // so the bootstrap and every surface start from the submitted name.
+    onMyProfileEdited: handleMyProfileEdited,
   })
   const showAdminKicked = onboarding.showAdminKicked
   const handleAdminRelogin = onboarding.handleAdminRelogin
