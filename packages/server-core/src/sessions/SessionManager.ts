@@ -1218,6 +1218,15 @@ interface ManagedSession {
   // Incremented each time a new message starts processing.
   // Used to detect if a follow-up message has superseded the current one (stale-request guard).
   processingGeneration: number
+  /**
+   * POO-481 re-review (E3 narrowing, plan §6): the processingGeneration of
+   * the turn whose Stop paused the list (pauseForUserStop). A re-stop of
+   * THAT turn (double-click) keeps the plan_paused marker; any later turn —
+   * including one whose stopRequested was armed by a silent cancel (redirect
+   * / no-motion watchdog) — never matches. Runtime-only, never persisted
+   * (not in SESSION_PERSISTENT_FIELDS).
+   */
+  planPauseGeneration?: number
   // NOTE: Parent-child tracking state (pendingTools, parentToolStack, toolToParentMap,
   // pendingTextParent) has been removed. PoloAi now provides parentToolUseId
   // directly on all events using the SDK's authoritative parent_tool_use_id field.
@@ -15330,14 +15339,12 @@ export class SessionManager implements ISessionManager {
       }
     }
 
-    // POO-481 U4 re-review (E3 narrowing): read BEFORE the assignment below —
-    // a SECOND Stop on the SAME turn enters with stopRequested already true
-    // (the first Stop set it), while the FIRST Stop of any later turn enters
-    // with false (the turn end resets it). Only the same-turn re-stop keeps
-    // the plan_paused marker shape; a later unrelated turn's Stop takes the
-    // plain response_interrupted path (plan §6: otherwise leave things as
-    // they were).
-    const reStopSameTurn = managed.stopRequested === true
+    // POO-481 U4 re-review (E3 narrowing): the same-turn identity of a re-stop
+    // is NOT stopRequested — a silent cancel (redirect / no-motion watchdog)
+    // arms it within an unrelated turn too, which made that turn's user Stop
+    // look like a re-stop of the pausing one. The pausing Stop's own
+    // processingGeneration stamp (planPauseGeneration) is the identity; see
+    // the plan pause below.
 
     // Signal intent to stop - let the event loop drain remaining events before clearing isProcessing
     // This prevents losing in-flight messages after soft interrupt
@@ -15391,10 +15398,12 @@ export class SessionManager implements ISessionManager {
     // response_interrupted would flip the transcript affordance from「继续」
     // to「重新发送」mid-pause.
     // POO-481 U4 re-review (E3 narrowing): this re-stop exemption is scoped to
-    // the SAME turn (reStopSameTurn). A later unrelated turn whose list is
-    // still paused(user_stop) does NOT re-emit plan_paused — its Stop marks
-    // the plain response_interrupted (「重新发送」), per plan §6 the paused
-    // list itself is left untouched.
+    // the SAME turn via planPauseGeneration — only a re-stop of the turn whose
+    // Stop paused the list (double-click, same generation) keeps the
+    // plan_paused marker shape. A later unrelated turn whose list is still
+    // paused(user_stop) does NOT re-emit plan_paused — its Stop marks the
+    // plain response_interrupted (「重新发送」), per plan §6 the paused list
+    // itself is left untouched.
     let planPausedByStop = false
     let planPausedRemaining: number | undefined
     if (!silent && managed.goalRuntime?.turn === undefined && managed.plan && hasUncompletedItems(managed.plan.items)) {
@@ -15403,8 +15412,19 @@ export class SessionManager implements ISessionManager {
         if (paused) {
           planPausedByStop = true
           planPausedRemaining = countRemainingPlanItems(paused.items)
+          // plan §6: stamp WHICH turn's Stop caused the pause — only a re-stop
+          // of THIS turn (double-click) may re-emit plan_paused.
+          managed.planPauseGeneration = managed.processingGeneration
         }
-      } else if (reStopSameTurn && managed.plan.status === 'paused' && managed.plan.pauseReason === 'user_stop') {
+      } else if (
+        // Same-turn double-click only: the stamp left by the pausing Stop
+        // must still be the live turn's generation. A silent cancel arms
+        // stopRequested in an unrelated turn too, so the old stopRequested
+        // probe mis-counted that turn's Stop as a re-stop of the pausing one.
+        managed.planPauseGeneration === managed.processingGeneration
+        && managed.plan.status === 'paused'
+        && managed.plan.pauseReason === 'user_stop'
+      ) {
         planPausedByStop = true
         planPausedRemaining = countRemainingPlanItems(managed.plan.items)
       }

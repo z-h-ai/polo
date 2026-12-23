@@ -1621,6 +1621,7 @@ describe('PiEventAdapter', () => {
           overflowResends: 0,
           compactions: 1,
           segments: 0,
+          planNudges: 0,
         },
         reasons: ['output_limit_text', 'compaction_failed_presend'],
       });
@@ -1640,6 +1641,7 @@ describe('PiEventAdapter', () => {
           overflowResends: 0,
           compactions: 0,
           segments: 0,
+          planNudges: 0,
         },
         reasons: [],
       }]);

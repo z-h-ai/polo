@@ -660,7 +660,11 @@ describe('plan (task list) at the SessionManager level (POO-481 U4)', () => {
     expect((managed as { plan?: PlanRecord }).plan?.pauseReason).toBe('user_stop')
     expect((managed as { plan?: PlanRecord }).plan?.revision).toBe(makePlan().revision + 1)
     // …and the TAIL marker is still the plan_paused one (both markers are).
-    const markers = notesOf(managed).filter(note => note.statusType === 'plan_paused' || note.statusType === 'response_interrupted')
+    // notesOf does NOT include the plain response_interrupted marker — filter
+    // the raw transcript (same as the narrowing tests) so a degraded marker
+    // cannot hide.
+    const markers = ((managed as unknown as { messages: Array<Record<string, unknown>> }).messages)
+      .filter(note => note.statusType === 'plan_paused' || note.statusType === 'response_interrupted')
     expect(markers.map(note => note.statusType)).toEqual(['plan_paused', 'plan_paused'])
   })
 
@@ -728,6 +732,53 @@ describe('plan (task list) at the SessionManager level (POO-481 U4)', () => {
     const markers = ((managed as unknown as { messages: Array<Record<string, unknown>> }).messages)
       .filter(note => note.statusType === 'plan_paused' || note.statusType === 'response_interrupted')
     expect(markers.map(note => note.statusType)).toEqual(['plan_paused', 'response_interrupted'])
+
+    // The list itself is untouched: still paused(user_stop).
+    expect((managed as { plan?: PlanRecord }).plan?.status).toBe('paused')
+    expect((managed as { plan?: PlanRecord }).plan?.pauseReason).toBe('user_stop')
+  })
+
+  it('review re-stop narrowing 2: a silent-cancelled unrelated turn whose Stop lands in the drain window marks response_interrupted, not plan_paused', async () => {
+    // plan §6: ONLY the same-turn double-click of the Stop that PAUSED the
+    // list may re-emit plan_paused. A silent cancel in a later unrelated
+    // turn (no-motion watchdog / redirect — all funnel into
+    // cancelProcessing(id, true, …), the direct call below is that exact
+    // entry) arms stopRequested WITHOUT ending the turn, so a stopRequested
+    // probe mis-counts this turn's user Stop as a re-stop of the pausing
+    // one. Same-turn identity is the processingGeneration stamp left by the
+    // pausing Stop, not the stopRequested flag.
+    const managed = buildSession('plan-restop-silent', {
+      plan: { ...makePlan(), status: 'paused', pauseReason: 'user_stop' },
+    })
+    // The turn stays live through BOTH cancels (a wedged turn drains
+    // slowly) — the user Stop must land inside the drain window.
+    let releaseTurn: () => void = () => {}
+    const gate = new Promise<void>(resolve => { releaseTurn = resolve })
+    ;(managed as unknown as { agent: unknown }).agent = {
+      ...(makeFakeAgent([]) as Record<string, unknown>),
+      chat: async function* () {
+        yield { type: 'text_delta', text: 'wedged…' }
+        await gate
+        yield { type: 'turn_outcome', outcome: 'aborted', auto: WORKER_AUTO, reasons: [] }
+        yield { type: 'complete' }
+      },
+    }
+    const send = sm.sendMessage('plan-restop-silent', 'another thought', undefined, undefined, { invocationSource: 'desktop' })
+    await waitFor(() => (managed as unknown as { isProcessing: boolean }).isProcessing)
+
+    // The unrelated turn silently cancels first (watchdog-shaped).
+    await sm.cancelProcessing('plan-restop-silent', true)
+    // The user's Stop lands in the drain window (isProcessing still true).
+    await sm.cancelProcessing('plan-restop-silent', false)
+    releaseTurn()
+    await send
+
+    // The marker is the plain response_interrupted — NOT a second
+    // plan_paused. The silent cancel never emits a marker, so the
+    // transcript carries exactly one of them from this turn.
+    const markers = ((managed as unknown as { messages: Array<Record<string, unknown>> }).messages)
+      .filter(note => note.statusType === 'plan_paused' || note.statusType === 'response_interrupted')
+    expect(markers.map(note => note.statusType)).toEqual(['response_interrupted'])
 
     // The list itself is untouched: still paused(user_stop).
     expect((managed as { plan?: PlanRecord }).plan?.status).toBe('paused')

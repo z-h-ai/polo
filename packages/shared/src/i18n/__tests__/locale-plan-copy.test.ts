@@ -121,7 +121,9 @@ describe("POO-481 plan-copy audit (locale-turn-stop-copy style)", () => {
     );
     expect(sessionManager).toContain("i18n.t('" + PLURAL_FAMILY + "'");
     expect(sessionManager).toContain("i18n.t('chat.plan.resumeMessage')");
-    expect(sessionManager).toContain("i18n.t('chat.plan.doneLine')");
+    // doneLine is a pluralized interpolation key — the call site MUST pass
+    // { total }, so pin the interpolated form, not the bare key.
+    expect(sessionManager).toContain("i18n.t('chat.plan.doneLine', { total })");
     // chat.turnStop.planNoProgress rides pushTurnStopNote's i18nKey parameter
     // (same shape as the four audited turn-stop keys) — the call site pins it.
     expect(sessionManager).toContain("'chat.turnStop.planNoProgress'");
