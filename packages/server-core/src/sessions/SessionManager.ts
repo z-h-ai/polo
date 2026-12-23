@@ -11416,8 +11416,12 @@ export class SessionManager implements ISessionManager {
   /** Bell summary cap: keep summaries one line short (panel line 2). */
   private static readonly FRESH_SUMMARY_MAX = 120
 
-  private static summarizeText(raw: string, max = SessionManager.FRESH_SUMMARY_MAX): string {
-    const text = raw.replace(/\s+/g, ' ').trim()
+  private static summarizeText(raw: string | undefined, max = SessionManager.FRESH_SUMMARY_MAX): string {
+    // POO-480 merge-integration: body-less turns (POO-479's stalled /
+    // no_response / compaction_failed routes) can leave messages whose
+    // content is not renderable text — tolerate undefined instead of
+    // throwing inside the turn-end chain.
+    const text = (typeof raw === 'string' ? raw : '').replace(/\s+/g, ' ').trim()
     // POO-467 (n2 review): slice on CODE POINTS — a CJK-agnostic UTF-16 cut
     // can split a surrogate pair and end the summary on a lone surrogate.
     const codePoints = Array.from(text)
@@ -15652,7 +15656,11 @@ export class SessionManager implements ISessionManager {
     const note: Message = {
       id: generateMessageId(),
       role: 'info',
-      content: i18n.t(i18nKey),
+      // POO-480 merge-integration: i18n.t can return undefined when the key
+      // is missing (unit-test i18n without the locale files) — a Message
+      // content must stay a string, or the bell's buildFailedFresh →
+      // summarizeText throws on it and kills the turn-end goal routing.
+      content: i18n.t(i18nKey) ?? '',
       timestamp: this.monotonic(),
       statusType,
     }
