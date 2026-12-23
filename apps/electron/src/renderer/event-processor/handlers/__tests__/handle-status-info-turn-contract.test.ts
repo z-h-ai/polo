@@ -66,6 +66,25 @@ describe('handleStatus carries the POO-479 phase (unit 4)', () => {
     expect(row?.content).not.toBe('Compacting context...')
   })
 
+  it('verifying lands ONLY on the session status — no transcript row (POO-481 U7, PLAN-08)', () => {
+    const event: StatusEvent = {
+      type: 'status',
+      sessionId: 'session-1',
+      message: 'Verifying whether everything was done...',
+      statusType: 'verifying',
+    }
+    const next = handleStatus(makeState(), event)
+
+    // The bottom ProcessingIndicator renders chat.processing.verifying from
+    // the stored phase...
+    expect(next.state.session.currentStatus).toMatchObject({
+      message: 'Verifying whether everything was done...',
+      statusType: 'verifying',
+    })
+    // ...and the transcript grows NO row — 无多余转录行.
+    expect(next.state.session.messages).toHaveLength(0)
+  })
+
   it('the compaction_end cleanup still converts the compacting row (statusType kept)', () => {
     const statusNext = handleStatus(makeState(), {
       type: 'status',
@@ -93,6 +112,8 @@ describe('handleInfo carries the POO-479 stop markers (unit 4)', () => {
     ['turn_incomplete'],
     ['turn_stalled'],
     ['compaction_failed'],
+    // POO-481 U7: the plan_no_progress note joins the same marker family.
+    ['plan_no_progress'],
   ] as const)('%s lands on the appended info message', (statusType) => {
     const event: InfoEvent = {
       type: 'info',
@@ -113,5 +134,57 @@ describe('handleInfo carries the POO-479 stop markers (unit 4)', () => {
     const event: InfoEvent = { type: 'info', sessionId: 'session-1', message: 'notice' }
     const next = handleInfo(makeState(), event)
     expect(next.state.session.messages.at(-1)?.statusType).toBeUndefined()
+  })
+
+  it('plan_no_progress carries planRemaining onto the stored message (the note\'s second line)', () => {
+    const event: InfoEvent = {
+      type: 'info',
+      sessionId: 'session-1',
+      message: 'stored fallback content',
+      statusType: 'plan_no_progress',
+      timestamp: 1234,
+      planRemaining: 3,
+    }
+    const next = handleInfo(makeState(), event)
+    const infoMessage = next.state.session.messages.at(-1)
+    expect(infoMessage?.statusType).toBe('plan_no_progress')
+    expect(infoMessage?.planRemaining).toBe(3)
+  })
+
+  it('plan_completed carries the planSummary snapshot onto the stored message (the fold)', () => {
+    const planSummary = {
+      total: 3,
+      items: [
+        { content: '第一步', status: 'completed' as const },
+        { content: '第二步', status: 'completed' as const },
+        { content: '第三步', status: 'completed' as const },
+      ],
+      trace: [{ kind: 'continue' as const, done: 2 }],
+    }
+    const event: InfoEvent = {
+      type: 'info',
+      sessionId: 'session-1',
+      message: '已完成 3 步',
+      statusType: 'plan_completed',
+      timestamp: 1234,
+      planSummary,
+    }
+    const next = handleInfo(makeState(), event)
+    const infoMessage = next.state.session.messages.at(-1)
+    expect(infoMessage?.statusType).toBe('plan_completed')
+    expect(infoMessage?.planSummary).toEqual(planSummary)
+  })
+
+  it('plan infos WITHOUT the payloads keep the Message fields unset', () => {
+    const event: InfoEvent = {
+      type: 'info',
+      sessionId: 'session-1',
+      message: 'stored fallback content',
+      statusType: 'plan_no_progress',
+    }
+    const next = handleInfo(makeState(), event)
+    const infoMessage = next.state.session.messages.at(-1)
+    expect(infoMessage?.planRemaining).toBeUndefined()
+    expect(infoMessage?.planSummary).toBeUndefined()
   })
 })

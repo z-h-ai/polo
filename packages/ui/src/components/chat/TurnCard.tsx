@@ -23,6 +23,7 @@ import {
   Pencil,
   FilePenLine,
   GitBranch,
+  HelpCircle,
 } from 'lucide-react'
 import { cn } from '../../lib/utils'
 import { PREVIEW_TEXT_THROTTLE_INTERVAL_MS, useThrottledValue } from '../../lib/useThrottledValue'
@@ -253,7 +254,10 @@ export type AnnotationInteractionMode = 'interactive' | 'tooltip-only'
 // Todo Types (for TodoWrite tool visualization)
 // ============================================================================
 
-export type TodoStatus = 'pending' | 'in_progress' | 'completed' | 'interrupted'
+// POO-481 U7: the todo tool's fourth state — a step parked on the user's
+// decision (plan §1/§8). Rendered as the accent question mark + the
+// turnCard.todoAwaitingConfirmation small label until the user replies.
+export type TodoStatus = 'pending' | 'in_progress' | 'completed' | 'awaiting_confirmation' | 'interrupted'
 
 export interface TodoItem {
   /** Task content/description */
@@ -2871,6 +2875,10 @@ function TodoStatusIcon({ status }: { status: TodoStatus }) {
       )
     case 'completed':
       return <CircleCheck className={cn(SIZE_CONFIG.iconSize, "shrink-0 text-accent")} />
+    // POO-481 U7: the「等你确认」state — the accent question mark mirrors the
+    // strip's awaiting badge (accent stays a point decoration).
+    case 'awaiting_confirmation':
+      return <HelpCircle className={cn(SIZE_CONFIG.iconSize, "shrink-0 text-accent")} />
     case 'interrupted':
       return <Ban className={cn(SIZE_CONFIG.iconSize, "shrink-0 text-muted-foreground/50")} />
   }
@@ -2878,6 +2886,7 @@ function TodoStatusIcon({ status }: { status: TodoStatus }) {
 
 /** Single todo row - styled like ActivityRow */
 function TodoRow({ todo }: { todo: TodoItem }) {
+  const { t } = useTranslation()
   const displayText = todo.status === 'in_progress' && todo.activeForm
     ? todo.activeForm
     : todo.content
@@ -2895,6 +2904,13 @@ function TodoRow({ todo }: { todo: TodoItem }) {
       )}>
         {displayText}
       </span>
+      {/* POO-481 U7: the awaiting step carries the small「等你确认」label
+          (same accent family as the strip's awaiting-user badge). */}
+      {todo.status === 'awaiting_confirmation' && (
+        <span className="shrink-0 rounded-full bg-accent/10 px-1.5 py-0.5 text-[11px] leading-none text-accent">
+          {t('turnCard.todoAwaitingConfirmation')}
+        </span>
+      )}
     </div>
   )
 }
@@ -2906,8 +2922,9 @@ interface TodoListProps {
 /**
  * TodoList - Displays the current state of TodoWrite tool
  * Styled to blend with TurnCard activities
+ * Exported so the awaiting-row test can render it in isolation.
  */
-function TodoList({ todos }: TodoListProps) {
+export function TodoList({ todos }: TodoListProps) {
   const { t } = useTranslation()
   if (todos.length === 0) return null
 

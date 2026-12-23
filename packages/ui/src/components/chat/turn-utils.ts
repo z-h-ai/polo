@@ -12,7 +12,7 @@ import i18n from 'i18next'
 import { normalizePreviewItems, parseMarkdownPreviewSpec } from '../markdown/markdown-preview-helpers'
 
 export { storedToMessage }
-import type { ActivityItem, ActivityStatus, ActivityType, ResponseContent, TodoItem } from './TurnCard'
+import type { ActivityItem, ActivityStatus, ActivityType, ResponseContent, TodoItem, TodoStatus } from './TurnCard'
 
 // Re-export ActivityItem for consumers
 export type { ActivityItem }
@@ -408,7 +408,10 @@ function extractTodosFromActivities(activities: ActivityItem[]): TodoItem[] | un
     if (input && Array.isArray(input.todos)) {
       return input.todos.map((todo: { content: string; status: string; activeForm?: string }) => ({
         content: todo.content,
-        status: todo.status as 'pending' | 'in_progress' | 'completed',
+        // POO-481 U7: the type widening only — the todo tool's
+        // awaiting_confirmation state flows through untouched so the
+        // TodoRow renders its accent question mark + small label.
+        status: todo.status as TodoStatus,
         activeForm: todo.activeForm,
       }))
     }

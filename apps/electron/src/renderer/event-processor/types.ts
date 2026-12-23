@@ -242,8 +242,16 @@ export interface InfoEvent {
   sessionId: string
   message: string
   // POO-479 unit 4: the four turn-stop markers map to chat.turnStop.* copy.
+  // POO-481 U7: the three plan info markers join — the appended info message
+  // carries planRemaining (the note's second line) / planSummary (the
+  // plan_completed fold) verbatim onto the stored Message.
   statusType?: 'compaction_complete' | 'no_response' | 'turn_incomplete' | 'turn_stalled' | 'compaction_failed'
+    | 'plan_no_progress' | 'plan_paused' | 'plan_completed'
   level?: 'info' | 'warning' | 'error' | 'success'
+  /** POO-481 U7: remaining (non-completed) step count at note time. */
+  planRemaining?: number
+  /** POO-481 U7: the finished-list snapshot a plan_completed row folds out to. */
+  planSummary?: import('@polo-ai/core/types').PlanMessageSummary
   /** Timestamp from main process for consistent ordering */
   timestamp?: number
 }
