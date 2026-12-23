@@ -100,24 +100,62 @@ export interface OutputLimitPolicy {
   setNextRequestMaxTokens(n?: number): void;
   /** A requested cap was rejected: the next value to try, or null to surface the error. */
   onRejected(model: Model<Api>, requested: number): number | null;
+  /**
+   * POO-480 unit 7 (thinking-only retries): the raise-ladder value for the
+   * next request — the first `thinkingRaiseLadder` entry strictly above the
+   * current effective value and not above the recorded rejection ceiling —
+   * or null when no higher rung exists (retry at the current value, reminder
+   * only).
+   */
+  nextRaise(model: Model<Api>): number | null;
 }
 
 export function createOutputLimitPolicy(): OutputLimitPolicy {
   let nextRequestOverride: number | undefined;
+  /** The value the last ACTUAL request used (overrides included). */
+  let lastEffective: number | undefined;
+  /** The value in effect BEFORE the last override was consumed (the raise fallback returns here). */
+  let preOverrideEffective: number | undefined;
+  /** A rejected raise records its value here: no future raise may reach it. */
+  let raiseCeiling: number | undefined;
   return {
     effective(model) {
       if (nextRequestOverride !== undefined) {
         const value = nextRequestOverride;
         nextRequestOverride = undefined;
+        preOverrideEffective = lastEffective;
+        lastEffective = value;
         return value;
       }
-      return registeredOutputLimit(model);
+      const registered = registeredOutputLimit(model);
+      lastEffective = registered;
+      return registered;
     },
     setNextRequestMaxTokens(n) {
       nextRequestOverride = n;
     },
-    onRejected(_model, requested) {
-      return OUTPUT_LIMITS.downgradeLadder.find(value => value < requested) ?? null;
+    nextRaise(model) {
+      const current = lastEffective ?? registeredOutputLimit(model);
+      // The ceiling EXCLUDES the rejected value itself: a cap the gateway
+      // rejected must never be raised into again.
+      const ceiling = raiseCeiling ?? Number.POSITIVE_INFINITY;
+      return OUTPUT_LIMITS.thinkingRaiseLadder.find(value => value > current && value < ceiling) ?? null;
+    },
+    onRejected(model, requested) {
+      if (requested > registeredOutputLimit(model)) {
+        // Unit 7: a rejected RAISE falls back to the value in effect before
+        // the raise (plan Q1/Q5: 升档被拒退回上一有效值) and records the
+        // ceiling — no further raise reaches the rejected value again.
+        raiseCeiling = requested;
+        const fallback = preOverrideEffective !== undefined && preOverrideEffective < requested
+          ? preOverrideEffective
+          : null;
+        if (fallback !== null) lastEffective = fallback;
+        return fallback;
+      }
+      const next = OUTPUT_LIMITS.downgradeLadder.find(value => value < requested) ?? null;
+      if (next !== null) lastEffective = next;
+      return next;
     },
   };
 }
@@ -134,8 +172,14 @@ export interface OutputLimitHooks {
     maxTokens: number | undefined;
     outcome: 'done' | 'error' | 'aborted' | 'no_terminal';
   }): void;
-  /** The explicit cap moved (downgrade resend; unit 7 adds the raise case). */
-  onLimitChange?(info: { kind: 'downgrade'; from: number; to: number; model: string }): void;
+  /**
+   * The explicit cap moved. `'downgrade'` = the transparent ladder resend;
+   * `'raise_fallback'` (POO-480 review P3-1) = a rejected RAISE fell back to
+   * the pre-raise value — the raised cap never took effect, so it is NOT a
+   * downgrade: `auto.limitDowngrades` (and unit 8's retries aggregate on the
+   * new definition) counts true downgrades only.
+   */
+  onLimitChange?(info: { kind: 'downgrade' | 'raise_fallback'; from: number; to: number; model: string }): void;
 }
 
 /**
@@ -308,7 +352,15 @@ async function runWithExplicitOutputLimit(
         // stops here and the ORIGINAL error surfaces unchanged.
         if (next !== null && next < rejectedMaxTokens) {
           callHook(hooks, 'onRequestEnd', { model: model.id, maxTokens: rejectedMaxTokens, outcome: 'error' });
-          callHook(hooks, 'onLimitChange', { kind: 'downgrade', from: rejectedMaxTokens, to: next, model: model.id });
+          // P3-1: a rejection ABOVE the registered value was a RAISE attempt
+          // (unit 7) — its fallback is reported as 'raise_fallback', not as a
+          // downgrade, so the downgrade counter stays true downgrades only.
+          callHook(hooks, 'onLimitChange', {
+            kind: rejectedMaxTokens > registeredOutputLimit(model) ? 'raise_fallback' : 'downgrade',
+            from: rejectedMaxTokens,
+            to: next,
+            model: model.id,
+          });
           requested = next;
           try {
             stream = await issueRequest(requested);

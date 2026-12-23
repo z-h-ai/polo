@@ -296,6 +296,7 @@ import { DEFAULT_CLOSED_STATUS_IDS, TaskSubscriptionManager, loadTaskChains, tra
 import { buildBackendRuntimeSignature, buildRestartRequiredSignature, filterAttachmentsForModelInput } from './runtime-config'
 import { hydrateStoredPathAttachmentBytes } from './attachment-model-input'
 import { startTurnTiming, type TurnTimingExitKind, type TurnTimingStopReason, type TurnTimingTracker } from './turn-timing'
+import { sanitizeLastStopTail } from './last-stop-sanitize'
 
 // Import from server-core domain utilities
 import { sanitizeForTitle, shouldActivateBrowserOverlay, normalizeBrowserToolName, rollbackFailedBranchCreation, releaseBrowserOwnershipOnForcedStop } from '@polo-ai/server-core/domain'
@@ -458,7 +459,7 @@ const PLAN_APPROVAL_MESSAGE = 'Plan approved, please execute.'
 // ============================================================================
 // POO-134: Goal state — one authoritative server-side controller per session.
 // ============================================================================
-import { GOAL_VERIFICATION_MAX_FILE_CHARS, buildGoalProjection, GoalController, resolveEvidenceBase, resolveEvidenceInputPath, sha256Hex, summarizeGoalFactInput, type GoalControllerHost, type GoalRuntimeState, type GoalTurnBinding } from './goal-controller'
+import { GOAL_VERIFICATION_MAX_FILE_CHARS, buildGoalProjection, GoalController, resolveEvidenceBase, resolveEvidenceInputPath, sha256Hex, summarizeGoalFactInput, type GoalControllerHost, type GoalRuntimeState, type GoalTurnBinding, type LastSystemStop } from './goal-controller'
 import { GOAL_UPDATE_TOOL_NAME, parseGoalUpdateReportPayload, type GoalUpdateReport } from '@polo-ai/session-tools-core'
 import type { GoalProjection, GoalRecord } from '@polo-ai/shared/protocol'
 import { isGoalRunning, isGoalTerminal } from '@polo-ai/shared/protocol'
@@ -1550,6 +1551,16 @@ interface ManagedSession {
   // Ephemeral — not persisted to disk. Cleared after one-shot injection.
   wasInterrupted?: boolean
   /**
+   * POO-480 unit 8: the「回一句接着做」hand-off — a stop-explaining worker
+   * terminal parked its outcome (plus the last written text, ≤200 chars) for
+   * the NEXT send. Consumed exactly once: ordinary user sends inject it as a
+   * hidden `<system-reminder>` at the effectiveMessage assembly point; goal
+   * continuations carry it inside their prompt (continueGoal). Cleared on
+   * completed/aborted/error terminals and by every consumption. Ephemeral —
+   * not persisted to disk.
+   */
+  lastSystemStop?: LastSystemStop
+  /**
    * POO-103: pending GenUI widget modelContext entries (from accepted
    * ui-events), injected one-shot into the next turn's context via the
    * effectiveMessage assembly point. Ephemeral — not persisted to disk.
@@ -1973,6 +1984,76 @@ export function buildProjectModelContextReminder(block: string): string {
 export function buildProjectFilesReadOnlyNotice(allowProjectContext: boolean, projectFilesWritable: boolean): string | null {
   if (!allowProjectContext || projectFilesWritable) return null
   return `<system-reminder>${i18n.t('chat.projectReadOnlyNotice')}</system-reminder>`
+}
+
+// ---------------------------------------------------------------------------
+// POO-480 unit 8 — the「回一句接着做」one-shot hidden reminder (plan §4 单元 8).
+// A stop-explaining worker terminal parks `lastSystemStop` on the session; the
+// NEXT user send injects the matching block at the effectiveMessage assembly
+// point (SDK context only — never a user bubble, never persisted) and clears
+// the slot. Fixed English copy, model-facing; the unified trailing sentence
+// points the model UP at the user's real message (the same direction the
+// interruption reminder uses) so a changed task wins.
+// ---------------------------------------------------------------------------
+
+/** The parked tail is the last ≤200 chars of the turn's final assistant text. */
+const LAST_SYSTEM_STOP_TAIL_CHARS = 200
+
+/** The unified trailing sentence appended to every variant. */
+const LAST_SYSTEM_STOP_FOLLOWS_SENTENCE = "The user's new message is above; if it changes the task, follow it and skip whatever no longer applies."
+
+/**
+ * The per-outcome body of the parked-stop reminder. The three error-route
+ * rows are written SEPARATELY (POO-480 review P3): a stall is the model's
+ * reply dying partway, no_response is a message that never got ANY reply,
+ * and compaction_failed means the user's message never reached the model —
+ * nothing was produced. By the time this reminder is delivered the resend
+ * is already underway (this reminder rides the resent send), so the row
+ * must NOT tell the model to "Resend" (review closing): it frames the
+ * message above as a fresh request to carry out in full.
+ */
+const LAST_SYSTEM_STOP_ERROR_ROUTE_BODIES: Record<'stalled' | 'no_response' | 'compaction_failed', string> = {
+  stalled: `Your previous reply stopped responding partway through. Resume the task from what is already visible in the conversation — do not restart from scratch. Break the remaining work into smaller pieces. ${LAST_SYSTEM_STOP_FOLLOWS_SENTENCE}`,
+  no_response: `Your previous message did not get a response. Resume the task from what is already visible in the conversation — do not restart from scratch. Break the remaining work into smaller pieces. ${LAST_SYSTEM_STOP_FOLLOWS_SENTENCE}`,
+  compaction_failed: `Your previous message never reached the model, so no work has been done yet. Treat the message above as a fresh request and carry it out in full. ${LAST_SYSTEM_STOP_FOLLOWS_SENTENCE}`,
+}
+
+/**
+ * Build the one-shot reminder for the parked stop. The tail is assistant-
+ * authored text, but it still rides the SAME reminder-frame fence as every
+ * other quoted context (`sanitizeLastStopTail`, the shared module: both
+ * frames' marker texts stripped, line breaks collapsed) so it cannot close —
+ * or forge structure inside — the `<system-reminder>` frame; the fence is
+ * applied HERE, on the consumer side, so every parked tail is fenced wherever
+ * it is embedded. Only the incomplete variant carries the tail: it is the one
+ * outcome where the model must resume an exact point
+ * (stalled/no_response/compaction_failed resume from the visible
+ * conversation, and thinking_only/empty_response have no useful written
+ * point).
+ */
+export function buildLastSystemStopReminder(lastStop: LastSystemStop): string | null {
+  const body = (() => {
+    switch (lastStop.outcome) {
+      case 'incomplete': {
+        const tail = lastStop.tail
+          ? ` It ended with: "${sanitizeLastStopTail(lastStop.tail)}"`
+          : ''
+        return `Your previous reply stopped before finishing (output limit reached). Continue from the exact point where it stopped — no apology, no recap. If it stopped mid-sentence, continue that sentence. Break the remaining work into smaller pieces and write them one at a time.${tail} ${LAST_SYSTEM_STOP_FOLLOWS_SENTENCE}`
+      }
+      case 'stalled':
+      case 'no_response':
+      case 'compaction_failed':
+        return LAST_SYSTEM_STOP_ERROR_ROUTE_BODIES[lastStop.outcome]
+      case 'thinking_only':
+        return `Your previous reply spent its entire output allowance on reasoning and produced no answer. Do not repeat that reasoning. Give your conclusion first, then write the remaining work in small pieces, one at a time. ${LAST_SYSTEM_STOP_FOLLOWS_SENTENCE}`
+      case 'empty_response':
+        return `Your previous reply was empty. Answer the user's message now, briefly and directly. ${LAST_SYSTEM_STOP_FOLLOWS_SENTENCE}`
+      default:
+        return null
+    }
+  })()
+  if (!body) return null
+  return `<system-reminder>${body}</system-reminder>`
 }
 
 /** POO-293: resolution budget for one message's skill mentions; a slow or
@@ -14071,10 +14152,37 @@ export class SessionManager implements ISessionManager {
       // Uses <system-reminder> tags so the LLM treats it as transient system guidance
       // rather than part of the user's message content. The original message is stored
       // in session JSONL (line ~3952); this only affects the SDK's in-process context.
+      //
+      // POO-480 unit 8 review P3-1: the stop hand-off (below) and this
+      // interruption note are semantically OPPOSITE — "continue from the
+      // exact point where it stopped" vs "do not repeat or continue the
+      // interrupted response". When a parked stop rides THIS send, the stop
+      // reminder WINS and the interruption note is skipped (the flag is still
+      // consumed one-shot so a stale「was interrupted」cannot leak onto a
+      // later turn).
+      const parkedStop = !internalContinuation ? managed.lastSystemStop : undefined
+      const stopReminder = parkedStop ? buildLastSystemStopReminder(parkedStop) : null
+      if (parkedStop) managed.lastSystemStop = undefined
       let effectiveMessage = message
       if (managed.wasInterrupted) {
-        effectiveMessage = `${message}\n\n<system-reminder>The previous assistant response was interrupted by the user and may be incomplete. Do not repeat or continue the interrupted response unless asked. Focus on the new message above.</system-reminder>`
         managed.wasInterrupted = false
+        if (!stopReminder) {
+          effectiveMessage = `${message}\n\n<system-reminder>The previous assistant response was interrupted by the user and may be incomplete. Do not repeat or continue the interrupted response unless asked. Focus on the new message above.</system-reminder>`
+        }
+      }
+
+      // POO-480 unit 8 — the「回一句接着做」one-shot hand-off (plan §4 单元 8).
+      // The last stop-explaining terminal parked `lastSystemStop`; THIS send
+      // consumes it: the hidden reminder tells the model why the previous turn
+      // stopped and where, so the user's "回一句" resumes instead of restarting.
+      // One-shot (cleared above — a queued replay of the same turn does not
+      // re-deliver it); the goal-continuation path is EXCLUDED — the goal's own
+      // continuation prompt carries the hand-off (continueGoal consumed the
+      // slot already; ruling ⑧ keeps the goal round free of the chat-frame
+      // reminder). SDK context only: never a user bubble, never persisted.
+      if (stopReminder) {
+        effectiveMessage = `${effectiveMessage}\n\n${stopReminder}`
+        sessionLog.info(`LAST_SYSTEM_STOP_INJECT outcome=${parkedStop!.outcome} tailChars=${parkedStop!.tail?.length ?? 0}`)
       }
 
       // POO-103: one-shot GenUI widget state injection. Entries were queued by
@@ -14255,6 +14363,15 @@ export class SessionManager implements ISessionManager {
       // turn_outcome), consumed by the terminal table at the `complete`
       // event (plan §3 终态 → 主进程处理).
       let turnOutcomeEvent: Extract<AgentEvent, { type: 'turn_outcome' }> | undefined
+      // POO-480 unit 8 review P1: the「回一句」hand-off tail must come from
+      // THIS turn's own final text. A turn that only made tool calls (W24:
+      // truncated tool calls exhausted the budget) wrote no body — falling
+      // back to the session-wide last non-intermediate assistant message
+      // would quote a PREVIOUS turn's closing line as "It ended with", and
+      // that reverse-find also lets sub-agent text (parentToolUseId)
+      // through. Record the last top-level final text seen in THIS turn's
+      // event stream; none → no tail parked.
+      let turnFinalText: string | undefined
 
       for await (const event of chatIterator) {
         if (this.cliAuthority && (!this.isOwnedCliSession(managed) || managed.runtimeOwnerToken !== cliTurnOwnerToken)) throw new Error('CLI_EXECUTION_GENERATION_REVOKED')
@@ -14282,6 +14399,9 @@ export class SessionManager implements ISessionManager {
           turnTiming?.noteHttpError()
         } else if (event.type === 'text_complete') {
           piEndedOnToolUse = event.isIntermediate === true
+          // POO-480 unit 8 review P1: only a FINAL (non-intermediate),
+          // top-level (no parentToolUseId) text of THIS turn feeds the tail.
+          if (event.isIntermediate === false && !event.parentToolUseId) turnFinalText = event.text
         } else if (event.type === 'tool_start') {
           piEndedOnToolUse = true
         } else if (event.type === 'turn_outcome') {
@@ -14496,6 +14616,13 @@ export class SessionManager implements ISessionManager {
           const turnOutcome = turnOutcomeEvent?.outcome
           if (turnOutcome) {
             const auto = turnOutcomeEvent!.auto
+            // POO-479 unit 4 / POO-480 unit 8: the retries aggregate sums the
+            // worker's auto counters — continuations + thinkingRetries +
+            // emptyRetries + limitDowngrades + overflowResends. limitDowngrades
+            // rides the NEW definition (POO-480 review P3-1): a rejected RAISE
+            // fell back ('raise_fallback') is reported by the worker as NOT a
+            // downgrade — the raised cap never took effect — so the aggregate
+            // counts TRUE ladder downgrades only; no exclusion is needed here.
             turnTimingRetries = auto.continuations + auto.thinkingRetries + auto.emptyRetries + auto.limitDowngrades + auto.overflowResends
             writeDiagEvent({
               event: 'turn_outcome',
@@ -14510,6 +14637,46 @@ export class SessionManager implements ISessionManager {
               compactions: auto.compactions,
               segments: auto.segments,
             })
+          }
+          // POO-480 unit 8 — the「回一句接着做」hand-off state (plan §4 单元 8):
+          // a stop-explaining terminal parks { outcome, tail } on the session
+          // for the NEXT send's one-shot hidden reminder; a clean terminal
+          // (completed / aborted — including the stop-requested exit — and the
+          // error terminal, whose red card already explained) clears any stale
+          // hand-off. The tail is THIS turn's final assistant text (末 200 字)
+          // and only the incomplete row consumes it — the other rows resume
+          // from the visible conversation, not an exact point.
+          // Ruling ⑧ (plan §7, extended by the unit 8 review): a GOAL-bound
+          // turn never renders the「先停了，你回一句」note for ANY of the
+          // three explanatory complete-route terminals (incomplete /
+          // thinking_only / empty_response) — the goal controller
+          // auto-continues and the「你回一句」note would fight it; the
+          // hand-off rides the goal continuation prompt instead
+          // (lastSystemStop still parks). The error-route rows keep their
+          // notes in goal mode (照终态表).
+          const goalAutoContinues = managed.goalRuntime?.turn !== undefined
+          if (turnOutcome) {
+            if (managed.stopRequested || turnOutcome === 'completed' || turnOutcome === 'aborted' || turnOutcome === 'error') {
+              managed.lastSystemStop = undefined
+            } else {
+              // POO-480 unit 8 review P1: the tail comes from THIS turn's
+              // own final top-level text (turnFinalText, gathered in the
+              // event loop) — never from the session-wide lastAssistantMsg,
+              // which a body-less turn (W24 tool-exhaustion shape) would
+              // resolve to a PREVIOUS round's closing line. No body this
+              // turn → no tail. Code-point-safe truncation (P3-6): a UTF-16
+              // slice(-200) could cut an astral emoji in half; Array.from
+              // iterates code points. The reminder-frame fence (marker text
+              // stripped) is applied by the CONSUMERS (buildLastSystemStop-
+              // Reminder / the goal continuation prompt), not here.
+              const tailText = turnOutcome === 'incomplete' && typeof turnFinalText === 'string'
+                ? Array.from(turnFinalText).slice(-LAST_SYSTEM_STOP_TAIL_CHARS).join('')
+                : undefined
+              managed.lastSystemStop = {
+                outcome: turnOutcome,
+                ...(tailText && tailText.length > 0 ? { tail: tailText } : {}),
+              }
+            }
           }
           if (managed.stopRequested) {
             turnTimingExit = 'aborted'
@@ -14532,10 +14699,14 @@ export class SessionManager implements ISessionManager {
               turnTimingStopReason = 'error'
             } else if (turnOutcome === 'incomplete' || turnOutcome === 'thinking_only') {
               turnTimingStopReason = turnOutcome === 'incomplete' ? 'output_limit' : 'thinking_only'
-              this.pushTurnStopNote(managed, 'turn_incomplete', 'chat.turnStop.incomplete')
+              // Ruling ⑧ (extended): goal mode auto-continues — the「你回一句」
+              // note is suppressed for BOTH rows, same reasoning as
+              // incomplete/empty_response.
+              if (!goalAutoContinues) this.pushTurnStopNote(managed, 'turn_incomplete', 'chat.turnStop.incomplete')
             } else if (turnOutcome === 'empty_response') {
               turnTimingStopReason = 'empty_response'
-              this.pushTurnStopNote(managed, 'no_response', 'chat.turnStop.noResponse')
+              // Ruling ⑧ (extended): goal mode auto-continues — no「你回一句」note.
+              if (!goalAutoContinues) this.pushTurnStopNote(managed, 'no_response', 'chat.turnStop.noResponse')
             } else {
               turnTimingStopReason = piEndedOnToolUse ? 'tool_use' : 'end_turn'
             }

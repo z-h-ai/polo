@@ -10,6 +10,7 @@ import {
   outcomeFor,
   realTurnClock,
   reasonFor,
+  resolveStepAction,
   zeroAutoCounters,
   type AssistantSnapshot,
   type TurnClock,
@@ -73,7 +74,7 @@ describe('POO-479 unit 3 — nine-row verdict table (plan §3 每步判定)', ()
     expect(reasonFor(verdict)).toBe(null);
   });
 
-  it('unit 3 has NO continuation path: every length classification is terminal incomplete', () => {
+  it('unit 3 fallback mapping is intact: outcomeFor maps every length classification to terminal incomplete', () => {
     for (const verdict of [
       classifyStep(snapshot({ stopReason: 'length', hasText: true })),
       classifyStep(snapshot({ stopReason: 'length', hasText: false, hasToolCall: true })),
@@ -86,6 +87,61 @@ describe('POO-479 unit 3 — nine-row verdict table (plan §3 每步判定)', ()
       continuations: 0, thinkingRetries: 0, emptyRetries: 0, toolBlocks: 0,
       limitDowngrades: 0, overflowResends: 0, compactions: 0, segments: 0,
     });
+  });
+});
+
+describe('POO-480 unit 6 — continuation decision table (resolveStepAction, plan §4 单元 6)', () => {
+  const autoOn = { autoContinue: true };
+
+  it('length_text with budget left → recover text; the counter is the only budget', () => {
+    for (const continuations of [0, 1, 2]) {
+      expect(resolveStepAction({ kind: 'length_text' }, { ...autoOn, continuations })).toEqual({ kind: 'recover', recovery: 'text' });
+    }
+    expect(resolveStepAction({ kind: 'length_text' }, { ...autoOn, continuations: 3 })).toEqual({ kind: 'terminal', outcome: 'incomplete' });
+    expect(resolveStepAction({ kind: 'length_text' }, { ...autoOn, continuations: 4 })).toEqual({ kind: 'terminal', outcome: 'incomplete' });
+  });
+
+  it('autoContinue:false → first truncation is terminal incomplete (维持现状: the unit 3 mapping)', () => {
+    expect(resolveStepAction({ kind: 'length_text' }, { autoContinue: false, continuations: 0 }))
+      .toEqual({ kind: 'terminal', outcome: 'incomplete' });
+  });
+
+  it('complete / intermediate / aborted / errors / tool rows stay terminal with their unit 3 outcomes', () => {
+    for (const [verdict, outcome] of [
+      [{ kind: 'complete' }, 'completed'],
+      [{ kind: 'intermediate' }, 'completed'],
+      [{ kind: 'length_tool_call' }, 'incomplete'],
+      [{ kind: 'overflow_error' }, 'error'],
+      [{ kind: 'other_error' }, 'error'],
+      [{ kind: 'aborted' }, 'aborted'],
+    ] as const) {
+      expect(resolveStepAction(verdict, { ...autoOn, continuations: 0, thinkingRetries: 0, emptyRetries: 0 })).toEqual({ kind: 'terminal', outcome });
+    }
+  });
+
+  it('POO-480 unit 7 rows: thinking-only → 升档重试 ≤2 → thinking_only; empty → 重试 1 次 → empty_response', () => {
+    // Thinking-only: budget left → recover; exhausted → thinking_only.
+    for (const thinkingRetries of [0, 1]) {
+      expect(resolveStepAction({ kind: 'length_thinking_only' }, { ...autoOn, continuations: 0, thinkingRetries, emptyRetries: 0 }))
+        .toEqual({ kind: 'recover', recovery: 'thinking' });
+    }
+    expect(resolveStepAction({ kind: 'length_thinking_only' }, { ...autoOn, continuations: 0, thinkingRetries: 2, emptyRetries: 0 }))
+      .toEqual({ kind: 'terminal', outcome: 'thinking_only' });
+    // autoContinue:false → the unit 3 mapping stays (维持现状).
+    expect(resolveStepAction({ kind: 'length_thinking_only' }, { autoContinue: false, continuations: 0, thinkingRetries: 0, emptyRetries: 0 }))
+      .toEqual({ kind: 'terminal', outcome: 'incomplete' });
+    // Empty: one retry, then empty_response.
+    expect(resolveStepAction({ kind: 'empty' }, { ...autoOn, continuations: 0, thinkingRetries: 0, emptyRetries: 0 }))
+      .toEqual({ kind: 'recover', recovery: 'empty' });
+    expect(resolveStepAction({ kind: 'empty' }, { ...autoOn, continuations: 0, thinkingRetries: 0, emptyRetries: 1 }))
+      .toEqual({ kind: 'terminal', outcome: 'empty_response' });
+    expect(resolveStepAction({ kind: 'empty' }, { autoContinue: false, continuations: 0, thinkingRetries: 0, emptyRetries: 0 }))
+      .toEqual({ kind: 'terminal', outcome: 'empty_response' });
+  });
+
+  it('a custom limits object overrides the default budget (test seam)', () => {
+    expect(resolveStepAction({ kind: 'length_text' }, { ...autoOn, continuations: 1, thinkingRetries: 0, emptyRetries: 0, limits: { textContinuations: 1, thinkingOnlyRetries: 2, emptyRetries: 1 } }))
+      .toEqual({ kind: 'terminal', outcome: 'incomplete' });
   });
 });
 

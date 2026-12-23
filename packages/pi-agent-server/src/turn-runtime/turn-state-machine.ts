@@ -10,10 +10,11 @@
  *  1. The per-step verdict table (plan §3 每步判定) — one final assistant
  *     message in, one verdict out. The nine rows are the contract; the
  *     worker's turn loop maps a verdict to recovery actions or a terminal.
- *     Unit 3 implements NO continuation retries: every `length` classification
- *     ends the turn as `incomplete` (reasons only), and `empty` ends as
- *     `empty_response` — the continuation paths are unit 6/7 (autoContinue
- *     flag is preset in shared/src/turn-runtime-flags.ts but not wired here).
+ *     POO-479 unit 3 shipped WITHOUT continuation retries (every `length`
+ *     classification ended `incomplete` via outcomeFor); POO-480 unit 6/7 add
+ *     the continuation DECISION as resolveStepAction — the runtime performs
+ *     the recoveries (reminder/raise/merge), outcomeFor stays the rollback
+ *     (autoContinue:false) mapping.
  *  2. The watchdogs (plan Q6) — armed/cleared from the streamFn wrapper's
  *     hooks, so a watchdog only runs while a model request is actually in
  *     flight (tool execution has no request in flight and never arms one).
@@ -185,6 +186,65 @@ export function outcomeFor(verdict: StepVerdict): TurnOutcome {
       return 'error';
     case 'aborted':
       return 'aborted';
+  }
+}
+
+// ---------------------------------------------------------------------------
+// POO-480 units 6/7 — the per-step CONTINUATION decision (plan §3 每步判定).
+// Pure: the runtime maps `recover` to the actual reminder / raise / merge
+// actions; `terminal` carries the outcome directly.
+// ---------------------------------------------------------------------------
+
+export type StepRecovery = 'text' | 'thinking' | 'empty';
+
+export type StepAction =
+  | { kind: 'recover'; recovery: StepRecovery }
+  | { kind: 'terminal'; outcome: TurnOutcome };
+
+export interface StepActionContext {
+  /** `autoContinue:false` = judge + record only, never continue (unit 3 behaviour). */
+  autoContinue: boolean;
+  continuations: number;
+  thinkingRetries: number;
+  emptyRetries: number;
+  limits?: Pick<typeof CONTINUATION_LIMITS, 'textContinuations' | 'thinkingOnlyRetries' | 'emptyRetries'>;
+}
+
+/**
+ * The continuation budgets of the judged verdict (plan §3 每步判定 rows 3-6):
+ * each counter is independent, and an exhausted budget (or the rollback flag)
+ * ends the turn with the classification's terminal.
+ *
+ * - `length_text` → 续写 ≤3 → `incomplete` (exhausted).
+ * - `length_thinking_only` → 升档 + 定向提醒 ≤2 → `thinking_only` when the
+ *   auto path is live (the plan §3 terminal vocabulary owns this row — the
+ *   stop-explanation copy is the same chat.turnStop.incomplete), the unit 3
+ *   `incomplete` mapping when `autoContinue:false` (维持现状).
+ * - `empty` → 重试 1 次 → `empty_response` (exhausted).
+ * - `length_tool_call` → the interception is safety behaviour handled LIVE at
+ *   tool-execution time (unit 7, NOT gated by autoContinue); at judgment time
+ *   the row stays the unit 3 `incomplete` fallback.
+ */
+export function resolveStepAction(verdict: StepVerdict, context: StepActionContext): StepAction {
+  const limits = context.limits ?? CONTINUATION_LIMITS;
+  switch (verdict.kind) {
+    case 'length_text':
+      if (context.autoContinue && context.continuations < limits.textContinuations) {
+        return { kind: 'recover', recovery: 'text' };
+      }
+      return { kind: 'terminal', outcome: 'incomplete' };
+    case 'length_thinking_only':
+      if (context.autoContinue && context.thinkingRetries < limits.thinkingOnlyRetries) {
+        return { kind: 'recover', recovery: 'thinking' };
+      }
+      return { kind: 'terminal', outcome: context.autoContinue ? 'thinking_only' : outcomeFor(verdict) };
+    case 'empty':
+      if (context.autoContinue && context.emptyRetries < limits.emptyRetries) {
+        return { kind: 'recover', recovery: 'empty' };
+      }
+      return { kind: 'terminal', outcome: 'empty_response' };
+    default:
+      return { kind: 'terminal', outcome: outcomeFor(verdict) };
   }
 }
 

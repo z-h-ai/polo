@@ -513,6 +513,14 @@ test('POO-479 unit 4: recordExit carries the REAL retry count summed from turn_o
   expect(record.stopReason).toBe('output_limit')
 })
 
+// POO-480 unit 8 review P3-7(f): the former "retries aggregates on the NEW
+// limitDowngrades definition" case was DELETED — it re-computed the sum
+// locally instead of exercising the production aggregation point
+// (SessionManager's turn_outcome consumer). The aggregation is now pinned at
+// that real point by turn-terminal-table.test.ts (real sendMessage, the
+// auto counters summed into record.retries), and the raise_fallback shape
+// itself is pinned worker-side by turn-runtime.wire.test.ts W27.
+
 test('POO-479 unit 4: retries stays 0 when no turn_outcome reported (wire default)', async () => {
   const tracker = startTurnTiming('sess-retries-zero', 1, { modelId: 'deepseek-chat' })!
   tracker.recordExit('aborted')

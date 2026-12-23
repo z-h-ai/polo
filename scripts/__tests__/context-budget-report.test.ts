@@ -180,6 +180,44 @@ describe('parseSessionRequests', () => {
     )
     expect(reqs.map((r) => r.isTurnStart)).toEqual([true, false])
   })
+
+  it('POO-480: sessions containing custom_message entries (worker turn reminders) parse without error and produce no phantom requests', () => {
+    // The auto-continuation reminders persist as `custom_message` entries
+    // (display:false) — NOT `message` entries. The parser must skip them
+    // silently (report.ts: 非 message 条目跳过) without treating them as
+    // user turns (which would wrongly flip the next assistant request into a
+    // turn start) or failing the parse.
+    const reminderEntry = {
+      type: 'custom_message',
+      customType: 'polo.turn-reminder',
+      content: '<system-reminder>Your previous reply reached its output limit…</system-reminder>',
+      display: false,
+      details: { kind: 'continue' },
+    }
+    const reqs = parseSessionRequests(
+      [
+        JSON.stringify(userEntry()),
+        JSON.stringify(assistantEntry({ input: 18774, output: 139, cacheRead: 8832, cacheWrite: 0 })),
+        JSON.stringify(reminderEntry),
+        JSON.stringify(assistantEntry({ input: 500, output: 100, cacheRead: 27500, cacheWrite: 0 })),
+        JSON.stringify(reminderEntry),
+      ].join('\n')
+    )
+    expect(reqs.length).toBe(2)
+    // The reminders did not reset the turn-start marker: only the FIRST
+    // request is a turn start.
+    expect(reqs.map((r) => r.isTurnStart)).toEqual([true, false])
+    // And the whole-file path stays green end to end.
+    const file = writeSessionFile('reminders/.pi-sessions/with-reminders.jsonl', [
+      userEntry(),
+      assistantEntry({ input: 18774, output: 139, cacheRead: 8832, cacheWrite: 0 }),
+      reminderEntry,
+      assistantEntry({ input: 500, output: 100, cacheRead: 27500, cacheWrite: 0 }),
+    ])
+    const analysis = analyzeSessionFile(file)
+    expect(analysis.requestCount).toBe(2)
+    expect(() => formatReport(analyzePathsIntoReport([file]))).not.toThrow()
+  })
 })
 
 // ── Analysis: session A ────────────────────────────────────────────────────
