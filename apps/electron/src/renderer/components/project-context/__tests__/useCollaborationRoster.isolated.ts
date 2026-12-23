@@ -13,9 +13,10 @@ import type { ListProjectMembersResponse } from '@polo-ai/shared/protocol'
  * - PFR-47: TWO mounted readers (the header roster + the panel's
  *   useProjectMembers) share ONE `pm:listProjectMembers` wire call through
  *   the shared store;
- * - PFR-48: the write-through path — a fresh store snapshot (as a member
- *   command's response lands) needs ZERO new wire reads for the header to
- *   follow;
+ * - POO-487 P1-1: a successful member mutation INVALIDATES the shared
+ *   snapshot and re-reads — the legacy-shaped command answer is never
+ *   adopted, so the faces converge onto the re-read answer (the r4
+ *   projection: space name + avatarUrl);
  * - search is CLIENT-side (the wire takes no `q`): the full snapshot keeps
  *   its unfiltered total while `members` narrows;
  * - a forbidden read is a real authority loss: data clears, count/role fall
@@ -56,7 +57,7 @@ const SCOPE = {
 }
 
 function member(accountId: string, name: string, role: 'owner' | 'manager' | 'member') {
-  return { accountId, displayName: name, role, createdAt: '2026-11-08T00:00:00.000Z' }
+  return { accountId, displayName: name, role, createdAt: '2026-11-08T00:00:00.000Z', avatarUrl: null }
 }
 
 function rosterResponse(overrides: Partial<ListProjectMembersResponse> = {}): ListProjectMembersResponse {
@@ -74,11 +75,15 @@ function rosterResponse(overrides: Partial<ListProjectMembersResponse> = {}): Li
 
 interface Harness {
   calls: Array<Record<string, unknown>>
+  addCalls: Array<Record<string, unknown>>
+  /** The pm:addProjectMembers answer — legacy r1 by default (POO-487 P1-1:
+   * the frozen mutation shape the hooks must never adopt). */
+  addResponse: Record<string, unknown> | Error
   respond: (input: Record<string, unknown>) => Promise<ListProjectMembersResponse>
 }
 
 function makeHarness(implementation?: (harness: Harness, input: Record<string, unknown>) => Promise<ListProjectMembersResponse>): Harness {
-  const harness: Harness = { calls: [], respond: async () => rosterResponse() }
+  const harness: Harness = { calls: [], addCalls: [], addResponse: {}, respond: async () => rosterResponse() }
   harness.respond = async (input: Record<string, unknown>) => {
     if (implementation) return implementation(harness, input)
     return rosterResponse()
@@ -89,6 +94,11 @@ function makeHarness(implementation?: (harness: Harness, input: Record<string, u
       pmListProjectMembers: async (input: Record<string, unknown>) => {
         harness.calls.push(input)
         return harness.respond(input)
+      },
+      pmAddProjectMembers: async (input: Record<string, unknown>) => {
+        harness.addCalls.push(input)
+        if (harness.addResponse instanceof Error) throw harness.addResponse
+        return harness.addResponse
       },
     },
   })
@@ -164,27 +174,139 @@ describe('useCollaborationRoster (POO-205 Q10, POO-383 U4 shared store)', () => 
     expect(roster.current?.errorKey).toBeNull()
   })
 
-  it('PFR-48: a write-through (the panel mutation response) updates the header with ZERO new requests', async () => {
-    const harness = makeHarness()
+  it('POO-487 P1-1: a successful mutation triggers the invalidation re-read — the header follows the re-read answer, never the legacy command answer', async () => {
+    const harness = makeHarness(async () => rosterResponse({
+      // The re-read lands the roster WITH the added colleague — the server's
+      // authoritative answer both faces must converge onto.
+      members: [
+        member('22222222-2222-4222-8222-222222222222', '王芳', 'owner'),
+        member('account-a', '李明', 'member'),
+        member('colleague-1', '赵六', 'member'),
+      ],
+    }))
     const roster: RosterRecorder = { current: null }
     const members: MembersRecorder = { current: null }
     await mountBoth(SCOPE, roster, members)
     expect(harness.calls).toHaveLength(1)
 
-    // Simulate the panel's removeMember success path: the command response IS
-    // the fresh roster, written through to the store.
+    // The production wiring (ChatPage): the panel's onMembersChanged IS the
+    // roster's reload. The mutation answer (harness.addResponse, legacy r1
+    // with NO members) is never adopted.
     await act(async () => {
-      writeProjectMembersSnapshot(SCOPE, [rosterResponse().members[0]!])
+      const outcome = await members.current?.addMembers(['colleague-1'], 'member')
+      expect(outcome).toMatchObject({ ok: true })
+      roster.current?.reload()
+    })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+
+    // At least ONE new pm:listProjectMembers rode the mutation — the
+    // invalidation's re-read (the legacy answer was never adopted), with the
+    // forced reload either joining that single-flight (2 total) or, if the
+    // re-read already landed, riding its own converging read (3).
+    expect(harness.addCalls).toHaveLength(1)
+    expect(harness.calls.length).toBeGreaterThanOrEqual(2)
+    // Both faces show the RE-READ answer.
+    expect(members.current?.members).toHaveLength(3)
+    expect(roster.current?.totalActiveMembers).toBe(3)
+  })
+
+  it('POO-487 P1-1 regression: r4 first load + a member mutation → snapshot re-read — the row keeps the space name + avatarUrl', async () => {
+    // The r4 wire projection: displayName = the SPACE name (COALESCE), a real
+    // avatarUrl — what the panel must KEEP showing after any mutation.
+    const r4Roster = (withColleague: boolean) => ({
+      contractVersion: 'poo196-client-enterprise-r4',
+      projectId: SCOPE.projectId,
+      members: [
+        {
+          accountId: '22222222-2222-4222-8222-222222222222',
+          displayName: '王芳（华东区空间姓名）',
+          avatarUrl: '/api/avatars/owner-space?v=aa',
+          role: 'owner',
+          createdAt: '2026-11-08T00:00:00.000Z',
+        },
+        {
+          accountId: 'account-a',
+          displayName: '李明（华东区空间姓名）',
+          avatarUrl: '/api/avatars/self-space?v=bb',
+          role: 'member',
+          createdAt: '2026-11-08T00:00:00.000Z',
+        },
+        ...(withColleague ? [{
+          accountId: 'colleague-1',
+          displayName: '赵六（华东区空间姓名）',
+          avatarUrl: '/api/avatars/colleague-space?v=cc',
+          role: 'member',
+          createdAt: '2026-11-08T00:00:00.000Z',
+        }] : []),
+      ],
+    })
+    const listBodies = [r4Roster(false), r4Roster(true)]
+    const listCalls: Array<Record<string, unknown>> = []
+    const addCalls: Array<Record<string, unknown>> = []
+    Object.defineProperty(window, 'electronAPI', {
+      configurable: true,
+      value: {
+        pmListProjectMembers: async (input: Record<string, unknown>) => {
+          listCalls.push(input)
+          return listBodies.shift() ?? r4Roster(true)
+        },
+        pmAddProjectMembers: async (input: Record<string, unknown>) => {
+          addCalls.push(input)
+          // The FROZEN legacy mutation answer: personal display names, NO
+          // avatarUrl key. Adopting it would paint this page over r4.
+          return {
+            contractVersion: 'poo205-contract-r1',
+            projectId: SCOPE.projectId,
+            members: [
+              { accountId: '22222222-2222-4222-8222-222222222222', displayName: '王芳', role: 'owner', createdAt: '2026-11-08T00:00:00.000Z' },
+              { accountId: 'account-a', displayName: '李明', role: 'member', createdAt: '2026-11-08T00:00:00.000Z' },
+              { accountId: 'colleague-1', displayName: '赵六', role: 'member', createdAt: '2026-11-08T00:00:00.000Z' },
+            ],
+          }
+        },
+      },
     })
 
-    // The header count follows with NO new pm:listProjectMembers call.
-    expect(harness.calls).toHaveLength(1)
-    expect(roster.current?.totalActiveMembers).toBe(1)
-    expect(members.current?.members).toHaveLength(1)
-    // …and the hook's own reload adopts the fresh snapshot (still 0 reads).
-    await act(async () => { roster.current?.reload() })
-    expect(harness.calls).toHaveLength(1)
-    expect(roster.current?.totalActiveMembers).toBe(1)
+    const roster: RosterRecorder = { current: null }
+    const members: MembersRecorder = { current: null }
+    await mountBoth(SCOPE, roster, members)
+    expect(listCalls).toHaveLength(1)
+    // r4 first load: the row shows the space name + avatar.
+    expect(members.current?.members[0]).toMatchObject({
+      displayName: '王芳（华东区空间姓名）',
+      avatarUrl: '/api/avatars/owner-space?v=aa',
+    })
+
+    // The mutation succeeds with the legacy answer; the hook must discard it
+    // and re-read through pm:listProjectMembers.
+    await act(async () => {
+      const outcome = await members.current?.addMembers(['colleague-1'], 'member')
+      expect(outcome).toMatchObject({ ok: true })
+    })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+
+    // The re-read rode pm:listProjectMembers (the legacy answer was NOT adopted).
+    expect(addCalls).toHaveLength(1)
+    expect(listCalls).toHaveLength(2)
+    // Final rows = the r4 re-read answer: space name + avatar preserved, and
+    // the added colleague present from the server's own answer.
+    const rows = members.current?.members ?? []
+    expect(rows).toHaveLength(3)
+    expect(rows[0]).toMatchObject({
+      displayName: '王芳（华东区空间姓名）',
+      avatarUrl: '/api/avatars/owner-space?v=aa',
+    })
+    expect(rows[2]).toMatchObject({
+      accountId: 'colleague-1',
+      displayName: '赵六（华东区空间姓名）',
+      avatarUrl: '/api/avatars/colleague-space?v=cc',
+    })
+    // The header projection converged onto the same r4 answer.
+    expect(roster.current?.members[0]).toMatchObject({
+      displayName: '王芳（华东区空间姓名）',
+      avatarUrl: '/api/avatars/owner-space?v=aa',
+    })
+    expect(roster.current?.totalActiveMembers).toBe(3)
   })
 
   it('a missing own row degrades the viewer role to null — never a guessed authority', async () => {
@@ -318,9 +440,10 @@ describe('useCollaborationRoster (POO-205 Q10, POO-383 U4 shared store)', () => 
     expect(recorder.current?.loading).toBe(true)
     expect(harness.calls).toHaveLength(1)
 
-    // The mutation's response IS the freshest roster: written through with a
-    // generation bump — the read that started BEFORE the command must never
-    // publish its pre-command wire page over the fresh answer (PFR-48).
+    // A write-through (the store's primitive, driven directly here) bumps the
+    // key's generation — the read that started BEFORE the write must never
+    // publish its pre-write wire page over the written answer (review F7; the
+    // same algebra fences the invalidation re-read).
     await act(async () => {
       writeProjectMembersSnapshot(SCOPE, [
         member('88888888-8888-4888-8888-888888888888', '写穿者', 'manager'),

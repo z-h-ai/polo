@@ -10,14 +10,17 @@ import { clearProjectSigninRequired, markProjectSigninRequired, observeProjectSc
  * store read through `useSyncExternalStore`, single-flight wire reads per
  * key, generation-gated completions, and a TTL on ADOPTION only.
  *
- * Contracts (POO-383 定案):
+ * Contracts (POO-383 定案; POO-487 P1-1 修订):
  * - 页头 (useCollaborationRoster) and 面板 (useProjectMembers) consume ONE
  *   answer — `pm:listProjectMembers` fires at most once however many readers
  *   mount (PFR-47);
- * - a mutation response IS the freshest roster: `writeProjectMembersSnapshot`
- *   writes it through to every subscriber with NO new wire read (PFR-48) and
- *   bumps the key's generation so a pre-command in-flight read is discarded
- *   when it lands (review F7);
+ * - POO-487 P1-1: a member command's response rides the FROZEN legacy r1
+ *   shape (personal name, no avatar), so mutations NO LONGER write it
+ *   through — a successful command calls `invalidateProjectMembers`, which
+ *   drops the cached answer (fetchedAt = 0) and re-reads through the
+ *   r4-negotiated `pm:listProjectMembers`. `writeProjectMembersSnapshot`
+ *   remains the write-through primitive (it still bumps the key's generation
+ *   so a pre-command in-flight read is discarded when it lands — review F7);
  * - failures are never cached as the answer (`fetchedAt` stays 0, so the next
  *   adopt-or-fetch re-reads); a forbidden read CLEARS the data (失权即清数据);
  * - the store is keyed by (account, workspace, space, project) — an account
@@ -259,10 +262,13 @@ function latestMembersAnswer(key: string, self?: Promise<readonly ProjectMember[
 }
 
 /**
- * Write-through for mutations (PFR-48): a member command's response IS the
- * freshest roster — written through to every subscriber with `fetchedAt`
- * refreshed (it is a successful authoritative read), no wire re-read, no
- * single-flight bypass. The pending error retires with the write.
+ * Write-through primitive (PFR-48): the given roster is written through to
+ * every subscriber with `fetchedAt` refreshed (a successful authoritative
+ * read), no wire re-read, no single-flight bypass; the pending error retires
+ * with the write. POO-487 P1-1: member commands no longer ride this path —
+ * their answers are legacy-shaped, so the hooks invalidate + re-read
+ * instead. The primitive stays for callers holding an authoritative,
+ * r4-projected roster in hand.
  */
 export function writeProjectMembersSnapshot(scope: ProjectMembersScope, members: readonly ProjectMember[]): void {
   const key = projectMembersScopeKey(scope)

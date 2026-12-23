@@ -1,7 +1,7 @@
 // GENERATED FILE — do not edit by hand.
 // Source of truth: polo-admin `src/lib/enterprises/client-contracts.ts` and the
 // CLIENT-CONTRACT block of `src/lib/enterprises/create-presentation.ts`.
-// Contract: poo196-client-enterprise-r3 · contracts sha256: 98b8703995f38d342bd66f3f3a382a415babc5050f0bc6f9fef22bd243562626 · presentation sha256: 929fc0b70fd2189a359a3f84be82478ec8135458121c30ebd8ea6c883acc7d1c
+// Contract: poo196-client-enterprise-r3 · contracts sha256: a36a885cb3738e9473b63d99a71177fb9d70c688beec95faae39e52882ca2681 · presentation sha256: 929fc0b70fd2189a359a3f84be82478ec8135458121c30ebd8ea6c883acc7d1c
 // Regenerate: `tsx scripts/export-client-enterprise-contract.ts <this-file>` (polo-admin repo);
 // `--check` verifies no drift between the two repos.
 import { z } from 'zod'
@@ -333,14 +333,18 @@ export const clientColleagueProjectStateSchema = z.enum([
 ]);
 export type ClientColleagueProjectState = z.infer<typeof clientColleagueProjectStateSchema>;
 
-/** The directory NEVER carries a contact field, a username or an avatar URL:
- * the client renders a localized placeholder for a missing name and a
- * first-letter avatar for the always-null image. */
+/** The directory NEVER carries a contact field or a username. The identity
+ * fields are version-negotiated: the frozen legacy shape answers
+ * displayName=null and avatarUrl=null (the client renders a localized
+ * placeholder and a first-letter avatar block), while the POL-401 negotiated
+ * r4 projection carries the source space's display name and a path-style
+ * avatar URL (`/api/avatars/<userId>?v=<sha>`; null = default first-letter
+ * avatar block). Still no contact, no username, ever. */
 export const clientColleagueOptionSchema = z
   .object({
     userId: uuidSchema,
     displayName: z.string().nullable(),
-    avatarUrl: z.null(),
+    avatarUrl: z.string().nullable(),
     projectState: clientColleagueProjectStateSchema,
   })
   .strict();
@@ -367,6 +371,28 @@ export const clientColleagueOptionsResponseSchema = z
 export type ClientColleagueOptionsResponse = z.infer<typeof clientColleagueOptionsResponseSchema>;
 
 // ---------------------------------------------------------------------------
+// POL-401 identity projection (r4): the negotiated directory/roster shapes.
+// The frozen legacy responses keep the exact old wire bytes (no
+// `contractVersion`, `avatarUrl` always null, personal display names only);
+// only a request negotiated with `?clientEnterpriseContract=<r4>` — following
+// the POO-196 D6 list precedent — receives the versioned envelope with the
+// per-space display name and the real avatar URL.
+// ---------------------------------------------------------------------------
+
+/** POL-401: the negotiated identity-projection version. A request without the
+ * negotiation parameter stays on the frozen legacy shape; only this exact
+ * literal upgrades, anything else is the deterministic 409
+ * `contract_version_unsupported`. */
+export const CLIENT_ENTERPRISE_CONTRACT_VERSION_R4 = "poo196-client-enterprise-r4";
+
+export const clientColleagueOptionsResponseR4Schema = clientColleagueOptionsResponseSchema
+  .extend({
+    contractVersion: z.literal(CLIENT_ENTERPRISE_CONTRACT_VERSION_R4),
+  })
+  .strict();
+export type ClientColleagueOptionsResponseR4 = z.infer<typeof clientColleagueOptionsResponseR4Schema>;
+
+// ---------------------------------------------------------------------------
 // POO-196 R3 (D4): minimal collaboration roster — every active role reads the
 // same scoped projection. No contact, no governance fields, no invitation
 // records; the count comes from the same snapshot as the page.
@@ -376,7 +402,7 @@ export const clientCollaborationRosterMemberSchema = z
   .object({
     userId: uuidSchema,
     displayName: z.string().nullable(),
-    avatarUrl: z.null(),
+    avatarUrl: z.string().nullable(),
     role: clientMemberRoleSchema,
     isSelf: z.boolean(),
   })
@@ -394,6 +420,13 @@ export const clientCollaborationRosterResponseSchema = z
   })
   .strict();
 export type ClientCollaborationRosterResponse = z.infer<typeof clientCollaborationRosterResponseSchema>;
+
+export const clientCollaborationRosterResponseR4Schema = clientCollaborationRosterResponseSchema
+  .extend({
+    contractVersion: z.literal(CLIENT_ENTERPRISE_CONTRACT_VERSION_R4),
+  })
+  .strict();
+export type ClientCollaborationRosterResponseR4 = z.infer<typeof clientCollaborationRosterResponseR4Schema>;
 
 // ---------------------------------------------------------------------------
 // POO-196 R3 (D5): colleague invitation bridge — one selected person per

@@ -583,6 +583,13 @@ mock.module('@polo-ai/shared/config', () => ({
   CONFIG_DIR: join(tmpdir(), `polo-native-admin-session-test-${process.pid}`),
   getWorkspaceByNameOrId: () => null,
   setSetupDeferred: () => {},
+  // POO-487: the prompt-identity seam — tests here install nothing, so the
+  // default (no reader / no space context) keeps the Name line empty.
+  setPromptIdentityNameReader: () => {},
+  resolvePromptIdentityName: () => null,
+  // The resolver reads the verified product-space list through this module;
+  // tests here have no space context (no storage file) → null.
+  getProductSpaceContextStorage: () => null,
   getAdminUrl: () => configState.adminUrl,
   getAdminConfigVersion: () => configState.adminConfigVersion,
   setAdminConfigVersion: (version: string | undefined) => {

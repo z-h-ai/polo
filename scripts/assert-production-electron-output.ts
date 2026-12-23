@@ -749,8 +749,17 @@ export function assertPreloadBundlesContainNoZod(
  * chain from preload"): the server.ts STATIC chain left the bundle, but ws
  * itself is still in it lazily (~126 KB in a `__commonJS` wrapper, no
  * top-level call) — this budget covers lazy ws too.
+ *
+ * 2026-12-23 re-measurement (POO-487, baseline dev@4ac482e96): the identity
+ * client adds six REQUIRED self-identity RPC wrappers to the preload startup
+ * path (adminGetMyProfile / adminFetchAvatarImage / adminUpdateMyProfile /
+ * adminUploadMyAvatar / adminDeleteMyAvatar /
+ * adminUpdateMyEnterpriseMembershipName) plus their channel constants —
+ * measured 356,570 bytes (356,352 budget + 218 over, no heavy module
+ * reintroduced; zod-free gate still green). ×1.05, ceil to whole KB →
+ * 374,784.
  */
-export const BOOTSTRAP_PRELOAD_MAX_BYTES = 356_352
+export const BOOTSTRAP_PRELOAD_MAX_BYTES = 374_784
 
 /**
  * Fail closed unless the bootstrap (main-window) preload bundle stays within

@@ -35,8 +35,8 @@ const SCOPE = {
   organizationEnterpriseId: 'ent-org',
 }
 
-function colleague(accountId: string, name: string): { accountId: string; displayName: string | null; organizationRole: 'owner' | 'manager' | 'member' } {
-  return { accountId, displayName: name, organizationRole: 'member' }
+function colleague(accountId: string, name: string): { accountId: string; displayName: string | null; organizationRole: 'owner' | 'manager' | 'member'; avatarUrl: string | null } {
+  return { accountId, displayName: name, organizationRole: 'member', avatarUrl: null }
 }
 
 function directoryResponse(overrides: Partial<ListOrganizationColleaguesResponse> = {}): ListOrganizationColleaguesResponse {

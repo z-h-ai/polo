@@ -31,7 +31,7 @@ import {
   startInvocationCredentialProxy,
   type InvocationCredentialProxy,
 } from '../credentials/index.ts';
-import { loadPreferences, formatPreferencesForPrompt, getCoAuthorPreference } from '../config/preferences.ts';
+import { loadPreferences, formatPreferencesForPrompt, resolvePromptIdentityName, getCoAuthorPreference } from '../config/preferences.ts';
 import type { FileAttachment } from '../utils/files.ts';
 import { attachmentPromptLines } from './attachment-prompt-lines.ts';
 import type { LLMQueryRequest, LLMQueryOptions, LLMQueryResult } from './llm-tool.ts';
@@ -1347,8 +1347,12 @@ export class ClaudeAgent extends BaseAgent {
       const sessionId = this.config.session?.id || `temp-${Date.now()}`;
 
       // Pin system prompt components on first chat() call for consistency after compaction
-      // The SDK's resume mechanism expects system prompt consistency within a session
-      const currentPreferencesPrompt = formatPreferencesForPrompt();
+      // The SDK's resume mechanism expects system prompt consistency within a session.
+      // POO-487: the Name line comes from the CURRENT conversation space's
+      // identity — never from prefs.name (retired).
+      const currentPreferencesPrompt = formatPreferencesForPrompt({
+        identityName: resolvePromptIdentityName(this.config.session),
+      });
       const currentCoAuthorPref = getCoAuthorPreference();
 
       if (this.pinnedPreferencesPrompt === null) {

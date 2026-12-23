@@ -20,7 +20,6 @@ import {
   clientWorkbenchDestructiveClassName,
   clientWorkbenchPrimaryClassName,
 } from '@/components/ui/client-workbench'
-import { productSpaceAvatarGlyph } from '@/lib/space-initial'
 import { cn } from '@/lib/utils'
 // POO-449 U2: the SUBPATH import — the root barrel is stubbed wholesale
 // in many component-test harnesses; the context module is pure React and
@@ -35,6 +34,8 @@ import {
 import type { useCollaborationRoster } from './useCollaborationRoster'
 import { useProjectColleagues } from './useProjectColleagues'
 import { useProjectMembers } from './useProjectMembers'
+import { UserAvatar } from '@/components/identity/UserAvatar'
+import { resolveRosterMemberLabel } from '@/lib/identity-display'
 
 /**
  * POO-205 project members PANEL (Spec Q10; rewritten from the POO-196 R3
@@ -109,16 +110,21 @@ function roleBadgeClass(): string {
   return 'bg-foreground-5 text-foreground-60'
 }
 
-function AvatarGlyph({ name }: { name: string | null }) {
+/**
+ * POO-487: the shared person avatar (image → initials block colored by the
+ * stable name hash). Square shape keeps the roster's established look.
+ */
+function AvatarGlyph({ name, avatarUrl, accountId }: { name: string | null; avatarUrl?: string | null; accountId?: string | null }) {
   const { t } = useTranslation()
-  const glyph = productSpaceAvatarGlyph(name || '?', 'enterprise')
   return (
-    <span
-      className="flex size-[24px] shrink-0 items-center justify-center rounded-md bg-[var(--accent-soft)] text-[11px] font-semibold text-accent"
-      aria-hidden="true"
-    >
-      {glyph.kind === 'letter' ? glyph.letter : t(glyph.key)}
-    </span>
+    <UserAvatar
+      name={resolveRosterMemberLabel(name, t('projectMembers.roster.unnamed'))}
+      avatarUrl={avatarUrl ?? null}
+      userId={accountId}
+      shape="square"
+      className="size-[24px] shrink-0"
+      textClassName="text-[11px] font-semibold"
+    />
   )
 }
 
@@ -538,7 +544,7 @@ export function ProjectMembersPanel({
                     className="border-b border-border last:border-b-0"
                   >
                     <div className="flex items-center gap-[10px] px-[11px] py-[8px]">
-                      <AvatarGlyph name={member.displayName} />
+                      <AvatarGlyph name={member.displayName} avatarUrl={member.avatarUrl} accountId={member.accountId} />
                       <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-foreground">
                         {member.displayName ?? t('projectMembers.roster.unnamed')}
                       </span>
@@ -713,7 +719,7 @@ export function ProjectMembersPanel({
                             !selectable && 'cursor-not-allowed opacity-40',
                           )}
                         >
-                          <AvatarGlyph name={colleague.displayName} />
+                          <AvatarGlyph name={colleague.displayName} avatarUrl={colleague.avatarUrl} accountId={colleague.accountId} />
                           <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-foreground">{name}</span>
                           <span
                             aria-hidden="true"

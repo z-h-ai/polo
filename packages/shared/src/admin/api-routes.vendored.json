@@ -1283,6 +1283,12 @@
       ]
     },
     {
+      "path": "/api/avatars/[userId]",
+      "methods": [
+        "GET"
+      ]
+    },
+    {
       "path": "/api/billing/assistant-requests",
       "methods": [
         "POST"
@@ -2370,6 +2376,13 @@
       ]
     },
     {
+      "path": "/api/me/avatar",
+      "methods": [
+        "DELETE",
+        "PUT"
+      ]
+    },
+    {
       "path": "/api/me/circle-feedback",
       "methods": [
         "GET",
@@ -2427,6 +2440,12 @@
       ]
     },
     {
+      "path": "/api/me/enterprise-memberships/[enterpriseId]/name",
+      "methods": [
+        "PATCH"
+      ]
+    },
+    {
       "path": "/api/me/enterprises",
       "methods": [
         "GET"
@@ -2454,6 +2473,13 @@
       "path": "/api/me/product-spaces/[productSpaceId]/activations",
       "methods": [
         "GET"
+      ]
+    },
+    {
+      "path": "/api/me/profile",
+      "methods": [
+        "GET",
+        "PATCH"
       ]
     },
     {

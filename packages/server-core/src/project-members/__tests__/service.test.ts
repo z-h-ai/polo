@@ -6,11 +6,14 @@ import { AdminError } from '@polo-ai/shared/admin'
 import { getDefaultProjectEntry, setDefaultProjectEntry } from '@polo-ai/shared/config'
 import { disableDiagLog, enableDiagLog, getDiagLogPath, isDiagLogEnabled, readDiagTail } from '@polo-ai/shared/diagnostics'
 import {
+  CLIENT_ENTERPRISE_CONTRACT_VERSION_R4,
   PROJECT_CONTRACT_VERSION,
   PROJECT_CONTRACT_VERSION_R2,
   type ListOrganizationColleaguesResponse,
+  type ListOrganizationColleaguesResponseR4,
   type ListPersonalProjectsResponse,
   type ListProjectMembersResponse,
+  type ListProjectMembersResponseR4,
   type ListProjectsResponse,
   type PmEnsureDefaultProjectResult,
   type PersonalProjectMutationResponse,
@@ -140,6 +143,7 @@ const MEMBERS_RESPONSE: ListProjectMembersResponse = {
     displayName: '李明',
     role: 'owner',
     createdAt: '2026-11-08T00:00:00.000Z',
+    avatarUrl: null,
   }],
 }
 
@@ -147,8 +151,8 @@ const COLLEAGUES_RESPONSE: ListOrganizationColleaguesResponse = {
   contractVersion: PROJECT_CONTRACT_VERSION,
   organizationEnterpriseId: ORG_ID,
   colleagues: [
-    { accountId: 'user-1', displayName: '王芳', organizationRole: 'member' },
-    { accountId: 'user-2', displayName: null, organizationRole: 'manager' },
+    { accountId: 'user-1', displayName: '王芳', organizationRole: 'member', avatarUrl: null },
+    { accountId: 'user-2', displayName: null, organizationRole: 'manager', avatarUrl: null },
   ],
 }
 
@@ -381,6 +385,49 @@ describe('project member commands — roster-picked, admin-authoritative', () =>
     expect(calls).toEqual([{ orgId: ORG_ID, projectId: PROJECT_ID }])
   })
 
+  // POO-487: the AdminClient negotiates the poo205 r4 identity projection on
+  // these two reads (the parse branch lives there); the service must pass the
+  // negotiated envelope through VERBATIM — no re-validation here that could
+  // strip the r4 variant (space display names + real avatarUrl) off the wire.
+  it('passes the negotiated r4 roster envelopes through untouched', async () => {
+    const R4_MEMBERS_RESPONSE: ListProjectMembersResponseR4 = {
+      contractVersion: CLIENT_ENTERPRISE_CONTRACT_VERSION_R4,
+      projectId: PROJECT_ID,
+      members: [{
+        accountId: ACCOUNT_ID,
+        displayName: '李明（华东区组织）',
+        role: 'owner',
+        createdAt: '2026-11-08T00:00:00.000Z',
+        avatarUrl: `/api/avatars/${ACCOUNT_ID}?v=beef02`,
+      }],
+    }
+    const R4_COLLEAGUES_RESPONSE: ListOrganizationColleaguesResponseR4 = {
+      contractVersion: CLIENT_ENTERPRISE_CONTRACT_VERSION_R4,
+      organizationEnterpriseId: ORG_ID,
+      colleagues: [{
+        accountId: 'user-1',
+        displayName: '王芳（华东区组织）',
+        organizationRole: 'member',
+        avatarUrl: '/api/avatars/user-1?v=cafe01',
+      }],
+    }
+    setProjectMembersAdminForTests({
+      ...unusedAdmin(),
+      listProjectMembers: async () => R4_MEMBERS_RESPONSE,
+      listOrganizationColleagues: async () => R4_COLLEAGUES_RESPONSE,
+    })
+
+    const members = await pmListProjectMembers({ ...ORG_SCOPE, projectId: PROJECT_ID })
+    expect(members).toEqual(R4_MEMBERS_RESPONSE)
+    expect(members.members[0]).toMatchObject({
+      displayName: '李明（华东区组织）',
+      avatarUrl: `/api/avatars/${ACCOUNT_ID}?v=beef02`,
+    })
+    const colleagues = await pmListOrganizationColleagues({ ...ORG_SCOPE })
+    expect(colleagues).toEqual(R4_COLLEAGUES_RESPONSE)
+    expect(colleagues.colleagues[0]).toMatchObject({ displayName: '王芳（华东区组织）' })
+  })
+
   it('adds roster members in bulk and surfaces prj_member_not_in_organization verbatim', async () => {
     const calls: Array<{ orgId: string; projectId: string; command: unknown }> = []
     setProjectMembersAdminForTests({
@@ -468,7 +515,7 @@ describe('project member commands — roster-picked, admin-authoritative', () =>
           contractVersion: 'poo205-contract-r1',
           projectId,
           members: [
-            { accountId, displayName: '剩余成员', role: 'owner' as const, createdAt: '2026-11-08T00:00:00.000Z' },
+            { accountId, displayName: '剩余成员', role: 'owner' as const, createdAt: '2026-11-08T00:00:00.000Z', avatarUrl: null },
           ],
         }
       },
@@ -485,7 +532,7 @@ describe('project member commands — roster-picked, admin-authoritative', () =>
       contractVersion: 'poo205-contract-r1',
       projectId: PROJECT_ID,
       members: [
-        { accountId: 'user-1', displayName: '剩余成员', role: 'owner', createdAt: '2026-11-08T00:00:00.000Z' },
+        { accountId: 'user-1', displayName: '剩余成员', role: 'owner', createdAt: '2026-11-08T00:00:00.000Z', avatarUrl: null },
       ],
     })
     expect(calls).toEqual([{ orgId: ORG_ID, projectId: PROJECT_ID, accountId: 'user-1' }])

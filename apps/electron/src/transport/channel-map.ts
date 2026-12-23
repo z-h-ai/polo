@@ -251,6 +251,13 @@ export const CHANNEL_MAP = {
   adminConsoleHandoff: invoke(RPC_CHANNELS.admin.CONSOLE_HANDOFF),
   adminRefreshBilling: invoke(RPC_CHANNELS.admin.REFRESH_BILLING),
   adminSyncAppCatalog: invoke(RPC_CHANNELS.admin.SYNC_APP_CATALOG),
+  // POO-487: self identity — subject derives from the trusted Admin session.
+  adminGetMyProfile: invoke(RPC_CHANNELS.admin.GET_ME_PROFILE),
+  adminFetchAvatarImage: invoke(RPC_CHANNELS.admin.FETCH_AVATAR_IMAGE),
+  adminUpdateMyProfile: invoke(RPC_CHANNELS.admin.UPDATE_ME_PROFILE),
+  adminUploadMyAvatar: invoke(RPC_CHANNELS.admin.UPLOAD_MY_AVATAR),
+  adminDeleteMyAvatar: invoke(RPC_CHANNELS.admin.DELETE_MY_AVATAR),
+  adminUpdateMyEnterpriseMembershipName: invoke(RPC_CHANNELS.admin.UPDATE_MY_ENTERPRISE_MEMBERSHIP_NAME),
   creatorAppPublish: invoke(RPC_CHANNELS.admin.PUBLISH_CREATOR_APP),
   onAdminReauthRequired: listener('admin:reauthRequired'),
   organizationList: invoke(RPC_CHANNELS.admin.LIST_ORGANIZATIONS),

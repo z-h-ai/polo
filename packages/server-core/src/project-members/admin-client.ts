@@ -9,8 +9,10 @@ import type {
   AddProjectMembersInput,
   CreateProjectInput,
   ListOrganizationColleaguesResponse,
+  ListOrganizationColleaguesResponseR4,
   ListPersonalProjectsResponse,
   ListProjectMembersResponse,
+  ListProjectMembersResponseR4,
   ListProjectsResponse,
   ListProjectsResponseNegotiated,
   PmProductSpacesListR3Response,
@@ -76,8 +78,12 @@ export interface ProjectMembersAdmin {
    * name/purpose/instructions/fileEditPolicy (POL-379; the policy key is
    * optional, absent = unchanged). */
   updateProject(organizationEnterpriseId: string, projectId: string, input: UpdateProjectInputR3, contract?: 'r1' | 'r3'): Promise<ProjectMutationResponseNegotiated>
-  /** GET .../projects/{projectId}/members. */
-  listProjectMembers(organizationEnterpriseId: string, projectId: string): Promise<ListProjectMembersResponse>
+  /** GET .../projects/{projectId}/members — POO-487: the request negotiates
+   * the r4 identity projection (`?clientEnterpriseContract=`); an old backend
+   * answers the frozen r1 shape and the AdminClient's parse falls back to it,
+   * so the answer is either variant (displayName under r4 = the organization
+   * space's name; avatarUrl carries a real value only under r4). */
+  listProjectMembers(organizationEnterpriseId: string, projectId: string): Promise<ListProjectMembersResponse | ListProjectMembersResponseR4>
   /** POST .../projects/{projectId}/members — bulk pick from the organization roster. */
   addProjectMembers(organizationEnterpriseId: string, projectId: string, input: AddProjectMembersInput): Promise<ListProjectMembersResponse>
   /** PATCH .../projects/{projectId}/members/{accountId} — role change. */
@@ -86,8 +92,9 @@ export interface ProjectMembersAdmin {
    * project only; the wire answers the fresh roster (A1/C10). */
   removeProjectMember(organizationEnterpriseId: string, projectId: string, accountId: string): Promise<RemoveProjectMemberResponse>
   /** GET /api/client/organizations/{orgId}/colleagues — the ONLY roster a
-   * project may pick members from. */
-  listOrganizationColleagues(organizationEnterpriseId: string): Promise<ListOrganizationColleaguesResponse>
+   * project may pick members from. Same r4 negotiation and legacy fallback
+   * union as `listProjectMembers` above. */
+  listOrganizationColleagues(organizationEnterpriseId: string): Promise<ListOrganizationColleaguesResponse | ListOrganizationColleaguesResponseR4>
   /** R3 (D6): negotiated R3 product-space list for the signed-in account. */
   listProductSpacesR3(): Promise<PmProductSpacesListR3Response>
 

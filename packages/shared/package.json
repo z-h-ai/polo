@@ -39,6 +39,7 @@
     "./admin/types": "./src/admin/types.ts",
     "./admin/member-circle-admission": "./src/admin/member-circle-admission.ts",
     "./admin/member-circles": "./src/admin/member-circles.ts",
+    "./admin/me-profile": "./src/admin/me-profile.ts",
     "./admin/semver": "./src/admin/semver.ts",
     "./admin/schemas": "./src/admin/schemas.ts",
     "./auth": "./src/auth/index.ts",

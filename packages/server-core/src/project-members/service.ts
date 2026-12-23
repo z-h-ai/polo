@@ -15,8 +15,10 @@ import { writeDiagEvent } from '@polo-ai/shared/diagnostics'
 import { createProductSpaceContextKey, type TrustedProductSpaceSummary } from '@polo-ai/shared/product-spaces'
 import type {
   ListOrganizationColleaguesResponse,
+  ListOrganizationColleaguesResponseR4,
   ListPersonalProjectsResponse,
   ListProjectMembersResponse,
+  ListProjectMembersResponseR4,
   ListProjectsResponseNegotiated,
   PmAddProjectMembersInput,
   PmCreateProjectInputR2,
@@ -996,8 +998,14 @@ async function runPersonalEnsure(
 /* Project member commands (POO-205; roster-picked, no invitations)    */
 /* ------------------------------------------------------------------ */
 
-/** pm:listProjectMembers. */
-export async function pmListProjectMembers(input: PmListProjectMembersInput): Promise<ListProjectMembersResponse> {
+/** pm:listProjectMembers — POO-487: the AdminClient negotiates the r4
+ * identity projection on the wire (`?clientEnterpriseContract=`); the answer
+ * is either the R4 envelope (displayName = the organization space's name,
+ * real avatarUrl) or the frozen r1 shape (an old admin that ignored the
+ * parameter) — the parse branch lives in the AdminClient and an unknown
+ * version fails closed there, so the renderer display chain consumes either
+ * variant unchanged. */
+export async function pmListProjectMembers(input: PmListProjectMembersInput): Promise<ListProjectMembersResponse | ListProjectMembersResponseR4> {
   const scope = await requireOrganizationScope(input)
   try {
     const result = await theAdmin().listProjectMembers(scope.organizationEnterpriseId, input.projectId)
@@ -1059,10 +1067,11 @@ export async function pmRemoveProjectMember(input: PmRemoveProjectMemberInput): 
 }
 
 /** pm:listOrganizationColleagues — the ONLY roster a project picks members
- * from; organization membership itself is admin-console-managed. */
+ * from; organization membership itself is admin-console-managed. Same r4
+ * negotiation union as pmListProjectMembers above. */
 export async function pmListOrganizationColleagues(
   input: PmListOrganizationColleaguesInput,
-): Promise<ListOrganizationColleaguesResponse> {
+): Promise<ListOrganizationColleaguesResponse | ListOrganizationColleaguesResponseR4> {
   const scope = await requireOrganizationScope(input)
   try {
     const result = await theAdmin().listOrganizationColleagues(scope.organizationEnterpriseId)

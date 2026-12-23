@@ -263,6 +263,18 @@ const electronApiExplicit: Record<string, unknown> = {
   supportSubmitReport: async () => { throw new Error('electronAPI fixture: supportSubmitReport is not reachable') },
   onAdminReauthRequired: (listener: (value: unknown) => void) => { reauthListener = listener; return () => { reauthListener = undefined } },
   adminSyncConnections: mock(async () => ({ success: true })),
+  // POO-487 identity surface: the App-owned profile read, the legacy-name
+  // migration's prefs I/O, and the profile-name step's PATCH ride these
+  // channels on every mount. Deterministic no-op fixtures keep the fail-fast
+  // proxy quiet; the suites that exercise their behavior own dedicated tests.
+  adminGetMyProfile: async () => ({ success: false as const, errorCode: 'UNAUTHORIZED', message: 'identity fixture: profile read not reachable' }),
+  adminUpdateMyProfile: async () => ({ success: false as const, errorCode: 'UNAUTHORIZED', message: 'identity fixture: profile write not reachable' }),
+  adminUpdateMyEnterpriseMembershipName: async () => ({ success: false as const, errorCode: 'UNAUTHORIZED', message: 'identity fixture: membership name not reachable' }),
+  adminFetchAvatarImage: async () => ({ success: false as const, errorCode: 'UNAUTHORIZED', message: 'identity fixture: avatar bytes not reachable' }),
+  adminUploadMyAvatar: async () => ({ success: false as const, errorCode: 'UNAUTHORIZED', message: 'identity fixture: avatar upload not reachable' }),
+  adminDeleteMyAvatar: async () => ({ success: false as const, errorCode: 'UNAUTHORIZED', message: 'identity fixture: avatar delete not reachable' }),
+  readPreferences: async () => ({ content: '{}' }),
+  writePreferences: async () => {},
   getRuntimeEnvironment: () => 'electron',
   getSources: async () => [],
   listStatuses: async () => [],
@@ -668,6 +680,134 @@ describe('authenticated onboarding × real App initialization', () => {
       expect(productSpaceState.bootstrap).not.toHaveBeenCalled()
     })
   }
+
+  // POO-487 review B2: the ask-name step must be reachable through the REAL
+  // App wiring. The fixture's cold boot is exactly the 「本启动无会话」 shape —
+  // adminGetStatus carries the admin URL and adminValidate answers a bare
+  // not-signed-in (no error code) — so the plain no-session bootstrap branch
+  // is the only thing that can open the step. No allowIdentityStep injection.
+  it('POO-487 review B2: fresh no-session boot routes a nameless login into the ask-name step through real wiring', async () => {
+    // The approving poll returns a NAMELESS account: the deferred-completion
+    // branch in finishAdminAuthentication shows 「怎么称呼你」 ONLY when the
+    // App-level allowance is actually on.
+    ;(electronApiExplicit.adminDesktopLoginPoll as ReturnType<typeof mock>).mockImplementationOnce(async () => {
+      authenticated = true
+      return { success: true, status: 'ready', user: { ...BROWSER_POLL_USER, displayName: null } }
+    })
+    renderApp()
+    // Cold boot with a configured admin URL and no session opens the wizard at
+    // the login step — without any failure copy (this is a fresh bootstrap,
+    // not an expiry/kick re-entry).
+    await waitFor(() => expect(screen.getByTestId('admin-browser-login-start')).toBeTruthy())
+    await browserLogin()
+    // The nameless account lands on the ask-name step and NOTHING else runs:
+    // the completion is deferred until the step submits or skips.
+    await waitFor(() => expect(screen.getByTestId('onboarding-name-input')).toBeTruthy())
+    assertNotReady()
+    expect(productSpaceState.bootstrap).not.toHaveBeenCalled()
+    // And the kick/expiry re-entry stays closed: an auth-failure verdict still
+    // resets the allowance (enterAdminLogin), so the same wizard re-entered via
+    // an expired session can NEVER show the name step again.
+    await act(async () => { reauthListener?.({ loggedIn: false, errorCode: 'TOKEN_EXPIRED' }) })
+    await waitFor(() => expect(screen.getByTestId('admin-browser-login-start')).toBeTruthy())
+    expect(screen.queryByTestId('onboarding-name-input')).toBeNull()
+  })
+
+  // POO-487 review C1 (renderer half): the one-shot legacy-name migration's
+  // PATCH is fenced to the account session that started it. Account A's PATCH
+  // in flight while the session ends (kick) and account B signs in must NEVER
+  // write A's receipt into B's myProfile / user receipt — the topbar keeps
+  // showing B's own name.
+  it('POO-487 review C1: a superseded account late name-PATCH receipt never lands on the next account', async () => {
+    const defaultValidate = electronApiExplicit.adminValidate
+    const defaultPoll = electronApiExplicit.adminDesktopLoginPoll
+    const defaultReadPreferences = electronApiExplicit.readPreferences
+    const defaultUpdateProfile = electronApiExplicit.adminUpdateMyProfile
+    const defaultStatus = electronApiExplicit.adminGetStatus
+    try {
+      // Every validated receipt carries the SIGNED-IN account's identity; the
+      // fixture switches accounts via the poll approvals below.
+      let signedInUser: { id: string; username: string; displayName: string | null } = {
+        id: 'identity-a-account', username: 'identity-a', displayName: null,
+      }
+      electronApiExplicit.adminValidate = async () => authenticated
+        ? {
+            loggedIn: true,
+            user: {
+              id: signedInUser.id, username: signedInUser.username,
+              displayName: signedInUser.displayName, role: 'admin', groupIds: [],
+            },
+          }
+        : { loggedIn: false }
+      // refreshAdminUser reads the STATUS receipt (not validate) — it must
+      // report the SIGNED-IN account, or the completion fence drops the intent.
+      electronApiExplicit.adminGetStatus = async () => ({
+        adminUrl: 'https://unit.example',
+        loggedIn: authenticated,
+        userId: authenticated ? signedInUser.id : undefined,
+        username: authenticated ? signedInUser.username : undefined,
+        displayName: authenticated ? signedInUser.displayName : undefined,
+      })
+      // A carries a legacy prefs.name whose server name is still empty → the
+      // App-owned migration PATCHes it (deferred below); B already has a name.
+      electronApiExplicit.readPreferences = async () => ({ content: JSON.stringify({ name: '阿甲' }) })
+      const patch = deferred<unknown>()
+      electronApiExplicit.adminUpdateMyProfile = mock(async () => patch.promise)
+      // First approving poll = account A (nameless → the ask-name step shows,
+      // skip continues); second = account B (named → straight completion).
+      const approvals = [
+        { id: 'identity-a-account', username: 'identity-a', displayName: null },
+        { id: 'identity-b-account', username: 'identity-b', displayName: '乙乙' },
+      ]
+      electronApiExplicit.adminDesktopLoginPoll = mock(async () => {
+        const user = approvals.shift()
+          ?? { id: 'identity-b-account', username: 'identity-b', displayName: '乙乙' }
+        signedInUser = user
+        authenticated = true
+        return { success: true, status: 'ready', user: { ...user, role: 'admin', groupIds: [] } }
+      }) as unknown as typeof electronApiExplicit.adminDesktopLoginPoll
+      Object.defineProperty(window, 'electronAPI', { configurable: true, value: failFastElectronApi() })
+
+      renderApp()
+      await browserLogin()
+      // A is nameless: the real wiring lands on the ask-name step (see the B2
+      // test); skip it so A's completion runs and the migration PATCH starts.
+      await waitFor(() => expect(screen.getByTestId('onboarding-name-input')).toBeTruthy())
+      await act(async () => { fireEvent.click(screen.getByTestId('onboarding-name-skip')) })
+      // A's migration PATCH starts (legacy name + empty server name).
+      const patchMock = electronApiExplicit.adminUpdateMyProfile as ReturnType<typeof mock>
+      await waitFor(() => expect(patchMock.mock.calls.length).toBe(1), { timeout: 5_000 })
+      // A lands on Home; the completion chain can take a few seconds.
+      await waitFor(() => expect(screen.getByTestId('home-quick-access-section')).toBeTruthy(), { timeout: 10_000 })
+
+      // The session ends while the PATCH is in flight, then B signs in.
+      // Expiry (not revocation): the remedy flow reopens the login card —
+      // the fence semantics under test (epoch bump + account exit) are identical.
+      await act(async () => { reauthListener?.({ loggedIn: false, errorCode: 'TOKEN_EXPIRED' }) })
+      await waitFor(() => expect(screen.getByTestId('admin-browser-login-start')).toBeTruthy())
+      await browserLogin()
+      await waitFor(() => expect(screen.getByTestId('home-quick-access-section')).toBeTruthy(), { timeout: 10_000 })
+
+      // NOW account A's late PATCH receipt resolves with A's new name.
+      await act(async () => {
+        patch.resolve({ success: true, profile: { displayName: '阿甲', avatarUrl: null, phoneMasked: null, spaces: [] } })
+        await patch.promise
+      })
+      // B's own receipt still owns the topbar avatar: the initial is B's
+      // 「乙」, never A's 「阿」. (Unfenced, the late receipt would overwrite
+      // the user receipt's displayName and the glyph would flip.)
+      const topbarAvatar = screen.getByTestId('topbar-account').querySelector('[data-testid="user-avatar"]')
+      expect(topbarAvatar?.textContent).not.toContain('阿')
+      // And the PATCH ran exactly once — for A's migration, never re-run by B.
+      expect((electronApiExplicit.adminUpdateMyProfile as ReturnType<typeof mock>).mock.calls.length).toBe(1)
+    } finally {
+      electronApiExplicit.adminValidate = defaultValidate
+      electronApiExplicit.adminDesktopLoginPoll = defaultPoll
+      electronApiExplicit.readPreferences = defaultReadPreferences
+      electronApiExplicit.adminUpdateMyProfile = defaultUpdateProfile
+      electronApiExplicit.adminGetStatus = defaultStatus
+    }
+  }, 20_000)
 
   it('workspace-read failure cannot be treated as an empty workspace or ready; retry keeps the verified login', async () => {
     let fail = true

@@ -1,13 +1,20 @@
 /**
- * ProfileSettingsPage (POO-391) — 「个人信息」.
+ * ProfileSettingsPage (POO-391; POO-487 redesign) — 「个人信息」.
  *
- * Read-only account card (signed-in only) above the "help AI know you"
- * preference form. Preferences auto-save with a 500ms debounce and pending
- * changes are flushed on unmount — same contract as the legacy
- * PreferencesPage. The timezone control follows the system timezone when
- * nothing is chosen: saving "follow system" writes no timezone field, and
- * formatPreferencesForPrompt substitutes the computer's current system
- * timezone.
+ * Structure (POO-487 settled layout):
+ * 1. Account card — 56px round avatar (click to replace via the system file
+ *    dialog / 恢复默认), inline-editable personal-space name (trim 1–64,
+ *    server-authoritative), masked phone meta and the 「账号编号」 small line
+ *    (the ONLY surface still allowed to show the account number — 乱码退场).
+ * 2. 「在企业空间中的姓名」 — one row per enterprise space from
+ *    GET /api/me/profile's `spaces`, each edited and saved independently.
+ * 3. The local machine preferences (timezone/city/country/notes) untouched —
+ *    the 「称呼」 row is retired (prefs.name is no longer read; a one-shot
+ *    migration lifts it to the server, see App.tsx).
+ *
+ * The local preferences still auto-save with a 500ms debounce and flush on
+ * unmount — same contract as before. The timezone control follows the system
+ * timezone when nothing is chosen.
  *
  * Loaded lazily via React.lazy from settings-pages.ts (never through the
  * settings index barrel) so the code stays out of the renderer's
@@ -17,10 +24,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
-import { UserRound } from 'lucide-react'
+import { Camera, Loader2 } from 'lucide-react'
 import { PanelHeader } from '@/components/app-shell/PanelHeader'
 import { ScrollArea } from '@/components/ui/scroll-area'
+import { Button } from '@/components/ui/button'
 import { Spinner } from '@polo-ai/ui'
+import { UserAvatar } from '@/components/identity/UserAvatar'
 import {
   SettingsCard,
   SettingsInput,
@@ -33,6 +42,7 @@ import { useOptionalAppShellContext } from '@/context/AppShellContext'
 import { useOptionalProductSpaceContext } from '@/context/ProductSpaceContext'
 import { cn } from '@/lib/utils'
 import { getSystemTimezone, getTimezoneOptions, isValidTimezoneInput } from '@/lib/timezone'
+import { validateSelfDisplayName, resolveAvatarMimeType, AVATAR_MAX_BYTES, type MeProfileSpace } from '@polo-ai/shared/admin/me-profile'
 import type { DetailsPageMeta } from '@/lib/navigation-registry'
 
 export const meta: DetailsPageMeta = {
@@ -41,7 +51,6 @@ export const meta: DetailsPageMeta = {
 }
 
 interface ProfileFormState {
-  name: string
   timezone: string
   city: string
   country: string
@@ -49,7 +58,6 @@ interface ProfileFormState {
 }
 
 const emptyFormState: ProfileFormState = {
-  name: '',
   timezone: '',
   city: '',
   country: '',
@@ -59,12 +67,12 @@ const emptyFormState: ProfileFormState = {
 // Parse JSON to form state. Stored values are read as-is — including a
 // legacy timezone the current platform may no longer recognize (it is
 // displayed as "follow system" and dropped on the next save, see
-// serializePreferences).
+// serializePreferences). POO-487: prefs.name is NEVER read here anymore —
+// the name is account data, edited in the account card above.
 function parsePreferences(json: string): ProfileFormState {
   try {
     const prefs = JSON.parse(json)
     return {
-      name: prefs.name || '',
       timezone: prefs.timezone || '',
       city: prefs.location?.city || '',
       country: prefs.location?.country || '',
@@ -75,17 +83,16 @@ function parsePreferences(json: string): ProfileFormState {
   }
 }
 
-// Serialize form state to JSON. All five user-editable fields are ALWAYS
-// present (POO-391 review-A H2): the write handler merges payloads, so an
-// omitted key would keep its stored value — a wiped field is therefore
-// expressed as an empty string (or an all-empty location) and the handler
-// deletes the stored key. `timezone` serializes as '' when the platform no
-// longer resolves it: an unrecognized legacy value (or an explicit "follow
-// system" choice) is dropped on the next save.
+// Serialize form state to JSON. The four local fields are ALWAYS present
+// (POO-391 review-A H2): the write handler merges payloads, so an omitted key
+// would keep its stored value — a wiped field is therefore expressed as an
+// empty string (or an all-empty location) and the handler deletes the stored
+// key. `name` is dropped on every write: once the one-shot migration runs,
+// the stored value must not resurface. `timezone` serializes as '' when the
+// platform no longer resolves it.
 function serializePreferences(state: ProfileFormState): string {
   const timezone = state.timezone.trim()
   const prefs: Record<string, unknown> = {
-    name: state.name,
     timezone: timezone && isValidTimezoneInput(timezone) ? timezone : '',
     location: { city: state.city, country: state.country },
     notes: state.notes,
@@ -95,12 +102,50 @@ function serializePreferences(state: ProfileFormState): string {
   return JSON.stringify(prefs, null, 2)
 }
 
-// Dirty-check identity of the form: the five field VALUES only. `updatedAt`
+// Dirty-check identity of the form: the four field VALUES only. `updatedAt`
 // changes on every serialize, so comparing whole payloads made the unmount
 // flush rewrite the file even with no edits — erasing device-local state the
 // old whole-file write dropped (POO-391 review-A H2).
 function formValuesKey(state: ProfileFormState): string {
-  return JSON.stringify([state.name, state.timezone, state.city, state.country, state.notes])
+  return JSON.stringify([state.timezone, state.city, state.country, state.notes])
+}
+
+/** Friendly, human copy for a failed self-name validation. */
+function nameValidationError(reason: 'blank' | 'too_long', t: (key: string) => string): string {
+  return reason === 'blank'
+    ? t('settings.profile.nameErrorBlank')
+    : t('settings.profile.nameErrorTooLong')
+}
+
+/**
+ * POO-487 review C2: a failed identity edit speaks by its STABLE errorCode —
+ * the server's raw English message never reaches the UI. The unmapped tail
+ * falls back to the action's own generic copy (save failed → retry), never to
+ * `result.message`. NOT_FOUND is the me-profile contract's promised degrade:
+ * an old admin without the identity routes reads as "unavailable here", not a
+ * save failure.
+ */
+function profileFailureErrorKey(errorCode: string | undefined, fallbackKey: string): string {
+  switch (errorCode) {
+    case 'VALIDATION_ERROR':
+      return 'settings.profile.errorValidation'
+    case 'SESSION_CHANGED':
+    case 'UNAUTHORIZED':
+    case 'TOKEN_EXPIRED':
+    case 'TOKEN_REVOKED':
+      return 'settings.profile.errorSession'
+    case 'NETWORK_ERROR':
+    case 'TIMEOUT':
+      return 'settings.profile.errorNetwork'
+    case 'FORBIDDEN':
+    case 'MEMBERSHIP_SUSPENDED':
+    case 'MEMBERSHIP_REMOVED':
+      return 'settings.profile.errorForbidden'
+    case 'NOT_FOUND':
+      return 'settings.profile.errorUnavailable'
+    default:
+      return fallbackKey
+  }
 }
 
 export default function ProfileSettingsPage() {
@@ -196,7 +241,7 @@ export default function ProfileSettingsPage() {
       }
 
       // Check if there are unsaved changes and save immediately. The
-      // comparison is the five field values only — never the timestamp, so a
+      // comparison is the four field values only — never the timestamp, so a
       // no-edit visit does not rewrite the file.
       if (formValuesKey(formStateRef.current) !== lastSavedRef.current && !isInitialLoadRef.current) {
         const currentJson = serializePreferences(formStateRef.current)
@@ -217,25 +262,236 @@ export default function ProfileSettingsPage() {
     setFormState(prev => ({ ...prev, [field]: value }))
   }, [])
 
-  // Signed-in account info — same sources as the top-right account button
+  // ------------------------------------------------------------------
+  // POO-487: account identity state
+  // ------------------------------------------------------------------
   const appShell = useOptionalAppShellContext()
   const user = appShell?.currentAdminUser ?? null
-  const userLabel = user?.displayName || user?.username || ''
-  const userInitial = userLabel.trim().charAt(0)
-  const activeSpace = useOptionalProductSpaceContext()?.activeProductSpace ?? null
-  const spaceLabel = activeSpace
-    ? `${activeSpace.name}（${activeSpace.kind === 'enterprise' ? t('settings.profile.spaceKindEnterprise') : t('settings.profile.spaceKindPersonal')}）`
-    : ''
-  // No active space → show only「账号：<账号名>」: the accountLine template in
-  // every locale is "… {{account}} · {{space}}", so an empty space would leave
-  // a dangling「·」— drop it instead of rendering one (POO-391 review-A H2).
-  const accountMeta = user
-    ? (spaceLabel
-        ? t('settings.profile.accountLine', { account: user.username, space: spaceLabel })
-        : t('settings.profile.accountLine', { account: user.username, space: '' })
-            .replace(/\s*·\s*$/, '')
-            .trimEnd())
-    : ''
+  const shellProfile = appShell?.myProfile ?? null
+  // Local mirror: edits publish through onMyProfileEdited; a mount-time
+  // refresh keeps the page honest even when the shell's copy is stale.
+  const [profile, setProfile] = useState(shellProfile)
+  useEffect(() => { setProfile(shellProfile) }, [shellProfile])
+  useEffect(() => {
+    let cancelled = false
+    // Guard: isolated playground/test mounts may lack the bridge entirely.
+    if (typeof window.electronAPI?.adminGetMyProfile !== 'function') return
+    window.electronAPI.adminGetMyProfile()
+      .then(result => {
+        if (cancelled || !result.success) return
+        setProfile(result.profile)
+        // Keep the shell projection in step with the fresh read.
+        appShell?.onMyProfileEdited?.(result.profile)
+      })
+      .catch(() => {
+        // Degrade to the shell's copy / user receipt; never a hard error.
+      })
+    return () => { cancelled = true }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- one refresh per mount
+  }, [])
+
+  const displayName = profile?.displayName ?? user?.displayName ?? ''
+  const maskedPhone = profile?.phoneMasked ?? null
+  const accountNumber = (user?.username ?? '').trim()
+  const spaces = profile?.spaces ?? []
+
+  // Personal name inline edit (one editor; save on blur / Enter / 保存 click)
+  const [nameDraft, setNameDraft] = useState<string | null>(null)
+  const [nameSaving, setNameSaving] = useState(false)
+  const [nameError, setNameError] = useState<string | null>(null)
+  const effectiveNameDraft = nameDraft ?? displayName
+  const nameDirty = nameDraft !== null && nameDraft !== displayName
+
+  // POO-487 review D3: after an EXPLICIT save failure the blur handler must
+  // NOT auto-resend the same failing value — retrying is the user's explicit
+  // act (Enter / save). Typing anew re-arms blur-save (a fresh intent).
+  const nameSaveFailedRef = useRef(false)
+  const saveDisplayName = useCallback(async (value: string) => {
+    nameSaveFailedRef.current = false
+    const check = validateSelfDisplayName(value)
+    if (!check.ok) {
+      setNameError(nameValidationError(check.reason, t))
+      return
+    }
+    if (check.name === displayName) {
+      setNameDraft(null)
+      setNameError(null)
+      return
+    }
+    setNameSaving(true)
+    setNameError(null)
+    try {
+      const result = await window.electronAPI.adminUpdateMyProfile(check.name)
+      if (result.success) {
+        setProfile(result.profile)
+        appShell?.onMyProfileEdited?.(result.profile)
+        // Draft version check: clear the draft ONLY if the user has not kept
+        // typing past the saved value — a newer edit survives the save.
+        setNameDraft(prev => (prev === value ? null : prev))
+      } else {
+        nameSaveFailedRef.current = true
+        setNameError(t(profileFailureErrorKey(result.errorCode, 'settings.profile.nameSaveFailed')))
+      }
+    } catch {
+      nameSaveFailedRef.current = true
+      setNameError(t('settings.profile.nameSaveFailed'))
+    } finally {
+      setNameSaving(false)
+    }
+  }, [appShell, displayName, t])
+
+  // ------------------------------------------------------------------
+  // Avatar: system file box → bytes → PUT; 恢复默认 → DELETE. The server
+  // crops; failures speak plainly and stay retryable.
+  // ------------------------------------------------------------------
+  const [avatarBusy, setAvatarBusy] = useState(false)
+  const pickAvatar = useCallback(async () => {
+    if (avatarBusy) return
+    setAvatarBusy(true)
+    try {
+      // POO-487 review D2: the system box is SINGLE-select, image formats
+      // only — the old all-files multi-select box let input problems reach
+      // the upload at all.
+      const paths = await window.electronAPI.openFileDialog({ scope: 'avatar-image' })
+      const path = paths?.[0]
+      if (!path) return // dialog cancelled
+      const lower = path.toLowerCase()
+      const extOk = ['.jpg', '.jpeg', '.png', '.webp'].some(ext => lower.endsWith(ext))
+      if (!extOk) {
+        toast.error(t('settings.profile.avatarTypeError'))
+        return
+      }
+      // The read is a distinct failure face: a stat/read refusal or an empty
+      // file is an IMAGE problem (avatarReadError), never 「头像保存失败」.
+      let bytes: Uint8Array
+      try {
+        bytes = await window.electronAPI.readFileBinary(path)
+      } catch {
+        toast.error(t('settings.profile.avatarReadError'))
+        return
+      }
+      if (!bytes || bytes.byteLength === 0) {
+        toast.error(t('settings.profile.avatarReadError'))
+        return
+      }
+      if (bytes.byteLength > AVATAR_MAX_BYTES) {
+        toast.error(t('settings.profile.avatarTooLargeError'))
+        return
+      }
+      const mime = resolveAvatarMimeType(
+        lower.endsWith('.png') ? 'image/png'
+        : lower.endsWith('.webp') ? 'image/webp'
+        : 'image/jpeg',
+      )
+      if (!mime) {
+        toast.error(t('settings.profile.avatarTypeError'))
+        return
+      }
+      const result = await window.electronAPI.adminUploadMyAvatar(bytes, mime)
+      if (result.success) {
+        const fresh = await window.electronAPI.adminGetMyProfile()
+        if (fresh.success) {
+          setProfile(fresh.profile)
+          appShell?.onMyProfileEdited?.(fresh.profile)
+        } else {
+          // The upload landed; synthesize the projection we can assert.
+          appShell?.onMyProfileEdited?.({
+            displayName: profile?.displayName ?? null,
+            avatarUrl: result.avatarUrl,
+            phoneMasked: profile?.phoneMasked ?? null,
+            spaces: profile?.spaces ?? [],
+          })
+        }
+      } else {
+        toast.error(t(profileFailureErrorKey(result.errorCode, 'settings.profile.avatarSaveFailed')))
+      }
+    } catch {
+      toast.error(t('settings.profile.avatarSaveFailed'))
+    } finally {
+      setAvatarBusy(false)
+    }
+  }, [appShell, avatarBusy, profile, t])
+
+  const resetAvatar = useCallback(async () => {
+    if (avatarBusy) return
+    setAvatarBusy(true)
+    try {
+      const result = await window.electronAPI.adminDeleteMyAvatar()
+      if (result.success) {
+        const fresh = await window.electronAPI.adminGetMyProfile()
+        if (fresh.success) {
+          setProfile(fresh.profile)
+          appShell?.onMyProfileEdited?.(fresh.profile)
+        } else {
+          appShell?.onMyProfileEdited?.({
+            displayName: profile?.displayName ?? null,
+            avatarUrl: null,
+            phoneMasked: profile?.phoneMasked ?? null,
+            spaces: profile?.spaces ?? [],
+          })
+        }
+      } else {
+        toast.error(t(profileFailureErrorKey(result.errorCode, 'settings.profile.avatarSaveFailed')))
+      }
+    } catch {
+      toast.error(t('settings.profile.avatarSaveFailed'))
+    } finally {
+      setAvatarBusy(false)
+    }
+  }, [appShell, avatarBusy, profile, t])
+
+  // ------------------------------------------------------------------
+  // Enterprise-space names: one editor per row, independent save.
+  // ------------------------------------------------------------------
+  const [spaceDrafts, setSpaceDrafts] = useState<Record<string, string>>({})
+  const [spaceSaving, setSpaceSaving] = useState<Record<string, boolean>>({})
+  const [spaceErrors, setSpaceErrors] = useState<Record<string, string | null>>({})
+  const spaceNameOf = useCallback((space: MeProfileSpace) => spaceDrafts[space.enterpriseId] ?? space.name ?? '', [spaceDrafts])
+  const spaceDirtyOf = useCallback((space: MeProfileSpace) => {
+    const draft = spaceDrafts[space.enterpriseId]
+    return draft !== undefined && draft !== (space.name ?? '')
+  }, [spaceDrafts])
+
+  const saveSpaceName = useCallback(async (space: MeProfileSpace) => {
+    const draftAtSave = spaceNameOf(space)
+    const check = validateSelfDisplayName(draftAtSave)
+    if (!check.ok) {
+      setSpaceErrors(prev => ({ ...prev, [space.enterpriseId]: nameValidationError(check.reason, t) }))
+      return
+    }
+    if (check.name === (space.name ?? '')) {
+      setSpaceDrafts(prev => {
+        const next = { ...prev }
+        delete next[space.enterpriseId]
+        return next
+      })
+      setSpaceErrors(prev => ({ ...prev, [space.enterpriseId]: null }))
+      return
+    }
+    setSpaceSaving(prev => ({ ...prev, [space.enterpriseId]: true }))
+    setSpaceErrors(prev => ({ ...prev, [space.enterpriseId]: null }))
+    try {
+      const result = await window.electronAPI.adminUpdateMyEnterpriseMembershipName(space.enterpriseId, check.name)
+      if (result.success) {
+        setProfile(result.profile)
+        appShell?.onMyProfileEdited?.(result.profile)
+        // Draft version check: the row's draft clears ONLY if the user has
+        // not kept typing past the saved value.
+        setSpaceDrafts(prev => {
+          if (prev[space.enterpriseId] !== draftAtSave) return prev
+          const next = { ...prev }
+          delete next[space.enterpriseId]
+          return next
+        })
+      } else {
+        setSpaceErrors(prev => ({ ...prev, [space.enterpriseId]: t(profileFailureErrorKey(result.errorCode, 'settings.profile.nameSaveFailed')) }))
+      }
+    } catch {
+      setSpaceErrors(prev => ({ ...prev, [space.enterpriseId]: t('settings.profile.nameSaveFailed') }))
+    } finally {
+      setSpaceSaving(prev => ({ ...prev, [space.enterpriseId]: false }))
+    }
+  }, [appShell, spaceNameOf, t])
 
   // "Follow system" display: a stored timezone the platform no longer
   // resolves shows as the follow-system option; saving then drops it.
@@ -273,29 +529,170 @@ export default function ProfileSettingsPage() {
       <div className="flex-1 min-h-0 mask-fade-y">
         <ScrollArea className="h-full">
           <div className="px-5 py-7 max-w-3xl mx-auto space-y-8">
-            {/* Read-only account card, signed-in only */}
+            {/* Account card, signed-in only */}
             {user && (
               <div data-testid="profile-account-card">
                 <SettingsCard>
-                  <div className="flex items-center gap-3 px-4 py-3.5">
-                    {/* Same avatar styling as the top-right account button (TopBar) */}
-                    <div
-                      aria-hidden="true"
-                      className="grid size-[28px] shrink-0 place-items-center rounded-full bg-foreground text-[14px] font-semibold text-background"
+                  <div className="flex items-center gap-4 px-4 py-4">
+                    {/* POO-487: 56px avatar. Click = replace via the system
+                        file box; 恢复默认 resets to the initials block. The
+                        server crops; failures speak plainly and stay
+                        retryable. */}
+                    <button
+                      type="button"
+                      data-testid="profile-avatar-trigger"
+                      onClick={() => { void pickAvatar() }}
+                      disabled={avatarBusy}
+                      aria-label={t('settings.profile.avatarChange')}
+                      className="group relative shrink-0 rounded-full outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-wait"
                     >
-                      {userInitial || <UserRound className="size-3.5" strokeWidth={1.7} />}
-                    </div>
-                    <div className="min-w-0">
-                      <div data-testid="profile-account-name" className="text-sm font-medium truncate">
-                        {userLabel}
+                      <UserAvatar
+                        name={displayName || maskedPhone}
+                        avatarUrl={profile?.avatarUrl ?? user.avatarUrl ?? null}
+                        userId={user.userId ?? null}
+                        className="size-[56px] text-[22px]"
+                        textClassName="text-[22px] font-semibold"
+                      />
+                      <span className="absolute inset-0 grid place-items-center rounded-full bg-foreground/50 opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100">
+                        {avatarBusy
+                          ? <Loader2 className="size-4 animate-spin text-background" aria-hidden="true" />
+                          : <Camera className="size-4 text-background" aria-hidden="true" />}
+                      </span>
+                    </button>
+                    {profile?.avatarUrl && (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        data-testid="profile-avatar-reset"
+                        onClick={() => { void resetAvatar() }}
+                        disabled={avatarBusy}
+                      >
+                        {t('settings.profile.avatarReset')}
+                      </Button>
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <div data-testid="profile-account-name-edit" className="flex items-center gap-2">
+                        <input
+                          data-testid="profile-name-input"
+                          value={effectiveNameDraft}
+                          onChange={event => {
+                            setNameDraft(event.target.value)
+                            setNameError(null)
+                            // A fresh keystroke re-arms blur-save (new intent).
+                            nameSaveFailedRef.current = false
+                          }}
+                          onBlur={() => {
+                            // Review D3: an explicitly failed save does NOT
+                            // auto-resend on blur — retry is explicit (Enter).
+                            if (nameDirty && !nameSaving && !nameSaveFailedRef.current) {
+                              void saveDisplayName(effectiveNameDraft)
+                            }
+                          }}
+                          onKeyDown={event => {
+                            if (event.key === 'Enter' && nameDirty && !nameSaving) {
+                              event.preventDefault()
+                              void saveDisplayName(effectiveNameDraft)
+                            }
+                          }}
+                          placeholder={t('settings.profile.namePlaceholder')}
+                          maxLength={128}
+                          className={cn(
+                            'h-8 w-full max-w-[280px] rounded-md border border-border bg-background px-2.5 text-sm font-medium text-foreground outline-none transition-colors placeholder:text-muted-foreground focus-visible:border-accent',
+                            nameError && 'border-destructive',
+                          )}
+                        />
+                        {nameSaving && <Loader2 className="size-3.5 shrink-0 animate-spin text-muted-foreground" aria-hidden="true" />}
                       </div>
-                      <div data-testid="profile-account-meta" className={cn(settingsUI.description, 'truncate')}>
-                        {accountMeta}
+                      {nameError && (
+                        <p data-testid="profile-name-error" className="mt-1 text-xs text-destructive">{nameError}</p>
+                      )}
+                      <div data-testid="profile-account-meta" className={cn(settingsUI.descriptionSmall, 'mt-1.5 truncate')}>
+                        {maskedPhone
+                          ? t('settings.profile.accountPhoneLine', { phone: maskedPhone })
+                          : ''}
                       </div>
+                      {/* 乱码退场: the account number survives ONLY here. */}
+                      {accountNumber && (
+                        <div data-testid="profile-account-number" className={cn(settingsUI.descriptionSmall, 'truncate')}>
+                          {t('settings.profile.accountNumberLine', { number: accountNumber })}
+                        </div>
+                      )}
                     </div>
                   </div>
                 </SettingsCard>
               </div>
+            )}
+
+            {/* Enterprise-space names — one row per space, edited and saved
+                independently (IDNC-03/04). Data: GET /api/me/profile spaces. */}
+            {user && (
+              <SettingsSection
+                title={t('settings.profile.spacesSection')}
+                description={t('settings.profile.spacesSectionDesc')}
+              >
+                {spaces.length === 0 ? (
+                  <SettingsCard divided={false}>
+                    <p className="px-4 py-3.5 text-sm text-muted-foreground" data-testid="profile-spaces-empty">
+                      {t('settings.profile.spacesEmpty')}
+                    </p>
+                  </SettingsCard>
+                ) : (
+                  <SettingsCard divided>
+                    {spaces.map(space => (
+                      <div key={space.enterpriseId} data-testid="profile-space-name-row" data-enterprise-id={space.enterpriseId} className="px-4 py-3.5">
+                        <div className="flex items-center justify-between gap-3">
+                          <div className="min-w-0">
+                            <div className={settingsUI.label}>{space.enterpriseName}</div>
+                            <p className={cn(settingsUI.description, settingsUI.labelDescriptionGap)}>
+                              {t('settings.profile.spaceNameDesc')}
+                            </p>
+                          </div>
+                          <div className="ml-4 flex shrink-0 items-center gap-2">
+                            <input
+                              data-testid={`profile-space-name-input-${space.enterpriseId}`}
+                              value={spaceNameOf(space)}
+                              onChange={event => {
+                                setSpaceDrafts(prev => ({ ...prev, [space.enterpriseId]: event.target.value }))
+                                setSpaceErrors(prev => ({ ...prev, [space.enterpriseId]: null }))
+                              }}
+                              onKeyDown={event => {
+                                if (event.key === 'Enter' && spaceDirtyOf(space) && !spaceSaving[space.enterpriseId]) {
+                                  event.preventDefault()
+                                  void saveSpaceName(space)
+                                }
+                              }}
+                              placeholder={t('settings.profile.spaceNamePlaceholder')}
+                              maxLength={128}
+                              className={cn(
+                                'h-8 w-[180px] rounded-md border border-border bg-background px-2.5 text-sm text-foreground outline-none transition-colors placeholder:text-muted-foreground focus-visible:border-accent',
+                                spaceErrors[space.enterpriseId] && 'border-destructive',
+                              )}
+                            />
+                            {spaceDirtyOf(space) && (
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                data-testid={`profile-space-name-save-${space.enterpriseId}`}
+                                onClick={() => { void saveSpaceName(space) }}
+                                disabled={spaceSaving[space.enterpriseId]}
+                              >
+                                {spaceSaving[space.enterpriseId]
+                                  ? <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
+                                  : t('common.save')}
+                              </Button>
+                            )}
+                          </div>
+                        </div>
+                        {spaceErrors[space.enterpriseId] && (
+                          <p className="mt-1 text-xs text-destructive" data-testid={`profile-space-name-error-${space.enterpriseId}`}>
+                            {spaceErrors[space.enterpriseId]}
+                          </p>
+                        )}
+                      </div>
+                    ))}
+                  </SettingsCard>
+                )}
+              </SettingsSection>
             )}
 
             <SettingsSection
@@ -303,16 +700,6 @@ export default function ProfileSettingsPage() {
               description={t('settings.profile.aiSectionDesc')}
             >
               <SettingsCard divided>
-                <div data-testid="profile-field-name">
-                  <SettingsInput
-                    label={t('settings.profile.name')}
-                    description={t('settings.profile.nameDesc')}
-                    value={formState.name}
-                    onChange={(v) => updateField('name', v)}
-                    placeholder={t('settings.profile.namePlaceholder')}
-                    inCard
-                  />
-                </div>
                 {/* Labeled row composed inline so the testid wrapper stays
                     tight around the trigger (SettingsMenuSelectRow offers no
                     control slot to inject one). Same layout as the Row. */}
@@ -367,6 +754,9 @@ export default function ProfileSettingsPage() {
               </SettingsCard>
             </SettingsSection>
 
+            {/* POO-487: the note now annotates exactly the fields that stay
+                on this machine (timezone/city/country/notes) — the name and
+                avatar are account data on the server. */}
             <p className={settingsUI.description}>{t('settings.profile.localOnlyNote')}</p>
           </div>
         </ScrollArea>

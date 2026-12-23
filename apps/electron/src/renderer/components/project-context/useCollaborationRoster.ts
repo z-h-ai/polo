@@ -17,8 +17,9 @@ import {
  * The safe all-roles projection of ONE project's members — the header count
  * and the management panel consume the SAME `pm:listProjectMembers` answer
  * through `project-members-store.ts`, so mounting both costs ONE wire read
- * (PFR-47) and a panel mutation's write-through updates the header with ZERO
- * new requests (PFR-48).
+ * (PFR-47). POO-487 P1-1: after a panel mutation the header follows the
+ * INVALIDATION re-read (the legacy-shaped command answer is never adopted),
+ * with `reload` forcing its own read that single-flight dedupes against it.
  *
  * The projection carries NO contact and NO governance fields. The member
  * count is the SERVER's full array length — `pm:listProjectMembers` answers
@@ -42,6 +43,8 @@ export type CollaborationRosterScope = ProjectMembersScope
 export interface CollaborationRosterMember {
   accountId: string
   displayName: string | null
+  /** POO-487: account avatar (null → initials block). */
+  avatarUrl: string | null
   role: 'owner' | 'manager' | 'member'
   isSelf: boolean
 }
@@ -63,6 +66,7 @@ function toRosterMembers(items: readonly ProjectMember[], accountId: string): Co
   return items.map(member => ({
     accountId: member.accountId,
     displayName: member.displayName,
+    avatarUrl: member.avatarUrl ?? null,
     role: member.role,
     isSelf: member.accountId === accountId,
   }))
@@ -193,13 +197,15 @@ export function useCollaborationRoster(scope: CollaborationRosterScope | null) {
     search,
     loadMore: () => {},
     retry,
-    /** Unconditional re-read (C10): adopts the store's answer (after a
-     * panel mutation the write-through IS the fresh answer, so this costs
-     * ZERO wire reads — PFR-48) or starts the single-flight re-read. */
+    /** Unconditional re-read (C10), POO-487 P1-1: the host wires this as the
+     * panel's `onMembersChanged` — a member command's answer is legacy-shaped
+     * and must never be adopted off the store, so the reload FORCES a fresh
+     * `pm:listProjectMembers` read (the r4-negotiated wire). Single-flight
+     * makes it free when the invalidation's own re-read is still in flight. */
     reload: () => {
       const currentScope = latestScopeRef.current
       if (!currentScope) return
-      void requestProjectMembers(currentScope, 'adopt-or-fetch').catch(() => {})
+      void requestProjectMembers(currentScope, 'force').catch(() => {})
     },
     // POO-421 B2: keyed per scope KEY (not the per-render scope object), so
     // the returned roster keeps ONE identity between real state changes —
