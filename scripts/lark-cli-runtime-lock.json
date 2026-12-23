@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "version": "1.0.101",
+  "targets": {
+    "darwin-arm64": {
+      "asset": "lark-cli-1.0.101-darwin-arm64.tar.gz",
+      "archiveSha256": "c59d07d9de7e3179c29129c2d5334abc6820b2ae656d99f60b0a653c835e58d8",
+      "binarySha256": "acd0791ff6155dcb90293148d02be89ef26b165aaac7cc3283bd4dd497f0d1cb"
+    },
+    "darwin-x64": {
+      "asset": "lark-cli-1.0.101-darwin-amd64.tar.gz",
+      "archiveSha256": "c87827a0fc615465d40a891b21cc1699da882bd567691b1a757fe2cbb4865c2b",
+      "binarySha256": "131bea88038eac205ea64f69fa80578b4b7f6f71010b97c390e88009be3b8bf6"
+    },
+    "linux-arm64": {
+      "asset": "lark-cli-1.0.101-linux-arm64.tar.gz",
+      "archiveSha256": "0d464632c2ab595c454de36f42f0d85d7e2f26dbc5254cd863effaabc0fcba8a",
+      "binarySha256": "f77910a6d96d6e813d9d2f7ceca94be7218d6f7d5bac4b53bd08d33a7406776a"
+    },
+    "linux-x64": {
+      "asset": "lark-cli-1.0.101-linux-amd64.tar.gz",
+      "archiveSha256": "39bdfb5e290bd81061117b66d994f2cdf160a23139ee7bb2e01301c4e3253334",
+      "binarySha256": "5ac163fb282db76e5cb3564a62b323f71e8160b4076ffa74e2f4e13a857719bd"
+    },
+    "win32-arm64": {
+      "asset": "lark-cli-1.0.101-windows-arm64.zip",
+      "archiveSha256": "bb8528320d4af5ff1b284ca20f82a7e4c077f99646d0c20f1335fc4e6bdef888",
+      "binarySha256": "e5b5960c655110dbc2d26480ca45b2e938bf7af7a1bd6c1abf06e2795e4090f6"
+    },
+    "win32-x64": {
+      "asset": "lark-cli-1.0.101-windows-amd64.zip",
+      "archiveSha256": "3263e8368bd24c8ec523cd4757b23cff0c8c78de11d9b77cf7eb41c7d22bffde",
+      "binarySha256": "88948b28a21ca51decf0cbeeaf15de3caa04280099ff864c906cfbba50898c73"
+    }
+  }
+}

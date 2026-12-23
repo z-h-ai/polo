@@ -1,0 +1,38 @@
+{
+  "schemaVersion": 1,
+  "version": "1.0.73",
+  "npmPackage": "dingtalk-workspace-cli",
+  "npmTarballSha256": "cff12ca389472c500020aaaf2e20a7d2f525d8252a3e245450e4f74460341151",
+  "targets": {
+    "darwin-arm64": {
+      "asset": "dws-darwin-arm64.tar.gz",
+      "archiveSha256": "82f826bef292f54b34f216a60e880234a5d794142e90d9c239b208a912d40a6d",
+      "binarySha256": "2985691cd0dff8fc5778552e2a1b61517bece3dfb3720786836f4f01bd93ad02"
+    },
+    "darwin-x64": {
+      "asset": "dws-darwin-amd64.tar.gz",
+      "archiveSha256": "fdc3c7bbe7739f5fc33975fef030daf8b558797e3c05c098331e7840ccd0f884",
+      "binarySha256": "9723abce893360ce4fa99a6f9146b3501f351f25cf4fae303ac1721b54737f7a"
+    },
+    "linux-arm64": {
+      "asset": "dws-linux-arm64.tar.gz",
+      "archiveSha256": "246735f0301f440e7f0539ec37f5a36da8d552a96a51bf340abf779b035b4874",
+      "binarySha256": "6ae6815917b4ee797e7ea0a96ee974be61f0499046b1eaed7bb6b2df25331747"
+    },
+    "linux-x64": {
+      "asset": "dws-linux-amd64.tar.gz",
+      "archiveSha256": "6234addaf2f46f077b3e7b1f25ec488cc0de6efa440164c72d4133b9353ec325",
+      "binarySha256": "e0f7c3d5424ed65b4f884ea7ccd74abc6d95e501c772c3a6c20200a49b45c987"
+    },
+    "win32-x64": {
+      "asset": "dws-windows-amd64.zip",
+      "archiveSha256": "a90d6322215adcadd8e3e340300731b6f706683741e1556b2c8ecf9fe330e0b4",
+      "binarySha256": "9daa1b93979285280b9accc54fc267b591c5bb720d0c2961eef82a087fb22e6f"
+    },
+    "win32-arm64": {
+      "asset": "dws-windows-arm64.zip",
+      "archiveSha256": "d6c784ab7d3b924b3674955bcd7db403b33744c6e326cfc6f62d1819cfacf191",
+      "binarySha256": "5e5f0f15a7fe91cada9bf03b2b4a73c161417203acad5cdc02f81c12471ccde3"
+    }
+  }
+}

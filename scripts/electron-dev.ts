@@ -7,7 +7,7 @@ import { spawn, type Subprocess } from "bun";
 import { existsSync, rmSync, cpSync, readFileSync, statSync, mkdirSync } from "fs";
 import { join, basename } from "path";
 import * as esbuild from "esbuild";
-import { downloadUv, type Platform, type Arch } from "./build/common";
+import { downloadDwsCli, downloadLarkCli, downloadUv, type Platform, type Arch } from "./build/common";
 
 import { piAgentServerBuildArgs } from "./build/pi-build-args.ts";
 
@@ -63,6 +63,59 @@ async function ensureBundledUvForCurrentPlatform(): Promise<void> {
 
   console.log(`⬇️  Bundled uv missing, bootstrapping ${platformKey}...`);
   await downloadUv({
+    platform,
+    arch,
+    upload: false,
+    uploadLatest: false,
+    uploadScript: false,
+    rootDir: ROOT_DIR,
+    electronDir: ELECTRON_DIR,
+  });
+}
+
+// POO-486 U2: the Feishu connector spawns the BUNDLED lark-cli — dev boots the
+// same pinned binary the packaged app ships (self-contained, ~47MB, cached).
+async function ensureBundledLarkCliForCurrentPlatform(): Promise<void> {
+  const platform = resolveBuildPlatform();
+  const arch = resolveBuildArch();
+  const platformKey = `${platform}-${arch}`;
+  const cliBinary = platform === "win32" ? "lark-cli.exe" : "lark-cli";
+  const cliPath = join(ELECTRON_DIR, "resources", "bin", platformKey, cliBinary);
+
+  if (existsSync(cliPath)) {
+    console.log(`✅ Bundled lark-cli present: ${cliPath}`);
+    return;
+  }
+
+  console.log(`⬇️  Bundled lark-cli missing, bootstrapping ${platformKey}...`);
+  await downloadLarkCli({
+    platform,
+    arch,
+    upload: false,
+    uploadLatest: false,
+    uploadScript: false,
+    rootDir: ROOT_DIR,
+    electronDir: ELECTRON_DIR,
+  });
+}
+
+// POO-486 U3: the DingTalk connector spawns the BUNDLED dws CLI — dev boots
+// the same pinned binary the packaged app ships (npm tarball carries every
+// platform archive; ~20MB per platform, cached).
+async function ensureBundledDwsCliForCurrentPlatform(): Promise<void> {
+  const platform = resolveBuildPlatform();
+  const arch = resolveBuildArch();
+  const platformKey = `${platform}-${arch}`;
+  const cliBinary = platform === "win32" ? "dws.exe" : "dws";
+  const cliPath = join(ELECTRON_DIR, "resources", "bin", platformKey, cliBinary);
+
+  if (existsSync(cliPath)) {
+    console.log(`✅ Bundled dws present: ${cliPath}`);
+    return;
+  }
+
+  console.log(`⬇️  Bundled dws missing, bootstrapping ${platformKey}...`);
+  await downloadDwsCli({
     platform,
     arch,
     upload: false,
@@ -210,6 +263,23 @@ async function buildWaWorker(): Promise<void> {
   const exitCode = await proc.exited;
   if (exitCode !== 0) {
     console.error("❌ WhatsApp worker build failed");
+    process.exit(1);
+  }
+}
+
+// POO-486 U4: the WeChat (ClawBot/iLink) worker — same dev-sync policy as
+// the WhatsApp worker above.
+async function buildWechatWorker(): Promise<void> {
+  console.log("📨 Building WeChat worker...");
+  const proc = spawn({
+    cmd: ["bun", "run", "scripts/build-wechat-worker.ts"],
+    cwd: ROOT_DIR,
+    stdout: "inherit",
+    stderr: "inherit",
+  });
+  const exitCode = await proc.exited;
+  if (exitCode !== 0) {
+    console.error("❌ WeChat worker build failed");
     process.exit(1);
   }
 }
@@ -400,6 +470,10 @@ async function main(): Promise<void> {
 
   await ensureBundledUvForCurrentPlatform();
 
+  await ensureBundledLarkCliForCurrentPlatform();
+
+  await ensureBundledDwsCliForCurrentPlatform();
+
   copyResources();
 
   // Build the Pi agent server subprocess bundle
@@ -407,6 +481,9 @@ async function main(): Promise<void> {
 
   // Build WhatsApp worker bundle so the adapter can spawn it on demand
   await buildWaWorker();
+
+  // Build WeChat worker bundle so the adapter can spawn it on demand (U4)
+  await buildWechatWorker();
 
   const vitePort = process.env.POLO_AI_VITE_PORT || "5173";
   const oauthDefines = getOAuthDefines();

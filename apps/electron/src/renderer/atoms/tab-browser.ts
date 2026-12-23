@@ -1,6 +1,9 @@
 import { atom } from 'jotai'
 import {
   adminConsoleTabId,
+  CONNECTOR_APP_ID,
+  CONNECTOR_TAB,
+  CONNECTOR_TAB_ID,
   createTabId,
   HOME_TAB_ID,
   normalizeInstalledApps,
@@ -148,6 +151,27 @@ export const updateProjectTabSnapshotAtom = atom(
   },
 )
 
+/**
+ * POO-486 U0: open-or-focus the singleton connector market tab (「连接器」).
+ * Same singleton pattern as the payment/settings tabs — the constant id
+ * (`CONNECTOR_TAB_ID`) plus the scope-keyed TabShellProvider make the tab a
+ * per-scope singleton: re-opening focuses the existing tab instead of
+ * stacking a duplicate. The tab persists across restarts (restore keeps it,
+ * 随 paymentCenter); its whole content state lives in the connectors
+ * RPC/store, so the tab model carries nothing else.
+ */
+export const openConnectorTabAtom = atom(
+  null,
+  (get, set) => {
+    if (!get(openTabsAtom).some((tab) => tab.id === CONNECTOR_TAB_ID)) {
+      // Append like every other tab (POO-205 C4 R6: the ⌘-digit mapping is
+      // [Home, ...visible tabs] and must not renumber mid-session).
+      set(openTabsAtom, [...get(openTabsAtom), CONNECTOR_TAB])
+    }
+    set(activeTabIdAtom, CONNECTOR_TAB_ID)
+  },
+)
+
 export const openAppTabAtom = atom(
   null,
   (get, set, app: AppDefinition) => {
@@ -157,6 +181,14 @@ export const openAppTabAtom = atom(
         set(openTabsAtom, [POLO_TAB, ...tabs])
       }
       set(activeTabIdAtom, POLO_TAB_ID)
+      return
+    }
+
+    // POO-486 U0: the connector market builtin must never ride the generic
+    // webapp path — `polo://connector` is a marker URL, not a webview
+    // location. Delegate to the singleton connector tab.
+    if (app.id === CONNECTOR_APP_ID) {
+      set(openConnectorTabAtom)
       return
     }
 

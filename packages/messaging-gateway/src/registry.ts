@@ -29,10 +29,12 @@ import { ConfigStore } from './config-store'
 import { PairingCodeManager } from './pairing'
 import { TelegramAdapter } from './adapters/telegram/index'
 import { WhatsAppAdapter, type WhatsAppEvent } from './adapters/whatsapp/index'
+import { WeChatAdapter, type WeChatEvent } from './adapters/wechat/index'
 import { LarkAdapter, parseLarkCredentials, type LarkCredentials } from './adapters/lark/index'
 import { TopicRegistry } from './topic-registry'
 import type { SessionEvent } from './renderer'
 import type { EventSinkFn } from './event-fanout'
+import type { WechatCredentials } from '@polo-ai/messaging-wechat-worker'
 import type {
   BindingAccessMode,
   ChannelBinding,
@@ -77,6 +79,13 @@ export interface MessagingGatewayRegistryOptions {
     /** Pairing flow: 'qr' or 'code'. Defaults to 'code' (phone-number based). */
     pairingMode?: 'qr' | 'code'
   }
+  /** Optional WeChat (ClawBot/iLink) worker config — required to enable the WeChat adapter. */
+  wechat?: {
+    /** Absolute path to the worker entry (packaged from @polo-ai/messaging-wechat-worker). */
+    workerEntry: string
+    /** Node binary override (defaults to process.execPath with ELECTRON_RUN_AS_NODE). */
+    nodeBin?: string
+  }
   /** Optional logger — shared with the gateway and adapters. */
   logger?: MessagingLogger
 }
@@ -88,12 +97,18 @@ interface WorkspaceState {
   botUsernames: Partial<Record<PlatformType, string>>
   whatsapp: WhatsAppAdapter | null
   whatsappOffEvent?: () => void
+  wechat: WeChatAdapter | null
+  wechatOffEvent?: () => void
   runtime: Record<PlatformType, MessagingPlatformRuntimeInfo>
 }
+
+/** Registry-level subscriber for WeChat adapter events (POO-486 U4). */
+export type WechatEventSubscriber = (workspaceId: string, event: WeChatEvent) => void
 
 export class MessagingGatewayRegistry implements IMessagingGatewayRegistry {
   private readonly workspaces = new Map<string, WorkspaceState>()
   private readonly pairing = new PairingCodeManager()
+  private readonly wechatSubscribers = new Set<WechatEventSubscriber>()
   private readonly log: MessagingLogger
 
   constructor(private readonly opts: MessagingGatewayRegistryOptions) {
@@ -197,6 +212,40 @@ export class MessagingGatewayRegistry implements IMessagingGatewayRegistry {
         })
       }
     }
+
+    if (isPlatformConfigured(config, 'wechat')) {
+      // POO-486 U4: restore the ClawBot binding when the saved pairing grant
+      // exists; otherwise the card must ask for a fresh QR scan.
+      const cred = await this.loadWechatCredentials(workspaceId)
+      if (cred) {
+        this.setPlatformRuntime(workspaceId, state, 'wechat', {
+          configured: true,
+          connected: false,
+          state: 'connecting',
+          lastError: undefined,
+        })
+        void this.startWechatAdapter(workspaceId, state, { credentials: cred, persistConfig: false }).catch((err) => {
+          this.log.error('background WeChat restore failed', {
+            event: 'wechat_restore_failed',
+            workspaceId,
+            error: err,
+          })
+          this.setPlatformRuntime(workspaceId, state, 'wechat', {
+            configured: true,
+            connected: false,
+            state: 'error',
+            lastError: err instanceof Error ? err.message : String(err),
+          })
+        })
+      } else {
+        this.setPlatformRuntime(workspaceId, state, 'wechat', {
+          configured: true,
+          connected: false,
+          state: 'reconnect_required',
+          lastError: 'WeChat needs to be linked again.',
+        })
+      }
+    }
   }
 
   async removeWorkspace(workspaceId: string): Promise<void> {
@@ -231,6 +280,7 @@ export class MessagingGatewayRegistry implements IMessagingGatewayRegistry {
         telegram: cloneRuntime(state.runtime.telegram),
         whatsapp: cloneRuntime(state.runtime.whatsapp),
         lark: cloneRuntime(state.runtime.lark),
+        wechat: cloneRuntime(state.runtime.wechat),
       },
     }
   }
@@ -250,9 +300,13 @@ export class MessagingGatewayRegistry implements IMessagingGatewayRegistry {
       await state.gateway.unregisterAdapter('telegram').catch(() => {})
       await state.gateway.unregisterAdapter('whatsapp').catch(() => {})
       await state.gateway.unregisterAdapter('lark').catch(() => {})
+      await state.gateway.unregisterAdapter('wechat').catch(() => {})
       state.whatsappOffEvent?.()
       state.whatsappOffEvent = undefined
       state.whatsapp = null
+      state.wechatOffEvent?.()
+      state.wechatOffEvent = undefined
+      state.wechat = null
       this.setPlatformRuntime(workspaceId, state, 'telegram', {
         configured: false,
         connected: false,
@@ -274,10 +328,17 @@ export class MessagingGatewayRegistry implements IMessagingGatewayRegistry {
         identity: undefined,
         lastError: undefined,
       })
+      this.setPlatformRuntime(workspaceId, state, 'wechat', {
+        configured: false,
+        connected: false,
+        state: 'disconnected',
+        identity: undefined,
+        lastError: undefined,
+      })
       return
     }
 
-    for (const platform of ['telegram', 'whatsapp', 'lark'] as const) {
+    for (const platform of ['telegram', 'whatsapp', 'lark', 'wechat'] as const) {
       const configured = isPlatformConfigured(cfg, platform)
       if (!configured && state.gateway.getAdapter(platform)) {
         await state.gateway.unregisterAdapter(platform).catch(() => {})
@@ -286,6 +347,11 @@ export class MessagingGatewayRegistry implements IMessagingGatewayRegistry {
         state.whatsappOffEvent?.()
         state.whatsappOffEvent = undefined
         state.whatsapp = null
+      }
+      if (!configured && platform === 'wechat') {
+        state.wechatOffEvent?.()
+        state.wechatOffEvent = undefined
+        state.wechat = null
       }
       if (!configured) {
         this.setPlatformRuntime(workspaceId, state, platform, {
@@ -722,6 +788,15 @@ export class MessagingGatewayRegistry implements IMessagingGatewayRegistry {
       }
     }
 
+    if (platform === 'wechat') {
+      state.wechatOffEvent?.()
+      state.wechatOffEvent = undefined
+      if (state.wechat) {
+        await state.wechat.destroy().catch(() => {})
+        state.wechat = null
+      }
+    }
+
     await state.gateway.unregisterAdapter(platform).catch(() => {})
     state.botUsernames[platform] = undefined
     this.pairing.clearWorkspace(workspaceId)
@@ -742,7 +817,7 @@ export class MessagingGatewayRegistry implements IMessagingGatewayRegistry {
       platforms: nextPlatforms,
     })
 
-    if (platform !== 'whatsapp') {
+    if (platform !== 'whatsapp' && platform !== 'wechat') {
       await this.opts.credentialManager
         .delete({ type: 'messaging_bearer', workspaceId, name: platform })
         .catch(() => {})
@@ -772,6 +847,30 @@ export class MessagingGatewayRegistry implements IMessagingGatewayRegistry {
       } catch (err) {
         this.log.error('failed to forget WhatsApp auth state', {
           event: 'whatsapp_auth_forget_failed',
+          workspaceId,
+          authDir,
+          error: err,
+        })
+        throw err
+      }
+    }
+    if (platform === 'wechat') {
+      // Full wipe: the saved pairing grant (credential row) AND the worker's
+      // cursor directory — the next connect starts a fresh QR flow.
+      await this.opts.credentialManager
+        .delete({ type: 'messaging_bearer', workspaceId, name: 'wechat' })
+        .catch(() => {})
+      const authDir = this.getWechatAuthStateDir(workspaceId)
+      try {
+        rmSync(authDir, { recursive: true, force: true })
+        this.log.info('forgot WeChat auth state', {
+          event: 'wechat_auth_forgotten',
+          workspaceId,
+          authDir,
+        })
+      } catch (err) {
+        this.log.error('failed to forget WeChat auth state', {
+          event: 'wechat_auth_forget_failed',
           workspaceId,
           authDir,
           error: err,
@@ -927,6 +1026,195 @@ export class MessagingGatewayRegistry implements IMessagingGatewayRegistry {
   }
 
   // -------------------------------------------------------------------------
+  // WeChat (ClawBot/iLink) — subprocess lifecycle (POO-486 U4)
+  // -------------------------------------------------------------------------
+
+  /**
+   * Public subscription for WeChat adapter events. The connector market
+   * (handlers/connectors.ts) uses this to flip its per-space instance rows
+   * in step with the workspace-scoped gateway — the UI dialog listens to
+   * the WECHAT_UI_EVENT broadcast instead, so the two surfaces stay
+   * independent. Returns an unsubscribe fn.
+   */
+  subscribeWechatEvents(handler: WechatEventSubscriber): () => void {
+    this.wechatSubscribers.add(handler)
+    return () => this.wechatSubscribers.delete(handler)
+  }
+
+  async startWechatConnect(workspaceId: string): Promise<void> {
+    const wechatConfig = this.opts.wechat
+    if (!wechatConfig) {
+      throw new Error('WeChat support is not configured on this server')
+    }
+    const state = this.workspaces.get(workspaceId) ?? this.bootstrapWorkspace(workspaceId)
+    this.setPlatformRuntime(workspaceId, state, 'wechat', {
+      configured: true,
+      connected: false,
+      state: 'connecting',
+      lastError: undefined,
+    })
+    // Saved pairing grant → resume the long-poll silently; none → QR flow.
+    const cred = await this.loadWechatCredentials(workspaceId)
+    await this.startWechatAdapter(workspaceId, state, { credentials: cred ?? undefined, persistConfig: true })
+  }
+
+  private async startWechatAdapter(
+    workspaceId: string,
+    state: WorkspaceState,
+    options: { credentials?: WechatCredentials; persistConfig: boolean },
+  ): Promise<void> {
+    const wechatConfig = this.opts.wechat
+    if (!wechatConfig) {
+      throw new Error('WeChat support is not configured on this server')
+    }
+
+    state.wechatOffEvent?.()
+    state.wechatOffEvent = undefined
+    if (state.wechat) {
+      await state.wechat.destroy().catch(() => {})
+      state.wechat = null
+    }
+
+    const adapter = new WeChatAdapter()
+    state.wechat = adapter
+    state.wechatOffEvent = adapter.onEvent((ev) => this.onWechatEvent(workspaceId, ev))
+
+    await adapter.initialize({
+      workerEntry: wechatConfig.workerEntry,
+      nodeBin: wechatConfig.nodeBin,
+      ...(options.credentials ? { credentials: options.credentials } : {}),
+      authStateDir: this.getWechatAuthStateDir(workspaceId),
+      logger: this.log.child({
+        component: 'wechat-adapter',
+        workspaceId,
+        platform: 'wechat',
+      }),
+    })
+
+    state.gateway.registerAdapter(adapter)
+    if (options.persistConfig) {
+      const cfg = state.configStore.get()
+      const current = cfg.platforms.wechat ?? { enabled: false }
+      state.configStore.update({
+        enabled: true,
+        platforms: { ...cfg.platforms, wechat: { ...current, enabled: true } },
+      })
+    }
+    await state.gateway.start()
+    this.log.info('WeChat adapter started', {
+      event: 'wechat_adapter_started',
+      workspaceId,
+      resume: Boolean(options.credentials),
+    })
+  }
+
+  private async loadWechatCredentials(workspaceId: string): Promise<WechatCredentials | null> {
+    const cred = await this.opts.credentialManager
+      .get({ type: 'messaging_bearer', workspaceId, name: 'wechat' })
+      .catch(() => null)
+    if (!cred?.value) return null
+    try {
+      const parsed = JSON.parse(cred.value) as WechatCredentials
+      if (parsed && typeof parsed.botToken === 'string' && parsed.botToken.length > 0) {
+        return parsed
+      }
+      return null
+    } catch {
+      return null
+    }
+  }
+
+  private onWechatEvent(workspaceId: string, event: WeChatEvent): void {
+    const state = this.workspaces.get(workspaceId)
+    if (!state) return
+
+    this.opts.publishEvent?.(
+      RPC_CHANNELS.messaging.WECHAT_UI_EVENT,
+      { to: 'workspace', workspaceId },
+      { workspaceId, event: toWechatUiEvent(event) },
+    )
+    for (const subscriber of this.wechatSubscribers) {
+      try {
+        subscriber(workspaceId, event)
+      } catch {
+        // isolate subscriber errors
+      }
+    }
+
+    switch (event.type) {
+      case 'qr':
+        // First connect in flight — keep 'connecting' while the user scans.
+        this.setPlatformRuntime(workspaceId, state, 'wechat', {
+          configured: true,
+          connected: false,
+          state: 'connecting',
+          lastError: undefined,
+        })
+        return
+      case 'qr_status':
+        return
+      case 'connected':
+        // Persist the (possibly refreshed) pairing grant — idempotent on
+        // resume. Best-effort: a failed write only loses the silent-resume
+        // shortcut; the session itself keeps running.
+        void this.opts.credentialManager
+          .set(
+            { type: 'messaging_bearer', workspaceId, name: 'wechat' },
+            { value: JSON.stringify(event.credentials) },
+          )
+          .then(() => {
+            this.log.info('WeChat pairing grant saved', {
+              event: 'wechat_credentials_saved',
+              workspaceId,
+            })
+          })
+          .catch((err: unknown) => {
+            this.log.error('failed to save WeChat pairing grant', {
+              event: 'wechat_credentials_save_failed',
+              workspaceId,
+              error: err,
+            })
+          })
+        this.setPlatformRuntime(workspaceId, state, 'wechat', {
+          configured: true,
+          connected: true,
+          state: 'connected',
+          identity: event.credentials.ilinkBotId ?? 'wechat',
+          lastError: undefined,
+        })
+        return
+      case 'disconnected':
+        this.setPlatformRuntime(workspaceId, state, 'wechat', {
+          configured: true,
+          connected: false,
+          state: event.retriable ? 'disconnected' : 'reconnect_required',
+          lastError: event.reason,
+          identity: undefined,
+        })
+        return
+      case 'unavailable':
+        this.setPlatformRuntime(workspaceId, state, 'wechat', {
+          configured: true,
+          connected: false,
+          state: 'error',
+          lastError: event.message,
+          identity: undefined,
+        })
+        return
+      case 'error':
+        if (!state.runtime.wechat.connected) {
+          this.setPlatformRuntime(workspaceId, state, 'wechat', {
+            configured: true,
+            connected: false,
+            state: 'error',
+            lastError: event.message,
+          })
+        }
+        return
+    }
+  }
+
+  // -------------------------------------------------------------------------
   // EventSink-compatible callback
   // -------------------------------------------------------------------------
 
@@ -1011,10 +1299,12 @@ export class MessagingGatewayRegistry implements IMessagingGatewayRegistry {
       topicRegistry,
       botUsernames: {},
       whatsapp: null,
+      wechat: null,
       runtime: {
         telegram: createRuntime('telegram', isPlatformConfigured(cfg, 'telegram')),
         whatsapp: createRuntime('whatsapp', isPlatformConfigured(cfg, 'whatsapp')),
         lark: createRuntime('lark', isPlatformConfigured(cfg, 'lark')),
+        wechat: createRuntime('wechat', isPlatformConfigured(cfg, 'wechat')),
       },
     }
     this.workspaces.set(workspaceId, state)
@@ -1508,6 +1798,11 @@ export class MessagingGatewayRegistry implements IMessagingGatewayRegistry {
   private getWhatsAppAuthStateDir(workspaceId: string): string {
     return join(this.opts.getMessagingDir(workspaceId), 'whatsapp-auth')
   }
+
+  /** Worker cursor dir (`sync-buf.json`) for the workspace's WeChat session. */
+  private getWechatAuthStateDir(workspaceId: string): string {
+    return join(this.opts.getMessagingDir(workspaceId), 'wechat-auth')
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1530,8 +1825,45 @@ function toBindingInfo(b: ChannelBinding): MessagingBindingInfo {
   }
 }
 
+/**
+ * Wire shape broadcast on WECHAT_UI_EVENT — mirrors the renderer's
+ * `WechatUiEvent` (apps/electron/src/shared/types.ts). Deliberately NOT the
+ * adapter event: `connected` must never carry the pairing grant's bot
+ * token across the wire, so only the non-secret identity fields survive.
+ */
+export type WechatUiBroadcastEvent =
+  | { type: 'qr'; qrcodeUrl: string; qrcode: string }
+  | { type: 'qr_status'; status: 'wait' | 'scaned' | 'confirmed' | 'expired' }
+  | { type: 'connected'; botId?: string; userId?: string }
+  | { type: 'disconnected'; retriable: boolean; reason?: string }
+  | { type: 'unavailable'; reason: string; message: string }
+  | { type: 'error'; message: string }
+
+/** Strip secrets before a WeChat adapter event reaches the UI. Main-side
+ *  subscribers (the connector handlers) receive the RAW event. */
+function toWechatUiEvent(event: WeChatEvent): WechatUiBroadcastEvent {
+  switch (event.type) {
+    case 'connected':
+      return {
+        type: 'connected',
+        ...(event.credentials.ilinkBotId ? { botId: event.credentials.ilinkBotId } : {}),
+        ...(event.credentials.ilinkUserId ? { userId: event.credentials.ilinkUserId } : {}),
+      }
+    case 'qr':
+      return { type: 'qr', qrcodeUrl: event.qrcodeUrl, qrcode: event.qrcode }
+    case 'qr_status':
+      return { type: 'qr_status', status: event.status }
+    case 'disconnected':
+      return { type: 'disconnected', retriable: event.retriable, ...(event.reason ? { reason: event.reason } : {}) }
+    case 'unavailable':
+      return { type: 'unavailable', reason: event.reason, message: event.message }
+    case 'error':
+      return { type: 'error', message: event.message }
+  }
+}
+
 function isKnownPlatform(p: string): p is PlatformType {
-  return p === 'telegram' || p === 'whatsapp' || p === 'lark'
+  return p === 'telegram' || p === 'whatsapp' || p === 'lark' || p === 'wechat'
 }
 
 function capitalize(value: string): string {

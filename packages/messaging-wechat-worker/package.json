@@ -1,0 +1,19 @@
+{
+  "name": "@polo-ai/messaging-wechat-worker",
+  "version": "0.10.0",
+  "license": "Apache-2.0",
+  "description": "WeChat (ClawBot/iLink official channel) worker subprocess for Polo AI",
+  "type": "module",
+  "main": "src/worker.ts",
+  "exports": {
+    ".": "./src/protocol.ts",
+    "./worker": "./src/worker.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.2",
+    "@types/node": "^22.0.0"
+  }
+}

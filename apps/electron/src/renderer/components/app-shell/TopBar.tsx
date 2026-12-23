@@ -33,7 +33,7 @@ import { useClientWorkbenchStyle, clientWorkbenchFocusClassName } from '@/compon
 import { useInsertionEffect, useMemo, useRef } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
-import { ChevronLeft, Coins, FolderOpen, Globe2, House, Loader2, RefreshCw, Settings, UserRound, X } from "lucide-react"
+import { ChevronLeft, Coins, FolderOpen, Globe2, House, Loader2, Plug, RefreshCw, Settings, UserRound, X } from "lucide-react"
 import { useAtomValue } from "jotai"
 import { sessionMetaMapAtom } from "@/atoms/sessions"
 import { useOptionalAppShellContext } from "@/context/AppShellContext"
@@ -55,7 +55,7 @@ import {
 import { CurrentProductSpaceLabel } from "@/components/product-space/ProductSpaceSwitcher"
 import { useConfirmDialog } from "@/components/ui/confirm-dialog"
 import { WorkbenchAccountMenu } from "../app-menu/WorkbenchAccountMenu"
-import { ADMIN_CONSOLE_CREATE_ENTERPRISE_TAB_ID, ADMIN_CONSOLE_CREATOR_TAB_ID, ADMIN_CONSOLE_ENTERPRISE_TAB_ID, HOME_TAB_ID, PAYMENT_CENTER_TAB_ID, POLO_TAB_ID, type TabInstance } from "../../../shared/tab-browser-types"
+import { ADMIN_CONSOLE_CREATE_ENTERPRISE_TAB_ID, ADMIN_CONSOLE_CREATOR_TAB_ID, ADMIN_CONSOLE_ENTERPRISE_TAB_ID, CONNECTOR_TAB_ID, HOME_TAB_ID, PAYMENT_CENTER_TAB_ID, POLO_TAB_ID, type TabInstance } from "../../../shared/tab-browser-types"
 import { localizedTabTitle } from "@/lib/tab-display-name"
 import { NotificationBell } from "./NotificationBell"
 import type { NotificationCenterItem } from "@polo-ai/shared/protocol"
@@ -72,6 +72,11 @@ function TabIcon({ tab }: { tab: TabInstance }) {
   const isPaymentCenter = tab.id === PAYMENT_CENTER_TAB_ID
   if (tab.isLoading) {
     return <Loader2 className="h-3.5 w-3.5 animate-spin text-foreground/65" strokeWidth={1.5} />
+  }
+  // POO-486 U0: the connector market tab shows the client's own plug mark —
+  // `polo://connector` never yields a favicon, so the icon is NEVER empty.
+  if (tab.id === CONNECTOR_TAB_ID) {
+    return <Plug className="h-3.5 w-3.5 shrink-0 text-foreground/65" strokeWidth={1.5} />
   }
   // POO-259 (review F10): production CSP `img-src` allows https:/data: but
   // NOT http: — a mask image fed from an http: admin origin (dev/self-hosted)

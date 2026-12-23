@@ -154,6 +154,14 @@ import {
   teardownCoordinatorRuntimesForOrganization,
 } from './local-app-runtime'
 import { resolveBundledBunPath } from './local-app-runtime/runtime-paths'
+// POO-486 U2: the Feishu connector bridge for the session tools' facade.
+import { createDingtalkConnectorDataPlane } from './connectors/dingtalk-data-plane'
+// POO-486 P1-5/P1-6/P2: the boot sweep, the WeChat card-mapping re-seed and
+// the before-quit session cancel live in the connectors handler module.
+import { cancelAllConnectorSessions, rebuildWechatWorkspaceMappings, sweepStaleConnectingRows } from './handlers/connectors'
+import { createFeishuConnectorDataPlane } from './connectors/feishu-data-plane'
+import { createFolderConnectorDataPlane } from './connectors/folder-data-plane'
+import { createWecomConnectorDataPlane } from './connectors/wecom-data-plane'
 import {
   removeElectronRuntimeDiscovery,
   writeElectronRuntimeDiscovery,
@@ -1140,6 +1148,17 @@ app.whenReady().then(async () => {
           installAssistantHostToolExecutor()
           const sm = new SessionManager()
           sm.setBrowserPaneManager(browserPaneManager!)
+          // POO-486 U2 + U1 + U3: the connector bridge — the session tools'
+          // connector_* facade resolves through this data plane (the bundled
+          // lark-cli/dws, the folder fs + the connector store all live in
+          // THIS process). The Feishu/folder/DingTalk/WeCom halves compose
+          // into one plane.
+          sm.setConnectorToolsDataPlane({
+            ...createFeishuConnectorDataPlane(),
+            ...createFolderConnectorDataPlane(),
+            ...createDingtalkConnectorDataPlane(),
+            ...createWecomConnectorDataPlane(),
+          })
           // POO-265 U5 r1 (review M1): the BPM teardown chain cannot see a
           // canvas-ONLY area (the canvas tab has no BPM instance) — wire the
           // area manager's direct, idempotent session-teardown entry beside it.
@@ -1194,6 +1213,13 @@ app.whenReady().then(async () => {
                 ? join(process.resourcesPath, 'messaging-whatsapp-worker', 'worker.cjs')
                 : join(process.cwd(), 'packages', 'messaging-whatsapp-worker', 'dist', 'worker.cjs'),
               pairingMode: 'qr',
+            },
+            // POO-486 U4: the WeChat (ClawBot/iLink) worker — same spawn
+            // model, same resolution rules as the WhatsApp worker above.
+            wechat: {
+              workerEntry: app.isPackaged
+                ? join(process.resourcesPath, 'messaging-wechat-worker', 'worker.cjs')
+                : join(process.cwd(), 'packages', 'messaging-wechat-worker', 'dist', 'worker.cjs'),
             },
           })
           return (fileEditPublishDeps = {
@@ -1462,7 +1488,38 @@ app.whenReady().then(async () => {
         const localWorkspaceIds = getWorkspaces()
           .filter((ws) => !ws.remoteServer)
           .map((ws) => ws.id)
+
+        // POO-486 P1-5: zero every 'connecting' connector row this account
+        // carried across the restart — no session survives the process, so a
+        // stale spinner can never settle on its own. Runs BEFORE the gateway
+        // init: a messaging hiccup must not skip the sweep. P1-6: the
+        // workspace→space WeChat mapping re-seed follows below (it needs the
+        // initialized gateway workspaces).
+        try {
+          const { resolveTrustedProductSpaceAccountId } = await import('@polo-ai/server-core/handlers/rpc/trusted-product-space-account')
+          const sweepAccountId = await resolveTrustedProductSpaceAccountId()
+          if (sweepAccountId) sweepStaleConnectingRows(sweepAccountId)
+        } catch (err) {
+          mainLog.warn('[connectors] boot sweep failed:', err)
+        }
+
         await messagingHandle.initializeWorkspaces(localWorkspaceIds)
+
+        // POO-486 P1-6: re-seed the workspace→space WeChat mapping from the
+        // connector store so gateway events for a boot-restored binding can
+        // still reach their card.
+        try {
+          const { resolveTrustedProductSpaceAccountId } = await import('@polo-ai/server-core/handlers/rpc/trusted-product-space-account')
+          const { getRuntimeActiveProductSpace } = await import('@polo-ai/server-core/runtime/product-space-executions')
+          const sweepAccountId = await resolveTrustedProductSpaceAccountId()
+          const sweepSpaceId = getRuntimeActiveProductSpace()
+          rebuildWechatWorkspaceMappings(
+            localWorkspaceIds,
+            sweepAccountId && sweepSpaceId ? { accountId: sweepAccountId, productSpaceId: sweepSpaceId } : null,
+          )
+        } catch (err) {
+          mainLog.warn('[connectors] wechat mapping re-seed failed:', err)
+        }
 
         // Compose fan-out event sink: RPC push + messaging gateway dispatch.
         // Always install — this lets workspaces enable messaging at runtime
@@ -1989,6 +2046,12 @@ app.on('before-quit', (event) => {
   // synchronous, cannot cancel the quit, and must run before the
   // sessionManager-less early return below.
   disposeWarmPiSubprocess()
+  // POO-486 P2: cancel every live connector connect session (Feishu/DingTalk
+  // device-code children, folder probes, WeCom sockets) on EVERY quit path —
+  // synchronous and best-effort; a quit mid-flow must not leave a CLI child
+  // or a probe running behind the dying app. Stale 'connecting' rows are
+  // zeroed by the boot sweep on the next launch.
+  cancelAllConnectorSessions()
   const mustStopLocalApps = hasLocalAppRuntimeManager()
   if (!sessionManager && !mustStopLocalApps) {
     windowManager?.setAppQuitting(true)

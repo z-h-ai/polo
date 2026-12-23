@@ -348,6 +348,14 @@ export interface SessionToolContext {
   getFileEditAt?: () => import('./file-edit-types.ts').FileEditAtFacade | null;
 
   /**
+   * POO-486 U2: per-call re-authorized connector facade. Null/absent = the
+   * current session's space has no connected Feishu instance (or the host has
+   * no connector bridge) — the connector_* handlers fail closed. Read AT
+   * TOOL-CALL TIME so a disconnect mid-session stops resolving immediately.
+   */
+  getConnectorTools?: () => import('./connector-tools-types.ts').ConnectorToolsFacade | null;
+
+  /**
    * POO-361: invoked when a session tool rejects its arguments (strict
    * validation after UI-metadata stripping). Observability only — the
    * handler still returns the readable error to the model itself, and a

@@ -26,6 +26,12 @@ export function getSessionToolProxyDefs(options?: SessionToolFilterOptions): Ses
     allowRenderUi: options?.allowRenderUi,
     allowGenerateApp: options?.allowGenerateApp,
     allowProjectContext: options?.allowProjectContext,
+    // POO-486 P1-4: the connector tools ride the per-turn PER-FAMILY
+    // connected verdicts (default false, fail closed).
+    allowFeishuConnectorTools: options?.allowFeishuConnectorTools,
+    allowFolderConnectorTools: options?.allowFolderConnectorTools,
+    allowDingtalkConnectorTools: options?.allowDingtalkConnectorTools,
+    allowWecomConnectorTools: options?.allowWecomConnectorTools,
     // POO-358: the project WRITE tools (upload_project_files /
     // project_context_suggest) ride their own per-turn gate (default true).
     projectFilesWritable: options?.projectFilesWritable,

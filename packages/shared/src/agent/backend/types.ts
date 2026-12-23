@@ -284,6 +284,13 @@ export interface CoreBackendConfig {
    */
   getFileEditAt?: () => import('@polo-ai/session-tools-core').FileEditAtFacade | null;
 
+  /**
+   * POO-486 U2: per-call re-authorized connector facade factory, injected by
+   * the session layer (same discipline as getProjectContext). Null/absent =
+   * the connector_* handlers fail closed (未连接) — never a fabricated answer.
+   */
+  getConnectorTools?: () => import('@polo-ai/session-tools-core').ConnectorToolsFacade | null;
+
   /** Workspace configuration */
   workspace: Workspace;
 
@@ -875,6 +882,18 @@ export interface AgentBackend {
    * space, unbound, non-desktop, hidden/mini) fails closed without it.
    */
   allowProjectContext: boolean;
+
+  /**
+   * POO-486 P1-4: per-turn capability flags, ONE PER CONNECTOR FAMILY (the
+   * Feishu trio / folder trio / DingTalk pair / WeCom pair). Set by the
+   * session layer before each turn — a family's tools are visible ONLY on
+   * turns whose session's CURRENT space has THAT family connected (and the
+   * desktop matrix holds). Every other turn fails closed without them.
+   */
+  allowFeishuConnectorTools: boolean;
+  allowFolderConnectorTools: boolean;
+  allowDingtalkConnectorTools: boolean;
+  allowWecomConnectorTools: boolean;
 
   /**
    * POO-365: per-turn capability flag (rule 11): whether the in-app local

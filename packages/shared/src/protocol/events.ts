@@ -4,6 +4,7 @@
  */
 
 import type { ThemeOverrides } from '../config/index'
+import type { ConnectorInstancesChanged } from '../connectors/types'
 import type { LoadedSource } from '../sources/types'
 import type { LoadedSkill } from '../skills/types'
 import type { CreatorSkillOperationProgress } from '../creator-skills/types'
@@ -70,6 +71,12 @@ export interface BroadcastEventMap {
   // Input settings broadcast (global, POO-391 U3: pushed after every
   // input-settings write; payload = the renderer's inputSettingsAtom shape)
   [RPC_CHANNELS.input.CHANGED]: [settings: { autoCapitalisation: boolean; sendMessageKey: 'enter' | 'cmd-enter'; spellCheck: boolean }]
+
+  // Connector instances changed (global, POO-486 U0: pushed by the local
+  // main process after every connectors:connect/disconnect transition;
+  // payload carries the scope so renderer windows of OTHER account+space
+  // combinations can ignore it).
+  [RPC_CHANNELS.connectors.CHANGED]: [update: ConnectorInstancesChanged]
 
   // Badge broadcasts (global). POO-467: `accent` marks WHY the badge shows —
   // 'needs' (waiting on the user, red) vs 'neutral' (new activity, quiet).

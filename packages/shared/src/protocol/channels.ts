@@ -249,6 +249,23 @@ export const RPC_CHANNELS = {
     RESOLVE_ENTRY: 'payment-center:resolveEntry',
     SET_THEME: 'payment-center:setTheme',
   },
+  // POO-486 U0: connector market (「连接器」tab). Instance state lives in the
+  // device-local store (~/.polo-ai/connectors/{accountId}.json) and the
+  // trusted scope is derived Main-side per call, so the whole family stays
+  // LOCAL_ONLY (see routing.ts). U0 flips local instance state only; the
+  // real connect flows arrive with U2+.
+  connectors: {
+    GET: 'connectors:get',
+    CONNECT: 'connectors:connect',
+    DISCONNECT: 'connectors:disconnect',
+    /** POO-486 U3: one-shot WeCom credential check (the modal's Test→Save
+     * gate) — the subscribe handshake against the official long-connection
+     * endpoint; no state is stored on a bare test. */
+    TEST_WECOM: 'connectors:testWecom',
+    /** Main → renderer push after every instance change (payload:
+     * ConnectorInstancesChanged — the full scope instance list). */
+    CHANGED: 'connectors:changed',
+  },
   genui: {
     // Canvas app (generate_app) pin audit. Main derives the session directory
     // path itself and validates the bundle path before appending audit.jsonl —
@@ -1017,6 +1034,10 @@ export const RPC_CHANNELS = {
     WA_SUBMIT_PHONE: 'messaging:wa:submitPhone',
     /** Broadcast to UI clients: QR string, pairing code, status, unavailable, error. */
     WA_UI_EVENT: 'messaging:wa:uiEvent',
+    // UI ↔ Server — WeChat (ClawBot/iLink) pairing/connection flow (POO-486 U4)
+    WECHAT_START_CONNECT: 'messaging:wechat:startConnect',
+    /** Broadcast to UI clients: QR (url + token), scan status, connected, errors. */
+    WECHAT_UI_EVENT: 'messaging:wechat:uiEvent',
     // UI ↔ Server — Access control (per-platform owners + per-binding allow-list)
     GET_PLATFORM_OWNERS: 'messaging:access:getOwners',
     SET_PLATFORM_OWNERS: 'messaging:access:setOwners',

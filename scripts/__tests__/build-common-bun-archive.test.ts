@@ -82,6 +82,8 @@ describe('extractBunArchive source contract (win32 branch, not executable on thi
   const extractBody = functionBody(source, 'export async function extractBunArchive')
   const downloadBunBody = functionBody(source, 'export async function downloadBun')
   const downloadUvBody = functionBody(source, 'export async function downloadUv')
+  // POO-486 U2: the lark-cli zip shares the same win32 extraction command.
+  const downloadLarkCliBody = functionBody(source, 'export async function downloadLarkCli')
 
   it('uses Expand-Archive -LiteralPath in the win32 branch', () => {
     const win32Branch = extractBody.slice(0, extractBody.indexOf('return;'))
@@ -97,21 +99,33 @@ describe('extractBunArchive source contract (win32 branch, not executable on thi
     expect(afterReturn).toContain('unzip -o')
   })
 
-  it('pins the full PowerShell command, the same one downloadUv() uses (exactly 2 occurrences)', () => {
+  it('pins the full PowerShell command, the same one downloadUv()/downloadLarkCli()/downloadDwsCli() use (exactly 4 occurrences)', () => {
     const powershellPrefix = 'powershell -NoProfile -ExecutionPolicy Bypass -Command "Expand-Archive -LiteralPath \''
-    expect(source.split(powershellPrefix).length - 1).toBe(2)
+    // POO-486 U2: the third occurrence is downloadLarkCli()'s — same command.
+    // POO-486 U3: the fourth occurrence is downloadDwsCli()'s — same command.
+    expect(source.split(powershellPrefix).length - 1).toBe(4)
 
     // Variable placeholders stay literal so the exact command strings are pinned.
     const bunCommand =
       'powershell -NoProfile -ExecutionPolicy Bypass -Command "Expand-Archive -LiteralPath \'${zipPath}\' -DestinationPath \'${destDir}\' -Force"'
     const uvCommand =
       'powershell -NoProfile -ExecutionPolicy Bypass -Command "Expand-Archive -LiteralPath \'${assetPath}\' -DestinationPath \'${extractDir}\' -Force"'
+    const larkCliCommand =
+      'powershell -NoProfile -ExecutionPolicy Bypass -Command "Expand-Archive -LiteralPath \'${assetPath}\' -DestinationPath \'${extractDir}\' -Force"'
+    const dwsCliCommand =
+      'powershell -NoProfile -ExecutionPolicy Bypass -Command "Expand-Archive -LiteralPath \'${assetPath}\' -DestinationPath \'${platformExtractDir}\' -Force"'
     expect(extractBody).toContain(bunCommand)
     expect(downloadUvBody).toContain(uvCommand)
+    expect(downloadLarkCliBody).toContain(larkCliCommand)
 
-    // Same flag set, in the same order, at both call sites.
+    const downloadDwsCliBody = functionBody(source, 'export async function downloadDwsCli')
+    expect(downloadDwsCliBody).toContain(dwsCliCommand)
+
+    // Same flag set, in the same order, at all call sites.
     const normalize = (command: string) => command.replace(/\$\{[^}]+\}/g, '<path>')
     expect(normalize(bunCommand)).toBe(normalize(uvCommand))
+    expect(normalize(uvCommand)).toBe(normalize(larkCliCommand))
+    expect(normalize(larkCliCommand)).toBe(normalize(dwsCliCommand))
   })
 
   it('downloadBun calls extractBunArchive and no longer shells out to unzip directly', () => {

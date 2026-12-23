@@ -1012,6 +1012,21 @@ export interface ElectronAPI {
   paymentCenterResolveEntry(): Promise<PaymentCenterEntryResolution>
   paymentCenterSetTheme(theme: 'dark' | 'light'): Promise<void>
 
+  // Connector market (POO-486 U0): the scope is derived Main-side from
+  // trusted state on every call (the renderer never names it). GET returns
+  // the CURRENT account+space's non-idle instances; CONNECT/DISCONNECT flip
+  // local instance state; every transition re-pushes `connectors:changed`
+  // with the full scope list (U1: a failed folder connect additionally
+  // carries `lastConnectFailure` for the one explanatory toast).
+  connectorsGet(): Promise<import('@polo-ai/shared/connectors').ConnectionInstance[]>
+  /** U1: folder-custom connects the user-picked directory (options.folderPath).
+   *  U3: wecom connects with the modal's Test→Save credentials (options.wecomCredentials, saved main-side). */
+  connectorsConnect(connectorId: import('@polo-ai/shared/connectors').ConnectorId, options?: { folderPath?: string; wecomCredentials?: { botId: string; secret: string; docMcpUrl?: string } }): Promise<import('@polo-ai/shared/connectors').ConnectionInstance | null>
+  connectorsDisconnect(connectorId: import('@polo-ai/shared/connectors').ConnectorId): Promise<void>
+  /** U3: the WeCom modal's Test gate — one-shot credential handshake, nothing stored. */
+  connectorsTestWecom(creds: { botId: string; secret: string; docMcpUrl?: string }): Promise<{ success: boolean; error?: string; reason?: 'auth_failed' | 'network_error' | 'timeout' }>
+  onConnectorsChanged(callback: (update: import('@polo-ai/shared/connectors').ConnectorInstancesChanged) => void): () => void
+
   // Generative UI canvas apps — append a pin record to the session's audit log.
   // Main derives the session directory itself and validates the bundle path.
   appendGenUiAudit(request: GenUiAppPinAuditRequest): Promise<GenUiAppPinAuditResult>
@@ -2239,6 +2254,9 @@ export interface ElectronAPI {
   startWhatsAppConnect(): Promise<{ success: boolean }>
   submitWhatsAppPhone(phoneNumber: string): Promise<{ success: boolean }>
   onWhatsAppEvent(callback: (payload: { workspaceId: string; event: WhatsAppUiEvent }) => void): () => void
+  // WeChat (ClawBot/iLink subprocess adapter, POO-486 U4)
+  startWechatConnect(): Promise<{ success: boolean }>
+  onWechatEvent(callback: (payload: { workspaceId: string; event: WechatUiEvent }) => void): () => void
   // Messaging access control (Phase 3)
   getMessagingPlatformOwners(platform: string): Promise<MessagingPlatformOwnerInfo[]>
   setMessagingPlatformOwners(platform: string, owners: MessagingPlatformOwnerInfo[]): Promise<MessagingPlatformOwnerInfo[]>
@@ -2303,6 +2321,21 @@ export type WhatsAppUiEvent =
   | { type: 'pairing_code'; code: string }
   | { type: 'connected'; jid?: string; name?: string }
   | { type: 'disconnected'; loggedOut: boolean; reason?: string }
+  | { type: 'unavailable'; reason: string; message: string }
+  | { type: 'error'; message: string }
+
+/**
+ * Event payloads broadcast from the WeChat (ClawBot/iLink) subprocess to
+ * the UI (POO-486 U4). `qr` carries BOTH the image URL the official API
+ * returns (render directly) and the raw token (encode into a QR when the
+ * image can't be shown). The channel carries ONLY the user↔Polo bot
+ * conversation — no other-chat access exists by design.
+ */
+export type WechatUiEvent =
+  | { type: 'qr'; qrcodeUrl: string; qrcode: string }
+  | { type: 'qr_status'; status: 'wait' | 'scaned' | 'confirmed' | 'expired' }
+  | { type: 'connected'; botId?: string; userId?: string }
+  | { type: 'disconnected'; retriable: boolean; reason?: string }
   | { type: 'unavailable'; reason: string; message: string }
   | { type: 'error'; message: string }
 
