@@ -29,8 +29,15 @@ globalThis.ResizeObserver = ResizeObserverStub as unknown as typeof ResizeObserv
 // scrollIntoView records its target and simulates the landing by flipping the
 // element's `mockRect` (read back through the rect getter the test installs).
 const scrollCalls: HTMLElement[] = []
-const scrollIntoView = mock(function(this: HTMLElement) {
+const scrollOptions: Array<{ block?: string; behavior?: string }> = []
+const scrollIntoView = mock(function(this: HTMLElement, options?: boolean | ScrollIntoViewOptions) {
   scrollCalls.push(this)
+  const normalized: { block?: string; behavior?: string } = {}
+  if (typeof options === 'object' && options) {
+    if (typeof options.block === 'string') normalized.block = options.block
+    if (typeof options.behavior === 'string') normalized.behavior = options.behavior
+  }
+  scrollOptions.push(normalized)
   this.dataset.mockRect = 'centered'
 })
 HTMLElement.prototype.scrollIntoView = scrollIntoView
@@ -116,6 +123,7 @@ afterEach(() => {
   cleanup()
   focused = true
   scrollCalls.length = 0
+  scrollOptions.length = 0
   scrollIntoView.mockClear()
 })
 
@@ -125,11 +133,13 @@ describe('POO-467 E2E BUG-1 deep-link focus landing', () => {
     const handled = mock(() => {})
     let view!: ReturnType<typeof render>
     await act(async () => {
-      view = render(h(ChatDisplay, { ...props(session), messagesLoading: true, focusMessageId: 'm5', onFocusMessageHandled: handled }))
+      view = render(h(ChatDisplay, { ...props(session), messagesLoading: true, focusMessageId: 'm3', onFocusMessageHandled: handled }))
     })
-    // Transcript arrives (the first-open lazy load completing).
+    // Transcript arrives (the first-open lazy load completing). Every target
+    // rides the turn itself (block:'start' head-aligned landing), so the
+    // landing scroll targets the turn wrapper.
     await act(async () => {
-      view.rerender(h(ChatDisplay, { ...props(session), messagesLoading: false, focusMessageId: 'm5', onFocusMessageHandled: handled }))
+      view.rerender(h(ChatDisplay, { ...props(session), messagesLoading: false, focusMessageId: 'm3', onFocusMessageHandled: handled }))
     })
     const wrapper = lastContentTarget()
     expect(wrapper).toBeDefined()
@@ -166,7 +176,7 @@ describe('POO-467 E2E BUG-1 deep-link focus landing', () => {
     const handled = mock(() => {})
     let view!: ReturnType<typeof render>
     await act(async () => {
-      view = render(h(ChatDisplay, { ...props(session), focusMessageId: 'm5', onFocusMessageHandled: handled }))
+      view = render(h(ChatDisplay, { ...props(session), focusMessageId: 'm3', onFocusMessageHandled: handled }))
     })
     const wrapper = lastContentTarget()
     expect(wrapper).toBeDefined()
@@ -190,5 +200,37 @@ describe('POO-467 E2E BUG-1 deep-link focus landing', () => {
     await tick(3600) // TTL (5 s) has now expired.
     expect(handled.mock.calls.length).toBe(1)
     expect(scrollCalls.filter(el => el.textContent !== '').length).toBe(0)
+  }, 12000)
+
+  it('12-23 user follow-up: the landing spot is the USER message before the reply — context visible, reply reads downward (block:start)', async () => {
+    // Notification reading is start-to-finish: the event points at the reply
+    // turn, but the landing must step back onto the user's own message so it
+    // stays visible as the context, with the reply unrolling directly below.
+    // Landing at the bottom (the first real-machine fix) showed only the
+    // reply's tail and made the user hunt back up for their question — the
+    // exact opposite of the reading flow. Landing on the bare reply turn
+    // (the second fix) showed the answer without the question.
+    const session = sessionWith('lastturn', 6)
+    const handled = mock(() => {})
+    let view!: ReturnType<typeof render>
+    await act(async () => {
+      view = render(h(ChatDisplay, { ...props(session), focusMessageId: 'm5', onFocusMessageHandled: handled }))
+    })
+    // m5 is the reply; its preceding turn m4 is the user message that asked
+    // for it — the landing scroll rides THAT turn (block:'start').
+    expect(scrollCalls.length).toBe(1)
+    expect(scrollOptions.at(-1)?.block).toBe('start')
+    expect(scrollCalls.at(-1)?.textContent).toContain('message 4')
+    await tick(1400)
+    expect(handled.mock.calls.length).toBe(1)
+
+    // Same contract for an older seen entry: m1's asker is m0.
+    scrollOptions.length = 0
+    scrollCalls.length = 0
+    await act(async () => {
+      view.rerender(h(ChatDisplay, { ...props(session), focusMessageId: 'm1', onFocusMessageHandled: handled }))
+    })
+    expect(scrollOptions.at(-1)?.block).toBe('start')
+    expect(scrollCalls.at(-1)?.textContent).toContain('message 0')
   }, 12000)
 })

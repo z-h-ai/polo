@@ -2193,6 +2193,7 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
     lastScrollAt: number
     timer: ReturnType<typeof setTimeout> | null
     cancelled: boolean
+    block: ScrollLogicalPosition
   } | null>(null)
   // True while a deep-link target is pending (waiting to appear, landing, or
   // holding): the viewport belongs to the focus intent, and the default
@@ -2257,9 +2258,23 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
       if (focusLandingRef.current.timer) clearTimeout(focusLandingRef.current.timer)
     }
     focusHoldRef.current = true
-    const targetTurn = allTurns[turnIndex]
+    // Notification reading is start-to-finish: the user taps the bell to read
+    // what the AI answered THEM. The event's message id points at the reply
+    // turn, but the landing spot is the turn BEFORE it — the user's own
+    // message stays visible at the viewport top as the context, the reply
+    // unrolls directly below from its first line, and reading flows straight
+    // down (a tall reply just keeps scrolling). Landing at the bottom (the
+    // first real-machine fix) showed only the reply's tail and made the user
+    // hunt back up for their own question; landing on the reply alone showed
+    // the answer without the question (12-23 user follow-up). Only step back
+    // onto an actual user turn — an error/info event is itself the thing to
+    // read, and its head is the landing spot as-is.
+    let contextIndex = turnIndex
+    if (allTurns[contextIndex - 1]?.type === 'user') contextIndex -= 1
+    const targetTurn = allTurns[contextIndex]
     if (!targetTurn) return
     const targetKey = getTurnKey(targetTurn)
+    const block: ScrollLogicalPosition = 'start'
     const run: NonNullable<typeof focusLandingRef.current> = {
       id: focusMessageId,
       startedAt: Date.now(),
@@ -2267,6 +2282,7 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
       lastScrollAt: Date.now(),
       timer: null,
       cancelled: false,
+      block,
     }
     focusLandingRef.current = run
 
@@ -2283,18 +2299,16 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
         run.timer = setTimeout(tickLanding, FOCUS_LANDING_TICK_MS)
         return
       }
-      // In view = the viewport's vertical center falls inside the target's
-      // rect (what block:'center' produces when it fits, and what「定位到那件
-      // 事」means when the turn is taller than the viewport). No measurable
-      // layout (height 0 — test DOM) counts as in view.
+      // In view = the turn's HEAD is at the viewport top (what block:'start'
+      // produces): the user's message visible as context, reply unrolling
+      // below. No measurable layout (height 0 — test DOM) counts as in view.
       const viewport = scrollViewportRef.current
       const vr = viewport?.getBoundingClientRect()
       const tr = container.getBoundingClientRect()
-      const center = vr ? vr.top + vr.height / 2 : 0
       const inView = !vr || vr.height === 0 || tr.height === 0
-        || (tr.top <= center && tr.bottom >= center)
+        || (tr.top >= vr.top - 16 && tr.top <= vr.bottom)
       if (!inView && now - run.lastScrollAt >= FOCUS_LANDING_SETTLE_MS) {
-        container.scrollIntoView({ behavior: 'smooth', block: 'center' })
+        container.scrollIntoView({ behavior: 'smooth', block: run.block })
         run.lastScrollAt = now
         if (run.firstLandedAt == null) run.firstLandedAt = now
       }
@@ -2311,11 +2325,11 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
     }
     // First landing scroll NOW — the pre-existing immediate behavior — then
     // let the tick loop guard it against the layout churn.
-    const ensureVisibleCount = allTurns.length - turnIndex
+    const ensureVisibleCount = allTurns.length - contextIndex
     if (ensureVisibleCount > visibleTurnCount) setVisibleTurnCount(ensureVisibleCount)
     const container = turnRefs.current.get(targetKey)
     if (container && container.isConnected) {
-      container.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      container.scrollIntoView({ behavior: 'smooth', block: run.block })
       run.firstLandedAt = Date.now()
     }
     run.timer = setTimeout(tickLanding, FOCUS_LANDING_TICK_MS)
