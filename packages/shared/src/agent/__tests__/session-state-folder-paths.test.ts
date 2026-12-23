@@ -53,6 +53,9 @@ async function capturePiSystemPrompt(config: BackendConfig): Promise<string> {
     agent.send = (cmd: Record<string, unknown>) => { sent.push(cmd) }
     agent.eventQueue = {
       reset() {},
+      // POO-479 unit 4: the prompt write is followed by the prompt_dispatched
+      // no-motion-watch event; the capture stub only needs to absorb it.
+      enqueue() {},
       drain: async function* () { yield { type: 'complete' } },
     }
     for await (const event of agent.chatImpl('hello')) {

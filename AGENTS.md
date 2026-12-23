@@ -22,6 +22,8 @@
 - CLI managed：`bun test apps/cli/src/managed-controlled.integration.test.ts apps/cli/src/managed-lifecycle.integration.test.ts packages/shared/src/credentials/__tests__/desktop-managed-proxy.test.ts`（真实 Broker/proxy/Admin client + HTTP fixtures；应为 0 fail，不能作为真实计费验收）。
 - 类型检查：`bun run typecheck:all`。
 - Lint：`bun run lint`。
+- 回合运行时调试（POO-479）：给 pi worker 子进程设 `POLO_TURN_RUNTIME_DEBUG=1`（worker env 继承自主进程，见 `buildPiSubprocessEnvironment`）打开 `packages/pi-agent-server` session-server 的 stderr 回合运行时日志——每次模型请求的输出上限下发/结束/升降档、看门狗与整理链路。默认静默；不影响 stdout 的 JSONL 协议。注意该变量只对桌面 worker 成立：CLI invocation-scoped worker 的继承环境走 runtime-env 白名单（`packages/shared/src/utils/runtime-env.ts` 的 `SAFE_RUNTIME_ENV_KEYS`），`POLO_TURN_RUNTIME_DEBUG` 会被剥掉。
+- 回合运行时参数覆盖（POO-479）：`POLO_TURN_RUNTIME_PARAMS`（JSON 对象，键为 `packages/pi-agent-server/src/turn-runtime/params.ts` 里的毫秒常量，值必须为正数）在生产同样生效——worker 每次解析参数时都会读取，用于校准/诊断时临时收紧或放宽看门狗与截止常量。风险：错误的值会直接改变回合判定（如首事件超时调得过长会让无响应回合挂着、调得过短会误杀健康长生成），它不是用户设置，也不进界面；非法 JSON、未知键与非正数一律忽略并回落默认值。与 `POLO_TURN_RUNTIME_DEBUG` 一样，CLI invocation-scoped worker 会把它剥掉，只有桌面 worker（以及直接以完整环境启动的测试子进程）能看到。
 - 上下文用量报告：`bun run context:report <会话目录|工作区目录|.jsonl 路径>`（POO-351，只读分析 `.pi-sessions/*.jsonl` 的 token 用量与缓存命中率；`--json` 机器可读，`--compare <关闭态路径> <开启态路径>` 两态对比，`--capture <interceptor.log>` 输出请求体四类字符占比，不输出内容）。
 - 画布数据链路回归：`bun test packages/server-core/src/sessions/tool-payload-integrity.test.ts packages/server-core/src/sessions/genui-generation.integration.test.ts packages/shared/src/sessions/__tests__/jsonl-genui-path-recovery.test.ts apps/electron/src/renderer/components/app-shell/__tests__/genui-webview-lifecycle.test.ts`（应为 4 pass、0 fail；真实 Electron 渲染验证：`bun apps/electron/e2e/poo161-canvas-recovery/run.mjs`，cwd=/ 下写端完整性/读端恢复/三入口渲染/重启恢复，ALL PASS 为通过线）。
 

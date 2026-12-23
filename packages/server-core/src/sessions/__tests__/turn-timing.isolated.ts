@@ -499,3 +499,30 @@ test('an SDK turn records sessionKind sdk, billing none, newSession false with a
   expect(record.sendToAgentReadyMs).toBe(0)
   expect(record.modelFamily).toBe('deepseek')
 })
+
+test('POO-479 unit 4: recordExit carries the REAL retry count summed from turn_outcome.auto', async () => {
+  // continuations(2) + thinkingRetries(1) + emptyRetries(1) + limitDowngrades(2)
+  // + overflowResends(1) = 7 — the SessionManager sums the auto counters and
+  // passes them through; compactions are NOT model retries of the reply.
+  const tracker = startTurnTiming('sess-retries-real', 1, { modelId: 'deepseek-chat' })!
+  tracker.markAgentReady()
+  tracker.markChatStarting()
+  tracker.recordExit('complete', { stopReason: 'output_limit', retries: 7 })
+  const record = await validSubmitted()
+  expect(record.retries).toBe(7)
+  expect(record.stopReason).toBe('output_limit')
+})
+
+test('POO-479 unit 4: retries stays 0 when no turn_outcome reported (wire default)', async () => {
+  const tracker = startTurnTiming('sess-retries-zero', 1, { modelId: 'deepseek-chat' })!
+  tracker.recordExit('aborted')
+  const record = await validSubmitted()
+  expect(record.retries).toBe(0)
+})
+
+test('POO-479 unit 4: retries beyond the contract bound clamps to 50 instead of dropping the record', async () => {
+  const tracker = startTurnTiming('sess-retries-clamp', 1, { modelId: 'deepseek-chat' })!
+  tracker.recordExit('complete', { retries: 99_999 })
+  const record = await validSubmitted()
+  expect(record.retries).toBe(50)
+})

@@ -150,19 +150,23 @@ describe('thinking content guard (POO-436)', () => {
       expect(serialized).not.toContain('CLASSIFIED-REASONING');
     });
 
-    it('thinking_delta and thinking_end alone produce zero events', () => {
+    it('thinking_delta and thinking_end alone produce zero thinking-bearing events', () => {
       const deltas = collect(adapter.adaptEvent({
         type: 'message_update',
         assistantMessageEvent: { type: 'thinking_delta', delta: SECRET },
       } as any));
-      // thinking_end without a prior start: still nothing (no stretch open).
+      // thinking_end without a prior start: still no stretch events.
       const ends = collect(adapter.adaptEvent({
         type: 'message_update',
         assistantMessageEvent: { type: 'thinking_end', content: SECRET },
       } as any));
 
-      expect(deltas).toHaveLength(0);
+      // The turn's FIRST producing update carries the one-shot turn_started
+      // liveness signal (POO-479 review, ruling ⑦) — no thinking content may
+      // ride it or anything else.
+      expect(deltas.filter(e => e.type !== 'turn_started')).toHaveLength(0);
       expect(ends).toHaveLength(0);
+      expect(JSON.stringify([...deltas, ...ends])).not.toContain(SECRET);
     });
 
     it('thinking_activity events are content-free by shape', () => {

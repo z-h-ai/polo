@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { AgentSession } from '@mariozechner/pi-coding-agent';
+import { resolveTurnRuntimeParams } from './turn-runtime/params.ts';
 
 export interface PromptTurnContext { readonly turnId: string; closed: boolean }
 
@@ -52,62 +53,60 @@ export class PromptTurnContexts {
   }
 }
 
+export interface PromptEventDrainOptions {
+  /** Whole-drain deadline (TURN_RUNTIME.drainDeadlineMs by default). */
+  deadlineMs?: number;
+  /** Injectable timer — tests pass a short real timer instead of the 10s default. */
+  setTimeout?: typeof setTimeout;
+  clearTimeout?: typeof clearTimeout;
+}
+
 /** Pi 0.73.1 has no public event-queue drain. Its prompt()/abort() await core
  * generation, while AgentSession asynchronously dispatches/persists its events.
  * Keep this pinned private compatibility boundary narrow and fail closed when
- * an SDK upgrade changes it. Construct before prompting to observe deferred
- * compaction/retry continuations; call once in the original turn's finally. */
-export function createPiPromptEventDrain(session: Pick<AgentSession, 'agent' | 'subscribe' | 'clearQueue' | 'abortCompaction'>, assertActive?: () => void): () => Promise<void> {
+ * an SDK upgrade changes it. Construct before prompting; call once in the
+ * original turn's finally.
+ *
+ * POO-479 unit 3: the drain waits ONLY for the SDK event queue to become
+ * stable — the bounded FIFO guarantee that prompt() may return before the
+ * queued terminal events dispatch (pinned by prompt-turn-sdk-lifecycle.test
+ * .ts). It no longer waits for engine-scheduled continuations: POO-479 unit 2
+ * pinned engine autonomy OFF (retry-policy.ts pins getCompactionSettings
+ * .enabled=false), so the SDK can no longer schedule its own compact→continue
+ * turns whose events would arrive inside the compaction→100ms-timer gap the
+ * old continuation/retry flags and guardedContinue watched. A drain that
+ * stalls (SDK hang) now ends at the deadline instead of holding the turn's
+ * FIFO slot forever (the old wake was unbounded). */
+export function createPiPromptEventDrain(
+  session: Pick<AgentSession, 'agent' | 'subscribe' | 'clearQueue' | 'abortCompaction'>,
+  options: PromptEventDrainOptions = {},
+): () => Promise<void> {
   const queue = (): PromiseLike<unknown> => {
     const value = (session as unknown as { _agentEventQueue?: PromiseLike<unknown> })._agentEventQueue;
     if (!value || typeof value.then !== 'function') throw new Error('Pinned Pi SDK event queue is unavailable');
     return value;
   };
   queue();
-  let continuation = false, retry = false;
-  let wake: (() => void) | undefined;
-  const notify = () => { const listener = wake; wake = undefined; listener?.(); };
-  const unsubscribe = session.subscribe(event => {
-    if (event.type === 'compaction_end') {
-      // Pi also schedules continue after successful threshold compaction when
-      // steer/follow-up arrived during compaction, even with willRetry=false.
-      continuation = Boolean(event.result) && !event.aborted && (event.willRetry || session.agent.hasQueuedMessages());
-    }
-    if (event.type === 'agent_start') continuation = false;
-    if (event.type === 'auto_retry_start') retry = true;
-    if (event.type === 'auto_retry_end') retry = false;
-    notify();
-  });
-  const originalContinue = session.agent.continue;
-  const guardedContinue: typeof originalContinue = function (this: AgentSession['agent'], ...args) {
-    try { assertActive?.(); }
-    catch (error) {
-      // SDK abort() does not cancel its already scheduled continuation timer.
-      // Reject that original timer before it can dispatch another model call,
-      // then release its FIFO slot. Never restore early and let it borrow B.
-      session.abortCompaction();
-      session.clearQueue();
-      continuation = false; retry = false; notify();
-      return Promise.reject(error);
-    }
-    return originalContinue.apply(this, args);
-  };
-  session.agent.continue = guardedContinue;
+  const setTimeoutFn = options.setTimeout ?? setTimeout;
+  const clearTimeoutFn = options.clearTimeout ?? clearTimeout;
   return async () => {
+    let deadlineHit = false;
+    let wakeDeadline: (() => void) | undefined;
+    const deadlineGate = new Promise<void>(resolve => { wakeDeadline = resolve; });
+    const deadlineHandle = setTimeoutFn(() => { deadlineHit = true; wakeDeadline?.(); }, options.deadlineMs ?? resolveTurnRuntimeParams().drainDeadlineMs);
     try {
       for (;;) {
         const pending = queue();
-        await pending;
-        await session.agent.waitForIdle();
-        // Events or a continuation can enqueue during either await. A single
+        await Promise.race([pending, deadlineGate]);
+        await Promise.race([session.agent.waitForIdle(), deadlineGate]);
+        if (deadlineHit) return;
+        // Events or new agent runs can enqueue during either await. A single
         // snapshot (or the first agent_end) is not the producer's final drain.
         if (pending !== queue()) continue;
-        if (!continuation && !retry) return;
-        await new Promise<void>(resolve => { wake = resolve; });
+        return;
       }
     } finally {
-      unsubscribe();
-      if (session.agent.continue === guardedContinue) session.agent.continue = originalContinue;
+      clearTimeoutFn(deadlineHandle);
     }
   };
 }

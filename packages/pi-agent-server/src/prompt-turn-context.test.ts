@@ -1,5 +1,5 @@
 import { expect, it } from 'bun:test'
-import { PromptTurnContexts } from './prompt-turn-context.ts'
+import { PromptTurnContexts, createPiPromptEventDrain } from './prompt-turn-context.ts'
 const A = '11111111-1111-4111-8111-111111111111', B = '22222222-2222-4222-8222-222222222222'
 function deferred() { let resolve!: () => void; const promise = new Promise<void>(r => { resolve = r }); return { promise, resolve } }
 it('queued followUp retains original prompt context, and detached completed A cannot borrow B', async () => {
@@ -30,4 +30,37 @@ it('B waits for both original A prompt settlement and its original SDK abort dra
   abortEnd.resolve(); await abort; await bEntered.promise
   await turns.abortAndDrain(A, async () => { aborts++ }); expect(aborts).toBe(1)
   bEnd.resolve(); await b
+})
+
+// POO-479 unit 3 (review I4): the drain's whole-drain deadline — an SDK event
+// queue that never settles must end the drain at the deadline instead of
+// holding the turn's FIFO slot forever.
+it('drain deadline: a queue that never settles ends at the deadline, not forever', async () => {
+  const never = new Promise(() => { })
+  const session = {
+    _agentEventQueue: never,
+    agent: { waitForIdle: () => never },
+    subscribe: () => () => { },
+    clearQueue() { },
+    abortCompaction() { },
+  } as unknown as Parameters<typeof createPiPromptEventDrain>[0]
+  const drain = createPiPromptEventDrain(session, { deadlineMs: 50 })
+  const t0 = Date.now()
+  await drain()
+  expect(Date.now() - t0).toBeLessThan(2000)
+})
+it('drain returns once the queue promise is stable and the agent is idle', async () => {
+  let resolveQueue!: () => void
+  const queuePromise = new Promise<void>(r => { resolveQueue = r })
+  const session = {
+    _agentEventQueue: queuePromise,
+    agent: { waitForIdle: () => Promise.resolve() },
+    subscribe: () => () => { },
+    clearQueue() { },
+    abortCompaction() { },
+  } as unknown as Parameters<typeof createPiPromptEventDrain>[0]
+  const drain = createPiPromptEventDrain(session, { deadlineMs: 5000 })
+  const pending = drain()
+  resolveQueue()
+  await pending
 })

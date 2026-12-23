@@ -226,7 +226,8 @@ export interface StatusEvent {
   type: 'status'
   sessionId: string
   message: string
-  statusType?: 'compacting'
+  // POO-479 unit 4: 'continuing' = the 接着写 phase (worker continuation).
+  statusType?: 'compacting' | 'continuing'
   /** Timestamp from main process for consistent ordering */
   timestamp?: number
 }
@@ -238,7 +239,8 @@ export interface InfoEvent {
   type: 'info'
   sessionId: string
   message: string
-  statusType?: 'compaction_complete'
+  // POO-479 unit 4: the four turn-stop markers map to chat.turnStop.* copy.
+  statusType?: 'compaction_complete' | 'no_response' | 'turn_incomplete' | 'turn_stalled' | 'compaction_failed'
   level?: 'info' | 'warning' | 'error' | 'success'
   /** Timestamp from main process for consistent ordering */
   timestamp?: number

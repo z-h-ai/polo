@@ -26,6 +26,11 @@ import {
 } from '../../shared/src/agent/tool-execution-policy.ts';
 import { PromptTurnContexts, createPiPromptEventDrain, type PromptTurnContext } from './prompt-turn-context.ts';
 import { createPoloRetrySettingsManager } from './retry-policy.ts';
+import { createOutputLimitPolicy, installOutputLimitStream, type OutputLimitHooks } from './turn-runtime/output-limit.ts';
+import { DEFAULT_COMPACTION_RESERVE_TOKENS, createCompactionChain, runCompactionWithDeadline } from './turn-runtime/compaction.ts';
+import { zeroAutoCounters } from './turn-runtime/turn-state-machine.ts';
+import { createTurnRuntime, type TurnRuntime } from './turn-runtime/turn-runtime.ts';
+import { resolveTurnRuntimeParams } from './turn-runtime/params.ts';
 import { stripMessageSnapshot } from './event-forwarding.ts';
 
 // Pi SDK
@@ -279,6 +284,22 @@ let moduleAuthStorage: PiAuthStorage | null = null;
 let unsubscribeEvents: (() => void) | null = null;
 
 /**
+ * POO-479 unit 3 — the worker turn runtime's session-scoped state:
+ *  - `activeTurnRuntime` is the ONE owner of the running turn; the
+ *    output-limit streamFn hooks and handleAbort reach it through here.
+ *  - `mainSettingsManager` keeps the Polo-pinned settings of the MAIN session
+ *    so the runtime can read the live `reserveTokens` (the compaction
+ *    threshold's third input; retry-policy.ts keeps it real).
+ *  - `compactionChain` serializes EVERY compaction on this worker (manual
+ *    /compact, pre-send, overflow recovery) — the replacement for the deleted
+ *    waitForCompaction polling (concurrent session.compact() calls were the
+ *    documented AbortController race, polo-ai-oss#464).
+ */
+let activeTurnRuntime: TurnRuntime | null = null;
+let mainSettingsManager: ReturnType<typeof createPoloRetrySettingsManager> | null = null;
+const compactionChain = createCompactionChain();
+
+/**
  * POO-435 (review R2): the most recent Polo-resolved thinking level, as the
  * worker's single source of truth. pi's `AgentSession.setModel` re-derives the
  * level from the PREVIOUS model (agent-session.js `_getThinkingLevelForModelSwitch`):
@@ -346,6 +367,64 @@ function send(msg: OutboundMessage): void {
 function debugLog(message: string): void {
   // Write debug messages to stderr so they don't interfere with JSONL protocol
   process.stderr.write(`[pi-server] ${message}\n`);
+}
+
+/**
+ * POO-479 review: the per-request output-limit logs (issued / end / limit
+ * change) are debug-only and gated behind POLO_TURN_RUNTIME_DEBUG=1, so the
+ * default run keeps stderr quiet. Hook FAILURES are NOT gated here — the
+ * output-limit module records them as `turn_runtime_hook_failed` diagnostic
+ * events (see turn-runtime/output-limit.ts).
+ */
+function turnRuntimeDebugLog(message: string): void {
+  if (process.env.POLO_TURN_RUNTIME_DEBUG !== '1') return;
+  debugLog(message);
+}
+
+/**
+ * POO-479 unit 1: every model request on BOTH session kinds (main + ephemeral)
+ * explicitly sends the registered output limit instead of the SDK's
+ * min(registered, 32000) hard cap, with the transparent downgrade ladder
+ * behind it. The hooks log what unit 1 needs to verify on a debug session —
+ * request issuance (the watchdog base time), attempt ends and limit changes.
+ * POO-479 unit 3: the MAIN session additionally passes the `extraHooks` bridge
+ * (see turnRuntimeBridgeHooks) so the active turn runtime's watchdogs see
+ * request issued / provider events / request ends and the downgrade counter;
+ * ephemeral (mini-completion) sessions keep logging-only hooks — helper
+ * traffic during a turn must not arm the turn's watchdogs.
+ */
+function installPoloOutputLimit(session: AgentSession, extraHooks: OutputLimitHooks = {}): void {
+  installOutputLimitStream(session, createOutputLimitPolicy(), {
+    onRequestIssued: info => {
+      turnRuntimeDebugLog(`[output-limit] request issued: model=${info.model} maxTokens=${info.maxTokens ?? 'sdk_default'}`);
+      extraHooks.onRequestIssued?.(info);
+    },
+    onProviderEvent: event => {
+      extraHooks.onProviderEvent?.(event);
+    },
+    onRequestEnd: info => {
+      turnRuntimeDebugLog(`[output-limit] request end: model=${info.model} maxTokens=${info.maxTokens ?? 'sdk_default'} outcome=${info.outcome}`);
+      extraHooks.onRequestEnd?.(info);
+    },
+    onLimitChange: info => {
+      turnRuntimeDebugLog(`[output-limit] ${info.kind}: model=${info.model} ${info.from} -> ${info.to}`);
+      extraHooks.onLimitChange?.(info);
+    },
+  });
+}
+
+/**
+ * POO-479 unit 3: hooks that forward to the ACTIVE turn runtime. Installed on
+ * the main session only; a no-op whenever no turn is running (e.g. requests
+ * from a manual mini completion outside a turn).
+ */
+function turnRuntimeBridgeHooks(): OutputLimitHooks {
+  return {
+    onRequestIssued: () => activeTurnRuntime?.onRequestIssued(),
+    onProviderEvent: () => activeTurnRuntime?.onProviderEvent(),
+    onRequestEnd: () => activeTurnRuntime?.onRequestEnd(),
+    onLimitChange: () => activeTurnRuntime?.onLimitChange(),
+  };
 }
 
 /** Find the most recent .jsonl session file in a directory. */
@@ -685,6 +764,9 @@ async function ensureSession(): Promise<AgentSession> {
   // reload() and any later setter cannot lose them; nothing is written to
   // the settings files.
   sessionOptions.settingsManager = createPoloRetrySettingsManager(cwd, sessionOptions.agentDir);
+  // POO-479 unit 3: the runtime reads the LIVE compaction threshold inputs
+  // (reserveTokens stays real on this manager; retry-policy.ts).
+  mainSettingsManager = sessionOptions.settingsManager;
   if (initConfig.model) {
     try {
       const piModel = resolveRuntimePiModel(modelRegistry, initConfig.model, initConfig.piAuth?.provider, shouldPreferCustomEndpoint());
@@ -727,10 +809,17 @@ async function ensureSession(): Promise<AgentSession> {
   const { session } = await createAgentSession(sessionOptions);
   piSession = session;
 
+  // POO-479 unit 1: explicit registered output limit on every model request.
+  // POO-479 unit 3: the main session's wrapper feeds the turn runtime bridge
+  // (watchdogs + downgrade counter); ephemeral sessions stay logging-only.
+  installPoloOutputLimit(session, turnRuntimeBridgeHooks());
+
   // POO-435 (review R3): watch the session's PUBLIC event stream for
   // compaction lifecycle events and pin the compaction summary to thinking
   // off (see handleCompactionThinkingPin). This subscription lives for the
-  // whole session — auto-compaction can fire inside any prompt turn.
+  // whole session — it fires whenever a compaction runs (manual /compact;
+  // since POO-479 unit 2 engine auto-compaction is pinned OFF, so it can no
+  // longer fire inside a prompt turn).
   if (unsubscribeCompactionPin) {
     unsubscribeCompactionPin();
   }
@@ -1279,6 +1368,11 @@ async function queryLlm(
 
     const { session: ephemeralSession } = await createAgentSession(ephemeralOptions);
 
+    // POO-479 unit 1: the ephemeral session sends the registered output limit
+    // explicitly too — one policy everywhere (mirror of the main-session
+    // install in ensureSession).
+    installPoloOutputLimit(ephemeralSession);
+
     // Pi SDK ignores options.model for ephemeral sessions (same issue as options.tools).
     // Explicitly set the model after creation to ensure the mini model is used.
     try {
@@ -1654,48 +1748,64 @@ async function handleInit(msg: Extract<InboundMessage, { type: 'init' }>): Promi
 }
 
 /**
- * Wait for any in-flight compaction to finish before sending a prompt or
- * starting another compaction. Prevents a race in the Pi SDK where concurrent
- * _runAutoCompaction calls crash on a shared AbortController
- * (see polo-ai-oss#464). Default timeout matches the RPC compact timeout
- * in PiAgent.requestCompact (300 s), since GPT compactions can legitimately
- * take 60–120 s.
+ * POO-479 review I2: the LEGACY exits (rejected at the FIFO entry, or failed
+ * before the turn runtime was created) still owe the turn its exactly-once
+ * `polo_turn_end` (plan §3) — emit it (outcome error, the cause in reasons)
+ * BEFORE the error + synthetic agent_end so the main process sees the same
+ * polo_turn_end → agent_end order a runtime-owned turn produces. A turn that
+ * died before its runtime MUST still end with a terminal, never silently.
  */
-async function waitForCompaction(session: { isCompacting: boolean }, timeoutMs = 300_000): Promise<void> {
-  if (!session.isCompacting) return;
-  debugLog('Waiting for in-flight compaction to finish before prompt...');
-  const start = Date.now();
-  while (session.isCompacting) {
-    if (Date.now() - start > timeoutMs) {
-      debugLog(`Compaction wait timed out after ${Math.floor(timeoutMs / 1000)}s, proceeding anyway`);
-      break;
-    }
-    await new Promise(resolve => setTimeout(resolve, 200));
-  }
-  if (Date.now() - start < timeoutMs) {
-    debugLog('Compaction finished, proceeding with prompt');
-  }
+function emitLegacyTurnEnd(canonicalTurnId: string, reason: string): void {
+  send({
+    type: 'event',
+    canonicalTurnId,
+    event: {
+      type: 'polo_turn_end',
+      outcome: 'error',
+      auto: zeroAutoCounters(),
+      reasons: [reason],
+    } as unknown as OutboundAgentEvent,
+  });
 }
 
 async function handlePrompt(msg: Extract<InboundMessage, { type: 'prompt' }>): Promise<void> {
+  // POO-479 unit 3: the turn contract starts at ADMISSION — the status goes
+  // out synchronously at the entry of handlePrompt, before the FIFO wait,
+  // so the main process can arm its "no motion since admitted" watchdog
+  // (plan §3 worker→main).
+  send({
+    type: 'event',
+    canonicalTurnId: msg.canonicalTurnId,
+    event: { type: 'polo_turn_status', phase: 'admitted' } as unknown as OutboundAgentEvent,
+  });
   // The SDK followUp queue can return before a queued prompt executes. Admit
   // FIFO here so each SDK invocation and its tools retain their own context.
   let drainEvents: (() => Promise<void>) | undefined;
+  // Review N7: once the turn's runtime has settled, ITS polo_turn_end was
+  // already sent — the legacy catches below must not append a second one.
+  // (The legacy error + synthetic agent_end still go out: the baseline's
+  // double agent_end behaviour is unchanged by the review.)
+  const runtimeState = { settled: false };
   try {
     await promptTurns.run(msg.canonicalTurnId, () => handleAdmittedPrompt(msg, session => {
-      // Capture this invocation's producer before it starts; never consult a
-      // later global session/turn while draining its asynchronous SDK events.
-      const originalTurn = promptTurns.capture();
-      drainEvents = createPiPromptEventDrain(session, () => promptTurns.assert(originalTurn));
-    }), async () => { await drainEvents?.(); });
+      // Capture this invocation's producer before it starts; the drain is the
+      // FIFO settlement tail — bounded by drainDeadlineMs (unit 3), never an
+      // unbounded wait.
+      drainEvents = createPiPromptEventDrain(session, { deadlineMs: resolveTurnRuntimeParams().drainDeadlineMs });
+    }, runtimeState), async () => { await drainEvents?.(); });
   }
   catch (error) {
+    // Legacy exit 1 (review I2): rejected at the FIFO entry — typically a
+    // queued turn aborted before its admission (its context was closed while
+    // it waited behind an earlier turn). A runtime-settled turn already sent
+    // its own polo_turn_end (N7): only the error + agent_end follow.
+    if (!runtimeState.settled) emitLegacyTurnEnd(msg.canonicalTurnId, 'prompt_turn_rejected');
     send({ type: 'error', canonicalTurnId: msg.canonicalTurnId, message: error instanceof Error ? error.message : String(error), code: 'prompt_error' });
     send({ type: 'event', canonicalTurnId: msg.canonicalTurnId, event: { type: 'agent_end', messages: [] } });
   }
 }
 
-async function handleAdmittedPrompt(msg: Extract<InboundMessage, { type: 'prompt' }>, bindProducer: (session: AgentSession) => void): Promise<void> {
+async function handleAdmittedPrompt(msg: Extract<InboundMessage, { type: 'prompt' }>, bindProducer: (session: AgentSession) => void, runtimeState: { settled: boolean }): Promise<void> {
   // POO-348 U2a: settle the interceptor's session-tool registry BEFORE any
   // await (the first one below is ensureSession()) so this turn's request
   // headers are filtered with this turn's resident set. Absent field →
@@ -1703,6 +1813,7 @@ async function handleAdmittedPrompt(msg: Extract<InboundMessage, { type: 'prompt
   applyPromptActiveSessionTools(msg.activeSessionTools, proxyToolRegistry.sessionToolNames);
   currentUserMessage = msg.message;
 
+  let runtime: TurnRuntime | null = null;
   try {
     // If proxy tools changed since last session creation, dispose and recreate.
     // This avoids calling _buildRuntime() for dynamic tool updates — instead
@@ -1728,39 +1839,65 @@ async function handleAdmittedPrompt(msg: Extract<InboundMessage, { type: 'prompt
       applySystemPromptOverride(session, msg.systemPrompt);
     }
 
-    // Wire up event handler
+    // POO-479 unit 3: the turn runtime is the ONE owner of this turn — the
+    // pre-send compaction, the prompt, the per-step judgment, the overflow
+    // recovery and the single finalizing agent_end all happen inside it.
+    const originalTurn = promptTurns.capture();
+    runtime = createTurnRuntime({
+      session,
+      turnId: msg.canonicalTurnId,
+      userMessage: msg.message,
+      images: msg.images,
+      emitEvent: event => send({ type: 'event', canonicalTurnId: msg.canonicalTurnId, event: event as unknown as OutboundAgentEvent }),
+      // The runtime releases exactly ONE final agent_end (after polo_turn_end).
+      // It must reach the main process even when the turn's FIFO context was
+      // closed by an abort, so it bypasses handleSessionEvent's
+      // promptTurns.assert gate — an agent_end needs no strip/anchor/prefetch
+      // handling (those attach to message_* / tool events only).
+      forwardEvent: event => send({ type: 'event', canonicalTurnId: msg.canonicalTurnId, event: event as unknown as OutboundAgentEvent }),
+      emitError: (message, code) => send({ type: 'error', canonicalTurnId: msg.canonicalTurnId, message, code }),
+      reserveTokens: () => mainSettingsManager?.getCompactionSettings().reserveTokens ?? DEFAULT_COMPACTION_RESERVE_TOKENS,
+      compactionChain,
+      compactionInstructions: initConfig?.compactionInstructions,
+      debug: turnRuntimeDebugLog,
+    });
+    activeTurnRuntime = runtime;
+
+    // Wire up event handler THROUGH the runtime's gate: mid-turn agent_ends
+    // are held (exactly one final agent_end is released after polo_turn_end)
+    // and nothing is forwarded after the turn's terminal.
     if (unsubscribeEvents) {
       unsubscribeEvents();
     }
-    const originalTurn = promptTurns.capture();
-    unsubscribeEvents = session.subscribe(event => handleSessionEvent(event, originalTurn));
-
-    // Wait for any in-flight auto-compaction to avoid race (polo-ai-oss#464)
-    await waitForCompaction(session);
-    promptTurns.assert(originalTurn);
-
-    // Fire prompt — use followUp when session is already streaming so the
-    // message is queued instead of throwing "Agent is already processing".
-    await session.prompt(msg.message, {
-      images: msg.images && msg.images.length > 0 ? msg.images : undefined,
-      streamingBehavior: 'followUp',
+    unsubscribeEvents = session.subscribe(event => {
+      if (!runtime!.observe(event)) return;
+      handleSessionEvent(event, originalTurn);
     });
+
+    try {
+      await runtime.run();
+    } finally {
+      // Review N7: the runtime settled (resolve or reject) — its own
+      // polo_turn_end went out before any terminal, so the legacy catches
+      // must not append a second one.
+      runtimeState.settled = true;
+    }
   } catch (error) {
+    // Failures BEFORE the runtime started (session creation, subscription
+    // setup) keep the legacy exit (review I2: now WITH the turn's
+    // polo_turn_end): error channel + synthetic agent_end so the main
+    // process event queue unblocks. Runtime failures finalize inside the
+    // runtime and never reach this catch — and when a settle-tail failure
+    // DOES surface after a settled runtime, its polo_turn_end is already on
+    // the wire (N7): only the error + agent_end follow.
     const errorMsg = error instanceof Error ? error.message : String(error);
-
-    // No wrapper-side overflow recovery here. The Pi SDK's _checkCompaction
-    // already runs `_runAutoCompaction("overflow", true)` on overflow and
-    // calls agent.continue() to retry once. Running our own session.compact()
-    // in parallel raced against the SDK and is the documented cause of the
-    // AbortController crash in `_runAutoCompaction` (see
-    // plans/fix-pi-gpt-compaction.md). PiEventAdapter holds the Polo AI event
-    // queue open across the SDK's recovery flow so the recovered turn
-    // reaches the UI.
-
     debugLog(`Prompt failed: ${errorMsg}`);
+    if (!runtimeState.settled) emitLegacyTurnEnd(msg.canonicalTurnId, 'runtime_setup_failed');
     send({ type: 'error', canonicalTurnId: msg.canonicalTurnId, message: errorMsg, code: 'prompt_error' });
-    // Send synthetic agent_end so the main process event queue unblocks
     send({ type: 'event', canonicalTurnId: msg.canonicalTurnId, event: { type: 'agent_end', messages: [] } });
+  } finally {
+    if (runtime && activeTurnRuntime === runtime) activeTurnRuntime = null;
+    runtime?.dispose();
   }
 }
 
@@ -1823,20 +1960,48 @@ function handlePreToolUseResponse(msg: Extract<InboundMessage, { type: 'pre_tool
   }
 }
 
+/**
+ * Unblock approval and proxy-tool waits, and clear the SDK queues, before an
+ * abort settles. Shared by the turn-runtime path and the legacy fallback.
+ */
+function releasePendingWaitsForAbort(): void {
+  for (const [, pending] of pendingPreToolUse) pending.resolve({ action: 'block', reason: 'Aborted' });
+  pendingPreToolUse.clear();
+  for (const [, pending] of pendingToolExecutions) pending.resolve({ content: 'Tool execution cancelled', isError: true });
+  pendingToolExecutions.clear();
+  prefetchCache.clear();
+}
+
 async function handleAbort(canonicalTurnId?: string): Promise<void> {
+  const runtime = activeTurnRuntime;
+  if (runtime && (!canonicalTurnId || runtime.turnId === canonicalTurnId)) {
+    // POO-479 unit 3: the turn runtime owns the turn's single agent_end —
+    // notify it, let it finish (polo_turn_end → final agent_end), and do NOT
+    // send one here. The context was closed by abortAndDrain above, so late
+    // tool approvals still fail closed.
+    await promptTurns.abortAndDrain(canonicalTurnId, async () => {
+      releasePendingWaitsForAbort();
+      if (piSession) {
+        try {
+          // The matching original turn was closed above. Remove only its SDK
+          // queues before B can enter; abort() alone leaves compaction/timers.
+          piSession.abortCompaction();
+          piSession.clearQueue();
+        } catch (error) { debugLog(`Abort queue cleanup failed: ${error instanceof Error ? error.message : String(error)}`); }
+      }
+      await runtime.requestAbort();
+    });
+    return;
+  }
+  // No active runtime turn matched (abort after completion, or during a
+  // manual compaction): legacy path — tear down and emit the synthetic
+  // agent_end so the main process event queue unblocks.
   let abortedActive = false;
   await promptTurns.abortAndDrain(canonicalTurnId, async () => {
     abortedActive = true;
-    // Unblock approval and proxy-tool waits before awaiting the SDK's abort/drain.
-    for (const [, pending] of pendingPreToolUse) pending.resolve({ action: 'block', reason: 'Aborted' });
-    pendingPreToolUse.clear();
-    for (const [, pending] of pendingToolExecutions) pending.resolve({ content: 'Tool execution cancelled', isError: true });
-    pendingToolExecutions.clear();
-    prefetchCache.clear();
+    releasePendingWaitsForAbort();
     if (piSession) {
       try {
-        // The matching original turn was closed above. Remove only its SDK
-        // queues before B can enter; abort() alone leaves compaction/timers.
         piSession.abortCompaction();
         piSession.clearQueue();
         await piSession.abort();
@@ -1926,20 +2091,22 @@ async function handleEnsureSessionReady(msg: Extract<InboundMessage, { type: 'en
 async function handleCompact(msg: Extract<InboundMessage, { type: 'compact' }>): Promise<void> {
   try {
     const session = await ensureSession();
-    // Serialize manual /compact behind any in-flight auto-compaction. Public
+    // POO-479 unit 3: manual /compact runs on the SAME serialized chain as the
+    // turn runtime's pre-send and overflow-recovery compactions — the
+    // replacement for the deleted waitForCompaction polling. Public
     // session.compact() calls agent.abort() and uses its own controller; if
-    // it runs while _runAutoCompaction is suspended, agent state churns and
-    // the SDK's race surface widens. Wait for the auto-compaction to drain
-    // before starting a manual one. waitForCompaction has its own timeout
-    // fallback so we don't deadlock on a stuck subprocess.
-    await waitForCompaction(session);
-    // POO-435 (review R3): the compaction summary is pinned to thinking OFF by
-    // the session-lifetime event watcher installed at session creation
-    // (handleCompactionThinkingPin) — manual compact() AND pi's private
-    // auto-compaction both emit compaction_start/compaction_end around the
-    // summary request, so the level saved there is restored before the next
-    // normal prompt. No pinning logic needed at this call site.
-    const result = await session.compact(msg.customInstructions ?? initConfig?.compactionInstructions);
+    // it ran concurrently with another compaction, agent state churns and the
+    // SDK's race surface widens (polo-ai-oss#464). Chained operations now
+    // QUEUE instead of racing, and each carries its own
+    // compactionDeadlineMs deadline instead of an unbounded wait.
+    // POO-435 (review R3): the compaction summary stays pinned to thinking OFF
+    // by the session-lifetime event watcher (handleCompactionThinkingPin) —
+    // compact() emits compaction_start/compaction_end around the summary
+    // request. No pinning logic needed at this call site.
+    const result = await compactionChain.run(() => runCompactionWithDeadline(session, {
+      customInstructions: msg.customInstructions ?? initConfig?.compactionInstructions,
+      deadlineMs: resolveTurnRuntimeParams().compactionDeadlineMs,
+    }));
     send({
       type: 'compact_result',
       id: msg.id,
@@ -1963,26 +2130,21 @@ async function handleCompact(msg: Extract<InboundMessage, { type: 'compact' }>):
 }
 
 async function handleSetAutoCompaction(msg: Extract<InboundMessage, { type: 'set_auto_compaction' }>): Promise<void> {
-  try {
-    const session = await ensureSession();
-    session.setAutoCompactionEnabled(msg.enabled);
-    send({
-      type: 'set_auto_compaction_result',
-      id: msg.id,
-      success: true,
-      enabled: session.autoCompactionEnabled,
-    });
-  } catch (error) {
-    const errorMsg = error instanceof Error ? error.message : String(error);
-    debugLog(`[set_auto_compaction] Failed: ${errorMsg}`);
-    send({
-      type: 'set_auto_compaction_result',
-      id: msg.id,
-      success: false,
-      enabled: msg.enabled,
-      errorMessage: errorMsg,
-    });
-  }
+  // POO-479 unit 2: the engine's auto-compaction is pinned OFF on the
+  // session's settings manager (retry-policy.ts) and Polo's turn runtime owns
+  // "when to compact". This handler used to call
+  // session.setAutoCompactionEnabled(enabled) — which WROTE the user's global
+  // settings file on every spawn (setCompactionEnabled marks + saves). It now
+  // never touches the SDK or disk and always reports enabled:false; the
+  // protocol shape stays so an older main process keeps talking to a newer
+  // worker.
+  debugLog(`[set_auto_compaction] Engine autonomy is pinned OFF — ignoring requested enabled=${msg.enabled}`);
+  send({
+    type: 'set_auto_compaction_result',
+    id: msg.id,
+    success: true,
+    enabled: false,
+  });
 }
 
 async function handleUpdateRuntimeConfig(msg: RuntimeConfigUpdateMessage): Promise<void> {
