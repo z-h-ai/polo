@@ -20,7 +20,9 @@ import { createElement } from 'react'
  *   real lost-access face (P10);
  * - 添加成员 reads `pm:listOrganizationColleagues`, hides colleagues who are
  *   ALREADY project members, picks ONE batch role and submits ONE
- *   `pm:addProjectMembers` command whose response REPLACES the list;
+ *   `pm:addProjectMembers` command whose success triggers the invalidation
+ *   re-read that replaces the list (POO-487 P1-1: the legacy-shaped command
+ *   answer is never adopted);
  * - per-row role change rides `pm:updateProjectMember`, removal is an
  *   explicit confirm step riding `pm:removeProjectMember`, and the wire's
  *   `prj_last_owner` surfaces as the action error instead of a silent no-op.
@@ -154,8 +156,8 @@ function makeHarness(options: {
         harness.removeCalls.push(input)
         PmRemoveProjectMemberInputSchema.parse(input)
         if (harness.removeError) throw Object.assign(new Error(harness.removeError.code), { code: harness.removeError.code })
-        // A1/C10: the DELETE answers the FRESH roster (same shape as the list)
-        // — the panel replaces its state from this response with no re-read.
+        // A1/C10 (frozen legacy shape): the DELETE answers the fresh roster —
+        // POO-487 P1-1: the panel never adopts it; the success re-reads.
         const roster = harness.listResponses[0].members as Array<Record<string, unknown>>
         return {
           contractVersion: 'poo205-contract-r1',
@@ -279,6 +281,19 @@ describe('ProjectMembersPanel (POO-205, Spec Q10)', () => {
 
     fireEvent.click(screen.getByTestId('project-colleagues-row-toggle'))
     expect(screen.getByTestId('project-colleagues-selected').textContent).toContain('1')
+
+    // POO-487 P1-1: the command answer is legacy-shaped and never adopted —
+    // the success INVALIDATES the snapshot and the panel re-reads. Script the
+    // re-read's fresh roster (the added member aboard) BEFORE confirming: the
+    // re-read fires the moment the command resolves.
+    harness.harness.listScript.push({
+      contractVersion: 'poo205-contract-r1',
+      projectId: SCOPE.projectId,
+      members: [
+        ...(harness.harness.listResponses[0].members as Array<Record<string, unknown>>),
+        member('colleague-1', '赵六', 'member'),
+      ],
+    })
     fireEvent.click(screen.getByTestId('project-colleagues-confirm'))
 
     await waitFor(() => expect(harness.harness.addCalls).toHaveLength(1))
@@ -290,8 +305,9 @@ describe('ProjectMembersPanel (POO-205, Spec Q10)', () => {
       command: { accountIds: ['colleague-1'], role: 'member' },
     })
 
-    // The response IS the fresh list: back on the overview with 3 rows.
+    // The overview rendered the RE-READ answer (3 rows, 赵六 aboard).
     await waitFor(() => expect(screen.getAllByTestId('project-members-roster-row')).toHaveLength(3))
+    expect(harness.harness.listCalls).toHaveLength(2)
   })
 
   it('a rejected add surfaces the wire copy in place and keeps the selection page', async () => {
@@ -311,9 +327,28 @@ describe('ProjectMembersPanel (POO-205, Spec Q10)', () => {
     expect(screen.getByTestId('project-colleagues-page')).toBeTruthy()
   })
 
-  it('role change rides pm:updateProjectMember and updates the row from the answer', async () => {
+  it('role change rides pm:updateProjectMember and the row follows the invalidation re-read, never the legacy command answer', async () => {
     const harness = renderPanel()
     await waitFor(() => expect(screen.getAllByTestId('project-members-roster-row')).toHaveLength(2))
+
+    // POO-487 P1-1: the command's own answer row (harness: '王芳' personal
+    // name) must NOT be painted into the list. The success invalidates the
+    // snapshot; script the re-read's authoritative page — the swapped role,
+    // and the r4-style space identity to prove the render source.
+    harness.harness.listScript.push({
+      contractVersion: 'poo196-client-enterprise-r4',
+      projectId: SCOPE.projectId,
+      members: [
+        member(SCOPE.accountId, '李明', 'owner'),
+        {
+          accountId: 'owner-1',
+          displayName: '王芳·华东区空间姓名',
+          avatarUrl: '/api/avatars/owner-1?v=aa',
+          role: 'manager',
+          createdAt: '2026-11-08T00:00:00.000Z',
+        },
+      ],
+    })
 
     fireEvent.click(screen.getAllByTestId('project-members-row-manage')[0]!)
     const menu = await screen.findByTestId('project-members-role-menu')
@@ -333,12 +368,24 @@ describe('ProjectMembersPanel (POO-205, Spec Q10)', () => {
       const row = screen.getAllByTestId('project-members-roster-row')
         .find(candidate => candidate.getAttribute('data-account-id') === 'owner-1')!
       expect(row.getAttribute('data-member-role')).toBe('manager')
+      // The rendered row is the RE-READ answer (space name), not the legacy
+      // single-row swap of the command's own answer.
+      expect(row.textContent).toContain('王芳·华东区空间姓名')
     })
+    expect(harness.harness.listCalls).toHaveLength(2)
   })
 
-  it('removal is an explicit confirm step riding pm:removeProjectMember; the mutation answer IS the fresh roster (no re-read)', async () => {
+  it('removal is an explicit confirm step riding pm:removeProjectMember; the panel then follows the invalidation re-read', async () => {
     const harness = renderPanel()
     await waitFor(() => expect(screen.getAllByTestId('project-members-roster-row')).toHaveLength(2))
+
+    // POO-487 P1-1: the DELETE's own answer is legacy-shaped and never
+    // adopted — script the re-read's fresh roster (the removed row gone).
+    harness.harness.listScript.push({
+      contractVersion: 'poo205-contract-r1',
+      projectId: SCOPE.projectId,
+      members: [member(SCOPE.accountId, '李明', 'owner')],
+    })
 
     fireEvent.click(screen.getAllByTestId('project-members-row-manage')[0]!)
     await screen.findByTestId('project-members-role-menu')
@@ -356,10 +403,10 @@ describe('ProjectMembersPanel (POO-205, Spec Q10)', () => {
       projectId: SCOPE.projectId,
       targetAccountId: 'owner-1',
     })
-    // C10: the DELETE response replaces the state — the panel NEVER issues a
-    // second pm:listProjectMembers for a removal.
+    // POO-487 P1-1: exactly ONE extra pm:listProjectMembers rode the removal
+    // — the invalidation re-read whose answer replaces the state.
     await waitFor(() => expect(screen.getAllByTestId('project-members-roster-row')).toHaveLength(1))
-    expect(harness.harness.listCalls).toHaveLength(1)
+    expect(harness.harness.listCalls).toHaveLength(2)
   })
 
   it('prj_last_owner surfaces as the action error instead of a silent no-op', async () => {
@@ -508,7 +555,7 @@ describe('ProjectMembersPanel (POO-205, Spec Q10)', () => {
     expect(onMembersChanged).toHaveBeenCalledTimes(1)
   })
 
-  it('PFR-48: removing a member syncs the live header (real roster hook) with ZERO new list requests', async () => {
+  it('POO-487 P1-1: removing a member syncs the live header (real roster hook) through the invalidation re-read', async () => {
     // The REAL useCollaborationRoster (the header's projection) mounted next
     // to the panel — both read the SAME shared store answer.
     const harness = makeHarness()
@@ -526,6 +573,8 @@ describe('ProjectMembersPanel (POO-205, Spec Q10)', () => {
           projectName: '华东区资料库',
           roster: roster,
           onClose: () => {},
+          // The production wiring: the panel's onMembersChanged IS reload.
+          onMembersChanged: () => rosterRecorder.current?.reload(),
         },
       )
     }
@@ -535,6 +584,16 @@ describe('ProjectMembersPanel (POO-205, Spec Q10)', () => {
     expect(harness.listCalls).toHaveLength(1)
     expect(rosterRecorder.current?.totalActiveMembers).toBe(2)
 
+    // POO-487 P1-1: the DELETE's answer is legacy-shaped — every list read
+    // AFTER the mount now answers the fresh roster (王芳 gone), the way the
+    // server would. The invalidation re-read AND the forced onMembersChanged
+    // reload must both converge onto it.
+    harness.listResponses.splice(0, harness.listResponses.length, {
+      contractVersion: 'poo205-contract-r1',
+      projectId: SCOPE.projectId,
+      members: [member(SCOPE.accountId, '李明', 'owner')],
+    })
+
     // Remove 王芳 (owner-1) through the panel's own confirm flow.
     fireEvent.click(screen.getAllByTestId('project-members-row-manage')[0]!)
     await screen.findByTestId('project-members-role-menu')
@@ -543,9 +602,12 @@ describe('ProjectMembersPanel (POO-205, Spec Q10)', () => {
     fireEvent.click(screen.getByTestId('project-members-remove-confirm-action'))
     await waitFor(() => expect(screen.getAllByTestId('project-members-roster-row')).toHaveLength(1))
 
-    // The header count followed the write-through — with NO new wire read.
+    // The header followed the RE-READ answer. The invalidation guarantees at
+    // least one pm:listProjectMembers re-read (the legacy answer was never
+    // adopted); the forced reload either joins that single-flight (2 total)
+    // or, if the re-read already landed, rides its own converging read (3).
     expect(harness.removeCalls).toHaveLength(1)
-    expect(harness.listCalls).toHaveLength(1)
+    expect(harness.listCalls.length).toBeGreaterThanOrEqual(2)
     expect(rosterRecorder.current?.totalActiveMembers).toBe(1)
   })
 })
