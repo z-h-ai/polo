@@ -216,7 +216,10 @@ test('PLAN-01 full policy: todo visible and callable, pre-tool-use under TodoWri
     const updates = planEvents(turn.events, turn.turnId)
     expect(updates).toHaveLength(1)
     const snapshot = updates[0]!.event.snapshot
-    expect(snapshot.id).toBe('plan-1')
+    // Restart-safe id format (main-session ruling): plan-<base36 ms>-<n>.
+    const firstPlanId = snapshot.id as string
+    expect(firstPlanId).toMatch(/^plan-[a-z0-9]+-\d+$/)
+    expect(firstPlanId.length).toBeLessThanOrEqual(32)
     expect(snapshot.status).toBe('active')
     expect(snapshot.items).toHaveLength(1)
     expect(snapshot.items[0]).toMatchObject({ id: 't1', content: 'write the plan', status: 'in_progress', credited: false })
@@ -257,8 +260,9 @@ test('PLAN-01 full policy: todo visible and callable, pre-tool-use under TodoWri
     const turn2 = await io.promptTurn('start a completely different list')
     const updates2 = planEvents(turn2.events, turn2.turnId)
     expect(updates2).toHaveLength(1)
-    expect(updates2[0]!.event.supersededId).toBe('plan-1')
-    expect(updates2[0]!.event.snapshot.id).toBe('plan-2')
+    expect(updates2[0]!.event.supersededId).toBe(firstPlanId)
+    expect(updates2[0]!.event.snapshot.id).toMatch(/^plan-[a-z0-9]+-\d+$/)
+    expect(updates2[0]!.event.snapshot.id).not.toBe(firstPlanId)
     expect(updates2[0]!.event.snapshot.items[0]).toMatchObject({ id: 't1', content: 'a brand new task', status: 'pending', credited: false })
     // No permission card friction for the second call either (auto-allowed).
     expect(turn2.events.some(m => m.type === 'pre_tool_use_request' && m.toolName === 'TodoWrite')).toBe(true)

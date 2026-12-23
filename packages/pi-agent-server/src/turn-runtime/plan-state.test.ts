@@ -9,9 +9,11 @@ import {
   predictPlanAction,
   reopenFailedPlanItems,
   renderPlanItemLines,
-  type PlanItem,
   type PlanStateInput,
 } from './plan-state.ts';
+// TS2459 fix (review): plan-state.ts only IMPORTS PlanItem (from the protocol
+// module) — the type must come from its owner, like plan-store.test.ts:3.
+import type { PlanItem } from '../../../shared/src/protocol/plan.ts';
 import { PLAN_LIMITS } from './params.ts';
 
 /**
@@ -333,10 +335,18 @@ describe('POO-481 U1 — render lines & tool result text (plan §1)', () => {
   });
 
   it('the tool description is the plan §1 verbatim contract', () => {
-    expect(PLAN_TOOL_DESCRIPTION).toContain('Send the COMPLETE list every time');
-    expect(PLAN_TOOL_DESCRIPTION).toContain('awaiting_confirmation');
-    expect(PLAN_TOOL_DESCRIPTION).toContain('Existing steps cannot be removed');
-    expect(PLAN_TOOL_DESCRIPTION).toContain('Max 50 steps.');
+    // Pinned by FULL string equality (review): the description is the model's
+    // whole contract for the tool — any wording drift anywhere in it is a
+    // protocol change and must be caught verbatim, not by substring probes.
+    expect(PLAN_TOOL_DESCRIPTION).toBe(
+      'Create or update the task\'s step list. Send the COMPLETE list every time. '
+        + 'Use it for tasks with 3 or more steps: list the steps first, set one to in_progress when you start it, '
+        + 'completed as soon as it is done. '
+        + 'status: pending | in_progress | completed | awaiting_confirmation '
+        + '(only when a step needs the user\'s decision, approval or answer — then ask and stop). '
+        + 'activeForm: optional present-progressive label for the user while in_progress, in the user\'s language, ending with … '
+        + '(e.g. 正在写患者建档页…). Existing steps cannot be removed; to rename or reorder one, pass its id. Max 50 steps.',
+    );
   });
 
   it('count helpers agree with the item statuses', () => {

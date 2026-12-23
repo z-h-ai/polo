@@ -79,14 +79,19 @@ function deriveNextSeq(items: readonly { id: string }[]): number {
 }
 
 /**
- * Numeric suffix of a worker-assigned id — `plan-<n>` for plan record ids
- * (plan §2, what `freshRecord` mints) or `t<n>` for item ids (plan §1).
- * Both forms are accepted on the id we adopt so a foreign-shaped id can
- * never silently rewind the counter; anything else returns null and leaves
- * the counters alone.
+ * Trailing sequence of a plan record id in the RESTART-SAFE format
+ * `plan-<base36 ms>-<n>` (plan §2, what `freshRecord` mints). Only the new
+ * format is recognized — a foreign-shaped id returns null and leaves the
+ * counter alone. The old worker-lifetime `plan-<n>` shape (no middle
+ * segment) does not match either: with the timestamp in the id, a restarted
+ * worker's counter starting back at 1 can never collide with an older
+ * record, which is exactly why the format exists (main-session ruling:
+ * worker-lifetime counters collided with the main process' persisted
+ * plan-1/plan-2 after a restart, and turns without the plan field minted
+ * ids too).
  */
 function parseIdSeq(id: string): number | null {
-  const match = /^(?:plan-|t)(\d+)$/.exec(id);
+  const match = /^plan-[a-z0-9]+-(\d+)$/.exec(id);
   return match ? Number(match[1]) : null;
 }
 
@@ -94,7 +99,7 @@ export function createPlanStore(deps: PlanStoreDeps): WorkerPlanStore {
   let record: PlanRecord | null = null;
   /** The most recent supersede, reported once on the apply that caused it. */
   let supersededId: string | null = null;
-  /** Worker-lifetime plan id counter (`plan-1`, `plan-2`, …). */
+  /** In-process plan id sequence (the trailing `-<n>` of the minted id). */
   let planSeq = 0;
   let turnContinuation = false;
 
@@ -104,7 +109,11 @@ export function createPlanStore(deps: PlanStoreDeps): WorkerPlanStore {
     planSeq += 1;
     const now = deps.now();
     return {
-      id: `plan-${planSeq}`,
+      // Restart-safe id (main-session ruling): `plan-<base36 ms>-<n>` — the
+      // millisecond segment separates worker lifetimes (a restart's fresh
+      // counter can never re-mint an older record's id), the in-process `n`
+      // separates records created within the same millisecond. Length ≤32.
+      id: `plan-${now.toString(36)}-${planSeq}`,
       status: 'active',
       objective: deps.currentUserMessage().slice(0, OBJECTIVE_MAX_CHARS),
       items,
