@@ -141,32 +141,58 @@ beforeEach(async () => {
 })
 afterEach(cleanup)
 
-describe('ProjectSkillDraftCard (POO-253)', () => {
-  it('renders draft event with collapsible SKILL.md preview, file list, deduplicates draftId, and ignores other sessions', async () => {
-    const harness = setupElectronApi()
-    const { ProjectSkillDraftCard } = await import('../ProjectSkillDraftCard')
-
-    render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillDraftCard, {
-      sessionId: SESSION_ID,
+/** Renders the card item directly — the surface ChatPage/ChatDisplay mount. */
+async function renderCardItem(draft: ProjectSkillDraftProposedEvent, props: Record<string, unknown> = {}) {
+  const { ProjectSkillDraftCardItem } = await import('../ProjectSkillDraftCard')
+  return render(
+    createElement(I18nextProvider, { i18n }, createElement(ProjectSkillDraftCardItem, {
+      draft,
       scope: SCOPE,
-    })))
+      onDismiss: () => {},
+      ...props,
+    })),
+  )
+}
 
-    expect(harness.subscribeCount).toBe(1)
-    expect(screen.queryByTestId('project-skill-draft-list')).toBeNull()
+/**
+ * Renders the subscription hook through the same composition the chat uses
+ * (hook → item), so dedupe / session-filter / reset / dismiss semantics are
+ * exercised end to end.
+ */
+async function renderHookProbe(scope: typeof SCOPE | null, sessionId = SESSION_ID) {
+  const { useProjectSkillDrafts, ProjectSkillDraftCardItem } = await import('../ProjectSkillDraftCard')
+  function Probe() {
+    const { drafts, dismissDraft } = useProjectSkillDrafts(sessionId, scope)
+    return createElement('div', { 'data-testid': 'probe-root' },
+      createElement('span', { 'data-testid': 'probe-draft-count' }, String(drafts.length)),
+      createElement('button', {
+        'data-testid': 'probe-dismiss',
+        onClick: () => { if (drafts[0]) dismissDraft(drafts[0].draftId) },
+      }),
+      ...drafts.map((draft) => createElement(ProjectSkillDraftCardItem, {
+        key: draft.draftId,
+        draft,
+        scope: SCOPE,
+        onDismiss: dismissDraft,
+      })),
+    )
+  }
+  return render(createElement(I18nextProvider, { i18n }, createElement(Probe)))
+}
 
-    const draft = makeDraft()
-    act(() => {
-      // Event for another session must be ignored
-      harness.emitDraft(makeDraft({ draftId: 'draft-other', sessionId: 'sess-other' }))
-      // Matching event emitted twice must deduplicate to a single card
-      harness.emitDraft(draft)
-      harness.emitDraft(draft)
-    })
+describe('ProjectSkillDraftCard (POO-253)', () => {
+  it('renders the draft card with collapsible SKILL.md preview and the file list COLLAPSED by default', async () => {
+    await renderCardItem(makeDraft())
 
-    const cards = document.querySelectorAll('[data-draft-card="true"]')
-    expect(cards.length).toBe(1)
     expect(screen.getByTestId('project-skill-draft-name').textContent).toBe('Release Notes')
     expect(screen.getByTestId('project-skill-draft-description').textContent).toContain('Generates weekly release notes')
+
+    // Files inventory: collapsed by default — only the toggle row shows.
+    const filesToggle = screen.getByTestId('project-skill-draft-files-toggle')
+    expect(filesToggle.textContent).toContain('包含文件')
+    expect(filesToggle.textContent).toContain('2')
+    expect(screen.queryByTestId('project-skill-draft-files')).toBeNull()
+    fireEvent.click(filesToggle)
     expect(screen.getByTestId('project-skill-draft-files').textContent).toContain('SKILL.md')
     expect(screen.getByTestId('project-skill-draft-files').textContent).toContain('templates/weekly.md')
 
@@ -174,6 +200,27 @@ describe('ProjectSkillDraftCard (POO-253)', () => {
     expect(screen.queryByTestId('project-skill-draft-preview-content')).toBeNull()
     fireEvent.click(screen.getByTestId('project-skill-draft-preview-toggle'))
     expect(screen.getByTestId('project-skill-draft-preview-content').textContent).toContain('# Steps')
+  })
+
+  it('subscribes once, ignores other sessions, and deduplicates draftId', async () => {
+    const harness = setupElectronApi()
+    const view = await renderHookProbe(SCOPE)
+
+    expect(harness.subscribeCount).toBe(1)
+    expect(screen.queryByTestId('project-skill-draft-card-draft-1')).toBeNull()
+
+    act(() => {
+      // Event for another session must be ignored
+      harness.emitDraft(makeDraft({ draftId: 'draft-other', sessionId: 'sess-other' }))
+      // Matching event emitted twice must deduplicate to a single card
+      harness.emitDraft(makeDraft())
+      harness.emitDraft(makeDraft())
+    })
+
+    expect(screen.getByTestId('probe-draft-count').textContent).toBe('1')
+    const cards = document.querySelectorAll('[data-draft-card="true"]')
+    expect(cards.length).toBe(1)
+    view.unmount()
   })
 
   it('saves via pskillCreate draft branch (draftId + display fields only, no bytes), disables while saving, then transitions to saved state with View skill action', async () => {
@@ -185,19 +232,7 @@ describe('ProjectSkillDraftCard (POO-253)', () => {
     const onSkillSaved = mock(() => {})
     const onViewSkill = mock(() => {})
 
-    const { ProjectSkillDraftCard } = await import('../ProjectSkillDraftCard')
-
-    render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillDraftCard, {
-      sessionId: SESSION_ID,
-      scope: SCOPE,
-      onSkillSaved,
-      onViewSkill,
-    })))
-
-    const draft = makeDraft()
-    act(() => {
-      harness.emitDraft(draft)
-    })
+    await renderCardItem(makeDraft(), { onSkillSaved, onViewSkill })
 
     const saveBtn = screen.getByTestId('project-skill-draft-save') as HTMLButtonElement
     const dismissBtn = screen.getByTestId('project-skill-draft-dismiss') as HTMLButtonElement
@@ -211,7 +246,7 @@ describe('ProjectSkillDraftCard (POO-253)', () => {
     // files, no content, no source (the service owns all of it).
     expect(harness.createCalls[0]).toEqual({
       ...SCOPE,
-      draftId: draft.draftId,
+      draftId: 'draft-1',
       input: {
         slug: 'release-notes',
         name: 'Release Notes',
@@ -250,16 +285,8 @@ describe('ProjectSkillDraftCard (POO-253)', () => {
         }
       },
     })
-    const { ProjectSkillDraftCard } = await import('../ProjectSkillDraftCard')
 
-    render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillDraftCard, {
-      sessionId: SESSION_ID,
-      scope: SCOPE,
-    })))
-
-    act(() => {
-      harness.emitDraft(makeDraft())
-    })
+    await renderCardItem(makeDraft())
 
     fireEvent.click(screen.getByTestId('project-skill-draft-save'))
 
@@ -278,21 +305,13 @@ describe('ProjectSkillDraftCard (POO-253)', () => {
   })
 
   it('[POO-331 S6] surfaces pskill_draft_changed with its own message instead of the generic save failure', async () => {
-    const harness = setupElectronApi({
+    setupElectronApi({
       createImpl: async () => {
         throw Object.assign(new Error('changed'), { code: 'pskill_draft_changed' })
       },
     })
-    const { ProjectSkillDraftCard } = await import('../ProjectSkillDraftCard')
 
-    render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillDraftCard, {
-      sessionId: SESSION_ID,
-      scope: SCOPE,
-    })))
-
-    act(() => {
-      harness.emitDraft(makeDraft())
-    })
+    await renderCardItem(makeDraft())
     fireEvent.click(screen.getByTestId('project-skill-draft-save'))
 
     await waitFor(() => expect(toastErrorCalls.length).toBe(1))
@@ -302,42 +321,53 @@ describe('ProjectSkillDraftCard (POO-253)', () => {
     expect(screen.queryByTestId('project-skill-draft-conflict-panel')).toBeNull()
   })
 
-  it('dismisses card on Continue editing and does not subscribe or render in non-project sessions', async () => {
+  it('dismisses via the hook and does not subscribe or render in non-project sessions', async () => {
     const harness = setupElectronApi()
     const onContinueEditing = mock(() => {})
-    const { ProjectSkillDraftCard } = await import('../ProjectSkillDraftCard')
+    const { useProjectSkillDrafts, ProjectSkillDraftCardItem } = await import('../ProjectSkillDraftCard')
 
     // Non-project session (scope = null): no subscription, nothing rendered
-    const { unmount } = render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillDraftCard, {
-      sessionId: SESSION_ID,
-      scope: null,
-      onContinueEditing,
-    })))
+    function NullScopeProbe() {
+      const { drafts } = useProjectSkillDrafts(SESSION_ID, null)
+      return createElement('div', { 'data-testid': 'null-scope-probe' }, String(drafts.length))
+    }
+    const { unmount } = render(createElement(I18nextProvider, { i18n }, createElement(NullScopeProbe)))
     expect(harness.subscribeCount).toBe(0)
     act(() => {
       harness.emitDraft(makeDraft())
     })
-    expect(screen.queryByTestId('project-skill-draft-list')).toBeNull()
+    expect(screen.getByTestId('null-scope-probe').textContent).toBe('0')
     unmount()
 
-    // Enterprise project session: Continue editing dismisses card
-    render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillDraftCard, {
-      sessionId: SESSION_ID,
-      scope: SCOPE,
-      onContinueEditing,
-    })))
+    // Enterprise project session: Continue editing dismisses the card — the
+    // item routes the dismissal through the hook and calls onContinueEditing.
+    function Probe() {
+      const { drafts, dismissDraft } = useProjectSkillDrafts(SESSION_ID, SCOPE)
+      return createElement('div', {},
+        createElement('span', { 'data-testid': 'probe-draft-count' }, String(drafts.length)),
+        ...drafts.map((draft) => createElement(ProjectSkillDraftCardItem, {
+          key: draft.draftId,
+          draft,
+          scope: SCOPE,
+          onDismiss: dismissDraft,
+          onContinueEditing,
+        })),
+      )
+    }
+    render(createElement(I18nextProvider, { i18n }, createElement(Probe)))
     act(() => {
       harness.emitDraft(makeDraft())
     })
+    expect(screen.getByTestId('probe-draft-count').textContent).toBe('1')
     expect(screen.getByTestId('project-skill-draft-card-draft-1')).toBeTruthy()
     fireEvent.click(screen.getByTestId('project-skill-draft-dismiss'))
+    expect(screen.getByTestId('probe-draft-count').textContent).toBe('0')
     expect(screen.queryByTestId('project-skill-draft-card-draft-1')).toBeNull()
     expect(onContinueEditing).toHaveBeenCalledTimes(1)
   })
 
   it('[F4] draft save publishes project-skill-saved event that updates derived sidebar badge count without the list panel mounted', async () => {
-    const harness = setupElectronApi()
-    const { ProjectSkillDraftCard } = await import('../ProjectSkillDraftCard')
+    setupElectronApi()
     const {
       countEnabledProjectSkills,
       publishProjectSkillSaved,
@@ -354,14 +384,8 @@ describe('ProjectSkillDraftCard (POO-253)', () => {
     })
 
     try {
-      render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillDraftCard, {
-        sessionId: SESSION_ID,
-        scope: SCOPE,
-        onSkillSaved: (skill) => publishProjectSkillSaved(SCOPE.projectId, skill),
-      })))
-
-      act(() => {
-        harness.emitDraft(makeDraft())
+      await renderCardItem(makeDraft(), {
+        onSkillSaved: (skill: ProjectSkill) => publishProjectSkillSaved(SCOPE.projectId, skill),
       })
 
       expect(countEnabledProjectSkills(skills, [])).toBe(0)

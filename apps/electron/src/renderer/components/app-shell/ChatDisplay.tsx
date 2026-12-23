@@ -80,6 +80,7 @@ import { ElementReferenceChips } from "@/components/chat/ElementReferenceChips"
 import { FileSelectionReferenceChips } from "@/components/file-editor/FileSelectionReferenceChips"
 import { ProjectAssetChip } from "@/components/project-context/ProjectAssetChip"
 import { publishGuidedCreateInChat, publishOpenUsedSkill } from "@/components/project-skills/project-skills-utils"
+import { buildAnchoredCardBuckets, type AnchoredStreamCard } from "./chat-anchored-cards"
 import { useProjectCallableSkills } from "@/atoms/projectCallableSkills"
 import { useProjectPrompts } from "@/atoms/projectPrompts"
 import { expandPromptInvocation } from "@/lib/project-prompts"
@@ -408,11 +409,12 @@ interface ChatDisplayProps {
    * keep the current presentation untouched.
    */
   projectComposer?: boolean
-  /** POO-253: ephemeral project-skill draft card stream rendered inline at the
-   * bottom of the enterprise project session's message stream. */
-  projectSkillDraftCard?: React.ReactNode
-  /** POO-305 (CMD-06): the ephemeral prompt draft confirmation card. */
-  projectPromptDraftCard?: React.ReactNode
+  /** POO-253: ephemeral project-skill draft cards — anchored into the
+   * message stream at the chronological position where each draft was
+   * proposed (chat-anchored-cards.ts), no longer pinned to the bottom. */
+  projectSkillDraftCards?: AnchoredStreamCard[]
+  /** POO-305 (CMD-06): the ephemeral prompt draft card, same anchoring. */
+  projectPromptDraftCards?: AnchoredStreamCard[]
 }
 
 import {
@@ -725,8 +727,8 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
   onOpenProjectEntry,
   onOpenProjectFile,
   projectComposer,
-  projectSkillDraftCard,
-  projectPromptDraftCard,
+  projectSkillDraftCards,
+  projectPromptDraftCards,
 }, ref) {
   const { t, i18n: i18nInstance } = useTranslation()
 
@@ -2051,6 +2053,22 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
   const turns = allTurns.slice(startIndex)
   const hasMoreAbove = startIndex > 0
 
+  // POO-253 / CMD-06: ephemeral draft cards anchored at their chronological
+  // position (chat-anchored-cards.ts). Each card inserts BEFORE the first
+  // turn that started after the draft was proposed; bucket keys are indexes
+  // into allTurns, remapped onto the pagination slice at read time.
+  const anchoredCardBuckets = React.useMemo(() => {
+    const cards = [...(projectSkillDraftCards ?? []), ...(projectPromptDraftCards ?? [])]
+    if (cards.length === 0) return null
+    return buildAnchoredCardBuckets(allTurns.map(turn => turn.timestamp), cards)
+  }, [projectSkillDraftCards, projectPromptDraftCards, allTurns])
+
+  const draftCardsBucketAt = useCallback((localIndex: number): AnchoredStreamCard[] | null => {
+    // Bucket keys are indexes into allTurns; the local index maps through the
+    // pagination slice.
+    return anchoredCardBuckets?.get(startIndex + localIndex) ?? null
+  }, [anchoredCardBuckets, startIndex])
+
   // ============================================================================
   // Latest-user-message Recap (POO-111)
   // ============================================================================
@@ -2727,7 +2745,8 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
                       ↑ {t('chat.scrollUpForEarlier', { count: startIndex })}
                     </div>
                   )}
-                  {turns.map((turn, index) => {
+                  {(() => {
+                  const turnElements = turns.map((turn, index) => {
                     // Compute turn key and check if it's a search match
                     const turnKey = getTurnKey(turn)
                     const isCurrentMatch = isSearchActive && matchingTurnIds[currentMatchIndex] === turnKey
@@ -3047,7 +3066,30 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
                       />
                       </div>
                     )
-                  })}
+                  })
+                    // POO-253 / CMD-06 (review P1): anchored cards must be
+                    // SIBLINGS of the turn elements in ONE array under ONE
+                    // parent, keyed by their own draft id. Two render slots
+                    // (a mid-stream group vs a tail slot) would swap the
+                    // card's parent the moment a new turn arrives, unmounting
+                    // it — the saved badge, editing state, everything would
+                    // reset. Same parent ⇒ React MOVES the keyed node instead
+                    // of remounting it, and dismissing a card never rebuilds
+                    // its neighbouring turn.
+                    const items: React.ReactNode[] = []
+                    turns.forEach((_turn, index) => {
+                      const bucket = draftCardsBucketAt(index)
+                      if (bucket) {
+                        for (const card of bucket) items.push(card.node)
+                      }
+                      items.push(turnElements[index]!)
+                    })
+                    const trailingBucket = draftCardsBucketAt(turns.length)
+                    if (trailingBucket) {
+                      for (const card of trailingBucket) items.push(card.node)
+                    }
+                    return items
+                  })()}
                     </motion.div>
                     )}
                     </AnimatePresence>
@@ -3066,10 +3108,6 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
                     />
                   )
                 })()}
-                {/* POO-253: ephemeral project skill draft confirmation cards */}
-                {projectSkillDraftCard}
-                {/* POO-305 (CMD-06): ephemeral project prompt draft confirmation card */}
-                {projectPromptDraftCard}
                 {/* Scroll Anchor: For auto-scroll to bottom */}
                 <div ref={messagesEndRef} />
               </div>

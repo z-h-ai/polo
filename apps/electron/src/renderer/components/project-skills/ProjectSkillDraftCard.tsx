@@ -23,43 +23,30 @@ import {
   type ProjectSkillsScope,
 } from './project-skills-utils'
 
-export interface ProjectSkillDraftCardProps {
-  /** Current chat session ID — incoming draft events are filtered to this session. */
-  sessionId: string
-  /**
-   * Non-null only in an enterprise project session.
-   * When null/undefined, no listener is mounted and nothing is rendered.
-   */
-  scope: ProjectSkillsScope | null | undefined
+export interface ProjectSkillDraftCardItemProps {
+  draft: ProjectSkillDraftProposedEvent
+  scope: ProjectSkillsScope
+  onDismiss: (draftId: string) => void
   /** Invoked after a draft is saved so the skills list panel & sidebar badge refresh. */
   onSkillSaved?: (skill: ProjectSkill) => void
   /** Invoked when the user clicks "View skill" on a saved draft card. */
   onViewSkill?: (skill: ProjectSkill) => void
   /** Invoked when the user clicks "Continue editing" to dismiss the card and keep chatting. */
   onContinueEditing?: () => void
-  className?: string
 }
 
-interface DraftCardItemProps {
-  draft: ProjectSkillDraftProposedEvent
-  scope: ProjectSkillsScope
-  onDismiss: (draftId: string) => void
-  onSkillSaved?: (skill: ProjectSkill) => void
-  onViewSkill?: (skill: ProjectSkill) => void
-  onContinueEditing?: () => void
-}
-
-function ProjectSkillDraftCardItem({
+export function ProjectSkillDraftCardItem({
   draft,
   scope,
   onDismiss,
   onSkillSaved,
   onViewSkill,
   onContinueEditing,
-}: DraftCardItemProps) {
+}: ProjectSkillDraftCardItemProps) {
   const { t } = useTranslation()
 
   const [previewExpanded, setPreviewExpanded] = useState(false)
+  const [filesExpanded, setFilesExpanded] = useState(false)
   const [editableName, setEditableName] = useState(draft.name)
   const [slugConflict, setSlugConflict] = useState(false)
   const [saving, setSaving] = useState(false)
@@ -219,30 +206,42 @@ function ProjectSkillDraftCardItem({
         </div>
       )}
 
-      {/* Package files list */}
-      <div className="space-y-1">
-        <div className="text-[11px] font-medium text-muted-foreground">
-          {t('projectSkills.draft.filesTitle', { count: draft.files.length })}
-        </div>
-        <ul
-          data-testid="project-skill-draft-files"
-          className="m-0 list-none space-y-1 p-0"
+      {/* Package files list — collapsed by default: the card stays a compact
+          confirmation surface and the file inventory is one click away. */}
+      <div className="rounded-lg border border-border/60 bg-foreground/[0.02]">
+        <button
+          type="button"
+          data-testid="project-skill-draft-files-toggle"
+          aria-expanded={filesExpanded}
+          onClick={() => setFilesExpanded((prev) => !prev)}
+          className="flex w-full items-center gap-1.5 px-2.5 py-1.5 text-[12px] font-medium text-muted-foreground hover:text-foreground transition-colors"
         >
-          {draft.files.map((file) => (
-            <li
-              key={file.path}
-              className="flex items-center justify-between gap-2 rounded-md bg-foreground/[0.03] px-2 py-1 text-[11px]"
-            >
-              <span className="flex items-center gap-1.5 min-w-0">
-                <FileText className="size-3 text-muted-foreground shrink-0" aria-hidden="true" />
-                <span className="truncate font-mono text-foreground">{file.path}</span>
-              </span>
-              <span className="shrink-0 tabular-nums text-muted-foreground">
-                {formatSkillFileSize(file.sizeBytes)}
-              </span>
-            </li>
-          ))}
-        </ul>
+          {filesExpanded
+            ? <ChevronDown className="size-3.5 shrink-0" aria-hidden="true" />
+            : <ChevronRight className="size-3.5 shrink-0" aria-hidden="true" />}
+          <span>{t('projectSkills.draft.filesTitle', { count: draft.files.length })}</span>
+        </button>
+        {filesExpanded && (
+          <ul
+            data-testid="project-skill-draft-files"
+            className="m-0 list-none space-y-1 border-t border-border/50 p-2"
+          >
+            {draft.files.map((file) => (
+              <li
+                key={file.path}
+                className="flex items-center justify-between gap-2 rounded-md bg-foreground/[0.03] px-2 py-1 text-[11px]"
+              >
+                <span className="flex items-center gap-1.5 min-w-0">
+                  <FileText className="size-3 text-muted-foreground shrink-0" aria-hidden="true" />
+                  <span className="truncate font-mono text-foreground">{file.path}</span>
+                </span>
+                <span className="shrink-0 tabular-nums text-muted-foreground">
+                  {formatSkillFileSize(file.sizeBytes)}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
       </div>
 
       {/* Footer actions */}
@@ -291,22 +290,24 @@ function ProjectSkillDraftCardItem({
   )
 }
 
+export interface ProjectSkillDraftsController {
+  drafts: ProjectSkillDraftProposedEvent[]
+  dismissDraft: (draftId: string) => void
+}
+
 /**
- * POO-253 chat skill draft card host.
- *
- * Mounts an ephemeral listener on `pskill:draftProposed` ONLY inside an
- * enterprise project session (`scope !== null`), filters events to the active
- * `sessionId` and project scope, deduplicates by `draftId`, and renders
- * confirmation cards directly inside the chat message stream.
+ * POO-253 ephemeral project-skill draft subscription. Mounts a listener on
+ * `pskill:draftProposed` ONLY inside an enterprise project session
+ * (`scope !== null`), filters events to the active `sessionId` and project
+ * scope, deduplicates by `draftId`, and exposes the draft list + dismissal.
+ * The cards themselves are rendered by the chat stream (ChatDisplay) at the
+ * chronological position where each draft was proposed — see
+ * chat-anchored-cards.ts.
  */
-export function ProjectSkillDraftCard({
-  sessionId,
-  scope,
-  onSkillSaved,
-  onViewSkill,
-  onContinueEditing,
-  className,
-}: ProjectSkillDraftCardProps) {
+export function useProjectSkillDrafts(
+  sessionId: string,
+  scope: ProjectSkillsScope | null | undefined,
+): ProjectSkillDraftsController {
   const [drafts, setDrafts] = useState<ProjectSkillDraftProposedEvent[]>([])
   const seenDraftIdsRef = useRef<Set<string>>(new Set())
 
@@ -342,28 +343,9 @@ export function ProjectSkillDraftCard({
     }
   }, [sessionId, workspaceId, productSpaceId, projectId])
 
-  const handleDismiss = useCallback((draftId: string) => {
+  const dismissDraft = useCallback((draftId: string) => {
     setDrafts((prev) => prev.filter((item) => item.draftId !== draftId))
   }, [])
 
-  if (!scope || drafts.length === 0) return null
-
-  return (
-    <div
-      data-testid="project-skill-draft-list"
-      className={cn('space-y-2.5 pt-2', className)}
-    >
-      {drafts.map((draft) => (
-        <ProjectSkillDraftCardItem
-          key={draft.draftId}
-          draft={draft}
-          scope={scope}
-          onDismiss={handleDismiss}
-          onSkillSaved={onSkillSaved}
-          onViewSkill={onViewSkill}
-          onContinueEditing={onContinueEditing}
-        />
-      ))}
-    </div>
-  )
+  return { drafts, dismissDraft }
 }
