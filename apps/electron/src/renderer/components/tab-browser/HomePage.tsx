@@ -2,7 +2,7 @@ import { Checkbox } from '@polo-ai/ui/ui/checkbox'
 import { WorkbenchSelect } from '@/components/ui/workbench-controls'
 import { clientWorkbenchFocusClassName, useClientWorkbenchStyle, clientWorkbenchDialogClassName, clientWorkbenchOverlayClassName, clientWorkbenchPrimaryClassName, clientWorkbenchButtonClassName, clientWorkbenchDestructiveClassName } from '@/components/ui/client-workbench'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { AlertTriangle, ChevronRight, CloudOff, EyeOff, LayoutGrid, LoaderCircle, MoreHorizontal, Pencil, Pin, Plus, Settings2, Shapes, ShieldQuestion, Trash2, UserRoundPlus, X } from 'lucide-react'
+import { AlertTriangle, ChevronRight, CloudOff, EyeOff, LayoutGrid, LoaderCircle, MoreHorizontal, Pencil, Pin, Plug, Plus, Settings2, Shapes, ShieldQuestion, Trash2, UserRoundPlus, X } from 'lucide-react'
 import type { TFunction } from 'i18next'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@polo-ai/ui'
 import { readRpcErrorCode } from '../../../shared/rpc-error-bridge'
@@ -68,6 +68,7 @@ import {
   readHomeOnboardingState,
 } from '@/lib/home-onboarding'
 import { formatHomeGreetingName, greetingKeyForHour } from '@/lib/home-greeting'
+import { CONNECTOR_APP_DEFINITION } from '../../../shared/tab-browser-types'
 import { countProjectVisibleSessions, resolveProjectLastSession, type ProjectLastSession } from '@/lib/project-last-session'
 import { formatHomeRelativeTime } from '@/lib/relative-time'
 import { tileColorForName, tileInitialForName } from '@/lib/project-visuals'
@@ -2705,6 +2706,22 @@ export function HomePage({ onEnterProject }: {
                     space catalog); the space-saved rows take the same
                     unavailable look as the space group when the directory is
                     not ready (their open gate toasts identically). */}
+                    {/* POO-486: the connector market's fixed app tile — the
+                    builtin's open door (openApp delegates to the singleton
+                    connector tab). Same strip face as the mine-group tiles;
+                    first position so the market is discoverable without any
+                    catalog or catalog-ready state. */}
+                    <HomeAppStripItem
+                      testId="home-apps-strip-item-connector"
+                      name={t('connector.tabTitle')}
+                      description={t('connector.market.subtitle')}
+                      tile={(
+                        <span className="grid size-full place-items-center bg-[var(--accent-soft)] text-accent">
+                          <Plug className="size-[18px]" aria-hidden="true" />
+                        </span>
+                      )}
+                      onOpen={() => openApp(CONNECTOR_APP_DEFINITION)}
+                    />
                     {localApps.map((app) => (
                       <HomeAppStripItem
                         key={`local-${app.id}`}
