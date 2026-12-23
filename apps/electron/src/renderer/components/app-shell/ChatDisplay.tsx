@@ -3080,13 +3080,26 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
                     turns.forEach((_turn, index) => {
                       const bucket = draftCardsBucketAt(index)
                       if (bucket) {
-                        for (const card of bucket) items.push(card.node)
+                        for (const card of bucket) {
+                          // Keyed wrapper (re-review P3): the card's identity
+                          // rides the wrapper's key, not the caller's node;
+                          // pt-2 restores the spacing the old group container
+                          // provided. A keyed wrapper MOVES with the card —
+                          // still no remount on migration.
+                          items.push(
+                            <div key={card.id} className="pt-2">{card.node}</div>,
+                          )
+                        }
                       }
                       items.push(turnElements[index]!)
                     })
                     const trailingBucket = draftCardsBucketAt(turns.length)
                     if (trailingBucket) {
-                      for (const card of trailingBucket) items.push(card.node)
+                      for (const card of trailingBucket) {
+                        items.push(
+                          <div key={card.id} className="pt-2">{card.node}</div>,
+                        )
+                      }
                     }
                     return items
                   })()}

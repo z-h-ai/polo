@@ -234,10 +234,18 @@ describe('ChatDisplay — anchored ephemeral draft cards', () => {
     const counter = { n: 0 }
     const MountProbe = mountProbeFactory(counter)
     const skillCard = { id: 'd-skill', anchoredAt: 250, node: h(MountProbe) }
+    // 锁回归的关键：初始 session 没有后续消息（u1 ts=300 > anchoredAt=250），
+    // 卡片先落在尾部槽；新 turn 到达后才迁入流中。修复前代码在这里会重挂载
+    // （mount 计数变 2），本用例在旧代码上必须失败。
+    const tailOnly = (() => {
+      const base = session()
+      const messages = base.messages.slice(0, 2)
+      return { ...base, messages, lastMessageAt: 200 } as unknown as Session
+    })()
     let view: ReturnType<typeof render>
     await act(async () => {
       view = render(h(ChatDisplay, {
-        session: session(),
+        session: tailOnly,
         ...stableDisplayProps,
         projectSkillDraftCards: [skillCard],
       }))
@@ -261,7 +269,7 @@ describe('ChatDisplay — anchored ephemeral draft cards', () => {
     expect(q2).toBeGreaterThan(probe)
   })
 
-  it('dismissing an anchored card does not rebuild the turn after it — review P1 symptom 2', async () => {
+  it('dismissing an anchored card does not rebuild the turn right after it — review P1 symptom 2', async () => {
     const skillCard = { id: 'd-skill', anchoredAt: 250, node: h('div', { 'data-testid': 'anchored-skill-card' }) }
     let view: ReturnType<typeof render>
     await act(async () => {
@@ -272,7 +280,9 @@ describe('ChatDisplay — anchored ephemeral draft cards', () => {
       }))
     })
     const mounted = view!
-    const turnBefore = document.body.querySelector('[data-content="thanks, got it"]')
+    // 断言紧邻卡片其后那条 turn（弃卡前它的 key 在旧代码里会被 anchored- 前缀
+    // 翻转导致重挂载）；"thanks" 那条在旧代码里 key 本来就不变，锁不住回归。
+    const turnBefore = document.body.querySelector('[data-content="how to use it?"]')
     expect(turnBefore).toBeTruthy()
 
     // The card is dismissed (ChatPage drops it from the array).
@@ -283,7 +293,7 @@ describe('ChatDisplay — anchored ephemeral draft cards', () => {
         projectSkillDraftCards: [],
       }))
     })
-    const turnAfter = document.body.querySelector('[data-content="thanks, got it"]')
+    const turnAfter = document.body.querySelector('[data-content="how to use it?"]')
     expect(turnAfter).toBe(turnBefore)
     expect(document.body.querySelector('[data-testid="anchored-skill-card"]')).toBeNull()
   })
