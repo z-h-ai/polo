@@ -35,7 +35,7 @@ import type {
   AdminStartAppRunInput,
 } from '@polo-ai/shared/admin'
 import { billingUsageSchema } from '@polo-ai/shared/admin/billing-runtime-contract'
-import type { BillingRequestBounds, ManagedBillingResult } from '@polo-ai/shared/credentials/managed-billing-observation'
+import type { ManagedBillingResult } from '@polo-ai/shared/credentials/managed-billing-observation'
 import type { HostLlmBeforeSendFacts, HostLlmAdmissionDecision, HostLlmPublicResult } from '@polo-ai/shared/agent/host-llm-executor'
 // POO-435 (review R4): resolve the effective thinking level for polo.ai.query.
 import { parseThinkingPolicy, resolveEffectiveThinkingLevel } from '@polo-ai/shared/agent/thinking-levels'
@@ -55,15 +55,9 @@ import {
   type QueryOutcome,
 } from './app-api-run-state'
 
-/** POO-488: the in-memory admission carries the widened search bounds ahead
- * of the generated admin contract copy being regenerated (see
- * managed-billing-observation). Journal staging stays schema-gated, so search
- * admissions still fail closed until the admin-side contract lands. */
-type CoordinatorAdmitAppRequestInput = Omit<AdminAdmitAppRequestInput, 'requestBounds'> & { requestBounds?: BillingRequestBounds }
-
 export interface CoordinatorAdminAdapter {
   getAppRequest?(runId: string, requestId: string, options?: { signal?: AbortSignal; accountId?: string; adminOrigin?: string }): Promise<{ request: { requestId: string; state: string }; settlement: 'pending' | 'confirmed' | 'no_charge' }>
-  admitAppRequest?(runId: string, input: CoordinatorAdmitAppRequestInput, options?: { signal?: AbortSignal; accountId?: string; adminOrigin?: string }): Promise<AdminAdmitAppRequestResponse>
+  admitAppRequest?(runId: string, input: AdminAdmitAppRequestInput, options?: { signal?: AbortSignal; accountId?: string; adminOrigin?: string }): Promise<AdminAdmitAppRequestResponse>
   startAppRun(
     input: AdminStartAppRunInput,
     options?: { signal?: AbortSignal; accountId?: string; adminOrigin?: string },

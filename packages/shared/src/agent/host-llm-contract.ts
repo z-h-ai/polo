@@ -2,12 +2,8 @@ import { parseProviderObservation, type ProviderObservationV1, type ProviderCorr
 import type { ThinkingLevel } from './thinking-levels.ts'
 import type { BillingRuntimeAdmissionInput } from '../admin/billing-runtime-contract.ts'
 import type { BackendHostRuntimeContext } from './backend/types.ts'
-import type { SearchRequestBounds } from '../credentials/managed-billing-observation.ts'
 export type { BackendHostRuntimeContext }
-// POO-488: additive local widening matching managed-billing-observation's
-// BillingRequestBounds — the generated admin contract copy gains `search`
-// when the admin-side contract lands and the copy is regenerated.
-export type BillingRequestBounds = NonNullable<BillingRuntimeAdmissionInput['requestBounds']> | SearchRequestBounds
+export type BillingRequestBounds = NonNullable<BillingRuntimeAdmissionInput['requestBounds']>
 
 export const HOST_PARENT_MARKER = 'sessionless-host-llm-executor.v1'
 // TEXT_LIMIT is the parent-side copy of the worker wire text cap: validateWorkerResult rejects a

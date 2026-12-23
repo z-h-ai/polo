@@ -1,7 +1,6 @@
 import { app } from 'electron'
 import { join } from 'path'
 import { AdminClient } from '@polo-ai/shared/admin'
-import type { AdminAdmitAppRequestInput } from '@polo-ai/shared/admin'
 import {
   getDefaultLlmConnection,
   getAdminUrl,
@@ -108,10 +107,7 @@ export function getLocalAppRuntimeCoordinator(): LocalAppRuntimeCoordinator {
       admin: wrapAdminAdapterWithSessionRefresh({
         admitAppRequest: async (runId, input, options) => {
           const client = await createTrustedAdminClient(options?.adminOrigin)
-          // POO-488: the in-memory admission carries the widened search bounds
-          // ahead of the generated admin contract copy regen; the AdminClient
-          // wire type stays strict and the server schema remains the authority.
-          return client.admitAppRequest(await trustedAccessToken(options?.accountId, options?.adminOrigin), runId, input as AdminAdmitAppRequestInput, options)
+          return client.admitAppRequest(await trustedAccessToken(options?.accountId, options?.adminOrigin), runId, input, options)
         },
         getAppRequest: async (runId, requestId, options) => {
           const client = await createTrustedAdminClient(options?.adminOrigin)

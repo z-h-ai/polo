@@ -1,5 +1,5 @@
 // GENERATED from polo-admin/src/lib/billing/runtime-contract.ts
-// Source SHA-256: 60d59b1b91381b4c74047f0f8166af9afeb10af59007aaa19b9629e889deead8
+// Source SHA-256: 3191f54375c6021f491db98fc255f354af3216671eade522665b3642843a4683
 // Run backend scripts/sync-billing-runtime-contract.mjs --client <checkout>; do not edit.
 
 // Authority for the deployed billing runtime HTTP boundary. Client copies are
@@ -68,7 +68,7 @@ export const billingUsageSchema = z
     outputDisposition: z.enum(["usable", "no_output", "unknown"]).optional(),
     terminalReason: z.string().max(64).regex(/^[a-zA-Z0-9_.:-]*$/).optional(),
     provenance: z.literal("provider_final").optional(),
-    requestKind: z.enum(["text", "image"]).optional(),
+    requestKind: z.enum(["text", "image", "search"]).optional(),
   })
   .strict();
 
@@ -85,6 +85,15 @@ const imageRequestBoundsSchema = z.object({
   bodySha256: z.string().regex(/^[0-9a-f]{64}$/),
 }).strict();
 
+// POL-413: the third managed route (POST /v1/tools/search) binds the pseudo
+// model (`*-web-search`) that selects the channel and the fixed ModelPrice —
+// no token quantity semantics.
+const searchRequestBoundsSchema = z.object({
+  kind: z.literal("search"),
+  model: z.string().min(1).max(128),
+  bodySha256: z.string().regex(/^[0-9a-f]{64}$/),
+}).strict();
+
 export const billingRequestAdmissionSchema = z.object({
   productSpaceId: uuidSchema,
   requestId: billingExternalIdSchema,
@@ -93,7 +102,7 @@ export const billingRequestAdmissionSchema = z.object({
   transportBaseUrl: z.string().url().max(2048).refine(value => { const url = new URL(value); return !url.username && !url.password && !url.search && !url.hash; }),
   credentialFingerprint: z.string().regex(/^[0-9a-f]{64}$/),
   // Optional only for historical journal reads; new admissions require bounds.
-  requestBounds: z.union([textRequestBoundsSchema, imageRequestBoundsSchema]).optional(),
+  requestBounds: z.union([textRequestBoundsSchema, imageRequestBoundsSchema, searchRequestBoundsSchema]).optional(),
 }).strict();
 
 export const billingRuntimeAdmissionResponseSchema = z.object({

@@ -1,7 +1,5 @@
-import type { AdminAdmitAppRequestInput } from '@polo-ai/shared/admin'
 import type { AdminClient } from '@polo-ai/shared/admin'
 import type { AssistantBillingJournalScope } from '@polo-ai/shared/admin/billing-outbox'
-import type { BillingAssistantPreparationInput } from '@polo-ai/shared/admin/billing-runtime-contract'
 import { createLogger } from '@polo-ai/shared/utils'
 import { createAssistantBillingCapabilityCache } from './assistant-billing-capability'
 import type { AssistantBillingTransport } from './assistant-billing'
@@ -60,11 +58,7 @@ export function createAssistantBillingTransport(
       context?.signal?.throwIfAborted()
       const s = await session(scope)
       context?.signal?.throwIfAborted()
-      // POO-488: the in-memory admission carries the widened search bounds
-      // ahead of the generated admin contract copy being regenerated; the
-      // server-side schema stays the authority, so the assertion only bridges
-      // that regen lag and adds no client-side validation gap.
-      return s.client.prepareAssistantRequest(s.accessToken, { runId, admission: input as BillingAssistantPreparationInput['admission'] }, context)
+      return s.client.prepareAssistantRequest(s.accessToken, { runId, admission: input }, context)
     }),
     start: async (scope, input, context) => observe('start', async () => {
       context?.signal?.throwIfAborted()
@@ -76,8 +70,7 @@ export function createAssistantBillingTransport(
       context?.signal?.throwIfAborted()
       const s = await session(scope)
       context?.signal?.throwIfAborted()
-      // POO-488: same regen-lag bridge as the prepare seam above.
-      return s.client.admitAppRequest(s.accessToken, runId, input as AdminAdmitAppRequestInput, context)
+      return s.client.admitAppRequest(s.accessToken, runId, input, context)
     }),
     report: async (scope, input) => observe('report', async () => { const s = await session(scope); return s.client.recordAppUsage(s.accessToken, input) }),
     // POO-409 W7: one settlement round trip; the client banks a validated

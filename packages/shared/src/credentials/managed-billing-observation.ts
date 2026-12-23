@@ -3,17 +3,7 @@ import type { IncomingMessage } from 'node:http'
 import type { BillingRuntimeAdmissionInput, BillingRuntimeUsageInput } from '../admin/billing-runtime-contract'
 import { parseProviderObservation, type ProviderCorrelationV1 } from '../admin/provider-observation'
 
-/**
- * Local, additive widening of the generated billing contract's bounds union
- * with the managed search shape (`POO-488`). The generated copy in
- * `../admin/billing-runtime-contract` still carries text|image only and is
- * regenerated from the admin source (sync-billing-runtime-contract.mjs) once
- * the admin-side search contract lands; until then the journal/HTTP boundary
- * rejects search admissions and the search tool degrades to its fallback.
- */
-type SearchRequestBounds = { kind: 'search'; model: string; bodySha256: string }
-export type { SearchRequestBounds }
-export type BillingRequestBounds = NonNullable<BillingRuntimeAdmissionInput['requestBounds']> | SearchRequestBounds
+export type BillingRequestBounds = NonNullable<BillingRuntimeAdmissionInput['requestBounds']>
 
 export interface ManagedBillingFacts {
   model: string
@@ -22,7 +12,7 @@ export interface ManagedBillingFacts {
   credentialFingerprint: string
   requestBounds?: BillingRequestBounds
 }
-export type ManagedBillingResult = Omit<BillingRuntimeUsageInput, 'productSpaceId' | 'runId' | 'requestId' | 'requestKind'> & { requestKind?: 'text' | 'image' | 'search' }
+export type ManagedBillingResult = Omit<BillingRuntimeUsageInput, 'productSpaceId' | 'runId' | 'requestId'>
 export interface ManagedBillingLease {
   providerCorrelation: ProviderCorrelationV1
   assertCurrent(): void
