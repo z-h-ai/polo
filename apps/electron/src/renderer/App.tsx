@@ -1931,6 +1931,20 @@ export default function App() {
           }
           if (!isCurrentInitialization()) return
           if (!validation.loggedIn) {
+            // POO-487 review B2: a bare not-signed-in verdict (NO error code —
+            // credentials are simply absent) is the 「本启动无会话」 fresh
+            // bootstrap. This launch starts with no session at all, so this is
+            // the ONLY reachable branch that may offer the 「怎么称呼你」
+            // step: the old allow-site below (needsAdminLogin + logged-in) was
+            // mutually exclusive and never fired. Every error-coded verdict
+            // (kick / expiry / disabled / session-changed race) stays on the
+            // re-entry remedy flow, whose handlers reset the allowance.
+            if (!validation.errorCode) {
+              setSetupNeeds(needs)
+              setIdentityStepAllowed(true)
+              setAppState('onboarding')
+              return
+            }
             startupInitializationHandlersRef.current.handleAdminAuthFailure(validation)
             return
           }

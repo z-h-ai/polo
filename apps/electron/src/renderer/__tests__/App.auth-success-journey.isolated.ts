@@ -263,6 +263,18 @@ const electronApiExplicit: Record<string, unknown> = {
   supportSubmitReport: async () => { throw new Error('electronAPI fixture: supportSubmitReport is not reachable') },
   onAdminReauthRequired: (listener: (value: unknown) => void) => { reauthListener = listener; return () => { reauthListener = undefined } },
   adminSyncConnections: mock(async () => ({ success: true })),
+  // POO-487 identity surface: the App-owned profile read, the legacy-name
+  // migration's prefs I/O, and the profile-name step's PATCH ride these
+  // channels on every mount. Deterministic no-op fixtures keep the fail-fast
+  // proxy quiet; the suites that exercise their behavior own dedicated tests.
+  adminGetMyProfile: async () => ({ success: false as const, errorCode: 'UNAUTHORIZED', message: 'identity fixture: profile read not reachable' }),
+  adminUpdateMyProfile: async () => ({ success: false as const, errorCode: 'UNAUTHORIZED', message: 'identity fixture: profile write not reachable' }),
+  adminUpdateMyEnterpriseMembershipName: async () => ({ success: false as const, errorCode: 'UNAUTHORIZED', message: 'identity fixture: membership name not reachable' }),
+  adminFetchAvatarImage: async () => ({ success: false as const, errorCode: 'UNAUTHORIZED', message: 'identity fixture: avatar bytes not reachable' }),
+  adminUploadMyAvatar: async () => ({ success: false as const, errorCode: 'UNAUTHORIZED', message: 'identity fixture: avatar upload not reachable' }),
+  adminDeleteMyAvatar: async () => ({ success: false as const, errorCode: 'UNAUTHORIZED', message: 'identity fixture: avatar delete not reachable' }),
+  readPreferences: async () => ({ content: '{}' }),
+  writePreferences: async () => {},
   getRuntimeEnvironment: () => 'electron',
   getSources: async () => [],
   listStatuses: async () => [],
@@ -668,6 +680,38 @@ describe('authenticated onboarding × real App initialization', () => {
       expect(productSpaceState.bootstrap).not.toHaveBeenCalled()
     })
   }
+
+  // POO-487 review B2: the ask-name step must be reachable through the REAL
+  // App wiring. The fixture's cold boot is exactly the 「本启动无会话」 shape —
+  // adminGetStatus carries the admin URL and adminValidate answers a bare
+  // not-signed-in (no error code) — so the plain no-session bootstrap branch
+  // is the only thing that can open the step. No allowIdentityStep injection.
+  it('POO-487 review B2: fresh no-session boot routes a nameless login into the ask-name step through real wiring', async () => {
+    // The approving poll returns a NAMELESS account: the deferred-completion
+    // branch in finishAdminAuthentication shows 「怎么称呼你」 ONLY when the
+    // App-level allowance is actually on.
+    ;(electronApiExplicit.adminDesktopLoginPoll as ReturnType<typeof mock>).mockImplementationOnce(async () => {
+      authenticated = true
+      return { success: true, status: 'ready', user: { ...BROWSER_POLL_USER, displayName: null } }
+    })
+    renderApp()
+    // Cold boot with a configured admin URL and no session opens the wizard at
+    // the login step — without any failure copy (this is a fresh bootstrap,
+    // not an expiry/kick re-entry).
+    await waitFor(() => expect(screen.getByTestId('admin-browser-login-start')).toBeTruthy())
+    await browserLogin()
+    // The nameless account lands on the ask-name step and NOTHING else runs:
+    // the completion is deferred until the step submits or skips.
+    await waitFor(() => expect(screen.getByTestId('onboarding-name-input')).toBeTruthy())
+    assertNotReady()
+    expect(productSpaceState.bootstrap).not.toHaveBeenCalled()
+    // And the kick/expiry re-entry stays closed: an auth-failure verdict still
+    // resets the allowance (enterAdminLogin), so the same wizard re-entered via
+    // an expired session can NEVER show the name step again.
+    await act(async () => { reauthListener?.({ loggedIn: false, errorCode: 'TOKEN_EXPIRED' }) })
+    await waitFor(() => expect(screen.getByTestId('admin-browser-login-start')).toBeTruthy())
+    expect(screen.queryByTestId('onboarding-name-input')).toBeNull()
+  })
 
   it('workspace-read failure cannot be treated as an empty workspace or ready; retry keeps the verified login', async () => {
     let fail = true
