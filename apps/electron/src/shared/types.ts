@@ -1012,6 +1012,16 @@ export interface ElectronAPI {
   paymentCenterResolveEntry(): Promise<PaymentCenterEntryResolution>
   paymentCenterSetTheme(theme: 'dark' | 'light'): Promise<void>
 
+  // Connector market (POO-486 U0): the scope is derived Main-side from
+  // trusted state on every call (the renderer never names it). GET returns
+  // the CURRENT account+space's non-idle instances; CONNECT/DISCONNECT flip
+  // local instance state (U0 stub — real flows arrive with U2+); every
+  // transition re-pushes `connectors:changed` with the full scope list.
+  connectorsGet(): Promise<import('@polo-ai/shared/connectors').ConnectionInstance[]>
+  connectorsConnect(connectorId: import('@polo-ai/shared/connectors').ConnectorId): Promise<import('@polo-ai/shared/connectors').ConnectionInstance | null>
+  connectorsDisconnect(connectorId: import('@polo-ai/shared/connectors').ConnectorId): Promise<void>
+  onConnectorsChanged(callback: (update: import('@polo-ai/shared/connectors').ConnectorInstancesChanged) => void): () => void
+
   // Generative UI canvas apps — append a pin record to the session's audit log.
   // Main derives the session directory itself and validates the bundle path.
   appendGenUiAudit(request: GenUiAppPinAuditRequest): Promise<GenUiAppPinAuditResult>

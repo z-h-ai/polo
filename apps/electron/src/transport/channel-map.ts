@@ -182,6 +182,13 @@ export const CHANNEL_MAP = {
   paymentCenterResolveEntry: invoke(RPC_CHANNELS.paymentCenter.RESOLVE_ENTRY),
   paymentCenterSetTheme: invoke(RPC_CHANNELS.paymentCenter.SET_THEME),
 
+  // Connector market (POO-486 U0): instance state lives in the device-local
+  // store and the scope is derived Main-side per call — all LOCAL_ONLY.
+  connectorsGet: invoke(RPC_CHANNELS.connectors.GET),
+  connectorsConnect: invoke(RPC_CHANNELS.connectors.CONNECT),
+  connectorsDisconnect: invoke(RPC_CHANNELS.connectors.DISCONNECT),
+  onConnectorsChanged: listener(RPC_CHANNELS.connectors.CHANGED),
+
   // Generative UI canvas apps
   appendGenUiAudit: invoke(RPC_CHANNELS.genui.AUDIT_APP_PIN),
   registerGenUiCard: invoke(RPC_CHANNELS.genui.REGISTER_UI_CARD),

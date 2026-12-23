@@ -249,6 +249,19 @@ export const RPC_CHANNELS = {
     RESOLVE_ENTRY: 'payment-center:resolveEntry',
     SET_THEME: 'payment-center:setTheme',
   },
+  // POO-486 U0: connector market (「连接器」tab). Instance state lives in the
+  // device-local store (~/.polo-ai/connectors/{accountId}.json) and the
+  // trusted scope is derived Main-side per call, so the whole family stays
+  // LOCAL_ONLY (see routing.ts). U0 flips local instance state only; the
+  // real connect flows arrive with U2+.
+  connectors: {
+    GET: 'connectors:get',
+    CONNECT: 'connectors:connect',
+    DISCONNECT: 'connectors:disconnect',
+    /** Main → renderer push after every instance change (payload:
+     * ConnectorInstancesChanged — the full scope instance list). */
+    CHANGED: 'connectors:changed',
+  },
   genui: {
     // Canvas app (generate_app) pin audit. Main derives the session directory
     // path itself and validates the bundle path before appending audit.jsonl —

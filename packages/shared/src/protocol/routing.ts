@@ -344,6 +344,15 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   RPC_CHANNELS.paymentCenter.RESOLVE_ENTRY,
   RPC_CHANNELS.paymentCenter.SET_THEME,
 
+  // connectors — POO-486 U0 「连接器」market: instance state lives in the
+  // device-local store (~/.polo-ai/connectors/{accountId}.json) and the
+  // scope is derived Main-side from trusted state per call, so these never
+  // proxy to a workspace server (U2+ connect flows stay local too).
+  RPC_CHANNELS.connectors.GET,
+  RPC_CHANNELS.connectors.CONNECT,
+  RPC_CHANNELS.connectors.DISCONNECT,
+  RPC_CHANNELS.connectors.CHANGED,
+
   // genui — canvas app pin audit writes the local session directory; card
   // registration feeds the Main-owned UiCardRegistry (POO-103); the publish
   // packaging reads session-local bundle bytes (POO-104) — all of it stays on

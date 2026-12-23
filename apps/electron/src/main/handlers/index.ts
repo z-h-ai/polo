@@ -12,6 +12,7 @@ import { registerCanvasPaneHandlers } from './canvas'
 import { registerSettingsGuiHandlers } from './settings'
 import { registerTabBrowserHandlers } from './tab-browser'
 import { registerPaymentCenterHandlers } from './payment-center'
+import { registerConnectorHandlers } from './connectors'
 import { registerGenUiHandlers } from './genui'
 import { registerLocalAppHandlers } from './local-apps'
 import { registerSupportGuiHandlers } from './support'
@@ -27,6 +28,8 @@ export function registerGuiRpcHandlers(server: RpcServer, deps: HandlerDeps): vo
   registerSettingsGuiHandlers(server, deps)
   registerTabBrowserHandlers(server, deps)
   registerPaymentCenterHandlers(server, deps)
+  // POO-486 U0: connector market instance handlers (LOCAL_ONLY).
+  registerConnectorHandlers(server, deps)
   registerGenUiHandlers(server, deps)
   registerLocalAppHandlers(server, deps)
   registerSupportGuiHandlers(server, deps)
