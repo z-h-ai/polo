@@ -258,16 +258,16 @@ describe('plan (task list) at the SessionManager level (POO-481 U4)', () => {
     writeSessionJsonl(filePath, stored)
 
     // The header on disk carries the fields…
-    const header = readSessionHeader(filePath) as Record<string, unknown>
+    const header = readSessionHeader(filePath) as unknown as Record<string, unknown>
     expect(header.plan).toMatchObject({ id: plan.id, status: 'active' })
     expect(header.planProjectionRevision).toBe(4)
     // …a full load reads them back…
-    const loaded = loadSession(tmpRoot, sessionId) as Record<string, unknown>
+    const loaded = loadSession(tmpRoot, sessionId) as unknown as Record<string, unknown>
     expect((loaded.plan as PlanRecord).id).toBe(plan.id)
     expect(loaded.planProjectionRevision).toBe(4)
     // …and the cold metadata path (hydrateSessionFromDiskMetadata's input)
     // carries them so a restart hydrates the persisted copy.
-    const meta = readSessionMetadataFromRecord(filePath, tmpRoot, defaultWorkspaceSessionStorage) as Record<string, unknown>
+    const meta = readSessionMetadataFromRecord(filePath, tmpRoot, defaultWorkspaceSessionStorage) as unknown as Record<string, unknown>
     expect((meta.plan as PlanRecord).id).toBe(plan.id)
     expect(meta.planProjectionRevision).toBe(4)
   })
@@ -286,7 +286,7 @@ describe('plan (task list) at the SessionManager level (POO-481 U4)', () => {
     } as unknown as StoredSession)
 
     await updateSessionMetadata(tmpRoot, sessionId, { plan: makePlan(), planProjectionRevision: 2 })
-    const header = readSessionHeader(filePath) as Record<string, unknown>
+    const header = readSessionHeader(filePath) as unknown as Record<string, unknown>
     expect((header.plan as PlanRecord).id).toBe('plan-s1-1')
     expect(header.planProjectionRevision).toBe(2)
     // The message body is untouched (header-only write).
@@ -323,7 +323,7 @@ describe('plan (task list) at the SessionManager level (POO-481 U4)', () => {
 
     // The recovery is fire-and-forget — wait for the header write to land.
     await waitFor(() => {
-      const header = readSessionHeader(filePath) as Record<string, unknown>
+      const header = readSessionHeader(filePath) as unknown as Record<string, unknown>
       return (header.plan as PlanRecord | undefined)?.status === 'paused'
     })
 
@@ -333,7 +333,7 @@ describe('plan (task list) at the SessionManager level (POO-481 U4)', () => {
     expect(coldPlan?.revision).toBe(makePlan().revision + 1)
     // The projection revision ADVANCED past the persisted 3 and was written.
     expect((managed as { planProjectionRevision?: number }).planProjectionRevision).toBe(4)
-    const header = readSessionHeader(filePath) as Record<string, unknown>
+    const header = readSessionHeader(filePath) as unknown as Record<string, unknown>
     expect(header.planProjectionRevision).toBe(4)
     // A projection event went out (revision 4 > the pre-crash 3).
     const projection = planEvents().at(-1) as { projection?: { revision: number; plan?: PlanRecord } }
@@ -661,7 +661,7 @@ describe('plan (task list) at the SessionManager level (POO-481 U4)', () => {
       { type: 'complete' },
     ])
     await sm.sendMessage('plan-note-nolist', 'go', undefined, undefined, { invocationSource: 'desktop' })
-    const noteC = ((managedC as { messages: Array<Record<string, unknown>> }).messages || [])
+    const noteC = ((managedC as unknown as { messages: Array<Record<string, unknown>> }).messages || [])
       .find(row => row.statusType === 'turn_incomplete')
     expect(noteC).toBeDefined()
     expect(noteC?.planRemaining).toBeUndefined()

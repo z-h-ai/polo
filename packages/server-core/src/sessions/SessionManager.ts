@@ -6120,7 +6120,8 @@ export class SessionManager implements ISessionManager {
         ? {
             id: generateMessageId(),
             role: 'info',
-            // chat.plan.pausedRemaining lands with the U8 locale batch.
+            // POO-481 U4 review P0-b: chat.plan.pausedRemaining is a permanent
+            // locale key (its rendered copy persists in the session JSONL).
             content: i18n.t('chat.plan.pausedRemaining', { count: planPausedRemainingAtQuit ?? 0 }) ?? '',
             timestamp: interruptedAt,
             statusType: 'plan_paused',
@@ -15562,9 +15563,11 @@ export class SessionManager implements ISessionManager {
     // treats it as an eligible turn carrying the resume directive.
     managed.planResumeDirectivePending = true
     try {
-      // chat.plan.resumeMessage lands with the U8 locale batch; the en copy
-      // is the honest fallback until then.
-      await this.sendMessage(sessionId, i18n.t('chat.plan.resumeMessage') ?? 'Continue', undefined, undefined, { invocationSource: 'desktop' })
+      // POO-481 U4 review P0-b: the key is a permanent locale entry now (the
+      // content persists verbatim in the session JSONL — U8 would never
+      // backfill it), so i18next resolves it directly; a missing key returns
+      // the KEY, which is why an English `?? fallback` here was dead code.
+      await this.sendMessage(sessionId, i18n.t('chat.plan.resumeMessage'), undefined, undefined, { invocationSource: 'desktop' })
       return { ok: true }
     } catch (error) {
       // The resume STATE stands (the list is active; the user can send
@@ -16037,8 +16040,8 @@ export class SessionManager implements ISessionManager {
     const note: Message = {
       id: generateMessageId(),
       role: 'info',
-      // chat.plan.doneLine lands with the U8 locale batch — until then the
-      // en copy is the honest fallback (a Message content must stay a string).
+      // POO-481 U4 review P0-b: chat.plan.doneLine is a permanent locale key
+      // (a Message content must stay a string even under a bare test i18n).
       content: i18n.t('chat.plan.doneLine') ?? `Completed ${total} steps`,
       timestamp: this.monotonic(),
       statusType: 'plan_completed',
