@@ -1820,13 +1820,22 @@ export function computeFileEditAtEligibility(params: {
   return true
 }
 
+/** POO-486 P1-4: the per-turn connector visibility verdict, ONE PER FAMILY. */
+export interface ConnectorFamilyEligibility {
+  /** The Feishu trio (connector_feishu_search / fetch / put_to_library). */
+  feishu: boolean
+  /** The U1 folder trio (connector_folder_read / search / put_to_library). */
+  folder: boolean
+  /** The U3 DingTalk pair (connector_dingtalk_search / fetch). */
+  dingtalk: boolean
+  /** The U3 WeCom pair (connector_wecom_search / fetch). */
+  wecom: boolean
+}
+
 /**
- * POO-486 U2 + U1: per-turn eligibility for the connector tools
- * (connector_feishu_search / connector_feishu_fetch /
- * connector_put_to_library and the U1 folder trio
- * connector_folder_read / connector_folder_search /
- * connector_folder_put_to_library). The POO-196 matrix PLUS the connected
- * verdict:
+ * POO-486 U2 + U1 + U3, review round P1-4: per-turn eligibility for the
+ * connector tools, PER CONNECTOR FAMILY. The POO-196 matrix PLUS the family's
+ * connected verdict:
  *
  * - the same desktop/hidden/mini matrix as request_user_input — the tools
  *   ride the interactive desktop surface; messaging, automation, headless/CLI
@@ -1834,11 +1843,12 @@ export function computeFileEditAtEligibility(params: {
  * - the session must be bound to the CURRENTLY committed enterprise Product
  *   Space (the runtime fence's active space) — personal-space, unbound and
  *   drifted sessions fail closed;
- * - the session's space must have a CONNECTED connector instance — Feishu,
- *   any of the four folders, DingTalk OR WeCom (the electron bridge answers
- *   from the connector store; a probe failure reads NOT connected — never
- *   fail open). ONE visibility flag carries the group; each call re-judges
- *   its own connector behind the facade.
+ * - the family is armed ONLY when ITS connector is connected (the electron
+ *   bridge answers from the connector store; a probe failure reads NOT
+ *   connected — never fail open). The old ONE-flag form armed all ten tools
+   * whenever ANY family was connected, leaving never-connected connectors'
+ *   tools visible; visibility now follows the family. Each call still
+ *   re-judges its own connector behind the facade.
  *
  * VISIBILITY only: the facade re-judges the connection state and the project
  * binding on every call (per-call re-authorization).
@@ -1858,10 +1868,18 @@ export function computeConnectorToolsEligibility(params: {
   dingtalkConnected?: boolean
   /** POO-486 U3: the bridge's WeCom connected verdict (default false). */
   wecomConnected?: boolean
-}): boolean {
-  if (!params.feishuConnected && !params.folderConnected && !params.dingtalkConnected && !params.wecomConnected) return false
-  if (!params.sessionProductSpaceId || params.sessionProductSpaceId !== params.activeProductSpaceId) return false
-  return computeRequestUserInputEligibility(params.invocationSource, params.hidden, params.isMini, params.origin)
+}): ConnectorFamilyEligibility {
+  // The shared matrix (space binding + desktop surface) gates EVERY family;
+  // a family's flag then follows only its OWN connected verdict.
+  const matrix = Boolean(params.sessionProductSpaceId)
+    && params.sessionProductSpaceId === params.activeProductSpaceId
+    && computeRequestUserInputEligibility(params.invocationSource, params.hidden, params.isMini, params.origin)
+  return {
+    feishu: matrix && params.feishuConnected,
+    folder: matrix && (params.folderConnected ?? false),
+    dingtalk: matrix && (params.dingtalkConnected ?? false),
+    wecom: matrix && (params.wecomConnected ?? false),
+  }
 }
 
 /**
@@ -13484,17 +13502,17 @@ export class SessionManager implements ISessionManager {
       if (agent.allowProjectContext !== allowProjectContextNow) {
         agent.allowProjectContext = allowProjectContextNow
       }
-      // POO-486 U2 + U1 + U3: the connector tools ride the same per-turn
-      // matrix plus the connected verdict for THIS session's account+space
-      // (the electron bridge; a missing bridge or empty scope reads NOT
-      // connected). ONE visibility flag covers Feishu, the folders,
-      // DingTalk AND WeCom — each call re-judges its own connector behind
-      // the facade.
+      // POO-486 U2 + U1 + U3, review round P1-4: the connector tools ride the
+      // same per-turn matrix plus the PER-FAMILY connected verdicts for THIS
+      // session's account+space (the electron bridge; a missing bridge or
+      // empty scope reads NOT connected). One visibility flag PER FAMILY —
+      // Feishu / folders / DingTalk / WeCom arm independently, so a
+      // never-connected connector's tools are never visible.
       const connectorScope = {
         accountId: managed.accountId ?? getRuntimeActiveProductSpaceScope()?.accountId ?? '',
         productSpaceId: managed.productSpaceId ?? '',
       }
-      const allowConnectorToolsNow = computeConnectorToolsEligibility({
+      const connectorEligibility = computeConnectorToolsEligibility({
         invocationSource,
         hidden: managed.hidden,
         isMini: managed.systemPromptPreset === 'mini',
@@ -13514,8 +13532,17 @@ export class SessionManager implements ISessionManager {
           && !!managed.productSpaceId
           && this.connectorToolsDataPlane.wecomConnected(connectorScope),
       })
-      if (agent.allowConnectorTools !== allowConnectorToolsNow) {
-        agent.allowConnectorTools = allowConnectorToolsNow
+      if (agent.allowFeishuConnectorTools !== connectorEligibility.feishu) {
+        agent.allowFeishuConnectorTools = connectorEligibility.feishu
+      }
+      if (agent.allowFolderConnectorTools !== connectorEligibility.folder) {
+        agent.allowFolderConnectorTools = connectorEligibility.folder
+      }
+      if (agent.allowDingtalkConnectorTools !== connectorEligibility.dingtalk) {
+        agent.allowDingtalkConnectorTools = connectorEligibility.dingtalk
+      }
+      if (agent.allowWecomConnectorTools !== connectorEligibility.wecom) {
+        agent.allowWecomConnectorTools = connectorEligibility.wecom
       }
       // POO-358 (POL-379 rule 17): the WRITE visibility gate rides the shared
       // per-project capability probe (60s cache; failure answers WRITABLE —

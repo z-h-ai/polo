@@ -100,8 +100,11 @@ describe('sendMessage turn timing wiring (POO-437)', () => {
       allowGoalUpdate: false,
       allowLocalFolderAsking: false,
       allowProjectContext: false,
-      // POO-486 U2: the connector tools' per-turn visibility flag (fail closed).
-      allowConnectorTools: false,
+      // POO-486 P1-4: the connector tools' PER-FAMILY per-turn flags (fail closed).
+      allowFeishuConnectorTools: false,
+      allowFolderConnectorTools: false,
+      allowDingtalkConnectorTools: false,
+      allowWecomConnectorTools: false,
       supportsBranching: true,
       setCurrentTurnInvocationSource(_source: unknown) {},
       getModel: () => 'fake-model',

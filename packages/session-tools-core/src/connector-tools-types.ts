@@ -39,12 +39,13 @@ export const CONNECTOR_WECOM_SEARCH_TOOL_NAME = 'connector_wecom_search';
 export const CONNECTOR_WECOM_FETCH_TOOL_NAME = 'connector_wecom_fetch';
 
 /**
- * The names gated by SessionToolFilterOptions.allowConnectorTools — ONE
- * constant, mirrored by the Pi dispatcher gate (pi-agent.ts) so the copies
- * cannot drift. POO-486 U1: the folder tools join the SAME filter group —
- * one visibility flag carries the whole connector surface; each call still
- * re-judges ITS OWN connector's connection behind the facade. POO-486 U3:
- * the DingTalk and WeCom pairs join the same way.
+ * The ten connector tool names, mirrored by the Pi dispatcher gate
+ * (pi-agent.ts) so the copies cannot drift. POO-486 P1-4 (review round):
+ * VISIBILITY is per FAMILY — allowFeishuConnectorTools /
+ * allowFolderConnectorTools / allowDingtalkConnectorTools /
+ * allowWecomConnectorTools arm their own subset (see the *_TOOL_NAME_SET
+ * constants below); each call still re-judges ITS OWN connector's connection
+ * behind the facade.
  */
 export const CONNECTOR_TOOL_NAMES = [
   CONNECTOR_FEISHU_SEARCH_TOOL_NAME,
@@ -66,6 +67,13 @@ export const CONNECTOR_FEISHU_TOOL_NAME_SET: ReadonlySet<string> = new Set<strin
   CONNECTOR_FEISHU_SEARCH_TOOL_NAME,
   CONNECTOR_FEISHU_FETCH_TOOL_NAME,
   CONNECTOR_PUT_TO_LIBRARY_TOOL_NAME,
+]);
+
+/** POO-486 P1-4: the U1 folder half of the group (per-name fail-closed). */
+export const CONNECTOR_FOLDER_TOOL_NAME_SET: ReadonlySet<string> = new Set<string>([
+  CONNECTOR_FOLDER_READ_TOOL_NAME,
+  CONNECTOR_FOLDER_SEARCH_TOOL_NAME,
+  CONNECTOR_FOLDER_PUT_TO_LIBRARY_TOOL_NAME,
 ]);
 
 /** The U3 DingTalk half of the group (same per-name dispatcher message). */

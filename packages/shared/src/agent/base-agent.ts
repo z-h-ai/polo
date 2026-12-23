@@ -362,13 +362,17 @@ export abstract class BaseAgent implements AgentBackend {
    */
   allowProjectContext = false;
   /**
-   * POO-486 U2: per-turn capability flag: whether the connector_* tools
-   * (connector_feishu_search / connector_feishu_fetch /
-   * connector_put_to_library) are visible. Set by the SessionManager before
-   * each turn — ONLY turns whose session's CURRENT space has a CONNECTED
-   * Feishu instance; every other turn fails closed.
+   * POO-486 P1-4: per-turn capability flags, ONE PER CONNECTOR FAMILY: the
+   * Feishu trio / folder trio / DingTalk pair / WeCom pair are visible only
+   * on turns whose session's CURRENT space has THAT family connected. Set by
+   * the SessionManager before each turn; every other turn fails closed.
+   * (Review round: the single allowConnectorTools flag left tools of
+   * never-connected connectors visible — visibility now follows the family.)
    */
-  allowConnectorTools = false;
+  allowFeishuConnectorTools = false;
+  allowFolderConnectorTools = false;
+  allowDingtalkConnectorTools = false;
+  allowWecomConnectorTools = false;
   /**
    * POO-365 (rule 11): per-turn capability flag: whether the in-app local
    * folder confirm card may be shown. Set by the SessionManager before each

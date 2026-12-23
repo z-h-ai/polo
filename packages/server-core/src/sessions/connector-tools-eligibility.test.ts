@@ -1,10 +1,12 @@
 /**
- * POO-486 U2 + U1 — the connector tools' per-turn eligibility verdict.
+ * POO-486 U2 + U1 + U3 (review round P1-4) — the connector tools' per-turn
+ * eligibility verdict, PER CONNECTOR FAMILY.
  *
  * Pure matrix test: the whole visibility decision folds into
  * computeConnectorToolsEligibility (desktop matrix × committed-space binding
- * × connected verdict — Feishu OR any folder, one flag for the group),
- * mirroring the POO-196 project-context precedent.
+ * × EACH family's connected verdict), mirroring the POO-196 project-context
+ * precedent. The one-flag form armed ALL families whenever ANY was connected;
+ * visibility now follows the family.
  */
 
 import { describe, it, expect } from 'bun:test'
@@ -18,18 +20,18 @@ const DESKTOP = {
   origin: undefined,
 }
 
-describe('computeConnectorToolsEligibility (POO-486 U2 + U1)', () => {
-  it('arms on a desktop turn bound to the committed space with feishu connected', () => {
+describe('computeConnectorToolsEligibility (POO-486 U2 + U1 + U3, per-family)', () => {
+  it('arms ONLY the Feishu family on a feishu-connected turn', () => {
     const verdict = computeConnectorToolsEligibility({
       ...DESKTOP,
       sessionProductSpaceId: 'space-1',
       activeProductSpaceId: 'space-1',
       feishuConnected: true,
     })
-    expect(verdict).toBe(true)
+    expect(verdict).toEqual({ feishu: true, folder: false, dingtalk: false, wecom: false })
   })
 
-  it('arms on a folder-connected turn even without Feishu (U1 joins the group)', () => {
+  it('arms the folder family on a folder-connected turn WITHOUT feishu (U1)', () => {
     const verdict = computeConnectorToolsEligibility({
       ...DESKTOP,
       sessionProductSpaceId: 'space-1',
@@ -37,44 +39,44 @@ describe('computeConnectorToolsEligibility (POO-486 U2 + U1)', () => {
       feishuConnected: false,
       folderConnected: true,
     })
-    expect(verdict).toBe(true)
+    expect(verdict).toEqual({ feishu: false, folder: true, dingtalk: false, wecom: false })
   })
 
-  it('arms on a DingTalk-connected turn (U3 joins the group)', () => {
+  it('arms the DingTalk family on a dingtalk-connected turn (U3)', () => {
     const verdict = computeConnectorToolsEligibility({
       ...DESKTOP,
       sessionProductSpaceId: 'space-1',
       activeProductSpaceId: 'space-1',
       feishuConnected: false,
-      folderConnected: false,
       dingtalkConnected: true,
     })
-    expect(verdict).toBe(true)
+    expect(verdict).toEqual({ feishu: false, folder: false, dingtalk: true, wecom: false })
   })
 
-  it('arms on a WeCom-connected turn (U3 joins the group)', () => {
+  it('arms the WeCom family on a wecom-connected turn (U3)', () => {
     const verdict = computeConnectorToolsEligibility({
       ...DESKTOP,
       sessionProductSpaceId: 'space-1',
       activeProductSpaceId: 'space-1',
       feishuConnected: false,
-      folderConnected: false,
       wecomConnected: true,
     })
-    expect(verdict).toBe(true)
+    expect(verdict).toEqual({ feishu: false, folder: false, dingtalk: false, wecom: true })
   })
 
-  it('fails closed when feishu is NOT connected (the connected gate comes first)', () => {
+  it('arms several families independently when several connectors are connected', () => {
     const verdict = computeConnectorToolsEligibility({
       ...DESKTOP,
       sessionProductSpaceId: 'space-1',
       activeProductSpaceId: 'space-1',
-      feishuConnected: false,
+      feishuConnected: true,
+      folderConnected: true,
+      wecomConnected: true,
     })
-    expect(verdict).toBe(false)
+    expect(verdict).toEqual({ feishu: true, folder: true, dingtalk: false, wecom: true })
   })
 
-  it('fails closed with NO connector connected at all (feishu + folders + dingtalk + wecom idle)', () => {
+  it('fails every family closed when NOTHING is connected', () => {
     const verdict = computeConnectorToolsEligibility({
       ...DESKTOP,
       sessionProductSpaceId: 'space-1',
@@ -84,7 +86,7 @@ describe('computeConnectorToolsEligibility (POO-486 U2 + U1)', () => {
       dingtalkConnected: false,
       wecomConnected: false,
     })
-    expect(verdict).toBe(false)
+    expect(verdict).toEqual({ feishu: false, folder: false, dingtalk: false, wecom: false })
   })
 
   it('fails closed on a space drift (session bound to a space the fence no longer commits)', () => {
@@ -94,7 +96,7 @@ describe('computeConnectorToolsEligibility (POO-486 U2 + U1)', () => {
       activeProductSpaceId: 'space-2',
       feishuConnected: true,
     })
-    expect(verdict).toBe(false)
+    expect(verdict).toEqual({ feishu: false, folder: false, dingtalk: false, wecom: false })
   })
 
   it('fails closed without a session binding at all', () => {
@@ -103,7 +105,7 @@ describe('computeConnectorToolsEligibility (POO-486 U2 + U1)', () => {
       sessionProductSpaceId: null,
       activeProductSpaceId: 'space-1',
       feishuConnected: true,
-    })).toBe(false)
+    })).toEqual({ feishu: false, folder: false, dingtalk: false, wecom: false })
   })
 
   it('fails closed for messaging turns (the desktop matrix)', () => {
@@ -114,7 +116,7 @@ describe('computeConnectorToolsEligibility (POO-486 U2 + U1)', () => {
       activeProductSpaceId: 'space-1',
       feishuConnected: true,
     })
-    expect(verdict).toBe(false)
+    expect(verdict).toEqual({ feishu: false, folder: false, dingtalk: false, wecom: false })
   })
 
   it('fails closed for hidden sessions', () => {
@@ -125,6 +127,6 @@ describe('computeConnectorToolsEligibility (POO-486 U2 + U1)', () => {
       activeProductSpaceId: 'space-1',
       feishuConnected: true,
     })
-    expect(verdict).toBe(false)
+    expect(verdict).toEqual({ feishu: false, folder: false, dingtalk: false, wecom: false })
   })
 })

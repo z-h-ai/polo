@@ -76,23 +76,71 @@ describe('connector session tools (POO-486 U2 + U1 + U3)', () => {
     }
   });
 
-  it('shows the tools only when allowConnectorTools is set', () => {
-    const names = getSessionToolNames({ allowConnectorTools: true });
+  it('shows each family only when ITS flag is set (POO-486 P1-4 per-family visibility)', () => {
+    const all = getSessionToolNames({
+      allowFeishuConnectorTools: true,
+      allowFolderConnectorTools: true,
+      allowDingtalkConnectorTools: true,
+      allowWecomConnectorTools: true,
+    });
     for (const name of CONNECTOR_TOOL_NAMES) {
-      expect(names.has(name)).toBe(true);
+      expect(all.has(name)).toBe(true);
     }
-    const off = getSessionToolNames({ allowConnectorTools: false });
+    const off = getSessionToolNames({
+      allowFeishuConnectorTools: false,
+      allowFolderConnectorTools: false,
+      allowDingtalkConnectorTools: false,
+      allowWecomConnectorTools: false,
+    });
     for (const name of CONNECTOR_TOOL_NAMES) {
       expect(off.has(name)).toBe(false);
     }
   });
 
-  it('the json-schema (Pi proxy) surface respects the same gate', () => {
+  it('a family flag arms ONLY its own tools (P1-4: the one-flag leak is gone)', () => {
+    // Only Feishu connected: the Feishu trio shows, the folder trio and the
+    // DingTalk/WeCom pairs stay hidden (the old ONE-flag form exposed them).
+    const feishuOnly = getSessionToolNames({ allowFeishuConnectorTools: true });
+    expect(feishuOnly.has(CONNECTOR_FEISHU_SEARCH_TOOL_NAME)).toBe(true);
+    expect(feishuOnly.has(CONNECTOR_FEISHU_FETCH_TOOL_NAME)).toBe(true);
+    expect(feishuOnly.has(CONNECTOR_PUT_TO_LIBRARY_TOOL_NAME)).toBe(true);
+    expect(feishuOnly.has(CONNECTOR_FOLDER_READ_TOOL_NAME)).toBe(false);
+    expect(feishuOnly.has(CONNECTOR_FOLDER_SEARCH_TOOL_NAME)).toBe(false);
+    expect(feishuOnly.has(CONNECTOR_FOLDER_PUT_TO_LIBRARY_TOOL_NAME)).toBe(false);
+    expect(feishuOnly.has(CONNECTOR_DINGTALK_SEARCH_TOOL_NAME)).toBe(false);
+    expect(feishuOnly.has(CONNECTOR_DINGTALK_FETCH_TOOL_NAME)).toBe(false);
+    expect(feishuOnly.has(CONNECTOR_WECOM_SEARCH_TOOL_NAME)).toBe(false);
+    expect(feishuOnly.has(CONNECTOR_WECOM_FETCH_TOOL_NAME)).toBe(false);
+
+    const folderOnly = getSessionToolNames({ allowFolderConnectorTools: true });
+    expect(folderOnly.has(CONNECTOR_FOLDER_READ_TOOL_NAME)).toBe(true);
+    expect(folderOnly.has(CONNECTOR_FOLDER_SEARCH_TOOL_NAME)).toBe(true);
+    expect(folderOnly.has(CONNECTOR_FOLDER_PUT_TO_LIBRARY_TOOL_NAME)).toBe(true);
+    expect(folderOnly.has(CONNECTOR_FEISHU_SEARCH_TOOL_NAME)).toBe(false);
+
+    const dingtalkOnly = getSessionToolNames({ allowDingtalkConnectorTools: true });
+    expect(dingtalkOnly.has(CONNECTOR_DINGTALK_SEARCH_TOOL_NAME)).toBe(true);
+    expect(dingtalkOnly.has(CONNECTOR_DINGTALK_FETCH_TOOL_NAME)).toBe(true);
+    expect(dingtalkOnly.has(CONNECTOR_FEISHU_SEARCH_TOOL_NAME)).toBe(false);
+
+    const wecomOnly = getSessionToolNames({ allowWecomConnectorTools: true });
+    expect(wecomOnly.has(CONNECTOR_WECOM_SEARCH_TOOL_NAME)).toBe(true);
+    expect(wecomOnly.has(CONNECTOR_WECOM_FETCH_TOOL_NAME)).toBe(true);
+    expect(wecomOnly.has(CONNECTOR_FEISHU_SEARCH_TOOL_NAME)).toBe(false);
+  });
+
+  it('the json-schema (Pi proxy) surface respects the same per-family gates', () => {
     const off = getToolDefsAsJsonSchema({ prefix: 'mcp__session__' }).map(def => def.name);
     for (const name of CONNECTOR_TOOL_NAMES) {
       expect(off.includes(`mcp__session__${name}`)).toBe(false);
     }
-    const on = getToolDefsAsJsonSchema({ prefix: 'mcp__session__', allowConnectorTools: true }).map(def => def.name);
+    const on = getToolDefsAsJsonSchema({
+      prefix: 'mcp__session__',
+      allowFeishuConnectorTools: true,
+      allowFolderConnectorTools: true,
+      allowDingtalkConnectorTools: true,
+      allowWecomConnectorTools: true,
+    }).map(def => def.name);
     for (const name of CONNECTOR_TOOL_NAMES) {
       expect(on.includes(`mcp__session__${name}`)).toBe(true);
     }

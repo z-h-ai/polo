@@ -279,12 +279,16 @@ export interface SessionScopedToolsOptions {
    */
   allowProjectContext?: boolean;
   /**
-   * POO-486 U2: register the Feishu connector tools ONLY on a turn whose
-   * session's CURRENT space has a CONNECTED Feishu instance. Default false —
-   * fail closed. Participates in the cache key so a connected turn and a
-   * not-connected turn never share a toolset.
+   * POO-486 P1-4 (review round): the connector tools are gated PER FAMILY —
+   * a turn sees exactly the families whose connector is connected for the
+   * session's CURRENT space (the ONE-flag form left never-connected
+   * connectors' tools visible). All four default false — fail closed — and
+   * each participates in the cache key so family flips never share a toolset.
    */
-  allowConnectorTools?: boolean;
+  allowFeishuConnectorTools?: boolean;
+  allowFolderConnectorTools?: boolean;
+  allowDingtalkConnectorTools?: boolean;
+  allowWecomConnectorTools?: boolean;
   /**
    * POO-358 (POL-379): register the two project WRITE tools
    * (upload_project_files / project_context_suggest) ONLY when the turn may
@@ -338,8 +342,11 @@ export function getSessionScopedTools(
   const allowGenerateApp = options?.allowGenerateApp ?? false;
   const allowGoalUpdate = options?.allowGoalUpdate ?? false;
   const allowProjectContext = options?.allowProjectContext ?? false;
-  // POO-486 U2: the Feishu connector tools' per-turn flag (cache key part).
-  const allowConnectorTools = options?.allowConnectorTools ?? false;
+  // POO-486 P1-4: the four connector-family per-turn flags (cache key parts).
+  const allowFeishuConnectorTools = options?.allowFeishuConnectorTools ?? false;
+  const allowFolderConnectorTools = options?.allowFolderConnectorTools ?? false;
+  const allowDingtalkConnectorTools = options?.allowDingtalkConnectorTools ?? false;
+  const allowWecomConnectorTools = options?.allowWecomConnectorTools ?? false;
   const projectFilesWritable = options?.projectFilesWritable ?? true;
   // POO-450 (U6): the file-editor tools' per-turn armed flag (cache key part).
   const allowFileEditAt = options?.allowFileEditAt ?? false;
@@ -352,7 +359,7 @@ export function getSessionScopedTools(
   // Catalog signature in the cache key: a catalog change (third-party install)
   // must rebuild the toolset so render_ui's description reflects it.
   const renderUiCatalogKey = renderUiCatalog.map(d => d.type).join(',');
-  const cacheKey = `${sessionId}::${sessionPath}::rui-${allowRequestUserInput ? '1' : '0'}::gui-${allowRenderUi ? '1' : '0'}::gap-${allowGenerateApp ? '1' : '0'}::goal-${allowGoalUpdate ? '1' : '0'}::pctx-${allowProjectContext ? '1' : '0'}::cnt-${allowConnectorTools ? '1' : '0'}::pfw-${projectFilesWritable ? '1' : '0'}::fea-${allowFileEditAt ? '1' : '0'}::host-${allowHostTools ? '1' : '0'}::cat-${renderUiCatalogKey}`;
+  const cacheKey = `${sessionId}::${sessionPath}::rui-${allowRequestUserInput ? '1' : '0'}::gui-${allowRenderUi ? '1' : '0'}::gap-${allowGenerateApp ? '1' : '0'}::goal-${allowGoalUpdate ? '1' : '0'}::pctx-${allowProjectContext ? '1' : '0'}::cntf-${allowFeishuConnectorTools ? '1' : '0'}::cntd-${allowFolderConnectorTools ? '1' : '0'}::cntdk-${allowDingtalkConnectorTools ? '1' : '0'}::cntw-${allowWecomConnectorTools ? '1' : '0'}::pfw-${projectFilesWritable ? '1' : '0'}::fea-${allowFileEditAt ? '1' : '0'}::host-${allowHostTools ? '1' : '0'}::cat-${renderUiCatalogKey}`;
 
   // Return cached tools if available, but always create a fresh MCP server wrapper
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -462,7 +469,10 @@ export function getSessionScopedTools(
       allowGenerateApp,
       allowGoalUpdate,
       allowProjectContext,
-      allowConnectorTools,
+      allowFeishuConnectorTools,
+      allowFolderConnectorTools,
+      allowDingtalkConnectorTools,
+      allowWecomConnectorTools,
       projectFilesWritable,
       allowHostTools,
     })

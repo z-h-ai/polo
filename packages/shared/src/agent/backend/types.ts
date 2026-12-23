@@ -884,14 +884,16 @@ export interface AgentBackend {
   allowProjectContext: boolean;
 
   /**
-   * POO-486 U2: per-turn capability flag: whether the connector_* tools
-   * (connector_feishu_search / connector_feishu_fetch /
-   * connector_put_to_library) are visible. Set by the session layer before
-   * each turn — ONLY turns whose session's CURRENT space has a CONNECTED
-   * Feishu instance (and the desktop matrix holds). Every other turn fails
-   * closed without it.
+   * POO-486 P1-4: per-turn capability flags, ONE PER CONNECTOR FAMILY (the
+   * Feishu trio / folder trio / DingTalk pair / WeCom pair). Set by the
+   * session layer before each turn — a family's tools are visible ONLY on
+   * turns whose session's CURRENT space has THAT family connected (and the
+   * desktop matrix holds). Every other turn fails closed without them.
    */
-  allowConnectorTools: boolean;
+  allowFeishuConnectorTools: boolean;
+  allowFolderConnectorTools: boolean;
+  allowDingtalkConnectorTools: boolean;
+  allowWecomConnectorTools: boolean;
 
   /**
    * POO-365: per-turn capability flag (rule 11): whether the in-app local
