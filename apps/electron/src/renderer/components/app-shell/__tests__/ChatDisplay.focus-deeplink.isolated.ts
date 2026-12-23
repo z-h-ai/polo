@@ -135,9 +135,9 @@ describe('POO-467 E2E BUG-1 deep-link focus landing', () => {
     await act(async () => {
       view = render(h(ChatDisplay, { ...props(session), messagesLoading: true, focusMessageId: 'm3', onFocusMessageHandled: handled }))
     })
-    // Transcript arrives (the first-open lazy load completing). A MID-transcript
-    // target keeps the center contract (the last turn's end contract has its
-    // own case below), so the landing scroll rides the turn itself.
+    // Transcript arrives (the first-open lazy load completing). Every target
+    // rides the turn itself (block:'start' head-aligned landing), so the
+    // landing scroll targets the turn wrapper.
     await act(async () => {
       view.rerender(h(ChatDisplay, { ...props(session), messagesLoading: false, focusMessageId: 'm3', onFocusMessageHandled: handled }))
     })
@@ -202,37 +202,35 @@ describe('POO-467 E2E BUG-1 deep-link focus landing', () => {
     expect(scrollCalls.filter(el => el.textContent !== '').length).toBe(0)
   }, 12000)
 
-  it('12-23 real-machine repro: a LAST-turn focus lands bottom-aligned (block:end); a mid-transcript focus stays centered', async () => {
-    // The notification entry points at the event that just happened — the
-    // transcript's last turn. block:'center' left a tall turn's tail below
-    // the fold with the「跳到最新」pill floating mid-reply; the last turn
-    // must land like jump-to-latest (block:'end'), older targets stay 'center'.
+  it('12-23 user follow-up: the landing spot is the USER message before the reply — context visible, reply reads downward (block:start)', async () => {
+    // Notification reading is start-to-finish: the event points at the reply
+    // turn, but the landing must step back onto the user's own message so it
+    // stays visible as the context, with the reply unrolling directly below.
+    // Landing at the bottom (the first real-machine fix) showed only the
+    // reply's tail and made the user hunt back up for their question — the
+    // exact opposite of the reading flow. Landing on the bare reply turn
+    // (the second fix) showed the answer without the question.
     const session = sessionWith('lastturn', 6)
     const handled = mock(() => {})
     let view!: ReturnType<typeof render>
     await act(async () => {
       view = render(h(ChatDisplay, { ...props(session), focusMessageId: 'm5', onFocusMessageHandled: handled }))
     })
-    // The pending focus intent suppresses the bottom-follow, so the landing
-    // scroll is the only scrollIntoView of this mount — and for a last-turn
-    // target it rides the transcript-end anchor (jump-to-latest's own move,
-    // flush to the bottom; the turn's block:'end' stranded a 40px gap that
-    // kept the pill alive).
+    // m5 is the reply; its preceding turn m4 is the user message that asked
+    // for it — the landing scroll rides THAT turn (block:'start').
     expect(scrollCalls.length).toBe(1)
-    expect(scrollOptions.at(-1)).toEqual({ behavior: 'smooth' })
-    expect(scrollCalls.at(-1)?.textContent).toBe('')
+    expect(scrollOptions.at(-1)?.block).toBe('start')
+    expect(scrollCalls.at(-1)?.textContent).toContain('message 4')
     await tick(1400)
     expect(handled.mock.calls.length).toBe(1)
 
-    // A mid-transcript target (a seen entry in a conversation that kept
-    // moving) keeps the center contract.
+    // Same contract for an older seen entry: m1's asker is m0.
     scrollOptions.length = 0
     scrollCalls.length = 0
     await act(async () => {
       view.rerender(h(ChatDisplay, { ...props(session), focusMessageId: 'm1', onFocusMessageHandled: handled }))
     })
-    const midWrapper = lastContentTarget()
-    expect(midWrapper).toBeDefined()
-    expect(scrollOptions.at(-1)?.block).toBe('center')
+    expect(scrollOptions.at(-1)?.block).toBe('start')
+    expect(scrollCalls.at(-1)?.textContent).toContain('message 0')
   }, 12000)
 })
