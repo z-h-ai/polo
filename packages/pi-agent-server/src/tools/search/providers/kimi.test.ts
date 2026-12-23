@@ -11,23 +11,24 @@ afterEach(() => {
 });
 
 describe('buildKimiSearchPayload', () => {
-  it('builds the provider-native payload without recency', () => {
+  it('builds the provider-native payload with a 25s provider-side timeout', () => {
     const payload = buildKimiSearchPayload('bun test runner', 5);
 
-    expect(payload).toEqual({ text_query: 'bun test runner', limit: 5, include_content: false });
-    expect(payload.time_window).toBeUndefined();
+    expect(payload).toEqual({ text_query: 'bun test runner', limit: 5, include_content: false, timeout_seconds: 25 });
+    expect(payload.timeout_seconds).toBeLessThan(30); // client aborts at 30s
   });
 
-  it('adds the time_window start for each recency window', () => {
+  it('never sends a time window: the basic endpoint ignores time filtering (search_pro parameter)', () => {
     setSystemTime(new Date('2026-12-23T10:00:00'));
 
-    expect(buildKimiSearchPayload('q', 5, 'oneDay').time_window).toEqual({ start: '2026-12-22' });
-    expect(buildKimiSearchPayload('q', 5, 'oneWeek').time_window).toEqual({ start: '2026-12-16' });
-    expect(buildKimiSearchPayload('q', 5, 'oneMonth').time_window).toEqual({ start: '2026-11-23' });
-    expect(buildKimiSearchPayload('q', 5, 'oneYear').time_window).toEqual({ start: '2025-12-23' });
+    for (const recency of ['oneDay', 'oneWeek', 'oneMonth', 'oneYear'] as const) {
+      const payload = buildKimiSearchPayload('q', 5, recency);
+      expect(payload).not.toHaveProperty('time_window');
+      expect(JSON.stringify(payload)).not.toContain('time_window');
+    }
   });
 
-  it('keeps text_query untouched by recency (window is a separate field)', () => {
+  it('keeps text_query untouched by recency (the window is not applied at all)', () => {
     setSystemTime(new Date('2026-12-23T10:00:00'));
 
     const payload = buildKimiSearchPayload('kimi docs', 3, 'oneMonth');

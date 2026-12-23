@@ -129,23 +129,82 @@ describe('ManagedSearchProvider', () => {
     expect(results).toHaveLength(1);
   });
 
-  it('does not attempt the backup on definitive verdicts (billing decline)', async () => {
-    const { requests } = captureFetch(() => new Response('POLO_INSUFFICIENT_CREDIT: balance', { status: 402 }));
+  it('does not attempt the backup on definitive verdicts (billing decline) and surfaces the localized insufficient-credit reason', async () => {
+    const { requests } = captureFetch(() => new Response('POLO_INSUFFICIENT_CREDIT: Insufficient balance. Recharge to continue.', { status: 402 }));
     const provider = new ManagedSearchProvider(PROXY_CONFIG);
 
-    await expect(provider.search('q', 5)).rejects.toThrow('Search is unavailable');
+    let thrown: unknown;
+    try {
+      await provider.search('q', 5);
+    } catch (error) {
+      thrown = error;
+    }
+    const message = thrown instanceof Error ? thrown.message : String(thrown);
 
     expect(requests).toHaveLength(1);
     expect(requests[0]?.body.model).toBe('deepseek-web-search');
+    // POO-488 review P1-B: the sentinel's localized reason rides into the
+    // error text; the sentinel prefix itself never leaks.
+    expect(message).toContain('Insufficient balance. Recharge to continue.');
+    expect(message).not.toContain('POLO_');
   });
 
-  it('does not attempt the backup on access rejection', async () => {
-    const { requests } = captureFetch(() => new Response('Unauthorized', { status: 401 }));
+  it('keeps the fallback billing text for a 402 without the sentinel', async () => {
+    captureFetch(() => new Response('{"error":{"message":"quota exceeded"}}', { status: 402 }));
+    const provider = new ManagedSearchProvider(PROXY_CONFIG);
+
+    await expect(provider.search('q', 5)).rejects.toThrow('search is not covered by the current billing');
+  });
+
+  it('does not attempt the backup on the in-flight ceiling (409)', async () => {
+    const { requests } = captureFetch(() => new Response('in flight', { status: 409 }));
+    const provider = new ManagedSearchProvider(PROXY_CONFIG);
+
+    await expect(provider.search('q', 5)).rejects.toThrow('search is busy');
+
+    expect(requests).toHaveLength(1);
+  });
+
+  it('attempts the backup on access rejection (401 is not definitive)', async () => {
+    const { requests } = captureFetch((request, attempt) =>
+      attempt === 1 ? new Response('Unauthorized', { status: 401 }) : resultsResponse(),
+    );
+    const provider = new ManagedSearchProvider(PROXY_CONFIG);
+
+    const results = await provider.search('q', 5);
+
+    expect(requests).toHaveLength(2);
+    expect(requests.map(r => r.body.model)).toEqual(['deepseek-web-search', 'kimi-web-search']);
+    expect(results).toHaveLength(1);
+    expect(provider.lastSearchNote).toContain('backup channel');
+  });
+
+  it('attempts the backup on 403 and reports both channels when both refuse', async () => {
+    const { requests } = captureFetch(() => new Response('Forbidden', { status: 403 }));
     const provider = new ManagedSearchProvider(PROXY_CONFIG);
 
     await expect(provider.search('q', 5)).rejects.toThrow('not authorized');
 
-    expect(requests).toHaveLength(1);
+    expect(requests).toHaveLength(2);
+    expect(requests.map(r => r.body.model)).toEqual(['deepseek-web-search', 'kimi-web-search']);
+  });
+
+  it('notes that the time window was not applied when a recency request lands on the kimi backup', async () => {
+    const { requests } = captureFetch((request, attempt) =>
+      attempt === 1 ? new Response('boom', { status: 502 }) : resultsResponse(),
+    );
+    const provider = new ManagedSearchProvider(PROXY_CONFIG);
+
+    const results = await provider.search('q', 5, 'oneWeek');
+
+    expect(requests).toHaveLength(2);
+    // POO-488 review P1-C: the kimi basic channel never receives a time
+    // window; the note must say the requested window was not applied.
+    expect(requests[1]?.body.model).toBe('kimi-web-search');
+    expect(requests[1]?.body.payload).toEqual({ text_query: 'q', limit: 5, include_content: false, timeout_seconds: 25 });
+    expect(provider.lastSearchNote).toContain('backup channel');
+    expect(provider.lastSearchNote).toContain('time window was not applied');
+    expect(results).toHaveLength(1);
   });
 
   it('throws an aggregated model-facing error when both channels fail, without codes or URLs', async () => {

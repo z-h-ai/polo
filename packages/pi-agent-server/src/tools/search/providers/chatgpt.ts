@@ -62,6 +62,9 @@ export function extractChatGptAccountId(accessToken: string): string | null {
 export class ChatGPTBackendSearchProvider implements WebSearchProvider {
   name = 'ChatGPT';
 
+  /** POO-488 review P1-D: the backend web_search tools have no time filter. */
+  supportsRecency = false;
+
   constructor(
     private accessToken: string,
     private accountId: string,

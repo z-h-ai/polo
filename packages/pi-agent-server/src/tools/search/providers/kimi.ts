@@ -6,25 +6,32 @@
  * I/O here — transport lives in the managed search proxy provider.
  *
  * Payload contract (gateway passes it through untouched):
- *   { text_query, limit, include_content: false }
- * Recency is expressed as a `time_window: { start }` object (ISO date).
+ *   { text_query, limit, include_content: false, timeout_seconds: 25 }
+ * POO-488 review P1-C: the basic endpoint does NOT apply a time window (time
+ * filtering is a search_pro parameter this channel does not take), so recency
+ * is never assembled here — the managed proxy provider notes the degradation
+ * when a recency request lands on this channel. `timeout_seconds` stays below
+ * the client's 30s abort so an abandoned search stops costing on the
+ * provider side.
  *
  * Response items are read from the first result array found among the common
  * container keys (`data`, `results`, `search_results`, `result`, `items`) and
  * mapped as title/url → title/url, summary|snippet → description, plus the
- * optional date/authority/siteName enrichment fields.
+ * optional date/siteName enrichment fields.
  */
 
 import type { SearchRecency, WebSearchResult } from '../types.ts';
-import { recencyCutoffDate } from './deepseek.ts';
 
 export const KIMI_SEARCH_MODEL = 'kimi-web-search';
+
+/** Provider-side search timeout; must stay below the client's 30s abort. */
+export const KIMI_SEARCH_TIMEOUT_SECONDS = 25;
 
 export interface KimiSearchPayload {
   text_query: string;
   limit: number;
   include_content: false;
-  time_window?: { start: string };
+  timeout_seconds: number;
 }
 
 export function buildKimiSearchPayload(
@@ -32,9 +39,11 @@ export function buildKimiSearchPayload(
   count: number,
   recency?: SearchRecency,
 ): KimiSearchPayload {
-  const payload: KimiSearchPayload = { text_query: query, limit: count, include_content: false };
-  if (recency) payload.time_window = { start: recencyCutoffDate(recency) };
-  return payload;
+  // `recency` is deliberately ignored: the basic endpoint silently ignores
+  // time filtering, and sending a window that never applies would lie to the
+  // caller about result freshness.
+  void recency;
+  return { text_query: query, limit: count, include_content: false, timeout_seconds: KIMI_SEARCH_TIMEOUT_SECONDS };
 }
 
 const RESULT_CONTAINERS = ['data', 'results', 'search_results', 'result', 'items'] as const;

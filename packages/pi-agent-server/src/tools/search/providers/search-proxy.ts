@@ -8,10 +8,13 @@
  * fixed price per admitted request.
  *
  * Failover: the DeepSeek channel is primary; on a retryable failure the Kimi
- * channel is attempted once. Definitive verdicts (access rejected, billing
- * declined, in-flight limit) are identical on both channels — same capability,
- * same wallet — so they skip the backup attempt. When both channels fail the
- * error propagates to the tool's existing fallback chain (DuckDuckGo).
+ * channel is attempted once. Definitive verdicts (billing declined, in-flight
+ * limit) are identical on both channels — same capability, same wallet — so
+ * they skip the backup attempt. 401/403 are NOT definitive (POO-488 review
+ * P1-A): a provider key rollover or a gateway guard rejection cannot be told
+ * apart from a channel-specific refusal, failing a search request refunds
+ * nothing, so they still try the backup. When both channels fail the error
+ * propagates to the tool's existing fallback chain (DuckDuckGo).
  *
  * Error text is model-facing: no error codes, no field names, no URLs.
  */
@@ -53,12 +56,37 @@ class ManagedSearchChannelError extends Error {
 }
 
 function channelFailure(status: number): ManagedSearchChannelError {
-  // Definitive verdicts: the same capability and wallet answer for the backup
-  // channel, so retrying there cannot change the outcome.
-  if (status === 401 || status === 403) return new ManagedSearchChannelError(false, 'the search request was not authorized');
+  // Definitive verdicts: the same wallet and the same in-flight wallet ceiling
+  // answer for the backup channel, so retrying there cannot change the outcome.
+  // Everything else — including 401/403, whose gateway cause (provider key
+  // rollover vs guard rejection) a backup channel can genuinely survive —
+  // fails over (POO-488 review P1-A).
   if (status === 402) return new ManagedSearchChannelError(false, 'search is not covered by the current billing');
   if (status === 409) return new ManagedSearchChannelError(false, 'search is busy, try again shortly');
+  if (status === 401 || status === 403) return new ManagedSearchChannelError(true, 'the search request was not authorized');
   return new ManagedSearchChannelError(true, 'the search channel is temporarily unavailable');
+}
+
+/**
+ * POO-488 review P1-B: the local credential proxy rejects billing declines
+ * with a `POLO_INSUFFICIENT_CREDIT: <localized reason>` body (the same copy
+ * the host's existing insufficient-credit interception shows). Surface the
+ * reason text itself — never the sentinel prefix — so the model sees the
+ * balance context; a gateway-side 402 without the sentinel keeps the generic
+ * fallback text.
+ */
+async function insufficientCreditMessage(response: Response): Promise<string> {
+  const FALLBACK = 'search is not covered by the current billing';
+  try {
+    const body = await response.text();
+    const marker = 'POLO_INSUFFICIENT_CREDIT:';
+    const at = body.indexOf(marker);
+    if (at >= 0) {
+      const reason = body.slice(at + marker.length).trim().replace(/\s+/g, ' ').slice(0, 300);
+      if (reason) return reason;
+    }
+  } catch { /* an unreadable body keeps the fallback text */ }
+  return FALLBACK;
 }
 
 async function requestChannel(
@@ -86,7 +114,11 @@ async function requestChannel(
   } catch {
     throw new ManagedSearchChannelError(true, 'the search channel did not answer in time');
   }
-  if (!response.ok) throw channelFailure(response.status);
+  if (!response.ok) {
+    const failure = channelFailure(response.status);
+    if (response.status === 402) failure.message = await insufficientCreditMessage(response);
+    throw failure;
+  }
   let data: unknown;
   try {
     data = await response.json();
@@ -100,6 +132,11 @@ async function requestChannel(
 
 export class ManagedSearchProvider implements WebSearchProvider {
   name = 'Managed Search';
+
+  /** POO-488 review P1-D: the primary DeepSeek channel applies the recency
+   * window via the `after:` query operator; the Kimi backup does not (the
+   * degradation note says so when it serves). */
+  supportsRecency = true;
 
   /**
    * Note describing the primary→backup degradation of the LAST search() call;
@@ -128,7 +165,13 @@ export class ManagedSearchProvider implements WebSearchProvider {
     for (const backup of backups) {
       try {
         const results = await requestChannel(backup, url, this.credentialProxy.capability, query, count, recency);
-        this.lastSearchNote = 'The primary search channel was unavailable, so these results came from the backup channel.';
+        // POO-488 review P1-C: the Kimi basic channel cannot apply a time
+        // window (time filtering is a search_pro parameter it does not take),
+        // so a recency request that lands on the backup must say so instead
+        // of implying fresh results.
+        this.lastSearchNote = recency && backup.model === KIMI_SEARCH_MODEL
+          ? 'The primary search channel was unavailable, so these results came from the backup channel; the requested time window was not applied because the backup channel does not support time filtering.'
+          : 'The primary search channel was unavailable, so these results came from the backup channel.';
         return results;
       } catch (error) {
         failures.push(`${backup.model}: ${error instanceof Error ? error.message : String(error)}`);

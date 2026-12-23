@@ -125,6 +125,60 @@ describe('createSearchTool', () => {
     expect(capturedRecency).toBeUndefined();
   });
 
+  it('says the time window was not applied when the serving provider cannot filter by time', async () => {
+    const provider: WebSearchProvider = {
+      name: 'OpenAI',
+      supportsRecency: false,
+      async search() {
+        return [{ title: 'Maybe stale', url: 'https://example.com/x', description: 'desc' }];
+      },
+    };
+
+    const tool = createSearchTool(provider);
+    const withRecency = await tool.execute('tool-recency', { query: 'latest news', recency: 'oneWeek' });
+    const text = (withRecency.content[0] as any).text as string;
+    expect(text).toContain('The requested time window could not be applied: OpenAI does not support recency filtering.');
+
+    // No recency requested → no honesty note.
+    const withoutRecency = await tool.execute('tool-plain', { query: 'latest news' });
+    expect(((withoutRecency.content[0] as any).text as string)).not.toContain('time window');
+
+    // Provider that supports recency (managed search) → no note either.
+    const capable: WebSearchProvider = {
+      name: 'Managed Search',
+      supportsRecency: true,
+      async search() {
+        return [{ title: 'Fresh', url: 'https://example.com/fresh', description: 'desc' }];
+      },
+    };
+    const capableResult = await createSearchTool(capable).execute('tool-capable', { query: 'latest news', recency: 'oneWeek' });
+    expect(((capableResult.content[0] as any).text as string)).not.toContain('time window');
+  });
+
+  it('notes the unapplied time window on the fallback provider when the primary fails', async () => {
+    const provider: WebSearchProvider = {
+      name: 'Managed Search',
+      supportsRecency: true,
+      async search() {
+        throw new Error('channels down');
+      },
+    };
+    const fallbackProvider: WebSearchProvider = {
+      name: 'DuckDuckGo',
+      supportsRecency: false,
+      async search() {
+        return [{ title: 'DDG hit', url: 'https://ddg.example/hit', description: 'ok' }];
+      },
+    };
+
+    const tool = createSearchTool(provider, fallbackProvider);
+    const result = await tool.execute('tool-fallback-recency', { query: 'latest news', recency: 'oneDay' });
+
+    const text = (result.content[0] as any).text as string;
+    expect(text).toContain('automatically fell back to DuckDuckGo');
+    expect(text).toContain('The requested time window could not be applied: DuckDuckGo does not support recency filtering.');
+  });
+
   it('formats date, site name, and authority only when present', async () => {
     const provider: WebSearchProvider = {
       name: 'Managed Search',

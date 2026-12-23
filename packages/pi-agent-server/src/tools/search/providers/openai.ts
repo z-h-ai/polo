@@ -29,6 +29,9 @@ export interface ResponsesApiSearchConfig {
 export class ResponsesApiSearchProvider implements WebSearchProvider {
   name: string;
 
+  /** POO-488 review P1-D: the built-in web_search tool has no time filter. */
+  supportsRecency = false;
+
   constructor(private config: ResponsesApiSearchConfig) {
     this.name = config.displayName || deriveDisplayName(config.apiBase);
   }

@@ -203,6 +203,9 @@ async function searchDDGLite(query: string, count: number): Promise<WebSearchRes
 export class DDGSearchProvider implements WebSearchProvider {
   name = 'DuckDuckGo';
 
+  /** POO-488 review P1-D: the DDG endpoints used here have no time filter. */
+  supportsRecency = false;
+
   async search(query: string, count: number): Promise<WebSearchResult[]> {
     const failurePath: string[] = [];
 

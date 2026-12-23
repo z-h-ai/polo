@@ -24,6 +24,9 @@ interface GroundingMetadata {
 export class GoogleSearchProvider implements WebSearchProvider {
   name = 'Google';
 
+  /** POO-488 review P1-D: grounding requests carry no time filter here. */
+  supportsRecency = false;
+
   constructor(
     private apiKey: string,
     private apiBase: string = API_BASE,

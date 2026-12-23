@@ -71,6 +71,19 @@ function formatErrorSnippet(message: string, max = 180): string {
   return compact.length > max ? `${compact.slice(0, max - 1)}…` : compact;
 }
 
+/**
+ * POO-488 review P1-D: a recency request served by a provider that cannot
+ * filter by time must say so instead of implying fresh results.
+ */
+function recencyNotAppliedNote(providerName: string): string {
+  return `The requested time window could not be applied: ${providerName} does not support recency filtering.`;
+}
+
+function joinNotes(...notes: Array<string | undefined>): string | undefined {
+  const merged = notes.filter((note): note is string => !!note).join(' ');
+  return merged.length > 0 ? merged : undefined;
+}
+
 export function createSearchTool(
   provider: WebSearchProvider,
   fallbackProvider: WebSearchProvider = new DDGSearchProvider(),
@@ -89,7 +102,10 @@ export function createSearchTool(
 
       try {
         const results = await provider.search(query, count, recency);
-        return formatResults(query, provider.name, results, provider.lastSearchNote);
+        const recencyNote = recency && provider.supportsRecency === false
+          ? recencyNotAppliedNote(provider.name)
+          : undefined;
+        return formatResults(query, provider.name, results, joinNotes(provider.lastSearchNote, recencyNote));
       } catch (err) {
         const primaryMsg = err instanceof Error ? err.message : String(err);
 
@@ -97,11 +113,17 @@ export function createSearchTool(
         if (canFallback) {
           try {
             const fallbackResults = await fallbackProvider.search(query, count);
+            const fallbackRecencyNote = recency && fallbackProvider.supportsRecency === false
+              ? recencyNotAppliedNote(fallbackProvider.name)
+              : undefined;
             return formatResults(
               query,
               fallbackProvider.name,
               fallbackResults,
-              `Primary search provider (${provider.name}) failed (${formatErrorSnippet(primaryMsg)}), automatically fell back to ${fallbackProvider.name}.`,
+              joinNotes(
+                `Primary search provider (${provider.name}) failed (${formatErrorSnippet(primaryMsg)}), automatically fell back to ${fallbackProvider.name}.`,
+                fallbackRecencyNote,
+              ),
             );
           } catch (fallbackErr) {
             const fallbackMsg = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
