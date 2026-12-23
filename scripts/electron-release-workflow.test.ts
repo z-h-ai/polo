@@ -71,6 +71,53 @@ describe("Electron release workflow boundaries", () => {
     expect(recovery).not.toContain("zeabur");
   });
 
+  it("only lets tags issued by the release lane issuer into preflight and recovery (POO-466)", () => {
+    const preflight = release.slice(
+      release.indexOf("  preflight:"),
+      release.indexOf("  build:"),
+    );
+    const preflightLaneCheck = preflight.indexOf("release-lane-check.ts check");
+    expect(preflightLaneCheck).toBeGreaterThan(-1);
+    // The gate compares the pushed tag's commit against refs/release/lane.
+    expect(preflight).toContain('release-lane-check.ts check \\\n            --tag "$GITHUB_REF_NAME"');
+    expect(preflight).toContain('--commit "$GITHUB_SHA"');
+    // It runs after bun setup so the script can execute.
+    expect(preflight.indexOf("oven-sh/setup-bun@v2")).toBeGreaterThan(-1);
+    expect(preflightLaneCheck).toBeGreaterThan(
+      preflight.indexOf("oven-sh/setup-bun@v2"),
+    );
+    expect(preflightLaneCheck).toBeGreaterThan(
+      preflight.indexOf("actions/checkout@v4"),
+    );
+    const recovery = release.slice(
+      release.indexOf("  recover-draft:"),
+      release.indexOf("  production:"),
+    );
+    const recoveryLaneCheck = recovery.indexOf("release-lane-check.ts check");
+    expect(recoveryLaneCheck).toBeGreaterThan(-1);
+    // Recovery re-proves the same invariant against the input recover_commit.
+    expect(recovery).toContain('release-lane-check.ts check \\\n            --tag "$RELEASE_TAG"');
+    expect(recovery).toContain('--commit "$RELEASE_COMMIT"');
+    // The anchors must be there for the ordering below to mean anything, and
+    // the gate needs the checkout (git) and bun the same way preflight does.
+    for (const anchor of [
+      "Validate immutable Draft recovery target",
+      "Download and strictly validate existing Draft assets",
+      "actions/checkout@v4",
+      "oven-sh/setup-bun@v2",
+    ]) {
+      expect(recovery.indexOf(anchor)).toBeGreaterThan(-1);
+    }
+    expect(recoveryLaneCheck).toBeGreaterThan(
+      recovery.indexOf("Validate immutable Draft recovery target"),
+    );
+    expect(recoveryLaneCheck).toBeGreaterThan(recovery.indexOf("oven-sh/setup-bun@v2"));
+    expect(recoveryLaneCheck).toBeGreaterThan(recovery.indexOf("actions/checkout@v4"));
+    expect(recoveryLaneCheck).toBeLessThan(
+      recovery.indexOf("Download and strictly validate existing Draft assets"),
+    );
+  });
+
   it("uses the explicit create command when snapshotting a newly assembled Draft", () => {
     const draftIdentity = release.slice(
       release.indexOf("Snapshot approved immutable Draft identity"),
