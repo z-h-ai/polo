@@ -1502,6 +1502,14 @@ interface ManagedSession {
    * must not delete a real message an internal send never created.
    */
   lastSentInternalContinuation?: GoalInternalContinuationMeta
+  /**
+   * POO-481 U4 review follow-up: the one-shot plan resume directive of the
+   * LAST send, part of the auth-retry snapshot like the parameters above —
+   * an auth retry of a「继续」turn must retry WITH the directive, otherwise
+   * the resume send degrades to a plain one and loses the
+   * resume_after_user_stop reminder.
+   */
+  lastSentPlanResumeDirective?: boolean
   // Flag to prevent infinite retry loops (reset at start of each sendMessage)
   authRetryAttempted?: boolean
   // Flag indicating auth retry is in progress (to prevent complete handler from interfering)
@@ -13970,6 +13978,9 @@ export class SessionManager implements ISessionManager {
     // no supplement binding), and the cleanup below must not delete a real
     // user message that the failed send never created.
     managed.lastSentInternalContinuation = internalContinuation
+    // POO-481 review follow-up: the one-shot plan resume directive rides the
+    // same snapshot — an auth retry of a「继续」send replays the directive too.
+    managed.lastSentPlanResumeDirective = planResumeDirective
 
     // Capture the generation to detect if a new request supersedes this one.
     // This prevents the finally block from clobbering state when a follow-up message arrives.
@@ -15319,6 +15330,15 @@ export class SessionManager implements ISessionManager {
       }
     }
 
+    // POO-481 U4 re-review (E3 narrowing): read BEFORE the assignment below —
+    // a SECOND Stop on the SAME turn enters with stopRequested already true
+    // (the first Stop set it), while the FIRST Stop of any later turn enters
+    // with false (the turn end resets it). Only the same-turn re-stop keeps
+    // the plan_paused marker shape; a later unrelated turn's Stop takes the
+    // plain response_interrupted path (plan §6: otherwise leave things as
+    // they were).
+    const reStopSameTurn = managed.stopRequested === true
+
     // Signal intent to stop - let the event loop drain remaining events before clearing isProcessing
     // This prevents losing in-flight messages after soft interrupt
     managed.stopRequested = true
@@ -15370,6 +15390,11 @@ export class SessionManager implements ISessionManager {
     // there is nothing left to re-pause, but degrading the tail marker to
     // response_interrupted would flip the transcript affordance from「继续」
     // to「重新发送」mid-pause.
+    // POO-481 U4 re-review (E3 narrowing): this re-stop exemption is scoped to
+    // the SAME turn (reStopSameTurn). A later unrelated turn whose list is
+    // still paused(user_stop) does NOT re-emit plan_paused — its Stop marks
+    // the plain response_interrupted (「重新发送」), per plan §6 the paused
+    // list itself is left untouched.
     let planPausedByStop = false
     let planPausedRemaining: number | undefined
     if (!silent && managed.goalRuntime?.turn === undefined && managed.plan && hasUncompletedItems(managed.plan.items)) {
@@ -15379,7 +15404,7 @@ export class SessionManager implements ISessionManager {
           planPausedByStop = true
           planPausedRemaining = countRemainingPlanItems(paused.items)
         }
-      } else if (managed.plan.status === 'paused' && managed.plan.pauseReason === 'user_stop') {
+      } else if (reStopSameTurn && managed.plan.status === 'paused' && managed.plan.pauseReason === 'user_stop') {
         planPausedByStop = true
         planPausedRemaining = countRemainingPlanItems(managed.plan.items)
       }
@@ -15767,6 +15792,10 @@ export class SessionManager implements ISessionManager {
         // no user message, so there is nothing to remove — and the cleanup
         // below must never delete the user's real last message instead.
         const retryInternalContinuation = managed.lastSentInternalContinuation
+        // POO-481 review follow-up: the「继续」turn's directive rides the retry
+        // as well — without it the replayed send resolves as a plain turn and
+        // the resume_after_user_stop reminder is lost.
+        const retryPlanResumeDirective = managed.lastSentPlanResumeDirective
 
         if (retryMessage) {
           sessionLog.info(`[auth-retry] Retrying message for session ${sessionId}`)
@@ -15794,6 +15823,7 @@ export class SessionManager implements ISessionManager {
             undefined,  // onAck
             undefined,  // rpcContext
             retryInternalContinuation,
+            retryPlanResumeDirective,
           )
           sessionLog.info(`[auth-retry] Retry completed for session ${sessionId}`)
           // [leak fix] retry point ③: a viewing-leave marker deferred by the
@@ -16090,8 +16120,9 @@ export class SessionManager implements ISessionManager {
       id: generateMessageId(),
       role: 'info',
       // POO-481 U4 review P0-b: chat.plan.doneLine is a permanent locale key
-      // (a Message content must stay a string even under a bare test i18n).
-      content: i18n.t('chat.plan.doneLine') ?? `Completed ${total} steps`,
+      // (a Message content must stay a string even under a bare test i18n);
+      // pass the {{total}} interpolation the locale string expects.
+      content: i18n.t('chat.plan.doneLine', { total }),
       timestamp: this.monotonic(),
       statusType: 'plan_completed',
       planSummary: summary,

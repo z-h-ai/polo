@@ -665,6 +665,76 @@ describe('plan (task list) at the SessionManager level (POO-481 U4)', () => {
   })
 
   // ------------------------------------------------------------------
+  // Review re-stop narrowing (E3): the P2-5 exemption is SAME-TURN only —
+  // on a LATER unrelated turn (continuation=false, no re-injection) a Stop
+  // marks the plain response_interrupted; the paused list is left untouched.
+  // ------------------------------------------------------------------
+
+  it('review re-stop narrowing: a later unrelated turn interrupted by Stop marks response_interrupted, not plan_paused', async () => {
+    const chatCalls: ChatCall[] = []
+    const managed = buildSession('plan-restop-later', { plan: makePlan() })
+    // Turn 1 — a live turn on the standalone active list; Stop pauses it.
+    ;(managed as unknown as { agent: unknown }).agent = {
+      ...(makeFakeAgent([], chatCalls) as Record<string, unknown>),
+      chat: async function* (message: string, _attachments: unknown, options: Record<string, unknown>) {
+        chatCalls.push({ message, options })
+        yield { type: 'text_delta', text: 'working…' }
+        const deadline = Date.now() + 4000
+        const state = managed as unknown as { stopRequested: boolean }
+        while (!state.stopRequested && Date.now() < deadline) {
+          await new Promise(resolve => setTimeout(resolve, 10))
+        }
+        yield { type: 'turn_outcome', outcome: 'aborted', auto: WORKER_AUTO, reasons: [] }
+        yield { type: 'complete' }
+      },
+    }
+    const firstSend = sm.sendMessage('plan-restop-later', 'hello', undefined, undefined, { invocationSource: 'desktop' })
+    await waitFor(() => (managed as unknown as { isProcessing: boolean }).isProcessing)
+    await sm.cancelProcessing('plan-restop-later', false)
+    await firstSend
+    expect((managed as { plan?: PlanRecord }).plan?.status).toBe('paused')
+    expect((managed as { plan?: PlanRecord }).plan?.pauseReason).toBe('user_stop')
+    expect(notesOf(managed).filter(note => note.statusType === 'plan_paused')).toHaveLength(1)
+
+    // Turn 2 — an unrelated plain message (continuation=false, no
+    // re-injection), a live turn the user then stops.
+    ;(managed as unknown as { agent: unknown }).agent = {
+      ...(makeFakeAgent([], chatCalls) as Record<string, unknown>),
+      chat: async function* (message: string, _attachments: unknown, options: Record<string, unknown>) {
+        chatCalls.push({ message, options })
+        yield { type: 'text_delta', text: 'answering…' }
+        const deadline = Date.now() + 4000
+        const state = managed as unknown as { stopRequested: boolean }
+        while (!state.stopRequested && Date.now() < deadline) {
+          await new Promise(resolve => setTimeout(resolve, 10))
+        }
+        yield { type: 'turn_outcome', outcome: 'aborted', auto: WORKER_AUTO, reasons: [] }
+        yield { type: 'complete' }
+      },
+    }
+    const secondSend = sm.sendMessage('plan-restop-later', 'another thought', undefined, undefined, { invocationSource: 'desktop' })
+    await waitFor(() => (managed as unknown as { isProcessing: boolean }).isProcessing)
+    await sm.cancelProcessing('plan-restop-later', false)
+    await secondSend
+
+    // The second turn was NOT a plan-continuation turn.
+    const second = chatCalls.at(-1)!
+    expect(second.options?.planTurn).toMatchObject({ continuation: false })
+    expect(second.message).not.toContain('Current task list')
+
+    // The Stop on the unrelated turn marks the plain response_interrupted —
+    // never a second plan_paused. (notesOf does NOT include the plain
+    // response_interrupted marker — read the raw transcript instead.)
+    const markers = ((managed as unknown as { messages: Array<Record<string, unknown>> }).messages)
+      .filter(note => note.statusType === 'plan_paused' || note.statusType === 'response_interrupted')
+    expect(markers.map(note => note.statusType)).toEqual(['plan_paused', 'response_interrupted'])
+
+    // The list itself is untouched: still paused(user_stop).
+    expect((managed as { plan?: PlanRecord }).plan?.status).toBe('paused')
+    expect((managed as { plan?: PlanRecord }).plan?.pauseReason).toBe('user_stop')
+  })
+
+  // ------------------------------------------------------------------
   // Review P2-4: the app-quit backfill idempotency guard swallows ONLY an
   // app-quit marker — a Stop button's plan_paused tail is a different event.
   // ------------------------------------------------------------------
@@ -843,6 +913,17 @@ describe('plan (task list) at the SessionManager level (POO-481 U4)', () => {
     expect(summary.total).toBe(3)
     expect(summary.items.every(item => item.status === 'completed')).toBe(true)
     expect(summary.trace).toHaveLength(3)
+
+    // Review fix (POO-481 U4 re-review): the doneLine must arrive
+    // INTERPOLATED — the test env i18n resolves to the en fallback, so the
+    // stored content / info message read "Completed 3 steps", never the raw
+    // {{total}} placeholder.
+    expect(doneRow?.content).toBe('Completed 3 steps')
+    expect(doneRow?.content).not.toContain('{{')
+    const doneInfo = events.find(event => event.type === 'info' && event.statusType === 'plan_completed')
+    expect(doneInfo).toBeDefined()
+    expect(doneInfo?.message).toBe('Completed 3 steps')
+    expect(String(doneInfo?.message)).not.toContain('{{')
   })
 
   it('review P2-3: a NON-plan turn re-listing an already completed list does not push a second plan_completed row', async () => {
