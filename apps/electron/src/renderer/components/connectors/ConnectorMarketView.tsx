@@ -13,6 +13,7 @@
 
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { toast } from 'sonner'
 import { CONNECTOR_CATALOG, type ConnectorId } from '@polo-ai/shared/connectors'
 import { useConnectors } from '@/hooks/useConnectors'
 import { ConnectCard } from './ConnectCard'
@@ -29,9 +30,14 @@ export function ConnectorMarketView() {
   const handleConnect = async (id: ConnectorId): Promise<void> => {
     try {
       await connect(id)
+      // POO-486 U2: Feishu's authorization happens in the SYSTEM browser —
+      // tell the user where to go while the card spins「正在连接」.
+      if (id === 'feishu') toast.info(t('connector.feishu.authorizeOpening'))
     } catch {
-      // The card keeps/returns its previous state; U2+ surfaces the per-bundle
-      // failure enumeration. The next push or refresh re-syncs the view.
+      // The card keeps/returns its previous state; surface the failure
+      // honestly (never a fabricated green). The next push or refresh
+      // re-syncs the view.
+      if (id === 'feishu') toast.error(t('connector.feishu.connectFailed'))
     }
   }
 

@@ -20,4 +20,12 @@ export interface IWindowManager {
 
   /** Get all tracked windows for a workspace. */
   getAllWindowsForWorkspace(workspaceId: string): unknown[]
+
+  /**
+   * POO-486 U2: open a URL in the SYSTEM browser through the implementation's
+   * classified funnel (URL safety lives in ONE place — the Electron
+   * WindowManager classifies and forwards to shell.openExternal). Used by the
+   * connector flows for the device-code authorization page.
+   */
+  openExternalUrl(url: string, context: string): void
 }

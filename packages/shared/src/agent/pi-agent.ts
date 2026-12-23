@@ -141,6 +141,7 @@ import {
   SESSION_TOOL_REGISTRY,
   GOAL_UPDATE_TOOL_NAME,
   PROJECT_CONTEXT_TOOL_NAME_SET,
+  CONNECTOR_TOOL_NAME_SET,
   LOAD_TOOLS_TOOL_NAME,
   USE_TOOL_TOOL_NAME,
   USE_TOOL_TOOL_NAME_PREFIXED,
@@ -898,6 +899,10 @@ export class PiAgent extends BaseAgent {
   // turns only).
   private _lastRegisteredAllowProjectContext: boolean = false;
 
+  // POO-486 U2: last allowConnectorTools value sent to the subprocess — same
+  // drift detection for the connector_* tools (feishu-connected turns only).
+  private _lastRegisteredAllowConnectorTools: boolean = false;
+
   // POO-358: last projectFilesWritable value sent to the subprocess — drift
   // detection for the two project WRITE tools (upload_project_files /
   // project_context_suggest). Default true matches the base agent.
@@ -1510,6 +1515,9 @@ export class PiAgent extends BaseAgent {
       allowGenerateApp: this.allowGenerateApp,
       allowGoalUpdate: this.allowGoalUpdate,
       allowProjectContext: this.allowProjectContext,
+      // POO-486 U2: the Feishu connector tools ride the per-turn connected
+      // verdict — participates in the drift detection below.
+      allowConnectorTools: this.allowConnectorTools,
       // POO-358: the two project WRITE tools ride their own per-turn gate
       // (the shared capability probe; probe failure answers true).
       projectFilesWritable: this.projectFilesWritable,
@@ -1587,6 +1595,7 @@ export class PiAgent extends BaseAgent {
     this._lastRegisteredAllowGenerateApp = this.allowGenerateApp;
     this._lastRegisteredAllowGoalUpdate = this.allowGoalUpdate;
     this._lastRegisteredAllowProjectContext = this.allowProjectContext;
+    this._lastRegisteredAllowConnectorTools = this.allowConnectorTools;
     this._lastRegisteredProjectFilesWritable = this.projectFilesWritable;
     this._lastRegisteredAllowFileEditAt = this.allowFileEditAt;
     this._lastRegisteredIncludeLoadTools = this.isOnDemandContextActive();
@@ -1605,6 +1614,9 @@ export class PiAgent extends BaseAgent {
     const gapDrifted = this._lastRegisteredAllowGenerateApp !== this.allowGenerateApp;
     const goalDrifted = this._lastRegisteredAllowGoalUpdate !== this.allowGoalUpdate;
     const pctxDrifted = this._lastRegisteredAllowProjectContext !== this.allowProjectContext;
+    // POO-486 U2: the connector tools' flag drifts when Feishu connects or
+    // disconnects for the session's space — either direction re-registers.
+    const cntDrifted = this._lastRegisteredAllowConnectorTools !== this.allowConnectorTools;
     const pfwDrifted = this._lastRegisteredProjectFilesWritable !== this.projectFilesWritable;
     // POO-450 (U6): the file-editor tools' armed flag drifts between an
     // armed turn (named-file authorization carried / allow-all) and a bare
@@ -1618,7 +1630,7 @@ export class PiAgent extends BaseAgent {
     // switch (isUseToolDispatcherActive) — drift on EITHER entry re-registers.
     const includeLoadToolsDrifted = this._lastRegisteredIncludeLoadTools !== this.isOnDemandContextActive();
     const includeUseToolDrifted = this._lastRegisteredIncludeUseTool !== this.isUseToolDispatcherActive();
-    if (!ruiDrifted && !guiDrifted && !gapDrifted && !goalDrifted && !pctxDrifted && !pfwDrifted && !fileEditDrifted && !includeLoadToolsDrifted && !includeUseToolDrifted) {
+    if (!ruiDrifted && !guiDrifted && !gapDrifted && !goalDrifted && !pctxDrifted && !cntDrifted && !pfwDrifted && !fileEditDrifted && !includeLoadToolsDrifted && !includeUseToolDrifted) {
       return;
     }
     this.debug(`session tool visibility changed (allowRequestUserInput=${this.allowRequestUserInput}, allowRenderUi=${this.allowRenderUi}, allowGenerateApp=${this.allowGenerateApp}, allowGoalUpdate=${this.allowGoalUpdate}, allowProjectContext=${this.allowProjectContext}, includeLoadToolsDrifted=${includeLoadToolsDrifted}, includeUseToolDrifted=${includeUseToolDrifted}) — re-registering session tools`);
@@ -2994,6 +3006,9 @@ export class PiAgent extends BaseAgent {
       // the ctx, so a session that leaves the project fence stops resolving
       // immediately. Null factory = the handlers fail closed.
       getProjectContext: () => this.getProjectContext?.() ?? null,
+      // POO-486 U2: same live factory forward for the connector facade —
+      // resolved at tool-call time, never cached.
+      getConnectorTools: () => this.getConnectorTools?.() ?? null,
       // POO-450 (U6): same live factory forward for the file-edit facade —
       // resolved at tool-call time, never cached.
       getFileEditAt: () => this.getFileEditAt?.() ?? null,
@@ -3111,6 +3126,15 @@ export class PiAgent extends BaseAgent {
       if (PROJECT_CONTEXT_TOOL_NAME_SET.has(toolName) && !this.allowProjectContext) {
         return {
           content: '当前会话不在项目共享范围内',
+          isError: true,
+        };
+      }
+      // POO-486 U2: connector tools only exist on turns whose session's space
+      // has a CONNECTED Feishu instance — a stale registration (or a use_tool
+      // dispatch) must never reach the handler when the gate is off.
+      if (CONNECTOR_TOOL_NAME_SET.has(toolName) && !this.allowConnectorTools) {
+        return {
+          content: '当前会话的空间还没有连接飞书。你可以在连接器页面点击飞书卡片完成连接，连接后再试一次。',
           isError: true,
         };
       }
@@ -4189,6 +4213,8 @@ export class PiAgent extends BaseAgent {
           // POO-196: same live factory forward the Claude registration uses —
           // the facade resolves at tool-call time, never cached in the record.
           getProjectContext: () => this.getProjectContext?.() ?? null,
+          // POO-486 U2: same live factory forward for the connector facade.
+          getConnectorTools: () => this.getConnectorTools?.() ?? null,
           // POO-450 (U6): same live factory forward for the file-edit facade.
           getFileEditAt: () => this.getFileEditAt?.() ?? null,
           queryFn: (request) => this.queryLlm(request),

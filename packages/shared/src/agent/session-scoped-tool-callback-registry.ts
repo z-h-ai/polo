@@ -103,6 +103,15 @@ export interface SessionScopedToolCallbacks {
   getFileEditAt?: () => import('@polo-ai/session-tools-core').FileEditAtFacade | null;
 
   /**
+   * POO-486 U2: per-call re-authorized connector facade, registered by the
+   * agent backend from its host-injected factory. Read by the connector_*
+   * handlers AT TOOL-CALL TIME (never cached at registration) so a
+   * mid-session disconnect stops resolving immediately. Absent/null = the
+   * handlers fail closed.
+   */
+  getConnectorTools?: () => import('@polo-ai/session-tools-core').ConnectorToolsFacade | null;
+
+  /**
    * Agent-native LLM query callback for call_llm tool (OAuth path).
    * Each agent backend sets this to its own queryLlm implementation.
    */

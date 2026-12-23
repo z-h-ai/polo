@@ -164,6 +164,8 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
       // per-turn invocation source; doubles only need to accept the call.
       setCurrentTurnInvocationSource(_source: unknown) {},
       allowProjectContext: false,
+      // POO-486 U2: the connector tools' per-turn visibility flag (fail closed).
+      allowConnectorTools: false,
       getModel: () => 'fake-model',
       getSessionId: () => null,
       isProcessing: () => false,

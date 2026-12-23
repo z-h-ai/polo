@@ -61,6 +61,9 @@ export { handleProjectContextSearch, handleProjectContextRead, handleProjectCont
 // POO-376: line-level grep + line-range read handlers
 export { handleProjectContextGrep, handleProjectContextReadLines } from './project-context.ts';
 
+// POO-486 U2: the Feishu connector tools
+export { handleConnectorFeishuSearch, handleConnectorFeishuFetch, handleConnectorPutToLibrary } from './connector-tools.ts';
+
 // Update Preferences
 export { handleUpdatePreferences } from './update-preferences.ts';
 export type { UpdatePreferencesArgs } from './update-preferences.ts';

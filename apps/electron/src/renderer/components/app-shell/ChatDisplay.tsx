@@ -213,7 +213,7 @@ function getTurnKey(turn: Turn): string {
 
 interface ChatDisplayProps {
   session: Session | null
-  onSendMessage: (message: string, attachments?: FileAttachment[], skillSlugs?: string[], elementReferences?: WebElementReference[], projectAssetRefs?: ProjectAssetMentionDraft[]) => void
+  onSendMessage: (message: string, attachments?: FileAttachment[], skillSlugs?: string[], elementReferences?: WebElementReference[], projectAssetRefs?: ProjectAssetMentionDraft[], fileSelectionReferences?: FileSelectionReference[]) => void
   /**
    * POO-467 (B4): the bell deep link's target message. When set (and the
    * transcript is ready), the display expands the reverse pagination until

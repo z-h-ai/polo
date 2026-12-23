@@ -279,6 +279,13 @@ export interface SessionScopedToolsOptions {
    */
   allowProjectContext?: boolean;
   /**
+   * POO-486 U2: register the Feishu connector tools ONLY on a turn whose
+   * session's CURRENT space has a CONNECTED Feishu instance. Default false —
+   * fail closed. Participates in the cache key so a connected turn and a
+   * not-connected turn never share a toolset.
+   */
+  allowConnectorTools?: boolean;
+  /**
    * POO-358 (POL-379): register the two project WRITE tools
    * (upload_project_files / project_context_suggest) ONLY when the turn may
    * write the project's files & facts. Default true — a consumer that does
@@ -331,6 +338,8 @@ export function getSessionScopedTools(
   const allowGenerateApp = options?.allowGenerateApp ?? false;
   const allowGoalUpdate = options?.allowGoalUpdate ?? false;
   const allowProjectContext = options?.allowProjectContext ?? false;
+  // POO-486 U2: the Feishu connector tools' per-turn flag (cache key part).
+  const allowConnectorTools = options?.allowConnectorTools ?? false;
   const projectFilesWritable = options?.projectFilesWritable ?? true;
   // POO-450 (U6): the file-editor tools' per-turn armed flag (cache key part).
   const allowFileEditAt = options?.allowFileEditAt ?? false;
@@ -343,7 +352,7 @@ export function getSessionScopedTools(
   // Catalog signature in the cache key: a catalog change (third-party install)
   // must rebuild the toolset so render_ui's description reflects it.
   const renderUiCatalogKey = renderUiCatalog.map(d => d.type).join(',');
-  const cacheKey = `${sessionId}::${sessionPath}::rui-${allowRequestUserInput ? '1' : '0'}::gui-${allowRenderUi ? '1' : '0'}::gap-${allowGenerateApp ? '1' : '0'}::goal-${allowGoalUpdate ? '1' : '0'}::pctx-${allowProjectContext ? '1' : '0'}::pfw-${projectFilesWritable ? '1' : '0'}::fea-${allowFileEditAt ? '1' : '0'}::host-${allowHostTools ? '1' : '0'}::cat-${renderUiCatalogKey}`;
+  const cacheKey = `${sessionId}::${sessionPath}::rui-${allowRequestUserInput ? '1' : '0'}::gui-${allowRenderUi ? '1' : '0'}::gap-${allowGenerateApp ? '1' : '0'}::goal-${allowGoalUpdate ? '1' : '0'}::pctx-${allowProjectContext ? '1' : '0'}::cnt-${allowConnectorTools ? '1' : '0'}::pfw-${projectFilesWritable ? '1' : '0'}::fea-${allowFileEditAt ? '1' : '0'}::host-${allowHostTools ? '1' : '0'}::cat-${renderUiCatalogKey}`;
 
   // Return cached tools if available, but always create a fresh MCP server wrapper
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -367,6 +376,8 @@ export function getSessionScopedTools(
       // the callback registry entry the backend registered/merged carries the
       // host-injected factory.
       getProjectContext: () => getSessionScopedToolCallbacks(sessionId)?.getProjectContext?.() ?? null,
+      // POO-486 U2: the connector facade resolves at tool-call time.
+      getConnectorTools: () => getSessionScopedToolCallbacks(sessionId)?.getConnectorTools?.() ?? null,
       // POO-450 (U6): same live factory read for the file-edit facade — the
       // session layer injects it through the callback registry; null/absent
       // fails the tools closed.
@@ -451,6 +462,7 @@ export function getSessionScopedTools(
       allowGenerateApp,
       allowGoalUpdate,
       allowProjectContext,
+      allowConnectorTools,
       projectFilesWritable,
       allowHostTools,
     })

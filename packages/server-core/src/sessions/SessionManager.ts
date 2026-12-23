@@ -28,6 +28,7 @@ import type { AgentBrowserControlMode } from '@polo-ai/shared/agent/browser-tool
 import { validateFilePath, getWorkspaceAllowedDirs } from '@polo-ai/server-core/handlers'
 import type { HandlerDeps } from '../handlers/handler-deps'
 import { createProjectContextToolFacade } from '../project-context/tool-facade'
+import { createConnectorToolsFacade } from '../project-context/connector-tools'
 // POO-450 (U6): the file-editor session tools — per-turn named-file grant,
 // the tool facade, the file-edit target reminder builder and the courtesy
 // queue (deferred edits) runner.
@@ -1817,6 +1818,39 @@ export function computeFileEditAtEligibility(params: {
   if (params.permissionMode === 'ask' && !params.turnCarriesFileEditTarget) return false
   if (!params.projectFilesWritable) return false
   return true
+}
+
+/**
+ * POO-486 U2: per-turn eligibility for the connector tools
+ * (connector_feishu_search / connector_feishu_fetch / connector_put_to_library).
+ * The POO-196 matrix PLUS the connected verdict:
+ *
+ * - the same desktop/hidden/mini matrix as request_user_input — the tools
+ *   ride the interactive desktop surface; messaging, automation, headless/CLI
+ *   and internal turns fail closed;
+ * - the session must be bound to the CURRENTLY committed enterprise Product
+ *   Space (the runtime fence's active space) — personal-space, unbound and
+ *   drifted sessions fail closed;
+ * - the session's space must have a CONNECTED Feishu instance (the electron
+ *   bridge answers from the connector store; a probe failure reads NOT
+ *   connected — never fail open).
+ *
+ * VISIBILITY only: the facade re-judges the connection state and the project
+ * binding on every call (per-call re-authorization).
+ */
+export function computeConnectorToolsEligibility(params: {
+  invocationSource: InvocationSource | undefined
+  hidden: boolean | undefined
+  isMini: boolean | undefined
+  origin: import('@polo-ai/shared/protocol').SessionOrigin | undefined
+  sessionProductSpaceId: string | null | undefined
+  activeProductSpaceId: string | null | undefined
+  /** The electron bridge's connected verdict for this account+space. */
+  feishuConnected: boolean
+}): boolean {
+  if (!params.feishuConnected) return false
+  if (!params.sessionProductSpaceId || params.sessionProductSpaceId !== params.activeProductSpaceId) return false
+  return computeRequestUserInputEligibility(params.invocationSource, params.hidden, params.isMini, params.origin)
 }
 
 /**
@@ -3799,6 +3833,13 @@ export class SessionManager implements ISessionManager {
    */
   private projectContextFacadeDeps: HandlerDeps<ISessionManager> | null = null
   /**
+   * POO-486 U2: the host-provided connector data plane (the Electron main's
+   * Feishu driver bridge). Null = the host never wired connectors — every
+   * agent's connector facade factory stays null and the connector_* tools
+   * fail closed everywhere, like the project-context facade above.
+   */
+  private connectorToolsDataPlane: import('../project-context/connector-tools').ConnectorToolsDataPlane | null = null
+  /**
    * POO-450 (U6): the courtesy-queue retry loop is started lazily by the
    * first facade construction and lives for the process (module-level
    * timer inside deferred-queue). The runner closes over THIS manager.
@@ -3942,6 +3983,16 @@ export class SessionManager implements ISessionManager {
    */
   setProjectContextFacadeDeps(deps: HandlerDeps<ISessionManager>): void {
     this.projectContextFacadeDeps = deps
+  }
+
+  /**
+   * POO-486 U2: bootstrap wiring — the host (the Electron main's session
+   * factory) hands the connector data plane once. The facade is built per
+   * agent construction and re-authorizes on every tool call, so nothing
+   * cached here decides authorization. Null clears the bridge (tests).
+   */
+  setConnectorToolsDataPlane(dataPlane: import('../project-context/connector-tools').ConnectorToolsDataPlane | null): void {
+    this.connectorToolsDataPlane = dataPlane
   }
 
   setBrowserPaneManager(bpm: IBrowserPaneManager): void {
@@ -8846,6 +8897,21 @@ export class SessionManager implements ISessionManager {
                   )
                 },
               }),
+            // POO-486 U2: the connector tools facade rides the SAME host
+            // wiring — the factory re-derives the scope at EVERY call (a
+            // mid-session space/account switch fails closed) and a missing
+            // data plane yields null (the handlers answer 未连接).
+            getConnectorTools: (): import('@polo-ai/session-tools-core').ConnectorToolsFacade | null =>
+              createConnectorToolsFacade({
+                deps: this.projectContextFacadeDeps!,
+                dataPlane: this.connectorToolsDataPlane,
+                workspaceId: managed.workspace.id,
+                resolveScope: () => ({
+                  accountId: managed.accountId ?? getRuntimeActiveProductSpaceScope()?.accountId ?? null,
+                  productSpaceId: managed.productSpaceId ?? null,
+                  projectId: managed.projectId ?? null,
+                }),
+              }),
           }
           : {}),
         // POO-450 (U6): the file-edit facade factory + the two transient
@@ -13406,6 +13472,26 @@ export class SessionManager implements ISessionManager {
       )
       if (agent.allowProjectContext !== allowProjectContextNow) {
         agent.allowProjectContext = allowProjectContextNow
+      }
+      // POO-486 U2: the connector tools ride the same per-turn matrix plus the
+      // connected verdict for THIS session's account+space (the electron
+      // bridge; a missing bridge or empty scope reads NOT connected).
+      const allowConnectorToolsNow = computeConnectorToolsEligibility({
+        invocationSource,
+        hidden: managed.hidden,
+        isMini: managed.systemPromptPreset === 'mini',
+        origin: managed.origin,
+        sessionProductSpaceId: managed.productSpaceId,
+        activeProductSpaceId: getRuntimeActiveProductSpace(),
+        feishuConnected: this.connectorToolsDataPlane !== null
+          && !!managed.productSpaceId
+          && this.connectorToolsDataPlane.feishuConnected({
+            accountId: managed.accountId ?? getRuntimeActiveProductSpaceScope()?.accountId ?? '',
+            productSpaceId: managed.productSpaceId,
+          }),
+      })
+      if (agent.allowConnectorTools !== allowConnectorToolsNow) {
+        agent.allowConnectorTools = allowConnectorToolsNow
       }
       // POO-358 (POL-379 rule 17): the WRITE visibility gate rides the shared
       // per-project capability probe (60s cache; failure answers WRITABLE —

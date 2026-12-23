@@ -62,7 +62,9 @@ export type ProjectContextReadResult =
       version: number;
       title: string;
       body: string;
-      source: { kind: 'session'; title: string | null } | { kind: 'asset'; assetId: string; version: number } | null;
+      // POO-486: the connector placeholder source joins the union (mirrors
+      // the contract's PcEntrySourceSchema extension).
+      source: { kind: 'session'; title: string | null } | { kind: 'asset'; assetId: string; version: number } | { kind: 'connector'; url: string; note?: string } | null;
       /** POO-261 review fix (F7): the entry's lifecycle state, so the tool
        * output can tell an archived entry from an active one and refuse a
        * trashed one. Absent (older facade builds) reads as active. */

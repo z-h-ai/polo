@@ -2108,6 +2108,9 @@ export function shouldAllowToolInMode(
         allowRenderUi: true,
         allowGenerateApp: true,
         allowProjectContext: true,
+        // POO-486 U2: the connector read tools (search/fetch are safeMode
+        // 'allow'; the put tool is 'block' and must NOT join this set).
+        allowConnectorTools: true,
         // POO-349 U2b: classify the CANONICAL allow set (includeLoadTools:
         // true) — safe-mode classification is permission, not visibility.
         // Whether load_tools is advertised on a turn is the toolset-assembly

@@ -303,7 +303,10 @@ export async function handleProjectContextRead(ctx: SessionToolContext, args: un
       ? '无（手动写入）'
       : result.source.kind === 'session'
         ? (result.source.title ? `来自对话《${result.source.title}》` : '来自对话')
-        : `来自文件 ${result.source.assetId}（v${result.source.version}）`;
+        : result.source.kind === 'connector'
+          // POO-486: connector placeholder — the note names the bundle.
+          ? (result.source.note?.trim() || '来自连接器')
+          : `来自文件 ${result.source.assetId}（v${result.source.version}）`;
     const archivedMark = result.status === 'archived' ? '（已归档，仅供查阅）' : '';
     // POO-304 (D7): a ready-to-use link line rides right after the head line.
     const refLink = projectRefLinkLine({ kind: 'entry', id: parsed.data.entryId as string, version: result.version, name: result.title });

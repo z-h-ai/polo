@@ -62,6 +62,17 @@ import {
   handleEmitTaskEvent,
 } from './handlers/task-events.ts';
 import { handleProjectContextSearch, handleProjectContextRead, handleProjectContextSuggest, handleProposeProjectSkill, handleProposeProjectPrompt, handleInspectProjectSkill, handleInstallProjectSkill, handleUploadProjectFiles, handleProjectContextGrep, handleProjectContextReadLines } from './handlers/project-context.ts';
+// POO-486 U2: the Feishu connector tools (leaf module + handlers).
+import {
+  CONNECTOR_FEISHU_SEARCH_TOOL_NAME,
+  CONNECTOR_FEISHU_FETCH_TOOL_NAME,
+  CONNECTOR_PUT_TO_LIBRARY_TOOL_NAME,
+  CONNECTOR_TOOL_NAME_SET,
+  ConnectorFeishuSearchArgsSchema,
+  ConnectorFeishuFetchArgsSchema,
+  ConnectorPutToLibraryArgsSchema,
+} from './connector-tools-types.ts';
+import { handleConnectorFeishuSearch, handleConnectorFeishuFetch, handleConnectorPutToLibrary } from './handlers/connector-tools.ts';
 import { ProjectContextSearchArgsSchema, ProjectContextReadArgsSchema, ProjectContextSuggestArgsSchema, ProposeProjectSkillArgsSchema, ProposeProjectPromptArgsSchema, InspectProjectSkillArgsSchema, InstallProjectSkillArgsSchema, UploadProjectFilesArgsSchema, ProjectContextGrepArgsSchema, ProjectContextReadLinesArgsSchema, PROPOSE_PROJECT_SKILL_TOOL_NAME, PROPOSE_PROJECT_PROMPT_TOOL_NAME, INSPECT_PROJECT_SKILL_TOOL_NAME, INSTALL_PROJECT_SKILL_TOOL_NAME, UPLOAD_PROJECT_FILES_TOOL_NAME, PROJECT_CONTEXT_GREP_TOOL_NAME, PROJECT_CONTEXT_READ_LINES_TOOL_NAME, PROJECT_CONTEXT_TOOL_NAME_SET } from './project-context-types.ts';
 // POO-450 U6: the file-editor session tools — schemas + facade contract live
 // in the dependency-free file-edit-types.ts (shared protocol shapes are
@@ -1347,6 +1358,22 @@ Use it to show the user a file they should look at: a PDF/text copy you produced
 
 **Failure rules:** calls are NEVER retried automatically; report the failure honestly to the user.`,
 
+  // POO-486 U2: the Feishu connector tools. ONLY available when the current
+  // session's space has a CONNECTED Feishu instance — that gate rides the
+  // description (惯例：门控描述内嵌) so the model explains the unavailability
+  // instead of retrying.
+  connector_feishu_search: `Search the user's connected Feishu (docs/wiki/drive) for documents matching a query. 仅当飞书已连接时可用：this tool ONLY exists in sessions whose space has a connected Feishu instance; when it is absent, tell the user to connect Feishu on the connectors page — do not retry.
+
+Returns up to 20 hits, each with title, a short snippet and the doc URL. Use a hit's URL with \`connector_feishu_fetch\` to read the full document. The search covers the connected Feishu account's readable docs only — never invent hits that were not returned.`,
+
+  connector_feishu_fetch: `Read ONE Feishu document as markdown, given its URL (\`url_or_token\`; a raw doc token works too). 仅当飞书已连接时可用：ONLY in sessions whose space has a connected Feishu instance; when it is absent, tell the user to connect Feishu on the connectors page — do not retry.
+
+The full readable text comes back as markdown (title and source link included when available). Quote or summarize what it actually says — NEVER fabricate content. To file the document into the project library afterwards, use \`connector_put_to_library\`.`,
+
+  connector_put_to_library: `File a Feishu document into the CURRENT project's library so the whole team can read it. 仅当飞书已连接时可用：ONLY in sessions whose space has a connected Feishu instance; and it only works INSIDE a project session — outside one it answers with a hint instead of writing anything.
+
+\`kind\` selects the form: \`document\` files a read-only markdown COPY of the doc (full text lands in the library, tagged as coming from Feishu); \`sheet\` or \`file\` creates a placeholder entry with the title and a「在飞书中查看」back-link instead (the content stays in Feishu). \`name\` is the library display name; \`source_ref\` is the doc URL from search/fetch. A same-name item is overwritten as a NEW VERSION (recorded) — the call never stalls waiting for a conflict decision.`,
+
 } as const;
 
 // ============================================================
@@ -1531,6 +1558,16 @@ export const SESSION_TOOL_DEFS: SessionToolDef[] = [
   // library (grant → streaming PUT → complete per file). Gated by
   // allowProjectContext and blocked in safe mode like install_project_skill.
   { name: UPLOAD_PROJECT_FILES_TOOL_NAME, description: TOOL_DESCRIPTIONS.upload_project_files, inputSchema: UploadProjectFilesArgsSchema, executionMode: 'registry', safeMode: 'block', readOnly: false, handler: handleUploadProjectFiles },
+  // POO-486 U2: the Feishu connector tools — registered ONLY for a turn whose
+  // session's space has a CONNECTED Feishu instance (see
+  // SessionToolFilterOptions.allowConnectorTools; per-call facade re-judges
+  // behind SessionToolContext.getConnectorTools). search/fetch are read-only
+  // lookups (safe-mode allowed like the other project lookups); the put tool
+  // OPENS a write into the project library — safe-mode blocked and NOT
+  // readOnly, exactly like the other user-disposition tools.
+  { name: CONNECTOR_FEISHU_SEARCH_TOOL_NAME, description: TOOL_DESCRIPTIONS.connector_feishu_search, inputSchema: ConnectorFeishuSearchArgsSchema, executionMode: 'registry', safeMode: 'allow', readOnly: true, handler: handleConnectorFeishuSearch },
+  { name: CONNECTOR_FEISHU_FETCH_TOOL_NAME, description: TOOL_DESCRIPTIONS.connector_feishu_fetch, inputSchema: ConnectorFeishuFetchArgsSchema, executionMode: 'registry', safeMode: 'allow', readOnly: true, handler: handleConnectorFeishuFetch },
+  { name: CONNECTOR_PUT_TO_LIBRARY_TOOL_NAME, description: TOOL_DESCRIPTIONS.connector_put_to_library, inputSchema: ConnectorPutToLibraryArgsSchema, executionMode: 'registry', safeMode: 'block', readOnly: false, handler: handleConnectorPutToLibrary },
   // POO-356 Plan A Step 3a: the use_tool dispatcher entry — the ONE invocation
   // gate for on-demand tools delivered without a header mutation. Registered
   // ONLY when the caller passes includeUseTool: true (wired in the Pi host to
@@ -1600,6 +1637,16 @@ export interface SessionToolFilterOptions {
    * the second gate — this flag is only tool VISIBILITY.
    */
   allowProjectContext?: boolean;
+  /**
+   * POO-486 U2: only a turn whose session's CURRENT space has a CONNECTED
+   * Feishu instance exposes connector_feishu_search / connector_feishu_fetch /
+   * connector_put_to_library. Fail-closed by default — the session layer sets
+   * this per turn (drift-detected like the other capability flags); messaging,
+   * automation, headless/CLI, hidden/mini and not-connected turns all fail
+   * closed. The per-call facade (SessionToolContext.getConnectorTools) is the
+   * second gate — this flag is only tool VISIBILITY.
+   */
+  allowConnectorTools?: boolean;
   /**
    * POO-358 (POL-379): only a turn whose session can WRITE the project's
    * files & facts (the shared capability probe: the `everyone` policy, or a
@@ -1678,6 +1725,8 @@ export function getSessionToolDefs(options?: SessionToolFilterOptions): SessionT
   const allowGenerateApp = options?.allowGenerateApp ?? false;
   const allowGoalUpdate = options?.allowGoalUpdate ?? false;
   const allowProjectContext = options?.allowProjectContext ?? false;
+  // POO-486 U2: the Feishu connector tools (fail closed like allowProjectContext).
+  const allowConnectorTools = options?.allowConnectorTools ?? false;
   const projectFilesWritable = options?.projectFilesWritable ?? true;
   const allowFileEditAt = options?.allowFileEditAt ?? false;
   const allowHostTools = options?.allowHostTools ?? false;
@@ -1715,6 +1764,11 @@ export function getSessionToolDefs(options?: SessionToolFilterOptions): SessionT
     // the Pi adapter re-checks the same list, so the two copies can no longer
     // drift apart.
     if (!allowProjectContext && PROJECT_CONTEXT_TOOL_NAME_SET.has(def.name)) {
+      return false;
+    }
+    // POO-486 U2: the Feishu connector tools stay hidden unless the caller
+    // opted in for this turn (feishu connected for the session's space).
+    if (!allowConnectorTools && CONNECTOR_TOOL_NAME_SET.has(def.name)) {
       return false;
     }
     // POO-358: the two WRITE tools hide on a managers-only member turn —
@@ -1868,6 +1922,8 @@ export function getToolDefsAsJsonSchema(opts?: {
   allowGenerateApp?: boolean;
   allowGoalUpdate?: boolean;
   allowProjectContext?: boolean;
+  /** POO-486 U2: the Feishu connector tools' per-turn gate (default false). */
+  allowConnectorTools?: boolean;
   /** POO-358: the project WRITE tools' per-turn gate (default true). */
   projectFilesWritable?: boolean;
   /** POO-450 (U6): the file-editor tools' per-turn gate (default false). */
@@ -1885,6 +1941,7 @@ export function getToolDefsAsJsonSchema(opts?: {
     allowGenerateApp: opts?.allowGenerateApp,
     allowGoalUpdate: opts?.allowGoalUpdate,
     allowProjectContext: opts?.allowProjectContext,
+    allowConnectorTools: opts?.allowConnectorTools,
     projectFilesWritable: opts?.projectFilesWritable,
     allowFileEditAt: opts?.allowFileEditAt,
     allowHostTools: opts?.allowHostTools,

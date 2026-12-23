@@ -1,0 +1,123 @@
+/**
+ * Connector session tools (POO-486 U2) — leaf module.
+ *
+ * Three model-facing tools over the user's CONNECTED connector bundles:
+ * `connector_feishu_search` / `connector_feishu_fetch` read Feishu docs, and
+ * `connector_put_to_library` files a fetched document (or a placeholder for a
+ * sheet/attachment) into the CURRENT project's library via the existing
+ * upload→version→index pipeline.
+ *
+ * This module is a LEAF like project-context-types.ts: handlers and tool-defs
+ * both import from here, and it must never import tool-defs.ts (module cycle).
+ * The Facade is per-call re-authorized behind SessionToolContext
+ * .getConnectorTools — null facade = fail closed, exactly the POO-196
+ * discipline. The 授权 state itself (which instance is connected) lives
+ * main-process side; this module only carries the contract.
+ */
+
+import { z } from 'zod';
+
+// ============================================================
+// Tool names
+// ============================================================
+
+export const CONNECTOR_FEISHU_SEARCH_TOOL_NAME = 'connector_feishu_search';
+export const CONNECTOR_FEISHU_FETCH_TOOL_NAME = 'connector_feishu_fetch';
+export const CONNECTOR_PUT_TO_LIBRARY_TOOL_NAME = 'connector_put_to_library';
+
+/**
+ * The names gated by SessionToolFilterOptions.allowConnectorTools — ONE
+ * constant, mirrored by the Pi dispatcher gate (pi-agent.ts) so the copies
+ * cannot drift.
+ */
+export const CONNECTOR_TOOL_NAMES = [
+  CONNECTOR_FEISHU_SEARCH_TOOL_NAME,
+  CONNECTOR_FEISHU_FETCH_TOOL_NAME,
+  CONNECTOR_PUT_TO_LIBRARY_TOOL_NAME,
+] as const;
+
+export const CONNECTOR_TOOL_NAME_SET: ReadonlySet<string> = new Set<string>(CONNECTOR_TOOL_NAMES);
+
+// ============================================================
+// Argument schemas (POO-361 tolerant-parse compatible: strict objects)
+// ============================================================
+
+export const ConnectorFeishuSearchArgsSchema = z
+  .object({
+    query: z.string().min(1).max(256),
+  })
+  .strict();
+export type ConnectorFeishuSearchArgs = z.output<typeof ConnectorFeishuSearchArgsSchema>;
+
+export const ConnectorFeishuFetchArgsSchema = z
+  .object({
+    /** A Feishu doc URL or a raw doc token. */
+    url_or_token: z.string().min(1).max(2048),
+  })
+  .strict();
+export type ConnectorFeishuFetchArgs = z.output<typeof ConnectorFeishuFetchArgsSchema>;
+
+/** What the user is filing: a document (full copy), or a placeholder item. */
+export const CONNECTOR_LIBRARY_KINDS = ['document', 'sheet', 'file'] as const;
+export type ConnectorLibraryKind = (typeof CONNECTOR_LIBRARY_KINDS)[number];
+
+export const ConnectorPutToLibraryArgsSchema = z
+  .object({
+    /** Library entry/asset display name (defaults proposed by the model). */
+    name: z.string().min(1).max(200),
+    /** 'document' files a full read-only markdown copy; others file a placeholder. */
+    kind: z.enum(CONNECTOR_LIBRARY_KINDS),
+    /** The Feishu doc URL (or token) the content comes from. */
+    source_ref: z.string().min(1).max(2048),
+  })
+  .strict();
+export type ConnectorPutToLibraryArgs = z.output<typeof ConnectorPutToLibraryArgsSchema>;
+
+// ============================================================
+// Results
+// ============================================================
+
+export interface ConnectorFeishuSearchHit {
+  title: string;
+  url?: string;
+  snippet?: string;
+}
+
+export interface ConnectorFeishuSearchResult {
+  ok: boolean;
+  hits: ConnectorFeishuSearchHit[];
+  /** Human-readable reason when ok is false (never error codes/fields). */
+  error?: string;
+}
+
+export interface ConnectorFeishuFetchResult {
+  ok: boolean;
+  title?: string;
+  url?: string;
+  markdown?: string;
+  error?: string;
+}
+
+export interface ConnectorPutToLibraryResult {
+  ok: boolean;
+  /** Human-readable outcome sentence for the model to relay. */
+  message: string;
+  assetId?: string;
+  entryId?: string;
+}
+
+// ============================================================
+// Facade
+// ============================================================
+
+/**
+ * POO-486 U2: the per-call re-authorized connector facade. Null/absent = the
+ * turn is not eligible (feishu not connected for the session's space, non-
+ * desktop turn, stale registration) — the handlers fail closed. Read at
+ * TOOL-CALL TIME so a disconnect mid-session stops resolving immediately.
+ */
+export interface ConnectorToolsFacade {
+  feishuSearch(query: string): Promise<ConnectorFeishuSearchResult>;
+  feishuFetch(urlOrToken: string): Promise<ConnectorFeishuFetchResult>;
+  putToLibrary(input: { name: string; kind: ConnectorLibraryKind; sourceRef: string }): Promise<ConnectorPutToLibraryResult>;
+}

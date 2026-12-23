@@ -1,0 +1,83 @@
+/**
+ * POO-486 U2 — the Feishu data plane bridge (Electron main only).
+ *
+ * The ONE FeishuConnectorDriver instance is shared by:
+ * - the connectors:* RPC handlers (the device-code connect flow), and
+ * - the session tools' ConnectorToolsDataPlane (search/fetch/connected
+ *   verdict behind the per-call facade server-side).
+ *
+ * The data plane is what server-core's SessionManager holds (set once at
+ * boot via setConnectorToolsDataPlane) — server-core never spawns the CLI
+ * itself and never reads the connector store directly; every authorization
+ * judgment about instance state stays in this main-process module.
+ */
+
+import { readConnectorInstances } from '@polo-ai/shared/connectors/storage'
+import type { ConnectorToolsDataPlane } from '@polo-ai/server-core/project-context/connector-tools'
+import { FeishuConnectorDriver, type FeishuSearchHit } from './feishu-driver'
+
+let driverInstance: FeishuConnectorDriver | null = null
+
+/** The process-wide driver (connect handlers + data plane share it). */
+export function getFeishuConnectorDriver(): FeishuConnectorDriver {
+  if (!driverInstance) driverInstance = new FeishuConnectorDriver()
+  return driverInstance
+}
+
+/** Test seam: drop the shared instance so a test can inject a fake-CLI driver. */
+export function resetFeishuConnectorDriverForTests(): void {
+  driverInstance = null
+}
+
+/**
+ * Is the Feishu instance of THIS account+space currently connected? A missing
+ * scope or ANY read failure answers false — the eligibility gate fails closed
+ * (probe failure reads NOT connected, never fail open).
+ */
+export function isFeishuConnected(accountId: string, productSpaceId: string): boolean {
+  if (!accountId || !productSpaceId) return false
+  try {
+    return readConnectorInstances(accountId, productSpaceId)
+      .some(row => row.connectorId === 'feishu' && row.status === 'connected')
+  } catch {
+    return false
+  }
+}
+
+/**
+ * The server-core bridge. Every method re-reads the CURRENT store state —
+ * nothing caches the connected verdict, so a disconnect mid-session stops
+ * resolving on the next call.
+ */
+export function createFeishuConnectorDataPlane(): ConnectorToolsDataPlane {
+  const driver = getFeishuConnectorDriver()
+  return {
+    feishuConnected: ({ accountId, productSpaceId }) => isFeishuConnected(accountId, productSpaceId),
+
+    async feishuSearch({ accountId, productSpaceId, query }) {
+      try {
+        const result = await driver.search(accountId, productSpaceId, query)
+        return { ok: true, hits: result.hits }
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : '飞书搜索暂时不可用，请稍后再试。' }
+      }
+    },
+
+    async feishuFetchDocument({ accountId, productSpaceId, urlOrToken }) {
+      try {
+        const result = await driver.fetchDocument(accountId, productSpaceId, urlOrToken)
+        return {
+          ok: !!result.markdown.trim(),
+          ...(result.title ? { title: result.title } : {}),
+          ...(result.url ? { url: result.url } : {}),
+          markdown: result.markdown,
+          ...(!result.markdown.trim() ? { error: '没能读取这份飞书文档的内容，请确认链接后重试。' } : {}),
+        }
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : '飞书文档读取暂时不可用，请稍后再试。' }
+      }
+    },
+  }
+}
+
+export type { FeishuSearchHit }

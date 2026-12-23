@@ -196,6 +196,8 @@ describe('sendMessage turn-failure recovery (POO-247)', () => {
       // per-turn invocation source; doubles only need to accept the call.
       setCurrentTurnInvocationSource(_source: unknown) {},
       allowProjectContext: false,
+      // POO-486 U2: the connector tools' per-turn visibility flag (fail closed).
+      allowConnectorTools: false,
       supportsBranching: true,
       getModel: () => 'fake-model',
       getSessionId: () => null,

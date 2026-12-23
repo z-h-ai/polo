@@ -284,6 +284,13 @@ export interface CoreBackendConfig {
    */
   getFileEditAt?: () => import('@polo-ai/session-tools-core').FileEditAtFacade | null;
 
+  /**
+   * POO-486 U2: per-call re-authorized connector facade factory, injected by
+   * the session layer (same discipline as getProjectContext). Null/absent =
+   * the connector_* handlers fail closed (未连接) — never a fabricated answer.
+   */
+  getConnectorTools?: () => import('@polo-ai/session-tools-core').ConnectorToolsFacade | null;
+
   /** Workspace configuration */
   workspace: Workspace;
 
@@ -875,6 +882,16 @@ export interface AgentBackend {
    * space, unbound, non-desktop, hidden/mini) fails closed without it.
    */
   allowProjectContext: boolean;
+
+  /**
+   * POO-486 U2: per-turn capability flag: whether the connector_* tools
+   * (connector_feishu_search / connector_feishu_fetch /
+   * connector_put_to_library) are visible. Set by the session layer before
+   * each turn — ONLY turns whose session's CURRENT space has a CONNECTED
+   * Feishu instance (and the desktop matrix holds). Every other turn fails
+   * closed without it.
+   */
+  allowConnectorTools: boolean;
 
   /**
    * POO-365: per-turn capability flag (rule 11): whether the in-app local

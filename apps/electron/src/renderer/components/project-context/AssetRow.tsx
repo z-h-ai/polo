@@ -309,7 +309,10 @@ export function AssetRow({
     ? (sourceNote
       ? t('projectContext.row.sourceSession', { title: sourceNote })
       : t('projectContext.row.sourceSessionNoTitle'))
-    : t('projectContext.row.sourceUploaded')
+    : asset.source.kind === 'connector'
+      // POO-486: connector-filed assets carry the bundle note (「来自飞书」).
+      ? ((asset.source.note ?? '').trim() || t('projectContext.row.sourceConnector'))
+      : t('projectContext.row.sourceUploaded')
 
   // POO-261 C7: the 「参考了」 jump highlight rides the same outline language
   // as the chat's latest-turn highlight, plus one nearest-block scroll so the

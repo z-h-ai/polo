@@ -26,6 +26,9 @@ export function getSessionToolProxyDefs(options?: SessionToolFilterOptions): Ses
     allowRenderUi: options?.allowRenderUi,
     allowGenerateApp: options?.allowGenerateApp,
     allowProjectContext: options?.allowProjectContext,
+    // POO-486 U2: the Feishu connector tools ride the per-turn connected
+    // verdict (default false, fail closed).
+    allowConnectorTools: options?.allowConnectorTools,
     // POO-358: the project WRITE tools (upload_project_files /
     // project_context_suggest) ride their own per-turn gate (default true).
     projectFilesWritable: options?.projectFilesWritable,

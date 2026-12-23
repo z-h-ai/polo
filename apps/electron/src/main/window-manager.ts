@@ -244,6 +244,15 @@ export class WindowManager {
     }
   }
 
+  /**
+   * POO-486 U2: Main-side entries (the Feishu connector opening the device-code
+   * authorization page) go through the SAME classified funnel as renderer
+   * opens — one choke point for URL safety, no raw shell.openExternal calls.
+   */
+  openExternalUrl(url: string, context: string): void {
+    this.openExternalFromRenderer(url, context)
+  }
+
   private openExternalFromRenderer(url: string, context: string, sourceWindow?: BrowserWindow): void {
     const classification = classifyExternalUrl(url)
 

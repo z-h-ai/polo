@@ -210,6 +210,29 @@ export {
   PROJECT_CONTEXT_TOOL_NAME_SET,
 } from './project-context-types.ts';
 
+// POO-486 U2: the Feishu connector tools (leaf module, same discipline as
+// project-context-types).
+export {
+  CONNECTOR_FEISHU_SEARCH_TOOL_NAME,
+  CONNECTOR_FEISHU_FETCH_TOOL_NAME,
+  CONNECTOR_PUT_TO_LIBRARY_TOOL_NAME,
+  CONNECTOR_TOOL_NAMES,
+  CONNECTOR_TOOL_NAME_SET,
+  CONNECTOR_LIBRARY_KINDS,
+  ConnectorFeishuSearchArgsSchema,
+  ConnectorFeishuFetchArgsSchema,
+  ConnectorPutToLibraryArgsSchema,
+} from './connector-tools-types.ts';
+
+export type {
+  ConnectorFeishuSearchHit,
+  ConnectorFeishuSearchResult,
+  ConnectorFeishuFetchResult,
+  ConnectorPutToLibraryResult,
+  ConnectorLibraryKind,
+  ConnectorToolsFacade,
+} from './connector-tools-types.ts';
+
 export type {
   ProjectContextSearchHit,
   ProjectContextLineFileRef,

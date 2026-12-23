@@ -83,6 +83,11 @@ const EVENT_FIELDS = {
   // the backup paths or any store content.
   credential_store_reset: ['ok', 'errorCode', 'backupCount'],
   app_update: ['stage', 'currentVersion', 'latestVersion'],
+  // POO-486 U2: connector connect lifecycle (spec §5.1 开始/完成/时长埋点).
+  // Counts and codes only — never the account, space or verification URL.
+  // `reason` distinguishes user_cancelled (用户取消) from the failure family.
+  connector_connect_started: ['connector'],
+  connector_connect_finished: ['connector', 'ok', 'reason', 'durationMs'],
   // POO-255: high-frequency failure families. The closure record of a
   // coalescing window is the latest representative plus `suppressedCount`.
   attachment_store_failed: ['stage', 'errorCode', 'errorSummary', 'isProjectSession', 'attachmentType', 'suppressedCount'],

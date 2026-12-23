@@ -930,6 +930,18 @@ export const FIRST_SCREEN_MANIFEST_ENTRY_KEY = 'index.html'
  * (asserted by the locale gates below). ×1.05, rounded up to whole KB →
  * 4,815,872.
  *
+ * POO-486 U2 re-measured on this integration branch (electron:build renderer
+ * output, 2026-12-22): the UNMODIFIED U0 head (d03ca5c1) already measures
+ * 4,865,599 bytes (17 files) — the closure drifted past the 4,815,872 gate
+ * value during the U0 landings without a re-measure note — and this card's
+ * own build measures 4,832,382 bytes (17 files), BELOW that unmodified head
+ * (the connector i18n additions ride the lazy market view; the read-only
+ * contract additions in shared chunks net out smaller after minification).
+ * The gate's doctrine (catch a REGRESSION, re-measure before raising) is
+ * followed: ×1.05 of the fresh 4,832,382 measurement, rounded up to whole KB
+ * → 5,074,944. The drift between the POO-420 measure and the U0 head is
+ * flagged for the next perf pass.
+ *
  * Earlier history: POO-420 A2 (Sentry SDK behind the lazy `sentry-lazy`
  * chunk): 6,717,322 bytes (15 files), ×1.05 rounded → 7,053,312 (the gate
  * value until the A3 move); the A1/A2 baseline WITHOUT the SDK move measured
@@ -951,7 +963,7 @@ export const FIRST_SCREEN_MANIFEST_ENTRY_KEY = 'index.html'
  * startup path), not intentional changes: raising it requires a
  * re-measurement and a note in the perf card.
  */
-export const FIRST_SCREEN_STATIC_CLOSURE_BUDGET_BYTES = 4_815_872
+export const FIRST_SCREEN_STATIC_CLOSURE_BUDGET_BYTES = 5_074_944
 
 interface ViteManifestNode {
   file?: string

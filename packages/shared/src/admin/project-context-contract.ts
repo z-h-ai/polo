@@ -383,7 +383,9 @@ export const PcAssetDtoSchema = z
     uploaderDisplayName: z.string().nullable(),
     source: z
       .object({
-        kind: z.enum(["file", "url", "session"]),
+        // POO-486: "connector" = filed from a connected connector bundle
+        // (e.g. Feishu) — the note names the bundle (「来自飞书」).
+        kind: z.enum(["file", "url", "session", "connector"]),
         note: z.string().max(PC_SOURCE_NOTE_MAX_CHARS).nullable(),
       })
       .strict(),
@@ -525,7 +527,8 @@ export const PcCreateAssetInputSchema = z
     tags: z.array(z.string().min(1).max(PC_TAG_MAX_CHARS)).max(PC_TAG_MAX_COUNT).default([]),
     source: z
       .object({
-        kind: z.enum(["file", "url", "session"]),
+        // POO-486: "connector" = filed from a connected connector bundle.
+        kind: z.enum(["file", "url", "session", "connector"]),
         note: z.string().max(PC_SOURCE_NOTE_MAX_CHARS).optional(),
       })
       .strict()
@@ -748,6 +751,15 @@ export const PcEntrySourceSchema = z.union([
       kind: z.literal("asset"),
       assetId: z.string(),
       version: z.number().int().min(1),
+    })
+    .strict(),
+  // POO-486: a connector-bundle placeholder (e.g.「来自飞书」) — `url` is the
+  // back-to-source link (「在飞书中查看」), `note` names the bundle.
+  z
+    .object({
+      kind: z.literal("connector"),
+      url: z.string().min(1),
+      note: z.string().max(PC_SOURCE_NOTE_MAX_CHARS).optional(),
     })
     .strict(),
 ]);
