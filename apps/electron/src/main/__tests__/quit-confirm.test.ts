@@ -261,6 +261,29 @@ describe('interceptQuitForRunningSessions', () => {
     expect(dialogCalls).toHaveLength(1)
   })
 
+  it('POO-484: SIGTERM while the dialog is open, then the user cancels — the next quit with tasks confirms again', async () => {
+    const { deps, calls } = makeDeps({ runningCount: 2 })
+    nextDialogResponse = 1
+
+    // Dialog is up. SIGTERM arrives while the user is still deciding (the
+    // index.ts handler flips the external-stop auto-confirm marker). No await
+    // in between: the marker is set BEFORE the cancel branch below runs.
+    expect(interceptQuitForRunningSessions(deps)).toBe(true)
+    markQuitAutoConfirmed()
+    await Bun.sleep(0)
+
+    // The user answers 「取消」 — this quit is off.
+    expect(calls.quitNow).toBe(0)
+    expect(isQuitConfirmed()).toBe(false)
+
+    // Cancel must wipe the auto-confirm residue too: a later quit with tasks
+    // still running must present the dialog again, never silently pass.
+    const next = makeDeps({ runningCount: 2 })
+    expect(interceptQuitForRunningSessions(next.deps)).toBe(true)
+    expect(next.calls.preventQuit).toBe(1)
+    expect(dialogCalls).toHaveLength(2)
+  })
+
   it('is single-flight: a repeated quit while the dialog is open never stacks a second dialog', async () => {
     const { deps, calls } = makeDeps({ runningCount: 2 })
 
