@@ -30,6 +30,17 @@ let currentBadgeCount: number = 0
 let currentBadgeAccent: 'needs' | 'neutral' = 'neutral'
 let instanceNumber: number | null = null  // Multi-instance dev: instance number for dock badge
 
+// Electron macOS (upstream issue #21610): the UNUserNotificationCenter click
+// response can only match a LIVE Notification instance. Ours were function-
+// local, so once the banner timed out the object was garbage-collected —
+// tapping the notification's entry in Notification Center then did nothing
+// at all: no click event, not even an app activation (12-23 real-machine
+// repro: banner clicks route fine, Notification-Center clicks were dead).
+// Hold strong references for the center's lifetime (FIFO cap — old entries
+// sink below the fold long before the cap). Clicked entries are released.
+const liveNotifications: Electron.Notification[] = []
+const MAX_LIVE_NOTIFICATIONS = 50
+
 /**
  * Initialize the notification service with window manager reference
  */
@@ -101,10 +112,29 @@ export function showNotification(
     icon: undefined,  // Will use app icon by default on macOS
   })
 
+  const releaseLive = () => {
+    const idx = liveNotifications.indexOf(notification)
+    if (idx > -1) liveNotifications.splice(idx, 1)
+  }
   notification.on('click', () => {
+    releaseLive()
     mainLog.info('Notification clicked:', { workspaceId, sessionId, messageId })
+    console.error('[nt-click] clicked, ws=', workspaceId, 'sid=', sessionId, 'mid=', messageId ?? 'none')
     handleNotificationClick(workspaceId, sessionId, messageId)
   })
+  notification.on('failed', (_event, error) => {
+    releaseLive()
+    console.error('[nt-click] FAILED:', error)
+    mainLog.error('Notification failed:', error)
+  })
+  notification.on('show', () => {
+    console.error('[nt-click] shown')
+  })
+  // Deliberately NO release on 'close': banner timeout is when the entry
+  // lands in Notification Center, and center clicks need the reference alive.
+
+  liveNotifications.push(notification)
+  while (liveNotifications.length > MAX_LIVE_NOTIFICATIONS) liveNotifications.shift()
 
   notification.show()
   mainLog.info('Notification shown:', { title, sessionId })
