@@ -42,6 +42,7 @@ import type {
   QuestionResolvedEvent,
   UsageUpdateEvent,
   GoalProjectionEvent,
+  PlanProjectionEvent,
   ThinkingActivityEvent,
   Effect,
 } from '../types'
@@ -566,6 +567,27 @@ export function handleGoalProjection(
     state,
     effects: [{
       type: 'goal_projection',
+      sessionId: event.sessionId,
+      projection: event.projection,
+    }],
+  }
+}
+
+/**
+ * Handle plan_projection (POO-481 U6) — forward the server's authoritative
+ * task-list projection to the App layer as an effect. Mirrors
+ * handleGoalProjection: the projection is per-session App state (not message
+ * state), so the session passes through unchanged and the App store applies
+ * the revision gate.
+ */
+export function handlePlanProjection(
+  state: SessionState,
+  event: PlanProjectionEvent
+): ProcessResult {
+  return {
+    state,
+    effects: [{
+      type: 'plan_projection',
       sessionId: event.sessionId,
       projection: event.projection,
     }],

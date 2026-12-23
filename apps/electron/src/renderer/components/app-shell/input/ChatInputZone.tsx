@@ -9,11 +9,12 @@ import type { SessionStatus } from '@/config/session-status-config'
 import type { BackgroundTask } from '../ActiveTasksBar'
 import { ActiveOptionBadges, PermissionModeDropdown, SessionInfoButton, StateBadge, resolveSessionStateBadge } from '../ActiveOptionBadges'
 import { GoalStrip } from '../GoalStrip'
+import { PlanStrip } from '../PlanStrip'
 import { InputContainer } from './InputContainer'
 import { InputErrorBoundary } from './InputErrorBoundary'
 import { AlertTriangle } from 'lucide-react'
 import { useAtomValue, useSetAtom } from 'jotai'
-import { goalModeActiveAtomFamily, goalProjectionAtomFamily } from '../../../atoms/sessions'
+import { goalModeActiveAtomFamily, goalProjectionAtomFamily, planProjectionAtomFamily } from '../../../atoms/sessions'
 import { useOptionalAppShellContext } from '../../../context/AppShellContext'
 
 export interface ChatInputStatusBanner {
@@ -105,6 +106,20 @@ export function ChatInputZoneBase({
     shell?.onGoalCommand?.(sessionId, command)
   }, [shell, sessionId])
 
+  // POO-481 U6: the plan strip rides the SAME slot as the Goal strip. The
+  // projection is server-authoritative (plan_projection events + the
+  // sessions:planProjection hydration pull); the strip's own condition table
+  // renders nothing for chat-only sessions (PLAN-UI-09 golden sample), when
+  // a live goal owns the slot, or when the list is terminal/done/stopped.
+  const planProjection = useAtomValue(planProjectionAtomFamily(sessionId))
+  const planRecord = planProjection?.plan ?? null
+  const handlePlanResume = React.useCallback(() => {
+    // Fire-and-forget by contract — the planResume command settles only when
+    // the resumed turn ends; the paused→running flip arrives as a
+    // plan_projection event. The promise is NEVER awaited for state.
+    shell?.onPlanResume?.(sessionId)
+  }, [shell, sessionId])
+
   // FX3 (P2-3): a structured input (question card etc.) renders StructuredInput
   // instead of the toolbar — the toolbar slots would never show, and the badge
   // row must keep the permission mode / state / 「信息」 controls alive there.
@@ -187,8 +202,15 @@ export function ChatInputZoneBase({
           onPause={() => handleGoalCommand('goalPause')}
           onResume={() => handleGoalCommand('goalResume')}
           onOpenFile={shell?.onOpenFile}
+          plan={planRecord}
         />
       )}
+      <PlanStrip
+        plan={planRecord}
+        goal={goal}
+        isProcessing={inputProps.isProcessing}
+        onResume={handlePlanResume}
+      />
 
       {shouldShowOptionBadges && (
         <ActiveOptionBadges

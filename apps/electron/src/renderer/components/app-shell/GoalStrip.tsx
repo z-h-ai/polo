@@ -33,11 +33,12 @@ import {
   X,
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
-import { isGoalRunning, type GoalRecord, type GoalTodoItem } from '@polo-ai/shared/protocol'
+import { isGoalRunning, isPlanTerminal, type GoalRecord, type GoalTodoItem, type PlanRecord } from '@polo-ai/shared/protocol'
 import { goalExpandedAtomFamily } from '../../atoms/sessions'
 import { formatGoalElapsed, goalElapsedMs } from './goal-progress'
 import { GOAL_BADGE_META, goalBadgeState } from './goal-status'
 import { describeGoalVerification } from './goal-verification-view'
+import { planCurrentStep } from './PlanStrip'
 
 export interface GoalStripProps {
   sessionId: string
@@ -46,6 +47,14 @@ export interface GoalStripProps {
   onResume?: () => void
   /** Journey #5: opens `file` evidence through the app's existing file entry. */
   onOpenFile?: (path: string) => void
+  /**
+   * POO-481 U6: the session's task-list (plan) record, when one exists. With
+   * a current step the collapsed line shows the SAME step copy PlanStrip
+   * would show (plus the step count) and the goal's original objective moves
+   * to the expanded panel's first line. Absent/step-less plan → the strip is
+   * byte-for-byte the pre-U6 DOM (PLAN-UI-09 golden sample pins the zone).
+   */
+  plan?: PlanRecord | null
 }
 
 const TODO_STATUS_META: Record<GoalTodoItem['status'], { icon: React.ReactNode; className: string; labelKey: string }> = {
@@ -85,7 +94,7 @@ const VERIFICATION_STATUS_META = {
   },
 } as const
 
-export function GoalStrip({ sessionId, goal, onPause, onResume, onOpenFile }: GoalStripProps) {
+export function GoalStrip({ sessionId, goal, onPause, onResume, onOpenFile, plan }: GoalStripProps) {
   const { t, i18n } = useTranslation()
   const [expanded, setExpanded] = useAtom(goalExpandedAtomFamily(sessionId))
   const running = isGoalRunning(goal.status)
@@ -129,6 +138,41 @@ export function GoalStrip({ sessionId, goal, onPause, onResume, onOpenFile }: Go
   )
   const completedCount = todos.filter(td => td.status === 'completed').length
   const verification = React.useMemo(() => describeGoalVerification(goal), [goal])
+
+  // POO-481 U6: with a live plan's current step, the collapsed line carries
+  // the SAME step copy PlanStrip shows (doing/awaiting/plain + step count)
+  // and the original objective drops to the panel's first line. Terminal /
+  // stopped / step-less plans leave the strip untouched (no plan DOM at all).
+  const planView = React.useMemo(() => {
+    if (!plan || isPlanTerminal(plan.status) || plan.status === 'stopped') return null
+    const { current, currentIndex, remaining, hasAwaiting } = planCurrentStep(plan.items)
+    if (!current) return null
+    // The goal strip is mounted while this session's goal lifecycle runs —
+    // its running state is the processing signal here (the plan under a live
+    // goal is being worked on exactly then).
+    if (isGoalRunning(goal.status)) {
+      return {
+        label: t('chat.plan.doing', { step: current.activeForm ?? current.content }),
+        currentIndex,
+        total: plan.items.length,
+        remaining,
+      }
+    }
+    if (hasAwaiting && current.status === 'awaiting_confirmation') {
+      return {
+        label: t('chat.plan.awaitingStep', { step: current.content }),
+        currentIndex,
+        total: plan.items.length,
+        remaining,
+      }
+    }
+    return {
+      label: current.content,
+      currentIndex,
+      total: plan.items.length,
+      remaining,
+    }
+  }, [plan, goal.status, t])
 
   const emptyKey = todos.length === 0
     ? goal.status === 'completed' || goal.status === 'ended'
@@ -180,8 +224,16 @@ export function GoalStrip({ sessionId, goal, onPause, onResume, onOpenFile }: Go
             data-testid="goal-strip-summary"
             className="min-w-0 flex-1 truncate font-medium text-foreground/90"
           >
-            {goal.objective}
+            {planView ? planView.label : goal.objective}
           </span>
+          {planView && (
+            <span
+              data-testid="goal-strip-plan-count"
+              className="shrink-0 tabular-nums text-muted-foreground"
+            >
+              {t('chat.plan.stepCount', { current: planView.currentIndex, total: planView.total })}
+            </span>
+          )}
           <span
             data-testid="goal-strip-elapsed"
             title={t('goal.elapsedLabel')}
@@ -235,6 +287,17 @@ export function GoalStrip({ sessionId, goal, onPause, onResume, onOpenFile }: Go
           className="min-h-0 overflow-hidden"
         >
           <div className="border-t border-foreground/10 px-3 py-2">
+            {/* POO-481 U6: when the plan step took over the collapsed line, the
+                goal's original objective stays readable as the panel's first
+                row. */}
+            {planView && (
+              <div
+                data-testid="goal-strip-plan-objective"
+                className="mb-1.5 break-words text-[14px] leading-5 text-foreground/85"
+              >
+                {goal.objective}
+              </div>
+            )}
             <div className="mb-1.5 flex items-center justify-between gap-2">
               <span className="text-xs font-medium text-muted-foreground">
                 {t('goal.panelHeading')}

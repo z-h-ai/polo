@@ -19,6 +19,9 @@ import {
   goalExpandedAtomFamily,
   goalModeActiveAtomFamily,
   sendFailureAtomFamily,
+  reducePlanProjection,
+  applyPlanProjectionAtom,
+  planProjectionAtomFamily,
 } from '../sessions'
 
 function msg(id: string, role: Message['role'] = 'user'): Message {
@@ -446,6 +449,99 @@ describe('goal atom families cleanup (POO-134 review F2)', () => {
     expect(store.get(goalProjectionAtomFamily('s2'))).toBeNull()
     expect(store.get(goalExpandedAtomFamily('s2'))).toBe(false)
     expect(store.get(goalModeActiveAtomFamily('s2'))).toBe(false)
+  })
+})
+
+// ===========================================================================
+// POO-481 U6: plan projection gate — the goal gate's mirror.
+// ===========================================================================
+
+function planRecord(overrides: Partial<import('@polo-ai/shared/protocol').PlanRecord> = {}): import('@polo-ai/shared/protocol').PlanRecord {
+  return {
+    id: 'plan-1',
+    status: 'active',
+    objective: 'Ship it',
+    items: [
+      { id: 't1', content: 'step one', status: 'completed', credited: true },
+      { id: 't2', content: 'step two', status: 'in_progress', credited: false },
+      { id: 't3', content: 'step three', status: 'pending', credited: false },
+    ],
+    noProgressRounds: 0,
+    verificationFailures: 0,
+    trace: [],
+    writtenPaths: [],
+    facts: [],
+    createdAt: 1,
+    updatedAt: 2,
+    revision: 1,
+    ...overrides,
+  }
+}
+
+function planProjection(revision: number, plan: import('@polo-ai/shared/protocol').PlanRecord | null, sessionId = 's1') {
+  return { revision, sessionId, plan }
+}
+
+describe('reducePlanProjection (POO-481 U6 revision gate)', () => {
+  it('accepts the first projection regardless of revision', () => {
+    const next = reducePlanProjection(null, planProjection(1, planRecord()))
+    expect(next?.revision).toBe(1)
+    expect(next?.plan?.id).toBe('plan-1')
+  })
+
+  it('drops stale and equal revisions so late events never regress live progress', () => {
+    const current = planProjection(7, planRecord({ revision: 7 }))
+    expect(reducePlanProjection(current, planProjection(7, planRecord({ status: 'stopped', revision: 7 })))).toBeNull()
+    expect(reducePlanProjection(current, planProjection(3, planRecord({ revision: 3 })))).toBeNull()
+  })
+
+  it('accepts higher revisions (progress + cleared lists ride the same gate)', () => {
+    const current = planProjection(2, planRecord({ revision: 2 }))
+    const progressed = reducePlanProjection(current, planProjection(3, planRecord({ revision: 3 })))
+    expect(progressed?.plan?.revision).toBe(3)
+    const cleared = reducePlanProjection(
+      planProjection(3, planRecord({ revision: 3 })),
+      planProjection(4, null),
+    )
+    expect(cleared?.plan).toBeNull()
+  })
+})
+
+describe('applyPlanProjectionAtom + per-session cleanup (POO-481 U6)', () => {
+  it('events and hydration share ONE gate: stale receipts never land', () => {
+    const store = createStore()
+    const sessionId = 'plan-gate-s1'
+    store.set(applyPlanProjectionAtom, sessionId, planProjection(5, planRecord({ revision: 5 })))
+    // A slow hydration receipt (revision 4) and a duplicate (5) are dropped.
+    store.set(applyPlanProjectionAtom, sessionId, planProjection(4, planRecord({ revision: 4 })))
+    store.set(applyPlanProjectionAtom, sessionId, planProjection(5, planRecord({ revision: 5 })))
+    expect(store.get(planProjectionAtomFamily(sessionId))?.revision).toBe(5)
+    // A fresher event lands.
+    store.set(applyPlanProjectionAtom, sessionId, planProjection(6, planRecord({ revision: 6, status: 'paused' })))
+    expect(store.get(planProjectionAtomFamily(sessionId))?.plan?.status).toBe('paused')
+  })
+
+  it('removeSessionAtom drops the plan projection atom for the deleted session', () => {
+    const store = createStore()
+    store.set(initializeSessionsAtom, [makeSession({ id: 's1' })])
+    store.set(planProjectionAtomFamily('s1'), planProjection(1, planRecord()))
+
+    store.set(removeSessionAtom, 's1')
+
+    expect(store.get(planProjectionAtomFamily('s1'))).toBeNull()
+  })
+
+  it('initializeSessionsAtom drops plan atoms of sessions missing from the new workspace', () => {
+    const store = createStore()
+    store.set(initializeSessionsAtom, [
+      makeSession({ id: 's1' }),
+      makeSession({ id: 's2' }),
+    ])
+    store.set(planProjectionAtomFamily('s2'), planProjection(1, planRecord()))
+
+    store.set(initializeSessionsAtom, [makeSession({ id: 's1' })])
+
+    expect(store.get(planProjectionAtomFamily('s2'))).toBeNull()
   })
 })
 

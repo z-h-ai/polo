@@ -12,7 +12,7 @@ import { createElement } from 'react'
 import { I18nextProvider } from 'react-i18next'
 import { getDefaultStore } from 'jotai'
 import { i18n, setupI18n } from '@polo-ai/shared/i18n'
-import type { GoalProjection } from '@polo-ai/shared/protocol'
+import type { GoalProjection, PlanItem, PlanRecord } from '@polo-ai/shared/protocol'
 
 if (typeof window === 'undefined') {
   GlobalRegistrator.register({
@@ -63,12 +63,16 @@ mock.module('@/components/app-shell/ActiveOptionBadges', () => ({
   },
 }))
 
-// onGoalCommand lands here (App.tsx owns the actual sessionCommand RPC).
+// onGoalCommand / onPlanResume land here (App.tsx owns the actual RPCs).
 let goalCommandCalls: Array<[string, 'goalPause' | 'goalResume' | 'goalEnd']> = []
+let planResumeCalls: string[] = []
 mock.module('@/context/AppShellContext', () => ({
   useOptionalAppShellContext: () => ({
     onGoalCommand: (sessionId: string, command: 'goalPause' | 'goalResume' | 'goalEnd') => {
       goalCommandCalls.push([sessionId, command])
+    },
+    onPlanResume: (sessionId: string) => {
+      planResumeCalls.push(sessionId)
     },
   }),
   useAppShellContext: () => {
@@ -78,7 +82,7 @@ mock.module('@/context/AppShellContext', () => ({
 
 const { cleanup, fireEvent, render, screen } = await import('@testing-library/react')
 const { ChatInputZone } = await import('../ChatInputZone')
-const { goalProjectionAtomFamily, goalModeActiveAtomFamily } = await import('../../../../atoms/sessions')
+const { goalProjectionAtomFamily, goalModeActiveAtomFamily, planProjectionAtomFamily } = await import('../../../../atoms/sessions')
 
 const store = getDefaultStore()
 let sessionSeq = 0
@@ -126,6 +130,7 @@ beforeEach(() => {
   cleanup()
   badgeProps = null
   goalCommandCalls = []
+  planResumeCalls = []
 })
 
 afterEach(() => {
@@ -248,5 +253,115 @@ describe('ChatInputZone × Goal 接线（POO-134）', () => {
     renderZone(p.sessionId)
     fireEvent.click(screen.getByTestId('goal-strip-resume'))
     expect(goalCommandCalls).toEqual([[p.sessionId, 'goalResume']])
+  })
+})
+
+// ===========================================================================
+// POO-481 U6: ChatInputZone × Plan wiring — the plan strip shares the goal
+// strip's slot and the goal strip's collapsed line carries the plan step.
+// ===========================================================================
+
+let planItemSeq = 0
+function planItem(content: string, status: PlanItem['status'], activeForm?: string): PlanItem {
+  planItemSeq += 1
+  return { id: `t${planItemSeq}`, content, status, credited: status === 'completed', ...(activeForm ? { activeForm } : {}) }
+}
+
+function planRecord(overrides: Partial<PlanRecord> = {}): PlanRecord {
+  return {
+    id: 'plan-1',
+    status: 'active',
+    objective: 'Build the onboarding page',
+    items: [
+      planItem('Lay out the header', 'completed'),
+      planItem('Write the hero copy', 'in_progress', 'Writing the hero copy'),
+      planItem('Wire the signup form', 'pending'),
+    ],
+    noProgressRounds: 0,
+    verificationFailures: 0,
+    trace: [],
+    writtenPaths: [],
+    facts: [],
+    createdAt: 1,
+    updatedAt: 2,
+    revision: 1,
+    ...overrides,
+  }
+}
+
+describe('ChatInputZone × Plan 接线（POO-481 U6）', () => {
+  it('goal 运行 + 清单在跑：Goal 折叠行换步骤文案加步数，仍一行（truncate），暂停/徽标不动', () => {
+    const p = projection()
+    store.set(goalProjectionAtomFamily(p.sessionId), p)
+    store.set(planProjectionAtomFamily(p.sessionId), { revision: 1, sessionId: p.sessionId, plan: planRecord() })
+    renderZone(p.sessionId)
+    // The goal's original objective gives the collapsed line to the plan step
+    // (same copy PlanStrip would show: doing(activeForm) + step count).
+    expect(screen.getByTestId('goal-strip-summary').textContent).toBe('Writing the hero copy…')
+    expect(screen.getByTestId('goal-strip-plan-count').textContent).toBe('Step 2 of 3')
+    // Still one line: the summary truncates; the count never wraps it.
+    expect(screen.getByTestId('goal-strip-summary').className).toContain('truncate')
+    // Goal controls untouched: pause button and status badge still render.
+    expect(screen.getByTestId('goal-strip-pause')).not.toBeNull()
+    expect(screen.getByTestId('goal-strip-status')).not.toBeNull()
+    // PlanStrip itself yields the slot while the goal is live.
+    expect(screen.queryByTestId('plan-strip')).toBeNull()
+  })
+
+  it('goal 展开面板首行放回原话', () => {
+    const p = projection()
+    store.set(goalProjectionAtomFamily(p.sessionId), p)
+    store.set(planProjectionAtomFamily(p.sessionId), { revision: 1, sessionId: p.sessionId, plan: planRecord() })
+    renderZone(p.sessionId)
+    fireEvent.click(screen.getByTestId('goal-strip-trigger'))
+    expect(screen.getByTestId('goal-strip-plan-objective').textContent).toBe('Ship the renderer')
+  })
+
+  it('goal 模式无清单投影：折叠行保持原话，无任何 plan DOM（plan-pixel 金样钉无 goal 场景）', () => {
+    const p = projection()
+    store.set(goalProjectionAtomFamily(p.sessionId), p)
+    renderZone(p.sessionId)
+    expect(screen.getByTestId('goal-strip-summary').textContent).toBe('Ship the renderer')
+    expect(screen.queryByTestId('goal-strip-plan-count')).toBeNull()
+    expect(screen.queryByTestId('plan-strip')).toBeNull()
+  })
+
+  it('无 goal + 活清单：PlanStrip 渲染；暂停清单继续按钮汇入 onPlanResume（fire-and-forget）', () => {
+    const sessionId = `zone-plan-resume-${sessionSeq + 1}`
+    store.set(planProjectionAtomFamily(sessionId), {
+      revision: 1,
+      sessionId,
+      plan: planRecord({ status: 'paused', pauseReason: 'user_stop' }),
+    })
+    renderZone(sessionId)
+    expect(screen.getByTestId('plan-strip')).not.toBeNull()
+    expect(screen.getByTestId('plan-strip-resume').textContent).toBe('Resume')
+    fireEvent.click(screen.getByTestId('plan-strip-resume'))
+    expect(planResumeCalls).toEqual([sessionId])
+    expect(goalCommandCalls).toEqual([])
+  })
+
+  it('goal 终态（只读回执）+ 活清单：PlanStrip 与只读 Goal 条并存', () => {
+    const p = projection()
+    delete (p as { currentGoalId?: string }).currentGoalId
+    if (p.goal) p.goal.status = 'completed'
+    store.set(goalProjectionAtomFamily(p.sessionId), p)
+    store.set(planProjectionAtomFamily(p.sessionId), {
+      revision: 1,
+      sessionId: p.sessionId,
+      plan: planRecord({ status: 'paused', pauseReason: 'user_stop' }),
+    })
+    renderZone(p.sessionId)
+    // Journey #5 keeps the goal receipt readable; the live plan takes over the
+    // working-state line beside it.
+    expect(screen.getByTestId('goal-strip')).not.toBeNull()
+    expect(screen.getByTestId('plan-strip')).not.toBeNull()
+    expect(screen.getByTestId('plan-strip-resume')).not.toBeNull()
+  })
+
+  it('无清单投影（普通聊天）：PlanStrip 不产生任何 DOM', () => {
+    const sessionId = `zone-plan-empty-${sessionSeq + 1}`
+    renderZone(sessionId)
+    expect(screen.queryByTestId('plan-strip')).toBeNull()
   })
 })

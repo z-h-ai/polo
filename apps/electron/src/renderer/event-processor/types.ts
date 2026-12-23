@@ -5,7 +5,7 @@
  * All agent events flow through a single pure function for consistent state transitions.
  */
 
-import type { Session, Message, PermissionRequest, CredentialRequest, TypedError, PermissionMode, SessionStatus, AuthRequest, ToolDisplayMeta, QuestionRequest, GoalProjection } from '../../shared/types'
+import type { Session, Message, PermissionRequest, CredentialRequest, TypedError, PermissionMode, SessionStatus, AuthRequest, ToolDisplayMeta, QuestionRequest, GoalProjection, PlanProjection } from '../../shared/types'
 
 /**
  * Streaming state for a session - replaces streamingTextRef
@@ -534,6 +534,19 @@ export interface GoalProjectionEvent {
 }
 
 /**
+ * Plan projection event (POO-481 U4/U6) — the server's authoritative task-list
+ * state for a session. Mirrors GoalProjectionEvent: the payload is forwarded
+ * to the App layer as an effect; the revision monotonicity gate (drop
+ * `revision <=` highest seen) lives with the projection store so events and
+ * the hydration pull path share ONE gate.
+ */
+export interface PlanProjectionEvent {
+  type: 'plan_projection'
+  sessionId: string
+  projection: PlanProjection
+}
+
+/**
  * Union of all agent events
  */
 export type AgentEvent =
@@ -581,6 +594,7 @@ export type AgentEvent =
   | QuestionResolvedEvent
   | UsageUpdateEvent
   | GoalProjectionEvent
+  | PlanProjectionEvent
   | ThinkingActivityEvent
 
 /**
@@ -596,6 +610,7 @@ export type Effect =
   | { type: 'restore_input'; text: string }
   | { type: 'toast_error'; message: string }
   | { type: 'goal_projection'; sessionId: string; projection: GoalProjection }
+  | { type: 'plan_projection'; sessionId: string; projection: PlanProjection }
 
 /**
  * Result of processing an event
