@@ -296,7 +296,19 @@ import { DEFAULT_CLOSED_STATUS_IDS, TaskSubscriptionManager, loadTaskChains, tra
 import { buildBackendRuntimeSignature, buildRestartRequiredSignature, filterAttachmentsForModelInput } from './runtime-config'
 import { hydrateStoredPathAttachmentBytes } from './attachment-model-input'
 import { startTurnTiming, type TurnTimingExitKind, type TurnTimingStopReason, type TurnTimingTracker } from './turn-timing'
-import { sanitizeLastStopTail } from './last-stop-sanitize'
+import { sanitizeLastStopTail, LAST_SYSTEM_STOP_FOLLOWS_SENTENCE } from './last-stop-sanitize'
+// POO-481 U4: the main-process plan (task list) controller — persisted copy,
+// turn-start resolution, re-injection reminder, pause/resume/cold-start.
+import {
+  PlanController,
+  buildPlanReminder,
+  countRemainingPlanItems,
+  extractPlanWrittenPath,
+  type PlanControllerHost,
+  type PlanDirective,
+  type ResolvedPlanTurn,
+} from './plan-controller'
+import { hasUncompletedItems, isPlanTerminal, type PlanFact, type PlanProjection, type PlanRecord } from '@polo-ai/shared/protocol'
 
 // Import from server-core domain utilities
 import { sanitizeForTitle, shouldActivateBrowserOverlay, normalizeBrowserToolName, rollbackFailedBranchCreation, releaseBrowserOwnershipOnForcedStop } from '@polo-ai/server-core/domain'
@@ -459,7 +471,7 @@ const PLAN_APPROVAL_MESSAGE = 'Plan approved, please execute.'
 // ============================================================================
 // POO-134: Goal state — one authoritative server-side controller per session.
 // ============================================================================
-import { GOAL_VERIFICATION_MAX_FILE_CHARS, buildGoalProjection, GoalController, resolveEvidenceBase, resolveEvidenceInputPath, sha256Hex, summarizeGoalFactInput, type GoalControllerHost, type GoalRuntimeState, type GoalTurnBinding, type LastSystemStop } from './goal-controller'
+import { GOAL_VERIFICATION_MAX_FILE_CHARS, buildGoalProjection, GoalController, resolveEvidenceBase, resolveEvidenceInputPath, sha256Hex, summarizeGoalFactInput, summarizeGoalFactResult, type GoalControllerHost, type GoalRuntimeState, type GoalTurnBinding, type LastSystemStop } from './goal-controller'
 import { GOAL_UPDATE_TOOL_NAME, parseGoalUpdateReportPayload, type GoalUpdateReport } from '@polo-ai/session-tools-core'
 import type { GoalProjection, GoalRecord } from '@polo-ai/shared/protocol'
 import { isGoalRunning, isGoalTerminal } from '@polo-ai/shared/protocol'
@@ -1667,6 +1679,28 @@ interface ManagedSession {
    * is approved. Runtime-only.
    */
   goalPlanReviewPending?: boolean
+  /**
+   * POO-481: the session's plan (task list) — the main process' persisted
+   * copy of the worker's live list. The worker writes items / counters /
+   * trace / status (applied through applyPlanSnapshot); the main process
+   * owns facts / writtenPaths and the pause / resume / cold-start
+   * transitions. Persisted via SESSION_PERSISTENT_FIELDS; a session JSONL
+   * without it is an ordinary chat (plan §11).
+   */
+  plan?: PlanRecord
+  /**
+   * POO-481: monotonic per-session plan projection revision — the ONLY
+   * ordering plan_projection consumers may trust. Persisted so a restart
+   * never re-broadcasts a revision a client has already seen.
+   */
+  planProjectionRevision?: number
+  /**
+   * POO-481: ONE-SHOT marker set by planResume before its「继续」send, so
+   * THAT turn's reminder carries the `resume_after_user_stop` directive.
+   * Consumed by resolvePlanTurn (cleared regardless of eligibility).
+   * Runtime-only.
+   */
+  planResumeDirectivePending?: boolean
 }
 
 /**
@@ -1999,8 +2033,10 @@ export function buildProjectFilesReadOnlyNotice(allowProjectContext: boolean, pr
 /** The parked tail is the last ≤200 chars of the turn's final assistant text. */
 const LAST_SYSTEM_STOP_TAIL_CHARS = 200
 
-/** The unified trailing sentence appended to every variant. */
-const LAST_SYSTEM_STOP_FOLLOWS_SENTENCE = "The user's new message is above; if it changes the task, follow it and skip whatever no longer applies."
+// The unified trailing sentence appended to every variant now lives on the
+// shared `last-stop-sanitize` module (POO-481 U4: the plan reminder's
+// directive sentences append the SAME sentence and plan-controller must not
+// import this file) — imported at the top as LAST_SYSTEM_STOP_FOLLOWS_SENTENCE.
 
 /**
  * The per-outcome body of the parked-stop reminder. The three error-route
@@ -2031,27 +2067,29 @@ const LAST_SYSTEM_STOP_ERROR_ROUTE_BODIES: Record<'stalled' | 'no_response' | 'c
  * conversation, and thinking_only/empty_response have no useful written
  * point).
  */
-export function buildLastSystemStopReminder(lastStop: LastSystemStop): string | null {
-  const body = (() => {
-    switch (lastStop.outcome) {
-      case 'incomplete': {
-        const tail = lastStop.tail
-          ? ` It ended with: "${sanitizeLastStopTail(lastStop.tail)}"`
-          : ''
-        return `Your previous reply stopped before finishing (output limit reached). Continue from the exact point where it stopped — no apology, no recap. If it stopped mid-sentence, continue that sentence. Break the remaining work into smaller pieces and write them one at a time.${tail} ${LAST_SYSTEM_STOP_FOLLOWS_SENTENCE}`
-      }
-      case 'stalled':
-      case 'no_response':
-      case 'compaction_failed':
-        return LAST_SYSTEM_STOP_ERROR_ROUTE_BODIES[lastStop.outcome]
-      case 'thinking_only':
-        return `Your previous reply spent its entire output allowance on reasoning and produced no answer. Do not repeat that reasoning. Give your conclusion first, then write the remaining work in small pieces, one at a time. ${LAST_SYSTEM_STOP_FOLLOWS_SENTENCE}`
-      case 'empty_response':
-        return `Your previous reply was empty. Answer the user's message now, briefly and directly. ${LAST_SYSTEM_STOP_FOLLOWS_SENTENCE}`
-      default:
-        return null
+export function buildLastSystemStopReminderBody(lastStop: LastSystemStop): string | null {
+  switch (lastStop.outcome) {
+    case 'incomplete': {
+      const tail = lastStop.tail
+        ? ` It ended with: "${sanitizeLastStopTail(lastStop.tail)}"`
+        : ''
+      return `Your previous reply stopped before finishing (output limit reached). Continue from the exact point where it stopped — no apology, no recap. If it stopped mid-sentence, continue that sentence. Break the remaining work into smaller pieces and write them one at a time.${tail} ${LAST_SYSTEM_STOP_FOLLOWS_SENTENCE}`
     }
-  })()
+    case 'stalled':
+    case 'no_response':
+    case 'compaction_failed':
+      return LAST_SYSTEM_STOP_ERROR_ROUTE_BODIES[lastStop.outcome]
+    case 'thinking_only':
+      return `Your previous reply spent its entire output allowance on reasoning and produced no answer. Do not repeat that reasoning. Give your conclusion first, then write the remaining work in small pieces, one at a time. ${LAST_SYSTEM_STOP_FOLLOWS_SENTENCE}`
+    case 'empty_response':
+      return `Your previous reply was empty. Answer the user's message now, briefly and directly. ${LAST_SYSTEM_STOP_FOLLOWS_SENTENCE}`
+    default:
+      return null
+  }
+}
+
+export function buildLastSystemStopReminder(lastStop: LastSystemStop): string | null {
+  const body = buildLastSystemStopReminderBody(lastStop)
   if (!body) return null
   return `<system-reminder>${body}</system-reminder>`
 }
@@ -2844,6 +2882,50 @@ export class SessionManager implements ISessionManager {
   private get goal(): GoalController {
     if (!this._goalController) this._goalController = new GoalController(this.createGoalControllerHost())
     return this._goalController
+  }
+
+  // ------------------------------------------------------------------
+  // POO-481: the ONE plan (task list) authority for the main process —
+  // persisted copy, turn-start resolution, re-injection reminder inputs,
+  // pause / resume / cold-start transitions. Same host-seam pattern as the
+  // goal controller above.
+  // ------------------------------------------------------------------
+  private _planController?: PlanController
+  private get planController(): PlanController {
+    if (!this._planController) this._planController = new PlanController(this.createPlanControllerHost())
+    return this._planController
+  }
+
+  /** Test/introspection access to the shared plan controller. */
+  get planControllerForTests(): PlanController {
+    return this.planController
+  }
+
+  private createPlanControllerHost(): PlanControllerHost {
+    const managedOf = (sessionId: string): ManagedSession | undefined => this.sessions.get(sessionId)
+    return {
+      now: () => this.monotonic(),
+      info: (message, ...details) => sessionLog.info(message, ...details),
+      warn: (message, ...details) => sessionLog.warn(message, ...details),
+      error: (message, ...details) => sessionLog.error(message, ...details),
+      persistSession: sessionId => {
+        const managed = managedOf(sessionId)
+        if (managed) this.persistSession(managed)
+      },
+      persistPlanMetadataCold: async (sessionId, plan, revision) => {
+        const managed = managedOf(sessionId)
+        if (!managed) return
+        await updateSessionMetadata(this.storeRootForManaged(managed), sessionId, {
+          plan,
+          planProjectionRevision: revision,
+        })
+      },
+      publishProjection: (sessionId, projection: PlanProjection) => {
+        const managed = managedOf(sessionId)
+        if (!managed) return
+        this.sendEvent({ type: 'plan_projection', sessionId, projection }, managed.workspace.id)
+      },
+    }
   }
 
   /** Test/introspection access to the shared controller. */
@@ -4995,6 +5077,16 @@ export class SessionManager implements ISessionManager {
         sessionLog.error(`[goal] cold-start recovery failed for session ${meta.id}:`, error)
       })
     }
+    // POO-481 cold-start recovery (plan §6 冷启动): a list found `active`
+    // after a restart becomes paused(app_quit) — the crash-to-restart gap
+    // never reads as a running list. Header-only write (no message
+    // hydration); the plan projection revision advances so clients drop any
+    // pre-crash projection they still hold.
+    if (managed.plan && managed.plan.status === 'active') {
+      void this.planController.recoverOnColdStart(managed).catch((error: unknown) => {
+        sessionLog.error(`[plan] cold-start recovery failed for session ${meta.id}:`, error)
+      })
+    }
     if (this.cliAuthority) {
       this.assertCliSessionOwned(meta.id)
       this.cliAuthority.assertConnection(managed.llmConnection ? getLlmConnection(managed.llmConnection) : null)
@@ -5998,8 +6090,11 @@ export class SessionManager implements ISessionManager {
       // interruption: the new quit killed a different turn and its marker
       // belongs after the newer turns.
       const lastMessage = managed.messages[managed.messages.length - 1]
-      const alreadyMarked = lastMessage?.statusType === 'response_interrupted'
-        && lastMessage?.interruptReason === 'app-quit'
+      // POO-481 U4: the idempotency guard recognizes BOTH marker shapes — a
+      // session whose list paused at the quit carries the plan_paused marker.
+      const alreadyMarked = (lastMessage?.statusType === 'response_interrupted'
+        && lastMessage?.interruptReason === 'app-quit')
+        || lastMessage?.statusType === 'plan_paused'
       if (alreadyMarked) {
         sessionLog.info(`[interrupted-sessions] skip ${entry.sessionId}: app-quit marker already present at the tail`)
         continue
@@ -6010,18 +6105,40 @@ export class SessionManager implements ISessionManager {
       // monotonic clock when a record predates the `at` field or carries a
       // non-positive one.
       const interruptedAt = entry.at && entry.at > 0 ? entry.at : this.monotonic()
-      const interruptedMessage: Message = {
-        id: generateMessageId(),
-        role: 'info',
-        // R-AT: localized — this content renders verbatim in the chat transcript
-        content: i18n.t('chat.appQuitInterrupted'),
-        timestamp: interruptedAt,
-        // R-AT: typed marker — the transcript renders the「让它接着做」affordance
-        // on this marker (ChatDisplay info branch, app-quit reason), never on
-        // plain info rows.
-        statusType: 'response_interrupted',
-        interruptReason: 'app-quit',
-      }
+      // POO-481 U4 (plan §6 冷启动): the cold-start recovery above already
+      // paused an ACTIVE list as paused(app_quit) — this session's marker is
+      // then the plan_paused one (「已暂停 · 还有 N 步没做」+「继续」), keeping
+      // interruptReason 'app-quit' for bookkeeping; every other session keeps
+      // the plain「让它接着做」response_interrupted marker.
+      const quitPausedPlan = managed.plan?.status === 'paused'
+        && managed.plan.pauseReason === 'app_quit'
+        && hasUncompletedItems(managed.plan.items)
+        ? managed.plan
+        : undefined
+      const planPausedRemainingAtQuit = quitPausedPlan ? countRemainingPlanItems(quitPausedPlan.items) : undefined
+      const interruptedMessage: Message = quitPausedPlan
+        ? {
+            id: generateMessageId(),
+            role: 'info',
+            // chat.plan.pausedRemaining lands with the U8 locale batch.
+            content: i18n.t('chat.plan.pausedRemaining', { count: planPausedRemainingAtQuit ?? 0 }) ?? '',
+            timestamp: interruptedAt,
+            statusType: 'plan_paused',
+            interruptReason: 'app-quit',
+            planRemaining: planPausedRemainingAtQuit,
+          }
+        : {
+            id: generateMessageId(),
+            role: 'info',
+            // R-AT: localized — this content renders verbatim in the chat transcript
+            content: i18n.t('chat.appQuitInterrupted'),
+            timestamp: interruptedAt,
+            // R-AT: typed marker — the transcript renders the「让它接着做」affordance
+            // on this marker (ChatDisplay info branch, app-quit reason), never on
+            // plain info rows.
+            statusType: 'response_interrupted',
+            interruptReason: 'app-quit',
+          }
       managed.messages.push(interruptedMessage)
       this.persistSession(managed)
       try {
@@ -13241,6 +13358,14 @@ export class SessionManager implements ISessionManager {
     // on the question-state lock re-evaluates in-lock (see below) and can
     // claim a freshly freed reservation there.
     let holdsReservation = claimedAtEntry
+    // POO-481 U4: the plan (task list) turn-start resolution, assigned inside
+    // the locked commit section (beside the goal binding) and consumed by the
+    // send path below — the eligibility triple (desktop × not-hidden ×
+    // not-mini) plus "not goal-bound" decides whether the worker sees a plan
+    // field at all; the resolution carries the prompt payload, the reminder
+    // directive and the eligibility verdict the chat loop's fact collection
+    // reuses.
+    let planTurnResolution: ResolvedPlanTurn | undefined
     if (claimedAtEntry) {
       managed.turnStartReserved = true
       this.applyTurnInvocationSource(managed, invocationSource)
@@ -13740,7 +13865,7 @@ export class SessionManager implements ISessionManager {
             `[goal] internal continuation turn started (source=${internalContinuation!.source}-claim, goalId=${goalNow.id}, runGeneration=${goalNow.runGeneration}, generation=${managed.processingGeneration}, sessionId=${sessionId})`,
           )
         }
-        this.goal.bindTurn(managed, {
+        const goalBinding = this.goal.bindTurn(managed, {
           goalIntent: options?.goalIntent,
           // ICR-1: an internal continuation carries NO user message id — there
           // is nothing to anchor and nothing to bind as a supplement.
@@ -13754,6 +13879,25 @@ export class SessionManager implements ISessionManager {
           // manual/stop pause stays ordinary chat — no keyword guessing.
           questionAnswer: userMessage?.questionResponse !== undefined,
         })
+        // POO-481 U4 (plan §3 用户发消息起点): the plan turn-start resolution
+        // runs in the SAME locked critical section as the goal binding so the
+        // goal-bound verdict and the mutated record (awaiting flip, counter
+        // zeroing) can never drift from the turn that carries them. A
+        // non-eligible turn (not desktop / hidden / mini / goal-bound) gets NO
+        // plan field at all — the worker-side zero-behaviour contract.
+        // planResume's one-shot marker is consumed here regardless (a stale
+        // marker must not leak onto a later turn).
+        const planResumePending = managed.planResumeDirectivePending === true
+        managed.planResumeDirectivePending = undefined
+        planTurnResolution = this.planController.resolvePlanTurn(managed, {
+          invocationSource,
+          hidden: managed.hidden,
+          isMini: managed.systemPromptPreset === 'mini',
+          goalBound: goalBinding.bound === true,
+        }, planResumePending)
+        if (planResumePending) {
+          sessionLog.info(`PLAN_RESUME sendKind=planResume session=${sessionId} directive=${planTurnResolution.directive ?? 'none'}`)
+        }
       })
       if (droppedDuplicateRetry) {
         sessionLog.info(`sendMessage: dropped duplicate source-activation retry for ${sessionId}`)
@@ -14164,13 +14308,25 @@ export class SessionManager implements ISessionManager {
       // reminder WINS and the interruption note is skipped (the flag is still
       // consumed one-shot so a stale「was interrupted」cannot leak onto a
       // later turn).
+      //
+      // POO-481 U4 (plan §6 回灌): the plan re-injection shares the SAME
+      // entry — when an eligible turn's list has uncompleted steps, the stop
+      // hand-off body goes FIRST and the plan list + directive sentence are
+      // appended into ONE combined <system-reminder> frame; the interruption
+      // note is skipped in that case too (same reasoning as the stop
+      // reminder). paused(user_stop) lists never inject (only planResume
+      // resumes those); goal rounds are excluded via the eligibility gate.
       const parkedStop = !internalContinuation ? managed.lastSystemStop : undefined
-      const stopReminder = parkedStop ? buildLastSystemStopReminder(parkedStop) : null
+      const stopReminderBody = parkedStop ? buildLastSystemStopReminderBody(parkedStop) : null
+      const stopReminder = stopReminderBody ? `<system-reminder>${stopReminderBody}</system-reminder>` : null
       if (parkedStop) managed.lastSystemStop = undefined
+      const planReminder = planTurnResolution?.injectReminder
+        ? buildPlanReminder(managed.plan, planTurnResolution.directive, stopReminderBody)
+        : null
       let effectiveMessage = message
       if (managed.wasInterrupted) {
         managed.wasInterrupted = false
-        if (!stopReminder) {
+        if (!stopReminder && !planReminder) {
           effectiveMessage = `${message}\n\n<system-reminder>The previous assistant response was interrupted by the user and may be incomplete. Do not repeat or continue the interrupted response unless asked. Focus on the new message above.</system-reminder>`
         }
       }
@@ -14184,7 +14340,12 @@ export class SessionManager implements ISessionManager {
       // continuation prompt carries the hand-off (continueGoal consumed the
       // slot already; ruling ⑧ keeps the goal round free of the chat-frame
       // reminder). SDK context only: never a user bubble, never persisted.
-      if (stopReminder) {
+      // POO-481 U4: when the plan reminder rode the SAME frame (below), the
+      // stop body is already inside it — the standalone frame is skipped.
+      if (planReminder) {
+        effectiveMessage = `${effectiveMessage}\n\n${planReminder}`
+        sessionLog.info(`PLAN_REMINDER_INJECT directive=${planTurnResolution!.directive ?? 'none'}${parkedStop ? ` lastStopOutcome=${parkedStop.outcome}` : ''}`)
+      } else if (stopReminder) {
         effectiveMessage = `${effectiveMessage}\n\n${stopReminder}`
         sessionLog.info(`LAST_SYSTEM_STOP_INJECT outcome=${parkedStop!.outcome} tailChars=${parkedStop!.tail?.length ?? 0}`)
       }
@@ -14331,14 +14492,21 @@ export class SessionManager implements ISessionManager {
       }
       // Any non-empty key decides that mention options ride; with none of
       // the three, the third argument stays undefined (no options at all).
+      // POO-481 U4 (plan §4): an eligible turn ALWAYS carries `planTurn`
+      // (`record: null` = no live list yet — a list created this turn applies
+      // at once); non-eligible turns carry NO plan field at all, which keeps
+      // the worker's v0.91.0 behaviour byte-for-byte (plan §11).
+      const planTurnPrompt = planTurnResolution?.planTurn
+      const hasSkillOptions = (satisfiedSkillSlugs && satisfiedSkillSlugs.length > 0)
+        || (unavailableSkillSlugs && unavailableSkillSlugs.length > 0)
+        || Boolean(invokedSkillsContext)
       const chatOptions =
-        (satisfiedSkillSlugs && satisfiedSkillSlugs.length > 0)
-          || (unavailableSkillSlugs && unavailableSkillSlugs.length > 0)
-          || Boolean(invokedSkillsContext)
+        hasSkillOptions || planTurnPrompt
           ? {
               ...(satisfiedSkillSlugs && satisfiedSkillSlugs.length > 0 ? { satisfiedSkillSlugs } : {}),
               ...(unavailableSkillSlugs && unavailableSkillSlugs.length > 0 ? { unavailableSkillSlugs } : {}),
               ...(invokedSkillsContext ? { invokedSkillsContext } : {}),
+              ...(planTurnPrompt ? { planTurn: planTurnPrompt } : {}),
             }
           : undefined
       const chatIterator = agent.chat(
@@ -14367,6 +14535,20 @@ export class SessionManager implements ISessionManager {
       // turn_outcome), consumed by the terminal table at the `complete`
       // event (plan §3 终态 → 主进程处理).
       let turnOutcomeEvent: Extract<AgentEvent, { type: 'turn_outcome' }> | undefined
+      // POO-481 U4: this turn's plan fact staging (plan §6 事实采集) — bounded
+      // summaries captured at the REAL tool execution point, merged into the
+      // persisted record at turn end (回合末清单仍在时). Written paths ride
+      // the same gate. Only a plan turn (eligible, plan field sent) collects.
+      const planTurnActive = planTurnResolution?.planTurn !== undefined
+      const planFacts: PlanFact[] = []
+      const planWrittenPaths: string[] = []
+      // start→fact index so a matching tool_result lands on the SAME fact row
+      // (the goal pipeline's pairing shape, minus the goal-specific staging).
+      const planFactStarts = new Map<string, number>()
+      // POO-481 U4 (plan §6 终态表): a snapshot with status 'completed' was
+      // seen THIS turn — the complete route turns it into the plan_completed
+      // info row (with the final-list summary).
+      let planSnapshotCompletedThisTurn = false
       // POO-480 unit 8 review P1: the「回一句」hand-off tail must come from
       // THIS turn's own final text. A turn that only made tool calls (W24:
       // truncated tool calls exhausted the budget) wrote no body — falling
@@ -14410,6 +14592,51 @@ export class SessionManager implements ISessionManager {
           piEndedOnToolUse = true
         } else if (event.type === 'turn_outcome') {
           turnOutcomeEvent = event
+        } else if (event.type === 'plan_update') {
+          // POO-481 U4 (plan §4/§6): the worker's live-list report — merged
+          // onto the persisted copy (whole-replace on a new id, same-id merge
+          // that keeps facts / writtenPaths, sticky paused(user_stop)),
+          // persisted, projected. Runs on EVERY turn kind; a supersede is
+          // logged with the retired id.
+          const merged = this.planController.applyPlanSnapshot(managed, event.snapshot)
+          if (merged.status === 'completed') planSnapshotCompletedThisTurn = true
+          if (event.supersededId) {
+            sessionLog.info(`PLAN_UPDATE superseded=${event.supersededId} new=${merged.id} items=${merged.items.length} status=${merged.status}`)
+          }
+        }
+        // POO-481 U4 (plan §6 事实采集): only a plan turn collects — bounded
+        // semantic summaries via the SAME goal pipeline (scrub → clip), and
+        // Write/Edit paths for the verifier's fenced file reads (U5). A
+        // matching result lands on its start's fact row; sub-agent traffic
+        // (parentToolUseId) is excluded like the goal observation.
+        if (planTurnActive && (event.type === 'tool_start' || event.type === 'tool_result') && !event.parentToolUseId) {
+          if (event.type === 'tool_start') {
+            const writtenPath = extractPlanWrittenPath(event.toolName, event.input)
+            if (writtenPath) planWrittenPaths.push(writtenPath)
+            planFactStarts.set(event.toolUseId, planFacts.length)
+            planFacts.push({
+              seq: planFacts.length + 1,
+              toolName: event.toolName,
+              inputSummary: event.input && typeof event.input === 'object' && Object.keys(event.input as Record<string, unknown>).length > 0
+                ? summarizeGoalFactInput(event.toolName, event.input)
+                : '',
+            })
+          } else {
+            const resultText = typeof event.result === 'string' ? event.result : ''
+            const startFactIndex = planFactStarts.get(event.toolUseId)
+            if (startFactIndex !== undefined && planFacts[startFactIndex]) {
+              planFacts[startFactIndex].resultSummary = summarizeGoalFactResult(event.toolName ?? '', resultText)
+              if (event.isError === true) planFacts[startFactIndex].isError = true
+            } else {
+              planFacts.push({
+                seq: planFacts.length + 1,
+                toolName: event.toolName ?? '',
+                inputSummary: '',
+                resultSummary: summarizeGoalFactResult(event.toolName ?? '', resultText),
+                isError: event.isError === true,
+              })
+            }
+          }
         }
         // POO-479 unit 4 — no-motion watchdog (plan Q6): armed from THIS
         // turn's `prompt_dispatched` for user-initiated sends only; ANY
@@ -14659,6 +14886,20 @@ export class SessionManager implements ISessionManager {
           // (lastSystemStop still parks). The error-route rows keep their
           // notes in goal mode (照终态表).
           const goalAutoContinues = managed.goalRuntime?.turn !== undefined
+          // POO-481 U4 (plan §6 事实采集): the turn's staged facts / written
+          // paths merge into the persisted record when the list still exists
+          // at turn end — bounded, scrubbed at capture time.
+          if (planTurnActive && (planFacts.length > 0 || planWrittenPaths.length > 0)) {
+            this.planController.mergeTurnFacts(managed, planFacts, planWrittenPaths)
+          }
+          // POO-481 U4 (plan §6 终态表): the standalone list's remaining step
+          // count rides the four stop-explaining notes as the small-print
+          // second line — only on !goalAutoContinues turns with uncompleted
+          // steps (a goal round renders its list through the continuation
+          // prompt, never through these notes).
+          const planRemainingForNotes = !goalAutoContinues && managed.plan && hasUncompletedItems(managed.plan.items)
+            ? countRemainingPlanItems(managed.plan.items)
+            : undefined
           if (turnOutcome) {
             if (managed.stopRequested || turnOutcome === 'completed' || turnOutcome === 'aborted' || turnOutcome === 'error') {
               managed.lastSystemStop = undefined
@@ -14689,9 +14930,9 @@ export class SessionManager implements ISessionManager {
             turnTimingExit = 'error'
             turnTimingExitAt = performance.now()
             turnTimingStopReason = turnOutcome
-            if (turnOutcome === 'stalled') this.pushTurnStopNote(managed, 'turn_stalled', 'chat.turnStop.stalled')
-            if (turnOutcome === 'no_response') this.pushTurnStopNote(managed, 'no_response', 'chat.turnStop.noResponse')
-            if (turnOutcome === 'compaction_failed') this.pushTurnStopNote(managed, 'compaction_failed', 'chat.turnStop.compactionFailed')
+            if (turnOutcome === 'stalled') this.pushTurnStopNote(managed, 'turn_stalled', 'chat.turnStop.stalled', planRemainingForNotes)
+            if (turnOutcome === 'no_response') this.pushTurnStopNote(managed, 'no_response', 'chat.turnStop.noResponse', planRemainingForNotes)
+            if (turnOutcome === 'compaction_failed') this.pushTurnStopNote(managed, 'compaction_failed', 'chat.turnStop.compactionFailed', planRemainingForNotes)
           } else {
             turnTimingExit = 'complete'
             turnTimingExitAt = performance.now()
@@ -14706,13 +14947,26 @@ export class SessionManager implements ISessionManager {
               // Ruling ⑧ (extended): goal mode auto-continues — the「你回一句」
               // note is suppressed for BOTH rows, same reasoning as
               // incomplete/empty_response.
-              if (!goalAutoContinues) this.pushTurnStopNote(managed, 'turn_incomplete', 'chat.turnStop.incomplete')
+              if (!goalAutoContinues) this.pushTurnStopNote(managed, 'turn_incomplete', 'chat.turnStop.incomplete', planRemainingForNotes)
             } else if (turnOutcome === 'empty_response') {
               turnTimingStopReason = 'empty_response'
               // Ruling ⑧ (extended): goal mode auto-continues — no「你回一句」note.
-              if (!goalAutoContinues) this.pushTurnStopNote(managed, 'no_response', 'chat.turnStop.noResponse')
+              if (!goalAutoContinues) this.pushTurnStopNote(managed, 'no_response', 'chat.turnStop.noResponse', planRemainingForNotes)
             } else {
               turnTimingStopReason = piEndedOnToolUse ? 'tool_use' : 'end_turn'
+            }
+            // POO-481 U4 (plan §6 终态表 complete 路由):
+            // ① every step verified done this turn → the plan_completed row
+            //    (collapses to「已完成 N 步」, expandable via planSummary);
+            // ② THIS turn stopped the list for two no-progress rounds → the
+            //    plan_no_progress note (suppressed on goal rounds — the goal
+            //    controller drives its own pacing).
+            if (planSnapshotCompletedThisTurn && managed.plan?.status === 'completed') {
+              this.pushPlanCompletedNote(managed)
+            } else if (!goalAutoContinues && !managed.stopRequested
+              && turnOutcomeEvent?.reasons.includes('plan_no_progress')
+              && managed.plan?.status === 'stopped' && managed.plan.stopReason === 'no_progress') {
+              this.pushTurnStopNote(managed, 'plan_no_progress', 'chat.turnStop.planNoProgress', countRemainingPlanItems(managed.plan.items))
             }
           }
           // POO-134 ICR-4: settle a DEFERRED candidate verification HERE — the
@@ -15063,6 +15317,23 @@ export class SessionManager implements ISessionManager {
       }
     }
 
+    // POO-481 U4 (plan §6 Stop): a USER stop on a STANDALONE turn whose list
+    // is active with uncompleted steps pauses the LIST — paused(user_stop),
+    // own revision bump, projection published BEFORE the abort (same
+    // authoritative-state-first ordering as the goal pause above; the
+    // aborted turn's still-draining snapshots can never un-pause it — the
+    // sticky merge rule on the intake side). Silent cancels (redirect /
+    // internal) do NOT touch the list.
+    let planPausedByStop = false
+    let planPausedRemaining: number | undefined
+    if (!silent && managed.goalRuntime?.turn === undefined && managed.plan && managed.plan.status === 'active' && hasUncompletedItems(managed.plan.items)) {
+      const paused = this.planController.pauseForUserStop(managed)
+      if (paused) {
+        planPausedByStop = true
+        planPausedRemaining = countRemainingPlanItems(paused.items)
+      }
+    }
+
     // Force-abort via Query.close() - sends soft interrupt to the backend
     if (managed.agent) {
       managed.agent.forceAbort(AbortReason.UserStop)
@@ -15070,16 +15341,25 @@ export class SessionManager implements ISessionManager {
 
     // Only show "Response interrupted" message when user explicitly clicked Stop
     // Silent mode is used when redirecting (sending new message while processing)
+    // POO-481 U4: on a plan pause the marker is the plan_paused one instead —
+    // the transcript renders「已暂停 · 还有 N 步没做」+「继续」 (plan §9), and
+    // resolvePlanTurn keeps that list paused on the next plain message.
     if (!silent) {
       const interruptedMessage: Message = {
         id: generateMessageId(),
         role: 'info',
         // R-AT: localized — this content renders verbatim in the chat transcript
-        content: i18n.t('chat.responseInterrupted'),
+        content: planPausedByStop
+          ? (i18n.t('chat.plan.pausedRemaining', { count: planPausedRemaining ?? 0 }) ?? '')
+          : i18n.t('chat.responseInterrupted'),
         timestamp: this.monotonic(),
         // R-AT: typed marker — the transcript renders a「重新发送」 affordance
         // on this marker (ChatDisplay info branch), never on plain info rows.
-        statusType: 'response_interrupted',
+        // POO-481 U4: the plan-paused variant renders the「继续」 affordance
+        // (statusType plan_paused + the remaining count).
+        ...(planPausedByStop
+          ? { statusType: 'plan_paused' as const, planRemaining: planPausedRemaining }
+          : { statusType: 'response_interrupted' as const }),
       }
       managed.messages.push(interruptedMessage)
       // POO-421: flush pending deltas BEFORE the terminal event — a delta landing after `interrupted` spawns a stray fragment card in the renderer.
@@ -15238,6 +15518,60 @@ export class SessionManager implements ISessionManager {
     const revision = managed.goalProjectionRevision ?? 0
     if (!managed.goal && revision === 0) return undefined
     return buildGoalProjection(managed.goal, revision, sessionId)
+  }
+
+  // ==================================================================
+  // POO-481 U4: plan (task list) lifecycle — explicit resume command and
+  // the read-only projection pull. Server-authoritative like the goal
+  // commands above; terminal/missing plans fail closed.
+  // ==================================================================
+
+  /** The current authoritative plan projection for a session (or undefined). */
+  planProjection(sessionId: string): PlanProjection | undefined {
+    const managed = this.sessions.get(sessionId)
+    if (!managed) return undefined
+    const revision = managed.planProjectionRevision ?? 0
+    if (!managed.plan && revision === 0) return undefined
+    return {
+      revision,
+      sessionId,
+      plan: managed.plan ?? null,
+    }
+  }
+
+  /**
+   * Explicit user resume of a paused/stopped plan (plan §6 planResume): the
+   * authoritative state (active, reasons cleared, both counters zeroed,
+   * projection published) is written FIRST, then the one-shot
+   * `resume_after_user_stop` directive marker is armed and the visible
+   * 「继续」 message goes through the normal production send path (sendKind
+   * planResume). Processing sessions are refused — resume never races a live
+   * turn.
+   */
+  async planResume(sessionId: string): Promise<{ ok: boolean; error?: string }> {
+    const managed = this.sessions.get(sessionId)
+    if (!managed) return { ok: false, error: 'session not found' }
+    if (managed.isProcessing) return { ok: false, error: 'session is processing' }
+    const plan = managed.plan
+    if (!plan) return { ok: false, error: 'no plan on this session' }
+    if (isPlanTerminal(plan.status)) return { ok: false, error: 'this plan has already ended' }
+    sessionLog.info(`Plan resume requested for session ${sessionId} (${plan.id}) from status ${plan.status}`)
+    const resumed = this.planController.resume(managed)
+    if (!resumed) return { ok: false, error: 'this plan cannot be resumed' }
+    // The「继续」send resolves as a desktop user send, so resolvePlanTurn
+    // treats it as an eligible turn carrying the resume directive.
+    managed.planResumeDirectivePending = true
+    try {
+      // chat.plan.resumeMessage lands with the U8 locale batch; the en copy
+      // is the honest fallback until then.
+      await this.sendMessage(sessionId, i18n.t('chat.plan.resumeMessage') ?? 'Continue', undefined, undefined, { invocationSource: 'desktop' })
+      return { ok: true }
+    } catch (error) {
+      // The resume STATE stands (the list is active; the user can send
+      // normally) — only the auto-send failed.
+      sessionLog.warn(`Plan resume send failed for session ${sessionId}:`, error)
+      return { ok: false, error: error instanceof Error ? error.message : 'resume send failed' }
+    }
   }
 
   /**
@@ -15651,7 +15985,12 @@ export class SessionManager implements ISessionManager {
    * is the main-process localization — a fallback for logs and older
    * renderers.
    */
-  private pushTurnStopNote(managed: ManagedSession, statusType: 'no_response' | 'turn_incomplete' | 'turn_stalled' | 'compaction_failed', i18nKey: string): void {
+  private pushTurnStopNote(
+    managed: ManagedSession,
+    statusType: 'no_response' | 'turn_incomplete' | 'turn_stalled' | 'compaction_failed' | 'plan_no_progress',
+    i18nKey: string,
+    planRemaining?: number,
+  ): void {
     this.flushDelta(managed.id, managed.workspace.id)
     const note: Message = {
       id: generateMessageId(),
@@ -15663,6 +16002,9 @@ export class SessionManager implements ISessionManager {
       content: i18n.t(i18nKey) ?? '',
       timestamp: this.monotonic(),
       statusType,
+      // POO-481 U4 (plan §4): the small-print second line — the standalone
+      // list's remaining step count at note time (undefined = no list).
+      ...(planRemaining !== undefined ? { planRemaining } : {}),
     }
     managed.messages.push(note)
     this.sendEvent({
@@ -15671,6 +16013,45 @@ export class SessionManager implements ISessionManager {
       message: note.content,
       statusType,
       timestamp: note.timestamp,
+      ...(planRemaining !== undefined ? { planRemaining } : {}),
+    }, managed.workspace.id)
+  }
+
+  /**
+   * POO-481 U4 (plan §6 终态表): the plan_completed row — one line collapsing
+   * the finished list, expandable in the transcript via the attached
+   * planSummary (each step + the trace rows). The stored content is the
+   * main-process localization fallback (the renderer renders from the
+   * statusType, like the turn-stop notes).
+   */
+  private pushPlanCompletedNote(managed: ManagedSession): void {
+    const plan = managed.plan
+    if (!plan) return
+    this.flushDelta(managed.id, managed.workspace.id)
+    const total = plan.items.length
+    const summary: Message['planSummary'] = {
+      total,
+      items: plan.items.map(item => ({ content: item.content, status: item.status })),
+      trace: plan.trace.map(row => ({ ...row })),
+    }
+    const note: Message = {
+      id: generateMessageId(),
+      role: 'info',
+      // chat.plan.doneLine lands with the U8 locale batch — until then the
+      // en copy is the honest fallback (a Message content must stay a string).
+      content: i18n.t('chat.plan.doneLine') ?? `Completed ${total} steps`,
+      timestamp: this.monotonic(),
+      statusType: 'plan_completed',
+      planSummary: summary,
+    }
+    managed.messages.push(note)
+    this.sendEvent({
+      type: 'info',
+      sessionId: managed.id,
+      message: note.content,
+      statusType: 'plan_completed',
+      timestamp: note.timestamp,
+      planSummary: summary,
     }, managed.workspace.id)
   }
 

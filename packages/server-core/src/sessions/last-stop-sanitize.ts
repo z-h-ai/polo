@@ -23,3 +23,12 @@ export function sanitizeLastStopTail(tail: string): string {
     .replace(/goal_continuation/gi, '')
     .replace(/\r\n?|\n/g, ' ')
 }
+
+/**
+ * POO-481 U4: the sentence every stop-hand-off / plan reminder body ends
+ * with (plan §6: 每种指令句都接 LAST_SYSTEM_STOP_FOLLOWS_SENTENCE). Lives on
+ * this neutral shared module — both the SessionManager's POO-480 bodies and
+ * the plan-controller's directive sentences append it, and plan-controller
+ * must not import SessionManager (it is imported BY it).
+ */
+export const LAST_SYSTEM_STOP_FOLLOWS_SENTENCE = "The user's new message is above; if it changes the task, follow it and skip whatever no longer applies."

@@ -40,7 +40,7 @@ import type {
   GoalTodoItem,
   GoalVerificationReceipt,
 } from '@polo-ai/shared/protocol'
-import { computeGoalElapsedMs, isGoalRunning, isGoalTerminal } from '@polo-ai/shared/protocol'
+import { computeGoalElapsedMs, isGoalRunning, isGoalTerminal, planItemMarker } from '@polo-ai/shared/protocol'
 import type { LLMQueryOptions, LLMQueryRequest, LLMQueryResult } from '@polo-ai/shared/agent/llm-tool'
 import type { GoalUpdateReport } from '@polo-ai/session-tools-core'
 import { sanitizeLastStopTail } from './last-stop-sanitize'
@@ -409,6 +409,7 @@ export function buildGoalContinuationPrompt(
   supplementTexts: string[],
   producedMessages: ReadonlyArray<{ messageId: string; excerpt: string }> = [],
   lastStop?: LastSystemStop,
+  planItems?: ReadonlyArray<{ id: string; content: string; status: 'pending' | 'in_progress' | 'completed' | 'awaiting_confirmation' }>,
 ): string {
   const lines: string[] = []
   lines.push(`<goal_continuation goal_id="${record.id}" run_generation="${record.runGeneration}">`)
@@ -426,7 +427,17 @@ export function buildGoalContinuationPrompt(
     lines.push('Success criteria:')
     for (const criterion of record.criteria) lines.push(`- ${criterion}`)
   }
-  if (record.todos.length > 0) {
+  // POO-481 U4: the shared `todo` list REPLACES the goal's own todo section
+  // when the session's plan record carries items — one list per conversation
+  // (plan §1). Four states render (awaiting_confirmation = [!]); without a
+  // plan the legacy record.todos rendering is byte-identical.
+  if (planItems && planItems.length > 0) {
+    lines.push('')
+    lines.push('Current todo list:')
+    for (const item of planItems) {
+      lines.push(`- ${planItemMarker(item.status)} ${item.id}: ${item.content}`)
+    }
+  } else if (record.todos.length > 0) {
     lines.push('')
     lines.push('Current todo list:')
     for (const todo of record.todos) {
@@ -2239,7 +2250,7 @@ export class GoalController {
    * continuation happened without counting message words or generations.
    */
   async continueGoal(
-    managed: { id: string; goal?: GoalRecord; lastSystemStop?: LastSystemStop },
+    managed: { id: string; goal?: GoalRecord; lastSystemStop?: LastSystemStop; plan?: import('@polo-ai/shared/protocol').PlanRecord },
     source: 'automatic' | 'manual-resume' = 'automatic',
   ): Promise<void> {
     const goal = managed.goal
@@ -2265,7 +2276,11 @@ export class GoalController {
     // user send cannot re-deliver the same stale stop.
     const lastStop = managed.lastSystemStop
     if (lastStop) managed.lastSystemStop = undefined
-    await this.host.sendInternalContinuation(managed.id, buildGoalContinuationPrompt(goal, supplements, producedMessages, lastStop), {
+    // POO-481 U4: the session's shared todo list replaces the goal's own
+    // todo section on goal rounds too (one list per conversation, plan §1) —
+    // the goal continuation turn sees the SAME list state the user sees.
+    const planItems = managed.plan && managed.plan.items.length > 0 ? managed.plan.items : undefined
+    await this.host.sendInternalContinuation(managed.id, buildGoalContinuationPrompt(goal, supplements, producedMessages, lastStop, planItems), {
       source,
       goalId: goal.id,
       runGeneration: goal.runGeneration,
