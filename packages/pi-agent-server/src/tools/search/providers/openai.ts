@@ -8,7 +8,7 @@
  *   - Any future Responses API-compatible endpoint
  */
 
-import type { WebSearchProvider, WebSearchResult } from '../types.ts';
+import type { WebSearchOutcome, WebSearchProvider } from '../types.ts';
 import { parseResponsesApiResults, type ResponsesApiResponse } from './responses-api-parser.ts';
 
 const DEFAULT_SEARCH_MODEL = 'gpt-4o-mini';
@@ -36,7 +36,7 @@ export class ResponsesApiSearchProvider implements WebSearchProvider {
     this.name = config.displayName || deriveDisplayName(config.apiBase);
   }
 
-  async search(query: string, count: number): Promise<WebSearchResult[]> {
+  async search(query: string, count: number): Promise<WebSearchOutcome> {
     const response = await fetch(`${this.config.apiBase}/responses`, {
       method: 'POST',
       headers: {
@@ -58,7 +58,7 @@ export class ResponsesApiSearchProvider implements WebSearchProvider {
     }
 
     const data = (await response.json()) as ResponsesApiResponse;
-    return parseResponsesApiResults(data, query, count);
+    return { results: parseResponsesApiResults(data, query, count) };
   }
 }
 

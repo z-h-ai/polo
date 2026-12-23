@@ -19,9 +19,10 @@
  * Error text is model-facing: no error codes, no field names, no URLs.
  */
 
-import type { SearchRecency, WebSearchProvider, WebSearchResult } from '../types.ts';
+import type { SearchRecency, WebSearchOutcome, WebSearchProvider, WebSearchResult } from '../types.ts';
 import { DEEPSEEK_SEARCH_MODEL, buildDeepSeekSearchPayload, parseDeepSeekSearchResponse } from './deepseek.ts';
 import { KIMI_SEARCH_MODEL, buildKimiSearchPayload, parseKimiSearchResponse } from './kimi.ts';
+import { describeSearchResponseEmptiness } from './managed-search-parse.ts';
 import type { SearchCredentialProxyConfig } from '../resolve-provider.ts';
 
 const REQUEST_TIMEOUT_MS = 30_000;
@@ -126,7 +127,15 @@ async function requestChannel(
     throw new ManagedSearchChannelError(true, 'the search channel returned an unreadable response');
   }
   const results = channel.parseResponse(data);
-  if (results.length === 0) throw new ManagedSearchChannelError(true, 'the search channel returned no results');
+  if (results.length === 0) {
+    // POO-488 review P2-7: a 2xx body that parses but yields zero rows is a
+    // channel health signal. The pi worker cannot import diag-log (its import
+    // graph reaches the main-process-only koffi module), so this rides the
+    // worker's stderr diagnostic-line convention, like the credential proxy's
+    // rejection line. Fixed tokens only — never the query or body content.
+    console.error(`[managed-search] ${channel.model}: 2xx response carried no usable rows (${describeSearchResponseEmptiness(data)})`);
+    throw new ManagedSearchChannelError(true, 'the search channel returned no results');
+  }
   return results;
 }
 
@@ -138,23 +147,16 @@ export class ManagedSearchProvider implements WebSearchProvider {
    * degradation note says so when it serves). */
   supportsRecency = true;
 
-  /**
-   * Note describing the primary→backup degradation of the LAST search() call;
-   * cleared whenever the primary channel serves. Surfaced in tool output.
-   */
-  lastSearchNote: string | undefined;
-
   constructor(private readonly credentialProxy: SearchCredentialProxyConfig) {}
 
-  async search(query: string, count: number, recency?: SearchRecency): Promise<WebSearchResult[]> {
-    this.lastSearchNote = undefined;
+  async search(query: string, count: number, recency?: SearchRecency): Promise<WebSearchOutcome> {
     const url = managedSearchUrl(this.credentialProxy.baseUrl);
     const primary = MANAGED_SEARCH_CHANNELS[0]!;
     const backups = MANAGED_SEARCH_CHANNELS.slice(1);
     const failures: string[] = [];
 
     try {
-      return await requestChannel(primary, url, this.credentialProxy.capability, query, count, recency);
+      return { results: await requestChannel(primary, url, this.credentialProxy.capability, query, count, recency) };
     } catch (error) {
       failures.push(`${primary.model}: ${error instanceof Error ? error.message : String(error)}`);
       if (error instanceof ManagedSearchChannelError && !error.retryable) {
@@ -169,10 +171,12 @@ export class ManagedSearchProvider implements WebSearchProvider {
         // window (time filtering is a search_pro parameter it does not take),
         // so a recency request that lands on the backup must say so instead
         // of implying fresh results.
-        this.lastSearchNote = recency && backup.model === KIMI_SEARCH_MODEL
+        // POO-488 review P2-6: the note rides the returned outcome — per
+        // call, never a mutable shared slot concurrent calls could race on.
+        const note = recency && backup.model === KIMI_SEARCH_MODEL
           ? 'The primary search channel was unavailable, so these results came from the backup channel; the requested time window was not applied because the backup channel does not support time filtering.'
           : 'The primary search channel was unavailable, so these results came from the backup channel.';
-        return results;
+        return { results, note };
       } catch (error) {
         failures.push(`${backup.model}: ${error instanceof Error ? error.message : String(error)}`);
       }

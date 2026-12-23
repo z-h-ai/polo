@@ -105,7 +105,7 @@ describe('resolveSearchProvider', () => {
     expect(provider).toBeInstanceOf(ResponsesApiSearchProvider);
 
     const { requests } = captureFetch({ output_text: 'A summary of results.' });
-    const results = await provider.search('bun release notes', 3);
+    const { results } = await provider.search('bun release notes', 3);
 
     expect(requests).toHaveLength(1);
     expect(requests[0]!.url).toBe('http://127.0.0.1:45832/v1/responses');
@@ -130,7 +130,7 @@ describe('resolveSearchProvider', () => {
     expect(provider).toBeInstanceOf(ChatGPTBackendSearchProvider);
 
     const { requests } = captureFetch({ output_text: 'Codex search summary.' });
-    const results = await provider.search('bun release notes', 3);
+    const { results } = await provider.search('bun release notes', 3);
 
     expect(requests).toHaveLength(1);
     expect(requests[0]!.url).toBe('http://127.0.0.1:45832/v1/codex/responses');

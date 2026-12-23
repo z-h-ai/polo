@@ -9,7 +9,7 @@
 
 import * as DDG from 'duck-duck-scrape';
 import { parse as parseHtml } from 'node-html-parser';
-import type { WebSearchProvider, WebSearchResult } from '../types.ts';
+import type { WebSearchOutcome, WebSearchProvider, WebSearchResult } from '../types.ts';
 
 const DEFAULT_HEADERS = {
   'User-Agent':
@@ -206,23 +206,23 @@ export class DDGSearchProvider implements WebSearchProvider {
   /** POO-488 review P1-D: the DDG endpoints used here have no time filter. */
   supportsRecency = false;
 
-  async search(query: string, count: number): Promise<WebSearchResult[]> {
+  async search(query: string, count: number): Promise<WebSearchOutcome> {
     const failurePath: string[] = [];
 
     try {
-      return await searchDDGApi(query, count);
+      return { results: await searchDDGApi(query, count) };
     } catch (err) {
       failurePath.push(`ddg_primary:${err instanceof Error ? err.message : String(err)}`);
     }
 
     try {
-      return await searchDDGHtml(query, count);
+      return { results: await searchDDGHtml(query, count) };
     } catch (err) {
       failurePath.push(`ddg_html:${err instanceof Error ? err.message : String(err)}`);
     }
 
     try {
-      return await searchDDGLite(query, count);
+      return { results: await searchDDGLite(query, count) };
     } catch (err) {
       failurePath.push(`ddg_lite:${err instanceof Error ? err.message : String(err)}`);
     }

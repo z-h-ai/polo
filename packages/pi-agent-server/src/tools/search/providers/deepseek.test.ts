@@ -20,9 +20,14 @@ describe('recencyCutoffDate', () => {
     expect(recencyCutoffDate('oneWeek', new Date('2026-12-23T10:00:00'))).toBe('2026-12-16');
   });
 
-  it('maps oneMonth to the previous calendar month, clamping overflow days', () => {
-    expect(recencyCutoffDate('oneMonth', new Date('2026-03-31T10:00:00'))).toBe('2026-03-03');
+  it('maps oneMonth to the previous calendar month, clamping to the month end on overflow days', () => {
+    // POO-488 review P2-3: Mar 31 clamps to Feb's last day (2026 is not a leap year).
+    expect(recencyCutoffDate('oneMonth', new Date('2026-03-31T10:00:00'))).toBe('2026-02-28');
     expect(recencyCutoffDate('oneMonth', new Date('2026-12-23T10:00:00'))).toBe('2026-11-23');
+    // Ordinary days keep their day-of-month anchor.
+    expect(recencyCutoffDate('oneMonth', new Date('2026-05-31T10:00:00'))).toBe('2026-04-30');
+    // Year boundary: January anchors into the previous December.
+    expect(recencyCutoffDate('oneMonth', new Date('2027-01-31T10:00:00'))).toBe('2026-12-31');
   });
 
   it('maps oneYear to the previous calendar year', () => {
@@ -75,7 +80,7 @@ describe('parseDeepSeekSearchResponse', () => {
           url: 'https://bun.sh/blog/bun-v1.2',
           summary: 'Bun 1.2 adds node compatibility.',
           date: '2026-12-01',
-          authority: 92,
+          authority: 3,
           siteName: 'bun.sh',
         },
         {
@@ -94,7 +99,7 @@ describe('parseDeepSeekSearchResponse', () => {
       url: 'https://bun.sh/blog/bun-v1.2',
       description: 'Bun 1.2 adds node compatibility.',
       date: '2026-12-01',
-      authority: 92,
+      authority: 3,
       siteName: 'bun.sh',
     });
     expect(results[1]?.description).toBe('Snippet description fallback.');
@@ -137,7 +142,7 @@ describe('parseDeepSeekSearchResponse', () => {
     expect(parseDeepSeekSearchResponse({ unrelated: true })).toEqual([]);
   });
 
-  it('ignores non-numeric authority values', () => {
+  it('ignores non-numeric authority values (DeepSeek reports integer levels 0-4)', () => {
     const item = parseDeepSeekSearchItem({ url: 'https://example.com', authority: 'high' });
     expect(item?.authority).toBeUndefined();
   });

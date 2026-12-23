@@ -674,14 +674,11 @@ async function ensureSession(): Promise<AgentSession> {
     get name() {
       return resolveSearchProvider(initConfig?.piAuth, initConfig?.credentialProxy, initConfig?.managedSearch).name;
     },
-    // POO-488: intra-provider degradation notes (primary→backup channel) ride
-    // on the resolved provider and are forwarded to the tool's output text.
-    lastSearchNote: undefined as string | undefined,
+    // POO-488 review P2-6: degradation notes ride the search outcome itself,
+    // so this wrapper is a pure pass-through — no mutable shared note slot.
     async search(query: string, count: number, recency?: SearchRecency) {
-      const provider = resolveSearchProvider(initConfig?.piAuth, initConfig?.credentialProxy, initConfig?.managedSearch);
-      const results = await provider.search(query, count, recency);
-      searchProvider.lastSearchNote = provider.lastSearchNote;
-      return results;
+      return resolveSearchProvider(initConfig?.piAuth, initConfig?.credentialProxy, initConfig?.managedSearch)
+        .search(query, count, recency);
     },
   };
   const managed = initConfig.toolExecutionPolicy === 'managed-file-only';

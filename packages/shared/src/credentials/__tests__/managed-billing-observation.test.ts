@@ -553,10 +553,10 @@ describe('POO-488: managed search requests (/v1/tools/search)', () => {
     })
   })
 
-  test('readManagedRequest accepts the kimi search payload with a time window', async () => {
+  test('readManagedRequest accepts the kimi search payload with its provider-side timeout', async () => {
     const payload = {
       model: 'kimi-web-search',
-      payload: { text_query: 'q', limit: 3, include_content: false, time_window: { start: '2026-12-16' } },
+      payload: { text_query: 'q', limit: 3, include_content: false, timeout_seconds: 25 },
     }
     const result = await readManagedRequest(mockRequest(payload), searchUrl)
 
@@ -565,14 +565,18 @@ describe('POO-488: managed search requests (/v1/tools/search)', () => {
     expect(result.requestBounds).toMatchObject({ kind: 'search', model: 'kimi-web-search' })
   })
 
-  test('readManagedRequest rejects non-search pseudo-model names and malformed payloads', async () => {
-    // Pseudo-model must end in -web-search
-    await expect(
-      readManagedRequest(mockRequest({ model: 'deepseek-chat', payload: { query: 'q' } }), searchUrl),
-    ).rejects.toThrow('Managed search model is invalid')
-    await expect(
-      readManagedRequest(mockRequest({ model: 'web-search', payload: { query: 'q' } }), searchUrl),
-    ).rejects.toThrow('Managed search model is invalid')
+  test('readManagedRequest accepts the admin pseudo-model grammar and rejects non-search names', async () => {
+    // POO-488 review P2-2: grammar mirrored from the admin side —
+    // ^[a-zA-Z0-9][a-zA-Z0-9._-]*-web-search$
+    for (const model of ['deepseek-web-search', 'kimi-web-search', 'kimi.pro-2-web-search', 'a-web-search']) {
+      const result = await readManagedRequest(mockRequest({ model, payload: { query: 'q' } }), searchUrl)
+      expect(result.model).toBe(model)
+    }
+    for (const model of ['deepseek-chat', 'web-search', '-web-search', '.kimi-web-search', 'kimi web-search']) {
+      await expect(
+        readManagedRequest(mockRequest({ model, payload: { query: 'q' } }), searchUrl),
+      ).rejects.toThrow('Managed search model is invalid')
+    }
     // Payload must be a JSON object
     await expect(readManagedRequest(mockRequest({ model: 'deepseek-web-search' }), searchUrl)).rejects.toThrow('Managed search payload is required')
     await expect(
@@ -629,8 +633,12 @@ describe('POO-488: managed search requests (/v1/tools/search)', () => {
     })
   })
 
-  test('observation reports failure dispositions for degenerate search responses', () => {
-    // Empty body 2xx → no_output (refund semantics ride the lease chain)
+  test('observation judges search success on transport facts only: 2xx + complete is usable regardless of body', () => {
+    // POO-488 review P2-1: the usable verdict aligns with the gateway's
+    // transport-level billing decision — a completed 2xx is usable even when
+    // the body is empty or not valid JSON; body content is never re-judged.
+
+    // Empty body 2xx → usable + provider_final (transport complete)
     const emptyObs = new ManagedBillingObservation(
       { statusCode: 200, headers: { 'content-type': 'application/json' } } as any,
       'deepseek-web-search',
@@ -638,10 +646,10 @@ describe('POO-488: managed search requests (/v1/tools/search)', () => {
     )
     emptyObs.push(Buffer.alloc(0), true)
     const emptyResult = emptyObs.result(true)
-    expect(emptyResult).toMatchObject({ inputTokens: 0, outputTokens: 0, requestKind: 'search', outputDisposition: 'no_output' })
-    expect(emptyResult.provenance).toBeUndefined()
+    expect(emptyResult).toMatchObject({ inputTokens: 0, outputTokens: 0, requestKind: 'search', outputDisposition: 'usable' })
+    expect(emptyResult.provenance).toBe('provider_final')
 
-    // Invalid JSON body 2xx → no_output (transport complete, nothing usable)
+    // Invalid JSON body 2xx → usable + provider_final (transport complete)
     const badJsonObs = new ManagedBillingObservation(
       { statusCode: 200, headers: { 'content-type': 'application/json' } } as any,
       'deepseek-web-search',
@@ -649,8 +657,8 @@ describe('POO-488: managed search requests (/v1/tools/search)', () => {
     )
     badJsonObs.push(Buffer.from('not-json'), true)
     const badJsonResult = badJsonObs.result(true)
-    expect(badJsonResult.outputDisposition).toBe('no_output')
-    expect(badJsonResult.provenance).toBeUndefined()
+    expect(badJsonResult.outputDisposition).toBe('usable')
+    expect(badJsonResult.provenance).toBe('provider_final')
 
     // Non-2xx → unknown
     const errorObs = new ManagedBillingObservation(
@@ -660,6 +668,7 @@ describe('POO-488: managed search requests (/v1/tools/search)', () => {
     )
     errorObs.push(Buffer.from('Bad Gateway'), true)
     expect(errorObs.result(true).outputDisposition).toBe('unknown')
+    expect(errorObs.result(true).provenance).toBeUndefined()
 
     // Interrupted (ended=false) → unknown
     const okObs = new ManagedBillingObservation(

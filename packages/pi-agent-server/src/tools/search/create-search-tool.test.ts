@@ -7,7 +7,7 @@ describe('createSearchTool', () => {
     const provider: WebSearchProvider = {
       name: 'Mock',
       async search() {
-        return [];
+        return { results: [] };
       },
     };
 
@@ -24,7 +24,7 @@ describe('createSearchTool', () => {
       name: 'MockProvider',
       async search(query, count) {
         capturedCount = count;
-        return [{ title: `Result for ${query}`, url: 'https://example.com', description: 'desc' }];
+        return { results: [{ title: `Result for ${query}`, url: 'https://example.com', description: 'desc' }] };
       },
     };
 
@@ -48,7 +48,7 @@ describe('createSearchTool', () => {
     const fallbackProvider: WebSearchProvider = {
       name: 'DuckDuckGo',
       async search() {
-        return [{ title: 'Fallback hit', url: 'https://fallback.example', description: 'ok' }];
+        return { results: [{ title: 'Fallback hit', url: 'https://fallback.example', description: 'ok' }] };
       },
     };
 
@@ -110,7 +110,7 @@ describe('createSearchTool', () => {
       async search(_query, count, recency) {
         capturedCount = count;
         capturedRecency = recency;
-        return [{ title: 'Recent', url: 'https://example.com/recent', description: 'fresh' }];
+        return { results: [{ title: 'Recent', url: 'https://example.com/recent', description: 'fresh' }] };
       },
     };
 
@@ -125,12 +125,34 @@ describe('createSearchTool', () => {
     expect(capturedRecency).toBeUndefined();
   });
 
+  it('caps each result description at 500 characters', async () => {
+    const provider: WebSearchProvider = {
+      name: 'Managed Search',
+      async search() {
+        return {
+          results: [
+            { title: 'Bloated', url: 'https://example.com/bloat', description: 'x'.repeat(5000) },
+            { title: 'Exactly at cap', url: 'https://example.com/cap', description: 'y'.repeat(500) },
+          ],
+        };
+      },
+    };
+
+    const tool = createSearchTool(provider);
+    const result = await tool.execute('tool-cap', { query: 'craft' });
+    const text = (result.content[0] as any).text as string;
+
+    expect(text).toContain(`${'x'.repeat(499)}…`);
+    expect(text).not.toContain('x'.repeat(500));
+    expect(text).toContain('y'.repeat(500));
+  });
+
   it('says the time window was not applied when the serving provider cannot filter by time', async () => {
     const provider: WebSearchProvider = {
       name: 'OpenAI',
       supportsRecency: false,
       async search() {
-        return [{ title: 'Maybe stale', url: 'https://example.com/x', description: 'desc' }];
+        return { results: [{ title: 'Maybe stale', url: 'https://example.com/x', description: 'desc' }] };
       },
     };
 
@@ -148,7 +170,7 @@ describe('createSearchTool', () => {
       name: 'Managed Search',
       supportsRecency: true,
       async search() {
-        return [{ title: 'Fresh', url: 'https://example.com/fresh', description: 'desc' }];
+        return { results: [{ title: 'Fresh', url: 'https://example.com/fresh', description: 'desc' }] };
       },
     };
     const capableResult = await createSearchTool(capable).execute('tool-capable', { query: 'latest news', recency: 'oneWeek' });
@@ -167,7 +189,7 @@ describe('createSearchTool', () => {
       name: 'DuckDuckGo',
       supportsRecency: false,
       async search() {
-        return [{ title: 'DDG hit', url: 'https://ddg.example/hit', description: 'ok' }];
+        return { results: [{ title: 'DDG hit', url: 'https://ddg.example/hit', description: 'ok' }] };
       },
     };
 
@@ -183,17 +205,17 @@ describe('createSearchTool', () => {
     const provider: WebSearchProvider = {
       name: 'Managed Search',
       async search() {
-        return [
+        return { results: [
           {
             title: 'Enriched',
             url: 'https://example.com/enriched',
             description: 'full metadata',
             date: '2026-12-20',
             siteName: 'example.com',
-            authority: 87,
+            authority: 3,
           },
           { title: 'Plain', url: 'https://example.com/plain', description: 'bare' },
-        ];
+        ] };
       },
     };
 
@@ -203,18 +225,20 @@ describe('createSearchTool', () => {
 
     expect(text).toContain('date: 2026-12-20');
     expect(text).toContain('site: example.com');
-    expect(text).toContain('authority: 87');
+    expect(text).toContain('authority: 3');
     const plainSection = text.split('2. **Plain**')[1] ?? '';
     expect(plainSection).not.toContain('date:');
     expect(plainSection).not.toContain('authority:');
   });
 
-  it('includes the intra-provider degradation note in the output text', async () => {
+  it('includes the intra-provider degradation note returned with the outcome (no shared slot)', async () => {
     const provider: WebSearchProvider = {
       name: 'Managed Search',
-      lastSearchNote: 'The primary search channel was unavailable, so these results came from the backup channel.',
       async search() {
-        return [{ title: 'Backup hit', url: 'https://example.com/backup', description: 'ok' }];
+        return {
+          results: [{ title: 'Backup hit', url: 'https://example.com/backup', description: 'ok' }],
+          note: 'The primary search channel was unavailable, so these results came from the backup channel.',
+        };
       },
     };
 
@@ -236,7 +260,7 @@ describe('createSearchTool', () => {
     const fallbackProvider: WebSearchProvider = {
       name: 'DuckDuckGo',
       async search() {
-        return [{ title: 'DDG hit', url: 'https://ddg.example/hit', description: 'ok' }];
+        return { results: [{ title: 'DDG hit', url: 'https://ddg.example/hit', description: 'ok' }] };
       },
     };
 

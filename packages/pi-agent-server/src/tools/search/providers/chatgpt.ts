@@ -9,7 +9,7 @@
  *   - chatgpt-account-id: extracted from the JWT's claims
  */
 
-import type { WebSearchProvider, WebSearchResult } from '../types.ts';
+import type { WebSearchOutcome, WebSearchProvider } from '../types.ts';
 import { parseResponsesApiResults, type ResponsesApiResponse } from './responses-api-parser.ts';
 
 /**
@@ -71,7 +71,7 @@ export class ChatGPTBackendSearchProvider implements WebSearchProvider {
     private options?: { model?: string; apiBase?: string },
   ) {}
 
-  async search(query: string, count: number): Promise<WebSearchResult[]> {
+  async search(query: string, count: number): Promise<WebSearchOutcome> {
     const attemptErrors: string[] = [];
 
     for (const attempt of SEARCH_ATTEMPTS) {
@@ -117,7 +117,7 @@ export class ChatGPTBackendSearchProvider implements WebSearchProvider {
       if (response.ok) {
         try {
           const data = await parseResponsePayload(response);
-          return parseResponsesApiResults(data, query, count);
+          return { results: parseResponsesApiResults(data, query, count) };
         } catch (parseError) {
           const parseMessage = parseError instanceof Error ? parseError.message : String(parseError);
           attemptErrors.push(

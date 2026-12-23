@@ -20,7 +20,8 @@
  * optional date/siteName enrichment fields.
  */
 
-import type { SearchRecency, WebSearchResult } from '../types.ts';
+import type { SearchRecency } from '../types.ts';
+import { parseSearchItem, parseSearchResponse } from './managed-search-parse.ts';
 
 export const KIMI_SEARCH_MODEL = 'kimi-web-search';
 
@@ -46,48 +47,15 @@ export function buildKimiSearchPayload(
   return { text_query: query, limit: count, include_content: false, timeout_seconds: KIMI_SEARCH_TIMEOUT_SECONDS };
 }
 
-const RESULT_CONTAINERS = ['data', 'results', 'search_results', 'result', 'items'] as const;
-
-function pickResultArray(response: unknown): unknown[] {
-  if (!response || typeof response !== 'object' || Array.isArray(response)) return [];
-  const row = response as Record<string, unknown>;
-  for (const key of RESULT_CONTAINERS) {
-    const value = row[key];
-    if (Array.isArray(value)) return value;
-  }
-  return [];
+/**
+ * Maps one provider-native item. The kimi channel does NOT map `authority`:
+ * it does not define the field, and cross-channel passthrough must not
+ * fabricate a dimension-less score (POO-488 review P2-4/P2-7).
+ */
+export function parseKimiSearchItem(item: unknown) {
+  return parseSearchItem(item);
 }
 
-function asString(value: unknown): string | undefined {
-  return typeof value === 'string' && value.length > 0 ? value : undefined;
-}
-
-function asAuthority(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
-}
-
-/** Maps one provider-native item; undefined rows are skipped by the parser. */
-export function parseKimiSearchItem(item: unknown): WebSearchResult | undefined {
-  if (!item || typeof item !== 'object' || Array.isArray(item)) return undefined;
-  const row = item as Record<string, unknown>;
-  const url = asString(row.url);
-  if (!url) return undefined;
-  const result: WebSearchResult = {
-    title: asString(row.title) ?? url,
-    url,
-    description: asString(row.summary) ?? asString(row.snippet) ?? '',
-  };
-  const date = asString(row.date);
-  if (date) result.date = date;
-  const authority = asAuthority(row.authority);
-  if (authority !== undefined) result.authority = authority;
-  const siteName = asString(row.siteName) ?? asString(row.site_name);
-  if (siteName) result.siteName = siteName;
-  return result;
-}
-
-export function parseKimiSearchResponse(response: unknown): WebSearchResult[] {
-  return pickResultArray(response)
-    .map(parseKimiSearchItem)
-    .filter((item): item is WebSearchResult => item !== undefined);
+export function parseKimiSearchResponse(response: unknown) {
+  return parseSearchResponse(response);
 }

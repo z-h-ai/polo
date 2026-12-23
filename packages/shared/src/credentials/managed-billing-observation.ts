@@ -61,6 +61,8 @@ const MAX_CHAT_INLINE_IMAGES = 8
 /** POO-488: managed search requests carry exactly a pseudo-model and the
  * provider-native payload object the gateway forwards verbatim. */
 const SEARCH_ALLOWED_KEYS = new Set(['model', 'payload'])
+/** POO-488 review P2-2: pseudo-model grammar mirrored from the admin side. */
+const SEARCH_PSEUDO_MODEL_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*-web-search$/
 const MAX_SEARCH_PAYLOAD_BYTES = 16 * 1024
 /** Text block replacing each pruned oldest inline image; exported for tests. */
 export const PRUNED_INLINE_IMAGE_PLACEHOLDER = `An earlier image was omitted to keep this request within the most recent ${MAX_CHAT_INLINE_IMAGES} inline images.`
@@ -154,7 +156,7 @@ export async function readManagedRequest(
     if (Object.keys(body).some(key => !SEARCH_ALLOWED_KEYS.has(key))) {
       throw new Error('Managed search request contains unsupported field')
     }
-    if (!body.model.endsWith('-web-search')) throw new Error('Managed search model is invalid')
+    if (!SEARCH_PSEUDO_MODEL_RE.test(body.model)) throw new Error('Managed search model is invalid')
     if (!body.payload || typeof body.payload !== 'object' || Array.isArray(body.payload)) throw new Error('Managed search payload is required')
     if (Buffer.byteLength(JSON.stringify(body.payload)) > MAX_SEARCH_PAYLOAD_BYTES) throw new Error('Managed search payload exceeds bounded input')
     const wire = Buffer.from(JSON.stringify(body))
@@ -318,14 +320,13 @@ export class ManagedBillingObservation {
   }
   result(ended: boolean): ManagedBillingResult {
     if (this.requestKind === 'search') {
-      // POO-488: fixed-price search — the success fact is transport-level
-      // (2xx, complete, bounded, non-empty valid JSON body). Token counts
-      // stay zero; the fixed-price settle and refund semantics ride the host
-      // lease chain, so no per-token accounting exists here. A completed 2xx
-      // without a readable non-empty body is a definitive no_output; error
-      // statuses and interruptions stay unknown, like the image branch.
+      // POO-488 (review P2-1): fixed-price search — the success fact is
+      // transport-level ONLY (2xx + complete + bounded), aligned with the
+      // gateway's own billing verdict; body content is never re-judged here.
+      // Token counts stay zero; no per-token accounting exists. Error
+      // statuses and interruptions stay unknown.
       const statusOk = this.httpStatus >= 200 && this.httpStatus < 300
-      const providerFinal = statusOk && ended && !this.invalid && this.parsedJsonValid
+      const providerFinal = statusOk && ended && !this.invalid
       return {
         inputTokens: 0,
         outputTokens: 0,
@@ -333,7 +334,7 @@ export class ManagedBillingObservation {
         ...(providerFinal ? { provenance: 'provider_final' as const } : {}),
         ...(this.model ? { actualModel: this.model } : {}),
         providerObservation: this.providerObservation,
-        outputDisposition: providerFinal ? 'usable' : statusOk && ended && !this.invalid ? 'no_output' : 'unknown',
+        outputDisposition: providerFinal ? 'usable' : 'unknown',
         terminalReason: ended ? 'transport_complete' : 'transport_interrupted',
       }
     }

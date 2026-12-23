@@ -65,7 +65,7 @@ describe('ManagedSearchProvider', () => {
     const { requests } = captureFetch(() => resultsResponse());
     const provider = new ManagedSearchProvider(PROXY_CONFIG);
 
-    const results = await provider.search('bun release notes', 5);
+    const { results, note } = await provider.search('bun release notes', 5);
 
     expect(requests).toHaveLength(1);
     expect(requests[0]?.url).toBe('http://127.0.0.1:45832/v1/tools/search');
@@ -73,7 +73,7 @@ describe('ManagedSearchProvider', () => {
     expect(requests[0]?.body.model).toBe('deepseek-web-search');
     expect(requests[0]?.body.payload).toEqual({ query: 'bun release notes', count: 5, need_content: false });
     expect(results).toEqual([{ title: 'Hit', url: 'https://example.com/hit', description: 'A hit.' }]);
-    expect(provider.lastSearchNote).toBeUndefined();
+    expect(note).toBeUndefined();
   });
 
   it('passes recency through to the channel payload', async () => {
@@ -92,12 +92,12 @@ describe('ManagedSearchProvider', () => {
     );
     const provider = new ManagedSearchProvider(PROXY_CONFIG);
 
-    const results = await provider.search('q', 5);
+    const { results, note } = await provider.search('q', 5);
 
     expect(requests).toHaveLength(2);
     expect(requests.map(r => r.body.model)).toEqual(['deepseek-web-search', 'kimi-web-search']);
     expect(results).toHaveLength(1);
-    expect(provider.lastSearchNote).toBe('The primary search channel was unavailable, so these results came from the backup channel.');
+    expect(note).toBe('The primary search channel was unavailable, so these results came from the backup channel.');
   });
 
   it('attempts the backup when the primary returns no usable results', async () => {
@@ -108,11 +108,11 @@ describe('ManagedSearchProvider', () => {
     );
     const provider = new ManagedSearchProvider(PROXY_CONFIG);
 
-    const results = await provider.search('q', 5);
+    const { results, note } = await provider.search('q', 5);
 
     expect(requests).toHaveLength(2);
     expect(results).toHaveLength(1);
-    expect(provider.lastSearchNote).toContain('backup channel');
+    expect(note).toContain('backup channel');
   });
 
   it('attempts the backup when the primary returns an unreadable response', async () => {
@@ -123,7 +123,7 @@ describe('ManagedSearchProvider', () => {
     );
     const provider = new ManagedSearchProvider(PROXY_CONFIG);
 
-    const results = await provider.search('q', 5);
+    const { results } = await provider.search('q', 5);
 
     expect(requests).toHaveLength(2);
     expect(results).toHaveLength(1);
@@ -171,12 +171,12 @@ describe('ManagedSearchProvider', () => {
     );
     const provider = new ManagedSearchProvider(PROXY_CONFIG);
 
-    const results = await provider.search('q', 5);
+    const { results, note } = await provider.search('q', 5);
 
     expect(requests).toHaveLength(2);
     expect(requests.map(r => r.body.model)).toEqual(['deepseek-web-search', 'kimi-web-search']);
     expect(results).toHaveLength(1);
-    expect(provider.lastSearchNote).toContain('backup channel');
+    expect(note).toContain('backup channel');
   });
 
   it('attempts the backup on 403 and reports both channels when both refuse', async () => {
@@ -195,15 +195,15 @@ describe('ManagedSearchProvider', () => {
     );
     const provider = new ManagedSearchProvider(PROXY_CONFIG);
 
-    const results = await provider.search('q', 5, 'oneWeek');
+    const { results, note } = await provider.search('q', 5, 'oneWeek');
 
     expect(requests).toHaveLength(2);
     // POO-488 review P1-C: the kimi basic channel never receives a time
     // window; the note must say the requested window was not applied.
     expect(requests[1]?.body.model).toBe('kimi-web-search');
     expect(requests[1]?.body.payload).toEqual({ text_query: 'q', limit: 5, include_content: false, timeout_seconds: 25 });
-    expect(provider.lastSearchNote).toContain('backup channel');
-    expect(provider.lastSearchNote).toContain('time window was not applied');
+    expect(note).toContain('backup channel');
+    expect(note).toContain('time window was not applied');
     expect(results).toHaveLength(1);
   });
 
@@ -230,7 +230,6 @@ describe('ManagedSearchProvider', () => {
     expect(message).not.toContain('500');
     expect(message).not.toContain('429');
     expect(message).not.toContain('POLO_');
-    expect(provider.lastSearchNote).toBeUndefined();
   });
 
   it('keeps a clean slate for the next call after a degraded success', async () => {
@@ -241,11 +240,11 @@ describe('ManagedSearchProvider', () => {
     });
     const provider = new ManagedSearchProvider(PROXY_CONFIG);
 
-    await provider.search('q', 5);
-    expect(provider.lastSearchNote).toContain('backup channel');
+    const degraded = await provider.search('q', 5);
+    expect(degraded.note).toContain('backup channel');
 
-    await provider.search('q', 5);
-    expect(provider.lastSearchNote).toBeUndefined();
+    const clean = await provider.search('q', 5);
+    expect(clean.note).toBeUndefined();
   });
 
   it('treats network failures as retryable and fails over', async () => {
@@ -256,7 +255,7 @@ describe('ManagedSearchProvider', () => {
     });
     const provider = new ManagedSearchProvider(PROXY_CONFIG);
 
-    const results = await provider.search('q', 5);
+    const { results } = await provider.search('q', 5);
 
     expect(requests).toHaveLength(2);
     expect(results).toHaveLength(1);

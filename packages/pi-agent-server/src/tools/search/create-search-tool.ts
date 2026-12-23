@@ -35,8 +35,15 @@ const schema = Type.Object({
   ),
 });
 
+/** POO-488 review P2-5: hard cap per result description so one bloated
+ * snippet cannot crowd out the rest of the payload. */
+const MAX_DESCRIPTION_CHARS = 500;
+
 function formatResultRow(result: WebSearchResult, index: number): string {
-  const line = `${index + 1}. **${result.title}**\n   ${result.url}\n   ${result.description}`;
+  const description = result.description.length > MAX_DESCRIPTION_CHARS
+    ? `${result.description.slice(0, MAX_DESCRIPTION_CHARS - 1)}…`
+    : result.description;
+  const line = `${index + 1}. **${result.title}**\n   ${result.url}\n   ${description}`;
   const meta: string[] = [];
   if (result.date) meta.push(`date: ${result.date}`);
   if (result.siteName) meta.push(`site: ${result.siteName}`);
@@ -101,18 +108,20 @@ export function createSearchTool(
       const count = Math.max(1, Math.min(10, params.count ?? 5));
 
       try {
-        const results = await provider.search(query, count, recency);
+        // POO-488 review P2-6: the degradation note rides the search outcome
+        // itself (per call) — no mutable shared slot between tool executions.
+        const { results, note } = await provider.search(query, count, recency);
         const recencyNote = recency && provider.supportsRecency === false
           ? recencyNotAppliedNote(provider.name)
           : undefined;
-        return formatResults(query, provider.name, results, joinNotes(provider.lastSearchNote, recencyNote));
+        return formatResults(query, provider.name, results, joinNotes(note, recencyNote));
       } catch (err) {
         const primaryMsg = err instanceof Error ? err.message : String(err);
 
         const canFallback = provider.name !== fallbackProvider.name;
         if (canFallback) {
           try {
-            const fallbackResults = await fallbackProvider.search(query, count);
+            const { results: fallbackResults } = await fallbackProvider.search(query, count);
             const fallbackRecencyNote = recency && fallbackProvider.supportsRecency === false
               ? recencyNotAppliedNote(fallbackProvider.name)
               : undefined;

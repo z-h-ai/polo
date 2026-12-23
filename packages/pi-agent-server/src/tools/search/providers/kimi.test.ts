@@ -52,7 +52,6 @@ describe('parseKimiSearchResponse', () => {
           url: 'https://platform.moonshot.cn/docs',
           summary: 'Kimi API documentation.',
           date: '2026-12-05',
-          authority: 88,
           siteName: 'platform.moonshot.cn',
         },
         {
@@ -70,7 +69,6 @@ describe('parseKimiSearchResponse', () => {
       url: 'https://platform.moonshot.cn/docs',
       description: 'Kimi API documentation.',
       date: '2026-12-05',
-      authority: 88,
       siteName: 'platform.moonshot.cn',
     });
     expect(results[1]?.description).toBe('Snippet fallback.');
@@ -97,8 +95,8 @@ describe('parseKimiSearchResponse', () => {
     expect(parseKimiSearchResponse({ results: [] })).toEqual([]);
   });
 
-  it('ignores non-numeric authority values', () => {
-    const item = parseKimiSearchItem({ url: 'https://example.com', authority: null });
+  it('never maps authority: the kimi channel does not define the field (no cross-channel passthrough)', () => {
+    const item = parseKimiSearchItem({ url: 'https://example.com', authority: 4 });
     expect(item?.authority).toBeUndefined();
   });
 });
