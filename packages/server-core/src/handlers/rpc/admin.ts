@@ -2411,7 +2411,12 @@ export function registerAdminHandlers(
    * AdminSessionChangedError fence the per-session token store raises), so
    * account A's late profile can never enter account B's cache or renderer.
    * `accountUserId` comes from the fenced session snapshot itself: the cache
-   * key never re-reads the (possibly swapped) credential store. */
+   * key never re-reads the (possibly swapped) credential store.
+   * POO-487 review P2: the session RESOLUTION itself is inside the guard —
+   * `requireAdminUrl()` / `ensureValidTokens` throwing resolves the SAME
+   * `{ success: false, errorCode }` shape through `selfIdentityFailure`
+   * instead of rejecting out of the handler (every self-identity channel is
+   * a never-throws handler by contract). */
   const wieldSelfIdentityCall = async (
     op: string,
     run: (wielder: { client: AdminClient; accessToken: string }) => Promise<unknown>,
@@ -2419,10 +2424,11 @@ export function registerAdminHandlers(
     | { ok: true; outcome: unknown; accountUserId: string }
     | { ok: false; result: Record<string, unknown> }
   > => {
-    const resolved = await resolveSelfIdentityCall()
-    if (!resolved.ok) return { ok: false, result: resolved.result }
     let outcome: unknown
+    let resolved: Awaited<ReturnType<typeof resolveSelfIdentityCall>>
     try {
+      resolved = await resolveSelfIdentityCall()
+      if (!resolved.ok) return { ok: false, result: resolved.result }
       outcome = await run({ client: resolved.client, accessToken: resolved.accessToken })
     } catch (error) {
       return { ok: false, result: selfIdentityFailure(error, op) }

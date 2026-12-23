@@ -6,7 +6,8 @@
 // AdminClient consumes it. Unlike POO-196 (admin-generated), this contract is
 // client-held this round: both repos review THIS file, then admin implements.
 // Rules mirrored from project-context-contract.ts:
-// - self-contained: `zod` is the ONLY import;
+// - self-contained: `zod` is the ONLY value import + ONE sanctioned constant
+//   import (the generated contract's R4 constant);
 // - every object schema is `.strict()`;
 // - error codes are stable: never rename, only append.
 // POO-487 poo205 r4：r4 信封规范 =

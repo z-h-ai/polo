@@ -3063,6 +3063,30 @@ describe('registerAdminHandlers', () => {
     clearPromptIdentityProfile('account-a')
   })
 
+  // POO-487 review P2: the session RESOLUTION rides the same guard as the
+  // wire call — with NO admin URL configured, `requireAdminUrl()` throws
+  // INSIDE the wielder and the channel answers the { success:false,
+  // errorCode } failure shape instead of rejecting out of the handler.
+  it('self-identity GET_ME_PROFILE: no admin URL configured answers the failure shape instead of throwing', async () => {
+    adminClientBehavior.getMyProfile = async () => ({
+      displayName: 'should never be reached',
+      avatarUrl: null,
+      phoneMasked: null,
+      spaces: [],
+    })
+    const wireCallsBefore = adminClientCalls.length
+    configState.adminUrl = undefined
+    try {
+      const harness = createHarness()
+      const response = await harness.getMeProfile({ clientId: 'client-1', workspaceId: null, webContentsId: null }) as { success?: boolean; errorCode?: string }
+      expect(response).toMatchObject({ success: false, errorCode: 'VALIDATION_ERROR' })
+      // The guard threw before any identity wire call.
+      expect(adminClientCalls.slice(wireCallsBefore).filter(call => call.method === 'getMyProfile')).toEqual([])
+    } finally {
+      configState.adminUrl = 'https://admin.example.com'
+    }
+  })
+
   it('does not let account A late 403 end account B', async () => {
     const organizationA = '11111111-1111-4111-8111-111111111111'
     managerState.tokens = {
