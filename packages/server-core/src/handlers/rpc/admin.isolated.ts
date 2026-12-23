@@ -32,6 +32,12 @@ import {
   getSyncTrustedProductSpaceAccountId,
   setSyncTrustedProductSpaceAccountId,
 } from './trusted-product-space-account'
+// POO-487 review C1: the cross-account fence test asserts the prompt-identity
+// cache directly (the real runtime module — no mock for this file).
+import {
+  clearPromptIdentityProfile,
+  resolvePromptIdentityForScope,
+} from '../../runtime/prompt-identity'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 
@@ -133,6 +139,24 @@ const adminClientBehavior = {
     throw new Error('getAppCatalog behavior not configured')
   },
   listOrganizations: async (_accessToken: string): Promise<any> => ({ organizations: [] }),
+  getMyProfile: async (_accessToken: string): Promise<any> => {
+    throw new Error('getMyProfile behavior not configured')
+  },
+  updateMyProfile: async (_accessToken: string, _input: { displayName: string }): Promise<any> => {
+    throw new Error('updateMyProfile behavior not configured')
+  },
+  getAvatarImage: async (_accessToken: string, _path: string): Promise<any> => {
+    throw new Error('getAvatarImage behavior not configured')
+  },
+  uploadMyAvatar: async (_accessToken: string, _bytes: Uint8Array, _mime: string): Promise<any> => {
+    throw new Error('uploadMyAvatar behavior not configured')
+  },
+  deleteMyAvatar: async (_accessToken: string): Promise<any> => {
+    throw new Error('deleteMyAvatar behavior not configured')
+  },
+  updateMyEnterpriseMembershipName: async (_accessToken: string, _enterpriseId: string, _name: string): Promise<any> => {
+    throw new Error('updateMyEnterpriseMembershipName behavior not configured')
+  },
   listProductSpaces: async (_accessToken: string): Promise<any> => {
     throw new Error('listProductSpaces behavior not configured')
   },
@@ -269,6 +293,37 @@ class MockAdminClient {
   async listProductSpaces(accessToken: string) {
     adminClientCalls.push({ method: 'listProductSpaces', args: [], accessToken })
     return adminClientBehavior.listProductSpaces(accessToken)
+  }
+
+  // POO-487 self identity (review C1 exercises the cross-account fence).
+  async getMyProfile(accessToken: string) {
+    adminClientCalls.push({ method: 'getMyProfile', args: [], accessToken })
+    return adminClientBehavior.getMyProfile(accessToken)
+  }
+
+  async updateMyProfile(accessToken: string, input: { displayName: string }) {
+    adminClientCalls.push({ method: 'updateMyProfile', args: [input], accessToken })
+    return adminClientBehavior.updateMyProfile(accessToken, input)
+  }
+
+  async getAvatarImage(accessToken: string, path: string) {
+    adminClientCalls.push({ method: 'getAvatarImage', args: [path], accessToken })
+    return adminClientBehavior.getAvatarImage(accessToken, path)
+  }
+
+  async uploadMyAvatar(accessToken: string, bytes: Uint8Array, mime: string) {
+    adminClientCalls.push({ method: 'uploadMyAvatar', args: [mime], accessToken })
+    return adminClientBehavior.uploadMyAvatar(accessToken, bytes, mime)
+  }
+
+  async deleteMyAvatar(accessToken: string) {
+    adminClientCalls.push({ method: 'deleteMyAvatar', args: [], accessToken })
+    return adminClientBehavior.deleteMyAvatar(accessToken)
+  }
+
+  async updateMyEnterpriseMembershipName(accessToken: string, enterpriseId: string, name: string) {
+    adminClientCalls.push({ method: 'updateMyEnterpriseMembershipName', args: [enterpriseId, name], accessToken })
+    return adminClientBehavior.updateMyEnterpriseMembershipName(accessToken, enterpriseId, name)
   }
 
   async issuePaymentHandoff(accessToken: string, productSpaceId: string) {
@@ -766,6 +821,14 @@ function createHarness(observe?: (runtime: HarnessRuntime) => void) {
     revokeOrganizationJoinLink: requiredHandler(handlers, RPC_CHANNELS.admin.REVOKE_ORGANIZATION_JOIN_LINK),
     updateOrganizationMember: requiredHandler(handlers, RPC_CHANNELS.admin.UPDATE_ORGANIZATION_MEMBER),
     removeOrganizationMember: requiredHandler(handlers, RPC_CHANNELS.admin.REMOVE_ORGANIZATION_MEMBER),
+    // POO-487 self identity (review C1 exercises the cross-account fence;
+    // review C3 covers the stale-session branch of ALL SIX identity channels).
+    fetchAvatarImage: requiredHandler(handlers, RPC_CHANNELS.admin.FETCH_AVATAR_IMAGE),
+    getMeProfile: requiredHandler(handlers, RPC_CHANNELS.admin.GET_ME_PROFILE),
+    updateMeProfile: requiredHandler(handlers, RPC_CHANNELS.admin.UPDATE_ME_PROFILE),
+    uploadMyAvatar: requiredHandler(handlers, RPC_CHANNELS.admin.UPLOAD_MY_AVATAR),
+    deleteMyAvatar: requiredHandler(handlers, RPC_CHANNELS.admin.DELETE_MY_AVATAR),
+    updateMyEnterpriseMembershipName: requiredHandler(handlers, RPC_CHANNELS.admin.UPDATE_MY_ENTERPRISE_MEMBERSHIP_NAME),
   }
 }
 
@@ -2114,7 +2177,10 @@ describe('registerAdminHandlers', () => {
       'createOrganization',
       'createOrganizationInvitation',
       'createOrganizationJoinLink',
+      'deleteMyAvatar',
+      'fetchAvatarImage',
       'getAuthConfig',
+      'getMeProfile',
       'getPhoneAuthChallengeConfig',
       'listAdminEntries',
       'listOrganizationInvitations',
@@ -2136,7 +2202,10 @@ describe('registerAdminHandlers', () => {
       'setPassword',
       'syncAppCatalog',
       'syncConnections',
+      'updateMeProfile',
+      'updateMyEnterpriseMembershipName',
       'updateOrganizationMember',
+      'uploadMyAvatar',
       'validate',
       'verifyPhoneAuthCode',
     ])
@@ -2432,6 +2501,7 @@ describe('registerAdminHandlers', () => {
     expect(configState.connections).toHaveLength(1)
     expect(adminClientCalls.map(call => call.method)).toEqual([
       'verifyPhoneAuthCode',
+      'getMyProfile',
       'getLlmConnections',
     ])
   })
@@ -2830,6 +2900,167 @@ describe('registerAdminHandlers', () => {
     })
     expect(adminSessionEnding).toHaveBeenCalledTimes(1)
     expect(adminSessionEnding).toHaveBeenCalledWith('account-a')
+  })
+
+  // POO-487 review C1: the self-identity reads cache the prompt-identity
+  // projection. Account A's GET_ME_PROFILE in flight while the login switches
+  // to account B must NOT cache A's profile under B — the wielder re-checks
+  // sessions.isCurrent AFTER the awaited call and the cache key is the fenced
+  // session's own userId.
+  it('discards account A me-profile success after login switches to B (prompt-identity cache stays clean)', async () => {
+    managerState.tokens = {
+      accessToken: 'account-a-token',
+      refreshToken: 'account-a-refresh',
+      expiresAt: Date.now() + 3600_000,
+      userId: 'account-a',
+      username: 'account-a',
+    }
+    clearPromptIdentityProfile('account-a')
+    clearPromptIdentityProfile('account-b')
+    const pendingProfile = createDeferred<any>()
+    const profileStarted = createDeferred<void>()
+    // Dispatch by access token: A's in-flight handler read hangs on the
+    // deferred; B's login-seeded warm read answers immediately with B's own
+    // projection (that path is seeded by the login receipt and is not the
+    // subject here).
+    adminClientBehavior.getMyProfile = async (accessToken: string) => {
+      if (accessToken !== 'account-a-token') {
+        return { displayName: 'Account B Name', avatarUrl: null, phoneMasked: null, spaces: [] }
+      }
+      profileStarted.resolve()
+      return pendingProfile.promise
+    }
+    adminClientBehavior.login = async () => ({
+      accessToken: 'account-b-token',
+      refreshToken: 'account-b-refresh',
+      expiresIn: 3600,
+      user: {
+        id: 'account-b',
+        username: 'account-b',
+        displayName: 'Account B',
+        role: 'member',
+        groupIds: [],
+      },
+    })
+    const { getMeProfile, login } = createHarness()
+    const context = {
+      clientId: 'client-1',
+      workspaceId: null,
+      webContentsId: null,
+    }
+
+    const accountAProfile = getMeProfile(context)
+    await profileStarted.promise
+    expect(await login(context, 'account-b', 'secret')).toMatchObject({
+      success: true,
+      user: { id: 'account-b' },
+    })
+    pendingProfile.resolve({
+      displayName: 'Account A Name',
+      avatarUrl: null,
+      phoneMasked: null,
+      spaces: [],
+    })
+
+    expect(await accountAProfile).toMatchObject({
+      success: false,
+      errorCode: 'SESSION_CHANGED',
+    })
+    // A's dropped response cached NOTHING under A's slot — and account B's
+    // slot only ever holds B's own data (login receipt seed / B's warm read),
+    // never account A's profile name.
+    expect(resolvePromptIdentityForScope('account-a', undefined)).toBeNull()
+    const bName = resolvePromptIdentityForScope('account-b', undefined)
+    expect(bName).not.toBe('Account A Name')
+    expect(bName === 'Account B' || bName === 'Account B Name').toBe(true)
+    clearPromptIdentityProfile('account-a')
+    clearPromptIdentityProfile('account-b')
+  })
+
+  // POO-487 review C3: the STALE-SESSION branch of all six self-identity
+  // channels. The credential store swaps to account B between the session
+  // capture and the isCurrent re-check (the ensureValidTokens pre-guard), so
+  // the handler answers SESSION_CHANGED and NEVER reaches the wire.
+  for (const [channel, invoke] of [
+    ['FETCH_AVATAR_IMAGE', (h: ReturnType<typeof createHarness>) => h.fetchAvatarImage({ clientId: 'client-1', workspaceId: null, webContentsId: null }, '/api/avatars/user-1?v=aa')],
+    ['GET_ME_PROFILE', (h: ReturnType<typeof createHarness>) => h.getMeProfile({ clientId: 'client-1', workspaceId: null, webContentsId: null })],
+    ['UPDATE_ME_PROFILE', (h: ReturnType<typeof createHarness>) => h.updateMeProfile({ clientId: 'client-1', workspaceId: null, webContentsId: null }, { displayName: '王小工' })],
+    ['UPLOAD_MY_AVATAR', (h: ReturnType<typeof createHarness>) => h.uploadMyAvatar({ clientId: 'client-1', workspaceId: null, webContentsId: null }, { bytes: new Uint8Array([0x89, 0x50, 0x4e, 0x47]), mime: 'image/png' })],
+    ['DELETE_MY_AVATAR', (h: ReturnType<typeof createHarness>) => h.deleteMyAvatar({ clientId: 'client-1', workspaceId: null, webContentsId: null })],
+    ['UPDATE_MY_ENTERPRISE_MEMBERSHIP_NAME', (h: ReturnType<typeof createHarness>) => h.updateMyEnterpriseMembershipName({ clientId: 'client-1', workspaceId: null, webContentsId: null }, { enterpriseId: '11111111-1111-4111-8111-111111111111', name: '王小工' })],
+  ] as const) {
+    it(`self-identity ${channel}: a session swapped mid-guard answers SESSION_CHANGED without a wire call`, async () => {
+      managerState.tokens = {
+        accessToken: 'account-a-token',
+        refreshToken: 'account-a-refresh',
+        expiresAt: Date.now() + 3600_000,
+        userId: 'account-a',
+        username: 'account-a',
+      }
+      // Deterministic stale guard: A's stored token is EXPIRED, so the guard
+      // takes the refresh path; account B signs in WHILE that refresh is in
+      // flight (the store swaps inside the refresh wire hook). The refresh's
+      // persist-CAS then fails against B and the guard answers stale — the
+      // identity wire call must never happen.
+      managerState.tokens = {
+        accessToken: 'account-a-token',
+        refreshToken: 'account-a-refresh',
+        expiresAt: Date.now() - 1000,
+        userId: 'account-a',
+        username: 'account-a',
+      }
+      adminClientBehavior.refresh = async () => {
+        managerState.tokens = {
+          accessToken: 'account-b-token',
+          refreshToken: 'account-b-refresh',
+          expiresAt: Date.now() + 3600_000,
+          userId: 'account-b',
+          username: 'account-b',
+        }
+        return { accessToken: 'account-a-rotated', refreshToken: 'account-a-rotated-refresh', expiresIn: 3600 }
+      }
+      adminClientBehavior.getMyProfile = async () => ({ displayName: 'x', avatarUrl: null, phoneMasked: null, spaces: [] })
+      adminClientBehavior.updateMyProfile = async () => ({ displayName: 'x', avatarUrl: null, phoneMasked: null, spaces: [] })
+      adminClientBehavior.getAvatarImage = async () => ({ bytes: new Uint8Array([1]), mime: 'image/png' })
+      adminClientBehavior.uploadMyAvatar = async () => ({ avatarUrl: '/api/avatars/account-a?v=aa' })
+      adminClientBehavior.deleteMyAvatar = async () => ({ avatarUrl: null })
+      adminClientBehavior.updateMyEnterpriseMembershipName = async () => ({ displayName: 'x', avatarUrl: null, phoneMasked: null, spaces: [] })
+      try {
+        const wireCallsBefore = adminClientCalls.length
+        const harness = createHarness()
+        const response = await invoke(harness) as { success?: boolean; errorCode?: string }
+        expect(response).toMatchObject({ success: false, errorCode: 'SESSION_CHANGED' })
+        // No identity wire call happened for the dropped session.
+        expect(adminClientCalls.slice(wireCallsBefore).filter(call =>
+          ['getMyProfile', 'updateMyProfile', 'getAvatarImage', 'uploadMyAvatar', 'deleteMyAvatar', 'updateMyEnterpriseMembershipName'].includes(call.method),
+        )).toEqual([])
+      } finally {
+        // Restore a non-expired store so later tests start clean.
+        managerState.tokens = null
+      }
+    })
+  }
+
+  it('caches a me-profile read under the fenced session account (positive control)', async () => {
+    managerState.tokens = {
+      accessToken: 'account-a-token',
+      refreshToken: 'account-a-refresh',
+      expiresAt: Date.now() + 3600_000,
+      userId: 'account-a',
+      username: 'account-a',
+    }
+    clearPromptIdentityProfile('account-a')
+    adminClientBehavior.getMyProfile = async () => ({
+      displayName: 'Account A Name',
+      avatarUrl: null,
+      phoneMasked: null,
+      spaces: [],
+    })
+    const { getMeProfile } = createHarness()
+    const response = await getMeProfile({ clientId: 'client-1', workspaceId: null, webContentsId: null })
+    expect(response).toMatchObject({ success: true, profile: { displayName: 'Account A Name' } })
+    expect(resolvePromptIdentityForScope('account-a', undefined)).toBe('Account A Name')
+    clearPromptIdentityProfile('account-a')
   })
 
   it('does not let account A late 403 end account B', async () => {

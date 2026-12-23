@@ -572,9 +572,19 @@ export default function App() {
     const accountId = currentAdminUser?.userId ?? null
     if (!accountId || prefsNameMigrationRunRef.current) return
     prefsNameMigrationRunRef.current = true
+    // POO-487 review C1: the migration is fenced to the account session that
+    // started it. An account switch while the PATCH is in flight must not let
+    // account A's receipt write account B's myProfile/user receipt (same gate
+    // as refreshAdminUser's A4 epoch fence).
+    const capturedEpoch = accountSessionEpochRef.current
+    const isCurrentAccount = () => (
+      accountSessionEpochRef.current === capturedEpoch
+      && currentAdminUserIdRef.current === accountId
+    )
     void (async () => {
       try {
         const result = await window.electronAPI.readPreferences()
+        if (!isCurrentAccount()) return
         const prefs = JSON.parse(result.content || '{}') as { name?: unknown }
         const legacyName = typeof prefs.name === 'string' ? prefs.name : ''
         // POO-487: fill-if-null PATCH + local retirement — the tested contract
@@ -584,6 +594,9 @@ export default function App() {
           serverDisplayName: currentAdminUser?.displayName ?? null,
           updateProfile: async displayName => {
             const patched = await window.electronAPI.adminUpdateMyProfile(displayName)
+            // Review C1: the awaited PATCH does not own the session — drop a
+            // superseded account's receipt before ANY state write.
+            if (!isCurrentAccount()) return patched
             if (patched.success) {
               setMyProfile(patched.profile)
               setCurrentAdminUser(prev => (prev
@@ -596,6 +609,7 @@ export default function App() {
             await window.electronAPI.writePreferences(JSON.stringify({ name: '', updatedAt: Date.now() }))
           },
         })
+        if (!isCurrentAccount()) return
         if (outcome === 'patch-failed-retry-next-launch') {
           // Allow the next signed-in launch to retry: reset for THIS account's
           // next app start (the ref only guards one attempt per mount cycle).

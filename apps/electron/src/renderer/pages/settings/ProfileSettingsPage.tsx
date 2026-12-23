@@ -117,6 +117,37 @@ function nameValidationError(reason: 'blank' | 'too_long', t: (key: string) => s
     : t('settings.profile.nameErrorTooLong')
 }
 
+/**
+ * POO-487 review C2: a failed identity edit speaks by its STABLE errorCode —
+ * the server's raw English message never reaches the UI. The unmapped tail
+ * falls back to the action's own generic copy (save failed → retry), never to
+ * `result.message`. NOT_FOUND is the me-profile contract's promised degrade:
+ * an old admin without the identity routes reads as "unavailable here", not a
+ * save failure.
+ */
+function profileFailureErrorKey(errorCode: string | undefined, fallbackKey: string): string {
+  switch (errorCode) {
+    case 'VALIDATION_ERROR':
+      return 'settings.profile.errorValidation'
+    case 'SESSION_CHANGED':
+    case 'UNAUTHORIZED':
+    case 'TOKEN_EXPIRED':
+    case 'TOKEN_REVOKED':
+      return 'settings.profile.errorSession'
+    case 'NETWORK_ERROR':
+    case 'TIMEOUT':
+      return 'settings.profile.errorNetwork'
+    case 'FORBIDDEN':
+    case 'MEMBERSHIP_SUSPENDED':
+    case 'MEMBERSHIP_REMOVED':
+      return 'settings.profile.errorForbidden'
+    case 'NOT_FOUND':
+      return 'settings.profile.errorUnavailable'
+    default:
+      return fallbackKey
+  }
+}
+
 export default function ProfileSettingsPage() {
   const { t } = useTranslation()
   const [formState, setFormState] = useState<ProfileFormState>(emptyFormState)
@@ -291,7 +322,7 @@ export default function ProfileSettingsPage() {
         appShell?.onMyProfileEdited?.(result.profile)
         setNameDraft(null)
       } else {
-        setNameError(result.message || t('settings.profile.nameSaveFailed'))
+        setNameError(t(profileFailureErrorKey(result.errorCode, 'settings.profile.nameSaveFailed')))
       }
     } catch {
       setNameError(t('settings.profile.nameSaveFailed'))
@@ -352,7 +383,7 @@ export default function ProfileSettingsPage() {
           })
         }
       } else {
-        toast.error(result.message || t('settings.profile.avatarSaveFailed'))
+        toast.error(t(profileFailureErrorKey(result.errorCode, 'settings.profile.avatarSaveFailed')))
       }
     } catch {
       toast.error(t('settings.profile.avatarSaveFailed'))
@@ -380,7 +411,7 @@ export default function ProfileSettingsPage() {
           })
         }
       } else {
-        toast.error(result.message || t('settings.profile.avatarSaveFailed'))
+        toast.error(t(profileFailureErrorKey(result.errorCode, 'settings.profile.avatarSaveFailed')))
       }
     } catch {
       toast.error(t('settings.profile.avatarSaveFailed'))
@@ -430,7 +461,7 @@ export default function ProfileSettingsPage() {
           return next
         })
       } else {
-        setSpaceErrors(prev => ({ ...prev, [space.enterpriseId]: result.message || t('settings.profile.nameSaveFailed') }))
+        setSpaceErrors(prev => ({ ...prev, [space.enterpriseId]: t(profileFailureErrorKey(result.errorCode, 'settings.profile.nameSaveFailed')) }))
       }
     } catch {
       setSpaceErrors(prev => ({ ...prev, [space.enterpriseId]: t('settings.profile.nameSaveFailed') }))

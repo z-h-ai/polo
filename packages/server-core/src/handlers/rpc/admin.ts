@@ -42,7 +42,7 @@ import {
   installPromptIdentityNameReader,
   isPromptIdentityProfileFresh,
 } from '../../runtime/prompt-identity'
-import type { MeProfile } from '@polo-ai/shared/admin/me-profile'
+import type { AvatarMutationResponse, MeProfile } from '@polo-ai/shared/admin/me-profile'
 import { isAvatarImagePath } from '@polo-ai/shared/admin/me-profile'
 import { setPublishTicketIssuer, type PublishTicketOutcome } from '../../runtime/publish-binding'
 import { setAssistantBillingTransport, resetAssistantBillingChannel } from '../../runtime/assistant-billing'
@@ -2363,13 +2363,9 @@ export function registerAdminHandlers(
   // the caller updates its display state from one authoritative read.
   // -------------------------------------------------------------------------
 
-  /** POO-487: the account the cached projection belongs to (best-effort). */
-  const cachedIdentityAccount = async (): Promise<string> =>
-    (await getCredentialManager().getAdminTokens())?.userId ?? ''
-
   /** Shared guard: token freshness + the per-session authenticated client. */
   const resolveSelfIdentityCall = async (): Promise<
-    | { ok: true; client: AdminClient; accessToken: string }
+    | { ok: true; client: AdminClient; accessToken: string; session: AdminSessionSnapshot }
     | { ok: false; result: Record<string, unknown> }
   > => {
     const adminUrl = requireAdminUrl()
@@ -2386,6 +2382,7 @@ export function registerAdminHandlers(
       ok: true,
       client: createAuthenticatedAdminClient(adminUrl, manager, sessions, { session: tokenResult.session }),
       accessToken: tokenResult.tokens.accessToken,
+      session: tokenResult.session,
     }
   }
 
@@ -2394,6 +2391,34 @@ export function registerAdminHandlers(
     const adminError = toAdminRpcError(error)
     log?.warn(`[Admin] ${op} failed:`, adminError.message)
     return { success: false, ...adminError }
+  }
+
+  /** POO-487 review C1: the awaited wire call does NOT own the session. The
+   * wielder runs the call, then re-checks `sessions.isCurrent` — an account
+   * switch while the call was in flight drops the response (the SAME
+   * AdminSessionChangedError fence the per-session token store raises), so
+   * account A's late profile can never enter account B's cache or renderer.
+   * `accountUserId` comes from the fenced session snapshot itself: the cache
+   * key never re-reads the (possibly swapped) credential store. */
+  const wieldSelfIdentityCall = async (
+    op: string,
+    run: (wielder: { client: AdminClient; accessToken: string }) => Promise<unknown>,
+  ): Promise<
+    | { ok: true; outcome: unknown; accountUserId: string }
+    | { ok: false; result: Record<string, unknown> }
+  > => {
+    const resolved = await resolveSelfIdentityCall()
+    if (!resolved.ok) return { ok: false, result: resolved.result }
+    let outcome: unknown
+    try {
+      outcome = await run({ client: resolved.client, accessToken: resolved.accessToken })
+    } catch (error) {
+      return { ok: false, result: selfIdentityFailure(error, op) }
+    }
+    if (!(await sessions.isCurrent(getCredentialManager(), resolved.session))) {
+      return { ok: false, result: staleAdminSessionResult() }
+    }
+    return { ok: true, outcome, accountUserId: resolved.session.tokens.userId }
   }
 
   server.handle(RPC_CHANNELS.admin.FETCH_AVATAR_IMAGE, async (_ctx, rawPath: unknown) => {
@@ -2420,15 +2445,14 @@ export function registerAdminHandlers(
   })
 
   server.handle(RPC_CHANNELS.admin.GET_ME_PROFILE, async () => {
-    try {
-      const resolved = await resolveSelfIdentityCall()
-      if (!resolved.ok) return resolved.result
-      const profile = await resolved.client.getMyProfile(resolved.accessToken)
-      cachePromptIdentityProfile(await cachedIdentityAccount(), profile)
-      return { success: true, profile }
-    } catch (error) {
-      return selfIdentityFailure(error, 'getMeProfile')
-    }
+    const wielded = await wieldSelfIdentityCall(
+      'getMeProfile',
+      ({ client, accessToken }) => client.getMyProfile(accessToken),
+    )
+    if (!wielded.ok) return wielded.result
+    const profile = wielded.outcome as MeProfile
+    cachePromptIdentityProfile(wielded.accountUserId, profile)
+    return { success: true, profile }
   })
 
   server.handle(RPC_CHANNELS.admin.UPDATE_ME_PROFILE, async (_ctx, rawInput: unknown) => {
@@ -2436,39 +2460,34 @@ export function registerAdminHandlers(
     if (!input.success) return adminInputError('VALIDATION_ERROR')
     const name = input.data.displayName.trim()
     if (name.length < 1 || name.length > 64) return adminInputError('VALIDATION_ERROR')
-    try {
-      const resolved = await resolveSelfIdentityCall()
-      if (!resolved.ok) return resolved.result
-      const profile = await resolved.client.updateMyProfile(resolved.accessToken, { displayName: name })
-      cachePromptIdentityProfile(await cachedIdentityAccount(), profile)
-      return { success: true, profile }
-    } catch (error) {
-      return selfIdentityFailure(error, 'updateMeProfile')
-    }
+    const wielded = await wieldSelfIdentityCall(
+      'updateMeProfile',
+      ({ client, accessToken }) => client.updateMyProfile(accessToken, { displayName: name }),
+    )
+    if (!wielded.ok) return wielded.result
+    const profile = wielded.outcome as MeProfile
+    cachePromptIdentityProfile(wielded.accountUserId, profile)
+    return { success: true, profile }
   })
 
   server.handle(RPC_CHANNELS.admin.UPLOAD_MY_AVATAR, async (_ctx, rawInput: unknown) => {
     const input = UploadMyAvatarRpcInputSchema.safeParse(rawInput)
     if (!input.success) return adminInputError('VALIDATION_ERROR')
-    try {
-      const resolved = await resolveSelfIdentityCall()
-      if (!resolved.ok) return resolved.result
-      const result = await resolved.client.uploadMyAvatar(resolved.accessToken, input.data.bytes, input.data.mime)
-      return { success: true, avatarUrl: result.avatarUrl }
-    } catch (error) {
-      return selfIdentityFailure(error, 'uploadMyAvatar')
-    }
+    const wielded = await wieldSelfIdentityCall(
+      'uploadMyAvatar',
+      ({ client, accessToken }) => client.uploadMyAvatar(accessToken, input.data.bytes, input.data.mime),
+    )
+    if (!wielded.ok) return wielded.result
+    return { success: true, avatarUrl: (wielded.outcome as AvatarMutationResponse).avatarUrl }
   })
 
   server.handle(RPC_CHANNELS.admin.DELETE_MY_AVATAR, async () => {
-    try {
-      const resolved = await resolveSelfIdentityCall()
-      if (!resolved.ok) return resolved.result
-      const result = await resolved.client.deleteMyAvatar(resolved.accessToken)
-      return { success: true, avatarUrl: result.avatarUrl }
-    } catch (error) {
-      return selfIdentityFailure(error, 'deleteMyAvatar')
-    }
+    const wielded = await wieldSelfIdentityCall(
+      'deleteMyAvatar',
+      ({ client, accessToken }) => client.deleteMyAvatar(accessToken),
+    )
+    if (!wielded.ok) return wielded.result
+    return { success: true, avatarUrl: (wielded.outcome as AvatarMutationResponse).avatarUrl }
   })
 
   server.handle(RPC_CHANNELS.admin.UPDATE_MY_ENTERPRISE_MEMBERSHIP_NAME, async (_ctx, rawInput: unknown) => {
@@ -2476,19 +2495,14 @@ export function registerAdminHandlers(
     if (!input.success) return adminInputError('VALIDATION_ERROR')
     const name = input.data.name.trim()
     if (name.length < 1 || name.length > 64) return adminInputError('VALIDATION_ERROR')
-    try {
-      const resolved = await resolveSelfIdentityCall()
-      if (!resolved.ok) return resolved.result
-      const profile = await resolved.client.updateMyEnterpriseMembershipName(
-        resolved.accessToken,
-        input.data.enterpriseId,
-        name,
-      )
-      cachePromptIdentityProfile(await cachedIdentityAccount(), profile)
-      return { success: true, profile }
-    } catch (error) {
-      return selfIdentityFailure(error, 'updateMyEnterpriseMembershipName')
-    }
+    const wielded = await wieldSelfIdentityCall(
+      'updateMyEnterpriseMembershipName',
+      ({ client, accessToken }) => client.updateMyEnterpriseMembershipName(accessToken, input.data.enterpriseId, name),
+    )
+    if (!wielded.ok) return wielded.result
+    const profile = wielded.outcome as MeProfile
+    cachePromptIdentityProfile(wielded.accountUserId, profile)
+    return { success: true, profile }
   })
 
   server.handle(RPC_CHANNELS.admin.SYNC_CONNECTIONS, async () => {

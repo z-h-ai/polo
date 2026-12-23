@@ -166,4 +166,43 @@ describe('admin preload RPC chain', () => {
     expect(invoke).toHaveBeenNthCalledWith(1, RPC_CHANNELS.admin.VALIDATE)
     expect(invoke).toHaveBeenNthCalledWith(2, RPC_CHANNELS.admin.PREFETCH_COMPUTE_SELECTION)
   })
+
+  // POO-487 review C3: the six self-identity preload wrappers forward EXACTLY
+  // their typed arguments on the identity channels — no extra payload ever
+  // rides the bridge (the subject is always the trusted session server-side).
+  it('POO-487: forwards the six self-identity wrappers with minimal typed arguments', async () => {
+    const calls: unknown[][] = []
+    const api = buildAdminPreloadApi({
+      invoke: mock(async (...args: unknown[]) => {
+        calls.push(args)
+        return { success: true }
+      }),
+      on: mock(() => () => {}),
+    })
+    const bytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47])
+
+    await api.adminGetMyProfile()
+    await api.adminFetchAvatarImage('/api/avatars/user-1?v=abcd1234')
+    await api.adminUpdateMyProfile('王小工')
+    await api.adminUploadMyAvatar(bytes, 'image/png')
+    await api.adminDeleteMyAvatar()
+    await api.adminUpdateMyEnterpriseMembershipName(
+      '11111111-1111-4111-8111-111111111111',
+      '道客里的王小工',
+    )
+
+    // The write wrappers wrap their fields in ONE command object (the wire
+    // input schema shape); reads carry no payload at all.
+    expect(calls).toEqual([
+      [RPC_CHANNELS.admin.GET_ME_PROFILE],
+      [RPC_CHANNELS.admin.FETCH_AVATAR_IMAGE, '/api/avatars/user-1?v=abcd1234'],
+      [RPC_CHANNELS.admin.UPDATE_ME_PROFILE, { displayName: '王小工' }],
+      [RPC_CHANNELS.admin.UPLOAD_MY_AVATAR, { bytes, mime: 'image/png' }],
+      [RPC_CHANNELS.admin.DELETE_MY_AVATAR],
+      [
+        RPC_CHANNELS.admin.UPDATE_MY_ENTERPRISE_MEMBERSHIP_NAME,
+        { enterpriseId: '11111111-1111-4111-8111-111111111111', name: '道客里的王小工' },
+      ],
+    ])
+  })
 })

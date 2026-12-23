@@ -96,8 +96,8 @@ const spacePatchCalls: Array<{ enterpriseId: string; name: string }> = []
 const avatarUploadCalls: Array<{ size: number; mime: string }> = []
 const avatarDeleteCalls: number[] = []
 const avatarImageFetches: string[] = []
-let profilePatchResult: () => { success: boolean; profile?: MeProfile; message?: string }
-let spacePatchResult: () => { success: boolean; profile?: MeProfile; message?: string }
+let profilePatchResult: () => { success: boolean; profile?: MeProfile; errorCode?: string; message?: string }
+let spacePatchResult: () => { success: boolean; profile?: MeProfile; errorCode?: string; message?: string }
 
 mock.module('@/context/AppShellContext', () => ({
   useOptionalAppShellContext: () => ({
@@ -238,17 +238,35 @@ describe('account card (IDNC-01/05)', () => {
     expect((screen.getByTestId(NAME_INPUT) as HTMLInputElement).value).toBe('王小工')
   })
 
-  it('IDNC-01: Enter saves; a failed PATCH shows an inline error and keeps the draft', async () => {
-    profilePatchResult = () => ({ success: false, message: 'server said no' })
+  it('IDNC-01/review C2: Enter saves; a failed PATCH speaks by errorCode (localized), never the raw server message', async () => {
+    // The raw server text ("server said no") must NOT reach the UI; the
+    // stable errorCode selects the localized copy.
+    profilePatchResult = () => ({ success: false, errorCode: 'VALIDATION_ERROR', message: 'server said no' })
     renderPage()
     const name = await screen.findByTestId(NAME_INPUT)
     await sleep(120)
     fireEvent.change(name, { target: { value: '王小工' } })
     fireEvent.keyDown(name, { key: 'Enter' })
     await waitFor(() => {
-      expect(screen.getByTestId('profile-name-error').textContent).toBe('server said no')
+      expect(screen.getByTestId('profile-name-error').textContent)
+        .toBe(i18n.t('settings.profile.errorValidation'))
     }, { timeout: 3000 })
+    expect(screen.getByTestId('profile-name-error').textContent).not.toContain('server said no')
     expect((screen.getByTestId(NAME_INPUT) as HTMLInputElement).value).toBe('王小工')
+  })
+
+  it('review C2: a NOT_FOUND failure degrades to "unavailable" copy (old admin without the identity routes)', async () => {
+    profilePatchResult = () => ({ success: false, errorCode: 'NOT_FOUND', message: 'route not found' })
+    renderPage()
+    const name = await screen.findByTestId(NAME_INPUT)
+    await sleep(120)
+    fireEvent.change(name, { target: { value: '王小工' } })
+    fireEvent.keyDown(name, { key: 'Enter' })
+    await waitFor(() => {
+      expect(screen.getByTestId('profile-name-error').textContent)
+        .toBe(i18n.t('settings.profile.errorUnavailable'))
+    }, { timeout: 3000 })
+    expect(screen.getByTestId('profile-name-error').textContent).not.toContain('route not found')
   })
 
   it('IDNC-01: blank and over-long names fail locally with human copy — no PATCH', async () => {
@@ -343,16 +361,20 @@ describe('enterprise-space names (IDNC-03/04)', () => {
     expect(spacePatchCalls).toEqual([])
   })
 
-  it('IDNC-03: a failing space PATCH shows the error on THAT row only', async () => {
-    spacePatchResult = () => ({ success: false, message: 'not a member' })
+  it('IDNC-03/review C2: a failing space PATCH shows the localized error on THAT row only', async () => {
+    // "membership_denied_for_space_42" is the raw server text — the errorCode
+    // selects the copy instead.
+    spacePatchResult = () => ({ success: false, errorCode: 'FORBIDDEN', message: 'membership_denied_for_space_42' })
     renderPage()
     const row1 = await screen.findByTestId(SPACE_INPUT('ent-1'))
     await sleep(120)
     fireEvent.change(row1, { target: { value: '随便改' } })
     fireEvent.click(screen.getByTestId(SPACE_SAVE('ent-1')))
     await waitFor(() => {
-      expect(screen.getByTestId('profile-space-name-error-ent-1').textContent).toBe('not a member')
+      expect(screen.getByTestId('profile-space-name-error-ent-1').textContent)
+        .toBe(i18n.t('settings.profile.errorForbidden'))
     }, { timeout: 3000 })
+    expect(screen.getByTestId('profile-space-name-error-ent-1').textContent).not.toContain('membership_denied_for_space_42')
     expect(screen.queryByTestId('profile-space-name-error-ent-2')).toBeNull()
   })
 
