@@ -308,6 +308,7 @@ import {
   type PlanDirective,
   type ResolvedPlanTurn,
 } from './plan-controller'
+import { PLAN_VERIFICATION_TIMEOUT_MS, runPlanVerification } from './plan-verification'
 import { hasUncompletedItems, isPlanTerminal, type PlanFact, type PlanProjection, type PlanRecord } from '@polo-ai/shared/protocol'
 
 // Import from server-core domain utilities
@@ -1711,6 +1712,14 @@ interface ManagedSession {
    * never re-broadcasts a revision a client has already seen.
    */
   planProjectionRevision?: number
+  /**
+   * POO-481 U5: the in-flight independent plan verification (one at a time —
+   * the worker parks its turn on a single `polo_plan_verify`). Runtime-only,
+   * never persisted. `cancelProcessing` / agent teardown ABORT the
+   * controller; the verification answers only when it settles un-aborted (a
+   * cancel is never a verdict — the worker's abort path owns the turn).
+   */
+  planVerify?: { controller: AbortController; requestId: string }
 }
 
 /**
@@ -3036,44 +3045,7 @@ export class SessionManager implements ISessionManager {
       inspectEvidenceFile: async (sessionId, rawPath) => {
         const managed = managedOf(sessionId)
         if (!managed) return { ok: false as const, reason: 'session not found' }
-        try {
-          // validateFilePath realpaths the FILE before the allowed-dirs
-          // comparison; on macOS `/tmp` is a symlink to `/private/tmp`, so a
-          // workspace registered under its `/tmp/…` form would never match the
-          // realpath'd file. Bring the allowed dirs into the SAME real-path
-          // domain — the identical directories, no permission widened.
-          const extraDirs = await Promise.all(
-            getWorkspaceAllowedDirs(managed.workspace.id).map(async dir => {
-              try {
-                return await realpath(dir)
-              } catch {
-                return dir
-              }
-            }),
-          )
-          // The model cites evidence relative to the directory the agent
-          // actually works in — the session's effective workingDirectory when
-          // one is set, else the workspace root (the form the file tools
-          // accept); resolve that FIRST, then let the EXISTING permission
-          // fence decide readability — the same validateFilePath every tool
-          // write/read goes through. No new privilege, no widened directory,
-          // no symlink escape: a workingDirectory outside the fence simply
-          // fails closed.
-          const safePath = await validateFilePath(
-            resolveEvidenceInputPath(rawPath, resolveEvidenceBase(managed)),
-            extraDirs,
-          )
-          const fileStat = await fsStat(safePath)
-          if (!fileStat.isFile()) return { ok: false as const, reason: 'not a regular file' }
-          if (fileStat.size > GOAL_EVIDENCE_MAX_FILE_BYTES) {
-            return { ok: false as const, reason: `file exceeds the ${GOAL_EVIDENCE_MAX_FILE_BYTES} byte evidence budget` }
-          }
-          const buffer = await readFile(safePath)
-          const excerpt = buffer.toString('utf8').slice(0, GOAL_VERIFICATION_MAX_FILE_CHARS)
-          return { ok: true as const, absolutePath: safePath, bytes: fileStat.size, sha256: sha256Hex(buffer), excerpt }
-        } catch (error) {
-          return { ok: false as const, reason: error instanceof Error ? error.message : String(error) }
-        }
+        return this.inspectEvidenceFileInFence(managed, rawPath)
       },
       canStartTurn: sessionId => {
         const managed = managedOf(sessionId)
@@ -3084,6 +3056,176 @@ export class SessionManager implements ISessionManager {
         const controller = managed?.goalRuntime?.verification?.controller
         if (controller && !controller.signal.aborted) controller.abort(new Error('verification cancelled'))
       },
+    }
+  }
+
+  /**
+   * POO-481 U5 (plan §6): the FENCED evidence reader both independent
+   * verifications share — the goal host's `inspectEvidenceFile` lambda
+   * extracted verbatim (byte-identical body, same managed resolution) so the
+   * goal verification and the plan verification (`inspectEvidenceFileInFence`
+   * callers below / plan-verification.ts) read through ONE permission fence.
+   * validateFilePath realpaths the FILE before the allowed-dirs comparison;
+   * no new privilege, no widened directory, no symlink escape.
+   */
+  private async inspectEvidenceFileInFence(managed: ManagedSession, rawPath: string): Promise<
+    | { ok: true; absolutePath: string; bytes: number; sha256: string; excerpt: string }
+    | { ok: false; reason: string }
+  > {
+    try {
+      // validateFilePath realpaths the FILE before the allowed-dirs
+      // comparison; on macOS `/tmp` is a symlink to `/private/tmp`, so a
+      // workspace registered under its `/tmp/…` form would never match the
+      // realpath'd file. Bring the allowed dirs into the SAME real-path
+      // domain — the identical directories, no permission widened.
+      const extraDirs = await Promise.all(
+        getWorkspaceAllowedDirs(managed.workspace.id).map(async dir => {
+          try {
+            return await realpath(dir)
+          } catch {
+            return dir
+          }
+        }),
+      )
+      // The model cites evidence relative to the directory the agent
+      // actually works in — the session's effective workingDirectory when
+      // one is set, else the workspace root (the form the file tools
+      // accept); resolve that FIRST, then let the EXISTING permission
+      // fence decide readability — the same validateFilePath every tool
+      // write/read goes through. No new privilege, no widened directory,
+      // no symlink escape: a workingDirectory outside the fence simply
+      // fails closed.
+      const safePath = await validateFilePath(
+        resolveEvidenceInputPath(rawPath, resolveEvidenceBase(managed)),
+        extraDirs,
+      )
+      const fileStat = await fsStat(safePath)
+      if (!fileStat.isFile()) return { ok: false as const, reason: 'not a regular file' }
+      if (fileStat.size > GOAL_EVIDENCE_MAX_FILE_BYTES) {
+        return { ok: false as const, reason: `file exceeds the ${GOAL_EVIDENCE_MAX_FILE_BYTES} byte evidence budget` }
+      }
+      const buffer = await readFile(safePath)
+      const excerpt = buffer.toString('utf8').slice(0, GOAL_VERIFICATION_MAX_FILE_CHARS)
+      return { ok: true as const, absolutePath: safePath, bytes: fileStat.size, sha256: sha256Hex(buffer), excerpt }
+    } catch (error) {
+      return { ok: false as const, reason: error instanceof Error ? error.message : String(error) }
+    }
+  }
+
+  /**
+   * POO-481 U5 (plan §6): run the independent plan verification for one
+   * `plan_verify_request` and answer on the worker protocol. Called INLINE
+   * from the chat loop (the worker holds its turn on the answer).
+   *
+   * Cancellation contract (plan §3/§5): `cancelProcessing` and agent teardown
+   * abort `managed.planVerify.controller`; this method answers ONLY when the
+   * run settles un-aborted. A cancelled or timed-out run responds NOTHING —
+   * the worker's abort path finalizes the turn; an ok:false born from a
+   * cancel would read as a verification error (→ 按通过) and mark the list
+   * completed on a turn the user just stopped.
+   *
+   * Error ruling (plan §3 ①): a failed query, an abnormal query, an
+   * unparseable verdict, a strict-parse `error` outcome or a missing
+   * agent/list answers `ok:false` with the error text — the worker treats it
+   * as PASSED (按通过处理) — and the attempt lands on the `plan_verify` diag
+   * family plus the session log (trace).
+   */
+  private async runPlanVerifyAndRespond(managed: ManagedSession, requestId: string, lastAssistantText: string): Promise<void> {
+    const plan = managed.plan
+    const agent = managed.agent
+    // The worker never asks without a live list; a missing one is a main-side
+    // regression — answer the error ruling (never a fabricated verdict).
+    if (!plan || plan.items.length === 0) {
+      sessionLog.warn(`[plan] verify ${requestId}: no live list — answering the error ruling (treated as passed)`)
+      writeDiagEvent({ event: 'plan_verify', ok: false, outcome: 'no_list', errorSummary: 'no live plan list' })
+      agent?.respondPlanVerify?.({ requestId, ok: false, error: 'no live plan list' })
+      return
+    }
+    if (!agent) {
+      // Nothing to answer on (the agent is gone — teardown): diag only.
+      sessionLog.warn(`[plan] verify ${requestId}: no live agent — recording the error ruling only`)
+      writeDiagEvent({ event: 'plan_verify', ok: false, outcome: 'no_agent', errorSummary: 'session has no live agent' })
+      return
+    }
+
+    const controller = new AbortController()
+    managed.planVerify = { controller, requestId }
+    // Review r1 F2 (the goal verifier's arming rule): arm BEFORE any await so
+    // a cancel landing during the fenced file reads is honored. The deadline
+    // is the janitor for a never-returning query — it fires after the worker
+    // has already given up, and expiry aborts WITHOUT a response.
+    const deadline = setTimeout(() => controller.abort(new Error('plan verification timed out')), PLAN_VERIFICATION_TIMEOUT_MS)
+    const startedAt = performance.now()
+    try {
+      if (controller.signal.aborted) return
+      const run = await runPlanVerification({
+        objective: plan.objective,
+        items: plan.items,
+        facts: plan.facts,
+        writtenPaths: plan.writtenPaths,
+        lastAssistantText,
+        model: managed.model ?? agent.getModel() ?? undefined,
+        queryLlm: (request, options) => agent.queryLlm(request, options),
+        inspectFile: rawPath => this.inspectEvidenceFileInFence(managed, rawPath),
+        signal: controller.signal,
+      })
+      if (controller.signal.aborted) {
+        // Cancelled / timed out while the query ran: the late result is
+        // discarded UNANSWERED — a verdict born after a cancel is never one.
+        sessionLog.info(`[plan] verify ${requestId}: aborted mid-query (${run.kind}) — no response, the worker's abort path owns the turn`)
+        const timeoutReason = controller.signal.reason instanceof Error && controller.signal.reason.message === 'plan verification timed out'
+        writeDiagEvent({ event: 'plan_verify', ok: false, outcome: timeoutReason ? 'timeout' : 'cancelled', durationMs: Math.round(performance.now() - startedAt) })
+        return
+      }
+      const durationMs = Math.round(performance.now() - startedAt)
+      if (run.kind === 'verdict' && run.outcome.kind !== 'error') {
+        // A worker-parseable verdict: ok:true rides it; the worker re-runs the
+        // SAME strict parse (the shared function) and owns the list mutation.
+        agent.respondPlanVerify?.({ requestId, ok: true, verdict: run.verdict })
+        writeDiagEvent({
+          event: 'plan_verify',
+          ok: true,
+          outcome: run.outcome.kind,
+          ...(run.outcome.kind === 'failed' ? { failedCount: run.outcome.failedIds.length } : {}),
+          durationMs,
+        })
+        sessionLog.info(`[plan] verify ${requestId}: verdict ${run.outcome.kind}${run.outcome.kind === 'failed' ? ` failed=[${run.outcome.failedIds.join(', ')}]` : ''} in ${durationMs}ms`)
+        return
+      }
+      // Ruling ①: query failed / abnormal / unparseable / strict-parse error —
+      // ok:false with the error text; the worker treats it as PASSED.
+      const error = run.kind === 'error' ? run.error : 'plan verification verdict failed the strict parse'
+      const outcome = run.kind === 'error' ? run.phase : 'error'
+      agent.respondPlanVerify?.({ requestId, ok: false, error })
+      writeDiagEvent({
+        event: 'plan_verify',
+        ok: false,
+        outcome,
+        durationMs,
+        errorSummary: error.replace(/\s+/g, ' ').slice(0, 200),
+      })
+      sessionLog.warn(`[plan] verify ${requestId}: ${outcome} — ok:false per the error ruling (worker treats as passed): ${error}`)
+    } catch (error) {
+      // The query surfaced unexpectedly (an abort rejects through here too).
+      if (controller.signal.aborted) {
+        const timeoutReason = controller.signal.reason instanceof Error && controller.signal.reason.message === 'plan verification timed out'
+        sessionLog.info(`[plan] verify ${requestId}: aborted — no response`)
+        writeDiagEvent({ event: 'plan_verify', ok: false, outcome: timeoutReason ? 'timeout' : 'cancelled', durationMs: Math.round(performance.now() - startedAt) })
+        return
+      }
+      const message = error instanceof Error ? error.message : String(error)
+      sessionLog.warn(`[plan] verify ${requestId}: unexpected failure — ok:false per the error ruling: ${message}`)
+      writeDiagEvent({
+        event: 'plan_verify',
+        ok: false,
+        outcome: 'query_failed',
+        durationMs: Math.round(performance.now() - startedAt),
+        errorSummary: message.replace(/\s+/g, ' ').slice(0, 200),
+      })
+      agent.respondPlanVerify?.({ requestId, ok: false, error: `plan verification failed: ${message}` })
+    } finally {
+      clearTimeout(deadline)
+      if (managed.planVerify?.requestId === requestId) managed.planVerify = undefined
     }
   }
 
@@ -7738,6 +7880,13 @@ export class SessionManager implements ISessionManager {
     }
 
     if (managed.agent && !claimOwnsFaces) {
+      // POO-481 U5 (plan §6 取消): agent teardown aborts the in-flight
+      // independent plan verification — answers NOTHING (a cancel is never a
+      // verdict); the query's signal rejects and the chat-loop caller simply
+      // continues draining the aborted turn.
+      if (managed.planVerify && !managed.planVerify.controller.signal.aborted) {
+        managed.planVerify.controller.abort(new Error('agent disposed'))
+      }
       try {
         if (managed.agent.disposeForRestart) {
           // R50: bounded — a hung disposeForRestart must not pin the
@@ -14714,6 +14863,24 @@ export class SessionManager implements ISessionManager {
           storedAttachments,
           options,
         })
+        // POO-481 U5 (plan §4/§6): the worker's independent plan verification
+        // request — the REAL verification query runs here and answers on the
+        // worker protocol. The event stays internal: it never reaches
+        // processEvent / the renderer. A cancellation (or the deadline)
+        // aborts the query WITHOUT answering — the worker's abort path owns
+        // the turn; an ok:false born from a cancel would read as a
+        // verification error and mark the list completed mid-abort.
+        if (event.type === 'plan_verify_request') {
+          // The last assistant message: THIS turn's final text was already
+          // pushed into the transcript by processEvent (the worker emits the
+          // request after its final reply), so read it from there — final,
+          // top-level messages only (the same shape POO-480's tail uses).
+          const lastAssistantText = [...managed.messages].reverse().find(m =>
+            m.role === 'assistant' && !m.isIntermediate && !m.parentToolUseId
+          )?.content ?? ''
+          await this.runPlanVerifyAndRespond(managed, event.requestId, lastAssistantText)
+          continue
+        }
         // Log events (skip noisy text_delta)
         if (event.type !== 'text_delta') {
           if (event.type === 'tool_start') {
@@ -15433,6 +15600,15 @@ export class SessionManager implements ISessionManager {
     // Force-abort via Query.close() - sends soft interrupt to the backend
     if (managed.agent) {
       managed.agent.forceAbort(AbortReason.UserStop)
+    }
+
+    // POO-481 U5 (plan §6 取消): abort the in-flight independent plan
+    // verification WITH the turn — and answer NOTHING. A cancel is never a
+    // verdict: an ok:false born here would read as a verification error on
+    // the worker (→ 按通过) and mark the list completed on a turn the user
+    // just stopped. The worker's own abort path gives up the verify wait.
+    if (managed.planVerify && !managed.planVerify.controller.signal.aborted) {
+      managed.planVerify.controller.abort(new Error('plan verification cancelled'))
     }
 
     // Only show "Response interrupted" message when user explicitly clicked Stop

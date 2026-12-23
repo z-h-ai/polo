@@ -215,6 +215,15 @@ const EVENT_FIELDS = {
   // silent round ends the turn no_response. `messageId` is the machine id of
   // the affected user message — never its content.
   turn_no_motion_resend: ['messageId', 'attempt'],
+  // POO-481 U5 (plan §6 核验): one line per MAIN-process independent plan
+  // verification attempt. `ok` mirrors the plan_verify_response bit,
+  // `outcome` is the strict-parse resolution ('passed' | 'failed' | 'error')
+  // or the failure category ('no_list' | 'no_agent' | 'cancelled' |
+  // 'timeout' | 'query_failed' | 'abnormal_query' | 'unparseable'),
+  // `failedCount` counts passed:false items. Counts, durations and machine
+  // codes only — never the prompt material, the file excerpts or the model
+  // name.
+  plan_verify: ['ok', 'outcome', 'failedCount', 'durationMs', 'errorSummary'],
 } as const;
 
 /**

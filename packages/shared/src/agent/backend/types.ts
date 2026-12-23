@@ -956,6 +956,14 @@ export interface AgentBackend {
    */
   queryLlm(request: import('../llm-tool.ts').LLMQueryRequest, options?: import('../llm-tool.ts').LLMQueryOptions): Promise<import('../llm-tool.ts').LLMQueryResult>;
 
+  /**
+   * POO-481 U5 (plan §4): answer one `plan_verify_request` on the worker
+   * protocol (`plan_verify_response`). Optional — only the pi backend speaks
+   * the plan-verification wire; the other backends never emit the request,
+   * so the SessionManager guards on the method's presence.
+   */
+  respondPlanVerify?(response: { requestId: string; ok: boolean; verdict?: unknown; error?: string }): void;
+
   /** Called when a source config changes */
   onSourceChange: SourceChangeCallback | null;
 

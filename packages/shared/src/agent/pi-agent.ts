@@ -2288,9 +2288,9 @@ export class PiAgent extends BaseAgent {
   /**
    * POO-481 (plan §4): answer one `polo_plan_verify` request on the worker
    * protocol. `verdict` shape: `{ overall, items: [{ id, passed, note? }],
-   * summary }`. The chat loop answers placeholder requests until U5 wires
-   * the real verification query; `cancelProcessing` / agent teardown abort
-   * the pending side there.
+   * summary }`. U5: the SessionManager's chat loop answers the request after
+   * running the real verification query; `cancelProcessing` / agent teardown
+   * abort the pending query WITHOUT answering (a cancel is never a verdict).
    */
   respondPlanVerify(response: { requestId: string; ok: boolean; verdict?: unknown; error?: string }): void {
     this.send({
@@ -4477,15 +4477,12 @@ export class PiAgent extends BaseAgent {
           return;
         }
 
-        // POO-481 U2 placeholder (plan §4): the worker's independent plan
-        // verification request is handled IN the chat loop and never reaches
-        // the renderer. U5 wires the real verification query here; until then
-        // every request is answered fail-fast so the worker's verify await
-        // (unit U3) can never hang on a missing main-process implementation.
-        if (event.type === 'plan_verify_request') {
-          this.respondPlanVerify({ requestId: event.requestId, ok: false, error: 'verification not configured in this unit' });
-          continue;
-        }
+        // POO-481 U5 (plan §4): the worker's independent plan verification
+        // request passes THROUGH to the SessionManager's chat loop — the
+        // real verification query runs there and answers via respondPlanVerify.
+        // This layer must not answer it (a fail-fast ok:false here reads as a
+        // verification ERROR on the worker and pollutes the list); the event
+        // stays internal — never forwarded to the renderer.
 
         if (sourceActivationDrain.observe(event, () => this.consumePendingSourceActivationRestart())) {
           yield event;

@@ -27,6 +27,7 @@ const { setSyncTrustedProductSpaceAccountId, setTrustedProductSpaceAccountProvid
 import type { PlanRecord } from '@polo-ai/shared/protocol'
 import { PLAN_DIRECTIVE_SENTENCES } from './plan-controller.ts'
 import { LAST_SYSTEM_STOP_FOLLOWS_SENTENCE } from './last-stop-sanitize.ts'
+import { disableDiagLog, enableDiagLog, onDiagEvent, type DiagLogRecord } from '@polo-ai/shared/diagnostics'
 
 const TEST_ACCOUNT_ID = 'account-plan-session'
 const TEST_SPACE_ID = 'space-plan-session'
@@ -149,11 +150,21 @@ describe('plan (task list) at the SessionManager level (POO-481 U4)', () => {
   }
 
   type ChatCall = { message: string; options: Record<string, unknown> | undefined }
+  type VerifyResponse = { requestId: string; ok: boolean; verdict?: unknown; error?: string }
+  type QueryCall = { request: Record<string, unknown>; options: Record<string, unknown> }
 
   function makeFakeAgent(
     yields: Array<Record<string, unknown>>,
     chatCalls?: ChatCall[],
     hook?: (managed: Record<string, unknown>) => void,
+    // POO-481 U5: the pi-native surfaces the verification path touches —
+    // the isolated query and the worker-protocol answer. Tests script the
+    // query and capture the responses.
+    verify?: {
+      queryLlm: (request: Record<string, unknown>, options: Record<string, unknown>) => Promise<{ text: string; warning?: string }>
+      responses: VerifyResponse[]
+      queryCalls?: QueryCall[]
+    },
   ): Record<string, unknown> {
     const agent = {
       allowRequestUserInput: false,
@@ -180,6 +191,17 @@ describe('plan (task list) at the SessionManager level (POO-481 U4)', () => {
         hook?.(managedRef)
         for (const event of yields) yield event
       },
+      ...(verify
+        ? {
+            queryLlm: async (request: Record<string, unknown>, options: Record<string, unknown>) => {
+              verify.queryCalls?.push({ request, options })
+              return verify.queryLlm(request, options)
+            },
+            respondPlanVerify: (response: VerifyResponse) => {
+              verify.responses.push(response)
+            },
+          }
+        : {}),
     }
     ;(agent as Record<string, unknown>).disposeForRestart = async () => {}
     return agent
@@ -1097,5 +1119,292 @@ describe('plan (task list) at the SessionManager level (POO-481 U4)', () => {
     expect(projection).toMatchObject({ revision: 0, sessionId: 'plan-proj-1' })
     expect((projection!.plan as PlanRecord).id).toBe('plan-s1-1')
     expect(sm.planProjection('missing-session')).toBeUndefined()
+  })
+
+  // ------------------------------------------------------------------
+  // POO-481 U5 — the independent verification round-trip (plan §6 核验):
+  // the fake agent simulates the WORKER side of the wire (it yields
+  // `plan_verify_request`, waits for the main process' respondPlanVerify,
+  // then reports the post-verdict state), while the MAIN side runs the real
+  // plan-verification module against a scripted queryLlm.
+  // ------------------------------------------------------------------
+
+  /** All three seeded steps completed, list still active (the worker parks its turn on the verify). */
+  function allDoneActivePlan(): PlanRecord {
+    return {
+      ...makePlan(),
+      items: makePlan().items.map(i => ({ ...i, status: 'completed' as const, credited: true })),
+    }
+  }
+
+  /** The completed snapshot the worker reports after a PASSED verdict. */
+  function completedSnapshot(): PlanRecord {
+    return { ...allDoneActivePlan(), status: 'completed' as const, revision: 7 }
+  }
+
+  function passedVerdict(): string {
+    return JSON.stringify({
+      overall: 'passed',
+      items: makePlan().items.map(i => ({ id: i.id, passed: true })),
+      summary: 'Every step is verified done.',
+    })
+  }
+
+  function failedVerdict(): string {
+    return JSON.stringify({
+      overall: 'failed',
+      items: [
+        { id: 't1', passed: true },
+        { id: 't2', passed: false, note: 'the pages file is missing' },
+        { id: 't3', passed: true },
+      ],
+      summary: 'One step did not hold up.',
+    })
+  }
+
+  function startDiagCapture(): { records: DiagLogRecord[]; stop: () => void } {
+    const records: DiagLogRecord[] = []
+    enableDiagLog({ filePath: join(tmpRoot, 'logs', 'diag.log') })
+    const unsubscribe = onDiagEvent(record => records.push(record))
+    return {
+      records,
+      stop: () => {
+        unsubscribe()
+        disableDiagLog()
+      },
+    }
+  }
+
+  it('U5 round-trip: a passed verdict answers ok:true, the worker completes the list, and the plan_completed row lands', async () => {
+    const chatCalls: ChatCall[] = []
+    const responses: VerifyResponse[] = []
+    const queryCalls: QueryCall[] = []
+    const diag = startDiagCapture()
+    try {
+      const managed = buildSession('plan-verify-pass', { plan: allDoneActivePlan() })
+      ;(managed as unknown as { agent: unknown }).agent = makeFakeAgent([
+        { type: 'text_complete', text: 'All steps are done.', isIntermediate: false, turnId: 't1' },
+        { type: 'plan_verify_request', requestId: 'rv-pass-1' },
+        // The worker resumes AFTER the response: the passed verdict → the
+        // completed snapshot → the normal terminal.
+        { type: 'plan_update', snapshot: completedSnapshot() },
+        { type: 'turn_outcome', outcome: 'completed', auto: WORKER_AUTO, reasons: [] },
+        { type: 'complete' },
+      ], chatCalls, undefined, {
+        responses,
+        queryCalls,
+        queryLlm: async () => ({ text: passedVerdict() }),
+      })
+
+      await sm.sendMessage('plan-verify-pass', 'finish it', undefined, undefined, { invocationSource: 'desktop' })
+
+      // Exactly ONE response, on the worker protocol, carrying the verdict.
+      expect(responses).toHaveLength(1)
+      expect(responses[0]).toEqual({ requestId: 'rv-pass-1', ok: true, verdict: JSON.parse(passedVerdict()) })
+
+      // The query contract: temperature 0, the pinned schema, no tools.
+      expect(queryCalls).toHaveLength(1)
+      const request = queryCalls[0]!.request
+      const options = queryCalls[0]!.options
+      expect(request.temperature).toBe(0)
+      expect(request.outputSchema).toMatchObject({ properties: { overall: { enum: ['passed', 'failed'] } } })
+      expect(options.isolation).toBe('no-tools')
+      // The material rode along: the objective, the list ids and THIS turn's
+      // final assistant text (the last assistant message, top-level).
+      expect(String(request.prompt)).toContain('Build the report app')
+      expect(String(request.prompt)).toContain('t1 [x] Write the shell')
+      expect(String(request.prompt)).toContain('All steps are done.')
+
+      // The WORKER's completed snapshot merged onto the persisted copy —
+      // the main process never flips the status itself.
+      const plan = (managed as { plan?: PlanRecord }).plan
+      expect(plan?.status).toBe('completed')
+      expect(plan?.revision).toBe(7)
+
+      // The terminal table pushed the plan_completed row.
+      const doneRow = notesOf(managed).find(note => note.statusType === 'plan_completed')
+      expect(doneRow).toBeDefined()
+
+      // The attempt + result landed on the diag surface.
+      const diagRecord = diag.records.find(record => record.event === 'plan_verify')
+      expect(diagRecord).toMatchObject({ ok: true, outcome: 'passed' })
+      expect(diagRecord?.failedCount).toBeUndefined()
+    } finally {
+      diag.stop()
+    }
+  })
+
+  it('U5 round-trip: a failed verdict answers ok:true with the verdict — the worker reopens, the main never mutates the list itself', async () => {
+    const chatCalls: ChatCall[] = []
+    const responses: VerifyResponse[] = []
+    const diag = startDiagCapture()
+    try {
+      const managed = buildSession('plan-verify-fail', { plan: allDoneActivePlan() })
+      ;(managed as unknown as { agent: unknown }).agent = makeFakeAgent([
+        { type: 'text_complete', text: 'Claiming done.', isIntermediate: false, turnId: 't1' },
+        { type: 'plan_verify_request', requestId: 'rv-fail-1' },
+        // The worker reopens the failed step (pending, uncredited) and keeps
+        // going; the round ends completed with the verify-failed reason.
+        { type: 'plan_update', snapshot: { ...makePlan(), revision: 8, items: makePlan().items.map(i => ({ ...i, status: (i.id === 't2' ? 'pending' : i.status) as never, credited: i.id === 't2' ? false : i.credited })) } },
+        { type: 'turn_outcome', outcome: 'completed', auto: WORKER_AUTO, reasons: ['plan_verify_failed'] },
+        { type: 'complete' },
+      ], chatCalls, undefined, {
+        responses,
+        queryLlm: async () => ({ text: failedVerdict() }),
+      })
+
+      await sm.sendMessage('plan-verify-fail', 'go', undefined, undefined, { invocationSource: 'desktop' })
+
+      // ok:true rides the RAW verdict — the worker re-runs the SAME strict
+      // parse (the shared resolveVerificationOutcome) and owns the reopen.
+      expect(responses).toHaveLength(1)
+      expect(responses[0]!.ok).toBe(true)
+      expect(responses[0]!.verdict).toEqual(JSON.parse(failedVerdict()))
+
+      // The reopened state came from the WORKER's snapshot merge — the main
+      // process answered the query, it did not touch the items itself.
+      const plan = (managed as { plan?: PlanRecord }).plan
+      expect(plan?.status).toBe('active')
+      expect(plan?.items.find(i => i.id === 't2')?.status).toBe('pending')
+      expect(plan?.items.find(i => i.id === 't2')?.credited).toBe(false)
+      expect(notesOf(managed).find(note => note.statusType === 'plan_completed')).toBeUndefined()
+
+      const diagRecord = diag.records.find(record => record.event === 'plan_verify')
+      expect(diagRecord).toMatchObject({ ok: true, outcome: 'failed', failedCount: 1 })
+    } finally {
+      diag.stop()
+    }
+  })
+
+  it('U5 error ruling ①: a failed query answers ok:false (worker treats as passed), writes the diag, and the turn still completes', async () => {
+    const chatCalls: ChatCall[] = []
+    const responses: VerifyResponse[] = []
+    const diag = startDiagCapture()
+    try {
+      const managed = buildSession('plan-verify-error', { plan: allDoneActivePlan() })
+      ;(managed as unknown as { agent: unknown }).agent = makeFakeAgent([
+        { type: 'text_complete', text: 'All steps are done.', isIntermediate: false, turnId: 't1' },
+        { type: 'plan_verify_request', requestId: 'rv-err-1' },
+        { type: 'turn_outcome', outcome: 'completed', auto: WORKER_AUTO, reasons: ['plan_verify_error'] },
+        { type: 'complete' },
+      ], chatCalls, undefined, {
+        responses,
+        queryLlm: async () => { throw new Error('model offline') },
+      })
+
+      await sm.sendMessage('plan-verify-error', 'finish', undefined, undefined, { invocationSource: 'desktop' })
+
+      // ok:false + the error text — the worker treats it as PASSED (裁决①).
+      expect(responses).toHaveLength(1)
+      expect(responses[0]!.ok).toBe(false)
+      expect(String(responses[0]!.error)).toContain('model offline')
+
+      // The list was NOT completed by the main process (the worker decides;
+      // in this simulation it stays on the seeded record).
+      expect((managed as { plan?: PlanRecord }).plan?.status).toBe('active')
+
+      const diagRecord = diag.records.find(record => record.event === 'plan_verify')
+      expect(diagRecord).toMatchObject({ ok: false, outcome: 'query_failed' })
+      expect(String(diagRecord?.errorSummary)).toContain('model offline')
+    } finally {
+      diag.stop()
+    }
+  })
+
+  it('U5 error ruling ①: an unparseable verdict answers ok:false too (never a fabricated pass)', async () => {
+    const chatCalls: ChatCall[] = []
+    const responses: VerifyResponse[] = []
+    const diag = startDiagCapture()
+    try {
+      const managed = buildSession('plan-verify-unparseable', { plan: allDoneActivePlan() })
+      ;(managed as unknown as { agent: unknown }).agent = makeFakeAgent([
+        { type: 'text_complete', text: 'Done, trust me.', isIntermediate: false, turnId: 't1' },
+        { type: 'plan_verify_request', requestId: 'rv-unparseable-1' },
+        { type: 'turn_outcome', outcome: 'completed', auto: WORKER_AUTO, reasons: ['plan_verify_error'] },
+        { type: 'complete' },
+      ], chatCalls, undefined, {
+        responses,
+        queryLlm: async () => ({ text: 'Everything is definitely finished.' }),
+      })
+
+      await sm.sendMessage('plan-verify-unparseable', 'finish', undefined, undefined, { invocationSource: 'desktop' })
+
+      expect(responses).toHaveLength(1)
+      expect(responses[0]!.ok).toBe(false)
+      expect(String(responses[0]!.error)).toContain('JSON')
+      expect(diag.records.find(record => record.event === 'plan_verify')).toMatchObject({ ok: false, outcome: 'unparseable' })
+      expect((managed as { plan?: PlanRecord }).plan?.status).toBe('active')
+    } finally {
+      diag.stop()
+    }
+  })
+
+  it('U5 cancel semantics: Stop mid-verification answers NOTHING (no ok:false), the late query result is discarded, the turn finalizes aborted', async () => {
+    const chatCalls: ChatCall[] = []
+    const responses: VerifyResponse[] = []
+    const diag = startDiagCapture()
+    try {
+      const managed = buildSession('plan-verify-cancel', { plan: makePlan() })
+      // The scripted query parks until its OWN signal aborts, then returns a
+      // fully-passed verdict — the perfect trap: if the cancel path answered,
+      // a completed list would appear on a turn the user just stopped.
+      ;(managed as unknown as { agent: unknown }).agent = {
+        ...(makeFakeAgent([], chatCalls, undefined, {
+          responses,
+          queryLlm: async (_request, options) => {
+            const signal = options.signal as AbortSignal
+            const deadline = Date.now() + 4000
+            while (!signal.aborted && Date.now() < deadline) {
+              await new Promise(resolve => setTimeout(resolve, 5))
+            }
+            return { text: passedVerdict() }
+          },
+        }) as Record<string, unknown>),
+        chat: async function* (message: string, _attachments: unknown, options: Record<string, unknown>) {
+          chatCalls.push({ message, options })
+          yield { type: 'text_delta', text: 'wrapping up…' }
+          yield { type: 'text_complete', text: 'All steps are done.', isIntermediate: false, turnId: 't1' }
+          yield { type: 'plan_verify_request', requestId: 'rv-cancel-1' }
+          // Park like the worker holding its turn; the Stop lands while the
+          // verification query is in flight.
+          const deadline = Date.now() + 4000
+          const state = managed as unknown as { stopRequested: boolean }
+          while (!state.stopRequested && Date.now() < deadline) {
+            await new Promise(resolve => setTimeout(resolve, 10))
+          }
+          yield { type: 'turn_outcome', outcome: 'aborted', auto: WORKER_AUTO, reasons: [] }
+          yield { type: 'complete' }
+        },
+      }
+
+      const sendPromise = sm.sendMessage('plan-verify-cancel', 'finish it', undefined, undefined, { invocationSource: 'desktop' })
+      await waitFor(() => (managed as unknown as { isProcessing: boolean }).isProcessing)
+      // Wait until the verification query is actually parked.
+      await waitFor(() => chatCalls.length >= 1)
+      await sm.cancelProcessing('plan-verify-cancel', false)
+      await sendPromise
+
+      // THE contract: a cancel answers NOTHING — no ok:false (which the
+      // worker would read as a verification error → 按通过 → the list would
+      // be completed on an aborted turn), and no late ok:true either.
+      expect(responses).toHaveLength(0)
+
+      // The list is NOT completed. The U4 Stop path paused it user_stop.
+      const plan = (managed as { plan?: PlanRecord }).plan
+      expect(plan?.status).toBe('paused')
+      expect(plan?.pauseReason).toBe('user_stop')
+
+      // The turn ended normally (the send resolved; the aborted terminal came
+      // through — the interruption marker exists).
+      const marker = ((managed as unknown as { messages: Array<Record<string, unknown>> }).messages)
+        .filter(note => note.statusType === 'plan_paused' || note.statusType === 'response_interrupted')
+      expect(marker.length).toBeGreaterThanOrEqual(1)
+
+      // The diag records the cancellation (never a verdict).
+      const diagRecord = diag.records.find(record => record.event === 'plan_verify')
+      expect(diagRecord).toMatchObject({ ok: false, outcome: 'cancelled' })
+    } finally {
+      diag.stop()
+    }
   })
 })
