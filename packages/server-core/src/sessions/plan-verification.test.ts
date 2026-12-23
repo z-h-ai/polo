@@ -128,6 +128,23 @@ describe('POO-481 U5 — plan verification material assembly (plan §6 材料)',
     expect(prompt).not.toContain('x'.repeat(PLAN_VERIFY_LAST_MESSAGE_CHARS + 1))
   })
 
+  it('U5 review P3: the reply excerpt cut is CODE POINT safe — a surrogate pair straddling the budget is not split', () => {
+    // 1999 a's + three emoji = 2001 code points (2003 UTF-16 units). The
+    // material keeps 1999 a's + exactly ONE whole emoji (2 000 code
+    // points); the old UTF-16 slice(0, 2000) ended on a lone high
+    // surrogate — the half glyph the old prompt actually contained.
+    const text = 'a'.repeat(1999) + '😀😀😀'
+    const prompt = buildPlanVerificationPrompt({
+      objective: 'o',
+      items: [item('t1', 's', 'completed')],
+      facts: [],
+      fileExcerpts: [],
+      replyExcerpt: text,
+    })
+    expect(prompt).toContain('a'.repeat(1999) + '😀')
+    expect(prompt).not.toContain('a'.repeat(1999) + '😀😀')
+  })
+
   it('U5 review 建议3: unreadable and truncated paths are LISTED — "wrote but unreadable" is distinguishable from "never wrote"', () => {
     const prompt = buildPlanVerificationPrompt({
       objective: 'o',
@@ -194,6 +211,46 @@ describe('POO-481 U5 — fenced excerpt budgets (24 000 / 96 000, plan §6)', ()
     // material instead of vanishing (a failed READ is not a failed STEP).
     expect(collected.unreadable).toEqual([{ path: '/missing', reason: 'not found' }])
     expect(collected.truncated).toEqual([])
+  })
+
+  it('U5 review P3: a FENCE-cut excerpt (the reader pre-truncated at its own budget) is still LISTED as truncated', async () => {
+    // The SessionManager evidence fence reads at most its own per-file char
+    // budget — a 60 000-char file ARRIVES as a 24 000-char excerpt with
+    // `bytes` still reporting the full file size. The walk's own
+    // slice(0, budget) never shortens that excerpt, so the old char-length
+    // comparison missed the cut; the byte-domain comparison (excerpt bytes
+    // < file bytes) catches it no matter which layer cut.
+    const full = 'a'.repeat(60_000)
+    const fence: PlanVerificationInput['inspectFile'] = async rawPath => ({
+      ok: true as const,
+      absolutePath: rawPath,
+      bytes: full.length,
+      sha256: 'f'.repeat(64),
+      excerpt: full.slice(0, PLAN_VERIFY_MAX_FILE_CHARS),
+    })
+    const collected = await collectPlanFileExcerpts(['/ws/fence-cut.md'], fence)
+    expect(collected.excerpts).toHaveLength(1)
+    expect(collected.excerpts[0]!.excerpt).toHaveLength(PLAN_VERIFY_MAX_FILE_CHARS)
+    expect(collected.truncated).toEqual(['/ws/fence-cut.md'])
+    expect(collected.unreadable).toEqual([])
+  })
+
+  it('U5 review P3: a fully shown MULTIBYTE file is NOT falsely listed as truncated (byte-domain comparison stays exact)', async () => {
+    // bytes must be the FILE's byte size (what the fence reports) — for
+    // valid UTF-8 a fully shown excerpt re-encodes to exactly that many
+    // bytes, so no cut reads as no cut even beyond the BMP.
+    const text = '😀'.repeat(100) // 400 bytes UTF-8, 100 chars
+    const reader: PlanVerificationInput['inspectFile'] = async rawPath => ({
+      ok: true as const,
+      absolutePath: rawPath,
+      bytes: Buffer.byteLength(text, 'utf8'),
+      sha256: 'f'.repeat(64),
+      excerpt: text,
+    })
+    const collected = await collectPlanFileExcerpts(['/ws/emoji.md'], reader)
+    expect(collected.excerpts).toHaveLength(1)
+    expect(collected.truncated).toEqual([])
+    expect(collected.unreadable).toEqual([])
   })
 
   it('the assembled run prompt carries the truncated excerpts (single-file budget through runPlanVerification)', async () => {

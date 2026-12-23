@@ -56,7 +56,12 @@ import type { LLMQueryOptions, LLMQueryRequest, LLMQueryResult } from '@polo-ai/
 export const PLAN_VERIFY_MAX_FILE_CHARS = 24_000
 /** Total excerpt budget across ALL writtenPaths (plan §6). */
 export const PLAN_VERIFY_MAX_TOTAL_CHARS = 96_000
-/** The held reply excerpt's budget (plan §6; the worker attaches the first 2 000 chars on the request). */
+/**
+ * The held reply excerpt's budget (plan §6; the worker attaches the first
+ * 2 000 chars on the request). One budget, TWO constants — the worker side
+ * owns `PLAN_VERIFY_REPLY_EXCERPT_CHARS` (pi-agent-server turn-runtime) and
+ * re-caps here for older workers; keep them in step.
+ */
 export const PLAN_VERIFY_LAST_MESSAGE_CHARS = 2_000
 /**
  * Main-process deadline for the verification query. HONEST PREMISE (U5
@@ -234,8 +239,12 @@ export function buildPlanVerificationPrompt(material: {
   }
   lines.push('')
   lines.push('The assistant\'s final reply for this turn (first 2000 chars, attached by the worker):')
+  // U5 review P3 (码点安全截断, the POO-480 precedent): cut on CODE POINTS —
+  // a UTF-16 slice can split a surrogate pair and end the material on a
+  // lone surrogate. Same arithmetic as the worker side (turn-runtime's
+  // heldReplyExcerpt), mirrored here for an older/longer worker payload.
   lines.push(material.replyExcerpt !== undefined && material.replyExcerpt.length > 0
-    ? material.replyExcerpt.slice(0, PLAN_VERIFY_LAST_MESSAGE_CHARS)
+    ? Array.from(material.replyExcerpt).slice(0, PLAN_VERIFY_LAST_MESSAGE_CHARS).join('')
     : '(not attached — the worker did not include the reply excerpt for this request; judge without it)')
   lines.push('')
   lines.push('Answer with ONLY a JSON object, no prose, matching:')
@@ -289,7 +298,15 @@ export async function collectPlanFileExcerpts(
       continue
     }
     const excerpt = inspected.excerpt.slice(0, budget)
-    if (excerpt.length < inspected.excerpt.length) truncated.push(inspected.absolutePath)
+    // U5 review P3 (围栏截断入 truncated): the FENCE itself cuts at its own
+    // per-file char budget (the SessionManager evidence reader's
+    // 24 000-char slice) BEFORE this walk sees the text — a 60 000-char
+    // file ARRIVES as a 24 000-char excerpt and the slice above never
+    // shortens it, so the old char-length comparison missed that cut.
+    // Compare in the BYTE domain instead (the reader reports the full file
+    // size): a valid-UTF-8 excerpt re-encodes to fewer bytes than the file
+    // holds exactly when content was cut — whichever layer did it.
+    if (new TextEncoder().encode(excerpt).length < inspected.bytes) truncated.push(inspected.absolutePath)
     totalChars += excerpt.length
     excerpts.push({ path: inspected.absolutePath, excerpt, bytes: inspected.bytes, sha256: inspected.sha256 })
   }

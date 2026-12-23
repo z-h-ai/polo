@@ -499,7 +499,9 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
   /**
    * The held reply's excerpt budget on `polo_plan_verify` — the SAME 2 000
    * chars the main process' verification material gives the reply section
-   * (plan §6 材料; U5 review 必修2).
+   * (plan §6 材料; U5 review 必修2). One budget, TWO constants — the main
+   * side owns `PLAN_VERIFY_LAST_MESSAGE_CHARS` (server-core
+   * plan-verification.ts) and re-caps its copy; keep them in step.
    */
   const PLAN_VERIFY_REPLY_EXCERPT_CHARS = 2_000;
   /** Resolves the in-flight verification wait on requestAbort (plan §5 中止: 放弃等待). */
@@ -650,7 +652,11 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
     if (pendingSegment) parts.push(extractMessageText(pendingSegment.message));
     const text = parts.join('');
     if (text.length === 0) return undefined;
-    return text.slice(0, PLAN_VERIFY_REPLY_EXCERPT_CHARS);
+    // U5 review P3 (码点安全截断, the POO-480 precedent): cut on CODE
+    // POINTS — a UTF-16 slice can split a surrogate pair and end the
+    // excerpt on a lone surrogate. The main process mirrors this in
+    // plan-verification.ts's reply section.
+    return Array.from(text).slice(0, PLAN_VERIFY_REPLY_EXCERPT_CHARS).join('');
   }
 
   // ---------------------------------------------------------------------------

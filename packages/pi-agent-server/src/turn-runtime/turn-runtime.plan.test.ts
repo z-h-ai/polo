@@ -397,6 +397,11 @@ describe('POO-481 U3 — 催 (plan §5 持有门 + merge + nudge)', () => {
     // Verification ran over the wire, then the plan completed.
     expect(env.verifyRequests).toHaveLength(1);
     expect(env.verifyRequests[0]).toBe(`${env.turnId}:plan-verify-1`);
+    // U5 review P3 (mergeBuffer 摘录): the excerpt that rode the verify
+    // request is the MERGED multi-segment hold — exactly the prefix of the
+    // body releaseMergedReply forwards at finalize (the one message_end
+    // asserted above).
+    expect(env.verifyReplyExcerpts[0]).toBe('intro done for nowbody part writtenall steps done');
     expect(statusesOf(events, 'verifying')).toHaveLength(1);
     expect(store.getRecord()!.status).toBe('completed');
     expect(turnEndOf(events)).toMatchObject({ outcome: 'completed' });
@@ -935,6 +940,23 @@ describe('POO-481 U5 review 必修2 — polo_plan_verify 随行被扣回复摘�
 
     expect(env.verifyRequests).toHaveLength(1);
     expect(env.verifyReplyExcerpts[0]).toBe('y'.repeat(2000));
+  });
+
+  it('the cap cuts on CODE POINTS — a surrogate pair straddling the 2000 boundary is not split', async () => {
+    const { env, store, setVerifyResponse } = makePlanHarness(oneLeftRecord(), true);
+    setVerifyResponse({ ok: true, verdict: PASS_VERDICT(['t1', 't2']) });
+    // 1999 a's + three emoji = 2001 code points (2003 UTF-16 units). The
+    // excerpt keeps 1999 a's + exactly ONE whole emoji; the old UTF-16
+    // slice(0, 2000) ended on a lone high surrogate.
+    const text = 'a'.repeat(1999) + '😀😀😀';
+    const { session } = scriptedSession([
+      { todo: completeAllNow, assistant: [assistantMessage({ text, stopReason: 'stop', id: 'seg-1' })] },
+    ], store, env.turnId);
+    const { runtime } = harness(session, env);
+    await runtime.run();
+
+    expect(env.verifyRequests).toHaveLength(1);
+    expect(env.verifyReplyExcerpts[0]).toBe('a'.repeat(1999) + '😀');
   });
 });
 

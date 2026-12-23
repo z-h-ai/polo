@@ -3155,9 +3155,16 @@ export class SessionManager implements ISessionManager {
     // to abort — without this gate the paid query would still run and its
     // answer would be dropped (the worker's abort path has already given up
     // the wait). Same ruling as a mid-query cancel: diag + no answer.
-    if (managed.stopRequested) {
-      sessionLog.info(`[plan] verify ${requestId}: the turn is already stop-requested — skipping the query unanswered`)
-      writeDiagEvent({ event: 'plan_verify', ok: false, outcome: 'cancelled', durationMs: 0, errorSummary: 'skipped — the turn was stop-requested before the verification ran' })
+    // U5 review P3 (取消门残留窗口): `stopRequested` alone is not enough —
+    // the forced cleanup (onProcessingStopped, the Stop 5s fallback) resets
+    // it while the worker's stream may still be draining, so a request
+    // arriving AFTER the settle would slip through the old gate. A live
+    // verify request always arrives mid-turn (the hold gate parks the
+    // worker on the answer), so `!isProcessing` here means exactly that
+    // settled window. Same ruling: diag + no answer.
+    if (managed.stopRequested || !managed.isProcessing) {
+      sessionLog.info(`[plan] verify ${requestId}: the turn is not live (stop-requested, or already settled by the forced cleanup) — skipping the query unanswered`)
+      writeDiagEvent({ event: 'plan_verify', ok: false, outcome: 'cancelled', durationMs: 0, errorSummary: 'skipped — the turn was stop-requested or already settled before the verification ran' })
       return
     }
     // The worker never asks without a live list; a missing one is a main-side
@@ -3193,9 +3200,26 @@ export class SessionManager implements ISessionManager {
       // deduped by exact string, then the SAME record bounds so the
       // material never shows more than a turn-end merge would keep.
       const seenPaths = new Set(plan.writtenPaths)
-      const materialFacts = [...plan.facts, ...turnFacts.map((fact, index) => ({ ...fact, seq: plan.facts.length + index + 1 }))]
+      // U5 review P3 (seq 绕回): the record's window (`slice(-PLAN_MAX_FACTS)`)
+      // means `facts.length` is NOT the last seq — a full window holding
+      // seq 11..50 would renumber the staged rows 41.. and COLLIDE with the
+      // record's own 41..50. The persisted merge renumbers from the LAST
+      // seq (plan-controller mergeTurnFacts); the material staging applies
+      // the SAME arithmetic — continue from the last seq the record holds.
+      const materialSeqBase = plan.facts.at(-1)?.seq ?? 0
+      const materialFacts = [...plan.facts, ...turnFacts.map((fact, index) => ({ ...fact, seq: materialSeqBase + index + 1 }))]
         .slice(-PLAN_MAX_FACTS)
-      const materialWrittenPaths = [...plan.writtenPaths, ...turnWrittenPaths.filter(path => !seenPaths.has(path))]
+      // U5 review P3 (材料路径去重): a path written TWICE in one turn must
+      // not spend the material's [file] budget twice — grow the seen set
+      // WHILE filtering so the turn's own duplicate rows collapse too (the
+      // persisted merge semantics are untouched; this is the throwaway
+      // staging copy only).
+      const turnPaths = turnWrittenPaths.filter(path => {
+        if (seenPaths.has(path)) return false
+        seenPaths.add(path)
+        return true
+      })
+      const materialWrittenPaths = [...plan.writtenPaths, ...turnPaths]
         .slice(-PLAN_MAX_WRITTEN_PATHS)
       const run = await runPlanVerification({
         objective: plan.objective,

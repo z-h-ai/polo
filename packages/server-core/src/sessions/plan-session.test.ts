@@ -25,7 +25,7 @@ setupI18n([])
 const { setRuntimeActiveProductSpace, setRuntimeActiveProductSpaceAccount } = await import('../runtime/product-space-executions')
 const { setSyncTrustedProductSpaceAccountId, setTrustedProductSpaceAccountProvider } = await import('../handlers/rpc/trusted-product-space-account')
 import type { PlanRecord } from '@polo-ai/shared/protocol'
-import { PLAN_DIRECTIVE_SENTENCES } from './plan-controller.ts'
+import { PLAN_DIRECTIVE_SENTENCES, PLAN_MAX_FACTS } from './plan-controller.ts'
 import { LAST_SYSTEM_STOP_FOLLOWS_SENTENCE } from './last-stop-sanitize.ts'
 import { disableDiagLog, enableDiagLog, onDiagEvent, type DiagLogRecord } from '@polo-ai/shared/diagnostics'
 
@@ -345,8 +345,11 @@ describe('plan (task list) at the SessionManager level (POO-481 U4)', () => {
 
     // The recovery is fire-and-forget — wait for the header write to land.
     await waitFor(() => {
-      const header = readSessionHeader(filePath) as unknown as Record<string, unknown>
-      return (header.plan as PlanRecord | undefined)?.status === 'paused'
+      // readSessionHeader returns NULL inside the persistence queue's
+      // unlink→rename window (the open fails) — the predicate must read
+      // null as "not yet written", never TypeError on `header.plan`.
+      const header = readSessionHeader(filePath) as unknown as Record<string, unknown> | null
+      return (header?.plan as PlanRecord | undefined)?.status === 'paused'
     })
 
     const coldPlan = (managed as { plan?: PlanRecord }).plan
@@ -1505,6 +1508,169 @@ describe('plan (task list) at the SessionManager level (POO-481 U4)', () => {
       expect(plan?.status).toBe('active')
     } finally {
       diag.stop()
+    }
+  })
+
+  it('U5 review P3 (取消门残留窗口): a request arriving AFTER the forced cleanup (stopRequested reset, isProcessing false) skips unanswered — no query, no response, cancelled diag', async () => {
+    const chatCalls: ChatCall[] = []
+    const responses: VerifyResponse[] = []
+    const queryCalls: QueryCall[] = []
+    const diag = startDiagCapture()
+    try {
+      const managed = buildSession('plan-verify-late-request', { plan: allDoneActivePlan() })
+      ;(managed as unknown as { agent: unknown }).agent = {
+        ...(makeFakeAgent([], chatCalls, undefined, {
+          responses,
+          queryCalls,
+          // The paid query would answer a perfect pass — the trap: the old
+          // gate (stopRequested only) passes once the forced cleanup has
+          // RESET the flag, so the late request would run the query and
+          // answer a worker whose abort path already gave up the wait.
+          queryLlm: async () => ({ text: passedVerdict() }),
+        }) as Record<string, unknown>),
+        chat: async function* (message: string, _attachments: unknown, options: Record<string, unknown>) {
+          chatCalls.push({ message, options })
+          yield { type: 'text_delta', text: 'wrapping up…' }
+          // The Stop lands (cancelProcessing arms stopRequested), then the
+          // forced cleanup settles the turn — onProcessingStopped resets
+          // stopRequested=false AND isProcessing=false — while this stream
+          // is still draining: the exact Stop-5s-fallback window. The late
+          // verify request arrives NOW.
+          const state = managed as unknown as { stopRequested: boolean; isProcessing: boolean }
+          const deadline = Date.now() + 4000
+          while (!state.stopRequested && Date.now() < deadline) {
+            await new Promise(resolve => setTimeout(resolve, 10))
+          }
+          state.stopRequested = false
+          state.isProcessing = false
+          yield { type: 'plan_verify_request', requestId: 'rv-late-1' }
+          // The worker gives the wait up on its own abort path and finalizes
+          // aborted; the held reply still lands.
+          yield { type: 'text_complete', text: 'All steps are done.', isIntermediate: false, turnId: 't1' }
+          yield { type: 'turn_outcome', outcome: 'aborted', auto: WORKER_AUTO, reasons: [] }
+          yield { type: 'complete' }
+        },
+      }
+
+      const sendPromise = sm.sendMessage('plan-verify-late-request', 'finish it', undefined, undefined, { invocationSource: 'desktop' })
+      await waitFor(() => (managed as unknown as { isProcessing: boolean }).isProcessing)
+      await sm.cancelProcessing('plan-verify-late-request', false)
+      await sendPromise
+
+      // THE gate: the query never ran and NOTHING answered — the turn is
+      // already settled, the request is dead on arrival.
+      expect(queryCalls).toHaveLength(0)
+      expect(responses).toHaveLength(0)
+
+      // Same取消口径 as the stop-requested skip: the cancelled diag, no
+      // verdict-shaped record.
+      const diagRecord = diag.records.find(record => record.event === 'plan_verify')
+      expect(diagRecord).toMatchObject({ ok: false, outcome: 'cancelled' })
+
+      // The aborted turn leaves the list untouched (plan §3).
+      const plan = (managed as { plan?: PlanRecord }).plan
+      expect(plan?.status).toBe('active')
+    } finally {
+      diag.stop()
+    }
+  })
+
+  it('U5 review P3 (seq 绕回): a FULL record window renumbers the staged facts from the LAST seq — the material never duplicates a number', async () => {
+    const chatCalls: ChatCall[] = []
+    const responses: VerifyResponse[] = []
+    const queryCalls: QueryCall[] = []
+    const diag = startDiagCapture()
+    try {
+      // The persisted record's window is FULL (40 rows) and its seqs are
+      // 11..50 — older rows already slid out, so facts.length (40) is NOT
+      // the last seq. The staged fact is turn-local #1; the material must
+      // renumber it #51 (the merge arithmetic's last-seq base), not #41 —
+      // #41 already belongs to the record (the old `facts.length + 1` base
+      // produced two #41 rows).
+      const windowFullPlan: PlanRecord = {
+        ...allDoneActivePlan(),
+        facts: Array.from({ length: PLAN_MAX_FACTS }, (_, index) => ({
+          seq: 11 + index,
+          toolName: 'Read',
+          inputSummary: `earlier row ${index + 1}`,
+        })),
+      }
+      const managed = buildSession('plan-verify-seq-wrap', { plan: windowFullPlan })
+      ;(managed as unknown as { agent: unknown }).agent = makeFakeAgent([
+        { type: 'tool_start', toolName: 'Write', toolUseId: 'w1', input: { file_path: '/ws/out.md', content: 'x' } },
+        { type: 'tool_result', toolUseId: 'w1', toolName: 'Write', result: 'ok', isError: false },
+        { type: 'plan_verify_request', requestId: 'rv-seq-1', replyExcerpt: 'I finished the last step.' },
+        { type: 'plan_update', snapshot: completedSnapshot() },
+        { type: 'turn_outcome', outcome: 'completed', auto: WORKER_AUTO, reasons: [] },
+        { type: 'complete' },
+      ], chatCalls, undefined, {
+        responses,
+        queryCalls,
+        queryLlm: async () => ({ text: passedVerdict() }),
+      })
+
+      await sm.sendMessage('plan-verify-seq-wrap', 'finish it', undefined, undefined, { invocationSource: 'desktop' })
+
+      expect(responses).toHaveLength(1)
+      expect(responses[0]!.ok).toBe(true)
+      expect(queryCalls).toHaveLength(1)
+      const prompt = String(queryCalls[0]!.request.prompt)
+      // The staged row continues the record's LAST seq (50) → #51 (the
+      // windowed slice keeps it — it is the newest row).
+      expect(prompt).toContain('#51 Write')
+      // The old base would have staged it #41, colliding with the record's
+      // own #41 row.
+      expect(prompt).not.toContain('#41 Write')
+    } finally {
+      diag.stop()
+    }
+  })
+
+  it('U5 review P3 (材料路径去重): the SAME path written twice in one turn shows ONE material [file] block — the excerpt budget is not spent twice', async () => {
+    const chatCalls: ChatCall[] = []
+    const responses: VerifyResponse[] = []
+    const queryCalls: QueryCall[] = []
+    const diag = startDiagCapture()
+    // A REAL file both staged writes point at (the fence must read it back
+    // once — homedir scratch, same fence-admission reasoning as the
+    // round-trip test above).
+    const evidenceRoot = mkdtempSync(join(homedir(), '.polo-plan-verify-dedup-'))
+    try {
+      const writtenAbs = join(evidenceRoot, 'notes', 'report.md')
+      mkdirSync(dirname(writtenAbs), { recursive: true })
+      writeFileSync(writtenAbs, 'REPORT_MARKER quarterly numbers', 'utf8')
+      const managed = buildSession('plan-verify-dedup', { plan: allDoneActivePlan() })
+      ;(managed as unknown as { agent: unknown }).agent = makeFakeAgent([
+        { type: 'tool_start', toolName: 'Write', toolUseId: 'w1', input: { file_path: writtenAbs, content: 'x' } },
+        { type: 'tool_result', toolUseId: 'w1', toolName: 'Write', result: 'ok', isError: false },
+        // The SAME file written AGAIN this turn — two staged rows, one path.
+        { type: 'tool_start', toolName: 'Write', toolUseId: 'w2', input: { file_path: writtenAbs, content: 'y' } },
+        { type: 'tool_result', toolUseId: 'w2', toolName: 'Write', result: 'ok', isError: false },
+        { type: 'plan_verify_request', requestId: 'rv-dedup-1', replyExcerpt: 'I wrote the report; every step is done.' },
+        { type: 'plan_update', snapshot: completedSnapshot() },
+        { type: 'turn_outcome', outcome: 'completed', auto: WORKER_AUTO, reasons: [] },
+        { type: 'complete' },
+      ], chatCalls, undefined, {
+        responses,
+        queryCalls,
+        queryLlm: async () => ({ text: passedVerdict() }),
+      })
+
+      await sm.sendMessage('plan-verify-dedup', 'finish it', undefined, undefined, { invocationSource: 'desktop' })
+
+      expect(responses).toHaveLength(1)
+      expect(responses[0]!.ok).toBe(true)
+      expect(queryCalls).toHaveLength(1)
+      const prompt = String(queryCalls[0]!.request.prompt)
+      const realPath = realpathSync(writtenAbs)
+      // ONE [file] block for the twice-written path — the old staging fed
+      // the path twice (two fence reads, twice the 24k budget).
+      expect(prompt.split('[file] ').length - 1).toBe(1)
+      expect(prompt).toContain(realPath)
+      expect(prompt).toContain('REPORT_MARKER quarterly numbers')
+    } finally {
+      diag.stop()
+      rmSync(evidenceRoot, { recursive: true, force: true })
     }
   })
 })
