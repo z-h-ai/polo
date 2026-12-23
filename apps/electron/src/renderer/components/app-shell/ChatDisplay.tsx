@@ -3440,8 +3440,9 @@ const PLAN_TRACE_DURING_KEYS = {
  * steps that failed THAT verification — the row's own failedCount (written
  * at reopen time), because the redo round may grow the list and break the
  * old total − done estimate. Rows written before the field existed fall
- * back to it (verification only ran at all-done back then, so the distance
- * was exactly the reopened count for those).
+ * back to that estimate — for them it is only an ESTIMATE: exact while the
+ * list length is unchanged since the failure; a redo round that added
+ * steps skews those old rows just the same.
  */
 export function planTraceLine(row: PlanTraceEntry, total: number): { key: string; values: Record<string, number> } {
   if (row.kind === 'verify_failed') {

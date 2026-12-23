@@ -1165,6 +1165,36 @@ describe('plan (task list) at the SessionManager level (POO-481 U4)', () => {
     })
   }
 
+  // U7: the reopen-time verify_failed trace row. The worker writes it with
+  // failedCount = THIS verification's failed count (1 — t2), done = the done
+  // count AFTER the reopen (t1 + t3 = 2); later snapshots carry the
+  // cumulative trace, so the row rides the redo round's snapshots too.
+  const traceWithVerifyFailed: PlanRecord['trace'] = [
+    { kind: 'nudge', done: 1 },
+    { kind: 'verify_failed', done: 2, failedCount: 1 },
+  ]
+
+  /** The reopen snapshot: t2 pending + uncredited, the verify_failed trace row carries failedCount. */
+  function reopenedSnapshotWithTrace(): PlanRecord {
+    return {
+      ...makePlan(),
+      revision: 8,
+      verificationFailures: 1,
+      items: makePlan().items.map(i => ({ ...i, status: (i.id === 't2' ? 'pending' : i.status) as never, credited: i.id === 't2' ? false : i.credited })),
+      trace: traceWithVerifyFailed.map(row => ({ ...row })),
+    }
+  }
+
+  /** The redo round's all-done snapshot — the verify_failed row stays in the trace. */
+  function allDoneSnapshotWithTrace(): PlanRecord {
+    return { ...allDoneActivePlan(), revision: 9, verificationFailures: 1, trace: traceWithVerifyFailed.map(row => ({ ...row })) }
+  }
+
+  /** The completed snapshot after the PASSED redo verdict — same cumulative trace. */
+  function completedSnapshotWithTrace(): PlanRecord {
+    return { ...allDoneSnapshotWithTrace(), status: 'completed' as const, revision: 10 }
+  }
+
   function startDiagCapture(): { records: DiagLogRecord[]; stop: () => void } {
     const records: DiagLogRecord[] = []
     enableDiagLog({ filePath: join(tmpRoot, 'logs', 'diag.log') })
@@ -1312,6 +1342,62 @@ describe('plan (task list) at the SessionManager level (POO-481 U4)', () => {
 
       const diagRecord = diag.records.find(record => record.event === 'plan_verify')
       expect(diagRecord).toMatchObject({ ok: true, outcome: 'failed', failedCount: 1 })
+    } finally {
+      diag.stop()
+    }
+  })
+
+  it('U7: the reopen-time verify_failed row\'s failedCount survives applyPlanSnapshotState into the persisted trace and the plan_completed row\'s planSummary.trace', async () => {
+    const chatCalls: ChatCall[] = []
+    const responses: VerifyResponse[] = []
+    const queryCalls: QueryCall[] = []
+    const diag = startDiagCapture()
+    try {
+      const managed = buildSession('plan-verify-trace', { plan: allDoneActivePlan() })
+      ;(managed as unknown as { agent: unknown }).agent = makeFakeAgent([
+        // Round 1: the verdict fails t2 — the worker reopens it and writes the
+        // verify_failed trace row carrying THIS verification's failed count.
+        { type: 'text_complete', text: 'Claiming done.', isIntermediate: false, turnId: 't1' },
+        { type: 'plan_verify_request', requestId: 'rv-trace-1' },
+        { type: 'plan_update', snapshot: reopenedSnapshotWithTrace() },
+        // Round 2: the redo round re-completes the step; the cumulative trace
+        // (the verify_failed row still in it) rides every later snapshot, and
+        // the passed verdict finalizes the list.
+        { type: 'plan_update', snapshot: allDoneSnapshotWithTrace() },
+        { type: 'text_complete', text: 'Redone and holds up.', isIntermediate: false, turnId: 't1' },
+        { type: 'plan_verify_request', requestId: 'rv-trace-2' },
+        { type: 'plan_update', snapshot: completedSnapshotWithTrace() },
+        { type: 'turn_outcome', outcome: 'completed', auto: WORKER_AUTO, reasons: [] },
+        { type: 'complete' },
+      ], chatCalls, undefined, {
+        responses,
+        queryCalls,
+        queryLlm: async () => ({ text: queryCalls.length === 1 ? failedVerdict() : passedVerdict() }),
+      })
+
+      await sm.sendMessage('plan-verify-trace', 'go', undefined, undefined, { invocationSource: 'desktop' })
+
+      // Two round-trips: the failed verdict first, then the passed one.
+      expect(responses).toHaveLength(2)
+      expect(responses[0]).toMatchObject({ ok: true, verdict: JSON.parse(failedVerdict()) })
+      expect(responses[1]).toMatchObject({ ok: true, verdict: JSON.parse(passedVerdict()) })
+
+      // ① The reopen-time row survived applyPlanSnapshotState — the persisted
+      //    trace carries failedCount = the failed count (the renderer reads
+      //    the row's own count because total − done is only an estimate once
+      //    the redo round grows the list).
+      const plan = (managed as { plan?: PlanRecord }).plan
+      const persistedRow = plan?.trace.find(row => row.kind === 'verify_failed')
+      expect(persistedRow).toMatchObject({ done: 2, failedCount: 1 })
+
+      // ② The same row reaches the plan_completed row's planSummary.trace —
+      //    the whole chain: worker snapshot → applyPlanSnapshotState →
+      //    plan.trace → pushPlanCompletedNote → planSummary.trace.
+      const doneRow = notesOf(managed).find(note => note.statusType === 'plan_completed')
+      expect(doneRow).toBeDefined()
+      const summary = doneRow?.planSummary as { trace?: PlanRecord['trace'] } | undefined
+      const summaryRow = summary?.trace?.find(row => row.kind === 'verify_failed')
+      expect(summaryRow).toMatchObject({ done: 2, failedCount: 1 })
     } finally {
       diag.stop()
     }

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'bun:test';
-import type { PlanRecord } from '../plan.ts';
-import type { AgentEvent } from '@polo-ai/core/types';
+import type { PlanRecord, PlanTraceRow } from '../plan.ts';
+import type { AgentEvent, PlanMessageSummary } from '@polo-ai/core/types';
 
 /**
  * POO-481 — the core-leaf structural mirror pin (same mechanism as the
@@ -10,6 +10,13 @@ import type { AgentEvent } from '@polo-ai/core/types';
  * shapes together (core/src/types/message.ts PlanRecordSnapshot).
  */
 type Snapshot = Extract<AgentEvent, { type: 'plan_update' }>['snapshot'];
+
+/**
+ * U7: the second mirror — a `plan_completed` row's `planSummary.trace`
+ * entries mirror the shared PlanTraceRow. Same discipline: a field added on
+ * one side only (e.g. a future trace column) fails the assignments below.
+ */
+type SummaryTraceRow = PlanMessageSummary['trace'][number];
 
 function sampleRecord(): PlanRecord {
   return {
@@ -49,5 +56,20 @@ describe('POO-481 plan protocol mirror (core leaf)', () => {
   it('plan fields stay optional on the wire types (a session without them is an ordinary chat, plan §11)', () => {
     const status: Extract<AgentEvent, { type: 'status' }>['statusType'] = 'verifying';
     expect(status).toBe('verifying');
+  });
+
+  it('PlanMessageSummary.trace rows stay mutually assignable with the shared PlanTraceRow (U7 failedCount mirror)', () => {
+    // The shared authority (a reopen-time verify_failed row the worker wrote).
+    const shared: PlanTraceRow = { kind: 'verify_failed', done: 2, failedCount: 1 };
+    const compactShared: PlanTraceRow = { kind: 'compact', phase: 'pre', done: 1 };
+    // shared authority → core mirror
+    const mirrored: SummaryTraceRow = shared;
+    const compactMirrored: SummaryTraceRow = compactShared;
+    // core mirror → shared authority
+    const back: PlanTraceRow = mirrored;
+    const compactBack: PlanTraceRow = compactMirrored;
+    expect(mirrored.failedCount).toBe(1);
+    expect(back.failedCount).toBe(1);
+    expect(compactBack.phase).toBe('pre');
   });
 });
