@@ -192,11 +192,14 @@ import {
 } from './project-contract.ts';
 import {
   CLIENT_ENTERPRISE_CONTRACT_VERSION,
+  CLIENT_ENTERPRISE_CONTRACT_VERSION_R4,
   CLIENT_ENTERPRISE_ERROR_CODES,
   CLIENT_ENTERPRISE_LIST_CONTRACT_QUERY_PARAMETER,
   CLIENT_ENTERPRISE_PAGE_MAX_LIMIT,
   clientColleagueInvitationReceiptSchema,
+  clientColleagueOptionsResponseR4Schema,
   clientColleagueOptionsResponseSchema,
+  clientCollaborationRosterResponseR4Schema,
   clientCollaborationRosterResponseSchema,
   clientCreateColleagueInvitationCommandSchema,
   clientCreateEnterpriseCommandSchema,
@@ -208,7 +211,9 @@ import {
   clientMemberRosterResponseSchema,
   type ClientColleagueInvitationReceipt,
   type ClientColleagueOptionsResponse,
+  type ClientColleagueOptionsResponseR4,
   type ClientCollaborationRosterResponse,
+  type ClientCollaborationRosterResponseR4,
   type ClientCreateColleagueInvitationCommand,
   type ClientCreateColleagueInvitationResponse,
   type ClientCreateEnterpriseCommand,
@@ -3252,6 +3257,18 @@ export class AdminClient {
     return `/api/client/product-spaces/${encodeURIComponent(productSpaceId)}${suffix}`;
   }
 
+  /** POO-487/IDNC-02 r4 negotiation branch: whether the raw response body
+   * announces the negotiated envelope via the `contractVersion` key. The
+   * legacy schema is STRICT (it rejects the version key) and the R4 envelope
+   * requires the literal, so a body either parses through R4 or through the
+   * frozen legacy shape — this is the ONLY discriminator, and a response that
+   * carries a WRONG version value fails the R4 parse closed (SERVER_ERROR),
+   * never silently downgrades to legacy. */
+  private static respondsWithContractVersion(data: unknown): boolean {
+    if (!data || typeof data !== 'object') return false;
+    return 'contractVersion' in (data as Record<string, unknown>);
+  }
+
   // -------------------------------------------------------------------------
   // Projects & my-apps (POO-205) — the organization-scoped project control
   // plane and the per-space member app surface. Creating a project is a
@@ -4137,14 +4154,22 @@ export class AdminClient {
   // the desktop's multi-select fans out client-side, never as a batch body.
   // -----------------------------------------------------------------------
 
-  /** GET /api/client/product-spaces/{id}/colleague-options?q&cursor&limit —
-   * the caller's own organization projected into the target project (D3).
-   * `none`/`ambiguous` source states are SUCCESS bodies, never errors. */
+  /** GET /api/client/product-spaces/{id}/colleague-options?q&cursor&limit
+   * &clientEnterpriseContract=poo196-client-enterprise-r4 — the caller's own
+   * organization projected into the target project (D3). `none`/`ambiguous`
+   * source states are SUCCESS bodies, never errors.
+   * POO-487/IDNC-02: the request ALWAYS negotiates the r4 identity projection
+   * (per-space display name + path-style avatarUrl). An OLD admin deployment
+   * ignores the parameter and answers the frozen legacy shape — the parse
+   * branches explicitly on the `contractVersion` key (the legacy schema is
+   * STRICT: it would reject the versioned envelope, and the R4 envelope
+   * rejects the legacy body), so an un-negotiated answer falls back to the
+   * legacy schema and the UI keeps initials-block + personal-name behavior. */
   async listColleagueOptions(
     accessToken: string,
     productSpaceId: string,
     query: { q?: string; limit?: number; cursor?: string },
-  ): Promise<ClientColleagueOptionsResponse> {
+  ): Promise<ClientColleagueOptionsResponse | ClientColleagueOptionsResponseR4> {
     const boundedLimit = query.limit === undefined
       ? undefined
       : Math.min(Math.max(1, Math.floor(query.limit)), CLIENT_ENTERPRISE_PAGE_MAX_LIMIT);
@@ -4152,21 +4177,27 @@ export class AdminClient {
       q: query.q,
       limit: boundedLimit,
       cursor: query.cursor,
+      [CLIENT_ENTERPRISE_LIST_CONTRACT_QUERY_PARAMETER]: CLIENT_ENTERPRISE_CONTRACT_VERSION_R4,
     });
     const response = await this.request<unknown>(
       this.clientEnterpriseSpacePath(productSpaceId, `/colleague-options${suffix}`),
       { method: 'GET', accessToken },
     );
+    if (AdminClient.respondsWithContractVersion(response)) {
+      return this.readSuccessResponse(response, clientColleagueOptionsResponseR4Schema);
+    }
     return this.readSuccessResponse(response, clientColleagueOptionsResponseSchema);
   }
 
-  /** GET /api/client/product-spaces/{id}/collaboration-roster?q&cursor&limit —
-   * the all-role minimal roster (D4); the total count is the server's. */
+  /** GET /api/client/product-spaces/{id}/collaboration-roster?q&cursor&limit
+   * &clientEnterpriseContract=poo196-client-enterprise-r4 — the all-role
+   * minimal roster (D4); the total count is the server's. Same r4 negotiation
+   * and explicit legacy fallback as `listColleagueOptions` above. */
   async listCollaborationRoster(
     accessToken: string,
     productSpaceId: string,
     query: { q?: string; limit?: number; cursor?: string },
-  ): Promise<ClientCollaborationRosterResponse> {
+  ): Promise<ClientCollaborationRosterResponse | ClientCollaborationRosterResponseR4> {
     const boundedLimit = query.limit === undefined
       ? undefined
       : Math.min(Math.max(1, Math.floor(query.limit)), CLIENT_ENTERPRISE_PAGE_MAX_LIMIT);
@@ -4174,11 +4205,15 @@ export class AdminClient {
       q: query.q,
       limit: boundedLimit,
       cursor: query.cursor,
+      [CLIENT_ENTERPRISE_LIST_CONTRACT_QUERY_PARAMETER]: CLIENT_ENTERPRISE_CONTRACT_VERSION_R4,
     });
     const response = await this.request<unknown>(
       this.clientEnterpriseSpacePath(productSpaceId, `/collaboration-roster${suffix}`),
       { method: 'GET', accessToken },
     );
+    if (AdminClient.respondsWithContractVersion(response)) {
+      return this.readSuccessResponse(response, clientCollaborationRosterResponseR4Schema);
+    }
     return this.readSuccessResponse(response, clientCollaborationRosterResponseSchema);
   }
 

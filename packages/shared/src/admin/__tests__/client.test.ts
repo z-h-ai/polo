@@ -20,6 +20,7 @@ import {
   resetDeviceIdentityForTests,
 } from '../../device-identity.ts';
 import { AdminValidateResponseSchema } from '../schemas.ts';
+import { AVATAR_IMAGE_MAX_BYTES } from '../me-profile.ts';
 import { AdminError, LOCAL_ADMIN_ERROR_CODES } from '../types.ts';
 import { CredentialStorageError, type CredentialStorageErrorCode } from '../../credentials/index.ts';
 import { parseProductSpaceCatalogResponseForProductSpace } from '../../product-spaces/index.ts';
@@ -3215,5 +3216,194 @@ describe('AdminClient POO-437 submitClientTimings', () => {
     // nothing about it is surfaced to the user.
     expect(error?.status).toBe(404);
     expect(error?.errorCode).toBe('NOT_FOUND');
+  });
+});
+
+describe('AdminClient POO-487 avatar wire (rawBody path + bounded image read)', () => {
+  const PNG_BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+  const JPEG_BYTES = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 1, 2, 3]);
+
+  beforeEach(() => { originalFetch = globalThis.fetch; });
+  afterEach(() => { globalThis.fetch = originalFetch; });
+
+  it('PUT /api/me/avatar sends the RAW bytes (shared rawBody branch): mime content-type, bearer, no JSON wrap', async () => {
+    mockJsonFetch({ avatarUrl: '/api/avatars/user-1?v=abcd1234' });
+    const client = new AdminClient('https://admin.example.com');
+    const result = await client.uploadMyAvatar('access-token', PNG_BYTES, 'image/png');
+    expect(result).toEqual({ avatarUrl: '/api/avatars/user-1?v=abcd1234' });
+    expect(fetchCalls).toHaveLength(1);
+    expect(fetchCalls[0]!.url).toBe('https://admin.example.com/api/me/avatar');
+    const init = fetchCalls[0]!.init;
+    expect(init.method).toBe('PUT');
+    const headers = init.headers as Record<string, string>;
+    // The rawBody branch stamps the caller's mime — NOT application/json.
+    expect(headers['Content-Type']).toBe('image/png');
+    expect(headers.Authorization).toBe('Bearer access-token');
+    // The body is the EXACT bytes, never JSON.stringify'd.
+    const sent = new Uint8Array(init.body as ArrayBuffer);
+    expect(sent).toEqual(PNG_BYTES);
+  });
+
+  it('uploadMyAvatar tolerates a null avatarUrl answer (back to initials block)', async () => {
+    mockJsonFetch({ avatarUrl: null });
+    const client = new AdminClient('https://admin.example.com');
+    expect(await client.uploadMyAvatar('access-token', JPEG_BYTES, 'image/jpeg'))
+      .toEqual({ avatarUrl: null });
+    // The rawBody branch also carries the jpeg mime.
+    expect((fetchCalls[0]!.init.headers as Record<string, string>)['Content-Type']).toBe('image/jpeg');
+  });
+
+  it('getAvatarImage rejects a non /api/avatars/ path before any request', async () => {
+    let called = 0;
+    globalThis.fetch = (async () => { called += 1; throw new Error('must not fetch'); }) as unknown as typeof globalThis.fetch;
+    const client = new AdminClient('https://admin.example.com');
+    await expect(client.getAvatarImage('access-token', 'https://evil.example.com/api/avatars/x'))
+      .rejects.toMatchObject({ errorCode: 'VALIDATION_ERROR' });
+    expect(called).toBe(0);
+  });
+
+  it('getAvatarImage streams a same-origin image within the cap and returns bytes+mime', async () => {
+    globalThis.fetch = (async () => new Response(PNG_BYTES, {
+      status: 200,
+      headers: { 'Content-Type': 'image/png' },
+    })) as unknown as typeof globalThis.fetch;
+    const client = new AdminClient('https://admin.example.com');
+    const image = await client.getAvatarImage('access-token', '/api/avatars/user_8ECSH8xT4GhEVCwj?v=abcd1234');
+    expect(image.bytes).toEqual(PNG_BYTES);
+    expect(image.mime).toBe('image/png');
+  });
+
+  // NOTE (review C3): the readResponse failures below surface through the
+  // SHARED requestInner path. A readResponse throw on a 2xx answer is wrapped
+  // as NETWORK_ERROR('Failed to reach admin server') there; a non-ok status
+  // falls through to the status-derived createError. These tests PIN the
+  // fail-closed behavior — the image never renders wrong bytes either way.
+  it('getAvatarImage fails closed on wrong-format bytes (magic signature)', async () => {
+    const text = new Uint8Array(1024).fill(0x41);
+    globalThis.fetch = (async () => new Response(text, {
+      status: 200,
+      headers: { 'Content-Type': 'image/jpeg' },
+    })) as unknown as typeof globalThis.fetch;
+    await expect(new AdminClient('https://admin.example.com').getAvatarImage('access-token', '/api/avatars/user-1?v=aa'))
+      .rejects.toMatchObject({ errorCode: 'NETWORK_ERROR' });
+  });
+
+  it('getAvatarImage fails closed on a body over the size cap', async () => {
+    const oversized = new Uint8Array(AVATAR_IMAGE_MAX_BYTES + 1);
+    oversized[0] = 0x89; oversized[1] = 0x50;
+    globalThis.fetch = (async () => new Response(oversized, {
+      status: 200,
+      headers: { 'Content-Type': 'image/png' },
+    })) as unknown as typeof globalThis.fetch;
+    await expect(new AdminClient('https://admin.example.com').getAvatarImage('access-token', '/api/avatars/user-1'))
+      .rejects.toMatchObject({ errorCode: 'NETWORK_ERROR' });
+  });
+
+  it('getAvatarImage maps a non-ok answer to the status-derived code (404 → NOT_FOUND)', async () => {
+    globalThis.fetch = (async () => new Response('{}', { status: 404 })) as unknown as typeof globalThis.fetch;
+    await expect(new AdminClient('https://admin.example.com').getAvatarImage('access-token', '/api/avatars/user-1?v=aa'))
+      .rejects.toMatchObject({ errorCode: 'NOT_FOUND' });
+  });
+});
+
+describe('AdminClient POO-487/IDNC-02 r4 identity negotiation (colleague options + roster)', () => {
+  const ROSTER_URL_MATCHER = '/api/client/product-spaces/space-a/collaboration-roster?';
+  const OPTIONS_URL_MATCHER = '/api/client/product-spaces/space-a/colleague-options?';
+  /** Every negotiated request carries the exact r4 literal (unknown values are
+   * the admin side's deterministic 409, so the client must send ONLY this). */
+  const R4_QUERY = 'clientEnterpriseContract=poo196-client-enterprise-r4';
+
+  const r4RosterBody = {
+    contractVersion: 'poo196-client-enterprise-r4',
+    productSpaceId: '11111111-1111-4111-8111-111111111111',
+    enterpriseName: '道客',
+    viewerRole: 'member',
+    totalActiveMembers: 1,
+    members: [{
+      userId: '22222222-2222-4222-8222-222222222222',
+      displayName: '李明（道客）',
+      avatarUrl: '/api/avatars/22222222-2222-4222-8222-222222222222?v=beef02',
+      role: 'member',
+      isSelf: false,
+    }],
+    nextCursor: null,
+  };
+  /** The frozen legacy shape: NO contractVersion, explicit null identity. */
+  const legacyRosterBody = {
+    productSpaceId: '11111111-1111-4111-8111-111111111111',
+    enterpriseName: '道客',
+    viewerRole: 'member',
+    totalActiveMembers: 1,
+    members: [{
+      userId: '22222222-2222-4222-8222-222222222222',
+      displayName: '李明',
+      avatarUrl: null,
+      role: 'member',
+      isSelf: false,
+    }],
+    nextCursor: null,
+  };
+
+  beforeEach(() => { originalFetch = globalThis.fetch; });
+  afterEach(() => { globalThis.fetch = originalFetch; });
+
+  it('listCollaborationRoster negotiates r4, parses the versioned envelope, and returns the contractVersion', async () => {
+    mockJsonFetch(r4RosterBody);
+    const client = new AdminClient('https://admin.example.com');
+    const roster = await client.listCollaborationRoster('access-token', 'space-a', {});
+    expect('contractVersion' in roster && roster.contractVersion).toBe('poo196-client-enterprise-r4');
+    expect(roster.members[0]).toMatchObject({
+      displayName: '李明（道客）',
+      avatarUrl: '/api/avatars/22222222-2222-4222-8222-222222222222?v=beef02',
+    });
+    expect(fetchCalls).toHaveLength(1);
+    expect(fetchCalls[0]!.url).toContain(ROSTER_URL_MATCHER);
+    expect(fetchCalls[0]!.url).toContain(R4_QUERY);
+  });
+
+  it('listCollaborationRoster falls back to the frozen legacy schema when the old admin answers without contractVersion', async () => {
+    mockJsonFetch(legacyRosterBody);
+    const client = new AdminClient('https://admin.example.com');
+    const roster = await client.listCollaborationRoster('access-token', 'space-a', {});
+    expect('contractVersion' in roster).toBe(false);
+    expect(roster.members[0]).toMatchObject({ displayName: '李明', avatarUrl: null });
+    expect(fetchCalls[0]!.url).toContain(R4_QUERY);
+  });
+
+  it('listCollaborationRoster fails closed on an unknown contract version instead of downgrading to legacy', async () => {
+    mockJsonFetch({ ...r4RosterBody, contractVersion: 'poo196-client-enterprise-r9' });
+    await expect(new AdminClient('https://admin.example.com').listCollaborationRoster('access-token', 'space-a', {}))
+      .rejects.toMatchObject({ errorCode: 'SERVER_ERROR' });
+  });
+
+  it('listColleagueOptions negotiates r4 and branches explicitly between the versioned and legacy envelopes', async () => {
+    mockJsonFetch({
+      contractVersion: 'poo196-client-enterprise-r4',
+      sourceState: 'available',
+      source: { enterpriseId: '33333333-3333-4333-8333-333333333333', name: '道客' },
+      members: [{
+        userId: '22222222-2222-4222-8222-222222222222',
+        displayName: '王芳（道客）',
+        avatarUrl: '/api/avatars/22222222-2222-4222-8222-222222222222?v=cafe01',
+        projectState: 'joined',
+      }],
+      nextCursor: null,
+    });
+    const client = new AdminClient('https://admin.example.com');
+    const options = await client.listColleagueOptions('access-token', 'space-a', {});
+    expect('contractVersion' in options && options.contractVersion).toBe('poo196-client-enterprise-r4');
+    expect(fetchCalls[0]!.url).toContain(OPTIONS_URL_MATCHER);
+    expect(fetchCalls[0]!.url).toContain(R4_QUERY);
+
+    mockJsonFetch({
+      sourceState: 'none',
+      source: null,
+      members: [],
+      nextCursor: null,
+    });
+    const legacy = await client.listColleagueOptions('access-token', 'space-a', {});
+    expect('contractVersion' in legacy).toBe(false);
+    // mockJsonFetch resets the capture per stub, so this is the second call's URL.
+    expect(fetchCalls[0]!.url).toContain(R4_QUERY);
   });
 });

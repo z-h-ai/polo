@@ -15,7 +15,12 @@ import {
   validateEnterpriseMembershipName,
   validateSelfDisplayName,
 } from '../me-profile'
-import { clientColleagueOptionSchema, clientCollaborationRosterMemberSchema } from '../client-enterprise-contract'
+import {
+  CLIENT_ENTERPRISE_CONTRACT_VERSION_R4,
+  clientCollaborationRosterMemberSchema,
+  clientColleagueOptionSchema,
+  clientColleagueOptionsResponseR4Schema,
+} from '../client-enterprise-contract'
 
 describe('AdminUserSchema avatar tolerance (IDNC-09/IDNA-07 client half)', () => {
   it('a pre-avatar login payload parses with avatarUrl read as null', () => {
@@ -61,8 +66,13 @@ describe('AdminUserSchema avatar tolerance (IDNC-09/IDNA-07 client half)', () =>
   })
 })
 
+// POO-487 review fix: the contract module is again the byte-for-byte admin
+// SOT export (the hand-edited `.catch(null)` tolerance is gone). The frozen
+// legacy wire shape carries the identity keys EXPLICITLY — admin has always
+// answered `displayName: null, avatarUrl: null` on this projection — so the
+// schema stays strict: a null parses, a missing key is a contract breach.
 describe('client-enterprise-contract avatarUrl open-up (名册/目录)', () => {
-  it('colleague options accept a path-style avatarUrl and tolerate a missing field', () => {
+  it('colleague options accept a path-style avatarUrl and an explicit null', () => {
     const withAvatar = clientColleagueOptionSchema.safeParse({
       userId: '11111111-1111-4111-8111-111111111111',
       displayName: '王芳',
@@ -71,16 +81,17 @@ describe('client-enterprise-contract avatarUrl open-up (名册/目录)', () => {
     })
     expect(withAvatar.success).toBe(true)
 
-    const withoutField = clientColleagueOptionSchema.safeParse({
+    const withNull = clientColleagueOptionSchema.safeParse({
       userId: '11111111-1111-4111-8111-111111111111',
       displayName: null,
+      avatarUrl: null,
       projectState: 'available',
     })
-    expect(withoutField.success).toBe(true)
-    if (withoutField.success) expect(withoutField.data.avatarUrl).toBeNull()
+    expect(withNull.success).toBe(true)
+    if (withNull.success) expect(withNull.data.avatarUrl).toBeNull()
   })
 
-  it('roster members accept a path-style avatarUrl and tolerate a missing field', () => {
+  it('roster members accept a path-style avatarUrl and an explicit null', () => {
     const withAvatar = clientCollaborationRosterMemberSchema.safeParse({
       userId: '22222222-2222-4222-8222-222222222222',
       displayName: '李明',
@@ -90,14 +101,37 @@ describe('client-enterprise-contract avatarUrl open-up (名册/目录)', () => {
     })
     expect(withAvatar.success).toBe(true)
 
-    const withoutField = clientCollaborationRosterMemberSchema.safeParse({
+    const withNull = clientCollaborationRosterMemberSchema.safeParse({
       userId: '22222222-2222-4222-8222-222222222222',
       displayName: null,
+      avatarUrl: null,
       role: 'owner',
       isSelf: false,
     })
-    expect(withoutField.success).toBe(true)
-    if (withoutField.success) expect(withoutField.data.avatarUrl).toBeNull()
+    expect(withNull.success).toBe(true)
+    if (withNull.success) expect(withNull.data.avatarUrl).toBeNull()
+  })
+
+  it('R4 negotiated envelope parses only with the exact contract version literal', () => {
+    const base = {
+      sourceState: 'available' as const,
+      source: null,
+      members: [],
+      nextCursor: null,
+    }
+    const negotiated = clientColleagueOptionsResponseR4Schema.safeParse({
+      ...base,
+      contractVersion: CLIENT_ENTERPRISE_CONTRACT_VERSION_R4,
+    })
+    expect(negotiated.success).toBe(true)
+    // Legacy payloads carry NO contractVersion — the R4 schema rejects them.
+    expect(clientColleagueOptionsResponseR4Schema.safeParse(base).success).toBe(false)
+    // Unknown negotiation values are the admin side's deterministic 409; the
+    // client schema only admits the r4 literal.
+    expect(clientColleagueOptionsResponseR4Schema.safeParse({
+      ...base,
+      contractVersion: 'poo196-client-enterprise-r9',
+    }).success).toBe(false)
   })
 })
 
