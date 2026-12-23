@@ -44,11 +44,16 @@ export function isDingtalkConnected(accountId: string, productSpaceId: string): 
   }
 }
 
+/** 说人话 fail-closed answers for a NOT-connected instance (P1-4). */
+export const DINGTALK_NOT_CONNECTED_MESSAGE = '当前会话的空间还没有连接钉钉。你可以在连接器页面点击钉钉卡片完成连接，连接后再试一次。'
+
 /**
  * The server-core bridge. Every method re-reads the CURRENT store state —
  * nothing caches the connected verdict, so a disconnect mid-session stops
- * resolving on the next call. Returns only the DingTalk HALF of the plane —
- * the boot composes it with the Feishu/folder/wecom halves.
+ * resolving on the next call. POO-486 P1-4: EVERY data method re-judges the
+ * connected row FIRST — a visible-but-not-connected call answers the human
+ * connect hint and NEVER spawns the CLI. Returns only the DingTalk HALF of
+ * the plane — the boot composes it with the Feishu/folder/wecom halves.
  */
 export function createDingtalkConnectorDataPlane(): Pick<
   ConnectorToolsDataPlane,
@@ -59,6 +64,7 @@ export function createDingtalkConnectorDataPlane(): Pick<
     dingtalkConnected: ({ accountId, productSpaceId }) => isDingtalkConnected(accountId, productSpaceId),
 
     async dingtalkSearch({ accountId, productSpaceId, query }) {
+      if (!isDingtalkConnected(accountId, productSpaceId)) return { ok: false, error: DINGTALK_NOT_CONNECTED_MESSAGE }
       try {
         const result = await driver.search(accountId, productSpaceId, query)
         return { ok: true, hits: result.hits }
@@ -68,6 +74,7 @@ export function createDingtalkConnectorDataPlane(): Pick<
     },
 
     async dingtalkFetchDocument({ accountId, productSpaceId, urlOrToken }) {
+      if (!isDingtalkConnected(accountId, productSpaceId)) return { ok: false, error: DINGTALK_NOT_CONNECTED_MESSAGE }
       try {
         const result = await driver.fetchDocument(accountId, productSpaceId, urlOrToken)
         return {

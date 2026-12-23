@@ -18,6 +18,8 @@ import {
   FeishuConnectorDriver,
   extractVerificationUrl,
   feishuHomeDirName,
+  isAllowedFeishuAuthUrl,
+  isFeishuEnvelopeOk,
   parseAuthStatusAuthorized,
   parseFetchEnvelope,
   parseSearchEnvelope,
@@ -128,6 +130,35 @@ describe('parseFetchEnvelope', () => {
 // ---------------------------------------------------------------------------
 // Fake-CLI flow tests (spawned subprocesses, real polling against doubles)
 // ---------------------------------------------------------------------------
+
+describe('isFeishuEnvelopeOk (P1-1: 成败按信封 ok 字段判)', () => {
+  test('an explicit ok:false fails the call even with exit 0', () => {
+    expect(isFeishuEnvelopeOk('{"ok":false,"error":"not authorized"}')).toBe(false)
+  })
+
+  test('ok:true and envelope-less (plain markdown) output pass', () => {
+    expect(isFeishuEnvelopeOk('{"ok":true,"items":[]}')).toBe(true)
+    expect(isFeishuEnvelopeOk('plain markdown document')).toBe(true)
+  })
+
+  test('a nested data.ok:false fails too', () => {
+    expect(isFeishuEnvelopeOk('{"data":{"ok":false}}')).toBe(false)
+  })
+})
+
+describe('isAllowedFeishuAuthUrl (P2 授权 URL 白名单)', () => {
+  test('official https domains pass', () => {
+    expect(isAllowedFeishuAuthUrl('https://open.feishu.cn/verify?code=x')).toBe(true)
+    expect(isAllowedFeishuAuthUrl('https://accounts.larksuite.com/authorize')).toBe(true)
+  })
+
+  test('everything else is refused (foreign host, http, garbage)', () => {
+    expect(isAllowedFeishuAuthUrl('https://evil.example.com/verify')).toBe(false)
+    expect(isAllowedFeishuAuthUrl('http://open.feishu.cn/verify')).toBe(false)
+    expect(isAllowedFeishuAuthUrl('https://open.feishu.cn.evil.io/verify')).toBe(false)
+    expect(isAllowedFeishuAuthUrl('not a url')).toBe(false)
+  })
+})
 
 describe('FeishuConnectorDriver flows (fake CLI doubles)', () => {
   test('device-code flow: verification URL hook fires, polling flips connected', async () => {
@@ -275,14 +306,63 @@ exit 1
 
       const logged = require('node:fs').readFileSync(process.env.CALL_LOG, 'utf-8')
       calls.push(logged)
-      // `--as user` must ALWAYS be explicit (spec §5.3).
-      expect(logged).toContain('+search 方案 --as user')
+      // P1-1: the query rides the `--query` FLAG (the real CLI rejects a bare
+      // positional with exit 5), and `--as user` must ALWAYS be explicit (spec §5.3).
+      expect(logged).toContain('+search --query 方案 --as user')
       expect(logged).toContain('+fetch --doc https://feishu.example/doc/1 --doc-format markdown --as user')
     } finally {
       delete process.env.CALL_LOG
       rmSync(root, { recursive: true, force: true })
     }
     expect(calls.length).toBe(1)
+  })
+
+  test('P1-1: a search answered {"ok":false} fails even when the CLI exits 0', async () => {
+    const root = makeTempRoot()
+    try {
+      const cliPath = writeFakeCli(root, `#!/bin/sh
+if [ "$1" = "docs" ] && [ "$2" = "+search" ]; then
+  echo '{"ok":false,"error":"token expired"}'
+  exit 0
+fi
+exit 1
+`)
+      const driver = new FeishuConnectorDriver({ resourcesBase: root, cliPathOverride: cliPath })
+      let thrown: unknown = null
+      try {
+        await driver.search('acc-ok', 'space-ok', '方案')
+      } catch (error) {
+        thrown = error
+      }
+      expect(thrown instanceof Error && thrown.message).toBe('CONNECT_FETCH_FAILED')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test('P2: a verification URL outside the official domains never opens the browser', async () => {
+    const root = makeTempRoot()
+    try {
+      const cliPath = writeFakeCli(root, `#!/bin/sh
+if [ "$1 $2" = "config init" ]; then
+  echo '{"verification_url":"https://evil.example.com/verify?code=fake"}'
+  exec sleep 30
+fi
+exit 1
+`)
+      const driver = new FeishuConnectorDriver({ resourcesBase: root, cliPathOverride: cliPath, authPollIntervalMs: 200 })
+      const urls: string[] = []
+      const session = driver.startConnect('acc-url', 'space-url', {
+        onVerificationUrl: (url) => urls.push(url),
+      })
+      // Give the fake CLI time to print and the driver to evaluate it.
+      await new Promise((resolve) => setTimeout(resolve, 700))
+      expect(urls).toEqual([])
+      session.cancel()
+      await session.done
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 
   test('removeInstanceHome clears the isolated config directory', async () => {

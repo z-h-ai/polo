@@ -84,6 +84,9 @@ export function createWecomConnectorDataPlane(): Pick<
     wecomConnected: ({ accountId, productSpaceId }) => isWecomConnected(accountId, productSpaceId),
 
     async wecomSearch({ accountId, productSpaceId, query }) {
+      // P1-4: the connected ROW is judged first — credentials alone (a
+      // dropped connection keeps them) must not expose the tool surface.
+      if (!isWecomConnected(accountId, productSpaceId)) return { ok: false, error: WECOM_NOT_CONNECTED_MESSAGE }
       const credentials = await readWecomCredentials(accountId, productSpaceId)
       if (!credentials) return { ok: false, error: WECOM_NOT_CONNECTED_MESSAGE }
       // The official robot channel has no document SEARCH tool today — say
@@ -96,6 +99,8 @@ export function createWecomConnectorDataPlane(): Pick<
     },
 
     async wecomFetchDocument({ accountId, productSpaceId, urlOrToken }) {
+      // P1-4: same row-first re-judgment as the search half above.
+      if (!isWecomConnected(accountId, productSpaceId)) return { ok: false, error: WECOM_NOT_CONNECTED_MESSAGE }
       const credentials = await readWecomCredentials(accountId, productSpaceId)
       if (!credentials) return { ok: false, error: WECOM_NOT_CONNECTED_MESSAGE }
       if (!credentials.docMcpUrl) return { ok: false, error: WECOM_DOC_NOT_AUTHORIZED_MESSAGE }

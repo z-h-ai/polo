@@ -83,6 +83,12 @@ function formatRootsLine(roots: readonly ConnectedFolderRoot[]): string {
 const FOLDER_NOT_CONNECTED_MESSAGE = '当前会话的空间还没有连接文件夹。你可以在连接器页面连接「下载 / 桌面 / 文稿 / 其他文件夹」后再试一次。'
 const FOLDER_PATH_OUTSIDE_MESSAGE = '这个路径不在已连接的文件夹范围内。只能读取已连接文件夹里的内容，请给出已连接文件夹内的路径。'
 const FOLDER_PATH_VANISHED_MESSAGE = '找不到这个路径（文件或文件夹可能已被移动、删除，或无权访问）。'
+/**
+ * POO-486 P1-7: EPERM/EACCES on a CONNECTED root is the OS authorization
+ * (macOS TCC) saying no — say the fix, not the errno: the user can grant it
+ * in 系统设置 → 隐私与安全性 → 文件与文件夹.
+ */
+const FOLDER_PATH_NO_PERMISSION_MESSAGE = '系统没有允许访问这个文件夹：请在 系统设置 → 隐私与安全性 → 文件与文件夹（或完全磁盘访问权限）里允许 Polo 访问该文件夹，然后重试。'
 
 /**
  * The server-core bridge. Every method re-reads the CURRENT store state and
@@ -149,7 +155,7 @@ export function createFolderConnectorDataPlane(): Pick<
       } catch (error) {
         const code = (error as NodeJS.ErrnoException | null)?.code
         if (code === 'ENOENT' || code === 'ENOTDIR') return { ok: false, error: FOLDER_PATH_VANISHED_MESSAGE }
-        if (code === 'EACCES' || code === 'EPERM') return { ok: false, error: FOLDER_PATH_OUTSIDE_MESSAGE }
+        if (code === 'EACCES' || code === 'EPERM') return { ok: false, error: FOLDER_PATH_NO_PERMISSION_MESSAGE }
         return { ok: false, error: '读取文件夹内容时出现问题，请稍后再试。' }
       }
     },
@@ -183,6 +189,7 @@ export function createFolderConnectorDataPlane(): Pick<
       } catch (error) {
         const code = (error as NodeJS.ErrnoException | null)?.code
         if (code === 'ENOENT' || code === 'ENOTDIR') return { ok: false, error: FOLDER_PATH_VANISHED_MESSAGE }
+        if (code === 'EACCES' || code === 'EPERM') return { ok: false, error: FOLDER_PATH_NO_PERMISSION_MESSAGE }
         return { ok: false, error: '搜索文件夹内容时出现问题，请稍后再试。' }
       }
     },

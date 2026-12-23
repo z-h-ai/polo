@@ -44,11 +44,16 @@ export function isFeishuConnected(accountId: string, productSpaceId: string): bo
   }
 }
 
+/** 说人话 fail-closed answers for a NOT-connected instance (P1-4). */
+export const FEISHU_NOT_CONNECTED_MESSAGE = '当前会话的空间还没有连接飞书。你可以在连接器页面点击飞书卡片完成连接，连接后再试一次。'
+
 /**
  * The server-core bridge. Every method re-reads the CURRENT store state —
  * nothing caches the connected verdict, so a disconnect mid-session stops
- * resolving on the next call. Returns only the Feishu HALF of the plane —
- * the boot composes it with the U1 folder half (folder-data-plane.ts).
+ * resolving on the next call. POO-486 P1-4: EVERY data method re-judges the
+ * connected row FIRST — a visible-but-not-connected call answers the human
+ * connect hint and NEVER spawns the CLI. Returns only the Feishu HALF of the
+ * plane — the boot composes it with the U1 folder half (folder-data-plane.ts).
  */
 export function createFeishuConnectorDataPlane(): Pick<
   ConnectorToolsDataPlane,
@@ -59,6 +64,7 @@ export function createFeishuConnectorDataPlane(): Pick<
     feishuConnected: ({ accountId, productSpaceId }) => isFeishuConnected(accountId, productSpaceId),
 
     async feishuSearch({ accountId, productSpaceId, query }) {
+      if (!isFeishuConnected(accountId, productSpaceId)) return { ok: false, error: FEISHU_NOT_CONNECTED_MESSAGE }
       try {
         const result = await driver.search(accountId, productSpaceId, query)
         return { ok: true, hits: result.hits }
@@ -68,6 +74,7 @@ export function createFeishuConnectorDataPlane(): Pick<
     },
 
     async feishuFetchDocument({ accountId, productSpaceId, urlOrToken }) {
+      if (!isFeishuConnected(accountId, productSpaceId)) return { ok: false, error: FEISHU_NOT_CONNECTED_MESSAGE }
       try {
         const result = await driver.fetchDocument(accountId, productSpaceId, urlOrToken)
         return {

@@ -186,10 +186,16 @@ export class FeishuConnectorDriver {
     return parseAuthStatusAuthorized(result.stdout)
   }
 
-  /** `docs +search <query> --as user` — `--as user` is ALWAYS explicit. */
+  /**
+   * `docs +search --query <q> --as user` — `--as user` is ALWAYS explicit and
+   * the query rides the `--query` FLAG: the real CLI rejects a bare positional
+   * (exit 5, "positional not supported"), so the query is never a free token.
+   */
   async search(accountId: string, productSpaceId: string, query: string): Promise<FeishuSearchResult> {
-    const result = await this.runCli(accountId, productSpaceId, ['docs', '+search', query, '--as', 'user'])
-    if (!result.ok) throw new Error('CONNECT_FETCH_FAILED')
+    const result = await this.runCli(accountId, productSpaceId, ['docs', '+search', '--query', query, '--as', 'user'])
+    // 成败按信封的 `ok` 字段判 (falls back to the exit code): the real CLI
+    // answers `{"ok":false,...}` on a refused search even with exit 0.
+    if (!result.ok || !isFeishuEnvelopeOk(result.stdout)) throw new Error('CONNECT_FETCH_FAILED')
     return { hits: parseSearchEnvelope(result.stdout) }
   }
 
@@ -200,7 +206,7 @@ export class FeishuConnectorDriver {
       productSpaceId,
       ['docs', '+fetch', '--doc', urlOrToken, '--doc-format', 'markdown', '--as', 'user'],
     )
-    if (!result.ok) throw new Error('CONNECT_FETCH_FAILED')
+    if (!result.ok || !isFeishuEnvelopeOk(result.stdout)) throw new Error('CONNECT_FETCH_FAILED')
     return parseFetchEnvelope(result.stdout)
   }
 
@@ -278,6 +284,11 @@ export class FeishuConnectorDriver {
     let stdoutBuffer = ''
     const admitVerificationUrl = (found: string | null): void => {
       if (!found || verificationUrl) return
+      // 授权 URL 白名单: only the official domains ever reach the system
+      // browser. A rejected URL does NOT consume the slot — a later
+      // whitelisted one (e.g. from the JSON line after a chatty log) still
+      // opens the flow.
+      if (!isAllowedFeishuAuthUrl(found)) return
       verificationUrl = found
       try {
         hooks.onVerificationUrl?.(found)
@@ -506,6 +517,25 @@ function sleep(session: FeishuConnectSessionImpl, ms: number): Promise<void> {
 }
 
 /**
+ * 授权 URL 白名单: the system browser may ONLY ever open the official
+ * authorization domains (feishu.cn / larksuite, https only). A tolerant
+ * stdout scan can in principle lift any URL — this gate keeps a planted or
+ * chatty-CLI URL from driving the user's browser.
+ */
+const FEISHU_AUTH_URL_DOMAINS = ['feishu.cn', 'larksuite.com', 'larksuite.cn']
+
+export function isAllowedFeishuAuthUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url)
+    if (parsed.protocol !== 'https:') return false
+    const host = parsed.hostname.toLowerCase()
+    return FEISHU_AUTH_URL_DOMAINS.some(domain => host === domain || host.endsWith(`.${domain}`))
+  } catch {
+    return false
+  }
+}
+
+/**
  * Lift the verification URL off `config init --new` stdout. Tolerant: a JSON
  * line carrying a verification_url/verificationUrl/url field wins; otherwise
  * the first http(s) URL anywhere in the stream.
@@ -583,6 +613,28 @@ function findFirstField(value: unknown, fields: string[], depth: number): unknow
     if (hit !== undefined) return hit
   }
   return undefined
+}
+
+/**
+ * Whether the CLI's answer envelope agrees the call succeeded. The real CLI
+ * prints `{"ok":true,...}` (or omits ok entirely on success forms like a
+ * plain markdown fetch): an EXPLICIT `ok:false` means the call failed even
+ * when the process exited 0 — that verdict must never be flattened into
+ * "zero hits". Garbage / envelope-less output (plain markdown) counts as
+ * success here; the exit code owns that verdict.
+ */
+export function isFeishuEnvelopeOk(stdout: string): boolean {
+  const envelope = parseFirstJsonObject(stdout)
+  if (!envelope) return true
+  const ok = envelope['ok']
+  if (ok === false) return false
+  if (typeof ok !== 'boolean') {
+    const data = envelope['data']
+    if (data && typeof data === 'object' && !Array.isArray(data) && (data as Record<string, unknown>)['ok'] === false) {
+      return false
+    }
+  }
+  return true
 }
 
 /** First JSON object found anywhere in the stream (CLI may print log lines first). */

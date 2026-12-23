@@ -35,13 +35,16 @@
  */
 
 import { spawn, type ChildProcess } from 'node:child_process'
-import { existsSync, mkdirSync, rmSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { createReadStream, chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { CONFIG_DIR } from '@polo-ai/shared/config/paths'
 import { connectorInstanceKey } from '@polo-ai/shared/connectors'
 
 /** One-shot CLI invocations (auth status / doc search / doc read) get this long. */
 const CLI_RUN_TIMEOUT_MS = 60_000
+/** `auth logout` is a short local write — nowhere near the one-shot budget. */
+const LOGOUT_BUDGET_MS = 15_000
 /** Same cadence as the Feishu driver: poll authorization status every 2–3 seconds. */
 export const DINGTALK_AUTH_POLL_INTERVAL_MS = 2_500
 /** Same hard deadline as the Feishu driver (spec §5.1): 45 minutes per session. */
@@ -102,6 +105,12 @@ export interface DingtalkDriverOptions {
   resourcesBase?: string
   /** Absolute CLI path override (tests point this at fake shell scripts). */
   cliPathOverride?: string
+  /**
+   * POO-486 P1-2: the writable STAGING root the dws binary is copied to
+   * before every spawn (default `~/.polo-ai/connectors/dws-bin/`). Tests
+   * inject a temp dir to observe the copy without touching the user home.
+   */
+  runRootDir?: string
   /** Poll cadence override for tests (production: DINGTALK_AUTH_POLL_INTERVAL_MS). */
   authPollIntervalMs?: number
   now?: () => number
@@ -111,6 +120,17 @@ const PLATFORM_KEY = `${process.platform}-${process.arch}`
 
 /** `~/.polo-ai/connectors/dingtalk-home/<fs-safe instanceKey>/`. */
 const DINGTALK_HOME_ROOT = join(CONFIG_DIR, 'connectors', 'dingtalk-home')
+
+/**
+ * POO-486 P1-2: dws drops its runtime libraries (dylib/skt.bin/…) NEXT TO ITS
+ * OWN BINARY — running straight out of the app bundle wrote them into
+ * resources/bin/<platformKey>/ (实测发生过), which breaks a sealed/signed
+ * bundle and fails on read-only volumes. Every spawn therefore runs the
+ * STAGED copy at `~/.polo-ai/connectors/dws-bin/`, keyed by the source
+ * binary's sha256 (sidecar file): a changed/updated bundle re-stages, a
+ * matching cache is reused as-is.
+ */
+const DWS_BIN_DIR = join(CONFIG_DIR, 'connectors', 'dws-bin')
 
 /**
  * Instance keys contain '::' (accountId::productSpaceId::dingtalk) — same
@@ -127,6 +147,8 @@ export class DingtalkConnectorDriver {
   private readonly options: DingtalkDriverOptions
   /** 发起白名单: at most ONE live connect session per instance. */
   private readonly activeSessions = new Map<string, DingtalkConnectSessionImpl>()
+  /** The staged runnable path, resolved once per process (source is static per session). */
+  private stagedCliPath: string | null = null
 
   constructor(options: DingtalkDriverOptions = {}) {
     this.options = options
@@ -139,6 +161,55 @@ export class DingtalkConnectorDriver {
       ?? process.env.POLO_AI_RESOURCES_BASE
       ?? join(process.cwd(), 'apps', 'electron')
     return join(resourcesBase, 'resources', 'bin', PLATFORM_KEY, process.platform === 'win32' ? 'dws.exe' : 'dws')
+  }
+
+  /**
+   * POO-486 P1-2: the runnable path EVERY dws spawn uses — the staged copy
+   * under the writable dws-bin root, sha256-verified against the bundled
+   * source. Copying is atomic (tmp → rename) and the sidecar `.sha256` marks
+   * a verified cache, so two concurrent spawns never interleave a half copy.
+   * A staging failure FAILS CLOSED: running from the sealed bundle directory
+   * is exactly the damage this staging exists to prevent.
+   */
+  private async resolveRunnableCliPath(): Promise<string> {
+    if (this.stagedCliPath) return this.stagedCliPath
+    const source = this.resolveCliPath()
+    const runRoot = this.options.runRootDir ?? DWS_BIN_DIR
+    const stagedName = process.platform === 'win32' ? 'dws.exe' : 'dws'
+    try {
+      const sourceHash = await sha256File(source)
+      mkdirSync(runRoot, { recursive: true, mode: 0o700 })
+      // Housekeeping: sweep runtime residue an older Polo (pre-staging) may
+      // have left INSIDE the bundle directory. Specific patterns only — the
+      // bundled lark-cli/dws binaries are never touched.
+      cleanDwsRuntimeResidue(join(source, '..'))
+      const staged = join(runRoot, stagedName)
+      const sidecar = `${staged}.sha256`
+      const cacheValid = existsSync(staged)
+        && existsSync(sidecar)
+        && readFileSync(sidecar, 'utf-8').trim() === sourceHash
+      if (!cacheValid) {
+        const tmp = `${staged}.${process.pid}.${Date.now()}.tmp`
+        copyFileSync(source, tmp)
+        chmodSync(tmp, 0o755)
+        if (await sha256File(tmp) !== sourceHash) {
+          throw new Error('staged copy checksum mismatch')
+        }
+        try {
+          renameSync(tmp, staged)
+        } catch {
+          // Windows cannot rename over an existing file — drop the stale
+          // cache first. POSIX keeps the atomic-rename fast path.
+          rmSync(staged, { force: true })
+          renameSync(tmp, staged)
+        }
+        writeFileSync(sidecar, `${sourceHash}\n`, 'utf-8')
+      }
+      this.stagedCliPath = staged
+      return staged
+    } catch (error) {
+      throw new Error('CONNECT_DWS_STAGING_FAILED', { cause: error })
+    }
   }
 
   /** The instance-isolated HOME/XDG_CONFIG_HOME directory for one scope. */
@@ -183,6 +254,24 @@ export class DingtalkConnectorDriver {
     this.activeSessions.get(key)?.cancel()
   }
 
+  /**
+   * POO-486 P1-3: `auth logout` against the instance's OWN config home,
+   * BEFORE the scorched-earth directory removal. dws persists its token into
+   * the OS keychain when keychain isolation is off (older rows), so a bare
+   * directory delete would strand a live credential there. Best-effort: a
+   * failing logout must not block the disconnect — the config home (and any
+   * token inside it, keychain isolation ON from now on) still burns below.
+   */
+  async logoutInstance(accountId: string, productSpaceId: string): Promise<void> {
+    try {
+      const home = this.instanceHomeDir(accountId, productSpaceId)
+      mkdirSync(join(home, '.config'), { recursive: true, mode: 0o700 })
+      await this.runCliIn(home, ['auth', 'logout'], undefined, LOGOUT_BUDGET_MS)
+    } catch {
+      // Best-effort by contract.
+    }
+  }
+
   /** Remove the instance config directory (disconnect = scorched earth). */
   removeInstanceHome(accountId: string, productSpaceId: string): void {
     this.cancelActiveSession(accountId, productSpaceId)
@@ -208,14 +297,18 @@ export class DingtalkConnectorDriver {
     return { hits: parseDingtalkSearchEnvelope(result.stdout) }
   }
 
-  /** `doc read --node <url|id> --format json` (tolerant content extraction). */
+  /**
+   * `doc read --node <url|id> --format json`. The `--format json` contract
+   * means a real answer IS a JSON envelope: non-JSON stdout (a log line, a
+   * localized error notice) must never be passed off as the document body.
+   */
   async fetchDocument(accountId: string, productSpaceId: string, urlOrToken: string): Promise<DingtalkFetchResult> {
     const result = await this.runCli(
       accountId,
       productSpaceId,
       ['doc', 'read', '--node', urlOrToken, '--format', 'json'],
     )
-    if (!result.ok) throw new Error('CONNECT_FETCH_FAILED')
+    if (!result.ok || !hasDingtalkJsonEnvelope(result.stdout)) throw new Error('CONNECT_FETCH_FAILED')
     return parseDingtalkFetchEnvelope(result.stdout)
   }
 
@@ -225,7 +318,7 @@ export class DingtalkConnectorDriver {
 
   private async runConnectFlow(
     session: DingtalkConnectSessionImpl,
-    cliPath: string,
+    _bundledCliPath: string,
     accountId: string,
     productSpaceId: string,
     hooks: DingtalkConnectHooks,
@@ -235,6 +328,22 @@ export class DingtalkConnectorDriver {
       // HOME and XDG_CONFIG_HOME both point INTO the isolated home; the dirs
       // must exist before the CLI writes its config.
       mkdirSync(join(home, '.config'), { recursive: true, mode: 0o700 })
+    } catch (error) {
+      session.finish({
+        outcome: 'failed',
+        reason: 'spawn_failed',
+        message: error instanceof Error ? error.message : String(error),
+        durationMs: 0,
+      })
+      return
+    }
+
+    // P1-2: stage the binary OUT of the bundle directory before spawning —
+    // a staging failure ends the flow honestly (spawn_failed), never a run
+    // from the sealed resources dir.
+    let cliPath: string
+    try {
+      cliPath = await this.resolveRunnableCliPath()
     } catch (error) {
       session.finish({
         outcome: 'failed',
@@ -292,6 +401,9 @@ export class DingtalkConnectorDriver {
     let stdoutBuffer = ''
     const admitVerificationUrl = (found: string | null): void => {
       if (!found || verificationUrl) return
+      // 授权 URL 白名单: only the official DingTalk domains ever reach the
+      // system browser; a rejected URL does not consume the slot.
+      if (!isAllowedDingtalkAuthUrl(found)) return
       verificationUrl = found
       try {
         hooks.onVerificationUrl?.(found)
@@ -365,12 +477,19 @@ export class DingtalkConnectorDriver {
     return this.runCliIn(home, args)
   }
 
-  private runCliIn(
+  private async runCliIn(
     home: string,
     args: string[],
     session?: DingtalkConnectSessionImpl,
+    timeoutMs: number = CLI_RUN_TIMEOUT_MS,
   ): Promise<{ ok: boolean; stdout: string }> {
-    const cliPath = this.resolveCliPath()
+    // P1-2: every spawn (polls, one-shots, logout) rides the staged copy.
+    let cliPath: string
+    try {
+      cliPath = await this.resolveRunnableCliPath()
+    } catch {
+      return { ok: false, stdout: '' }
+    }
     return new Promise((resolve) => {
       let child: ChildProcess
       try {
@@ -381,7 +500,7 @@ export class DingtalkConnectorDriver {
       }
       if (session) session.attachTransientChild(child)
       let stdout = ''
-      const timer = setTimeout(() => child.kill('SIGKILL'), CLI_RUN_TIMEOUT_MS)
+      const timer = setTimeout(() => child.kill('SIGKILL'), timeoutMs)
       timer.unref?.()
       child.stdout?.on('data', (chunk: Buffer) => {
         stdout += String(chunk)
@@ -518,12 +637,19 @@ class DingtalkConnectSessionImpl {
   }
 }
 
-/** The spawn environment: the ONLY special part is the isolated HOME pair. */
+/**
+ * The spawn environment: the isolated HOME pair PLUS keychain isolation
+ * (POO-486 P1-3). The dws binary carries keychain symbols and persists its
+ * token into the OS keychain by default — a config-home delete could never
+ * revoke that credential. `DWS_DISABLE_KEYCHAIN=1` keeps every secret inside
+ * the instance-isolated home, so scorched earth really is scorched earth.
+ */
 function instanceCliEnv(home: string): NodeJS.ProcessEnv {
   return {
     ...process.env,
     HOME: home,
     XDG_CONFIG_HOME: join(home, '.config'),
+    DWS_DISABLE_KEYCHAIN: '1',
   }
 }
 
@@ -599,6 +725,24 @@ export function extractDingtalkAdminPending(text: string): boolean {
     }
   }
   return ADMIN_PENDING_PATTERN.test(text)
+}
+
+/**
+ * 授权 URL 白名单: the system browser may ONLY ever open the official
+ * DingTalk domains (dingtalk.com / dingtalk.cn, https only) — same gate as
+ * the Feishu driver, so a planted stdout URL never drives the browser.
+ */
+const DINGTALK_AUTH_URL_DOMAINS = ['dingtalk.com', 'dingtalk.cn']
+
+export function isAllowedDingtalkAuthUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url)
+    if (parsed.protocol !== 'https:') return false
+    const host = parsed.hostname.toLowerCase()
+    return DINGTALK_AUTH_URL_DOMAINS.some(domain => host === domain || host.endsWith(`.${domain}`))
+  } catch {
+    return false
+  }
 }
 
 /**
@@ -681,8 +825,19 @@ function findFirstField(value: unknown, fields: string[], depth: number): unknow
   return undefined
 }
 
+/**
+ * Whether the stream carries ANY JSON envelope. `--format json` makes a real
+ * answer a JSON object; bare text output is CLI chatter (a log line, a
+ * localized error notice) and must never be handed to the model as document
+ * content.
+ */
+export function hasDingtalkJsonEnvelope(stdout: string): boolean {
+  return parseFirstJsonObject(stdout) !== null
+}
+
 /** First JSON object found anywhere in the stream (CLI may print log lines first). */
 function parseFirstJsonObject(stdout: string): Record<string, unknown> | null {
+
   const start = stdout.indexOf('{')
   if (start === -1) return null
   // Walk to the matching closing brace.
@@ -793,4 +948,48 @@ export function parseDingtalkFetchEnvelope(stdout: string): DingtalkFetchResult 
 /** Test/teardown helper: the dingtalk-home root the driver partitions (tests only). */
 export function dingtalkHomeRootForTests(): string {
   return DINGTALK_HOME_ROOT
+}
+
+/** Test/teardown helper: the default dws staging root (tests only). */
+export function dwsBinRootForTests(): string {
+  return DWS_BIN_DIR
+}
+
+/** sha256 of ONE file, streamed (the dws binary is ~50 MB — no full buffers). */
+async function sha256File(path: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const hash = createHash('sha256')
+    const stream = createReadStream(path)
+    stream.on('data', (chunk) => hash.update(chunk))
+    stream.on('error', reject)
+    stream.on('end', () => resolve(hash.digest('hex')))
+  })
+}
+
+/**
+ * POO-486 P1-2: remove dws RUNTIME RESIDUE from the bundle's bin directory
+ * (files dws dropped beside its binary on older runs: its runtime dylib/dll,
+ * skt.bin, and its .dws-* bookkeeping). NAME-SPECIFIC on purpose — the
+ * bundled lark-cli / dws binaries never match, so nothing else is touched.
+ */
+export function cleanDwsRuntimeResidue(binDir: string): void {
+  let entries: string[]
+  try {
+    entries = readdirSync(binDir)
+  } catch {
+    return
+  }
+  for (const name of entries) {
+    const isResidue = name === 'skt.bin'
+      || name.startsWith('.dws-')
+      || /\.dylib$/i.test(name)
+      || /\.dll$/i.test(name)
+      || /\.so$/i.test(name)
+    if (!isResidue) continue
+    try {
+      rmSync(join(binDir, name), { recursive: true, force: true })
+    } catch {
+      // A locked file must not fail staging — the next run sweeps again.
+    }
+  }
 }

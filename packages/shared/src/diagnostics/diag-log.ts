@@ -88,6 +88,9 @@ const EVENT_FIELDS = {
   // `reason` distinguishes user_cancelled (用户取消) from the failure family.
   connector_connect_started: ['connector'],
   connector_connect_finished: ['connector', 'ok', 'reason', 'durationMs'],
+  // POO-486 P1-5: the boot sweep zeroed a stale 'connecting' row (a process
+  // died mid-flow; no session could ever have settled it). Counts only.
+  connector_connecting_sweep: ['connector'],
   // POO-255: high-frequency failure families. The closure record of a
   // coalescing window is the latest representative plus `suppressedCount`.
   attachment_store_failed: ['stage', 'errorCode', 'errorSummary', 'isProjectSession', 'attachmentType', 'suppressedCount'],

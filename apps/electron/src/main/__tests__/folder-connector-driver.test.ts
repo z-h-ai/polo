@@ -71,6 +71,36 @@ describe('folder connect probe (POO-486 U1)', () => {
     }
   })
 
+  test('P1-7: the DEFAULT probe OPENS the directory (opendir+read), so a FILE root is not a folder', async () => {
+    const root = makeTempRoot()
+    try {
+      // The behavioral pin: `stat` on an existing FILE would SUCCEED (old
+      // probe form connected a non-directory); `opendir` on a file rejects
+      // with ENOTDIR → path_missing. A real file therefore distinguishes the
+      // two probe forms without any fs spying.
+      writeFileSync(join(root, 'actually-a-file.txt'), 'data')
+      const driver = makeDriver(root)
+      const outcome = await outcomeOf(driver.startConnect('acc', 'space-file', 'folder-custom', join(root, 'actually-a-file.txt')))
+      expect(outcome.outcome).toBe('failed')
+      expect(outcome.reason).toBe('path_missing')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test('P1-7: the DEFAULT probe reads one entry, so an EMPTY directory still connects', async () => {
+    const root = makeTempRoot()
+    try {
+      const empty = join(root, 'empty-folder')
+      mkdirSync(empty, { recursive: true })
+      const driver = makeDriver(root)
+      const outcome = await outcomeOf(driver.startConnect('acc', 'space-empty', 'folder-custom', empty))
+      expect(outcome.outcome).toBe('connected')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   test('folder-custom without a chosen path fails as path_missing (never probes)', async () => {
     const root = makeTempRoot()
     try {

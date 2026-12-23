@@ -6,8 +6,8 @@
  * three re-derive their root from the OS (`getPath`) on every use, the custom
  * folder rides the user-chosen absolute path persisted on its instance row.
  *
- * Connect = ONE reachability probe (`stat` on the root) inside a 10-second
- * budget:
+ * Connect = ONE reachability probe (open the root + read ONE entry — the
+ * smallest fs call that actually trips macOS TCC) inside a 10-second budget:
  * - macOS guards the protected folders (Downloads/Desktop/Documents) with
  *   TCC — the FIRST access puts up the system authorization dialog and the
  *   probe blocks inside it until the user answers; allowing it lets the probe
@@ -66,7 +66,8 @@ export interface FolderDriverOptions {
   /** Probe budget override for tests (production: FOLDER_PROBE_TIMEOUT_MS). */
   probeTimeoutMs?: number
   /**
-   * The reachability probe itself (production: `fsp.stat`). Injectable so the
+   * The reachability probe itself (production: `opendir` + one entry read —
+   * the smallest call that actually trips macOS TCC). Injectable so the
    * deny (EPERM) / timeout branches run without a real TCC dialog.
    */
   probe?: (rootPath: string) => Promise<void>
@@ -453,11 +454,21 @@ export class FolderConnectorDriver {
     const startedAt = this.options.now?.() ?? Date.now()
     const budgetMs = this.options.probeTimeoutMs ?? FOLDER_PROBE_TIMEOUT_MS
 
-    // The probe itself (fsp.stat in production): on macOS this call BLOCKS
-    // inside the TCC dialog until the user answers — allowing it resolves,
-    // refusing it rejects with EPERM/EACCES.
+    // The probe itself (opendir + one entry read in production): `stat` on a
+    // protected macOS folder does NOT put up the TCC dialog — the OS answers
+    // it from metadata alone. OPENING the directory and reading ONE entry is
+    // the smallest call that actually requests folder access, so the system
+    // authorization dialog really appears: allowing it resolves, refusing it
+    // rejects with EPERM/EACCES, an empty directory just reads `null`.
     const probeAttempt = (async (): Promise<void> => {
-      const probe = this.options.probe ?? ((target: string) => fsp.stat(target))
+      const probe = this.options.probe ?? (async (target: string) => {
+        const dir = await fsp.opendir(target)
+        try {
+          await dir.read()
+        } finally {
+          await dir.close()
+        }
+      })
       await probe(rootPath)
     })()
 
