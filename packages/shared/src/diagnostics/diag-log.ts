@@ -200,12 +200,15 @@ const EVENT_FIELDS = {
   turn_runtime_hook_failed: ['hook', 'reason', 'suppressedCount'],
   // POO-479 unit 4: the pi worker's ONE per-turn terminal (plan §3 worker→main).
   // `outcome` is the closed worker terminal token, `reasons` the machine
-  // tokens from polo_turn_end.reasons, the eight counters the worker's
-  // auto-continuation tallies (0 until POO-480 wires the paths). Counts and
-  // tokens only — never message content.
+  // tokens from polo_turn_end.reasons, the auto-continuation tallies the
+  // worker reports (0 until POO-480 wires the paths). Counts and
+  // tokens only — never message content. POO-481: `planNudges` joins the
+  // counters (the plan continuation loop's hidden keep-going reminders;
+  // main-process turnTimingRetries sums it too).
   turn_outcome: [
     'outcome', 'reasons', 'continuations', 'thinkingRetries', 'emptyRetries',
     'toolBlocks', 'limitDowngrades', 'overflowResends', 'compactions', 'segments',
+    'planNudges',
   ],
   // POO-479 unit 4: the no-motion watchdog fired (plan Q6). `attempt` 1 =
   // silent replay of the same user message (no UI trace), 2 = the second

@@ -103,6 +103,19 @@ describe('applyPlanSnapshotState (POO-481 U4 merge rules)', () => {
     expect(merged.trace).toEqual([{ kind: 'nudge', done: 1 }])
   })
 
+  it('review P2-6: the sticky merge never rolls the revision below the pause bump (Math.max of the two monotonic sequences)', () => {
+    // The Stop paused the list and bumped 5 → 6; the aborted turn's last
+    // pre-stop snapshot (revision 5) drains afterwards — merging it must not
+    // drag the persisted revision backwards below what clients already saw.
+    const paused: PlanRecord = { ...makePlan(), status: 'paused', pauseReason: 'user_stop', revision: 6 }
+    const drained = { ...makePlan(), status: 'active' as const, revision: 5 }
+    const merged = applyPlanSnapshotState(paused, drained)
+    expect(merged.revision).toBe(6)
+    // A drained snapshot AHEAD of the pause (worker kept counting) still wins.
+    const aheadMerge = applyPlanSnapshotState(paused, { ...drained, revision: 9 })
+    expect(aheadMerge.revision).toBe(9)
+  })
+
   it('STICKY does not fire for a paused(app_quit) record — the worker-owned status flows', () => {
     const current: PlanRecord = { ...makePlan(), status: 'paused', pauseReason: 'app_quit' }
     const snapshot = { ...makePlan(), status: 'completed' as const, revision: 12 }
@@ -218,6 +231,52 @@ describe('resolvePlanTurnState (plan §3 turn-start table)', () => {
     const resolved = resolvePlanTurnState({ ...makePlan(), status: 'active' }, DESKTOP, true, 2000)
     expect(resolved.directive).toBe('resume_after_user_stop')
     expect(resolved.planTurn?.continuation).toBe(true)
+  })
+
+  // ---------------------------------------------------------------
+  // Review P1-a: a resumed paused/stopped record returns to ACTIVE.
+  // ---------------------------------------------------------------
+
+  it('review P1-a: a paused(app_quit) record resumed by a plain message returns to active — reasons cleared on the record AND the prompt payload', () => {
+    const plan: PlanRecord = { ...makePlan(), status: 'paused', pauseReason: 'app_quit', noProgressRounds: 1 }
+    const resolved = resolvePlanTurnState(plan, DESKTOP, false, 2000)
+    // This turn still says WHY it is resuming (the restart sentence).
+    expect(resolved.directive).toBe('resume_after_restart')
+    // The persisted record and the worker payload are ACTIVE — a later Stop
+    // must find a pause-able list, never a stale paused(app_quit) one.
+    expect(resolved.nextRecord?.status).toBe('active')
+    expect(resolved.nextRecord?.pauseReason).toBeUndefined()
+    expect(resolved.nextRecord?.stopReason).toBeUndefined()
+    expect(resolved.planTurn?.record?.status).toBe('active')
+    expect((resolved.planTurn?.record as PlanRecord).pauseReason).toBeUndefined()
+  })
+
+  it('review P1-a: a stopped(incomplete) record resumed by a plain message returns to active with the stop reason cleared', () => {
+    const plan: PlanRecord = { ...makePlan(), status: 'stopped', stopReason: 'incomplete' }
+    const resolved = resolvePlanTurnState(plan, DESKTOP, false, 2000)
+    expect(resolved.directive).toBe('resume_after_system_stop')
+    expect(resolved.nextRecord?.status).toBe('active')
+    expect(resolved.nextRecord?.stopReason).toBeUndefined()
+    expect(resolved.planTurn?.record?.status).toBe('active')
+  })
+
+  it('review P1-a: a clean ACTIVE record still mutates nothing (no revision bump)', () => {
+    const resolved = resolvePlanTurnState(makePlan(), DESKTOP, false, 2000)
+    expect(resolved.nextRecord).toBeUndefined()
+    expect(resolved.directive).toBeNull()
+  })
+
+  it('review P1-a: the stall directive describes the CURRENT stall — stopped(no_progress) whose counter already reset does not claim change_approach', () => {
+    // The worker resets noProgressRounds the moment a round makes progress;
+    // a record that still reads stopped(no_progress) with 0 rounds made
+    // progress since the stall — the「两轮没进展」sentence would be stale.
+    const progressed: PlanRecord = { ...makePlan(), status: 'stopped', stopReason: 'no_progress', noProgressRounds: 0 }
+    const afterProgress = resolvePlanTurnState(progressed, DESKTOP, false, 3000)
+    expect(afterProgress.directive).not.toBe('change_approach')
+    expect(afterProgress.directive).toBe('resume_after_system_stop')
+    // A record still CARRYING the stall keeps the change_approach sentence.
+    const stalled: PlanRecord = { ...makePlan(), status: 'stopped', stopReason: 'no_progress', noProgressRounds: 2 }
+    expect(resolvePlanTurnState(stalled, DESKTOP, false, 3000).directive).toBe('change_approach')
   })
 
   it('an all-completed active list continues but injects NO reminder', () => {

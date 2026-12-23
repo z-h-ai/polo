@@ -281,6 +281,85 @@ describe('assistant session account-scope persistence and enforcement (R32-2)', 
     // The record is retained for reference.
     expect(projection.goal?.id).toBe('goal-2')
   })
+
+  // POO-481 U4 review P3: the plan projection pull mirrors the goal pull —
+  // complete-scope fence + the R38-3 post-authorization CAS before disclosure.
+  it('serves sessions:planProjection inside the active scope and null outside it or after a scope CAS drift', async () => {
+    await seedSession({ id: 's-plan', productSpaceId: personalId, accountId: accountA })
+    await seedSession({ id: 's-plan-b', productSpaceId: personalId, accountId: accountB })
+    const managed = (sm as unknown as { sessions: Map<string, unknown> }).sessions.get('s-plan') as Record<string, unknown>
+    managed.plan = {
+      id: 'plan-1',
+      status: 'paused',
+      pauseReason: 'user_stop',
+      objective: 'Ship the renderer',
+      items: [{ id: 't1', content: 'Step', status: 'pending', credited: false }],
+      noProgressRounds: 0,
+      verificationFailures: 0,
+      trace: [],
+      writtenPaths: [],
+      facts: [],
+      createdAt: 1,
+      updatedAt: 1,
+      revision: 2,
+    }
+    managed.planProjectionRevision = 4
+
+    const inside = await invoke(RPC_CHANNELS.sessions.GET_PLAN_PROJECTION, 's-plan') as {
+      revision: number
+      sessionId: string
+      plan?: { id: string }
+    }
+    expect(inside).not.toBeNull()
+    expect(inside.revision).toBe(4)
+    expect(inside.sessionId).toBe('s-plan')
+    expect(inside.plan?.id).toBe('plan-1')
+
+    // Quarantined (replaced account) — the read is disclosure, so null.
+    await expect(invoke(RPC_CHANNELS.sessions.GET_PLAN_PROJECTION, 's-plan-b')).resolves.toBeNull()
+    // Unknown session id — null.
+    await expect(invoke(RPC_CHANNELS.sessions.GET_PLAN_PROJECTION, 'missing')).resolves.toBeNull()
+
+    // CAS drift: the trusted scope the token was captured against moves —
+    // the post-authorization revalidation answers null, never stale data.
+    setSyncTrustedProductSpaceAccountId(null)
+    await expect(invoke(RPC_CHANNELS.sessions.GET_PLAN_PROJECTION, 's-plan')).resolves.toBeNull()
+  })
+
+  it('the planResume command is refused by the offline read-only view before touching the plan', async () => {
+    const { setRuntimeOfflineReadOnly } = await import('../runtime/product-space-executions')
+    await seedSession({ id: 's-plan-resume', productSpaceId: personalId, accountId: accountA })
+    const managed = (sm as unknown as { sessions: Map<string, unknown> }).sessions.get('s-plan-resume') as Record<string, unknown>
+    managed.plan = {
+      id: 'plan-2',
+      status: 'paused',
+      pauseReason: 'user_stop',
+      objective: 'Offline list',
+      items: [{ id: 't1', content: 'Step', status: 'pending', credited: false }],
+      noProgressRounds: 0,
+      verificationFailures: 0,
+      trace: [],
+      writtenPaths: [],
+      facts: [],
+      createdAt: 1,
+      updatedAt: 1,
+      revision: 1,
+    }
+    setRuntimeOfflineReadOnly(true)
+    try {
+      let message = ''
+      await (invoke(RPC_CHANNELS.sessions.COMMAND, 's-plan-resume', { type: 'planResume' }) as Promise<unknown>).catch((error: unknown) => {
+        message = (error as Error).message
+      })
+      expect(message).toBe('OFFLINE_READ_ONLY')
+      // The refusal happened BEFORE the dispatch — the authoritative state
+      // was never touched.
+      const untouchedPlan = (managed as { plan?: { status: string } }).plan
+      expect(untouchedPlan?.status).toBe('paused')
+    } finally {
+      setRuntimeOfflineReadOnly(false)
+    }
+  })
 })
 
 describe('assistant session complete-scope boundaries (R33-1)', () => {

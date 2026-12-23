@@ -3569,3 +3569,94 @@ describe('Plan r2 A.6: an irreversibly truncated record pauses instead of spinni
     expect(managed.goal?.runGeneration).toBe(goal.runGeneration + 1)
   })
 })
+
+// ---------------------------------------------------------------------------
+// POO-481 review P1-b: continueGoal passes the session's plan items to the
+// continuation prompt ONLY when the list is live (status 'active'). A terminal
+// list (completed / superseded — isPlanTerminal) is no list at all on the
+// turn-start surface, and per the main-session ruling a paused / stopped list
+// must not inject its resume instructions into a goal-driven round: in every
+// one of those cases the goal's OWN todos render, byte-identical to no-plan.
+// ---------------------------------------------------------------------------
+describe('planItems on goal continuation rounds (review P1-b)', () => {
+  function makeSessionPlan(status: 'active' | 'paused' | 'completed', items: Array<{ id: string; content: string; status: 'pending' | 'in_progress' | 'completed' | 'awaiting_confirmation' }>) {
+    return {
+      id: 'plan-goal-1',
+      status,
+      ...(status === 'paused' ? { pauseReason: 'user_stop' as const } : {}),
+      objective: 'Build the app',
+      items,
+      noProgressRounds: 0,
+      verificationFailures: 0,
+      trace: [],
+      writtenPaths: [],
+      facts: [],
+      createdAt: 1000,
+      updatedAt: 1000,
+      revision: 3,
+    }
+  }
+
+  const goalWithOwnTodos = () => makeGoal({
+    todos: [
+      { id: 'g1', label: 'Draft', status: 'completed', seq: 1, updatedAt: 1 },
+      { id: 'g2', label: 'Review', status: 'pending', seq: 2, updatedAt: 1 },
+    ],
+  })
+
+  it('an ACTIVE list rides the goal continuation prompt (replacing the goal todos)', async () => {
+    const { host, state } = makeHost()
+    const controller = new GoalController(host)
+    const managed = managedWith(goalWithOwnTodos())
+    ;(managed as unknown as { plan?: unknown }).plan = makeSessionPlan('active', [
+      { id: 't1', content: 'Write the shell', status: 'completed' },
+      { id: 't2', content: 'Write the pages', status: 'in_progress' },
+      { id: 't3', content: 'Waiting on your answer', status: 'awaiting_confirmation' },
+    ])
+
+    await controller.continueGoal(managed)
+
+    const prompt = state.continuations[0]!
+    // The four plan states render on the goal round…
+    expect(prompt).toContain('[x] t1: Write the shell')
+    expect(prompt).toContain('[~] t2: Write the pages')
+    expect(prompt).toContain('[!] t3: Waiting on your answer')
+    // …and the goal's own todos stay hidden (one list per conversation).
+    expect(prompt).not.toContain('[ ] g2: Review')
+  })
+
+  it('a COMPLETED list is not passed — the goal todos render, the stale completed list never does', async () => {
+    const { host, state } = makeHost()
+    const controller = new GoalController(host)
+    const managed = managedWith(goalWithOwnTodos())
+    ;(managed as unknown as { plan?: unknown }).plan = makeSessionPlan('completed', [
+      { id: 't1', content: 'Write the shell', status: 'completed' },
+      { id: 't2', content: 'Write the pages', status: 'completed' },
+      { id: 't3', content: 'Polish styles', status: 'completed' },
+    ])
+
+    await controller.continueGoal(managed)
+
+    const prompt = state.continuations[0]!
+    expect(prompt).toContain('[ ] g2: Review')
+    expect(prompt).toContain('[x] g1: Draft')
+    expect(prompt).not.toContain('Write the shell')
+  })
+
+  it('a PAUSED list is not passed (ruling: a goal round never inherits the「已暂停」resume instructions)', async () => {
+    const { host, state } = makeHost()
+    const controller = new GoalController(host)
+    const managed = managedWith(goalWithOwnTodos())
+    ;(managed as unknown as { plan?: unknown }).plan = makeSessionPlan('paused', [
+      { id: 't1', content: 'Write the shell', status: 'in_progress' },
+      { id: 't2', content: 'Write the pages', status: 'pending' },
+    ])
+
+    await controller.continueGoal(managed)
+
+    const prompt = state.continuations[0]!
+    expect(prompt).toContain('[ ] g2: Review')
+    expect(prompt).not.toContain('Write the shell')
+    expect(prompt).not.toContain('Write the pages')
+  })
+})

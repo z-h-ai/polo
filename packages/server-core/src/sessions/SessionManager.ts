@@ -1694,13 +1694,6 @@ interface ManagedSession {
    * never re-broadcasts a revision a client has already seen.
    */
   planProjectionRevision?: number
-  /**
-   * POO-481: ONE-SHOT marker set by planResume before its「继续」send, so
-   * THAT turn's reminder carries the `resume_after_user_stop` directive.
-   * Consumed by resolvePlanTurn (cleared regardless of eligibility).
-   * Runtime-only.
-   */
-  planResumeDirectivePending?: boolean
 }
 
 /**
@@ -6092,9 +6085,15 @@ export class SessionManager implements ISessionManager {
       const lastMessage = managed.messages[managed.messages.length - 1]
       // POO-481 U4: the idempotency guard recognizes BOTH marker shapes — a
       // session whose list paused at the quit carries the plan_paused marker.
+      // Review P2-4 (E10/E10b): the plan_paused recognition is bound to the
+      // SAME interruptReason as the response_interrupted one — the Stop
+      // button's plan_paused marker (paused(user_stop), NO interruptReason)
+      // is a different event from this quit and must never swallow the
+      // backfill.
       const alreadyMarked = (lastMessage?.statusType === 'response_interrupted'
         && lastMessage?.interruptReason === 'app-quit')
-        || lastMessage?.statusType === 'plan_paused'
+        || (lastMessage?.statusType === 'plan_paused'
+          && lastMessage?.interruptReason === 'app-quit')
       if (alreadyMarked) {
         sessionLog.info(`[interrupted-sessions] skip ${entry.sessionId}: app-quit marker already present at the tail`)
         continue
@@ -13239,6 +13238,18 @@ export class SessionManager implements ISessionManager {
      * agent context and lease.
      */
     internalContinuation?: GoalInternalContinuationMeta,
+    /**
+     * POO-481 U4 review P2-8: the ONE-SHOT plan resume directive riding the
+     *「继续」send planResume issues (plan §6 planResume) — THAT turn's
+     * reminder carries the `resume_after_user_stop` sentence. Per-call like
+     * GoalInternalContinuationMeta (an internal channel: NOT part of
+     * SendMessageOptions, no client-reachable path can forge it, and a
+     * session-global one-shot marker could drift — the three turn-start
+     * early exits below, deleted session / dropped duplicate / queued
+     * mid-stream, return before the resolution and previously left the
+     * marker armed for whichever send came next).
+     */
+    planResumeDirective?: boolean,
   ): Promise<void> {
     const managed = this.sessions.get(sessionId)
     if (!managed) {
@@ -13886,17 +13897,18 @@ export class SessionManager implements ISessionManager {
         // zeroing) can never drift from the turn that carries them. A
         // non-eligible turn (not desktop / hidden / mini / goal-bound) gets NO
         // plan field at all — the worker-side zero-behaviour contract.
-        // planResume's one-shot marker is consumed here regardless (a stale
-        // marker must not leak onto a later turn).
-        const planResumePending = managed.planResumeDirectivePending === true
-        managed.planResumeDirectivePending = undefined
+        // Review P2-8: planResume's directive rides the CALL
+        // (planResumeDirective), not a session marker — the early exits above
+        // (deleted session / dropped duplicate / queued mid-stream) consume
+        // their send wholesale, so the directive can only ever land on the
+        // turn that actually carried it.
         planTurnResolution = this.planController.resolvePlanTurn(managed, {
           invocationSource,
           hidden: managed.hidden,
           isMini: managed.systemPromptPreset === 'mini',
           goalBound: goalBinding.bound === true,
-        }, planResumePending)
-        if (planResumePending) {
+        }, planResumeDirective === true)
+        if (planResumeDirective === true) {
           sessionLog.info(`PLAN_RESUME sendKind=planResume session=${sessionId} directive=${planTurnResolution.directive ?? 'none'}`)
         }
       })
@@ -14599,10 +14611,24 @@ export class SessionManager implements ISessionManager {
           // that keeps facts / writtenPaths, sticky paused(user_stop)),
           // persisted, projected. Runs on EVERY turn kind; a supersede is
           // logged with the retired id.
+          const previous = managed.plan
           const merged = this.planController.applyPlanSnapshot(managed, event.snapshot)
-          if (merged.status === 'completed') planSnapshotCompletedThisTurn = true
+          // Review P2-3 (E11): only an ELIGIBLE turn may mint the「已完成 N 步」
+          // row, and only when THIS snapshot is what first reached completed —
+          // the worker keeps its completed record across non-plan turns and
+          // re-reports it verbatim (applySnapshot re-lists the steps), which
+          // must not push a second plan_completed row.
+          if (planTurnActive && merged.status === 'completed' && previous?.status !== 'completed') planSnapshotCompletedThisTurn = true
           if (event.supersededId) {
             sessionLog.info(`PLAN_UPDATE superseded=${event.supersededId} new=${merged.id} items=${merged.items.length} status=${merged.status}`)
+            // Review P2-7 (E14): the retired list's staged facts / written
+            // paths must not merge into the NEW record at turn end — the old
+            // record's history lives in the transcript (applyPlanSnapshot's
+            // whole-replace contract). Drop the staging so collection restarts
+            // clean for the new list.
+            planFacts.length = 0
+            planWrittenPaths.length = 0
+            planFactStarts.clear()
           }
         }
         // POO-481 U4 (plan §6 事实采集): only a plan turn collects — bounded
@@ -14610,7 +14636,16 @@ export class SessionManager implements ISessionManager {
         // Write/Edit paths for the verifier's fenced file reads (U5). A
         // matching result lands on its start's fact row; sub-agent traffic
         // (parentToolUseId) is excluded like the goal observation.
-        if (planTurnActive && (event.type === 'tool_start' || event.type === 'tool_result') && !event.parentToolUseId) {
+        // Review P2-2 (E7, card C): the `todo` tool call is the model's OWN
+        // list bookkeeping, not evidence of work done — its input is the full
+        // list echo (raw JSON blob) and its result the "Task list updated"
+        // line; recording it would burn the 40-fact window on the list
+        // updating itself. Skipped on BOTH sides (start and result).
+        const planFactToolName = (event.type === 'tool_start' || event.type === 'tool_result')
+          ? (event.toolName ?? '').trim().toLowerCase()
+          : ''
+        const planFactToolIsTodo = planFactToolName === 'todo' || planFactToolName === 'todowrite'
+        if (planTurnActive && !planFactToolIsTodo && (event.type === 'tool_start' || event.type === 'tool_result') && !event.parentToolUseId) {
           if (event.type === 'tool_start') {
             const writtenPath = extractPlanWrittenPath(event.toolName, event.input)
             if (writtenPath) planWrittenPaths.push(writtenPath)
@@ -14855,7 +14890,11 @@ export class SessionManager implements ISessionManager {
             // fell back ('raise_fallback') is reported by the worker as NOT a
             // downgrade — the raised cap never took effect — so the aggregate
             // counts TRUE ladder downgrades only; no exclusion is needed here.
-            turnTimingRetries = auto.continuations + auto.thinkingRetries + auto.emptyRetries + auto.limitDowngrades + auto.overflowResends
+            // POO-481 U4 review P2-1 (plan §4): the plan continuation loop's
+            // hidden keep-going reminders count too — each one is a real extra
+            // request this turn paid for. `?? 0` guards an older worker that
+            // predates the field (same shape as the adapter's own read).
+            turnTimingRetries = auto.continuations + auto.thinkingRetries + auto.emptyRetries + auto.limitDowngrades + auto.overflowResends + (auto.planNudges ?? 0)
             writeDiagEvent({
               event: 'turn_outcome',
               outcome: turnOutcome,
@@ -14868,6 +14907,7 @@ export class SessionManager implements ISessionManager {
               overflowResends: auto.overflowResends,
               compactions: auto.compactions,
               segments: auto.segments,
+              planNudges: auto.planNudges ?? 0,
             })
           }
           // POO-480 unit 8 — the「回一句接着做」hand-off state (plan §4 单元 8):
@@ -14962,7 +15002,7 @@ export class SessionManager implements ISessionManager {
             // ② THIS turn stopped the list for two no-progress rounds → the
             //    plan_no_progress note (suppressed on goal rounds — the goal
             //    controller drives its own pacing).
-            if (planSnapshotCompletedThisTurn && managed.plan?.status === 'completed') {
+            if (planTurnActive && planSnapshotCompletedThisTurn && managed.plan?.status === 'completed') {
               this.pushPlanCompletedNote(managed)
             } else if (!goalAutoContinues && !managed.stopRequested
               && turnOutcomeEvent?.reasons.includes('plan_no_progress')
@@ -15325,13 +15365,23 @@ export class SessionManager implements ISessionManager {
     // aborted turn's still-draining snapshots can never un-pause it — the
     // sticky merge rule on the intake side). Silent cancels (redirect /
     // internal) do NOT touch the list.
+    // Review P2-5 (E3): a SECOND Stop on the same turn (double-click — the
+    // first already paused the list) must keep the plan_paused marker shape:
+    // there is nothing left to re-pause, but degrading the tail marker to
+    // response_interrupted would flip the transcript affordance from「继续」
+    // to「重新发送」mid-pause.
     let planPausedByStop = false
     let planPausedRemaining: number | undefined
-    if (!silent && managed.goalRuntime?.turn === undefined && managed.plan && managed.plan.status === 'active' && hasUncompletedItems(managed.plan.items)) {
-      const paused = this.planController.pauseForUserStop(managed)
-      if (paused) {
+    if (!silent && managed.goalRuntime?.turn === undefined && managed.plan && hasUncompletedItems(managed.plan.items)) {
+      if (managed.plan.status === 'active') {
+        const paused = this.planController.pauseForUserStop(managed)
+        if (paused) {
+          planPausedByStop = true
+          planPausedRemaining = countRemainingPlanItems(paused.items)
+        }
+      } else if (managed.plan.status === 'paused' && managed.plan.pauseReason === 'user_stop') {
         planPausedByStop = true
-        planPausedRemaining = countRemainingPlanItems(paused.items)
+        planPausedRemaining = countRemainingPlanItems(managed.plan.items)
       }
     }
 
@@ -15543,11 +15593,10 @@ export class SessionManager implements ISessionManager {
   /**
    * Explicit user resume of a paused/stopped plan (plan §6 planResume): the
    * authoritative state (active, reasons cleared, both counters zeroed,
-   * projection published) is written FIRST, then the one-shot
-   * `resume_after_user_stop` directive marker is armed and the visible
-   * 「继续」 message goes through the normal production send path (sendKind
-   * planResume). Processing sessions are refused — resume never races a live
-   * turn.
+   * projection published) is written FIRST, then the visible「继续」message
+   * goes through the normal production send path (sendKind planResume)
+   * carrying the per-call `resume_after_user_stop` directive (review P2-8).
+   * Processing sessions are refused — resume never races a live turn.
    */
   async planResume(sessionId: string): Promise<{ ok: boolean; error?: string }> {
     const managed = this.sessions.get(sessionId)
@@ -15560,14 +15609,14 @@ export class SessionManager implements ISessionManager {
     const resumed = this.planController.resume(managed)
     if (!resumed) return { ok: false, error: 'this plan cannot be resumed' }
     // The「继续」send resolves as a desktop user send, so resolvePlanTurn
-    // treats it as an eligible turn carrying the resume directive.
-    managed.planResumeDirectivePending = true
+    // treats it as an eligible turn carrying the resume directive — passed
+    // per call, never parked on the session.
     try {
       // POO-481 U4 review P0-b: the key is a permanent locale entry now (the
       // content persists verbatim in the session JSONL — U8 would never
       // backfill it), so i18next resolves it directly; a missing key returns
       // the KEY, which is why an English `?? fallback` here was dead code.
-      await this.sendMessage(sessionId, i18n.t('chat.plan.resumeMessage'), undefined, undefined, { invocationSource: 'desktop' })
+      await this.sendMessage(sessionId, i18n.t('chat.plan.resumeMessage'), undefined, undefined, { invocationSource: 'desktop' }, undefined, undefined, undefined, undefined, undefined, true)
       return { ok: true }
     } catch (error) {
       // The resume STATE stands (the list is active; the user can send

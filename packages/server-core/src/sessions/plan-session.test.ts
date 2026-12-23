@@ -428,10 +428,12 @@ describe('plan (task list) at the SessionManager level (POO-481 U4)', () => {
 
     // The visible「继续」send went through the production path: a user
     // bubble exists and the turn carried the resume directive reminder.
-    // (The bubble text is i18n-driven: the chat.plan.resumeMessage key lands
-    // with the U8 locale batch — until then i18next echoes the key.)
+    // (Review P0-b/E5: the chat.plan.resumeMessage key is a permanent locale
+    // entry — the persisted bubble is the translated copy, never the raw key:
+    // the key would otherwise sit in the session JSONL forever.)
     const messages = (managed as { messages: Array<{ role: string; content: string }> }).messages
-    expect(messages.some(m => m.role === 'user' && (m.content === 'Continue' || m.content === 'chat.plan.resumeMessage'))).toBe(true)
+    expect(messages.some(m => m.role === 'user' && m.content === 'Continue')).toBe(true)
+    expect(messages.some(m => m.role === 'user' && m.content === 'chat.plan.resumeMessage')).toBe(false)
     expect(chatCalls).toHaveLength(1)
     const prompt = chatCalls[0]!
     expect(prompt.options?.planTurn).toMatchObject({ continuation: true })
@@ -503,6 +505,189 @@ describe('plan (task list) at the SessionManager level (POO-481 U4)', () => {
     expect((second.options?.planTurn as { record?: PlanRecord }).record?.status).toBe('paused')
     expect(second.message).not.toContain('Current task list')
     expect((managed as { plan?: PlanRecord }).plan?.status).toBe('paused')
+  })
+
+  // ------------------------------------------------------------------
+  // Review P1-a: a paused(app_quit) / stopped list resumed by a plain
+  // message must come back ACTIVE — otherwise the next Stop is a no-op
+  // and the resume directive sentences repeat forever.
+  // ------------------------------------------------------------------
+
+  it('review P1-a: a paused(app_quit) list worked on by a plain message turns active, Stop then pauses it, the next message stays paused', async () => {
+    const chatCalls: ChatCall[] = []
+    const paused: PlanRecord = { ...makePlan(), status: 'paused', pauseReason: 'app_quit' }
+    const managed = buildSession('plan-p1a-quit', { plan: paused })
+    // Turn A — the first plain message after the restart; the worker picks
+    // the list up and reports a progressed ACTIVE snapshot.
+    ;(managed as unknown as { agent: unknown }).agent = makeFakeAgent([
+      { type: 'text_complete', text: 'Picked the list back up.', isIntermediate: false, turnId: 't-a' },
+      { type: 'plan_update', snapshot: { ...makePlan(), status: 'active', revision: 4 } },
+      { type: 'turn_outcome', outcome: 'completed', auto: WORKER_AUTO, reasons: [] },
+      { type: 'complete' },
+    ], chatCalls)
+    await sm.sendMessage('plan-p1a-quit', 'go on', undefined, undefined, { invocationSource: 'desktop' })
+
+    // The TURN'S payload was already active (review P1-a's contract) while
+    // the reminder still explained the restart — the one-time sentence.
+    const turnA = chatCalls[0]!
+    expect(turnA.options?.planTurn).toMatchObject({ continuation: true })
+    expect((turnA.options?.planTurn as { record: PlanRecord }).record.status).toBe('active')
+    expect((turnA.options?.planTurn as { record: PlanRecord }).record.pauseReason).toBeUndefined()
+    expect(turnA.message).toContain(PLAN_DIRECTIVE_SENTENCES.resume_after_restart)
+    // After the turn the persisted record is active — no stale app_quit.
+    expect((managed as { plan?: PlanRecord }).plan?.status).toBe('active')
+    expect((managed as { plan?: PlanRecord }).plan?.pauseReason).toBeUndefined()
+
+    // Turn B — the user presses Stop while the model works the active list.
+    ;(managed as unknown as { agent: unknown }).agent = {
+      ...(makeFakeAgent([], chatCalls) as Record<string, unknown>),
+      chat: async function* (message: string, _attachments: unknown, options: Record<string, unknown>) {
+        chatCalls.push({ message, options })
+        yield { type: 'text_delta', text: 'working…' }
+        const deadline = Date.now() + 4000
+        const state = managed as unknown as { stopRequested: boolean }
+        while (!state.stopRequested && Date.now() < deadline) {
+          await new Promise(resolve => setTimeout(resolve, 10))
+        }
+        yield { type: 'turn_outcome', outcome: 'aborted', auto: WORKER_AUTO, reasons: [] }
+        yield { type: 'complete' }
+      },
+    }
+    const sendPromise = sm.sendMessage('plan-p1a-quit', 'and then', undefined, undefined, { invocationSource: 'desktop' })
+    await waitFor(() => (managed as unknown as { isProcessing: boolean }).isProcessing)
+    await sm.cancelProcessing('plan-p1a-quit', false)
+    await sendPromise
+    // Stop on the live list PAUSES it (never a degraded response_interrupted).
+    expect((managed as { plan?: PlanRecord }).plan?.status).toBe('paused')
+    expect((managed as { plan?: PlanRecord }).plan?.pauseReason).toBe('user_stop')
+    const marker = notesOf(managed).find(note => note.statusType === 'plan_paused')
+    expect(marker).toBeDefined()
+
+    // Turn C — a plain message does NOT resume the user-paused list, and the
+    // resume_after_restart sentence never comes back.
+    ;(managed as unknown as { agent: unknown }).agent = makeFakeAgent([
+      { type: 'text_complete', text: 'noted', isIntermediate: false, turnId: 't-c' },
+      { type: 'turn_outcome', outcome: 'completed', auto: WORKER_AUTO, reasons: [] },
+      { type: 'complete' },
+    ], chatCalls)
+    await sm.sendMessage('plan-p1a-quit', 'plain reply', undefined, undefined, { invocationSource: 'desktop' })
+    const turnC = chatCalls.at(-1)!
+    expect(turnC.options?.planTurn).toMatchObject({ continuation: false })
+    expect(turnC.message).not.toContain(PLAN_DIRECTIVE_SENTENCES.resume_after_restart)
+    expect((managed as { plan?: PlanRecord }).plan?.status).toBe('paused')
+  })
+
+  it('review P1-a: a stopped(incomplete) list resumed by a plain message turns active and never repeats the system-stop sentence', async () => {
+    const chatCalls: ChatCall[] = []
+    const stopped: PlanRecord = { ...makePlan(), status: 'stopped', stopReason: 'incomplete' }
+    const managed = buildSession('plan-p1a-stopped', { plan: stopped })
+    ;(managed as unknown as { agent: unknown }).agent = makeFakeAgent([
+      { type: 'text_complete', text: 'Finished the pages.', isIntermediate: false, turnId: 't-a' },
+      { type: 'plan_update', snapshot: { ...makePlan(), status: 'active', revision: 4 } },
+      { type: 'turn_outcome', outcome: 'completed', auto: WORKER_AUTO, reasons: [] },
+      { type: 'complete' },
+    ], chatCalls)
+    await sm.sendMessage('plan-p1a-stopped', 'continue', undefined, undefined, { invocationSource: 'desktop' })
+
+    // Turn A carried the one-time「上次没写完」sentence and the ACTIVE payload.
+    const turnA = chatCalls[0]!
+    expect(turnA.message).toContain(PLAN_DIRECTIVE_SENTENCES.resume_after_system_stop)
+    expect((turnA.options?.planTurn as { record: PlanRecord }).record.status).toBe('active')
+    expect((turnA.options?.planTurn as { record: PlanRecord }).record.stopReason).toBeUndefined()
+    expect((managed as { plan?: PlanRecord }).plan?.status).toBe('active')
+    expect((managed as { plan?: PlanRecord }).plan?.stopReason).toBeUndefined()
+
+    // Turn B — a further plain message resumes a live list WITHOUT the
+    // system-stop sentence (it would be stale now) and Stop pauses it.
+    ;(managed as unknown as { agent: unknown }).agent = {
+      ...(makeFakeAgent([], chatCalls) as Record<string, unknown>),
+      chat: async function* (message: string, _attachments: unknown, options: Record<string, unknown>) {
+        chatCalls.push({ message, options })
+        yield { type: 'text_delta', text: 'working…' }
+        const deadline = Date.now() + 4000
+        const state = managed as unknown as { stopRequested: boolean }
+        while (!state.stopRequested && Date.now() < deadline) {
+          await new Promise(resolve => setTimeout(resolve, 10))
+        }
+        yield { type: 'turn_outcome', outcome: 'aborted', auto: WORKER_AUTO, reasons: [] }
+        yield { type: 'complete' }
+      },
+    }
+    const sendPromise = sm.sendMessage('plan-p1a-stopped', 'next', undefined, undefined, { invocationSource: 'desktop' })
+    await waitFor(() => (managed as unknown as { isProcessing: boolean }).isProcessing)
+    await waitFor(() => chatCalls.length >= 2)
+    const turnB = chatCalls.at(-1)!
+    expect(turnB.options?.planTurn).toMatchObject({ continuation: true })
+    expect(turnB.message).not.toContain(PLAN_DIRECTIVE_SENTENCES.resume_after_system_stop)
+    await sm.cancelProcessing('plan-p1a-stopped', false)
+    await sendPromise
+    expect((managed as { plan?: PlanRecord }).plan?.status).toBe('paused')
+    expect((managed as { plan?: PlanRecord }).plan?.pauseReason).toBe('user_stop')
+    expect(notesOf(managed).some(note => note.statusType === 'plan_paused')).toBe(true)
+  })
+
+  // ------------------------------------------------------------------
+  // Review P2-5: a second Stop on the same (already paused) turn keeps the
+  // plan_paused marker — never a response_interrupted downgrade.
+  // ------------------------------------------------------------------
+
+  it('review P2-5: a double Stop keeps the plan_paused marker shape and bumps the revision once', async () => {
+    const chatCalls: ChatCall[] = []
+    const managed = buildSession('plan-double-stop', { plan: makePlan() })
+    ;(managed as unknown as { agent: unknown }).agent = {
+      ...(makeFakeAgent([], chatCalls) as Record<string, unknown>),
+      chat: async function* (message: string, _attachments: unknown, options: Record<string, unknown>) {
+        chatCalls.push({ message, options })
+        yield { type: 'text_delta', text: 'working…' }
+        const deadline = Date.now() + 4000
+        const state = managed as unknown as { stopRequested: boolean }
+        while (!state.stopRequested && Date.now() < deadline) {
+          await new Promise(resolve => setTimeout(resolve, 10))
+        }
+        yield { type: 'turn_outcome', outcome: 'aborted', auto: WORKER_AUTO, reasons: [] }
+        yield { type: 'complete' }
+      },
+    }
+    const sendPromise = sm.sendMessage('plan-double-stop', 'go', undefined, undefined, { invocationSource: 'desktop' })
+    await waitFor(() => (managed as unknown as { isProcessing: boolean }).isProcessing)
+    await sm.cancelProcessing('plan-double-stop', false)
+    // The double-click lands while the first Stop is still settling.
+    await sm.cancelProcessing('plan-double-stop', false)
+    await sendPromise
+
+    // The authoritative pause happened EXACTLY once…
+    expect((managed as { plan?: PlanRecord }).plan?.status).toBe('paused')
+    expect((managed as { plan?: PlanRecord }).plan?.pauseReason).toBe('user_stop')
+    expect((managed as { plan?: PlanRecord }).plan?.revision).toBe(makePlan().revision + 1)
+    // …and the TAIL marker is still the plan_paused one (both markers are).
+    const markers = notesOf(managed).filter(note => note.statusType === 'plan_paused' || note.statusType === 'response_interrupted')
+    expect(markers.map(note => note.statusType)).toEqual(['plan_paused', 'plan_paused'])
+  })
+
+  // ------------------------------------------------------------------
+  // Review P2-4: the app-quit backfill idempotency guard swallows ONLY an
+  // app-quit marker — a Stop button's plan_paused tail is a different event.
+  // ------------------------------------------------------------------
+
+  it('review P2-4: a Stop-button plan_paused tail (no interruptReason) does not suppress the app-quit backfill', async () => {
+    const managed = buildSession('plan-guard-1', { plan: { ...makePlan(), status: 'paused', pauseReason: 'user_stop' } })
+    ;(managed as unknown as { messages: Array<Record<string, unknown>> }).messages.push({
+      id: 'i-stop-1', role: 'info', content: 'Paused · 2 steps left', timestamp: 2,
+      statusType: 'plan_paused', planRemaining: 2,
+    })
+    const marked = await sm.markSessionsInterruptedByAppQuit([
+      { sessionId: 'plan-guard-1', workspaceId: WORKSPACE_ID, at: 1700000020000 },
+    ])
+    expect(marked).toHaveLength(1)
+    // The backfilled marker carries the app-quit reason, so a SECOND quit
+    // backfill is still idempotent.
+    const tail = (managed as unknown as { messages: Array<Record<string, unknown>> }).messages.at(-1)!
+    expect(tail.statusType).toBe('response_interrupted')
+    expect(tail.interruptReason).toBe('app-quit')
+    const second = await sm.markSessionsInterruptedByAppQuit([
+      { sessionId: 'plan-guard-1', workspaceId: WORKSPACE_ID, at: 1700000030000 },
+    ])
+    expect(second).toHaveLength(0)
   })
 
   // ------------------------------------------------------------------
@@ -583,6 +768,53 @@ describe('plan (task list) at the SessionManager level (POO-481 U4)', () => {
     expect(call.message).not.toContain('Current task list')
   })
 
+  it('review P2-2: the todo tool\'s own list update is not collected as a plan fact (card C — the list echo is not evidence)', async () => {
+    const chatCalls: ChatCall[] = []
+    const managed = buildSession('plan-facts-todo', { plan: makePlan() })
+    const todoEcho = makePlan().items.map(i => ({ content: i.content, status: i.status }))
+    ;(managed as unknown as { agent: unknown }).agent = makeFakeAgent([
+      { type: 'tool_start', toolName: 'TodoWrite', toolUseId: 'todo-1', input: { todos: todoEcho } },
+      { type: 'tool_result', toolUseId: 'todo-1', toolName: 'TodoWrite', result: 'Task list updated — 1 of 3 done.', isError: false },
+      // A real work tool right after — still collected.
+      { type: 'tool_start', toolName: 'Write', toolUseId: 'w1', input: { file_path: '/ws/src/a.ts', content: 'x' } },
+      { type: 'tool_result', toolUseId: 'w1', toolName: 'Write', result: 'ok', isError: false },
+      { type: 'turn_outcome', outcome: 'completed', auto: WORKER_AUTO, reasons: [] },
+      { type: 'complete' },
+    ], chatCalls)
+
+    await sm.sendMessage('plan-facts-todo', 'go', undefined, undefined, { invocationSource: 'desktop' })
+
+    const facts = (managed as { plan?: PlanRecord }).plan?.facts ?? []
+    // The list self-report burned no fact window…
+    expect(facts.some(fact => fact.toolName === 'TodoWrite')).toBe(false)
+    expect(facts.some(fact => fact.toolName === 'todo')).toBe(false)
+    // …while the real tool call still did.
+    expect(facts.some(fact => fact.toolName === 'Write' && fact.resultSummary === 'ok')).toBe(true)
+  })
+
+  it('review P2-7: facts staged before a mid-turn supersede do not merge into the NEW list', async () => {
+    const managed = buildSession('plan-supersede-facts', { plan: makePlan() })
+    ;(managed as unknown as { agent: unknown }).agent = makeFakeAgent([
+      { type: 'tool_start', toolName: 'Write', toolUseId: 'w1', input: { file_path: '/ws/old.ts', content: 'x' } },
+      { type: 'tool_result', toolUseId: 'w1', toolName: 'Write', result: 'ok', isError: false },
+      {
+        type: 'plan_update',
+        supersededId: 'plan-s1-1',
+        snapshot: { ...makePlan(), id: 'plan-fresh-2', revision: 7, items: [{ id: 't1', content: 'Fresh step', status: 'pending', credited: false }], trace: [], writtenPaths: [], facts: [] },
+      },
+      { type: 'turn_outcome', outcome: 'completed', auto: WORKER_AUTO, reasons: [] },
+      { type: 'complete' },
+    ])
+
+    await sm.sendMessage('plan-supersede-facts', 'new task', undefined, undefined, { invocationSource: 'desktop' })
+
+    const plan = (managed as { plan?: PlanRecord }).plan!
+    expect(plan.id).toBe('plan-fresh-2')
+    // The retired list's history lives in the transcript — never merged.
+    expect(plan.facts).toHaveLength(0)
+    expect(plan.writtenPaths).toHaveLength(0)
+  })
+
   // ------------------------------------------------------------------
   // Terminal-table linkage
   // ------------------------------------------------------------------
@@ -611,6 +843,35 @@ describe('plan (task list) at the SessionManager level (POO-481 U4)', () => {
     expect(summary.total).toBe(3)
     expect(summary.items.every(item => item.status === 'completed')).toBe(true)
     expect(summary.trace).toHaveLength(3)
+  })
+
+  it('review P2-3: a NON-plan turn re-listing an already completed list does not push a second plan_completed row', async () => {
+    const chatCalls: ChatCall[] = []
+    const managed = buildSession('plan-done-dup', { plan: makePlan() })
+    const doneItems = makePlan().items.map(i => ({ ...i, status: 'completed' as const, credited: true }))
+    const doneSnapshot = { ...makePlan(), revision: 6, status: 'completed' as const, items: doneItems }
+    // Turn 1 — an eligible desktop turn completes the list.
+    ;(managed as unknown as { agent: unknown }).agent = makeFakeAgent([
+      { type: 'plan_update', snapshot: doneSnapshot },
+      { type: 'turn_outcome', outcome: 'completed', auto: WORKER_AUTO, reasons: [] },
+      { type: 'complete' },
+    ], chatCalls)
+    await sm.sendMessage('plan-done-dup', 'build it', undefined, undefined, { invocationSource: 'desktop' })
+    const countAfterTurn1 = notesOf(managed).filter(note => note.statusType === 'plan_completed').length
+    expect(countAfterTurn1).toBe(1)
+
+    // Turn 2 — a NON-eligible turn (no options → no plan field): the worker
+    // keeps its completed record and re-reports it verbatim (re-listed steps).
+    ;(managed as unknown as { agent: unknown }).agent = makeFakeAgent([
+      { type: 'plan_update', snapshot: { ...doneSnapshot, items: makePlan().items.map(i => ({ ...i, status: 'pending' as const, credited: false })) } },
+      { type: 'turn_outcome', outcome: 'completed', auto: WORKER_AUTO, reasons: [] },
+      { type: 'complete' },
+    ], chatCalls)
+    await sm.sendMessage('plan-done-dup', 'do it again')
+    expect(chatCalls.at(-1)!.options?.planTurn).toBeUndefined()
+
+    const countAfterTurn2 = notesOf(managed).filter(note => note.statusType === 'plan_completed').length
+    expect(countAfterTurn2).toBe(countAfterTurn1)
   })
 
   it('a no-progress stop this turn pushes the plan_no_progress note with the remaining count', async () => {

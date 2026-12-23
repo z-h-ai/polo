@@ -155,7 +155,14 @@ function statusDirective(plan: PlanRecord): PlanDirective | null {
     return null
   }
   if (plan.status === 'stopped') {
-    return plan.stopReason === 'no_progress' ? 'change_approach' : 'resume_after_system_stop'
+    // Review P1-a (E2b): the directive must describe the CURRENT stall. The
+    // worker resets `noProgressRounds` the moment the round makes progress —
+    // a record stopped(no_progress) with the counter already back at 0 made
+    // progress since the stall, so the「两轮没进展，换个做法」sentence would
+    // be stale (the user did reply and the model DID move). Only a record
+    // still carrying the stall counter claims it.
+    if (plan.stopReason === 'no_progress') return plan.noProgressRounds > 0 ? 'change_approach' : 'resume_after_system_stop'
+    return 'resume_after_system_stop'
   }
   return null
 }
@@ -169,8 +176,9 @@ function statusDirective(plan: PlanRecord): PlanDirective | null {
  * field at all. Eligible turns: `paused(user_stop)` records ride with
  * `continuation: false` and NO reminder (only planResume resumes those);
  * `paused(app_quit|error)` / `stopped` / `active` records continue, with
- * both counters zeroed and awaiting steps flipped back to pending; missing
- * or terminal records ride as `record: null` with `continuation: true`.
+ * the status returned to `active` (pause / stop reasons cleared — review
+ * P1-a), both counters zeroed and awaiting steps flipped back to pending;
+ * missing or terminal records ride as `record: null` with `continuation: true`.
  */
 export function resolvePlanTurnState(
   plan: PlanRecord | undefined,
@@ -201,6 +209,20 @@ export function resolvePlanTurnState(
   const next: PlanRecord = { ...plan, items: [...plan.items] }
   let directive: PlanDirective | null = directiveHint
   let mutated = false
+  // Review P1-a (E1/E1b/E1c): a list this turn resumes must not STAY
+  // paused(app_quit|error) / stopped — the record rides the turn's plan
+  // field, the worker works it, and its final snapshot merges back with the
+  // old status: the next Stop would then find nothing to pause
+  // (pauseForUserStop requires active — the marker degrades to
+  // response_interrupted) and the directive sentences would repeat
+  // resume_after_restart / change_approach forever. Same shape as
+  // PlanController.resume: active, reasons cleared (plan §3 回合后 status=active).
+  if (next.status !== 'active' || next.pauseReason !== undefined || next.stopReason !== undefined) {
+    next.status = 'active'
+    delete next.pauseReason
+    delete next.stopReason
+    mutated = true
+  }
   if (next.items.some(item => item.status === 'awaiting_confirmation')) {
     next.items = next.items.map(item =>
       item.status === 'awaiting_confirmation' ? { ...item, status: 'pending' as PlanItemStatus } : item,
@@ -274,7 +296,11 @@ export function applyPlanSnapshotState(
       items: incoming.items,
       updatedAt: incoming.updatedAt,
       turnId: incoming.turnId,
-      revision: incoming.revision,
+      // Review P2-6 (E6): the pause bump (revision +1 at Stop time) must not
+      // be rolled back by a still-draining pre-stop snapshot whose revision
+      // is older than the pause. The worker's OWN monotonicity is what the
+      // next same-id merge expects, so the higher of the two wins.
+      revision: Math.max(current.revision, incoming.revision),
     }
   }
   return {

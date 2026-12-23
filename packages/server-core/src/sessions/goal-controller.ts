@@ -2279,7 +2279,16 @@ export class GoalController {
     // POO-481 U4: the session's shared todo list replaces the goal's own
     // todo section on goal rounds too (one list per conversation, plan §1) —
     // the goal continuation turn sees the SAME list state the user sees.
-    const planItems = managed.plan && managed.plan.items.length > 0 ? managed.plan.items : undefined
+    // Review P1-b (E4): ONLY a live (active) list may take that slot. A
+    // terminal list (completed / superseded — isPlanTerminal) is no list at
+    // all on the turn-start surface (resolvePlanTurn sends record:null), and
+    // per the main-session ruling a paused / stopped list must not inject its
+    // resume instructions into a goal-driven round either — in every one of
+    // those cases the goal's OWN todos render, byte-identical to the no-plan
+    // shape.
+    const planItems = managed.plan && managed.plan.status === 'active' && managed.plan.items.length > 0
+      ? managed.plan.items
+      : undefined
     await this.host.sendInternalContinuation(managed.id, buildGoalContinuationPrompt(goal, supplements, producedMessages, lastStop, planItems), {
       source,
       goalId: goal.id,

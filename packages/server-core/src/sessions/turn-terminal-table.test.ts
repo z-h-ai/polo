@@ -192,6 +192,25 @@ describe('terminal table: turn_outcome → routing, timing, notes, diag (POO-479
     return submitted[0]![0]!
   }
 
+  /**
+   * Review P3: event-driven settle for the turn-end chain —
+   * onProcessingStopped (fire-and-forget from the chat loop) clears
+   * `isProcessing`, then schedules its step-7/8 callbacks through
+   * setImmediate. Wait for the turn to actually go down, then drain the
+   * macrotask queue a few ticks, instead of sleeping a wall-clock 20ms
+   * (this file's known flake source).
+   */
+  async function settleTurnEnd(managed: unknown): Promise<void> {
+    const state = managed as { isProcessing?: boolean }
+    const deadline = Date.now() + 2000
+    while (state.isProcessing && Date.now() < deadline) {
+      await new Promise(resolve => setImmediate(resolve))
+    }
+    for (let tick = 0; tick < 3; tick += 1) {
+      await new Promise(resolve => setImmediate(resolve))
+    }
+  }
+
   function diagOutcome(): Record<string, unknown> | undefined {
     return writtenDiagRecords.find(record => record.event === 'turn_outcome') as Record<string, unknown> | undefined
   }
@@ -977,8 +996,8 @@ describe('terminal table: turn_outcome → routing, timing, notes, diag (POO-479
       },
     }
     await sm.sendMessage('term-plan-roundtrip', 'go on', undefined, undefined, { invocationSource: 'desktop' })
-    await singleSubmittedRecord()
-    await new Promise(resolve => setTimeout(resolve, 20))
+    const record = await singleSubmittedRecord()
+    await settleTurnEnd(managed)
 
     // The prompt carried the plan field (facts stripped) and the re-injection
     // reminder appended to the SAME <system-reminder> entry as POO-480's.
@@ -989,6 +1008,10 @@ describe('terminal table: turn_outcome → routing, timing, notes, diag (POO-479
     // The snapshot merged onto the persisted copy.
     expect(managed.plan?.revision).toBe(4)
     expect(managed.plan?.items.find(i => i.id === 't3')?.status).toBe('completed')
+    // Review P2-1: the plan continuation loop's keep-going reminders count in
+    // the retries aggregate and ride the diag record.
+    expect(record.retries).toBe(RETRIES_SUM + 1)
+    expect(diagOutcome()).toMatchObject({ event: 'turn_outcome', outcome: 'completed', planNudges: 1 })
 
     // The NEXT send continues from the MERGED record (2 of 3 done now).
     ;(managed as unknown as { agent?: unknown }).agent = {
@@ -1001,7 +1024,7 @@ describe('terminal table: turn_outcome → routing, timing, notes, diag (POO-479
     await sm.sendMessage('term-plan-roundtrip', 'and then', undefined, undefined, { invocationSource: 'desktop' })
     await flushTimingQueue()
     expect(submitted).toHaveLength(2)
-    await new Promise(resolve => setTimeout(resolve, 20))
+    await settleTurnEnd(managed)
     expect(chatCalls[1]!.options?.planTurn).toMatchObject({ continuation: true })
     expect((chatCalls[1]!.options?.planTurn as { record?: typeof PLAN }).record?.revision).toBe(4)
     expect(chatCalls[1]!.message).toContain('Current task list (2 of 3 done):')
