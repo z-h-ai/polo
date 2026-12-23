@@ -62,7 +62,7 @@ export const SETTINGS_PAGES = [
   { id: 'notifications' as const, labelKey: 'settings.notifications.title', descriptionKey: 'settings.notifications.description', scope: 'polo' },
   { id: 'appearance' as const, labelKey: 'settings.appearance.title', descriptionKey: 'settings.appearance.description', scope: 'polo' },
   { id: 'conversation' as const, labelKey: 'settings.conversation.title', descriptionKey: 'settings.conversation.description', scope: 'polo' },
-  // POO-425: the Polo-scope view over the「以后都不再问」remembered grants
+  // POO-425: the Polo-scope view over the「始终允许」remembered grants
   // (the same RememberedGrantsSection the assistant-scope permissions page
   // mounts), so enterprise-space users — who cannot reach the assistant
   // permissions page — can revoke persisted grants from the account menu.

@@ -630,14 +630,19 @@ export type SessionCommand =
   | { type: 'setSessionStatus'; state: SessionStatus }
   | { type: 'markRead' }
   | { type: 'markUnread' }
-  | { type: 'setActiveViewing'; workspaceId: string }
+  | { type: 'setActiveViewing'; token: string; workspaceId: string }
   /**
    * POO-467 (A5): the window/panel STOPPED looking at this session (unmount,
    * window blur, panel blur). Complements `setActiveViewing` so「正在看」
    * reflects reality — the missing half that made completed sessions ring the
    * bell as fake unread (BUG-032).
+   *
+   * Ownership model (dev): `token` is the session-viewing ownership token
+   * minted by `setActiveViewing`; clearing only takes effect when the caller
+   * still owns the view (token matches), `sessionId` identifies the session
+   * whose view is being released.
    */
-  | { type: 'clearActiveViewing'; workspaceId: string }
+  | { type: 'clearActiveViewing'; sessionId: string; token: string; workspaceId: string }
   | { type: 'setPermissionMode'; mode: PermissionMode }
   | { type: 'setThinkingLevel'; level: ThinkingLevel }
   | { type: 'updateWorkingDirectory'; dir: string }
@@ -687,7 +692,7 @@ export interface PermissionResponseOptions {
   browserActionPhase?: "awaiting_authorization" | "invalidated_before_dispatch" | "dispatched_outcome_unknown";
   rememberForMinutes?: number
   /**
-   * POO-425: 「以后都不再问」— persists the grant to the project-level
+   * POO-425: 「始终允许」— persists the grant to the project-level
    * remembered-grants store. Cross-version safe: only honored when the card
    * actually offered the project level (`request.grant.project === true`);
    * servers that predate this field ignore it (grant degrades to session).

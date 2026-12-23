@@ -1303,7 +1303,7 @@ describe('POO-425 local access guard (step 1.5)', () => {
 
     expect(result.type).toBe('prompt');
     if (result.type === 'prompt') {
-      // POO-425 (M4): the card states what 「以后都不再问」 would remember.
+      // POO-425 (M4): the card states what 「始终允许」 would remember.
       expect(result.grant).toEqual({
         session: true,
         project: true,

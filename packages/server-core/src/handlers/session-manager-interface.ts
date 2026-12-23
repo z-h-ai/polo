@@ -82,23 +82,36 @@ export interface ISessionManager {
     scope?: { productSpaceId: string; accountId: string; workspaceId?: string } | null,
     options?: { projectId?: string },
   ): Promise<void>
-  // POO-467 (nit review): returns whether the binding took effect — the
-  // caller must gate dependent side effects (the client binding) on it.
-  setActiveViewingSession(
-    sessionId: string | null,
-    workspaceId: string,
-    expectedGeneration?: number,
-    expectedClearEpoch?: number,
-  ): boolean
-  clearActiveViewingSession(workspaceId: string): void
+  /**
+   * Shell-owned token registration (one token per chat view; ownership model,
+   * 真机验证过的 leak-fix chain). Each registration carries a FRESH token so
+   * out-of-order shell events resolve independently — the CAS clear of the
+   * old token can never hurt the successor's binding.
+   * POO-467 整合修复: `webContentsId` (from the RPC context) records the
+   * token's OWNING WINDOW — the bell's attention layer requires that window
+   * to hold focus (失焦＝不看了); the ownership return chain never reads it.
+   * 整合修复二轮: the RPC layer passes the claim only when the host wires a
+   * focus source (windowManager recognizes the window) — null/undefined
+   * (headless callers, remote servers) keeps the legacy "registered = viewed"
+   * semantics.
+   * 整合修复二轮 (C): returns whether the registration TOOK EFFECT — false
+   * for a tombstoned (already-cleared) token, whose late replayed set must
+   * not rebind the server-owned client active session (cf. main 7b9996272).
+   */
+  setActiveViewingSession(sessionId: string, workspaceId: string, token: string, webContentsId?: number | null): boolean
+  /**
+   * Session-scoped token CAS clear: only removes the binding when `token` is
+   * currently bound to `sessionId` in `workspaceId`.
+   * POO-467 (A5): the window/panel STOPPED looking at this session (view
+   * move-off, tab leave, teardown) — the missing half that made completed
+   * sessions ring the bell as fake unread (BUG-032). In the token ownership
+   * model the CAS is per-token: a newer binding (another view's token) is
+   * never clobbered by a stale clear.
+   */
+  clearActiveViewingSession(token: string, sessionId: string, workspaceId: string): void
+  /** Workspace-wide clear (workspace switch with no windows left behind). */
+  clearWorkspaceActiveViewing(workspaceId: string): void
   // POO-467: bell aggregate + seen ledger + stale-viewing clear.
-  // POO-467 (M1 review): the workspace viewing generation — captured before
-  // an awaited gap, re-checked after it, so a clear landing in between wins.
-  getActiveViewingGeneration(workspaceId: string): number
-  // POO-467 (M1 review): the per-(workspace, session) clear epoch — captured
-  // beside the generation and re-checked with it; bumps on EVERY clear for
-  // the session, including the binding no-op the generation misses.
-  getActiveViewingClearEpoch(workspaceId: string, sessionId: string): number
   getNotificationCenter(scope?: { productSpaceId: string; accountId: string } | null): NotificationCenterSnapshot
   markNotificationsSeen(
     sessionIds: string[],
@@ -106,6 +119,12 @@ export interface ISessionManager {
     // all-workspace (m6), so the scope carries no workspaceId.
     scope?: { productSpaceId: string; accountId: string } | null,
   ): Promise<MarkNotificationsSeenResult>
+  /**
+   * POO-467 (A5): server-side clear of EVERY viewing token bound to
+   * `sessionId` in `workspaceId` — read-state only, never touches tokens
+   * bound to other sessions (a newer binding is never clobbered). The
+   * token-ownership equivalent of main's per-workspace-binding clear.
+   */
   clearActiveViewingSessionFor(sessionId: string, workspaceId: string): void
 
   // ---------------------------------------------------------------------------

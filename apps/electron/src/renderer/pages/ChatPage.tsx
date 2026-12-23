@@ -115,8 +115,6 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     onRespondToQuestion,
     onMarkSessionRead,
     onMarkSessionUnread,
-    onSetActiveViewingSession,
-    onClearActiveViewingSession,
     getDraft,
     hydrateDraftAttachments,
     onInputChange,
@@ -149,7 +147,6 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     isSearchModeActive,
     chatDisplayRef,
     onChatMatchInfoChange,
-    isFocusedPanel,
     filePreview,
     filePreviewVisible,
   } = useAppShellContext()
@@ -255,40 +252,22 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     }
   }, [sessionId, session])
 
-  // Track window focus state for marking session as read when app regains focus
-  const [isWindowFocused, setIsWindowFocused] = React.useState(true)
-  React.useEffect(() => {
-    window.electronAPI.getWindowFocusState().then(setIsWindowFocused)
-    const cleanup = window.electronAPI.onWindowFocusChange(setIsWindowFocused)
-    return cleanup
-  }, [])
-
-  // Track which session user is viewing (for unread state machine).
-  // This tells main process user is looking at this session, so:
-  // 1. If not processing → clear hasUnread immediately
-  // 2. If processing → when it completes, main process will clear hasUnread
-  // The main process handles all the logic; we just report viewing state.
+  // [leak fix] Viewing registration is SHELL-OWNED (AppShell watches
+  // navState.details — the authoritative "which chat view is displayed" —
+  // and is the single emitter). ChatPage used to emit setActiveViewing from a
+  // focus-gated effect (a blurred window pinned the old session) and
+  // clearActiveViewing from unmount (which never fires when ChatPage stays
+  // mounted 0x0 after "home") — both removed, along with the window-focus
+  // tracking that only fed them. ChatPage may stay mounted here; the shell
+  // decides who is "viewing".
   //
-  // POO-467 (A5): the report now has its MISSING HALF — a cleanup that says
-  // "not looking anymore" on unmount, window blur, or chat-panel blur
-  // (BUG-032 fake unread: without it the main process kept the stale binding
-  // and completions of conversations nobody was reading stayed silent). The
-  // cleanup runs the LAST handler version via a ref; the clear itself is
-  // session-scoped on the main side (a newer binding is never clobbered).
-  const clearActiveViewingRef = React.useRef(onClearActiveViewingSession)
-  clearActiveViewingRef.current = onClearActiveViewingSession
-  React.useEffect(() => {
-    if (session && isWindowFocused && isFocusedPanel !== false) {
-      onSetActiveViewingSession(session.id)
-    }
-    return () => {
-      // Unmount (session switch / panel close / page teardown) — the effect's
-      // identity dependencies change exactly when the viewed session can
-      // change, so the clear targets the previously-viewed session id.
-      if (session) clearActiveViewingRef.current(session.id)
-    }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [session?.id, isWindowFocused, isFocusedPanel, onSetActiveViewingSession])
+  // POO-467 (A5, merged from main): the "stopped looking" half of the report
+  // (BUG-032 fake unread) is carried by the SAME shell boundary — every view
+  // move off a session runs the token-CAS clear (clearActiveViewing with the
+  // registration's own token), and the main process hands the runtime back
+  // when a session loses its last viewing token. The focus-gated emitter is
+  // deliberately NOT restored: in the token ownership model viewing is
+  // "which view is displayed", independent of window/panel focus (失焦≠离开).
 
   // POO-467 (B4): the bell deep link — `?focusMessage=` on the route lands
   // here for THIS session, then rides into the transcript as a one-shot

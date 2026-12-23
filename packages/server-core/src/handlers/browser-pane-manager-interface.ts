@@ -256,6 +256,8 @@ export interface IBrowserPaneManager {
   sendKey(id: string, args: BrowserKeyArgs): Promise<void>
   uploadFile(id: string, ref: string, filePaths: string[]): Promise<unknown>
   evaluate(id: string, expression: string): Promise<unknown>
+  /** POO-478: read-only visible text (whole page or one snapshot ref) for the `read` command. */
+  readText(id: string, ref?: string): Promise<import('@polo-ai/shared/agent/browser-tools').BrowserReadTextResult>
 
   // -- Screenshot ----------------------------------------------------------
 

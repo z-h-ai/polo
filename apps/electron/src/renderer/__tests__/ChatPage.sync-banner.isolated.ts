@@ -169,8 +169,9 @@ const BASE_CONTEXT = {
   onMarkSessionRead: noop,
   onMarkSessionUnread: noop,
   onSetActiveViewingSession: noop,
-// POO-467 (A5): the clear half of the viewing report.
-onClearActiveViewingSession: noop,
+  // POO-467 (A5): the clear half of the viewing report — the shell-owned
+  // token CAS clear (registration token carried with every clear).
+  onClearActiveViewingSession: noop,
   getDraft: () => '',
   hydrateDraftAttachments: async () => [],
   onInputChange: noop,

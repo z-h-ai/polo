@@ -111,14 +111,16 @@ const deps = {
       { id: sessionId, workspaceId: workspaceOne.id, productSpaceId: skillsBoundarySpace, accountId: trustedBoundaryAccountId, isProcessing: false },
       { id: secondSessionId, workspaceId: workspaceOne.id, productSpaceId: skillsBoundarySpace, accountId: trustedBoundaryAccountId, isProcessing: false },
     ],
+    // Token ownership model: the registration is shell-owned and always
+    // takes effect — the generation/epoch fences of main's per-workspace
+    // single binding are superseded by the per-token CAS. 整合修复二轮 (C):
+    // the method returns 是否生效 and the RPC layer binds the client active
+    // session only after an effective registration — this stub models the
+    // live-registration (true) side, exactly what the real SessionManager
+    // returns for a non-tombstoned token.
     setActiveViewingSession() {
       return true
     },
-    // POO-467 (B1 review): the setActiveViewing command captures both
-    // viewing fences before its awaited session read — the fake keeps the
-    // file's original never-changed semantics (0 / 0).
-    getActiveViewingGeneration: () => 0,
-    getActiveViewingClearEpoch: () => 0,
   },
   oauthFlowStore: {},
   platform: {

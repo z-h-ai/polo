@@ -213,7 +213,7 @@ function getTurnKey(turn: Turn): string {
 
 interface ChatDisplayProps {
   session: Session | null
-  onSendMessage: (message: string, attachments?: FileAttachment[], skillSlugs?: string[], elementReferences?: WebElementReference[], projectAssetRefs?: ProjectAssetMentionDraft[]) => void
+  onSendMessage: (message: string, attachments?: FileAttachment[], skillSlugs?: string[], elementReferences?: WebElementReference[], projectAssetRefs?: ProjectAssetMentionDraft[], fileSelectionReferences?: FileSelectionReference[]) => void
   /**
    * POO-467 (B4): the bell deep link's target message. When set (and the
    * transcript is ready), the display expands the reverse pagination until
@@ -1942,7 +1942,7 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
     if ((response.type === 'permission' || response.type === 'admin_approval') && pendingPermission && onRespondToPermission) {
       if (response.type === 'permission') {
         const permResponse = response as PermissionResponse
-        // POO-425: forward response options (「以后都不再问」 sends
+        // POO-425: forward response options (「始终允许」 sends
         // `persistent: true`); browser_action keeps its digest/phase payload.
         const options = (permResponse.browserActionDigest || permResponse.options)
           ? {

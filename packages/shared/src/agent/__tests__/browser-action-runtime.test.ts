@@ -36,6 +36,24 @@ for(const command of [['navigate','https://example.test'],['back'],['forward'],[
 for(const mismatch of ['action','value','invalid-target','timeout'])test('act requires complete valid action and parameters: '+mismatch,async()=>{const f=runtimeFixture();if(mismatch==='action')f.result.paths[1]!.command='fill @e1 test';if(mismatch==='value'){f.result.suggestedCommand=f.result.paths[0]!.command='fill @e1 100';f.result.paths[1]!.command='fill @e1 120'}if(mismatch==='invalid-target')f.result.suggestedCommand=f.result.paths[0]!.command=f.result.paths[1]!.command='click @e999';if(mismatch==='timeout')f.result.paths[1]!.error='timeout';await executeBrowserToolCommand({command:'act planned step',sessionId:'s',fns:f.fns,getFastDecider:()=>f.decider});expect(f.effects).toBe(0);expect(f.authorizations).toBe(0)})
 
 test('mutable caller arguments cannot replace an authorized action during an await',async()=>{const command=['fill','@e1','original'];const values:string[]=[];const fns={authorizeCommand:async(_parts:any,dispatch:any)=>{command[2]='replaced';return dispatch({}as never,{}as never)},evaluate:async()=>({}),fill:async(_ref:string,value:string)=>{values.push(value)}}as unknown as BrowserPaneFns;await executeBrowserToolCommand({command,sessionId:'owned',fns});expect(values).toEqual(['original'])})
+test('the evaluate command routes through the authorized dispatch; other commands\' helper probes do not',async()=>{
+	// POO-477 (承接 POO-292 遗留一): only the evaluate COMMAND's dispatch goes
+	// through executeAuthorizedAction (the electron side re-checks the top-level
+	// frame there); the runtime's own read probes inside other commands' dispatch
+	// callbacks (post-dispatch getPageMetrics and friends) stay on plain
+	// fns.evaluate — they are not the authorized mutation.
+	const f=runtimeFixture()
+	const methods:string[]=[]
+	;(f.fns as unknown as Record<string,unknown>).executeAuthorizedAction=async(_parts:string[],_facts:unknown,method:string)=>{methods.push(method);return 'ok-evaluate'}
+	await executeBrowserToolCommand({command:'evaluate document.title',sessionId:'s',fns:f.fns})
+	expect(methods).toContain('evaluate')
+	const g=runtimeFixture()
+	const gMethods:string[]=[]
+	;(g.fns as unknown as Record<string,unknown>).executeAuthorizedAction=async(_parts:string[],_facts:unknown,method:string)=>{gMethods.push(method);return undefined}
+	await executeBrowserToolCommand({command:'click @e1',sessionId:'s',fns:g.fns})
+	expect(gMethods).toContain('click')
+	expect(gMethods).not.toContain('evaluate')
+})
 test('uppercase mutation names are normalized before Host and native inspection',async()=>{const seen:string[][]=[];const fns={authorizeCommand:async(parts:any,dispatch:any)=>{seen.push([...parts]);return dispatch({}as never,{}as never)},evaluate:async()=>({}),fill:async()=>{}}as unknown as BrowserPaneFns;await executeBrowserToolCommand({command:['FILL','@e1','value'],sessionId:'owned',fns});expect(seen).toEqual([['fill','@e1','value']])})
 
 test('an act-originated loopback action follows the permission mode',async()=>{

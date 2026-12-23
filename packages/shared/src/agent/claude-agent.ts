@@ -274,7 +274,7 @@ interface PendingPermission {
   folderKeys?: string[];
   /** POO-425 (rule 14): which remember levels the card offered. */
   grant?: PermissionGrantOptions;
-  /** POO-425: what 「以后都不再问」 writes into the project store. */
+  /** POO-425: what 「始终允许」 writes into the project store. */
   rememberKey?: Omit<RememberedGrant, 'createdAt'>;
 }
 

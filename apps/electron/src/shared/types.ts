@@ -1664,6 +1664,11 @@ export interface ElectronAPI {
   // grant group (all projects/workspaces); delete removes one entry.
   listRememberedGrants(): Promise<import('@polo-ai/shared/agent/core/remembered-grants').RememberedGrantGroup[]>
   deleteRememberedGrant(scopeKey: string, kind: import('@polo-ai/shared/agent/core/remembered-grants').RememberedGrantKind, pattern: string): Promise<{ removed: boolean }>
+  // POO-474: the same section's「网站」group. Lists the CURRENT account's
+  // website/localSite forever records; delete routes to the store's dedicated
+  // revoke paths — `website` rows carry a category, `localSite` rows don't.
+  listWebsiteGrants(): Promise<import('@polo-ai/shared/agent/core/remembered-grants-store').WebsiteGrantRecord[]>
+  deleteWebsiteGrant(kind: 'website' | 'localSite', origin: string, category?: import('@polo-ai/shared/agent/core/remembered-grants').WebsiteGrantCategory): Promise<{ removed: boolean }>
   getMcpTools(workspaceId: string, sourceSlug: string): Promise<McpToolsResult>
 
   // OAuth (server-owned credentials, client-orchestrated flow)

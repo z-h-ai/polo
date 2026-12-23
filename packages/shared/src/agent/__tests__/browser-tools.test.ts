@@ -64,6 +64,7 @@ function createMockFns(): BrowserPaneFns {
     goBack: async () => {},
     goForward: async () => {},
     evaluate: async (expr: string) => eval(expr),
+    readText: async () => ({ text: '', truncated: false, totalLength: 0 }),
     focusWindow: async (instanceId?: string) => ({ instanceId: instanceId ?? 'browser-1', title: 'Example Domain', url: 'https://example.com' }),
     releaseControl: async (_instanceId?: string) => ({ action: 'released' as const, resolvedInstanceId: 'browser-1', affectedIds: ['browser-1'] }),
     closeWindow: async (_instanceId?: string) => ({ action: 'closed' as const, resolvedInstanceId: 'browser-1', affectedIds: ['browser-1'] }),
@@ -1183,6 +1184,120 @@ describe('createBrowserTools', () => {
         command: ['--help'],
       })
       expect(result.content[0].text).toContain('browser_tool command help')
+    })
+  })
+
+  describe('read (POO-478 read-only page text)', () => {
+    /** Tracks whether the authorization layer was touched — read must NEVER
+     *  reach it (not in the effects set, same tier as snapshot/find). */
+    function forbidAuthorization() {
+      mockFns.authorizeCommand = (async () => {
+        throw new Error('authorization layer must not be reached by read')
+      }) as never
+    }
+
+    // 关卡前小修 (审查建议): pin EVERY read test, not just the two that used
+    // to call forbidAuthorization() by hand — the outer beforeEach rebuilds
+    // mockFns first, so this runs after it and covers all nine cases.
+    beforeEach(() => {
+      forbidAuthorization()
+    })
+
+    it('reads the whole page without a ref and never reaches authorization', async () => {
+      let calledRef: string | undefined = 'sentinel-not-called'
+      mockFns.readText = async (ref?: string) => {
+        calledRef = ref
+        return { text: 'POO-478 native browser · read\nBody paragraph of visible text', truncated: false, totalLength: 47 }
+      }
+      const result = await executeTool(tools, 'browser_tool', { command: 'read' })
+      expect(calledRef).toBeUndefined()
+      expect(result.isError).toBeUndefined()
+      expect(result.content[0].text).toContain('Read page text (47 characters)')
+      expect(result.content[0].text).toContain('Body paragraph of visible text')
+      expect(result.content[0].text).not.toContain('truncated')
+    })
+
+    it('reads one element with a ref (string mode)', async () => {
+      let calledRef: string | undefined
+      mockFns.readText = async (ref?: string) => {
+        calledRef = ref
+        return { text: 'Save draft', truncated: false, totalLength: 10 }
+      }
+      const result = await executeTool(tools, 'browser_tool', { command: 'read @e3' })
+      expect(calledRef).toBe('@e3')
+      expect(result.content[0].text).toContain('Read element @e3 text (10 characters)')
+      expect(result.content[0].text).toContain('Save draft')
+    })
+
+    it('array mode is a synonym: ["read"] and ["read", "@e2"]', async () => {
+      const seenRefs: Array<string | undefined> = []
+      mockFns.readText = async (ref?: string) => {
+        seenRefs.push(ref)
+        return { text: 'visible', truncated: false, totalLength: 7 }
+      }
+      await executeTool(tools, 'browser_tool', { command: ['read'] })
+      await executeTool(tools, 'browser_tool', { command: ['read', '@e2'] })
+      expect(seenRefs).toEqual([undefined, '@e2'])
+    })
+
+    it('rejects extra arguments', async () => {
+      mockFns.readText = async () => ({ text: 'x', truncated: false, totalLength: 1 })
+      const result = await executeTool(tools, 'browser_tool', { command: 'read @e1 extra' })
+      expect(result.isError).toBe(true)
+      expect(result.content[0].text).toContain('read accepts at most one optional argument')
+    })
+
+    it('rejects a non-@eN argument', async () => {
+      mockFns.readText = async () => ({ text: 'x', truncated: false, totalLength: 1 })
+      const result = await executeTool(tools, 'browser_tool', { command: 'read body' })
+      expect(result.isError).toBe(true)
+      expect(result.content[0].text).toContain('read accepts an optional element ref')
+    })
+
+    it('appends the truncation note when the read was capped', async () => {
+      mockFns.readText = async () => ({ text: 'x'.repeat(6000), truncated: true, totalLength: 9123 })
+      const result = await executeTool(tools, 'browser_tool', { command: 'read' })
+      const text = result.content[0].text
+      expect(text).toContain('Read page text (9123 characters)')
+      expect(text).toContain(`... (truncated at 6000 of 9123 characters`)
+      expect(text).toContain('read @eN')
+    })
+
+    it('surfaces an expired target reference as an error', async () => {
+      mockFns.readText = async () => {
+        throw new Error('Browser target reference expired. Run browser_snapshot first to get current element refs.')
+      }
+      const result = await executeTool(tools, 'browser_tool', { command: 'read @e9' })
+      expect(result.isError).toBe(true)
+      expect(result.content[0].text).toContain('Browser target reference expired')
+    })
+
+    it('hints at snapshot/find when the page has no visible text', async () => {
+      mockFns.readText = async () => ({ text: '', truncated: false, totalLength: 0 })
+      const result = await executeTool(tools, 'browser_tool', { command: 'read' })
+      expect(result.content[0].text).toContain('Read page text (0 characters)')
+      expect(result.content[0].text).toContain('no visible text')
+    })
+
+    it('hints at still-loading when the read reports notReady (body not parsed yet)', async () => {
+      mockFns.readText = async () => ({ text: '', truncated: false, totalLength: 0, notReady: true })
+      const result = await executeTool(tools, 'browser_tool', { command: 'read' })
+      expect(result.content[0].text).toContain('Read page text (0 characters)')
+      expect(result.content[0].text).toContain('The page is still loading')
+      // The loading state must NOT read as a rendered empty page.
+      expect(result.content[0].text).not.toContain('no visible text')
+    })
+
+    it('reports a missing readText channel as an explicit error', async () => {
+      const original = mockFns.readText
+      delete (mockFns as Partial<BrowserPaneFns>).readText
+      try {
+        const result = await executeTool(tools, 'browser_tool', { command: 'read' })
+        expect(result.isError).toBe(true)
+        expect(result.content[0].text).toContain('requires an updated desktop')
+      } finally {
+        mockFns.readText = original
+      }
     })
   })
 

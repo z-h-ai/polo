@@ -110,7 +110,7 @@ export type PermissionCallback = (request: {
   subject?: import('@polo-ai/core/types').PermissionSubject;
   /**
    * POO-425: which remember buttons the card offers (「这次对话都允许」 /
-   * 「以后都不再问」). Backends pass the pipeline's `grant` through verbatim;
+   * 「始终允许」). Backends pass the pipeline's `grant` through verbatim;
    * absent = legacy request.
    */
   grant?: import('@polo-ai/core/types').PermissionGrantOptions;
@@ -794,7 +794,7 @@ export interface AgentBackend {
    * @param allowed - Whether permission was granted
    * @param alwaysAllow - Whether to remember this permission for session
    * @param options - Optional response options; POO-425 `persistent: true` is
-   * the 「以后都不再问」 action (project-level remembered grant). Only honored
+   * the 「始终允许」 action (project-level remembered grant). Only honored
    * when the card actually offered the project level; otherwise dropped.
    */
   respondToPermission(
@@ -918,7 +918,7 @@ export interface AgentBackend {
   attachSessionFolderMemory(memory: import('../core/local-access-scope.ts').FolderMemory): void;
 
   /**
-   * POO-425 (rule 05): bind the scope the persistent 「以后都不再问」 grants
+   * POO-425 (rule 05): bind the scope the persistent 「始终允许」 grants
    * belong to (project = space+project, else workspace). Called by the
    * SessionManager after agent creation; `null` disables persistent memory.
    */

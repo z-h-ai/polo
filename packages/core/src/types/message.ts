@@ -692,7 +692,7 @@ export type PermissionSubject =
   };
 
 /**
- * POO-425: what 「以后都不再问」 would remember, phrased for the card's
+ * POO-425: what 「始终允许」 would remember, phrased for the card's
  * confirmation line and the settings page (spec rule 04).
  */
 export type PermissionGrantTarget =
@@ -705,7 +705,7 @@ export type PermissionGrantTarget =
 
 /**
  * POO-425: which remember actions a card offers. `session` → 「这次对话都
- * 允许」, `project` → 「以后都不再问」. Strict `true` shows the action;
+ * 允许」, `project` → 「始终允许」. Strict `true` shows the action;
  * missing/unknown/false never do. `computer_search` and
  * `catastrophic_command` cards always send `{ session: false, project: false }`.
  */
@@ -756,8 +756,16 @@ export interface BrowserActionCard {
   command: string;
   /** Business card "technical details": the target element's display label. */
   targetLabel?: string;
-  /** Which buttons the card offers (rules 10/12/19). */
-  scope: 'turnAndSession' | 'alwaysAsk' | 'once';
+  /**
+   * Which buttons the card offers (rules 10/12/19).
+   * POO-472 (spec §4 记住的授权): `rememberable` = the four-key card for a
+   * recordable real-website action (允许一次 / 这次对话都允许 / 始终允许 /
+   * 不允许). The black-list first six items never produce it (前六项永不产生
+   * 任何记录). Old renderers that predate the value treat it like `once`
+   * (two buttons, no remember) — safe by construction; the remember buttons
+   * ship with POO-473.
+   */
+  scope: 'turnAndSession' | 'alwaysAsk' | 'once' | 'rememberable';
 }
 
 /**
@@ -806,7 +814,7 @@ export interface PermissionRequest {
   subject?: PermissionSubject;
   /**
    * POO-425: which remember buttons the card offers (「这次对话都允许」 /
-   * 「以后都不再问」). Absent = legacy request; the renderer keeps its
+   * 「始终允许」). Absent = legacy request; the renderer keeps its
    * existing three-button path driven by `canRememberForSession`.
    */
   grant?: PermissionGrantOptions;

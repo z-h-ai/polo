@@ -122,7 +122,7 @@ export function registerWorkspaceCoreHandlers(server: RpcServer, deps: HandlerDe
       if (oldWorkspaceId && oldWorkspaceId !== workspaceId) {
         const otherWindows = windowManager.getAllWindowsForWorkspace(oldWorkspaceId)
         if (otherWindows.length === 0) {
-          sessionManager.clearActiveViewingSession(oldWorkspaceId)
+          sessionManager.clearWorkspaceActiveViewing(oldWorkspaceId)
         }
       }
     }

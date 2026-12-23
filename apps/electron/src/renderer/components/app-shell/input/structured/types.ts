@@ -39,9 +39,12 @@ export interface PermissionResponse {
   alwaysAllow: boolean
   /**
    * POO-425: extra options forwarded to the host. The project-level
-   * 「以后都不再问」 button sends `{ persistent: true }`; servers that predate
-   * the field ignore it (the grant degrades to session level). Absent from
-   * once/deny answers, legacy cards and browser_action responses.
+   * 「始终允许」 button sends `{ persistent: true }`; servers that predate
+   * the field ignore it (the grant degrades to session level). POO-473: the
+   * browser action cards' 始终允许 button sends it too (rememberable website
+   * cards → the POO-472 website store; the local preview card → the localSite
+   * grant). Absent from once/deny answers, legacy cards and the rememberable
+   * card's session-level answer.
    */
   options?: PermissionResponseOptions
 }

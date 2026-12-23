@@ -3,7 +3,7 @@
  * card shape produced by `runPreToolUseChecks()` step 1.5.
  *
  * H1: a shared parent directory (an app-data catalog parent, the project-files
- * root, a space directory) must never offer the persistent 「以后都不再问」 —
+ * root, a space directory) must never offer the persistent 「始终允许」 —
  * one click would exempt every app or every project at once. The card stays
  * session-scoped and carries no `rememberKey`; session memory keys are exact
  * paths, so remembering a parent never covers the apps under it.
