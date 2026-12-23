@@ -251,6 +251,8 @@ function scriptedSession(runs: ScriptedRun[], store: StoreLike, turnId: string, 
 function harness(session: Parameters<typeof createTurnRuntime>[0]['session'], env: PlanHarness, options: {
   params?: Record<string, number>;
   clock?: TurnClock;
+  /** Omit deps.plan entirely (a plain no-plan turn — the P1 pin builds on this). */
+  noPlan?: boolean;
 } = {}) {
   const events: Array<Record<string, unknown>> = [];
   env.onFinalSnapshot = record => { events.push({ type: '__plan_final_snapshot', record }); };
@@ -263,7 +265,7 @@ function harness(session: Parameters<typeof createTurnRuntime>[0]['session'], en
     emitError: () => { },
     reserveTokens: () => 16_384,
     compactionChain: { run: async operation => operation() },
-    plan: env.plan,
+    ...(options.noPlan ? { } : { plan: env.plan }),
     params: {
       firstEventTimeoutMs: 30_000,
       streamIdleTimeoutMs: 600_000,
@@ -817,6 +819,54 @@ describe('POO-481 U3 — 独立核验线缆 (plan §4/§5; U5 换真核验)', ()
     expect(events.slice(terminalIndex + 1).map(event => event.type)).toEqual(['agent_end']);
   });
 
+  // POO-481 review (P2): session-server's releasePendingWaitsForAbort now
+  // CLEARS pendingPlanVerifies without resolving {ok:false} — an ok:false
+  // racing ahead of requestAbort used to read as the 核验出错 branch
+  // (treat-as-passed → completed) and swallowed the abort. This pins the
+  // runtime side of that contract: after the abort wake settled the wait,
+  // even a response that resolves the deps promise afterwards (microtask
+  // inserted, or a genuinely late main-process reply) must stay inert —
+  // the settled guard ignores it, the turn stays aborted, the list is
+  // untouched (session-server's symmetric resolver drop is the existing
+  // planVerifyAbandoned delete; its end-to-end check lands with U5).
+  it('an ok:false response arriving AFTER the abort settled the wait stays inert: aborted, list untouched, no verify_error', async () => {
+    const { env, store } = makePlanHarness(almostDoneRecord(), true);
+    let releaseVerify: (response: { ok: boolean; error: string }) => void = () => { };
+    env.plan.planVerify = requestId => {
+      env.verifyRequests.push(requestId);
+      return new Promise(resolve => { releaseVerify = resolve; }); // parks until the test releases it
+    };
+    const { session } = scriptedSession([
+      { todo: completeAll, assistant: [assistantMessage({ text: 'done, please verify', stopReason: 'stop', id: 'seg-1' })] },
+    ], store, env.turnId);
+    const { runtime, events } = harness(session, env, { clock: realTurnClock });
+    const done = runtime.run();
+    await new Promise(resolve => setTimeout(resolve, 30)); // the loop parks in the verify wait
+    expect(env.verifyRequests).toHaveLength(1);
+
+    const updatesBeforeAbort = env.updates.length;
+    const aborting = runtime.requestAbort(); // verifyAbortWake settles the wait as 'abort'
+    // The OLD releasePendingWaitsForAbort would resolve {ok:false} right
+    // here — before requestAbort fired the wake. Now the only ok:false that
+    // can ever show up is this late one; it must not flip the outcome.
+    releaseVerify({ ok: false, error: 'Aborted' });
+    await Promise.all([aborting, done]);
+
+    expect(turnEndOf(events)).toMatchObject({ outcome: 'aborted' });
+    // The late ok:false did NOT read as 核验出错 (no treat-as-passed diag).
+    expect(turnEndOf(events)!.reasons).not.toContain('plan_verify_error');
+    // aborted 不动状态 — the list is exactly as the todo left it, and the
+    // abort produced no extra record writes (no completed transition).
+    expect(store.getRecord()!.status).toBe('active');
+    expect(store.getRecord()!.items.map(entry => entry.status)).toEqual(['completed', 'completed']);
+    expect(env.updates.length).toBe(updatesBeforeAbort);
+    // The give-up reached the wire (the abandon call), and the final
+    // snapshot still carries the live list.
+    expect(env.abandonedRequests).toEqual([`${env.turnId}:plan-verify-1`]);
+    expect(env.finalSnapshots).toHaveLength(1);
+    expect(env.finalSnapshots[0]!.record.status).toBe('active');
+  });
+
   it('planVerification=false: an all-done list completes directly — no verify request, no verifying status', async () => {
     flags.planVerification = false;
     const { env, store } = makePlanHarness(almostDoneRecord(), true);
@@ -972,6 +1022,68 @@ describe('POO-481 U3 review P1-a — 非自主终态迁移清单状态 (stopped 
     expect(store.getRecord()!.status).toBe('active');
     expect(store.getRecord()!.stopReason).toBeUndefined();
   });
+
+  // Mutation pins for the two guards of the P1-a migration condition
+  // (`record.status === 'active' && hasUncompletedItems(record.items)`):
+  // each test fails if its guard is removed, so the pair cannot regress
+  // into migrating lists the runtime must leave alone.
+
+  it('MUTATION PIN (drop status===\'active\' → would wrongly migrate): a completed-status list with open items stays completed on a stop outcome', async () => {
+    // A record the MAIN process already closed (verify passed → completed)
+    // can still carry open items (the main is the authority). Without the
+    // status guard, this turn's non-autonomous terminal would overwrite
+    // 'completed' with 'stopped' — destroying the finished state.
+    const { env, store } = makePlanHarness(planRecord({
+      status: 'completed',
+      items: [item('t1', 'write the intro', 'in_progress'), item('t2', 'write the body', 'pending')],
+    }), true);
+    const { session, reminders } = scriptedSession([
+      { assistant: [assistantMessage({ text: 's1', stopReason: 'length', id: 'seg-1' })] },
+      { assistant: [assistantMessage({ text: 's2', stopReason: 'length', id: 'seg-2' })] },
+      { assistant: [assistantMessage({ text: 's3', stopReason: 'length', id: 'seg-3' })] },
+      { assistant: [assistantMessage({ text: 's4', stopReason: 'length', id: 'seg-4' })] },
+    ], store, env.turnId);
+    const { runtime, events } = harness(session, env);
+    await runtime.run();
+
+    // The stop outcome still happens…
+    expect(reminderKinds(reminders)).toEqual(['continue', 'continue', 'plan-split']);
+    expect(turnEndOf(events)).toMatchObject({ outcome: 'incomplete' });
+    // …but the completed list is NOT migrated: no stopped transition in the
+    // update stream, and the final snapshot the main process persists still
+    // says completed.
+    expect(store.getRecord()!.status).toBe('completed');
+    expect(store.getRecord()!.stopReason).toBeUndefined();
+    expect(env.updates.some(update => update.record.status === 'stopped')).toBe(false);
+    expect(env.finalSnapshots).toHaveLength(1);
+    expect(env.finalSnapshots[0]!.record.status).toBe('completed');
+  });
+
+  it('MUTATION PIN (drop hasUncompletedItems → would wrongly migrate): an empty-items list stays active on a stop outcome', async () => {
+    // An empty list has nothing uncompleted — there is no open work for a
+    // stopped transition to describe. Without the hasUncompletedItems guard,
+    // this turn's non-autonomous terminal would push a pointless
+    // stopped/incomplete onto a list with zero items.
+    const { env, store } = makePlanHarness(planRecord({ items: [] }), true);
+    const { session } = scriptedSession([
+      { assistant: [assistantMessage({ text: 's1', stopReason: 'length', id: 'seg-1' })] },
+      { assistant: [assistantMessage({ text: 's2', stopReason: 'length', id: 'seg-2' })] },
+      { assistant: [assistantMessage({ text: 's3', stopReason: 'length', id: 'seg-3' })] },
+      { assistant: [assistantMessage({ text: 's4', stopReason: 'length', id: 'seg-4' })] },
+    ], store, env.turnId);
+    const { runtime, events } = harness(session, env);
+    await runtime.run();
+
+    expect(turnEndOf(events)).toMatchObject({ outcome: 'incomplete' });
+    expect(turnEndOf(events)!.reasons).toContain('output_limit_text');
+    // The empty list is NOT migrated.
+    expect(store.getRecord()!.status).toBe('active');
+    expect(store.getRecord()!.stopReason).toBeUndefined();
+    expect(env.updates.some(update => update.record.status === 'stopped')).toBe(false);
+    expect(env.finalSnapshots).toHaveLength(1);
+    expect(env.finalSnapshots[0]!.record.status).toBe('active');
+    expect(env.finalSnapshots[0]!.record.items).toHaveLength(0);
+  });
 });
 
 describe('POO-481 U3 review P1-b — 核验分支的 abort 复查 (drain 间隙)', () => {
@@ -1006,6 +1118,44 @@ describe('POO-481 U3 review P1-b — 核验分支的 abort 复查 (drain 间隙)
     const messageEnds = assistantEndsOf(events);
     expect(messageEnds).toHaveLength(1);
     expect((messageEnds[0]!.message as FakeMessage).content).toEqual([{ type: 'text', text: 'all done' }]);
+  });
+});
+
+describe('POO-481 U3 review P1 — 无 plan 回合的判定间隙 abort 保持 completed (POO-479 契约)', () => {
+  // Pins the ORDER inside planCompletedExit: the no-plan gate must run BEFORE
+  // the abort re-check. A plain turn (no deps.plan) whose abort lands in the
+  // drain gap — after the events settled, before the completed judgment —
+  // ends 'completed' (POO-479 terminal contract / 验收 2: no-plan turns are
+  // byte-identical to the pre-plan runtime). If the two checks are ever
+  // swapped back, checkAborted would finalize this turn 'aborted'.
+  it('a no-deps.plan turn with the abort landing in the drain gap finalizes completed, not aborted', async () => {
+    const { env, store } = makePlanHarness(null, false); // plan hooks exist but stay unused
+    const { session, releaseDrain } = scriptedSession([
+      { assistant: [assistantMessage({ text: 'plain reply', stopReason: 'stop', id: 'seg-1' })] },
+    ], store, env.turnId, { gateDrain: true });
+    const { runtime, events } = harness(session, env, { clock: realTurnClock, noPlan: true });
+    const done = runtime.run();
+    await new Promise(resolve => setTimeout(resolve, 30)); // the loop parks INSIDE drainTurnEvents
+
+    const aborting = runtime.requestAbort(); // the abort lands in the judgment gap
+    releaseDrain(); // …and the drain only completes afterwards
+    await Promise.all([aborting, done]);
+
+    // THE PIN: the plain turn keeps the POO-479 'completed' terminal —
+    // planCompletedExit passed through BEFORE looking at the abort.
+    expect(turnEndOf(events)).toMatchObject({ outcome: 'completed' });
+    // Zero plan machinery on the wire, as in the pre-plan runtime.
+    expect(env.verifyRequests).toHaveLength(0);
+    expect(env.finalSnapshots).toHaveLength(0);
+    expect(env.abandonedRequests).toHaveLength(0);
+    expect(statusesOf(events, 'verifying')).toHaveLength(0);
+    // The reply still landed as one message_end before the terminal, then the
+    // single turn-boundary agent_end (POO-479 event sequence).
+    const messageEnds = assistantEndsOf(events);
+    expect(messageEnds).toHaveLength(1);
+    expect((messageEnds[0]!.message as FakeMessage).content).toEqual([{ type: 'text', text: 'plain reply' }]);
+    const terminalIndex = events.findIndex(event => event.type === 'polo_turn_end');
+    expect(events.slice(terminalIndex + 1).map(event => event.type)).toEqual(['agent_end']);
   });
 });
 

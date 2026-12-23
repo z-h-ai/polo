@@ -861,12 +861,14 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
       };
       const handle = clock.setTimeout(() => finish({ kind: 'timeout' }), params.planVerifyTimeoutMs);
       verifyAbortWake = () => finish({ kind: 'abort' });
-      // POO-481 review P1-b ③: the abort may have been requested BEFORE this
-      // wait registered its wake (requestAbort fires verifyAbortWake once, at
-      // an instant when it could still be null). Re-check immediately so the
-      // wait gives up at once instead of parking to the 300s deadline with
-      // nobody left to wake it — the next message must not be blocked by a
-      // dead wait.
+      // POO-481 review P1-b ③ (the true fallback): the only caller re-checks
+      // the abort before its `verifying` emit (review P3), and no await sits
+      // between the two — so under today's wiring abortRequested cannot
+      // change in between. The re-check stays because awaitPlanVerify must be
+      // self-contained: requestAbort fires verifyAbortWake once, at an
+      // instant when it could still be null, and without this branch the
+      // wait would park to the 300s deadline with nobody left to wake it —
+      // the next message must not be blocked by a dead wait.
       if (abortRequested) {
         finish({ kind: 'abort' });
         return;
@@ -902,13 +904,18 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
    * before polo_turn_end.
    */
   async function planCompletedExit(): Promise<PlanExit> {
-    // POO-481 review P1-b ①: an abort that landed in the drain gap (after the
-    // events settled, before this judgment) must not enter the plan exit at
-    // all — no verifying status, no polo_plan_verify, no list mutation. The
+    // POO-481 review P1: the no-plan gate runs FIRST. A turn without a live
+    // plan loop passes through to the plain finalize EVEN when an abort
+    // landed in the drain gap (after the events settled, before this
+    // judgment): POO-479's terminal contract keeps such a turn 'completed'
+    // (验收 2 — no-plan event sequences stay byte-identical; pinned by the
+    // P1 describe in turn-runtime.plan.test.ts). Only a PLAN turn then takes
+    // the abort re-check (P1-b ①): it must not enter the plan exit at all —
+    // no verifying status, no polo_plan_verify, no list mutation;
+    // checkAborted finalizes 'aborted' (the held reply still lands). The
     // text path performs the same re-check at the top of performRecovery.
-    // checkAborted finalizes 'aborted' (the held reply still lands).
-    if (checkAborted()) return 'finalized';
     if (!planLoopActive()) return 'passthrough';
+    if (checkAborted()) return 'finalized';
     const record = deps.plan!.getRecord();
     if (!record || record.items.length === 0) return 'passthrough';
     const progressed = roundHadProgress(record.items);
@@ -954,13 +961,22 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
     }
 
     // --- prediction.kind === 'verify': keep holding, ask the main process. ---
+    // POO-481 review P3: re-check the abort BEFORE the `verifying` emit — an
+    // abort that landed in the drain gap must not flash "正在核对是否都做到
+    // 了…" onto a turn the user already stopped. checkAborted finalizes
+    // 'aborted' (the held reply still lands).
+    if (checkAborted()) return 'finalized';
     deps.emitEvent({ type: 'polo_turn_status', phase: 'verifying' });
     const requestId = `${deps.turnId}:plan-verify-${++planVerifySeq}`;
     const wait = await awaitPlanVerify(requestId);
-    // POO-481 review P1-b ②: a watchdog halt / direct bail may have finalized
-    // the turn WHILE this wait was parked. The verdict is dead either way —
-    // return without touching the list (a post-terminal setStatus would
-    // violate aborted/paused 不动状态 and emit after the terminal).
+    // POO-481 review P1-b ② (defensive): under the current wiring nothing can
+    // finalize WHILE this wait is parked — no watchdog timer is armed here
+    // (the watchdogs run around model requests), and a direct abort bail
+    // settles through checkAborted below. The branch stays as the cheap
+    // invariant guard at the exact point the code below would first touch the
+    // list: a post-terminal setStatus would violate aborted/paused 不动状态
+    // and emit after the terminal, so any future wiring that lets a halt land
+    // mid-wait must still exit here without touching the list.
     if (checkHalted()) return 'finalized';
     if (wait.kind === 'abort') {
       // plan §5 中止: give up the wait — the user stopped the turn.

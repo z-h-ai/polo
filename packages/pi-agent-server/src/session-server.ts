@@ -2188,11 +2188,17 @@ function releasePendingWaitsForAbort(): void {
   pendingPreToolUse.clear();
   for (const [, pending] of pendingToolExecutions) pending.resolve({ content: 'Tool execution cancelled', isError: true });
   pendingToolExecutions.clear();
-  // POO-481 review (建议5): an in-flight plan verification wait is given up
-  // by the abort (the runtime's verifyAbortWake) — its resolver must not
-  // outlive the turn. Resolving is a no-op for the runtime (its wait already
-  // settled via the abort wake) and frees the entry either way.
-  for (const [, resolver] of pendingPlanVerifies) resolver({ ok: false, error: 'Aborted' });
+  // POO-481 review (P2): give up the in-flight plan verification waits by
+  // CLEARING the table only — never resolve {ok:false} here. This runs BEFORE
+  // runtime.requestAbort() fires verifyAbortWake (see handleAbort), so a
+  // resolved ok:false would win the race inside awaitPlanVerify and the
+  // runtime would read it as the 核验出错 branch (ok:false → treat as passed
+  // → completed), swallowing the user's abort. Giving the wait up is the
+  // RUNTIME's job: verifyAbortWake settles it as 'abort' and
+  // planVerifyAbandoned drops the resolver entry (same table). After the
+  // clear, a late plan_verify_response hits the "no pending request" path
+  // and is dropped — parking is impossible because the runtime never awaits
+  // this promise past finish() (the abort wake / deadline settle it).
   pendingPlanVerifies.clear();
   prefetchCache.clear();
 }
@@ -2612,9 +2618,10 @@ function handleShutdown(): void {
   }
   pendingToolExecutions.clear();
 
-  // POO-481 review (建议5): same cleanup on shutdown — symmetric with
-  // releasePendingWaitsForAbort, the wait never comes back after exit.
-  for (const [, resolver] of pendingPlanVerifies) resolver({ ok: false, error: 'Server shutting down' });
+  // POO-481 review (P2): same cleanup on shutdown — CLEAR only, symmetric
+  // with releasePendingWaitsForAbort, and for the same reason: a resolved
+  // ok:false reads as 核验出错→按通过 on the runtime side. Nothing can park
+  // on the dropped waits — process.exit(0) follows immediately.
   pendingPlanVerifies.clear();
 
   process.exit(0);
