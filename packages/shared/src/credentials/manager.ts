@@ -440,6 +440,7 @@ export class CredentialManager {
     userId: string;
     username: string;
     displayName?: string;
+    avatarUrl?: string;
     role?: string;
     groupIds?: string[];
   } | null> {
@@ -455,6 +456,7 @@ export class CredentialManager {
       userId: cred.userId,
       username: cred.username,
       displayName: cred.displayName,
+      avatarUrl: cred.avatarUrl,
       role: cred.adminRole,
       groupIds: cred.adminGroupIds,
     };
@@ -468,6 +470,7 @@ export class CredentialManager {
     userId: string;
     username: string;
     displayName?: string;
+    avatarUrl?: string;
     role?: string;
     groupIds?: string[];
   }): Promise<void> {
@@ -478,6 +481,7 @@ export class CredentialManager {
       userId: data.userId,
       username: data.username,
       displayName: data.displayName,
+      avatarUrl: data.avatarUrl,
       adminRole: data.role,
       adminGroupIds: data.groupIds,
     });

@@ -28,6 +28,8 @@ import {
   StyledDropdownMenuSubTrigger,
 } from "@/components/ui/styled-dropdown"
 import { ProductSpaceSwitcher } from "@/components/product-space/ProductSpaceSwitcher"
+import { UserAvatar } from "@/components/identity/UserAvatar"
+import { useSelfIdentity } from "@/hooks/useSelfIdentity"
 import {
   ROOT_MENU,
   HELP_LINKS,
@@ -159,7 +161,10 @@ export function WorkbenchAccountMenu({ onNewWindow, canOpenPayment, onOpenPaymen
   }, [])
 
   const user = appShell?.currentAdminUser ?? null
-  const userLabel = user?.displayName || user?.username || ""
+  // POO-487: unified identity chain (space name → personal name → masked
+  // phone); the username gray tail is retired (乱码退场).
+  const selfIdentity = useSelfIdentity()
+  const userLabel = selfIdentity.label
 
   const newWindowHotkey = useActionLabel('app.newWindow').hotkey
   const keyboardShortcutsHotkey = useActionLabel('app.keyboardShortcuts').hotkey
@@ -167,11 +172,14 @@ export function WorkbenchAccountMenu({ onNewWindow, canOpenPayment, onOpenPaymen
   return (
     <>
       {user && (
-        <div className="truncate px-2 py-1.5 text-[14px]">
-          <span className="font-medium text-foreground">{userLabel}</span>
-          {user.displayName && user.username ? (
-            <span className="text-muted-foreground"> · {user.username}</span>
-          ) : null}
+        <div className="flex items-center gap-[10px] px-2 py-1.5 text-[14px]">
+          <UserAvatar
+            name={userLabel}
+            avatarUrl={selfIdentity.avatarUrl}
+            className="size-[28px] shrink-0"
+            textClassName="text-[14px] font-semibold"
+          />
+          <span data-testid="account-menu-name" className="min-w-0 truncate font-medium text-foreground">{userLabel}</span>
         </div>
       )}
       {appShell && (

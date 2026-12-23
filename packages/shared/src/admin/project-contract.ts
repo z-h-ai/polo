@@ -143,6 +143,9 @@ export const ProjectMemberSchema = z.object({
   displayName: z.string().min(1).max(256).nullable(),
   role: z.enum(PROJECT_ROLES),
   createdAt: isoTimestamp,
+  // POO-487: account avatar, opened tolerantly — old servers omit the field
+  // and read as null (initials block).
+  avatarUrl: z.string().nullable().catch(null),
 }).strict()
 export type ProjectMember = z.output<typeof ProjectMemberSchema>
 
@@ -183,6 +186,9 @@ export const OrganizationColleagueSchema = z.object({
   accountId: z.string().min(1),
   displayName: z.string().min(1).max(256).nullable(),
   organizationRole: z.enum(PROJECT_ROLES),
+  // POO-487: account avatar, opened tolerantly — old servers omit the field
+  // and read as null (initials block).
+  avatarUrl: z.string().nullable().catch(null),
 }).strict()
 export type OrganizationColleague = z.output<typeof OrganizationColleagueSchema>
 

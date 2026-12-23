@@ -621,6 +621,14 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   // its two secrets and the minted tokens must never cross a workspace server.
   RPC_CHANNELS.admin.DESKTOP_LOGIN_INIT,
   RPC_CHANNELS.admin.DESKTOP_LOGIN_POLL,
+  // POO-487: self identity — every call derives its subject from the device's
+  // own trusted Admin session (avatar bytes included); never proxied.
+  RPC_CHANNELS.admin.GET_ME_PROFILE,
+  RPC_CHANNELS.admin.FETCH_AVATAR_IMAGE,
+  RPC_CHANNELS.admin.UPDATE_ME_PROFILE,
+  RPC_CHANNELS.admin.UPLOAD_MY_AVATAR,
+  RPC_CHANNELS.admin.DELETE_MY_AVATAR,
+  RPC_CHANNELS.admin.UPDATE_MY_ENTERPRISE_MEMBERSHIP_NAME,
   // POO-225: backs up and rebuilds the device's own unreadable credential
   // file under the local write lock; never proxied to a workspace server
   // (unlike credentials.HEALTH_CHECK, which is remote-eligible).

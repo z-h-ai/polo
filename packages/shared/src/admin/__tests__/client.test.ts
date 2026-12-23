@@ -117,7 +117,12 @@ describe('AdminClient', () => {
     const client = new AdminClient('https://admin.example.com/');
     const result = await client.login('admin', 'secret');
 
-    expect(result).toEqual(response);
+    // POO-487: the fixture is a pre-avatar server payload — the schema reads
+    // the missing field as null instead of failing the login.
+    expect(result).toEqual({
+      ...response,
+      user: { ...response.user, avatarUrl: null },
+    });
     expect(fetchCalls[0]!.url).toBe('https://admin.example.com/api/auth/login');
     expect(fetchCalls[0]!.init.method).toBe('POST');
     // x-client is the provider login boundary (POO-77 API-AUTH-01a): the
@@ -320,6 +325,7 @@ describe('AdminClient', () => {
         id: 'user-1',
         username: 'phone_user',
         displayName: null,
+        avatarUrl: null,
         role: 'user',
         groupIds: [],
       },
@@ -547,7 +553,8 @@ describe('AdminClient', () => {
   it('R8 HTTP200 valid=true/null configVersion is an online valid session', async () => {
     const payload = { valid: true, configVersion: null, user: { id: 'user-1', username: 'admin', displayName: null, role: 'admin', groupIds: [] } }
     mockJsonFetch(payload)
-    expect(await new AdminClient('https://admin.example.com').validate('r8-owned-token')).toEqual(payload)
+    // POO-487: a pre-avatar server payload parses with avatarUrl read as null.
+    expect(await new AdminClient('https://admin.example.com').validate('r8-owned-token')).toEqual({ ...payload, user: { ...payload.user, avatarUrl: null } })
   })
 
   it('sends validate request with bearer access token', async () => {
@@ -558,6 +565,7 @@ describe('AdminClient', () => {
         id: 'user-1',
         username: 'admin',
         displayName: 'Admin',
+        avatarUrl: null,
         role: 'admin',
         groupIds: [],
       },

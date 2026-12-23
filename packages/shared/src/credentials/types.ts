@@ -135,6 +135,8 @@ export interface StoredCredential {
   adminRole?: string;
   /** Last server-verified Admin groups, retained for restricted offline startup */
   adminGroupIds?: string[];
+  /** POO-487: last server-verified account avatar URL (absent = initials block) */
+  avatarUrl?: string;
 
   // --- AWS IAM credentials (for llm_iam type) ---
 

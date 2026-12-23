@@ -45,3 +45,4 @@ export {
 export * from './native-installations-contract.ts';
 export * from './skill-turn-contract.ts';
 export * from './project-skills-contract.ts';
+export * from './me-profile.ts';

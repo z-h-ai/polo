@@ -44,6 +44,8 @@ export interface AdminUser {
   id: string;
   username: string;
   displayName: string | null;
+  /** POO-487: account-level avatar URL (absent on old servers → null). */
+  avatarUrl: string | null;
   role: string;
   groupIds: string[];
 }

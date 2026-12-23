@@ -420,6 +420,16 @@ import {
   type OriginalCircleOrder,
 } from './member-circles.ts';
 import {
+  hasAvatarImageSignature,
+  isAvatarImagePath,
+  parseAvatarMutationResponse,
+  parseMeProfileResponse,
+  AVATAR_IMAGE_MAX_BYTES,
+  type AvatarMutationResponse,
+  type AvatarMimeType,
+  type MeProfile,
+} from './me-profile.ts';
+import {
   AdminRefreshBillingRpcInputSchema,
   SelfBillingAvailabilityResponseSchema,
   type SelfBillingAvailabilityResponse,
@@ -1050,6 +1060,10 @@ interface AdminRequestOptions {
   method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   accessToken?: string;
   body?: unknown;
+  /** POO-487: raw octet body (avatar upload). When set it wins over `body` —
+   * sent verbatim with `contentType`, never JSON-encoded. */
+  rawBody?: Uint8Array;
+  contentType?: string;
   headers?: Record<string, string>;
   /** POO-224: minted once by the `request()` wrapper and threaded down so the
    * 401→refresh→retry recursion reuses it (one logical request, one trace). */
@@ -4314,6 +4328,130 @@ export class AdminClient {
     return parseMemberCheckoutResultResponse(response);
   }
 
+  // -------------------------------------------------------------------------
+  // POO-487: self identity — /api/me/profile, /api/me/avatar,
+  // /api/me/enterprise-memberships/{enterpriseId}/name. The subject is ALWAYS
+  // the authenticated session; no userId ever rides the wire.
+  // -------------------------------------------------------------------------
+
+  /** GET /api/me/profile — the account's self identity projection. */
+  async getMyProfile(accessToken: string): Promise<MeProfile> {
+    const response = await this.request<unknown>('/api/me/profile', {
+      method: 'GET',
+      accessToken,
+    });
+    return parseMeProfileResponse(response);
+  }
+
+  /** PATCH /api/me/profile — set the personal-space display name (trim 1–64). */
+  async updateMyProfile(
+    accessToken: string,
+    input: { displayName: string },
+  ): Promise<MeProfile> {
+    const response = await this.request<unknown>('/api/me/profile', {
+      method: 'PATCH',
+      accessToken,
+      body: { displayName: input.displayName },
+    });
+    return parseMeProfileResponse(response);
+  }
+
+  /**
+   * PUT /api/me/avatar — upload the account avatar (jpeg/png/webp ≤ 2MB;
+   * the server crops/resizes). Raw octet body, never JSON.
+   */
+  async uploadMyAvatar(
+    accessToken: string,
+    bytes: Uint8Array,
+    mime: AvatarMimeType,
+  ): Promise<AvatarMutationResponse> {
+    const response = await this.request<unknown>('/api/me/avatar', {
+      method: 'PUT',
+      accessToken,
+      rawBody: bytes,
+      contentType: mime,
+    });
+    return parseAvatarMutationResponse(response);
+  }
+
+  /** DELETE /api/me/avatar — back to the initials block ({ avatarUrl: null }). */
+  async deleteMyAvatar(accessToken: string): Promise<AvatarMutationResponse> {
+    const response = await this.request<unknown>('/api/me/avatar', {
+      method: 'DELETE',
+      accessToken,
+    });
+    return parseAvatarMutationResponse(response);
+  }
+
+  /**
+   * GET /api/avatars/{userId}?v={sha} — the avatar BYTES for a path-style
+   * avatarUrl. Same-origin paths only (`isAvatarImagePath`); the bounded read
+   * caps the body and the magic-byte signature fails closed on wrong-format
+   * bytes. ETag/304 revalidation rides the path's ?v= sentinel — a 304 (or
+   * any bodyless success) throws, callers keep their cached object URL.
+   */
+  async getAvatarImage(
+    accessToken: string,
+    path: string,
+  ): Promise<{ bytes: Uint8Array; mime: string | null }> {
+    if (!isAvatarImagePath(path)) {
+      throw new AdminError('Avatar image path is invalid', 'VALIDATION_ERROR');
+    }
+    return await this.request<{ bytes: Uint8Array; mime: string | null }>(path, {
+      method: 'GET',
+      accessToken,
+      headers: { Accept: 'image/jpeg, image/png, image/webp' },
+      readResponse: async (response, signal) => {
+        if (!response.ok) throw new AdminError('Avatar image request failed', 'SERVER_ERROR');
+        const reader = response.body?.getReader();
+        if (!reader) throw new AdminError('Avatar image response is invalid', 'SERVER_ERROR');
+        const cancel = () => { void reader.cancel().catch(() => {}); };
+        signal.addEventListener('abort', cancel, { once: true });
+        const chunks: Uint8Array[] = [];
+        let length = 0;
+        try {
+          while (true) {
+            const chunk = await reader.read();
+            if (signal.aborted) throw signal.reason;
+            if (chunk.done) break;
+            length += chunk.value.byteLength;
+            if (length > AVATAR_IMAGE_MAX_BYTES) throw new AdminError('Avatar image response is invalid', 'SERVER_ERROR');
+            chunks.push(chunk.value);
+          }
+        } finally {
+          signal.removeEventListener('abort', cancel);
+          void reader.cancel().catch(() => {});
+          reader.releaseLock();
+        }
+        const bytes = new Uint8Array(length);
+        let offset = 0;
+        for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+        const mime = response.headers.get('content-type');
+        if (!hasAvatarImageSignature(bytes, mime)) {
+          throw new AdminError('Avatar image response is invalid', 'SERVER_ERROR');
+        }
+        return { bytes, mime };
+      },
+    });
+  }
+
+  /**
+   * PATCH /api/me/enterprise-memberships/{enterpriseId}/name — set the
+   * caller's OWN display name in one enterprise space (trim 1–64; the server
+   * enforces membership).
+   */
+  async updateMyEnterpriseMembershipName(
+    accessToken: string,
+    enterpriseId: string,
+    name: string,
+  ): Promise<MeProfile> {
+    const response = await this.request<unknown>(
+      `/api/me/enterprise-memberships/${encodeURIComponent(enterpriseId)}/name`,
+      { method: 'PATCH', accessToken, body: { name } },
+    );
+    return parseMeProfileResponse(response);
+  }
+
   /** Fixed authenticated origin/path. Metadata and bytes share one absolute
    * deadline; since POO-382 the embedded refresh's WIRE runs on the shared
    * flight's own canonical timeout — only its wait rides this deadline. */
@@ -4518,7 +4656,9 @@ export class AdminClient {
     if (options.accessToken) {
       headers.Authorization = `Bearer ${options.accessToken}`;
     }
-    if (options.body !== undefined) {
+    if (options.rawBody !== undefined) {
+      headers['Content-Type'] = options.contentType ?? 'application/octet-stream';
+    } else if (options.body !== undefined) {
       headers['Content-Type'] = 'application/json';
     }
 
@@ -4553,7 +4693,11 @@ export class AdminClient {
           const fetchedResponse = await fetch(`${this.adminUrl}${path}`, {
             method: options.method,
             headers,
-            body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+            body: options.rawBody !== undefined
+              // Uint8Array.from copies into a plain ArrayBuffer-backed view
+              // (≤2MB) — BodyInit-compatible under every lib here.
+              ? Uint8Array.from(options.rawBody)
+              : options.body !== undefined ? JSON.stringify(options.body) : undefined,
             signal: controller.signal,
             ...(options.redirect ? { redirect: options.redirect } : {}),
           });

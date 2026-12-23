@@ -77,6 +77,7 @@ const adminStatus = (partial: Partial<AdminStatusResult> = {}): AdminStatusResul
   userId: 'account-a',
   username: null,
   displayName: null,
+  avatarUrl: null,
   ...partial,
 })
 const adminGetStatus = mock(async () => adminStatus())

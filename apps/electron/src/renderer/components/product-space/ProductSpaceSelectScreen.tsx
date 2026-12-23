@@ -5,12 +5,18 @@ import { Button } from '@/components/ui/button'
 import { useClientWorkbenchStyle, clientWorkbenchFocusClassName, clientWorkbenchButtonClassName, clientWorkbenchPrimaryClassName } from '@/components/ui/client-workbench'
 import { cn } from '@/lib/utils'
 import { productSpaceAvatarGlyph } from '@/lib/space-initial'
+import { UserAvatar } from '@/components/identity/UserAvatar'
+import { resolvePersonalDisplayLabel } from '@/lib/identity-display'
 import type { ProductSpaceSelectionSource } from '@/hooks/useProductSpaceContext'
 import type { ProductSpaceSummary } from '@polo-ai/shared/product-spaces'
 
 export type ProductSpaceSelectAccount = {
   displayName: string
   username: string
+  /** POO-487: account avatar (null → initials block); masked phone joins the
+   * display chain so a nameless account never shows the raw number here. */
+  avatarUrl?: string | null
+  maskedPhone?: string | null
 }
 
 function spaceRoleKey(kind: 'personal' | 'enterprise', role: string): string {
@@ -55,6 +61,13 @@ export function ProductSpaceSelectScreen({
 }) {
   const { t } = useTranslation()
   const style = useClientWorkbenchStyle()
+
+  // POO-487: the account strip follows the unified display chain — personal
+  // name → masked phone; the raw account number never renders (乱码退场).
+  const accountLabel = resolvePersonalDisplayLabel({
+    displayName: account?.displayName ?? null,
+    maskedPhone: account?.maskedPhone ?? null,
+  })
 
   // M3 default selection: stored active → first-login recommended active
   // enterprise → bootstrap-committed active as the fallback. 'stored' means
@@ -229,12 +242,17 @@ export function ProductSpaceSelectScreen({
           data-testid="product-space-select-account"
           aria-label={t('spaceSelect.accountAriaLabel')}
         >
-          <span className="flex size-[28px] shrink-0 items-center justify-center rounded-full bg-foreground-10 text-[14px] font-semibold text-foreground-70" aria-hidden="true">
-            {account?.displayName?.trim()?.[0] ?? '·'}
-          </span>
+          {/* POO-487: shared avatar (image → initials block; chain-resolved
+              label). The raw account number never renders here (乱码退场). */}
+          <UserAvatar
+            name={accountLabel}
+            avatarUrl={account?.avatarUrl ?? null}
+            className="size-[28px] shrink-0 text-[14px]"
+            textClassName="text-[14px]"
+            alt={t('spaceSelect.accountAriaLabel')}
+          />
           <span className="min-w-0">
-            <span className="block truncate text-[14px] font-semibold leading-[1.35] text-foreground">{account?.displayName ?? ''}</span>
-            <span className="block truncate text-[14px] leading-[1.35] text-foreground-50">{account?.username ?? ''}</span>
+            <span data-testid="product-space-select-account-name" className="block truncate text-[14px] font-semibold leading-[1.35] text-foreground">{accountLabel}</span>
           </span>
           <Button className={clientWorkbenchButtonClassName + ' ml-auto shrink-0'} data-testid="product-space-select-logout" onClick={onLogout}>
             {t('topbar.account.logout')}

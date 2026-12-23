@@ -42,6 +42,8 @@ export type CollaborationRosterScope = ProjectMembersScope
 export interface CollaborationRosterMember {
   accountId: string
   displayName: string | null
+  /** POO-487: account avatar (null → initials block). */
+  avatarUrl: string | null
   role: 'owner' | 'manager' | 'member'
   isSelf: boolean
 }
@@ -63,6 +65,7 @@ function toRosterMembers(items: readonly ProjectMember[], accountId: string): Co
   return items.map(member => ({
     accountId: member.accountId,
     displayName: member.displayName,
+    avatarUrl: member.avatarUrl ?? null,
     role: member.role,
     isSelf: member.accountId === accountId,
   }))

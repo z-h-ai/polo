@@ -140,6 +140,7 @@ const MEMBERS_RESPONSE: ListProjectMembersResponse = {
     displayName: '李明',
     role: 'owner',
     createdAt: '2026-11-08T00:00:00.000Z',
+    avatarUrl: null,
   }],
 }
 
@@ -147,8 +148,8 @@ const COLLEAGUES_RESPONSE: ListOrganizationColleaguesResponse = {
   contractVersion: PROJECT_CONTRACT_VERSION,
   organizationEnterpriseId: ORG_ID,
   colleagues: [
-    { accountId: 'user-1', displayName: '王芳', organizationRole: 'member' },
-    { accountId: 'user-2', displayName: null, organizationRole: 'manager' },
+    { accountId: 'user-1', displayName: '王芳', organizationRole: 'member', avatarUrl: null },
+    { accountId: 'user-2', displayName: null, organizationRole: 'manager', avatarUrl: null },
   ],
 }
 
@@ -468,7 +469,7 @@ describe('project member commands — roster-picked, admin-authoritative', () =>
           contractVersion: 'poo205-contract-r1',
           projectId,
           members: [
-            { accountId, displayName: '剩余成员', role: 'owner' as const, createdAt: '2026-11-08T00:00:00.000Z' },
+            { accountId, displayName: '剩余成员', role: 'owner' as const, createdAt: '2026-11-08T00:00:00.000Z', avatarUrl: null },
           ],
         }
       },
@@ -485,7 +486,7 @@ describe('project member commands — roster-picked, admin-authoritative', () =>
       contractVersion: 'poo205-contract-r1',
       projectId: PROJECT_ID,
       members: [
-        { accountId: 'user-1', displayName: '剩余成员', role: 'owner', createdAt: '2026-11-08T00:00:00.000Z' },
+        { accountId: 'user-1', displayName: '剩余成员', role: 'owner', createdAt: '2026-11-08T00:00:00.000Z', avatarUrl: null },
       ],
     })
     expect(calls).toEqual([{ orgId: ORG_ID, projectId: PROJECT_ID, accountId: 'user-1' }])

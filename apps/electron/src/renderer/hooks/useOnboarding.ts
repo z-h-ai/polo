@@ -49,6 +49,14 @@ interface UseOnboardingOptions {
   editingSlug?: string | null
   /** Set of slugs already in use (for generating unique slugs when creating new) */
   existingSlugs?: Set<string>
+  /**
+   * POO-487: whether the 「怎么称呼你」 step may appear after a successful
+   * sign-in (fresh first-run onboarding only — App passes false on every
+   * logout/kick/auth-failure re-entry). Combined with the just-completed
+   * account's EMPTY displayName this is the new-user gate: an account that
+   * already has a name never sees the step (G3 存量不打扰).
+   */
+  allowIdentityStep?: boolean
 }
 
 interface UseOnboardingReturn {
@@ -95,6 +103,10 @@ interface UseOnboardingReturn {
 
   // Skip setup ("Setup later")
   handleSkipSetup: () => void
+
+  // POO-487: 「怎么称呼你」 — submit (or skip) finishes the deferred auth
+  // completion; the PATCH is fire-and-forget and never blocks onboarding.
+  handleProfileNameSubmit: (name: string | null) => void
 
   // Completion
   handleFinish: () => void
@@ -550,6 +562,7 @@ export function useOnboarding({
   onConfigSaved,
   editingSlug = null,
   existingSlugs = new Set(),
+  allowIdentityStep = false,
 }: UseOnboardingOptions): UseOnboardingReturn {
   const resolvedInitialStep = resolveInitialStep(initialSetupNeeds, initialStep)
 
@@ -562,6 +575,10 @@ export function useOnboarding({
   const authInFlightRef = useRef(false)
   const authCompletedEpochRef = useRef<number | null>(null)
 
+  // POO-487: the deferred completion of an account that went through the
+  // 「怎么称呼你」 step first.
+  const pendingIdentityCompletionRef = useRef<{ epoch: number; accountId: string } | null>(null)
+
   // Cancel/supersede any in-flight auth request: its epoch stops being
   // current, so its late receipt can never land. Also releases the single
   // in-flight slot so a fresh login intent can start immediately.
@@ -569,12 +586,11 @@ export function useOnboarding({
     authGateRef.current.cancel()
     authInFlightRef.current = false
     authCompletedEpochRef.current = null
+    pendingIdentityCompletionRef.current = null
   }, [])
   useEffect(() => cancelInFlightAuth, [cancelInFlightAuth])
 
-  const finishAdminAuthentication = useCallback((epoch: number, accountId: string) => {
-    if (!authGateRef.current.isCurrent(epoch) || authCompletedEpochRef.current === epoch) return
-    authCompletedEpochRef.current = epoch
+  const runAuthCompletion = useCallback((epoch: number, accountId: string) => {
     setState(resolveAdminLoginSuccessState)
     // Run outside a React state updater/effect: StrictMode replay cannot finish twice.
     if (onAdminAuthenticated) {
@@ -584,6 +600,33 @@ export function useOnboarding({
     }
     onConfigSaved?.()
   }, [onAdminAuthenticated, onComplete, onConfigSaved])
+
+  const finishAdminAuthentication = useCallback((epoch: number, accountId: string, user?: { displayName?: string | null } | null) => {
+    if (!authGateRef.current.isCurrent(epoch) || authCompletedEpochRef.current === epoch) return
+    authCompletedEpochRef.current = epoch
+    // Fresh first-run onboarding + a nameless account → show the name step
+    // BEFORE the workspace bootstrap; everything else completes directly.
+    if (allowIdentityStep && !(user?.displayName ?? '').trim()) {
+      pendingIdentityCompletionRef.current = { epoch, accountId }
+      setState(s => ({ ...resolveAdminLoginSuccessState(s), step: 'profile-name' as OnboardingStep }))
+      return
+    }
+    runAuthCompletion(epoch, accountId)
+  }, [allowIdentityStep, runAuthCompletion])
+
+  const handleProfileNameSubmit = useCallback((name: string | null) => {
+    const pending = pendingIdentityCompletionRef.current
+    if (!pending) return
+    pendingIdentityCompletionRef.current = null
+    const trimmed = (name ?? '').trim().slice(0, 64)
+    if (trimmed.length > 0) {
+      // Fire-and-forget: a failed PATCH NEVER blocks entering the app
+      // (静默略过) — the user can set the name later in Settings.
+      void window.electronAPI.adminUpdateMyProfile(trimmed)
+        .catch(() => {})
+    }
+    runAuthCompletion(pending.epoch, pending.accountId)
+  }, [runAuthCompletion])
 
   // Main wizard state
   const [state, setState] = useState<OnboardingState>({
@@ -781,6 +824,12 @@ export function useOnboarding({
         }
         break
 
+      case 'profile-name':
+        // POO-487: the step drives itself through handleProfileNameSubmit;
+        // a stray continue completes the deferred auth without a name.
+        handleProfileNameSubmit(null)
+        break
+
       case 'git-bash':
         setState(s => ({ ...s, step: 'complete', completionStatus: 'complete' }))
         break
@@ -797,7 +846,7 @@ export function useOnboarding({
         onComplete()
         break
     }
-  }, [state.step, state.gitBashStatus, state.apiSetupMethod, onComplete])
+  }, [state.step, state.gitBashStatus, state.apiSetupMethod, onComplete, handleProfileNameSubmit])
 
   // Go back to previous step. If at the initial step, call onDismiss instead.
   const handleBack = useCallback(() => {
@@ -957,7 +1006,8 @@ export function useOnboarding({
         if (poll.status === 'ready') {
           // The browser side approved: complete the sign-in (snapshot,
           // connection sync, App initialization) exactly as before.
-          finishAdminAuthentication(epoch, poll.user.id)
+          // POO-487: the receipt's displayName feeds the new-user gate.
+          finishAdminAuthentication(epoch, poll.user.id, poll.user)
           return
         }
         // denied / expired: terminal by design, with their own copy.
@@ -1497,6 +1547,8 @@ export function useOnboarding({
 
   // Reset onboarding to initial state (used after logout or modal close)
   const reset = useCallback(() => {
+    // POO-487: a reset dismisses any deferred identity step (the full state
+    // replacement below drops it).
     cancelInFlightAuth()
     setState({
       step: resolvedInitialStep,
@@ -1540,6 +1592,7 @@ export function useOnboarding({
     handleRecheckGitBash,
     handleClearError,
     handleSkipSetup,
+    handleProfileNameSubmit,
     handleFinish,
     handleCancel,
     jumpToCredentials,

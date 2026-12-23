@@ -61,6 +61,12 @@ type AdminPreloadApi = Pick<
   | 'productSpaceRevokeActiveContext'
   | 'productSpaceCleanupLegacyState'
   | 'memberCircles'
+  | 'adminGetMyProfile'
+  | 'adminFetchAvatarImage'
+  | 'adminUpdateMyProfile'
+  | 'adminUploadMyAvatar'
+  | 'adminDeleteMyAvatar'
+  | 'adminUpdateMyEnterpriseMembershipName'
 >
 
 export function buildAdminPreloadApi(
@@ -200,5 +206,17 @@ export function buildAdminPreloadApi(
         client.invoke(RPC_CHANNELS.memberCircles.GET_PROFILE, circleId),
       getSupport: () => client.invoke(RPC_CHANNELS.memberCircles.GET_SUPPORT),
     },
+    // POO-487: self identity — the subject derives from the trusted Admin
+    // session; avatar bytes travel renderer→local server only.
+    adminGetMyProfile: () => client.invoke(RPC_CHANNELS.admin.GET_ME_PROFILE),
+    adminFetchAvatarImage: path => client.invoke(RPC_CHANNELS.admin.FETCH_AVATAR_IMAGE, path),
+    adminUpdateMyProfile: displayName =>
+      client.invoke(RPC_CHANNELS.admin.UPDATE_ME_PROFILE, { displayName }),
+    adminUploadMyAvatar: (bytes, mime) =>
+      client.invoke(RPC_CHANNELS.admin.UPLOAD_MY_AVATAR, { bytes, mime }),
+    adminDeleteMyAvatar: () =>
+      client.invoke(RPC_CHANNELS.admin.DELETE_MY_AVATAR),
+    adminUpdateMyEnterpriseMembershipName: (enterpriseId, name) =>
+      client.invoke(RPC_CHANNELS.admin.UPDATE_MY_ENTERPRISE_MEMBERSHIP_NAME, { enterpriseId, name }),
   }
 }

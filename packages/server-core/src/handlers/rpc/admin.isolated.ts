@@ -42,6 +42,7 @@ type StoredTokens = {
   userId: string
   username: string
   displayName?: string
+  avatarUrl?: string
   role?: string
   groupIds?: string[]
 }
@@ -2062,6 +2063,45 @@ describe('registerAdminHandlers', () => {
       } finally { await http.stop(true) }
     })
   }
+
+  it('POO-487 IDNC-09: VALIDATE writes back an avatar change and skips an identical identity', async () => {
+    const h = createHarness()
+    await h.login({ clientId: 'client-1', workspaceId: null, webContentsId: null }, 'admin', 'secret')
+    // The login receipt carries no avatar (pre-avatar server payload) → the
+    // store holds no avatarUrl field.
+    expect(managerState.tokens?.avatarUrl).toBeUndefined()
+
+    // The server now reports an avatar → ANY field difference still writes
+    // (same field-for-field discipline as displayName).
+    adminClientBehavior.validate = async () => ({
+      valid: true as const,
+      configVersion: 'config-v1',
+      user: {
+        id: 'user-1',
+        username: 'admin',
+        displayName: 'Admin User',
+        avatarUrl: 'https://cdn.example.com/a.png',
+        role: 'admin',
+        groupIds: [],
+      },
+    })
+    const setSpy = jest.spyOn(mockCredentialManager, 'setAdminTokens')
+    try {
+      const first = await h.validate({ clientId: 'client-1', workspaceId: null, webContentsId: null }) as { loggedIn?: boolean }
+      expect(first.loggedIn).toBe(true)
+      expect(setSpy).toHaveBeenCalledTimes(1)
+      expect(managerState.tokens?.avatarUrl).toBe('https://cdn.example.com/a.png')
+
+      // An identical verified identity must not rewrite the credential store
+      // (POO-415 skip extends to the avatar field).
+      setSpy.mockClear()
+      await h.validate({ clientId: 'client-1', workspaceId: null, webContentsId: null })
+      expect(setSpy).not.toHaveBeenCalled()
+      expect(managerState.tokens?.avatarUrl).toBe('https://cdn.example.com/a.png')
+    } finally {
+      setSpy.mockRestore()
+    }
+  })
 
   it('registers every admin channel', () => {
     const harness = createHarness()

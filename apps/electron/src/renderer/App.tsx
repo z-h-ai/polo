@@ -1,6 +1,8 @@
 import { ProductSpaceErrorScreen } from '@/components/product-space/ProductSpaceErrorScreen'
 import { ProductSpacePreparationScreen } from '@/components/product-space/ProductSpacePreparationScreen'
 import { ProductSpaceSelectScreen } from '@/components/product-space/ProductSpaceSelectScreen'
+import type { MeProfile } from '@polo-ai/shared/admin/me-profile'
+import { runLegacyNameMigration } from '@/lib/identity-migration'
 import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 import { i18n } from '@polo-ai/shared/i18n'
@@ -380,6 +382,10 @@ export default function App() {
     personalId: string | null
   }>({ accountId: null, activeId: null, personalId: null })
   const [setupNeeds, setSetupNeeds] = useState<SetupNeeds | null>(null)
+  // POO-487: may the CURRENT onboarding mount offer the 「怎么称呼你」 step?
+  // True only for the bootstrap-driven first-run entry above; every logout /
+  // kick / auth-failure / reset re-entry sets it false (G3: 存量不打扰).
+  const [identityStepAllowed, setIdentityStepAllowed] = useState(false)
   // Space-select gate logout: keeps the gate mounted (no error-screen flash)
   // while the trusted logout runs. Success flips to 'onboarding' inside
   // handleAdminLogout; failure stays here with the toast as the error face.
@@ -529,11 +535,11 @@ export default function App() {
   // because resetAccountScopedClientState bumps the epoch and would strand
   // the flag true forever.
   const aiConfigSyncInFlightRef = useRef(0)
-  const [currentAdminUser, setCurrentAdminUser] = useState<Pick<AdminStatusResult, 'userId' | 'username' | 'displayName'> | null>(null)
+  const [currentAdminUser, setCurrentAdminUser] = useState<Pick<AdminStatusResult, 'userId' | 'username' | 'displayName' | 'avatarUrl'> | null>(null)
   const currentAdminUserIdRef = useRef<string | null>(null)
   const currentAdminUserGenerationRef = useRef(0)
   const commitCurrentAdminUser = useCallback((
-    user: Pick<AdminStatusResult, 'userId' | 'username' | 'displayName'> | null,
+    user: Pick<AdminStatusResult, 'userId' | 'username' | 'displayName' | 'avatarUrl'> | null,
   ) => {
     const nextAccountId = user?.userId ?? null
     if (currentAdminUserIdRef.current !== nextAccountId) {
@@ -542,6 +548,91 @@ export default function App() {
     currentAdminUserIdRef.current = nextAccountId
     setCurrentAdminUser(user)
   }, [])
+  // POO-487: the account's self identity projection. One App-owned read feeds
+  // every display surface; edits publish through onMyProfileEdited.
+  const [myProfile, setMyProfile] = useState<MeProfile | null>(null)
+  const handleMyProfileEdited = useCallback((profile: MeProfile) => {
+    setMyProfile(profile)
+    // Keep the user receipt in sync so surfaces that read it directly
+    // (TopBar label, space-select gate) follow the edit immediately — the
+    // next validate write-back re-verifies the same values (IDNC-01/02).
+    setCurrentAdminUser(prev => (prev
+      ? { ...prev, displayName: profile.displayName, avatarUrl: profile.avatarUrl }
+      : prev))
+  }, [])
+  // POO-487: the one-shot 「称呼」→姓名 migration. On the first signed-in
+  // session of a launch: a non-empty legacy prefs.name on a machine whose
+  // server displayName is still empty is PATCHed to the server (fill-if-null,
+  // truncated to the server's 1–64 rule so a long legacy value cannot retry
+  // forever); after a successful PATCH — or when the server name is already
+  // set — prefs.name is cleared locally so it is never read again. A failed
+  // PATCH keeps the value for the next launch; nothing is surfaced.
+  const prefsNameMigrationRunRef = useRef(false)
+  useEffect(() => {
+    const accountId = currentAdminUser?.userId ?? null
+    if (!accountId || prefsNameMigrationRunRef.current) return
+    prefsNameMigrationRunRef.current = true
+    void (async () => {
+      try {
+        const result = await window.electronAPI.readPreferences()
+        const prefs = JSON.parse(result.content || '{}') as { name?: unknown }
+        const legacyName = typeof prefs.name === 'string' ? prefs.name : ''
+        // POO-487: fill-if-null PATCH + local retirement — the tested contract
+        // lives in identity-migration.ts; a failed PATCH retries next launch.
+        const outcome = await runLegacyNameMigration({
+          legacyName,
+          serverDisplayName: currentAdminUser?.displayName ?? null,
+          updateProfile: async displayName => {
+            const patched = await window.electronAPI.adminUpdateMyProfile(displayName)
+            if (patched.success) {
+              setMyProfile(patched.profile)
+              setCurrentAdminUser(prev => (prev
+                ? { ...prev, displayName: patched.profile.displayName, avatarUrl: patched.profile.avatarUrl }
+                : prev))
+            }
+            return patched
+          },
+          clearLegacyName: async () => {
+            await window.electronAPI.writePreferences(JSON.stringify({ name: '', updatedAt: Date.now() }))
+          },
+        })
+        if (outcome === 'patch-failed-retry-next-launch') {
+          // Allow the next signed-in launch to retry: reset for THIS account's
+          // next app start (the ref only guards one attempt per mount cycle).
+          prefsNameMigrationRunRef.current = false
+        }
+      } catch {
+        // Silent by contract — a failed migration retries on the next launch.
+        prefsNameMigrationRunRef.current = false
+      }
+    })()
+    // displayName is read ONCE per signed-in account on purpose: the migration
+    // is a one-shot per launch (a later receipt refresh must not re-trigger it;
+    // the ref + catch already own the retry discipline).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentAdminUser?.userId])
+
+  // Load (and reload after login/account change) the profile projection.
+  // Best-effort: a failed read keeps the previous state; surfaces fall back
+  // to the user receipt until the next successful read.
+  useEffect(() => {
+    const accountId = currentAdminUser?.userId ?? null
+    if (!accountId) {
+      setMyProfile(null)
+      return
+    }
+    let cancelled = false
+    window.electronAPI.adminGetMyProfile()
+      .then(result => {
+        if (cancelled || !result.success) return
+        if (currentAdminUser?.userId !== accountId) return
+        setMyProfile(result.profile)
+      })
+      .catch(() => {
+        // Identity display degrades to the login receipt; never surfaces.
+      })
+    return () => { cancelled = true }
+  }, [currentAdminUser?.userId])
   /**
    * A4 account-session epoch (P70-BOOT-03): bumped whenever the authenticated
    * session ends or is invalidated (auth failure, logout, reset). Async flows
@@ -1422,6 +1513,7 @@ export default function App() {
             userId: status.userId,
             username: status.username,
             displayName: status.displayName,
+            avatarUrl: status.avatarUrl,
           }
         : null
       // A different account receipt cannot inherit this authentication's completion.
@@ -1575,6 +1667,7 @@ export default function App() {
       if (isAdminAuthFailureResult(error as AdminErrorLike)) {
         invalidateProductSpaceDeepLinkRefresh()
         commitCurrentAdminUser(null)
+        setIdentityStepAllowed(false)
         setAppState('onboarding')
       } else {
         setAppState('space-error')
@@ -1664,6 +1757,8 @@ export default function App() {
     onAdminAuthenticated: adminAuthCompletion.start,
     onConfigSaved: refreshLlmConnections,
     initialSetupNeeds: setupNeeds || undefined,
+    // POO-487: the 「怎么称呼你」 step is a FIRST-RUN-only affordance (G3).
+    allowIdentityStep: identityStepAllowed,
   })
   const showAdminKicked = onboarding.showAdminKicked
   const handleAdminRelogin = onboarding.handleAdminRelogin
@@ -1676,6 +1771,7 @@ export default function App() {
       isFullyConfigured: false,
     })
     handleAdminRelogin(loginMessage)
+    setIdentityStepAllowed(false)
     setAppState('onboarding')
   }, [handleAdminRelogin])
 
@@ -1687,6 +1783,7 @@ export default function App() {
       isFullyConfigured: false,
     })
     showAdminKicked()
+    setIdentityStepAllowed(false)
     setAppState('onboarding')
   }, [showAdminKicked])
 
@@ -1755,6 +1852,8 @@ export default function App() {
     const needs = await window.electronAPI.getSetupNeeds()
     if (!needs.isFullyConfigured) {
       setSetupNeeds(needs)
+      // POO-487: an already-signed-in config pass is NOT a new-user flow.
+      setIdentityStepAllowed(false)
       setAppState('onboarding')
       return
     }
@@ -1860,6 +1959,7 @@ export default function App() {
             userId: validation.user.id,
             username: validation.user.username,
             displayName: validation.user.displayName,
+            avatarUrl: validation.user.avatarUrl,
           }
           if (currentAdminUserIdRef.current !== signedInUser.userId) {
             invalidateProductSpaceDeepLinkRefresh()
@@ -1871,6 +1971,10 @@ export default function App() {
         setSetupNeeds(needs)
 
         if (needs.needsAdminLogin) {
+          // POO-487: the fresh first-run onboarding is the ONLY path that may
+          // offer the 「怎么称呼你」 step; every re-entry (logout / kick /
+          // auth failure) resets the allowance below before re-entering.
+          setIdentityStepAllowed(true)
           setAppState('onboarding')
           return
         }
@@ -4112,6 +4216,7 @@ export default function App() {
       })
       // Reset onboarding hook state
       onboarding.reset()
+      setIdentityStepAllowed(false)
       setAppState('onboarding')
       setShowResetDialog(false)
     } catch (error) {
@@ -4183,6 +4288,7 @@ export default function App() {
         isFullyConfigured: false,
       })
       handleAdminRelogin()
+      setIdentityStepAllowed(false)
       setAppState('onboarding')
     } catch (error) {
       console.error('Admin logout failed:', error)
@@ -4297,6 +4403,8 @@ export default function App() {
     refreshAdminEntries,
     onEnterpriseCreated,
     currentAdminUser,
+    myProfile,
+    onMyProfileEdited: handleMyProfileEdited,
     onAdminLogout: handleAdminLogout,
     refreshLlmConnections,
     pendingPermissions,
@@ -4633,7 +4741,12 @@ export default function App() {
               activeProductSpaceId={productSpace.activeProductSpaceId}
               selectionSource={productSpace.spaceSelectionSource ?? 'fresh'}
               account={currentAdminUser
-                ? { displayName: currentAdminUser.displayName ?? '', username: currentAdminUser.username ?? '' }
+                ? {
+                    displayName: currentAdminUser.displayName ?? '',
+                    username: currentAdminUser.username ?? '',
+                    avatarUrl: currentAdminUser.avatarUrl,
+                    maskedPhone: myProfile?.phoneMasked ?? null,
+                  }
                 : null}
               submitting={productSpace.pendingSwitch !== null || isLoggingOutFromSpaceSelect}
               onConfirm={handleSpaceSelectConfirm}
@@ -4704,6 +4817,7 @@ export default function App() {
             onStartBrowserLogin={() => { void onboarding.handleAdminBrowserLogin() }}
             onAdminRelogin={onboarding.handleAdminRelogin}
             onResetCredentialStore={onboarding.handleResetCredentialStore}
+            onProfileNameSubmit={onboarding.handleProfileNameSubmit}
             onSubmitLocalModel={onboarding.handleSubmitLocalModel}
             onStartOAuth={onboarding.handleStartOAuth}
             onFinish={onboarding.handleFinish}

@@ -68,6 +68,7 @@ import {
   readHomeOnboardingState,
 } from '@/lib/home-onboarding'
 import { formatHomeGreetingName, greetingKeyForHour } from '@/lib/home-greeting'
+import { useSelfIdentity } from '@/hooks/useSelfIdentity'
 import { CONNECTOR_APP_DEFINITION } from '../../../shared/tab-browser-types'
 import { countProjectVisibleSessions, resolveProjectLastSession, type ProjectLastSession } from '@/lib/project-last-session'
 import { formatHomeRelativeTime } from '@/lib/relative-time'
@@ -602,6 +603,10 @@ export function HomePage({ onEnterProject }: {
   // source the TopBar account menu reads.
   const appShellContext = useOptionalAppShellContext()
   const settingsNavigationAvailable = appShellContext !== null
+  // POO-487: greeting = personal-context display chain (displayName → masked
+  // phone); never the username (乱码退场).
+  const selfIdentity = useSelfIdentity()
+  const homeGreetingName = selfIdentity.personalLabel
   // POO-205 C9 (R12): the reconciliation needs the jotai store (tab atoms)
   // and the workspace scope (the per-project last-selected cleanup). Read
   // once at the top; the successful directory read below is the authority.
@@ -1968,9 +1973,9 @@ export function HomePage({ onEnterProject }: {
           >
             {formatHomeGreetingName(
               t(greetingKeyForHour(new Date().getHours())),
-              appShellContext?.currentAdminUser?.displayName
-                || appShellContext?.currentAdminUser?.username
-                || '',
+              // POO-487: the greeting is a personal-context surface — the
+              // chain is displayName → masked phone; never the username.
+              homeGreetingName,
               i18n.language,
             )}
           </h1>

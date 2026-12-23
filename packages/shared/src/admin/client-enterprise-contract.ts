@@ -333,14 +333,17 @@ export const clientColleagueProjectStateSchema = z.enum([
 ]);
 export type ClientColleagueProjectState = z.infer<typeof clientColleagueProjectStateSchema>;
 
-/** The directory NEVER carries a contact field, a username or an avatar URL:
- * the client renders a localized placeholder for a missing name and a
- * first-letter avatar for the always-null image. */
+/** The directory NEVER carries a contact field or a username: the client
+ * renders a localized placeholder for a missing name and a first-letter
+ * avatar when the image is missing. POO-487: `avatarUrl` opens up from a
+ * hard null to `string|null` — a PATH-style URL resolved via session bearer;
+ * null = first-letter fallback. Old servers that omit the field still parse
+ * (reads as null). */
 export const clientColleagueOptionSchema = z
   .object({
     userId: uuidSchema,
     displayName: z.string().nullable(),
-    avatarUrl: z.null(),
+    avatarUrl: z.string().nullable().catch(null),
     projectState: clientColleagueProjectStateSchema,
   })
   .strict();
@@ -376,7 +379,9 @@ export const clientCollaborationRosterMemberSchema = z
   .object({
     userId: uuidSchema,
     displayName: z.string().nullable(),
-    avatarUrl: z.null(),
+    // POO-487: opened from a hard null — old servers that omit the field
+    // still parse (reads as null).
+    avatarUrl: z.string().nullable().catch(null),
     role: clientMemberRoleSchema,
     isSelf: z.boolean(),
   })

@@ -56,7 +56,7 @@ const SCOPE = {
 }
 
 function member(accountId: string, name: string, role: 'owner' | 'manager' | 'member') {
-  return { accountId, displayName: name, role, createdAt: '2026-11-08T00:00:00.000Z' }
+  return { accountId, displayName: name, role, createdAt: '2026-11-08T00:00:00.000Z', avatarUrl: null }
 }
 
 function rosterResponse(overrides: Partial<ListProjectMembersResponse> = {}): ListProjectMembersResponse {

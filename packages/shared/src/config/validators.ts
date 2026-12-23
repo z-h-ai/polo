@@ -416,17 +416,10 @@ export function validatePreferences(): ValidationResult {
   } else {
     const prefs = result.data;
 
-    // Warn about missing recommended fields
-    if (!prefs.name) {
-      warnings.push({
-        file: 'preferences.json',
-        path: 'name',
-        message: 'User name is not set',
-        severity: 'warning',
-        suggestion: 'Setting a name helps personalize agent responses',
-      });
-    }
-
+    // Warn about missing recommended fields.
+    // POO-487: prefs.name is retired — the user's name is account data
+    // (server displayName / membership names), so a missing local `name` is
+    // neither a warning nor a recommendation anymore.
     if (!prefs.timezone) {
       warnings.push({
         file: 'preferences.json',

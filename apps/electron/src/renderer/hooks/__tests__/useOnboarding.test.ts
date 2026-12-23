@@ -499,7 +499,7 @@ function makeDeferred<T>() {
 }
 
 function adminUser(id: string): AdminUser {
-  return { id, username: id, displayName: null, role: 'admin', groupIds: [] }
+  return { id, username: id, displayName: null, avatarUrl: null, role: 'admin', groupIds: [] }
 }
 
 const ADMIN_SETUP_NEEDS: SetupNeeds = {
@@ -536,6 +536,132 @@ function renderAdminLoginHooks(
     onConfigSaved: handlers.onConfigSaved,
   }))
 }
+
+// ============================================================
+// POO-487 IDNC-06: 「怎么称呼你」 identity step
+// ============================================================
+
+function readyPollUser(overrides: Partial<AdminUser> = {}): AdminUser {
+  return { ...adminUser('user-a'), ...overrides }
+}
+
+function browserLoginApi(user: AdminUser): Record<string, unknown> {
+  return {
+    openUrl: async () => {},
+    adminDesktopLoginInit: async () => ({
+      success: true as const,
+      flowId: 'flow_'.padEnd(43, 'a'),
+      pollToken: 'poll_'.padEnd(43, 'b'),
+      authorizeUrl: 'https://admin.example.com/authorize?flow=f',
+      pollIntervalMs: 1000,
+      expiresAt: new Date(Date.now() + 5 * 60_000).toISOString(),
+    }),
+    adminDesktopLoginPoll: async () => ({ success: true as const, status: 'ready' as const, user }),
+  }
+}
+
+describe('POO-487 IDNC-06 identity step', () => {
+  afterEach(() => {
+    cleanup()
+  })
+
+  it('a fresh first-run onboarding with a NAMELESS account routes to profile-name and defers the completion', async () => {
+    const profileUpdates: string[] = []
+    installElectronApi({
+      ...browserLoginApi(readyPollUser({ displayName: null })),
+      adminUpdateMyProfile: async (displayName: string) => {
+        profileUpdates.push(displayName)
+        return { success: true as const, profile: { displayName, avatarUrl: null, phoneMasked: null, spaces: [] } }
+      },
+    })
+    const onAdminAuthenticated = mock((_intent: { accountId: string; isCurrent: () => boolean }) => {})
+    const { result } = renderHook(() => useOnboarding({
+      onComplete: () => {},
+      onAdminAuthenticated,
+      initialSetupNeeds: ADMIN_SETUP_NEEDS,
+      allowIdentityStep: true,
+    }))
+    await act(async () => { await result.current.handleAdminBrowserLogin() })
+    // The handoff did NOT run — the wizard parked on the name step instead.
+    expect(result.current.state.step).toBe('profile-name')
+    expect(onAdminAuthenticated).not.toHaveBeenCalled()
+
+    // Filling the name PATCHes fire-and-forget and completes the deferred
+    // auth handoff.
+    await act(async () => { result.current.handleProfileNameSubmit('  王小工 ') })
+    expect(profileUpdates).toEqual(['王小工'])
+    expect(onAdminAuthenticated).toHaveBeenCalledTimes(1)
+    expect(onAdminAuthenticated.mock.calls[0]![0].accountId).toBe('user-a')
+  }, 20_000)
+
+  it('skipping (or a blank input) completes without a PATCH', async () => {
+    const profileUpdates: string[] = []
+    installElectronApi({
+      ...browserLoginApi(readyPollUser({ displayName: null })),
+      adminUpdateMyProfile: async (displayName: string) => {
+        profileUpdates.push(displayName)
+        return { success: true as const, profile: { displayName, avatarUrl: null, phoneMasked: null, spaces: [] } }
+      },
+    })
+    const onAdminAuthenticated = mock((_intent: { accountId: string; isCurrent: () => boolean }) => {})
+    const { result } = renderHook(() => useOnboarding({
+      onComplete: () => {},
+      onAdminAuthenticated,
+      initialSetupNeeds: ADMIN_SETUP_NEEDS,
+      allowIdentityStep: true,
+    }))
+    await act(async () => { await result.current.handleAdminBrowserLogin() })
+    expect(result.current.state.step).toBe('profile-name')
+    await act(async () => { result.current.handleProfileNameSubmit(null) })
+    expect(profileUpdates).toEqual([])
+    expect(onAdminAuthenticated).toHaveBeenCalledTimes(1)
+  }, 20_000)
+
+  it('a FAILED name PATCH never blocks entering the app (静默略过)', async () => {
+    installElectronApi({
+      ...browserLoginApi(readyPollUser({ displayName: null })),
+      adminUpdateMyProfile: async () => ({ success: false as const, errorCode: 'SERVER_ERROR', message: 'no' }),
+    })
+    const onAdminAuthenticated = mock((_intent: { accountId: string; isCurrent: () => boolean }) => {})
+    const { result } = renderHook(() => useOnboarding({
+      onComplete: () => {},
+      onAdminAuthenticated,
+      initialSetupNeeds: ADMIN_SETUP_NEEDS,
+      allowIdentityStep: true,
+    }))
+    await act(async () => { await result.current.handleAdminBrowserLogin() })
+    await act(async () => { result.current.handleProfileNameSubmit('王小工') })
+    expect(onAdminAuthenticated).toHaveBeenCalledTimes(1)
+  }, 20_000)
+
+  it('an account that already has a name NEVER sees the step (G3 存量不打扰)', async () => {
+    installElectronApi(browserLoginApi(readyPollUser({ displayName: '王工' })))
+    const onAdminAuthenticated = mock((_intent: { accountId: string; isCurrent: () => boolean }) => {})
+    const { result } = renderHook(() => useOnboarding({
+      onComplete: () => {},
+      onAdminAuthenticated,
+      initialSetupNeeds: ADMIN_SETUP_NEEDS,
+      allowIdentityStep: true,
+    }))
+    await act(async () => { await result.current.handleAdminBrowserLogin() })
+    expect(result.current.state.step).toBe('admin-login')
+    expect(onAdminAuthenticated).toHaveBeenCalledTimes(1)
+  }, 20_000)
+
+  it('without the first-run allowance (re-login/kick paths) the step never appears', async () => {
+    installElectronApi(browserLoginApi(readyPollUser({ displayName: null })))
+    const onAdminAuthenticated = mock((_intent: { accountId: string; isCurrent: () => boolean }) => {})
+    const { result } = renderHook(() => useOnboarding({
+      onComplete: () => {},
+      onAdminAuthenticated,
+      initialSetupNeeds: ADMIN_SETUP_NEEDS,
+      allowIdentityStep: false,
+    }))
+    await act(async () => { await result.current.handleAdminBrowserLogin() })
+    expect(result.current.state.step).toBe('admin-login')
+    expect(onAdminAuthenticated).toHaveBeenCalledTimes(1)
+  }, 20_000)
+})
 
 describe('admin login session fencing (hook)', () => {
   afterEach(() => {

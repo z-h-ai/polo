@@ -374,6 +374,8 @@ import type {
   MemberMembership,
   OriginalCircleOrder,
 } from '@polo-ai/shared/admin/member-circles'
+// POO-487: self-identity projection (/api/me/profile).
+import type { MeProfile } from '@polo-ai/shared/admin/me-profile'
 export type {
   MemberCircleCheckoutResult,
   MemberCircleLeaveMembership,
@@ -620,7 +622,14 @@ export interface AdminStatusResult {
   userId: string | null
   username: string | null
   displayName: string | null
+  /** POO-487: account avatar URL (null = initials block). */
+  avatarUrl: string | null
 }
+
+/** POO-487: shared failure envelope of the self-identity RPC wrappers. */
+export type MeProfileRpcResult<T extends object> =
+  | ({ success: true } & T)
+  | { success: false; errorCode: string; message: string }
 
 export type AdminSyncConnectionsResult =
   | { success: true; configVersion: string; connectionCount: number; defaultConnection: string | null }
@@ -1114,6 +1123,16 @@ export interface ElectronAPI {
     organizationId: string,
     options?: { force?: boolean },
   ): Promise<AppCatalogSyncResult>
+  // POO-487: self identity — the subject is always the trusted Admin session;
+  // every edit returns the fresh profile projection.
+  adminGetMyProfile(): Promise<MeProfileRpcResult<{ profile: MeProfile }>>
+  adminUpdateMyProfile(displayName: string): Promise<MeProfileRpcResult<{ profile: MeProfile }>>
+  adminUploadMyAvatar(bytes: Uint8Array, mime: 'image/jpeg' | 'image/png' | 'image/webp'): Promise<MeProfileRpcResult<{ avatarUrl: string | null }>>
+  /** POO-487: fetch avatar BYTES for a path-style avatarUrl (session bearer);
+   * the renderer turns them into a local object URL — never a direct <img src>. */
+  adminFetchAvatarImage(path: string): Promise<MeProfileRpcResult<{ bytes: Uint8Array; mime: string | null }>>
+  adminDeleteMyAvatar(): Promise<MeProfileRpcResult<{ avatarUrl: string | null }>>
+  adminUpdateMyEnterpriseMembershipName(enterpriseId: string, name: string): Promise<MeProfileRpcResult<{ profile: MeProfile }>>
   creatorAppPublish(input: {
     organizationId: string
     name: string
