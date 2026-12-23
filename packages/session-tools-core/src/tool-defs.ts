@@ -1142,6 +1142,7 @@ Examples:
 - \`suggest 点击「登录」\` — ask the fast decider to locate a planned sub-step (read-only suggestion; verify then run the command yourself)
 - \`snapshot\`
 - \`find login button\` — search elements by keyword
+- \`read\` / \`read @e12\` — read-only visible text of the page or one element (never asks; prefer it for reading long content, and only run \`evaluate\` when reading alone cannot get what you need)
 - \`click @e12\`
 - \`click-at 350 200\` — click at pixel coordinates (for canvas elements)
 - \`fill @e5 user@example.com\`

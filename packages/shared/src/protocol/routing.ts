@@ -887,11 +887,14 @@ export const REMOTE_ELIGIBLE_CHANNELS = new Set<string>([
   // permissions — workspace permissions. POO-425 U9: remembered grants are
   // persisted on the server that owns the session (a remote workspace keeps
   // its own remembered-grants.json), so list/delete must run there — same
-  // routing class as sessions.RESPOND_TO_PERMISSION.
+  // routing class as sessions.RESPOND_TO_PERMISSION. POO-474: the website/
+  // localSite rows of the same store (settings「网站」group) follow.
   RPC_CHANNELS.permissions.GET_DEFAULTS,
   RPC_CHANNELS.permissions.DEFAULTS_CHANGED,
   RPC_CHANNELS.permissions.LIST_REMEMBERED_GRANTS,
   RPC_CHANNELS.permissions.DELETE_REMEMBERED_GRANT,
+  RPC_CHANNELS.permissions.LIST_WEBSITE_GRANTS,
+  RPC_CHANNELS.permissions.DELETE_WEBSITE_GRANT,
 
   // skills — skill content per-workspace (not openEditor/openFinder which are local OS)
   RPC_CHANNELS.skills.GET,

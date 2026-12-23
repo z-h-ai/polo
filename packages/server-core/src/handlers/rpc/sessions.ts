@@ -836,20 +836,40 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
     'goalEnd',
   ])
 
-  // Session commands - consolidated handler for session operations
-  server.handle(RPC_CHANNELS.sessions.COMMAND, async (
-    ctx,
-    sessionId: string,
-    command: import('@polo-ai/shared/protocol').SessionCommand
-  ) => {
-    assertSessionScopeAllowed(sessionManager, sessionId, resolveCallerWorkspaceId(ctx))
-    // R38-3: post-authorization CAS before any command executes.
-    const commandScopeToken = captureCompleteTrustedSessionScopeToken(resolveCallerWorkspaceId(ctx))
-    assertSessionScopeTokenCurrent(commandScopeToken)
-    if (OFFLINE_MUTATING_COMMANDS.has(command.type)) {
-      assertOnlineBusinessSurface()
-    }
-    switch (command.type) {
+    // Session commands - consolidated handler for session operations
+    server.handle(RPC_CHANNELS.sessions.COMMAND, async (
+      ctx,
+      sessionId: string,
+      command: import('@polo-ai/shared/protocol').SessionCommand
+    ) => {
+      // [leak fix] P1-3: clearActiveViewing is allowed through BEFORE the
+      // session-scope assertion — the token CAS is safe by construction
+      // (scoped to the token's own binding, no session lookup needed) and the
+      // session may legitimately have been deleted while its view stayed
+      // registered. The workspace-context guard below still applies.
+      if (command.type === 'clearActiveViewing') {
+        const activeWorkspaceId = ctx.workspaceId
+          ?? (
+            ctx.webContentsId === null
+              ? null
+              : deps.windowManager?.getWorkspaceForWindow(ctx.webContentsId) ?? null
+          )
+        if (!activeWorkspaceId || command.workspaceId !== activeWorkspaceId) {
+          throw Object.assign(
+            new Error('Active session does not belong to the RPC client workspace'),
+            { code: 'workspace_context_mismatch' },
+          )
+        }
+        return sessionManager.clearActiveViewingSession(command.token, command.sessionId, command.workspaceId)
+      }
+      assertSessionScopeAllowed(sessionManager, sessionId, resolveCallerWorkspaceId(ctx))
+      // R38-3: post-authorization CAS before any command executes.
+      const commandScopeToken = captureCompleteTrustedSessionScopeToken(resolveCallerWorkspaceId(ctx))
+      assertSessionScopeTokenCurrent(commandScopeToken)
+      if (OFFLINE_MUTATING_COMMANDS.has(command.type)) {
+        assertOnlineBusinessSurface()
+      }
+      switch (command.type) {
       case 'flag':
         return sessionManager.flagSession(sessionId)
       case 'unflag':
@@ -874,14 +894,6 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
                 ? null
                 : deps.windowManager?.getWorkspaceForWindow(ctx.webContentsId) ?? null
             )
-          // POO-467 (M1 review): capture the workspace viewing generation
-          // BEFORE the awaited read — a clear landing during the await bumps
-          // it, and the post-await bind must then abandon instead of
-          // resurrecting a binding the user already cleared. The per-session
-          // clear epoch is captured at the same point: a first-entry clear
-          // (nothing bound yet) is a no-op the generation misses.
-          const viewingGeneration = sessionManager.getActiveViewingGeneration(command.workspaceId)
-          const viewingClearEpoch = sessionManager.getActiveViewingClearEpoch(command.workspaceId, sessionId)
           const session = await sessionManager.getSession(sessionId)
           // R39-3: post-await CAS — revalidate the entry token after the
           // awaited session read and BEFORE any binding or mutation.
@@ -896,18 +908,48 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
               { code: 'workspace_context_mismatch' },
             )
           }
-          // POO-467 (M1 review): both fences were captured before the await —
-          // a mismatch means a clear (effective or no-op) landed in between
-          // and the stale set must NOT re-bind.
-          const bound = sessionManager.setActiveViewingSession(
-            sessionId, command.workspaceId, viewingGeneration, viewingClearEpoch,
+          // 整合修复二轮 (A: attention requires a focus source): hand the
+          // window claim to the registration ONLY when this host actually
+          // wires focus — its windowManager recognizes the webContentsId and
+          // its focus/blur/closed transitions push sessionManager
+          // .setWindowFocused (the Electron main bootstrap). A claim from a
+          // host with no focus source (the remote server: windowManager
+          // undefined; an unrecognized window id) would never receive a
+          // focus push, so the attention layer would read that token as
+          // never-watched and every completion would ring as fake unread —
+          // such registrations keep the legacy "registered = viewed"
+          // semantics instead.
+          const attentionWindowId = ctx.webContentsId != null
+            && deps.windowManager?.getWindowByWebContentsId(ctx.webContentsId) != null
+            ? ctx.webContentsId
+            : null
+          // Track which session user is actively viewing (shell-owned token
+          // registration, for unread state machine + viewing-leave ownership).
+          // POO-467 merge note: main's generation/epoch fences were the CAS of
+          // its per-workspace single binding; the token model supersedes them —
+          // each view's registration carries its own fresh token and the CAS
+          // clear resolves per-token, so a stale set cannot resurrect a
+          // cleared binding (same-view events are ordered per client).
+          // POO-467 整合修复: the caller's webContentsId rides along as the
+          // token's OWNING WINDOW — the bell's attention layer (失焦＝不看了)
+          // requires it to hold focus; the ownership return chain never reads
+          // it.
+          const registered = sessionManager.setActiveViewingSession(
+            sessionId,
+            command.workspaceId,
+            command.token,
+            attentionWindowId,
           )
-          // POO-467 (nit review): the server-owned client binding (the
-          // authority used by session-scoped mutations such as Creator Skill
-          // installation) only follows an EFFECTIVE bind — an abandoned stale
-          // set must not pin this client to the session it was leaving.
-          if (bound) bindClientActiveSession(ctx.clientId, activeWorkspaceId, sessionId)
-          return bound
+          // 整合修复二轮 (C: 墓碑门控 client 绑定): this server-owned client
+          // binding is the authority used by session-scoped mutations such as
+          // Creator Skill installation. It follows the registration ONLY when
+          // the registration took effect — a tombstoned set (a late replay of
+          // an already-cleared token arriving through the await window above)
+          // bound nothing in the session layer and must not drag the client
+          // binding off the successor session either (the exact defect main
+          // fixed in 7b9996272 for main's single-binding model).
+          if (registered) bindClientActiveSession(ctx.clientId, activeWorkspaceId, sessionId)
+          return registered
         }
       case 'setPermissionMode':
         return sessionManager.setSessionPermissionMode(sessionId, command.mode)
@@ -974,12 +1016,13 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
         return sessionManager.goalResume(sessionId)
       case 'goalEnd':
         return sessionManager.goalEnd(sessionId)
-      // POO-467 (A5): the window/panel STOPPED looking at this session
-      // (unmount / blur). Clears the per-workspace active-viewing binding
-      // only when it still points at this session — never clobbers a newer
-      // binding. Read-state only; safe offline.
-      case 'clearActiveViewing':
-        return sessionManager.clearActiveViewingSessionFor(sessionId, command.workspaceId)
+      // POO-467 (A5): `clearActiveViewing` never reaches this switch — the
+      // token-CAS early intercept above handles it BEFORE the session-scope
+      // assertion (P1-3: the session may legitimately have been deleted while
+      // its view stayed registered), which also narrows the command union here.
+      // The A5 clear semantics live in that intercept (per-token CAS — a newer
+      // binding is never clobbered, read-state only, safe offline) and in the
+      // server-side clearActiveViewingSessionFor.
       default: {
         const _exhaustive: never = command
         throw new Error(`Unknown session command: ${JSON.stringify(command)}`)

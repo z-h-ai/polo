@@ -11,7 +11,7 @@
  * - `project` → the request's `rememberKey` is upserted into the persistent
  *   remembered-grants store under the bound scope; when the scope is absent
  *   or the write FAILS the answer falls back to the session-level write and
- *   a debug line explains why (「以后都不再问」 never silently loses the
+ *   a debug line explains why (「始终允许」 never silently loses the
  *   「这次对话都允许」 semantics);
  * - `deny`  → nothing is remembered (spec rule 07 — refusals are one-shot,
  *   the guidance text carries the 「don't touch it again」 instruction).
@@ -105,7 +105,7 @@ export interface ApplyPermissionDecisionInput {
   /** The renderer's answer. */
   allowed: boolean;
   alwaysAllow: boolean;
-  /** 「以后都不再问」 rides here (host-validated). */
+  /** 「始终允许」 rides here (host-validated). */
   options?: PermissionResponseOptions;
 
   // ---- the request being answered (the backend's pending entry) ----
@@ -117,7 +117,7 @@ export interface ApplyPermissionDecisionInput {
   folderKeys?: string[];
   /** Which remember levels the card offered. Absent = legacy shape: nothing is remembered. */
   grant?: PermissionGrantOptions;
-  /** What 「以后都不再问」 would write into the project store. */
+  /** What 「始终允许」 would write into the project store. */
   rememberKey?: Omit<RememberedGrant, 'createdAt'>;
 
   // ---- stores ----

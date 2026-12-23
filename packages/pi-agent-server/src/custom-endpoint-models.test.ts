@@ -70,10 +70,13 @@ describe('buildCustomEndpointModelDef', () => {
     expect(model.contextWindow).toBe(262_144)
   })
 
-  it('resolves maxTokens from the supplemental output table and falls back to 8192', () => {
+  it('resolves maxTokens from the supplemental output table and falls back to 32000 (POO-479)', () => {
     expect(buildCustomEndpointModelDef('deepseek-flash', { supportsImages: true }).maxTokens).toBe(65_536)
     expect(buildCustomEndpointModelDef('glm-5.3-flash').maxTokens).toBe(131_072)
-    expect(buildCustomEndpointModelDef('some-unknown-model').maxTokens).toBe(8_192)
+    // POO-479 unit 1: an out-of-table model starts at the 32000 the SDK used
+    // to hard-cap every request at (never back at 8192) — the registered
+    // value, the wire value and the billing reservation must agree.
+    expect(buildCustomEndpointModelDef('some-unknown-model').maxTokens).toBe(32_000)
   })
 })
 

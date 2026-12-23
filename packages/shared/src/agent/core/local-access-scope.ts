@@ -149,7 +149,7 @@ export interface LocalAccessTarget {
   /**
    * POO-425 (H1): the grant root is a SHARED parent directory (an app-data
    * catalog parent, the project-files root or one space directory) — the card
-   * stays session-scoped, never persistable (「以后都不再问」一次会覆盖所有应用
+   * stays session-scoped, never persistable (「始终允许」一次会覆盖所有应用
    * /所有项目). Session memory still applies: its keys are exact paths.
    */
   parentDir?: boolean;

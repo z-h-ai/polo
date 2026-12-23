@@ -23,6 +23,8 @@
     "paths": {
       "@/*": ["src/renderer/*"],
       "@config/*": ["../../packages/shared/src/config/*"],
+      "@polo-ai/core": ["../../packages/core/src/index.ts"],
+      "@polo-ai/core/*": ["../../packages/core/src/*"],
       "@polo-ai/shared": ["../../packages/shared/src/index.ts"],
       "@polo-ai/shared/*": ["../../packages/shared/src/*"],
       "@polo-ai/server-core": ["../../packages/server-core/src/index.ts"],

@@ -2,6 +2,11 @@ import {appendBrowserActionAudit} from '@polo-ai/shared/sessions/browser-action-
 import {BrowserActionAuthorization,BrowserActionNotDispatched,type BrowserActionScope,type BrowserActionConfirmation} from '@polo-ai/shared/agent/browser-action-authorization'
 import {readBrowserPolicy} from '../runtime/browser-policy'
 import { MANAGED_TOOL_UNSUPPORTED } from '../../../shared/src/agent/tool-execution-policy'
+// POO-479 unit 4 review (plan §7 rulings ⑥⑦): the shared rollback flags gate
+// the main-process no-motion watchdog, and the 30s deadline lives beside them
+// (single definition for worker and main process; the worker params file is
+// outside server-core's import reach).
+import { NO_MOTION_RESEND_TIMEOUT_MS, TURN_RUNTIME_FLAGS } from '../../../shared/src/turn-runtime-flags'
 import { CliExecutionAuthority } from './cli-execution-authority'
 import { copySessionContentDirsForBranch } from './branch-session-files'
 import type { EventSink, RpcServer } from '@polo-ai/server-core/transport'
@@ -18,7 +23,10 @@ import { RemoteBrowserPaneManager } from './RemoteBrowserPaneManager'
 import { createBrowserWindowLifecycleFns } from './browser-window-lifecycle'
 // POO-378 U6: session-scoped "always allow" grants + the pure wiring helpers
 // (settled-reason notice, unattended guard, permission-mode resolution).
-import { BrowserLocalSessionGrants, requiresInteractiveConfirmation, resolveBrowserPermissionMode, settleReasonNoticeKey } from './browser-local-grants'
+import { BrowserAuthorizationGrants, BrowserLocalSessionGrants, createLocalSiteForeverGrantHost, createWebsiteGrantHints, requiresInteractiveConfirmation, resolveBrowserPermissionMode, settleReasonNoticeKey } from './browser-local-grants'
+// POO-472: the persistent FOREVER level of the remembered website grants
+// (「始终允许」) — the same store the project/workspace settings use.
+import { rememberedGrantsStore } from '@polo-ai/shared/agent/core/remembered-grants-store'
 import {
   gateBrowserControlFn,
   gateBrowserPaneFns,
@@ -289,6 +297,7 @@ import { DEFAULT_CLOSED_STATUS_IDS, TaskSubscriptionManager, loadTaskChains, tra
 import { buildBackendRuntimeSignature, buildRestartRequiredSignature, filterAttachmentsForModelInput } from './runtime-config'
 import { hydrateStoredPathAttachmentBytes } from './attachment-model-input'
 import { startTurnTiming, type TurnTimingExitKind, type TurnTimingStopReason, type TurnTimingTracker } from './turn-timing'
+import { sanitizeLastStopTail } from './last-stop-sanitize'
 
 // Import from server-core domain utilities
 import { sanitizeForTitle, shouldActivateBrowserOverlay, normalizeBrowserToolName, rollbackFailedBranchCreation, releaseBrowserOwnershipOnForcedStop } from '@polo-ai/server-core/domain'
@@ -429,6 +438,12 @@ const MAX_ADMIN_REMEMBER_MINUTES = 60
 const MAX_ANNOTATIONS_PER_MESSAGE = 200
 const MAX_ANNOTATION_JSON_BYTES = 32 * 1024
 
+// POO-467 整合修复: the late-set tombstone is a bounded LRU — 200 dead
+// registrations is far beyond any real leave/rebind burst (one chat view
+// change mints exactly one token), so an evicted entry means the token is
+// minutes-old history, not a live race.
+const VIEWING_TOKEN_TOMBSTONE_CAP = 200
+
 // Window during which fs.watch metadata-revert events from our own atomic write
 // are ignored, so the watcher does not roll back the in-memory mutation we
 // just persisted. See onSessionMetadataChange.
@@ -445,7 +460,7 @@ const PLAN_APPROVAL_MESSAGE = 'Plan approved, please execute.'
 // ============================================================================
 // POO-134: Goal state — one authoritative server-side controller per session.
 // ============================================================================
-import { GOAL_VERIFICATION_MAX_FILE_CHARS, buildGoalProjection, GoalController, resolveEvidenceBase, resolveEvidenceInputPath, sha256Hex, summarizeGoalFactInput, type GoalControllerHost, type GoalRuntimeState, type GoalTurnBinding } from './goal-controller'
+import { GOAL_VERIFICATION_MAX_FILE_CHARS, buildGoalProjection, GoalController, resolveEvidenceBase, resolveEvidenceInputPath, sha256Hex, summarizeGoalFactInput, type GoalControllerHost, type GoalRuntimeState, type GoalTurnBinding, type LastSystemStop } from './goal-controller'
 import { GOAL_UPDATE_TOOL_NAME, parseGoalUpdateReportPayload, type GoalUpdateReport } from '@polo-ai/session-tools-core'
 import type { GoalProjection, GoalRecord } from '@polo-ai/shared/protocol'
 import { isGoalRunning, isGoalTerminal } from '@polo-ai/shared/protocol'
@@ -1137,6 +1152,17 @@ interface ManagedSession {
    */
   sessionMigrating?: boolean
   agent: AgentInstance | null  // Lazy-loaded - null until first message
+  /**
+   * [fix-agent-subprocess-leak] Runtime-only: set when the session's LAST
+   * viewing registration moved off it (a viewing-leave boundary). The
+   * turn-end boundary hands the runtime back ONLY for marked sessions —
+   * sessions never viewed at all (Edit Popover, automation, Goal
+   * continuations, background tasks, no-focus drivers) are never
+   * turn-end-disposed, so cross-turn runtime reuse is preserved everywhere.
+   * Cleared when the user re-registers a viewing token for the session, or
+   * when the hand-back actually runs.
+   */
+  agentOrphanedByViewingLeave?: boolean
   messages: Message[]
   isProcessing: boolean
   /** Set when user requests stop - allows event loop to drain before clearing isProcessing */
@@ -1289,6 +1315,41 @@ interface ManagedSession {
   lastFinalMessageId?: string
   // Turn baseline: last final assistant message ID at turn start (runtime-only, not persisted)
   turnStartFinalMessageId?: string
+  // POO-479 unit 4 — no-motion watchdog (plan Q6). Armed from the turn's
+  // `prompt_dispatched` (pi-agent.ts enqueues it right after writing the
+  // prompt); ANY later event cancels it; at NO_MOTION_RESEND_TIMEOUT_MS an
+  // un-started turn replays its original user message once, then ends
+  // no_response. Runtime-only, one per session (one turn at a time).
+  noMotionWatch?: {
+    timer: ReturnType<typeof setTimeout>
+    messageId?: string
+    message: string
+    attachments?: FileAttachment[]
+    storedAttachments?: StoredAttachment[]
+    options?: SendMessageOptions
+  }
+  // POO-479 unit 4 review (plan §7 ruling ⑦): the turn's「已开始」latch.
+  // Set by the worker's `polo_turn_status{phase:'started'}` (or the
+  // adapter's belt-and-suspenders first-output signal) reaching this loop;
+  // while set, the watchdog never re-arms and never fires for THIS turn —
+  // silence after the request was issued belongs to the worker's own
+  // first-event watchdog. Cleared at the turn boundary (onProcessingStopped).
+  noMotionStartedSeen?: boolean
+  // POO-479 unit 4 review (P2-1): the goal-turn binding whose turn is being
+  // CONTINUED by a no-motion silent replay (captured at the watchdog's first
+  // firing). The cancelled turn's exit must not read as an abnormal goal end
+  // — the replayed turn binds a NEW goalRuntime.turn, so the identity
+  // comparison in onProcessingStopped's step 8 skips the failure pause for
+  // exactly this hand-off and nothing else. Cleared when a turn completes.
+  noMotionReplayForGoalTurn?: GoalTurnBinding
+  // The user message whose turn already consumed the ONE silent replay —
+  // the replayed turn's second timeout ends the turn no_response (plan Q6:
+  // 不无限重发). Cleared when the replayed turn completes or the terminal
+  // consumes it; a stale id never matches a different message.
+  noMotionResendDoneFor?: string
+  // Set by the second no-motion firing: routes the cancelled turn's exit to
+  // the no_response terminal instead of the ordinary interrupted path.
+  noMotionTerminal?: boolean
   // External session metadata updates seen while processing (applied after turn stop)
   pendingExternalMetadata?: SessionHeader
   // Guard: suppress external metadata revert after programmatic writes (setSessionStatus/setSessionLabels).
@@ -1312,6 +1373,11 @@ interface ManagedSession {
     options?: SendMessageOptions
     messageId?: string  // Pre-generated ID for matching with UI
     optimisticMessageId?: string  // Frontend's ID for reliable event matching
+    // POO-479 unit 4 review (P1-1): marks the no-motion watchdog's silent
+    // replay entry (the wedged turn's OWN user message, re-queued at the
+    // queue FRONT). Diagnostics only today; it keeps the replay identifiable
+    // in logs and tests without overloading messageId.
+    source?: 'no-motion-resend'
   }>
   // Map of shellId -> command for killing background shells
   backgroundShellCommands: Map<string, string>
@@ -1486,6 +1552,16 @@ interface ManagedSession {
   // Ephemeral — not persisted to disk. Cleared after one-shot injection.
   wasInterrupted?: boolean
   /**
+   * POO-480 unit 8: the「回一句接着做」hand-off — a stop-explaining worker
+   * terminal parked its outcome (plus the last written text, ≤200 chars) for
+   * the NEXT send. Consumed exactly once: ordinary user sends inject it as a
+   * hidden `<system-reminder>` at the effectiveMessage assembly point; goal
+   * continuations carry it inside their prompt (continueGoal). Cleared on
+   * completed/aborted/error terminals and by every consumption. Ephemeral —
+   * not persisted to disk.
+   */
+  lastSystemStop?: LastSystemStop
+  /**
    * POO-103: pending GenUI widget modelContext entries (from accepted
    * ui-events), injected one-shot into the next turn's context via the
    * effectiveMessage assembly point. Ephemeral — not persisted to disk.
@@ -1608,6 +1684,35 @@ export interface GoalInternalContinuationMeta {
 }
 
 const PI_SDK_MESSAGE_ID_CACHE_LIMIT = 256
+
+// ============================================================================
+// [fix-agent-subprocess-leak] Agent runtime ownership boundaries.
+//
+// Every managed session that has sent at least one message holds a live
+// PiAgent subprocess (~150-200MB). Until now nothing ever disposed it short of
+// process exit: no lifecycle boundary existed between "the turn ended" and
+// "the App quit", so driving patterns that put each message on a fresh (or
+// abandoned) session leaked one subprocess per message. The ownership model is
+// 「哪里启动的哪里负责关掉」— the runtime is handed back at the moment its owner
+// leaves:
+//   1. VIEWING-LEFT: the shell owns viewing registration as TOKENS (one per
+//      chat view). When a session's LAST token moves off it, the session is
+//      marked viewing-leave-orphaned and its runtime is disposed — unless it
+//      still has pending work (see isAgentRuntimeReclaimBlocked).
+//   2. TURN-END (marker-gated, P0-1): a turn that finishes on a MARKED
+//      session (viewed-then-left) disposes immediately
+//      ('viewing-left-after-turn'). Sessions never viewed at all carry no
+//      marker — Edit Popover, automation, Goal continuations, background
+//      tasks and no-focus drivers keep cross-turn runtime reuse.
+//   3. AUTH-RETRY: the auth-expiry teardown goes through the bounded disposal
+//      instead of a bare `managed.agent = null` orphan.
+//   4. QUIT: cleanup() disposes everything still live, bounded (~3s).
+// Single-session reuse semantics are untouched: while the user stays on a
+// session, its next message keeps reusing its live runtime (turn-start and
+// send paths never dispose).
+// ============================================================================
+/** Total quit-path disposal budget in cleanup() — quit must never hang on teardown. */
+const AGENT_QUIT_DISPOSE_TOTAL_TIMEOUT_MS = 3_000
 
 export interface AutoRetryPendingHost {
   autoRetryPending?: {
@@ -1942,6 +2047,76 @@ export function buildProjectModelContextReminder(block: string): string {
 export function buildProjectFilesReadOnlyNotice(allowProjectContext: boolean, projectFilesWritable: boolean): string | null {
   if (!allowProjectContext || projectFilesWritable) return null
   return `<system-reminder>${i18n.t('chat.projectReadOnlyNotice')}</system-reminder>`
+}
+
+// ---------------------------------------------------------------------------
+// POO-480 unit 8 — the「回一句接着做」one-shot hidden reminder (plan §4 单元 8).
+// A stop-explaining worker terminal parks `lastSystemStop` on the session; the
+// NEXT user send injects the matching block at the effectiveMessage assembly
+// point (SDK context only — never a user bubble, never persisted) and clears
+// the slot. Fixed English copy, model-facing; the unified trailing sentence
+// points the model UP at the user's real message (the same direction the
+// interruption reminder uses) so a changed task wins.
+// ---------------------------------------------------------------------------
+
+/** The parked tail is the last ≤200 chars of the turn's final assistant text. */
+const LAST_SYSTEM_STOP_TAIL_CHARS = 200
+
+/** The unified trailing sentence appended to every variant. */
+const LAST_SYSTEM_STOP_FOLLOWS_SENTENCE = "The user's new message is above; if it changes the task, follow it and skip whatever no longer applies."
+
+/**
+ * The per-outcome body of the parked-stop reminder. The three error-route
+ * rows are written SEPARATELY (POO-480 review P3): a stall is the model's
+ * reply dying partway, no_response is a message that never got ANY reply,
+ * and compaction_failed means the user's message never reached the model —
+ * nothing was produced. By the time this reminder is delivered the resend
+ * is already underway (this reminder rides the resent send), so the row
+ * must NOT tell the model to "Resend" (review closing): it frames the
+ * message above as a fresh request to carry out in full.
+ */
+const LAST_SYSTEM_STOP_ERROR_ROUTE_BODIES: Record<'stalled' | 'no_response' | 'compaction_failed', string> = {
+  stalled: `Your previous reply stopped responding partway through. Resume the task from what is already visible in the conversation — do not restart from scratch. Break the remaining work into smaller pieces. ${LAST_SYSTEM_STOP_FOLLOWS_SENTENCE}`,
+  no_response: `Your previous message did not get a response. Resume the task from what is already visible in the conversation — do not restart from scratch. Break the remaining work into smaller pieces. ${LAST_SYSTEM_STOP_FOLLOWS_SENTENCE}`,
+  compaction_failed: `Your previous message never reached the model, so no work has been done yet. Treat the message above as a fresh request and carry it out in full. ${LAST_SYSTEM_STOP_FOLLOWS_SENTENCE}`,
+}
+
+/**
+ * Build the one-shot reminder for the parked stop. The tail is assistant-
+ * authored text, but it still rides the SAME reminder-frame fence as every
+ * other quoted context (`sanitizeLastStopTail`, the shared module: both
+ * frames' marker texts stripped, line breaks collapsed) so it cannot close —
+ * or forge structure inside — the `<system-reminder>` frame; the fence is
+ * applied HERE, on the consumer side, so every parked tail is fenced wherever
+ * it is embedded. Only the incomplete variant carries the tail: it is the one
+ * outcome where the model must resume an exact point
+ * (stalled/no_response/compaction_failed resume from the visible
+ * conversation, and thinking_only/empty_response have no useful written
+ * point).
+ */
+export function buildLastSystemStopReminder(lastStop: LastSystemStop): string | null {
+  const body = (() => {
+    switch (lastStop.outcome) {
+      case 'incomplete': {
+        const tail = lastStop.tail
+          ? ` It ended with: "${sanitizeLastStopTail(lastStop.tail)}"`
+          : ''
+        return `Your previous reply stopped before finishing (output limit reached). Continue from the exact point where it stopped — no apology, no recap. If it stopped mid-sentence, continue that sentence. Break the remaining work into smaller pieces and write them one at a time.${tail} ${LAST_SYSTEM_STOP_FOLLOWS_SENTENCE}`
+      }
+      case 'stalled':
+      case 'no_response':
+      case 'compaction_failed':
+        return LAST_SYSTEM_STOP_ERROR_ROUTE_BODIES[lastStop.outcome]
+      case 'thinking_only':
+        return `Your previous reply spent its entire output allowance on reasoning and produced no answer. Do not repeat that reasoning. Give your conclusion first, then write the remaining work in small pieces, one at a time. ${LAST_SYSTEM_STOP_FOLLOWS_SENTENCE}`
+      case 'empty_response':
+        return `Your previous reply was empty. Answer the user's message now, briefly and directly. ${LAST_SYSTEM_STOP_FOLLOWS_SENTENCE}`
+      default:
+        return null
+    }
+  })()
+  if (!body) return null
+  return `<system-reminder>${body}</system-reminder>`
 }
 
 /** POO-293: resolution budget for one message's skill mentions; a slow or
@@ -3226,6 +3401,11 @@ export class SessionManager implements ISessionManager {
   // authorization instances are rebuilt every turn, so the grants live HERE —
   // in-memory, surviving per-turn rebuilds, cleared with the session.
   private readonly browserLocalSessionGrants = new BrowserLocalSessionGrants()
+  // POO-472 (spec §4): the SESSION level (「这次对话都允许」) of the remembered
+  // grants for real websites — same hosting pattern as the loopback grants
+  // above, keyed 每 会话×账号×origin×类别. The FOREVER level lives in the
+  // persistent rememberedGrantsStore and is NOT cleared with the session.
+  private readonly browserAuthorizationGrants = new BrowserAuthorizationGrants()
   private pendingPermissionRequests: Map<string, {
     sessionId: string
     type?: 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'browser_action' | 'publish_confirm' | 'local_folder_access' | 'computer_search' | 'catastrophic_command'
@@ -3234,8 +3414,13 @@ export class SessionManager implements ISessionManager {
     commandHash?: string
     /** POO-378 rule 10/12: the browser card offered 「始终允许」 (clean local
      *  card, scope 'turnAndSession'); only such a card may pass an
-     *  alwaysAllow response through to the authorization. */
+     *  alwaysAllow response through to the authorization. POO-472: a
+     *  recordable real-website card (scope 'rememberable') offers it too. */
     offersSessionGrant?: boolean
+    /** POO-472 (GRANT-02): the card offered the FOREVER remember level
+     *  (「始终允许」, recordable scope 'rememberable' only) — a persistent
+     *  response is honored ONLY here; 前六项/once/two-key cards reject it. */
+    offersForeverGrant?: boolean
     /** POO-425 (rule 05): which remember levels the card offered. A
      *  `persistent` response is honored ONLY when `grant.project === true`. */
     grant?: PermissionGrantOptions
@@ -3258,35 +3443,46 @@ export class SessionManager implements ISessionManager {
    * Map of workspaceId -> sessionId. Used to determine if a session should be
    * marked as unread when assistant completes - if user is viewing, don't mark unread.
    */
-  private activeViewingSession: Map<string, string> = new Map()
   /**
-   * POO-467 (M1 review): per-workspace viewing generation. Bumped whenever a
-   * clear takes effect. A `setActiveViewingSession` whose generation was
-   * captured BEFORE an awaited RPC gap re-checks it after the await — a clear
-   * that landed in between (the user already looked away) moved the counter,
-   * and that clear must win over the late set ("set 后到反而生效" race).
+   * [fix-agent-subprocess-leak] Viewing registrations as a TOKEN set — one
+   * token per registered chat view (each shell/window registers its own), so
+   * multi-window viewing is naturally supported. The value records which
+   * session+workspace the token currently shows.
+   *
+   * POO-467 merge note: main's per-workspace single binding
+   * (`activeViewingSession`) and its generation/epoch CAS fences are
+   * superseded by this token set — the per-token CAS gives every view an
+   * independent registration, so a stale clear can never clobber a successor
+   * binding and a same-view late set cannot resurrect a cleared binding
+   * (per-client RPC ordering puts the clear after its own set).
+   *
+   * POO-467 整合修复 (attention vs ownership): the value also records the
+   * OWNING WINDOW (`webContentsId`, carried by the setActiveViewing RPC
+   * context). Ownership is the token itself (the leak-fix return chain reads
+   * only the bindings); ATTENTION — what the bell's isSessionBeingViewed
+   * answers — additionally requires the owning window to hold focus
+   * (spec 补充二: 失焦＝不看了). A registration whose caller carries no
+   * window (headless/test callers) keeps the legacy "registered = viewed"
+   * semantics.
    */
-  private viewingGenerations: Map<string, number> = new Map()
+  private activeViewingTokens: Map<string, { sessionId: string; workspaceId: string; webContentsId?: number }> = new Map()
   /**
-   * POO-467 (M1 review): per-(workspace, sessionId) clear epoch. Bumped on
-   * EVERY `clearActiveViewingSessionFor` — effective or not. The workspace
-   * generation alone misses the first-entry race: with no binding yet, the
-   * clear for the session the user LEFT is a no-op (nothing to delete), so it
-   * bumps nothing, and a late setA whose generation was captured before the
-   * await still matches. The per-session epoch moves on that no-op clear too,
-   * so the stale setA abandons instead of binding behind setB.
+   * POO-467 整合修复 (attention layer): the windows currently holding focus,
+   * pushed by the host window-manager's focus/blur/closed events
+   * (setWindowFocused). A window-bound viewing token means "the user is
+   * looking at that conversation" ONLY while its window is in here.
    */
-  private viewingClearEpochs: Map<string, number> = new Map()
-
-  /** POO-467 (M1 review): the workspace's current viewing generation. */
-  getActiveViewingGeneration(workspaceId: string): number {
-    return this.viewingGenerations.get(workspaceId) ?? 0
-  }
-
-  /** POO-467 (M1 review): the (workspace, session)'s current clear epoch. */
-  getActiveViewingClearEpoch(workspaceId: string, sessionId: string): number {
-    return this.viewingClearEpochs.get(`${workspaceId}\n${sessionId}`) ?? 0
-  }
+  private focusedWindowIds: Set<number> = new Set()
+  /**
+   * POO-467 整合修复 (late-set tombstone): tokens whose registration ENDED in
+   * a clear. Tokens are single-registration (the shell mints a fresh one per
+   * view change and set precedes clear per token), so once a clear for a
+   * token has arrived, ANY later set for the same token is an out-of-order
+   * replay — the loadMessagesFromDisk async window in the setActiveViewing
+   * RPC can park a set between its clear and its own binding — and must not
+   * resurrect a dead registration. Bounded LRU (oldest entry evicted).
+   */
+  private clearedViewingTokens: Map<string, true> = new Map()
   /** Coordinates startup initialization waiters from IPC handlers. */
   private initGate = new InitGate()
   // O(1) index: taskId → sessionId for background task output lookup (avoids O(n) session scan)
@@ -4204,6 +4400,9 @@ export class SessionManager implements ISessionManager {
     // isolated test pins this) — the authorization cancel() there only
     // retires the pending card.
     this.browserLocalSessionGrants.clear(sessionId)
+    // POO-472: the website session level (「这次对话都允许」) dies with the
+    // session too; the FOREVER level stays in the persistent store.
+    this.browserAuthorizationGrants.clear(sessionId)
     // POO-286: a destroyed session denies every pending publish confirmation.
     this.assistantPublishConfirmations.get(sessionId)?.cancel()
     this.assistantPublishConfirmations.delete(sessionId)
@@ -8155,6 +8354,148 @@ export class SessionManager implements ISessionManager {
     return this.withAgentRuntimeLifecycleLock(managed, () => this.refreshAgentRuntimeUnlocked(managed, reason))
   }
 
+  // ==========================================================================
+  // [fix-agent-subprocess-leak] Agent runtime ownership hand-back.
+  //
+  // The viewing-leave boundary: when a session's LAST viewing token moves off
+  // it (shell-owned token registration — see activeViewingTokens), the session
+  // is marked `agentOrphanedByViewingLeave` and its runtime is handed back
+  // (disposed) — either immediately at the boundary ('viewing-left'), or right
+  // when the turn that was still running settles ('viewing-left-after-turn',
+  // marker-gated). No timers: the boundaries are the two events that end
+  // ownership of the runtime. Sessions never viewed at all never carry the
+  // marker, so driven/embedded flows keep cross-turn runtime reuse. Disposals
+  // run under the same per-session lifecycle lock as tryRefreshAgentRuntime
+  // and re-validate the guards inside the lock.
+  // ==========================================================================
+
+  /**
+   * Guard predicate: true when the managed session still has pending work or
+   * pending machinery — its runtime must not be handed back at a boundary.
+   * Deliberately over-inclusive ("宁多勿漏"): a missed guard would kill a live
+   * turn's subprocess, while an extra guard only defers the hand-back — the
+   * viewing-leave marker survives until the disposal actually runs, so the
+   * next boundary (turn end / next leave / quit cleanup) converges.
+   */
+  private isAgentRuntimeReclaimBlocked(
+    managed: ManagedSession,
+    opts?: { ignoreAgentProcessingFlag?: boolean },
+  ): boolean {
+    return managed.isProcessing
+      || managed.stopRequested === true
+      || managed.turnStartReserved === true
+      || (opts?.ignoreAgentProcessingFlag !== true && managed.agent?.isProcessing() === true)
+      || managed.messageQueue.length > 0
+      // NOTE: chatStartReservation is deliberately NOT a guard here. It is
+      // installed inside the chat-start critical section — always AFTER
+      // setProcessing(true) — and is never cleared after the turn (its
+      // `started` promise simply resolves), so it is stale-by-design on every
+      // idle product-space session. The window it protects is fully covered
+      // by isProcessing + turnStartReserved above.
+      || managed.questionLifecycleTombstone !== undefined
+      || managed.pendingQuestion !== undefined
+      || managed.pendingAgentResume !== undefined
+      || managed.resumeRetryTimer !== undefined
+      || managed.authRetryInProgress === true
+      || managed.autoRetryTimer !== undefined
+      || managed.autoRetryPending !== undefined
+      || managed.disposalIncomplete !== undefined
+      || managed.pendingAuthRequestId !== undefined
+      || managed.pendingAuthRequest !== undefined
+      || managed.goalPlanReviewPending === true
+      || managed.sessionMigrating === true
+      || managed.isAsyncOperationOngoing === true
+  }
+
+  /**
+   * [leak fix] The SINGLE deterministic choke point for handing back a
+   * viewing-leave-marked session. Checks the marker + guards; if safe, runs
+   * the STRICT in-lock disposal (P1-1: a failed teardown leaves
+   * `disposalIncomplete` + the manager-owned quarantine, which the next
+   * boundary / next construction settles via settlePendingRuntimeDisposal)
+   * and consumes the marker. If a guard blocks the round, the marker SURVIVES
+   * — every retry point below converges once the guards clear, no timers:
+   *   ① turn end (onProcessingStopped)  ② an async operation finishing
+   *   ③ auth-retry completion           ④ before the next send's reuse decision
+   *
+   * `ignoreAgentProcessingFlag` (turn-end boundary only): onProcessingStopped
+   * IS the authoritative turn-stop decision; the backend's own processing flag
+   * clears one tick later, so it must not veto the manager's boundary here.
+   * The leave boundary keeps the flag as an extra guard.
+   *
+   * Re-bind determinism (真机 Case B): setActiveViewingSession clears the
+   * marker SYNCHRONOUSLY on bind and is the only writer besides this method —
+   * a re-bind that lands before the lock acquisition cancels the hand-back
+   * (the marker re-check below fails), so a re-bound session is never handed
+   * back by a deferred round.
+   */
+  private maybeHandbackMarkedSession(
+    managed: ManagedSession,
+    reason: string,
+    opts?: { ignoreAgentProcessingFlag?: boolean },
+  ): void {
+    if (managed.agentOrphanedByViewingLeave !== true) return
+    if (!managed.agent) {
+      // Nothing left to hand back; the marker is meaningless without a runtime.
+      managed.agentOrphanedByViewingLeave = false
+      return
+    }
+    if (this.isAgentRuntimeReclaimBlocked(managed, opts)) {
+      sessionLog.debug(`[agent-lifecycle] Hand-back for session ${managed.id} deferred (${reason}): guards still busy`)
+      return
+    }
+    void this.withAgentRuntimeLifecycleLock(managed, async () => {
+      // Re-validate inside the lifecycle lock: a turn may have claimed the
+      // session — or the user may have re-bound it (marker cleared) — between
+      // the boundary and this lock acquisition.
+      if (managed.agentOrphanedByViewingLeave !== true) return
+      if (!managed.agent || this.isAgentRuntimeReclaimBlocked(managed, opts)) return
+      // The hand-back is actually happening — the leave marker is consumed
+      // (a guard-blocked round keeps the marker for the next retry point).
+      managed.agentOrphanedByViewingLeave = false
+      sessionLog.info(`[agent-lifecycle] Handing back agent runtime for session ${managed.id} (${reason})`)
+      await this.disposeManagedAgentRuntime(managed, reason)
+    }).catch(error => {
+      sessionLog.warn(`[agent-lifecycle] Runtime hand-back failed for session ${managed.id} (${reason}):`, error)
+    })
+  }
+
+  /**
+   * [fix-agent-subprocess-leak] Quit-path bottom line (cleanup()): dispose
+   * every live agent runtime so no PiAgent subprocess survives into process
+   * teardown. Best-effort with a hard total deadline — quit never hangs on
+   * disposal; whatever does not settle in time is left to process exit.
+   *
+   * CLI-authority-governed runtimes (cli-one-shot profile) stand down here:
+   * their session lifecycle belongs to the CLI execution authority, whose
+   * `shutdown()` revokes itself BEFORE `cleanup()` runs — disposing a
+   * CLI-owned session's subprocess at that point re-enters the authority's
+   * guarded callbacks (subprocess-exit debug path) and throws
+   * CLI_EXECUTION_OWNER_REVOKED, turning every headless CLI shutdown into
+   * exit 1. The CLI runtime keeps its own dev-era shutdown semantics
+   * (cancelAllProcessing + flushAllSessions; the OS reaps the subprocess).
+   */
+  private async disposeAllAgentRuntimesOnQuit(): Promise<void> {
+    if (this.cliAuthority) return
+    const live = [...this.sessions.values()].filter(m => m.agent)
+    if (live.length === 0) return
+    sessionLog.info(`Quit disposal: disposing ${live.length} agent runtime(s)`)
+    let deadlineFired = false
+    const deadline = new Promise<void>(resolve => {
+      const timer = setTimeout(() => { deadlineFired = true; resolve() }, AGENT_QUIT_DISPOSE_TOTAL_TIMEOUT_MS)
+      timer.unref?.()
+    })
+    await Promise.race([
+      deadline,
+      Promise.allSettled(live.map(managed =>
+        this.withAgentRuntimeLifecycleLock(managed, () =>
+          this.disposeManagedAgentRuntime(managed, 'quit', { bestEffort: true })))),
+    ])
+    if (deadlineFired) {
+      sessionLog.warn(`Quit disposal: exceeded its ${AGENT_QUIT_DISPOSE_TOTAL_TIMEOUT_MS}ms budget; remaining runtimes are left to process exit`)
+    }
+  }
+
   private async runAgentRuntimeRefresh(
     managed: ManagedSession,
     backendContext: ReturnType<typeof resolveBackendContext>,
@@ -9071,7 +9412,7 @@ export class SessionManager implements ISessionManager {
         sessionLog.warn(`Scope guard: failed to attach folder memory for session ${managed.id}:`, error)
       }
       // POO-425 (rule 05): bind the project/workspace scope persistent
-      // 「以后都不再问」 grants belong to. Best-effort — a failure must not
+      // 「始终允许」 grants belong to. Best-effort — a failure must not
       // break agent creation (the agent then simply has no persistent memory).
       try {
         createdAgent.setRememberedGrantScope(deriveRememberedGrantScope(managed))
@@ -9267,13 +9608,66 @@ export class SessionManager implements ISessionManager {
             has: origin => this.browserLocalSessionGrants.has(sid, origin),
             add: origin => this.browserLocalSessionGrants.add(sid, origin),
           },
+          // POO-472 (spec §4): the real-website remember levels. The SESSION
+          // level goes to the per-session in-memory host; the FOREVER level
+          // goes to the persistent remembered-grants store (账号+网站+类别,
+          // validated again at the write path — a rejection is logged and the
+          // grant never lies). Both are keyed by the trusted account.
+          websiteSessionGrant: {
+            add: (origin, category) => {
+              try {
+                this.browserAuthorizationGrants.add(sid, browserScope().accountId, origin, category)
+              } catch (error) {
+                sessionLog.warn(`Website session grant dropped for session ${sid} (scope unavailable):`, error)
+              }
+            },
+          },
+          websiteForeverGrant: {
+            add: (origin, category) => {
+              try {
+                rememberedGrantsStore.addWebsiteGrant(browserScope().accountId, origin, category)
+              } catch (error) {
+                sessionLog.warn(`Website remembered-grant write rejected for session ${sid}:`, error)
+              }
+            },
+          },
+          // POO-473 (spec §7 统一四键): the local preview page's 「始终允许」
+          // (long-lived) — the persistent remembered-grants store's localSite
+          // kind, 账号+loopback origin, no category. Reads honor the unattended
+          // guard (记住的授权无人值守不认); a rejected write is logged and the
+          // grant never lies.
+          localSiteForeverGrant: createLocalSiteForeverGrantHost({
+            accountId: () => browserScope().accountId,
+            attended: () => !requiresInteractiveConfirmation(managed.activeTurnSource, managed.hidden),
+            store: rememberedGrantsStore,
+          }),
+          // POO-472 (GRANT-06 无人值守 + spec §4 查询): the real hints —
+          // 有人在场才查库（无人值守回合返回空 grant，记住的授权不放行），
+          // 会话级查 browserAuthorizationGrants、forever 级查持久库，实现
+          // 抽在 browser-local-grants.ts 便于单测。
+          authzSignalHints: createWebsiteGrantHints({
+            sessionId: sid,
+            accountId: () => browserScope().accountId,
+            attended: () => !requiresInteractiveConfirmation(managed.activeTurnSource, managed.hidden),
+            sessionHost: this.browserAuthorizationGrants,
+            store: rememberedGrantsStore,
+          }),
           confirm: request => {
             assertBrowserScope(request.scope)
             // POO-378 rule 4 (guard extracted to browser-local-grants.ts, behavior unchanged): an
             // unattended turn has no interactive user to press the card.
             if (requiresInteractiveConfirmation(managed.activeTurnSource, managed.hidden)) throw new Error('Browser action requires an interactive user confirmation')
             presentations.set(request.requestId, request)
-            this.pendingPermissionRequests.set(request.requestId, {sessionId:sid,type:'browser_action',browserScope:request.scope,actionDigest:request.actionDigest,offersSessionGrant:request.browserAction.card?.scope==='turnAndSession'})
+            // POO-472: the remember levels a card offered travel with the
+            // pending metadata — 'rememberable' (recordable four-key card)
+            // offers both remember levels. POO-473 (spec §7 统一四键): the
+            // clean local card ('turnAndSession') now offers them too — its
+            // 「始终允许」 writes the persistent localSite grant; the
+            // always-ask local card ('alwaysAsk', 运营词) and the 前六项/
+            // once/two-key cards still offer neither and the response gates
+            // reject accordingly.
+            const cardScope = request.browserAction.card?.scope
+            this.pendingPermissionRequests.set(request.requestId, {sessionId:sid,type:'browser_action',browserScope:request.scope,actionDigest:request.actionDigest,offersSessionGrant:cardScope==='turnAndSession'||cardScope==='rememberable',offersForeverGrant:cardScope==='turnAndSession'||cardScope==='rememberable'})
             this.sendEvent({type:'permission_request',sessionId:sid,request:{requestId:request.requestId,sessionId:sid,toolName:'browser_tool',type:'browser_action',description:request.description,browserAction:request.browserAction}},managed.workspace.id)
             // POO-467: the card went out — the bell waits on the user too.
             void this.setNeedsAttention(managed, 'permission', request.description).catch(() => {})
@@ -9416,6 +9810,13 @@ export class SessionManager implements ISessionManager {
             evaluate: async (expression) => {
               const instanceId = await resolveSessionBrowserInstance('browser_evaluate')
               return bpm.evaluate(instanceId, expression)
+            },
+            // POO-478: the read-only `read` command's channel — like snapshot
+            // it reads without dispatching, so it never reaches the
+            // authorization layer and never asks.
+            readText: async (ref) => {
+              const instanceId = await resolveSessionBrowserInstance('browser_read')
+              return bpm.readText(instanceId, ref)
             },
             // POO-265 U1b (decision B): focus / release / close / hide / list
             // come from createBrowserWindowLifecycleFns (moved verbatim, with
@@ -10509,6 +10910,9 @@ export class SessionManager implements ISessionManager {
     } finally {
       // Signal async operation end
       managed.isAsyncOperationOngoing = false
+      // [leak fix] a guard-deferred viewing-leave hand-back retries as soon as
+      // this guard clears (e.g. title generation finished after the user left).
+      this.maybeHandbackMarkedSession(managed, 'viewing-left-after-async-op')
       this.sendEvent({ type: 'async_operation', sessionId, isOngoing: false }, managed.workspace.id)
     }
   }
@@ -10564,6 +10968,9 @@ export class SessionManager implements ISessionManager {
     } finally {
       // Signal async operation end
       managed.isAsyncOperationOngoing = false
+      // [leak fix] a guard-deferred viewing-leave hand-back retries as soon as
+      // this guard clears (e.g. title generation finished after the user left).
+      this.maybeHandbackMarkedSession(managed, 'viewing-left-after-async-op')
       this.sendEvent({ type: 'async_operation', sessionId, isOngoing: false }, managed.workspace.id)
     }
   }
@@ -10616,6 +11023,9 @@ export class SessionManager implements ISessionManager {
     } finally {
       // Signal async operation end
       managed.isAsyncOperationOngoing = false
+      // [leak fix] a guard-deferred viewing-leave hand-back retries as soon as
+      // this guard clears (e.g. title generation finished after the user left).
+      this.maybeHandbackMarkedSession(managed, 'viewing-left-after-async-op')
       this.sendEvent({ type: 'async_operation', sessionId, isOngoing: false }, managed.workspace.id)
     }
   }
@@ -10736,74 +11146,228 @@ export class SessionManager implements ISessionManager {
   }
 
   /**
-   * Set which session the user is actively viewing.
-   * Called when user navigates to a session. Used to determine whether to mark
-   * new messages as unread - if user is viewing, don't mark unread.
-   * POO-467 (M1 review): `expectedGeneration` is the workspace generation the
-   * caller captured BEFORE its awaited work — when a clear landed during that
-   * gap the generation moved and the stale set abandons instead of binding.
-   * `expectedClearEpoch` is the (workspace, session) clear epoch captured at
-   * the same point — a clear for THIS session is a binding no-op when nothing
-   * was bound yet (first entry), so the generation alone misses it; the epoch
-   * moves regardless and the stale set abandons.
-   * POO-467 (nit review): returns whether the binding took effect — an
-   * abandoned set must not trigger dependent side effects (the RPC client
-   * binding).
+   * Register a viewing token for `sessionId`. The SHELL owns registration
+   * (one token per chat view, rotated on every view change) — this is the
+   * only emission path; focus never registers or unregisters (viewing =
+   * "which view is displayed", independent of window focus). Tracks unread
+   * state AND — [leak fix] — is a viewing-leave boundary: a same-token
+   * rebinding to a different session moves off the previous session, which
+   * (once it has no tokens left anywhere) is marked viewing-leave-orphaned
+   * and handed back immediately if safe.
+   * POO-467 (M3 review, adapted to the token model): when this registration
+   * CHANGES which session the token shows, the viewed set moved — the newly
+   * watched conversation must leave the bell at once, so re-broadcast.
+   * POO-467 整合修复 (attention vs ownership): `webContentsId` records the
+   * OWNING WINDOW so the bell can require the window to hold focus (失焦＝
+   * 不看了); the ownership return chain below never reads it. A caller with
+   * no window (null/undefined — headless and the pre-existing tests) keeps
+   * the legacy "registered = viewed" semantics.
+   *
+   * 整合修复二轮 (A: attention requires a focus source): the setActiveViewing
+   * RPC passes the window claim ONLY when the host actually wires focus —
+   * its windowManager recognizes the webContentsId and pushes
+   * setWindowFocused for it (index.ts bootstrap). A host with no focus
+   * source (the remote server: windowManager undefined; an unrecognized
+   * window id) never receives a focus push, so a window claim there would
+   * make every completion ring as fake unread — those registrations arrive
+   * with no claim and keep the legacy "registered = viewed" semantics.
+   *
+   * 整合修复二轮 (C: 墓碑门控 client 绑定): returns whether the registration
+   * TOOK EFFECT (false for a tombstoned set) so the RPC layer binds the
+   * server-owned client session only after a live registration — a late
+   * replayed set must not drag the client binding off the successor session
+   * (the exact defect main fixed in 7b9996272).
    */
-  setActiveViewingSession(
-    sessionId: string | null,
-    workspaceId: string,
-    expectedGeneration?: number,
-    expectedClearEpoch?: number,
-  ): boolean {
-    if (sessionId) {
-      // POO-467 (M1 review): the post-await generation check — a clear that
-      // landed during the caller's await moved the counter; that clear wins.
-      if (expectedGeneration !== undefined
-        && this.getActiveViewingGeneration(workspaceId) !== expectedGeneration) {
-        return false
-      }
-      // POO-467 (M1 review): same check against THIS session's clear epoch —
-      // covers the no-op clear (binding was empty) the generation misses.
-      if (expectedClearEpoch !== undefined
-        && this.getActiveViewingClearEpoch(workspaceId, sessionId) !== expectedClearEpoch) {
-        return false
-      }
-      const changed = this.activeViewingSession.get(workspaceId) !== sessionId
-      this.activeViewingSession.set(workspaceId, sessionId)
-      // When user starts viewing a session that's not processing, clear unread
-      const managed = this.sessions.get(sessionId)
-      if (managed && !managed.isProcessing && managed.hasUnread) {
-        this.markSessionRead(sessionId)
-      }
-      // POO-467 (M3 review): the watched conversation leaves the bell while
-      // viewed — a binding change re-broadcasts so the row drops at once.
-      if (changed) this.emitNotificationCenterChanged()
-      return true
-    } else {
-      this.clearActiveViewingSession(workspaceId)
-      return true
+  setActiveViewingSession(sessionId: string, workspaceId: string, token: string, webContentsId?: number | null): boolean {
+    // [leak fix] observability (真机排查): every registration reaching the main
+    // process is logged with the token prefix so leave/rebind sequences can be
+    // reconstructed from logs.
+    sessionLog.debug(`[viewing-token] set sessionId=${sessionId} token=${token.slice(0, 8)} workspace=${workspaceId}`)
+    // POO-467 整合修复 (late-set tombstone): the registration already ended in
+    // a clear — an out-of-order replay (the setActiveViewing RPC parks its set
+    // behind the getSession/loadMessagesFromDisk await while the clear lands)
+    // must neither resurrect this binding nor displace the successor. The
+    // shell mints a fresh token per registration, so ignoring is lossless.
+    if (this.clearedViewingTokens.has(token)) {
+      sessionLog.debug(`[viewing-token] set ignored (tombstoned) token=${token.slice(0, 8)}`)
+      return false
+    }
+    const previous = this.activeViewingTokens.get(token)
+    const moved = previous?.sessionId !== sessionId || previous?.workspaceId !== workspaceId
+    this.activeViewingTokens.set(token, {
+      sessionId,
+      workspaceId,
+      ...(webContentsId != null ? { webContentsId } : {}),
+    })
+    if (previous && previous.sessionId !== sessionId) {
+      this.handleSessionLostLastViewingToken(previous.sessionId)
+    }
+    const managed = this.sessions.get(sessionId)
+    // The user is (back) on this session — any pending viewing-leave marker
+    // from an earlier leave is void.
+    if (managed) managed.agentOrphanedByViewingLeave = false
+    // When user starts viewing a session that's not processing, clear unread
+    if (managed && !managed.isProcessing && managed.hasUnread) {
+      this.markSessionRead(sessionId)
+    }
+    // POO-467 (M3 review): the watched conversation leaves the bell while
+    // viewed — a binding change re-broadcasts so the row drops at once.
+    if (moved) this.emitNotificationCenterChanged()
+    return true
+  }
+
+  /**
+   * [leak fix] A viewing registration moved off `sessionId` (token rebind or
+   * scoped CAS clear). Only when the session lost its LAST token — no window
+   * or panel anywhere still shows it — is it "orphaned by a viewing leave":
+   * mark it so the turn-end boundary hands the runtime back once any running
+   * turn settles, and dispose immediately when it is safe. Sessions never
+   * viewed at all never carry the marker — Edit Popover, automation, Goal
+   * continuations, background tasks and no-focus drivers keep cross-turn
+   * runtime reuse untouched.
+   */
+  private handleSessionLostLastViewingToken(sessionId: string): void {
+    for (const bound of this.activeViewingTokens.values()) {
+      if (bound.sessionId === sessionId) return // still viewed somewhere
+    }
+    const managed = this.sessions.get(sessionId)
+    if (!managed) return
+    managed.agentOrphanedByViewingLeave = true
+    this.maybeHandbackMarkedSession(managed, 'viewing-left')
+  }
+
+  /**
+   * [leak fix] Session-SCOPED token CAS clear of a viewing registration: the
+   * removal happens only when `token` is currently bound to `sessionId` in
+   * `workspaceId` — otherwise a no-op. Out-of-order shell events can never
+   * hurt the successor: if set(Y) landed before clear(X), X's own token CAS
+   * still resolves independently and Y is never touched.
+   * POO-467 (M3 review, adapted): an EFFECTIVE clear moves the viewed set —
+   * the conversation nobody watches rings again, so re-broadcast.
+   * POO-467 整合修复 (late-set tombstone): the tombstone is written on EVERY
+   * arrival of this clear for `token` — matched or not. A CAS miss is either
+   * a stale replay or the loadMessagesFromDisk async window (the matching
+   * set is still parked behind its getSession await): both mean the
+   * registration is over, so a late set for the same token must bind
+   * nothing. Tokens are never reused (fresh per registration).
+   */
+  clearActiveViewingSession(token: string, scopedSessionId: string, workspaceId: string): void {
+    const bound = this.activeViewingTokens.get(token)
+    const matched = bound !== undefined && bound.sessionId === scopedSessionId && bound.workspaceId === workspaceId
+    // [leak fix] observability (真机排查): log every clear arrival, including
+    // CAS misses — the matched flag distinguishes real leaves from stale/no-op
+    // events when reconstructing a leave/rebind sequence from logs.
+    sessionLog.debug(`[viewing-token] clear sessionId=${scopedSessionId} token=${token.slice(0, 8)} workspace=${workspaceId} matched=${matched}`)
+    this.tombstoneViewingToken(token)
+    if (!matched) return
+    this.activeViewingTokens.delete(token)
+    this.handleSessionLostLastViewingToken(scopedSessionId)
+    // POO-467 (M3 review): the conversation nobody watches rings again.
+    this.emitNotificationCenterChanged()
+  }
+
+  /**
+   * Clear all viewing tokens bound to a workspace. Called when all windows
+   * leave a workspace (workspace switch) to ensure read/unread state is
+   * correct — and, [leak fix], each session that loses its last token is
+   * handed back at this "moved off to empty" boundary too.
+   * POO-467 (M3 review, adapted): any effective removal re-broadcasts the
+   * bell aggregate (the cleared conversations are no longer watched).
+   */
+  clearWorkspaceActiveViewing(workspaceId: string): void {
+    let cleared = 0
+    for (const [token, bound] of [...this.activeViewingTokens]) {
+      if (bound.workspaceId !== workspaceId) continue
+      this.activeViewingTokens.delete(token)
+      this.tombstoneViewingToken(token)
+      cleared++
+      this.handleSessionLostLastViewingToken(bound.sessionId)
+    }
+    // POO-467 (M3 review): the conversations nobody watches ring again.
+    if (cleared > 0) this.emitNotificationCenterChanged()
+  }
+
+  /** POO-467 整合修复: record a dead registration (bounded LRU). */
+  private tombstoneViewingToken(token: string): void {
+    this.clearedViewingTokens.delete(token) // refresh LRU recency
+    this.clearedViewingTokens.set(token, true)
+    if (this.clearedViewingTokens.size > VIEWING_TOKEN_TOMBSTONE_CAP) {
+      const oldest = this.clearedViewingTokens.keys().next().value
+      if (oldest !== undefined) this.clearedViewingTokens.delete(oldest)
     }
   }
 
   /**
-   * Clear active viewing session for a workspace.
-   * Called when all windows leave a workspace to ensure read/unread state is correct.
-   * POO-467 (M1 review): every effective clear bumps the workspace generation,
-   * invalidating any set that captured its generation before this clear.
+   * POO-467 整合修复 (attention vs ownership): the host window-manager pushes
+   * focus/blur transitions here (window closed arrives as focused=false —
+   * attention gone; the tokens themselves stay registered, the leak-fix
+   * return chain is untouched). Every EFFECTIVE change re-broadcasts the
+   * bell aggregate — M3 semantics for the focus dimension: blurring (or
+   * closing) the window makes the conversation nobody is looking at ring
+   * again at once, re-focusing restores the silence.
+   *
+   * 整合修复二轮 (回焦收敛已读): a completion that landed while the window was
+   * blurred converged the session to unread (the attention set did not
+   * include it — 失焦＝不看了). RE-focusing replays the registration path's
+   * read rule for every session this window still owns a token of: not
+   * processing + unread → markSessionRead (hasUnread clears and the fresh
+   * event moves into the seen ledger, 进了那个对话也算看过) BEFORE the
+   * replay. Without this the refocused conversation keeps hasUnread with no
+   * 「看过的」 row and rings again as a phantom when the user later leaves.
+   * The seeding path (index.ts replays already-focused windows through this
+   * same method after wiring) gets the identical convergence for free.
    */
-  clearActiveViewingSession(workspaceId: string): void {
-    const had = this.activeViewingSession.delete(workspaceId)
-    this.viewingGenerations.set(workspaceId, this.getActiveViewingGeneration(workspaceId) + 1)
-    // POO-467 (M3 review): the conversation nobody watches rings again.
-    if (had) this.emitNotificationCenterChanged()
+  setWindowFocused(webContentsId: number, focused: boolean): void {
+    const before = this.focusedWindowIds.has(webContentsId)
+    if (focused === before) return
+    if (focused) {
+      this.focusedWindowIds.add(webContentsId)
+      // 整合修复二轮: replay the registration path's read rule for the
+      // sessions this window owns tokens of (dedup — several tokens of one
+      // session may sit on the same window). markSessionRead's IN-MEMORY
+      // convergence (hasUnread / lastFresh → seen ledger) is synchronous, so
+      // the replay below already carries the settled aggregate; the fire-
+      // and-forget tail is only the metadata persist + its own broadcasts.
+      const converged = new Set<string>()
+      for (const bound of this.activeViewingTokens.values()) {
+        if (bound.webContentsId !== webContentsId || converged.has(bound.sessionId)) continue
+        converged.add(bound.sessionId)
+        const managed = this.sessions.get(bound.sessionId)
+        if (managed && !managed.isProcessing && managed.hasUnread) {
+          void this.markSessionRead(bound.sessionId)
+        }
+      }
+    } else {
+      this.focusedWindowIds.delete(webContentsId)
+    }
+    sessionLog.debug(`[window-focus] webContents=${webContentsId} focused=${focused}`)
+    this.emitNotificationCenterChanged()
   }
 
   /**
-   * Check if a session is currently being viewed by the user
+   * Check if a session is currently being viewed by the user.
+   *
+   * POO-467 整合修复 (attention vs ownership): "being viewed" now splits —
+   * OWNERSHIP is the live token (this map, feeding the leak-fix return
+   * chain); ATTENTION additionally requires the token's OWNING WINDOW to
+   * hold focus (spec 补充二: 失焦＝不看了; spec :76: 切走/失焦→红铃铛; spec
+   * :84: 关窗后跑完也要提醒). A window-bound token whose window is blurred
+   * or closed keeps its ownership (the handback chain still sees it) but no
+   * longer counts as watched — the unread state machine and the bell
+   * aggregate treat the conversation as unwatched, so a completion marks
+   * unread and the reminder fact leaves with isViewing=false (the host's
+   * decider turns that into a system notification when no Polo window is
+   * focused). Registrations without a window claim (null/undefined —
+   * headless callers and the pre-existing tests) keep the legacy
+   * "registered = viewed" semantics.
    */
   private isSessionBeingViewed(sessionId: string, workspaceId: string): boolean {
-    return this.activeViewingSession.get(workspaceId) === sessionId
+    for (const bound of this.activeViewingTokens.values()) {
+      if (bound.sessionId !== sessionId || bound.workspaceId !== workspaceId) continue
+      if (bound.webContentsId === undefined) return true
+      if (this.focusedWindowIds.has(bound.webContentsId)) return true
+    }
+    return false
   }
 
   /**
@@ -10947,8 +11511,12 @@ export class SessionManager implements ISessionManager {
   /** Bell summary cap: keep summaries one line short (panel line 2). */
   private static readonly FRESH_SUMMARY_MAX = 120
 
-  private static summarizeText(raw: string, max = SessionManager.FRESH_SUMMARY_MAX): string {
-    const text = raw.replace(/\s+/g, ' ').trim()
+  private static summarizeText(raw: string | undefined, max = SessionManager.FRESH_SUMMARY_MAX): string {
+    // POO-480 merge-integration: body-less turns (POO-479's stalled /
+    // no_response / compaction_failed routes) can leave messages whose
+    // content is not renderable text — tolerate undefined instead of
+    // throwing inside the turn-end chain.
+    const text = (typeof raw === 'string' ? raw : '').replace(/\s+/g, ' ').trim()
     // POO-467 (n2 review): slice on CODE POINTS — a CJK-agnostic UTF-16 cut
     // can split a surrogate pair and end the summary on a lone surrogate.
     const codePoints = Array.from(text)
@@ -11378,23 +11946,30 @@ export class SessionManager implements ISessionManager {
     return { marked }
   }
 
-  /** POO-467: clear the per-workspace active-viewing binding ONLY when it
-   *  still points at this session — a newer binding (the user already
-   *  switched conversations) is never clobbered by a stale clear.
-   *  POO-467 (M1 review): an EFFECTIVE clear bumps the workspace generation
-   *  so a set that awaited across this clear cannot bind afterwards. The
-   *  per-(workspace, session) clear epoch bumps on EVERY call — a no-op clear
-   *  (first entry into the workspace: the binding was empty) must invalidate
-   *  that session's in-flight set too, or a late setA binds behind setB. */
+  /** POO-467 (A5): clear EVERY viewing token bound to `sessionId` in
+   *  `workspaceId` (token ownership model — main's per-workspace binding
+   *  clear, re-based onto the token set). Tokens bound to other sessions are
+   *  never touched, so a newer binding (the user already switched
+   *  conversations) is never clobbered by a stale clear; each cleared token
+   *  runs the same leave boundary as the shell's own CAS clear (runtime
+   *  handback when the session loses its LAST token), and any effective
+   *  removal re-broadcasts the bell aggregate (M3: the conversation nobody
+   *  watches rings again).
+   *  NOTE (整合修复 review): production has NO caller — only the tests
+   *  below exercise it (the shell's per-token CAS clear and the workspace
+   *  switch cover the live paths). Kept for interface stability and as the
+   *  session-scoped bulk clear the A5 stale-clear guard is pinned against. */
   clearActiveViewingSessionFor(sessionId: string, workspaceId: string): void {
-    const epochKey = `${workspaceId}\n${sessionId}`
-    this.viewingClearEpochs.set(epochKey, (this.viewingClearEpochs.get(epochKey) ?? 0) + 1)
-    if (this.activeViewingSession.get(workspaceId) === sessionId) {
-      this.activeViewingSession.delete(workspaceId)
-      this.viewingGenerations.set(workspaceId, this.getActiveViewingGeneration(workspaceId) + 1)
-      // POO-467 (M3 review): the conversation nobody watches rings again.
-      this.emitNotificationCenterChanged()
+    let cleared = 0
+    for (const [token, bound] of [...this.activeViewingTokens]) {
+      if (bound.sessionId !== sessionId || bound.workspaceId !== workspaceId) continue
+      this.activeViewingTokens.delete(token)
+      this.tombstoneViewingToken(token)
+      cleared++
+      this.handleSessionLostLastViewingToken(sessionId)
     }
+    // POO-467 (M3 review): the conversation nobody watches rings again.
+    if (cleared > 0) this.emitNotificationCenterChanged()
   }
 
   async renameSession(sessionId: string, name: string): Promise<void> {
@@ -11527,6 +12102,9 @@ export class SessionManager implements ISessionManager {
       }
       // Signal async operation end
       managed.isAsyncOperationOngoing = false
+      // [leak fix] a guard-deferred viewing-leave hand-back retries as soon as
+      // this guard clears (e.g. title generation finished after the user left).
+      this.maybeHandbackMarkedSession(managed, 'viewing-left-after-async-op')
       this.sendEvent({ type: 'async_operation', sessionId, isOngoing: false }, managed.workspace.id)
     }
   }
@@ -12749,6 +13327,11 @@ export class SessionManager implements ISessionManager {
     const claimedAtEntry = !managed.isProcessing && !managed.turnStartReserved
     let turnStarted = false
     let taskWakeMessage: Message | undefined
+    // POO-479 unit 4 review (P1-1): THIS turn's own user message id, hoisted
+    // out of the lock-held block so the chat loop's no-motion arming (below)
+    // keys the watchdog to the message that started THIS turn — never to
+    // "the last user bubble", which a message queued mid-turn would hijack.
+    let turnUserMessageId: string | undefined
     // `holdsReservation` may grow past the entry claim: a caller that WAITED
     // on the question-state lock re-evaluates in-lock (see below) and can
     // claim a freshly freed reservation there.
@@ -12982,6 +13565,7 @@ export class SessionManager implements ISessionManager {
           userMessage = undefined
         } else if (existingMessageId) {
           userMessage = this.requireExistingMessage(managed, existingMessageId)
+          turnUserMessageId = userMessage.id
           if (userMessage.isQueued && userMessage.content.startsWith('[Task event]')) taskWakeMessage = userMessage
           // A replayed QUEUED message (not the answer's own resume call)
           // supersedes a pending recovery: the answer content is already in
@@ -13046,6 +13630,7 @@ export class SessionManager implements ISessionManager {
             fileSelectionReferences: options?.fileSelectionReferences,
             ...(skillMentionResolution ? { skillMentions: skillMentionResolution.mentions } : {}),
           }
+          turnUserMessageId = userMessage.id
           managed.messages.push(userMessage)
 
           // POO-293: stage the inlined skill bodies and the satisfied slugs
@@ -13350,6 +13935,11 @@ export class SessionManager implements ISessionManager {
     let turnTimingExit: TurnTimingExitKind = 'error'
     let turnTimingExitAt: number | undefined
     let turnTimingStopReason: TurnTimingStopReason | undefined
+    // POO-479 unit 4 (plan Q7): the turn's REAL retry count — the worker's
+    // auto model requests beyond the user's own, summed from turn_outcome.auto
+    // (continuations + thinkingRetries + emptyRetries + limitDowngrades +
+    // overflowResends). 0 until a turn_outcome reports otherwise.
+    let turnTimingRetries = 0
 
     // R31-5: the lifecycle state machine spans from the transition to
     // processing through ACTUAL agent/chat start — every post-confirm/
@@ -13703,10 +14293,37 @@ export class SessionManager implements ISessionManager {
       // Uses <system-reminder> tags so the LLM treats it as transient system guidance
       // rather than part of the user's message content. The original message is stored
       // in session JSONL (line ~3952); this only affects the SDK's in-process context.
+      //
+      // POO-480 unit 8 review P3-1: the stop hand-off (below) and this
+      // interruption note are semantically OPPOSITE — "continue from the
+      // exact point where it stopped" vs "do not repeat or continue the
+      // interrupted response". When a parked stop rides THIS send, the stop
+      // reminder WINS and the interruption note is skipped (the flag is still
+      // consumed one-shot so a stale「was interrupted」cannot leak onto a
+      // later turn).
+      const parkedStop = !internalContinuation ? managed.lastSystemStop : undefined
+      const stopReminder = parkedStop ? buildLastSystemStopReminder(parkedStop) : null
+      if (parkedStop) managed.lastSystemStop = undefined
       let effectiveMessage = message
       if (managed.wasInterrupted) {
-        effectiveMessage = `${message}\n\n<system-reminder>The previous assistant response was interrupted by the user and may be incomplete. Do not repeat or continue the interrupted response unless asked. Focus on the new message above.</system-reminder>`
         managed.wasInterrupted = false
+        if (!stopReminder) {
+          effectiveMessage = `${message}\n\n<system-reminder>The previous assistant response was interrupted by the user and may be incomplete. Do not repeat or continue the interrupted response unless asked. Focus on the new message above.</system-reminder>`
+        }
+      }
+
+      // POO-480 unit 8 — the「回一句接着做」one-shot hand-off (plan §4 单元 8).
+      // The last stop-explaining terminal parked `lastSystemStop`; THIS send
+      // consumes it: the hidden reminder tells the model why the previous turn
+      // stopped and where, so the user's "回一句" resumes instead of restarting.
+      // One-shot (cleared above — a queued replay of the same turn does not
+      // re-deliver it); the goal-continuation path is EXCLUDED — the goal's own
+      // continuation prompt carries the hand-off (continueGoal consumed the
+      // slot already; ruling ⑧ keeps the goal round free of the chat-frame
+      // reminder). SDK context only: never a user bubble, never persisted.
+      if (stopReminder) {
+        effectiveMessage = `${effectiveMessage}\n\n${stopReminder}`
+        sessionLog.info(`LAST_SYSTEM_STOP_INJECT outcome=${parkedStop!.outcome} tailChars=${parkedStop!.tail?.length ?? 0}`)
       }
 
       // POO-103: one-shot GenUI widget state injection. Entries were queued by
@@ -13883,6 +14500,19 @@ export class SessionManager implements ISessionManager {
       // boundary (step/limit cutoff) reports `tool_use`, not a hard-written
       // `end_turn`.
       let piEndedOnToolUse = false
+      // POO-479 unit 4: the worker's ONE per-turn terminal (polo_turn_end →
+      // turn_outcome), consumed by the terminal table at the `complete`
+      // event (plan §3 终态 → 主进程处理).
+      let turnOutcomeEvent: Extract<AgentEvent, { type: 'turn_outcome' }> | undefined
+      // POO-480 unit 8 review P1: the「回一句」hand-off tail must come from
+      // THIS turn's own final text. A turn that only made tool calls (W24:
+      // truncated tool calls exhausted the budget) wrote no body — falling
+      // back to the session-wide last non-intermediate assistant message
+      // would quote a PREVIOUS turn's closing line as "It ended with", and
+      // that reverse-find also lets sub-agent text (parentToolUseId)
+      // through. Record the last top-level final text seen in THIS turn's
+      // event stream; none → no tail parked.
+      let turnFinalText: string | undefined
 
       for await (const event of chatIterator) {
         if (this.cliAuthority && (!this.isOwnedCliSession(managed) || managed.runtimeOwnerToken !== cliTurnOwnerToken)) throw new Error('CLI_EXECUTION_GENERATION_REVOKED')
@@ -13910,9 +14540,34 @@ export class SessionManager implements ISessionManager {
           turnTiming?.noteHttpError()
         } else if (event.type === 'text_complete') {
           piEndedOnToolUse = event.isIntermediate === true
+          // POO-480 unit 8 review P1: only a FINAL (non-intermediate),
+          // top-level (no parentToolUseId) text of THIS turn feeds the tail.
+          if (event.isIntermediate === false && !event.parentToolUseId) turnFinalText = event.text
         } else if (event.type === 'tool_start') {
           piEndedOnToolUse = true
+        } else if (event.type === 'turn_outcome') {
+          turnOutcomeEvent = event
         }
+        // POO-479 unit 4 — no-motion watchdog (plan Q6): armed from THIS
+        // turn's `prompt_dispatched` for user-initiated sends only; ANY
+        // later event proves motion and cancels it (the plan's "重置" and
+        // "已开始" collapse into one cancel — no current event type is a
+        // live signal that is not a start sign). The worker's own
+        // first-event/stream-idle watchdogs own the live-but-silent case;
+        // this fallback catches a fully wedged worker. POO-479 review
+        // (ruling ⑦): the worker's `turn_started` PERMANENTLY disarms the
+        // watch for this turn. The turn's own user message id rides in from
+        // the send site — never re-derived from "the last user bubble",
+        // which a queued message would hijack (review P1-1).
+        this.noteTurnEventForNoMotionWatch(managed, event, {
+          internalContinuation,
+          isAuthRetry: _isAuthRetry,
+          turnMessageId: turnUserMessageId,
+          message,
+          attachments,
+          storedAttachments,
+          options,
+        })
         // Log events (skip noisy text_delta)
         if (event.type !== 'text_delta') {
           if (event.type === 'tool_start') {
@@ -14080,10 +14735,122 @@ export class SessionManager implements ISessionManager {
           // after a tool boundary is `tool_use`, not a hard-written
           // end_turn); a stop request that landed before the loop drained
           // labels the turn `aborted` regardless of the complete event.
-          turnTimingExit = managed.stopRequested ? 'aborted' : 'complete'
-          turnTimingExitAt = performance.now()
-          if (turnTimingExit === 'complete') {
-            turnTimingStopReason = piEndedOnToolUse ? 'tool_use' : 'end_turn'
+          // POO-479 unit 4 — the terminal table (plan §3 终态 → 主进程处理),
+          // driven by the worker's `turn_outcome` (polo_turn_end). Without
+          // one (Claude/Codex backends, or a wedged worker the no-motion
+          // watchdog cancelled) the historic derivation stands:
+          // - incomplete/thinking_only → complete + output_limit/thinking_only
+          //   + chat.turnStop.incomplete note;
+          // - empty_response → complete + empty_response + noResponse note
+          //   (with the resend affordance);
+          // - stalled/no_response/compaction_failed → the error path
+          //   (lastTurnFailure marked, billing runs closed, no goal
+          //   continuation) + the matching note (+ resend for no_response /
+          //   compaction_failed);
+          // - error → the COMPLETE route (plan §7 ruling ⑥: the baseline
+          //   behaviour — the error event itself already surfaced through
+          //   processEvent and marked lastTurnFailure, so the next prompt
+          //   rebuilds the agent; the goal controller keeps driving, the
+          //   auth-expiry attemptAuthRetry path stays intact) with the
+          //   timing stopReason 'error';
+          // - completed/aborted → the existing routes.
+          const turnOutcome = turnOutcomeEvent?.outcome
+          if (turnOutcome) {
+            const auto = turnOutcomeEvent!.auto
+            // POO-479 unit 4 / POO-480 unit 8: the retries aggregate sums the
+            // worker's auto counters — continuations + thinkingRetries +
+            // emptyRetries + limitDowngrades + overflowResends. limitDowngrades
+            // rides the NEW definition (POO-480 review P3-1): a rejected RAISE
+            // fell back ('raise_fallback') is reported by the worker as NOT a
+            // downgrade — the raised cap never took effect — so the aggregate
+            // counts TRUE ladder downgrades only; no exclusion is needed here.
+            turnTimingRetries = auto.continuations + auto.thinkingRetries + auto.emptyRetries + auto.limitDowngrades + auto.overflowResends
+            writeDiagEvent({
+              event: 'turn_outcome',
+              outcome: turnOutcome,
+              reasons: turnOutcomeEvent!.reasons,
+              continuations: auto.continuations,
+              thinkingRetries: auto.thinkingRetries,
+              emptyRetries: auto.emptyRetries,
+              toolBlocks: auto.toolBlocks,
+              limitDowngrades: auto.limitDowngrades,
+              overflowResends: auto.overflowResends,
+              compactions: auto.compactions,
+              segments: auto.segments,
+            })
+          }
+          // POO-480 unit 8 — the「回一句接着做」hand-off state (plan §4 单元 8):
+          // a stop-explaining terminal parks { outcome, tail } on the session
+          // for the NEXT send's one-shot hidden reminder; a clean terminal
+          // (completed / aborted — including the stop-requested exit — and the
+          // error terminal, whose red card already explained) clears any stale
+          // hand-off. The tail is THIS turn's final assistant text (末 200 字)
+          // and only the incomplete row consumes it — the other rows resume
+          // from the visible conversation, not an exact point.
+          // Ruling ⑧ (plan §7, extended by the unit 8 review): a GOAL-bound
+          // turn never renders the「先停了，你回一句」note for ANY of the
+          // three explanatory complete-route terminals (incomplete /
+          // thinking_only / empty_response) — the goal controller
+          // auto-continues and the「你回一句」note would fight it; the
+          // hand-off rides the goal continuation prompt instead
+          // (lastSystemStop still parks). The error-route rows keep their
+          // notes in goal mode (照终态表).
+          const goalAutoContinues = managed.goalRuntime?.turn !== undefined
+          if (turnOutcome) {
+            if (managed.stopRequested || turnOutcome === 'completed' || turnOutcome === 'aborted' || turnOutcome === 'error') {
+              managed.lastSystemStop = undefined
+            } else {
+              // POO-480 unit 8 review P1: the tail comes from THIS turn's
+              // own final top-level text (turnFinalText, gathered in the
+              // event loop) — never from the session-wide lastAssistantMsg,
+              // which a body-less turn (W24 tool-exhaustion shape) would
+              // resolve to a PREVIOUS round's closing line. No body this
+              // turn → no tail. Code-point-safe truncation (P3-6): a UTF-16
+              // slice(-200) could cut an astral emoji in half; Array.from
+              // iterates code points. The reminder-frame fence (marker text
+              // stripped) is applied by the CONSUMERS (buildLastSystemStop-
+              // Reminder / the goal continuation prompt), not here.
+              const tailText = turnOutcome === 'incomplete' && typeof turnFinalText === 'string'
+                ? Array.from(turnFinalText).slice(-LAST_SYSTEM_STOP_TAIL_CHARS).join('')
+                : undefined
+              managed.lastSystemStop = {
+                outcome: turnOutcome,
+                ...(tailText && tailText.length > 0 ? { tail: tailText } : {}),
+              }
+            }
+          }
+          if (managed.stopRequested) {
+            turnTimingExit = 'aborted'
+            turnTimingExitAt = performance.now()
+          } else if (turnOutcome === 'stalled' || turnOutcome === 'no_response' || turnOutcome === 'compaction_failed') {
+            turnTimingExit = 'error'
+            turnTimingExitAt = performance.now()
+            turnTimingStopReason = turnOutcome
+            if (turnOutcome === 'stalled') this.pushTurnStopNote(managed, 'turn_stalled', 'chat.turnStop.stalled')
+            if (turnOutcome === 'no_response') this.pushTurnStopNote(managed, 'no_response', 'chat.turnStop.noResponse')
+            if (turnOutcome === 'compaction_failed') this.pushTurnStopNote(managed, 'compaction_failed', 'chat.turnStop.compactionFailed')
+          } else {
+            turnTimingExit = 'complete'
+            turnTimingExitAt = performance.now()
+            if (turnOutcome === 'error') {
+              // Plan §7 ruling ⑥: the error terminal closes through the
+              // complete route — no turnStop note (the error message already
+              // rendered), timing stopReason 'error', goal continuation and
+              // the auth-retry pipeline untouched.
+              turnTimingStopReason = 'error'
+            } else if (turnOutcome === 'incomplete' || turnOutcome === 'thinking_only') {
+              turnTimingStopReason = turnOutcome === 'incomplete' ? 'output_limit' : 'thinking_only'
+              // Ruling ⑧ (extended): goal mode auto-continues — the「你回一句」
+              // note is suppressed for BOTH rows, same reasoning as
+              // incomplete/empty_response.
+              if (!goalAutoContinues) this.pushTurnStopNote(managed, 'turn_incomplete', 'chat.turnStop.incomplete')
+            } else if (turnOutcome === 'empty_response') {
+              turnTimingStopReason = 'empty_response'
+              // Ruling ⑧ (extended): goal mode auto-continues — no「你回一句」note.
+              if (!goalAutoContinues) this.pushTurnStopNote(managed, 'no_response', 'chat.turnStop.noResponse')
+            } else {
+              turnTimingStopReason = piEndedOnToolUse ? 'tool_use' : 'end_turn'
+            }
           }
           // POO-134 ICR-4: settle a DEFERRED candidate verification HERE — the
           // SDK turn has finished (no residual own-task execution) while
@@ -14112,7 +14879,18 @@ export class SessionManager implements ISessionManager {
             }
           }
           sendSpan.end()
-          this.onProcessingStopped(sessionId, 'complete')
+          // POO-479 unit 4: the error-path outcomes (stalled / no_response /
+          // compaction_failed) close the turn through the error cleanup —
+          // lastTurnFailure marked (the next prompt rebuilds the agent),
+          // billing runs closed, NO goal continuation — while the renderer
+          // still receives the ordinary complete event through
+          // onProcessingStopped's step 5. Ruling ⑥: the `error` terminal
+          // closes through the COMPLETE route (the baseline behaviour — the
+          // error event already marked lastTurnFailure and surfaced).
+          this.onProcessingStopped(
+            sessionId,
+            turnTimingExit === 'error' ? 'error' : 'complete',
+          )
           return  // Exit function, skip finally block (onProcessingStopped handles cleanup)
         }
 
@@ -14130,12 +14908,24 @@ export class SessionManager implements ISessionManager {
         turnTimingExit = 'aborted'
         turnTimingExitAt = performance.now()
       } else if (managed.stopRequested) {
-        sessionLog.info('Chat loop completed after stop request - events drained successfully')
-        // POO-437: the user stopped this turn — it ends `aborted`, never a
-        // completion with a substituted first-text time.
-        turnTimingExit = 'aborted'
-        turnTimingExitAt = performance.now()
-        this.onProcessingStopped(sessionId, 'interrupted')
+        // POO-479 unit 4: the no-motion watchdog's SECOND firing already
+        // pushed the no_response note and silently cancelled this wedged
+        // turn — it ends as the no_response terminal (error path), not as
+        // the user-stop interrupt.
+        if (managed.noMotionTerminal) {
+          sessionLog.info('Chat loop drained after the no-motion terminal cancel — no_response')
+          turnTimingExit = 'error'
+          turnTimingExitAt = performance.now()
+          turnTimingStopReason = 'no_response'
+          this.onProcessingStopped(sessionId, 'error')
+        } else {
+          sessionLog.info('Chat loop completed after stop request - events drained successfully')
+          // POO-437: the user stopped this turn — it ends `aborted`, never a
+          // completion with a substituted first-text time.
+          turnTimingExit = 'aborted'
+          turnTimingExitAt = performance.now()
+          this.onProcessingStopped(sessionId, 'interrupted')
+        }
       } else {
         sessionLog.info('Chat loop exited unexpectedly')
         // POO-437: the generator died without a complete while the lease was
@@ -14217,6 +15007,17 @@ export class SessionManager implements ISessionManager {
         this.onProcessingStopped(sessionId, 'error')
       }
     } finally {
+      // POO-479 unit 4: whatever exit the turn took, its no-motion watchdog
+      // dies with it (a stale 30 s timer must never fire into the next turn).
+      this.disarmNoMotionWatch(managed)
+      // POO-479 unit 4 review (ruling ⑦): the started latch dies with the
+      // turn too. The onProcessingStopped clearing covers the ordinary exits,
+      // but the UI handoff exits (plan submission / auth request / structured
+      // question) leave through interruptForHandoff + setProcessing(false)
+      // WITHOUT onProcessingStopped — without this line such a turn would
+      // stay latched as "started" forever and the NEXT turn's
+      // prompt_dispatched would refuse to arm the watchdog.
+      managed.noMotionStartedSeen = undefined
       // Backend completion, failure or UI handoff consumes this wake-up.
       // Bootstrap failures never reach this boundary and remain recoverable.
       if (taskWakeMessage && this.sessions.get(sessionId) === managed) {
@@ -14263,11 +15064,27 @@ export class SessionManager implements ISessionManager {
       // from the billing module's own record). `recordExit` itself is
       // idempotent per tracker, and the shared identity registry is the
       // last-resort dedupe.
-      turnTiming?.recordExit(turnTimingExit, { stopReason: turnTimingStopReason, exitAt: turnTimingExitAt })
+      turnTiming?.recordExit(turnTimingExit, { stopReason: turnTimingStopReason, exitAt: turnTimingExitAt, retries: turnTimingRetries })
     }
   }
 
-  async cancelProcessing(sessionId: string, silent = false): Promise<void> {
+  /**
+   * @param silent - suppress the user-facing「Response interrupted」marker
+   * @param options - POO-479 unit 4 review: the no-motion watchdog's silent
+   * cancel is NOT a user stop. `preserveQueuedMessages` keeps unrelated
+   * queued messages queued (their bubbles stay persisted, nothing is
+   * restored to the input box); `restoreWasInterrupted` (naming is historical
+   * — it RESTORES nothing) means "do NOT set wasInterrupted": the flag keeps
+   * whatever value it already had. On the silent-replay path the turn was not
+   * really user-interrupted, so it must not be newly branded as such; if a
+   * queued scenario already had `wasInterrupted: true`, that stays true
+   * (kept, not recomputed) — review P3.
+   */
+  async cancelProcessing(
+    sessionId: string,
+    silent = false,
+    options?: { preserveQueuedMessages?: boolean; restoreWasInterrupted?: boolean },
+  ): Promise<void> {
     const managed = this.sessions.get(sessionId)
     if (!managed) {
       return // Session not found, nothing to cancel
@@ -14319,21 +15136,29 @@ export class SessionManager implements ISessionManager {
 
     sessionLog.info('Cancelling processing for session:', sessionId, silent ? '(silent)' : '')
 
-    // Collect queued message text for input restoration before clearing
-    const queuedTexts = managed.messageQueue.map(q => q.message)
+    // Collect queued message text for input restoration before clearing.
+    // POO-479 review (P1-1): the no-motion silent cancel preserves the queue
+    // — a wedged turn's watchdog must not swallow messages the user queued
+    // behind it, so nothing is collected, cleared, popped back to the input
+    // box or un-persisted on that path.
+    const queuedTexts = options?.preserveQueuedMessages
+      ? []
+      : managed.messageQueue.map(q => q.message)
 
-    // Collect queued message IDs so we can remove them from the messages array
-    // (they were added when sendMessage was called during processing)
-    const queuedMessageIds = new Set(
-      managed.messageQueue.map(q => q.messageId).filter((id): id is string => !!id)
-    )
+    if (!options?.preserveQueuedMessages) {
+      // Collect queued message IDs so we can remove them from the messages array
+      // (they were added when sendMessage was called during processing)
+      const queuedMessageIds = new Set(
+        managed.messageQueue.map(q => q.messageId).filter((id): id is string => !!id)
+      )
 
-    // Clear queue - user explicitly stopped, don't process queued messages
-    managed.messageQueue = []
+      // Clear queue - user explicitly stopped, don't process queued messages
+      managed.messageQueue = []
 
-    // Remove queued user messages from the persisted messages array
-    if (queuedMessageIds.size > 0) {
-      managed.messages = managed.messages.filter(m => !queuedMessageIds.has(m.id))
+      // Remove queued user messages from the persisted messages array
+      if (queuedMessageIds.size > 0) {
+        managed.messages = managed.messages.filter(m => !queuedMessageIds.has(m.id))
+      }
     }
 
     // Signal intent to stop - let the event loop drain remaining events before clearing isProcessing
@@ -14341,8 +15166,15 @@ export class SessionManager implements ISessionManager {
     managed.stopRequested = true
 
     // Track interruption so the next user message gets a context note
-    // telling the LLM the previous response was cut short
-    managed.wasInterrupted = true
+    // telling the LLM the previous response was cut short.
+    // POO-479 review (P3): `restoreWasInterrupted` restores nothing — it
+    // means "leave wasInterrupted untouched". The no-motion RESEND cancel
+    // passes it because that turn was not really user-interrupted; when a
+    // queued scenario already had the flag true it stays true (kept as-is,
+    // not recomputed from this cancel).
+    if (!options?.restoreWasInterrupted) {
+      managed.wasInterrupted = true
+    }
 
     // POO-134 (F-R2-1, Plan-locked order): a USER stop on a running Goal turn
     // pauses the Goal — it never ends it and never resumes by itself. The
@@ -14601,6 +15433,11 @@ export class SessionManager implements ISessionManager {
     // contract as getOrCreateAgent, which runs right after under its own
     // acquisition — the non-reentrant lock is never held across both).
     await this.withAgentRuntimeLifecycleLock(managed, async () => {
+      // [leak fix] retry point ④: a viewing-leave-marked session whose hand-back
+      // was deferred (async op, auth-retry, …) converges BEFORE the reuse
+      // decision — the send below then cold-starts on a fresh runtime instead
+      // of silently reusing a runtime the user already walked away from.
+      this.maybeHandbackMarkedSession(managed, 'viewing-left-before-send')
       const failure = managed.lastTurnFailure
       const runtimeDead = managed.agent?.isRuntimeHealthy?.() === false
       if (!failure && !runtimeDead) return
@@ -14654,9 +15491,23 @@ export class SessionManager implements ISessionManager {
         sessionLog.info(`[auth-retry] Resetting summarization client for session ${sessionId}`)
         resetSummarizationClient()
 
-        // 2. Destroy the agent — the new agent's postInit() will refresh auth
+        // 2. Destroy the agent — the new agent's postInit() will refresh auth.
+        // [fix-agent-subprocess-leak] the previous bare `managed.agent = null`
+        // orphaned the live PiAgent subprocess (never killed — a subprocess
+        // leaked on every auth-expired message). Route through the same STRICT
+        // bounded disposal every other caller uses (P1-1: no bestEffort — a
+        // failed teardown leaves disposalIncomplete + quarantine, which the
+        // retry's getOrCreateAgent settles before constructing the successor),
+        // under the per-session lifecycle lock so it cannot race a concurrent
+        // runtime refresh/hand-back. Failure never blocks the retry (this
+        // whole block already runs inside the setImmediate try/catch below).
         sessionLog.info(`[auth-retry] Destroying agent for session ${sessionId}`)
-        managed.agent = null
+        try {
+          await this.withAgentRuntimeLifecycleLock(managed, () =>
+            this.disposeManagedAgentRuntime(managed, 'auth-retry'))
+        } catch (disposeError) {
+          sessionLog.warn(`[auth-retry] Agent runtime disposal for session ${sessionId} failed; continuing retry:`, disposeError)
+        }
 
         // 3. Retry the message
         const retryMessage = managed.lastSentMessage
@@ -14696,8 +15547,13 @@ export class SessionManager implements ISessionManager {
             retryInternalContinuation,
           )
           sessionLog.info(`[auth-retry] Retry completed for session ${sessionId}`)
+          // [leak fix] retry point ③: a viewing-leave marker deferred by the
+          // auth-retry guards converges once the retry turn has settled.
+          this.maybeHandbackMarkedSession(managed, 'viewing-left-after-auth-retry')
         } else {
           managed.authRetryInProgress = false
+          // [leak fix] retry point ③ (nothing to retry): same convergence.
+          this.maybeHandbackMarkedSession(managed, 'viewing-left-after-auth-retry')
         }
       } catch (retryError) {
         managed.authRetryInProgress = false
@@ -14727,6 +15583,234 @@ export class SessionManager implements ISessionManager {
     return true
   }
 
+  // ==========================================================================
+  // POO-479 unit 4 — the no-motion watchdog (plan Q6)
+  //
+  // The worker's own watchdogs end a live-but-silent turn (first event,
+  // stream idle), but the WORKER ITSELF can wedge without emitting anything.
+  // The fallback lives HERE: armed from `prompt_dispatched` (pi-agent.ts
+  // right after the prompt write), cancelled by the first subsequent event,
+  // PERMANENTLY disarmed by the worker's `started` signal (plan §7 ruling
+  // ⑦ — the main timer only ever guards「prompt written → request issued」),
+  // and at NO_MOTION_RESEND_TIMEOUT_MS an un-started turn replays its
+  // original user message through the ordinary queue (same message id — no
+  // duplicate bubble) after a silent cancel that preserves unrelated queued
+  // messages (review P1-1). A second silent round for the SAME message ends
+  // the turn no_response with the「重新发送」note.
+  // Resends write diag only — 界面不留痕 (spec 3.6: 自动处理不产生界面).
+  // Goal-mode internal continuations never arm it (they pause through the
+  // goal controller's own logic). `TURN_RUNTIME_FLAGS.watchdogs:false` (the
+  // shared rollback switch) turns the whole thing off — no arming, no
+  // resend, no terminal (review P1-2).
+  // ==========================================================================
+
+  /**
+   * The chat loop's per-event no-motion dispatch — the ONE branch every real
+   * event-ring event flows through (POO-479 unit 4): `prompt_dispatched`
+   * arms, `turn_started` (the worker's first model request was issued,
+   * plan §7 ruling ⑦) latches the permanent disarm for the turn, anything
+   * else proves motion. Extracted verbatim from the loop so tests drive the
+   * same dispatch with real event shapes.
+   */
+  private noteTurnEventForNoMotionWatch(
+    managed: ManagedSession,
+    event: Pick<AgentEvent, 'type'>,
+    context: {
+      internalContinuation?: unknown
+      isAuthRetry?: boolean
+      turnMessageId?: string
+      message: string
+      attachments?: FileAttachment[]
+      storedAttachments?: StoredAttachment[]
+      options?: SendMessageOptions
+    },
+  ): void {
+    if (event.type === 'turn_started') {
+      this.noteNoMotionStarted(managed)
+    } else if (event.type === 'prompt_dispatched') {
+      this.maybeArmNoMotionWatch(managed, context)
+    } else {
+      this.noteNoMotionActivity(managed)
+    }
+  }
+
+  /**
+   * The arming gate (plan Q6: 仅限用户发起的发送): goal-mode internal
+   * continuations and auth-retry resends never arm the watchdog — a stuck
+   * internal send pauses through the goal controller's own logic, and the
+   * auth retry manages its own resend. The turn's user message id comes
+   * from the SEND SITE (the loop's `userMessage`, review P1-1) — its id keys
+   * the one-silent-replay budget and the no-duplicate-bubble queue replay.
+   */
+  private maybeArmNoMotionWatch(
+    managed: ManagedSession,
+    context: {
+      internalContinuation?: unknown
+      isAuthRetry?: boolean
+      turnMessageId?: string
+      message: string
+      attachments?: FileAttachment[]
+      storedAttachments?: StoredAttachment[]
+      options?: SendMessageOptions
+    },
+  ): void {
+    // Review P1-2: the shared rollback flag gates the MAIN-process watchdog
+    // too — false means no arming, no silent resend, no no_response terminal.
+    if (!TURN_RUNTIME_FLAGS.watchdogs) return
+    if (context.internalContinuation || context.isAuthRetry) return
+    // Ruling ⑦: after the worker's started signal, this turn's silence is
+    // the worker's first-event watchdog's business — never re-arm here.
+    if (managed.noMotionStartedSeen) return
+    this.armNoMotionWatch(managed, {
+      ...(context.turnMessageId ? { messageId: context.turnMessageId } : {}),
+      message: context.message,
+      ...(context.attachments ? { attachments: context.attachments } : {}),
+      ...(context.storedAttachments ? { storedAttachments: context.storedAttachments } : {}),
+      ...(context.options ? { options: context.options } : {}),
+    })
+  }
+
+  private disarmNoMotionWatch(managed: ManagedSession): void {
+    if (!managed.noMotionWatch) return
+    clearTimeout(managed.noMotionWatch.timer)
+    managed.noMotionWatch = undefined
+  }
+
+  private armNoMotionWatch(
+    managed: ManagedSession,
+    context: { messageId?: string; message: string; attachments?: FileAttachment[]; storedAttachments?: StoredAttachment[]; options?: SendMessageOptions },
+  ): void {
+    this.disarmNoMotionWatch(managed)
+    // POO-479 review (P3): the timer callback carries its own catch — a
+    // rejecting handler must never surface as an unhandled rejection.
+    const timer = setTimeout(() => {
+      this.handleNoMotionTimeout(managed.id).catch(error => {
+        sessionLog.error(`No-motion watchdog handler failed for session ${managed.id}:`, error)
+      })
+    }, NO_MOTION_RESEND_TIMEOUT_MS)
+    // Never hold the event loop open for a watchdog.
+    timer.unref?.()
+    managed.noMotionWatch = { timer, ...context }
+  }
+
+  /** Any turn event after `prompt_dispatched` proves motion — cancel the watch. */
+  private noteNoMotionActivity(managed: ManagedSession): void {
+    if (!managed.noMotionWatch) return
+    this.disarmNoMotionWatch(managed)
+  }
+
+  /**
+   * POO-479 review (plan §7 ruling ⑦): the worker reported this turn's first
+   * model request as ISSUED (`polo_turn_status{phase:'started'}`, or the
+   * adapter's first-producing-event re-emission). The main-process watch is
+   * PERMANENTLY disarmed for this turn — the timer is gone and cannot come
+   * back (the arming gate refuses while the latch is set), so it can never
+   * resend or terminate a turn the worker has already started driving.
+   */
+  private noteNoMotionStarted(managed: ManagedSession): void {
+    managed.noMotionStartedSeen = true
+    this.disarmNoMotionWatch(managed)
+  }
+
+  private async handleNoMotionTimeout(sessionId: string): Promise<void> {
+    const managed = this.sessions.get(sessionId)
+    if (!managed?.noMotionWatch) return
+    const watch = managed.noMotionWatch
+    managed.noMotionWatch = undefined
+
+    // POO-479 review (P3): a user stop that raced the deadline wins — the
+    // turn is already being torn down as an interrupt, and a watchdog replay
+    // or terminal landing on top of it would fight the cancel path.
+    if (managed.stopRequested) {
+      sessionLog.info(`No-motion watchdog stood down for session ${sessionId}: the user already requested a stop`)
+      return
+    }
+
+    // Second silent round for the SAME message → terminal no_response
+    // (plan Q6: 再来一次 → no_response；不重复做事、不重复产生费用).
+    if (watch.messageId && managed.noMotionResendDoneFor === watch.messageId) {
+      managed.noMotionResendDoneFor = undefined
+      managed.noMotionTerminal = true
+      writeDiagEvent({ event: 'turn_no_motion_resend', messageId: watch.messageId, attempt: 2 })
+      sessionLog.warn(`No-motion watchdog: second silent round for message ${watch.messageId} — ending no_response`)
+      this.pushTurnStopNote(managed, 'no_response', 'chat.turnStop.noResponse')
+      // Review P1-1: even the terminal cancel is not a user stop — unrelated
+      // queued messages stay queued and replay after the terminal.
+      await this.cancelProcessing(sessionId, true, { preserveQueuedMessages: true })
+      // The wedged turn's own exit reads noMotionTerminal and routes to the
+      // no_response terminal (error path); with no live loop the cancel's
+      // ordinary silent interrupted close is the honest one.
+      return
+    }
+
+    // First firing: replay the SAME user message through the ordinary queue.
+    // The silent cancel PRESERVES the queue (review P1-1 — a wedged turn's
+    // watchdog is not a user stop: unrelated queued messages keep their
+    // bubbles and their place), and the replay entry goes in at the queue
+    // FRONT so the wedged turn's own message replays BEFORE anything the
+    // user queued behind it. With the session already idle the replay kicks
+    // here; with a wedged generator still draining, the turn's own exit
+    // (loop drain or the 5s safety timeout) reaches onProcessingStopped's
+    // step 5 and replays the SAME entry — the entry is pushed exactly once
+    // and the two triggers are mutually exclusive.
+    if (watch.messageId) managed.noMotionResendDoneFor = watch.messageId
+    writeDiagEvent({ event: 'turn_no_motion_resend', ...(watch.messageId ? { messageId: watch.messageId } : {}), attempt: 1 })
+    sessionLog.warn(`No-motion watchdog: no start sign within ${NO_MOTION_RESEND_TIMEOUT_MS}ms — silent replay of the same message`)
+    await this.cancelProcessing(sessionId, true, { preserveQueuedMessages: true, restoreWasInterrupted: true })
+    if (this.sessions.get(sessionId) !== managed) return
+    // Review P2-1: the replay CONTINUES a goal-bound turn — record the
+    // binding so the cancelled turn's exit skips the goal's failure pause
+    // (the replayed turn binds its own goalRuntime.turn; step 8 compares
+    // identities, so the skip covers exactly this hand-off).
+    // Review P3: this enqueue racing the cancelled turn's own exit (which
+    // would replay the SAME entry at step 5) is deliberately left to
+    // microtask ordering — the exit resumes from the abort's generator pull,
+    // which always lands after this synchronous block. No explicit
+    // synchronization: reviewer-verified stable across 5 consecutive runs.
+    const goalTurnBinding = managed.goalRuntime?.turn
+    if (goalTurnBinding) managed.noMotionReplayForGoalTurn = goalTurnBinding
+    managed.messageQueue.unshift({
+      message: watch.message,
+      ...(watch.attachments ? { attachments: watch.attachments } : {}),
+      ...(watch.storedAttachments ? { storedAttachments: watch.storedAttachments } : {}),
+      ...(watch.options ? { options: watch.options } : {}),
+      ...(watch.messageId ? { messageId: watch.messageId } : {}),
+      source: 'no-motion-resend',
+    })
+    if (!managed.isProcessing) this.processNextQueuedMessage(sessionId)
+  }
+
+  /**
+   * The turn-stop note (plan §3 终态表界面 column): one info message with a
+   * machine statusType; the renderer renders the localized chat.turnStop.*
+   * copy (and the resend affordance for no_response / compaction_failed)
+   * from the statusType, never from the stored content. The stored content
+   * is the main-process localization — a fallback for logs and older
+   * renderers.
+   */
+  private pushTurnStopNote(managed: ManagedSession, statusType: 'no_response' | 'turn_incomplete' | 'turn_stalled' | 'compaction_failed', i18nKey: string): void {
+    this.flushDelta(managed.id, managed.workspace.id)
+    const note: Message = {
+      id: generateMessageId(),
+      role: 'info',
+      // POO-480 merge-integration: i18n.t can return undefined when the key
+      // is missing (unit-test i18n without the locale files) — a Message
+      // content must stay a string, or the bell's buildFailedFresh →
+      // summarizeText throws on it and kills the turn-end goal routing.
+      content: i18n.t(i18nKey) ?? '',
+      timestamp: this.monotonic(),
+      statusType,
+    }
+    managed.messages.push(note)
+    this.sendEvent({
+      type: 'info',
+      sessionId: managed.id,
+      message: note.content,
+      statusType,
+      timestamp: note.timestamp,
+    }, managed.workspace.id)
+  }
+
   /**
    * Central handler for when processing stops (any reason).
    * Single source of truth for cleanup and queue processing.
@@ -14753,6 +15837,23 @@ export class SessionManager implements ISessionManager {
     const wasStopRequested = managed.stopRequested
     this.setProcessing(managed, false)
     managed.stopRequested = false  // Reset for next turn
+    // POO-479 unit 4: the no-motion watch dies with the turn (the finally in
+    // send disarms too — this covers every other exit). A COMPLETED turn
+    // releases the one-silent-replay budget (the message was answered); the
+    // budget of a turn ended by the watchdog's own second firing was already
+    // consumed there, and a stale id after interrupted/error can never match
+    // a different message.
+    this.disarmNoMotionWatch(managed)
+    // POO-479 review (ruling ⑦): the started latch dies with the turn — the
+    // NEXT turn arms fresh (a late dispatch of a new prompt must arm).
+    managed.noMotionStartedSeen = undefined
+    // Review P2-1: the replay-continues-goal marker is consumed by a
+    // completed turn (the replay finished and step 7 owns the goal); any
+    // other outcome keeps it only as a stale identity that can never match
+    // the next turn's fresh binding.
+    if (reason === 'complete') managed.noMotionReplayForGoalTurn = undefined
+    if (reason === 'complete') managed.noMotionResendDoneFor = undefined
+    managed.noMotionTerminal = undefined
     // POO-439 fallback timing: a turn that never streamed any text still gets
     // its deferred AI title at the turn's end (no-op when the first-text
     // trigger already consumed it — consumePendingTitleGeneration is
@@ -14785,6 +15886,15 @@ export class SessionManager implements ISessionManager {
     // naturally, and blocking epochs have no live calls (those were aborted at
     // the transition itself).
     this.clearBrowserControlAtTurnEnd(managed)
+    // [leak fix] turn-end ownership boundary ('viewing-left-after-turn'),
+    // GATED on the explicit viewing-leave marker (P0-1, plan A): ONLY a
+    // session that was actually viewed and then left gets handed back here.
+    // Sessions never viewed at all (Edit Popover, automation, Goal
+    // continuations, background tasks, no-focus drivers) are never
+    // turn-end-disposed — cross-turn runtime reuse is preserved everywhere.
+    // Guard-blocked rounds keep the marker; the retry points (async-op finish,
+    // auth-retry completion, next send) converge without timers.
+    this.maybeHandbackMarkedSession(managed, 'viewing-left-after-turn', { ignoreAgentProcessingFlag: true })
     const turnStartFinalMessageId = managed.turnStartFinalMessageId
     managed.turnStartFinalMessageId = undefined
     // Revoked owners still release their own processing state. They cannot
@@ -14840,7 +15950,7 @@ export class SessionManager implements ISessionManager {
         // enters the notification center — spec rule: a conversation the
         // user is looking at does not ring the bell).
         await this.markSessionRead(sessionId)
-      if (!current()) return
+        if (!current()) return
       } else {
         // User is not watching - mark as unread for NEW badge, and record
         // WHAT happened (lastFresh) so the bell panel shows the event
@@ -14980,13 +16090,31 @@ export class SessionManager implements ISessionManager {
     // handoff sites above usually won the race — this is the fail-safe);
     // a plan-review interrupt keeps the Goal running (approval continues it);
     // anything else pauses with the real failure attribution.
+    // POO-479 review (P2-1): the no-motion watchdog's silent replay IS the
+    // turn's continuation, not an abnormal end — when the flagged binding is
+    // still the live one (the replayed turn has not bound its own yet), the
+    // failure pause is skipped so the goal keeps running into the replay.
     if (managed.messageQueue.length === 0 && managed.goalRuntime?.turn) {
       const goalBinding = managed.goalRuntime.turn
+      const noMotionReplayContinues = !!managed.noMotionReplayForGoalTurn
+        && managed.noMotionReplayForGoalTurn === goalBinding
+      if (noMotionReplayContinues) {
+        // One-shot (review P3): the marker is consumed WITH the skip. If the
+        // replayed send fails before binding its own goal turn (pre-chat
+        // bootstrap failure), this same exit shape arrives a second time
+        // carrying the SAME stale binding — and then the failure pause must
+        // fire, not skip again.
+        managed.noMotionReplayForGoalTurn = undefined
+        sessionLog.info(`Goal turn for session ${sessionId} continues through the no-motion silent replay — failure pause skipped`)
+      } else if (managed.noMotionReplayForGoalTurn) {
+        // Stale marker (the replay already bound its own turn): consume it.
+        managed.noMotionReplayForGoalTurn = undefined
+      }
       const handoff = managed.pendingQuestion !== undefined || managed.pendingAuthRequestId !== undefined
       const planReview = managed.goalPlanReviewPending === true
       if (planReview) {
         managed.goalPlanReviewPending = undefined
-      } else {
+      } else if (!noMotionReplayContinues) {
         setImmediate(() => {
           void this.goal.onTurnAborted(managed, goalBinding, { handoff }).catch((error: unknown) => {
             sessionLog.error(`[goal] turn-abort handling failed for session ${sessionId}:`, error)
@@ -15238,21 +16366,28 @@ export class SessionManager implements ISessionManager {
     }
     const browserMeta = this.pendingPermissionRequests.get(requestId)
     if (browserMeta?.type === 'browser_action' || requestId.startsWith('browser-action-')) {
+      // POO-472 (GRANT-02 两道闸之一): a `persistent` response is honored
+      // ONLY on a card that offered the FOREVER level — recordable scope
+      // 'rememberable', and since POO-473 (spec §7 统一四键) also the clean
+      // local 'turnAndSession' card (its 「始终允许」 writes the persistent
+      // localSite grant); rememberForMinutes stays rejected outright for
+      // browser actions. `alwaysAllow` passes only for an APPROVAL on a card
+      // that offered the session level (clean local 'turnAndSession' or
+      // recordable 'rememberable'). The authorization's resolve() re-checks
+      // both offered flags against ITS pending entry — double gate; deny,
+      // 前六项, once and two-key cards keep the outright rejection. The
+      // grants themselves are written by the shared layer after resolve
+      // accepts (deps.websiteSessionGrant / deps.websiteForeverGrant /
+      // deps.localSiteForeverGrant) — the host does NOT write them here.
       if (!browserMeta || browserMeta.sessionId !== sessionId || !browserMeta.browserScope
         || options?.rememberForMinutes !== undefined
-        || options?.persistent === true
+        || (options?.persistent === true && browserMeta.offersForeverGrant !== true)
         || options?.browserActionDigest !== browserMeta.actionDigest) return false
-      // POO-378 rules 10/12: an alwaysAllow response only passes through for
-      // an APPROVAL on a card that OFFERED the session grant (clean local
-      // card, scope 'turnAndSession'). The authorization's resolve() re-checks
-      // offersSessionGrant — double gate; deny, dangerous-word and business
-      // cards keep the old outright rejection. The grant itself is written by
-      // the shared layer (deps.sessionGrant.add after resolve accepts) — the
-      // host does NOT write it here.
       const sessionGrantOffered = browserMeta.offersSessionGrant === true
       const passAlwaysAllow = alwaysAllow === true && sessionGrantOffered && allowed === true
       if (alwaysAllow === true && !passAlwaysAllow) return false
-      const accepted = this.browserActionAuthorizations.get(sessionId)?.resolve(requestId,browserMeta.browserScope,{allowed,alwaysAllow:passAlwaysAllow,actionDigest:options!.browserActionDigest!}) ?? false
+      const passPersistent = passAlwaysAllow && options?.persistent === true && browserMeta.offersForeverGrant === true
+      const accepted = this.browserActionAuthorizations.get(sessionId)?.resolve(requestId,browserMeta.browserScope,{allowed,alwaysAllow:passAlwaysAllow,persistent:passPersistent || undefined,actionDigest:options!.browserActionDigest!}) ?? false
       if (accepted) this.pendingPermissionRequests.delete(requestId)
       // POO-467: the card was answered.
       void this.recomputeNeedsAttentionAfterResponse(sessionId).catch(() => {})
@@ -19399,11 +20534,15 @@ export class SessionManager implements ISessionManager {
       }
 
       case 'status':
+        // POO-479 unit 4: the Pi adapter carries the machine statusType
+        // (compacting / continuing) — the renderer localizes from it and the
+        // 'Compacting' keyword sniff below is only the legacy fallback for
+        // the Claude backend, whose status events still have no statusType.
         emit({
           type: 'status',
           sessionId,
           message: event.message,
-          statusType: event.message.includes('Compacting') ? 'compacting' : undefined
+          statusType: event.statusType ?? (event.message.includes('Compacting') ? 'compacting' : undefined)
         }, workspaceId)
         break
 
@@ -20729,6 +21868,13 @@ export class SessionManager implements ISessionManager {
     // keeps invoking a closure over THIS cleaned-up instance after shutdown
     // (the newest SessionManager instance owns the module-level seam).
     setAssistantBillingRecoverTickSubscriber(undefined)
+
+    // [fix-agent-subprocess-leak] quit-path bottom line: cleanup() is the
+    // App-exit path, and until now it never disposed any managed.agent — every
+    // session that had sent at least one message kept its ~150-200MB PiAgent
+    // subprocess alive until process exit. Dispose them all here, bounded so
+    // quit never hangs (see disposeAllAgentRuntimesOnQuit).
+    await this.disposeAllAgentRuntimesOnQuit()
 
     sessionLog.info('Cleanup complete')
   }

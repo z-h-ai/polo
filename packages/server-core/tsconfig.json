@@ -19,6 +19,8 @@
     "noUnusedParameters": false,
     "baseUrl": ".",
     "paths": {
+      "@polo-ai/core": ["../core/src/index.ts"],
+      "@polo-ai/core/*": ["../core/src/*"],
       "@polo-ai/shared": ["../shared/src/index.ts"],
       "@polo-ai/shared/*": ["../shared/src/*"]
     }

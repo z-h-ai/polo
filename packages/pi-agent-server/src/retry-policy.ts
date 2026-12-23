@@ -1,5 +1,8 @@
 /**
  * POO-439 — Polo's pinned retry policy for model calls (ruling 2026-12-20).
+ * POO-479 unit 2 extends the same pinning surface to the engine's AUTONOMY:
+ * auto-compaction (threshold + overflow recovery) is OFF, and the engine can
+ * no longer be switched back on for the session.
  *
  * Two retry layers exist in the pi stack:
  *  1. the MODEL-CALL layer — pi-coding-agent's streamFn reads
@@ -20,12 +23,25 @@
  *     It is therefore pinned OFF for BOTH the main and the ephemeral
  *     (mini-completion) session: one policy everywhere.
  *
+ * POO-479 unit 2 — engine autonomy OFF: the SDK's `_checkCompaction` reads
+ * `getCompactionSettings().enabled` on its FIRST line (agent-session.js:1376)
+ * and `prompt()` runs the same check before sending (agent-session.js:754),
+ * so pinning `enabled:false` structurally removes every engine-initiated
+ * compaction AND the overflow "compact + agent.continue()" recovery path
+ * (agent-session.js:1417) — "when to compact / whether to resend" is decided
+ * solely by Polo's turn runtime from here on. The compaction THRESHOLD
+ * VALUES (reserveTokens/keepRecentTokens) stay LIVE from the settings: the
+ * manual `/compact` flow (`session.compact()`, not affected by `enabled`)
+ * uses them to prepare its summary request. `getCompactionEnabled` is pinned
+ * separately — it feeds `session.autoCompactionEnabled` (agent-session.js:1605),
+ * the value Polo's worker used to mirror back through set_auto_compaction.
+ *
  * Converged cost of one transient failure: at most 1 + 2 = 3 model HTTP
  * requests within ~1.5s. Previously the two unpinned layers STACKED to
  * (1+3)×(1+2)=12 requests over ~20s, and every request opened a new billing
  * admission through the credential proxy.
  *
- * Why the two methods are PINNED on the instance instead of applyOverrides():
+ * Why the methods are PINNED on the instance instead of applyOverrides():
  * the SDK's `applyOverrides` only merges into the in-memory `settings` view
  * (settings-manager.js:256). `createAgentSession` without a resourceLoader
  * builds its own DefaultResourceLoader and `reload()`s the settings BEFORE
@@ -33,14 +49,13 @@
  * `save()`, which recomputes the view from the files (settings-manager.js:335)
  * — merged-in values were gone before the first request left. An own
  * property on the instance shadows the prototype method, so `reload()` /
- * `save()` / `setModel` / `set_auto_compaction` cannot lose the policy.
- * Nothing is ever marked modified, so nothing is written to the user's
- * settings files on disk either. The manager itself mirrors the SDK's
- * implicit default (`SettingsManager.create(cwd, agentDir)`), which keeps
- * every pre-existing setter-driven write path (setModel,
- * setCompactionEnabled, …) on exactly the same storage it used before —
- * including the settings the SDK reads for thinking-level resolution
- * (deliberately untouched by POO-435).
+ * `save()` / `setModel` cannot lose the policy. Nothing is ever marked
+ * modified, so nothing is written to the user's settings files on disk
+ * either. The manager itself mirrors the SDK's implicit default
+ * (`SettingsManager.create(cwd, agentDir)`), which keeps every pre-existing
+ * setter-driven write path (setModel, setCompactionEnabled, …) on exactly
+ * the same storage it used before — including the settings the SDK reads
+ * for thinking-level resolution (deliberately untouched by POO-435).
  */
 import { SettingsManager } from '@mariozechner/pi-coding-agent';
 
@@ -72,9 +87,9 @@ export const POLO_CONVERSATION_RETRY_SETTINGS: {
 
 /**
  * Build the settingsManager both the main and ephemeral (mini-completion)
- * sessions receive, with the two retry methods pinned on the instance. With
- * no `agentDir` the SDK default agent directory is used — byte-for-byte what
- * createAgentSession's implicit default does.
+ * sessions receive, with the retry methods AND the engine-autonomy methods
+ * pinned on the instance. With no `agentDir` the SDK default agent directory
+ * is used — byte-for-byte what createAgentSession's implicit default does.
  */
 export function createPoloRetrySettingsManager(cwd: string, agentDir?: string): SettingsManager {
   const settingsManager = SettingsManager.create(cwd, agentDir);
@@ -88,5 +103,17 @@ export function createPoloRetrySettingsManager(cwd: string, agentDir?: string): 
     ...readProviderRetrySettings(),
     maxRetries: POLO_PROVIDER_MAX_RETRIES,
   });
+  // Pin the ENGINE AUTONOMY (POO-479 unit 2): auto-compaction OFF — threshold
+  // compaction, overflow "compact + agent.continue()" recovery, and the
+  // pre-prompt check all read `enabled` first and bail. The real
+  // reserveTokens/keepRecentTokens stay live (manual /compact needs them).
+  // Reads are bound BEFORE the own property is installed so the pin never
+  // recurses into itself.
+  const readCompactionSettings = settingsManager.getCompactionSettings.bind(settingsManager);
+  settingsManager.getCompactionSettings = () => ({
+    ...readCompactionSettings(),
+    enabled: false,
+  });
+  settingsManager.getCompactionEnabled = () => false;
   return settingsManager;
 }

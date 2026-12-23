@@ -117,6 +117,7 @@ function makePaneFns(overrides: Partial<BrowserPaneFns> = {}) {
     goBack: async () => {},
     goForward: async () => {},
     evaluate: async () => ({}),
+    readText: async () => ({ text: '', truncated: false, totalLength: 0 }),
     focusWindow: async () => ({ instanceId: 'browser-1', title: 't', url: 'u' }),
     releaseControl: async () => ({ action: 'released' as const, affectedIds: [] }),
     closeWindow: async () => ({ action: 'closed' as const, affectedIds: [] }),

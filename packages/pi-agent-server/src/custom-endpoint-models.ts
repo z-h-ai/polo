@@ -171,7 +171,12 @@ function thinkingFamilyOutput(family: ThinkingFamily): Pick<{
  * Uses reasonable defaults for context window and max tokens since we can't
  * query the endpoint for its actual capabilities. maxTokens consults the polo
  * supplemental output table first so known families (e.g. deepseek) get their
- * measured ceiling instead of the 8192 fallback. Image support must be
+ * measured ceiling instead of the 32000 fallback (POO-479 unit 1: the
+ * unregistered fallback is the 32000 the SDK used to hard-cap every request
+ * at — with the explicit-maxTokens wrapper installed (turn-runtime/
+ * output-limit.ts) the registered value, the wire value and the billing
+ * reservation must agree, and an out-of-table model starts at 32000 with the
+ * downgrade ladder behind it, never back at 8192). Image support must be
  * explicitly enabled either at the connection level or per-model.
  * Reasoning capability is declared per model family (explicit
  * `thinkingFamily` from the connection config, else detected from the model
@@ -195,6 +200,6 @@ export function buildCustomEndpointModelDef(
     input,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: overrides?.contextWindow ?? 131_072,
-    maxTokens: supplementalOutputLimit(id) ?? 8_192,
+    maxTokens: supplementalOutputLimit(id) ?? 32_000,
   }
 }

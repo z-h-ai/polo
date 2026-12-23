@@ -216,7 +216,7 @@ export class TurnTimingTracker {
    * is the dedupe). The switch-off and validation gates live downstream in
    * `recordTurnTiming` — a gated turn still counts as emitted.
    */
-  recordExit(kind: TurnTimingExitKind, options: { steps?: number; stopReason?: TurnTimingStopReason; exitAt?: number } = {}): void {
+  recordExit(kind: TurnTimingExitKind, options: { steps?: number; stopReason?: TurnTimingStopReason; exitAt?: number; retries?: number } = {}): void {
     if (this.exited) return
     this.exited = true
     if (emittedTurns.has(this.identity)) return
@@ -282,13 +282,16 @@ export class TurnTimingTracker {
       // Bounded at the contract's maxima, so one pathological turn can never
       // push the record past the validator (which would drop it whole).
       steps: Math.max(0, Math.min(options.steps ?? this.steps, 1_000)),
-      // No retry event can surface: POO-439 pins the conversation-layer
-      // retry OFF for every Polo session (pi-agent-server/retry-policy.ts),
-      // so pi's auto_retry events never fire here, and the model-call
-      // layer's retries (pinned ≤2) run inside the provider SDK before the
-      // first event, carrying nothing observable. The field exists for the
-      // wire contract and stays 0.
-      retries: 0,
+      // POO-479 unit 4: the REAL retry count — the worker's auto model
+      // requests this turn made beyond the user's own (plan Q7), arriving on
+      // `turn_outcome.auto` as continuations + thinkingRetries + emptyRetries
+      // + limitDowngrades + overflowResends (compactions are not model
+      // retries of the reply). POO-439 still pins the conversation-layer
+      // retry OFF (pi-agent-server/retry-policy.ts), so pi's auto_retry
+      // events never fire here; the model-call layer's retries (pinned ≤2)
+      // run inside the provider SDK before the first event, carrying nothing
+      // observable.
+      retries: Math.max(0, Math.min(options.retries ?? 0, 50)),
       httpErrors: Math.max(0, Math.min(this.httpErrors, 50)),
     }
     recordTurnTiming(record)

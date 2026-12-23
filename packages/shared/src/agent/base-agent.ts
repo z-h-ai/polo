@@ -520,7 +520,7 @@ export abstract class BaseAgent implements AgentBackend {
   }
 
   /**
-   * POO-425 (rule 05): bind the scope the persistent 「以后都不再问」 grants
+   * POO-425 (rule 05): bind the scope the persistent 「始终允许」 grants
    * belong to (project = space+project, else workspace). Called by the
    * SessionManager; `null` disables persistent memory.
    */

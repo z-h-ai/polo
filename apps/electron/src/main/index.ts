@@ -93,7 +93,7 @@ import { createApplicationMenu, dispatchWebviewMenuShortcutAction, setCanvasGues
 import { getGenUiCarrierSessionId } from './webview-security'
 import { WindowManager } from './window-manager'
 import { dedupeSavedWindows, loadWindowState, saveWindowState } from './window-state'
-import { consumeInterruptedSessions, recordInterruptedSessions, writeLastFreshNotifications } from './interrupted-sessions'
+import { clearInterruptedSessionsRecord, consumeInterruptedSessions, recordProcessingSessionsForQuit, writeLastFreshNotifications } from './interrupted-sessions'
 import { interceptQuitForRunningSessions, markQuitAutoConfirmed, resetQuitConfirmation, shouldRecreateWindowAfterQuitCancel } from './quit-confirm'
 import {
   addWorkspace,
@@ -1434,6 +1434,20 @@ app.whenReady().then(async () => {
       oauthFlowStore = instance.oauthFlowStore
       moduleSink = instance.wsServer.push.bind(instance.wsServer)
       moduleClientResolver = resolveClientId
+
+      // POO-467 整合修复 (失焦＝不看了): window focus/blur/closed drive the
+      // session layer's attention set — the bell answers 「token 活 且 所属
+      // 窗口有焦点」(spec 补充二/:76/:84). Ownership is untouched: a closed
+      // window only drops the ATTENTION, the token return chain still sees
+      // its registrations. Seed the CURRENT focus state — windows focused
+      // before the bootstrap resolved recorded themselves in the
+      // window-manager's own set (the listener above was not wired yet).
+      windowManager?.setWindowFocusListener((webContentsId, focused) => {
+        instance.sessionManager.setWindowFocused(webContentsId, focused)
+      })
+      for (const focusedId of windowManager?.getFocusedWindowIds() ?? []) {
+        instance.sessionManager.setWindowFocused(focusedId, true)
+      }
       // POO-265 U3b: endpoint for the overlay capsule's loopback invoker
       // (browser-overlay-control) — same instance fields the admin resume
       // check uses.
@@ -2048,6 +2062,18 @@ app.on('before-quit', (event) => {
     // Ensure Cmd+Q/app quit bypasses layered window close interception (Cmd+W behavior).
     windowManager?.setAppQuitting(true)
 
+    // POO-469: snapshot the sessions still processing at quit time — at the
+    // VERY TOP of the chain, BEFORE any runtime teardown runs. Acceptance fix
+    // (真机 E2E NT-LIFE-02): the snapshot used to sit just before
+    // flushAllSessions(), AFTER shutdownLocalAppRuntime /
+    // shutdownCliManagedBrokers — steps that stop the runtimes a turn may be
+    // running on, settling its processing state before the snapshot read it,
+    // so the record was written empty even with a task running (same for the
+    // SIGTERM path — it funnels through this chain via markQuitAutoConfirmed).
+    // Unconfirmed quits never reach this cleanup; update installs
+    // intentionally record too (they kill running tasks just the same).
+    recordProcessingSessionsForQuit(sessionManager)
+
     // POO-450 (U13 退出冲洗): drain the pending-upload journal — bounded at
     // 3s. The renderers' pagehide flush enqueues (and may finish) their own
     // publishes; this covers journaled entries (network-failed uploads, a
@@ -2095,6 +2121,9 @@ app.on('before-quit', (event) => {
       )
       if (!canQuit) {
         windowManager?.setAppQuitting(false)
+        // The quit did not happen — the chain-top snapshot must not survive
+        // describing tasks the app is about to keep running (POO-469 验收).
+        clearInterruptedSessionsRecord()
         mainLog.error('Quit cancelled because local app runtimes were not fully stopped')
         // POO-469 m1: the「重试退出」path keeps the quit-confirm one-shot flag
         // (the user already confirmed THIS quit — the re-entered app.quit()
@@ -2116,6 +2145,8 @@ app.on('before-quit', (event) => {
 
     if (!await shutdownCliManagedBrokers()) {
       windowManager?.setAppQuitting(false)
+      // Same rollback as the local-app-runtime cancel above (POO-469 验收).
+      clearInterruptedSessionsRecord()
       mainLog.error('Quit cancelled because managed CLI runtimes were not fully stopped')
       // POO-469 m1: see the local-app-runtime branch — keep the confirmation
       // marker for the retry, reset it on「继续使用」.
@@ -2142,20 +2173,6 @@ app.on('before-quit', (event) => {
 
     // Flush all pending session writes before quitting
     if (sessionManager) {
-      // POO-469: snapshot the sessions still processing at quit time BEFORE
-      // the flush tears everything down — the next launch turns them into
-      // 「上次没跑完」 markers (and POO-467 bell metadata). Unconfirmed quits
-      // never reach this cleanup; update installs intentionally record too
-      // (they kill running tasks just the same). Overwrites any stale record.
-      recordInterruptedSessions(
-        sessionManager.getActiveSessionsInfo()
-          .filter(info => info.status === 'processing')
-          .map(info => ({
-            sessionId: info.sessionId,
-            workspaceId: info.workspaceId,
-            at: Date.now(),
-          })),
-      )
       try {
         await sessionManager.flushAllSessions()
         mainLog.info('Flushed all pending session writes')
@@ -2225,6 +2242,9 @@ app.on('before-quit', (event) => {
     }
   }).catch((error) => {
     windowManager?.setAppQuitting(false)
+    // The cleanup chain failed — the quit did not happen, so the chain-top
+    // interrupted-sessions snapshot rolls back too (POO-469 验收).
+    clearInterruptedSessionsRecord()
     // POO-469 m1/m5: the cleanup chain failed WITHOUT reaching the
     // quit-cancelled dialog — no retry is in flight, so the next quit must
     // confirm again (same「继续使用」semantics; the retry path above is the

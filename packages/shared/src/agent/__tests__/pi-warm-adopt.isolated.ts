@@ -1,8 +1,9 @@
 /**
  * POO-438: PiAgent.spawnSubprocess × the warm subprocess pool — the adoption
  * boundary, driven end-to-end over REAL child processes (a trivial JSONL stub
- * stands in for the pi-agent-server: init→ready, set_auto_compaction→result,
- * every received line recorded into a probe file).
+ * stands in for the pi-agent-server: init→ready, and every received line
+ * recorded into a probe file; the stub still answers a set_auto_compaction
+ * ping defensively even though POO-479 unit 2 removed the sender).
  *
  * Pins (review findings + surviving mutations):
  *   - an AUTHORIZED managed-desktop spawn adopts a fingerprint-matching warm
@@ -66,7 +67,7 @@ const GATEWAY_RUNTIME = {
   baseUrl: 'https://gateway.fixture.invalid/v1',
 }
 
-/** JSONL stub that answers every init with ready (and auto-compaction pings). */
+/** JSONL stub that answers every init with ready (set_auto_compaction pings are answered defensively; POO-479 removed the sender). */
 const READY_SERVER = join(ROOT, 'ready-server.js')
 /** JSONL stub whose FIRST process instance stays silent on init (a wedged
  *  warm child); later instances answer — the marker file tells them apart.
@@ -510,7 +511,10 @@ describe('POO-438: PiAgent.spawnSubprocess adopts (or cold-starts) the warm assi
       // Exactly TWO inits were sent: one consumed by the silent child, one
       // answered by the cold child (which then completed the handshake).
       expect(probeLines(probe).filter(msg => msg.type === 'init')).toHaveLength(2)
-      expect(probeLines(probe).some(msg => msg.type === 'set_auto_compaction')).toBe(true)
+      // POO-479 unit 2: the forced set_auto_compaction on every spawn is GONE
+      // (engine autonomy pinned OFF on the worker's settings manager) — the
+      // probe must see NO such message, cold start included.
+      expect(probeLines(probe).some(msg => msg.type === 'set_auto_compaction')).toBe(false)
       // Final-outcome diagnostic: this send did NOT end up on the warm child.
       expect(warmAdoptedSince(diagStart)).toEqual([{ adopted: false, reason: 'handshake_failed' }])
     } finally {

@@ -7,6 +7,15 @@
  * Pi emits fine-grained lifecycle events. We translate them into
  * the same event vocabulary the renderer already understands from
  * Claude / Codex / Copilot backends.
+ *
+ * POO-479 unit 4: the main-process overflow-recovery state machine and its
+ * three fallback timers are DELETED (plan §3.4 删除清单). Since POO-479
+ * unit 3 the pi worker owns the whole turn — its turn runtime decides when
+ * to compact and whether to resend, and every turn ends with exactly one
+ * `polo_turn_end` → `agent_end` pair (the legacy exits included). The queue
+ * therefore always completes on `agent_end` and the adapter never holds it
+ * open; the worker's `polo_turn_status` / `polo_turn_end` map through here
+ * to `status`(statusType) / `turn_outcome` for the SessionManager.
  */
 
 import type { AgentEvent as PoloAiEvent } from '@polo-ai/core/types';
@@ -16,8 +25,7 @@ import type {
 import type {
   AgentSessionEvent,
 } from '@mariozechner/pi-coding-agent';
-import type { AssistantMessage, AssistantMessageEvent } from '@mariozechner/pi-ai';
-import { isContextOverflow } from '@mariozechner/pi-ai';
+import type { AssistantMessageEvent } from '@mariozechner/pi-ai';
 import { BaseEventAdapter } from '../base-event-adapter.ts';
 import { PI_TOOL_NAME_MAP } from './constants.ts';
 import { toolMetadataStore } from '../../../interceptor-common.ts';
@@ -32,44 +40,39 @@ import {
 } from '@polo-ai/session-tools-core';
 
 /**
- * Pi SDK auto-compaction race signature — the AbortController crash described
- * in `_runAutoCompaction` (`@mariozechner/pi-coding-agent` agent-session.ts).
- * When two `_runAutoCompaction` calls overlap, one's `finally` clears the
- * shared `_autoCompactionAbortController` field while the other is still
- * suspended on an await; the next `.signal` read crashes. Matched against
- * `compaction_end.errorMessage` to surface a friendly message instead of the
- * raw stack until the upstream fix lands. See plans/fix-pi-gpt-compaction.md.
+ * The pi worker's POO-479 turn-contract events (plan §3 worker→main). They
+ * ride the same `event` envelope as the SDK session events and are mapped
+ * by this adapter — they are Polo's own vocabulary, not the SDK's.
  */
-const SDK_AUTOCOMPACT_RACE_SIGNATURE = /_autoCompactionAbortController\.signal/;
-
-/** How long to wait after a held overflow `agent_end` for a `compaction_start`
- *  before giving up and surfacing the original error. The SDK fires
- *  `_checkCompaction` on the same event-queue tick, so the only delay is event
- *  serialization — 5 s is well above any plausible jitter. */
-const OVERFLOW_FALLBACK_TIMEOUT_MS = 5_000;
-
-/** How long the `compacting` state may run without a `compaction_end` before
- *  we force-drain the queue. Real compactions legitimately take 60–120 s (GPT)
- *  and pi-agent-server waits up to 300 s (`waitForCompaction`), so the ceiling
- *  sits just above that — a `compaction_end` that never arrives means the
- *  event stream dropped it, and holding the queue open forever leaves the UI
- *  stuck on the loading indicator (POO-218). */
-const OVERFLOW_COMPACTION_TIMEOUT_MS = 330_000;
-
-/** How long the `recovering` state may wait for the recovered turn to START
- *  (an SDK `turn_start`) after a successful compaction. The SDK schedules
- *  `agent.continue()` 100 ms after `compaction_end`; if the continuation is
- *  swallowed (`agent.continue().catch(() => {})` in the SDK) no new turn ever
- *  arrives and the queue would stay open forever. Once the recovered turn
- *  starts, the timer is cancelled — a legitimately long recovered turn is not
- *  bound by this. */
-const OVERFLOW_RECOVERY_START_TIMEOUT_MS = 30_000;
+type PoloWorkerTurnEvent =
+  | { type: 'polo_turn_status'; phase?: string; reason?: string; attempt?: number }
+  | { type: 'polo_turn_end'; outcome?: string; auto?: Record<string, number>; reasons?: string[] };
 
 /**
  * Combined event type the adapter can handle.
  * AgentSessionEvent is a superset of PiAgentEvent (adds compaction_*, auto_retry_*, queue_update).
  */
-type PiEvent = PiAgentEvent | AgentSessionEvent;
+type PiEvent = PiAgentEvent | AgentSessionEvent | PoloWorkerTurnEvent;
+
+/**
+ * POO-479 unit 4 review (P3): the plan §3 回合终态 vocabulary — the ONLY
+ * outcome values the SessionManager terminal table knows. A
+ * `polo_turn_end.outcome` outside this set degrades to 'error' (a malformed
+ * or newer-vocabulary worker must never read as a completion). Elements are
+ * type-checked against the `turn_outcome` AgentEvent union: a typo here
+ * fails the typecheck.
+ */
+const TURN_OUTCOME_VOCABULARY: ReadonlySet<Extract<PoloAiEvent, { type: 'turn_outcome' }>['outcome']> = new Set([
+  'completed',
+  'aborted',
+  'error',
+  'incomplete',
+  'thinking_only',
+  'empty_response',
+  'stalled',
+  'no_response',
+  'compaction_failed',
+]);
 
 /**
  * Maps Pi SDK events to Polo AIEvents for UI compatibility.
@@ -80,10 +83,20 @@ type PiEvent = PiAgentEvent | AgentSessionEvent;
  * - tool_execution_start → tool_start
  * - tool_execution_end → tool_result
  * - agent_end → complete
- * - compaction_start → status (with "Compacting" keyword)
- * - compaction_end → info/error
- * - auto_retry_start → status
- * - auto_retry_end → status
+ * - compaction_start → status (statusType 'compacting')
+ * - compaction_end → info (success) / nothing (failure — the worker's
+ *   polo_turn_end outcome owns the terminal presentation; POO-479 unit 4
+ *   review P2-3 removed the duplicate user-visible error row)
+ * - polo_turn_status (worker) → status (statusType 'continuing' for the
+ *   continuing phase; the admitted phase yields nothing — 受理 itself has no
+ *   user-visible line, and it must NOT count as "已开始" for the no-motion
+ *   resend watchdog); the started phase (plan §7 ruling ⑦) maps to the
+ *   non-UI `turn_started` liveness event, also re-emitted idempotently on
+ *   the turn's first producing event
+ * - polo_turn_end (worker) → turn_outcome (unknown outcomes degrade to
+ *   'error', never silently to a completion)
+ * - auto_retry_* → explicit no-op (the engine's autonomy is pinned off since
+ *   unit 2; an unexpected one stays silent — no event, no warn)
  * - queue_update → ignored (no current UI consumer)
  */
 export class PiEventAdapter extends BaseEventAdapter {
@@ -95,6 +108,13 @@ export class PiEventAdapter extends BaseEventAdapter {
 
   // Track whether a final (non-intermediate) text_complete has been emitted this turn
   private hasEmittedFinalText: boolean = false;
+
+  // POO-479 unit 4 review (plan §7 ruling ⑦): whether this turn already
+  // emitted the `turn_started` liveness signal — set by the worker's
+  // `polo_turn_status{phase:'started'}` (request issued) OR by the turn's
+  // first producing message_update (belt-and-suspenders), whichever comes
+  // first. Exactly one emission per turn; reset at the turn boundaries.
+  private turnStartedSignaled: boolean = false;
 
   // POO-436: whether a thinking stretch is currently open. `thinking_start`
   // opens it, `thinking_end` / `text_start` / the first `toolcall_start` /
@@ -119,31 +139,6 @@ export class PiEventAdapter extends BaseEventAdapter {
   // Track last usage for emitting with complete event
   private lastUsage: { input: number; output: number; cacheRead: number; cacheWrite: number; totalTokens: number; cost: { total: number } } | undefined;
 
-  // ============================================================
-  // Overflow-recovery state machine
-  // ============================================================
-  //
-  // When a Pi-routed assistant message returns a context_length_exceeded
-  // error, the Pi SDK's `_checkCompaction` fires `_runAutoCompaction("overflow",
-  // true)` and, on success, calls `agent.continue()` to retry. That recovered
-  // turn arrives AFTER the original `agent_end`. If we yield `complete` and
-  // call `eventQueue.complete()` on the original `agent_end` (the historic
-  // behavior), the recovered turn lands in a closed iterator. The state
-  // machine below holds the queue open across the SDK's recovery flow so the
-  // recovered response reaches the UI.
-  private overflowState: 'none' | 'held' | 'awaiting' | 'compacting' | 'recovering' = 'none';
-  private heldOverflowError: string | null = null;
-  private fallbackTimerId: ReturnType<typeof setTimeout> | null = null;
-  /** Set when the adapter wants the caller to call `eventQueue.complete()`
-   *  on a non-`agent_end` event (e.g. `compaction_end` failure). Consumed by
-   *  `shouldCompleteQueue()`. */
-  private pendingQueueComplete: boolean = false;
-  /** Caller-supplied callbacks for the asynchronous fallback timer path —
-   *  the timer fires outside `adaptEvent()` so we can't yield through the
-   *  generator. */
-  private onFallbackEvent: ((event: PoloAiEvent) => void) | null = null;
-  private onFallbackComplete: (() => void) | null = null;
-
   constructor() {
     super('pi-event');
   }
@@ -153,109 +148,6 @@ export class PiEventAdapter extends BaseEventAdapter {
    */
   setContextWindow(cw: number): void {
     this.contextWindow = cw;
-  }
-
-  /**
-   * Register handlers invoked when the overflow-recovery fallback timer fires
-   * (the SDK didn't emit a `compaction_start` after a held overflow `agent_end`
-   * within `OVERFLOW_FALLBACK_TIMEOUT_MS`). Adapter calls `onEvent` to enqueue
-   * the buffered original error, then `onComplete` to terminate the iterator.
-   */
-  setOverflowFallbackHandlers(
-    onEvent: (event: PoloAiEvent) => void,
-    onComplete: () => void,
-  ): void {
-    this.onFallbackEvent = onEvent;
-    this.onFallbackComplete = onComplete;
-  }
-
-  /**
-   * Decide whether the caller should call `eventQueue.complete()` after
-   * processing this SDK event. The historical rule was "always on
-   * `agent_end`"; with overflow recovery we defer completion until the
-   * recovered turn finishes (or recovery fails / times out).
-   */
-  shouldCompleteQueue(isAgentEnd: boolean): boolean {
-    if (this.pendingQueueComplete) {
-      this.pendingQueueComplete = false;
-      return true;
-    }
-    return isAgentEnd && this.overflowState === 'none';
-  }
-
-  /**
-   * Reset overflow-recovery state. Call from session disposal so a stale
-   * fallback timer doesn't fire on a torn-down adapter.
-   */
-  resetOverflowState(): void {
-    this.cancelOverflowFallbackTimer();
-    this.overflowState = 'none';
-    this.heldOverflowError = null;
-    this.pendingQueueComplete = false;
-  }
-
-  private armOverflowFallbackTimer(timeoutMs: number): void {
-    this.cancelOverflowFallbackTimer();
-    this.fallbackTimerId = setTimeout(() => {
-      this.fallbackTimerId = null;
-      // Re-check state at fire time — recovery may have progressed (or been
-      // reset by a new turn) since this timer was armed.
-      switch (this.overflowState) {
-        case 'awaiting': {
-          const errorMessage = this.heldOverflowError ?? 'Context overflow';
-          this.heldOverflowError = null;
-          this.overflowState = 'none';
-          this.log.warn('Overflow recovery fallback fired — SDK emitted no compaction events', {
-            timeoutMs: OVERFLOW_FALLBACK_TIMEOUT_MS,
-          });
-          this.onFallbackEvent?.({ type: 'error', message: errorMessage });
-          this.onFallbackComplete?.();
-          break;
-        }
-        case 'compacting': {
-          // The compaction itself never reported back (event lost / process
-          // wedged without exiting). Surface the held error and drain —
-          // otherwise the queue never completes and the UI loads forever.
-          this.overflowState = 'none';
-          const errorMessage = this.heldOverflowError ?? 'Context overflow';
-          this.heldOverflowError = null;
-          this.log.warn('Overflow recovery fallback fired — compaction did not report back', {
-            timeoutMs: OVERFLOW_COMPACTION_TIMEOUT_MS,
-          });
-          this.onFallbackEvent?.({
-            type: 'error',
-            message: `${errorMessage} Context compaction did not complete in time. Try /compact manually or resend your message.`,
-          });
-          this.onFallbackComplete?.();
-          break;
-        }
-        case 'recovering': {
-          // Compaction succeeded but the SDK's `agent.continue()` retry never
-          // produced a new turn (the SDK swallows continuation errors). Drain
-          // so the turn ends with a visible hint instead of an eternal spinner.
-          this.overflowState = 'none';
-          this.log.warn('Overflow recovery fallback fired — recovered turn never started', {
-            timeoutMs: OVERFLOW_RECOVERY_START_TIMEOUT_MS,
-          });
-          this.onFallbackEvent?.({
-            type: 'error',
-            message: 'Context was compacted, but the retried response did not start. Please resend your message.',
-          });
-          this.onFallbackComplete?.();
-          break;
-        }
-        default:
-          // 'none' or 'held' — nothing to drain.
-          break;
-      }
-    }, timeoutMs);
-  }
-
-  private cancelOverflowFallbackTimer(): void {
-    if (this.fallbackTimerId !== null) {
-      clearTimeout(this.fallbackTimerId);
-      this.fallbackTimerId = null;
-    }
   }
 
   /**
@@ -292,21 +184,10 @@ export class PiEventAdapter extends BaseEventAdapter {
   }
 
   protected onTurnStart(): void {
-    // A turn interrupted mid-recovery (user Stop, redirect, abort) leaves the
-    // overflow state latched — the queue for THAT turn is already closed by
-    // the abort path, but the residue would suppress `complete` on every
-    // future `agent_end`, latching the next turn onto the eternal spinner
-    // (POO-218). Recovery always re-arms from a fresh overflow `message_end`,
-    // so clearing here cannot break a flow in progress.
-    if (this.overflowState !== 'none') {
-      this.log.warn('Clearing stale overflow-recovery state at turn start', {
-        state: this.overflowState,
-      });
-      this.resetOverflowState();
-    }
     this.toolNames.clear();
     this.hasStreamedDeltas = false;
     this.hasEmittedFinalText = false;
+    this.turnStartedSignaled = false;
     this.subTurnCounter = 0;
     this.messageSubTurnId = null;
     // POO-436: a turn interrupted mid-thinking leaves the stretch latched —
@@ -351,25 +232,8 @@ export class PiEventAdapter extends BaseEventAdapter {
         // POO-436: agent run ended (normal completion, abort or error) —
         // close any open thinking stretch so the UI timer never dangles.
         yield* this.endThinkingActivity();
-        // Overflow recovery: hold the queue open while the SDK runs
-        // _runAutoCompaction("overflow") + agent.continue(). The recovered
-        // turn will arrive as a fresh agent_start … agent_end pair.
-        if (this.overflowState === 'held') {
-          this.overflowState = 'awaiting';
-          this.armOverflowFallbackTimer(OVERFLOW_FALLBACK_TIMEOUT_MS);
-          break;
-        }
-        if (this.overflowState === 'awaiting' || this.overflowState === 'compacting') {
-          // Defensive: an agent_end while still mid-recovery shouldn't happen
-          // in the SDK's normal flow. Keep the queue open and wait for
-          // compaction_end (success → recovering, error → drain).
-          break;
-        }
-        if (this.overflowState === 'recovering') {
-          // Recovered turn just finished — fall through to normal completion.
-          this.overflowState = 'none';
-          this.cancelOverflowFallbackTimer();
-        }
+        // POO-479 unit 4: the worker's turn runtime released its ONE final
+        // agent_end (after polo_turn_end) — nothing to hold open anymore.
         if (this.lastUsage) {
           const inputTokens = this.lastUsage.input + (this.lastUsage.cacheRead || 0);
           yield {
@@ -393,13 +257,6 @@ export class PiEventAdapter extends BaseEventAdapter {
       // ============================================================
 
       case 'turn_start':
-        // Overflow recovery: a `turn_start` while `recovering` means the SDK's
-        // post-compaction `agent.continue()` retry actually started — cancel
-        // the "continuation never started" fallback so a legitimately long
-        // recovered turn isn't cut off (POO-218).
-        if (this.overflowState === 'recovering') {
-          this.cancelOverflowFallbackTimer();
-        }
         // Pi SDK turn_start has no ID, so generate one for event correlation
         this.currentTurnId = `pi-turn-${this.turnIndex}`;
         break;
@@ -412,6 +269,7 @@ export class PiEventAdapter extends BaseEventAdapter {
         this.currentTurnId = null;
         this.hasStreamedDeltas = false;
         this.hasEmittedFinalText = false;
+        this.turnStartedSignaled = false;
         this.subTurnCounter = 0;
         this.messageSubTurnId = null;
         break;
@@ -427,6 +285,19 @@ export class PiEventAdapter extends BaseEventAdapter {
       case 'message_update': {
         // Pi SDK emits message_update only for assistant messages (streaming deltas)
         const amEvent: AssistantMessageEvent = event.assistantMessageEvent;
+        // POO-479 unit 4 review (plan §7 ruling ⑦, belt-and-suspenders): the
+        // turn's FIRST producing event — text, thinking or tool-call args —
+        // re-emits the `started` liveness signal even if the worker's own
+        // hook-fired signal was lost or never sent (older worker). Idempotent:
+        // once per SDK turn (turn_end clears the flag); the main process
+        // keeps its own per-turn latch on top, so a redundant re-emission
+        // inside one turn is harmless. Covers the pure tool-call-args case
+        // where NO other adapted event would reach the SessionManager (a
+        // >30s parameter stream must not look like a dead turn).
+        if (!this.turnStartedSignaled) {
+          this.turnStartedSignaled = true;
+          yield { type: 'turn_started' };
+        }
         // POO-436: thinking lifecycle → content-free progress events. Only the
         // event TYPE is inspected; `thinking_delta`'s text and
         // `thinking_end`'s accumulated content are never read or forwarded.
@@ -486,18 +357,12 @@ export class PiEventAdapter extends BaseEventAdapter {
 
         // Surface API errors — Pi SDK sets stopReason: 'error' and errorMessage on failures
         if (msg.stopReason === 'error' && msg.errorMessage) {
-          // Context overflow: hand recovery to the SDK's _runAutoCompaction
-          // and keep the UI quiet until we know the outcome (recovered turn
-          // arrives, or compaction fails). Suppress the raw provider error.
-          if (
-            this.overflowState === 'none' &&
-            isContextOverflow(event.message as AssistantMessage, this.contextWindow)
-          ) {
-            this.overflowState = 'held';
-            this.heldOverflowError = msg.errorMessage;
-            break;
-          }
-
+          // POO-479 unit 4: no overflow interception here anymore — the
+          // worker's turn runtime owns overflow recovery (word-list match +
+          // window proximity, one recovery per turn); the adapter surfaces
+          // the error verbatim either way. The adapter keeps deliberately
+          // NOT reading `messages` — an abort's agent_end may carry the
+          // aborted assistant (worker contract).
           // Classify the error — auth/billing errors should be typed so SessionManager
           // can trigger its auth-retry pipeline (refresh token + resend).
           const parsed = parseError(new Error(msg.errorMessage));
@@ -514,7 +379,15 @@ export class PiEventAdapter extends BaseEventAdapter {
         const textContent = this.extractTextFromMessage(event.message);
         // Pi SDK stopReason: 'toolUse' means the model will call tools next (intermediate commentary),
         // 'stop'/'end_turn' means final response. Same logic as Claude's stop_reason === 'tool_use'.
-        const isIntermediate = msg.stopReason === 'toolUse';
+        // POO-480 unit 6: a `length` stop whose message also carries tool calls
+        // is the SAME shape — the SDK executes those tools and the run
+        // continues, so the body text is commentary, not the turn's final
+        // reply. Marking it intermediate keeps hasEmittedFinalText open for
+        // the real final segment (worker-side continuations merge into one).
+        const hasToolCallBlock = Array.isArray((event.message as { content?: unknown } | undefined)?.content)
+          && ((event.message as { content?: unknown }).content as Array<{ type?: string }>).some(block => block?.type === 'toolCall');
+        const isIntermediate = msg.stopReason === 'toolUse'
+          || (msg.stopReason === 'length' && hasToolCallBlock);
         if (textContent && (isIntermediate || !this.hasEmittedFinalText)) {
           if (!isIntermediate) this.hasEmittedFinalText = true;
 
@@ -702,121 +575,104 @@ export class PiEventAdapter extends BaseEventAdapter {
       // Session-level events (AgentSessionEvent extensions)
       // ============================================================
 
-      case 'compaction_start':
-        // The SDK is now actively recovering, but compaction can legitimately
-        // take minutes — arm a ceiling just above pi-agent-server's
-        // `waitForCompaction` (300 s) so a lost `compaction_end` can't hold
-        // the queue open forever (POO-218). State transitions:
-        // held|awaiting → compacting.
-        if (this.overflowState === 'held' || this.overflowState === 'awaiting') {
-          this.overflowState = 'compacting';
-          this.armOverflowFallbackTimer(OVERFLOW_COMPACTION_TIMEOUT_MS);
+      // ============================================================
+      // Worker turn contract (POO-479 unit 3) — mapped for the main process
+      // ============================================================
+
+      case 'polo_turn_status': {
+        // plan §3 worker→main: {phase:'admitted'} at handlePrompt entry,
+        // {phase:'started'} when the turn's first model request was issued
+        // (plan §7 ruling ⑦), {phase:'continuing', reason, attempt} on the
+        // first continuation.
+        // admitted yields NOTHING: 受理 has no user-visible line, and the
+        // no-motion resend watchdog must NOT count it as 已开始 (plan Q6:
+        // resend fires when admitted but nothing started). started maps to
+        // the NON-UI `turn_started` liveness event — the SessionManager
+        // permanently disarms its no-motion watchdog on it. continuing maps
+        // to the 接着写 status the renderer localizes via statusType.
+        const statusEvent = event as unknown as { phase?: string };
+        if (statusEvent.phase === 'started') {
+          if (!this.turnStartedSignaled) {
+            this.turnStartedSignaled = true;
+            yield { type: 'turn_started' };
+          }
+        } else if (statusEvent.phase === 'continuing') {
+          yield { type: 'status', message: 'Continuing where it left off...', statusType: 'continuing' };
         }
-        // Use "Compacting" keyword so session handler detects statusType: 'compacting'
-        yield { type: 'status', message: 'Compacting context...' };
+        break;
+      }
+
+      case 'polo_turn_end': {
+        // The worker's ONE per-turn terminal — every exit (normal, error,
+        // abort, watchdog, legacy FIFO/setup failure) sends exactly one, in
+        // front of the final agent_end. Maps to `turn_outcome` for the
+        // SessionManager's terminal table (plan §3 终态 → 主进程处理).
+        // POO-479 unit 4 review (P3): an outcome outside the plan §3
+        // vocabulary degrades to 'error' — never silently to a completion.
+        const endEvent = event as unknown as { outcome?: string; auto?: Record<string, number>; reasons?: unknown };
+        const rawOutcome = endEvent.outcome;
+        const outcome = TURN_OUTCOME_VOCABULARY.has(rawOutcome as never)
+          ? (rawOutcome as Extract<PoloAiEvent, { type: 'turn_outcome' }>['outcome'])
+          : 'error';
+        yield {
+          type: 'turn_outcome',
+          outcome,
+          auto: {
+            continuations: endEvent.auto?.continuations ?? 0,
+            thinkingRetries: endEvent.auto?.thinkingRetries ?? 0,
+            emptyRetries: endEvent.auto?.emptyRetries ?? 0,
+            toolBlocks: endEvent.auto?.toolBlocks ?? 0,
+            limitDowngrades: endEvent.auto?.limitDowngrades ?? 0,
+            overflowResends: endEvent.auto?.overflowResends ?? 0,
+            compactions: endEvent.auto?.compactions ?? 0,
+            segments: endEvent.auto?.segments ?? 0,
+          },
+          reasons: Array.isArray(endEvent.reasons) ? endEvent.reasons.map(String) : [],
+        };
+        break;
+      }
+
+      case 'compaction_start':
+        // POO-479 unit 4: compaction is an explicit worker-owned operation
+        // now (pre-send, overflow recovery, manual /compact). statusType
+        // carries the phase — the renderer localizes from it; the reason
+        // field is ignored (it is always 'manual' through Polo's chain;
+        // statusType is the判断依据). No queue games: the worker's runtime
+        // owns the turn and always releases the final agent_end.
+        yield { type: 'status', message: 'Compacting context...', statusType: 'compacting' };
         break;
 
       case 'compaction_end': {
         const compactionEvent = event as Extract<AgentSessionEvent, { type: 'compaction_end' }>;
         if (compactionEvent.result && !compactionEvent.aborted) {
-          // Success: stay open and wait for the recovered agent_end. State
-          // transitions: compacting → recovering. Threshold-only compactions
-          // (state was 'none') just emit the info and continue normally.
-          if (this.overflowState === 'compacting') {
-            this.overflowState = 'recovering';
-            this.heldOverflowError = null;
-            // The SDK schedules `agent.continue()` ~100 ms from now, but it
-            // swallows continuation errors (`.catch(() => {})`) — if the
-            // retry never starts, nothing else would ever drain the queue.
-            // Cancel the compaction ceiling and arm the shorter
-            // "continuation started?" window instead (POO-218). A recovered
-            // `turn_start` cancels it; the final agent_end lands normally.
-            this.armOverflowFallbackTimer(OVERFLOW_RECOVERY_START_TIMEOUT_MS);
-          }
-          // Use "Compacted" keyword so session handler detects statusType: 'compaction_complete'
+          // Success. "Compacted" prefix: the session handler persists this as
+          // the compaction_complete marker and resets the prerequisite state.
           yield { type: 'info', message: 'Compacted context to fit within limits' };
         } else if (compactionEvent.errorMessage) {
-          // Defensive handler for the Pi SDK auto-compaction race (cause A
-          // in plans/fix-pi-gpt-compaction.md). The raw stack
-          // `undefined is not an object (evaluating 'this._autoCompactionAbortController.signal')`
-          // is unhelpful to the user; convert it to a friendly retry hint and
-          // log for diagnostics. Remove once the upstream fix ships.
-          if (SDK_AUTOCOMPACT_RACE_SIGNATURE.test(compactionEvent.errorMessage)) {
-            this.log.warn('Pi SDK auto-compaction race; recommend manual /compact', {
-              errorMessage: compactionEvent.errorMessage,
-            });
-            yield {
-              type: 'error',
-              message: 'Auto-compaction hit a transient error. Try /compact manually.',
-            };
-          } else {
-            yield {
-              type: 'error',
-              message: `Context compaction failed: ${compactionEvent.errorMessage}`,
-            };
-          }
-          // If we were holding the queue open for overflow recovery, finalize
-          // the turn now — no recovered agent_end will arrive on the failure
-          // path. pendingQueueComplete signals the caller to terminate the
-          // iterator since this is a non-agent_end event.
-          if (
-            this.overflowState === 'compacting' ||
-            this.overflowState === 'awaiting' ||
-            this.overflowState === 'held'
-          ) {
-            yield { type: 'complete' };
-            this.pendingQueueComplete = true;
-            this.overflowState = 'none';
-            this.heldOverflowError = null;
-            this.cancelOverflowFallbackTimer();
-          }
-        } else if (
-          this.overflowState === 'compacting' ||
-          this.overflowState === 'awaiting' ||
-          this.overflowState === 'held'
-        ) {
-          // Neutral payload: no result, no errorMessage. The SDK emits these
-          // when compaction is aborted OR when its preparation fails silently
-          // (no model registered, auth resolution failed, nothing to compact)
-          // — none of those paths produce a recovered agent_end, so waiting
-          // for one left the queue open forever with the UI stuck on the
-          // loading spinner (POO-218). Drain the held overflow instead; the
-          // original error is surfaced so the failure isn't silent. An
-          // aborted compaction means the user stopped the turn — the abort
-          // path already closes the queue, so no synthetic error is added.
-          const wasAborted = Boolean(compactionEvent.aborted);
-          const errorMessage = this.heldOverflowError ?? 'Context overflow';
-          this.pendingQueueComplete = true;
-          this.overflowState = 'none';
-          this.heldOverflowError = null;
-          this.cancelOverflowFallbackTimer();
-          if (!wasAborted) {
-            this.log.warn('Compaction ended without result or error — draining held overflow', {
-              aborted: compactionEvent.aborted,
-            });
-            yield { type: 'error', message: errorMessage };
-          }
-          yield { type: 'complete' };
+          // POO-479 unit 4 review (P2-3): NO user-visible error row anymore.
+          // A failed turn-critical compaction ends the turn as the
+          // `compaction_failed` terminal, and the SessionManager writes the
+          // localized chat.turnStop.compactionFailed note (+ the resend
+          // affordance) — a second red error bubble here was a double
+          // presentation of the same failure. A failed PRE-SEND compaction
+          // never ends the turn; its trace rides polo_turn_end.reasons.
+          // The failure is still recorded internally (diag channel).
+          this.log.debug(`Context compaction failed: ${compactionEvent.errorMessage}`);
         }
+        // Neutral payload (aborted or silent preparation failure): the abort
+        // path closes the queue; a silent failure still ends through the
+        // worker's agent_end. Nothing to add.
         break;
       }
 
-      case 'auto_retry_start': {
-        const retryEvent = event as Extract<AgentSessionEvent, { type: 'auto_retry_start' }>;
-        yield {
-          type: 'status',
-          message: `Retrying (attempt ${retryEvent.attempt}/${retryEvent.maxAttempts})...`,
-        };
+      case 'auto_retry_start':
+      case 'auto_retry_end':
+        // POO-479 unit 4 review (P3): the engine's autonomy has been pinned
+        // off since unit 2 (the worker's turn runtime owns every resend), so
+        // these can no longer occur. An EXPLICIT no-op keeps an unexpected
+        // one silent — no event forwarded, no "Unknown Pi event" warn —
+        // instead of relying on the default case's warning.
         break;
-      }
-
-      case 'auto_retry_end': {
-        const retryEndEvent = event as Extract<AgentSessionEvent, { type: 'auto_retry_end' }>;
-        if (!retryEndEvent.success && retryEndEvent.finalError) {
-          yield { type: 'error', message: `Retry failed: ${retryEndEvent.finalError}` };
-        }
-        break;
-      }
 
       case 'queue_update':
         // Queue contents are currently reflected by existing session/message state.

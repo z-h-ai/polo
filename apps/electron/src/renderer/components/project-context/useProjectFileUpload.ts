@@ -508,6 +508,19 @@ interface ConflictGate {
   resolve: (choice: ConflictChoice) => void
 }
 
+/**
+ * POO-463: the module-level registry of ARMED conflict gates, keyed by the
+ * run's status-store identity (`projectId::originKey`). The hook-instance
+ * ref stays the primary delivery path; the registry is the backstop that
+ * makes `resolveConflict` reach the gate-holding closure even when the
+ * dialog host and the flow no longer share one live hook instance (a
+ * remount between arming and the user's choice must never strand the flow
+ * behind a dead ref — the one-click save contract). Entries live exactly
+ * for the armed window: registered when the gate arms, deleted when the
+ * flow settles (every settle path passes the runFlow `finally`).
+ */
+const armedConflictGates = new Map<string, ConflictGate>()
+
 export function useProjectFileUpload({ scope, sessionId, onViewAsset, onWriteForbidden }: UseProjectFileUploadOptions): UseProjectFileUploadResult {
   const { t } = useTranslation()
   const [naming, setNaming] = React.useState<NamingDialogState | null>(null)
@@ -605,7 +618,9 @@ export function useProjectFileUpload({ scope, sessionId, onViewAsset, onWriteFor
   const inFlightKeysRef = React.useRef(new Set<string>())
 
   // Unmount with a dialog open must not strand the chain: the pending gate
-  // resolves as 取消 and every dialog state dies with the component.
+  // resolves as 取消 and every dialog state dies with the component. The
+  // registry entry (if any) is dropped by the flow's own finally, which
+  // always runs once this cancel resolution resumes the closure.
   React.useEffect(() => () => {
     conflictGateRef.current?.resolve('cancel')
     conflictGateRef.current = null
@@ -677,19 +692,56 @@ export function useProjectFileUpload({ scope, sessionId, onViewAsset, onWriteFor
     // newer run that happened to start while the user was reading the toast
     // (A fails → B succeeds → A's retry must run A again).
     const thisRun = { request, name }
+    // The armed gate's registry key — nulled once the gate disarms; the
+    // finally below uses it as the settle-path backstop so an armed entry
+    // can never outlive its flow.
+    let armedGateKey: string | null = null
     try {
       // 1. exact same-name dedupe (view:'active' — trash excluded).
       const scan = await scanProjectAssetNames(flowScope, name)
 
-      // 2. conflict → the host's Q5-A; the promise resolves on user choice.
+      // 2. POO-463 (Q1-A): ONE prepare pass, BEFORE the conflict gate — the
+      // integrity digest the upload would write is also the content-identity
+      // answer that decides whether the user is disturbed at all. The
+      // prepared file rides unchanged into every path below (replace keeps
+      // the exact name; keep-both only renames the WIRE name — the bytes,
+      // size, mime and digest are identical). No-conflict saves keep the
+      // previous order (scan → prepare → upload) with no extra RPC.
+      const prepared = await prepareRequestFile(flowScope, request, name)
+
+      // 3. conflict → the host's Q5-A; the promise resolves on user choice.
       let effectiveName = name
       let replaceTarget: PcAssetDto | null = scan.exact
       if (scan.exact) {
+        // Q1-A (LIB-RESAVE-01): the library's current version already carries
+        // the EXACT bytes this save would write — both digests come from the
+        // main-process sha256 — so the save is a no-op: no dialog, no
+        // pcUploadFile, no version bump. The status store flips the entry to
+        // its saved face in place and a light toast says the library is up
+        // to date. A null/missing checksum (an older asset the server never
+        // hashed) falls back to the existing three-choice dialog.
+        const existingChecksum = scan.exact.current?.checksumSha256
+        if (
+          typeof existingChecksum === 'string' && existingChecksum.length > 0
+          && existingChecksum.toLowerCase() === prepared.digestSha256.toLowerCase()
+        ) {
+          completeUploadStatus(projectId, originKey, scan.exact.id, 'replace')
+          toast.success(tRef.current('projectContext.saveToProject.toast.alreadyLatest'))
+          return { status: 'uploaded', asset: scan.exact, mode: 'replace' }
+        }
         setConflict({ existing: scan.exact, proposedName: name, busy: false })
         const choice = await new Promise<ConflictChoice>((resolve) => {
+          // POO-463: the gate arms into BOTH holders — the instance ref (the
+          // primary delivery path) and the module registry keyed by the run's
+          // identity, so a remount between arming and the user's choice can
+          // never strand the flow behind a dead ref (resolveConflict's
+          // registry backstop).
+          armedGateKey = uploadStatusKey(projectId, originKey)
+          armedConflictGates.set(armedGateKey, { resolve })
           conflictGateRef.current = { resolve }
         })
         conflictGateRef.current = null
+        if (armedGateKey !== null) armedConflictGates.delete(armedGateKey)
         if (choice === 'cancel') {
           failUploadStatus(projectId, originKey)
           return { status: 'cancelled' }
@@ -712,9 +764,9 @@ export function useProjectFileUpload({ scope, sessionId, onViewAsset, onWriteFor
         }
       }
 
-      // 3. upload (the RPC contract: create gets no assetId/expectedRevision,
-      // replace carries both — CAS against the revision the caller saw).
-      const prepared = await prepareRequestFile(flowScope, request, effectiveName)
+      // 4. upload (the RPC contract: create gets no assetId/expectedRevision,
+      // replace carries both — CAS against the revision the caller saw). The
+      // single pre-gate prepare pass feeds this call unchanged.
       const uploaded = await window.electronAPI.pcUploadFile({
         workspaceId: flowScope.workspaceId,
         productSpaceId: flowScope.productSpaceId,
@@ -735,7 +787,7 @@ export function useProjectFileUpload({ scope, sessionId, onViewAsset, onWriteFor
       const mode: 'create' | 'replace' = replaceTarget ? 'replace' : 'create'
       completeUploadStatus(projectId, originKey, uploaded.asset.id, mode)
 
-      // 4. Q6-B / POO-455: the toast is the confirmation; the conversation
+      // 5. Q6-B / POO-455: the toast is the confirmation; the conversation
       // view never jumps (POO-327 posture). The「查看」action opens THIS
       // asset in the conversation's RIGHT PANE (the library row's
       // browserArea.openFile channel); the files-view navigation stays the
@@ -791,6 +843,9 @@ export function useProjectFileUpload({ scope, sessionId, onViewAsset, onWriteFor
       return { status: 'failed', errorKey }
     } finally {
       conflictGateRef.current = null
+      // POO-463: an armed registry entry never outlives its flow — every
+      // settle path (uploaded / cancelled / failed) passes here.
+      if (armedGateKey !== null) armedConflictGates.delete(armedGateKey)
       textSubmitGuardRef.current = false
       setConflict(null)
       setNaming(null)
@@ -868,7 +923,25 @@ export function useProjectFileUpload({ scope, sessionId, onViewAsset, onWriteFor
   }, [])
 
   const resolveConflict = React.useCallback((choice: ConflictChoice): void => {
-    conflictGateRef.current?.resolve(choice)
+    // Primary path: THIS instance armed the gate the dialog belongs to.
+    const gate = conflictGateRef.current
+    if (gate) {
+      gate.resolve(choice)
+      return
+    }
+    // POO-463 backstop: a remount between arming and the choice leaves the
+    // armed closure behind a dead ref — deliver through the module registry
+    // so the user's pick always reaches the flow. Strictly single-entry:
+    // with several gates armed (never under the current single-mount
+    // wiring) the choice is dropped rather than mis-delivered.
+    if (armedConflictGates.size === 1) {
+      const [armed] = armedConflictGates.values()
+      armed?.resolve(choice)
+      return
+    }
+    if (armedConflictGates.size > 1) {
+      console.warn(`[saveToProject] resolveConflict dropped: ${armedConflictGates.size} gates armed, no instance gate`)
+    }
   }, [])
 
   return {

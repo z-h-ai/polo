@@ -13,6 +13,10 @@
 
 import { DANGEROUS_COMMANDS } from './permission-manager.ts';
 import { commandHead, commandHeads, isWrapperWord, splitCommandSegments } from './command-head.ts';
+// POO-472: the recordable website action categories are the black-list
+// model's RECORDABLE_ITEMS verbatim — one shared constant, no second copy
+// that could drift from the 判定模型 (card body 交付物 1).
+import { RECORDABLE_ITEMS } from '../browser-authorization-model.ts';
 
 // ============================================================
 // TYPES
@@ -24,7 +28,9 @@ export type RememberedGrantKind =
   | 'project_files'
   | 'file'
   | 'command_prefix'
-  | 'mcp_tool';
+  | 'mcp_tool'
+  | 'website'
+  | 'localSite';
 
 export const REMEMBERED_GRANT_KINDS: readonly RememberedGrantKind[] = [
   'app_folder',
@@ -32,7 +38,25 @@ export const REMEMBERED_GRANT_KINDS: readonly RememberedGrantKind[] = [
   'file',
   'command_prefix',
   'mcp_tool',
+  'website',
+  'localSite',
 ];
+
+/**
+ * POO-472: the action category a `website` grant remembers — one record is
+ * 账号 + 网站 origin + 动作类别 (spec §4). The category set IS the model's
+ * RECORDABLE_ITEMS (发消息与发布 / 任意脚本 / 上传文件); the always-ask
+ * first six items can never be remembered.
+ */
+export type WebsiteGrantCategory = (typeof RECORDABLE_ITEMS)[number];
+
+/** Runtime guard set for `WebsiteGrantCategory` (same array as the model's). */
+export const WEBSITE_GRANT_CATEGORIES: readonly WebsiteGrantCategory[] = RECORDABLE_ITEMS;
+
+/** Narrow a raw value to a `WebsiteGrantCategory`, or null. */
+export function asWebsiteGrantCategory(value: unknown): WebsiteGrantCategory | null {
+  return (WEBSITE_GRANT_CATEGORIES as readonly unknown[]).includes(value) ? value as WebsiteGrantCategory : null;
+}
 
 /**
  * One persisted grant entry.
@@ -40,10 +64,15 @@ export const REMEMBERED_GRANT_KINDS: readonly RememberedGrantKind[] = [
  *   `project_files` → the other project's directory root; `file` → normalized
  *   absolute file path; `mcp_tool` → tool name; `command_prefix` → first word
  *   (or first two words for multi-subcommand tools), or the WHOLE command with
- *   `match: 'exact'` for multi-segment commands.
+ *   `match: 'exact'` for multi-segment commands; `website` (POO-472) → the
+ *   site's http(s) ORIGIN (the trusted top-level origin); `localSite`
+ *   (POO-473) → the loopback preview page's http(s) ORIGIN.
  * - `label`: human-readable text fixed at write time (card / settings display).
  * - `match`: `'prefix'` (default) = pattern is a class key matched by
- *   equality; `'exact'` = only the identical full command matches.
+ *   equality; `'exact'` = only the identical full command matches. `website`
+ *   grants never set it — the origin matches exactly.
+ * - `category`: `website` grants ONLY — the remembered action category
+ *   (`outbound` / `script` / `upload`); absent on every other kind.
  */
 export interface RememberedGrant {
   kind: RememberedGrantKind;
@@ -51,6 +80,7 @@ export interface RememberedGrant {
   label: string;
   createdAt: number;
   match?: 'prefix' | 'exact';
+  category?: WebsiteGrantCategory;
 }
 
 /** Which project/workspace a persistent grant belongs to (spec rule 05). */
@@ -100,6 +130,56 @@ export function parseRememberedGrantScopeKey(scopeKey: string): 'project' | 'wor
     if (value[2] === 'project' && value.length === 5) return 'project';
     if (value[2] === 'workspace' && value.length === 4) return 'workspace';
     return null;
+  } catch {
+    return null;
+  }
+}
+
+// ============================================================
+// WEBSITE GRANT SCOPE + ORIGIN (POO-472, spec §4)
+// ============================================================
+
+/**
+ * Stable persisted scope key of one account's website grants. A DEDICATED
+ * tuple tag (`remembered-grant-website-scope`, distinct from the
+ * `remembered-grant-scope` of project/workspace scopes) keeps the two worlds
+ * apart inside the SAME version-1 file: `parseRememberedGrantScopeKey`
+ * answers null for website scopes, so the existing project/workspace
+ * `list()` consumers never see them (AUTHZ-GRANT-03: an old install's file
+ * keeps parsing; a new file keeps every old record verbatim).
+ */
+export function websiteScopeKeyOf(accountId: string): string {
+  return JSON.stringify([
+    'remembered-grant-website-scope', REMEMBERED_GRANT_SCOPE_KEY_VERSION, accountId,
+  ]);
+}
+
+/** Inverse of `websiteScopeKeyOf`: the accountId, or null for any other key. */
+export function parseWebsiteGrantScopeKey(scopeKey: string): string | null {
+  try {
+    const value: unknown = JSON.parse(scopeKey);
+    if (!Array.isArray(value) || value.length !== 3) return null;
+    if (value[0] !== 'remembered-grant-website-scope') return null;
+    if (value[1] !== REMEMBERED_GRANT_SCOPE_KEY_VERSION) return null;
+    if (typeof value[2] !== 'string' || value[2] === '') return null;
+    return value[2];
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * POO-472 (AUTHZ-GRANT-04): the persisted pattern of a website grant is the
+ * http(s) ORIGIN — `scheme://host:port`, lowercased host per the URL parser
+ * (the same trust anchor the authorization layer keys loopback origins by).
+ * A full page URL normalizes to its origin; anything without an http(s)
+ * origin (`ftp:`, `file:`, unparseable text) is rejected — the caller must
+ * treat null as 拒收, never store it.
+ */
+export function websiteGrantOriginPattern(urlOrOrigin: string): string | null {
+  try {
+    const parsed = new URL(urlOrOrigin);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.origin : null;
   } catch {
     return null;
   }
@@ -184,7 +264,7 @@ export function commandGrantKey(command: string): CommandGrantKey {
 // ============================================================
 
 /**
- * Commands whose first word never gets the 「以后都不再问」 button: the
+ * Commands whose first word never gets the 「始终允许」 button: the
  * PermissionManager's always-dangerous list (single source of truth,
  * `DANGEROUS_COMMANDS`) plus shells/interpreters and other whole-class
  * hazards named by spec rule 03.
@@ -506,7 +586,7 @@ function destructiveCommandReason(words: readonly string[]): string | undefined 
 export interface CommandRememberability {
   /** Whether the card may offer 「这次对话都允许」 (the session level). */
   session: boolean;
-  /** Whether the card may offer 「以后都不再问」 (the project level). */
+  /** Whether the card may offer 「始终允许」 (the project level). */
   project: boolean;
   /** Why rememberability was refused (debug/diagnostics only). */
   reason?: string;
@@ -595,7 +675,7 @@ function rememberabilityOf(command: string, depth: number): CommandRememberabili
 // ============================================================
 
 export interface PermissionLevelOptions {
-  /** 「以后都不再问」 from the renderer. Honored only when the card offered
+  /** 「始终允许」 from the renderer. Honored only when the card offered
    * the project level (host drops it otherwise). */
   persistent?: boolean;
 }

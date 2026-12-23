@@ -194,16 +194,26 @@ export interface AppShellContextType {
   onUnarchiveSession: (sessionId: string) => void
   onMarkSessionRead: (sessionId: string) => void
   onMarkSessionUnread: (sessionId: string) => void
-  /** Track which session user is viewing (for unread state machine) */
-  onSetActiveViewingSession: (sessionId: string) => void
   /**
-   * POO-467 (A5): the window/panel STOPPED looking at this session — chat
-   * page unmount, window blur, or the chat panel losing focus. Complements
-   * onSetActiveViewingSession: without the clear, a conversation left
-   * mid-reading stays "viewing" forever and its next completion never rings
-   * the bell (BUG-032 fake unread).
+   * Shell-owned viewing registration (token model): the shell registers the
+   * chat view it displays with a fresh token per view change. Focus is not a
+   * gate — viewing is "which view is displayed", independent of focus.
    */
-  onClearActiveViewingSession: (sessionId: string) => void
+  onSetActiveViewingSession: (sessionId: string, token: string) => void
+  /**
+   * Viewing left: scoped token CAS clear + hands the runtime back.
+   * POO-467 (A5): the shell STOPPED DISPLAYING this session — view switch,
+   * tab leave, navigation away (the effect above reacts to `viewedSessionId`;
+   * only these in-renderer moves clear through here). Renderer/window
+   * teardown is NOT a clear boundary: when a window closes the renderer is
+   * already gone and sends nothing — the token stays registered (ownership),
+   * the window-manager's closed event only drops the attention, and the
+   * runtime handback waits for app quit (既有行为). Window blur is also
+   * deliberately NOT a clear (blur ≠ leave; the token stays bound) — the
+   * bell's 失焦＝不看了 answer is the main process's window-focus attention
+   * layer instead (整合修复: token 活 且 所属窗口有焦点).
+   */
+  onClearActiveViewingSession: (sessionId: string, token: string) => void
   onSessionStatusChange: (sessionId: string, state: SessionStatus) => void
   onDeleteSession: (sessionId: string, skipConfirmation?: boolean) => Promise<boolean>
 

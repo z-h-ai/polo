@@ -137,7 +137,7 @@ describe('SessionManager reminder events (POO-468)', () => {
   it('a watched conversation still reports the FACT — with isViewing=true (the host decides)', async () => {
     const managed = seed({ id: 'rem-viewed' })
     pendingMap().set('rem-viewed-req', { sessionId: managed.id, type: 'bash' })
-    sm.setActiveViewingSession(managed.id, WS_ID)
+    sm.setActiveViewingSession(managed.id, WS_ID, 'tok-rem-viewed')
 
     await setNeedsAttention(managed, 'permission', '运行 bash?')
 
@@ -311,7 +311,7 @@ describe('SessionManager reminder events (POO-468)', () => {
       { id: 'rem-watched-u', role: 'user', content: 'hi', timestamp: Date.now() },
       { id: 'rem-watched-a', role: 'assistant', content: 'hello', timestamp: Date.now(), isIntermediate: false },
     ] as Message[]
-    sm.setActiveViewingSession('rem-watched', WS_ID)
+    sm.setActiveViewingSession('rem-watched', WS_ID, 'tok-rem-watched')
 
     await (sm as unknown as {
       onProcessingStopped(id: string, reason: 'complete'): Promise<void>

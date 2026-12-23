@@ -870,6 +870,68 @@ export class BrowserCDP {
     return result?.result?.value ?? null
   }
 
+  /** POO-478: the read-only `read` command's page probe — visible text of the
+   *  whole page (document.body.innerText) or of one snapshot ref element
+   *  (element.innerText, resolved through the refMap like click/fill). The
+   *  innerText GETTER runs no page logic and nothing here dispatches input,
+   *  so the command stays a pure read (never reaches the authorization
+   *  layer). The cap mirrors the evaluate command's rendered-output cap
+   *  (6000 chars in browser-tool-runtime); a longer read truncates and the
+   *  flag tells the model-facing formatter to attach the hint footer. */
+  async readText(ref?: string): Promise<import('@polo-ai/shared/agent/browser-tools').BrowserReadTextResult> {
+    const READ_TEXT_MAX = 6000
+    let text: unknown
+    if (ref) {
+      const backendNodeId = this.refMap.get(ref)
+      if (!backendNodeId) {
+        throw new Error(`Browser target reference expired. Run browser_snapshot first to get current element refs.`)
+      }
+      const { object } = await this.send('DOM.resolveNode', { backendNodeId })
+      const result = await this.send('Runtime.callFunctionOn', {
+        objectId: object.objectId,
+        returnByValue: true,
+        functionDeclaration: 'function() { return String(this.innerText ?? \'\'); }',
+      })
+      if (result?.exceptionDetails) {
+        throw new Error(`${PAGE_ERROR_MARKER} ${describePageException(result.exceptionDetails)}`)
+      }
+      text = result?.result?.value
+    } else {
+      const result = await this.send('Runtime.evaluate', {
+        expression: 'document.body ? String(document.body.innerText ?? \'\') : \'\'',
+        returnByValue: true,
+      })
+      if (result?.exceptionDetails) {
+        throw new Error(`${PAGE_ERROR_MARKER} ${describePageException(result.exceptionDetails)}`)
+      }
+      text = result?.result?.value
+    }
+    const full = typeof text === 'string' ? text : ''
+    // POO-478 关卡前小修: a document mid-navigation has not parsed its <body>
+    // yet, so the whole-page read comes back EMPTY — indistinguishable from a
+    // rendered page that genuinely has no visible text, which made the runtime
+    // hint "canvas-based page" while the page was simply still loading. One
+    // extra evaluate, ONLY on the empty no-ref path, separates the two:
+    // body missing → `notReady` (runtime says "still loading, read again"),
+    // body present with no text → the plain empty read. Element reads are out
+    // of scope: a stale ref already fails loudly in the refMap lookup.
+    if (!ref && full === '') {
+      try {
+        const probe = await this.send('Runtime.evaluate', {
+          expression: '!document.body',
+          returnByValue: true,
+        })
+        if (!probe?.exceptionDetails && probe?.result?.value === true) {
+          return { text: '', truncated: false, totalLength: 0, notReady: true }
+        }
+      } catch { /* probe failure keeps the plain empty read */ }
+    }
+    if (full.length > READ_TEXT_MAX) {
+      return { text: full.slice(0, READ_TEXT_MAX), truncated: true, totalLength: full.length }
+    }
+    return { text: full, truncated: false, totalLength: full.length }
+  }
+
   async clickElement(ref: string): Promise<ElementGeometry> {
     const backendNodeId = this.refMap.get(ref)
     if (!backendNodeId) {
@@ -901,10 +963,21 @@ export class BrowserCDP {
     }
   }
 
+  /** POO-477 (POO-292 遗留一): the TOP-LEVEL frame identity — the same trusted
+   *  url + documentId view inspectAction builds its facts from. The authorized
+   *  arbitrary-script dispatch re-reads this right before the script runs and
+   *  refuses on any change: evaluate has no usable element digest (its probe
+   *  resolves the volatile page-level target by design), so the identity
+   *  comparison replaces the digest comparison the other verbs get. */
+  async topFrameIdentity(): Promise<{ url: string; documentId: string }> {
+    const tree = await this.send('Page.getFrameTree')
+    const frame = tree.frameTree.frame
+    return { url: frame.url, documentId: frame.id + ':' + frame.loaderId }
+  }
+
   /** Read-only facts for Host authorization. Resolves the original DOM node,
    * never accepts page/model supplied authorization or executable JS. */
-  async inspectAction(parts: string[]): Promise<Omit<import('@polo-ai/shared/agent/browser-action-authorization').BrowserActionFacts, 'browserId'>> {
-    const tree = await this.send('Page.getFrameTree');
+  async inspectAction(parts: string[]): Promise<Omit<import('@polo-ai/shared/agent/browser-action-authorization').BrowserActionFacts, 'browserId'>> {    const tree = await this.send('Page.getFrameTree');
     const frame = tree.frameTree.frame;
     let objectId: string | undefined;
     let targetId = "";
@@ -964,8 +1037,10 @@ export class BrowserCDP {
     // POO-378 rule 7: display-only probes for the confirmation card. Both are
     // best-effort — a failing read records '' and NEVER fails the inspection
     // or marks facts incomplete. digestFacts strips `display` from the action
-    // digest and classification never reads it.
-    let display: { pageTitle?: string; targetLabel?: string } = { pageTitle: '', targetLabel: '' };
+    // digest and classification never reads it. POO-477 adds the §5 clue
+    // probes (credential / icon / container / key region) to the same
+    // non-digest block below.
+    let display: { pageTitle?: string; targetLabel?: string; isCredentialTarget?: boolean; iconClueText?: string; containerText?: string; regionText?: string } = { pageTitle: '', targetLabel: '' };
     try {
       const title = await this.send('Runtime.evaluate', { expression: 'document.title', returnByValue: true });
       // Review P3-A: display facts are bounded like `name` (:942) — a hostile
@@ -1021,6 +1096,28 @@ export class BrowserCDP {
             if (type === 'image') { const alt = trim(target.alt); if (alt) return alt; }
             if (type === 'submit' || type === 'button' || type === 'reset') { const value = trim(target.value); if (value) return value; }
           }
+          // POO-404 rule 01 (review P2-2): an ICON-ONLY button's accessible name
+          // lives in its SUBTREE — the svg's own aria-label or <title>, or a
+          // nested img's alt. These join the fallback chain ahead of
+          // placeholder/title so the word lists see 删除 on
+          // <button><svg><title>删除</title></svg></button> (and the targetText
+          // the authorization model receives is non-empty). aria-label outranks
+          // <title> within the svg, mirroring the target element's own chain.
+          // Gated on NO direct text: a button with visible text already carries
+          // it in facts.name via innerText (the plain-button pin below).
+          if (!trim(target.innerText) && typeof target.querySelector === 'function') {
+            const svg = target.querySelector('svg');
+            if (svg) {
+              const svgLabel = trim(svg.getAttribute('aria-label'));
+              if (svgLabel) return svgLabel;
+              const svgTitle = svg.querySelector('title');
+              const svgTitleText = svgTitle ? trim(svgTitle.textContent) : '';
+              if (svgTitleText) return svgTitleText;
+            }
+            const img = target.querySelector('img[alt]');
+            const imgAlt = img ? trim(img.getAttribute('alt')) : '';
+            if (imgAlt) return imgAlt;
+          }
           const placeholder = trim(target.getAttribute('placeholder'));
           if (placeholder) return placeholder;
           const title = trim(target.getAttribute('title'));
@@ -1030,6 +1127,190 @@ export class BrowserCDP {
         // Review P3-A: same 500-char bound as `name`/pageTitle.
         if (!label.exceptionDetails && typeof label?.result?.value === 'string') display.targetLabel = label.result.value.slice(0,500);
       } catch { /* keep the empty label */ }
+    }
+    // POO-477 §5 classification clue probes — ① credential markers (password
+    // type, autofill tokens, credential words in the element's identity plus
+    // its <label> text, 16-19-digit card values), ③ icon clues (class names,
+    // data-icon / icon-* attributes, svg-use hrefs), ④ a confirm-type
+    // button's dialog text, ⑤ the key command's region text (the focused
+    // editable's own text plus the submit-control labels of its enclosing
+    // form/dialog). Clues ONLY feed the black-list
+    // model's classification (the POO-477 wiring reads them from the
+    // non-digest display block); they never reach a confirmation card and
+    // never enter the action digest. Best-effort like every display probe: a
+    // failing read leaves the clue unset and never fails the inspection or
+    // marks facts incomplete. Keys are attached only when meaningful, so
+    // clue-less pages keep the lean display block.
+    if (objectId) {
+      try {
+        const clue = await this.send('Runtime.callFunctionOn', { objectId, returnByValue: true,
+          arguments: [
+            { value: parts[0]?.toLowerCase() ?? '' },
+            { value: display.targetLabel || read.result.value.name },
+          ],
+          functionDeclaration: `function(verb, targetLabelText) {
+            const target = this.nodeType === 1 ? this : document.body;
+            const trim = (v) => String(v ?? '').trim();
+            const visibleText = (el) => el ? trim(el.innerText) : '';
+            // ① credential: password inputs; autofill tokens; credential words
+            // in name/id/placeholder/aria-label AND the <label> text (review
+            // P1-3①: label[for] and the wrapping label — a field named "code"
+            // labelled 验证码 is a credential target even though its name is
+            // clean); a 16-19 digit value in a card-named numeric/text
+            // inputmode field (third-round review P3-1: spaces stripped first —
+            // grouped "4111 1111 1111 1111" spellings hit too). The English
+            // card-number wording is loosened (review P1-3② and third-round
+            // review P3-1): card/cc + separator-insensitive number/no/num/#
+            // (cardNumber, card-number, card_no, ccnum, "Card no.", card #…)
+            // and Credit/Debit card annotations — the
+            // value the user is ABOUT to type is judged at the authorization
+            // core instead, where the 16-19 digit rule runs on the input value.
+            let isCredentialTarget = false;
+            if (target.localName === 'input' || target.localName === 'textarea') {
+              const type = trim(target.getAttribute('type')).toLowerCase();
+              const autocomplete = trim(target.getAttribute('autocomplete')).toLowerCase();
+              let labelText = '';
+              if (target.labels && typeof target.labels[Symbol.iterator] === 'function') {
+                for (const l of target.labels) { labelText += ' ' + trim(l.textContent); }
+              } else {
+                const domId = trim(target.getAttribute('id'));
+                if (domId && typeof document.querySelectorAll === 'function') {
+                  for (const l of document.querySelectorAll('label[for]')) {
+                    if (trim(l.getAttribute('for')) === domId) labelText += ' ' + trim(l.textContent);
+                  }
+                }
+                const wrapping = target.closest && typeof target.closest === 'function' ? target.closest('label') : null;
+                if (wrapping) labelText += ' ' + trim(wrapping.textContent);
+              }
+              const identity = trim([target.getAttribute('name'), target.getAttribute('id'), target.getAttribute('placeholder'), target.getAttribute('aria-label'), labelText].join(' ')).toLowerCase();
+              // Fourth round (review P3): the Credit/Debit card annotation must
+              // NOT swallow the cardHOLDER field — "Credit cardholder" names the
+              // cardholder, not the card number. The number-qualifier branch
+              // already requires number/no/num/# after card/cc, so only this
+              // annotation branch needs the (?!\…holder) guard.
+              const words = /密码|验证码|卡号|安全码|password|passcode|otp|(?:card|cc)[\\s._#-]*(?:number|no|num|#)|(?:credit|debit)[\\s._#-]*card(?![\\s._#-]*holder)/i;
+              const inputMode = trim(target.getAttribute('inputmode')).toLowerCase();
+              isCredentialTarget = (target.localName === 'input' && type === 'password')
+                || ['password', 'cc-number', 'cc-csc', 'one-time-code'].some(marker => autocomplete.includes(marker))
+                || words.test(identity)
+                || ((inputMode === 'numeric' || inputMode === 'text')
+                  // \\s strip + \\d on purpose: this source lives in a template
+                  // literal — a single backslash would evaluate away before
+                  // dispatch. Fourth round (review P3): hyphens stripped after
+                  // whitespace — "4111-1111-1111-1111" groups hit too.
+                  && /^\\d{16,19}$/.test(trim(target.value).replace(/\\s+/g, '').replace(/-/g, ''))
+                  && /卡|card|卡号/i.test(trim(target.getAttribute('name') + ' ' + target.getAttribute('placeholder'))));
+            }
+            // ③ icon clues: class names + icon attributes + svg-use hrefs (≤500).
+            const iconParts = [];
+            const className = trim(target.getAttribute('class'));
+            if (className) iconParts.push(className);
+            const attrs = target.attributes;
+            for (let i = 0; i < attrs.length; i++) {
+              const attrName = String(attrs[i].name || '').toLowerCase();
+              if (attrName === 'data-icon' || attrName.indexOf('icon-') === 0) iconParts.push(trim(attrs[i].value));
+            }
+            const use = typeof target.querySelector === 'function' ? target.querySelector('use') : null;
+            if (use) iconParts.push(trim(use.getAttribute('href') || use.getAttribute('xlink:href')));
+            const iconClueText = iconParts.filter(Boolean).join(' ').slice(0, 500);
+            // ④ container text — ONE source only (third-round review P1-B): a
+            // confirm-type button (word-boundary hit on 确认|确定|ok|confirm —
+            // P2-1: Book now / Look up / Cookie settings carry an "ok" INSIDE a
+            // word and must not read as confirm-type) reads its nearest
+            // dialog. The inline-onsubmit form-text branch was REMOVED:
+            // onsubmit fires on SUBMIT, not while typing, and the branch dyed
+            // clicks and any target inside the form — traditional sites got
+            // the same mis-ask the React narrowing already fixed. Delegated
+            // listeners (React) never triggered it anyway. Every other case
+            // answers ''.
+            let containerText = '';
+            const targetText = trim(targetLabelText) || trim(target.innerText);
+            if (/(?:确认|确定|\b(?:ok|confirm)\b)/i.test(targetText))
+              containerText = visibleText(target.closest('dialog,[role="dialog"]')).slice(0, 300);
+            // ⑤ key region text (review P3-④, third-round review P1-C widened,
+            // fourth-round review P1): the labels of the SUBMIT controls in the
+            // focused editable element's nearest form/[role=dialog] FIRST, then
+            // the editable's OWN text (placeholder / value / label /
+            // aria-label). The own-text-first order squeezed 「发送」 out of
+            // the 300-char window on a long draft and Enter missed the outbound
+            // card — submit labels are short, so they lead and the own text is
+            // capped at 120 separately. Only submit-class controls join.
+            // EXPLICIT submit controls take priority: input[type=submit]'s
+            // value and a <button> whose type is submit or default (explicit
+            // type=button and type=reset are NOT submit). [role=button]
+            // controls join ONLY when the container has NO explicit submit
+            // control, and even then links (<a role=button>) and non-submit
+            // inputs (<input type=button role=button>) stay out — the
+            // 「删除草稿」 link/button beside a composer must not dye the
+            // region (accessibility name = visible text, aria-label fallback).
+            // The older whole-container read dyed a chat Enter with unrelated
+            // page words; this read is scoped to submit controls only.
+            let regionText = '';
+            if (verb === 'key') {
+              const editable = (document.activeElement || target).closest('[contenteditable=""],[contenteditable="true"],[contenteditable="plaintext-only"],textarea,input');
+              if (editable) {
+                const ownPlaceholder = trim(editable.getAttribute('placeholder'));
+                const ownValue = typeof editable.value === 'string' ? trim(editable.value) : trim(editable.textContent);
+                let ownLabelText = '';
+                if (editable.labels && typeof editable.labels[Symbol.iterator] === 'function') {
+                  for (const l of editable.labels) { const t = trim(l.textContent); if (t) { ownLabelText = t; break; } }
+                }
+                const ownAriaLabel = trim(editable.getAttribute('aria-label'));
+                const submitLabels = [];
+                const region = editable.closest('form,[role="dialog"]');
+                if (region && typeof region.querySelectorAll === 'function') {
+                  const explicitLabels = [];
+                  for (const control of region.querySelectorAll('input[type="submit"],button')) {
+                    const controlTag = String(control.localName || '').toLowerCase();
+                    if (controlTag === 'button') {
+                      const buttonType = trim(control.getAttribute('type')).toLowerCase();
+                      if (buttonType === 'button' || buttonType === 'reset') continue;
+                      const controlLabel = trim(control.innerText) || trim(control.getAttribute('aria-label'));
+                      if (controlLabel) explicitLabels.push(controlLabel);
+                    } else {
+                      const submitValue = trim(control.getAttribute('value'));
+                      if (submitValue) explicitLabels.push(submitValue);
+                    }
+                  }
+                  if (explicitLabels.length > 0) {
+                    submitLabels.push(...explicitLabels);
+                  } else {
+                    for (const control of region.querySelectorAll('[role="button"]')) {
+                      const controlTag = String(control.localName || '').toLowerCase();
+                      if (controlTag === 'a') continue;
+                      // POO-477 终审 P3-1: an explicit <button type="button"
+                      // role="button"> is NOT submit-class either — without this
+                      // skip its label dyed the key region and Enter asked a
+                      // card the explicit round would never have asked.
+                      // 关卡前小修: type=reset joins the same skip so the
+                      // fallback round matches the explicit round's口径
+                      // (reset clears a form, it never submits).
+                      if (controlTag === 'button' && (trim(control.getAttribute('type')).toLowerCase() === 'button' || trim(control.getAttribute('type')).toLowerCase() === 'reset')) continue;
+                      if (controlTag === 'input') {
+                        if (trim(control.getAttribute('type')).toLowerCase() !== 'submit') continue;
+                        const submitValue = trim(control.getAttribute('value'));
+                        if (submitValue) submitLabels.push(submitValue);
+                        continue;
+                      }
+                      const controlLabel = trim(control.innerText) || trim(control.getAttribute('aria-label'));
+                      if (controlLabel) submitLabels.push(controlLabel);
+                    }
+                  }
+                }
+                const ownText = [ownPlaceholder, ownValue, ownLabelText, ownAriaLabel].filter(Boolean).join(' ').slice(0, 120);
+                regionText = [...submitLabels, ownText].filter(Boolean).join(' ').slice(0, 300);
+              }
+            }
+            return { isCredentialTarget, iconClueText, containerText, regionText };
+          }` });
+        const clueValue = clue?.result?.value;
+        if (clueValue && !clue.exceptionDetails) {
+          if (clueValue.isCredentialTarget === true) display.isCredentialTarget = true;
+          if (typeof clueValue.iconClueText === 'string' && clueValue.iconClueText !== '') display.iconClueText = clueValue.iconClueText;
+          if (typeof clueValue.containerText === 'string' && clueValue.containerText !== '') display.containerText = clueValue.containerText;
+          if (typeof clueValue.regionText === 'string' && clueValue.regionText !== '') display.regionText = clueValue.regionText;
+        }
+      } catch { /* clues stay unset */ }
     }
     return { ...read.result.value, hasInlineMutation:hasInputListeners,targetId,zoomFactor:this.webContents.getZoomFactor(),url: frame.url, documentId: frame.id + ':' + frame.loaderId, display };
   }

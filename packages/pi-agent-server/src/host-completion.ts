@@ -200,7 +200,7 @@ const UNKNOWN_MODEL_OUTPUT_BUDGET = 131_072
  *  (per-model cap, e.g. pi-ai Model.maxTokens) so new models inherit their real ceiling
  *  instead of a hardcoded global one. Custom endpoints have no catalog metadata, so they
  *  consult the polo supplemental table (vendor ceilings like glm-5.3 at 128K) before the
- *  hard cap (the synthetic def's 8192 is session-side metadata, not a provider limit). */
+ *  hard cap (the synthetic def's 32000 is session-side metadata, not a provider limit). */
 export function resolveHostOutputBudget(request: Pick<ValidatedHostRequest, 'maxOutputTokens' | 'routeKind' | 'provider' | 'model'>, runtime: HostPiRuntime): number {
   if (request.maxOutputTokens !== undefined) return request.maxOutputTokens
   if (request.routeKind !== 'catalog') return supplementalOutputLimit(request.model) ?? UNKNOWN_MODEL_OUTPUT_BUDGET

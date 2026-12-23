@@ -27,47 +27,10 @@ if (typeof window === 'undefined') {
 }
 setupI18n()
 
-// POO-378: the new-layout `browserAuthorization.*` keys land with the U8
-// locale wave across all seven language packs. This file must not touch the
-// locale files, so the authoritative zh-Hans copy (the strings U8 will add)
-// is registered inline here as a deep-merging overlay.
-i18n.addResourceBundle('zh-Hans', 'translation', {
-  // Titles (rule 5.1 / 18.1)
-  'browserAuthorization.newTitle.local': '助手想在网页上执行一个操作，等你允许',
-  'browserAuthorization.newTitle.business': '助手要完成一个敏感操作，等你确认',
-  // Main sentences (rule 6 / 18) — host-derived data, renderer-localized
-  'browserAuthorization.main.click': '点击「{{target}}」',
-  'browserAuthorization.main.clickPosition': '点击页面上的一个位置',
-  'browserAuthorization.main.fill': '在「{{target}}」里输入「{{value}}」',
-  'browserAuthorization.main.fillUnnamed': '在当前输入位置输入「{{value}}」',
-  'browserAuthorization.main.type': '在当前输入位置输入「{{value}}」',
-  'browserAuthorization.main.select': '在「{{target}}」里选择「{{value}}」',
-  'browserAuthorization.main.selectUnnamed': '在页面上的一个列表里选择「{{value}}」',
-  'browserAuthorization.main.paste': '粘贴一段内容',
-  'browserAuthorization.main.key': '按下 {{value}}',
-  'browserAuthorization.main.evaluate': '在页面里运行一段脚本',
-  'browserAuthorization.main.pay': '支付订单 {{amount}}',
-  'browserAuthorization.main.send': '发送消息给「{{recipient}}」',
-  'browserAuthorization.main.delete': '删除「{{object}}」',
-  'browserAuthorization.main.save': '保存或提交「{{object}}」',
-  // POO-400: external-card main sentences (upload uses i18next plural suffixes)
-  'browserAuthorization.main.drag': '拖动页面元素',
-  'browserAuthorization.main.navigate': '打开 {{url}}',
-  'browserAuthorization.main.back': '返回上一页',
-  'browserAuthorization.main.forward': '前进到下一页',
-  'browserAuthorization.main.upload_one': '上传 {{count}} 个文件',
-  'browserAuthorization.main.upload_other': '上传 {{count}} 个文件',
-  // Buttons (rules 10/12/19) — the new layout uses 「允许」, not the legacy 「允许本次」
-  'browserAuthorization.allow': '允许',
-  'browserAuthorization.alwaysAllowSession': '始终允许',
-  // Scope notes (rules 11/12/19)
-  'browserAuthorization.scope.turnAndSession': '“允许”本轮有效，“始终允许”本会话内不再询问这个页面',
-  'browserAuthorization.scope.alwaysAsk': '这类操作每次都会询问',
-  'browserAuthorization.scope.once': '仅这一次，不会记住',
-  // Details toggle (rule 9) and per-field expand link (rule 8)
-  'browserAuthorization.detailsToggle': '技术细节',
-  'browserAuthorization.expand': '展开',
-}, true, true)
+// POO-378 registered the new-layout `browserAuthorization.*` copy inline here
+// while the locale packs lacked it. POO-472/473 landed those keys (plus the
+// rememberable scope note) in the real packs, so the tests below assert the
+// REAL zh-Hans values — no overlay, and pack drift turns these tests red.
 
 const { cleanup, render, screen, waitFor, act } = await import('@testing-library/react')
 const userEvent = (await import('@testing-library/user-event')).default
@@ -153,7 +116,7 @@ afterEach(() => {
 })
 
 describe('BrowserActionPermissionRequest — new card layout (POO-378 rules 5-12)', () => {
-  it('local card renders title, main sentence, fact row, a collapsed details toggle, three buttons and the scope note', () => {
+  it('local card renders title, main sentence, fact row, a collapsed details toggle, four unified buttons and the scope note', () => {
     const { container } = renderCard(makeRequest('card-local-1', localCard()))
 
     expect(screen.getByText('助手想在网页上执行一个操作，等你允许')).toBeDefined()
@@ -168,11 +131,13 @@ describe('BrowserActionPermissionRequest — new card layout (POO-378 rules 5-12
     const toggle = detailsToggle()
     expect(toggle.getAttribute('aria-expanded')).toBe('false')
     expect(screen.queryByText('click 「许个愿」')).toBeNull()
-    // Rules 10/11: three buttons on a turnAndSession card + scope note
-    expect(screen.getByText('允许')).toBeDefined()
+    // POO-473 交付物 5: the unified four-key set on the local preview card
+    // (允许一次=本轮, 这次对话都允许=本会话, 始终允许=长期 localSite 档).
+    expect(screen.getByText('允许一次')).toBeDefined()
+    expect(screen.getByText('这次对话都允许')).toBeDefined()
     expect(screen.getByText('始终允许')).toBeDefined()
-    expect(screen.getByText('拒绝')).toBeDefined()
-    expect(screen.getByText('“允许”本轮有效，“始终允许”本会话内不再询问这个页面')).toBeDefined()
+    expect(screen.getByText('不允许')).toBeDefined()
+    expect(screen.getByText('「允许一次」只管本轮；「这次对话都允许」本会话内不再询问这个页面；「始终允许」长期有效，可在 设置 → 权限 收回')).toBeDefined()
   })
 
   it('a dangerous local card renders two buttons and the always-ask note', () => {
@@ -182,8 +147,9 @@ describe('BrowserActionPermissionRequest — new card layout (POO-378 rules 5-12
       scope: 'alwaysAsk',
     })))
 
-    expect(screen.getByText('允许')).toBeDefined()
-    expect(screen.getByText('拒绝')).toBeDefined()
+    // POO-473 交付物 2: the two unrememberable buttons speak the unified copy.
+    expect(screen.getByText('允许一次')).toBeDefined()
+    expect(screen.getByText('不允许')).toBeDefined()
     expect(screen.queryByText('始终允许')).toBeNull()
     expect(screen.getByText('这类操作每次都会询问')).toBeDefined()
   })
@@ -206,9 +172,9 @@ describe('BrowserActionPermissionRequest — new card layout (POO-378 rules 5-12
     // Rule 18: business title + main sentence with the symbol-formatted amount
     expect(screen.getByText('助手要完成一个敏感操作，等你确认')).toBeDefined()
     expect(screen.getByText('支付订单 ¥120.00')).toBeDefined()
-    // Rule 19: two buttons only, note 「仅这一次，不会记住」
-    expect(screen.getByText('允许')).toBeDefined()
-    expect(screen.getByText('拒绝')).toBeDefined()
+    // Rule 19: two buttons only (POO-473: 允许一次 / 不允许), note 「仅这一次，不会记住」
+    expect(screen.getByText('允许一次')).toBeDefined()
+    expect(screen.getByText('不允许')).toBeDefined()
     expect(screen.queryByText('始终允许')).toBeNull()
     expect(screen.getByText('仅这一次，不会记住')).toBeDefined()
     // Rule 18: details reveal the target element label alongside the command
@@ -298,7 +264,7 @@ describe('BrowserActionPermissionRequest — new card layout (POO-378 rules 5-12
     expect(container.querySelector('span.line-clamp-2')?.textContent).toBe(value72)
   })
 
-  it('allow sends digest and phase; always-allow sends alwaysAllow true; deny sends false', async () => {
+  it('the local four-key card routes once / session / persistent / deny over the same channels', async () => {
     const user = userEvent.setup({ document: window.document })
     const { harness } = renderCard(makeRequest('card-buttons-6', localCard()))
 
@@ -306,15 +272,22 @@ describe('BrowserActionPermissionRequest — new card layout (POO-378 rules 5-12
       await user.click(allowButton())
     })
     await act(async () => {
+      await user.click(screen.getByText('这次对话都允许'))
+    })
+    await act(async () => {
       await user.click(screen.getByText('始终允许'))
     })
     await act(async () => {
-      await user.click(screen.getByText('拒绝'))
+      await user.click(screen.getByText('不允许'))
     })
 
+    // POO-473 交付物 5: 允许一次 = plain allow (this turn), 这次对话都允许 =
+    // session grant, 始终允许 = persistent (the long-lived localSite grant),
+    // 不允许 = deny. Same channels as the rememberable website card.
     expect(harness.responses).toEqual([
       { type: 'permission', allowed: true, alwaysAllow: false, browserActionDigest: 'digest-card-buttons-6', browserActionPhase: 'awaiting_authorization' },
       { type: 'permission', allowed: true, alwaysAllow: true, browserActionDigest: 'digest-card-buttons-6', browserActionPhase: 'awaiting_authorization' },
+      { type: 'permission', allowed: true, alwaysAllow: true, options: { persistent: true }, browserActionDigest: 'digest-card-buttons-6', browserActionPhase: 'awaiting_authorization' },
       { type: 'permission', allowed: false, alwaysAllow: false, browserActionDigest: 'digest-card-buttons-6', browserActionPhase: 'awaiting_authorization' },
     ])
   })
@@ -496,8 +469,8 @@ describe('BrowserActionPermissionRequest — external page cards (POO-400 rules 
     expect(screen.getByText('在页面里运行一段脚本')).toBeDefined()
     expect(screen.getByText('bailian.console.aliyun.com')).toBeDefined()
     expect(screen.getByText('模型服务与算力管理控制台')).toBeDefined()
-    expect(screen.getByText('允许')).toBeDefined()
-    expect(screen.getByText('拒绝')).toBeDefined()
+    expect(screen.getByText('允许一次')).toBeDefined()
+    expect(screen.getByText('不允许')).toBeDefined()
     expect(screen.queryByText('始终允许')).toBeNull()
     expect(screen.getByText('仅这一次，不会记住')).toBeDefined()
     // The page body never enters the card.
@@ -538,8 +511,8 @@ describe('BrowserActionPermissionRequest — external page cards (POO-400 rules 
     expect(screen.getByText('在页面里运行一段脚本')).toBeDefined()
     expect(screen.getByText('bailian.console.aliyun.com')).toBeDefined()
     expect(screen.getByText('模型服务与算力管理控制台')).toBeDefined()
-    expect(screen.getByText('允许')).toBeDefined()
-    expect(screen.getByText('拒绝')).toBeDefined()
+    expect(screen.getByText('允许一次')).toBeDefined()
+    expect(screen.getByText('不允许')).toBeDefined()
     // The page body must appear NOWHERE in the DOM.
     expect(container.textContent).not.toContain(pageBody)
     expect(container.textContent).not.toContain('欢迎使用本产品')
@@ -556,8 +529,8 @@ describe('BrowserActionPermissionRequest — external page cards (POO-400 rules 
       expect(container.querySelector('p')?.textContent).toBe('Run a script on the page')
       expect(screen.getByText('bailian.console.aliyun.com')).toBeDefined()
       expect(screen.getByText('模型服务与算力管理控制台')).toBeDefined()
-      expect(screen.getByText('Allow')).toBeDefined()
-      expect(screen.getByText('Deny')).toBeDefined()
+      expect(screen.getByText('Allow once')).toBeDefined()
+      expect(screen.getByText("Don't allow")).toBeDefined()
       expect(container.textContent).not.toContain(pageBody)
       expect(container.textContent).not.toContain('欢迎使用本产品')
     } finally {
@@ -604,7 +577,99 @@ describe('BrowserActionPermissionRequest — external page cards (POO-400 rules 
       main: unknownMain,
     })))
     expect(container.querySelector('p')?.textContent).toBe('点击页面上的一个位置')
-    expect(screen.getByText('允许')).toBeDefined()
-    expect(screen.getByText('拒绝')).toBeDefined()
+    expect(screen.getByText('允许一次')).toBeDefined()
+    expect(screen.getByText('不允许')).toBeDefined()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// POO-473 交付物 2/3: the recordable rememberable card renders the unified
+// four-key set (允许一次 / 这次对话都允许 / 始终允许 / 不允许) whose answers
+// ride the POO-472 channels (「这次对话都允许」= alwaysAllow, 「始终允许」=
+// alwaysAllow + options.persistent). A credential card arrives with the input
+// value ALREADY masked by the host presentation layer
+// (browser-action-authorization → maskCredentialParts): main sentence and
+// technical details show ●×8 only, and the plaintext can never leak through
+// the legacy `fields` row because the new layout never renders it.
+// ---------------------------------------------------------------------------
+describe('BrowserActionPermissionRequest — POO-473 rememberable four-key card and credential masking', () => {
+  function rememberableCard(overrides: Partial<BrowserActionCardType> = {}): BrowserActionCardType {
+    return {
+      variant: 'external',
+      main: { key: 'click', target: '发布评论' },
+      facts: [
+        { key: 'site', value: 'community.example.com' },
+        { key: 'title', value: '开发者社区' },
+      ],
+      command: 'click 「发布评论」',
+      scope: 'rememberable',
+      ...overrides,
+    }
+  }
+
+  it('renders the four unified keys and the rememberable scope note', () => {
+    renderCard(makeRequest('card-rememberable-1', rememberableCard()))
+
+    expect(screen.getByText('允许一次')).toBeDefined()
+    expect(screen.getByText('这次对话都允许')).toBeDefined()
+    expect(screen.getByText('始终允许')).toBeDefined()
+    expect(screen.getByText('不允许')).toBeDefined()
+    expect(screen.getByText('「允许一次」只管本次；「这次对话都允许」管本次对话；「始终允许」以后都不问这个网站的这类操作，可在 设置 → 权限 收回')).toBeDefined()
+    // The primary action anchor sits on 允许一次 (same anchor as every card).
+    expect(allowButton()?.textContent).toContain('允许一次')
+  })
+
+  it('routes the four answers over the 472 channels: once, session, persistent, deny', async () => {
+    const user = userEvent.setup({ document: window.document })
+    const { harness } = renderCard(makeRequest('card-rememberable-2', rememberableCard()))
+
+    await act(async () => {
+      await user.click(allowButton())
+    })
+    await act(async () => {
+      await user.click(screen.getByText('这次对话都允许'))
+    })
+    await act(async () => {
+      await user.click(screen.getByText('始终允许'))
+    })
+    await act(async () => {
+      await user.click(screen.getByText('不允许'))
+    })
+
+    expect(harness.responses).toEqual([
+      { type: 'permission', allowed: true, alwaysAllow: false, browserActionDigest: 'digest-card-rememberable-2', browserActionPhase: 'awaiting_authorization' },
+      { type: 'permission', allowed: true, alwaysAllow: true, browserActionDigest: 'digest-card-rememberable-2', browserActionPhase: 'awaiting_authorization' },
+      { type: 'permission', allowed: true, alwaysAllow: true, options: { persistent: true }, browserActionDigest: 'digest-card-rememberable-2', browserActionPhase: 'awaiting_authorization' },
+      { type: 'permission', allowed: false, alwaysAllow: false, browserActionDigest: 'digest-card-rememberable-2', browserActionPhase: 'awaiting_authorization' },
+    ])
+  })
+
+  it('a credential card shows only masked values — face, details and never the legacy fields row', async () => {
+    const user = userEvent.setup({ document: window.document })
+    const plaintext = 'p@ssw0rd-明文'
+    // The host (maskCredentialParts) sends the card with the value replaced by
+    // ●×8 in main AND command. The legacy `fields` row is poisoned with the
+    // plaintext exactly like the page-body fixture above: any fallback to the
+    // legacy layout — or an unmasked host value reaching the face — turns red.
+    const { container } = renderCard(makeRequest('card-credential-3', rememberableCard({
+      main: { key: 'fill', target: '登录密码', value: '●●●●●●●●' },
+      command: 'fill @e4 ●●●●●●●●',
+      scope: 'once',
+    }), 'awaiting_authorization', [['目标', plaintext]]))
+
+    expect(screen.getByText('在「登录密码」里输入「●●●●●●●●」')).toBeDefined()
+    const toggle = detailsToggle(container)
+    await act(async () => {
+      await user.click(toggle)
+    })
+    const region = document.getElementById('browser-action-details-card-credential-3')
+    expect(region?.querySelector('.font-mono.whitespace-pre-wrap')?.textContent).toBe('fill @e4 ●●●●●●●●')
+    // The plaintext appears NOWHERE in the card.
+    expect(container.textContent).not.toContain(plaintext)
+    // Credential cards are unrememberable: 允许一次 / 不允许 only.
+    expect(screen.getByText('允许一次')).toBeDefined()
+    expect(screen.getByText('不允许')).toBeDefined()
+    expect(screen.queryByText('始终允许')).toBeNull()
+    expect(screen.queryByText('这次对话都允许')).toBeNull()
   })
 })

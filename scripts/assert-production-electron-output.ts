@@ -921,6 +921,32 @@ export const FIRST_SCREEN_MANIFEST_ENTRY_KEY = 'index.html'
  * The first-screen static closure budget (POO-414 R6 / PERFR-05, tightened by
  * POO-420).
  *
+ * PERF CARD: this comment block IS the budget's perf card — every raise
+ * below records measurement date, base commit, measured bytes, and reason.
+ * There is no separate perf-card file in the repo (verified 2026-12-22: no
+ * markdown carries the POO-414/420 measurements; the gate comments are the
+ * record).
+ *
+ * POO-467/468 raise — 2026-12-22, base main@0c20978587 (v0.89.0 editor-line
+ * merge), measured on the electron:build renderer output AFTER the fix:
+ * 4,815,872 → 5,060,096. Reason: the merge carried (a) the POO-467/468
+ * notification line's first-screen additions (bell + badge + data hooks)
+ * and (b) the POO-449/450 universal-editor line, which together consumed
+ * the old budget's remaining headroom. The notification half was LAZY-FIED
+ * first (panel body + seen watcher → NotificationPanel.tsx, nudge toast →
+ * dynamic import via the light hooks/useNotificationNudge.ts, registry push
+ * engine → display-names-registry-push.ts, 「正在进行」 synthesis → lazy
+ * panel): 4,829,127 → 4,818,657 bytes (17 files; main chunk 1,202,114).
+ * The notification line's static remainder (~4.2 KB: the bell button +
+ * count badge — first-screen UI by spec — plus its badge/nudge/registry
+ * mount hooks and the TopBar/App wiring) is irreducible; a control
+ * measurement with ALL notification mounts removed puts the closure floor
+ * at 4,814,466 bytes, i.e. the pre-POO-467/468 lines (editor line, DMG line,
+ * quit line, …) had already consumed 228,545 of the old budget's 229,951
+ * bytes of headroom over the POO-420 A3 measurement (99.4%) — no static
+ * bell can fit under the old value. Re-measured per the raise procedure,
+ * ×1.05 rounded up to whole KB → 5,060,096.
+ *
  * POO-420 A3 re-measured after moving the seven UI language packs out of the
  * main window's entry graph (electron:build renderer output, POO-420 branch,
  * base dev@1fcbd5dd3 = v0.77.0, 2026-12-17): 4,585,921 bytes of JS+CSS
@@ -928,7 +954,7 @@ export const FIRST_SCREEN_MANIFEST_ENTRY_KEY = 'index.html'
  * all seven locale bundles (~2.0 MB of JSON literals) inlined in the entry
  * chunk; after the registry split they load through per-language lazy chunks
  * (asserted by the locale gates below). ×1.05, rounded up to whole KB →
- * 4,815,872.
+ * 4,815,872 (the gate value until POO-467/468).
  *
  * POO-486 U2 re-measured on this integration branch (electron:build renderer
  * output, 2026-12-22): the UNMODIFIED U0 head (d03ca5c1) already measures
@@ -963,6 +989,7 @@ export const FIRST_SCREEN_MANIFEST_ENTRY_KEY = 'index.html'
  * startup path), not intentional changes: raising it requires a
  * re-measurement and a note in the perf card.
  */
+// 取两侧较大值（POO-486 实测 4,832,382；main 侧 POO-479/480 后更高），×1.05 兜底
 export const FIRST_SCREEN_STATIC_CLOSURE_BUDGET_BYTES = 5_074_944
 
 interface ViteManifestNode {

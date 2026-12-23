@@ -9,7 +9,15 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, w
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { createRememberedGrantsStore, type RememberedGrantsStore } from '../remembered-grants-store.ts';
-import { scopeKeyOf, type RememberedGrantScope } from '../remembered-grants.ts';
+import {
+  parseWebsiteGrantScopeKey,
+  scopeKeyOf,
+  websiteGrantOriginPattern,
+  websiteScopeKeyOf,
+  type RememberedGrantScope,
+  type WebsiteGrantCategory,
+} from '../remembered-grants.ts';
+import { ALWAYS_ASK_ITEMS, RECORDABLE_ITEMS } from '../../browser-authorization-model.ts';
 
 const SCOPE: RememberedGrantScope = {
   kind: 'project',
@@ -221,6 +229,269 @@ describe('remembered grants store', () => {
       expect(() => store.add(SCOPE, { kind: 'file', pattern: '', label: 'bad' })).toThrow();
       expect(store.hasFile(SCOPE, '/ok.txt')).toBe(true);
       expect(store.list()[0]?.grants).toHaveLength(1);
+    });
+
+    it('routes website grants to addWebsiteGrant (AUTHZ-GRANT-04: the generic path cannot bypass category validation)', () => {
+      const store = createRememberedGrantsStore({ filePath });
+      expect(() =>
+        store.add(SCOPE, { kind: 'website', pattern: 'https://x.test', label: 'x' } as never),
+      ).toThrow(/addWebsiteGrant/);
+      expect(() =>
+        store.remove(SCOPE, { kind: 'website', pattern: 'https://x.test' }),
+      ).toThrow(/removeWebsiteGrant/);
+      expect(store.listWebsiteGrants(SCOPE.productSpaceId)).toEqual([]);
+    });
+
+    it('routes localSite grants to the dedicated paths too (POO-473)', () => {
+      const store = createRememberedGrantsStore({ filePath });
+      expect(() =>
+        store.add(SCOPE, { kind: 'localSite', pattern: 'http://127.0.0.1:8080', label: 'x' } as never),
+      ).toThrow(/addLocalSiteGrant/);
+      expect(() =>
+        store.remove(SCOPE, { kind: 'localSite', pattern: 'http://127.0.0.1:8080' }),
+      ).toThrow(/removeLocalSiteGrant/);
+      expect(store.listWebsiteGrants(SCOPE.productSpaceId)).toEqual([]);
+    });
+  });
+
+  // ------------------------------------------------------------
+  // POO-473: the 本机预览页 long-lived level — 账号 + loopback origin, no
+  // category dimension (covers every clean local action on the origin).
+  // ------------------------------------------------------------
+  describe('localSite grants (POO-473)', () => {
+    const ACCOUNT = 'account-a';
+    const LOOPBACK = 'http://127.0.0.1:8080';
+
+    it('keeps the record across a fresh store instance and matches the exact origin (跨重启)', () => {
+      const writer = createRememberedGrantsStore({ filePath });
+      writer.addLocalSiteGrant(ACCOUNT, LOOPBACK);
+
+      // "Restart": a brand-new instance over the same file.
+      const reader = createRememberedGrantsStore({ filePath });
+      expect(reader.hasLocalSiteGrant(ACCOUNT, LOOPBACK)).toBe(true);
+      // A full page URL of the same loopback origin normalizes to the origin.
+      expect(reader.hasLocalSiteGrant(ACCOUNT, LOOPBACK + '/preview')).toBe(true);
+      // Another loopback origin (different port / host) still asks.
+      expect(reader.hasLocalSiteGrant(ACCOUNT, 'http://127.0.0.1:5173')).toBe(false);
+      expect(reader.hasLocalSiteGrant(ACCOUNT, 'http://localhost:8080')).toBe(false);
+      // Another account never inherits the grant.
+      expect(reader.hasLocalSiteGrant('account-b', LOOPBACK)).toBe(false);
+    });
+
+    it('rejects invalid writes and never stores a half grant (fail-safe direction: 问)', () => {
+      const store = createRememberedGrantsStore({ filePath });
+      expect(() => store.addLocalSiteGrant('', LOOPBACK)).toThrow(/account/);
+      expect(() => store.addLocalSiteGrant(ACCOUNT, 'file:///etc/passwd')).toThrow(/http\(s\) origin/);
+      expect(() => store.addLocalSiteGrant(ACCOUNT, 'not a url')).toThrow();
+      expect(store.hasLocalSiteGrant(ACCOUNT, LOOPBACK)).toBe(false);
+      expect(store.listWebsiteGrants(ACCOUNT)).toEqual([]);
+    });
+
+    it('lists localSite rows beside website rows (category-less) and revokes them', () => {
+      const store = createRememberedGrantsStore({ filePath });
+      store.addWebsiteGrant(ACCOUNT, 'https://app.example.test', 'script');
+      store.addLocalSiteGrant(ACCOUNT, LOOPBACK);
+
+      const records = store.listWebsiteGrants(ACCOUNT);
+      expect(records).toHaveLength(2);
+      // POO-474: each row names its tier explicitly (the settings page keys
+      // the delete call and the 本机页面 badge off `kind`).
+      expect(records[0]).toMatchObject({ kind: 'website', origin: 'https://app.example.test', category: 'script' });
+      expect(records[1]).toMatchObject({ kind: 'localSite', origin: LOOPBACK });
+      expect(records[1]?.category).toBeUndefined();
+
+      // The dedicated revoke path removes exactly the localSite record.
+      expect(store.removeLocalSiteGrant(ACCOUNT, LOOPBACK)).toEqual({ removed: true });
+      expect(store.removeLocalSiteGrant(ACCOUNT, LOOPBACK)).toEqual({ removed: false });
+      expect(store.hasLocalSiteGrant(ACCOUNT, LOOPBACK)).toBe(false);
+      // The website record is untouched.
+      expect(store.hasWebsiteGrant(ACCOUNT, 'https://app.example.test', 'script')).toBe(true);
+    });
+
+    it('drops hand-edited localSite entries that break the shape (unknown category / bad origin)', () => {
+      const handEdited: unknown = {
+        version: 1,
+        scopes: {
+          [websiteScopeKeyOf(ACCOUNT)]: {
+            label: ACCOUNT,
+            grants: [
+              { kind: 'localSite', pattern: LOOPBACK, label: LOOPBACK, createdAt: 1000 },
+              { kind: 'localSite', pattern: 'file:///etc', label: 'x', createdAt: 1001 },
+              { kind: 'localSite', pattern: LOOPBACK, label: 'x', createdAt: 1002, category: 'script' },
+            ],
+          },
+        },
+      };
+      writeFileSync(filePath, JSON.stringify(handEdited), { mode: 0o600 });
+      const store = createRememberedGrantsStore({ filePath });
+      // Only the well-shaped entry survives validation.
+      expect(store.hasLocalSiteGrant(ACCOUNT, LOOPBACK)).toBe(true);
+      expect(store.listWebsiteGrants(ACCOUNT)).toHaveLength(1);
+    });
+  });
+
+  // ------------------------------------------------------------
+  // POO-472: the 「网站」 category — 账号 + 网站 origin + 动作类别 (spec §4).
+  // ------------------------------------------------------------
+  describe('website grants (POO-472)', () => {
+    const ACCOUNT = 'account-a';
+    const ORIGIN = 'https://app.example.test';
+
+    it('keeps the record across a fresh store instance (forever: 跨重启免问, AUTHZ-GRANT-01)', () => {
+      const writer = createRememberedGrantsStore({ filePath });
+      writer.addWebsiteGrant(ACCOUNT, ORIGIN, 'script');
+
+      // "Restart": a brand-new instance over the same file.
+      const reader = createRememberedGrantsStore({ filePath });
+      expect(reader.hasWebsiteGrant(ACCOUNT, ORIGIN, 'script')).toBe(true);
+      // A full page URL of the same site normalizes to the same origin.
+      expect(reader.hasWebsiteGrant(ACCOUNT, ORIGIN + '/inbox', 'script')).toBe(true);
+      // Other categories of the same site still ask.
+      expect(reader.hasWebsiteGrant(ACCOUNT, ORIGIN, 'outbound')).toBe(false);
+      expect(reader.hasWebsiteGrant(ACCOUNT, ORIGIN, 'upload')).toBe(false);
+
+      const records = reader.listWebsiteGrants(ACCOUNT);
+      expect(records).toHaveLength(1);
+      expect(records[0]).toMatchObject({ kind: 'website', origin: ORIGIN, category: 'script', label: ORIGIN });
+      expect(typeof records[0]?.createdAt).toBe('number');
+    });
+
+    it('coexists with the old scopes in one version-1 file and old records keep working (AUTHZ-GRANT-03)', () => {
+      // An OLD install's file: project/workspace scopes only.
+      const oldFile: unknown = {
+        version: 1,
+        scopes: {
+          [scopeKeyOf(SCOPE)]: {
+            label: '项目一',
+            grants: [{ kind: 'app_folder', pattern: '/Users/a/Library/Mail', label: '邮件', createdAt: 1000 }],
+          },
+        },
+      };
+      writeFileSync(filePath, JSON.stringify(oldFile), { mode: 0o600 });
+
+      const store = createRememberedGrantsStore({ filePath });
+      // Old records keep working...
+      expect(store.hasLocation(SCOPE, '/Users/a/Library/Mail/Inbox')).toBe(true);
+      // ...and a new website record can be written beside them.
+      store.addWebsiteGrant(ACCOUNT, ORIGIN, 'outbound');
+
+      const raw = JSON.parse(readFileSync(filePath, 'utf8')) as { version: number; scopes: Record<string, unknown> };
+      expect(raw.version).toBe(1);
+      expect(raw.scopes[scopeKeyOf(SCOPE)]).toBeDefined();
+      expect(parseWebsiteGrantScopeKey(Object.keys(raw.scopes).find((key) => key !== scopeKeyOf(SCOPE))!)).toBe(ACCOUNT);
+      const fresh = createRememberedGrantsStore({ filePath });
+      expect(fresh.hasLocation(SCOPE, '/Users/a/Library/Mail')).toBe(true);
+      expect(fresh.hasWebsiteGrant(ACCOUNT, ORIGIN, 'outbound')).toBe(true);
+      // The project/workspace listing stays untouched by website scopes.
+      expect(store.list().map((group) => group.scopeKind)).toEqual(['project']);
+    });
+
+    it('drops malformed website entries on read but keeps valid ones', () => {
+      const file: unknown = {
+        version: 1,
+        scopes: {
+          [websiteScopeKeyOf(ACCOUNT)]: {
+            label: ACCOUNT,
+            grants: [
+              { kind: 'website', pattern: ORIGIN, label: ORIGIN, createdAt: 1, category: 'script' },
+              { kind: 'website', pattern: ORIGIN, label: ORIGIN, createdAt: 1, category: 'funds' }, // always-ask item
+              { kind: 'website', pattern: 'ftp://x.test', label: 'x', createdAt: 1, category: 'script' }, // not http(s)
+              { kind: 'website', pattern: 'not a url', label: 'x', createdAt: 1, category: 'upload' },
+              { kind: 'website', pattern: ORIGIN, label: ORIGIN, createdAt: 1 }, // no category
+              { kind: 'file', pattern: '/ok.txt', label: 'ok', createdAt: 1, category: 'script' }, // category on a non-website kind
+            ],
+          },
+        },
+      };
+      writeFileSync(filePath, JSON.stringify(file), { mode: 0o600 });
+
+      const store = createRememberedGrantsStore({ filePath });
+      expect(store.hasWebsiteGrant(ACCOUNT, ORIGIN, 'script')).toBe(true);
+      expect(store.listWebsiteGrants(ACCOUNT)).toHaveLength(1);
+      expect(store.hasFile(SCOPE, '/ok.txt')).toBe(false);
+    });
+
+    it('rejects an illegal category or origin BEFORE writing (AUTHZ-GRANT-04: 拒收且不提示已记住)', () => {
+      const store = createRememberedGrantsStore({ filePath });
+      store.addWebsiteGrant(ACCOUNT, ORIGIN, 'script');
+      const before = readFileSync(filePath, 'utf8');
+
+      // Every always-ask black-list item is unrememberable.
+      for (const item of ALWAYS_ASK_ITEMS) {
+        expect(() => store.addWebsiteGrant(ACCOUNT, ORIGIN, item as WebsiteGrantCategory)).toThrow(/category/);
+      }
+      // Only the model's recordable categories are accepted.
+      for (const category of RECORDABLE_ITEMS) {
+        expect(store.hasWebsiteGrant(ACCOUNT, ORIGIN, category)).toBe(category === 'script');
+      }
+      expect(() => store.addWebsiteGrant(ACCOUNT, ORIGIN, 'not-a-category' as WebsiteGrantCategory)).toThrow(/category/);
+      // Origins must be http(s).
+      for (const bad of ['', 'not a url', 'ftp://x.test', 'file:///etc/passwd', 'chrome://settings']) {
+        expect(() => store.addWebsiteGrant(ACCOUNT, bad, 'script')).toThrow(/origin/);
+      }
+      expect(() => store.addWebsiteGrant('', ORIGIN, 'script')).toThrow(/account/);
+
+      // The rejections must not have written anything.
+      expect(readFileSync(filePath, 'utf8')).toBe(before);
+      expect(store.listWebsiteGrants(ACCOUNT)).toHaveLength(1);
+    });
+
+    it('isolates grants per account (AUTHZ-GRANT-05: 换账号不继承)', () => {
+      const store = createRememberedGrantsStore({ filePath });
+      store.addWebsiteGrant('account-a', ORIGIN, 'outbound');
+
+      expect(store.hasWebsiteGrant('account-b', ORIGIN, 'outbound')).toBe(false);
+      expect(store.listWebsiteGrants('account-b')).toEqual([]);
+      // Same account, different site: not covered.
+      expect(store.hasWebsiteGrant('account-a', 'https://other.example.test', 'outbound')).toBe(false);
+      expect(store.listWebsiteGrants('account-a')).toHaveLength(1);
+    });
+
+    it('upserts on (account, origin, category): re-granting only refreshes createdAt', () => {
+      let clock = 1_000;
+      const store = createRememberedGrantsStore({ filePath, now: () => clock });
+      store.addWebsiteGrant(ACCOUNT, ORIGIN, 'upload');
+
+      clock = 5_000;
+      store.addWebsiteGrant(ACCOUNT, ORIGIN, 'upload');
+      // A different category of the same origin is a separate record.
+      store.addWebsiteGrant(ACCOUNT, ORIGIN, 'outbound');
+
+      const records = store.listWebsiteGrants(ACCOUNT);
+      expect(records).toHaveLength(2);
+      expect(records.find((record) => record.category === 'upload')?.createdAt).toBe(5_000);
+    });
+
+    it('revokes a grant and then asks again (AUTHZ-GRANT-06 有人在场部分)', () => {
+      const store = createRememberedGrantsStore({ filePath });
+      store.addWebsiteGrant(ACCOUNT, ORIGIN, 'script');
+
+      expect(store.removeWebsiteGrant(ACCOUNT, ORIGIN, 'script')).toEqual({ removed: true });
+      expect(store.hasWebsiteGrant(ACCOUNT, ORIGIN, 'script')).toBe(false);
+      // Removing an absent grant is a no-op, and other accounts/categories survive.
+      expect(store.removeWebsiteGrant(ACCOUNT, ORIGIN, 'script')).toEqual({ removed: false });
+      store.addWebsiteGrant(ACCOUNT, ORIGIN, 'outbound');
+      store.removeWebsiteGrant('account-b', ORIGIN, 'outbound');
+      expect(store.hasWebsiteGrant(ACCOUNT, ORIGIN, 'outbound')).toBe(true);
+      expect(store.listWebsiteGrants(ACCOUNT)).toHaveLength(1);
+    });
+
+    it('ignores malformed queries instead of answering them', () => {
+      const store = createRememberedGrantsStore({ filePath });
+      store.addWebsiteGrant(ACCOUNT, ORIGIN, 'script');
+      expect(store.hasWebsiteGrant(ACCOUNT, 'not a url', 'script')).toBe(false);
+      expect(store.hasWebsiteGrant(ACCOUNT, 'ftp://x.test', 'script')).toBe(false);
+      expect(store.hasWebsiteGrant(ACCOUNT, ORIGIN, 'funds' as WebsiteGrantCategory)).toBe(false);
+      expect(store.removeWebsiteGrant(ACCOUNT, 'not a url', 'script')).toEqual({ removed: false });
+    });
+
+    it('derives the origin pattern the same way on write and query', () => {
+      expect(websiteGrantOriginPattern('https://app.example.test')).toBe('https://app.example.test');
+      expect(websiteGrantOriginPattern('https://app.example.test/page?x=1')).toBe('https://app.example.test');
+      expect(websiteGrantOriginPattern('HTTP://APP.EXAMPLE.TEST')).toBe('http://app.example.test');
+      expect(websiteGrantOriginPattern('https://app.example.test:8443')).toBe('https://app.example.test:8443');
+      expect(websiteGrantOriginPattern('ftp://app.example.test')).toBeNull();
+      expect(websiteGrantOriginPattern('garbage')).toBeNull();
     });
   });
 });

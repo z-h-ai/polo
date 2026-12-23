@@ -187,7 +187,10 @@ export function resetQuitConfirmation(): void {
  * reads it: the auto-confirm covers only the quit it was set for. It never
  * lingers past that read, so a later quit with running tasks (e.g. after the
  * shutdown quit was cancelled) confirms again instead of silently passing —
- * no residue on a rejected quit.
+ * no residue on a rejected quit. The one residue path the consume-on-read
+ * cannot cover — the external stop arriving while the confirmation dialog is
+ * already up — is closed by the dialog's cancel branch, which wipes the
+ * marker too (POO-484): cancel hands control back for good.
  */
 let quitAutoConfirmed = false
 
@@ -232,6 +235,12 @@ export function interceptQuitForRunningSessions(deps: QuitConfirmRequestDeps): b
       deps.quitNow()
     } else {
       deps.logger.info('[quit-confirm] user cancelled quit; sessions keep running')
+      // POO-484 x POO-469: a SIGTERM/shutdown that landed while THIS dialog
+      // was open may leave the one-shot auto-confirm marker set (the gate's
+      // read-and-consume never ran for it). Cancel means "not quitting after
+      // all": wipe the residue so the next quit with running tasks confirms
+      // again instead of silently passing.
+      quitAutoConfirmed = false
       // B1 (Q4A): the quit may have been triggered by closing the LAST window
       // (Windows/Linux window-all-closed → app.quit()) — the cancelled quit
       // then leaves ZERO windows and the app would linger as a zombie.

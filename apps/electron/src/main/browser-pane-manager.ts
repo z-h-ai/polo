@@ -13,9 +13,10 @@
 
 import {BrowserActionNotDispatched, digestFacts, type BrowserActionFacts} from '@polo-ai/shared/agent/browser-action-authorization'
 import type { AgentBrowserControlCommand, AgentBrowserControlMode } from '@polo-ai/shared/agent/browser-tools'
-import { join, parse as parsePath } from 'path'
+import { join, normalize, parse as parsePath, sep } from 'path'
 import { pathToFileURL } from 'node:url'
-import { existsSync, mkdirSync } from 'fs'
+import { existsSync, mkdirSync, realpathSync } from 'fs'
+import { tmpdir } from 'os'
 import { validateFilePath, getWorkspaceAllowedDirs } from '@polo-ai/server-core/handlers'
 import { parseBrowserOwnerKey, stripBrowserOwnerKeyPrefix, isBrowserOwnerKey } from '@polo-ai/server-core/domain'
 import { BrowserView, BrowserWindow, Menu, app, ipcMain, nativeTheme, session, shell, dialog, type Session as ElectronSession } from 'electron'
@@ -66,6 +67,104 @@ import type {
 } from '@polo-ai/server-core/transport'
 
 export type { BrowserInstanceInfo }
+
+/**
+ * POO-477 (承接 POO-292 遗留一): the pre-dispatch review for an authorized
+ * arbitrary script. Between the authorization and the dispatch the TOP-LEVEL
+ * frame identity — url + documentId, the same trusted anchors the inspected
+ * facts carry — must be UNCHANGED. Evaluate has no usable element digest (its
+ * probe resolves the volatile page-level target by design), so this identity
+ * check is LAYERED ON TOP of the shared digest mechanism rather than a
+ * replacement of it: the digest comparison keeps guarding the element verbs,
+ * and evaluate runs the identity comparison as ITS additional gate in the
+ * same pre-dispatch position.
+ *
+ * A mismatch refuses with the SAME 「Browser target changed」 verdict the click
+ * path uses: isPageChangeRefusal maps it to the settled 'page_or_policy_changed'
+ * notice for a presented card, the audit records not_dispatched, and an
+ * unconfirmed action may re-authorize against fresh facts in perform's bounded
+ * retry. Unit-testable on purpose — no electron imports run in the function.
+ */
+export function assertEvaluateTargetUnchanged(facts: Pick<BrowserActionFacts, 'url' | 'documentId'>, top: { url: string; documentId: string } | null | undefined): void {
+  if (!top || top.url !== facts.url || top.documentId !== facts.documentId)
+    throw new BrowserActionNotDispatched('[BROWSER_PRE_DISPATCH] Browser target changed; nothing was executed')
+}
+
+/**
+ * POO-477 review P2-3 (third-round review P2-6 narrowed): Polo's OWN temp
+ * STAGING prefixes — the tmpdir shapes Polo itself writes and a browser upload
+ * may legitimately consume. Each entry names its real writer:
+ */
+const BROWSER_UPLOAD_TMP_STAGING_PREFIXES: readonly string[] = [
+  // 分块聊天转送的暂存目录（写入方：server-core handlers/rpc/transfer，polo-ai-transfer-<uuid>/）。
+  'polo-ai-transfer-',
+  // 项目上下文 zip 批量上传的暂存目录（写入方：server-core project-context/batch-staging，polo-pc-upload-staging/<batchId>/）。
+  'polo-pc-upload-staging/',
+  // 图片转码输出目录（写入方：main/platform 转码器，polo-transcode-<random>/）。
+  'polo-transcode-',
+  // genui 应用构建包暂存目录（写入方：server-core handlers/genui，polo-myapps-<random>/）。
+  'polo-myapps-',
+  // 剪贴板图片暂存「文件」（写入方：shared utils/files，polo-aipboard-<ts>.png 直接落在 tmpdir 根下）。
+  'polo-aipboard-',
+]
+// Entries are PATH PREFIXES, not directory names: mkdtemp templates carry a
+// random suffix and the clipboard staging writes files (not dirs), so the
+// match is a literal startsWith against the canonical temp root (trailing
+// separators are part of the prefix where the staging root is a fixed name).
+// Deliberately NOT listed (third-round review P2-6):
+//   - polo-host-llm-       the host LLM subprocess's PRIVATE HOME —
+//                          config/credential-bearing, never an upload source;
+//   - polo-app-pi-sess-    the app-SDK subprocess's PRIVATE HOME
+//                          (app-sdk-session spawns it with HOME/TMPDIR/TMP/TEMP
+//                          and sessionPath all pointing there) — it holds
+//                          another session's conversation records, never an
+//                          upload source.
+
+/**
+ * POO-404 rule 13 (承接于 POO-477, browser upload scenario only): the allowed
+ * directories for an upload path check — the workspace whitelist PLUS the
+ * canonical OS temp directory spelling. The shared containment compares the
+ * file's REAL path against these RAW spellings, so the temp dir must be
+ * realpathed here: on macOS os.tmpdir() reports /var/folders/… while a real
+ * file resolves to /private/var/…, and without the canonical spelling the
+ * session-attachment upload was refused as outside allowed directories.
+ * (POO-477 review P2-3 narrows the EFFECTIVE temp allowance in
+ * {@link resolveUploadPaths} down to {@link BROWSER_UPLOAD_TMP_STAGING_PREFIXES}
+ * — this list stays the shared-validator input so canonical-spelling matches
+ * keep working there; the shared validator itself is untouched.)
+ */
+export function browserUploadAllowedDirs(workspaceId: string | null | undefined): string[] {
+  const dirs = [...getWorkspaceAllowedDirs(workspaceId)]
+  try {
+    dirs.push(realpathSync.native(tmpdir()))
+  } catch {
+    dirs.push(tmpdir())
+  }
+  return dirs
+}
+
+/**
+ * POO-477 review P2-3: true when a REAL file path sits under the OS temp
+ * directory but OUTSIDE every Polo staging prefix. The shared validator's
+ * base set hardcodes the whole temp dir (shared code untouched), so the
+ * browser-upload scenario narrows AFTER it: an arbitrary app's file under
+ * tmpdir refuses with the shared wording, while Polo's staged attachments
+ * (chat transfer, zip batches, transcoded images, genui bundles) pass.
+ */
+export function outsideBrowserUploadTmpStaging(realPath: string): boolean {
+  let canonicalTmp: string
+  try {
+    canonicalTmp = realpathSync.native(tmpdir())
+  } catch {
+    canonicalTmp = tmpdir()
+  }
+  const candidate = normalize(realPath)
+  const tmpRoot = normalize(canonicalTmp)
+  const underTmp = candidate === tmpRoot || candidate.startsWith(tmpRoot + sep)
+  if (!underTmp)
+    return false
+  return !BROWSER_UPLOAD_TMP_STAGING_PREFIXES.some(prefix => candidate.startsWith(normalize(join(tmpRoot, prefix))))
+}
 
 const VITE_DEV_SERVER_URL = process.env.VITE_DEV_SERVER_URL
 const TOOLBAR_LOAD_MAX_RETRIES = 4
@@ -3275,9 +3374,11 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       permit.started=true
     }
     // POO-400 rule 6/EXT-11: drag and upload are card-gated on external pages
-    // and can now reach this dispatcher through an authorized lease. evaluate
-    // deliberately stays unmapped (pre-dispatch re-check is POO-292's scope).
-    const allowed:Record<string,string>={navigate:'navigate',back:'goBack',forward:'goForward',click:'click', 'click-at':'clickAt', fill:'fill',type:'type',select:'select',key:'sendKey',paste:'sendKey',drag:'drag',upload:'upload'}
+    // and can now reach this dispatcher through an authorized lease. POO-477
+    // (承接 POO-292 遗留一): evaluate is mapped too — its pre-dispatch review is
+    // the TOP-LEVEL frame identity comparison (assertEvaluateTargetUnchanged),
+    // not the element digest.
+    const allowed:Record<string,string>={navigate:'navigate',back:'goBack',forward:'goForward',click:'click', 'click-at':'clickAt', fill:'fill',type:'type',select:'select',key:'sendKey',paste:'sendKey',drag:'drag',upload:'upload',evaluate:'evaluate'}
     if(facts.browserId!==id||allowed[parts[0]??'']!==method)throw new BrowserActionNotDispatched('[BROWSER_PRE_DISPATCH] Browser command binding changed; nothing was executed')
     const check=async(point?:{x:number;y:number})=>{
       let current:BrowserActionFacts
@@ -3306,6 +3407,16 @@ export class BrowserPaneManager implements IBrowserPaneManager {
         // setFileInputFiles never consults the guard, so without this call
         // withActionGuard's checks never ran for these two verbs.
         case 'drag':await instance.cdp.beforeActionInput();return this.drag(id,args[0] as number,args[1] as number,args[2] as number,args[3] as number)
+        case 'evaluate':{
+          // POO-477 (承接 POO-292 遗留一): before any script runs, re-read the
+          // TOP-LEVEL frame identity and refuse on any change. Deliberately NOT
+          // routed through beforeActionInput — the shared digest check resolves
+          // the volatile page-level target for evaluate and would fire on every
+          // dynamic page; assertEvaluateTargetUnchanged IS this verb's check.
+          const top=await instance.cdp.topFrameIdentity().catch(() => null)
+          assertEvaluateTargetUnchanged(facts,top)
+          return this.evaluate(id,args[0] as string)
+        }
         case 'upload':{
           // POO-400 EXT-11: the authorized upload reuses uploadFile's exact
           // validation (workspace whitelist + sensitive-file refusal). A
@@ -4189,14 +4300,25 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   /**
    * POO-400: the upload path validation extracted from {@link uploadFile} so
    * the authorized `upload` dispatch (executeAuthorizedAction) runs the SAME
-   * workspace whitelist and sensitive-file refusal. Code moved verbatim —
-   * semantics unchanged.
+   * workspace whitelist and sensitive-file refusal. POO-404 rule 13 (承接于
+   * POO-477): the BROWSER UPLOAD scenario additionally allows the OS temp
+   * directory — session attachments live under it, and the shared validator
+   * judges the file's REAL path against the RAW tmpdir spelling, which on
+   * macOS (/var/folders/… → /private/var/…) refused every real temp file as
+   * outside allowed directories. POO-477 review P2-3: the temp allowance is
+   * NARROWED to Polo's own staging prefixes afterwards — the shared
+   * validator's base set (and its verdict for home/workspace paths) stays
+   * untouched, but a temp-resident real path outside
+   * {@link BROWSER_UPLOAD_TMP_STAGING_PREFIXES} refuses with the shared
+   * wording. Scoped to this scenario on purpose: the shared validator and
+   * every other caller stay untouched.
    */
   private async resolveUploadPaths(filePaths: string[]): Promise<string[]> {
     const safePaths: string[] = []
     for (const p of filePaths) {
       const workspaceId = this.resolveLaunchWorkspaceId()
-      const safePath = await validateFilePath(p, getWorkspaceAllowedDirs(workspaceId))
+      const safePath = await validateFilePath(p, browserUploadAllowedDirs(workspaceId))
+      if (outsideBrowserUploadTmpStaging(safePath)) throw new Error('Access denied: file path is outside allowed directories')
       if (!existsSync(safePath)) throw new Error(`File not found: ${p}`)
       safePaths.push(safePath)
     }
@@ -4254,6 +4376,15 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     // with their original text ([BROWSER_PAGE_ERROR]) instead of Electron's
     // generic "Script failed to execute" message.
     return instance.cdp.evaluateExpression(expression)
+  }
+
+  /** POO-478: read-only visible text (whole page or one snapshot ref) for the
+   *  `read` command. Pure passthrough — the read-only guarantees live in the
+   *  CDP probe (innerText getter, no input dispatch), and unlike `evaluate`
+   *  this channel needs no remote gate: it reads, it never executes. */
+  async readText(id: string, ref?: string): Promise<import('@polo-ai/shared/agent/browser-tools').BrowserReadTextResult> {
+    const instance = this.requireAliveInstance(id)
+    return instance.cdp.readText(ref)
   }
 
   async detectSecurityChallenge(id: string): Promise<{ detected: boolean; provider: string; signals: string[] }> {
@@ -6183,6 +6314,14 @@ export class BrowserPaneManager implements IBrowserPaneManager {
             'JavaScript evaluation from remote agents is disabled in this client.')
         }
         return this.evaluate(instanceId, expression)
+      }
+      // POO-478: the read-only text read rides the remote capability WITHOUT
+      // the evaluate gate — like getAccessibilitySnapshot it is a read, it
+      // never executes anything on the page.
+      case 'readText': {
+        const [instanceId, ref] = args as [string, string | undefined]
+        this.requireOwnedInstance(instanceId, ownerKey)
+        return this.readText(instanceId, ref)
       }
 
       // -- Clipboard -----------------------------------------------------------

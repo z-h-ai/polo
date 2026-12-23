@@ -417,8 +417,14 @@ export interface Message {
   isIntermediate?: boolean;
   // Turn ID: Correlation ID from the API's message.id, groups all messages in an assistant turn
   turnId?: string;
-  // Status type for special status messages (e.g., compacting)
-  statusType?: 'compacting' | 'compaction_complete' | 'response_interrupted';
+  // Status type for special status messages (e.g., compacting).
+  // POO-469: response_interrupted pairs with interruptReason below.
+  // POO-479 unit 4: the four turn-stop markers carry the localized stop note
+  // (chat.turnStop.*) in the renderer; no_response / compaction_failed also
+  // render the「重新发送」affordance. 'continuing' rides the transient status
+  // message the same way 'compacting' always has.
+  statusType?: 'compacting' | 'compaction_complete' | 'response_interrupted' | 'continuing'
+    | 'no_response' | 'turn_incomplete' | 'turn_stalled' | 'compaction_failed';
   // POO-469: why this turn was interrupted. 'app-quit' marks a turn killed by
   // quitting the app (marker pushed on the next launch) — the transcript
   // renders a 「让它接着做」 affordance for it instead of the plain resend one.
@@ -692,7 +698,7 @@ export type PermissionSubject =
   };
 
 /**
- * POO-425: what 「以后都不再问」 would remember, phrased for the card's
+ * POO-425: what 「始终允许」 would remember, phrased for the card's
  * confirmation line and the settings page (spec rule 04).
  */
 export type PermissionGrantTarget =
@@ -705,7 +711,7 @@ export type PermissionGrantTarget =
 
 /**
  * POO-425: which remember actions a card offers. `session` → 「这次对话都
- * 允许」, `project` → 「以后都不再问」. Strict `true` shows the action;
+ * 允许」, `project` → 「始终允许」. Strict `true` shows the action;
  * missing/unknown/false never do. `computer_search` and
  * `catastrophic_command` cards always send `{ session: false, project: false }`.
  */
@@ -756,8 +762,16 @@ export interface BrowserActionCard {
   command: string;
   /** Business card "technical details": the target element's display label. */
   targetLabel?: string;
-  /** Which buttons the card offers (rules 10/12/19). */
-  scope: 'turnAndSession' | 'alwaysAsk' | 'once';
+  /**
+   * Which buttons the card offers (rules 10/12/19).
+   * POO-472 (spec §4 记住的授权): `rememberable` = the four-key card for a
+   * recordable real-website action (允许一次 / 这次对话都允许 / 始终允许 /
+   * 不允许). The black-list first six items never produce it (前六项永不产生
+   * 任何记录). Old renderers that predate the value treat it like `once`
+   * (two buttons, no remember) — safe by construction; the remember buttons
+   * ship with POO-473.
+   */
+  scope: 'turnAndSession' | 'alwaysAsk' | 'once' | 'rememberable';
 }
 
 /**
@@ -806,7 +820,7 @@ export interface PermissionRequest {
   subject?: PermissionSubject;
   /**
    * POO-425: which remember buttons the card offers (「这次对话都允许」 /
-   * 「以后都不再问」). Absent = legacy request; the renderer keeps its
+   * 「始终允许」). Absent = legacy request; the renderer keeps its
    * existing three-button path driven by `canRememberForSession`.
    */
   grant?: PermissionGrantOptions;
@@ -831,7 +845,10 @@ export interface AgentEventUsage {
  * turnId: Correlation ID from the API's message.id, groups all events in an assistant turn
  */
 export type AgentEvent =
-  | { type: 'status'; message: string }
+  // POO-479 unit 4: statusType carries the machine-readable phase the renderer
+  // localizes from (compacting = 整理对话, continuing = 接着写) instead of
+  // sniffing the English message text.
+  | { type: 'status'; message: string; statusType?: 'compacting' | 'continuing' }
   | { type: 'info'; message: string }
   | { type: 'text_delta'; text: string; turnId?: string; parentToolUseId?: string }
   | { type: 'text_complete'; text: string; isIntermediate?: boolean; turnId?: string; parentToolUseId?: string; sdkMessageId?: string }
@@ -879,7 +896,42 @@ export type AgentEvent =
   // stretch yields at most start+end; thinking_delta yields NOTHING — this
   // type deliberately has NO text field and must never gain one, so thinking
   // content can never reach the renderer, diagnostics or session.jsonl.
-  | { type: 'thinking_activity'; phase: 'start' | 'end'; turnId?: string };
+  | { type: 'thinking_activity'; phase: 'start' | 'end'; turnId?: string }
+  // POO-479 unit 4 — the pi worker's per-turn contract (plan §3 worker→main),
+  // mapped 1:1 by the Pi event adapter. `prompt_dispatched` is enqueued by
+  // pi-agent.ts right after the prompt is written to the subprocess: the
+  // SessionManager no-motion watchdog arms from it (the worker itself may
+  // wedge, so the fallback timer lives in the main process). `turn_outcome`
+  // is the worker's ONE per-turn terminal — outcome vocabulary is the worker
+  // state machine's (plan §3 回合终态), the auto counters are the worker's
+  // continuation/compaction tallies, reasons are machine tokens
+  // (`polo_turn_end.reasons`).
+  | { type: 'prompt_dispatched' }
+  // POO-479 unit 4 review (plan §7 ruling ⑦) — the「已开始」liveness signal.
+  // The Pi adapter emits it when the worker reports
+  // `polo_turn_status{phase:'started'}` (this turn's first model request was
+  // issued) and idempotently on the turn's FIRST producing event (any
+  // message_update stream — text, thinking or tool-call args), so a worker
+  // whose signal lost the race with its own output is still covered. It is
+  // NOT a UI event: the SessionManager consumes it to PERMANENTLY disarm the
+  // no-motion watchdog for the turn — afterwards this turn's silence belongs
+  // to the worker's first-event watchdog and the main 30s never fires.
+  | { type: 'turn_started' }
+  | {
+      type: 'turn_outcome';
+      outcome: 'completed' | 'aborted' | 'error' | 'incomplete' | 'thinking_only' | 'empty_response' | 'stalled' | 'no_response' | 'compaction_failed';
+      auto: {
+        continuations: number;
+        thinkingRetries: number;
+        emptyRetries: number;
+        toolBlocks: number;
+        limitDowngrades: number;
+        overflowResends: number;
+        compactions: number;
+        segments: number;
+      };
+      reasons: string[];
+    };
 
 /**
  * Generate a unique message ID

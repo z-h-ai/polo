@@ -170,6 +170,32 @@ const sampleBrowserExternalClickPermissionRequest: PermissionRequest = {
   },
 }
 
+// POO-473: the recordable rememberable card — the unified four-key set
+// (允许一次 / 这次对话都允许 / 始终允许 / 不允许) with the rememberable
+// scope note; 「始终允许」 rides the POO-472 persistent channel.
+const sampleBrowserRememberablePermissionRequest: PermissionRequest = {
+  requestId: 'perm-browser-rememberable-1',
+  sessionId: 'session-1',
+  toolName: 'browser_tool',
+  type: 'browser_action',
+  description: 'confirm browser action',
+  browserAction: {
+    phase: 'awaiting_authorization',
+    fields: [],
+    actionDigest: 'digest-browser-rememberable-1',
+    card: {
+      variant: 'external',
+      main: { key: 'click', target: '发布评论' },
+      facts: [
+        { key: 'site', value: 'community.example.com' },
+        { key: 'title', value: '开发者社区' },
+      ],
+      command: 'click @e7',
+      scope: 'rememberable',
+    },
+  },
+}
+
 const sampleBrowserExternalMissingPermissionRequest: PermissionRequest = {
   requestId: 'perm-browser-external-missing-1',
   sessionId: 'session-1',
@@ -398,6 +424,7 @@ const playgroundAppShellContext = {
   onMarkSessionRead: () => {},
   onMarkSessionUnread: () => {},
   onSetActiveViewingSession: () => {},
+  onClearActiveViewingSession: () => {},
   onSessionStatusChange: () => {},
   onDeleteSession: async () => true,
   onOpenFile: () => {},
@@ -725,7 +752,7 @@ const deepNestedActivities: ActivityItem[] = [
   },
 ]
 
-type InputContainerMode = 'freeform' | 'permission' | 'admin_approval' | 'question' | 'browser_permission_local' | 'browser_permission_dangerous' | 'browser_permission_business' | 'browser_permission_external_evaluate' | 'browser_permission_external_click' | 'browser_permission_external_missing' | 'browser_permission_external_upload'
+type InputContainerMode = 'freeform' | 'permission' | 'admin_approval' | 'question' | 'browser_permission_local' | 'browser_permission_dangerous' | 'browser_permission_business' | 'browser_permission_external_evaluate' | 'browser_permission_external_click' | 'browser_permission_rememberable' | 'browser_permission_external_missing' | 'browser_permission_external_upload'
 
 /** Deterministic question submit behaviors for the Playground (P1 review contract). */
 type QuestionSubmitScenario = 'normal' | 'submitting' | 'error'
@@ -983,6 +1010,14 @@ function InputContainerPlayground({
       return {
         type: 'permission' as const,
         data: sampleBrowserExternalUploadPermissionRequest,
+      }
+    }
+
+    // POO-473: the rememberable four-key card sample.
+    if (inputMode === 'browser_permission_rememberable') {
+      return {
+        type: 'permission' as const,
+        data: sampleBrowserRememberablePermissionRequest,
       }
     }
 
@@ -1542,6 +1577,7 @@ export const chatComponents: ComponentEntry[] = [
             { label: 'Browser Action Card (External, click button)', value: 'browser_permission_external_click' },
             { label: 'Browser Action Card (External, missing facts)', value: 'browser_permission_external_missing' },
             { label: 'Browser Action Card (External, upload paths)', value: 'browser_permission_external_upload' },
+            { label: 'Browser Action Card (Rememberable, 4 buttons)', value: 'browser_permission_rememberable' },
           ],
         },
         defaultValue: 'freeform',
@@ -1778,7 +1814,7 @@ export const chatComponents: ComponentEntry[] = [
       },
       {
         name: 'Browser Action Card (Local)',
-        description: 'POO-378 local page card: one-sentence main, fact row, collapsed details, three buttons (allow / always allow / deny)',
+        description: 'POO-473 local page card: the unified four-key set (允许一次 / 这次对话都允许 / 始终允许 / 不允许); 始终允许 answers with options.persistent (the localSite grant)',
         props: {
           inputMode: 'browser_permission_local',
           showFollowUps: false,
@@ -1786,7 +1822,7 @@ export const chatComponents: ComponentEntry[] = [
       },
       {
         name: 'Browser Action Card (Dangerous Word)',
-        description: 'POO-378 dangerous-word local card: two buttons (allow / deny) and the always-ask scope note',
+        description: 'POO-378 dangerous-word local card (POO-473): two keys 允许一次 / 不允许 and the always-ask scope note — no remember entry',
         props: {
           inputMode: 'browser_permission_dangerous',
           showFollowUps: false,
@@ -1829,6 +1865,14 @@ export const chatComponents: ComponentEntry[] = [
         description: 'POO-400 external card (EXT-11): plural upload main sentence, full file paths in the collapsed details, two buttons (allow / deny)',
         props: {
           inputMode: 'browser_permission_external_upload',
+          showFollowUps: false,
+        },
+      },
+      {
+        name: 'Browser Action Card (Rememberable)',
+        description: 'POO-473 rememberable card: the unified four-key set (允许一次 / 这次对话都允许 / 始终允许 / 不允许) and the rememberable scope note; 「始终允许」 answers with options.persistent',
+        props: {
+          inputMode: 'browser_permission_rememberable',
           showFollowUps: false,
         },
       },

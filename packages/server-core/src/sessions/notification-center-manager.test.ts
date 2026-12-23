@@ -8,9 +8,12 @@
  * set/clear lifecycle, and the stale-safe active-viewing clear (A5). The
  * POO-467 review round adds: the permission-card lifecycle at turn end (B1),
  * the question push (B2), message-scoped seen identity (B3), the viewing
- * generation race (M1), the single badge formula (M2), the watched-session
- * bell skip (M3), the global seen merge (M5), and the sweep/stop semantics
- * (m3/m5).
+ * token race (M1 — per-token CAS in the token ownership model), the single
+ * badge formula (M2), the watched-session bell skip (M3), the global seen
+ * merge (M5), and the sweep/stop semantics (m3/m5). The 整合修复 round adds
+ * the window-focus attention layer (失焦＝不看了, FOCUS-1/2/3) and its
+ * replay semantics on top of the token set; the 整合修复二轮 adds FOCUS-4
+ * (失焦完成 → 回焦收敛已读 → 离开不再响的完整回路).
  *
  * Run: `bun test packages/server-core/src/sessions/notification-center-manager.test.ts`
  */
@@ -273,17 +276,23 @@ describe('SessionManager notification center (POO-467)', () => {
     expect((reloaded as unknown as { needsAttention?: boolean } | null)?.needsAttention ?? false).toBe(false)
   })
 
-  it('clearActiveViewingSessionFor never clobbers a newer binding (A5 stale-clear guard)', () => {
-    sm.setActiveViewingSession('nt-view-a', WS_ID)
+  it('clearActiveViewingSessionFor never clobbers a newer binding (A5 stale-clear guard, token form)', () => {
+    // Token ownership model: each registration carries the shell's fresh
+    // per-view token.
+    sm.setActiveViewingSession('nt-view-a', WS_ID, 'tok-view-a')
     // The user switches; the stale clear from the OLD chat page must be a no-op.
-    sm.setActiveViewingSession('nt-view-b', WS_ID)
+    sm.setActiveViewingSession('nt-view-b', WS_ID, 'tok-view-b')
     sm.clearActiveViewingSessionFor('nt-view-a', WS_ID)
-    // Still bound to the newer session: verified via the private map.
-    const binding = (sm as unknown as { activeViewingSession: Map<string, string> }).activeViewingSession
-    expect(binding.get(WS_ID)).toBe('nt-view-b')
+    // Still bound to the newer session: verified via the private token map —
+    // the stale clear removed A's own token and never touched B's.
+    const tokens = (sm as unknown as {
+      activeViewingTokens: Map<string, { sessionId: string; workspaceId: string }>
+    }).activeViewingTokens
+    expect(tokens.get('tok-view-b')).toMatchObject({ sessionId: 'nt-view-b' })
+    expect(tokens.get('tok-view-a')).toBeUndefined()
     // The matching clear works.
     sm.clearActiveViewingSessionFor('nt-view-b', WS_ID)
-    expect(binding.get(WS_ID)).toBeUndefined()
+    expect(tokens.get('tok-view-b')).toBeUndefined()
   })
 
   it('failed-turn fresh builders: error row wins with its own message id', () => {
@@ -574,63 +583,61 @@ describe('POO-467 review fixes (B1/B2/B3/M1/M2/M3/M5/m3/m5)', () => {
     expect(snapshot.seen).toHaveLength(0)
   })
 
-  // --- M1: the viewing generation race ---
+  // --- M1: the viewing race (token form) ---
+  // POO-467 merge note: main pinned this race with a generation/epoch CAS on
+  // its per-workspace single binding. The token ownership model supersedes
+  // that mechanism — every registration carries the shell's fresh per-view
+  // token and the CAS clear resolves per-token — so the SAME scenarios are
+  // pinned against the token set below.
 
-  it('M1: a clear landing during the set\'s await wins over the late set', () => {
+  it('M1: a cleared token stays dead and only its FRESH successor token binds (per-token CAS)', () => {
     seed({ id: 'nt-view-m1' })
-    const binding = (sm as unknown as { activeViewingSession: Map<string, string> }).activeViewingSession
+    const tokens = (sm as unknown as {
+      activeViewingTokens: Map<string, { sessionId: string; workspaceId: string }>
+    }).activeViewingTokens
 
-    sm.setActiveViewingSession('nt-view-m1', WS_ID)
-    expect(binding.get(WS_ID)).toBe('nt-view-m1')
-    // The RPC handler captures this BEFORE its awaited getSession...
-    const captured = sm.getActiveViewingGeneration(WS_ID)
-    // ...and the clear lands during the await (bumps the generation).
+    // The shell registers the view with its fresh per-view token...
+    sm.setActiveViewingSession('nt-view-m1', WS_ID, 'tok-m1')
+    expect(tokens.get('tok-m1')).toMatchObject({ sessionId: 'nt-view-m1' })
+    // ...and the clear lands during the awaited registration (the user
+    // already looked away).
     sm.clearActiveViewingSessionFor('nt-view-m1', WS_ID)
-    expect(binding.get(WS_ID)).toBeUndefined()
-    expect(sm.getActiveViewingGeneration(WS_ID)).toBe(captured + 1)
+    expect(tokens.get('tok-m1')).toBeUndefined()
 
-    // The late set (stale generation) must abandon — it cannot resurrect a
-    // binding the user already cleared.
-    sm.setActiveViewingSession('nt-view-m1', WS_ID, captured)
-    expect(binding.get(WS_ID)).toBeUndefined()
-
-    // A set carrying the CURRENT generation binds normally.
-    sm.setActiveViewingSession('nt-view-m1', WS_ID, sm.getActiveViewingGeneration(WS_ID))
-    expect(binding.get(WS_ID)).toBe('nt-view-m1')
+    // The stale token stays dead — nothing resurrects a binding the user
+    // cleared. A re-registration mints a NEW token (shell single-emitter
+    // contract), and only that fresh token binds.
+    sm.setActiveViewingSession('nt-view-m1', WS_ID, 'tok-m1-next')
+    expect(tokens.get('tok-m1-next')).toMatchObject({ sessionId: 'nt-view-m1' })
+    expect(tokens.get('tok-m1')).toBeUndefined()
   })
 
-  it('M1 residual race: a NO-OP clear still bumps the session epoch — late setA cannot bind behind setB (首次进入会话)', () => {
+  it('M1 residual race: A\'s stale clear resolves per-token — setB\'s binding is never touched (首次进入会话)', () => {
     seed({ id: 'nt-view-m1a' })
     seed({ id: 'nt-view-m1b' })
-    const binding = (sm as unknown as { activeViewingSession: Map<string, string> }).activeViewingSession
+    const tokens = (sm as unknown as {
+      activeViewingTokens: Map<string, { sessionId: string; workspaceId: string }>
+    }).activeViewingTokens
 
-    // setA is IN FLIGHT: the RPC handler captured both fences BEFORE its
-    // awaited getSession — the binding is still empty (first entry into the
-    // workspace), so the workspace generation has never moved.
-    const capturedGeneration = sm.getActiveViewingGeneration(WS_ID)
-    const capturedEpoch = sm.getActiveViewingClearEpoch(WS_ID, 'nt-view-m1a')
-    expect(binding.get(WS_ID)).toBeUndefined()
+    // setA lands first (first entry into the workspace — nothing bound yet).
+    sm.setActiveViewingSession('nt-view-m1a', WS_ID, 'tok-m1a')
+    expect(tokens.get('tok-m1a')).toMatchObject({ sessionId: 'nt-view-m1a' })
 
-    // The user switches to B: the clear for A fires but is a binding NO-OP
-    // (nothing to delete) — the workspace generation stays put, and ONLY the
-    // per-session epoch moves.
-    sm.clearActiveViewingSessionFor('nt-view-m1a', WS_ID)
-    expect(binding.get(WS_ID)).toBeUndefined()
-    expect(sm.getActiveViewingGeneration(WS_ID)).toBe(capturedGeneration)
-    expect(sm.getActiveViewingClearEpoch(WS_ID, 'nt-view-m1a')).toBe(capturedEpoch + 1)
+    // The user switches to B: setB carries ITS OWN fresh token and binds
+    // beside A's still-registered token (the token set is multi-view).
+    sm.setActiveViewingSession('nt-view-m1b', WS_ID, 'tok-m1b')
+    expect(tokens.get('tok-m1b')).toMatchObject({ sessionId: 'nt-view-m1b' })
 
-    // setB lands first and binds.
-    expect(sm.setActiveViewingSession(
-      'nt-view-m1b', WS_ID,
-      sm.getActiveViewingGeneration(WS_ID),
-      sm.getActiveViewingClearEpoch(WS_ID, 'nt-view-m1b'),
-    )).toBe(true)
-    expect(binding.get(WS_ID)).toBe('nt-view-m1b')
+    // A's stale clear arrives AFTER setB bound: A's own token CAS resolves
+    // independently — B's binding is never touched, and the user is NOT
+    // bound back to A.
+    sm.clearActiveViewingSession('tok-m1a', 'nt-view-m1a', WS_ID)
+    expect(tokens.get('tok-m1a')).toBeUndefined()
+    expect(tokens.get('tok-m1b')).toMatchObject({ sessionId: 'nt-view-m1b' })
 
-    // setA arrives late: the generation alone would still match — the stale
-    // epoch is what abandons it. The user is NOT bound back to A.
-    expect(sm.setActiveViewingSession('nt-view-m1a', WS_ID, capturedGeneration, capturedEpoch)).toBe(false)
-    expect(binding.get(WS_ID)).toBe('nt-view-m1b')
+    // A repeated stale clear is an inert no-op (token CAS miss).
+    sm.clearActiveViewingSession('tok-m1a', 'nt-view-m1a', WS_ID)
+    expect(tokens.get('tok-m1b')).toMatchObject({ sessionId: 'nt-view-m1b' })
   })
 
   // --- M2: ONE badge formula ---
@@ -672,7 +679,7 @@ describe('POO-467 review fixes (B1/B2/B3/M1/M2/M3/M5/m3/m5)', () => {
     const pushesBefore = bellSnapshots().length
 
     // The user is LOOKING at it — the row is noise until they look away.
-    sm.setActiveViewingSession(managed.id, WS_ID)
+    sm.setActiveViewingSession(managed.id, WS_ID, 'tok-viewed')
     expect(snap().needs).toHaveLength(0)
     // The set re-broadcast (the panel drops the row without a push it would
     // never receive).
@@ -858,5 +865,214 @@ describe('POO-467 review fixes (B1/B2/B3/M1/M2/M3/M5/m3/m5)', () => {
     expect(managed.lastFresh).toBeUndefined()
     const snapshot = snap()
     expect(snapshot.fresh).toHaveLength(0)
+  })
+})
+
+// --- POO-467 整合修复: 失焦＝不看了 (attention vs ownership) ---
+// The bell's 「正在看」 used to answer "a viewing token exists" — after the
+// token-ownership merge a token survives every look-away (it is OWNERSHIP,
+// feeding the leak-fix return chain), so completions/pending cards while the
+// user is switched away or the window is closed stayed silent and broke the
+// spec's visible promises (spec.md :69 补充二 / :76 / :84). The fix records
+// each token's OWNING WINDOW at registration (RPC ctx webContentsId) and the
+// bell now answers 「token 活 且 所属窗口有焦点」; the host window-manager's
+// focus/blur/closed events drive the attention set (setWindowFocused) and
+// every effective change replays the aggregate (M3 semantics for the focus
+// dimension). The tests below pin the three user-visible scenarios; the
+// ownership chain (gated handback / quit fallback) is pinned elsewhere
+// (agent-subprocess-leak-repro) and untouched.
+describe('POO-467 整合修复: window-focus attention (失焦＝不看了)', () => {
+  let tmpRoot: string
+  let sm: SessionManager
+  let workspace: { id: string; name: string; rootPath: string; createdAt: number }
+  let bellEvents: Array<{ channel: string; payload: unknown }>
+  let badgeCalls: Array<{ count: number; hasNeeds?: boolean }>
+  let reminderEvents: Array<{ sessionId: string; kind: string; isViewing: boolean }>
+
+  const seed = (input: { id: string; hasUnread?: boolean }): ManagedRecord => {
+    const stored = {
+      id: input.id,
+      workspaceRootPath: workspace.rootPath,
+      name: input.id,
+      productSpaceId: SPACE,
+      accountId: ACCOUNT_A,
+      createdAt: Date.now(),
+      lastUsedAt: Date.now(),
+      lastMessageAt: Date.now(),
+      messages: [],
+      tokenUsage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0, contextTokens: 0 },
+    } as unknown as StoredSession
+    const managed = createManagedSession(stored as never, workspace as never, { messagesLoaded: true })
+    if (input.hasUnread !== undefined) managed.hasUnread = input.hasUnread
+    sessionsOf(sm).set(input.id, managed)
+    return managed
+  }
+
+  const pendingMap = () => (sm as unknown as {
+    pendingPermissionRequests: Map<string, { sessionId: string; type?: string }>
+  }).pendingPermissionRequests
+
+  const setNeedsAttention = (managed: ManagedRecord, summary: string) =>
+    (sm as unknown as {
+      setNeedsAttention(m: ManagedRecord, kind: 'permission', summary: string): Promise<void>
+    }).setNeedsAttention(managed, 'permission', summary)
+
+  const onProcessingStopped = (id: string, reason: 'complete' | 'interrupted') =>
+    (sm as unknown as {
+      onProcessingStopped(id: string, reason: 'complete' | 'interrupted'): Promise<void>
+    }).onProcessingStopped(id, reason)
+
+  const tokens = () => (sm as unknown as {
+    activeViewingTokens: Map<string, { sessionId: string; workspaceId: string; webContentsId?: number }>
+  }).activeViewingTokens
+
+  const snap = () => sm.getNotificationCenter({ productSpaceId: SPACE, accountId: ACCOUNT_A })
+  const bellSnapshots = () => bellEvents.filter(e => e.channel === RPC_CHANNELS.sessions.NOTIFICATION_CENTER_CHANGED)
+
+  beforeEach(() => {
+    tmpRoot = mkdtempSync(join(tmpdir(), 'sm-nt-focus-'))
+    setNotificationCenterRoot(join(tmpRoot, 'nt-root'))
+    workspace = { id: WS_ID, name: 'NT Focus', rootPath: tmpRoot, createdAt: Date.now() }
+    sm = new SessionManager({ workspace: workspace as never })
+    ;(sm as unknown as { initGate: { markReady(): void } }).initGate.markReady()
+    setSyncTrustedProductSpaceAccountId(ACCOUNT_A)
+    setRuntimeActiveProductSpaceAccount(ACCOUNT_A)
+    setRuntimeActiveProductSpace(SPACE)
+    bellEvents = []
+    badgeCalls = []
+    reminderEvents = []
+    sm.setEventSink(((channel: string, _target: unknown, payload: unknown) => {
+      bellEvents.push({ channel, payload })
+    }) as never)
+    setSessionRuntimeHooks({
+      updateBadgeCount: (count: number, meta?: { hasNeeds?: boolean }) => {
+        badgeCalls.push({ count, hasNeeds: meta?.hasNeeds })
+      },
+      onReminderEvent: (event) => reminderEvents.push(event as never),
+    })
+  })
+
+  afterEach(() => {
+    setNotificationCenterRoot(null)
+    setSessionRuntimeHooks({ updateBadgeCount: () => {}, onReminderEvent: () => {} })
+    setRuntimeActiveProductSpace(null)
+    setRuntimeActiveProductSpaceAccount(null)
+    setSyncTrustedProductSpaceAccountId(null)
+    rmSync(tmpRoot, { recursive: true, force: true })
+  })
+
+  it('FOCUS-1 (补充二) an auth card pending while the window blurs rings red at once — the row appears on the blur replay', async () => {
+    const managed = seed({ id: 'nt-blur-needs' })
+    pendingMap().set('nt-blur-needs-req', { sessionId: managed.id, type: 'bash' })
+    await setNeedsAttention(managed, '运行 bash?')
+    // Nobody viewing: the unhandled card rings.
+    expect(snap().needs.map(n => n.sessionId)).toEqual([managed.id])
+
+    // The user is LOOKING at it: window 11 focused, its token registered —
+    // the row is noise and drops (with the replay push).
+    sm.setActiveViewingSession(managed.id, WS_ID, 'tok-blur-needs', 11)
+    sm.setWindowFocused(11, true)
+    expect(snap().needs).toHaveLength(0)
+
+    // 失焦 (switch away / hide) — attention gone, the OWNING-WINDOW token
+    // stays registered: the unhandled card rings red AT ONCE (spec :69 —
+    // 提醒看你在不在看，状态看事实), no further event needed. The blur's
+    // attention change itself REPLAYS the aggregate exactly once (M3
+    // semantics — the row appears on that push).
+    const pushesBefore = bellSnapshots().length
+    sm.setWindowFocused(11, false)
+    expect(snap().needs.map(n => n.sessionId)).toEqual([managed.id])
+    expect(badgeCalls.at(-1)).toMatchObject({ count: 1, hasNeeds: true })
+    expect(bellSnapshots().length).toBe(pushesBefore + 1)
+  })
+
+  it('FOCUS-2 (spec :84) completing while the window is blurred leaves with isViewing=false — the system-notification half — and the ownership token stays', async () => {
+    const done = seed({ id: 'nt-blur-done', hasUnread: false })
+    done.messages = [
+      { id: 'nt-blur-done-u', role: 'user', content: '写个周报', timestamp: Date.now() },
+      { id: 'nt-blur-done-a', role: 'assistant', content: '第一版写好了', timestamp: Date.now(), isIntermediate: false },
+    ] as Message[]
+    sm.setActiveViewingSession(done.id, WS_ID, 'tok-blur-done', 12)
+    sm.setWindowFocused(12, true)
+
+    // Watched completion: read at once, nothing rings, no reminder fact.
+    await onProcessingStopped('nt-blur-done', 'complete')
+    expect(done.hasUnread).toBe(false)
+    expect(reminderEvents).toHaveLength(0)
+
+    // The user switches away (blur) — ownership untouched (the return chain
+    // must still see the token; only the ATTENTION disappeared).
+    sm.setWindowFocused(12, false)
+    expect(tokens().get('tok-blur-done')).toMatchObject({ sessionId: done.id, workspaceId: WS_ID, webContentsId: 12 })
+
+    // Completion while NOT looking: unread + lastFresh, and the reminder
+    // fact leaves with isViewing=false — the host decider turns that into a
+    // system notification when no Polo window is focused (关窗后跑完也要
+    // 提醒, spec :84; pinned end-to-end in notifications-routing.isolated).
+    done.messages = [
+      ...done.messages,
+      { id: 'nt-blur-done-a2', role: 'assistant', content: '第二版写好了', timestamp: Date.now(), isIntermediate: false },
+    ] as Message[]
+    await onProcessingStopped('nt-blur-done', 'complete')
+    expect(done.hasUnread).toBe(true)
+    expect(reminderEvents.at(-1)).toMatchObject({ sessionId: done.id, kind: 'done', isViewing: false })
+  })
+
+  it('FOCUS-3 回焦＝又在看: refocusing the window drops the needs row and restores silence', async () => {
+    const managed = seed({ id: 'nt-refocus' })
+    pendingMap().set('nt-refocus-req', { sessionId: managed.id, type: 'bash' })
+    await setNeedsAttention(managed, '运行 bash?')
+    sm.setActiveViewingSession(managed.id, WS_ID, 'tok-refocus', 13)
+    // The window is blurred (no focus event yet): the card rings.
+    expect(snap().needs.map(n => n.sessionId)).toEqual([managed.id])
+    expect(badgeCalls.at(-1)).toMatchObject({ count: 1, hasNeeds: true })
+
+    // 回焦 — the row drops at once and the badge goes quiet again.
+    const pushesBefore = bellSnapshots().length
+    sm.setWindowFocused(13, true)
+    expect(snap().needs).toHaveLength(0)
+    expect(badgeCalls.at(-1)).toMatchObject({ count: 0, hasNeeds: false })
+    expect(bellSnapshots().length).toBe(pushesBefore + 1)
+  })
+
+  it('FOCUS-4 (整合修复二轮) 完整回路: 失焦完成 → 回焦收敛已读（有「看过的」留底）→ 离开后不再响', async () => {
+    const done = seed({ id: 'nt-focus4', hasUnread: false })
+    done.messages = [
+      { id: 'nt-focus4-u', role: 'user', content: '写个周报', timestamp: Date.now() },
+      { id: 'nt-focus4-a', role: 'assistant', content: '第一版写好了', timestamp: Date.now(), isIntermediate: false },
+    ] as Message[]
+    sm.setActiveViewingSession(done.id, WS_ID, 'tok-focus4', 14)
+    sm.setWindowFocused(14, true)
+
+    // 失焦期间完成（FOCUS-2 已钉住的一半）：不再在看 → 未读 + lastFresh，
+    // 提醒事实带 isViewing=false。
+    sm.setWindowFocused(14, false)
+    done.messages = [
+      ...done.messages,
+      { id: 'nt-focus4-a2', role: 'assistant', content: '第二版写好了', timestamp: Date.now(), isIntermediate: false },
+    ] as Message[]
+    await onProcessingStopped('nt-focus4', 'complete')
+    expect(done.hasUnread).toBe(true)
+    expect(done.lastFresh).toBeTruthy()
+    expect(reminderEvents.at(-1)).toMatchObject({ sessionId: done.id, kind: 'done', isViewing: false })
+
+    // 回焦（含播种路径同款入口）：复用注册路径的已读规则——不在处理且有未读
+    // → markSessionRead，再重播。hasUnread 收敛为 false，fresh 事件移入
+    // seen 账本（进了那个对话也算看过）。
+    const pushesBefore = bellSnapshots().length
+    sm.setWindowFocused(14, true)
+    expect(done.hasUnread).toBe(false)
+    expect(done.lastFresh).toBeUndefined()
+    expect(snap().fresh).toHaveLength(0)
+    expect(snap().seen.map(s => s.sessionId)).toContain(done.id)
+    expect(badgeCalls.at(-1)).toMatchObject({ count: 0, hasNeeds: false })
+    expect(bellSnapshots().length).toBe(pushesBefore + 1)
+
+    // 离开（token CAS clear）：没有未读也没有 fresh —— 不再响；seen 行留下
+    // 但那是熄灭的留底，不进徽标。
+    sm.clearActiveViewingSession('tok-focus4', done.id, WS_ID)
+    expect(snap().fresh).toHaveLength(0)
+    expect(snap().needs).toHaveLength(0)
+    expect(badgeCalls.at(-1)).toMatchObject({ count: 0, hasNeeds: false })
   })
 })

@@ -332,6 +332,10 @@ export class RemoteBrowserPaneManager implements IBrowserPaneManager {
   async evaluate(id: string, expression: string): Promise<unknown> {
     return await this.invoke('evaluate', [id, expression])
   }
+  /** POO-478: read-only visible text behind the `read` command. */
+  async readText(id: string, ref?: string): Promise<import('@polo-ai/shared/agent/browser-tools').BrowserReadTextResult> {
+    return await this.invoke('readText', [id, ref])
+  }
 
   async screenshot(id: string, options?: BrowserScreenshotOptions): Promise<BrowserScreenshotResult> {
     const wire = await this.invoke<ScreenshotResultWire>('screenshot', [id, options])

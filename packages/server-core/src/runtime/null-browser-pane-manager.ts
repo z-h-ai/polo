@@ -88,6 +88,7 @@ export class NullBrowserPaneManager implements IBrowserPaneManager {
   async sendKey(_id: string, _args: BrowserKeyArgs): Promise<void> { unavailable('sendKey') }
   async uploadFile(_id: string, _ref: string, _filePaths: string[]): Promise<unknown> { return unavailable('uploadFile') }
   async evaluate(_id: string, _expression: string): Promise<unknown> { return unavailable('evaluate') }
+  async readText(_id: string, _ref?: string): Promise<import('@polo-ai/shared/agent/browser-tools').BrowserReadTextResult> { return unavailable('readText') }
 
   // -- Screenshot --
   async screenshot(_id: string, _options?: BrowserScreenshotOptions): Promise<BrowserScreenshotResult> { return unavailable('screenshot') }

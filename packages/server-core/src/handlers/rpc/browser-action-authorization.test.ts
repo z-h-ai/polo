@@ -74,3 +74,20 @@ test('an external page card denies and allows through the production RPC',async(
   expect(await allowRun).toBe('dispatched-ok')
   expect(manager.pendingPermissionRequests.has(allowCard.requestId)).toBe(false)
 })
+
+// POO-473 (spec §7): a clean local card's 「始终允许」 (persistent) rides the
+// production RPC when the pending entry recorded the FOREVER offer
+// (scope 'turnAndSession' since POO-473, or 'rememberable'); the decision
+// carries persistent:true to the Host and the entry is consumed once.
+test('persistent travels through the production RPC only when the card offered the forever level',async()=>{
+  manager.pendingPermissionRequests.set('browser-action-forever-offered',{sessionId,type:'browser_action',browserScope:{accountId,productSpaceId,sessionId,generation:1},actionDigest:digest,offersSessionGrant:true,offersForeverGrant:true})
+  manager.browserActionAuthorizations.set(sessionId,{resolve:(_id:string,_scope:unknown,decision:any)=>{expect(decision.actionDigest).toBe(digest);expect(decision.allowed).toBe(true);expect(decision.alwaysAllow).toBe(true);expect(decision.persistent).toBe(true);effects++;return true}})
+  expect(await handlers.get(RPC_CHANNELS.sessions.RESPOND_TO_PERMISSION)!(ctx,sessionId,'browser-action-forever-offered',true,true,{browserActionDigest:digest,persistent:true})).toBe(true)
+  expect(effects).toBe(1)
+  expect(manager.pendingPermissionRequests.has('browser-action-forever-offered')).toBe(false)
+  // The "only": a pending entry without the forever offer (once / two-key
+  // card) keeps rejecting persistent without consuming the original.
+  expect(await handlers.get(RPC_CHANNELS.sessions.RESPOND_TO_PERMISSION)!(ctx,sessionId,requestId,true,true,{browserActionDigest:digest,persistent:true})).toBe(false)
+  expect(effects).toBe(1)
+  expect(manager.pendingPermissionRequests.has(requestId)).toBe(true)
+})

@@ -22,6 +22,8 @@
 - CLI managed：`bun test apps/cli/src/managed-controlled.integration.test.ts apps/cli/src/managed-lifecycle.integration.test.ts packages/shared/src/credentials/__tests__/desktop-managed-proxy.test.ts`（真实 Broker/proxy/Admin client + HTTP fixtures；应为 0 fail，不能作为真实计费验收）。
 - 类型检查：`bun run typecheck:all`。
 - Lint：`bun run lint`。
+- 回合运行时调试（POO-479）：给 pi worker 子进程设 `POLO_TURN_RUNTIME_DEBUG=1`（worker env 继承自主进程，见 `buildPiSubprocessEnvironment`）打开 `packages/pi-agent-server` session-server 的 stderr 回合运行时日志——每次模型请求的输出上限下发/结束/升降档、看门狗与整理链路。默认静默；不影响 stdout 的 JSONL 协议。注意该变量只对桌面 worker 成立：CLI invocation-scoped worker 的继承环境走 runtime-env 白名单（`packages/shared/src/utils/runtime-env.ts` 的 `SAFE_RUNTIME_ENV_KEYS`），`POLO_TURN_RUNTIME_DEBUG` 会被剥掉。
+- 回合运行时参数覆盖（POO-479）：`POLO_TURN_RUNTIME_PARAMS`（JSON 对象，键为 `packages/pi-agent-server/src/turn-runtime/params.ts` 里的毫秒常量，值必须为正数）在生产同样生效——worker 每次解析参数时都会读取，用于校准/诊断时临时收紧或放宽看门狗与截止常量。风险：错误的值会直接改变回合判定（如首事件超时调得过长会让无响应回合挂着、调得过短会误杀健康长生成），它不是用户设置，也不进界面；非法 JSON、未知键与非正数一律忽略并回落默认值。与 `POLO_TURN_RUNTIME_DEBUG` 一样，CLI invocation-scoped worker 会把它剥掉，只有桌面 worker（以及直接以完整环境启动的测试子进程）能看到。
 - 上下文用量报告：`bun run context:report <会话目录|工作区目录|.jsonl 路径>`（POO-351，只读分析 `.pi-sessions/*.jsonl` 的 token 用量与缓存命中率；`--json` 机器可读，`--compare <关闭态路径> <开启态路径>` 两态对比，`--capture <interceptor.log>` 输出请求体四类字符占比，不输出内容）。
 - 画布数据链路回归：`bun test packages/server-core/src/sessions/tool-payload-integrity.test.ts packages/server-core/src/sessions/genui-generation.integration.test.ts packages/shared/src/sessions/__tests__/jsonl-genui-path-recovery.test.ts apps/electron/src/renderer/components/app-shell/__tests__/genui-webview-lifecycle.test.ts`（应为 4 pass、0 fail；真实 Electron 渲染验证：`bun apps/electron/e2e/poo161-canvas-recovery/run.mjs`，cwd=/ 下写端完整性/读端恢复/三入口渲染/重启恢复，ALL PASS 为通过线）。
 
@@ -45,3 +47,13 @@
 - 完整运维手册：`~/zeabur-migration/INFRA-PLAYBOOK.md`。
 
 核心三条：新子域名必须"双登记"（阿里云 alidns 生效解析 + 腾讯 DNSPod 登记，缺一可能被腾讯侧拦截）；CI 部署走 `https://deploy.z-h-ai.com` + token，禁止回退 SSH 传输；禁止给腾讯 CWP 加地区登录白名单（会把真实入侵静音）。
+
+## 发版（取号发车）
+- 发版只走 `git-flow-release-finish "<发布说明>"`（热修用 `git-flow-hotfix-finish`；不在发布分支的目录里收尾时带 `--release=<发布分支>`）。不要自己挑版本号、不要手工打或推 `v*` tag；已发的 tag 不挪也不删（推送检查会拦）。
+- 号由发号器在收尾那一刻分配；发布分支名里预写的号只是预测。同一时间只有一个版本在发，别人在发时会直接告诉你等谁。
+- 收尾时如果分支上预写的号与发出的号不同，发号器会改写版本文件并停下：做完随版本号变化的收尾后，用 `git-flow-release-finish --resume "<发布说明>"` 接着发。推送后任何一步断掉，也是重跑 `--resume`。
+- CI 失败重跑 failed，不换号；要改内容用 `git-flow-release-finish --abandon` 作废后重来（号已经推出去就作跳号，没推出去不作跳号）。
+- 看谁在发：`git-flow-release-finish --status`。上线并核验更新通道后必须 `git-flow-release-finish --done` 交还。不交还的后果：已上线的版本，下一个版本取号时会自动交还；没上线的版本，下一个版本要等它超时（且没有 CI 在跑）才能接管。
+- 有发布运行在排队、进行中或等生产放行时不能接管别人的窗口；出口是拒绝或取消那条运行。
+- 回退整条发号机制：把 `.release-lane.json` 的 `enabled` 改成布尔值 `false`（不能写成字符串）并合入 dev 与 main。推送检查读的是工作区里的那份；发布前校验读的是那次流水线检出的那份（推送触发时是 tag 提交里的，恢复草稿时是分发分支上的），所以必须合入才对 CI 生效。回退需要本机有 node。
+- `.release-lane.json` 的 `online_version` 先直连更新服务器 `111.230.240.195`（gz-coolify-main）再走域名解析；更新服务器迁移后改这里。
