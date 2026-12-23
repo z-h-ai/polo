@@ -9,7 +9,7 @@
  * privacy line promises "你可以随时断开连接").
  */
 
-import { ArrowDownToLine, Check, ClipboardCopy, FolderOpen, FolderPlus, Monitor, Plus } from 'lucide-react'
+import { ArrowDownToLine, Check, ClipboardCopy, FolderOpen, FolderPlus, Monitor, Plus, X } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import { Spinner } from '@polo-ai/ui'
@@ -100,6 +100,18 @@ export function ConnectCard({ entry, instance, onConnect, onDisconnect }: Connec
         <span className="flex flex-none items-center gap-[6px] self-center text-[12px] text-muted-foreground">
           <Spinner className="text-[14px]" />
           {t('common.connecting')}
+          {/* P1-5: a connecting card is always cancellable — the X rides the
+              existing DISCONNECT (main cancels the live session), so a
+              stalled device-code flow can never trap the user. */}
+          <button
+            type="button"
+            className="grid size-[24px] place-items-center rounded-md border border-border bg-transparent text-muted-foreground outline-none transition-colors duration-150 hover:border-accent hover:text-accent focus-visible:outline-[3px] focus-visible:outline-[color-mix(in_srgb,var(--accent)_24%,transparent)] focus-visible:outline-offset-[2px]"
+            aria-label={t('connector.card.cancel')}
+            title={t('connector.card.cancel')}
+            onClick={onDisconnect}
+          >
+            <X className="size-[14px]" strokeWidth={1.5} />
+          </button>
         </span>
       )}
       {adminPending && (

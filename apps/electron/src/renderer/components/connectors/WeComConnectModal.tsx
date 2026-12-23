@@ -45,6 +45,17 @@ interface WeComConnectModalProps {
 /** How long the connected state lingers before the modal auto-closes. */
 const CONNECTED_LINGER_MS = 1_200
 
+/**
+ * P2: the save/connect failures arrive as error CODES (e.g.
+ * CONNECTORS_WECOM_CREDENTIALS_REQUIRED) — map them to the human i18n copy
+ * instead of rendering the code itself.
+ */
+function wecomConnectErrorKey(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error)
+  if (message.includes('CREDENTIALS')) return 'connector.wecom.credentialsRequired'
+  return 'connector.wecom.connectFailed'
+}
+
 type TestResult =
   | { state: 'idle' }
   | { state: 'testing' }
@@ -112,7 +123,8 @@ export function WeComConnectModal({ open, onOpenChange, instance, onConnect }: W
     } catch (err) {
       // A failed save/connect keeps the dialog open with the honest error
       // on the test line (never a fabricated green; inputs stay editable).
-      setTest({ state: 'error', error: err instanceof Error ? err.message : t('connector.wecom.connectFailed') })
+      // P2: the code maps to the human copy — never rendered raw.
+      setTest({ state: 'error', error: t(wecomConnectErrorKey(err)) })
     } finally {
       setSaving(false)
     }

@@ -50,6 +50,29 @@ interface WechatConnectModalProps {
 /** How long the connected state lingers before the modal auto-closes. */
 const CONNECTED_LINGER_MS = 1_200
 
+/**
+ * P2: gateway `unavailable` reasons → the same failure-family keys the
+ * market toast map uses. The raw gateway message is never rendered — the
+ * i18n copy is the honest, translated sentence.
+ */
+function wechatFailureKeyFromReason(reason: string): string {
+  if (reason === 'qr_exhausted') return 'connector.wechat.fail.timeout'
+  if (reason === 'auth') return 'connector.wechat.fail.authFailed'
+  return 'connector.wechat.fail.networkError'
+}
+
+/**
+ * P2: the connect START failures arrive as error CODES (e.g.
+ * CONNECTORS_WECHAT_UNAVAILABLE) — map them to human i18n copy instead of
+ * rendering the code itself.
+ */
+function wechatStartErrorKey(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error)
+  if (message.includes('WECHAT_UNAVAILABLE')) return 'connector.wechat.unavailable'
+  if (message.includes('SCOPE_REQUIRED')) return 'connector.wechat.unavailable'
+  return 'connector.wechat.fail.networkError'
+}
+
 type Phase =
   | { kind: 'idle' }
   | { kind: 'starting' }
@@ -107,7 +130,8 @@ export function WechatConnectModal({ open, onOpenChange, instance, onConnect }: 
     try {
       await onConnect()
     } catch (err) {
-      setPhase({ kind: 'error', message: err instanceof Error ? err.message : String(err) })
+      // P2: never render the raw error code — map it to the human copy.
+      setPhase({ kind: 'error', message: t(wechatStartErrorKey(err)) })
     } finally {
       setStarting(false)
     }
@@ -130,10 +154,11 @@ export function WechatConnectModal({ open, onOpenChange, instance, onConnect }: 
         }
         return
       case 'unavailable':
-        setPhase({ kind: 'error', message: event.message })
+        // P2: the reason family owns the copy; the raw message is not shown.
+        setPhase({ kind: 'error', message: t(wechatFailureKeyFromReason(event.reason)) })
         return
       case 'error':
-        setPhase({ kind: 'error', message: event.message })
+        setPhase({ kind: 'error', message: t('connector.wechat.fail.networkError') })
         return
     }
   }
