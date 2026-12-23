@@ -267,6 +267,23 @@ async function buildWaWorker(): Promise<void> {
   }
 }
 
+// POO-486 U4: the WeChat (ClawBot/iLink) worker — same dev-sync policy as
+// the WhatsApp worker above.
+async function buildWechatWorker(): Promise<void> {
+  console.log("📨 Building WeChat worker...");
+  const proc = spawn({
+    cmd: ["bun", "run", "scripts/build-wechat-worker.ts"],
+    cwd: ROOT_DIR,
+    stdout: "inherit",
+    stderr: "inherit",
+  });
+  const exitCode = await proc.exited;
+  if (exitCode !== 0) {
+    console.error("❌ WeChat worker build failed");
+    process.exit(1);
+  }
+}
+
 // Dev orchestration for the Pi agent server subprocess bundle (one-time, no
 // watch needed). Wraps the leaf builder below and owns the failure policy: a
 // failed bundle build must STOP the dev entry instead of booting Electron
@@ -464,6 +481,9 @@ async function main(): Promise<void> {
 
   // Build WhatsApp worker bundle so the adapter can spawn it on demand
   await buildWaWorker();
+
+  // Build WeChat worker bundle so the adapter can spawn it on demand (U4)
+  await buildWechatWorker();
 
   const vitePort = process.env.POLO_AI_VITE_PORT || "5173";
   const oauthDefines = getOAuthDefines();

@@ -2249,6 +2249,9 @@ export interface ElectronAPI {
   startWhatsAppConnect(): Promise<{ success: boolean }>
   submitWhatsAppPhone(phoneNumber: string): Promise<{ success: boolean }>
   onWhatsAppEvent(callback: (payload: { workspaceId: string; event: WhatsAppUiEvent }) => void): () => void
+  // WeChat (ClawBot/iLink subprocess adapter, POO-486 U4)
+  startWechatConnect(): Promise<{ success: boolean }>
+  onWechatEvent(callback: (payload: { workspaceId: string; event: WechatUiEvent }) => void): () => void
   // Messaging access control (Phase 3)
   getMessagingPlatformOwners(platform: string): Promise<MessagingPlatformOwnerInfo[]>
   setMessagingPlatformOwners(platform: string, owners: MessagingPlatformOwnerInfo[]): Promise<MessagingPlatformOwnerInfo[]>
@@ -2313,6 +2316,21 @@ export type WhatsAppUiEvent =
   | { type: 'pairing_code'; code: string }
   | { type: 'connected'; jid?: string; name?: string }
   | { type: 'disconnected'; loggedOut: boolean; reason?: string }
+  | { type: 'unavailable'; reason: string; message: string }
+  | { type: 'error'; message: string }
+
+/**
+ * Event payloads broadcast from the WeChat (ClawBot/iLink) subprocess to
+ * the UI (POO-486 U4). `qr` carries BOTH the image URL the official API
+ * returns (render directly) and the raw token (encode into a QR when the
+ * image can't be shown). The channel carries ONLY the user↔Polo bot
+ * conversation — no other-chat access exists by design.
+ */
+export type WechatUiEvent =
+  | { type: 'qr'; qrcodeUrl: string; qrcode: string }
+  | { type: 'qr_status'; status: 'wait' | 'scaned' | 'confirmed' | 'expired' }
+  | { type: 'connected'; botId?: string; userId?: string }
+  | { type: 'disconnected'; retriable: boolean; reason?: string }
   | { type: 'unavailable'; reason: string; message: string }
   | { type: 'error'; message: string }
 

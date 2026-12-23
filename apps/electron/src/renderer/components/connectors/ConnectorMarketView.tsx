@@ -65,6 +65,9 @@ export function ConnectorMarketView() {
           ? t('connector.wecom.credentialsRequired')
           : t('connector.wecom.connectFailed'))
       }
+      // POO-486 U4 wechat: no toast here — the modal owns the error box
+      // (the connect only starts from inside the modal), and later failures
+      // ride the CHANGED push's lastConnectFailure (useConnectors toasts).
     }
   }
 

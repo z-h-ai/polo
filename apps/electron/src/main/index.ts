@@ -1211,6 +1211,13 @@ app.whenReady().then(async () => {
                 : join(process.cwd(), 'packages', 'messaging-whatsapp-worker', 'dist', 'worker.cjs'),
               pairingMode: 'qr',
             },
+            // POO-486 U4: the WeChat (ClawBot/iLink) worker — same spawn
+            // model, same resolution rules as the WhatsApp worker above.
+            wechat: {
+              workerEntry: app.isPackaged
+                ? join(process.resourcesPath, 'messaging-wechat-worker', 'worker.cjs')
+                : join(process.cwd(), 'packages', 'messaging-wechat-worker', 'dist', 'worker.cjs'),
+            },
           })
           return (fileEditPublishDeps = {
             desktopManagedCli: true,

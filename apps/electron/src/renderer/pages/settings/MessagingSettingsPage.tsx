@@ -53,6 +53,7 @@ import { TelegramConnectDialog } from '@/components/messaging/TelegramConnectDia
 import { LarkConnectDialog } from '@/components/messaging/LarkConnectDialog'
 import { TelegramSupergroupPairingDialog } from '@/components/messaging/TelegramSupergroupPairingDialog'
 import { WhatsAppConnectDialog } from '@/components/messaging/WhatsAppConnectDialog'
+import { WechatConnectModal } from '@/components/connectors/WechatConnectModal'
 import { useConfirmDialog } from '@/components/ui/confirm-dialog'
 import {
   BindingAllowListPopover,
@@ -125,6 +126,10 @@ export default function MessagingSettingsPage() {
             <SettingsCard>
               <PlatformRow platform="lark" workspaceId={activeWorkspace.id} />
             </SettingsCard>
+            {/* POO-486 U4: the WeChat (ClawBot/iLink) channel. */}
+            <SettingsCard>
+              <PlatformRow platform="wechat" workspaceId={activeWorkspace.id} />
+            </SettingsCard>
           </SettingsSection>
         </div>
       </ScrollArea>
@@ -136,12 +141,13 @@ export default function MessagingSettingsPage() {
 // Platform row
 // ---------------------------------------------------------------------------
 
-type Platform = 'telegram' | 'whatsapp' | 'lark'
+type Platform = 'telegram' | 'whatsapp' | 'lark' | 'wechat'
 
 const PLATFORM_LABEL_KEYS: Record<Platform, string> = {
   telegram: 'settings.messaging.telegram.title',
   whatsapp: 'settings.messaging.whatsapp.title',
   lark: 'settings.messaging.lark.title',
+  wechat: 'settings.messaging.wechat.title',
 }
 
 // Row column geometry shared across the bot header and all child rows.
@@ -491,6 +497,18 @@ function PlatformRow({ platform, workspaceId }: { platform: Platform; workspaceI
       )}
       {platform === 'lark' && (
         <LarkConnectDialog open={connectOpen} onOpenChange={setConnectOpen} reconfigure={reconfigure} />
+      )}
+      {platform === 'wechat' && (
+        // POO-486 U4: the same QR modal the connector market uses; here the
+        // connect trigger goes straight to the gateway RPC (no market card).
+        <WechatConnectModal
+          open={connectOpen}
+          onOpenChange={setConnectOpen}
+          instance={null}
+          onConnect={async () => {
+            await window.electronAPI.startWechatConnect()
+          }}
+        />
       )}
       {forgetConfirmElement}
     </>

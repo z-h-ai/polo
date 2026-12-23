@@ -1,19 +1,28 @@
 /**
- * POO-486 U0 — the WeChat connect modal (「连接微信」).
+ * POO-486 U4 — the WeChat connect modal (「连接微信」), driving the REAL
+ * ClawBot/iLink pairing flow.
  *
- * UI + local state flip ONLY: the「打开微信授权页面」action starts the U0
- * stub connect (the handler flips the local instance to 'connecting' and
- * simulates the handshake green after 2s) — the real WeChat channel arrives
- * with U4, at which point this modal aligns the WhatsAppConnectDialog state
- * machine (starting → show_qr → connected → error) and the stub action
- * becomes the real authorization handoff.
+ * State machine mirrors WhatsAppConnectDialog: starting → show_qr →
+ * (scaned) → connected → error. Opening the modal does NOT start anything
+ * itself — the host calls `onConnect()` (market: the connectors CONNECT
+ * handler → gateway startWechatConnect; Settings: the startWechatConnect
+ * RPC). The pairing QR arrives on the WECHAT_UI_EVENT broadcast, filtered
+ * by the active workspace at the dialog boundary (same discipline as the
+ * WhatsApp dialog).
  *
- * Dialog discipline: real Dialog family, product-face shell
- * (clientWorkbenchDialogClassName), width ≤ 320, ONE accent primary button.
+ * The QR renders from the official image URL when present, falling back to
+ * encoding the raw token locally. `scaned` shows "已扫码，请在手机上确认";
+ * an expired QR refetches server-side and the fresh `qr` event re-renders.
+ * Connected lingers 1.2s, then auto-closes — the WhatsApp rhythm.
+ *
+ * Boundary copy discipline: this channel carries ONLY the user↔Polo bot
+ * conversation. Nothing here may imply reading the user's other chats,
+ * Moments or contacts.
  */
 
 import * as React from 'react'
 import { Check } from 'lucide-react'
+import { QRCodeSVG } from 'qrcode.react'
 import { useTranslation } from 'react-i18next'
 import {
   Dialog,
@@ -25,46 +34,107 @@ import {
 import { Button } from '@/components/ui/button'
 import { Spinner } from '@polo-ai/ui'
 import { clientWorkbenchDialogClassName, clientWorkbenchOverlayClassName, clientWorkbenchPrimaryClassName } from '@/components/ui/client-workbench'
+import { useActiveWorkspace } from '@/context/AppShellContext'
 import type { ConnectionInstance } from '@polo-ai/shared/connectors'
+import type { WechatUiEvent } from '../../../shared/types'
 
 interface WechatConnectModalProps {
   open: boolean
   onOpenChange: (open: boolean) => void
-  /** The wechat instance of the current scope; null = idle. */
+  /** The wechat instance of the current scope; used only for the initial hint. */
   instance: ConnectionInstance | null | undefined
-  /** Starts the connect flow (U0 stub). */
-  onConnect: () => Promise<void>
+  /** Starts the connect flow (gateway-side). */
+  onConnect: () => Promise<void> | void
 }
 
 /** How long the connected state lingers before the modal auto-closes. */
 const CONNECTED_LINGER_MS = 1_200
 
+type Phase =
+  | { kind: 'idle' }
+  | { kind: 'starting' }
+  | { kind: 'show_qr'; qrcodeUrl: string; qrcode: string }
+  | { kind: 'scaned' }
+  | { kind: 'connected' }
+  | { kind: 'error'; message: string }
+
 export function WechatConnectModal({ open, onOpenChange, instance, onConnect }: WechatConnectModalProps) {
   const { t } = useTranslation()
-  const status = instance?.status === 'connecting' || instance?.status === 'connected' ? instance.status : 'idle'
+  const activeWorkspace = useActiveWorkspace()
+  const activeWorkspaceId = activeWorkspace?.id
+  const [phase, setPhase] = React.useState<Phase>({ kind: 'idle' })
   const [starting, setStarting] = React.useState(false)
 
   React.useEffect(() => {
-    if (!open) setStarting(false)
+    if (!open || !activeWorkspaceId) return
+    // The main process broadcasts WeChat UI events to every renderer; only
+    // THIS workspace's flow may paint here (WhatsApp dialog discipline).
+    const off = window.electronAPI.onWechatEvent(({ workspaceId, event }) => {
+      if (workspaceId !== activeWorkspaceId) return
+      handleEvent(event)
+    })
+    return off
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, activeWorkspaceId])
+
+  // Freshly opened → kick the flow off through the host's connect path.
+  React.useEffect(() => {
+    if (!open) {
+      setPhase({ kind: 'idle' })
+      setStarting(false)
+      return
+    }
+    if (phase.kind !== 'idle') return
+    // An already-connecting instance re-opens straight into the wait view.
+    if (instance?.status === 'connecting') {
+      setPhase({ kind: 'starting' })
+      return
+    }
+    void startFlow()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open])
 
-  // Connected: linger briefly so the green state registers, then close —
-  // the WhatsAppConnectDialog rhythm.
+  // Connected: linger briefly so the green state registers, then close.
   React.useEffect(() => {
-    if (!open || status !== 'connected') return
+    if (!open || phase.kind !== 'connected') return
     const timer = window.setTimeout(() => onOpenChange(false), CONNECTED_LINGER_MS)
     return () => window.clearTimeout(timer)
-  }, [open, status, onOpenChange])
+  }, [open, phase, onOpenChange])
 
-  const waiting = starting || status === 'connecting'
-
-  const handleOpenAction = async (): Promise<void> => {
-    if (waiting) return
+  const startFlow = async (): Promise<void> => {
+    setPhase({ kind: 'starting' })
     setStarting(true)
     try {
       await onConnect()
+    } catch (err) {
+      setPhase({ kind: 'error', message: err instanceof Error ? err.message : String(err) })
     } finally {
       setStarting(false)
+    }
+  }
+
+  const handleEvent = (event: WechatUiEvent) => {
+    switch (event.type) {
+      case 'qr':
+        setPhase({ kind: 'show_qr', qrcodeUrl: event.qrcodeUrl, qrcode: event.qrcode })
+        return
+      case 'qr_status':
+        if (event.status === 'scaned') setPhase({ kind: 'scaned' })
+        return
+      case 'connected':
+        setPhase({ kind: 'connected' })
+        return
+      case 'disconnected':
+        if (!event.retriable) {
+          setPhase({ kind: 'error', message: t('connector.wechat.fail.authFailed') })
+        }
+        return
+      case 'unavailable':
+        setPhase({ kind: 'error', message: event.message })
+        return
+      case 'error':
+        setPhase({ kind: 'error', message: event.message })
+        return
     }
   }
 
@@ -81,31 +151,55 @@ export function WechatConnectModal({ open, onOpenChange, instance, onConnect }: 
         </DialogHeader>
 
         <div className="flex flex-col gap-[12px] px-[20px] pb-[20px]">
-          {status === 'connected'
-            ? (
-              <div className="flex items-center gap-[8px] text-[14px] text-success-text">
-                <Check className="size-[14px]" strokeWidth={2} />
-                <span>{t('connector.status.connected')}</span>
-              </div>
-            )
-            : waiting
-              ? (
-                <div className="flex items-center gap-[8px] text-[14px] text-muted-foreground">
-                  <Spinner className="text-[16px]" />
-                  <span>{t('connector.modal.wechat.waiting')}</span>
-                </div>
-              )
-              : null}
+          {phase.kind === 'starting' && (
+            <div className="flex items-center gap-[8px] py-[8px] text-[14px] text-muted-foreground">
+              <Spinner className="text-[16px]" />
+              <span>{t('connector.modal.wechat.waiting')}</span>
+            </div>
+          )}
 
-          {status !== 'connected' && (
+          {phase.kind === 'show_qr' && (
+            <div className="flex flex-col items-center gap-[10px]">
+              <div className="rounded-lg bg-white p-[12px]">
+                {phase.qrcodeUrl
+                  ? <img src={phase.qrcodeUrl} alt="" className="size-[200px]" data-testid="connector-wechat-qr-image" />
+                  : <QRCodeSVG value={phase.qrcode} size={200} level="M" data-testid="connector-wechat-qr-token" />}
+              </div>
+              <p className="m-0 text-center text-[13px] leading-[1.5] text-muted-foreground">
+                {t('connector.modal.wechat.qrHint')}
+              </p>
+            </div>
+          )}
+
+          {phase.kind === 'scaned' && (
+            <div className="flex items-center gap-[8px] py-[8px] text-[14px] text-muted-foreground">
+              <Spinner className="text-[16px]" />
+              <span>{t('connector.modal.wechat.scaned')}</span>
+            </div>
+          )}
+
+          {phase.kind === 'connected' && (
+            <div className="flex items-center gap-[8px] text-[14px] text-success-text">
+              <Check className="size-[14px]" strokeWidth={2} />
+              <span>{t('connector.status.connected')}</span>
+            </div>
+          )}
+
+          {phase.kind === 'error' && (
+            <div className="rounded-md border border-destructive/30 bg-destructive/10 p-[10px] text-[13px] leading-[1.5] text-destructive">
+              {phase.message}
+            </div>
+          )}
+
+          {(phase.kind === 'error' || phase.kind === 'idle') && (
             <div className="mt-[4px] flex justify-end">
               <Button
                 type="button"
                 className={clientWorkbenchPrimaryClassName}
-                onClick={() => void handleOpenAction()}
-                disabled={waiting}
+                onClick={() => void startFlow()}
+                disabled={starting}
               >
-                {t('connector.modal.wechat.openAction')}
+                {t('connector.modal.wechat.retry')}
               </Button>
             </div>
           )}

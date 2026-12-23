@@ -115,7 +115,7 @@
     },
     "apps/cli": {
       "name": "@polo-ai/cli",
-      "version": "0.88.0",
+      "version": "0.89.0",
       "bin": {
         "polo": "src/index.ts",
         "polo-ai": "src/index.ts",
@@ -132,7 +132,7 @@
     },
     "apps/electron": {
       "name": "@polo-ai/electron",
-      "version": "0.88.0",
+      "version": "0.89.0",
       "dependencies": {
         "@dnd-kit/core": "^6.3.1",
         "@dnd-kit/sortable": "^10.0.0",
@@ -250,11 +250,20 @@
       "dependencies": {
         "@larksuiteoapi/node-sdk": "^1.62.1",
         "@polo-ai/core": "workspace:*",
+        "@polo-ai/messaging-wechat-worker": "workspace:*",
         "@polo-ai/messaging-whatsapp-worker": "workspace:*",
         "@polo-ai/server-core": "workspace:*",
         "@polo-ai/shared": "workspace:*",
         "grammy": "^1.35.0",
       },
+      "devDependencies": {
+        "@types/node": "^22.0.0",
+        "typescript": "^5.8.2",
+      },
+    },
+    "packages/messaging-wechat-worker": {
+      "name": "@polo-ai/messaging-wechat-worker",
+      "version": "0.10.0",
       "devDependencies": {
         "@types/node": "^22.0.0",
         "typescript": "^5.8.2",
@@ -302,7 +311,7 @@
     },
     "packages/server": {
       "name": "@polo-ai/server",
-      "version": "0.88.0",
+      "version": "0.89.0",
       "bin": {
         "polo-ai-server": "src/index.ts",
       },
@@ -1058,6 +1067,8 @@
     "@polo-ai/electron": ["@polo-ai/electron@workspace:apps/electron"],
 
     "@polo-ai/messaging-gateway": ["@polo-ai/messaging-gateway@workspace:packages/messaging-gateway"],
+
+    "@polo-ai/messaging-wechat-worker": ["@polo-ai/messaging-wechat-worker@workspace:packages/messaging-wechat-worker"],
 
     "@polo-ai/messaging-whatsapp-worker": ["@polo-ai/messaging-whatsapp-worker@workspace:packages/messaging-whatsapp-worker"],
 
@@ -4085,6 +4096,8 @@
 
     "@polo-ai/messaging-gateway/@types/node": ["@types/node@22.19.6", "", { "dependencies": { "undici-types": "~6.21.0" } }, "sha512-qm+G8HuG6hOHQigsi7VGuLjUVu6TtBo/F05zvX04Mw2uCg9Dv0Qxy3Qw7j41SidlTcl5D/5yg0SEZqOB+EqZnQ=="],
 
+    "@polo-ai/messaging-wechat-worker/@types/node": ["@types/node@22.19.6", "", { "dependencies": { "undici-types": "~6.21.0" } }, "sha512-qm+G8HuG6hOHQigsi7VGuLjUVu6TtBo/F05zvX04Mw2uCg9Dv0Qxy3Qw7j41SidlTcl5D/5yg0SEZqOB+EqZnQ=="],
+
     "@polo-ai/messaging-whatsapp-worker/@types/node": ["@types/node@22.19.6", "", { "dependencies": { "undici-types": "~6.21.0" } }, "sha512-qm+G8HuG6hOHQigsi7VGuLjUVu6TtBo/F05zvX04Mw2uCg9Dv0Qxy3Qw7j41SidlTcl5D/5yg0SEZqOB+EqZnQ=="],
 
     "@polo-ai/pi-agent-server/@types/node": ["@types/node@22.19.6", "", { "dependencies": { "undici-types": "~6.21.0" } }, "sha512-qm+G8HuG6hOHQigsi7VGuLjUVu6TtBo/F05zvX04Mw2uCg9Dv0Qxy3Qw7j41SidlTcl5D/5yg0SEZqOB+EqZnQ=="],
@@ -4676,6 +4689,8 @@
     "@polo-ai/cli/@types/node/undici-types": ["undici-types@6.21.0", "", {}, "sha512-iwDZqg0QAGrg9Rav5H4n0M64c3mkR59cJ6wQp+7C4nI0gsmExaedaYLNO44eT4AtBBwjbTiGPMlt2Md0T9H9JQ=="],
 
     "@polo-ai/messaging-gateway/@types/node/undici-types": ["undici-types@6.21.0", "", {}, "sha512-iwDZqg0QAGrg9Rav5H4n0M64c3mkR59cJ6wQp+7C4nI0gsmExaedaYLNO44eT4AtBBwjbTiGPMlt2Md0T9H9JQ=="],
+
+    "@polo-ai/messaging-wechat-worker/@types/node/undici-types": ["undici-types@6.21.0", "", {}, "sha512-iwDZqg0QAGrg9Rav5H4n0M64c3mkR59cJ6wQp+7C4nI0gsmExaedaYLNO44eT4AtBBwjbTiGPMlt2Md0T9H9JQ=="],
 
     "@polo-ai/messaging-whatsapp-worker/@types/node/undici-types": ["undici-types@6.21.0", "", {}, "sha512-iwDZqg0QAGrg9Rav5H4n0M64c3mkR59cJ6wQp+7C4nI0gsmExaedaYLNO44eT4AtBBwjbTiGPMlt2Md0T9H9JQ=="],
 

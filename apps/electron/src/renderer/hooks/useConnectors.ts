@@ -47,6 +47,17 @@ const FAILURE_TOAST_KEYS: Record<string, string> = {
   network_error: 'connector.wecom.fail.networkError',
 }
 
+/**
+ * POO-486 U4: WeChat maps the SAME shared families to its own copy — the
+ * default map points auth/network at the WeCom keys, whose copy names the
+ * WeCom robot and would be wrong on a WeChat card.
+ */
+const WECHAT_FAILURE_TOAST_KEYS: Record<string, string> = {
+  timeout: 'connector.wechat.fail.timeout',
+  auth_failed: 'connector.wechat.fail.authFailed',
+  network_error: 'connector.wechat.fail.networkError',
+}
+
 export function useConnectors(): ConnectorsApi {
   const { t } = useTranslation()
   const spaceContext = useOptionalProductSpaceContext()
@@ -109,9 +120,11 @@ export function useConnectors(): ConnectorsApi {
       setInstances(Array.isArray(update.instances) ? update.instances : [])
       const failure = update.lastConnectFailure
       if (failure) {
-        // POO-486 U1/U3: one honest toast per failure family — the card
-        // itself just returns to「未连接」.
-        const key = FAILURE_TOAST_KEYS[failure.reason] ?? 'connector.fail.generic'
+        // POO-486 U1/U3/U4: one honest toast per failure family — the card
+        // itself just returns to「未连接」. WeChat gets its own copy of the
+        // shared families (see WECHAT_FAILURE_TOAST_KEYS).
+        const keys = failure.connectorId === 'wechat' ? WECHAT_FAILURE_TOAST_KEYS : FAILURE_TOAST_KEYS
+        const key = keys[failure.reason] ?? 'connector.fail.generic'
         toast.error(t(key))
       }
     })

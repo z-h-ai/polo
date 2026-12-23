@@ -7,6 +7,7 @@ import { getConnectorCatalogEntry, isConnectorId, isFolderConnectorId, type Conn
 import { readConnectorInstances, removeConnectorInstance, upsertConnectorInstance } from '@polo-ai/shared/connectors/storage'
 import { getCredentialManager } from '@polo-ai/shared/credentials'
 import { writeDiagEvent } from '@polo-ai/shared/diagnostics'
+import type { WechatEventSubscriber } from '@polo-ai/messaging-gateway'
 import { getDingtalkConnectorDriver } from '../connectors/dingtalk-data-plane'
 import type { DingtalkConnectSession } from '../connectors/dingtalk-driver'
 import { getFolderConnectorDriver } from '../connectors/folder-data-plane'
@@ -27,6 +28,8 @@ export const HANDLED_CHANNELS = [
 
 export interface ConnectorHandlerDeps {
   windowManager?: HandlerDeps['windowManager']
+  /** POO-486 U4: the WeChat channel lives in the workspace messaging gateway. */
+  messagingRegistry?: HandlerDeps['messagingRegistry']
 }
 
 /**
@@ -77,6 +80,24 @@ const pendingDingtalkSessions = new Map<string, DingtalkConnectSession>()
 
 /** POO-486 U3: live WeCom long connections, keyed like the instances. */
 const pendingWecomSessions = new Map<string, WecomConnectSession>()
+
+/**
+ * POO-486 U4: workspaceId → the account+ProductSpace whose WeChat card
+ * started the connect. The gateway channel is workspace-scoped while the
+ * market cards are space-scoped; the WeChat event subscription resolves
+ * workspace events back onto the right card.
+ */
+const wechatWorkspaceSpaces = new Map<string, { accountId: string; productSpaceId: string }>()
+
+/**
+ * POO-486 U4: gateway `unavailable`/auth-rejection reasons → the shared
+ * connect-failure families the renderer's single toast map knows.
+ */
+function wechatFailureReason(reason: string): ConnectorConnectFailureReason {
+  if (reason === 'qr_exhausted') return 'timeout'
+  if (reason === 'auth') return 'auth_failed'
+  return 'network_error'
+}
 
 function clearPendingConnect(key: string): void {
   const timer = pendingConnectTimers.get(key)
@@ -136,7 +157,109 @@ function scheduleSimulatedConnect(
   pendingConnectTimers.set(key, timer)
 }
 
+/**
+ * POO-486 U4: structural mirror of the gateway's WeChat adapter event (the
+ * concrete registry type is narrowed at the subscribe site above). Wide
+ * enough to stay assignable in both directions without importing gateway
+ * runtime code into the GUI handler.
+ */
+type WechatEventLike =
+  | { type: 'qr'; qrcodeUrl: string; qrcode: string }
+  | { type: 'qr_status'; status: string }
+  | { type: 'connected'; credentials: { botToken: string; ilinkBotId?: string; ilinkUserId?: string; baseUrl?: string } }
+  | { type: 'disconnected'; retriable: boolean; reason?: string }
+  | { type: 'unavailable'; reason: string; message: string }
+  | { type: 'error'; message: string }
+
+/**
+ * Translate gateway WeChat events onto the space-scoped instance rows. The
+ * workspace→space mapping is filled by CONNECT('wechat'); events for other
+ * workspaces (or workspaces this window never connected from) are ignored.
+ */
+function makeWechatEventSubscriber(server: RpcServer): (workspaceId: string, event: WechatEventLike) => void {
+  return (workspaceId, event) => {
+    const scope = wechatWorkspaceSpaces.get(workspaceId)
+    if (!scope) return
+    const { accountId, productSpaceId } = scope
+    if (event.type === 'connected') {
+      try {
+        const instances = upsertConnectorInstance(accountId, productSpaceId, {
+          connectorId: 'wechat',
+          status: 'connected',
+          connectedAt: new Date().toISOString(),
+        })
+        pushInstancesChanged(server, accountId, productSpaceId, instances)
+      } catch {
+        // The scope store vanished mid-connect (sandbox/tests) — the next
+        // GET re-syncs the renderer to the real state.
+      }
+      writeDiagEvent({ event: 'connector_connect_finished', connector: 'wechat', ok: true })
+      return
+    }
+    if (event.type === 'unavailable' || (event.type === 'disconnected' && !event.retriable)) {
+      // Terminal: the QR kept expiring / the binding was rejected / the
+      // long-poll gave up. The card goes back to 「未连接」 with the honest
+      // reason family.
+      const reason = event.type === 'unavailable'
+        ? wechatFailureReason(event.reason)
+        : 'auth_failed'
+      try {
+        const instances = removeConnectorInstance(accountId, productSpaceId, 'wechat')
+        pushInstancesChanged(server, accountId, productSpaceId, instances, {
+          connectorId: 'wechat',
+          reason,
+        })
+      } catch {
+        // Same store-vanished tolerance as above.
+      }
+      writeDiagEvent({
+        event: 'connector_connect_finished',
+        connector: 'wechat',
+        ok: false,
+        reason: event.type === 'unavailable' ? event.reason : (event.reason ?? 'auth'),
+      })
+      return
+    }
+    if (event.type === 'error') {
+      // A worker-level error while the card is still 'connecting' means the
+      // flow died before producing a verdict (e.g. the worker bundle exited
+      // on startup) — never leave a stuck spinner. Errors AFTER a connect
+      // are transient chatter; the runtime state owns those.
+      try {
+        const rows = readConnectorInstances(accountId, productSpaceId)
+        const row = rows.find((r) => r.connectorId === 'wechat')
+        if (row && row.status === 'connecting') {
+          const instances = removeConnectorInstance(accountId, productSpaceId, 'wechat')
+          pushInstancesChanged(server, accountId, productSpaceId, instances, {
+            connectorId: 'wechat',
+            reason: 'network_error',
+          })
+          writeDiagEvent({ event: 'connector_connect_finished', connector: 'wechat', ok: false, reason: event.message.slice(0, 120) })
+        }
+      } catch {
+        // Same store-vanished tolerance as above.
+      }
+      return
+    }
+    // 'qr' / 'qr_status' / retriable 'disconnected' — the card stays on
+    // 'connecting' while the flow continues; the UI dialog paints the QR
+    // and status from the WECHAT_UI_EVENT broadcast.
+  }
+}
+
 export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHandlerDeps = {}): void {
+  // POO-486 U4: the workspace messaging gateway owns the WeChat channel.
+  // This subscription translates its workspace-scoped adapter events back
+  // onto the space-scoped market cards: `connected` flips the card green,
+  // a terminal failure returns it to 「未连接」 with the honest reason
+  // family. A transient (`retriable`) disconnect keeps the row — the
+  // worker is still fighting to recover. The concrete registry exposes
+  // this beyond the RPC interface, hence the structural narrowing here.
+  const registry = deps.messagingRegistry as
+    | { subscribeWechatEvents?: (handler: WechatEventSubscriber) => () => void }
+    | undefined
+  registry?.subscribeWechatEvents?.(makeWechatEventSubscriber(server))
+
   server.handle(RPC_CHANNELS.connectors.GET, async (ctx) => {
     const triple = await deriveTrustedScopeTriple(ctx.webContentsId, deps.windowManager)
     // Signed-out local-account window: no account → no store, all cards idle.
@@ -181,12 +304,48 @@ export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHand
       }
       await requireWecomCredentials(triple.accountId, triple.productSpaceId)
     }
+    // POO-486 U4: the WeChat channel runs in the workspace messaging
+    // gateway — without it (headless/test hosts) the connect fails closed
+    // BEFORE the row flips, exactly like the WeCom credential gate.
+    if (connectorId === 'wechat' && !deps.messagingRegistry) {
+      throw new Error('CONNECTORS_WECHAT_UNAVAILABLE')
+    }
     const instances = upsertConnectorInstance(triple.accountId, triple.productSpaceId, {
       connectorId,
       status: 'connecting',
     })
     pushInstancesChanged(server, triple.accountId, triple.productSpaceId, instances)
-    if (connectorId === 'feishu') {
+    if (connectorId === 'wechat') {
+      // POO-486 U4: the REAL ClawBot/iLink flow. The gateway spawns the
+      // worker and drives the QR pairing; outcomes come back through the
+      // subscribeWechatEvents translation above (rows) and the
+      // WECHAT_UI_EVENT broadcast (the modal's QR + status lines).
+      // Credentials are persisted gateway-side per workspace
+      // (messaging_bearer::{workspaceId}::wechat) and a saved grant makes
+      // the next connect resume WITHOUT a new scan.
+      const registry = deps.messagingRegistry!
+      wechatWorkspaceSpaces.set(triple.workspaceId, {
+        accountId: triple.accountId,
+        productSpaceId: triple.productSpaceId,
+      })
+      writeDiagEvent({ event: 'connector_connect_started', connector: 'wechat' })
+      void registry.startWechatConnect(triple.workspaceId).catch((err) => {
+        // The flow never started (worker missing, no gateway) — return the
+        // card to「未连接」honestly instead of a stuck spinner.
+        try {
+          const rows = removeConnectorInstance(triple.accountId, triple.productSpaceId, 'wechat')
+          pushInstancesChanged(server, triple.accountId, triple.productSpaceId, rows)
+        } catch {
+          // Same store-vanished tolerance as above.
+        }
+        writeDiagEvent({
+          event: 'connector_connect_finished',
+          connector: 'wechat',
+          ok: false,
+          reason: err instanceof Error ? err.message : String(err),
+        })
+      })
+    } else if (connectorId === 'feishu') {
       // POO-486 U2: the REAL device-code flow. The session whitelist lives in
       // the driver (one live session per instance); a second click on the
       // card while one is running fails closed.
@@ -258,6 +417,16 @@ export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHand
       } catch {
         // A missing key must not fail the disconnect.
       }
+    } else if (rawConnectorId === 'wechat') {
+      // POO-486 U4: 断开 = 关 worker 长连接 + 卡回未连接。pairing grant 保留
+      // （重新连接免扫码）；彻底清除走 Settings 的 forget（删 grant + 游标
+      // 目录）。本通道的凭据行在 gateway 侧按 workspace 存
+      // （messaging_bearer::{workspaceId}::wechat），不占 connector 凭据键。
+      const registry = deps.messagingRegistry
+      if (registry) {
+        await registry.disconnectPlatform(triple.workspaceId, 'wechat').catch(() => {})
+      }
+      wechatWorkspaceSpaces.delete(triple.workspaceId)
     }
     // Folders (U1): 断开 = 清状态 only — the session cancels above, the row
     // (and with it folder-custom's stored path) drops below; the USER'S files

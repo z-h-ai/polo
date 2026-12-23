@@ -115,6 +115,15 @@ export function registerMessagingHandlers(server: RpcServer, deps: HandlerDeps):
     return { success: true }
   })
 
+  // POO-486 U4: WeChat (ClawBot/iLink) connect. The QR itself arrives on the
+  // WECHAT_UI_EVENT broadcast (async fetch → the RPC returns immediately);
+  // the workspace runtime state rides GET_CONFIG's `runtime.wechat`.
+  server.handle(RPC_CHANNELS.messaging.WECHAT_START_CONNECT, async (ctx) => {
+    if (!ctx.workspaceId) throw new Error('Missing workspaceId')
+    await registry.startWechatConnect(ctx.workspaceId)
+    return { success: true }
+  })
+
   // -------------------------------------------------------------------------
   // Access control
   // -------------------------------------------------------------------------

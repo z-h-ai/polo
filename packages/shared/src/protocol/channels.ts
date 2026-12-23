@@ -1027,6 +1027,10 @@ export const RPC_CHANNELS = {
     WA_SUBMIT_PHONE: 'messaging:wa:submitPhone',
     /** Broadcast to UI clients: QR string, pairing code, status, unavailable, error. */
     WA_UI_EVENT: 'messaging:wa:uiEvent',
+    // UI ↔ Server — WeChat (ClawBot/iLink) pairing/connection flow (POO-486 U4)
+    WECHAT_START_CONNECT: 'messaging:wechat:startConnect',
+    /** Broadcast to UI clients: QR (url + token), scan status, connected, errors. */
+    WECHAT_UI_EVENT: 'messaging:wechat:uiEvent',
     // UI ↔ Server — Access control (per-platform owners + per-binding allow-list)
     GET_PLATFORM_OWNERS: 'messaging:access:getOwners',
     SET_PLATFORM_OWNERS: 'messaging:access:setOwners',

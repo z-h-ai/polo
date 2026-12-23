@@ -860,6 +860,9 @@ export const CHANNEL_MAP = {
   startWhatsAppConnect: invoke(RPC_CHANNELS.messaging.WA_START_CONNECT),
   submitWhatsAppPhone: invoke(RPC_CHANNELS.messaging.WA_SUBMIT_PHONE),
   onWhatsAppEvent: listener(RPC_CHANNELS.messaging.WA_UI_EVENT),
+  // WeChat (ClawBot/iLink, POO-486 U4)
+  startWechatConnect: invoke(RPC_CHANNELS.messaging.WECHAT_START_CONNECT),
+  onWechatEvent: listener(RPC_CHANNELS.messaging.WECHAT_UI_EVENT),
 
   // Messaging access control (Phase 3)
   getMessagingPlatformOwners: invoke(RPC_CHANNELS.messaging.GET_PLATFORM_OWNERS),

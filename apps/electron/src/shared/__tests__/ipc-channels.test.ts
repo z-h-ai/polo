@@ -331,6 +331,8 @@ const EXPECTED_CHANNELS: string[] = [
   "messaging:wa:status",
   "messaging:wa:submitPhone",
   "messaging:wa:uiEvent",
+  "messaging:wechat:startConnect",
+  "messaging:wechat:uiEvent",
   "myapps:create",
   "myapps:delete",
   "myapps:list",

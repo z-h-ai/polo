@@ -45,6 +45,17 @@ export interface MessagingBootstrapOptions {
     nodeBin?: string
     pairingMode?: 'qr' | 'code'
   }
+  /**
+   * POO-486 U4: the WeChat (ClawBot/iLink) worker config. Optional — hosts
+   * that omit it get a clean "not configured" error from startWechatConnect
+   * instead of a working channel.
+   */
+  wechat?: {
+    /** Absolute path to the bundled worker.cjs. */
+    workerEntry: string
+    /** Node binary override; defaults to process.execPath inside WeChatAdapter. */
+    nodeBin?: string
+  }
 }
 
 export interface MessagingBootstrapHandle {
@@ -77,6 +88,7 @@ export function createMessagingBootstrap(opts: MessagingBootstrapOptions): Messa
       nodeBin: opts.whatsapp.nodeBin,
       pairingMode: opts.whatsapp.pairingMode ?? 'qr',
     },
+    ...(opts.wechat ? { wechat: { workerEntry: opts.wechat.workerEntry, nodeBin: opts.wechat.nodeBin } } : {}),
     publishEvent: (channel, target, ...args) => {
       publisher?.(channel, target, ...args)
     },
