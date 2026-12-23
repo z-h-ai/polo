@@ -52,6 +52,8 @@
     "./docs": "./src/docs/index.ts",
     "./docs/doc-links": "./src/docs/doc-links.ts",
     "./config/types": "./src/config/types.ts",
+    "./connectors": "./src/connectors/index.ts",
+    "./connectors/storage": "./src/connectors/storage.ts",
     "./credentials": "./src/credentials/index.ts",
     "./credentials/insufficient-credit-codes": "./src/credentials/insufficient-credit-codes.ts",
     "./credentials/managed-billing-observation": "./src/credentials/managed-billing-observation.ts",
