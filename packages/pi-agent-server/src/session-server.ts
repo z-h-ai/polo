@@ -148,6 +148,13 @@ interface InitMessage {
   customModels?: Array<string | { id: string; contextWindow?: number; supportsImages?: boolean; thinkingFamily?: ThinkingFamily }>;
   piAuth?: { provider: string; credential: PiCredential };
   credentialProxy?: { baseUrl: string; capability: string };
+  /**
+   * POO-488 review P0-1: explicit managed-search marker derived upstream from
+   * the managed fact (managedBilling). A credential proxy alone does NOT mean
+   * managed search — CLI self-supplied-key turns carry a passthrough proxy
+   * and must keep provider-native search.
+   */
+  managedSearch?: boolean;
   credentialIsolation?: boolean;
   toolExecutionPolicy?: ToolExecutionPolicy;
   enableFileSandboxTools?: boolean;
@@ -655,6 +662,7 @@ async function ensureSession(): Promise<AgentSession> {
 
   // Build tools: coding tools + web tools wrapped with permission hooks + proxy tools.
   // Search provider is selected based on the user's LLM connection:
+  //   - Managed turns (managedSearch flag) → gateway managed search channels
   //   - OpenAI/OpenRouter → Responses API built-in web_search
   //   - ChatGPT Plus (openai-codex) → ChatGPT backend responses endpoint
   //   - Google → Gemini API with googleSearch grounding
@@ -664,13 +672,13 @@ async function ensureSession(): Promise<AgentSession> {
   // are used without recreating the session.
   const searchProvider = {
     get name() {
-      return resolveSearchProvider(initConfig?.piAuth, initConfig?.credentialProxy).name;
+      return resolveSearchProvider(initConfig?.piAuth, initConfig?.credentialProxy, initConfig?.managedSearch).name;
     },
     // POO-488: intra-provider degradation notes (primary→backup channel) ride
     // on the resolved provider and are forwarded to the tool's output text.
     lastSearchNote: undefined as string | undefined,
     async search(query: string, count: number, recency?: SearchRecency) {
-      const provider = resolveSearchProvider(initConfig?.piAuth, initConfig?.credentialProxy);
+      const provider = resolveSearchProvider(initConfig?.piAuth, initConfig?.credentialProxy, initConfig?.managedSearch);
       const results = await provider.search(query, count, recency);
       searchProvider.lastSearchNote = provider.lastSearchNote;
       return results;

@@ -1236,6 +1236,7 @@ export class PiAgent extends BaseAgent {
       workspaceId: this.config.workspace.id,
       piAuth: proxyAuth.piAuth,
       credentialProxy: proxyAuth.credentialProxy,
+      managedSearch: proxyAuth.managedSearch,
       credentialIsolation: this.sessionStorage.owner === 'cli',
       toolExecutionPolicy: this.managedFileOnly ? 'managed-file-only' : undefined,
       baseUrl: runtime.baseUrl,
@@ -1780,6 +1781,15 @@ export class PiAgent extends BaseAgent {
     apiKey: string;
     piAuth: Awaited<ReturnType<PiAgent['getPiAuth']>>;
     credentialProxy?: { baseUrl: string; capability: string };
+    /**
+     * POO-488 review P0-1: the credential proxy ALONE does not mean managed
+     * search. CLI self-supplied-key turns also get a passthrough proxy (no
+     * managedPolicy), which only admits the model routes — routing their
+     * search through the gateway's managed channels would break provider-
+     * native search. Managed search is derived from the managed fact itself
+     * (managedBilling present), never from the proxy shape.
+     */
+    managedSearch?: boolean;
   }> {
     if (this.sessionStorage.owner !== 'cli' && !this.config.managedBilling) {
       return { apiKey: legacyApiKey || '', piAuth };
@@ -1846,6 +1856,7 @@ export class PiAgent extends BaseAgent {
         baseUrl: this.invocationCredentialProxy.url,
         capability,
       },
+      managedSearch: !!this.config.managedBilling,
     };
   }
 
