@@ -19,7 +19,37 @@ const schema = Type.Object({
       maximum: 10,
     }),
   ),
+  recency: Type.Optional(
+    Type.Union(
+      [
+        Type.Literal('oneDay'),
+        Type.Literal('oneWeek'),
+        Type.Literal('oneMonth'),
+        Type.Literal('oneYear'),
+      ],
+      {
+        description:
+          'Restrict results to a recent time window: oneDay, oneWeek, oneMonth, or oneYear. Use for time-sensitive queries (news, releases, recent changes).',
+      },
+    ),
+  ),
 });
+
+/** POO-488 review P2-5: hard cap per result description so one bloated
+ * snippet cannot crowd out the rest of the payload. */
+const MAX_DESCRIPTION_CHARS = 500;
+
+function formatResultRow(result: WebSearchResult, index: number): string {
+  const description = result.description.length > MAX_DESCRIPTION_CHARS
+    ? `${result.description.slice(0, MAX_DESCRIPTION_CHARS - 1)}…`
+    : result.description;
+  const line = `${index + 1}. **${result.title}**\n   ${result.url}\n   ${description}`;
+  const meta: string[] = [];
+  if (result.date) meta.push(`date: ${result.date}`);
+  if (result.siteName) meta.push(`site: ${result.siteName}`);
+  if (result.authority !== undefined) meta.push(`authority: ${result.authority}`);
+  return meta.length > 0 ? `${line}\n   ${meta.join(' | ')}` : line;
+}
 
 function formatResults(
   query: string,
@@ -27,12 +57,7 @@ function formatResults(
   results: WebSearchResult[],
   note?: string,
 ) {
-  const formatted = results
-    .map(
-      (r, i) =>
-        `${i + 1}. **${r.title}**\n   ${r.url}\n   ${r.description}`,
-    )
-    .join('\n\n');
+  const formatted = results.map(formatResultRow).join('\n\n');
 
   const noteText = note ? `${note}\n\n` : '';
 
@@ -53,6 +78,19 @@ function formatErrorSnippet(message: string, max = 180): string {
   return compact.length > max ? `${compact.slice(0, max - 1)}…` : compact;
 }
 
+/**
+ * POO-488 review P1-D: a recency request served by a provider that cannot
+ * filter by time must say so instead of implying fresh results.
+ */
+function recencyNotAppliedNote(providerName: string): string {
+  return `The requested time window could not be applied: ${providerName} does not support recency filtering.`;
+}
+
+function joinNotes(...notes: Array<string | undefined>): string | undefined {
+  const merged = notes.filter((note): note is string => !!note).join(' ');
+  return merged.length > 0 ? merged : undefined;
+}
+
 export function createSearchTool(
   provider: WebSearchProvider,
   fallbackProvider: WebSearchProvider = new DDGSearchProvider(),
@@ -61,29 +99,40 @@ export function createSearchTool(
     name: 'web_search',
     label: 'Web Search',
     description:
-      'Search the web for current information. Returns titles, URLs, and snippets. Use for current information, documentation lookups, or fact-checking.',
+      'Search the web for current information. Returns titles, URLs, and snippets, plus publication date, site name, and authority when available. Use for current information, documentation lookups, or fact-checking.',
     promptSnippet:
-      'Use web_search for up-to-date information, documentation lookups, or fact-checking. Returns titles, URLs, and snippets. Accepts a query string and optional count (1-10).',
+      'Use web_search for up-to-date information, documentation lookups, or fact-checking. Returns titles, URLs, and snippets (with date/site/authority when available). Accepts a query string, an optional count (1-10), and an optional recency window (oneDay, oneWeek, oneMonth, oneYear) for time-sensitive queries.',
     parameters: schema,
     async execute(toolCallId, params) {
-      const { query } = params;
+      const { query, recency } = params;
       const count = Math.max(1, Math.min(10, params.count ?? 5));
 
       try {
-        const results = await provider.search(query, count);
-        return formatResults(query, provider.name, results);
+        // POO-488 review P2-6: the degradation note rides the search outcome
+        // itself (per call) — no mutable shared slot between tool executions.
+        const { results, note } = await provider.search(query, count, recency);
+        const recencyNote = recency && provider.supportsRecency === false
+          ? recencyNotAppliedNote(provider.name)
+          : undefined;
+        return formatResults(query, provider.name, results, joinNotes(note, recencyNote));
       } catch (err) {
         const primaryMsg = err instanceof Error ? err.message : String(err);
 
         const canFallback = provider.name !== fallbackProvider.name;
         if (canFallback) {
           try {
-            const fallbackResults = await fallbackProvider.search(query, count);
+            const { results: fallbackResults } = await fallbackProvider.search(query, count);
+            const fallbackRecencyNote = recency && fallbackProvider.supportsRecency === false
+              ? recencyNotAppliedNote(fallbackProvider.name)
+              : undefined;
             return formatResults(
               query,
               fallbackProvider.name,
               fallbackResults,
-              `Primary search provider (${provider.name}) failed (${formatErrorSnippet(primaryMsg)}), automatically fell back to ${fallbackProvider.name}.`,
+              joinNotes(
+                `Primary search provider (${provider.name}) failed (${formatErrorSnippet(primaryMsg)}), automatically fell back to ${fallbackProvider.name}.`,
+                fallbackRecencyNote,
+              ),
             );
           } catch (fallbackErr) {
             const fallbackMsg = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);

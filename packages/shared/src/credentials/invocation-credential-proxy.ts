@@ -491,7 +491,7 @@ export async function startInvocationCredentialProxy(
     try {
       if (options.managedPolicy && (request.headers.host !== expectedHost || request.headers.origin !== undefined
         || request.rawHeaders.filter((_, i) => i % 2 === 0 && request.rawHeaders[i]!.toLowerCase() === 'host').length !== 1
-        || (request.url !== '/v1/chat/completions' && request.url !== '/v1/images/generations') || request.method !== 'POST')) throw new Error('POLO_MANAGED_REQUEST_REJECTED')
+        || (request.url !== '/v1/chat/completions' && request.url !== '/v1/images/generations' && request.url !== '/v1/tools/search') || request.method !== 'POST')) throw new Error('POLO_MANAGED_REQUEST_REJECTED')
       options.assertExecutionCurrent?.()
       const upstreamUrl = resolveUpstreamUrl(
         targetSnapshot.upstreamBaseUrl,
@@ -499,11 +499,15 @@ export async function startInvocationCredentialProxy(
       )
       let body: Buffer | undefined
       let requestedModel: string | undefined
-      let requestKind: 'text' | 'image' | undefined
+      let requestKind: 'text' | 'image' | 'search' | undefined
       const headers = buildUpstreamHeaders(request, capability, targetSnapshot)
       if (options.billing) {
         const parsed = await readManagedRequest(request, upstreamUrl)
-        if (options.managedPolicy && !options.managedPolicy.allowedModels.includes(parsed.model)) throw new Error('POLO_MODEL_NOT_ALLOWED')
+        // Search pseudo-models (e.g. deepseek-web-search) select a gateway
+        // channel + fixed price, never a chat model: the search branch of
+        // readManagedRequest already constrains the name to the *-web-search
+        // shape, and the gateway quote stays fail-closed on unknown names.
+        if (options.managedPolicy && parsed.requestKind !== 'search' && !options.managedPolicy.allowedModels.includes(parsed.model)) throw new Error('POLO_MODEL_NOT_ALLOWED')
         body = parsed.body
         requestedModel = parsed.model
         requestKind = parsed.requestKind

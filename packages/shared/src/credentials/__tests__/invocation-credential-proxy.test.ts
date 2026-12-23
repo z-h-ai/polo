@@ -753,3 +753,68 @@ describe('POO-439: the proxy-generated in-flight-limit 409 tells the model SDK n
     expect(relayed.headers['x-should-retry']).toBeUndefined()
   })
 })
+
+describe('POO-488: the managed route whitelist admits /v1/tools/search', () => {
+  it('admits the search route with a search pseudo-model and still rejects sibling paths and chat misuse', async () => {
+    let upstreamContacts = 0
+    let upstreamPath = ''
+    const upstream = await startUpstream((request, response) => {
+      upstreamContacts += 1
+      upstreamPath = request.url || ''
+      request.resume()
+      response.setHeader('content-type', 'application/json')
+      response.end(JSON.stringify({ data: [{ url: 'https://example.com/r' }] }))
+    })
+    const proxy = await startInvocationCredentialProxy(
+      {
+        upstreamBaseUrl: upstream,
+        credential: 'managed-real-secret',
+        credentialHeaders: [{ name: 'authorization', format: 'bearer' }],
+      },
+      {
+        // Only the chat model is allowlisted: the search pseudo-model must
+        // pass through the search-kind exemption, nothing else.
+        managedPolicy: { allowedModels: ['polo-chat-model'] },
+        billing: {
+          async beforeSend() {
+            return {
+              providerCorrelation: { header: 'X-Polo-Request-Id', nonce: 'e'.repeat(32) },
+              assertCurrent() {},
+              async stage() {},
+              async settle() {},
+            }
+          },
+        },
+      },
+    )
+    proxies.push(proxy)
+
+    const post = (path: string, body: unknown) => fetch(`${proxy.url}${path}`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${proxy.capability}`, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+
+    const admitted = await post('/v1/tools/search', {
+      model: 'deepseek-web-search',
+      payload: { query: 'q', count: 5, need_content: false },
+    })
+    expect(admitted.status).toBe(200)
+    await admitted.arrayBuffer()
+    expect(upstreamContacts).toBe(1)
+    expect(upstreamPath).toBe('/v1/tools/search')
+
+    // A sibling tool path never reaches the upstream.
+    const sibling = await post('/v1/tools/other', { model: 'deepseek-web-search', payload: { query: 'q' } })
+    expect(sibling.status).toBe(502)
+    await sibling.arrayBuffer()
+    expect(upstreamContacts).toBe(1)
+
+    // The search-kind exemption stays scoped: the pseudo-model on the chat
+    // route is still outside the chat-model allowlist.
+    const chatWithPseudoModel = await post('/v1/chat/completions', { model: 'deepseek-web-search', messages: [] })
+    expect(chatWithPseudoModel.status).toBe(502)
+    await chatWithPseudoModel.arrayBuffer()
+    expect(upstreamContacts).toBe(1)
+  })
+})

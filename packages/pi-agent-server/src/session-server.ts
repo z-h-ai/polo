@@ -93,6 +93,7 @@ import { getDefaultSummarizationModel } from '../../shared/src/config/models.ts'
 import { createWebFetchTool } from './tools/web-fetch.ts';
 import { resolveSearchProvider } from './tools/search/resolve-provider.ts';
 import { createSearchTool } from './tools/search/create-search-tool.ts';
+import type { SearchRecency } from './tools/search/types.ts';
 import { allowPoloAiMetadataProperties, stripPoloAiMetadata } from './polo-ai-metadata-schema.ts';
 import { applySystemPromptOverride } from './system-prompt-override.ts';
 import { sanitizeShellToolInput } from '../../shared/src/agent/tool-env-sanitizer.ts';
@@ -147,6 +148,13 @@ interface InitMessage {
   customModels?: Array<string | { id: string; contextWindow?: number; supportsImages?: boolean; thinkingFamily?: ThinkingFamily }>;
   piAuth?: { provider: string; credential: PiCredential };
   credentialProxy?: { baseUrl: string; capability: string };
+  /**
+   * POO-488 review P0-1: explicit managed-search marker derived upstream from
+   * the managed fact (managedBilling). A credential proxy alone does NOT mean
+   * managed search — CLI self-supplied-key turns carry a passthrough proxy
+   * and must keep provider-native search.
+   */
+  managedSearch?: boolean;
   credentialIsolation?: boolean;
   toolExecutionPolicy?: ToolExecutionPolicy;
   enableFileSandboxTools?: boolean;
@@ -654,6 +662,7 @@ async function ensureSession(): Promise<AgentSession> {
 
   // Build tools: coding tools + web tools wrapped with permission hooks + proxy tools.
   // Search provider is selected based on the user's LLM connection:
+  //   - Managed turns (managedSearch flag) → gateway managed search channels
   //   - OpenAI/OpenRouter → Responses API built-in web_search
   //   - ChatGPT Plus (openai-codex) → ChatGPT backend responses endpoint
   //   - Google → Gemini API with googleSearch grounding
@@ -663,10 +672,13 @@ async function ensureSession(): Promise<AgentSession> {
   // are used without recreating the session.
   const searchProvider = {
     get name() {
-      return resolveSearchProvider(initConfig?.piAuth, initConfig?.credentialProxy).name;
+      return resolveSearchProvider(initConfig?.piAuth, initConfig?.credentialProxy, initConfig?.managedSearch).name;
     },
-    async search(query: string, count: number) {
-      return resolveSearchProvider(initConfig?.piAuth, initConfig?.credentialProxy).search(query, count);
+    // POO-488 review P2-6: degradation notes ride the search outcome itself,
+    // so this wrapper is a pure pass-through — no mutable shared note slot.
+    async search(query: string, count: number, recency?: SearchRecency) {
+      return resolveSearchProvider(initConfig?.piAuth, initConfig?.credentialProxy, initConfig?.managedSearch)
+        .search(query, count, recency);
     },
   };
   const managed = initConfig.toolExecutionPolicy === 'managed-file-only';

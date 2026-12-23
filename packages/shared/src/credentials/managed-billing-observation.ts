@@ -48,6 +48,12 @@ const IMAGE_GEN_ALLOWED_KEYS = new Set([
 ])
 const MAX_INLINE_IMAGE_BYTES = 4 * 1024 * 1024
 const MAX_CHAT_INLINE_IMAGES = 8
+/** POO-488: managed search requests carry exactly a pseudo-model and the
+ * provider-native payload object the gateway forwards verbatim. */
+const SEARCH_ALLOWED_KEYS = new Set(['model', 'payload'])
+/** POO-488 review P2-2: pseudo-model grammar mirrored from the admin side. */
+const SEARCH_PSEUDO_MODEL_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*-web-search$/
+const MAX_SEARCH_PAYLOAD_BYTES = 16 * 1024
 /** Text block replacing each pruned oldest inline image; exported for tests. */
 export const PRUNED_INLINE_IMAGE_PLACEHOLDER = `An earlier image was omitted to keep this request within the most recent ${MAX_CHAT_INLINE_IMAGES} inline images.`
 const MAX_IMAGE_GEN_REFERENCES = 4
@@ -81,11 +87,12 @@ function isAllowedInlineImageUrlBlock(row: Record<string, unknown>): boolean {
 export async function readManagedRequest(
   request: IncomingMessage,
   upstream: URL,
-): Promise<{ body: Buffer; model: string; requestBounds: BillingRequestBounds; requestKind: 'text' | 'image' }> {
+): Promise<{ body: Buffer; model: string; requestBounds: BillingRequestBounds; requestKind: 'text' | 'image' | 'search' }> {
   const isChat = upstream.pathname.endsWith('/chat/completions')
   const isImage = upstream.pathname.endsWith('/images/generations')
-  if (request.method !== 'POST' || (!isChat && !isImage) || upstream.search) {
-    throw new Error('Managed billing requires OpenAI chat completions or image generations')
+  const isSearch = upstream.pathname.endsWith('/v1/tools/search')
+  if (request.method !== 'POST' || (!isChat && !isImage && !isSearch) || upstream.search) {
+    throw new Error('Managed billing requires OpenAI chat completions, image generations, or tool search')
   }
   const chunks: Buffer[] = []; let bytes = 0
   for await (const chunk of request) {
@@ -130,6 +137,26 @@ export async function readManagedRequest(
       bodySha256: createHash('sha256').update(wire).digest('hex'),
     }
     return { model: body.model, body: wire, requestBounds, requestKind: 'image' }
+  }
+  if (isSearch) {
+    // POO-488: the pseudo-model selects a gateway channel and a fixed price;
+    // the provider-native payload object is forwarded verbatim. The text
+    // branch's include_usage/max_tokens rewriting and inline-image pruning do
+    // not apply here — the request shape is already bounded by this whitelist.
+    if (Object.keys(body).some(key => !SEARCH_ALLOWED_KEYS.has(key))) {
+      throw new Error('Managed search request contains unsupported field')
+    }
+    if (!SEARCH_PSEUDO_MODEL_RE.test(body.model)) throw new Error('Managed search model is invalid')
+    if (!body.payload || typeof body.payload !== 'object' || Array.isArray(body.payload)) throw new Error('Managed search payload is required')
+    if (Buffer.byteLength(JSON.stringify(body.payload)) > MAX_SEARCH_PAYLOAD_BYTES) throw new Error('Managed search payload exceeds bounded input')
+    const wire = Buffer.from(JSON.stringify(body))
+    if (wire.length > MAX_MANAGED_REQUEST_BYTES) throw new Error('Managed request exceeds bounded input')
+    const requestBounds: BillingRequestBounds = {
+      kind: 'search',
+      model: body.model,
+      bodySha256: createHash('sha256').update(wire).digest('hex'),
+    }
+    return { model: body.model, body: wire, requestBounds, requestKind: 'search' }
   }
   if (body.stream) body.stream_options = { ...body.stream_options, include_usage: true }
   // Hosted text/vision requests carry a finite output limit on the actual wire.
@@ -213,7 +240,7 @@ export class ManagedBillingObservation {
   constructor(
     upstream: IncomingMessage,
     private readonly requestModel?: string,
-    private readonly requestKind?: 'text' | 'image',
+    private readonly requestKind?: 'text' | 'image' | 'search',
   ) {
     // The billing identity is the model on the actual admitted HTTP request.
     // A provider's dated/version label is separate metadata, never an alias
@@ -282,6 +309,25 @@ export class ManagedBillingObservation {
     } catch { /* Invalid wire data cannot become provider-final usage. */ }
   }
   result(ended: boolean): ManagedBillingResult {
+    if (this.requestKind === 'search') {
+      // POO-488 (review P2-1): fixed-price search — the success fact is
+      // transport-level ONLY (2xx + complete + bounded), aligned with the
+      // gateway's own billing verdict; body content is never re-judged here.
+      // Token counts stay zero; no per-token accounting exists. Error
+      // statuses and interruptions stay unknown.
+      const statusOk = this.httpStatus >= 200 && this.httpStatus < 300
+      const providerFinal = statusOk && ended && !this.invalid
+      return {
+        inputTokens: 0,
+        outputTokens: 0,
+        requestKind: 'search',
+        ...(providerFinal ? { provenance: 'provider_final' as const } : {}),
+        ...(this.model ? { actualModel: this.model } : {}),
+        providerObservation: this.providerObservation,
+        outputDisposition: providerFinal ? 'usable' : 'unknown',
+        terminalReason: ended ? 'transport_complete' : 'transport_interrupted',
+      }
+    }
     if (this.requestKind === 'image') {
       const providerFinal = this.httpStatus >= 200 && this.httpStatus < 300 && this.parsedJsonValid && ended && !this.invalid
       return {

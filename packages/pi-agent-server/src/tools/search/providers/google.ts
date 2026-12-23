@@ -6,7 +6,7 @@
  * calling in the same request, so this runs as a side-call.
  */
 
-import type { WebSearchProvider, WebSearchResult } from '../types.ts';
+import type { WebSearchOutcome, WebSearchProvider, WebSearchResult } from '../types.ts';
 
 const GROUNDING_MODEL = 'gemini-2.5-flash';
 const API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
@@ -24,12 +24,15 @@ interface GroundingMetadata {
 export class GoogleSearchProvider implements WebSearchProvider {
   name = 'Google';
 
+  /** POO-488 review P1-D: grounding requests carry no time filter here. */
+  supportsRecency = false;
+
   constructor(
     private apiKey: string,
     private apiBase: string = API_BASE,
   ) {}
 
-  async search(query: string, count: number): Promise<WebSearchResult[]> {
+  async search(query: string, count: number): Promise<WebSearchOutcome> {
     const url = `${this.apiBase.replace(/\/$/, '')}/${GROUNDING_MODEL}:generateContent`;
     const response = await fetch(url, {
       method: 'POST',
@@ -68,20 +71,24 @@ export class GoogleSearchProvider implements WebSearchProvider {
     ) || [];
 
     if (chunks.length > 0) {
-      return chunks.slice(0, count).map((c) => ({
-        title: c.web!.title || c.web!.uri!,
-        url: c.web!.uri!,
-        description: '',
-      }));
+      return {
+        results: chunks.slice(0, count).map((c) => ({
+          title: c.web!.title || c.web!.uri!,
+          url: c.web!.uri!,
+          description: '',
+        })),
+      };
     }
 
     // Fallback: return the grounded text as a single result
-    return [
-      {
-        title: `Search results for "${query}"`,
-        url: '',
-        description: text.slice(0, 500),
-      },
-    ];
+    return {
+      results: [
+        {
+          title: `Search results for "${query}"`,
+          url: '',
+          description: text.slice(0, 500),
+        },
+      ],
+    };
   }
 }

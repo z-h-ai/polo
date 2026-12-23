@@ -41,7 +41,10 @@ for (const outcome of ['no_charge', 'pending', 'lost', 'mismatch', 'malformed'] 
       }) as unknown as typeof fetch
       const coordinator = new AssistantBillingCoordinator(outbox, () => ({
         start: async (_scope, input) => client.startAssistantRun('controlled-token', input),
-        admit: async (_scope, originalRun, input) => client.admitAppRequest('controlled-token', originalRun, input),
+        // POO-488: the in-memory admission type carries the widened search
+        // bounds ahead of the generated admin contract copy regen; this test
+        // only ever sends a text admission, so the bridge is type-level only.
+        admit: async (_scope, originalRun, input) => client.admitAppRequest('controlled-token', originalRun, input as Parameters<AdminClient['admitAppRequest']>[2]),
         finish: async (original, originalRun, input) => {
           expect(original).toEqual(scope); expect(originalRun).toBe(runId)
           finishResult = await client.finishAppRun('controlled-token', originalRun, input)

@@ -46,7 +46,7 @@ describe('ResponsesApiSearchProvider', () => {
       apiBase: 'https://api.openai.com/v1',
       apiKey: 'sk-test',
     });
-    const results = await provider.search('polo ai', 5);
+    const { results } = await provider.search('polo ai', 5);
 
     expect(calledUrl).toBe('https://api.openai.com/v1/responses');
     expect(calledBody.model).toBe('gpt-4o-mini');
@@ -95,7 +95,7 @@ describe('ResponsesApiSearchProvider', () => {
 
     expect(provider.name).toBe('OpenRouter');
 
-    const results = await provider.search('test', 5);
+    const { results } = await provider.search('test', 5);
 
     expect(calledUrl).toBe('https://openrouter.ai/api/v1/responses');
     expect(calledBody.model).toBe('openai/gpt-4o-mini');
@@ -131,7 +131,7 @@ describe('ResponsesApiSearchProvider', () => {
       apiBase: 'https://api.openai.com/v1',
       apiKey: 'sk-test',
     });
-    const results = await provider.search('craft', 2);
+    const { results } = await provider.search('craft', 2);
 
     expect(results).toHaveLength(2);
     expect(results.map((r) => r.url)).toEqual(['https://1.com', 'https://2.com']);
@@ -156,7 +156,7 @@ describe('ResponsesApiSearchProvider', () => {
       apiBase: 'https://api.openai.com/v1',
       apiKey: 'sk-test',
     });
-    const results = await provider.search('craft', 5);
+    const { results } = await provider.search('craft', 5);
 
     expect(results).toHaveLength(1);
     expect(results[0]?.title).toContain('Search results for');
