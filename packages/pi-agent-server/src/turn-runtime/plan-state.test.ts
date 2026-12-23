@@ -9,6 +9,7 @@ import {
   predictPlanAction,
   reopenFailedPlanItems,
   renderPlanItemLines,
+  resolveVerificationOutcome,
   type PlanStateInput,
 } from './plan-state.ts';
 // TS2459 fix (review): plan-state.ts only IMPORTS PlanItem (from the protocol
@@ -295,6 +296,61 @@ describe('POO-481 U1 — verification reopen (plan §3)', () => {
     const opened = reopenFailedPlanItems([item('t1', 'redo me', 'completed', true)], new Set(['t1']));
     const redone = applyTodoSnapshot({ items: opened.items, nextSeq: 2 }, [todo('redo me', 'completed', { id: 't1' })]);
     expect(redone.ok && redone.newlyCompleted).toBe(1);
+  });
+});
+
+describe('POO-481 U3 — verification verdict strict parse (plan §3 核验)', () => {
+  const items = [item('t1', 'done a', 'completed'), item('t2', 'done b', 'completed')];
+
+  it('overall passed + every list id exactly once with passed → passed', () => {
+    expect(resolveVerificationOutcome(
+      { overall: 'passed', items: [{ id: 't1', passed: true }, { id: 't2', passed: true }], summary: 'ok' },
+      items,
+    )).toEqual({ kind: 'passed' });
+  });
+
+  it('an item with passed:false fails, carrying its note; passed ids stay out', () => {
+    const outcome = resolveVerificationOutcome(
+      { overall: 'failed', items: [{ id: 't1', passed: true }, { id: 't2', passed: false, note: 'file missing' }] },
+      items,
+    );
+    expect(outcome).toEqual({
+      kind: 'failed',
+      failedIds: ['t2'],
+      failed: [{ id: 't2', content: 'done b', note: 'file missing' }],
+    });
+  });
+
+  it('overall failed with no failed entry → error (treated as passed per plan §3)', () => {
+    expect(resolveVerificationOutcome(
+      { overall: 'failed', items: [{ id: 't1', passed: true }, { id: 't2', passed: true }] },
+      items,
+    )).toEqual({ kind: 'error' });
+  });
+
+  it('a missing or duplicated list id breaks the strict structure', () => {
+    // Missing t2: not passed; no failed entry → error.
+    expect(resolveVerificationOutcome({ overall: 'passed', items: [{ id: 't1', passed: true }] }, items))
+      .toEqual({ kind: 'error' });
+    // Duplicate t1: not passed; but t2 passed:false is still the failed item.
+    expect(resolveVerificationOutcome(
+      { overall: 'passed', items: [{ id: 't1', passed: true }, { id: 't1', passed: true }, { id: 't2', passed: false }] },
+      items,
+    )).toEqual({ kind: 'failed', failedIds: ['t2'], failed: [{ id: 't2', content: 'done b' }] });
+    // Extra unknown id → structure broken, no failed entry → error.
+    expect(resolveVerificationOutcome(
+      { overall: 'passed', items: [{ id: 't1', passed: true }, { id: 't2', passed: true }, { id: 't9', passed: true }] },
+      items,
+    )).toEqual({ kind: 'error' });
+  });
+
+  it('malformed verdicts are errors: non-object, missing items array, bad entry shapes', () => {
+    expect(resolveVerificationOutcome(null, items)).toEqual({ kind: 'error' });
+    expect(resolveVerificationOutcome('passed', items)).toEqual({ kind: 'error' });
+    expect(resolveVerificationOutcome({ overall: 'passed' }, items)).toEqual({ kind: 'error' });
+    expect(resolveVerificationOutcome({ overall: 'passed', items: ['nope'] }, items)).toEqual({ kind: 'error' });
+    expect(resolveVerificationOutcome({ overall: 'passed', items: [{ id: 't1' }] }, items)).toEqual({ kind: 'error' });
+    expect(resolveVerificationOutcome({ overall: 'passed', items: [{ id: 't1', passed: 'yes' }] }, items)).toEqual({ kind: 'error' });
   });
 });
 

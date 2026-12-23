@@ -86,6 +86,8 @@ describe('POO-479 unit 3 — nine-row verdict table (plan §3 每步判定)', ()
     expect(zeroAutoCounters()).toEqual({
       continuations: 0, thinkingRetries: 0, emptyRetries: 0, toolBlocks: 0,
       limitDowngrades: 0, overflowResends: 0, compactions: 0, segments: 0,
+      // POO-481 (plan §4): the plan continuation loop's reminder counter.
+      planNudges: 0,
     });
   });
 });

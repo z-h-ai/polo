@@ -633,6 +633,10 @@ export class PiEventAdapter extends BaseEventAdapter {
             overflowResends: endEvent.auto?.overflowResends ?? 0,
             compactions: endEvent.auto?.compactions ?? 0,
             segments: endEvent.auto?.segments ?? 0,
+            // POO-481 (plan §4): the plan continuation loop's hidden
+            // keep-going reminders this turn. The main process' aggregation
+            // (turnTimingRetries) picks it up from here.
+            planNudges: endEvent.auto?.planNudges ?? 0,
           },
           reasons: Array.isArray(endEvent.reasons) ? endEvent.reasons.map(String) : [],
         };

@@ -14,8 +14,11 @@ import { planItemMarker } from './plan-state.ts';
 /** Fixed customType of every worker-injected reminder entry. */
 export const TURN_REMINDER_CUSTOM_TYPE = 'polo.turn-reminder';
 
-/** `details.kind` of a reminder entry — the wire tests assert these verbatim. */
-export type TurnReminderKind = 'continue' | 'thinking-retry' | 'empty-retry';
+/** `details.kind` of a reminder entry — the wire tests assert these verbatim. POO-481 (plan §8) adds the three plan kinds (their texts are BUILT per send below). */
+export type TurnReminderKind = 'continue' | 'thinking-retry' | 'empty-retry' | 'plan-nudge' | 'plan-verify-failed' | 'plan-split';
+
+/** The three mechanical reminder kinds whose FIXED text lives in this map (plan reminders are built per send — see the plan §8 builders). */
+export type MechanicalReminderKind = 'continue' | 'thinking-retry' | 'empty-retry';
 
 /** Unit 6 — the text-continuation reminder (sent before every 续写 request). */
 export const CONTINUE_REMINDER_TEXT = [
@@ -42,7 +45,7 @@ export const EMPTY_RETRY_REMINDER_TEXT = [
   '</system-reminder>',
 ].join('\n');
 
-export const TURN_REMINDER_TEXTS: Record<TurnReminderKind, string> = {
+export const TURN_REMINDER_TEXTS: Record<MechanicalReminderKind, string> = {
   continue: CONTINUE_REMINDER_TEXT,
   'thinking-retry': THINKING_RETRY_REMINDER_TEXT,
   'empty-retry': EMPTY_RETRY_REMINDER_TEXT,

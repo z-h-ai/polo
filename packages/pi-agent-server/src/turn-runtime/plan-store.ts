@@ -13,8 +13,9 @@
  * store never holds main-owned data and its snapshots always carry empty
  * facts / writtenPaths).
  */
-import { applyTodoSnapshot, buildTodoToolResultText, type PlanStateInput } from './plan-state.ts';
-import type { PlanRecord } from '../../../shared/src/protocol/plan.ts';
+import { applyTodoSnapshot, buildTodoToolResultText, reopenFailedPlanItems, type PlanStateInput } from './plan-state.ts';
+import type { PlanItem, PlanRecord, PlanTraceRow } from '../../../shared/src/protocol/plan.ts';
+import { PLAN_LIMITS } from './params.ts';
 
 /** The objective is the user message of the turn that created the list (plan §2), bounded like the field cap. */
 const OBJECTIVE_MAX_CHARS = 2000;
@@ -66,6 +67,29 @@ export interface WorkerPlanStore {
     extra: { pauseReason?: PlanRecord['pauseReason']; stopReason?: PlanRecord['stopReason'] },
     turnId: string,
   ): void
+  /**
+   * U3 surface (plan §3 进展计数) — one autonomous-stop round accounting:
+   * progress (any item's FIRST completion in the round) resets the
+   * no-progress counter to 0; a no-progress round bumps it by 1 (capped at
+   * PLAN_LIMITS.noProgressRounds). Returns the new count; emits an update
+   * only when the value changed.
+   */
+  countNoProgressRound(progressed: boolean, turnId: string): number
+  /**
+   * U3 surface (plan §3 核验不通过) — a failed verification: the failed steps
+   * reopen to pending AND lose their credit (so redoing them counts as
+   * progress again), verificationFailures +1 and noProgressRounds +1 (the
+   * failed round made no progress). Emits its own update.
+   */
+  reopenVerificationFailures(
+    failedIds: readonly string[],
+    turnId: string,
+  ): { items: PlanItem[]; reopened: number }
+  /**
+   * U3 surface (plan §2 trace) — append one bounded trace row (last
+   * PLAN_LIMITS.trace rows kept). No-op without a live record.
+   */
+  recordTrace(row: PlanTraceRow, turnId: string): void
 }
 
 /** Next seq for `t<n>` ids: one past the highest numeric suffix in the list (main-adopted lists can start anywhere). */
@@ -218,6 +242,43 @@ export function createPlanStore(deps: PlanStoreDeps): WorkerPlanStore {
       record.updatedAt = deps.now();
       record.turnId = turnId;
       debug(`status → ${status}`);
+      deps.emitUpdate({ record: { ...record } });
+    },
+
+    countNoProgressRound(progressed, turnId) {
+      if (record === null) return 0;
+      const next = progressed ? 0 : Math.min(record.noProgressRounds + 1, PLAN_LIMITS.noProgressRounds);
+      if (next === record.noProgressRounds) return next;
+      record.noProgressRounds = next;
+      record.revision += 1;
+      record.updatedAt = deps.now();
+      record.turnId = turnId;
+      debug(`noProgressRounds → ${next}`);
+      deps.emitUpdate({ record: { ...record } });
+      return next;
+    },
+
+    reopenVerificationFailures(failedIds, turnId) {
+      if (record === null) return { items: [], reopened: 0 };
+      const { items, reopened } = reopenFailedPlanItems(record.items, new Set(failedIds));
+      record.items = items;
+      record.verificationFailures += 1;
+      record.noProgressRounds = Math.min(record.noProgressRounds + 1, PLAN_LIMITS.noProgressRounds);
+      record.revision += 1;
+      record.updatedAt = deps.now();
+      record.turnId = turnId;
+      debug(`verification failed: reopened=${reopened}, verificationFailures=${record.verificationFailures}, noProgressRounds=${record.noProgressRounds}`);
+      deps.emitUpdate({ record: { ...record } });
+      return { items: [...record.items], reopened };
+    },
+
+    recordTrace(row, turnId) {
+      if (record === null) return;
+      record.trace = [...record.trace, row].slice(-PLAN_LIMITS.trace);
+      record.revision += 1;
+      record.updatedAt = deps.now();
+      record.turnId = turnId;
+      debug(`trace + ${row.kind}`);
       deps.emitUpdate({ record: { ...record } });
     },
   };

@@ -42,6 +42,13 @@ export const TURN_RUNTIME_FLAGS = {
    * continuation again instead of the split-to-list reminder.
    */
   splitToList: true,
+  /**
+   * POO-481 (plan §3/回滚): false = an all-done list ends the turn directly
+   * as completed — the independent verification (polo_plan_verify → U5's
+   * real query) never runs. The plan continuation loop feeds this to the
+   * four-state prediction (plan-state.predictPlanAction).
+   */
+  planVerification: true,
 }
 
 /**

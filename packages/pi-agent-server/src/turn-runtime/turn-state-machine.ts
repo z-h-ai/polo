@@ -53,12 +53,18 @@ export type TurnReason =
   /** Legacy exit (review I2): rejected at the FIFO entry, before its turn runtime existed. */
   | 'prompt_turn_rejected'
   /** Legacy exit (review I2): failed between admission and the turn runtime taking over. */
-  | 'runtime_setup_failed';
+  | 'runtime_setup_failed'
+  /** POO-481 (plan §3/§4): the list stopped after two no-progress self-stops (or failed verifications). */
+  | 'plan_no_progress'
+  /** POO-481 (plan §3/§4): the independent verification rejected the list. */
+  | 'plan_verify_failed';
 
 /**
  * The auto counters reported on every `polo_turn_end` (plan §3). Unit 3 only
  * ever increments limitDowngrades / overflowResends / compactions; the rest
- * stay zero until unit 6/7 wire the continuation paths.
+ * stay zero until unit 6/7 wire the continuation paths. POO-481 (plan §4)
+ * adds `planNudges` — the plan continuation loop's hidden keep-going reminder
+ * count (the nudge AND the verify-failed redo reminder).
  */
 export interface TurnAutoCounters {
   continuations: number;
@@ -69,6 +75,7 @@ export interface TurnAutoCounters {
   overflowResends: number;
   compactions: number;
   segments: number;
+  planNudges: number;
 }
 
 export function zeroAutoCounters(): TurnAutoCounters {
@@ -81,6 +88,7 @@ export function zeroAutoCounters(): TurnAutoCounters {
     overflowResends: 0,
     compactions: 0,
     segments: 0,
+    planNudges: 0,
   };
 }
 

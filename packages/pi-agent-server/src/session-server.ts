@@ -29,7 +29,7 @@ import { createPoloRetrySettingsManager } from './retry-policy.ts';
 import { createOutputLimitPolicy, installOutputLimitStream, type OutputLimitHooks, type OutputLimitPolicy } from './turn-runtime/output-limit.ts';
 import { DEFAULT_COMPACTION_RESERVE_TOKENS, createCompactionChain, runCompactionWithDeadline } from './turn-runtime/compaction.ts';
 import { CONTINUATION_LIMITS, zeroAutoCounters } from './turn-runtime/turn-state-machine.ts';
-import { createTurnRuntime, type TurnRuntime } from './turn-runtime/turn-runtime.ts';
+import { createTurnRuntime, type TurnRuntime, type TurnRuntimePlanDeps } from './turn-runtime/turn-runtime.ts';
 import { createToolTruncationGate, type ToolTruncationGate } from './turn-runtime/tool-truncation.ts';
 import { INCOMPLETE_TOOL_ARGS_RESULT } from './turn-runtime/reminders.ts';
 import { resolveTurnRuntimeParams } from './turn-runtime/params.ts';
@@ -397,15 +397,15 @@ function ensurePlanStore(): WorkerPlanStore {
 }
 
 /** One `polo_plan_update` on the `event` envelope, correlated to the active turn (plan §4). */
-function emitPlanUpdate(record: PlanRecord, supersededId?: string): void {
-  const turnId = activeTurnRuntime?.turnId;
-  if (typeof turnId !== 'string' || turnId.length === 0) {
+function emitPlanUpdate(record: PlanRecord, supersededId?: string, turnId?: string): void {
+  const effectiveTurnId = turnId ?? activeTurnRuntime?.turnId;
+  if (typeof effectiveTurnId !== 'string' || effectiveTurnId.length === 0) {
     debugLog('plan update without an active turn — dropped');
     return;
   }
   send({
     type: 'event',
-    canonicalTurnId: turnId,
+    canonicalTurnId: effectiveTurnId,
     event: {
       type: 'polo_plan_update',
       ...(supersededId !== undefined ? { supersededId } : {}),
@@ -422,6 +422,42 @@ function applyTodoThroughStore(entries: readonly unknown[]): { ok: boolean; text
     return { ok: false, text: 'Rejected — the task list is unavailable outside an active turn.' };
   }
   return ensurePlanStore().applySnapshot(entries, turnId);
+}
+
+/**
+ * POO-481 unit U3 (plan §4/§5) — the turn runtime's plan surface, wired to
+ * the worker plan store and the `polo_plan_verify` wire. The verify dep
+ * registers the resolver BEFORE emitting the request (the main process'
+ * `plan_verify_response` can only arrive after the request is on the wire,
+ * but registration-first makes the ordering airtight). U5 swaps the
+ * placeholder answering side in the main process; the wire shape stays.
+ */
+function planRuntimeDeps(turnId: string): TurnRuntimePlanDeps {
+  const store = ensurePlanStore();
+  return {
+    continuationActive: () =>
+      store.continuationActive()
+      && TURN_RUNTIME_FLAGS.autoContinue
+      && TURN_RUNTIME_FLAGS.planTool
+      && TURN_RUNTIME_FLAGS.planContinuation,
+    getRecord: () => store.getRecord(),
+    setStatus: (status, extra, tid) => store.setStatus(status, extra, tid),
+    countNoProgressRound: (progressed, tid) => store.countNoProgressRound(progressed, tid),
+    reopenVerificationFailures: (failedIds, tid) => store.reopenVerificationFailures(failedIds, tid),
+    recordTrace: (row, tid) => store.recordTrace(row, tid),
+    planVerify: requestId => new Promise<{ ok: boolean; verdict?: unknown; error?: string }>(resolve => {
+      pendingPlanVerifies.set(requestId, resolve);
+      send({
+        type: 'event',
+        canonicalTurnId: turnId,
+        event: { type: 'polo_plan_verify', requestId } as unknown as OutboundAgentEvent,
+      });
+    }),
+    emitFinalSnapshot: tid => {
+      const record = store.getRecord();
+      if (record) emitPlanUpdate(record, undefined, tid);
+    },
+  };
 }
 
 // Proxy tool definitions from main process — session tools are REPLACED
@@ -2027,6 +2063,10 @@ async function handleAdmittedPrompt(msg: Extract<InboundMessage, { type: 'prompt
       // POO-480 unit 7: the raise surface + the truncated-tool gate.
       outputLimitPolicy: mainSessionOutputLimitPolicy ?? undefined,
       toolTruncation: toolTruncationGate,
+      // POO-481 unit U3 (plan §4/§5): the plan continuation surface — the
+      // hold gate, the terminal-exit judgment, the per-segment budget and the
+      // verification wire all read the worker plan store through it.
+      plan: planRuntimeDeps(msg.canonicalTurnId),
       debug: turnRuntimeDebugLog,
     });
     activeTurnRuntime = runtime;

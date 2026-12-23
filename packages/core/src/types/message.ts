@@ -962,6 +962,8 @@ export type AgentEvent =
         overflowResends: number;
         compactions: number;
         segments: number;
+        /** POO-481 (plan §4): the plan continuation loop's hidden keep-going reminders this turn (nudges + redo reminders). */
+        planNudges: number;
       };
       reasons: string[];
     }

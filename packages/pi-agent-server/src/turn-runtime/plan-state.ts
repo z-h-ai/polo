@@ -314,6 +314,58 @@ export function predictPlanAction(
 }
 
 // ---------------------------------------------------------------------------
+// The independent verification verdict parser (plan §3/§6). U5's real query
+// produces the verdict on the main process side; the WORKER applies the
+// strict parse to the `plan_verify_response.verdict` to decide pass / fail /
+// error, so the same rules run on both ends of the wire. Pure.
+// ---------------------------------------------------------------------------
+
+export type PlanVerificationOutcome =
+  | { kind: 'passed' }
+  | { kind: 'failed'; failedIds: string[]; failed: Array<{ id: string; content: string; note?: string }> }
+  | { kind: 'error' };
+
+/**
+ * Strict verdict resolution (plan §3 核验): every list id appears EXACTLY
+ * once; `overall === 'passed'` AND every item passed → through. Anything
+ * else is NOT through, with the failed items being the `passed: false`
+ * entries — and when that set is EMPTY (structural violation, missing ids,
+ * unparseable verdict, overall==='failed' with no failed entry) the outcome
+ * is `error`, which the runtime treats as PASSED per the plan §3 ruling
+ * (写 diag，不卡用户).
+ */
+export function resolveVerificationOutcome(verdict: unknown, items: readonly PlanItem[]): PlanVerificationOutcome {
+  if (typeof verdict !== 'object' || verdict === null) return { kind: 'error' };
+  const shaped = verdict as { overall?: unknown; items?: unknown };
+  if (!Array.isArray(shaped.items)) return { kind: 'error' };
+  const entries = new Map<string, { passed: boolean; note?: string }>();
+  let structureOk = true;
+  for (const raw of shaped.items) {
+    if (typeof raw !== 'object' || raw === null) { structureOk = false; continue; }
+    const entry = raw as { id?: unknown; passed?: unknown; note?: unknown };
+    if (typeof entry.id !== 'string' || typeof entry.passed !== 'boolean') { structureOk = false; continue; }
+    if (entries.has(entry.id)) { structureOk = false; continue; } // 恰好出现一次
+    entries.set(entry.id, {
+      passed: entry.passed,
+      ...(typeof entry.note === 'string' && entry.note.length > 0 ? { note: entry.note } : {}),
+    });
+  }
+  const failed = items.filter(item => entries.get(item.id)?.passed === false);
+  const wellFormed = items.every(item => entries.has(item.id)) && entries.size === items.length;
+  const passed = structureOk && wellFormed && shaped.overall === 'passed' && failed.length === 0;
+  if (passed) return { kind: 'passed' };
+  if (failed.length === 0) return { kind: 'error' }; // 不通过但没有明确失败项 → 按出错（plan §3）
+  return {
+    kind: 'failed',
+    failedIds: failed.map(item => item.id),
+    failed: failed.map(item => {
+      const note = entries.get(item.id)!.note;
+      return { id: item.id, content: item.content, ...(note !== undefined ? { note } : {}) };
+    }),
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Verification reopen (plan §3): failed steps go back to pending AND lose
 // their credit, so redoing them counts as progress again. Passed steps stay
 // completed and credited.
