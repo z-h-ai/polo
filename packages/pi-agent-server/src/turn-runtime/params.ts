@@ -27,6 +27,36 @@ export const TURN_RUNTIME = {
   drainDeadlineMs: 10_000,
   /** Deadline for one explicit compaction operation. */
   compactionDeadlineMs: 300_000,
+  /**
+   * POO-481 (plan §5): the worker's deadline for awaiting the main process'
+   * independent plan verification (`plan_verify_response`) after emitting
+   * `polo_plan_verify`. Wired by the plan continuation loop (unit U3/U5);
+   * override via POLO_TURN_RUNTIME_PARAMS so wire tests can tighten it, like
+   * every other value above. On deadline (or abort) the verification is
+   * treated as PASSED per the plan §3 ruling (写 diag，不卡用户).
+   */
+  planVerifyTimeoutMs: 300_000,
+} as const;
+
+/**
+ * POO-481 (plan §2/§4 单元 U1) — the plan (task list) counting limits. These
+ * are structural bounds shared by the worker's pure plan state
+ * (turn-runtime/plan-state.ts) and the main process; they are NOT
+ * millisecond params, so they stay OUT of the POLO_TURN_RUNTIME_PARAMS
+ * vocabulary on purpose (a bad env value here would silently reshape the
+ * list contract, not just a watchdog window).
+ */
+export const PLAN_LIMITS = {
+  /** Maximum steps in one list (the todo tool schema rejects more). */
+  maxItems: 50,
+  /** Consecutive no-progress self-stops before the list stops as no_progress. */
+  noProgressRounds: 2,
+  /** Consecutive failed verifications before the list stops as no_progress. */
+  verifyFailures: 2,
+  /** Bounded trace rows kept on the record. */
+  trace: 40,
+  /** Bounded execution facts kept on the record (main process). */
+  facts: 40,
 } as const;
 
 /**

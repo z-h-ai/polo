@@ -47,6 +47,76 @@ export const TURN_REMINDER_TEXTS: Record<TurnReminderKind, string> = {
   'empty-retry': EMPTY_RETRY_REMINDER_TEXT,
 };
 
+// ---------------------------------------------------------------------------
+// POO-481 (plan §8) — the three PLAN reminders. Fixed English copy, verbatim
+// from the plan; the same `<system-reminder>` envelope and hidden
+// custom_message channel as the three above. The nudge / verify-failed texts
+// carry the still-open steps, so they are BUILT per send (U3 wires the send);
+// plan-split is fully static.
+// ---------------------------------------------------------------------------
+
+/** The `[x] [~] [ ] [!]` marker of one plan item — shared by every plan renderer (plan §1 返回文本, §6 回灌, §8 提醒). */
+export function planItemMarker(status: 'pending' | 'in_progress' | 'completed' | 'awaiting_confirmation'): string {
+  switch (status) {
+    case 'completed': return '[x]';
+    case 'in_progress': return '[~]';
+    case 'awaiting_confirmation': return '[!]';
+    default: return '[ ]';
+  }
+}
+
+/**
+ * plan-nudge (plan §8): the runtime's silent keep-going reminder when the
+ * model stopped itself with steps still open. `previousRoundNoProgress`
+ * appends the change-approach sentence of the no-progress ruling.
+ */
+export function buildPlanNudgeReminder(
+  remaining: ReadonlyArray<{ id: string; content: string; status: 'pending' | 'in_progress' | 'completed' | 'awaiting_confirmation' }>,
+  previousRoundNoProgress: boolean,
+): string {
+  const lines = [
+    '<system-reminder>',
+    'You stopped, but the task is not finished. Steps still not done:',
+    ...remaining.map(item => `- [${item.id}] ${planItemMarker(item.status)} ${item.content}`),
+    'Continue working on them now. Do not ask whether to continue.',
+  ];
+  if (previousRoundNoProgress) {
+    lines.push('The previous round made no progress on the list. Change your approach and try a different way to get these steps done.');
+  }
+  lines.push('</system-reminder>');
+  return lines.join('\n');
+}
+
+/**
+ * plan-verify-failed (plan §8): the runtime's silent redo reminder after the
+ * independent verification rejected the list.
+ */
+export function buildPlanVerifyFailedReminder(
+  failed: ReadonlyArray<{ id: string; content: string; note?: string }>,
+): string {
+  const lines = [
+    '<system-reminder>',
+    'An independent check found that these steps were not actually done:',
+    ...failed.map(item => `- [${item.id}] ${item.content}${item.note ? ` — ${item.note}` : ''}`),
+    'Redo them now so they are really complete, then mark them completed. Do not ask whether to continue.',
+    '</system-reminder>',
+  ];
+  return lines.join('\n');
+}
+
+/**
+ * plan-split (plan Q5/§8): replaces the THIRD same-reply text continuation —
+ * the model must break the remaining work into a list and write it in small
+ * parts. Static copy.
+ */
+export const PLAN_SPLIT_REMINDER_TEXT = [
+  '<system-reminder>',
+  'Your reply has hit its output limit three times in a row — the remaining content is too long to write in one go. '
+    + 'Do not rewrite what you already wrote and do not apologize. '
+    + 'Break the remaining work into small steps: list them with the todo tool first, then write them one at a time, each small enough to finish in one reply.',
+  '</system-reminder>',
+].join('\n');
+
 /**
  * Unit 7 — the FIXED tool result returned for a truncated tool call (plan §3
  * 给模型固定文本). The interception is safety behaviour: the half-generated

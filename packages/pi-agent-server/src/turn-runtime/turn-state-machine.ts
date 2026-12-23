@@ -195,7 +195,7 @@ export function outcomeFor(verdict: StepVerdict): TurnOutcome {
 // actions; `terminal` carries the outcome directly.
 // ---------------------------------------------------------------------------
 
-export type StepRecovery = 'text' | 'thinking' | 'empty';
+export type StepRecovery = 'text' | 'thinking' | 'empty' | 'split';
 
 export type StepAction =
   | { kind: 'recover'; recovery: StepRecovery }
@@ -207,6 +207,14 @@ export interface StepActionContext {
   continuations: number;
   thinkingRetries: number;
   emptyRetries: number;
+  /**
+   * POO-481 (plan Q5/§5): the list mode's segment budget marker. When true,
+   * the LAST budgeted text continuation is remapped to the split-to-list
+   * reminder (占第 3 次名额) instead of the plain continuation. Only the
+   * plan continuation loop passes this (the turn runtime does not until
+   * unit U3 wires it), so a `split` recovery is unreachable without it.
+   */
+  splitToList?: boolean;
   limits?: Pick<typeof CONTINUATION_LIMITS, 'textContinuations' | 'thinkingOnlyRetries' | 'emptyRetries'>;
 }
 
@@ -230,6 +238,13 @@ export function resolveStepAction(verdict: StepVerdict, context: StepActionConte
   switch (verdict.kind) {
     case 'length_text':
       if (context.autoContinue && context.continuations < limits.textContinuations) {
+        // POO-481 split-to-list (plan Q5/§5): the FINAL budgeted continuation
+        // of the segment becomes the split reminder — same merge path as
+        // `text`, different reminder text (the runtime owns that swap; unit
+        // U3 wires `splitToList` and the plan-split reminder).
+        if (context.splitToList && context.continuations === limits.textContinuations - 1) {
+          return { kind: 'recover', recovery: 'split' };
+        }
         return { kind: 'recover', recovery: 'text' };
       }
       return { kind: 'terminal', outcome: 'incomplete' };

@@ -25,6 +25,23 @@ export const TURN_RUNTIME_FLAGS = {
   autoContinue: true,
   /** false = all turn watchdogs (first event / stream idle) and the no-activity resend are off. */
   watchdogs: true,
+  /**
+   * POO-481 (plan 回滚): false = the worker does not register the `todo`
+   * tool — sessions go back to the v0.91.0 toolset and request bytes
+   * (managed-file-only never registers it regardless of this flag).
+   */
+  planTool: true,
+  /**
+   * POO-481: false = the plan list is recorded and reported
+   * (`polo_plan_update`) but the runtime never nudges / continues / verifies
+   * from it — the strip still shows progress.
+   */
+  planContinuation: true,
+  /**
+   * POO-481 (plan Q5): false = the 3rd same-reply continuation is a plain
+   * continuation again instead of the split-to-list reminder.
+   */
+  splitToList: true,
 }
 
 /**

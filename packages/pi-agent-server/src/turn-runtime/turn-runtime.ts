@@ -1144,7 +1144,13 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
             emptyRetries: counters.emptyRetries,
           });
           if (step.kind === 'recover') {
-            await performRecovery(step.recovery, reason ?? 'output_limit_text');
+            // POO-481 (plan Q5/§5): a `split` recovery rides the TEXT merge
+            // path (占第 3 次名额, same reminder mechanics) — only its
+            // reminder TEXT differs. Unit U3 wires `splitToList` + the
+            // plan-split text; until then a split verdict is unreachable
+            // (the context flag is never set), so this narrowing is
+            // behaviour-preserving for all reachable verdicts.
+            await performRecovery(step.recovery === 'split' ? 'text' : step.recovery, reason ?? 'output_limit_text');
             if (checkHalted()) return; // the recovery itself failed and finalized
             continue; // drain + judge the continuation run
           }

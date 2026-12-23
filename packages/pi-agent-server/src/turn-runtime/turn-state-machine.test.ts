@@ -145,6 +145,37 @@ describe('POO-480 unit 6 — continuation decision table (resolveStepAction, pla
   });
 });
 
+describe('POO-481 U1 — split-to-list branch (plan Q5/§5)', () => {
+  const autoOn = { autoContinue: true, splitToList: true };
+
+  it('the LAST budgeted text continuation becomes recovery split (占第 3 次名额)', () => {
+    expect(resolveStepAction({ kind: 'length_text' }, { ...autoOn, continuations: 2 }))
+      .toEqual({ kind: 'recover', recovery: 'split' });
+  });
+
+  it('earlier budgeted continuations stay plain text even in split mode', () => {
+    for (const continuations of [0, 1]) {
+      expect(resolveStepAction({ kind: 'length_text' }, { ...autoOn, continuations }))
+        .toEqual({ kind: 'recover', recovery: 'text' });
+    }
+  });
+
+  it('the exhausted budget still ends incomplete in split mode (split never extends the budget)', () => {
+    expect(resolveStepAction({ kind: 'length_text' }, { ...autoOn, continuations: 3 }))
+      .toEqual({ kind: 'terminal', outcome: 'incomplete' });
+  });
+
+  it('without the splitToList context the last budgeted continuation is a plain text (U2 default: unreachable)', () => {
+    expect(resolveStepAction({ kind: 'length_text' }, { autoContinue: true, continuations: 2 }))
+      .toEqual({ kind: 'recover', recovery: 'text' });
+  });
+
+  it('splitToList with custom limits keys off limits.textContinuations - 1', () => {
+    expect(resolveStepAction({ kind: 'length_text' }, { ...autoOn, continuations: 0, limits: { textContinuations: 1, thinkingOnlyRetries: 2, emptyRetries: 1 } }))
+      .toEqual({ kind: 'recover', recovery: 'split' });
+  });
+});
+
 describe('POO-479 unit 3 — finalized overflow rule (word list AND window proximity)', () => {
   const NEAR = isNearWindow;
 
