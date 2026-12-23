@@ -23,6 +23,7 @@ import {
   parseAuthStatusAuthorized,
   parseFetchEnvelope,
   parseSearchEnvelope,
+  testInjectedLarkCliPath,
 } from '../connectors/feishu-driver'
 
 function makeTempRoot(): string {
@@ -394,6 +395,62 @@ fi
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
+  })
+})
+
+describe('POLO_TEST_LARK_CLI seam (POO-486 E2E 注入，打包守卫)', () => {
+  /** Save/restore the two env vars the seam reads (bun runs tests in ONE process). */
+  const savedEnv: Record<string, string | undefined> = {}
+  const withEnv = (vars: Record<string, string | undefined>, run: () => void): void => {
+    for (const [key, value] of Object.entries(vars)) {
+      if (!(key in savedEnv)) savedEnv[key] = process.env[key]
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+    try {
+      run()
+    } finally {
+      for (const [key, value] of Object.entries(savedEnv)) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+        delete savedEnv[key]
+      }
+    }
+  }
+
+  test('non-packaged run honors the injected path (resolveCliPath + the exported probe)', () => {
+    withEnv({ POLO_TEST_LARK_CLI: '/tmp/poo486-fake/lark-cli', POLO_AI_IS_PACKAGED: undefined }, () => {
+      const driver = new FeishuConnectorDriver({ resourcesBase: '/nonexistent-base' })
+      expect(driver.resolveCliPath()).toBe('/tmp/poo486-fake/lark-cli')
+      expect(testInjectedLarkCliPath()).toBe('/tmp/poo486-fake/lark-cli')
+    })
+  })
+
+  test('packaged builds NEVER honor the injection (bundled path forced)', () => {
+    withEnv({ POLO_TEST_LARK_CLI: '/tmp/poo486-fake/lark-cli', POLO_AI_IS_PACKAGED: '1' }, () => {
+      const driver = new FeishuConnectorDriver({ resourcesBase: '/res-base' })
+      expect(testInjectedLarkCliPath()).toBeNull()
+      expect(driver.resolveCliPath()).toBe(join('/res-base', 'resources', 'bin', `${process.platform}-${process.arch}`, process.platform === 'win32' ? 'lark-cli.exe' : 'lark-cli'))
+    })
+    // The older 'true' spelling main/index.ts also writes is equally final.
+    withEnv({ POLO_TEST_LARK_CLI: '/tmp/poo486-fake/lark-cli', POLO_AI_IS_PACKAGED: 'true' }, () => {
+      expect(testInjectedLarkCliPath()).toBeNull()
+    })
+  })
+
+  test('empty/whitespace injection falls through to the bundled path', () => {
+    withEnv({ POLO_TEST_LARK_CLI: '   ', POLO_AI_IS_PACKAGED: undefined }, () => {
+      const driver = new FeishuConnectorDriver({ resourcesBase: '/res-base' })
+      expect(testInjectedLarkCliPath()).toBeNull()
+      expect(driver.resolveCliPath()).toContain(join('resources', 'bin'))
+    })
+  })
+
+  test('an explicit cliPathOverride still wins over the env injection', () => {
+    withEnv({ POLO_TEST_LARK_CLI: '/tmp/poo486-fake/lark-cli', POLO_AI_IS_PACKAGED: undefined }, () => {
+      const driver = new FeishuConnectorDriver({ resourcesBase: '/res-base', cliPathOverride: '/tmp/override-cli' })
+      expect(driver.resolveCliPath()).toBe('/tmp/override-cli')
+    })
   })
 })
 

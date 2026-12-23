@@ -93,6 +93,25 @@ export interface FeishuDriverOptions {
 
 const PLATFORM_KEY = `${process.platform}-${process.arch}`
 
+/**
+ * POO-486 E2E seam — `POLO_TEST_LARK_CLI` points the driver at a FAKE
+ * lark-cli executable (the poo486-connectors journey harness sets it before
+ * boot; zero real network, zero real authorization). GUARD (打包产物强制随包):
+ * the injection is honored ONLY outside a packaged build — main/index.ts sets
+ * `POLO_AI_IS_PACKAGED` from `app.isPackaged` at boot ('1'/'0', older builds
+ * 'true'/'false'), and a packaged app never honors a planted CLI path, so a
+ * tampered env var can never swap the bundled binary (the bundled CLI is the
+ * only thing production runs). Dev, unit and E2E runs (flag unset or falsy)
+ * honor the injection.
+ */
+export function testInjectedLarkCliPath(): string | null {
+  const injected = process.env.POLO_TEST_LARK_CLI?.trim()
+  if (!injected) return null
+  const packaged = process.env.POLO_AI_IS_PACKAGED
+  if (packaged === '1' || packaged === 'true') return null
+  return injected
+}
+
 /** `~/.polo-ai/connectors/feishu-home/<fs-safe instanceKey>/`. */
 const FEISHU_HOME_ROOT = join(CONFIG_DIR, 'connectors', 'feishu-home')
 
@@ -117,9 +136,18 @@ export class FeishuConnectorDriver {
     this.options = options
   }
 
-  /** Absolute path of the bundled CLI (overridable for fakes). */
+  /**
+   * Absolute path of the CLI every spawn runs. Resolution order:
+   * 1. `options.cliPathOverride` — explicit constructor injection (unit tests).
+   * 2. `POLO_TEST_LARK_CLI` — E2E/journey injection, GUARDED (see
+   *    testInjectedLarkCliPath: non-packaged runs only; a packaged build
+   *    ALWAYS runs the bundled binary).
+   * 3. the bundled `resources/bin/<platformKey>/lark-cli`.
+   */
   resolveCliPath(): string {
     if (this.options.cliPathOverride) return this.options.cliPathOverride
+    const testInjected = testInjectedLarkCliPath()
+    if (testInjected) return testInjected
     const resourcesBase = this.options.resourcesBase
       ?? process.env.POLO_AI_RESOURCES_BASE
       ?? join(process.cwd(), 'apps', 'electron')

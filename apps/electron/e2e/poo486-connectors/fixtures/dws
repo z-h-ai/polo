@@ -1,0 +1,40 @@
+#!/bin/sh
+# POO-486 journey fixture — the FAKE dws CLI the harness plants at
+# resources/bin/<platformKey>/dws inside the build dir; the harness points
+# POLO_AI_RESOURCES_BASE there, which is exactly the injection the
+# handlers-level isolated tests already use (POO-486 review round). Only the
+# CANCEL path of the DingTalk flow runs in this journey: `auth login --device`
+# prints the verification URL (an OFFICIAL-domain https URL — the driver's
+# whitelist accepts it, the harness suppresses shell.openExternal so nothing
+# actually opens) and then idles until the session kills it; the status poll
+# always answers not-authenticated, so the card stays「正在连接」until the
+# orchestrator cancels it through the production DISCONNECT.
+#
+# Contract mirrored from the real CLI (see src/main/connectors/dingtalk-driver.ts
+# and its unit tests, which pin these parsers):
+#   auth login --device → verification_url JSON line, then idles.
+#   auth status --readonly --format json → {"authenticated":false} (waiting).
+#   auth logout → {"ok":true} (disconnect best-effort logout).
+
+# Evidence trail: EVERY invocation appends one line (the orchestrator reads
+# this to prove the REAL driver + P1-2 staging spawned THIS fake CLI).
+echo "dws $* t=$(date '+%H:%M:%S.%N' 2>/dev/null) log=${POO486_CLI_LOG:-UNSET} home=${HOME:-UNSET}" >> "${POO486_CLI_LOG:-/dev/null}" 2>/dev/null
+
+case "$1 $2" in
+  "auth login")
+    touch "$HOME/poo486-dws-login-marker" 2>/dev/null
+    echo '{"verification_url":"https://login.dingtalk.com/device?code=poo486-fixture"}'
+    exec sleep 300
+    ;;
+  "auth status")
+    echo '{"ok":true,"authenticated":false}'
+    exit 0
+    ;;
+  "auth logout")
+    echo '{"ok":true}'
+    exit 0
+    ;;
+esac
+
+echo "poo486 fake dws: unknown args: $*" >&2
+exit 1
