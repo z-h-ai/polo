@@ -2193,6 +2193,7 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
     lastScrollAt: number
     timer: ReturnType<typeof setTimeout> | null
     cancelled: boolean
+    block: ScrollLogicalPosition
   } | null>(null)
   // True while a deep-link target is pending (waiting to appear, landing, or
   // holding): the viewport belongs to the focus intent, and the default
@@ -2260,6 +2261,15 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
     const targetTurn = allTurns[turnIndex]
     if (!targetTurn) return
     const targetKey = getTurnKey(targetTurn)
+    // Notification entries point at the event that just happened, so the
+    // target is almost always the transcript's LAST turn. Landing it centered
+    // (the old contract) leaves a tall turn's tail below the fold — the user
+    // arrives to half a reply plus a floating「跳到最新」pill, i.e. NOT at the
+    // thing the notification promised (12-23 real-machine repro). The last
+    // turn lands like jump-to-latest instead: bottom-aligned, whole event in
+    // view. Anything else (an older seen entry in a conversation that kept
+    // moving) keeps the center contract.
+    const block: ScrollLogicalPosition = turnIndex === allTurns.length - 1 ? 'end' : 'center'
     const run: NonNullable<typeof focusLandingRef.current> = {
       id: focusMessageId,
       startedAt: Date.now(),
@@ -2267,6 +2277,7 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
       lastScrollAt: Date.now(),
       timer: null,
       cancelled: false,
+      block,
     }
     focusLandingRef.current = run
 
@@ -2283,18 +2294,27 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
         run.timer = setTimeout(tickLanding, FOCUS_LANDING_TICK_MS)
         return
       }
-      // In view = the viewport's vertical center falls inside the target's
-      // rect (what block:'center' produces when it fits, and what「定位到那件
-      // 事」means when the turn is taller than the viewport). No measurable
-      // layout (height 0 — test DOM) counts as in view.
+      // In view = the landing's own block contract holds: an 'end' focus
+      // (last turn — see focusBlock below) has landed when the target's
+      // BOTTOM is inside the viewport (the jump-to-latest resting spot); a
+      // 'center' focus when the viewport's vertical center falls inside the
+      // target's rect (what block:'center' produces when it fits, and what
+      // 「定位到那件事」 means when the turn is taller than the viewport).
+      // No measurable layout (height 0 — test DOM) counts as in view.
       const viewport = scrollViewportRef.current
       const vr = viewport?.getBoundingClientRect()
       const tr = container.getBoundingClientRect()
       const center = vr ? vr.top + vr.height / 2 : 0
       const inView = !vr || vr.height === 0 || tr.height === 0
-        || (tr.top <= center && tr.bottom >= center)
+        || (run.block === 'end'
+          ? (tr.bottom <= vr.bottom + 8 && tr.bottom >= vr.top)
+          : (tr.top <= center && tr.bottom >= center))
       if (!inView && now - run.lastScrollAt >= FOCUS_LANDING_SETTLE_MS) {
-        container.scrollIntoView({ behavior: 'smooth', block: 'center' })
+        if (run.block === 'end') {
+          messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
+        } else {
+          container.scrollIntoView({ behavior: 'smooth', block: run.block })
+        }
         run.lastScrollAt = now
         if (run.firstLandedAt == null) run.firstLandedAt = now
       }
@@ -2315,7 +2335,16 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
     if (ensureVisibleCount > visibleTurnCount) setVisibleTurnCount(ensureVisibleCount)
     const container = turnRefs.current.get(targetKey)
     if (container && container.isConnected) {
-      container.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      if (run.block === 'end') {
+        // Land exactly like「跳到最新」: scroll the transcript-end anchor so
+        // the viewport sits flush with the bottom. The turn's own
+        // scrollIntoView block:'end' stops at the turn's bottom edge and
+        // strands the post-turn gap — the jump-to-latest pill stayed alive
+        // 40px above the fold (12-23 real-machine follow-up).
+        messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
+      } else {
+        container.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      }
       run.firstLandedAt = Date.now()
     }
     run.timer = setTimeout(tickLanding, FOCUS_LANDING_TICK_MS)

@@ -29,8 +29,15 @@ globalThis.ResizeObserver = ResizeObserverStub as unknown as typeof ResizeObserv
 // scrollIntoView records its target and simulates the landing by flipping the
 // element's `mockRect` (read back through the rect getter the test installs).
 const scrollCalls: HTMLElement[] = []
-const scrollIntoView = mock(function(this: HTMLElement) {
+const scrollOptions: Array<{ block?: string; behavior?: string }> = []
+const scrollIntoView = mock(function(this: HTMLElement, options?: boolean | ScrollIntoViewOptions) {
   scrollCalls.push(this)
+  const normalized: { block?: string; behavior?: string } = {}
+  if (typeof options === 'object' && options) {
+    if (typeof options.block === 'string') normalized.block = options.block
+    if (typeof options.behavior === 'string') normalized.behavior = options.behavior
+  }
+  scrollOptions.push(normalized)
   this.dataset.mockRect = 'centered'
 })
 HTMLElement.prototype.scrollIntoView = scrollIntoView
@@ -116,6 +123,7 @@ afterEach(() => {
   cleanup()
   focused = true
   scrollCalls.length = 0
+  scrollOptions.length = 0
   scrollIntoView.mockClear()
 })
 
@@ -125,11 +133,13 @@ describe('POO-467 E2E BUG-1 deep-link focus landing', () => {
     const handled = mock(() => {})
     let view!: ReturnType<typeof render>
     await act(async () => {
-      view = render(h(ChatDisplay, { ...props(session), messagesLoading: true, focusMessageId: 'm5', onFocusMessageHandled: handled }))
+      view = render(h(ChatDisplay, { ...props(session), messagesLoading: true, focusMessageId: 'm3', onFocusMessageHandled: handled }))
     })
-    // Transcript arrives (the first-open lazy load completing).
+    // Transcript arrives (the first-open lazy load completing). A MID-transcript
+    // target keeps the center contract (the last turn's end contract has its
+    // own case below), so the landing scroll rides the turn itself.
     await act(async () => {
-      view.rerender(h(ChatDisplay, { ...props(session), messagesLoading: false, focusMessageId: 'm5', onFocusMessageHandled: handled }))
+      view.rerender(h(ChatDisplay, { ...props(session), messagesLoading: false, focusMessageId: 'm3', onFocusMessageHandled: handled }))
     })
     const wrapper = lastContentTarget()
     expect(wrapper).toBeDefined()
@@ -166,7 +176,7 @@ describe('POO-467 E2E BUG-1 deep-link focus landing', () => {
     const handled = mock(() => {})
     let view!: ReturnType<typeof render>
     await act(async () => {
-      view = render(h(ChatDisplay, { ...props(session), focusMessageId: 'm5', onFocusMessageHandled: handled }))
+      view = render(h(ChatDisplay, { ...props(session), focusMessageId: 'm3', onFocusMessageHandled: handled }))
     })
     const wrapper = lastContentTarget()
     expect(wrapper).toBeDefined()
@@ -190,5 +200,39 @@ describe('POO-467 E2E BUG-1 deep-link focus landing', () => {
     await tick(3600) // TTL (5 s) has now expired.
     expect(handled.mock.calls.length).toBe(1)
     expect(scrollCalls.filter(el => el.textContent !== '').length).toBe(0)
+  }, 12000)
+
+  it('12-23 real-machine repro: a LAST-turn focus lands bottom-aligned (block:end); a mid-transcript focus stays centered', async () => {
+    // The notification entry points at the event that just happened — the
+    // transcript's last turn. block:'center' left a tall turn's tail below
+    // the fold with the「跳到最新」pill floating mid-reply; the last turn
+    // must land like jump-to-latest (block:'end'), older targets stay 'center'.
+    const session = sessionWith('lastturn', 6)
+    const handled = mock(() => {})
+    let view!: ReturnType<typeof render>
+    await act(async () => {
+      view = render(h(ChatDisplay, { ...props(session), focusMessageId: 'm5', onFocusMessageHandled: handled }))
+    })
+    // The pending focus intent suppresses the bottom-follow, so the landing
+    // scroll is the only scrollIntoView of this mount — and for a last-turn
+    // target it rides the transcript-end anchor (jump-to-latest's own move,
+    // flush to the bottom; the turn's block:'end' stranded a 40px gap that
+    // kept the pill alive).
+    expect(scrollCalls.length).toBe(1)
+    expect(scrollOptions.at(-1)).toEqual({ behavior: 'smooth' })
+    expect(scrollCalls.at(-1)?.textContent).toBe('')
+    await tick(1400)
+    expect(handled.mock.calls.length).toBe(1)
+
+    // A mid-transcript target (a seen entry in a conversation that kept
+    // moving) keeps the center contract.
+    scrollOptions.length = 0
+    scrollCalls.length = 0
+    await act(async () => {
+      view.rerender(h(ChatDisplay, { ...props(session), focusMessageId: 'm1', onFocusMessageHandled: handled }))
+    })
+    const midWrapper = lastContentTarget()
+    expect(midWrapper).toBeDefined()
+    expect(scrollOptions.at(-1)?.block).toBe('center')
   }, 12000)
 })

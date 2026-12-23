@@ -30,7 +30,7 @@ import { useClientWorkbenchStyle, clientWorkbenchFocusClassName } from '@/compon
  * the new scope's own tabs hydrate (Review R33 fail-closed boundary).
  */
 
-import { useInsertionEffect, useMemo, useRef } from "react"
+import { useInsertionEffect, useMemo, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
 import { ChevronLeft, Coins, FolderOpen, Globe2, House, Loader2, RefreshCw, Settings, UserRound, X } from "lucide-react"
@@ -360,16 +360,49 @@ export function TopBar() {
   const stripTabs = openTabs
   const openPoloTab = openTabs.find((tab) => tab.type === "polo")
 
-  // POO-467 (M4 review): the bell's line-1 「项目 · 对话」 — project names
-  // resolve from the open project tabs (the renderer's project-name source,
-  // same convention as the workbench strip); a project without an open tab
-  // (or no project at all) shows the conversation name alone. The panel
-  // itself stays all-project scoped (NT-BELL-11, POO-205 C9's project filter
-  // is retired with the old view — see unread-scope.ts).
+  // POO-467 (M4 review + 12-23 real-machine feedback): the bell's line-1
+  // 「项目 · 对话」 must not depend on which project tabs happen to be open —
+  // the bell is read mostly from Home with every tab closed, so the old
+  // open-tabs-only lookup degraded most rows to the bare session name (the
+  // "title too shallow" complaint). Open tabs stay the instant first source;
+  // anything they miss resolves from a bar-lifetime directory fetched once
+  // per space (the same pmListProjects read the home grid uses), fetched on
+  // first unresolved row and applied on arrival (the panel re-renders with
+  // the names when the read lands).
+  const [bellProjectNames, setBellProjectNames] = useState<Map<string, string>>(() => new Map())
+  const bellDirectorySpaceRef = useRef<string | null>(null)
+  const bellDirectoryLoadingRef = useRef(false)
+  const ensureBellProjectDirectory = () => {
+    const live = visibleProductSpaceRef.current
+    const active = live?.activeProductSpace
+    if (!live || !active) return
+    const spaceKey = `${live.accountId}:${live.activeProductSpaceId}`
+    if (bellDirectoryLoadingRef.current || bellDirectorySpaceRef.current === spaceKey) return
+    bellDirectoryLoadingRef.current = true
+    const scope = active.kind === "enterprise"
+      ? { accountId: live.accountId, productSpaceId: live.activeProductSpaceId, organizationEnterpriseId: active.enterpriseId }
+      : { accountId: live.accountId, productSpaceId: live.activeProductSpaceId }
+    window.electronAPI.pmListProjects(scope)
+      .then((response) => {
+        const names = new Map<string, string>()
+        for (const project of response.projects) names.set(project.id, project.name)
+        bellDirectorySpaceRef.current = spaceKey
+        setBellProjectNames(names)
+      })
+      .catch(() => {
+        // A failed directory read stays retryable (no spaceKey commit) — the
+        // next unresolved row fires another read; rows keep the session name.
+      })
+      .finally(() => { bellDirectoryLoadingRef.current = false })
+  }
   const resolveProjectNameForBell = (projectId?: string): string | null | undefined => {
     if (!projectId) return null
     const tab = openTabs.find((candidate) => candidate.type === "project" && candidate.project?.projectId === projectId)
-    return tab?.project?.name ?? null
+    if (tab?.project?.name) return tab.project.name
+    const fromDirectory = bellProjectNames.get(projectId)
+    if (fromDirectory) return fromDirectory
+    ensureBellProjectDirectory()
+    return null
   }
 
   // POO-467: the bell row click — same project-tab focus contract as the old
