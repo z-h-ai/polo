@@ -35,6 +35,8 @@ export type {
   WebElementReference,
   FileSelectionAnchor,
   FileSelectionReference,
+  // POO-481: plan (task list) event payload mirror
+  PlanRecordSnapshot,
   AnnotationAuthor,
   AnnotationBody,
   AnnotationIntent,

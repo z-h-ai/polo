@@ -423,7 +423,9 @@ export interface Message {
   // (chat.turnStop.*) in the renderer; no_response / compaction_failed also
   // render the「重新发送」affordance. 'continuing' rides the transient status
   // message the same way 'compacting' always has.
-  statusType?: 'compacting' | 'compaction_complete' | 'response_interrupted' | 'continuing'
+  // POO-481: gains 'verifying' (the 正在核对是否都做到了 status line; the
+  // renderer ignores unknown statusTypes and falls back to stored content).
+  statusType?: 'compacting' | 'compaction_complete' | 'response_interrupted' | 'continuing' | 'verifying'
     | 'no_response' | 'turn_incomplete' | 'turn_stalled' | 'compaction_failed';
   // POO-469: why this turn was interrupted. 'app-quit' marks a turn killed by
   // quitting the app (marker pushed on the next launch) — the transcript
@@ -841,14 +843,45 @@ export interface AgentEventUsage {
 }
 
 /**
+ * POO-481: the plan (task list) record as it travels on `plan_update`
+ * events. Structural mirror of `PlanRecord` from `@polo-ai/shared/protocol/
+ * plan.ts` (the authority — core must stay a leaf, so the shape is
+ * duplicated here and pinned by a shared-side assignability test). Edit both
+ * together.
+ */
+export interface PlanRecordSnapshot {
+  id: string;
+  status: 'active' | 'paused' | 'stopped' | 'completed' | 'superseded';
+  pauseReason?: 'user_stop' | 'app_quit' | 'error';
+  stopReason?: 'no_progress' | 'incomplete' | 'thinking_only' | 'empty_response' | 'stalled' | 'no_response' | 'compaction_failed' | 'error';
+  objective: string;
+  items: Array<{
+    id: string;
+    content: string;
+    activeForm?: string;
+    status: 'pending' | 'in_progress' | 'completed' | 'awaiting_confirmation';
+    credited: boolean;
+  }>;
+  noProgressRounds: number;
+  verificationFailures: number;
+  trace: Array<{ kind: 'continue' | 'compact' | 'nudge' | 'verify_failed'; phase?: 'pre' | 'mid'; done: number }>;
+  writtenPaths: string[];
+  facts: Array<{ seq: number; toolName: string; inputSummary: string; resultSummary?: string; isError?: boolean }>;
+  createdAt: number;
+  updatedAt: number;
+  revision: number;
+  turnId?: string;
+}
+
+/**
  * Events emitted by PoloAi during chat
  * turnId: Correlation ID from the API's message.id, groups all events in an assistant turn
  */
 export type AgentEvent =
   // POO-479 unit 4: statusType carries the machine-readable phase the renderer
-  // localizes from (compacting = 整理对话, continuing = 接着写) instead of
-  // sniffing the English message text.
-  | { type: 'status'; message: string; statusType?: 'compacting' | 'continuing' }
+  // localizes from (compacting = 整理对话, continuing = 接着写, verifying =
+  // 正在核对, POO-481) instead of sniffing the English message text.
+  | { type: 'status'; message: string; statusType?: 'compacting' | 'continuing' | 'verifying' }
   | { type: 'info'; message: string }
   | { type: 'text_delta'; text: string; turnId?: string; parentToolUseId?: string }
   | { type: 'text_complete'; text: string; isIntermediate?: boolean; turnId?: string; parentToolUseId?: string; sdkMessageId?: string }
@@ -931,7 +964,17 @@ export type AgentEvent =
         segments: number;
       };
       reasons: string[];
-    };
+    }
+  // POO-481 (plan §4) — the pi worker's plan (task list) events, mapped by
+  // the Pi event adapter. `plan_update` rides every accepted `todo` call and
+  // every worker-side status transition; the SessionManager merges the
+  // snapshot onto its persisted copy (facts/writtenPaths survive there).
+  // Internal events: never forwarded to the renderer as-is.
+  | { type: 'plan_update'; supersededId?: string; snapshot: PlanRecordSnapshot }
+  // The worker asks the main process to run the independent plan
+  // verification (U5 wires the real query; the pi chat loop answers
+  // `plan_verify_response` on the worker protocol).
+  | { type: 'plan_verify_request'; requestId: string };
 
 /**
  * Generate a unique message ID

@@ -227,7 +227,9 @@ export interface StatusEvent {
   sessionId: string
   message: string
   // POO-479 unit 4: 'continuing' = the 接着写 phase (worker continuation).
-  statusType?: 'compacting' | 'continuing'
+  // POO-481 U2: accepts 'verifying' (protocol widening only — handlers keep
+  // treating unknown phases as the default status line until U7).
+  statusType?: 'compacting' | 'continuing' | 'verifying'
   /** Timestamp from main process for consistent ordering */
   timestamp?: number
 }

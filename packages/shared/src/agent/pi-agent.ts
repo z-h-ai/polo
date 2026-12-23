@@ -2286,6 +2286,23 @@ export class PiAgent extends BaseAgent {
   }
 
   /**
+   * POO-481 (plan §4): answer one `polo_plan_verify` request on the worker
+   * protocol. `verdict` shape: `{ overall, items: [{ id, passed, note? }],
+   * summary }`. The chat loop answers placeholder requests until U5 wires
+   * the real verification query; `cancelProcessing` / agent teardown abort
+   * the pending side there.
+   */
+  respondPlanVerify(response: { requestId: string; ok: boolean; verdict?: unknown; error?: string }): void {
+    this.send({
+      type: 'plan_verify_response',
+      requestId: response.requestId,
+      ok: response.ok,
+      ...(response.verdict !== undefined ? { verdict: response.verdict } : {}),
+      ...(response.error !== undefined ? { error: response.error } : {}),
+    });
+  }
+
+  /**
    * Handle a pre_tool_use_request from the subprocess.
    * Runs the centralized permission pipeline and sends the decision back.
    */
@@ -4420,6 +4437,11 @@ export class PiAgent extends BaseAgent {
         // POO-349 U2b: present only when the on-demand flow is active — the
         // absent key is what clears the subprocess registry back to unset.
         ...(promptActiveSessionTools ? { activeSessionTools: promptActiveSessionTools } : {}),
+        // POO-481 (plan §4): the plan hand-off rides as its own protocol
+        // field — it must never touch the user message bytes, so sessions
+        // without `planTurn` (and no-plan conversations) send exactly the
+        // v0.91.0 request shape. Forwarded verbatim (plan: 原样转发).
+        ...(options?.planTurn !== undefined ? { plan: options.planTurn } : {}),
       });
       // POO-479 unit 4 (plan Q6): the no-motion watchdog in SessionManager
       // arms from HERE — after the prompt is written to the subprocess.
@@ -4453,6 +4475,16 @@ export class PiAgent extends BaseAgent {
           yield preFire;
           this.forceAbort(AbortReason.SourceActivated);
           return;
+        }
+
+        // POO-481 U2 placeholder (plan §4): the worker's independent plan
+        // verification request is handled IN the chat loop and never reaches
+        // the renderer. U5 wires the real verification query here; until then
+        // every request is answered fail-fast so the worker's verify await
+        // (unit U3) can never hang on a missing main-process implementation.
+        if (event.type === 'plan_verify_request') {
+          this.respondPlanVerify({ requestId: event.requestId, ok: false, error: 'verification not configured in this unit' });
+          continue;
         }
 
         if (sourceActivationDrain.observe(event, () => this.consumePendingSourceActivationRestart())) {

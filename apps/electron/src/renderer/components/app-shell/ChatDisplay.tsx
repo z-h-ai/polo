@@ -508,8 +508,11 @@ interface ProcessingIndicatorProps {
   /** POO-479 unit 4: machine phase of the explicit status — when set, the
    *  line renders the localized copy (compacting → chat.processing.compacting,
    *  continuing → chat.processing.continuing) instead of the raw English
-   *  message; the「· 已 X」suffix keeps coming from the existing timer. */
-  statusType?: 'compacting' | 'continuing'
+   *  message; the「· 已 X」suffix keeps coming from the existing timer.
+   *  POO-481 U2: the union accepts 'verifying' (protocol widening only —
+   *  until U7 wires chat.processing.verifying it falls through to the raw
+   *  message branch below, byte-identical rendering). */
+  statusType?: 'compacting' | 'continuing' | 'verifying'
   /** POO-436: epoch ms of the OPEN thinking stretch — shows the real
    *  thinking-progress copy while set; the timer clears with the stretch. */
   thinkingSince?: number

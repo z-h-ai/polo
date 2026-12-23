@@ -469,6 +469,14 @@ export interface ChatOptions {
    * alongside {@link ChatOptions.onDemandSkills} so the catalog carries the
    * same local-Skills/bundled policy statement the discovery block had. */
   onDemandLocalSkillsAllowed?: boolean;
+  /**
+   * POO-481 (plan §4): this turn's plan (task list) hand-off, Pi backend
+   * only. `record` is the SessionManager's persisted copy (facts-stripped);
+   * `continuation` = the worker's plan continuation loop may run this turn.
+   * Absent = no plan turn: sessions without the field behave exactly like
+   * v0.91.0 (plan §11). Other backends ignore it.
+   */
+  planTurn?: { record: import('@polo-ai/core/types').PlanRecordSnapshot | null; continuation: boolean };
 }
 
 /**

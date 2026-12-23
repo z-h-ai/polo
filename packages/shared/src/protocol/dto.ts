@@ -110,7 +110,8 @@ export interface Session {
   currentStatus?: {
     message: string
     // POO-479 unit 4: the machine phase the ProcessingIndicator localizes from.
-    statusType?: 'compacting' | 'continuing'
+    // POO-481: gains 'verifying' (正在核对是否都做到了).
+    statusType?: 'compacting' | 'continuing' | 'verifying'
   }
   /**
    * POO-436: epoch ms timestamp of the OPEN thinking stretch, set by the
@@ -395,7 +396,8 @@ export type SessionEvent =
   | { type: 'interrupted'; sessionId: string; message?: Message; queuedMessages?: string[] }
   // POO-479 unit 4: status gains 'continuing' (接着写 phase); info gains the
   // four turn-stop markers the renderer maps to chat.turnStop.* copy.
-  | { type: 'status'; sessionId: string; message: string; statusType?: 'compacting' | 'continuing' }
+  // POO-481: status gains 'verifying' (正在核对是否都做到了 phase).
+  | { type: 'status'; sessionId: string; message: string; statusType?: 'compacting' | 'continuing' | 'verifying' }
   | { type: 'info'; sessionId: string; message: string; statusType?: 'compaction_complete' | 'no_response' | 'turn_incomplete' | 'turn_stalled' | 'compaction_failed'; level?: 'info' | 'warning' | 'error' | 'success'; timestamp?: number }
   | { type: 'title_generated'; sessionId: string; title: string }
   | { type: 'title_regenerating'; sessionId: string; isRegenerating: boolean }

@@ -31,6 +31,11 @@ export const PI_TOOL_NAME_MAP: Record<string, string> = {
   grep: 'Grep',
   find: 'Find',
   ls: 'Ls',
+  // POO-481 (plan Q1-A): the worker's built-in task-list tool maps onto the
+  // canonical TodoWrite name so the existing permission system
+  // (ALWAYS_ALLOWED_TOOLS) and the renderer's TodoWrite pipeline apply
+  // unchanged.
+  todo: 'TodoWrite',
   // Additional mappings for possible tool names
   multi_edit: 'MultiEdit',
   web_fetch: 'WebFetch',

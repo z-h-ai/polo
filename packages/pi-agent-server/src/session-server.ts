@@ -33,6 +33,10 @@ import { createTurnRuntime, type TurnRuntime } from './turn-runtime/turn-runtime
 import { createToolTruncationGate, type ToolTruncationGate } from './turn-runtime/tool-truncation.ts';
 import { INCOMPLETE_TOOL_ARGS_RESULT } from './turn-runtime/reminders.ts';
 import { resolveTurnRuntimeParams } from './turn-runtime/params.ts';
+import { createTodoToolDefinition } from './turn-runtime/todo-tool.ts';
+import { createPlanStore, type WorkerPlanStore } from './turn-runtime/plan-store.ts';
+import { TURN_RUNTIME_FLAGS } from '../../shared/src/turn-runtime-flags.ts';
+import type { PlanRecord } from '../../shared/src/protocol/plan.ts';
 import { stripMessageSnapshot } from './event-forwarding.ts';
 
 // Pi SDK
@@ -168,7 +172,24 @@ interface RuntimeConfigUpdateMessage {
 /** Messages from main process (stdin) */
 type InboundMessage =
   | InitMessage
-  | { type: 'prompt'; id: string; canonicalTurnId: string; message: string; systemPrompt: string; images?: Array<{ type: 'image'; data: string; mimeType: string }>; activeSessionTools?: string[] }
+  | {
+      type: 'prompt';
+      id: string;
+      canonicalTurnId: string;
+      message: string;
+      systemPrompt: string;
+      images?: Array<{ type: 'image'; data: string; mimeType: string }>;
+      activeSessionTools?: string[];
+      /**
+       * POO-481 (plan §4): this turn's plan hand-off from the main process.
+       * Absent = no plan turn — the worker keeps recording/reporting the list
+       * but never auto-continues from it (plan §11: sessions without the
+       * field behave exactly like v0.91.0). `record` is the main process'
+       * persisted copy (facts-stripped); the worker adopts it as the live
+       * state. `continuation` = the plan continuation loop may run this turn.
+       */
+      plan?: { record: PlanRecord | null; continuation: boolean };
+    }
   | { type: 'register_tools'; tools: ProxyToolDef[]; scope?: 'session' | 'pool' }
   | { type: 'tool_execute_response'; requestId: string; result: { content: string; isError: boolean }; activeSessionTools?: string[] }
   | { type: 'pre_tool_use_response'; requestId: string; action: 'allow' | 'block' | 'modify'; input?: Record<string, unknown>; reason?: string }
@@ -184,6 +205,15 @@ type InboundMessage =
   | RuntimeConfigUpdateMessage
   | { type: 'steer'; message: string }
   | { type: 'token_update'; piAuth: { provider: string; credential: PiCredential } }
+  | {
+      /** POO-481 (plan §4): the main process' answer to one `polo_plan_verify` request. */
+      type: 'plan_verify_response';
+      requestId: string;
+      ok: boolean;
+      /** ok=true: `{ overall, items: [{ id, passed, note? }], summary }` (plan §4). */
+      verdict?: unknown;
+      error?: string;
+    }
   | { type: 'shutdown' };
 
 /** Proxy tool definition from main process */
@@ -335,6 +365,64 @@ let currentUserMessage = '';
 const pendingPreToolUse = new Map<string, { resolve: (response: { action: string; input?: Record<string, unknown>; reason?: string }) => void }>();
 const promptTurns = new PromptTurnContexts();
 const pendingToolExecutions = new Map<string, { resolve: (result: { content: string; isError: boolean }) => void }>();
+
+// ============================================================
+// POO-481 — the worker plan (task list) store (unit U2)
+// ============================================================
+
+/**
+ * ONE live list per worker session, written by the model's `todo` tool and
+ * reported as `polo_plan_update` events (plan §4). `TURN_RUNTIME_FLAGS.
+ * planTool=false` removes the tool; the store then simply never fills.
+ */
+let planStore: WorkerPlanStore | null = null;
+
+/**
+ * POO-481 (plan §4): the main process' answers to `polo_plan_verify`
+ * requests. U2 registers nothing (the verify emission is unit U3) — the
+ * resolver map is the only place a late/stray response can land cleanly.
+ */
+const pendingPlanVerifies = new Map<string, (response: { ok: boolean; verdict?: unknown; error?: string }) => void>();
+
+function ensurePlanStore(): WorkerPlanStore {
+  if (planStore === null) {
+    planStore = createPlanStore({
+      now: () => Date.now(),
+      currentUserMessage: () => currentUserMessage,
+      emitUpdate: ({ record, supersededId }) => emitPlanUpdate(record, supersededId),
+      debug: debugLog,
+    });
+  }
+  return planStore;
+}
+
+/** One `polo_plan_update` on the `event` envelope, correlated to the active turn (plan §4). */
+function emitPlanUpdate(record: PlanRecord, supersededId?: string): void {
+  const turnId = activeTurnRuntime?.turnId;
+  if (typeof turnId !== 'string' || turnId.length === 0) {
+    debugLog('plan update without an active turn — dropped');
+    return;
+  }
+  send({
+    type: 'event',
+    canonicalTurnId: turnId,
+    event: {
+      type: 'polo_plan_update',
+      ...(supersededId !== undefined ? { supersededId } : {}),
+      snapshot: record,
+    } as unknown as OutboundAgentEvent,
+  });
+}
+
+/** The `todo` tool's bridge into the store (plan §1 acceptance / rejection semantics). */
+function applyTodoThroughStore(entries: readonly unknown[]): { ok: boolean; text: string } {
+  const turnId = activeTurnRuntime?.turnId;
+  if (typeof turnId !== 'string' || turnId.length === 0) {
+    // The tool only executes inside a turn; this is a defensive guard.
+    return { ok: false, text: 'Rejected — the task list is unavailable outside an active turn.' };
+  }
+  return ensurePlanStore().applySnapshot(entries, turnId);
+}
 
 // Proxy tool definitions from main process — session tools are REPLACED
 // wholesale per registration (per-turn capability bits like request_user_input
@@ -683,7 +771,7 @@ async function ensureSession(): Promise<AgentSession> {
   //     our hooked versions take effect (permissions + large-response summarization).
   //   - Do NOT pass tool *objects* to `tools` — `allowedToolNames = new Set(options.tools)`
   //     then `.has(name)` returns false for every string lookup → zero tools active.
-  const builtinDefs = managed ? [
+  let builtinDefs: ToolDefinition<any, any>[] = managed ? [
     createReadToolDefinition(cwd),
     createEditToolDefinition(cwd),
     createWriteToolDefinition(cwd),
@@ -702,6 +790,12 @@ async function ensureSession(): Promise<AgentSession> {
     createFindToolDefinition(cwd),
     createLsToolDefinition(cwd),
   ];
+  // POO-481 (plan §1/§4 U2): the worker-built-in task-list tool — full and
+  // app-sandbox policies register it, managed-file-only (Polo CLI) never
+  // does, and the planTool flag is the whole-feature rollback switch.
+  if (TURN_RUNTIME_FLAGS.planTool && !managed) {
+    builtinDefs.push(createTodoToolDefinition(applyTodoThroughStore));
+  }
   const proxyTools = managed ? [] : buildProxyTools();
   const wrappedAll = wrapToolsWithHooks([...builtinDefs, ...webTools, ...proxyTools]);
   const toolAllowlist = wrappedAll.map(t => t.name);
@@ -1878,6 +1972,11 @@ async function handleAdmittedPrompt(msg: Extract<InboundMessage, { type: 'prompt
   // "unset" (no filtering), the same state pre-U2a turns ran in.
   applyPromptActiveSessionTools(msg.activeSessionTools, proxyToolRegistry.sessionToolNames);
   currentUserMessage = msg.message;
+  // POO-481 (plan §4): turn admission begins the plan turn — adopt the main
+  // process' `prompt.plan` record (if any) and note whether THIS turn may
+  // auto-continue from the list. Absent field → continuation=false (plan §11:
+  // the v0.91.0 behaviour for sessions without the field).
+  ensurePlanStore().beginTurn(msg.plan, msg.canonicalTurnId);
 
   let runtime: TurnRuntime | null = null;
   try {
@@ -2547,6 +2646,22 @@ async function processMessage(msg: InboundMessage): Promise<void> {
         debugLog('token_update received but no authStorage initialized');
       }
       break;
+
+    case 'plan_verify_response': {
+      // POO-481 (plan §4): the main process' answer to a `polo_plan_verify`
+      // request. U2 never emits the request (the verify step belongs to the
+      // continuation loop, unit U3) — a response without a pending request is
+      // logged and dropped so the message type is consumed cleanly.
+      const resolver = pendingPlanVerifies.get(msg.requestId);
+      if (resolver) {
+        pendingPlanVerifies.delete(msg.requestId);
+        resolver({ ok: msg.ok, ...(msg.verdict !== undefined ? { verdict: msg.verdict } : {}), ...(msg.error !== undefined ? { error: msg.error } : {}) });
+        debugLog(`plan_verify_response ${msg.requestId} resolved (ok=${msg.ok})`);
+      } else {
+        debugLog(`plan_verify_response ${msg.requestId} has no pending request — dropped`);
+      }
+      break;
+    }
 
     case 'shutdown':
       handleShutdown();

@@ -1,0 +1,184 @@
+/**
+ * POO-481 unit U2 — the worker's in-memory plan (task list) store.
+ *
+ * ONE list per worker session: the model writes it through the `todo` tool,
+ * the store keeps the authoritative live state and reports every accepted
+ * change as a `polo_plan_update` event through the injected emitter (the
+ * session-server wires it to the `event` envelope with the turn's
+ * canonicalTurnId, plan §4). This unit is RECORD + REPORT only — the
+ * continuation loop that CONSUMES the state (nudge / verify / stop) is unit
+ * U3; the main process keeps its own persisted copy and merges snapshots
+ * onto it (plan §2 ownership split: the worker writes items / counters /
+ * trace / status, the main process writes facts / writtenPaths — so this
+ * store never holds main-owned data and its snapshots always carry empty
+ * facts / writtenPaths).
+ */
+import { applyTodoSnapshot, buildTodoToolResultText, type PlanStateInput } from './plan-state.ts';
+import type { PlanRecord } from '../../../shared/src/protocol/plan.ts';
+
+/** The objective is the user message of the turn that created the list (plan §2), bounded like the field cap. */
+const OBJECTIVE_MAX_CHARS = 2000;
+
+export interface PlanRecordUpdate {
+  record: PlanRecord
+  /** Set only on the apply that replaced the previous list (plan §1 supersede). */
+  supersededId?: string
+}
+
+export interface PlanStoreDeps {
+  now(): number
+  /** The CURRENT turn's user message — read at list-creation time. */
+  currentUserMessage(): string
+  /** Wire: send one `polo_plan_update` event. */
+  emitUpdate(update: PlanRecordUpdate): void
+  debug?(message: string): void
+}
+
+/** The per-turn `prompt.plan` field (plan §4). `undefined` = the main process sent no plan → no continuation this turn. */
+export interface PlanTurnInput {
+  record: PlanRecord | null
+  continuation: boolean
+}
+
+export interface PlanStoreApplyResult {
+  ok: boolean
+  /** The tool's model-facing text: the plan §1 return text or the rejection error. */
+  text: string
+  supersededId?: string
+}
+
+export interface WorkerPlanStore {
+  /** Turn admission (plan §4): adopt the main process' `prompt.plan` record (if any) and note the continuation flag. */
+  beginTurn(plan: PlanTurnInput | undefined, turnId: string): void
+  /** Whether THIS turn may auto-continue from the list (plan §11: only a prompt that carried `plan.continuation` may). */
+  continuationActive(): boolean
+  applySnapshot(entries: readonly unknown[], turnId: string): PlanStoreApplyResult
+  getRecord(): PlanRecord | null
+  getSupersededId(): string | null
+  /**
+   * U3 surface — a worker-owned status transition (stop / complete / …),
+   * recorded on the live record with its own update emission. U2 never calls
+   * it (the continuation loop is U3); it exists so status transitions and
+   * their emissions have exactly one shape.
+   */
+  setStatus(
+    status: PlanRecord['status'],
+    extra: { pauseReason?: PlanRecord['pauseReason']; stopReason?: PlanRecord['stopReason'] },
+    turnId: string,
+  ): void
+}
+
+/** Next seq for `t<n>` ids: one past the highest numeric suffix in the list (main-adopted lists can start anywhere). */
+function deriveNextSeq(items: readonly { id: string }[]): number {
+  let max = 0;
+  for (const item of items) {
+    const match = /^t(\d+)$/.exec(item.id);
+    if (match) max = Math.max(max, Number(match[1]));
+  }
+  return max + 1;
+}
+
+export function createPlanStore(deps: PlanStoreDeps): WorkerPlanStore {
+  let record: PlanRecord | null = null;
+  /** The most recent supersede, reported once on the apply that caused it. */
+  let supersededId: string | null = null;
+  /** Worker-lifetime plan id counter (`plan-1`, `plan-2`, …). */
+  let planSeq = 0;
+  let turnContinuation = false;
+
+  const debug = (message: string) => deps.debug?.(`[plan-store] ${message}`);
+
+  function freshRecord(turnId: string, items: PlanRecord['items']): PlanRecord {
+    planSeq += 1;
+    const now = deps.now();
+    return {
+      id: `plan-${planSeq}`,
+      status: 'active',
+      objective: deps.currentUserMessage().slice(0, OBJECTIVE_MAX_CHARS),
+      items,
+      noProgressRounds: 0,
+      verificationFailures: 0,
+      trace: [],
+      writtenPaths: [],
+      facts: [],
+      createdAt: now,
+      updatedAt: now,
+      // The creating applySnapshot bumps to 1 right after — creation IS the
+      // first list change (plan §2: worker 每次改清单 +1).
+      revision: 0,
+      turnId,
+    };
+  }
+
+  return {
+    beginTurn(plan, turnId) {
+      // No `plan` field (plan §11): the worker keeps its list for recording +
+      // reporting but this turn never auto-continues.
+      turnContinuation = plan?.continuation ?? false;
+      if (plan?.record) {
+        // Adopt the main process' persisted copy as the live state (e.g.
+        // after a worker restart). The worker copy never carries main-owned
+        // data — facts / writtenPaths reset to empty on this side.
+        record = { ...plan.record, facts: [], writtenPaths: [] };
+        debug(`adopted plan ${record.id} (status=${record.status}, items=${record.items.length}, continuation=${turnContinuation})`);
+      }
+      if (record) record.turnId = turnId;
+    },
+
+    continuationActive() {
+      return turnContinuation;
+    },
+
+    applySnapshot(entries, turnId) {
+      const state: PlanStateInput = record
+        ? { items: record.items, nextSeq: deriveNextSeq(record.items) }
+        : { items: [], nextSeq: 1 };
+      const result = applyTodoSnapshot(state, entries);
+      if (!result.ok) {
+        debug(`snapshot rejected: ${result.error.split('\n')[0]}`);
+        return { ok: false, text: result.error };
+      }
+      const supersededNow = result.superseded;
+      if (supersededNow) {
+        supersededId = record?.id ?? null;
+        record = freshRecord(turnId, result.items);
+      } else if (record === null) {
+        record = freshRecord(turnId, result.items);
+      } else {
+        record.items = result.items;
+      }
+      record.revision += 1;
+      record.updatedAt = deps.now();
+      record.turnId = turnId;
+      const emittedSupersededId = supersededNow ? (supersededId ?? undefined) : undefined;
+      debug(`applied snapshot: plan=${record.id} done=${result.doneCount}/${result.totalCount}${emittedSupersededId ? ` superseded=${emittedSupersededId}` : ''}`);
+      deps.emitUpdate({ record: { ...record }, ...(emittedSupersededId ? { supersededId: emittedSupersededId } : {}) });
+      return {
+        ok: true,
+        // 新建 = replaced list (supersede) or the very first list — both get the follow-through sentence (plan §1).
+        text: buildTodoToolResultText(result.items, supersededNow || state.items.length === 0),
+        ...(emittedSupersededId ? { supersededId: emittedSupersededId } : {}),
+      };
+    },
+
+    getRecord() {
+      return record ? { ...record } : null;
+    },
+
+    getSupersededId() {
+      return supersededId;
+    },
+
+    setStatus(status, extra, turnId) {
+      if (record === null) return;
+      record.status = status;
+      if (extra.pauseReason !== undefined) record.pauseReason = extra.pauseReason; else delete record.pauseReason;
+      if (extra.stopReason !== undefined) record.stopReason = extra.stopReason; else delete record.stopReason;
+      record.revision += 1;
+      record.updatedAt = deps.now();
+      record.turnId = turnId;
+      debug(`status → ${status}`);
+      deps.emitUpdate({ record: { ...record } });
+    },
+  };
+}
