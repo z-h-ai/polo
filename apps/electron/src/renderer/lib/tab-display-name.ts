@@ -1,5 +1,6 @@
 import type { TFunction } from 'i18next'
 import {
+  CONNECTOR_APP_ID,
   POLO_APP_ID,
   type AdminConsoleTabKind,
   type AppDefinition,
@@ -30,7 +31,10 @@ const ADMIN_CONSOLE_TITLE_KEYS: Record<AdminConsoleTabKind, string> = {
  * retired — the assistant is the only built-in left.)
  */
 export function localizedTabTitle(
-  tab: Pick<TabInstance, 'appId' | 'title' | 'type' | 'adminConsole'>,
+  // POO-486 U0: `id` is optional so the existing literal callers (tests,
+  // strip items that always carry it in production) keep compiling — the
+  // connector singleton is identified by appId OR the constant tab id.
+  tab: Pick<TabInstance, 'appId' | 'title' | 'type' | 'adminConsole'> & { id?: string },
   t: TFunction,
 ): string {
   if (tab.adminConsole) return t(ADMIN_CONSOLE_TITLE_KEYS[tab.adminConsole.kind])
@@ -38,6 +42,8 @@ export function localizedTabTitle(
   // other built-in tab — the persisted zh-Hans literal is only a fallback.
   if (tab.type === 'settings') return t('sidebar.settings')
   if (tab.appId === POLO_APP_ID || tab.type === 'polo') return t('tabName.poloAssistant')
+  // POO-486 U0: the connector market builtin resolves at render time too.
+  if (tab.appId === CONNECTOR_APP_ID || tab.id === CONNECTOR_APP_ID) return t('connector.tabTitle')
   return tab.title
 }
 
@@ -47,5 +53,7 @@ export function localizedAppName(
   t: TFunction,
 ): string {
   if (app.id === POLO_APP_ID) return t('tabName.poloAssistant')
+  // POO-486 U0: the connector market builtin keeps the same render-time rule.
+  if (app.id === CONNECTOR_APP_ID) return t('connector.tabTitle')
   return app.name
 }

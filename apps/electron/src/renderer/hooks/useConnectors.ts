@@ -1,0 +1,114 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { ConnectionInstance, ConnectorId } from '@polo-ai/shared/connectors'
+import { useOptionalProductSpaceContext } from '@/context/ProductSpaceContext'
+
+/**
+ * POO-486 U0 — connector instance state for the market tab (「连接器」).
+ *
+ * Hook template: useMyApps (scope discipline without the wire scope). The
+ * renderer never names the scope on the wire — the trusted side re-derives
+ * account+ProductSpace from Main state on every `connectors:*` call; the
+ * renderer-side scope tuple is used ONLY to route the `connectors:changed`
+ * push (a window of ANOTHER account/space ignores it) and to re-read on a
+ * scope switch. A missing ProductSpace context (legacy local-account window,
+ * isolated test mounts) degrades to an empty idle view, never to fabricated
+ * rows.
+ */
+export interface ConnectorsApi {
+  /** Non-idle instances of the CURRENT scope ('connecting'/'connected'). */
+  instances: ConnectionInstance[]
+  loading: boolean
+  connect: (connectorId: ConnectorId) => Promise<void>
+  disconnect: (connectorId: ConnectorId) => Promise<void>
+}
+
+export function useConnectors(): ConnectorsApi {
+  const spaceContext = useOptionalProductSpaceContext()
+  const accountId = spaceContext?.accountId ?? null
+  const productSpaceId = spaceContext?.activeProductSpaceId ?? null
+
+  const [instances, setInstances] = useState<ConnectionInstance[]>([])
+  const [loading, setLoading] = useState(false)
+  // Primitive scope identity for the push filter and the in-flight guards —
+  // never the per-render object (useMyApps discipline).
+  const scopeRef = useRef<{ accountId: string; productSpaceId: string } | null>(null)
+  scopeRef.current = accountId && productSpaceId ? { accountId, productSpaceId } : null
+  const generationRef = useRef(0)
+
+  const refresh = useCallback(async (): Promise<void> => {
+    const generation = ++generationRef.current
+    try {
+      const api = window.electronAPI?.connectorsGet
+      if (typeof api !== 'function') {
+        setInstances([])
+        setLoading(false)
+        return
+      }
+      setLoading(true)
+      const rows = await api()
+      if (generation !== generationRef.current) return
+      setInstances(Array.isArray(rows) ? rows : [])
+      setLoading(false)
+    } catch {
+      if (generation !== generationRef.current) return
+      // A failed read deads the surface to the idle view (fail closed, same
+      // posture as useMyApps) — never to stale or fabricated state.
+      setInstances([])
+      setLoading(false)
+    }
+  }, [])
+
+  // Reload on every scope change (primitive identity); a scope gap empties
+  // the view.
+  useEffect(() => {
+    const generation = ++generationRef.current
+    if (!accountId || !productSpaceId) {
+      setInstances([])
+      setLoading(false)
+      return
+    }
+    void refresh()
+    return () => {
+      if (generationRef.current === generation) generationRef.current += 1
+    }
+  }, [accountId, productSpaceId, refresh])
+
+  // Live sync: only THIS scope's transitions are applied.
+  useEffect(() => {
+    const off = window.electronAPI?.onConnectorsChanged?.((update) => {
+      const scope = scopeRef.current
+      if (!scope) return
+      if (update.accountId !== scope.accountId || update.productSpaceId !== scope.productSpaceId) return
+      setInstances(Array.isArray(update.instances) ? update.instances : [])
+    })
+    return off
+  }, [])
+
+  const connect = useCallback(async (connectorId: ConnectorId): Promise<void> => {
+    if (!scopeRef.current) return
+    // The transition itself arrives via connectors:changed (and the direct
+    // return value is only a same-tick backstop for a dropped push).
+    const instance = await window.electronAPI.connectorsConnect(connectorId)
+    const scope = scopeRef.current
+    if (instance && scope) {
+      setInstances(current => {
+        const others = current.filter(row => row.connectorId !== connectorId)
+        return [...others, instance]
+      })
+    }
+  }, [])
+
+  const disconnect = useCallback(async (connectorId: ConnectorId): Promise<void> => {
+    if (!scopeRef.current) return
+    await window.electronAPI.connectorsDisconnect(connectorId)
+    // The removal arrives via connectors:changed; nothing optimistic here —
+    // a failed disconnect keeps the card connected.
+  }, [])
+
+  return useMemo(() => ({
+    instances,
+    loading,
+    connect,
+    disconnect,
+  }), [connect, disconnect, instances, loading])
+}

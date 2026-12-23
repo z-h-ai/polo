@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { lazy, Suspense, useEffect } from 'react'
 import type { ReactNode } from 'react'
 import { useStore } from 'jotai'
 import { BodyLayerScopeProvider, POLO_SURFACE_SCOPE } from '@polo-ai/ui'
@@ -12,7 +12,17 @@ import { PaymentCenterView } from './PaymentCenterView'
 import { EmbeddedAdminTabView } from './EmbeddedAdminTabView'
 import { SurfaceLeaveDismiss } from './SurfaceLeaveDismiss'
 import { useTabShell } from '@/context/TabShellContext'
-import type { TabInstance } from '../../../shared/tab-browser-types'
+import { CONNECTOR_TAB_ID, type TabInstance } from '../../../shared/tab-browser-types'
+
+/**
+ * POO-486 U0: the connector market rides a DYNAMIC import (same discipline
+ * as the lazy settings pages) — a static import here would drag the market
+ * (its brand asset included) back into the first-screen static closure and
+ * blow the POO-414 R6 budget.
+ */
+const ConnectorMarketView = lazy(() =>
+  import('@/components/connectors/ConnectorMarketView').then(m => ({ default: m.ConnectorMarketView })),
+)
 
 interface TabContentProps {
   renderPolo: () => ReactNode
@@ -49,6 +59,12 @@ interface TabContentProps {
  * console page onto the generic webapp partition would put a session-bearing
  * admin origin on the wrong cookie jar). The embedded view owns the
  * partition-availability decision; this layer only routes.
+ *
+ * POO-486 U0: the singleton connector market tab (constant
+ * `CONNECTOR_TAB_ID`) NEVER falls back to WebAppView either —
+ * `polo://connector` is a marker URL, not a webview location. The market is
+ * a pure React surface (no guest, no partition), so the routing needs only
+ * the constant id.
  */
 function WebTabLayer({ tab, active }: { tab: TabInstance; active: boolean }) {
   const { paymentCenterPartition } = useTabShell()
@@ -59,7 +75,13 @@ function WebTabLayer({ tab, active }: { tab: TabInstance; active: boolean }) {
     <div className={active ? 'block h-full min-h-0' : 'hidden'}>
       {tab.adminConsole
         ? <EmbeddedAdminTabView tab={tab} active={active} />
-        : isPaymentCenterTab ? <PaymentCenterView tab={tab} active={active} /> : <WebAppView tab={tab} />}
+        : tab.id === CONNECTOR_TAB_ID
+          ? (
+            <Suspense fallback={null}>
+              <ConnectorMarketView />
+            </Suspense>
+          )
+          : isPaymentCenterTab ? <PaymentCenterView tab={tab} active={active} /> : <WebAppView tab={tab} />}
     </div>
   )
 }
