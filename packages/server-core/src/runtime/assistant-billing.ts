@@ -26,7 +26,7 @@ import { writeDiagEvent } from '@polo-ai/shared/diagnostics'
 import { noteAssistantBillingProtocol } from './assistant-billing-protocol'
 import { billingAssistantPreparationResponseSchema, billingRuntimeAdmissionResponseSchema, billingRuntimeFinishResponseSchema, billingUsageSchema, type BillingAssistantSettlementInput, type BillingRuntimeAdmissionInput, type BillingRuntimeUsageInput } from '@polo-ai/shared/admin/billing-runtime-contract'
 import type { AssistantSettlement } from '@polo-ai/shared/agent/assistant-host-tools'
-import type { ManagedBillingContext, ManagedBillingFacts, ManagedBillingHooks, ManagedBillingLease, ManagedBillingResult } from '@polo-ai/shared/credentials/managed-billing-observation'
+import type { BillingRequestBounds, ManagedBillingContext, ManagedBillingFacts, ManagedBillingHooks, ManagedBillingLease, ManagedBillingResult } from '@polo-ai/shared/credentials/managed-billing-observation'
 
 // AdminClient validates the HTTP envelope and returns this flat DTO. Derive
 // its fields from the canonical wire schema; do not require wire idempotent
@@ -96,6 +96,13 @@ export type AssistantBillingSettlementAck = {
  * (`billingRunFinishSchema`), it was only missing on this client-side type. */
 export type AssistantBillingFinishStatus = 'completed' | 'failed' | 'cancelled' | 'unknown'
 
+/** POO-488: the managed search branch widens requestBounds with the search
+ * shape ahead of the generated admin contract copy being regenerated (see
+ * managed-billing-observation). The journal/HTTP boundary still validates
+ * against the generated schema, so search admissions stay rejected there
+ * until the admin-side contract lands. */
+type AssistantBillingAdmissionInput = Omit<BillingRuntimeAdmissionInput, 'requestBounds'> & { requestBounds?: BillingRequestBounds }
+
 export interface AssistantBillingTransport {
   /** POO-409 W1: interface discovery for the assistant admission protocol.
    * Optional — a transport without it negotiates the legacy two-step. */
@@ -109,9 +116,9 @@ export interface AssistantBillingTransport {
   /** POO-409 W1: one combined preparation (start + admission in one
    * idempotent round trip). Optional — only consulted when the discovered
    * preparation contract is advertised. */
-  prepare?(scope: AssistantBillingJournalScope, runId: string, input: BillingRuntimeAdmissionInput, context?: ManagedBillingContext): Promise<unknown>
+  prepare?(scope: AssistantBillingJournalScope, runId: string, input: AssistantBillingAdmissionInput, context?: ManagedBillingContext): Promise<unknown>
   start(scope: AssistantBillingJournalScope, input: { subjectKind: 'polo_assistant'; productSpaceId: string; runId: string }, context?: ManagedBillingContext): Promise<unknown>
-  admit(scope: AssistantBillingJournalScope, runId: string, input: BillingRuntimeAdmissionInput, context?: ManagedBillingContext): Promise<unknown>
+  admit(scope: AssistantBillingJournalScope, runId: string, input: AssistantBillingAdmissionInput, context?: ManagedBillingContext): Promise<unknown>
   report(scope: AssistantBillingJournalScope, input: BillingRuntimeUsageInput): Promise<AssistantBillingSettlementAck>
   /** POO-409 W7: one settlement round trip — the idempotent usage report plus
    * the caller's terminal decision, so no separate finish is paid. Optional —

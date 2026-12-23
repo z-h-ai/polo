@@ -528,3 +528,215 @@ describe('POO-288: prune oldest inline images beyond the recent-8 limit', () => 
     expect(upstreamBody!.equals(eight.body)).toBe(true)
   })
 })
+
+describe('POO-488: managed search requests (/v1/tools/search)', () => {
+  const searchUrl = new URL('https://gateway.example/v1/tools/search')
+
+  test('readManagedRequest accepts the search shape, forwards it verbatim, and produces search requestBounds', async () => {
+    const payload = {
+      model: 'deepseek-web-search',
+      payload: { query: 'bun release notes', count: 5, need_content: false },
+    }
+    const result = await readManagedRequest(mockRequest(payload), searchUrl)
+
+    expect(result.model).toBe('deepseek-web-search')
+    expect(result.requestKind).toBe('search')
+    // Verbatim forwarding: no include_usage/max_tokens rewriting applies.
+    expect(result.body.toString('utf8')).toBe(JSON.stringify(payload))
+    const forwarded = JSON.parse(result.body.toString('utf8'))
+    expect(forwarded.max_tokens).toBeUndefined()
+    expect(forwarded.stream_options).toBeUndefined()
+    expect(result.requestBounds).toEqual({
+      kind: 'search',
+      model: 'deepseek-web-search',
+      bodySha256: createHash('sha256').update(result.body).digest('hex'),
+    })
+  })
+
+  test('readManagedRequest accepts the kimi search payload with a time window', async () => {
+    const payload = {
+      model: 'kimi-web-search',
+      payload: { text_query: 'q', limit: 3, include_content: false, time_window: { start: '2026-12-16' } },
+    }
+    const result = await readManagedRequest(mockRequest(payload), searchUrl)
+
+    expect(result.requestKind).toBe('search')
+    expect(result.model).toBe('kimi-web-search')
+    expect(result.requestBounds).toMatchObject({ kind: 'search', model: 'kimi-web-search' })
+  })
+
+  test('readManagedRequest rejects non-search pseudo-model names and malformed payloads', async () => {
+    // Pseudo-model must end in -web-search
+    await expect(
+      readManagedRequest(mockRequest({ model: 'deepseek-chat', payload: { query: 'q' } }), searchUrl),
+    ).rejects.toThrow('Managed search model is invalid')
+    await expect(
+      readManagedRequest(mockRequest({ model: 'web-search', payload: { query: 'q' } }), searchUrl),
+    ).rejects.toThrow('Managed search model is invalid')
+    // Payload must be a JSON object
+    await expect(readManagedRequest(mockRequest({ model: 'deepseek-web-search' }), searchUrl)).rejects.toThrow('Managed search payload is required')
+    await expect(
+      readManagedRequest(mockRequest({ model: 'deepseek-web-search', payload: 'query' }), searchUrl),
+    ).rejects.toThrow('Managed search payload is required')
+    await expect(
+      readManagedRequest(mockRequest({ model: 'deepseek-web-search', payload: ['q'] }), searchUrl),
+    ).rejects.toThrow('Managed search payload is required')
+    // Top-level key whitelist
+    await expect(
+      readManagedRequest(mockRequest({ model: 'deepseek-web-search', payload: { query: 'q' }, stream: true }), searchUrl),
+    ).rejects.toThrow('Managed search request contains unsupported field')
+    await expect(
+      readManagedRequest(mockRequest({ model: 'deepseek-web-search', payload: { query: 'q' }, max_tokens: 100 }), searchUrl),
+    ).rejects.toThrow('Managed search request contains unsupported field')
+  })
+
+  test('readManagedRequest rejects a search payload above 16 KiB', async () => {
+    const oversized = { model: 'deepseek-web-search', payload: { query: 'q', blob: 'a'.repeat(16 * 1024 + 1) } }
+    await expect(readManagedRequest(mockRequest(oversized), searchUrl)).rejects.toThrow('Managed search payload exceeds bounded input')
+
+    const withinLimit = { model: 'deepseek-web-search', payload: { query: 'q', blob: 'a'.repeat(16 * 1024 - 64) } }
+    const result = await readManagedRequest(mockRequest(withinLimit), searchUrl)
+    expect(result.requestKind).toBe('search')
+  })
+
+  test('readManagedRequest rejects wrong method, query strings, and sibling paths for search', async () => {
+    await expect(readManagedRequest(mockRequest({ model: 'deepseek-web-search', payload: {} }, 'GET'), searchUrl)).rejects.toThrow()
+    await expect(
+      readManagedRequest(mockRequest({ model: 'deepseek-web-search', payload: {} }), new URL('https://gateway.example/v1/tools/search?x=1')),
+    ).rejects.toThrow()
+    await expect(
+      readManagedRequest(mockRequest({ model: 'deepseek-web-search', payload: {} }), new URL('https://gateway.example/v1/tools/other')),
+    ).rejects.toThrow('Managed billing requires OpenAI chat completions, image generations, or tool search')
+  })
+
+  test('observation reports zero-token success for a 2xx valid-JSON search body', () => {
+    const obs = new ManagedBillingObservation(
+      { statusCode: 200, headers: { 'content-type': 'application/json', 'x-oneapi-request-id': 'search-req-7' } } as any,
+      'deepseek-web-search',
+      'search',
+    )
+    obs.push(Buffer.from(JSON.stringify({ data: [{ title: 'T', url: 'https://example.com/a', summary: 'S', date: '2026-12-01', authority: 90 }] })), true)
+
+    expect(obs.result(true)).toMatchObject({
+      inputTokens: 0,
+      outputTokens: 0,
+      requestKind: 'search',
+      actualModel: 'deepseek-web-search',
+      outputDisposition: 'usable',
+      provenance: 'provider_final',
+      terminalReason: 'transport_complete',
+      providerObservation: { version: 1, state: 'observed', providerRequestId: 'search-req-7', responseStatus: 200 },
+    })
+  })
+
+  test('observation reports failure dispositions for degenerate search responses', () => {
+    // Empty body 2xx → no_output (refund semantics ride the lease chain)
+    const emptyObs = new ManagedBillingObservation(
+      { statusCode: 200, headers: { 'content-type': 'application/json' } } as any,
+      'deepseek-web-search',
+      'search',
+    )
+    emptyObs.push(Buffer.alloc(0), true)
+    const emptyResult = emptyObs.result(true)
+    expect(emptyResult).toMatchObject({ inputTokens: 0, outputTokens: 0, requestKind: 'search', outputDisposition: 'no_output' })
+    expect(emptyResult.provenance).toBeUndefined()
+
+    // Invalid JSON body 2xx → no_output (transport complete, nothing usable)
+    const badJsonObs = new ManagedBillingObservation(
+      { statusCode: 200, headers: { 'content-type': 'application/json' } } as any,
+      'deepseek-web-search',
+      'search',
+    )
+    badJsonObs.push(Buffer.from('not-json'), true)
+    const badJsonResult = badJsonObs.result(true)
+    expect(badJsonResult.outputDisposition).toBe('no_output')
+    expect(badJsonResult.provenance).toBeUndefined()
+
+    // Non-2xx → unknown
+    const errorObs = new ManagedBillingObservation(
+      { statusCode: 502, headers: { 'content-type': 'text/plain' } } as any,
+      'deepseek-web-search',
+      'search',
+    )
+    errorObs.push(Buffer.from('Bad Gateway'), true)
+    expect(errorObs.result(true).outputDisposition).toBe('unknown')
+
+    // Interrupted (ended=false) → unknown
+    const okObs = new ManagedBillingObservation(
+      { statusCode: 200, headers: { 'content-type': 'application/json' } } as any,
+      'deepseek-web-search',
+      'search',
+    )
+    okObs.push(Buffer.from(JSON.stringify({ data: [{ url: 'https://example.com/a' }] })), true)
+    const interrupted = okObs.result(false)
+    expect(interrupted.outputDisposition).toBe('unknown')
+    expect(interrupted.terminalReason).toBe('transport_interrupted')
+    expect(interrupted.provenance).toBeUndefined()
+  })
+
+  test('InvocationCredentialProxy admits /v1/tools/search end to end: verbatim upstream, pseudo-model bypasses the chat allowlist, observation succeeds', async () => {
+    const seen: Array<{ path: string; headers: Record<string, unknown>; body: unknown }> = []
+    const upstream = createServer(async (req, res) => {
+      let raw = ''
+      for await (const chunk of req) raw += chunk
+      seen.push({ path: req.url ?? '', headers: req.headers, body: JSON.parse(raw) })
+      res.setHeader('content-type', 'application/json')
+      res.setHeader('x-oneapi-request-id', 'newapi-search-42')
+      res.end(JSON.stringify({ data: [{ title: 'Result', url: 'https://example.com/r', summary: 'S' }] }))
+    })
+    servers.push(upstream)
+    await new Promise<void>(r => upstream.listen(0, '127.0.0.1', r))
+    const addr = upstream.address() as { port: number }
+    const admissions: any[] = []
+    const receipts: any[] = []
+    // allowedModels deliberately holds only the chat model: the search
+    // pseudo-model must pass through the search-kind exemption.
+    const proxy = await startInvocationCredentialProxy(
+      { upstreamBaseUrl: `http://127.0.0.1:${addr.port}/v1`, credential: 'secret-key', credentialHeaders: [{ name: 'authorization', format: 'bearer' }] },
+      {
+        managedPolicy: { allowedModels: ['polo-chat-model'] },
+        billing: {
+          async beforeSend(facts) {
+            admissions.push(facts)
+            return {
+              providerCorrelation: { header: 'X-Polo-Request-Id', nonce: 'd'.repeat(32) },
+              assertCurrent() {},
+              async stage(result) { receipts.push(result) },
+              async settle() {},
+            }
+          },
+        },
+      },
+    )
+    proxies.push(proxy)
+
+    const searchPayload = { model: 'deepseek-web-search', payload: { query: 'q', count: 5, need_content: false } }
+    const response = await fetch(`${proxy.url}/v1/tools/search`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${proxy.capability}`, 'content-type': 'application/json' },
+      body: JSON.stringify(searchPayload),
+    })
+    expect(response.status).toBe(200)
+    const body = await response.json() as any
+    expect(body.data[0].url).toBe('https://example.com/r')
+
+    expect(seen).toHaveLength(1)
+    expect(seen[0]!.path).toBe('/v1/tools/search')
+    expect(seen[0]!.headers.authorization).toBe('Bearer secret-key')
+    expect(seen[0]!.headers['x-polo-request-id']).toBe('d'.repeat(32))
+    expect(seen[0]!.body).toEqual(searchPayload)
+
+    expect(admissions).toHaveLength(1)
+    expect(admissions[0].model).toBe('deepseek-web-search')
+    expect(admissions[0].requestBounds).toMatchObject({ kind: 'search', model: 'deepseek-web-search' })
+    expect(receipts).toHaveLength(1)
+    expect(receipts[0]).toMatchObject({
+      inputTokens: 0,
+      outputTokens: 0,
+      requestKind: 'search',
+      outputDisposition: 'usable',
+      provenance: 'provider_final',
+      providerObservation: { version: 1, state: 'observed', providerRequestId: 'newapi-search-42', responseStatus: 200 },
+    })
+  })
+})
