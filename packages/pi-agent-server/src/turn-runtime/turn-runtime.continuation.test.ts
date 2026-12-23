@@ -192,10 +192,14 @@ describe('POO-480 unit 6 — mergeUsage (plan §3 / §7 ruling ④)', () => {
     });
   });
 
-  it('P3-2: input reads the LAST NON-ZERO segment (a trailing aborted segment reports input 0)', () => {
+  it('P3-2: input reads the LAST NON-ZERO segment (a trailing aborted segment reports all-zero context)', () => {
+    // POO-480 unit 8 review P3-5: the four-field criterion — the aborted
+    // segment is non-empty only when one of input/cacheRead/cacheWrite/
+    // totalTokens is non-zero, so the fixture models it all-zero (the shape
+    // its own comment describes: "reports zeros across the board").
     const merged = mergeUsage([
       { input: 150, output: 50, cacheRead: 10, cacheWrite: 0, totalTokens: 210, cost: { total: 0.01 } },
-      { input: 0, output: 3, cacheRead: 0, cacheWrite: 0, totalTokens: 3, cost: { total: 0 } },
+      { input: 0, output: 3, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { total: 0 } },
     ]);
     expect(merged!.input).toBe(150);
     // Output stays summed across segments (each request billed its own).
@@ -209,7 +213,7 @@ describe('POO-480 unit 6 — mergeUsage (plan §3 / §7 ruling ④)', () => {
     // reflect the context that was actually live.
     const merged = mergeUsage([
       { input: 2000, output: 900, cacheRead: 4800, cacheWrite: 256, totalTokens: 7956, cost: { total: 0.02 } },
-      { input: 0, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { total: 0 } },
+      { input: 0, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { total: 0 } },
     ]);
     expect(merged).toMatchObject({
       input: 2000,
@@ -218,6 +222,30 @@ describe('POO-480 unit 6 — mergeUsage (plan §3 / §7 ruling ④)', () => {
       totalTokens: 7956,
       output: 902,
     });
+  });
+
+  it('POO-480 unit 8 review P3-5: a FULLY-CACHED segment (input 0, cacheRead billed) is NOT skipped — any of the four context fields counts', () => {
+    // pi-ai's accounting: input = prompt − cacheRead − cacheWrite. A segment
+    // served entirely from cache reports input 0 with cacheRead carrying the
+    // real context — an input-only non-zero test would treat it as an empty
+    // segment, skip backwards past it, and misreport the merged context.
+    const merged = mergeUsage([
+      { input: 120, output: 40, cacheRead: 0, cacheWrite: 0, totalTokens: 160, cost: { total: 0.01 } },
+      { input: 0, output: 30, cacheRead: 5000, cacheWrite: 0, totalTokens: 5030, cost: { total: 0.02 } },
+    ]);
+    expect(merged).toMatchObject({
+      input: 0,
+      cacheRead: 5000,
+      cacheWrite: 0,
+      totalTokens: 5030,
+      output: 70,
+    });
+    // cacheWrite alone also counts.
+    const byWrite = mergeUsage([
+      { input: 90, output: 10, totalTokens: 100 },
+      { input: 0, output: 5, cacheWrite: 700, totalTokens: 700 },
+    ]);
+    expect(byWrite).toMatchObject({ cacheWrite: 700, totalTokens: 700, input: 0 });
   });
 
   it('P3-2: the cost structure is ALWAYS present (zero-valued when no segment carries cost)', () => {
@@ -562,8 +590,11 @@ describe('POO-480 unit 6 — the text continuation path (fake session, real runt
     await new Promise(resolve => setTimeout(resolve, 30)); // the loop reaches the parked continuation ('kept' in the buffer)
     const t0 = Date.now();
     await runtime.requestAbort();
-    // Bounded: bail (100ms) + grace (100ms) — far below the parked SDK's forever.
-    expect(Date.now() - t0).toBeLessThan(500);
+    // Bounded: bail (100ms) + grace (100ms) ≈ 200ms. The bound is 10× the
+    // nominal worst case (review P3-7(h)): the point is "bounded, nowhere
+    // near the parked SDK's forever", not timer precision — a tight 500ms
+    // bound flaked under bun --parallel timer pressure.
+    expect(Date.now() - t0).toBeLessThan(2_000);
     await Promise.race([done, new Promise(resolve => setTimeout(resolve, 50))]);
 
     expect(turnEndOf(events)).toMatchObject({ outcome: 'aborted' });

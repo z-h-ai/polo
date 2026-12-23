@@ -181,10 +181,21 @@ export function mergeUsage(usages: readonly MergedUsage[]): MergedUsage | undefi
   // (e.g. the probe N13 shape: the first segment's cacheRead 4800 was the
   // real context, the continuation segment died on an abort before its
   // request was billed).
+  // Unit 8 review P3-5: a segment counts as billed when ANY of the four
+  // context fields is non-zero — NOT input alone. In pi-ai's accounting
+  // input = prompt − cacheRead − cacheWrite, so a segment fully served from
+  // cache reports input 0 with cacheRead/totalTokens carrying the real
+  // context; an input-only test would skip that segment and zero the merged
+  // reading.
   let lastNonZero = last;
   for (let index = usages.length - 1; index >= 0; index--) {
     const usage = usages[index]!;
-    if ((usage.input ?? 0) !== 0) {
+    if (
+      (usage.input ?? 0) !== 0
+      || (usage.cacheRead ?? 0) !== 0
+      || (usage.cacheWrite ?? 0) !== 0
+      || (usage.totalTokens ?? 0) !== 0
+    ) {
       lastNonZero = usage;
       break;
     }

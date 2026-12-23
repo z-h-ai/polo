@@ -1120,7 +1120,7 @@ test('W24 four consecutive truncated tool calls: each blocked, the 4th halts the
   })
 }, 120_000)
 
-test('W26 truncated PROXY tool call (session tool): never executed in the main process, fixed error result reaches the model, complete call path intact', async () => {
+test('W26 truncated PROXY tool call (session tool): never executed in the main process, fixed error result reaches the model, the resent turn (plain text) completes', async () => {
   let streamingRequests = 0
   await withWireWorker({
     contextWindow: 200_000,

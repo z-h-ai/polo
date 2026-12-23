@@ -1820,38 +1820,56 @@ export function buildProjectFilesReadOnlyNotice(allowProjectContext: boolean, pr
 // NEXT user send injects the matching block at the effectiveMessage assembly
 // point (SDK context only — never a user bubble, never persisted) and clears
 // the slot. Fixed English copy, model-facing; the unified trailing sentence
-// tells the model the user's real message follows so a changed task wins.
+// points the model UP at the user's real message (the same direction the
+// interruption reminder uses) so a changed task wins.
 // ---------------------------------------------------------------------------
 
 /** The parked tail is the last ≤200 chars of the turn's final assistant text. */
 const LAST_SYSTEM_STOP_TAIL_CHARS = 200
 
 /** The unified trailing sentence appended to every variant. */
-const LAST_SYSTEM_STOP_FOLLOWS_SENTENCE = "The user's new message follows; if it changes the task, follow it and skip whatever no longer applies."
+const LAST_SYSTEM_STOP_FOLLOWS_SENTENCE = "The user's new message is above; if it changes the task, follow it and skip whatever no longer applies."
+
+/**
+ * The per-outcome body of the parked-stop reminder. The three error-route
+ * rows are written SEPARATELY (POO-480 review P3): a stall is the model's
+ * reply dying partway, no_response is a message that never got ANY reply,
+ * and compaction_failed is not a resume scenario at all — the user's
+ * message never reached the model, so the next turn must resend it, not
+ * continue. stalled/no_response share the visible-conversation resume
+ * sentence; compaction_failed swaps it for the resend instruction.
+ */
+const LAST_SYSTEM_STOP_ERROR_ROUTE_BODIES: Record<'stalled' | 'no_response' | 'compaction_failed', string> = {
+  stalled: `Your previous reply stopped responding partway through. Resume the task from what is already visible in the conversation — do not restart from scratch. Break the remaining work into smaller pieces. ${LAST_SYSTEM_STOP_FOLLOWS_SENTENCE}`,
+  no_response: `Your previous message did not get a response. Resume the task from what is already visible in the conversation — do not restart from scratch. Break the remaining work into smaller pieces. ${LAST_SYSTEM_STOP_FOLLOWS_SENTENCE}`,
+  compaction_failed: `The earlier conversation could not be tidied up, so your message was not sent. Resend the message; it will be sent after the conversation is tidied up. Break the remaining work into smaller pieces. ${LAST_SYSTEM_STOP_FOLLOWS_SENTENCE}`,
+}
 
 /**
  * Build the one-shot reminder for the parked stop. The tail is assistant-
  * authored text, but it still rides the SAME reminder-frame fence as every
  * other quoted context (sanitizeGenUiWidgetContext: the marker text stripped,
  * line breaks collapsed) so it cannot close — or forge structure inside — the
- * `<system-reminder>` frame. Only the incomplete variant carries the tail:
- * it is the one outcome where the model must resume an exact point (stalled/
- * no_response/compaction_failed resume from the visible conversation, and
- * thinking_only/empty_response have no useful written point).
+ * `<system-reminder>` frame; the fence is applied HERE, on the consumer side,
+ * so every parked tail is fenced wherever it is embedded. Only the incomplete
+ * variant carries the tail: it is the one outcome where the model must resume
+ * an exact point (stalled/no_response/compaction_failed resume from the
+ * visible conversation, and thinking_only/empty_response have no useful
+ * written point).
  */
 export function buildLastSystemStopReminder(lastStop: LastSystemStop): string | null {
   const body = (() => {
     switch (lastStop.outcome) {
       case 'incomplete': {
         const tail = lastStop.tail
-          ? ` It ended with: "${lastStop.tail}"`
+          ? ` It ended with: "${sanitizeGenUiWidgetContext(lastStop.tail)}"`
           : ''
         return `Your previous reply stopped before finishing (output limit reached). Continue from the exact point where it stopped — no apology, no recap. If it stopped mid-sentence, continue that sentence. Break the remaining work into smaller pieces and write them one at a time.${tail} ${LAST_SYSTEM_STOP_FOLLOWS_SENTENCE}`
       }
       case 'stalled':
       case 'no_response':
       case 'compaction_failed':
-        return `The previous attempt did not complete (it stalled without producing a response). Resume the task from what is already visible in the conversation — do not restart from scratch. Break the remaining work into smaller pieces. ${LAST_SYSTEM_STOP_FOLLOWS_SENTENCE}`
+        return LAST_SYSTEM_STOP_ERROR_ROUTE_BODIES[lastStop.outcome]
       case 'thinking_only':
         return `Your previous reply spent its entire output allowance on reasoning and produced no answer. Do not repeat that reasoning. Give your conclusion first, then write the remaining work in small pieces, one at a time. ${LAST_SYSTEM_STOP_FOLLOWS_SENTENCE}`
       case 'empty_response':
@@ -12577,29 +12595,37 @@ export class SessionManager implements ISessionManager {
       // Uses <system-reminder> tags so the LLM treats it as transient system guidance
       // rather than part of the user's message content. The original message is stored
       // in session JSONL (line ~3952); this only affects the SDK's in-process context.
+      //
+      // POO-480 unit 8 review P3-1: the stop hand-off (below) and this
+      // interruption note are semantically OPPOSITE — "continue from the
+      // exact point where it stopped" vs "do not repeat or continue the
+      // interrupted response". When a parked stop rides THIS send, the stop
+      // reminder WINS and the interruption note is skipped (the flag is still
+      // consumed one-shot so a stale「was interrupted」cannot leak onto a
+      // later turn).
+      const parkedStop = !internalContinuation ? managed.lastSystemStop : undefined
+      const stopReminder = parkedStop ? buildLastSystemStopReminder(parkedStop) : null
+      if (parkedStop) managed.lastSystemStop = undefined
       let effectiveMessage = message
       if (managed.wasInterrupted) {
-        effectiveMessage = `${message}\n\n<system-reminder>The previous assistant response was interrupted by the user and may be incomplete. Do not repeat or continue the interrupted response unless asked. Focus on the new message above.</system-reminder>`
         managed.wasInterrupted = false
+        if (!stopReminder) {
+          effectiveMessage = `${message}\n\n<system-reminder>The previous assistant response was interrupted by the user and may be incomplete. Do not repeat or continue the interrupted response unless asked. Focus on the new message above.</system-reminder>`
+        }
       }
 
       // POO-480 unit 8 — the「回一句接着做」one-shot hand-off (plan §4 单元 8).
       // The last stop-explaining terminal parked `lastSystemStop`; THIS send
       // consumes it: the hidden reminder tells the model why the previous turn
       // stopped and where, so the user's "回一句" resumes instead of restarting.
-      // One-shot (cleared here — a queued replay of the same turn does not
+      // One-shot (cleared above — a queued replay of the same turn does not
       // re-deliver it); the goal-continuation path is EXCLUDED — the goal's own
       // continuation prompt carries the hand-off (continueGoal consumed the
       // slot already; ruling ⑧ keeps the goal round free of the chat-frame
       // reminder). SDK context only: never a user bubble, never persisted.
-      if (!internalContinuation && managed.lastSystemStop) {
-        const lastStop = managed.lastSystemStop
-        managed.lastSystemStop = undefined
-        const stopReminder = buildLastSystemStopReminder(lastStop)
-        if (stopReminder) {
-          effectiveMessage = `${effectiveMessage}\n\n${stopReminder}`
-          sessionLog.info(`LAST_SYSTEM_STOP_INJECT outcome=${lastStop.outcome} tailChars=${lastStop.tail?.length ?? 0}`)
-        }
+      if (stopReminder) {
+        effectiveMessage = `${effectiveMessage}\n\n${stopReminder}`
+        sessionLog.info(`LAST_SYSTEM_STOP_INJECT outcome=${parkedStop!.outcome} tailChars=${parkedStop!.tail?.length ?? 0}`)
       }
 
       // POO-103: one-shot GenUI widget state injection. Entries were queued by
@@ -13062,9 +13088,13 @@ export class SessionManager implements ISessionManager {
               // event loop) — never from the session-wide lastAssistantMsg,
               // which a body-less turn (W24 tool-exhaustion shape) would
               // resolve to a PREVIOUS round's closing line. No body this
-              // turn → no tail.
+              // turn → no tail. Code-point-safe truncation (P3-6): a UTF-16
+              // slice(-200) could cut an astral emoji in half; Array.from
+              // iterates code points. The reminder-frame fence (marker text
+              // stripped) is applied by the CONSUMERS (buildLastSystemStop-
+              // Reminder / the goal continuation prompt), not here.
               const tailText = turnOutcome === 'incomplete' && typeof turnFinalText === 'string'
-                ? sanitizeGenUiWidgetContext(turnFinalText).slice(-LAST_SYSTEM_STOP_TAIL_CHARS)
+                ? Array.from(turnFinalText).slice(-LAST_SYSTEM_STOP_TAIL_CHARS).join('')
                 : undefined
               managed.lastSystemStop = {
                 outcome: turnOutcome,

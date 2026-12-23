@@ -513,24 +513,13 @@ test('POO-479 unit 4: recordExit carries the REAL retry count summed from turn_o
   expect(record.stopReason).toBe('output_limit')
 })
 
-test('POO-480 unit 8: retries aggregates on the NEW limitDowngrades definition — a rejected raise fallback is never counted', async () => {
-  // The W21 shape: two thinking-only retries, the raised cap rejected once and
-  // falling back ('raise_fallback' — the raised value never took effect). The
-  // worker reports limitDowngrades = 0 (TRUE downgrades only, review P3-1), so
-  // the SessionManager's sum is thinkingRetries(2) + limitDowngrades(0) = 2 —
-  // NOT 3. The aggregate adds the reported counters verbatim; no re-exclusion
-  // happens at the aggregation site.
-  const tracker = startTurnTiming('sess-retries-raise-fallback', 1, { modelId: 'deepseek-chat' })!
-  tracker.markAgentReady()
-  tracker.markChatStarting()
-  const auto = { continuations: 0, thinkingRetries: 2, emptyRetries: 0, toolBlocks: 0, limitDowngrades: 0, overflowResends: 0, compactions: 0, segments: 0 }
-  const retries = auto.continuations + auto.thinkingRetries + auto.emptyRetries + auto.limitDowngrades + auto.overflowResends
-  tracker.recordExit('complete', { stopReason: 'thinking_only', retries })
-  const record = await validSubmitted()
-  expect(retries).toBe(2)
-  expect(record.retries).toBe(2)
-  expect(record.stopReason).toBe('thinking_only')
-})
+// POO-480 unit 8 review P3-7(f): the former "retries aggregates on the NEW
+// limitDowngrades definition" case was DELETED — it re-computed the sum
+// locally instead of exercising the production aggregation point
+// (SessionManager's turn_outcome consumer). The aggregation is now pinned at
+// that real point by turn-terminal-table.test.ts (real sendMessage, the
+// auto counters summed into record.retries), and the raise_fallback shape
+// itself is pinned worker-side by turn-runtime.wire.test.ts W27.
 
 test('POO-479 unit 4: retries stays 0 when no turn_outcome reported (wire default)', async () => {
   const tracker = startTurnTiming('sess-retries-zero', 1, { modelId: 'deepseek-chat' })!
