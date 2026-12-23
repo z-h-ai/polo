@@ -12,6 +12,11 @@
  *   (sessionId, messageId);
  * - a host without the nudge API (older preload/webui) stays silent.
  *
+ * 首屏闭包预算修复: the toast module (sonner call + component) is delivered
+ * through a dynamic import on the first nudge, so each push below POLLs for
+ * the toast call to land (same pattern as the sibling registry test's
+ * waitForPushes) — the assertions themselves are unchanged.
+ *
  * Run per-file:
  * `bun test ./apps/electron/src/renderer/hooks/__tests__/use-notification-nudge.isolated.ts`
  */
@@ -57,7 +62,7 @@ Object.defineProperty(window, 'electronAPI', {
 
 const { render, cleanup } = await import('@testing-library/react')
 const { createElement } = await import('react')
-const { useNotificationNudge } = await import('../../components/app-shell/NotificationNudgeToast')
+const { useNotificationNudge } = await import('../useNotificationNudge')
 
 /** Harness: mount the hook with the callback under test. */
 let capturedCb: ((payload: never) => void) | null = null
@@ -79,6 +84,16 @@ const payload = (overrides: Record<string, unknown> = {}) =>
     ...overrides,
   }) as never
 
+/** The push delivers through the lazy toast module's dynamic import — POLL
+ *  until the expected toast-call count lands (the import resolves on the
+ *  microtask queue at best). */
+const waitForCustomCalls = async (count: number) => {
+  for (let i = 0; i < 40; i++) {
+    if (customCalls.length >= count) return
+    await new Promise(resolve => setTimeout(resolve, 25))
+  }
+}
+
 describe('useNotificationNudge (POO-468)', () => {
   beforeEach(() => {
     customCalls.length = 0
@@ -95,10 +110,11 @@ describe('useNotificationNudge (POO-468)', () => {
     cleanup()
   })
 
-  it('a push renders one custom toast — custom receives a FUNCTION (candidate pitfall)', () => {
+  it('a push renders one custom toast — custom receives a FUNCTION (candidate pitfall)', async () => {
     render(createElement(Harness))
     expect(typeof capturedCb).toBe('function')
     capturedCb!(payload())
+    await waitForCustomCalls(1)
 
     expect(customCalls.length).toBe(1)
     const { arg, options } = customCalls[0]!
@@ -106,9 +122,10 @@ describe('useNotificationNudge (POO-468)', () => {
     expect(options).toMatchObject({ id: 'notification-nudge-nudge-sess-nudge-msg', duration: 5000 })
   })
 
-  it('opening the toast dismisses it and deep links with (sessionId, messageId)', () => {
+  it('opening the toast dismisses it and deep links with (sessionId, messageId)', async () => {
     render(createElement(Harness))
     capturedCb!(payload())
+    await waitForCustomCalls(1)
 
     const node = (customCalls[0]!.arg as (t: string) => unknown)('t-42') as { props: { onOpen: () => void } }
     node.props.onOpen()
@@ -117,13 +134,15 @@ describe('useNotificationNudge (POO-468)', () => {
     expect(openCalls).toEqual([['nudge-sess', 'nudge-msg']])
   })
 
-  it('a repeat of the SAME conversation+event reuses the toast id (replace, not stack)', () => {
+  it('a repeat of the SAME conversation+event reuses the toast id (replace, not stack)', async () => {
     render(createElement(Harness))
     capturedCb!(payload())
     capturedCb!(payload())
     capturedCb!(payload({ messageId: 'nudge-msg-2' }))
+    await waitForCustomCalls(3)
 
     const ids = customCalls.map(c => c.options?.id)
+    expect(ids).toHaveLength(3)
     expect(ids[0]).toBe(ids[1])
     expect(ids[2]).toBe('notification-nudge-nudge-sess-nudge-msg-2')
   })

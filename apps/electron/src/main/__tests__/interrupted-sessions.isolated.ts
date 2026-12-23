@@ -8,7 +8,12 @@
  *   file (a marker applies at most once — a second consume finds nothing);
  * - an unreadable/corrupt record is discarded, not fatal;
  * - the POO-467 bell seam (lastFresh metadata) is written with kind=failed
- *   and the summary/messageId/at fields, and stays silent for empty input.
+ *   and the summary/messageId/at fields, and stays silent for empty input;
+ * - the quit-chain snapshot helper (POO-469 acceptance fix) records only
+ *   sessions still `processing` at the chain top (manual stops report idle
+ *   and are excluded), overwrites with [] when nothing runs, no-ops without
+ *   a session manager and never throws on a broken snapshot source; the
+ *   cancelled-quit rollback removes the record again.
  *
  * POLO_AI_CONFIG_DIR is pointed at a fresh temp dir BEFORE any config import
  * (paths.ts caches CONFIG_DIR at module load). ../logger is doubled so tests
@@ -43,8 +48,15 @@ mock.module('@polo-ai/shared/utils/files', () => ({
   readJsonFileSync: (filePath: string) => JSON.parse(readFileSync(filePath, 'utf-8')),
 }))
 
-const { recordInterruptedSessions, consumeInterruptedSessions, writeLastFreshNotifications } =
-  await import('../interrupted-sessions')
+const {
+  recordInterruptedSessions,
+  consumeInterruptedSessions,
+  writeLastFreshNotifications,
+  recordProcessingSessionsForQuit,
+  clearInterruptedSessionsRecord,
+} = await import('../interrupted-sessions')
+
+type QuitActiveSessionInfo = import('../interrupted-sessions').QuitActiveSessionInfo
 
 const RECORD_FILE = join(configDir, 'interrupted-sessions.json')
 const LAST_FRESH_FILE = join(configDir, 'last-fresh-notifications.json')
@@ -92,6 +104,72 @@ describe('recordInterruptedSessions', () => {
     ).not.toThrow()
     expect(existsSync(RECORD_FILE)).toBe(false)
     failWrites = false
+  })
+})
+
+describe('recordProcessingSessionsForQuit (POO-469 acceptance: quit-time snapshot)', () => {
+  /** Structural double of the SessionManager surface the quit chain reads. */
+  const fakeSessionManager = (infos: QuitActiveSessionInfo[]) => ({
+    getActiveSessionsInfo: () => infos,
+  })
+
+  it('records a session still processing at quit (processing × quit → non-empty record)', () => {
+    recordProcessingSessionsForQuit(fakeSessionManager([
+      { sessionId: 'sess-run', workspaceId: 'ws-1', status: 'processing' },
+    ]))
+
+    expect(existsSync(RECORD_FILE)).toBe(true)
+    const raw = readJson(RECORD_FILE)
+    expect(raw.sessions).toHaveLength(1)
+    expect(raw.sessions[0].sessionId).toBe('sess-run')
+    expect(raw.sessions[0].workspaceId).toBe('ws-1')
+    expect(typeof raw.sessions[0].at).toBe('number')
+  })
+
+  it('keeps the manual-stop exclusion: a stopRequested session reports idle and is not recorded', () => {
+    recordProcessingSessionsForQuit(fakeSessionManager([
+      { sessionId: 'sess-stopped', workspaceId: 'ws-1', status: 'idle' },
+      { sessionId: 'sess-run', workspaceId: 'ws-2', status: 'processing' },
+    ]))
+
+    expect(readJson(RECORD_FILE).sessions.map((s: { sessionId: string }) => s.sessionId))
+      .toEqual(['sess-run'])
+  })
+
+  it('overwrites a stale record with an empty snapshot when nothing is processing', () => {
+    recordInterruptedSessions([{ sessionId: 'stale', workspaceId: 'ws-old', at: 1 }])
+
+    recordProcessingSessionsForQuit(fakeSessionManager([]))
+
+    expect(readJson(RECORD_FILE).sessions).toEqual([])
+  })
+
+  it('no-ops without a session manager — no record file is written', () => {
+    recordProcessingSessionsForQuit(null)
+    recordProcessingSessionsForQuit(undefined)
+
+    expect(existsSync(RECORD_FILE)).toBe(false)
+  })
+
+  it('never throws when the snapshot source throws — shutdown is not blocked by the record', () => {
+    expect(() => recordProcessingSessionsForQuit({
+      getActiveSessionsInfo: () => { throw new Error('manager already torn down') },
+    })).not.toThrow()
+  })
+})
+
+describe('clearInterruptedSessionsRecord (quit-cancelled rollback)', () => {
+  it('removes the record written before the quit was cancelled', () => {
+    recordInterruptedSessions(RECORDS)
+
+    clearInterruptedSessionsRecord()
+
+    expect(existsSync(RECORD_FILE)).toBe(false)
+  })
+
+  it('no-ops when no record exists', () => {
+    expect(() => clearInterruptedSessionsRecord()).not.toThrow()
+    expect(existsSync(RECORD_FILE)).toBe(false)
   })
 })
 

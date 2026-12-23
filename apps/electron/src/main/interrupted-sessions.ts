@@ -7,9 +7,19 @@ import { mainLog } from './logger'
 /**
  * POO-469 — record of sessions that were still processing when the app quit.
  *
- * Written in the before-quit cleanup chain right before `flushAllSessions()`
- * (after the user confirmed the quit — an unconfirmed quit never reaches the
- * cleanup). On the next launch the file is consumed: every recorded session
+ * Written at the TOP of the before-quit cleanup chain (right after the quit
+ * passes the confirm gate — an unconfirmed quit never reaches the cleanup),
+ * BEFORE any runtime teardown step. Acceptance fix (真机 E2E NT-LIFE-02): the
+ * snapshot previously ran just before `flushAllSessions()`, AFTER
+ * `shutdownLocalAppRuntime` / `shutdownCliManagedBrokers` — teardown steps
+ * that stop the runtimes a turn may be running on, settling its processing
+ * state before the snapshot ever read it, so the record was written empty
+ * (`{"sessions":[]}`) even with a task running. Early is the contract: the
+ * only cost is a task that completes by itself during the remaining chain
+ * being marked interrupted (cosmetic), while the late position silently lost
+ * every task the teardown steps themselves killed.
+ *
+ * On the next launch the file is consumed: every recorded session
  * gets a `response_interrupted` info message with `interruptReason: 'app-quit'`
  * pushed (SessionManager.markSessionsInterruptedByAppQuit) so the chat shows
  * 「上次这一轮没跑完」 with a 「让它接着做」 affordance, and the POO-467 bell
@@ -57,6 +67,71 @@ export function recordInterruptedSessions(entries: readonly InterruptedSessionRe
     mainLog.info('[interrupted-sessions] recorded', { count: entries.length })
   } catch (error) {
     mainLog.error('[interrupted-sessions] failed to write record:', error)
+  }
+}
+
+/**
+ * One entry of the structural view below — mirrors ActiveSessionInfo's
+ * status union (SessionProcessingStatus) without importing server-core.
+ */
+export interface QuitActiveSessionInfo {
+  sessionId: string
+  workspaceId: string
+  status: 'idle' | 'processing' | 'waiting_input' | 'error' | 'completed'
+}
+
+/**
+ * Structural view of the SessionManager surface the quit chain needs — keeps
+ * this module decoupled from the SessionManager class (tests use a fake).
+ * `status` follows getActiveSessionsInfo's contract: `processing` while the
+ * turn is live, `idle` once the user requested a stop (manual stops must not
+ * be recorded).
+ */
+export interface QuitActiveSessionsSource {
+  getActiveSessionsInfo(): ReadonlyArray<QuitActiveSessionInfo>
+}
+
+/**
+ * Snapshot the still-processing sessions for a quit that is GOING TO happen.
+ * Called at the TOP of the before-quit cleanup chain — before any runtime
+ * teardown can settle a turn out from under the snapshot (see the module
+ * header). No session manager (degenerate boot) → nothing to record. A
+ * throwing snapshot source is logged and skipped: best-effort, the chain must
+ * keep running. Still overwrites the file with an empty list when nothing was
+ * processing (stale records never survive a completed quit).
+ */
+export function recordProcessingSessionsForQuit(sessionManager: QuitActiveSessionsSource | null | undefined): void {
+  if (!sessionManager) return
+  let infos: ReturnType<QuitActiveSessionsSource['getActiveSessionsInfo']>
+  try {
+    infos = sessionManager.getActiveSessionsInfo()
+  } catch (error) {
+    mainLog.error('[interrupted-sessions] failed to snapshot active sessions at quit:', error)
+    return
+  }
+  recordInterruptedSessions(
+    infos
+      .filter(info => info.status === 'processing')
+      .map(info => ({
+        sessionId: info.sessionId,
+        workspaceId: info.workspaceId,
+        at: Date.now(),
+      })),
+  )
+}
+
+/**
+ * Roll the record back when the quit ends up NOT happening (local-app-runtime
+ * / cli-broker cancel, cleanup-chain failure — the app keeps running). The
+ * record must only describe a quit that actually stopped the tasks; a
+ * cancelled quit that kept the file would mark sessions interrupted that are
+ * still alive. Best-effort, never throws.
+ */
+export function clearInterruptedSessionsRecord(): void {
+  try {
+    if (existsSync(INTERRUPTED_SESSIONS_FILE)) unlinkSync(INTERRUPTED_SESSIONS_FILE)
+  } catch (error) {
+    mainLog.error('[interrupted-sessions] failed to clear record:', error)
   }
 }
 
