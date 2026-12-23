@@ -2802,7 +2802,10 @@ export default function App() {
   /**
    * POO-467 (A5): the window/panel stopped displaying the session — in the
    * token model this is the shell-owned clear when the displayed chat view
-   * moves off the session (view switch, tab leave, teardown). Main process
+   * moves off the session (view switch, tab leave, navigation away — only
+   * these in-renderer moves reach here; renderer/window teardown cannot
+   * send a clear, so a closed window's token stays registered and the
+   * runtime handback waits for app quit = 既有行为). Main process
    * CASes the clear against the token's own binding, so a stale clear can
    * never clobber the conversation the user just switched to. No optimistic
    * hasUnread flip: leaving a conversation does not make it unread; the bell

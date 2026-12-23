@@ -90,10 +90,15 @@ export interface ISessionManager {
    * POO-467 整合修复: `webContentsId` (from the RPC context) records the
    * token's OWNING WINDOW — the bell's attention layer requires that window
    * to hold focus (失焦＝不看了); the ownership return chain never reads it.
-   * Null/undefined (headless callers) keeps the legacy "registered = viewed"
+   * 整合修复二轮: the RPC layer passes the claim only when the host wires a
+   * focus source (windowManager recognizes the window) — null/undefined
+   * (headless callers, remote servers) keeps the legacy "registered = viewed"
    * semantics.
+   * 整合修复二轮 (C): returns whether the registration TOOK EFFECT — false
+   * for a tombstoned (already-cleared) token, whose late replayed set must
+   * not rebind the server-owned client active session (cf. main 7b9996272).
    */
-  setActiveViewingSession(sessionId: string, workspaceId: string, token: string, webContentsId?: number | null): void
+  setActiveViewingSession(sessionId: string, workspaceId: string, token: string, webContentsId?: number | null): boolean
   /**
    * Session-scoped token CAS clear: only removes the binding when `token` is
    * currently bound to `sessionId` in `workspaceId`.

@@ -10941,8 +10941,23 @@ export class SessionManager implements ISessionManager {
    * 不看了); the ownership return chain below never reads it. A caller with
    * no window (null/undefined — headless and the pre-existing tests) keeps
    * the legacy "registered = viewed" semantics.
+   *
+   * 整合修复二轮 (A: attention requires a focus source): the setActiveViewing
+   * RPC passes the window claim ONLY when the host actually wires focus —
+   * its windowManager recognizes the webContentsId and pushes
+   * setWindowFocused for it (index.ts bootstrap). A host with no focus
+   * source (the remote server: windowManager undefined; an unrecognized
+   * window id) never receives a focus push, so a window claim there would
+   * make every completion ring as fake unread — those registrations arrive
+   * with no claim and keep the legacy "registered = viewed" semantics.
+   *
+   * 整合修复二轮 (C: 墓碑门控 client 绑定): returns whether the registration
+   * TOOK EFFECT (false for a tombstoned set) so the RPC layer binds the
+   * server-owned client session only after a live registration — a late
+   * replayed set must not drag the client binding off the successor session
+   * (the exact defect main fixed in 7b9996272).
    */
-  setActiveViewingSession(sessionId: string, workspaceId: string, token: string, webContentsId?: number | null): void {
+  setActiveViewingSession(sessionId: string, workspaceId: string, token: string, webContentsId?: number | null): boolean {
     // [leak fix] observability (真机排查): every registration reaching the main
     // process is logged with the token prefix so leave/rebind sequences can be
     // reconstructed from logs.
@@ -10954,7 +10969,7 @@ export class SessionManager implements ISessionManager {
     // shell mints a fresh token per registration, so ignoring is lossless.
     if (this.clearedViewingTokens.has(token)) {
       sessionLog.debug(`[viewing-token] set ignored (tombstoned) token=${token.slice(0, 8)}`)
-      return
+      return false
     }
     const previous = this.activeViewingTokens.get(token)
     const moved = previous?.sessionId !== sessionId || previous?.workspaceId !== workspaceId
@@ -10977,6 +10992,7 @@ export class SessionManager implements ISessionManager {
     // POO-467 (M3 review): the watched conversation leaves the bell while
     // viewed — a binding change re-broadcasts so the row drops at once.
     if (moved) this.emitNotificationCenterChanged()
+    return true
   }
 
   /**
@@ -11068,12 +11084,41 @@ export class SessionManager implements ISessionManager {
    * bell aggregate — M3 semantics for the focus dimension: blurring (or
    * closing) the window makes the conversation nobody is looking at ring
    * again at once, re-focusing restores the silence.
+   *
+   * 整合修复二轮 (回焦收敛已读): a completion that landed while the window was
+   * blurred converged the session to unread (the attention set did not
+   * include it — 失焦＝不看了). RE-focusing replays the registration path's
+   * read rule for every session this window still owns a token of: not
+   * processing + unread → markSessionRead (hasUnread clears and the fresh
+   * event moves into the seen ledger, 进了那个对话也算看过) BEFORE the
+   * replay. Without this the refocused conversation keeps hasUnread with no
+   * 「看过的」 row and rings again as a phantom when the user later leaves.
+   * The seeding path (index.ts replays already-focused windows through this
+   * same method after wiring) gets the identical convergence for free.
    */
   setWindowFocused(webContentsId: number, focused: boolean): void {
     const before = this.focusedWindowIds.has(webContentsId)
     if (focused === before) return
-    if (focused) this.focusedWindowIds.add(webContentsId)
-    else this.focusedWindowIds.delete(webContentsId)
+    if (focused) {
+      this.focusedWindowIds.add(webContentsId)
+      // 整合修复二轮: replay the registration path's read rule for the
+      // sessions this window owns tokens of (dedup — several tokens of one
+      // session may sit on the same window). markSessionRead's IN-MEMORY
+      // convergence (hasUnread / lastFresh → seen ledger) is synchronous, so
+      // the replay below already carries the settled aggregate; the fire-
+      // and-forget tail is only the metadata persist + its own broadcasts.
+      const converged = new Set<string>()
+      for (const bound of this.activeViewingTokens.values()) {
+        if (bound.webContentsId !== webContentsId || converged.has(bound.sessionId)) continue
+        converged.add(bound.sessionId)
+        const managed = this.sessions.get(bound.sessionId)
+        if (managed && !managed.isProcessing && managed.hasUnread) {
+          void this.markSessionRead(bound.sessionId)
+        }
+      }
+    } else {
+      this.focusedWindowIds.delete(webContentsId)
+    }
     sessionLog.debug(`[window-focus] webContents=${webContentsId} focused=${focused}`)
     this.emitNotificationCenterChanged()
   }

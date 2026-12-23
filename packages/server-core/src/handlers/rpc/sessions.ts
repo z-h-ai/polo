@@ -908,24 +908,49 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
               { code: 'workspace_context_mismatch' },
             )
           }
-          // This server-owned client binding is the authority used by
-          // session-scoped mutations such as Creator Skill installation. In
-          // the token ownership model the registration always takes effect
-          // (the shell owns the token), so the binding follows it directly.
-          bindClientActiveSession(ctx.clientId, activeWorkspaceId, sessionId)
+          // 整合修复二轮 (A: attention requires a focus source): hand the
+          // window claim to the registration ONLY when this host actually
+          // wires focus — its windowManager recognizes the webContentsId and
+          // its focus/blur/closed transitions push sessionManager
+          // .setWindowFocused (the Electron main bootstrap). A claim from a
+          // host with no focus source (the remote server: windowManager
+          // undefined; an unrecognized window id) would never receive a
+          // focus push, so the attention layer would read that token as
+          // never-watched and every completion would ring as fake unread —
+          // such registrations keep the legacy "registered = viewed"
+          // semantics instead.
+          const attentionWindowId = ctx.webContentsId != null
+            && deps.windowManager?.getWindowByWebContentsId(ctx.webContentsId) != null
+            ? ctx.webContentsId
+            : null
+          // Track which session user is actively viewing (shell-owned token
+          // registration, for unread state machine + viewing-leave ownership).
+          // POO-467 merge note: main's generation/epoch fences were the CAS of
+          // its per-workspace single binding; the token model supersedes them —
+          // each view's registration carries its own fresh token and the CAS
+          // clear resolves per-token, so a stale set cannot resurrect a
+          // cleared binding (same-view events are ordered per client).
+          // POO-467 整合修复: the caller's webContentsId rides along as the
+          // token's OWNING WINDOW — the bell's attention layer (失焦＝不看了)
+          // requires it to hold focus; the ownership return chain never reads
+          // it.
+          const registered = sessionManager.setActiveViewingSession(
+            sessionId,
+            command.workspaceId,
+            command.token,
+            attentionWindowId,
+          )
+          // 整合修复二轮 (C: 墓碑门控 client 绑定): this server-owned client
+          // binding is the authority used by session-scoped mutations such as
+          // Creator Skill installation. It follows the registration ONLY when
+          // the registration took effect — a tombstoned set (a late replay of
+          // an already-cleared token arriving through the await window above)
+          // bound nothing in the session layer and must not drag the client
+          // binding off the successor session either (the exact defect main
+          // fixed in 7b9996272 for main's single-binding model).
+          if (registered) bindClientActiveSession(ctx.clientId, activeWorkspaceId, sessionId)
+          return registered
         }
-        // Track which session user is actively viewing (shell-owned token
-        // registration, for unread state machine + viewing-leave ownership).
-        // POO-467 merge note: main's generation/epoch fences were the CAS of
-        // its per-workspace single binding; the token model supersedes them —
-        // each view's registration carries its own fresh token and the CAS
-        // clear resolves per-token, so a stale set cannot resurrect a
-        // cleared binding (same-view events are ordered per client).
-        // POO-467 整合修复: the caller's webContentsId rides along as the
-        // token's OWNING WINDOW — the bell's attention layer (失焦＝不看了)
-        // requires it to hold focus; the ownership return chain never reads
-        // it.
-        return sessionManager.setActiveViewingSession(sessionId, command.workspaceId, command.token, ctx.webContentsId)
       case 'setPermissionMode':
         return sessionManager.setSessionPermissionMode(sessionId, command.mode)
       case 'setThinkingLevel':

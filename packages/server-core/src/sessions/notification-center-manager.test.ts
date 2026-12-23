@@ -12,7 +12,8 @@
  * badge formula (M2), the watched-session bell skip (M3), the global seen
  * merge (M5), and the sweep/stop semantics (m3/m5). The 整合修复 round adds
  * the window-focus attention layer (失焦＝不看了, FOCUS-1/2/3) and its
- * replay semantics on top of the token set.
+ * replay semantics on top of the token set; the 整合修复二轮 adds FOCUS-4
+ * (失焦完成 → 回焦收敛已读 → 离开不再响的完整回路).
  *
  * Run: `bun test packages/server-core/src/sessions/notification-center-manager.test.ts`
  */
@@ -975,11 +976,14 @@ describe('POO-467 整合修复: window-focus attention (失焦＝不看了)', ()
 
     // 失焦 (switch away / hide) — attention gone, the OWNING-WINDOW token
     // stays registered: the unhandled card rings red AT ONCE (spec :69 —
-    // 提醒看你在不在看，状态看事实), no further event needed.
+    // 提醒看你在不在看，状态看事实), no further event needed. The blur's
+    // attention change itself REPLAYS the aggregate exactly once (M3
+    // semantics — the row appears on that push).
+    const pushesBefore = bellSnapshots().length
     sm.setWindowFocused(11, false)
     expect(snap().needs.map(n => n.sessionId)).toEqual([managed.id])
     expect(badgeCalls.at(-1)).toMatchObject({ count: 1, hasNeeds: true })
-    expect(bellSnapshots().length).toBeGreaterThan(0)
+    expect(bellSnapshots().length).toBe(pushesBefore + 1)
   })
 
   it('FOCUS-2 (spec :84) completing while the window is blurred leaves with isViewing=false — the system-notification half — and the ownership token stays', async () => {
@@ -1029,5 +1033,46 @@ describe('POO-467 整合修复: window-focus attention (失焦＝不看了)', ()
     expect(snap().needs).toHaveLength(0)
     expect(badgeCalls.at(-1)).toMatchObject({ count: 0, hasNeeds: false })
     expect(bellSnapshots().length).toBe(pushesBefore + 1)
+  })
+
+  it('FOCUS-4 (整合修复二轮) 完整回路: 失焦完成 → 回焦收敛已读（有「看过的」留底）→ 离开后不再响', async () => {
+    const done = seed({ id: 'nt-focus4', hasUnread: false })
+    done.messages = [
+      { id: 'nt-focus4-u', role: 'user', content: '写个周报', timestamp: Date.now() },
+      { id: 'nt-focus4-a', role: 'assistant', content: '第一版写好了', timestamp: Date.now(), isIntermediate: false },
+    ] as Message[]
+    sm.setActiveViewingSession(done.id, WS_ID, 'tok-focus4', 14)
+    sm.setWindowFocused(14, true)
+
+    // 失焦期间完成（FOCUS-2 已钉住的一半）：不再在看 → 未读 + lastFresh，
+    // 提醒事实带 isViewing=false。
+    sm.setWindowFocused(14, false)
+    done.messages = [
+      ...done.messages,
+      { id: 'nt-focus4-a2', role: 'assistant', content: '第二版写好了', timestamp: Date.now(), isIntermediate: false },
+    ] as Message[]
+    await onProcessingStopped('nt-focus4', 'complete')
+    expect(done.hasUnread).toBe(true)
+    expect(done.lastFresh).toBeTruthy()
+    expect(reminderEvents.at(-1)).toMatchObject({ sessionId: done.id, kind: 'done', isViewing: false })
+
+    // 回焦（含播种路径同款入口）：复用注册路径的已读规则——不在处理且有未读
+    // → markSessionRead，再重播。hasUnread 收敛为 false，fresh 事件移入
+    // seen 账本（进了那个对话也算看过）。
+    const pushesBefore = bellSnapshots().length
+    sm.setWindowFocused(14, true)
+    expect(done.hasUnread).toBe(false)
+    expect(done.lastFresh).toBeUndefined()
+    expect(snap().fresh).toHaveLength(0)
+    expect(snap().seen.map(s => s.sessionId)).toContain(done.id)
+    expect(badgeCalls.at(-1)).toMatchObject({ count: 0, hasNeeds: false })
+    expect(bellSnapshots().length).toBe(pushesBefore + 1)
+
+    // 离开（token CAS clear）：没有未读也没有 fresh —— 不再响；seen 行留下
+    // 但那是熄灭的留底，不进徽标。
+    sm.clearActiveViewingSession('tok-focus4', done.id, WS_ID)
+    expect(snap().fresh).toHaveLength(0)
+    expect(snap().needs).toHaveLength(0)
+    expect(badgeCalls.at(-1)).toMatchObject({ count: 0, hasNeeds: false })
   })
 })
