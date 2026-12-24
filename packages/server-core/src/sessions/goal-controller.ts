@@ -53,6 +53,21 @@ import { sanitizeLastStopTail } from './last-stop-sanitize'
 export const GOAL_MAX_NO_PROGRESS_ROUNDS = 3
 
 /**
+ * POO-493 GOALW-02: consecutive independent-verification failures tolerated
+ * for the SAME completion candidate. The candidate → not_satisfied → active →
+ * re-file loop used to have no budget: an agent re-filing a byte-identical
+ * candidate burned a full round plus a paid no-tools query every time. After
+ * this many consecutive not_satisfied verdicts on the same candidate
+ * fingerprint the goal pauses `awaiting_user` with the per-criterion findings
+ * instead of running another round. Infra failures (`failed`) and truncated
+ * records keep their pause('error') attribution with the real cause on EVERY
+ * failure — they start no next round, so they never count toward (or consume)
+ * this budget. A different candidate fingerprint or a resume() resets the
+ * count (the first failure keeps today's exact behavior).
+ */
+export const GOAL_MAX_VERIFY_ROUNDS = 2
+
+/**
  * Fail-safe deadline for the pause-time durable flush. A slow/hung store must
  * never keep a manual stop waiting forever: after the deadline the stop
  * proceeds anyway and the failure is recorded in the transcript.
@@ -462,10 +477,7 @@ export function buildGoalContinuationPrompt(
   if (record.verification && record.verification.status !== 'passed') {
     lines.push('')
     lines.push('Previous independent verification of this goal did NOT pass. Address these specific findings in this round (do not simply re-file the same candidate):')
-    for (const criterion of record.verification.criteria) {
-      lines.push(`- ${criterion.passed ? '✓' : '✗'} ${criterion.criterion}${criterion.note ? ` — ${criterion.note}` : ''}`)
-    }
-    if (record.verification.error) lines.push(`- Verifier notes: ${record.verification.error}`)
+    lines.push(...verificationFindingLines(record.verification))
   }
   if (producedMessages.length > 0) {
     lines.push('')
@@ -481,6 +493,39 @@ export function buildGoalContinuationPrompt(
   lines.push('- NEVER claim completion yourself, even when every todo is checked: file goal_update kind "candidate" with the real artifact paths (or, for a text deliverable, the persisted assistant message id listed above) plus per-criterion evidence. An independent verification step decides.')
   lines.push('</goal_continuation>')
   return lines.join('\n')
+}
+
+/**
+ * The per-criterion findings of one verification receipt, in the line shape
+ * the ICR-2 continuation prompt has always injected. POO-493 GOALW-02 shares
+ * this constructor with the verify-budget pause detail so the paused user
+ * sees EXACTLY what the next round would be told to fix.
+ */
+function verificationFindingLines(verification: GoalVerificationReceipt): string[] {
+  const lines: string[] = []
+  for (const criterion of verification.criteria) {
+    lines.push(`- ${criterion.passed ? '✓' : '✗'} ${criterion.criterion}${criterion.note ? ` — ${criterion.note}` : ''}`)
+  }
+  if (verification.error) lines.push(`- Verifier notes: ${verification.error}`)
+  return lines
+}
+
+/**
+ * POO-493 GOALW-02: stable content identity of a completion candidate —
+ * summary + server-validated evidence, deliberately EXCLUDING `reportedAt`
+ * (every round restamps it; only a re-filed claim counts as the same
+ * candidate for the verify-retry budget) and EXCLUDING each evidence `note`
+ * (protocol-marked untrusted/display-only in goal.ts — a re-worded note is
+ * not new work and must not escape the budget; JSON.stringify drops
+ * undefined keys, so with-note and without-note serialize identically).
+ */
+function candidateFingerprint(candidate: NonNullable<GoalRecord['candidate']>): string {
+  return createHash('sha256')
+    .update(JSON.stringify({
+      summary: candidate.summary,
+      evidence: candidate.evidence.map((item) => ({ ...item, note: undefined })),
+    }))
+    .digest('hex')
 }
 
 /** Strict JSON extraction for the verification answer (fail-closed). */
@@ -738,6 +783,20 @@ export interface GoalRuntimeState {
    * (verification never survives a restart).
    */
   verificationModel?: string
+  /**
+   * POO-493 GOALW-02: the verify-retry budget for the CURRENT candidate —
+   * how many consecutive not_satisfied verdicts the SAME candidate
+   * fingerprint has already collected this run. A different fingerprint (a
+   * new round's candidate), a startGoal (a new goal) or a resume() resets
+   * the count. The OTHER restart of a paused run — a user reply to an
+   * `awaiting_user` pause — goes through bindTurn's auto-resume
+   * (runGeneration + 1, NOT via resume()), which does not explicitly reset
+   * the count: the reply resets it only by changing the candidate
+   * (fingerprint mismatch), while an unchanged candidate deliberately keeps
+   * counting across that restart (intentional; pinned by a GOALW-02 test).
+   * Runtime-only scratch, like every other guard here — never persisted.
+   */
+  verifyFailure?: { fingerprint: string; count: number }
 }
 
 export function createGoalRuntimeState(): GoalRuntimeState {
@@ -908,6 +967,12 @@ export class GoalController {
     const freshRuntime = this.runtimeOf(managed)
     freshRuntime.toolCallIndex = new Map()
     freshRuntime.pairingLosses = []
+    // POO-493 GOALW-02 (review fix): the verify-retry budget is per-goal run
+    // scratch like everything else above — a previous goal's failure count
+    // must never leak into a NEW goal (two byte-identical candidates across
+    // the goal boundary would otherwise be misread as "the same candidate
+    // failed twice" and pause on the new goal's FIRST verification).
+    freshRuntime.verifyFailure = undefined
     managed.goal = goal
     this.host.info(`[goal] created ${goal.id} for session ${managed.id}`)
     this.host.persistSession(managed.id)
@@ -996,6 +1061,9 @@ export class GoalController {
     managed.goal = resumed
     const runtime = this.runtimeOf(managed)
     runtime.noProgressRounds = 0
+    // POO-493 GOALW-02: a resume is a fresh user-sanctioned attempt — the
+    // verify-retry budget starts over for whatever candidate comes next.
+    runtime.verifyFailure = undefined
     // Re-capture: the user may have switched the session model while paused —
     // the NEXT verification must be attributed to (and run on) the model that
     // is actually in effect for this new run.
@@ -1797,6 +1865,7 @@ export class GoalController {
       : withReceipt.candidate
     managed.goal = withReceipt
     if (receipt.status === 'passed') {
+      runtime.verifyFailure = undefined
       await this.completeGoal(managed)
       return 'settled'
     }
@@ -1816,6 +1885,35 @@ export class GoalController {
       await this.pause(managed, 'error', detail)
       await this.host.appendGoalMessage(managed.id, `Goal paused: ${detail}`)
     } else {
+      // POO-493 GOALW-02 (review fix): the verify-retry budget lives ONLY on
+      // the not_satisfied branch — the loop it bounds is exactly
+      // not_satisfied → active → re-file → verify. An infra `failed` verdict
+      // (query timeout, non-JSON answer, error_max_turns) and an irreversibly
+      // truncated record are pause('error') outcomes with the real cause
+      // above, never budget events: an error pause starts no next round, so
+      // there is nothing to spend a budget on, and the pause must keep its
+      // REAL cause
+      // (a swallowed attribution here would mis-pause `awaiting_user` with a
+      // findings list for what is actually a broken query or a truncated
+      // record — on any failure round, not just the second).
+      if (withReceipt.candidate) {
+        const fingerprint = candidateFingerprint(withReceipt.candidate)
+        const consecutive = runtime.verifyFailure?.fingerprint === fingerprint
+          ? runtime.verifyFailure.count + 1
+          : 1
+        runtime.verifyFailure = { fingerprint, count: consecutive }
+        if (consecutive >= GOAL_MAX_VERIFY_ROUNDS) {
+          runtime.verifyFailure = undefined
+          const detail = [
+            `The same completion candidate was rejected by independent verification ${GOAL_MAX_VERIFY_ROUNDS} times in a row, so the goal is paused instead of re-verifying an unchanged candidate again. Review the findings below; adjust the work or the approach, then resume.`,
+            'Findings:',
+            ...verificationFindingLines(receipt),
+          ].join('\n')
+          await this.pause(managed, 'awaiting_user', detail)
+          await this.host.appendGoalMessage(managed.id, `Goal paused: ${detail}`)
+          return 'settled'
+        }
+      }
       managed.goal = { ...managed.goal, status: 'active' }
     }
     this.host.persistSession(managed.id)

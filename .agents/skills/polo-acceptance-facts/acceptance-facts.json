@@ -1,6 +1,7 @@
 {
   "schema_version": 1,
   "repo": "polo",
+  "updated": "2026-12-24",
   "environments": {
     "note": "客户端不直连固定地址：服务端地址来自隔离配置目录里 config.json 的 adminUrl，由启动命令的 --admin-url 写入",
     "staging_admin_url": "https://staging.admin.z-h-ai.com/"
@@ -8,14 +9,21 @@
   "accounts": {
     "source": "local-file",
     "path": "环境变量 POLO_ACCEPTANCE_ACCOUNTS_FILE，未设时是 ~/.polo-acceptance/accounts.json",
-    "format": "JSON：schema_version 恒为 1；accounts 下有 enterprise 与 personal 两个档案，各含 identifier 与 password；文件权限 0600"
+    "available_profiles": {
+      "accounts.json": ["enterprise", "personal"],
+      "accounts.obs358-local.json": ["obs358 本机专用"],
+      "accounts.obs358-staging.json": ["obs358 预发专用"],
+      "accounts.production.json": ["生产档案（生产登录属红单前置，非必要不用）"]
+    },
+    "format": "JSON：schema_version 恒为 1；accounts 下各档案含 identifier 与 password；文件权限 0600"
   },
   "required_processes": [],
   "journeys": {
     "login": { "tier": "core", "entrypoints": ["admin:login"] },
     "skill-import": { "tier": "core", "entrypoints": ["pskill:importFromLocal"] },
     "project-files": { "tier": "core", "entrypoints": ["pc:uploadFile"] },
-    "apps-refactor": { "tier": "core", "entrypoints": ["genui:generate_app", "genui:render_ui"] }
+    "apps-refactor": { "tier": "core", "entrypoints": ["genui:generate_app", "genui:render_ui"] },
+    "note": "可执行用例在 apps/electron/e2e/live-admin/journeys/（2026-12-24 已有 26 个文件）；已发布内容 48 条用例册见 SKILL.md 第 7 节，跨卡台账落点由验收基线线定"
   },
   "change_kinds": [
     {
@@ -48,24 +56,24 @@
   ],
   "known_gaps": [
     {
-      "item": "预发两个验收账号未建",
-      "blocks": ["login", "skill-import", "project-files"],
-      "until": "建账号的卡完成后把账号写进本机受限文件"
-    },
-    {
-      "item": "预发缺项目文件那组配置",
+      "item": "预发项目文件那组配置是否补齐未复核（12-08 记录缺失）",
       "blocks": ["project-files"],
-      "until": "预发补上配置，以 polo-admin 的验收事实为准"
+      "until": "复核预发配置后更新本条，以 polo-admin 的验收事实为准"
     },
     {
-      "item": "可执行用例目录是空的",
-      "blocks": ["skill-import", "project-files"],
-      "until": "旅程卡开始建用例"
+      "item": "staging 无短信通道：新用户手机注册链路（含验证码下发）无法在预发验证",
+      "blocks": ["new-user-onboarding"],
+      "until": "staging 接入测试短信通道或种码等价方案"
     },
     {
       "item": "只覆盖开发构建产物的启动",
       "blocks": [],
       "until": "候选安装包上的冒烟另有卡接入"
+    },
+    {
+      "item": "钥匙串 Safe Storage 条目是否按 POLO_AI_APP_NAME 隔离未核实",
+      "blocks": [],
+      "until": "专项核实后更新第 5 节"
     }
   ]
 }

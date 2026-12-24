@@ -34,7 +34,6 @@
   `.agents/skills/polo-ai-client-design-system/SKILL.md` 并核对适用范围与来源绑定。
 - 设计系统技能曾用名 `polo-client-design-system`，2026-12 改名；旧名只保留在历史文档（`docs/client-journey-review/**`、`docs/plans/**`）里，不改写。
 - 在最终 main 集成候选锁定验收之前、依赖设计素材的新任务锁定依据之前，调用项目设计系统 Skill 的维护入口（`references/usage-playbook.md`）。只读检查；过期才在候选修源再生。维护不自动提交、push、tag 或发版。
-- 发布前验收、连预发起隔离客户端、取验收账号，先读 `.agents/skills/polo-acceptance-facts/SKILL.md`；不要用 `bun run electron:dev` 起验收实例。
 - 按改动范围运行检查，分别报告代码检查、实际运行和产品验收结果。
 - 工具输入与结果属于协议数据，包含可执行 HTML、命令与文件地址；会话层不得为了显示而改写其中的路径或模型标识。路径缩短只用于展示副本，不进入持久化或事件载荷。存储便携化与有明确旧格式边界的读取迁移由会话存储层统一处理，不能靠前端猜路径或放宽主进程安全门恢复。
 - 助手需要用本机文件时，把文件的位置交给本地工具处理，文件内容不经过模型。
@@ -47,6 +46,11 @@
 - 完整运维手册：`~/zeabur-migration/INFRA-PLAYBOOK.md`。
 
 核心三条：新子域名必须"双登记"（阿里云 alidns 生效解析 + 腾讯 DNSPod 登记，缺一可能被腾讯侧拦截）；CI 部署走 `https://deploy.z-h-ai.com` + token，禁止回退 SSH 传输；禁止给腾讯 CWP 加地区登录白名单（会把真实入侵静音）。
+
+## 验收（发布前与发布后）
+- 一切验收先读 `.agents/skills/polo-acceptance-facts/SKILL.md`（自主/必问边界、起跑自检五项、账号与隔离三件套）；验收实例不要用 `bun run electron:dev` 起。
+- 绿单内自主执行不打扰人（staging 只读查询、配置点亮、计费核验、数据准备、证据采集、清场）；红单才找用户（真机专属项、生产放行、删共享/生产数据、花钱或注册外部账号、生产配置写入），攒批问、不逐条问。
+- E2E 起跑前过五项预检，不过不起跑；staging 与后台核验配方在同目录 `references/`（密钥不进仓）。逐项证据与回执按 `references/evidence-and-report.md`。
 
 ## 发版（取号发车）
 - 发版只走 `git-flow-release-finish "<发布说明>"`（热修用 `git-flow-hotfix-finish`；不在发布分支的目录里收尾时带 `--release=<发布分支>`）。不要自己挑版本号、不要手工打或推 `v*` tag；已发的 tag 不挪也不删（推送检查会拦）。

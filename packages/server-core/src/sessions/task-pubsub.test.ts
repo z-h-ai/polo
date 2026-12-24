@@ -3,6 +3,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { SessionManager, createManagedSession } from './SessionManager.ts'
+import { createGoalRecord } from './goal-controller.ts'
+import type { GoalPauseReason, GoalRecord } from '@polo-ai/shared/protocol'
 import { RootedSessionStorage } from '@polo-ai/shared/sessions/session-storage.ts'
 import { resetProductSpaceExecutionRegistryForTests, setRuntimeActiveProductSpace, setRuntimeActiveProductSpaceAccount } from '../runtime/product-space-executions'
 import { setSyncTrustedProductSpaceAccountId, setTrustedProductSpaceAccountProvider } from '../handlers/rpc/trusted-product-space-account'
@@ -326,4 +328,234 @@ test('completed wake-up clears its marker even if the next generation has alread
   internal.onProcessingStopped = async () => { main.isProcessing = false; main.processingGeneration++ }
   await sm.sendMessage('main', '[Task event] completed', undefined, undefined, undefined, undefined, undefined, undefined, { forceQueue: true })
   expect(internal.sessionStorage.load(root, 'main').messages[0].isQueued).toBe(false)
+})
+
+// ============================================================
+// POO-493 GOALW-01: zero-burn waiting. While the session's Goal is paused
+// awaiting_user/awaiting_permission, a [Task event] wake whose content is
+// byte-identical to one still queued-but-unconsumed is dropped (logged,
+// acked — never a second turn over the same text). Different content
+// delivers; a running goal and ordinary user sends see zero change.
+// ============================================================
+
+const WAKE_A = '[Task event] completed — session "worker" (worker)\n\n(subscription sub_1, event evt_aaa)'
+const WAKE_B = '[Task event] completed — session "worker" (worker)\n\n(subscription sub_1, event evt_bbb)'
+
+function pausedGoal(reason: GoalPauseReason): GoalRecord {
+  const goal = createGoalRecord({ sessionId: 'main', anchorMessageId: 'm-anchor', objective: 'Watch the worker', criteria: ['done'], now: 0 })
+  return { ...goal, status: 'paused', pauseReason: reason, runningSince: undefined, pauseDetail: 'waiting' }
+}
+
+/** Deliver one wake exactly like the hub does: forceQueue + ack. */
+async function deliverWake(text: string) {
+  const acked: string[] = []
+  await sm.sendMessage('main', text, undefined, undefined, undefined, undefined, undefined, (id) => { acked.push(id) }, { forceQueue: true })
+  return acked
+}
+
+function wakeMessages(m: { messages: Array<{ id: string; role: string; content: string; isQueued?: boolean }> }) {
+  return m.messages.filter(x => x.role === 'user' && x.content.startsWith('[Task event]'))
+}
+
+test('GOALW-01: while paused awaiting_user, N identical wakes collapse to ONE queued wake', async () => {
+  const main = session('main')
+  main.goal = pausedGoal('awaiting_user')
+  main.isProcessing = true
+  const versionBefore = main.goal.version
+
+  const ack1 = await deliverWake(WAKE_A)
+  const ack2 = await deliverWake(WAKE_A)
+  const ack3 = await deliverWake(WAKE_A)
+
+  // Exactly one wake exists, exactly one queue entry, and EVERY delivery
+  // completed (acked) — a dropped duplicate must not arm a retry loop.
+  expect(wakeMessages(main)).toHaveLength(1)
+  expect(main.messageQueue).toHaveLength(1)
+  expect(ack1).toHaveLength(1)
+  expect(ack2).toEqual([ack1[0]])
+  expect(ack3).toEqual([ack1[0]])
+  // The paused goal was not touched by any of the three wakes.
+  expect(main.goal?.status).toBe('paused')
+  expect(main.goal?.pauseReason).toBe('awaiting_user')
+  expect(main.goal?.version).toBe(versionBefore)
+
+  // Once the pending wake IS consumed (its turn cleared the queued flag), the
+  // same content delivers again as a new wake.
+  const pending = wakeMessages(main)[0]!
+  pending.isQueued = false
+  const ack4 = await deliverWake(WAKE_A)
+  expect(wakeMessages(main)).toHaveLength(2)
+  expect(ack4).toHaveLength(1)
+  expect(ack4[0]).not.toBe(pending.id)
+})
+
+test('GOALW-01: while paused awaiting_permission, identical wakes dedupe the same way', async () => {
+  const main = session('main')
+  main.goal = pausedGoal('awaiting_permission')
+  main.isProcessing = true
+
+  await deliverWake(WAKE_A)
+  await deliverWake(WAKE_A)
+  await deliverWake(WAKE_A)
+
+  expect(wakeMessages(main)).toHaveLength(1)
+  expect(main.messageQueue).toHaveLength(1)
+  expect(main.goal?.status).toBe('paused')
+  expect(main.goal?.pauseReason).toBe('awaiting_permission')
+})
+
+test('GOALW-01: different wake content delivers each time even while paused', async () => {
+  const main = session('main')
+  main.goal = pausedGoal('awaiting_user')
+  main.isProcessing = true
+
+  const ackA = await deliverWake(WAKE_A)
+  const ackB = await deliverWake(WAKE_B)
+
+  expect(wakeMessages(main)).toHaveLength(2)
+  expect(main.messageQueue).toHaveLength(2)
+  expect(ackA).toHaveLength(1)
+  expect(ackB).toHaveLength(1)
+  expect(ackB[0]).not.toBe(ackA[0])
+})
+
+test('GOALW-01: a running (active) goal never dedupes identical wakes — zero change', async () => {
+  const main = session('main')
+  const goal = createGoalRecord({ sessionId: 'main', anchorMessageId: 'm-anchor', objective: 'Active goal', criteria: ['done'], now: 0 })
+  main.goal = { ...goal, status: 'active', runningSince: 1_000 }
+  main.isProcessing = true
+
+  await deliverWake(WAKE_A)
+  await deliverWake(WAKE_A)
+
+  // Both wakes queued, exactly like before POO-493.
+  expect(wakeMessages(main)).toHaveLength(2)
+  expect(main.messageQueue).toHaveLength(2)
+  expect(main.goal?.status).toBe('active')
+})
+
+test('GOALW-01: ordinary user messages are never dropped, even matching a pending wake byte-for-byte', async () => {
+  const main = session('main')
+  main.goal = pausedGoal('awaiting_user')
+  main.isProcessing = true
+
+  await deliverWake(WAKE_A)
+  expect(wakeMessages(main)).toHaveLength(1)
+
+  // The same text WITHOUT the forceQueue transport context is an ordinary
+  // user send (the user retyping the event, a feishu relay, …): queued
+  // normally, never dropped.
+  const acked: string[] = []
+  await sm.sendMessage('main', WAKE_A, undefined, undefined, undefined, undefined, undefined, (id) => { acked.push(id) })
+  expect(acked).toHaveLength(1)
+  expect(main.messages.filter(m => m.role === 'user' && m.content === WAKE_A)).toHaveLength(2)
+  expect(main.messageQueue).toHaveLength(2)
+  // The structured answer channel is likewise untouched: a questionAnswer
+  // reply rides its own metadata, not the forceQueue wake channel.
 });
+
+// ------------------------------------------------------------
+// POO-493 review pins: the drop's three boundary defenses, each proven
+// explicitly (the block comment above claimed two of them without an
+// assertion).
+// ------------------------------------------------------------
+
+test('GOALW-01: the owner path (isProcessing=false) drops the duplicate wake AND releases the turn-start reservation', async () => {
+  const main = session('main')
+  main.goal = pausedGoal('awaiting_user')
+  main.isProcessing = true
+
+  const ack1 = await deliverWake(WAKE_A)
+  expect(main.messageQueue).toHaveLength(1)
+  const pendingId = ack1[0]!
+
+  // A released reservation kicks the FIFO drain once for queued followers —
+  // pre-existing releaseTurnStartReservation behavior, stubbed so this pin
+  // stays hermetic (the drain would otherwise replay the pending wake into
+  // real turn machinery).
+  const drains: string[] = []
+  internal.processNextQueuedMessage = (sessionId: string) => { drains.push(sessionId) }
+
+  // Now idle: the next identical wake takes the OWNER path — it claims the
+  // turn-start reservation at entry, then hits the drop. Nothing may be
+  // persisted, and the claimed reservation must be RELEASED by the cleanup
+  // boundary so the session is not left with a phantom reservation.
+  main.isProcessing = false
+  const ack2: string[] = []
+  await sm.sendMessage('main', WAKE_A, undefined, undefined, undefined, undefined, undefined, (id) => { ack2.push(id) }, { forceQueue: true })
+
+  expect(wakeMessages(main)).toHaveLength(1)
+  expect(main.messageQueue).toHaveLength(1)
+  expect(ack2).toEqual([pendingId])
+  expect(main.goal?.status).toBe('paused')
+  expect(main.goal?.pauseReason).toBe('awaiting_user')
+  // Reservation released, no turn started.
+  expect(main.turnStartReserved).toBe(false)
+  expect(main.isProcessing).toBe(false)
+  await settle()
+  // The released reservation kicked the drain for the stranded follower.
+  expect(drains).toEqual(['main'])
+})
+
+test('GOALW-01: a paused-state REPLAY (existingMessageId) is never dropped even byte-identical to a pending wake', async () => {
+  const main = session('main')
+  main.goal = pausedGoal('awaiting_user')
+  main.isProcessing = true
+
+  const ack1 = await deliverWake(WAKE_A)
+  const pendingId = ack1[0]!
+
+  // The replay transport (existingMessageId — crash recovery, resend,
+  // answer→resume) of the SAME text WITH the forceQueue context: the
+  // `!existingMessageId` clause at the drop gate is the only thing standing
+  // between a replay and the dedup. It must win: the replay re-queues the
+  // already-persisted message for its FIFO turn instead of being swallowed.
+  const ack2: string[] = []
+  await sm.sendMessage('main', WAKE_A, undefined, undefined, undefined, pendingId, undefined, (id) => { ack2.push(id) }, { forceQueue: true })
+
+  // No duplicate message was created; the SAME message was re-queued.
+  expect(wakeMessages(main)).toHaveLength(1)
+  expect(main.messageQueue).toHaveLength(2)
+  expect(main.messageQueue.at(-1)?.messageId).toBe(pendingId)
+  expect(ack2).toEqual([pendingId])
+  expect(main.goal?.status).toBe('paused')
+})
+
+test('GOALW-01: the structured authorization answer channel is never collateral damage — a questionResponse-marked replay of wake text delivers', async () => {
+  const main = session('main')
+  main.goal = pausedGoal('awaiting_user')
+  main.isProcessing = true
+
+  const ack1 = await deliverWake(WAKE_A)
+  const pendingId = ack1[0]!
+
+  // A structured answer message (questionResponse metadata, the marker the
+  // question/auth resolution path writes) whose FORMATTED content happens to
+  // byte-match the pending wake — worst possible collision. It travels the
+  // answer→resume transport: existingMessageId + invocationSource, NO
+  // forceQueue (verified: resumePendingAgent calls sendMessage without
+  // rpcContext). Neither the drop's transport gate nor its replay gate may
+  // touch it.
+  const answerId = 'm-answer-1'
+  main.messages.push({
+    id: answerId,
+    role: 'user',
+    content: WAKE_A,
+    timestamp: 1,
+    questionResponse: { requestId: 'req-1', answers: [{ questionId: 'q1', selectedOptionIds: ['opt-continue'] }] },
+  } as never)
+  const ack2: string[] = []
+  await sm.sendMessage('main', WAKE_A, [], [], { invocationSource: 'internal' }, answerId, undefined, (id) => { ack2.push(id) })
+
+  // Delivered (re-queued for its FIFO replay turn), metadata intact, and the
+  // pending wake itself untouched — the drop acked nothing here. (The answer
+  // message itself starts with the wake text, so the message-id set is the
+  // exact non-duplication proof.)
+  expect(main.messages.filter(m => m.role === 'user' && m.content === WAKE_A).map(m => m.id)).toEqual([pendingId, answerId])
+  expect(main.messageQueue).toHaveLength(2)
+  expect(main.messageQueue.at(-1)?.messageId).toBe(answerId)
+  expect(ack2).toEqual([answerId])
+  const answerMessage = main.messages.find(m => m.id === answerId) as { questionResponse?: unknown }
+  expect(answerMessage.questionResponse).toBeDefined()
+  expect(main.goal?.status).toBe('paused')
+})
