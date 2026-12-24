@@ -231,6 +231,13 @@ describe('assistant session account-scope persistence and enforcement (R32-2)', 
     managed.goal = goal
     managed.goalProjectionRevision = 3
 
+    // POO-493 GOALW-03 (review): the production read path schedules nothing —
+    // a projection read starts no turn, claims no turn-start reservation, and
+    // leaves the goal record untouched.
+    let sendCalls = 0
+    const sendBefore = ((sm as unknown as { sendMessage: (...args: unknown[]) => Promise<unknown> }).sendMessage).bind(sm)
+    ;(sm as unknown as { sendMessage: (...args: unknown[]) => Promise<unknown> }).sendMessage = async (...args: unknown[]) => { sendCalls++; return sendBefore(...args) }
+
     const inside = await invoke(RPC_CHANNELS.sessions.GET_GOAL_PROJECTION, 's-goal') as {
       revision: number
       sessionId: string
@@ -245,6 +252,11 @@ describe('assistant session account-scope persistence and enforcement (R32-2)', 
     await expect(invoke(RPC_CHANNELS.sessions.GET_GOAL_PROJECTION, 's-goal-b')).resolves.toBeNull()
     // Unknown session id — null.
     await expect(invoke(RPC_CHANNELS.sessions.GET_GOAL_PROJECTION, 'missing')).resolves.toBeNull()
+
+    expect(sendCalls).toBe(0)
+    expect(managed.isProcessing).toBe(false)
+    expect(managed.turnStartReserved).toBeFalsy()
+    expect(managed.goal).toMatchObject({ id: 'goal-1', status: 'active', version: 1, runGeneration: 1, elapsedMs: 5000 })
   })
 
   it('sessions:goalProjection returns null once the goal is terminal but keeps the record', async () => {

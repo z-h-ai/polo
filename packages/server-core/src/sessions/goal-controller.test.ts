@@ -3699,12 +3699,13 @@ describe('POO-493 GOALW-02: same-candidate verify retry budget', () => {
     managed: { id: string; goal?: GoalRecord; goalRuntime?: GoalRuntimeState },
     binding: { goalId: string; runGeneration: number; generation: number },
     state: HostState,
-    verdict: { ok: true; text: string },
+    verdict: { ok: true; text: string; warning?: string } | { ok: false; error: string },
     summary = 'The report is written.',
+    evidence: Array<Record<string, unknown>> = [{ kind: 'file', path: '/tmp/report.md' }],
   ) {
     state.files.set('/tmp/report.md', { content: '# Report' })
     state.queryResults.push(verdict)
-    await stageThenObserve(controller, managed, binding, binding.generation, candidateReport([{ kind: 'file', path: '/tmp/report.md' }], summary))
+    await stageThenObserve(controller, managed, binding, binding.generation, candidateReport(evidence, summary))
   }
 
   it('two consecutive not_satisfied verdicts on the SAME candidate pause awaiting_user with the findings list', async () => {
@@ -3788,6 +3789,147 @@ describe('POO-493 GOALW-02: same-candidate verify retry budget', () => {
     await runCandidateRound(controller, managed, binding2, state, passedVerdict())
     expect(managed.goal).toBeUndefined()
     expect(managed.goalHistory?.[0]?.status).toBe('completed')
+  })
+
+  it('an INFRA failure on the SECOND verification keeps pause(error) with the REAL cause — never awaiting_user (review fix)', async () => {
+    // The budget bounds the not_satisfied → active → re-file loop ONLY. An
+    // infra failure of the verification query itself (timeout, error_max_turns,
+    // non-JSON answer) is a terminal pause('error') outcome on EVERY failure —
+    // swallowing it into the budget would mis-attribute a broken query as
+    // "candidate rejected twice" and land awaiting_user with a findings list.
+    const scenarios = [
+      { name: 'query throw (timeout)', verdict: { ok: false as const, error: 'verification query timed out after 120000ms' }, cause: 'verification query timed out after 120000ms' },
+      { name: 'warning (error_max_turns)', verdict: { ok: true as const, text: '{"overall":"not_satisfied","criteria":[],"summary":"salvaged"}', warning: 'error_max_turns' }, cause: 'error_max_turns' },
+      { name: 'non-JSON answer', verdict: { ok: true as const, text: 'Sorry — I cannot produce the JSON verdict right now.' }, cause: 'verification answer was not the required JSON verdict' },
+    ]
+    for (const scenario of scenarios) {
+      const { host, state } = makeHost()
+      const controller = new GoalController(host)
+      const { managed, binding } = candidateTurn()
+
+      // Round 1: a genuine not_satisfied — budget at 1, back to active.
+      await runCandidateRound(controller, managed, binding, state, notSatisfiedVerdict('summary section missing'))
+      expect(managed.goal?.status).toBe('active')
+
+      // Round 2: the same candidate re-filed, but the QUERY breaks.
+      await runCandidateRound(controller, managed, binding, state, scenario.verdict)
+      expect(managed.goal?.status).toBe('paused')
+      expect(managed.goal?.pauseReason).toBe('error')
+      expect(managed.goal?.pauseDetail).toContain(scenario.cause)
+      // No findings-list shape anywhere: this is not a candidate rejection.
+      expect(managed.goal?.pauseDetail).not.toContain('Findings:')
+      expect(state.appended.some(text => text.includes('Findings:'))).toBe(false)
+    }
+  })
+
+  it('a not_satisfied verdict on a TRUNCATED record pauses error on the second failure too — the budget never converts it (review fix)', async () => {
+    const { host, state } = makeHost()
+    const controller = new GoalController(host)
+    const { goal, managed, binding } = candidateTurn()
+
+    // Round 1: not_satisfied on a COMPLETE record — budget at 1, active.
+    await runCandidateRound(controller, managed, binding, state, notSatisfiedVerdict('summary section missing'))
+    expect(managed.goal?.status).toBe('active')
+
+    // The continuation round hits the record cap: facts are now irreversibly
+    // truncated (Plan r2 A.6 precondition).
+    managed.goal = { ...managed.goal!, executionFacts: { facts: [], truncated: true, droppedCount: 6 } }
+
+    // Round 2: not_satisfied again — the budget WOULD fire here, but the
+    // truncated-record pause keeps its terminal error attribution.
+    await runCandidateRound(controller, managed, binding, state, notSatisfiedVerdict('summary section missing'))
+    expect(managed.goal?.status).toBe('paused')
+    expect(managed.goal?.pauseReason).toBe('error')
+    expect(managed.goal?.pauseDetail).toContain('irreversibly truncated')
+    expect(managed.goal?.pauseDetail).toContain('explicit resume')
+    expect(managed.goal?.pauseDetail).not.toContain('Findings:')
+    expect(managed.goal?.id).toBe(goal.id)
+    expect(state.appended.some(text => text.includes('Findings:'))).toBe(false)
+  })
+
+  it('end → startGoal: a NEW goal starts with a clean budget — its first failure stays active (review fix)', async () => {
+    const { host, state } = makeHost()
+    const controller = new GoalController(host)
+    const { managed, binding } = candidateTurn()
+
+    // Goal A collects one not_satisfied failure (budget slot occupied).
+    await runCandidateRound(controller, managed, binding, state, notSatisfiedVerdict('summary section missing'))
+    expect(managed.goal?.status).toBe('active')
+    expect(managed.goalRuntime?.verifyFailure?.count).toBe(1)
+
+    // The user ends goal A and starts goal B on the same session. The runtime
+    // scratch survives the end — startGoal must reset the budget, or goal B's
+    // FIRST failure would inherit goal A's count and mis-pause.
+    await controller.end(managed)
+    expect(managed.goal).toBeUndefined()
+    expect(managed.goalRuntime?.verifyFailure).toBeDefined()
+    const started = controller.startGoal(managed, { objective: 'Second objective', anchorMessageId: 'm-anchor' })
+    expect(started.ok).toBe(true)
+    expect(managed.goalRuntime?.verifyFailure).toBeUndefined()
+
+    // Goal B, byte-identical candidate shape, FIRST not_satisfied: stays
+    // active — the previous goal's failure must not count here.
+    const goalB = managed.goal!
+    const bindingB = { goalId: goalB.id, runGeneration: goalB.runGeneration, generation: 7 }
+    managed.goalRuntime!.turn = bindingB
+    managed.goalRuntime!.verificationModel = 'test-verifier-model'
+    await runCandidateRound(controller, managed, bindingB, state, notSatisfiedVerdict('summary section missing'))
+    expect(managed.goal?.id).toBe(goalB.id)
+    expect(managed.goal?.status).toBe('active')
+    expect(managed.goal?.verification?.status).toBe('not_satisfied')
+    expect(managed.goalRuntime?.verifyFailure?.count).toBe(1)
+  })
+
+  it('the fingerprint excludes reportedAt — the same candidate re-filed 10 minutes later still reaches the budget (review fix)', async () => {
+    const { host, state } = makeHost()
+    const controller = new GoalController(host)
+    const { managed, binding } = candidateTurn()
+
+    // Round 1 at t=10_000.
+    await runCandidateRound(controller, managed, binding, state, notSatisfiedVerdict('summary section missing'))
+    expect(managed.goal?.status).toBe('active')
+    const firstFingerprint = managed.goalRuntime?.verifyFailure?.fingerprint
+
+    // The clock advances well past any same-instant restamp window (10
+    // minutes): a re-file now carries a DIFFERENT reportedAt. Every prior
+    // round restamps reportedAt, so it must never be part of the identity.
+    state.now += 600_000
+
+    // Round 2: byte-identical candidate except reportedAt — the budget must
+    // still see the SAME candidate and pause on the second not_satisfied.
+    await runCandidateRound(controller, managed, binding, state, notSatisfiedVerdict('summary section missing'))
+    expect(managed.goal?.status).toBe('paused')
+    expect(managed.goal?.pauseReason).toBe('awaiting_user')
+    expect(managed.goal?.pauseDetail).toContain('2 times in a row')
+    expect(firstFingerprint).toEqual(expect.any(String))
+  })
+
+  it('a NOTE-only rewording does not escape the budget — evidence.note is excluded from the fingerprint (review fix)', async () => {
+    const { host, state } = makeHost()
+    const controller = new GoalController(host)
+    const { managed, binding } = candidateTurn()
+
+    // Round 1: candidate with one evidence note.
+    await runCandidateRound(
+      controller, managed, binding, state,
+      notSatisfiedVerdict('summary section missing'),
+      'The report is written.',
+      [{ kind: 'file', path: '/tmp/report.md', note: 'verified quickly' }],
+    )
+    expect(managed.goal?.status).toBe('active')
+
+    // Round 2: same summary, same evidence facts (path), only the free-form
+    // note re-worded. The note is protocol-marked untrusted/display-only —
+    // re-wording it is not new work and must not reset the budget.
+    await runCandidateRound(
+      controller, managed, binding, state,
+      notSatisfiedVerdict('summary section missing'),
+      'The report is written.',
+      [{ kind: 'file', path: '/tmp/report.md', note: 're-checked with extra care and diligence' }],
+    )
+    expect(managed.goal?.status).toBe('paused')
+    expect(managed.goal?.pauseReason).toBe('awaiting_user')
+    expect(managed.goal?.pauseDetail).toContain('2 times in a row')
   })
 })
 

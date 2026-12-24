@@ -453,3 +453,109 @@ test('GOALW-01: ordinary user messages are never dropped, even matching a pendin
   // The structured answer channel is likewise untouched: a questionAnswer
   // reply rides its own metadata, not the forceQueue wake channel.
 });
+
+// ------------------------------------------------------------
+// POO-493 review pins: the drop's three boundary defenses, each proven
+// explicitly (the block comment above claimed two of them without an
+// assertion).
+// ------------------------------------------------------------
+
+test('GOALW-01: the owner path (isProcessing=false) drops the duplicate wake AND releases the turn-start reservation', async () => {
+  const main = session('main')
+  main.goal = pausedGoal('awaiting_user')
+  main.isProcessing = true
+
+  const ack1 = await deliverWake(WAKE_A)
+  expect(main.messageQueue).toHaveLength(1)
+  const pendingId = ack1[0]!
+
+  // A released reservation kicks the FIFO drain once for queued followers —
+  // pre-existing releaseTurnStartReservation behavior, stubbed so this pin
+  // stays hermetic (the drain would otherwise replay the pending wake into
+  // real turn machinery).
+  const drains: string[] = []
+  internal.processNextQueuedMessage = (sessionId: string) => { drains.push(sessionId) }
+
+  // Now idle: the next identical wake takes the OWNER path — it claims the
+  // turn-start reservation at entry, then hits the drop. Nothing may be
+  // persisted, and the claimed reservation must be RELEASED by the cleanup
+  // boundary so the session is not left with a phantom reservation.
+  main.isProcessing = false
+  const ack2: string[] = []
+  await sm.sendMessage('main', WAKE_A, undefined, undefined, undefined, undefined, undefined, (id) => { ack2.push(id) }, { forceQueue: true })
+
+  expect(wakeMessages(main)).toHaveLength(1)
+  expect(main.messageQueue).toHaveLength(1)
+  expect(ack2).toEqual([pendingId])
+  expect(main.goal?.status).toBe('paused')
+  expect(main.goal?.pauseReason).toBe('awaiting_user')
+  // Reservation released, no turn started.
+  expect(main.turnStartReserved).toBe(false)
+  expect(main.isProcessing).toBe(false)
+  await settle()
+  // The released reservation kicked the drain for the stranded follower.
+  expect(drains).toEqual(['main'])
+})
+
+test('GOALW-01: a paused-state REPLAY (existingMessageId) is never dropped even byte-identical to a pending wake', async () => {
+  const main = session('main')
+  main.goal = pausedGoal('awaiting_user')
+  main.isProcessing = true
+
+  const ack1 = await deliverWake(WAKE_A)
+  const pendingId = ack1[0]!
+
+  // The replay transport (existingMessageId — crash recovery, resend,
+  // answer→resume) of the SAME text WITH the forceQueue context: the
+  // `!existingMessageId` clause at the drop gate is the only thing standing
+  // between a replay and the dedup. It must win: the replay re-queues the
+  // already-persisted message for its FIFO turn instead of being swallowed.
+  const ack2: string[] = []
+  await sm.sendMessage('main', WAKE_A, undefined, undefined, undefined, pendingId, undefined, (id) => { ack2.push(id) }, { forceQueue: true })
+
+  // No duplicate message was created; the SAME message was re-queued.
+  expect(wakeMessages(main)).toHaveLength(1)
+  expect(main.messageQueue).toHaveLength(2)
+  expect(main.messageQueue.at(-1)?.messageId).toBe(pendingId)
+  expect(ack2).toEqual([pendingId])
+  expect(main.goal?.status).toBe('paused')
+})
+
+test('GOALW-01: the structured authorization answer channel is never collateral damage — a questionResponse-marked replay of wake text delivers', async () => {
+  const main = session('main')
+  main.goal = pausedGoal('awaiting_user')
+  main.isProcessing = true
+
+  const ack1 = await deliverWake(WAKE_A)
+  const pendingId = ack1[0]!
+
+  // A structured answer message (questionResponse metadata, the marker the
+  // question/auth resolution path writes) whose FORMATTED content happens to
+  // byte-match the pending wake — worst possible collision. It travels the
+  // answer→resume transport: existingMessageId + invocationSource, NO
+  // forceQueue (verified: resumePendingAgent calls sendMessage without
+  // rpcContext). Neither the drop's transport gate nor its replay gate may
+  // touch it.
+  const answerId = 'm-answer-1'
+  main.messages.push({
+    id: answerId,
+    role: 'user',
+    content: WAKE_A,
+    timestamp: 1,
+    questionResponse: { requestId: 'req-1', answers: [{ questionId: 'q1', selectedOptionIds: ['opt-continue'] }] },
+  } as never)
+  const ack2: string[] = []
+  await sm.sendMessage('main', WAKE_A, [], [], { invocationSource: 'internal' }, answerId, undefined, (id) => { ack2.push(id) })
+
+  // Delivered (re-queued for its FIFO replay turn), metadata intact, and the
+  // pending wake itself untouched — the drop acked nothing here. (The answer
+  // message itself starts with the wake text, so the message-id set is the
+  // exact non-duplication proof.)
+  expect(main.messages.filter(m => m.role === 'user' && m.content === WAKE_A).map(m => m.id)).toEqual([pendingId, answerId])
+  expect(main.messageQueue).toHaveLength(2)
+  expect(main.messageQueue.at(-1)?.messageId).toBe(answerId)
+  expect(ack2).toEqual([answerId])
+  const answerMessage = main.messages.find(m => m.id === answerId) as { questionResponse?: unknown }
+  expect(answerMessage.questionResponse).toBeDefined()
+  expect(main.goal?.status).toBe('paused')
+})
