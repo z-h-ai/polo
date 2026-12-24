@@ -315,12 +315,28 @@ describe('.release-lane.json POO-492 key shapes', () => {
 
   it('carries the reviewed notify/cleanup wiring (ai_notify, --resolve-online)', () => {
     const notify = config.notify_cmd as string[]
-    expect(notify[0]).toBe('python3')
+    // Round 2 (P2-7): bash -c shape like card_status_cmd, so $HOME expands —
+    // no machine-specific absolute path may survive.
+    expect(notify[0]).toBe('bash')
+    expect(notify[1]).toBe('-c')
     expect(JSON.stringify(notify)).toContain('ai_notify.py')
+    expect(JSON.stringify(notify)).not.toContain('/Users/wow')
+    expect(JSON.stringify(notify)).toContain('$HOME')
+    expect(JSON.stringify(notify)).toContain('--force')
+    expect(JSON.stringify(notify)).toContain('align')
     // No unresolved chat-id placeholder may survive the channel switch.
     expect(JSON.stringify(notify)).not.toContain('REPLACE-WITH')
     // The safe cleaner resolves the online version itself; callers pass none.
     expect(config.disk_clean_safe_cmd as string[]).toContain('--resolve-online')
     expect(config.disk_clean_safe_cmd as string[]).toContain('--apply')
+  })
+
+  it('lists the adjudicated distortion tags as a string array (round 2 P1b-b)', () => {
+    const tags = config.notes_check_confirmed_distortion_tags
+    expect(Array.isArray(tags)).toBe(true)
+    for (const tag of tags as unknown[]) {
+      expect(typeof tag).toBe('string')
+      expect(tag).toMatch(/^v[0-9]+\.[0-9]+\.[0-9]+/)
+    }
   })
 })

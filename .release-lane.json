@@ -33,13 +33,10 @@
   "watch_timeout_minutes": 90,
   "watch_poll_seconds": 60,
   "notify_cmd": [
-    "python3",
-    "/Users/wow/.agents/skills/ai-notify/scripts/ai_notify.py",
-    "--project",
-    "polo-release",
-    "--force",
-    "--json",
-    "align",
+    "bash",
+    "-c",
+    "python3 \"$HOME/.agents/skills/ai-notify/scripts/ai_notify.py\" --project polo-release --force --json align \"$1\" \"$2\"",
+    "_",
     "{kind}: polo v{version}",
     "{message}"
   ],
@@ -61,5 +58,6 @@
     "--apply",
     "--resolve-online"
   ],
-  "disk_min_free_gb": 70
+  "disk_min_free_gb": 70,
+  "notes_check_confirmed_distortion_tags": ["v0.92.0", "v0.93.0"]
 }
