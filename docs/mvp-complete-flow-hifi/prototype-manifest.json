@@ -455,7 +455,7 @@
   "default_story": "UI-refinement",
   "design": {
     "revision": "native-materials-r7-client-design-system-20261101",
-    "sha256": "f02b076a42d2e6742333b98e6b4d219c81400fb9cac38e31eefd57bfe25fc56f",
+    "sha256": "324ea1b179133752708825f7234f7a030c7d143d6372021978dd473138d34126",
     "skill_path": ".agents/skills/polo-ai-client-design-system/SKILL.md",
     "sources": [
       {
@@ -544,7 +544,7 @@
       },
       {
         "path": ".agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/scenes.tsx",
-        "sha256": "17366a4891a95f85025645108ceb09c919c898c5e7ccda672a94105f5738a5ed"
+        "sha256": "3adf920345db34cca33480572574aed139e278245c1b5863d5343b5c7b00ef81"
       },
       {
         "path": ".agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/gallery.tsx",
@@ -45649,7 +45649,7 @@
       "path": ".agents/skills/polo-ai-client-design-system/references/design-system.json",
       "label": "当前客户端设计模型",
       "revision": "native-materials-r7-client-design-system-20261101",
-      "sha256": "3f993fa660cdbb13f1782750aa3ad2dd4bc54599c4c71541ff84bd82641b6496"
+      "sha256": "8ffc0cb2516d9ed0822ff4dbe219f564b40cbc931b8854a808e47fa59ff2751d"
     },
     {
       "id": "client-design-foundations",

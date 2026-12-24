@@ -302,6 +302,7 @@ const baselineAdminUser = {
   userId: 'baseline-admin',
   username: 'admin',
   displayName: 'Baseline Admin',
+  avatarUrl: null,
 } satisfies NonNullable<AppShellContextType['currentAdminUser']>
 
 function adminShellWrapper({ children }: { children: ReactNode }) {

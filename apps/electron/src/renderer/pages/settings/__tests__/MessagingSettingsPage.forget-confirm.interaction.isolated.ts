@@ -19,6 +19,24 @@ mock.module('pdfjs-dist/build/pdf.worker.min.mjs?url', () => ({
   default: 'data:application/javascript,',
 }))
 
+// The page's WechatConnectModal pulls components/ui/client-workbench →
+// lib/client-workbench-style → context/ThemeContext, whose module top level
+// reads the Vite-only import.meta.glob (ThemeContext.tsx:84) — the plain bun
+// runner cannot evaluate it. Stub both seams deterministically like the
+// sibling settings suites (NotificationsSettingsPage.isolated.ts).
+mock.module('@/context/ThemeContext', () => ({ useOptionalTheme: () => undefined }))
+mock.module('@/components/ui/client-workbench', () => ({
+  clientWorkbenchFocusClassName: '',
+  clientWorkbenchDialogClassName: '',
+  clientWorkbenchOverlayClassName: '',
+  clientWorkbenchMenuClassName: '',
+  clientWorkbenchPrimaryClassName: '',
+  clientWorkbenchButtonClassName: '',
+  clientWorkbenchDestructiveClassName: '',
+  useClientWorkbenchStyle: () => ({}),
+  useClientMaterialScope: () => ({}),
+}))
+
 // UX danger guard coverage for messaging platforms: the destructive
 // "Forget" leaf used to be labeled with the generic "Disconnect" and wiped
 // saved credentials (WhatsApp: the pairing itself) on the first click. It
