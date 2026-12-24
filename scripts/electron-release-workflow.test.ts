@@ -118,7 +118,7 @@ describe("Electron release workflow boundaries", () => {
     );
   });
 
-  it("reconciles release-notes card references against the tag diff in preflight (POO-492)", () => {
+  it("reconciles release-notes card references against the release diff in preflight (POO-492)", () => {
     const preflight = release.slice(
       release.indexOf("  preflight:"),
       release.indexOf("  build:"),
@@ -127,15 +127,19 @@ describe("Electron release workflow boundaries", () => {
     const notesCheck = preflight.indexOf("release-notes-check.ts check");
     const contractPreflight = preflight.indexOf("electron-release-contract.ts preflight");
     expect(notesCheck).toBeGreaterThan(-1);
-    // Same tag/commit inputs as the lane gate, and ordered after it but
-    // before the release contract preflight: a note claiming cards the
-    // train does not carry stops the release before anything builds.
+    // Same tag/commit inputs as the lane gate, ordered after it, and AFTER
+    // the release contract preflight (POO-492 review P0-1): the baseline is
+    // the online predecessor tag from that preflight, so the step must come
+    // later and pass it explicitly.
     expect(preflight).toContain('release-notes-check.ts check \\\n            --tag "$GITHUB_REF_NAME"');
     expect(preflight).toContain('--commit "$GITHUB_SHA"');
+    expect(preflight).toContain(
+      '--base "${{ steps.release.outputs.previous_tag }}"',
+    );
     expect(notesCheck).toBeGreaterThan(laneCheck);
-    expect(notesCheck).toBeLessThan(contractPreflight);
+    expect(notesCheck).toBeGreaterThan(contractPreflight);
     // The repo switch turns the whole lane family off, this check included.
-    expect(preflight).toContain("Reconcile release notes card references against the tag diff");
+    expect(preflight).toContain("Reconcile release notes card references against the release diff");
   });
 
   it("hints superseded release volumes after the headroom gate without gating the release (POO-492)", () => {
@@ -153,10 +157,20 @@ describe("Electron release workflow boundaries", () => {
     expect(hint).toBeGreaterThan(headroom);
     expect(hint).toBeLessThan(capability);
     expect(release).toContain("updates-disk-clean.ts --online-version");
-    // Hint only: the cleaner never runs with --apply from the workflow, and
-    // a read failure is a notice, never a gate.
-    expect(release).toContain("(read failure is a hint, not a gate)");
-    expect(release).not.toContain('updates-disk-clean.ts --online-version "$VERSION" --apply');
+    // Hint only, pinned hard (POO-492 review P2-13): the step's run block
+    // opens with `if !` (any failure degrades to a notice) and the cleaner
+    // never runs with --apply from the workflow.
+    const runBlock = release.slice(
+      release.indexOf("run: |", hint) + "run: |".length,
+      release.indexOf("Check updates server publisher", hint),
+    );
+    const firstRunLine = runBlock
+      .split("\n")
+      .map((line) => line.trim())
+      .find((line) => line !== "" && !line.startsWith("#"));
+    expect(firstRunLine).toMatch(/^if !/);
+    expect(runBlock).toContain("read failure is a hint, not a gate");
+    expect(runBlock).not.toContain("--apply");
   });
 
   it("uses the explicit create command when snapshotting a newly assembled Draft", () => {
