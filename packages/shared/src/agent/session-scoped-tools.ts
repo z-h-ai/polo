@@ -36,6 +36,10 @@ import {
   buildRenderUiToolDescription,
   // POO-361: metadata-key tolerance shared by both backends.
   stripUndeclaredPoloAiMetadata,
+  // POO-498 (PA-CHAT): the project automations shared handlers.
+  handleAutomationsCreate,
+  handleAutomationsUpdate,
+  handleAutomationsSetEnabled,
   // Types
   type ToolResult,
   type AuthRequest,
@@ -103,6 +107,14 @@ export const CLAUDE_BACKEND_SESSION_TOOL_NAMES = new Set<string>([
   'polo_image_generate',
   'polo_image_batch',
   'polo_publish_airdrop',
+  // POO-498 (PA-CHAT): the project automations tools — executed in-process by
+  // the shared handlers (handlers/project-automations.ts); the context
+  // resolves the SessionManager-stamped facade via the self-management
+  // bindings. The canonical registry declares them as backend tools, so the
+  // parity guard requires these names here.
+  'automations_create',
+  'automations_update',
+  'automations_set_enabled',
 ]);
 
 /**
@@ -547,6 +559,30 @@ export function getSessionScopedTools(
           tools.push(registerHostTool(hostToolName, hostDef.inputSchema.shape));
         }
       }
+    }
+
+    // POO-498 (PA-CHAT): the project automations tools — backend-mode defs
+    // with SHARED handlers in session-tools-core. Registered here like the
+    // host tools above; the handler reads the facade off the shared ctx (the
+    // self-management bindings resolve it from the callback registry at call
+    // time), so a non-project session fails closed with plain words.
+    const automationsHandlerByName: Record<string, (ctx: import('@polo-ai/session-tools-core').SessionToolContext, args: never) => Promise<ToolResult>> = {
+      automations_create: handleAutomationsCreate,
+      automations_update: handleAutomationsUpdate,
+      automations_set_enabled: handleAutomationsSetEnabled,
+    };
+    for (const [automationsName, automationsHandler] of Object.entries(automationsHandlerByName)) {
+      const automationsDef = SESSION_TOOL_REGISTRY.get(automationsName);
+      if (!automationsDef) continue;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const automationsSchema = automationsDef.inputSchema.shape as any;
+      const declaredKeys = Object.keys(automationsSchema) as readonly string[];
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      tools.push(tool(automationsName, automationsDef.description, automationsSchema, async (args: any) => {
+        const cleanArgs = stripUndeclaredPoloAiMetadata(args ?? {}, declaredKeys);
+        const result = await automationsHandler(ctx, cleanArgs as never);
+        return convertResult(result);
+      }));
     }
 
     sessionToolsCache.set(cacheKey, tools);

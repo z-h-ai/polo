@@ -112,6 +112,13 @@ export interface SessionScopedToolCallbacks {
   getConnectorTools?: () => import('@polo-ai/session-tools-core').ConnectorToolsFacade | null;
 
   /**
+   * POO-498 (PA-CHAT): per-call project automations facade, registered by the
+   * host (SessionManager). Read by the automations_* handlers AT TOOL-CALL
+   * TIME. Null/absent = not a managed project conversation — fail closed.
+   */
+  getProjectAutomationsFn?: () => import('@polo-ai/session-tools-core').ProjectAutomationsFacade | null;
+
+  /**
    * Agent-native LLM query callback for call_llm tool (OAuth path).
    * Each agent backend sets this to its own queryLlm implementation.
    */

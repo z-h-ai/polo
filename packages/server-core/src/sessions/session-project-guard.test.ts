@@ -9,7 +9,8 @@ import {
   writeSessionJsonl,
 } from '@polo-ai/shared/sessions'
 import { isErrorCode, SESSION_PROJECT_ERROR_MESSAGES } from '@polo-ai/shared/protocol'
-import { createManagedSession, SessionManager } from './SessionManager.ts'
+import { createManagedSession, managedToSession, SessionManager } from './SessionManager.ts'
+import { isSessionListable } from '../handlers/rpc/sessions'
 import { assertSessionProjectBinding, resolveSessionProjectBinding } from './session-project-binding'
 import {
   resetProductSpaceExecutionRegistryForTests,
@@ -564,6 +565,103 @@ describe('session project-boundary guards (POO-205 C6)', () => {
       expect(resolveSessionProjectBinding({ hasCommittedProductSpace: true, activeSpaceKind: 'personal', projectId: 'p' })).toBe('p')
       expect(resolveSessionProjectBinding({ hasCommittedProductSpace: true, activeSpaceKind: 'personal', projectId: null })).toBeUndefined()
       expect(resolveSessionProjectBinding({ hasCommittedProductSpace: false, activeSpaceKind: null, projectId: 'p' })).toBeUndefined()
+    })
+  })
+
+  // -------------------------------------------------------------------------
+  // POO-498 (PA-CHAT): S1-a run-session hiding + the automations_* facade
+  // -------------------------------------------------------------------------
+
+  describe('POO-498 S1-a + automations facade', () => {
+    it('a project automation run session (automationRunId) is hidden and unlistable, but still readable by id', async () => {
+      setRuntimeActiveProductSpace(enterpriseSpaceId, 'enterprise')
+      const runSession = seedManaged({ id: 'pa-run-1', projectId: 'proj-a' })
+      runSession.triggeredBy = { automationName: 'weekly report', timestamp: Date.now(), automationRunId: 'pa-run-x' }
+      runSession.hidden = true
+      seedManaged({ id: 'pa-visible', projectId: 'proj-a' })
+
+      // The list RPC contract: run sessions never ride the list.
+      const listed = sm.getSessions(workspaceId).filter(isSessionListable).map(s => s.id)
+      expect(listed).not.toContain('pa-run-1')
+      expect(listed).toContain('pa-visible')
+
+      // By-id reads (sessions:getMessages → 运行记录「去看」) still deliver
+      // the session; the wire record carries hidden + automationRunId so every
+      // hidden-aware surface filters it.
+      const byId = await sm.getSession('pa-run-1')
+      expect(byId).not.toBeNull()
+      expect(byId?.hidden).toBe(true)
+      expect(byId?.triggeredBy?.automationRunId).toBe('pa-run-x')
+      // A legacy workspace automation session (no automationRunId) stays listable.
+      const legacy = seedManaged({ id: 'ws-auto-1', projectId: 'proj-a' })
+      legacy.triggeredBy = { automationName: 'nightly', timestamp: Date.now() }
+      expect(isSessionListable(legacy)).toBe(true)
+    })
+
+    it('executePromptAutomation with automationRunId marks the run session hidden; a workspace automation without one does not', async () => {
+      setRuntimeActiveProductSpace(enterpriseSpaceId, 'enterprise')
+      ;(sm as unknown as { sendMessage: (...args: unknown[]) => Promise<unknown> }).sendMessage = async () => {}
+
+      const projectRun = await sm.executePromptAutomation({
+        workspaceId,
+        workspaceRootPath: tmpRoot,
+        prompt: 'make the weekly report',
+        automationName: 'weekly report',
+        projectId: 'proj-a',
+        automationRunId: 'pa-run-42',
+        permissionMode: 'safe',
+      } as never)
+      const projectManaged = managedById(projectRun.sessionId)
+      expect(projectManaged.hidden).toBe(true)
+      expect(projectManaged.triggeredBy?.automationRunId).toBe('pa-run-42')
+      expect(isSessionListable(managedToSession(projectManaged, sm.sessionStorage))).toBe(false)
+
+      // Legacy workspace automation (no automationRunId): behavior unchanged —
+      // the session stays visible in the list.
+      const legacy = await sm.executePromptAutomation({
+        workspaceId,
+        workspaceRootPath: tmpRoot,
+        prompt: 'legacy nightly digest',
+        automationName: 'nightly',
+        projectId: 'proj-a',
+        permissionMode: 'safe',
+      } as never)
+      const legacyManaged = managedById(legacy.sessionId)
+      expect(legacyManaged.hidden).toBeFalsy()
+      expect(isSessionListable(managedToSession(legacyManaged, sm.sessionStorage))).toBe(true)
+    })
+
+    it('the automations facade exists only inside a project conversation and refuses cross-project writes', async () => {
+      setRuntimeActiveProductSpace(enterpriseSpaceId, 'enterprise')
+      seedManaged({ id: 'fa-proj', projectId: 'proj-a' })
+      seedManaged({ id: 'fa-free' })
+
+      // A projectless conversation has NO facade — the tools fail closed.
+      expect(toolCallbacks('fa-free').getProjectAutomationsFn()).toBeNull()
+
+      const facade = toolCallbacks('fa-proj').getProjectAutomationsFn() as {
+        create(args: { projectId: string; input: unknown }): Promise<{ ok: boolean; error?: string }>
+        update(args: { projectId: string; automationId: string; input: unknown }): Promise<{ ok: boolean; error?: string }>
+      }
+      expect(facade).toBeDefined()
+
+      // Isolation: another project's id is refused in plain words.
+      const cross = await facade.create({ projectId: 'proj-b', input: { name: 'x', kind: 'scheduled', schedule: { freq: 'daily', time: '09:00' }, instruction: 'do it' } })
+      expect(cross.ok).toBe(false)
+      const crossUpdate = await facade.update({ projectId: 'proj-b', automationId: 'a', input: { enabled: false } })
+      expect(crossUpdate.ok).toBe(false)
+
+      // Contract re-validation: a scheduled create without schedule is
+      // rejected by the wire schema behind the facade.
+      const invalid = await facade.create({ projectId: 'proj-a', input: { name: 'x', kind: 'scheduled', instruction: 'do it' } })
+      expect(invalid.ok).toBe(false)
+
+      // Same-project writes reach the admin client boundary and fail with an
+      // honest human reason (no admin fixture here — the point is the wiring,
+      // not the HTTP shape).
+      const sameProject = await facade.create({ projectId: 'proj-a', input: { name: '周报', kind: 'scheduled', schedule: { freq: 'weekly', time: '09:00', weekdays: [1] }, instruction: 'do it' } })
+      expect(sameProject.ok).toBe(false)
+      expect(String((sameProject as { error?: string }).error ?? '').length).toBeGreaterThan(0)
     })
   })
 })

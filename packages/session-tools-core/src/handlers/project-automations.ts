@@ -1,0 +1,156 @@
+/**
+ * POO-498 (PA-CHAT) — the project automations session-tool handlers
+ * (automations_create / automations_update / automations_set_enabled).
+ *
+ * The handlers are thin: they resolve the per-call facade
+ * (`ctx.getProjectAutomations`, host-stamped by SessionManager) and relay the
+ * validated args. The REAL contract validation runs server-side behind the
+ * facade against `CreateProjectAutomationInputSchema` /
+ * `UpdateProjectAutomationInputSchema` — this module stays dependency-free
+ * (session-tools-core does not import @polo-ai/shared).
+ *
+ * Backend-executed tools (`executionMode: 'backend'`): both the Claude adapter
+ * and the Pi host call these handlers directly with a context that carries the
+ * facade getter (see session-scoped-tools.ts / pi-agent.ts).
+ */
+
+import type { SessionToolContext } from '../context.ts';
+import type { ToolResult } from '../types.ts';
+import { successResponse, errorResponse } from '../response.ts';
+import type { ProjectAutomationsFacade, ProjectAutomationsToolOutcome } from '../project-automations-types.ts';
+
+export const AUTOMATIONS_CREATE_TOOL_NAME = 'automations_create';
+export const AUTOMATIONS_UPDATE_TOOL_NAME = 'automations_update';
+export const AUTOMATIONS_SET_ENABLED_TOOL_NAME = 'automations_set_enabled';
+
+/** Bare/prefixed membership check — the Pi wire carries `mcp__session__` names. */
+export const PROJECT_AUTOMATIONS_TOOL_NAME_SET: ReadonlySet<string> = new Set([
+  AUTOMATIONS_CREATE_TOOL_NAME,
+  AUTOMATIONS_UPDATE_TOOL_NAME,
+  AUTOMATIONS_SET_ENABLED_TOOL_NAME,
+]);
+
+export function isProjectAutomationsToolName(toolName: string | undefined): boolean {
+  if (!toolName) return false
+  if (PROJECT_AUTOMATIONS_TOOL_NAME_SET.has(toolName)) return true
+  return toolName.startsWith('mcp__session__')
+    && PROJECT_AUTOMATIONS_TOOL_NAME_SET.has(toolName.slice('mcp__session__'.length))
+}
+
+/** Resolves the facade AT TOOL-CALL TIME; null fails closed with plain words. */
+function resolveFacade(ctx: SessionToolContext): ProjectAutomationsFacade | null {
+  return ctx.getProjectAutomations?.() ?? null
+}
+
+/**
+ * Runs one facade call and formats the outcome for the model.
+ *
+ * The success payload is a single JSON object so the renderer pill can parse
+ * the SAME text the model sees: { ok, automationId, name, kind, enabled,
+ * nextRunAt, nextRunText?, firstRunStarted?, sessionId? }. `nextRunText` is a
+ * server-side human-language fallback; the pill prefers its own localized
+ * formatting from `schedule` (see the renderer project-automations-format).
+ */
+async function runFacadeOutcome(
+  outcome: ProjectAutomationsToolOutcome,
+): Promise<ToolResult> {
+  if (!outcome.ok) {
+    return errorResponse(outcome.error)
+  }
+  const payload: Record<string, unknown> = {
+    ok: true,
+    automationId: outcome.automation.automationId,
+    name: outcome.automation.name,
+    kind: outcome.automation.kind,
+    enabled: outcome.automation.enabled,
+    nextRunAt: outcome.automation.nextRunAt,
+  }
+  if (outcome.firstRun) {
+    payload.firstRunStarted = outcome.firstRun.started
+    if (outcome.firstRun.sessionId) payload.sessionId = outcome.firstRun.sessionId
+    if (outcome.firstRun.reason) payload.firstRunNote = outcome.firstRun.reason
+  }
+  return successResponse(JSON.stringify(payload, null, 2))
+}
+
+export interface AutomationsCreateArgs {
+  projectId: string
+  name: string
+  kind: 'scheduled' | 'triggered'
+  schedule?: Record<string, unknown>
+  trigger?: Record<string, unknown>
+  instruction: string
+}
+
+export async function handleAutomationsCreate(ctx: SessionToolContext, args: AutomationsCreateArgs): Promise<ToolResult> {
+  const facade = resolveFacade(ctx)
+  if (!facade) {
+    return errorResponse('只有在项目对话里才能设置自动任务。请在一个项目的对话里再说一次。')
+  }
+  try {
+    const outcome = await facade.create({
+      projectId: args.projectId,
+      input: {
+        name: args.name,
+        kind: args.kind,
+        ...(args.schedule !== undefined ? { schedule: args.schedule } : {}),
+        ...(args.trigger !== undefined ? { trigger: args.trigger } : {}),
+        instruction: args.instruction,
+      },
+    })
+    return await runFacadeOutcome(outcome)
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Unknown error'
+    return errorResponse(`任务没有建成：${message}`)
+  }
+}
+
+export interface AutomationsUpdateArgs {
+  projectId: string
+  automationId: string
+  input: Record<string, unknown>
+}
+
+export async function handleAutomationsUpdate(ctx: SessionToolContext, args: AutomationsUpdateArgs): Promise<ToolResult> {
+  const facade = resolveFacade(ctx)
+  if (!facade) {
+    return errorResponse('只有在项目对话里才能修改自动任务。请在一个项目的对话里再说一次。')
+  }
+  try {
+    const outcome = await facade.update({
+      projectId: args.projectId,
+      automationId: args.automationId,
+      input: args.input,
+    })
+    return await runFacadeOutcome(outcome)
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Unknown error'
+    return errorResponse(`任务没有改成功：${message}`)
+  }
+}
+
+export interface AutomationsSetEnabledArgs {
+  projectId: string
+  automationId: string
+  enabled: boolean
+}
+
+/** Pause/resume rides the update path with `{ enabled }` (the contract's
+ * enabled toggle: false → 暂停, true → 恢复). */
+export async function handleAutomationsSetEnabled(ctx: SessionToolContext, args: AutomationsSetEnabledArgs): Promise<ToolResult> {
+  const facade = resolveFacade(ctx)
+  if (!facade) {
+    return errorResponse('只有在项目对话里才能修改自动任务。请在一个项目的对话里再说一次。')
+  }
+  try {
+    const outcome = await facade.update({
+      projectId: args.projectId,
+      automationId: args.automationId,
+      input: { enabled: args.enabled },
+    })
+    return await runFacadeOutcome(outcome)
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Unknown error'
+    return errorResponse(`任务没有改成功：${message}`)
+  }
+}

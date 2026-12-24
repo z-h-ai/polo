@@ -114,3 +114,16 @@ export type { EmitTaskEventArgs } from './task-events.ts';
 
 // POO-450 (U6): the file-editor session tools
 export { handleEditFileAt, handleOpenFileInSidebar, formatEditFileAtSummary } from './file-edit.ts';
+
+// POO-498 (PA-CHAT): the project automations tools
+export {
+  handleAutomationsCreate,
+  handleAutomationsUpdate,
+  handleAutomationsSetEnabled,
+  AUTOMATIONS_CREATE_TOOL_NAME,
+  AUTOMATIONS_UPDATE_TOOL_NAME,
+  AUTOMATIONS_SET_ENABLED_TOOL_NAME,
+  PROJECT_AUTOMATIONS_TOOL_NAME_SET,
+  isProjectAutomationsToolName,
+} from './project-automations.ts';
+export type { AutomationsCreateArgs, AutomationsUpdateArgs, AutomationsSetEnabledArgs } from './project-automations.ts';

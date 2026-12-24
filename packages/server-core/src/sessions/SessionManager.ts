@@ -294,8 +294,14 @@ import { ensureLabelsExist } from '@polo-ai/shared/labels/crud'
 import { loadStatusConfig } from '@polo-ai/shared/statuses/storage'
 import { AutomationSystem, createPromptHistoryEntry, appendAutomationHistoryEntry, type AutomationSystemMetadataSnapshot } from '@polo-ai/shared/automations'
 // POO-496: project automation scheduler + its admin adapter (server-side).
-import { ProjectAutomationScheduler } from '../project-automations/scheduler'
+import { ProjectAutomationScheduler, occurrencesBetween } from '../project-automations/scheduler'
 import { getProjectAutomationsAdmin } from '../project-automations/admin-client'
+// POO-498 (PA-CHAT): the automations_* session tools re-validate their args
+// against the admin wire contract behind the facade (single schema authority).
+import {
+  CreateProjectAutomationInputSchema,
+  UpdateProjectAutomationInputSchema,
+} from '@polo-ai/shared/admin/project-automations-contract'
 import os from 'os'
 import { DEFAULT_CLOSED_STATUS_IDS, TaskSubscriptionManager, loadTaskChains, translateTaskChainToSubscriptions, type TaskSubscriptionSpec } from '@polo-ai/shared/task-events'
 import { buildBackendRuntimeSignature, buildRestartRequiredSignature, filterAttachmentsForModelInput } from './runtime-config'
@@ -2419,7 +2425,8 @@ export function isPersonalContextStrippedSessionRecord(record: {
   return enterpriseSessionSpaceKindReader(record.accountId, record.productSpaceId) === 'enterprise'
 }
 
-function managedToSession(
+/** Exported for tests (POO-498 S1-a): the managed→wire projection. */
+export function managedToSession(
   m: ManagedSession,
   storage: SessionStorage,
   overrides?: Partial<Session>,
@@ -2639,6 +2646,12 @@ export class SessionManager implements ISessionManager {
         // managed session (legacy, replaced account, missing fence, or
         // in-flight replacement) lists NOTHING, not even itself.
         return this.listSessionsInManagedScope(managed, options)
+      }),
+      // POO-498 (PA-CHAT): the automations_* session tools resolve this at
+      // call time. Null outside a project conversation — the tools answer
+      // with plain words instead of attempting a write.
+      getProjectAutomationsFn: this.guardManagedCallback(managed, 'self.getProjectAutomationsFn', () => {
+        return this.buildProjectAutomationsFacade(managed)
       }),
       resolveLabelsFn: this.guardManagedCallback(managed, 'self.resolveLabelsFn', (labels: string[]) => {
         const labelConfig = loadLabelConfig(managed.workspace.rootPath)
@@ -4102,6 +4115,104 @@ export class SessionManager implements ISessionManager {
   /** POO-496: the RUN_NOW RPC handler delegates here. */
   getProjectAutomationScheduler() {
     return this.projectAutomationScheduler
+  }
+
+  /**
+   * POO-498 (PA-CHAT): the project automations facade the `automations_*`
+   * session tools resolve through. Conversation-initiated task writes ride the
+   * SAME admin client as the PA-UI channels, and the create path immediately
+   * triggers the scheduler's runNow (spec §3 step 3: 第一跑当场发生).
+   *
+   * Isolation (PA-CHAT-01 权限与隔离): the facade only exists for a session
+   * INSIDE a project, and every call re-checks that the named projectId IS
+   * this session's project — a task write can never cross projects.
+   */
+  private buildProjectAutomationsFacade(
+    managed: ManagedSession,
+  ): import('@polo-ai/session-tools-core').ProjectAutomationsFacade | null {
+    const sessionProjectId = managed.projectId
+    if (!sessionProjectId) return null
+    const summarize = (
+      automation: import('@polo-ai/shared/admin/project-automations-contract').ProjectAutomation,
+    ): import('@polo-ai/session-tools-core').ProjectAutomationToolSummary => ({
+      automationId: automation.id,
+      name: automation.name,
+      kind: automation.kind,
+      enabled: automation.enabled,
+      nextRunAt: automation.kind === 'scheduled' && automation.schedule
+        ? this.nextScheduledOccurrenceIso(automation.schedule)
+        : null,
+    })
+    const failureMessage = (error: unknown): string => {
+      const message = error instanceof Error ? error.message : String(error)
+      if (/pauto_not_member|not a member|pm_unavailable/i.test(message)) return '你还不是这个项目的成员'
+      if (/pauto_forbidden|forbidden/i.test(message)) return '只有创建者或项目管理员能改这个任务'
+      if (/pauto_not_found|not_found|404/i.test(message)) return '任务不存在（可能已被删除）'
+      if (/pauto_signed_out|signin_required|401/i.test(message)) return '请先登录后再试'
+      if (/pauto_admin_unreachable|unreachable|network|fetch/i.test(message)) return '暂时连不上服务，稍后再试'
+      if (/pauto_validation_error|validation/i.test(message)) return '任务设置有缺漏：定时任务要给时间（freq+time，周/月还要 weekdays/monthDay），触发任务要给 event 和对应的标签或状态'
+      return `任务没有成功：${message.slice(0, 160)}`
+    }
+    return {
+      create: async ({ projectId, input }) => {
+        if (projectId !== sessionProjectId) {
+          return { ok: false, error: '只能给当前对话所属的项目设置任务' }
+        }
+        const parsed = CreateProjectAutomationInputSchema.safeParse(input)
+        if (!parsed.success || parsed.data === undefined) {
+          return { ok: false, error: '任务设置有缺漏：定时任务要给时间（freq+time，周/月还要 weekdays/monthDay），触发任务要给 event 和对应的标签或状态' }
+        }
+        try {
+          const response = await getProjectAutomationsAdmin().createProjectAutomation(projectId, parsed.data)
+          // 第一跑当场发生（spec §3 step 3）：创建成功且默认开启时立即 runNow。
+          // 调度器自己认领本次运行（D3）并在新会话里执行；会话 id 尽力带回。
+          let firstRun: import('@polo-ai/session-tools-core').ProjectAutomationFirstRun | undefined
+          if (parsed.data.enabled !== false) {
+            const scheduler = this.projectAutomationScheduler
+            if (scheduler) {
+              const outcome = await scheduler.runNow(response.automation.id)
+              firstRun = outcome.accepted
+                ? { started: true, sessionId: outcome.sessionId }
+                : { started: false, reason: outcome.reason ?? '第一次没能开始' }
+            } else {
+              firstRun = { started: false, reason: '调度器未就绪，第一次会按计划时间运行' }
+            }
+          }
+          return { ok: true, automation: summarize(response.automation), ...(firstRun ? { firstRun } : {}) }
+        } catch (error) {
+          sessionLog.warn('[ProjectAutomations] chat create failed:', error)
+          return { ok: false, error: failureMessage(error) }
+        }
+      },
+      update: async ({ projectId, automationId, input }) => {
+        if (projectId !== sessionProjectId) {
+          return { ok: false, error: '只能改当前对话所属的项目的任务' }
+        }
+        const parsed = UpdateProjectAutomationInputSchema.safeParse(input)
+        if (!parsed.success || parsed.data === undefined) {
+          return { ok: false, error: '改动有缺漏：至少要带一个要改的字段；定时和触发条件不能同时给' }
+        }
+        try {
+          const response = await getProjectAutomationsAdmin().updateProjectAutomation(projectId, automationId, parsed.data)
+          return { ok: true, automation: summarize(response.automation) }
+        } catch (error) {
+          sessionLog.warn('[ProjectAutomations] chat update failed:', error)
+          return { ok: false, error: failureMessage(error) }
+        }
+      },
+    }
+  }
+
+  /** Next occurrence of a schedule strictly AFTER now (Asia/Shanghai wall
+   * clock, same rules as the scheduler's own occurrence math), or null when
+   * none is found within the look-ahead window. */
+  private nextScheduledOccurrenceIso(schedule: import('@polo-ai/shared/admin/project-automations-contract').ProjectAutomation['schedule']): string | null {
+    if (!schedule) return null
+    const nowMs = Date.now()
+    // 40 days of look-ahead covers every monthly day-of-month and the
+    // workdayOnly skips; occurrencesBetween walks backward from the horizon.
+    const upcoming = occurrencesBetween(schedule, nowMs, nowMs + 40 * 24 * 60 * 60 * 1000)
+    return upcoming.length > 0 ? new Date(upcoming[0]).toISOString() : null
   }
 
   private resolveRuntimeWorkspace(nameOrId: string): Workspace | null {
@@ -21991,6 +22102,18 @@ export class SessionManager implements ISessionManager {
     const managed = this.sessions.get(session.id)
     if (managed) {
       managed.triggeredBy = { automationName, timestamp: Date.now(), automationRunId }
+      // POO-498 S1-a (spec §4, 12-24 拍板): a PROJECT automation run session
+      // never enters 「所有会话」/labels/status surfaces. `hidden` is the
+      // production list-exclusion flag (the edit-popover precedent): it
+      // filters the sessions:get list, the renderer meta map consumers,
+      // unread counts, the bell/notification center and reminders — while
+      // by-id reads (运行记录「去看」→ sessions:getMessages) keep working and
+      // the transcript stays reachable. Only automationRunId (project
+      // automations) hides; legacy workspace automation sessions behave as
+      // before.
+      if (automationRunId) {
+        managed.hidden = true
+      }
       this.persistSession(managed)
     }
 

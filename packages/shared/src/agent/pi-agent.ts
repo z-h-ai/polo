@@ -160,6 +160,12 @@ import {
   type ToolResult as SessionToolResult,
   type OnDemandToolsContext,
   type OnDemandSkillDetail,
+  // POO-498 (PA-CHAT): the project automations tools — backend-executed with
+  // shared handlers; the context resolves the SessionManager-stamped facade.
+  isProjectAutomationsToolName,
+  handleAutomationsCreate,
+  handleAutomationsUpdate,
+  handleAutomationsSetEnabled,
 } from '@polo-ai/session-tools-core';
 import { formatStableSkillCatalog } from './canonical-skill-discovery.ts';
 import { createClaudeContext, type SessionToolContext } from './claude-context.ts';
@@ -612,6 +618,13 @@ export const PI_BACKEND_SESSION_TOOL_NAMES = new Set<string>([
   'polo_image_generate',
   'polo_image_batch',
   'polo_publish_airdrop',
+  // POO-498 (PA-CHAT): the project automations tools — executed host-side via
+  // the shared handlers (handlers/project-automations.ts) with the
+  // SessionManager-stamped facade on the tool context. The canonical registry
+  // declares them as backend tools, so the parity guard requires these names.
+  'automations_create',
+  'automations_update',
+  'automations_set_enabled',
 ]);
 
 /**
@@ -3338,6 +3351,22 @@ export class PiAgent extends BaseAgent {
           const friendly = mapBrowserToolErrorCode(code) ?? msg;
           return { content: friendly, isError: true };
         }
+      }
+
+      // POO-498 (PA-CHAT): the project automations tools — backend-executed
+      // via the shared handlers with the facade the context resolves at call
+      // time (SessionManager-stamped; null fails closed with plain words).
+      if (isProjectAutomationsToolName(toolName)) {
+        const automationsCtx = this.getSessionToolContext();
+        const automationsHandler = toolName === 'automations_create'
+          ? handleAutomationsCreate
+          : toolName === 'automations_update'
+            ? handleAutomationsUpdate
+            : handleAutomationsSetEnabled;
+        const automationsResult: SessionToolResult = await automationsHandler(automationsCtx, args as never);
+        this.maybePromoteSelfHealedSessionTool(toolName, automationsResult, eligibleNames, onDemandCollector);
+        const automationsText = automationsResult.content.map(c => c.text).join('\n');
+        return { content: automationsText, isError: !!automationsResult.isError };
       }
 
       const cachedCtx = this.getSessionToolContext();
