@@ -744,6 +744,41 @@ describe('automation event decision table (POO-499)', () => {
     expect(payload.automationId).toBe('11111111-1111-4111-8111-111111111111')
   })
 
+  // ── POO-504 C3: the run is holding on an unanswered authorization ──
+  it('waiting + no focused window → the system notification, task-titled, with the run session as the click target', async () => {
+    const notifications = await import('../notifications')
+    const decider = await import('../notification-decider')
+    const pushed: unknown[] = []
+    notifications.setNotificationEventSink(((channel: string) => { pushed.push(channel) }) as any)
+
+    decider.decideAutomationEvent(baseEvent({ kind: 'waiting', reason: undefined, sessionId: 'sess-run-wait' }))
+
+    expect(createdNotifications.length).toBe(1)
+    expect(createdNotifications[0]!.title).toBe('notifications.automation.title:经营周报')
+    expect(createdNotifications[0]!.body).toBe('notifications.automation.waiting')
+    expect(pushed.length).toBe(0)
+  })
+
+  it('waiting + Polo focused → the in-app 等你处理 nudge (needs accent, carries the run session)', async () => {
+    const notifications = await import('../notifications')
+    const decider = await import('../notification-decider')
+    const pushed: Array<{ channel: string; target: unknown; args: unknown[] }> = []
+    notifications.setNotificationEventSink(((channel: string, target: unknown, ...args: unknown[]) => {
+      pushed.push({ channel, target, args })
+    }) as any, (wcId: number) => wcId === 11 ? 'client-11' : undefined)
+    focusedWindow = makeWindow(11) as never
+
+    decider.decideAutomationEvent(baseEvent({ kind: 'waiting', reason: undefined, sessionId: 'sess-run-wait' }))
+
+    expect(createdNotifications.length).toBe(0)
+    expect(pushed.length).toBe(1)
+    const payload = pushed[0]!.args[0] as { kind: string; body: string; automationId?: string; sessionId: string }
+    expect(payload.kind).toBe('needs')
+    expect(payload.body).toBe('notifications.automation.waiting')
+    expect(payload.automationId).toBe('11111111-1111-4111-8111-111111111111')
+    expect(payload.sessionId).toBe('sess-run-wait')
+  })
+
   it('a makeup START never nudges a focused Polo (informational — N5-B posture)', async () => {
     const notifications = await import('../notifications')
     const decider = await import('../notification-decider')

@@ -427,10 +427,13 @@ export interface SessionReminderEvent {
  * - 'runFailed': the FINAL failure of an occurrence (retries exhausted, or a
  *   pre-run failure with no retry ahead) — retry intermediate states don't;
  * - 'paused': the consecutive-failures auto-pause (once per task per process);
- * - 'makeup': a catch-up makeup run started (「9:00 那次电脑没开机，13:05 补做」).
+ * - 'makeup': a catch-up makeup run started (「9:00 那次电脑没开机，13:05 补做」);
+ * - 'waiting' (POO-504 C3): a run session hit a permission request and is
+ *   holding for the user to confirm it — ONE event per run (the SessionManager
+ *   dedupes by automationRunId), emitted at the point the card went out.
  */
 export interface ProjectAutomationNotificationEvent {
-  kind: 'runFailed' | 'paused' | 'makeup'
+  kind: 'runFailed' | 'paused' | 'makeup' | 'waiting'
   automationId: string
   /** Title copy source — 「自动任务：{{name}}」. */
   automationName: string
@@ -2021,10 +2024,20 @@ export function computeGoalUpdateEligibility(isGoalTurn: boolean): boolean {
  * - the same desktop/hidden/mini matrix as request_user_input — the tools
  *   browse the project's shared files on the interactive desktop surface;
  *   messaging, automation, headless/CLI and internal turns fail closed;
- * - the session must be bound to the CURRENTLY committed enterprise Product
- *   Space (the runtime fence's active space) — a personal-space session, an
- *   unbound session, or one bound to a space the fence no longer commits all
- *   fail closed.
+ *   EXCEPT the one POO-504 carve-out below;
+ * - POO-504 C2: a PROJECT automation RUN session (a hidden session an
+ *   automation started for a scheduled/triggered occurrence) IS a legitimate
+ *   reader/writer of the project's shared files — the run 「读资料 → 写周报
+ *   → 存进项目」 is the flagship scenario. When `projectAutomationRun` is
+ *   true, the desktop/hidden/mini half is skipped; the OTHER half (the
+ *   session is bound to the CURRENTLY committed space) must still hold, and
+ *   the caller derives the flag from the session's automation-run origin —
+ *   legacy workspace automation sessions and anything merely SPAWNED by a
+ *   run never set it (they carry `triggeredBy` without `automationRunId`);
+ * - the session must be bound to the CURRENTLY committed Product Space (the
+ *   runtime fence's active space) — a personal-space session under an
+ *   enterprise fence, an unbound session, or one bound to a space the fence
+ *   no longer commits all fail closed.
  *
  * This flag is VISIBILITY only: every tool call still re-runs the full
  * trusted-scope gate inside the facade (per-call re-authorization).
@@ -3829,6 +3842,12 @@ export class SessionManager implements ISessionManager {
   // definitions into runs on the creator's machine (account-level, not
   // per-workspace; runs create project sessions via executePromptAutomation).
   private projectAutomationScheduler: import('../project-automations/scheduler').ProjectAutomationScheduler | null = null
+  /** POO-504 (C3): automation runs that already fired their ONE 「等你处理」
+   * waiting event, keyed by automationRunId. Run ids are unique per run
+   * attempt (pa-run-…), so the entry never resets — a second permission
+   * request inside the SAME run stays silent, and a later run carries a new
+   * id. */
+  private readonly waitingAutomationRunsNotified = new Set<string>()
   // Task pub/sub hubs (POO-126) - one per workspace: subscription table + wake-up delivery
   private taskSubscriptionManagers: Map<string, TaskSubscriptionManager> = new Map()
   private taskSessionsHydrated = false
@@ -4190,6 +4209,38 @@ export class SessionManager implements ISessionManager {
       'permission',
       [request.toolName, request.description].filter(Boolean).join(': '),
     ).catch(() => {})
+
+    // POO-504 (C3): a PROJECT automation run holding on an authorization is a
+    // fact the user must hear about — the run session is hidden, so the
+    // session-reminder lane never covers it and the task-named bell is the
+    // only channel (same lane the scheduler reports its facts through). ONE
+    // event per run: a second request inside the same run stays silent, and
+    // the run must still be IN FLIGHT (a settled run's card belongs to its
+    // record, not the bell). Fire-and-forget: a hook error must never break
+    // the card delivery above.
+    const automationRunId = managed.triggeredBy?.automationRunId
+    if (
+      automationRunId
+      && !this.waitingAutomationRunsNotified.has(automationRunId)
+      && this.projectAutomationScheduler?.isRunPending(automationRunId)
+    ) {
+      const pendingRun = this.projectAutomationScheduler.getPendingRun(automationRunId)
+      if (pendingRun) {
+        this.waitingAutomationRunsNotified.add(automationRunId)
+        try {
+          sessionRuntimeHooks.onAutomationEvent({
+            kind: 'waiting',
+            automationId: pendingRun.automationId,
+            automationName: managed.triggeredBy?.automationName ?? pendingRun.automationId,
+            projectId: pendingRun.projectId,
+            sessionId: managed.id,
+            workspaceId: managed.workspace.id,
+          })
+        } catch (error) {
+          sessionLog.warn(`Failed to fire the waiting automation event for run ${automationRunId}:`, error)
+        }
+      }
+    }
   }
 
   private getRuntimeWorkspaces(): Workspace[] {
@@ -4264,6 +4315,19 @@ export class SessionManager implements ISessionManager {
           sessionLog.warn(`[ProjectAutomations] watchdog turn cancel failed for ${sessionId}:`, error)
         })
       },
+      // POO-504 (C3): the watchdog's honest timeout reason — a run wedged on
+      // an UNANSWERED permission request reads differently from a wedged
+      // worker. The scheduler stays blind to SessionManager internals: it
+      // asks, this answers (undefined = not blocked on the user).
+      describeRunBlock: (sessionId) => {
+        for (const meta of this.pendingPermissionRequests.values()) {
+          if (meta.sessionId === sessionId) {
+            return '这次运行停在需要你确认的一步，一直没人处理'
+          }
+        }
+        return undefined
+      },
+
       logger: sessionLog,
     })
     this.projectAutomationScheduler.start()
@@ -14936,6 +15000,7 @@ export class SessionManager implements ISessionManager {
         managed.origin,
         managed.productSpaceId,
         getRuntimeActiveProductSpace(),
+        Boolean(managed.triggeredBy?.automationRunId) && Boolean(managed.projectId),
       )
       if (agent.allowProjectContext !== allowProjectContextNow) {
         agent.allowProjectContext = allowProjectContextNow

@@ -1947,6 +1947,7 @@
   "notifications.automation.makeup": "{{missedTime}} 那次电脑没开机，{{makeupTime}} 补做",
   "notifications.automation.paused": "连续 3 次没跑成，已自动暂停，处理好后再打开",
   "notifications.automation.title": "自动任务：{{name}}",
+  "notifications.automation.waiting": "等你处理：这次运行停在需要你确认的一步",
   "notifications.nudge.dismiss": "关闭",
   "notifications.nudge.go": "去看看",
   "notifications.reminder.credential": "等你登录：{{summary}}",

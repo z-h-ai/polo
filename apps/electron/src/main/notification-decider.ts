@@ -195,7 +195,8 @@ function resolveAutomationTitle(event: ProjectAutomationNotificationEvent): stri
 }
 
 /** Body per kind: 「没跑成：{{人话原因}}」 / the consecutive-failures pause
- *  sentence / C1-A's 「9:00 那次电脑没开机，13:05 补做」. An empty reason
+ *  sentence / C1-A's 「9:00 那次电脑没开机，13:05 补做」 / POO-504 C3's
+ *  「等你处理：这次运行停在需要你确认的一步」. An empty reason
  *  degrades to the plain verb (same posture as resolveBody). */
 function resolveAutomationBody(event: ProjectAutomationNotificationEvent): string {
   switch (event.kind) {
@@ -210,6 +211,8 @@ function resolveAutomationBody(event: ProjectAutomationNotificationEvent): strin
         missedTime: event.missedTime ?? '',
         makeupTime: event.makeupTime ?? '',
       })
+    case 'waiting':
+      return i18n.t('notifications.automation.waiting')
   }
 }
 
@@ -220,9 +223,12 @@ function resolveAutomationBody(event: ProjectAutomationNotificationEvent): strin
  * channel:
  * - no focused window → system notification (click routes to the run session
  *   when one exists, else just focuses Polo);
- * - focused → the in-app nudge, but ONLY for the 没跑成 classes (final
- *   failure / auto-pause). A makeup START is informational (C1-A) — 做完了-
- *   adjacent, so a focused Polo stays silent (N5-B rule reused verbatim).
+ * - focused → the in-app nudge, for the 没跑成 classes (final failure /
+ *   auto-pause) AND the POO-504 C3 「等你处理」 waiting class (the run is
+ *   holding on the user's confirmation — same 等你处理 posture as a session
+ *   permission card, so it nudges). A makeup START is informational (C1-A) —
+ *   做完了-adjacent, so a focused Polo stays silent (N5-B rule reused
+ *   verbatim).
  * The master switch and the headless guard gate everything, same as above.
  */
 export function decideAutomationEvent(event: ProjectAutomationNotificationEvent): void {
@@ -241,7 +247,10 @@ export function decideAutomationEvent(event: ProjectAutomationNotificationEvent)
 
   const payload: NotificationNudgePayload = {
     sessionId: event.sessionId ?? '',
-    kind: 'failed',
+    // POO-504 C3: waiting is a 等你处理 fact (the run holds for the user),
+    // not a failure — the nudge wears the needs accent like a session
+    // permission card would.
+    kind: event.kind === 'waiting' ? 'needs' : 'failed',
     title,
     body,
     automationId: event.automationId,

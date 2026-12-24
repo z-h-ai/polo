@@ -233,6 +233,12 @@ export interface ProjectAutomationSchedulerDeps {
    * subprocess tree is reclaimed when the watchdog settles the run
    * out-of-band. Absent (tests / hosts without the seam) skips the cancel. */
   cancelRunSessionTurn?(sessionId: string): void
+  /** POO-504 (C3): what the run session is blocked on, or undefined when it
+   * is not blocked on anything the user must handle. The watchdog uses it to
+   * write the honest timeout reason (「停在需要你确认的一步」 vs the plain
+   * 超时) without reaching into SessionManager internals — the SessionManager
+   * owns the pending-permission state and supplies the sentence. */
+  describeRunBlock?(sessionId: string): string | undefined
   /** Failure-retry backoff (D6). Injectable so tests can drive the retry
    * ladder in milliseconds; production defaults to 1 m / 5 m. */
   retryDelaysMs?: readonly number[]
@@ -394,6 +400,17 @@ export class ProjectAutomationScheduler {
     return this.pending.has(runId)
   }
 
+  /** POO-504 (C3): the in-flight run behind `runId` — the automation identity
+   * and project the SessionManager needs to address the 「等你处理」 bell.
+   * The scheduler's runId IS the `triggeredBy.automationRunId` stamped on the
+   * run session, so the SessionManager can correlate without reaching into
+   * this map itself. Null once the run settled (or never dispatched). */
+  getPendingRun(runId: string): { automationId: string; projectId: string } | null {
+    const pending = this.pending.get(runId)
+    if (!pending) return null
+    return { automationId: pending.automationId, projectId: pending.projectId }
+  }
+
   /** POO-503 (审查 V1): try to take a run slot. A free slot is taken
    * synchronously and the caller proceeds exactly as before; when full, the
    * dispatch parks in the FIFO queue (manual runs enter at the FRONT) and its
@@ -439,9 +456,15 @@ export class ProjectAutomationScheduler {
       if (this.pending.has(runId)) {
         this.deps.logger.warn(`[ProjectAutomations] run ${runId} exceeded the watchdog — settling failed (final, no retry)`)
         const sessionId = this.pending.get(runId)?.sessionId
+        // POO-504 (C3): a run wedged on an UNANSWERED permission request is a
+        // different story from a wedged worker — the record says so. The
+        // SessionManager owns the pending state through this seam; absent
+        // (or nothing pending) keeps the plain timeout sentence.
+        const blockNote = sessionId ? this.deps.describeRunBlock?.(sessionId) : undefined
+        const reason = blockNote ?? '运行超时未结束'
         void this.onRunSettled(
           runId,
-          { status: 'failed', reason: '运行超时未结束', ...(sessionId ? { sessionId } : {}) },
+          { status: 'failed', reason, ...(sessionId ? { sessionId } : {}) },
           { final: true },
         ).catch(() => {})
         if (sessionId) {
@@ -956,6 +979,7 @@ export class ProjectAutomationScheduler {
       this.releaseSlot()
       return
     }
+
     try {
       const { sessionId } = await this.deps.executeRun({
         automation: cached.automation,

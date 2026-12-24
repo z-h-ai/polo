@@ -1947,6 +1947,7 @@
   "notifications.automation.makeup": "Missed the {{missedTime}} run (computer off) — making it up at {{makeupTime}}",
   "notifications.automation.paused": "Failed 3 times in a row — paused. Turn it back on when fixed",
   "notifications.automation.title": "Automated task: {{name}}",
+  "notifications.automation.waiting": "Waiting for you: this run stopped at a step that needs your confirmation",
   "notifications.nudge.dismiss": "Bezárás",
   "notifications.nudge.go": "Megtekintés",
   "notifications.reminder.credential": "Egy bejelentkezés vár Önre: {{summary}}",
