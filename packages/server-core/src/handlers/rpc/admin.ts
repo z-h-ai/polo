@@ -268,6 +268,15 @@ export function __latestProductSpaceCatalogSyncInvocationForTests(scopeKey: stri
 export const HANDLED_CHANNELS = [
   RPC_CHANNELS.admin.LOGIN,
   RPC_CHANNELS.admin.GET_AUTH_CONFIG,
+  // POO-487 identity/avatar channels (handlers at FETCH_AVATAR_IMAGE…UPDATE_MY_ENTERPRISE_MEMBERSHIP_NAME):
+  // registered below but missing from this declaration list, which the electron
+  // registration pins derive from — the 77c995b8d planProjection fix pattern.
+  RPC_CHANNELS.admin.FETCH_AVATAR_IMAGE,
+  RPC_CHANNELS.admin.GET_ME_PROFILE,
+  RPC_CHANNELS.admin.UPDATE_ME_PROFILE,
+  RPC_CHANNELS.admin.UPLOAD_MY_AVATAR,
+  RPC_CHANNELS.admin.DELETE_MY_AVATAR,
+  RPC_CHANNELS.admin.UPDATE_MY_ENTERPRISE_MEMBERSHIP_NAME,
   RPC_CHANNELS.admin.GET_PHONE_AUTH_CHALLENGE_CONFIG,
   RPC_CHANNELS.admin.SEND_PHONE_AUTH_CODE,
   RPC_CHANNELS.admin.VERIFY_PHONE_AUTH_CODE,
@@ -324,6 +333,15 @@ export const HANDLED_CHANNELS = [
   RPC_CHANNELS.admin.DESKTOP_LOGIN_POLL,
   RPC_CHANNELS.admin.CONSOLE_HANDOFF,
   RPC_CHANNELS.productSpace.LIST_SKILLS,
+  // POO-487 self identity — registered inline below (wieldSelfIdentityCall);
+  // previously missing from this manifest — the registration coverage test
+  // (registration.test.ts) counts them.
+  RPC_CHANNELS.admin.GET_ME_PROFILE,
+  RPC_CHANNELS.admin.FETCH_AVATAR_IMAGE,
+  RPC_CHANNELS.admin.UPDATE_ME_PROFILE,
+  RPC_CHANNELS.admin.UPLOAD_MY_AVATAR,
+  RPC_CHANNELS.admin.DELETE_MY_AVATAR,
+  RPC_CHANNELS.admin.UPDATE_MY_ENTERPRISE_MEMBERSHIP_NAME,
 ] as const
 
 const CreatorAppPublishRpcInputSchema = z.object({
