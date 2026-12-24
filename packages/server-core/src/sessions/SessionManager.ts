@@ -9288,6 +9288,14 @@ export class SessionManager implements ISessionManager {
         llmConnection: managed.llmConnection,
         permissionMode: managed.permissionMode,
         previousPermissionMode: managed.previousPermissionMode,
+        // POO-487 (staging E2E IDNC-07, 2026-12-23): the prompt-identity seam
+        // (resolvePromptIdentityName) reads THESE two fields off config.session
+        // to resolve the current conversation space's name for the system
+        // prompt's Name line. Without them the resolver short-circuits on
+        // `!accountId` and the model never learns the user's name — on every
+        // backend (Pi and Claude alike).
+        accountId: managed.accountId,
+        productSpaceId: managed.productSpaceId,
       }
 
       // R39-2: BackendConfig callbacks are registered through the same
