@@ -4214,7 +4214,14 @@ export class SessionManager implements ISessionManager {
           workspaceId: workspace.id,
           workspaceRootPath: workspace.rootPath,
           prompt: automation.instruction,
-          permissionMode: 'safe',
+          // POO-504 C1: the run rides the SAME authorization posture as the
+          // creator's own conversations — workspace default → global default →
+          // DEFAULT_PERMISSION_MODE (product default allow-all). The old
+          // hardcoded 'safe' (= 界面「计划模式」) blocked every write, so the
+          // flagship 「读资料 → 写周报 → 存进项目」 run could never land its
+          // file. The LEGACY workspace automation path below keeps its
+          // `permissionMode || 'safe'` fallback — old callers unchanged.
+          permissionMode: this.resolveRestorePermissionMode(workspace.rootPath),
           automationName: automation.name,
           projectId: automation.projectId,
           automationRunId: runId,
