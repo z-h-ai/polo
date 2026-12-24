@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'bun:test'
@@ -532,27 +532,37 @@ describe('release-notes-check CLI (RB-03)', () => {
     // current tag (P2-4 — v9.9.10 judged against v9.9.9 keeps the replay
     // calibrated), and the diff-text-cited card (POO-202, P0-3) is refused.
     writeFileSync(notesFile, 'release: v9.9.9 - first train（POO-202）\n')
+    const outputFile = join(repo, 'step-output-refusal.txt')
     const result = runCli(repo, [
       '--config', join(repo, 'lane-on.json'),
       '--tag', 'v9.9.9', '--commit', commit.release, '--notes-file', notesFile,
-    ])
+    ], { GITHUB_ACTIONS: 'true', GITHUB_OUTPUT: outputFile })
     expect(result.status).toBe(1)
-    expect(result.stderr).toContain('发布说明对账未通过')
-    expect(result.stderr).toContain('POO-202')
-    expect(result.stderr).not.toContain('提示模式')
+    // With GITHUB_ACTIONS=true the refusal is a ::error annotation on stdout.
+    expect(result.stdout).toContain('发布说明对账未通过')
+    expect(result.stdout).toContain('POO-202')
+    expect(result.stdout + result.stderr).not.toContain('提示模式')
+    // A refusal must not emit a step output: downstream auto_deploy keys off
+    // result=pass, and an absent file must read as "not passed", never pass.
+    expect(existsSync(outputFile)).toBe(false)
   })
 
   it('hints (undeterminable) when the release branch is missing instead of blocking (round 2 P1b-a)', () => {
+    const outputFile = join(branchlessRepo, 'step-output-branchless.txt')
     const result = runCli(branchlessRepo, [
       '--config', join(branchlessRepo, 'lane-on.json'),
       '--tag', 'v7.7.2', '--commit', branchlessCommit.release2,
       '--base', branchlessCommit.release1,
-    ])
+    ], { GITHUB_ACTIONS: 'true', GITHUB_OUTPUT: outputFile })
     expect(result.status).toBe(0)
-    expect(result.stderr).toContain('发布说明对账（提示模式）')
-    expect(result.stderr).toContain('发布分支不存在')
-    expect(result.stderr).toContain('归组不可判')
-    expect(result.stderr).toContain('POO-501')
+    // With GITHUB_ACTIONS=true the hint is a ::warning annotation on stdout.
+    expect(result.stdout).toContain('发布说明对账（提示模式）')
+    expect(result.stdout).toContain('发布分支不存在')
+    expect(result.stdout).toContain('归组不可判')
+    expect(result.stdout).toContain('POO-501')
+    // Branchless releases can never earn a pass: pin result=hint so the
+    // auto_deploy condition (pass only) stays honest on this path.
+    expect(readFileSync(outputFile, 'utf8')).toContain('result=hint')
   })
 
   it('hints per the adjudication when the tag is on the confirmed-distortion list (round 2 P1b-b)', () => {

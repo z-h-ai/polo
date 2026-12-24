@@ -372,7 +372,7 @@ export function replayReport(result: ReplayResult): string {
       lines.push(`回放 ${tagLabel(entry.tag, base)}：过（${entry.cards.join('、')} 全部归组）`)
     }
   }
-  lines.push(`历史回放 ${result.replayed} 拦 ${result.blocked} 过 ${result.passed}`)
+  lines.push(`历史回放 ${result.replayed} 拦 ${result.blocked} 过 ${result.passed}（其中归组 ${result.passedWithCards}／旧格式 ${result.passed - result.passedWithCards}）`)
   if (result.excludedByList.length > 0) {
     lines.push(`清单排除（已确认历史失真，不回放不拦截）：${result.excludedByList.join('、')}`)
   }
@@ -406,7 +406,8 @@ function refuse(message: string, nextStep: string): never {
 }
 
 export const RELEASE_NOTES_MISSING_NEXT_STEP =
-  '发布说明写了车上没有的卡：tag 已发不可挪，用 git-flow-release-finish --abandon 作废本班后重新取号发车，或经发版负责人裁决后再发。'
+  '发布说明写了车上没有的卡：tag 已发不可挪，用 git-flow-release-finish --abandon 作废本班后重新取号发车，或经发版负责人裁决后再发。' +
+  '注意归组口径：只认发布分支上早于发布提交、且改动文件与本次差异相交（package.json/bun.lock 等依赖文件不参与归组）的提交主题——命中这两条排除规则的卡会按缺失处理。'
 
 export const RELEASE_NOTES_HINT_NEXT_STEP =
   '对账处于提示模式（不拦截）。出路按原因：发布分支缺失＝归组不可判（回放计 skipped，无需处理）；'
@@ -437,7 +438,7 @@ function hintMode(reason: string, missing: string[], replay: ReplayResult): neve
   announce(
     'warning',
     '发布说明对账（提示模式）',
-    `对账为提示模式：历史回放 ${replay.replayed} 拦 ${replay.blocked} 过 ${replay.passed}。`
+    `对账为提示模式：历史回放 ${replay.replayed} 拦 ${replay.blocked} 过 ${replay.passed}（其中归组 ${replay.passedWithCards}／旧格式 ${replay.passed - replay.passedWithCards}）。`
       + `原因：${reason}。${missingNote}${listNote}`
       + `被拦的历史 tag：${replay.blockedTags.join('、') || '（无）'}。`,
     RELEASE_NOTES_HINT_NEXT_STEP,
@@ -449,8 +450,10 @@ function hintMode(reason: string, missing: string[], replay: ReplayResult): neve
  * The confirmed-distortion tag list (round 2 P1b):
  * `.release-lane.json` `notes_check_confirmed_distortion_tags` — tags whose
  * notes/train mismatch a human adjudicated as historical distortion. A
- * missing file, a parse failure, or a malformed entry yields [] — the gate
- * then stays strict (fail closed toward blocking).
+ * missing file, a parse failure, or a malformed entry yields [] — the listed
+ * tags then re-enter the calibration replay (they may count as blocked) and
+ * the gate falls back to hint mode; the safety net is that a hint never
+ * counts as pass.
  */
 export function readConfirmedDistortionTags(configPath: string = LANE_CONFIG_PATH): string[] {
   if (!existsSync(configPath)) return []
