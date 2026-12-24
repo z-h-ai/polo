@@ -2744,7 +2744,12 @@ function AppShellContent({
     setProjectAutomationRunStartingId(automationId)
     try {
       const outcome = await runProjectAutomationById(automationId)
-      if (outcome.accepted) {
+      // POO-503 (审查 A8): accepted WITH a reason = accepted but NOT started
+      // (e.g. the queued run's claim was rejected) — speak the reason as a
+      // warning, never the success face.
+      if (outcome.accepted && outcome.reason) {
+        toast.warning(outcome.reason)
+      } else if (outcome.accepted) {
         toast.success(t('projectAutomations.toast.runStarted'))
       } else {
         toast.error(outcome.reason ?? t('projectAutomations.toast.runRejected'))
@@ -2791,7 +2796,11 @@ function AppShellContent({
     setProjectAutomationRerunStartingRecordId(record.id)
     try {
       const outcome = await runProjectAutomationById(selectedProjectAutomation.id)
-      if (outcome.accepted) {
+      // POO-503 (审查 A8): accepted WITH a reason = accepted but NOT started
+      // — warning + the reason, same rule as 立即运行.
+      if (outcome.accepted && outcome.reason) {
+        toast.warning(outcome.reason)
+      } else if (outcome.accepted) {
         toast.success(t('projectAutomations.toast.rerunStarted'))
       } else {
         toast.error(outcome.reason ?? t('projectAutomations.toast.runRejected'))
