@@ -24,9 +24,12 @@ import type { ProjectAutomationsAdmin } from './admin-client'
  * - the D3 run lock: every run claims its occurrence on the server first —
  *   `claimed: false` means another device holds it or the occurrence already
  *   has a record, so this machine skips without writing;
- * - trigger evaluation (D5): `labelAdd` / `sessionStatus` automations whose
- *   project matches the changed session, fired from the SessionManager
- *   metadata funnel (the same diffs the workspace AutomationSystem sees);
+ * - trigger evaluation (D5, POO-503): `labelAdd` / `sessionStatus` automations
+ *   whose project matches the session, fired by the SessionManager ONLY at the
+ *   points where a session's in-memory labels/status actually CHANGE (never
+ *   from the raw file-watch funnel — one atomic write fires fs.watch 2+ times,
+ *   and every later header rewrite would re-fire a level-triggered match);
+ *   sessions an automation initiated never serve as a trigger source;
  * - failure retries (D6): a failed run is retried twice in-process (1 m,
  *   then 5 m) with the SAME occurrence — each attempt appends its own
  *   record, and the server recomputes the consecutive-failure auto-pause on
@@ -168,6 +171,15 @@ export function occurrencesBetween(schedule: ProjectAutomation['schedule'], from
   return out
 }
 
+/** POO-503 (运行契约): how one run attempt ended, as reported by the
+ * SessionManager's turn settlement hook (or a pre-run failure). */
+export interface ProjectAutomationRunOutcome {
+  status: 'ok' | 'failed'
+  summary?: string
+  reason?: string
+  sessionId?: string
+}
+
 export interface ProjectAutomationSchedulerDeps {
   getAdmin(): ProjectAutomationsAdmin
   /** The signed-in account id, or null when signed out (scheduler idles). */
@@ -175,15 +187,19 @@ export interface ProjectAutomationSchedulerDeps {
   /** Device marker written into claims and records. */
   getDevice(): string
   /** Runs one occurrence in a project session; resolves with the session id
-   * once the run session exists (turn outcome arrives via onRunSettled). */
+   * once the run session exists — the SessionManager passes `kickoff: true`,
+   * so this resolves BEFORE the run's first turn completes (the turn outcome
+   * arrives via onRunSettled, correlated by the runId). */
   executeRun(input: {
     automation: ProjectAutomation
     occurrenceTs: string
     makeupOf?: string
     runId: string
   }): Promise<{ sessionId: string }>
-  /** Session → project/label/status snapshot for trigger matching. */
-  getSessionContext(sessionId: string): { projectId?: string; labels?: string[]; sessionStatus?: string } | null
+  /** Session → project + source snapshot for trigger matching. A session an
+   * automation initiated (`automationInitiated`, POO-503) is never a trigger
+   * source — an automation's own acts must not start new runs. */
+  getSessionContext(sessionId: string): { projectId?: string; automationInitiated: boolean } | null
   /** POO-499 (PA-NOTIFY): the automation→bell lane (SessionRuntimeHooks.
    *  onAutomationEvent). Fire-and-forget facts only — see the header. */
   notifyAutomationEvent(event: ProjectAutomationNotificationEvent): void
@@ -205,6 +221,10 @@ interface PendingRun {
   occurrenceTs: string
   makeupOf?: string
   attempt: number
+  /** POO-503: set for a manual runNow only — resolves the `settled` promise
+   * handed to the caller the moment the run settles. Tick/catch-up/retry
+   * runs set no resolver (nobody is awaiting them). */
+  resolveSettled?: (outcome: ProjectAutomationRunOutcome) => void
 }
 
 interface CachedDefinition {
@@ -409,8 +429,16 @@ export class ProjectAutomationScheduler {
     }
   }
 
-  /** Manual run (编辑器「立即运行」/ 记录里的「重跑这一次」): ts = now. */
-  async runNow(automationId: string): Promise<{ accepted: boolean; sessionId?: string; reason?: string }> {
+  /** Manual run (编辑器「立即运行」/ 记录里的「重跑这一次」/ 交办对话的第一跑):
+   * ts = now. POO-503 (运行契约): this waits for the run to START only — the
+   * returned `settled` promise hands the first attempt's outcome to whoever
+   * wants it; onRunSettled resolves it synchronously before its writeback. */
+  async runNow(automationId: string): Promise<{
+    accepted: boolean
+    sessionId?: string
+    reason?: string
+    settled?: Promise<ProjectAutomationRunOutcome>
+  }> {
     const cached = this.definitions.get(automationId)
     if (!cached) {
       await this.refreshDefinitions()
@@ -429,12 +457,15 @@ export class ProjectAutomationScheduler {
     })
     if (!claimed.claimed) return { accepted: false, reason: '任务正在另一台设备运行，或该次已有记录' }
     const runId = this.nextRunId()
+    let resolveSettled!: (outcome: ProjectAutomationRunOutcome) => void
+    const settled = new Promise<ProjectAutomationRunOutcome>((resolve) => { resolveSettled = resolve })
     this.pending.set(runId, {
       runId,
       automationId: automationId2,
       projectId,
       occurrenceTs,
       attempt: 0,
+      resolveSettled,
     })
     try {
       const { sessionId } = await this.deps.executeRun({
@@ -442,34 +473,45 @@ export class ProjectAutomationScheduler {
         occurrenceTs,
         runId,
       })
-      this.pending.set(runId, { ...(this.pending.get(runId) as PendingRun), runId })
-      return { accepted: true, sessionId }
+      return { accepted: true, sessionId, settled }
     } catch (error) {
+      // No session exists yet (throw sources are all pre-session), so no
+      // settlement can arrive later — settle the promise here so it never
+      // hangs for a holder, then record the failure.
+      resolveSettled({ status: 'failed', reason: failureMessage(error) })
       await this.writeFailure(projectId, automationId2, occurrenceTs, error)
       this.pending.delete(runId)
       return { accepted: true, reason: '运行失败，已记录' }
     }
   }
 
-  /** Trigger path (D5): called from the SessionManager metadata funnel. */
-  async onSessionMetadataChange(
-    workspaceId: string,
+  /** Trigger path (D5): called by the SessionManager at the points where a
+   * session's in-memory labels/status actually CHANGE — never from the raw
+   * file-watch funnel (one atomic write fires fs.watch 2+ times, and every
+   * later header rewrite would re-fire a level-triggered match). */
+  async onSessionMetadataTransition(
     sessionId: string,
-    snapshot: { labels?: string[]; sessionStatus?: string },
+    change: { addedLabelIds?: string[]; sessionStatus?: string },
   ): Promise<void> {
     const accountId = this.deps.getAccountId()
     if (!accountId || !this.running) return
     if (this.definitions.size === 0) return
     const context = this.deps.getSessionContext(sessionId)
-    if (!context?.projectId) return
+    // POO-503: a session an automation initiated is never a trigger source —
+    // the automation acting through it must not start new runs.
+    if (!context?.projectId || context.automationInitiated) return
     for (const cached of this.definitions.values()) {
       const def = cached.automation
       if (cached.projectId !== context.projectId) continue
       if (def.kind !== 'triggered' || !def.trigger || !def.enabled || def.pausedReason) continue
       if (def.createdByAccountId !== accountId) continue
-      if (def.trigger.event === 'labelAdd' && def.trigger.labelId && (snapshot.labels ?? []).includes(def.trigger.labelId)) {
-        await this.dispatchOccurrence(def, cached.projectId, new Date(Date.now()).toISOString(), { isManual: false })
-      } else if (def.trigger.event === 'sessionStatus' && def.trigger.status && snapshot.sessionStatus === def.trigger.status) {
+      const labelMatches = def.trigger.event === 'labelAdd'
+        && def.trigger.labelId !== undefined
+        && (change.addedLabelIds ?? []).includes(def.trigger.labelId)
+      const statusMatches = change.sessionStatus !== undefined
+        && def.trigger.event === 'sessionStatus'
+        && def.trigger.status === change.sessionStatus
+      if (labelMatches || statusMatches) {
         await this.dispatchOccurrence(def, cached.projectId, new Date(Date.now()).toISOString(), { isManual: false })
       }
     }
@@ -478,10 +520,14 @@ export class ProjectAutomationScheduler {
   /** Turn settlement (SessionManager hook): write the record for the run. */
   async onRunSettled(
     runId: string,
-    outcome: { status: 'ok' | 'failed'; summary?: string; reason?: string; sessionId?: string },
+    outcome: ProjectAutomationRunOutcome,
   ): Promise<void> {
     const pending = this.pending.get(runId)
     if (!pending) return
+    // POO-503: resolve the runNow caller's `settled` promise FIRST —
+    // synchronously, before any await — so a caller awaiting the first
+    // attempt's outcome resumes before this writeback/retry bookkeeping runs.
+    pending.resolveSettled?.(outcome)
     this.pending.delete(runId)
     const record: AppendAutomationRunRecordInput = {
       ts: pending.occurrenceTs,
@@ -660,4 +706,35 @@ export class ProjectAutomationScheduler {
     this.runSeq += 1
     return `pa-run-${Date.now()}-${this.runSeq}`
   }
+}
+
+/** POO-503 (运行契约): waits for the first attempt's outcome (the chat first
+ * run). Resolves with `{ timedOut: true }` after `waitMs` — the run keeps
+ * going and its result then shows up in the task's run records. The timeout
+ * timer is always cleared once the promise settles, and a settlement that
+ * lands AFTER the timeout never surfaces as an unhandled rejection. */
+export function waitForFirstRunOutcome(
+  settled: Promise<ProjectAutomationRunOutcome>,
+  waitMs: number,
+): Promise<{ outcome?: ProjectAutomationRunOutcome; timedOut: boolean }> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      resolve({ timedOut: true })
+      // Late settlement: the result belongs to the run records now. Swallow
+      // it (including a rejection) so nothing dangles on the event loop.
+      settled.catch(() => {})
+    }, waitMs)
+    settled.then(
+      (outcome) => {
+        clearTimeout(timer)
+        resolve({ outcome, timedOut: false })
+      },
+      () => {
+        clearTimeout(timer)
+        // onRunSettled resolves and never rejects; a rejection would mean a
+        // broken resolver — report it as a failed outcome, not a crash.
+        resolve({ outcome: { status: 'failed', reason: '运行结果丢失' }, timedOut: false })
+      },
+    )
+  })
 }

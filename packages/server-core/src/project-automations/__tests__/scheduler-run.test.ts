@@ -1,0 +1,239 @@
+import { describe, expect, it, mock } from 'bun:test'
+
+// Same seams as scheduler-notify.test.ts: pin the pm project service to one
+// project so the definition refresh works in isolation.
+mock.module('../../project-members/service', () => ({
+  pmListProjects: async () => ({ projects: [{ id: 'prj_run' }] }),
+  pmListProductSpacesR3: async () => ({ enterpriseSummaries: [], spaces: { personalProductSpaceId: 'space-personal' } }),
+}))
+
+import {
+  ProjectAutomationScheduler,
+  waitForFirstRunOutcome,
+  type ProjectAutomationRunOutcome,
+  type ProjectAutomationSchedulerDeps,
+} from '../scheduler'
+import type { ProjectAutomationsAdmin } from '../admin-client'
+import type {
+  AppendAutomationRunRecordInput,
+  ProjectAutomationWithRecords,
+} from '@polo-ai/shared/admin/project-automations-contract'
+import { setRuntimeActiveProductSpace, setRuntimeActiveProductSpaceAccount } from '../../runtime/product-space-executions'
+
+/**
+ * POO-503 (运行契约): runNow waits for the run to START — it returns the
+ * session id plus a `settled` promise carrying the first attempt's outcome.
+ * onRunSettled resolves that promise SYNCHRONOUSLY (before its writeback),
+ * the pending entry is gone afterwards (no resurrected bogus entry), and an
+ * unknown runId settles nothing.
+ */
+
+const ACCOUNT = 'account-1'
+const PROJECT_ID = 'prj_run'
+const AUTOMATION_ID = '88888888-8888-4888-8888-888888888888'
+
+setRuntimeActiveProductSpace('space-personal', 'personal')
+setRuntimeActiveProductSpaceAccount(ACCOUNT)
+
+function makeAutomation(overrides: Partial<ProjectAutomationWithRecords> = {}): ProjectAutomationWithRecords {
+  return {
+    id: AUTOMATION_ID,
+    projectId: PROJECT_ID,
+    name: '每日整理',
+    kind: 'scheduled',
+    schedule: { freq: 'daily', time: '09:00' },
+    trigger: null,
+    instruction: '整理今天的待办',
+    enabled: true,
+    pausedReason: null,
+    consecutiveFailures: 0,
+    createdByAccountId: ACCOUNT,
+    createdAt: '2026-12-20T00:00:00.000Z',
+    updatedAt: '2026-12-22T00:00:00.000Z',
+    recentRecords: [],
+    ...overrides,
+  }
+}
+
+interface Harness {
+  scheduler: ProjectAutomationScheduler
+  records: Array<{ projectId: string; automationId: string; input: AppendAutomationRunRecordInput }>
+  runIds: string[]
+  executeRunError?: Error
+  refreshWith(automation: ProjectAutomationWithRecords): Promise<void>
+}
+
+function makeHarness(options: { executeRunError?: Error } = {}): Harness {
+  const records: Harness['records'] = []
+  const runIds: string[] = []
+  let listed: ProjectAutomationWithRecords[] = [makeAutomation()]
+
+  const admin = {
+    listProjectAutomations: async () => ({
+      contractVersion: 1,
+      projectId: PROJECT_ID,
+      revision: 'rev',
+      automations: listed,
+    }),
+    claimProjectAutomationRun: async () => ({
+      contractVersion: 1,
+      automationId: AUTOMATION_ID,
+      scheduledTs: new Date().toISOString(),
+      claimed: true,
+    }),
+    appendProjectAutomationRecord: async (projectId: string, automationId: string, input: AppendAutomationRunRecordInput) => {
+      records.push({ projectId, automationId, input })
+      return {
+        contractVersion: 1,
+        automationId,
+        record: { id: `record-${records.length}`, automationId, createdAt: new Date().toISOString() },
+        automation: { ...listed.find((a) => a.id === automationId) ?? makeAutomation(), pausedReason: null },
+      }
+    },
+  } as unknown as ProjectAutomationsAdmin
+
+  const deps: ProjectAutomationSchedulerDeps = {
+    getAdmin: () => admin,
+    getAccountId: () => ACCOUNT,
+    getDevice: () => 'device-a',
+    executeRun: async ({ runId }) => {
+      runIds.push(runId)
+      if (options.executeRunError) throw options.executeRunError
+      return { sessionId: `sess-${runIds.length}` }
+    },
+    getSessionContext: () => null,
+    notifyAutomationEvent: () => {},
+    logger: { info: () => {}, warn: () => {}, error: () => {} },
+  }
+
+  const scheduler = new ProjectAutomationScheduler(deps)
+  return {
+    scheduler,
+    records,
+    runIds,
+    refreshWith: async (automation) => {
+      listed = [automation]
+      await scheduler.refreshDefinitions()
+    },
+  }
+}
+
+const pendingOf = (scheduler: ProjectAutomationScheduler): Map<string, unknown> =>
+  (scheduler as unknown as { pending: Map<string, unknown> }).pending
+
+describe('POO-503 runNow settled contract', () => {
+  it('runNow returns accepted + settled; onRunSettled resolves it with the outcome; no pending residue', async () => {
+    const harness = makeHarness()
+    const { scheduler } = harness
+    try {
+      await harness.refreshWith(makeAutomation())
+      const outcome = await scheduler.runNow(AUTOMATION_ID)
+      expect(outcome.accepted).toBe(true)
+      expect(outcome.sessionId).toBe('sess-1')
+      expect(outcome.settled).toBeDefined()
+
+      // The settlement resolves the promise BEFORE the writeback completes
+      // (synchronous resolver) — awaiting it never hangs on the admin client.
+      const settledPromise = outcome.settled!
+      const writeback = scheduler.onRunSettled(harness.runIds[0]!, {
+        status: 'ok',
+        summary: '整理完了，都做完了',
+        sessionId: 'sess-1',
+      })
+      const settled = await settledPromise
+      expect(settled).toEqual({ status: 'ok', summary: '整理完了，都做完了', sessionId: 'sess-1' })
+      await writeback
+
+      // The pending entry is deleted — and crucially NOT resurrected as a
+      // bogus runId-only entry after the turn (the POO-496 bug).
+      expect(pendingOf(scheduler).size).toBe(0)
+      expect(harness.records).toHaveLength(1)
+      expect(harness.records[0]!.input.status).toBe('ok')
+    } finally {
+      scheduler.stop()
+    }
+  })
+
+  it('a failed settlement resolves settled with the failure and leaves no pending residue', async () => {
+    const harness = makeHarness()
+    const { scheduler } = harness
+    try {
+      await harness.refreshWith(makeAutomation())
+      const outcome = await scheduler.runNow(AUTOMATION_ID)
+      const settledPromise = outcome.settled!
+      const settled = await (async () => {
+        const writeback = scheduler.onRunSettled(harness.runIds[0]!, { status: 'failed', reason: '超时了', sessionId: 'sess-1' })
+        const result = await settledPromise
+        await writeback
+        return result
+      })()
+      expect(settled.status).toBe('failed')
+      expect(settled.reason).toBe('超时了')
+      expect(pendingOf(scheduler).size).toBe(0)
+    } finally {
+      scheduler.stop()
+    }
+  })
+
+  it('a pre-run executeRun failure records the failure and leaves no pending residue', async () => {
+    const harness = makeHarness({ executeRunError: new Error('没有可用的工作区，任务无法运行') })
+    const { scheduler } = harness
+    try {
+      await harness.refreshWith(makeAutomation())
+      const outcome = await scheduler.runNow(AUTOMATION_ID)
+      expect(outcome.accepted).toBe(true)
+      expect(outcome.settled).toBeUndefined()
+      expect(outcome.reason).toBe('运行失败，已记录')
+      expect(harness.records).toHaveLength(1)
+      expect(harness.records[0]!.input.status).toBe('failed')
+      expect(pendingOf(scheduler).size).toBe(0)
+    } finally {
+      scheduler.stop()
+    }
+  })
+
+  it('onRunSettled for an unknown runId has no side effects', async () => {
+    const harness = makeHarness()
+    const { scheduler } = harness
+    try {
+      await scheduler.onRunSettled('pa-run-unknown', { status: 'failed', reason: 'x' })
+      expect(harness.records).toHaveLength(0)
+      expect(pendingOf(scheduler).size).toBe(0)
+    } finally {
+      scheduler.stop()
+    }
+  })
+
+  it('runNow for an unknown automation is not accepted', async () => {
+    const harness = makeHarness()
+    const { scheduler } = harness
+    try {
+      const outcome = await scheduler.runNow('99999999-9999-4999-8999-999999999999')
+      expect(outcome.accepted).toBe(false)
+      expect(outcome.settled).toBeUndefined()
+    } finally {
+      scheduler.stop()
+    }
+  })
+})
+
+describe('waitForFirstRunOutcome', () => {
+  it('a settled promise yields the outcome with timedOut: false', async () => {
+    const settled = Promise.resolve<ProjectAutomationRunOutcome>({ status: 'ok', summary: '做好了' })
+    const result = await waitForFirstRunOutcome(settled, 50)
+    expect(result.timedOut).toBe(false)
+    expect(result.outcome).toEqual({ status: 'ok', summary: '做好了' })
+  })
+
+  it('an unsettled promise yields timedOut: true after waitMs, and a late settlement stays silent', async () => {
+    let resolveLater!: (outcome: ProjectAutomationRunOutcome) => void
+    const settled = new Promise<ProjectAutomationRunOutcome>((resolve) => { resolveLater = resolve })
+    const result = await waitForFirstRunOutcome(settled, 10)
+    expect(result.timedOut).toBe(true)
+    expect(result.outcome).toBeUndefined()
+    // The run then settles for real — must NOT surface as an unhandled
+    // rejection (bun fails the test file when it does).
+    resolveLater({ status: 'failed', reason: '迟到的失败' })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  })
+})

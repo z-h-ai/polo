@@ -9,7 +9,7 @@ import {
   writeSessionJsonl,
 } from '@polo-ai/shared/sessions'
 import { isErrorCode, SESSION_PROJECT_ERROR_MESSAGES } from '@polo-ai/shared/protocol'
-import { createManagedSession, managedToSession, SessionManager } from './SessionManager.ts'
+import { createManagedSession, isAutomationInitiated, managedToSession, SessionManager } from './SessionManager.ts'
 import { isSessionListable } from '../handlers/rpc/sessions'
 import { assertSessionProjectBinding, resolveSessionProjectBinding } from './session-project-binding'
 import {
@@ -391,6 +391,16 @@ describe('session project-boundary guards (POO-205 C6)', () => {
   })
 
   describe('spawn_session project inheritance', () => {
+    /** The shared spawn call: stubs sendMessage (the agent turn is not under
+     * test) and drives the ONE guarded spawn implementation directly. */
+    async function spawnChild(parentId: string, name: string): Promise<{ sessionId: string }> {
+      ;(sm as unknown as { sendMessage: (...args: unknown[]) => Promise<unknown> }).sendMessage = async () => {}
+      const spawn = (sm as unknown as {
+        spawnSessionFromManagedAgent(m: ManagedRecord, request: { name?: string; prompt?: string }): Promise<{ sessionId: string }>
+      }).spawnSessionFromManagedAgent
+      return spawn.call(sm, managedById(parentId), { name, prompt: 'go' })
+    }
+
     it('a spawned child inherits the parent project binding/context and lands in the project store', async () => {
       setRuntimeActiveProductSpace(enterpriseSpaceId, 'enterprise')
       seedManaged({
@@ -398,16 +408,51 @@ describe('session project-boundary guards (POO-205 C6)', () => {
         projectId: 'proj-a',
         projectContext: { name: 'Project A', purpose: 'ops' },
       })
-      ;(sm as unknown as { sendMessage: (...args: unknown[]) => Promise<unknown> }).sendMessage = async () => {}
-      const spawn = (sm as unknown as {
-        spawnSessionFromManagedAgent(m: ManagedRecord, request: { name?: string; prompt?: string }): Promise<{ sessionId: string }>
-      }).spawnSessionFromManagedAgent
-      const result = await spawn.call(sm, managedById('parent'), { name: 'child', prompt: 'go' })
+      const result = await spawnChild('parent', 'child')
       const child = managedById(result.sessionId)
       expect(child.projectId).toBe('proj-a')
       expect(child.projectContext?.name).toBe('Project A')
       expect(child.projectContext?.purpose).toBe('ops')
       expect(existsSync(getSessionFilePath(storeRootFor('proj-a'), result.sessionId))).toBe(true)
+    })
+
+    it('POO-503: a child spawned by an automation-run session inherits hidden + the automation source but NOT the run identity, and gets no facade', async () => {
+      setRuntimeActiveProductSpace(enterpriseSpaceId, 'enterprise')
+      const parent = seedManaged({
+        id: 'run-parent',
+        projectId: 'proj-a',
+        projectContext: { name: 'Project A', purpose: 'ops' },
+      })
+      parent.triggeredBy = { automationName: 'weekly report', timestamp: Date.now(), automationRunId: 'pa-run-77' }
+      parent.hidden = true
+
+      const result = await spawnChild('run-parent', 'run-child')
+      const child = managedById(result.sessionId)
+      // hidden rides createSession (POO-498 S1-a): the run's child stays out
+      // of the session list too.
+      expect(child.hidden).toBe(true)
+      // The source mark (POO-503): still the automation talking — but the run
+      // identity stays with the run's OWN session, which settles the run.
+      expect(child.triggeredBy?.automationName).toBe('weekly report')
+      expect(child.triggeredBy?.automationRunId).toBeUndefined()
+      expect(isAutomationInitiated(child)).toBe(true)
+      // The invariant: an automation-initiated conversation never delegates.
+      expect(toolCallbacks(result.sessionId).getProjectAutomationsFn).toBeUndefined()
+      // Same project store as the parent (existing inheritance unchanged).
+      expect(existsSync(getSessionFilePath(storeRootFor('proj-a'), result.sessionId))).toBe(true)
+    })
+
+    it('a legacy workspace automation parent (no automationRunId) spawns as before — no source inheritance', async () => {
+      setRuntimeActiveProductSpace(enterpriseSpaceId, 'enterprise')
+      const parent = seedManaged({ id: 'legacy-parent', projectId: 'proj-a' })
+      parent.triggeredBy = { automationName: 'nightly', timestamp: Date.now() }
+
+      const result = await spawnChild('legacy-parent', 'legacy-child')
+      const child = managedById(result.sessionId)
+      // Old behavior is unchanged: the child carries no source mark and is
+      // not hidden (only project-automation run sessions hide).
+      expect(child.triggeredBy).toBeUndefined()
+      expect(child.hidden).toBeFalsy()
     })
   })
 
@@ -629,6 +674,24 @@ describe('session project-boundary guards (POO-205 C6)', () => {
       const legacyManaged = managedById(legacy.sessionId)
       expect(legacyManaged.hidden).toBeFalsy()
       expect(isSessionListable(managedToSession(legacyManaged, sm.sessionStorage))).toBe(true)
+    })
+
+    it('POO-503: any triggeredBy session — with or without automationRunId — holds no automations facade', () => {
+      setRuntimeActiveProductSpace(enterpriseSpaceId, 'enterprise')
+      // A project-automation run session: the recursion guard's original case.
+      const run = seedManaged({ id: 'gate-run', projectId: 'proj-a' })
+      run.triggeredBy = { automationName: 'weekly report', timestamp: Date.now(), automationRunId: 'pa-run-9' }
+      // A legacy workspace automation session: automation-initiated all the
+      // same — the invariant covers it too (12-24 E2E recursion went through
+      // exactly this gap when only automationRunId was gated).
+      const legacy = seedManaged({ id: 'gate-legacy', projectId: 'proj-a' })
+      legacy.triggeredBy = { automationName: 'nightly', timestamp: Date.now() }
+      // A plain user conversation in the same project keeps the facade.
+      seedManaged({ id: 'gate-user', projectId: 'proj-a' })
+
+      expect(toolCallbacks('gate-run').getProjectAutomationsFn).toBeUndefined()
+      expect(toolCallbacks('gate-legacy').getProjectAutomationsFn).toBeUndefined()
+      expect(toolCallbacks('gate-user').getProjectAutomationsFn).toBeDefined()
     })
 
     it('the automations facade exists only inside a project conversation and refuses cross-project writes', async () => {

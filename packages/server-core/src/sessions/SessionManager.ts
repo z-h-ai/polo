@@ -295,7 +295,7 @@ import { loadStatusConfig } from '@polo-ai/shared/statuses/storage'
 import { AutomationSystem, createPromptHistoryEntry, appendAutomationHistoryEntry, type AutomationSystemMetadataSnapshot } from '@polo-ai/shared/automations'
 import { suspendLegacyWorkspaceAutomations } from '../automations/legacy-suspend'
 // POO-496: project automation scheduler + its admin adapter (server-side).
-import { ProjectAutomationScheduler, occurrencesBetween } from '../project-automations/scheduler'
+import { ProjectAutomationScheduler, occurrencesBetween, waitForFirstRunOutcome } from '../project-automations/scheduler'
 import { getProjectAutomationsAdmin } from '../project-automations/admin-client'
 // POO-498 (PA-CHAT): the automations_* session tools re-validate their args
 // against the admin wire contract behind the facade (single schema authority).
@@ -341,6 +341,27 @@ export function setSessionPlatform(platform: PlatformServices): void {
   _platform = platform
   sessionLog = createScopedLogger(platform.logger, 'session')
 }
+
+/** POO-503: a conversation an automation started — a project-automation run
+ * session AND anything spawned from it — acts on the automation's behalf, so
+ * it never delegates new automations and never serves as a trigger source. */
+export function isAutomationInitiated(managed: Pick<ManagedSession, 'triggeredBy'>): boolean {
+  return Boolean(managed.triggeredBy)
+}
+
+/** POO-503 (运行契约): `kickoff: true` → the prompt send is fire-and-forget and
+ * executePromptAutomation returns once the run session EXISTS; the turn keeps
+ * running on its own and its outcome reaches the scheduler through
+ * onRunSettled. Default (absent/false) keeps the legacy wait-for-the-whole-
+ * turn contract. Declared as an intersection because the base interface lives
+ * in handlers/session-manager-interface.ts — optional field, so every
+ * ExecutePromptAutomationInput stays assignable. */
+type ExecutePromptAutomationInputWithKickoff = ExecutePromptAutomationInput & { kickoff?: boolean }
+
+/** POO-503 (spec §3 step 3): how long the chat first run waits for the first
+ * attempt's outcome before replying 「第一次已经在跑，结果稍后看运行记录」. The
+ * run itself is NOT cancelled — it keeps going and lands in the records. */
+const FIRST_RUN_WAIT_MS = 10 * 60 * 1000
 
 interface SessionRuntimeHooks {
   /** POO-467: `meta.hasNeeds` marks the red 「等你处理」 accent (undefined =
@@ -2688,12 +2709,16 @@ export class SessionManager implements ISessionManager {
       // POO-498 (PA-CHAT): the automations_* session tools resolve this at
       // call time. Null outside a project conversation — the tools answer
       // with plain words instead of attempting a write.
-      // POO-496 E2E 事故守卫：自动化运行会话（runNow 造出的隐藏运行会话，
-      // triggeredBy.automationRunId 标记）不得再调 automations_* 工具——
-      // 否则运行会话把自己当交办对话再建任务 → runNow 再造会话 → 无限递归
-      // （12-24 E2E 实证：139 个 pi-agent-server 僵尸、负载 85）。运行会话
-      // 只做任务本身，需要修改任务时用户在自动任务列表/编辑器操作。
-      getProjectAutomationsFn: managed.triggeredBy?.automationRunId
+      // POO-503 source invariant: a conversation an automation started (any
+      // session with `triggeredBy` — a project-automation run session, a
+      // legacy workspace automation session, or anything spawned from a run
+      // session) acts on the automation's behalf, so it never delegates new
+      // automations. Gating only on `automationRunId` left the spawned/legacy
+      // paths able to re-delegate → run → delegate recursion (12-24 E2E:
+      // 139 orphaned pi-agent-server processes, load 85). A user manages
+      // their automations from the automations list/editor, never through
+      // the automation's own conversation.
+      getProjectAutomationsFn: isAutomationInitiated(managed)
         ? undefined
         : this.guardManagedCallback(managed, 'self.getProjectAutomationsFn', () => {
           return this.buildProjectAutomationsFacade(managed)
@@ -2903,6 +2928,18 @@ export class SessionManager implements ISessionManager {
       // (fail closed).
       origin: managed.origin === 'edit-popover' ? undefined : managed.origin,
     })
+
+    // POO-503: a child spawned by an automation-run session inherits the
+    // automation's principal (it is still the automation talking, not the user)
+    // but NOT the run identity — only the run's own session settles the run.
+    // Safe placement: the agent (and the automations_* gate over its tool
+    // callbacks) is built lazily on the FIRST send, never inside createSession,
+    // so the mark is in place before anything can resolve the facade.
+    const spawned = this.sessions.get(session.id)
+    if (spawned && managed.triggeredBy?.automationRunId) {
+      spawned.triggeredBy = { automationName: managed.triggeredBy.automationName, timestamp: Date.now() }
+      this.persistSession(spawned)
+    }
 
     // Build FileAttachment[] from paths (if any)
     let fileAttachments: FileAttachment[] | undefined
@@ -4144,12 +4181,17 @@ export class SessionManager implements ISessionManager {
           automationName: automation.name,
           projectId: automation.projectId,
           automationRunId: runId,
+          // POO-503 (运行契约): the scheduler waits for the run session to
+          // exist, not for the whole turn — the outcome arrives via
+          // onRunSettled and (for the chat first run) the runNow `settled`
+          // promise.
+          kickoff: true,
         })
       },
       getSessionContext: (sessionId) => {
         const managed = this.sessions.get(sessionId)
         if (!managed) return null
-        return { projectId: managed.projectId, sessionStatus: managed.sessionStatus }
+        return { projectId: managed.projectId, automationInitiated: isAutomationInitiated(managed) }
       },
       // POO-499 (PA-NOTIFY): automation facts ride the same runtime-hook lane
       // as session reminders — fire-and-forget, a hook error must never break
@@ -4224,16 +4266,33 @@ export class SessionManager implements ISessionManager {
         }
         try {
           const response = await getProjectAutomationsAdmin().createProjectAutomation(projectId, parsed.data)
+          // POO-503: the new definition joins the scheduler's cache right away
+          // — no need to wait out the 60 s refresh cycle before the first
+          // label/status trigger (or a tick) can see it.
+          void this.projectAutomationScheduler?.refreshDefinitions().catch(() => {})
           // 第一跑当场发生（spec §3 step 3）：创建成功且默认开启时立即 runNow。
-          // 调度器自己认领本次运行（D3）并在新会话里执行；会话 id 尽力带回。
+          // 这里等的是「第一次试做的结果」（不是整轮对话），结果原话回给模型，
+          // 由模型在对话里告诉用户第一次做得怎么样。
           let firstRun: import('@polo-ai/session-tools-core').ProjectAutomationFirstRun | undefined
           if (parsed.data.enabled !== false) {
             const scheduler = this.projectAutomationScheduler
             if (scheduler) {
               const outcome = await scheduler.runNow(response.automation.id)
-              firstRun = outcome.accepted
-                ? { started: true, sessionId: outcome.sessionId }
-                : { started: false, reason: outcome.reason ?? '第一次没能开始' }
+              if (outcome.accepted && outcome.settled) {
+                // `settled` is undefined on timeout → firstRun.pending marks
+                // 「第一次已经在跑，结果稍后进运行记录」.
+                const { outcome: settled } = await waitForFirstRunOutcome(outcome.settled, FIRST_RUN_WAIT_MS)
+                const sessionId = outcome.sessionId
+                firstRun = settled?.status === 'ok'
+                  ? { started: true, sessionId, result: settled.summary }
+                  : settled?.status === 'failed'
+                    ? { started: true, sessionId, reason: settled.reason ?? '第一次没做成' }
+                    : { started: true, sessionId, pending: true }
+              } else {
+                firstRun = outcome.accepted
+                  ? { started: true, sessionId: outcome.sessionId }
+                  : { started: false, reason: outcome.reason ?? '第一次没能开始' }
+              }
             } else {
               firstRun = { started: false, reason: '调度器未就绪，第一次会按计划时间运行' }
             }
@@ -4254,6 +4313,9 @@ export class SessionManager implements ISessionManager {
         }
         try {
           const response = await getProjectAutomationsAdmin().updateProjectAutomation(projectId, automationId, parsed.data)
+          // POO-503: the edited definition joins the scheduler's cache right
+          // away — no need to wait out the 60 s refresh cycle.
+          void this.projectAutomationScheduler?.refreshDefinitions().catch(() => {})
           return { ok: true, automation: summarize(response.automation) }
         } catch (error) {
           sessionLog.warn('[ProjectAutomations] chat update failed:', error)
@@ -4944,7 +5006,9 @@ export class SessionManager implements ISessionManager {
     const oldLabels = JSON.stringify(managed.labels ?? [])
     const newLabels = JSON.stringify(header.labels ?? [])
     if (oldLabels !== newLabels) {
+      const previous = { labels: managed.labels, sessionStatus: managed.sessionStatus }
       managed.labels = header.labels
+      this.noteSessionMetadataTransition(managed, previous)
       this.sendEvent({ type: 'labels_changed', sessionId, labels: header.labels ?? [] }, managed.workspace.id)
       changed = true
     }
@@ -4962,7 +5026,9 @@ export class SessionManager implements ISessionManager {
     // Session status
     if (managed.sessionStatus !== header.sessionStatus) {
       const previousStatus = managed.sessionStatus
+      const previous = { labels: managed.labels, sessionStatus: previousStatus }
       managed.sessionStatus = header.sessionStatus
+      this.noteSessionMetadataTransition(managed, previous)
       this.publishTaskStatusEvent(managed, previousStatus, header.sessionStatus ?? 'todo')
       this.sendEvent({ type: 'session_status_changed', sessionId, sessionStatus: header.sessionStatus ?? '' }, managed.workspace.id)
       changed = true
@@ -4984,6 +5050,31 @@ export class SessionManager implements ISessionManager {
     }
 
     return changed
+  }
+
+  /**
+   * POO-503: project-automation triggers fire on the TRANSITION of a session's
+   * in-memory labels/status — the five places that actually mutate them call
+   * this with the pre-mutation snapshot. Never wire this to the raw file-watch
+   * funnel: one atomic write fires fs.watch 2+ times, and every later header
+   * rewrite would re-fire a level-triggered match (POO-496 duplicate-run bug).
+   */
+  private noteSessionMetadataTransition(
+    managed: ManagedSession,
+    previous: { labels?: string[]; sessionStatus?: string },
+  ): void {
+    const previousLabels = previous.labels ?? []
+    const addedLabelIds = (managed.labels ?? []).filter((label) => !previousLabels.includes(label))
+    const sessionStatus = managed.sessionStatus !== previous.sessionStatus && managed.sessionStatus !== undefined
+      ? managed.sessionStatus
+      : undefined
+    if (addedLabelIds.length === 0 && sessionStatus === undefined) return
+    this.projectAutomationScheduler?.onSessionMetadataTransition(managed.id, {
+      ...(addedLabelIds.length > 0 ? { addedLabelIds } : {}),
+      ...(sessionStatus !== undefined ? { sessionStatus } : {}),
+    }).catch((error) => {
+      sessionLog.error(`[ProjectAutomations] trigger evaluation failed:`, error)
+    })
   }
 
   /**
@@ -5127,16 +5218,10 @@ export class SessionManager implements ISessionManager {
           })
         }
 
-        // POO-496: project-automation triggers (`labelAdd` / `sessionStatus`)
-        // ride the SAME metadata diffs — the scheduler matches them against
-        // the session's own project (the workspace-level AutomationSystem
-        // only sees workspace automations).
-        this.projectAutomationScheduler?.onSessionMetadataChange(workspaceId, sessionId, {
-          labels: header.labels,
-          sessionStatus: header.sessionStatus,
-        }).catch((error) => {
-          sessionLog.error(`[ProjectAutomations] trigger evaluation failed:`, error)
-        })
+        // POO-503: project-automation triggers fire on the TRANSITION of the
+        // in-memory labels/status, NOT on every header rewrite — external
+        // edits reach the scheduler through applyExternalSessionMetadata's
+        // mutation points, so the funnel stays level-blind here.
       },
     }
 
@@ -11072,7 +11157,9 @@ export class SessionManager implements ISessionManager {
     if (managed) {
       const source = { managed, token: managed.runtimeOwnerToken, generation: managed.processingGeneration }
       const previousStatus = managed.sessionStatus
+      const previous = { labels: managed.labels, sessionStatus: previousStatus }
       managed.sessionStatus = sessionStatus
+      this.noteSessionMetadataTransition(managed, previous)
       this.setMetadataWriteGuard(managed)
       // Persist in-memory state directly to avoid race with pending queue writes
       this.persistSession(managed)
@@ -14371,7 +14458,9 @@ export class SessionManager implements ISessionManager {
               .filter(entry => !existingLabels.includes(entry))
 
             if (newEntries.length > 0) {
+              const previous = { labels: managed.labels, sessionStatus: managed.sessionStatus }
               managed.labels = [...existingLabels, ...newEntries]
+              this.noteSessionMetadataTransition(managed, previous)
               this.persistSession(managed)
               this.sendEvent({
                 type: 'labels_changed',
@@ -20727,7 +20816,9 @@ export class SessionManager implements ISessionManager {
   async setSessionLabels(sessionId: string, labels: string[]): Promise<void> {
     const managed = this.sessions.get(sessionId)
     if (managed) {
+      const previous = { labels: managed.labels, sessionStatus: managed.sessionStatus }
       managed.labels = labels
+      this.noteSessionMetadataTransition(managed, previous)
       this.setMetadataWriteGuard(managed)
 
       this.sendEvent({
@@ -22099,7 +22190,7 @@ export class SessionManager implements ISessionManager {
    * clear reason instead of silently running at a downgraded level.
    */
   async executePromptAutomation(
-    input: ExecutePromptAutomationInput,
+    input: ExecutePromptAutomationInputWithKickoff,
   ): Promise<{ sessionId: string }> {
     const {
       workspaceId,
@@ -22115,6 +22206,7 @@ export class SessionManager implements ISessionManager {
       telegramTopic,
       projectId,
       automationRunId,
+      kickoff,
     } = input
 
     // POO-435: fail the run loudly when the explicitly configured level is not
@@ -22212,10 +22304,31 @@ export class SessionManager implements ISessionManager {
     }
 
     // Send the prompt
-    await this.sendMessage(session.id, prompt, undefined, undefined, {
-      skillSlugs: resolved?.skillSlugs,
-      invocationSource: 'automation', // automation turns never ask structured questions
-    })
+    if (kickoff) {
+      // POO-503 (运行契约): project-automation runs fire the prompt and return
+      // — the scheduler only waits for the run to START; the turn settles on
+      // its own and reports through the onRunSettled hook.
+      this.sendMessage(session.id, prompt, undefined, undefined, {
+        skillSlugs: resolved?.skillSlugs,
+        invocationSource: 'automation', // automation turns never ask structured questions
+      }).catch((error) => {
+        sessionLog.error(`[ProjectAutomations] run ${session.id} failed after kickoff:`, error)
+        // The turn can no longer report through the settlement hook — settle
+        // the run here so the record and the retry ladder still happen.
+        if (automationRunId && this.projectAutomationScheduler) {
+          void this.projectAutomationScheduler.onRunSettled(automationRunId, {
+            status: 'failed',
+            reason: error instanceof Error ? error.message : String(error),
+            sessionId: session.id,
+          })
+        }
+      })
+    } else {
+      await this.sendMessage(session.id, prompt, undefined, undefined, {
+        skillSlugs: resolved?.skillSlugs,
+        invocationSource: 'automation', // automation turns never ask structured questions
+      })
+    }
 
     return { sessionId: session.id }
   }
