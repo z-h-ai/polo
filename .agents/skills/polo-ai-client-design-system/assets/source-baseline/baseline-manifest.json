@@ -42,11 +42,11 @@
     "typecheck_exit": 0,
     "vite_exit": 0
   },
-  "input_fingerprint": "c4bb78dcc632eef4775356ffbf0433391d42478b6e333817666ddad200cb08eb",
+  "input_fingerprint": "5950c8eac1aecf161ad0c1131ded8c614ccd2c1931ec345c5a83e51309ee718c",
   "inputs": {
     "lockfiles": {
       "bun.lock": "d626df0bd7cdd3ab0a033f6fbf10c19e1df2ed10deded3dea42143899ee288d6",
-      "package.json": "eb0c2793f123ef0578aef005fdff3abf45b3659e7465c40b623303b48c1ba513"
+      "package.json": "af61b72e29cbb247349d3da4ead1bcdc40c953472a6af2283b9c6edb814144e1"
     },
     "note": "repo_files hold the WORKING TREE contents actually consumed by the build (hashes prove currency — a changed file cannot match). packages/lockfiles record the dependency set vite resolved. references/design-system.json is intentionally NOT an input: it binds upstream sources; material outputs are downstream. Only the revision string is fingerprinted, avoiding model/output cycles.",
     "packages": {
@@ -1480,7 +1480,7 @@
       "apps/electron/src/shared/tab-browser-types.ts": "7d8832c5340fe7d72947793d0308787dc2226f6d08c7d1852fe5f7daa65dab53",
       "apps/electron/src/shared/types.ts": "1ecac8235e5f2a460196e566f587e4c46a483d7f234c3a2d6478cb1883b79a14",
       "apps/electron/src/shared/ui-zoom-levels.ts": "78ea5c3422da582948cb252fa29bf782c05a980ac860d93ef78ae24e9b7c8ad9",
-      "package.json": "eb0c2793f123ef0578aef005fdff3abf45b3659e7465c40b623303b48c1ba513",
+      "package.json": "af61b72e29cbb247349d3da4ead1bcdc40c953472a6af2283b9c6edb814144e1",
       "packages/core/package.json": "b8e1409add7fb26594a94f06df5abcf0e2a1ff1544c58f1c5bcff7d4975ac97c",
       "packages/core/src/index.ts": "87ecc336bb314e33ae25e1e6b208fdbebb5ec0d3902f6c003e3faf9b52a25771",
       "packages/core/src/types/index.ts": "a84726b5f485aa1c2bd265306a70a3d12dccf37f7eb24d0934135f0131a03640",
@@ -2155,7 +2155,7 @@
   ],
   "schema_version": 2,
   "snapshot": {
-    "head": "98a9a456193c33168d52e958919edf5f6632b203",
+    "head": "5d2cc326b41b114156c501d8ec429d74e2e39707",
     "head_dirty": [],
     "note": "Input state at the time the inputs LAST changed (git head plus uncommitted/untracked input paths of THIS build). Currency is proven by inputs hashes + regeneration, not by comparing this snapshot to the current git state."
   }
