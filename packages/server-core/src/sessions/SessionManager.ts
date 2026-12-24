@@ -293,6 +293,7 @@ import { extractLabelId, resolveSessionLabels } from '@polo-ai/shared/labels'
 import { ensureLabelsExist } from '@polo-ai/shared/labels/crud'
 import { loadStatusConfig } from '@polo-ai/shared/statuses/storage'
 import { AutomationSystem, createPromptHistoryEntry, appendAutomationHistoryEntry, type AutomationSystemMetadataSnapshot } from '@polo-ai/shared/automations'
+import { suspendLegacyWorkspaceAutomations } from '../automations/legacy-suspend'
 // POO-496: project automation scheduler + its admin adapter (server-side).
 import { ProjectAutomationScheduler, occurrencesBetween } from '../project-automations/scheduler'
 import { getProjectAutomationsAdmin } from '../project-automations/admin-client'
@@ -5148,6 +5149,15 @@ export class SessionManager implements ISessionManager {
 
     // Initialize AutomationSystem for this workspace (includes scheduler, handlers, and event logging)
     if (!this.automationSystems.has(workspaceRootPath)) {
+      // POO-500 PA-LEGACY (D9/Q9-C): legacy workspace automations retire at
+      // boot — every matcher in the workspace automations.json is suspended
+      // (enabled:false, file preserved) BEFORE the engine loads it, so no
+      // scheduler tick can fire a legacy matcher. Idempotent: an already
+      // suspended config is not rewritten.
+      const legacySuspend = suspendLegacyWorkspaceAutomations(workspaceRootPath)
+      if (legacySuspend.suspended > 0) {
+        sessionLog.info(`[PA-LEGACY] Suspended ${legacySuspend.suspended} legacy workspace automation matcher(s) in ${workspaceId} (${legacySuspend.matchers} total)`)
+      }
       const automationSystem = new AutomationSystem({
         workspaceRootPath,
         workspaceId,

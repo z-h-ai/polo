@@ -28,7 +28,7 @@ import {
 import { useMenuComponents } from '@/components/ui/menu-context'
 import { getDocUrl, type DocFeature } from '@polo-ai/shared/docs/doc-links'
 
-export type SidebarMenuType = 'allSessions' | 'flagged' | 'status' | 'sources' | 'skills' | 'automations' | 'labels' | 'views' | 'newSession'
+export type SidebarMenuType = 'allSessions' | 'flagged' | 'status' | 'sources' | 'skills' | 'labels' | 'views' | 'newSession'
 
 export interface SidebarMenuProps {
   /** Type of sidebar item (determines available menu items) */
@@ -51,8 +51,6 @@ export interface SidebarMenuProps {
   onAddSource?: () => void
   /** Handler for "Add Skill" action - only for skills type */
   onAddSkill?: () => void
-  /** Handler for "Add Automation" action - only for automations type */
-  onAddAutomation?: () => void
   /** Source type filter for "Learn More" link - determines which docs page to open */
   sourceType?: 'api' | 'mcp' | 'local'
   /** Handler for "Edit Views" action - for views type */
@@ -78,7 +76,6 @@ export function SidebarMenu({
   onDeleteLabel,
   onAddSource,
   onAddSkill,
-  onAddAutomation,
   sourceType,
   onConfigureViews,
   viewId,
@@ -220,24 +217,9 @@ export function SidebarMenu({
     )
   }
 
-  // Automations: show "Add Automation" and "Learn More"
-  if (type === 'automations') {
-    return (
-      <>
-        {onAddAutomation && (
-          <MenuItem onClick={onAddAutomation}>
-            <Plus className="h-3.5 w-3.5" />
-            <span className="flex-1">{t("sidebarMenu.addAutomation")}</span>
-          </MenuItem>
-        )}
-        <Separator />
-        <MenuItem onClick={() => window.electronAPI.openUrl(getDocUrl('automations'))}>
-          <ExternalLink className="h-3.5 w-3.5" />
-          <span className="flex-1">{t("sidebarMenu.learnMoreAutomations")}</span>
-        </MenuItem>
-      </>
-    )
-  }
+  // POO-500 PA-LEGACY: the automations menu (「新建自动化」→ automation-config
+  // popover + 「了解更多」→ automations docs page) is retired with the
+  // nav:automations group (D9).
 
   // Fallback: return null if no handler provided (shouldn't happen)
   return null

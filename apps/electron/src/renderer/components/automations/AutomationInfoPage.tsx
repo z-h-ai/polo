@@ -16,8 +16,6 @@ import {
   Info_Badge,
   Info_Markdown,
 } from '@/components/info'
-import { EditPopover, EditButton, getEditConfig } from '@/components/ui/EditPopover'
-import { useActiveWorkspace } from '@/context/AppShellContext'
 import { AutomationAvatar } from './AutomationAvatar'
 import { AutomationMenu } from './AutomationMenu'
 import { AutomationActionRow } from './AutomationActionRow'
@@ -55,7 +53,6 @@ export function AutomationInfoPage({
   className,
 }: AutomationInfoPageProps) {
   const { t } = useTranslation()
-  const workspace = useActiveWorkspace()
   const nextRuns = automation.cron ? computeNextRuns(automation.cron) : []
 
   // Lightweight per-mount fetch — mirrors the pattern used in MessagingSettingsPage.
@@ -77,13 +74,10 @@ export function AutomationInfoPage({
     }
   }, [automation.telegramTopic])
 
-  const editActions = workspace?.rootPath ? (
-    <EditPopover
-      trigger={<EditButton />}
-      {...getEditConfig('automation-config', workspace.rootPath)}
-      secondaryAction={{ label: t('automations.editFile'), filePath: `${workspace.rootPath}/automations.json` }}
-    />
-  ) : undefined
+  // POO-500 PA-LEGACY (D9): the automation-config EditPopover entry (with its
+  // 「编辑文件」 automations.json secondary action) is retired with the
+  // workspace automations UI — section action slots render empty.
+  const editActions = undefined
 
   return (
     <Info_Page className={className}>

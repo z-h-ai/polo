@@ -1,5 +1,5 @@
 /**
- * SendResourceToWorkspaceDialog — Copy a source, skill, or automation to another workspace.
+ * SendResourceToWorkspaceDialog — Copy a source or skill to another workspace.
  *
  * Uses the resources:export → resources:import RPC pipeline.
  * Supports both local and remote target workspaces:
@@ -29,7 +29,9 @@ import { useTranslation } from 'react-i18next'
 import i18n from 'i18next'
 import type { Workspace, ExportResourcesOptions, ResourceImportMode } from '../../../shared/types'
 
-export type SendResourceType = 'source' | 'skill' | 'automation'
+// POO-500 PA-LEGACY (D9): the 'automation' resource type is retired with the
+// workspace automations UI (sources and skills remain sendable).
+export type SendResourceType = 'source' | 'skill'
 
 export interface SendResourceToWorkspaceDialogProps {
   open: boolean
@@ -53,7 +55,6 @@ export interface SendResourceToWorkspaceDialogProps {
 const RESOURCE_TYPE_LABELS: Record<SendResourceType, { singularKey: string; pluralKey: string }> = {
   source: { singularKey: 'sendToWorkspace.type.source', pluralKey: 'sendToWorkspace.type.sources' },
   skill: { singularKey: 'sendToWorkspace.type.skill', pluralKey: 'sendToWorkspace.type.skills' },
-  automation: { singularKey: 'sendToWorkspace.type.automation', pluralKey: 'sendToWorkspace.type.automations' },
 }
 
 export function SendResourceToWorkspaceDialog({
@@ -135,7 +136,6 @@ export function SendResourceToWorkspaceDialog({
       const exportOptions: ExportResourcesOptions = {}
       if (resourceType === 'source') exportOptions.sources = resourceIds
       else if (resourceType === 'skill') exportOptions.skills = resourceIds
-      else if (resourceType === 'automation') exportOptions.automations = resourceIds
 
       const { bundle, warnings: exportWarnings } = await window.electronAPI.exportResources(
         activeWorkspaceId,

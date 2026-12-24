@@ -17,13 +17,11 @@ import { Tooltip, TooltipTrigger, TooltipContent } from '@polo-ai/ui'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { EntityListEmptyScreen } from '@/components/ui/entity-list-empty'
 import { EntityRow } from '@/components/ui/entity-row'
-import { EditPopover, getEditConfig } from '@/components/ui/EditPopover'
 import { HeaderIconButton } from '@/components/ui/HeaderIconButton'
 import { SessionSearchHeader } from '@/components/app-shell/SessionSearchHeader'
 import { AutomationMenu } from './AutomationMenu'
 import { BatchAutomationMenu } from './BatchAutomationMenu'
 import { AutomationAvatar } from './AutomationAvatar'
-import { SendResourceToWorkspaceDialog } from '@/components/app-shell/SendResourceToWorkspaceDialog'
 import { useAppShellContext } from '@/context/AppShellContext'
 import { useConfirmDialog } from '@/components/ui/confirm-dialog'
 import { cn } from '@/lib/utils'
@@ -182,6 +180,7 @@ export interface AutomationsListPanelProps {
   onTestAutomation?: (automationId: string) => void
   onDuplicateAutomation?: (automationId: string) => void
   selectedAutomationId?: string | null
+  /** POO-500 PA-LEGACY: no longer used — the automation-config popover entry was removed. */
   workspaceRootPath?: string
   className?: string
 }
@@ -195,7 +194,6 @@ export function AutomationsListPanel({
   onTestAutomation,
   onDuplicateAutomation,
   selectedAutomationId,
-  workspaceRootPath,
   className,
 }: AutomationsListPanelProps) {
   const { t } = useTranslation()
@@ -207,13 +205,10 @@ export function AutomationsListPanel({
   React.useEffect(() => {
     if (searchActive) searchInputRef.current?.focus()
   }, [searchActive])
-  const { workspaces, activeWorkspaceId } = useAppShellContext()
-  const hasOtherWorkspaces = workspaces.length > 1
+  const { activeWorkspaceId } = useAppShellContext()
 
-  // Send to Workspace dialog state
-  const [sendDialogOpen, setSendDialogOpen] = useState(false)
-  const [sendResourceId, setSendResourceId] = useState<string | null>(null)
-  const [sendResourceLabel, setSendResourceLabel] = useState('')
+  // POO-500 PA-LEGACY (D9): the send-automation-to-workspace entry is retired
+  // with the workspace automations UI.
 
   const {
     select: selectAutomation,
@@ -347,19 +342,7 @@ export function AutomationsListPanel({
           title={t('automations.noAutomationsConfigured')}
           description={t('automations.emptyDescription')}
           docKey="automations"
-        >
-          {workspaceRootPath && (
-            <EditPopover
-              align="center"
-              trigger={
-                <button className="inline-flex items-center h-7 px-3 text-xs font-medium rounded-lg bg-background shadow-minimal hover:bg-foreground/[0.03] transition-colors">
-                  {t('automations.addAutomation')}
-                </button>
-              }
-              {...getEditConfig('automation-config', workspaceRootPath)}
-            />
-          )}
-        </EntityListEmptyScreen>
+        />
       </div>
     )
   }
@@ -426,11 +409,6 @@ export function AutomationsListPanel({
                   onToggleEnabled={() => onToggleAutomation?.(automation.id)}
                   onTest={() => onTestAutomation?.(automation.id)}
                   onDuplicate={() => onDuplicateAutomation?.(automation.id)}
-                  onSendToWorkspace={hasOtherWorkspaces ? () => {
-                    setSendResourceId(automation.id)
-                    setSendResourceLabel(automation.name)
-                    setSendDialogOpen(true)
-                  } : undefined}
                   onBatchToggle={() => { void handleBatchToggle() }}
                   onBatchDelete={() => { void handleBatchDelete() }}
                 />
@@ -438,19 +416,6 @@ export function AutomationsListPanel({
             </div>
           </div>
         </ScrollArea>
-      )}
-
-      {/* Send to Workspace dialog */}
-      {sendResourceId && (
-        <SendResourceToWorkspaceDialog
-          open={sendDialogOpen}
-          onOpenChange={setSendDialogOpen}
-          resourceType="automation"
-          resourceIds={[sendResourceId]}
-          resourceLabel={sendResourceLabel}
-          workspaces={workspaces}
-          activeWorkspaceId={activeWorkspaceId}
-        />
       )}
 
       {/* U3: batch confirm host — stable-mounted, survives the menu close. */}

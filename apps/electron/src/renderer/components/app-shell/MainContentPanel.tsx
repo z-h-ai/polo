@@ -36,10 +36,9 @@ import {
   isSourcesNavigation,
   isSettingsNavigation,
   isSkillsNavigation,
-  isAutomationsNavigation,
 } from '@/contexts/NavigationContext'
 import { useSessionSelection, useIsMultiSelectActive, useSelectedIds, useSelectionCount } from '@/hooks/useSession'
-import { sourceSelection, skillSelection, automationSelection } from '@/hooks/useEntitySelection'
+import { sourceSelection, skillSelection } from '@/hooks/useEntitySelection'
 import { extractLabelId } from '@polo-ai/shared/labels'
 import type { SessionStatusId } from '@/config/session-status-config'
 import { SourceInfoPage, ChatPage } from '@/pages'
@@ -47,9 +46,6 @@ import SkillInfoPage from '@/pages/SkillInfoPage'
 import { getSettingsPageComponent } from '@/pages/settings/settings-pages'
 import { resolveRenderableSettingsSubpage } from '../../../shared/menu-schema'
 import { DEFAULT_SETTINGS_SUBPAGE } from '../../../shared/settings-registry'
-import { AutomationInfoPage } from '../automations/AutomationInfoPage'
-import type { ExecutionEntry } from '../automations/types'
-import { automationsAtom } from '@/atoms/automations'
 import { SendResourceToWorkspaceDialog, type SendResourceType } from './SendResourceToWorkspaceDialog'
 import { SettingsPageBoundary } from '@/components/settings-page-boundary'
 import { useOptionalProductSpaceContext } from '@/context/ProductSpaceContext'
@@ -139,13 +135,6 @@ export function MainContentPanel({
     onSessionLabelsChange,
     sessionStatuses,
     labels,
-    onTestAutomation,
-    onToggleAutomation,
-    onDuplicateAutomation,
-    onDeleteAutomation,
-    onReplayAutomation,
-    automationTestResults,
-    getAutomationHistory,
     activeSessionId,
     activeSessionWorkingDirectory,
     isCompactMode,
@@ -157,7 +146,6 @@ export function MainContentPanel({
   const selectionCount = useSelectionCount()
   const { clearMultiSelect } = useSessionSelection()
   const sessionMetaMap = useAtomValue(sessionMetaMapAtom)
-  const automations = useAtomValue(automationsAtom)
   // POO-196 R3 (D14): the committed product-space scope drives the project
   // conversation empty state below — hooks stay top-level (rules of hooks).
   const productSpaceScope = useOptionalProductSpaceContext()
@@ -180,34 +168,6 @@ export function MainContentPanel({
     && (activeProjectSpace?.kind === 'enterprise' || activeProjectSpace?.kind === 'personal')
     && activeProjectSpace.id === entryState.productSpaceId
 
-  // Execution history for the selected automation
-  const selectedAutomationId = isAutomationsNavigation(navState) ? navState.details?.automationId : undefined
-  const [executions, setExecutions] = useState<ExecutionEntry[]>([])
-
-  useEffect(() => {
-    if (!selectedAutomationId || !getAutomationHistory) {
-      setExecutions([])
-      return
-    }
-    let stale = false
-
-    // Initial fetch
-    getAutomationHistory(selectedAutomationId).then(entries => {
-      if (!stale) setExecutions(entries)
-    })
-
-    // Re-fetch on automation changes (live updates when automations fire)
-    const cleanup = window.electronAPI.onAutomationsChanged(() => {
-      if (!stale) {
-        getAutomationHistory(selectedAutomationId).then(entries => {
-          if (!stale) setExecutions(entries)
-        })
-      }
-    })
-
-    return () => { stale = true; cleanup() }
-  }, [selectedAutomationId, getAutomationHistory])
-
   // Source multi-select state
   const isSourceMultiSelectActive = sourceSelection.useIsMultiSelectActive()
   const sourceSelectionCount = sourceSelection.useSelectionCount()
@@ -223,11 +183,8 @@ export function MainContentPanel({
   const { statusBySlug, setSkillsEnabledBulk } = useManagedSkills(activeWorkspaceId || undefined)
   const [batchEnablementPending, setBatchEnablementPending] = useState(false)
 
-  // Automation multi-select state
-  const isAutomationMultiSelectActive = automationSelection.useIsMultiSelectActive()
-  const automationSelectionCount = automationSelection.useSelectionCount()
-  const selectedAutomationIds = automationSelection.useSelectedIds()
-  const { clearMultiSelect: clearAutomationSelection } = automationSelection.useSelection()
+  // POO-500 PA-LEGACY: the automation multi-select state went away with the
+  // retired automations navigator (source/skill selections remain).
 
   // Send to Workspace dialog state (shared across resource types)
   const [sendDialogOpen, setSendDialogOpen] = useState(false)
@@ -445,47 +402,11 @@ export function MainContentPanel({
     )
   }
 
-  // Automations navigator - show automation info, multi-select panel, or empty state
-  if (isAutomationsNavigation(navState)) {
-    if (isAutomationMultiSelectActive) {
-      return wrapWithStoplight(
-        <Panel variant="grow" className={className}>
-          <MultiSelectPanel
-            count={automationSelectionCount}
-            entityType="automation"
-            onSendToWorkspace={hasOtherWorkspaces ? () => openSendDialog('automation', selectedAutomationIds) : undefined}
-            onClearSelection={clearAutomationSelection}
-          />
-        </Panel>
-      )
-    }
-    if (navState.details) {
-      const automation = automations.find(h => h.id === navState.details!.automationId)
-      if (automation) {
-        return wrapWithStoplight(
-          <Panel variant="grow" className={className}>
-            <AutomationInfoPage
-              automation={automation}
-              executions={executions}
-              testResult={automationTestResults?.[automation.id]}
-              onTest={onTestAutomation ? () => onTestAutomation(automation.id) : undefined}
-              onToggleEnabled={onToggleAutomation ? () => onToggleAutomation(automation.id) : undefined}
-              onDuplicate={onDuplicateAutomation ? () => onDuplicateAutomation(automation.id) : undefined}
-              onDelete={onDeleteAutomation ? () => onDeleteAutomation(automation.id) : undefined}
-              onReplay={onReplayAutomation}
-            />
-          </Panel>
-        )
-      }
-    }
-    return wrapWithStoplight(
-      <Panel variant="grow" className={className}>
-        <div className="flex items-center justify-center h-full text-muted-foreground">
-          <p className="text-sm">{t("automations.noAutomationsConfigured")}</p>
-        </div>
-      </Panel>
-    )
-  }
+  // POO-500 PA-LEGACY (D9): the automations-navigator branch (AutomationInfoPage
+  // detail / automation multi-select / empty state) is retired with the
+  // nav:automations sidebar group — an automations deep link now falls through
+  // to the chat navigator below. The AutomationInfoPage component file stays
+  // on disk (unused) to keep the deletion reviewable.
 
   // Chats navigator - show chat, multi-select panel, or empty state
   if (isSessionsNavigation(navState)) {
