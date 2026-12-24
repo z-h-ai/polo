@@ -16956,12 +16956,23 @@ export class SessionManager implements ISessionManager {
     // [leak fix] turn-end ownership boundary ('viewing-left-after-turn'),
     // GATED on the explicit viewing-leave marker (P0-1, plan A): ONLY a
     // session that was actually viewed and then left gets handed back here.
-    // Sessions never viewed at all (Edit Popover, automation, Goal
-    // continuations, background tasks, no-focus drivers) are never
-    // turn-end-disposed — cross-turn runtime reuse is preserved everywhere.
+    // POO-503 (runtime reclaim): an automation-initiated session is never
+    // viewed while it works, so the viewing-leave boundary that reclaims
+    // every other session's runtime never fires for it — each finished run
+    // used to leave a pi-agent-server subprocess alive until quit. Its turn
+    // IS its whole life: with nobody watching at turn end, mark it here so
+    // the SAME choke point hands the runtime back. A run the user IS watching
+    // at turn end (opened from the run records) keeps its runtime and is
+    // reclaimed by the next viewing leave like any other session. Other
+    // never-viewed sessions (Edit Popover, Goal continuations, background
+    // tasks, no-focus drivers) keep cross-turn runtime reuse — unchanged.
     // Guard-blocked rounds keep the marker; the retry points (async-op finish,
     // auth-retry completion, next send) converge without timers.
-    this.maybeHandbackMarkedSession(managed, 'viewing-left-after-turn', { ignoreAgentProcessingFlag: true })
+    const runSettled = isAutomationInitiated(managed) && !this.isSessionBeingViewed(sessionId, managed.workspace.id)
+    if (runSettled && managed.agentOrphanedByViewingLeave !== true) {
+      managed.agentOrphanedByViewingLeave = true
+    }
+    this.maybeHandbackMarkedSession(managed, runSettled ? 'run-settled' : 'viewing-left-after-turn', { ignoreAgentProcessingFlag: true })
     const turnStartFinalMessageId = managed.turnStartFinalMessageId
     managed.turnStartFinalMessageId = undefined
     // Revoked owners still release their own processing state. They cannot
