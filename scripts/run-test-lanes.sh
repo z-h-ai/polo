@@ -20,14 +20,16 @@
 # silently freezing the entry (POO-344's original symptom).
 #
 # POO-494 — 门禁分层与结果复用：泳道结果与全量日志缓存进
-# <worktree>/.gate-cache/<指纹>/（指纹 = git HEAD + 工作区状态 + bun.lock，见
-# scripts/gate-cache.ts）。默认语义不变：新指纹三个泳道各跑一次全量（下面的
+# <worktree>/.gate-cache/<指纹>/（指纹 = 被测树内容寻址：临时索引 add -A 后
+# write-tree 的内容树哈希 + bun.lock 内容；同内容同指纹，HEAD 变化不换指纹，
+# 见 scripts/gate-cache.ts）。默认语义不变：新指纹三个泳道各跑一次全量（下面的
 # 泳道命令、看门狗、分块重试零改动）；同指纹重跑时绿泳道跳过、红泳道重跑
-# （只补红）；指纹变化全重跑。每泳道完整日志落盘 lane-<name>.log，三个泳道
-# 日志串接成一次运行的完整日志 lanes-run-*.log，末行回传四字段汇总（总结论 /
-# 泳道绿数 / 失败清单 / 日志路径），全文日志不进上下文。缓存层故障按跑处理
-# （fail-open，退化即 POO-344 现状）。POO_LANE_TEST_BIN 仅供测试替换泳道
-# `bun test` 解释器（POO-494 用例驱动），正常使用不要设置。
+# （只补红）；指纹变化全重跑。指纹不可用或缓存目录不可写时缓存层整体禁用——
+# 三泳道全跑、日志落 mktemp，绝不退化成「全跳」。每泳道完整日志落盘
+# lane-<name>.log，三个泳道日志串接成一次运行的完整日志 lanes-run-*.log，末行
+# 回传四字段汇总（总结论 / 泳道绿数 / 失败清单 / 日志路径），全文日志不进上下文。
+# .gate-cache 只保留最近 $GATE_CACHE_KEEP 份指纹桶。POO_LANE_TEST_BIN 仅供测试
+# 替换泳道 `bun test` 解释器（必须绝对路径），正常使用不要设置。
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -36,36 +38,70 @@ cd "$ROOT"
 HEAVY_MANIFEST="scripts/test-lane-heavy.txt"
 INTEGRATION_MANIFEST="scripts/test-lane-integration.txt"
 
-# POO-494 指纹缓存层：缓存目录按被测树内容指纹隔离。
-FINGERPRINT="$(bun "$ROOT/scripts/gate-cache.ts" fingerprint --worktree "$ROOT")"
-CACHE_DIR="$ROOT/.gate-cache/$FINGERPRINT"
-mkdir -p "$CACHE_DIR"
+# POO-494 指纹缓存层：缓存目录按被测树内容指纹隔离（同内容同指纹，见
+# scripts/gate-cache.ts）。指纹不可用（git 失败/空/非法格式）或缓存目录不可写时，
+# 缓存层整体禁用（fail-open）：三泳道全跑、日志落 mktemp 临时目录、不读写缓存桶——
+# 缓存层任何故障必须退化为「全跑」，绝不退化成「全跳」，也不落共享桶。
+CACHE_ENABLED=1
+FINGERPRINT="$(bun "$ROOT/scripts/gate-cache.ts" fingerprint --worktree "$ROOT" 2>/dev/null)" || true
+case "$FINGERPRINT" in
+  [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+  *) CACHE_ENABLED=0 ;;
+esac
+if [ "$CACHE_ENABLED" -eq 1 ]; then
+  CACHE_DIR="$ROOT/.gate-cache/$FINGERPRINT"
+  if ! mkdir -p "$CACHE_DIR" 2>/dev/null; then
+    CACHE_ENABLED=0
+    CACHE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/poo494-lanes.XXXXXX" 2>/dev/null)" \
+      || CACHE_DIR="$(mktemp -d /tmp/poo494-lanes.XXXXXX 2>/dev/null)" \
+      || CACHE_DIR=""
+    echo "── gate-cache: 缓存目录不可写，缓存层禁用（三泳道全跑），日志落 ${CACHE_DIR:-（不可落盘，仅回显）}"
+  fi
+else
+  CACHE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/poo494-lanes.XXXXXX" 2>/dev/null)" \
+    || CACHE_DIR="$(mktemp -d /tmp/poo494-lanes.XXXXXX 2>/dev/null)" \
+    || CACHE_DIR=""
+  echo "── gate-cache: 指纹不可用（git 失败或空/非法指纹），缓存层禁用（三泳道全跑），日志落 ${CACHE_DIR:-（不可落盘，仅回显）}"
+fi
 
-# 泳道 bun 解释器（默认 bun；POO_LANE_TEST_BIN 仅供测试驱动替换）。
+# 泳道 bun 解释器（默认 bun；POO_LANE_TEST_BIN 仅供测试驱动替换，必须绝对路径，
+# 拒绝相对名——裸名会走 PATH 解析，谁都能往 PATH 里塞一个假 bun 劫持泳道结果）。
 LANE_BUN=(bun)
 if [ -n "${POO_LANE_TEST_BIN:-}" ]; then
-  read -r -a LANE_BUN <<< "$POO_LANE_TEST_BIN"
+  case "$POO_LANE_TEST_BIN" in
+    /*)
+      read -r -a LANE_BUN <<< "$POO_LANE_TEST_BIN"
+      echo "── POO_LANE_TEST_BIN 已覆盖泳道解释器：${POO_LANE_TEST_BIN}（仅供测试驱动，正常使用不要设置）"
+      ;;
+    *)
+      echo "!! POO_LANE_TEST_BIN 必须是绝对路径，收到：$POO_LANE_TEST_BIN" >&2
+      echo "!! 拒绝相对名（会走 PATH 解析，可能跑进别人的假解释器）。请传绝对路径或unset。" >&2
+      exit 2
+      ;;
+  esac
 fi
 
 # gate_decide <lane>：设置 gate_decision=skip|run 与 gate_cached_log（skip 时
-# 指向缓存绿泳道的完整日志）。缓存层故障一律按 run 处理。
+# 指向缓存绿泳道的完整日志）。缓存层禁用/故障一律按 run 处理。
 gate_decision="run"
 gate_cached_log=""
 gate_decide() {
+  gate_decision="run"
+  gate_cached_log=""
+  [ "$CACHE_ENABLED" -eq 1 ] || return 0
   local out
   out="$(bun "$ROOT/scripts/gate-cache.ts" decide --lane "$1" \
     --fingerprint "$FINGERPRINT" --worktree "$ROOT" 2>/dev/null || true)"
   if [ "${out#skip }" != "$out" ]; then
     gate_decision="skip"
     gate_cached_log="${out#skip }"
-  else
-    gate_decision="run"
-    gate_cached_log=""
   fi
 }
 
 # gate_record <lane> <green|red> <logPath>：写泳道结果 JSON（失败不阻断运行）。
+# 缓存层禁用时 no-op（临时目录里的记录没有复用意义）。
 gate_record() {
+  [ "$CACHE_ENABLED" -eq 1 ] || return 0
   bun "$ROOT/scripts/gate-cache.ts" record --lane "$1" --status "$2" --log "$3" \
     --fingerprint "$FINGERPRINT" --worktree "$ROOT" >/dev/null 2>&1 || true
 }
@@ -221,11 +257,18 @@ fi
 # ── POO-494：全量日志落盘 + 四字段汇总 ─────────────────────────────────────
 # tee 的管道尾部可能有极短延迟，落盘串接前稍作沉淀再读。
 sleep 0.3
-RUN_LOG="$CACHE_DIR/lanes-run-$(date +%Y%m%d-%H%M%S)-$$.log"
-cat "$CACHE_DIR/lane-journeys.log" "$CACHE_DIR/lane-heavy.log" \
-  "$CACHE_DIR/lane-sweep.log" > "$RUN_LOG" 2>/dev/null || true
-printf 'lanes: journeys=%s heavy=%s sweep=%s\n' \
-  "$lane_state_journeys" "$lane_state_heavy" "$lane_state_sweep" >> "$RUN_LOG"
+if [ -n "$CACHE_DIR" ]; then
+  RUN_LOG="$CACHE_DIR/lanes-run-$(date +%Y%m%d-%H%M%S)-$$.log"
+  cat "$CACHE_DIR/lane-journeys.log" "$CACHE_DIR/lane-heavy.log" \
+    "$CACHE_DIR/lane-sweep.log" > "$RUN_LOG" 2>/dev/null || true
+  printf 'lanes: journeys=%s heavy=%s sweep=%s\n' \
+    "$lane_state_journeys" "$lane_state_heavy" "$lane_state_sweep" >> "$RUN_LOG"
+  LOG_FIELD="$RUN_LOG"
+else
+  # mktemp 双重回退都失败（TMPDIR 与 /tmp 均不可写）：泳道照跑，汇总行明示日志未落盘。
+  RUN_LOG=""
+  LOG_FIELD="(日志未落盘：缓存目录与临时目录均不可写)"
+fi
 
 if [ "$fail" -ne 0 ]; then
   echo "test lanes: FAILED"
@@ -237,9 +280,19 @@ fi
 SUMMARY_LINE="$(bun "$ROOT/scripts/gate-summary.ts" --verdict "$verdict" \
   --counts "${green_lanes}/3 绿" --counts-key "泳道" \
   --failures "$(IFS=,; echo "${failed_lanes[*]:-}")" --failures-key "失败" \
-  --log "$RUN_LOG")"
+  --log "$LOG_FIELD")"
 echo "$SUMMARY_LINE"
 echo "$SUMMARY_LINE" >> "$RUN_LOG"
+
+# .gate-cache 只保留最近 N 份指纹桶（含本次），淘汰更旧的，防无界增长。
+# 只匹配指纹形状的目录名；'directed' 等非指纹条目不动。
+if [ "$CACHE_ENABLED" -eq 1 ]; then
+  KEEP="${GATE_CACHE_KEEP:-10}"
+  ls -1t "$ROOT/.gate-cache" 2>/dev/null \
+    | grep -E '^[0-9a-f]{24}$' \
+    | tail -n +$((KEEP + 1)) \
+    | while IFS= read -r old; do rm -rf "$ROOT/.gate-cache/$old"; done || true
+fi
 
 if [ "$fail" -ne 0 ]; then
   exit 1

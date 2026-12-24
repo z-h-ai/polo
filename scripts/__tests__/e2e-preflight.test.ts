@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -15,8 +16,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   defaultRunner,
+  inspectBuildFreshness,
   inspectWorkerLink,
+  PRODUCTION_SHAPE_CMD_ENV,
   runPreflight,
+  validateStagingBaseUrl,
+  defaultStagingQuery,
   type SyncRunner,
 } from '../e2e-preflight.ts'
 
@@ -129,7 +134,10 @@ describe('POO-494 e2e-preflight', () => {
     const item = report.items.find((entry) => entry.id === 'build-freshness')
     expect(item?.status).toBe('autofixed')
     expect(item?.detail).toContain('exit 0')
-    // 软链工作树被第 1 项解析；重构建必须落在真实路径（esbuild 相对 --alias 指向本树）
+    // 软链工作树被第 1 项解析；重构建以真实路径为 cwd 执行 worktree 自己的
+    // 构建脚本——脚本相对自身所在树解析（import.meta.dir/ROOT_DIR 与 cwd 无关），
+    // 产物确定落本候选树（原「esbuild 相对 --alias 因此指向本树」的说法有误，
+    // alias 锚定不随 cwd 变，已按审查纠正）
     const buildCall = calls.find((call) => isBashBuild(call.cmd))
     expect(buildCall?.cwd).toBe(realpathSync(realWorktree))
     expect(report.exitCode).toBe(0)
@@ -282,6 +290,9 @@ describe('POO-494 e2e-preflight', () => {
         end() {},
       },
     })
+    // 本用例专测端口项：合成树没有真实生产产物，shape 断言用测试假命令放行
+    const prevShape = process.env[PRODUCTION_SHAPE_CMD_ENV]
+    process.env[PRODUCTION_SHAPE_CMD_ENV] = 'exit 0'
     try {
       const report = await runPreflight({
         ...baseOptions(root, worktree, root),
@@ -296,6 +307,8 @@ describe('POO-494 e2e-preflight', () => {
       expect(report.exitCode).toBe(2)
     } finally {
       server.stop(true)
+      if (prevShape === undefined) delete process.env[PRODUCTION_SHAPE_CMD_ENV]
+      else process.env[PRODUCTION_SHAPE_CMD_ENV] = prevShape
     }
   })
 
@@ -305,10 +318,11 @@ describe('POO-494 e2e-preflight', () => {
     mkdirSync(join(root, 'x'), { recursive: true })
     const instanceDir = realpathSync(join(root, 'x'))
     const script = join(import.meta.dir, '..', 'e2e-preflight.ts')
+    // 合成树没有真实生产产物；shape 断言用测试假命令放行（同 POO_LANE_TEST_BIN 惯例）
     const proc = spawnSync(
       'bun',
       [script, '--instance-root', instanceDir, '--worktree', realpathSync(worktree), '--log-dir', join(root, 'cache')],
-      { encoding: 'utf8' },
+      { encoding: 'utf8', env: { ...process.env, [PRODUCTION_SHAPE_CMD_ENV]: 'exit 0' } },
     )
     expect(proc.status).toBe(0)
     const lines = (proc.stdout ?? '').trim().split('\n')
@@ -360,5 +374,358 @@ describe('POO-494 e2e-preflight', () => {
     const worktree = makeGreenWorktree(root)
     expect(inspectWorkerLink(worktree, 'messaging-whatsapp-worker')).toMatchObject({ ok: true })
     expect(inspectWorkerLink(worktree, 'missing-worker')).toMatchObject({ ok: false })
+  })
+
+  it('PF-08: dev 形态产物（mtime 新鲜但无 renderer html）→ 重构建后过生产形态断言则 autofixed，仍不过或构建败则 blocked', async () => {
+    const root = tempRoot('pf08')
+    const worktree = makeGreenWorktree(root)
+    // dev 形态盲区：mtime 比较通过（electron-dev 的 watch 产物比源新），但没有生产形态
+    expect(inspectBuildFreshness(worktree).fresh).toBe(true)
+
+    const shapeRunner = (rebuildProducesProduction: boolean, buildExit = 0): SyncRunner => {
+      let shapeCalls = 0
+      return (cmd) => {
+        if (isBashBuild(cmd) && cmd[2]?.includes('--require-output')) {
+          const fail = rebuildProducesProduction ? shapeCalls++ === 0 : true
+          return { exitCode: fail ? 1 : 0, stdout: '', stderrTail: 'no built renderer pages (.html)' }
+        }
+        if (isBashBuild(cmd)) return { exitCode: buildExit, stdout: '', stderrTail: 'stub build' }
+        return { exitCode: 0, stdout: '', stderrTail: '' }
+      }
+    }
+
+    // 场景 A：首查生产形态败 → 重构建 → 复查过 → autofixed
+    const callsA: RecordedCall[] = []
+    const innerA = shapeRunner(true)
+    const reportA = await runPreflight({
+      ...baseOptions(root, worktree, root),
+      runner: (cmd, cwd) => {
+        callsA.push({ cmd, cwd })
+        return innerA(cmd, cwd)
+      },
+    })
+    const itemA = reportA.items.find((entry) => entry.id === 'build-freshness')
+    expect(itemA?.status).toBe('autofixed')
+    expect(itemA?.detail).toContain('重构建成功')
+    expect(itemA?.detail).toContain('生产形态断言通过')
+    const buildCallA = callsA.find((call) => isBashBuild(call.cmd) && !call.cmd[2]?.includes('--require-output'))
+    expect(buildCallA?.cwd).toBe(realpathSync(worktree))
+    expect(reportA.exitCode).toBe(0)
+
+    // 场景 B：重构建后仍非生产形态（又构建出 dev 产物）→ blocked，拒绝假绿
+    const reportB = await runPreflight({
+      ...baseOptions(root, worktree, root),
+      runner: shapeRunner(false),
+    })
+    const itemB = reportB.items.find((entry) => entry.id === 'build-freshness')
+    expect(itemB?.status).toBe('blocked')
+    expect(itemB?.detail).toContain('生产形态断言仍不通过')
+    expect(reportB.exitCode).toBe(2)
+
+    // 场景 C：重构建退出码非 0 → blocked（原有 fail-closed 语义在新路径保持）
+    const reportC = await runPreflight({
+      ...baseOptions(root, worktree, root),
+      runner: shapeRunner(false, 1),
+    })
+    const itemC = reportC.items.find((entry) => entry.id === 'build-freshness')
+    expect(itemC?.status).toBe('blocked')
+    expect(itemC?.detail).toContain('重构建退出码 1')
+    expect(reportC.exitCode).toBe(2)
+  })
+
+  it('PF-09: --staging-base-url 指向生产主机 → blocked，不发起任何查询（launch.ts validateAdminUrl 同规）', async () => {
+    const root = tempRoot('pf09')
+    const worktree = makeGreenWorktree(root)
+    mkdirSync(join(worktree, 'apps', 'electron', 'resources'), { recursive: true })
+    writeFileSync(
+      join(worktree, 'apps/electron/resources/config-defaults.json'),
+      JSON.stringify({ defaults: { adminUrl: 'https://prod.example.com/' } }) + '\n',
+    )
+    let queries = 0
+    const report = await runPreflight({
+      ...baseOptions(root, worktree, root),
+      runner: stubRunner([], []),
+      requireModels: ['glm-4.7'],
+      stagingBaseUrl: 'https://prod.example.com:8443/',
+      queryStaging: async () => {
+        queries += 1
+        return { lit: ['glm-4.7'], missing: [] }
+      },
+    })
+    const item = report.items.find((entry) => entry.id === 'staging-config')
+    expect(item?.status).toBe('blocked')
+    expect(item?.detail).toContain('生产地址')
+    expect(queries).toBe(0)
+    expect(report.exitCode).toBe(2)
+
+    // 非 prod 主机照常查询
+    const okReport = await runPreflight({
+      ...baseOptions(root, worktree, root),
+      runner: stubRunner([], []),
+      requireModels: ['glm-4.7'],
+      stagingBaseUrl: 'https://staging.admin.example.com/',
+      queryStaging: async () => {
+        queries += 1
+        return { lit: ['glm-4.7'], missing: [] }
+      },
+    })
+    expect(okReport.items.find((entry) => entry.id === 'staging-config')?.status).toBe('pass')
+    expect(queries).toBe(1)
+  })
+
+  it('PF-10: validateStagingBaseUrl——大小写/尾点/端口同主机拒绝，协议白名单，无默认配置不拦', () => {
+    const root = tempRoot('pf10')
+    const worktree = makeGreenWorktree(root)
+    mkdirSync(join(worktree, 'apps', 'electron', 'resources'), { recursive: true })
+    writeFileSync(
+      join(worktree, 'apps/electron/resources/config-defaults.json'),
+      JSON.stringify({ defaults: { adminUrl: 'https://Admin.Example.com/' } }) + '\n',
+    )
+    expect(validateStagingBaseUrl('https://admin.example.com./path', worktree)).toContain('拒绝')
+    expect(validateStagingBaseUrl('https://ADMIN.EXAMPLE.COM:8443/', worktree)).toContain('拒绝')
+    expect(validateStagingBaseUrl('https://staging.admin.example.com/', worktree)).toBeNull()
+    expect(validateStagingBaseUrl('ftp://admin.example.com/', worktree)).toContain('只接受 http')
+    expect(validateStagingBaseUrl('not a url', worktree)).toContain('不是合法地址')
+    // 仓库默认配置缺失 → 只读检测不拦（记 note 的责任在调用方）
+    expect(validateStagingBaseUrl('https://anything.example.com/', root)).toBeNull()
+  })
+
+  describe('PF-11: defaultStagingQuery 本地 Bun.serve 假端点覆盖', () => {
+    const ACCOUNT_ENV = 'POLO_ACCEPTANCE_ACCOUNTS_FILE'
+    interface SeenHeaders {
+      loginHeaders?: Record<string, string>
+      loginBody?: unknown
+      connHeaders?: Record<string, string>
+      requests: number
+    }
+
+    function writeAccountsFile(root: string, content: string, mode: number): string {
+      const file = join(root, 'accounts.json')
+      writeFileSync(file, content)
+      chmodSync(file, mode)
+      return file
+    }
+
+    function withEnv<T>(file: string | null, action: () => Promise<T>): Promise<T> {
+      const prev = process.env[ACCOUNT_ENV]
+      if (file === null) delete process.env[ACCOUNT_ENV]
+      else process.env[ACCOUNT_ENV] = file
+      return action().finally(() => {
+        if (prev === undefined) delete process.env[ACCOUNT_ENV]
+        else process.env[ACCOUNT_ENV] = prev
+      })
+    }
+
+    const VALID_ACCOUNTS = JSON.stringify({
+      accounts: { enterprise: { identifier: 'acc-user', password: 'acc-pass-CORRECT' } },
+    })
+
+    function makeServer(mode: string, seen: SeenHeaders) {
+      return Bun.serve({
+        port: 0,
+        async fetch(req) {
+          seen.requests += 1
+          const url = new URL(req.url)
+          if (mode === 'slow') {
+            await Bun.sleep(600)
+            return Response.json({ accessToken: 'tok' })
+          }
+          if (url.pathname === '/api/auth/login') {
+            seen.loginHeaders = Object.fromEntries(req.headers)
+            seen.loginBody = await req.json()
+            if (mode === 'login-401') return new Response('no', { status: 401 })
+            if (mode === 'no-token') return Response.json({})
+            return Response.json({ accessToken: 'tok-123' })
+          }
+          if (url.pathname === '/api/llm-connections') {
+            seen.connHeaders = Object.fromEntries(req.headers)
+            return Response.json({
+              connections: [
+                { models: ['glm-4.7', { id: 'claude-x' }, { model: 'gemini-y' }] },
+                { models: [{ slug: 'kimi-z' }] },
+              ],
+            })
+          }
+          return new Response('nf', { status: 404 })
+        },
+      })
+    }
+
+    it('端点/头/模型提取——业务登录头、Bearer、string 与对象模型形态都识别', async () => {
+      const root = tempRoot('pf11-ok')
+      const file = writeAccountsFile(root, VALID_ACCOUNTS, 0o600)
+      const seen: SeenHeaders = { requests: 0 }
+      const server = makeServer('ok', seen)
+      try {
+        const res = await withEnv(file, () =>
+          defaultStagingQuery({
+            baseUrl: `http://127.0.0.1:${server.port}/`,
+            spaceId: 'space-1',
+            models: ['glm-4.7', 'claude-x', 'gemini-y', 'kimi-z', 'missing-one'],
+          }),
+        )
+        expect(res.note).toBeUndefined()
+        expect(res.lit).toEqual(['glm-4.7', 'claude-x', 'gemini-y', 'kimi-z'])
+        expect(res.missing).toEqual(['missing-one'])
+        expect(seen.loginHeaders?.['x-client']).toBe('polo-webui')
+        expect(seen.loginBody).toEqual({ identifier: 'acc-user', password: 'acc-pass-CORRECT' })
+        expect(seen.connHeaders?.['authorization']).toBe('Bearer tok-123')
+        expect(seen.connHeaders?.['x-client']).toBe('polo-webui')
+        expect(seen.connHeaders?.['x-client']).toBe('polo-webui')
+      } finally {
+        server.stop(true)
+      }
+    })
+
+    it('登录失败 / 缺 accessToken → note 说明且不带凭据', async () => {
+      const root = tempRoot('pf11-fail')
+      const file = writeAccountsFile(root, VALID_ACCOUNTS, 0o600)
+      const seen: SeenHeaders = { requests: 0 }
+      const server = makeServer('login-401', seen)
+      try {
+        const res = await withEnv(file, () =>
+          defaultStagingQuery({
+            baseUrl: `http://127.0.0.1:${server.port}/`,
+            spaceId: 's',
+            models: ['glm-4.7'],
+          }),
+        )
+        expect(res.note).toContain('HTTP 401')
+        expect(JSON.stringify(res)).not.toContain('acc-pass-CORRECT')
+      } finally {
+        server.stop(true)
+      }
+      const seen2: SeenHeaders = { requests: 0 }
+      const server2 = makeServer('no-token', seen2)
+      try {
+        const res = await withEnv(file, () =>
+          defaultStagingQuery({
+            baseUrl: `http://127.0.0.1:${server2.port}/`,
+            spaceId: 's',
+            models: ['glm-4.7'],
+          }),
+        )
+        expect(res.note).toContain('accessToken')
+      } finally {
+        server2.stop(true)
+      }
+    })
+
+    it('超时 → note 明示超时，不假 blocked 假绿（fetchTimeoutMs 注入短死线）', async () => {
+      const root = tempRoot('pf11-timeout')
+      const file = writeAccountsFile(root, VALID_ACCOUNTS, 0o600)
+      const seen: SeenHeaders = { requests: 0 }
+      const server = makeServer('slow', seen)
+      try {
+        const started = Date.now()
+        const res = await withEnv(file, () =>
+          defaultStagingQuery({
+            baseUrl: `http://127.0.0.1:${server.port}/`,
+            spaceId: 's',
+            models: ['glm-4.7'],
+            fetchTimeoutMs: 150,
+          }),
+        )
+        expect(res.note).toContain('超时')
+        expect(res.lit).toEqual([])
+        expect(res.missing).toEqual(['glm-4.7'])
+        expect(Date.now() - started).toBeLessThan(5_000)
+      } finally {
+        server.stop(true)
+      }
+    })
+
+    it('畸形 accounts.json 不回显凭据——只报文件路径与格式错误，且不发起任何请求', async () => {
+      const root = tempRoot('pf11-malformed')
+      const file = writeAccountsFile(root, '{ oops "password": "TOPSECRET-PW-9f3" ', 0o600)
+      const seen: SeenHeaders = { requests: 0 }
+      const server = makeServer('ok', seen)
+      try {
+        const res = await withEnv(file, () =>
+          defaultStagingQuery({
+            baseUrl: `http://127.0.0.1:${server.port}/`,
+            spaceId: 's',
+            models: ['glm-4.7'],
+          }),
+        )
+        expect(res.note).toContain('accounts.json')
+        expect(res.note).toContain('格式错误')
+        expect(res.note).not.toContain('TOPSECRET')
+        expect(res.note).not.toContain('oops')
+        expect(res.note).not.toContain('Error')
+        expect(seen.requests).toBe(0)
+      } finally {
+        server.stop(true)
+      }
+    })
+
+    it('账号文件权限不是 0600 → 拒绝读取；缺 enterprise 档 → 缺档说明（均不发请求）', async () => {
+      const root = tempRoot('pf11-perms')
+      const looseFile = writeAccountsFile(root, VALID_ACCOUNTS, 0o644)
+      const seen: SeenHeaders = { requests: 0 }
+      const server = makeServer('ok', seen)
+      try {
+        const res = await withEnv(looseFile, () =>
+          defaultStagingQuery({
+            baseUrl: `http://127.0.0.1:${server.port}/`,
+            spaceId: 's',
+            models: ['glm-4.7'],
+          }),
+        )
+        expect(res.note).toContain('0600')
+        expect(seen.requests).toBe(0)
+
+        const noProfileFile = join(root, 'accounts-second.json')
+        writeFileSync(noProfileFile, JSON.stringify({ accounts: { other: { identifier: 'x', password: 'y' } } }))
+        chmodSync(noProfileFile, 0o600)
+        const res2 = await withEnv(noProfileFile, () =>
+          defaultStagingQuery({
+            baseUrl: `http://127.0.0.1:${server.port}/`,
+            spaceId: 's',
+            models: ['glm-4.7'],
+          }),
+        )
+        expect(res2.note).toContain('enterprise')
+        expect(seen.requests).toBe(0)
+      } finally {
+        server.stop(true)
+      }
+    })
+  })
+
+  it('PF-12: 新鲜度扫描排除 *.test.ts(x)、计入 vite.config.ts 与 package.json', () => {
+    const root = tempRoot('pf12')
+    const worktree = makeGreenWorktree(root)
+    mkdirSync(join(worktree, 'apps', 'electron', 'src'), { recursive: true })
+    // 比产物新的测试文件不触发陈旧（改测试不用重构建）
+    writeFileSync(join(worktree, 'apps/electron/src/late.test.ts'), 'it("t", () => {})\n')
+    writeFileSync(join(worktree, 'apps/electron/src/late.test.tsx'), 'it("t", () => </p>)\n')
+    expect(inspectBuildFreshness(worktree).fresh).toBe(true)
+    // 构建输入（不在任何 src/ 根下）比产物新 → 陈旧
+    writeFileSync(join(worktree, 'apps/electron/vite.config.ts'), 'export default {}\n')
+    const withVite = inspectBuildFreshness(worktree)
+    expect(withVite.fresh).toBe(false)
+    expect(withVite.newerSources.join(' ')).toContain('vite.config.ts')
+    // package.json 同理
+    const worktree2 = makeGreenWorktree(root, 'wt2')
+    writeFileSync(join(worktree2, 'apps/electron/package.json'), '{"main":"dist/entry.cjs"}\n')
+    expect(inspectBuildFreshness(worktree2).fresh).toBe(false)
+    expect(inspectBuildFreshness(worktree2).newerSources.join(' ')).toContain('package.json')
+  })
+
+  it('PF-13: 日志目录不可写 → 汇总行明示「日志未落盘」，逐项结果照常返回（finish 兜底）', async () => {
+    const root = tempRoot('pf13')
+    const worktree = makeGreenWorktree(root)
+    const blocker = join(root, 'not-a-dir')
+    writeFileSync(blocker, 'x')
+    const report = await runPreflight({
+      ...baseOptions(root, worktree, root),
+      runner: stubRunner([], []),
+      logDir: blocker,
+    })
+    expect(report.items).toHaveLength(5)
+    expect(report.logPath).toContain('日志未落盘')
+    expect(report.summaryLine).toContain('日志未落盘')
+    expect(report.exitCode).toBe(0)
   })
 })
