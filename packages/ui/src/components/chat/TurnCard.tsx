@@ -1104,30 +1104,10 @@ function ActivityRow({ activity, onOpenDetails, isLastChild, sessionFolderPath, 
     )
   }
 
-  // POO-498 (PA-CHAT): the automations_* tools render as the spec §3 task
-  // pill (Spinner 正在做第一次 → 绿点 已设好 · 下次 … + 编辑) instead of the
-  // generic tool row — same ActivityRow pipeline, no new shell.
-  if (isProjectAutomationsActivityToolName(activity.toolName)) {
-    return (
-      <div className="flex items-stretch">
-        <TreeViewConnector depth={depth} isLastChild={isLastChild} />
-        <div
-          className={cn(
-            "group/row flex items-center gap-2 py-0.5 text-muted-foreground flex-1 min-w-0",
-            SIZE_CONFIG.fontSize
-          )}
-        >
-          <ProjectAutomationPill
-            toolName={activity.toolName}
-            toolInput={activity.toolInput}
-            content={activity.content}
-            error={activity.error}
-            status={activity.status}
-          />
-        </div>
-      </div>
-    )
-  }
+  // POO-496 B1: the automations_* tools no longer render as a pill HERE —
+  // the pill lives outside the collapsible activities section (visible
+  // without expanding, spec §3); in the expanded list they render as this
+  // generic tool row like every other tool.
 
   // Tool activities - show with status icon
   // Format: "[DisplayName] · [Intent/Description] [Params]"
@@ -3271,6 +3251,18 @@ export const TurnCard = React.memo(function TurnCard({
     [sortedActivities]
   )
 
+  // POO-496 B1: this turn's automations_* tool activities (create / update /
+  // set_enabled), in call order. They render as task pills OUTSIDE the
+  // collapsible activities section (spec §3 第 3、4 步: the pill hangs in the
+  // conversation flow while the first run is going and after it lands — the
+  // collapsed 「步骤」 group must not hide it). The expanded activity list
+  // renders the same calls as generic tool rows (the ActivityRow pill
+  // special-case was removed), so each pill exists exactly once.
+  const automationPillActivities = useMemo(
+    () => sortedActivities.filter(a => a.type === 'tool' && isProjectAutomationsActivityToolName(a.toolName)),
+    [sortedActivities]
+  )
+
   // POO-261 C7/D12 「参考了」: merge the PC_REFS_V1 trailing lines of this
   // turn's completed search/read tool messages. Empty (no references) → the
   // row renders nothing.
@@ -3491,6 +3483,28 @@ export const TurnCard = React.memo(function TurnCard({
           the response / inline cards. Not rendered when the turn used no
           skills (the grouping omits `usedSkills` then). */}
       <UsedSkillsRow skills={usedSkills} onOpenSkill={onOpenSkill} />
+
+      {/* POO-496 B1: the automations_* task pills — visible without expanding
+          activities (spec §3): one row per automations_* call in the turn,
+          in call order, under the steps block above the response. Padding and
+          font size mirror the step toggle row (SIZE_CONFIG literals, same
+          convention as UsedSkillsRow). */}
+      {automationPillActivities.map(activity => (
+        <div
+          key={activity.id}
+          data-testid="automation-pill-row"
+          data-search-exclude="true"
+          className="flex items-center gap-2 w-full pl-2.5 pr-1.5 py-1 text-[14px] text-muted-foreground select-none"
+        >
+          <ProjectAutomationPill
+            toolName={activity.toolName}
+            toolInput={activity.toolInput}
+            content={activity.content}
+            error={activity.error}
+            status={activity.status}
+          />
+        </div>
+      ))}
 
       {/* POO-372: declarative inline cards (render_ui) that belong ABOVE the
           reply — the display side of the split (data cards, or a call placed
