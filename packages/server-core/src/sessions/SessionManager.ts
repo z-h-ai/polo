@@ -2036,8 +2036,11 @@ export function computeProjectContextEligibility(
   origin: import('@polo-ai/shared/protocol').SessionOrigin | undefined,
   sessionProductSpaceId: string | null | undefined,
   activeProductSpaceId: string | null | undefined,
+  /** POO-504 C2: this turn belongs to a project automation RUN session. */
+  projectAutomationRun?: boolean,
 ): boolean {
   if (!sessionProductSpaceId || sessionProductSpaceId !== activeProductSpaceId) return false
+  if (projectAutomationRun) return true
   return computeRequestUserInputEligibility(invocationSource, hidden, isMini, origin)
 }
 
@@ -14920,6 +14923,12 @@ export class SessionManager implements ISessionManager {
       // POO-196: project context tools exist ONLY on a desktop turn whose
       // session is bound to the currently committed enterprise project — the
       // per-call facade re-authorization behind them is the second gate.
+      // POO-504 C2: a project automation RUN session (the session carries the
+      // scheduler's automationRunId AND a project binding) is the one
+      // unattended carve-out — it reads/writes the project files the task was
+      // created to work on. Legacy workspace automations and sessions merely
+      // spawned by a run carry `triggeredBy` WITHOUT `automationRunId` and
+      // stay fail-closed.
       const allowProjectContextNow = computeProjectContextEligibility(
         invocationSource,
         managed.hidden,
