@@ -3660,3 +3660,175 @@ describe('planItems on goal continuation rounds (review P1-b)', () => {
     expect(prompt).not.toContain('Write the pages')
   })
 })
+
+// ============================================================
+// POO-493 GOALW-02: the same-candidate verify-retry budget.
+// The candidate → not_satisfied → active → re-file loop is bounded: two
+// consecutive failed/not_satisfied verdicts on the SAME candidate fingerprint
+// pause awaiting_user with the per-criterion findings; the first failure and
+// every NEW candidate keep today's exact behavior.
+// ============================================================
+
+describe('POO-493 GOALW-02: same-candidate verify retry budget', () => {
+  const CRITERION = 'The file exists with the summary'
+
+  function notSatisfiedVerdict(note: string) {
+    return {
+      ok: true as const,
+      text: JSON.stringify({
+        overall: 'not_satisfied',
+        criteria: [{ criterion: CRITERION, passed: false, evidenceIds: [0], note }],
+        summary: 'The file exists but lacks the required content.',
+      }),
+    }
+  }
+
+  function passedVerdict() {
+    return {
+      ok: true as const,
+      text: JSON.stringify({
+        overall: 'passed',
+        criteria: [{ criterion: CRITERION, passed: true, evidenceIds: [0], note: 'verified on disk' }],
+        summary: 'Objective satisfied by the on-disk report.',
+      }),
+    }
+  }
+
+  async function runCandidateRound(
+    controller: GoalController,
+    managed: { id: string; goal?: GoalRecord; goalRuntime?: GoalRuntimeState },
+    binding: { goalId: string; runGeneration: number; generation: number },
+    state: HostState,
+    verdict: { ok: true; text: string },
+    summary = 'The report is written.',
+  ) {
+    state.files.set('/tmp/report.md', { content: '# Report' })
+    state.queryResults.push(verdict)
+    await stageThenObserve(controller, managed, binding, binding.generation, candidateReport([{ kind: 'file', path: '/tmp/report.md' }], summary))
+  }
+
+  it('two consecutive not_satisfied verdicts on the SAME candidate pause awaiting_user with the findings list', async () => {
+    const { host, state } = makeHost()
+    const controller = new GoalController(host)
+    const { managed, binding } = candidateTurn()
+
+    // Round 1: the first failure keeps today's behavior — back to active.
+    await runCandidateRound(controller, managed, binding, state, notSatisfiedVerdict('summary section missing'))
+    expect(managed.goal?.status).toBe('active')
+    expect(managed.goal?.verification?.status).toBe('not_satisfied')
+    expect(managed.goalRuntime?.verifyFailure).toEqual({ fingerprint: expect.any(String), count: 1 })
+
+    // Round 2: the SAME candidate re-filed and rejected again — budget fires.
+    await runCandidateRound(controller, managed, binding, state, notSatisfiedVerdict('summary section missing'))
+    expect(managed.goal?.status).toBe('paused')
+    expect(managed.goal?.pauseReason).toBe('awaiting_user')
+    expect(managed.goal?.pauseDetail).toContain('2 times in a row')
+    // The pause detail carries the per-criterion findings (ICR-2 line shape).
+    expect(managed.goal?.pauseDetail).toContain('Findings:')
+    expect(managed.goal?.pauseDetail).toContain(`✗ ${CRITERION} — summary section missing`)
+    // The verdict is still recorded on the record before the pause.
+    expect(managed.goal?.verification?.status).toBe('not_satisfied')
+    // The user-visible transcript notice carries the same list.
+    const notice = state.appended.find(text => text.startsWith('Goal paused:'))!
+    expect(notice).toContain('summary section missing')
+    expect(notice).toContain('Findings:')
+    // The budget slot is spent (resume starts a fresh one).
+    expect(managed.goalRuntime?.verifyFailure).toBeUndefined()
+  })
+
+  it('a NEW candidate fingerprint resets the count — its first failure stays active', async () => {
+    const { host, state } = makeHost()
+    const controller = new GoalController(host)
+    const { managed, binding } = candidateTurn()
+
+    await runCandidateRound(controller, managed, binding, state, notSatisfiedVerdict('stale evidence'), 'candidate v1')
+    expect(managed.goal?.status).toBe('active')
+    const firstFingerprint = managed.goalRuntime?.verifyFailure?.fingerprint
+    expect(managed.goalRuntime?.verifyFailure?.count).toBe(1)
+
+    // A re-worded, re-evidenced candidate is a NEW candidate: its first
+    // failure must NOT inherit the previous candidate's failure.
+    await runCandidateRound(controller, managed, binding, state, notSatisfiedVerdict('still missing the table'), 'candidate v2 with the rewritten summary')
+    expect(managed.goal?.status).toBe('active')
+    expect(managed.goalRuntime?.verifyFailure?.fingerprint).toBeDefined()
+    expect(managed.goalRuntime?.verifyFailure?.fingerprint).not.toEqual(firstFingerprint)
+    expect(managed.goalRuntime?.verifyFailure?.count).toBe(1)
+    // ...and only the NEW candidate's failures accumulate: one more failure of
+    // the SAME new candidate reaches the budget.
+    await runCandidateRound(controller, managed, binding, state, notSatisfiedVerdict('still missing the table'), 'candidate v2 with the rewritten summary')
+    expect(managed.goal?.status).toBe('paused')
+    expect(managed.goal?.pauseReason).toBe('awaiting_user')
+  })
+
+  it('resume resets the budget — the same candidate may fail once more, then a pass completes the goal', async () => {
+    const { host, state } = makeHost()
+    const controller = new GoalController(host)
+    const { goal, managed, binding } = candidateTurn()
+
+    await runCandidateRound(controller, managed, binding, state, notSatisfiedVerdict('summary section missing'))
+    await runCandidateRound(controller, managed, binding, state, notSatisfiedVerdict('summary section missing'))
+    expect(managed.goal?.status).toBe('paused')
+    expect(managed.goal?.pauseReason).toBe('awaiting_user')
+
+    // Explicit resume: budget zeroed, new run generation.
+    const resumed = await controller.resume(managed, { skipInternalContinuation: true })
+    expect(resumed.ok).toBe(true)
+    expect(managed.goal?.status).toBe('active')
+    expect(managed.goal?.runGeneration).toBe(goal.runGeneration + 1)
+    expect(managed.goalRuntime?.verifyFailure).toBeUndefined()
+
+    // The same candidate re-filed under the new run fails ONCE — back to
+    // active, NOT paused (the budget restarted with the resume).
+    const binding2 = { goalId: goal.id, runGeneration: managed.goal!.runGeneration, generation: 6 }
+    managed.goalRuntime!.turn = binding2
+    await runCandidateRound(controller, managed, binding2, state, notSatisfiedVerdict('summary section missing'))
+    expect(managed.goal?.status).toBe('active')
+
+    // The next round passes: resume → verify → complete, end to end.
+    await runCandidateRound(controller, managed, binding2, state, passedVerdict())
+    expect(managed.goal).toBeUndefined()
+    expect(managed.goalHistory?.[0]?.status).toBe('completed')
+  })
+})
+
+// ============================================================
+// POO-493 GOALW-03: reads of a paused goal never schedule a turn.
+// ============================================================
+
+describe('POO-493 GOALW-03: paused-goal state/projection reads schedule nothing', () => {
+  it('publishing and reading a paused goal\'s projection starts no turn and touches no record field', async () => {
+    const { host, state } = makeHost()
+    const controller = new GoalController(host)
+    const paused = makeGoal({
+      status: 'paused',
+      pauseReason: 'awaiting_permission',
+      pauseDetail: 'Waiting for you to grant a permission.',
+      runningSince: undefined,
+    })
+    const managed = managedWith(paused)
+    const versionBefore = paused.version
+
+    const projection = controller.publishProjection(managed)
+    // The read-back shape: still this goal, still paused.
+    expect(projection.currentGoalId).toBe(paused.id)
+    expect(projection.goal?.status).toBe('paused')
+    expect(projection.goal?.pauseReason).toBe('awaiting_permission')
+
+    // Pure reads around the projection stay pure.
+    expect(controller.turnBindingOf(managed)).toBeUndefined()
+    expect(controller.runtimeOf(managed).turn).toBeUndefined()
+    expect(controller.revisionOf(managed)).toBe(1)
+
+    // Nothing was scheduled, nothing mutated, nothing appended or queried.
+    expect(state.continuations).toHaveLength(0)
+    expect(state.appended).toHaveLength(0)
+    expect(state.queryCalls).toBe(0)
+    expect(managed.goal?.id).toBe(paused.id)
+    expect(managed.goal?.status).toBe('paused')
+    expect(managed.goal?.pauseReason).toBe('awaiting_permission')
+    expect(managed.goal?.version).toBe(versionBefore)
+    expect(managed.goal?.runningSince).toBeUndefined()
+    // The projection revision advanced exactly once (one broadcast, no more).
+    expect(state.projections).toHaveLength(1)
+  })
+})
