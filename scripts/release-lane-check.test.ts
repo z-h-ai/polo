@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'bun:test'
@@ -267,6 +267,76 @@ describe('readRemoteLane timeouts', () => {
     } finally {
       process.env.PATH = originalPath
       rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+// POO-492 review P1-12: the real config parsed against the documented shapes
+// of the nine POO-492 keys — the keys.md claims a validation, so one must
+// actually exist.
+describe('.release-lane.json POO-492 key shapes', () => {
+  const configPath = join(import.meta.dir, '..', '.release-lane.json')
+  const config = JSON.parse(readFileSync(configPath, 'utf8')) as Record<string, unknown>
+
+  it('parses the real config with all nine POO-492 keys present', () => {
+    for (const key of [
+      'auto_deploy',
+      'artifact_urls',
+      'watch_timeout_minutes',
+      'watch_poll_seconds',
+      'notify_cmd',
+      'card_status_cmd',
+      'disk_check_cmd',
+      'disk_clean_safe_cmd',
+      'disk_min_free_gb',
+    ]) {
+      expect(config[key]).not.toBeUndefined()
+    }
+  })
+
+  it('keeps the safe defaults and array/number shapes as documented', () => {
+    // auto_deploy: boolean false (读不到视为 false, but the shipped value IS false).
+    expect(config.auto_deploy).toBe(false)
+    // Command keys are arrays of strings; artifact_urls is an array of arrays.
+    for (const key of ['notify_cmd', 'card_status_cmd', 'disk_check_cmd', 'disk_clean_safe_cmd']) {
+      expect(Array.isArray(config[key])).toBe(true)
+      for (const part of config[key] as unknown[]) expect(typeof part).toBe('string')
+    }
+    expect(Array.isArray(config.artifact_urls)).toBe(true)
+    for (const probe of config.artifact_urls as unknown[]) {
+      expect(Array.isArray(probe)).toBe(true)
+      for (const part of probe as unknown[]) expect(typeof part).toBe('string')
+    }
+    // Numeric keys are numbers, not strings.
+    expect(typeof config.watch_timeout_minutes).toBe('number')
+    expect(typeof config.watch_poll_seconds).toBe('number')
+    expect(typeof config.disk_min_free_gb).toBe('number')
+  })
+
+  it('carries the reviewed notify/cleanup wiring (ai_notify, --resolve-online)', () => {
+    const notify = config.notify_cmd as string[]
+    // Round 2 (P2-7): bash -c shape like card_status_cmd, so $HOME expands —
+    // no machine-specific absolute path may survive.
+    expect(notify[0]).toBe('bash')
+    expect(notify[1]).toBe('-c')
+    expect(JSON.stringify(notify)).toContain('ai_notify.py')
+    expect(JSON.stringify(notify)).not.toContain('/Users/wow')
+    expect(JSON.stringify(notify)).toContain('$HOME')
+    expect(JSON.stringify(notify)).toContain('--force')
+    expect(JSON.stringify(notify)).toContain('align')
+    // No unresolved chat-id placeholder may survive the channel switch.
+    expect(JSON.stringify(notify)).not.toContain('REPLACE-WITH')
+    // The safe cleaner resolves the online version itself; callers pass none.
+    expect(config.disk_clean_safe_cmd as string[]).toContain('--resolve-online')
+    expect(config.disk_clean_safe_cmd as string[]).toContain('--apply')
+  })
+
+  it('lists the adjudicated distortion tags as a string array (round 2 P1b-b)', () => {
+    const tags = config.notes_check_confirmed_distortion_tags
+    expect(Array.isArray(tags)).toBe(true)
+    for (const tag of tags as unknown[]) {
+      expect(typeof tag).toBe('string')
+      expect(tag).toMatch(/^v[0-9]+\.[0-9]+\.[0-9]+/)
     }
   })
 })

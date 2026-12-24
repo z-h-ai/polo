@@ -60,6 +60,14 @@ describe("Electron release workflow boundaries", () => {
     );
     expect(release).toContain("RELEASE_TAG:");
     expect(release).toContain("RELEASE_COMMIT:");
+    // POO-492 review round 2 (P0): the production commit must come from the
+    // recovery INPUT. needs.recover-draft has no `commit` output, so the old
+    // `... outputs.commit || github.sha` fallback silently targeted the
+    // dispatch branch head — the exact SHA the bundle verify compares against.
+    expect(release).toContain(
+      "RELEASE_COMMIT: ${{ github.event_name == 'workflow_dispatch' && inputs.recover_commit || github.sha }}",
+    );
+    expect(release).not.toContain("needs.recover-draft.outputs.commit");
     expect(release).not.toContain("git tag -f");
     expect(release).not.toContain("git push --force");
     expect(recovery).toContain("contents: write");
@@ -116,6 +124,74 @@ describe("Electron release workflow boundaries", () => {
     expect(recoveryLaneCheck).toBeLessThan(
       recovery.indexOf("Download and strictly validate existing Draft assets"),
     );
+  });
+
+  it("reconciles release-notes card references against the release diff in preflight (POO-492)", () => {
+    const preflight = release.slice(
+      release.indexOf("  preflight:"),
+      release.indexOf("  build:"),
+    );
+    const laneCheck = preflight.indexOf("release-lane-check.ts check");
+    const notesCheck = preflight.indexOf("release-notes-check.ts check");
+    const contractPreflight = preflight.indexOf("electron-release-contract.ts preflight");
+    expect(notesCheck).toBeGreaterThan(-1);
+    // Same tag/commit inputs as the lane gate, ordered after it, and AFTER
+    // the release contract preflight (POO-492 review P0-1): the baseline is
+    // the online predecessor tag from that preflight, so the step must come
+    // later and pass it explicitly — through env (round 2 P2-8), never an
+    // inline expression inside the run block.
+    expect(preflight).toContain('release-notes-check.ts check \\\n            --tag "$GITHUB_REF_NAME"');
+    expect(preflight).toContain('--commit "$GITHUB_SHA"');
+    expect(preflight).toContain("id: notes-check");
+    expect(preflight).toContain("BASE_TAG: ${{ steps.release.outputs.previous_tag }}");
+    expect(preflight).toContain('--base "$BASE_TAG"');
+    expect(preflight).not.toContain('--base "${{');
+    expect(notesCheck).toBeGreaterThan(laneCheck);
+    expect(notesCheck).toBeGreaterThan(contractPreflight);
+    // The step exposes pass/hint as its output; the preflight job surfaces it
+    // for the lane's auto_deploy condition (round 2 P1b-c).
+    expect(release).toContain("notes_check: ${{ steps.notes-check.outputs.result }}");
+    // The repo switch turns the whole lane family off, this check included.
+    expect(preflight).toContain("Reconcile release notes card references against the release diff");
+  });
+
+  it("hints superseded release volumes after the headroom gate without gating the release (POO-492)", () => {
+    const headroom = release.indexOf(
+      "Check updates server disk headroom before pulling the release",
+    );
+    const hint = release.indexOf("List superseded release volumes eligible for safe cleanup");
+    const capability = release.indexOf(
+      "Check updates server publisher supports the dual-architecture release",
+    );
+    expect(hint).toBeGreaterThan(-1);
+    // The hint sits between the headroom gate and the publisher capability
+    // check: its listing is in the log right where a 70% refusal sends the
+    // operator.
+    expect(hint).toBeGreaterThan(headroom);
+    expect(hint).toBeLessThan(capability);
+    // Round 2 (P2-8/P2-9): the step uses --resolve-online — the same face as
+    // disk_clean_safe_cmd — so the recovery path (no preflight, empty
+    // ONLINE_VERSION) has no degraded variant to thread through.
+    expect(release).toContain("updates-disk-clean.ts --resolve-online");
+    // Hint only, pinned hard (POO-492 review P2-13): the step's run block
+    // opens with `if !` (any failure degrades to a notice) and the cleaner
+    // never runs with --apply from the workflow.
+    const runBlock = release.slice(
+      release.indexOf("run: |", hint) + "run: |".length,
+      release.indexOf("Check updates server publisher", hint),
+    );
+    const firstRunLine = runBlock
+      .split("\n")
+      .map((line) => line.trim())
+      .find((line) => line !== "" && !line.startsWith("#"));
+    expect(firstRunLine).toMatch(/^if !/);
+    expect(runBlock).toContain("--resolve-online");
+    expect(runBlock).not.toContain("--online-version");
+    expect(runBlock).not.toContain("ONLINE_VERSION");
+    expect(runBlock).toContain("read failure is a hint, not a gate");
+    expect(runBlock).not.toContain("--apply");
+    // No production env may thread an online version into this step anymore.
+    expect(release).not.toContain("ONLINE_VERSION:");
   });
 
   it("uses the explicit create command when snapshotting a newly assembled Draft", () => {
