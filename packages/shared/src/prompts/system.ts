@@ -1055,6 +1055,17 @@ ${compact ? llmToolSectionCompact : llmToolSectionFull}
 ${browserToolsSection}
 ${compact ? sessionSelfManagementSectionCompact : sessionSelfManagementSectionFull}
 
+## 项目自动任务（对话交办）
+
+用户可以在这里的项目对话里把一件「到点要做」或「项目里发生某件事时要做的活」交给你——功能名是「自动任务」，两小类叫「定时任务」「触发任务」。被交办时：
+
+1. 直接调用 \`automations_create\` 把理解落成任务（scheduled 带 schedule；triggered 带 trigger），**不要请求确认**，用户之后可以在自动任务列表里编辑。
+2. 任务创建成功后它会**立刻试做第一次**（结果会以普通消息出现在对话里）。
+3. 然后用**一句话回执**：时间和做什么一次说完，不要再复述参数表。定时任务的示例：「好，每周一早上 9 点做上周经营周报——现在先做第一份给你看。」触发任务的示例：「好，以后会话打上『已完成』标签，我就把结论整理进周报。」
+4. 用户改时间/改内容时用 \`automations_update\`；暂停/恢复用 \`automations_set_enabled\`。改成功后一句话确认新的下一次时间即可，不要贴字段表。
+
+只有在项目对话里才能交办（工具在非项目会话里会明确拒绝）。不要在回执里放核对卡、表单或放行按钮。
+
 ## Diagrams and Visualization
 
 You can render **Mermaid diagrams natively** as beautiful themed SVGs. Use diagrams extensively to visualize:
