@@ -187,17 +187,18 @@ describe('POO-503 runNow settled contract', () => {
     }
   })
 
-  it('a pre-run executeRun failure records the failure, frees the slot, and rides `settled` back (审查 M3)', async () => {
+  it('a pre-run executeRun failure records the failure, frees the slot, and rides `settled` back as NOT started (审查 M3 + A7/N3)', async () => {
     const harness = makeHarness({ executeRunError: new Error('没有可用的工作区，任务无法运行') })
     const { scheduler } = harness
     try {
       await harness.refreshWith(makeAutomation())
       const outcome = await scheduler.runNow(AUTOMATION_ID)
-      expect(outcome.accepted).toBe(true)
-      expect(outcome.reason).toBe('运行失败，已记录')
-      // POO-503 (审查 M3): a failure BEFORE the session exists resolves the
-      // `settled` promise too — the caller reads the honest reason instead of
-      // burning the 10-minute cap on a bogus 「第一次已经在跑」.
+      // POO-503 (审查 A7/N3): nothing started (no session exists) — the
+      // caller must hear 「没启动 + 原因」, never a bogus 「已开始」.
+      expect(outcome.accepted).toBe(false)
+      expect(outcome.reason).toBe('没有可用的工作区，任务无法运行')
+      // POO-503 (审查 M3): the pre-run failure still resolves the `settled`
+      // promise — the facade maps it to the honest 没做成 reason.
       expect(outcome.settled).toBeDefined()
       const settled = await outcome.settled!
       expect(settled.status).toBe('failed')

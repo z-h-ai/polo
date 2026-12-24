@@ -80,14 +80,21 @@ interface Harness {
   records: Array<{ projectId: string; automationId: string; input: AppendAutomationRunRecordInput }>
   /** executeRun call order — one entry per STARTED run. */
   startedRunIds: string[]
+  /** The automation id of each STARTED run, matching startedRunIds by index. */
+  startedAutomationIds: string[]
+  /** Run sessions whose live turn the watchdog cancelled (A6 L1). */
+  cancelledSessions: string[]
   /** The settlement hooks matching startedRunIds by index. */
   settle(index: number, outcome: Parameters<ProjectAutomationScheduler['onRunSettled']>[1]): Promise<void>
   claimClaimed: { value: boolean }
+  /** When true, the claim call itself THROWS (network error / 5xx — A1). */
+  claimThrows: { value: boolean }
   /** The raw slot counter (white-box assertion on the semaphore). */
   activeRuns(): number
   runIds(): string[]
   isRunPending(runId: string): boolean
   refreshWith(automation: ProjectAutomationWithRecords): Promise<void>
+  refreshAllWith(automations: ProjectAutomationWithRecords[]): Promise<void>
 }
 
 const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
@@ -105,8 +112,11 @@ async function waitFor(cond: () => boolean, timeoutMs = 2_000): Promise<void> {
 function makeHarness(options: { maxConcurrentRuns: number; runWatchdogMs?: number } ): Harness {
   const records: Harness['records'] = []
   const startedRunIds: string[] = []
+  const startedAutomationIds: string[] = []
+  const cancelledSessions: string[] = []
   const runIds: string[] = []
   const claimClaimed = { value: true }
+  const claimThrows = { value: false }
   let listed: ProjectAutomationWithRecords[] = [makeAutomation()]
 
   const admin = {
@@ -116,13 +126,16 @@ function makeHarness(options: { maxConcurrentRuns: number; runWatchdogMs?: numbe
       revision: 'rev',
       automations: listed,
     }),
-    claimProjectAutomationRun: async () => ({
-      contractVersion: 1,
-      automationId: AUTOMATION_ID,
-      scheduledTs: new Date().toISOString(),
-      claimed: claimClaimed.value,
-      holder: claimClaimed.value ? undefined : 'other-device',
-    }),
+    claimProjectAutomationRun: async () => {
+      if (claimThrows.value) throw new Error('claim failed: admin unreachable (simulated 5xx)')
+      return {
+        contractVersion: 1,
+        automationId: AUTOMATION_ID,
+        scheduledTs: new Date().toISOString(),
+        claimed: claimClaimed.value,
+        holder: claimClaimed.value ? undefined : 'other-device',
+      }
+    },
     appendProjectAutomationRecord: async (projectId: string, automationId: string, input: AppendAutomationRunRecordInput) => {
       records.push({ projectId, automationId, input })
       return {
@@ -138,11 +151,15 @@ function makeHarness(options: { maxConcurrentRuns: number; runWatchdogMs?: numbe
     getAdmin: () => admin,
     getAccountId: () => ACCOUNT,
     getDevice: () => 'device-a',
-    executeRun: async ({ runId }) => {
+    executeRun: async ({ automation, runId }) => {
       runIds.push(runId)
       startedRunIds.push(runId)
+      startedAutomationIds.push(automation.id)
       return { sessionId: `sess-${runIds.length}` }
     },
+    // A6 (L1): the watchdog's silent turn cancel — recorded so tests can pin
+    // the subprocess-reclaim handoff.
+    cancelRunSessionTurn: (sessionId) => { cancelledSessions.push(sessionId) },
     getSessionContext: () => ({ projectId: PROJECT_ID, automationInitiated: false }),
     notifyAutomationEvent: () => {},
     // The retry ladder must stay out of the way: a watchdog failure writes
@@ -158,13 +175,20 @@ function makeHarness(options: { maxConcurrentRuns: number; runWatchdogMs?: numbe
     scheduler,
     records,
     startedRunIds,
+    startedAutomationIds,
+    cancelledSessions,
     settle: (index, outcome) => scheduler.onRunSettled(runIds[index]!, outcome),
     claimClaimed,
+    claimThrows,
     activeRuns: () => (scheduler as unknown as { activeRuns: number }).activeRuns,
     runIds: () => runIds,
     isRunPending: (runId) => scheduler.isRunPending(runId),
     refreshWith: async (automation) => {
       listed = [automation]
+      await scheduler.refreshDefinitions()
+    },
+    refreshAllWith: async (automations) => {
+      listed = automations
       await scheduler.refreshDefinitions()
     },
   }
@@ -213,40 +237,187 @@ describe('POO-503 V1: local concurrency ceiling', () => {
     }
   })
 
-  it('maxConcurrentRuns: 1 — a manual runNow jumps the FIFO queue ahead of a parked trigger dispatch', async () => {
+  it('maxConcurrentRuns: 1 — a manual runNow of task B jumps the FIFO queue ahead of a parked trigger dispatch of task A (A9: two DISTINCT tasks, start order pinned)', async () => {
     const now = Date.now()
     const harness = makeHarness({ maxConcurrentRuns: 1 })
-    const { scheduler } = harness
+    const { scheduler, startedAutomationIds } = harness
+    // Task B is a DIFFERENT automation — the start order must name tasks, not
+    // just count runs (the old same-task shape passed even with the manual
+    // dispatch demoted to the queue tail).
+    const MANUAL_TASK_ID = '77777777-7777-4777-8777-777777777777'
+    try {
+      await harness.refreshAllWith([
+        makeAutomation({ recentRecords: [handledAt(now)] }),
+        makeAutomation({
+          id: MANUAL_TASK_ID,
+          name: '手动那个',
+          trigger: { event: 'labelAdd', labelId: 'lbl-manual-b' },
+        }),
+      ])
+      scheduler.start()
+      await wait(5)
+
+      // Occupy the slot with a manual run of task A.
+      const first = await scheduler.runNow(AUTOMATION_ID)
+      expect(first.accepted).toBe(true)
+
+      // Task A's trigger dispatch parks at the TAIL.
+      await scheduler.onSessionMetadataTransition('sess-src', { addedLabelIds: ['lbl-conc'] })
+      expect(harness.startedRunIds).toHaveLength(1)
+
+      // A manual runNow of task B parks at the HEAD (插队).
+      const manual = await scheduler.runNow(MANUAL_TASK_ID)
+      expect(manual.accepted).toBe(true)
+      expect(harness.startedRunIds).toHaveLength(1)
+
+      // Free the slot: the MANUAL task B starts first…
+      await harness.settle(0, { status: 'ok', sessionId: 'sess-1' })
+      await waitFor(() => startedAutomationIds.length >= 2)
+      expect(startedAutomationIds[1]).toBe(MANUAL_TASK_ID)
+      // …task A's trigger dispatch is still parked.
+      expect(harness.activeRuns()).toBe(1)
+
+      // B settles → task A's trigger dispatch finally starts.
+      await scheduler.onRunSettled(harness.runIds()[1]!, { status: 'ok', sessionId: 'sess-2' })
+      await waitFor(() => startedAutomationIds.length >= 3)
+      expect(startedAutomationIds[2]).toBe(AUTOMATION_ID)
+      expect(harness.activeRuns()).toBe(1)
+      await scheduler.onRunSettled(harness.runIds()[2]!, { status: 'ok', sessionId: 'sess-3' })
+      expect(harness.activeRuns()).toBe(0)
+    } finally {
+      scheduler.stop()
+    }
+  })
+
+  it('A1: a THROWN claim releases the slot — repeated claim errors do not wedge the scheduler', async () => {
+    const now = Date.now()
+    const harness = makeHarness({ maxConcurrentRuns: 2 })
+    const { scheduler, claimThrows } = harness
     try {
       await harness.refreshWith(makeAutomation({ recentRecords: [handledAt(now)] }))
       scheduler.start()
       await wait(5)
 
-      // Occupy the slot with a manual run.
+      // Two claim errors in a row (MAX_CONCURRENT_RUNS = 2): each must free
+      // its slot — two leaked slots used to park every later dispatch until
+      // restart.
+      claimThrows.value = true
       const first = await scheduler.runNow(AUTOMATION_ID)
-      expect(first.accepted).toBe(true)
+      expect(first.accepted).toBe(false)
+      expect(first.reason).toContain('admin unreachable')
+      expect(harness.activeRuns()).toBe(0)
 
-      // A trigger dispatch parks at the TAIL.
+      const second = await scheduler.runNow(AUTOMATION_ID)
+      expect(second.accepted).toBe(false)
+      expect(harness.activeRuns()).toBe(0)
+
+      // The scheduler is alive: the third runNow claims and starts normally.
+      claimThrows.value = false
+      const third = await scheduler.runNow(AUTOMATION_ID)
+      expect(third.accepted).toBe(true)
+      expect(third.sessionId).toBe('sess-1')
+      expect(harness.activeRuns()).toBe(1)
+      await harness.settle(0, { status: 'ok', sessionId: 'sess-1' })
+      expect(harness.activeRuns()).toBe(0)
+    } finally {
+      scheduler.stop()
+    }
+  })
+
+  it('A1: a THROWN claim on a queued manual run still resolves the caller settled promise', async () => {
+    const now = Date.now()
+    const harness = makeHarness({ maxConcurrentRuns: 1 })
+    const { scheduler, claimThrows } = harness
+    try {
+      await harness.refreshWith(makeAutomation({ recentRecords: [handledAt(now)] }))
+      scheduler.start()
+      await wait(5)
+
+      // Hold the only slot, park a manual run (accepted, not started)…
+      const holder = await scheduler.runNow(AUTOMATION_ID)
+      expect(holder.accepted).toBe(true)
+      claimThrows.value = true
+      const parked = await scheduler.runNow(AUTOMATION_ID)
+      expect(parked.accepted).toBe(true)
+      expect(parked.settled).toBeDefined()
+
+      // …then free the slot: the parked run's claim THROWS — the awaiting
+      // caller must learn the run never started (no hanging promise).
+      await harness.settle(0, { status: 'ok', sessionId: 'sess-1' })
+      const settled = await parked.settled!
+      expect(settled.status).toBe('failed')
+      expect(settled.reason).toContain('admin unreachable')
+      expect(harness.activeRuns()).toBe(0)
+    } finally {
+      scheduler.stop()
+    }
+  })
+
+  it('A5: a queued dispatch re-checks its definition AT START — paused while waiting is dropped', async () => {
+    const now = Date.now()
+    const harness = makeHarness({ maxConcurrentRuns: 1 })
+    const { scheduler, startedAutomationIds } = harness
+    try {
+      await harness.refreshWith(makeAutomation({ recentRecords: [handledAt(now)] }))
+      scheduler.start()
+      await wait(5)
+
+      // Hold the only slot.
+      const holder = await scheduler.runNow(AUTOMATION_ID)
+      expect(holder.accepted).toBe(true)
+
+      // A trigger dispatch parks with the definition captured at ENQUEUE time.
       await scheduler.onSessionMetadataTransition('sess-src', { addedLabelIds: ['lbl-conc'] })
       expect(harness.startedRunIds).toHaveLength(1)
 
-      // A manual runNow parks at the HEAD (插队).
-      const manual = await scheduler.runNow(AUTOMATION_ID)
-      expect(manual.accepted).toBe(true)
-      expect(harness.startedRunIds).toHaveLength(1)
+      // While parked, the task is paused.
+      await harness.refreshWith(makeAutomation({ recentRecords: [handledAt(now)], pausedReason: 'consecutiveFailures' }))
 
-      // Free the slot: the MANUAL run starts first…
+      // The slot frees: the parked dispatch must NOT claim/start a paused task.
       await harness.settle(0, { status: 'ok', sessionId: 'sess-1' })
-      await waitFor(() => harness.startedRunIds.length >= 2)
-      // …the trigger dispatch is still parked.
-      expect(harness.activeRuns()).toBe(1)
-
-      // The manual run settles → the trigger dispatch finally starts.
-      await scheduler.onRunSettled(harness.runIds()[1]!, { status: 'ok', sessionId: 'sess-2' })
-      await waitFor(() => harness.startedRunIds.length >= 3)
-      expect(harness.activeRuns()).toBe(1)
-      await scheduler.onRunSettled(harness.runIds()[2]!, { status: 'ok', sessionId: 'sess-3' })
+      await wait(30)
+      expect(startedAutomationIds).toEqual([AUTOMATION_ID])
       expect(harness.activeRuns()).toBe(0)
+      // No claim left the machine for the dropped dispatch (two claims total:
+      // the holder's start + nothing else — the claim mock counts via records
+      // absence; startedRunIds is the observable).
+      expect(harness.startedRunIds).toHaveLength(1)
+    } finally {
+      scheduler.stop()
+    }
+  })
+
+  it('A6 L1: the watchdog timeout is FINAL — no retry, and the run session turn is cancelled for reclaim', async () => {
+    const now = Date.now()
+    const harness = makeHarness({ maxConcurrentRuns: 2, runWatchdogMs: 40 })
+    const { scheduler, records, cancelledSessions } = harness
+    // A SHORT ladder proves the timeout no longer walks it (the pre-L1 retry
+    // fired twice within this window and left 3 concurrent run sessions).
+    ;(scheduler as unknown as { deps: ProjectAutomationSchedulerDeps }).deps.retryDelaysMs = [5, 5]
+    try {
+      await harness.refreshWith(makeAutomation({ recentRecords: [handledAt(now)] }))
+      scheduler.start()
+      await wait(5)
+
+      const wedged = await scheduler.runNow(AUTOMATION_ID)
+      expect(wedged.accepted).toBe(true)
+      expect(harness.isRunPending(harness.runIds()[0]!)).toBe(true)
+
+      // No settlement arrives — the watchdog does it at 40 ms, as the FINAL
+      // state of this occurrence.
+      const settled = await wedged.settled!
+      expect(settled.status).toBe('failed')
+      expect(settled.reason).toBe('运行超时未结束')
+      await waitFor(() => records.length >= 1)
+      expect(records[0]!.input.status).toBe('failed')
+      expect(records[0]!.input.reason).toBe('运行超时未结束')
+      // The run session's live turn is silently cancelled (subprocess reclaim).
+      expect(cancelledSessions).toEqual(['sess-1'])
+      // No retry fires (the 5 ms ladder would have fired twice here).
+      await wait(40)
+      expect(harness.startedRunIds).toHaveLength(1)
+      expect(harness.activeRuns()).toBe(0)
+      expect(harness.isRunPending(harness.runIds()[0]!)).toBe(false)
     } finally {
       scheduler.stop()
     }

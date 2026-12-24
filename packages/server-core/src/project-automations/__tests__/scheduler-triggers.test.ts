@@ -3,9 +3,15 @@ import { describe, expect, it, mock } from 'bun:test'
 // The definition refresh walks the signed-in account's projects through the
 // pm project-members service — a live service with its own platform deps.
 // The isolated harness pins it to ONE project (same seams as production).
+// The A3 cases flip `spacesFailure.active` to reproduce the enumeration
+// failure (network error → 「没有项目」) behind the same seam.
+const spacesFailure = { active: false }
 mock.module('../../project-members/service', () => ({
   pmListProjects: async () => ({ projects: [{ id: 'prj_trg' }] }),
-  pmListProductSpacesR3: async () => ({ enterpriseSummaries: [], spaces: { personalProductSpaceId: 'space-personal' } }),
+  pmListProductSpacesR3: async () => {
+    if (spacesFailure.active) throw new Error('list spaces failed: admin unreachable (simulated)')
+    return { enterpriseSummaries: [], spaces: { personalProductSpaceId: 'space-personal' } }
+  },
 }))
 
 import { ProjectAutomationScheduler, type ProjectAutomationSchedulerDeps } from '../scheduler'
@@ -113,6 +119,8 @@ function makeHarness(): Harness {
 }
 
 const stop = (harness: Harness) => harness.scheduler.stop()
+
+const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
 
 describe('POO-503 labelAdd transitions (变化才触发)', () => {
   it('one transition dispatches exactly once; the label merely remaining does not re-fire', async () => {
@@ -339,7 +347,7 @@ describe('POO-503 M4: the cold window — edge triggers before the first refresh
     }
   })
 
-  it('the cold-window queue is bounded (100) — the oldest transition is dropped', async () => {
+  it('the cold-window queue is bounded (100) — the OLDEST transitions are dropped, the newest 100 kept in order (A9)', async () => {
     const harness = makeGatedHarness()
     const { scheduler } = harness
     try {
@@ -347,8 +355,156 @@ describe('POO-503 M4: the cold window — edge triggers before the first refresh
       for (let i = 0; i < 105; i++) {
         await scheduler.onSessionMetadataTransition(`sess-${i}`, { addedLabelIds: [`lbl-${i}`] })
       }
-      expect(harness.coldQueueDepth()).toBe(100)
+      const queue = (scheduler as unknown as { coldWindowTransitions: Array<{ sessionId: string }> }).coldWindowTransitions
+      expect(queue).toHaveLength(100)
+      // Pin WHICH end was dropped: sess-0..4 (oldest) are gone, sess-5..104
+      // (newest) survive in arrival order — dropping the NEWEST end instead
+      // must fail here.
+      expect(queue[0]!.sessionId).toBe('sess-5')
+      expect(queue[queue.length - 1]!.sessionId).toBe('sess-104')
+      expect(queue.map((entry) => entry.sessionId)).toEqual(
+        Array.from({ length: 100 }, (_, i) => `sess-${i + 5}`),
+      )
     } finally {
+      harness.scheduler.stop()
+    }
+  })
+})
+
+describe('POO-503 A3: the cold window ends at the first SUCCESSFUL refresh', () => {
+  /** A harness whose enumeration can fail (the spaces list throws), whose
+   * account can be absent, and whose executeRun records the makeup flag. */
+  function makeColdHarness(options: { accountReady?: boolean } = {}): {
+    scheduler: ProjectAutomationScheduler
+    runSessionIds: string[]
+    makeupOfs: Array<string | undefined>
+    setSessionContext(sessionId: string, context: { projectId?: string; automationInitiated: boolean } | null): void
+    setListed(automations: ProjectAutomationWithRecords[]): void
+    setAccountReady(ready: boolean): void
+  } {
+    const runSessionIds: string[] = []
+    const makeupOfs: Array<string | undefined> = []
+    const contexts = new Map<string, { projectId?: string; automationInitiated: boolean } | null>()
+    const accountReady = { value: options.accountReady ?? true }
+    let listed: ProjectAutomationWithRecords[] = []
+
+    const admin = {
+      listProjectAutomations: async () => ({
+        contractVersion: 1,
+        projectId: PROJECT_ID,
+        revision: 'rev',
+        automations: listed,
+      }),
+      claimProjectAutomationRun: async () => ({
+        contractVersion: 1,
+        automationId: '22222222-2222-4222-8222-222222222222',
+        scheduledTs: new Date().toISOString(),
+        claimed: true,
+      }),
+      appendProjectAutomationRecord: async (_projectId: string, automationId: string, input: AppendAutomationRunRecordInput) => ({
+        contractVersion: 1,
+        automationId,
+        record: { id: `record-${input.ts}`, automationId, createdAt: new Date().toISOString() },
+        automation: { ...(listed[0] ?? makeAutomation()), pausedReason: null },
+      }),
+    } as unknown as ProjectAutomationsAdmin
+
+    const scheduler = new ProjectAutomationScheduler({
+      getAdmin: () => admin,
+      getAccountId: () => (accountReady.value ? ACCOUNT : null),
+      getDevice: () => 'device-a',
+      executeRun: async ({ makeupOf }) => {
+        runSessionIds.push(`sess-${runSessionIds.length + 1}`)
+        makeupOfs.push(makeupOf)
+        return { sessionId: runSessionIds[runSessionIds.length - 1]! }
+      },
+      getSessionContext: (sessionId) => contexts.get(sessionId) ?? null,
+      notifyAutomationEvent: () => {},
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+    })
+    scheduler.start()
+    return {
+      scheduler,
+      runSessionIds,
+      makeupOfs,
+      setSessionContext: (sessionId, context) => { contexts.set(sessionId, context) },
+      setListed: (automations) => { listed = automations },
+      setAccountReady: (ready) => { accountReady.value = ready },
+    }
+  }
+
+  /** Asia/Shanghai HH:mm of `ms` (unpadded hour — the schedule copy shape). */
+  function shanghaiHhMm(ms: number): string {
+    const shifted = new Date(ms + 8 * 60 * 60 * 1000)
+    return `${shifted.getUTCHours()}:${String(shifted.getUTCMinutes()).padStart(2, '0')}`
+  }
+
+  it('edges that fire while the project enumeration fails are KEPT and replay once the refresh succeeds', async () => {
+    spacesFailure.active = true
+    const harness = makeColdHarness()
+    const { scheduler, runSessionIds } = harness
+    try {
+      // The first refresh fails → the trigger path stays cold.
+      await scheduler.refreshDefinitions()
+      harness.setSessionContext('sess-cold-net', { projectId: PROJECT_ID, automationInitiated: false })
+      await scheduler.onSessionMetadataTransition('sess-cold-net', { addedLabelIds: [LABEL_ID] })
+      expect(runSessionIds).toHaveLength(0)
+
+      // The enumeration recovers → the refresh succeeds → the parked edge
+      // replays and dispatches.
+      spacesFailure.active = false
+      harness.setListed([makeAutomation()])
+      await scheduler.refreshDefinitions()
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      expect(runSessionIds).toHaveLength(1)
+    } finally {
+      spacesFailure.active = false
+      harness.scheduler.stop()
+    }
+  })
+
+  it('edges that fire while signed out park and replay once the account is ready', async () => {
+    // The account is absent FROM START — the launch refresh fails and the
+    // cold window stays open across the signed-out stretch.
+    const harness = makeColdHarness({ accountReady: false })
+    const { scheduler, runSessionIds, setAccountReady } = harness
+    try {
+      setAccountReady(false)
+      await scheduler.refreshDefinitions()
+      harness.setSessionContext('sess-cold-acct', { projectId: PROJECT_ID, automationInitiated: false })
+      await scheduler.onSessionMetadataTransition('sess-cold-acct', { addedLabelIds: [LABEL_ID] })
+      expect(runSessionIds).toHaveLength(0)
+
+      setAccountReady(true)
+      harness.setListed([makeAutomation()])
+      await scheduler.refreshDefinitions()
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      expect(runSessionIds).toHaveLength(1)
+    } finally {
+      harness.scheduler.stop()
+    }
+  })
+
+  it('the startup catch-up runs after the first SUCCESSFUL refresh — an empty first pass neither runs it nor blocks it', async () => {
+    spacesFailure.active = true
+    const harness = makeColdHarness()
+    const { scheduler, makeupOfs, setListed } = harness
+    try {
+      // The launch refresh fails (empty cache): no catch-up now.
+      await wait(20)
+      expect(makeupOfs).toHaveLength(0)
+
+      // The enumeration recovers; the cache then holds a scheduled task with
+      // a MISSED occurrence and no records — the first SUCCESS owns catch-up.
+      spacesFailure.active = false
+      const missedWall = shanghaiHhMm(Date.now() - 90_000)
+      setListed([makeAutomation({ kind: 'scheduled', schedule: { freq: 'daily', time: missedWall }, trigger: null })])
+      await scheduler.refreshDefinitions()
+      await wait(30)
+      expect(makeupOfs).toHaveLength(1)
+      expect(makeupOfs[0]).toBeDefined()
+    } finally {
+      spacesFailure.active = false
       harness.scheduler.stop()
     }
   })

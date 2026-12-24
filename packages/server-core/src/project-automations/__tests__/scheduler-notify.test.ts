@@ -439,7 +439,9 @@ describe('PA-NOTIFY manual runNow pre-run failure stays off the failure bell', (
     try {
       await harness.refreshWith(makeAutomation())
       const outcome = await scheduler.runNow(AUTOMATION_ID)
-      expect(outcome.accepted).toBe(true)
+      // A7/N3: a pre-run failure did NOT start — accepted:false with the
+      // reason (the record and the pause bell below are unchanged).
+      expect(outcome.accepted).toBe(false)
       expect(records).toHaveLength(1)
       expect(records[0]!.input.status).toBe('failed')
       // No 'runFailed' row — the clicker is watching and the host toasts.
