@@ -178,30 +178,139 @@ describe('POO-503 kickoff settlement contract', () => {
     expect(stub.pending.has('pa-run-rej')).toBe(false)
   })
 
-  it('a turn that ended without settlement + user stop → skipped (no failure)', async () => {
-    let releaseSend!: () => void
-    const sendGate = new Promise<void>((resolve) => { releaseSend = resolve })
+  /** The real-chain send shape: a live turn the stop can cancel; the send's
+   * exit reaches the SAME settlement hook the production chat loop calls
+   * (cancelProcessing → generator drain → onProcessingStopped). */
+  function installLiveTurnSend(): void {
     ;(sm as unknown as { sendMessage: (...args: unknown[]) => Promise<void> }).sendMessage =
       async (sessionId: unknown) => {
-        // The user stopped: the settlement captured stopRequested=true into
-        // lastTurnUserStopped (the send's own settlement hook is stubbed out
-        // here, so the field is set the way onProcessingStopped leaves it).
         const managed = (sm as unknown as { sessions: Map<string, ManagedRecord> }).sessions.get(sessionId as string)
-        if (managed) managed.lastTurnUserStopped = true
-        await sendGate
+        if (!managed) return
+        ;(managed as unknown as { isProcessing: boolean }).isProcessing = true
+        ;(managed as unknown as { agent: unknown }).agent = { forceAbort: () => {} }
+        // The turn drains shortly after the stop request (the real abort
+        // pulls the generator to its exit).
+        const startedAt = Date.now()
+        while (!(managed as unknown as { stopRequested?: boolean }).stopRequested && Date.now() - startedAt < 2_000) {
+          await wait(5)
+        }
+        await (sm as unknown as {
+          onProcessingStopped(sessionId: string, reason: 'complete' | 'interrupted' | 'error' | 'timeout'): Promise<void>
+        }).onProcessingStopped(sessionId as string, 'interrupted')
       }
+  }
+
+  it('A2-a: a USER stop (cancelProcessing silent=false) through the REAL cancel chain settles skipped', async () => {
+    installLiveTurnSend()
 
     stub.pending.add('pa-run-stop')
     const { sessionId } = await kickoff('pa-run-stop')
+    expect(createdManaged(sessionId).isProcessing).toBe(true)
+    // The RPC STOP shape: NOT silent — only this counts as a manual stop.
+    await sm.cancelProcessing(sessionId, false)
+    await wait(20)
     expect(createdManaged(sessionId).lastTurnUserStopped).toBe(true)
-    releaseSend()
-    await wait(10)
     expect(stub.settlements).toHaveLength(1)
     expect(stub.settlements[0]).toMatchObject({
       runId: 'pa-run-stop',
-      outcome: { status: 'skipped', reason: '这次运行被手动停止' },
+      outcome: { status: 'skipped', reason: '这次运行被手动停止', sessionId },
     })
     expect(stub.pending.has('pa-run-stop')).toBe(false)
+  })
+
+  it('A2-b: the no-motion SILENT cancel + replay is NOT a manual stop — the first stop does not settle and the replay settles ok with the real result', async () => {
+    let sendCall = 0
+    ;(sm as unknown as { sendMessage: (...args: unknown[]) => Promise<void> }).sendMessage =
+      async (sessionId: unknown) => {
+        sendCall += 1
+        const managed = (sm as unknown as { sessions: Map<string, ManagedRecord> }).sessions.get(sessionId as string)!
+        ;(managed as unknown as { isProcessing: boolean }).isProcessing = true
+        ;(managed as unknown as { agent: unknown }).agent = { forceAbort: () => {} }
+        if (sendCall === 1) {
+          // Turn 1 wedges and exits when the (silent) stop request lands.
+          const startedAt = Date.now()
+          while (!(managed as unknown as { stopRequested?: boolean }).stopRequested && Date.now() - startedAt < 2_000) {
+            await wait(5)
+          }
+          await (sm as unknown as {
+            onProcessingStopped(sessionId: string, reason: 'complete' | 'interrupted' | 'error' | 'timeout'): Promise<void>
+          }).onProcessingStopped(sessionId as string, 'interrupted')
+          return
+        }
+        // Turn 2 (the replay) runs the SAME work to completion.
+        ;(managed.messages as unknown as Array<Record<string, unknown>>).push({
+          id: `assistant-final-${sendCall}`,
+          role: 'assistant',
+          content: '重放跑完的真实终稿',
+          timestamp: Date.now(),
+        })
+        await (sm as unknown as {
+          onProcessingStopped(sessionId: string, reason: 'complete' | 'interrupted' | 'error' | 'timeout'): Promise<void>
+        }).onProcessingStopped(sessionId as string, 'complete')
+      }
+
+    stub.pending.add('pa-run-replay')
+    const { sessionId } = await kickoff('pa-run-replay')
+    // The no-motion watchdog's exact call: silent, queue-preserving…
+    await sm.cancelProcessing(sessionId, true, { preserveQueuedMessages: true, restoreWasInterrupted: true })
+    // …then the SAME message is unshifted at the queue FRONT for the replay.
+    ;(createdManaged(sessionId) as unknown as { messageQueue: Array<{ message: string; source?: string }> }).messageQueue.unshift({
+      message: 'make the weekly report',
+      source: 'no-motion-resend',
+    })
+    // Turn 1 exits → step 5 replays the entry → turn 2 completes and settles.
+    await wait(40)
+    expect(stub.settlements).toHaveLength(1)
+    expect(stub.settlements[0]).toMatchObject({
+      runId: 'pa-run-replay',
+      outcome: { status: 'ok', finalText: '重放跑完的真实终稿', sessionId },
+    })
+    // NOT a skipped/failure row with a stop reason.
+    expect(stub.settlements[0]!.outcome.reason).toBeUndefined()
+    expect(stub.pending.has('pa-run-replay')).toBe(false)
+  })
+
+  it('A2-c: cancelAllProcessing (silent) is not a manual stop — the run settles failed, not skipped', async () => {
+    installLiveTurnSend()
+
+    stub.pending.add('pa-run-all')
+    const { sessionId } = await kickoff('pa-run-all')
+    await wait(20)
+    await sm.cancelAllProcessing()
+    await wait(20)
+    expect(createdManaged(sessionId).lastTurnUserStopped).toBe(false)
+    expect(stub.settlements).toHaveLength(1)
+    expect(stub.settlements[0]).toMatchObject({
+      runId: 'pa-run-all',
+      outcome: { status: 'failed', reason: '这次运行没有跑完（没有留下结果）' },
+    })
+  })
+
+  it('A2-d: a turn that ends without settlement and WITHOUT a user stop settles failed through the turn-end fallback', async () => {
+    // complete-with-no-new-final-message: the send "finished" but the
+    // settlement hook saw neither turnDone nor turnFailed — the leak the M5
+    // review flagged, now owned by the turn-end fallback.
+    ;(sm as unknown as { sendMessage: (...args: unknown[]) => Promise<void> }).sendMessage =
+      async (sessionId: unknown) => {
+        const managed = (sm as unknown as { sessions: Map<string, ManagedRecord> }).sessions.get(sessionId as string)
+        if (!managed) return
+        ;(managed as unknown as { isProcessing: boolean }).isProcessing = true
+        ;(managed as unknown as { agent: unknown }).agent = { forceAbort: () => {} }
+        await wait(15)
+        await (sm as unknown as {
+          onProcessingStopped(sessionId: string, reason: 'complete' | 'interrupted' | 'error' | 'timeout'): Promise<void>
+        }).onProcessingStopped(sessionId as string, 'complete')
+      }
+
+    stub.pending.add('pa-run-nostop')
+    const { sessionId } = await kickoff('pa-run-nostop')
+    void sessionId
+    await wait(30)
+    expect(stub.settlements).toHaveLength(1)
+    expect(stub.settlements[0]).toMatchObject({
+      runId: 'pa-run-nostop',
+      outcome: { status: 'failed', reason: '这次运行没有跑完（没有留下结果）' },
+    })
   })
 
   it('a turn that ended without settlement (no user stop) → failed with the honest reason', async () => {

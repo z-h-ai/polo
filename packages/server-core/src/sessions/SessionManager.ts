@@ -1262,6 +1262,16 @@ interface ManagedSession {
   /** Set when user requests stop - allows event loop to drain before clearing isProcessing */
   stopRequested?: boolean
   /**
+   * POO-503 (审查 A2): THIS stop was the USER's (a non-silent cancelProcessing —
+   * only the RPC STOP handlers pass silent=false). `stopRequested` is armed by
+   * every cancel (the internal silent ones included: no-motion watchdog,
+   * cancelAllProcessing, goal/plan pauses), so it cannot tell a manual stop
+   * from an internal one — this marker can. Consumed by onProcessingStopped
+   * into `lastTurnUserStopped`; cleared with stopRequested at the settlement.
+   * Ephemeral — per-turn, never persisted.
+   */
+  userStopRequested?: boolean
+  /**
    * POO-439: title generation deferred OFF the send path. sendMessage only
    * registers the pending generation; the first streamed text of the turn
    * (or, when the turn never streams text, the turn's end in
@@ -1663,13 +1673,12 @@ interface ManagedSession {
   // Ephemeral — not persisted to disk. Cleared after one-shot injection.
   wasInterrupted?: boolean
   /**
-   * POO-503 (审查 M5): whether THIS turn's processing-stop was a user stop.
-   * Captured in onProcessingStopped from the same `stopRequested` read the
-   * settlement's `wasStopRequested` uses — `stopRequested` itself is reset
-   * right after that capture, so the project-automation kickoff fallback
-   * (running after the send settles) reads this field instead to classify an
-   * unsettled run as 'skipped' (user stopped it) rather than 'failed'.
-   * Ephemeral — per-turn, like wasInterrupted.
+   * POO-503 (审查 M5/A2): whether THIS turn's processing-stop was a USER
+   * stop. Captured in onProcessingStopped from `wasStopRequested &&
+   * userStopRequested` — only a non-silent cancel (the RPC STOP handlers)
+   * counts; the internal silent cancels (no-motion watchdog replay,
+   * cancelAllProcessing, goal/plan pauses) arm `stopRequested` too and must
+   * not read as manual stops. Ephemeral — per-turn, like wasInterrupted.
    */
   lastTurnUserStopped?: boolean
   /**
@@ -4236,6 +4245,15 @@ export class SessionManager implements ISessionManager {
           sessionLog.warn('[ProjectAutomations] automation event notify failed:', error)
         }
       },
+      // POO-503 (审查 A6/L1): when the watchdog settles a run out-of-band
+      // (timeout = final), its run session's live turn is cancelled silently
+      // so the pi-worker subprocess tree is reclaimed instead of running on
+      // with nobody waiting on the result.
+      cancelRunSessionTurn: (sessionId) => {
+        void this.cancelProcessing(sessionId, true).catch((error) => {
+          sessionLog.warn(`[ProjectAutomations] watchdog turn cancel failed for ${sessionId}:`, error)
+        })
+      },
       logger: sessionLog,
     })
     this.projectAutomationScheduler.start()
@@ -4283,20 +4301,24 @@ export class SessionManager implements ISessionManager {
       if (/pauto_validation_error|validation/i.test(message)) return '任务设置有缺漏：定时任务要给时间（freq+time，周/月还要 weekdays/monthDay），触发任务要给 event 和对应的标签或状态'
       return `任务没有成功：${message.slice(0, 160)}`
     }
-    /** POO-503 (审查 M4c/L5): refresh the scheduler's definition cache and
-     * WAIT for it — the fire-and-forget `void` refresh raced runNow's own
-     * cache-miss refresh (double network fan-out, errors swallowed). A failed
-     * refresh is logged and swallowed here: the write already succeeded and
-     * runNow re-checks the cache itself. */
-    const refreshSchedulerDefinitions = async (): Promise<void> => {
+    /** POO-503 (审查 A4): join the written definition into the scheduler's
+     * cache DIRECTLY from the mutation response — zero network, instead of
+     * the full 1 + spaces + projects refresh fan-out (20 s per hop) that used
+     * to sit between a successful write and the tool's reply. The periodic
+     * refresh stays the safety net. */
+    const upsertSchedulerDefinition = (automation: import('@polo-ai/shared/admin/project-automations-contract').ProjectAutomationWithRecords | import('@polo-ai/shared/admin/project-automations-contract').ProjectAutomation): void => {
       const scheduler = this.projectAutomationScheduler
       if (!scheduler) return
       try {
-        await scheduler.refreshDefinitions()
+        scheduler.upsertDefinition(automation)
       } catch (error) {
-        sessionLog.warn('[ProjectAutomations] scheduler definition refresh failed:', error)
+        sessionLog.warn('[ProjectAutomations] scheduler definition upsert failed:', error)
       }
     }
+    /** POO-503 (审查 A7/N4): '' is no result — an empty text must not ride
+     * back as an empty line to the model or the record. */
+    const nonEmptyText = (value: string | undefined): string | undefined =>
+      value && value.trim().length > 0 ? value : undefined
     return {
       create: async ({ projectId, input }) => {
         if (projectId !== sessionProjectId) {
@@ -4308,11 +4330,11 @@ export class SessionManager implements ISessionManager {
         }
         try {
           const response = await resolveProjectAutomationsAdmin().createProjectAutomation(projectId, parsed.data)
-          // POO-503 (审查 M4c): the new definition joins the scheduler's cache
-          // right away — awaited, so the runNow below hits the warm cache
-          // instead of fanning out its own refresh (and the next label/status
-          // trigger doesn't wait out the 60 s cycle either).
-          await refreshSchedulerDefinitions()
+          // POO-503 (审查 A4): the new definition joins the scheduler's cache
+          // from the response itself — no refresh fan-out, so the reply never
+          // waits on the network and a refresh failure cannot hold the
+          // writeback hostage. runNow below reads the warm cache.
+          upsertSchedulerDefinition(response.automation)
           // 第一跑当场发生（spec §3 step 3）：创建成功且默认开启时立即 runNow。
           // 这里等的是「第一次试做的结果」（不是整轮对话），结果原话回给模型，
           // 由模型在对话里告诉用户第一次做得怎么样。
@@ -4324,18 +4346,24 @@ export class SessionManager implements ISessionManager {
               if (outcome.accepted && outcome.settled) {
                 // POO-503 (审查 M3): `settled` now rides EVERY accepted runNow
                 // — including a failure before the session ever existed
-                // (policy rejection, no workspace, createSession throw), which
-                // previously came back as a false 「第一次已经在跑」. The ONLY
-                // way to `pending: true` is the 10-minute wait cap.
+                // (policy rejection, no workspace, createSession throw). The
+                // ONLY way to `pending: true` is the 10-minute wait cap.
+                // POO-503 (审查 A7/N3): a settled non-ok outcome WITHOUT a
+                // session never started — report started:false + the reason,
+                // never a bogus 「已经在跑」.
                 const { outcome: settled, timedOut } = await waitForFirstRunOutcome(outcome.settled, firstRunWaitMs)
                 const sessionId = settled?.sessionId ?? outcome.sessionId
                 firstRun = timedOut || !settled
                   ? { started: true, sessionId, pending: true }
                   : settled.status === 'ok'
-                    ? { started: true, sessionId, result: settled.finalText ?? settled.summary }
-                    // failed AND skipped (审查 M5: a manually stopped first run
-                    // is 没做成 too — the model reports the reason either way).
-                    : { started: true, sessionId, reason: settled.reason ?? '第一次没做成' }
+                    ? { started: true, sessionId, result: nonEmptyText(settled.finalText) ?? nonEmptyText(settled.summary) }
+                    : sessionId
+                    // failed AND skipped WITH a session (审查 M5: a manually
+                    // stopped first run is 没做成 too — the model reports the
+                    // reason either way).
+                    ? { started: true, sessionId, reason: nonEmptyText(settled.reason) ?? '第一次没做成' }
+                    // …and without a session the run never started.
+                    : { started: false, reason: nonEmptyText(settled.reason) ?? '第一次没能开始' }
               } else {
                 firstRun = outcome.accepted
                   ? { started: true, sessionId: outcome.sessionId }
@@ -4361,10 +4389,10 @@ export class SessionManager implements ISessionManager {
         }
         try {
           const response = await resolveProjectAutomationsAdmin().updateProjectAutomation(projectId, automationId, parsed.data)
-          // POO-503 (审查 M4c): the edited definition joins the scheduler's
-          // cache right away — awaited (single refresh, errors logged) instead
-          // of a fire-and-forget duplicate of runNow's own.
-          await refreshSchedulerDefinitions()
+          // POO-503 (审查 A4): the edited definition (pause/resume included —
+          // automations_set_enabled rides this path) joins the cache from the
+          // response, with the same zero-network rule as create.
+          upsertSchedulerDefinition(response.automation)
           return { ok: true, automation: summarize(response.automation) }
         } catch (error) {
           sessionLog.warn('[ProjectAutomations] chat update failed:', error)
@@ -16133,6 +16161,14 @@ export class SessionManager implements ISessionManager {
     // Signal intent to stop - let the event loop drain remaining events before clearing isProcessing
     // This prevents losing in-flight messages after soft interrupt
     managed.stopRequested = true
+    // POO-503 (审查 A2): only a NON-silent stop is the user's. SessionManager
+    // internals always cancel silently (no-motion watchdog replay,
+    // cancelAllProcessing, goal/plan pauses) — branding those turns as
+    // 「手动停止」 misclassifies them downstream (the PA run settlement wrote
+    // skipped over a replay that was still producing the real result).
+    if (!silent) {
+      managed.userStopRequested = true
+    }
 
     // Track interruption so the next user message gets a context note
     // telling the LLM the previous response was cut short.
@@ -16975,13 +17011,20 @@ export class SessionManager implements ISessionManager {
     // request was still armed (cancelProcessing arms it, including the 5s
     // fallback; the typed_error death path leaves it false).
     const wasStopRequested = managed.stopRequested
-    // POO-503 (审查 M5): re-expose the settlement's own stop fact under a
-    // field that outlives the reset below — the PA kickoff fallback
-    // classifies an unsettled run AFTER the send resolves and can no longer
-    // see `stopRequested`.
-    managed.lastTurnUserStopped = wasStopRequested
+    // POO-503 (审查 A2): a stop is only a USER stop when BOTH the request was
+    // armed AND the cancel came from the user (non-silent). Internal silent
+    // cancels arm `stopRequested` too — counting them as manual stops
+    // misclassified PA runs (a no-motion replay lost its real result to a
+    // bogus skipped row).
+    const wasUserStop = wasStopRequested && managed.userStopRequested === true
+    // POO-503 (审查 M5/A2): re-expose the settlement's own stop fact under a
+    // field that outlives the reset below — the PA run settlement and the
+    // kickoff fallback classify an unsettled run after the send resolves and
+    // can no longer see `stopRequested`.
+    managed.lastTurnUserStopped = wasUserStop
     this.setProcessing(managed, false)
     managed.stopRequested = false  // Reset for next turn
+    managed.userStopRequested = false
     // POO-479 unit 4: the no-motion watch dies with the turn (the finally in
     // send disarms too — this covers every other exit). A COMPLETED turn
     // releases the one-silent-replay budget (the message was answered); the
@@ -17113,10 +17156,13 @@ export class SessionManager implements ISessionManager {
           ? this.buildDoneFresh(managed, currentFinalMessageId!)
           : this.buildFailedFresh(managed)
         const paFinalText = turnDone ? this.buildRunFinalText(managed) : undefined
+        // POO-503 (审查 A7/N4): '' is no text — an empty final must not ride
+        // back as an empty-string result (the record would show an empty line).
+        const paHasFinalText = !!paFinalText && paFinalText.trim().length > 0
         void this.projectAutomationScheduler.onRunSettled(paRunId, {
           status: turnFailed ? 'failed' : 'ok',
           summary: paFresh.summary,
-          ...(paFinalText !== undefined ? { finalText: paFinalText } : {}),
+          ...(paHasFinalText ? { finalText: paFinalText } : {}),
           reason: turnFailed ? paFresh.summary : undefined,
           sessionId: managed.id,
         })
@@ -17205,6 +17251,36 @@ export class SessionManager implements ISessionManager {
       managed.pendingExternalMetadata = undefined
       sessionLog.info(`Applying deferred external metadata for session ${sessionId} after processing stop`)
       this.applyExternalSessionMetadata(managed, pendingHeader)
+    }
+
+    // 4.5 POO-503 (审查 A2): the PA kickoff fallback — a run the settlement
+    // hook never reached (neither turnDone nor turnFailed: a user stop, a
+    // complete-with-no-new-final-message, an internal silent cancel) settles
+    // HERE, at the turn's own end, instead of on the send promise's
+    // microtask order. Guards:
+    // - isRunPending: the real settlement above deletes the entry first —
+    //   idempotent against it;
+    // - queue EMPTY: a queued hand-off continues the run's work (the no-motion
+    //   watchdog's silent REPLAY of the same message sits at the queue front,
+    //   any queued message follows) — its own turn end settles the run with
+    //   the REAL result, so this stop must not pre-empt it (the A2 bug: the
+    //   silent-cancel replay used to be misread as a manual stop and the
+    //   replay's real result was dropped);
+    // - classification via wasUserStop (A2): only a non-silent cancel is a
+    //   manual stop → skipped (no retry, no failure count); every internal
+    //   cancel (no-motion watchdog, cancelAllProcessing, goal/plan pauses)
+    //   and every non-user-stop non-settlement end → failed with the honest
+    //   reason (the scheduler's retry ladder takes over from there).
+    const paFallbackRunId = managed.triggeredBy?.automationRunId
+    const paScheduler = this.projectAutomationScheduler
+    if (
+      paFallbackRunId
+      && managed.messageQueue.length === 0
+      && paScheduler?.isRunPending(paFallbackRunId)
+    ) {
+      void paScheduler.onRunSettled(paFallbackRunId, wasUserStop
+        ? { status: 'skipped', reason: '这次运行被手动停止', sessionId: managed.id }
+        : { status: 'failed', reason: '这次运行没有跑完（没有留下结果）', sessionId: managed.id })
     }
 
     // 5. Check queue and process or complete
@@ -22418,29 +22494,32 @@ export class SessionManager implements ISessionManager {
           })
         }
       })
-      // POO-503 (审查 M5): 兜底结算 — not every turn reaches the settlement
-      // hook (it fires on turnDone/turnFailed only): a user-manual stop, a
-      // 'complete' with no new final message, or the session deleted before
-      // the send began all leave the run in `pending` forever — the waiting
-      // facade burns its 10-minute cap and reports a bogus 「已经在跑」. When
-      // the send settles (resolve OR reject) and the run is STILL pending,
-      // settle it here: a user stop → skipped (no retry, no failure count),
-      // anything else → failed with an honest reason. Idempotent by runId:
-      // when the normal settlement already deleted the pending entry (or the
-      // rejection settlement above did), this is a no-op. The stop check
-      // reads the SAME field the settlement's wasStopRequested captured
-      // (stopRequested itself is reset during settlement).
+      // POO-503 (审查 A2): last-resort settle for a send that resolved
+      // WITHOUT ever starting a turn (the deletion tombstone / a refused
+      // internal send return before any processing, so no onProcessingStopped
+      // ever fires to run the turn-end fallback). A live turn or a queued
+      // hand-off (the no-motion silent replay) keeps the run pending — the
+      // turn-end fallback in onProcessingStopped owns those, and firing here
+      // would drop the replay's real result. The check rides setImmediate so
+      // it lands AFTER the queue-drain's own setImmediate (step 5 queued it
+      // while the turn was still exiting): by then the replayed send has
+      // flipped isProcessing and this no-ops. Never classifies as a manual
+      // stop: a user stop always goes through onProcessingStopped.
       if (automationRunId && this.projectAutomationScheduler) {
         const scheduler = this.projectAutomationScheduler
         void sending.then(
           () => {},
           () => {}, // the rejection settlement above owns this path
         ).then(() => {
-          if (!scheduler.isRunPending(automationRunId)) return
-          const stopped = managed?.lastTurnUserStopped === true
-          void scheduler.onRunSettled(automationRunId, stopped
-            ? { status: 'skipped', reason: '这次运行被手动停止', sessionId: session.id }
-            : { status: 'failed', reason: '这次运行没有跑完（没有留下结果）', sessionId: session.id })
+          setImmediate(() => {
+            if (managed?.isProcessing || (managed?.messageQueue.length ?? 0) > 0) return
+            if (!scheduler.isRunPending(automationRunId)) return
+            void scheduler.onRunSettled(automationRunId, {
+              status: 'failed',
+              reason: '这次运行没有跑完（没有留下结果）',
+              sessionId: session.id,
+            })
+          })
         })
       }
     } else {

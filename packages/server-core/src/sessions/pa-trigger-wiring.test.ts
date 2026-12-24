@@ -69,19 +69,27 @@ describe('POO-503: the five in-memory mutation points feed the PA trigger path (
     expect(source).toContain('RUN_FINAL_TEXT_MAX = 8000')
     expect(source).toContain('…（内容较长，完整结果在这次运行的对话里）')
     // The outcome handed to the scheduler includes the finalText field when
-    // the turn is done.
-    expect(source).toContain('...(paFinalText !== undefined ? { finalText: paFinalText } : {})')
+    // the turn is done — and an EMPTY text normalizes away (A7/N4).
+    expect(source).toContain('...(paHasFinalText ? { finalText: paFinalText } : {})')
+    expect(source).toContain('const paHasFinalText = !!paFinalText && paFinalText.trim().length > 0')
   })
 
-  it('the kickoff fallback settles runs the settlement hook missed (POO-503 M5 wiring)', () => {
+  it('the kickoff fallback settles runs the settlement hook missed (POO-503 M5 + A2 wiring)', () => {
     const source = readSessionManagerSource()
-    expect(source).toContain('isRunPending(automationRunId)')
+    // The turn-end fallback lives in onProcessingStopped (A2: no longer hung
+    // off the send promise's microtask order) and classifies with the
+    // settlement's own user-stop fact.
+    expect(source).toContain('managed.lastTurnUserStopped = wasUserStop')
     expect(source).toContain("status: 'skipped', reason: '这次运行被手动停止'")
     expect(source).toContain("reason: '这次运行没有跑完（没有留下结果）'")
-    // The fallback classifies with the SAME fact the settlement captured.
-    expect(source).toContain('managed?.lastTurnUserStopped === true')
-    // ...and onProcessingStopped captures it from the wasStopRequested read.
-    expect(source).toContain('managed.lastTurnUserStopped = wasStopRequested')
+    // Only a non-silent cancel is a user stop (A2): the marker is set by
+    // cancelProcessing's silent gate.
+    expect(source).toContain('if (!silent) {')
+    expect(source).toContain('managed.userStopRequested = true')
+    expect(source).toContain('const wasUserStop = wasStopRequested && managed.userStopRequested === true')
+    // The last-resort send-side settle must never pre-empt a live turn or a
+    // queued replay hand-off (A2-b).
+    expect(source).toContain('if (managed?.isProcessing || (managed?.messageQueue.length ?? 0) > 0) return')
   })
 })
 

@@ -48,7 +48,8 @@ interface Settlement {
 }
 
 /** The stubbed scheduler: runNow behavior per test, isRunPending/onRunSettled
- * bookkeeping for the settlement paths, refreshDefinitions counter. */
+ * bookkeeping for the settlement paths, upsertDefinition/refreshDefinitions
+ * counters (A4: the facade must UPSERT from the response, not refresh). */
 function makeStubScheduler(options: {
   runNow?: (automationId: string) => Promise<{
     accepted: boolean
@@ -59,15 +60,20 @@ function makeStubScheduler(options: {
 } = {}): {
   scheduler: Record<string, unknown>
   refreshes: number[]
+  upserts: unknown[]
   settlements: Settlement[]
   pending: Set<string>
 } {
   const refreshes: number[] = []
+  const upserts: unknown[] = []
   const settlements: Settlement[] = []
   const pending = new Set<string>()
   const scheduler: Record<string, unknown> = {
     refreshDefinitions: async () => {
       refreshes.push(1)
+    },
+    upsertDefinition: (automation: unknown) => {
+      upserts.push(automation)
     },
     isRunPending: (runId: string) => pending.has(runId),
     onRunSettled: async (runId: string, outcome: ProjectAutomationRunOutcome) => {
@@ -76,7 +82,7 @@ function makeStubScheduler(options: {
     },
     runNow: options.runNow ?? (async () => ({ accepted: false, reason: 'stub: no runNow configured' })),
   }
-  return { scheduler, refreshes, settlements, pending }
+  return { scheduler, refreshes, upserts, settlements, pending }
 }
 
 describe('PA facade create: the five first-run outcomes (POO-503 审查 M2/M3/M5)', () => {
@@ -162,7 +168,7 @@ describe('PA facade create: the five first-run outcomes (POO-503 审查 M2/M3/M5
   it('ok → result is the FULL final text (finalText), not the 120-char preview (审查 M2)', async () => {
     const fullFinal = '本周完成了三件事：1) 发布了 2.3 版本，灰度 20%；2) 修复了 12 个缺陷；3) 与采购对齐了下季度的预算，明确了三个候选供应商与谈判底线。'.repeat(3)
     const preview = fullFinal.slice(0, 30)
-    const { scheduler, refreshes } = makeStubScheduler({
+    const { scheduler, upserts, refreshes } = makeStubScheduler({
       runNow: async () => {
         const settled = Promise.resolve<ProjectAutomationRunOutcome>({
           status: 'ok',
@@ -181,22 +187,47 @@ describe('PA facade create: the five first-run outcomes (POO-503 审查 M2/M3/M5
     expect(result.firstRun!.started).toBe(true)
     expect(result.firstRun!.result).toBe(fullFinal)
     expect(result.firstRun!.pending).toBeUndefined()
-    // 审查 M4c: the refresh is awaited BEFORE runNow (single fan-out).
-    expect(refreshes).toHaveLength(1)
+    // 审查 A4: the written definition joins the cache from the RESPONSE
+    // (upsert, zero network) — the reply never waits on a refresh fan-out.
+    expect(upserts).toHaveLength(1)
+    expect(refreshes).toHaveLength(0)
     ;(sm as unknown as { projectAutomationScheduler: unknown }).projectAutomationScheduler = null
   })
 
-  it('failed (including a PRE-RUN failure) → honest reason, never pending (审查 M3)', async () => {
+  it('ok with an EMPTY text result → no empty result string rides back (审查 A7/N4)', async () => {
     const { scheduler } = makeStubScheduler({
       runNow: async () => {
-        // The scheduler's pre-run failure path: accepted + settled resolving
-        // failed WITHOUT a session (thinking-policy rejection / no workspace /
-        // createSession throw).
+        const settled = Promise.resolve<ProjectAutomationRunOutcome>({
+          status: 'ok',
+          summary: '',
+          finalText: '',
+          sessionId: 'sess-run',
+        })
+        return { accepted: true, sessionId: 'sess-run', settled }
+      },
+    })
+    ;(sm as unknown as { projectAutomationScheduler: unknown }).projectAutomationScheduler = scheduler
+
+    const result = await facadeFor('facade-user').create({ projectId: 'proj-a', input: createInput })
+    expect(result.ok).toBe(true)
+    expect(result.firstRun).toMatchObject({ started: true, sessionId: 'sess-run' })
+    // '' normalized away — the tool handler's neutral result sentence takes
+    // over instead of an empty line.
+    expect(result.firstRun!.result).toBeUndefined()
+    ;(sm as unknown as { projectAutomationScheduler: unknown }).projectAutomationScheduler = null
+  })
+
+  it('failed (including a PRE-RUN failure) → NOT started + honest reason, never pending (审查 M3 + A7/N3)', async () => {
+    const { scheduler, upserts } = makeStubScheduler({
+      runNow: async () => {
+        // The scheduler's pre-run failure path: settled resolving failed
+        // WITHOUT a session (thinking-policy rejection / no workspace /
+        // createSession throw) — accepted:false since A7/N3.
         const settled = Promise.resolve<ProjectAutomationRunOutcome>({
           status: 'failed',
           reason: '没有可用的工作区，任务无法运行',
         })
-        return { accepted: true, reason: '运行失败，已记录', settled }
+        return { accepted: false, reason: '没有可用的工作区，任务无法运行', settled }
       },
     })
     ;(sm as unknown as { projectAutomationScheduler: unknown }).projectAutomationScheduler = scheduler
@@ -204,10 +235,35 @@ describe('PA facade create: the five first-run outcomes (POO-503 审查 M2/M3/M5
     const result = await facadeFor('facade-user').create({ projectId: 'proj-a', input: createInput })
     expect(result.ok).toBe(true)
     expect(result.firstRun).toMatchObject({
-      started: true,
+      started: false,
       reason: '没有可用的工作区，任务无法运行',
     })
     expect(result.firstRun!.pending).toBeUndefined()
+    // The upsert happened even though the first run failed to start.
+    expect(upserts).toHaveLength(1)
+    ;(sm as unknown as { projectAutomationScheduler: unknown }).projectAutomationScheduler = null
+  })
+
+  it('a settled non-ok WITHOUT a session maps to started:false (审查 A7/N3)', async () => {
+    const { scheduler } = makeStubScheduler({
+      runNow: async () => {
+        // e.g. the queued run's claim was later rejected — accepted:true at
+        // enqueue time, settled failed without a session.
+        const settled = Promise.resolve<ProjectAutomationRunOutcome>({
+          status: 'failed',
+          reason: '任务正在另一台设备运行，或该次已有记录',
+        })
+        return { accepted: true, settled }
+      },
+    })
+    ;(sm as unknown as { projectAutomationScheduler: unknown }).projectAutomationScheduler = scheduler
+
+    const result = await facadeFor('facade-user').create({ projectId: 'proj-a', input: createInput })
+    expect(result.ok).toBe(true)
+    expect(result.firstRun).toMatchObject({
+      started: false,
+      reason: '任务正在另一台设备运行，或该次已有记录',
+    })
     ;(sm as unknown as { projectAutomationScheduler: unknown }).projectAutomationScheduler = null
   })
 
