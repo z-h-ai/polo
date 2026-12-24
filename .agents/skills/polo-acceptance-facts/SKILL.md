@@ -30,7 +30,7 @@ polo 客户端（本仓库）发布前后验收的唯一入口：隔离启动、
 
 ## 1. E2E 起跑前自检五项（不过不起跑，≤1 分钟）
 
-任何真实客户端 E2E 起跑前过一遍；逐项结果（PASS/AUTO-FIXED/BLOCKED）写进 E2E 回执。查法细节见 `references/client-driving.md`。
+任何真实客户端 E2E 起跑前过一遍；逐项结果（PASS/AUTO-FIXED/BLOCKED）写进 E2E 回执。**先跑 `scripts/e2e-preflight.ts`（POO-494），以脚本的逐项 JSON 结果与四字段汇总为准；脚本不可用时退回下面五项文档查法。**查法细节见 `references/client-driving.md`。
 
 1. 实例目录是真实路径：项目工作目录与实例目录先 `realpath`，落在软链（如 `/var/folders`）会被文件校验拒绝。
 2. 构建产物与源树一致：显式检查构建退出码（`BUILD_EXIT=1` 被吞会跑旧产物假绿）；产物 mtime/哈希对不上就重建。

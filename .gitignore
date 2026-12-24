@@ -43,6 +43,10 @@ report.[0-9]*.[0-9]*.[0-9]*.[0-9]*.json
 .wrangler
 .mintlify
 
+# POO-494 泳道门禁缓存（指纹桶与定向运行日志）。不忽略会把每次门禁运行变成
+# 工作树脏态，构建溯源被标 +dirty 烘进产物；gate-cache.ts 的内容指纹也排除它。
+.gate-cache/
+
 # OSS sync temp directory
 .oss-sync-temp/
 
