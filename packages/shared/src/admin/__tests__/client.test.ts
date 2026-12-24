@@ -3219,14 +3219,14 @@ describe('AdminClient POO-437 submitClientTimings', () => {
   });
 });
 
-describe('AdminClient POO-487 avatar wire (rawBody path + bounded image read)', () => {
+describe('AdminClient POO-487 avatar wire (JSON envelope + bounded image read)', () => {
   const PNG_BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
   const JPEG_BYTES = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 1, 2, 3]);
 
   beforeEach(() => { originalFetch = globalThis.fetch; });
   afterEach(() => { globalThis.fetch = originalFetch; });
 
-  it('PUT /api/me/avatar sends the RAW bytes (shared rawBody branch): mime content-type, bearer, no JSON wrap', async () => {
+  it('PUT /api/me/avatar sends the JSON {contentType, contentBase64} envelope (deployed POL-401 shape)', async () => {
     mockJsonFetch({ avatarUrl: '/api/avatars/user-1?v=abcd1234' });
     const client = new AdminClient('https://admin.example.com');
     const result = await client.uploadMyAvatar('access-token', PNG_BYTES, 'image/png');
@@ -3236,12 +3236,15 @@ describe('AdminClient POO-487 avatar wire (rawBody path + bounded image read)', 
     const init = fetchCalls[0]!.init;
     expect(init.method).toBe('PUT');
     const headers = init.headers as Record<string, string>;
-    // The rawBody branch stamps the caller's mime — NOT application/json.
-    expect(headers['Content-Type']).toBe('image/png');
+    // The route guards requireJsonContentType FIRST — the mime rides INSIDE
+    // the envelope; the header is application/json (staging E2E IDNC-02).
+    expect(headers['Content-Type']).toBe('application/json');
     expect(headers.Authorization).toBe('Bearer access-token');
-    // The body is the EXACT bytes, never JSON.stringify'd.
-    const sent = new Uint8Array(init.body as ArrayBuffer);
-    expect(sent).toEqual(PNG_BYTES);
+    // The body carries the EXACT bytes base64-encoded, no data: prefix.
+    const sent = JSON.parse(init.body as string) as { contentType: string; contentBase64: string };
+    expect(sent.contentType).toBe('image/png');
+    expect(Buffer.from(sent.contentBase64, 'base64')).toEqual(Buffer.from(PNG_BYTES));
+    expect(sent.contentBase64).not.toContain('data:');
   });
 
   it('uploadMyAvatar tolerates a null avatarUrl answer (back to initials block)', async () => {
@@ -3249,8 +3252,48 @@ describe('AdminClient POO-487 avatar wire (rawBody path + bounded image read)', 
     const client = new AdminClient('https://admin.example.com');
     expect(await client.uploadMyAvatar('access-token', JPEG_BYTES, 'image/jpeg'))
       .toEqual({ avatarUrl: null });
-    // The rawBody branch also carries the jpeg mime.
-    expect((fetchCalls[0]!.init.headers as Record<string, string>)['Content-Type']).toBe('image/jpeg');
+    const sent = JSON.parse(fetchCalls[0]!.init.body as string) as { contentType: string };
+    expect(sent.contentType).toBe('image/jpeg');
+  });
+
+  it('updateMyEnterpriseMembershipName parses the NARROW {enterpriseId, name} row then refetches the profile', async () => {
+    fetchCalls = [];
+    const bodies: unknown[] = [];
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      fetchCalls.push({ url, init: init ?? {} });
+      bodies.push(init?.body);
+      if (url.endsWith('/name')) {
+        return new Response(JSON.stringify({ enterpriseId: 'e-1', name: '王小工' }), {
+          status: 200, headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({
+        displayName: '个人名', avatarUrl: null, phoneMasked: '139****1234',
+        spaces: [{ enterpriseId: 'e-1', enterpriseName: '验收企业', name: '王小工' }],
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }) as typeof globalThis.fetch;
+    const client = new AdminClient('https://admin.example.com');
+    const profile = await client.updateMyEnterpriseMembershipName('access-token', 'e-1', '王小工');
+    // The returned projection is the FULL profile (refetched), so the shell
+    // publishes real data instead of failing the parse (staging E2E IDNC-03).
+    expect(profile).toEqual({
+      displayName: '个人名', avatarUrl: null, phoneMasked: '139****1234',
+      spaces: [{ enterpriseId: 'e-1', enterpriseName: '验收企业', name: '王小工' }],
+    });
+    expect(fetchCalls).toHaveLength(2);
+    expect(fetchCalls[0]!.url).toBe('https://admin.example.com/api/me/enterprise-memberships/e-1/name');
+    expect(fetchCalls[1]!.url).toBe('https://admin.example.com/api/me/profile');
+    expect(JSON.parse(bodies[0] as string)).toEqual({ name: '王小工' });
+  });
+
+  it('updateMyEnterpriseMembershipName fails closed when the answer is not the narrow row', async () => {
+    mockJsonFetch({ displayName: 'x', avatarUrl: null, phoneMasked: null, spaces: [] });
+    const client = new AdminClient('https://admin.example.com');
+    await expect(client.updateMyEnterpriseMembershipName('access-token', 'e-1', '名'))
+      .rejects.toMatchObject({ errorCode: 'SERVER_ERROR' });
+    // No refetch after a contract breach.
+    expect(fetchCalls).toHaveLength(1);
   });
 
   it('getAvatarImage rejects a non /api/avatars/ path before any request', async () => {
