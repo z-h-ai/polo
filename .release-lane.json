@@ -33,18 +33,20 @@
   "watch_timeout_minutes": 90,
   "watch_poll_seconds": 60,
   "notify_cmd": [
-    "lark-cli",
-    "im",
-    "+messages-send",
-    "--chat-id",
-    "REPLACE-WITH-POLO-RELEASE-NOTIFY-CHAT-ID",
-    "--text",
+    "python3",
+    "/Users/wow/.agents/skills/ai-notify/scripts/ai_notify.py",
+    "--project",
+    "polo-release",
+    "--force",
+    "--json",
+    "align",
+    "{kind}: polo v{version}",
     "{message}"
   ],
   "card_status_cmd": [
     "bash",
     "-c",
-    "notma-cli -w /Users/wow/Documents/CBD/ZH/team-workspace --json task show \"$1\" | jq -r '.task.status // empty'",
+    "notma-cli -w \"$HOME/Documents/CBD/ZH/team-workspace\" --json task show \"$1\" | jq -r '.task.status // empty'",
     "_",
     "{card_id}"
   ],
@@ -56,7 +58,8 @@
   "disk_clean_safe_cmd": [
     "bun",
     "scripts/updates-disk-clean.ts",
-    "--apply"
+    "--apply",
+    "--resolve-online"
   ],
   "disk_min_free_gb": 70
 }

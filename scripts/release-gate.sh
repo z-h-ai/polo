@@ -31,6 +31,8 @@
 #   bash scripts/release-gate.sh --only <步骤> # 调试单步（不算门禁过）
 #
 # --only 只用于复跑单步定位问题；「门禁过」只能由无参数全量绿得出。
+# --list 一旦出现就只列不跑（与参数顺序无关）；--only 结束时只报单步结果，
+# 不打印「门禁过」。
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -53,16 +55,18 @@ usage() {
 
 steps=()
 mode="run"
+listed=0
+only_mode=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --list|--dry-run)
-      mode="list"
+      listed=1
       ;;
     --only)
       [ $# -ge 2 ] || { usage; exit 2; }
       step_command "$2" >/dev/null || { echo "unknown step: $2" >&2; usage; exit 2; }
       steps+=("$2")
-      mode="run"
+      only_mode=1
       shift
       ;;
     -h|--help)
@@ -76,6 +80,12 @@ while [ "$#" -gt 0 ]; do
   esac
   shift
 done
+
+# POO-492 review P1-9: --list wins regardless of argument order — once it
+# appears, nothing runs.
+if [ "$listed" -eq 1 ]; then
+  mode="list"
+fi
 
 if [ "${#steps[@]}" -eq 0 ]; then
   steps=("${ALL_STEPS[@]}")
@@ -111,4 +121,10 @@ if [ "$fail" -ne 0 ]; then
   echo "release gate: FAILED（发版门禁未过，不要收尾发车）"
   exit 1
 fi
-echo "release gate: all green（门禁过）"
+# POO-492 review P1-9: a --only rerun is a single-step debug run — it says
+# which step is green and never claims the gate itself.
+if [ "$only_mode" -eq 1 ]; then
+  echo "release gate: ${steps[*]} green（单步复跑不算门禁过；门禁过只能由无参数全量绿得出）"
+else
+  echo "release gate: all green（门禁过）"
+fi
