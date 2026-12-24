@@ -42,11 +42,11 @@
     "typecheck_exit": 0,
     "vite_exit": 0
   },
-  "input_fingerprint": "35b88f8f710b957b8ef9451356eabcbd8a947f155b7cd856c4b7cda4d91b175e",
+  "input_fingerprint": "832c38bdb71e3b0fb23fef58bfe5214d02702ee738489c257df783e2e33c345f",
   "inputs": {
     "lockfiles": {
-      "bun.lock": "b2ab4a6841237e54b445028164fb382cecefbe83b3ec641f1ecb4a67f9ea8172",
-      "package.json": "6b9df348ea0560c9180e28411536a5d347521194fa26a8d1796fb94c72530096"
+      "bun.lock": "ecaaf0c0123994fbb16bf00018da6455653e8928d31c460a89211ff5fc70b200",
+      "package.json": "c8f5bc4d1f032b16d9d928d3bc2c76713607b406bdb62550f64429ea52852f75"
     },
     "note": "repo_files hold the WORKING TREE contents actually consumed by the build (hashes prove currency — a changed file cannot match). packages/lockfiles record the dependency set vite resolved. references/design-system.json is intentionally NOT an input: it binds upstream sources; material outputs are downstream. Only the revision string is fingerprinted, avoiding model/output cycles.",
     "packages": {
@@ -333,7 +333,7 @@
       ".agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/scenes.tsx": "3adf920345db34cca33480572574aed139e278245c1b5863d5343b5c7b00ef81",
       "apps/electron/e2e/live-admin/journeys/README.md": "b5cec25eb09f5296a22ef3551a8097f1e83cb11cf07fe6a414370998c8829368",
       "apps/electron/e2e/live-admin/journeys/apps-refactor-lib.ts": "e94922c43ca4750da8e3c8aec9e7a5e94bd610215571589dd7c72589ae9abb02",
-      "apps/electron/package.json": "4983916d7ce4d523d41bb7cc279582c38a91fb67cd1021f12d420d0a68628c0f",
+      "apps/electron/package.json": "5a522d3f408c6f41b2dee6294b9943069c68a6298e9377c4384bec86e58b92f3",
       "apps/electron/resources/icon.png": "5fe6f3ac7876d19aaf0f1080833a9dba4ea91a5ffe0d9833666a370ff7837005",
       "apps/electron/resources/themes/catppuccin.json": "a3c8cc47ba1fcdf284ff7a3c23b108ecd39640b2a43edd6545b6095a6c43cf02",
       "apps/electron/resources/themes/default.json": "e392399808c660cc9e9a560e3d8ae1d637ebd1af814b898dab73210087e46930",
@@ -1480,7 +1480,7 @@
       "apps/electron/src/shared/tab-browser-types.ts": "7d8832c5340fe7d72947793d0308787dc2226f6d08c7d1852fe5f7daa65dab53",
       "apps/electron/src/shared/types.ts": "1ecac8235e5f2a460196e566f587e4c46a483d7f234c3a2d6478cb1883b79a14",
       "apps/electron/src/shared/ui-zoom-levels.ts": "78ea5c3422da582948cb252fa29bf782c05a980ac860d93ef78ae24e9b7c8ad9",
-      "package.json": "6b9df348ea0560c9180e28411536a5d347521194fa26a8d1796fb94c72530096",
+      "package.json": "c8f5bc4d1f032b16d9d928d3bc2c76713607b406bdb62550f64429ea52852f75",
       "packages/core/package.json": "b8e1409add7fb26594a94f06df5abcf0e2a1ff1544c58f1c5bcff7d4975ac97c",
       "packages/core/src/index.ts": "87ecc336bb314e33ae25e1e6b208fdbebb5ec0d3902f6c003e3faf9b52a25771",
       "packages/core/src/types/index.ts": "a84726b5f485aa1c2bd265306a70a3d12dccf37f7eb24d0934135f0131a03640",
@@ -1490,7 +1490,7 @@
       "packages/core/src/utils/index.ts": "0184d9c92e007f74b0351b02568faabdb2290d425aec4056c718b319c68f6080",
       "packages/core/src/utils/paths.ts": "cc54a9ba4b5ec6f58af7d88630ef03db34a2992ec8a105527e5bdf2079ebcc14",
       "packages/shared/dist/product-spaces/index.browser.mjs": "e5ff1b804cc5df36ccca6af05b04d4bd585df7b324dad3b97018bd1f1c1e8465",
-      "packages/shared/package.json": "d7be2bc680191dfb84deb1f2824db6fb025999571c895e6160cdbba0ac40cf4f",
+      "packages/shared/package.json": "0646f41541cc3e6ff463ce6ec6a552663ca762811ea3359ef15264523f37f03e",
       "packages/shared/src/admin/app-catalog-view.ts": "9b08619b35f97ad63c3f2a498507dc48df3837cbad27318cb275303c296ef3c1",
       "packages/shared/src/admin/authorization-failure.ts": "91304b9458d63809e523789d24af45680b4459db32cd4d570dba5251a05c5e6f",
       "packages/shared/src/admin/billing-runtime-contract.ts": "edd8d11673f946d121d3e5a052e67bc08e302cf4e6ea67b4925360e5074f2f41",
@@ -2155,7 +2155,7 @@
   ],
   "schema_version": 2,
   "snapshot": {
-    "head": "bb48e11240a6092b4aa07aa91dac83d2580ff4f4",
+    "head": "af95d40b6b52b00aa7b51cbbb56dd66ed1a836eb",
     "head_dirty": [],
     "note": "Input state at the time the inputs LAST changed (git head plus uncommitted/untracked input paths of THIS build). Currency is proven by inputs hashes + regeneration, not by comparing this snapshot to the current git state."
   }
