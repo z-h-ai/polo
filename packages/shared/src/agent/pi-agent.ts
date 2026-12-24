@@ -4265,7 +4265,14 @@ export class PiAgent extends BaseAgent {
       // the default variant.
       const onDemandActive = this.isOnDemandContextActive();
       const baseSystemPrompt = getSystemPrompt(
-        undefined, // pinnedPreferencesPrompt
+        // POO-487 (staging E2E IDNC-07, 2026-12-23): the pinned preferences
+        // MUST ride in here — passing `undefined` fell back to
+        // formatPreferencesForPrompt() with NO identityName, so the Name line
+        // (current conversation space's name) never reached the Pi backend's
+        // system prompt and the model answered "I don't know your name".
+        // promptBuilder.formatPreferences() pins on first call (session
+        // consistency after compaction) and resolves the identity seam.
+        this.promptBuilder.formatPreferences(),
         this.config.debugMode,
         this.config.workspace.rootPath,
         this.isEnterpriseSession() ? undefined : this.config.session?.workingDirectory,
