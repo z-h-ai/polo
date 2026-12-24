@@ -360,6 +360,16 @@ jobs:
             echo "::error::Updates server releases volume is at ${used_pct}% (limit 70%; polo-release-pull would cancel the pull after the builds). Free space on the updates server first — docker builder prune -f and docker image prune -f (never prune newapi:*/newapi-rollback:*/updates-static:*/updates-static-rollback:* images) — then re-run this release."
             exit 1
           fi
+      # POO-492 (S3 门禁侧): right after the headroom gate, list the release
+      # volumes the online version has already superseded. Dry-run hint only —
+      # a read failure or a nonzero exit here must never fail the release; the
+      # actual cleanup runs on operator authority (updates-disk-clean --apply).
+      - name: List superseded release volumes eligible for safe cleanup
+        shell: bash
+        run: |
+          if ! bun scripts/updates-disk-clean.ts --online-version "$VERSION"; then
+            echo "::notice::Superseded-volume listing unavailable (read failure is a hint, not a gate)"
+          fi
       # POL-268: the tag workflow runs /app scripts baked into the deployed
       # updates-static image. A publisher predating the dual-architecture
       # contract would reject the ten-asset Draft only after the release had

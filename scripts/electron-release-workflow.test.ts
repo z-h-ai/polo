@@ -138,6 +138,27 @@ describe("Electron release workflow boundaries", () => {
     expect(preflight).toContain("Reconcile release notes card references against the tag diff");
   });
 
+  it("hints superseded release volumes after the headroom gate without gating the release (POO-492)", () => {
+    const headroom = release.indexOf(
+      "Check updates server disk headroom before pulling the release",
+    );
+    const hint = release.indexOf("List superseded release volumes eligible for safe cleanup");
+    const capability = release.indexOf(
+      "Check updates server publisher supports the dual-architecture release",
+    );
+    expect(hint).toBeGreaterThan(-1);
+    // The hint sits between the headroom gate and the publisher capability
+    // check: its listing is in the log right where a 70% refusal sends the
+    // operator.
+    expect(hint).toBeGreaterThan(headroom);
+    expect(hint).toBeLessThan(capability);
+    expect(release).toContain("updates-disk-clean.ts --online-version");
+    // Hint only: the cleaner never runs with --apply from the workflow, and
+    // a read failure is a notice, never a gate.
+    expect(release).toContain("(read failure is a hint, not a gate)");
+    expect(release).not.toContain('updates-disk-clean.ts --online-version "$VERSION" --apply');
+  });
+
   it("uses the explicit create command when snapshotting a newly assembled Draft", () => {
     const draftIdentity = release.slice(
       release.indexOf("Snapshot approved immutable Draft identity"),
