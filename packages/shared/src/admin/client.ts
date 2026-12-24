@@ -1022,17 +1022,26 @@ function isDefinitelyNotSentCause(error: unknown): boolean {
  * fallback, and must still retry); writes (every non-GET) retry ONLY on
  * `definitelyNotSent` proof that the request never left the client. Never
  * retried: an already-aborted caller signal, a streaming `readResponse`
- * body, the refresh endpoint itself, and any 4xx except 429.
+ * body, the refresh endpoint itself, any 4xx except 429, and — POO-496 B2 —
+ * an instance-configured DETERMINISTIC errorCode (`noRetryErrorCodes`): a
+ * deployment-wide configuration state the admin answers with a dedicated
+ * machine code is a verdict, not an outage, so the first attempt surfaces
+ * it instead of burning the budget.
  */
 function isRetryableAdminAttempt(
   error: unknown,
   options: AdminRequestOptions,
   path: string,
+  noRetryErrorCodes?: ReadonlySet<string>,
 ): boolean {
   if (options.signal?.aborted) return false;
   if (options.readResponse) return false;
   if (path === '/api/auth/refresh') return false;
   if (!(error instanceof AdminError)) return false;
+  // POO-496 B2: the deterministic-code exclusion wins over every rule below —
+  // a body-coded `pc_feature_disabled` 5xx would otherwise ride the status
+  // rule into the full budget.
+  if (noRetryErrorCodes && noRetryErrorCodes.has(error.errorCode)) return false;
   if (options.method !== 'GET' && error.definitelyNotSent !== true) return false;
   if (options.method === 'GET') {
     // Review F4: 5xx is retryable by STATUS — `SERVER_ERROR` is only the
@@ -1131,11 +1140,17 @@ export class AdminClient {
    * attempts. `undefined` (the default) keeps the single-attempt behavior —
    * every instance that does not opt in is wire-identical to before. */
   private readonly retryBudgetMs?: number;
+  /** POO-496 B2: errorCodes that NEVER retry — deterministic configuration
+   * states (e.g. the project-context `pc_feature_disabled`) the admin answers
+   * with a dedicated machine code on every route of a deployment. `undefined`
+   * keeps the pre-existing retry semantics untouched. */
+  private readonly noRetryErrorCodes?: ReadonlySet<string>;
 
   constructor(adminUrl: string, options?: {
     tokenStore?: AdminClientTokenStore;
     requestTimeoutMs?: number;
     retryBudgetMs?: number;
+    noRetryErrorCodes?: readonly string[];
   }) {
     const normalized = adminUrl.trim().replace(/\/+$/, '');
     if (!normalized) {
@@ -1162,10 +1177,24 @@ export class AdminClient {
         'VALIDATION_ERROR',
       );
     }
+    const noRetryErrorCodes = options?.noRetryErrorCodes;
+    if (
+      noRetryErrorCodes !== undefined
+      && (!Array.isArray(noRetryErrorCodes)
+        || noRetryErrorCodes.some(code => typeof code !== 'string' || code.length === 0))
+    ) {
+      throw new AdminError(
+        'Admin no-retry error codes are invalid',
+        'VALIDATION_ERROR',
+      );
+    }
     this.adminUrl = normalized;
     this.tokenStore = options?.tokenStore;
     this.requestTimeoutMs = requestTimeoutMs;
     this.retryBudgetMs = retryBudgetMs;
+    this.noRetryErrorCodes = noRetryErrorCodes && noRetryErrorCodes.length > 0
+      ? new Set(noRetryErrorCodes)
+      : undefined;
   }
 
   async login(identifier: string, password: string): Promise<AdminLoginResponse> {
@@ -4884,7 +4913,7 @@ export class AdminClient {
         return await this.requestInner<T>(path, { ...options, deadlineAt: attemptDeadline });
       } catch (error) {
         this.observeRequestFailure(error, options.method, path, startedAt, options.traceId ?? '');
-        if (!isRetryableAdminAttempt(error, options, path)) throw error;
+        if (!isRetryableAdminAttempt(error, options, path, this.noRetryErrorCodes)) throw error;
         const backoff = backoffMs[Math.min(attempt, backoffMs.length - 1)]!;
         // Another attempt is only worth issuing while the budget still leaves
         // it room to matter; otherwise the failure surfaces now.
