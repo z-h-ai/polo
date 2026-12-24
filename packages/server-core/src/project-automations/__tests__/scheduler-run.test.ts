@@ -63,7 +63,7 @@ interface Harness {
   refreshWith(automation: ProjectAutomationWithRecords): Promise<void>
 }
 
-function makeHarness(options: { executeRunError?: Error } = {}): Harness {
+function makeHarness(options: { executeRunError?: Error; hangRecordWrite?: boolean } = {}): Harness {
   const records: Harness['records'] = []
   const runIds: string[] = []
   let listed: ProjectAutomationWithRecords[] = [makeAutomation()]
@@ -82,6 +82,7 @@ function makeHarness(options: { executeRunError?: Error } = {}): Harness {
       claimed: true,
     }),
     appendProjectAutomationRecord: async (projectId: string, automationId: string, input: AppendAutomationRunRecordInput) => {
+      if (options.hangRecordWrite) return new Promise<never>(() => {})
       records.push({ projectId, automationId, input })
       return {
         contractVersion: 1,
@@ -120,6 +121,17 @@ function makeHarness(options: { executeRunError?: Error } = {}): Harness {
 
 const pendingOf = (scheduler: ProjectAutomationScheduler): Map<string, unknown> =>
   (scheduler as unknown as { pending: Map<string, unknown> }).pending
+
+/** Race `promise` against a watchdog so a sync-first contract break fails fast
+ * with a clear message instead of hanging the suite on a never-settling
+ * writeback. */
+function expectResolvedWithin(promise: Promise<ProjectAutomationRunOutcome>, ms: number): Promise<ProjectAutomationRunOutcome> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const watchdog = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`settled did not resolve within ${ms}ms — it waited on the record writeback`)), ms)
+  })
+  return Promise.race([promise, watchdog]).finally(() => clearTimeout(timer))
+}
 
 describe('POO-503 runNow settled contract', () => {
   it('runNow returns accepted + settled; onRunSettled resolves it with the outcome; no pending residue', async () => {
@@ -211,6 +223,44 @@ describe('POO-503 runNow settled contract', () => {
       const outcome = await scheduler.runNow('99999999-9999-4999-8999-999999999999')
       expect(outcome.accepted).toBe(false)
       expect(outcome.settled).toBeUndefined()
+    } finally {
+      scheduler.stop()
+    }
+  })
+
+  it('settled resolves even when the record writeback never completes (POO-503 sync-first)', async () => {
+    // The synchronous-resolver contract: resolveSettled fires BEFORE any await,
+    // so a hung appendProjectAutomationRecord must not hold the caller's
+    // outcome hostage. The sibling stubs are synchronous and cannot tell the
+    // order apart — a never-settling writeback can.
+    const harness = makeHarness({ hangRecordWrite: true })
+    const { scheduler } = harness
+    try {
+      await harness.refreshWith(makeAutomation())
+      const outcome = await scheduler.runNow(AUTOMATION_ID)
+      const settledPromise = outcome.settled!
+      // The writeback hangs forever; swallow a hypothetical rejection so a
+      // contract break surfaces as the watchdog failure below, never as an
+      // unhandled rejection.
+      scheduler.onRunSettled(harness.runIds[0]!, { status: 'ok', summary: '整理完了', sessionId: 'sess-1' }).catch(() => {})
+      const settled = await expectResolvedWithin(settledPromise, 100)
+      expect(settled).toEqual({ status: 'ok', summary: '整理完了', sessionId: 'sess-1' })
+    } finally {
+      scheduler.stop()
+    }
+  })
+
+  it('a paused task (enabled: false, auto-paused) still runs once on explicit runNow (POO-503)', async () => {
+    // 「暂停」只停自动到点：立即运行／重跑这一次是用户的明确意图，手动跑一次放行，
+    // 任务的暂停状态保持不变（tick()/catchUp() 的 enabled 跳过维持原样）。
+    const harness = makeHarness()
+    const { scheduler } = harness
+    try {
+      await harness.refreshWith(makeAutomation({ enabled: false, pausedReason: 'consecutiveFailures', consecutiveFailures: 3 }))
+      const outcome = await scheduler.runNow(AUTOMATION_ID)
+      expect(outcome.accepted).toBe(true)
+      expect(outcome.sessionId).toBe('sess-1')
+      expect(outcome.settled).toBeDefined()
     } finally {
       scheduler.stop()
     }

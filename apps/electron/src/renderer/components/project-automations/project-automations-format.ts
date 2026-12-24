@@ -4,8 +4,14 @@
  * Everything here is renderer-pure: no React, no electronAPI, no clock reads
  * (every function takes its reference instant). The wire schedule carries an
  * Asia/Shanghai wall-clock `time` (generated contract; no multi-timezone UI
- * in the first release), so the local computation reads that wall clock
- * against the machine's local zone — the documented first-release posture.
+ * in the first release) and the server evaluates it on that SAME fixed zone
+ * (+08:00 — scheduler occurrence math and the contract's 时间表达式 are
+ * Shanghai wall clock). Every wall-clock read/build here is therefore pinned
+ * to Asia/Shanghai too — never the machine's local zone — so a task shows the
+ * same 下次时间 and record times as the server's own evaluation on ANY
+ * machine: reads shift the instant +8h and take UTC fields; builds go through
+ * Date.UTC(...) minus the 8h offset. (The schedule's `time` string is already
+ * Shanghai wall clock and never touches a Date for parsing.)
  *
  * Copy discipline (spec §2): the feature words are exactly 自动任务 /
  * 定时任务 / 触发任务 — the retired workspace vocabulary (and storage
@@ -18,6 +24,29 @@ import type {
   ProjectAutomationSchedule,
   ProjectAutomationTrigger,
 } from '@polo-ai/shared/admin/project-automations-contract'
+
+/** Asia/Shanghai is a fixed +08:00 (no DST). */
+const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000
+
+/** The Asia/Shanghai wall-clock fields of an instant (POO-503: shift +8h,
+ * read UTC — never the machine's local zone). */
+function shanghaiFields(at: Date): { year: number; month: number; day: number; jsWeekday: number; hours: number; minutes: number } {
+  const shifted = new Date(at.getTime() + SHANGHAI_OFFSET_MS)
+  return {
+    year: shifted.getUTCFullYear(),
+    month: shifted.getUTCMonth(),
+    day: shifted.getUTCDate(),
+    jsWeekday: shifted.getUTCDay(),
+    hours: shifted.getUTCHours(),
+    minutes: shifted.getUTCMinutes(),
+  }
+}
+
+/** The instant of an Asia/Shanghai wall-clock moment (inverse of
+ * {@link shanghaiFields}). */
+function shanghaiInstant(year: number, month: number, day: number, hours = 0, minutes = 0): Date {
+  return new Date(Date.UTC(year, month, day, hours, minutes, 0, 0) - SHANGHAI_OFFSET_MS)
+}
 
 // ---------------------------------------------------------------------------
 // Wall-clock time text (12-hour copy per spec §2)
@@ -36,9 +65,10 @@ export function formatWallClockTime(time: string, t: TFunction): string {
   return t(isAm ? 'projectAutomations.time.am' : 'projectAutomations.time.pm', { time: `${hours12}:${minutes}` })
 }
 
-/** Date → "12-28" (month-day, local). */
+/** Date → "12-28" (month-day on the Asia/Shanghai wall clock). */
 export function formatMonthDay(date: Date): string {
-  return `${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
+  const { month, day } = shanghaiFields(date)
+  return `${String(month + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`
 }
 
 /** ISO weekday 1..7 → 「周一」…「周日」 / "Mon"…". */
@@ -46,10 +76,11 @@ export function formatWeekday(isoWeekday: number, t: TFunction): string {
   return t(`projectAutomations.weekday.${isoWeekday}`)
 }
 
-/** JS weekday (0=Sun) → ISO weekday (1=Mon…7=Sun). */
+/** JS weekday (0=Sun) → ISO weekday (1=Mon…7=Sun) on the Asia/Shanghai wall
+ * clock. */
 export function isoWeekdayOf(date: Date): number {
-  const js = date.getDay()
-  return js === 0 ? 7 : js
+  const { jsWeekday } = shanghaiFields(date)
+  return jsWeekday === 0 ? 7 : jsWeekday
 }
 
 // ---------------------------------------------------------------------------
@@ -97,9 +128,12 @@ export function describeTrigger(trigger: ProjectAutomationTrigger, resolve: (tri
 // Next occurrence computation (下次 …)
 // ---------------------------------------------------------------------------
 
+/** `date`'s Asia/Shanghai wall-clock day, at the Shanghai wall-clock `time`
+ * ("HH:mm" — already Shanghai wall clock), as an instant. */
 function wallClockOn(date: Date, time: string): Date {
   const [h, m] = time.split(':').map(Number)
-  return new Date(date.getFullYear(), date.getMonth(), date.getDate(), h, m, 0, 0)
+  const { year, month, day } = shanghaiFields(date)
+  return shanghaiInstant(year, month, day, h, m)
 }
 
 function isWorkday(date: Date): boolean {
@@ -107,10 +141,10 @@ function isWorkday(date: Date): boolean {
   return iso <= 5
 }
 
-/** Next matching occurrence of `schedule` strictly AFTER `from` (local wall
- * clock). `monthly` skips months without the requested day (contract rule);
- * returns null only for an unsatisfiable weekly set (empty weekdays — the
- * wire schema already forbids that). */
+/** Next matching occurrence of `schedule` strictly AFTER `from` (Asia/Shanghai
+ * wall clock — the server's evaluation zone). `monthly` skips months without
+ * the requested day (contract rule); returns null only for an unsatisfiable
+ * weekly set (empty weekdays — the wire schema already forbids that). */
 export function computeNextRunOccurrence(schedule: ProjectAutomationSchedule, from: Date): Date | null {
   if (schedule.freq === 'daily') {
     let candidate = wallClockOn(from, schedule.time)
@@ -141,16 +175,24 @@ export function computeNextRunOccurrence(schedule: ProjectAutomationSchedule, fr
     }
     return best
   }
-  // monthly — walk forward month by month; months without the day skip.
+  // monthly — walk forward month by month on the Shanghai wall clock; months
+  // without the day skip.
   const day = schedule.monthDay ?? 1
-  const cursor = new Date(from.getFullYear(), from.getMonth(), 1)
+  const start = shanghaiFields(from)
+  let cursorYear = start.year
+  let cursorMonth = start.month
+  const [h, m] = schedule.time.split(':').map(Number)
   for (let i = 0; i < 12; i++) {
-    const lastDay = new Date(cursor.getFullYear(), cursor.getMonth() + 1, 0).getDate()
+    const lastDay = new Date(Date.UTC(cursorYear, cursorMonth + 1, 0)).getUTCDate()
     if (day <= lastDay) {
-      const candidate = wallClockOn(new Date(cursor.getFullYear(), cursor.getMonth(), day), schedule.time)
+      const candidate = shanghaiInstant(cursorYear, cursorMonth, day, h, m)
       if (candidate.getTime() > from.getTime()) return candidate
     }
-    cursor.setMonth(cursor.getMonth() + 1)
+    cursorMonth += 1
+    if (cursorMonth > 11) {
+      cursorMonth = 0
+      cursorYear += 1
+    }
   }
   return null
 }
@@ -197,10 +239,11 @@ export function describeRecordLine(record: ProjectAutomationRunRecord, t: TFunct
   return record.makeupOf ? t('projectAutomations.record.makeupLine', { line: base }) : base
 }
 
-/** Record row time: 「12-22 上午 9:00」. */
+/** Record row time: 「12-22 上午 9:00」 — the record's ISO instant rendered on
+ * the Asia/Shanghai wall clock (the server's zone), never the machine's. */
 export function describeRecordTime(record: ProjectAutomationRunRecord, t: TFunction): string {
-  const at = new Date(record.ts)
-  return t('projectAutomations.record.time', { date: formatMonthDay(at), time: formatWallClockTime(`${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`, t) })
+  const { hours, minutes } = shanghaiFields(new Date(record.ts))
+  return t('projectAutomations.record.time', { date: formatMonthDay(new Date(record.ts)), time: formatWallClockTime(`${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}`, t) })
 }
 
 /** pausedReason → card/detail grey tag copy. */

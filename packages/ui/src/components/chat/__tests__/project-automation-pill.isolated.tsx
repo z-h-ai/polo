@@ -111,4 +111,70 @@ describe('project automation pill (POO-498)', () => {
     expect(line).toContain('12-28')
     expect(line).toContain('周一')
   })
+
+  it('formats the next-run line on the Asia/Shanghai wall clock regardless of the machine zone (POO-503)', () => {
+    i18n.changeLanguage('zh-Hans')
+    const t = (key: string, options?: Record<string, unknown>) => i18n.t(key, options)
+    // 2026-12-28T01:00Z is 12-27 in machine zones west of UTC+8 — the answer
+    // must still be the Shanghai wall clock (12-28, Monday), matching the
+    // editor and the server-side schedule evaluation.
+    expect(formatAutomationNextRun('2026-12-28T01:00:00.000Z', t)).toContain('12-28')
+    expect(formatAutomationNextRun('2026-12-28T01:00:00.000Z', t)).toContain('周一')
+    // Boundary: 12-27T17:00Z is already 12-28 01:00 in Shanghai (still 12-27
+    // everywhere west of +7) — the Shanghai date wins.
+    expect(formatAutomationNextRun('2026-12-27T17:00:00.000Z', t)).toContain('12-28')
+    expect(formatAutomationNextRun('2026-12-27T17:00:00.000Z', t)).toContain('周一')
+    // The pill's completed line must not double the 下次 prefix (the
+    // nextRun.date copy is date+weekday only; pill.nextRun adds the prefix).
+    expect(formatAutomationNextRun('2026-12-28T01:00:00.000Z', t)).not.toContain('下次')
+  })
+
+  it('a rejected first run (firstRunStarted=false) shows the note in red', () => {
+    i18n.changeLanguage('zh-Hans')
+    const content = JSON.stringify({ ok: true, automationId: 'pa-4', name: '周报', kind: 'scheduled', enabled: true, firstRunStarted: false, firstRunNote: '调度器未就绪' })
+    render(pill({ toolName: 'automations_create', content, status: 'completed' }))
+    const note = screen.getByTestId('automation-pill-first-run-note')
+    expect(note.textContent).toBe('调度器未就绪')
+    expect(note.className).toContain('text-destructive')
+    expect(note.className).not.toContain('text-muted-foreground')
+    cleanup()
+  })
+
+  it('a carried firstRunReason marks the note red even with firstRunStarted=true', () => {
+    i18n.changeLanguage('zh-Hans')
+    const content = JSON.stringify({ ok: true, automationId: 'pa-5', name: '周报', kind: 'scheduled', enabled: true, firstRunStarted: true, firstRunReason: '登录信息过期了', firstRunNote: '登录信息过期了' })
+    render(pill({ toolName: 'automations_create', content, status: 'completed' }))
+    const note = screen.getByTestId('automation-pill-first-run-note')
+    expect(note.className).toContain('text-destructive')
+    cleanup()
+  })
+
+  it('a still-pending first run shows the note in the neutral explanation color (not an error)', () => {
+    i18n.changeLanguage('zh-Hans')
+    const content = JSON.stringify({ ok: true, automationId: 'pa-6', name: '周报', kind: 'scheduled', enabled: true, firstRunPending: true, firstRunNote: '第一跑还在做，结果稍后进运行记录' })
+    render(pill({ toolName: 'automations_create', content, status: 'completed' }))
+    const note = screen.getByTestId('automation-pill-first-run-note')
+    expect(note.textContent).toContain('第一跑还在做')
+    expect(note.className).toContain('text-muted-foreground')
+    expect(note.className).not.toContain('text-destructive')
+    cleanup()
+  })
+
+  it('a note with started=true and no reason still shows (never silent), in the neutral color', () => {
+    i18n.changeLanguage('zh-Hans')
+    const content = JSON.stringify({ ok: true, automationId: 'pa-7', name: '周报', kind: 'scheduled', enabled: true, firstRunStarted: true, firstRunNote: '第一跑没做成，原因已写进运行记录' })
+    render(pill({ toolName: 'automations_create', content, status: 'completed' }))
+    const note = screen.getByTestId('automation-pill-first-run-note')
+    expect(note.textContent).toContain('第一跑没做成')
+    expect(note.className).toContain('text-muted-foreground')
+    cleanup()
+  })
+
+  it('no firstRunNote → no note span at all', () => {
+    i18n.changeLanguage('zh-Hans')
+    const content = JSON.stringify({ ok: true, automationId: 'pa-8', name: '周报', kind: 'scheduled', enabled: true, nextRunAt: null })
+    render(pill({ toolName: 'automations_create', content, status: 'completed' }))
+    expect(screen.queryByTestId('automation-pill-first-run-note')).toBeNull()
+    cleanup()
+  })
 })

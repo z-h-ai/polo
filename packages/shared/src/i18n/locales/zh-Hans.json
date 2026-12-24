@@ -2715,6 +2715,7 @@
   "projectAutomations.listJoiner": "、",
   "projectAutomations.loading": "正在载入…",
   "projectAutomations.nextRun.at": "下次 {{date}}（{{weekday}}）",
+  "projectAutomations.nextRun.date": "{{date}}（{{weekday}}）",
   "projectAutomations.nextRun.unavailable": "下次时间待定",
   "projectAutomations.pause": "暂停",
   "projectAutomations.paused.consecutiveFailures": "连续没做成，已暂停",

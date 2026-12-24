@@ -447,7 +447,9 @@ export class ProjectAutomationScheduler {
     }
     const target = cached ?? this.definitions.get(automationId)
     if (!target) return { accepted: false, reason: '任务不存在或不可见' }
-    if (!target.automation.enabled) return { accepted: false, reason: '任务已暂停' }
+    // A pause only stops the automatic schedule — 「立即运行／重跑这一次」 is an
+    // explicit user intent, so a paused task still runs once on demand; its
+    // paused state is left alone.
     const projectId = target.projectId
     const automationId2 = target.automation.id
     const occurrenceTs = new Date(Date.now()).toISOString()

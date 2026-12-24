@@ -232,6 +232,50 @@ export function cleanupSessionScopedTools(sessionId: string): void {
 }
 
 // ============================================================
+// POO-503: automations visibility derivation + cache key (pure, exported for
+// tests — the derivation and the key it feeds were previously untestable:
+// the SDK MCP server re-registers every tool per instance, so a cached or
+// rebuilt toolset is not observable through the returned server).
+// ============================================================
+
+/**
+ * The automations_* tools ride the delegation-facade fact — an explicit
+ * option wins; otherwise the callback registry is the single source of truth.
+ */
+export function deriveSessionAllowProjectAutomations(
+  explicit: boolean | undefined,
+  sessionId: string,
+): boolean {
+  return explicit ?? sessionAllowsProjectAutomations(sessionId);
+}
+
+/** Everything the session tools cache key is built from. */
+export interface SessionScopedToolsCacheKeyParts {
+  sessionId: string;
+  sessionPath: string;
+  allowRequestUserInput: boolean;
+  allowRenderUi: boolean;
+  allowGenerateApp: boolean;
+  allowGoalUpdate: boolean;
+  allowProjectContext: boolean;
+  allowFeishuConnectorTools: boolean;
+  allowFolderConnectorTools: boolean;
+  allowDingtalkConnectorTools: boolean;
+  allowWecomConnectorTools: boolean;
+  projectFilesWritable: boolean;
+  allowFileEditAt: boolean;
+  allowProjectAutomations: boolean;
+  allowHostTools: boolean;
+  /** Catalog signature — a catalog change must rebuild the toolset. */
+  renderUiCatalogKey: string;
+}
+
+/** The session tools cache key (pure; byte-identical to the inline template). */
+export function sessionScopedToolsCacheKey(parts: SessionScopedToolsCacheKeyParts): string {
+  return `${parts.sessionId}::${parts.sessionPath}::rui-${parts.allowRequestUserInput ? '1' : '0'}::gui-${parts.allowRenderUi ? '1' : '0'}::gap-${parts.allowGenerateApp ? '1' : '0'}::goal-${parts.allowGoalUpdate ? '1' : '0'}::pctx-${parts.allowProjectContext ? '1' : '0'}::cntf-${parts.allowFeishuConnectorTools ? '1' : '0'}::cntd-${parts.allowFolderConnectorTools ? '1' : '0'}::cntdk-${parts.allowDingtalkConnectorTools ? '1' : '0'}::cntw-${parts.allowWecomConnectorTools ? '1' : '0'}::pfw-${parts.projectFilesWritable ? '1' : '0'}::fea-${parts.allowFileEditAt ? '1' : '0'}::pa-${parts.allowProjectAutomations ? '1' : '0'}::host-${parts.allowHostTools ? '1' : '0'}::cat-${parts.renderUiCatalogKey}`;
+}
+
+// ============================================================
 // Tool Descriptions (base from registry + Claude-specific DOC_REFS)
 // ============================================================
 
@@ -374,7 +418,7 @@ export function getSessionScopedTools(
   // POO-503: the automations_* tools ride the delegation-facade fact —
   // present only where the host stamped a facade. An explicit option wins;
   // otherwise the callback registry is the single source of truth.
-  const allowProjectAutomations = options?.allowProjectAutomations ?? sessionAllowsProjectAutomations(sessionId);
+  const allowProjectAutomations = deriveSessionAllowProjectAutomations(options?.allowProjectAutomations, sessionId);
   // POO-286: main-assistant host tools (polo_image_generate / polo_image_batch
   // / polo_publish_airdrop) are visible only when the desktop host installed
   // the executor. Process-level static (plan D1/D16) — NOT a per-turn option,
@@ -384,7 +428,24 @@ export function getSessionScopedTools(
   // Catalog signature in the cache key: a catalog change (third-party install)
   // must rebuild the toolset so render_ui's description reflects it.
   const renderUiCatalogKey = renderUiCatalog.map(d => d.type).join(',');
-  const cacheKey = `${sessionId}::${sessionPath}::rui-${allowRequestUserInput ? '1' : '0'}::gui-${allowRenderUi ? '1' : '0'}::gap-${allowGenerateApp ? '1' : '0'}::goal-${allowGoalUpdate ? '1' : '0'}::pctx-${allowProjectContext ? '1' : '0'}::cntf-${allowFeishuConnectorTools ? '1' : '0'}::cntd-${allowFolderConnectorTools ? '1' : '0'}::cntdk-${allowDingtalkConnectorTools ? '1' : '0'}::cntw-${allowWecomConnectorTools ? '1' : '0'}::pfw-${projectFilesWritable ? '1' : '0'}::fea-${allowFileEditAt ? '1' : '0'}::pa-${allowProjectAutomations ? '1' : '0'}::host-${allowHostTools ? '1' : '0'}::cat-${renderUiCatalogKey}`;
+  const cacheKey = sessionScopedToolsCacheKey({
+    sessionId,
+    sessionPath,
+    allowRequestUserInput,
+    allowRenderUi,
+    allowGenerateApp,
+    allowGoalUpdate,
+    allowProjectContext,
+    allowFeishuConnectorTools,
+    allowFolderConnectorTools,
+    allowDingtalkConnectorTools,
+    allowWecomConnectorTools,
+    projectFilesWritable,
+    allowFileEditAt,
+    allowProjectAutomations,
+    allowHostTools,
+    renderUiCatalogKey,
+  });
 
   // Return cached tools if available, but always create a fresh MCP server wrapper
   // eslint-disable-next-line @typescript-eslint/no-explicit-any

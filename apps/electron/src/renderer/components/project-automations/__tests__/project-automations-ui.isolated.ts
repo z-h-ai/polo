@@ -375,35 +375,69 @@ describe('ProjectAutomationDetailPage 重跑这一次 (POO-499 PA-NOTIFY)', () =
 })
 
 describe('next-occurrence math (改时间后的 下次 提示)', () => {
+  // Fixed instants, TZ-independent: the schedule math is pinned to the
+  // Asia/Shanghai wall clock (the server's evaluation zone), so the tests
+  // speak UTC instants, never machine-local getters.
+  const T24_1000_SH = new Date('2026-12-24T02:00:00.000Z') // 12-24 10:00 上海（周四）
+  const T25_1000_SH = new Date('2026-12-25T02:00:00.000Z') // 12-25 10:00 上海（周五）
+  const T31_1000_SH = new Date('2026-12-31T02:00:00.000Z') // 12-31 10:00 上海
+
   it('daily rolls to tomorrow when today’s time has passed', async () => {
     const { computeNextRunOccurrence } = await import('../project-automations-format')
-    const next = computeNextRunOccurrence({ freq: 'daily', time: '09:00' }, new Date(2026, 11, 24, 10, 0))
-    expect(next?.getDate()).toBe(25)
-    const today = computeNextRunOccurrence({ freq: 'daily', time: '09:00' }, new Date(2026, 11, 24, 8, 0))
-    expect(today?.getDate()).toBe(24)
+    // 09:00 already passed (10:00) → tomorrow 09:00 上海.
+    const next = computeNextRunOccurrence({ freq: 'daily', time: '09:00' }, T24_1000_SH)
+    expect(next?.toISOString()).toBe('2026-12-25T01:00:00.000Z') // 12-25 09:00 上海
+    const today = computeNextRunOccurrence({ freq: 'daily', time: '09:00' }, new Date('2026-12-24T00:00:00.000Z')) // 12-24 08:00 上海
+    expect(today?.toISOString()).toBe('2026-12-24T01:00:00.000Z') // same day 09:00 上海
   })
 
   it('workdayOnly skips the weekend (12-26 Sat → 12-28 Mon)', async () => {
     const { computeNextRunOccurrence } = await import('../project-automations-format')
-    const next = computeNextRunOccurrence({ freq: 'daily', time: '09:00', workdayOnly: true }, new Date(2026, 11, 25, 10, 0))
-    expect(next?.getDay()).toBe(1)
-    expect(next?.getDate()).toBe(28)
+    // From Friday 10:00 上海, the next workday 09:00 is Monday 12-28.
+    const next = computeNextRunOccurrence({ freq: 'daily', time: '09:00', workdayOnly: true }, T25_1000_SH)
+    expect(next?.toISOString()).toBe('2026-12-28T01:00:00.000Z') // 12-28 09:00 上海
   })
 
   it('weekly picks the earliest selected weekday and monthly skips past months', async () => {
     const { computeNextRunOccurrence } = await import('../project-automations-format')
-    const weekly = computeNextRunOccurrence({ freq: 'weekly', time: '09:00', weekdays: [1, 5] }, new Date(2026, 11, 24, 10, 0))
-    expect(weekly?.getDay()).toBe(5)
-    expect(weekly?.getDate()).toBe(25)
+    const weekly = computeNextRunOccurrence({ freq: 'weekly', time: '09:00', weekdays: [1, 5] }, T24_1000_SH)
+    expect(weekly?.toISOString()).toBe('2026-12-25T01:00:00.000Z') // Friday 12-25 09:00 上海
     // From the LAST day of December past 09:00, the 31st next lands in January.
-    const monthly = computeNextRunOccurrence({ freq: 'monthly', time: '09:00', monthDay: 31 }, new Date(2026, 11, 31, 10, 0))
-    expect(monthly?.getMonth()).toBe(0)
-    expect(monthly?.getDate()).toBe(31)
+    const monthly = computeNextRunOccurrence({ freq: 'monthly', time: '09:00', monthDay: 31 }, T31_1000_SH)
+    expect(monthly?.toISOString()).toBe('2027-01-31T01:00:00.000Z') // 2027-01-31 09:00 上海
   })
 
   it('the toast preview line formats as 下次 12-28（周一）', async () => {
     const { describeNextRun } = await import('../project-automations-format')
-    const line = describeNextRun({ freq: 'weekly', time: '09:00', weekdays: [1] }, new Date(2026, 11, 25, 10, 0), i18n.t)
+    const line = describeNextRun({ freq: 'weekly', time: '09:00', weekdays: [1] }, T25_1000_SH, i18n.t)
     expect(line).toBe('下次 12-28（周一）')
+  })
+})
+
+describe('Asia/Shanghai wall clock — results identical on a machine in ANY zone (POO-503)', () => {
+  it('formatMonthDay / isoWeekdayOf read the Shanghai calendar day, not the machine\'s', async () => {
+    const { formatMonthDay, isoWeekdayOf } = await import('../project-automations-format')
+    // 2026-12-28T01:00Z is still 12-27 (Sunday) in machine zones west of
+    // UTC+7 — the answer must be the Shanghai wall clock (12-28, Monday).
+    const at = new Date('2026-12-28T01:00:00.000Z')
+    expect(formatMonthDay(at)).toBe('12-28')
+    expect(isoWeekdayOf(at)).toBe(1)
+  })
+
+  it('describeRecordTime renders an ISO instant on the Shanghai wall clock', async () => {
+    const { describeRecordTime } = await import('../project-automations-format')
+    const record = { ts: '2026-12-23T01:00:00.000Z' } as never
+    // 2026-12-23T01:00Z = 09:00 上海 — a machine-local read would say
+    // 下午 5:00 on a UTC-8 box.
+    expect(describeRecordTime(record, i18n.t)).toBe('12-23 上午 9:00')
+  })
+
+  it('computeNextRunOccurrence evaluates the schedule on the Shanghai wall clock', async () => {
+    const { computeNextRunOccurrence } = await import('../project-automations-format')
+    // 2026-12-24T20:00Z = 12-25 04:00 上海 (12-24 noon on a UTC-8 machine):
+    // the next 09:00 上海 run is 12-25 09:00 上海 — the same instant the
+    // server computes, from any machine zone.
+    const next = computeNextRunOccurrence({ freq: 'daily', time: '09:00' }, new Date('2026-12-24T20:00:00.000Z'))
+    expect(next?.toISOString()).toBe('2026-12-25T01:00:00.000Z')
   })
 })

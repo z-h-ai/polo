@@ -68,15 +68,21 @@ export function parseAutomationToolResult(content: string | undefined): { payloa
   return { payload: null, errorText }
 }
 
-/** ISO instant → 「12-28（周一）」 in the active locale (spec §2 time copy). */
+/** ISO instant → 「12-28（周一）」 (date + weekday only, no 下次 prefix — the
+ * completed state wraps it in `pill.nextRun` itself; prefixing here too
+ * doubled the word). Evaluated on the Asia/Shanghai wall clock — the SAME
+ * zone the server schedule is fixed to (+08:00; contract §时间表达式 and the
+ * server-side occurrence math) — never the machine's local zone: read the
+ * UTC fields of the instant shifted +8h. */
 export function formatAutomationNextRun(nextRunAt: string | undefined | null, t: (key: string, options?: Record<string, unknown>) => string): string | null {
   if (!nextRunAt) return null
   const at = new Date(nextRunAt)
   if (Number.isNaN(at.getTime())) return null
-  const date = `${String(at.getMonth() + 1).padStart(2, '0')}-${String(at.getDate()).padStart(2, '0')}`
-  const jsWeekday = at.getDay()
+  const shifted = new Date(at.getTime() + 8 * 60 * 60 * 1000)
+  const date = `${String(shifted.getUTCMonth() + 1).padStart(2, '0')}-${String(shifted.getUTCDate()).padStart(2, '0')}`
+  const jsWeekday = shifted.getUTCDay()
   const isoWeekday = jsWeekday === 0 ? 7 : jsWeekday
-  return t('projectAutomations.nextRun.at', { date, weekday: t(`projectAutomations.weekday.${isoWeekday}`) })
+  return t('projectAutomations.nextRun.date', { date, weekday: t(`projectAutomations.weekday.${isoWeekday}`) })
 }
 
 export interface ProjectAutomationPillProps {
@@ -124,13 +130,13 @@ export function ProjectAutomationPill({ toolName, toolInput, content, error, sta
         : t('projectAutomations.pill.updated')
     const automationId = payload?.automationId
     const showEdit = bareName !== 'automations_set_enabled' && !!automationId
-    // The task saved but the immediate first run was rejected — say so in the
-    // same line (spec: 没做成一定告诉我). POO-503: a still-pending first run
-    // (the conversation stopped waiting) shows the server's note too; with no
-    // note there is no extra text.
-    const firstRunNote = (payload?.firstRunStarted === false && payload.firstRunNote) || payload?.firstRunPending === true
-      ? payload?.firstRunNote ?? null
-      : null
+    // The first-run note rides in the same line whenever the server sent one
+    // (spec: 没做成一定告诉我): a rejected first run (firstRunStarted === false)
+    // or a carried reason is a real failure → red; a still-running/pending
+    // note is information, not an error → the neutral explanation color.
+    const firstRunNote = payload?.firstRunNote ?? null
+    const firstRunFailed = payload?.firstRunStarted === false
+      || (typeof payload?.firstRunReason === 'string' && payload.firstRunReason.length > 0)
     return (
       <span className="inline-flex min-w-0 items-center gap-1.5" data-testid="automation-pill-done">
         <span className="truncate">
@@ -138,7 +144,12 @@ export function ProjectAutomationPill({ toolName, toolInput, content, error, sta
           {nextRun && payload?.enabled !== false ? ` · ${t('projectAutomations.pill.nextRun', { next: nextRun })}` : ''}
         </span>
         {firstRunNote && (
-          <span className="shrink-0 truncate text-destructive">{firstRunNote}</span>
+          <span
+            className={cn('shrink-0 truncate', firstRunFailed ? 'text-destructive' : 'text-muted-foreground')}
+            data-testid="automation-pill-first-run-note"
+          >
+            {firstRunNote}
+          </span>
         )}
         {showEdit && (
           <button
