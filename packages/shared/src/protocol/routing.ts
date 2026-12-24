@@ -955,6 +955,13 @@ export const REMOTE_ELIGIBLE_CHANNELS = new Set<string>([
   RPC_CHANNELS.automations.GET_LAST_EXECUTED,
   RPC_CHANNELS.automations.REPLAY,
   RPC_CHANNELS.automations.CHANGED,
+  // 项目里的自动任务（POO-496）：本地执行、服务端存储——通道仍 LOCAL_ONLY，
+  // 服务端访问走 server-core 的 admin-client（plan.md D7）。
+  RPC_CHANNELS.automations.CREATE,
+  RPC_CHANNELS.automations.UPDATE,
+  RPC_CHANNELS.automations.RUN_NOW,
+  RPC_CHANNELS.automations.LIST_PROJECT,
+  RPC_CHANNELS.automations.CLAIM_RUN,
 
   // git — workspace filesystem
   RPC_CHANNELS.git.GET_BRANCH,
