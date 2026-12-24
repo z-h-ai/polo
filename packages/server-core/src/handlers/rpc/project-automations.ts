@@ -65,22 +65,24 @@ export function registerProjectAutomationsHandlers(server: RpcServer, deps: Hand
   const log = deps.platform.logger
   const admin = () => resolveProjectAutomationsAdmin()
 
-  /** POO-503 (审查 M4a): after a successful editor write, pull the definition
-   * into the scheduler's cache NOW — the trigger path is edge-triggered, so a
-   * create/update that only lands on the server would sit invisible until the
-   * 60 s refresh cycle (or forever, for a label/status transition that fires
-   * inside the cold window). Failures are logged and swallowed: the write
-   * already succeeded and the periodic refresh is the safety net. */
-  const refreshSchedulerDefinitions = async (): Promise<void> => {
+  /** POO-503 (审查 A4): after a successful editor write, join the written
+   * definition into the scheduler's cache DIRECTLY from the response — zero
+   * network, instead of the full 1 + spaces + projects refresh fan-out (each
+   * hop up to 20 s) that used to sit between the write and the reply. The
+   * trigger path still sees the definition immediately (it is edge-triggered:
+   * a create/update that only landed on the server would sit invisible until
+   * the 60 s cycle). Failures are logged and swallowed: the write already
+   * succeeded and the periodic refresh is the safety net. */
+  const upsertSchedulerDefinition = (automation: unknown): void => {
     try {
       // Narrow face of the scheduler (same seam RUN_NOW delegates through).
       const scheduler = deps.sessionManager.getProjectAutomationScheduler?.() as
-        | { refreshDefinitions(): Promise<void> }
+        | { upsertDefinition(automation: unknown): void }
         | undefined
         | null
-      await scheduler?.refreshDefinitions()
+      scheduler?.upsertDefinition(automation)
     } catch (error) {
-      log.warn('PAUTO_REFRESH: scheduler definition refresh failed:', error)
+      log.warn('PAUTO_UPSERT: scheduler definition upsert failed:', error)
     }
   }
 
@@ -89,7 +91,7 @@ export function registerProjectAutomationsHandlers(server: RpcServer, deps: Hand
     log.info(`PAUTO_CREATE: creating automation in project ${payload.projectId}`)
     try {
       const response = await admin().createProjectAutomation(payload.projectId, payload.input)
-      await refreshSchedulerDefinitions()
+      upsertSchedulerDefinition(response.automation)
       return response
     } catch (error) {
       log.error(`PAUTO_CREATE: failed for project ${payload.projectId}:`, error)
@@ -102,7 +104,9 @@ export function registerProjectAutomationsHandlers(server: RpcServer, deps: Hand
     log.info(`PAUTO_UPDATE: updating automation ${payload.automationId} in project ${payload.projectId}`)
     try {
       const response = await admin().updateProjectAutomation(payload.projectId, payload.automationId, payload.input)
-      await refreshSchedulerDefinitions()
+      // 暂停/恢复 rides this channel too ({ enabled }) — the upserted
+      // definition carries the new enabled/paused state.
+      upsertSchedulerDefinition(response.automation)
       return response
     } catch (error) {
       log.error(`PAUTO_UPDATE: failed for automation ${payload.automationId}:`, error)
@@ -158,6 +162,11 @@ export function registerProjectAutomationsHandlers(server: RpcServer, deps: Hand
     if (!outcome.accepted) {
       return { accepted: false, reason: outcome.reason ?? '任务未能启动' }
     }
-    return { accepted: true, sessionId: outcome.sessionId }
+    // POO-503 (审查 A8): accepted BUT with a reason = accepted-with-a-caveat
+    // (e.g. the queued run's claim was later rejected). Dropping the reason
+    // made the renderer toast 「运行已开始」 for a run that never started.
+    return outcome.reason
+      ? { accepted: true, reason: outcome.reason }
+      : { accepted: true, sessionId: outcome.sessionId }
   })
 }

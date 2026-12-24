@@ -125,7 +125,11 @@ function captureError(promise: Promise<unknown>): Promise<unknown> {
   )
 }
 
-function createHarness(admin: ProjectAutomationsAdmin, scheduler?: { runNow(automationId: string): Promise<{ accepted: boolean; sessionId?: string; reason?: string }> }) {
+function createHarness(admin: ProjectAutomationsAdmin, scheduler?: {
+  runNow?(automationId: string): Promise<{ accepted: boolean; sessionId?: string; reason?: string }>
+  upsertDefinition?(automation: unknown): void
+  refreshDefinitions?(): Promise<void>
+}) {
   const handlers = new Map<string, HandlerFn>()
   const server: RpcServer = {
     handle(channel, handler) {
@@ -265,6 +269,49 @@ describe('registerProjectAutomationsHandlers', () => {
     expect(result).toEqual({ accepted: true, sessionId: 'sess-run-now' })
     expect(schedulerCalls).toEqual([AUTOMATION_ID])
     expect(admin.calls).toEqual([])
+  })
+
+  it('A8: runNow accepted WITH a reason (started=false downstream) passes the reason through', async () => {
+    const harness = createHarness(admin as unknown as ProjectAutomationsAdmin, {
+      runNow: async () => ({ accepted: true, reason: '排队后认领被拒：另一台设备已接手' }),
+    })
+    const result = await harness.invoke(RPC_CHANNELS.automations.RUN_NOW, { projectId: PROJECT_ID, automationId: AUTOMATION_ID }) as Record<string, unknown>
+    // The renderer keys its warning toast on this — dropping the reason used
+    // to show 「运行已开始」 for a run that never started.
+    expect(result).toEqual({ accepted: true, reason: '排队后认领被拒：另一台设备已接手' })
+  })
+
+  it('A4: CREATE upserts the response automation into the scheduler cache instead of a full refresh fan-out', async () => {
+    const upserts: unknown[] = []
+    const refreshes: number[] = []
+    const harness = createHarness(admin as unknown as ProjectAutomationsAdmin, {
+      upsertDefinition: (automation: unknown) => { upserts.push(automation) },
+      refreshDefinitions: async () => { refreshes.push(1) },
+    })
+    const input = { name: '周报整理', kind: 'scheduled', schedule: { freq: 'daily', time: '09:00' }, instruction: '做周报' }
+    const result = await harness.invoke(RPC_CHANNELS.automations.CREATE, { projectId: PROJECT_ID, input }) as Record<string, unknown>
+    expect(result).toMatchObject({ contractVersion: 1, automation: { id: AUTOMATION_ID } })
+    // Zero network: the cache update rides the response, no refresh call.
+    expect(upserts).toHaveLength(1)
+    expect((upserts[0] as { id: string }).id).toBe(AUTOMATION_ID)
+    expect(refreshes).toHaveLength(0)
+    expect(admin.calls).toEqual([{ method: 'createProjectAutomation', args: [PROJECT_ID, input] }])
+  })
+
+  it('A4: UPDATE upserts the edited definition (pause/resume included); an upsert failure cannot fail the write', async () => {
+    const upserts: unknown[] = []
+    const harness = createHarness(admin as unknown as ProjectAutomationsAdmin, {
+      upsertDefinition: (automation: { id: string }) => {
+        if (upserts.length === 0) {
+          upserts.push(automation)
+          return
+        }
+        throw new Error('cache exploded')
+      },
+    })
+    const result = await harness.invoke(RPC_CHANNELS.automations.UPDATE, { projectId: PROJECT_ID, automationId: AUTOMATION_ID, input: { enabled: false } })
+    expect(result).toMatchObject({ contractVersion: 1, automation: { id: AUTOMATION_ID } })
+    expect(upserts).toHaveLength(1)
   })
 
   it('runNow without a scheduler answers pauto_service_unavailable (batch-2 face)', async () => {
