@@ -293,6 +293,10 @@ import { extractLabelId, resolveSessionLabels } from '@polo-ai/shared/labels'
 import { ensureLabelsExist } from '@polo-ai/shared/labels/crud'
 import { loadStatusConfig } from '@polo-ai/shared/statuses/storage'
 import { AutomationSystem, createPromptHistoryEntry, appendAutomationHistoryEntry, type AutomationSystemMetadataSnapshot } from '@polo-ai/shared/automations'
+// POO-496: project automation scheduler + its admin adapter (server-side).
+import { ProjectAutomationScheduler } from '../project-automations/scheduler'
+import { getProjectAutomationsAdmin } from '../project-automations/admin-client'
+import os from 'os'
 import { DEFAULT_CLOSED_STATUS_IDS, TaskSubscriptionManager, loadTaskChains, translateTaskChainToSubscriptions, type TaskSubscriptionSpec } from '@polo-ai/shared/task-events'
 import { buildBackendRuntimeSignature, buildRestartRequiredSignature, filterAttachmentsForModelInput } from './runtime-config'
 import { hydrateStoredPathAttachmentBytes } from './attachment-model-input'
@@ -1565,7 +1569,7 @@ interface ManagedSession {
   // Token refresh manager for OAuth token refresh with rate limiting
   tokenRefreshManager: TokenRefreshManager
   // Metadata for sessions created by automations
-  triggeredBy?: { automationName?: string; event?: string; timestamp?: number }
+  triggeredBy?: { automationName?: string; event?: string; timestamp?: number; automationRunId?: string }
   // Promise that resolves when the agent instance is ready (for title gen to await)
   agentReady?: Promise<void>
   agentReadyResolve?: () => void
@@ -3686,6 +3690,10 @@ export class SessionManager implements ISessionManager {
   private configWatchers: Map<string, ConfigWatcher> = new Map()
   // Automation systems for workspace event automations - one per workspace (includes scheduler, diffing, and handlers)
   private automationSystems: Map<string, AutomationSystem> = new Map()
+  // POO-496: project automation scheduler — turns stored project automation
+  // definitions into runs on the creator's machine (account-level, not
+  // per-workspace; runs create project sessions via executePromptAutomation).
+  private projectAutomationScheduler: import('../project-automations/scheduler').ProjectAutomationScheduler | null = null
   // Task pub/sub hubs (POO-126) - one per workspace: subscription table + wake-up delivery
   private taskSubscriptionManagers: Map<string, TaskSubscriptionManager> = new Map()
   private taskSessionsHydrated = false
@@ -4051,6 +4059,49 @@ export class SessionManager implements ISessionManager {
 
   private getRuntimeWorkspaces(): Workspace[] {
     return this.runtimeWorkspace ? [this.runtimeWorkspace] : getWorkspaces()
+  }
+
+  /**
+   * POO-496: build and start the account-level project automation scheduler.
+   * Runs execute through `executePromptAutomation` in the PRIMARY runtime
+   * workspace so the run session carries the project (project context rides
+   * `createSession`'s projectId, same as manual project sessions). The
+   * scheduler itself owns claim/retry/catch-up/records against the admin
+   * contract; nothing project-automation-specific is stored here.
+   */
+  private setupProjectAutomationScheduler(): void {
+    if (this.projectAutomationScheduler) return
+    this.projectAutomationScheduler = new ProjectAutomationScheduler({
+      getAdmin: () => getProjectAutomationsAdmin(),
+      getAccountId: () => getRuntimeActiveProductSpaceScope()?.accountId ?? null,
+      getDevice: () => os.hostname(),
+      executeRun: async ({ automation, runId }) => {
+        const workspace = this.getRuntimeWorkspaces()[0]
+        if (!workspace) throw new Error('没有可用的工作区，任务无法运行')
+        return this.executePromptAutomation({
+          workspaceId: workspace.id,
+          workspaceRootPath: workspace.rootPath,
+          prompt: automation.instruction,
+          permissionMode: 'safe',
+          automationName: automation.name,
+          projectId: automation.projectId,
+          automationRunId: runId,
+        })
+      },
+      getSessionContext: (sessionId) => {
+        const managed = this.sessions.get(sessionId)
+        if (!managed) return null
+        return { projectId: managed.projectId, sessionStatus: managed.sessionStatus }
+      },
+      logger: sessionLog,
+    })
+    this.projectAutomationScheduler.start()
+    sessionLog.info('[ProjectAutomations] scheduler started')
+  }
+
+  /** POO-496: the RUN_NOW RPC handler delegates here. */
+  getProjectAutomationScheduler() {
+    return this.projectAutomationScheduler
   }
 
   private resolveRuntimeWorkspace(nameOrId: string): Workspace | null {
@@ -4904,6 +4955,17 @@ export class SessionManager implements ISessionManager {
             sessionLog.error(`[Automations] Failed to update session metadata:`, error)
           })
         }
+
+        // POO-496: project-automation triggers (`labelAdd` / `sessionStatus`)
+        // ride the SAME metadata diffs — the scheduler matches them against
+        // the session's own project (the workspace-level AutomationSystem
+        // only sees workspace automations).
+        this.projectAutomationScheduler?.onSessionMetadataChange(workspaceId, sessionId, {
+          labels: header.labels,
+          sessionStatus: header.sessionStatus,
+        }).catch((error) => {
+          sessionLog.error(`[ProjectAutomations] trigger evaluation failed:`, error)
+        })
       },
     }
 
@@ -5204,6 +5266,9 @@ export class SessionManager implements ISessionManager {
         for (const workspace of workspaces) {
           this.setupConfigWatcher(workspace.rootPath, workspace.id)
         }
+        // POO-496: the project automation scheduler is account-level — start
+        // it once at boot (headless servers included), not per workspace.
+        this.setupProjectAutomationScheduler()
       }
 
       // Load existing sessions from disk
@@ -16678,6 +16743,21 @@ export class SessionManager implements ISessionManager {
     const turnDone = reason === 'complete' && !turnEndedInErrorEvent && didReceiveNewFinalMessage
 
     if (turnDone || turnFailed) {
+      // POO-496: settle a project-automation run — the record writeback and
+      // retry scheduling live in the scheduler; the outcome rides the same
+      // turn-end facts the bell uses (done → result summary, failed → reason).
+      const paRunId = managed.triggeredBy?.automationRunId
+      if (paRunId && this.projectAutomationScheduler) {
+        const paFresh = turnDone
+          ? this.buildDoneFresh(managed, currentFinalMessageId!)
+          : this.buildFailedFresh(managed)
+        void this.projectAutomationScheduler.onRunSettled(paRunId, {
+          status: turnFailed ? 'failed' : 'ok',
+          summary: paFresh.summary,
+          reason: turnFailed ? paFresh.summary : undefined,
+          sessionId: managed.id,
+        })
+      }
       if (isViewing) {
         // User is watching - mark as read immediately (the event never
         // enters the notification center — spec rule: a conversation the
@@ -21853,6 +21933,8 @@ export class SessionManager implements ISessionManager {
       thinkingLevel,
       automationName,
       telegramTopic,
+      projectId,
+      automationRunId,
     } = input
 
     // POO-435: fail the run loudly when the explicitly configured level is not
@@ -21898,13 +21980,17 @@ export class SessionManager implements ISessionManager {
       llmConnection,
       model,
       thinkingLevel,
+      // POO-496: project automation runs create the session INSIDE the
+      // project so resources/skills/instructions inject like a manual
+      // project session; workspace-level automations omit it.
+      projectId,
     })
 
     // Populate triggeredBy metadata so title generation is explicitly skipped
     // and the session is identifiable as automation-initiated after reload
     const managed = this.sessions.get(session.id)
     if (managed) {
-      managed.triggeredBy = { automationName, timestamp: Date.now() }
+      managed.triggeredBy = { automationName, timestamp: Date.now(), automationRunId }
       this.persistSession(managed)
     }
 

@@ -2232,6 +2232,13 @@ export interface ElectronAPI {
   // Automations
   getAutomations(workspaceId: string): Promise<unknown>
 
+  // POO-496: 项目里的自动任务（载荷类型见 @polo-ai/shared/protocol/project-automations）
+  createProjectAutomation(input: unknown): Promise<unknown>
+  updateProjectAutomation(input: unknown): Promise<unknown>
+  runProjectAutomationNow(input: unknown): Promise<{ accepted: boolean; sessionId?: string; reason?: string }>
+  listProjectAutomations(input: unknown): Promise<unknown>
+  claimProjectAutomationRun(input: unknown): Promise<unknown>
+
   // Automation testing (manual trigger)
   testAutomation(payload: TestAutomationPayload): Promise<TestAutomationResult>
 

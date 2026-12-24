@@ -106,12 +106,21 @@ export function registerProjectAutomationsHandlers(server: RpcServer, deps: Hand
 
   server.handle(RPC_CHANNELS.automations.RUN_NOW, async (_ctx, rawInput: unknown) => {
     const payload = parsePautoInput(ProjectAutomationRunNowIpcInputSchema, rawInput)
-    // POO-496 batch 1 placeholder: the actual engine execution (a project
-    // session via SessionManager.executePromptAutomation, plus the D3 claim
-    // and the run-record writeback) lands with the next batch. Until then
-    // this channel only validates the payload and acknowledges the intent —
-    // no admin call, no session creation.
-    log.info(`PAUTO_RUN_NOW: acknowledged immediate run for ${payload.automationId} (engine wiring lands next batch)`)
-    return { accepted: true }
+    // POO-496 batch 2: delegate to the project automation scheduler — it
+    // claims the occurrence (D3), executes the run in a project session and
+    // writes the record back on turn settlement (D6). The RPC resolves when
+    // the run session EXISTS (the turn keeps streaming after that).
+    const scheduler = deps.sessionManager.getProjectAutomationScheduler?.() ?? null
+    if (!scheduler) {
+      throw pautoError('pauto_service_unavailable', 'Project automation scheduler is not available')
+    }
+    const outcome = await (scheduler as {
+      runNow(automationId: string): Promise<{ accepted: boolean; sessionId?: string; reason?: string }>
+    }).runNow(payload.automationId)
+    log.info(`PAUTO_RUN_NOW: immediate run for ${payload.automationId} → ${outcome.accepted ? `session ${outcome.sessionId ?? 'pending'}` : `rejected: ${outcome.reason ?? 'unknown'}`}`)
+    if (!outcome.accepted) {
+      return { accepted: false, reason: outcome.reason ?? '任务未能启动' }
+    }
+    return { accepted: true, sessionId: outcome.sessionId }
   })
 }
