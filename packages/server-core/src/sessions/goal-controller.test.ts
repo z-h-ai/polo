@@ -417,6 +417,42 @@ describe('prompts and projection', () => {
     expect(prompt).not.toContain('The previous round ended early')
   })
 
+  it('POO-481 U4: planItems REPLACE the record.todos section and render the four plan states', () => {
+    const goal = makeGoal({
+      todos: [{ id: 'g1', label: 'Goal-owned step', status: 'in_progress', seq: 1, updatedAt: 1 }],
+    })
+    const planItems = [
+      { id: 't1', content: 'Write the shell', status: 'completed' as const },
+      { id: 't2', content: 'Write the pages', status: 'in_progress' as const },
+      { id: 't3', content: 'Polish styles', status: 'pending' as const },
+      { id: 't4', content: 'Waiting on your answer', status: 'awaiting_confirmation' as const },
+    ]
+    const prompt = buildGoalContinuationPrompt(goal, [], [], undefined, planItems)
+    expect(prompt).toContain('Current todo list:')
+    // The four plan states, verbatim markers.
+    expect(prompt).toContain('[x] t1: Write the shell')
+    expect(prompt).toContain('[~] t2: Write the pages')
+    expect(prompt).toContain('[ ] t3: Polish styles')
+    expect(prompt).toContain('[!] t4: Waiting on your answer')
+    // The shared list REPLACES the goal's own todos (one list per
+    // conversation) — the goal-owned step never leaks in.
+    expect(prompt).not.toContain('Goal-owned step')
+  })
+
+  it('POO-481 U4: without planItems (or with an empty plan) the legacy record.todos rendering is byte-identical', () => {
+    const goal = makeGoal({
+      todos: [
+        { id: 'g1', label: 'Draft', status: 'completed', seq: 1, updatedAt: 1 },
+        { id: 'g2', label: 'Review', status: 'pending', seq: 2, updatedAt: 1 },
+      ],
+    })
+    const without = buildGoalContinuationPrompt(goal, [])
+    const withEmpty = buildGoalContinuationPrompt(goal, [], [], undefined, [])
+    expect(withEmpty).toBe(without)
+    expect(without).toContain('[x] g1: Draft')
+    expect(without).toContain('[ ] g2: Review')
+  })
+
   it('the continuation prompt carries the parked lastStop (POO-480 unit 8): why the previous round stopped and where it ended', () => {
     const goal = makeGoal()
     const withTail = buildGoalContinuationPrompt(goal, [], [], {
@@ -3531,5 +3567,96 @@ describe('Plan r2 A.6: an irreversibly truncated record pauses instead of spinni
     expect(resumed.ok).toBe(true)
     expect(managed.goal?.status).toBe('active')
     expect(managed.goal?.runGeneration).toBe(goal.runGeneration + 1)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// POO-481 review P1-b: continueGoal passes the session's plan items to the
+// continuation prompt ONLY when the list is live (status 'active'). A terminal
+// list (completed / superseded — isPlanTerminal) is no list at all on the
+// turn-start surface, and per the main-session ruling a paused / stopped list
+// must not inject its resume instructions into a goal-driven round: in every
+// one of those cases the goal's OWN todos render, byte-identical to no-plan.
+// ---------------------------------------------------------------------------
+describe('planItems on goal continuation rounds (review P1-b)', () => {
+  function makeSessionPlan(status: 'active' | 'paused' | 'completed', items: Array<{ id: string; content: string; status: 'pending' | 'in_progress' | 'completed' | 'awaiting_confirmation' }>) {
+    return {
+      id: 'plan-goal-1',
+      status,
+      ...(status === 'paused' ? { pauseReason: 'user_stop' as const } : {}),
+      objective: 'Build the app',
+      items,
+      noProgressRounds: 0,
+      verificationFailures: 0,
+      trace: [],
+      writtenPaths: [],
+      facts: [],
+      createdAt: 1000,
+      updatedAt: 1000,
+      revision: 3,
+    }
+  }
+
+  const goalWithOwnTodos = () => makeGoal({
+    todos: [
+      { id: 'g1', label: 'Draft', status: 'completed', seq: 1, updatedAt: 1 },
+      { id: 'g2', label: 'Review', status: 'pending', seq: 2, updatedAt: 1 },
+    ],
+  })
+
+  it('an ACTIVE list rides the goal continuation prompt (replacing the goal todos)', async () => {
+    const { host, state } = makeHost()
+    const controller = new GoalController(host)
+    const managed = managedWith(goalWithOwnTodos())
+    ;(managed as unknown as { plan?: unknown }).plan = makeSessionPlan('active', [
+      { id: 't1', content: 'Write the shell', status: 'completed' },
+      { id: 't2', content: 'Write the pages', status: 'in_progress' },
+      { id: 't3', content: 'Waiting on your answer', status: 'awaiting_confirmation' },
+    ])
+
+    await controller.continueGoal(managed)
+
+    const prompt = state.continuations[0]!
+    // The four plan states render on the goal round…
+    expect(prompt).toContain('[x] t1: Write the shell')
+    expect(prompt).toContain('[~] t2: Write the pages')
+    expect(prompt).toContain('[!] t3: Waiting on your answer')
+    // …and the goal's own todos stay hidden (one list per conversation).
+    expect(prompt).not.toContain('[ ] g2: Review')
+  })
+
+  it('a COMPLETED list is not passed — the goal todos render, the stale completed list never does', async () => {
+    const { host, state } = makeHost()
+    const controller = new GoalController(host)
+    const managed = managedWith(goalWithOwnTodos())
+    ;(managed as unknown as { plan?: unknown }).plan = makeSessionPlan('completed', [
+      { id: 't1', content: 'Write the shell', status: 'completed' },
+      { id: 't2', content: 'Write the pages', status: 'completed' },
+      { id: 't3', content: 'Polish styles', status: 'completed' },
+    ])
+
+    await controller.continueGoal(managed)
+
+    const prompt = state.continuations[0]!
+    expect(prompt).toContain('[ ] g2: Review')
+    expect(prompt).toContain('[x] g1: Draft')
+    expect(prompt).not.toContain('Write the shell')
+  })
+
+  it('a PAUSED list is not passed (ruling: a goal round never inherits the「已暂停」resume instructions)', async () => {
+    const { host, state } = makeHost()
+    const controller = new GoalController(host)
+    const managed = managedWith(goalWithOwnTodos())
+    ;(managed as unknown as { plan?: unknown }).plan = makeSessionPlan('paused', [
+      { id: 't1', content: 'Write the shell', status: 'in_progress' },
+      { id: 't2', content: 'Write the pages', status: 'pending' },
+    ])
+
+    await controller.continueGoal(managed)
+
+    const prompt = state.continuations[0]!
+    expect(prompt).toContain('[ ] g2: Review')
+    expect(prompt).not.toContain('Write the shell')
+    expect(prompt).not.toContain('Write the pages')
   })
 })

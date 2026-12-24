@@ -251,7 +251,7 @@ test('POO-242 app-sandbox real subprocess: path/symlink isolation, read-only bun
 
     await waitFor(() => messages.some(m => m.type === 'event' && m.event?.type === 'agent_end'), 'agent_end')
 
-    // 1. Verify exact tool surface exposed to model: ONLY sandboxed file tools + allowlisted proxy tools.
+    // 1. Verify exact tool surface exposed to model: sandboxed file tools + allowlisted proxy tools + the POO-481 `todo` task-list tool (plan §1 登记: app-sandbox 有; TURN_RUNTIME_FLAGS.planTool ships on — flip it off to regain the v0.91 surface).
     expect(bodies).toHaveLength(5)
     const exposedTools = bodies[0].tools.map((t: any) => t.function.name).sort()
     expect(exposedTools).toEqual([
@@ -261,6 +261,7 @@ test('POO-242 app-sandbox real subprocess: path/symlink isolation, read-only bun
       'polo_preview_screenshot',
       'polo_publish_airdrop',
       'read',
+      'todo', // POO-481: the task-list tool rides app-sandbox too (plan §1)
       'write',
     ])
 
@@ -458,7 +459,7 @@ test('POO-242 app-sandbox: enableFileSandboxTools=false omits file tools, pool t
 
     // Verify ONLY custom_hang is exposed — NO read/edit/write/ls!
     const exposedTools = (bodies[0].tools ?? []).map((t: any) => t.function.name).sort()
-    expect(exposedTools).toEqual(['custom_hang'])
+    expect(exposedTools).toEqual(['custom_hang', 'todo']) // + POO-481 todo (planTool on; app-sandbox has it even with file tools off)
 
     // Abort while pendingToolExecutions is waiting -> worker must settle turn1 and emit agent_end promptly.
     send({ type: 'abort', canonicalTurnId: turn1 })

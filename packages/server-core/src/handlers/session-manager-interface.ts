@@ -26,6 +26,7 @@ import type {
   QuestionResolution,
   QuestionResolutionResult,
   GoalProjection,
+  PlanProjection,
   NotificationCenterSnapshot,
   MarkNotificationsSeenResult,
 } from '@polo-ai/shared/protocol'
@@ -177,6 +178,11 @@ export interface ISessionManager {
   goalResume(sessionId: string): Promise<{ ok: boolean; error?: string }>
   goalEnd(sessionId: string): Promise<{ ok: boolean; error?: string }>
   goalProjection(sessionId: string): GoalProjection | undefined
+  // POO-481 U4: explicit resume of the session's paused/stopped plan (task
+  // list) — activates it, zeroes the counters and sends the「继续」message.
+  planResume(sessionId: string): Promise<{ ok: boolean; error?: string }>
+  /** POO-481 U4: the current authoritative plan projection for a session (or undefined). */
+  planProjection(sessionId: string): PlanProjection | undefined
   killShell(sessionId: string, shellId: string): Promise<{ success: boolean; error?: string }>
   getTaskOutput(
     taskId: string,

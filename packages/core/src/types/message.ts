@@ -423,8 +423,18 @@ export interface Message {
   // (chat.turnStop.*) in the renderer; no_response / compaction_failed also
   // render the「重新发送」affordance. 'continuing' rides the transient status
   // message the same way 'compacting' always has.
-  statusType?: 'compacting' | 'compaction_complete' | 'response_interrupted' | 'continuing'
-    | 'no_response' | 'turn_incomplete' | 'turn_stalled' | 'compaction_failed';
+  // POO-481: gains 'verifying' (the 正在核对是否都做到了 status line; the
+  // renderer ignores unknown statusTypes and falls back to stored content).
+  // U4 gains the three plan info markers: plan_no_progress (the two-rounds
+  // stop note), plan_paused (the Stop-button / app-quit paused marker) and
+  // plan_completed (the done-fold summary row).
+  statusType?: 'compacting' | 'compaction_complete' | 'response_interrupted' | 'continuing' | 'verifying'
+    | 'no_response' | 'turn_incomplete' | 'turn_stalled' | 'compaction_failed'
+    | 'plan_no_progress' | 'plan_paused' | 'plan_completed';
+  /** POO-481 U4: remaining (non-completed) step count at note time — the note's second line renders it. */
+  planRemaining?: number;
+  /** POO-481 U4: the final list snapshot a plan_completed row can expand to. */
+  planSummary?: PlanMessageSummary;
   // POO-469: why this turn was interrupted. 'app-quit' marks a turn killed by
   // quitting the app (marker pushed on the next launch) — the transcript
   // renders a 「让它接着做」 affordance for it instead of the plain resend one.
@@ -471,6 +481,18 @@ export interface Message {
   questionResponse?: QuestionResponseMetadata;   // Structured answer payload
   // Question cancellation record (user chose "skip for now")
   questionResolution?: QuestionResolutionMetadata;
+}
+
+/**
+ * POO-481 U4: the bounded final-list snapshot carried by a `plan_completed`
+ * info row — total, each step's content + status, and the trace rows the
+ * renderer renders as user-comprehensible lines. Structural (core stays a
+ * leaf); mirrors `PlanTraceRow` from `@polo-ai/shared/protocol/plan.ts`.
+ */
+export interface PlanMessageSummary {
+  total: number;
+  items: Array<{ content: string; status: 'pending' | 'in_progress' | 'completed' | 'awaiting_confirmation' }>;
+  trace: Array<{ kind: 'continue' | 'compact' | 'nudge' | 'verify_failed'; phase?: 'pre' | 'mid'; done: number; failedCount?: number }>;
 }
 
 /** Structured metadata persisted on user messages that answer a question request. */
@@ -532,8 +554,18 @@ export interface StoredMessage {
   // Turn grouping - critical for TurnCard rendering after reload
   isIntermediate?: boolean;
   turnId?: string;
-  // Status type for compaction messages (persisted for reload)
-  statusType?: 'compacting' | 'compaction_complete';
+  // Status type for compaction messages (persisted for reload).
+  // POO-481 U4: widened to the POO-479 turn-stop markers + the three plan
+  // info markers + POO-481 'verifying' so a reloaded transcript renders the
+  // same localized rows it streamed (writeSessionJsonl serializes the whole
+  // message; this union documents what reload consumers may switch on).
+  statusType?: 'compacting' | 'compaction_complete' | 'response_interrupted' | 'continuing' | 'verifying'
+    | 'no_response' | 'turn_incomplete' | 'turn_stalled' | 'compaction_failed'
+    | 'plan_no_progress' | 'plan_paused' | 'plan_completed';
+  /** POO-481 U4: remaining (non-completed) step count at note time (persisted for reload). */
+  planRemaining?: number;
+  /** POO-481 U4: the final list snapshot a plan_completed row can expand to (persisted for reload). */
+  planSummary?: PlanMessageSummary;
   // Info level for info messages (persisted for reload)
   infoLevel?: 'info' | 'warning' | 'error' | 'success';
   // Error display fields
@@ -841,14 +873,45 @@ export interface AgentEventUsage {
 }
 
 /**
+ * POO-481: the plan (task list) record as it travels on `plan_update`
+ * events. Structural mirror of `PlanRecord` from `@polo-ai/shared/protocol/
+ * plan.ts` (the authority — core must stay a leaf, so the shape is
+ * duplicated here and pinned by a shared-side assignability test). Edit both
+ * together.
+ */
+export interface PlanRecordSnapshot {
+  id: string;
+  status: 'active' | 'paused' | 'stopped' | 'completed' | 'superseded';
+  pauseReason?: 'user_stop' | 'app_quit' | 'error';
+  stopReason?: 'no_progress' | 'incomplete' | 'thinking_only' | 'empty_response' | 'stalled' | 'no_response' | 'compaction_failed' | 'error';
+  objective: string;
+  items: Array<{
+    id: string;
+    content: string;
+    activeForm?: string;
+    status: 'pending' | 'in_progress' | 'completed' | 'awaiting_confirmation';
+    credited: boolean;
+  }>;
+  noProgressRounds: number;
+  verificationFailures: number;
+  trace: Array<{ kind: 'continue' | 'compact' | 'nudge' | 'verify_failed'; phase?: 'pre' | 'mid'; done: number; failedCount?: number }>;
+  writtenPaths: string[];
+  facts: Array<{ seq: number; toolName: string; inputSummary: string; resultSummary?: string; isError?: boolean }>;
+  createdAt: number;
+  updatedAt: number;
+  revision: number;
+  turnId?: string;
+}
+
+/**
  * Events emitted by PoloAi during chat
  * turnId: Correlation ID from the API's message.id, groups all events in an assistant turn
  */
 export type AgentEvent =
   // POO-479 unit 4: statusType carries the machine-readable phase the renderer
-  // localizes from (compacting = 整理对话, continuing = 接着写) instead of
-  // sniffing the English message text.
-  | { type: 'status'; message: string; statusType?: 'compacting' | 'continuing' }
+  // localizes from (compacting = 整理对话, continuing = 接着写, verifying =
+  // 正在核对, POO-481) instead of sniffing the English message text.
+  | { type: 'status'; message: string; statusType?: 'compacting' | 'continuing' | 'verifying' }
   | { type: 'info'; message: string }
   | { type: 'text_delta'; text: string; turnId?: string; parentToolUseId?: string }
   | { type: 'text_complete'; text: string; isIntermediate?: boolean; turnId?: string; parentToolUseId?: string; sdkMessageId?: string }
@@ -929,9 +992,25 @@ export type AgentEvent =
         overflowResends: number;
         compactions: number;
         segments: number;
+        /** POO-481 (plan §4): the plan continuation loop's hidden keep-going reminders this turn (nudges + redo reminders). */
+        planNudges: number;
       };
       reasons: string[];
-    };
+    }
+  // POO-481 (plan §4) — the pi worker's plan (task list) events, mapped by
+  // the Pi event adapter. `plan_update` rides every accepted `todo` call and
+  // every worker-side status transition; the SessionManager merges the
+  // snapshot onto its persisted copy (facts/writtenPaths survive there).
+  // Internal events: never forwarded to the renderer as-is.
+  | { type: 'plan_update'; supersededId?: string; snapshot: PlanRecordSnapshot }
+  // The worker asks the main process to run the independent plan
+  // verification (U5 wires the real query; the pi chat loop answers
+  // `plan_verify_response` on the worker protocol). `replyExcerpt` (U5
+  // review 必修2) carries the first 2 000 chars of the worker's HELD merged
+  // reply — the final text is not released until the verification settles,
+  // so the material can only get it ON the request. Optional: an older
+  // worker omits it and the material marks the gap (no transcript fallback).
+  | { type: 'plan_verify_request'; requestId: string; replyExcerpt?: string };
 
 /**
  * Generate a unique message ID

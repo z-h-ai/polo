@@ -46,7 +46,9 @@ import {
  */
 type PoloWorkerTurnEvent =
   | { type: 'polo_turn_status'; phase?: string; reason?: string; attempt?: number }
-  | { type: 'polo_turn_end'; outcome?: string; auto?: Record<string, number>; reasons?: string[] };
+  | { type: 'polo_turn_end'; outcome?: string; auto?: Record<string, number>; reasons?: string[] }
+  | { type: 'polo_plan_update'; supersededId?: string; snapshot?: unknown }
+  | { type: 'polo_plan_verify'; requestId?: string; replyExcerpt?: string };
 
 /**
  * Combined event type the adapter can handle.
@@ -590,6 +592,9 @@ export class PiEventAdapter extends BaseEventAdapter {
         // the NON-UI `turn_started` liveness event — the SessionManager
         // permanently disarms its no-motion watchdog on it. continuing maps
         // to the 接着写 status the renderer localizes via statusType.
+        // POO-481: verifying maps to statusType 'verifying' (正在核对是否都
+        // 做到了) — like continuing, the message text is a fallback; the
+        // renderer localizes from statusType (plan §4 新 statusType).
         const statusEvent = event as unknown as { phase?: string };
         if (statusEvent.phase === 'started') {
           if (!this.turnStartedSignaled) {
@@ -598,6 +603,8 @@ export class PiEventAdapter extends BaseEventAdapter {
           }
         } else if (statusEvent.phase === 'continuing') {
           yield { type: 'status', message: 'Continuing where it left off...', statusType: 'continuing' };
+        } else if (statusEvent.phase === 'verifying') {
+          yield { type: 'status', message: 'Verifying that everything was done...', statusType: 'verifying' };
         }
         break;
       }
@@ -626,9 +633,53 @@ export class PiEventAdapter extends BaseEventAdapter {
             overflowResends: endEvent.auto?.overflowResends ?? 0,
             compactions: endEvent.auto?.compactions ?? 0,
             segments: endEvent.auto?.segments ?? 0,
+            // POO-481 (plan §4): the plan continuation loop's hidden
+            // keep-going reminders this turn. The main process' aggregation
+            // (turnTimingRetries) picks it up from here.
+            planNudges: endEvent.auto?.planNudges ?? 0,
           },
           reasons: Array.isArray(endEvent.reasons) ? endEvent.reasons.map(String) : [],
         };
+        break;
+      }
+
+      case 'polo_plan_update': {
+        // POO-481 (plan §4): the worker's task-list state after an accepted
+        // `todo` call or a worker-side status transition. Internal AgentEvent
+        // (`plan_update`) for the SessionManager's persisted copy — never a
+        // renderer event. A snapshot-less envelope is dropped (nothing to
+        // apply), like the pi_turn_anchor guard above.
+        const planEvent = event as unknown as { supersededId?: unknown; snapshot?: unknown };
+        if (planEvent.snapshot && typeof planEvent.snapshot === 'object') {
+          yield {
+            type: 'plan_update',
+            ...(typeof planEvent.supersededId === 'string' ? { supersededId: planEvent.supersededId } : {}),
+            snapshot: planEvent.snapshot as Extract<PoloAiEvent, { type: 'plan_update' }>['snapshot'],
+          };
+        }
+        break;
+      }
+
+      case 'polo_plan_verify': {
+        // POO-481 (plan §4): the worker asks the main process to run the
+        // independent plan verification. Internal AgentEvent
+        // (`plan_verify_request`) — the chat loop answers with
+        // `plan_verify_response`; never forwarded to the renderer.
+        // replyExcerpt (U5 review 必修2): the held merged reply's first
+        // 2 000 chars ride through — the transcript has no final text yet
+        // while the verification waits. Optional: an older worker without
+        // the field maps to a request without it (the material marks the
+        // gap; no session-level fallback).
+        const verifyEvent = event as unknown as { requestId?: unknown; replyExcerpt?: unknown };
+        if (typeof verifyEvent.requestId === 'string') {
+          yield {
+            type: 'plan_verify_request',
+            requestId: verifyEvent.requestId,
+            ...(typeof verifyEvent.replyExcerpt === 'string' && verifyEvent.replyExcerpt.length > 0
+              ? { replyExcerpt: verifyEvent.replyExcerpt }
+              : {}),
+          };
+        }
         break;
       }
 

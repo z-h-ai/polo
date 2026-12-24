@@ -1621,6 +1621,7 @@ describe('PiEventAdapter', () => {
           overflowResends: 0,
           compactions: 1,
           segments: 0,
+          planNudges: 0,
         },
         reasons: ['output_limit_text', 'compaction_failed_presend'],
       });
@@ -1640,6 +1641,7 @@ describe('PiEventAdapter', () => {
           overflowResends: 0,
           compactions: 0,
           segments: 0,
+          planNudges: 0,
         },
         reasons: [],
       }]);
@@ -1666,6 +1668,44 @@ describe('PiEventAdapter', () => {
       } finally {
         logWarn.mockRestore();
       }
+    });
+  });
+
+  describe('plan verification wire (POO-481 U5 review 必修2)', () => {
+    it('polo_plan_verify maps to the internal plan_verify_request WITH the reply excerpt', () => {
+      const events = collect(adapter.adaptEvent({
+        type: 'polo_plan_verify',
+        requestId: 'turn-1:plan-verify-1',
+        replyExcerpt: 'The held merged reply, first 2000 chars.',
+      } as any));
+      expect(events).toEqual([{
+        type: 'plan_verify_request',
+        requestId: 'turn-1:plan-verify-1',
+        replyExcerpt: 'The held merged reply, first 2000 chars.',
+      }]);
+    });
+
+    it('an old worker without replyExcerpt maps to a request WITHOUT the field (optional, never fabricated)', () => {
+      const events = collect(adapter.adaptEvent({
+        type: 'polo_plan_verify',
+        requestId: 'turn-1:plan-verify-2',
+      } as any));
+      expect(events).toEqual([{ type: 'plan_verify_request', requestId: 'turn-1:plan-verify-2' }]);
+      expect(events[0]).not.toHaveProperty('replyExcerpt');
+    });
+
+    it('an empty-string excerpt is dropped (the material treats it as missing, not as "(empty)")', () => {
+      const events = collect(adapter.adaptEvent({
+        type: 'polo_plan_verify',
+        requestId: 'turn-1:plan-verify-3',
+        replyExcerpt: '',
+      } as any));
+      expect(events).toEqual([{ type: 'plan_verify_request', requestId: 'turn-1:plan-verify-3' }]);
+      expect(events[0]).not.toHaveProperty('replyExcerpt');
+    });
+
+    it('a snapshot-less envelope is still dropped like the plan_update guard', () => {
+      expect(collect(adapter.adaptEvent({ type: 'polo_plan_verify' } as any))).toHaveLength(0);
     });
   });
 });

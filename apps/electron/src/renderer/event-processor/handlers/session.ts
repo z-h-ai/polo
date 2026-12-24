@@ -42,6 +42,7 @@ import type {
   QuestionResolvedEvent,
   UsageUpdateEvent,
   GoalProjectionEvent,
+  PlanProjectionEvent,
   ThinkingActivityEvent,
   Effect,
 } from '../types'
@@ -232,6 +233,9 @@ export function handleTypedError(
  * marker), and `continuing` appends NO transcript row at all — the bottom
  * ProcessingIndicator already renders the localized 接着写 line from
  * currentStatus (TC-BASE-02: 只有状态行这一行; TC-BASE-15: 中英文案都齐).
+ * POO-481 U7: `verifying` (the independent plan check) appends no transcript
+ * row either — the same currentStatus line renders chat.processing.verifying;
+ * acceptance PLAN-08 pins「无多余转录行」.
  */
 export function handleStatus(
   state: SessionState,
@@ -240,7 +244,7 @@ export function handleStatus(
   const { session, streaming } = state
 
   let updatedSession = session
-  if (event.statusType !== 'continuing') {
+  if (event.statusType !== 'continuing' && event.statusType !== 'verifying') {
     const statusMessage: Message = {
       id: generateMessageId(),
       role: 'status',
@@ -302,6 +306,10 @@ export function handleInfo(
   // carry a machine statusType the transcript renders as the localized
   // chat.turnStop.* copy (+ the resend affordance for no_response /
   // compaction_failed) — pass it through verbatim.
+  // POO-481 U7: the plan notes carry their render payloads too —
+  // planRemaining drives the note's「还剩 N 步没做」second line and
+  // planSummary the plan_completed fold; both land on the stored Message so
+  // a reloaded transcript renders the same rows.
   const infoMessage: Message = {
     id: generateMessageId(),
     role: 'info',
@@ -309,6 +317,8 @@ export function handleInfo(
     timestamp: event.timestamp ?? Date.now(),
     infoLevel: event.level,
     statusType: event.statusType,
+    ...(event.planRemaining !== undefined ? { planRemaining: event.planRemaining } : {}),
+    ...(event.planSummary !== undefined ? { planSummary: event.planSummary } : {}),
   }
 
   return {
@@ -566,6 +576,27 @@ export function handleGoalProjection(
     state,
     effects: [{
       type: 'goal_projection',
+      sessionId: event.sessionId,
+      projection: event.projection,
+    }],
+  }
+}
+
+/**
+ * Handle plan_projection (POO-481 U6) — forward the server's authoritative
+ * task-list projection to the App layer as an effect. Mirrors
+ * handleGoalProjection: the projection is per-session App state (not message
+ * state), so the session passes through unchanged and the App store applies
+ * the revision gate.
+ */
+export function handlePlanProjection(
+  state: SessionState,
+  event: PlanProjectionEvent
+): ProcessResult {
+  return {
+    state,
+    effects: [{
+      type: 'plan_projection',
       sessionId: event.sessionId,
       projection: event.projection,
     }],

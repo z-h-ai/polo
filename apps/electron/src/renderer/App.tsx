@@ -10,7 +10,7 @@ import { i18n } from '@polo-ai/shared/i18n'
 import { useTheme } from '@/hooks/useTheme'
 import type { ThemeOverrides } from '@config/theme'
 import { useSetAtom, useStore, useAtomValue, useAtom } from 'jotai'
-import type { Session, Workspace, SessionEvent, Message, FileAttachment, StoredAttachment, PermissionRequest, CredentialRequest, CredentialResponse, SetupNeeds, SessionStatus, NewChatActionParams, ContentBadge, LlmConnectionWithStatus, PermissionModeState, AdminStatusResult, QuestionRequest, QuestionResolution, QuestionResolutionResult, GoalProjection } from '../shared/types'
+import type { Session, Workspace, SessionEvent, Message, FileAttachment, StoredAttachment, PermissionRequest, CredentialRequest, CredentialResponse, SetupNeeds, SessionStatus, NewChatActionParams, ContentBadge, LlmConnectionWithStatus, PermissionModeState, AdminStatusResult, QuestionRequest, QuestionResolution, QuestionResolutionResult, GoalProjection, PlanProjection } from '../shared/types'
 import type { WebElementReference } from '@polo-ai/core/types'
 import { elementDraftRefsAtomFamily } from '@/atoms/sidebar-browser'
 import { projectAssetDraftRefsAtomFamily, type ProjectAssetMentionDraft } from '@/atoms/project-context'
@@ -95,6 +95,7 @@ import {
   forceSessionMessagesReloadAtom,
   backgroundTasksAtomFamily,
   applyGoalProjectionAtom,
+  applyPlanProjectionAtom,
   goalStartIntentForSession,
   sendFailureAtomFamily,
   windowWorkspaceIdAtom,
@@ -1113,6 +1114,37 @@ export default function App() {
     }
   }, [applyGoalProjection])
 
+  // =========================================================================
+  // POO-481 U6 Plan projection state (event stream + hydration, one revision gate)
+  // =========================================================================
+
+  /**
+   * Single revision gate for a session's task-list (plan) projection — the
+   * goal gate's mirror (POO-481): BOTH the plan_projection event stream and
+   * the sessions:planProjection hydration pull land in
+   * applyPlanProjectionAtom; a projection with `revision <=` the highest seen
+   * is DROPPED, so a stale event never regresses live progress and a slow
+   * hydration receipt never clobbers a fresher turn's list.
+   */
+  const applyPlanProjection = useCallback((sessionId: string, projection: PlanProjection) => {
+    store.set(applyPlanProjectionAtom, sessionId, projection)
+  }, [store])
+
+  /** Hydration pull for late joiners (open/refresh/reconnect) — mirrors reconcileGoalProjection. */
+  const reconcilePlanProjection = useCallback(async (sessionId: string, isSessionCurrent?: () => boolean) => {
+    try {
+      const projection = await window.electronAPI.getPlanProjection(sessionId)
+      if (isSessionCurrent && !isSessionCurrent()) return
+      if (!projection) return
+      applyPlanProjection(sessionId, projection)
+    } catch (error) {
+      window.electronAPI.debugLog('[Plan] Failed to reconcile plan projection', {
+        sessionId,
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
+  }, [applyPlanProjection])
+
   const syncSessionOptionsFromSession = useCallback((session: Session) => {
     setSessionOptions(prev => {
       const next = new Map(prev)
@@ -1176,6 +1208,8 @@ export default function App() {
           void reconcilePermissionModeState(sessionId, () => accountSessionEpochRef.current === capturedEpoch)
           // POO-134: hydrate the Goal projection for late joiners (open/refresh).
           void reconcileGoalProjection(sessionId, () => accountSessionEpochRef.current === capturedEpoch)
+          // POO-481 U6: same pull for the task-list (plan) projection.
+          void reconcilePlanProjection(sessionId, () => accountSessionEpochRef.current === capturedEpoch)
           if (preservedStaleMessages) outcome = 'preserved_stale_messages'
         },
       )
@@ -1184,7 +1218,7 @@ export default function App() {
       console.error(`[App] Failed to refresh session ${sessionId}:`, err)
       return 'failed'
     }
-  }, [clearStreamingState, flushTextDeltas, replaceLoadedSession, syncSessionOptionsFromSession, reconcilePermissionModeState, reconcileGoalProjection, store])
+  }, [clearStreamingState, flushTextDeltas, replaceLoadedSession, syncSessionOptionsFromSession, reconcilePermissionModeState, reconcileGoalProjection, reconcilePlanProjection, store])
 
   // POO-415: the ready effect and the space-context effect both load the
   // session list in the same commit — concurrent loads for the SAME space
@@ -1284,6 +1318,8 @@ export default function App() {
             reconcilePermissionModeState(s.id, isCurrent),
             // POO-134: hydrate each session's Goal projection on first list load.
             reconcileGoalProjection(s.id, isCurrent),
+            // POO-481 U6: same pull for the task-list (plan) projection.
+            reconcilePlanProjection(s.id, isCurrent),
           ])
         })
       )
@@ -1340,7 +1376,7 @@ export default function App() {
       setSessionLoadError(formatSessionLoadFailure(err))
       setSessionsLoaded(true)
     }
-  }, [clearLateDeltaTargets, dropAllTextDeltas, initializeSessions, initialSessionId, reconcilePermissionModeState, reconcileGoalProjection, windowWorkspaceId])
+  }, [clearLateDeltaTargets, dropAllTextDeltas, initializeSessions, initialSessionId, reconcilePermissionModeState, reconcileGoalProjection, reconcilePlanProjection, windowWorkspaceId])
 
   // POO-415: single-flight wrapper — see sessionsLoadInFlightRef above.
   const loadSessionsFromServer = useCallback(async () => {
@@ -1472,6 +1508,8 @@ export default function App() {
           reconcilePermissionModeState(s.id, isCurrent),
           // POO-134: reconnect metadata refresh also re-pulls Goal projections.
           reconcileGoalProjection(s.id, isCurrent),
+          // POO-481 U6: same pull for the task-list (plan) projection.
+          reconcilePlanProjection(s.id, isCurrent),
         ])
       }))
       // P3-1: the reconcile tail is fenced too.
@@ -1493,7 +1531,7 @@ export default function App() {
       })
       return null
     }
-  }, [store, syncSessionOptionsFromSession, reconcilePermissionModeState, reconcileGoalProjection, pendingQuestionGuardRef, windowWorkspaceId, windowRemoteWorkspaceId])
+  }, [store, syncSessionOptionsFromSession, reconcilePermissionModeState, reconcileGoalProjection, reconcilePlanProjection, pendingQuestionGuardRef, windowWorkspaceId, windowRemoteWorkspaceId])
 
   // Stale session watchdog — catches stuck sessions that the reconnect protocol misses
   const { trackSessionActivity } = useStaleSessionRecovery({
@@ -2426,6 +2464,12 @@ export default function App() {
             applyGoalProjection(sessionId, effect.projection)
             break
           }
+          case 'plan_projection': {
+            // POO-481 U6: the plan store applies the same monotonic revision
+            // gate shared with the sessions:planProjection hydration pull.
+            applyPlanProjection(sessionId, effect.projection)
+            break
+          }
         }
       }
 
@@ -2706,6 +2750,7 @@ export default function App() {
     applyPermissionModeState,
     reconcilePermissionModeState,
     applyGoalProjection,
+    applyPlanProjection,
     applyEventBillingBlockForSession,
     dropAllTextDeltas,
     showSessionNotification,
@@ -3757,6 +3802,35 @@ export default function App() {
     })()
   }, [])
 
+  /**
+   * POO-481 U6: resume the session's paused task list. Fire-and-forget by
+   * contract — the planResume command settles only when the resumed turn ends
+   * (U4 review), so NOTHING in the UI awaits this promise for state; the
+   * strip's paused→running flip rides the plan_projection event stream. The
+   * awaited result here exists solely to surface a server-side rejection as
+   * a toast (same shape as the goal commands).
+   */
+  const handlePlanResume = useCallback((sessionId: string) => {
+    void (async () => {
+      try {
+        const result = await window.electronAPI.sessionCommand(sessionId, { type: 'planResume' })
+        if (
+          result
+          && typeof result === 'object'
+          && 'ok' in result
+          && (result as { ok?: unknown }).ok === false
+        ) {
+          const errorText = (result as { error?: string }).error ?? ''
+          toast.error(i18n.t('chat.plan.commandFailed', { error: errorText }), { duration: 5000 })
+        }
+      } catch (error) {
+        toast.error(i18n.t('chat.plan.commandFailed', {
+          error: error instanceof Error ? error.message : String(error),
+        }), { duration: 5000 })
+      }
+    })()
+  }, [])
+
   // Handle input draft changes per session with debounced persistence
   const draftSaveTimeoutRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map())
 
@@ -4500,6 +4574,8 @@ export default function App() {
     onSessionOptionsChange: handleSessionOptionsChange,
     // POO-134: Goal lifecycle (goalPause/goalResume/goalEnd)
     onGoalCommand: handleGoalCommand,
+    // POO-481 U6: resume the paused task list (fire-and-forget; projection events drive the strip)
+    onPlanResume: handlePlanResume,
     onInputChange: handleInputChange,
     onAttachmentsChange: handleAttachmentsChange,
     // New chat (via deep link navigation)
@@ -4564,6 +4640,7 @@ export default function App() {
     handleReset,
     handleSessionOptionsChange,
     handleGoalCommand,
+    handlePlanResume,
     handleInputChange,
     handleAttachmentsChange,
     openNewChat,

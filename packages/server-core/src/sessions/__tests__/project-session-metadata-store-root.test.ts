@@ -248,7 +248,10 @@ describe('project session metadata writes use the real store root (POO-416)', ()
     // POO-416 pinned 8; POO-467 added one sanctioned site
     // (markNotificationsSeen) — same store-root spelling. The turn-end
     // fresh-event write reuses the site POO-416 already repaired.
-    expect(storeRootCalls.length).toBe(9)
+    // POO-481 added one more sanctioned site (persistPlanMetadataCold,
+    // cold-write of plan metadata from the plan controller) — same
+    // store-root spelling.
+    expect(storeRootCalls.length).toBe(10)
 
     const functionSource = (startMarker: string, endMarker: string): string => {
       const start = source.indexOf(startMarker)

@@ -280,6 +280,11 @@ export interface AppShellContextType {
   // errors surface as toasts in the App layer.
   onGoalCommand?: (sessionId: string, command: 'goalPause' | 'goalResume' | 'goalEnd') => void
 
+  // POO-481 U6: resume the session's paused task list (plan) — the RPC is
+  // fire-and-forget (the command settles at turn end); UI state updates ride
+  // the plan_projection event stream, never the promise.
+  onPlanResume?: (sessionId: string) => void
+
   // Input draft callback
   onInputChange: (sessionId: string, value: string) => void
 

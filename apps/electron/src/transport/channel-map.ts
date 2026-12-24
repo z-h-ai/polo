@@ -69,6 +69,9 @@ export const CHANNEL_MAP = {
   getPendingPlanExecution: invoke(RPC_CHANNELS.sessions.GET_PENDING_PLAN_EXECUTION),
   getSessionPermissionModeState: invoke(RPC_CHANNELS.sessions.GET_PERMISSION_MODE_STATE),
   getGoalProjection: invoke(RPC_CHANNELS.sessions.GET_GOAL_PROJECTION),
+  // POO-481 U6: the task-list (plan) projection hydration pull — mirrors the
+  // goal projection entry (channel registered in U4's routing table).
+  getPlanProjection: invoke(RPC_CHANNELS.sessions.GET_PLAN_PROJECTION),
 
   // Event listeners
   onSessionEvent: listener(RPC_CHANNELS.sessions.EVENT),

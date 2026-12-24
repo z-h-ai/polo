@@ -510,8 +510,10 @@ interface ProcessingIndicatorProps {
   /** POO-479 unit 4: machine phase of the explicit status — when set, the
    *  line renders the localized copy (compacting → chat.processing.compacting,
    *  continuing → chat.processing.continuing) instead of the raw English
-   *  message; the「· 已 X」suffix keeps coming from the existing timer. */
-  statusType?: 'compacting' | 'continuing'
+   *  message; the「· 已 X」suffix keeps coming from the existing timer.
+   *  POO-481 U7: 'verifying' renders chat.processing.verifying (the 独立核验
+   *  phase — 说结果不说机制, the raw English never reaches the user). */
+  statusType?: 'compacting' | 'continuing' | 'verifying'
   /** POO-436: epoch ms of the OPEN thinking stretch — shows the real
    *  thinking-progress copy while set; the timer clears with the stretch. */
   thinkingSince?: number
@@ -554,7 +556,9 @@ export function ProcessingIndicator({ startTime, statusMessage, statusType, thin
     ? t('chat.processing.compacting')
     : statusType === 'continuing'
       ? t('chat.processing.continuing')
-      : statusMessage
+      : statusType === 'verifying'
+        ? t('chat.processing.verifying')
+        : statusMessage
 
   // Cycle through messages every 10 seconds (only when not showing status or
   // the real thinking progress)
@@ -2836,6 +2840,16 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
                                 }
                               }
                             })()}
+                            planResumeDisabled={(() => {
+                              // POO-481 U7: a plan_paused marker the transcript
+                              // has already moved past (a user message follows)
+                              // renders its「继续」button disabled — resuming a
+                              // superseded list would resurrect stale state.
+                              return turn.message.role === 'info'
+                                && turn.message.statusType === 'plan_paused'
+                                && turns.slice(index + 1).some(t => t.type === 'user')
+                            })()}
+                            onPlanResume={appShellContext.onPlanResume}
                           />
                         </div>
                       )
@@ -3345,6 +3359,15 @@ interface MessageBubbleProps {
   compactMode?: boolean
   /** Callback to resend the user message that preceded an error */
   onRetry?: () => void
+  /** POO-481 U7: the plan_paused marker's「继续」affordance fires this shell
+   *  command (the same fire-and-forget call PlanStrip's resume makes); the
+   *  host passes its stable context callback down — the bubble carries no
+   *  shell-context import of its own. */
+  onPlanResume?: (sessionId: string) => void
+  /** POO-481 U7: a plan_paused marker a user message has already answered
+   *  keeps its「继续」affordance visible but inert (time-order judged by the
+   *  transcript, same rule as the resend affordance). */
+  planResumeDisabled?: boolean
   // POO-367 PFU-16: the S-01 hover share props were removed with the entry.
 }
 
@@ -3425,6 +3448,108 @@ function ErrorMessage({ message: sourceMessage, onOpenUrl, sessionId, onRetry }:
   )
 }
 
+// ============================================================================
+// POO-481 U7 — the plan_completed fold (plan §9)
+// ============================================================================
+
+/** One trace row's shape (mirrors core's PlanMessageSummary.trace entries). */
+type PlanTraceEntry = NonNullable<Message['planSummary']>['trace'][number]
+
+/** The trace copy keys, keyed by kind — pinned by the plan-copy audit. */
+const PLAN_TRACE_AFTER_KEYS = {
+  continue: 'chat.plan.trace.continue.after',
+  compact: 'chat.plan.trace.compact.after',
+  nudge: 'chat.plan.trace.nudge.after',
+} as const
+const PLAN_TRACE_DURING_KEYS = {
+  continue: 'chat.plan.trace.continue.during',
+  compact: 'chat.plan.trace.compact.during',
+  nudge: 'chat.plan.trace.nudge.during',
+} as const
+
+/**
+ * POO-481 U7 (plan §9 trace copy): one trace row resolves to its locale key
+ * and interpolation. done ≥ 1 reads 「第 n 步完成后」, done = 0 reads
+ * 「第 n 步进行中」 (the work was still on step 1); a compaction that ran
+ * BEFORE the current step reads 「第 n 步开始前」 with n = done + 1, and a
+ * mid-step compaction follows the shared rule. verify_failed counts the
+ * steps that failed THAT verification — the row's own failedCount (written
+ * at reopen time), because the redo round may grow the list and break the
+ * old total − done estimate. Rows written before the field existed fall
+ * back to that estimate — for them it is only an ESTIMATE: exact while the
+ * list length is unchanged since the failure; a redo round that added
+ * steps skews those old rows just the same.
+ */
+export function planTraceLine(row: PlanTraceEntry, total: number): { key: string; values: Record<string, number> } {
+  if (row.kind === 'verify_failed') {
+    return { key: 'chat.plan.trace.verifyFailed', values: { count: Math.max(row.failedCount ?? total - row.done, 0) } }
+  }
+  if (row.kind === 'compact' && row.phase === 'pre') {
+    return { key: 'chat.plan.trace.compact.before', values: { n: row.done + 1 } }
+  }
+  if (row.done >= 1) {
+    return { key: PLAN_TRACE_AFTER_KEYS[row.kind], values: { n: row.done } }
+  }
+  return { key: PLAN_TRACE_DURING_KEYS[row.kind], values: { n: 1 } }
+}
+
+/**
+ * POO-481 U7 (plan §9): the plan_completed row — one muted line that folds
+ * out to the finished list (completed steps strike through) and the trace
+ * rows. A separate component so the fold state lives here, like ErrorMessage.
+ */
+function PlanCompletedRow({ message }: { message: Message }) {
+  const { t } = useTranslation()
+  const [open, setOpen] = useState(false)
+  const summary = message.planSummary
+  return (
+    <div className="px-3 py-1 text-[13px] select-none text-muted-foreground">
+      <button
+        type="button"
+        data-testid="chat-plan-done"
+        aria-expanded={open}
+        onClick={() => setOpen(o => !o)}
+        className="flex w-full items-center gap-2 rounded-md text-left transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        <span className="flex h-3 w-3 shrink-0 items-center justify-center">
+          {open ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+        </span>
+        <span className="truncate">{message.content}</span>
+      </button>
+      <AnimatedCollapsibleContent isOpen={open} className="overflow-hidden">
+        {summary && (
+          <div data-testid="chat-plan-done-details" className="space-y-0.5 pl-5 pt-1">
+            {summary.items.map((item, index) => (
+              <div
+                key={`item-${index}`}
+                className={cn(
+                  "min-w-0 truncate",
+                  // Completed steps read as done — the strikethrough is the
+                  // same treatment the todo list gives completed rows.
+                  item.status === 'completed' && "line-through opacity-60",
+                )}
+              >
+                {item.content}
+              </div>
+            ))}
+            {summary.trace.map((row, index) => {
+              const line = planTraceLine(row, summary.total)
+              return (
+                <div
+                  key={`trace-${index}`}
+                  className="opacity-70"
+                >
+                  {t(line.key, line.values)}
+                </div>
+              )
+            })}
+          </div>
+        )}
+      </AnimatedCollapsibleContent>
+    </div>
+  )
+}
+
 function MessageBubble({
   message,
   onOpenFile,
@@ -3439,6 +3564,8 @@ function MessageBubble({
   onPopOut,
   compactMode,
   onRetry,
+  onPlanResume,
+  planResumeDisabled,
 }: MessageBubbleProps) {
   const { t } = useTranslation()
 
@@ -3595,6 +3722,10 @@ function MessageBubble({
     // (compaction_failed) carry the「重新发送」affordance, reusing the
     // interrupted marker's button (spec 4: the client-wide buttons stay
     // 继续 / 重新发送 only).
+    // POO-481 U7: plan_no_progress (the「连续两轮没有进展」note) joins the
+    // same row family, and any note carrying the standalone list's remaining
+    // count (message.planRemaining > 0) grows the chat.plan.remaining second
+    // line — sessions without the field keep the original row byte-for-byte.
     const turnStopCopy = message.statusType === 'no_response'
       ? t('chat.turnStop.noResponse')
       : message.statusType === 'turn_incomplete'
@@ -3603,9 +3734,41 @@ function MessageBubble({
           ? t('chat.turnStop.stalled')
           : message.statusType === 'compaction_failed'
             ? t('chat.turnStop.compactionFailed')
-            : undefined
+            : message.statusType === 'plan_no_progress'
+              ? t('chat.turnStop.planNoProgress')
+              : undefined
     if (turnStopCopy) {
       const canResend = (message.statusType === 'no_response' || message.statusType === 'compaction_failed') && onRetry
+      const planRemaining = message.planRemaining
+      if (typeof planRemaining === 'number' && planRemaining > 0) {
+        return (
+          <div className="flex items-start gap-2 px-3 py-1 text-[13px] select-none text-muted-foreground">
+            <div className="mt-[3px] flex h-3 w-3 shrink-0 items-center justify-center">
+              <Icon className="w-3 h-3" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2">
+                <span>{turnStopCopy}</span>
+                {canResend && (
+                  <button
+                    type="button"
+                    onClick={onRetry}
+                    data-testid="chat-interrupted-resend"
+                    className="ml-1 rounded-md border border-border px-2 py-0.5 text-[12px] text-foreground transition-colors hover:bg-foreground/5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    {t('chat.resendLastMessage')}
+                  </button>
+                )}
+              </div>
+              {/* The small-print second line: the standalone list's remaining
+                  step count at note time (plan §9). */}
+              <div data-testid="chat-plan-remaining">
+                {t('chat.plan.remaining', { count: planRemaining })}
+              </div>
+            </div>
+          </div>
+        )
+      }
       return (
         <div className="flex items-center gap-2 px-3 py-1 text-[13px] select-none text-muted-foreground">
           <div className="w-3 h-3 flex items-center justify-center shrink-0">
@@ -3624,6 +3787,38 @@ function MessageBubble({
           )}
         </div>
       )
+    }
+
+    // POO-481 U7 (plan §9): the paused-list marker — the content already
+    // carries the localized chat.plan.pausedRemaining copy (main-process
+    // fallback). The「继续」affordance fires the planResume session command
+    // without awaiting it (the projection event stream owns the UI state);
+    // a marker a user message has already answered renders disabled (the
+    // transcript's time order, same rule as the resend affordance).
+    if (message.statusType === 'plan_paused' && sessionId && onPlanResume) {
+      return (
+        <div className="flex items-center gap-2 px-3 py-1 text-[13px] select-none text-muted-foreground">
+          <div className="w-3 h-3 flex items-center justify-center shrink-0">
+            <Icon className="w-3 h-3" />
+          </div>
+          <span>{message.content}</span>
+          <button
+            type="button"
+            data-testid="chat-plan-continue"
+            disabled={planResumeDisabled}
+            onClick={() => onPlanResume(sessionId)}
+            className="ml-1 rounded-md border border-border px-2 py-0.5 text-[12px] text-foreground transition-colors hover:bg-foreground/5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50"
+          >
+            {t('chat.plan.resumeMessage')}
+          </button>
+        </div>
+      )
+    }
+
+    // POO-481 U7 (plan §9): the done fold — one「已完成 N 步」line collapsing
+    // the finished list and the trace rows (PlanCompletedRow owns the fold).
+    if (message.statusType === 'plan_completed') {
+      return <PlanCompletedRow message={message} />
     }
 
     // R-AT (体验闭环 F5): the interrupted marker carries a resend affordance —
@@ -3709,6 +3904,19 @@ const MemoizedMessageBubble = React.memo(MessageBubble, (prev, next) => {
     readMessageFileSelectionRefs(prev.message) === readMessageFileSelectionRefs(next.message) &&
     prev.message.skillMentions === next.message.skillMentions &&
     prev.compactMode === next.compactMode &&
+    // POO-481 U7 review (maintainability): the plan info rows read statusType
+    // (branch selector), planRemaining (the second line) and planSummary (the
+    // fold payload) — an in-place update that flips any of them must
+    // re-render. planSummary is object-identical per info message (built once
+    // at push time), so shallow comparison matches this comparator's style.
+    prev.message.statusType === next.message.statusType &&
+    prev.message.planRemaining === next.message.planRemaining &&
+    prev.message.planSummary === next.message.planSummary &&
+    // POO-481 U7: the「继续」affordance turns inert when a user message lands
+    // after the marker — the flag flip must re-render the bubble. The
+    // callback is the shell's stable useCallback'd context function.
+    prev.planResumeDisabled === next.planResumeDisabled &&
+    prev.onPlanResume === next.onPlanResume &&
     prev.onOpenSourceUrl === next.onOpenSourceUrl &&
     prev.onProjectFileClick === next.onProjectFileClick &&
     prev.onFactEntryClick === next.onFactEntryClick

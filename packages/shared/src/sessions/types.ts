@@ -14,6 +14,7 @@ import type { ThinkingLevel } from '../agent/thinking-levels.ts';
 import type { StoredAttachment, MessageRole, ToolStatus, AuthRequestType, AuthStatus, CredentialInputMode, StoredMessage } from '@polo-ai/core/types';
 import type { QuestionRequest, SessionOrigin } from '../protocol/dto.ts';
 import type { GoalRecord } from '../protocol/goal.ts';
+import type { PlanRecord } from '../protocol/plan.ts';
 
 /**
  * Recoverable "answer committed, waiting for agent resume" state.
@@ -107,6 +108,12 @@ export const SESSION_PERSISTENT_FIELDS = [
   'goal',
   'goalHistory',
   'goalProjectionRevision',
+  // POO-481: the session's plan (task list) — the main process' persisted
+  // copy of the worker's live list (facts / writtenPaths and the pause /
+  // resume transitions are main-owned) and the monotonic per-session plan
+  // projection revision. Old JSONL without them stays an ordinary chat.
+  'plan',
+  'planProjectionRevision',
   // POO-240: optional migration stamp on the first line of a migrated
   // personal-history session. Absent on every other session.
   'historyMigration',
@@ -377,6 +384,19 @@ export interface SessionConfig {
    * one Goal can never clobber a newer Goal.
    */
   goalProjectionRevision?: number;
+  /**
+   * POO-481: the session's plan (task list) — the main process' persisted
+   * copy of the worker's live list. Absent on every pre-plan session JSONL —
+   * those remain ordinary chats. A terminal record (completed / superseded)
+   * is kept so the transcript anchor can render; the strip hides it.
+   */
+  plan?: PlanRecord;
+  /**
+   * POO-481: monotonic per-session plan projection revision (same contract
+   * as goalProjectionRevision above; plan_projection consumers reject any
+   * revision <= the highest seen).
+   */
+  planProjectionRevision?: number;
 }
 
 /**

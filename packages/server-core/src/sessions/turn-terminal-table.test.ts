@@ -192,6 +192,25 @@ describe('terminal table: turn_outcome → routing, timing, notes, diag (POO-479
     return submitted[0]![0]!
   }
 
+  /**
+   * Review P3: event-driven settle for the turn-end chain —
+   * onProcessingStopped (fire-and-forget from the chat loop) clears
+   * `isProcessing`, then schedules its step-7/8 callbacks through
+   * setImmediate. Wait for the turn to actually go down, then drain the
+   * macrotask queue a few ticks, instead of sleeping a wall-clock 20ms
+   * (this file's known flake source).
+   */
+  async function settleTurnEnd(managed: unknown): Promise<void> {
+    const state = managed as { isProcessing?: boolean }
+    const deadline = Date.now() + 2000
+    while (state.isProcessing && Date.now() < deadline) {
+      await new Promise(resolve => setImmediate(resolve))
+    }
+    for (let tick = 0; tick < 3; tick += 1) {
+      await new Promise(resolve => setImmediate(resolve))
+    }
+  }
+
   function diagOutcome(): Record<string, unknown> | undefined {
     return writtenDiagRecords.find(record => record.event === 'turn_outcome') as Record<string, unknown> | undefined
   }
@@ -933,5 +952,85 @@ describe('terminal table: turn_outcome → routing, timing, notes, diag (POO-479
     // No turnStop note anywhere on the auth-recovery flow — the error row
     // must not have grown one under ruling ⑥.
     expect(noteOf(managed)).toBeUndefined()
+  }, 20_000)
+
+  // ---------------------------------------------------------------
+  // POO-481 U4 — the ordinary-chat plan (task list) round-trip: an
+  // eligible desktop send carries the plan field + the re-injection
+  // reminder, the worker's plan_update snapshot merges onto the session's
+  // persisted copy, and the NEXT send continues from the merged record
+  // (the plan §3 turn-start table at the terminal-table harness).
+  // ---------------------------------------------------------------
+  const PLAN = {
+    id: 'plan-term-1',
+    status: 'active' as const,
+    objective: 'Build the thing',
+    items: [
+      { id: 't1', content: 'Write the shell', status: 'completed' as const, credited: true },
+      { id: 't2', content: 'Write the pages', status: 'in_progress' as const, credited: false },
+      { id: 't3', content: 'Polish styles', status: 'pending' as const, credited: false },
+    ],
+    noProgressRounds: 0,
+    verificationFailures: 0,
+    trace: [],
+    writtenPaths: ['/ws/src/main.ts'],
+    facts: [{ seq: 1, toolName: 'Write', inputSummary: 'write file /ws/src/main.ts (content 10 chars)' }],
+    createdAt: 1000,
+    updatedAt: 1000,
+    revision: 3,
+  }
+
+  it('POO-481 U4: ordinary-chat plan round-trip — field + reminder out, snapshot merged in, next send continues from it', async () => {
+    const managed = buildSession('term-plan-roundtrip') as unknown as { agent?: unknown; plan?: typeof PLAN; messages: Array<Record<string, unknown>> }
+    managed.plan = { ...PLAN, facts: [], writtenPaths: [] }
+    const chatCalls: Array<{ message: string; options: Record<string, unknown> | undefined }> = []
+    const planTurn1 = { ...PLAN, revision: 4, items: PLAN.items.map(i => ({ ...i, status: (i.id === 't3' ? 'completed' : i.status) as 'completed' | 'in_progress' | 'pending' })) }
+    ;(managed as unknown as { agent?: unknown }).agent = {
+      ...(makeFakeAgent([]) as Record<string, unknown>),
+      chat: async function* (message: string, _attachments: unknown, options: Record<string, unknown>) {
+        chatCalls.push({ message, options })
+        yield { type: 'text_complete', text: 'working', isIntermediate: false, turnId: 't1' }
+        yield { type: 'plan_update', snapshot: planTurn1 }
+        yield { type: 'turn_outcome', outcome: 'completed', auto: { ...AUTO, planNudges: 1 }, reasons: [] }
+        yield { type: 'complete' }
+      },
+    }
+    await sm.sendMessage('term-plan-roundtrip', 'go on', undefined, undefined, { invocationSource: 'desktop' })
+    const record = await singleSubmittedRecord()
+    await settleTurnEnd(managed)
+
+    // The prompt carried the plan field (facts stripped) and the re-injection
+    // reminder appended to the SAME <system-reminder> entry as POO-480's.
+    expect(chatCalls[0]!.options?.planTurn).toMatchObject({ continuation: true })
+    expect(((chatCalls[0]!.options?.planTurn as { record?: typeof PLAN }).record?.facts) ?? []).toEqual([])
+    expect(chatCalls[0]!.message).toContain('Current task list (1 of 3 done):')
+    expect(chatCalls[0]!.message).toContain('Continue from the remaining steps if the message above relates to this task')
+    // The snapshot merged onto the persisted copy.
+    expect(managed.plan?.revision).toBe(4)
+    expect(managed.plan?.items.find(i => i.id === 't3')?.status).toBe('completed')
+    // Review P2-1: the plan continuation loop's keep-going reminders count in
+    // the retries aggregate and ride the diag record.
+    expect(record.retries).toBe(RETRIES_SUM + 1)
+    expect(diagOutcome()).toMatchObject({ event: 'turn_outcome', outcome: 'completed', planNudges: 1 })
+
+    // The NEXT send continues from the MERGED record (2 of 3 done now).
+    ;(managed as unknown as { agent?: unknown }).agent = {
+      ...(makeFakeAgent(yieldsFor('completed')) as Record<string, unknown>),
+      chat: async function* (message: string, _attachments: unknown, options: Record<string, unknown>) {
+        chatCalls.push({ message, options })
+        for (const event of yieldsFor('completed')) yield event
+      },
+    }
+    await sm.sendMessage('term-plan-roundtrip', 'and then', undefined, undefined, { invocationSource: 'desktop' })
+    await flushTimingQueue()
+    expect(submitted).toHaveLength(2)
+    await settleTurnEnd(managed)
+    expect(chatCalls[1]!.options?.planTurn).toMatchObject({ continuation: true })
+    expect((chatCalls[1]!.options?.planTurn as { record?: typeof PLAN }).record?.revision).toBe(4)
+    expect(chatCalls[1]!.message).toContain('Current task list (2 of 3 done):')
+    // The second turn was clean (completed terminal) — no stop body is
+    // parked, so ONLY the plan reminder rides the frame.
+    expect(chatCalls[1]!.message).not.toContain('Your previous reply stopped before finishing')
+    expect(chatCalls[1]!.message.match(/<system-reminder>/g)).toHaveLength(1)
   }, 20_000)
 })

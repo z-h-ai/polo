@@ -476,6 +476,14 @@ export interface ChatOptions {
    * alongside {@link ChatOptions.onDemandSkills} so the catalog carries the
    * same local-Skills/bundled policy statement the discovery block had. */
   onDemandLocalSkillsAllowed?: boolean;
+  /**
+   * POO-481 (plan §4): this turn's plan (task list) hand-off, Pi backend
+   * only. `record` is the SessionManager's persisted copy (facts-stripped);
+   * `continuation` = the worker's plan continuation loop may run this turn.
+   * Absent = no plan turn: sessions without the field behave exactly like
+   * v0.91.0 (plan §11). Other backends ignore it.
+   */
+  planTurn?: { record: import('@polo-ai/core/types').PlanRecordSnapshot | null; continuation: boolean };
 }
 
 /**
@@ -966,6 +974,14 @@ export interface AgentBackend {
    * bare completion with no tools, MCP servers or settings.
    */
   queryLlm(request: import('../llm-tool.ts').LLMQueryRequest, options?: import('../llm-tool.ts').LLMQueryOptions): Promise<import('../llm-tool.ts').LLMQueryResult>;
+
+  /**
+   * POO-481 U5 (plan §4): answer one `plan_verify_request` on the worker
+   * protocol (`plan_verify_response`). Optional — only the pi backend speaks
+   * the plan-verification wire; the other backends never emit the request,
+   * so the SessionManager guards on the method's presence.
+   */
+  respondPlanVerify?(response: { requestId: string; ok: boolean; verdict?: unknown; error?: string }): void;
 
   /** Called when a source config changes */
   onSourceChange: SourceChangeCallback | null;

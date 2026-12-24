@@ -5,7 +5,7 @@ import { join } from "path";
 // ---------------------------------------------------------------------------
 // POO-479 unit 4 — the turn-copy audit (spec 3.6, the 不打扰 gate).
 //
-// The six new keys speak to the user in one line of result, never mechanism:
+// The turn-copy keys speak to the user in one line of result, never mechanism:
 // no 截断/上限/压缩/上下文/重试/分块/token wording anywhere, and the only
 // button the new affordances add is the existing「重新发送」(spec 4: the
 // client-wide buttons stay 继续 / 重新发送). zh-Hans and en are the plan §3
@@ -17,27 +17,36 @@ const LOCALES_DIR = join(import.meta.dir, "../locales");
 const NEW_KEYS = [
   "chat.processing.compacting",
   "chat.processing.continuing",
+  "chat.processing.verifying",
   "chat.turnStop.compactionFailed",
   "chat.turnStop.incomplete",
   "chat.turnStop.noResponse",
+  "chat.turnStop.planNoProgress",
   "chat.turnStop.stalled",
 ] as const;
 
 const PLAN_TABLE_ZH: Record<(typeof NEW_KEYS)[number], string> = {
   "chat.processing.compacting": "正在整理之前的对话…",
   "chat.processing.continuing": "正在接着写…",
+  // POO-481 U7/U8 (plan §10 逐字) — the plan verify phase line and the
+  // two-rounds stop note (the fifth turn-stop note, now rendered in
+  // ChatDisplay alongside the original four).
+  "chat.processing.verifying": "正在核对是否都做到了…",
   "chat.turnStop.compactionFailed": "之前的对话没能整理完，这条消息还没发出去。",
   "chat.turnStop.incomplete": "这部分没写完，先停了。你回一句，它就接着做。",
   "chat.turnStop.noResponse": "这条消息没有得到回应。",
+  "chat.turnStop.planNoProgress": "连续两轮没有进展，先停了。你回一句，它就接着做。",
   "chat.turnStop.stalled": "助手长时间没有响应，先停了。你回一句，它就接着做。",
 };
 
 const PLAN_TABLE_EN: Record<(typeof NEW_KEYS)[number], string> = {
   "chat.processing.compacting": "Organizing the earlier conversation…",
   "chat.processing.continuing": "Continuing where it left off…",
+  "chat.processing.verifying": "Verifying that everything was done…",
   "chat.turnStop.compactionFailed": "The earlier conversation couldn't be tidied up, so this message hasn't been sent yet.",
   "chat.turnStop.incomplete": "This part isn't finished, so I stopped here. Reply with anything and it will pick up where it left off.",
   "chat.turnStop.noResponse": "This message didn't get a response.",
+  "chat.turnStop.planNoProgress": "Two rounds in a row made no progress, so I stopped here. Reply with anything and it will pick up where it left off.",
   "chat.turnStop.stalled": "The assistant stopped responding for a long time, so I stopped here. Reply with anything and it will pick up where it left off.",
 };
 
@@ -62,7 +71,7 @@ function locale(lang: string): Record<string, string> {
 const LOCALES = ["zh-Hans", "en", "de", "es", "hu", "ja", "pl"];
 
 describe("POO-479 turn-copy audit (spec 3.6)", () => {
-  it("every locale carries the six keys (parity is the lint; non-emptiness is the audit)", () => {
+  it("every locale carries the turn-copy keys (parity is the lint; non-emptiness is the audit)", () => {
     for (const lang of LOCALES) {
       const messages = locale(lang);
       for (const key of NEW_KEYS) {
@@ -80,7 +89,7 @@ describe("POO-479 turn-copy audit (spec 3.6)", () => {
     }
   });
 
-  it(`none of the six zh strings contains a mechanism word (${BANNED_WORDS.slice(0, 6).join("/")}/token)`, () => {
+  it(`none of the zh turn-copy strings contains a mechanism word (${BANNED_WORDS.slice(0, 6).join("/")}/token)`, () => {
     const zh = locale("zh-Hans");
     for (const key of NEW_KEYS) {
       for (const banned of BANNED_WORDS) {
@@ -89,7 +98,7 @@ describe("POO-479 turn-copy audit (spec 3.6)", () => {
     }
   });
 
-  it("none of the six strings in ANY locale carries a mechanism word", () => {
+  it("none of the turn-copy strings in ANY locale carries a mechanism word", () => {
     for (const lang of LOCALES) {
       const messages = locale(lang);
       for (const key of NEW_KEYS) {

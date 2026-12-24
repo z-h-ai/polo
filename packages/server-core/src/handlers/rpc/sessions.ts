@@ -246,6 +246,10 @@ export const HANDLED_CHANNELS = [
   RPC_CHANNELS.sessions.GET_PENDING_PLAN_EXECUTION,
   RPC_CHANNELS.sessions.GET_PERMISSION_MODE_STATE,
   RPC_CHANNELS.sessions.GET_GOAL_PROJECTION,
+  // POO-481 U4: read-only plan projection hydration pull — declared here
+  // alongside the goal pull per the POO-134 precedent; the handler registers
+  // below next to GET_GOAL_PROJECTION.
+  RPC_CHANNELS.sessions.GET_PLAN_PROJECTION,
   RPC_CHANNELS.sessions.SEARCH_CONTENT,
   RPC_CHANNELS.sessions.GET_FILES,
   RPC_CHANNELS.sessions.GET_NOTES,
@@ -834,6 +838,9 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
     'goalPause',
     'goalResume',
     'goalEnd',
+    // POO-481 U4: resuming the plan (task list) can start agent work — the
+    // offline read-only view refuses, same as goalResume.
+    'planResume',
   ])
 
     // Session commands - consolidated handler for session operations
@@ -1016,6 +1023,10 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
         return sessionManager.goalResume(sessionId)
       case 'goalEnd':
         return sessionManager.goalEnd(sessionId)
+      // POO-481 U4: explicit plan (task list) resume — server-authoritative
+      // like the goal lifecycle; fails closed on missing/terminal plans.
+      case 'planResume':
+        return sessionManager.planResume(sessionId)
       // POO-467 (A5): `clearActiveViewing` never reaches this switch — the
       // token-CAS early intercept above handles it BEFORE the session-scope
       // assertion (P1-3: the session may legitimately have been deleted while
@@ -1066,6 +1077,19 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
     const goalScopeToken = captureCompleteTrustedSessionScopeToken(resolveCallerWorkspaceId(ctx))
     if (!goalScopeToken || !isTrustedSessionScopeTokenCurrent(goalScopeToken)) return null
     return sessionManager.goalProjection(sessionId) ?? null
+  })
+
+  // POO-481 U4: read-only hydration pull for the session's plan (task list)
+  // projection — mirrors the goal pull above (revision gate + CAS + scope).
+  server.handle(RPC_CHANNELS.sessions.GET_PLAN_PROJECTION, async (
+    ctx,
+    sessionId: string
+  ) => {
+    if (sessionOutsideActiveScope(sessionManager, sessionId, resolveCallerWorkspaceId(ctx))) return null
+    // R38-3: post-authorization CAS before disclosure.
+    const planScopeToken = captureCompleteTrustedSessionScopeToken(resolveCallerWorkspaceId(ctx))
+    if (!planScopeToken || !isTrustedSessionScopeTokenCurrent(planScopeToken)) return null
+    return sessionManager.planProjection(sessionId) ?? null
   })
 
   // ============================================================

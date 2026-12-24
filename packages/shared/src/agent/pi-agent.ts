@@ -2327,6 +2327,23 @@ export class PiAgent extends BaseAgent {
   }
 
   /**
+   * POO-481 (plan §4): answer one `polo_plan_verify` request on the worker
+   * protocol. `verdict` shape: `{ overall, items: [{ id, passed, note? }],
+   * summary }`. U5: the SessionManager's chat loop answers the request after
+   * running the real verification query; `cancelProcessing` / agent teardown
+   * abort the pending query WITHOUT answering (a cancel is never a verdict).
+   */
+  respondPlanVerify(response: { requestId: string; ok: boolean; verdict?: unknown; error?: string }): void {
+    this.send({
+      type: 'plan_verify_response',
+      requestId: response.requestId,
+      ok: response.ok,
+      ...(response.verdict !== undefined ? { verdict: response.verdict } : {}),
+      ...(response.error !== undefined ? { error: response.error } : {}),
+    });
+  }
+
+  /**
    * Handle a pre_tool_use_request from the subprocess.
    * Runs the centralized permission pipeline and sends the decision back.
    */
@@ -4495,6 +4512,11 @@ export class PiAgent extends BaseAgent {
         // POO-349 U2b: present only when the on-demand flow is active — the
         // absent key is what clears the subprocess registry back to unset.
         ...(promptActiveSessionTools ? { activeSessionTools: promptActiveSessionTools } : {}),
+        // POO-481 (plan §4): the plan hand-off rides as its own protocol
+        // field — it must never touch the user message bytes, so sessions
+        // without `planTurn` (and no-plan conversations) send exactly the
+        // v0.91.0 request shape. Forwarded verbatim (plan: 原样转发).
+        ...(options?.planTurn !== undefined ? { plan: options.planTurn } : {}),
       });
       // POO-479 unit 4 (plan Q6): the no-motion watchdog in SessionManager
       // arms from HERE — after the prompt is written to the subprocess.
@@ -4529,6 +4551,13 @@ export class PiAgent extends BaseAgent {
           this.forceAbort(AbortReason.SourceActivated);
           return;
         }
+
+        // POO-481 U5 (plan §4): the worker's independent plan verification
+        // request passes THROUGH to the SessionManager's chat loop — the
+        // real verification query runs there and answers via respondPlanVerify.
+        // This layer must not answer it (a fail-fast ok:false here reads as a
+        // verification ERROR on the worker and pollutes the list); the event
+        // stays internal — never forwarded to the renderer.
 
         if (sourceActivationDrain.observe(event, () => this.consumePendingSourceActivationRestart())) {
           yield event;

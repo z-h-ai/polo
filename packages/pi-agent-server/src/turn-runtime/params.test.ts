@@ -1,5 +1,5 @@
 import { beforeEach, afterEach, describe, expect, it } from 'bun:test';
-import { TURN_RUNTIME, resolveTurnRuntimeParams } from './params.ts';
+import { PLAN_LIMITS, TURN_RUNTIME, resolveTurnRuntimeParams } from './params.ts';
 
 /**
  * POO-479 unit 3 (review I4) — the POLO_TURN_RUNTIME_PARAMS test seam: the
@@ -59,5 +59,21 @@ describe('resolveTurnRuntimeParams', () => {
   it('invalid JSON falls back to the defaults instead of throwing', () => {
     process.env[ENV_KEY] = '{not json';
     expect(resolveTurnRuntimeParams()).toEqual({ ...TURN_RUNTIME });
+  });
+
+  it('POO-481: planVerifyTimeoutMs is a params-vocabulary key (env-overridable, default 300s per plan §5)', () => {
+    expect(TURN_RUNTIME.planVerifyTimeoutMs).toBe(300_000);
+    process.env[ENV_KEY] = JSON.stringify({ planVerifyTimeoutMs: 1500 });
+    expect(resolveTurnRuntimeParams().planVerifyTimeoutMs).toBe(1500);
+    delete process.env[ENV_KEY];
+    expect(resolveTurnRuntimeParams().planVerifyTimeoutMs).toBe(300_000);
+  });
+
+  it('POO-481: PLAN_LIMITS pins the plan counting contract (plan §2/§4 U1)', () => {
+    expect(PLAN_LIMITS.maxItems).toBe(50);
+    expect(PLAN_LIMITS.noProgressRounds).toBe(2);
+    expect(PLAN_LIMITS.verifyFailures).toBe(2);
+    expect(PLAN_LIMITS.trace).toBe(40);
+    expect(PLAN_LIMITS.facts).toBe(40);
   });
 });

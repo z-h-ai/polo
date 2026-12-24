@@ -373,6 +373,7 @@ export const initializeSessionsAtom = atom(
         goalProjectionAtomFamily.remove(oldId)
         goalExpandedAtomFamily.remove(oldId)
         goalModeActiveAtomFamily.remove(oldId)
+        planProjectionAtomFamily.remove(oldId)
         if (!(opts?.keepBillingDrafts && get(sendFailureAtomFamily(oldId))?.billingBlocked)) {
           sendFailureAtomFamily.remove(oldId)
         }
@@ -545,6 +546,7 @@ export const removeSessionAtom = atom(
     goalProjectionAtomFamily.remove(sessionId)
     goalExpandedAtomFamily.remove(sessionId)
     goalModeActiveAtomFamily.remove(sessionId)
+    planProjectionAtomFamily.remove(sessionId)
     sendFailureAtomFamily.remove(sessionId)
   }
 )
@@ -944,6 +946,54 @@ export function goalStartIntentForSession(
     ? { goalIntent: { action: 'start' as const } }
     : undefined
 }
+
+// ===========================================================================
+// POO-481 Plan state (per session)
+// ===========================================================================
+
+/**
+ * The server's authoritative task-list (plan) projection per session
+ * (POO-481 U6). Written by App.tsx from BOTH the plan_projection event stream
+ * and the sessions:planProjection hydration pull — through the same revision
+ * gate (applyPlanProjectionAtom): a projection with `revision <=` the highest
+ * seen is dropped. A session without a live list keeps `plan: null` (or the
+ * atom stays null) — PlanStrip renders nothing and the composer zone keeps
+ * the chat-only DOM (PLAN-UI-09 golden sample).
+ */
+export const planProjectionAtomFamily = atomFamily(
+  (_sessionId: string) => atom<import('../../shared/types').PlanProjection | null>(null),
+  (a, b) => a === b
+)
+
+/**
+ * POO-481 revision gate, shared by the plan_projection event stream AND the
+ * sessions:planProjection hydration pull. `revision` is MONOTONIC PER SESSION
+ * and the ONLY ordering consumers may trust: `revision <=` the highest seen
+ * is dropped (returns null) — a stale event can never regress a fresher
+ * projection, and a slow hydration receipt can never clobber live progress.
+ */
+export function reducePlanProjection(
+  current: import('../../shared/types').PlanProjection | null,
+  incoming: import('../../shared/types').PlanProjection,
+): import('../../shared/types').PlanProjection | null {
+  if (current && incoming.revision <= current.revision) return null
+  return incoming
+}
+
+/**
+ * Single application point for BOTH projection entrances (plan_projection
+ * event stream and sessions:planProjection hydration pull). Stale/duplicate
+ * projections are dropped before any state moves. Unlike the goal gate there
+ * is no derived panel transition — PlanStrip is a one-line read-only strip.
+ */
+export const applyPlanProjectionAtom = atom(
+  null,
+  (get, set, sessionId: string, incoming: import('../../shared/types').PlanProjection) => {
+    const next = reducePlanProjection(get(planProjectionAtomFamily(sessionId)), incoming)
+    if (!next) return
+    set(planProjectionAtomFamily(sessionId), next)
+  }
+)
 
 /**
  * Window's current workspace ID — shared between Root (ThemeProvider) and App.

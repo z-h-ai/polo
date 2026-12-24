@@ -303,6 +303,7 @@ import type {
   TestAutomationPayload,
   TestAutomationResult,
   GoalProjection,
+  PlanProjection,
   WindowCloseRequest,
   DirectoryListingResult,
   RemoteSessionTransferPayload,
@@ -832,6 +833,9 @@ export interface ElectronAPI {
   getSessionPermissionModeState(sessionId: string): Promise<PermissionModeState | null>
   // POO-134: read-only Goal projection hydration (null when no Goal state)
   getGoalProjection(sessionId: string): Promise<GoalProjection | null>
+  // POO-481 U6: read-only task-list (plan) projection hydration (null when no
+  // list state) — mirrors the goal projection pull.
+  getPlanProjection(sessionId: string): Promise<PlanProjection | null>
 
   // Workspace management
   getWorkspaces(): Promise<Workspace[]>
