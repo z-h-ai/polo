@@ -855,6 +855,8 @@ export const CHANNEL_MAP = {
   runProjectAutomationNow: invoke(RPC_CHANNELS.automations.RUN_NOW),
   listProjectAutomations: invoke(RPC_CHANNELS.automations.LIST_PROJECT),
   claimProjectAutomationRun: invoke(RPC_CHANNELS.automations.CLAIM_RUN),
+  // POO-497 PA-UI (W5-a): paged run-record read for the full record view.
+  listProjectAutomationRecords: invoke(RPC_CHANNELS.automations.LIST_RECORDS),
 
   // Resources (cross-workspace export/import)
   exportResources: invoke(RPC_CHANNELS.resources.EXPORT),

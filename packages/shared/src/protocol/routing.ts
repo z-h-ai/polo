@@ -962,6 +962,8 @@ export const REMOTE_ELIGIBLE_CHANNELS = new Set<string>([
   RPC_CHANNELS.automations.RUN_NOW,
   RPC_CHANNELS.automations.LIST_PROJECT,
   RPC_CHANNELS.automations.CLAIM_RUN,
+  // POO-497 PA-UI（W5-a）：运行记录分页读取——同一 LOCAL_ONLY 形状。
+  RPC_CHANNELS.automations.LIST_RECORDS,
 
   // git — workspace filesystem
   RPC_CHANNELS.git.GET_BRANCH,

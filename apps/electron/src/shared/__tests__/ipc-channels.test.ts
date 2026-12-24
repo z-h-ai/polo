@@ -92,6 +92,7 @@ const EXPECTED_CHANNELS: string[] = [
   "automations:getHistory",
   "automations:getLastExecuted",
   "automations:listProject",
+  "automations:listRecords",
   "automations:replay",
   "automations:runNow",
   "automations:setEnabled",

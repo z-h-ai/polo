@@ -18,8 +18,9 @@ import {
  * POO-496 PA-CORE-01 (batch 1): the five new automations channels are
  * registered and forward the LOCAL boundary payload onto the admin adapter
  * (mock adapter), with the adapter's stable `pauto_*` codes propagated to the
- * wire. RUN_NOW is the batch-1 placeholder ({ accepted: true }) — the engine
- * execution lands with the next batch.
+ * wire. POO-496 batch 2: RUN_NOW delegates to the project automation
+ * scheduler. POO-497 PA-UI: LIST_RECORDS joins as the sixth channel — the
+ * admin run-records endpoint's LOCAL forward (W5-a pagination).
  */
 
 const PROJECT_ID = 'prj_11111111'
@@ -69,6 +70,33 @@ class FakeProjectAutomationsAdmin {
       holder: 'other-device',
     }
   }
+
+  // POO-497 PA-UI (W5-a): the paged run-record forward target.
+  async listProjectAutomationRecords(projectId: string, automationId: string, query?: unknown): Promise<unknown> {
+    this.calls.push({ method: 'listProjectAutomationRecords', args: [projectId, automationId, query] })
+    return {
+      contractVersion: 1,
+      automationId,
+      records: [recordFixture()],
+      hasMore: true,
+    }
+  }
+}
+
+function recordFixture() {
+  return {
+    id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+    automationId: AUTOMATION_ID,
+    ts: '2026-12-24T01:00:00.000Z',
+    status: 'ok',
+    result: '周报整理完成',
+    reason: null,
+    credits: 12,
+    sessionId: 'sess-1',
+    makeupOf: null,
+    device: 'device-a',
+    createdAt: '2026-12-24T01:05:00.000Z',
+  }
 }
 
 function automationFixture() {
@@ -97,7 +125,7 @@ function captureError(promise: Promise<unknown>): Promise<unknown> {
   )
 }
 
-function createHarness(admin: ProjectAutomationsAdmin) {
+function createHarness(admin: ProjectAutomationsAdmin, scheduler?: { runNow(automationId: string): Promise<{ accepted: boolean; sessionId?: string; reason?: string }> }) {
   const handlers = new Map<string, HandlerFn>()
   const server: RpcServer = {
     handle(channel, handler) {
@@ -116,7 +144,14 @@ function createHarness(admin: ProjectAutomationsAdmin) {
   }
 
   const deps = {
-    sessionManager: {} as HandlerDeps['sessionManager'],
+    // POO-496 batch 2: RUN_NOW delegates to the project automation scheduler
+    // hanging off the session manager; tests without a scheduler exercise the
+    // unavailable face.
+    sessionManager: {
+      getProjectAutomationScheduler: scheduler
+        ? () => scheduler
+        : () => null,
+    } as unknown as HandlerDeps['sessionManager'],
     oauthFlowStore: {} as HandlerDeps['oauthFlowStore'],
     platform: {
       appRootPath: '/',
@@ -160,15 +195,26 @@ describe('registerProjectAutomationsHandlers', () => {
     resetProjectAutomationsAdminForTests()
   })
 
-  it('registers exactly the five PA-CORE channels and never a legacy channel', () => {
+  it('registers exactly the PA-CORE channels (five + the POO-497 records forward) and never a legacy channel', () => {
     const harness = createHarness(admin as unknown as ProjectAutomationsAdmin)
-    expect(HANDLED_CHANNELS).toHaveLength(5)
+    // POO-497 PA-UI (W5-a) adds LIST_RECORDS — the admin records endpoint's
+    // LOCAL forward — as the sixth channel.
+    expect(HANDLED_CHANNELS).toHaveLength(6)
     for (const channel of HANDLED_CHANNELS) {
       expect(harness.handlers.has(channel)).toBe(true)
     }
+    expect(harness.handlers.has(RPC_CHANNELS.automations.LIST_RECORDS)).toBe(true)
     expect(harness.handlers.has(RPC_CHANNELS.automations.GET)).toBe(false)
     expect(harness.handlers.has(RPC_CHANNELS.automations.DELETE)).toBe(false)
     expect(harness.handlers.has(RPC_CHANNELS.automations.GET_HISTORY)).toBe(false)
+  })
+
+  it('lists run records through the adapter (POO-497 records forward)', async () => {
+    const harness = createHarness(admin as unknown as ProjectAutomationsAdmin)
+    const query = { limit: 20, beforeTs: '2026-12-24T01:00:00.000Z' }
+    const result = await harness.invoke(RPC_CHANNELS.automations.LIST_RECORDS, { projectId: PROJECT_ID, automationId: AUTOMATION_ID, query }) as Record<string, unknown>
+    expect(result).toMatchObject({ contractVersion: 1, automationId: AUTOMATION_ID, hasMore: true })
+    expect(admin.calls).toEqual([{ method: 'listProjectAutomationRecords', args: [PROJECT_ID, AUTOMATION_ID, query] }])
   })
 
   it('lists a project through the adapter and returns the contract shape verbatim', async () => {
@@ -206,10 +252,25 @@ describe('registerProjectAutomationsHandlers', () => {
     expect(admin.calls).toEqual([{ method: 'claimProjectAutomationRun', args: [PROJECT_ID, AUTOMATION_ID, input] }])
   })
 
-  it('acknowledges runNow without touching the adapter or the engine (batch-1 placeholder)', async () => {
+  it('runNow delegates to the scheduler and answers with its outcome (batch-2)', async () => {
+    const scheduler = {
+      runNow: async (automationId: string) => {
+        schedulerCalls.push(automationId)
+        return { accepted: true, sessionId: 'sess-run-now' }
+      },
+    }
+    const schedulerCalls: string[] = []
+    const harness = createHarness(admin as unknown as ProjectAutomationsAdmin, scheduler)
+    const result = await harness.invoke(RPC_CHANNELS.automations.RUN_NOW, { projectId: PROJECT_ID, automationId: AUTOMATION_ID }) as Record<string, unknown>
+    expect(result).toEqual({ accepted: true, sessionId: 'sess-run-now' })
+    expect(schedulerCalls).toEqual([AUTOMATION_ID])
+    expect(admin.calls).toEqual([])
+  })
+
+  it('runNow without a scheduler answers pauto_service_unavailable (batch-2 face)', async () => {
     const harness = createHarness(admin as unknown as ProjectAutomationsAdmin)
-    const result = await harness.invoke(RPC_CHANNELS.automations.RUN_NOW, { projectId: PROJECT_ID, automationId: AUTOMATION_ID })
-    expect(result).toEqual({ accepted: true })
+    const error = await captureError(harness.invoke(RPC_CHANNELS.automations.RUN_NOW, { projectId: PROJECT_ID, automationId: AUTOMATION_ID }))
+    expect(error).toMatchObject({ code: 'pauto_service_unavailable' })
     expect(admin.calls).toEqual([])
   })
 

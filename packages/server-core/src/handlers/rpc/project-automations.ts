@@ -3,6 +3,7 @@ import {
   ProjectAutomationClaimRunIpcInputSchema,
   ProjectAutomationCreateIpcInputSchema,
   ProjectAutomationListIpcInputSchema,
+  ProjectAutomationListRecordsIpcInputSchema,
   ProjectAutomationRunNowIpcInputSchema,
   ProjectAutomationUpdateIpcInputSchema,
 } from '@polo-ai/shared/protocol'
@@ -28,6 +29,9 @@ export const HANDLED_CHANNELS = [
   RPC_CHANNELS.automations.LIST_PROJECT,
   RPC_CHANNELS.automations.CLAIM_RUN,
   RPC_CHANNELS.automations.RUN_NOW,
+  // POO-497 PA-UI (W5-a): the run-record list's paged read — a straight
+  // forward of the admin GET /automations/:automationId/records endpoint.
+  RPC_CHANNELS.automations.LIST_RECORDS,
 ] as const
 
 function pautoError(code: string, message?: string): Error {
@@ -89,6 +93,16 @@ export function registerProjectAutomationsHandlers(server: RpcServer, deps: Hand
       return await admin().listProjectAutomations(payload.projectId)
     } catch (error) {
       log.error(`PAUTO_LIST_PROJECT: failed for project ${payload.projectId}:`, error)
+      throw mapAdminFailure(error)
+    }
+  })
+
+  server.handle(RPC_CHANNELS.automations.LIST_RECORDS, async (_ctx, rawInput: unknown) => {
+    const payload = parsePautoInput(ProjectAutomationListRecordsIpcInputSchema, rawInput)
+    try {
+      return await admin().listProjectAutomationRecords(payload.projectId, payload.automationId, payload.query)
+    } catch (error) {
+      log.error(`PAUTO_LIST_RECORDS: failed for automation ${payload.automationId} in project ${payload.projectId}:`, error)
       throw mapAdminFailure(error)
     }
   })

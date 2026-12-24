@@ -14,6 +14,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import type {
   CreateProjectAutomationInput,
+  ListAutomationRunRecordsResponse,
   ListProjectAutomationsResponse,
   ProjectAutomationMutationResponse,
   ProjectAutomationWithRecords,
@@ -34,6 +35,9 @@ export interface UseProjectAutomationsResult {
   createAutomation: (input: CreateProjectAutomationInput) => Promise<ProjectAutomationMutationResponse>
   updateAutomation: (automationId: string, input: UpdateProjectAutomationInput) => Promise<ProjectAutomationMutationResponse>
   runAutomationNow: (automationId: string) => Promise<RunNowOutcome>
+  /** POO-497 PA-UI (W5-a): the paged full run-record read (`automations:listRecords`).
+   * `beforeTs` pages the keyset cursor — pass the last row's `ts` for older rows. */
+  listRunRecords: (automationId: string, query?: { limit?: number; beforeTs?: string }) => Promise<ListAutomationRunRecordsResponse>
 }
 
 /** Human-language message for a rejected pauto_* admin/IPC call — the code
@@ -104,10 +108,28 @@ export function useProjectAutomations(
 
   const runAutomationNow = useCallback(
     async (automationId: string) => {
-      return (await window.electronAPI.runProjectAutomationNow({ automationId })) as RunNowOutcome
+      // POO-497 fix: the wire schema (ProjectAutomationRunNowIpcInputSchema)
+      // is strict and REQUIRES projectId — the bare { automationId } the
+      // batch-1 hook sent failed pauto_validation_error before reaching the
+      // scheduler, so 立即运行 could never start.
+      return (await window.electronAPI.runProjectAutomationNow({ projectId, automationId })) as RunNowOutcome
     },
-    [],
+    [projectId],
   )
 
-  return { automations, loading, error, refresh, createAutomation, updateAutomation, runAutomationNow }
+  const listRunRecords = useCallback(
+    async (automationId: string, query?: { limit?: number; beforeTs?: string }) => {
+      if (!projectId) {
+        throw new Error('pauto_not_member')
+      }
+      return (await window.electronAPI.listProjectAutomationRecords({
+        projectId,
+        automationId,
+        ...(query ? { query } : {}),
+      })) as ListAutomationRunRecordsResponse
+    },
+    [projectId],
+  )
+
+  return { automations, loading, error, refresh, createAutomation, updateAutomation, runAutomationNow, listRunRecords }
 }

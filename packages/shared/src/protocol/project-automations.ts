@@ -2,6 +2,7 @@ import { z } from 'zod'
 import {
   ClaimAutomationRunInputSchema,
   CreateProjectAutomationInputSchema,
+  ListAutomationRunRecordsQuerySchema,
   UpdateProjectAutomationInputSchema,
 } from '../admin/project-automations-contract'
 
@@ -73,3 +74,16 @@ export const ProjectAutomationRunNowIpcInputSchema = z.object({
   automationId: automationIdSchema,
 }).strict()
 export type ProjectAutomationRunNowIpcInput = z.output<typeof ProjectAutomationRunNowIpcInputSchema>
+
+/**
+ * automations:listRecords — POO-497 PA-UI (W5-a) full run-record view. The
+ * query rides the generated contract's `ListAutomationRunRecordsQuerySchema`
+ * (keyset cursor `beforeTs`, capped `limit`) unchanged, so the admin endpoint
+ * stays the single authority for paging semantics.
+ */
+export const ProjectAutomationListRecordsIpcInputSchema = z.object({
+  projectId: projectIdSchema,
+  automationId: automationIdSchema,
+  query: ListAutomationRunRecordsQuerySchema.optional(),
+}).strict()
+export type ProjectAutomationListRecordsIpcInput = z.output<typeof ProjectAutomationListRecordsIpcInputSchema>

@@ -1010,6 +1010,10 @@ export const RPC_CHANNELS = {
     RUN_NOW: 'automations:runNow',
     LIST_PROJECT: 'automations:listProject',
     CLAIM_RUN: 'automations:claimRun',
+    // POO-497 PA-UI（W5-a）：运行记录整页视图的分页读取（keyset cursor
+    // beforeTs）——转发 admin GET /automations/:id/records；详情摘要走
+    // listProject 的 recentRecords，不经过这条通道。
+    LIST_RECORDS: 'automations:listRecords',
   },
   resources: {
     EXPORT: 'resources:export',

@@ -2238,6 +2238,12 @@ export interface ElectronAPI {
   runProjectAutomationNow(input: unknown): Promise<{ accepted: boolean; sessionId?: string; reason?: string }>
   listProjectAutomations(input: unknown): Promise<unknown>
   claimProjectAutomationRun(input: unknown): Promise<unknown>
+  // POO-497 PA-UI (W5-a): paged run records (ListAutomationRunRecordsResponse).
+  listProjectAutomationRecords(input: {
+    projectId: string
+    automationId: string
+    query?: { limit?: number; beforeTs?: string }
+  }): Promise<unknown>
 
   // Automation testing (manual trigger)
   testAutomation(payload: TestAutomationPayload): Promise<TestAutomationResult>
