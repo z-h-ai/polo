@@ -9,12 +9,13 @@
 // into `release: <version> - <notes>`; the repo's tags are lightweight, so the
 // commit message IS the notes).
 //
-// Baseline (POO-492 review P0-1): the diff is `--base <线上前序版本 tag>..<本版
-// tag>` — the workflow passes the contract preflight's `previous_tag`. A
-// release's legitimate content can have landed on main through an earlier
-// merge, so a first-parent fallback is only a last resort for local runs
-// without `--base`; when the workflow cannot produce a predecessor tag
-// (bootstrap) the check says so and degrades to hint mode (see below).
+// Baseline (POO-492 review P0-1, round 2 P1a): the diff is
+// `--base <线上前序版本 tag>..<本版 tag>` — the workflow passes the contract
+// preflight's `previous_tag`. A run without `--base` keeps the first-parent
+// baseline and STILL reconciles (a local check must produce a verdict, not
+// only a hint). Only an empty or unresolvable `--base` (bootstrap, or a
+// baseline tag that does not resolve) degrades to hint mode — never a guessed
+// baseline (see below).
 //
 // Card→file attribution (review P0-2): ONLY the release branch's commit
 // subjects, grouped over `base..<release-branch>`. Real release branches
@@ -32,6 +33,23 @@
 // annotation and exit 0. `replay` prints the same calibration on demand:
 //   bun scripts/release-notes-check.ts replay
 //
+// Skipped ≠ distorted ≠ false-blocked (round 2 P1b): a tag whose release
+// branch no longer exists has no attribution path at all — the replay marks
+// it skipped (undeterminable) and never counts it as blocked. Tags a human
+// adjudicated as historical distortion (the notes claim cards whose content
+// actually shipped through other paths, e.g. an earlier dual-parent merge)
+// are listed in `.release-lane.json` under
+// `notes_check_confirmed_distortion_tags`: the replay excludes them, and
+// checking one of them degrades to hint mode per that adjudication instead of
+// refusing. The list is maintained by the release owner, and every entry
+// requires manual verification before it is added. A hard refusal additionally
+// demands a calibrated replay (at least one replayed tag passed through
+// subject attribution) so an empty replay can never read as "clean history".
+//
+// The verdict is also the workflow step output `result` (`pass`/`hint`, round
+// 2 P1b): the lane's auto_deploy condition requires `pass` — `hint` counts as
+// not passed.
+//
 // Card references (review P0-5): only this project's prefixes (POO-/POL-),
 // plus the notes shorthand `POO-481/482` (one prefix, slash-separated numbers
 // all share it). Tokens like GPT-6 or GLM-5 are not card IDs.
@@ -40,7 +58,7 @@
 // not true skips the whole lane family, same rule as release-lane-check.ts
 // and the pre-push hook.
 
-import { existsSync, readFileSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync } from 'node:fs'
 import { parseArgs } from 'node:util'
 import { compare } from 'semver'
 import { isStrictSemver } from './strict-semver'
@@ -50,18 +68,30 @@ import { isLaneEnabled, LANE_CONFIG_PATH } from './release-lane-check'
 // shorthand `POO-481/482`.
 const CARD_GROUP_PATTERN = /\b((?:POO|POL)-[0-9]+(?:\/[0-9]+)*)\b/g
 
+// Attribution may rest on these (review round 2 P2-5): dependency-churn files
+// ride every train, so a branch commit whose only diff overlap is one of them
+// vouches for nothing.
+const NON_ATTRIBUTABLE_FILES = /(?:^|\/)(?:package\.json|bun\.lock|package-lock\.json)$/
+
 // How many recent version tags the calibration replay covers (review P0-4).
 export const REPLAY_TAG_LIMIT = 15
 
 export interface NotesCommitEntry {
   subject: string
   files: string[]
+  /** Commit time as UNIX seconds when the log carried %ct (absent = no time filter). */
+  time?: number
 }
 
 export interface ReconcileInput {
   cards: string[]
   diffFiles: string[]
   commits: NotesCommitEntry[]
+  /**
+   * The release commit's UNIX time (round 2 P2-5): a branch commit written at
+   * or after it cannot vouch for this release. Absent = no time filter.
+   */
+  tagTime?: number
 }
 
 export interface ReconcileVerdict {
@@ -83,18 +113,29 @@ export function extractCardRefs(text: string): string[] {
 }
 
 /**
- * Parse `git log --format=%x00%s --name-only` output: each entry starts at a
- * NUL, its first line is the subject, the following lines are the files that
- * commit touched (merges list none).
+ * Parse `git log --format=%x00%ct%x1f%s --name-only` output: each entry starts
+ * at a NUL, its first line is the commit time (UNIX seconds) and the subject
+ * separated by a unit separator (\u001f — absent in legacy input), the
+ * following lines are the files that commit touched (merges list none).
  */
 export function parseCommitSubjectsAndFiles(output: string): NotesCommitEntry[] {
   const entries: NotesCommitEntry[] = []
   for (const rawEntry of output.split('\u0000')) {
     if (rawEntry.trim() === '') continue
     const lines = rawEntry.split('\n').map((line) => line.trimEnd())
-    const subject = (lines.shift() ?? '').trim()
+    let firstLine = lines.shift() ?? ''
+    let time: number | undefined
+    const timeSeparator = firstLine.indexOf('\u001f')
+    if (timeSeparator !== -1) {
+      const parsed = Number(firstLine.slice(0, timeSeparator))
+      if (Number.isFinite(parsed)) time = parsed
+      firstLine = firstLine.slice(timeSeparator + 1)
+    }
+    const subject = firstLine.trim()
     const files = lines.map((line) => line.trim()).filter((line) => line !== '')
-    if (subject !== '') entries.push({ subject, files })
+    if (subject !== '') {
+      entries.push(time === undefined ? { subject, files } : { subject, files, time })
+    }
   }
   return entries
 }
@@ -102,17 +143,24 @@ export function parseCommitSubjectsAndFiles(output: string): NotesCommitEntry[] 
 /**
  * Pure reconciliation. A claimed card is verified only when the release
  * branch's commits attribute at least one file of the release diff to it;
- * branch commits may not vouch for files outside the diff. Everything else is
- * missing — the diff-text fallback of the first draft is gone.
+ * branch commits may not vouch for files outside the diff, may not vouch
+ * through dependency-churn files (round 2 P2-5), and may not vouch at all
+ * when written at or after the release commit. Everything else is missing —
+ * the diff-text fallback of the first draft is gone.
  */
 export function reconcileCards(input: ReconcileInput): ReconcileVerdict {
   const diffFiles = new Set(input.diffFiles)
   const verified: Record<string, string[]> = {}
   for (const card of input.cards) verified[card] ??= []
   for (const commit of input.commits) {
+    if (commit.time !== undefined && input.tagTime !== undefined && commit.time >= input.tagTime) {
+      continue
+    }
     for (const card of extractCardRefs(commit.subject)) {
       if (!(card in verified)) continue
-      const attributed = commit.files.filter((file) => diffFiles.has(file))
+      const attributed = commit.files.filter(
+        (file) => diffFiles.has(file) && !NON_ATTRIBUTABLE_FILES.test(file),
+      )
       for (const file of attributed) {
         if (!verified[card]!.includes(file)) verified[card]!.push(file)
       }
@@ -198,13 +246,16 @@ function reconcileRange(range: ReconcileRange): ReconcileVerdict & { cards: stri
     .map((line) => line.trim())
     .filter((line) => line !== '')
   const branch = range.tag === undefined ? undefined : releaseBranch(range.remote, range.tag)
+  const tagTime = Number(
+    gitOutput(['show', '-s', '--format=%ct', range.commit], '读发布提交时间').trim(),
+  )
   const commits =
     branch === undefined
       ? []
       : parseCommitSubjectsAndFiles(
-          gitOutput(['log', '--format=%x00%s', '--name-only', `${range.base}..${branch}`], '按卡归组文件'),
+          gitOutput(['log', '--format=%x00%ct%x1f%s', '--name-only', `${range.base}..${branch}`], '按卡归组文件'),
         )
-  return { cards, diffFiles, ...reconcileCards({ cards, diffFiles, commits }) }
+  return { cards, diffFiles, ...reconcileCards({ cards, diffFiles, commits, tagTime }) }
 }
 
 export interface ReplayEntry {
@@ -223,23 +274,38 @@ export interface ReplayResult {
   replayed: number
   blocked: number
   passed: number
+  /** Replayed tags that passed through subject attribution (old-format excluded). */
+  passedWithCards: number
   blockedTags: string[]
+  /** Confirmed-distortion tags present in this repo (excluded from the window). */
+  excludedByList: string[]
 }
 
 /**
  * Read-only calibration: reconcile the last `limit` version tags (excluding
- * the current one) with baseline = version predecessor. This is the evidence
- * behind the hint-mode gate — until it reconciles clean, the gate degrades.
+ * the current one and the confirmed-distortion list) with baseline = version
+ * predecessor. This is the evidence behind the hint-mode gate — until it
+ * reconciles clean, the gate degrades.
  */
-export function replayHistory(options: { remote: string; excludeTag?: string; limit?: number }): ReplayResult {
+export function replayHistory(options: {
+  remote: string
+  excludeTag?: string
+  /** Confirmed-distortion tags (the lane config list): never judged. */
+  excludeTags?: string[]
+  limit?: number
+}): ReplayResult {
   const limit = options.limit ?? REPLAY_TAG_LIMIT
-  const tags = versionTags().filter((tag) => tag !== options.excludeTag)
-  const window = tags.slice(-limit)
+  const listed = options.excludeTags ?? []
+  const allTags = versionTags()
+  const excluded = new Set([...listed, ...(options.excludeTag === undefined ? [] : [options.excludeTag])])
+  const window = allTags.filter((tag) => !excluded.has(tag)).slice(-limit)
   const entries: ReplayEntry[] = []
   for (const tag of window) {
-    const index = tags.indexOf(tag)
-    const base = index > 0 ? tags[index - 1]! : ''
-    const entry: ReplayEntry = { tag, base, status: 'skipped', cards: [], missing: [] }
+    // Round 2 P2-4: the predecessor comes from the UNFILTERED list, so a
+    // window that slid past an excluded tag still baselines on the true
+    // version predecessor.
+    const base = allTags[allTags.indexOf(tag) - 1] ?? ''
+    const entry: ReplayEntry = { tag, base: '', status: 'skipped', cards: [], missing: [] }
     try {
       if (base === '') {
         entry.reason = '没有前序版本 tag，无法定基线'
@@ -253,14 +319,23 @@ export function replayHistory(options: { remote: string; excludeTag?: string; li
       }
       entry.base = base
       const notes = gitOutput(['show', '-s', '--format=%B', `${tag}^{commit}`], `读 ${tag} 发布说明`)
-      const verdict = reconcileRange({ base, commit: `${tag}^{commit}`, notes, remote: options.remote, tag })
-      entry.cards = verdict.cards
-      if (verdict.cards.length === 0) {
+      entry.cards = extractCardRefs(notes)
+      if (entry.cards.length === 0) {
+        // Old format: nothing to attribute, so a missing branch is irrelevant.
         entry.status = 'old-format'
-      } else {
-        entry.missing = verdict.missing
-        entry.status = verdict.missing.length > 0 ? 'blocked' : 'pass'
+        entries.push(entry)
+        continue
       }
+      // Round 2 P1b: a deleted release branch leaves no attribution path —
+      // undeterminable, which is neither a distortion nor a false block.
+      if (releaseBranch(options.remote, tag) === undefined) {
+        entry.reason = `发布分支不存在（release/pre-${tag} 与 release/${tag} 均无）——归组不可判，不计入拦截`
+        entries.push(entry)
+        continue
+      }
+      const verdict = reconcileRange({ base, commit: `${tag}^{commit}`, notes, remote: options.remote, tag })
+      entry.missing = verdict.missing
+      entry.status = verdict.missing.length > 0 ? 'blocked' : 'pass'
     } catch (error) {
       entry.reason = error instanceof Error ? error.message : String(error)
     }
@@ -273,7 +348,9 @@ export function replayHistory(options: { remote: string; excludeTag?: string; li
     replayed: judged.length,
     blocked: blockedEntries.length,
     passed: judged.length - blockedEntries.length,
+    passedWithCards: judged.filter((entry) => entry.status === 'pass').length,
     blockedTags: blockedEntries.map((entry) => entry.tag),
+    excludedByList: allTags.filter((tag) => listed.includes(tag)),
   }
 }
 
@@ -296,6 +373,9 @@ export function replayReport(result: ReplayResult): string {
     }
   }
   lines.push(`历史回放 ${result.replayed} 拦 ${result.blocked} 过 ${result.passed}`)
+  if (result.excludedByList.length > 0) {
+    lines.push(`清单排除（已确认历史失真，不回放不拦截）：${result.excludedByList.join('、')}`)
+  }
   return lines.join('\n')
 }
 
@@ -329,21 +409,65 @@ export const RELEASE_NOTES_MISSING_NEXT_STEP =
   '发布说明写了车上没有的卡：tag 已发不可挪，用 git-flow-release-finish --abandon 作废本班后重新取号发车，或经发版负责人裁决后再发。'
 
 export const RELEASE_NOTES_HINT_NEXT_STEP =
-  '对账处于提示模式（历史回放未清零）：跑 bun scripts/release-notes-check.ts replay 逐个核对被拦的历史 tag——历史说明失真的记为提醒；确属本版新增却被拦的，修发布分支命名与归组后重放，回放清零门禁自动转回拦截。'
+  '对账处于提示模式（不拦截）。出路按原因：发布分支缺失＝归组不可判（回放计 skipped，无需处理）；'
+    + '历史说明与内容脱节＝经发版负责人人工核实后填入 .release-lane.json 的 notes_check_confirmed_distortion_tags 清单'
+    + '（清单由发版负责人维护，填入前必须逐 tag 人工核实）；本次说明错写＝改正发布说明后作废本班重新发号。'
+    + '核对口径：bun scripts/release-notes-check.ts replay'
+
+/**
+ * Expose the verdict as the workflow step output the lane docs reference
+ * (round 2 P1b): the `auto_deploy` condition requires `pass` — `hint` counts
+ * as not passed. A refusal exits 1 and needs no output.
+ */
+function emitStepOutput(result: 'pass' | 'hint'): void {
+  const output = process.env.GITHUB_OUTPUT
+  if (output === undefined || output === '') return
+  appendFileSync(output, `result=${result}\n`)
+}
 
 /** Degradation reasons the hint mode reports verbatim. */
 function hintMode(reason: string, missing: string[], replay: ReplayResult): never {
+  emitStepOutput('hint')
   const missingNote =
     missing.length > 0 ? `本次未归组卡（提醒，不拦截）：${missing.join('、')}。` : ''
+  const listNote =
+    replay.excludedByList.length > 0
+      ? `已按确认失真清单排除（不回放不拦截）：${replay.excludedByList.join('、')}。`
+      : ''
   announce(
     'warning',
     '发布说明对账（提示模式）',
     `对账为提示模式：历史回放 ${replay.replayed} 拦 ${replay.blocked} 过 ${replay.passed}。`
-      + `原因：${reason}。${missingNote}`
+      + `原因：${reason}。${missingNote}${listNote}`
       + `被拦的历史 tag：${replay.blockedTags.join('、') || '（无）'}。`,
     RELEASE_NOTES_HINT_NEXT_STEP,
   )
   process.exit(0)
+}
+
+/**
+ * The confirmed-distortion tag list (round 2 P1b):
+ * `.release-lane.json` `notes_check_confirmed_distortion_tags` — tags whose
+ * notes/train mismatch a human adjudicated as historical distortion. A
+ * missing file, a parse failure, or a malformed entry yields [] — the gate
+ * then stays strict (fail closed toward blocking).
+ */
+export function readConfirmedDistortionTags(configPath: string = LANE_CONFIG_PATH): string[] {
+  if (!existsSync(configPath)) return []
+  let config: unknown
+  try {
+    config = JSON.parse(readFileSync(configPath, 'utf8'))
+  } catch {
+    return []
+  }
+  if (config === null || typeof config !== 'object') return []
+  const raw = (config as Record<string, unknown>).notes_check_confirmed_distortion_tags
+  if (!Array.isArray(raw)) return []
+  const tags: string[] = []
+  for (const entry of raw) {
+    if (typeof entry === 'string' && entry.trim() !== '') tags.push(entry.trim())
+  }
+  return tags
 }
 
 async function runCheck(argv: string[]): Promise<void> {
@@ -383,19 +507,20 @@ async function runCheck(argv: string[]): Promise<void> {
 
   const cards = extractCardRefs(notes)
   if (cards.length === 0) {
+    emitStepOutput('pass')
     announce('notice', '发布说明对账通过（旧格式）', '说明没有卡号段，按旧格式说明放行。')
     return
   }
+  const confirmed = readConfirmedDistortionTags(values.config)
 
-  // Baseline (review P0-1): the online predecessor tag the workflow passes
-  // from the contract preflight. An absent or unresolvable --base is a
-  // degradation reason, never a guessed baseline; the first-parent fallback
-  // exists only for local runs that did not pass --base at all.
+  // Baseline (review P0-1, round 2 P1a): the online predecessor tag the
+  // workflow passes from the contract preflight. A run without --base keeps
+  // the first-parent baseline and still reconciles; only an empty or
+  // unresolvable --base is a degradation reason, never a guessed baseline.
   let base = ''
   let baselineReason = ''
   if (values.base === undefined) {
     base = firstParent(commit)
-    baselineReason = '未传 --base，退回第一父差异（本机调试用；CI 一律传前序版本 tag）'
   } else {
     const requested = values.base.trim()
     if (requested === '') {
@@ -411,12 +536,27 @@ async function runCheck(argv: string[]): Promise<void> {
   }
 
   if (baselineReason !== '') {
-    hintMode(baselineReason, cards, replayHistory({ remote: values.remote!, excludeTag: tag }))
+    hintMode(baselineReason, cards, replayHistory({ remote: values.remote!, excludeTag: tag, excludeTags: confirmed }))
   }
 
+  const branch = releaseBranch(values.remote!, tag)
   const verdict = reconcileRange({ base, commit, notes, remote: values.remote!, tag })
   if (verdict.missing.length > 0) {
-    const replay = replayHistory({ remote: values.remote!, excludeTag: tag })
+    const replay = replayHistory({ remote: values.remote!, excludeTag: tag, excludeTags: confirmed })
+    if (confirmed.includes(tag)) {
+      hintMode(
+        `本 tag ${tag} 在已确认历史失真清单（notes_check_confirmed_distortion_tags），按既有裁决降级为提示`,
+        verdict.missing,
+        replay,
+      )
+    }
+    if (branch === undefined) {
+      hintMode(
+        `本版发布分支不存在（release/pre-${tag} 与 release/${tag} 均无），归组不可判——不可判不计入拦截，也不计入失真`,
+        verdict.missing,
+        replay,
+      )
+    }
     if (replay.blocked > 0) {
       hintMode(
         `历史回放里 ${replay.blocked} 个合法历史 tag 会被当前口径拦下（误拦未清零）`,
@@ -424,19 +564,29 @@ async function runCheck(argv: string[]): Promise<void> {
         replay,
       )
     }
+    // Round 2 P1b-e: an empty replay must never read as clean history — a
+    // hard refusal requires calibration evidence that the attribution path
+    // actually passed at least one historical tag.
+    if (!(replay.replayed > 0 && replay.passedWithCards > 0)) {
+      hintMode(
+        '历史回放没有经归组通过的样本（全部跳过或旧格式），归组路径未经验证——空回放不当作干净历史',
+        verdict.missing,
+        replay,
+      )
+    }
     refuse(
       `说明里的卡号在本次 ${base.slice(0, 12)}..${commit.slice(0, 12)} 差异中找不到改动：${verdict.missing.join('、')}`
-        + `（说明共引 ${cards.length} 张卡，差异 ${verdict.diffFiles.length} 个文件`
-        + `${releaseBranch(values.remote!, tag) === undefined ? '；发布分支不存在，无归组路径' : '；按发布分支提交主题归组'}）`,
+        + `（说明共引 ${cards.length} 张卡，差异 ${verdict.diffFiles.length} 个文件；按 ${branch} 提交主题归组，历史回放已校准）`,
       RELEASE_NOTES_MISSING_NEXT_STEP,
     )
   }
-  const branch = releaseBranch(values.remote!, tag)
+  emitStepOutput('pass')
   announce(
     'notice',
     '发布说明对账通过',
     `说明里的 ${cards.length} 张卡（${cards.join('、')}）都在本次 ${base.slice(0, 12)}..${commit.slice(0, 12)} 差异中`
-      + `${branch === undefined ? '' : `（按 ${branch} 主题归组）`}。`,
+      + `（按 ${branch} 主题归组）`
+      + `${values.base === undefined ? '；--base 未传，基线=第一父提交（本机调试口径）' : ''}。`,
   )
 }
 
@@ -446,6 +596,7 @@ function runReplay(argv: string[]): void {
     options: {
       remote: { type: 'string', default: 'origin' },
       limit: { type: 'string', default: String(REPLAY_TAG_LIMIT) },
+      config: { type: 'string', default: LANE_CONFIG_PATH },
     },
     strict: true,
   })
@@ -453,7 +604,8 @@ function runReplay(argv: string[]): void {
   if (!Number.isInteger(limit) || limit <= 0) {
     throw new Error(`--limit 必须是正整数：${values.limit}`)
   }
-  const result = replayHistory({ remote: values.remote!, limit })
+  const confirmed = readConfirmedDistortionTags(values.config)
+  const result = replayHistory({ remote: values.remote!, limit, excludeTags: confirmed })
   process.stdout.write(replayReport(result) + '\n')
 }
 
@@ -467,7 +619,7 @@ if (import.meta.main) {
     } else {
       throw new Error(
         'Usage: bun scripts/release-notes-check.ts check --tag vX.Y.Z --commit <sha> --base <前序版本 tag> [--remote origin] [--notes-file path] [--config .release-lane.json]\n'
-          + '       bun scripts/release-notes-check.ts replay [--limit 15] [--remote origin]',
+          + '       bun scripts/release-notes-check.ts replay [--limit 15] [--remote origin] [--config .release-lane.json]',
       )
     }
   } catch (error) {
