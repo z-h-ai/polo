@@ -118,6 +118,26 @@ describe("Electron release workflow boundaries", () => {
     );
   });
 
+  it("reconciles release-notes card references against the tag diff in preflight (POO-492)", () => {
+    const preflight = release.slice(
+      release.indexOf("  preflight:"),
+      release.indexOf("  build:"),
+    );
+    const laneCheck = preflight.indexOf("release-lane-check.ts check");
+    const notesCheck = preflight.indexOf("release-notes-check.ts check");
+    const contractPreflight = preflight.indexOf("electron-release-contract.ts preflight");
+    expect(notesCheck).toBeGreaterThan(-1);
+    // Same tag/commit inputs as the lane gate, and ordered after it but
+    // before the release contract preflight: a note claiming cards the
+    // train does not carry stops the release before anything builds.
+    expect(preflight).toContain('release-notes-check.ts check \\\n            --tag "$GITHUB_REF_NAME"');
+    expect(preflight).toContain('--commit "$GITHUB_SHA"');
+    expect(notesCheck).toBeGreaterThan(laneCheck);
+    expect(notesCheck).toBeLessThan(contractPreflight);
+    // The repo switch turns the whole lane family off, this check included.
+    expect(preflight).toContain("Reconcile release notes card references against the tag diff");
+  });
+
   it("uses the explicit create command when snapshotting a newly assembled Draft", () => {
     const draftIdentity = release.slice(
       release.indexOf("Snapshot approved immutable Draft identity"),

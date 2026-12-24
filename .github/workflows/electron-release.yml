@@ -54,6 +54,17 @@ jobs:
           bun scripts/release-lane-check.ts check \
             --tag "$GITHUB_REF_NAME" \
             --commit "$GITHUB_SHA"
+      # POO-492 (M2 second half): every card ID claimed in the release notes
+      # must have its changes in the diff this tag landed on main. The notes
+      # are the release commit message the lane issuer wrote (or the
+      # RELEASE_NOTES env var when a caller injects them); a notes text with
+      # no card refs passes (old format).
+      - name: Reconcile release notes card references against the tag diff
+        shell: bash
+        run: |
+          bun scripts/release-notes-check.ts check \
+            --tag "$GITHUB_REF_NAME" \
+            --commit "$GITHUB_SHA"
       - id: release
         name: Validate tag, versions, commit, and online predecessor
         shell: bash
