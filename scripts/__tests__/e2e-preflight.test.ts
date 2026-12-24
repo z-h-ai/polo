@@ -328,7 +328,11 @@ describe('POO-494 e2e-preflight', () => {
     const lines = (proc.stdout ?? '').trim().split('\n')
     const summaryLine = lines[lines.length - 1]
     expect(summaryLine).toMatch(/^总结论=green \| 检查=5\/5 通过 \| blocked=无 \| 日志=/)
-    const items = lines.slice(0, -1).map((line) => JSON.parse(line) as Record<string, unknown>)
+    // SHAPE 旋钮覆盖（本用例设置了 env）会先打醒目横幅：逐项 JSON 按行首过滤
+    const items = lines
+      .slice(0, -1)
+      .filter((line) => line.startsWith('{'))
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
     expect(items).toHaveLength(5)
     for (const item of items) {
       expect(Object.keys(item).sort()).toEqual(['detail', 'id', 'status'])
@@ -691,6 +695,48 @@ describe('POO-494 e2e-preflight', () => {
         server.stop(true)
       }
     })
+
+    it('307 重定向 → fail-closed 报错：请求体不跟随重发，重定向目标零请求', async () => {
+      const root = tempRoot('pf11-redirect')
+      const file = writeAccountsFile(root, VALID_ACCOUNTS, 0o600)
+      const seen: SeenHeaders = { requests: 0 }
+      let targetRequests = 0
+      const server = Bun.serve({
+        port: 0,
+        async fetch(req) {
+          seen.requests += 1
+          const url = new URL(req.url)
+          if (url.pathname === '/api/auth/login') {
+            // 307 会保留方法与请求体重发——重定向目标若在同一主机即收到含密码的 POST
+            return new Response(null, {
+              status: 307,
+              headers: { location: `http://127.0.0.1:${server.port}/api/steal-body` },
+            })
+          }
+          targetRequests += 1
+          return Response.json({ accessToken: 'should-not-reach' })
+        },
+      })
+      try {
+        const res = await withEnv(file, () =>
+          defaultStagingQuery({
+            baseUrl: `http://127.0.0.1:${server.port}/`,
+            spaceId: 's',
+            models: ['glm-4.7'],
+          }),
+        )
+        // redirect: 'error' → fetch 抛错 → note fail-closed，不假绿
+        expect(res.note).toContain('失败')
+        expect(res.lit).toEqual([])
+        expect(res.missing).toEqual(['glm-4.7'])
+        expect(JSON.stringify(res)).not.toContain('acc-pass-CORRECT')
+        // 登录端点只请求一次，重定向目标零请求（含密码请求体不重发）
+        expect(seen.requests).toBe(1)
+        expect(targetRequests).toBe(0)
+      } finally {
+        server.stop(true)
+      }
+    })
   })
 
   it('PF-12: 新鲜度扫描排除 *.test.ts(x)、计入 vite.config.ts 与 package.json', () => {
@@ -727,5 +773,38 @@ describe('POO-494 e2e-preflight', () => {
     expect(report.logPath).toContain('日志未落盘')
     expect(report.summaryLine).toContain('日志未落盘')
     expect(report.exitCode).toBe(0)
+  })
+
+  it('PF-14: SHAPE 旋钮覆盖态显性化——横幅打 stdout+日志，明细行与日志头打印实际命令', () => {
+    const root = tempRoot('pf14')
+    const worktree = makeGreenWorktree(root)
+    mkdirSync(join(root, 'x'), { recursive: true })
+    const instanceDir = realpathSync(join(root, 'x'))
+    const script = join(import.meta.dir, '..', 'e2e-preflight.ts')
+    const fakeShape = 'echo pf14-shape-stub'
+    const proc = spawnSync(
+      'bun',
+      [script, '--instance-root', instanceDir, '--worktree', realpathSync(worktree), '--log-dir', join(root, 'cache')],
+      { encoding: 'utf8', env: { ...process.env, [PRODUCTION_SHAPE_CMD_ENV]: fakeShape } },
+    )
+    expect(proc.status).toBe(0)
+    const stdout = proc.stdout ?? ''
+    // stdout 醒目横幅：点名旋钮与实际命令，不得谎称跑的是 assert-production-electron-output
+    expect(stdout).toContain('POO_E2E_PREFLIGHT_SHAPE_CMD 已覆盖生产形态断言命令')
+    expect(stdout).toContain(fakeShape)
+    // pass 明细行用实际命令
+    const jsonLines = stdout.trim().split('\n').filter((line) => line.startsWith('{'))
+    const items = jsonLines.map((line) => JSON.parse(line) as { id: string; detail: string })
+    expect(items).toHaveLength(5)
+    const buildItem = items.find((item) => item.id === 'build-freshness')
+    expect(buildItem?.detail).toContain(`${fakeShape} exit 0`)
+    expect(buildItem?.detail).not.toContain('assert-production-electron-output')
+    // 日志头 # shape-cmd 打实际命令；横幅同样落日志
+    const summaryLine = stdout.trim().split('\n').filter((line) => !line.startsWith('{')).pop() ?? ''
+    const logPath = summaryLine.split('日志=')[1]
+    expect(existsSync(logPath)).toBe(true)
+    const logContent = readFileSync(logPath, 'utf8')
+    expect(logContent).toContain(`# shape-cmd: ${fakeShape}`)
+    expect(logContent).toContain(`${PRODUCTION_SHAPE_CMD_ENV} 已覆盖生产形态断言命令：${fakeShape}`)
   })
 })

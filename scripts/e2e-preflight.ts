@@ -34,7 +34,8 @@
  *   staging-config  --require-model 列表按 staging-admin-verification.md §2 只读检测是否点亮
  *                   （缺 → blocked 并列出缺项；点亮动作由调用方 Agent 按绿单自主完成后重跑，
  *                   本脚本绝不写任何 staging 配置；--staging-base-url 指向生产主机
- *                   直接拒绝，账号档案必须 0600，fetch 全程 30s 超时）
+ *                   直接拒绝，账号档案必须 0600，fetch 全程 30s 超时且拒绝跟随
+ *                   重定向（redirect: 'error'，含密码请求体不得重发））
  *   port-free       lsof 检查端口占用；被占 → blocked 并输出占用者 pid 与 cwd，
  *                   任何情况下不 kill 进程
  *
@@ -116,7 +117,8 @@ export const DEFAULT_BUILD_CMD = 'bun run electron:build'
 /**
  * 生产形态证明命令（既有脚本，--require-output 断言渲染页/补丁形状/预算全过；
  * dev 构建无 dist/renderer/*.html 会 fail-closed）。POO_E2E_PREFLIGHT_SHAPE_CMD
- * 仅供测试替换成假命令（同 POO_LANE_TEST_BIN 惯例），正常使用不要设置。
+ * 仅供测试替换成假命令（同 POO_LANE_TEST_BIN 惯例），覆盖时打醒目横幅（stdout +
+ * 日志）、明细行与日志头打印实际生效的命令，正常使用不要设置。
  */
 export const PRODUCTION_SHAPE_CMD =
   'bun run scripts/assert-production-electron-output.ts --require-output'
@@ -380,6 +382,8 @@ export const defaultStagingQuery: StagingQuery = async (input) => {
       headers: { 'content-type': 'application/json', 'x-client': 'polo-webui' },
       body: JSON.stringify({ identifier: account.identifier, password: account.password }),
       signal: deadline,
+      // 307/308 会把含密码的请求体原样重发到重定向目标——拒绝跟随，fail-closed。
+      redirect: 'error',
     })
     if (!loginRes.ok) {
       return { lit: [], missing: models, note: `staging 业务登录失败：HTTP ${loginRes.status}` }
@@ -393,6 +397,7 @@ export const defaultStagingQuery: StagingQuery = async (input) => {
       {
         headers: { authorization: `Bearer ${login.accessToken}`, 'x-client': 'polo-webui' },
         signal: deadline,
+        redirect: 'error',
       },
     )
     if (!connRes.ok) {
@@ -568,7 +573,14 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
   // mtime 新鲜 ≠ 生产形态：dev 形态（electron-dev 把 main 与 E2E preload 写同
   // 一 dist、watch 产物比源新）对 mtime 比较是盲区，必须追加既有
   // assert-production-electron-output --require-output 作为生产形态证明。
+  // 测试旋钮显性化：覆盖生效必须打横幅（同 POO_LANE_TEST_BIN 惯例）——旋钮
+  // 静默生效会让人误以为跑的是真实生产形态断言（明细谎报已实证）。
   const shapeCmd = process.env[PRODUCTION_SHAPE_CMD_ENV]?.trim() || PRODUCTION_SHAPE_CMD
+  if (process.env[PRODUCTION_SHAPE_CMD_ENV]?.trim()) {
+    const banner = `── ${PRODUCTION_SHAPE_CMD_ENV} 已覆盖生产形态断言命令：${shapeCmd}（仅供测试驱动，正常使用不要设置）`
+    console.log(banner)
+    logLine(log, banner)
+  }
   const runShapeCheck = (): SyncRunResult => runner(buildCommand(shapeCmd), worktree)
   const freshness = inspectBuildFreshness(worktree)
   const freshShape = freshness.fresh ? runShapeCheck() : null
@@ -577,7 +589,7 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
     buildItem = {
       id: 'build-freshness',
       status: 'pass',
-      detail: `构建产物与源树一致且为生产形态（${PRODUCTION_SHAPE_CMD} exit 0）：${freshness.artifact}`,
+      detail: `构建产物与源树一致且为生产形态（${shapeCmd} exit 0）：${freshness.artifact}`,
     }
   } else {
     const staleReasons: string[] = []
@@ -784,6 +796,7 @@ function finish(
     `# instance-root: ${options.instanceRoot} -> ${instanceRoot}`,
     `# worktree: ${options.worktree} -> ${worktree}`,
     `# require-model: ${options.requireModels.join(',') || '-'}  ports: ${options.ports.join(',') || '-'}`,
+    `# shape-cmd: ${process.env[PRODUCTION_SHAPE_CMD_ENV]?.trim() || PRODUCTION_SHAPE_CMD}`,
     `# detection_ms: ${detectionMs} (heal_ms excluded from detection: ${healMs})`,
   ]
   if (detectionMs > 60_000) header.push(`# WARNING: detection took ${detectionMs}ms > 60s budget`)

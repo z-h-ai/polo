@@ -63,6 +63,14 @@ else
     || CACHE_DIR=""
   echo "── gate-cache: 指纹不可用（git 失败或空/非法指纹），缓存层禁用（三泳道全跑），日志落 ${CACHE_DIR:-（不可落盘，仅回显）}"
 fi
+# 禁用分支的日志目录是 mktemp 一次性目录：登记清扫历史残留，防临时目录无界
+# 堆积。只清 24h 前的同模板目录（mtime 保护——绝不动本次与并发运行中的目录），
+# 本次目录照常保留：汇总行的「日志=<路径>」承诺必须真实存在。缓存桶目录（指纹
+# 形状名）不匹配本模板，不受影响。
+if [ "$CACHE_ENABLED" -eq 0 ]; then
+  find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'poo494-lanes.*' -type d -mtime +0 \
+    -exec rm -rf {} + 2>/dev/null || true
+fi
 
 # 泳道 bun 解释器（默认 bun；POO_LANE_TEST_BIN 仅供测试驱动替换，必须绝对路径，
 # 拒绝相对名——裸名会走 PATH 解析，谁都能往 PATH 里塞一个假 bun 劫持泳道结果）。
@@ -282,12 +290,21 @@ SUMMARY_LINE="$(bun "$ROOT/scripts/gate-summary.ts" --verdict "$verdict" \
   --failures "$(IFS=,; echo "${failed_lanes[*]:-}")" --failures-key "失败" \
   --log "$LOG_FIELD")"
 echo "$SUMMARY_LINE"
-echo "$SUMMARY_LINE" >> "$RUN_LOG"
+# 缓存目录与临时目录都不可写时 RUN_LOG 为空：不做 `>> ""` 追加（bash 会报
+# 「No such file or directory」，汇总行已由 LOG_FIELD 明示日志未落盘）。
+[ -n "$RUN_LOG" ] && echo "$SUMMARY_LINE" >> "$RUN_LOG"
 
 # .gate-cache 只保留最近 N 份指纹桶（含本次），淘汰更旧的，防无界增长。
 # 只匹配指纹形状的目录名；'directed' 等非指纹条目不动。
+# GATE_CACHE_KEEP 钳制 ≥1：0/负数/非数字一律不采纳——0 与非数字（算术展开当 0）
+# 都会算出 `tail -n +1` 输出全部桶名 → 全部指纹桶被清空（含本次刚落的桶）；
+# 非数字回落默认 10，0/负数钳到 1。
 if [ "$CACHE_ENABLED" -eq 1 ]; then
   KEEP="${GATE_CACHE_KEEP:-10}"
+  case "$KEEP" in
+    ''|*[!0-9]*) KEEP=10 ;;
+  esac
+  [ "$KEEP" -ge 1 ] || KEEP=1
   ls -1t "$ROOT/.gate-cache" 2>/dev/null \
     | grep -E '^[0-9a-f]{24}$' \
     | tail -n +$((KEEP + 1)) \

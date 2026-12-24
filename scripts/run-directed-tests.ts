@@ -8,8 +8,9 @@
  *
  * 流程：--since 取改动文件清单（tracked diff + untracked，排除 .gate-cache）→
  * scripts/test-lane-map.json 前缀映射（最长前缀命中）→ 映射结果只保留
- * *.test.ts(x) 并剔除重集成清单（.ps1 命中会让 bun test filters no match 假红、
- * 环境敏感集成测试不进并行块，均经实证）→ 映射不到的改动默认回落快速泳道全集
+ * *.test.ts(x)（.ps1 命中会让 bun test filters no match 假红，经实证）；重集成
+ * 清单剔除只作用于 fast 归类——环境敏感测试不进并行块，同在 heavy 清单的成员
+ * 保留 heavy 串行归属 → 映射不到的改动默认回落快速泳道全集
  * （宁多勿漏）→ sdk 命中时先补 packages/sdk 前置构建（dist 缺失才建）→ 按清单
  * 归属归类泳道纪律（journeys 目录→串行 isolate；heavy 清单→每文件串行 60s；
  * 其余→快速泳道分块重试，与 run-test-lanes.sh 同参数）→ 跑选中集合，结果 JSON +
@@ -190,19 +191,18 @@ export function planDirectedRun(options: {
   heavyFiles: string[]
 }): DirectedPlan {
   const heavySet = new Set(options.heavyFiles)
-  // 重集成清单（环境敏感，spawn 真实服务子进程链）不属于任何泳道纪律，绝不进
-  // 定向结果——映射 glob（*.test.ts 同样匹配 *.integration.test.ts）与快速全集
-  // 都要过这份剔除。
+  // 重集成清单（环境敏感，spawn 真实服务子进程链）不进并行 fast 块。剔除只作用于
+  // fast 归类：同在 heavy 清单的成员保留 heavy 串行归属（credential-reflection 类
+  // 文件曾因全局剔除在定向模式下哪里都不跑，修复前走 heavy 串行）；两份清单都
+  // 不在的纯集成成员照旧不进定向结果（环境敏感测试仍由 bun run test:integration 单独跑）。
   const integrationSet = new Set(
     manifestEntries(join(options.worktree, DEFAULT_INTEGRATION_MANIFEST)),
   )
   const { patterns, unmapped } = resolveMappedTests(options.changedFiles, options.rules)
-  // 映射结果只保留 bun test 能跑的 *.test.ts(x)，并剔除重集成清单：
+  // 映射结果只保留 bun test 能跑的 *.test.ts(x)：
   //   - .ps1 命中（resources 映射只有 .test.ps1）→ bun test filters no match 假红（已实证）；
-  //   - 集成清单成员 → 22 个环境敏感测试进并行 fast 块假红（已实证）。
-  const mappedFiles = resolveGlobs(patterns, options.worktree)
-    .filter(isBunTestFile)
-    .filter((file) => !integrationSet.has(file))
+  //   - 集成清单成员的剔除见 fast 归类分支（不全局剔，保 heavy 覆盖）。
+  const mappedFiles = resolveGlobs(patterns, options.worktree).filter(isBunTestFile)
   const journeys = new Set<string>()
   const heavy = new Set<string>()
   const fast = new Set<string>()
@@ -210,7 +210,7 @@ export function planDirectedRun(options: {
     const lane = classifyLane(file, heavySet)
     if (lane === 'journeys') journeys.add(file)
     else if (lane === 'heavy') heavy.add(file)
-    else fast.add(file)
+    else if (!integrationSet.has(file)) fast.add(file)
   }
   // 宁多勿漏：有映射不到的改动、或映射解析结果为空时，回落快速泳道全集。
   if (unmapped.length > 0 || mappedFiles.length === 0) {
@@ -235,8 +235,20 @@ interface LaneRun {
   status: 'green' | 'red' | 'empty'
 }
 
-function testBinArgs(): string[] {
-  return (process.env.POO_LANE_TEST_BIN ?? 'bun').split(' ').filter(Boolean)
+/**
+ * 泳道解释器参数（POO_LANE_TEST_BIN 仅供测试替换 bun test 解释器）。必须绝对
+ * 路径——裸/相对名会走 PATH 解析，谁都能往 PATH 里塞一个假解释器劫持泳道结果
+ * （与 run-test-lanes.sh 同规同拒绝）。覆盖为空/空白视同未设置。
+ */
+export function testBinArgs(bin: string | undefined = process.env.POO_LANE_TEST_BIN): string[] {
+  if (bin === undefined || bin.trim() === '') return ['bun']
+  const trimmed = bin.trim()
+  if (!trimmed.startsWith('/')) {
+    throw new Error(
+      `POO_LANE_TEST_BIN 必须是绝对路径，收到：${bin}——拒绝相对名（会走 PATH 解析，可能跑进别人的假解释器）`,
+    )
+  }
+  return trimmed.split(' ').filter(Boolean)
 }
 
 /** 跑一条 bun test 命令：全量输出进日志，stdout 只回传结论（落盘纪律）。 */
@@ -305,18 +317,55 @@ function runFastLane(files: string[], worktree: string, log: string[]): boolean 
 }
 
 /**
- * 从泳道日志提取失败的测试文件名（bun 的 "(fail) <file> …" 行），截断 limit 条。
- * 摘不到（如 spawn 崩溃、非 bun 输出）返回空，调用方回落泳道名。
+ * 从泳道日志提取失败的测试文件名，截断 limit 条。
+ *
+ * bun 1.3.14 真实输出里失败行是 `(fail) <套件> > <用例> [耗时]`——只有测试名，
+ * 没有文件名；文件路径在三处（均按真实抓取的失败输出实证）：
+ *   1. 每个文件输出块的文件头行「<路径>.test.ts(x):」，(pass)/(fail) 行跟在头下
+ *      → (fail) 行归属其上方最近的文件头；
+ *   2. 错误栈帧 `at <anonymous> (<绝对路径>.test.ts:<行>:<列>)`；
+ *   3. 文件加载失败（如 import 解析崩，整文件没有 (fail) 行）的
+ *      `error: Cannot find module … from '<绝对路径>.test.ts'` 行。
+ * 摘不到（spawn 崩溃、非 bun 输出）返回空，调用方回落泳道名。
  */
 export function extractFailedFiles(logText: string, limit = 10): string[] {
+  const lines = logText.split('\n')
+  // 第一遍：文件头归属——(fail) 行归其上方最近的文件头行。头行是相对 cwd 的
+  // 路径（与清单同口径），优先收录；同时记下全部头行做后缀归一。
   const found: string[] = []
-  for (const match of logText.matchAll(/\(fail\)\s+(\S+)/g)) {
-    const file = match[1] ?? ''
-    if (!isBunTestFile(file)) continue
-    if (!found.includes(file)) found.push(file)
-    if (found.length >= limit) break
+  const headerSeen = new Set<string>()
+  let currentFile: string | undefined
+  for (const line of lines) {
+    const trimmed = line.trim()
+    const header = trimmed.match(/^(\S+\.test\.tsx?):$/)
+    if (header) {
+      currentFile = header[1]
+      headerSeen.add(currentFile)
+      continue
+    }
+    if (/^\(fail\)\s/.test(trimmed) && currentFile && !found.includes(currentFile)) {
+      found.push(currentFile)
+    }
   }
-  return found
+  // 第二遍兜底：at 栈帧与 import 崩溃的 from 行（截断日志无文件头归属时才补）。
+  // 同一文件相对/绝对两种形态按路径后缀归一（绝对帧优先转成已见的相对头形态）。
+  const canonical = (file: string): string =>
+    [...headerSeen].find((h) => file === h || file.endsWith(`/${h}`)) ?? file
+  const seen = (file: string): boolean =>
+    found.some((f) => f === file || file.endsWith(`/${f}`) || f.endsWith(`/${file}`))
+  for (const line of lines) {
+    if (found.length >= limit) break
+    const trimmed = line.trim()
+    // 栈帧兼容两种形态：`at <fn> (<path>:L:C)` 与 `at <path>:L:C`
+    const frame = trimmed.match(/at\s+(?:[^(]*\()?(\S+\.test\.tsx?):\d+:\d+\)?/)?.[1]
+    const from = trimmed.match(/^error:.*from '(\S+\.test\.tsx?)'$/)?.[1]
+    for (const file of [frame, from]) {
+      if (!file) continue
+      const normalized = canonical(file)
+      if (!seen(normalized)) found.push(normalized)
+    }
+  }
+  return found.slice(0, limit)
 }
 
 async function main(): Promise<void> {
@@ -332,6 +381,13 @@ async function main(): Promise<void> {
   })
   if (!values.since) {
     console.error('用法：bun scripts/run-directed-tests.ts --since <base-ref> [--worktree <dir>] [--map <file>]')
+    process.exit(2)
+  }
+  // 泳道解释器覆盖先于一切工作校验：相对名直接拒绝（防 PATH 劫持泳道结果）。
+  try {
+    testBinArgs()
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error))
     process.exit(2)
   }
   const worktree = resolve(values.worktree ?? process.cwd())

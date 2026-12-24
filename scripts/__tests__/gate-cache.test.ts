@@ -9,6 +9,7 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -26,6 +27,7 @@ import {
   needsSdkPreBuild,
   planDirectedRun,
   resolveMappedTests,
+  testBinArgs,
 } from '../run-directed-tests.ts'
 
 const roots: string[] = []
@@ -113,7 +115,12 @@ interface LanesRunResult {
   invocations: string[]
 }
 
-function runLanes(root: string, script: string, exits: { journeys?: number; heavy?: number; sweep?: number }): LanesRunResult {
+function runLanes(
+  root: string,
+  script: string,
+  exits: { journeys?: number; heavy?: number; sweep?: number },
+  extraEnv: Record<string, string> = {},
+): LanesRunResult {
   const fakeLog = join(root, 'fake-invocations.log')
   rmSync(fakeLog, { force: true })
   const res = spawnSync('bash', [script], {
@@ -127,6 +134,7 @@ function runLanes(root: string, script: string, exits: { journeys?: number; heav
       FAKE_JOURNEYS_EXIT: String(exits.journeys ?? 0),
       FAKE_HEAVY_EXIT: String(exits.heavy ?? 0),
       FAKE_SWEEP_EXIT: String(exits.sweep ?? 0),
+      ...extraEnv,
     },
   })
   const invocations = existsSync(fakeLog)
@@ -548,6 +556,50 @@ describe('POO-494 门禁分层与结果复用', () => {
     ])
     expect(readFileSync(directedLogPath, 'utf8')).toContain('总结论=red')
   })
+
+  it('GATE-12: GATE_CACHE_KEEP 钳制 ≥1——0/非数字不清空全部桶；禁用分支 mktemp 目录退出清理', { timeout: 180_000 }, () => {
+    const sandbox = makeSandbox('keep-clamp')
+    const bucketNames = (): string[] =>
+      readdirSync(join(sandbox.root, '.gate-cache')).filter((name) => /^[0-9a-f]{24}$/.test(name))
+    // 造 3 份指纹桶：每轮换树内容换指纹（每份桶各一次全量跑）
+    for (let round = 1; round <= 3; round += 1) {
+      writeFileSync(
+        join(sandbox.root, 'apps/cli/fast1.test.ts'),
+        `it("v${round}", () => expect(${round}).toBe(${round}))\n`,
+      )
+      expect(runLanes(sandbox.root, sandbox.script, {}).status).toBe(0)
+    }
+    expect(bucketNames()).toHaveLength(3)
+
+    // 非数字回落默认 10：不清空（4 份桶全保留，含本次）
+    writeFileSync(join(sandbox.root, 'apps/cli/fast1.test.ts'), 'it("v4", () => expect(4).toBe(4))\n')
+    expect(runLanes(sandbox.root, sandbox.script, {}, { GATE_CACHE_KEEP: 'abc' }).status).toBe(0)
+    expect(bucketNames()).toHaveLength(4)
+
+    // 0 钳到 1：只保留最新一份（本次指纹桶），既不清空全部也不保留全部
+    const newestFp = computeFingerprint(sandbox.root)
+    expect(runLanes(sandbox.root, sandbox.script, {}, { GATE_CACHE_KEEP: '0' }).status).toBe(0)
+    expect(bucketNames()).toEqual([newestFp])
+
+    // 缓存禁用分支的 mktemp 残留清扫：24h 前的历史目录被清，本次目录保留
+    // （汇总行「日志=<路径>」承诺真实存在——GATE-10 契约）
+    chmodSync(join(sandbox.root, '.git'), 0o000)
+    let tmpDir = ''
+    try {
+      const stale = join(tmpdir(), `poo494-lanes.stale-${process.pid}-${Date.now()}`)
+      mkdirSync(stale, { recursive: true })
+      const old = new Date(Date.now() - 25 * 60 * 60 * 1000)
+      utimesSync(stale, old, old)
+      const run = runLanes(sandbox.root, sandbox.script, {})
+      expect(run.status).toBe(0)
+      tmpDir = run.stdout.match(/日志落 (\S+)/)?.[1] ?? ''
+      expect(tmpDir).toContain('poo494-lanes.')
+      expect(existsSync(stale)).toBe(false)
+      expect(existsSync(tmpDir)).toBe(true)
+    } finally {
+      chmodSync(join(sandbox.root, '.git'), 0o755)
+    }
+  })
 })
 
 describe('POO-494 定向映射剔除与红泳道摘录（必修3 / h / i / l）', () => {
@@ -610,19 +662,120 @@ describe('POO-494 定向映射剔除与红泳道摘录（必修3 / h / i / l）'
     expect(needsSdkPreBuild([], sandbox.root)).toBe(false)
   })
 
-  it('MAP-04: extractFailedFiles 从泳道日志提取失败文件名并截断 10 条', () => {
-    const lines = Array.from(
+  it('MAP-04: extractFailedFiles 按 bun 1.3.14 真实失败输出提取失败文件名并截断 10 条', () => {
+    // 样例按真实抓取的 bun 1.3.14 失败输出重写：失败行 `(fail) <用例名> [耗时]`
+    // 只有测试名没有文件名；文件名在文件头行、at 栈帧行与 import 崩溃的 from 行。
+    const realShape = [
+      'bun test v1.3.14 (0d9b296a)',
+      '',
+      'packages/server-core/src/sessions/a.test.ts:',
+      '(pass) suite alpha > passes [0.03ms]',
+      '8 |     expect(1).toBe(2)',
+      '                  ^',
+      'error: expect(received).toBe(expected)',
+      '',
+      'Expected: 2',
+      'Received: 1',
+      '',
+      '      at <anonymous> (/repo/packages/server-core/src/sessions/a.test.ts:8:15)',
+      '(fail) suite alpha > fails hard [0.09ms]',
+      '',
+      'apps/cli/fast1.test.ts:',
+      '(fail) times out [102.16ms]',
+      '  ^ this test timed out after 100ms.',
+      '',
+      'packages/sdk/example.test.ts:',
+      '(pass) beta > ok',
+    ].join('\n')
+    // (fail) 行归属其上方最近的文件头；纯 pass 文件的文件头不收
+    expect(extractFailedFiles(realShape)).toEqual([
+      'packages/server-core/src/sessions/a.test.ts',
+      'apps/cli/fast1.test.ts',
+    ])
+
+    // import 崩溃（整文件没有 (fail) 行）→ `error: … from '<file>'` 行兜住
+    const brokenImport = [
+      'apps/cli/broken-import.test.ts:',
+      '',
+      '# Unhandled error between tests',
+      '-------------------------------',
+      "error: Cannot find module './does-not-exist' from '/repo/apps/cli/broken-import.test.ts'",
+      '-------------------------------',
+    ].join('\n')
+    expect(extractFailedFiles(brokenImport)).toEqual(['apps/cli/broken-import.test.ts'])
+
+    // 无文件头的截断日志按 at …(<file>:L:C) 栈帧行兜底（日志里没有相对形态，
+    // 绝对帧照收）；非测试文件帧不收
+    expect(
+      extractFailedFiles(
+        '      at <anonymous> (/repo/apps/cli/x.test.ts:2:39)\n      at helper (/repo/packages/foo/helper.ts:9:1)',
+      ),
+    ).toEqual(['/repo/apps/cli/x.test.ts'])
+
+    // 截断 10 条（limit 后不续收）+ 同文件多信号去重
+    const twelve = Array.from(
       { length: 12 },
-      (_, i) => `(fail) apps/cli/f${i}.test.ts > suite > case ${i}`,
+      (_, i) => `apps/cli/f${i}.test.ts:\n(fail) suite > case ${i} [0.1ms]`,
     ).join('\n')
-    const files = extractFailedFiles(lines)
+    const files = extractFailedFiles(twelve)
     expect(files).toHaveLength(10)
     expect(files[0]).toBe('apps/cli/f0.test.ts')
     expect(files[9]).toBe('apps/cli/f9.test.ts')
-    // 非测试文件与 pass 行不收；重复去重
     expect(
-      extractFailedFiles('(fail) could not resolve import\n(pass) apps/cli/ok.test.ts > x\n(fail) apps/cli/real.test.ts > y\n(fail) apps/cli/real.test.ts > y2'),
+      extractFailedFiles(
+        'apps/cli/real.test.ts:\n(fail) a [0.1ms]\n      at <anonymous> (/repo/apps/cli/real.test.ts:5:3)\n(fail) b [0.2ms]',
+      ),
     ).toEqual(['apps/cli/real.test.ts'])
     expect(extractFailedFiles('no fails here')).toEqual([])
+  })
+
+  it('MAP-05: POO_LANE_TEST_BIN 相对名拒绝（定向入口与泳道同规），绝对路径放行', () => {
+    const prev = process.env.POO_LANE_TEST_BIN
+    try {
+      process.env.POO_LANE_TEST_BIN = 'poo-fake-bun'
+      expect(() => testBinArgs()).toThrow('绝对路径')
+      process.env.POO_LANE_TEST_BIN = '/tmp/x/poo-fake-bun --isolate'
+      expect(testBinArgs()).toEqual(['/tmp/x/poo-fake-bun', '--isolate'])
+      delete process.env.POO_LANE_TEST_BIN
+      expect(testBinArgs()).toEqual(['bun'])
+      process.env.POO_LANE_TEST_BIN = '   '
+      expect(testBinArgs()).toEqual(['bun'])
+    } finally {
+      if (prev === undefined) delete process.env.POO_LANE_TEST_BIN
+      else process.env.POO_LANE_TEST_BIN = prev
+    }
+    // 端到端：相对名在任何泳道工作开始前 exit 2
+    const sandbox = makeSandbox('map-bin')
+    const base = git(sandbox.root, ['rev-parse', 'HEAD']).trim()
+    const proc = spawnSync(
+      'bun',
+      [join(import.meta.dir, '..', 'run-directed-tests.ts'), '--since', base, '--worktree', sandbox.root],
+      { encoding: 'utf8', env: { ...process.env, POO_LANE_TEST_BIN: 'poo-fake-bun' } },
+    )
+    expect(proc.status).toBe(2)
+    expect(proc.stderr).toContain('绝对路径')
+  })
+
+  it('MAP-06: 集成清单剔除只作用于 fast 归类——同在 heavy 清单的集成成员进 heavy 串行', () => {
+    const sandbox = makeSandbox('map-dual-manifest')
+    // 复刻 credential-reflection 形态：同一文件同在 heavy 与 integration 两份清单
+    writeFileSync(
+      join(sandbox.root, 'apps/cli/cred.integration.test.ts'),
+      'it("cred", () => expect(1).toBe(1))\n',
+    )
+    const rules = [{ prefix: 'apps/cli/', tests: ['apps/cli/**/*.test.ts'] }]
+    const plan = planDirectedRun({
+      changedFiles: ['apps/cli/main.ts'],
+      rules,
+      worktree: sandbox.root,
+      heavyFiles: ['apps/cli/secret.test.ts', 'apps/cli/cred.integration.test.ts'],
+    })
+    // dual 清单成员按 heavy 归属保留（定向 heavy 串行），不再被全局剔除丢掉
+    expect(plan.heavy).toEqual(['apps/cli/cred.integration.test.ts', 'apps/cli/secret.test.ts'])
+    expect(plan.fast).not.toContain('apps/cli/cred.integration.test.ts')
+    // 纯集成成员（不在 heavy 清单）仍不进任何泳道（环境敏感测试不进并行块）
+    const all = [...plan.journeys, ...plan.heavy, ...plan.fast]
+    expect(all).not.toContain('apps/cli/none.integration.test.ts')
+    expect(plan.fast).toContain('apps/cli/fast1.test.ts')
   })
 })

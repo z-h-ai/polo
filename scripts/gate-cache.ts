@@ -4,8 +4,11 @@
  *
  * 指纹 = sha256(被测树内容 + bun.lock 内容) 的前 24 位十六进制。被测树内容用
  * 临时索引做内容寻址：GIT_INDEX_FILE 指向临时文件 → `git read-tree HEAD`（无
- * HEAD 的空仓库跳过）→ `git add -A -- . ':(exclude).gate-cache'` → `git
- * write-tree` 取内容树哈希。因此：
+ * HEAD 的空仓库跳过）→ `git add -A -- .` → `git rm -r --cached --ignore-unmatch
+ * -- .gate-cache`（后置剔除，不能用 pathspec exclude，见 computeTreeHash 注释）
+ * → `git write-tree` 取内容树哈希。注意副作用：`git add -A` 会为未跟踪/改动
+ * 文件写松散对象入主仓 objects（临时索引只换索引文件，对象库与主仓共享），
+ * 这些对象由 git gc 按常规回收。因此：
  *   - 同树同内容 → 同指纹（脏树跑绿后 commit，内容没变指纹就不变，不强制重跑）；
  *   - 任何被测文件内容/增删变化 → 指纹变（porcelain 只看名称+状态码，「已脏文件
  *     再改内容」指纹不变的假绿已实证，内容寻址天然免疫）；
@@ -90,6 +93,10 @@ export function computeTreeHash(worktree: string): string | null {
     `poo494-gate-index-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`,
   )
   const gitEnv = { ...process.env, GIT_INDEX_FILE: indexFile }
+  // 兜底清理：exit 钩子覆盖常规退出路径（本函数全同步，finally 是主清理；
+  // SIGTERM/SIGKILL 场景尽力而为，exit 钩子兜住带清理收尾的退出即可）。
+  const cleanupIndex = (): void => rmSync(indexFile, { force: true })
+  process.on('exit', cleanupIndex)
   try {
     // 无 HEAD 的空仓库 read-tree 失败是正常的：留着空索引从工作树建起。
     spawnSync('git', ['read-tree', 'HEAD'], { cwd: worktree, env: gitEnv })
@@ -104,6 +111,7 @@ export function computeTreeHash(worktree: string): string | null {
     const tree = gitOutputWithEnv(worktree, ['write-tree'], gitEnv)
     return tree
   } finally {
+    process.off('exit', cleanupIndex)
     rmSync(indexFile, { force: true })
   }
 }
