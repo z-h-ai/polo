@@ -3,7 +3,7 @@
   "entry": "entries/baseline.html",
   "entry_self_contained": "entries/baseline.html inlines its JS and CSS (vite inlineDynamicImports + single-file transform), so it opens and runs directly from file:// with no server and no external request.",
   "files": {
-    "entries/baseline.html": "2023d04a30e7430baa7851e0a346b07f1b99fafc9b8e7874d3a1ea01c4c35dce"
+    "entries/baseline.html": "909195f770212a62c277ff5359f11b1195faeedf552bd658f26346e3cf6a9796"
   },
   "fixture_scope": "Fixtures replace BACKEND DATA only (playground mock + baseline fixtures); every rendered element comes from the renderer sources consumed by this build. They do not represent real backend behavior.",
   "generator": {
@@ -42,11 +42,11 @@
     "typecheck_exit": 0,
     "vite_exit": 0
   },
-  "input_fingerprint": "d09133c538b1eff91a0464b1763d33152c4284c3f8757acb882eccea8db85818",
+  "input_fingerprint": "35b88f8f710b957b8ef9451356eabcbd8a947f155b7cd856c4b7cda4d91b175e",
   "inputs": {
     "lockfiles": {
-      "bun.lock": "5db5fb58015b278213a129750ef66f0e133e44571929cdd13b5b5d625af17539",
-      "package.json": "0a35f5406ab0d30b55c364934f984d8d31f550e27a92456e20d9642de5546a30"
+      "bun.lock": "b2ab4a6841237e54b445028164fb382cecefbe83b3ec641f1ecb4a67f9ea8172",
+      "package.json": "6b9df348ea0560c9180e28411536a5d347521194fa26a8d1796fb94c72530096"
     },
     "note": "repo_files hold the WORKING TREE contents actually consumed by the build (hashes prove currency — a changed file cannot match). packages/lockfiles record the dependency set vite resolved. references/design-system.json is intentionally NOT an input: it binds upstream sources; material outputs are downstream. Only the revision string is fingerprinted, avoiding model/output cycles.",
     "packages": {
@@ -333,7 +333,7 @@
       ".agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/scenes.tsx": "3adf920345db34cca33480572574aed139e278245c1b5863d5343b5c7b00ef81",
       "apps/electron/e2e/live-admin/journeys/README.md": "b5cec25eb09f5296a22ef3551a8097f1e83cb11cf07fe6a414370998c8829368",
       "apps/electron/e2e/live-admin/journeys/apps-refactor-lib.ts": "e94922c43ca4750da8e3c8aec9e7a5e94bd610215571589dd7c72589ae9abb02",
-      "apps/electron/package.json": "9a45f03ad1f94aed45e633b44506c8fbad2094ee5b62ccbde86c216247abb7f3",
+      "apps/electron/package.json": "4983916d7ce4d523d41bb7cc279582c38a91fb67cd1021f12d420d0a68628c0f",
       "apps/electron/resources/icon.png": "5fe6f3ac7876d19aaf0f1080833a9dba4ea91a5ffe0d9833666a370ff7837005",
       "apps/electron/resources/themes/catppuccin.json": "a3c8cc47ba1fcdf284ff7a3c23b108ecd39640b2a43edd6545b6095a6c43cf02",
       "apps/electron/resources/themes/default.json": "e392399808c660cc9e9a560e3d8ae1d637ebd1af814b898dab73210087e46930",
@@ -630,7 +630,7 @@
       "apps/electron/src/renderer/components/browser/FileOsActionButtons.tsx": "69b3271b31a620ed60b265c7b159656086fe3e08a8503cb4fda8b779173bc97e",
       "apps/electron/src/renderer/components/browser/FileTabContent.tsx": "74880f6e40681fa2a78c23a3283110367928a24f744ec4969a515e78122c3b06",
       "apps/electron/src/renderer/components/browser/FileTabStatusFaces.tsx": "bf2c8b143bb6a154c031ce1c31880316d4cc56092ffb88161212a8b92d7b2a96",
-      "apps/electron/src/renderer/components/browser/LegacyOfficeConvertFace.tsx": "d472d78c01eb3982a5303c9270945778fffcb222d4a13f846d0ec71b12794a00",
+      "apps/electron/src/renderer/components/browser/LegacyOfficeConvertFace.tsx": "e41554d659da9137d475c81c4292584d3e2db7b1cb39504c72454397199b1ec8",
       "apps/electron/src/renderer/components/browser/MarkdownOutlinePanel.tsx": "72e8418cdee2a8b934af2ed5127b7e7374a0f8b7836e89de1587a93b8f30b278",
       "apps/electron/src/renderer/components/browser/OfficeDocumentView.tsx": "55220f1abaae5fab3edcd33b19ea423d683060df618d05d04da27b7e8af07ad9",
       "apps/electron/src/renderer/components/browser/ProjectFileTabContent.tsx": "24c7a723493dff959f5b9eb94d447d8a8fe55842e8df0f178a7e6cd708d73b3d",
@@ -1480,7 +1480,7 @@
       "apps/electron/src/shared/tab-browser-types.ts": "7d8832c5340fe7d72947793d0308787dc2226f6d08c7d1852fe5f7daa65dab53",
       "apps/electron/src/shared/types.ts": "1ecac8235e5f2a460196e566f587e4c46a483d7f234c3a2d6478cb1883b79a14",
       "apps/electron/src/shared/ui-zoom-levels.ts": "78ea5c3422da582948cb252fa29bf782c05a980ac860d93ef78ae24e9b7c8ad9",
-      "package.json": "0a35f5406ab0d30b55c364934f984d8d31f550e27a92456e20d9642de5546a30",
+      "package.json": "6b9df348ea0560c9180e28411536a5d347521194fa26a8d1796fb94c72530096",
       "packages/core/package.json": "b8e1409add7fb26594a94f06df5abcf0e2a1ff1544c58f1c5bcff7d4975ac97c",
       "packages/core/src/index.ts": "87ecc336bb314e33ae25e1e6b208fdbebb5ec0d3902f6c003e3faf9b52a25771",
       "packages/core/src/types/index.ts": "a84726b5f485aa1c2bd265306a70a3d12dccf37f7eb24d0934135f0131a03640",
@@ -1490,7 +1490,7 @@
       "packages/core/src/utils/index.ts": "0184d9c92e007f74b0351b02568faabdb2290d425aec4056c718b319c68f6080",
       "packages/core/src/utils/paths.ts": "cc54a9ba4b5ec6f58af7d88630ef03db34a2992ec8a105527e5bdf2079ebcc14",
       "packages/shared/dist/product-spaces/index.browser.mjs": "e5ff1b804cc5df36ccca6af05b04d4bd585df7b324dad3b97018bd1f1c1e8465",
-      "packages/shared/package.json": "921fceec20e2bcf489067e5ce898603008d0c11d6f09d606e846576f05b84700",
+      "packages/shared/package.json": "d7be2bc680191dfb84deb1f2824db6fb025999571c895e6160cdbba0ac40cf4f",
       "packages/shared/src/admin/app-catalog-view.ts": "9b08619b35f97ad63c3f2a498507dc48df3837cbad27318cb275303c296ef3c1",
       "packages/shared/src/admin/authorization-failure.ts": "91304b9458d63809e523789d24af45680b4459db32cd4d570dba5251a05c5e6f",
       "packages/shared/src/admin/billing-runtime-contract.ts": "edd8d11673f946d121d3e5a052e67bc08e302cf4e6ea67b4925360e5074f2f41",
@@ -1775,11 +1775,11 @@
       "packages/ui/src/components/markdown/useScrollFade.ts": "db3a9d322dc0bd31e0e34fdd37b8f546c71447eac8a82d81f8b3f00ad29f2b6e",
       "packages/ui/src/components/office/OfficeDocxContent.tsx": "63b726623364448d1576a9bc963113ea3151eb4835a88f0aeab9720b7c6c6b9e",
       "packages/ui/src/components/office/OfficePptxContent.tsx": "2e6062b0fa8abbfd3830350030e59fd714e1e4e671b3115cd0f4975aac6ddbda",
-      "packages/ui/src/components/office/OfficePreview.tsx": "785cabd6c95bb0021d35f2b7541f833f294feb084a1a8e074b305ecbcb2056fa",
+      "packages/ui/src/components/office/OfficePreview.tsx": "15d58cfb63e9c4d6ac3ea5cf608ae1c08fe0f612199593c3ecaa76e8622be9f8",
       "packages/ui/src/components/office/OfficeTextVersion.tsx": "bf14395cc2eafffab7a2104f9ec994b14a15b2589a48c165ef759fae894d28bd",
       "packages/ui/src/components/office/OfficeXlsxContent.tsx": "6a37f3be96a5f97b736f7af0903d8c98a495663d0a48c92459c2bf6815d20c6e",
-      "packages/ui/src/components/office/PptxSearchPanel.tsx": "641f05e57325a304fd723f92fe0bedeeda0e490cb11cc6e938f3b44559a15db5",
-      "packages/ui/src/components/office/PptxThumbnailRail.tsx": "cb080297009334464c9c6a28519ebbe7466242f16f042c7b93d33cdf2dbcff31",
+      "packages/ui/src/components/office/PptxSearchPanel.tsx": "df8593fc8a329ed9d269c3ccd8ba17de478cfe2fa0d9676d2b53ca5e278a091c",
+      "packages/ui/src/components/office/PptxThumbnailRail.tsx": "251f2c870d15bda1dab7c870b987520ae41ca5b17469d45c73d625fd1cabd1bf",
       "packages/ui/src/components/office/__tests__/OfficeDocxContent.selection.isolated.tsx": "c4728a655a6b0a57d34ac24c2cc9260f2831ced2ec0f1556fa7ffd13c741358c",
       "packages/ui/src/components/office/__tests__/OfficePptxContent.search.isolated.tsx": "6ab794d1de4e97f71a0cbc74613acfd776e02c6e4ea00d756e6a6ef320fe2dad",
       "packages/ui/src/components/office/__tests__/OfficePptxContent.selection.isolated.tsx": "a380bdd4227ad07968c92305612f41ce2ea7583cc25dd5eba6682e8cba906c0b",
@@ -1797,13 +1797,13 @@
       "packages/ui/src/components/office/pptx-view-api.ts": "432c0e76f4f4e3ae4b40bc578a945e93e6a94337ad901cdb6f41ad09d915db40",
       "packages/ui/src/components/overlay/ActivityCardsOverlay.tsx": "13611f5d4d8c885892f60d453e80280ba0d9818e021ad8353a5581c3b8850e67",
       "packages/ui/src/components/overlay/AnnotatableMarkdownDocument.tsx": "ef81b98a84874a21cb07701239ebacbe785c024b9361643ac99f332e9310c415",
-      "packages/ui/src/components/overlay/CodePreviewOverlay.tsx": "fd6aa4bb5b63dbcadd0691221059da006bcd54d165da490bfedd8e4ca32edb28",
+      "packages/ui/src/components/overlay/CodePreviewOverlay.tsx": "1df35547ee307d3b229470b383d048ad97bf1d14f4088086dfeb8ea1b5fe877d",
       "packages/ui/src/components/overlay/ContentFrame.tsx": "acc75aea0730dc1470951b63d81024fc9a346f3436a1e3ea6e1238eef1d1ebf9",
-      "packages/ui/src/components/overlay/CopyButton.tsx": "b71b6f6d49b6cceb5215807a108e3bbadaa08a32aa67222f44189c76ee2e051c",
+      "packages/ui/src/components/overlay/CopyButton.tsx": "1a3fcdfe8b5926ccfa616fa9b409ef8384b2f11b37f61ee472d421ca4672b7b2",
       "packages/ui/src/components/overlay/DataTableOverlay.tsx": "8536ba22b51cb67972c5e8b261e1e1d8da007873919d167e55275518c04b27f5",
       "packages/ui/src/components/overlay/DocumentFormattedMarkdownOverlay.tsx": "1b3f9eb6494f7a767cbf534530f4f83c7f316426c2405e0353501c607a391606",
       "packages/ui/src/components/overlay/FullscreenOverlayBase.tsx": "6605d5d646fbff30daeaf88779288c438f82cbd2f97dac59fddb8638a1f7fd0e",
-      "packages/ui/src/components/overlay/FullscreenOverlayBaseHeader.tsx": "d487910690ceaf9ebcea46990d93e7ec3567f122dc9547199ef4b142251c55a5",
+      "packages/ui/src/components/overlay/FullscreenOverlayBaseHeader.tsx": "5bacdae7bcaeb4b4a691509c29941368b829525bfb6418cfc1bdbe8b2fc7d2d9",
       "packages/ui/src/components/overlay/GenericOverlay.tsx": "526a6b11ead93ab3dd1b0994ff2767f0295d94ab0cad259552379cbead00546d",
       "packages/ui/src/components/overlay/HTMLPreviewOverlay.tsx": "bd4351a6668e8c7d286e8ec2810298b48de897013d1d1f43c80b68bf8ce6c817",
       "packages/ui/src/components/overlay/ImagePreviewOverlay.tsx": "327b26c7e74c81ba30da475a162c021a641ac677f4b275fac3e6a757be9d91bf",
@@ -1816,7 +1816,7 @@
       "packages/ui/src/components/overlay/PDFPreviewOverlay.tsx": "b8ea44834efdecf30c84e28598604c41d2b10cb6c045bd9176e82fe60590c567",
       "packages/ui/src/components/overlay/PreviewOverlay.tsx": "f6d0f704790a82325187cd5004744182c9f33c8d628474da7761fcbafcd64779",
       "packages/ui/src/components/overlay/TerminalPreviewOverlay.tsx": "0ec007590c0a3a4449031e5ad5d733325eab0b1ac65a29ac78c87557717612b4",
-      "packages/ui/src/components/overlay/ZoomControl.tsx": "066a9be11b512e7ef6520dd635dcd7eb19b9feb215d93a296b10e5062ed2347c",
+      "packages/ui/src/components/overlay/ZoomControl.tsx": "59bb47e2ec94fb824d22842c635d305afa6a4a4a57d2c3a8fb2d0683e80e77f0",
       "packages/ui/src/components/overlay/ZoomControls.tsx": "cc8fb948b40f9216a3e17bf32e9e284742698477375e0a41701e31544e27e2c8",
       "packages/ui/src/components/overlay/__tests__/CodePreviewOverlay.copy.isolated.tsx": "6d9399093fa3e47f91f00c7cf062a582204ff9462f0ae48e5d4dacef93bc3ecc",
       "packages/ui/src/components/overlay/__tests__/CodePreviewOverlay.zoom.isolated.tsx": "d2f0e55774c826d9fd64456db9159be537abfe40cd04298969ac215d1f5e79e5",
@@ -2155,7 +2155,7 @@
   ],
   "schema_version": 2,
   "snapshot": {
-    "head": "c9a36ef51e5db12a713d7b4467f0f6d0060e6685",
+    "head": "bb48e11240a6092b4aa07aa91dac83d2580ff4f4",
     "head_dirty": [],
     "note": "Input state at the time the inputs LAST changed (git head plus uncommitted/untracked input paths of THIS build). Currency is proven by inputs hashes + regeneration, not by comparing this snapshot to the current git state."
   }

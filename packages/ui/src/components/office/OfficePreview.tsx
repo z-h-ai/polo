@@ -403,7 +403,7 @@ export function OfficePreview({ kind, bytes, fileName, isDark, onClose, onOpenLi
   // leaves the pane even at the 240px floor.
   const pageNav = (
     <div
-      className="flex min-w-0 items-center gap-0.5 rounded-[6px] bg-background px-1 shadow-minimal"
+      className="flex min-w-0 items-center gap-0.5 rounded-md bg-background px-1 shadow-minimal"
       data-testid="office-page-indicator"
       title={t('viewer.pageIndicator', { current: slideTotal > 0 ? currentSlide + 1 : '–', total: slideTotal > 0 ? slideTotal : '–' })}
       // Review P1-2 ②偏离条件 3: the full 「N / M」 lives on the accessible
@@ -463,7 +463,7 @@ export function OfficePreview({ kind, bytes, fileName, isDark, onClose, onOpenLi
       aria-pressed={thumbsOpen}
       onClick={() => setThumbsOpen((open) => !open)}
       className={cn(
-        'flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-[6px] bg-background shadow-minimal transition-opacity',
+        'flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md bg-background shadow-minimal transition-opacity',
         'opacity-70 hover:opacity-100 focus:outline-none focus-visible:ring-1 focus-visible:ring-ring',
         thumbsOpen && 'text-foreground opacity-100',
       )}
@@ -481,7 +481,7 @@ export function OfficePreview({ kind, bytes, fileName, isDark, onClose, onOpenLi
       aria-pressed={searchOpen}
       onClick={() => (searchOpen ? closeSearch() : setSearchOpen(true))}
       className={cn(
-        'flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-[6px] bg-background shadow-minimal transition-opacity',
+        'flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md bg-background shadow-minimal transition-opacity',
         'opacity-70 hover:opacity-100 focus:outline-none focus-visible:ring-1 focus-visible:ring-ring',
         searchOpen && 'text-foreground opacity-100',
       )}

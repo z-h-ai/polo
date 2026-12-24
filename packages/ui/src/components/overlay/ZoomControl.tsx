@@ -6,7 +6,7 @@
  * middle value opens a menu: fit-width, (fit-page when provided), then the
  * percent presets — clicking 100% is the reset, so there is no separate
  * reset button. Visual language follows the production ZoomControls
- * (`rounded-[6px] bg-background shadow-minimal`).
+ * (`rounded-md bg-background shadow-minimal`).
  *
  * Inline absolute-positioned menu, right-aligned, NOT portal'd and NOT
  * registered with the body-layer registry (same as the old ZoomDropdown —
@@ -82,7 +82,7 @@ function ZoomMenuItem({
       data-testid={testId}
       onClick={onClick}
       className={cn(
-        'flex w-full cursor-pointer items-center gap-2 rounded-[4px] px-2.5 py-1.5 text-left text-[12px] whitespace-nowrap transition-colors hover:bg-foreground/[0.05]',
+        'flex w-full cursor-pointer items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-[12px] whitespace-nowrap transition-colors hover:bg-foreground/[0.05]',
         'focus:outline-none focus-visible:bg-foreground/[0.05]',
         active && 'font-medium'
       )}
@@ -156,7 +156,7 @@ export function ZoomControl({
 
   return (
     <div
-      className={cn('flex shrink-0 items-center gap-px rounded-[6px] bg-background shadow-minimal', className)}
+      className={cn('flex shrink-0 items-center gap-px rounded-md bg-background shadow-minimal', className)}
       data-testid={testId}
     >
       <button
@@ -166,7 +166,7 @@ export function ZoomControl({
         disabled={scale <= minScale}
         onClick={onZoomOut}
         data-testid={`${testId}-out`}
-        className={cn(STEP_BUTTON, 'rounded-l-[6px]')}
+        className={cn(STEP_BUTTON, 'rounded-l-md')}
       >
         <Minus className="h-3.5 w-3.5" aria-hidden="true" />
       </button>
@@ -199,7 +199,7 @@ export function ZoomControl({
             role="menu"
             aria-label={t('viewer.zoomOptions')}
             data-testid={`${testId}-menu`}
-            className="absolute right-0 top-full z-30 mt-1 min-w-[156px] rounded-[8px] border border-border/50 bg-background p-1 shadow-strong"
+            className="absolute right-0 top-full z-30 mt-1 min-w-[156px] rounded-lg border border-border/50 bg-background p-1 shadow-strong"
           >
             <ZoomMenuItem
               active={fit === 'width'}
@@ -240,7 +240,7 @@ export function ZoomControl({
         disabled={scale >= maxScale}
         onClick={onZoomIn}
         data-testid={`${testId}-in`}
-        className={cn(STEP_BUTTON, 'rounded-r-[6px]')}
+        className={cn(STEP_BUTTON, 'rounded-r-md')}
       >
         <Plus className="h-3.5 w-3.5" aria-hidden="true" />
       </button>

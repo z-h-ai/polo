@@ -107,7 +107,7 @@ export function PptxSearchPanel({ api, focusSignal, onClose }: PptxSearchPanelPr
           title={t('common.closeEsc')}
           data-testid="office-search-close"
           onClick={onClose}
-          className="flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-[4px] text-muted-foreground/70 transition-colors hover:bg-foreground/[0.05] hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          className="flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-sm text-muted-foreground/70 transition-colors hover:bg-foreground/[0.05] hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
         >
           <X className="h-3.5 w-3.5" aria-hidden="true" />
         </button>
@@ -130,7 +130,7 @@ export function PptxSearchPanel({ api, focusSignal, onClose }: PptxSearchPanelPr
                 data-slide={hit.slideIndex}
                 onClick={() => selectHit(hit)}
                 className={cn(
-                  'flex w-full cursor-pointer flex-col gap-0.5 rounded-[6px] px-2 py-1.5 text-left transition-colors hover:bg-foreground/[0.05]',
+                  'flex w-full cursor-pointer flex-col gap-0.5 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-foreground/[0.05]',
                   'focus:outline-none focus-visible:bg-foreground/[0.05]',
                 )}
               >

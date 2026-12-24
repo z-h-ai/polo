@@ -144,7 +144,7 @@ export function LegacyOfficeConvertFace({
           type="button"
           data-testid={`${testIdPrefix}-open-default-app`}
           onClick={projectExits.onOpen}
-          className="flex h-7 items-center gap-1.5 rounded-[6px] border px-2.5 text-[12px] hover:bg-foreground/[0.04] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          className="flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[12px] hover:bg-foreground/[0.04] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
         >
           {t('browserArea.file.openWithDefaultApp')}
         </button>
@@ -154,7 +154,7 @@ export function LegacyOfficeConvertFace({
           type="button"
           data-testid={`${testIdPrefix}-download`}
           onClick={projectExits.onDownload}
-          className="flex h-7 items-center gap-1.5 rounded-[6px] border px-2.5 text-[12px] hover:bg-foreground/[0.04] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          className="flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[12px] hover:bg-foreground/[0.04] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
         >
           {t('browserArea.file.downloadToLocal')}
         </button>
@@ -272,7 +272,7 @@ export function LegacyOfficeConvertFace({
             type="button"
             data-testid={`${testIdPrefix}-retry`}
             onClick={() => void runConversion()}
-            className="flex h-7 items-center gap-1.5 rounded-[6px] border px-2.5 text-[12px] hover:bg-foreground/[0.04] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            className="flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[12px] hover:bg-foreground/[0.04] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           >
             {t('common.retry')}
           </button>
@@ -296,7 +296,7 @@ export function LegacyOfficeConvertFace({
             type="button"
             data-testid={`${testIdPrefix}-retry`}
             onClick={() => void runConversion()}
-            className="flex h-7 items-center gap-1.5 rounded-[6px] border px-2.5 text-[12px] hover:bg-foreground/[0.04] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            className="flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[12px] hover:bg-foreground/[0.04] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           >
             {t('common.retry')}
           </button>
@@ -335,7 +335,7 @@ export function LegacyOfficeConvertFace({
           type="button"
           data-testid="file-legacy-convert-button"
           onClick={() => void runConversion()}
-          className="flex h-7 items-center gap-1.5 rounded-[6px] bg-primary px-2.5 text-[12px] text-primary-foreground hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          className="flex h-7 items-center gap-1.5 rounded-md bg-primary px-2.5 text-[12px] text-primary-foreground hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
         >
           {t('browserArea.file.legacy.convertAction')}
         </button>
