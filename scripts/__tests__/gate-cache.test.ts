@@ -664,7 +664,8 @@ describe('POO-494 定向映射剔除与红泳道摘录（必修3 / h / i / l）'
 
   it('MAP-04: extractFailedFiles 按 bun 1.3.14 真实失败输出提取失败文件名并截断 10 条', () => {
     // 样例按真实抓取的 bun 1.3.14 失败输出重写：失败行 `(fail) <用例名> [耗时]`
-    // 只有测试名没有文件名；文件名在文件头行、at 栈帧行与 import 崩溃的 from 行。
+    // 只有测试名没有文件名；归属以 (fail) 行为锚——文件头行 + 失败块内的
+    // at 栈帧/from 行（POO-494：跨块兜底已删，无锚不收）。
     const realShape = [
       'bun test v1.3.14 (0d9b296a)',
       '',
@@ -693,7 +694,8 @@ describe('POO-494 定向映射剔除与红泳道摘录（必修3 / h / i / l）'
       'apps/cli/fast1.test.ts',
     ])
 
-    // import 崩溃（整文件没有 (fail) 行）→ `error: … from '<file>'` 行兜住
+    // POO-494 收紧：整文件 import 崩（全程无 (fail) 行可锚）不再凭
+    // `error: … from '<file>'` 行跨块兜底，返回空、调用方回落泳道名上报
     const brokenImport = [
       'apps/cli/broken-import.test.ts:',
       '',
@@ -702,15 +704,15 @@ describe('POO-494 定向映射剔除与红泳道摘录（必修3 / h / i / l）'
       "error: Cannot find module './does-not-exist' from '/repo/apps/cli/broken-import.test.ts'",
       '-------------------------------',
     ].join('\n')
-    expect(extractFailedFiles(brokenImport)).toEqual(['apps/cli/broken-import.test.ts'])
+    expect(extractFailedFiles(brokenImport)).toEqual([])
 
-    // 无文件头的截断日志按 at …(<file>:L:C) 栈帧行兜底（日志里没有相对形态，
-    // 绝对帧照收）；非测试文件帧不收
+    // POO-494 收紧：无 (fail) 锚的孤立栈帧不收——真机 GATE-R1 实录里通过用例
+    // 故意 throw 的 error 栈正是此形态，旧跨块兜底曾据此收出 8 个误报
     expect(
       extractFailedFiles(
         '      at <anonymous> (/repo/apps/cli/x.test.ts:2:39)\n      at helper (/repo/packages/foo/helper.ts:9:1)',
       ),
-    ).toEqual(['/repo/apps/cli/x.test.ts'])
+    ).toEqual([])
 
     // 截断 10 条（limit 后不续收）+ 同文件多信号去重
     const twelve = Array.from(
@@ -727,6 +729,83 @@ describe('POO-494 定向映射剔除与红泳道摘录（必修3 / h / i / l）'
       ),
     ).toEqual(['apps/cli/real.test.ts'])
     expect(extractFailedFiles('no fails here')).toEqual([])
+  })
+
+  it('POO-494: extractFailedFiles 以 (fail) 行为锚——真机 GATE-R1 夹具恰好 2 个真失败，通过块故意 throw 不收', () => {
+    // 夹具截自 2026-12-24 RC 真机 E2E run.log（.task/acceptance/POO-494/
+    // e2e-20261224-RC/gate-r1-logs/run-*/run.log），仅裁剪机器路径前缀
+    // （/Users/…/rc-e2e → /repo）与超长 diff/context 行，行结构原样：
+    // 真失败 2 个（renderer/packages/ui 圆角守卫）+ 两个误报源
+    // （useOnboarding 故意 throw、LazyBoundary 故意 reject，全 pass），
+    // 末尾是 bun chunk 汇总段「2 tests failed:」把 (fail) 行重复在最后跑完的
+    // 通过文件头下——旧逻辑把该重复 (fail) 归属到 LazyBoundary 头上。
+    const gateR1Real = [
+      // —— 误报源 1：useOnboarding 通过块内故意 throw（run.log:8132/8223 起）
+      'apps/electron/src/renderer/hooks/__tests__/useOnboarding.test.ts:',
+      '(pass) POO-225 credential store recovery (OBS-REC-01/02) > hook > keeps the entry and reports the code when the reset changes nothing [4.09ms]',
+      '[Onboarding] Credential store backup and reset failed: 1437 |       expect(result.current.state.credentialStoreNotice).toBeUndefined()',
+      "1442 |         backupAndResetCredentialStore: async () => { throw new Error('Safe protocol diagnostic') },",
+      '                                                                      ^',
+      'error: Safe protocol diagnostic',
+      '      at backupAndResetCredentialStore (/repo/apps/electron/src/renderer/hooks/__tests__/useOnboarding.test.ts:1442:64)',
+      '      at <anonymous> (/repo/apps/electron/src/renderer/hooks/useOnboarding.ts:1101:47)',
+      '      at <anonymous> (/repo/node_modules/@testing-library/react/dist/act-compat.js:47:24)',
+      '',
+      '(pass) POO-225 credential store recovery (OBS-REC-01/02) > hook > maps a transport rejection to the generic copy instead of a raw error [8.28ms]',
+      '(pass) POO-338 browser login error copy > maps the deployment switch and rate limit to their own copy [0.21ms]',
+      // —— 真失败 1：renderer 圆角守卫（run.log:5849 起）
+      'apps/electron/src/renderer/components/app-shell/__tests__/rounded-scale-guard.test.ts:',
+      '264 |     expect(offenders).toEqual([])',
+      '                            ^',
+      'error: expect(received).toEqual(expected)',
+      '',
+      '- []',
+      '+ [',
+      '+   "components/browser/LegacyOfficeConvertFace.tsx: L147: rounded-[6px]",',
+      '+ ]',
+      '',
+      '      at <anonymous> (/repo/apps/electron/src/renderer/components/app-shell/__tests__/rounded-scale-guard.test.ts:264:23)',
+      '(fail) POO-453 B3 D7 — renderer 批内圆角全部在刻度上（rounded-[Npx] = 0，豁免表随单元收缩） > 扫描 B2 七棵树 + B3 十二棵树与单文件；不在豁免表的文件出现任意值圆角即失败 [435.73ms]',
+      '(pass) POO-453 B3 D7 — renderer 批内圆角全部在刻度上（rounded-[Npx] = 0，豁免表随单元收缩） > 豁免表与扫描现状一致（表内文件都确实还带任意值圆角，防止过期行残留） [0.06ms]',
+      // —— 真失败 2：packages/ui 圆角守卫（run.log:39985 起）
+      'packages/ui/src/components/chat/__tests__/rounded-scale-guard.test.ts:',
+      '146 |     expect(offenders).toEqual([])',
+      '                            ^',
+      'error: expect(received).toEqual(expected)',
+      '',
+      '- []',
+      '+ [',
+      '+   "office/OfficePreview.tsx",',
+      '+   "office/PptxSearchPanel.tsx",',
+      '+ ]',
+      '',
+      '      at <anonymous> (/repo/packages/ui/src/components/chat/__tests__/rounded-scale-guard.test.ts:146:23)',
+      '(fail) POO-452 B2 D7 — packages/ui 批内圆角全部在刻度上（rounded-[Npx] = 0） > 扫描 chat/markdown/code-viewer/office/overlay/annotations/lazy 与本批点名 ui 文件，任意值圆角为 0 [175.78ms]',
+      // —— 误报源 2：LazyBoundary 通过块内故意 reject（run.log:40687 起）
+      'packages/ui/src/components/lazy/__tests__/LazyBoundary.retry.test.ts:',
+      '(pass) LazyBoundary retry (review item 1) > renders the placeholder while loading, then the content [9.64ms]',
+      '214 |         return Promise.reject(new Error(`Failed to fetch dynamically imported module: ${url}`))',
+      '                                        ^',
+      'error: Failed to fetch dynamically imported module: file:///app.asar/assets/LazyChunk-abc123.js?retry=1798131210150',
+      '      at <anonymous> (/repo/packages/ui/src/components/lazy/__tests__/LazyBoundary.retry.test.ts:214:35)',
+      '      at <anonymous> (/repo/packages/ui/src/components/lazy/LazyBoundary.tsx:104:23)',
+      '',
+      '(pass) LazyBoundary retry through loadChunkWithFreshUrl (Chromium failed-fetch cache) > failure → retry re-imports the chunk under a fresh url → content renders [5.15ms]',
+      // —— bun chunk 汇总段：(fail) 整段重复，上方头是最后跑完的通过文件
+      '',
+      '2 tests failed:',
+      '(fail) POO-453 B3 D7 — renderer 批内圆角全部在刻度上（rounded-[Npx] = 0，豁免表随单元收缩） > 扫描 B2 七棵树 + B3 十二棵树与单文件；不在豁免表的文件出现任意值圆角即失败 [435.73ms]',
+      '(fail) POO-452 B2 D7 — packages/ui 批内圆角全部在刻度上（rounded-[Npx] = 0） > 扫描 chat/markdown/code-viewer/office/overlay/annotations/lazy 与本批点名 ui 文件，任意值圆角为 0 [175.78ms]',
+      '',
+      ' 941 pass',
+      ' 2 fail',
+    ].join('\n')
+    // 恰好 2 个真失败文件（(fail) 锚定序）；useOnboarding / LazyBoundary 及其
+    // 帧不收；汇总段重复 (fail) 不归属到 LazyBoundary 头下
+    expect(extractFailedFiles(gateR1Real)).toEqual([
+      'apps/electron/src/renderer/components/app-shell/__tests__/rounded-scale-guard.test.ts',
+      'packages/ui/src/components/chat/__tests__/rounded-scale-guard.test.ts',
+    ])
   })
 
   it('MAP-05: POO_LANE_TEST_BIN 相对名拒绝（定向入口与泳道同规），绝对路径放行', () => {
