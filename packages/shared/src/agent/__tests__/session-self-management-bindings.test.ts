@@ -4,6 +4,7 @@ import {
   mergeSessionScopedToolCallbacks,
   unregisterSessionScopedToolCallbacks,
 } from '../session-scoped-tools.ts';
+import { sessionAllowsProjectAutomations } from '../session-scoped-tool-callback-registry.ts';
 import { createClaudeContext } from '../claude-context.ts';
 import { attachSessionSelfManagementBindings } from '../session-self-management-bindings.ts';
 import type { SessionToolContext, SessionInfo } from '@polo-ai/session-tools-core';
@@ -288,5 +289,49 @@ describe('Claude/Pi session self-management parity', () => {
     const listResult = await listHandler(ctx, {});
     expect(listResult.isError).toBe(true);
     expect(listResult.content[0]!.text).toContain('not available in this context');
+  });
+});
+
+// ============================================================
+// POO-503 — sessionAllowsProjectAutomations: the automations_* visibility
+// fact is the delegation facade the host stamped on the session.
+// ============================================================
+
+describe('sessionAllowsProjectAutomations (POO-503)', () => {
+  const sessionId = 'test-pa-visibility';
+
+  beforeEach(() => {
+    unregisterSessionScopedToolCallbacks(sessionId);
+  });
+
+  it('true when the host stamped a delegation facade (getProjectAutomationsFn registered)', () => {
+    registerSessionScopedToolCallbacks(sessionId, {
+      getProjectAutomationsFn: () => null,
+    }, 'test-owner');
+    expect(sessionAllowsProjectAutomations(sessionId)).toBe(true);
+  });
+
+  it('false when registered WITHOUT the facade (null-ish session without the stamp)', () => {
+    registerSessionScopedToolCallbacks(sessionId, {
+      setSessionStatusFn: () => {},
+    }, 'test-owner');
+    expect(sessionAllowsProjectAutomations(sessionId)).toBe(false);
+  });
+
+  it('false when nothing is registered for the session', () => {
+    expect(sessionAllowsProjectAutomations(sessionId)).toBe(false);
+    expect(sessionAllowsProjectAutomations('never-registered-session')).toBe(false);
+  });
+
+  it('follows a late merge — a facade stamped after registration flips the verdict', () => {
+    registerSessionScopedToolCallbacks(sessionId, {
+      setSessionStatusFn: () => {},
+    }, 'test-owner');
+    expect(sessionAllowsProjectAutomations(sessionId)).toBe(false);
+
+    mergeSessionScopedToolCallbacks(sessionId, {
+      getProjectAutomationsFn: () => null,
+    }, 'test-owner');
+    expect(sessionAllowsProjectAutomations(sessionId)).toBe(true);
   });
 });

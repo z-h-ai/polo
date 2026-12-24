@@ -53,6 +53,10 @@ export function getSessionToolProxyDefs(options?: SessionToolFilterOptions): Ses
     // the same fail-closed flag (default false; the Claude adapter never
     // passes it, so its toolset is unchanged).
     includeUseTool: options?.includeUseTool,
+    // POO-503: the automations_* tools ride the delegation-facade fact
+    // (default true — only a session without the host-stamped facade turns
+    // it off, so its toolset omits the tools instead of advertising them).
+    allowProjectAutomations: options?.allowProjectAutomations,
     // POO-104 model-side component index: default to the host runtime
     // registry (builtin catalog until third-party installs exist); an explicit
     // renderUiCatalog option wins.

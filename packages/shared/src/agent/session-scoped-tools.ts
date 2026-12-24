@@ -87,7 +87,7 @@ export {
 } from './session-scoped-tool-callback-registry.ts';
 
 // Local imports for use within this file's factory function
-import { getSessionScopedToolCallbacks } from './session-scoped-tool-callback-registry.ts';
+import { getSessionScopedToolCallbacks, sessionAllowsProjectAutomations } from './session-scoped-tool-callback-registry.ts';
 import { attachSessionSelfManagementBindings } from './session-self-management-bindings.ts';
 
 /** Backend-executed session tools currently supported by the Claude adapter layer. */
@@ -319,6 +319,15 @@ export interface SessionScopedToolsOptions {
    */
   allowFileEditAt?: boolean;
   /**
+   * POO-503: register the automations_* tools (automations_create /
+   * automations_update / automations_set_enabled). Default: derived from the
+   * callback registry — a session the host stamped a delegation facade on
+   * keeps the tools; an automation-run conversation (and anything spawned
+   * from it) never gets a facade, so its toolset omits them instead of
+   * advertising visible-but-refusing tools. Participates in the cache key.
+   */
+  allowProjectAutomations?: boolean;
+  /**
    * POO-205 C5-fix (§5 X7): the session's ACTUAL store directory (a project
    * session's `project-sessions/<projectId>/sessions/<id>`). Forwarded to the
    * tool context verbatim so generate_app artifacts land beside the session's
@@ -362,6 +371,10 @@ export function getSessionScopedTools(
   const projectFilesWritable = options?.projectFilesWritable ?? true;
   // POO-450 (U6): the file-editor tools' per-turn armed flag (cache key part).
   const allowFileEditAt = options?.allowFileEditAt ?? false;
+  // POO-503: the automations_* tools ride the delegation-facade fact —
+  // present only where the host stamped a facade. An explicit option wins;
+  // otherwise the callback registry is the single source of truth.
+  const allowProjectAutomations = options?.allowProjectAutomations ?? sessionAllowsProjectAutomations(sessionId);
   // POO-286: main-assistant host tools (polo_image_generate / polo_image_batch
   // / polo_publish_airdrop) are visible only when the desktop host installed
   // the executor. Process-level static (plan D1/D16) — NOT a per-turn option,
@@ -371,7 +384,7 @@ export function getSessionScopedTools(
   // Catalog signature in the cache key: a catalog change (third-party install)
   // must rebuild the toolset so render_ui's description reflects it.
   const renderUiCatalogKey = renderUiCatalog.map(d => d.type).join(',');
-  const cacheKey = `${sessionId}::${sessionPath}::rui-${allowRequestUserInput ? '1' : '0'}::gui-${allowRenderUi ? '1' : '0'}::gap-${allowGenerateApp ? '1' : '0'}::goal-${allowGoalUpdate ? '1' : '0'}::pctx-${allowProjectContext ? '1' : '0'}::cntf-${allowFeishuConnectorTools ? '1' : '0'}::cntd-${allowFolderConnectorTools ? '1' : '0'}::cntdk-${allowDingtalkConnectorTools ? '1' : '0'}::cntw-${allowWecomConnectorTools ? '1' : '0'}::pfw-${projectFilesWritable ? '1' : '0'}::fea-${allowFileEditAt ? '1' : '0'}::host-${allowHostTools ? '1' : '0'}::cat-${renderUiCatalogKey}`;
+  const cacheKey = `${sessionId}::${sessionPath}::rui-${allowRequestUserInput ? '1' : '0'}::gui-${allowRenderUi ? '1' : '0'}::gap-${allowGenerateApp ? '1' : '0'}::goal-${allowGoalUpdate ? '1' : '0'}::pctx-${allowProjectContext ? '1' : '0'}::cntf-${allowFeishuConnectorTools ? '1' : '0'}::cntd-${allowFolderConnectorTools ? '1' : '0'}::cntdk-${allowDingtalkConnectorTools ? '1' : '0'}::cntw-${allowWecomConnectorTools ? '1' : '0'}::pfw-${projectFilesWritable ? '1' : '0'}::fea-${allowFileEditAt ? '1' : '0'}::pa-${allowProjectAutomations ? '1' : '0'}::host-${allowHostTools ? '1' : '0'}::cat-${renderUiCatalogKey}`;
 
   // Return cached tools if available, but always create a fresh MCP server wrapper
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -486,6 +499,7 @@ export function getSessionScopedTools(
       allowDingtalkConnectorTools,
       allowWecomConnectorTools,
       projectFilesWritable,
+      allowProjectAutomations,
       allowHostTools,
     })
       .filter(def => def.handler !== null) // Skip backend-specific tools (call_llm)

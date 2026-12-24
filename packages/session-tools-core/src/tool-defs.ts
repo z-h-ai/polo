@@ -62,6 +62,7 @@ import {
   AUTOMATIONS_CREATE_TOOL_NAME,
   AUTOMATIONS_UPDATE_TOOL_NAME,
   AUTOMATIONS_SET_ENABLED_TOOL_NAME,
+  PROJECT_AUTOMATIONS_TOOL_NAME_SET,
 } from './handlers/project-automations.ts';
 import { handleSendAgentMessage } from './handlers/send-agent-message.ts';
 import { handleListMessagingChannels, handleUnbindMessagingChannel } from './handlers/messaging.ts';
@@ -1893,6 +1894,19 @@ export interface SessionToolFilterOptions {
    * includeLoadTools on the Pi side.
    */
   includeUseTool?: boolean;
+  /**
+   * POO-503: whether the automations_* tools (automations_create /
+   * automations_update / automations_set_enabled) are visible. DEFAULT TRUE
+   * — this keeps today's visible surface exactly (non-project conversations
+   * keep the tools and the handlers fail closed with plain words when the
+   * facade is absent). Only a session that never got the host-stamped
+   * delegation facade (an automation-run conversation and anything spawned
+   * from it) turns the flag off, so the tools disappear from its tool list
+   * instead of sitting there visible-but-refusing. The facade presence is
+   * the single fact this flag mirrors (sessionAllowsProjectAutomations in
+   * the shared agent layer).
+   */
+  allowProjectAutomations?: boolean;
 }
 
 /**
@@ -1919,6 +1933,10 @@ export function getSessionToolDefs(options?: SessionToolFilterOptions): SessionT
   const allowHostTools = options?.allowHostTools ?? false;
   const includeLoadTools = options?.includeLoadTools ?? false;
   const includeUseTool = options?.includeUseTool ?? false;
+  // POO-503: the automations_* tools stay visible by default (today's
+  // surface — handlers fail closed without a facade); only a session without
+  // the delegation facade turns the flag off.
+  const allowProjectAutomations = options?.allowProjectAutomations ?? true;
 
   return SESSION_TOOL_DEFS.filter(def => {
     if (!includeDeveloperFeedback && def.name === 'send_developer_feedback') {
@@ -1985,6 +2003,12 @@ export function getSessionToolDefs(options?: SessionToolFilterOptions): SessionT
       return false;
     }
     if (!allowHostTools && ASSISTANT_HOST_TOOL_NAME_SET.has(def.name)) {
+      return false;
+    }
+    // POO-503: the automations_* tools vanish on a session that never got the
+    // delegation facade (automation-run conversations and their spawn tree) —
+    // absent from the tool list instead of visible-but-refusing.
+    if (!allowProjectAutomations && PROJECT_AUTOMATIONS_TOOL_NAME_SET.has(def.name)) {
       return false;
     }
     return true;
@@ -2131,6 +2155,8 @@ export function getToolDefsAsJsonSchema(opts?: {
   allowHostTools?: boolean;
   includeLoadTools?: boolean;
   includeUseTool?: boolean;
+  /** POO-503: the automations_* tools' facade gate (default true). */
+  allowProjectAutomations?: boolean;
   renderUiCatalog?: GenUiComponentDescriptor[];
 }): JsonSchemaToolDef[] {
   const prefix = opts?.prefix || '';
@@ -2150,6 +2176,7 @@ export function getToolDefsAsJsonSchema(opts?: {
     allowHostTools: opts?.allowHostTools,
     includeLoadTools: opts?.includeLoadTools,
     includeUseTool: opts?.includeUseTool,
+    allowProjectAutomations: opts?.allowProjectAutomations,
   });
   const renderUiCatalog = opts?.renderUiCatalog ?? GENUI_BUILTIN_COMPONENT_DESCRIPTORS;
 

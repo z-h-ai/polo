@@ -39,6 +39,14 @@ export interface AutomationsToolResultPayload {
   firstRunStarted?: boolean
   sessionId?: string
   firstRunNote?: string
+  /** POO-503: the first attempt's outcome text (the model relays it as a
+   * normal message; the pill does not render it inline). */
+  firstRunResult?: string
+  /** POO-503: why the first attempt was rejected (mirrors firstRunNote). */
+  firstRunReason?: string
+  /** POO-503: the conversation stopped waiting while the first run was still
+   * going — the outcome will show up in the task's run records. */
+  firstRunPending?: boolean
 }
 
 /** Parses the tool result text; null when it is not a parseable payload
@@ -117,9 +125,11 @@ export function ProjectAutomationPill({ toolName, toolInput, content, error, sta
     const automationId = payload?.automationId
     const showEdit = bareName !== 'automations_set_enabled' && !!automationId
     // The task saved but the immediate first run was rejected — say so in the
-    // same line (spec: 没做成一定告诉我).
-    const firstRunNote = payload?.firstRunStarted === false && payload.firstRunNote
-      ? payload.firstRunNote
+    // same line (spec: 没做成一定告诉我). POO-503: a still-pending first run
+    // (the conversation stopped waiting) shows the server's note too; with no
+    // note there is no extra text.
+    const firstRunNote = (payload?.firstRunStarted === false && payload.firstRunNote) || payload?.firstRunPending === true
+      ? payload?.firstRunNote ?? null
       : null
     return (
       <span className="inline-flex min-w-0 items-center gap-1.5" data-testid="automation-pill-done">

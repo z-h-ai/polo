@@ -31,6 +31,14 @@ export interface ProjectAutomationFirstRun {
   sessionId?: string
   /** Human-language rejection reason (already localized server-side). */
   reason?: string
+  /** POO-503: first attempt's outcome text (spec §3 step 3: the result lands
+   * in the delegating conversation as a normal message, relayed by the
+   * model). Present only when the run finished while the create call was
+   * still waiting. */
+  result?: string
+  /** POO-503: the conversation stopped waiting while the first run was still
+   * going — the outcome will show up in the task's run records. */
+  pending?: boolean
 }
 
 export type ProjectAutomationsToolOutcome =
@@ -42,7 +50,11 @@ export type ProjectAutomationsToolOutcome =
  * bridge). */
 export interface ProjectAutomationsFacade {
   /** Create the definition and — when enabled — immediately run the first
-   * occurrence (spec §3 step 3: 第一跑当场发生). */
+   * occurrence (spec §3 step 3: 第一跑当场发生). POO-503: the call waits for
+   * that first attempt to finish before returning — the outcome rides back
+   * as `firstRun.result` (finished) or `firstRun.reason` (rejected), with
+   * `firstRun.pending` set when the wait timed out and the run is still
+   * going (its outcome then lands in the task's run records). */
   create(args: { projectId: string; input: unknown }): Promise<ProjectAutomationsToolOutcome>
   /** Update name/kind/schedule/trigger/instruction (no first-run semantics). */
   update(args: { projectId: string; automationId: string; input: unknown }): Promise<ProjectAutomationsToolOutcome>

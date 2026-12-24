@@ -126,6 +126,7 @@ import {
   setLastPlanFilePath,
   getSessionScopedToolCallbacks,
 } from './session-scoped-tools.ts';
+import { sessionAllowsProjectAutomations } from './session-scoped-tool-callback-registry.ts';
 import { attachSessionSelfManagementBindings } from './session-self-management-bindings.ts';
 
 // Session tool proxy definitions (for registering with subprocess)
@@ -909,6 +910,12 @@ export class PiAgent extends BaseAgent {
   // turns only).
   private _lastRegisteredAllowProjectContext: boolean = false;
 
+  // POO-503: last allowProjectAutomations value sent to the subprocess —
+  // same drift detection for the automations_* tools (facade-stamped
+  // sessions only). The flag is derived from the callback registry at
+  // registration time, so it only drifts if the registration itself changed.
+  private _lastRegisteredAllowProjectAutomations: boolean = false;
+
   // POO-486 P1-4: last PER-FAMILY connector flag values sent to the
   // subprocess — same drift detection, one tracker per family (a family
   // connecting/disconnecting mid-process re-registers exactly its tools).
@@ -1549,6 +1556,12 @@ export class PiAgent extends BaseAgent {
       // the 'dispatcher' delivery mode, so the entry stays unregistered and
       // every dispatch path fails closed.
       includeUseTool: this.isUseToolDispatcherActive(),
+      // POO-503: the automations_* tools ride the delegation-facade fact —
+      // a session the host stamped a facade on keeps them; an automation-run
+      // conversation (and anything spawned from it) never gets one, so its
+      // toolset omits the tools instead of advertising visible-but-refusing
+      // ones. Session id read like getSessionToolContext().
+      allowProjectAutomations: sessionAllowsProjectAutomations(this.config.session?.id || ''),
     });
 
     // Mirror Claude's gate: hide `browser_tool` when the user has disabled
@@ -1604,6 +1617,7 @@ export class PiAgent extends BaseAgent {
     this._lastRegisteredAllowGenerateApp = this.allowGenerateApp;
     this._lastRegisteredAllowGoalUpdate = this.allowGoalUpdate;
     this._lastRegisteredAllowProjectContext = this.allowProjectContext;
+    this._lastRegisteredAllowProjectAutomations = sessionAllowsProjectAutomations(this.config.session?.id || '');
     this._lastRegisteredAllowFeishuConnectorTools = this.allowFeishuConnectorTools;
     this._lastRegisteredAllowFolderConnectorTools = this.allowFolderConnectorTools;
     this._lastRegisteredAllowDingtalkConnectorTools = this.allowDingtalkConnectorTools;
@@ -1612,7 +1626,7 @@ export class PiAgent extends BaseAgent {
     this._lastRegisteredAllowFileEditAt = this.allowFileEditAt;
     this._lastRegisteredIncludeLoadTools = this.isOnDemandContextActive();
     this._lastRegisteredIncludeUseTool = this.isUseToolDispatcherActive();
-    this.debug(`Registered ${sessionToolDefs.length} session tools with subprocess (allowRequestUserInput=${this.allowRequestUserInput}, allowRenderUi=${this.allowRenderUi}, allowGenerateApp=${this.allowGenerateApp}, allowGoalUpdate=${this.allowGoalUpdate}, allowProjectContext=${this.allowProjectContext}, allowFileEditAt=${this.allowFileEditAt}, includeLoadTools=${this._lastRegisteredIncludeLoadTools}, includeUseTool=${this._lastRegisteredIncludeUseTool})`);
+    this.debug(`Registered ${sessionToolDefs.length} session tools with subprocess (allowRequestUserInput=${this.allowRequestUserInput}, allowRenderUi=${this.allowRenderUi}, allowGenerateApp=${this.allowGenerateApp}, allowGoalUpdate=${this.allowGoalUpdate}, allowProjectContext=${this.allowProjectContext}, allowProjectAutomations=${this._lastRegisteredAllowProjectAutomations}, allowFileEditAt=${this.allowFileEditAt}, includeLoadTools=${this._lastRegisteredIncludeLoadTools}, includeUseTool=${this._lastRegisteredIncludeUseTool})`);
   }
 
   /**
@@ -1626,6 +1640,10 @@ export class PiAgent extends BaseAgent {
     const gapDrifted = this._lastRegisteredAllowGenerateApp !== this.allowGenerateApp;
     const goalDrifted = this._lastRegisteredAllowGoalUpdate !== this.allowGoalUpdate;
     const pctxDrifted = this._lastRegisteredAllowProjectContext !== this.allowProjectContext;
+    // POO-503: the automations_* flag re-reads the registry — a drift means
+    // the facade registration changed underneath the live subprocess, so the
+    // toolset must follow.
+    const paDrifted = this._lastRegisteredAllowProjectAutomations !== sessionAllowsProjectAutomations(this.config.session?.id || '');
     // POO-486 P1-4: EACH family's flag drifts independently when that
     // family connects/disconnects for the session's space — either direction
     // re-registers the toolset.
@@ -1647,10 +1665,10 @@ export class PiAgent extends BaseAgent {
     // switch (isUseToolDispatcherActive) — drift on EITHER entry re-registers.
     const includeLoadToolsDrifted = this._lastRegisteredIncludeLoadTools !== this.isOnDemandContextActive();
     const includeUseToolDrifted = this._lastRegisteredIncludeUseTool !== this.isUseToolDispatcherActive();
-    if (!ruiDrifted && !guiDrifted && !gapDrifted && !goalDrifted && !pctxDrifted && !cntDrifted && !pfwDrifted && !fileEditDrifted && !includeLoadToolsDrifted && !includeUseToolDrifted) {
+    if (!ruiDrifted && !guiDrifted && !gapDrifted && !goalDrifted && !pctxDrifted && !cntDrifted && !pfwDrifted && !fileEditDrifted && !includeLoadToolsDrifted && !includeUseToolDrifted && !paDrifted) {
       return;
     }
-    this.debug(`session tool visibility changed (allowRequestUserInput=${this.allowRequestUserInput}, allowRenderUi=${this.allowRenderUi}, allowGenerateApp=${this.allowGenerateApp}, allowGoalUpdate=${this.allowGoalUpdate}, allowProjectContext=${this.allowProjectContext}, includeLoadToolsDrifted=${includeLoadToolsDrifted}, includeUseToolDrifted=${includeUseToolDrifted}) — re-registering session tools`);
+    this.debug(`session tool visibility changed (allowRequestUserInput=${this.allowRequestUserInput}, allowRenderUi=${this.allowRenderUi}, allowGenerateApp=${this.allowGenerateApp}, allowGoalUpdate=${this.allowGoalUpdate}, allowProjectContext=${this.allowProjectContext}, allowProjectAutomations=${this._lastRegisteredAllowProjectAutomations}, includeLoadToolsDrifted=${includeLoadToolsDrifted}, includeUseToolDrifted=${includeUseToolDrifted}) — re-registering session tools`);
     this.sendSessionToolRegistration();
   }
 
@@ -4336,7 +4354,13 @@ export class PiAgent extends BaseAgent {
         this.config.systemPromptPreset,
         'Polo AI Backend', // backendName
         getCoAuthorPreference(), // respect user's includeCoAuthoredBy preference (#576)
-        { compact: onDemandActive } // POO-350 U3: default off — Claude passes nothing at all
+        // POO-350 U3: default off — Claude passes nothing at all.
+        // POO-503: the 项目自动任务 section rides the SAME delegation-facade
+        // fact as the automations_* tool visibility — no facade, no guidance.
+        {
+          compact: onDemandActive,
+          projectAutomations: sessionAllowsProjectAutomations(this.config.session?.id || ''),
+        }
       );
       // POO-196 R3 P12-5: project context metadata rides EVERY turn of a
       // project-bound session (first and resumed alike) — on the system side,

@@ -95,6 +95,46 @@ describe('POO-498 project automations session tools', () => {
     const payload = JSON.parse(textOf(result))
     expect(payload.firstRunStarted).toBe(false)
     expect(payload.firstRunNote).toContain('第一次')
+    // POO-503: the same reason rides the dedicated firstRunReason field.
+    expect(payload.firstRunReason).toBe('调度器未就绪，第一次会按计划时间运行')
+  })
+
+  it('create relays the finished first run\'s outcome text (POO-503 firstRunResult)', async () => {
+    const facade: ProjectAutomationsFacade = {
+      create: async () => ({
+        ok: true,
+        automation: { automationId: 'pa-4', name: '上周经营周报', kind: 'scheduled', enabled: true, nextRunAt: '2026-12-28T01:00:00.000Z' },
+        firstRun: { started: true, sessionId: 'run-s-2', result: '第一次周报已经做好，写在周报-1222.md' },
+      }),
+      update: async () => ({ ok: false, error: 'not used' }),
+    }
+    const result = await handleAutomationsCreate(ctxWith(facade), { projectId: 'proj-a', ...scheduledCreateInput })
+    expect(result.isError).toBe(false)
+    const payload = JSON.parse(textOf(result))
+    expect(payload.firstRunStarted).toBe(true)
+    expect(payload.firstRunResult).toBe('第一次周报已经做好，写在周报-1222.md')
+    expect(payload.sessionId).toBe('run-s-2')
+    expect(payload.firstRunNote).toBeUndefined()
+    expect(payload.firstRunReason).toBeUndefined()
+    expect(payload.firstRunPending).toBeUndefined()
+  })
+
+  it('create reports a still-running first run through firstRunPending (POO-503)', async () => {
+    const facade: ProjectAutomationsFacade = {
+      create: async () => ({
+        ok: true,
+        automation: { automationId: 'pa-5', name: '上周经营周报', kind: 'scheduled', enabled: true, nextRunAt: '2026-12-28T01:00:00.000Z' },
+        firstRun: { started: true, sessionId: 'run-s-3', pending: true },
+      }),
+      update: async () => ({ ok: false, error: 'not used' }),
+    }
+    const result = await handleAutomationsCreate(ctxWith(facade), { projectId: 'proj-a', ...scheduledCreateInput })
+    expect(result.isError).toBe(false)
+    const payload = JSON.parse(textOf(result))
+    expect(payload.firstRunPending).toBe(true)
+    expect(payload.firstRunStarted).toBe(true)
+    expect(payload.firstRunResult).toBeUndefined()
+    expect(payload.firstRunNote).toBeUndefined()
   })
 
   it('without a facade (non-project conversation) the tools answer in plain words', async () => {

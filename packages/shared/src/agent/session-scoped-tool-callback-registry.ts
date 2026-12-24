@@ -478,6 +478,16 @@ export function getSessionScopedToolCallbacks(sessionId: string): SessionScopedT
 }
 
 /**
+ * POO-503: the automations_* tools and their prompt guidance exist only
+ * where the host stamped a delegation facade. An automation-run conversation
+ * (and anything spawned from it) never gets one, so the tools are absent
+ * from its tool list instead of visible-but-refusing.
+ */
+export function sessionAllowsProjectAutomations(sessionId: string): boolean {
+  return typeof getSessionScopedToolCallbacks(sessionId)?.getProjectAutomationsFn === 'function'
+}
+
+/**
  * R53: OWNER-TOKEN compare-and-unregister — removes the session's ENTIRE
  * registry state (record + guard + lease) only while BOTH the live lease
  * owner AND the live guard owner equal `ownerToken`. This is the

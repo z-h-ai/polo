@@ -12,6 +12,11 @@
  * Backend-executed tools (`executionMode: 'backend'`): both the Claude adapter
  * and the Pi host call these handlers directly with a context that carries the
  * facade getter (see session-scoped-tools.ts / pi-agent.ts).
+ *
+ * POO-503: the create facade waits for the first attempt; its outcome (result
+ * text / rejection reason / still-pending) rides back in the success payload
+ * (`firstRunResult` / `firstRunNote`+`firstRunReason` / `firstRunPending`) so
+ * the model relays it and the renderer pill shows the same story.
  */
 
 import type { SessionToolContext } from '../context.ts';
@@ -47,9 +52,13 @@ function resolveFacade(ctx: SessionToolContext): ProjectAutomationsFacade | null
  *
  * The success payload is a single JSON object so the renderer pill can parse
  * the SAME text the model sees: { ok, automationId, name, kind, enabled,
- * nextRunAt, nextRunText?, firstRunStarted?, sessionId? }. `nextRunText` is a
- * server-side human-language fallback; the pill prefers its own localized
- * formatting from `schedule` (see the renderer project-automations-format).
+ * nextRunAt, firstRunStarted?, sessionId?, firstRunNote?, firstRunResult?,
+ * firstRunReason?, firstRunPending? }. POO-503: when the create call waited
+ * for the first attempt, its outcome rides back too — `firstRunResult` (the
+ * finished attempt's text, relayed to the user by the model), `firstRunNote`
+ * / `firstRunReason` (why the attempt was rejected or did not finish) and
+ * `firstRunPending` (the conversation stopped waiting while the run was
+ * still going; the outcome then lands in the task's run records).
  */
 async function runFacadeOutcome(
   outcome: ProjectAutomationsToolOutcome,
@@ -69,6 +78,11 @@ async function runFacadeOutcome(
     payload.firstRunStarted = outcome.firstRun.started
     if (outcome.firstRun.sessionId) payload.sessionId = outcome.firstRun.sessionId
     if (outcome.firstRun.reason) payload.firstRunNote = outcome.firstRun.reason
+    // POO-503: the first attempt's three endings — finished (result text),
+    // rejected (reason → firstRunNote above), still going (pending).
+    if (outcome.firstRun.result) payload.firstRunResult = outcome.firstRun.result
+    if (outcome.firstRun.reason) payload.firstRunReason = outcome.firstRun.reason
+    if (outcome.firstRun.pending) payload.firstRunPending = outcome.firstRun.pending
   }
   return successResponse(JSON.stringify(payload, null, 2))
 }
