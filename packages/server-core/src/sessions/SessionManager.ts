@@ -2214,6 +2214,17 @@ export async function loadTurnSkillsConsumingHandoff(
 }
 
 /**
+ * POO-493 GOALW-01: stable content fingerprint of a wake message — the sha256
+ * of its exact text. Two wakes with the same fingerprint carry byte-identical
+ * content; while a paused goal is still waiting, only the first of them may
+ * start a turn.
+ */
+const TASK_EVENT_MESSAGE_PREFIX = '[Task event]'
+function taskWakeFingerprint(content: string): string {
+  return createHash('sha256').update(content, 'utf8').digest('hex')
+}
+
+/**
  * Create a ManagedSession for a workspace. `source` can be a StoredSession,
  * SessionMetadata, or a partial record; it spreads all matching fields from
  * the source so new persistent fields automatically propagate. Runtime-only
@@ -13738,6 +13749,7 @@ export class SessionManager implements ISessionManager {
     // interleave a declaration between the identity check and the commit.
     try {
       let droppedDuplicateRetry = false
+      let droppedDuplicateTaskWake = false
       let queuedMidStream = false
       let turnAbandonedBeforeCommit = false
       let internalContinuationConverged = false
@@ -13795,6 +13807,41 @@ export class SessionManager implements ISessionManager {
 
         // Ensure messages are loaded before we try to add new ones
         await this.ensureMessagesLoaded(managed)
+
+        // POO-493 GOALW-01: zero-burn waiting. While this session's Goal is
+        // paused `awaiting_user`/`awaiting_permission` (the clock is stopped,
+        // nothing is scheduled), a NEW [Task event] wake whose content is
+        // byte-identical to one still queued-but-unconsumed here is DROPPED:
+        // it would otherwise start yet another full turn over text the
+        // pending wake already carries, and identical events tend to arrive
+        // in bursts while the goal waits. The check is an ADMIT-side filter —
+        // replays (existingMessageId) are never dropped, ordinary user
+        // messages / structured answers (no forceQueue) are untouched, and a
+        // running goal (active/verifying) sees zero change. A different
+        // content always delivers normally; once the earlier wake IS consumed
+        // (its isQueued flag clears at the end of its turn), a later identical
+        // event delivers again.
+        if (!internalContinuation && !existingMessageId
+          && rpcContext?.forceQueue === true && message.startsWith(TASK_EVENT_MESSAGE_PREFIX)) {
+          const goal = managed.goal
+          if (goal && goal.status === 'paused'
+            && (goal.pauseReason === 'awaiting_user' || goal.pauseReason === 'awaiting_permission')) {
+            const fingerprint = taskWakeFingerprint(message)
+            const pendingWake = managed.messages.find(m =>
+              m.role === 'user' && m.isQueued === true
+              && m.content.startsWith(TASK_EVENT_MESSAGE_PREFIX)
+              && taskWakeFingerprint(m.content) === fingerprint)
+            if (pendingWake) {
+              sessionLog.info(`[goal] dropped duplicate [Task event] wake for paused goal ${goal.id} (${goal.pauseReason}) in session ${sessionId}: identical content is still pending as message ${pendingWake.id}`)
+              // Ack so the task pub/sub delivery completes (the pending wake
+              // carries the same content) — a not-accepted result would arm a
+              // runtime retry that lands here again forever.
+              onAck?.(pendingWake.id)
+              droppedDuplicateTaskWake = true
+              return
+            }
+          }
+        }
 
         // If currently processing — or another caller holds the turn-start
         // reservation (its pre-chat work is in flight) — this message must not
@@ -14246,6 +14293,11 @@ export class SessionManager implements ISessionManager {
       })
       if (droppedDuplicateRetry) {
         sessionLog.info(`sendMessage: dropped duplicate source-activation retry for ${sessionId}`)
+        return
+      }
+      if (droppedDuplicateTaskWake) {
+        // POO-493 GOALW-01: the duplicate wake was acked inside the lock —
+        // nothing was persisted, queued or broadcast, and no turn is started.
         return
       }
       if (queuedMidStream) {

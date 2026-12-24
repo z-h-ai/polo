@@ -1,0 +1,519 @@
+#!/usr/bin/env bun
+/**
+ * POO-494 — 定向测试模式（单功能修复的分层门禁入口）。
+ *
+ * 用法：
+ *   bun scripts/run-directed-tests.ts --since <base-ref> [--worktree <dir>]
+ *     [--map <映射文件>] [--log-dir <目录>]
+ *
+ * 流程：--since 取改动文件清单（tracked diff + untracked，排除 .gate-cache）→
+ * scripts/test-lane-map.json 前缀映射（最长前缀命中）→ 映射结果只保留
+ * *.test.ts(x)（.ps1 命中会让 bun test filters no match 假红，经实证）；重集成
+ * 清单剔除只作用于 fast 归类——环境敏感测试不进并行块，同在 heavy 清单的成员
+ * 保留 heavy 串行归属 → 映射不到的改动默认回落快速泳道全集
+ * （宁多勿漏）→ sdk 命中时先补 packages/sdk 前置构建（dist 缺失才建）→ 按清单
+ * 归属归类泳道纪律（journeys 目录→串行 isolate；heavy 清单→每文件串行 60s；
+ * 其余→快速泳道分块重试，与 run-test-lanes.sh 同参数）→ 跑选中集合，结果 JSON +
+ * 全量日志落盘，末行四字段汇总（总结论 / 真跑泳道的绿数 / 失败清单优先取失败
+ * 文件名截 10 条 / 日志路径；空泳道不计入绿数字）。
+ *
+ * 多卡列车的发布门禁不用本入口——必须一次全量隔离套件（bun run test，铁律，
+ * 12-18 v0.78.0 教训）；定向只服务单功能修复的快速回归。
+ * POO_LANE_TEST_BIN 仅供测试替换 bun test 解释器。
+ */
+
+import { spawnSync } from 'node:child_process'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { parseArgs } from 'node:util'
+import { formatGateSummary } from './gate-summary.ts'
+
+export const JOURNEYS_PREFIX = 'apps/electron/e2e/live-admin/journeys/'
+export const SDK_PREFIX = 'packages/sdk/'
+export const DEFAULT_HEAVY_MANIFEST = 'scripts/test-lane-heavy.txt'
+export const DEFAULT_INTEGRATION_MANIFEST = 'scripts/test-lane-integration.txt'
+export const DEFAULT_LANE_MAP = join(import.meta.dir, 'test-lane-map.json')
+const FAST_CHUNK = 50
+const FAST_ATTEMPTS = 3
+const JOURNEYS_WATCHDOG_MS = 600_000
+const HEAVY_WATCHDOG_MS = 300_000
+const FAST_WATCHDOG_MS = 900_000
+const SDK_BUILD_WATCHDOG_MS = 300_000
+
+export type LaneName = 'journeys' | 'heavy' | 'fast'
+
+export interface LaneMapRule {
+  prefix: string
+  tests: string[]
+}
+
+export interface LaneMap {
+  rules: LaneMapRule[]
+}
+
+export interface DirectedPlan {
+  journeys: string[]
+  heavy: string[]
+  fast: string[]
+  mappedFiles: string[]
+  unmappedFiles: string[]
+}
+
+export function loadLaneMap(path: string): LaneMap {
+  const parsed = JSON.parse(readFileSync(path, 'utf8')) as Partial<LaneMap>
+  if (!Array.isArray(parsed.rules)) throw new Error(`映射文件缺 rules 数组：${path}`)
+  for (const rule of parsed.rules) {
+    if (typeof rule?.prefix !== 'string' || !Array.isArray(rule.tests)) {
+      throw new Error(`映射规则必须含 prefix 与 tests 数组：${JSON.stringify(rule)}`)
+    }
+  }
+  return { rules: parsed.rules }
+}
+
+/** 改动清单：tracked diff（工作区 vs 基线）+ untracked（排除 .gate-cache）。 */
+export function gitChangedFiles(worktree: string, base: string): string[] {
+  const tracked = spawnSync('git', ['diff', '--name-only', base], {
+    cwd: worktree,
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
+  })
+  if (tracked.error || tracked.status !== 0) {
+    throw new Error(`git diff ${base} 失败：${(tracked.stderr ?? '').trim() || '未知错误'}`)
+  }
+  const others = spawnSync('git', ['ls-files', '--others', '--exclude-standard'], {
+    cwd: worktree,
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
+  })
+  const untracked = others.status === 0
+    ? (others.stdout ?? '').split('\n').filter(Boolean).filter((f) => !f.startsWith('.gate-cache/'))
+    : []
+  return [...new Set([...(tracked.stdout ?? '').split('\n').filter(Boolean), ...untracked])]
+}
+
+/** 最长前缀命中：每个改动文件归属一条规则，取其 tests glob 并集；未命中 → unmapped。 */
+export function resolveMappedTests(
+  changedFiles: string[],
+  rules: LaneMapRule[],
+): { patterns: string[]; unmapped: string[] } {
+  const patterns = new Set<string>()
+  const unmapped: string[] = []
+  for (const file of changedFiles) {
+    let best: LaneMapRule | undefined
+    for (const rule of rules) {
+      if (file.startsWith(rule.prefix) && (!best || rule.prefix.length > best.prefix.length)) {
+        best = rule
+      }
+    }
+    if (best) {
+      for (const pattern of best.tests) patterns.add(pattern)
+    } else {
+      unmapped.push(file)
+    }
+  }
+  return { patterns: [...patterns].sort(), unmapped: unmapped.sort() }
+}
+
+/** 展开测试文件 glob（相对 worktree），排序去重。 */
+export function resolveGlobs(patterns: string[], worktree: string): string[] {
+  const found = new Set<string>()
+  for (const pattern of patterns) {
+    const glob = new Bun.Glob(pattern)
+    for (const path of glob.scanSync({ cwd: worktree, onlyFiles: true })) {
+      found.add(path)
+    }
+  }
+  return [...found].sort()
+}
+
+/** 读清单文件（# 注释与空行跳过）。 */
+export function manifestEntries(path: string): string[] {
+  if (!existsSync(path)) return []
+  return readFileSync(path, 'utf8')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line !== '' && !line.startsWith('#'))
+}
+
+/**
+ * 快速泳道全集：与 run-test-lanes.sh lane 3 同口径——git ls-files 的 *.test.ts(x)
+ * 剔除 journeys 目录、heavy/重集成清单与 sdk（示例测试另有前置构建）。
+ */
+export function fastLaneSet(worktree: string): string[] {
+  const res = spawnSync('git', ['ls-files', '*.test.ts', '*.test.tsx'], {
+    cwd: worktree,
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
+  })
+  if (res.error || res.status !== 0) {
+    throw new Error(`git ls-files 失败：${(res.stderr ?? '').trim() || '未知错误'}`)
+  }
+  const excluded = new Set([
+    ...manifestEntries(join(worktree, DEFAULT_HEAVY_MANIFEST)),
+    ...manifestEntries(join(worktree, DEFAULT_INTEGRATION_MANIFEST)),
+  ])
+  return (res.stdout ?? '')
+    .split('\n')
+    .filter(Boolean)
+    .filter((file) => !file.startsWith(JOURNEYS_PREFIX))
+    .filter((file) => !excluded.has(file))
+    .filter((file) => !file.startsWith(SDK_PREFIX))
+    .sort()
+}
+
+/** 泳道纪律按清单归属：journeys 目录 → journeys；heavy 清单 → heavy；其余 → fast。 */
+export function classifyLane(file: string, heavyFiles: Set<string>): LaneName {
+  if (file.startsWith(JOURNEYS_PREFIX)) return 'journeys'
+  if (heavyFiles.has(file)) return 'heavy'
+  return 'fast'
+}
+
+/** bun test 只认 *.test.ts(x)；.ps1 等其他测试形态进 bun test 会 filters no match 假红。 */
+export function isBunTestFile(file: string): boolean {
+  return /\.test\.tsx?$/.test(file)
+}
+
+/**
+ * packages/sdk 的示例测试依赖 dist 产物：映射命中 sdk 时先补一次与
+ * run-test-lanes.sh 同款的前置构建（dist 缺失才建，已有产物不重复建）。
+ */
+export function needsSdkPreBuild(files: string[], worktree: string): boolean {
+  if (!files.some((file) => file.startsWith(SDK_PREFIX))) return false
+  const sdkDir = join(worktree, 'packages', 'sdk')
+  if (!existsSync(sdkDir)) return false
+  return !existsSync(join(sdkDir, 'dist', 'index.js'))
+}
+
+export function planDirectedRun(options: {
+  changedFiles: string[]
+  rules: LaneMapRule[]
+  worktree: string
+  heavyFiles: string[]
+}): DirectedPlan {
+  const heavySet = new Set(options.heavyFiles)
+  // 重集成清单（环境敏感，spawn 真实服务子进程链）不进并行 fast 块。剔除只作用于
+  // fast 归类：同在 heavy 清单的成员保留 heavy 串行归属（credential-reflection 类
+  // 文件曾因全局剔除在定向模式下哪里都不跑，修复前走 heavy 串行）；两份清单都
+  // 不在的纯集成成员照旧不进定向结果（环境敏感测试仍由 bun run test:integration 单独跑）。
+  const integrationSet = new Set(
+    manifestEntries(join(options.worktree, DEFAULT_INTEGRATION_MANIFEST)),
+  )
+  const { patterns, unmapped } = resolveMappedTests(options.changedFiles, options.rules)
+  // 映射结果只保留 bun test 能跑的 *.test.ts(x)：
+  //   - .ps1 命中（resources 映射只有 .test.ps1）→ bun test filters no match 假红（已实证）；
+  //   - 集成清单成员的剔除见 fast 归类分支（不全局剔，保 heavy 覆盖）。
+  const mappedFiles = resolveGlobs(patterns, options.worktree).filter(isBunTestFile)
+  const journeys = new Set<string>()
+  const heavy = new Set<string>()
+  const fast = new Set<string>()
+  for (const file of mappedFiles) {
+    const lane = classifyLane(file, heavySet)
+    if (lane === 'journeys') journeys.add(file)
+    else if (lane === 'heavy') heavy.add(file)
+    else if (!integrationSet.has(file)) fast.add(file)
+  }
+  // 宁多勿漏：有映射不到的改动、或映射解析结果为空时，回落快速泳道全集。
+  if (unmapped.length > 0 || mappedFiles.length === 0) {
+    for (const file of fastLaneSet(options.worktree)) fast.add(file)
+  }
+  return {
+    journeys: [...journeys].sort(),
+    heavy: [...heavy].sort(),
+    fast: [...fast].sort(),
+    mappedFiles,
+    unmappedFiles: unmapped,
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 执行
+// ---------------------------------------------------------------------------
+
+interface LaneRun {
+  lane: LaneName
+  files: string[]
+  status: 'green' | 'red' | 'empty'
+}
+
+/**
+ * 泳道解释器参数（POO_LANE_TEST_BIN 仅供测试替换 bun test 解释器）。必须绝对
+ * 路径——裸/相对名会走 PATH 解析，谁都能往 PATH 里塞一个假解释器劫持泳道结果
+ * （与 run-test-lanes.sh 同规同拒绝）。覆盖为空/空白视同未设置。
+ */
+export function testBinArgs(bin: string | undefined = process.env.POO_LANE_TEST_BIN): string[] {
+  if (bin === undefined || bin.trim() === '') return ['bun']
+  const trimmed = bin.trim()
+  if (!trimmed.startsWith('/')) {
+    throw new Error(
+      `POO_LANE_TEST_BIN 必须是绝对路径，收到：${bin}——拒绝相对名（会走 PATH 解析，可能跑进别人的假解释器）`,
+    )
+  }
+  return trimmed.split(' ').filter(Boolean)
+}
+
+/** 跑一条 bun test 命令：全量输出进日志，stdout 只回传结论（落盘纪律）。 */
+function runTest(args: string[], cwd: string, watchdogMs: number, log: string[]): number {
+  const cmd = [...testBinArgs(), 'test', ...args]
+  const res = spawnSync(cmd[0], cmd.slice(1), {
+    cwd,
+    encoding: 'utf8',
+    timeout: watchdogMs,
+    killSignal: 'SIGKILL',
+    maxBuffer: 64 * 1024 * 1024,
+  })
+  const output = (res.stdout ?? '') + (res.stderr ?? '')
+  log.push(output)
+  if (res.error) {
+    log.push(`[spawn] ${String(res.error)}\n`)
+    return 1
+  }
+  return res.status ?? 1
+}
+
+function runJourneysLane(files: string[], worktree: string, log: string[]): boolean {
+  console.log(`── directed lane: journeys (sequential isolate, ${files.length} file(s))`)
+  const code = runTest(['--isolate', '--timeout=15000', ...files], worktree, JOURNEYS_WATCHDOG_MS, log)
+  console.log(`── directed lane: journeys → ${code === 0 ? 'ok' : `FAILED (exit ${code})`}`)
+  return code === 0
+}
+
+function runHeavyLane(files: string[], worktree: string, log: string[]): boolean {
+  console.log(`── directed lane: heavy (sequential, 60s per test, ${files.length} file(s))`)
+  let failed = false
+  for (const file of files) {
+    const code = runTest(['--timeout=60000', file], worktree, HEAVY_WATCHDOG_MS, log)
+    if (code !== 0) {
+      console.log(`── directed lane: heavy FAILED (exit ${code}): ${file}`)
+      failed = true
+    }
+  }
+  console.log(`── directed lane: heavy → ${failed ? 'FAILED' : 'ok'}`)
+  return !failed
+}
+
+function runFastLane(files: string[], worktree: string, log: string[]): boolean {
+  let failed = false
+  for (let start = 0; start < files.length; start += FAST_CHUNK) {
+    const chunk = files.slice(start, start + FAST_CHUNK)
+    console.log(`── directed lane: fast chunk (isolate, ${chunk.length} file(s))`)
+    let ok = false
+    for (let attempt = 1; attempt <= FAST_ATTEMPTS; attempt += 1) {
+      const code = runTest(
+        ['--isolate', '--timeout=30000', ...chunk],
+        worktree,
+        FAST_WATCHDOG_MS,
+        log,
+      )
+      if (code === 0) {
+        ok = true
+        break
+      }
+      log.push(`[retry] fast chunk attempt ${attempt} failed (exit ${code})\n`)
+    }
+    if (!ok) failed = true
+  }
+  console.log(`── directed lane: fast → ${failed ? 'FAILED' : 'ok'}`)
+  return !failed
+}
+
+/**
+ * 从泳道日志提取失败的测试文件名，截断 limit 条。
+ *
+ * bun 1.3.14 真实输出里失败行是 `(fail) <套件> > <用例> [耗时]`——只有测试名，
+ * 没有文件名；文件路径在三处（均按真实抓取的失败输出实证）：
+ *   1. 每个文件输出块的文件头行「<路径>.test.ts(x):」，(pass)/(fail) 行跟在头下
+ *      → (fail) 行归属其上方最近的文件头；
+ *   2. 错误栈帧 `at <anonymous> (<绝对路径>.test.ts:<行>:<列>)`；
+ *   3. 文件加载失败（如 import 解析崩，整文件没有 (fail) 行）的
+ *      `error: Cannot find module … from '<绝对路径>.test.ts'` 行。
+ * 摘不到（spawn 崩溃、非 bun 输出）返回空，调用方回落泳道名。
+ */
+export function extractFailedFiles(logText: string, limit = 10): string[] {
+  const lines = logText.split('\n')
+  // 第一遍：文件头归属——(fail) 行归其上方最近的文件头行。头行是相对 cwd 的
+  // 路径（与清单同口径），优先收录；同时记下全部头行做后缀归一。
+  const found: string[] = []
+  const headerSeen = new Set<string>()
+  let currentFile: string | undefined
+  for (const line of lines) {
+    const trimmed = line.trim()
+    const header = trimmed.match(/^(\S+\.test\.tsx?):$/)
+    if (header) {
+      currentFile = header[1]
+      headerSeen.add(currentFile)
+      continue
+    }
+    if (/^\(fail\)\s/.test(trimmed) && currentFile && !found.includes(currentFile)) {
+      found.push(currentFile)
+    }
+  }
+  // 第二遍兜底：at 栈帧与 import 崩溃的 from 行（截断日志无文件头归属时才补）。
+  // 同一文件相对/绝对两种形态按路径后缀归一（绝对帧优先转成已见的相对头形态）。
+  const canonical = (file: string): string =>
+    [...headerSeen].find((h) => file === h || file.endsWith(`/${h}`)) ?? file
+  const seen = (file: string): boolean =>
+    found.some((f) => f === file || file.endsWith(`/${f}`) || f.endsWith(`/${file}`))
+  for (const line of lines) {
+    if (found.length >= limit) break
+    const trimmed = line.trim()
+    // 栈帧兼容两种形态：`at <fn> (<path>:L:C)` 与 `at <path>:L:C`
+    const frame = trimmed.match(/at\s+(?:[^(]*\()?(\S+\.test\.tsx?):\d+:\d+\)?/)?.[1]
+    const from = trimmed.match(/^error:.*from '(\S+\.test\.tsx?)'$/)?.[1]
+    for (const file of [frame, from]) {
+      if (!file) continue
+      const normalized = canonical(file)
+      if (!seen(normalized)) found.push(normalized)
+    }
+  }
+  return found.slice(0, limit)
+}
+
+async function main(): Promise<void> {
+  const { values } = parseArgs({
+    args: Bun.argv.slice(2),
+    options: {
+      since: { type: 'string' },
+      worktree: { type: 'string' },
+      map: { type: 'string' },
+      'log-dir': { type: 'string' },
+    },
+    strict: true,
+  })
+  if (!values.since) {
+    console.error('用法：bun scripts/run-directed-tests.ts --since <base-ref> [--worktree <dir>] [--map <file>]')
+    process.exit(2)
+  }
+  // 泳道解释器覆盖先于一切工作校验：相对名直接拒绝（防 PATH 劫持泳道结果）。
+  try {
+    testBinArgs()
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error))
+    process.exit(2)
+  }
+  const worktree = resolve(values.worktree ?? process.cwd())
+  const verify = spawnSync('git', ['rev-parse', '--verify', `${values.since}^{commit}`], {
+    cwd: worktree,
+    encoding: 'utf8',
+  })
+  if (verify.error || verify.status !== 0) {
+    console.error(`--since 基线不可解析为提交：${values.since}`)
+    process.exit(2)
+  }
+
+  const laneMap = loadLaneMap(values.map ?? DEFAULT_LANE_MAP)
+  const heavyFiles = manifestEntries(join(worktree, DEFAULT_HEAVY_MANIFEST))
+  const changedFiles = gitChangedFiles(worktree, values.since)
+  const plan = planDirectedRun({
+    changedFiles,
+    rules: laneMap.rules,
+    worktree,
+    heavyFiles,
+  })
+
+  const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)
+  // 目录名带 pid：同秒两次运行互不覆盖（并行会话各跑各的定向门禁）。
+  const runDir = resolve(
+    values['log-dir'] ?? join(worktree, '.gate-cache', 'directed'),
+    `run-${stamp}-${process.pid}`,
+  )
+  mkdirSync(runDir, { recursive: true })
+  const logPath = join(runDir, 'run.log')
+  const header: string[] = [
+    `# directed run (POO-494) since=${values.since}\n`,
+    `# changed (${changedFiles.length}): ${changedFiles.join(' ') || '-'}\n`,
+    `# mapped (${plan.mappedFiles.length}) unmapped (${plan.unmappedFiles.length}): ${plan.unmappedFiles.join(' ') || '-'}\n`,
+    '\n',
+  ]
+  console.log(
+    `── directed: since=${values.since} changed=${changedFiles.length} mapped=${plan.mappedFiles.length} unmapped=${plan.unmappedFiles.length}${plan.unmappedFiles.length > 0 ? '（回落快速泳道全集）' : ''}`,
+  )
+
+  // sdk 命中时补前置构建（与 run-test-lanes.sh 同款：packages/sdk 存在且缺
+  // dist/index.js 才建），让示例测试量的是代码而不是缺失的产物。
+  const plannedFiles = [...plan.journeys, ...plan.heavy, ...plan.fast]
+  if (needsSdkPreBuild(plannedFiles, worktree)) {
+    console.log('── directed: building packages/sdk (example tests need dist)')
+    const sdkBuild = spawnSync('bun', ['run', '--cwd', 'packages/sdk', 'build'], {
+      cwd: worktree,
+      encoding: 'utf8',
+      timeout: SDK_BUILD_WATCHDOG_MS,
+      killSignal: 'SIGKILL',
+      maxBuffer: 64 * 1024 * 1024,
+    })
+    header.push(
+      `[sdk-prebuild] bun run --cwd packages/sdk build → exit ${sdkBuild.status ?? 'unknown'}\n`,
+    )
+    if (sdkBuild.status !== 0) {
+      console.log('  sdk build failed; example tests may fail')
+      header.push(`[sdk-prebuild] stderr: ${(sdkBuild.stderr ?? '').trim().split('\n').slice(-8).join('\n')}\n`)
+    }
+  }
+
+  // 每条泳道自己的日志：红泳道摘录取本泳道末尾，不混其他泳道输出。
+  const laneRuns: Array<LaneRun & { log: string[] }> = []
+  const runOne = (lane: LaneName, files: string[], run: (laneLog: string[]) => boolean): void => {
+    if (files.length === 0) {
+      laneRuns.push({ lane, files, status: 'empty', log: [] })
+      return
+    }
+    const laneLog: string[] = []
+    laneRuns.push({ lane, files, status: run(laneLog) ? 'green' : 'red', log: laneLog })
+  }
+  runOne('journeys', plan.journeys, (laneLog) => runJourneysLane(plan.journeys, worktree, laneLog))
+  runOne('heavy', plan.heavy, (laneLog) => runHeavyLane(plan.heavy, worktree, laneLog))
+  runOne('fast', plan.fast, (laneLog) => runFastLane(plan.fast, worktree, laneLog))
+
+  const redLanes = laneRuns.filter((lane) => lane.status === 'red')
+  const decidedLanes = laneRuns.filter((lane) => lane.status !== 'empty')
+  const failedLanes = redLanes.map((lane) => lane.lane)
+  // empty 泳道（无文件可跑）不计入绿数字：分母只数真跑的泳道，避免「2/3 绿」里
+  // 混进两条空泳道撑数字。
+  const greenLanes = decidedLanes.filter((lane) => lane.status === 'green').length
+  const verdict = failedLanes.length === 0 ? 'green' : 'red'
+  // 失败清单优先取红泳道日志里的失败文件名（截断 10 条），摘不到再回落泳道名。
+  const failedFiles = [...new Set(redLanes.flatMap((lane) => extractFailedFiles(lane.log.join(''))))]
+  const failures = failedFiles.length > 0
+    ? [...failedFiles.slice(0, 10), ...(failedFiles.length > 10 ? [`…等 ${failedFiles.length - 10} 条未列`] : [])]
+    : failedLanes
+  const summaryLine = formatGateSummary({
+    verdict,
+    counts: `${greenLanes}/${decidedLanes.length} 泳道绿`,
+    countsKey: '泳道',
+    failures,
+    failuresKey: '失败',
+    logPath,
+  })
+
+  const resultPath = join(runDir, 'result.json')
+  writeFileSync(
+    resultPath,
+    JSON.stringify(
+      {
+        since: values.since,
+        generatedAt: new Date().toISOString(),
+        changedFiles,
+        mappedFiles: plan.mappedFiles,
+        unmappedFiles: plan.unmappedFiles,
+        // 结果 JSON 不带泳道日志（日志在 run.log）；字段保持四键供机器解析。
+        lanes: laneRuns.map(({ lane, files, status }) => ({ lane, files, status })),
+        exitCode: failedLanes.length === 0 ? 0 : 1,
+      },
+      null,
+      2,
+    ) + '\n',
+  )
+  // 落盘纪律：全量日志只进 run.log，stdout 只回传四字段汇总（红泳道给本泳道末尾摘录）。
+  for (const lane of laneRuns) {
+    if (lane.status === 'red') {
+      const tail = lane.log.join('').trimEnd().split('\n').slice(-40).join('\n')
+      console.log(`── 失败泳道 ${lane.lane} 日志末尾摘录（全文：${logPath}）:\n${tail}`)
+    }
+  }
+  writeFileSync(logPath, header.join('') + laneRuns.map((lane) => lane.log.join('')).join('') + summaryLine + '\n')
+  console.log(summaryLine)
+  process.exit(redLanes.length === 0 ? 0 : 1)
+}
+
+if (import.meta.main) {
+  await main()
+}

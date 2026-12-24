@@ -39,6 +39,10 @@ jobs:
       previous_linux_name: ${{ steps.release.outputs.previous_linux_name }}
       previous_linux_sha256: ${{ steps.release.outputs.previous_linux_sha256 }}
       previous_installer_sha256: ${{ steps.release.outputs.previous_installer_sha256 }}
+      # POO-492 review round 2 (P1b): pass/hint verdict of the release-notes
+      # reconciliation. The lane's auto_deploy condition requires `pass`; a
+      # `hint` counts as not passed (.release-lane.json.keys.md).
+      notes_check: ${{ steps.notes-check.outputs.result }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -54,6 +58,12 @@ jobs:
           bun scripts/release-lane-check.ts check \
             --tag "$GITHUB_REF_NAME" \
             --commit "$GITHUB_SHA"
+      # POO-492 (M2 second half): the reconciliation runs AFTER this preflight
+      # because its baseline is the online predecessor tag (previous_tag):
+      # legitimate release content can have landed on main through earlier
+      # merges, so the first-parent diff is not the release train. Without a
+      # predecessor tag (bootstrap) the check reports the reason and degrades
+      # to a hint (warning + exit 0).
       - id: release
         name: Validate tag, versions, commit, and online predecessor
         shell: bash
@@ -68,6 +78,23 @@ jobs:
             --electron-package apps/electron/package.json \
             --github-output "$GITHUB_OUTPUT" \
             --contract-output previous-release-contract.json
+      # Every card ID claimed in the release notes must attribute to the diff
+      # this release carries (base = previous tag). Hint (warning + exit 0)
+      # covers: a missing/unresolvable predecessor baseline, a deleted release
+      # branch (undeterminable, never blocked), an uncalibrated replay, and a
+      # tag on the confirmed-distortion list. The step exposes pass/hint as
+      # its `result` output for the lane's auto_deploy condition; the base
+      # value rides through env (round 2 P2-8), never an inline expression.
+      - id: notes-check
+        name: Reconcile release notes card references against the release diff
+        shell: bash
+        env:
+          BASE_TAG: ${{ steps.release.outputs.previous_tag }}
+        run: |
+          bun scripts/release-notes-check.ts check \
+            --tag "$GITHUB_REF_NAME" \
+            --commit "$GITHUB_SHA" \
+            --base "$BASE_TAG"
       - name: Upload predecessor contract
         if: steps.release.outputs.bootstrap != 'true'
         uses: actions/upload-artifact@v4
@@ -348,6 +375,19 @@ jobs:
           if [ "${used_pct}" -ge 70 ]; then
             echo "::error::Updates server releases volume is at ${used_pct}% (limit 70%; polo-release-pull would cancel the pull after the builds). Free space on the updates server first — docker builder prune -f and docker image prune -f (never prune newapi:*/newapi-rollback:*/updates-static:*/updates-static-rollback:* images) — then re-run this release."
             exit 1
+          fi
+      # POO-492 (S3 门禁侧): right after the headroom gate, list the release
+      # volumes the online version has already superseded. Dry-run hint only —
+      # a read failure or a nonzero exit here must never fail the release; the
+      # actual cleanup runs on operator authority (updates-disk-clean --apply).
+      # The cleaner resolves the online version itself (--resolve-online, the
+      # same face as disk_clean_safe_cmd): the recovery path has no preflight,
+      # so a threaded ONLINE_VERSION env would be empty there and is not used.
+      - name: List superseded release volumes eligible for safe cleanup
+        shell: bash
+        run: |
+          if ! bun scripts/updates-disk-clean.ts --resolve-online; then
+            echo "::notice::Superseded-volume listing unavailable (read failure is a hint, not a gate; 在发版本 ${VERSION:-none}，线上版本由脚本自读 electron/latest，读不到即拒判)"
           fi
       # POL-268: the tag workflow runs /app scripts baked into the deployed
       # updates-static image. A publisher predating the dual-architecture

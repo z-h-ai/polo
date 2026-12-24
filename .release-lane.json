@@ -1,6 +1,7 @@
 {
   "version": 1,
   "enabled": true,
+  "auto_deploy": false,
   "online_version": [
     "bash",
     "-c",
@@ -23,5 +24,40 @@
   "version_paths": [
     ".agents/skills/*/assets/source-baseline/**",
     ".agents/skills/*/tools/source-baseline/**"
-  ]
+  ],
+  "artifact_urls": [
+    ["curl", "-fsSI", "https://updates.polo.z-h-ai.com/electron/releases/{version}/Polo-AI-arm64.dmg"],
+    ["curl", "-fsSI", "https://updates.polo.z-h-ai.com/electron/releases/{version}/Polo-AI-x64.AppImage"],
+    ["curl", "-fsSI", "https://updates.polo.z-h-ai.com/electron/releases/{version}/Polo-AI-x64.exe"]
+  ],
+  "watch_timeout_minutes": 90,
+  "watch_poll_seconds": 60,
+  "notify_cmd": [
+    "bash",
+    "-c",
+    "python3 \"$HOME/.agents/skills/ai-notify/scripts/ai_notify.py\" --project polo-release --force --json align \"$1\" \"$2\"",
+    "_",
+    "{kind}: polo v{version}",
+    "{message}"
+  ],
+  "card_status_cmd": [
+    "bash",
+    "-c",
+    "notma-cli -w \"$HOME/Documents/CBD/ZH/team-workspace\" --json task show \"$1\" | jq -r '.task.status // empty'",
+    "_",
+    "{card_id}"
+  ],
+  "disk_check_cmd": [
+    "bash",
+    "-c",
+    "bash scripts/updates-server-exec.sh sh -c 'df -P -B1G /data/releases | tail -1' | awk '{print $4}'"
+  ],
+  "disk_clean_safe_cmd": [
+    "bun",
+    "scripts/updates-disk-clean.ts",
+    "--apply",
+    "--resolve-online"
+  ],
+  "disk_min_free_gb": 70,
+  "notes_check_confirmed_distortion_tags": ["v0.92.0", "v0.93.0"]
 }

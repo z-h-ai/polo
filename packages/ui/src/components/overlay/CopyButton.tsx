@@ -64,7 +64,7 @@ export function CopyButton({ content, title, className, testId, onError }: CopyB
         onClick={handleCopy}
         data-testid={testId}
         className={cn(
-          'flex items-center justify-center w-7 h-7 rounded-[6px] transition-colors shrink-0 select-none',
+          'flex items-center justify-center w-7 h-7 rounded-md transition-colors shrink-0 select-none',
           copied
             ? 'text-success'
             : 'text-muted-foreground hover:text-foreground hover:bg-foreground/5',

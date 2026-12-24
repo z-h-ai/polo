@@ -277,7 +277,7 @@ export function FullscreenOverlayBaseHeader({
           <button
             onClick={handleCopy}
             className={cn(
-              'p-1.5 rounded-[6px] bg-background shadow-minimal cursor-pointer',
+              'p-1.5 rounded-md bg-background shadow-minimal cursor-pointer',
               'opacity-70 hover:opacity-100 transition-opacity',
               'focus:outline-none focus-visible:ring-1 focus-visible:ring-ring'
             )}

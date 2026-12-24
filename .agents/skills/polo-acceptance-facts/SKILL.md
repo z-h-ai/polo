@@ -2,11 +2,43 @@
 name: polo-acceptance-facts
 ---
 
-# polo 客户端验收事实
+# polo 客户端验收事实与自主边界
 
-polo 客户端（本仓库）发布前验收的隔离启动、账号与已知副作用。启动命令：`bun apps/electron/e2e/live-admin/launch.ts`，收尾：同命令 `stop`，登录：`apps/electron/e2e/live-admin/login.ts`（浏览器授权登录；假服务自动批准，真实地址需人工在浏览器里确认）。机器可读事实在同目录 `acceptance-facts.json`。
+polo 客户端（本仓库）发布前后验收的唯一入口：隔离启动、账号、自主/必问边界、起跑前自检、staging 与后台侧核验入口。机器可读事实在同目录 `acceptance-facts.json`，深水配方在同目录 `references/`（三层按需读：本文件 → references → 会话报告）。
 
-## 1. 服务端地址怎么配
+## 0. 自主与必问边界（先读这一节）
+
+验收里大量环节 Agent **自主执行、不打扰人**；只有红单才找用户。判断顺序：先查绿单，再查红单，都不在 → 按「staging 只读可自主、生产与破坏性必问」兜底并记入回执。
+
+**绿单（自主执行，无需请示）**
+
+- 起停隔离验收客户端、CDP 驱动、截图与证据采集、清场（只清自己起的实例与进程）。
+- staging polo-admin 数据库只读查询（计费/账本/收据/在途数核查）。
+- staging AI 服务配置点亮与调整：算力控制平面草稿→check→重认证激活、开放模型增补、空间投递、礼品额度批条——用本机存档运营凭据走正规流程（配方 `references/staging-admin-verification.md`）。
+- staging 计费核验与对账（billing runs、收据↔账本分录、积分流水）；staging 测试用兑换码创建/停用。
+- staging 废弃计费运行收口（在途锁死的解法见 references）。
+- 验收数据准备与清理（仅限自己或验收专用空间）；更新通道、CI、产物核验。
+
+**红单（必须找用户，攒批问、不逐条问）**
+
+- 真机专属项：系统通知真弹、⌘Q 退出、电源/睡眠、整机重启、专注模式开关（本机行为验证）。
+- 生产发布放行：GitHub 环境审批只有用户能点（发版线的自动放行开关开通后按其机器闸执行，见发版流程 spec）。
+- 删除共享或生产数据：生产库写入、updates 盘卷清理中「非已被线上版本取代」的部分、镜像删除。
+- 花钱或注册外部账号（第三方充值、新账号实名/短信）。
+- 用户自有第三方 key（自带 key 回归类）。
+- 一切**生产**运营配置写入（生产算力配置、生产兑换码）——配方在 references，执行前必问。
+
+## 1. E2E 起跑前自检五项（不过不起跑，≤1 分钟）
+
+任何真实客户端 E2E 起跑前过一遍；逐项结果（PASS/AUTO-FIXED/BLOCKED）写进 E2E 回执。**先跑 `scripts/e2e-preflight.ts`（POO-494），以脚本的逐项 JSON 结果与四字段汇总为准；脚本不可用时退回下面五项文档查法。**查法细节见 `references/client-driving.md`。
+
+1. 实例目录是真实路径：项目工作目录与实例目录先 `realpath`，落在软链（如 `/var/folders`）会被文件校验拒绝。
+2. 构建产物与源树一致：显式检查构建退出码（`BUILD_EXIT=1` 被吞会跑旧产物假绿）；产物 mtime/哈希对不上就重建。
+3. 依赖与包链接完好：release/E2E 工作树要重新装依赖（native worker 包不链接→跑的是别人的旧产物）。
+4. staging 配置已点亮：验收所需配置项齐备（开放模型、空间 AI 服务、额度）。缺哪项按绿单自主点亮后重检；点亮失败或缺存档凭据→停、一句话报告缺什么。
+5. 端口与隔离无冲突：实例号、调试端口空闲；发现被占，报告占用者等人裁决，不 kill 他方进程。
+
+## 2. 服务端地址怎么配
 
 - 客户端没有环境变量或启动参数能改地址；地址来自配置目录里 `config.json` 的 `adminUrl`（`packages/shared/src/config/storage.ts` 的 `getAdminUrl()`），没有才回落到 `apps/electron/resources/config-defaults.json` 的生产地址。
 - 预发地址：`https://staging.admin.z-h-ai.com/`。
@@ -14,14 +46,14 @@ polo 客户端（本仓库）发布前验收的隔离启动、账号与已知副
 - **不要手工改日常客户端的配置文件来换地址。**
 - 生产地址永不作为验收目标：启动命令硬检查 `validateAdminUrl`，地址主机名等于生产主机名（`polo-admin.z-h-ai.com`）就拒绝退出（错误码 `ADMIN_URL_IS_PRODUCTION`）。
 
-## 2. 账号怎么取
+## 3. 账号怎么取
 
-- 两个档案：`enterprise`、`personal`。
-- 存放位置：环境变量 `POLO_ACCEPTANCE_ACCOUNTS_FILE`，未设时是 `~/.polo-acceptance/accounts.json`。格式：`{ "schema_version": 1, "accounts": { "enterprise": { "identifier": "…", "password": "…" }, "personal": { … } } }`；文件权限必须 0600。
+- 本机已建档案：`~/.polo-acceptance/` 下 `accounts.json`（enterprise/personal 两档）为主；另有 obs358-local、obs358-staging、production 三个专用档案文件。存档路径可用环境变量 `POLO_ACCEPTANCE_ACCOUNTS_FILE` 覆盖。格式：`{ "schema_version": 1, "accounts": { "enterprise": { "identifier": "…", "password": "…" }, … } }`；文件权限必须 0600。
 - 取法：启动/登录命令的 `--account <档案名>`。密码只在进程内使用，不进命令行、不进日志、不进证据文件。
+- staging 登录优先密码登录（免短信）；生产登录需种验证码——属红单前置（碰生产库），非必要不做。
 - 账号没建时用 `--fake-admin`（本地假服务 + 内置假账号，账号档案名 `fake`），**不拿日常账号顶替**。
 
-## 3. 隔离必须设的三项
+## 4. 隔离必须设的三项
 
 只设配置目录不够——用户数据目录、单实例锁、凭据存储各有自己的根。
 
@@ -31,9 +63,9 @@ polo 客户端（本仓库）发布前验收的隔离启动、账号与已知副
 
 启动命令还设了 `HOME`、`POLO_AI_RUNTIME_DISCOVERY_FILE`、`POLO_AI_TERMINAL_HOME`、`POLO_AI_APP_NAME` 并用包装入口拦掉协议注册（`setAsDefaultProtocolClient` / `removeAsDefaultProtocolClient`）。
 
-**不要用 `bun run electron:dev` 起验收实例**：预加载被编成端到端模式，协议注册拦不住。
+**不要用 `bun run electron:dev` 起验收实例**：预加载被编成端到端模式，协议注册拦不住。贴近生产形态用 `bun run electron:build` 后跑产物。
 
-## 4. 仍会碰到的两处
+## 5. 仍会碰到的两处
 
 产品代码里仍有按主目录（`homedir()`）写死、不看配置目录的路径。验收实例设了 `HOME=<实例目录>/home`，下面两类都被它接住；不设 HOME 就会写进（或删掉）真实的主目录。
 
@@ -46,24 +78,36 @@ polo 客户端（本仓库）发布前验收的隔离启动、账号与已知副
 
 ### 环境变量接不住的
 
-- **进程内的 app home**：macOS 上 `app.getPath('home')` 底层是 NSHomeDirectory，不跟随 `HOME` 环境变量——2026-12-08 假服务探针实测，设了 `HOME=<实例目录>/home` 后进程内取到的仍是系统家目录。按它解析的路径会落到实例外，涉及 auto-update 的更新缓存路径（`apps/electron/src/main/auto-update.ts:44`，`~/Library/Caches/<应用名>-updater/`）。启动核对把它记为证据布尔 `app_home_applied`（false 时向标准错误打一行警告，不阻断启动）。验收实例跑的是非打包产物，产品只在 `app.isPackaged` 时做启动更新检查（electron-updater 对非打包应用直接跳过，`apps/electron/src/main/index.ts:1691`），这条更新缓存路径在验收实例上走不到；候选安装包上才是真实风险。
+- **进程内的 app home**：macOS 上 `app.getPath('home')` 底层是 NSHomeDirectory，不跟随 `HOME` 环境变量——2026-12-08 假服务探针实测。按它解析的路径会落到实例外，涉及 auto-update 的更新缓存路径（`apps/electron/src/main/auto-update.ts:44`）。验收实例跑的是非打包产物，产品只在 `app.isPackaged` 时做启动更新检查，这条路径在验收实例上走不到；候选安装包上才是真实风险。
 - **钥匙串**：macOS 钥匙串里的 Electron Safe Storage 条目，环境变量接不住；首次运行可能弹钥匙串授权框。启动命令设了 `POLO_AI_APP_NAME=Polo AI Acceptance <N>`，但条目是否按应用名隔离没有核实过，不作为隔离依据。
 - **系统对 Electron.app 路径的登记**：LaunchServices 会登记运行过的应用路径；包装入口已拦掉协议注册，但 dev Electron 路径仍可能被系统记录。协议处理器变了的恢复办法：重启一次日常客户端。
 
-## 5. 入口通道名
+## 6. 入口通道名
 
 - 技能导入：`pskill:importFromLocal`
 - 项目文件上传：`pc:uploadFile`
 - 登录：`admin:login`
 - 出处：`packages/shared/src/protocol/channels.ts`
 
-## 6. 用例放哪
+## 7. 用例与台账放哪
 
-- 可执行用例目录：`apps/electron/e2e/live-admin/journeys/`（技能导入旅程卡 POL-326 起建；目前为空）。
-- 现有 `apps/electron/e2e/` 下 21 个目录是开发自测场景，不是验收用例。
+- 可执行用例目录：`apps/electron/e2e/live-admin/journeys/`（已有 26 个文件：既有旅程与探针，含重型先例；新旅程卡在此建用例）。
 - 用例元数据七个字段（同上游 Spec 第 7 节）：id、name、journeys、entrypoints、dimensions、evidence、owner。
-- 证据位置：`--evidence-dir` 指定的目录（验收时是 `/Users/wow/project/z-h-ai/polo-dir/.task/acceptance/<卡号>/<运行编号>`），不在本仓库工作树内。
+- 已发布内容用例册（48 条，2026-12-24）：`~/reports/2026-12-24-polo-summary-group-review/验收用例-已发布内容.md`，将按验收基线线并入仓内跨卡台账（落点由该线定）。
+- 证据位置：`--evidence-dir` 指定的目录（验收时是 `/Users/wow/project/z-h-ai/polo-dir/.task/acceptance/<卡号>/<运行编号>`），不在本仓库工作树内；回执格式见 `references/evidence-and-report.md`。
 
-## 7. 已知环境不具备项
+## 8. staging 与后台侧核验（入口）
+
+staging 库只读查询、AI 服务配置点亮、计费核验、兑换码、真模型探针、在途锁死解法：`references/staging-admin-verification.md`。生产侧同名操作一律红单。
+
+## 9. 驱动真实客户端（入口）
+
+CDP 连接方式、webview guest target、驱动脚本用法坑、登录选择器、预检五项的具体查法：`references/client-driving.md`。
+
+## 10. 证据与回执（入口）
+
+证据目录约定、REPORT 结构、回执字段、大输出落盘纪律：`references/evidence-and-report.md`。
+
+## 11. 已知环境不具备项
 
 见同目录 `acceptance-facts.json` 的 `known_gaps`。

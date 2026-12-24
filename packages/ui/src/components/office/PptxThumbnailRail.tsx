@@ -123,7 +123,7 @@ export function PptxThumbnailRail({ api, currentSlide, onSelect }: PptxThumbnail
             aria-current={active || undefined}
             onClick={() => onSelect(index)}
             className={cn(
-              'relative mx-auto block w-[64px] cursor-pointer overflow-hidden rounded-[4px] border bg-muted/40 transition-colors hover:bg-muted/70 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
+              'relative mx-auto block w-[64px] cursor-pointer overflow-hidden rounded-sm border bg-muted/40 transition-colors hover:bg-muted/70 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
               active ? 'border-foreground/70' : 'border-transparent',
             )}
             style={{ minHeight: PLACEHOLDER_MIN_HEIGHT }}

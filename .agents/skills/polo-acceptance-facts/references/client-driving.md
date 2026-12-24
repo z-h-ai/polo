@@ -1,0 +1,46 @@
+# 驱动真实客户端：配方、坑与起跑预检
+
+> 配套 SKILL.md 第 1 节（起跑自检五项）与第 4 节（隔离三件套）。所有驱动都在隔离实例上做；驱动脚本与本节探针范例属于开发自测工具，验收用例放 `apps/electron/e2e/live-admin/journeys/`。
+
+## 1. 起跑自检五项的具体查法
+
+1. **实例目录真实路径**：`realpath <项目实例目录>`；macOS `/var` 是 `/private/var` 的软链，落在里面的路径会被客户端文件校验（POO-330 约束）拒绝。起实例时显式传真实目录（如 `~/polo-acceptance-<N>`）。
+2. **构建产物一致**：记录构建命令退出码再看产物（后台构建 `BUILD_EXIT=1` 被吞，E2E 会跑旧产物假绿）；比 `apps/electron/dist/main.cjs` 的 mtime 与源树最新提交时间，落后就重建。
+3. **依赖与包链接**：release/E2E 工作树先装依赖——native worker 包没链接时构建"成功"但跑的是别的旧产物（12-23 两次踩同一坑）。`bun install` 后再构建。
+4. **staging 配置点亮**：开放模型、空间 AI 服务、额度三项齐备才算点亮；配方见 `staging-admin-verification.md` 第 2 节。点亮失败→停+一句话报告缺什么。
+5. **端口与隔离**：实例号（`POLO_AI_INSTANCE`）与 CDP 端口要空闲；`lsof -iTCP:<port> -sTCP:LISTEN` 查占用。被占时报告占用者（进程名+启动时间），等人裁决，不 kill 他方进程（本机多次发现并行会话的验收实例挂着）。
+
+## 2. CDP 连接方式
+
+- 最完整样板：`polo-dir/POO-134/feature/polo-ai-goal/scripts/electron-goal-e2e.ts`——wrapper 拦 `setAsDefaultProtocolClient`、校验 main.cjs 哈希、`spawn(electron, ['--remote-debugging-port=0', wrapper])`，从 stderr `DevTools listening on ws://127.0.0.1:<port>/` 取端口；`GET /json/version` → `Target.getTargets` → 选 `type==='page'` 且 url 含 `renderer/index.html` → `Target.attachToTarget {flatten:true}` → `Runtime.enable`；点击 `Input.dispatchMouseEvent`、输入 `Input.insertText`。
+- 轻量版：`GET /json/list` 直连页面 ws（注意各历史文件默认端口不一致，显式指定）。
+- **应用是独立 guest target**：应用面板是 `<webview>`（非 iframe），主窗口 target 上看不到应用 DOM；要么 CDP 另挂 guest target，要么宿主里 `document.querySelector('webview').executeJavaScript(...)`。
+- 要贴近生产形态：`bun run electron:build` 后跑产物（`electron:dev` 预加载是 E2E 模式，见 SKILL.md 第 4 节）。
+- 原样发布包副本可直接跑：`"<副本>/Contents/MacOS/Polo AI" --remote-debugging-port=<端口>`；**不要改包内文件**（签名封印破坏后在 exec 阶段被系统挂起，零日志无弹窗）。打包版 userData 在 `~/Library/Application Support/@polo-ai/electron/instance-<N>`；测完只删自己的 instance-<N> 与同级 `sentry/`。
+
+## 3. 驱动脚本用法坑（client-rehearsal.mjs 系）
+
+- `POLO_CLIENT_ROOT=<工作树>` 起 dev 构建隔离实例；`--instance <N>` 的 profile 保留登录态，`stop` 后可复用。
+- `fill` 会重复插入文字（点击+insertText 失败再 Cmd+A 重试，而 Cmd+A 没全选）——精确输入：focus → 光标到末尾 → 按现有字数逐个 Backspace → `Input.insertText`。
+- `click` 的 js-finder 是**不带括号的箭头函数** `() => {…return {x,y}}`；IIFE 写法报 not a function。finder 长就写文件再 `"$(cat 文件)"` 传。
+- `eval --file` 默认只回前 6000 字符；管道 `tail -n +3` 会把结果第 1 行（PASS 行）一起吃掉——先看全量再裁。必须绝对路径。
+- 截图 2800 宽被查看工具二次缩放，量尺寸一律 `getBoundingClientRect`；裁剪用 `sips --cropOffset <y> <x>`，**分量不能为 0**（0 被当未指定→居中裁剪），写 1。
+- 模拟窗口宽度用 `Emulation.setDeviceMetricsOverride`；**deviceScaleFactor 不能给 0**（覆盖卡死且 clear 无效，复位=先设回正常值再 clear）。
+- 命名框回车提交要 keyDown 带 `text:"\r"`；斜杠菜单打开时直接发原始 Enter 才是「接受」，先点输入框会把菜单点关。
+- 右栏自研下拉菜单项没有 `role=menuitem`，用 `[data-simple-dropdown-item="true"]`；开菜单与点菜单项要在同一条 CDP 会话里完成。
+- 隐藏容器里的元素 `getBoundingClientRect` 仍有尺寸，判可见要沿祖先链查 opacity/visibility/display 并做 `elementFromPoint` 命中；同一 testid 可能有多份，finder 加可见性过滤。
+- 左栏 rail 由会话列表表头 `navigator-sidebar-toggle`（aria「切换侧栏」）控制；项目齿轮 `project-tab-settings` 在 rail 表头里；**右侧栏打开时 rail 打不开**（自动隐藏，无恢复按钮），先进设置先收右栏。
+- toast 约 4 秒消失，视觉截图容易错过，证据用 DOM 实录补。
+- 探针自己会出错（选择器过期、正则漏 oklch、testid 改名）——先截图核对再判产品问题。
+
+## 4. staging 登录（免短信）
+
+- 密码登录链：`admin-login-method-password` → `#admin-identifier`/`#admin-password`（凭据 `~/.polo-acceptance/accounts.json` enterprise 档，不回显）→ 勾 `login-trust-consent`（不勾提交禁用）→ submit。
+- 启动前手写 `<profile>/config/config.json`：`{"workspaces":[],"adminUrl":"https://staging.admin.z-h-ai.com/","activeSessionId":"x"}`（缺 activeSessionId 会刷 ConfigWatcher 告警）。
+- 登录态过期的恢复先例：从仍在期限内的实例 profile 复制，或按上述链重登。
+- 手机号链路选择器：`phone-auth-entry`/`#phone-auth-phone`/`phone-auth-send-code`/`#phone-auth-code`/`phone-auth-verify`——staging 无短信通道，注册链路标 SKIP（见 facts known_gaps）。生产种码=红单（碰生产库+HMAC secret），配方不在本仓。
+
+## 5. 复用实例目录惯例
+
+- 长期验收实例放在 `~/polo-acceptance-<N>` 这类真实路径；profile 内保留 staging 登录态与验收专用项目，可跨会话复用。
+- 实例号分配先查活性（并行会话常挂 6 小时级验收实例）；确认无主再复用号段，清场只清自己起的。
