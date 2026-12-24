@@ -60,10 +60,10 @@ export const GOAL_MAX_NO_PROGRESS_ROUNDS = 3
  * this many consecutive not_satisfied verdicts on the same candidate
  * fingerprint the goal pauses `awaiting_user` with the per-criterion findings
  * instead of running another round. Infra failures (`failed`) and truncated
- * records keep their terminal pause('error') attribution on EVERY failure —
- * they start no next round, so they never count toward (or consume) this
- * budget. A different candidate fingerprint or a resume() resets the count
- * (the first failure keeps today's exact behavior).
+ * records keep their pause('error') attribution with the real cause on EVERY
+ * failure — they start no next round, so they never count toward (or consume)
+ * this budget. A different candidate fingerprint or a resume() resets the
+ * count (the first failure keeps today's exact behavior).
  */
 export const GOAL_MAX_VERIFY_ROUNDS = 2
 
@@ -788,8 +788,13 @@ export interface GoalRuntimeState {
    * how many consecutive not_satisfied verdicts the SAME candidate
    * fingerprint has already collected this run. A different fingerprint (a
    * new round's candidate), a startGoal (a new goal) or a resume() resets
-   * the count. Runtime-only scratch, like every other guard here — never
-   * persisted.
+   * the count. The OTHER restart of a paused run — a user reply to an
+   * `awaiting_user` pause — goes through bindTurn's auto-resume
+   * (runGeneration + 1, NOT via resume()), which does not explicitly reset
+   * the count: the reply resets it only by changing the candidate
+   * (fingerprint mismatch), while an unchanged candidate deliberately keeps
+   * counting across that restart (intentional; pinned by a GOALW-02 test).
+   * Runtime-only scratch, like every other guard here — never persisted.
    */
   verifyFailure?: { fingerprint: string; count: number }
 }
@@ -1884,9 +1889,10 @@ export class GoalController {
       // the not_satisfied branch — the loop it bounds is exactly
       // not_satisfied → active → re-file → verify. An infra `failed` verdict
       // (query timeout, non-JSON answer, error_max_turns) and an irreversibly
-      // truncated record are TERMINAL pause('error') outcomes above, never
-      // budget events: an error pause starts no next round, so there is
-      // nothing to spend a budget on, and the pause must keep its REAL cause
+      // truncated record are pause('error') outcomes with the real cause
+      // above, never budget events: an error pause starts no next round, so
+      // there is nothing to spend a budget on, and the pause must keep its
+      // REAL cause
       // (a swallowed attribution here would mis-pause `awaiting_user` with a
       // findings list for what is actually a broken query or a truncated
       // record — on any failure round, not just the second).
