@@ -9,7 +9,9 @@
  * W5-a: a record row with a session opens THAT conversation through the
  * host's session pathway (onOpenRecord); the host toasts when the session is
  * not on this machine. 无 session 的行（失败/等待）renders the human reason
- * instead of a link (重跑这一次 belongs to PA-NOTIFY).
+ * instead of a link. POO-499 (PA-NOTIFY): a FAILED row carries 「重跑这一次」
+ * — the host runs the task again through runNow and speaks the toasts; the
+ * click must not bubble into onOpenRecord.
  *
  * Records page from recentRecords (first summary page, newest first) and
  * page further back through the automations:listRecords channel.
@@ -50,6 +52,11 @@ export interface ProjectAutomationDetailPageProps {
   runStarting?: boolean
   /** Record row / 去看 — host opens the record's session (or toasts). */
   onOpenRecord: (record: ProjectAutomationRunRecord) => void
+  /** POO-499 PA-NOTIFY: 「重跑这一次」 on a failed row — host calls runNow,
+   *  toasts the outcome and refreshes the records; `rerunStartingRecordId`
+   *  disables that row's button while the run starts. */
+  onRerunRecord: (record: ProjectAutomationRunRecord) => void
+  rerunStartingRecordId?: string | null
   /** Paged record read (automations:listRecords via useProjectAutomations). */
   loadRecords: (automationId: string, query?: { limit?: number; beforeTs?: string }) => Promise<{ records: ProjectAutomationRunRecord[]; hasMore: boolean }>
   /** Injectable clock — tests pin this; production uses the render instant. */
@@ -68,6 +75,8 @@ export function ProjectAutomationDetailPage({
   onRunNow,
   runStarting = false,
   onOpenRecord,
+  onRerunRecord,
+  rerunStartingRecordId = null,
   loadRecords,
   now,
 }: ProjectAutomationDetailPageProps) {
@@ -259,6 +268,36 @@ export function ProjectAutomationDetailPage({
                     {record.sessionId && (
                       <span className="shrink-0 text-[12px] font-medium text-muted-foreground underline decoration-border/60 underline-offset-2">
                         {t('projectAutomations.record.open')}
+                      </span>
+                    )}
+                    {record.status === 'failed' && (
+                      <span
+                        role="button"
+                        tabIndex={0}
+                        data-testid="project-automation-record-rerun"
+                        aria-disabled={rerunStartingRecordId === record.id}
+                        onClick={(event) => {
+                          // The row itself is a <button> routed to onOpenRecord —
+                          // the rerun action must not open the (session-less)
+                          // failed record behind it.
+                          event.stopPropagation()
+                          if (rerunStartingRecordId === record.id) return
+                          onRerunRecord(record)
+                        }}
+                        onKeyDown={(event) => {
+                          if (event.key !== 'Enter' && event.key !== ' ') return
+                          event.stopPropagation()
+                          event.preventDefault()
+                          if (rerunStartingRecordId === record.id) return
+                          onRerunRecord(record)
+                        }}
+                        className={cn(
+                          'shrink-0 text-[12px] font-medium underline decoration-border/60 underline-offset-2',
+                          rerunStartingRecordId === record.id ? 'cursor-default opacity-50' : 'text-muted-foreground hover:text-foreground',
+                        )}
+                      >
+                        {rerunStartingRecordId === record.id && <Loader2 className="mr-0.5 inline size-3 animate-spin" aria-hidden="true" />}
+                        {t('projectAutomations.record.rerun')}
                       </span>
                     )}
                   </button>

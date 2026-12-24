@@ -1066,6 +1066,11 @@ export interface NotificationNudgePayload {
   /** Session title for the toast's second line (「项目 · 对话」) — the
    *  renderer's session metadata may not hold this session yet. */
   sessionName?: string
+  /** POO-499 (PA-NOTIFY): set when the event is a project automation fact
+   *  (final failure / consecutive-failures pause) instead of a conversation
+   *  event — the toast's 去看看 opens THAT task's detail page (via the
+   *  `poloai:open-project-automation` pathway) instead of a session. */
+  automationId?: string
 }
 
 /** POO-468: one registry row the renderer pushes on session-metadata changes:

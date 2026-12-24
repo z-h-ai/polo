@@ -120,7 +120,7 @@ async function renderEditor(props: Record<string, unknown> = {}) {
 
 async function renderDetail(props: Record<string, unknown> = {}) {
   const { ProjectAutomationDetailPage } = await import('../ProjectAutomationDetailPage')
-  const calls: { openedRecords: string[] } = { openedRecords: [] }
+  const calls: { openedRecords: string[]; rerunRecords: ProjectAutomationRunRecord[] } = { openedRecords: [], rerunRecords: [] }
   const view = render(
     createElement(I18nextProvider, { i18n },
       createElement(ProjectAutomationDetailPage, {
@@ -132,6 +132,8 @@ async function renderDetail(props: Record<string, unknown> = {}) {
         onRunNow: () => {},
         runStarting: false,
         onOpenRecord: (record: ProjectAutomationRunRecord) => { calls.openedRecords.push(record.id) },
+        onRerunRecord: (record: ProjectAutomationRunRecord) => { calls.rerunRecords.push(record) },
+        rerunStartingRecordId: null,
         loadRecords: async () => ({ records: [], hasMore: false }),
         now: NOW,
         ...props,
@@ -327,6 +329,48 @@ describe('ProjectAutomationDetailPage (PA-UI-03/05)', () => {
     const row = screen.getByTestId('project-automation-record-row')
     expect(row.textContent).toContain('项目里上周没有新数据')
     expect(screen.getByTestId('project-automation-record-status').className).toContain('text-destructive')
+  })
+})
+
+describe('ProjectAutomationDetailPage 重跑这一次 (POO-499 PA-NOTIFY)', () => {
+  const failedRecord = (overrides: Partial<ProjectAutomationRunRecord> = {}): ProjectAutomationRunRecord => makeRecord({
+    id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
+    status: 'failed',
+    result: null,
+    reason: '登录信息过期了，需要你重新登录',
+    sessionId: null,
+    credits: null,
+    ...overrides,
+  })
+
+  const renderWithFailedRecord = (props: Record<string, unknown> = {}) => renderDetail({
+    __automation: makeAutomation({ recentRecords: [makeRecord(), failedRecord()] }),
+    ...props,
+  })
+
+  it('only a FAILED row carries 重跑这一次 (W6-b 记录行)', async () => {
+    await renderWithFailedRecord()
+    const rows = screen.getAllByTestId('project-automation-record-row')
+    expect(rows).toHaveLength(2)
+    expect(screen.getByTestId('project-automation-record-rerun').textContent).toContain('重跑这一次')
+    // The ok row (first: newest first) has no rerun action.
+    expect(rows[0]!.textContent).not.toContain('重跑这一次')
+  })
+
+  it('clicking 重跑这一次 reruns THAT record and does NOT bubble into 去看/onOpenRecord', async () => {
+    const { calls } = await renderWithFailedRecord()
+    fireEvent.click(screen.getByTestId('project-automation-record-rerun'))
+    expect(calls.rerunRecords).toHaveLength(1)
+    expect(calls.rerunRecords[0]!.id).toBe('eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee')
+    expect(calls.openedRecords).toEqual([])
+  })
+
+  it('while the rerun is starting the row action is disabled and swallows clicks', async () => {
+    const { calls } = await renderWithFailedRecord({ rerunStartingRecordId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee' })
+    const rerun = screen.getByTestId('project-automation-record-rerun')
+    expect(rerun.getAttribute('aria-disabled')).toBe('true')
+    fireEvent.click(rerun)
+    expect(calls.rerunRecords).toHaveLength(0)
   })
 })
 

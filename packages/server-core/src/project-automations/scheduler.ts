@@ -5,6 +5,7 @@ import type {
 } from '@polo-ai/shared/admin/project-automations-contract'
 import { getRuntimeActiveProductSpaceScope } from '../runtime/product-space-executions'
 import { pmListProjects, pmListProductSpacesR3 } from '../project-members/service'
+import type { ProjectAutomationNotificationEvent } from '../sessions'
 import type { ProjectAutomationsAdmin } from './admin-client'
 
 /**
@@ -33,9 +34,19 @@ import type { ProjectAutomationsAdmin } from './admin-client'
  * - result writeback: the SessionManager reports the settled turn outcome
  *   through `onRunSettled` (correlated by `triggeredBy.automationRunId`).
  *
- * Notifications are intentionally NOT emitted here: session-level reminders
- * already cover runs that reached a session, and the pre-run failure bell is
- * wired by PA-NOTIFY on top of the record writebacks.
+ * POO-499 (PA-NOTIFY) — automation events for the bell. Run sessions are
+ * HIDDEN (POO-498 S1-a), so `fireReminderEvent` never covers them; this
+ * scheduler reports three non-spammy FACTS through the `onAutomationEvent`
+ * runtime hook (the host owns the reminder decision, same contract as
+ * session reminders):
+ * - 'runFailed' — an occurrence's FINAL failure only (the settled failure
+ *   after retries are exhausted, or a pre-run failure on a path that
+ *   schedules no retry); retry intermediate states stay silent;
+ * - 'paused' — the consecutive-failures auto-pause, once per task (deduped
+ *   per process in `pausedNotified`, reset when the task is seen un-paused);
+ * - 'makeup' — a catch-up makeup run starting (C1-A's 「补的是哪次」 sentence).
+ * Manual runNow failures stay off this lane: the clicker is watching and the
+ * host already toasts.
  */
 
 /** Asia/Shanghai is a fixed +08:00 offset (no DST) — safe to hard-code. */
@@ -49,6 +60,17 @@ const REFRESH_INTERVAL_MS = 60_000
 
 /** Retry backoff for a failed run attempt (D6: 1 m then 5 m, two retries). */
 const RETRY_DELAYS_MS = [60_000, 5 * 60_000]
+
+/** Asia/Shanghai HH:mm wall time, hour unpadded (「9:00 那次…13:05 补做」). */
+function shanghaiHhMm(ms: number): string {
+  const wall = localWall(ms)
+  return `${wall.hour}:${String(wall.minute).padStart(2, '0')}`
+}
+
+/** One-line human message for a thrown run error (record reason + bell copy). */
+function failureMessage(error: unknown): string {
+  return (error instanceof Error ? error.message : String(error)).slice(0, 200) || '运行失败'
+}
 
 /** Occurrences older than this are treated as history, not catch-up candidates. */
 const CATCHUP_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
@@ -162,6 +184,12 @@ export interface ProjectAutomationSchedulerDeps {
   }): Promise<{ sessionId: string }>
   /** Session → project/label/status snapshot for trigger matching. */
   getSessionContext(sessionId: string): { projectId?: string; labels?: string[]; sessionStatus?: string } | null
+  /** POO-499 (PA-NOTIFY): the automation→bell lane (SessionRuntimeHooks.
+   *  onAutomationEvent). Fire-and-forget facts only — see the header. */
+  notifyAutomationEvent(event: ProjectAutomationNotificationEvent): void
+  /** Failure-retry backoff (D6). Injectable so tests can drive the retry
+   * ladder in milliseconds; production defaults to 1 m / 5 m. */
+  retryDelaysMs?: readonly number[]
   /** Turn-end outcome for a run (SessionManager settlement hook). */
   logger: {
     info(message: string, ...rest: unknown[]): void
@@ -193,11 +221,20 @@ export class ProjectAutomationScheduler {
   private readonly lastSeenOccurrence = new Map<string, number>()
   private readonly pending = new Map<string, PendingRun>()
   private readonly retryTimers = new Set<ReturnType<typeof setTimeout>>()
+  /** POO-499: tasks whose consecutive-failures pause already rang the bell —
+   * one 'paused' event per task per process; a refreshed definition that is
+   * no longer consecutiveFailures-paused (resumed / user-paused) resets it. */
+  private readonly pausedNotified = new Set<string>()
   private running = false
   private runSeq = 0
 
   constructor(deps: ProjectAutomationSchedulerDeps) {
     this.deps = deps
+  }
+
+  /** The active retry ladder (production default 1 m / 5 m; tests inject). */
+  private get retryDelays(): readonly number[] {
+    return this.deps.retryDelaysMs ?? RETRY_DELAYS_MS
   }
 
   start(): void {
@@ -288,6 +325,12 @@ export class ProjectAutomationScheduler {
     }
     this.definitions.clear()
     for (const [id, entry] of next) this.definitions.set(id, entry)
+    // POO-499: a task that is no longer consecutiveFailures-paused may ring
+    // again on its NEXT pause — drop its dedupe stamp.
+    for (const id of [...this.pausedNotified]) {
+      const cached = next.get(id)
+      if (!cached || cached.automation.pausedReason !== 'consecutiveFailures') this.pausedNotified.delete(id)
+    }
     this.deps.logger.info(`[ProjectAutomations] refreshed ${next.size} definition(s) across ${projectIds.length} project(s)`)
   }
 
@@ -454,16 +497,22 @@ export class ProjectAutomationScheduler {
       if (response.automation.pausedReason === 'consecutiveFailures') {
         this.deps.logger.warn(`[ProjectAutomations] ${pending.automationId} auto-paused after consecutive failures`)
       }
+      this.notifyPauseIfNew(response.automation, pending.automationId, pending.projectId)
     } catch (error) {
       this.deps.logger.warn('[ProjectAutomations] record writeback failed:', error)
     }
-    if (outcome.status === 'failed' && pending.attempt < RETRY_DELAYS_MS.length) {
-      const delay = RETRY_DELAYS_MS[pending.attempt]
+    if (outcome.status === 'failed' && pending.attempt < this.retryDelays.length) {
+      const delay = this.retryDelays[pending.attempt]
       const timer = setTimeout(() => {
         this.retryTimers.delete(timer)
         void this.retryRun(pending, delay)
       }, delay)
       this.retryTimers.add(timer)
+    } else if (outcome.status === 'failed') {
+      // POO-499 (PA-NOTIFY-01): retries exhausted — this settled failure is
+      // the occurrence's FINAL state. One bell row per occurrence; the retry
+      // intermediate states above stayed silent.
+      this.notifyRunFailed(pending.projectId, pending.automationId, outcome.reason ?? '运行失败', outcome.sessionId)
     }
   }
 
@@ -483,12 +532,17 @@ export class ProjectAutomationScheduler {
     } catch (error) {
       await this.writeFailure(cached.projectId, cached.automation.id, pending.occurrenceTs, error)
       this.pending.delete(next.runId)
-      if (next.attempt < RETRY_DELAYS_MS.length) {
+      if (next.attempt < this.retryDelays.length) {
         const timer = setTimeout(() => {
           this.retryTimers.delete(timer)
-          void this.retryRun(next, RETRY_DELAYS_MS[next.attempt])
-        }, RETRY_DELAYS_MS[next.attempt])
+          void this.retryRun(next, this.retryDelays[next.attempt])
+        }, this.retryDelays[next.attempt])
         this.retryTimers.add(timer)
+      } else {
+        // POO-499 (PA-NOTIFY-02): the last retry died before a session could
+        // exist (e.g. the policy rejection) — no session-level reminder can
+        // cover it, so this final pre-run failure rings the task-named bell.
+        this.notifyRunFailed(cached.projectId, cached.automation.id, failureMessage(error))
       }
     }
   }
@@ -516,11 +570,27 @@ export class ProjectAutomationScheduler {
       makeupOf: options.makeupOf,
       attempt: 0,
     })
+    // POO-499: the catch-up makeup announces itself ONCE, at start (C1-A's
+    // 「补的是哪次」) — claim-gated so a run another device took stays quiet.
+    if (options.makeupOf) {
+      this.deps.notifyAutomationEvent({
+        kind: 'makeup',
+        automationId: def.id,
+        automationName: def.name,
+        projectId,
+        missedTime: shanghaiHhMm(Date.parse(options.makeupOf)),
+        makeupTime: shanghaiHhMm(Date.now()),
+      })
+    }
     try {
       await this.deps.executeRun({ automation: def, occurrenceTs, makeupOf: options.makeupOf, runId })
     } catch (error) {
       await this.writeFailure(projectId, def.id, occurrenceTs, error, options.makeupOf)
       this.pending.delete(runId)
+      // POO-499 (PA-NOTIFY-02): a pre-run failure never reaches a session,
+      // and this path schedules no retry — the failure is final. The task-
+      // named bell row is its only channel (spec W6-b: 没做成一定告诉我).
+      this.notifyRunFailed(projectId, def.id, failureMessage(error))
     }
   }
 
@@ -531,19 +601,59 @@ export class ProjectAutomationScheduler {
     error: unknown,
     makeupOf?: string,
   ): Promise<void> {
-    const message = error instanceof Error ? error.message : String(error)
+    const message = failureMessage(error)
     this.deps.logger.error(`[ProjectAutomations] run failed for ${automationId}:`, message)
     try {
-      await this.deps.getAdmin().appendProjectAutomationRecord(projectId, automationId, {
+      const response = await this.deps.getAdmin().appendProjectAutomationRecord(projectId, automationId, {
         ts: occurrenceTs,
         status: 'failed',
-        reason: message.slice(0, 200) || '运行失败',
+        reason: message,
         makeupOf,
         device: this.deps.getDevice(),
       })
+      // POO-499: the writeback that crosses the 3-failure line rings the
+      // pause bell too — including when the triggering run was manual.
+      this.notifyPauseIfNew(response.automation, automationId, projectId)
     } catch (writeError) {
       this.deps.logger.warn('[ProjectAutomations] failure writeback failed:', writeError)
     }
+  }
+
+  /** POO-499: one 'paused' event per task — the first writeback that reports
+   * `pausedReason: 'consecutiveFailures'` wins; duplicates (later failed
+   * writebacks while already paused) stay silent. */
+  private notifyPauseIfNew(
+    automation: { pausedReason: string | null } | undefined,
+    automationId: string,
+    projectId: string,
+  ): void {
+    if (!automation || automation.pausedReason !== 'consecutiveFailures') return
+    if (this.pausedNotified.has(automationId)) return
+    this.pausedNotified.add(automationId)
+    this.deps.notifyAutomationEvent({
+      kind: 'paused',
+      automationId,
+      automationName: this.automationNameOf(automationId),
+      projectId,
+    })
+  }
+
+  /** POO-499: the final-failure bell row (title carries the task name). */
+  private notifyRunFailed(projectId: string, automationId: string, reason: string, sessionId?: string): void {
+    this.deps.notifyAutomationEvent({
+      kind: 'runFailed',
+      automationId,
+      automationName: this.automationNameOf(automationId),
+      projectId,
+      reason,
+      sessionId,
+    })
+  }
+
+  /** The display name for notification copy; a definition that left the
+   * cache mid-run degrades to the raw id. */
+  private automationNameOf(automationId: string): string {
+    return this.definitions.get(automationId)?.automation.name ?? automationId
   }
 
   private nextRunId(): string {

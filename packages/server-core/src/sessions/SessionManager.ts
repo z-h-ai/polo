@@ -351,6 +351,12 @@ interface SessionRuntimeHooks {
    *  viewing/focus/switch decisions live there); the session layer only
    *  reports the FACT, after the state is durable. */
   onReminderEvent: (event: SessionReminderEvent) => void
+  /** POO-499 (PA-NOTIFY): an automation fact (final failure / consecutive-
+   *  failures pause / makeup start). Same contract as `onReminderEvent`: the
+   *  host owns the decision; the automation layer only reports the FACT after
+   *  the record writeback. Hidden run sessions never ride `onReminderEvent`
+   *  (fireReminderEvent returns early), so this is their only bell lane. */
+  onAutomationEvent: (event: ProjectAutomationNotificationEvent) => void
   captureException: (error: unknown, context?: { errorSource?: string; sessionId?: string }) => void
   onSessionStarted: () => void
   onSessionStopped: () => void
@@ -378,9 +384,40 @@ export interface SessionReminderEvent {
   isViewing: boolean
 }
 
+/**
+ * POO-499 (PA-NOTIFY) — one "the automation did/didn't do it" event for the
+ * reminder decider. Project automation run sessions are HIDDEN (POO-498 S1-a),
+ * and `fireReminderEvent` returns early on hidden sessions — so their
+ * failures never reach the bell through the session-level reminder line.
+ * This hook is the automation-specific lane: the scheduler reports the FACT
+ * after the record writeback (same discipline as `onReminderEvent`), the
+ * host decides channel/copy. Emitted only at three non-spammy points:
+ * - 'runFailed': the FINAL failure of an occurrence (retries exhausted, or a
+ *   pre-run failure with no retry ahead) — retry intermediate states don't;
+ * - 'paused': the consecutive-failures auto-pause (once per task per process);
+ * - 'makeup': a catch-up makeup run started (「9:00 那次电脑没开机，13:05 补做」).
+ */
+export interface ProjectAutomationNotificationEvent {
+  kind: 'runFailed' | 'paused' | 'makeup'
+  automationId: string
+  /** Title copy source — 「自动任务：{{name}}」. */
+  automationName: string
+  projectId: string
+  /** runFailed: the human reason recorded with the failed run. */
+  reason?: string
+  /** makeup: the missed occurrence's and the makeup start's Asia/Shanghai
+   *  HH:mm wall times (the host composes the sentence in the UI language). */
+  missedTime?: string
+  makeupTime?: string
+  /** The run session, when one exists (system-notification click target). */
+  sessionId?: string
+  workspaceId?: string
+}
+
 const defaultSessionRuntimeHooks: SessionRuntimeHooks = {
   updateBadgeCount: () => {},
   onReminderEvent: () => {},
+  onAutomationEvent: () => {},
   onSessionStarted: () => {},
   onSessionStopped: () => {},
   captureException: (error, context) => {
@@ -4105,6 +4142,21 @@ export class SessionManager implements ISessionManager {
         const managed = this.sessions.get(sessionId)
         if (!managed) return null
         return { projectId: managed.projectId, sessionStatus: managed.sessionStatus }
+      },
+      // POO-499 (PA-NOTIFY): automation facts ride the same runtime-hook lane
+      // as session reminders — fire-and-forget, a hook error must never break
+      // the scheduler's record writeback or retry bookkeeping. The workspace
+      // id (unknown to the scheduler) lets the host's notification click find
+      // the right window before it deep links to the run session.
+      notifyAutomationEvent: (event) => {
+        try {
+          sessionRuntimeHooks.onAutomationEvent({
+            ...event,
+            workspaceId: event.workspaceId ?? this.getRuntimeWorkspaces()[0]?.id,
+          })
+        } catch (error) {
+          sessionLog.warn('[ProjectAutomations] automation event notify failed:', error)
+        }
       },
       logger: sessionLog,
     })

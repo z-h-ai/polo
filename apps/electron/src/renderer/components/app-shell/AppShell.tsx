@@ -2800,6 +2800,32 @@ function AppShellContent({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `navigate` is module-scope; sessionMetaMap is read at call time
   }, [closeProjectAutomationsView, sessionMetaMap, t])
 
+  /** POO-499 PA-NOTIFY 「重跑这一次」 — the failed row's button re-runs the
+   * task NOW through the same runNow channel as 立即运行 (the run's record
+   * lands in 运行记录 when it settles). The toast only acknowledges the
+   * START (or speaks the rejection); the records refresh so the detail page
+   * picks up whatever the server already knows. */
+  const [projectAutomationRerunStartingRecordId, setProjectAutomationRerunStartingRecordId] = useState<string | null>(null)
+  const handleProjectAutomationRerunRecord = useCallback(async (record: ProjectAutomationRunRecord) => {
+    if (!selectedProjectAutomation) return
+    setProjectAutomationRerunStartingRecordId(record.id)
+    try {
+      const outcome = await runProjectAutomationById(selectedProjectAutomation.id)
+      if (outcome.accepted) {
+        toast.success(t('projectAutomations.toast.rerunStarted'))
+      } else {
+        toast.error(outcome.reason ?? t('projectAutomations.toast.runRejected'))
+      }
+    } catch (error) {
+      console.error('[AppShell] Failed to re-run project automation record:', error)
+      toast.error(projectAutomationFailureMessage(error))
+    } finally {
+      setProjectAutomationRerunStartingRecordId(null)
+      // 记录行刷新 — the list read is the renderer's only record source.
+      void refreshProjectAutomations()
+    }
+  }, [refreshProjectAutomations, runProjectAutomationById, selectedProjectAutomation, t])
+
   // D12 editor save — the host performs the update and, when the schedule
   // changed, toasts the NEW next occurrence (same local rule as the card).
   const handleProjectAutomationEditorSave = useCallback(async (input: UpdateProjectAutomationInput) => {
@@ -3651,6 +3677,8 @@ function AppShellContent({
         onRunNow={() => { void handleProjectAutomationRunNow(selectedProjectAutomation.id) }}
         runStarting={projectAutomationRunStartingId === selectedProjectAutomation.id}
         onOpenRecord={handleProjectAutomationOpenRecord}
+        onRerunRecord={(record) => { void handleProjectAutomationRerunRecord(record) }}
+        rerunStartingRecordId={projectAutomationRerunStartingRecordId}
         loadRecords={listProjectAutomationRunRecords}
       />
     )
@@ -3667,6 +3695,8 @@ function AppShellContent({
     handleProjectAutomationRunNow,
     projectAutomationRunStartingId,
     handleProjectAutomationOpenRecord,
+    handleProjectAutomationRerunRecord,
+    projectAutomationRerunStartingRecordId,
     listProjectAutomationRunRecords,
   ])
 

@@ -35,7 +35,7 @@ import { RPC_CHANNELS } from '../shared/types'
 import { getNotificationsEnabled } from '@polo-ai/shared/config/storage'
 import { isAnyWindowFocused, showNotification, getNotificationEventSink, getNotificationClientResolver } from './notifications'
 import { i18n } from '@polo-ai/shared/i18n'
-import type { SessionReminderEvent } from '@polo-ai/server-core/sessions'
+import type { SessionReminderEvent, ProjectAutomationNotificationEvent } from '@polo-ai/server-core/sessions'
 import type { NotificationNudgePayload, SessionDisplayNameRegistry } from '@polo-ai/shared/protocol'
 
 /** Memory only: the renderer's display-name registry (never persisted; the
@@ -184,4 +184,80 @@ export function decideReminder(event: SessionReminderEvent): void {
     sink(RPC_CHANNELS.notification.NUDGE, { to: 'all' }, payload)
   }
   mainLog.info('Reminder nudge pushed:', { sessionId: event.sessionId, kind: payload.kind })
+}
+
+/** Q9B-for-automations (POO-499): the title names the TASK — 「自动任务：
+ *  {{name}}」. Automation events don't ride the sessionId→projectName
+ *  registry (their sessions are hidden and pre-run failures have none); the
+ *  task name travels on the event itself. */
+function resolveAutomationTitle(event: ProjectAutomationNotificationEvent): string {
+  return i18n.t('notifications.automation.title', { name: event.automationName })
+}
+
+/** Body per kind: 「没跑成：{{人话原因}}」 / the consecutive-failures pause
+ *  sentence / C1-A's 「9:00 那次电脑没开机，13:05 补做」. An empty reason
+ *  degrades to the plain verb (same posture as resolveBody). */
+function resolveAutomationBody(event: ProjectAutomationNotificationEvent): string {
+  switch (event.kind) {
+    case 'runFailed':
+      return event.reason
+        ? i18n.t('notifications.automation.failed', { summary: event.reason })
+        : i18n.t('notifications.automation.failedPlain')
+    case 'paused':
+      return i18n.t('notifications.automation.paused')
+    case 'makeup':
+      return i18n.t('notifications.automation.makeup', {
+        missedTime: event.missedTime ?? '',
+        makeupTime: event.makeupTime ?? '',
+      })
+  }
+}
+
+/**
+ * POO-499 — the automation branch of the reminder decision. Same posture as
+ * `decideReminder`, simplified: the run sessions are hidden (never on
+ * screen), so there is no isViewing gate — the focus rule alone picks the
+ * channel:
+ * - no focused window → system notification (click routes to the run session
+ *   when one exists, else just focuses Polo);
+ * - focused → the in-app nudge, but ONLY for the 没跑成 classes (final
+ *   failure / auto-pause). A makeup START is informational (C1-A) — 做完了-
+ *   adjacent, so a focused Polo stays silent (N5-B rule reused verbatim).
+ * The master switch and the headless guard gate everything, same as above.
+ */
+export function decideAutomationEvent(event: ProjectAutomationNotificationEvent): void {
+  if (process.env.POLO_AI_HEADLESS) return
+  if (!getNotificationsEnabled()) return
+
+  const title = resolveAutomationTitle(event)
+  const body = resolveAutomationBody(event)
+
+  if (!isAnyWindowFocused()) {
+    showNotification(title, body, event.workspaceId ?? '', event.sessionId ?? '')
+    return
+  }
+
+  if (event.kind === 'makeup') return
+
+  const payload: NotificationNudgePayload = {
+    sessionId: event.sessionId ?? '',
+    kind: 'failed',
+    title,
+    body,
+    automationId: event.automationId,
+  }
+
+  const sink = getNotificationEventSink()
+  if (!sink) return
+
+  const focused = BrowserWindow.getFocusedWindow()
+  const clientId = focused && !focused.isDestroyed() && !focused.webContents.isDestroyed()
+    ? getNotificationClientResolver()?.(focused.webContents.id)
+    : undefined
+  if (clientId) {
+    sink(RPC_CHANNELS.notification.NUDGE, { to: 'client', clientId }, payload)
+  } else {
+    sink(RPC_CHANNELS.notification.NUDGE, { to: 'all' }, payload)
+  }
+  mainLog.info('Automation nudge pushed:', { automationId: event.automationId, kind: event.kind })
 }
