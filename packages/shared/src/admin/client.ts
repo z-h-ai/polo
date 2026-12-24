@@ -429,10 +429,12 @@ import {
   type OriginalCircleOrder,
 } from './member-circles.ts';
 import {
+  bytesToBase64,
   hasAvatarImageSignature,
   isAvatarImagePath,
   parseAvatarMutationResponse,
   parseMeProfileResponse,
+  parseMembershipNameMutationResponse,
   AVATAR_IMAGE_MAX_BYTES,
   type AvatarMutationResponse,
   type AvatarMimeType,
@@ -4438,7 +4440,11 @@ export class AdminClient {
 
   /**
    * PUT /api/me/avatar — upload the account avatar (jpeg/png/webp ≤ 2MB;
-   * the server crops/resizes). Raw octet body, never JSON.
+   * the server crops/resizes). Wire shape is the deployed POL-401 route's
+   * JSON envelope `{contentType, contentBase64}` (mirroring the POL-210
+   * support-QR upload shape, `requireJsonContentType` guards first) — the
+   * raw-octet PUT this replaced answered 415 unsupported_media_type on the
+   * real server (staging E2E IDNC-02, found 2026-12-23).
    */
   async uploadMyAvatar(
     accessToken: string,
@@ -4448,8 +4454,7 @@ export class AdminClient {
     const response = await this.request<unknown>('/api/me/avatar', {
       method: 'PUT',
       accessToken,
-      rawBody: bytes,
-      contentType: mime,
+      body: { contentType: mime, contentBase64: bytesToBase64(bytes) },
     });
     return parseAvatarMutationResponse(response);
   }
@@ -4518,7 +4523,13 @@ export class AdminClient {
   /**
    * PATCH /api/me/enterprise-memberships/{enterpriseId}/name — set the
    * caller's OWN display name in one enterprise space (trim 1–64; the server
-   * enforces membership).
+   * enforces membership). The wire answer is the NARROW renamed row
+   * `{enterpriseId, name}` (as deployed, POL-401) — NOT the full MeProfile
+   * projection this method's callers need, so the parse pins the narrow
+   * shape and one profile refetch builds the projection. Parsing the narrow
+   * answer as a MeProfile threw MeProfileInvalidResponseError on the real
+   * server: the rename APPLIED but the UI reported a save failure (staging
+   * E2E IDNC-03, found 2026-12-23).
    */
   async updateMyEnterpriseMembershipName(
     accessToken: string,
@@ -4529,7 +4540,8 @@ export class AdminClient {
       `/api/me/enterprise-memberships/${encodeURIComponent(enterpriseId)}/name`,
       { method: 'PATCH', accessToken, body: { name } },
     );
-    return parseMeProfileResponse(response);
+    parseMembershipNameMutationResponse(response);
+    return await this.getMyProfile(accessToken);
   }
 
   /** Fixed authenticated origin/path. Metadata and bytes share one absolute
