@@ -201,8 +201,10 @@ describe('TurnCard automation pill visibility without expanding (POO-496 B1)', (
       isExpanded: true,
     }))
     expect(pillsOf(container, 'automation-pill-running')).toHaveLength(1)
-    // The expanded activity list keeps a row for the tool (generic tool row).
-    expect(container.textContent).toContain('automations_create')
+    // POO-504 C4-d: the expanded row speaks the user copy, never the internal
+    // snake_case name.
+    expect(container.textContent).toContain('设了个自动任务')
+    expect(container.textContent).not.toContain('automations_create')
   })
 
   it('expanded + completed: the done pill appears exactly once next to the generic row', () => {
@@ -221,6 +223,45 @@ describe('TurnCard automation pill visibility without expanding (POO-496 B1)', (
     }))
     expect(pillsOf(container, 'automation-pill-done')).toHaveLength(1)
     expect(pillsOf(container, 'automation-pill-edit')).toHaveLength(1)
-    expect(container.textContent).toContain('automations_create')
+    expect(container.textContent).toContain('设了个自动任务')
+  })
+
+  // POO-504 C4-d: each automations_* tool row in the expanded 「步骤」 list
+  // carries its own user-perspective copy — update reads 改了, set_enabled
+  // reads the tool input (enabled: false → 暂停了, true → 恢复了).
+  it('expanded rows speak the per-tool user copy (update / pause / resume) in the UI language', () => {
+    i18n.changeLanguage('zh-Hans')
+    const rendered: string[] = []
+    const rowCopy = (activity: Partial<ActivityItem>): string => {
+      const { container } = render(cardEl({
+        activities: [automationActivity({ id: `pa-tool-${rendered.length}`, timestamp: 1, ...activity })],
+        isStreaming: true,
+        isComplete: false,
+        isExpanded: true,
+      }))
+      rendered.push('x')
+      return container.textContent ?? ''
+    }
+    expect(rowCopy({ toolName: 'mcp__session__automations_update', toolInput: { automationId: 'pa-1', name: '周报' } })).toContain('改了自动任务')
+    expect(rowCopy({ toolName: 'automations_set_enabled', toolInput: { automationId: 'pa-1', enabled: false } })).toContain('暂停了自动任务')
+    expect(rowCopy({ toolName: 'automations_set_enabled', toolInput: { automationId: 'pa-1', enabled: true } })).toContain('恢复了自动任务')
+  })
+
+  it('expanded rows keep OTHER session tools on their existing display copy (no widening)', () => {
+    i18n.changeLanguage('zh-Hans')
+    const { container } = render(cardEl({
+      activities: [{
+        id: 'lbl-tool-1',
+        timestamp: 1,
+        type: 'tool',
+        status: 'running',
+        toolName: 'mcp__session__set_session_labels',
+        toolInput: { labels: ['x'] },
+      } as ActivityItem],
+      isStreaming: true,
+      isComplete: false,
+      isExpanded: true,
+    }))
+    expect(container.textContent).toContain(i18n.t('turnCard.setSessionLabels'))
   })
 })

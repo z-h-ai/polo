@@ -93,7 +93,11 @@ export function ProjectAutomationsPage({
     const parts: string[] = []
     if (automation.kind === 'scheduled' && automation.schedule) {
       parts.push(describeSchedule(automation.schedule, t))
-      parts.push(describeNextRun(automation.schedule, now ?? new Date(), t))
+      // POO-504 C4-c: a PAUSED task has no next occurrence (spec — the second
+      // line reads 什么时候做 · 上次结果, never a 下次 it will not run).
+      if (automation.enabled) {
+        parts.push(describeNextRun(automation.schedule, now ?? new Date(), t))
+      }
     } else if (automation.trigger) {
       parts.push(describeTrigger(automation.trigger, (trigger) => resolveTriggerName?.(trigger) ?? null, t))
     }
@@ -239,11 +243,14 @@ export function ProjectAutomationsPage({
                   </span>
                 )}
               </div>
-              {/* Line 2: 什么时候做 · 下次 … · 上次 … */}
+              {/* Line 2: 什么时候做 · 下次 … · 上次 … — POO-504 C4-b: the
+                  three segments must stay READABLE at a 420px sidebar: the
+                  line wraps naturally when it does not fit instead of being
+                  clipped by `truncate` (same size/leading/color tokens as
+                  before). */}
               <div
                 data-testid="project-automations-row-meta"
-                className="mt-0.5 truncate text-[12.5px] leading-[1.4] text-foreground/50"
-                title={secondLine(automation)}
+                className="mt-0.5 text-[12.5px] leading-[1.4] text-foreground/50"
               >
                 {secondLine(automation)}
               </div>

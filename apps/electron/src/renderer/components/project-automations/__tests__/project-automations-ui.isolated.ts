@@ -193,6 +193,58 @@ describe('ProjectAutomationsPage list cards (W3-a)', () => {
     expect(screen.getByTestId('project-automations-row-switch').getAttribute('data-state')).toBe('unchecked')
   })
 
+  // POO-504 C4-c: 已暂停没有下一行时间 — the second line keeps 什么时候做 +
+  // 上次结果, but never a 下次 (a paused task has no next occurrence).
+  it('a paused task’s second line drops the 下次 segment (spec: 已暂停没有下次)', async () => {
+    await renderList({
+      __automations: [makeAutomation({
+        enabled: false,
+        pausedReason: 'user',
+        recentRecords: [makeRecord()],
+      })],
+    })
+    const meta = screen.getByTestId('project-automations-row-meta').textContent ?? ''
+    expect(meta).toContain('每天 上午 9:00')
+    expect(meta).toContain('上次')
+    expect(meta).not.toContain('下次')
+  })
+
+  it('a RUNNING scheduled task still carries the 下次 segment (unchanged)', async () => {
+    await renderList({
+      __automations: [makeAutomation({ recentRecords: [makeRecord()] })],
+    })
+    const meta = screen.getByTestId('project-automations-row-meta').textContent ?? ''
+    expect(meta).toContain('下次')
+  })
+
+  // POO-504 C4-b: the three segments (什么时候做 · 下次 · 上次结果) must be
+  // fully readable — the line wraps when the sidebar is narrow instead of
+  // truncating at one line.
+  it('the second line wraps instead of truncating (no truncate class)', async () => {
+    await renderList({
+      __automations: [makeAutomation({ recentRecords: [makeRecord()] })],
+    })
+    const meta = screen.getByTestId('project-automations-row-meta')
+    expect(meta.className).not.toContain('truncate')
+    expect(meta.className).toContain('text-foreground/50')
+    // All three segments stay in the DOM (nothing clipped away).
+    expect(meta.textContent).toContain('每天 上午 9:00')
+    expect(meta.textContent).toContain('下次')
+    expect(meta.textContent).toContain('上次')
+  })
+
+  // POO-504 C4-a: 「每周周一」 is a template bug — the weekday token already
+  // carries 周. The schedule line must say 每周一 and never repeat the char.
+  it('a weekly schedule reads 每周一 (never 每每周周)', async () => {
+    const { describeSchedule } = await import('../project-automations-format')
+    const line = describeSchedule({ freq: 'weekly', time: '09:00', weekdays: [1] }, i18n.t)
+    expect(line).toBe('每周一 上午 9:00')
+    expect(line).not.toContain('每周周')
+    // Two selected days join with the list joiner.
+    const two = describeSchedule({ freq: 'weekly', time: '09:00', weekdays: [1, 4] }, i18n.t)
+    expect(two).toBe('每周一、每周四 上午 9:00')
+  })
+
   it('triggered task’s second line speaks the condition (PA-UI-02)', async () => {
     await renderList({
       __automations: [makeAutomation({

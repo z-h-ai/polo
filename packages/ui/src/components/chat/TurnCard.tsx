@@ -654,6 +654,28 @@ function getToolDisplayName(name: string): string {
   return displayNames[stripped] || stripped
 }
 
+/** POO-504 C4-d: the project-automation session tools speak USER copy in the
+ * expanded 「步骤」 rows — `automations_create` is a developer-facing internal
+ * name. The localized mechanism is TurnCard's own call-time i18n map above
+ * (same discipline as set_session_labels); `automations_set_enabled` reads the
+ * tool input so the row says 暂停了/恢复了 instead of an ambiguous pair.
+ * Undefined for every other tool (the caller falls through). */
+function getAutomationsToolDisplayName(
+  toolName: string | undefined,
+  toolInput: Record<string, unknown> | undefined,
+): string | undefined {
+  if (!toolName) return undefined
+  const stripped = toolName.replace(/^mcp__session__/, '')
+  if (stripped === 'automations_create') return i18n.t('turnCard.automationsCreate')
+  if (stripped === 'automations_update') return i18n.t('turnCard.automationsUpdate')
+  if (stripped === 'automations_set_enabled') {
+    return toolInput?.enabled === false
+      ? i18n.t('turnCard.automationsPaused')
+      : i18n.t('turnCard.automationsResumed')
+  }
+  return undefined
+}
+
 /**
  * Strip session/workspace folder paths from file paths for cleaner display.
  * Only strips paths that match the current session folder path.
@@ -773,6 +795,14 @@ function formatToolDisplay(
 ): { name: string; icon?: string; description?: string } {
   const { toolName, displayName, toolInput, toolDisplayMeta } = activity
 
+  // POO-504 C4-d: the project-automation session tools lead with their user
+  // copy — the expanded 「步骤」 row reads 设了个自动任务 / 改了自动任务 /
+  // 暂停了自动任务 / 恢复了自动任务, never the internal automations_* name.
+  const automationsName = getAutomationsToolDisplayName(toolName, toolInput)
+  if (automationsName !== undefined) {
+    return { name: automationsName }
+  }
+
   // Primary: Use embedded toolDisplayMeta (works in both Electron and viewer)
   if (toolDisplayMeta) {
     // For MCP tools, append the tool slug to the source name
@@ -875,8 +905,10 @@ function getPreviewText(
 
   // Show running tool names
   if (runningTools.length > 0) {
+    // POO-504 C4-d: the automations_* session tools speak user copy in the
+    // collapsed preview too (the input-aware verdict covers set_enabled).
     const toolNames = runningTools
-      .map(a => getToolDisplayName(a.toolName!))
+      .map(a => getAutomationsToolDisplayName(a.toolName, a.toolInput) ?? getToolDisplayName(a.toolName!))
       .slice(0, 3) // Max 3 names
     return `${toolNames.join(', ')}...`
   }
