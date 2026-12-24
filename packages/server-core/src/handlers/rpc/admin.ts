@@ -324,6 +324,15 @@ export const HANDLED_CHANNELS = [
   RPC_CHANNELS.admin.DESKTOP_LOGIN_POLL,
   RPC_CHANNELS.admin.CONSOLE_HANDOFF,
   RPC_CHANNELS.productSpace.LIST_SKILLS,
+  // POO-487 self identity — registered inline below (wieldSelfIdentityCall);
+  // previously missing from this manifest — the registration coverage test
+  // (registration.test.ts) counts them.
+  RPC_CHANNELS.admin.GET_ME_PROFILE,
+  RPC_CHANNELS.admin.FETCH_AVATAR_IMAGE,
+  RPC_CHANNELS.admin.UPDATE_ME_PROFILE,
+  RPC_CHANNELS.admin.UPLOAD_MY_AVATAR,
+  RPC_CHANNELS.admin.DELETE_MY_AVATAR,
+  RPC_CHANNELS.admin.UPDATE_MY_ENTERPRISE_MEMBERSHIP_NAME,
 ] as const
 
 const CreatorAppPublishRpcInputSchema = z.object({
