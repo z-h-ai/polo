@@ -528,4 +528,136 @@ describe('POO-503 V1: local concurrency ceiling', () => {
       scheduler.stop()
     }
   })
+
+  it('POO-504 C3: a watchdog timeout on a run blocked by an unanswered authorization records THAT reason', async () => {
+    const now = Date.now()
+    const harness = makeHarness({ maxConcurrentRuns: 2, runWatchdogMs: 40 })
+    const { scheduler, records } = harness
+    // The SessionManager's seam: THIS run session is holding on a permission
+    // card nobody answered.
+    ;(scheduler as unknown as { deps: ProjectAutomationSchedulerDeps }).deps.describeRunBlock =
+      (sessionId) => sessionId === 'sess-1' ? '这次运行停在需要你确认的一步，一直没人处理' : undefined
+    try {
+      await harness.refreshWith(makeAutomation({ recentRecords: [handledAt(now)] }))
+      scheduler.start()
+      await wait(5)
+
+      const wedged = await scheduler.runNow(AUTOMATION_ID)
+      expect(wedged.accepted).toBe(true)
+
+      const settled = await wedged.settled!
+      expect(settled.reason).toBe('这次运行停在需要你确认的一步，一直没人处理')
+      await waitFor(() => records.length >= 1)
+      expect(records[0]!.input.status).toBe('failed')
+      expect(records[0]!.input.reason).toBe('这次运行停在需要你确认的一步，一直没人处理')
+    } finally {
+      scheduler.stop()
+    }
+  })
+
+  it('POO-504 C3: the watchdog keeps 「运行超时未结束」 when the run is not blocked on the user', async () => {
+    const now = Date.now()
+    const harness = makeHarness({ maxConcurrentRuns: 2, runWatchdogMs: 40 })
+    const { scheduler, records } = harness
+    // The seam answers "not blocked" for every session (a wedged worker).
+    ;(scheduler as unknown as { deps: ProjectAutomationSchedulerDeps }).deps.describeRunBlock =
+      () => undefined
+    try {
+      await harness.refreshWith(makeAutomation({ recentRecords: [handledAt(now)] }))
+      scheduler.start()
+      await wait(5)
+
+      const wedged = await scheduler.runNow(AUTOMATION_ID)
+      expect(wedged.accepted).toBe(true)
+
+      const settled = await wedged.settled!
+      expect(settled.reason).toBe('运行超时未结束')
+      await waitFor(() => records.length >= 1)
+      expect(records[0]!.input.reason).toBe('运行超时未结束')
+    } finally {
+      scheduler.stop()
+    }
+  })
+
+  // POO-504 C5-b: the RETRY path's pre-start re-check (startRetry re-reads the
+  // definition by id and drops a task that is no longer runnable) — a task
+  // paused during the retry wait never starts.
+  it('POO-504 C5-b: a retry whose task got PAUSED during the wait never starts', async () => {
+    const now = Date.now()
+    const harness = makeHarness({ maxConcurrentRuns: 2 })
+    const { scheduler, records } = harness
+    try {
+      await harness.refreshWith(makeAutomation({ recentRecords: [handledAt(now)] }))
+      scheduler.start()
+      await wait(5)
+
+      // Attempt 1 runs and FAILS → the retry ladder arms.
+      const first = await scheduler.runNow(AUTOMATION_ID)
+      expect(first.accepted).toBe(true)
+      expect(harness.startedRunIds).toHaveLength(1)
+      await scheduler.onRunSettled(harness.runIds()[0]!, { status: 'failed', reason: '第一次失败', sessionId: 'sess-1' })
+      expect(records).toHaveLength(1)
+
+      // While the retry waits, the definition comes back PAUSED.
+      await harness.refreshWith(makeAutomation({
+        pausedReason: 'consecutiveFailures',
+        recentRecords: [handledAt(now)],
+      }))
+
+      // The retry timer fires (driven directly, like the parking test above —
+      // attempt 1 is still inside the ladder, so without the re-check this
+      // would START).
+      const retryRun = (scheduler as unknown as {
+        retryRun(pending: { runId: string; automationId: string; projectId: string; occurrenceTs: string; makeupOf?: string; attempt: number }, delayMs: number): Promise<void>
+      }).retryRun
+      await retryRun.call(scheduler, {
+        runId: 'pa-run-retry-paused-under-test',
+        automationId: AUTOMATION_ID,
+        projectId: PROJECT_ID,
+        occurrenceTs: records[0]!.input.ts,
+        attempt: 1,
+      }, 0)
+
+      // The retry was dropped: nothing started, nothing stays pending, and
+      // the slot it took is released.
+      expect(harness.startedRunIds).toHaveLength(1)
+      expect(harness.isRunPending('pa-run-retry-paused-under-test')).toBe(false)
+      expect(harness.activeRuns()).toBe(0)
+    } finally {
+      scheduler.stop()
+    }
+  })
+
+  it('POO-504 C5-b contrast: a retry of a STILL-RUNNABLE task does start (the pin bites)', async () => {
+    const now = Date.now()
+    const harness = makeHarness({ maxConcurrentRuns: 2 })
+    const { scheduler } = harness
+    try {
+      await harness.refreshWith(makeAutomation({ recentRecords: [handledAt(now)] }))
+      scheduler.start()
+      await wait(5)
+
+      const first = await scheduler.runNow(AUTOMATION_ID)
+      expect(first.accepted).toBe(true)
+      await scheduler.onRunSettled(harness.runIds()[0]!, { status: 'failed', reason: '第一次失败', sessionId: 'sess-1' })
+
+      const retryRun = (scheduler as unknown as {
+        retryRun(pending: { runId: string; automationId: string; projectId: string; occurrenceTs: string; makeupOf?: string; attempt: number }, delayMs: number): Promise<void>
+      }).retryRun
+      await retryRun.call(scheduler, {
+        runId: 'pa-run-retry-live-under-test',
+        automationId: AUTOMATION_ID,
+        projectId: PROJECT_ID,
+        occurrenceTs: harness.records[0]!.input.ts,
+        attempt: 1,
+      }, 0)
+
+      // Still runnable → the retry STARTS (the second session). (retryRun
+      // mints its own run id — the pin is the START, not the passed id.)
+      expect(harness.startedRunIds).toHaveLength(2)
+      expect(harness.activeRuns()).toBe(1)
+    } finally {
+      scheduler.stop()
+    }
+  })
 })
