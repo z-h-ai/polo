@@ -2129,9 +2129,11 @@ export function shouldAllowToolInMode(
         // POO-503: the automations_* tools classify here too (all three are
         // safeMode 'allow'). Classification is PERMISSION, not visibility —
         // the visible surface follows the delegation facade
-        // (allowProjectAutomations); omitting the flag here would silently
-        // drop them from this set and Explore mode would block a
-        // facade-stamped session's create/pause calls as session "writes".
+        // (allowProjectAutomations). This explicit true is a DECLARATION
+        // that the classification allow-set includes these three tools,
+        // nothing more: getSessionToolDefs defaults the visibility flag to
+        // true, so omitting it here would not drop them from this set
+        // anyway.
         allowProjectAutomations: true,
       });
 

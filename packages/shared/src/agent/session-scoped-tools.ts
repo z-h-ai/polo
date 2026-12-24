@@ -364,11 +364,13 @@ export interface SessionScopedToolsOptions {
   allowFileEditAt?: boolean;
   /**
    * POO-503: register the automations_* tools (automations_create /
-   * automations_update / automations_set_enabled). Default: derived from the
-   * callback registry — a session the host stamped a delegation facade on
-   * keeps the tools; an automation-run conversation (and anything spawned
-   * from it) never gets a facade, so its toolset omits them instead of
-   * advertising visible-but-refusing tools. Participates in the cache key.
+   * automations_update / automations_set_enabled). BOTH production callers
+   * (this factory and PiAgent.buildSessionToolDefs) pass the value derived
+   * from the callback registry (deriveSessionAllowProjectAutomations), so
+   * the derive-if-omitted behavior effectively only covers hosts that pass
+   * nothing — for them a session without a registry record now goes
+   * INVISIBLE (no facade → no tools) rather than visible-but-refusing.
+   * Participates in the cache key.
    */
   allowProjectAutomations?: boolean;
   /**
@@ -637,27 +639,35 @@ export function getSessionScopedTools(
     }
 
     // POO-498 (PA-CHAT): the project automations tools — backend-mode defs
-    // with SHARED handlers in session-tools-core. Registered here like the
-    // host tools above; the handler reads the facade off the shared ctx (the
-    // self-management bindings resolve it from the callback registry at call
-    // time), so a non-project session fails closed with plain words.
-    const automationsHandlerByName: Record<string, (ctx: import('@polo-ai/session-tools-core').SessionToolContext, args: never) => Promise<ToolResult>> = {
-      automations_create: handleAutomationsCreate,
-      automations_update: handleAutomationsUpdate,
-      automations_set_enabled: handleAutomationsSetEnabled,
-    };
-    for (const [automationsName, automationsHandler] of Object.entries(automationsHandlerByName)) {
-      const automationsDef = SESSION_TOOL_REGISTRY.get(automationsName);
-      if (!automationsDef) continue;
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const automationsSchema = automationsDef.inputSchema.shape as any;
-      const declaredKeys = Object.keys(automationsSchema) as readonly string[];
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      tools.push(tool(automationsName, automationsDef.description, automationsSchema, async (args: any) => {
-        const cleanArgs = stripUndeclaredPoloAiMetadata(args ?? {}, declaredKeys);
-        const result = await automationsHandler(ctx, cleanArgs as never);
-        return convertResult(result);
-      }));
+    // with SHARED handlers in session-tools-core. The handler reads the
+    // facade off the shared ctx (the self-management bindings resolve it
+    // from the callback registry at call time), so a non-project session
+    // fails closed with plain words. POO-503 review fix: registration now
+    // follows the SAME derived gate as the def list above — these three
+    // defs carry `handler: null` in the registry, so the `handler !== null`
+    // filter never excluded them and the loop below used to register them
+    // unconditionally. A session without the delegation facade (an
+    // automation-run conversation and its spawn tree) now fails INVISIBLE
+    // (the tools are not in its toolset at all), matching the Pi surface.
+    if (allowProjectAutomations) {
+      const automationsHandlerByName: Record<string, (ctx: import('@polo-ai/session-tools-core').SessionToolContext, args: never) => Promise<ToolResult>> = {
+        automations_create: handleAutomationsCreate,
+        automations_update: handleAutomationsUpdate,
+        automations_set_enabled: handleAutomationsSetEnabled,
+      };
+      for (const [automationsName, automationsHandler] of Object.entries(automationsHandlerByName)) {
+        const automationsDef = SESSION_TOOL_REGISTRY.get(automationsName);
+        if (!automationsDef) continue;
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const automationsSchema = automationsDef.inputSchema.shape as any;
+        const declaredKeys = Object.keys(automationsSchema) as readonly string[];
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        tools.push(tool(automationsName, automationsDef.description, automationsSchema, async (args: any) => {
+          const cleanArgs = stripUndeclaredPoloAiMetadata(args ?? {}, declaredKeys);
+          const result = await automationsHandler(ctx, cleanArgs as never);
+          return convertResult(result);
+        }));
+      }
     }
 
     sessionToolsCache.set(cacheKey, tools);

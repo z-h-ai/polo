@@ -1284,12 +1284,11 @@ Call with no arguments to introspect your own session state.`,
 Use filters (status, label, search) to narrow results instead of fetching everything. Default limit is 20 sessions.
 Use get_session_info for full details on a specific session (list-then-detail pattern).`,
 
-  automations_create: `在当前项目里建一个自动任务（定时任务或触发任务）。用户在对话里说「每周一早上 9 点做周报」「以后会话打上『已完成』标签就把结论整理进周报」这类交办时调用。
+  automations_create: `在当前项目里建一个自动任务（定时任务或触发任务）。用户在对话里说「每周一早上 9 点做周报」「以后会话打上『已完成』标签就把结论整理进周报」这类交办时调用。这个调用会等第一次试做结束才返回：返回里有 firstRunResult（第一次的结果全文，你要用普通消息带给用户）、firstRunReason 或 firstRunNote（没做成的原因，照实告诉用户，并说明任务本身已经设好）、firstRunPending（第一次还在做，告诉用户做完后在任务的运行记录里看）。不要请求确认；回执（时间和做什么，外加「现在先做第一份给你看」）要在调用这个工具之前先说出来。
 
 - kind=scheduled（定时任务）必填 schedule：freq（daily/weekly/monthly）＋ time（"HH:mm"，北京时间）；weekly 要 weekdays（1=周一…7=周日），monthly 要 monthDay（1-31）。
 - kind=triggered（触发任务）必填 trigger：event=labelAdd 配 labelId（项目标签 id），event=sessionStatus 配 status（状态 id）。拿不准标签或状态的 id 时，先用可用的标签/状态工具或向用户要原始 id。
 - instruction 写清楚每次运行要做什么（交给运行时的完整指令），不要写时间——时间在 schedule 里。
-- 不要问用户确认，把理解直接落成任务；用户之后可在自动任务列表里改。创建成功后任务会立刻试做第一次（结果以普通消息出现在对话里），你在回执里提一句「现在先做第一份给你看」。
 
 只在项目对话里可用；任务属于 projectId 指向的这个项目，成员可见。`,
 
@@ -1896,15 +1895,17 @@ export interface SessionToolFilterOptions {
   includeUseTool?: boolean;
   /**
    * POO-503: whether the automations_* tools (automations_create /
-   * automations_update / automations_set_enabled) are visible. DEFAULT TRUE
-   * — this keeps today's visible surface exactly (non-project conversations
-   * keep the tools and the handlers fail closed with plain words when the
-   * facade is absent). Only a session that never got the host-stamped
-   * delegation facade (an automation-run conversation and anything spawned
-   * from it) turns the flag off, so the tools disappear from its tool list
-   * instead of sitting there visible-but-refusing. The facade presence is
-   * the single fact this flag mirrors (sessionAllowsProjectAutomations in
-   * the shared agent layer).
+   * automations_update / automations_set_enabled) are visible. The flag
+   * mirrors ONE fact — whether the session got the host-stamped delegation
+   * facade (sessionAllowsProjectAutomations in the shared agent layer).
+   * BOTH production call sites (the Claude adapter's getSessionScopedTools
+   * and PiAgent.buildSessionToolDefs) pass the registry-derived value
+   * explicitly, so the DEFAULT TRUE below only reaches callers that pass
+   * nothing (the flag stays true for them — the handlers still fail closed
+   * with plain words when the facade is absent). A session that never got
+   * the facade (an automation-run conversation and anything spawned from
+   * it) derives false — the tools disappear from its tool list instead of
+   * sitting there visible-but-refusing.
    */
   allowProjectAutomations?: boolean;
 }

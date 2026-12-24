@@ -39,6 +39,8 @@ export interface ProjectAutomationFirstRun {
   /** POO-503: the conversation stopped waiting while the first run was still
    * going — the outcome will show up in the task's run records. */
   pending?: boolean
+  /** 给用户看的一句说明，用于「仍在进行」这类既非成功也非失败的结局。 */
+  note?: string
 }
 
 export type ProjectAutomationsToolOutcome =

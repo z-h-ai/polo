@@ -115,6 +115,17 @@ describe('automations visibility derivation (POO-503, Claude adapter seam)', () 
       expect(tools[name]).toBeDefined()
     }
   })
+
+  it('an UNSTAMPED session registers NO automations tools in the Claude adapter toolset (POO-503 review fix)', () => {
+    // Regression guard: the backend-executed registration loop used to push
+    // the three defs unconditionally (they are `handler: null` in the
+    // registry, so the def-list filter never excluded them). The registered
+    // tools are the observable face of the returned MCP server.
+    const tools = registeredTools(getSessionScopedTools(sessionId, '/tmp/pa-visibility-ws', 'pa-visibility-ws'))
+    for (const name of AUTOMATIONS_TOOLS) {
+      expect(tools[name]).toBeUndefined()
+    }
+  })
 })
 
 describe('Pi backend: buildSessionToolDefs omits automations_* without the facade (POO-503)', () => {

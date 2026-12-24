@@ -137,6 +137,66 @@ describe('POO-498 project automations session tools', () => {
     expect(payload.firstRunNote).toBeUndefined()
   })
 
+  it('create relays the host\'s note for a still-running first run through firstRunNote (POO-503)', async () => {
+    // server-core stamps `note` on "still running" — the pill's neutral line.
+    const facade: ProjectAutomationsFacade = {
+      create: async () => ({
+        ok: true,
+        automation: { automationId: 'pa-6', name: '上周经营周报', kind: 'scheduled', enabled: true, nextRunAt: '2026-12-28T01:00:00.000Z' },
+        firstRun: { started: true, sessionId: 'run-s-4', pending: true, note: '第一次还在做，做完可以在任务的运行记录里看' },
+      }),
+      update: async () => ({ ok: false, error: 'not used' }),
+    }
+    const result = await handleAutomationsCreate(ctxWith(facade), { projectId: 'proj-a', ...scheduledCreateInput })
+    expect(result.isError).toBe(false)
+    const payload = JSON.parse(textOf(result))
+    expect(payload.firstRunPending).toBe(true)
+    expect(payload.firstRunNote).toBe('第一次还在做，做完可以在任务的运行记录里看')
+    expect(payload.firstRunResult).toBeUndefined()
+    expect(payload.firstRunReason).toBeUndefined()
+  })
+
+  it('a first run that left no text at all gets the fallback firstRunNote (POO-503)', async () => {
+    const facade: ProjectAutomationsFacade = {
+      create: async () => ({
+        ok: true,
+        automation: { automationId: 'pa-7', name: '上周经营周报', kind: 'scheduled', enabled: true, nextRunAt: '2026-12-28T01:00:00.000Z' },
+        firstRun: { started: true, sessionId: 'run-s-5' },
+      }),
+      update: async () => ({ ok: false, error: 'not used' }),
+    }
+    const result = await handleAutomationsCreate(ctxWith(facade), { projectId: 'proj-a', ...scheduledCreateInput })
+    expect(result.isError).toBe(false)
+    const payload = JSON.parse(textOf(result))
+    expect(payload.firstRunStarted).toBe(true)
+    expect(payload.firstRunResult).toBeUndefined()
+    expect(payload.firstRunReason).toBeUndefined()
+    expect(payload.firstRunPending).toBeUndefined()
+    expect(payload.firstRunNote).toBe('第一次已经跑完，具体内容在任务的运行记录里看')
+  })
+
+  it('the host\'s note wins over the rejection reason in firstRunNote (POO-503)', async () => {
+    const facade: ProjectAutomationsFacade = {
+      create: async () => ({
+        ok: true,
+        automation: { automationId: 'pa-8', name: '周报', kind: 'triggered', enabled: true, nextRunAt: null },
+        firstRun: { started: false, reason: '调度器未就绪，第一次会按计划时间运行', note: '任务已经设好，第一次会按计划时间运行' },
+      }),
+      update: async () => ({ ok: false, error: 'not used' }),
+    }
+    const result = await handleAutomationsCreate(ctxWith(facade), {
+      projectId: 'proj-a',
+      name: '周报',
+      kind: 'triggered',
+      trigger: { event: 'labelAdd', labelId: 'label-done' },
+      instruction: '整理结论进周报',
+    })
+    expect(result.isError).toBe(false)
+    const payload = JSON.parse(textOf(result))
+    expect(payload.firstRunNote).toBe('任务已经设好，第一次会按计划时间运行')
+    expect(payload.firstRunReason).toBe('调度器未就绪，第一次会按计划时间运行')
+  })
+
   it('without a facade (non-project conversation) the tools answer in plain words', async () => {
     const created = await handleAutomationsCreate(ctxWith(null), { projectId: 'proj-a', ...scheduledCreateInput })
     expect(created.isError).toBe(true)
