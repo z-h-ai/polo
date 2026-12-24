@@ -296,7 +296,9 @@ import { AutomationSystem, createPromptHistoryEntry, appendAutomationHistoryEntr
 import { suspendLegacyWorkspaceAutomations } from '../automations/legacy-suspend'
 // POO-496: project automation scheduler + its admin adapter (server-side).
 import { ProjectAutomationScheduler, occurrencesBetween, waitForFirstRunOutcome } from '../project-automations/scheduler'
-import { getProjectAutomationsAdmin } from '../project-automations/admin-client'
+// POO-503: the facade and the scheduler resolve through the SAME seam as the
+// RPC handlers (the test override wins; production resolves the live adapter).
+import { resolveProjectAutomationsAdmin } from '../project-automations/admin-client'
 // POO-498 (PA-CHAT): the automations_* session tools re-validate their args
 // against the admin wire contract behind the facade (single schema authority).
 import {
@@ -361,7 +363,15 @@ type ExecutePromptAutomationInputWithKickoff = ExecutePromptAutomationInput & { 
 /** POO-503 (spec §3 step 3): how long the chat first run waits for the first
  * attempt's outcome before replying 「第一次已经在跑，结果稍后看运行记录」. The
  * run itself is NOT cancelled — it keeps going and lands in the records. */
-const FIRST_RUN_WAIT_MS = 10 * 60 * 1000
+const FIRST_RUN_WAIT_MS_DEFAULT = 10 * 60 * 1000
+let firstRunWaitMs = FIRST_RUN_WAIT_MS_DEFAULT
+
+/** Test seam: shrink the chat first-run wait so the facade's timeout
+ * (pending) mapping is drivable in milliseconds. Pass null to restore the
+ * production value. */
+export function setFirstRunWaitMsForTests(ms: number | null): void {
+  firstRunWaitMs = ms ?? FIRST_RUN_WAIT_MS_DEFAULT
+}
 
 interface SessionRuntimeHooks {
   /** POO-467: `meta.hasNeeds` marks the red 「等你处理」 accent (undefined =
@@ -1653,6 +1663,16 @@ interface ManagedSession {
   // Ephemeral — not persisted to disk. Cleared after one-shot injection.
   wasInterrupted?: boolean
   /**
+   * POO-503 (审查 M5): whether THIS turn's processing-stop was a user stop.
+   * Captured in onProcessingStopped from the same `stopRequested` read the
+   * settlement's `wasStopRequested` uses — `stopRequested` itself is reset
+   * right after that capture, so the project-automation kickoff fallback
+   * (running after the send settles) reads this field instead to classify an
+   * unsettled run as 'skipped' (user stopped it) rather than 'failed'.
+   * Ephemeral — per-turn, like wasInterrupted.
+   */
+  lastTurnUserStopped?: boolean
+  /**
    * POO-480 unit 8: the「回一句接着做」hand-off — a stop-explaining worker
    * terminal parked its outcome (plus the last written text, ≤200 chars) for
    * the NEXT send. Consumed exactly once: ordinary user sends inject it as a
@@ -2929,15 +2949,23 @@ export class SessionManager implements ISessionManager {
       origin: managed.origin === 'edit-popover' ? undefined : managed.origin,
     })
 
-    // POO-503: a child spawned by an automation-run session inherits the
-    // automation's principal (it is still the automation talking, not the user)
-    // but NOT the run identity — only the run's own session settles the run.
-    // Safe placement: the agent (and the automations_* gate over its tool
-    // callbacks) is built lazily on the FIRST send, never inside createSession,
-    // so the mark is in place before anything can resolve the facade.
+    // POO-503 (审查 H1): a conversation spawned from an automation-initiated
+    // conversation is ITSELF automation-initiated — the product decision.
+    // The mark rides the WHOLE spawned tree (run session → child → grandchild
+    // …), not just one level: the old condition keyed on `automationRunId`,
+    // but the inherited mark deliberately does NOT carry the runId (only the
+    // run's own session settles the run), so a grandchild escaped every gate
+    // (facade, tools, prompt section, trigger source) and restarted the
+    // recursion. Legacy workspace-automation sessions' children inherit the
+    // mark too — they were never in a project and held no facade anyway; the
+    // only behavioral addition is 「不做 AI 起标题」.
+    // Placement: the spawned session is NOT a branch session — createSession
+    // builds an agent immediately only for sdk-fork branches, the spawned
+    // agent is built lazily on the FIRST send, so the mark is in place before
+    // anything can resolve the automations facade.
     const spawned = this.sessions.get(session.id)
-    if (spawned && managed.triggeredBy?.automationRunId) {
-      spawned.triggeredBy = { automationName: managed.triggeredBy.automationName, timestamp: Date.now() }
+    if (spawned && isAutomationInitiated(managed)) {
+      spawned.triggeredBy = { automationName: managed.triggeredBy?.automationName, timestamp: Date.now() }
       this.persistSession(spawned)
     }
 
@@ -4167,7 +4195,7 @@ export class SessionManager implements ISessionManager {
   private setupProjectAutomationScheduler(): void {
     if (this.projectAutomationScheduler) return
     this.projectAutomationScheduler = new ProjectAutomationScheduler({
-      getAdmin: () => getProjectAutomationsAdmin(),
+      getAdmin: () => resolveProjectAutomationsAdmin(),
       getAccountId: () => getRuntimeActiveProductSpaceScope()?.accountId ?? null,
       getDevice: () => os.hostname(),
       executeRun: async ({ automation, runId }) => {
@@ -4255,6 +4283,20 @@ export class SessionManager implements ISessionManager {
       if (/pauto_validation_error|validation/i.test(message)) return '任务设置有缺漏：定时任务要给时间（freq+time，周/月还要 weekdays/monthDay），触发任务要给 event 和对应的标签或状态'
       return `任务没有成功：${message.slice(0, 160)}`
     }
+    /** POO-503 (审查 M4c/L5): refresh the scheduler's definition cache and
+     * WAIT for it — the fire-and-forget `void` refresh raced runNow's own
+     * cache-miss refresh (double network fan-out, errors swallowed). A failed
+     * refresh is logged and swallowed here: the write already succeeded and
+     * runNow re-checks the cache itself. */
+    const refreshSchedulerDefinitions = async (): Promise<void> => {
+      const scheduler = this.projectAutomationScheduler
+      if (!scheduler) return
+      try {
+        await scheduler.refreshDefinitions()
+      } catch (error) {
+        sessionLog.warn('[ProjectAutomations] scheduler definition refresh failed:', error)
+      }
+    }
     return {
       create: async ({ projectId, input }) => {
         if (projectId !== sessionProjectId) {
@@ -4265,11 +4307,12 @@ export class SessionManager implements ISessionManager {
           return { ok: false, error: '任务设置有缺漏：定时任务要给时间（freq+time，周/月还要 weekdays/monthDay），触发任务要给 event 和对应的标签或状态' }
         }
         try {
-          const response = await getProjectAutomationsAdmin().createProjectAutomation(projectId, parsed.data)
-          // POO-503: the new definition joins the scheduler's cache right away
-          // — no need to wait out the 60 s refresh cycle before the first
-          // label/status trigger (or a tick) can see it.
-          void this.projectAutomationScheduler?.refreshDefinitions().catch(() => {})
+          const response = await resolveProjectAutomationsAdmin().createProjectAutomation(projectId, parsed.data)
+          // POO-503 (审查 M4c): the new definition joins the scheduler's cache
+          // right away — awaited, so the runNow below hits the warm cache
+          // instead of fanning out its own refresh (and the next label/status
+          // trigger doesn't wait out the 60 s cycle either).
+          await refreshSchedulerDefinitions()
           // 第一跑当场发生（spec §3 step 3）：创建成功且默认开启时立即 runNow。
           // 这里等的是「第一次试做的结果」（不是整轮对话），结果原话回给模型，
           // 由模型在对话里告诉用户第一次做得怎么样。
@@ -4279,15 +4322,20 @@ export class SessionManager implements ISessionManager {
             if (scheduler) {
               const outcome = await scheduler.runNow(response.automation.id)
               if (outcome.accepted && outcome.settled) {
-                // `settled` is undefined on timeout → firstRun.pending marks
-                // 「第一次已经在跑，结果稍后进运行记录」.
-                const { outcome: settled } = await waitForFirstRunOutcome(outcome.settled, FIRST_RUN_WAIT_MS)
-                const sessionId = outcome.sessionId
-                firstRun = settled?.status === 'ok'
-                  ? { started: true, sessionId, result: settled.summary }
-                  : settled?.status === 'failed'
-                    ? { started: true, sessionId, reason: settled.reason ?? '第一次没做成' }
-                    : { started: true, sessionId, pending: true }
+                // POO-503 (审查 M3): `settled` now rides EVERY accepted runNow
+                // — including a failure before the session ever existed
+                // (policy rejection, no workspace, createSession throw), which
+                // previously came back as a false 「第一次已经在跑」. The ONLY
+                // way to `pending: true` is the 10-minute wait cap.
+                const { outcome: settled, timedOut } = await waitForFirstRunOutcome(outcome.settled, firstRunWaitMs)
+                const sessionId = settled?.sessionId ?? outcome.sessionId
+                firstRun = timedOut || !settled
+                  ? { started: true, sessionId, pending: true }
+                  : settled.status === 'ok'
+                    ? { started: true, sessionId, result: settled.finalText ?? settled.summary }
+                    // failed AND skipped (审查 M5: a manually stopped first run
+                    // is 没做成 too — the model reports the reason either way).
+                    : { started: true, sessionId, reason: settled.reason ?? '第一次没做成' }
               } else {
                 firstRun = outcome.accepted
                   ? { started: true, sessionId: outcome.sessionId }
@@ -4312,10 +4360,11 @@ export class SessionManager implements ISessionManager {
           return { ok: false, error: '改动有缺漏：至少要带一个要改的字段；定时和触发条件不能同时给' }
         }
         try {
-          const response = await getProjectAutomationsAdmin().updateProjectAutomation(projectId, automationId, parsed.data)
-          // POO-503: the edited definition joins the scheduler's cache right
-          // away — no need to wait out the 60 s refresh cycle.
-          void this.projectAutomationScheduler?.refreshDefinitions().catch(() => {})
+          const response = await resolveProjectAutomationsAdmin().updateProjectAutomation(projectId, automationId, parsed.data)
+          // POO-503 (审查 M4c): the edited definition joins the scheduler's
+          // cache right away — awaited (single refresh, errors logged) instead
+          // of a fire-and-forget duplicate of runNow's own.
+          await refreshSchedulerDefinitions()
           return { ok: true, automation: summarize(response.automation) }
         } catch (error) {
           sessionLog.warn('[ProjectAutomations] chat update failed:', error)
@@ -12223,6 +12272,30 @@ export class SessionManager implements ISessionManager {
     return { kind: 'done', summary, messageId, at: Date.now() }
   }
 
+  /** Hard cap for the run outcome's full final text (POO-503 审查 M2). */
+  private static readonly RUN_FINAL_TEXT_MAX = 8000
+
+  /**
+   * POO-503 (审查 M2): the run outcome's FULL final text — the same last
+   * final assistant message `buildDoneFresh` summarizes, but NOT folded and
+   * NOT capped at 120 code points. The bell keeps the preview; the chat first
+   * run relays this to the delegating conversation (a weekly report relayed
+   * as a 120-char preview read like the result itself). Over the cap it
+   * truncates with an honest pointer to the run conversation.
+   */
+  private buildRunFinalText(managed: ManagedSession): string | undefined {
+    for (let i = managed.messages.length - 1; i >= 0; i--) {
+      const msg = managed.messages[i]
+      if (msg.role === 'assistant' && !msg.isIntermediate) {
+        const text = typeof msg.content === 'string' ? msg.content : ''
+        const codePoints = Array.from(text)
+        if (codePoints.length <= SessionManager.RUN_FINAL_TEXT_MAX) return text
+        return `${codePoints.slice(0, SessionManager.RUN_FINAL_TEXT_MAX).join('')}…（内容较长，完整结果在这次运行的对话里）`
+      }
+    }
+    return undefined
+  }
+
   /** 「没跑成」 row copy: the transcript's error row (renderer's failure
    *  convention), falling back to the last assistant text. */
   private buildFailedFresh(managed: ManagedSession): SessionLastFresh {
@@ -16902,6 +16975,11 @@ export class SessionManager implements ISessionManager {
     // request was still armed (cancelProcessing arms it, including the 5s
     // fallback; the typed_error death path leaves it false).
     const wasStopRequested = managed.stopRequested
+    // POO-503 (审查 M5): re-expose the settlement's own stop fact under a
+    // field that outlives the reset below — the PA kickoff fallback
+    // classifies an unsettled run AFTER the send resolves and can no longer
+    // see `stopRequested`.
+    managed.lastTurnUserStopped = wasStopRequested
     this.setProcessing(managed, false)
     managed.stopRequested = false  // Reset for next turn
     // POO-479 unit 4: the no-motion watch dies with the turn (the finally in
@@ -17026,14 +17104,19 @@ export class SessionManager implements ISessionManager {
       // POO-496: settle a project-automation run — the record writeback and
       // retry scheduling live in the scheduler; the outcome rides the same
       // turn-end facts the bell uses (done → result summary, failed → reason).
+      // POO-503 (审查 M2): a done run ALSO carries the full final text
+      // (finalText) — records and the bell keep the ≤120-char summary, the
+      // chat first run relays the real result.
       const paRunId = managed.triggeredBy?.automationRunId
       if (paRunId && this.projectAutomationScheduler) {
         const paFresh = turnDone
           ? this.buildDoneFresh(managed, currentFinalMessageId!)
           : this.buildFailedFresh(managed)
+        const paFinalText = turnDone ? this.buildRunFinalText(managed) : undefined
         void this.projectAutomationScheduler.onRunSettled(paRunId, {
           status: turnFailed ? 'failed' : 'ok',
           summary: paFresh.summary,
+          ...(paFinalText !== undefined ? { finalText: paFinalText } : {}),
           reason: turnFailed ? paFresh.summary : undefined,
           sessionId: managed.id,
         })
@@ -22319,10 +22402,11 @@ export class SessionManager implements ISessionManager {
       // POO-503 (运行契约): project-automation runs fire the prompt and return
       // — the scheduler only waits for the run to START; the turn settles on
       // its own and reports through the onRunSettled hook.
-      this.sendMessage(session.id, prompt, undefined, undefined, {
+      const sending = this.sendMessage(session.id, prompt, undefined, undefined, {
         skillSlugs: resolved?.skillSlugs,
         invocationSource: 'automation', // automation turns never ask structured questions
-      }).catch((error) => {
+      })
+      sending.catch((error) => {
         sessionLog.error(`[ProjectAutomations] run ${session.id} failed after kickoff:`, error)
         // The turn can no longer report through the settlement hook — settle
         // the run here so the record and the retry ladder still happen.
@@ -22334,6 +22418,31 @@ export class SessionManager implements ISessionManager {
           })
         }
       })
+      // POO-503 (审查 M5): 兜底结算 — not every turn reaches the settlement
+      // hook (it fires on turnDone/turnFailed only): a user-manual stop, a
+      // 'complete' with no new final message, or the session deleted before
+      // the send began all leave the run in `pending` forever — the waiting
+      // facade burns its 10-minute cap and reports a bogus 「已经在跑」. When
+      // the send settles (resolve OR reject) and the run is STILL pending,
+      // settle it here: a user stop → skipped (no retry, no failure count),
+      // anything else → failed with an honest reason. Idempotent by runId:
+      // when the normal settlement already deleted the pending entry (or the
+      // rejection settlement above did), this is a no-op. The stop check
+      // reads the SAME field the settlement's wasStopRequested captured
+      // (stopRequested itself is reset during settlement).
+      if (automationRunId && this.projectAutomationScheduler) {
+        const scheduler = this.projectAutomationScheduler
+        void sending.then(
+          () => {},
+          () => {}, // the rejection settlement above owns this path
+        ).then(() => {
+          if (!scheduler.isRunPending(automationRunId)) return
+          const stopped = managed?.lastTurnUserStopped === true
+          void scheduler.onRunSettled(automationRunId, stopped
+            ? { status: 'skipped', reason: '这次运行被手动停止', sessionId: session.id }
+            : { status: 'failed', reason: '这次运行没有跑完（没有留下结果）', sessionId: session.id })
+        })
+      }
     } else {
       await this.sendMessage(session.id, prompt, undefined, undefined, {
         skillSlugs: resolved?.skillSlugs,

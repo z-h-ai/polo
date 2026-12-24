@@ -187,18 +187,26 @@ describe('POO-503 runNow settled contract', () => {
     }
   })
 
-  it('a pre-run executeRun failure records the failure and leaves no pending residue', async () => {
+  it('a pre-run executeRun failure records the failure, frees the slot, and rides `settled` back (审查 M3)', async () => {
     const harness = makeHarness({ executeRunError: new Error('没有可用的工作区，任务无法运行') })
     const { scheduler } = harness
     try {
       await harness.refreshWith(makeAutomation())
       const outcome = await scheduler.runNow(AUTOMATION_ID)
       expect(outcome.accepted).toBe(true)
-      expect(outcome.settled).toBeUndefined()
       expect(outcome.reason).toBe('运行失败，已记录')
+      // POO-503 (审查 M3): a failure BEFORE the session exists resolves the
+      // `settled` promise too — the caller reads the honest reason instead of
+      // burning the 10-minute cap on a bogus 「第一次已经在跑」.
+      expect(outcome.settled).toBeDefined()
+      const settled = await outcome.settled!
+      expect(settled.status).toBe('failed')
+      expect(settled.reason).toBe('没有可用的工作区，任务无法运行')
       expect(harness.records).toHaveLength(1)
       expect(harness.records[0]!.input.status).toBe('failed')
       expect(pendingOf(scheduler).size).toBe(0)
+      // The pre-run failure freed the slot (审查 V1).
+      expect((scheduler as unknown as { activeRuns: number }).activeRuns).toBe(0)
     } finally {
       scheduler.stop()
     }
@@ -210,6 +218,37 @@ describe('POO-503 runNow settled contract', () => {
     try {
       await scheduler.onRunSettled('pa-run-unknown', { status: 'failed', reason: 'x' })
       expect(harness.records).toHaveLength(0)
+      expect(pendingOf(scheduler).size).toBe(0)
+    } finally {
+      scheduler.stop()
+    }
+  })
+
+  it('a skipped settlement writes a skipped record with its reason and schedules no retry (审查 M5)', async () => {
+    const harness = makeHarness()
+    const { scheduler, records } = harness
+    // A short retry ladder: a skipped run must not touch it.
+    ;(scheduler as unknown as { deps: ProjectAutomationSchedulerDeps }).deps.retryDelaysMs = [5, 5]
+    try {
+      await harness.refreshWith(makeAutomation())
+      const outcome = await scheduler.runNow(AUTOMATION_ID)
+      const settledPromise = outcome.settled!
+      const writeback = scheduler.onRunSettled(harness.runIds[0]!, {
+        status: 'skipped',
+        reason: '这次运行被手动停止',
+        sessionId: 'sess-1',
+      })
+      const settled = await settledPromise
+      expect(settled.status).toBe('skipped')
+      await writeback
+      // The record is 'skipped' and carries the reason (contract: a skipped
+      // row always carries a human-language reason).
+      expect(records).toHaveLength(1)
+      expect(records[0]!.input.status).toBe('skipped')
+      expect(records[0]!.input.reason).toBe('这次运行被手动停止')
+      // No retry attempt fired (executeRun was called exactly once).
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      expect(harness.runIds).toHaveLength(1)
       expect(pendingOf(scheduler).size).toBe(0)
     } finally {
       scheduler.stop()

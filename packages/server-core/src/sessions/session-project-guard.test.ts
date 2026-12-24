@@ -442,17 +442,53 @@ describe('session project-boundary guards (POO-205 C6)', () => {
       expect(existsSync(getSessionFilePath(storeRootFor('proj-a'), result.sessionId))).toBe(true)
     })
 
-    it('a legacy workspace automation parent (no automationRunId) spawns as before — no source inheritance', async () => {
+    it('a legacy workspace automation parent (no automationRunId) also passes the source mark down (POO-503 H1)', async () => {
       setRuntimeActiveProductSpace(enterpriseSpaceId, 'enterprise')
       const parent = seedManaged({ id: 'legacy-parent', projectId: 'proj-a' })
       parent.triggeredBy = { automationName: 'nightly', timestamp: Date.now() }
 
       const result = await spawnChild('legacy-parent', 'legacy-child')
       const child = managedById(result.sessionId)
-      // Old behavior is unchanged: the child carries no source mark and is
-      // not hidden (only project-automation run sessions hide).
-      expect(child.triggeredBy).toBeUndefined()
+      // The mark rides any automation-initiated conversation (the product
+      // decision): the child is still the automation talking. It stays NOT
+      // hidden (only project-automation run sessions hide) — legacy children
+      // were never in a project and held no facade anyway, so the only
+      // behavioral addition is 「不做 AI 起标题」.
+      expect(child.triggeredBy?.automationName).toBe('nightly')
+      expect(child.triggeredBy?.automationRunId).toBeUndefined()
+      expect(isAutomationInitiated(child)).toBe(true)
       expect(child.hidden).toBeFalsy()
+      // The invariant covers it: no automations facade.
+      expect(toolCallbacks(result.sessionId).getProjectAutomationsFn).toBeUndefined()
+    })
+
+    it('POO-503 H1: a grandchild of a run session inherits the source mark too — hidden, no runId, no facade', async () => {
+      setRuntimeActiveProductSpace(enterpriseSpaceId, 'enterprise')
+      const runSession = seedManaged({
+        id: 'run-root',
+        projectId: 'proj-a',
+        projectContext: { name: 'Project A', purpose: 'ops' },
+      })
+      runSession.triggeredBy = { automationName: 'weekly report', timestamp: Date.now(), automationRunId: 'pa-run-91' }
+      runSession.hidden = true
+
+      // run session → child → grandchild: the OLD condition keyed the
+      // inheritance on automationRunId, which the inherited mark does NOT
+      // carry — the grandchild escaped every gate (12-24 E2E recursion).
+      const child = managedById((await spawnChild('run-root', 'run-child')).sessionId)
+      expect(child.triggeredBy?.automationName).toBe('weekly report')
+      expect(child.triggeredBy?.automationRunId).toBeUndefined()
+
+      const grandchild = managedById((await spawnChild(child.id, 'run-grandchild')).sessionId)
+      expect(grandchild.hidden).toBe(true)
+      expect(grandchild.triggeredBy?.automationName).toBe('weekly report')
+      expect(grandchild.triggeredBy?.automationRunId).toBeUndefined()
+      expect(isAutomationInitiated(grandchild)).toBe(true)
+      // The invariant: three levels deep, still no delegating facade — and
+      // (getSessionContext's automationInitiated) never a trigger source.
+      expect(toolCallbacks(grandchild.id).getProjectAutomationsFn).toBeUndefined()
+      // Same project store end to end.
+      expect(existsSync(getSessionFilePath(storeRootFor('proj-a'), grandchild.id))).toBe(true)
     })
   })
 

@@ -64,6 +64,16 @@ const REFRESH_INTERVAL_MS = 60_000
 /** Retry backoff for a failed run attempt (D6: 1 m then 5 m, two retries). */
 const RETRY_DELAYS_MS = [60_000, 5 * 60_000]
 
+/** POO-503 (审查 V1): how many runs may hold a slot at once on this machine.
+ * Every run session is a full process tree — kickoff made same-minute tasks
+ * start concurrently with no ceiling, so the local default is a hard 2. */
+export const MAX_CONCURRENT_RUNS = 2
+
+/** POO-503 (审查 V1): every STARTED run gets one watchdog. A turn that never
+ * reaches the settlement hook (wedged worker, lost session) would otherwise
+ * hold its slot forever and stall the scheduler. */
+const RUN_WATCHDOG_MS = 4 * 60 * 60 * 1000
+
 /** Asia/Shanghai HH:mm wall time, hour unpadded (「9:00 那次…13:05 补做」). */
 function shanghaiHhMm(ms: number): string {
   const wall = localWall(ms)
@@ -172,10 +182,20 @@ export function occurrencesBetween(schedule: ProjectAutomation['schedule'], from
 }
 
 /** POO-503 (运行契约): how one run attempt ended, as reported by the
- * SessionManager's turn settlement hook (or a pre-run failure). */
+ * SessionManager's turn settlement hook (or a pre-run failure / the kickoff
+ * fallback / the watchdog). */
 export interface ProjectAutomationRunOutcome {
-  status: 'ok' | 'failed'
+  /** 'skipped' (审查 M5) = the turn ended without producing a result through
+   * no fault of the task — the user manually stopped it. It writes a skipped
+   * record with its reason, retries nothing and counts no failure. */
+  status: 'ok' | 'failed' | 'skipped'
+  /** The bell/record preview (≤120 code points) — records and notifications
+   * keep using this. */
   summary?: string
+  /** 审查 M2: the run's FULL final text (the last final assistant message,
+   * uncapped up to 8000 code points) — the chat first run relays this to the
+   * delegating conversation instead of the truncated preview. */
+  finalText?: string
   reason?: string
   sessionId?: string
 }
@@ -206,6 +226,12 @@ export interface ProjectAutomationSchedulerDeps {
   /** Failure-retry backoff (D6). Injectable so tests can drive the retry
    * ladder in milliseconds; production defaults to 1 m / 5 m. */
   retryDelaysMs?: readonly number[]
+  /** POO-503 (审查 V1): local concurrency ceiling (test injection).
+   * Production default: MAX_CONCURRENT_RUNS. */
+  maxConcurrentRuns?: number
+  /** POO-503 (审查 V1): per-run watchdog (test injection). Production
+   * default: RUN_WATCHDOG_MS (4 h). */
+  runWatchdogMs?: number
   /** Turn-end outcome for a run (SessionManager settlement hook). */
   logger: {
     info(message: string, ...rest: unknown[]): void
@@ -232,6 +258,15 @@ interface CachedDefinition {
   automation: ProjectAutomationWithRecords
 }
 
+/** POO-503 (审查 V1): a dispatch parked in the FIFO run-queue because every
+ * slot was taken. `start` runs the unmodified claim+launch path; `cancel`
+ * (runNow only) settles the caller's `settled` promise when the scheduler
+ * stops before the queued run ever began. */
+interface QueuedDispatch {
+  start(): void
+  cancel?(): void
+}
+
 export class ProjectAutomationScheduler {
   private readonly deps: ProjectAutomationSchedulerDeps
   private timer: ReturnType<typeof setInterval> | null = null
@@ -245,6 +280,19 @@ export class ProjectAutomationScheduler {
    * one 'paused' event per task per process; a refreshed definition that is
    * no longer consecutiveFailures-paused (resumed / user-paused) resets it. */
   private readonly pausedNotified = new Set<string>()
+  /** POO-503 (审查 V1): the local run semaphore — held slots plus the FIFO
+   * wait queue (manual dispatches enter at the front). */
+  private activeRuns = 0
+  private readonly runQueue: QueuedDispatch[] = []
+  /** POO-503 (审查 V1): one watchdog per STARTED run, keyed by runId. */
+  private readonly watchdogTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  /** POO-503 (审查 M4): true once the FIRST refreshDefinitions() completed
+   * (any result). Until then, edge transitions queue for replay instead of
+   * matching against an empty cache. */
+  private definitionsReady = false
+  /** POO-503 (审查 M4): transitions that fired before the first refresh
+   * finished — bounded (oldest dropped past 100) and replayed in order. */
+  private readonly coldWindowTransitions: Array<{ sessionId: string; change: { addedLabelIds?: string[]; sessionStatus?: string } }> = []
   private running = false
   private runSeq = 0
 
@@ -255,6 +303,17 @@ export class ProjectAutomationScheduler {
   /** The active retry ladder (production default 1 m / 5 m; tests inject). */
   private get retryDelays(): readonly number[] {
     return this.deps.retryDelaysMs ?? RETRY_DELAYS_MS
+  }
+
+  /** The active concurrency ceiling (production default MAX_CONCURRENT_RUNS;
+   * tests inject). */
+  private get maxRuns(): number {
+    return this.deps.maxConcurrentRuns ?? MAX_CONCURRENT_RUNS
+  }
+
+  /** The active per-run watchdog (production default RUN_WATCHDOG_MS). */
+  private get watchdogMs(): number {
+    return this.deps.runWatchdogMs ?? RUN_WATCHDOG_MS
   }
 
   start(): void {
@@ -276,10 +335,77 @@ export class ProjectAutomationScheduler {
     this.refreshTimer = null
     for (const timer of this.retryTimers) clearTimeout(timer)
     this.retryTimers.clear()
+    // POO-503 (审查 V1): the watchdogs die with the scheduler, and parked
+    // dispatches are cancelled (runNow's queued callers learn their run
+    // never started).
+    for (const timer of this.watchdogTimers.values()) clearTimeout(timer)
+    this.watchdogTimers.clear()
+    const parked = this.runQueue.splice(0, this.runQueue.length)
+    for (const dispatch of parked) dispatch.cancel?.()
   }
 
   isRunning(): boolean {
     return this.running
+  }
+
+  /** POO-503 (审查 M5): is this runId still waiting for its settlement? The
+   * SessionManager's kickoff fallback checks this after the send settles to
+   * detect a turn that ended WITHOUT reaching the settlement hook. */
+  isRunPending(runId: string): boolean {
+    return this.pending.has(runId)
+  }
+
+  /** POO-503 (审查 V1): try to take a run slot. A free slot is taken
+   * synchronously and the caller proceeds exactly as before; when full, the
+   * dispatch parks in the FIFO queue (manual runs enter at the FRONT) and its
+   * `start` runs when a slot frees — the caller is never blocked. */
+  private tryAcquireSlot(isManual: boolean, dispatch: QueuedDispatch): boolean {
+    if (this.activeRuns < this.maxRuns) {
+      this.activeRuns += 1
+      return true
+    }
+    if (isManual) this.runQueue.unshift(dispatch)
+    else this.runQueue.push(dispatch)
+    return false
+  }
+
+  /** POO-503 (审查 V1): free one run slot and hand it straight to the oldest
+   * parked dispatch (from here on it HOLDS the slot and releases it when its
+   * run ends). Slots are released at: any settlement (ok/failed/skipped), a
+   * pre-run failure, and a rejected claim. */
+  private releaseSlot(): void {
+    this.activeRuns = Math.max(0, this.activeRuns - 1)
+    const next = this.runQueue.shift()
+    if (!next) return
+    this.activeRuns += 1
+    try {
+      next.start()
+    } catch (error) {
+      this.deps.logger.error('[ProjectAutomations] queued run start failed:', error)
+      this.releaseSlot()
+    }
+  }
+
+  /** POO-503 (审查 V1): arm the per-run watchdog. A run still in `pending`
+   * when it fires is settled failed so its slot frees and the scheduler keeps
+   * moving (the settlement also resolves a waiting runNow caller). */
+  private armWatchdog(runId: string): void {
+    const timer = setTimeout(() => {
+      this.watchdogTimers.delete(runId)
+      if (this.pending.has(runId)) {
+        this.deps.logger.warn(`[ProjectAutomations] run ${runId} exceeded the watchdog — settling failed`)
+        void this.onRunSettled(runId, { status: 'failed', reason: '运行超时未结束' })
+      }
+    }, this.watchdogMs)
+    this.watchdogTimers.set(runId, timer)
+  }
+
+  private clearWatchdog(runId: string): void {
+    const timer = this.watchdogTimers.get(runId)
+    if (timer) {
+      clearTimeout(timer)
+      this.watchdogTimers.delete(runId)
+    }
   }
 
   /** The signed-in account's projects (enterprise spaces + personal), via the
@@ -328,6 +454,21 @@ export class ProjectAutomationScheduler {
 
   /** Pull definitions for every known project into the cache. */
   async refreshDefinitions(): Promise<void> {
+    try {
+      await this.refreshDefinitionsInner()
+    } finally {
+      // POO-503 (审查 M4): the FIRST refresh — however it ended — opens the
+      // trigger path, and the transitions parked during the cold window are
+      // replayed in order (they fired at a moment the edge detector could not
+      // see them).
+      if (!this.definitionsReady) {
+        this.definitionsReady = true
+        this.replayColdWindowTransitions()
+      }
+    }
+  }
+
+  private async refreshDefinitionsInner(): Promise<void> {
     const accountId = this.deps.getAccountId()
     if (!accountId) return
     const projectIds = await this.listAccountProjectIds()
@@ -432,7 +573,12 @@ export class ProjectAutomationScheduler {
   /** Manual run (编辑器「立即运行」/ 记录里的「重跑这一次」/ 交办对话的第一跑):
    * ts = now. POO-503 (运行契约): this waits for the run to START only — the
    * returned `settled` promise hands the first attempt's outcome to whoever
-   * wants it; onRunSettled resolves it synchronously before its writeback. */
+   * wants it; onRunSettled resolves it synchronously before its writeback.
+   * POO-503 (审查 V1): the run takes a concurrency slot; with every slot
+   * taken it parks at the FRONT of the FIFO queue (accepted, not started —
+   * `settled` still carries the outcome once it eventually runs).
+   * POO-503 (审查 M3): a failure BEFORE the session exists now rides `settled`
+   * back to the caller — `settled` is present whenever `accepted` is. */
   async runNow(automationId: string): Promise<{
     accepted: boolean
     sessionId?: string
@@ -447,20 +593,55 @@ export class ProjectAutomationScheduler {
     }
     const target = cached ?? this.definitions.get(automationId)
     if (!target) return { accepted: false, reason: '任务不存在或不可见' }
-    // A pause only stops the automatic schedule — 「立即运行／重跑这一次」 is an
-    // explicit user intent, so a paused task still runs once on demand; its
-    // paused state is left alone.
+    const runId = this.nextRunId()
+    const occurrenceTs = new Date(Date.now()).toISOString()
+    let resolveSettled!: (outcome: ProjectAutomationRunOutcome) => void
+    const settled = new Promise<ProjectAutomationRunOutcome>((resolve) => { resolveSettled = resolve })
+    const dispatch: QueuedDispatch = {
+      start: () => {
+        void this.startManualRun(target, runId, occurrenceTs, resolveSettled, settled)
+      },
+      cancel: () => {
+        // The scheduler stopped before the parked run ever began.
+        resolveSettled({ status: 'failed', reason: '调度器已停止，这次运行没有开始' })
+      },
+    }
+    if (!this.tryAcquireSlot(true, dispatch)) {
+      return { accepted: true, settled }
+    }
+    return this.startManualRun(target, runId, occurrenceTs, resolveSettled, settled)
+  }
+
+  /** The unmodified claim + launch path of a manual run (POO-503 审查 V1:
+   * extracted so the queued and immediate paths share it verbatim). */
+  private async startManualRun(
+    target: CachedDefinition,
+    runId: string,
+    occurrenceTs: string,
+    resolveSettled: (outcome: ProjectAutomationRunOutcome) => void,
+    settled: Promise<ProjectAutomationRunOutcome>,
+  ): Promise<{
+    accepted: boolean
+    sessionId?: string
+    reason?: string
+    settled?: Promise<ProjectAutomationRunOutcome>
+  }> {
     const projectId = target.projectId
     const automationId2 = target.automation.id
-    const occurrenceTs = new Date(Date.now()).toISOString()
     const claimed = await this.deps.getAdmin().claimProjectAutomationRun(projectId, automationId2, {
       scheduledTs: occurrenceTs,
       device: this.deps.getDevice(),
     })
-    if (!claimed.claimed) return { accepted: false, reason: '任务正在另一台设备运行，或该次已有记录' }
-    const runId = this.nextRunId()
-    let resolveSettled!: (outcome: ProjectAutomationRunOutcome) => void
-    const settled = new Promise<ProjectAutomationRunOutcome>((resolve) => { resolveSettled = resolve })
+    if (!claimed.claimed) {
+      // POO-503 (审查 V1): a rejected claim frees the slot, and the awaiting
+      // caller (if any) learns the run never started.
+      resolveSettled({ status: 'failed', reason: '任务正在另一台设备运行，或该次已有记录' })
+      this.releaseSlot()
+      return { accepted: false, reason: '任务正在另一台设备运行，或该次已有记录' }
+    }
+    // A pause only stops the automatic schedule — 「立即运行／重跑这一次」 is an
+    // explicit user intent, so a paused task still runs once on demand; its
+    // paused state is left alone.
     this.pending.set(runId, {
       runId,
       automationId: automationId2,
@@ -475,6 +656,7 @@ export class ProjectAutomationScheduler {
         occurrenceTs,
         runId,
       })
+      this.armWatchdog(runId)
       return { accepted: true, sessionId, settled }
     } catch (error) {
       // No session exists yet (throw sources are all pre-session), so no
@@ -483,8 +665,37 @@ export class ProjectAutomationScheduler {
       resolveSettled({ status: 'failed', reason: failureMessage(error) })
       await this.writeFailure(projectId, automationId2, occurrenceTs, error)
       this.pending.delete(runId)
-      return { accepted: true, reason: '运行失败，已记录' }
+      // POO-503 (审查 V1): a pre-run failure frees the slot.
+      this.releaseSlot()
+      // POO-503 (审查 M3): the pre-run failure rides `settled` too — the
+      // facade maps it to an honest 「没做成」 instead of 「第一次已经在跑」.
+      return { accepted: true, reason: '运行失败，已记录', settled }
     }
+  }
+
+  /** POO-503 (审查 M4): the cold window — transitions that fired before the
+   * first refreshDefinitions() completed — park here (bounded at 100, oldest
+   * dropped) and replay in order once the first refresh finishes. */
+  private enqueueColdTransition(
+    sessionId: string,
+    change: { addedLabelIds?: string[]; sessionStatus?: string },
+  ): void {
+    this.coldWindowTransitions.push({ sessionId, change })
+    if (this.coldWindowTransitions.length > 100) this.coldWindowTransitions.shift()
+  }
+
+  private replayColdWindowTransitions(): void {
+    const queued = this.coldWindowTransitions.splice(0, this.coldWindowTransitions.length)
+    if (queued.length === 0) return
+    void (async () => {
+      for (const item of queued) {
+        try {
+          await this.onSessionMetadataTransition(item.sessionId, item.change)
+        } catch (error) {
+          this.deps.logger.warn('[ProjectAutomations] cold-window trigger replay failed:', error)
+        }
+      }
+    })()
   }
 
   /** Trigger path (D5): called by the SessionManager at the points where a
@@ -497,6 +708,13 @@ export class ProjectAutomationScheduler {
   ): Promise<void> {
     const accountId = this.deps.getAccountId()
     if (!accountId || !this.running) return
+    // POO-503 (审查 M4): an edge trigger that fires before the definition
+    // cache is warm would match nothing and — unlike the old level-triggered
+    // funnel — never get a second chance. Park it for the replay.
+    if (!this.definitionsReady) {
+      this.enqueueColdTransition(sessionId, change)
+      return
+    }
     if (this.definitions.size === 0) return
     const context = this.deps.getSessionContext(sessionId)
     // POO-503: a session an automation initiated is never a trigger source —
@@ -519,7 +737,11 @@ export class ProjectAutomationScheduler {
     }
   }
 
-  /** Turn settlement (SessionManager hook): write the record for the run. */
+  /** Turn settlement (SessionManager hook): write the record for the run.
+   * All three statuses (ok / failed / skipped) write a record and free the
+   * run's slot; only 'failed' walks the retry ladder (POO-503 审查 M5/V1:
+   * a skipped run neither retries nor counts a failure). Idempotent per
+   * runId: a runId no longer in `pending` settles nothing. */
   async onRunSettled(
     runId: string,
     outcome: ProjectAutomationRunOutcome,
@@ -531,11 +753,15 @@ export class ProjectAutomationScheduler {
     // attempt's outcome resumes before this writeback/retry bookkeeping runs.
     pending.resolveSettled?.(outcome)
     this.pending.delete(runId)
+    this.clearWatchdog(runId)
+    this.releaseSlot()
     const record: AppendAutomationRunRecordInput = {
       ts: pending.occurrenceTs,
-      status: outcome.status === 'failed' ? 'failed' : 'ok',
+      status: outcome.status,
       result: outcome.status === 'ok' ? outcome.summary : undefined,
-      reason: outcome.status === 'failed' ? (outcome.reason ?? '运行失败') : undefined,
+      reason: outcome.status === 'ok'
+        ? undefined
+        : outcome.reason ?? (outcome.status === 'skipped' ? '这次运行被跳过' : '运行失败'),
       sessionId: outcome.sessionId,
       makeupOf: pending.makeupOf,
       device: this.deps.getDevice(),
@@ -569,17 +795,33 @@ export class ProjectAutomationScheduler {
     const cached = this.definitions.get(pending.automationId)
     if (!cached) return
     const next: PendingRun = { ...pending, attempt: pending.attempt + 1, runId: this.nextRunId() }
+    // POO-503 (审查 V1): a retry holds a slot like any other dispatch — with
+    // every slot taken it waits in the FIFO queue.
+    const dispatch: QueuedDispatch = {
+      start: () => {
+        void this.startRetry(next, cached, pending)
+      },
+    }
+    if (!this.tryAcquireSlot(false, dispatch)) return
+    await this.startRetry(next, cached, pending)
+  }
+
+  /** The unmodified launch path of a retry attempt (POO-503 审查 V1). */
+  private async startRetry(next: PendingRun, cached: CachedDefinition, original: PendingRun): Promise<void> {
     this.pending.set(next.runId, next)
     try {
       await this.deps.executeRun({
         automation: cached.automation,
-        occurrenceTs: pending.occurrenceTs,
-        makeupOf: pending.makeupOf,
+        occurrenceTs: original.occurrenceTs,
+        makeupOf: original.makeupOf,
         runId: next.runId,
       })
+      this.armWatchdog(next.runId)
     } catch (error) {
-      await this.writeFailure(cached.projectId, cached.automation.id, pending.occurrenceTs, error)
+      await this.writeFailure(cached.projectId, cached.automation.id, original.occurrenceTs, error)
       this.pending.delete(next.runId)
+      // POO-503 (审查 V1): a pre-run failure frees the slot.
+      this.releaseSlot()
       if (next.attempt < this.retryDelays.length) {
         const timer = setTimeout(() => {
           this.retryTimers.delete(timer)
@@ -601,11 +843,33 @@ export class ProjectAutomationScheduler {
     occurrenceTs: string,
     options: { makeupOf?: string; isManual: boolean },
   ): Promise<void> {
+    // POO-503 (审查 V1): every dispatch holds a concurrency slot; with every
+    // slot taken the dispatch parks in the FIFO queue and the caller (tick /
+    // trigger sweep) proceeds unblocked.
+    const dispatch: QueuedDispatch = {
+      start: () => {
+        void this.startClaimedOccurrence(def, projectId, occurrenceTs, options)
+      },
+    }
+    if (!this.tryAcquireSlot(options.isManual, dispatch)) return
+    await this.startClaimedOccurrence(def, projectId, occurrenceTs, options)
+  }
+
+  /** The unmodified claim + launch path of a tick/trigger/catch-up occurrence
+   * (POO-503 审查 V1). */
+  private async startClaimedOccurrence(
+    def: ProjectAutomation,
+    projectId: string,
+    occurrenceTs: string,
+    options: { makeupOf?: string; isManual: boolean },
+  ): Promise<void> {
     const claim = await this.deps.getAdmin().claimProjectAutomationRun(projectId, def.id, {
       scheduledTs: occurrenceTs,
       device: this.deps.getDevice(),
     })
     if (!claim.claimed) {
+      // POO-503 (审查 V1): a rejected claim frees the slot.
+      this.releaseSlot()
       this.deps.logger.info(`[ProjectAutomations] occurrence ${occurrenceTs} of ${def.id} not claimed (holder: ${claim.holder ?? 'existing record'})`)
       return
     }
@@ -632,9 +896,12 @@ export class ProjectAutomationScheduler {
     }
     try {
       await this.deps.executeRun({ automation: def, occurrenceTs, makeupOf: options.makeupOf, runId })
+      this.armWatchdog(runId)
     } catch (error) {
       await this.writeFailure(projectId, def.id, occurrenceTs, error, options.makeupOf)
       this.pending.delete(runId)
+      // POO-503 (审查 V1): a pre-run failure frees the slot.
+      this.releaseSlot()
       // POO-499 (PA-NOTIFY-02): a pre-run failure never reaches a session,
       // and this path schedules no retry — the failure is final. The task-
       // named bell row is its only channel (spec W6-b: 没做成一定告诉我).

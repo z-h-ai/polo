@@ -65,11 +65,32 @@ export function registerProjectAutomationsHandlers(server: RpcServer, deps: Hand
   const log = deps.platform.logger
   const admin = () => resolveProjectAutomationsAdmin()
 
+  /** POO-503 (审查 M4a): after a successful editor write, pull the definition
+   * into the scheduler's cache NOW — the trigger path is edge-triggered, so a
+   * create/update that only lands on the server would sit invisible until the
+   * 60 s refresh cycle (or forever, for a label/status transition that fires
+   * inside the cold window). Failures are logged and swallowed: the write
+   * already succeeded and the periodic refresh is the safety net. */
+  const refreshSchedulerDefinitions = async (): Promise<void> => {
+    try {
+      // Narrow face of the scheduler (same seam RUN_NOW delegates through).
+      const scheduler = deps.sessionManager.getProjectAutomationScheduler?.() as
+        | { refreshDefinitions(): Promise<void> }
+        | undefined
+        | null
+      await scheduler?.refreshDefinitions()
+    } catch (error) {
+      log.warn('PAUTO_REFRESH: scheduler definition refresh failed:', error)
+    }
+  }
+
   server.handle(RPC_CHANNELS.automations.CREATE, async (_ctx, rawInput: unknown) => {
     const payload = parsePautoInput(ProjectAutomationCreateIpcInputSchema, rawInput)
     log.info(`PAUTO_CREATE: creating automation in project ${payload.projectId}`)
     try {
-      return await admin().createProjectAutomation(payload.projectId, payload.input)
+      const response = await admin().createProjectAutomation(payload.projectId, payload.input)
+      await refreshSchedulerDefinitions()
+      return response
     } catch (error) {
       log.error(`PAUTO_CREATE: failed for project ${payload.projectId}:`, error)
       throw mapAdminFailure(error)
@@ -80,7 +101,9 @@ export function registerProjectAutomationsHandlers(server: RpcServer, deps: Hand
     const payload = parsePautoInput(ProjectAutomationUpdateIpcInputSchema, rawInput)
     log.info(`PAUTO_UPDATE: updating automation ${payload.automationId} in project ${payload.projectId}`)
     try {
-      return await admin().updateProjectAutomation(payload.projectId, payload.automationId, payload.input)
+      const response = await admin().updateProjectAutomation(payload.projectId, payload.automationId, payload.input)
+      await refreshSchedulerDefinitions()
+      return response
     } catch (error) {
       log.error(`PAUTO_UPDATE: failed for automation ${payload.automationId}:`, error)
       throw mapAdminFailure(error)

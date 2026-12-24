@@ -232,3 +232,124 @@ describe('POO-503 sessionStatus transitions', () => {
     }
   })
 })
+
+describe('POO-503 M4: the cold window — edge triggers before the first refresh are not lost', () => {
+  /** A harness whose FIRST definition refresh is gated: the scheduler runs
+   * (transitions are accepted) but `definitionsReady` stays false until the
+   * gate releases — exactly the startup window the review flagged. */
+  function makeGatedHarness(): {
+    scheduler: ProjectAutomationScheduler
+    runSessionIds: string[]
+    setSessionContext(sessionId: string, context: { projectId?: string; automationInitiated: boolean } | null): void
+    releaseFirstRefresh(automations: ProjectAutomationWithRecords[]): void
+    coldQueueDepth(): number
+  } {
+    const runSessionIds: string[] = []
+    const contexts = new Map<string, { projectId?: string; automationInitiated: boolean } | null>()
+    let releaseGate!: () => void
+    const gate = new Promise<void>((resolve) => { releaseGate = resolve })
+    let listed: ProjectAutomationWithRecords[] = []
+
+    const admin = {
+      listProjectAutomations: async () => {
+        // The FIRST call (the startup refresh) blocks on the gate; later calls
+        // (the test's explicit refreshes) resolve immediately.
+        if (listed.length === 0) await gate
+        return { contractVersion: 1, projectId: PROJECT_ID, revision: 'rev', automations: listed }
+      },
+      claimProjectAutomationRun: async () => ({
+        contractVersion: 1,
+        automationId: '22222222-2222-4222-8222-222222222222',
+        scheduledTs: new Date().toISOString(),
+        claimed: true,
+      }),
+      appendProjectAutomationRecord: async (_projectId: string, automationId: string, input: AppendAutomationRunRecordInput) => ({
+        contractVersion: 1,
+        automationId,
+        record: { id: `record-${input.ts}`, automationId, createdAt: new Date().toISOString() },
+        automation: { ...(listed[0] ?? makeAutomation()), pausedReason: null },
+      }),
+    } as unknown as ProjectAutomationsAdmin
+
+    const scheduler = new ProjectAutomationScheduler({
+      getAdmin: () => admin,
+      getAccountId: () => ACCOUNT,
+      getDevice: () => 'device-a',
+      executeRun: async () => {
+        runSessionIds.push(`sess-${runSessionIds.length + 1}`)
+        return { sessionId: runSessionIds[runSessionIds.length - 1]! }
+      },
+      getSessionContext: (sessionId) => contexts.get(sessionId) ?? null,
+      notifyAutomationEvent: () => {},
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+    })
+    scheduler.start()
+    return {
+      scheduler,
+      runSessionIds,
+      setSessionContext: (sessionId, context) => { contexts.set(sessionId, context) },
+      releaseFirstRefresh: (automations) => {
+        listed = automations
+        releaseGate()
+      },
+      coldQueueDepth: () =>
+        (scheduler as unknown as { coldWindowTransitions: unknown[] }).coldWindowTransitions.length,
+    }
+  }
+
+  /** A record stamped at `now` — keeps the post-refresh startup catch-up a
+   * no-op so only the REPLAY dispatches in this describe. */
+  function handledAtNow(): NonNullable<ProjectAutomationWithRecords['recentRecords']>[number] {
+    const now = new Date().toISOString()
+    return {
+      id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
+      automationId: '22222222-2222-4222-8222-222222222222',
+      ts: now,
+      status: 'ok',
+      result: null,
+      reason: null,
+      credits: null,
+      sessionId: null,
+      makeupOf: null,
+      device: 'device-a',
+      createdAt: now,
+    }
+  }
+
+  it('a transition firing before the first refresh parks and dispatches when the refresh lands', async () => {
+    const harness = makeGatedHarness()
+    const { scheduler, runSessionIds } = harness
+    try {
+      // The startup refresh is gated → the trigger path is cold. The edge
+      // still arrives (it must NOT be dropped — the old level-triggered
+      // funnel would have re-caught it on the next header rewrite; the edge
+      // detector never gets a second chance).
+      harness.setSessionContext('sess-cold', { projectId: PROJECT_ID, automationInitiated: false })
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      await scheduler.onSessionMetadataTransition('sess-cold', { addedLabelIds: [LABEL_ID] })
+      expect(runSessionIds).toHaveLength(0)
+
+      // The first refresh completes → the parked transition replays.
+      harness.releaseFirstRefresh([makeAutomation({ recentRecords: [handledAtNow()] })])
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      expect(runSessionIds).toHaveLength(1)
+      expect(harness.coldQueueDepth()).toBe(0)
+    } finally {
+      harness.scheduler.stop()
+    }
+  })
+
+  it('the cold-window queue is bounded (100) — the oldest transition is dropped', async () => {
+    const harness = makeGatedHarness()
+    const { scheduler } = harness
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      for (let i = 0; i < 105; i++) {
+        await scheduler.onSessionMetadataTransition(`sess-${i}`, { addedLabelIds: [`lbl-${i}`] })
+      }
+      expect(harness.coldQueueDepth()).toBe(100)
+    } finally {
+      harness.scheduler.stop()
+    }
+  })
+})
