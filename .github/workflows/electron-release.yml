@@ -39,6 +39,10 @@ jobs:
       previous_linux_name: ${{ steps.release.outputs.previous_linux_name }}
       previous_linux_sha256: ${{ steps.release.outputs.previous_linux_sha256 }}
       previous_installer_sha256: ${{ steps.release.outputs.previous_installer_sha256 }}
+      # POO-492 review round 2 (P1b): pass/hint verdict of the release-notes
+      # reconciliation. The lane's auto_deploy condition requires `pass`; a
+      # `hint` counts as not passed (.release-lane.json.keys.md).
+      notes_check: ${{ steps.notes-check.outputs.result }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -75,16 +79,22 @@ jobs:
             --github-output "$GITHUB_OUTPUT" \
             --contract-output previous-release-contract.json
       # Every card ID claimed in the release notes must attribute to the diff
-      # this release carries (base = previous tag); a note claiming cards the
-      # train does not carry stops here, or warns in hint mode while the
-      # historical calibration replay has not cleared.
-      - name: Reconcile release notes card references against the release diff
+      # this release carries (base = previous tag). Hint (warning + exit 0)
+      # covers: a missing/unresolvable predecessor baseline, a deleted release
+      # branch (undeterminable, never blocked), an uncalibrated replay, and a
+      # tag on the confirmed-distortion list. The step exposes pass/hint as
+      # its `result` output for the lane's auto_deploy condition; the base
+      # value rides through env (round 2 P2-8), never an inline expression.
+      - id: notes-check
+        name: Reconcile release notes card references against the release diff
         shell: bash
+        env:
+          BASE_TAG: ${{ steps.release.outputs.previous_tag }}
         run: |
           bun scripts/release-notes-check.ts check \
             --tag "$GITHUB_REF_NAME" \
             --commit "$GITHUB_SHA" \
-            --base "${{ steps.release.outputs.previous_tag }}"
+            --base "$BASE_TAG"
       - name: Upload predecessor contract
         if: steps.release.outputs.bootstrap != 'true'
         uses: actions/upload-artifact@v4
@@ -322,11 +332,7 @@ jobs:
     env:
       VERSION: ${{ github.event_name == 'workflow_dispatch' && needs.recover-draft.outputs.version || needs.preflight.outputs.version }}
       RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.recover_tag || github.ref_name }}
-      RELEASE_COMMIT: ${{ github.event_name == 'workflow_dispatch' && needs.recover-draft.outputs.commit || github.sha }}
-      # POO-492 review P1-6: the superseded-volume cleaner judges against the
-      # ONLINE version (what electron/latest points at, i.e. the preflight
-      # predecessor), NOT the in-flight VERSION this run is publishing.
-      ONLINE_VERSION: ${{ needs.preflight.outputs.previous_version }}
+      RELEASE_COMMIT: ${{ github.event_name == 'workflow_dispatch' && inputs.recover_commit || github.sha }}
       DRAFT_RELEASE_ID: ${{ github.event_name == 'workflow_dispatch' && needs.recover-draft.outputs.release_id || needs.draft-release.outputs.release_id }}
       DRAFT_ASSET_IDENTITY: ${{ github.event_name == 'workflow_dispatch' && needs.recover-draft.outputs.asset_identity || needs.draft-release.outputs.asset_identity }}
       GH_TOKEN: ${{ github.token }}
@@ -374,11 +380,14 @@ jobs:
       # volumes the online version has already superseded. Dry-run hint only —
       # a read failure or a nonzero exit here must never fail the release; the
       # actual cleanup runs on operator authority (updates-disk-clean --apply).
+      # The cleaner resolves the online version itself (--resolve-online, the
+      # same face as disk_clean_safe_cmd): the recovery path has no preflight,
+      # so a threaded ONLINE_VERSION env would be empty there and is not used.
       - name: List superseded release volumes eligible for safe cleanup
         shell: bash
         run: |
-          if ! bun scripts/updates-disk-clean.ts --online-version "$ONLINE_VERSION"; then
-            echo "::notice::Superseded-volume listing unavailable (read failure is a hint, not a gate; 在发版本 ${VERSION:-none}，线上版本 ${ONLINE_VERSION:-unreadable})"
+          if ! bun scripts/updates-disk-clean.ts --resolve-online; then
+            echo "::notice::Superseded-volume listing unavailable (read failure is a hint, not a gate; 在发版本 ${VERSION:-none}，线上版本由脚本自读 electron/latest，读不到即拒判)"
           fi
       # POL-268: the tag workflow runs /app scripts baked into the deployed
       # updates-static image. A publisher predating the dual-architecture
