@@ -4,6 +4,11 @@
 // chips), the D12 editor dialog's save payload (schedule Tabs → wire shape,
 // prefilled instruction, switch state), the detail page's three blocks +
 // collapsed 高级, and the next-occurrence math the 下次/toast copy rides.
+// POO-503 (审查 A9): the「东八区」cases below pin the machine zone to a
+// western one — Bun 1.3.14 honors a runtime TZ assignment made before the
+// first date-formatting call, so the Shanghai-wall-clock answers cannot
+// silently pass on an Asia/Shanghai CI box.
+process.env.TZ = 'America/Los_Angeles'
 import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
 import { i18n, setupI18n } from '@polo-ai/shared/i18n'
