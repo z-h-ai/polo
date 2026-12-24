@@ -2710,6 +2710,29 @@ function AppShellContent({
     if (navigatorAsOverlay) collapseSessionList()
   }, [navigatorAsOverlay, collapseSessionList])
 
+  /** POO-498 (PA-CHAT): the chat-flow task pill's「编辑」link — the pill has
+   * no prop path into the shell, so it dispatches `poloai:open-project-automation`
+   * and the shell (owner of the automations view mount) opens THAT task's
+   * detail page through the PA-UI pathway. Clicks for tasks of a project
+   * other than the active tab are ignored (the pill only exists inside that
+   * project's conversation). */
+  React.useEffect(() => {
+    const handleOpenProjectAutomation = (event: Event) => {
+      const automationId = (event as CustomEvent<{ automationId?: string }>).detail?.automationId
+      if (!automationId || !isProjectTab) return
+      setProjectSkillsViewOpen(false)
+      clearProjectSkillsSelection()
+      setProjectPromptsViewOpen(false)
+      setSelectedProjectPromptId(null)
+      setProjectAutomationEditorOpen(false)
+      setSelectedProjectAutomationId(automationId)
+      setProjectAutomationsViewOpen(true)
+      void refreshProjectAutomations()
+    }
+    window.addEventListener('poloai:open-project-automation', handleOpenProjectAutomation)
+    return () => window.removeEventListener('poloai:open-project-automation', handleOpenProjectAutomation)
+  }, [isProjectTab, refreshProjectAutomations, clearProjectSkillsSelection])
+
   /** Empty-state chips / 「+」: prefill the CURRENT project conversation and
    * close the view so the chat is the foreground (the guided 交办 flow itself
    * is PA-CHAT; today the composer just carries the sentence). */
@@ -2756,14 +2779,21 @@ function AppShellContent({
 
   /** W5-a 去看 — open THAT conversation through the session pathway; a record
    * whose session is not on this machine explains instead of navigating. */
-  const handleProjectAutomationOpenRecord = useCallback((record: ProjectAutomationRunRecord) => {
+  const handleProjectAutomationOpenRecord = useCallback(async (record: ProjectAutomationRunRecord) => {
     if (!record.sessionId) {
       toast.error(t('projectAutomations.toast.recordNoSession'))
       return
     }
     if (!sessionMetaMap.has(record.sessionId)) {
-      toast.error(t('projectAutomations.toast.recordSessionMissing'))
-      return
+      // S1-a (POO-498): automation run sessions no longer ride the session
+      // list, so list membership is no longer proof of local existence —
+      // probe the by-id read instead (same honest toast when the run happened
+      // on another machine / the session is gone).
+      const probe = await window.electronAPI.getSessionMessages(record.sessionId).catch(() => null)
+      if (!probe) {
+        toast.error(t('projectAutomations.toast.recordSessionMissing'))
+        return
+      }
     }
     closeProjectAutomationsView()
     navigate(routes.view.allSessions(record.sessionId))

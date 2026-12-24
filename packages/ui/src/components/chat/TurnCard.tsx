@@ -47,6 +47,7 @@ import { ProjectReferencesRow } from './ProjectReferencesRow'
 import { parseProjectRefs, type ProjectRefItem } from './project-refs'
 import { ChatTransferRows, type ChatTransferRowActions } from './ChatTransferRow'
 import { chatTransferMemoSignature, chatTransferToolUseIdsOf, type ChatTransferProgressSnapshot } from './chat-transfer-result'
+import { ProjectAutomationPill, isProjectAutomationsActivityToolName } from './ProjectAutomationPill'
 import { extractGenUiSkeletons, isRenderUiActivityToolName, type GenUiSkeleton } from './genuiSkeleton'
 import { useGenUiToolInputPartials, getGenUiToolInputPartials, clearGenUiToolInputDelta } from './genuiToolInputDeltas'
 import {
@@ -1098,6 +1099,31 @@ function ActivityRow({ activity, onOpenDetails, isLastChild, sessionFolderPath, 
             )}
           </div>
           <span className="truncate">{activity.content}</span>
+        </div>
+      </div>
+    )
+  }
+
+  // POO-498 (PA-CHAT): the automations_* tools render as the spec §3 task
+  // pill (Spinner 正在做第一次 → 绿点 已设好 · 下次 … + 编辑) instead of the
+  // generic tool row — same ActivityRow pipeline, no new shell.
+  if (isProjectAutomationsActivityToolName(activity.toolName)) {
+    return (
+      <div className="flex items-stretch">
+        <TreeViewConnector depth={depth} isLastChild={isLastChild} />
+        <div
+          className={cn(
+            "group/row flex items-center gap-2 py-0.5 text-muted-foreground flex-1 min-w-0",
+            SIZE_CONFIG.fontSize
+          )}
+        >
+          <ProjectAutomationPill
+            toolName={activity.toolName}
+            toolInput={activity.toolInput}
+            content={activity.content}
+            error={activity.error}
+            status={activity.status}
+          />
         </div>
       </div>
     )
