@@ -1,0 +1,365 @@
+// POO-497 PA-UI isolated suite — the 自动任务 UI pieces without AppShell:
+// the navigator list's two-line cards and their states (own switch / others'
+// 「××创建」 / paused dim / triggered condition line / filter / empty face
+// chips), the D12 editor dialog's save payload (schedule Tabs → wire shape,
+// prefilled instruction, switch state), the detail page's three blocks +
+// collapsed 高级, and the next-occurrence math the 下次/toast copy rides.
+import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
+import { GlobalRegistrator } from '@happy-dom/global-registrator'
+import { i18n, setupI18n } from '@polo-ai/shared/i18n'
+import type { ProjectAutomationRunRecord, ProjectAutomationWithRecords } from '@polo-ai/shared/admin/project-automations-contract'
+import { createElement } from 'react'
+
+if (typeof window === 'undefined') {
+  GlobalRegistrator.register()
+}
+setupI18n()
+await i18n.changeLanguage('zh-Hans')
+
+const toastCalls: Array<unknown[]> = []
+mock.module('sonner', () => ({
+  toast: {
+    error: (...args: unknown[]) => { toastCalls.push(args) },
+    success: (...args: unknown[]) => { toastCalls.push(args) },
+  },
+}))
+
+const { cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react')
+const { I18nextProvider } = await import('react-i18next')
+
+const VIEWER = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa01'
+const OTHER = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa02'
+
+function makeAutomation(overrides: Partial<ProjectAutomationWithRecords> = {}): ProjectAutomationWithRecords {
+  return {
+    id: '11111111-1111-4111-8111-111111111111',
+    projectId: 'prj_11111111',
+    name: '经营周报',
+    kind: 'scheduled',
+    schedule: { freq: 'daily', time: '09:00' },
+    trigger: null,
+    instruction: '照上次的格式做一份上周的经营周报',
+    enabled: true,
+    pausedReason: null,
+    consecutiveFailures: 0,
+    createdByAccountId: VIEWER,
+    createdAt: '2026-12-20T00:00:00.000Z',
+    updatedAt: '2026-12-22T00:00:00.000Z',
+    recentRecords: [],
+    ...overrides,
+  }
+}
+
+function makeRecord(overrides: Partial<ProjectAutomationRunRecord> = {}): ProjectAutomationRunRecord {
+  return {
+    id: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+    automationId: '11111111-1111-4111-8111-111111111111',
+    ts: '2026-12-23T01:00:00.000+08:00',
+    status: 'ok',
+    result: '周报做好了',
+    reason: null,
+    credits: 12,
+    sessionId: 'sess-1',
+    makeupOf: null,
+    device: 'device-a',
+    createdAt: '2026-12-23T01:05:00.000+08:00',
+    ...overrides,
+  }
+}
+
+// 2026-12-24 is a Thursday (local-safe construction).
+const NOW = new Date(2026, 11, 24, 10, 0, 0, 0)
+
+async function renderList(props: Record<string, unknown> = {}) {
+  const { ProjectAutomationsPage } = await import('../ProjectAutomationsPage')
+  const calls: { enabledChanges: Array<[string, boolean]>; created: Array<string | undefined>; selected: string[] } = {
+    enabledChanges: [],
+    created: [],
+    selected: [],
+  }
+  const view = render(
+    createElement(I18nextProvider, { i18n },
+      createElement(ProjectAutomationsPage, {
+        automations: props.__automations ?? [],
+        loading: false,
+        loadFailed: null,
+        onRetry: () => {},
+        filter: props.__filter ?? 'all',
+        onFilterChange: (f: string) => { calls.selected.push(`filter:${f}`) },
+        selectedAutomationId: null,
+        onSelect: (a: ProjectAutomationWithRecords) => { calls.selected.push(a.id) },
+        viewerAccountId: VIEWER,
+        onEnabledChange: (a: ProjectAutomationWithRecords, enabled: boolean) => { calls.enabledChanges.push([a.id, enabled]) },
+        onCreateInChat: (prefill?: string) => { calls.created.push(prefill) },
+        now: NOW,
+        ...props,
+      } as never),
+    ),
+  )
+  return { view, calls }
+}
+
+async function renderEditor(props: Record<string, unknown> = {}) {
+  const { ProjectAutomationEditorDialog } = await import('../ProjectAutomationEditorDialog')
+  const saved: Array<Record<string, unknown>> = []
+  const view = render(
+    createElement(I18nextProvider, { i18n },
+      createElement(ProjectAutomationEditorDialog, {
+        open: true,
+        automation: props.__automation ?? makeAutomation(),
+        saving: false,
+        errorMessage: null,
+        onCancel: () => {},
+        onSave: (input: Record<string, unknown>) => { saved.push(input) },
+        ...props,
+      } as never),
+    ),
+  )
+  return { view, saved }
+}
+
+async function renderDetail(props: Record<string, unknown> = {}) {
+  const { ProjectAutomationDetailPage } = await import('../ProjectAutomationDetailPage')
+  const calls: { openedRecords: string[] } = { openedRecords: [] }
+  const view = render(
+    createElement(I18nextProvider, { i18n },
+      createElement(ProjectAutomationDetailPage, {
+        automation: props.__automation ?? makeAutomation({ recentRecords: [makeRecord()] }),
+        isCompact: false,
+        onBack: () => {},
+        onBackToList: () => {},
+        onEdit: () => {},
+        onRunNow: () => {},
+        runStarting: false,
+        onOpenRecord: (record: ProjectAutomationRunRecord) => { calls.openedRecords.push(record.id) },
+        loadRecords: async () => ({ records: [], hasMore: false }),
+        now: NOW,
+        ...props,
+      } as never),
+    ),
+  )
+  return { view, calls }
+}
+
+beforeEach(() => { toastCalls.length = 0 })
+afterEach(() => { cleanup() })
+
+describe('ProjectAutomationsPage list cards (W3-a)', () => {
+  it('own scheduled task renders the two-line card with switch and 下次/上次 copy', async () => {
+    const { calls } = await renderList({
+      __automations: [makeAutomation({ recentRecords: [makeRecord()] })],
+    })
+    const row = screen.getByTestId('project-automations-row')
+    expect(row.getAttribute('data-paused')).toBe('false')
+    // Line 1: name + OWN switch (no creator tag).
+    expect(screen.getByTestId('project-automations-row-name').textContent).toBe('经营周报')
+    expect(screen.getByTestId('project-automations-row-switch')).toBeTruthy()
+    expect(screen.queryByTestId('project-automations-row-created-by')).toBeNull()
+    // Line 2: 每天 上午 9:00 · 下次 12-25（周五） · 上次 12-23 做成
+    const meta = screen.getByTestId('project-automations-row-meta').textContent ?? ''
+    expect(meta).toContain('每天')
+    expect(meta).toContain('上午 9:00')
+    expect(meta).toContain('下次')
+    expect(meta).toContain('12-25')
+    expect(meta).toContain('上次')
+    // Flipping the switch asks the host for enabled=false and does NOT select the row.
+    fireEvent.click(screen.getByTestId('project-automations-row-switch'))
+    expect(calls.enabledChanges).toEqual([['11111111-1111-4111-8111-111111111111', false]])
+    expect(calls.selected).toEqual([])
+  })
+
+  it('someone else’s task carries the 「××创建」tag and NO switch (PA-UI-02)', async () => {
+    await renderList({
+      __automations: [makeAutomation({ createdByAccountId: OTHER, name: '账龄检查' })],
+    })
+    expect(screen.getByTestId('project-automations-row-created-by').textContent).toBe('成员创建')
+    expect(screen.queryByTestId('project-automations-row-switch')).toBeNull()
+  })
+
+  it('paused task dims with a grey reason tag (PA-UI-02)', async () => {
+    await renderList({
+      __automations: [makeAutomation({ enabled: false, pausedReason: 'consecutiveFailures' })],
+    })
+    expect(screen.getByTestId('project-automations-row').getAttribute('data-paused')).toBe('true')
+    const paused = screen.getByTestId('project-automations-row-paused').textContent ?? ''
+    expect(paused).toContain('已暂停')
+    expect(screen.getByTestId('project-automations-row-switch').getAttribute('data-state')).toBe('unchecked')
+  })
+
+  it('triggered task’s second line speaks the condition (PA-UI-02)', async () => {
+    await renderList({
+      __automations: [makeAutomation({
+        kind: 'triggered',
+        schedule: null,
+        trigger: { event: 'labelAdd', labelId: 'done-label' },
+      })],
+    })
+    const meta = screen.getByTestId('project-automations-row-meta').textContent ?? ''
+    expect(meta).toContain('会话打上『done-label』标签时')
+  })
+
+  it('filter chips narrow the list (全部/定时/触发)', async () => {
+    const automations = [
+      makeAutomation(),
+      makeAutomation({ id: '22222222-2222-4222-8222-222222222222', kind: 'triggered', schedule: null, trigger: { event: 'labelAdd', labelId: 'x' } }),
+    ]
+    const scheduledOnly = await renderList({ __automations: automations, __filter: 'scheduled' })
+    expect(scheduledOnly.view.getAllByTestId('project-automations-row')).toHaveLength(1)
+    scheduledOnly.view.unmount()
+    const all = await renderList({ __automations: automations, __filter: 'all' })
+    expect(all.view.getAllByTestId('project-automations-row')).toHaveLength(2)
+  })
+
+  it('the empty face carries the W7-a sentence and three example chips that prefill (PA-UI-05)', async () => {
+    const { calls } = await renderList({ __automations: [] })
+    expect(screen.getByTestId('project-automations-empty').textContent).toContain('把到点要做的事，交给Polo AI')
+    const chips = screen.getAllByTestId('project-automations-example-chip')
+    expect(chips).toHaveLength(3)
+    expect(chips[0].textContent).toContain('每天早上 9 点')
+    expect(chips[1].textContent).toContain('每周五下午 5 点')
+    expect(chips[2].textContent).toContain('待复核')
+    fireEvent.click(chips[1])
+    expect(calls.created).toHaveLength(1)
+    expect(calls.created[0]).toContain('每周五下午 5 点出一份本周进展')
+  })
+})
+
+describe('ProjectAutomationEditorDialog save payload (D12 / PA-UI-04)', () => {
+  it('opens prefilled and saves the daily schedule, instruction and switch state', async () => {
+    const { saved } = await renderEditor({
+      __automation: makeAutomation({ instruction: '做周报' }),
+    })
+    const input = screen.getByTestId('project-automation-editor-instruction') as HTMLTextAreaElement
+    expect(input.value).toBe('做周报')
+    fireEvent.change(input, { target: { value: '做一份更好的周报' } })
+    // 仅工作日 lives under the 每天Tab (spec §5 secondary option).
+    fireEvent.click(screen.getByTestId('project-automation-editor-workday-switch'))
+    fireEvent.click(screen.getByTestId('project-automation-editor-save'))
+    expect(saved).toHaveLength(1)
+    expect(saved[0]).toEqual({
+      enabled: true,
+      schedule: { freq: 'daily', time: '09:00', workdayOnly: true },
+      instruction: '做一份更好的周报',
+    })
+  })
+
+  it('weekly tab builds the wire schedule (multi-select, sorted)', async () => {
+    const { saved } = await renderEditor()
+    // Switch to 每周 (Radix Tabs activates on mouseDown). The daily seed
+    // pre-selects 周一 — unselect it, pick 周三 and 周五, change the time.
+    fireEvent.mouseDown(screen.getByTestId('project-automation-editor-freq-weekly'))
+    fireEvent.click(screen.getByTestId('project-automation-editor-weekday-1'))
+    fireEvent.click(screen.getByTestId('project-automation-editor-weekday-5'))
+    fireEvent.click(screen.getByTestId('project-automation-editor-weekday-3'))
+    fireEvent.change(screen.getByTestId('project-automation-editor-time'), { target: { value: '09:30' } })
+    fireEvent.click(screen.getByTestId('project-automation-editor-save'))
+    expect(saved).toHaveLength(1)
+    expect(saved[0].schedule).toEqual({ freq: 'weekly', time: '09:30', weekdays: [3, 5] })
+  })
+
+  it('weekly with no weekday selected disables 保存 (no invalid payload leaves the dialog)', async () => {
+    const { saved } = await renderEditor()
+    fireEvent.mouseDown(screen.getByTestId('project-automation-editor-freq-weekly'))
+    // The daily draft starts with weekday [1] — unselect it.
+    fireEvent.click(screen.getByTestId('project-automation-editor-weekday-1'))
+    expect(screen.getByTestId('project-automation-editor-schedule-issue').textContent).toContain('至少选一天')
+    const save = screen.getByTestId('project-automation-editor-save') as HTMLButtonElement
+    expect(save.disabled).toBe(true)
+    fireEvent.click(save)
+    expect(saved).toHaveLength(0)
+  })
+
+  it('the enabled switch flips ride the payload (开关暂停生效)', async () => {
+    const { saved } = await renderEditor()
+    fireEvent.click(screen.getByTestId('project-automation-editor-enabled'))
+    fireEvent.click(screen.getByTestId('project-automation-editor-save'))
+    expect(saved).toHaveLength(1)
+    expect(saved[0].enabled).toBe(false)
+  })
+
+  it('the catch-up note and quiet footer pair render (D12)', async () => {
+    await renderEditor()
+    expect(screen.getByTestId('project-automation-editor-catchup-note').textContent).toContain('电脑没开时，下次打开补做最近一次')
+    // The footer is the quiet outline pair (LarkConnectDialog posture):
+    // both buttons carry the outline variant's描边 classes, not a filled face.
+    const cancelClass = screen.getByTestId('project-automation-editor-cancel').className
+    const saveClass = screen.getByTestId('project-automation-editor-save').className
+    expect(cancelClass).toContain('border')
+    expect(saveClass).toContain('border')
+    expect(saveClass).not.toContain('bg-accent')
+  })
+})
+
+describe('ProjectAutomationDetailPage (PA-UI-03/05)', () => {
+  it('renders the three blocks with the schedule + 高级 collapsed by default', async () => {
+    const { view } = await renderDetail()
+    expect(screen.getByTestId('project-automation-detail-when').textContent).toContain('什么时候运行')
+    expect(screen.getByTestId('project-automation-detail-what').textContent).toContain('照上次的格式做一份上周的经营周报')
+    expect(screen.getByTestId('project-automation-detail-records').textContent).toContain('运行记录')
+    // 高级 stays collapsed: no cron line until toggled.
+    expect(screen.queryByTestId('project-automation-detail-advanced')).toBeNull()
+    fireEvent.click(screen.getByTestId('project-automation-detail-advanced-toggle'))
+    expect(screen.getByTestId('project-automation-detail-advanced').textContent).toContain('时间表达式')
+    expect(screen.getByTestId('project-automation-detail-cron').textContent).toBe('0 9 * * *')
+    expect(screen.getByTestId('project-automation-detail-advanced').textContent).toContain('时区')
+    expect(screen.getByTestId('project-automation-detail-advanced').textContent).toContain('权限档位')
+    view.unmount()
+  })
+
+  it('record rows show status · time · line · credits and route clicks to the host', async () => {
+    const { calls } = await renderDetail()
+    const row = screen.getByTestId('project-automation-record-row')
+    expect(row.getAttribute('data-status')).toBe('ok')
+    expect(row.textContent).toContain('做成')
+    expect(row.textContent).toContain('周报做好了')
+    expect(screen.getByTestId('project-automation-record-credits').textContent).toContain('12')
+    expect(row.textContent).toContain('去看')
+    fireEvent.click(row)
+    expect(calls.openedRecords).toEqual(['dddddddd-dddd-4ddd-8ddd-dddddddddddd'])
+  })
+
+  it('a failed record row speaks the human reason in the destructive status color', async () => {
+    await renderDetail({
+      __automation: makeAutomation({
+        recentRecords: [makeRecord({ status: 'failed', result: null, reason: '项目里上周没有新数据', sessionId: null, credits: null })],
+      }),
+    })
+    const row = screen.getByTestId('project-automation-record-row')
+    expect(row.textContent).toContain('项目里上周没有新数据')
+    expect(screen.getByTestId('project-automation-record-status').className).toContain('text-destructive')
+  })
+})
+
+describe('next-occurrence math (改时间后的 下次 提示)', () => {
+  it('daily rolls to tomorrow when today’s time has passed', async () => {
+    const { computeNextRunOccurrence } = await import('../project-automations-format')
+    const next = computeNextRunOccurrence({ freq: 'daily', time: '09:00' }, new Date(2026, 11, 24, 10, 0))
+    expect(next?.getDate()).toBe(25)
+    const today = computeNextRunOccurrence({ freq: 'daily', time: '09:00' }, new Date(2026, 11, 24, 8, 0))
+    expect(today?.getDate()).toBe(24)
+  })
+
+  it('workdayOnly skips the weekend (12-26 Sat → 12-28 Mon)', async () => {
+    const { computeNextRunOccurrence } = await import('../project-automations-format')
+    const next = computeNextRunOccurrence({ freq: 'daily', time: '09:00', workdayOnly: true }, new Date(2026, 11, 25, 10, 0))
+    expect(next?.getDay()).toBe(1)
+    expect(next?.getDate()).toBe(28)
+  })
+
+  it('weekly picks the earliest selected weekday and monthly skips past months', async () => {
+    const { computeNextRunOccurrence } = await import('../project-automations-format')
+    const weekly = computeNextRunOccurrence({ freq: 'weekly', time: '09:00', weekdays: [1, 5] }, new Date(2026, 11, 24, 10, 0))
+    expect(weekly?.getDay()).toBe(5)
+    expect(weekly?.getDate()).toBe(25)
+    // From the LAST day of December past 09:00, the 31st next lands in January.
+    const monthly = computeNextRunOccurrence({ freq: 'monthly', time: '09:00', monthDay: 31 }, new Date(2026, 11, 31, 10, 0))
+    expect(monthly?.getMonth()).toBe(0)
+    expect(monthly?.getDate()).toBe(31)
+  })
+
+  it('the toast preview line formats as 下次 12-28（周一）', async () => {
+    const { describeNextRun } = await import('../project-automations-format')
+    const line = describeNextRun({ freq: 'weekly', time: '09:00', weekdays: [1] }, new Date(2026, 11, 25, 10, 0), i18n.t)
+    expect(line).toBe('下次 12-28（周一）')
+  })
+})

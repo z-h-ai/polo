@@ -1,0 +1,254 @@
+/**
+ * POO-497 PA-UI — pure formatting/computation helpers for 项目里的自动任务.
+ *
+ * Everything here is renderer-pure: no React, no electronAPI, no clock reads
+ * (every function takes its reference instant). The wire schedule carries an
+ * Asia/Shanghai wall-clock `time` (generated contract; no multi-timezone UI
+ * in the first release), so the local computation reads that wall clock
+ * against the machine's local zone — the documented first-release posture.
+ *
+ * Copy discipline (spec §2): the feature words are exactly 自动任务 /
+ * 定时任务 / 触发任务 — the retired workspace vocabulary (and storage
+ * concepts like 资料库) never appear in user-facing copy produced here.
+ */
+import type { TFunction } from 'i18next'
+import type {
+  ProjectAutomationPausedReason,
+  ProjectAutomationRunRecord,
+  ProjectAutomationSchedule,
+  ProjectAutomationTrigger,
+} from '@polo-ai/shared/admin/project-automations-contract'
+
+// ---------------------------------------------------------------------------
+// Wall-clock time text (12-hour copy per spec §2)
+// ---------------------------------------------------------------------------
+
+/** "09:05" → { hours12: 9, minutes: '05', isAm: true } */
+function splitWallClock(time: string): { hours12: number; minutes: string; isAm: boolean } {
+  const [h, m] = time.split(':')
+  const hours = Number(h)
+  return { hours12: hours % 12 === 0 ? 12 : hours % 12, minutes: m, isAm: hours < 12 }
+}
+
+/** "09:00" → 「上午 9:00」 (zh-Hans) / "9:00 AM" (en) — 12-hour copy. */
+export function formatWallClockTime(time: string, t: TFunction): string {
+  const { hours12, minutes, isAm } = splitWallClock(time)
+  return t(isAm ? 'projectAutomations.time.am' : 'projectAutomations.time.pm', { time: `${hours12}:${minutes}` })
+}
+
+/** Date → "12-28" (month-day, local). */
+export function formatMonthDay(date: Date): string {
+  return `${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
+}
+
+/** ISO weekday 1..7 → 「周一」…「周日」 / "Mon"…". */
+export function formatWeekday(isoWeekday: number, t: TFunction): string {
+  return t(`projectAutomations.weekday.${isoWeekday}`)
+}
+
+/** JS weekday (0=Sun) → ISO weekday (1=Mon…7=Sun). */
+export function isoWeekdayOf(date: Date): number {
+  const js = date.getDay()
+  return js === 0 ? 7 : js
+}
+
+// ---------------------------------------------------------------------------
+// Schedule → human line (什么时候做)
+// ---------------------------------------------------------------------------
+
+/** 「每天 上午 9:00」／「每周一、每周四 上午 9:00」／「每月 1 号 上午 9:00」／「每个工作日 上午 9:00」。 */
+export function describeSchedule(schedule: ProjectAutomationSchedule, t: TFunction): string {
+  const time = formatWallClockTime(schedule.time, t)
+  if (schedule.freq === 'daily') {
+    return t(schedule.workdayOnly ? 'projectAutomations.schedule.dailyWorkday' : 'projectAutomations.schedule.daily', { time })
+  }
+  if (schedule.freq === 'weekly') {
+    const days = (schedule.weekdays ?? []).slice().sort((a, b) => a - b).map((wd) => t('projectAutomations.schedule.weeklyDay', { day: formatWeekday(wd, t) }))
+    return t('projectAutomations.schedule.weekly', { days: days.join(t('projectAutomations.listJoiner')), time })
+  }
+  return t('projectAutomations.schedule.monthly', { day: schedule.monthDay ?? 1, time })
+}
+
+/** 高级 · 时间表达式 — the cron projection of the schedule (technical face,
+ * collapsed by default; the cron copy itself is a wire fact, not UI copy). */
+export function describeScheduleCron(schedule: ProjectAutomationSchedule): string {
+  const [h, m] = schedule.time.split(':').map(Number)
+  if (schedule.freq === 'daily') return `${m} ${h} * * ${schedule.workdayOnly ? '1-5' : '*'}`
+  if (schedule.freq === 'weekly') return `${m} ${h} * * ${(schedule.weekdays ?? []).slice().sort((a, b) => a - b).join(',')}`
+  return `${m} ${h} ${schedule.monthDay ?? 1} * *`
+}
+
+// ---------------------------------------------------------------------------
+// Trigger → human line (条件人话)
+// ---------------------------------------------------------------------------
+
+/** 「会话打上『已完成』标签时」／「会话状态变为「已完成」时」— the label/status
+ * display name resolves through the host's live lists; a vanished target
+ * falls back to its raw id (never a blank line). */
+export function describeTrigger(trigger: ProjectAutomationTrigger, resolve: (trigger: ProjectAutomationTrigger) => string | null, t: TFunction): string {
+  const name = resolve(trigger) ?? (trigger.labelId ?? trigger.status ?? '')
+  if (trigger.event === 'labelAdd') {
+    return t('projectAutomations.trigger.labelAdd', { label: name })
+  }
+  return t('projectAutomations.trigger.sessionStatus', { status: name })
+}
+
+// ---------------------------------------------------------------------------
+// Next occurrence computation (下次 …)
+// ---------------------------------------------------------------------------
+
+function wallClockOn(date: Date, time: string): Date {
+  const [h, m] = time.split(':').map(Number)
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate(), h, m, 0, 0)
+}
+
+function isWorkday(date: Date): boolean {
+  const iso = isoWeekdayOf(date)
+  return iso <= 5
+}
+
+/** Next matching occurrence of `schedule` strictly AFTER `from` (local wall
+ * clock). `monthly` skips months without the requested day (contract rule);
+ * returns null only for an unsatisfiable weekly set (empty weekdays — the
+ * wire schema already forbids that). */
+export function computeNextRunOccurrence(schedule: ProjectAutomationSchedule, from: Date): Date | null {
+  if (schedule.freq === 'daily') {
+    let candidate = wallClockOn(from, schedule.time)
+    if (candidate.getTime() <= from.getTime()) {
+      candidate = new Date(candidate.getTime() + 24 * 60 * 60 * 1000)
+      candidate = wallClockOn(candidate, schedule.time)
+    }
+    if (!schedule.workdayOnly) return candidate
+    for (let i = 0; i < 7; i++) {
+      if (isWorkday(candidate)) return candidate
+      candidate = wallClockOn(new Date(candidate.getTime() + 24 * 60 * 60 * 1000), schedule.time)
+    }
+    return null
+  }
+  if (schedule.freq === 'weekly') {
+    const weekdays = (schedule.weekdays ?? []).slice().sort((a, b) => a - b)
+    if (weekdays.length === 0) return null
+    let best: Date | null = null
+    for (const wd of weekdays) {
+      // Days ahead from `from`'s weekday (0 = today).
+      let ahead = (wd - isoWeekdayOf(from) + 7) % 7
+      let candidate = wallClockOn(new Date(from.getTime() + ahead * 24 * 60 * 60 * 1000), schedule.time)
+      if (candidate.getTime() <= from.getTime()) {
+        ahead += 7
+        candidate = wallClockOn(new Date(from.getTime() + ahead * 24 * 60 * 60 * 1000), schedule.time)
+      }
+      if (!best || candidate.getTime() < best.getTime()) best = candidate
+    }
+    return best
+  }
+  // monthly — walk forward month by month; months without the day skip.
+  const day = schedule.monthDay ?? 1
+  const cursor = new Date(from.getFullYear(), from.getMonth(), 1)
+  for (let i = 0; i < 12; i++) {
+    const lastDay = new Date(cursor.getFullYear(), cursor.getMonth() + 1, 0).getDate()
+    if (day <= lastDay) {
+      const candidate = wallClockOn(new Date(cursor.getFullYear(), cursor.getMonth(), day), schedule.time)
+      if (candidate.getTime() > from.getTime()) return candidate
+    }
+    cursor.setMonth(cursor.getMonth() + 1)
+  }
+  return null
+}
+
+/** 「下次 12-28（周一）」 — null schedule (triggered kind) never calls this. */
+export function describeNextRun(schedule: ProjectAutomationSchedule, from: Date, t: TFunction): string {
+  const next = computeNextRunOccurrence(schedule, from)
+  if (!next) return t('projectAutomations.nextRun.unavailable')
+  return t('projectAutomations.nextRun.at', { date: formatMonthDay(next), weekday: formatWeekday(isoWeekdayOf(next), t) })
+}
+
+// ---------------------------------------------------------------------------
+// Records → one-line state copy (上次结果 / 记录行)
+// ---------------------------------------------------------------------------
+
+function recordDay(record: ProjectAutomationRunRecord): string {
+  return formatMonthDay(new Date(record.ts))
+}
+
+/** List card's 上次结果: 「上次 12-22 做成」／「上次 12-22 没做成」／「正在做」…; no record → 「还没运行过」. */
+export function describeLastResult(records: readonly ProjectAutomationRunRecord[], t: TFunction): string {
+  const last = records[0]
+  if (!last) return t('projectAutomations.lastResult.never')
+  if (last.status === 'running') return t('projectAutomations.recordStatus.running')
+  if (last.status === 'waiting') return t('projectAutomations.recordStatus.waitingShort')
+  if (last.status === 'failed') return t('projectAutomations.lastResult.failedAt', { date: recordDay(last) })
+  if (last.status === 'skipped') return t('projectAutomations.lastResult.skippedAt', { date: recordDay(last) })
+  return t('projectAutomations.lastResult.okAt', { date: recordDay(last) })
+}
+
+/** Record row state chip copy: 做成／没做成／跳过／正在做／等你处理. */
+export function describeRecordStatus(status: ProjectAutomationRunRecord['status'], t: TFunction): string {
+  if (status === 'ok') return t('projectAutomations.recordStatus.ok')
+  if (status === 'failed') return t('projectAutomations.recordStatus.failed')
+  if (status === 'skipped') return t('projectAutomations.recordStatus.skipped')
+  if (status === 'running') return t('projectAutomations.recordStatus.running')
+  return t('projectAutomations.recordStatus.waiting')
+}
+
+/** Record row one-liner: the model's sentence for ok, the human reason for
+ * failed/skipped, the waiting copy otherwise; a catch-up run prefixes 补做. */
+export function describeRecordLine(record: ProjectAutomationRunRecord, t: TFunction): string {
+  const base = record.result ?? record.reason ?? describeRecordStatus(record.status, t)
+  return record.makeupOf ? t('projectAutomations.record.makeupLine', { line: base }) : base
+}
+
+/** Record row time: 「12-22 上午 9:00」. */
+export function describeRecordTime(record: ProjectAutomationRunRecord, t: TFunction): string {
+  const at = new Date(record.ts)
+  return t('projectAutomations.record.time', { date: formatMonthDay(at), time: formatWallClockTime(`${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`, t) })
+}
+
+/** pausedReason → card/detail grey tag copy. */
+export function describePausedReason(pausedReason: ProjectAutomationPausedReason, t: TFunction): string {
+  if (pausedReason === 'consecutiveFailures') return t('projectAutomations.paused.consecutiveFailures')
+  if (pausedReason === 'projectArchived') return t('projectAutomations.paused.projectArchived')
+  return t('projectAutomations.paused.user')
+}
+
+// ---------------------------------------------------------------------------
+// Editor (D12) draft plumbing
+// ---------------------------------------------------------------------------
+
+/** The dialog's schedule draft — always populated so every Tab is directly
+ * editable (the inactive Tab's values ride along harmlessly: the update only
+ * sends the active freq's payload). */
+export interface ScheduleEditorDraft {
+  freq: 'daily' | 'weekly' | 'monthly'
+  time: string
+  weekdays: number[]
+  monthDay: number
+  workdayOnly: boolean
+}
+
+export function scheduleToDraft(schedule: ProjectAutomationSchedule | null | undefined): ScheduleEditorDraft {
+  return {
+    freq: schedule?.freq ?? 'daily',
+    time: schedule?.time ?? '09:00',
+    weekdays: schedule?.freq === 'weekly' ? (schedule.weekdays ?? []).slice().sort((a, b) => a - b) : [1],
+    monthDay: schedule?.freq === 'monthly' ? (schedule.monthDay ?? 1) : 1,
+    workdayOnly: schedule?.workdayOnly ?? false,
+  }
+}
+
+/** The active Tab's schedule payload — undefined signals a form error (the
+ * dialog disables 保存); every valid result matches the wire schema exactly. */
+export function draftToSchedule(draft: ScheduleEditorDraft): ProjectAutomationSchedule | undefined {
+  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(draft.time)) return undefined
+  if (draft.freq === 'weekly') {
+    if (draft.weekdays.length === 0) return undefined
+    const schedule: ProjectAutomationSchedule = { freq: 'weekly', time: draft.time, weekdays: [...draft.weekdays].sort((a, b) => a - b) }
+    if (draft.workdayOnly) schedule.workdayOnly = true
+    return schedule
+  }
+  if (draft.freq === 'monthly') {
+    if (!Number.isInteger(draft.monthDay) || draft.monthDay < 1 || draft.monthDay > 31) return undefined
+    return { freq: 'monthly', time: draft.time, monthDay: draft.monthDay }
+  }
+  if (draft.workdayOnly) return { freq: 'daily', time: draft.time, workdayOnly: true }
+  return { freq: 'daily', time: draft.time }
+}
