@@ -320,49 +320,73 @@ function runFastLane(files: string[], worktree: string, log: string[]): boolean 
  * 从泳道日志提取失败的测试文件名，截断 limit 条。
  *
  * bun 1.3.14 真实输出里失败行是 `(fail) <套件> > <用例> [耗时]`——只有测试名，
- * 没有文件名；文件路径在三处（均按真实抓取的失败输出实证）：
- *   1. 每个文件输出块的文件头行「<路径>.test.ts(x):」，(pass)/(fail) 行跟在头下
- *      → (fail) 行归属其上方最近的文件头；
- *   2. 错误栈帧 `at <anonymous> (<绝对路径>.test.ts:<行>:<列>)`；
- *   3. 文件加载失败（如 import 解析崩，整文件没有 (fail) 行）的
- *      `error: Cannot find module … from '<绝对路径>.test.ts'` 行。
- * 摘不到（spawn 崩溃、非 bun 输出）返回空，调用方回落泳道名。
+ * 没有文件名；失败归属一律以 (fail) 行为锚（POO-494：此前跨块兜底把通过用例
+ * 内故意 throw 的 error 栈帧也当失败收，真机 GATE-R1 实录 10 收 8 误报）：
+ *   1. (fail) 行归属其上方最近的文件头行「<路径>.test.ts(x):」；chunk 末尾
+ *      汇总段「N tests failed:」起 (fail) 行只是整段重复、上方头是最后跑完的
+ *      通过文件（真机 GATE-R1 实证），该标记行同作边界、段内不做头归属；
+ *   2. 失败块内（上一 (pass)/(fail)/文件头边界以来、含 (fail) 行确认的那块）
+ *      的 `at <fn> (<绝对路径>.test.ts:<行>:<列>)` 栈帧与
+ *      `error: … from '<绝对路径>.test.ts'` 行：先暂存，块被 (fail) 行确认才收，
+ *      被 (pass) 行/文件头关块即弃——通过块内的栈帧一律不收。
+ * 摘不到（spawn 崩溃、非 bun 输出、整文件 import 崩而无 (fail) 行）返回空，
+ * 调用方回落泳道名。
  */
 export function extractFailedFiles(logText: string, limit = 10): string[] {
   const lines = logText.split('\n')
-  // 第一遍：文件头归属——(fail) 行归其上方最近的文件头行。头行是相对 cwd 的
-  // 路径（与清单同口径），优先收录；同时记下全部头行做后缀归一。
   const found: string[] = []
   const headerSeen = new Set<string>()
+  // 同一文件相对/绝对两种形态按路径后缀归一（绝对帧优先转成已见的相对头形态）。
+  const canonical = (file: string): string =>
+    [...headerSeen].find((h) => file === h || file.endsWith(`/${h}`)) ?? file
+  const seen = (file: string): boolean =>
+    found.some((f) => f === file || file.endsWith(`/${f}`) || f.endsWith(`/${file}`))
+  const collect = (file: string): void => {
+    if (found.length >= limit) return
+    const normalized = canonical(file)
+    if (!seen(normalized)) found.push(normalized)
+  }
   let currentFile: string | undefined
+  let pending: string[] = [] // 上一边界以来暂存的帧/from 文件，待 (fail) 行确认
+  let inFailBlock = false // (fail) 行已确认、下一边界之前的失败块
   for (const line of lines) {
     const trimmed = line.trim()
     const header = trimmed.match(/^(\S+\.test\.tsx?):$/)
     if (header) {
       currentFile = header[1]
       headerSeen.add(currentFile)
+      pending = []
+      inFailBlock = false
       continue
     }
-    if (/^\(fail\)\s/.test(trimmed) && currentFile && !found.includes(currentFile)) {
-      found.push(currentFile)
+    if (/^\(pass\)\s/.test(trimmed)) {
+      pending = []
+      inFailBlock = false
+      continue
     }
-  }
-  // 第二遍兜底：at 栈帧与 import 崩溃的 from 行（截断日志无文件头归属时才补）。
-  // 同一文件相对/绝对两种形态按路径后缀归一（绝对帧优先转成已见的相对头形态）。
-  const canonical = (file: string): string =>
-    [...headerSeen].find((h) => file === h || file.endsWith(`/${h}`)) ?? file
-  const seen = (file: string): boolean =>
-    found.some((f) => f === file || file.endsWith(`/${f}`) || f.endsWith(`/${file}`))
-  for (const line of lines) {
-    if (found.length >= limit) break
-    const trimmed = line.trim()
-    // 栈帧兼容两种形态：`at <fn> (<path>:L:C)` 与 `at <path>:L:C`
+    // chunk 末尾「N tests failed:」汇总段：段内 (fail) 行是整段重复，其上方
+    // 头是最后跑完的（通过）文件，头归属不可靠 → 清 currentFile 只留失败块。
+    if (/^\d+ tests? failed:$/.test(trimmed)) {
+      currentFile = undefined
+      pending = []
+      inFailBlock = false
+      continue
+    }
+    if (/^\(fail\)\s/.test(trimmed)) {
+      if (currentFile) collect(currentFile)
+      for (const file of pending) collect(file)
+      pending = []
+      inFailBlock = true
+      continue
+    }
+    // 栈帧兼容两种形态：`at <fn> (<path>:L:C)` 与 `at <path>:L:C`；
+    // from 行是 import 崩溃形态。块未被 (fail) 锚定时只暂存不收。
     const frame = trimmed.match(/at\s+(?:[^(]*\()?(\S+\.test\.tsx?):\d+:\d+\)?/)?.[1]
     const from = trimmed.match(/^error:.*from '(\S+\.test\.tsx?)'$/)?.[1]
     for (const file of [frame, from]) {
       if (!file) continue
-      const normalized = canonical(file)
-      if (!seen(normalized)) found.push(normalized)
+      if (inFailBlock) collect(file)
+      else if (!pending.includes(file)) pending.push(file)
     }
   }
   return found.slice(0, limit)
