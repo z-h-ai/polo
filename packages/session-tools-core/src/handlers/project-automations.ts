@@ -18,8 +18,9 @@
  * (`firstRunResult` / `firstRunNote`+`firstRunReason` / `firstRunPending`) so
  * the model relays it and the renderer pill shows the same story. The host's
  * `note` (an ending that is neither success nor failure — e.g. still
- * running) also relays through `firstRunNote`; when the attempt left no text
- * at all, a fallback note points the user at the run records.
+ * running) also relays through `firstRunNote`; when the attempt finished ok
+ * but left no text at all, a neutral RESULT sentence stands in for the empty
+ * result (A7/N1 — the note field stays 「没做成的原因」-only).
  */
 
 import type { SessionToolContext } from '../context.ts';
@@ -63,9 +64,9 @@ function resolveFacade(ctx: SessionToolContext): ProjectAutomationsFacade | null
  * `firstRunNote` also carries the host's `note` for endings that are
  * neither success nor failure — e.g. still running) and `firstRunPending`
  * (the conversation stopped waiting while the run was still going; the
- * outcome then lands in the task's run records). When the attempt left no
- * text at all, a fallback `firstRunNote` points the user at the run
- * records.
+ * outcome then lands in the task's run records). When the attempt finished
+ * ok with no text at all, a neutral sentence fills `firstRunResult` (A7/N1 —
+ * the note field stays 「没做成的原因」-only).
  */
 async function runFacadeOutcome(
   outcome: ProjectAutomationsToolOutcome,
@@ -95,9 +96,12 @@ async function runFacadeOutcome(
     if (outcome.firstRun.result) payload.firstRunResult = outcome.firstRun.result
     if (outcome.firstRun.reason) payload.firstRunReason = outcome.firstRun.reason
     if (outcome.firstRun.pending) payload.firstRunPending = outcome.firstRun.pending
-    // POO-503: the attempt ran but left no text behind (no result, no
-    // reason, not pending, no note) — give the pill (and the model) a
-    // fallback line instead of a silent field.
+    // POO-503 (审查 A7/N1): the attempt finished OK but left NO text behind
+    // (no result, no reason, not pending, no note) — the model gets a
+    // neutral sentence in the RESULT field, not the note (the note field is
+    // documented as 「没做成的原因」, so a finished run must not speak
+    // through it). 没做成一定告诉我 is untouched: a real failure always
+    // carries firstRunReason.
     if (
       outcome.firstRun.started
       && !outcome.firstRun.result
@@ -105,7 +109,7 @@ async function runFacadeOutcome(
       && !outcome.firstRun.pending
       && !outcome.firstRun.note
     ) {
-      payload.firstRunNote = '第一次已经跑完，具体内容在任务的运行记录里看'
+      payload.firstRunResult = '第一次跑完了，这次没有留下文字结果，具体内容在任务的运行记录里看'
     }
   }
   return successResponse(JSON.stringify(payload, null, 2))

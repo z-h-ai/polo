@@ -1284,7 +1284,7 @@ Call with no arguments to introspect your own session state.`,
 Use filters (status, label, search) to narrow results instead of fetching everything. Default limit is 20 sessions.
 Use get_session_info for full details on a specific session (list-then-detail pattern).`,
 
-  automations_create: `在当前项目里建一个自动任务（定时任务或触发任务）。用户在对话里说「每周一早上 9 点做周报」「以后会话打上『已完成』标签就把结论整理进周报」这类交办时调用。这个调用会等第一次试做结束才返回：返回里有 firstRunResult（第一次的结果全文，你要用普通消息带给用户）、firstRunReason 或 firstRunNote（没做成的原因，照实告诉用户，并说明任务本身已经设好）、firstRunPending（第一次还在做，告诉用户做完后在任务的运行记录里看）。不要请求确认；回执（时间和做什么，外加「现在先做第一份给你看」）要在调用这个工具之前先说出来。
+  automations_create: `在当前项目里建一个自动任务（定时任务或触发任务）。用户在对话里说「每周一早上 9 点做周报」「以后会话打上『已完成』标签就把结论整理进周报」这类交办时调用。这个调用会等第一次试做结束才返回：返回里有 firstRunStarted（第一次是否真的启动了：false 表示没启动，照实告诉用户原因，不要说已经在跑）、firstRunResult（第一次的结果全文，你要用普通消息带给用户；没有文字结果时会是一句中性说明，照着转述即可）、firstRunReason 或 firstRunNote（没做成的原因，照实告诉用户，并说明任务本身已经设好）、firstRunPending（第一次还在做，告诉用户做完后在任务的运行记录里看）。不要请求确认；回执（时间和做什么，外加「现在先做第一份给你看」）要在调用这个工具之前先说出来。
 
 - kind=scheduled（定时任务）必填 schedule：freq（daily/weekly/monthly）＋ time（"HH:mm"，北京时间）；weekly 要 weekdays（1=周一…7=周日），monthly 要 monthDay（1-31）。
 - kind=triggered（触发任务）必填 trigger：event=labelAdd 配 labelId（项目标签 id），event=sessionStatus 配 status（状态 id）。拿不准标签或状态的 id 时，先用可用的标签/状态工具或向用户要原始 id。

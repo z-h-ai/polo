@@ -156,7 +156,7 @@ describe('POO-498 project automations session tools', () => {
     expect(payload.firstRunReason).toBeUndefined()
   })
 
-  it('a first run that left no text at all gets the fallback firstRunNote (POO-503)', async () => {
+  it('a first run that finished ok with NO text gets a neutral RESULT sentence, not a note (POO-503 + A7/N1)', async () => {
     const facade: ProjectAutomationsFacade = {
       create: async () => ({
         ok: true,
@@ -169,10 +169,12 @@ describe('POO-498 project automations session tools', () => {
     expect(result.isError).toBe(false)
     const payload = JSON.parse(textOf(result))
     expect(payload.firstRunStarted).toBe(true)
-    expect(payload.firstRunResult).toBeUndefined()
     expect(payload.firstRunReason).toBeUndefined()
     expect(payload.firstRunPending).toBeUndefined()
-    expect(payload.firstRunNote).toBe('第一次已经跑完，具体内容在任务的运行记录里看')
+    // The neutral sentence lives in the RESULT field — the note field is
+    // documented as 「没做成的原因」, so a finished run must not speak there.
+    expect(payload.firstRunResult).toBe('第一次跑完了，这次没有留下文字结果，具体内容在任务的运行记录里看')
+    expect(payload.firstRunNote).toBeUndefined()
   })
 
   it('the host\'s note wins over the rejection reason in firstRunNote (POO-503)', async () => {
