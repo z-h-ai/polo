@@ -136,6 +136,14 @@ export interface Session {
   }
   /** When true, session is hidden from session list (e.g., mini edit sessions) */
   hidden?: boolean
+  /**
+   * Metadata for sessions created by automations. POO-498 S1-a: an
+   * `automationRunId` marks a PROJECT automation run session — it never rides
+   * the session list RPC (「所有会话」/labels/status surfaces filter it via
+   * `isSessionListable` + the hidden flag) while by-id reads (运行记录
+   * 「去看」) keep working. Legacy workspace automations omit the id.
+   */
+  triggeredBy?: { automationName?: string; event?: string; timestamp?: number; automationRunId?: string }
   /** Host experience that owns this session. */
   origin?: SessionOrigin
   /** Stable Edit Popover owner identity (fixed-length renderer hash) for popover-origin sessions. */
@@ -1058,6 +1066,11 @@ export interface NotificationNudgePayload {
   /** Session title for the toast's second line (「项目 · 对话」) — the
    *  renderer's session metadata may not hold this session yet. */
   sessionName?: string
+  /** POO-499 (PA-NOTIFY): set when the event is a project automation fact
+   *  (final failure / consecutive-failures pause) instead of a conversation
+   *  event — the toast's 去看看 opens THAT task's detail page (via the
+   *  `poloai:open-project-automation` pathway) instead of a session. */
+  automationId?: string
 }
 
 /** POO-468: one registry row the renderer pushes on session-metadata changes:

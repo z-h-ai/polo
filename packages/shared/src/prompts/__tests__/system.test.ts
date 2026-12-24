@@ -291,3 +291,67 @@ describe('POO-480 unit 8 — chunked output and finish-the-task guidance', () =>
     expect(mini).not.toContain(FINISH_BODY)
   })
 })
+
+describe('POO-503 项目自动任务（对话交办） section', () => {
+  const SECTION_HEADING = '## 项目自动任务（对话交办）'
+  const NEXT_HEADING = '## Diagrams and Visualization'
+  const PREV_HEADING = '## Session Self-Management'
+  // The copy lives inside the TS template — these five words must never
+  // appear in it (copy-deck rule for this section).
+  const FORBIDDEN_WORDS = ['自动化', '智能体', '事件触发', '资料库', '飞书']
+
+  /** Slice `text` from one `## Heading` up to the next `## ` heading. */
+  function sectionOf(text: string, heading: string): string {
+    const start = text.indexOf(heading)
+    expect(start, heading).toBeGreaterThanOrEqual(0)
+    const rest = text.slice(start)
+    const next = rest.slice(heading.length).search(/\n## /)
+    return next === -1 ? rest : rest.slice(0, next + heading.length)
+  }
+
+  it('exists by default and when projectAutomations is explicitly true', () => {
+    const def = getSystemPrompt(undefined, undefined, '/tmp/workspace', '/tmp/workspace')
+    expect(def).toContain(SECTION_HEADING)
+    const defSection = sectionOf(def, SECTION_HEADING)
+    expect(defSection).toContain('automations_create')
+    expect(defSection).toContain('先回执、再建任务')
+    expect(defSection).toContain('firstRunResult')
+
+    const on = getSystemPrompt(undefined, undefined, '/tmp/workspace', '/tmp/workspace', undefined, undefined, undefined, { projectAutomations: true })
+    expect(on).toContain(SECTION_HEADING)
+  })
+
+  it('vanishes entirely when projectAutomations is false — and the neighbours still join up', () => {
+    const off = getSystemPrompt(undefined, undefined, '/tmp/workspace', '/tmp/workspace', undefined, undefined, undefined, { projectAutomations: false })
+
+    expect(off).not.toContain(SECTION_HEADING)
+    expect(off).not.toContain('项目自动任务')
+    expect(off).not.toContain('automations_create')
+    expect(off).not.toContain('firstRunResult')
+    // The section before and after are both still present.
+    expect(off).toContain(PREV_HEADING)
+    expect(off).toContain(NEXT_HEADING)
+    // Seam check: the text between the previous section and Diagrams carries
+    // no leftover of the removed section (前后文衔接正常).
+    const seam = off.slice(off.indexOf(PREV_HEADING), off.indexOf(NEXT_HEADING))
+    expect(seam).not.toContain('交办')
+    expect(seam).not.toContain('定时任务')
+  })
+
+  it('the section body never uses the five forbidden words', () => {
+    const prompt = getSystemPrompt(undefined, undefined, '/tmp/workspace', '/tmp/workspace')
+    const section = sectionOf(prompt, SECTION_HEADING)
+    for (const word of FORBIDDEN_WORDS) {
+      expect(section, `forbidden word: ${word}`).not.toContain(word)
+    }
+  })
+
+  it('the compact variant keeps the same section (and drops it with projectAutomations:false)', () => {
+    const compactOn = getSystemPrompt(undefined, undefined, '/tmp/workspace', '/tmp/workspace', undefined, 'Polo AI Backend', false, { compact: true })
+    expect(compactOn).toContain(SECTION_HEADING)
+
+    const compactOff = getSystemPrompt(undefined, undefined, '/tmp/workspace', '/tmp/workspace', undefined, 'Polo AI Backend', false, { compact: true, projectAutomations: false })
+    expect(compactOff).not.toContain(SECTION_HEADING)
+    expect(compactOff).toContain(NEXT_HEADING)
+  })
+})

@@ -356,6 +356,14 @@ export interface SessionToolContext {
   getConnectorTools?: () => import('./connector-tools-types.ts').ConnectorToolsFacade | null;
 
   /**
+   * POO-498 (PA-CHAT): per-call project automations facade. Null/absent = the
+   * session is not a managed project conversation (or the host has no
+   * automations bridge) — the automations_* handlers fail closed. Read AT
+   * TOOL-CALL TIME so a session leaving its project scope stops resolving.
+   */
+  getProjectAutomations?: () => import('./project-automations-types.ts').ProjectAutomationsFacade | null;
+
+  /**
    * POO-361: invoked when a session tool rejects its arguments (strict
    * validation after UI-metadata stripping). Observability only — the
    * handler still returns the readable error to the model itself, and a

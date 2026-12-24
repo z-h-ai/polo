@@ -397,3 +397,70 @@ describe('AdminClient read retry budget (POO-382 PFR-46)', () => {
     expect(fetchCalls[0]!.url).toBe('https://admin.example.com/api/auth/refresh');
   });
 });
+
+/**
+ * POO-496 B2 — the instance-level `noRetryErrorCodes` exclusion: a DETERMINISTIC
+ * configuration state the admin answers with a dedicated machine code
+ * (`pc_feature_disabled` — the whole deployment's project-context routes answer
+ * it) must surface after ONE attempt, not burn the read-retry budget. Genuine
+ * transients keep every existing rule: `pc_library_not_ready` (a real
+ * library-organizing 503), plain 5xx, TIMEOUT/NETWORK_ERROR, 429.
+ */
+describe('AdminClient noRetryErrorCodes (POO-496 B2)', () => {
+  it('a GET 503 whose body carries pc_feature_disabled is NOT retried — exactly one call', async () => {
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      recordFetch(input, init);
+      return json({ error: { code: 'pc_feature_disabled', message: 'feature off' } }, 503);
+    }) as unknown as typeof globalThis.fetch;
+
+    const client = new AdminClient('https://admin.example.com', {
+      // A small budget pins the attempt count on the red side too: without the
+      // exclusion this 5xx rides the status rule into 4 attempts.
+      retryBudgetMs: 6_500,
+      noRetryErrorCodes: ['pc_feature_disabled'],
+    });
+    const rejection = await rejectionOf(client.listOrganizations('access-token'));
+    expect(rejection).toBeInstanceOf(AdminError);
+    expect((rejection as AdminError).errorCode).toBe('pc_feature_disabled');
+    expect((rejection as AdminError).status).toBe(503);
+    expect(fetchCalls.length).toBe(1);
+  });
+
+  it('pc_library_not_ready is STILL retried while noRetryErrorCodes is configured', async () => {
+    let attempts = 0;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      recordFetch(input, init);
+      attempts += 1;
+      if (attempts === 1) {
+        return json({ error: { code: 'pc_library_not_ready', message: 'organizing' } }, 503);
+      }
+      return json(ORGANIZATIONS_OK);
+    }) as unknown as typeof globalThis.fetch;
+
+    const client = new AdminClient('https://admin.example.com', {
+      retryBudgetMs: 24_000,
+      noRetryErrorCodes: ['pc_feature_disabled'],
+    });
+    const result = await client.listOrganizations('access-token');
+    expect(result.organizations).toEqual([]);
+    expect(attempts).toBe(2);
+  });
+
+  it('a plain body-coded-fallback 5xx still retries — only the configured codes are excluded', async () => {
+    let attempts = 0;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      recordFetch(input, init);
+      attempts += 1;
+      if (attempts <= 2) return json({ message: 'gateway exploded' }, 503);
+      return json(ORGANIZATIONS_OK);
+    }) as unknown as typeof globalThis.fetch;
+
+    const client = new AdminClient('https://admin.example.com', {
+      retryBudgetMs: 6_500,
+      noRetryErrorCodes: ['pc_feature_disabled'],
+    });
+    const result = await client.listOrganizations('access-token');
+    expect(result.organizations).toEqual([]);
+    expect(attempts).toBe(3);
+  });
+});

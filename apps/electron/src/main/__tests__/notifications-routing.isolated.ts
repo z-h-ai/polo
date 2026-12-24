@@ -37,10 +37,15 @@ mock.module('@polo-ai/shared/config/storage', () => ({
 // chosen rather than the translation text.
 mock.module('@polo-ai/shared/i18n', () => ({
   i18n: {
-    t: (key: string, opts?: Record<string, unknown>) =>
-      opts && typeof opts === 'object' && 'summary' in opts
-        ? `${key}:${String((opts as { summary: unknown }).summary)}`
-        : key,
+    t: (key: string, opts?: Record<string, unknown>) => {
+      if (!opts || typeof opts !== 'object') return key
+      if ('summary' in opts) return `${key}:${String(opts.summary)}`
+      // POO-499: the automation copy keys interpolate the task name (title)
+      // and the makeup wall times (body) — pin WHICH copy got chosen.
+      if ('name' in opts) return `${key}:${String(opts.name)}`
+      if ('missedTime' in opts) return `${key}:${String(opts.missedTime)}->${String(opts.makeupTime)}`
+      return key
+    },
     changeLanguage: () => {},
   },
 }))
@@ -655,5 +660,180 @@ describe('targetless notification click routing (POO-391 U2)', () => {
 
     expect(restoreCalls.length).toBe(1)
     expect(focusCalls).toBe(1)
+  })
+})
+
+// ── POO-499 (PA-NOTIFY): the automation branch of the reminder decision ──
+describe('automation event decision table (POO-499)', () => {
+  const makeWindow = (webContentsId: number) => ({
+    isDestroyed: () => false,
+    isMinimized: () => false,
+    restore: () => {},
+    focus: () => {},
+    webContents: { id: webContentsId, isDestroyed: () => false },
+  })
+
+  const baseEvent = (overrides: Partial<Record<string, unknown>> = {}) => ({
+    kind: 'runFailed',
+    automationId: '11111111-1111-4111-8111-111111111111',
+    automationName: '经营周报',
+    projectId: 'prj_notify',
+    reason: '登录信息过期了，需要你重新登录',
+    ...overrides,
+  }) as never
+
+  beforeEach(async () => {
+    focusedWindow = null
+    const decider = await import('../notification-decider')
+    decider.resetSessionDisplayNamesForTest()
+  })
+
+  it('no focused window → the system notification, titled with the task name', async () => {
+    const notifications = await import('../notifications')
+    const decider = await import('../notification-decider')
+    const pushed: unknown[] = []
+    notifications.setNotificationEventSink(((channel: string) => { pushed.push(channel) }) as any)
+
+    decider.decideAutomationEvent(baseEvent())
+
+    expect(createdNotifications.length).toBe(1)
+    expect(createdNotifications[0]!.title).toBe('notifications.automation.title:经营周报')
+    expect(createdNotifications[0]!.body).toBe('notifications.automation.failed:登录信息过期了，需要你重新登录')
+    expect(pushed.length).toBe(0)
+  })
+
+  it('Polo focused + final failure → the in-app nudge ONLY, carrying the automationId', async () => {
+    const notifications = await import('../notifications')
+    const decider = await import('../notification-decider')
+    const pushed: Array<{ channel: string; target: unknown; args: unknown[] }> = []
+    notifications.setNotificationEventSink(((channel: string, target: unknown, ...args: unknown[]) => {
+      pushed.push({ channel, target, args })
+    }) as any, (wcId: number) => wcId === 11 ? 'client-11' : undefined)
+    focusedWindow = makeWindow(11) as never
+
+    decider.decideAutomationEvent(baseEvent({ sessionId: 'sess-9', workspaceId: 'ws-9' }))
+
+    expect(createdNotifications.length).toBe(0)
+    expect(pushed.length).toBe(1)
+    expect(pushed[0]!.channel).toBe(RPC_CHANNELS.notification.NUDGE)
+    expect(pushed[0]!.target).toEqual({ to: 'client', clientId: 'client-11' })
+    const payload = pushed[0]!.args[0] as { kind: string; title: string; body: string; automationId?: string; sessionId: string }
+    expect(payload.kind).toBe('failed')
+    expect(payload.title).toBe('notifications.automation.title:经营周报')
+    expect(payload.body).toBe('notifications.automation.failed:登录信息过期了，需要你重新登录')
+    expect(payload.automationId).toBe('11111111-1111-4111-8111-111111111111')
+    expect(payload.sessionId).toBe('sess-9')
+  })
+
+  it('Polo focused + consecutive-failures pause → the nudge speaks the pause sentence', async () => {
+    const notifications = await import('../notifications')
+    const decider = await import('../notification-decider')
+    const pushed: Array<{ channel: string; target: unknown; args: unknown[] }> = []
+    notifications.setNotificationEventSink(((channel: string, target: unknown, ...args: unknown[]) => {
+      pushed.push({ channel, target, args })
+    }) as any)
+    focusedWindow = makeWindow(11) as never
+
+    decider.decideAutomationEvent(baseEvent({ kind: 'paused', reason: undefined }))
+
+    expect(createdNotifications.length).toBe(0)
+    expect(pushed.length).toBe(1)
+    const payload = pushed[0]!.args[0] as { kind: string; body: string; automationId?: string }
+    expect(payload.kind).toBe('failed')
+    expect(payload.body).toBe('notifications.automation.paused')
+    expect(payload.automationId).toBe('11111111-1111-4111-8111-111111111111')
+  })
+
+  // ── POO-504 C3: the run is holding on an unanswered authorization ──
+  it('waiting + no focused window → the system notification, task-titled, with the run session as the click target', async () => {
+    const notifications = await import('../notifications')
+    const decider = await import('../notification-decider')
+    const pushed: unknown[] = []
+    notifications.setNotificationEventSink(((channel: string) => { pushed.push(channel) }) as any)
+
+    decider.decideAutomationEvent(baseEvent({ kind: 'waiting', reason: undefined, sessionId: 'sess-run-wait' }))
+
+    expect(createdNotifications.length).toBe(1)
+    expect(createdNotifications[0]!.title).toBe('notifications.automation.title:经营周报')
+    expect(createdNotifications[0]!.body).toBe('notifications.automation.waiting')
+    expect(pushed.length).toBe(0)
+  })
+
+  it('waiting + Polo focused → the in-app 等你处理 nudge (needs accent, carries the run session)', async () => {
+    const notifications = await import('../notifications')
+    const decider = await import('../notification-decider')
+    const pushed: Array<{ channel: string; target: unknown; args: unknown[] }> = []
+    notifications.setNotificationEventSink(((channel: string, target: unknown, ...args: unknown[]) => {
+      pushed.push({ channel, target, args })
+    }) as any, (wcId: number) => wcId === 11 ? 'client-11' : undefined)
+    focusedWindow = makeWindow(11) as never
+
+    decider.decideAutomationEvent(baseEvent({ kind: 'waiting', reason: undefined, sessionId: 'sess-run-wait' }))
+
+    expect(createdNotifications.length).toBe(0)
+    expect(pushed.length).toBe(1)
+    const payload = pushed[0]!.args[0] as { kind: string; body: string; automationId?: string; sessionId: string }
+    expect(payload.kind).toBe('needs')
+    expect(payload.body).toBe('notifications.automation.waiting')
+    expect(payload.automationId).toBe('11111111-1111-4111-8111-111111111111')
+    expect(payload.sessionId).toBe('sess-run-wait')
+  })
+
+  it('a makeup START never nudges a focused Polo (informational — N5-B posture)', async () => {
+    const notifications = await import('../notifications')
+    const decider = await import('../notification-decider')
+    const pushed: unknown[] = []
+    notifications.setNotificationEventSink(((channel: string) => { pushed.push(channel) }) as any)
+    focusedWindow = makeWindow(11) as never
+
+    decider.decideAutomationEvent(baseEvent({ kind: 'makeup', reason: undefined, missedTime: '9:00', makeupTime: '13:05' }))
+
+    expect(createdNotifications.length).toBe(0)
+    expect(pushed.length).toBe(0)
+  })
+
+  it('a makeup with no focused window still gets the system notification', async () => {
+    const notifications = await import('../notifications')
+    const decider = await import('../notification-decider')
+    notifications.setNotificationEventSink((() => {}) as any)
+
+    decider.decideAutomationEvent(baseEvent({ kind: 'makeup', reason: undefined, missedTime: '9:00', makeupTime: '13:05' }))
+
+    expect(createdNotifications.length).toBe(1)
+    expect(createdNotifications[0]!.body).toBe('notifications.automation.makeup:9:00->13:05')
+  })
+
+  it('the master switch gates BOTH automation channels', async () => {
+    const notifications = await import('../notifications')
+    const decider = await import('../notification-decider')
+    const pushed: unknown[] = []
+    notifications.setNotificationEventSink(((channel: string) => { pushed.push(channel) }) as any)
+    notificationConfig.enabled = false
+    focusedWindow = makeWindow(11) as never
+    decider.decideAutomationEvent(baseEvent())
+    expect(createdNotifications.length).toBe(0)
+    expect(pushed.length).toBe(0)
+
+    focusedWindow = null
+    decider.decideAutomationEvent(baseEvent())
+    expect(createdNotifications.length).toBe(0)
+  })
+
+  it('POO_AI_HEADLESS short-circuits the automation decider entirely', async () => {
+    const notifications = await import('../notifications')
+    const decider = await import('../notification-decider')
+    notifications.setNotificationEventSink((() => {}) as any)
+    focusedWindow = makeWindow(11) as never
+    const previousHeadless = process.env.POLO_AI_HEADLESS
+    process.env.POLO_AI_HEADLESS = '1'
+    try {
+      decider.decideAutomationEvent(baseEvent())
+      focusedWindow = null
+      decider.decideAutomationEvent(baseEvent())
+    } finally {
+      if (previousHeadless === undefined) delete process.env.POLO_AI_HEADLESS
+      else process.env.POLO_AI_HEADLESS = previousHeadless
+    }
+    expect(createdNotifications.length).toBe(0)
   })
 })

@@ -112,6 +112,13 @@ export interface SessionScopedToolCallbacks {
   getConnectorTools?: () => import('@polo-ai/session-tools-core').ConnectorToolsFacade | null;
 
   /**
+   * POO-498 (PA-CHAT): per-call project automations facade, registered by the
+   * host (SessionManager). Read by the automations_* handlers AT TOOL-CALL
+   * TIME. Null/absent = not a managed project conversation — fail closed.
+   */
+  getProjectAutomationsFn?: () => import('@polo-ai/session-tools-core').ProjectAutomationsFacade | null;
+
+  /**
    * Agent-native LLM query callback for call_llm tool (OAuth path).
    * Each agent backend sets this to its own queryLlm implementation.
    */
@@ -468,6 +475,16 @@ export function unregisterAllSessionScopedToolCallbacks(sessionId: string): void
  */
 export function getSessionScopedToolCallbacks(sessionId: string): SessionScopedToolCallbacks | undefined {
   return sessionScopedToolCallbackRegistry.get(sessionId);
+}
+
+/**
+ * POO-503: the automations_* tools and their prompt guidance exist only
+ * where the host stamped a delegation facade. An automation-run conversation
+ * (and anything spawned from it) never gets one, so the tools are absent
+ * from its tool list instead of visible-but-refusing.
+ */
+export function sessionAllowsProjectAutomations(sessionId: string): boolean {
+  return typeof getSessionScopedToolCallbacks(sessionId)?.getProjectAutomationsFn === 'function'
 }
 
 /**

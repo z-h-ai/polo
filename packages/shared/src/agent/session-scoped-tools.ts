@@ -36,6 +36,10 @@ import {
   buildRenderUiToolDescription,
   // POO-361: metadata-key tolerance shared by both backends.
   stripUndeclaredPoloAiMetadata,
+  // POO-498 (PA-CHAT): the project automations shared handlers.
+  handleAutomationsCreate,
+  handleAutomationsUpdate,
+  handleAutomationsSetEnabled,
   // Types
   type ToolResult,
   type AuthRequest,
@@ -83,7 +87,7 @@ export {
 } from './session-scoped-tool-callback-registry.ts';
 
 // Local imports for use within this file's factory function
-import { getSessionScopedToolCallbacks } from './session-scoped-tool-callback-registry.ts';
+import { getSessionScopedToolCallbacks, sessionAllowsProjectAutomations } from './session-scoped-tool-callback-registry.ts';
 import { attachSessionSelfManagementBindings } from './session-self-management-bindings.ts';
 
 /** Backend-executed session tools currently supported by the Claude adapter layer. */
@@ -103,6 +107,14 @@ export const CLAUDE_BACKEND_SESSION_TOOL_NAMES = new Set<string>([
   'polo_image_generate',
   'polo_image_batch',
   'polo_publish_airdrop',
+  // POO-498 (PA-CHAT): the project automations tools — executed in-process by
+  // the shared handlers (handlers/project-automations.ts); the context
+  // resolves the SessionManager-stamped facade via the self-management
+  // bindings. The canonical registry declares them as backend tools, so the
+  // parity guard requires these names here.
+  'automations_create',
+  'automations_update',
+  'automations_set_enabled',
 ]);
 
 /**
@@ -220,6 +232,50 @@ export function cleanupSessionScopedTools(sessionId: string): void {
 }
 
 // ============================================================
+// POO-503: automations visibility derivation + cache key (pure, exported for
+// tests — the derivation and the key it feeds were previously untestable:
+// the SDK MCP server re-registers every tool per instance, so a cached or
+// rebuilt toolset is not observable through the returned server).
+// ============================================================
+
+/**
+ * The automations_* tools ride the delegation-facade fact — an explicit
+ * option wins; otherwise the callback registry is the single source of truth.
+ */
+export function deriveSessionAllowProjectAutomations(
+  explicit: boolean | undefined,
+  sessionId: string,
+): boolean {
+  return explicit ?? sessionAllowsProjectAutomations(sessionId);
+}
+
+/** Everything the session tools cache key is built from. */
+export interface SessionScopedToolsCacheKeyParts {
+  sessionId: string;
+  sessionPath: string;
+  allowRequestUserInput: boolean;
+  allowRenderUi: boolean;
+  allowGenerateApp: boolean;
+  allowGoalUpdate: boolean;
+  allowProjectContext: boolean;
+  allowFeishuConnectorTools: boolean;
+  allowFolderConnectorTools: boolean;
+  allowDingtalkConnectorTools: boolean;
+  allowWecomConnectorTools: boolean;
+  projectFilesWritable: boolean;
+  allowFileEditAt: boolean;
+  allowProjectAutomations: boolean;
+  allowHostTools: boolean;
+  /** Catalog signature — a catalog change must rebuild the toolset. */
+  renderUiCatalogKey: string;
+}
+
+/** The session tools cache key (pure; byte-identical to the inline template). */
+export function sessionScopedToolsCacheKey(parts: SessionScopedToolsCacheKeyParts): string {
+  return `${parts.sessionId}::${parts.sessionPath}::rui-${parts.allowRequestUserInput ? '1' : '0'}::gui-${parts.allowRenderUi ? '1' : '0'}::gap-${parts.allowGenerateApp ? '1' : '0'}::goal-${parts.allowGoalUpdate ? '1' : '0'}::pctx-${parts.allowProjectContext ? '1' : '0'}::cntf-${parts.allowFeishuConnectorTools ? '1' : '0'}::cntd-${parts.allowFolderConnectorTools ? '1' : '0'}::cntdk-${parts.allowDingtalkConnectorTools ? '1' : '0'}::cntw-${parts.allowWecomConnectorTools ? '1' : '0'}::pfw-${parts.projectFilesWritable ? '1' : '0'}::fea-${parts.allowFileEditAt ? '1' : '0'}::pa-${parts.allowProjectAutomations ? '1' : '0'}::host-${parts.allowHostTools ? '1' : '0'}::cat-${parts.renderUiCatalogKey}`;
+}
+
+// ============================================================
 // Tool Descriptions (base from registry + Claude-specific DOC_REFS)
 // ============================================================
 
@@ -307,6 +363,17 @@ export interface SessionScopedToolsOptions {
    */
   allowFileEditAt?: boolean;
   /**
+   * POO-503: register the automations_* tools (automations_create /
+   * automations_update / automations_set_enabled). BOTH production callers
+   * (this factory and PiAgent.buildSessionToolDefs) pass the value derived
+   * from the callback registry (deriveSessionAllowProjectAutomations), so
+   * the derive-if-omitted behavior effectively only covers hosts that pass
+   * nothing — for them a session without a registry record now goes
+   * INVISIBLE (no facade → no tools) rather than visible-but-refusing.
+   * Participates in the cache key.
+   */
+  allowProjectAutomations?: boolean;
+  /**
    * POO-205 C5-fix (§5 X7): the session's ACTUAL store directory (a project
    * session's `project-sessions/<projectId>/sessions/<id>`). Forwarded to the
    * tool context verbatim so generate_app artifacts land beside the session's
@@ -350,6 +417,10 @@ export function getSessionScopedTools(
   const projectFilesWritable = options?.projectFilesWritable ?? true;
   // POO-450 (U6): the file-editor tools' per-turn armed flag (cache key part).
   const allowFileEditAt = options?.allowFileEditAt ?? false;
+  // POO-503: the automations_* tools ride the delegation-facade fact —
+  // present only where the host stamped a facade. An explicit option wins;
+  // otherwise the callback registry is the single source of truth.
+  const allowProjectAutomations = deriveSessionAllowProjectAutomations(options?.allowProjectAutomations, sessionId);
   // POO-286: main-assistant host tools (polo_image_generate / polo_image_batch
   // / polo_publish_airdrop) are visible only when the desktop host installed
   // the executor. Process-level static (plan D1/D16) — NOT a per-turn option,
@@ -359,7 +430,24 @@ export function getSessionScopedTools(
   // Catalog signature in the cache key: a catalog change (third-party install)
   // must rebuild the toolset so render_ui's description reflects it.
   const renderUiCatalogKey = renderUiCatalog.map(d => d.type).join(',');
-  const cacheKey = `${sessionId}::${sessionPath}::rui-${allowRequestUserInput ? '1' : '0'}::gui-${allowRenderUi ? '1' : '0'}::gap-${allowGenerateApp ? '1' : '0'}::goal-${allowGoalUpdate ? '1' : '0'}::pctx-${allowProjectContext ? '1' : '0'}::cntf-${allowFeishuConnectorTools ? '1' : '0'}::cntd-${allowFolderConnectorTools ? '1' : '0'}::cntdk-${allowDingtalkConnectorTools ? '1' : '0'}::cntw-${allowWecomConnectorTools ? '1' : '0'}::pfw-${projectFilesWritable ? '1' : '0'}::fea-${allowFileEditAt ? '1' : '0'}::host-${allowHostTools ? '1' : '0'}::cat-${renderUiCatalogKey}`;
+  const cacheKey = sessionScopedToolsCacheKey({
+    sessionId,
+    sessionPath,
+    allowRequestUserInput,
+    allowRenderUi,
+    allowGenerateApp,
+    allowGoalUpdate,
+    allowProjectContext,
+    allowFeishuConnectorTools,
+    allowFolderConnectorTools,
+    allowDingtalkConnectorTools,
+    allowWecomConnectorTools,
+    projectFilesWritable,
+    allowFileEditAt,
+    allowProjectAutomations,
+    allowHostTools,
+    renderUiCatalogKey,
+  });
 
   // Return cached tools if available, but always create a fresh MCP server wrapper
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -474,6 +562,7 @@ export function getSessionScopedTools(
       allowDingtalkConnectorTools,
       allowWecomConnectorTools,
       projectFilesWritable,
+      allowProjectAutomations,
       allowHostTools,
     })
       .filter(def => def.handler !== null) // Skip backend-specific tools (call_llm)
@@ -546,6 +635,38 @@ export function getSessionScopedTools(
         if (hostDef) {
           tools.push(registerHostTool(hostToolName, hostDef.inputSchema.shape));
         }
+      }
+    }
+
+    // POO-498 (PA-CHAT): the project automations tools — backend-mode defs
+    // with SHARED handlers in session-tools-core. The handler reads the
+    // facade off the shared ctx (the self-management bindings resolve it
+    // from the callback registry at call time), so a non-project session
+    // fails closed with plain words. POO-503 review fix: registration now
+    // follows the SAME derived gate as the def list above — these three
+    // defs carry `handler: null` in the registry, so the `handler !== null`
+    // filter never excluded them and the loop below used to register them
+    // unconditionally. A session without the delegation facade (an
+    // automation-run conversation and its spawn tree) now fails INVISIBLE
+    // (the tools are not in its toolset at all), matching the Pi surface.
+    if (allowProjectAutomations) {
+      const automationsHandlerByName: Record<string, (ctx: import('@polo-ai/session-tools-core').SessionToolContext, args: never) => Promise<ToolResult>> = {
+        automations_create: handleAutomationsCreate,
+        automations_update: handleAutomationsUpdate,
+        automations_set_enabled: handleAutomationsSetEnabled,
+      };
+      for (const [automationsName, automationsHandler] of Object.entries(automationsHandlerByName)) {
+        const automationsDef = SESSION_TOOL_REGISTRY.get(automationsName);
+        if (!automationsDef) continue;
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const automationsSchema = automationsDef.inputSchema.shape as any;
+        const declaredKeys = Object.keys(automationsSchema) as readonly string[];
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        tools.push(tool(automationsName, automationsDef.description, automationsSchema, async (args: any) => {
+          const cleanArgs = stripUndeclaredPoloAiMetadata(args ?? {}, declaredKeys);
+          const result = await automationsHandler(ctx, cleanArgs as never);
+          return convertResult(result);
+        }));
       }
     }
 

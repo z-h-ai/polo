@@ -30,8 +30,10 @@ import { cn } from '@/lib/utils'
 const NUDGE_DURATION_MS = 5000
 
 /** One toast id per conversation+event — a repeat of the SAME event replaces
- *  its predecessor instead of stacking (一个对话只占一条). */
+ *  its predecessor instead of stacking (一个对话只占一条). POO-499: automation
+ *  facts dedupe per TASK (their sessionId is empty). */
 function nudgeToastId(payload: NotificationNudgePayload): string {
+  if (payload.automationId) return `notification-nudge-task-${payload.automationId}-${payload.kind}`
   return `notification-nudge-${payload.sessionId}-${payload.messageId ?? payload.kind}`
 }
 
@@ -53,10 +55,13 @@ export function NotificationNudgeToast({
   // N1: line 2 is 「项目 · 对话」 — title is the project name when the
   // registry had one (the main process already fell back to the session name
   // when it did not). Without a distinguishable conversation name, show one
-  // label only.
-  const line2 = payload.title && sessionName && payload.title !== sessionName
-    ? `${payload.title} · ${sessionName}`
-    : (payload.title || sessionName)
+  // label only. POO-499: an automation fact has no conversation — line 2 is
+  // the task title itself (「自动任务：{{name}}」).
+  const line2 = payload.automationId
+    ? payload.title
+    : payload.title && sessionName && payload.title !== sessionName
+      ? `${payload.title} · ${sessionName}`
+      : (payload.title || sessionName)
 
   return (
     <div
@@ -120,6 +125,15 @@ export function showNotificationNudgeToast(
         payload={payload}
         onOpen={() => {
           toast.dismiss(t)
+          // POO-499: an automation fact opens THAT task's detail page through
+          // the PA-UI pathway (AppShell listens for this window event). A
+          // conversation event keeps the session deep link (unchanged path).
+          if (payload.automationId) {
+            window.dispatchEvent(new CustomEvent('poloai:open-project-automation', {
+              detail: { automationId: payload.automationId },
+            }))
+            return
+          }
           onOpenSession(payload.sessionId, payload.messageId)
         }}
         onClose={() => toast.dismiss(t)}

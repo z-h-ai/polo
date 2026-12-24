@@ -9,7 +9,8 @@ import {
   writeSessionJsonl,
 } from '@polo-ai/shared/sessions'
 import { isErrorCode, SESSION_PROJECT_ERROR_MESSAGES } from '@polo-ai/shared/protocol'
-import { createManagedSession, SessionManager } from './SessionManager.ts'
+import { createManagedSession, isAutomationInitiated, managedToSession, SessionManager } from './SessionManager.ts'
+import { isSessionListable } from '../handlers/rpc/sessions'
 import { assertSessionProjectBinding, resolveSessionProjectBinding } from './session-project-binding'
 import {
   resetProductSpaceExecutionRegistryForTests,
@@ -390,6 +391,16 @@ describe('session project-boundary guards (POO-205 C6)', () => {
   })
 
   describe('spawn_session project inheritance', () => {
+    /** The shared spawn call: stubs sendMessage (the agent turn is not under
+     * test) and drives the ONE guarded spawn implementation directly. */
+    async function spawnChild(parentId: string, name: string): Promise<{ sessionId: string }> {
+      ;(sm as unknown as { sendMessage: (...args: unknown[]) => Promise<unknown> }).sendMessage = async () => {}
+      const spawn = (sm as unknown as {
+        spawnSessionFromManagedAgent(m: ManagedRecord, request: { name?: string; prompt?: string }): Promise<{ sessionId: string }>
+      }).spawnSessionFromManagedAgent
+      return spawn.call(sm, managedById(parentId), { name, prompt: 'go' })
+    }
+
     it('a spawned child inherits the parent project binding/context and lands in the project store', async () => {
       setRuntimeActiveProductSpace(enterpriseSpaceId, 'enterprise')
       seedManaged({
@@ -397,16 +408,87 @@ describe('session project-boundary guards (POO-205 C6)', () => {
         projectId: 'proj-a',
         projectContext: { name: 'Project A', purpose: 'ops' },
       })
-      ;(sm as unknown as { sendMessage: (...args: unknown[]) => Promise<unknown> }).sendMessage = async () => {}
-      const spawn = (sm as unknown as {
-        spawnSessionFromManagedAgent(m: ManagedRecord, request: { name?: string; prompt?: string }): Promise<{ sessionId: string }>
-      }).spawnSessionFromManagedAgent
-      const result = await spawn.call(sm, managedById('parent'), { name: 'child', prompt: 'go' })
+      const result = await spawnChild('parent', 'child')
       const child = managedById(result.sessionId)
       expect(child.projectId).toBe('proj-a')
       expect(child.projectContext?.name).toBe('Project A')
       expect(child.projectContext?.purpose).toBe('ops')
       expect(existsSync(getSessionFilePath(storeRootFor('proj-a'), result.sessionId))).toBe(true)
+    })
+
+    it('POO-503: a child spawned by an automation-run session inherits hidden + the automation source but NOT the run identity, and gets no facade', async () => {
+      setRuntimeActiveProductSpace(enterpriseSpaceId, 'enterprise')
+      const parent = seedManaged({
+        id: 'run-parent',
+        projectId: 'proj-a',
+        projectContext: { name: 'Project A', purpose: 'ops' },
+      })
+      parent.triggeredBy = { automationName: 'weekly report', timestamp: Date.now(), automationRunId: 'pa-run-77' }
+      parent.hidden = true
+
+      const result = await spawnChild('run-parent', 'run-child')
+      const child = managedById(result.sessionId)
+      // hidden rides createSession (POO-498 S1-a): the run's child stays out
+      // of the session list too.
+      expect(child.hidden).toBe(true)
+      // The source mark (POO-503): still the automation talking — but the run
+      // identity stays with the run's OWN session, which settles the run.
+      expect(child.triggeredBy?.automationName).toBe('weekly report')
+      expect(child.triggeredBy?.automationRunId).toBeUndefined()
+      expect(isAutomationInitiated(child)).toBe(true)
+      // The invariant: an automation-initiated conversation never delegates.
+      expect(toolCallbacks(result.sessionId).getProjectAutomationsFn).toBeUndefined()
+      // Same project store as the parent (existing inheritance unchanged).
+      expect(existsSync(getSessionFilePath(storeRootFor('proj-a'), result.sessionId))).toBe(true)
+    })
+
+    it('a legacy workspace automation parent (no automationRunId) also passes the source mark down (POO-503 H1)', async () => {
+      setRuntimeActiveProductSpace(enterpriseSpaceId, 'enterprise')
+      const parent = seedManaged({ id: 'legacy-parent', projectId: 'proj-a' })
+      parent.triggeredBy = { automationName: 'nightly', timestamp: Date.now() }
+
+      const result = await spawnChild('legacy-parent', 'legacy-child')
+      const child = managedById(result.sessionId)
+      // The mark rides any automation-initiated conversation (the product
+      // decision): the child is still the automation talking. It stays NOT
+      // hidden (only project-automation run sessions hide) — legacy children
+      // were never in a project and held no facade anyway, so the only
+      // behavioral addition is 「不做 AI 起标题」.
+      expect(child.triggeredBy?.automationName).toBe('nightly')
+      expect(child.triggeredBy?.automationRunId).toBeUndefined()
+      expect(isAutomationInitiated(child)).toBe(true)
+      expect(child.hidden).toBeFalsy()
+      // The invariant covers it: no automations facade.
+      expect(toolCallbacks(result.sessionId).getProjectAutomationsFn).toBeUndefined()
+    })
+
+    it('POO-503 H1: a grandchild of a run session inherits the source mark too — hidden, no runId, no facade', async () => {
+      setRuntimeActiveProductSpace(enterpriseSpaceId, 'enterprise')
+      const runSession = seedManaged({
+        id: 'run-root',
+        projectId: 'proj-a',
+        projectContext: { name: 'Project A', purpose: 'ops' },
+      })
+      runSession.triggeredBy = { automationName: 'weekly report', timestamp: Date.now(), automationRunId: 'pa-run-91' }
+      runSession.hidden = true
+
+      // run session → child → grandchild: the OLD condition keyed the
+      // inheritance on automationRunId, which the inherited mark does NOT
+      // carry — the grandchild escaped every gate (12-24 E2E recursion).
+      const child = managedById((await spawnChild('run-root', 'run-child')).sessionId)
+      expect(child.triggeredBy?.automationName).toBe('weekly report')
+      expect(child.triggeredBy?.automationRunId).toBeUndefined()
+
+      const grandchild = managedById((await spawnChild(child.id, 'run-grandchild')).sessionId)
+      expect(grandchild.hidden).toBe(true)
+      expect(grandchild.triggeredBy?.automationName).toBe('weekly report')
+      expect(grandchild.triggeredBy?.automationRunId).toBeUndefined()
+      expect(isAutomationInitiated(grandchild)).toBe(true)
+      // The invariant: three levels deep, still no delegating facade — and
+      // (getSessionContext's automationInitiated) never a trigger source.
+      expect(toolCallbacks(grandchild.id).getProjectAutomationsFn).toBeUndefined()
+      // Same project store end to end.
+      expect(existsSync(getSessionFilePath(storeRootFor('proj-a'), grandchild.id))).toBe(true)
     })
   })
 
@@ -564,6 +646,121 @@ describe('session project-boundary guards (POO-205 C6)', () => {
       expect(resolveSessionProjectBinding({ hasCommittedProductSpace: true, activeSpaceKind: 'personal', projectId: 'p' })).toBe('p')
       expect(resolveSessionProjectBinding({ hasCommittedProductSpace: true, activeSpaceKind: 'personal', projectId: null })).toBeUndefined()
       expect(resolveSessionProjectBinding({ hasCommittedProductSpace: false, activeSpaceKind: null, projectId: 'p' })).toBeUndefined()
+    })
+  })
+
+  // -------------------------------------------------------------------------
+  // POO-498 (PA-CHAT): S1-a run-session hiding + the automations_* facade
+  // -------------------------------------------------------------------------
+
+  describe('POO-498 S1-a + automations facade', () => {
+    it('a project automation run session (automationRunId) is hidden and unlistable, but still readable by id', async () => {
+      setRuntimeActiveProductSpace(enterpriseSpaceId, 'enterprise')
+      const runSession = seedManaged({ id: 'pa-run-1', projectId: 'proj-a' })
+      runSession.triggeredBy = { automationName: 'weekly report', timestamp: Date.now(), automationRunId: 'pa-run-x' }
+      runSession.hidden = true
+      seedManaged({ id: 'pa-visible', projectId: 'proj-a' })
+
+      // The list RPC contract: run sessions never ride the list.
+      const listed = sm.getSessions(workspaceId).filter(isSessionListable).map(s => s.id)
+      expect(listed).not.toContain('pa-run-1')
+      expect(listed).toContain('pa-visible')
+
+      // By-id reads (sessions:getMessages → 运行记录「去看」) still deliver
+      // the session; the wire record carries hidden + automationRunId so every
+      // hidden-aware surface filters it.
+      const byId = await sm.getSession('pa-run-1')
+      expect(byId).not.toBeNull()
+      expect(byId?.hidden).toBe(true)
+      expect(byId?.triggeredBy?.automationRunId).toBe('pa-run-x')
+      // A legacy workspace automation session (no automationRunId) stays listable.
+      const legacy = seedManaged({ id: 'ws-auto-1', projectId: 'proj-a' })
+      legacy.triggeredBy = { automationName: 'nightly', timestamp: Date.now() }
+      expect(isSessionListable(legacy)).toBe(true)
+    })
+
+    it('executePromptAutomation with automationRunId marks the run session hidden; a workspace automation without one does not', async () => {
+      setRuntimeActiveProductSpace(enterpriseSpaceId, 'enterprise')
+      ;(sm as unknown as { sendMessage: (...args: unknown[]) => Promise<unknown> }).sendMessage = async () => {}
+
+      const projectRun = await sm.executePromptAutomation({
+        workspaceId,
+        workspaceRootPath: tmpRoot,
+        prompt: 'make the weekly report',
+        automationName: 'weekly report',
+        projectId: 'proj-a',
+        automationRunId: 'pa-run-42',
+        permissionMode: 'safe',
+      } as never)
+      const projectManaged = managedById(projectRun.sessionId)
+      expect(projectManaged.hidden).toBe(true)
+      expect(projectManaged.triggeredBy?.automationRunId).toBe('pa-run-42')
+      expect(isSessionListable(managedToSession(projectManaged, sm.sessionStorage))).toBe(false)
+
+      // Legacy workspace automation (no automationRunId): behavior unchanged —
+      // the session stays visible in the list.
+      const legacy = await sm.executePromptAutomation({
+        workspaceId,
+        workspaceRootPath: tmpRoot,
+        prompt: 'legacy nightly digest',
+        automationName: 'nightly',
+        projectId: 'proj-a',
+        permissionMode: 'safe',
+      } as never)
+      const legacyManaged = managedById(legacy.sessionId)
+      expect(legacyManaged.hidden).toBeFalsy()
+      expect(isSessionListable(managedToSession(legacyManaged, sm.sessionStorage))).toBe(true)
+    })
+
+    it('POO-503: any triggeredBy session — with or without automationRunId — holds no automations facade', () => {
+      setRuntimeActiveProductSpace(enterpriseSpaceId, 'enterprise')
+      // A project-automation run session: the recursion guard's original case.
+      const run = seedManaged({ id: 'gate-run', projectId: 'proj-a' })
+      run.triggeredBy = { automationName: 'weekly report', timestamp: Date.now(), automationRunId: 'pa-run-9' }
+      // A legacy workspace automation session: automation-initiated all the
+      // same — the invariant covers it too (12-24 E2E recursion went through
+      // exactly this gap when only automationRunId was gated).
+      const legacy = seedManaged({ id: 'gate-legacy', projectId: 'proj-a' })
+      legacy.triggeredBy = { automationName: 'nightly', timestamp: Date.now() }
+      // A plain user conversation in the same project keeps the facade.
+      seedManaged({ id: 'gate-user', projectId: 'proj-a' })
+
+      expect(toolCallbacks('gate-run').getProjectAutomationsFn).toBeUndefined()
+      expect(toolCallbacks('gate-legacy').getProjectAutomationsFn).toBeUndefined()
+      expect(toolCallbacks('gate-user').getProjectAutomationsFn).toBeDefined()
+    })
+
+    it('the automations facade exists only inside a project conversation and refuses cross-project writes', async () => {
+      setRuntimeActiveProductSpace(enterpriseSpaceId, 'enterprise')
+      seedManaged({ id: 'fa-proj', projectId: 'proj-a' })
+      seedManaged({ id: 'fa-free' })
+
+      // A projectless conversation has NO facade — the tools fail closed.
+      expect(toolCallbacks('fa-free').getProjectAutomationsFn()).toBeNull()
+
+      const facade = toolCallbacks('fa-proj').getProjectAutomationsFn() as {
+        create(args: { projectId: string; input: unknown }): Promise<{ ok: boolean; error?: string }>
+        update(args: { projectId: string; automationId: string; input: unknown }): Promise<{ ok: boolean; error?: string }>
+      }
+      expect(facade).toBeDefined()
+
+      // Isolation: another project's id is refused in plain words.
+      const cross = await facade.create({ projectId: 'proj-b', input: { name: 'x', kind: 'scheduled', schedule: { freq: 'daily', time: '09:00' }, instruction: 'do it' } })
+      expect(cross.ok).toBe(false)
+      const crossUpdate = await facade.update({ projectId: 'proj-b', automationId: 'a', input: { enabled: false } })
+      expect(crossUpdate.ok).toBe(false)
+
+      // Contract re-validation: a scheduled create without schedule is
+      // rejected by the wire schema behind the facade.
+      const invalid = await facade.create({ projectId: 'proj-a', input: { name: 'x', kind: 'scheduled', instruction: 'do it' } })
+      expect(invalid.ok).toBe(false)
+
+      // Same-project writes reach the admin client boundary and fail with an
+      // honest human reason (no admin fixture here — the point is the wiring,
+      // not the HTTP shape).
+      const sameProject = await facade.create({ projectId: 'proj-a', input: { name: '周报', kind: 'scheduled', schedule: { freq: 'weekly', time: '09:00', weekdays: [1] }, instruction: 'do it' } })
+      expect(sameProject.ok).toBe(false)
+      expect(String((sameProject as { error?: string }).error ?? '').length).toBeGreaterThan(0)
     })
   })
 })

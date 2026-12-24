@@ -362,6 +362,26 @@ export const PC_WRITE_PROBE_CACHE_TTL_MS = 60_000
  * page refreshes there are user-triggered.) */
 export const PC_WRITE_PROBE_FAILURE_TTL_MS = 5_000
 
+/** POO-496 B2: how long ONE probe caller may wait for the capabilities read.
+ * The only caller is the per-turn send path (SessionManager), which awaits
+ * the probe before EVERY project message — "visibility is only visibility"
+ * means the send must never be hostage to a slow/hanging admin read or the
+ * admin client's retry budget behind it. The underlying request still flies
+ * and fills the cache normally (success → full TTL, failure → the negative
+ * TTL); a capped caller answers from the LAST KNOWN cache conclusion (even
+ * an expired one) or — with no conclusion at all — the fail-open `true`,
+ * and the cap path itself never writes the cache. A later caller that finds
+ * the request still in flight is capped the same way. */
+export const PC_WRITE_PROBE_WAIT_MS = 3_000
+
+/** POO-496 B2 test seam: shorten the wait cap (null restores
+ * `PC_WRITE_PROBE_WAIT_MS`). */
+let writeProbeWaitCapOverrideMs: number | null = null
+
+export function setProjectWriteProbeWaitCapForTests(ms: number | null): void {
+  writeProbeWaitCapOverrideMs = ms
+}
+
 interface WriteProbeCacheEntry {
   writable: boolean
   expiresAt: number
@@ -412,37 +432,57 @@ export async function probeProjectFilesWritable(productSpaceId: string, projectI
   const key = writeProbeKeyOf(accountId, productSpaceId, projectId)
   const cached = writeProbeCache.get(key)
   if (cached && Date.now() < cached.expiresAt) return cached.writable
-  const inflight = writeProbeInflight.get(key)
-  if (inflight) return inflight
-  // Review round 2 (N2): only the request that OWNS the in-flight slot may
-  // clear it — a superseded completion must never delete a sibling's
-  // registration (same discipline as the renderer store).
-  const own: { request?: Promise<boolean> } = {}
-  const request = (async () => {
-    // Review round 3 (N2 residual): yield before any awaitable work so the
-    // registration below is always in place first — a synchronous throw or
-    // a re-entrant probe during the prelude can never start a rival read
-    // (or wedge the slot on a dead promise).
-    await Promise.resolve()
-    try {
-      const caps = await theAdmin().capabilities(productSpaceId, projectId)
-      const writable = caps.canShare === true
-      writeProbeCache.set(key, { writable, expiresAt: Date.now() + PC_WRITE_PROBE_CACHE_TTL_MS })
-      return writable
-    } catch {
-      // Failure → writable (the visibility layer fails open; the admin's
-      // per-call gate stays the authority). The negative cache below only
-      // deduplicates the NEXT few probes during the outage — it expires
-      // before a recovered admin could be mistakenly trusted for long.
-      writeProbeCache.set(key, { writable: true, expiresAt: Date.now() + PC_WRITE_PROBE_FAILURE_TTL_MS })
-      return true
-    } finally {
-      if (writeProbeInflight.get(key) === own.request) writeProbeInflight.delete(key)
-    }
-  })()
-  own.request = request
-  writeProbeInflight.set(key, request)
-  return request
+  let pending = writeProbeInflight.get(key)
+  if (!pending) {
+    // Review round 2 (N2): only the request that OWNS the in-flight slot may
+    // clear it — a superseded completion must never delete a sibling's
+    // registration (same discipline as the renderer store).
+    const own: { request?: Promise<boolean> } = {}
+    const request = (async () => {
+      // Review round 3 (N2 residual): yield before any awaitable work so the
+      // registration below is always in place first — a synchronous throw or
+      // a re-entrant probe during the prelude can never start a rival read
+      // (or wedge the slot on a dead promise).
+      await Promise.resolve()
+      try {
+        const caps = await theAdmin().capabilities(productSpaceId, projectId)
+        const writable = caps.canShare === true
+        writeProbeCache.set(key, { writable, expiresAt: Date.now() + PC_WRITE_PROBE_CACHE_TTL_MS })
+        return writable
+      } catch {
+        // Failure → writable (the visibility layer fails open; the admin's
+        // per-call gate stays the authority). The negative cache below only
+        // deduplicates the NEXT few probes during the outage — it expires
+        // before a recovered admin could be mistakenly trusted for long.
+        writeProbeCache.set(key, { writable: true, expiresAt: Date.now() + PC_WRITE_PROBE_FAILURE_TTL_MS })
+        return true
+      } finally {
+        if (writeProbeInflight.get(key) === own.request) writeProbeInflight.delete(key)
+      }
+    })()
+    own.request = request
+    writeProbeInflight.set(key, request)
+    pending = request
+  }
+  // POO-496 B2: cap THIS caller's wait. The send path must never stand still
+  // on a slow/hanging read: when the cap fires first, answer from the last
+  // known cache conclusion (even an expired one) or the fail-open `true`,
+  // write nothing, and let the underlying request keep flying — it still
+  // fills the cache with the real verdict when it lands.
+  const waitCapMs = writeProbeWaitCapOverrideMs ?? PC_WRITE_PROBE_WAIT_MS
+  let waitTimer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      pending,
+      new Promise<boolean>(resolve => {
+        waitTimer = setTimeout(() => {
+          resolve(writeProbeCache.get(key)?.writable ?? true)
+        }, waitCapMs)
+      }),
+    ])
+  } finally {
+    if (waitTimer !== undefined) clearTimeout(waitTimer)
+  }
 }
 
 export async function pcSummary(

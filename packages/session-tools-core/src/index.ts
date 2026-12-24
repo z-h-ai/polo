@@ -552,7 +552,29 @@ export {
   USE_TOOL_TOOL_NAME,
   USE_TOOL_TOOL_NAME_PREFIXED,
   UseToolSchema,
+  // POO-498 (PA-CHAT) project automations tools
+  AutomationsCreateArgsSchema,
+  AutomationsUpdateArgsSchema,
+  AutomationsSetEnabledArgsSchema,
 } from './tool-defs.ts';
+
+// POO-498 (PA-CHAT) project automations handlers + names + facade types
+export {
+  handleAutomationsCreate,
+  handleAutomationsUpdate,
+  handleAutomationsSetEnabled,
+  AUTOMATIONS_CREATE_TOOL_NAME,
+  AUTOMATIONS_UPDATE_TOOL_NAME,
+  AUTOMATIONS_SET_ENABLED_TOOL_NAME,
+  PROJECT_AUTOMATIONS_TOOL_NAME_SET,
+  isProjectAutomationsToolName,
+} from './handlers/project-automations.ts';
+export type {
+  ProjectAutomationsFacade,
+  ProjectAutomationsToolOutcome,
+  ProjectAutomationToolSummary,
+  ProjectAutomationFirstRun,
+} from './project-automations-types.ts';
 
 // POO-104 GenUI component catalog seam (§5.7): model-side index, dynamic
 // render_ui union assembly, and replay schemaVersion snapshots.

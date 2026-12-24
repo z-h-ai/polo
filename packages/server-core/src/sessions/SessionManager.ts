@@ -293,6 +293,19 @@ import { extractLabelId, resolveSessionLabels } from '@polo-ai/shared/labels'
 import { ensureLabelsExist } from '@polo-ai/shared/labels/crud'
 import { loadStatusConfig } from '@polo-ai/shared/statuses/storage'
 import { AutomationSystem, createPromptHistoryEntry, appendAutomationHistoryEntry, type AutomationSystemMetadataSnapshot } from '@polo-ai/shared/automations'
+import { suspendLegacyWorkspaceAutomations } from '../automations/legacy-suspend'
+// POO-496: project automation scheduler + its admin adapter (server-side).
+import { ProjectAutomationScheduler, occurrencesBetween, waitForFirstRunOutcome } from '../project-automations/scheduler'
+// POO-503: the facade and the scheduler resolve through the SAME seam as the
+// RPC handlers (the test override wins; production resolves the live adapter).
+import { resolveProjectAutomationsAdmin } from '../project-automations/admin-client'
+// POO-498 (PA-CHAT): the automations_* session tools re-validate their args
+// against the admin wire contract behind the facade (single schema authority).
+import {
+  CreateProjectAutomationInputSchema,
+  UpdateProjectAutomationInputSchema,
+} from '@polo-ai/shared/admin/project-automations-contract'
+import os from 'os'
 import { DEFAULT_CLOSED_STATUS_IDS, TaskSubscriptionManager, loadTaskChains, translateTaskChainToSubscriptions, type TaskSubscriptionSpec } from '@polo-ai/shared/task-events'
 import { buildBackendRuntimeSignature, buildRestartRequiredSignature, filterAttachmentsForModelInput } from './runtime-config'
 import { hydrateStoredPathAttachmentBytes } from './attachment-model-input'
@@ -331,6 +344,35 @@ export function setSessionPlatform(platform: PlatformServices): void {
   sessionLog = createScopedLogger(platform.logger, 'session')
 }
 
+/** POO-503: a conversation an automation started — a project-automation run
+ * session AND anything spawned from it — acts on the automation's behalf, so
+ * it never delegates new automations and never serves as a trigger source. */
+export function isAutomationInitiated(managed: Pick<ManagedSession, 'triggeredBy'>): boolean {
+  return Boolean(managed.triggeredBy)
+}
+
+/** POO-503 (运行契约): `kickoff: true` → the prompt send is fire-and-forget and
+ * executePromptAutomation returns once the run session EXISTS; the turn keeps
+ * running on its own and its outcome reaches the scheduler through
+ * onRunSettled. Default (absent/false) keeps the legacy wait-for-the-whole-
+ * turn contract. Declared as an intersection because the base interface lives
+ * in handlers/session-manager-interface.ts — optional field, so every
+ * ExecutePromptAutomationInput stays assignable. */
+type ExecutePromptAutomationInputWithKickoff = ExecutePromptAutomationInput & { kickoff?: boolean }
+
+/** POO-503 (spec §3 step 3): how long the chat first run waits for the first
+ * attempt's outcome before replying 「第一次已经在跑，结果稍后看运行记录」. The
+ * run itself is NOT cancelled — it keeps going and lands in the records. */
+const FIRST_RUN_WAIT_MS_DEFAULT = 10 * 60 * 1000
+let firstRunWaitMs = FIRST_RUN_WAIT_MS_DEFAULT
+
+/** Test seam: shrink the chat first-run wait so the facade's timeout
+ * (pending) mapping is drivable in milliseconds. Pass null to restore the
+ * production value. */
+export function setFirstRunWaitMsForTests(ms: number | null): void {
+  firstRunWaitMs = ms ?? FIRST_RUN_WAIT_MS_DEFAULT
+}
+
 interface SessionRuntimeHooks {
   /** POO-467: `meta.hasNeeds` marks the red 「等你处理」 accent (undefined =
    *  legacy callers that only know the count). */
@@ -341,6 +383,12 @@ interface SessionRuntimeHooks {
    *  viewing/focus/switch decisions live there); the session layer only
    *  reports the FACT, after the state is durable. */
   onReminderEvent: (event: SessionReminderEvent) => void
+  /** POO-499 (PA-NOTIFY): an automation fact (final failure / consecutive-
+   *  failures pause / makeup start). Same contract as `onReminderEvent`: the
+   *  host owns the decision; the automation layer only reports the FACT after
+   *  the record writeback. Hidden run sessions never ride `onReminderEvent`
+   *  (fireReminderEvent returns early), so this is their only bell lane. */
+  onAutomationEvent: (event: ProjectAutomationNotificationEvent) => void
   captureException: (error: unknown, context?: { errorSource?: string; sessionId?: string }) => void
   onSessionStarted: () => void
   onSessionStopped: () => void
@@ -368,9 +416,43 @@ export interface SessionReminderEvent {
   isViewing: boolean
 }
 
+/**
+ * POO-499 (PA-NOTIFY) — one "the automation did/didn't do it" event for the
+ * reminder decider. Project automation run sessions are HIDDEN (POO-498 S1-a),
+ * and `fireReminderEvent` returns early on hidden sessions — so their
+ * failures never reach the bell through the session-level reminder line.
+ * This hook is the automation-specific lane: the scheduler reports the FACT
+ * after the record writeback (same discipline as `onReminderEvent`), the
+ * host decides channel/copy. Emitted only at three non-spammy points:
+ * - 'runFailed': the FINAL failure of an occurrence (retries exhausted, or a
+ *   pre-run failure with no retry ahead) — retry intermediate states don't;
+ * - 'paused': the consecutive-failures auto-pause (once per task per process);
+ * - 'makeup': a catch-up makeup run started (「9:00 那次电脑没开机，13:05 补做」);
+ * - 'waiting' (POO-504 C3): a run session hit a permission request and is
+ *   holding for the user to confirm it — ONE event per run (the SessionManager
+ *   dedupes by automationRunId), emitted at the point the card went out.
+ */
+export interface ProjectAutomationNotificationEvent {
+  kind: 'runFailed' | 'paused' | 'makeup' | 'waiting'
+  automationId: string
+  /** Title copy source — 「自动任务：{{name}}」. */
+  automationName: string
+  projectId: string
+  /** runFailed: the human reason recorded with the failed run. */
+  reason?: string
+  /** makeup: the missed occurrence's and the makeup start's Asia/Shanghai
+   *  HH:mm wall times (the host composes the sentence in the UI language). */
+  missedTime?: string
+  makeupTime?: string
+  /** The run session, when one exists (system-notification click target). */
+  sessionId?: string
+  workspaceId?: string
+}
+
 const defaultSessionRuntimeHooks: SessionRuntimeHooks = {
   updateBadgeCount: () => {},
   onReminderEvent: () => {},
+  onAutomationEvent: () => {},
   onSessionStarted: () => {},
   onSessionStopped: () => {},
   captureException: (error, context) => {
@@ -1183,6 +1265,16 @@ interface ManagedSession {
   /** Set when user requests stop - allows event loop to drain before clearing isProcessing */
   stopRequested?: boolean
   /**
+   * POO-503 (审查 A2): THIS stop was the USER's (a non-silent cancelProcessing —
+   * only the RPC STOP handlers pass silent=false). `stopRequested` is armed by
+   * every cancel (the internal silent ones included: no-motion watchdog,
+   * cancelAllProcessing, goal/plan pauses), so it cannot tell a manual stop
+   * from an internal one — this marker can. Consumed by onProcessingStopped
+   * into `lastTurnUserStopped`; cleared with stopRequested at the settlement.
+   * Ephemeral — per-turn, never persisted.
+   */
+  userStopRequested?: boolean
+  /**
    * POO-439: title generation deferred OFF the send path. sendMessage only
    * registers the pending generation; the first streamed text of the turn
    * (or, when the turn never streams text, the turn's end in
@@ -1565,7 +1657,7 @@ interface ManagedSession {
   // Token refresh manager for OAuth token refresh with rate limiting
   tokenRefreshManager: TokenRefreshManager
   // Metadata for sessions created by automations
-  triggeredBy?: { automationName?: string; event?: string; timestamp?: number }
+  triggeredBy?: { automationName?: string; event?: string; timestamp?: number; automationRunId?: string }
   // Promise that resolves when the agent instance is ready (for title gen to await)
   agentReady?: Promise<void>
   agentReadyResolve?: () => void
@@ -1583,6 +1675,15 @@ interface ManagedSession {
   // Whether the previous turn was interrupted (for context injection on next message).
   // Ephemeral — not persisted to disk. Cleared after one-shot injection.
   wasInterrupted?: boolean
+  /**
+   * POO-503 (审查 M5/A2): whether THIS turn's processing-stop was a USER
+   * stop. Captured in onProcessingStopped from `wasStopRequested &&
+   * userStopRequested` — only a non-silent cancel (the RPC STOP handlers)
+   * counts; the internal silent cancels (no-motion watchdog replay,
+   * cancelAllProcessing, goal/plan pauses) arm `stopRequested` too and must
+   * not read as manual stops. Ephemeral — per-turn, like wasInterrupted.
+   */
+  lastTurnUserStopped?: boolean
   /**
    * POO-480 unit 8: the「回一句接着做」hand-off — a stop-explaining worker
    * terminal parked its outcome (plus the last written text, ≤200 chars) for
@@ -1923,10 +2024,20 @@ export function computeGoalUpdateEligibility(isGoalTurn: boolean): boolean {
  * - the same desktop/hidden/mini matrix as request_user_input — the tools
  *   browse the project's shared files on the interactive desktop surface;
  *   messaging, automation, headless/CLI and internal turns fail closed;
- * - the session must be bound to the CURRENTLY committed enterprise Product
- *   Space (the runtime fence's active space) — a personal-space session, an
- *   unbound session, or one bound to a space the fence no longer commits all
- *   fail closed.
+ *   EXCEPT the one POO-504 carve-out below;
+ * - POO-504 C2: a PROJECT automation RUN session (a hidden session an
+ *   automation started for a scheduled/triggered occurrence) IS a legitimate
+ *   reader/writer of the project's shared files — the run 「读资料 → 写周报
+ *   → 存进项目」 is the flagship scenario. When `projectAutomationRun` is
+ *   true, the desktop/hidden/mini half is skipped; the OTHER half (the
+ *   session is bound to the CURRENTLY committed space) must still hold, and
+ *   the caller derives the flag from the session's automation-run origin —
+ *   legacy workspace automation sessions and anything merely SPAWNED by a
+ *   run never set it (they carry `triggeredBy` without `automationRunId`);
+ * - the session must be bound to the CURRENTLY committed Product Space (the
+ *   runtime fence's active space) — a personal-space session under an
+ *   enterprise fence, an unbound session, or one bound to a space the fence
+ *   no longer commits all fail closed.
  *
  * This flag is VISIBILITY only: every tool call still re-runs the full
  * trusted-scope gate inside the facade (per-call re-authorization).
@@ -1938,8 +2049,11 @@ export function computeProjectContextEligibility(
   origin: import('@polo-ai/shared/protocol').SessionOrigin | undefined,
   sessionProductSpaceId: string | null | undefined,
   activeProductSpaceId: string | null | undefined,
+  /** POO-504 C2: this turn belongs to a project automation RUN session. */
+  projectAutomationRun?: boolean,
 ): boolean {
   if (!sessionProductSpaceId || sessionProductSpaceId !== activeProductSpaceId) return false
+  if (projectAutomationRun) return true
   return computeRequestUserInputEligibility(invocationSource, hidden, isMini, origin)
 }
 
@@ -2426,7 +2540,8 @@ export function isPersonalContextStrippedSessionRecord(record: {
   return enterpriseSessionSpaceKindReader(record.accountId, record.productSpaceId) === 'enterprise'
 }
 
-function managedToSession(
+/** Exported for tests (POO-498 S1-a): the managed→wire projection. */
+export function managedToSession(
   m: ManagedSession,
   storage: SessionStorage,
   overrides?: Partial<Session>,
@@ -2647,6 +2762,23 @@ export class SessionManager implements ISessionManager {
         // in-flight replacement) lists NOTHING, not even itself.
         return this.listSessionsInManagedScope(managed, options)
       }),
+      // POO-498 (PA-CHAT): the automations_* session tools resolve this at
+      // call time. Null outside a project conversation — the tools answer
+      // with plain words instead of attempting a write.
+      // POO-503 source invariant: a conversation an automation started (any
+      // session with `triggeredBy` — a project-automation run session, a
+      // legacy workspace automation session, or anything spawned from a run
+      // session) acts on the automation's behalf, so it never delegates new
+      // automations. Gating only on `automationRunId` left the spawned/legacy
+      // paths able to re-delegate → run → delegate recursion (12-24 E2E:
+      // 139 orphaned pi-agent-server processes, load 85). A user manages
+      // their automations from the automations list/editor, never through
+      // the automation's own conversation.
+      getProjectAutomationsFn: isAutomationInitiated(managed)
+        ? undefined
+        : this.guardManagedCallback(managed, 'self.getProjectAutomationsFn', () => {
+          return this.buildProjectAutomationsFacade(managed)
+        }),
       resolveLabelsFn: this.guardManagedCallback(managed, 'self.resolveLabelsFn', (labels: string[]) => {
         const labelConfig = loadLabelConfig(managed.workspace.rootPath)
         return resolveSessionLabels(labels, labelConfig.labels)
@@ -2852,6 +2984,26 @@ export class SessionManager implements ISessionManager {
       // (fail closed).
       origin: managed.origin === 'edit-popover' ? undefined : managed.origin,
     })
+
+    // POO-503 (审查 H1): a conversation spawned from an automation-initiated
+    // conversation is ITSELF automation-initiated — the product decision.
+    // The mark rides the WHOLE spawned tree (run session → child → grandchild
+    // …), not just one level: the old condition keyed on `automationRunId`,
+    // but the inherited mark deliberately does NOT carry the runId (only the
+    // run's own session settles the run), so a grandchild escaped every gate
+    // (facade, tools, prompt section, trigger source) and restarted the
+    // recursion. Legacy workspace-automation sessions' children inherit the
+    // mark too — they were never in a project and held no facade anyway; the
+    // only behavioral addition is 「不做 AI 起标题」.
+    // Placement: the spawned session is NOT a branch session — createSession
+    // builds an agent immediately only for sdk-fork branches, the spawned
+    // agent is built lazily on the FIRST send, so the mark is in place before
+    // anything can resolve the automations facade.
+    const spawned = this.sessions.get(session.id)
+    if (spawned && isAutomationInitiated(managed)) {
+      spawned.triggeredBy = { automationName: managed.triggeredBy?.automationName, timestamp: Date.now() }
+      this.persistSession(spawned)
+    }
 
     // Build FileAttachment[] from paths (if any)
     let fileAttachments: FileAttachment[] | undefined
@@ -3697,6 +3849,16 @@ export class SessionManager implements ISessionManager {
   private configWatchers: Map<string, ConfigWatcher> = new Map()
   // Automation systems for workspace event automations - one per workspace (includes scheduler, diffing, and handlers)
   private automationSystems: Map<string, AutomationSystem> = new Map()
+  // POO-496: project automation scheduler — turns stored project automation
+  // definitions into runs on the creator's machine (account-level, not
+  // per-workspace; runs create project sessions via executePromptAutomation).
+  private projectAutomationScheduler: import('../project-automations/scheduler').ProjectAutomationScheduler | null = null
+  /** POO-504 (C3): automation runs that already fired their ONE 「等你处理」
+   * waiting event, keyed by automationRunId. Run ids are unique per run
+   * attempt (pa-run-…), so the entry never resets — a second permission
+   * request inside the SAME run stays silent, and a later run carries a new
+   * id. */
+  private readonly waitingAutomationRunsNotified = new Set<string>()
   // Task pub/sub hubs (POO-126) - one per workspace: subscription table + wake-up delivery
   private taskSubscriptionManagers: Map<string, TaskSubscriptionManager> = new Map()
   private taskSessionsHydrated = false
@@ -4058,10 +4220,283 @@ export class SessionManager implements ISessionManager {
       'permission',
       [request.toolName, request.description].filter(Boolean).join(': '),
     ).catch(() => {})
+
+    // POO-504 (C3): a PROJECT automation run holding on an authorization is a
+    // fact the user must hear about — the run session is hidden, so the
+    // session-reminder lane never covers it and the task-named bell is the
+    // only channel (same lane the scheduler reports its facts through). ONE
+    // event per run: a second request inside the same run stays silent, and
+    // the run must still be IN FLIGHT (a settled run's card belongs to its
+    // record, not the bell). Fire-and-forget: a hook error must never break
+    // the card delivery above.
+    const automationRunId = managed.triggeredBy?.automationRunId
+    if (
+      automationRunId
+      && !this.waitingAutomationRunsNotified.has(automationRunId)
+      && this.projectAutomationScheduler?.isRunPending(automationRunId)
+    ) {
+      const pendingRun = this.projectAutomationScheduler.getPendingRun(automationRunId)
+      if (pendingRun) {
+        this.waitingAutomationRunsNotified.add(automationRunId)
+        try {
+          sessionRuntimeHooks.onAutomationEvent({
+            kind: 'waiting',
+            automationId: pendingRun.automationId,
+            automationName: managed.triggeredBy?.automationName ?? pendingRun.automationId,
+            projectId: pendingRun.projectId,
+            sessionId: managed.id,
+            workspaceId: managed.workspace.id,
+          })
+        } catch (error) {
+          sessionLog.warn(`Failed to fire the waiting automation event for run ${automationRunId}:`, error)
+        }
+      }
+    }
   }
 
   private getRuntimeWorkspaces(): Workspace[] {
     return this.runtimeWorkspace ? [this.runtimeWorkspace] : getWorkspaces()
+  }
+
+  /**
+   * POO-496: build and start the account-level project automation scheduler.
+   * Runs execute through `executePromptAutomation` in the PRIMARY runtime
+   * workspace so the run session carries the project (project context rides
+   * `createSession`'s projectId, same as manual project sessions). The
+   * scheduler itself owns claim/retry/catch-up/records against the admin
+   * contract; nothing project-automation-specific is stored here.
+   */
+  private setupProjectAutomationScheduler(): void {
+    if (this.projectAutomationScheduler) return
+    this.projectAutomationScheduler = new ProjectAutomationScheduler({
+      getAdmin: () => resolveProjectAutomationsAdmin(),
+      getAccountId: () => getRuntimeActiveProductSpaceScope()?.accountId ?? null,
+      getDevice: () => os.hostname(),
+      executeRun: async ({ automation, runId }) => {
+        const workspace = this.getRuntimeWorkspaces()[0]
+        if (!workspace) throw new Error('没有可用的工作区，任务无法运行')
+        return this.executePromptAutomation({
+          workspaceId: workspace.id,
+          workspaceRootPath: workspace.rootPath,
+          prompt: automation.instruction,
+          // POO-504 C1: the run rides the SAME authorization posture as the
+          // creator's own conversations — workspace default → global default →
+          // DEFAULT_PERMISSION_MODE (product default allow-all). The old
+          // hardcoded 'safe' (= 界面「计划模式」) blocked every write, so the
+          // flagship 「读资料 → 写周报 → 存进项目」 run could never land its
+          // file. The LEGACY workspace automation path below keeps its
+          // `permissionMode || 'safe'` fallback — old callers unchanged.
+          permissionMode: this.resolveRestorePermissionMode(workspace.rootPath),
+          automationName: automation.name,
+          projectId: automation.projectId,
+          automationRunId: runId,
+          // POO-503 (运行契约): the scheduler waits for the run session to
+          // exist, not for the whole turn — the outcome arrives via
+          // onRunSettled and (for the chat first run) the runNow `settled`
+          // promise.
+          kickoff: true,
+        })
+      },
+      getSessionContext: (sessionId) => {
+        const managed = this.sessions.get(sessionId)
+        if (!managed) return null
+        return { projectId: managed.projectId, automationInitiated: isAutomationInitiated(managed) }
+      },
+      // POO-499 (PA-NOTIFY): automation facts ride the same runtime-hook lane
+      // as session reminders — fire-and-forget, a hook error must never break
+      // the scheduler's record writeback or retry bookkeeping. The workspace
+      // id (unknown to the scheduler) lets the host's notification click find
+      // the right window before it deep links to the run session.
+      notifyAutomationEvent: (event) => {
+        try {
+          sessionRuntimeHooks.onAutomationEvent({
+            ...event,
+            workspaceId: event.workspaceId ?? this.getRuntimeWorkspaces()[0]?.id,
+          })
+        } catch (error) {
+          sessionLog.warn('[ProjectAutomations] automation event notify failed:', error)
+        }
+      },
+      // POO-503 (审查 A6/L1): when the watchdog settles a run out-of-band
+      // (timeout = final), its run session's live turn is cancelled silently
+      // so the pi-worker subprocess tree is reclaimed instead of running on
+      // with nobody waiting on the result.
+      cancelRunSessionTurn: (sessionId) => {
+        void this.cancelProcessing(sessionId, true).catch((error) => {
+          sessionLog.warn(`[ProjectAutomations] watchdog turn cancel failed for ${sessionId}:`, error)
+        })
+      },
+      // POO-504 (C3): the watchdog's honest timeout reason — a run wedged on
+      // an UNANSWERED permission request reads differently from a wedged
+      // worker. The scheduler stays blind to SessionManager internals: it
+      // asks, this answers (undefined = not blocked on the user).
+      describeRunBlock: (sessionId) => {
+        for (const meta of this.pendingPermissionRequests.values()) {
+          if (meta.sessionId === sessionId) {
+            return '这次运行停在需要你确认的一步，一直没人处理'
+          }
+        }
+        return undefined
+      },
+
+      logger: sessionLog,
+    })
+    this.projectAutomationScheduler.start()
+    sessionLog.info('[ProjectAutomations] scheduler started')
+  }
+
+  /** POO-496: the RUN_NOW RPC handler delegates here. */
+  getProjectAutomationScheduler() {
+    return this.projectAutomationScheduler
+  }
+
+  /**
+   * POO-498 (PA-CHAT): the project automations facade the `automations_*`
+   * session tools resolve through. Conversation-initiated task writes ride the
+   * SAME admin client as the PA-UI channels, and the create path immediately
+   * triggers the scheduler's runNow (spec §3 step 3: 第一跑当场发生).
+   *
+   * Isolation (PA-CHAT-01 权限与隔离): the facade only exists for a session
+   * INSIDE a project, and every call re-checks that the named projectId IS
+   * this session's project — a task write can never cross projects.
+   */
+  private buildProjectAutomationsFacade(
+    managed: ManagedSession,
+  ): import('@polo-ai/session-tools-core').ProjectAutomationsFacade | null {
+    const sessionProjectId = managed.projectId
+    if (!sessionProjectId) return null
+    const summarize = (
+      automation: import('@polo-ai/shared/admin/project-automations-contract').ProjectAutomation,
+    ): import('@polo-ai/session-tools-core').ProjectAutomationToolSummary => ({
+      automationId: automation.id,
+      name: automation.name,
+      kind: automation.kind,
+      enabled: automation.enabled,
+      nextRunAt: automation.kind === 'scheduled' && automation.schedule
+        ? this.nextScheduledOccurrenceIso(automation.schedule)
+        : null,
+    })
+    const failureMessage = (error: unknown): string => {
+      const message = error instanceof Error ? error.message : String(error)
+      if (/pauto_not_member|not a member|pm_unavailable/i.test(message)) return '你还不是这个项目的成员'
+      if (/pauto_forbidden|forbidden/i.test(message)) return '只有创建者或项目管理员能改这个任务'
+      if (/pauto_not_found|not_found|404/i.test(message)) return '任务不存在（可能已被删除）'
+      if (/pauto_signed_out|signin_required|401/i.test(message)) return '请先登录后再试'
+      if (/pauto_admin_unreachable|unreachable|network|fetch/i.test(message)) return '暂时连不上服务，稍后再试'
+      if (/pauto_validation_error|validation/i.test(message)) return '任务设置有缺漏：定时任务要给时间（freq+time，周/月还要 weekdays/monthDay），触发任务要给 event 和对应的标签或状态'
+      return `任务没有成功：${message.slice(0, 160)}`
+    }
+    /** POO-503 (审查 A4): join the written definition into the scheduler's
+     * cache DIRECTLY from the mutation response — zero network, instead of
+     * the full 1 + spaces + projects refresh fan-out (20 s per hop) that used
+     * to sit between a successful write and the tool's reply. The periodic
+     * refresh stays the safety net. */
+    const upsertSchedulerDefinition = (automation: import('@polo-ai/shared/admin/project-automations-contract').ProjectAutomationWithRecords | import('@polo-ai/shared/admin/project-automations-contract').ProjectAutomation): void => {
+      const scheduler = this.projectAutomationScheduler
+      if (!scheduler) return
+      try {
+        scheduler.upsertDefinition(automation)
+      } catch (error) {
+        sessionLog.warn('[ProjectAutomations] scheduler definition upsert failed:', error)
+      }
+    }
+    /** POO-503 (审查 A7/N4): '' is no result — an empty text must not ride
+     * back as an empty line to the model or the record. */
+    const nonEmptyText = (value: string | undefined): string | undefined =>
+      value && value.trim().length > 0 ? value : undefined
+    return {
+      create: async ({ projectId, input }) => {
+        if (projectId !== sessionProjectId) {
+          return { ok: false, error: '只能给当前对话所属的项目设置任务' }
+        }
+        const parsed = CreateProjectAutomationInputSchema.safeParse(input)
+        if (!parsed.success || parsed.data === undefined) {
+          return { ok: false, error: '任务设置有缺漏：定时任务要给时间（freq+time，周/月还要 weekdays/monthDay），触发任务要给 event 和对应的标签或状态' }
+        }
+        try {
+          const response = await resolveProjectAutomationsAdmin().createProjectAutomation(projectId, parsed.data)
+          // POO-503 (审查 A4): the new definition joins the scheduler's cache
+          // from the response itself — no refresh fan-out, so the reply never
+          // waits on the network and a refresh failure cannot hold the
+          // writeback hostage. runNow below reads the warm cache.
+          upsertSchedulerDefinition(response.automation)
+          // 第一跑当场发生（spec §3 step 3）：创建成功且默认开启时立即 runNow。
+          // 这里等的是「第一次试做的结果」（不是整轮对话），结果原话回给模型，
+          // 由模型在对话里告诉用户第一次做得怎么样。
+          let firstRun: import('@polo-ai/session-tools-core').ProjectAutomationFirstRun | undefined
+          if (parsed.data.enabled !== false) {
+            const scheduler = this.projectAutomationScheduler
+            if (scheduler) {
+              const outcome = await scheduler.runNow(response.automation.id)
+              if (outcome.accepted && outcome.settled) {
+                // POO-503 (审查 M3): `settled` now rides EVERY accepted runNow
+                // — including a failure before the session ever existed
+                // (policy rejection, no workspace, createSession throw). The
+                // ONLY way to `pending: true` is the 10-minute wait cap.
+                // POO-503 (审查 A7/N3): a settled non-ok outcome WITHOUT a
+                // session never started — report started:false + the reason,
+                // never a bogus 「已经在跑」.
+                const { outcome: settled, timedOut } = await waitForFirstRunOutcome(outcome.settled, firstRunWaitMs)
+                const sessionId = settled?.sessionId ?? outcome.sessionId
+                firstRun = timedOut || !settled
+                  ? { started: true, sessionId, pending: true }
+                  : settled.status === 'ok'
+                    ? { started: true, sessionId, result: nonEmptyText(settled.finalText) ?? nonEmptyText(settled.summary) }
+                    : sessionId
+                    // failed AND skipped WITH a session (审查 M5: a manually
+                    // stopped first run is 没做成 too — the model reports the
+                    // reason either way).
+                    ? { started: true, sessionId, reason: nonEmptyText(settled.reason) ?? '第一次没做成' }
+                    // …and without a session the run never started.
+                    : { started: false, reason: nonEmptyText(settled.reason) ?? '第一次没能开始' }
+              } else {
+                firstRun = outcome.accepted
+                  ? { started: true, sessionId: outcome.sessionId }
+                  : { started: false, reason: outcome.reason ?? '第一次没能开始' }
+              }
+            } else {
+              firstRun = { started: false, reason: '调度器未就绪，第一次会按计划时间运行' }
+            }
+          }
+          return { ok: true, automation: summarize(response.automation), ...(firstRun ? { firstRun } : {}) }
+        } catch (error) {
+          sessionLog.warn('[ProjectAutomations] chat create failed:', error)
+          return { ok: false, error: failureMessage(error) }
+        }
+      },
+      update: async ({ projectId, automationId, input }) => {
+        if (projectId !== sessionProjectId) {
+          return { ok: false, error: '只能改当前对话所属的项目的任务' }
+        }
+        const parsed = UpdateProjectAutomationInputSchema.safeParse(input)
+        if (!parsed.success || parsed.data === undefined) {
+          return { ok: false, error: '改动有缺漏：至少要带一个要改的字段；定时和触发条件不能同时给' }
+        }
+        try {
+          const response = await resolveProjectAutomationsAdmin().updateProjectAutomation(projectId, automationId, parsed.data)
+          // POO-503 (审查 A4): the edited definition (pause/resume included —
+          // automations_set_enabled rides this path) joins the cache from the
+          // response, with the same zero-network rule as create.
+          upsertSchedulerDefinition(response.automation)
+          return { ok: true, automation: summarize(response.automation) }
+        } catch (error) {
+          sessionLog.warn('[ProjectAutomations] chat update failed:', error)
+          return { ok: false, error: failureMessage(error) }
+        }
+      },
+    }
+  }
+
+  /** Next occurrence of a schedule strictly AFTER now (Asia/Shanghai wall
+   * clock, same rules as the scheduler's own occurrence math), or null when
+   * none is found within the look-ahead window. */
+  private nextScheduledOccurrenceIso(schedule: import('@polo-ai/shared/admin/project-automations-contract').ProjectAutomation['schedule']): string | null {
+    if (!schedule) return null
+    const nowMs = Date.now()
+    // 40 days of look-ahead covers every monthly day-of-month and the
+    // workdayOnly skips; occurrencesBetween walks backward from the horizon.
+    const upcoming = occurrencesBetween(schedule, nowMs, nowMs + 40 * 24 * 60 * 60 * 1000)
+    return upcoming.length > 0 ? new Date(upcoming[0]).toISOString() : null
   }
 
   private resolveRuntimeWorkspace(nameOrId: string): Workspace | null {
@@ -4733,7 +5168,9 @@ export class SessionManager implements ISessionManager {
     const oldLabels = JSON.stringify(managed.labels ?? [])
     const newLabels = JSON.stringify(header.labels ?? [])
     if (oldLabels !== newLabels) {
+      const previous = { labels: managed.labels, sessionStatus: managed.sessionStatus }
       managed.labels = header.labels
+      this.noteSessionMetadataTransition(managed, previous)
       this.sendEvent({ type: 'labels_changed', sessionId, labels: header.labels ?? [] }, managed.workspace.id)
       changed = true
     }
@@ -4751,7 +5188,9 @@ export class SessionManager implements ISessionManager {
     // Session status
     if (managed.sessionStatus !== header.sessionStatus) {
       const previousStatus = managed.sessionStatus
+      const previous = { labels: managed.labels, sessionStatus: previousStatus }
       managed.sessionStatus = header.sessionStatus
+      this.noteSessionMetadataTransition(managed, previous)
       this.publishTaskStatusEvent(managed, previousStatus, header.sessionStatus ?? 'todo')
       this.sendEvent({ type: 'session_status_changed', sessionId, sessionStatus: header.sessionStatus ?? '' }, managed.workspace.id)
       changed = true
@@ -4773,6 +5212,31 @@ export class SessionManager implements ISessionManager {
     }
 
     return changed
+  }
+
+  /**
+   * POO-503: project-automation triggers fire on the TRANSITION of a session's
+   * in-memory labels/status — the five places that actually mutate them call
+   * this with the pre-mutation snapshot. Never wire this to the raw file-watch
+   * funnel: one atomic write fires fs.watch 2+ times, and every later header
+   * rewrite would re-fire a level-triggered match (POO-496 duplicate-run bug).
+   */
+  private noteSessionMetadataTransition(
+    managed: ManagedSession,
+    previous: { labels?: string[]; sessionStatus?: string },
+  ): void {
+    const previousLabels = previous.labels ?? []
+    const addedLabelIds = (managed.labels ?? []).filter((label) => !previousLabels.includes(label))
+    const sessionStatus = managed.sessionStatus !== previous.sessionStatus && managed.sessionStatus !== undefined
+      ? managed.sessionStatus
+      : undefined
+    if (addedLabelIds.length === 0 && sessionStatus === undefined) return
+    this.projectAutomationScheduler?.onSessionMetadataTransition(managed.id, {
+      ...(addedLabelIds.length > 0 ? { addedLabelIds } : {}),
+      ...(sessionStatus !== undefined ? { sessionStatus } : {}),
+    }).catch((error) => {
+      sessionLog.error(`[ProjectAutomations] trigger evaluation failed:`, error)
+    })
   }
 
   /**
@@ -4915,6 +5379,11 @@ export class SessionManager implements ISessionManager {
             sessionLog.error(`[Automations] Failed to update session metadata:`, error)
           })
         }
+
+        // POO-503: project-automation triggers fire on the TRANSITION of the
+        // in-memory labels/status, NOT on every header rewrite — external
+        // edits reach the scheduler through applyExternalSessionMetadata's
+        // mutation points, so the funnel stays level-blind here.
       },
     }
 
@@ -4934,6 +5403,15 @@ export class SessionManager implements ISessionManager {
 
     // Initialize AutomationSystem for this workspace (includes scheduler, handlers, and event logging)
     if (!this.automationSystems.has(workspaceRootPath)) {
+      // POO-500 PA-LEGACY (D9/Q9-C): legacy workspace automations retire at
+      // boot — every matcher in the workspace automations.json is suspended
+      // (enabled:false, file preserved) BEFORE the engine loads it, so no
+      // scheduler tick can fire a legacy matcher. Idempotent: an already
+      // suspended config is not rewritten.
+      const legacySuspend = suspendLegacyWorkspaceAutomations(workspaceRootPath)
+      if (legacySuspend.suspended > 0) {
+        sessionLog.info(`[PA-LEGACY] Suspended ${legacySuspend.suspended} legacy workspace automation matcher(s) in ${workspaceId} (${legacySuspend.matchers} total)`)
+      }
       const automationSystem = new AutomationSystem({
         workspaceRootPath,
         workspaceId,
@@ -5215,6 +5693,9 @@ export class SessionManager implements ISessionManager {
         for (const workspace of workspaces) {
           this.setupConfigWatcher(workspace.rootPath, workspace.id)
         }
+        // POO-496: the project automation scheduler is account-level — start
+        // it once at boot (headless servers included), not per workspace.
+        this.setupProjectAutomationScheduler()
       }
 
       // Load existing sessions from disk
@@ -10838,7 +11319,9 @@ export class SessionManager implements ISessionManager {
     if (managed) {
       const source = { managed, token: managed.runtimeOwnerToken, generation: managed.processingGeneration }
       const previousStatus = managed.sessionStatus
+      const previous = { labels: managed.labels, sessionStatus: previousStatus }
       managed.sessionStatus = sessionStatus
+      this.noteSessionMetadataTransition(managed, previous)
       this.setMetadataWriteGuard(managed)
       // Persist in-memory state directly to avoid race with pending queue writes
       this.persistSession(managed)
@@ -11900,6 +12383,30 @@ export class SessionManager implements ISessionManager {
       }
     }
     return { kind: 'done', summary, messageId, at: Date.now() }
+  }
+
+  /** Hard cap for the run outcome's full final text (POO-503 审查 M2). */
+  private static readonly RUN_FINAL_TEXT_MAX = 8000
+
+  /**
+   * POO-503 (审查 M2): the run outcome's FULL final text — the same last
+   * final assistant message `buildDoneFresh` summarizes, but NOT folded and
+   * NOT capped at 120 code points. The bell keeps the preview; the chat first
+   * run relays this to the delegating conversation (a weekly report relayed
+   * as a 120-char preview read like the result itself). Over the cap it
+   * truncates with an honest pointer to the run conversation.
+   */
+  private buildRunFinalText(managed: ManagedSession): string | undefined {
+    for (let i = managed.messages.length - 1; i >= 0; i--) {
+      const msg = managed.messages[i]
+      if (msg.role === 'assistant' && !msg.isIntermediate) {
+        const text = typeof msg.content === 'string' ? msg.content : ''
+        const codePoints = Array.from(text)
+        if (codePoints.length <= SessionManager.RUN_FINAL_TEXT_MAX) return text
+        return `${codePoints.slice(0, SessionManager.RUN_FINAL_TEXT_MAX).join('')}…（内容较长，完整结果在这次运行的对话里）`
+      }
+    }
+    return undefined
   }
 
   /** 「没跑成」 row copy: the transcript's error row (renderer's failure
@@ -14173,7 +14680,9 @@ export class SessionManager implements ISessionManager {
               .filter(entry => !existingLabels.includes(entry))
 
             if (newEntries.length > 0) {
+              const previous = { labels: managed.labels, sessionStatus: managed.sessionStatus }
               managed.labels = [...existingLabels, ...newEntries]
+              this.noteSessionMetadataTransition(managed, previous)
               this.persistSession(managed)
               this.sendEvent({
                 type: 'labels_changed',
@@ -14530,6 +15039,12 @@ export class SessionManager implements ISessionManager {
       // POO-196: project context tools exist ONLY on a desktop turn whose
       // session is bound to the currently committed enterprise project — the
       // per-call facade re-authorization behind them is the second gate.
+      // POO-504 C2: a project automation RUN session (the session carries the
+      // scheduler's automationRunId AND a project binding) is the one
+      // unattended carve-out — it reads/writes the project files the task was
+      // created to work on. Legacy workspace automations and sessions merely
+      // spawned by a run carry `triggeredBy` WITHOUT `automationRunId` and
+      // stay fail-closed.
       const allowProjectContextNow = computeProjectContextEligibility(
         invocationSource,
         managed.hidden,
@@ -14537,6 +15052,7 @@ export class SessionManager implements ISessionManager {
         managed.origin,
         managed.productSpaceId,
         getRuntimeActiveProductSpace(),
+        Boolean(managed.triggeredBy?.automationRunId) && Boolean(managed.projectId),
       )
       if (agent.allowProjectContext !== allowProjectContextNow) {
         agent.allowProjectContext = allowProjectContextNow
@@ -15778,6 +16294,14 @@ export class SessionManager implements ISessionManager {
     // Signal intent to stop - let the event loop drain remaining events before clearing isProcessing
     // This prevents losing in-flight messages after soft interrupt
     managed.stopRequested = true
+    // POO-503 (审查 A2): only a NON-silent stop is the user's. SessionManager
+    // internals always cancel silently (no-motion watchdog replay,
+    // cancelAllProcessing, goal/plan pauses) — branding those turns as
+    // 「手动停止」 misclassifies them downstream (the PA run settlement wrote
+    // skipped over a replay that was still producing the real result).
+    if (!silent) {
+      managed.userStopRequested = true
+    }
 
     // Track interruption so the next user message gets a context note
     // telling the LLM the previous response was cut short.
@@ -16620,8 +17144,20 @@ export class SessionManager implements ISessionManager {
     // request was still armed (cancelProcessing arms it, including the 5s
     // fallback; the typed_error death path leaves it false).
     const wasStopRequested = managed.stopRequested
+    // POO-503 (审查 A2): a stop is only a USER stop when BOTH the request was
+    // armed AND the cancel came from the user (non-silent). Internal silent
+    // cancels arm `stopRequested` too — counting them as manual stops
+    // misclassified PA runs (a no-motion replay lost its real result to a
+    // bogus skipped row).
+    const wasUserStop = wasStopRequested && managed.userStopRequested === true
+    // POO-503 (审查 M5/A2): re-expose the settlement's own stop fact under a
+    // field that outlives the reset below — the PA run settlement and the
+    // kickoff fallback classify an unsettled run after the send resolves and
+    // can no longer see `stopRequested`.
+    managed.lastTurnUserStopped = wasUserStop
     this.setProcessing(managed, false)
     managed.stopRequested = false  // Reset for next turn
+    managed.userStopRequested = false
     // POO-479 unit 4: the no-motion watch dies with the turn (the finally in
     // send disarms too — this covers every other exit). A COMPLETED turn
     // releases the one-silent-replay budget (the message was answered); the
@@ -16674,12 +17210,23 @@ export class SessionManager implements ISessionManager {
     // [leak fix] turn-end ownership boundary ('viewing-left-after-turn'),
     // GATED on the explicit viewing-leave marker (P0-1, plan A): ONLY a
     // session that was actually viewed and then left gets handed back here.
-    // Sessions never viewed at all (Edit Popover, automation, Goal
-    // continuations, background tasks, no-focus drivers) are never
-    // turn-end-disposed — cross-turn runtime reuse is preserved everywhere.
+    // POO-503 (runtime reclaim): an automation-initiated session is never
+    // viewed while it works, so the viewing-leave boundary that reclaims
+    // every other session's runtime never fires for it — each finished run
+    // used to leave a pi-agent-server subprocess alive until quit. Its turn
+    // IS its whole life: with nobody watching at turn end, mark it here so
+    // the SAME choke point hands the runtime back. A run the user IS watching
+    // at turn end (opened from the run records) keeps its runtime and is
+    // reclaimed by the next viewing leave like any other session. Other
+    // never-viewed sessions (Edit Popover, Goal continuations, background
+    // tasks, no-focus drivers) keep cross-turn runtime reuse — unchanged.
     // Guard-blocked rounds keep the marker; the retry points (async-op finish,
     // auth-retry completion, next send) converge without timers.
-    this.maybeHandbackMarkedSession(managed, 'viewing-left-after-turn', { ignoreAgentProcessingFlag: true })
+    const runSettled = isAutomationInitiated(managed) && !this.isSessionBeingViewed(sessionId, managed.workspace.id)
+    if (runSettled && managed.agentOrphanedByViewingLeave !== true) {
+      managed.agentOrphanedByViewingLeave = true
+    }
+    this.maybeHandbackMarkedSession(managed, runSettled ? 'run-settled' : 'viewing-left-after-turn', { ignoreAgentProcessingFlag: true })
     const turnStartFinalMessageId = managed.turnStartFinalMessageId
     managed.turnStartFinalMessageId = undefined
     // Revoked owners still release their own processing state. They cannot
@@ -16730,6 +17277,29 @@ export class SessionManager implements ISessionManager {
     const turnDone = reason === 'complete' && !turnEndedInErrorEvent && didReceiveNewFinalMessage
 
     if (turnDone || turnFailed) {
+      // POO-496: settle a project-automation run — the record writeback and
+      // retry scheduling live in the scheduler; the outcome rides the same
+      // turn-end facts the bell uses (done → result summary, failed → reason).
+      // POO-503 (审查 M2): a done run ALSO carries the full final text
+      // (finalText) — records and the bell keep the ≤120-char summary, the
+      // chat first run relays the real result.
+      const paRunId = managed.triggeredBy?.automationRunId
+      if (paRunId && this.projectAutomationScheduler) {
+        const paFresh = turnDone
+          ? this.buildDoneFresh(managed, currentFinalMessageId!)
+          : this.buildFailedFresh(managed)
+        const paFinalText = turnDone ? this.buildRunFinalText(managed) : undefined
+        // POO-503 (审查 A7/N4): '' is no text — an empty final must not ride
+        // back as an empty-string result (the record would show an empty line).
+        const paHasFinalText = !!paFinalText && paFinalText.trim().length > 0
+        void this.projectAutomationScheduler.onRunSettled(paRunId, {
+          status: turnFailed ? 'failed' : 'ok',
+          summary: paFresh.summary,
+          ...(paHasFinalText ? { finalText: paFinalText } : {}),
+          reason: turnFailed ? paFresh.summary : undefined,
+          sessionId: managed.id,
+        })
+      }
       if (isViewing) {
         // User is watching - mark as read immediately (the event never
         // enters the notification center — spec rule: a conversation the
@@ -16814,6 +17384,36 @@ export class SessionManager implements ISessionManager {
       managed.pendingExternalMetadata = undefined
       sessionLog.info(`Applying deferred external metadata for session ${sessionId} after processing stop`)
       this.applyExternalSessionMetadata(managed, pendingHeader)
+    }
+
+    // 4.5 POO-503 (审查 A2): the PA kickoff fallback — a run the settlement
+    // hook never reached (neither turnDone nor turnFailed: a user stop, a
+    // complete-with-no-new-final-message, an internal silent cancel) settles
+    // HERE, at the turn's own end, instead of on the send promise's
+    // microtask order. Guards:
+    // - isRunPending: the real settlement above deletes the entry first —
+    //   idempotent against it;
+    // - queue EMPTY: a queued hand-off continues the run's work (the no-motion
+    //   watchdog's silent REPLAY of the same message sits at the queue front,
+    //   any queued message follows) — its own turn end settles the run with
+    //   the REAL result, so this stop must not pre-empt it (the A2 bug: the
+    //   silent-cancel replay used to be misread as a manual stop and the
+    //   replay's real result was dropped);
+    // - classification via wasUserStop (A2): only a non-silent cancel is a
+    //   manual stop → skipped (no retry, no failure count); every internal
+    //   cancel (no-motion watchdog, cancelAllProcessing, goal/plan pauses)
+    //   and every non-user-stop non-settlement end → failed with the honest
+    //   reason (the scheduler's retry ladder takes over from there).
+    const paFallbackRunId = managed.triggeredBy?.automationRunId
+    const paScheduler = this.projectAutomationScheduler
+    if (
+      paFallbackRunId
+      && managed.messageQueue.length === 0
+      && paScheduler?.isRunPending(paFallbackRunId)
+    ) {
+      void paScheduler.onRunSettled(paFallbackRunId, wasUserStop
+        ? { status: 'skipped', reason: '这次运行被手动停止', sessionId: managed.id }
+        : { status: 'failed', reason: '这次运行没有跑完（没有留下结果）', sessionId: managed.id })
     }
 
     // 5. Check queue and process or complete
@@ -20519,7 +21119,9 @@ export class SessionManager implements ISessionManager {
   async setSessionLabels(sessionId: string, labels: string[]): Promise<void> {
     const managed = this.sessions.get(sessionId)
     if (managed) {
+      const previous = { labels: managed.labels, sessionStatus: managed.sessionStatus }
       managed.labels = labels
+      this.noteSessionMetadataTransition(managed, previous)
       this.setMetadataWriteGuard(managed)
 
       this.sendEvent({
@@ -21891,7 +22493,7 @@ export class SessionManager implements ISessionManager {
    * clear reason instead of silently running at a downgraded level.
    */
   async executePromptAutomation(
-    input: ExecutePromptAutomationInput,
+    input: ExecutePromptAutomationInputWithKickoff,
   ): Promise<{ sessionId: string }> {
     const {
       workspaceId,
@@ -21905,6 +22507,9 @@ export class SessionManager implements ISessionManager {
       thinkingLevel,
       automationName,
       telegramTopic,
+      projectId,
+      automationRunId,
+      kickoff,
     } = input
 
     // POO-435: fail the run loudly when the explicitly configured level is not
@@ -21950,13 +22555,29 @@ export class SessionManager implements ISessionManager {
       llmConnection,
       model,
       thinkingLevel,
+      // POO-496: project automation runs create the session INSIDE the
+      // project so resources/skills/instructions inject like a manual
+      // project session; workspace-level automations omit it.
+      projectId,
     })
 
     // Populate triggeredBy metadata so title generation is explicitly skipped
     // and the session is identifiable as automation-initiated after reload
     const managed = this.sessions.get(session.id)
     if (managed) {
-      managed.triggeredBy = { automationName, timestamp: Date.now() }
+      managed.triggeredBy = { automationName, timestamp: Date.now(), automationRunId }
+      // POO-498 S1-a (spec §4, 12-24 拍板): a PROJECT automation run session
+      // never enters 「所有会话」/labels/status surfaces. `hidden` is the
+      // production list-exclusion flag (the edit-popover precedent): it
+      // filters the sessions:get list, the renderer meta map consumers,
+      // unread counts, the bell/notification center and reminders — while
+      // by-id reads (运行记录「去看」→ sessions:getMessages) keep working and
+      // the transcript stays reachable. Only automationRunId (project
+      // automations) hides; legacy workspace automation sessions behave as
+      // before.
+      if (automationRunId) {
+        managed.hidden = true
+      }
       this.persistSession(managed)
     }
 
@@ -21986,10 +22607,60 @@ export class SessionManager implements ISessionManager {
     }
 
     // Send the prompt
-    await this.sendMessage(session.id, prompt, undefined, undefined, {
-      skillSlugs: resolved?.skillSlugs,
-      invocationSource: 'automation', // automation turns never ask structured questions
-    })
+    if (kickoff) {
+      // POO-503 (运行契约): project-automation runs fire the prompt and return
+      // — the scheduler only waits for the run to START; the turn settles on
+      // its own and reports through the onRunSettled hook.
+      const sending = this.sendMessage(session.id, prompt, undefined, undefined, {
+        skillSlugs: resolved?.skillSlugs,
+        invocationSource: 'automation', // automation turns never ask structured questions
+      })
+      sending.catch((error) => {
+        sessionLog.error(`[ProjectAutomations] run ${session.id} failed after kickoff:`, error)
+        // The turn can no longer report through the settlement hook — settle
+        // the run here so the record and the retry ladder still happen.
+        if (automationRunId && this.projectAutomationScheduler) {
+          void this.projectAutomationScheduler.onRunSettled(automationRunId, {
+            status: 'failed',
+            reason: error instanceof Error ? error.message : String(error),
+            sessionId: session.id,
+          })
+        }
+      })
+      // POO-503 (审查 A2): last-resort settle for a send that resolved
+      // WITHOUT ever starting a turn (the deletion tombstone / a refused
+      // internal send return before any processing, so no onProcessingStopped
+      // ever fires to run the turn-end fallback). A live turn or a queued
+      // hand-off (the no-motion silent replay) keeps the run pending — the
+      // turn-end fallback in onProcessingStopped owns those, and firing here
+      // would drop the replay's real result. The check rides setImmediate so
+      // it lands AFTER the queue-drain's own setImmediate (step 5 queued it
+      // while the turn was still exiting): by then the replayed send has
+      // flipped isProcessing and this no-ops. Never classifies as a manual
+      // stop: a user stop always goes through onProcessingStopped.
+      if (automationRunId && this.projectAutomationScheduler) {
+        const scheduler = this.projectAutomationScheduler
+        void sending.then(
+          () => {},
+          () => {}, // the rejection settlement above owns this path
+        ).then(() => {
+          setImmediate(() => {
+            if (managed?.isProcessing || (managed?.messageQueue.length ?? 0) > 0) return
+            if (!scheduler.isRunPending(automationRunId)) return
+            void scheduler.onRunSettled(automationRunId, {
+              status: 'failed',
+              reason: '这次运行没有跑完（没有留下结果）',
+              sessionId: session.id,
+            })
+          })
+        })
+      }
+    } else {
+      await this.sendMessage(session.id, prompt, undefined, undefined, {
+        skillSlugs: resolved?.skillSlugs,
+        invocationSource: 'automation', // automation turns never ask structured questions
+      })
+    }
 
     return { sessionId: session.id }
   }

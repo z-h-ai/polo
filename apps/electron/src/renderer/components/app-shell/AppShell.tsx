@@ -1,6 +1,6 @@
 import type { ProjectFileEditPolicy } from "@polo-ai/shared/protocol"
 import * as React from "react"
-import { useTranslation, Trans } from "react-i18next"
+import { useTranslation } from "react-i18next"
 import { useRef, useState, useEffect, useCallback, useMemo, useSyncExternalStore } from "react"
 import { useAtomValue, useStore } from "jotai"
 import { motion, AnimatePresence, useReducedMotion } from "motion/react"
@@ -26,14 +26,13 @@ import {
   FolderOpen,
   Calendar,
   Layers,
-  ListTodo,
   Clock,
   Radio,
-  Bot,
   Info,
   MailOpen,
   Settings2,
   NotebookPen,
+  CalendarClock,
 } from "lucide-react"
 // SessionStatusIcons no longer used - icons come from dynamic sessionStatuses
 import { SourceAvatar } from "@/components/ui/source-avatar"
@@ -91,7 +90,7 @@ import { useTabShell } from "@/context/TabShellContext"
 import { useOptionalClientPage } from "@/context/ClientPageContext"
 import { getSessionTitle } from "@/utils/session"
 import { useSetAtom } from "jotai"
-import type { Session, Workspace, FileAttachment, PermissionRequest, LoadedSource, LoadedSkill, PermissionMode, SourceFilter, AutomationFilter } from "../../../shared/types"
+import type { Session, Workspace, FileAttachment, PermissionRequest, LoadedSource, LoadedSkill, PermissionMode, SourceFilter } from "../../../shared/types"
 import { sessionMetaMapAtom, sendToWorkspaceAtom, type SessionMeta } from "@/atoms/sessions"
 import { workspacePermissionDefaultsRefresherAtom } from "@/atoms/app-settings"
 import { getActiveProjectRaw, publishProjectUpdated, subscribeActiveProject } from "@/components/projects/projects-bus"
@@ -133,6 +132,14 @@ import {
 import { ProjectPromptsPage, ProjectPromptDetailPage, ProjectPromptEditorDialog } from "@/components/project-prompts/ProjectPromptsPage"
 import { ProjectPromptsEmptyState } from "@/components/project-prompts/ProjectPromptsEmptyState"
 import { ProjectPromptReviewPanel } from "@/components/project-prompts/ProjectPromptReviewPanel"
+// POO-497 PA-UI: 项目里的自动任务 — the left-rail group + list/detail/editor
+// (the view rides the skills/prompts overlay pattern).
+import { ProjectAutomationsPage, type ProjectAutomationsFilter } from "@/components/project-automations/ProjectAutomationsPage"
+import { ProjectAutomationDetailPage } from "@/components/project-automations/ProjectAutomationDetailPage"
+import { ProjectAutomationEditorDialog } from "@/components/project-automations/ProjectAutomationEditorDialog"
+import { describeNextRun } from "@/components/project-automations/project-automations-format"
+import { useProjectAutomations, projectAutomationFailureMessage } from "@/hooks/useProjectAutomations"
+import type { ProjectAutomationRunRecord, ProjectAutomationWithRecords, UpdateProjectAutomationInput } from "@polo-ai/shared/admin/project-automations-contract"
 import { useProjectPrompts, refreshProjectPrompts, usePromptsViewClosedWhileSkillsViewOpen } from "@/atoms/projectPrompts"
 import {
   extractPpromptErrorCode,
@@ -185,20 +192,15 @@ import {
   isSourcesNavigation,
   isSettingsNavigation,
   isSkillsNavigation,
-  isAutomationsNavigation,
   type NavigationState,
 } from "@/contexts/NavigationContext"
 import type { SettingsSubpage } from "../../../shared/types"
 import { ASSISTANT_SETTINGS_DEFAULT_SUBPAGE, getSettingsPageScope } from "../../../shared/settings-registry"
 import { SourcesListPanel } from "./SourcesListPanel"
 import { SkillsListPanel } from "./SkillsListPanel"
-import { AutomationsListPanel } from "../automations/AutomationsListPanel"
-import { APP_EVENTS, AGENT_EVENTS, type AutomationFilterKind, AUTOMATION_TYPE_TO_FILTER_KIND } from "../automations/types"
-import { useAutomations } from "@/hooks/useAutomations"
 import { useCreatorSkillSafetyMonitor } from "@/hooks/useCreatorSkillSafetyMonitor"
 import { deleteWorkspaceSkillWithModifiedConfirmation } from "@/lib/creator-skill-delete"
 import { creatorSkillErrorDiagnostic, translateCreatorSkillError } from "@/lib/creator-skill-errors"
-import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/components/ui/dialog"
 import { PanelHeader } from "./PanelHeader"
 import { FabNewChat } from "./FabNewChat"
 import { SendToWorkspaceDialog } from "./SendToWorkspaceDialog"
@@ -1030,9 +1032,6 @@ function AppShellContent({
   // Derive source filter from navigation state (only when in sources navigator)
   const sourceFilter: SourceFilter | null = isSourcesNavigation(navState) ? navState.filter ?? null : null
 
-  // Derive automation filter from navigation state (only when in automations navigator)
-  const automationFilter: AutomationFilter | null = isAutomationsNavigation(navState) ? navState.filter ?? null : null
-
   // Per-view filter storage: each session list view (allSessions, flagged, state:X, label:X, view:X)
   // has its own independent set of status and label filters.
   // Each filter entry stores a mode ('include' or 'exclude') for tri-state filtering.
@@ -1247,7 +1246,10 @@ function AppShellContent({
   React.useEffect(() => {
     setSkillsAtom(skillsWithLiveSafety)
   }, [setSkillsAtom, skillsWithLiveSafety])
-  // Automations — state, handlers, loading, subscriptions
+  // POO-500 PA-LEGACY (D9): the workspace automations UI is retired — the
+  // useAutomations hook, the AutomationsListPanel mount, the nav:automations
+  // sidebar group and the automation-config EditPopover all went with it.
+  // Project 自动任务 (POO-496/497, server-stored) are unaffected.
 
   // Send to Workspace dialog state (driven by sendToWorkspaceAtom set from SessionMenu/BatchSessionMenu)
   const sendToWorkspaceIds = useAtomValue(sendToWorkspaceAtom)
@@ -1255,12 +1257,6 @@ function AppShellContent({
   const handleTransferComplete = useCallback((targetWorkspaceId: string, _newSessionIds: string[]) => {
     onSelectWorkspace(targetWorkspaceId)
   }, [onSelectWorkspace])
-  const {
-    automations, automationTestResults,
-    automationPendingDelete, pendingDeleteAutomation, setAutomationPendingDelete,
-    handleTestAutomation, handleToggleAutomation, handleDuplicateAutomation, handleDeleteAutomation, confirmDeleteAutomation,
-    getAutomationHistory, handleReplayAutomation,
-  } = useAutomations(activeWorkspaceId)
 
   // Whether local MCP servers are enabled (affects stdio source status)
   const [localMcpEnabled, setLocalMcpEnabled] = React.useState(true)
@@ -1495,13 +1491,6 @@ function AppShellContent({
     if (!activeWorkspaceId) return
     navigate(routes.view.skills(skill.slug))
   }, [activeWorkspaceId, navigate])
-
-  // Handle selecting an automation from the list
-  const handleAutomationSelect = React.useCallback((automationId: string) => {
-    // Preserve current automation filter when selecting an automation
-    const type = isAutomationsNavigation(navState) ? navState.filter?.automationType : undefined
-    navigate(routes.view.automations({ automationId, type }))
-  }, [navState, navigate])
 
   // Focus zone management
   const { focusZone, focusNextZone, focusPreviousZone, currentZone } = useFocusContext()
@@ -2385,9 +2374,9 @@ function AppShellContent({
   const activeProject = useSyncExternalStore(subscribeActiveProject, getActiveProjectRaw)
   // POO-205 C8 (R7): an ENTERPRISE project tab re-skins the sidebar as the
   // PROJECT — the identity header (name/purpose/members/settings) replaces
-  // the workspace-global rows (sources/skills/automations/settings), which
-  // are workspace data and can never create a session from here. The
-  // personal space (and every other tab) keeps the unified sidebar untouched.
+  // the workspace-global rows (sources/skills/settings), which are workspace
+  // data and can never create a session from here. The personal space (and
+  // every other tab) keeps the unified sidebar untouched.
   // POO-207: the tab also opens with the sidebar collapsed (the override near
   // the sidebar-visibility state) and its header lost the 「新建会话」 button —
   // the navigator header owns new-session since POO-202.
@@ -2624,6 +2613,233 @@ function AppShellContent({
     setPendingUsedSkillSelect(null)
   }, [])
 
+  // ==========================================================================
+  // POO-497 PA-UI — the project 自动任务 view. Same overlay pattern as the
+  // skills/prompts views: the list rides the navigator slot, the detail
+  // overlays the content panels; the three project views are mutually
+  // exclusive. The data layer is useProjectAutomations (POO-496); the hook is
+  // mounted for the ACTIVE project tab whenever the tab is a project tab so
+  // the left-rail counts stay live, and refreshes when the view opens.
+  // ==========================================================================
+  const [projectAutomationsViewOpen, setProjectAutomationsViewOpen] = useState(false)
+  const [projectAutomationsFilter, setProjectAutomationsFilter] = useState<ProjectAutomationsFilter>('all')
+  const [selectedProjectAutomationId, setSelectedProjectAutomationId] = useState<string | null>(null)
+  const {
+    automations: projectAutomations,
+    loading: projectAutomationsLoading,
+    error: projectAutomationsError,
+    refresh: refreshProjectAutomations,
+    updateAutomation: updateProjectAutomationById,
+    runAutomationNow: runProjectAutomationById,
+    listRunRecords: listProjectAutomationRunRecords,
+  } = useProjectAutomations(isProjectTab ? activeProjectId : null)
+
+  const projectAutomationsScheduledCount = useMemo(
+    () => projectAutomations.reduce((count, a) => (a.kind === 'scheduled' ? count + 1 : count), 0),
+    [projectAutomations],
+  )
+  const projectAutomationsTriggeredCount = useMemo(
+    () => projectAutomations.reduce((count, a) => (a.kind === 'triggered' ? count + 1 : count), 0),
+    [projectAutomations],
+  )
+
+  const selectedProjectAutomation = useMemo(
+    () => (selectedProjectAutomationId
+      ? projectAutomations.find((a) => a.id === selectedProjectAutomationId) ?? null
+      : null),
+    [projectAutomations, selectedProjectAutomationId],
+  )
+
+  /** Trigger target display names for the human line — labels from the live
+   * workspace label tree, session statuses from the effective list. A
+   * vanished target returns null (the UI falls back to the raw id). */
+  const resolveProjectAutomationTriggerName = useCallback((trigger: ProjectAutomationWithRecords['trigger']): string | null => {
+    if (!trigger) return null
+    if (trigger.event === 'labelAdd') {
+      if (!trigger.labelId) return null
+      return findLabelById(labelConfigs, trigger.labelId)?.name ?? null
+    }
+    if (!trigger.status) return null
+    const state = effectiveSessionStatuses.find((s) => s.id === trigger.status)
+    return state ? getStatusLabel(state, t) : null
+  }, [effectiveSessionStatuses, labelConfigs, t])
+
+  // D12 editor — hosted at the shell level like the prompt create editor.
+  const [projectAutomationEditorOpen, setProjectAutomationEditorOpen] = useState(false)
+  const [projectAutomationEditorSaving, setProjectAutomationEditorSaving] = useState(false)
+  const [projectAutomationEditorError, setProjectAutomationEditorError] = useState<string | null>(null)
+
+  const openProjectAutomationsView = useCallback((filter: ProjectAutomationsFilter = 'all') => {
+    setProjectAutomationsViewOpen(true)
+    setProjectAutomationsFilter(filter)
+    setSelectedProjectAutomationId(null)
+    // Mutual exclusion — one project overlay is authoritative.
+    setProjectSkillsViewOpen(false)
+    clearProjectSkillsSelection()
+    setProjectPromptsViewOpen(false)
+    setSelectedProjectPromptId(null)
+    void refreshProjectAutomations()
+    if (navigatorAsOverlay) handleRestoreSessionList()
+  }, [clearProjectSkillsSelection, navigatorAsOverlay, refreshProjectAutomations, handleRestoreSessionList])
+
+  /** 返回对话 — the same leave-the-view path as the skills/prompts views. */
+  const closeProjectAutomationsView = useCallback(() => {
+    setProjectAutomationsViewOpen(false)
+    setSelectedProjectAutomationId(null)
+    setProjectAutomationEditorOpen(false)
+    if (navigatorAsOverlay) collapseSessionList()
+  }, [navigatorAsOverlay, collapseSessionList])
+
+  /** POO-498 (PA-CHAT): the chat-flow task pill's「编辑」link — the pill has
+   * no prop path into the shell, so it dispatches `poloai:open-project-automation`
+   * and the shell (owner of the automations view mount) opens THAT task's
+   * detail page through the PA-UI pathway. Clicks for tasks of a project
+   * other than the active tab are ignored (the pill only exists inside that
+   * project's conversation). */
+  React.useEffect(() => {
+    const handleOpenProjectAutomation = (event: Event) => {
+      const automationId = (event as CustomEvent<{ automationId?: string }>).detail?.automationId
+      if (!automationId || !isProjectTab) return
+      setProjectSkillsViewOpen(false)
+      clearProjectSkillsSelection()
+      setProjectPromptsViewOpen(false)
+      setSelectedProjectPromptId(null)
+      setProjectAutomationEditorOpen(false)
+      setSelectedProjectAutomationId(automationId)
+      setProjectAutomationsViewOpen(true)
+      void refreshProjectAutomations()
+    }
+    window.addEventListener('poloai:open-project-automation', handleOpenProjectAutomation)
+    return () => window.removeEventListener('poloai:open-project-automation', handleOpenProjectAutomation)
+  }, [isProjectTab, refreshProjectAutomations, clearProjectSkillsSelection])
+
+  /** Empty-state chips / 「+」: prefill the CURRENT project conversation and
+   * close the view so the chat is the foreground (the guided 交办 flow itself
+   * is PA-CHAT; today the composer just carries the sentence). */
+  const handleProjectAutomationsCreateInChat = useCallback((prefill?: string) => {
+    closeProjectAutomationsView()
+    navigate(routes.action.newSession({ input: prefill ?? t('projectAutomations.createSeed') }))
+    setTimeout(() => focusZone('chat', { intent: 'programmatic' }), 50)
+    // `navigate` is the module-scope hop (@/lib/navigate) — outer-scope, not
+    // a dep.
+  }, [closeProjectAutomationsView, focusZone, t])
+
+  /** List-card switch flip — one update + one toast; a failure speaks the
+   * shared pauto failure vocabulary and leaves the server truth in place
+   * (the controlled switch flips back on the next list read). */
+  const handleProjectAutomationEnabledChange = useCallback(async (automation: ProjectAutomationWithRecords, enabled: boolean) => {
+    try {
+      await updateProjectAutomationById(automation.id, { enabled })
+      toast.success(t(enabled ? 'projectAutomations.toast.resumed' : 'projectAutomations.toast.paused'))
+    } catch (error) {
+      console.error('[AppShell] Failed to toggle project automation:', error)
+      toast.error(projectAutomationFailureMessage(error))
+    }
+  }, [t, updateProjectAutomationById])
+
+  /** 立即运行 — the run session is created by the scheduler; the toast only
+   * acknowledges the START (the result lands in 运行记录). */
+  const [projectAutomationRunStartingId, setProjectAutomationRunStartingId] = useState<string | null>(null)
+  const handleProjectAutomationRunNow = useCallback(async (automationId: string) => {
+    setProjectAutomationRunStartingId(automationId)
+    try {
+      const outcome = await runProjectAutomationById(automationId)
+      // POO-503 (审查 A8): accepted WITH a reason = accepted but NOT started
+      // (e.g. the queued run's claim was rejected) — speak the reason as a
+      // warning, never the success face.
+      if (outcome.accepted && outcome.reason) {
+        toast.warning(outcome.reason)
+      } else if (outcome.accepted) {
+        toast.success(t('projectAutomations.toast.runStarted'))
+      } else {
+        toast.error(outcome.reason ?? t('projectAutomations.toast.runRejected'))
+      }
+    } catch (error) {
+      console.error('[AppShell] Failed to run project automation now:', error)
+      toast.error(projectAutomationFailureMessage(error))
+    } finally {
+      setProjectAutomationRunStartingId(null)
+    }
+  }, [runProjectAutomationById, t])
+
+  /** W5-a 去看 — open THAT conversation through the session pathway; a record
+   * whose session is not on this machine explains instead of navigating. */
+  const handleProjectAutomationOpenRecord = useCallback(async (record: ProjectAutomationRunRecord) => {
+    if (!record.sessionId) {
+      toast.error(t('projectAutomations.toast.recordNoSession'))
+      return
+    }
+    if (!sessionMetaMap.has(record.sessionId)) {
+      // S1-a (POO-498): automation run sessions no longer ride the session
+      // list, so list membership is no longer proof of local existence —
+      // probe the by-id read instead (same honest toast when the run happened
+      // on another machine / the session is gone).
+      const probe = await window.electronAPI.getSessionMessages(record.sessionId).catch(() => null)
+      if (!probe) {
+        toast.error(t('projectAutomations.toast.recordSessionMissing'))
+        return
+      }
+    }
+    closeProjectAutomationsView()
+    navigate(routes.view.allSessions(record.sessionId))
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- `navigate` is module-scope; sessionMetaMap is read at call time
+  }, [closeProjectAutomationsView, sessionMetaMap, t])
+
+  /** POO-499 PA-NOTIFY 「重跑这一次」 — the failed row's button re-runs the
+   * task NOW through the same runNow channel as 立即运行 (the run's record
+   * lands in 运行记录 when it settles). The toast only acknowledges the
+   * START (or speaks the rejection); the records refresh so the detail page
+   * picks up whatever the server already knows. */
+  const [projectAutomationRerunStartingRecordId, setProjectAutomationRerunStartingRecordId] = useState<string | null>(null)
+  const handleProjectAutomationRerunRecord = useCallback(async (record: ProjectAutomationRunRecord) => {
+    if (!selectedProjectAutomation) return
+    setProjectAutomationRerunStartingRecordId(record.id)
+    try {
+      const outcome = await runProjectAutomationById(selectedProjectAutomation.id)
+      // POO-503 (审查 A8): accepted WITH a reason = accepted but NOT started
+      // — warning + the reason, same rule as 立即运行.
+      if (outcome.accepted && outcome.reason) {
+        toast.warning(outcome.reason)
+      } else if (outcome.accepted) {
+        toast.success(t('projectAutomations.toast.rerunStarted'))
+      } else {
+        toast.error(outcome.reason ?? t('projectAutomations.toast.runRejected'))
+      }
+    } catch (error) {
+      console.error('[AppShell] Failed to re-run project automation record:', error)
+      toast.error(projectAutomationFailureMessage(error))
+    } finally {
+      setProjectAutomationRerunStartingRecordId(null)
+      // 记录行刷新 — the list read is the renderer's only record source.
+      void refreshProjectAutomations()
+    }
+  }, [refreshProjectAutomations, runProjectAutomationById, selectedProjectAutomation, t])
+
+  // D12 editor save — the host performs the update and, when the schedule
+  // changed, toasts the NEW next occurrence (same local rule as the card).
+  const handleProjectAutomationEditorSave = useCallback(async (input: UpdateProjectAutomationInput) => {
+    if (!selectedProjectAutomation) return
+    setProjectAutomationEditorSaving(true)
+    setProjectAutomationEditorError(null)
+    const scheduleChanged = input.schedule !== undefined && selectedProjectAutomation.kind === 'scheduled'
+    try {
+      await updateProjectAutomationById(selectedProjectAutomation.id, input)
+      setProjectAutomationEditorOpen(false)
+      if (scheduleChanged && input.schedule) {
+        // PA-UI-04: a time change tells the user the NEW next occurrence
+        // (computed locally under the same rule the card line uses).
+        toast.success(t('projectAutomations.toast.savedNext', { next: describeNextRun(input.schedule, new Date(), t) }))
+      } else {
+        toast.success(t('projectAutomations.toast.saved'))
+      }
+    } catch (error) {
+      console.error('[AppShell] Failed to update project automation:', error)
+      setProjectAutomationEditorError(projectAutomationFailureMessage(error))
+    } finally {
+      setProjectAutomationEditorSaving(false)
+    }
+  }, [selectedProjectAutomation, t, updateProjectAutomationById])
+
   /** Open the skills view. POO-253 v2 (render-review R1-1): the selection is
    * owned by resolveProjectSkillsSelection — desktop default-selects the first
    * skill, compact opens straight onto the tappable list. */
@@ -2641,6 +2857,9 @@ function AppShellContent({
     // exclusion keeps one overlay authoritative.
     setProjectPromptsViewOpen(false)
     setSelectedProjectPromptId(null)
+    // POO-497: the automations view joins the same overlay slot.
+    setProjectAutomationsViewOpen(false)
+    setSelectedProjectAutomationId(null)
     if (navigatorAsOverlay) handleRestoreSessionList()
   }, [committedSpaceKind, navigatorAsOverlay, handleRestoreSessionList])
 
@@ -2703,6 +2922,9 @@ function AppShellContent({
     clearProjectSkillsSelection()
     setSelectedProjectPromptId(null) // desktop reducer default-selects the first
     setProjectPromptsMain(main)
+    // POO-497: the automations view joins the same overlay slot.
+    setProjectAutomationsViewOpen(false)
+    setSelectedProjectAutomationId(null)
     if (navigatorAsOverlay) handleRestoreSessionList()
   }, [clearProjectSkillsSelection, navigatorAsOverlay, handleRestoreSessionList])
 
@@ -2736,6 +2958,7 @@ function AppShellContent({
   const rightPaneProjectOverlayOpen =
     projectSkillsViewOpen
     || projectPromptsViewOpen
+    || projectAutomationsViewOpen
     || isSettingsNavigation(navState)
   React.useEffect(() => {
     store.set(rightPaneProjectOverlaySuspendAtom, rightPaneProjectOverlayOpen)
@@ -3413,6 +3636,72 @@ function AppShellContent({
     refreshProjectPromptProposals,
   ])
 
+  // POO-497 PA-UI: the automations view's main-area overlay — the detail page
+  // while a task is selected; null otherwise (the navigator list IS the page,
+  // including the empty face + example chips). Desktop-only for now: compact
+  // keeps the list as the foreground, the detail opens over the navigator
+  // column exactly like the prompts detail ('hidden' + forceNavigatorVisible).
+  const projectAutomationsOverlayState = useMemo(() => {
+    if (!isProjectTab || !projectAutomationsViewOpen) return 'closed'
+    if (isAutoCompact) return selectedProjectAutomation ? 'detail' : 'hidden'
+    return selectedProjectAutomation ? 'detail' : 'empty'
+  }, [isProjectTab, projectAutomationsViewOpen, isAutoCompact, selectedProjectAutomation])
+  const projectAutomationsForceNavigatorVisible = isAutoCompact
+    && projectAutomationsViewOpen
+    && projectAutomationsOverlayState === 'hidden'
+  const projectAutomationsContentOverlay = useMemo(() => {
+    if (!isProjectTab || !projectAutomationsViewOpen || !projectSkillsScope || !activeProject) {
+      return null
+    }
+    if (projectAutomationsOverlayState !== 'detail' || !selectedProjectAutomation) return null
+    return (
+      <ProjectAutomationDetailPage
+        key={selectedProjectAutomation.id}
+        automation={selectedProjectAutomation}
+        isCompact={isAutoCompact}
+        onBack={closeProjectAutomationsView}
+        onBackToList={() => setSelectedProjectAutomationId(null)}
+        resolveTriggerName={resolveProjectAutomationTriggerName}
+        onEdit={() => { setProjectAutomationEditorError(null); setProjectAutomationEditorOpen(true) }}
+        onRunNow={() => { void handleProjectAutomationRunNow(selectedProjectAutomation.id) }}
+        runStarting={projectAutomationRunStartingId === selectedProjectAutomation.id}
+        onOpenRecord={handleProjectAutomationOpenRecord}
+        onRerunRecord={(record) => { void handleProjectAutomationRerunRecord(record) }}
+        rerunStartingRecordId={projectAutomationRerunStartingRecordId}
+        loadRecords={listProjectAutomationRunRecords}
+      />
+    )
+  }, [
+    isProjectTab,
+    isAutoCompact,
+    projectAutomationsViewOpen,
+    projectSkillsScope,
+    projectAutomationsOverlayState,
+    selectedProjectAutomation,
+    activeProject,
+    closeProjectAutomationsView,
+    resolveProjectAutomationTriggerName,
+    handleProjectAutomationRunNow,
+    projectAutomationRunStartingId,
+    handleProjectAutomationOpenRecord,
+    handleProjectAutomationRerunRecord,
+    projectAutomationRerunStartingRecordId,
+    listProjectAutomationRunRecords,
+  ])
+
+  // The D12 editor dialog (hosted at the shell level like the prompt editor).
+  const projectAutomationsEditorDialog = (isProjectTab && projectSkillsScope && selectedProjectAutomation) ? (
+    <ProjectAutomationEditorDialog
+      open={projectAutomationEditorOpen}
+      automation={selectedProjectAutomation}
+      saving={projectAutomationEditorSaving}
+      errorMessage={projectAutomationEditorError}
+      resolveTriggerName={resolveProjectAutomationTriggerName}
+      onCancel={() => { if (!projectAutomationEditorSaving) { setProjectAutomationEditorOpen(false); setProjectAutomationEditorError(null) } }}
+      onSave={(input) => { void handleProjectAutomationEditorSave(input) }}
+    />
+  ) : null
+
   // The create editor lives at the shell level: the page's 「+」, the list's
   // empty-state entry and the composer's 「新建常用提示词…」 bus event all
   // land here (CMD-07 / CMD-12).
@@ -3518,10 +3807,11 @@ function AppShellContent({
       if (shellActiveTab.type !== 'project') return
       if (projectSkillsViewOpen) handleProjectSkillsCloseView()
       if (projectPromptsViewOpen) handleProjectPromptsCloseView()
+      if (projectAutomationsViewOpen) closeProjectAutomationsView()
     }
     window.addEventListener(TAB_REACTIVATED_EVENT, handleTabReactivated)
     return () => window.removeEventListener(TAB_REACTIVATED_EVENT, handleTabReactivated)
-  }, [handleProjectPromptsCloseView, handleProjectSkillsCloseView, projectPromptsViewOpen, projectSkillsViewOpen, shellActiveTab])
+  }, [closeProjectAutomationsView, handleProjectPromptsCloseView, handleProjectSkillsCloseView, projectAutomationsViewOpen, projectPromptsViewOpen, projectSkillsViewOpen, shellActiveTab])
 
   const workspaceSessionMetas = useMemo(() => {
     const metas = Array.from(sessionMetaMap.values())
@@ -3603,16 +3893,9 @@ function AppShellContent({
     return counts
   }, [sources])
 
-  // Count automations by type for the Automations dropdown subcategories
-  const automationTypeCounts = useMemo(() => {
-    const counts = { scheduled: 0, event: 0, agentic: 0 }
-    for (const automation of automations) {
-      if (automation.event === 'SchedulerTick') counts.scheduled++
-      else if ((APP_EVENTS as string[]).includes(automation.event)) counts.event++
-      else if ((AGENT_EVENTS as string[]).includes(automation.event)) counts.agentic++
-    }
-    return counts
-  }, [automations])
+  // POO-500 PA-LEGACY: the workspace-automation nav counts went away with the
+  // retired nav:automations group (D9); project 自动任务 counts live in
+  // projectAutomationsScheduledCount/TriggeredCount below.
 
   // Filter session metadata based on sidebar mode and chat filter
   const filteredSessionMetas = useMemo(() => {
@@ -3838,14 +4121,7 @@ function AppShellContent({
     isSearchModeActive: searchActive,
     chatDisplayRef,
     onChatMatchInfoChange: handleChatMatchInfoChange,
-    onTestAutomation: handleTestAutomation,
-    onToggleAutomation: handleToggleAutomation,
-    onDuplicateAutomation: handleDuplicateAutomation,
-    onDeleteAutomation: handleDeleteAutomation,
-    automationTestResults,
-    getAutomationHistory,
-    onReplayAutomation: handleReplayAutomation,
-  }), [contextValue, activeWorkspaceId, remoteWorkspaceId, handleDeleteSession, sources, skillsWithLiveSafety, session.selected, activeSessionWorkingDirectory, displayLabelConfigs, handleSessionLabelsChange, enabledModes, defaultPermissionMode, effectiveSessionStatuses, handleSessionSourcesChange, isAutoCompact, navigatorAsOverlay, navigatorOverlayOpen, spaceDecision.form, handleToggleNavigatorOverlay, handleRestoreSessionList, handleSessionListHoverEnter, handleSessionListHoverLeave, handleSetSessionListPinned, isProjectTab, searchActive, searchQuery, handleChatMatchInfoChange, handleTestAutomation, handleToggleAutomation, handleDuplicateAutomation, handleDeleteAutomation, automationTestResults, getAutomationHistory, handleReplayAutomation, browserArea, sessionBrowserArea, sessionAreaHasTabs])
+  }), [contextValue, activeWorkspaceId, remoteWorkspaceId, handleDeleteSession, sources, skillsWithLiveSafety, session.selected, activeSessionWorkingDirectory, displayLabelConfigs, handleSessionLabelsChange, enabledModes, defaultPermissionMode, effectiveSessionStatuses, handleSessionSourcesChange, isAutoCompact, navigatorAsOverlay, navigatorOverlayOpen, spaceDecision.form, handleToggleNavigatorOverlay, handleRestoreSessionList, handleSessionListHoverEnter, handleSessionListHoverLeave, handleSetSessionListPinned, isProjectTab, searchActive, searchQuery, handleChatMatchInfoChange, browserArea, sessionBrowserArea, sessionAreaHasTabs])
 
   // Persist expanded folders to localStorage (workspace-scoped)
   React.useEffect(() => {
@@ -3943,22 +4219,8 @@ function AppShellContent({
     navigate(routes.view.skills())
   }, [])
 
-  // Handlers for automations view
-  const handleAutomationsClick = useCallback(() => {
-    navigate(routes.view.automations())
-  }, [])
-
-  const handleAutomationsScheduledClick = useCallback(() => {
-    navigate(routes.view.automationsScheduled())
-  }, [])
-
-  const handleAutomationsEventClick = useCallback(() => {
-    navigate(routes.view.automationsEvent())
-  }, [])
-
-  const handleAutomationsAgenticClick = useCallback(() => {
-    navigate(routes.view.automationsAgentic())
-  }, [])
+  // POO-500 PA-LEGACY: the handleAutomations*Click handlers went away with
+  // the retired nav:automations group (D9).
 
   // Handler for settings view. With no arg → bare `settings` route (navigator-only
   // in compact mode, App fallback on desktop). With an arg → `settings/<subpage>`.
@@ -3980,7 +4242,7 @@ function AppShellContent({
   // We use controlled popovers instead of deep links so the user can type
   // their request in the popover UI before opening a new chat window.
   // add-source variants: add-source (generic), add-source-api, add-source-mcp, add-source-local
-  const [editPopoverOpen, setEditPopoverOpen] = useState<'statuses' | 'labels' | 'views' | 'add-source' | 'add-source-api' | 'add-source-mcp' | 'add-source-local' | 'add-skill' | 'add-label' | 'automation-config' | null>(null)
+  const [editPopoverOpen, setEditPopoverOpen] = useState<'statuses' | 'labels' | 'views' | 'add-source' | 'add-source-api' | 'add-source-mcp' | 'add-source-local' | 'add-skill' | 'add-label' | null>(null)
 
   // Stores the Y position of the last right-clicked sidebar item so the EditPopover
   // appears near it rather than at a fixed location. Updated synchronously before
@@ -4090,13 +4352,6 @@ function AppShellContent({
   const openAddSkill = useCallback(() => {
     captureContextMenuPosition()
     setTimeout(() => setEditPopoverOpen('add-skill'), 50)
-  }, [captureContextMenuPosition])
-
-  // Handler for "Add Automation" context menu action
-  // Opens the EditPopover for adding a new automation
-  const openAddAutomation = useCallback(() => {
-    captureContextMenuPosition()
-    setTimeout(() => setEditPopoverOpen('automation-config'), 50)
   }, [captureContextMenuPosition])
 
   // Create a new chat and select it
@@ -4221,14 +4476,14 @@ function AppShellContent({
     }
     flattenTree(labelTree)
 
-    // 3. Sources, Skills, Automations, Settings
+    // 3. Sources, Skills, Settings (POO-500 PA-LEGACY: the nav:automations
+    // keyboard-nav entry went away with the retired workspace automations UI)
     result.push({ id: 'nav:sources', type: 'nav', action: handleSourcesClick })
     result.push({ id: 'nav:skills', type: 'nav', action: handleSkillsClick })
-    result.push({ id: 'nav:automations', type: 'nav', action: handleAutomationsClick })
     result.push({ id: 'nav:settings', type: 'nav', action: handleAssistantSettingsClick })
 
     return result
-  }, [handleAllSessionsClick, handleFlaggedClick, handleArchivedClick, handleSessionStatusClick, effectiveSessionStatuses, handleLabelClick, labelTree, handleSourcesClick, handleSkillsClick, handleAutomationsClick, handleAssistantSettingsClick])
+  }, [handleAllSessionsClick, handleFlaggedClick, handleArchivedClick, handleSessionStatusClick, effectiveSessionStatuses, handleLabelClick, labelTree, handleSourcesClick, handleSkillsClick, handleAssistantSettingsClick])
 
   // Toggle folder expanded state
   const handleToggleFolder = React.useCallback((path: string) => {
@@ -4348,16 +4603,8 @@ function AppShellContent({
       return t("sidebar.allSkills")
     }
 
-    // Automations navigator
-    if (isAutomationsNavigation(navState)) {
-      if (!automationFilter) return t("sidebar.allAutomations")
-      switch (automationFilter.automationType) {
-        case 'scheduled': return t("sidebar.scheduled")
-        case 'event': return t("sidebar.eventBased")
-        case 'agentic': return t("sidebar.agentic")
-        default: return t("sidebar.allAutomations")
-      }
-    }
+    // POO-500 PA-LEGACY: the automations-navigator title branch is retired
+    // with the nav:automations group (D9).
 
     // Settings navigator
     if (isSettingsNavigation(navState)) return t("sidebar.settings")
@@ -4379,7 +4626,7 @@ function AppShellContent({
       default:
         return t("sidebar.allSessions")
     }
-  }, [navState, t, sessionFilter, automationFilter, labelConfigs, viewConfigs, effectiveSessionStatuses])
+  }, [navState, t, sessionFilter, labelConfigs, viewConfigs, effectiveSessionStatuses])
 
   const projectSkillsNavHeaderState = useMemo(() => resolveProjectSkillsNavigatorState({
     isProjectTab,
@@ -4397,7 +4644,18 @@ function AppShellContent({
     defaultTitle: listTitle,
     projectSkillsTitle: t('projectPrompts.title'),
   }), [isProjectTab, projectPromptsViewOpen, navState, listTitle, t])
-  const projectNavHeaderState = projectPromptsViewOpen ? projectPromptsNavHeaderState : projectSkillsNavHeaderState
+  // POO-497 PA-UI: the automations view rides the same header — its open
+  // state wins (the three project views stay mutually exclusive).
+  const projectAutomationsNavHeaderState = useMemo(() => resolveProjectSkillsNavigatorState({
+    isProjectTab,
+    projectSkillsViewOpen: projectAutomationsViewOpen,
+    isSessionsNav: isSessionsNavigation(navState),
+    defaultTitle: listTitle,
+    projectSkillsTitle: t('projectAutomations.title'),
+  }), [isProjectTab, projectAutomationsViewOpen, navState, listTitle, t])
+  const projectNavHeaderState = projectAutomationsViewOpen
+    ? projectAutomationsNavHeaderState
+    : (projectPromptsViewOpen ? projectPromptsNavHeaderState : projectSkillsNavHeaderState)
   // Each node renders with condensed height (compact: true) since many labels expected.
   // Clicking any label navigates to its filter view; the chevron toggles expand/collapse.
   const buildLabelSidebarItems = useCallback((nodes: LabelTreeNode[]): any[] => {
@@ -4610,7 +4868,7 @@ function AppShellContent({
                       title: t("sidebar.labels"),
                       icon: Tag,
                       // Only highlighted when "Labels" itself is selected (not sub-labels)
-                      variant: (!projectSkillsViewOpen && sessionFilter?.kind === 'label' && sessionFilter.labelId === '__all__') ? "default" as const : "ghost" as const,
+                      variant: (!projectSkillsViewOpen && !projectAutomationsViewOpen && sessionFilter?.kind === 'label' && sessionFilter.labelId === '__all__') ? "default" as const : "ghost" as const,
                       // Clicking navigates to "all labeled sessions" view
                       onClick: () => handleLabelClick('__all__'),
                       expandable: true,
@@ -4623,8 +4881,40 @@ function AppShellContent({
                       },
                       items: buildLabelSidebarItems(labelTree),
                     },
-                    // POO-253: Enterprise project tab dedicated Skills entry (separated by a thin divider)
+                    // POO-497 PA-UI (W1-b/W2-b): the project 自动任务 group —
+                    // RIGHT AFTER 标签, BEFORE 技能 (the W2-B placement), with
+                    // the 定时/触发 sub-items carrying live kind counts. The
+                    // sub-item click opens the list pre-filtered; the group
+                    // itself opens the unfiltered list.
                     ...(isProjectTab ? [
+                      {
+                        id: "nav:projectAutomations",
+                        title: t("projectAutomations.sidebarTitle"),
+                        icon: CalendarClock,
+                        variant: projectAutomationsViewOpen ? "default" as const : "ghost" as const,
+                        onClick: () => openProjectAutomationsView('all'),
+                        expandable: true,
+                        expanded: isExpanded('nav:projectAutomations'),
+                        onToggle: () => toggleExpanded('nav:projectAutomations'),
+                        items: [
+                          {
+                            id: "nav:projectAutomations:scheduled",
+                            title: t("projectAutomations.kind.scheduled"),
+                            label: projectAutomationsScheduledCount > 0 ? String(projectAutomationsScheduledCount) : undefined,
+                            icon: Clock,
+                            variant: (projectAutomationsViewOpen && projectAutomationsFilter === 'scheduled') ? "default" as const : "ghost" as const,
+                            onClick: () => openProjectAutomationsView('scheduled'),
+                          },
+                          {
+                            id: "nav:projectAutomations:triggered",
+                            title: t("projectAutomations.kind.triggered"),
+                            label: projectAutomationsTriggeredCount > 0 ? String(projectAutomationsTriggeredCount) : undefined,
+                            icon: Radio,
+                            variant: (projectAutomationsViewOpen && projectAutomationsFilter === 'triggered') ? "default" as const : "ghost" as const,
+                            onClick: () => openProjectAutomationsView('triggered'),
+                          },
+                        ],
+                      },
                       { id: "separator:project-skills", type: "separator" as const },
                       {
                         id: "nav:projectSkills",
@@ -4735,51 +5025,12 @@ function AppShellContent({
                         onAddSkill: openAddSkill,
                       },
                     },
-                    {
-                      id: "nav:automations",
-                      title: t("sidebar.automations"),
-                      label: String(automations.length),
-                      icon: ListTodo,
-                      variant: (isAutomationsNavigation(navState) && !automationFilter) ? "default" : "ghost",
-                      onClick: handleAutomationsClick,
-                      expandable: true,
-                      expanded: isExpanded('nav:automations'),
-                      onToggle: () => toggleExpanded('nav:automations'),
-                      contextMenu: {
-                        type: 'automations' as const,
-                        onAddAutomation: openAddAutomation,
-                      },
-                      items: [
-                        {
-                          id: "nav:automations:scheduled",
-                          title: t("sidebar.scheduled"),
-                          label: String(automationTypeCounts.scheduled),
-                          icon: Clock,
-                          variant: (automationFilter?.kind === 'type' && automationFilter.automationType === 'scheduled') ? "default" : "ghost",
-                          onClick: handleAutomationsScheduledClick,
-                          contextMenu: { type: 'automations' as const, onAddAutomation: openAddAutomation },
-                        },
-                        {
-                          id: "nav:automations:event",
-                          title: t("sidebar.eventBased"),
-                          label: String(automationTypeCounts.event),
-                          icon: Radio,
-                          variant: (automationFilter?.kind === 'type' && automationFilter.automationType === 'event') ? "default" : "ghost",
-                          onClick: handleAutomationsEventClick,
-                          contextMenu: { type: 'automations' as const, onAddAutomation: openAddAutomation },
-                        },
-                        {
-                          id: "nav:automations:agentic",
-                          title: t("sidebar.agentic"),
-                          label: String(automationTypeCounts.agentic),
-                          icon: Bot,
-                          variant: (automationFilter?.kind === 'type' && automationFilter.automationType === 'agentic') ? "default" : "ghost",
-                          onClick: handleAutomationsAgenticClick,
-                          contextMenu: { type: 'automations' as const, onAddAutomation: openAddAutomation },
-                        },
-                      ],
-                    },
-                    // --- Assistant Settings (one click, below Automations) ---
+                    // POO-500 PA-LEGACY (D9): the workspace-automations nav
+                    // group (自动化/定时/事件/智能体 + live counts) is retired
+                    // together with the automation-config popover and the
+                    // AutomationsListPanel mount. The project 自动任务 group
+                    // (nav:projectAutomations) above replaces the entry.
+                    // --- Assistant Settings (one click, below Skills) ---
                     {
                       id: "nav:settings",
                       title: t("sidebar.settings"),
@@ -4816,6 +5067,19 @@ function AppShellContent({
                 // renders nothing — the corner 返回首页 button it hosted is
                 // RETIRED (the permanent TopBar owns the way home again);
                 // resolveProjectSkillsNavigatorCloseAction itself is unchanged.
+                // POO-497: the automations view owns the compact header X
+                // first (mutual exclusion makes at most one view open).
+                if (isAutoCompact && isProjectTab && projectAutomationsViewOpen) {
+                  return (
+                    <PanelHeaderCenterButton
+                      icon={<X className="h-4 w-4" />}
+                      onClick={closeProjectAutomationsView}
+                      tooltip={t('projectAutomations.backToChat')}
+                      aria-label={t('projectAutomations.backToChat')}
+                      data-testid="project-automations-navigator-close-view-button"
+                    />
+                  )
+                }
                 const closeAction = resolveProjectSkillsNavigatorCloseAction({
                   isAutoCompact,
                   isProjectTab,
@@ -4834,18 +5098,6 @@ function AppShellContent({
                 }
                 return undefined
               })()}
-              badge={automationFilter?.automationType === 'scheduled' ? (
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <span className="text-muted-foreground/50 cursor-default flex items-center titlebar-no-drag">
-                      <Info className="h-3 w-3" />
-                    </span>
-                  </TooltipTrigger>
-                  <TooltipContent side="bottom" className="max-w-[220px]">
-                    {t('automations.schedulingRequiresRunning')}
-                  </TooltipContent>
-                </Tooltip>
-              ) : undefined}
               leadingAction={
                 /* POO-202 + POO-249 M1-A: single PanelLeft button in the
                    navigator header — the main switch (主开关). In overlay mode
@@ -5520,18 +5772,8 @@ function AppShellContent({
                       {...getEditConfig('add-skill', activeWorkspace.rootPath)}
                     />
                   )}
-                  {/* Add Automation button (only for automations mode) */}
-                  {isAutomationsNavigation(navState) && activeWorkspace && (
-                    <EditPopover
-                      trigger={
-                        <HeaderIconButton
-                          icon={<Plus className="h-4 w-4" />}
-                          tooltip={t("sidebarMenu.addAutomation")}
-                        />
-                      }
-                      {...getEditConfig('automation-config', activeWorkspace.rootPath)}
-                    />
-                  )}
+                  {/* POO-500 PA-LEGACY: the automations-mode 「+ 新建自动化」
+                      header entry is retired with the workspace automations UI. */}
                 </>
               }
             />
@@ -5539,8 +5781,28 @@ function AppShellContent({
                 detail / review / empty render in the content-panel overlay
                 (PanelStackContainer contentOverlay), the 三栏 layout.
                 POO-305 D5: the prompts view rides the same slot, mutually
-                exclusive with the skills view. */}
-            {isProjectTab && projectPromptsViewOpen && projectSkillsScope && activeProject ? (
+                exclusive with the skills view.
+                POO-497 PA-UI: the 自动任务 list rides the same slot too (the
+                empty face + example chips render INSIDE the list — the
+                detail overlays the content panels). */}
+            {isProjectTab && projectAutomationsViewOpen && projectSkillsScope && activeProject ? (
+              <ProjectAutomationsPage
+                key={`pauto-${projectSkillsScope.projectId}`}
+                automations={projectAutomations}
+                loading={projectAutomationsLoading}
+                loadFailed={projectAutomationsError}
+                onRetry={() => { void refreshProjectAutomations() }}
+                filter={projectAutomationsFilter}
+                onFilterChange={setProjectAutomationsFilter}
+                selectedAutomationId={selectedProjectAutomationId}
+                onSelect={(automation) => setSelectedProjectAutomationId(automation.id)}
+                resolveMemberName={resolveProjectMemberName}
+                resolveTriggerName={resolveProjectAutomationTriggerName}
+                viewerAccountId={activeProject.accountId}
+                onEnabledChange={(automation, enabled) => { void handleProjectAutomationEnabledChange(automation, enabled) }}
+                onCreateInChat={handleProjectAutomationsCreateInChat}
+              />
+            ) : isProjectTab && projectPromptsViewOpen && projectSkillsScope && activeProject ? (
               <ProjectPromptsPage
                 key={`prompts-${projectSkillsScope.projectId}`}
                 scope={projectSkillsScope}
@@ -5660,20 +5922,9 @@ function AppShellContent({
                 selectedSkillSlug={isSkillsNavigation(navState) && navState.details?.type === 'skill' ? navState.details.skillSlug : null}
               />
             )}
-            {isAutomationsNavigation(navState) && (
-              /* Automations List - filtered by type if automationFilter is active */
-              <AutomationsListPanel
-                automations={automations}
-                automationFilter={automationFilter ? { kind: AUTOMATION_TYPE_TO_FILTER_KIND[automationFilter.automationType] ?? 'all' } : undefined}
-                onAutomationClick={handleAutomationSelect}
-                onTestAutomation={handleTestAutomation}
-                onToggleAutomation={handleToggleAutomation}
-                onDuplicateAutomation={handleDuplicateAutomation}
-                onDeleteAutomation={handleDeleteAutomation}
-                selectedAutomationId={isAutomationsNavigation(navState) && navState.details ? navState.details.automationId : null}
-                workspaceRootPath={activeWorkspace?.rootPath}
-              />
-            )}
+            {/* POO-500 PA-LEGACY (D9): the AutomationsListPanel mount is
+                retired with the nav:automations group — the component file
+                stays (unused) to keep the deletion reviewable. */}
             {isSettingsNavigation(navState) && (
               /* Settings Navigator */
               <SettingsNavigator
@@ -5753,8 +6004,9 @@ function AppShellContent({
           isSidebarAndNavigatorHidden={effectiveSidebarAndNavigatorHidden}
           // POO-253 v2: the skills view main area — detail / review / empty —
           // overlays the content panels (chat stays mounted underneath).
-          contentOverlay={projectSkillsContentOverlay ?? projectPromptsContentOverlay}
-          forceNavigatorVisible={projectSkillsForceNavigatorVisible || projectPromptsForceNavigatorVisible}
+          // POO-497: the automations detail joins the same overlay slot.
+          contentOverlay={projectAutomationsContentOverlay ?? projectSkillsContentOverlay ?? projectPromptsContentOverlay}
+          forceNavigatorVisible={projectAutomationsForceNavigatorVisible || projectSkillsForceNavigatorVisible || projectPromptsForceNavigatorVisible}
           // POO-221: this prop only drives PanelSlot's `isAtRightEdge` corner
           // rounding (and its compact-branch equivalent) — it never controls
           // whether the right pane mounts (that is the RightSidebarPane block
@@ -6053,22 +6305,8 @@ function AppShellContent({
             align="start"
             {...getEditConfig('add-skill', activeWorkspace.rootPath)}
           />
-          {/* Add Automation EditPopover - triggered from "Add Automation" context menu in automations */}
-          <EditPopover
-            open={editPopoverOpen === 'automation-config'}
-            onOpenChange={(isOpen) => setEditPopoverOpen(isOpen ? 'automation-config' : null)}
-            modal={true}
-            trigger={
-              <div
-                className="fixed w-0 h-0 pointer-events-none"
-                style={{ left: sidebarWidth + 20, top: editPopoverAnchorY.current }}
-                aria-hidden="true"
-              />
-            }
-            side="bottom"
-            align="start"
-            {...getEditConfig('automation-config', activeWorkspace.rootPath)}
-          />
+          {/* POO-500 PA-LEGACY: the automation-config EditPopover (right-click
+              「新建自动化」 anchor) is retired with the workspace automations UI. */}
           {/* Add Label EditPopover - triggered from "Add New Label" context menu on labels */}
           <EditPopover
             open={editPopoverOpen === 'add-label'}
@@ -6113,25 +6351,12 @@ function AppShellContent({
           all open it). */}
       {projectPromptsCreateDialog}
 
-      {/* Delete automation confirmation dialog */}
-      <Dialog open={!!automationPendingDelete} onOpenChange={(open) => { if (!open) setAutomationPendingDelete(null) }}>
-        <DialogContent showCloseButton={false}>
-          <DialogHeader>
-            <DialogTitle>{t("dialog.deleteAutomation.title")}</DialogTitle>
-            <DialogDescription>
-              <Trans
-                i18nKey="dialog.deleteAutomation.description"
-                values={{ name: pendingDeleteAutomation?.name }}
-                components={{ strong: <strong /> }}
-              />
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setAutomationPendingDelete(null)}>{t("common.cancel")}</Button>
-            <Button variant="destructive" onClick={confirmDeleteAutomation}>{t("common.delete")}</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {/* POO-497 PA-UI (D12): the 自动任务 三行轻编辑器 — the detail's 编辑
+          opens it; the save goes through automations:update (no AI hop). */}
+      {projectAutomationsEditorDialog}
+
+      {/* POO-500 PA-LEGACY: the workspace-automation delete confirmation
+          dialog is retired with the AutomationsListPanel that triggered it. */}
 
       {/* Send to Workspace dialog (driven by sendToWorkspaceAtom) */}
       <SendToWorkspaceDialog

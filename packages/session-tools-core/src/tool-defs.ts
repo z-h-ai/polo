@@ -53,6 +53,17 @@ import { handleSetSessionLabels } from './handlers/set-session-labels.ts';
 import { handleSetSessionStatus } from './handlers/set-session-status.ts';
 import { handleGetSessionInfo } from './handlers/get-session-info.ts';
 import { handleListSessions } from './handlers/list-sessions.ts';
+// POO-498 (PA-CHAT): the project automations tools — backend-executed; the
+// handlers run host-side with the SessionManager-stamped facade.
+import {
+  handleAutomationsCreate,
+  handleAutomationsUpdate,
+  handleAutomationsSetEnabled,
+  AUTOMATIONS_CREATE_TOOL_NAME,
+  AUTOMATIONS_UPDATE_TOOL_NAME,
+  AUTOMATIONS_SET_ENABLED_TOOL_NAME,
+  PROJECT_AUTOMATIONS_TOOL_NAME_SET,
+} from './handlers/project-automations.ts';
 import { handleSendAgentMessage } from './handlers/send-agent-message.ts';
 import { handleListMessagingChannels, handleUnbindMessagingChannel } from './handlers/messaging.ts';
 import {
@@ -801,6 +812,58 @@ export const AssistantPublishAirdropSchema = z.object({
     .describe('Optional normally-skipped TOP-LEVEL directories (such as "design" or "verify") to include.'),
 }).strict();
 
+// POO-498 (PA-CHAT) project automations — schemas mirror the admin contract
+// (`CreateProjectAutomationInputSchema` / `UpdateProjectAutomationInputSchema`
+// in @polo-ai/shared/admin/project-automations-contract, which re-validates
+// server-side behind the facade, cross-field rules included). The DEFS
+// schemas stay plain ZodObjects (registry typing + JSON Schema conversion —
+// refinements don't survive either), so the human-language cross-field
+// rejection comes back from the facade instead.
+const AutomationsScheduleSchema = z.object({
+  freq: z.enum(['daily', 'weekly', 'monthly']).describe('每天 daily / 每周 weekly / 每月 monthly'),
+  time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Must be HH:mm (24-hour)').describe('"HH:mm" 24 小时制（北京时间）'),
+  weekdays: z.array(z.number().int().min(1).max(7)).min(1).max(7).optional()
+    .describe('weekly only: ISO weekday numbers, 1 = Monday … 7 = Sunday'),
+  monthDay: z.number().int().min(1).max(31).optional()
+    .describe('monthly only: day of month (1-31; months without it skip)'),
+  workdayOnly: z.boolean().optional().describe('仅工作日'),
+}).strict();
+
+const AutomationsTriggerSchema = z.object({
+  event: z.enum(['labelAdd', 'sessionStatus']).describe('labelAdd = 会话打上某标签时；sessionStatus = 会话状态变为某状态时'),
+  labelId: z.string().min(1).max(128).optional().describe('labelAdd only: the project label ID whose attachment fires the run'),
+  status: z.string().min(1).max(64).optional().describe('sessionStatus only: the session status ID whose transition fires the run'),
+}).strict();
+
+export const AutomationsCreateArgsSchema = z.object({
+  projectId: z.string().min(1).max(40).describe('The project this task belongs to — the CURRENT project conversation\'s project id'),
+  name: z.string().min(1).max(256).describe('任务名，一句话说清做什么（如「上周经营周报」）'),
+  kind: z.enum(['scheduled', 'triggered']).describe('scheduled = 定时任务；triggered = 触发任务'),
+  schedule: AutomationsScheduleSchema.optional().describe('kind=scheduled 时必填：什么时候运行'),
+  trigger: AutomationsTriggerSchema.optional().describe('kind=triggered 时必填：什么事件发生时运行'),
+  instruction: z.string().min(1).max(2000).describe('每次运行要做什么——写给自己的完整指令'),
+});
+
+export const AutomationsUpdateArgsSchema = z.object({
+  projectId: z.string().min(1).max(40).describe('The project the task belongs to'),
+  automationId: z.string().min(1).describe('The task id (from automations_create or the task list)'),
+  input: z.object({
+    name: z.string().min(1).max(256).optional(),
+    kind: z.enum(['scheduled', 'triggered']).optional()
+      .describe('Switching kind requires the matching schedule/trigger payload in the SAME update'),
+    schedule: AutomationsScheduleSchema.nullable().optional().describe('New schedule (scheduled kind); null clears it'),
+    trigger: AutomationsTriggerSchema.nullable().optional().describe('New trigger (triggered kind); null clears it'),
+    instruction: z.string().min(1).max(2000).optional().describe('New instruction'),
+    enabled: z.boolean().optional().describe('false = 暂停；true = 恢复'),
+  }).strict().describe('只带要改的字段'),
+});
+
+export const AutomationsSetEnabledArgsSchema = z.object({
+  projectId: z.string().min(1).max(40).describe('The project the task belongs to'),
+  automationId: z.string().min(1).describe('The task id'),
+  enabled: z.boolean().describe('true = 恢复运行；false = 暂停'),
+});
+
 // Session self-management tools
 export const SetSessionLabelsSchema = z.object({
   sessionId: z.string().optional().describe('Session ID to update. Omit to update the current session.'),
@@ -1221,6 +1284,18 @@ Call with no arguments to introspect your own session state.`,
 Use filters (status, label, search) to narrow results instead of fetching everything. Default limit is 20 sessions.
 Use get_session_info for full details on a specific session (list-then-detail pattern).`,
 
+  automations_create: `在当前项目里建一个自动任务（定时任务或触发任务）。用户在对话里说「每周一早上 9 点做周报」「以后会话打上『已完成』标签就把结论整理进周报」这类交办时调用。这个调用会等第一次试做结束才返回：返回里有 firstRunStarted（第一次是否真的启动了：false 表示没启动，照实告诉用户原因，不要说已经在跑）、firstRunResult（第一次的结果全文，你要用普通消息带给用户；没有文字结果时会是一句中性说明，照着转述即可）、firstRunReason 或 firstRunNote（没做成的原因，照实告诉用户，并说明任务本身已经设好）、firstRunPending（第一次还在做，告诉用户做完后在任务的运行记录里看）。不要请求确认；回执（时间和做什么，外加「现在先做第一份给你看」）要在调用这个工具之前先说出来。
+
+- kind=scheduled（定时任务）必填 schedule：freq（daily/weekly/monthly）＋ time（"HH:mm"，北京时间）；weekly 要 weekdays（1=周一…7=周日），monthly 要 monthDay（1-31）。
+- kind=triggered（触发任务）必填 trigger：event=labelAdd 配 labelId（项目标签 id），event=sessionStatus 配 status（状态 id）。拿不准标签或状态的 id 时，先用可用的标签/状态工具或向用户要原始 id。
+- instruction 写清楚每次运行要做什么（交给运行时的完整指令），不要写时间——时间在 schedule 里。
+
+只在项目对话里可用；任务属于 projectId 指向的这个项目，成员可见。`,
+
+  automations_update: `改一个已有的自动任务：名称、时间（schedule）、触发条件（trigger）、要做什么（instruction），或换 kind（换的时候同一次调用里带上对应的 schedule 或 trigger）。只带要改的字段。用户说「把周报改成每周五」「换个说法」时调用。不要问确认，改完用一句话告诉用户结果和时间。`,
+
+  automations_set_enabled: `暂停或恢复一个自动任务（enabled=false 暂停，true 恢复）。用户说「先把周报停了」「恢复那个任务」时调用。`,
+
   send_agent_message: `Send a message to another session. The message is delivered with your session ID so the target can reply back.
 
 Use this to coordinate with spawned sessions, send follow-up instructions, or relay information between sessions.
@@ -1562,6 +1637,15 @@ export const SESSION_TOOL_DEFS: SessionToolDef[] = [
   { name: 'set_session_status', description: TOOL_DESCRIPTIONS.set_session_status, inputSchema: SetSessionStatusSchema, executionMode: 'registry', safeMode: 'block', handler: handleSetSessionStatus },
   { name: 'get_session_info', description: TOOL_DESCRIPTIONS.get_session_info, inputSchema: GetSessionInfoSchema, executionMode: 'registry', safeMode: 'allow', readOnly: true, handler: handleGetSessionInfo },
   { name: 'list_sessions', description: TOOL_DESCRIPTIONS.list_sessions, inputSchema: ListSessionsSchema, executionMode: 'registry', safeMode: 'allow', readOnly: true, handler: handleListSessions },
+  // POO-498 (PA-CHAT): the project automations tools (对话交办). Backend-
+  // executed: the handlers live in handlers/project-automations.ts and run
+  // host-side with the SessionManager-stamped facade (admin client + the
+  // project automation scheduler's runNow for the create path's first run).
+  // Writes stay INSIDE the named project's task definitions — nothing leaves
+  // the project — so safe mode allows them outright.
+  { name: AUTOMATIONS_CREATE_TOOL_NAME, description: TOOL_DESCRIPTIONS.automations_create, inputSchema: AutomationsCreateArgsSchema, executionMode: 'backend', safeMode: 'allow', handler: null },
+  { name: AUTOMATIONS_UPDATE_TOOL_NAME, description: TOOL_DESCRIPTIONS.automations_update, inputSchema: AutomationsUpdateArgsSchema, executionMode: 'backend', safeMode: 'allow', handler: null },
+  { name: AUTOMATIONS_SET_ENABLED_TOOL_NAME, description: TOOL_DESCRIPTIONS.automations_set_enabled, inputSchema: AutomationsSetEnabledArgsSchema, executionMode: 'backend', safeMode: 'allow', handler: null },
   // Inter-session messaging
   { name: 'send_agent_message', description: TOOL_DESCRIPTIONS.send_agent_message, inputSchema: SendAgentMessageSchema, executionMode: 'registry', safeMode: 'block', handler: handleSendAgentMessage },
   // Task pub/sub (POO-126) — subscribe/emit deliver wake-up messages into other
@@ -1809,6 +1893,21 @@ export interface SessionToolFilterOptions {
    * includeLoadTools on the Pi side.
    */
   includeUseTool?: boolean;
+  /**
+   * POO-503: whether the automations_* tools (automations_create /
+   * automations_update / automations_set_enabled) are visible. The flag
+   * mirrors ONE fact — whether the session got the host-stamped delegation
+   * facade (sessionAllowsProjectAutomations in the shared agent layer).
+   * BOTH production call sites (the Claude adapter's getSessionScopedTools
+   * and PiAgent.buildSessionToolDefs) pass the registry-derived value
+   * explicitly, so the DEFAULT TRUE below only reaches callers that pass
+   * nothing (the flag stays true for them — the handlers still fail closed
+   * with plain words when the facade is absent). A session that never got
+   * the facade (an automation-run conversation and anything spawned from
+   * it) derives false — the tools disappear from its tool list instead of
+   * sitting there visible-but-refusing.
+   */
+  allowProjectAutomations?: boolean;
 }
 
 /**
@@ -1835,6 +1934,10 @@ export function getSessionToolDefs(options?: SessionToolFilterOptions): SessionT
   const allowHostTools = options?.allowHostTools ?? false;
   const includeLoadTools = options?.includeLoadTools ?? false;
   const includeUseTool = options?.includeUseTool ?? false;
+  // POO-503: the automations_* tools stay visible by default (today's
+  // surface — handlers fail closed without a facade); only a session without
+  // the delegation facade turns the flag off.
+  const allowProjectAutomations = options?.allowProjectAutomations ?? true;
 
   return SESSION_TOOL_DEFS.filter(def => {
     if (!includeDeveloperFeedback && def.name === 'send_developer_feedback') {
@@ -1901,6 +2004,12 @@ export function getSessionToolDefs(options?: SessionToolFilterOptions): SessionT
       return false;
     }
     if (!allowHostTools && ASSISTANT_HOST_TOOL_NAME_SET.has(def.name)) {
+      return false;
+    }
+    // POO-503: the automations_* tools vanish on a session that never got the
+    // delegation facade (automation-run conversations and their spawn tree) —
+    // absent from the tool list instead of visible-but-refusing.
+    if (!allowProjectAutomations && PROJECT_AUTOMATIONS_TOOL_NAME_SET.has(def.name)) {
       return false;
     }
     return true;
@@ -2047,6 +2156,8 @@ export function getToolDefsAsJsonSchema(opts?: {
   allowHostTools?: boolean;
   includeLoadTools?: boolean;
   includeUseTool?: boolean;
+  /** POO-503: the automations_* tools' facade gate (default true). */
+  allowProjectAutomations?: boolean;
   renderUiCatalog?: GenUiComponentDescriptor[];
 }): JsonSchemaToolDef[] {
   const prefix = opts?.prefix || '';
@@ -2066,6 +2177,7 @@ export function getToolDefsAsJsonSchema(opts?: {
     allowHostTools: opts?.allowHostTools,
     includeLoadTools: opts?.includeLoadTools,
     includeUseTool: opts?.includeUseTool,
+    allowProjectAutomations: opts?.allowProjectAutomations,
   });
   const renderUiCatalog = opts?.renderUiCatalog ?? GENUI_BUILTIN_COMPONENT_DESCRIPTORS;
 

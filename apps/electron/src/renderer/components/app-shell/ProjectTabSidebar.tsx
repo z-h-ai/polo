@@ -55,8 +55,10 @@ import { useOptionalAppShellContext } from '@/context/AppShellContext'
  * tab keeps. Everything else in the unified sidebar is workspace-global and
  * must not appear. POO-253 v2 adds `nav:projectSkillReviews` — the amber
  * 「待审核 (N)」row, inserted after nav:projectSkills ONLY while the viewer
- * has reviewable pending proposals. */
-export const PROJECT_TAB_SIDEBAR_IDS = new Set(['nav:allSessions', 'nav:labels', 'nav:projectSkills', 'nav:projectSkillReviews', 'nav:projectPrompts'])
+ * has reviewable pending proposals. POO-497 PA-UI adds `nav:projectAutomations`
+ * — the 自动任务 group (定时任务/触发任务 sub-items ride with the parent),
+ * placed after nav:labels by the assembly order (W1-b/W2-b). */
+export const PROJECT_TAB_SIDEBAR_IDS = new Set(['nav:allSessions', 'nav:labels', 'nav:projectAutomations', 'nav:projectSkills', 'nav:projectSkillReviews', 'nav:projectPrompts'])
 const PROJECT_TAB_SIDEBAR_SEPARATOR_IDS = new Set(['separator:project-skills'])
 
 /** C8 R7 gate, opened by POO-269 D13 (PSP-04): the project layout exists for

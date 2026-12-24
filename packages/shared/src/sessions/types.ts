@@ -533,8 +533,13 @@ export interface SessionHeader {
   transferredSessionSummary?: string;
   /** Whether the transferred-session summary has already been injected. */
   transferredSessionSummaryApplied?: boolean;
-  /** Metadata for sessions created by automations */
-  triggeredBy?: { automationName?: string; event?: string; timestamp?: number };
+  /**
+   * Metadata for sessions created by automations. POO-498 S1-a: a
+   * `automationRunId` marks a PROJECT automation run session — it never
+   * enters 「所有会话」/labels/status surfaces (the list RPC and every hidden-
+   * aware surface filter it) while by-id reads (运行记录「去看」) keep working.
+   */
+  triggeredBy?: { automationName?: string; event?: string; timestamp?: number; automationRunId?: string };
   // Pre-computed fields for fast list loading
   /** Number of messages in session */
   messageCount: number;
