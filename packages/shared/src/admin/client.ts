@@ -38,6 +38,32 @@ import {
   type UpdateProjectSkillInput,
 } from './project-skills-contract.ts';
 import {
+  PROJECT_AUTOMATIONS_ERROR_CODES,
+  AppendAutomationRunRecordInputSchema,
+  AppendAutomationRunRecordResponseSchema,
+  ClaimAutomationRunInputSchema,
+  ClaimAutomationRunResponseSchema,
+  CreateProjectAutomationInputSchema,
+  DeleteProjectAutomationResponseSchema,
+  GetProjectAutomationResponseSchema,
+  ListAutomationRunRecordsResponseSchema,
+  ListProjectAutomationsResponseSchema,
+  ProjectAutomationMutationResponseSchema,
+  UpdateProjectAutomationInputSchema,
+  type AppendAutomationRunRecordInput,
+  type AppendAutomationRunRecordResponse,
+  type ClaimAutomationRunInput,
+  type ClaimAutomationRunResponse,
+  type CreateProjectAutomationInput,
+  type DeleteProjectAutomationResponse,
+  type GetProjectAutomationResponse,
+  type ListAutomationRunRecordsQuery,
+  type ListAutomationRunRecordsResponse,
+  type ListProjectAutomationsResponse,
+  type ProjectAutomationMutationResponse,
+  type UpdateProjectAutomationInput,
+} from './project-automations-contract.ts';
+import {
   PROJECT_PROMPT_ERROR_CODES,
   CreateProjectPromptInputSchema,
   DecideProjectPromptProposalInputSchema,
@@ -547,6 +573,10 @@ const ADMIN_ERROR_CODES = new Set<AdminErrorCode>([
   // POO-253: the generated project-skills contract owns this list; pskill_*
   // codes pass through verbatim onto AdminError.errorCode.
   ...PROJECT_SKILLS_ERROR_CODES,
+  // POO-496: the generated project-automations contract owns this list;
+  // pauto_* codes pass through verbatim onto AdminError.errorCode (same
+  // discipline as pskill_* above).
+  ...PROJECT_AUTOMATIONS_ERROR_CODES,
   // POO-305: the generated project-prompts contract owns this list; pprompt_*
   // codes pass through verbatim onto AdminError.errorCode (same discipline as
   // pskill_* above).
@@ -3919,6 +3949,162 @@ export class AdminClient {
     const parsed = this.readSuccessResponse(response, DecideProjectSkillProposalResponseSchema);
     if (parsed.proposal.id !== proposalId || parsed.proposal.projectId !== projectId) {
       throw new AdminError('Project skill proposal decision response failed its scope boundary', 'SERVER_ERROR');
+    }
+    return parsed;
+  }
+
+  // -------------------------------------------------------------------------
+  // Project automations (POO-496) — 项目里的自动任务 (scheduled/triggered
+  // automations scoped to a Project, with executor run-record writeback and
+  // the plan-D3 run claim). Same layering as the project-skills block above:
+  // every response is validated against the generated
+  // project-automations-contract and checked against the requested scope.
+  // -------------------------------------------------------------------------
+
+  /** GET /api/projects/{projectId}/automations — list the project's automations with recent records. */
+  async listProjectAutomations(accessToken: string, projectId: string): Promise<ListProjectAutomationsResponse> {
+    const response = await this.request<unknown>(
+      `/api/projects/${encodeURIComponent(projectId)}/automations`,
+      { method: 'GET', accessToken },
+    );
+    const parsed = this.readSuccessResponse(response, ListProjectAutomationsResponseSchema);
+    if (parsed.projectId !== projectId) {
+      throw new AdminError('Project automations response failed its project scope boundary', 'SERVER_ERROR');
+    }
+    return parsed;
+  }
+
+  /** GET /api/projects/{projectId}/automations/{automationId} — one automation + recent records. */
+  async getProjectAutomation(
+    accessToken: string,
+    projectId: string,
+    automationId: string,
+  ): Promise<GetProjectAutomationResponse> {
+    const response = await this.request<unknown>(
+      `/api/projects/${encodeURIComponent(projectId)}/automations/${encodeURIComponent(automationId)}`,
+      { method: 'GET', accessToken },
+    );
+    const parsed = this.readSuccessResponse(response, GetProjectAutomationResponseSchema);
+    if (parsed.automation.projectId !== projectId || parsed.automation.id !== automationId) {
+      throw new AdminError('Project automation response failed its scope boundary', 'SERVER_ERROR');
+    }
+    return parsed;
+  }
+
+  /** POST /api/projects/{projectId}/automations — create a project automation. */
+  async createProjectAutomation(
+    accessToken: string,
+    projectId: string,
+    input: CreateProjectAutomationInput,
+  ): Promise<ProjectAutomationMutationResponse> {
+    const payload = CreateProjectAutomationInputSchema.parse(input);
+    const response = await this.request<unknown>(
+      `/api/projects/${encodeURIComponent(projectId)}/automations`,
+      { method: 'POST', accessToken, body: payload },
+    );
+    const parsed = this.readSuccessResponse(response, ProjectAutomationMutationResponseSchema);
+    if (parsed.automation.projectId !== projectId) {
+      throw new AdminError('Created project automation response failed its project scope boundary', 'SERVER_ERROR');
+    }
+    return parsed;
+  }
+
+  /** PUT /api/projects/{projectId}/automations/{automationId} — update an automation (creator or project manager). */
+  async updateProjectAutomation(
+    accessToken: string,
+    projectId: string,
+    automationId: string,
+    input: UpdateProjectAutomationInput,
+  ): Promise<ProjectAutomationMutationResponse> {
+    const payload = UpdateProjectAutomationInputSchema.parse(input);
+    const response = await this.request<unknown>(
+      `/api/projects/${encodeURIComponent(projectId)}/automations/${encodeURIComponent(automationId)}`,
+      { method: 'PUT', accessToken, body: payload },
+    );
+    const parsed = this.readSuccessResponse(response, ProjectAutomationMutationResponseSchema);
+    if (parsed.automation.projectId !== projectId || parsed.automation.id !== automationId) {
+      throw new AdminError('Updated project automation response failed its scope boundary', 'SERVER_ERROR');
+    }
+    return parsed;
+  }
+
+  /** DELETE /api/projects/{projectId}/automations/{automationId} — delete an automation. */
+  async deleteProjectAutomation(
+    accessToken: string,
+    projectId: string,
+    automationId: string,
+  ): Promise<DeleteProjectAutomationResponse> {
+    const response = await this.request<unknown>(
+      `/api/projects/${encodeURIComponent(projectId)}/automations/${encodeURIComponent(automationId)}`,
+      { method: 'DELETE', accessToken },
+    );
+    const parsed = this.readSuccessResponse(response, DeleteProjectAutomationResponseSchema);
+    if (parsed.projectId !== projectId || parsed.automationId !== automationId) {
+      throw new AdminError('Delete project automation response failed its scope boundary', 'SERVER_ERROR');
+    }
+    return parsed;
+  }
+
+  /** POST /api/projects/{projectId}/automations/{automationId}/records — executor run-record writeback (append semantics). */
+  async appendProjectAutomationRecord(
+    accessToken: string,
+    projectId: string,
+    automationId: string,
+    input: AppendAutomationRunRecordInput,
+  ): Promise<AppendAutomationRunRecordResponse> {
+    const payload = AppendAutomationRunRecordInputSchema.parse(input);
+    const response = await this.request<unknown>(
+      `/api/projects/${encodeURIComponent(projectId)}/automations/${encodeURIComponent(automationId)}/records`,
+      { method: 'POST', accessToken, body: payload },
+    );
+    const parsed = this.readSuccessResponse(response, AppendAutomationRunRecordResponseSchema);
+    if (
+      parsed.automationId !== automationId
+      || parsed.record.automationId !== automationId
+      || parsed.automation.projectId !== projectId
+    ) {
+      throw new AdminError('Run record writeback response failed its scope boundary', 'SERVER_ERROR');
+    }
+    return parsed;
+  }
+
+  /** POST /api/projects/{projectId}/automations/{automationId}/claim — plan D3 run lock (device + scheduledTs). */
+  async claimProjectAutomationRun(
+    accessToken: string,
+    projectId: string,
+    automationId: string,
+    input: ClaimAutomationRunInput,
+  ): Promise<ClaimAutomationRunResponse> {
+    const payload = ClaimAutomationRunInputSchema.parse(input);
+    const response = await this.request<unknown>(
+      `/api/projects/${encodeURIComponent(projectId)}/automations/${encodeURIComponent(automationId)}/claim`,
+      { method: 'POST', accessToken, body: payload },
+    );
+    const parsed = this.readSuccessResponse(response, ClaimAutomationRunResponseSchema);
+    if (parsed.automationId !== automationId || parsed.scheduledTs !== payload.scheduledTs) {
+      throw new AdminError('Claim response failed its scope boundary', 'SERVER_ERROR');
+    }
+    return parsed;
+  }
+
+  /** GET /api/projects/{projectId}/automations/{automationId}/records — full run-record view (keyset paging: limit + beforeTs). */
+  async listProjectAutomationRecords(
+    accessToken: string,
+    projectId: string,
+    automationId: string,
+    query?: ListAutomationRunRecordsQuery,
+  ): Promise<ListAutomationRunRecordsResponse> {
+    const search = new URLSearchParams();
+    if (query?.limit !== undefined) search.set('limit', String(query.limit));
+    if (query?.beforeTs !== undefined) search.set('beforeTs', query.beforeTs);
+    const suffix = search.size > 0 ? `?${search.toString()}` : '';
+    const response = await this.request<unknown>(
+      `/api/projects/${encodeURIComponent(projectId)}/automations/${encodeURIComponent(automationId)}/records${suffix}`,
+      { method: 'GET', accessToken },
+    );
+    const parsed = this.readSuccessResponse(response, ListAutomationRunRecordsResponseSchema);
+    if (parsed.automationId !== automationId) {
+      throw new AdminError('Run records response failed its scope boundary', 'SERVER_ERROR');
     }
     return parsed;
   }

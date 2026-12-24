@@ -5,6 +5,7 @@ import { registerCliManagedHandlers } from '../../runtime/cli-managed-broker'
 import { registerAdminHandlers } from './admin'
 import { registerAuthHandlers } from './auth'
 import { registerAutomationsHandlers } from './automations'
+import { registerProjectAutomationsHandlers } from './project-automations'
 import { registerProjectContextHandlers } from './project-context'
 import { registerProjectSkillsHandlers } from './project-skills'
 import { registerProjectPromptsHandlers } from './project-prompts'
@@ -45,6 +46,7 @@ export function registerCoreRpcHandlers(
   if (deps.desktopManagedCli) registerCliManagedHandlers(server)
   registerAuthHandlers(server, deps, adminSessions)
   registerAutomationsHandlers(server, deps)
+  registerProjectAutomationsHandlers(server, deps)
   registerFilesHandlers(server, deps)
   registerFileEditHandlers(server, deps)
   registerLabelsHandlers(server, deps)

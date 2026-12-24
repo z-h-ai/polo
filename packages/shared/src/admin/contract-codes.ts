@@ -1,5 +1,5 @@
 /**
- * POO-422 (rule 03) — wire error-code constants of the four admin HTTP
+ * POO-422 (rule 03) — wire error-code constants of the five admin HTTP
  * contracts, in ONE zod-free leaf module.
  *
  * The arrays below are VALUE MIRRORS of the constants defined inside the
@@ -8,6 +8,7 @@
  * - PROJECT_ERROR_CODES / ProjectErrorCode          ← ./project-contract.ts (frozen contract, both-repo reviewed)
  * - CLIENT_ENTERPRISE_ERROR_CODES / ClientEnterpriseErrorCode ← ./client-enterprise-contract.ts (GENERATED — do not edit)
  * - PROJECT_SKILLS_ERROR_CODES / ProjectSkillsErrorCode       ← ./project-skills-contract.ts (GENERATED — do not edit)
+ * - PAUTO_ERROR_CODES / ProjectAutomationsErrorCode           ← ./project-automations-contract.ts (GENERATED — do not edit)
  *
  * Why a mirror instead of a re-export: every one of those contract modules
  * imports `zod` and builds its schemas at module top level, so importing the
@@ -17,7 +18,7 @@
  * which put zod on the Electron preload's startup path (POO-422). The
  * GENERATED/frozen contract files cannot be restructured to re-export from a
  * leaf (their headers forbid hand edits; polo-admin reviews their exact
- * bytes), so this leaf mirrors the four lists and
+ * bytes), so this leaf mirrors the five lists and
  * `protocol/__tests__/protocol-code-leaves.test.ts` asserts DEEP EQUALITY
  * against the contract modules — a generated code added/renamed without
  * updating this leaf cannot ship.
@@ -145,3 +146,14 @@ export const PROJECT_SKILLS_ERROR_CODES = [
   "pskill_proposal_unavailable_in_personal", // 422
 ] as const
 export type ProjectSkillsErrorCode = (typeof PROJECT_SKILLS_ERROR_CODES)[number]
+
+// ── Mirror of project-automations-contract.ts (POO-496, POL-416) ────────────
+export const PAUTO_ERROR_CODES = [
+  "pauto_signin_required", // 401 not signed in, or the session expired
+  "pauto_not_member", // 403 authenticated caller is not a (personal-)project member — never leaks project existence
+  "pauto_forbidden", // 403 write on an automation the caller neither created nor manages (creator/project-manager rule)
+  "pauto_not_found", // 404 missing project or automation
+  "pauto_validation_error", // 400 body does not match the contract (415 when the request media type is unsupported; 413 on oversized bodies)
+  "pauto_service_unavailable", // 500 unexpected error or dependency failure
+] as const
+export type ProjectAutomationsErrorCode = (typeof PAUTO_ERROR_CODES)[number]
