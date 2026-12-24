@@ -96,6 +96,7 @@ const EXPECTED_CHANNELS: string[] = [
   "automations:runNow",
   "automations:setEnabled",
   "automations:test",
+  "automations:update",
   "badge:draw",
   "badge:draw-windows",
   "badge:refresh",
