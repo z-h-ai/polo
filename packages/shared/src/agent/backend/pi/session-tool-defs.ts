@@ -25,6 +25,11 @@ export function getSessionToolProxyDefs(options?: SessionToolFilterOptions): Ses
     allowRequestUserInput: options?.allowRequestUserInput,
     allowRenderUi: options?.allowRenderUi,
     allowGenerateApp: options?.allowGenerateApp,
+    // POO-134: forward the goal_update visibility flag like every other
+    // per-turn flag — omitting it defaulted the canonical filter to false,
+    // so the Pi subprocess never registered goal_update (Claude passes the
+    // same flag straight through).
+    allowGoalUpdate: options?.allowGoalUpdate,
     allowProjectContext: options?.allowProjectContext,
     // POO-486 P1-4: the connector tools ride the per-turn PER-FAMILY
     // connected verdicts (default false, fail closed).
