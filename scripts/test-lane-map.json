@@ -1,0 +1,24 @@
+{
+  "comment": "POO-494 定向模式映射：改动路径前缀 → 测试文件 glob（相对仓库根，最长前缀命中）。保守初始版：命中前缀取同目录（含 __tests__）测试；映射不到的改动一律回落快速泳道全集（宁多勿漏）。泳道纪律不由本文件决定，按清单归属归类：journeys 目录→串行 isolate；heavy 清单（scripts/test-lane-heavy.txt）→串行 60s；其余→快速泳道。",
+  "rules": [
+    { "prefix": "apps/electron/e2e/live-admin/journeys/", "tests": ["apps/electron/e2e/live-admin/journeys/**/*.test.ts"] },
+    { "prefix": "apps/electron/src/main/", "tests": ["apps/electron/src/main/**/*.test.ts"] },
+    { "prefix": "apps/electron/src/renderer/", "tests": ["apps/electron/src/renderer/**/*.test.ts", "apps/electron/src/renderer/**/*.test.tsx"] },
+    { "prefix": "apps/electron/src/", "tests": ["apps/electron/src/**/*.test.ts", "apps/electron/src/**/*.test.tsx"] },
+    { "prefix": "apps/electron/resources/", "tests": ["apps/electron/resources/**/*.test.ts", "apps/electron/resources/scripts/tests/*.test.ps1"] },
+    { "prefix": "apps/cli/src/", "tests": ["apps/cli/src/**/*.test.ts"] },
+    { "prefix": "packages/core/src/", "tests": ["packages/core/src/**/*.test.ts"] },
+    { "prefix": "packages/shared/src/", "tests": ["packages/shared/src/**/*.test.ts", "packages/shared/tests/*.test.ts"] },
+    { "prefix": "packages/server-core/src/", "tests": ["packages/server-core/src/**/*.test.ts"] },
+    { "prefix": "packages/session-tools-core/src/", "tests": ["packages/session-tools-core/src/**/*.test.ts"] },
+    { "prefix": "packages/pi-agent-server/src/", "tests": ["packages/pi-agent-server/src/**/*.test.ts"] },
+    { "prefix": "packages/server/src/", "tests": ["packages/server/src/**/*.test.ts"] },
+    { "prefix": "packages/ui/src/", "tests": ["packages/ui/src/**/*.test.ts", "packages/ui/src/**/*.test.tsx"] },
+    { "prefix": "packages/sdk/", "tests": ["packages/sdk/**/*.test.ts"] },
+    { "prefix": "packages/messaging-gateway/", "tests": ["packages/messaging-gateway/**/*.test.ts"] },
+    { "prefix": "packages/messaging-wechat-worker/", "tests": ["packages/messaging-wechat-worker/**/*.test.ts"] },
+    { "prefix": "packages/messaging-whatsapp-worker/", "tests": ["packages/messaging-whatsapp-worker/**/*.test.ts"] },
+    { "prefix": "scripts/", "tests": ["scripts/__tests__/*.test.ts"] }
+  ],
+  "default": { "lane": "fast" }
+}
