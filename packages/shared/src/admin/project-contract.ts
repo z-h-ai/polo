@@ -6,10 +6,17 @@
 // AdminClient consumes it. Unlike POO-196 (admin-generated), this contract is
 // client-held this round: both repos review THIS file, then admin implements.
 // Rules mirrored from project-context-contract.ts:
-// - self-contained: `zod` is the ONLY import;
+// - self-contained: `zod` is the ONLY value import + ONE sanctioned constant
+//   import (the generated contract's R4 constant);
 // - every object schema is `.strict()`;
 // - error codes are stable: never rename, only append.
+// POO-487 poo205 r4：r4 信封规范 =
+// ~/reports/2026-12-23-user-identity/integration/poo205-r4-spec.md，
+// admin 并行实现（两仓同源、逐字一致）。唯一的 import 例外：R4 版本字面量
+// 从生成的 client-enterprise-contract.ts 取（CLIENT_ENTERPRISE_CONTRACT_VERSION_R4），
+// 不得手抄字符串。
 import { z } from 'zod'
+import { CLIENT_ENTERPRISE_CONTRACT_VERSION_R4 } from './client-enterprise-contract'
 
 export const PROJECT_CONTRACT_VERSION = 'poo205-contract-r1'
 
@@ -143,6 +150,9 @@ export const ProjectMemberSchema = z.object({
   displayName: z.string().min(1).max(256).nullable(),
   role: z.enum(PROJECT_ROLES),
   createdAt: isoTimestamp,
+  // POO-487: account avatar, opened tolerantly — old servers omit the field
+  // and read as null (initials block).
+  avatarUrl: z.string().nullable().catch(null),
 }).strict()
 export type ProjectMember = z.output<typeof ProjectMemberSchema>
 
@@ -183,6 +193,9 @@ export const OrganizationColleagueSchema = z.object({
   accountId: z.string().min(1),
   displayName: z.string().min(1).max(256).nullable(),
   organizationRole: z.enum(PROJECT_ROLES),
+  // POO-487: account avatar, opened tolerantly — old servers omit the field
+  // and read as null (initials block).
+  avatarUrl: z.string().nullable().catch(null),
 }).strict()
 export type OrganizationColleague = z.output<typeof OrganizationColleagueSchema>
 
@@ -413,3 +426,27 @@ export const ProjectMutationResponseNegotiatedSchema = z.union([
   ProjectMutationResponseSchema,
 ])
 export type ProjectMutationResponseNegotiated = z.output<typeof ProjectMutationResponseNegotiatedSchema>
+
+// ===== 追加区起点（POO-487，poo205 r4 身份投影信封）。上方 r1/r2/r3 常量与
+// 全部 schema 一字不动。=====
+
+/** r4 信封（规范 = ~/reports/2026-12-23-user-identity/integration/
+ * poo205-r4-spec.md，admin 并行实现）：项目成员列表与组织同事列表两条只读
+ * 路由的响应，各自由现有响应 schema `.extend({ contractVersion:
+ * z.literal(CLIENT_ENTERPRISE_CONTRACT_VERSION_R4) }).strict()` 合成——基座
+ * 就是冻结的 r1 形状，仅把 contractVersion 钉到 R4 字面量。r4 语义在 admin
+ * 端投影（displayName=该企业空间的姓名 COALESCE；avatarUrl 带真值——键在
+ * r1 里本就是宽容的 `.catch(null)`，线形状无差异）。legacy 逐字节不变：
+ * 不带 `?clientEnterpriseContract=` 的请求仍答 r1（无 avatarUrl 键）。
+ * 覆盖解析（client.ts）：宣布值=R4 字面量走信封；=r1 字面量（旧后台忽略
+ * 协商参数）回退 legacy schema；其余任何值两个 schema 都拒——未知版本
+ * fail-closed 报错，绝不降级。legacy schema 是 strict，混用必拒。 */
+export const ListProjectMembersResponseR4Schema = ListProjectMembersResponseSchema.extend({
+  contractVersion: z.literal(CLIENT_ENTERPRISE_CONTRACT_VERSION_R4),
+}).strict()
+export type ListProjectMembersResponseR4 = z.output<typeof ListProjectMembersResponseR4Schema>
+
+export const ListOrganizationColleaguesResponseR4Schema = ListOrganizationColleaguesResponseSchema.extend({
+  contractVersion: z.literal(CLIENT_ENTERPRISE_CONTRACT_VERSION_R4),
+}).strict()
+export type ListOrganizationColleaguesResponseR4 = z.output<typeof ListOrganizationColleaguesResponseR4Schema>

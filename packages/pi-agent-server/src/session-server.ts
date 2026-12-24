@@ -29,10 +29,14 @@ import { createPoloRetrySettingsManager } from './retry-policy.ts';
 import { createOutputLimitPolicy, installOutputLimitStream, type OutputLimitHooks, type OutputLimitPolicy } from './turn-runtime/output-limit.ts';
 import { DEFAULT_COMPACTION_RESERVE_TOKENS, createCompactionChain, runCompactionWithDeadline } from './turn-runtime/compaction.ts';
 import { CONTINUATION_LIMITS, zeroAutoCounters } from './turn-runtime/turn-state-machine.ts';
-import { createTurnRuntime, type TurnRuntime } from './turn-runtime/turn-runtime.ts';
+import { createTurnRuntime, type TurnRuntime, type TurnRuntimePlanDeps } from './turn-runtime/turn-runtime.ts';
 import { createToolTruncationGate, type ToolTruncationGate } from './turn-runtime/tool-truncation.ts';
 import { INCOMPLETE_TOOL_ARGS_RESULT } from './turn-runtime/reminders.ts';
 import { resolveTurnRuntimeParams } from './turn-runtime/params.ts';
+import { createTodoToolDefinition } from './turn-runtime/todo-tool.ts';
+import { createPlanStore, type WorkerPlanStore } from './turn-runtime/plan-store.ts';
+import { TURN_RUNTIME_FLAGS } from '../../shared/src/turn-runtime-flags.ts';
+import type { PlanRecord } from '../../shared/src/protocol/plan.ts';
 import { stripMessageSnapshot } from './event-forwarding.ts';
 
 // Pi SDK
@@ -93,6 +97,7 @@ import { getDefaultSummarizationModel } from '../../shared/src/config/models.ts'
 import { createWebFetchTool } from './tools/web-fetch.ts';
 import { resolveSearchProvider } from './tools/search/resolve-provider.ts';
 import { createSearchTool } from './tools/search/create-search-tool.ts';
+import type { SearchRecency } from './tools/search/types.ts';
 import { allowPoloAiMetadataProperties, stripPoloAiMetadata } from './polo-ai-metadata-schema.ts';
 import { applySystemPromptOverride } from './system-prompt-override.ts';
 import { sanitizeShellToolInput } from '../../shared/src/agent/tool-env-sanitizer.ts';
@@ -147,6 +152,13 @@ interface InitMessage {
   customModels?: Array<string | { id: string; contextWindow?: number; supportsImages?: boolean; thinkingFamily?: ThinkingFamily }>;
   piAuth?: { provider: string; credential: PiCredential };
   credentialProxy?: { baseUrl: string; capability: string };
+  /**
+   * POO-488 review P0-1: explicit managed-search marker derived upstream from
+   * the managed fact (managedBilling). A credential proxy alone does NOT mean
+   * managed search — CLI self-supplied-key turns carry a passthrough proxy
+   * and must keep provider-native search.
+   */
+  managedSearch?: boolean;
   credentialIsolation?: boolean;
   toolExecutionPolicy?: ToolExecutionPolicy;
   enableFileSandboxTools?: boolean;
@@ -168,7 +180,24 @@ interface RuntimeConfigUpdateMessage {
 /** Messages from main process (stdin) */
 type InboundMessage =
   | InitMessage
-  | { type: 'prompt'; id: string; canonicalTurnId: string; message: string; systemPrompt: string; images?: Array<{ type: 'image'; data: string; mimeType: string }>; activeSessionTools?: string[] }
+  | {
+      type: 'prompt';
+      id: string;
+      canonicalTurnId: string;
+      message: string;
+      systemPrompt: string;
+      images?: Array<{ type: 'image'; data: string; mimeType: string }>;
+      activeSessionTools?: string[];
+      /**
+       * POO-481 (plan §4): this turn's plan hand-off from the main process.
+       * Absent = no plan turn — the worker keeps recording/reporting the list
+       * but never auto-continues from it (plan §11: sessions without the
+       * field behave exactly like v0.91.0). `record` is the main process'
+       * persisted copy (facts-stripped); the worker adopts it as the live
+       * state. `continuation` = the plan continuation loop may run this turn.
+       */
+      plan?: { record: PlanRecord | null; continuation: boolean };
+    }
   | { type: 'register_tools'; tools: ProxyToolDef[]; scope?: 'session' | 'pool' }
   | { type: 'tool_execute_response'; requestId: string; result: { content: string; isError: boolean }; activeSessionTools?: string[] }
   | { type: 'pre_tool_use_response'; requestId: string; action: 'allow' | 'block' | 'modify'; input?: Record<string, unknown>; reason?: string }
@@ -184,6 +213,15 @@ type InboundMessage =
   | RuntimeConfigUpdateMessage
   | { type: 'steer'; message: string }
   | { type: 'token_update'; piAuth: { provider: string; credential: PiCredential } }
+  | {
+      /** POO-481 (plan §4): the main process' answer to one `polo_plan_verify` request. */
+      type: 'plan_verify_response';
+      requestId: string;
+      ok: boolean;
+      /** ok=true: `{ overall, items: [{ id, passed, note? }], summary }` (plan §4). */
+      verdict?: unknown;
+      error?: string;
+    }
   | { type: 'shutdown' };
 
 /** Proxy tool definition from main process */
@@ -335,6 +373,114 @@ let currentUserMessage = '';
 const pendingPreToolUse = new Map<string, { resolve: (response: { action: string; input?: Record<string, unknown>; reason?: string }) => void }>();
 const promptTurns = new PromptTurnContexts();
 const pendingToolExecutions = new Map<string, { resolve: (result: { content: string; isError: boolean }) => void }>();
+
+// ============================================================
+// POO-481 — the worker plan (task list) store (unit U2)
+// ============================================================
+
+/**
+ * ONE live list per worker session, written by the model's `todo` tool and
+ * reported as `polo_plan_update` events (plan §4). `TURN_RUNTIME_FLAGS.
+ * planTool=false` removes the tool; the store then simply never fills.
+ */
+let planStore: WorkerPlanStore | null = null;
+
+/**
+ * POO-481 (plan §4): the main process' answers to `polo_plan_verify`
+ * requests. U2 registers nothing (the verify emission is unit U3) — the
+ * resolver map is the only place a late/stray response can land cleanly.
+ */
+const pendingPlanVerifies = new Map<string, (response: { ok: boolean; verdict?: unknown; error?: string }) => void>();
+
+function ensurePlanStore(): WorkerPlanStore {
+  if (planStore === null) {
+    planStore = createPlanStore({
+      now: () => Date.now(),
+      currentUserMessage: () => currentUserMessage,
+      emitUpdate: ({ record, supersededId }) => emitPlanUpdate(record, supersededId),
+      debug: debugLog,
+    });
+  }
+  return planStore;
+}
+
+/** One `polo_plan_update` on the `event` envelope, correlated to the active turn (plan §4). */
+function emitPlanUpdate(record: PlanRecord, supersededId?: string, turnId?: string): void {
+  const effectiveTurnId = turnId ?? activeTurnRuntime?.turnId;
+  if (typeof effectiveTurnId !== 'string' || effectiveTurnId.length === 0) {
+    debugLog('plan update without an active turn — dropped');
+    return;
+  }
+  send({
+    type: 'event',
+    canonicalTurnId: effectiveTurnId,
+    event: {
+      type: 'polo_plan_update',
+      ...(supersededId !== undefined ? { supersededId } : {}),
+      snapshot: record,
+    } as unknown as OutboundAgentEvent,
+  });
+}
+
+/** The `todo` tool's bridge into the store (plan §1 acceptance / rejection semantics). */
+function applyTodoThroughStore(entries: readonly unknown[]): { ok: boolean; text: string } {
+  const turnId = activeTurnRuntime?.turnId;
+  if (typeof turnId !== 'string' || turnId.length === 0) {
+    // The tool only executes inside a turn; this is a defensive guard.
+    return { ok: false, text: 'Rejected — the task list is unavailable outside an active turn.' };
+  }
+  return ensurePlanStore().applySnapshot(entries, turnId);
+}
+
+/**
+ * POO-481 unit U3 (plan §4/§5) — the turn runtime's plan surface, wired to
+ * the worker plan store and the `polo_plan_verify` wire. The verify dep
+ * registers the resolver BEFORE emitting the request (the main process'
+ * `plan_verify_response` can only arrive after the request is on the wire,
+ * but registration-first makes the ordering airtight). U5 swaps the
+ * placeholder answering side in the main process; the wire shape stays.
+ */
+function planRuntimeDeps(turnId: string): TurnRuntimePlanDeps {
+  const store = ensurePlanStore();
+  return {
+    continuationActive: () =>
+      store.continuationActive()
+      && TURN_RUNTIME_FLAGS.autoContinue
+      && TURN_RUNTIME_FLAGS.planTool
+      && TURN_RUNTIME_FLAGS.planContinuation,
+    getRecord: () => store.getRecord(),
+    setStatus: (status, extra, tid) => store.setStatus(status, extra, tid),
+    countNoProgressRound: (progressed, tid) => store.countNoProgressRound(progressed, tid),
+    reopenVerificationFailures: (failedIds, tid) => store.reopenVerificationFailures(failedIds, tid),
+    recordTrace: (row, tid) => store.recordTrace(row, tid),
+    planVerify: (requestId, replyExcerpt) => new Promise<{ ok: boolean; verdict?: unknown; error?: string }>(resolve => {
+      pendingPlanVerifies.set(requestId, resolve);
+      send({
+        type: 'event',
+        canonicalTurnId: turnId,
+        // replyExcerpt (U5 review 必修2): the held merged reply's first
+        // 2 000 chars — optional, so an older runtime that never passes it
+        // produces the exact pre-U5-review wire shape.
+        event: { type: 'polo_plan_verify', requestId, ...(replyExcerpt ? { replyExcerpt } : {}) } as unknown as OutboundAgentEvent,
+      });
+    }),
+    // POO-481 review (建议5): the runtime gave up on the wait (300s deadline
+    // / abort give-up) — drop the resolver so the entry cannot leak until
+    // process exit; a late plan_verify_response hits the "no pending request"
+    // drop below.
+    planVerifyAbandoned: requestId => {
+      const resolver = pendingPlanVerifies.get(requestId);
+      if (resolver) {
+        pendingPlanVerifies.delete(requestId);
+        resolver({ ok: false, error: 'plan verification wait abandoned' });
+      }
+    },
+    emitFinalSnapshot: tid => {
+      const record = store.getRecord();
+      if (record) emitPlanUpdate(record, undefined, tid);
+    },
+  };
+}
 
 // Proxy tool definitions from main process — session tools are REPLACED
 // wholesale per registration (per-turn capability bits like request_user_input
@@ -654,6 +800,7 @@ async function ensureSession(): Promise<AgentSession> {
 
   // Build tools: coding tools + web tools wrapped with permission hooks + proxy tools.
   // Search provider is selected based on the user's LLM connection:
+  //   - Managed turns (managedSearch flag) → gateway managed search channels
   //   - OpenAI/OpenRouter → Responses API built-in web_search
   //   - ChatGPT Plus (openai-codex) → ChatGPT backend responses endpoint
   //   - Google → Gemini API with googleSearch grounding
@@ -663,10 +810,13 @@ async function ensureSession(): Promise<AgentSession> {
   // are used without recreating the session.
   const searchProvider = {
     get name() {
-      return resolveSearchProvider(initConfig?.piAuth, initConfig?.credentialProxy).name;
+      return resolveSearchProvider(initConfig?.piAuth, initConfig?.credentialProxy, initConfig?.managedSearch).name;
     },
-    async search(query: string, count: number) {
-      return resolveSearchProvider(initConfig?.piAuth, initConfig?.credentialProxy).search(query, count);
+    // POO-488 review P2-6: degradation notes ride the search outcome itself,
+    // so this wrapper is a pure pass-through — no mutable shared note slot.
+    async search(query: string, count: number, recency?: SearchRecency) {
+      return resolveSearchProvider(initConfig?.piAuth, initConfig?.credentialProxy, initConfig?.managedSearch)
+        .search(query, count, recency);
     },
   };
   const managed = initConfig.toolExecutionPolicy === 'managed-file-only';
@@ -683,7 +833,7 @@ async function ensureSession(): Promise<AgentSession> {
   //     our hooked versions take effect (permissions + large-response summarization).
   //   - Do NOT pass tool *objects* to `tools` — `allowedToolNames = new Set(options.tools)`
   //     then `.has(name)` returns false for every string lookup → zero tools active.
-  const builtinDefs = managed ? [
+  let builtinDefs: ToolDefinition<any, any>[] = managed ? [
     createReadToolDefinition(cwd),
     createEditToolDefinition(cwd),
     createWriteToolDefinition(cwd),
@@ -702,6 +852,12 @@ async function ensureSession(): Promise<AgentSession> {
     createFindToolDefinition(cwd),
     createLsToolDefinition(cwd),
   ];
+  // POO-481 (plan §1/§4 U2): the worker-built-in task-list tool — full and
+  // app-sandbox policies register it, managed-file-only (Polo CLI) never
+  // does, and the planTool flag is the whole-feature rollback switch.
+  if (TURN_RUNTIME_FLAGS.planTool && !managed) {
+    builtinDefs.push(createTodoToolDefinition(applyTodoThroughStore));
+  }
   const proxyTools = managed ? [] : buildProxyTools();
   const wrappedAll = wrapToolsWithHooks([...builtinDefs, ...webTools, ...proxyTools]);
   const toolAllowlist = wrappedAll.map(t => t.name);
@@ -1878,6 +2034,11 @@ async function handleAdmittedPrompt(msg: Extract<InboundMessage, { type: 'prompt
   // "unset" (no filtering), the same state pre-U2a turns ran in.
   applyPromptActiveSessionTools(msg.activeSessionTools, proxyToolRegistry.sessionToolNames);
   currentUserMessage = msg.message;
+  // POO-481 (plan §4): turn admission begins the plan turn — adopt the main
+  // process' `prompt.plan` record (if any) and note whether THIS turn may
+  // auto-continue from the list. Absent field → continuation=false (plan §11:
+  // the v0.91.0 behaviour for sessions without the field).
+  ensurePlanStore().beginTurn(msg.plan, msg.canonicalTurnId);
 
   let runtime: TurnRuntime | null = null;
   try {
@@ -1928,6 +2089,10 @@ async function handleAdmittedPrompt(msg: Extract<InboundMessage, { type: 'prompt
       // POO-480 unit 7: the raise surface + the truncated-tool gate.
       outputLimitPolicy: mainSessionOutputLimitPolicy ?? undefined,
       toolTruncation: toolTruncationGate,
+      // POO-481 unit U3 (plan §4/§5): the plan continuation surface — the
+      // hold gate, the terminal-exit judgment, the per-segment budget and the
+      // verification wire all read the worker plan store through it.
+      plan: planRuntimeDeps(msg.canonicalTurnId),
       debug: turnRuntimeDebugLog,
     });
     activeTurnRuntime = runtime;
@@ -2038,6 +2203,18 @@ function releasePendingWaitsForAbort(): void {
   pendingPreToolUse.clear();
   for (const [, pending] of pendingToolExecutions) pending.resolve({ content: 'Tool execution cancelled', isError: true });
   pendingToolExecutions.clear();
+  // POO-481 review (P2): give up the in-flight plan verification waits by
+  // CLEARING the table only — never resolve {ok:false} here. This runs BEFORE
+  // runtime.requestAbort() fires verifyAbortWake (see handleAbort), so a
+  // resolved ok:false would win the race inside awaitPlanVerify and the
+  // runtime would read it as the 核验出错 branch (ok:false → treat as passed
+  // → completed), swallowing the user's abort. Giving the wait up is the
+  // RUNTIME's job: verifyAbortWake settles it as 'abort' and
+  // planVerifyAbandoned drops the resolver entry (same table). After the
+  // clear, a late plan_verify_response hits the "no pending request" path
+  // and is dropped — parking is impossible because the runtime never awaits
+  // this promise past finish() (the abort wake / deadline settle it).
+  pendingPlanVerifies.clear();
   prefetchCache.clear();
 }
 
@@ -2456,6 +2633,12 @@ function handleShutdown(): void {
   }
   pendingToolExecutions.clear();
 
+  // POO-481 review (P2): same cleanup on shutdown — CLEAR only, symmetric
+  // with releasePendingWaitsForAbort, and for the same reason: a resolved
+  // ok:false reads as 核验出错→按通过 on the runtime side. Nothing can park
+  // on the dropped waits — process.exit(0) follows immediately.
+  pendingPlanVerifies.clear();
+
   process.exit(0);
 }
 
@@ -2547,6 +2730,22 @@ async function processMessage(msg: InboundMessage): Promise<void> {
         debugLog('token_update received but no authStorage initialized');
       }
       break;
+
+    case 'plan_verify_response': {
+      // POO-481 (plan §4): the main process' answer to a `polo_plan_verify`
+      // request. U2 never emits the request (the verify step belongs to the
+      // continuation loop, unit U3) — a response without a pending request is
+      // logged and dropped so the message type is consumed cleanly.
+      const resolver = pendingPlanVerifies.get(msg.requestId);
+      if (resolver) {
+        pendingPlanVerifies.delete(msg.requestId);
+        resolver({ ok: msg.ok, ...(msg.verdict !== undefined ? { verdict: msg.verdict } : {}), ...(msg.error !== undefined ? { error: msg.error } : {}) });
+        debugLog(`plan_verify_response ${msg.requestId} resolved (ok=${msg.ok})`);
+      } else {
+        debugLog(`plan_verify_response ${msg.requestId} has no pending request — dropped`);
+      }
+      break;
+    }
 
     case 'shutdown':
       handleShutdown();

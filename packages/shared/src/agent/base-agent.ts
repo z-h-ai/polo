@@ -362,6 +362,18 @@ export abstract class BaseAgent implements AgentBackend {
    */
   allowProjectContext = false;
   /**
+   * POO-486 P1-4: per-turn capability flags, ONE PER CONNECTOR FAMILY: the
+   * Feishu trio / folder trio / DingTalk pair / WeCom pair are visible only
+   * on turns whose session's CURRENT space has THAT family connected. Set by
+   * the SessionManager before each turn; every other turn fails closed.
+   * (Review round: the single allowConnectorTools flag left tools of
+   * never-connected connectors visible — visibility now follows the family.)
+   */
+  allowFeishuConnectorTools = false;
+  allowFolderConnectorTools = false;
+  allowDingtalkConnectorTools = false;
+  allowWecomConnectorTools = false;
+  /**
    * POO-365 (rule 11): per-turn capability flag: whether the in-app local
    * folder confirm card may be shown. Set by the SessionManager before each
    * turn — desktop sources on non-hidden, non-mini sessions ONLY, WITHOUT
@@ -457,6 +469,13 @@ export abstract class BaseAgent implements AgentBackend {
    * factory; null/absent = the file-editor handlers fail closed.
    */
   protected readonly getFileEditAt: (() => import('@polo-ai/session-tools-core').FileEditAtFacade | null) | null;
+  /**
+   * POO-486 U2: host-injected per-call re-authorized connector facade
+   * factory (from {@link BackendConfig.getConnectorTools}). Same fail-closed
+   * discipline as {@link getProjectContext}: shared backends only see the
+   * factory; null/absent = the connector_* handlers fail closed.
+   */
+  protected readonly getConnectorTools: (() => import('@polo-ai/session-tools-core').ConnectorToolsFacade | null) | null;
   /**
    * The processing generation of the turn whose events this agent is
    * currently processing. Injected by the SessionManager at every turn start
@@ -726,6 +745,9 @@ export abstract class BaseAgent implements AgentBackend {
     // POO-450 (U6): the file-edit facade factory — same host-injected,
     // fail-closed discipline as getProjectContext.
     this.getFileEditAt = config.getFileEditAt ?? null;
+    // POO-486 U2: the connector facade factory — same host-injected,
+    // fail-closed discipline as getProjectContext.
+    this.getConnectorTools = config.getConnectorTools ?? null;
 
     // Initialize core modules
     // PermissionManager: handles permission evaluation, mode management, and command whitelisting

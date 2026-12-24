@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <!--
+      Harness host CSP (poo259 pattern): looser loopback img-src than the
+      production renderer CSP so the connector brand tiles and any fixture
+      images can never be blocked by an origin mismatch. This journey loads
+      NO remote content — everything is the production React surface.
+    -->
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http://127.0.0.1:* http://localhost:*; connect-src 'self' ws://127.0.0.1:* ws://localhost:* http://127.0.0.1:* http://localhost:*; font-src 'self' data:;"
+    />
+    <title>poo486-connectors harness</title>
+    <script>
+      // Mount-failure forensics (poo221 pattern): full stacks for window
+      // errors / unhandled rejections reach the orchestrator console.
+      window.addEventListener('error', (e) => {
+        console.error('[poo486-host] window error:', (e.error && e.error.stack) || e.message)
+      })
+      window.addEventListener('unhandledrejection', (e) => {
+        console.error('[poo486-host] unhandledrejection:', String((e.reason && e.reason.stack) || e.reason))
+      })
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="./host.tsx"></script>
+  </body>
+</html>

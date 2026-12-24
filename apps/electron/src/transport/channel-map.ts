@@ -69,6 +69,9 @@ export const CHANNEL_MAP = {
   getPendingPlanExecution: invoke(RPC_CHANNELS.sessions.GET_PENDING_PLAN_EXECUTION),
   getSessionPermissionModeState: invoke(RPC_CHANNELS.sessions.GET_PERMISSION_MODE_STATE),
   getGoalProjection: invoke(RPC_CHANNELS.sessions.GET_GOAL_PROJECTION),
+  // POO-481 U6: the task-list (plan) projection hydration pull — mirrors the
+  // goal projection entry (channel registered in U4's routing table).
+  getPlanProjection: invoke(RPC_CHANNELS.sessions.GET_PLAN_PROJECTION),
 
   // Event listeners
   onSessionEvent: listener(RPC_CHANNELS.sessions.EVENT),
@@ -182,6 +185,14 @@ export const CHANNEL_MAP = {
   paymentCenterResolveEntry: invoke(RPC_CHANNELS.paymentCenter.RESOLVE_ENTRY),
   paymentCenterSetTheme: invoke(RPC_CHANNELS.paymentCenter.SET_THEME),
 
+  // Connector market (POO-486 U0): instance state lives in the device-local
+  // store and the scope is derived Main-side per call — all LOCAL_ONLY.
+  connectorsGet: invoke(RPC_CHANNELS.connectors.GET),
+  connectorsConnect: invoke(RPC_CHANNELS.connectors.CONNECT),
+  connectorsDisconnect: invoke(RPC_CHANNELS.connectors.DISCONNECT),
+  connectorsTestWecom: invoke(RPC_CHANNELS.connectors.TEST_WECOM),
+  onConnectorsChanged: listener(RPC_CHANNELS.connectors.CHANGED),
+
   // Generative UI canvas apps
   appendGenUiAudit: invoke(RPC_CHANNELS.genui.AUDIT_APP_PIN),
   registerGenUiCard: invoke(RPC_CHANNELS.genui.REGISTER_UI_CARD),
@@ -243,6 +254,13 @@ export const CHANNEL_MAP = {
   adminConsoleHandoff: invoke(RPC_CHANNELS.admin.CONSOLE_HANDOFF),
   adminRefreshBilling: invoke(RPC_CHANNELS.admin.REFRESH_BILLING),
   adminSyncAppCatalog: invoke(RPC_CHANNELS.admin.SYNC_APP_CATALOG),
+  // POO-487: self identity — subject derives from the trusted Admin session.
+  adminGetMyProfile: invoke(RPC_CHANNELS.admin.GET_ME_PROFILE),
+  adminFetchAvatarImage: invoke(RPC_CHANNELS.admin.FETCH_AVATAR_IMAGE),
+  adminUpdateMyProfile: invoke(RPC_CHANNELS.admin.UPDATE_ME_PROFILE),
+  adminUploadMyAvatar: invoke(RPC_CHANNELS.admin.UPLOAD_MY_AVATAR),
+  adminDeleteMyAvatar: invoke(RPC_CHANNELS.admin.DELETE_MY_AVATAR),
+  adminUpdateMyEnterpriseMembershipName: invoke(RPC_CHANNELS.admin.UPDATE_MY_ENTERPRISE_MEMBERSHIP_NAME),
   creatorAppPublish: invoke(RPC_CHANNELS.admin.PUBLISH_CREATOR_APP),
   onAdminReauthRequired: listener('admin:reauthRequired'),
   organizationList: invoke(RPC_CHANNELS.admin.LIST_ORGANIZATIONS),
@@ -855,6 +873,9 @@ export const CHANNEL_MAP = {
   startWhatsAppConnect: invoke(RPC_CHANNELS.messaging.WA_START_CONNECT),
   submitWhatsAppPhone: invoke(RPC_CHANNELS.messaging.WA_SUBMIT_PHONE),
   onWhatsAppEvent: listener(RPC_CHANNELS.messaging.WA_UI_EVENT),
+  // WeChat (ClawBot/iLink, POO-486 U4)
+  startWechatConnect: invoke(RPC_CHANNELS.messaging.WECHAT_START_CONNECT),
+  onWechatEvent: listener(RPC_CHANNELS.messaging.WECHAT_UI_EVENT),
 
   // Messaging access control (Phase 3)
   getMessagingPlatformOwners: invoke(RPC_CHANNELS.messaging.GET_PLATFORM_OWNERS),

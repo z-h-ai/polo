@@ -300,16 +300,18 @@ export function AssetRow({
   const recheckable = !trashed && !!onRecheck
     && (asset.current.processing === 'failed'
       || (asset.current.processing === 'processing' && prepTimedOut))
-  // POO-261 D13: the provenance source line — a session share names the
-  // conversation it came from (the note), everything else is a member upload.
-  // POO-261 review fix (F11): a share with no note renders the bare 「来自对话」
-  // copy — never an empty 《》 pair.
-  const sourceNote = asset.source.kind === 'session' ? (asset.source.note ?? '').trim() : ''
+  // POO-261 D13/F11: the provenance source line — a session share names the
+  // conversation it came from (the note), a share with no note renders the
+  // bare 「来自对话」 copy. POO-486: a 'file' asset filed from a connector
+  // carries the provenance in the note (「来自飞书 · <回源链接>」) — shown
+  // as-is when present, else the plain member-upload copy. One minimal
+  // branch, no new kind.
+  const sourceNote = (asset.source.note ?? '').trim()
   const sourceLabel = asset.source.kind === 'session'
     ? (sourceNote
       ? t('projectContext.row.sourceSession', { title: sourceNote })
       : t('projectContext.row.sourceSessionNoTitle'))
-    : t('projectContext.row.sourceUploaded')
+    : (sourceNote || t('projectContext.row.sourceUploaded'))
 
   // POO-261 C7: the 「参考了」 jump highlight rides the same outline language
   // as the chat's latest-turn highlight, plus one nearest-block scroll so the

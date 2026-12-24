@@ -60,6 +60,9 @@ export const RPC_CHANNELS = {
     // late joiners converge with the event stream via the same per-session
     // monotonic revision; never mutates anything.
     GET_GOAL_PROJECTION: 'sessions:goalProjection',
+    // POO-481 U4: read-only hydration pull for the session's plan (task
+    // list) projection — same shape of contract as the goal pull above.
+    GET_PLAN_PROJECTION: 'sessions:planProjection',
     EVENT: 'session:event',
     GET_MODEL: 'session:getModel',
     SET_MODEL: 'session:setModel',
@@ -249,6 +252,23 @@ export const RPC_CHANNELS = {
     RESOLVE_ENTRY: 'payment-center:resolveEntry',
     SET_THEME: 'payment-center:setTheme',
   },
+  // POO-486 U0: connector market (「连接器」tab). Instance state lives in the
+  // device-local store (~/.polo-ai/connectors/{accountId}.json) and the
+  // trusted scope is derived Main-side per call, so the whole family stays
+  // LOCAL_ONLY (see routing.ts). U0 flips local instance state only; the
+  // real connect flows arrive with U2+.
+  connectors: {
+    GET: 'connectors:get',
+    CONNECT: 'connectors:connect',
+    DISCONNECT: 'connectors:disconnect',
+    /** POO-486 U3: one-shot WeCom credential check (the modal's Test→Save
+     * gate) — the subscribe handshake against the official long-connection
+     * endpoint; no state is stored on a bare test. */
+    TEST_WECOM: 'connectors:testWecom',
+    /** Main → renderer push after every instance change (payload:
+     * ConnectorInstancesChanged — the full scope instance list). */
+    CHANGED: 'connectors:changed',
+  },
   genui: {
     // Canvas app (generate_app) pin audit. Main derives the session directory
     // path itself and validates the bundle path before appending audit.jsonl —
@@ -383,6 +403,16 @@ export const RPC_CHANNELS = {
     // trusted session scope (project landing page mount). Read-only over the
     // existing resolver; every failure is swallowed on the main side.
     PREFETCH_COMPUTE_SELECTION: 'admin:prefetchComputeSelection',
+    // POO-487: self identity (polo-admin POL-401 §2). All six resolve on the
+    // device's own trusted Admin session — the subject is the session, never
+    // a renderer-supplied id; avatar bytes travel renderer→local only.
+    GET_ME_PROFILE: 'admin:getMeProfile',
+    /** POO-487: avatar image bytes for a path-style avatarUrl (session bearer). */
+    FETCH_AVATAR_IMAGE: 'admin:fetchAvatarImage',
+    UPDATE_ME_PROFILE: 'admin:updateMeProfile',
+    UPLOAD_MY_AVATAR: 'admin:uploadMyAvatar',
+    DELETE_MY_AVATAR: 'admin:deleteMyAvatar',
+    UPDATE_MY_ENTERPRISE_MEMBERSHIP_NAME: 'admin:updateMyEnterpriseMembershipName',
   },
   memberCircles: {
     // Member-side circle reads/writes (POO-70 C1). Trusted-session only:
@@ -1017,6 +1047,10 @@ export const RPC_CHANNELS = {
     WA_SUBMIT_PHONE: 'messaging:wa:submitPhone',
     /** Broadcast to UI clients: QR string, pairing code, status, unavailable, error. */
     WA_UI_EVENT: 'messaging:wa:uiEvent',
+    // UI ↔ Server — WeChat (ClawBot/iLink) pairing/connection flow (POO-486 U4)
+    WECHAT_START_CONNECT: 'messaging:wechat:startConnect',
+    /** Broadcast to UI clients: QR (url + token), scan status, connected, errors. */
+    WECHAT_UI_EVENT: 'messaging:wechat:uiEvent',
     // UI ↔ Server — Access control (per-platform owners + per-binding allow-list)
     GET_PLATFORM_OWNERS: 'messaging:access:getOwners',
     SET_PLATFORM_OWNERS: 'messaging:access:setOwners',

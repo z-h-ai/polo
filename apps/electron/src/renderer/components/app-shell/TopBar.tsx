@@ -33,7 +33,7 @@ import { useClientWorkbenchStyle, clientWorkbenchFocusClassName } from '@/compon
 import { useInsertionEffect, useMemo, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
-import { ChevronLeft, Coins, FolderOpen, Globe2, House, Loader2, RefreshCw, Settings, UserRound, X } from "lucide-react"
+import { ChevronLeft, Coins, FolderOpen, Globe2, House, Loader2, Plug, RefreshCw, Settings, X } from "lucide-react"
 import { useAtomValue } from "jotai"
 import { sessionMetaMapAtom } from "@/atoms/sessions"
 import { useOptionalAppShellContext } from "@/context/AppShellContext"
@@ -55,9 +55,11 @@ import {
 import { CurrentProductSpaceLabel } from "@/components/product-space/ProductSpaceSwitcher"
 import { useConfirmDialog } from "@/components/ui/confirm-dialog"
 import { WorkbenchAccountMenu } from "../app-menu/WorkbenchAccountMenu"
-import { ADMIN_CONSOLE_CREATE_ENTERPRISE_TAB_ID, ADMIN_CONSOLE_CREATOR_TAB_ID, ADMIN_CONSOLE_ENTERPRISE_TAB_ID, HOME_TAB_ID, PAYMENT_CENTER_TAB_ID, POLO_TAB_ID, type TabInstance } from "../../../shared/tab-browser-types"
+import { ADMIN_CONSOLE_CREATE_ENTERPRISE_TAB_ID, ADMIN_CONSOLE_CREATOR_TAB_ID, ADMIN_CONSOLE_ENTERPRISE_TAB_ID, CONNECTOR_TAB_ID, HOME_TAB_ID, PAYMENT_CENTER_TAB_ID, POLO_TAB_ID, type TabInstance } from "../../../shared/tab-browser-types"
 import { localizedTabTitle } from "@/lib/tab-display-name"
 import { NotificationBell } from "./NotificationBell"
+import { UserAvatar } from "@/components/identity/UserAvatar"
+import { useSelfIdentity } from "@/hooks/useSelfIdentity"
 import type { NotificationCenterItem } from "@polo-ai/shared/protocol"
 import poloAppIcon from "../../../../resources/icon.png"
 
@@ -72,6 +74,11 @@ function TabIcon({ tab }: { tab: TabInstance }) {
   const isPaymentCenter = tab.id === PAYMENT_CENTER_TAB_ID
   if (tab.isLoading) {
     return <Loader2 className="h-3.5 w-3.5 animate-spin text-foreground/65" strokeWidth={1.5} />
+  }
+  // POO-486 U0: the connector market tab shows the client's own plug mark —
+  // `polo://connector` never yields a favicon, so the icon is NEVER empty.
+  if (tab.id === CONNECTOR_TAB_ID) {
+    return <Plug className="h-3.5 w-3.5 shrink-0 text-foreground/65" strokeWidth={1.5} />
   }
   // POO-259 (review F10): production CSP `img-src` allows https:/data: but
   // NOT http: — a mask image fed from an http: admin origin (dev/self-hosted)
@@ -342,8 +349,10 @@ export function TopBar() {
   const sessionMetas = useMemo(() => Array.from(sessionMetaMap.values()), [sessionMetaMap])
 
   const user = appShell?.currentAdminUser ?? null
-  const userLabel = user?.displayName || user?.username || ""
-  const userInitial = userLabel.trim().charAt(0)
+  // POO-487: the unified identity chain — space name → personal name →
+  // masked phone; the raw account number never reaches the bar (乱码退场).
+  const selfIdentity = useSelfIdentity()
+  const userLabel = selfIdentity.label
 
   // UX danger guard: "Log out" one-click revokes the space context, signs out
   // AND clears every local account-scoped projection (App.resetAccountScopedClientState)
@@ -615,9 +624,18 @@ export function TopBar() {
               type="button"
               data-testid="topbar-account"
               aria-label={t("topbar.account.label")}
-              className="titlebar-no-drag ml-[3px] grid size-[28px] place-items-center rounded-full bg-foreground text-[14px] font-semibold text-background outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="titlebar-no-drag ml-[3px] rounded-full outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
-              {userInitial || <UserRound className="size-3.5" strokeWidth={1.7} />}
+              {/* POO-487: shared avatar — image when set, initials block
+                  (hash-colored) otherwise. */}
+              <UserAvatar
+                name={selfIdentity.label}
+                avatarUrl={selfIdentity.avatarUrl}
+                userId={user?.userId ?? null}
+                className="size-[28px] text-[14px]"
+                textClassName="text-[14px] font-semibold"
+                alt={t("topbar.account.label")}
+              />
             </button>
           </DropdownMenuTrigger>
           <WorkbenchMenuContent className="w-[min(294px,calc(100vw-24px))]" align="end" minWidth="min-w-0">

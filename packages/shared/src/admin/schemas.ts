@@ -82,6 +82,10 @@ export const AdminUserSchema = z.object({
   id: AdminEntityIdSchema,
   username: nonBlankString(512),
   displayName: z.string().max(2_048).nullable(),
+  // POO-487: the account-level avatar URL. Old servers predate the field —
+  // a missing (or malformed) value reads as null instead of failing the
+  // whole login/validate payload.
+  avatarUrl: z.string().max(2_048).nullable().catch(null),
   role: nonBlankString(128),
   groupIds: z.array(AdminEntityIdSchema).max(10_000),
 })
@@ -428,6 +432,25 @@ export const AdminLoginRpcInputSchema = z.object({
   identifier: nonBlankString(512),
   password: z.string().min(1).max(1_024),
 })
+
+// POO-487: self identity — the renderer-side input boundary for the
+// /api/me/profile + /api/me/avatar + membership-name RPC wrappers. The name
+// rule mirrors the server's trim-1–64 rule (the server re-validates); the
+// avatar bytes are bounded at the RPC boundary so an oversized pick fails
+// locally with a friendly error instead of a wire round-trip.
+export const UpdateMeProfileRpcInputSchema = z.object({
+  displayName: z.string().max(1_024),
+}).strict()
+
+export const UploadMyAvatarRpcInputSchema = z.object({
+  bytes: z.instanceof(Uint8Array).refine(value => value.byteLength > 0 && value.byteLength <= 2 * 1024 * 1024, 'avatar bytes out of range'),
+  mime: z.enum(['image/jpeg', 'image/png', 'image/webp']),
+}).strict()
+
+export const UpdateMyEnterpriseMembershipNameRpcInputSchema = z.object({
+  enterpriseId: AdminEntityIdSchema,
+  name: z.string().max(1_024),
+}).strict()
 
 export const SendPhoneAuthCodeRpcInputSchema = z.object({
   phone: MainlandChinaPhoneSchema,

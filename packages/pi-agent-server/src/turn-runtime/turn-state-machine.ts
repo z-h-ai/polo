@@ -53,12 +53,20 @@ export type TurnReason =
   /** Legacy exit (review I2): rejected at the FIFO entry, before its turn runtime existed. */
   | 'prompt_turn_rejected'
   /** Legacy exit (review I2): failed between admission and the turn runtime taking over. */
-  | 'runtime_setup_failed';
+  | 'runtime_setup_failed'
+  /** POO-481 (plan §3/§4): the list stopped after two no-progress self-stops (or failed verifications). */
+  | 'plan_no_progress'
+  /** POO-481 (plan §3/§4): the independent verification rejected the list. */
+  | 'plan_verify_failed'
+  /** POO-481 review (建议1): the verification itself ERRORED (deadline / ok:false / unparseable verdict) and was treated as passed per plan §3 — diag only, the turn still completes. The main-process aggregation is unit U4. */
+  | 'plan_verify_error';
 
 /**
  * The auto counters reported on every `polo_turn_end` (plan §3). Unit 3 only
  * ever increments limitDowngrades / overflowResends / compactions; the rest
- * stay zero until unit 6/7 wire the continuation paths.
+ * stay zero until unit 6/7 wire the continuation paths. POO-481 (plan §4)
+ * adds `planNudges` — the plan continuation loop's hidden keep-going reminder
+ * count (the nudge AND the verify-failed redo reminder).
  */
 export interface TurnAutoCounters {
   continuations: number;
@@ -69,6 +77,7 @@ export interface TurnAutoCounters {
   overflowResends: number;
   compactions: number;
   segments: number;
+  planNudges: number;
 }
 
 export function zeroAutoCounters(): TurnAutoCounters {
@@ -81,6 +90,7 @@ export function zeroAutoCounters(): TurnAutoCounters {
     overflowResends: 0,
     compactions: 0,
     segments: 0,
+    planNudges: 0,
   };
 }
 
@@ -195,7 +205,7 @@ export function outcomeFor(verdict: StepVerdict): TurnOutcome {
 // actions; `terminal` carries the outcome directly.
 // ---------------------------------------------------------------------------
 
-export type StepRecovery = 'text' | 'thinking' | 'empty';
+export type StepRecovery = 'text' | 'thinking' | 'empty' | 'split';
 
 export type StepAction =
   | { kind: 'recover'; recovery: StepRecovery }
@@ -207,6 +217,14 @@ export interface StepActionContext {
   continuations: number;
   thinkingRetries: number;
   emptyRetries: number;
+  /**
+   * POO-481 (plan Q5/§5): the list mode's segment budget marker. When true,
+   * the LAST budgeted text continuation is remapped to the split-to-list
+   * reminder (占第 3 次名额) instead of the plain continuation. Only the
+   * plan continuation loop passes this (the turn runtime does not until
+   * unit U3 wires it), so a `split` recovery is unreachable without it.
+   */
+  splitToList?: boolean;
   limits?: Pick<typeof CONTINUATION_LIMITS, 'textContinuations' | 'thinkingOnlyRetries' | 'emptyRetries'>;
 }
 
@@ -230,6 +248,13 @@ export function resolveStepAction(verdict: StepVerdict, context: StepActionConte
   switch (verdict.kind) {
     case 'length_text':
       if (context.autoContinue && context.continuations < limits.textContinuations) {
+        // POO-481 split-to-list (plan Q5/§5): the FINAL budgeted continuation
+        // of the segment becomes the split reminder — same merge path as
+        // `text`, different reminder text (the runtime owns that swap; unit
+        // U3 wires `splitToList` and the plan-split reminder).
+        if (context.splitToList && context.continuations === limits.textContinuations - 1) {
+          return { kind: 'recover', recovery: 'split' };
+        }
         return { kind: 'recover', recovery: 'text' };
       }
       return { kind: 'terminal', outcome: 'incomplete' };

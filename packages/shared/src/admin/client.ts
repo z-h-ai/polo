@@ -149,8 +149,10 @@ import {
   CreateProjectInputSchema,
   DeleteMyAppResponseSchema,
   ListMyAppsResponseSchema,
+  ListOrganizationColleaguesResponseR4Schema,
   ListOrganizationColleaguesResponseSchema,
   ListPersonalProjectsResponseSchema,
+  ListProjectMembersResponseR4Schema,
   ListProjectMembersResponseSchema,
   ListProjectsResponseNegotiatedSchema,
   ListProjectsResponseSchema,
@@ -173,8 +175,10 @@ import {
   type DeleteMyAppResponse,
   type ListMyAppsResponse,
   type ListOrganizationColleaguesResponse,
+  type ListOrganizationColleaguesResponseR4,
   type ListPersonalProjectsResponse,
   type ListProjectMembersResponse,
+  type ListProjectMembersResponseR4,
   type ListProjectsResponse,
   type ListProjectsResponseNegotiated,
   type PersonalProjectMutationResponse,
@@ -192,11 +196,14 @@ import {
 } from './project-contract.ts';
 import {
   CLIENT_ENTERPRISE_CONTRACT_VERSION,
+  CLIENT_ENTERPRISE_CONTRACT_VERSION_R4,
   CLIENT_ENTERPRISE_ERROR_CODES,
   CLIENT_ENTERPRISE_LIST_CONTRACT_QUERY_PARAMETER,
   CLIENT_ENTERPRISE_PAGE_MAX_LIMIT,
   clientColleagueInvitationReceiptSchema,
+  clientColleagueOptionsResponseR4Schema,
   clientColleagueOptionsResponseSchema,
+  clientCollaborationRosterResponseR4Schema,
   clientCollaborationRosterResponseSchema,
   clientCreateColleagueInvitationCommandSchema,
   clientCreateEnterpriseCommandSchema,
@@ -208,7 +215,9 @@ import {
   clientMemberRosterResponseSchema,
   type ClientColleagueInvitationReceipt,
   type ClientColleagueOptionsResponse,
+  type ClientColleagueOptionsResponseR4,
   type ClientCollaborationRosterResponse,
+  type ClientCollaborationRosterResponseR4,
   type ClientCreateColleagueInvitationCommand,
   type ClientCreateColleagueInvitationResponse,
   type ClientCreateEnterpriseCommand,
@@ -419,6 +428,16 @@ import {
   type MemberMembershipListResponse,
   type OriginalCircleOrder,
 } from './member-circles.ts';
+import {
+  hasAvatarImageSignature,
+  isAvatarImagePath,
+  parseAvatarMutationResponse,
+  parseMeProfileResponse,
+  AVATAR_IMAGE_MAX_BYTES,
+  type AvatarMutationResponse,
+  type AvatarMimeType,
+  type MeProfile,
+} from './me-profile.ts';
 import {
   AdminRefreshBillingRpcInputSchema,
   SelfBillingAvailabilityResponseSchema,
@@ -1050,6 +1069,10 @@ interface AdminRequestOptions {
   method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   accessToken?: string;
   body?: unknown;
+  /** POO-487: raw octet body (avatar upload). When set it wins over `body` —
+   * sent verbatim with `contentType`, never JSON-encoded. */
+  rawBody?: Uint8Array;
+  contentType?: string;
   headers?: Record<string, string>;
   /** POO-224: minted once by the `request()` wrapper and threaded down so the
    * 401→refresh→retry recursion reuses it (one logical request, one trace). */
@@ -3238,6 +3261,48 @@ export class AdminClient {
     return `/api/client/product-spaces/${encodeURIComponent(productSpaceId)}${suffix}`;
   }
 
+  /** POO-487/IDNC-02 r4 negotiation branch: whether the raw response body
+   * announces the negotiated envelope via the `contractVersion` key. The
+   * legacy schema is STRICT (it rejects the version key) and the R4 envelope
+   * requires the literal, so a body either parses through R4 or through the
+   * frozen legacy shape — this is the ONLY discriminator, and a response that
+   * carries a WRONG version value fails the R4 parse closed (SERVER_ERROR),
+   * never silently downgrades to legacy. */
+  private static respondsWithContractVersion(data: unknown): boolean {
+    if (!data || typeof data !== 'object') return false;
+    return 'contractVersion' in (data as Record<string, unknown>);
+  }
+
+  /** POO-487 poo205 r4 (spec: integration/poo205-r4-spec.md): the
+   * `contractVersion` VALUE a raw response body announces, or undefined when
+   * it carries no such key. poo205's frozen legacy bodies DO announce a
+   * version (the r1 literal), so — unlike `respondsWithContractVersion` above
+   * — the negotiated-vs-legacy discriminator for the organization roster
+   * reads is the VALUE, not key presence. */
+  private static announcedProjectContractVersion(data: unknown): unknown {
+    if (!data || typeof data !== 'object') return undefined;
+    return (data as Record<string, unknown>)['contractVersion'];
+  }
+
+  /** The parse branch shared by the two negotiated poo205 organization
+   * roster reads: an announced R4 literal parses through the R4 envelope; the
+   * frozen r1 literal (what an OLD admin answers when it ignores the
+   * negotiation parameter) falls back to the strict legacy schema. The two
+   * schemas are mutually exclusive (both are `.strict()` with disjoint
+   * version literals), so any OTHER announced value — a missing key included
+   * — fails the legacy parse closed (SERVER_ERROR): an unknown version is a
+   * contract breach, never a silent downgrade to legacy. */
+  private readOrganizationRosterResponse<R4Response, LegacyResponse>(
+    response: unknown,
+    r4Schema: ZodType<R4Response>,
+    legacySchema: ZodType<LegacyResponse>,
+  ): R4Response | LegacyResponse {
+    if (AdminClient.announcedProjectContractVersion(response) === CLIENT_ENTERPRISE_CONTRACT_VERSION_R4) {
+      return this.readSuccessResponse(response, r4Schema);
+    }
+    return this.readSuccessResponse(response, legacySchema);
+  }
+
   // -------------------------------------------------------------------------
   // Projects & my-apps (POO-205) — the organization-scoped project control
   // plane and the per-space member app surface. Creating a project is a
@@ -3371,17 +3436,25 @@ export class AdminClient {
     return this.readSuccessResponse(response, PersonalProjectMutationResponseSchema);
   }
 
-  /** GET /api/client/organizations/{orgId}/projects/{projectId}/members. */
+  /** GET /api/client/organizations/{orgId}/projects/{projectId}/members
+   * ?clientEnterpriseContract=poo196-client-enterprise-r4 — POO-487/POO-205
+   * r4: the request ALWAYS negotiates the r4 identity projection (displayName
+   * = the organization space's name, avatarUrl carried for real). An OLD
+   * admin ignores the parameter and answers the frozen r1 shape; the parse
+   * branches on the announced `contractVersion` VALUE (see
+   * readOrganizationRosterResponse) — r4 → the R4 envelope, r1 → the legacy
+   * schema, any other version fails closed (SERVER_ERROR), never a silent
+   * downgrade. */
   async listProjectMembers(
     accessToken: string,
     organizationEnterpriseId: string,
     projectId: string,
-  ): Promise<ListProjectMembersResponse> {
+  ): Promise<ListProjectMembersResponse | ListProjectMembersResponseR4> {
     const response = await this.request<unknown>(
-      this.organizationProjectsPath(organizationEnterpriseId, `/projects/${encodeURIComponent(projectId)}/members`),
+      `${this.organizationProjectsPath(organizationEnterpriseId, `/projects/${encodeURIComponent(projectId)}/members`)}${AdminClient.clientEnterpriseQuery({ [CLIENT_ENTERPRISE_LIST_CONTRACT_QUERY_PARAMETER]: CLIENT_ENTERPRISE_CONTRACT_VERSION_R4 })}`,
       { method: 'GET', accessToken },
     );
-    return this.readSuccessResponse(response, ListProjectMembersResponseSchema);
+    return this.readOrganizationRosterResponse(response, ListProjectMembersResponseR4Schema, ListProjectMembersResponseSchema);
   }
 
   /** POST .../members — bulk add; every account must already belong to the organization. */
@@ -3429,18 +3502,21 @@ export class AdminClient {
     return this.readSuccessResponse(response, RemoveProjectMemberResponseSchema);
   }
 
-  /** GET /api/client/organizations/{orgId}/colleagues — the ONLY roster a
+  /** GET /api/client/organizations/{orgId}/colleagues
+   * ?clientEnterpriseContract=poo196-client-enterprise-r4 — the ONLY roster a
    * project may pick members from (organization membership is admin-console
-   * managed; the client never invites outside the organization). */
+   * managed; the client never invites outside the organization). Same r4
+   * negotiation and explicit value-branched parse (R4 envelope / frozen r1
+   * legacy / unknown version fails closed) as `listProjectMembers` above. */
   async listOrganizationColleagues(
     accessToken: string,
     organizationEnterpriseId: string,
-  ): Promise<ListOrganizationColleaguesResponse> {
+  ): Promise<ListOrganizationColleaguesResponse | ListOrganizationColleaguesResponseR4> {
     const response = await this.request<unknown>(
-      this.organizationProjectsPath(organizationEnterpriseId, '/colleagues'),
+      `${this.organizationProjectsPath(organizationEnterpriseId, '/colleagues')}${AdminClient.clientEnterpriseQuery({ [CLIENT_ENTERPRISE_LIST_CONTRACT_QUERY_PARAMETER]: CLIENT_ENTERPRISE_CONTRACT_VERSION_R4 })}`,
       { method: 'GET', accessToken },
     );
-    return this.readSuccessResponse(response, ListOrganizationColleaguesResponseSchema);
+    return this.readOrganizationRosterResponse(response, ListOrganizationColleaguesResponseR4Schema, ListOrganizationColleaguesResponseSchema);
   }
 
   /** GET /api/client/migrations/poo-205/mapping — old project-space → upgraded
@@ -4123,14 +4199,22 @@ export class AdminClient {
   // the desktop's multi-select fans out client-side, never as a batch body.
   // -----------------------------------------------------------------------
 
-  /** GET /api/client/product-spaces/{id}/colleague-options?q&cursor&limit —
-   * the caller's own organization projected into the target project (D3).
-   * `none`/`ambiguous` source states are SUCCESS bodies, never errors. */
+  /** GET /api/client/product-spaces/{id}/colleague-options?q&cursor&limit
+   * &clientEnterpriseContract=poo196-client-enterprise-r4 — the caller's own
+   * organization projected into the target project (D3). `none`/`ambiguous`
+   * source states are SUCCESS bodies, never errors.
+   * POO-487/IDNC-02: the request ALWAYS negotiates the r4 identity projection
+   * (per-space display name + path-style avatarUrl). An OLD admin deployment
+   * ignores the parameter and answers the frozen legacy shape — the parse
+   * branches explicitly on the `contractVersion` key (the legacy schema is
+   * STRICT: it would reject the versioned envelope, and the R4 envelope
+   * rejects the legacy body), so an un-negotiated answer falls back to the
+   * legacy schema and the UI keeps initials-block + personal-name behavior. */
   async listColleagueOptions(
     accessToken: string,
     productSpaceId: string,
     query: { q?: string; limit?: number; cursor?: string },
-  ): Promise<ClientColleagueOptionsResponse> {
+  ): Promise<ClientColleagueOptionsResponse | ClientColleagueOptionsResponseR4> {
     const boundedLimit = query.limit === undefined
       ? undefined
       : Math.min(Math.max(1, Math.floor(query.limit)), CLIENT_ENTERPRISE_PAGE_MAX_LIMIT);
@@ -4138,21 +4222,27 @@ export class AdminClient {
       q: query.q,
       limit: boundedLimit,
       cursor: query.cursor,
+      [CLIENT_ENTERPRISE_LIST_CONTRACT_QUERY_PARAMETER]: CLIENT_ENTERPRISE_CONTRACT_VERSION_R4,
     });
     const response = await this.request<unknown>(
       this.clientEnterpriseSpacePath(productSpaceId, `/colleague-options${suffix}`),
       { method: 'GET', accessToken },
     );
+    if (AdminClient.respondsWithContractVersion(response)) {
+      return this.readSuccessResponse(response, clientColleagueOptionsResponseR4Schema);
+    }
     return this.readSuccessResponse(response, clientColleagueOptionsResponseSchema);
   }
 
-  /** GET /api/client/product-spaces/{id}/collaboration-roster?q&cursor&limit —
-   * the all-role minimal roster (D4); the total count is the server's. */
+  /** GET /api/client/product-spaces/{id}/collaboration-roster?q&cursor&limit
+   * &clientEnterpriseContract=poo196-client-enterprise-r4 — the all-role
+   * minimal roster (D4); the total count is the server's. Same r4 negotiation
+   * and explicit legacy fallback as `listColleagueOptions` above. */
   async listCollaborationRoster(
     accessToken: string,
     productSpaceId: string,
     query: { q?: string; limit?: number; cursor?: string },
-  ): Promise<ClientCollaborationRosterResponse> {
+  ): Promise<ClientCollaborationRosterResponse | ClientCollaborationRosterResponseR4> {
     const boundedLimit = query.limit === undefined
       ? undefined
       : Math.min(Math.max(1, Math.floor(query.limit)), CLIENT_ENTERPRISE_PAGE_MAX_LIMIT);
@@ -4160,11 +4250,15 @@ export class AdminClient {
       q: query.q,
       limit: boundedLimit,
       cursor: query.cursor,
+      [CLIENT_ENTERPRISE_LIST_CONTRACT_QUERY_PARAMETER]: CLIENT_ENTERPRISE_CONTRACT_VERSION_R4,
     });
     const response = await this.request<unknown>(
       this.clientEnterpriseSpacePath(productSpaceId, `/collaboration-roster${suffix}`),
       { method: 'GET', accessToken },
     );
+    if (AdminClient.respondsWithContractVersion(response)) {
+      return this.readSuccessResponse(response, clientCollaborationRosterResponseR4Schema);
+    }
     return this.readSuccessResponse(response, clientCollaborationRosterResponseSchema);
   }
 
@@ -4312,6 +4406,130 @@ export class AdminClient {
       { method: 'GET', accessToken },
     );
     return parseMemberCheckoutResultResponse(response);
+  }
+
+  // -------------------------------------------------------------------------
+  // POO-487: self identity — /api/me/profile, /api/me/avatar,
+  // /api/me/enterprise-memberships/{enterpriseId}/name. The subject is ALWAYS
+  // the authenticated session; no userId ever rides the wire.
+  // -------------------------------------------------------------------------
+
+  /** GET /api/me/profile — the account's self identity projection. */
+  async getMyProfile(accessToken: string): Promise<MeProfile> {
+    const response = await this.request<unknown>('/api/me/profile', {
+      method: 'GET',
+      accessToken,
+    });
+    return parseMeProfileResponse(response);
+  }
+
+  /** PATCH /api/me/profile — set the personal-space display name (trim 1–64). */
+  async updateMyProfile(
+    accessToken: string,
+    input: { displayName: string },
+  ): Promise<MeProfile> {
+    const response = await this.request<unknown>('/api/me/profile', {
+      method: 'PATCH',
+      accessToken,
+      body: { displayName: input.displayName },
+    });
+    return parseMeProfileResponse(response);
+  }
+
+  /**
+   * PUT /api/me/avatar — upload the account avatar (jpeg/png/webp ≤ 2MB;
+   * the server crops/resizes). Raw octet body, never JSON.
+   */
+  async uploadMyAvatar(
+    accessToken: string,
+    bytes: Uint8Array,
+    mime: AvatarMimeType,
+  ): Promise<AvatarMutationResponse> {
+    const response = await this.request<unknown>('/api/me/avatar', {
+      method: 'PUT',
+      accessToken,
+      rawBody: bytes,
+      contentType: mime,
+    });
+    return parseAvatarMutationResponse(response);
+  }
+
+  /** DELETE /api/me/avatar — back to the initials block ({ avatarUrl: null }). */
+  async deleteMyAvatar(accessToken: string): Promise<AvatarMutationResponse> {
+    const response = await this.request<unknown>('/api/me/avatar', {
+      method: 'DELETE',
+      accessToken,
+    });
+    return parseAvatarMutationResponse(response);
+  }
+
+  /**
+   * GET /api/avatars/{userId}?v={sha} — the avatar BYTES for a path-style
+   * avatarUrl. Same-origin paths only (`isAvatarImagePath`); the bounded read
+   * caps the body and the magic-byte signature fails closed on wrong-format
+   * bytes. ETag/304 revalidation rides the path's ?v= sentinel — a 304 (or
+   * any bodyless success) throws, callers keep their cached object URL.
+   */
+  async getAvatarImage(
+    accessToken: string,
+    path: string,
+  ): Promise<{ bytes: Uint8Array; mime: string | null }> {
+    if (!isAvatarImagePath(path)) {
+      throw new AdminError('Avatar image path is invalid', 'VALIDATION_ERROR');
+    }
+    return await this.request<{ bytes: Uint8Array; mime: string | null }>(path, {
+      method: 'GET',
+      accessToken,
+      headers: { Accept: 'image/jpeg, image/png, image/webp' },
+      readResponse: async (response, signal) => {
+        if (!response.ok) throw new AdminError('Avatar image request failed', 'SERVER_ERROR');
+        const reader = response.body?.getReader();
+        if (!reader) throw new AdminError('Avatar image response is invalid', 'SERVER_ERROR');
+        const cancel = () => { void reader.cancel().catch(() => {}); };
+        signal.addEventListener('abort', cancel, { once: true });
+        const chunks: Uint8Array[] = [];
+        let length = 0;
+        try {
+          while (true) {
+            const chunk = await reader.read();
+            if (signal.aborted) throw signal.reason;
+            if (chunk.done) break;
+            length += chunk.value.byteLength;
+            if (length > AVATAR_IMAGE_MAX_BYTES) throw new AdminError('Avatar image response is invalid', 'SERVER_ERROR');
+            chunks.push(chunk.value);
+          }
+        } finally {
+          signal.removeEventListener('abort', cancel);
+          void reader.cancel().catch(() => {});
+          reader.releaseLock();
+        }
+        const bytes = new Uint8Array(length);
+        let offset = 0;
+        for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+        const mime = response.headers.get('content-type');
+        if (!hasAvatarImageSignature(bytes, mime)) {
+          throw new AdminError('Avatar image response is invalid', 'SERVER_ERROR');
+        }
+        return { bytes, mime };
+      },
+    });
+  }
+
+  /**
+   * PATCH /api/me/enterprise-memberships/{enterpriseId}/name — set the
+   * caller's OWN display name in one enterprise space (trim 1–64; the server
+   * enforces membership).
+   */
+  async updateMyEnterpriseMembershipName(
+    accessToken: string,
+    enterpriseId: string,
+    name: string,
+  ): Promise<MeProfile> {
+    const response = await this.request<unknown>(
+      `/api/me/enterprise-memberships/${encodeURIComponent(enterpriseId)}/name`,
+      { method: 'PATCH', accessToken, body: { name } },
+    );
+    return parseMeProfileResponse(response);
   }
 
   /** Fixed authenticated origin/path. Metadata and bytes share one absolute
@@ -4518,7 +4736,9 @@ export class AdminClient {
     if (options.accessToken) {
       headers.Authorization = `Bearer ${options.accessToken}`;
     }
-    if (options.body !== undefined) {
+    if (options.rawBody !== undefined) {
+      headers['Content-Type'] = options.contentType ?? 'application/octet-stream';
+    } else if (options.body !== undefined) {
       headers['Content-Type'] = 'application/json';
     }
 
@@ -4553,7 +4773,11 @@ export class AdminClient {
           const fetchedResponse = await fetch(`${this.adminUrl}${path}`, {
             method: options.method,
             headers,
-            body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+            body: options.rawBody !== undefined
+              // Uint8Array.from copies into a plain ArrayBuffer-backed view
+              // (≤2MB) — BodyInit-compatible under every lib here.
+              ? Uint8Array.from(options.rawBody)
+              : options.body !== undefined ? JSON.stringify(options.body) : undefined,
             signal: controller.signal,
             ...(options.redirect ? { redirect: options.redirect } : {}),
           });

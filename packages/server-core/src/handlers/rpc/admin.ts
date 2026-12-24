@@ -36,6 +36,15 @@ import {
 } from '@polo-ai/shared/admin'
 import { z } from 'zod'
 import { setNativeInstallationTransport } from '../../runtime/native-installations'
+import {
+  cachePromptIdentityProfile,
+  clearPromptIdentityProfile,
+  installPromptIdentityNameReader,
+  isPromptIdentityProfileFresh,
+  registerPromptIdentityRefresher,
+} from '../../runtime/prompt-identity'
+import type { AvatarMutationResponse, MeProfile } from '@polo-ai/shared/admin/me-profile'
+import { isAvatarImagePath } from '@polo-ai/shared/admin/me-profile'
 import { setPublishTicketIssuer, type PublishTicketOutcome } from '../../runtime/publish-binding'
 import { setAssistantBillingTransport, resetAssistantBillingChannel } from '../../runtime/assistant-billing'
 import { createAssistantBillingTransport } from '../../runtime/assistant-billing-transport'
@@ -60,6 +69,9 @@ import {
   UpdateOrganizationMemberRpcInputSchema,
   AdminRefreshBillingRpcInputSchema,
   VerifyPhoneAuthCodeRpcInputSchema,
+  UpdateMeProfileRpcInputSchema,
+  UploadMyAvatarRpcInputSchema,
+  UpdateMyEnterpriseMembershipNameRpcInputSchema,
   thinkingPolicySchema,
 } from '@polo-ai/shared/admin/schemas'
 import {
@@ -926,6 +938,11 @@ let initialSyncAccountRestorePromise: Promise<void> | null = null
 export function whenInitialSyncTrustedProductSpaceAccountRestored(): Promise<void> {
   return initialSyncAccountRestorePromise ?? Promise.resolve()
 }
+
+// POO-487: the system prompt's Name line resolves through the current
+// conversation space's identity — install the seam once at import time
+// (idempotent; tests may re-install a stub over it).
+installPromptIdentityNameReader()
 
 export function registerAdminHandlers(
   server: RpcServer,
@@ -2297,20 +2314,51 @@ export function registerAdminHandlers(
       throw error
     }
 
+    if (session) clearPromptIdentityProfile(session.tokens.userId)
     writeLogoutDiag(true)
     return { success: true }
   })
 
+  // POO-487 review D5/C1: the shared prompt-identity refresh — SESSION-FENCED
+  // (ensureValidTokens + the per-session authenticated client + an isCurrent
+  // re-check after the awaited read) so a swapped account's late profile is
+  // dropped instead of cached, and the cache key is the fenced session's own
+  // userId. Registered so the synchronous resolver can trigger it on staleness.
+  const refreshPromptIdentityProfile = async (expectedUserId?: string): Promise<void> => {
+    const adminUrl = requireAdminUrl()
+    const mgr = getCredentialManager()
+    const tokenResult = await ensureValidTokens(adminUrl, mgr, sessions, deps)
+    if (!tokenResult.tokens) return
+    if (expectedUserId && tokenResult.session.tokens.userId !== expectedUserId) return
+    const client = createAuthenticatedAdminClient(adminUrl, mgr, sessions, { session: tokenResult.session })
+    const fresh = await client.getMyProfile(tokenResult.tokens.accessToken)
+    if (!(await sessions.isCurrent(mgr, tokenResult.session))) return
+    cachePromptIdentityProfile(tokenResult.session.tokens.userId, fresh)
+  }
+  registerPromptIdentityRefresher(refreshPromptIdentityProfile)
+
   server.handle(RPC_CHANNELS.admin.GET_STATUS, async () => {
     const manager = getCredentialManager()
     const tokens = await manager.getAdminTokens()
+
+    // POO-487: keep the prompt-identity projection warm (TTL-gated,
+    // best-effort — the status read never waits for it). The warm-up rides the
+    // session-fenced refresh above, never a bare public client.
+    if (tokens?.userId && !isPromptIdentityProfileFresh(tokens.userId)) {
+      void refreshPromptIdentityProfile(tokens.userId).catch(() => {
+        // Warm-up only; the cache keeps its previous value.
+      })
+    }
 
     return {
       adminUrl: getAdminUrl(),
       loggedIn: !!tokens,
       userId: tokens?.userId ?? null,
       username: tokens?.username ?? null,
-      displayName: tokens?.displayName ?? tokens?.username ?? null,
+      // POO-487: raw displayName (no username fallback) — the renderer owns
+      // the display chain; the avatar rides the same verified store.
+      displayName: tokens?.displayName ?? null,
+      avatarUrl: tokens?.avatarUrl ?? null,
     }
   })
 
@@ -2319,6 +2367,161 @@ export function registerAdminHandlers(
   // prefetch failure is zero-consequence by contract (see
   // prefetchProductSpaceSelection).
   server.handle(RPC_CHANNELS.admin.PREFETCH_COMPUTE_SELECTION, () => prefetchProductSpaceSelection())
+
+  // -------------------------------------------------------------------------
+  // POO-487: self identity (polo-admin POL-401 §2). Every handler derives the
+  // subject from THIS device's trusted Admin session — the renderer never
+  // sends a userId — and each edit returns the fresh profile projection so
+  // the caller updates its display state from one authoritative read.
+  // -------------------------------------------------------------------------
+
+  /** Shared guard: token freshness + the per-session authenticated client. */
+  const resolveSelfIdentityCall = async (): Promise<
+    | { ok: true; client: AdminClient; accessToken: string; session: AdminSessionSnapshot }
+    | { ok: false; result: Record<string, unknown> }
+  > => {
+    const adminUrl = requireAdminUrl()
+    const manager = getCredentialManager()
+    const tokenResult = await ensureValidTokens(adminUrl, manager, sessions, deps)
+    if (!tokenResult.tokens) {
+      if (tokenResult.stale) return { ok: false, result: staleAdminSessionResult() }
+      return {
+        ok: false,
+        result: tokenResult.authError ?? { success: false, errorCode: 'UNAUTHORIZED', message: 'Admin session is not logged in' },
+      }
+    }
+    return {
+      ok: true,
+      client: createAuthenticatedAdminClient(adminUrl, manager, sessions, { session: tokenResult.session }),
+      accessToken: tokenResult.tokens.accessToken,
+      session: tokenResult.session,
+    }
+  }
+
+  const selfIdentityFailure = (error: unknown, op: string): Record<string, unknown> => {
+    if (error instanceof AdminSessionChangedError) return staleAdminSessionResult()
+    const adminError = toAdminRpcError(error)
+    log?.warn(`[Admin] ${op} failed:`, adminError.message)
+    return { success: false, ...adminError }
+  }
+
+  /** POO-487 review C1: the awaited wire call does NOT own the session. The
+   * wielder runs the call, then re-checks `sessions.isCurrent` — an account
+   * switch while the call was in flight drops the response (the SAME
+   * AdminSessionChangedError fence the per-session token store raises), so
+   * account A's late profile can never enter account B's cache or renderer.
+   * `accountUserId` comes from the fenced session snapshot itself: the cache
+   * key never re-reads the (possibly swapped) credential store.
+   * POO-487 review P2: the session RESOLUTION itself is inside the guard —
+   * `requireAdminUrl()` / `ensureValidTokens` throwing resolves the SAME
+   * `{ success: false, errorCode }` shape through `selfIdentityFailure`
+   * instead of rejecting out of the handler (every self-identity channel is
+   * a never-throws handler by contract). */
+  const wieldSelfIdentityCall = async (
+    op: string,
+    run: (wielder: { client: AdminClient; accessToken: string }) => Promise<unknown>,
+  ): Promise<
+    | { ok: true; outcome: unknown; accountUserId: string }
+    | { ok: false; result: Record<string, unknown> }
+  > => {
+    let outcome: unknown
+    let resolved: Awaited<ReturnType<typeof resolveSelfIdentityCall>>
+    try {
+      resolved = await resolveSelfIdentityCall()
+      if (!resolved.ok) return { ok: false, result: resolved.result }
+      outcome = await run({ client: resolved.client, accessToken: resolved.accessToken })
+    } catch (error) {
+      return { ok: false, result: selfIdentityFailure(error, op) }
+    }
+    if (!(await sessions.isCurrent(getCredentialManager(), resolved.session))) {
+      return { ok: false, result: staleAdminSessionResult() }
+    }
+    return { ok: true, outcome, accountUserId: resolved.session.tokens.userId }
+  }
+
+  server.handle(RPC_CHANNELS.admin.FETCH_AVATAR_IMAGE, async (_ctx, rawPath: unknown) => {
+    // POO-487: the avatarUrl is a PATH-style URL (`/api/avatars/<id>?v=sha`)
+    // that only reads with the session bearer — the renderer never gets a
+    // directly <img>-able URL. Same-origin /api/avatars/ paths only.
+    if (typeof rawPath !== 'string' || !isAvatarImagePath(rawPath)) {
+      return adminInputError('VALIDATION_ERROR')
+    }
+    try {
+      const adminUrl = requireAdminUrl()
+      const manager = getCredentialManager()
+      const tokenResult = await ensureValidTokens(adminUrl, manager, sessions, deps)
+      if (!tokenResult.tokens) {
+        if (tokenResult.stale) return staleAdminSessionResult()
+        return { success: false, ...(tokenResult.authError ?? { errorCode: 'UNAUTHORIZED' as const, message: 'Admin session is not logged in' }) }
+      }
+      const client = createAuthenticatedAdminClient(adminUrl, manager, sessions, { session: tokenResult.session })
+      const image = await client.getAvatarImage(tokenResult.tokens.accessToken, rawPath)
+      return { success: true, bytes: image.bytes, mime: image.mime }
+    } catch (error) {
+      return selfIdentityFailure(error, 'fetchAvatarImage')
+    }
+  })
+
+  server.handle(RPC_CHANNELS.admin.GET_ME_PROFILE, async () => {
+    const wielded = await wieldSelfIdentityCall(
+      'getMeProfile',
+      ({ client, accessToken }) => client.getMyProfile(accessToken),
+    )
+    if (!wielded.ok) return wielded.result
+    const profile = wielded.outcome as MeProfile
+    cachePromptIdentityProfile(wielded.accountUserId, profile)
+    return { success: true, profile }
+  })
+
+  server.handle(RPC_CHANNELS.admin.UPDATE_ME_PROFILE, async (_ctx, rawInput: unknown) => {
+    const input = UpdateMeProfileRpcInputSchema.safeParse(rawInput)
+    if (!input.success) return adminInputError('VALIDATION_ERROR')
+    const name = input.data.displayName.trim()
+    if (name.length < 1 || name.length > 64) return adminInputError('VALIDATION_ERROR')
+    const wielded = await wieldSelfIdentityCall(
+      'updateMeProfile',
+      ({ client, accessToken }) => client.updateMyProfile(accessToken, { displayName: name }),
+    )
+    if (!wielded.ok) return wielded.result
+    const profile = wielded.outcome as MeProfile
+    cachePromptIdentityProfile(wielded.accountUserId, profile)
+    return { success: true, profile }
+  })
+
+  server.handle(RPC_CHANNELS.admin.UPLOAD_MY_AVATAR, async (_ctx, rawInput: unknown) => {
+    const input = UploadMyAvatarRpcInputSchema.safeParse(rawInput)
+    if (!input.success) return adminInputError('VALIDATION_ERROR')
+    const wielded = await wieldSelfIdentityCall(
+      'uploadMyAvatar',
+      ({ client, accessToken }) => client.uploadMyAvatar(accessToken, input.data.bytes, input.data.mime),
+    )
+    if (!wielded.ok) return wielded.result
+    return { success: true, avatarUrl: (wielded.outcome as AvatarMutationResponse).avatarUrl }
+  })
+
+  server.handle(RPC_CHANNELS.admin.DELETE_MY_AVATAR, async () => {
+    const wielded = await wieldSelfIdentityCall(
+      'deleteMyAvatar',
+      ({ client, accessToken }) => client.deleteMyAvatar(accessToken),
+    )
+    if (!wielded.ok) return wielded.result
+    return { success: true, avatarUrl: (wielded.outcome as AvatarMutationResponse).avatarUrl }
+  })
+
+  server.handle(RPC_CHANNELS.admin.UPDATE_MY_ENTERPRISE_MEMBERSHIP_NAME, async (_ctx, rawInput: unknown) => {
+    const input = UpdateMyEnterpriseMembershipNameRpcInputSchema.safeParse(rawInput)
+    if (!input.success) return adminInputError('VALIDATION_ERROR')
+    const name = input.data.name.trim()
+    if (name.length < 1 || name.length > 64) return adminInputError('VALIDATION_ERROR')
+    const wielded = await wieldSelfIdentityCall(
+      'updateMyEnterpriseMembershipName',
+      ({ client, accessToken }) => client.updateMyEnterpriseMembershipName(accessToken, input.data.enterpriseId, name),
+    )
+    if (!wielded.ok) return wielded.result
+    const profile = wielded.outcome as MeProfile
+    cachePromptIdentityProfile(wielded.accountUserId, profile)
+    return { success: true, profile }
+  })
 
   server.handle(RPC_CHANNELS.admin.SYNC_CONNECTIONS, async () => {
     try {
@@ -4393,6 +4596,7 @@ function adminUserFromStoredTokens(tokens: StoredAdminTokens): AdminUser {
     id: tokens.userId,
     username: tokens.username,
     displayName: tokens.displayName ?? null,
+    avatarUrl: tokens.avatarUrl ?? null,
     role: tokens.role ?? 'member',
     groupIds: tokens.groupIds ?? [],
   }
@@ -4421,6 +4625,9 @@ async function persistVerifiedAdminUser(
         userId: user.id,
         username: user.username,
         displayName: user.displayName ?? undefined,
+        // POO-487: the verified identity write-back carries the avatar too —
+        // same field-for-field discipline as displayName (IDNC-01/02/09).
+        avatarUrl: user.avatarUrl ?? undefined,
         role: user.role,
         groupIds: user.groupIds,
       }
@@ -4434,6 +4641,7 @@ async function persistVerifiedAdminUser(
         current.userId === updated.userId
         && current.username === updated.username
         && (current.displayName ?? undefined) === updated.displayName
+        && (current.avatarUrl ?? undefined) === updated.avatarUrl
         && current.role === updated.role
         && storedGroupIdsEqual(current.groupIds, updated.groupIds)
       if (verifiedIdentityMatchesStored) {
@@ -4659,6 +4867,7 @@ async function completeAdminLogin(args: {
       userId: args.login.user.id,
       username: args.login.user.username,
       displayName: args.login.user.displayName ?? undefined,
+      avatarUrl: args.login.user.avatarUrl ?? undefined,
       role: args.login.user.role,
       groupIds: args.login.user.groupIds,
     }
@@ -4667,6 +4876,24 @@ async function completeAdminLogin(args: {
     // transport's channel cooldown on both recovery loops.
     resetAssistantBillingChannel()
     await args.manager.setAdminTokens(nextTokens)
+    // POO-487: seed the prompt-identity cache from the login receipt (the
+    // full spaces projection follows via the best-effort read below — never
+    // blocking the login path).
+    cachePromptIdentityProfile(args.login.user.id, {
+      displayName: args.login.user.displayName,
+      avatarUrl: args.login.user.avatarUrl,
+      phoneMasked: null,
+      spaces: [],
+    })
+    void (async () => {
+      try {
+        const fresh = await createPublicAdminClient(args.adminUrl)
+          .getMyProfile(nextTokens.accessToken)
+        cachePromptIdentityProfile(args.login.user.id, fresh)
+      } catch {
+        // The seeded receipt stands until the next successful read.
+      }
+    })()
     // Only a newly authenticated session may reopen the account-level Catalog
     // gate. Individual organizations remain offline until their own sync.
     resumeAppCatalogAccessForAccount(args.login.user.id)
@@ -4919,6 +5146,7 @@ async function persistRefreshedTokens(
         userId: existing.userId,
         username: existing.username,
         displayName: existing.displayName,
+        avatarUrl: existing.avatarUrl,
         role: existing.role,
         groupIds: existing.groupIds,
       }

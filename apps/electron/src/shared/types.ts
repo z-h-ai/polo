@@ -303,6 +303,7 @@ import type {
   TestAutomationPayload,
   TestAutomationResult,
   GoalProjection,
+  PlanProjection,
   WindowCloseRequest,
   DirectoryListingResult,
   RemoteSessionTransferPayload,
@@ -374,6 +375,8 @@ import type {
   MemberMembership,
   OriginalCircleOrder,
 } from '@polo-ai/shared/admin/member-circles'
+// POO-487: self-identity projection (/api/me/profile).
+import type { MeProfile } from '@polo-ai/shared/admin/me-profile'
 export type {
   MemberCircleCheckoutResult,
   MemberCircleLeaveMembership,
@@ -620,7 +623,14 @@ export interface AdminStatusResult {
   userId: string | null
   username: string | null
   displayName: string | null
+  /** POO-487: account avatar URL (null = initials block). */
+  avatarUrl: string | null
 }
+
+/** POO-487: shared failure envelope of the self-identity RPC wrappers. */
+export type MeProfileRpcResult<T extends object> =
+  | ({ success: true } & T)
+  | { success: false; errorCode: string; message: string }
 
 export type AdminSyncConnectionsResult =
   | { success: true; configVersion: string; connectionCount: number; defaultConnection: string | null }
@@ -823,6 +833,9 @@ export interface ElectronAPI {
   getSessionPermissionModeState(sessionId: string): Promise<PermissionModeState | null>
   // POO-134: read-only Goal projection hydration (null when no Goal state)
   getGoalProjection(sessionId: string): Promise<GoalProjection | null>
+  // POO-481 U6: read-only task-list (plan) projection hydration (null when no
+  // list state) — mirrors the goal projection pull.
+  getPlanProjection(sessionId: string): Promise<PlanProjection | null>
 
   // Workspace management
   getWorkspaces(): Promise<Workspace[]>
@@ -890,7 +903,7 @@ export interface ElectronAPI {
    * decided trusted-side (the app's data dir), and the source file is never
    * modified. Closed status set; a raw converter error never crosses. */
   convertLegacyOffice(path: string): Promise<import('@polo-ai/shared/utils').ConvertLegacyOfficeResult>
-  openFileDialog(): Promise<string[]>
+  openFileDialog(options?: { scope?: 'avatar-image' }): Promise<string[]>
   readFileAttachment(path: string): Promise<FileAttachment | null>
   /** Re-read a user-attached file by absolute path (bypasses workspace-dir validation).
    *  Used only by draft hydration for paths the user explicitly picked via OS dialog / drag. */
@@ -1012,6 +1025,21 @@ export interface ElectronAPI {
   paymentCenterResolveEntry(): Promise<PaymentCenterEntryResolution>
   paymentCenterSetTheme(theme: 'dark' | 'light'): Promise<void>
 
+  // Connector market (POO-486 U0): the scope is derived Main-side from
+  // trusted state on every call (the renderer never names it). GET returns
+  // the CURRENT account+space's non-idle instances; CONNECT/DISCONNECT flip
+  // local instance state; every transition re-pushes `connectors:changed`
+  // with the full scope list (U1: a failed folder connect additionally
+  // carries `lastConnectFailure` for the one explanatory toast).
+  connectorsGet(): Promise<import('@polo-ai/shared/connectors').ConnectionInstance[]>
+  /** U1: folder-custom connects the user-picked directory (options.folderPath).
+   *  U3: wecom connects with the modal's Test→Save credentials (options.wecomCredentials, saved main-side). */
+  connectorsConnect(connectorId: import('@polo-ai/shared/connectors').ConnectorId, options?: { folderPath?: string; wecomCredentials?: { botId: string; secret: string; docMcpUrl?: string } }): Promise<import('@polo-ai/shared/connectors').ConnectionInstance | null>
+  connectorsDisconnect(connectorId: import('@polo-ai/shared/connectors').ConnectorId): Promise<void>
+  /** U3: the WeCom modal's Test gate — one-shot credential handshake, nothing stored. */
+  connectorsTestWecom(creds: { botId: string; secret: string; docMcpUrl?: string }): Promise<{ success: boolean; error?: string; reason?: 'auth_failed' | 'network_error' | 'timeout' }>
+  onConnectorsChanged(callback: (update: import('@polo-ai/shared/connectors').ConnectorInstancesChanged) => void): () => void
+
   // Generative UI canvas apps — append a pin record to the session's audit log.
   // Main derives the session directory itself and validates the bundle path.
   appendGenUiAudit(request: GenUiAppPinAuditRequest): Promise<GenUiAppPinAuditResult>
@@ -1099,6 +1127,16 @@ export interface ElectronAPI {
     organizationId: string,
     options?: { force?: boolean },
   ): Promise<AppCatalogSyncResult>
+  // POO-487: self identity — the subject is always the trusted Admin session;
+  // every edit returns the fresh profile projection.
+  adminGetMyProfile(): Promise<MeProfileRpcResult<{ profile: MeProfile }>>
+  adminUpdateMyProfile(displayName: string): Promise<MeProfileRpcResult<{ profile: MeProfile }>>
+  adminUploadMyAvatar(bytes: Uint8Array, mime: 'image/jpeg' | 'image/png' | 'image/webp'): Promise<MeProfileRpcResult<{ avatarUrl: string | null }>>
+  /** POO-487: fetch avatar BYTES for a path-style avatarUrl (session bearer);
+   * the renderer turns them into a local object URL — never a direct <img src>. */
+  adminFetchAvatarImage(path: string): Promise<MeProfileRpcResult<{ bytes: Uint8Array; mime: string | null }>>
+  adminDeleteMyAvatar(): Promise<MeProfileRpcResult<{ avatarUrl: string | null }>>
+  adminUpdateMyEnterpriseMembershipName(enterpriseId: string, name: string): Promise<MeProfileRpcResult<{ profile: MeProfile }>>
   creatorAppPublish(input: {
     organizationId: string
     name: string
@@ -1833,11 +1871,16 @@ export interface ElectronAPI {
   pmListProjects(input: import('@polo-ai/shared/protocol').PmListProjectsInputR2): Promise<import('@polo-ai/shared/protocol').ListProjectsResponse | import('@polo-ai/shared/protocol').ListPersonalProjectsResponse>
   pmCreateProject(input: import('@polo-ai/shared/protocol').PmCreateProjectInputR2): Promise<import('@polo-ai/shared/protocol').ProjectMutationResponse | import('@polo-ai/shared/protocol').PersonalProjectMutationResponse>
   pmUpdateProject(input: import('@polo-ai/shared/protocol').PmUpdateProjectInputR2): Promise<import('@polo-ai/shared/protocol').ProjectMutationResponse | import('@polo-ai/shared/protocol').PersonalProjectMutationResponse>
-  pmListProjectMembers(input: import('@polo-ai/shared/protocol').PmListProjectMembersInput): Promise<import('@polo-ai/shared/protocol').ListProjectMembersResponse>
+  // POO-487: both roster reads negotiate the poo205 r4 identity projection
+  // (`?clientEnterpriseContract=`) — the answer is the r4 envelope (space
+  // display names + real avatarUrl) or the frozen r1 shape (old admin),
+  // value-branched in the shared AdminClient; an unknown version fails
+  // closed there.
+  pmListProjectMembers(input: import('@polo-ai/shared/protocol').PmListProjectMembersInput): Promise<import('@polo-ai/shared/protocol').ListProjectMembersResponse | import('@polo-ai/shared/protocol').ListProjectMembersResponseR4>
   pmAddProjectMembers(input: import('@polo-ai/shared/protocol').PmAddProjectMembersInput): Promise<import('@polo-ai/shared/protocol').ListProjectMembersResponse>
   pmUpdateProjectMember(input: import('@polo-ai/shared/protocol').PmUpdateProjectMemberInput): Promise<import('@polo-ai/shared/protocol').UpdateProjectMemberResponse>
   pmRemoveProjectMember(input: import('@polo-ai/shared/protocol').PmRemoveProjectMemberInput): Promise<import('@polo-ai/shared/protocol').RemoveProjectMemberResponse>
-  pmListOrganizationColleagues(input: import('@polo-ai/shared/protocol').PmListOrganizationColleaguesInput): Promise<import('@polo-ai/shared/protocol').ListOrganizationColleaguesResponse>
+  pmListOrganizationColleagues(input: import('@polo-ai/shared/protocol').PmListOrganizationColleaguesInput): Promise<import('@polo-ai/shared/protocol').ListOrganizationColleaguesResponse | import('@polo-ai/shared/protocol').ListOrganizationColleaguesResponseR4>
 
   // POO-240: the first-entry default-project command. One structured result —
   // `created` / `none` / `aborted`; the name is the renderer-supplied
@@ -2239,6 +2282,9 @@ export interface ElectronAPI {
   startWhatsAppConnect(): Promise<{ success: boolean }>
   submitWhatsAppPhone(phoneNumber: string): Promise<{ success: boolean }>
   onWhatsAppEvent(callback: (payload: { workspaceId: string; event: WhatsAppUiEvent }) => void): () => void
+  // WeChat (ClawBot/iLink subprocess adapter, POO-486 U4)
+  startWechatConnect(): Promise<{ success: boolean }>
+  onWechatEvent(callback: (payload: { workspaceId: string; event: WechatUiEvent }) => void): () => void
   // Messaging access control (Phase 3)
   getMessagingPlatformOwners(platform: string): Promise<MessagingPlatformOwnerInfo[]>
   setMessagingPlatformOwners(platform: string, owners: MessagingPlatformOwnerInfo[]): Promise<MessagingPlatformOwnerInfo[]>
@@ -2303,6 +2349,21 @@ export type WhatsAppUiEvent =
   | { type: 'pairing_code'; code: string }
   | { type: 'connected'; jid?: string; name?: string }
   | { type: 'disconnected'; loggedOut: boolean; reason?: string }
+  | { type: 'unavailable'; reason: string; message: string }
+  | { type: 'error'; message: string }
+
+/**
+ * Event payloads broadcast from the WeChat (ClawBot/iLink) subprocess to
+ * the UI (POO-486 U4). `qr` carries BOTH the image URL the official API
+ * returns (render directly) and the raw token (encode into a QR when the
+ * image can't be shown). The channel carries ONLY the user↔Polo bot
+ * conversation — no other-chat access exists by design.
+ */
+export type WechatUiEvent =
+  | { type: 'qr'; qrcodeUrl: string; qrcode: string }
+  | { type: 'qr_status'; status: 'wait' | 'scaned' | 'confirmed' | 'expired' }
+  | { type: 'connected'; botId?: string; userId?: string }
+  | { type: 'disconnected'; retriable: boolean; reason?: string }
   | { type: 'unavailable'; reason: string; message: string }
   | { type: 'error'; message: string }
 

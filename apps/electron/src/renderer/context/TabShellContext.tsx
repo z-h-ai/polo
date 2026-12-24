@@ -21,6 +21,7 @@ import { DEFAULT_SETTINGS_SUBPAGE } from '../../shared/settings-registry'
 import { settingsLeaveGuardAtom } from '@/atoms/settings-navigation'
 import {
   BUILTIN_APP_IDS,
+  CONNECTOR_TAB_ID,
   HOME_TAB_ID,
   PAYMENT_CENTER_TAB_ID,
   POLO_TAB,
@@ -154,9 +155,13 @@ interface TabShellProviderProps {
  * POO-326 U5: an embedded admin console tab is under the same rule (its
  * handoff landing URL carries the `#ticket` fragment) — url/isLoading are
  * stripped on BOTH boundaries too.
+ *
+ * POO-486 U0: the connector market tab is under the same rule —
+ * `polo://connector` is a marker URL, never a real location, so the
+ * ephemeral webapp fields are stripped on both boundaries too.
  */
 function stripEmbeddedTabEphemeralState(tab: TabInstance): TabInstance {
-  if (tab.id !== PAYMENT_CENTER_TAB_ID && !tab.adminConsole) return tab
+  if (tab.id !== PAYMENT_CENTER_TAB_ID && tab.id !== CONNECTOR_TAB_ID && !tab.adminConsole) return tab
   const { url: _url, isLoading: _isLoading, ...rest } = tab
   return rest
 }
@@ -201,6 +206,9 @@ export function restoreTabs(rawTabs: TabInstance[], apps: AppDefinition[]): TabI
     // it. It keeps across restarts (the tab itself survives; the entry
     // resolution runs fresh on first activation).
     if (tab.id === PAYMENT_CENTER_TAB_ID) return true
+    // POO-486 U0: the connector market tab is the same shape of built-in
+    // singleton (constant id, marker URL) — it keeps across restarts too.
+    if (tab.id === CONNECTOR_TAB_ID) return true
     // POO-326 U5 (rule 11): the two resident console tabs restore; the
     // create-enterprise tab never does.
     if (tab.adminConsole) return isRestorableTab(tab)

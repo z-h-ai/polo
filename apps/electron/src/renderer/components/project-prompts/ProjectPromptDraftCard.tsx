@@ -11,6 +11,10 @@
  * the previous card (继续对话修改后再保存 — the newest proposal is the one
  * the user acts on). A FAILED save keeps the card (and its content) with the
  * localized failure reason inline.
+ *
+ * The subscription lives in `useProjectPromptDrafts`; the card itself is
+ * rendered by the chat stream (ChatDisplay) at the chronological position
+ * where the draft was proposed — see chat-anchored-cards.ts.
  */
 import * as React from 'react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -22,40 +26,26 @@ import { cn } from '@/lib/utils'
 import { buildProjectPromptWriteInput, collectProjectPromptDraftIssues } from '@/lib/project-prompts'
 import { getPpromptErrorMessage, type ProjectPromptsViewScope } from './project-prompts-utils'
 
-export interface ProjectPromptDraftCardProps {
-  /** Current chat session ID — incoming draft events are filtered to this session. */
-  sessionId: string
-  /**
-   * Non-null only in a committed project session.
-   * When null/undefined, no listener is mounted and nothing is rendered.
-   */
-  scope: ProjectPromptsViewScope | null | undefined
+export interface ProjectPromptDraftCardItemProps {
+  draft: ProjectPromptDraftProposedEvent
+  scope: ProjectPromptsViewScope
+  onDismiss: (draftId: string) => void
   /** Invoked after a draft is saved so the prompt directory refreshes. */
   onPromptSaved?: (prompt: ProjectPrompt) => void
   /** Invoked when the user clicks "查看常用提示词" on a saved card. */
   onViewPrompt?: (prompt: ProjectPrompt) => void
   /** Invoked when the user clicks 放弃 to dismiss the card and keep chatting. */
   onContinueEditing?: () => void
-  className?: string
 }
 
-interface DraftCardItemProps {
-  draft: ProjectPromptDraftProposedEvent
-  scope: ProjectPromptsViewScope
-  onDismiss: (draftId: string) => void
-  onPromptSaved?: (prompt: ProjectPrompt) => void
-  onViewPrompt?: (prompt: ProjectPrompt) => void
-  onContinueEditing?: () => void
-}
-
-function ProjectPromptDraftCardItem({
+export function ProjectPromptDraftCardItem({
   draft,
   scope,
   onDismiss,
   onPromptSaved,
   onViewPrompt,
   onContinueEditing,
-}: DraftCardItemProps) {
+}: ProjectPromptDraftCardItemProps) {
   const { t } = useTranslation()
 
   const [editableName, setEditableName] = useState(draft.name)
@@ -243,21 +233,23 @@ function ProjectPromptDraftCardItem({
   )
 }
 
+export interface ProjectPromptDraftsController {
+  /** The current draft (newest proposal wins), null when none is pending. */
+  draft: ProjectPromptDraftProposedEvent | null
+  dismissDraft: (draftId: string) => void
+}
+
 /**
- * POO-305 chat prompt draft card host. Mounts an ephemeral listener on
+ * POO-305 chat prompt draft subscription. Mounts an ephemeral listener on
  * `pprompt:draftProposed` ONLY inside a committed project session
  * (`scope !== null`), filters events to the active session + project scope,
  * and REPLACES the held draft on each new event (the newest proposal wins —
  * 继续对话修改后再保存).
  */
-export function ProjectPromptDraftCard({
-  sessionId,
-  scope,
-  onPromptSaved,
-  onViewPrompt,
-  onContinueEditing,
-  className,
-}: ProjectPromptDraftCardProps) {
+export function useProjectPromptDrafts(
+  sessionId: string,
+  scope: ProjectPromptsViewScope | null | undefined,
+): ProjectPromptDraftsController {
   const [draft, setDraft] = useState<ProjectPromptDraftProposedEvent | null>(null)
   const seenDraftIdsRef = useRef<Set<string>>(new Set())
 
@@ -293,26 +285,9 @@ export function ProjectPromptDraftCard({
     }
   }, [sessionId, workspaceId, productSpaceId, projectId])
 
-  const handleDismiss = useCallback(() => {
-    setDraft(null)
+  const dismissDraft = useCallback((draftId: string) => {
+    setDraft((current) => (current && current.draftId === draftId ? null : current))
   }, [])
 
-  if (!scope || !draft) return null
-
-  return (
-    <div
-      data-testid="project-prompt-draft-list"
-      className={cn('space-y-2.5 pt-2', className)}
-    >
-      <ProjectPromptDraftCardItem
-        key={draft.draftId}
-        draft={draft}
-        scope={scope}
-        onDismiss={handleDismiss}
-        onPromptSaved={onPromptSaved}
-        onViewPrompt={onViewPrompt}
-        onContinueEditing={onContinueEditing}
-      />
-    </div>
-  )
+  return { draft, dismissDraft }
 }

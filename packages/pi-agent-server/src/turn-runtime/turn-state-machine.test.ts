@@ -86,6 +86,8 @@ describe('POO-479 unit 3 — nine-row verdict table (plan §3 每步判定)', ()
     expect(zeroAutoCounters()).toEqual({
       continuations: 0, thinkingRetries: 0, emptyRetries: 0, toolBlocks: 0,
       limitDowngrades: 0, overflowResends: 0, compactions: 0, segments: 0,
+      // POO-481 (plan §4): the plan continuation loop's reminder counter.
+      planNudges: 0,
     });
   });
 });
@@ -142,6 +144,37 @@ describe('POO-480 unit 6 — continuation decision table (resolveStepAction, pla
   it('a custom limits object overrides the default budget (test seam)', () => {
     expect(resolveStepAction({ kind: 'length_text' }, { ...autoOn, continuations: 1, thinkingRetries: 0, emptyRetries: 0, limits: { textContinuations: 1, thinkingOnlyRetries: 2, emptyRetries: 1 } }))
       .toEqual({ kind: 'terminal', outcome: 'incomplete' });
+  });
+});
+
+describe('POO-481 U1 — split-to-list branch (plan Q5/§5)', () => {
+  const autoOn = { autoContinue: true, splitToList: true };
+
+  it('the LAST budgeted text continuation becomes recovery split (占第 3 次名额)', () => {
+    expect(resolveStepAction({ kind: 'length_text' }, { ...autoOn, continuations: 2 }))
+      .toEqual({ kind: 'recover', recovery: 'split' });
+  });
+
+  it('earlier budgeted continuations stay plain text even in split mode', () => {
+    for (const continuations of [0, 1]) {
+      expect(resolveStepAction({ kind: 'length_text' }, { ...autoOn, continuations }))
+        .toEqual({ kind: 'recover', recovery: 'text' });
+    }
+  });
+
+  it('the exhausted budget still ends incomplete in split mode (split never extends the budget)', () => {
+    expect(resolveStepAction({ kind: 'length_text' }, { ...autoOn, continuations: 3 }))
+      .toEqual({ kind: 'terminal', outcome: 'incomplete' });
+  });
+
+  it('without the splitToList context the last budgeted continuation is a plain text (U2 default: unreachable)', () => {
+    expect(resolveStepAction({ kind: 'length_text' }, { autoContinue: true, continuations: 2 }))
+      .toEqual({ kind: 'recover', recovery: 'text' });
+  });
+
+  it('splitToList with custom limits keys off limits.textContinuations - 1', () => {
+    expect(resolveStepAction({ kind: 'length_text' }, { ...autoOn, continuations: 0, limits: { textContinuations: 1, thinkingOnlyRetries: 2, emptyRetries: 1 } }))
+      .toEqual({ kind: 'recover', recovery: 'split' });
   });
 });
 

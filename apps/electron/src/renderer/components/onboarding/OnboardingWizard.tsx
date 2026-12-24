@@ -3,6 +3,7 @@ import { useClientWorkbenchStyle, useClientMaterialScope, clientWorkbenchFocusCl
 import { cn } from "@/lib/utils"
 import { useTranslation } from "react-i18next"
 import { WelcomeStep } from "./WelcomeStep"
+import { OnboardingNameStep } from "./OnboardingNameStep"
 import type { ApiSetupMethod } from "./APISetupStep"
 import type { ProviderChoice } from "./ProviderSelectStep"
 import type { CredentialStatus } from "./CredentialsStep"
@@ -20,6 +21,8 @@ export type OnboardingStep =
   | 'admin-login'
   | 'admin-kicked'
   | 'welcome'
+  /** POO-487: 「怎么称呼你」 — fresh first-run, nameless accounts only. */
+  | 'profile-name'
   | 'git-bash'
   | 'provider-select'
   | 'local-model'
@@ -106,6 +109,10 @@ interface OnboardingWizardProps {
   /** Called when user chooses "Setup later" on provider select */
   onSkipSetup?: () => void
 
+  /** POO-487: 「怎么称呼你」 submit/skip — null skips; a filled name PATCHes
+   * fire-and-forget. ALWAYS completes onboarding. */
+  onProfileNameSubmit?: (name: string | null) => void
+
   // Local model
   onSubmitLocalModel?: (data: LocalModelSubmitData) => void
 
@@ -177,6 +184,7 @@ export function OnboardingWizard({
   onStartBrowserLogin,
   onAdminRelogin,
   onResetCredentialStore,
+  onProfileNameSubmit,
   // Git Bash (Windows)
   onBrowseGitBash,
   onUseGitBashPath,
@@ -213,6 +221,13 @@ export function OnboardingWizard({
             isLoading={state.isCheckingGitBash}
           />
         )
+
+      // POO-487: 「怎么称呼你」 — fresh first-run, nameless accounts only.
+      // Submit/skip ALWAYS continues (the PATCH never blocks onboarding).
+      case 'profile-name':
+        return onProfileNameSubmit
+          ? <OnboardingNameStep onSubmit={onProfileNameSubmit} />
+          : <WizardStepFallback onContinue={onContinue} />
 
       case 'git-bash':
         return (

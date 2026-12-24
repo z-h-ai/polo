@@ -209,6 +209,14 @@ export interface IMessagingGatewayRegistry {
    */
   submitWhatsAppPhone(workspaceId: string, phoneNumber: string): Promise<void>
 
+  /**
+   * Start the WeChat (ClawBot/iLink) connect flow (spawns the worker, emits
+   * the pairing QR and scan-status transitions via WECHAT_UI_EVENT). With a
+   * saved pairing grant the worker resumes the message long-poll directly.
+   * Throws if WeChat support is not configured.
+   */
+  startWechatConnect(workspaceId: string): Promise<void>
+
   // -------------------------------------------------------------------------
   // Access control (Phase 2/3)
   // -------------------------------------------------------------------------

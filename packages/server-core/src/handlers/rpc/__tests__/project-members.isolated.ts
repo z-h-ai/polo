@@ -113,8 +113,8 @@ const MEMBERS: ListProjectMembersResponse = {
   contractVersion: PROJECT_CONTRACT_VERSION,
   projectId: PROJECT_ID,
   members: [
-    { accountId: ACCOUNT_ID, displayName: '李明', role: 'owner', createdAt: '2026-11-08T00:00:00.000Z' },
-    { accountId: TARGET_ACCOUNT_ID, displayName: '王芳', role: 'member', createdAt: '2026-11-08T00:00:00.000Z' },
+    { accountId: ACCOUNT_ID, displayName: '李明', role: 'owner', createdAt: '2026-11-08T00:00:00.000Z', avatarUrl: null },
+    { accountId: TARGET_ACCOUNT_ID, displayName: '王芳', role: 'member', createdAt: '2026-11-08T00:00:00.000Z', avatarUrl: null },
   ],
 }
 
@@ -127,8 +127,8 @@ const COLLEAGUES: ListOrganizationColleaguesResponse = {
   contractVersion: PROJECT_CONTRACT_VERSION,
   organizationEnterpriseId: ORG_ID,
   colleagues: [
-    { accountId: ACCOUNT_ID, displayName: '李明', organizationRole: 'owner' },
-    { accountId: TARGET_ACCOUNT_ID, displayName: '王芳', organizationRole: 'member' },
+    { accountId: ACCOUNT_ID, displayName: '李明', organizationRole: 'owner', avatarUrl: null },
+    { accountId: TARGET_ACCOUNT_ID, displayName: '王芳', organizationRole: 'member', avatarUrl: null },
   ],
 }
 

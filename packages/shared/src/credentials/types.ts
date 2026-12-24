@@ -12,6 +12,7 @@
  *   - source_oauth::{workspaceId}::{sourceId}
  *   - source_bearer::{workspaceId}::{sourceId}
  *   - publish_token::{accountId}::{provider}
+ *   - connector::{accountId}::{spaceId}::{connectorId}
  *
  * Note: Using "::" as delimiter to avoid conflicts with "/" in URLs or paths.
  */
@@ -39,6 +40,9 @@ export type CredentialType =
   // Publish credentials (keyed by Polo accountId + provider); minted by Main on
   // behalf of the signed-in account and never exposed to an App page.
   | 'publish_token'      // Third-party publish API tokens (e.g., AirDrop)
+  // Connector credentials (POO-486, keyed by accountId + ProductSpaceId +
+  // connectorId) — per-space connector bundle tokens, one key per instance.
+  | 'connector'          // Connector bundle tokens (e.g., feishu/dingtalk OAuth)
 
 /** Valid credential types for validation */
 export const VALID_CREDENTIAL_TYPES: readonly CredentialType[] = [
@@ -56,6 +60,7 @@ export const VALID_CREDENTIAL_TYPES: readonly CredentialType[] = [
   'source_basic',
   'messaging_bearer',
   'publish_token',
+  'connector',
 ] as const;
 
 /** Check if a string is a valid CredentialType */
@@ -80,6 +85,10 @@ export interface CredentialId {
   name?: string;
   /** Polo account ID for publish_token credentials (the token belongs to that account only) */
   accountId?: string;
+  /** ProductSpace ID for connector credentials (POO-486, per-space instances) */
+  spaceId?: string;
+  /** Connector bundle id for connector credentials (e.g., 'feishu') */
+  connectorId?: string;
 }
 
 /**
@@ -126,6 +135,8 @@ export interface StoredCredential {
   adminRole?: string;
   /** Last server-verified Admin groups, retained for restricted offline startup */
   adminGroupIds?: string[];
+  /** POO-487: last server-verified account avatar URL (absent = initials block) */
+  avatarUrl?: string;
 
   // --- AWS IAM credentials (for llm_iam type) ---
 
@@ -240,6 +251,15 @@ export function credentialIdToAccount(id: CredentialId): string {
     return parts.join(CREDENTIAL_DELIMITER);
   }
 
+  // Connector-scoped format (POO-486):
+  // connector::{accountId}::{spaceId}::{connectorId}
+  if (id.type === 'connector' && id.accountId && id.spaceId && id.connectorId) {
+    parts.push(id.accountId);
+    parts.push(id.spaceId);
+    parts.push(id.connectorId);
+    return parts.join(CREDENTIAL_DELIMITER);
+  }
+
   parts.push('global');
   return parts.join(CREDENTIAL_DELIMITER);
 }
@@ -313,6 +333,12 @@ export function accountToCredentialId(account: string): CredentialId | null {
   // publish_token::{accountId}::{provider}
   if (type === 'publish_token' && parts.length === 3) {
     return { type, accountId: parts[1], name: parts[2] };
+  }
+
+  // Connector-scoped format (POO-486):
+  // connector::{accountId}::{spaceId}::{connectorId}
+  if (type === 'connector' && parts.length === 4) {
+    return { type, accountId: parts[1], spaceId: parts[2], connectorId: parts[3] };
   }
 
   if (parts.length === 2 && parts[1] === 'global') {

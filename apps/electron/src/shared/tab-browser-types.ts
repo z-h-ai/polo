@@ -92,6 +92,18 @@ export const POLO_APP_ID = 'polo-ai'
 export const POLO_TAB_ID = 'polo-ai-tab'
 
 /**
+ * POO-486 U0: stable singleton id of the connector market tab (「连接器」).
+ * Like the payment tab, the tab `type` stays `'webapp'` and the constant id
+ * plus the scope-keyed TabShellProvider make it a per-scope singleton —
+ * re-opening focuses the existing tab instead of stacking a duplicate. The
+ * surface is a pure React view (no guest webview, no partition); its whole
+ * state lives in the connectors RPC/store, so the tab model carries nothing
+ * beyond its presence.
+ */
+export const CONNECTOR_APP_ID = 'connector'
+export const CONNECTOR_TAB_ID = CONNECTOR_APP_ID
+
+/**
  * POO-259: stable singleton id of the embedded payment center tab
  * (「积分与用量」). The tab `type` stays `'webapp'`; combined with the
  * scope-keyed provider this constant makes the tab a per-scope singleton —
@@ -135,10 +147,21 @@ export const POLO_APP_DEFINITION: AppDefinition = {
 
 // POO-205 (Spec Q5/Q6): chat is a base capability, not a catalog app. The
 // enterprise knowledge base built-in app/tab retired — knowledge now flows
-// through the project shared-file area. The catalog's only built-in entry is
-// the assistant itself.
+// through the project shared-file area. POO-486 U0 adds the second built-in:
+// the connector market (「连接器」tab), opened through the singleton
+// openConnectorTabAtom (its url is a marker, never a webview location).
+export const CONNECTOR_APP_DEFINITION: AppDefinition = {
+  id: CONNECTOR_APP_ID,
+  name: '连接器',
+  url: 'polo://connector',
+  type: 'builtin',
+  createdAt: 0,
+  order: 1,
+}
+
 export const BUILTIN_APP_DEFINITIONS: AppDefinition[] = [
   POLO_APP_DEFINITION,
+  CONNECTOR_APP_DEFINITION,
 ]
 
 export const BUILTIN_APP_IDS = new Set(BUILTIN_APP_DEFINITIONS.map((a) => a.id))
@@ -171,6 +194,20 @@ export const SETTINGS_TAB: TabInstance = {
   appId: SETTINGS_TAB_ID,
   type: 'settings',
   title: '设置',
+}
+
+/**
+ * POO-486 U0: the singleton connector market tab (「连接器」). Like the
+ * settings tab, the stored zh-Hans title is only a persistence-debugging
+ * fallback — localizedTabTitle resolves the title at render time
+ * (`connector.tabTitle`), so a restored tab displays in the CURRENT
+ * language. It persists (restore keeps it, 随 paymentCenter).
+ */
+export const CONNECTOR_TAB: TabInstance = {
+  id: CONNECTOR_TAB_ID,
+  appId: CONNECTOR_APP_ID,
+  type: 'webapp',
+  title: '连接器',
 }
 
 /** Stable tab id for a project tab — re-entering the same project focuses

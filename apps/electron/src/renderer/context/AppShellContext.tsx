@@ -129,7 +129,12 @@ export interface AppShellContextType {
    * resolved). */
   onEnterpriseCreated?: (enterpriseId: string) => void
   /** Signed-in Admin user, when Admin auth is configured */
-  currentAdminUser?: Pick<AdminStatusResult, 'userId' | 'username' | 'displayName'> | null
+  currentAdminUser?: Pick<AdminStatusResult, 'userId' | 'username' | 'displayName' | 'avatarUrl'> | null
+  /** POO-487: the account's self identity projection (GET /api/me/profile),
+   * App-owned; null until the first read lands. */
+  myProfile?: import('@polo-ai/shared/admin/me-profile').MeProfile | null
+  /** POO-487: publish a successful self-identity edit back to the shell. */
+  onMyProfileEdited?: (profile: import('@polo-ai/shared/admin/me-profile').MeProfile) => void
   /** Log out the current Admin user and return to login */
   onAdminLogout?: () => Promise<void>
   /** Refresh LLM connections from config */
@@ -274,6 +279,11 @@ export interface AppShellContextType {
   // POO-134: Goal lifecycle commands (暂停/继续/结束) — server-authoritative,
   // errors surface as toasts in the App layer.
   onGoalCommand?: (sessionId: string, command: 'goalPause' | 'goalResume' | 'goalEnd') => void
+
+  // POO-481 U6: resume the session's paused task list (plan) — the RPC is
+  // fire-and-forget (the command settles at turn end); UI state updates ride
+  // the plan_projection event stream, never the promise.
+  onPlanResume?: (sessionId: string) => void
 
   // Input draft callback
   onInputChange: (sessionId: string, value: string) => void

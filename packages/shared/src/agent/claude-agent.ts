@@ -31,7 +31,7 @@ import {
   startInvocationCredentialProxy,
   type InvocationCredentialProxy,
 } from '../credentials/index.ts';
-import { loadPreferences, formatPreferencesForPrompt, getCoAuthorPreference } from '../config/preferences.ts';
+import { loadPreferences, formatPreferencesForPrompt, resolvePromptIdentityName, getCoAuthorPreference } from '../config/preferences.ts';
 import type { FileAttachment } from '../utils/files.ts';
 import { attachmentPromptLines } from './attachment-prompt-lines.ts';
 import type { LLMQueryRequest, LLMQueryOptions, LLMQueryResult } from './llm-tool.ts';
@@ -861,6 +861,8 @@ export class ClaudeAgent extends BaseAgent {
       getProjectContext: () => this.getProjectContext?.() ?? null,
       // POO-450 (U6): same live factory forward for the file-edit facade.
       getFileEditAt: () => this.getFileEditAt?.() ?? null,
+      // POO-486 U2: same live factory forward for the connector facade.
+      getConnectorTools: () => this.getConnectorTools?.() ?? null,
       queryFn: (request) => this.queryLlm(request),
       spawnSessionFn: (input) => this.preExecuteSpawnSession(input),
     }, ownerToken);
@@ -1345,8 +1347,12 @@ export class ClaudeAgent extends BaseAgent {
       const sessionId = this.config.session?.id || `temp-${Date.now()}`;
 
       // Pin system prompt components on first chat() call for consistency after compaction
-      // The SDK's resume mechanism expects system prompt consistency within a session
-      const currentPreferencesPrompt = formatPreferencesForPrompt();
+      // The SDK's resume mechanism expects system prompt consistency within a session.
+      // POO-487: the Name line comes from the CURRENT conversation space's
+      // identity — never from prefs.name (retired).
+      const currentPreferencesPrompt = formatPreferencesForPrompt({
+        identityName: resolvePromptIdentityName(this.config.session),
+      });
       const currentCoAuthorPref = getCoAuthorPreference();
 
       if (this.pinnedPreferencesPrompt === null) {
@@ -1429,7 +1435,7 @@ export class ClaudeAgent extends BaseAgent {
           undefined,
           this.sessionStorage,
           this.workingDirectory,
-          { allowRequestUserInput: this.allowRequestUserInput, allowRenderUi: this.allowRenderUi, allowGenerateApp: this.allowGenerateApp, allowGoalUpdate: this.allowGoalUpdate, allowProjectContext: this.allowProjectContext, projectFilesWritable: this.projectFilesWritable, allowFileEditAt: this.allowFileEditAt, sessionDir: this.resolveSessionDir() },
+          { allowRequestUserInput: this.allowRequestUserInput, allowRenderUi: this.allowRenderUi, allowGenerateApp: this.allowGenerateApp, allowGoalUpdate: this.allowGoalUpdate, allowProjectContext: this.allowProjectContext, allowFeishuConnectorTools: this.allowFeishuConnectorTools, allowFolderConnectorTools: this.allowFolderConnectorTools, allowDingtalkConnectorTools: this.allowDingtalkConnectorTools, allowWecomConnectorTools: this.allowWecomConnectorTools, projectFilesWritable: this.projectFilesWritable, allowFileEditAt: this.allowFileEditAt, sessionDir: this.resolveSessionDir() },
         ),
         // Polo AI documentation - always available for searching setup guides
         // This is a public Mintlify MCP server, no auth needed

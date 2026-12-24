@@ -84,6 +84,14 @@ const EVENT_FIELDS = {
   // the backup paths or any store content.
   credential_store_reset: ['ok', 'errorCode', 'backupCount'],
   app_update: ['stage', 'currentVersion', 'latestVersion'],
+  // POO-486 U2: connector connect lifecycle (spec §5.1 开始/完成/时长埋点).
+  // Counts and codes only — never the account, space or verification URL.
+  // `reason` distinguishes user_cancelled (用户取消) from the failure family.
+  connector_connect_started: ['connector'],
+  connector_connect_finished: ['connector', 'ok', 'reason', 'durationMs'],
+  // POO-486 P1-5: the boot sweep zeroed a stale 'connecting' row (a process
+  // died mid-flow; no session could ever have settled it). Counts only.
+  connector_connecting_sweep: ['connector'],
   // POO-255: high-frequency failure families. The closure record of a
   // coalescing window is the latest representative plus `suppressedCount`.
   attachment_store_failed: ['stage', 'errorCode', 'errorSummary', 'isProjectSession', 'attachmentType', 'suppressedCount'],
@@ -200,18 +208,30 @@ const EVENT_FIELDS = {
   turn_runtime_hook_failed: ['hook', 'reason', 'suppressedCount'],
   // POO-479 unit 4: the pi worker's ONE per-turn terminal (plan §3 worker→main).
   // `outcome` is the closed worker terminal token, `reasons` the machine
-  // tokens from polo_turn_end.reasons, the eight counters the worker's
-  // auto-continuation tallies (0 until POO-480 wires the paths). Counts and
-  // tokens only — never message content.
+  // tokens from polo_turn_end.reasons, the auto-continuation tallies the
+  // worker reports (0 until POO-480 wires the paths). Counts and
+  // tokens only — never message content. POO-481: `planNudges` joins the
+  // counters (the plan continuation loop's hidden keep-going reminders;
+  // main-process turnTimingRetries sums it too).
   turn_outcome: [
     'outcome', 'reasons', 'continuations', 'thinkingRetries', 'emptyRetries',
     'toolBlocks', 'limitDowngrades', 'overflowResends', 'compactions', 'segments',
+    'planNudges',
   ],
   // POO-479 unit 4: the no-motion watchdog fired (plan Q6). `attempt` 1 =
   // silent replay of the same user message (no UI trace), 2 = the second
   // silent round ends the turn no_response. `messageId` is the machine id of
   // the affected user message — never its content.
   turn_no_motion_resend: ['messageId', 'attempt'],
+  // POO-481 U5 (plan §6 核验): one line per MAIN-process independent plan
+  // verification attempt. `ok` mirrors the plan_verify_response bit,
+  // `outcome` is the strict-parse resolution ('passed' | 'failed' | 'error')
+  // or the failure category ('no_list' | 'no_agent' | 'cancelled' |
+  // 'timeout' | 'query_failed' | 'abnormal_query' | 'unparseable'),
+  // `failedCount` counts passed:false items. Counts, durations and machine
+  // codes only — never the prompt material, the file excerpts or the model
+  // name.
+  plan_verify: ['ok', 'outcome', 'failedCount', 'durationMs', 'errorSummary'],
 } as const;
 
 /**

@@ -223,6 +223,10 @@ const electronApiExplicit: Record<string, unknown> = {
     enterprise: { visible: true, entry: `/enterprise/${OWNER_ENTERPRISE_ID}/members`, canCreate: false },
     creator: { visible: false, entry: '/creator-workbench/login' },
   })),
+  // POO-487 identity surface: App reads the profile projection on every
+  // signed-in mount (best-effort). The deterministic failure keeps this
+  // suite's receipt-fallback render path and the fail-fast proxy quiet.
+  adminGetMyProfile: async () => ({ success: false as const, errorCode: 'UNAUTHORIZED', message: 'identity fixture: profile read not reachable' }),
   adminLogout: async () => { authenticated = false; return { success: true } },
   logout: async () => ({ success: true }),
   productSpaceRevokeActiveContext: async () => ({ success: true }),

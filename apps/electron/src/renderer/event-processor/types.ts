@@ -5,7 +5,7 @@
  * All agent events flow through a single pure function for consistent state transitions.
  */
 
-import type { Session, Message, PermissionRequest, CredentialRequest, TypedError, PermissionMode, SessionStatus, AuthRequest, ToolDisplayMeta, QuestionRequest, GoalProjection } from '../../shared/types'
+import type { Session, Message, PermissionRequest, CredentialRequest, TypedError, PermissionMode, SessionStatus, AuthRequest, ToolDisplayMeta, QuestionRequest, GoalProjection, PlanProjection } from '../../shared/types'
 
 /**
  * Streaming state for a session - replaces streamingTextRef
@@ -227,7 +227,9 @@ export interface StatusEvent {
   sessionId: string
   message: string
   // POO-479 unit 4: 'continuing' = the 接着写 phase (worker continuation).
-  statusType?: 'compacting' | 'continuing'
+  // POO-481 U2: accepts 'verifying' (protocol widening only — handlers keep
+  // treating unknown phases as the default status line until U7).
+  statusType?: 'compacting' | 'continuing' | 'verifying'
   /** Timestamp from main process for consistent ordering */
   timestamp?: number
 }
@@ -240,8 +242,16 @@ export interface InfoEvent {
   sessionId: string
   message: string
   // POO-479 unit 4: the four turn-stop markers map to chat.turnStop.* copy.
+  // POO-481 U7: the three plan info markers join — the appended info message
+  // carries planRemaining (the note's second line) / planSummary (the
+  // plan_completed fold) verbatim onto the stored Message.
   statusType?: 'compaction_complete' | 'no_response' | 'turn_incomplete' | 'turn_stalled' | 'compaction_failed'
+    | 'plan_no_progress' | 'plan_paused' | 'plan_completed'
   level?: 'info' | 'warning' | 'error' | 'success'
+  /** POO-481 U7: remaining (non-completed) step count at note time. */
+  planRemaining?: number
+  /** POO-481 U7: the finished-list snapshot a plan_completed row folds out to. */
+  planSummary?: import('@polo-ai/core/types').PlanMessageSummary
   /** Timestamp from main process for consistent ordering */
   timestamp?: number
 }
@@ -532,6 +542,19 @@ export interface GoalProjectionEvent {
 }
 
 /**
+ * Plan projection event (POO-481 U4/U6) — the server's authoritative task-list
+ * state for a session. Mirrors GoalProjectionEvent: the payload is forwarded
+ * to the App layer as an effect; the revision monotonicity gate (drop
+ * `revision <=` highest seen) lives with the projection store so events and
+ * the hydration pull path share ONE gate.
+ */
+export interface PlanProjectionEvent {
+  type: 'plan_projection'
+  sessionId: string
+  projection: PlanProjection
+}
+
+/**
  * Union of all agent events
  */
 export type AgentEvent =
@@ -579,6 +602,7 @@ export type AgentEvent =
   | QuestionResolvedEvent
   | UsageUpdateEvent
   | GoalProjectionEvent
+  | PlanProjectionEvent
   | ThinkingActivityEvent
 
 /**
@@ -594,6 +618,7 @@ export type Effect =
   | { type: 'restore_input'; text: string }
   | { type: 'toast_error'; message: string }
   | { type: 'goal_projection'; sessionId: string; projection: GoalProjection }
+  | { type: 'plan_projection'; sessionId: string; projection: PlanProjection }
 
 /**
  * Result of processing an event

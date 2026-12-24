@@ -13,7 +13,7 @@
  */
 
 import { isLocalMcpEnabled } from '../../workspaces/storage.ts';
-import { formatPreferencesForPrompt } from '../../config/preferences.ts';
+import { formatPreferencesForPrompt, resolvePromptIdentityName } from '../../config/preferences.ts';
 import { formatSessionState } from '../mode-manager.ts';
 import { getDateTimeContext, getWorkingDirectoryContext } from '../../prompts/system.ts';
 import {
@@ -218,8 +218,12 @@ Please continue the conversation naturally from where we left off.
       return this.pinnedPreferencesPrompt;
     }
 
-    // Load and format preferences (function loads internally)
-    this.pinnedPreferencesPrompt = formatPreferencesForPrompt();
+    // Load and format preferences (function loads internally).
+    // POO-487: the Name line comes from the CURRENT conversation space's
+    // identity (server-core's reader) — never from prefs.name (retired).
+    this.pinnedPreferencesPrompt = formatPreferencesForPrompt({
+      identityName: resolvePromptIdentityName(this.config.session),
+    });
     return this.pinnedPreferencesPrompt;
   }
 

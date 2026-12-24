@@ -4,11 +4,11 @@ import { classifyProjectFailure } from '@polo-ai/shared/admin/failure-class'
 import { readRpcErrorCode } from '../../../shared/rpc-error-bridge'
 import { memberActionErrorKey } from '../projects/projects-api'
 import {
+  invalidateProjectMembers,
   projectMembersScopeKey,
   readProjectMembersSnapshot,
   requestProjectMembers,
   subscribeProjectMembersSnapshot,
-  writeProjectMembersSnapshot,
   type ProjectMembersScope,
   type ProjectMembersSnapshot,
 } from './project-members-store'
@@ -20,12 +20,19 @@ import { projectFailureMessageKey } from './project-failure-copy'
  *
  * POO-383 U4: the list itself moved into the SHARED per-scope store
  * (`project-members-store.ts`) — the members header (useCollaborationRoster)
- * and this panel consume ONE wire answer, a member command's response is
- * written through as the fresh roster (no re-read), and failures are never
- * cached as the answer. Authority stays server-side: the hook renders WHAT
- * the wire answered and re-classifies the viewer from the member list itself.
- * A forbidden read is a real lost-access state: the store cleared the data,
- * so the panel shows the lost-access face (失权即清数据).
+ * and this panel consume ONE wire answer, and failures are never cached as
+ * the answer. POO-487 P1-1: a member command's response rides the FROZEN
+ * legacy r1 shape (personal display name, no avatar) — adopting it would
+ * paint a legacy page over the r4 projection and its refreshed fetchedAt
+ * would suppress the re-read for the TTL. So a successful mutation instead
+ * INVALIDATES the shared snapshot (`invalidateProjectMembers`), which
+ * discards the cached answer and re-reads through `pm:listProjectMembers`
+ * (the r4-negotiated wire): the panel and the header converge onto the
+ * server's authoritative projection — the row keeps the space name + avatar.
+ * Authority stays server-side: the hook renders WHAT the wire answered and
+ * re-classifies the viewer from the member list itself. A forbidden read is
+ * a real lost-access state: the store cleared the data, so the panel shows
+ * the lost-access face (失权即清数据).
  *
  * Management commands (add / role change / remove) surface their own
  * per-command error keys; every scope change (account / space / project)
@@ -161,20 +168,22 @@ export function useProjectMembers(scope: ProjectMembersScope | null, viewerRoleH
   }, [scopeKey]) // eslint-disable-line react-hooks/exhaustive-deps -- `load` follows `scope`, captured by scopeKey
 
   /** pm:addProjectMembers — bulk pick from the organization roster. The
-   * response IS the fresh member list: written through to the store so the
-   * panel AND the header converge with zero new wire reads (PFR-48).
-   * POL-379: the granted role is the two-tier vocabulary (manager|member). */
+   * command's response is legacy-shaped (POO-487 P1-1), so it is NEVER
+   * adopted: the success INVALIDATES the shared snapshot and the store
+   * re-reads through the r4-negotiated `pm:listProjectMembers` — the panel
+   * and the header converge onto the r4 projection. POL-379: the granted
+   * role is the two-tier vocabulary (manager|member). */
   const addMembers = useCallback(async (accountIds: readonly string[], role: ProjectAssignableRole): Promise<MemberMutationOutcome> => {
     if (!scope || accountIds.length === 0) return { ok: false, errorKey: 'projectMembers.error.generic' }
     const generation = mutateGenerationRef.current
     setMutating(true)
     try {
-      const response = await window.electronAPI.pmAddProjectMembers({
+      await window.electronAPI.pmAddProjectMembers({
         ...wireScope(scope),
         command: { accountIds: [...accountIds], role },
       })
       if (generation !== mutateGenerationRef.current) return { ok: false, errorKey: 'projectMembers.error.scopeChanged' }
-      writeProjectMembersSnapshot(scope, response.members)
+      invalidateProjectMembers(scope)
       return { ok: true }
     } catch (error) {
       if (generation !== mutateGenerationRef.current) return { ok: false, errorKey: 'projectMembers.error.scopeChanged' }
@@ -184,28 +193,24 @@ export function useProjectMembers(scope: ProjectMembersScope | null, viewerRoleH
     }
   }, [scope])
 
-  /** pm:updateProjectMember — a role change answers the fresh member row
-   * (POL-379: the target role is manager|member only). The merged roster is
-   * written through (the row swap, no re-read). POO-383 review F7: the merge
-   * reads the STORE's CURRENT snapshot, not this closure's `snapshot.members`
-   * — a render that happened before another instance's write-through would
-   * otherwise resurrect that pre-write roster over the fresh answer. */
+  /** pm:updateProjectMember — a role change (POL-379: the target role is
+   * manager|member only). The command's answer row is legacy-shaped
+   * (POO-487 P1-1), so the single-row swap into the snapshot is GONE: the
+   * success INVALIDATES the shared snapshot and the store re-reads through
+   * the r4-negotiated `pm:listProjectMembers` — the swapped-in row can never
+   * paint a legacy page over the r4 projection. */
   const updateMemberRole = useCallback(async (targetAccountId: string, role: ProjectAssignableRole): Promise<MemberMutationOutcome> => {
     if (!scope) return { ok: false, errorKey: 'projectMembers.error.generic' }
     const generation = mutateGenerationRef.current
     setMutating(true)
     try {
-      const response = await window.electronAPI.pmUpdateProjectMember({
+      await window.electronAPI.pmUpdateProjectMember({
         ...wireScope(scope),
         targetAccountId,
         role,
       })
       if (generation !== mutateGenerationRef.current) return { ok: false, errorKey: 'projectMembers.error.scopeChanged' }
-      writeProjectMembersSnapshot(
-        scope,
-        readProjectMembersSnapshot(storeKey).members
-          .map(member => member.accountId === targetAccountId ? response.member : member),
-      )
+      invalidateProjectMembers(scope)
       return { ok: true }
     } catch (error) {
       if (generation !== mutateGenerationRef.current) return { ok: false, errorKey: 'projectMembers.error.scopeChanged' }
@@ -213,19 +218,22 @@ export function useProjectMembers(scope: ProjectMembersScope | null, viewerRoleH
     } finally {
       if (generation === mutateGenerationRef.current) setMutating(false)
     }
-  }, [scope, storeKey])
+  }, [scope])
 
-  /** pm:removeProjectMember — leaves the project; the mutation's own answer
-   * IS the fresh roster (A1/C10), written through with no second
-   * pm:listProjectMembers round-trip. */
+  /** pm:removeProjectMember — leaves the project. The command's answer is
+   * legacy-shaped (POO-487 P1-1) and is NEVER adopted: the success
+   * INVALIDATES the shared snapshot and the store re-reads through the
+   * r4-negotiated `pm:listProjectMembers` (one extra round-trip buys the
+   * authoritative r4 projection — A1/C10's zero-read write-through is
+   * retired for the identity client). */
   const removeMember = useCallback(async (targetAccountId: string): Promise<MemberMutationOutcome> => {
     if (!scope) return { ok: false, errorKey: 'projectMembers.error.generic' }
     const generation = mutateGenerationRef.current
     setMutating(true)
     try {
-      const response = await window.electronAPI.pmRemoveProjectMember({ ...wireScope(scope), targetAccountId })
+      await window.electronAPI.pmRemoveProjectMember({ ...wireScope(scope), targetAccountId })
       if (generation !== mutateGenerationRef.current) return { ok: false, errorKey: 'projectMembers.error.scopeChanged' }
-      writeProjectMembersSnapshot(scope, response.members)
+      invalidateProjectMembers(scope)
       return { ok: true }
     } catch (error) {
       if (generation !== mutateGenerationRef.current) return { ok: false, errorKey: 'projectMembers.error.scopeChanged' }

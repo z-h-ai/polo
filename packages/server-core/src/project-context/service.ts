@@ -929,6 +929,21 @@ export interface ChatTransferUploadOneInput {
   expectedRevision?: number
   /** POO-332: the「来自对话：<title>」 source note (share-dialog source shape). */
   sourceNote?: string
+  /**
+   * POO-486 U2 (zero-cross-repo form): up to 8 tags stamped onto a NEW
+   * (mode 'create') asset — the connector tools pass ['来自飞书']. The
+   * PcCreateAssetInputSchema already carries tags, so no contract change.
+   */
+  tags?: string[]
+  /**
+   * POO-486 U2 (zero-cross-repo form): the provenance kind stamped onto a
+   * NEW (mode 'create') asset. Default stays 'session' (the chat-transfer
+   * share shape); the connector tools pass 'file' with a sourceNote — the
+   * GENERATED admin contract only knows file|url|session and is owned by the
+   * polo-admin repo, so no new kind is introduced client-side. Replace-mode
+   * uploads carry no source at all (the asset keeps its own).
+   */
+  assetSourceKind?: 'file' | 'session'
   onProgress?: (sentBytes: number, totalBytes: number) => void
   signal?: AbortSignal
 }
@@ -970,7 +985,7 @@ export async function chatTransferUploadOneFile(
   // filing it「仅存储」. An explicit mime still wins.
   const mime = input.mime ?? mimeFromName(input.name)
   const source: { kind: 'file' | 'url' | 'session'; note?: string } = {
-    kind: 'session',
+    kind: input.assetSourceKind ?? 'session',
     ...(input.sourceNote ? { note: input.sourceNote.slice(0, 512) } : {}),
   }
   const aborted = (error: unknown): boolean => {
@@ -994,7 +1009,7 @@ export async function chatTransferUploadOneFile(
       )
       : await theAdmin().createAsset(input.productSpaceId, input.projectId, parsePcInput(PcCreateAssetInputSchema, {
         name: input.name,
-        tags: [],
+        tags: input.tags ?? [],
         source,
         sizeBytes: input.sizeBytes,
         mime,

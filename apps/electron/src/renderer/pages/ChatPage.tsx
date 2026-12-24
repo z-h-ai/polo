@@ -55,8 +55,9 @@ import { convergeProjectCapabilities, isPcError, refetchProjectCapabilities, use
 import { ProjectMembersEntryLabel, ProjectMembersPanel } from '@/components/project-context/ProjectMembersPanel'
 import { useProjectMembersPanelHost } from '@/components/project-context/useProjectMembersPanelHost'
 import { useCollaborationRoster } from '@/components/project-context/useCollaborationRoster'
-import { ProjectSkillDraftCard } from '@/components/project-skills/ProjectSkillDraftCard'
-import { ProjectPromptDraftCard } from '@/components/project-prompts/ProjectPromptDraftCard'
+import { ProjectSkillDraftCardItem, useProjectSkillDrafts } from '@/components/project-skills/ProjectSkillDraftCard'
+import { ProjectPromptDraftCardItem, useProjectPromptDrafts } from '@/components/project-prompts/ProjectPromptDraftCard'
+import { resolveAnchoredAtMs } from '@/components/app-shell/chat-anchored-cards'
 import { refreshProjectPrompts } from '@/atoms/projectPrompts'
 import { publishOpenProjectPromptsView } from '@/components/project-prompts/project-prompts-utils'
 import { publishOpenProjectSkillDetail, publishProjectSkillSaved } from '@/components/project-skills/project-skills-utils'
@@ -1077,32 +1078,57 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
   // deposit it cannot make.
   const distillEntries = useDistillEntries({ scope: projectScope, sessionTitle: displayTitle })
 
-  // POO-253: ephemeral project-skill draft confirmation cards — mounted in
+  // POO-253: ephemeral project-skill draft confirmation cards — subscribed in
   // PROJECT sessions of either committed space kind
   // (`showProjectTabs && projectScope`; POO-269 UI-2b opened showProjectTabs
-  // to the personal committed space).
-  const projectSkillDraftCard = showProjectTabs && projectScope ? (
-    <ProjectSkillDraftCard
-      sessionId={sessionId}
-      scope={projectScope}
-      onSkillSaved={(skill) => publishProjectSkillSaved(projectScope.projectId, skill)}
-      onViewSkill={(skill) => publishOpenProjectSkillDetail(projectScope.projectId, skill)}
-      onContinueEditing={() => dispatchFocusInputEvent({ sessionId })}
-    />
-  ) : null
+  // to the personal committed space). ChatDisplay anchors each card at the
+  // chronological position where the draft was proposed: the card renders
+  // right after the turn that proposed it, and the user's next message grows
+  // BELOW it — the card never drifts back to the stream tail.
+  const { drafts: projectSkillDrafts, dismissDraft: dismissProjectSkillDraft } = useProjectSkillDrafts(sessionId, showProjectTabs ? projectScope : null)
+  const projectSkillDraftCards = React.useMemo(() => (
+    showProjectTabs && projectScope
+      ? projectSkillDrafts.map((draft) => ({
+          id: draft.draftId,
+          anchoredAt: resolveAnchoredAtMs(draft.createdAt),
+          node: (
+            <ProjectSkillDraftCardItem
+              key={draft.draftId}
+              draft={draft}
+              scope={projectScope}
+              onDismiss={dismissProjectSkillDraft}
+              onSkillSaved={(skill) => publishProjectSkillSaved(projectScope.projectId, skill)}
+              onViewSkill={(skill) => publishOpenProjectSkillDetail(projectScope.projectId, skill)}
+              onContinueEditing={() => dispatchFocusInputEvent({ sessionId })}
+            />
+          ),
+        }))
+      : []
+  ), [showProjectTabs, projectScope, projectSkillDrafts, dismissProjectSkillDraft, sessionId])
 
-  // POO-305 (CMD-06): ephemeral prompt draft card — a saved prompt refreshes
-  // the shared directory (atom registry); 查看常用提示词 opens the prompts
-  // view with the saved prompt selected (bus event).
-  const projectPromptDraftCard = showProjectTabs && projectScope ? (
-    <ProjectPromptDraftCard
-      sessionId={sessionId}
-      scope={projectScope}
-      onPromptSaved={() => refreshProjectPrompts()}
-      onViewPrompt={(prompt) => publishOpenProjectPromptsView({ projectId: projectScope.projectId, selectPromptId: prompt.id })}
-      onContinueEditing={() => dispatchFocusInputEvent({ sessionId })}
-    />
-  ) : null
+  // POO-305 (CMD-06): ephemeral prompt draft card, same anchoring — a saved
+  // prompt refreshes the shared directory (atom registry); 查看常用提示词
+  // opens the prompts view with the saved prompt selected (bus event).
+  const { draft: projectPromptDraft, dismissDraft: dismissProjectPromptDraft } = useProjectPromptDrafts(sessionId, showProjectTabs ? projectScope : null)
+  const projectPromptDraftCards = React.useMemo(() => (
+    showProjectTabs && projectScope && projectPromptDraft
+      ? [{
+          id: projectPromptDraft.draftId,
+          anchoredAt: resolveAnchoredAtMs(projectPromptDraft.createdAt),
+          node: (
+            <ProjectPromptDraftCardItem
+              key={projectPromptDraft.draftId}
+              draft={projectPromptDraft}
+              scope={projectScope}
+              onDismiss={dismissProjectPromptDraft}
+              onPromptSaved={() => refreshProjectPrompts()}
+              onViewPrompt={(prompt) => publishOpenProjectPromptsView({ projectId: projectScope.projectId, selectPromptId: prompt.id })}
+              onContinueEditing={() => dispatchFocusInputEvent({ sessionId })}
+            />
+          ),
+        }]
+      : []
+  ), [showProjectTabs, projectScope, projectPromptDraft, dismissProjectPromptDraft, sessionId])
 
   // POO-367 PFU-16: the old S-01 share staging (target state + staging/success
   // handlers) died with the hover entry and the S-01 dialog; the new entries
@@ -1686,8 +1712,8 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
                   onOpenProjectAsset={handlePreviewProjectAsset}
                   onOpenProjectFile={handleOpenProjectAsset}
                   onOpenProjectEntry={handlePreviewProjectEntry}
-                  projectSkillDraftCard={projectSkillDraftCard}
-                  projectPromptDraftCard={projectPromptDraftCard}
+                  projectSkillDraftCards={projectSkillDraftCards}
+                  projectPromptDraftCards={projectPromptDraftCards}
                 />
               </div>
               {showProjectTabs && projectScope && (
@@ -1812,8 +1838,8 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
               onOpenProjectAsset={handlePreviewProjectAsset}
               onOpenProjectFile={handleOpenProjectAsset}
               onOpenProjectEntry={handlePreviewProjectEntry}
-              projectSkillDraftCard={projectSkillDraftCard}
-              projectPromptDraftCard={projectPromptDraftCard}
+              projectSkillDraftCards={projectSkillDraftCards}
+              projectPromptDraftCards={projectPromptDraftCards}
             />
           </div>
           {showProjectTabs && projectScope && (

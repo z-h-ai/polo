@@ -285,8 +285,8 @@ export class TurnTimingTracker {
       // POO-479 unit 4: the REAL retry count — the worker's auto model
       // requests this turn made beyond the user's own (plan Q7), arriving on
       // `turn_outcome.auto` as continuations + thinkingRetries + emptyRetries
-      // + limitDowngrades + overflowResends (compactions are not model
-      // retries of the reply). POO-439 still pins the conversation-layer
+      // + limitDowngrades + overflowResends + planNudges (compactions are not
+      // model retries of the reply). POO-439 still pins the conversation-layer
       // retry OFF (pi-agent-server/retry-policy.ts), so pi's auto_retry
       // events never fire here; the model-call layer's retries (pinned ≤2)
       // run inside the provider SDK before the first event, carrying nothing

@@ -1,0 +1,59 @@
+#!/bin/sh
+# POO-486 journey fixture — the FAKE lark-cli the harness injects through the
+# driver's POLO_TEST_LARK_CLI seam. Zero real network, zero real authorization:
+# every subcommand prints FIXED envelopes. The connect verdict is controlled by
+# the orchestrator through the state file named by POO486_LARK_STATE (inherited
+# by every spawn — the driver spreads the parent env): a file containing
+# "connected" flips `auth status` authorized so the polling can settle the
+# session. `config init --new` prints the NON-whitelisted verification URL
+# (example.invalid) on purpose — the driver's authorization-URL whitelist must
+# refuse it and no system browser may ever open (the harness records
+# shell.openExternal and asserts it stays empty).
+#
+# Contract mirrored from the real CLI (see src/main/connectors/feishu-driver.ts
+# and the driver unit tests, which pin these parsers):
+#   config init --new  → JSON line with verification_url, then idles (killed
+#                        by the session on cancel/connect/quit).
+#   auth status --json → {"ok":true,"authorized":<bool>,"status":...}.
+#   docs +search --query Q --as user → fixed {"ok":true,"items":[...]} hit.
+#   docs +fetch --doc X --doc-format markdown --as user → fixed envelope.
+
+STATE_FILE="${POO486_LARK_STATE:-}"
+# Evidence trail: EVERY invocation appends one line (the orchestrator reads
+# this to prove the REAL driver spawned THIS fake CLI through the seam).
+if [ -n "${POO486_CLI_LOG:-}" ]; then
+  echo "lark-cli $* home=${HOME}" >> "$POO486_CLI_LOG" 2>/dev/null
+fi
+
+case "$1 $2" in
+  "config init")
+    # Instance-isolation marker: the driver must run us with HOME pointing
+    # INTO the scope's feishu-home dir — leave the proof there.
+    touch "$HOME/poo486-cli-home-marker" 2>/dev/null
+    echo '{"verification_url":"https://example.invalid/authorize?token=poo486-fixture"}'
+    echo '{"ok":true,"status":"waiting"}'
+    exec sleep 300
+    ;;
+  "auth status")
+    if [ -n "$STATE_FILE" ] && [ -f "$STATE_FILE" ] && grep -q connected "$STATE_FILE" 2>/dev/null; then
+      echo '{"ok":true,"authorized":true,"status":"connected"}'
+    else
+      echo '{"ok":true,"authorized":false,"status":"waiting"}'
+    fi
+    exit 0
+    ;;
+esac
+
+case "$1 $2" in
+  "docs +search")
+    echo '{"ok":true,"items":[{"title":"POO-486 夹具文档","url":"https://example.invalid/docs/poo486","snippet":"固定信封命中（假 lark-cli，零真实网络）"}]}'
+    exit 0
+    ;;
+  "docs +fetch")
+    echo '{"ok":true,"title":"POO-486 夹具文档","url":"https://example.invalid/docs/poo486","content":"# POO-486 夹具文档\n\n这是假 lark-cli 输出的固定 markdown 正文。"}'
+    exit 0
+    ;;
+esac
+
+echo "poo486 fake lark-cli: unknown args: $*" >&2
+exit 1

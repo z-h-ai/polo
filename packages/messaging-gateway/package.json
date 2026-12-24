@@ -14,6 +14,7 @@
   },
   "dependencies": {
     "@polo-ai/core": "workspace:*",
+    "@polo-ai/messaging-wechat-worker": "workspace:*",
     "@polo-ai/messaging-whatsapp-worker": "workspace:*",
     "@polo-ai/server-core": "workspace:*",
     "@polo-ai/shared": "workspace:*",

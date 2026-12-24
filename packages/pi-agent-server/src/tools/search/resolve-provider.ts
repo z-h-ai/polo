@@ -2,8 +2,13 @@
  * Resolves the best web search provider based on the user's LLM connection.
  *
  * Priority:
- *   1. Provider-native search (OpenAI, ChatGPT, OpenRouter, Google) — best quality
- *   2. DuckDuckGo — universal fallback, no API key required
+ *   1. Managed search via the credential proxy — ONLY on explicitly managed
+ *      turns (`managedSearch` flag, derived upstream from managedBilling) —
+ *      gateway channels with automatic DeepSeek→Kimi failover (POO-488)
+ *   2. Provider-native search (OpenAI, ChatGPT, OpenRouter, Google) — best
+ *      quality; CLI self-supplied-key turns ride their proxy transparently
+ *      (POO-488 review P0-1)
+ *   3. DuckDuckGo — universal fallback, no API key required
  *
  * To add a new Responses API-compatible provider:
  *   1. Add a case here with the provider name and apiBase URL
@@ -15,6 +20,7 @@ import { ResponsesApiSearchProvider } from './providers/openai.ts';
 import { ChatGPTBackendSearchProvider, extractChatGptAccountId } from './providers/chatgpt.ts';
 import { GoogleSearchProvider } from './providers/google.ts';
 import { DDGSearchProvider } from './providers/ddg.ts';
+import { ManagedSearchProvider } from './providers/search-proxy.ts';
 
 export type SearchProviderCredential =
   | { type: 'api_key'; key: string }
@@ -57,10 +63,21 @@ function getOpenAiCodexAccessToken(piAuth?: SearchProviderAuthConfig): string | 
 export function resolveSearchProvider(
   piAuth?: SearchProviderAuthConfig,
   credentialProxy?: SearchCredentialProxyConfig,
+  managedSearch?: boolean,
 ): WebSearchProvider {
   const provider = piAuth?.provider;
   const apiKey = getApiKey(piAuth);
   const openAiCodexAccess = getOpenAiCodexAccessToken(piAuth);
+
+  // Explicitly managed turns (managedBilling present) route search through the
+  // credential proxy to the gateway's managed search channels (POO-488).
+  // POO-488 review P0-1: the proxy's PRESENCE is not the managed fact — CLI
+  // self-supplied-key turns also carry a passthrough proxy that only admits
+  // the model routes, so without this flag those turns must keep provider-
+  // native search below.
+  if (managedSearch && credentialProxy) {
+    return new ManagedSearchProvider(credentialProxy);
+  }
 
   // OpenAI with API key → standard Responses API
   if (provider === 'openai' && apiKey) {

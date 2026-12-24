@@ -84,7 +84,7 @@ describe('ChatGPTBackendSearchProvider', () => {
     }) as typeof fetch;
 
     const provider = new ChatGPTBackendSearchProvider('my-access-token', 'acc_12345');
-    const results = await provider.search('test query', 5);
+    const { results } = await provider.search('test query', 5);
 
     expect(provider.name).toBe('ChatGPT');
     expect(calledUrl).toBe('https://chatgpt.com/backend-api/codex/responses');
@@ -154,7 +154,7 @@ describe('ChatGPTBackendSearchProvider', () => {
     }) as typeof fetch;
 
     const provider = new ChatGPTBackendSearchProvider('token', 'acc_123');
-    const results = await provider.search('openai status', 3);
+    const { results } = await provider.search('openai status', 3);
 
     expect(results[0]?.url).toBe('https://status.openai.com/');
   });
@@ -212,7 +212,7 @@ describe('ChatGPTBackendSearchProvider', () => {
     }) as typeof fetch;
 
     const provider = new ChatGPTBackendSearchProvider('token', 'acc_123');
-    const results = await provider.search('retry query', 3);
+    const { results } = await provider.search('retry query', 3);
 
     expect(attempts).toHaveLength(2);
     expect(attempts[0]?.tools).toEqual([{ type: 'web_search' }]);
@@ -274,7 +274,7 @@ describe('ChatGPTBackendSearchProvider', () => {
     }) as typeof fetch;
 
     const provider = new ChatGPTBackendSearchProvider('token', 'acc_123');
-    const results = await provider.search('parse retry query', 3);
+    const { results } = await provider.search('parse retry query', 3);
 
     expect(attempts).toHaveLength(2);
     expect(attempts[0]?.tools).toEqual([{ type: 'web_search' }]);
@@ -327,7 +327,7 @@ describe('ChatGPTBackendSearchProvider', () => {
     }) as typeof fetch;
 
     const provider = new ChatGPTBackendSearchProvider('token', 'acc_123');
-    const results = await provider.search('invalid sse query', 3);
+    const { results } = await provider.search('invalid sse query', 3);
 
     expect(attempts).toHaveLength(2);
     expect(attempts[0]?.tools).toEqual([{ type: 'web_search' }]);

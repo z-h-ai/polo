@@ -24,7 +24,7 @@
  * mounting component) instead of useAtomValue, so the observable behavior —
  * debounced push, JSON dedupe, tombstone lifecycle — is unchanged.
  */
-import { getDefaultStore } from 'jotai'
+import type { getDefaultStore } from 'jotai'
 import { sessionMetaMapAtom } from '@/atoms/sessions'
 import { openTabsAtom } from '@/atoms/tab-browser'
 import { getSessionTitle } from '@/utils/session'

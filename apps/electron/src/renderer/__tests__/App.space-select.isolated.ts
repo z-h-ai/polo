@@ -269,6 +269,10 @@ const electronApiExplicit: Record<string, unknown> = {
     cancel: async () => ({ status: 'cancelled' }) as const,
   },
   onCircleReturnCandidate: () => UNSUBSCRIBE,
+  // POO-487 identity surface: App reads the profile projection on every
+  // signed-in mount (best-effort). The deterministic failure keeps this
+  // suite's receipt-fallback render path and the fail-fast proxy quiet.
+  adminGetMyProfile: async () => ({ success: false as const, errorCode: 'UNAUTHORIZED', message: 'identity fixture: profile read not reachable' }),
   adminLogout: async () => { authenticated = false; return { success: true } },
   // executeReset (reset-app confirm) runs the full logout RPC before the
   // clearAccount teardown — a separate channel from the space-select logout

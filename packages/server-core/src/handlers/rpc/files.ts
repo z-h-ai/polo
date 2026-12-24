@@ -63,6 +63,12 @@ import {
 } from './document-text-runner'
 
 export { convertDocumentTextInWorker, documentTextWorkerFactory, enqueueDocumentTextConversion, EXTRACT_DOCUMENT_TEXT_LIMITS }
+
+/** POO-487 review D2: the raw-binary read's size guard (stat-before-read).
+ * Generous enough for any real document the viewers open (the 100 MB text
+ * extractor bound), tight enough that a picked-at-random multi-GB file can
+ * never stream into memory. */
+export const READ_BINARY_MAX_BYTES = 100 * 1024 * 1024
 export type { DocumentTextWorkerHandle, LocalDocumentTextResult }
 
 export const HANDLED_CHANNELS = [
@@ -798,10 +804,19 @@ export function registerFilesHandlers(server: RpcServer, deps: HandlerDeps): voi
 
   // Read a file as raw binary (Uint8Array) for react-pdf.
   // The WS transport codec preserves Uint8Array payloads over JSON envelopes.
+  // POO-487 review D2: STAT before the read — a directory pick, a vanished
+  // file or an oversized payload fails FAST with a closed error instead of
+  // streaming an unbounded read into memory (the avatar picker renders the
+  // failure as its own localized read-error copy, never "save failed").
   server.handle(RPC_CHANNELS.file.READ_BINARY, async (ctx, path: string) => {
     try {
       const workspaceId = ctx.workspaceId ?? deps.windowManager?.getWorkspaceForWindow(ctx.webContentsId!)
       const safePath = await validateFilePathWithBranchFallback(path, getWorkspaceAllowedDirs(workspaceId))
+      const info = await stat(safePath)
+      if (!info.isFile()) throw new Error('not a regular file')
+      if (info.size > READ_BINARY_MAX_BYTES) {
+        throw new Error(`file exceeds ${READ_BINARY_MAX_BYTES} bytes`)
+      }
       const buffer = await readFile(safePath)
       // Return as Uint8Array (serializes to ArrayBuffer over IPC)
       return new Uint8Array(buffer)
@@ -926,18 +941,30 @@ export function registerFilesHandlers(server: RpcServer, deps: HandlerDeps): voi
     }
   })
 
-  // Open native file dialog for selecting files to attach (routed to client)
-  server.handle(RPC_CHANNELS.file.OPEN_DIALOG, async (ctx) => {
-    const result = await requestClientOpenFileDialog(server, ctx.clientId, {
-      properties: ['openFile', 'multiSelections'],
-      filters: [
-        // Allow all files by default - the agent can figure out how to handle them
-        { name: 'All Files', extensions: ['*'] },
-        { name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'ico', 'avif'] },
-        { name: 'Documents', extensions: ['pdf', 'docx', 'xlsx', 'pptx', 'doc', 'xls', 'ppt', 'txt', 'md', 'rtf'] },
-        { name: 'Code', extensions: ['js', 'ts', 'tsx', 'jsx', 'py', 'json', 'css', 'html', 'xml', 'yaml', 'yml', 'sh', 'sql', 'go', 'rs', 'rb', 'php', 'java', 'c', 'cpp', 'h', 'swift', 'kt'] },
-      ]
-    })
+  // Open native file dialog for selecting files to attach (routed to client).
+  // POO-487 review D2: the avatar picker passes { scope: 'avatar-image' } —
+  // SINGLE selection, image formats only — so the system box cannot offer
+  // multi-picks or non-image files for the avatar at all. No argument (the
+  // attachment flow) keeps the historic all-files multi-select behavior.
+  server.handle(RPC_CHANNELS.file.OPEN_DIALOG, async (ctx, options?: { scope?: 'avatar-image' }) => {
+    const avatarScope = options?.scope === 'avatar-image'
+    const result = await requestClientOpenFileDialog(server, ctx.clientId, avatarScope
+      ? {
+          properties: ['openFile'],
+          filters: [
+            { name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp'] },
+          ],
+        }
+      : {
+          properties: ['openFile', 'multiSelections'],
+          filters: [
+            // Allow all files by default - the agent can figure out how to handle them
+            { name: 'All Files', extensions: ['*'] },
+            { name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'ico', 'avif'] },
+            { name: 'Documents', extensions: ['pdf', 'docx', 'xlsx', 'pptx', 'doc', 'xls', 'ppt', 'txt', 'md', 'rtf'] },
+            { name: 'Code', extensions: ['js', 'ts', 'tsx', 'jsx', 'py', 'json', 'css', 'html', 'xml', 'yaml', 'yml', 'sh', 'sql', 'go', 'rs', 'rb', 'php', 'java', 'c', 'cpp', 'h', 'swift', 'kt'] },
+          ],
+        })
     return result.canceled ? [] : result.filePaths
   })
 

@@ -322,3 +322,56 @@ test('AM4 (W19/P3-3) abort mid-continuation: the released text contains every st
     expect(trace.deltas.get(final.turnId)).toBe(final.text)
   })
 }, 120_000)
+
+// ---------------------------------------------------------------------------
+// POO-481 unit U2 — the plan (task list) worker events through the REAL
+// adapter (no subprocess needed; synthetic worker envelopes). The dispatch
+// contract: new worker events MUST have explicit cases — an unregistered
+// event would only warn.
+// ---------------------------------------------------------------------------
+
+test('AM5 (POO-481) worker plan events map explicitly: polo_plan_update → plan_update, polo_plan_verify → plan_verify_request, verifying → statusType', async () => {
+  const { PiEventAdapter } = await import(ADAPTER)
+  const adapter = new PiEventAdapter()
+  adapter.startTurn()
+  const snapshot = {
+    id: 'plan-1', status: 'active', objective: 'build it',
+    items: [{ id: 't1', content: 'step one', status: 'pending', credited: false }],
+    noProgressRounds: 0, verificationFailures: 0, trace: [], writtenPaths: [], facts: [],
+    createdAt: 1, updatedAt: 1, revision: 1,
+  }
+  const emitted: PoloAiEvent[] = []
+  const workerEvents: Array<Record<string, unknown>> = [
+    // admitted still yields NOTHING (existing pin, plan Q6)
+    { type: 'polo_turn_status', phase: 'admitted' },
+    // POO-481: verifying → status statusType 'verifying'
+    { type: 'polo_turn_status', phase: 'verifying' },
+    { type: 'polo_plan_update', snapshot },
+    { type: 'polo_plan_update', supersededId: 'plan-1', snapshot: { ...snapshot, id: 'plan-2' } },
+    { type: 'polo_plan_verify', requestId: 'rv-1' },
+    // A malformed envelope (no snapshot / no requestId) drops silently.
+    { type: 'polo_plan_update' },
+    { type: 'polo_plan_verify' },
+  ]
+  for (const e of workerEvents) {
+    for (const ev of adapter.adaptEvent(e as never) as Iterable<PoloAiEvent>) emitted.push(ev)
+  }
+
+  // verifying maps to the status the renderer localizes from statusType.
+  const statuses = emitted.filter(ev => ev.type === 'status')
+  expect(statuses).toHaveLength(1)
+  expect(statuses[0]).toMatchObject({ statusType: 'verifying' })
+
+  const updates = emitted.filter(ev => ev.type === 'plan_update') as Array<Extract<PoloAiEvent, { type: 'plan_update' }>>
+  expect(updates).toHaveLength(2)
+  expect(updates[0]!.snapshot.id).toBe('plan-1')
+  expect(updates[0]!.supersededId).toBeUndefined()
+  expect(updates[1]!.snapshot.id).toBe('plan-2')
+  expect(updates[1]!.supersededId).toBe('plan-1')
+
+  const verifies = emitted.filter(ev => ev.type === 'plan_verify_request')
+  expect(verifies).toEqual([{ type: 'plan_verify_request', requestId: 'rv-1' }])
+
+  // Nothing else leaked out of the seven envelopes.
+  expect(emitted.length).toBe(4)
+})

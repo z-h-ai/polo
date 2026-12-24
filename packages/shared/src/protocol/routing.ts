@@ -344,6 +344,16 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   RPC_CHANNELS.paymentCenter.RESOLVE_ENTRY,
   RPC_CHANNELS.paymentCenter.SET_THEME,
 
+  // connectors — POO-486 U0 「连接器」market: instance state lives in the
+  // device-local store (~/.polo-ai/connectors/{accountId}.json) and the
+  // scope is derived Main-side from trusted state per call, so these never
+  // proxy to a workspace server (U2+ connect flows stay local too).
+  RPC_CHANNELS.connectors.GET,
+  RPC_CHANNELS.connectors.CONNECT,
+  RPC_CHANNELS.connectors.DISCONNECT,
+  RPC_CHANNELS.connectors.TEST_WECOM,
+  RPC_CHANNELS.connectors.CHANGED,
+
   // genui — canvas app pin audit writes the local session directory; card
   // registration feeds the Main-owned UiCardRegistry (POO-103); the publish
   // packaging reads session-local bundle bytes (POO-104) — all of it stays on
@@ -611,6 +621,14 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   // its two secrets and the minted tokens must never cross a workspace server.
   RPC_CHANNELS.admin.DESKTOP_LOGIN_INIT,
   RPC_CHANNELS.admin.DESKTOP_LOGIN_POLL,
+  // POO-487: self identity — every call derives its subject from the device's
+  // own trusted Admin session (avatar bytes included); never proxied.
+  RPC_CHANNELS.admin.GET_ME_PROFILE,
+  RPC_CHANNELS.admin.FETCH_AVATAR_IMAGE,
+  RPC_CHANNELS.admin.UPDATE_ME_PROFILE,
+  RPC_CHANNELS.admin.UPLOAD_MY_AVATAR,
+  RPC_CHANNELS.admin.DELETE_MY_AVATAR,
+  RPC_CHANNELS.admin.UPDATE_MY_ENTERPRISE_MEMBERSHIP_NAME,
   // POO-225: backs up and rebuilds the device's own unreadable credential
   // file under the local write lock; never proxied to a workspace server
   // (unlike credentials.HEALTH_CHECK, which is remote-eligible).
@@ -744,6 +762,9 @@ export const REMOTE_ELIGIBLE_CHANNELS = new Set<string>([
   RPC_CHANNELS.sessions.GET_PENDING_PLAN_EXECUTION,
   RPC_CHANNELS.sessions.GET_PERMISSION_MODE_STATE,
   RPC_CHANNELS.sessions.GET_GOAL_PROJECTION,
+  // POO-481 U4: the plan projection pull rides the same sessions:* class as
+  // the goal pull (the runtime that owns the session answers it).
+  RPC_CHANNELS.sessions.GET_PLAN_PROJECTION,
   RPC_CHANNELS.sessions.EVENT,
   RPC_CHANNELS.sessions.GET_MODEL,
   RPC_CHANNELS.sessions.SET_MODEL,
@@ -975,6 +996,9 @@ export const REMOTE_ELIGIBLE_CHANNELS = new Set<string>([
   RPC_CHANNELS.messaging.WA_START_CONNECT,
   RPC_CHANNELS.messaging.WA_SUBMIT_PHONE,
   RPC_CHANNELS.messaging.WA_UI_EVENT,
+  // WeChat (ClawBot/iLink) pairing/connection flow — POO-486 U4
+  RPC_CHANNELS.messaging.WECHAT_START_CONNECT,
+  RPC_CHANNELS.messaging.WECHAT_UI_EVENT,
   // messaging access control — UI ↔ Server, per-platform owners + per-binding allow-list
   RPC_CHANNELS.messaging.GET_PLATFORM_OWNERS,
   RPC_CHANNELS.messaging.SET_PLATFORM_OWNERS,

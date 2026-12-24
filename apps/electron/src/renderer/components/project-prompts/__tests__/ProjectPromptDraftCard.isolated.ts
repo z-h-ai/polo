@@ -1,7 +1,9 @@
 // POO-305 D6 — the prompt draft card isolated suite: the pprompt:draftProposed
 // event renders the card; a NEWER event for the same session REPLACES the held
 // draft; 保存到项目 rides ppromptCreate; a FAILED save keeps the card with the
-// localized reason; 放弃 dismisses.
+// localized reason; 放弃 dismisses. The subscription lives in
+// useProjectPromptDrafts; the card surface is ProjectPromptDraftCardItem —
+// the same composition the chat stream (ChatDisplay) mounts.
 import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
 import { i18n, setupI18n } from '@polo-ai/shared/i18n'
@@ -90,18 +92,36 @@ function removeElectronApi() {
   draftListener = null
 }
 
-async function renderCard(props: Record<string, unknown> = {}) {
-  const { ProjectPromptDraftCard } = await import('../ProjectPromptDraftCard')
-  const view = render(
+/** Renders the card item directly — the surface ChatPage/ChatDisplay mount. */
+async function renderCard(draft: ProjectPromptDraftProposedEvent, props: Record<string, unknown> = {}) {
+  const { ProjectPromptDraftCardItem } = await import('../ProjectPromptDraftCard')
+  return render(
     createElement(I18nextProvider, { i18n },
-      createElement(ProjectPromptDraftCard, {
-        sessionId: SESSION_ID,
+      createElement(ProjectPromptDraftCardItem, {
+        draft,
         scope: SCOPE,
+        onDismiss: () => {},
         ...props,
       } as never),
     ),
   )
-  return view
+}
+
+/** The hook composition the chat uses: hook → item. */
+async function renderHookProbe(scope: typeof SCOPE | null, sessionId = SESSION_ID) {
+  const { useProjectPromptDrafts, ProjectPromptDraftCardItem } = await import('../ProjectPromptDraftCard')
+  function Probe() {
+    const { draft, dismissDraft } = useProjectPromptDrafts(sessionId, scope)
+    return createElement('div', { 'data-testid': 'probe-root' },
+      createElement('span', { 'data-testid': 'probe-has-draft' }, draft ? '1' : '0'),
+      createElement('button', {
+        'data-testid': 'probe-dismiss',
+        onClick: () => { if (draft) dismissDraft(draft.draftId) },
+      }),
+      draft ? createElement(ProjectPromptDraftCardItem, { key: draft.draftId, draft, scope: SCOPE, onDismiss: dismissDraft }) : null,
+    )
+  }
+  return render(createElement(I18nextProvider, { i18n }, createElement(Probe)))
 }
 
 function receiveDraft(event: ProjectPromptDraftProposedEvent) {
@@ -122,12 +142,12 @@ afterEach(() => {
 
 describe('ProjectPromptDraftCard — CMD-06 草稿卡', () => {
   it('renders on a draftProposed event for THIS session and ignores foreign sessions', async () => {
-    await renderCard()
-    expect(screen.queryByTestId('project-prompt-draft-list')).toBeNull()
+    await renderHookProbe(SCOPE)
+    expect(screen.getByTestId('probe-has-draft').textContent).toBe('0')
     receiveDraft(makeDraftEvent({ sessionId: 'other-session' }))
-    expect(screen.queryByTestId('project-prompt-draft-list')).toBeNull()
+    expect(screen.getByTestId('probe-has-draft').textContent).toBe('0')
     receiveDraft(makeDraftEvent())
-    expect(screen.getByTestId('project-prompt-draft-list')).toBeTruthy()
+    expect(screen.getByTestId('probe-has-draft').textContent).toBe('1')
     // POO-324: the name stays the baseline display-only h4; the description
     // input/glyph is gone.
     expect(screen.getByTestId('project-prompt-draft-name').textContent).toBe('整理本周周报')
@@ -136,7 +156,7 @@ describe('ProjectPromptDraftCard — CMD-06 草稿卡', () => {
   })
 
   it('a newer draft REPLACES the held card (继续对话修改后再保存)', async () => {
-    await renderCard()
+    await renderHookProbe(SCOPE)
     receiveDraft(makeDraftEvent({ draftId: 'draft-1' }))
     receiveDraft(makeDraftEvent({ draftId: 'draft-2', name: '整理双周周报' }))
     const rows = screen.getAllByTestId('project-prompt-draft-name')
@@ -148,8 +168,7 @@ describe('ProjectPromptDraftCard — CMD-06 草稿卡', () => {
 
   it('保存到项目 rides ppromptCreate with the scoped input and the DERIVED description; success flips the badge', async () => {
     const saved: string[] = []
-    await renderCard({ onPromptSaved: (prompt: ProjectPrompt) => { saved.push(prompt.name) } })
-    receiveDraft(makeDraftEvent())
+    await renderCard(makeDraftEvent(), { onPromptSaved: (prompt: ProjectPrompt) => { saved.push(prompt.name) } })
     fireEvent.click(screen.getByTestId('project-prompt-draft-save'))
     await waitFor(() => expect(createCalls).toHaveLength(1))
     // POO-324: description = the body's first non-blank line (the draft's
@@ -178,34 +197,48 @@ describe('ProjectPromptDraftCard — CMD-06 草稿卡', () => {
         },
       },
     })
-    await renderCard()
-    receiveDraft(makeDraftEvent())
+    await renderCard(makeDraftEvent())
     fireEvent.click(screen.getByTestId('project-prompt-draft-save'))
     await waitFor(() => expect(screen.getByTestId('project-prompt-draft-save-error').textContent).toContain('同名'))
     // The card survives — the draft is not lost (CMD-06).
-    expect(screen.getByTestId('project-prompt-draft-list')).toBeTruthy()
+    expect(screen.getByTestId('project-prompt-draft-card-draft-1')).toBeTruthy()
     expect(screen.getByTestId('project-prompt-draft-save')).toBeTruthy()
   })
 
   it('放弃 dismisses the card', async () => {
-    await renderCard()
+    const onContinueEditing = mock(() => {})
+    const { useProjectPromptDrafts, ProjectPromptDraftCardItem } = await import('../ProjectPromptDraftCard')
+    function Probe() {
+      const { draft, dismissDraft } = useProjectPromptDrafts(SESSION_ID, SCOPE)
+      return createElement('div', {},
+        createElement('span', { 'data-testid': 'probe-has-draft' }, draft ? '1' : '0'),
+        draft ? createElement(ProjectPromptDraftCardItem, {
+          draft,
+          scope: SCOPE,
+          onDismiss: dismissDraft,
+          onContinueEditing,
+        }) : null,
+      )
+    }
+    render(createElement(I18nextProvider, { i18n }, createElement(Probe)))
     receiveDraft(makeDraftEvent())
+    expect(screen.getByTestId('probe-has-draft').textContent).toBe('1')
     fireEvent.click(screen.getByTestId('project-prompt-draft-dismiss'))
-    expect(screen.queryByTestId('project-prompt-draft-list')).toBeNull()
+    expect(screen.getByTestId('probe-has-draft').textContent).toBe('0')
+    expect(screen.queryByTestId('project-prompt-draft-card-draft-1')).toBeNull()
+    expect(onContinueEditing).toHaveBeenCalledTimes(1)
   })
 
   // P3-14 — the name line reflects the ACTUAL validation result: a reserved
   // name says 保留名 (not the old hardcoded invalid-characters copy).
   it('a reserved draft name shows the reserved-name reason, and save stays blocked', async () => {
-    await renderCard()
-    receiveDraft(makeDraftEvent({ name: 'compact' }))
+    await renderCard(makeDraftEvent({ name: 'compact' }))
     expect((screen.getByTestId('project-prompt-draft-save') as HTMLButtonElement).disabled).toBe(true)
     expect(screen.getByTestId('project-prompt-draft-name-issue').textContent).toContain('保留名')
   })
 
   it('the body preview toggles the prompt text', async () => {
-    await renderCard()
-    receiveDraft(makeDraftEvent())
+    await renderCard(makeDraftEvent())
     expect(screen.queryByTestId('project-prompt-draft-preview-content')).toBeNull()
     fireEvent.click(screen.getByTestId('project-prompt-draft-preview-toggle'))
     expect(screen.getByTestId('project-prompt-draft-preview-content').textContent).toContain('$ARGUMENTS')

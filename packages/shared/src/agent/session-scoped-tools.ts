@@ -279,6 +279,17 @@ export interface SessionScopedToolsOptions {
    */
   allowProjectContext?: boolean;
   /**
+   * POO-486 P1-4 (review round): the connector tools are gated PER FAMILY —
+   * a turn sees exactly the families whose connector is connected for the
+   * session's CURRENT space (the ONE-flag form left never-connected
+   * connectors' tools visible). All four default false — fail closed — and
+   * each participates in the cache key so family flips never share a toolset.
+   */
+  allowFeishuConnectorTools?: boolean;
+  allowFolderConnectorTools?: boolean;
+  allowDingtalkConnectorTools?: boolean;
+  allowWecomConnectorTools?: boolean;
+  /**
    * POO-358 (POL-379): register the two project WRITE tools
    * (upload_project_files / project_context_suggest) ONLY when the turn may
    * write the project's files & facts. Default true — a consumer that does
@@ -331,6 +342,11 @@ export function getSessionScopedTools(
   const allowGenerateApp = options?.allowGenerateApp ?? false;
   const allowGoalUpdate = options?.allowGoalUpdate ?? false;
   const allowProjectContext = options?.allowProjectContext ?? false;
+  // POO-486 P1-4: the four connector-family per-turn flags (cache key parts).
+  const allowFeishuConnectorTools = options?.allowFeishuConnectorTools ?? false;
+  const allowFolderConnectorTools = options?.allowFolderConnectorTools ?? false;
+  const allowDingtalkConnectorTools = options?.allowDingtalkConnectorTools ?? false;
+  const allowWecomConnectorTools = options?.allowWecomConnectorTools ?? false;
   const projectFilesWritable = options?.projectFilesWritable ?? true;
   // POO-450 (U6): the file-editor tools' per-turn armed flag (cache key part).
   const allowFileEditAt = options?.allowFileEditAt ?? false;
@@ -343,7 +359,7 @@ export function getSessionScopedTools(
   // Catalog signature in the cache key: a catalog change (third-party install)
   // must rebuild the toolset so render_ui's description reflects it.
   const renderUiCatalogKey = renderUiCatalog.map(d => d.type).join(',');
-  const cacheKey = `${sessionId}::${sessionPath}::rui-${allowRequestUserInput ? '1' : '0'}::gui-${allowRenderUi ? '1' : '0'}::gap-${allowGenerateApp ? '1' : '0'}::goal-${allowGoalUpdate ? '1' : '0'}::pctx-${allowProjectContext ? '1' : '0'}::pfw-${projectFilesWritable ? '1' : '0'}::fea-${allowFileEditAt ? '1' : '0'}::host-${allowHostTools ? '1' : '0'}::cat-${renderUiCatalogKey}`;
+  const cacheKey = `${sessionId}::${sessionPath}::rui-${allowRequestUserInput ? '1' : '0'}::gui-${allowRenderUi ? '1' : '0'}::gap-${allowGenerateApp ? '1' : '0'}::goal-${allowGoalUpdate ? '1' : '0'}::pctx-${allowProjectContext ? '1' : '0'}::cntf-${allowFeishuConnectorTools ? '1' : '0'}::cntd-${allowFolderConnectorTools ? '1' : '0'}::cntdk-${allowDingtalkConnectorTools ? '1' : '0'}::cntw-${allowWecomConnectorTools ? '1' : '0'}::pfw-${projectFilesWritable ? '1' : '0'}::fea-${allowFileEditAt ? '1' : '0'}::host-${allowHostTools ? '1' : '0'}::cat-${renderUiCatalogKey}`;
 
   // Return cached tools if available, but always create a fresh MCP server wrapper
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -367,6 +383,8 @@ export function getSessionScopedTools(
       // the callback registry entry the backend registered/merged carries the
       // host-injected factory.
       getProjectContext: () => getSessionScopedToolCallbacks(sessionId)?.getProjectContext?.() ?? null,
+      // POO-486 U2: the connector facade resolves at tool-call time.
+      getConnectorTools: () => getSessionScopedToolCallbacks(sessionId)?.getConnectorTools?.() ?? null,
       // POO-450 (U6): same live factory read for the file-edit facade — the
       // session layer injects it through the callback registry; null/absent
       // fails the tools closed.
@@ -451,6 +469,10 @@ export function getSessionScopedTools(
       allowGenerateApp,
       allowGoalUpdate,
       allowProjectContext,
+      allowFeishuConnectorTools,
+      allowFolderConnectorTools,
+      allowDingtalkConnectorTools,
+      allowWecomConnectorTools,
       projectFilesWritable,
       allowHostTools,
     })
