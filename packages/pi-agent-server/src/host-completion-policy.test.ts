@@ -187,16 +187,19 @@ describe('fetch seam reaches the original fetch once for allowed targets', () =>
   })
 
   it('effective default ports normalize for origin comparison', async () => {
-    // Positive: :443 spelled on an https base without a port — same origin, so the
-    // attempt goes through (and fails on the reserved .invalid host = networkFailure).
-    await withSeam('https://seam-invalid.invalid/v1', async (installed) => {
-      await expect(fetch('https://seam-invalid.invalid:443/v1/segments')).rejects.toThrow()
+    // Positive: :80 spelled explicitly on an http base without a port — same
+    // origin, so the attempt goes through (and fails with connection refused —
+    // loopback has no listener). Loopback IP on purpose, NOT a .invalid name:
+    // fake-IP proxy DNS (utun 198.18/15) answers reserved names with a virtual
+    // IP and holds the wire ~30s, blowing the 5s per-test budget.
+    await withSeam('http://127.0.0.1/v1', async (installed) => {
+      await expect(fetch('http://127.0.0.1:80/v1/segments')).rejects.toThrow()
       expect(installed.observation.attempts).toBe(1)
       expect(installed.observation.networkFailure).toBe(true)
     })
     // Negative: a different explicit port is an origin mismatch — blocked pre-wire.
-    await withSeam('https://seam-invalid.invalid/v1', async (installed) => {
-      await expect(fetch('https://seam-invalid.invalid:8443/v1/segments')).rejects.toThrow(/host transport seam:/)
+    await withSeam('http://127.0.0.1/v1', async (installed) => {
+      await expect(fetch('http://127.0.0.1:8080/v1/segments')).rejects.toThrow(/host transport seam:/)
       expect(installed.observation.attempts).toBe(0)
     })
   })
