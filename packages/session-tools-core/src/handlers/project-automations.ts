@@ -85,7 +85,7 @@ export interface AutomationsCreateArgs {
 export async function handleAutomationsCreate(ctx: SessionToolContext, args: AutomationsCreateArgs): Promise<ToolResult> {
   const facade = resolveFacade(ctx)
   if (!facade) {
-    return errorResponse('只有在项目对话里才能设置自动任务。请在一个项目的对话里再说一次。')
+    return errorResponse('当前对话不能创建自动任务：要么不在项目对话里，要么这是一次自动任务的运行会话（运行会话只做任务本身，不能再交办新任务）。需要修改任务请在「自动任务」列表操作，或由用户在项目对话里交办。')
   }
   try {
     const outcome = await facade.create({
@@ -114,7 +114,7 @@ export interface AutomationsUpdateArgs {
 export async function handleAutomationsUpdate(ctx: SessionToolContext, args: AutomationsUpdateArgs): Promise<ToolResult> {
   const facade = resolveFacade(ctx)
   if (!facade) {
-    return errorResponse('只有在项目对话里才能修改自动任务。请在一个项目的对话里再说一次。')
+    return errorResponse('当前对话不能修改自动任务：要么不在项目对话里，要么这是一次自动任务的运行会话。需要修改任务请在「自动任务」列表操作。')
   }
   try {
     const outcome = await facade.update({
@@ -140,7 +140,7 @@ export interface AutomationsSetEnabledArgs {
 export async function handleAutomationsSetEnabled(ctx: SessionToolContext, args: AutomationsSetEnabledArgs): Promise<ToolResult> {
   const facade = resolveFacade(ctx)
   if (!facade) {
-    return errorResponse('只有在项目对话里才能修改自动任务。请在一个项目的对话里再说一次。')
+    return errorResponse('当前对话不能修改自动任务：要么不在项目对话里，要么这是一次自动任务的运行会话。需要修改任务请在「自动任务」列表操作。')
   }
   try {
     const outcome = await facade.update({

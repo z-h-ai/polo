@@ -100,7 +100,7 @@ describe('POO-498 project automations session tools', () => {
   it('without a facade (non-project conversation) the tools answer in plain words', async () => {
     const created = await handleAutomationsCreate(ctxWith(null), { projectId: 'proj-a', ...scheduledCreateInput })
     expect(created.isError).toBe(true)
-    expect(textOf(created)).toContain('只有在项目对话里才能设置自动任务')
+    expect(textOf(created)).toContain('当前对话不能创建自动任务')
   })
 
   it('facade failures come back as [ERROR] text with the human reason', async () => {

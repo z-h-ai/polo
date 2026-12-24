@@ -2688,9 +2688,16 @@ export class SessionManager implements ISessionManager {
       // POO-498 (PA-CHAT): the automations_* session tools resolve this at
       // call time. Null outside a project conversation — the tools answer
       // with plain words instead of attempting a write.
-      getProjectAutomationsFn: this.guardManagedCallback(managed, 'self.getProjectAutomationsFn', () => {
-        return this.buildProjectAutomationsFacade(managed)
-      }),
+      // POO-496 E2E 事故守卫：自动化运行会话（runNow 造出的隐藏运行会话，
+      // triggeredBy.automationRunId 标记）不得再调 automations_* 工具——
+      // 否则运行会话把自己当交办对话再建任务 → runNow 再造会话 → 无限递归
+      // （12-24 E2E 实证：139 个 pi-agent-server 僵尸、负载 85）。运行会话
+      // 只做任务本身，需要修改任务时用户在自动任务列表/编辑器操作。
+      getProjectAutomationsFn: managed.triggeredBy?.automationRunId
+        ? undefined
+        : this.guardManagedCallback(managed, 'self.getProjectAutomationsFn', () => {
+          return this.buildProjectAutomationsFacade(managed)
+        }),
       resolveLabelsFn: this.guardManagedCallback(managed, 'self.resolveLabelsFn', (labels: string[]) => {
         const labelConfig = loadLabelConfig(managed.workspace.rootPath)
         return resolveSessionLabels(labels, labelConfig.labels)
