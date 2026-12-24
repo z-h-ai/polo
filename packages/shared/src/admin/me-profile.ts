@@ -118,6 +118,41 @@ export function parseAvatarMutationResponse(data: unknown): AvatarMutationRespon
   return parsed.data;
 }
 
+/**
+ * The avatar upload's request envelope (deployed POL-401 route, mirroring
+ * POL-210): JSON `{contentType, contentBase64}` — base64 of the EXACT file
+ * bytes, no data: URL prefix. Chunked string assembly keeps `btoa` off the
+ * call-stack limit for 2MB payloads; `btoa` is a global in every runtime the
+ * AdminClient runs in (Electron main/renderer, Node ≥16, Bun).
+ */
+export function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const CHUNK = 0x8000;
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+  }
+  return btoa(binary);
+}
+
+/**
+ * PATCH /api/me/enterprise-memberships/{enterpriseId}/name — the deployed
+ * route answers the NARROW renamed row `{enterpriseId, name}` (its own
+ * select), NOT a MeProfile projection. Pinned separately so the client's
+ * rename call can parse the real wire answer and refetch the projection.
+ */
+export const MembershipNameMutationResponseSchema = z.object({
+  enterpriseId: z.string().min(1),
+  name: z.string(),
+});
+
+export type MembershipNameMutationResponse = z.infer<typeof MembershipNameMutationResponseSchema>;
+
+export function parseMembershipNameMutationResponse(data: unknown): MembershipNameMutationResponse {
+  const parsed = MembershipNameMutationResponseSchema.safeParse(data);
+  if (!parsed.success) throw new MeProfileInvalidResponseError();
+  return parsed.data;
+}
+
 /** jpeg/png/webp ≤ 2MB — the server's acceptance envelope, checked
  * client-side only to fail fast with friendly copy (the server re-checks). */
 export const AVATAR_MAX_BYTES = 2 * 1024 * 1024;
