@@ -7,18 +7,20 @@
 import { describe, expect, it } from 'bun:test';
 import { createDelegateCoordinator, type DelegateCoordinatorDeps, type WorkerRunOutcome } from '../delegate-coordinator.ts';
 import type { DelegateLogEntry } from '@polo-ai/shared/agent/delegate/log';
-import { DELEGATE_RUNTIME_DEFAULTS } from '@polo-ai/shared/agent/delegate/runtime-params';
+import { DELEGATE_RUNTIME_DEFAULTS, type DelegateRuntimeParams } from '@polo-ai/shared/agent/delegate/runtime-params';
+import type { DelegateStatus } from '@polo-ai/shared/agent/delegate/contract';
 import type { ResolvedDelegatePolicy } from '@polo-ai/shared/admin/delegate-policy';
 
 function makeHarness(overrides?: {
-  params?: Partial<typeof DELEGATE_RUNTIME_DEFAULTS>;
+  params?: Partial<DelegateRuntimeParams>;
   runBrain?: DelegateCoordinatorDeps['runBrain'];
 }) {
   const logs: DelegateLogEntry[] = [];
   const events: Array<Record<string, unknown>> = [];
   const diagEvents: Array<Record<string, unknown>> = [];
   const runIds: string[] = [];
-  const completers = new Map<string, (outcome: WorkerRunOutcome) => void>();
+  type HarnessOutcome = { status: DelegateStatus; text?: string; failure?: { code: string; message: string } };
+  const completers = new Map<string, (outcome: HarnessOutcome) => void>();
   const toolRequests: Array<{ delegateId: string; requestId: string; toolName: string; args: Record<string, unknown> }> = [];
 
   const deps: DelegateCoordinatorDeps = {
@@ -45,7 +47,7 @@ function makeHarness(overrides?: {
       runIds.push(input.runId);
       void input.onToolRequest;
       return await new Promise<WorkerRunOutcome>((resolve) => {
-        completers.set(input.runId, resolve);
+        completers.set(input.runId, resolve as (outcome: HarnessOutcome) => void);
       });
     },
     executeBrainTool: async (logicalName) => ({ content: `executed:${logicalName}`, isError: false }),
@@ -65,7 +67,7 @@ function makeHarness(overrides?: {
     diagEvents,
     runIds,
     toolRequests,
-    completeRun: (runId: string, outcome: WorkerRunOutcome) => {
+    completeRun: (runId: string, outcome: HarnessOutcome) => {
       const complete = completers.get(runId);
       if (!complete) return; // already completed (idempotent cleanup)
       completers.delete(runId);
@@ -257,7 +259,7 @@ describe('L4/FR-10 与 NP-21', () => {
     h.completeRun(h.runIds[0]!, { status: 'completed', text: '{"conclusion":"done","evidence":[{"source":"a"}],"uncertain":["b"]}' });
     await p;
     for (const event of h.events) {
-      expect(['tool_start', 'tool_result']).toContain((event as { type?: string }).type);
+      expect(['tool_start', 'tool_result']).toContain(String((event as { type?: string }).type));
     }
     // RC-01: the internal log's request side carries the bounded task
     // summary; the DIAG event carries counts/tier/codes only — never task

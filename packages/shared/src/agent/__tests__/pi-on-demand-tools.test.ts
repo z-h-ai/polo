@@ -1040,9 +1040,10 @@ describe('CTX-05 backend-executed session tools (review item 1)', () => {
     // all promote via maybePromoteSelfHealedSessionTool; the helper enforces
     // the unified ON_DEMAND_RESIDENT_TOOL_NAMES exclusion (review item 5).
     // POO-498: the automations_* branch (project automation tools) follows
-    // the same contract, so the shared-helper call sites count is now 6.
+    // the same contract. POO-533: the delegate branch follows it too, so the
+    // shared-helper call sites count is now 7.
     const promoteCalls = PI_AGENT_SOURCE.match(/this\.maybePromoteSelfHealedSessionTool\(/g) ?? [];
-    expect(promoteCalls.length).toBe(6); // call_llm, spawn_session, host tools, browser_tool, automations_*, registry path
+    expect(promoteCalls.length).toBe(7); // call_llm, spawn_session, delegate, host tools, browser_tool, automations_*, registry path
     expect(PI_AGENT_SOURCE).toContain('ON_DEMAND_RESIDENT_TOOL_NAMES.has(toolName)');
     expect(PI_AGENT_SOURCE).not.toContain('toolName !== LOAD_TOOLS_TOOL_NAME');
   });
