@@ -7353,6 +7353,12 @@ export class SessionManager implements ISessionManager {
    */
   private async loadMessagesFromDisk(managed: ManagedSession): Promise<void> {
     const storedSession = this.sessionStorage.load(this.storeRootForManaged(managed), managed.id)
+    // 审查低项：delegate-log.jsonl 的磁盘反馈源在**会话打开**（消息加载，
+    // 打开/切换会话都会走这里）时登记——崩溃后重启、重新打开该会话即可
+    // 恢复 RC-02 附件的数据源，不依赖「该会话再跑一次武装回合」。
+    try {
+      registerDelegateLogPathForFeedback(join(this.sessionDirFor(managed), 'delegate-log.jsonl'))
+    } catch { /* 登记失败不影响会话加载 */ }
     if (!storedSession && this.hasPersistedSessionFile(managed)) {
       // X2: the record exists but could not be read. Leave messagesLoaded
       // false (a retry re-runs this loader) and raise a coded error so
@@ -15332,9 +15338,10 @@ export class SessionManager implements ISessionManager {
       }
       if (allowDelegateNow) {
         const delegateCoordinator = this.ensureDelegateCoordinator(managed, agent)
-        // 审查阻塞 3：预算按回合并——每回合开始重置，并注入「主人本轮真实
-        // 花费」的活读（会话累计 costUsd − 回合开始时的基线）。
-        delegateCoordinator.resetTurnBudget(() => managed.tokenUsage?.costUsd ?? 0)
+        // 审查中 4（r6 口径）：预算按回合并——每回合开始重置，并注入「主人
+        // 本轮 token 用量」活读（增量 × 策略单价＝积分；costUsd 对自定义
+        // 端点恒 0，不用）。
+        delegateCoordinator.resetTurnBudget(() => managed.tokenUsage?.totalTokens ?? 0)
       }
       // POO-358 (POL-379 rule 17): the WRITE visibility gate rides the shared
       // per-project capability probe (60s cache; failure answers WRITABLE —

@@ -403,22 +403,40 @@ describe('槽后复判（阻塞 3 / P4：单消息批量被闸）', () => {
     expect(h.runIds.length).toBe(1); // 第二份从未起脑子
   }, 10_000);
 
-  it('resetTurnBudget 注入主人本轮真实花费（不再恒 0）', async () => {
+  it('resetTurnBudget 注入主人本轮 token 增量，按策略单价折算积分（审查中 4）', async () => {
     const h = makeHarness({ params: { queueWaitMs: 60_000 } });
     const coordinator = createDelegateCoordinator(h.deps);
-    let mainCost = 2;
-    coordinator.resetTurnBudget(() => mainCost);
+    let mainTokens = 200_000;
+    coordinator.resetTurnBudget(() => mainTokens);
     const p = coordinator.dispatch(input({ title: 'a' }), CTX);
     for (let i = 0; i < 50 && h.runIds.length === 0; i++) await sleep(1);
     h.completeRun(h.runIds[0]!, { status: 'completed', text: '{"conclusion":"done"}' });
     expect((await p).ok).toBe(true);
-    // 主人花费涨到 100：下一次派发的 judge 读到增量 98（live getter 生效）。
-    mainCost = 100;
+    // 主人 token 用量涨到 3_000_000：下一次派发的 judge 读到增量
+    // 2_800_000 × 最高单价 50/M = 140 积分。
+    mainTokens = 3_000_000;
     const p2 = coordinator.dispatch(input({ title: 'b' }), CTX);
     for (let i = 0; i < 50 && h.runIds.length < 2; i++) await sleep(1);
-    expect(h.deps.budget.mainSpendSoFar).toBe(98);
+    expect(h.deps.budget.mainSpendSoFar).toBeCloseTo(140, 5);
     h.completeRun(h.runIds[1]!, { status: 'completed', text: '{"conclusion":"done"}' });
     expect((await p2).ok).toBe(true);
+  }, 10_000);
+
+  it('中 5：半截 JSON（解析失败）的交回降级 partial，绝不 completed', async () => {
+    const h = makeHarness();
+    const coordinator = createDelegateCoordinator(h.deps);
+    const p = coordinator.dispatch(input(), CTX);
+    await sleep(10);
+    // SDK 流中途截断：stopReason 仍是 stop，worker 无从得知——交回半截 JSON。
+    h.completeRun(h.runIds[0]!, { status: 'completed', text: '{"conclusion":"前半段结论","evidence":[{"source":"a.md","qu' });
+    const result = await p;
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.result.status).toBe('partial');
+      expect(result.result.failure?.code).toBe('no_progress');
+      // 结论本身保留（不丢弃脑子的产出）。
+      expect(result.result.conclusion).toContain('前半段结论');
+    }
   }, 10_000);
 });
 

@@ -247,8 +247,22 @@ export function startDelegateBrain(msg: DelegateRunMessage, deps: DelegateRunner
         unsub();
       }
       if (cancelled) {
+        // 中 6（Plan r7 修订）：被取消的脑子回一条**只带用量、不带结论**的
+        // delegate_result——协调器已本地结算 cancelled，这条经 agent 的迟到
+        // 路径进 recordLateResult 补记账（超时结算先 abort 的用量不丢）。
         try { session.dispose(); } catch { /* noop */ }
-        return; // 被取消的脑子不发 delegate_result
+        if (sawAnyUsage) {
+          deps.send({
+            type: 'delegate_result',
+            id: msg.id,
+            result: {
+              status: 'cancelled',
+              text: '',
+              usage: { ...usageTotals },
+            },
+          });
+        }
+        return;
       }
 
       const usage = sawAnyUsage ? { ...usageTotals } : undefined;
@@ -325,8 +339,9 @@ function classifyBrainFailure(lastError: string, timedOut: boolean): 'run_timeou
   if (timedOut) return 'run_timeout';
   if (!lastError) return undefined;
   const text = lastError.toLowerCase();
-  if (text.includes('402') || text.includes('insufficient_credit') || text.includes('insufficient credit')) return 'insufficient_credit';
-  if (text.includes('policy') || text.includes('safety') || text.includes('content_filter') || text.includes('content filter')) return 'policy_blocked';
+  // 低项（审查）：402 用词边界精确匹配——`4021ms` 这类子串不得误判。
+  if (/(^|\D)402($|\D)/.test(text) || text.includes('insufficient_credit') || text.includes('insufficient credit')) return 'insufficient_credit';
+  if (/(^|\D)(policy_blocked|content_filter)($|\D)/.test(text) || text.includes('policy') || text.includes('safety') || text.includes('content filter')) return 'policy_blocked';
   return undefined;
 }
 
@@ -360,33 +375,60 @@ interface BrainToolWiring {
 }
 
 /**
+ * SDK 内建工具对路径参数自带的展开（`expandPath`，utils/paths.ts）：`~/x`
+ * → `$HOME/x`、`${HOME}`/`$HOME` 同理、`@/abs` 的 `@` 由调用方剥掉。这些
+ * 形式的实际落点与围栏算式不同（`resolve(root, '~/x')` 落在界内一个
+ * **不存在**的路径上，随后工具执行的是展开后的界外路径）——直接拒绝，
+ * 绝不放行原始形式（审查阻塞 1）。
+ */
+const EXPANDING_PATH_PREFIX = /^(~|\$\{HOME\}|\$HOME)(\/|$)/;
+
+/**
  * 会话工作目录的只读围栏（POO-533 r5 修订：worker 侧执行内建读工具，围栏
  * 必须加固）。照 `session-server.ts` 的 `assertAppSandboxPath` 纪律：
- * - `realpathSync(cwd)` 为界（cwd 本身是符号链接时按真实目录算界）；
+ * - 界的判定认**两种形式**（照 `normalizeAgainstRoot` 先例；cwd 本身是
+ *   符号链接——macOS 的 `/tmp`、`/var`——时原始解析界内的绝对路径不被
+ *   误拒），随后的逐段校验一律按真实界走；
  * - 逐段 `lstat` 拒绝符号链接（cwd 内建链接指向目录外必须被拒）；
  * - 拒绝空字节；
  * - **违例即 throw**（SDK 契约：失败返回结果＝模型与 UI 看来是 SUCCESS，
- *   仓库在 session-server.ts:1281-1284 记过这一课）。
+ *   仓库在 session-server.ts:1281-1284 记过这一课）；
+ * - **返回校验后的绝对路径，调用方写回参数再执行**（审查阻塞 1：校验的
+ *   字符串必须等于工具执行的字符串）。
  */
 function assertBrainReadPath(rawPath: unknown, cwd: string): string {
-  const root = realpathSync(cwd);
+  const rawRoot = resolve(cwd);
+  const realRoot = realpathSync(cwd);
   const raw = typeof rawPath === 'string' && rawPath.length > 0 ? rawPath : '.';
   if (raw.includes('\0')) {
     throw new Error('DELEGATE_PATH_INVALID: Null byte in path is forbidden');
   }
-  const candidate = isAbsolute(raw) ? resolve(raw) : resolve(root, raw);
-  const inside = candidate === root || candidate.startsWith(root + sep);
-  if (!inside) {
+  // 展开形式直接拒（工具会把它展开成围栏算式之外的落点）。
+  if (EXPANDING_PATH_PREFIX.test(raw)) {
     throw new Error(
-      `DELEGATE_PATH_OUTSIDE_BOUNDARY: "${raw}" is outside the delegate brain's working directory (${root}). The brain cannot read it without authorization — report this boundary to the caller instead of retrying.`,
+      `DELEGATE_PATH_FORM_FORBIDDEN: "${raw}" uses a path form (~ / $HOME) the delegate brain cannot verify — pass an absolute or cwd-relative path instead.`,
     );
   }
-  // 逐段拒绝符号链接（相对 root 的每一段都不允许是 symlink；ENOENT 之后的
-  // 段还不存在，不可能有链接）。
-  const rel = relative(root, candidate);
+  const candidate = isAbsolute(raw) ? resolve(raw) : resolve(realRoot, raw);
+  const under = (target: string, root: string): boolean => target === root || target.startsWith(root + sep);
+  let verified: string | null = null;
+  if (under(candidate, realRoot)) {
+    verified = candidate;
+  } else if (under(candidate, rawRoot)) {
+    const relToRaw = relative(rawRoot, candidate);
+    verified = relToRaw ? join(realRoot, relToRaw) : realRoot;
+  }
+  if (!verified) {
+    throw new Error(
+      `DELEGATE_PATH_OUTSIDE_BOUNDARY: "${raw}" is outside the delegate brain's working directory (${realRoot}). The brain cannot read it without authorization — report this boundary to the caller instead of retrying.`,
+    );
+  }
+  // 逐段拒绝符号链接（一律按真实界走；ENOENT 之后的段还不存在，不可能有
+  // 链接）。
+  const rel = relative(realRoot, verified);
   if (rel && rel !== '.') {
     const segments = rel.split(sep).filter(Boolean);
-    let current = root;
+    let current = realRoot;
     for (const segment of segments) {
       current = join(current, segment);
       let stats;
@@ -402,26 +444,28 @@ function assertBrainReadPath(rawPath: unknown, cwd: string): string {
       }
     }
   }
-  return candidate;
+  return verified;
 }
 
 /**
  * 内建只读工具带 cwd 围栏的包装。参数名（path / cwd / pattern 等）以
  * pi-coding-agent 的内建定义为准——包装只拦截越界，不重新实现工具。
- * 违例 THROW（见 assertBrainReadPath）。
+ * 违例 THROW（见 assertBrainReadPath）；**校验后的绝对路径写回参数再执行**
+ * （审查阻塞 1：校验的字符串必须等于工具执行的字符串，照
+ * wrapAppSandboxFileTool 先例）。
  */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function guardBuiltinTool(def: ToolDefinition<any>, cwd: string, debug: (m: string) => void): ToolDefinition<any> {
   const pathArgKeys = ['path', 'file', 'cwd', 'dir', 'directory'];
   const wrappedExecute = async (toolCallId: string, params: Record<string, unknown>, signal: AbortSignal | undefined, onUpdate: unknown): Promise<AgentToolResult<unknown>> => {
-    const record = (params ?? {}) as Record<string, unknown>;
+    const record = { ...(params ?? {}) } as Record<string, unknown>;
     for (const key of pathArgKeys) {
-      if (record[key] !== undefined) {
-        assertBrainReadPath(record[key], cwd);
+      if (record[key] !== undefined && typeof record[key] === 'string' && record[key] !== '') {
+        record[key] = assertBrainReadPath(record[key], cwd);
       }
     }
     void debug;
-    return def.execute(toolCallId, params as never, signal, onUpdate as never, undefined as never);
+    return def.execute(toolCallId, record as never, signal, onUpdate as never, undefined as never);
   };
   return {
     ...def,

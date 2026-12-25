@@ -260,4 +260,51 @@ describe('PiAgent.queryLlm — subprocess RPC round-trip', () => {
 
     agent.destroy();
   });
+
+  // POO-533（审查阻塞 2）：call_llm 显式点名的型号不被档位默认静默替换
+  // ——「显式点名不改」与 queryLlm 的 honor request.model 契约。
+  it('call_llm with a named model keeps request.model unchanged through tier resolution', async () => {
+    const agent = new PiAgent(createConfig());
+    const { sent } = installFakeSubprocess(agent);
+    // 模拟武装：allowDelegate=true（档位解析路径激活）。
+    (agent as any).allowDelegate = true;
+
+    const executeSessionTool = (agent as any).executeSessionTool.bind(agent) as (
+      toolName: string, args: Record<string, unknown>,
+    ) => Promise<{ content: string; isError: boolean }>;
+    const pending = executeSessionTool('call_llm', { prompt: 'do a focused subtask', model: 'named-model-X' });
+    await flushMicrotasks();
+
+    // 走了 llm_query 且 request.model 仍是点名的 X。
+    const outbound = sent.find((m: any) => m.type === 'llm_query') as any;
+    expect(outbound).toBeDefined();
+    expect(outbound.request.model).toBe('named-model-X');
+
+    (agent as any).handleLine(JSON.stringify({
+      type: 'llm_query_result',
+      id: outbound.id,
+      result: { text: 'named ok', model: 'named-model-X' },
+    }));
+    const toolResult = await pending;
+    expect(toolResult.isError).toBe(false);
+    expect(toolResult.content).toContain('named ok');
+
+    // 对照：省略型号时档位解析填入档默认 + strictModel（高 9 的另一半）。
+    const pending2 = executeSessionTool('call_llm', { prompt: 'subtask without a model' });
+    await flushMicrotasks();
+    const outbound2 = sent.find((m: any) => m.type === 'llm_query' && m.request.prompt === 'subtask without a model') as any;
+    expect(outbound2).toBeDefined();
+    // 测试环境的 miniModel 未配档位策略（getAdminDelegatePolicy 为空）——
+    // 竞态回落：请求不带档位型号、也不带 strictModel。
+    expect(outbound2.strictModel).toBeUndefined();
+
+    (agent as any).handleLine(JSON.stringify({
+      type: 'llm_query_result',
+      id: outbound2.id,
+      result: { text: 'ok', model: 'm' },
+    }));
+    await pending2;
+
+    agent.destroy();
+  });
 });

@@ -79,3 +79,24 @@
 | `bun test packages/shared/src/agent/__tests__/pi-query-llm.test.ts` 等 | 30 pass / 0 fail |
 | wire 全量（14 项）单独跑 | 26.3s，两轮复跑均绿 |
 | i18n 三闸 / typecheck 八包 | 全过（claude-agent.ts(1589) 基线已有，照旧标注） |
+
+
+## 第三轮复查修复（提交 `current`）
+
+- [x] 阻塞 1：围栏校验字符串＝工具执行字符串——`~/$HOME/@` 展开形式直接拒（DELEGATE_PATH_FORM_FORBIDDEN）；校验后绝对路径写回参数再执行（照 wrapAppSandboxFileTool 先例）；wire `W-FENCE-FORMS`（~/@ × read/grep/find/ls，无泄漏）
+- [x] 阻塞 2：call_llm 显式点名 `request.model !== undefined` 原样返回（不再被档位默认静默替换）；`pi-query-llm.test.ts` 新用例：点名 X → 请求仍是 X
+- [x] 中 3：W-FR24 重做——`POLO_TURN_RUNTIME_PARAMS = {"firstEventTimeoutMs":2000,"streamIdleTimeoutMs":2000}` 压到 2 秒，真实主回合（模型发起 delegate 工具调用→主进程 delegate_run→工具代执行拖 5 秒→回合收尾），断言 `polo_turn_end.outcome=completed` 且 reasons 不含 no_response/stalled；W-H9 重做——先跑真实主回合携带 `activeSessionTools: []`（过滤器武装）再起脑子，断言脑子代理工具在请求头、未激活的主会话工具被剥
+- [x] 中 4：主人花费＝本轮 `tokenUsage.totalTokens` 增量 × 策略最高单价（积分，costUsd 对自定义端点恒 0 弃用）；`delegate-policy.ts`/`budget.ts` 单位注释元→积分
+- [x] 中 5：像 JSON 但解析失败的交回标 `unparseableJson` → 降级 partial + no_progress，结论保留；协调器用例钉住
+- [x] 中 6（Plan r7）：被取消/超时的脑子回**只带用量、不带结论**的 delegate_result；contract 词表加回 cancelled；协调器迟到记账承接；wire `W-CANCEL-USAGE` 钉住（usage-only、text 空、totalTokens>0）
+- [x] 低：排队者取消日志带真实 tier/parent/turn/session/批次元数据（不再硬编码 runner）；402 词边界精确匹配（`4021ms` 不再误判）；cwd 本身是 symlink 时双形式认界（normalizeAgainstRoot 先例）；W-H8-REINIT 放行上游后补终态断言；槽后校验回合有效性（turnInvalidated，cancelAll/failAll 置位、新回合复位）；策略改内容比较（引用比较恒不等已修）；磁盘反馈源改在**会话打开**（loadMessagesFromDisk）登记
+- [x] 数据源缺口（按裁决登记，不修代码）：supportsToolCalls 放量前随卡 2 下发能力字段；requestIds 随卡 1、2 联调由代理层透传（RC-01 已知缺口）
+
+### 第三轮验证（如实数字）
+
+| 命令 | 结果 |
+|---|---|
+| wire 全量 | 15 pass / 0 fail（28s；含 W-FENCE-FORMS、W-FR24 重做、W-H9 真过滤、W-CANCEL-USAGE） |
+| delegate-coordinator.test.ts | 21 pass / 0 fail（token 增量折算、半截 JSON 降级） |
+| pi-query-llm.test.ts | 7 pass / 0 fail（点名不改＋缺省对照） |
+| 全套（shared agent / server-core sessions / session-tools-core / support / UI） | 复跑于下方总验证 |

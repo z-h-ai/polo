@@ -25,7 +25,7 @@ export interface ResolvedDelegateTier {
   models: string[];
 }
 
-/** 型号单价表：元 / 百万 token。 */
+/** 型号单价表：积分 / 百万 token（单位口径按 Plan r6 统一为积分）。 */
 export interface DelegateModelPricing {
   input: number;
   output: number;

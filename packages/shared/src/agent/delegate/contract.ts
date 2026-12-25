@@ -290,7 +290,9 @@ export interface DelegateResultMessage {
   type: 'delegate_result';
   id: string;
   result: {
-    status: Exclude<DelegateStatus, 'cancelled'>;
+    // r7 修订：词表含 cancelled——被取消/超时的脑子回一条**只带用量、不带
+    // 结论**的结果（审查中项 6），协调器经迟到路径补记账。
+    status: DelegateStatus;
     /** 脑子自己的最终文本（结论 + 出处序列化之前的原始产物）。 */
     text: string;
     usage?: DelegateUsage;

@@ -25,7 +25,7 @@ export type { DelegateUsage as DelegateTokenUsage };
 
 /** 一次脑子调用的花费估算。 */
 export interface DelegateCostEstimate {
-  /** 元。单价缺失时按清单内最高单价计（偏严）。 */
+  /** 积分。单价缺失时按清单内最高单价计（偏严）。 */
   cost: number;
   /** 单价是估算的（该型号不在单价表里）。 */
   estimated: boolean;
@@ -109,7 +109,7 @@ export function resolveFloorTokens(params: DelegateRuntimeParams): number {
   return Math.max(params.relativeBudgetFloorTokens, concurrentFloor);
 }
 
-/** 地板值换算成钱（相对上限分母的下限）。用最高单价（偏严）。 */
+/** 地板值换算成积分（相对上限分母的下限）。用最高单价（偏严）。 */
 export function pricingFloorAsCost(policy: ResolvedDelegatePolicy | undefined, params: DelegateRuntimeParams): number {
   const pricing = getHighestPricing(policy);
   if (!pricing) return 0;
@@ -131,7 +131,7 @@ export function resolveAbsoluteBudgetCap(policy: ResolvedDelegatePolicy | undefi
   return engineeringDefault;
 }
 
-/** 在途预估成本（元）：在途数 × 单脑 token 预估 × 该档单价。 */
+/** 在途预估成本（积分）：在途数 × 单脑 token 预估 × 该档单价。 */
 export function estimateInFlightCost(policy: ResolvedDelegatePolicy | undefined, tier: DelegateTier, params: DelegateRuntimeParams, inFlightCount: number): number {
   const pricing = pricingForTier(policy, tier);
   if (!pricing) return 0;

@@ -61,9 +61,10 @@ import { DELEGATE_RUNTIME_DEFAULTS, type DelegateRuntimeParams } from '@polo-ai/
 /** 子活动事件（B1 接缝的载荷；契约与 SessionEvent 的 tool_start/tool_result 同形）。 */
 export type DelegateSubactivityEvent = import('@polo-ai/shared/agent/delegate/contract').DelegateSubactivityEvent;
 
-/** 脑子运行通道的交回（worker 协议 delegate_result 的 result 形状）。 */
+/** 脑子运行通道的交回（worker 协议 delegate_result 的 result 形状；r7 起
+ *  词表含 cancelled——只带用量的回包，正常在途路径已被本地结算先到）。 */
 export interface WorkerRunOutcome {
-  status: Exclude<DelegateStatus, 'cancelled'>;
+  status: DelegateStatus;
   text: string;
   usage?: DelegateUsage;
   /** 实际服务的型号（BD-17）。 */
@@ -137,8 +138,8 @@ export interface DelegateCoordinator {
   failAllQueuedAndRunning(reason: string): void;
   /** 阻塞 8：迟到的 delegate_result 补记账（用量进回合预算）。 */
   recordLateResult(runId: string, result: { usage?: DelegateUsage; model?: string }): void;
-  /** 阻塞 3：预算按回合并——回合开始时重置并注入主人本轮花费的活读。 */
-  resetTurnBudget(getMainSpendSoFar?: () => number): void;
+  /** 阻塞 3：预算按回合并——回合开始时重置并注入主人本轮 token 用量活读。 */
+  resetTurnBudget(getMainTokensDelta?: () => number): void;
   /** 当前策略（调用方判断策略是否变化）。 */
   policy(): ResolvedDelegatePolicy | undefined;
   /** 在途数量（并发占用）。 */
@@ -176,6 +177,22 @@ interface QueuedDispatch {
   runId: string;
   timer: ReturnType<typeof setTimeout>;
   settled: boolean;
+  /** 低项（审查）：取消日志要的真实派发元数据（tier/parent/turn/session）。 */
+  meta: {
+    sessionId: string;
+    turnId: string;
+    parentToolUseId: string;
+    tier: DelegateTier;
+    total: number;
+    title?: string;
+    taskSummary: string;
+    tierResolved: string;
+    upgrade: boolean;
+    batchId?: string;
+    item?: { index: number; total: number; label?: string };
+    modelRequested?: string;
+    reason?: string;
+  };
   /** acquired=true 放行启动；acquired=false + settledResult=取消/崩溃的
    *  预结算交回（dispatch 直接返回，不再走 queue_timeout 分支）。 */
   resolveSlot: (acquired: boolean, settledResult?: DelegateToolResult) => void;
@@ -192,8 +209,11 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
   /** 阻塞 7：取消/崩溃的排队者的预结算交回（dispatch 醒来直接返回）。 */
   const queuedSettledResults = new Map<string, DelegateToolResult>();
   const settledRuns = new Map<string, PendingRun>();
-  /** 主人本轮花费的基线（回合开始时的 session costUsd 快照）。 */
+  /** 主人本轮花费的基线（回合开始时的 token 用量快照）。 */
   let mainSpendBaseline = 0;
+  /** 低项（审查）：回合失效标记——cancelAll/failAll 后置位，resetTurnBudget
+   *  （新回合）复位。拿到槽位后的派发据此拒绝启动。 */
+  let turnInvalidated = false;
   /** 主人本轮真实花费的活读（SessionManager 注入；缺省恒 0）。 */
   let readMainSpendSoFar: (() => number) | null = null;
 
@@ -206,7 +226,7 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
    * 阻塞 7：排队者登记进 `queued`——cancel/cancelAll/worker 崩溃都会把它们
    * 一并结算，绝不留下「醒来再启动」的链。
    */
-  function reserveSlot(runId: string): Promise<boolean> {
+  function reserveSlot(runId: string, meta: QueuedDispatch['meta']): Promise<boolean> {
     if (inFlight.size < params.maxConcurrent) {
       inFlight.set(runId, PLACEHOLDER_RUN);
       return Promise.resolve(true);
@@ -215,6 +235,7 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
       let resolved = false;
       const entry: QueuedDispatch = {
         runId,
+        meta,
         timer: null as unknown as ReturnType<typeof setTimeout>,
         settled: false,
         resolveSlot: (acquired: boolean, settledResult?: DelegateToolResult) => {
@@ -338,6 +359,9 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
     uncertain: string[];
     progress?: { done: number; total: number; lastItem?: string };
     selfReportedStatus?: 'completed' | 'partial' | 'no_output';
+    /** 中 5：像 JSON 但解析失败（流中途出错/截断，stopReason 仍是 stop）——
+     *  不得以 completed 交回。 */
+    unparseableJson?: boolean;
   } {
     const trimmed = text.trim();
     if (!trimmed) return { conclusion: '', evidence: [], uncertain: [] };
@@ -380,8 +404,10 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
         : undefined;
       return { conclusion, evidence, uncertain, ...(progress ? { progress } : {}), ...(selfReportedStatus ? { selfReportedStatus } : {}) };
     } catch {
-      // JSON 解析失败：整段当结论（不丢弃脑子的产出）。
-      return { conclusion: trimmed, evidence: [], uncertain: [] };
+      // 中 5：JSON 解析失败＝半截产出（SDK 流中途出错/截断后 stopReason
+      // 仍是 stop，worker 无从得知）——整段保留当结论供主人看，但标记
+      // unparseableJson，交回降级为 partial，绝不 completed。
+      return { conclusion: trimmed, evidence: [], uncertain: [], unparseableJson: true };
     }
   }
 
@@ -431,8 +457,14 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
    */
   function judgeTurnBudget(tier: DelegateTier): { allowed: true } | { allowed: false; message: string } {
     deps.budget.inFlightCount = inFlight.size;
-    const liveMainSpend = Math.max(0, (readMainSpendSoFar?.() ?? 0) - mainSpendBaseline);
-    deps.budget.mainSpendSoFar = liveMainSpend;
+    // 中 4（审查）：主人花费 = 本轮主人 token 用量增量 × 策略单价（积分，
+    // 与脑子的积分口径同单位；网关自定义端点的 costUsd 恒 0，不能用作
+    // 花费源）。增量由 SessionManager 注入的活读给出。
+    const mainTokensDelta = Math.max(0, (readMainSpendSoFar?.() ?? 0) - mainSpendBaseline);
+    const pricing = getHighestPricing(deps.policy);
+    deps.budget.mainSpendSoFar = pricing
+      ? (mainTokensDelta * (pricing.input + pricing.output)) / 1_000_000
+      : 0;
     return judgeBudgetGate({
       state: deps.budget,
       policy: deps.policy,
@@ -524,7 +556,7 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
       ok: true,
       result: {
         status: code === 'model_error' ? 'failed' : 'cancelled',
-        progress: { done: 0, total: 1 },
+        progress: { done: 0, total: entry.meta.total },
         conclusion: '',
         evidence: [],
         uncertain: [],
@@ -535,12 +567,21 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
     const logEntry: DelegateLogEntry = {
       v: 1,
       delegateId: entry.runId,
+      sessionId: entry.meta.sessionId,
+      turnId: entry.meta.turnId,
+      parentToolUseId: entry.meta.parentToolUseId,
       kind: 'delegate',
-      tierRequested: 'runner',
-      tierResolved: 'runner',
-      upgrade: false,
+      ...(entry.meta.title !== undefined ? { title: entry.meta.title } : {}),
+      taskSummary: entry.meta.taskSummary,
+      tierRequested: entry.meta.tier,
+      ...(entry.meta.modelRequested !== undefined ? { modelRequested: entry.meta.modelRequested } : {}),
+      ...(entry.meta.reason !== undefined ? { reason: entry.meta.reason } : {}),
+      tierResolved: entry.meta.tierResolved,
+      upgrade: entry.meta.upgrade,
+      ...(entry.meta.batchId !== undefined ? { batchId: entry.meta.batchId } : {}),
+      ...(entry.meta.item !== undefined ? { item: entry.meta.item } : {}),
       status: code === 'model_error' ? 'failed' : 'cancelled',
-      progress: { done: 0, total: 1 },
+      progress: { done: 0, total: entry.meta.total },
       returnSummary: '',
       startedAt: deps.now(),
       durationMs: 0,
@@ -623,12 +664,66 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
       // 5. 排队（FR-21：上限只在协调器；SDK 不限流）。同步占位，见
       // reserveSlot。排队者已登记进 queued（阻塞 7 的取消/崩溃范围）。
       const runId = `delegate-${startedAt}-${Math.random().toString(36).slice(2, 8)}`;
-      const acquired = await reserveSlot(runId);
+      const queuedMeta: QueuedDispatch['meta'] = {
+        sessionId: ctx.sessionId,
+        turnId: ctx.turnId,
+        parentToolUseId: ctx.parentToolUseId,
+        tier: resolution.tier,
+        total: input.item?.total ?? 1,
+        ...(input.title !== undefined ? { title: input.title } : {}),
+        taskSummary: summarizeForLog(input.task, DELEGATE_TASK_SUMMARY_CHARS),
+        tierResolved: resolution.tier,
+        upgrade: resolution.upgrade,
+        ...(input.item?.batchId !== undefined ? { batchId: input.item.batchId } : {}),
+        ...(input.item ? { item: { index: input.item.index, total: input.item.total, ...(input.item.label !== undefined ? { label: input.item.label } : {}) } } : {}),
+        ...(input.model !== undefined ? { modelRequested: input.model } : {}),
+        ...(input.reason !== undefined ? { reason: input.reason } : {}),
+      };
+      const acquired = await reserveSlot(runId, queuedMeta);
       // 阻塞 7：排队期间被取消/崩溃结算的派发——直接返回预结算交回。
       const queuedSettled = queuedSettledResults.get(runId);
       if (queuedSettled !== undefined) {
         queuedSettledResults.delete(runId);
         return queuedSettled;
+      }
+      // 低项（审查）：拿到槽位后校验回合仍有效——cancelAll/failAll 之后的
+      // 派发不再启动（它们可能恰在唤醒与启动之间）。
+      if (turnInvalidated) {
+        const failure = { code: 'cancelled_by_user' as const, message: 'Turn invalidated before the delegate started.' };
+        const logEntry: DelegateLogEntry = {
+          v: 1,
+          delegateId: runId,
+          sessionId: queuedMeta.sessionId,
+          turnId: queuedMeta.turnId,
+          parentToolUseId: queuedMeta.parentToolUseId,
+          kind: 'delegate',
+          ...(queuedMeta.title !== undefined ? { title: queuedMeta.title } : {}),
+          taskSummary: queuedMeta.taskSummary,
+          tierRequested: queuedMeta.tier,
+          tierResolved: queuedMeta.tierResolved,
+          upgrade: queuedMeta.upgrade,
+          status: 'cancelled',
+          progress: { done: 0, total: queuedMeta.total },
+          returnSummary: '',
+          startedAt: deps.now(),
+          durationMs: 0,
+          failure,
+        };
+        deps.appendLog(logEntry);
+        deps.emitDiagEvent?.({ status: 'settled', tier: queuedMeta.tierResolved, code: 'cancelled_by_user' });
+        if (inFlight.get(runId) === PLACEHOLDER_RUN) inFlight.delete(runId);
+        releaseSlot();
+        return {
+          ok: true,
+          result: {
+            status: 'cancelled',
+            progress: { done: 0, total: queuedMeta.total },
+            conclusion: '',
+            evidence: [],
+            uncertain: [],
+            failure,
+          },
+        };
       }
       if (!acquired) {
         // 排队超时按 timed_out / queue_timeout 交回（脑子没启动）。
@@ -790,8 +885,8 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
         // 阻塞 4：partial 可达（FR-16）——worker 报 partial，或 done < total
         // 时降级；no_output 自报同样尊重。
         const effectiveStatus: DelegateStatus = outcome.status === 'completed'
-          ? (structured.selfReportedStatus === 'partial' || structured.selfReportedStatus === 'no_output'
-            ? structured.selfReportedStatus
+          ? (structured.unparseableJson || structured.selfReportedStatus === 'partial' || structured.selfReportedStatus === 'no_output'
+            ? 'partial'
             : structured.progress && structured.progress.total > 0 && structured.progress.done < structured.progress.total
               ? 'partial'
               : 'completed')
@@ -806,7 +901,12 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
             ? {
                 failure: outcome.failure
                   ? { code: outcome.failure.code as import('@polo-ai/shared/agent/delegate/contract').DelegateFailureCode, message: outcome.failure.message }
-                  : { code: effectiveStatus === 'partial' ? 'no_progress' : effectiveStatus === 'no_output' ? 'no_progress' : 'model_error', message: `delegate reported ${effectiveStatus}` },
+                  : {
+                      code: 'no_progress' as const,
+                      message: structured.unparseableJson
+                        ? 'delegate reply was truncated or malformed JSON — downgraded to partial'
+                        : `delegate reported ${effectiveStatus}`,
+                    },
               }
             : {}),
         };
@@ -840,6 +940,7 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
 
     cancelAll(reason: string): void {
       // 阻塞 7：排队者一并取消（直接结算、释放等待、绝不链式启动）。
+      turnInvalidated = true;
       for (const entry of [...queued.values()]) {
         if (!entry.settled) settleQueuedRun(entry, reason);
       }
@@ -850,6 +951,7 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
 
     /** worker 崩溃：在途与排队中的派发全部按失败结算（FR-14、阻塞 7）。 */
     failAllQueuedAndRunning(reason: string): void {
+      turnInvalidated = true;
       for (const entry of [...queued.values()]) {
         if (!entry.settled) settleQueuedRun(entry, reason, 'model_error');
       }
@@ -881,13 +983,15 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
       deps.emitDiagEvent?.({ status: 'settled', tier: run.tierResolved, code: 'late_usage_recorded' });
     },
 
-    /** 阻塞 3：预算按回合并——回合开始时重置并注入主人本轮花费的活读。 */
-    resetTurnBudget(getMainSpendSoFar?: () => number): void {
-      mainSpendBaseline = getMainSpendSoFar?.() ?? 0;
-      readMainSpendSoFar = getMainSpendSoFar ?? null;
+    /** 阻塞 3：预算按回合并——回合开始时重置并注入主人本轮 **token 用量**
+     *  活读（花费由 judgeTurnBudget 按策略单价折算，积分口径）。 */
+    resetTurnBudget(getMainTokensDelta?: () => number): void {
+      mainSpendBaseline = getMainTokensDelta?.() ?? 0;
+      readMainSpendSoFar = getMainTokensDelta ?? null;
       deps.budget.delegateSpendSoFar = 0;
       deps.budget.delegateTokensSoFar = 0;
       deps.budget.inFlightCount = 0;
+      turnInvalidated = false; // 新回合
     },
 
     policy: () => deps.policy,

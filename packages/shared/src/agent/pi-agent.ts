@@ -5335,6 +5335,12 @@ export class PiAgent extends BaseAgent {
    * 条件化）。
    */
   private resolveDelegateTierModelForCallLlm(request: LLMQueryRequest): { request: LLMQueryRequest; queryOptions?: LLMQueryOptions } {
+    // 审查阻塞 2：**显式点名不改**——`request.model` 存在时原样返回（Plan
+    // 「显式点名保持尽量执行、兜底时如实报型号」与 shared queryLlm 契约
+    // 「honor request.model」），只在省略型号时按档位解析。
+    if (request.model !== undefined) {
+      return { request };
+    }
     const policy = getAdminDelegatePolicy();
     const resolution = resolveDelegateModel({
       policy,
