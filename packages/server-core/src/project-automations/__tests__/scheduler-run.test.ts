@@ -59,6 +59,9 @@ interface Harness {
   scheduler: ProjectAutomationScheduler
   records: Array<{ projectId: string; automationId: string; input: AppendAutomationRunRecordInput }>
   runIds: string[]
+  /** POO-530: the full executeRun inputs, in order (to pin what the manual
+   * line does and does not carry). */
+  executeInputs: Array<{ runId: string; triggerSource?: unknown; occurrenceTs: string; makeupOf?: string }>
   executeRunError?: Error
   refreshWith(automation: ProjectAutomationWithRecords): Promise<void>
 }
@@ -66,6 +69,7 @@ interface Harness {
 function makeHarness(options: { executeRunError?: Error; hangRecordWrite?: boolean } = {}): Harness {
   const records: Harness['records'] = []
   const runIds: string[] = []
+  const executeInputs: Harness['executeInputs'] = []
   let listed: ProjectAutomationWithRecords[] = [makeAutomation()]
 
   const admin = {
@@ -97,8 +101,9 @@ function makeHarness(options: { executeRunError?: Error; hangRecordWrite?: boole
     getAdmin: () => admin,
     getAccountId: () => ACCOUNT,
     getDevice: () => 'device-a',
-    executeRun: async ({ runId }) => {
-      runIds.push(runId)
+    executeRun: async (input) => {
+      executeInputs.push(input)
+      runIds.push(input.runId)
       if (options.executeRunError) throw options.executeRunError
       return { sessionId: `sess-${runIds.length}` }
     },
@@ -112,6 +117,7 @@ function makeHarness(options: { executeRunError?: Error; hangRecordWrite?: boole
     scheduler,
     records,
     runIds,
+    executeInputs,
     refreshWith: async (automation) => {
       listed = [automation]
       await scheduler.refreshDefinitions()
@@ -301,6 +307,23 @@ describe('POO-503 runNow settled contract', () => {
       expect(outcome.accepted).toBe(true)
       expect(outcome.sessionId).toBe('sess-1')
       expect(outcome.settled).toBeDefined()
+    } finally {
+      scheduler.stop()
+    }
+  })
+
+  it('an immediate run carries NO trigger source (POO-530)', async () => {
+    // 立即运行没有「触发来源」可言——用户就在眼前点的按钮。executeRun 的入参
+    // 里不能出现 triggerSource，运行会话的首条消息保持指令原文。
+    const harness = makeHarness()
+    const { scheduler, executeInputs } = harness
+    try {
+      await harness.refreshWith(makeAutomation())
+      const outcome = await scheduler.runNow(AUTOMATION_ID)
+      expect(outcome.accepted).toBe(true)
+      expect(executeInputs).toHaveLength(1)
+      expect(executeInputs[0]!.triggerSource).toBeUndefined()
+      expect('triggerSource' in executeInputs[0]!).toBe(false)
     } finally {
       scheduler.stop()
     }
