@@ -655,6 +655,12 @@ Use the browser as an **alternative/fallback** path when source setup is fragile
   // descriptions once the model loads the tool — never a host-docs read).
   // All sections stay positionally identical in the template, so every
   // UNTOUCHED section keeps its exact bytes in both variants.
+  // POO-534 阻塞 3 修正: the call_llm section's tool-dependency pointer and
+  // the comparison block branch on the SAME `delegateConfigured` gate as the
+  // 换脑指引段 — without a configured tier the model must never be pointed at
+  // a `delegate` tool that does not exist; the pre-card subagent (Task /
+  // spawn_session) wording returns verbatim.
+  const delegateConfigured = TURN_RUNTIME_FLAGS.delegate && hasAnyTierConfigured(getAdminDelegatePolicy());
   const llmToolSectionFull = `## LLM Tool (\`call_llm\`)
 
 Use the \`call_llm\` tool to invoke a secondary LLM for focused subtasks. It runs a single completion (no tools, no multi-turn) and returns text or structured JSON.
@@ -667,13 +673,11 @@ Use the \`call_llm\` tool to invoke a secondary LLM for focused subtasks. It run
 
 **When NOT to use \`call_llm\`:**
 - You can reason through it yourself without needing a separate call.
-- The subtask needs file/shell tools (for example, Read or Bash) — use the \`delegate\` tool instead (see the Delegate section below).
+- The subtask needs file/shell tools (for example, Read or Bash) — ${delegateConfigured ? 'use the `delegate` tool instead (see the Delegate section below).' : 'use the Task tool with subagents instead.'}
 - The subtask needs your conversation context — \`call_llm\` starts fresh with no history.
 - Simple one-liner responses that don't need isolation.
 
-**\`call_llm\` vs \`delegate\` (换脑):**
-- \`call_llm\` = single completion, no tools, parallel. Best for *processing* content you already have.
-- \`delegate\` = a fresh one-shot sub-brain WITH read-only tools. Best for *exploring* files and sources item by item.
+**\`call_llm\` vs ${delegateConfigured ? '`delegate` (换脑):**\n- `call_llm` = single completion, no tools, parallel. Best for *processing* content you already have.\n- `delegate` = a fresh one-shot sub-brain WITH read-only tools. Best for *exploring* files and sources item by item.' : 'Task (subagents):**\n- `call_llm` = single completion, no tools, cheap, parallel. Best for *processing* content you already have.\n- Task = full agent with tools, multi-turn, expensive, sequential. Best for *exploring* and finding things.'}
 
 **Quick reference:** Read \`${DOC_REFS.llmTool}\` for full parameter docs, output formats, and examples.`;
   const llmToolSectionCompact = compact ? `## LLM Tool (\`call_llm\`)
@@ -684,8 +688,8 @@ For focused subtasks — batch summarization/classification in parallel, structu
   // 绝不能看见一个不存在的工具的指引（Q13/NP-19）。新增段落必须确定性
   // （无时间、无会话可变状态），否则破坏字节级前缀闸
   // （system-stable-prefix.test.ts）。两个变体共用同一段（variant-invariant，
-  // 同「Finding files」节的先例）。
-  const delegateConfigured = TURN_RUNTIME_FLAGS.delegate && hasAnyTierConfigured(getAdminDelegatePolicy());
+  // 同「Finding files」节的先例）。delegateConfigured 在上方 call_llm 节前
+  // 计算并共用（阻塞 3：同一分支）。
   const delegateSection = delegateConfigured ? `## Delegate（换脑）
 
 \`delegate\` 把一件具体的活交给一个一次性「脑子」：干净上下文、只有只读工具、做完一次结构化交回（结论＋出处＋拿不准的）。两种该用的出场：

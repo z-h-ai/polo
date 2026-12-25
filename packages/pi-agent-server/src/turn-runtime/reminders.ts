@@ -157,10 +157,15 @@ export const PLAN_VERIFY_ERROR_REMINDER_TEXT = [
  * BUILT per send — the issue list rides the reminder (the same shape the
  * plan-verify-failed builder uses). Two issue classes only: not_done
  * (没做到用户要求的) and mismatch (与原始材料不符的), each with its evidence
- * sources.
+ * sources; the check's summary rides too (建议 8). `final=true` is the FR-17
+ * landing (阻塞 4 裁决): the SECOND round still failed — no third check runs;
+ * the model must state IN ITS FINAL REPLY what remains unfixed instead of
+ * claiming everything is fine.
  */
 export function buildPreDeliverFailedReminder(
   issues: ReadonlyArray<{ kind: 'not_done' | 'mismatch'; detail: string; sources?: readonly string[] }>,
+  summary?: string,
+  final = false,
 ): string {
   const lines = [
     '<system-reminder>',
@@ -169,8 +174,16 @@ export function buildPreDeliverFailedReminder(
       const sources = issue.sources && issue.sources.length > 0 ? ` (source: ${issue.sources.join('; ')})` : '';
       return `- [${issue.kind}] ${issue.detail}${sources}`;
     }),
-    'Fix these problems now — correct the work against the original material — then finish again.',
-    'Do not claim the problems are fixed unless you actually fixed them; after the next check still fails, state plainly what remains unfixed.',
+    ...(summary !== undefined && summary.length > 0 ? [`Check verdict: ${summary}`] : []),
+    ...(final
+      ? [
+          'This was the second and final check — it will NOT run again.',
+          'You MUST now finish the reply and state plainly which of these problems remain unfixed and why; do not claim the work is complete while a problem above is unresolved.',
+        ]
+      : [
+          'Fix these problems now — correct the work against the original material — then finish again.',
+          'Do not claim the problems are fixed unless you actually fixed them; after the next check still fails, state plainly what remains unfixed.',
+        ]),
     '</system-reminder>',
   ];
   return lines.join('\n');

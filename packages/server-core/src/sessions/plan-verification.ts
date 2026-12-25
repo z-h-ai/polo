@@ -134,11 +134,16 @@ export interface PlanVerificationInput {
   model?: string
   /**
    * POO-534: the 出场② check-brain executor (把关档、有手). Present → it
-   * REPLACES the no-tools query. Absent (换脑底座不可用：无策略 / 无协调
-   * 器 / 旗标关) → the POO-481 no-tools query below keeps the pre-card
-   * behaviour byte-for-byte.
+   * REPLACES the no-tools query; returning undefined (换脑底座 flipped
+   * unavailable mid-run) or being absent (无策略 / 无协调器 / 旗标关) →
+   * the POO-481 no-tools query below keeps the pre-card behaviour.
+   * 裁决 B：a skipped or failed check surfaces as the ERROR ruling (the
+   * worker sends the plan-verify-error self-check reminder) — the old
+   * fake-`passed` branch is gone, same 口径 as the goal verify.
    */
-  runCheckBrain?: (task: string, waitMs: number, signal: AbortSignal) => Promise<CheckBrainRun>
+  runCheckBrain?: (task: string, waitMs: number, signal: AbortSignal) => Promise<CheckBrainRun | undefined>
+  /** The worker's ACTUAL waiting deadline (裁决 B: resolved from the same POLO_TURN_RUNTIME_PARAMS env the worker resolves; default = the shipped 300s janitor). */
+  checkWaitMs?: number
   /** The agent-native no-tools query (agent.queryLlm) — the FALLBACK executor. */
   queryLlm: (request: LLMQueryRequest, options: LLMQueryOptions) => Promise<LLMQueryResult>
   /** The fenced evidence reader (the goal/plan shared SessionManager fence). */
@@ -390,18 +395,24 @@ export async function runPlanVerification(input: PlanVerificationInput): Promise
   // no-tools query below keeps the pre-card behaviour.
   // ------------------------------------------------------------------
   if (input.runCheckBrain) {
-    // The worker's wait deadline mirrors the shipped janitor (plan §3.6:
-    // the main process reads the session-side planVerifyTimeoutMs — same
-    // 300_000 value); the orchestration takes min(preDeliverCheckRunMs,
-    // waitMs − 60_000) from it.
-    const run = await input.runCheckBrain(prompt, PLAN_VERIFICATION_TIMEOUT_MS, input.signal)
+    // 裁决 B: the wait deadline is the caller-resolved worker value (same
+    // POLO_TURN_RUNTIME_PARAMS env; default = the shipped janitor); the
+    // orchestration takes min(preDeliverCheckRunMs, waitMs − 60_000) from it.
+    const run = await input.runCheckBrain(prompt, input.checkWaitMs ?? PLAN_VERIFICATION_TIMEOUT_MS, input.signal)
+    if (run === undefined) {
+      // The executor declined mid-run (policy resync / teardown) — the
+      // POO-481 no-tools query keeps the pre-card behaviour (建议 15: an
+      // explicit fallback instead of the old hard cast).
+      return runPlanVerification({ ...input, runCheckBrain: undefined })
+    }
+    // 裁决 B：skip 与 error 同一口径——都走 error ruling（worker 发
+    // plan-verify-error 自查提醒），不再伪造全过 verdict（与目标核验的
+    // 「跳过即拒绝」取齐；FR-18 的「这次没核」只进内部记录）。
     if (run.kind === 'skipped') {
-      // FR-18: a skipped check reads as a PASS on the worker side (the
-      // SessionManager answers a passed verdict; 「这次没核」只进内部记录).
       return finish({
-        kind: 'verdict',
-        verdict: { overall: 'passed', items: input.items.map(item => ({ id: item.id, passed: true })), summary: `verification skipped (${run.skip}) — treated as passed` },
-        outcome: { kind: 'passed' },
+        kind: 'error',
+        error: `plan verification skipped (${run.skip}): ${run.message}`,
+        phase: 'query_failed',
         ...(input.model ? { model: input.model } : {}),
       })
     }
@@ -413,8 +424,10 @@ export async function runPlanVerification(input: PlanVerificationInput): Promise
         ...(input.model ? { model: input.model } : {}),
       })
     }
-    const mapped = mapPlanCheckVerdict(run.verdict)
-    if (!mapped) {
+    // The verdict was already mapped+validated by the SessionManager mapper
+    // (建议 8) — runPlanVerification re-runs the strict outcome resolution.
+    const mapped = mapPlanCheckVerdict(run.verdict) ?? (run.verdict as { overall?: unknown })
+    if (!mapped || (mapped as Record<string, unknown>).overall !== 'passed' && (mapped as Record<string, unknown>).overall !== 'failed') {
       return finish({
         kind: 'error',
         error: 'plan verification answer was not the required JSON verdict',
@@ -425,7 +438,7 @@ export async function runPlanVerification(input: PlanVerificationInput): Promise
     return finish({
       kind: 'verdict',
       verdict: mapped,
-      outcome: resolveVerificationOutcome(mapped, input.items),
+      outcome: resolveVerificationOutcome(mapped as { overall: string; items: Array<{ id: string; passed: boolean }> }, input.items),
       ...(input.model ? { model: input.model } : {}),
     })
   }

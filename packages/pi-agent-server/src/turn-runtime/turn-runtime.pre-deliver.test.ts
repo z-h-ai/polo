@@ -3,6 +3,8 @@ import { TURN_RUNTIME_FLAGS } from '../../../shared/src/turn-runtime-flags.ts';
 import type { AgentMessage } from '@mariozechner/pi-agent-core';
 import { realTurnClock, type TurnClock } from './turn-state-machine.ts';
 import { TURN_REMINDER_CUSTOM_TYPE } from './reminders.ts';
+import { createTurnOutputState, noteSuccessfulRead, noteSuccessfulWrite, substantialOutputMet } from '../../../shared/src/agent/delegate/turn-output.ts';
+import { resolveDelegateRuntimeParams } from '../../../shared/src/agent/delegate/runtime-params.ts';
 
 /**
  * POO-534 — the pre-delivery check parking point (出场② 的新停泊点,
@@ -358,11 +360,20 @@ describe('POO-534 — the pre-delivery parking point (plan §3.6)', () => {
     const messageEnds = assistantEndsOf(events);
     expect(messageEnds).toHaveLength(1);
     expect((messageEnds[0]!.message as FakeMessage).content).toEqual([{ type: 'text', text: 'draft onedraft one fixed' }]);
-    expect(reminderKinds(reminders)).toEqual(['pre-deliver-failed']);
-    const reminderMessage = reminders[0]!.message;
-    expect(reminderMessage.display).toBe(false);
-    expect(reminderMessage.customType).toBe(TURN_REMINDER_CUSTOM_TYPE);
-    expect(reminderMessage.content).toContain('- [not_done] the second section is missing (source: report.md)');
+    // 阻塞 4 裁决落点（FR-17）： TWO reminders — the round-1 fix reminder
+    // AND the final remaining-issues reminder (the model must state what
+    // remains unfixed in its reply; no third check runs).
+    expect(reminderKinds(reminders)).toEqual(['pre-deliver-failed', 'pre-deliver-failed']);
+    const firstReminder = reminders[0]!.message;
+    expect(firstReminder.display).toBe(false);
+    expect(firstReminder.customType).toBe(TURN_REMINDER_CUSTOM_TYPE);
+    expect(firstReminder.content).toContain('- [not_done] the second section is missing (source: report.md)');
+    expect(firstReminder.content).not.toContain('second and final check');
+    const finalReminder = reminders[1]!.message;
+    expect(finalReminder.display).toBe(false);
+    expect(finalReminder.content).toContain('- [not_done] the second section is missing (source: report.md)');
+    expect(finalReminder.content).toContain('This was the second and final check — it will NOT run again.');
+    expect(finalReminder.content).toContain('state plainly which of these problems remain unfixed');
     // FR-17: the second failure releases WITH the trace.
     expect(turnEndOf(events)).toMatchObject({ outcome: 'completed' });
     expect(turnEndOf(events)!.reasons).toContain('pre_deliver_check_failed');
@@ -503,10 +514,77 @@ describe('POO-534 — the pre-delivery parking point (plan §3.6)', () => {
 // The gates that keep the turn at the 现状 (NP-15～17, 互斥, 旗标).
 // ---------------------------------------------------------------------------
 
-describe('POO-534 — the pre-delivery gates (no threshold / plan loop / flag)', () => {
+describe('POO-534 — the pre-delivery gates (no threshold / plan loop / flag / autoContinue)', () => {
   const singleStop = (): ScriptedRun[] => [
     { assistant: [assistantMessage({ text: 'a short answer', id: 'seg-1' })] },
   ];
+
+  /**
+   * 阻塞 2 的真实门槛计算：the tracker state is built by the SAME shared
+   * pure accounting the worker wrapper feeds (turn-output.ts) — no injected
+   * `preDeliverActive:false`. Three NP-15～17 shapes:
+   *  - a small one-line Edit to a ≥4KB file (the on-disk size no longer
+   *    counts — NP-16 stays below the threshold);
+   *  - a substantial Edit (new text ≥ threshold);
+   *  - a brand-new substantial Write.
+   */
+  function trackedHarness(options: { edits?: Array<{ toolName: string; args: Record<string, unknown>; isError?: boolean }>; reads?: number; generateApp?: boolean }): {
+    env: PreDeliverHarness
+    verifyRequests: PreDeliverHarness['verifyRequests']
+  } {
+    const state = createTurnOutputState();
+    for (const edit of options.edits ?? []) {
+      if (edit.isError) continue;
+      noteSuccessfulWrite(state, edit.toolName, edit.args);
+    }
+    for (let index = 0; index < options.reads ?? 0; index++) {
+      noteSuccessfulRead(state, 'Read', { file_path: `/ws/read-${index}.md` });
+    }
+    if (options.generateApp) state.generateAppCalled = true;
+    const { env } = makePreDeliverHarness();
+    env.preDeliver.preDeliverActive = () => substantialOutputMet(state, resolveDelegateRuntimeParams().substantialOutputMinBytes);
+    env.preDeliver.writtenPaths = () => [...state.writtenPaths];
+    return { env, verifyRequests: env.verifyRequests };
+  }
+
+  it('NP-16（真实计算）: a ≥4KB file with a ONE-LINE edit stays below the threshold — no parking, no request', async () => {
+    const bigExisting = 'x'.repeat(6_000);
+    const { env, verifyRequests } = trackedHarness({
+      edits: [{ toolName: 'Edit', args: { file_path: '/ws/big.md', old_string: 'a', new_string: 'b' } }],
+    });
+    expect(env.preDeliver.preDeliverActive()).toBe(false); // 本回合写入字节 = 1，盘上 6KB 不计
+    const { session, reminders } = scriptedSession(singleStop());
+    const { runtime, events } = harness(session, env);
+    await runtime.run();
+
+    expect(verifyRequests).toHaveLength(0);
+    expect(reminders).toHaveLength(0);
+    expect(statusesOf(events, 'verifying')).toHaveLength(0);
+    expect(turnEndOf(events)).toMatchObject({ outcome: 'completed' });
+  });
+
+  it('NP-15～17（真实计算）: a substantial Edit / a brand-new Write crosses the threshold — the parking fires', async () => {
+    {
+      const { env, verifyRequests } = trackedHarness({
+        edits: [{ toolName: 'Edit', args: { file_path: '/ws/report.md', old_string: 'a', new_string: 'c'.repeat(5_000) } }],
+      });
+      expect(env.preDeliver.preDeliverActive()).toBe(true);
+      const { session } = scriptedSession(singleStop());
+      const { runtime } = harness(session, env);
+      await runtime.run();
+      expect(verifyRequests).toHaveLength(1);
+    }
+    {
+      const { env, verifyRequests } = trackedHarness({
+        edits: [{ toolName: 'Write', args: { file_path: '/ws/new.md', content: 'c'.repeat(5_000) } }],
+      });
+      expect(env.preDeliver.preDeliverActive()).toBe(true);
+      const { session } = scriptedSession(singleStop());
+      const { runtime } = harness(session, env);
+      await runtime.run();
+      expect(verifyRequests).toHaveLength(1);
+    }
+  });
 
   it('NP-15～17: below the threshold the turn ends exactly like the现状 — no request, no hold', async () => {
     const { env, setActive, setWrittenPaths } = makePreDeliverHarness();
@@ -540,60 +618,141 @@ describe('POO-534 — the pre-delivery gates (no threshold / plan loop / flag)',
     expect(turnEndOf(events)).toMatchObject({ outcome: 'completed' });
   });
 
-  it('flag off (preDeliverCheck=false): byte-for-byte the现状, threshold or not', async () => {
-    const buildEvents = (thresholdMet: boolean): Array<Record<string, unknown>> => {
-      const { env, setActive, setWrittenPaths } = makePreDeliverHarness();
-      setActive(thresholdMet);
-      setWrittenPaths(thresholdMet ? ['/tmp/report.md'] : []);
-      flags.preDeliverCheck = false;
-      const { session } = scriptedSession([
-        {
-          deltas: [deltaEvent('seg-1', 'a short '), deltaEvent('seg-1', 'answer')],
-          assistant: [assistantMessage({ text: 'a short answer', id: 'seg-1' })],
-        },
-      ]);
-      const { runtime, events } = harness(session, env);
-      void runtime.run();
-      return events;
-    };
-
-    const offWithThreshold = buildEvents(true);
-    const offWithoutThreshold = buildEvents(false);
-    // Both runs are byte-for-byte identical — the flag OFF is the现状,
-    // threshold state is irrelevant when the parking is disarmed.
-    expect(JSON.stringify(offWithThreshold)).toBe(JSON.stringify(offWithoutThreshold));
-    // And the wire never saw a request.
-    // (fresh harness per build — verify via a third run with an explicit probe)
+  it('阻塞 5: autoContinue=false → the parking never fires (the order contract needs the merge machinery)', async () => {
     const { env, setActive, setWrittenPaths } = makePreDeliverHarness();
     setActive(true);
     setWrittenPaths(['/tmp/report.md']);
-    flags.preDeliverCheck = false;
-    const { session } = scriptedSession(singleStop());
+    flags.autoContinue = false;
+    const { session, reminders } = scriptedSession(singleStop());
     const { runtime, events } = harness(session, env);
     await runtime.run();
+
     expect(env.verifyRequests).toHaveLength(0);
+    expect(reminders).toHaveLength(0);
     expect(statusesOf(events, 'verifying')).toHaveLength(0);
+    expect(turnEndOf(events)).toMatchObject({ outcome: 'completed' });
+    // The turn_end went out (live flow — no auto-continue holding).
+    expect(events.some(event => event.type === 'turn_end')).toBe(true);
   });
 
-  it('threshold met + flag ON still matches the现状 event SEQUENCE for deltas (H1 byte-parity with flag off)', async () => {
-    const runWith = (flagOn: boolean): Array<Record<string, unknown>> => {
-      const { env, setActive, setWrittenPaths, setResponse } = makePreDeliverHarness();
+  it('阻塞 6（真 diff）: flag ON (check passes) vs a BASELINE with no preDeliver deps — the ONLY event difference is the added verifying status', async () => {
+    const scripted = (): ScriptedRun[] => [
+      {
+        deltas: [deltaEvent('seg-1', 'the report')],
+        assistant: [assistantMessage({ text: 'the report', id: 'seg-1' })],
+      },
+    ];
+    // Baseline: the SAME runtime, NO preDeliver deps (the parking is inert —
+    // exactly the现状 wiring for sessions without the feature).
+    const baselineEvents = (): Array<Record<string, unknown>> => {
+      const { session } = scriptedSession(scripted());
+      const events: Array<Record<string, unknown>> = [];
+      const runtime = createTurnRuntime({
+        session,
+        turnId: 'diff-turn',
+        userMessage: 'hello',
+        emitEvent: event => events.push(event),
+        forwardEvent: event => events.push(event as unknown as Record<string, unknown>),
+        emitError: () => { },
+        reserveTokens: () => 16_384,
+        compactionChain: { run: async operation => operation() },
+        params: {
+          firstEventTimeoutMs: 30_000, streamIdleTimeoutMs: 600_000, compactResendStartTimeoutMs: 10_000,
+          drainDeadlineMs: 10_000, compactionDeadlineMs: 300_000, planVerifyTimeoutMs: 300_000, preDeliverVerifyTimeoutMs: 300_000,
+        },
+        clock: fakeClock(),
+        debug: () => { },
+      });
+      session.subscribe(event => {
+        if (runtime.observe(event as never)) events.push(event as Record<string, unknown>);
+      });
+      return runtime.run().then(() => events);
+    };
+    const withCheckEvents = async (): Promise<Array<Record<string, unknown>>> => {
+      const { env, setActive, setWrittenPaths, setResponse } = makePreDeliverHarness('diff-turn');
       setActive(true);
       setWrittenPaths(['/tmp/report.md']);
       setResponse({ ok: true, verdict: PASS_VERDICT });
-      flags.preDeliverCheck = flagOn;
-      const { session } = scriptedSession([
-        {
-          deltas: [deltaEvent('seg-1', 'the '), deltaEvent('seg-1', 'report')],
-          assistant: [assistantMessage({ text: 'the report', id: 'seg-1' })],
-        },
-      ]);
+      const { session } = scriptedSession(scripted());
       const { runtime, events } = harness(session, env);
-      void runtime.run();
-      return events.filter(event => event.type === 'message_update');
+      await runtime.run();
+      return events;
     };
-    // The body deltas are byte-identical whether the check parked the
-    // boundaries or not — 正文增量照常转发 is the H1 assertion.
-    expect(JSON.stringify(runWith(true))).toBe(JSON.stringify(runWith(false)));
+
+    const baseline = await baselineEvents();
+    const withCheck = await withCheckEvents();
+    // 阻塞 6: the ONLY event-sequence difference is the added verifying
+    // status (inserted after message_start) plus the release machinery's
+    // pi_turn_anchor — in PRODUCTION the baseline carries the same anchor
+    // (handleSessionEvent emits it after every assistant message_end; the
+    // scripted fixture does not), so the anchor is the hold path's faithful
+    // substitute, not an extra. Skeleton comparison:
+    const skeleton = (events: Array<Record<string, unknown>>): string[] =>
+      events.map(event => (event.type === 'polo_turn_status' ? `status:${event.phase}` : String(event.type)));
+    expect(skeleton(baseline)).toEqual(['agent_start', 'turn_start', 'message_update', 'message_start', 'message_end', 'turn_end', 'polo_turn_end', 'agent_end']);
+    expect(skeleton(withCheck)).toEqual(['agent_start', 'turn_start', 'message_update', 'message_start', 'status:verifying', 'message_end', 'pi_turn_anchor', 'turn_end', 'polo_turn_end', 'agent_end']);
+    // The HELD reply's released message_end is byte-identical in CONTENT to
+    // the baseline's live message_end (verbatim-equivalent release, H1).
+    const baselineEnd = baseline.find(event => event.type === 'message_end') as { message: FakeMessage };
+    const withCheckEnd = withCheck.find(event => event.type === 'message_end') as { message: FakeMessage };
+    expect(JSON.stringify(withCheckEnd.message)).toBe(JSON.stringify(baselineEnd.message));
+    // The body deltas are identical on both runs, and each precedes its
+    // run's terminal (nothing buffered away).
+    const baselineDeltas = baseline.filter(event => event.type === 'message_update');
+    const withCheckDeltas = withCheck.filter(event => event.type === 'message_update');
+    expect(JSON.stringify(withCheckDeltas)).toBe(JSON.stringify(baselineDeltas));
+    expect(withCheckDeltas.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('阻塞 6: the body deltas reach the main process BEFORE the check request (H1 + ordering)', async () => {
+    const { env, setActive, setWrittenPaths, setResponse } = makePreDeliverHarness();
+    setActive(true);
+    setWrittenPaths(['/tmp/report.md']);
+    setResponse({ ok: true, verdict: PASS_VERDICT });
+    const { session } = scriptedSession([
+      {
+        deltas: [deltaEvent('seg-1', 'the '), deltaEvent('seg-1', 'report')],
+        assistant: [assistantMessage({ text: 'the report', id: 'seg-1' })],
+      },
+    ]);
+    const { runtime, events } = harness(session, env);
+    await runtime.run();
+
+    const firstDeltaIndex = events.findIndex(event => event.type === 'message_update');
+    const requestIndex = env.verifyRequests.length; // requests recorded only when the wire fired
+    expect(firstDeltaIndex).toBeGreaterThanOrEqual(0);
+    expect(requestIndex).toBe(1);
+    const deltaIsBeforeTerminal = events.findIndex(event => event.type === 'polo_turn_end') > firstDeltaIndex;
+    expect(deltaIsBeforeTerminal).toBe(true);
+    // The deltas were forwarded BEFORE the verifying status (live, not buffered).
+    const verifyingIndex = events.findIndex(event => event.type === 'polo_turn_status' && event.phase === 'verifying');
+    expect(verifyingIndex).toBeGreaterThan(firstDeltaIndex);
+  });
+
+  it('建议 7: a length 续写 merge captures the final stop — the completed exit STILL parks (the check is not bypassed)', async () => {
+    const { env, setActive, setWrittenPaths, setResponse } = makePreDeliverHarness();
+    setActive(true);
+    setWrittenPaths(['/tmp/report.md']);
+    setResponse({ ok: true, verdict: PASS_VERDICT });
+    const { session, reminders } = scriptedSession([
+      // Run 1: a length stop with body text (the continuation candidate —
+      // parked as a length candidate, then recovered via the hidden reminder).
+      { assistant: [assistantMessage({ text: 'first part ', stopReason: 'length', id: 'seg-1' })] },
+      // Run 2 (after the continuation reminder): the final autonomous stop —
+      // captured by the ACTIVE MERGE, never seen by the hold gate.
+      { assistant: [assistantMessage({ text: 'and the final part', id: 'seg-2' })] },
+    ]);
+    const { runtime, events } = harness(session, env);
+    await runtime.run();
+
+    // The check RAN (建议 7: the merge-eligibility arm) and the merged reply
+    // released as ONE message_end after the pass.
+    expect(env.verifyRequests).toHaveLength(1);
+    expect(reminderKinds(reminders)).toEqual(['continue']);
+    const messageEnds = assistantEndsOf(events);
+    expect(messageEnds).toHaveLength(1);
+    expect((messageEnds[0]!.message as FakeMessage).content).toEqual([{ type: 'text', text: 'first part and the final part' }]);
+    expect(statusesOf(events, 'verifying')).toHaveLength(1);
+    expect(turnEndOf(events)).toMatchObject({ outcome: 'completed' });
   });
 });

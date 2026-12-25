@@ -381,10 +381,9 @@ describe('POO-481 U5 — strict parse through the SHARED resolveVerificationOutc
 // POO-534 (plan §3.6) — the 出场② check-brain executor REPLACES the no-tools
 // query when the SessionManager supplies `runCheckBrain`. 材料不变 (the SAME
 // assembly, ＋用户原话); the verdict maps back to the `{overall, items,
-// summary}` shape so the worker's wire contract is untouched; a skipped
-// check answers a PASSED verdict (FR-18: 「这次没核」回复里不提); a brain
-// failure surfaces as the error ruling (ok:false — the worker sends the
-// self-check reminder).
+// summary}` shape so the worker's wire contract is untouched. 裁决 B（二轮）：
+// skip 与 error 同一口径 — 都走 error ruling（worker 发 plan-verify-error
+// 自查提醒），不再伪造全过 verdict；executor 返回 undefined → 回退 queryLlm。
 // ---------------------------------------------------------------------------
 
 describe('POO-534 — the check-brain executor (查询换成核对脑子)', () => {
@@ -444,24 +443,51 @@ describe('POO-534 — the check-brain executor (查询换成核对脑子)', () =
     expect(run.outcome).toEqual({ kind: 'passed' })
   })
 
-  it('a verdict without the plan shape (missing items) surfaces unparseable', async () => {
+  it('a verdict without the plan shape (missing items) resolves the strict-structure ERROR outcome (the SessionManager mapper rejects it upstream; this layer records the honest outcome)', async () => {
     const run = await runPlanVerification(baseInput({
       runCheckBrain: async () => ({ kind: 'verdict', verdict: { overall: 'passed' } as Record<string, unknown>, status: 'completed', durationMs: 5 }),
     }))
-    expect(run).toMatchObject({ kind: 'error', phase: 'unparseable' })
+    expect(run.kind).toBe('verdict')
+    if (run.kind !== 'verdict') return
+    expect(run.outcome).toEqual({ kind: 'error' })
   })
 
-  it('a skipped check (budget / no time) answers a PASSED verdict — FR-18 「这次没核」回复里不提', async () => {
+  it('裁决 B: a skipped check (budget / no time) surfaces the ERROR ruling — the worker sends the plan-verify-error self-check reminder (no faked passed)', async () => {
     const run = await runPlanVerification(baseInput({
       runCheckBrain: async () => ({ kind: 'skipped', skip: 'budget', message: 'budget exhausted', durationMs: 0 }),
     }))
+    expect(run).toMatchObject({ kind: 'error', phase: 'query_failed' })
+    if (run.kind !== 'error') return
+    expect(run.error).toContain('skipped (budget)')
+  })
+
+  it('裁决 B: an executor that returns undefined (底座中途不可用) falls back to the no-tools query', async () => {
+    const queries: Array<{ request: unknown; options: unknown }> = []
+    let brainCalls = 0
+    const run = await runPlanVerification(baseInput({
+      runCheckBrain: async () => {
+        brainCalls += 1
+        return undefined
+      },
+      queryLlm: scriptedQuery('{"overall":"passed","items":[{"id":"t1","passed":true},{"id":"t2","passed":true}],"summary":"ok"}', queries),
+    }))
+    expect(brainCalls).toBe(1)
+    expect(queries).toHaveLength(1)
     expect(run.kind).toBe('verdict')
     if (run.kind !== 'verdict') return
     expect(run.outcome).toEqual({ kind: 'passed' })
-    const verdict = run.verdict as { overall: string; items: Array<{ id: string; passed: boolean }>; summary: string }
-    expect(verdict.overall).toBe('passed')
-    expect(verdict.items).toEqual([{ id: 't1', passed: true }, { id: 't2', passed: true }])
-    expect(verdict.summary).toContain('skipped')
+  })
+
+  it('裁决 B: checkWaitMs (the caller-resolved worker planVerifyTimeoutMs) rides the executor call — not the hardcoded janitor', async () => {
+    const waits: number[] = []
+    await runPlanVerification(baseInput({
+      checkWaitMs: 120_000,
+      runCheckBrain: async (_task, waitMs) => {
+        waits.push(waitMs)
+        return { kind: 'skipped', skip: 'no_time', message: 'window not positive', durationMs: 0 }
+      },
+    }))
+    expect(waits).toEqual([120_000])
   })
 
   it('a brain failure (timeout / dispatch error) surfaces as the error ruling (worker sends the self-check reminder)', async () => {

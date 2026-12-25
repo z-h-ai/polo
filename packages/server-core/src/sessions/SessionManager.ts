@@ -19,7 +19,9 @@ import { createDelegateCoordinator, type DelegateCoordinator } from './delegate-
 // POO-534 出场② 的编排（pre-deliver-check.ts）。
 import {
   buildPreDeliverCheckPrompt,
+  mapPlanCheckVerdict,
   mapPreDeliverCheckVerdict,
+  resolvePreDeliverCheckWord,
   runPreDeliverCheckBrain,
   type CheckBrainRun,
 } from './pre-deliver-check'
@@ -3315,6 +3317,15 @@ export class SessionManager implements ISessionManager {
           waitMs: input.waitMs,
           signal: input.signal,
           round: input.round,
+          // 建议 8/14：goal verdict 的词表是 passed | not_satisfied——映射
+          // 校验（宽容口径、失败不落话确记录）在这里统一。
+          mapVerdict: (verdict) => {
+            const overall = (verdict as { overall?: unknown }).overall
+            if (overall !== 'passed' && overall !== 'not_satisfied') {
+              return { ok: false as const, error: 'goal verification answer was not the required JSON verdict' }
+            }
+            return { ok: true as const, overall }
+          },
         }) ?? undefined
       },
     }
@@ -3391,13 +3402,15 @@ export class SessionManager implements ISessionManager {
    * abort `managed.planVerify.controller`; this method answers ONLY when the
    * run settles un-aborted. A cancelled or timed-out run responds NOTHING —
    * the worker's abort path finalizes the turn; an ok:false born from a
-   * cancel would read as a verification error (→ 按通过) and mark the list
+   * cancel would read as a verification error (POO-534: → the worker's
+   * self-check reminder) and mark the list
    * completed on a turn the user just stopped.
    *
    * Error ruling (plan §3 ①): a failed query, an abnormal query, an
    * unparseable verdict, a strict-parse `error` outcome or a missing
-   * agent/list answers `ok:false` with the error text — the worker treats it
-   * as PASSED (按通过处理) — and the attempt lands on the `plan_verify` diag
+   * agent/list answers `ok:false` with the error text - POO-534: the worker
+   * responds by sending the `plan-verify-error` self-check reminder (NOT
+   * 按通过 any more) - and the attempt lands on the `plan_verify` diag
    * family plus the session log (trace).
    */
   private async runPlanVerifyAndRespond(
@@ -3430,7 +3443,7 @@ export class SessionManager implements ISessionManager {
     // The worker never asks without a live list; a missing one is a main-side
     // regression — answer the error ruling (never a fabricated verdict).
     if (!plan || plan.items.length === 0) {
-      sessionLog.warn(`[plan] verify ${requestId}: no live list — answering the error ruling (treated as passed)`)
+      sessionLog.warn(`[plan] verify ${requestId}: no live list — answering the error ruling (the worker sends the self-check reminder)`)
       writeDiagEvent({ event: 'plan_verify', ok: false, outcome: 'no_list', errorSummary: 'no live plan list' })
       agent?.respondPlanVerify?.({ requestId, ok: false, error: 'no live plan list' })
       return
@@ -3488,6 +3501,9 @@ export class SessionManager implements ISessionManager {
       const checkTurnId = `turn-${managed.processingGeneration}`
       const checkRound = Number.parseInt(requestId.match(/plan-verify-(\d+)$/)?.[1] ?? '1', 10) || 1
       const useCheckBrain = this.checkBrainAvailableFor(managed)
+      // 裁决 B：waitMs 接 worker 被覆盖后的实际 planVerifyTimeoutMs（同一
+      // env 解析；CLI worker 剥环境时两侧同为默认值）。
+      const planWaitMs = this.workerPlanVerifyTimeoutMs()
       const run = await runPlanVerification({
         objective: plan.objective,
         items: plan.items,
@@ -3495,19 +3511,31 @@ export class SessionManager implements ISessionManager {
         writtenPaths: materialWrittenPaths,
         replyExcerpt,
         ...(turnUserMessage !== undefined ? { userMessage: turnUserMessage } : {}),
+        ...(useCheckBrain ? { checkWaitMs: planWaitMs } : {}),
         model: managed.model ?? agent.getModel() ?? undefined,
         ...(useCheckBrain
           ? {
               // The prompt (材料沿用现有＋用户原话) is assembled inside
-              // runPlanVerification and handed over as `task`.
-              runCheckBrain: (task, waitMs, signal) => this.runCheckBrainForSession(managed, {
-                turnId: checkTurnId,
-                title: '计划核验',
-                task,
-                waitMs,
-                signal,
-                round: checkRound,
-              }) as Promise<CheckBrainRun>,
+              // runPlanVerification and handed over as `task`. 建议 15：
+              // executor 返回 undefined（底座中途不可用）→ runPlanVerification
+              // 显式回退 queryLlm——不再 `as Promise<CheckBrainRun>` 硬转。
+              runCheckBrain: async (task, waitMs, signal) => {
+                const run = await this.runCheckBrainForSession(managed, {
+                  turnId: checkTurnId,
+                  title: '计划核验',
+                  task,
+                  waitMs,
+                  signal,
+                  round: checkRound,
+                  fr17Rounds: false, // 计划核验的两轮由 verificationFailures 管
+                  mapVerdict: (verdict) => {
+                    const mappedPlan = mapPlanCheckVerdict(verdict)
+                    if (!mappedPlan) return { ok: false as const, error: 'plan verification answer was not the required JSON verdict' }
+                    return { ok: true as const, overall: mappedPlan.overall }
+                  },
+                })
+                return run ?? undefined
+              },
             }
           : {}),
         queryLlm: (request, options) => agent.queryLlm(request, options),
@@ -3630,9 +3658,11 @@ export class SessionManager implements ISessionManager {
       })
     }
 
-    // 有活跃 Goal → 本轮由目标核验负责（plan §3.6 的分工），放行。
-    if (managed.goal && (managed.goal.status === 'active' || managed.goal.status === 'verifying')) {
-      sessionLog.info(`[pre-deliver] verify ${requestId}: an active Goal covers this turn — releasing without a second check`)
+    // 有**待定候选核验**的 Goal（verifying）→ 本轮由目标核验负责（plan
+    // §3.6 的分工；裁决 A 收窄：目标核验只在有待定候选时跑——`active` 而
+    // 无候选的中间回合两种核对都没有，新停泊点接管），放行。
+    if (managed.goal && managed.goal.status === 'verifying') {
+      sessionLog.info(`[pre-deliver] verify ${requestId}: a Goal verification (verifying) covers this turn — releasing without a second check`)
       writeDiagEvent({ event: 'pre_deliver_verify', ok: true, outcome: 'skipped_goal', durationMs: 0 })
       respondSkipped('goal_active', 'this turn\'s verification is covered by the active Goal check')
       return
@@ -3668,6 +3698,15 @@ export class SessionManager implements ISessionManager {
         waitMs,
         signal: controller.signal,
         round,
+        // FR-17：第二次停泊仍不过 → 记录 'failed'（放行）。
+        fr17Rounds: round >= 2,
+        // 建议 8：宽容映射＋failed 必带 issues；映射后的规范化 verdict
+        // （issues 跳过坏条目后的形状）直接回 worker。
+        mapVerdict: (verdict) => {
+          const mappedPreDeliver = mapPreDeliverCheckVerdict(verdict)
+          if (!mappedPreDeliver) return { ok: false as const, error: 'pre-delivery check verdict was invalid (unrecognizable overall, or failed with no usable issues)' }
+          return { ok: true as const, overall: mappedPreDeliver.overall, value: mappedPreDeliver }
+        },
       })
       if (!run) {
         // Availability flipped between the gate and here (policy resync).
@@ -3681,12 +3720,9 @@ export class SessionManager implements ISessionManager {
       }
       const durationMs = Math.round(performance.now() - startedAt)
       if (run.kind === 'verdict') {
-        const verdict = mapPreDeliverCheckVerdict(run.verdict)
-        if (!verdict) {
-          agent.respondPreDeliverVerify?.({ requestId, ok: false, error: 'pre-delivery check answer was not the required verdict JSON' })
-          writeDiagEvent({ event: 'pre_deliver_verify', ok: false, outcome: 'unparseable', durationMs })
-          return
-        }
+        // 建议 8：映射与校验已在 runCheckBrainForSession 统一完成——这里的
+        // verdict 是规范化后的形状（worker 侧宽容口径同源），直接应答。
+        const verdict = run.verdict as { overall: 'passed' | 'failed'; issues: Array<{ kind: 'not_done' | 'mismatch'; detail: string; sources?: string[] }>; summary: string }
         agent.respondPreDeliverVerify?.({ requestId, ok: true, verdict })
         writeDiagEvent({
           event: 'pre_deliver_verify',
@@ -5270,6 +5306,20 @@ export class SessionManager implements ISessionManager {
       waitMs: number
       signal: AbortSignal
       round: number
+      /**
+       * 建议 8（阻塞 8 主进程侧）：verdict 的映射与校验统一在这里做——
+       * 宽容（坏 issue 条目跳过，不整体丢弃）；`failed` 必须至少带一条
+       * issue（零条 → ok:false，worker 放行且**不落话确记录**）。映射成功
+       * 才写 delegate-log 的话确行（旧行为：记录先写 not_passed、worker 却
+       * 拿到 ok:false——两侧宽严不一的问题根因）。
+       */
+      mapVerdict: (verdict: Record<string, unknown>) => { ok: true; overall: 'passed' | 'failed' | 'not_satisfied'; value?: unknown } | { ok: false; error: string }
+      /**
+       * FR-17 的两轮词表只属于新停泊点：true（且映射为 failed）→ 记录
+       * 'failed'；否则 'not_passed'（计划核验的两轮由 verificationFailures
+       * 管，目标核验由 receipt 管）。
+       */
+      fr17Rounds?: boolean
     },
   ): Promise<CheckBrainRun> | undefined {
     const runtime = this.delegateCheckRuntimes.get(managed.id)
@@ -5301,39 +5351,40 @@ export class SessionManager implements ISessionManager {
         timestamp: Date.now(),
       })
     }
+    const writeVerdictRecord = (runId: string, startedAt: number, durationMs: number, preDeliverCheck: 'passed' | 'not_passed' | 'failed', summary: string): void => {
+      runtime.coordinator.appendLogEntry({
+        v: 1,
+        delegateId: runId,
+        sessionId: managed.id,
+        turnId: input.turnId,
+        parentToolUseId,
+        kind: 'pre_deliver_check',
+        title: input.title,
+        taskSummary: summarizeForLog(input.task, DELEGATE_TASK_SUMMARY_CHARS),
+        tierRequested: 'gatekeeper',
+        tierResolved: 'gatekeeper',
+        upgrade: false,
+        status: 'completed',
+        preDeliverCheck,
+        returnSummary: summarizeForLog(summary, DELEGATE_RETURN_SUMMARY_CHARS),
+        startedAt,
+        durationMs,
+      })
+    }
     const promise = runPreDeliverCheckBrain({
       deps: {
         sessionId: managed.id,
         turnId: input.turnId,
         parentToolUseId,
         dispatch: (raw, ctx) => runtime.coordinator.dispatch(raw, ctx),
-        cancelRun: (runId, reason) => runtime.coordinator.cancel(runId, reason),
-        appendVerdictRecord: (e) => runtime.coordinator.appendLogEntry({
-          v: 1,
-          delegateId: e.runId,
-          sessionId: e.sessionId,
-          turnId: e.turnId,
-          parentToolUseId: e.parentToolUseId,
-          kind: 'pre_deliver_check',
-          title: input.title,
-          taskSummary: summarizeForLog(input.task, DELEGATE_TASK_SUMMARY_CHARS),
-          tierRequested: 'gatekeeper',
-          tierResolved: 'gatekeeper',
-          upgrade: false,
-          status: 'completed',
-          // preDeliverCheck 词表由编排层映射（passed / not_passed / failed——
-          // FR-17 的两轮失败按 round 判定）。
-          preDeliverCheck: e.preDeliverCheck,
-          returnSummary: summarizeForLog(e.summary, DELEGATE_RETURN_SUMMARY_CHARS),
-          startedAt: e.startedAt,
-          durationMs: e.durationMs,
-        }),
+        cancelRun: (runId, reason, code) => runtime.coordinator.cancel(runId, reason, code),
+        checkBudgetGate: () => runtime.coordinator.checkBudgetGate(),
         appendSkippedRecord: (e) => runtime.coordinator.appendLogEntry({
           v: 1,
           delegateId: e.runId,
-          sessionId: e.sessionId,
-          turnId: e.turnId,
-          parentToolUseId: e.parentToolUseId,
+          sessionId: managed.id,
+          turnId: input.turnId,
+          parentToolUseId,
           kind: 'pre_deliver_check',
           title: input.title,
           status: 'cancelled',
@@ -5346,9 +5397,7 @@ export class SessionManager implements ISessionManager {
           },
         }),
       },
-      policy: runtime.policy,
       params: runtime.params,
-      budget: runtime.budget,
       now: () => Date.now(),
       task: input.task,
       title: input.title,
@@ -5359,9 +5408,30 @@ export class SessionManager implements ISessionManager {
     return promise.then(
       run => {
         if (run.kind === 'verdict') {
-          const overall = (run.verdict as { overall?: unknown }).overall
-          finalizeParent(JSON.stringify({ check: 'pre_deliver_check', overall: overall === 'failed' ? 'failed' : 'passed' }), false)
-        } else if (run.kind === 'skipped') {
+          const mapped = input.mapVerdict(run.verdict)
+          if (!mapped.ok) {
+            // 建议 8：校验失败的 verdict → error（worker 放行），话确记录
+            // 不落（旧行为的「记录与交回不一致」在这里消除）。
+            finalizeParent(JSON.stringify({ check: 'pre_deliver_check', error: mapped.error.slice(0, 200) }), true)
+            return { kind: 'error', error: mapped.error, durationMs: run.durationMs } as CheckBrainRun
+          }
+          // 话确记录（映射成功才落）：passed → 'passed'；FR-17 最后一轮的
+          // failed → 'failed'；其余不过 → 'not_passed'（含 not_satisfied）。
+          const preDeliverCheck = resolvePreDeliverCheckWord(mapped.overall, input.fr17Rounds === true)
+          writeVerdictRecord(
+            `pre-deliver-check-verdict-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+            Date.now() - Math.round(run.durationMs),
+            run.durationMs,
+            preDeliverCheck,
+            mapped.overall === 'passed' ? 'pre-delivery check passed' : `pre-delivery check found problems (${mapped.overall})`,
+          )
+          finalizeParent(JSON.stringify({ check: 'pre_deliver_check', overall: mapped.overall === 'failed' ? 'failed' : mapped.overall === 'passed' ? 'passed' : 'not_satisfied' }), false)
+          if (mapped.value !== undefined) {
+            return { ...run, verdict: mapped.value } as CheckBrainRun
+          }
+          return run
+        }
+        if (run.kind === 'skipped') {
           finalizeParent(JSON.stringify({ check: 'pre_deliver_check', skipped: run.skip }), false)
         } else {
           finalizeParent(JSON.stringify({ check: 'pre_deliver_check', error: run.error.slice(0, 200) }), true)
@@ -5373,6 +5443,28 @@ export class SessionManager implements ISessionManager {
         throw error
       },
     )
+  }
+
+  /**
+   * POO-534 裁决 B：resolve the worker-side `planVerifyTimeoutMs` from the
+   * SAME `POLO_TURN_RUNTIME_PARAMS` env the worker resolves (same validation:
+   * JSON object, known key, positive finite number; invalid/absent → the
+   * shipped default 300_000). The CLI worker strips the env
+   * (runtime-env.ts SAFE_RUNTIME_ENV_KEYS), where the default applies — the
+   * same value both sides. server-core cannot import the worker's params
+   * module (the turn-runtime-flags.ts boundary), so the key name + default
+   * are pinned by test (workerPlanVerifyTimeoutMs pins 300_000).
+   */
+  private workerPlanVerifyTimeoutMs(): number {
+    try {
+      const raw = process.env.POLO_TURN_RUNTIME_PARAMS
+      if (!raw) return 300_000
+      const parsed = JSON.parse(raw) as Record<string, unknown>
+      const value = parsed.planVerifyTimeoutMs
+      return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 300_000
+    } catch {
+      return 300_000
+    }
   }
 
   /**
@@ -17013,8 +17105,9 @@ export class SessionManager implements ISessionManager {
     // POO-481 U5 (plan §6 取消): abort the in-flight independent plan
     // verification WITH the turn — and answer NOTHING. A cancel is never a
     // verdict: an ok:false born here would read as a verification error on
-    // the worker (→ 按通过) and mark the list completed on a turn the user
-    // just stopped. The worker's own abort path gives up the verify wait.
+    // the worker (POO-534: → the self-check reminder) and mark the list
+    // completed on a turn the user just stopped. The worker's own abort path
+    // gives up the verify wait.
     if (managed.planVerify && !managed.planVerify.controller.signal.aborted) {
       managed.planVerify.controller.abort(new Error('plan verification cancelled'))
     }

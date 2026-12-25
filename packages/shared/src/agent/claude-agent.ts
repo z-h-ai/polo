@@ -611,42 +611,82 @@ export class ClaudeAgent extends BaseAgent {
   // POO-534 — 出场① 的系统兜底提示（Claude 通道）. The pure judgment
   // (judgeBatchDelegateNudge, shared with the Pi channel) fires at most
   // once per turn; the hint rides the PreToolUse hook's `additionalContext`
-  // (the same field the steer mechanism uses). Availability reads
-  // `runDelegate` — the SessionManager stamps it ONLY on an armed turn, so
-  // without the delegate base the nudge never fires (fail closed).
+  // (the same field the steer mechanism uses).
+  //
+  // 建议 12/13 修正：
+  //  - availability reads `isDelegateToolRegistered()` — the delegate tool's
+  //    REAL registration in this channel's toolset, NOT `runDelegate` (the
+  //    SessionManager stamps that on an armed turn even when the tool is not
+  //    in the Claude toolset — pointing the model at a nonexistent tool is
+  //    the bug). On THIS tree the Claude channel does not register
+  //    `delegate` (卡 5 wires it), so the nudge is structurally OFF here and
+  //    lights up automatically once card 5 registers the tool.
+  //  - `delegateCalled` is genuinely tracked from PreToolUse observations.
+  //  - read paths count ONLY `Read` (file reads; directory tools' arguments
+  //    do not inflate the count — same 口径 as the Pi channel). 已知局限：
+  //    the count happens at PreToolUse (pre-execution), so a DENIED Read
+  //    still counts — the Pi channel counts success-side only. 左限注记，
+  //    Claude 通道无结果侧钩子可用的现状下接受。
   // ------------------------------------------------------------------
   private batchNudgeReadPaths = new Set<string>();
+  private batchNudgeDelegateCalled = false;
   private batchNudgeFired = false;
 
   private resetBatchNudgeTracking(): void {
     this.batchNudgeReadPaths = new Set();
+    this.batchNudgeDelegateCalled = false;
     this.batchNudgeFired = false;
   }
 
+  /**
+   * Whether the `delegate` tool is REALLY registered for this session's
+   * toolset (the Claude channel spells session tools bare or with the
+   * session prefix). 卡 5 wires the registration; until then this is false
+   * and the nudge never fires here.
+   */
+  private isDelegateToolRegistered(): boolean {
+    const sources: Array<unknown> = [];
+    const fromConfig = (this.config as unknown as { sessionTools?: unknown }).sessionTools;
+    if (fromConfig !== undefined) sources.push(fromConfig);
+    const fromSelf = (this as unknown as { sessionToolNames?: unknown }).sessionToolNames;
+    if (fromSelf !== undefined) sources.push(fromSelf);
+    for (const source of sources) {
+      if (Array.isArray(source)) {
+        if (source.some(name => name === 'delegate' || name === 'mcp__session__delegate')) return true;
+      } else if (source && typeof (source as Set<string>).has === 'function') {
+        if ((source as Set<string>).has('delegate') || (source as Set<string>).has('mcp__session__delegate')) return true;
+      }
+    }
+    return false;
+  }
+
   /** The distinct read-path count feeds the shared judgment (batch threshold). */
-  private noteBatchNudgeRead(toolName: string, toolInput: Record<string, unknown>): void {
+  private noteBatchNudgeObservation(toolName: string, toolInput: Record<string, unknown>): void {
     const normalized = toolName.trim().toLowerCase();
+    if (normalized === 'delegate' || normalized === 'mcp__session__delegate') {
+      // 建议 12: a delegate call silences the nudge for the rest of the turn.
+      this.batchNudgeDelegateCalled = true;
+      return;
+    }
+    // 建议 13: ONLY file reads count (directory tools' path arguments do not).
+    if (normalized !== 'read') return;
     const path =
-      normalized === 'read'
-        ? (typeof toolInput.file_path === 'string' && toolInput.file_path) || (typeof toolInput.path === 'string' ? toolInput.path : undefined)
-        : normalized === 'grep' || normalized === 'glob' || normalized === 'ls'
-          ? (typeof toolInput.path === 'string' && toolInput.path) || undefined
-          : undefined;
-    if (path) this.batchNudgeReadPaths.add(path);
+      (typeof toolInput.file_path === 'string' && toolInput.file_path) || (typeof toolInput.path === 'string' ? toolInput.path : undefined);
+    if (path) this.batchNudgeReadPaths.add(path.replace(/\/+/g, '/').replace(/\/+$/, '').trim());
   }
 
   /**
    * The nudge for THIS PreToolUse call, or undefined. Mirrors the worker's
-   * maybeBatchDelegateNudge: read-tool results are the trigger moment, the
+   * maybeBatchDelegateNudge: read-tool calls are the trigger moment, the
    * batch threshold comes from the shared DELEGATE_RUNTIME parameter table.
    */
   private maybeBatchDelegateNudgeContext(toolName: string): string | undefined {
     const normalized = toolName.trim().toLowerCase();
-    if (normalized !== 'read' && normalized !== 'grep' && normalized !== 'glob' && normalized !== 'ls') return undefined;
+    if (normalized !== 'read') return undefined;
     const shouldNudge = judgeBatchDelegateNudge({
       distinctReadPaths: this.batchNudgeReadPaths.size,
-      delegateCalled: false, // Claude 通道首版不注册 delegate（卡 5 接线）——安全 fail-closed
-      delegateAvailable: this.runDelegate !== null,
+      delegateCalled: this.batchNudgeDelegateCalled,
+      delegateAvailable: this.isDelegateToolRegistered(),
       batchThreshold: resolveDelegateRuntimeParams().batchThreshold,
       alreadyNudged: this.batchNudgeFired,
     });
@@ -1719,9 +1759,9 @@ export class ClaudeAgent extends BaseAgent {
                   this.sessionStorage.owner === 'cli',
                 );
 
-              // POO-534 出场①: the read-path observation precedes the checks
-              // (the Nth read call's PreToolUse is the trigger moment).
-              this.noteBatchNudgeRead(input.tool_name, toolInput);
+              // POO-534 出场①: the observation precedes the checks (the Nth
+              // read call's PreToolUse is the trigger moment).
+              this.noteBatchNudgeObservation(input.tool_name, toolInput);
 
               // Build RTK context fresh per call so toggling the preference
               // takes effect without restart. `getRtkPath()` is cached per

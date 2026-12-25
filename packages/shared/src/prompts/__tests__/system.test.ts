@@ -395,6 +395,15 @@ describe('POO-534 换脑指引段 (delegate guidance)', () => {
     expect(prompt).not.toContain('## Delegate（换脑）')
     expect(prompt).not.toContain('tier "gatekeeper"')
     expect(prompt).not.toContain('tier "runner"')
+    // 阻塞 3 修正：call_llm 节的三处 delegate 指针也不出现——模型绝不能被
+    // 指向一个不存在的工具。
+    expect(prompt).not.toContain('use the `delegate` tool instead')
+    expect(prompt).not.toContain('`call_llm` vs `delegate`')
+    expect(prompt).not.toContain('- `delegate` = a fresh one-shot sub-brain')
+    // 旧语义（subagent / Task）写回。
+    expect(prompt).toContain('use the Task tool with subagents instead.')
+    expect(prompt).toContain('**`call_llm` vs Task (subagents):**')
+    expect(prompt).toContain('- Task = full agent with tools, multi-turn, expensive, sequential.')
   })
 
   it('任一档配置时整段出现：两种出场、三问定档一句话版、临时改档一句话', () => {

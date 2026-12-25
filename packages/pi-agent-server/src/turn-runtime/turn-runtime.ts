@@ -560,6 +560,12 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
   let pendingPreDeliver = false;
   let preDeliverRounds = 0;
   let preDeliverSeq = 0;
+  /**
+   * FR-17 的终局标记（阻塞 4）：第二轮仍不过的隐藏提醒发出后，回合**不再
+   * 停泊**（不做第三次核对；建议 7 的 merge 资格入口同样被它挡住）——模型
+   * 在最终回复里说明哪里没改好，回合照常完成。
+   */
+  let preDeliverExhausted = false;
   /** 「最多两轮」（plan §3.6 / Q5 的复核轮数口径）：每个停泊点一次核对。 */
   const PRE_DELIVER_MAX_ROUNDS = 2;
   /**
@@ -717,6 +723,11 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
    */
   function preDeliverHoldCandidate(message: Record<string, unknown>): boolean {
     if (!TURN_RUNTIME_FLAGS.preDeliverCheck) return false;
+    // 阻塞 5: the parking NEEDS the auto-continue merge machinery — without
+    // it the run-final turn_end forwards BEFORE the held message_end (the
+    // POO-480 P2-2 order contract breaks) and the "continuation" after the
+    // check has no carrier. The parking is structurally inert without it.
+    if (!TURN_RUNTIME_FLAGS.autoContinue) return false;
     if (planLoopActive()) return false;
     if (!deps.preDeliver || !deps.preDeliver.preDeliverActive()) return false;
     if (pendingSegment) return false;
@@ -1018,10 +1029,11 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
    * custom_message, `display:false`) and keeps the loop going — the model
    * re-checks every step itself and only keeps the confirmed ones. NOT
    * counted into `verificationFailures` (the diag reason still rides
-   * polo_turn_end.reasons). The loop stays bounded: the reminder's
-   * continuation round counts through the no-progress rounds like any other
-   * (a round without credited progress walks toward the no-progress stop),
-   * and a reminder-send failure finalizes 'error' inside sendPlanReminder.
+   * polo_turn_end.reasons). BOUNDED (see the comment in the body): an
+   * ALL-DONE list predicts 'verify' forever, so the reminders are capped at
+   * PLAN_VERIFY_ERROR_REMINDER_LIMIT (2) per turn; past the cap the turn
+   * falls back to the old release exit. A reminder-send failure finalizes
+   * 'error' inside sendPlanReminder.
    */
   async function sendPlanVerifyErrorReminder(): Promise<PlanExit> {
     // BOUND (本卡自审发现): an ALL-DONE list predicts 'verify' FOREVER
@@ -1255,9 +1267,14 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
    * Anything else (a skipped marker rides overall:'passed' — the SessionManager
    * answers skipped checks as a pass, FR-18) reads as NOT failed → release.
    */
-  function readPreDeliverVerdict(raw: unknown): { overall: 'passed' | 'failed'; issues: Array<{ kind: 'not_done' | 'mismatch'; detail: string; sources?: string[] }> } | undefined {
+  // 建议 8: LENIENT on both sides now — a malformed ISSUE entry is SKIPPED
+  // (never drops the whole verdict like the main process' old strict parse
+  // did); `summary` rides through into the reminder. A `failed` verdict with
+  // ZERO issues never happens on the wire: the main process answers ok:false
+  // for it (the main side validates the invariant BEFORE responding).
+  function readPreDeliverVerdict(raw: unknown): { overall: 'passed' | 'failed'; issues: Array<{ kind: 'not_done' | 'mismatch'; detail: string; sources?: string[] }>; summary?: string } | undefined {
     if (typeof raw !== 'object' || raw === null) return undefined;
-    const shaped = raw as { overall?: unknown; issues?: unknown };
+    const shaped = raw as { overall?: unknown; issues?: unknown; summary?: unknown };
     if (shaped.overall !== 'passed' && shaped.overall !== 'failed') return undefined;
     const issues: Array<{ kind: 'not_done' | 'mismatch'; detail: string; sources?: string[] }> = [];
     if (Array.isArray(shaped.issues)) {
@@ -1270,7 +1287,7 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
         issues.push({ kind: entry.kind, detail: entry.detail, ...(sources.length > 0 ? { sources } : {}) });
       }
     }
-    return { overall: shaped.overall, issues };
+    return { overall: shaped.overall, issues, ...(typeof shaped.summary === 'string' && shaped.summary.length > 0 ? { summary: shaped.summary } : {}) };
   }
 
   /** The pre-delivery exit's control-flow result (mirrors PlanExit). */
@@ -1284,7 +1301,22 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
    * 再核一次；第二次仍不过 → 放行并留痕（FR-17）。
    */
   async function preDeliverCompletedExit(): Promise<PreDeliverExit> {
-    if (!TURN_RUNTIME_FLAGS.preDeliverCheck || !deps.preDeliver || !pendingPreDeliver) return 'passthrough';
+    if (!TURN_RUNTIME_FLAGS.preDeliverCheck || !deps.preDeliver) return 'passthrough';
+    // 建议 7 修正: a `length` 续写 merge captures the final run's message_end
+    // in the merge layer, so the hold gate never evaluates it — the completed
+    // exit judges the PARKING ELIGIBILITY directly from the merge state
+    // (reply parked in pendingSegment OR already buffered by an active
+    // merge) instead of relying on the hold gate alone. The plan gate keeps
+    // priority (a live list goes through `polo_plan_verify`).
+    if (!preDeliverExhausted && !planLoopActive() && !pendingPreDeliver && merging) {
+      // A merged final reply nobody parked yet (the length-continuation
+      // path): treat it as a FIRST parking when the threshold is met.
+      if (deps.preDeliver.preDeliverActive()) {
+        pendingPreDeliver = true;
+        debug('pre-deliver: a merged final reply qualifies (length-continuation path) — parking for the check');
+      }
+    }
+    if (!pendingPreDeliver) return 'passthrough';
     if (checkAborted()) return 'finalized';
     const round = ++preDeliverRounds;
     if (checkHalted()) return 'finalized';
@@ -1333,16 +1365,25 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
       counters.planNudges += 1;
       beginPlanMergeTransition();
       captureRoundStartCredited();
-      await sendPlanReminder(buildPreDeliverFailedReminder(verdict!.issues), 'pre-deliver-failed');
+      await sendPlanReminder(buildPreDeliverFailedReminder(verdict!.issues, verdict!.summary), 'pre-deliver-failed');
       if (checkHalted()) return 'finalized';
       return 'continued';
     }
     if (failed) {
-      // 第二轮仍不过（FR-17）：放行——回复里说明哪里没改好由主人自己写，
-      // worker 在 polo_turn_end.reasons 留痕，主进程内部记录
-      // preDeliverCheck:'failed'。
-      debug('pre-deliver verify round 2 still failed — releasing the reply (FR-17)');
+      // 第二轮仍不过（FR-17，阻塞 4 裁决落点）：不再静默放行——发一条隐藏
+      // 提醒带上**剩余问题清单**（与 plan-verify-error 同通道同形态），让
+      // 模型自己在最终回复里说明哪里没改好；不做第三次核对
+      // （pendingPreDeliver=false）。提醒续跑的最后一轮结束后回合照常完成。
+      debug('pre-deliver verify round 2 still failed — sending the remaining-issues reminder (FR-17)');
       reasons.add('pre_deliver_check_failed');
+      pendingPreDeliver = false;
+      preDeliverExhausted = true;
+      counters.planNudges += 1;
+      beginPlanMergeTransition();
+      captureRoundStartCredited();
+      await sendPlanReminder(buildPreDeliverFailedReminder(verdict!.issues, verdict!.summary, true), 'pre-deliver-failed');
+      if (checkHalted()) return 'finalized';
+      return 'continued';
     }
     pendingPreDeliver = false;
     finalize('completed');

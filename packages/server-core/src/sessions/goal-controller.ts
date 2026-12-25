@@ -2121,12 +2121,15 @@ export class GoalController {
     let result: LLMQueryResult
     if (this.host.runCheckBrain) {
       const checkTurnId = `turn-${binding.runGeneration}`
+      // 建议 14：真实轮次——同一候选的连续 not_satisfied 计数（GOALW-02 的
+      // budget）+1，不再写死 1；首次核验为 1。
+      const goalVerifyRound = (runtime.verifyFailure?.count ?? 0) + 1
       const run = await this.host.runCheckBrain(managed.id, {
         task: verificationPrompt,
         waitMs: GOAL_VERIFICATION_TIMEOUT_MS,
         signal: controller.signal,
         turnId: checkTurnId,
-        round: 1,
+        round: goalVerifyRound,
       })
       if (run && run.kind === 'skipped') {
         clearTimeout(deadline)

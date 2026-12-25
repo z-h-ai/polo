@@ -142,8 +142,9 @@ export interface DelegateCoordinator {
    * 的 delegate 一律拒（审查中项 14）。
    */
   handleToolRequest(req: { delegateId: string; requestId: string; toolName: string; args: Record<string, unknown> }, ctx: DelegateDispatchContext): Promise<{ content: string; isError: boolean }>;
-  /** 取消一个在途脑子（cancel reason 只进内部记录）。排队中的也取消。 */
-  cancel(runId: string, reason: string): void;
+  /** 取消一个在途脑子（cancel reason 只进内部记录；code 区分 run_timeout
+   *  与用户取消——建议 14：超时核对脑子记 run_timeout）。排队中的也取消。 */
+  cancel(runId: string, reason: string, code?: 'cancelled_by_user' | 'run_timeout'): void;
   /** 取消全部在途与排队中的脑子（用户停止 / 关窗 / 断网等出口）。 */
   cancelAll(reason: string): void;
   /** worker 崩溃：在途与排队中的派发全部按失败结算（FR-14、阻塞 7）。 */
@@ -197,11 +198,11 @@ interface PendingRun {
   timeoutTimer: ReturnType<typeof setTimeout> | null;
 }
 
-/** POO-534（FR-16）：一个批次的记账——每个 index 的收场，供数量核对。 */
+/** POO-534（FR-16）：一个批次的记账——每个 index 的派发与收场，供数量核对。 */
 interface BatchTracking {
   total: number;
-  /** index → 是否 completed（label 随最后一条结算记录带上）。 */
-  items: Map<number, { completed: boolean; label?: string }>;
+  /** index → 派发/收场状态（registered at DISPATCH；settled+completed at settle）。 */
+  items: Map<number, { dispatched: boolean; settled: boolean; completed: boolean; label?: string }>;
 }
 
 /** 排队中的派发（阻塞 7：排队者必须在取消/崩溃范围内）。 */
@@ -407,9 +408,13 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
     }
     try {
       const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      // 建议 10: a reply that is ONLY a bare object (e.g. the pre-delivery
+      // checker's verdict JSON — no `conclusion` field at all) keeps its RAW
+      // text as the conclusion; collapsing it to `parsed.summary` would
+      // destroy the verdict the caller needs to parse.
       const conclusion = typeof parsed.conclusion === 'string'
         ? parsed.conclusion
-        : typeof parsed.summary === 'string' ? parsed.summary : trimmed;
+        : trimmed;
       const evidenceRaw = Array.isArray(parsed.evidence) ? parsed.evidence : [];
       const evidence = evidenceRaw
         .filter((e): e is Record<string, unknown> => typeof e === 'object' && e !== null && typeof (e as Record<string, unknown>).source === 'string')
@@ -511,23 +516,34 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
   }
 
   /**
-   * POO-534（FR-16）：批次数量核对——最后一个 item 结算时批次图景才完整，
-   * 此时计算缺的（从未派发或未 completed 的 index）并把补派提示**追加进
-   * 这次交回的 notes**（受花费闸约束的补派由主人决定，系统只提示）。
+   * POO-534（FR-16，建议 11 修正口径）：批次数量核对——按批次比对**已交回/
+   * 已取消/在途/从未派发**：缺失（从未派发，例如花费闸拒绝）或未完成即在
+   * 本次交回的 notes 里提示，不再等「全部结算」——「派了 1/3 就收手」也
+   * 提示。补派受花费闸约束，由主人决定，系统只提示。
    */
   function batchCompletenessNote(batchId: string): string | undefined {
     const batch = batches.get(batchId);
     if (!batch) return undefined;
-    if (batch.items.size < batch.total) return undefined; // 还有在途/从未派发的 index——图景不完整，不提示
+    const completed: string[] = [];
+    const failedOrCancelled: string[] = [];
+    const pending: string[] = [];
     const missing: string[] = [];
     for (let index = 1; index <= batch.total; index++) {
       const item = batch.items.get(index);
-      if (!item || !item.completed) missing.push(`${index}${item?.label ? ` (${item.label})` : ''}`);
+      const label = item?.label ? ` (${item.label})` : '';
+      if (!item || !item.dispatched) missing.push(`${index}${label}`);
+      else if (!item.settled) pending.push(`${index}${label}`);
+      else if (item.completed) completed.push(`${index}${label}`);
+      else failedOrCancelled.push(`${index}${label}`);
     }
-    if (missing.length === 0) {
+    if (missing.length === 0 && failedOrCancelled.length === 0 && pending.length === 0) {
       return `Batch ${batchId}: all ${batch.total} items completed.`;
     }
-    return `Batch ${batchId} completeness check: ${batch.total - missing.length} of ${batch.total} items completed. Missing or not completed: ${missing.join(', ')}. Dispatch the missing items with the delegate tool (the item field; the per-turn budget gate may refuse) or do them yourself.`;
+    const parts: string[] = [`${completed.length} of ${batch.total} items completed`];
+    if (failedOrCancelled.length > 0) parts.push(`not completed: ${failedOrCancelled.join(', ')}`);
+    if (pending.length > 0) parts.push(`still running: ${pending.join(', ')}`);
+    if (missing.length > 0) parts.push(`never dispatched: ${missing.join(', ')}`);
+    return `Batch ${batchId} completeness check: ${parts.join('; ')}. Dispatch the missing/not-completed items with the delegate tool (the item field; the per-turn budget gate may refuse) or do them yourself.`;
   }
 
   /**
@@ -592,13 +608,19 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
     };
     deps.appendLog(entry);
     deps.emitDiagEvent?.({ status: 'settled', tier: run.tierResolved, ...(extra.failure ? { code: extra.failure.code } : {}) });
-    // POO-534（FR-16）：批次记账——本次结算入账，最后一个 index 结算时把
-    // 数量核对结论追加进这次交回的 notes（补派受花费闸约束，只提示）。
+    // POO-534（FR-16，建议 11）：本次结算入账；批次存在缺失（从未派发）
+    // 或未完成项时即把数量核对结论追加进这次交回的 notes——不再要求全部
+    // 结算（「派了 1/3 就收手」也提示）。
     if (run.batchId && run.item) {
       const batch = batches.get(run.batchId) ?? { total: run.item.total, items: new Map() };
       if (!batches.has(run.batchId)) batches.set(run.batchId, batch);
-      batch.items.set(run.item.index, { completed: result.ok && result.result.status === 'completed', ...(run.item.label !== undefined ? { label: run.item.label } : {}) });
-      if (batch.items.size >= batch.total && result.ok) {
+      batch.items.set(run.item.index, {
+        dispatched: true,
+        settled: true,
+        completed: result.ok && result.result.status === 'completed',
+        ...(run.item.label !== undefined ? { label: run.item.label } : {}),
+      });
+      if (result.ok) {
         const note = batchCompletenessNote(run.batchId);
         if (note) {
           result.result.notes = result.result.notes ? `${result.result.notes} ${note}` : note;
@@ -662,21 +684,24 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
     deps.emitDiagEvent?.({ status: 'settled', code: failure.code });
   }
 
-  function settleCancelled(run: PendingRun, reason: string): void {
+  function settleCancelled(run: PendingRun, reason: string, code: 'cancelled_by_user' | 'run_timeout' = 'cancelled_by_user'): void {
     if (run.settled) return;
     try { run.controller.abort(); } catch { /* already aborted */ }
+    // 建议 14: a deadline-driven cancel settles as timed_out/run_timeout —
+    // the delegate-log records the REAL cause, never a user cancellation.
+    const status: DelegateStatus = code === 'run_timeout' ? 'timed_out' : 'cancelled';
     const result: DelegateToolResult = {
       ok: true,
       result: {
-        status: 'cancelled',
+        status,
         progress: { done: 0, total: run.total },
         conclusion: '',
         evidence: [],
         uncertain: [],
-        failure: { code: 'cancelled_by_user' as const, message: `Delegate cancelled: ${reason}` },
+        failure: { code, message: code === 'run_timeout' ? `Delegate run exceeded its deadline: ${reason}` : `Delegate cancelled: ${reason}` },
       },
     };
-    settleRun(run, result, { failure: { code: 'cancelled_by_user', message: reason } });
+    settleRun(run, result, { failure: { code, message: reason } });
   }
 
   return {
@@ -772,7 +797,7 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
           sessionId: queuedMeta.sessionId,
           turnId: queuedMeta.turnId,
           parentToolUseId: queuedMeta.parentToolUseId,
-          kind: 'delegate',
+          kind: queuedMeta.logKind,
           ...(queuedMeta.title !== undefined ? { title: queuedMeta.title } : {}),
           taskSummary: queuedMeta.taskSummary,
           tierRequested: queuedMeta.tier,
@@ -879,6 +904,16 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
         run.resolve = resolve;
       });
       inFlight.set(runId, run);
+      // 建议 11（FR-16）：派发即登记批次成员——从未派发的 index（花费闸
+      // 拒绝等）与在途/已交回在数量核对里可区分。
+      if (run.batchId && run.item) {
+        const batch = batches.get(run.batchId) ?? { total: run.item.total, items: new Map() };
+        if (!batches.has(run.batchId)) batches.set(run.batchId, batch);
+        const existing = batch.items.get(run.item.index);
+        if (!existing || !existing.settled) {
+          batch.items.set(run.item.index, { dispatched: true, settled: false, completed: false, ...(run.item.label !== undefined ? { label: run.item.label } : {}) });
+        }
+      }
 
       // 4b. 花费闸——权威复判（阻塞 3）：拿到槽位后、起脑子前。单消息大批
       // 量（P4）在这里被拦：先到先得，随真实用量与在途预留收紧；核对
@@ -1010,7 +1045,7 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
       return dispatchPromise;
     },
 
-    cancel(runId: string, reason: string): void {
+    cancel(runId: string, reason: string, code: 'cancelled_by_user' | 'run_timeout' = 'cancelled_by_user'): void {
       const queuedEntry = queued.get(runId);
       if (queuedEntry && !queuedEntry.settled) {
         // 阻塞 7：排队中的派发直接结算为 cancelled——不唤醒、不链式启动。
@@ -1019,7 +1054,7 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
       }
       const run = inFlight.get(runId);
       if (!run || run === PLACEHOLDER_RUN) return;
-      settleCancelled(run, reason);
+      settleCancelled(run, reason, code);
     },
 
     cancelAll(reason: string): void {

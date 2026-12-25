@@ -83,6 +83,8 @@ import { DelegateRunner } from './delegate-run.ts';
 import { DELEGATE_PROJECT_CONTEXT_TOOLS, DELEGATE_CONNECTOR_TOOLS } from '../../shared/src/agent/delegate/toolset.ts';
 import { BATCH_DELEGATE_NUDGE_TEXT, judgeBatchDelegateNudge } from '../../shared/src/agent/delegate/batch-nudge.ts';
 import { resolveDelegateRuntimeParams } from '../../shared/src/agent/delegate/runtime-params.ts';
+import { createTurnOutputState, noteSuccessfulRead, noteSuccessfulWrite, substantialOutputMet, type TurnOutputState } from '../../shared/src/agent/delegate/turn-output.ts';
+import { unwrapUseToolInvocation } from '@polo-ai/session-tools-core';
 import {
   buildCustomEndpointModelDef,
   normalizeCustomEndpointModelEntry,
@@ -544,92 +546,80 @@ const pendingPreDeliverVerifies = new Map<string, (response: { ok: boolean; verd
 // through it) feeds it.
 // ============================================================
 
-interface TurnOutputTracking {
-  /** This turn's written/modified paths → best-effort file size in bytes. */
-  writtenPaths: Map<string, number>;
-  /** This turn's distinct read paths (the 出场① 判定的输入). */
-  readPaths: Set<string>;
-  /** `generate_app` ran this turn (the threshold's second arm). */
-  generateAppCalled: boolean;
-  /** `delegate` ran this turn (the nudge judgment's second input). */
-  delegateCalled: boolean;
-  /** The 出场① nudge fired this turn (每轮最多一次). */
-  batchNudged: boolean;
-}
-
-function createTurnOutputTracking(): TurnOutputTracking {
-  return { writtenPaths: new Map(), readPaths: new Set(), generateAppCalled: false, delegateCalled: false, batchNudged: false };
-}
-
-let turnTracking: TurnOutputTracking = createTurnOutputTracking();
+/** POO-534: the per-turn tracker state comes from the SHARED pure accounting (turn-output.ts — the same口径 the tests drive). */
+let turnTracking: TurnOutputState = createTurnOutputState();
 
 /** Turn admission / teardown resets the tracker — stale turns never leak in. */
 function resetTurnOutputTracking(): void {
-  turnTracking = createTurnOutputTracking();
+  turnTracking = createTurnOutputState();
 }
 
-/** Pi write tools whose (best-effort) byte size feeds the substantial-output threshold. */
-const WRITE_TOOL_NAMES = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
-/** Pi read tools whose path argument feeds the 出场① distinct-read-path count. */
-const READ_TOOL_NAMES = new Set(['Read', 'Grep', 'Glob', 'Find', 'Ls']);
-
-/** The path argument of a read/write tool input (`file_path` first, then `path`). */
-function toolPathOf(inputObj: Record<string, unknown>): string | undefined {
-  const filePath = inputObj.file_path;
-  if (typeof filePath === 'string' && filePath.length > 0) return filePath;
-  const path = inputObj.path;
-  if (typeof path === 'string' && path.length > 0) return path;
-  return undefined;
-}
-
-/** Best-effort file size for a written path (a stat failure records the path with 0 bytes — the path itself still counts as written). */
-function writtenPathBytes(path: string): number {
-  try {
-    return statSync(path).size;
-  } catch {
-    return 0;
-  }
+/**
+ * POO-534 阻塞 1 修正: Pi session tools register as `mcp__session__<name>`
+ * (session-tool-defs.ts adds the prefix the Pi SDK expects), so BARE-name
+ * comparisons (`=== 'delegate'`) never matched — the whole 出场① /
+ * threshold tracking was dead code on the Pi channel. Strip the prefix
+ * first; a `use_tool` dispatch is unwrapped to the INNER tool (its args are
+ * `{ name, arguments }`).
+ */
+function bareObservedToolName(toolName: string): string {
+  return toolName.replace(/^(mcp__session__|session__)/, '');
 }
 
 /**
  * Record one tool observation into the per-turn tracker (called for EVERY
- * executed tool result, error or not — a failed write still counts as
- * `delegateCalled`-style facts, while read paths only count on success).
+ * executed tool result, error or not). The write/read byte·path accounting
+ * lives in the SHARED pure module (turn-output.ts):
+ *  - written bytes = THIS turn's actually-written content (Write.content /
+ *    Edit new_string), NOT the on-disk size — a one-line edit of a ≥4KB
+ *    file stays below the threshold (NP-16); files produced by Bash etc.
+ *    carry no content bytes and are NOT counted (known limitation, left to
+ *    acceptance observation);
+ *  - read paths = SUCCESSFUL `Read` calls only (directory tools' arguments
+ *    do not count — 阻塞 1/建议 13 口径), strings normalized;
+ *  - `delegate` marks on ANY outcome, `generate_app` on success only.
  */
 function noteTurnToolObservation(sdkToolName: string, inputObj: Record<string, unknown>, isError: boolean): void {
-  if (sdkToolName === 'delegate') {
+  const bareName = bareObservedToolName(sdkToolName);
+  if (bareName === 'use_tool') {
+    // A use_tool dispatch: observe the INNER tool with its unwrapped args.
+    const unwrapped = unwrapUseToolInvocation(inputObj, bare => true);
+    if (unwrapped.ok) {
+      noteTurnToolObservation(bareObservedToolName(unwrapped.bareName), unwrapped.args, isError);
+    }
+    return;
+  }
+  if (bareName === 'delegate') {
     turnTracking.delegateCalled = true;
     return;
   }
-  if (sdkToolName === 'generate_app') {
+  if (bareName === 'generate_app') {
     if (!isError) turnTracking.generateAppCalled = true;
     return;
   }
-  const path = toolPathOf(inputObj);
-  if (!path) return;
-  if (WRITE_TOOL_NAMES.has(sdkToolName)) {
-    // POO-533's threshold counts NEW or MODIFIED files — an overwrite lands
-    // here just the same (the map dedupes by exact path, last size wins).
-    turnTracking.writtenPaths.set(path, isError ? 0 : writtenPathBytes(path));
-    return;
-  }
-  if (READ_TOOL_NAMES.has(sdkToolName) && !isError) {
-    turnTracking.readPaths.add(path);
-  }
+  if (isError) return;
+  noteSuccessfulWrite(turnTracking, bareName, inputObj);
+  noteSuccessfulRead(turnTracking, bareName, inputObj);
+}
+
+/** Whether the delegate tool is REALLY registered this session (the Pi session set carries the `mcp__session__` prefix). */
+function delegateRegisteredForSession(): boolean {
+  return proxyToolRegistry.sessionToolNames.includes(`mcp__session__delegate`);
 }
 
 /**
- * The 出场① nudge (plan §3.6): evaluated on a SUCCESSFUL read-tool result —
+ * The 出场① nudge (plan §3.6): evaluated on a SUCCESSFUL read result —
  * the moment the model has demonstrated batch reading. All judgment inputs
  * come from THIS turn's tracker; fires at most once per turn (alreadyNudged),
- * never after a `delegate` call, never without the tool registered.
+ * never after a `delegate` call, never without the tool REALLY registered
+ * (阻塞 1: the registered name carries the session prefix).
  */
 function maybeBatchDelegateNudge(sdkToolName: string): string | undefined {
-  if (!READ_TOOL_NAMES.has(sdkToolName)) return undefined;
+  if (bareObservedToolName(sdkToolName) !== 'Read') return undefined;
   const shouldNudge = judgeBatchDelegateNudge({
     distinctReadPaths: turnTracking.readPaths.size,
     delegateCalled: turnTracking.delegateCalled,
-    delegateAvailable: proxyToolRegistry.sessionToolNames.includes('delegate'),
+    delegateAvailable: delegateRegisteredForSession(),
     batchThreshold: resolveDelegateRuntimeParams().batchThreshold,
     alreadyNudged: turnTracking.batchNudged,
   });
@@ -650,12 +640,11 @@ function preDeliverRuntimeDeps(turnId: string): TurnRuntimePreDeliverDeps {
   return {
     preDeliverActive: () => {
       if (!TURN_RUNTIME_FLAGS.preDeliverCheck) return false;
-      if (turnTracking.generateAppCalled) return true;
-      let totalBytes = 0;
-      for (const size of turnTracking.writtenPaths.values()) totalBytes += size;
-      return totalBytes >= resolveDelegateRuntimeParams().substantialOutputMinBytes;
+      // 阻塞 2 修正口径: THIS turn's actually-written content bytes (see
+      // turn-output.ts), not the on-disk file size.
+      return substantialOutputMet(turnTracking, resolveDelegateRuntimeParams().substantialOutputMinBytes);
     },
-    writtenPaths: () => [...turnTracking.writtenPaths.keys()],
+    writtenPaths: () => [...turnTracking.writtenPaths],
     preDeliverVerify: (requestId, payload) => new Promise<{ ok: boolean; verdict?: unknown; error?: string }>(resolve => {
       pendingPreDeliverVerifies.set(requestId, resolve);
       send({

@@ -152,6 +152,8 @@ interface WorkerOptions {
   /** Upstream handler per captured request, in arrival order. */
   upstream: (body: any, index: number) => Response | Promise<Response>
   withSessionTool?: boolean
+  /** POO-534 阻塞 1: register these REAL session tool names (e.g. `mcp__session__delegate`) instead of probe_tool. */
+  sessionToolNames?: string[]
   /**
    * 'app-sandbox' (default) = the POO-479 fixture shape (file tools off).
    * 'full' = no toolExecutionPolicy — built-in tools (Write/Bash/…) available
@@ -175,6 +177,8 @@ interface WireIo {
   outbound: Outbound[]
   /** The fixture's sessionPath — for SDK session-file (JSONL) assertions. */
   sessionPath: string
+  /** The worker's stderr tail (W29 diagnosis; only populated on demand). */
+  stderrTail: () => string
 }
 
 async function withWireWorker(options: WorkerOptions, run: (io: WireIo) => Promise<void>): Promise<void> {
@@ -294,6 +298,7 @@ async function withWireWorker(options: WorkerOptions, run: (io: WireIo) => Promi
     captured: () => captured,
     outbound,
     sessionPath,
+    stderrTail: () => stderr.slice(-40).join(''),
   }
 
   try {
@@ -307,7 +312,8 @@ async function withWireWorker(options: WorkerOptions, run: (io: WireIo) => Promi
     })
     await waitFor(m => m.type === 'ready')
     if (options.withSessionTool) {
-      send({ type: 'register_tools', scope: 'session', tools: [{ name: 'probe_tool', description: 'probe tool', inputSchema: { type: 'object', properties: {} } }] })
+      const names = options.sessionToolNames ?? ['probe_tool']
+      send({ type: 'register_tools', scope: 'session', tools: names.map(name => ({ name, description: `${name} probe`, inputSchema: { type: 'object', properties: {} } })) })
       await sleep(150)
     }
     await run(io)
@@ -1281,5 +1287,75 @@ test('W28 pre-deliver parking: substantial write → polo_pre_deliver_verify (wr
     // The write landed on disk (the tracker's byte count came from the file).
     const cwd = io.sessionPath.replace(/\/session$/, '/cwd')
     expect(existsSync(join(cwd, 'big.txt'))).toBe(true)
+  })
+}, 120_000)
+
+
+// ---------------------------------------------------------------------------
+// POO-534 阻塞 1（出场① 接线用例）：the 出场① nudge fires on the REAL
+// registered session-tool name. Pi session tools register as
+// `mcp__session__<name>` (session-tool-defs.ts), so the tracking used to be
+// dead code (`=== 'delegate'` never matched). W29 registers
+// `mcp__session__delegate`, has the model read three distinct files, and
+// pins the fixed hint appended to the THIRD read result (the threshold
+// moment) — with the tool really registered. A `delegate` CALL would
+// silence the nudge; that branch is covered by the shared judgment unit.
+// ---------------------------------------------------------------------------
+
+test('W29 出场① wiring: three successful reads with `mcp__session__delegate` REGISTERED → the fixed batch hint is appended to the third read result', async () => {
+  let streamingRequests = 0
+  await withWireWorker({
+    contextWindow: 200_000,
+    toolExecutionPolicy: 'full',
+    withSessionTool: true,
+    sessionToolNames: ['mcp__session__delegate'],
+    upstream: (_body) => {
+      streamingRequests++
+      if (streamingRequests === 1) {
+        // Write the three files FIRST (their own batch — the reads in a LATER
+        // batch then succeed; the read-path count only counts successful
+        // reads, 建议 13).
+        return new Response(sseToolCalls([
+          { id: 'call-w1', name: 'write', args: JSON.stringify({ path: 'a.md', content: 'alpha' }) },
+          { id: 'call-w2', name: 'write', args: JSON.stringify({ path: 'b.md', content: 'beta' }) },
+          { id: 'call-w3', name: 'write', args: JSON.stringify({ path: 'c.md', content: 'gamma' }) },
+        ], 'tool_calls'), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      }
+      if (streamingRequests === 2) {
+        return new Response(sseToolCalls([
+          { id: 'call-r1', name: 'read', args: JSON.stringify({ path: 'a.md' }) },
+          { id: 'call-r2', name: 'read', args: JSON.stringify({ path: 'b.md' }) },
+          { id: 'call-r3', name: 'read', args: JSON.stringify({ path: 'c.md' }) },
+        ], 'tool_calls'), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      }
+      return new Response(sseStop('done reading the batch', 150), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    },
+  }, async io => {
+    const started = io.startTurn('batch reading')
+    // Six tool calls → six approvals (full policy). The waitFor replays
+    // history — dedupe by requestId so each approval is answered exactly once.
+    const answered = new Set<string>()
+    for (let index = 0; index < 6; index++) {
+      const approval = await io.waitFor(m => m.type === 'pre_tool_use_request' && m.canonicalTurnId === started.turnId && !answered.has(m.requestId))
+      answered.add(approval.requestId)
+      io.send({ type: 'pre_tool_use_response', requestId: approval.requestId, action: 'allow' })
+    }
+    const turn = { turnId: started.turnId, events: (await started.done).events }
+    expectTurnContract(turn.turnId, turn.events, 'completed')
+    // The THIRD upstream request carries the three READ results — the
+    // threshold-crossing read result carries the FIXED hint bytes.
+    const thirdRequest = io.captured().filter(c => isStreamingRequest(c.body) && !isCompactionRequest(c.body))[2]!
+    const toolMessages = (thirdRequest.body.messages as Array<{ role: string; content: unknown }>).filter(m => m.role === 'tool')
+    // The transcript carries ALL SIX tool results (writes + reads) — the
+    // threshold-crossing read result carries the hint EXACTLY once.
+    expect(toolMessages).toHaveLength(6)
+    // Match on the RAW content string (JSON.stringify escapes the quotes and
+    // would never contain `tier "gatekeeper"`).
+    const withHint = toolMessages.filter(m => typeof m.content === 'string' && m.content.includes('tier "gatekeeper"'))
+    // The reads run concurrently — the hint lands on WHICHEVER read crosses
+    // the threshold — but EXACTLY ONCE (每轮最多一次) and on a read result.
+    expect(withHint).toHaveLength(1)
+    expect(withHint[0]).toMatchObject({ role: 'tool' })
+    expect(String((withHint[0] as { tool_call_id?: string }).tool_call_id)).toMatch(/call-r\d/)
   })
 }, 120_000)
