@@ -88,19 +88,31 @@ export type ResolveTriggerStatusResult =
  *
  * Resolution order:
  *   (a) exact id;
- *   (b) label, case/whitespace-insensitively;
- *   (c) localized display name (through `t`), case/whitespace-insensitively —
- *       what the user SEES in the UI (「积压」 for Backlog on a Chinese
- *       interface). A renamed system default no longer matches its old
- *       translation, because the display name follows the rename.
+ *   (b) LOCALIZED display name (through `t`), case/whitespace-insensitively —
+ *       what the user SEES in the UI (「完成」 for Done on a Chinese
+ *       interface). Display names go BEFORE raw labels: on the user's screen
+ *       a custom status labelled "Done" and an unrenamed system Done are both
+ *       "called Done", so a label-first pass would either mis-report an
+ *       ambiguity (label text colliding with an unrelated system default) or
+ *       silently prefer one of two statuses that display identically;
+ *   (c) raw configured label, only when NO display name matched — a Chinese-
+ *       UI user may still speak the English original (「Done」 → done).
  *
- * Hardening: a name matching MULTIPLE distinct statuses refuses with a
- * dedicated message instead of silently picking the first — exactly one
- * distinct id must match.
+ * Hardening (POO-525 review, mirroring the label resolver):
+ * - a name matching MULTIPLE distinct statuses refuses with the conflicting
+ *   statuses listed (`id（显示名）`, or just `id` when the display name
+ *   equals the id) instead of silently picking the first;
+ * - statuses with an EMPTY/blank id join no matching layer and appear in no
+ *   list — they cannot back a trigger; a name matched only by such a status
+ *   gets a dedicated error (labels/resolve.ts:131-149 precedent);
+ * - a status with a MISSING label (undefined) never throws — the label layer
+ *   treats it as unmatched, the display name falls back to the id;
+ * - a blank ref fails with 「没有指定状态」 plus the available list (the
+ *   facade never sends one, but the pure function stays robust).
  *
- * On failure the error lists the available statuses (`id（显示名）`, or just
- * `id` when the display name equals the id) so the model can pick the right
- * one on the next attempt; with no statuses at all it says 「（还没有状态）」.
+ * On failure the error lists the available statuses so the model can pick
+ * the right one on the next attempt; with no statuses at all it says
+ * 「（还没有状态）」.
  */
 export function resolveTriggerStatus(
   statusRef: string,
@@ -109,43 +121,69 @@ export function resolveTriggerStatus(
 ): ResolveTriggerStatusResult {
   const ref = statusRef.trim();
 
-  const byId = statuses.find(s => s.id === ref);
+  // An empty/blank id cannot back a trigger: excluded from every matching
+  // layer and from every list. Kept aside so a name matching ONLY such a
+  // status can get the dedicated no-usable-id error.
+  const usable = statuses.filter(s => s.id.trim() !== '');
+  const noUsableId = statuses.filter(s => s.id.trim() === '');
+
+  const formatEntry = (s: StatusConfig): string => {
+    const displayName = getStatusDisplayName(s, t);
+    return displayName === s.id ? s.id : `${s.id}（${displayName}）`;
+  };
+  const availableList = usable.length === 0
+    ? '（还没有状态）'
+    : usable.map(formatEntry).join('、');
+
+  if (ref === '') {
+    return { ok: false, error: `没有指定状态。这个工作区里可用的状态：${availableList}` };
+  }
+
+  const byId = usable.find(s => s.id === ref);
   if (byId) return { ok: true, statusId: byId.id, matchedBy: 'id' };
 
-  const byLabel = statuses.filter(s => s.label.trim().toLowerCase() === ref.toLowerCase());
-  if (byLabel.length > 0) {
-    const ids = [...new Set(byLabel.map(s => s.id))];
-    if (ids.length > 1) {
+  /** One name-matching layer over the usable statuses: exactly one distinct
+   * id wins; more than one refuses with the conflicting statuses listed;
+   * none passes to the next layer. */
+  const matchLayer = (
+    nameOf: (s: StatusConfig) => string,
+    matchedBy: 'label' | 'localizedName',
+  ): ResolveTriggerStatusResult | null => {
+    const needle = ref.toLowerCase();
+    const byName = usable.filter(s => nameOf(s).trim().toLowerCase() === needle);
+    if (byName.length === 0) return null;
+    const distinct: StatusConfig[] = [];
+    for (const s of byName) {
+      if (!distinct.some(d => d.id === s.id)) distinct.push(s);
+    }
+    if (distinct.length > 1) {
       return {
         ok: false,
-        error: `有不止一个叫「${ref}」的状态，说不清是哪一个。请先把它们改成不同的名字`,
+        error: `有不止一个叫「${ref}」的状态，说不清是哪一个：${distinct.map(formatEntry).join('、')}。请直接说状态编号，或换一个只对应一个状态的说法`,
       };
     }
-    return { ok: true, statusId: ids[0]!, matchedBy: 'label' };
-  }
+    return { ok: true, statusId: distinct[0]!.id, matchedBy };
+  };
 
-  const byDisplayName = statuses.filter(
+  // (b) the localized display name the user actually sees.
+  const byDisplayName = matchLayer(s => getStatusDisplayName(s, t), 'localizedName');
+  if (byDisplayName) return byDisplayName;
+
+  // (c) the raw configured label (missing label → unmatched, never throws).
+  const byLabel = matchLayer(s => (typeof s.label === 'string' ? s.label : ''), 'label');
+  if (byLabel) return byLabel;
+
+  // The name matched ONLY an empty-id status — it cannot back a trigger.
+  const excludedMatch = noUsableId.find(
     s => getStatusDisplayName(s, t).trim().toLowerCase() === ref.toLowerCase(),
   );
-  if (byDisplayName.length > 0) {
-    const ids = [...new Set(byDisplayName.map(s => s.id))];
-    if (ids.length > 1) {
-      return {
-        ok: false,
-        error: `有不止一个叫「${ref}」的状态，说不清是哪一个。请先把它们改成不同的名字`,
-      };
-    }
-    return { ok: true, statusId: ids[0]!, matchedBy: 'localizedName' };
+  if (excludedMatch) {
+    return {
+      ok: false,
+      error: `状态「${getStatusDisplayName(excludedMatch, t).trim()}」还没有可用的编号，暂时不能用来设置触发任务`,
+    };
   }
 
-  const availableList = statuses.length === 0
-    ? '（还没有状态）'
-    : statuses
-      .map(s => {
-        const displayName = getStatusDisplayName(s, t);
-        return displayName === s.id ? s.id : `${s.id}（${displayName}）`;
-      })
-      .join('、');
   return {
     ok: false,
     error: `没有叫「${ref}」的状态。这个工作区里可用的状态：${availableList}`,

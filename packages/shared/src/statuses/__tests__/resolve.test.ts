@@ -73,14 +73,14 @@ describe('resolveTriggerStatus (POO-525)', () => {
       .toEqual({ ok: true, statusId: 'needs-review', matchedBy: 'id' });
   });
 
-  it('resolves by label, ignoring surrounding whitespace and case on both sides', () => {
+  it('matches a name ignoring surrounding whitespace and case on both sides (an unflagged custom status displays its own label)', () => {
     const statuses: StatusConfig[] = [
       { id: 'qa-signoff', label: ' QA 通过 ', category: 'open', isFixed: false, isDefault: false, order: 0 },
     ];
     expect(resolveTriggerStatus('qa 通过', statuses, zhT))
-      .toEqual({ ok: true, statusId: 'qa-signoff', matchedBy: 'label' });
+      .toEqual({ ok: true, statusId: 'qa-signoff', matchedBy: 'localizedName' });
     expect(resolveTriggerStatus('  QA 通过  ', statuses, zhT))
-      .toEqual({ ok: true, statusId: 'qa-signoff', matchedBy: 'label' });
+      .toEqual({ ok: true, statusId: 'qa-signoff', matchedBy: 'localizedName' });
   });
 
   it('resolves a Chinese display name the user sees (matchedBy "localizedName")', () => {
@@ -95,27 +95,54 @@ describe('resolveTriggerStatus (POO-525)', () => {
   it('display-name matching ignores case (an English display name also matches)', () => {
     expect(resolveTriggerStatus('done', DEFAULTS, enT))
       .toEqual({ ok: true, statusId: 'done', matchedBy: 'id' });
-    // 'DONE' is not the id (exact) nor the label... it IS the label case-insensitively.
+    // 'DONE' is not the id (exact) but IS the display name, case-insensitively.
     expect(resolveTriggerStatus('DONE', DEFAULTS, enT))
-      .toEqual({ ok: true, statusId: 'done', matchedBy: 'label' });
+      .toEqual({ ok: true, statusId: 'done', matchedBy: 'localizedName' });
   });
 
-  it('label matching wins over display-name matching (resolution order)', () => {
-    // 'done' names a custom status by LABEL; that exact id must still win first.
+  it('a custom status labelled Done resolves by LOCALIZED display name, not by its colliding raw label (zh UI)', () => {
+    // zh UI: the custom status DISPLAYS 'Done'; the system done displays
+    // 「完成」. The user saying 「Done」 can only mean the custom one — a
+    // raw-label-first pass would wrongly see TWO label matches and report
+    // an ambiguity (the system done's label text is also 'Done').
     const statuses: StatusConfig[] = [
-      ...DEFAULTS,
-      { id: 'shipped', label: 'done', category: 'closed', isFixed: false, isDefault: false, order: 5 },
+      { id: 'custom-done', label: 'Done', category: 'closed', isFixed: false, isDefault: false, order: 0 },
+      { id: 'done', label: 'Done', category: 'closed', isFixed: true, isDefault: false, order: 1 },
     ];
+    expect(resolveTriggerStatus('Done', statuses, zhT))
+      .toEqual({ ok: true, statusId: 'custom-done', matchedBy: 'localizedName' });
+    // The exact id still wins before any name layer.
     expect(resolveTriggerStatus('done', statuses, zhT))
       .toEqual({ ok: true, statusId: 'done', matchedBy: 'id' });
-    // No id collision: ref 'done' is the LABEL of `shipped` — (b) wins before
-    // any display name (c) is consulted.
-    const noId: StatusConfig[] = [
-      { id: 'shipped', label: 'Done', category: 'closed', isFixed: false, isDefault: false, order: 0 },
-      { id: 'finished', label: '完成', category: 'closed', isFixed: true, isDefault: false, order: 1 },
+  });
+
+  it('a custom status labelled 完成 + system done → ambiguity listing both statuses (they DISPLAY identically)', () => {
+    // Both statuses show 「完成」 on a zh UI — raw-label matching would
+    // silently pick the custom one; display-name matching must refuse.
+    const statuses: StatusConfig[] = [
+      { id: 'custom-finish', label: '完成', category: 'closed', isFixed: false, isDefault: false, order: 0 },
+      { id: 'done', label: 'Done', category: 'closed', isFixed: true, isDefault: false, order: 1 },
+      { id: 'todo', label: 'Todo', category: 'open', isFixed: true, isDefault: false, order: 2 },
     ];
-    expect(resolveTriggerStatus('done', noId, zhT))
-      .toEqual({ ok: true, statusId: 'shipped', matchedBy: 'label' });
+    const r = resolveTriggerStatus('完成', statuses, zhT);
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.error).toBe(
+        '有不止一个叫「完成」的状态，说不清是哪一个：custom-finish（完成）、done（完成）。'
+        + '请直接说状态编号，或换一个只对应一个状态的说法',
+      );
+      // Only the conflicting statuses are listed — not the whole workspace.
+      expect(r.error).not.toContain('todo');
+    }
+    // An ambiguity at the display-name layer does NOT fall back to the label
+    // layer (where the match would be unique and silently wrong).
+  });
+
+  it('with no collision, the English original still resolves by raw label (zh UI)', () => {
+    // zh display names are unique here, nothing displays 'Done', so the raw
+    // label layer resolves it.
+    expect(resolveTriggerStatus('Done', DEFAULTS, zhT))
+      .toEqual({ ok: true, statusId: 'done', matchedBy: 'label' });
   });
 
   it('a renamed system default no longer matches its old translation — its label still does', () => {
@@ -124,7 +151,7 @@ describe('resolveTriggerStatus (POO-525)', () => {
     );
     expect(resolveTriggerStatus('完成', renamed, zhT).ok).toBe(false);
     expect(resolveTriggerStatus('财务复核', renamed, zhT))
-      .toEqual({ ok: true, statusId: 'done', matchedBy: 'label' });
+      .toEqual({ ok: true, statusId: 'done', matchedBy: 'localizedName' });
   });
 
   it('an unflagged custom status with a system id keeps its own text (no translation match)', () => {
@@ -133,25 +160,92 @@ describe('resolveTriggerStatus (POO-525)', () => {
     ];
     expect(resolveTriggerStatus('待办', statuses, zhT).ok).toBe(false);
     expect(resolveTriggerStatus('Todo', statuses, zhT))
-      .toEqual({ ok: true, statusId: 'todo', matchedBy: 'label' });
+      .toEqual({ ok: true, statusId: 'todo', matchedBy: 'localizedName' });
   });
 
-  it('a name matching multiple distinct statuses refuses (label path)', () => {
+  it('a name matching multiple distinct statuses refuses (two custom statuses, same display name)', () => {
     const statuses: StatusConfig[] = [
       { id: 'done-a', label: '已完成', category: 'closed', isFixed: false, isDefault: false, order: 0 },
       { id: 'done-b', label: '已完成', category: 'closed', isFixed: false, isDefault: false, order: 1 },
     ];
     const r = resolveTriggerStatus('已完成', statuses, zhT);
     expect(r.ok).toBe(false);
-    if (!r.ok) expect(r.error).toBe('有不止一个叫「已完成」的状态，说不清是哪一个。请先把它们改成不同的名字');
+    if (!r.ok) {
+      expect(r.error).toBe(
+        '有不止一个叫「已完成」的状态，说不清是哪一个：done-a（已完成）、done-b（已完成）。'
+        + '请直接说状态编号，或换一个只对应一个状态的说法',
+      );
+    }
   });
 
   it('a name matching multiple distinct statuses refuses (localized-name path)', () => {
-    // A translator collapse: both defaults localize to the same string.
+    // A translator collapse: all defaults localize to the same string.
     const collapsingT = (): string => '完成';
     const r = resolveTriggerStatus('完成', DEFAULTS, collapsingT);
     expect(r.ok).toBe(false);
-    if (!r.ok) expect(r.error).toContain('有不止一个叫「完成」的状态');
+    if (!r.ok) {
+      expect(r.error).toContain('有不止一个叫「完成」的状态，说不清是哪一个：');
+      expect(r.error).toContain('done（完成）');
+      expect(r.error).toContain('请直接说状态编号');
+    }
+  });
+
+  it('a name matched only by an EMPTY-id status refuses with the dedicated no-usable-id error', () => {
+    const statuses: StatusConfig[] = [
+      { id: '', label: '已完成', category: 'closed', isFixed: false, isDefault: false, order: 0 },
+      { id: 'todo', label: 'Todo', category: 'open', isFixed: true, isDefault: false, order: 1 },
+    ];
+    const r = resolveTriggerStatus('已完成', statuses, zhT);
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.error).toBe('状态「已完成」还没有可用的编号，暂时不能用来设置触发任务');
+    }
+  });
+
+  it('empty-id statuses join no matching layer and appear in no available list', () => {
+    const statuses: StatusConfig[] = [
+      { id: '', label: '已完成', category: 'closed', isFixed: false, isDefault: false, order: 0 },
+      { id: 'todo', label: 'Todo', category: 'open', isFixed: true, isDefault: false, order: 1 },
+    ];
+    const r = resolveTriggerStatus('没有的', statuses, zhT);
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.error).toBe('没有叫「没有的」的状态。这个工作区里可用的状态：todo（待办）');
+      expect(r.error).not.toContain('已完成');
+    }
+  });
+
+  it('a status with a MISSING label never throws: it lists bare by id and matches nothing by name', () => {
+    const statuses = [
+      { id: 'st-nolabel', category: 'closed', isFixed: false, isDefault: false, order: 0 },
+      { id: 'done', label: 'Done', category: 'closed', isFixed: true, isDefault: false, order: 1 },
+    ] as unknown as StatusConfig[];
+    const r = resolveTriggerStatus('没有的', statuses, zhT);
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      // The missing-label status is listed by its id alone (display name
+      // falls back to the id) — no crash, no 'undefined' in the text.
+      expect(r.error).toBe('没有叫「没有的」的状态。这个工作区里可用的状态：st-nolabel、done（完成）');
+      expect(r.error).not.toContain('undefined');
+    }
+    expect(resolveTriggerStatus('Done', statuses, zhT))
+      .toEqual({ ok: true, statusId: 'done', matchedBy: 'label' });
+  });
+
+  it('a blank ref fails with 「没有指定状态」 and the available list', () => {
+    const r = resolveTriggerStatus('   ', DEFAULTS, zhT);
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.error).toBe(
+        '没有指定状态。这个工作区里可用的状态：'
+        + 'backlog（积压）、todo（待办）、needs-review（待审查）、done（完成）、cancelled（已取消）',
+      );
+    }
+    const empty = resolveTriggerStatus('  ', [], zhT);
+    expect(empty.ok).toBe(false);
+    if (!empty.ok) {
+      expect(empty.error).toBe('没有指定状态。这个工作区里可用的状态：（还没有状态）');
+    }
   });
 
   it('an unknown ref fails with the full available list (id + localized name)', () => {

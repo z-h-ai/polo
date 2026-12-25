@@ -171,6 +171,14 @@ describe('session metadata transitions feed the PA trigger path (POO-503)', () =
       expect(calls).toEqual([])
     })
 
+    it('a boolean entry gained while a valued entry of the same label is kept is not an addition', () => {
+      // bug::1 kept, bug (boolean) joins — bug is not a NEW label (POO-524).
+      const managed = seedManaged({ id: 'v-4b', projectId: 'proj-a', labels: ['bug::1'] })
+      managed.labels = ['bug::1', 'bug']
+      note(managed, { labels: ['bug::1'], sessionStatus: 'todo' })
+      expect(calls).toEqual([])
+    })
+
     it('mixed valued/boolean additions of one label dedupe into a single base id', () => {
       const managed = seedManaged({ id: 'v-5', projectId: 'proj-a', labels: [] })
       managed.labels = ['priority::3', 'priority::5', 'priority']

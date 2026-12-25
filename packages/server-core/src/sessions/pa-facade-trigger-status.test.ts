@@ -257,4 +257,65 @@ describe('PA facade create/update: trigger status by NAME (POO-525)', () => {
     expect(result.error).not.toContain('（还没有状态）')
     expect(createCalls).toHaveLength(0)
   })
+
+  it('the ONLY status matching the spoken name has an EMPTY id → local no-usable-id error, server never called', async () => {
+    // The zh display name 「完成」 maps ONLY to an empty-id status here (the
+    // system done is renamed so it displays 「已完结」, not 「完成」).
+    saveStatusConfig(tmpRoot, {
+      version: 1,
+      statuses: [
+        { id: '', label: '完成', category: 'closed', isFixed: false, isDefault: false, order: 0 },
+        { id: 'todo', label: 'Todo', category: 'open', isFixed: true, isDefault: false, order: 1 },
+        { id: 'done', label: '已完结', category: 'closed', isFixed: true, isDefault: false, order: 2 },
+        { id: 'cancelled', label: 'Cancelled', category: 'closed', isFixed: true, isDefault: false, order: 3 },
+      ],
+      defaultStatusId: 'todo',
+    })
+    const result = await facadeFor('trigger-status-user').create({
+      projectId: 'proj-a',
+      input: { name: '周报', kind: 'triggered', trigger: { event: 'sessionStatus', status: '完成' }, instruction: '做周报' },
+    })
+    expect(result.ok).toBe(false)
+    // The dedicated no-usable-id error, NOT the generic unknown-name list.
+    expect(result.error).toBe('状态「完成」还没有可用的编号，暂时不能用来设置触发任务')
+    expect(createCalls).toHaveLength(0)
+  })
+
+  it('a status with a MISSING label neither throws nor breaks matching and listing', async () => {
+    // label omitted → undefined after the JSON round-trip (the old
+    // `s.label.trim()` shape would throw here).
+    saveStatusConfig(tmpRoot, {
+      version: 1,
+      statuses: [
+        { id: 'todo', label: 'Todo', category: 'open', isFixed: true, isDefault: false, order: 0 },
+        { id: 'st-nolabel', category: 'closed', isFixed: false, isDefault: false, order: 1 },
+        { id: 'done', label: 'Done', category: 'closed', isFixed: true, isDefault: false, order: 2 },
+        { id: 'cancelled', label: 'Cancelled', category: 'closed', isFixed: true, isDefault: false, order: 3 },
+      ],
+      defaultStatusId: 'todo',
+    } as never)
+    //交办 by the status's display name (which IS its id) — resolved, no throw.
+    const okResult = await facadeFor('trigger-status-user').create({
+      projectId: 'proj-a',
+      input: { name: '周报', kind: 'triggered', trigger: { event: 'sessionStatus', status: 'st-nolabel' }, instruction: '做周报', enabled: false },
+    })
+    expect(okResult.ok).toBe(true)
+    expect(createCalls).toHaveLength(1)
+    expect(createCalls[0]).toEqual({
+      name: '周报',
+      kind: 'triggered',
+      trigger: { event: 'sessionStatus', status: 'st-nolabel' },
+      instruction: '做周报',
+      enabled: false,
+    })
+    // An unknown name still lists the missing-label status bare by id.
+    const miss = await facadeFor('trigger-status-user').create({
+      projectId: 'proj-a',
+      input: { name: '周报', kind: 'triggered', trigger: { event: 'sessionStatus', status: '没有的状态' }, instruction: '做周报' },
+    })
+    expect(miss.ok).toBe(false)
+    expect(miss.error).toContain('st-nolabel、done（完成）')
+    expect(miss.error).not.toContain('undefined')
+    expect(createCalls).toHaveLength(1)
+  })
 })
