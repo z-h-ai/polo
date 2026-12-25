@@ -156,6 +156,19 @@ export interface HomeAppDirectoryContext {
    * and is exercised by fixture tests only.
    */
   lostCircleIds?: ReadonlySet<string> | null
+  /**
+   * POO-539 (M18/S9): identity keys (see {@link HomeAppDirectoryEntry.identityKey})
+   * of the catalog's WITHDRAWN rows this device AUTHORITATIVELY KNOWS to have
+   * installed. When this input is a Set (the install-state probe has
+   * answered), a withdrawn row whose key is absent drops out of the directory
+   * entirely — a member who never installed the work sees it disappear, not a
+   * permanent gray stub — while a withdrawn row whose key is present stays as
+   * the「已不可用」row with its 删除本机份 outlet. Absent/undefined (probe
+   * still in flight or failed) keeps the previous behavior — every withdrawn
+   * row stays visible — so a slow or failed probe never flashes a stub away
+   * and back.
+   */
+  withdrawnInstalledKeys?: ReadonlySet<string> | null
 }
 
 export interface HomeAppDirectory {
@@ -182,6 +195,13 @@ export interface HomeAppDirectory {
     duplicatesDropped: number
     /** Rows refused consumer-side (see rejections). */
     rejectedRows: number
+    /**
+     * POO-539 (M18/S9): withdrawn tombstones dropped because this device is
+     * authoritatively known NOT to have installed them (never-installed
+     * members see the work disappear instead of a permanent stub). Stays 0
+     * while the install-state probe has not answered.
+     */
+    withdrawnDropped: number
   }
 }
 
@@ -304,7 +324,7 @@ export function selectHomeAppDirectory(
   context: HomeAppDirectoryContext,
 ): HomeAppDirectory {
   const rejections: HomeAppDirectoryRejection[] = []
-  const stats = { catalogRows: 0, duplicatesDropped: 0, rejectedRows: 0 }
+  const stats = { catalogRows: 0, duplicatesDropped: 0, rejectedRows: 0, withdrawnDropped: 0 }
 
   if (!catalog || !context.accountId || !context.productSpaceId) {
     if (catalog) {
@@ -379,6 +399,21 @@ export function selectHomeAppDirectory(
       }
     }
     const availability: HomeAppDirectoryAvailability = app.availability ?? 'unavailable'
+    // POO-539 (M18/S9): a withdrawn tombstone only stays when this device is
+    // authoritatively known to hold the installation (the「已不可用」row with
+    // its 删除本机份 outlet). A member who never installed it sees the work
+    // DISAPPEAR — the "never hidden" stub retention of POO-43/POO-205 is
+    // retired. The gate is tri-state: while the install probe has not
+    // answered (input absent) every tombstone keeps the old retention, so a
+    // slow probe never flashes a row away and back.
+    if (
+      availability === 'withdrawn'
+      && context.withdrawnInstalledKeys
+      && !context.withdrawnInstalledKeys.has(getCatalogAppIdentityKey(catalog, app))
+    ) {
+      stats.withdrawnDropped += 1
+      continue
+    }
     // POO-205 display rule: a `self` source's display name IS the entry's own
     // name — provenance of a member-created work never surfaces as a foreign
     // label. The RAW `app.catalogSources` above stays untouched (operation

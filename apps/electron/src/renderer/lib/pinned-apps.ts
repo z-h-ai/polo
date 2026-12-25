@@ -1,6 +1,7 @@
 import type { TFunction } from 'i18next'
 import { GENUI_PINNED_APP_ID_PREFIX } from '../../shared/types'
 import type { AppDefinition } from '../../shared/tab-browser-types'
+import type { MyAppSummary } from '@polo-ai/shared/protocol'
 
 /**
  * POO-340 — the row model for the device-local apps (保存到本机, ex 固定到
@@ -29,4 +30,41 @@ export function selectPinnedCanvasApps(apps: AppDefinition[]): AppDefinition[] {
 /** Display name: the saved title the bridge recorded at save time. */
 export function pinnedCanvasAppLabel(app: AppDefinition, t: TFunction): string {
   return app.name || t('homeApps.canvas.fallbackName')
+}
+
+/**
+ * POO-539 (Q9-A/M16) — the home merge of a self-made app's device-local row
+ * and its SPACE row. The共同键 is the save idempotency `sourceKey`
+ * (`genui:<sessionId>:<appId>`; `MyAppSummary.sourceKey` rides the admin wire
+ * since POL-397, and the device-local AppDefinition carries it since this
+ * card). The rule the spec fixes: the SAME sourceKey renders ONE row — the
+ * SPACE row wins (it carries publish state and version) and the local copy
+ * rides along as its offline-openable twin. Rows without a sourceKey (pre-
+ * POO-539 local saves) are never force-merged here — the one-shot legacy
+ * migration backfills their sourceKey, after which this merge applies.
+ *
+ * Pure so the grid stays testable without Jotai; returns the local rows that
+ * still render as their own cards (`visibleLocalApps` — every row the space
+ * list does not already cover) plus the sourceKey → local-app index the
+ * space rows read their local twin from.
+ */
+export function mergeLocalAppsWithSpaceApps(
+  localApps: readonly AppDefinition[],
+  spaceApps: readonly Pick<MyAppSummary, 'sourceKey'>[],
+): {
+  visibleLocalApps: AppDefinition[]
+  localBySourceKey: Map<string, AppDefinition>
+} {
+  const spaceSourceKeys = new Set<string>()
+  for (const app of spaceApps) {
+    if (app.sourceKey) spaceSourceKeys.add(app.sourceKey)
+  }
+  const visibleLocalApps: AppDefinition[] = []
+  const localBySourceKey = new Map<string, AppDefinition>()
+  for (const app of localApps) {
+    if (app.sourceKey) localBySourceKey.set(app.sourceKey, app)
+    if (app.sourceKey && spaceSourceKeys.has(app.sourceKey)) continue
+    visibleLocalApps.push(app)
+  }
+  return { visibleLocalApps, localBySourceKey }
 }

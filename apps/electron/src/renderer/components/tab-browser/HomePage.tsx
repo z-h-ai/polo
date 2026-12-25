@@ -10,6 +10,7 @@ import type { HomeAppUsageRecord } from '@/lib/home-app-usage'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import type { CatalogApp } from '@polo-ai/shared/admin'
+import { getCatalogAppIdentityKey } from '@polo-ai/shared/admin/catalog-view'
 import { DropdownMenu, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { StyledDropdownMenuItem } from '@/components/ui/styled-dropdown'
 import { WorkbenchMenuContent } from '@/components/ui/workbench-controls'
@@ -91,7 +92,8 @@ import {
   catalogStateMessage,
   homeAppErrorPresentation,
 } from '@/lib/home-app-errors'
-import { pinnedCanvasAppLabel, selectPinnedCanvasApps } from '@/lib/pinned-apps'
+import { mergeLocalAppsWithSpaceApps, pinnedCanvasAppLabel, selectPinnedCanvasApps } from '@/lib/pinned-apps'
+import { GENUI_MYAPPS_CHANGED_EVENT, removePendingGenUiSave } from '@/lib/gen-ui-app-space-sync'
 import { HomeAppErrorToastDescription } from './HomeAppErrorToastDescription'
 import {
   hasOnlyLostCircleSources,
@@ -671,6 +673,13 @@ export function HomePage({ onEnterProject }: {
   )
   const usageContextKeyRef = useRef(usageContextKey)
   usageContextKeyRef.current = usageContextKey
+  // POO-539: the per-space pending-save context — the same key the save
+  // bridges enqueue under and the space-sync bridge drains, so this page's
+  // delete paths can drop a queued save instead of letting it resurrect the
+  // deleted row.
+  const spaceSyncContextKey = catalog.productSpace?.productSpaceContextKey
+    ? createHomeQuickAccessContextKey(catalog.productSpace.productSpaceContextKey)
+    : null
 
   // H1 projection: the authoritative full directory of the CURRENT space,
   // with loading/vacuum/error/denied/offline as distinct phases. F2: the C2
@@ -686,6 +695,30 @@ export function HomePage({ onEnterProject }: {
     ),
     [circlesResource?.circles, circlesResource?.memberships, entitlementNow],
   )
+  // POO-539 (M18/S9): the withdrawn-stub gate. The catalog's tombstones stay
+  // visible ONLY for rows this device is authoritatively known to have
+  // installed (the「已不可用」row with its 删除本机份 outlet); a member who
+  // never installed the work sees it disappear. The set is computed from the
+  // RAW withdrawn rows (not the projected directory — the directory consumes
+  // this set) and stays `undefined` while the install probe has not answered
+  // or failed, so a slow probe never flashes a stub away and back.
+  const withdrawnInstalledKeys = useMemo<ReadonlySet<string> | undefined>(() => {
+    const catalogEntry = catalog.state.catalog
+    if (!catalogEntry || !catalog.state.installStatesLoaded) return undefined
+    const withdrawn = catalogEntry.withdrawnApps ?? []
+    if (withdrawn.length === 0) return undefined
+    const keys = new Set<string>()
+    for (const app of withdrawn) {
+      if (catalog.getInstallState(app)?.state === 'installed') {
+        keys.add(getCatalogAppIdentityKey(catalogEntry, app))
+      }
+    }
+    return keys
+  }, [
+    catalog.getInstallState,
+    catalog.state.catalog,
+    catalog.state.installStatesLoaded,
+  ])
   const directory = useMemo<HomeAppDirectory>(
     () => selectHomeAppDirectory(catalog.state.catalog, {
       accountId: catalog.productSpace?.accountId ?? null,
@@ -698,6 +731,7 @@ export function HomePage({ onEnterProject }: {
       // 我的应用 entries into their own partition.
       memberCatalogEntryIds: new Set(Object.keys(catalog.state.memberCatalogEntryIds ?? {})),
       lostCircleIds,
+      withdrawnInstalledKeys,
     }),
     [
       catalog.productSpace?.accountId,
@@ -709,6 +743,7 @@ export function HomePage({ onEnterProject }: {
       catalog.state.memberCatalogEntryIds,
       lostCircleIds,
       spaceKind,
+      withdrawnInstalledKeys,
     ],
   )
   const phase = directory.phase
@@ -1678,6 +1713,16 @@ export function HomePage({ onEnterProject }: {
   // refuses it anyway — double safeguard).
   const myApps = useMyApps()
 
+  // POO-539 (Q9-A/Q10-B): a save landing under us (from a project tab's
+  // card, the unified save chain, or the space-sync bridge's pending-queue
+  // drain) notifies — re-read the list immediately so the sourceKey merge
+  // folds the device-local and space rows without a page remount.
+  useEffect(() => {
+    const listener = () => { void myApps.refresh() }
+    window.addEventListener(GENUI_MYAPPS_CHANGED_EVENT, listener)
+    return () => window.removeEventListener(GENUI_MYAPPS_CHANGED_EVENT, listener)
+  }, [myApps])
+
   // POO-340: the device-local apps (保存到本机, the POO-154 list) now render
   // INSIDE the 我的应用 grid, before the space rows. The list is a local fact
   // independent of the catalog phases, so it is read straight from the tab
@@ -1749,14 +1794,18 @@ export function HomePage({ onEnterProject }: {
   type HomeAppListRow = HomeAppCardModel & (
     | { kind: 'connector' }
     | { kind: 'directory'; entry: HomeAppDirectoryEntry }
-    | { kind: 'own'; app: MyAppSummary }
+    | { kind: 'own'; app: MyAppSummary; localApp?: AppDefinition }
   )
 
   /** D6: one 我做的应用 card — a space-saved unpublished row or a
-   * device-local canvas row (Q10-B: treated as unpublished). */
+   * device-local canvas row (Q10-B: treated as unpublished). A space row
+   * whose sourceKey matches a device-local entry renders as the ONE merged
+   * row (Q9-A: the space row wins) and carries `localApp` — the device-local
+   * copy that keeps the card openable when the space side cannot resolve
+   * (offline / non-ready phase). */
   type HomeMineCard =
     | { kind: 'local'; app: AppDefinition }
-    | { kind: 'myapp'; app: MyAppSummary }
+    | { kind: 'myapp'; app: MyAppSummary; localApp?: AppDefinition }
 
   /** The catalog rows as sortable card rows. While the directory cannot prove
    * launchability (non-ready phase over a retained cache) the rows keep their
@@ -1774,17 +1823,29 @@ export function HomePage({ onEnterProject }: {
       usageKey: entry.identityKey,
     }))
   ), [matchableEntries])
+  /** Q9-A: the device-local rows merged against the SPACE rows by the save
+   * idempotency sourceKey — one sourceKey renders ONE row (the space row
+   * wins and carries the local copy); local rows the space list does not
+   * cover render as their own cards. */
+  const localMerge = useMemo(
+    () => mergeLocalAppsWithSpaceApps(localApps, myApps.state.apps),
+    [localApps, myApps.state.apps],
+  )
+
   const ownPublishedRows = useMemo<HomeAppListRow[]>(() => (
     ownPublishedApps.map(app => ({
       kind: 'own' as const,
       app,
+      // Q9-A: the merged row carries the device-local copy so the open
+      // action can fall back to it when the space side cannot resolve.
+      localApp: localMerge.localBySourceKey.get(app.sourceKey ?? ''),
       key: `own:${app.appId}`,
       name: app.name,
       description: app.description,
       iconSpec: app.icon,
       usageKey: app.appId,
     }))
-  ), [ownPublishedApps])
+  ), [localMerge, ownPublishedApps])
 
   /** D5: cards never name their maker — except when two list rows share a
    * name and would be indistinguishable; then the row carries one creator
@@ -1905,9 +1966,13 @@ export function HomePage({ onEnterProject }: {
    * the data). Device-local rows come first (their local fact is always
    * authoritative), then the space-saved unpublished rows. */
   const mineCards = useMemo<HomeMineCard[]>(() => [
-    ...localApps.map(app => ({ kind: 'local' as const, app })),
-    ...ownUnpublishedApps.map(app => ({ kind: 'myapp' as const, app })),
-  ], [localApps, ownUnpublishedApps])
+    ...localMerge.visibleLocalApps.map(app => ({ kind: 'local' as const, app })),
+    ...ownUnpublishedApps.map(app => ({
+      kind: 'myapp' as const,
+      app,
+      localApp: localMerge.localBySourceKey.get(app.sourceKey ?? ''),
+    })),
+  ], [localMerge, ownUnpublishedApps])
 
   // Open handler: the fail-closed gate demanded by the H1 reviewer contract.
   // A cached row NEVER carries launch authority: offline/denied/error phases
@@ -1999,8 +2064,15 @@ export function HomePage({ onEnterProject }: {
   // (or stale-versioned) row takes the shared install-and-launch step
   // (POO-237: no confirmation dialog); an installed one publishes the
   // fresh grant as-is.
-  const handleOpenMyApp = useCallback(async (app: MyAppSummary) => {
+  const handleOpenMyApp = useCallback(async (app: MyAppSummary, localApp?: AppDefinition | null) => {
     if (phase !== 'ready') {
+      // Q9-A: the merged row carries the device-local copy — when the space
+      // side cannot resolve (offline / non-ready phase over a retained
+      // cache), the local bundle still opens (a local fact, no grant needed).
+      if (localApp) {
+        openApp(localApp)
+        return
+      }
       toast.error(
         phase === 'offline'
           ? t('homeApps.organization.offlineWarning')
@@ -2072,6 +2144,12 @@ export function HomePage({ onEnterProject }: {
       }
       await memberActions.installAndOpen(catalogRow)
     } catch (error) {
+      // The space open failed mid-flight; the device-local copy (Q9-A merged
+      // row) is the honest offline-capable fallback before the error toast.
+      if (localApp) {
+        openApp(localApp)
+        return
+      }
       toast.error(t('homeApps.errors.openTitle', { name: app.name }), {
         description: (
           <HomeAppErrorToastDescription
@@ -2080,7 +2158,7 @@ export function HomePage({ onEnterProject }: {
         ),
       })
     }
-  }, [catalog, launchHandoff, memberActions, phase, spaceKind, t])
+  }, [catalog, launchHandoff, memberActions, openApp, phase, spaceKind, t])
 
   const handlePublishMyApp = useCallback(async (app: MyAppSummary) => {
     setPublishConfirmTarget(null)
@@ -2115,6 +2193,11 @@ export function HomePage({ onEnterProject }: {
     setDeleteConfirmTarget(null)
     try {
       await myApps.delete(app.appId)
+      // POO-539: a pending space save for this sourceKey must NOT resurrect
+      // the deleted row — drop it from this context's queue.
+      if (app.sourceKey && spaceSyncContextKey) {
+        removePendingGenUiSave(spaceSyncContextKey, app.sourceKey)
+      }
       toast.success(t('poo205.myApps.toast.deleted', { name: app.name }))
       // A published row's shared entry is gone too — refresh the directory.
       await catalog.sync(true)
@@ -2123,7 +2206,7 @@ export function HomePage({ onEnterProject }: {
         description: myAppsErrorText(error),
       })
     }
-  }, [catalog, myApps, myAppsErrorText, t])
+  }, [catalog, myApps, myAppsErrorText, spaceSyncContextKey, t])
 
   const confirmUninstall = async () => {
     const app = uninstallTarget
@@ -3030,7 +3113,7 @@ export function HomePage({ onEnterProject }: {
                         disabledTitle={stripItemDisabledTitleFor(row)}
                         onOpen={() => {
                           if (row.kind === 'connector') openApp(CONNECTOR_APP_DEFINITION)
-                          else if (row.kind === 'own') void handleOpenMyApp(row.app)
+                          else if (row.kind === 'own') void handleOpenMyApp(row.app, row.localApp)
                           else handleOpenApp(row.entry)
                         }}
                       />
@@ -3182,7 +3265,7 @@ export function HomePage({ onEnterProject }: {
                       <HomeAppMidCard
                         model={row}
                         testId={`home-directory-own-${app.appId}`}
-                        onOpen={() => { void handleOpenMyApp(app) }}
+                        onOpen={() => { void handleOpenMyApp(app, row.localApp) }}
                         actions={(
                           <div className="absolute right-[10px] top-[10px] z-10">
                             <DropdownMenu>
@@ -3528,7 +3611,7 @@ export function HomePage({ onEnterProject }: {
                           }}
                           testId={`home-myapp-card-${app.appId}`}
                           ariaBusy={publishing || deleting || undefined}
-                          onOpen={() => { void handleOpenMyApp(app) }}
+                          onOpen={() => { void handleOpenMyApp(app, card.localApp) }}
                           actions={(
                             <>
                               {/* Publish (enterprise only) — the explicit
@@ -3670,8 +3753,17 @@ export function HomePage({ onEnterProject }: {
                 const target = deleteConfirmTarget
                 if (!target) return
                 setDeleteConfirmTarget(null)
-                if (target.kind === 'myapp') void handleDeleteMyApp(target.app)
-                else void removeApp(target.app.id)
+                if (target.kind === 'myapp') {
+                  void handleDeleteMyApp(target.app)
+                } else {
+                  // POO-539: removing the device-local entry must not leave a
+                  // pending space save that would resurrect the app as a
+                  // space row.
+                  if (target.app.sourceKey && spaceSyncContextKey) {
+                    removePendingGenUiSave(spaceSyncContextKey, target.app.sourceKey)
+                  }
+                  void removeApp(target.app.id)
+                }
               }}
             >
               {t('poo205.myApps.deleteConfirmAction')}
