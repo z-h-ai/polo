@@ -232,4 +232,24 @@ describe('resolveTriggerLabel (POO-510)', () => {
       expect(r.error).not.toContain('标签34');
     }
   });
+
+  it('exactly 30 names → no 等; 31 names → 等 and the 31st name is absent (boundary)', () => {
+    const exactly30: LabelConfig[] = Array.from({ length: 30 }, (_, i) => ({ id: `l${i}`, name: `标签${i}` }));
+    const r30 = resolveTriggerLabel('没有的', exactly30);
+    expect(r30.ok).toBe(false);
+    if (!r30.ok) {
+      expect(r30.error).toContain('标签0');
+      expect(r30.error).toContain('标签29');
+      expect(r30.error).not.toContain(' 等');
+    }
+
+    const thirtyOne = [...exactly30, { id: 'l30', name: '标签30' }];
+    const r31 = resolveTriggerLabel('没有的', thirtyOne);
+    expect(r31.ok).toBe(false);
+    if (!r31.ok) {
+      expect(r31.error).toContain(' 等');
+      expect(r31.error).toContain('标签29');
+      expect(r31.error).not.toContain('标签30');
+    }
+  });
 });
