@@ -1702,7 +1702,7 @@
   "home.projects.showAllLink_other": "Összes {{count}}",
   "home.projects.stale": "Lehet, hogy nem naprakész",
   "home.projects.title": "Projektek",
-  "home.projects.titlePersonal": "Saját projektjeim",
+  "home.projects.titlePersonal": "Projektek",
   "home.projects.unarchive": "Archiválás visszavonása",
   "home.projects.unarchiveFailed": "Az archiválást nem sikerült visszavonni. Próbáld újra később.",
   "home.projects.unavailable": "Már nincs hozzáférése ehhez a projekthez",

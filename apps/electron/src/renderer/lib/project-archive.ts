@@ -2,23 +2,29 @@
  * POO-537 — project archive, renderer-side helpers (spec D3/D9/D10).
  *
  * Pure split/format/permission helpers PLUS the wire seam the home surfaces
- * use. The wire seam is the LAST piece of this card: it stays fail-closed
- * (capability = unsupported) until the regenerated POL-397 contract lands and
- * the pm archive channels are wired through the transport — spec C-02 keeps
- * every archive entry hidden meanwhile, so the stub cannot leak a half-built
- * feature into the UI.
+ * use. The seam rides the pm archive channels (POL-397 slice, wired by this
+ * card): `pm:archiveProject` / `pm:restoreProject` write and
+ * `pm:listArchivedProjects` answers the archived rows AND the C-02 capability
+ * verdict — the answer's `contractVersion` literal is 「r4」 exactly when the
+ * connected backend serves the archive slice; a legacy backend answers the
+ * frozen r1/r2 shape (or 404s) and every archive entry stays hidden while
+ * everything else works untouched.
  *
  * Nothing here is an authorization: the caller still re-proves role from the
  * directory row, and the server re-proves it again on every write (the
- * renderer seam merely keeps a member's menu honest).
+ * renderer seam merely keeps a member's menu honest — A-07: the direct member
+ * call is refused 403 prj_forbidden server-side).
  */
 
 import type { ProjectDirectoryEntry } from './project-directory'
 
-/** The archive write surface needs exactly the committed-scope identity. */
+/** The archive surface needs exactly the committed-scope identity. The
+ * `organizationEnterpriseId` rides along for ENTERPRISE scopes only (the
+ * strict personal wire must not even see the key — POO-269's R2 discipline). */
 export interface ProjectArchiveScopeInput {
   accountId: string
   productSpaceId: string
+  organizationEnterpriseId?: string
 }
 
 /**
@@ -83,43 +89,184 @@ export function parseArchivedMonthDay(
   return { month, day }
 }
 
-// ── The wire seam (fail-closed until the POL-397 contract lands) ────────────
-
-/**
- * Whether the connected backend serves the archive slice. The probe is the
- * C-02 switch: a backend without the slice (404 / unknown-method on the
- * archived-list read) keeps every archive entry hidden and everything else
- * working.
- *
- * PHASE STUB (POO-537 Phase 1): the regenerated POL-397 contract had not
- * landed in this tree when this shipped, so the seam answers "unsupported"
- * unconditionally — the honest fail-closed default. Phase 2 replaces this
- * body with the real archived-list probe (and `requestProjectArchive` /
- * `requestProjectUnarchive` with the pm archive channels).
- */
-export async function probeProjectArchiveCapability(): Promise<boolean> {
-  return false
+/** One normalized archived row (the pm:listArchivedProjects projection). */
+export interface ArchivedProjectRow {
+  id: string
+  name: string
+  role: ProjectDirectoryEntry['role']
+  purpose?: string
+  memberCount?: number
+  organizationEnterpriseId?: string
+  organizationProductSpaceId: string
+  archivedAt: string
 }
 
-export class ProjectArchiveUnwiredError extends Error {
-  constructor() {
-    super('project archive wire seam is not connected yet (POL-397 contract pending)')
-    this.name = 'ProjectArchiveUnwiredError'
+/**
+ * Normalizes one row of the pm:listArchivedProjects answer (either the
+ * organization r4 union or the personal one) into the directory-row shape.
+ * Rows the backend reports as unarchived (`archivedAt` null/absent) are
+ * dropped — an archived list row without a stamp carries no archived-page
+ * fact, and inventing one would be a lie (P4 discipline). Tolerant to the
+ * frozen shapes an old backend may answer through the union (those bodies
+ * fail the C-02 version check upstream and never reach a render).
+ */
+export function normalizeArchivedRow(
+  row: Record<string, unknown>,
+  fallbackSpaceId: string,
+): ArchivedProjectRow | null {
+  if (typeof row.id !== 'string' || row.id.length === 0) return null
+  if (typeof row.name !== 'string') return null
+  if (typeof row.archivedAt !== 'string' || row.archivedAt.length === 0) return null
+  // The wire field is `myRole` (ProjectSummary family); anything off the
+  // frozen enum degrades to the unprivileged default (member sees no
+  // archive actions — fail-closed).
+  const role = row.myRole === 'owner' || row.myRole === 'manager' || row.myRole === 'member'
+    ? row.myRole as ProjectDirectoryEntry['role']
+    : 'member'
+  const purpose = typeof row.purpose === 'string' && row.purpose.length > 0 ? row.purpose : undefined
+  const memberCount = typeof row.memberCount === 'number' && Number.isFinite(row.memberCount)
+    ? row.memberCount
+    : undefined
+  const organizationEnterpriseId = typeof row.organizationEnterpriseId === 'string' && row.organizationEnterpriseId.length > 0
+    ? row.organizationEnterpriseId
+    : undefined
+  const organizationProductSpaceId = typeof row.organizationProductSpaceId === 'string' && row.organizationProductSpaceId.length > 0
+    ? row.organizationProductSpaceId
+    : fallbackSpaceId
+  return {
+    id: row.id,
+    name: row.name,
+    role,
+    ...(purpose !== undefined ? { purpose } : {}),
+    ...(memberCount !== undefined ? { memberCount } : {}),
+    ...(organizationEnterpriseId !== undefined ? { organizationEnterpriseId } : {}),
+    organizationProductSpaceId,
+    archivedAt: row.archivedAt,
   }
 }
 
-/** `pm:archiveProject` write. Phase stub — rejects before any local change. */
-export async function requestProjectArchive(
-  _scope: ProjectArchiveScopeInput,
-  _projectId: string,
-): Promise<void> {
-  throw new ProjectArchiveUnwiredError()
+/** A bridge function that may be absent on stale preloads/tests. */
+type OptionalBridge = ((input: unknown) => Promise<unknown>) | undefined
+
+function archiveBridge(name: 'pmArchiveProject' | 'pmRestoreProject' | 'pmListArchivedProjects'): OptionalBridge {
+  const api = window.electronAPI as unknown as Record<string, OptionalBridge>
+  return typeof api[name] === 'function' ? api[name] : undefined
 }
 
-/** `pm:unarchiveProject` (POL-397 「恢复」) write. Phase stub — rejects. */
-export async function requestProjectUnarchive(
-  _scope: ProjectArchiveScopeInput,
-  _projectId: string,
+/** The per-scope C-02 verdict cache (`accountId:productSpaceId` → served?).
+ * A DEFINITIVE answer is cached for the session: r4 = served; a frozen r1/r2
+ * body = the backend does not serve the slice (never re-asked — 失败按不可用
+ * 处理 applies to the definitive「不支持」verdict). A TRANSPORT failure is NOT
+ * cached — it reads as not-served for THIS call and the next Home mount
+ * retries, so a probe that raced the fence commit (or a network blip) cannot
+ * pin the entries hidden for a whole session. */
+const archiveCapabilityByScope = new Map<string, boolean>()
+
+export function __resetProjectArchiveCapabilityForTests(): void {
+  archiveCapabilityByScope.clear()
+}
+
+/**
+ * Whether the connected backend serves the archive slice, for THIS account +
+ * space. Probes ONCE per scope (the archived-list read) and caches the
+ * verdict: `contractVersion === 'poo205-contract-r4'` = served; a frozen
+ * r1/r2 body, a missing bridge (stale preload) or any failure = not served
+ * (C-02: every archive entry hidden, everything else untouched).
+ */
+export async function probeProjectArchiveCapability(
+  scope: ProjectArchiveScopeInput,
+): Promise<boolean> {
+  const key = `${scope.accountId}:${scope.productSpaceId}`
+  const cached = archiveCapabilityByScope.get(key)
+  if (cached !== undefined) return cached
+  const bridge = archiveBridge('pmListArchivedProjects')
+  if (!bridge) {
+    archiveCapabilityByScope.set(key, false)
+    return false
+  }
+  try {
+    // The probe carries the FULL scope: an ENTERPRISE scope must include the
+    // organization id or the pm R2 union parses it as the PERSONAL branch and
+    // the fence refuses it (pm_scope_changed) — a false「不支持」verdict.
+    const input = scope.organizationEnterpriseId !== undefined
+      ? { accountId: scope.accountId, productSpaceId: scope.productSpaceId, organizationEnterpriseId: scope.organizationEnterpriseId }
+      : { accountId: scope.accountId, productSpaceId: scope.productSpaceId }
+    const response = await bridge(input) as
+      | { contractVersion?: unknown; projects?: unknown }
+      | null
+    const served = typeof response?.contractVersion === 'string'
+      && response.contractVersion === 'poo205-contract-r4'
+      && Array.isArray(response.projects)
+    // Cache the DEFINITIVE verdict (r4 vs frozen shape) only.
+    archiveCapabilityByScope.set(key, served)
+    return served
+  } catch {
+    // A transport failure reads as not-served for THIS call and is NOT
+    // cached: the next mount retries (a probe that raced the fence commit
+    // cannot pin the entries hidden for a whole session).
+    return false
+  }
+}
+
+/**
+ * The archived rows for one scope: normalized directory entries (newest
+ * archive first — the backend's order, and normalizeArchivedRow preserves
+ * it). Null = the backend does not serve the slice (the C-02 probe failed)
+ * — callers render the archived partition as empty and keep the header link
+ * hidden. A call failure (transport blip over a SERVING backend) also reads
+ * null; the next reload retries.
+ */
+export async function fetchArchivedProjects(
+  scope: ProjectArchiveScopeInput,
+): Promise<ArchivedProjectRow[] | null> {
+  if (!(await probeProjectArchiveCapability(scope))) return null
+  const bridge = archiveBridge('pmListArchivedProjects')
+  if (!bridge) return null
+  try {
+    // Same full-scope discipline as the probe: an ENTERPRISE scope must ride
+    // the organization id or the pm R2 union parses it as the PERSONAL branch
+    // and the fence refuses it.
+    const input = scope.organizationEnterpriseId !== undefined
+      ? { accountId: scope.accountId, productSpaceId: scope.productSpaceId, organizationEnterpriseId: scope.organizationEnterpriseId }
+      : { accountId: scope.accountId, productSpaceId: scope.productSpaceId }
+    const response = await bridge(input) as
+      | { projects?: unknown }
+      | null
+    const rows = Array.isArray(response?.projects) ? response!.projects as Array<Record<string, unknown>> : []
+    const normalized: ArchivedProjectRow[] = []
+    for (const row of rows) {
+      const entry = normalizeArchivedRow(row, scope.productSpaceId)
+      if (entry) normalized.push(entry)
+    }
+    return normalized
+  } catch {
+    return null
+  }
+}
+
+/** `pm:archiveProject` write. Throws on failure — the CALLER keeps the card
+ * in place and surfaces one error toast (D10: zero optimistic changes). */
+export async function requestProjectArchive(
+  scope: ProjectArchiveScopeInput,
+  projectId: string,
 ): Promise<void> {
-  throw new ProjectArchiveUnwiredError()
+  const bridge = archiveBridge('pmArchiveProject')
+  if (!bridge) throw new Error('project archive bridge unavailable')
+  const input = scope.organizationEnterpriseId !== undefined
+    ? { accountId: scope.accountId, productSpaceId: scope.productSpaceId, organizationEnterpriseId: scope.organizationEnterpriseId, projectId }
+    : { accountId: scope.accountId, productSpaceId: scope.productSpaceId, projectId }
+  await bridge(input)
+}
+
+/** `pm:restoreProject` (POL-397 「恢复」) write. Same failure contract. */
+export async function requestProjectUnarchive(
+  scope: ProjectArchiveScopeInput,
+  projectId: string,
+): Promise<void> {
+  const bridge = archiveBridge('pmRestoreProject')
+  if (!bridge) throw new Error('project restore bridge unavailable')
+  const input = scope.organizationEnterpriseId !== undefined
+    ? { accountId: scope.accountId, productSpaceId: scope.productSpaceId, organizationEnterpriseId: scope.organizationEnterpriseId, projectId }
+    : { accountId: scope.accountId, productSpaceId: scope.productSpaceId, projectId }
+  await bridge(input)
 }

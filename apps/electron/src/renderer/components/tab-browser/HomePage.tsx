@@ -60,10 +60,11 @@ import {
   type ProjectVisitRecord,
 } from '@/lib/project-directory'
 import {
-  probeProjectArchiveCapability,
+  fetchArchivedProjects,
   requestProjectArchive,
   requestProjectUnarchive,
   splitProjectDirectoryByArchive,
+  type ArchivedProjectRow,
 } from '@/lib/project-archive'
 import {
   AllProjectsPageView,
@@ -891,6 +892,10 @@ export function HomePage({ onEnterProject }: {
         // failed read never reaches this, so a network blip cannot strip tabs.
         reconcileOpenProjectTabs(jotaiStore, {
           visibleProjects: response.projects,
+          // POO-537 (A-08): the archived partition rides the SAME read — an
+          // open tab of an archived project must NOT be closed by the
+          // r4 default list's exclusion; it stays usable with the badge.
+          archivedProjects: latestArchivedRowsRef.current,
           workspaceId: appShellForReconcile?.activeWorkspaceId ?? null,
         })
         return { kind: 'ok', entries }
@@ -1012,32 +1017,108 @@ export function HomePage({ onEnterProject }: {
     () => new Set(projectPins.map(pin => pin.productSpaceId)),
     [projectPins],
   )
+  // ── POO-537 — project archive (spec D3/D9/D10) ────────────────────────────
+  // Capability + archived rows in ONE per-scope read (C-02/HOME5-C-02): the
+  // archived-list answer's `contractVersion` literal is the verdict — r4 =
+  // the backend serves the slice and the rows feed the「已归档项目」page, the
+  // counts and the「已归档 (N) ›」link; a legacy backend answers the frozen
+  // shape (or fails) and every archive entry stays hidden while everything
+  // else works untouched. The verdict caches per account+space inside the
+  // lib (a backend that ships the slice later lights the entries up on the
+  // next mount, never mid-session). Bumped together with the directory
+  // reloads so a write's re-read lands on BOTH surfaces.
+  const [archiveAvailable, setArchiveAvailable] = useState(false)
+  const [archivedRows, setArchivedRows] = useState<ArchivedProjectRow[]>([])
+  const [archivedReloadTick, setArchivedReloadTick] = useState(0)
+  const reloadArchived = useCallback(() => setArchivedReloadTick(tick => tick + 1), [])
+  // The render-current archived partition, readable from long-lived closures
+  // (the directory read's reconcile below always sees the LATEST rows —
+  // HOME5-A-08's badge flip rides the next successful read, never a stale
+  // capture).
+  const latestArchivedRowsRef = useRef<ArchivedProjectRow[]>([])
+  latestArchivedRowsRef.current = archivedRows
+  useEffect(() => {
+    if (!projectsOrgScope || !projectsAccountId) {
+      setArchiveAvailable(false)
+      setArchivedRows([])
+      return
+    }
+    let cancelled = false
+    const scope = {
+      accountId: projectsAccountId,
+      productSpaceId: projectsOrgScope.productSpaceId,
+      ...(projectsOrgScope && 'organizationEnterpriseId' in projectsOrgScope
+        ? { organizationEnterpriseId: projectsOrgScope.organizationEnterpriseId }
+        : {}),
+    }
+    void (async () => {
+      const rows = await fetchArchivedProjects(scope)
+      if (cancelled) return
+      // Null = not served (or the read failed over a serving backend): the
+      // honest archived partition is EMPTY and the entries stay hidden; the
+      // next reload/mount retries.
+      setArchiveAvailable(rows !== null)
+      setArchivedRows(rows ?? [])
+    })()
+    return () => { cancelled = true }
+  }, [projectsAccountId, projectsOrgScope, archivedReloadTick])
+
   // POO-537 (spec D3/D9): the directory partitions by archive state FIRST —
   // the home grid, the 全部项目 page, the counts and both searches speak
   // ONLY the active partition (a row without `archivedAt` is unarchived, so
-  // a backend without the archive slice behaves exactly as before). The
-  // archived partition keeps its own order: newest archive first (the lib
-  // split sorts it). The「继续上次」card below deliberately reads the FULL
-  // directory (spec S6: 归档后照常显示 — 正在做的项目不因归档消失).
+  // a backend without the archive slice behaves exactly as before). On an
+  // r4 backend the default list ALREADY excludes archived rows; the two
+  // exclusion layers compose:
+  // - the wire/cache rows that carry an `archivedAt` (a stale cache frame,
+  //   or a backend that answers the frozen list while the slice is served);
+  // - the ids the archived-list read returned (the r4 authority — covers a
+  //   cache frame written before this device ever saw the slice).
+  // The「继续上次」card below deliberately reads the FULL directory PLUS the
+  // archived partition (spec S6 定案: 归档后照常显示 — 你最近在用的项目不因
+  // 归档从「继续上次」或左侧会话列表消失；S6 是 2026-12-25 的用户定案，不是
+  // 疏漏——不要在这里「修」掉).
   const archivedSplit = useMemo(
     () => splitProjectDirectoryByArchive(projectEntries),
     [projectEntries],
   )
+  const archivedAll = useMemo(
+    () => splitProjectDirectoryByArchive(
+      [...archivedSplit.archived, ...archivedRows].filter((entry, index, all) =>
+        all.findIndex(candidate => candidate.id === entry.id) === index),
+    ).archived,
+    [archivedRows, archivedSplit.archived],
+  )
+  const archivedIds = useMemo(
+    () => new Set(archivedAll.map(entry => entry.id)),
+    [archivedAll],
+  )
+  const activeRows = useMemo(
+    () => archivedSplit.active.filter(entry => !archivedIds.has(entry.id)),
+    [archivedIds, archivedSplit.active],
+  )
   const sortedProjects = useMemo(
-    () => sortProjectDirectory(archivedSplit.active, projectVisits, i18n.language, projectPins),
-    [archivedSplit.active, i18n.language, projectVisits, projectPins],
+    () => sortProjectDirectory(activeRows, projectVisits, i18n.language, projectPins),
+    [activeRows, i18n.language, projectVisits, projectPins],
   )
   // The archived partition (已归档项目 page + counts), newest-archive first.
-  const sortedArchivedProjects = archivedSplit.archived
+  const sortedArchivedProjects = archivedAll
   // POO-430 Fix-B (review): the「继续上次」card reads the visit-order LEADER —
   // a pin is a USER display preference for the work-card grid, it must not
   // monopolize "continue last" (a pinned month-old project is not what the
   // member was last working on). Same sort discipline as the grid, WITHOUT
   // the pin table (the `pins` parameter is optional — omitting it yields the
-  // pure visit-recency order). Reads the FULL directory — see the S6 note.
+  // pure visit-recency order). Reads the FULL directory PLUS the archived
+  // partition (S6 定案, 2026-12-25: 归档后「继续上次」照常显示你最近在用的
+  // 项目——这是「你手上正在做的事」，不是「找项目的地方」；不要过滤，也不
+  // 要在这里「修」掉).
   const visitOrderedProjects = useMemo(
-    () => sortProjectDirectory(projectEntries, projectVisits, i18n.language),
-    [i18n.language, projectEntries, projectVisits],
+    () => sortProjectDirectory(
+      [...projectEntries, ...archivedAll].filter((entry, index, all) =>
+        all.findIndex(candidate => candidate.id === entry.id) === index),
+      projectVisits,
+      i18n.language,
+    ),
+    [archivedAll, i18n.language, projectEntries, projectVisits],
   )
   // POO-430 Fix-A (review): the session facts SUBSCRIBE through the derived
   // per-project index (atoms/home-session-index.ts) instead of the U2
@@ -1350,25 +1431,6 @@ export function HomePage({ onEnterProject }: {
     })
   }, [handleEnterProject])
 
-  // ── POO-537 — project archive (spec D3/D9/D10) ────────────────────────────
-  // Capability probe (C-02/HOME5-C-02): the archive entries exist ONLY while
-  // the connected backend serves the archive slice. Until the regenerated
-  // POL-397 contract lands, the seam answers "unsupported" — every entry
-  // (menu item, 已归档 (N) link, the archived page's unarchive action) stays
-  // hidden and everything else works untouched.
-  const [archiveAvailable, setArchiveAvailable] = useState(false)
-  useEffect(() => {
-    let cancelled = false
-    probeProjectArchiveCapability()
-      .then(supported => {
-        if (!cancelled) setArchiveAvailable(supported)
-      })
-      .catch(() => {
-        // A failed probe fails CLOSED: no archive entries.
-        if (!cancelled) setArchiveAvailable(false)
-      })
-    return () => { cancelled = true }
-  }, [])
 
   // One write at a time (a double click must not fire two RPCs — the same
   // presentation-only guard the entry path uses). No optimistic local
@@ -1388,17 +1450,25 @@ export function HomePage({ onEnterProject }: {
     setUnarchiveBusyId(entry.id)
     void (async () => {
       try {
-        await requestProjectUnarchive({ accountId, productSpaceId }, entry.id)
+        await requestProjectUnarchive({
+          accountId,
+          productSpaceId,
+          ...(projectsOrgScope && 'organizationEnterpriseId' in projectsOrgScope
+            ? { organizationEnterpriseId: projectsOrgScope.organizationEnterpriseId }
+            : {}),
+        }, entry.id)
         // S4: 取消归档以后不再置顶 — the pin was cleared at archive time;
-        // nothing to restore here.
+        // nothing to restore here. Both surfaces re-read: the project returns
+        // to the default lists and leaves the archived page (A-06).
         reloadProjects()
+        reloadArchived()
       } catch {
         toast.error(t('home.projects.unarchiveFailed'))
       } finally {
         setUnarchiveBusyId(null)
       }
     })()
-  }, [archiveBusyId, projectsAccountId, projectsOrgScope, reloadProjects, t, unarchiveBusyId])
+  }, [archiveBusyId, projectsAccountId, projectsOrgScope, reloadArchived, reloadProjects, t, unarchiveBusyId])
 
   // 归档 (spec D3, HOME5-A-01): NO confirmation dialog — the menu click
   // writes straight through. Success: the directory re-read drops the card
@@ -1414,12 +1484,20 @@ export function HomePage({ onEnterProject }: {
     setArchiveBusyId(entry.id)
     void (async () => {
       try {
-        await requestProjectArchive({ accountId, productSpaceId }, entry.id)
+        await requestProjectArchive({
+          accountId,
+          productSpaceId,
+          ...(projectsOrgScope && 'organizationEnterpriseId' in projectsOrgScope
+            ? { organizationEnterpriseId: projectsOrgScope.organizationEnterpriseId }
+            : {}),
+        }, entry.id)
         // S4: 归档时自动取消置顶 — drop THIS device's pin record first, then
-        // re-read so the card leaves the filtered surfaces.
+        // re-read BOTH surfaces: the default lists drop the card (the r4
+        // list excludes archived rows) and the archived page gains it.
         unpinProject(accountId, entry.id)
         setProjectPinsVersion(version => version + 1)
         reloadProjects()
+        reloadArchived()
         toast.success(t('home.projects.archivedToast', { name: entry.name }), {
           action: {
             label: t('common.cancel'),
@@ -1432,7 +1510,7 @@ export function HomePage({ onEnterProject }: {
         setArchiveBusyId(null)
       }
     })()
-  }, [archiveBusyId, handleUnarchiveProject, projectsAccountId, projectsOrgScope, reloadProjects, t, unarchiveBusyId])
+  }, [archiveBusyId, handleUnarchiveProject, projectsAccountId, projectsOrgScope, reloadArchived, reloadProjects, t, unarchiveBusyId])
 
   // The handler bundle ProjectWorkCard / the two pages share.
   const projectDirectoryHandlers: ProjectDirectoryHandlers = useMemo(() => ({

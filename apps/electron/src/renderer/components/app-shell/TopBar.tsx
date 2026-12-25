@@ -533,6 +533,19 @@ export function TopBar() {
                   ? tab.project?.name || tab.title
                   : localizedTabTitle(tab, t)}
               </span>
+              {/* POO-537 (POL-397 archive slice, HOME5-A-05/A-08): the
+              「已归档」 tab badge — an archived project's tab stays fully
+              usable (A2-b) and carries the small muted mark beside its name;
+              the reconciliation refresh flips it live (A-08). Tokens only —
+              readable in both themes, never the destructive look. */}
+              {tab.type === "project" && tab.project?.archivedAt && (
+                <span
+                  data-testid="topbar-tab-archived-badge"
+                  className="flex-none whitespace-nowrap rounded-md border border-border bg-transparent px-[5px] py-[1px] text-[10px] font-medium leading-[1.4] text-muted-foreground"
+                >
+                  {t("home.projects.archivedBadge")}
+                </span>
+              )}
               {/* POO-104: the assistant is a permanent entry — no close
                   control, so a mis-click next door can never yank the
                   workbench back to Home. Regular webapp tabs keep theirs.

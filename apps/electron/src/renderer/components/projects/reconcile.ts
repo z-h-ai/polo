@@ -43,18 +43,36 @@ export interface ProjectTabRemoval {
  * interpolated. */
 export const PROJECT_TAB_REMOVAL_TOAST_KEY = 'home.projects.noLongerMember'
 
+/** One open project tab whose carried archive stamp must flip (POO-537,
+ * HOME5-A-08): another manager archived (or restored) a project THIS device
+ * keeps open — the tab stays usable (A2-b: 归档后照常能用) and its「已归档」
+ * badge follows the wire. `archivedAt: null` clears an existing badge. */
+export interface ProjectTabBadgeUpdate {
+  projectId: string
+  archivedAt: string | null
+}
+
 /** Pure: which open PROJECT tabs carry a project the visible directory no
  * longer lists. Everything else — personal Polo tab, webapp tabs, project
- * tabs still in the list — passes through untouched. An EMPTY visible list is
- * NOT an all-clear signal for reconciliation callers (a failed load never
- * reaches this function; callers gate on a successful read). */
+ * tabs still in the list — passes through untouched. The visible set is
+ * 「默认列表 ∪ 已归档列表」(POO-537, A-08): the r4 default list EXCLUDES
+ * archived projects, and an archived project's open tab must NOT be closed —
+ * it stays usable with the badge. An EMPTY visible list is NOT an all-clear
+ * signal for reconciliation callers (a failed load never reaches this
+ * function; callers gate on a successful read). */
 export function reconcileProjectTabRemovals(input: {
-  /** The projects the successful directory read lists. */
-  visibleProjects: ReadonlyArray<{ id: string }>
+  /** The projects the successful directory read lists (the r4 default list —
+   * archived rows excluded by the backend; rows may carry the stamp for the
+   * badge flip). */
+  visibleProjects: ReadonlyArray<{ id: string; archivedAt?: string | null }>
+  /** POO-537: the archived partition (pm:listArchivedProjects rows). An open
+   * tab whose project sits here stays open (and carries the badge). */
+  archivedProjects?: ReadonlyArray<{ id: string; archivedAt?: string }>
   /** The full open-tab list (the atom, not the space-visible projection). */
   openTabs: ReadonlyArray<TabInstance>
 }): ProjectTabRemoval[] {
   const visible = new Set(input.visibleProjects.map(project => project.id))
+  for (const archived of input.archivedProjects ?? []) visible.add(archived.id)
   const seen = new Set<string>()
   const removals: ProjectTabRemoval[] = []
   for (const tab of input.openTabs) {
@@ -72,20 +90,55 @@ export function reconcileProjectTabRemovals(input: {
   return removals
 }
 
-/** Perform the closes for one successful directory read. Returns the
+/** Pure: the「已归档」badge flips for open project tabs whose carried stamp
+ * disagrees with the wire (an archived row = the stamp; a default-list row =
+ * cleared). Tabs already in agreement pass through untouched. */
+export function reconcileProjectTabBadges(input: {
+  /** The default-list rows (archivedAt absent/null = unarchived). */
+  visibleProjects: ReadonlyArray<{ id: string; archivedAt?: string | null }>
+  /** The archived partition rows (pm:listArchivedProjects). */
+  archivedProjects?: ReadonlyArray<{ id: string; archivedAt: string }>
+  /** The full open-tab list (the atom, not the space-visible projection). */
+  openTabs: ReadonlyArray<TabInstance>
+}): ProjectTabBadgeUpdate[] {
+  const stampById = new Map<string, string | null>()
+  for (const project of input.visibleProjects) {
+    stampById.set(project.id, typeof project.archivedAt === 'string' ? project.archivedAt : null)
+  }
+  for (const archived of input.archivedProjects ?? []) {
+    stampById.set(archived.id, archived.archivedAt)
+  }
+  const updates: ProjectTabBadgeUpdate[] = []
+  for (const tab of input.openTabs) {
+    if (tab.type !== 'project' || !tab.project?.projectId) continue
+    if (!stampById.has(tab.project.projectId)) continue
+    const stamp = stampById.get(tab.project.projectId) ?? null
+    if ((tab.project.archivedAt ?? null) === stamp) continue
+    updates.push({ projectId: tab.project.projectId, archivedAt: stamp })
+  }
+  return updates
+}
+
+/** Perform the closes for one successful directory read, then flip the
+ * 「已归档」 badges of the surviving open tabs (POO-537, HOME5-A-08: 别人归档
+ * 了我正开着的项目——页签不用刷新就长出小标，页签照常能用). Returns the
  * removals applied (callers log / test against it). Idempotent: a second run
  * over the same state finds nothing. A FAILED list load must not reach here
  * — only successful reads reconcile. */
 export function reconcileOpenProjectTabs(
   store: Store,
   input: {
-    visibleProjects: ReadonlyArray<{ id: string }>
+    visibleProjects: ReadonlyArray<{ id: string; archivedAt?: string | null }>
+    /** POO-537: the archived partition (pm:listArchivedProjects rows); an
+     * open tab of one of these projects stays open with the badge. */
+    archivedProjects?: ReadonlyArray<{ id: string; archivedAt: string }>
     /** The workspace scope for the per-project last-selected cleanup. */
     workspaceId?: string | null
   },
 ): ProjectTabRemoval[] {
   const removals = reconcileProjectTabRemovals({
     visibleProjects: input.visibleProjects,
+    archivedProjects: input.archivedProjects,
     openTabs: store.get<ReadonlyArray<TabInstance>>(openTabsAtom),
   })
   for (const removal of removals) {
@@ -98,6 +151,25 @@ export function reconcileOpenProjectTabs(
       storage.remove(storage.KEYS.lastSelectedSessionId, `${input.workspaceId}:project:${removal.projectId}`)
     }
     toast.error(i18n.t(removal.toast.key, { name: removal.toast.values.name }))
+  }
+  // The badge flips ride the SAME successful read (zero extra wire calls):
+  // an archived row stamps the tab, a default-list row clears it.
+  const badgeUpdates = reconcileProjectTabBadges({
+    visibleProjects: input.visibleProjects,
+    archivedProjects: input.archivedProjects,
+    openTabs: store.get<ReadonlyArray<TabInstance>>(openTabsAtom),
+  })
+  if (badgeUpdates.length > 0) {
+    const tabs = store.get<ReadonlyArray<TabInstance>>(openTabsAtom).map(tab => {
+      if (tab.type !== 'project' || !tab.project?.projectId) return tab
+      const update = badgeUpdates.find(candidate => candidate.projectId === tab.project?.projectId)
+      if (!update) return tab
+      return {
+        ...tab,
+        project: { ...tab.project, archivedAt: update.archivedAt },
+      }
+    })
+    store.set(openTabsAtom, tabs)
   }
   return removals
 }

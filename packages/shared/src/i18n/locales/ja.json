@@ -1702,7 +1702,7 @@
   "home.projects.showAllLink_other": "全{{count}}件",
   "home.projects.stale": "最新でない可能性があります",
   "home.projects.title": "プロジェクト",
-  "home.projects.titlePersonal": "マイプロジェクト",
+  "home.projects.titlePersonal": "プロジェクト",
   "home.projects.unarchive": "アーカイブを解除",
   "home.projects.unarchiveFailed": "アーカイブを解除できませんでした。しばらくしてからもう一度お試しください。",
   "home.projects.unavailable": "このプロジェクトにはアクセスできなくなりました",

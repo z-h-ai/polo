@@ -1702,7 +1702,7 @@
   "home.projects.showAllLink_other": "Todos {{count}}",
   "home.projects.stale": "Puede no estar actualizado",
   "home.projects.title": "Proyectos",
-  "home.projects.titlePersonal": "Mis proyectos",
+  "home.projects.titlePersonal": "Proyectos",
   "home.projects.unarchive": "Desarchivar",
   "home.projects.unarchiveFailed": "No se pudo desarchivar el proyecto. Inténtalo de nuevo más tarde.",
   "home.projects.unavailable": "Ya no tienes acceso a este proyecto",

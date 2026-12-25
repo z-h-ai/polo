@@ -254,3 +254,79 @@ describe('handleCodedProjectLoss (the coded refusal gate)', () => {
     expect(toastErrors).toEqual([])
   })
 })
+
+describe('POO-537 — archived tabs survive reconciliation and wear the badge (A-08)', () => {
+  /** An open project tab; archivedAt absent = unarchived payload. */
+  const projectTab = (projectId: string, archivedAt?: string): TabInstance => ({
+    id: projectTabId(projectId),
+    appId: projectTabId(projectId),
+    type: 'project',
+    title: `项目 ${projectId}`,
+    project: {
+      projectId,
+      name: `项目 ${projectId}`,
+      organizationProductSpaceId: 'org-1',
+      myRole: 'member',
+      ...(archivedAt !== undefined ? { archivedAt } : {}),
+    },
+  })
+
+  it('an ARCHIVED project\'s open tab is NOT closed by the r4 default list\'s exclusion (A-08)', () => {
+    const removals = reconcileProjectTabRemovals({
+      visibleProjects: [{ id: 'pj-live' }],
+      archivedProjects: [{ id: 'pj-archived', archivedAt: '2026-12-24T00:00:00Z' }],
+      openTabs: [projectTab('pj-live'), projectTab('pj-archived')],
+    })
+    // Only a project absent from BOTH partitions closes.
+    expect(removals.map(r => r.projectId)).toEqual([])
+  })
+
+  it('a project absent from BOTH partitions still closes (deleted / no longer a member)', () => {
+    const removals = reconcileProjectTabRemovals({
+      visibleProjects: [{ id: 'pj-live' }],
+      archivedProjects: [{ id: 'pj-archived', archivedAt: '2026-12-24T00:00:00Z' }],
+      openTabs: [projectTab('pj-gone')],
+    })
+    expect(removals.map(r => r.projectId)).toEqual(['pj-gone'])
+  })
+
+  it('the badge flips live: an archived row stamps the open tab (A-08)', () => {
+    const store = createStore()
+    store.set(openTabsAtom, [projectTab('proj-a')])
+    reconcileOpenProjectTabs(store, {
+      visibleProjects: [{ id: 'pj-other', archivedAt: null }] as ReadonlyArray<{ id: string; archivedAt?: string | null }>,
+      archivedProjects: [{ id: 'proj-a', archivedAt: '2026-12-24T00:00:00Z' }],
+      workspaceId: 'ws-x',
+    })
+    const tab = store.get(openTabsAtom).find(t => t.id === projectTabId('proj-a'))
+    expect(tab?.project?.archivedAt).toBe('2026-12-24T00:00:00Z')
+    expect(toastErrors).toEqual([])
+  })
+
+  it('the badge clears when the project returns to the default list (restore)', () => {
+    const store = createStore()
+    store.set(openTabsAtom, [projectTab('proj-a', '2026-12-24T00:00:00Z')])
+    reconcileOpenProjectTabs(store, {
+      visibleProjects: [{ id: 'proj-a', archivedAt: null }] as ReadonlyArray<{ id: string; archivedAt?: string | null }>,
+      archivedProjects: [],
+      workspaceId: 'ws-x',
+    })
+    const tab = store.get(openTabsAtom).find(t => t.id === projectTabId('proj-a'))
+    expect(tab?.project?.archivedAt ?? null).toBeNull()
+  })
+
+  it('an already-agreed badge writes nothing (idempotent second run)', () => {
+    const store = createStore()
+    store.set(openTabsAtom, [projectTab('proj-a', '2026-12-24T00:00:00Z')])
+    reconcileOpenProjectTabs(store, {
+      visibleProjects: [{ id: 'pj-other', archivedAt: null }] as ReadonlyArray<{ id: string; archivedAt?: string | null }>,
+      archivedProjects: [{ id: 'proj-a', archivedAt: '2026-12-24T00:00:00Z' }],
+    })
+    const before = JSON.stringify(store.get(openTabsAtom))
+    reconcileOpenProjectTabs(store, {
+      visibleProjects: [{ id: 'pj-other', archivedAt: null }] as ReadonlyArray<{ id: string; archivedAt?: string | null }>,
+      archivedProjects: [{ id: 'proj-a', archivedAt: '2026-12-24T00:00:00Z' }],
+    })
+    expect(JSON.stringify(store.get(openTabsAtom))).toBe(before)
+  })
+})

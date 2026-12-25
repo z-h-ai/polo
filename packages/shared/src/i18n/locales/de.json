@@ -1702,7 +1702,7 @@
   "home.projects.showAllLink_other": "Alle {{count}}",
   "home.projects.stale": "Möglicherweise nicht aktuell",
   "home.projects.title": "Projekte",
-  "home.projects.titlePersonal": "Meine Projekte",
+  "home.projects.titlePersonal": "Projekte",
   "home.projects.unarchive": "Archivierung aufheben",
   "home.projects.unarchiveFailed": "Archivierung konnte nicht aufgehoben werden. Bitte später erneut versuchen.",
   "home.projects.unavailable": "Sie haben keinen Zugriff mehr auf dieses Projekt",

@@ -1700,7 +1700,7 @@
   "home.projects.showAllLink_other": "All {{count}}",
   "home.projects.stale": "May be out of date",
   "home.projects.title": "Projects",
-  "home.projects.titlePersonal": "My projects",
+  "home.projects.titlePersonal": "Projects",
   "home.projects.unarchive": "Unarchive",
   "home.projects.unarchiveFailed": "Couldn't unarchive the project. Please try again later.",
   "home.projects.unavailable": "You no longer have access to this project",

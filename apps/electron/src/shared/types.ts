@@ -1868,7 +1868,14 @@ export interface ElectronAPI {
   // POO-269 U7a: the three lifecycle channels take the R2 union — an
   // organization scope (r1) or a committed personal scope (r2, POL-309) —
   // and answer the matching response shape.
-  pmListProjects(input: import('@polo-ai/shared/protocol').PmListProjectsInputR2): Promise<import('@polo-ai/shared/protocol').ListProjectsResponse | import('@polo-ai/shared/protocol').ListPersonalProjectsResponse>
+  pmListProjects(input: import('@polo-ai/shared/protocol').PmListProjectsInputR2): Promise<import('@polo-ai/shared/protocol').ListProjectsResponse | import('@polo-ai/shared/protocol').ListPersonalProjectsResponse | import('@polo-ai/shared/protocol').ListProjectsResponseR4 | import('@polo-ai/shared/protocol').ListPersonalProjectsResponseR4>
+  // POO-537 (POL-397 archive slice): archive/restore write commands and the
+  // archived-list read. The archived answer's `contractVersion` literal is
+  // the C-02 capability verdict (`poo205-contract-r4` = served; a frozen
+  // r1/r2 body or a failure keeps every archive entry hidden).
+  pmArchiveProject(input: import('@polo-ai/shared/protocol').PmArchiveProjectInputR2): Promise<import('@polo-ai/shared/protocol').ProjectMutationResponseR4Negotiated | import('@polo-ai/shared/protocol').PersonalProjectMutationResponseR4Negotiated>
+  pmRestoreProject(input: import('@polo-ai/shared/protocol').PmRestoreProjectInputR2): Promise<import('@polo-ai/shared/protocol').ProjectMutationResponseR4Negotiated | import('@polo-ai/shared/protocol').PersonalProjectMutationResponseR4Negotiated>
+  pmListArchivedProjects(input: import('@polo-ai/shared/protocol').PmListArchivedProjectsInputR2): Promise<import('@polo-ai/shared/protocol').ListProjectsResponseR4Negotiated | import('@polo-ai/shared/protocol').ListPersonalProjectsResponseR4Negotiated>
   pmCreateProject(input: import('@polo-ai/shared/protocol').PmCreateProjectInputR2): Promise<import('@polo-ai/shared/protocol').ProjectMutationResponse | import('@polo-ai/shared/protocol').PersonalProjectMutationResponse>
   pmUpdateProject(input: import('@polo-ai/shared/protocol').PmUpdateProjectInputR2): Promise<import('@polo-ai/shared/protocol').ProjectMutationResponse | import('@polo-ai/shared/protocol').PersonalProjectMutationResponse>
   // POO-487: both roster reads negotiate the poo205 r4 identity projection

@@ -1702,7 +1702,7 @@
   "home.projects.showAllLink_other": "全部 {{count}} 个",
   "home.projects.stale": "可能不是最新",
   "home.projects.title": "项目",
-  "home.projects.titlePersonal": "我的项目",
+  "home.projects.titlePersonal": "项目",
   "home.projects.unarchive": "取消归档",
   "home.projects.unarchiveFailed": "取消归档失败，请稍后重试",
   "home.projects.unavailable": "你已无法访问此项目",

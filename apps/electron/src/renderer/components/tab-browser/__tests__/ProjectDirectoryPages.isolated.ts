@@ -14,7 +14,6 @@ import {
   parseArchivedMonthDay,
   projectArchiveRoleCanManage,
   splitProjectDirectoryByArchive,
-  ProjectArchiveUnwiredError,
 } from '@/lib/project-archive'
 import {
   areClientPageRoutesEqual,
@@ -101,7 +100,20 @@ const unarchiveRpcSpy = jest.fn(async (..._args: unknown[]) => {})
 const realProjectArchive = await import('@/lib/project-archive')
 mock.module('@/lib/project-archive', () => ({
   ...realProjectArchive,
+  // The probe AND the archived fetch both key on this flag: true = the
+  // backend serves the slice and the archived partition carries one manager
+  // row (enough for the page/permission assertions); false = C-02 hidden.
   probeProjectArchiveCapability: async () => probeResultForTest,
+  fetchArchivedProjects: async () => probeResultForTest
+    ? [{
+        id: 'pj-arch-mgr',
+        name: '已归档管理卡',
+        role: 'manager' as const,
+        organizationEnterpriseId: ORG_ENTERPRISE_ID,
+        organizationProductSpaceId: CURRENT_ORG_ID,
+        archivedAt: '2026-12-24T00:00:00.000Z',
+      }]
+    : null,
   requestProjectArchive: (...args: unknown[]) => archiveRpcSpy(...(args as [])),
   requestProjectUnarchive: (...args: unknown[]) => unarchiveRpcSpy(...(args as [])),
 }))
@@ -315,20 +327,6 @@ describe('POO-537 project-archive 纯函数', () => {
     expect(parseArchivedMonthDay('2026-13-01')).toBeNull()
     expect(parseArchivedMonthDay(undefined)).toBeNull()
   })
-
-  it('Phase 1 生产 seam 保持 fail-closed：probe=false，写操作直接拒绝', async () => {
-    const production = await import('@/lib/project-archive')
-    // The mock above re-exports the real module for everything BUT the three
-    // wire functions — reach the REAL ones through their original identity.
-    const realProbe = realProjectArchive.probeProjectArchiveCapability
-    expect(await realProbe()).toBe(false)
-    await production.requestProjectArchive({ accountId: 'a', productSpaceId: 'p' }, 'pj').catch((error: unknown) => {
-      expect(error).toBeInstanceOf(ProjectArchiveUnwiredError)
-    })
-    await production.requestProjectUnarchive({ accountId: 'a', productSpaceId: 'p' }, 'pj').catch((error: unknown) => {
-      expect(error).toBeInstanceOf(ProjectArchiveUnwiredError)
-    })
-  })
 })
 
 describe('POO-537 G4 路由 kind（ClientPageContext 栈）', () => {
@@ -466,7 +464,8 @@ describe('POO-537 全部项目页与已归档项目页（页内路由）', () =>
     // The 「已归档 (N) ›」 link lives on the 全部项目 page header (spec D2).
     fireEvent.click(screen.getByTestId('home-project-all-link'))
     await waitFor(() => expect(screen.getByTestId('all-projects-page')).toBeTruthy())
-    expect(screen.getByTestId('home-project-archived-link').textContent).toBe('已归档 (2)')
+    // 2 cache-seeded rows + the mocked fetched manager row.
+    expect(screen.getByTestId('home-project-archived-link').textContent).toBe('已归档 (3)')
     fireEvent.click(screen.getByTestId('home-project-archived-link'))
     await waitFor(() => expect(screen.getByTestId('archived-projects-page')).toBeTruthy())
     expect(screen.getByTestId('archived-projects-title').textContent).toBe('已归档项目')
@@ -475,11 +474,13 @@ describe('POO-537 全部项目页与已归档项目页（页内路由）', () =>
     expect(screen.queryByTestId('archived-projects-search')).toBeNull()
     expect(screen.queryByTestId('all-projects-search')).toBeNull()
 
-    // Newest archive first; the greyed card carries the literal date line.
+    // Newest archive first (the mocked fetched row 12-24 leads the
+    // cache-seeded 12-20 and 01-05 rows); the greyed card carries the
+    // literal date line.
     const page = screen.getByTestId('archived-projects-page')
     const ids = Array.from(page.querySelectorAll('[data-testid="archived-project-card"]'))
       .map(el => el.getAttribute('data-product-space-id'))
-    expect(ids).toEqual(['pj-arch-new', 'pj-arch-old'])
+    expect(ids).toEqual(['pj-arch-mgr', 'pj-arch-new', 'pj-arch-old'])
     expect(archivedCard('pj-arch-new').querySelector('[data-testid="archived-project-date"]')?.textContent)
       .toBe('已归档 · 12 月 20 日')
     expect(archivedCard('pj-arch-old').querySelector('[data-testid="archived-project-date"]')?.textContent)
@@ -488,6 +489,7 @@ describe('POO-537 全部项目页与已归档项目页（页内路由）', () =>
     expect(archivedCard('pj-arch-new').querySelector('[data-testid="home-project-pin"]')).toBeNull()
     expect(archivedCard('pj-arch-new').querySelector('[data-testid="home-project-menu"]')).toBeNull()
     // Manager/owner sees the hover 取消归档; a plain member's card has none.
+    expect(archivedCard('pj-arch-mgr').querySelector('[data-testid="archived-project-unarchive"]')).toBeTruthy()
     expect(archivedCard('pj-arch-new').querySelector('[data-testid="archived-project-unarchive"]')).toBeTruthy()
     expect(archivedCard('pj-arch-old').querySelector('[data-testid="archived-project-unarchive"]')).toBeNull()
 
@@ -518,7 +520,13 @@ describe('POO-537 全部项目页与已归档项目页（页内路由）', () =>
     // color, no confirm dialog in the flow).
     fireEvent.click(card('pj-pin').querySelector('[data-testid="home-project-menu-archive"]')!)
     await waitFor(() => expect(archiveRpcSpy).toHaveBeenCalledTimes(1))
-    expect(archiveRpcSpy.mock.calls[0]?.[0]).toEqual({ accountId: ACCOUNT_ID, productSpaceId: CURRENT_ORG_ID })
+    // The enterprise scope now rides the organization id (the strict pm wire
+    // needs it to discriminate the R2 union branch).
+    expect(archiveRpcSpy.mock.calls[0]?.[0]).toEqual({
+      accountId: ACCOUNT_ID,
+      productSpaceId: CURRENT_ORG_ID,
+      organizationEnterpriseId: `ent-${CURRENT_ORG_ID}`,
+    })
     expect(archiveRpcSpy.mock.calls[0]?.[1]).toBe('pj-pin')
     // No confirmation dialog ever mounts.
     expect(screen.queryByTestId('home-project-archive-confirm')).toBeNull()

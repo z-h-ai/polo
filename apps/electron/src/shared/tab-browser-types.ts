@@ -81,6 +81,11 @@ export interface TabInstance {
      * r3; `null`/absent = unknown (r1 answer / personal project). */
     fileEditPolicy?: import('@polo-ai/shared/protocol').ProjectFileEditPolicy | null
     myRole: 'owner' | 'manager' | 'member'
+    /** POO-537 (POL-397 archive slice): the project's archive moment — the
+     * 「已归档」 tab badge rides it (HOME5-A-05). Absent/null = unarchived;
+     * the reconciliation refresh (A-08) flips the badge live when another
+     * manager archives a project this device keeps open. */
+    archivedAt?: string | null
   }
   runtimeError?: string
   /** Explicit background choice hides the tab while retaining its guest. */

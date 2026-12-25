@@ -1606,9 +1606,10 @@ describe('HomePage POO-240 — 返回首页时不闪「还没有项目」（U5 �
 })
 
 // ─────────────────────────────────────────────────────────────────────────────
-// POO-269 UI-2b (D12): 个人首页文案与卡片。区标题「我的项目」、标题下无说明行
-// （Q5 定案 A）、卡片无角色徽标与人数、导语（Q4 定案 A）与「我的应用」副标题
-// 为个人文案；企业同夹具对照逐项保持生产形态。区块顺序不变（Q1 定案 A）。
+// POO-269 UI-2b (D12): 个人首页文案与卡片。区标题「项目」（POO-537 Phase 2
+// 定案②：企业/个人一致都用裸「项目」，workbench-r3 htitle=bare 确认图）、
+// 标题下无说明行（Q5 定案 A）、卡片无角色徽标与人数、导语（Q4 定案 A）与
+// 「我的应用」副标题为个人文案；区块顺序不变（Q1 定案 A）。
 // ─────────────────────────────────────────────────────────────────────────────
 describe('HomePage 个人首页文案与卡片 (POO-269 UI-2b, D12)', () => {
   const personalSpace = () => ({ id: PERSONAL_ID, kind: 'personal', name: '我的个人空间', accessMode: 'active', payer: { kind: 'account' } })
@@ -1651,7 +1652,7 @@ describe('HomePage 个人首页文案与卡片 (POO-269 UI-2b, D12)', () => {
     }) as ReactElement
   }
 
-  it('个人空间：项目区渲染，标题「我的项目」且标题下无说明行；导语与「我的应用」副标题为个人文案', async () => {
+  it('个人空间：项目区渲染，标题「项目」（POO-537 定案②：与企业一致）且标题下无说明行；导语与「我的应用」副标题为个人文案', async () => {
     ;(window as any).electronAPI.myAppsList = async (scope: { productSpaceId: string }) => ({
       contractVersion: 'poo205-contract-r1',
       productSpaceId: scope.productSpaceId,
@@ -1683,10 +1684,11 @@ describe('HomePage 个人首页文案与卡片 (POO-269 UI-2b, D12)', () => {
     render(personalHomeWithShell())
     await waitFor(() => expect(screen.getByTestId('home-projects')).toBeTruthy())
 
-    // 区标题（POO-537：标题只留「我的项目」，说明行整个退场 — HOME5-P-12）。
+    // 区标题（POO-537 Phase 2 定案②：个人与企业一致都用裸「项目」；说明行
+    // 整个退场 — HOME5-P-12）。
     const section = screen.getByTestId('home-projects')
-    expect(section.querySelector('h2')?.textContent).toBe('我的项目')
-    expect(section.textContent).not.toContain('我们的项目')
+    expect(section.querySelector('h2')?.textContent).toBe('项目')
+    expect(section.textContent).not.toContain('我的项目')
     expect(section.textContent).not.toContain('和同事一起看资料、聊工作。')
     expect(section.textContent).not.toContain('资料和对话都在这里')
     expect(screen.queryByTestId('home-projects-hint')).toBeNull()
