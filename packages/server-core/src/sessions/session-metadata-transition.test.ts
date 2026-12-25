@@ -413,6 +413,38 @@ describe('session metadata transitions feed the PA trigger path (POO-503)', () =
       expect(triggerSource.statusChange).toEqual({ from: 'todo', fromName: '待办中', to: 'shipped' })
     })
 
+    it('a numeric status label leaves NO display names in the assembled source itself', () => {
+      // POO-530 (审查复跑补钉): this pins the ASSEMBLY-side guard — the plain-
+      // data source handed to the scheduler must never carry a non-string
+      // fromName/toName when the status config labels them with numbers (the
+      // RENDER-side fallback is pinned separately in trigger-source.test.ts;
+      // without this case, dropping the assembly guard stays green). Both
+      // endpoints carry numeric labels in the config.
+      saveStatusConfig(tmpRoot, {
+        version: 1,
+        statuses: [
+          { id: 'todo', label: 123 as never, category: 'open', isFixed: true, isDefault: false, order: 1 },
+          { id: 'done', label: 'Done', category: 'closed', isFixed: true, isDefault: false, order: 2 },
+          { id: 'cancelled', label: 'Cancelled', category: 'closed', isFixed: true, isDefault: false, order: 3 },
+          { id: 'shipped', label: 123 as never, category: 'closed', isFixed: false, isDefault: false, order: 4 },
+        ],
+        defaultStatusId: 'todo',
+      })
+      const managed = seedManaged({ id: 'src-num-labels', projectId: 'proj-a', labels: [], sessionStatus: 'todo' })
+      managed.sessionStatus = 'shipped'
+      note(managed, { labels: [], sessionStatus: 'todo' })
+      expect(calls).toHaveLength(1)
+      const { statusChange } = calls[0]!.triggerSource
+      // The raw ids survive…
+      expect(statusChange.from).toBe('todo')
+      expect(statusChange.to).toBe('shipped')
+      // …and the display names are ABSENT from the source object — a number
+      // from the config must not leak into the plain-data source.
+      expect(statusChange.fromName).toBeUndefined()
+      expect(statusChange.toName).toBeUndefined()
+      expect(statusChange).toEqual({ from: 'todo', to: 'shipped' })
+    })
+
     it('anything else throwing during assembly degrades the source to undefined — the CALL still happens', () => {
       // A synthetic barrier drill: a corrupt managed session makes the
       // store-root resolution throw INSIDE the assembly (past the per-field
