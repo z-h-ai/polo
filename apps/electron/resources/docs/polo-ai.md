@@ -135,8 +135,8 @@ polo --validate-server
 
 `polo` does **not** manage labels, sources, skills, automations, permissions, or themes — there are no `polo label …` / `polo source …` style commands. Manage configuration in one of two ways:
 
-- In the app UI (sidebar → Labels / Sources / Skills / Automations, Settings, Appearance).
-- By editing the workspace JSON files directly (`config.json`, `automations.json`, `statuses.json`, `labels.json`, `permissions.json`, `theme.json` under `~/.polo-ai/`, or the workspace equivalents) and asking the assistant to run its `config_validate` tool afterwards. See [labels.md](./labels.md), [sources.md](./sources.md), [automations.md](./automations.md), [permissions.md](./permissions.md), [themes.md](./themes.md), and [statuses.md](./statuses.md) for the exact schemas.
+- In the app UI (sidebar → Labels / Sources / Skills, Settings, Appearance).
+- By editing the workspace JSON files directly (`config.json`, `statuses.json`, `labels.json`, `permissions.json`, `theme.json` under `~/.polo-ai/`, or the workspace equivalents) and asking the assistant to run its `config_validate` tool afterwards. See [labels.md](./labels.md), [sources.md](./sources.md), [automations.md](./automations.md), [permissions.md](./permissions.md), [themes.md](./themes.md), and [statuses.md](./statuses.md) for the exact schemas.
 
 ## Troubleshooting
 

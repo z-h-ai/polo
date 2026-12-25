@@ -2,6 +2,8 @@
 
 Labels are additive tags that can be applied to sessions. Unlike statuses (which are exclusive — one per session), labels are multi-select (many per session). They support hierarchical organization via nested JSON trees.
 
+> **Preferred way to add a label:** create it in the app (sidebar → Labels). Polo then generates the label's id from its name, so nobody has to invent one. Editing `config.json` by hand is still supported — see [Adding Labels](#adding-labels).
+
 > **Editing workflow:** Labels are a plain JSON config file. Edit the file directly, then validate with the assistant's `config_validate` tool:
 > - `config_validate({ target: "all" })` — validates labels together with the rest of the workspace config
 
@@ -56,7 +58,7 @@ Bug
 ```
 
 **Rules:**
-- IDs are simple slugs (lowercase alphanumeric + hyphens)
+- IDs are simple slugs (lowercase alphanumeric + hyphens). When a label is created in the app, the id is derived from its name: a name with Latin letters becomes a lowercase slug (`Engineering` → `engineering`); a name with none (for example Chinese) becomes a stable code of the form `u-` + 16 hex characters. The same name always yields the same id, on every computer
 - IDs must be globally unique across the entire tree
 - Maximum nesting depth: 5 levels
 - Array position = display order (no `order` field)
@@ -90,7 +92,7 @@ Bug
 
 | Property | Type | Description |
 |----------|------|-------------|
-| `id` | string | Unique slug, globally unique across tree (e.g., `"bug"`, `"frontend"`). Lowercase alphanumeric + hyphens. |
+| `id` | string | Unique slug, globally unique across tree (e.g., `"bug"`, `"frontend"`). Lowercase alphanumeric + hyphens. Generated from the name when the label is created in the app; supply one yourself only when editing the file by hand. |
 | `name` | string | Display name |
 | `color` | EntityColor? | Optional color. System color string (e.g., `"accent"`, `"info/80"`) or custom object (`{ "light": "#hex", "dark": "#hex" }`). Rendered as a colored circle in the UI. |
 | `valueType` | `'string' \| 'number' \| 'date'`? | Optional value type hint. Tells UI what input widget to show and agents what format to write. Omit for boolean (presence-only) labels. |
@@ -140,7 +142,9 @@ The optional `valueType` in config is a hint for the UI input widget; the parser
 
 ## Adding Labels
 
-Labels are created by editing `config.json` directly. Append a label object to the `labels` array:
+The usual way is in the app (sidebar → Labels): only the name is needed and the id is generated from it. Do not invent an id on the user's behalf.
+
+To add a label by editing `config.json` directly, append a label object to the `labels` array and choose an `id` that is a simple slug (lowercase alphanumeric + hyphens, globally unique):
 
 ```json
 {
@@ -328,7 +332,6 @@ Labels       (expandable → label tree)
 ────────────
 Sources      (expandable → APIs / MCPs / Local Folders)
 Skills       (flat, count)
-Automations  (expandable → Scheduled / Event-based / Agentic)
 ────────────
 Settings     (flat)
 ```
@@ -339,7 +342,7 @@ Statuses are children of **All Sessions** (expand it to see them), not a separat
 
 - **Nested JSON tree**: Hierarchy is the structure itself — no conventions to learn
 - **Array position = order**: No `order` field needed, array position determines display order
-- **Globally unique IDs**: Simple slugs, unique across the entire tree
+- **Globally unique IDs**: Simple slugs, unique across the entire tree; generated from the label name when created in the app (same name → same id everywhere)
 - **Color-only visual**: Labels use colored circles — no icons, keeping the UI clean and consistent
 - **No categories**: Labels don't affect inbox/archive filtering (that's what statuses are for)
 - **No defaults**: Workspaces start with zero labels
