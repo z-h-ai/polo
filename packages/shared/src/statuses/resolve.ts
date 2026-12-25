@@ -107,8 +107,10 @@ export type ResolveTriggerStatusResult =
  *   reads as empty — join no matching layer and appear in no list; they
  *   cannot back a trigger. A name matched only by such a status gets a
  *   dedicated error (labels/resolve.ts:131-149 precedent);
- * - a status with a MISSING label (undefined) never throws — the label layer
- *   treats it as unmatched, the display name falls back to the id;
+ * - a status with a MISSING (undefined) or NON-STRING label (e.g. 123)
+ *   never throws — the label layer treats it as unmatched, and the
+ *   display-name text is coerced to a string before matching and listing
+ *   (String(v ?? ''), falling back to the id when the label is absent);
  * - a blank ref fails with 「没有指定状态」 plus the available list (the
  *   facade never sends one, but the pure function stays robust).
  *

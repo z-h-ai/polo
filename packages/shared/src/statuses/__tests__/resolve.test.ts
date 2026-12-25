@@ -294,6 +294,10 @@ describe('resolveTriggerStatus (POO-525)', () => {
     if (!r.ok) {
       expect(r.error).toBe('没有叫「没有的」的状态。这个工作区里可用的状态：num（123）、done（完成）');
     }
+    // Whatever the list renders as a name must also work as a spoken name:
+    // the non-string label displays as 123, so saying 「123」 resolves to it.
+    expect(resolveTriggerStatus('123', statuses, zhT))
+      .toEqual({ ok: true, statusId: 'num', matchedBy: 'localizedName' });
     expect(resolveTriggerStatus('Done', statuses, zhT))
       .toEqual({ ok: true, statusId: 'done', matchedBy: 'label' });
   });
