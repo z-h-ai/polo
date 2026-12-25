@@ -475,9 +475,10 @@ export interface SessionScopedToolsOptions {
   /**
    * POO-533: register the delegate tool (one-shot sub-brain). Fail-closed —
    * the session layer arms it per turn only when ≥1 delegate tier is
-   * configured and the session is neither hidden nor mini. The Claude adapter
-   * wiring lands with card 5; until then no caller passes this, so the
-   * toolset is byte-for-byte unchanged. Participates in the cache key.
+   * configured and the session is neither hidden nor mini. POO-535 wired the
+   * Claude adapter: ClaudeAgent now passes the per-turn flag here and the
+   * backend-specific delegate tool mounts on armed turns. Participates in
+   * the cache key.
    */
   allowDelegate?: boolean;
   /**

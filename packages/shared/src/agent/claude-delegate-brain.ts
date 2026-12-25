@@ -35,8 +35,11 @@ import {
 /**
  * Pi 白名单内建读工具（read/grep/find/ls）的 Claude SDK 对应名。映射是
  * 通道实现细节；白名单的能力集（读文件 / 搜索 / 列目录）与 Pi 一致。
+ * 注：@anthropic-ai/claude-agent-sdk 0.2.123 没有内建 `LS` 工具（sdk-tools
+ * 契约里只有 Read/Grep/Glob）——目录列举由 Glob 的模式匹配承担，Pi 的
+ * `ls` 在本通道没有对应物，不列幻影名。
  */
-export const DELEGATE_BRAIN_SDK_READ_TOOLS = ['Read', 'Grep', 'Glob', 'LS'] as const;
+export const DELEGATE_BRAIN_SDK_READ_TOOLS = ['Read', 'Grep', 'Glob'] as const;
 
 /**
  * maxTurns 兜底（Plan §3.2：Claude 通道 runDelegate 用 maxTurns 与
@@ -124,43 +127,66 @@ export function visibleDelegateBrainDataSourceNames(
 
 const EXPANDING_PATH_PREFIX = /^(~|\$\{HOME\}|\$HOME)(\/|$)/;
 
+/** 围栏判定结果：拒绝（带理由）或放行（可带写回后的参数）。 */
+export interface DelegateBrainReadVerdict {
+  /** 非空＝拒绝（PreToolUse block 的 reason）。 */
+  deny?: string;
+  /** 放行且路径被规范化时：写回参数的 updatedInput（校验串＝执行串）。 */
+  updatedInput?: Record<string, unknown>;
+}
+
 /**
- * 内建读工具调用前的路径界校验（Claude 通道的 r5 围栏对应物）。返回
- * 拒绝理由（block）或 null（放行）。纪律与 Pi 的 assertBrainReadPath
- * 一致：拒空字节、拒 ~/$HOME 展开形式（工具会把它展开成界外落点）、
- * 界外拒绝、逐段 lstat 拒符号链接。差异只在执行形态：Pi 是包装工具
- * throw，Claude 是 PreToolUse 拒绝（SDK 契约下同样不会执行工具）。
+ * 内建读工具调用前的路径界校验（Claude 通道的 r5 围栏对应物）。拒绝时
+ * 返回 `deny` 理由（PreToolUse block）；放行且路径需要规范化时返回
+ * `updatedInput`（把**校验后的绝对路径写回**——SDK 先 trim 再展开 `~`，
+ * 所以除拒绝「前后空白」形式外，还必须让围栏校验的字符串等于工具执行
+ * 的字符串，与 Pi 的「校验后写回」同语义；0.2.123 二进制已确认尊重
+ * updatedInput）。纪律与 Pi 的 assertBrainReadPath 一致：拒空字节、拒
+ * ~/$HOME 展开形式、界外拒绝、逐段 lstat 拒符号链接。
  */
 export function guardDelegateBrainReadPath(
   toolName: string,
   input: Record<string, unknown>,
   cwd: string,
-): string | null {
+): DelegateBrainReadVerdict {
   // 只护栏内建读工具；代理工具（delegate_proxy_*）不在此列。
-  if (!(DELEGATE_BRAIN_SDK_READ_TOOLS as readonly string[]).includes(toolName)) return null;
+  if (!(DELEGATE_BRAIN_SDK_READ_TOOLS as readonly string[]).includes(toolName)) return {};
   const pathArgKeys = ['file_path', 'path', 'file', 'cwd', 'dir', 'directory'];
+  let updatedInput: Record<string, unknown> | undefined;
   for (const key of pathArgKeys) {
     const raw = input?.[key];
     if (typeof raw !== 'string' || raw === '') continue;
-    const denial = denyBrainPathForm(raw, cwd);
-    if (denial) return denial;
+    const verdict = verifyBrainPathForm(raw, cwd);
+    if (verdict.kind === 'deny') return { deny: verdict.reason };
+    if (verdict.verified !== undefined && verdict.verified !== raw) {
+      updatedInput = { ...input, [key]: verdict.verified };
+    }
   }
-  return null;
+  return updatedInput ? { updatedInput } : {};
 }
 
 /** 单个路径参数的校验（guardDelegateBrainReadPath 的判定核心；导出供测试）。 */
-export function denyBrainPathForm(raw: string, cwd: string): string | null {
+export function verifyBrainPathForm(
+  raw: string,
+  cwd: string,
+): { kind: 'deny'; reason: string } | { kind: 'ok'; verified?: string } {
+  // 审查阻塞 1：SDK 对路径参数先 trim 再展开 `~`——「前导/尾随空白＋~」
+  // 这类形式在未 trim 的原串上界内、trim 后展开成界外落点。围栏直接拒绝
+  // 一切前后空白形式（工具对空白路径本来也无意义）。
+  if (raw !== raw.trim()) {
+    return { kind: 'deny', reason: `DELEGATE_PATH_FORM_FORBIDDEN: "${raw}" carries leading/trailing whitespace — the runtime trims it before use, so the delegate brain cannot verify what will actually be read. Pass a clean absolute or working-directory-relative path.` };
+  }
   if (raw.includes('\0')) {
-    return 'DELEGATE_PATH_INVALID: Null byte in path is forbidden';
+    return { kind: 'deny', reason: 'DELEGATE_PATH_INVALID: Null byte in path is forbidden' };
   }
   if (EXPANDING_PATH_PREFIX.test(raw)) {
-    return `DELEGATE_PATH_FORM_FORBIDDEN: "${raw}" uses a path form (~ / $HOME) the delegate brain cannot verify — pass an absolute or working-directory-relative path instead.`;
+    return { kind: 'deny', reason: `DELEGATE_PATH_FORM_FORBIDDEN: "${raw}" uses a path form (~ / $HOME) the delegate brain cannot verify — pass an absolute or working-directory-relative path instead.` };
   }
   let realRoot: string;
   try {
     realRoot = realpathSync(cwd);
   } catch {
-    return `DELEGATE_PATH_BOUNDARY_UNAVAILABLE: working directory "${cwd}" is not readable`;
+    return { kind: 'deny', reason: `DELEGATE_PATH_BOUNDARY_UNAVAILABLE: working directory "${cwd}" is not readable` };
   }
   const rawRoot = resolve(cwd);
   const candidate = isAbsolute(raw) ? resolve(raw) : resolve(realRoot, raw);
@@ -173,7 +199,7 @@ export function denyBrainPathForm(raw: string, cwd: string): string | null {
     verified = relToRaw ? join(realRoot, relToRaw) : realRoot;
   }
   if (!verified) {
-    return `DELEGATE_PATH_OUTSIDE_BOUNDARY: "${raw}" is outside the delegate brain's working directory (${realRoot}). The brain cannot read it without authorization — report this boundary to the caller instead of retrying.`;
+    return { kind: 'deny', reason: `DELEGATE_PATH_OUTSIDE_BOUNDARY: "${raw}" is outside the delegate brain's working directory (${realRoot}). The brain cannot read it without authorization — report this boundary to the caller instead of retrying.` };
   }
   // 逐段拒绝符号链接（一律按真实界走；ENOENT 之后的段还不存在，不可能有链接）。
   const rel = relative(realRoot, verified);
@@ -188,14 +214,15 @@ export function denyBrainPathForm(raw: string, cwd: string): string | null {
       } catch (error) {
         const code = (error as { code?: unknown } | null)?.code;
         if (code === 'ENOENT') break;
-        return `DELEGATE_PATH_CHECK_FAILED: ${(error as Error).message}`;
+        return { kind: 'deny', reason: `DELEGATE_PATH_CHECK_FAILED: ${(error as Error).message}` };
       }
       if (stats.isSymbolicLink()) {
-        return `DELEGATE_PATH_SYMLINK_FORBIDDEN: "${raw}" traverses a symbolic link`;
+        return { kind: 'deny', reason: `DELEGATE_PATH_SYMLINK_FORBIDDEN: "${raw}" traverses a symbolic link` };
       }
     }
   }
-  return null;
+  // 界内相对路径写回校验后的绝对路径（Pi「校验后写回」同语义）。
+  return { kind: 'ok', verified };
 }
 
 // ============================================================
