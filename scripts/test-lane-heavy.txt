@@ -11,6 +11,8 @@ packages/pi-agent-server/src/__tests__/turn-runtime.wire.test.ts
 packages/pi-agent-server/src/__tests__/turn-runtime.adapter-merge.test.ts
 # POO-481 unit U2 — todo 工具与 polo_plan_update 过真实 worker 子进程（3 个子进程 spawn，wire 同形态夹具）
 packages/pi-agent-server/src/__tests__/plan-tool.wire.test.ts
+# POO-533 — 换脑底座：delegate_run/delegate_result/工具代执行/strictModel/H6-H8 过真实 worker 子进程（5 个子进程 spawn，wire 同形态夹具）
+packages/pi-agent-server/src/__tests__/delegate-run.wire.test.ts
 packages/server-core/src/sessions/project-model-context.acceptance.test.ts
 packages/server-core/src/sessions/request-user-input-acceptance.test.ts
 packages/server-core/src/runtime/__tests__/canonical-skill-turns.test.ts

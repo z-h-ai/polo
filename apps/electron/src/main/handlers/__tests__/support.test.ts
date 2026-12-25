@@ -35,6 +35,7 @@ function createPorts(overrides: Partial<SupportHandlerPorts> = {}): SupportHandl
     readAccessToken: async () => 'stored-token',
     readDiagTail: () => ['{"event":"app_start","version":"0.33.2"}', HOSTILE_LINE],
     readRecentFailures: () => FAILURES,
+    readDelegateRecords: () => [],
     diagLog: () => ({ enabled: true, path: '/tmp/poo226-test/logs/diag.log' }),
     inspectCredentialStore: async () => ({ status: 'ready' }),
     appInfo: () => ({ version: '0.33.2', build: 'dev', os: 'darwin', osRelease: '25.6.0', arch: 'arm64', packaged: false }),
@@ -163,6 +164,55 @@ describe('supportPreviewReport (OBS-FB-02)', () => {
     const { handler } = await register({ adminUrl: () => `  ${ADMIN_URL}/  ` })
     const preview = (await handler(RPC_CHANNELS.support.PREVIEW_REPORT)({ clientId: 'c' }, {})) as any
     expect(preview.adminUrl).toBe(ADMIN_URL)
+  })
+
+  it('POO-533 (M8/RC-02): includeDiagTail on attaches the delegate-records file, without task text', async () => {
+    const entry = {
+      v: 1,
+      delegateId: 'delegate-1',
+      parentToolUseId: 'tool-9',
+      turnId: 'turn-9',
+      kind: 'delegate' as const,
+      title: 'contract-01.pdf',
+      taskSummary: 'SECRET TASK TEXT should never travel',
+      tierRequested: 'runner',
+      modelRequested: 'run-fast',
+      tierResolved: 'runner',
+      modelActual: 'actual-model-id',
+      usage: { inputTokens: 100, outputTokens: 50, totalTokens: 150 },
+      cost: { total: 0.01 },
+      status: 'completed',
+      progress: { done: 1, total: 1 },
+      returnSummary: 'SECRET RETURN TEXT should never travel',
+      startedAt: 1_000_000,
+      durationMs: 2_000,
+    }
+    const { handler } = await register({ readDelegateRecords: () => [entry] })
+    const preview = (await handler(RPC_CHANNELS.support.PREVIEW_REPORT)({ clientId: 'c' }, { category: 'bug' })) as any
+    const names = preview.draft.attachments.map((a: any) => a.name)
+    expect(names).toContain('delegate-records.ndjson')
+    const attachment = preview.draft.attachments[names.indexOf('delegate-records.ndjson')]
+    expect(attachment.contentType).toBe('application/x-ndjson')
+    // RC-02: task text (both directions) never leaves the machine; the model
+    // and cost fields are the attachment's PURPOSE, but the redaction pass
+    // has run.
+    expect(preview.draft.attachments.map((a: any) => a.content).join('')).not.toContain('SECRET TASK TEXT')
+    expect(preview.draft.attachments.map((a: any) => a.content).join('')).not.toContain('SECRET RETURN TEXT')
+    expect(attachment.content).toContain('actual-model-id')
+    // The attachment is its own row in the preview.
+    expect(preview.items.some((item: any) => item.name === 'delegate-records.ndjson')).toBe(true)
+  })
+
+  it('POO-533 (M8): includeDiagTail off ships NO delegate-records attachment', async () => {
+    const entry = {
+      v: 1, delegateId: 'd', kind: 'delegate' as const, status: 'completed', startedAt: 1,
+    }
+    const { handler } = await register({ readDelegateRecords: () => [entry] })
+    const preview = (await handler(RPC_CHANNELS.support.PREVIEW_REPORT)({ clientId: 'c' }, {
+      category: 'bug',
+      includeDiagTail: false,
+    })) as any
+    expect(preview.draft.attachments.map((a: any) => a.name)).not.toContain('delegate-records.ndjson')
   })
 
   it('offers the user\'s last failed request, not the feedback flow\'s own (fix1)', async () => {

@@ -33,6 +33,7 @@ import {
   SUPPORT_REPORT_CATEGORY_VALUES,
   SUPPORT_REPORT_CLIENT_FIELD_MAX_LENGTH,
   SUPPORT_REPORT_DIAG_TAIL_MAX_LINES,
+  buildDelegateRecordsAttachment,
   buildDiagTailAttachment,
   buildRecentFailuresAttachment,
   invalidSupportReportOutcome,
@@ -49,6 +50,9 @@ import {
   type SupportReportPreviewInput,
   type SupportDiagnosticsInfo,
 } from '@polo-ai/shared/support'
+// POO-533 (RC-02): the delegate-records feedback ring (fed by the
+// SessionManager's appendLog hook; the default source for the attachment).
+import { getRecentDelegateLogEntriesForFeedback } from '@polo-ai/shared/agent/delegate/log'
 // Main process only: the client builds on AdminClient and must never reach
 // the renderer bundle (see packages/shared/src/support/index.ts).
 import { submitSupportReport } from '@polo-ai/shared/support/report-client'
@@ -79,6 +83,12 @@ export interface SupportHandlerPorts {
   readAccessToken: () => Promise<string | null>
   readDiagTail: () => string[]
   readRecentFailures: () => readonly RecentAdminFailure[]
+  /**
+   * POO-533 (RC-02): the recent delegate records for the feedback package's
+   * `delegate-records.ndjson` attachment. Default = the in-process ring the
+   * SessionManager's appendLog hook feeds; tests override it.
+   */
+  readDelegateRecords?: () => readonly import('@polo-ai/shared/agent/delegate/log').DelegateLogEntry[]
   diagLog: () => { enabled: boolean; path: string }
   inspectCredentialStore: () => Promise<CredentialStoreStatus>
   appInfo: () => DiagAppInfo
@@ -200,6 +210,14 @@ async function buildPreview(input: SupportReportPreviewInput, ports: SupportHand
   if (input.includeDiagTail) {
     const tail = buildDiagTailAttachment(ports.readDiagTail())
     if (tail) add(tail, tail.content.trimEnd().split('\n').length)
+    // POO-533 (RC-02): the delegate records ride the 诊断日志 toggle — no new
+    // checkbox, the dialog shows them as their own untickable row. Task text
+    // never leaves the machine (the builder strips it; redaction runs again
+    // at submission).
+    const delegateRecords = buildDelegateRecordsAttachment(
+      (ports.readDelegateRecords ?? getRecentDelegateLogEntriesForFeedback)(),
+    )
+    if (delegateRecords) add(delegateRecords, delegateRecords.content.trimEnd().split('\n').length)
   }
   if (input.includeRecentFailures) {
     const attachment = buildRecentFailuresAttachment(failures)

@@ -192,7 +192,7 @@ export function toAttachmentEntry(entry: DelegateLogEntry, redact: (text: string
 
 export interface BuildDelegateAttachmentInput {
   /** 全部记录（调用方从 delegate-log.jsonl 读出；不在此做 I/O）。 */
-  entries: DelegateLogEntry[];
+  entries: readonly DelegateLogEntry[];
   /** 反脱敏函数（同现有附件的 redactDiagText）。 */
   redact: (text: string) => string;
   maxEntries?: number;
@@ -230,4 +230,36 @@ export function buildDelegateRecordsAttachment(input: BuildDelegateAttachmentInp
     entries.push(JSON.parse(line) as DelegateRecordAttachmentEntry);
   }
   return { ndjson: `${lines.join('\n')}${lines.length > 0 ? '\n' : ''}`, entries, truncated };
+}
+
+// ============================================================
+// 进程内近环（反馈附件的默认数据源）
+// ============================================================
+
+/**
+ * 反馈附件的进程内近环：SessionManager 的 appendLog 钩子每落一条
+ * delegate-log.jsonl 就同步喂进来，支持反馈包在**不扫描会话目录**的前提下
+ * 取到最近的记录（RC-02 的主场景是「这轮出问题 → 马上反馈」，进程活着环
+ * 就在）。环只存最后 DELEGATE_FEEDBACK_RING_MAX_ENTRIES 条，重启即空——
+ * 完整历史永远以会话目录的 delegate-log.jsonl 为准。
+ */
+const DELEGATE_FEEDBACK_RING_MAX_ENTRIES = 50;
+let delegateFeedbackRing: DelegateLogEntry[] = [];
+
+/** SessionManager 的 appendLog 钩子调用；超限丢最旧。 */
+export function recordDelegateLogEntryForFeedback(entry: DelegateLogEntry): void {
+  delegateFeedbackRing.push(entry);
+  if (delegateFeedbackRing.length > DELEGATE_FEEDBACK_RING_MAX_ENTRIES) {
+    delegateFeedbackRing = delegateFeedbackRing.slice(-DELEGATE_FEEDBACK_RING_MAX_ENTRIES);
+  }
+}
+
+/** 支持反馈装配处读取（旧在前，与 delegate-log.jsonl 的顺序一致）。 */
+export function getRecentDelegateLogEntriesForFeedback(): DelegateLogEntry[] {
+  return [...delegateFeedbackRing];
+}
+
+/** 测试专用：清空近环。 */
+export function resetDelegateFeedbackRingForTests(): void {
+  delegateFeedbackRing = [];
 }

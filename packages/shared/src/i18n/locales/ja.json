@@ -4438,6 +4438,7 @@
   "status.todo": "Todo",
   "support.report.account": "アカウント",
   "support.report.anonymous": "匿名 — 未ログイン、またはセッションの有効期限切れ。",
+  "support.report.attachment.delegateRecords": "サブエージェントの記録（{{entries}} 件）",
   "support.report.attachment.diagTail_one": "診断ログ（直近 {{count}} 行）",
   "support.report.attachment.diagTail_other": "診断ログ（直近 {{count}} 行）",
   "support.report.attachment.recentFailures": "最近失敗したリクエスト（{{entries}} 件）",

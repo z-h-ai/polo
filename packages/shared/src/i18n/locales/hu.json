@@ -4438,6 +4438,7 @@
   "status.todo": "Teendő",
   "support.report.account": "Fiók",
   "support.report.anonymous": "Névtelen – nincs bejelentkezve, vagy a munkamenet lejárt.",
+  "support.report.attachment.delegateRecords": "Alagent bejegyzések ({{entries}})",
   "support.report.attachment.diagTail_one": "Diagnosztikai napló (utolsó {{count}} sor)",
   "support.report.attachment.diagTail_other": "Diagnosztikai napló (utolsó {{count}} sor)",
   "support.report.attachment.recentFailures": "Nemrég sikertelen kérések ({{entries}})",

@@ -13,6 +13,8 @@ import {
   groupActivitiesByParent,
   computeLastChildSet,
   isActivityGroup,
+  countTopLevelActivities,
+  topLevelActivities,
   type ActivityGroup,
 } from '../turn-utils'
 import type { ActivityItem } from '../TurnCard'
@@ -675,5 +677,53 @@ describe('TodoWrite extraction', () => {
     const group = result[0] as ActivityGroup
     expect(group.children.length).toBe(1)
     expect(group.children[0]!.toolName).toBe('TodoWrite')
+  })
+})
+
+// ============================================================================
+// POO-533: delegate grouping + top-level counting (M11)
+// ============================================================================
+
+describe('delegate grouping (POO-533, M11)', () => {
+  it('groups a delegate parent row (bare Claude spelling) with its sub-activities', () => {
+    resetCounters()
+    const parent = createActivity({ toolName: 'delegate', toolInput: { title: '劳动合同-01.pdf', tier: 'runner' } })
+    const childA = createActivity({ toolName: 'project_context_search', parentId: parent.toolUseId })
+    const childB = createActivity({ toolName: 'project_context_read', parentId: parent.toolUseId })
+    const plain = createActivity({ toolName: 'Grep' })
+
+    const grouped = groupActivitiesByParent([parent, childA, childB, plain])
+    expect(grouped).toHaveLength(2)
+    const group = grouped[0]
+    expect(isActivityGroup(group)).toBe(true)
+    expect((group as ActivityGroup).children).toHaveLength(2)
+  })
+
+  it('recognizes the Pi spelling mcp__session__delegate as the same parent tool', () => {
+    resetCounters()
+    const parent = createActivity({ toolName: 'mcp__session__delegate', toolInput: { title: 'x' } })
+    const child = createActivity({ toolName: 'read', parentId: parent.toolUseId })
+    const grouped = groupActivitiesByParent([parent, child])
+    expect(grouped).toHaveLength(1)
+    expect(isActivityGroup(grouped[0])).toBe(true)
+    expect((grouped[0] as ActivityGroup).children).toHaveLength(1)
+  })
+
+  it('counts one delegation as exactly ONE top-level step (collapsed badge)', () => {
+    resetCounters()
+    const parent = createActivity({ toolName: 'delegate' })
+    const children = [1, 2, 3].map(() => createActivity({ toolName: 'project_context_read', parentId: parent.toolUseId }))
+    const other = createActivity({ toolName: 'Grep' })
+    expect(countTopLevelActivities([parent, ...children, other])).toBe(2)
+    expect(topLevelActivities([parent, ...children, other]).map(a => a.id)).toEqual([parent.id, other.id])
+  })
+
+  it('orphan sub-activities (parent not in the list) still count at root level', () => {
+    resetCounters()
+    const orphan = createActivity({ toolName: 'read', parentId: 'missing-parent' })
+    expect(countTopLevelActivities([orphan])).toBe(1)
+    const grouped = groupActivitiesByParent([orphan])
+    expect(grouped).toHaveLength(1)
+    expect(isActivityGroup(grouped[0])).toBe(false)
   })
 })

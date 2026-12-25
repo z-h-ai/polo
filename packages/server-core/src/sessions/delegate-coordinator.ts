@@ -128,6 +128,9 @@ export interface DelegateCoordinator {
   inFlightCount(): number;
 }
 
+/** Slot-reservation placeholder; replaced by the real PendingRun at start. */
+const PLACEHOLDER_RUN = { placeholder: true } as unknown as PendingRun;
+
 interface PendingRun {
   runId: string;
   parentToolUseId: string;
@@ -159,8 +162,17 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
   const inFlight = new Map<string, PendingRun>();
   const waiters: Array<() => void> = [];
 
-  function acquireSlot(): Promise<boolean> {
-    if (inFlight.size < params.maxConcurrent) return Promise.resolve(true);
+  /**
+   * Synchronous slot RESERVATION (a placeholder inFlight entry keyed by the
+   * run id): three dispatches issued in the same tick must not all pass the
+   * gate just because the earlier runs have not started their async bodies
+   * yet (FR-21). Release deletes the placeholder.
+   */
+  function reserveSlot(runId: string): Promise<boolean> {
+    if (inFlight.size < params.maxConcurrent) {
+      inFlight.set(runId, PLACEHOLDER_RUN);
+      return Promise.resolve(true);
+    }
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
         const idx = waiters.indexOf(wake);
@@ -169,7 +181,7 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
       }, params.queueWaitMs);
       const wake = () => {
         clearTimeout(timer);
-        resolve(true);
+        resolve(inFlight.size < params.maxConcurrent);
       };
       waiters.push(wake);
     });
@@ -438,9 +450,10 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
         };
       }
 
-      // 5. 排队（FR-21：上限只在协调器；SDK 不限流）。
-      const acquired = await acquireSlot();
+      // 5. 排队（FR-21：上限只在协调器；SDK 不限流）。同步占位，见
+      // reserveSlot。
       const runId = `delegate-${startedAt}-${Math.random().toString(36).slice(2, 8)}`;
+      const acquired = await reserveSlot(runId);
       if (!acquired) {
         // 排队超时按 timed_out / queue_timeout 交回（脑子没启动）。
         const run: PendingRun = {
@@ -567,7 +580,7 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
           return;
         }
         if (run.settled) return; // 已被取消结算（cancelled）
-        const structured = extractStructured(outcome.text, input.outputSchema);
+        const structured = extractStructured(outcome.text ?? '', input.outputSchema);
         const runResult: Extract<DelegateToolResult, { ok: true }>['result'] = {
           status: outcome.status,
           progress: structured.progress ?? { done: outcome.status === 'completed' ? run.total : 0, total: run.total },

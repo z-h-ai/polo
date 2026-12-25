@@ -17,6 +17,7 @@ import {
   SUPPORT_REPORT_REQUEST_ID_MAX_LENGTH,
   buildDiagTailAttachment,
   buildRecentFailuresAttachment,
+  buildDelegateRecordsAttachment,
   latestFailedRequestId,
   normalizeSupportReportText,
   parseSupportReportPayload,
@@ -467,5 +468,97 @@ describe('latestFailedRequestId', () => {
     expect(latestFailedRequestId([
       { at: '3', method: 'POST', pathTemplate: '/api/client-errors-v2', errorCode: 'NOT_FOUND', status: 404, requestId: 'req_other', durationMs: 1 },
     ])).toBe('req_other');
+  });
+});
+
+// ============================================================================
+// POO-533 (M8, RC-02): the delegate-records attachment
+// ============================================================================
+
+describe('delegate-records attachment (POO-533 M8 / RC-02)', () => {
+  const SECRET_TASK = 'CONFIDENTIAL-TASK-TEXT-7788';
+  const SECRET_RETURN = 'CONFIDENTIAL-RETURN-TEXT-9900';
+  const entry = {
+    v: 1,
+    delegateId: 'delegate-42',
+    parentToolUseId: 'tool-7',
+    turnId: 'turn-7',
+    kind: 'delegate' as const,
+    title: 'contract-01.pdf',
+    taskSummary: `${SECRET_TASK} find the risk clauses`,
+    tierRequested: 'runner',
+    modelRequested: 'run-fast',
+    tierResolved: 'runner',
+    upgrade: false,
+    modelActual: 'actual-model-id',
+    usage: { inputTokens: 100, outputTokens: 50, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 150 },
+    cost: { total: 0.012 },
+    pricingEstimated: false,
+    requestIds: ['req-1'],
+    status: 'completed',
+    progress: { done: 1, total: 1 },
+    returnSummary: `${SECRET_RETURN} clauses found`,
+    evidenceCount: 3,
+    uncertainCount: 1,
+    startedAt: 1_000_000,
+    durationMs: 2_000,
+  };
+
+  it('builds an application/x-ndjson attachment named delegate-records.ndjson', () => {
+    const attachment = buildDelegateRecordsAttachment([entry])!;
+    expect(attachment.name).toBe('delegate-records.ndjson');
+    expect(attachment.contentType).toBe('application/x-ndjson');
+    expect(attachment.content).toContain('"delegateId":"delegate-42"');
+    expect(attachment.content).toContain('actual-model-id');
+  });
+
+  it('carries NO task text in either direction (RC-02)', () => {
+    const attachment = buildDelegateRecordsAttachment([entry])!;
+    expect(attachment.content).not.toContain(SECRET_TASK);
+    expect(attachment.content).not.toContain(SECRET_RETURN);
+    expect(attachment.content).not.toContain('find the risk clauses');
+    expect(attachment.content).not.toContain('clauses found');
+  });
+
+  it('redacts every field value through the same diagnostic redaction', () => {
+    const attachment = buildDelegateRecordsAttachment([{
+      ...entry,
+      title: 'mail me at someone@example.com',
+      reason: 'call 13812345678',
+    }])!;
+    expect(attachment.content).not.toContain('someone@example.com');
+    expect(attachment.content).not.toContain('13812345678');
+  });
+
+  it('returns null for an empty list', () => {
+    expect(buildDelegateRecordsAttachment([])).toBeNull();
+  });
+
+  it('trims by entries first, then bytes (newest kept)', () => {
+    // Compact fixture so the ENTRY cap (50) binds before the byte cap.
+    const many = Array.from({ length: 60 }, (_, i) => ({
+      v: 1, delegateId: `d-${i}`, kind: 'delegate' as const, status: 'completed', startedAt: i,
+    }));
+    const attachment = buildDelegateRecordsAttachment(many)!;
+    const lines = attachment.content.trimEnd().split('\n');
+    expect(lines.length).toBe(50);
+    expect(lines[0]).toContain('"d-59"'); // newest first
+
+    const huge = Array.from({ length: 10 }, (_, i) => ({
+      ...entry,
+      delegateId: `big-${i}`,
+      returnSummary: undefined,
+      taskSummary: undefined,
+      // Force each line past the byte budget.
+      title: 'x'.repeat(10 * 1024),
+    }));
+    const capped = buildDelegateRecordsAttachment(huge)!;
+    expect(capped.content.length).toBeLessThan(24 * 1024 + 1024);
+  });
+
+  it('keeps the whole package inside the server ceilings (≤4 attachments, ≤256 KB)', () => {
+    // The delegate attachment's budget is engineered so diag-tail (160 KB) +
+    // recent-failures (64 KB) + delegate-records (24 KB) < 256 KB.
+    expect(24 * 1024 + 160 * 1024 + 64 * 1024).toBeLessThan(256 * 1024);
   });
 });

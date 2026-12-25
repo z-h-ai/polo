@@ -4462,6 +4462,7 @@
   "status.todo": "Do zrobienia",
   "support.report.account": "Konto",
   "support.report.anonymous": "Anonimowo — bez logowania lub sesja wygasła.",
+  "support.report.attachment.delegateRecords": "Rekordy podagenta ({{entries}})",
   "support.report.attachment.diagTail_few": "Dziennik diagnostyczny (ostatnie {{count}} wiersze)",
   "support.report.attachment.diagTail_many": "Dziennik diagnostyczny (ostatnich {{count}} wierszy)",
   "support.report.attachment.diagTail_one": "Dziennik diagnostyczny (ostatni {{count}} wiersz)",

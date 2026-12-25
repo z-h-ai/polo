@@ -10,6 +10,7 @@ import { NO_MOTION_RESEND_TIMEOUT_MS, TURN_RUNTIME_FLAGS } from '../../../shared
 // POO-533 换脑底座: per-turn eligibility + the main-process coordinator.
 import { computeAllowDelegateEligibility } from '../../../shared/src/agent/delegate/eligibility'
 import { resolveDelegateRuntimeParams } from '../../../shared/src/agent/delegate/runtime-params'
+import { recordDelegateLogEntryForFeedback } from '../../../shared/src/agent/delegate/log'
 import { getAdminDelegatePolicy } from '@polo-ai/shared/config'
 import { createDelegateCoordinator, type DelegateCoordinator } from './delegate-coordinator'
 import { CliExecutionAuthority } from './cli-execution-authority'
@@ -4969,6 +4970,9 @@ export class SessionManager implements ISessionManager {
         void appendFile(delegateLogPath, `${JSON.stringify(entry)}\n`, 'utf8').catch((error) => {
           sessionLog.warn('delegate-log append failed:', error instanceof Error ? error.message : String(error))
         })
+        // RC-02: feed the in-process feedback ring (the support package's
+        // delegate-records attachment reads it without scanning session dirs).
+        recordDelegateLogEntryForFeedback(entry)
       },
       emitDiagEvent: (fields) => {
         // delegate_run diag event: counts and machine codes only (never task
