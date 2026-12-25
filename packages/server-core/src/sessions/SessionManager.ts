@@ -291,8 +291,6 @@ import { evaluateAutoLabels } from '@polo-ai/shared/labels/auto'
 import { listLabels, loadLabelConfig } from '@polo-ai/shared/labels/storage'
 import { extractLabelId, resolveSessionLabels, resolveTriggerLabel } from '@polo-ai/shared/labels'
 import { ensureLabelsExist } from '@polo-ai/shared/labels/crud'
-// POO-510: one-time repair of pre-POO-510 empty label ids (non-English names).
-import { repairLegacyLabelIds } from '@polo-ai/shared/labels/repair'
 import { loadStatusConfig } from '@polo-ai/shared/statuses/storage'
 import { AutomationSystem, createPromptHistoryEntry, appendAutomationHistoryEntry, type AutomationSystemMetadataSnapshot } from '@polo-ai/shared/automations'
 import { suspendLegacyWorkspaceAutomations } from '../automations/legacy-suspend'
@@ -5736,28 +5734,6 @@ export class SessionManager implements ISessionManager {
           }
         } catch (error) {
           sessionLog.warn('[POO-363] Workspace permission-mode default migration errored; continuing startup:', error)
-        }
-
-        // POO-510: one-time per-workspace repair of pre-POO-510 EMPTY label
-        // ids (non-English label names got id '' under the slug-only rule).
-        // Must run BEFORE session restore below so every downstream reader
-        // (session headers, automations, RPC) sees the renamed id. Best-effort
-        // like the POO-363 migration: a workspace that cannot be repaired is
-        // logged and retried next boot, never blocks startup. Idempotent —
-        // a workspace without empty ids is a zero-write no-op.
-        try {
-          for (const workspace of this.getRuntimeWorkspaces()) {
-            try {
-              const repair = await repairLegacyLabelIds(workspace.rootPath)
-              if (repair.repaired > 0) {
-                sessionLog.info(`[POO-510] Repaired empty label id in ${workspace.id} (${repair.sessionsUpdated} session(s) rewritten)`)
-              }
-            } catch (error) {
-              sessionLog.warn(`[POO-510] Empty label id repair failed for ${workspace.id}; will retry next boot:`, error)
-            }
-          }
-        } catch (error) {
-          sessionLog.warn('[POO-510] Empty label id repair errored; continuing startup:', error)
         }
       }
 
