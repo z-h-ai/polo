@@ -11,8 +11,9 @@
  *   small 「账号编号」 line may render it (乱码退场). The self-surface helpers
  *   here therefore stop at the masked phone.
  * - Avatar: image when `avatarUrl` is set, otherwise an initials block whose
- *   color is FNV-1a(displayName-or-fallback) % 8 over a palette derived from
- *   the design tokens — the SAME person is the SAME color everywhere (IDNC-08).
+ *   color is FNV-1a(displayName-or-fallback) % 72 over the registered 72-color
+ *   identity token palette (POO-537 D7) — the SAME person is the SAME color
+ *   everywhere (IDNC-08).
  *
  * Pure functions only: no React, no i18n — call sites translate the
  * 「未命名」 placeholder themselves.
@@ -49,6 +50,9 @@ export function initialOf(name: string | null | undefined): string {
  * differs (per-space names, renames). A surface without a userId falls back
  * to the trimmed display name, then the masked phone; a person with neither
  * falls to the neutral default (index stays stable for the same input).
+ *
+ * POO-537 D7: the pick spreads over the FULL 72-color identity palette
+ * (36 hues × 2 lightness tiers) instead of the former 8 token blends.
  */
 export function avatarColorIndex(
   name: string | null | undefined,
@@ -57,33 +61,28 @@ export function avatarColorIndex(
 ): number {
   const seed = (userId ?? '').trim() || (name ?? '').trim() || (maskedPhone ?? '').trim()
   if (!seed) return 0
-  return fnv1a32(seed) % 8
+  return fnv1a32(seed) % AVATAR_COLOR_PALETTE_LENGTH
 }
 
 /**
- * The 8-color palette, every entry derived from the design tokens' five
- * semantic hues (accent / info / success / destructive / workbench-info) via
- * color-mix — no new hard-coded colors. Index alignment with
- * avatarColorIndex is the contract.
+ * POO-537 D7 — the 72-entry identity palette, REGISTERED AS DESIGN TOKENS
+ * (`--avatar-1 … --avatar-72` + `--avatar-foreground` in the renderer token
+ * sheet, index.css): 36 hues × 2 fixed lightness tiers, theme-independent
+ * (never varies with the accent color), every entry carrying ≥ 3.26:1
+ * contrast under the white initial (`--avatar-foreground`). The module never
+ * writes concrete colors — the palette is pure token references, so the
+ * repo-wide "colors derive from tokens" rule holds (the former 8 color-mix
+ * blends retired with it).
  */
-export const AVATAR_COLOR_PALETTE: readonly { bg: string; fg: string }[] = [
-  // 0 — brand purple
-  { bg: 'color-mix(in srgb, var(--accent) 14%, var(--background))', fg: 'var(--accent)' },
-  // 1 — amber
-  { bg: 'color-mix(in srgb, var(--info) 16%, var(--background))', fg: 'var(--info)' },
-  // 2 — green
-  { bg: 'color-mix(in srgb, var(--success) 14%, var(--background))', fg: 'var(--success)' },
-  // 3 — red
-  { bg: 'color-mix(in srgb, var(--destructive) 12%, var(--background))', fg: 'var(--destructive)' },
-  // 4 — informational blue
-  { bg: 'color-mix(in srgb, var(--workbench-info) 14%, var(--background))', fg: 'var(--workbench-info)' },
-  // 5 — purple/amber blend
-  { bg: 'color-mix(in srgb, color-mix(in srgb, var(--accent) 55%, var(--info)) 16%, var(--background))', fg: 'color-mix(in srgb, var(--accent) 55%, var(--info))' },
-  // 6 — purple/green blend (teal-ish)
-  { bg: 'color-mix(in srgb, color-mix(in srgb, var(--accent) 50%, var(--success)) 16%, var(--background))', fg: 'color-mix(in srgb, var(--accent) 50%, var(--success))' },
-  // 7 — amber/green blend (olive-ish)
-  { bg: 'color-mix(in srgb, color-mix(in srgb, var(--info) 50%, var(--success)) 18%, var(--background))', fg: 'color-mix(in srgb, var(--info) 55%, var(--success))' },
-] as const
+export const AVATAR_COLOR_PALETTE_LENGTH = 72
+
+export const AVATAR_COLOR_PALETTE: readonly { bg: string; fg: string }[] = Array.from(
+  { length: AVATAR_COLOR_PALETTE_LENGTH },
+  (_, index) => ({
+    bg: `var(--avatar-${index + 1})`,
+    fg: 'var(--avatar-foreground)',
+  }),
+)
 
 export function avatarColorStyle(index: number): { bg: string; fg: string } {
   return AVATAR_COLOR_PALETTE[((index % AVATAR_COLOR_PALETTE.length) + AVATAR_COLOR_PALETTE.length) % AVATAR_COLOR_PALETTE.length]!

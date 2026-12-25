@@ -132,6 +132,86 @@
   --destructive: oklch(0.58 0.24 28);       /* red - errors, failed */
   --destructive-rgb: 180, 60, 50;           /* RGB for shadow-tinted */
 
+  /* === AVATAR PALETTE (POO-537 D7): 36 hues x 2 lightness tiers ===
+     Fixed identity palette (Linear-style): solid fill + white initial.
+     Theme-independent — never varies with the accent color. Tiers pin
+     relative luminance (deep Y=0.16, mid Y=0.25) so white text keeps
+     >= 3.5:1 / 5.0:1 contrast on every entry (floor: 3.26:1). Consumed
+     only through renderer/lib/identity-display.ts (the FNV-1a index). */
+  --avatar-foreground: oklch(1 0 0);
+  --avatar-1: oklch(0.5651 0.17 0); /* hue 0 deep */
+  --avatar-2: oklch(0.5646 0.17 10); /* hue 1 deep */
+  --avatar-3: oklch(0.5638 0.17 20); /* hue 2 deep */
+  --avatar-4: oklch(0.5626 0.17 30); /* hue 3 deep */
+  --avatar-5: oklch(0.5609 0.17 40); /* hue 4 deep */
+  --avatar-6: oklch(0.5561 0.146 50); /* hue 5 deep */
+  --avatar-7: oklch(0.5524 0.13 60); /* hue 6 deep */
+  --avatar-8: oklch(0.5491 0.118 70); /* hue 7 deep */
+  --avatar-9: oklch(0.5463 0.11 80); /* hue 8 deep */
+  --avatar-10: oklch(0.5439 0.11 90); /* hue 9 deep */
+  --avatar-11: oklch(0.5414 0.11 100); /* hue 10 deep */
+  --avatar-12: oklch(0.5387 0.118 110); /* hue 11 deep */
+  --avatar-13: oklch(0.5358 0.126 120); /* hue 12 deep */
+  --avatar-14: oklch(0.5323 0.142 130); /* hue 13 deep */
+  --avatar-15: oklch(0.5274 0.17 140); /* hue 14 deep */
+  --avatar-16: oklch(0.5276 0.142 150); /* hue 15 deep */
+  --avatar-17: oklch(0.5288 0.118 160); /* hue 16 deep */
+  --avatar-18: oklch(0.5301 0.102 170); /* hue 17 deep */
+  --avatar-19: oklch(0.5311 0.094 180); /* hue 18 deep */
+  --avatar-20: oklch(0.532 0.09 190); /* hue 19 deep */
+  --avatar-21: oklch(0.5329 0.09 200); /* hue 20 deep */
+  --avatar-22: oklch(0.5341 0.09 210); /* hue 21 deep */
+  --avatar-23: oklch(0.5355 0.094 220); /* hue 22 deep */
+  --avatar-24: oklch(0.5369 0.106 230); /* hue 23 deep */
+  --avatar-25: oklch(0.5392 0.122 240); /* hue 24 deep */
+  --avatar-26: oklch(0.5432 0.154 250); /* hue 25 deep */
+  --avatar-27: oklch(0.5482 0.17 260); /* hue 26 deep */
+  --avatar-28: oklch(0.5522 0.17 270); /* hue 27 deep */
+  --avatar-29: oklch(0.5556 0.17 280); /* hue 28 deep */
+  --avatar-30: oklch(0.5585 0.17 290); /* hue 29 deep */
+  --avatar-31: oklch(0.5609 0.17 300); /* hue 30 deep */
+  --avatar-32: oklch(0.5626 0.17 310); /* hue 31 deep */
+  --avatar-33: oklch(0.5639 0.17 320); /* hue 32 deep */
+  --avatar-34: oklch(0.5647 0.17 330); /* hue 33 deep */
+  --avatar-35: oklch(0.5651 0.17 340); /* hue 34 deep */
+  --avatar-36: oklch(0.5653 0.17 350); /* hue 35 deep */
+  --avatar-37: oklch(0.6521 0.17 0); /* hue 0 mid */
+  --avatar-38: oklch(0.6516 0.17 10); /* hue 1 mid */
+  --avatar-39: oklch(0.6507 0.17 20); /* hue 2 mid */
+  --avatar-40: oklch(0.6494 0.17 30); /* hue 3 mid */
+  --avatar-41: oklch(0.6476 0.17 40); /* hue 4 mid */
+  --avatar-42: oklch(0.6454 0.17 50); /* hue 5 mid */
+  --avatar-43: oklch(0.6409 0.15 60); /* hue 6 mid */
+  --avatar-44: oklch(0.6372 0.138 70); /* hue 7 mid */
+  --avatar-45: oklch(0.634 0.13 80); /* hue 8 mid */
+  --avatar-46: oklch(0.631 0.126 90); /* hue 9 mid */
+  --avatar-47: oklch(0.6282 0.13 100); /* hue 10 mid */
+  --avatar-48: oklch(0.6252 0.134 110); /* hue 11 mid */
+  --avatar-49: oklch(0.6218 0.146 120); /* hue 12 mid */
+  --avatar-50: oklch(0.6176 0.166 130); /* hue 13 mid */
+  --avatar-51: oklch(0.6142 0.17 140); /* hue 14 mid */
+  --avatar-52: oklch(0.6121 0.166 150); /* hue 15 mid */
+  --avatar-53: oklch(0.6135 0.138 160); /* hue 16 mid */
+  --avatar-54: oklch(0.6152 0.118 170); /* hue 17 mid */
+  --avatar-55: oklch(0.6162 0.11 180); /* hue 18 mid */
+  --avatar-56: oklch(0.6172 0.106 190); /* hue 19 mid */
+  --avatar-57: oklch(0.6186 0.102 200); /* hue 20 mid */
+  --avatar-58: oklch(0.6197 0.106 210); /* hue 21 mid */
+  --avatar-59: oklch(0.6213 0.11 220); /* hue 22 mid */
+  --avatar-60: oklch(0.6231 0.122 230); /* hue 23 mid */
+  --avatar-61: oklch(0.6257 0.142 240); /* hue 24 mid */
+  --avatar-62: oklch(0.63 0.17 250); /* hue 25 mid */
+  --avatar-63: oklch(0.6342 0.17 260); /* hue 26 mid */
+  --avatar-64: oklch(0.6382 0.17 270); /* hue 27 mid */
+  --avatar-65: oklch(0.6417 0.17 280); /* hue 28 mid */
+  --avatar-66: oklch(0.6447 0.17 290); /* hue 29 mid */
+  --avatar-67: oklch(0.6471 0.17 300); /* hue 30 mid */
+  --avatar-68: oklch(0.6491 0.17 310); /* hue 31 mid */
+  --avatar-69: oklch(0.6505 0.17 320); /* hue 32 mid */
+  --avatar-70: oklch(0.6515 0.17 330); /* hue 33 mid */
+  --avatar-71: oklch(0.6521 0.17 340); /* hue 34 mid */
+  --avatar-72: oklch(0.6523 0.17 350); /* hue 35 mid */
+
   /* === SHADOW OPACITY (light mode = subtle, dark mode = stronger) === */
   --shadow-border-opacity: 0.08;            /* Border ring opacity */
   --shadow-blur-opacity: 0.06;              /* Blur/spread shadow opacity */
