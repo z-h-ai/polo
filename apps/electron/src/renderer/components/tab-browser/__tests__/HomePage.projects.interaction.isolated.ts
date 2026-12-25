@@ -398,7 +398,7 @@ describe('HomePage 项目区域 (POO-205, Spec Q1/Q3/Q8)', () => {
     expect(onEnterProject).toHaveBeenCalledTimes(2)
   })
 
-  it('P3/U9: the search is RESIDENT — an active query shows every match and suspends the expand/collapse controls; expand/collapse never erase the query', async () => {
+  it('P3/U9 → POO-537 (HOME5-P-01/P-03): the search is RESIDENT — an active query shows EVERY active match; the grid caps at 9 and the in-place expand/collapse pair is gone', async () => {
     // Latin names keep sort order == insertion order, so index-based
     // visibility assertions stay readable.
     const projects = ['A', 'B', 'C', 'D', 'E', 'F', 'G']
@@ -408,76 +408,58 @@ describe('HomePage 项目区域 (POO-205, Spec Q1/Q3/Q8)', () => {
     await waitFor(() => expect(screen.getAllByTestId('home-project-card')).toHaveLength(7))
 
     expect(screen.getByTestId('home-project-search')).toBeTruthy()
-    // POO-430 U2: the overflow control is the accent text link「全部 N 个 ›」.
-    expect(screen.getByTestId('home-project-expand').textContent).toBe('全部 7 个')
-    // First two cards always visible; overflow hides via the grid's
-    // responsive classes (index 2-4 only below 761px; index 5+ only ≥1081px).
-    expect(card('pj-0').className).not.toContain('hidden')
-    // C11: the overflow visibility classes must re-declare the CARD's own
-    // display (flex), not `block` — a :block variant overrides the flex-col
-    // card chrome and collapses the card body at ≥761px.
-    expect(card('pj-2').className).toContain('hidden min-[761px]:flex')
-    expect(card('pj-2').className).not.toContain(':block')
-    expect(card('pj-6').className).toContain('hidden min-[761px]:hidden min-[1081px]:flex')
-    expect(card('pj-6').className).not.toContain(':block')
+    // POO-537 (N3-a/A1-a): the expand/collapse pair is RETIRED — 7 ≤ 9 shows
+    // every card with NO overflow control at all.
+    expect(screen.queryByTestId('home-project-expand')).toBeNull()
+    expect(screen.queryByTestId('home-project-collapse')).toBeNull()
+    expect(screen.queryByTestId('home-project-all-link')).toBeNull()
+    for (const id of ['pj-0', 'pj-2', 'pj-6']) {
+      expect(card(id).className).not.toContain('hidden')
+    }
 
-    // An active query shows EVERY match over the full authorized set — G
-    // sits beyond the second row and still renders — while the expand/
-    // collapse controls suspend.
+    // An active query shows EVERY match over the full authorized set.
     const search = screen.getByTestId('home-project-search') as HTMLInputElement
     fireEvent.change(search, { target: { value: 'Project G' } })
     expect(screen.getAllByTestId('home-project-card')).toHaveLength(1)
-    expect(card('pj-6').className).not.toContain('hidden')
-    expect(screen.queryByTestId('home-project-expand')).toBeNull()
-    expect(screen.queryByTestId('home-project-collapse')).toBeNull()
     expect(screen.queryByTestId('home-project-no-matches')).toBeNull()
 
+    // Zero active matches (and no archived data until the POL-397 contract
+    // lands — the archive seam stays fail-closed) renders the plain hint.
     fireEvent.change(search, { target: { value: '不存在' } })
     expect(screen.getByTestId('home-project-no-matches').textContent).toBe('没有匹配的项目')
     expect(screen.queryAllByTestId('home-project-card')).toHaveLength(0)
+    expect(screen.queryByTestId('home-project-archived-matches')).toBeNull()
     expect(search.nextElementSibling?.getAttribute('data-testid')).toBe('home-project-no-matches')
 
-    // Clearing the query restores the ORIGINAL expansion preference.
+    // Clearing the query restores the uncapped (here: 7-card) grid.
     fireEvent.change(search, { target: { value: '' } })
     expect(screen.getAllByTestId('home-project-card')).toHaveLength(7)
-    expect(card('pj-6').className).toContain('hidden')
-    expect(screen.getByTestId('home-project-expand')).toBeTruthy()
     expect(screen.queryByTestId('home-project-no-matches')).toBeNull()
-
-    fireEvent.click(screen.getByTestId('home-project-expand'))
-    expect(card('pj-6').className).not.toContain('hidden')
-    expect(screen.getByTestId('home-project-collapse')).toBeTruthy()
-    fireEvent.change(search, { target: { value: 'Project B' } })
-    expect(screen.getAllByTestId('home-project-card')).toHaveLength(1)
-    expect(screen.queryByTestId('home-project-collapse')).toBeNull()
-    expect(screen.queryByTestId('home-project-expand')).toBeNull()
-    expect((search as HTMLInputElement).value).toBe('Project B')
-    fireEvent.change(search, { target: { value: '' } })
-    expect(card('pj-6').className).not.toContain('hidden')
-    fireEvent.click(screen.getByTestId('home-project-collapse'))
-    expect(card('pj-6').className).toContain('hidden')
-    expect(screen.getByTestId('home-project-expand')).toBeTruthy()
     expect((search as HTMLInputElement).value).toBe('')
   })
 
-  it('P3: the expand control tracks the breakpoint capacity (2×columns) instead of a fixed count', async () => {
-    const four = ['A', 'B', 'C', 'D']
+  it('POO-537 (HOME5-P-01): the home grid caps at 9 unarchived projects — over 9 the header grows the「全部 N 个 ›」page link, never an in-place expander', async () => {
+    const ten = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J']
       .map((letter, index) => projectSummary(`pj-${index}`, `Project ${letter}`))
-    installProjectDirectory(four)
-    const { unmount } = render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
-    await waitFor(() => expect(screen.getAllByTestId('home-project-card')).toHaveLength(4))
-    expect(screen.getByTestId('home-project-expand').parentElement?.className).toContain('min-[761px]:hidden')
-    expect(card('pj-2').className).toContain('hidden min-[761px]:flex')
-    expect(card('pj-2').className).not.toContain(':block')
-    unmount()
-
-    const seven = ['A', 'B', 'C', 'D', 'E', 'F', 'G']
-      .map((letter, index) => projectSummary(`pj-${index}`, `Project ${letter}`))
-    installProjectDirectory(seven)
+    installProjectDirectory(ten)
     render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
-    await waitFor(() => expect(screen.getAllByTestId('home-project-card')).toHaveLength(7))
-    expect(screen.getByTestId('home-project-expand').parentElement?.className).not.toContain('min-[761px]:hidden')
-    expect(screen.getByTestId('home-project-expand').parentElement?.className).not.toContain('min-[1081px]:hidden')
+    // Exactly 9 cards — the 10th project exists only behind the page link.
+    await waitFor(() => expect(screen.getAllByTestId('home-project-card')).toHaveLength(9))
+    expect(screen.queryByTestId('home-project-expand')).toBeNull()
+    expect(screen.queryByTestId('home-project-collapse')).toBeNull()
+    const allLink = screen.getByTestId('home-project-all-link')
+    // N = the UNARCHIVED count (D1), not the rendered card count.
+    expect(allLink.textContent).toBe('全部 10 个')
+
+    // An active query suspends the cap: every match renders (still no
+    // expand/collapse pair anywhere).
+    const search = screen.getByTestId('home-project-search') as HTMLInputElement
+    fireEvent.change(search, { target: { value: 'Project' } })
+    expect(screen.getAllByTestId('home-project-card')).toHaveLength(10)
+    expect(screen.queryByTestId('home-project-expand')).toBeNull()
+    expect(screen.queryByTestId('home-project-collapse')).toBeNull()
+    fireEvent.change(search, { target: { value: '' } })
+    expect(screen.getAllByTestId('home-project-card')).toHaveLength(9)
   })
 
   it('P4: a failed pm:listProjects renders the load-failed face, never 「还没有项目」; a version mismatch loses the retry (U4 local guide only on an unhosted mount)', async () => {
@@ -585,12 +567,13 @@ describe('HomePage U14 — 卡片层级（POO-205 保留）', () => {
     render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
     await waitFor(() => expect(screen.getAllByTestId('home-project-card')).toHaveLength(2))
 
-    // POO-430 U2 section copy: the title stays 我们的项目, the description
-    // line becomes the shared section hint beside the title.
-    expect(screen.getByTestId('home-projects').textContent).toContain('我们的项目')
-    expect(screen.getByTestId('home-projects').textContent).toContain('资料和对话都在这里')
+    // POO-537 (spec D1/M2, HOME5-P-12): the section title is 「项目」 and the
+    // description line is GONE — the header carries no explanation sentence.
+    const sectionTitle = screen.getByTestId('home-projects').querySelector('h2')
+    expect(sectionTitle?.textContent).toBe('项目')
+    expect(screen.getByTestId('home-projects').textContent).not.toContain('资料和对话都在这里')
     expect(screen.getByTestId('home-projects').textContent).not.toContain('和同事一起看资料、聊工作。')
-    expect(screen.getByTestId('home-projects-hint').textContent).toBe('资料和对话都在这里')
+    expect(screen.queryByTestId('home-projects-hint')).toBeNull()
 
     const expectedNames: Record<string, string> = {
       'pj-entered': '已进入的项目',
@@ -653,6 +636,7 @@ describe('HomePage U14 — 卡片层级（POO-205 保留）', () => {
     await waitFor(() => expect(screen.getAllByTestId('home-project-card')).toHaveLength(1))
     expect(screen.getByTestId('home-project-search')).toBeTruthy()
     expect(screen.queryByTestId('home-project-expand')).toBeNull()
+    expect(screen.queryByTestId('home-project-all-link')).toBeNull()
     oneView.unmount()
 
     const projects = ['A', 'B', 'C', 'D', 'E', 'F', 'G']
@@ -661,7 +645,9 @@ describe('HomePage U14 — 卡片层级（POO-205 保留）', () => {
     const sevenView = render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
     await waitFor(() => expect(screen.getAllByTestId('home-project-card')).toHaveLength(7))
     expect(screen.getByTestId('home-project-search')).toBeTruthy()
-    expect(screen.getByTestId('home-project-expand')).toBeTruthy()
+    // POO-537: 7 ≤ 9 — no overflow link at 7 (the cap test above owns the
+    // >9 case).
+    expect(screen.queryByTestId('home-project-all-link')).toBeNull()
     sevenView.unmount()
 
     // POO-245: the 7-project read above wrote the device cache; this render
@@ -1697,12 +1683,13 @@ describe('HomePage 个人首页文案与卡片 (POO-269 UI-2b, D12)', () => {
     render(personalHomeWithShell())
     await waitFor(() => expect(screen.getByTestId('home-projects')).toBeTruthy())
 
-    // 区标题（POO-430 U2：标题旁共享说明行，两种空间都显示）。
+    // 区标题（POO-537：标题只留「我的项目」，说明行整个退场 — HOME5-P-12）。
     const section = screen.getByTestId('home-projects')
-    expect(section.textContent).toContain('我的项目')
+    expect(section.querySelector('h2')?.textContent).toBe('我的项目')
     expect(section.textContent).not.toContain('我们的项目')
     expect(section.textContent).not.toContain('和同事一起看资料、聊工作。')
-    expect(screen.getByTestId('home-projects-hint').textContent).toBe('资料和对话都在这里')
+    expect(section.textContent).not.toContain('资料和对话都在这里')
+    expect(screen.queryByTestId('home-projects-hint')).toBeNull()
     // POO-430 U2: the hero lead is GONE — the greeting h1 replaced it.
     expect(screen.getByTestId('home-quick-access-section').textContent).not.toContain('把资料放进项目，随时开聊。')
     // 「我的应用」副标题（个人不带发布分句）。
@@ -1731,13 +1718,13 @@ describe('HomePage 个人首页文案与卡片 (POO-269 UI-2b, D12)', () => {
     expect(card('pj-p1').textContent).toContain('0 个对话')
     cleanup()
 
-    // 企业同夹具对照（目录换回企业夹具）：人数保持生产形态，说明行换共享
-    // 区块提示。
+    // 企业同夹具对照（目录换回企业夹具）：人数保持生产形态，标题为
+    // POO-537 的「项目」且无说明行。
     installProjectDirectory([projectSummary('pj-e1', '华东区销售资料库', { myRole: 'manager' })])
     render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
     await waitFor(() => expect(card('pj-e1').textContent).toContain('华东区销售资料库'))
-    expect(screen.getByTestId('home-projects').textContent).toContain('我们的项目')
-    expect(screen.getByTestId('home-projects').textContent).toContain('资料和对话都在这里')
+    expect(screen.getByTestId('home-projects').querySelector('h2')?.textContent).toBe('项目')
+    expect(screen.getByTestId('home-projects').textContent).not.toContain('资料和对话都在这里')
     expect(screen.getByTestId('home-projects').textContent).not.toContain('和同事一起看资料、聊工作。')
     expect(card('pj-e1').textContent).not.toContain('管理员')
     expect(card('pj-e1').textContent).not.toContain('所有者')

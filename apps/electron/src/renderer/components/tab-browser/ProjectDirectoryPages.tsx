@@ -1,0 +1,590 @@
+/**
+ * POO-537 — the in-home project directory pages (spec D2) and the shared
+ * work card (spec D1).
+ *
+ * 「全部项目」 and 「已归档项目」 are PAGE SWITCHES inside the home region
+ * (spec D2: 首页区域内的换页 — the G4 route kinds ride the ClientPageContext
+ * stack, and ClientHomeRouter keeps HomePage mounted as the directory's
+ * single owner). These views render only the page chrome + grids; every
+ * byte of directory truth (wire read, cache promotion, phase faces) stays
+ * in HomePage, which passes the sorted partitions and the state faces down.
+ *
+ * `ProjectWorkCard` is the ONE card the home grid and the 全部项目 grid
+ * share (spec D2: 卡片网格与首页同一种卡) — extracted verbatim from the
+ * former inline JSX with the POO-537 additions (title-row pin glyph, the
+ * ⋯ menu's archive entry). `ArchivedProjectCard` is the greyed archive-row
+ * card (spec D2: 置灰、第二行日期、悬停取消归档、无图钉无「…」).
+ */
+
+import {
+  Archive,
+  ChevronRight,
+  LoaderCircle,
+  MoreHorizontal,
+  Pencil,
+  Pin,
+  Settings2,
+  UserRoundPlus,
+} from 'lucide-react'
+import { useState } from 'react'
+import type { KeyboardEvent, ReactNode } from 'react'
+import { useTranslation } from 'react-i18next'
+import { DropdownMenu, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
+import { StyledDropdownMenuItem } from '@/components/ui/styled-dropdown'
+import { WorkbenchMenuContent } from '@/components/ui/workbench-controls'
+import type { ProjectPanelIntentFocus } from '@/atoms/project-panel-intents'
+import {
+  parseArchivedMonthDay,
+  projectArchiveRoleCanManage,
+} from '@/lib/project-archive'
+import type { ProjectDirectoryEntry } from '@/lib/project-directory'
+import { formatHomeLastSessionLine } from './HomePage'
+import type { ProjectLastSession } from '@/lib/project-last-session'
+
+/** The session facts one card renders (the shared per-project index read). */
+export interface ProjectCardFacts {
+  lastSession: ProjectLastSession | null
+  chatsCount: number
+}
+
+/** The handler bundle the directory surfaces share (HomePage implements). */
+export interface ProjectDirectoryHandlers {
+  onEnter: (entry: ProjectDirectoryEntry, options?: { targetSessionId?: string; panelIntent?: 'settings' | 'members'; panelIntentFocus?: ProjectPanelIntentFocus }) => void
+  onTogglePin: (entry: ProjectDirectoryEntry) => void
+  onPanelIntent: (entry: ProjectDirectoryEntry, intent: 'settings' | 'members', options?: { focus?: ProjectPanelIntentFocus }) => void
+  onArchive: (entry: ProjectDirectoryEntry) => void
+  factsFor: (projectId: string) => ProjectCardFacts
+}
+
+/**
+ * The card's whole-surface activation gates, shared by every grid (the
+ * POO-430 Fix-A target discrimination). `onCardActivation` returns true when
+ * the event belongs to a nested control (the card handler must then return);
+ * `onCardKeyDown` returns true when the keypress IS the card's activation
+ * (Enter/Space on the card itself — it preventDefaults and the card enters).
+ */
+export interface ProjectCardActivationGates {
+  onCardActivation: (event: { target: unknown }) => boolean
+  onCardKeyDown: (event: KeyboardEvent) => boolean
+}
+
+// ─── The ⋯ menu (POO-430 U3 + POO-537 archive entry) ────────────────────────
+
+/**
+ * The hover/keyboard-revealed ⋯ menu of a work card. POO-537 (spec D1/D3):
+ * below the four established items a separator and the 「归档项目」 entry —
+ * Archive icon, REGULAR color (不标红), no confirmation dialog behind it.
+ * The entry renders only when the connected backend serves the archive slice
+ * (C-02) AND the row's role passes the 项目管理员 gate (owner/manager; a
+ * personal project's owner manages their own archive).
+ */
+function ProjectCardMenu({ entry, spaceKind, pinned, archiveAvailable, onTogglePin, onPanelIntent, onArchive }: {
+  entry: ProjectDirectoryEntry
+  /** The ACTIVE space kind. The 成员 item — and the intent behind it —
+   * requires the VERIFIED enterprise kind (the ChatPage consumer gates on
+   * exactly that); a personal kind only omits the item. */
+  spaceKind: 'enterprise' | 'personal' | null
+  pinned: boolean
+  archiveAvailable: boolean
+  onTogglePin: (entry: ProjectDirectoryEntry) => void
+  onPanelIntent: (entry: ProjectDirectoryEntry, intent: 'settings' | 'members', options?: { focus?: ProjectPanelIntentFocus }) => void
+  onArchive: (entry: ProjectDirectoryEntry) => void
+}) {
+  const { t } = useTranslation()
+  const membersAllowed = spaceKind === 'enterprise'
+  const archiveAllowed = archiveAvailable && projectArchiveRoleCanManage(entry.role)
+  return (
+    <div className="absolute right-[10px] top-[10px] z-10">
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <button
+            type="button"
+            data-testid="home-project-menu"
+            aria-label={t('home.card.menu.more')}
+            aria-haspopup="menu"
+            className="grid size-[28px] place-items-center rounded-lg text-muted-foreground outline-none opacity-0 transition-opacity duration-200 hover:bg-foreground-5 hover:text-foreground focus-visible:bg-foreground-5 focus-visible:text-foreground focus-visible:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100"
+          >
+            <MoreHorizontal className="size-[16px]" aria-hidden="true" />
+          </button>
+        </DropdownMenuTrigger>
+        <WorkbenchMenuContent align="end" sideOffset={6}>
+          <StyledDropdownMenuItem
+            data-testid="home-project-menu-pin"
+            onSelect={() => onTogglePin(entry)}
+          >
+            <Pin className="size-[14px]" aria-hidden="true" />
+            <span>{pinned ? t('home.card.menu.unpin') : t('home.card.menu.pin')}</span>
+          </StyledDropdownMenuItem>
+          <StyledDropdownMenuItem
+            data-testid="home-project-menu-rename"
+            onSelect={() => onPanelIntent(entry, 'settings', { focus: 'name' })}
+          >
+            <Pencil className="size-[14px]" aria-hidden="true" />
+            <span>{t('home.card.menu.rename')}</span>
+          </StyledDropdownMenuItem>
+          <StyledDropdownMenuItem
+            data-testid="home-project-menu-settings"
+            onSelect={() => onPanelIntent(entry, 'settings')}
+          >
+            <Settings2 className="size-[14px]" aria-hidden="true" />
+            <span>{t('home.card.menu.settings')}</span>
+          </StyledDropdownMenuItem>
+          {membersAllowed && (
+            <StyledDropdownMenuItem
+              data-testid="home-project-menu-members"
+              onSelect={() => onPanelIntent(entry, 'members')}
+            >
+              <UserRoundPlus className="size-[14px]" aria-hidden="true" />
+              <span>{t('home.card.menu.members')}</span>
+            </StyledDropdownMenuItem>
+          )}
+          {archiveAllowed && (
+            <>
+              {/* POO-537 (spec D1/D3): the archive entry sits on its own
+              side of a separator, regular-colored — archiving is reversible,
+              not a destruction, so it never takes the destructive look and
+              never opens a confirmation (spec: 不弹确认). */}
+              <div className="my-[4px] h-px bg-border" role="separator" />
+              <StyledDropdownMenuItem
+                data-testid="home-project-menu-archive"
+                onSelect={() => onArchive(entry)}
+              >
+                <Archive className="size-[14px]" aria-hidden="true" />
+                <span>{t('home.card.menu.archive')}</span>
+              </StyledDropdownMenuItem>
+            </>
+          )}
+        </WorkbenchMenuContent>
+      </DropdownMenu>
+    </div>
+  )
+}
+
+// ─── The shared work card ────────────────────────────────────────────────────
+
+/**
+ * POO-430's card face (POO-537 additions noted inline): the「已打开」dot,
+ * name (+ POO-537 title-row pin glyph for a pinned project), purpose line,
+ * the「上次」row, the chats/member counts and the hover 继续/开始 button.
+ * The whole card activates through the shared gates.
+ */
+export function ProjectWorkCard({ entry, className, isCurrent, entering, pinned, spaceKind, archiveAvailable, continueNow, handlers, activation }: {
+  entry: ProjectDirectoryEntry
+  /** Full card className — visibility truncation stays the caller's call
+   * (the home grid caps at 9, the 全部项目 grid shows every match). */
+  className: string
+  isCurrent: boolean
+  entering: boolean
+  pinned: boolean
+  spaceKind: 'enterprise' | 'personal' | null
+  archiveAvailable: boolean
+  continueNow: number
+  handlers: ProjectDirectoryHandlers
+  activation: ProjectCardActivationGates
+}) {
+  const { t, i18n } = useTranslation()
+  const facts = handlers.factsFor(entry.id)
+  return (
+    <article
+      data-testid="home-project-card"
+      data-product-space-id={entry.id}
+      role="button"
+      tabIndex={0}
+      aria-label={entry.name}
+      aria-busy={entering || undefined}
+      onClick={event => {
+        if (activation.onCardActivation(event)) return
+        handlers.onEnter(entry)
+      }}
+      onKeyDown={event => {
+        if (!activation.onCardKeyDown(event)) return
+        handlers.onEnter(entry)
+      }}
+      className={className + ' group relative flex cursor-pointer flex-col gap-[8px] rounded-2xl border border-border bg-surface client-material-card p-[18px] outline-none transition-colors duration-200 hover:border-foreground-20 focus-visible:border-accent'}
+    >
+      <ProjectCardMenu
+        entry={entry}
+        spaceKind={spaceKind}
+        pinned={pinned}
+        archiveAvailable={archiveAvailable}
+        onTogglePin={handlers.onTogglePin}
+        onPanelIntent={handlers.onPanelIntent}
+        onArchive={handlers.onArchive}
+      />
+      {isCurrent && (
+        <span
+          data-testid="home-project-current"
+          aria-hidden="true"
+          className="absolute right-[44px] top-[20px] size-[8px] rounded-full bg-accent ring-2 ring-surface"
+        />
+      )}
+      <div className="flex items-start gap-[10px]">
+        <div className="min-w-0 flex-1">
+          {/* POO-537 (spec D1/R5-a): a pinned project wears the pin glyph at
+          the name's left — the visible twin of the pin-first sort order. */}
+          <div className="flex items-start gap-[6px]">
+            {pinned && (
+              <Pin
+                data-testid="home-project-pin"
+                aria-hidden="true"
+                className="mt-[3px] size-[14px] shrink-0 text-foreground-70"
+                fill="currentColor"
+              />
+            )}
+            <h3 className="m-0 line-clamp-2 pr-[44px] text-[15px] font-bold leading-[1.35]">
+              {entry.name}
+            </h3>
+          </div>
+          <p
+            data-testid="home-project-purpose"
+            className="m-0 mt-[2px] min-h-[18px] truncate text-[12px] leading-[1.5] text-muted-foreground"
+          >
+            {entry.purpose ?? ''}
+          </p>
+        </div>
+      </div>
+      {entering && (
+        <div
+          data-testid="home-project-entering"
+          className="flex items-center gap-[6px] text-[12px] font-medium text-accent"
+        >
+          <LoaderCircle className="size-[13px] shrink-0 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+          <span>{t('home.projects.entering')}</span>
+        </div>
+      )}
+      {facts.lastSession && (
+        <p
+          data-testid="home-project-last"
+          className="m-0 truncate text-[11px] leading-[1.5] text-muted-foreground"
+        >
+          {formatHomeLastSessionLine(facts.lastSession, continueNow, t, i18n.language)}
+        </p>
+      )}
+      <div className="mt-auto flex items-center justify-between gap-[6px] pt-[4px] text-[11px] text-muted-foreground">
+        <span data-testid="home-project-chats">
+          {t('home.card.chatsCount', { count: facts.chatsCount })}
+        </span>
+        <div className="flex min-w-0 items-center gap-[6px]">
+          {spaceKind !== 'personal' && typeof entry.memberCount === 'number' && (
+            <span className="whitespace-nowrap">
+              {t('home.projects.memberCount', { count: entry.memberCount })}
+            </span>
+          )}
+          <button
+            type="button"
+            data-testid="home-project-resume"
+            className="inline-flex min-h-[24px] shrink-0 items-center whitespace-nowrap rounded-md px-[6px] text-[11px] font-medium text-accent outline-none opacity-0 transition-opacity duration-200 hover:bg-foreground-5 focus-visible:bg-foreground-5 focus-visible:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100"
+            onClick={() => {
+              handlers.onEnter(entry, facts.lastSession
+                ? { targetSessionId: facts.lastSession.sessionId }
+                : undefined)
+            }}
+          >
+            {facts.lastSession ? t('home.continue.resume') : t('home.continue.start')}
+          </button>
+        </div>
+      </div>
+    </article>
+  )
+}
+
+// ─── The archived row card (spec D2) ─────────────────────────────────────────
+
+/**
+ * The 已归档 card: greyed (muted name, muted secondary lines, no pin, no ⋯),
+ * second line fixed to 「已归档 · M 月 D 日」 (literal date parse — never
+ * `new Date('YYYY-MM-DD')`), the whole card enters the project, and the
+ * hover-revealed bottom-right 「取消归档」 renders for managers/owners only
+ * (a plain member's archived card has no hover action). Deep mode rides the
+ * same tokens — nothing here is theme-conditional.
+ */
+export function ArchivedProjectCard({ entry, entering, canManage, handlers, activation, onUnarchive, unarchiveBusy }: {
+  entry: ProjectDirectoryEntry
+  entering: boolean
+  canManage: boolean
+  handlers: Pick<ProjectDirectoryHandlers, 'onEnter'>
+  activation: ProjectCardActivationGates
+  onUnarchive: (entry: ProjectDirectoryEntry) => void
+  unarchiveBusy: boolean
+}) {
+  const { t } = useTranslation()
+  const monthDay = parseArchivedMonthDay(entry.archivedAt)
+  return (
+    <article
+      data-testid="archived-project-card"
+      data-product-space-id={entry.id}
+      role="button"
+      tabIndex={0}
+      aria-label={entry.name}
+      aria-busy={entering || undefined}
+      onClick={event => {
+        if (activation.onCardActivation(event)) return
+        handlers.onEnter(entry)
+      }}
+      onKeyDown={event => {
+        if (!activation.onCardKeyDown(event)) return
+        handlers.onEnter(entry)
+      }}
+      className="group relative flex cursor-pointer flex-col gap-[8px] rounded-2xl border border-border bg-surface client-material-card p-[18px] outline-none transition-colors duration-200 hover:border-foreground-20 focus-visible:border-accent"
+    >
+      <div className="flex items-start gap-[10px]">
+        <div className="min-w-0 flex-1">
+          {/* 置灰: the name drops to the secondary color (spec D2) — one line
+          for the long-name truncation contract (spec D10). */}
+          <h3 className="m-0 truncate text-[15px] font-bold leading-[1.35] text-muted-foreground">
+            {entry.name}
+          </h3>
+          <p
+            data-testid="archived-project-date"
+            className="m-0 mt-[2px] min-h-[18px] truncate text-[12px] leading-[1.5] text-muted-foreground"
+          >
+            {monthDay
+              ? t('home.projects.archivedWithDate', { month: monthDay.month, day: monthDay.day })
+              : t('home.projects.archivedBadge')}
+          </p>
+        </div>
+      </div>
+      {entering && (
+        <div
+          data-testid="home-project-entering"
+          className="flex items-center gap-[6px] text-[12px] font-medium text-accent"
+        >
+          <LoaderCircle className="size-[13px] shrink-0 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+          <span>{t('home.projects.entering')}</span>
+        </div>
+      )}
+      <div className="mt-auto flex items-center justify-end gap-[6px] pt-[4px] text-[11px] text-muted-foreground">
+        {canManage && (
+          <button
+            type="button"
+            data-testid="archived-project-unarchive"
+            disabled={unarchiveBusy}
+            className="inline-flex min-h-[24px] shrink-0 items-center whitespace-nowrap rounded-md px-[6px] text-[11px] font-medium text-accent outline-none opacity-0 transition-opacity duration-200 hover:bg-foreground-5 focus-visible:bg-foreground-5 focus-visible:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100 disabled:cursor-wait disabled:opacity-60"
+            onClick={() => onUnarchive(entry)}
+          >
+            {t('home.projects.unarchive')}
+          </button>
+        )}
+      </div>
+    </article>
+  )
+}
+
+// ─── Page chrome ─────────────────────────────────────────────────────────────
+
+/** Back-link button, shared chrome of both pages (the MyCirclesPage
+ * subpage-heading shape: quiet borderless button, muted text). */
+function PageBackLink({ label, onClick, testId }: {
+  label: string
+  onClick: () => void
+  testId: string
+}) {
+  return (
+    <button
+      type="button"
+      data-testid={testId}
+      onClick={onClick}
+      className="inline-flex min-h-[30px] w-fit shrink-0 items-center gap-[5px] self-start rounded-md border-0 bg-transparent px-[8px] text-[14px] font-medium text-foreground-60 hover:bg-foreground-5 hover:text-foreground"
+    >
+      {label}
+    </button>
+  )
+}
+
+/**
+ * 「全部项目」: left-top 「‹ 首页」, the section title, the resident
+ * name search (scoped to ALL unarchived projects), the hosted create entry
+ * and — only while archived projects exist AND the backend serves the
+ * slice — the 「已归档 (N) ›」 header link. The grid shows the SAME card as
+ * the home grid over the full unarchived partition; an active query shows
+ * every match (spec D1/D2).
+ */
+export function AllProjectsPageView({ title, entries, stateFace, staleBanner, emptyFace, archivedCount, archiveAvailable, canCreate, onCreate, onBack, onOpenArchived, handlers, isCurrentFor, enteringFor, pinnedIds, spaceKind, continueNow, activation }: {
+  title: string
+  /** The sorted ACTIVE partition (unfiltered — the view owns the query). */
+  entries: readonly ProjectDirectoryEntry[]
+  /** Non-null = render this INSTEAD of the grid (loading skeleton / phase
+   * faces — the P4 truthfulness chain stays in HomePage). */
+  stateFace: ReactNode | null
+  staleBanner: ReactNode | null
+  /** The verified-empty face (spec D2: 「还没有项目」+ create button). */
+  emptyFace: ReactNode | null
+  archivedCount: number
+  archiveAvailable: boolean
+  canCreate: boolean
+  onCreate: () => void
+  onBack: () => void
+  onOpenArchived: () => void
+  handlers: ProjectDirectoryHandlers
+  isCurrentFor: (entry: ProjectDirectoryEntry) => boolean
+  enteringFor: (entry: ProjectDirectoryEntry) => boolean
+  pinnedIds: ReadonlySet<string>
+  spaceKind: 'enterprise' | 'personal' | null
+  continueNow: number
+  activation: ProjectCardActivationGates
+}) {
+  const { t } = useTranslation()
+  const [query, setQuery] = useState('')
+  const normalizedQuery = query.trim().toLocaleLowerCase()
+  const queryActive = normalizedQuery.length > 0
+  const filtered = queryActive
+    ? entries.filter(entry => entry.name.toLocaleLowerCase().includes(normalizedQuery))
+    : entries
+  return (
+    <main
+      data-testid="all-projects-page"
+      aria-label={t('home.projects.allProjectsTitle')}
+      className="mx-auto w-full max-w-[1260px] px-[18px] pb-[50px] pt-[30px] text-[15px] text-foreground min-[761px]:px-[26px] min-[761px]:pb-[58px] min-[761px]:pt-[36px] min-[1081px]:px-[44px] min-[1081px]:pb-[72px] min-[1081px]:pt-[46px]"
+    >
+      <div className="mb-[18px] flex items-start gap-[18px]">
+        <PageBackLink label={t('home.projects.allPageBackHome')} onClick={onBack} testId="all-projects-back" />
+        <div className="min-w-0 flex-1">
+          <h1
+            data-testid="all-projects-title"
+            className="m-0 text-[22px] font-bold leading-[1.25] tracking-[-0.03em]"
+          >
+            {title}
+          </h1>
+        </div>
+      </div>
+
+      {/* Header row: search → archived link → create (spec D2; the create
+      entry stays the hosted dialog callback the home header uses). */}
+      <div className="mb-[16px] flex flex-wrap items-center justify-end gap-[10px]">
+        <input
+          type="search"
+          value={query}
+          onChange={event => setQuery(event.target.value)}
+          placeholder={t('home.projects.searchPlaceholder')}
+          aria-label={t('home.projects.searchPlaceholder')}
+          data-testid="all-projects-search"
+          className="min-h-[34px] w-[220px] appearance-none rounded-lg border border-border bg-surface client-material-card px-[12px] py-[7px] text-[13px] text-foreground outline-none focus-visible:border-accent [&::-webkit-search-cancel-button]:appearance-none"
+        />
+        {archiveAvailable && archivedCount > 0 && (
+          <button
+            type="button"
+            data-testid="home-project-archived-link"
+            className="inline-flex min-h-[30px] items-center gap-[2px] whitespace-nowrap rounded-lg text-[13px] font-medium text-accent outline-none hover:text-accent focus-visible:text-accent"
+            onClick={onOpenArchived}
+          >
+            {t('home.projects.archivedCountLink', { count: archivedCount })}
+            <ChevronRight className="size-[14px]" aria-hidden="true" />
+          </button>
+        )}
+        {canCreate && (
+          <button
+            type="button"
+            data-testid="all-projects-create"
+            className="inline-flex min-h-[38px] items-center justify-center gap-[4px] whitespace-nowrap rounded-lg text-[14px] font-medium text-accent outline-none hover:bg-foreground-5 focus-visible:text-accent px-[10px]"
+            onClick={onCreate}
+          >
+            {t('home.projects.create')}
+          </button>
+        )}
+      </div>
+
+      {/* The stale banner rides ABOVE whatever face the body holds (the
+      POO-245 contract — a stale ready directory keeps its face under it). */}
+      {staleBanner}
+      {stateFace !== null ? (
+        stateFace
+      ) : (
+        <>
+          {filtered.length === 0 && emptyFace !== null ? (
+            queryActive
+              ? (
+                <p
+                  className="m-0 rounded-2xl border border-dashed border-border px-[20px] py-[30px] text-center text-[13px] text-muted-foreground"
+                  data-testid="all-projects-no-matches"
+                >
+                  {t('home.projects.noMatches')}
+                </p>
+              )
+              : emptyFace
+          ) : (
+            <div className="grid grid-cols-1 gap-[16px] min-[761px]:grid-cols-2 min-[1081px]:grid-cols-3">
+              {filtered.map(entry => (
+                <ProjectWorkCard
+                  key={entry.id}
+                  entry={entry}
+                  className=""
+                  isCurrent={isCurrentFor(entry)}
+                  entering={enteringFor(entry)}
+                  pinned={pinnedIds.has(entry.id)}
+                  spaceKind={spaceKind}
+                  archiveAvailable={archiveAvailable}
+                  continueNow={continueNow}
+                  handlers={handlers}
+                  activation={activation}
+                />
+              ))}
+            </div>
+          )}
+        </>
+      )}
+    </main>
+  )
+}
+
+// ─── The 已归档项目 page (spec D2) ───────────────────────────────────────────
+
+/**
+ * 「已归档项目」: left-top 「‹ 全部项目」, the title, NO search box (spec
+ * r4 premise), the archived cards newest-archive first, managers get the
+ * hover 「取消归档」. Empty only through a direct deep link (the header link
+ * is gated on N > 0) — the honest empty face covers that edge.
+ */
+export function ArchivedProjectsPageView({ entries, onBack, handlers, enteringFor, onUnarchive, unarchiveBusyId, activation }: {
+  entries: readonly ProjectDirectoryEntry[]
+  onBack: () => void
+  handlers: Pick<ProjectDirectoryHandlers, 'onEnter'>
+  enteringFor: (entry: ProjectDirectoryEntry) => boolean
+  onUnarchive: (entry: ProjectDirectoryEntry) => void
+  unarchiveBusyId: string | null
+  activation: ProjectCardActivationGates
+}) {
+  const { t } = useTranslation()
+  return (
+    <main
+      data-testid="archived-projects-page"
+      aria-label={t('home.projects.archivedPageTitle')}
+      className="mx-auto w-full max-w-[1260px] px-[18px] pb-[50px] pt-[30px] text-[15px] text-foreground min-[761px]:px-[26px] min-[761px]:pb-[58px] min-[761px]:pt-[36px] min-[1081px]:px-[44px] min-[1081px]:pb-[72px] min-[1081px]:pt-[46px]"
+    >
+      <div className="mb-[18px] flex items-start gap-[18px]">
+        <PageBackLink label={t('home.projects.archivedPageBack')} onClick={onBack} testId="archived-projects-back" />
+        <div className="min-w-0 flex-1">
+          <h1
+            data-testid="archived-projects-title"
+            className="m-0 text-[22px] font-bold leading-[1.25] tracking-[-0.03em]"
+          >
+            {t('home.projects.archivedPageTitle')}
+          </h1>
+        </div>
+      </div>
+
+      {entries.length === 0 ? (
+        <div
+          className="rounded-2xl border border-dashed border-border px-[20px] py-[30px] text-center text-[13px] text-muted-foreground"
+          data-testid="archived-projects-empty"
+        >
+          {t('home.projects.archivedEmpty')}
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 gap-[16px] min-[761px]:grid-cols-2 min-[1081px]:grid-cols-3">
+          {entries.map(entry => (
+            <ArchivedProjectCard
+              key={entry.id}
+              entry={entry}
+              entering={enteringFor(entry)}
+              canManage={projectArchiveRoleCanManage(entry.role)}
+              handlers={handlers}
+              activation={activation}
+              onUnarchive={onUnarchive}
+              unarchiveBusy={unarchiveBusyId === entry.id}
+            />
+          ))}
+        </div>
+      )}
+    </main>
+  )
+}
