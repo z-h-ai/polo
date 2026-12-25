@@ -226,6 +226,13 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   // The new project/member/colleague channels register alongside (pm block).
   RPC_CHANNELS.projectMembers.LIST_PRODUCT_SPACES_R3,
   RPC_CHANNELS.projectMembers.LIST_PROJECTS,
+  // POO-537 (POL-397 archive slice): the archive/restore writes and the
+  // archived-list read are LOCAL_ONLY like the rest of the pm namespace —
+  // the committed-space fence is local runtime state, and the archived
+  // answer's contractVersion literal is the renderer's capability probe.
+  RPC_CHANNELS.projectMembers.ARCHIVE_PROJECT,
+  RPC_CHANNELS.projectMembers.RESTORE_PROJECT,
+  RPC_CHANNELS.projectMembers.LIST_ARCHIVED_PROJECTS,
   RPC_CHANNELS.projectMembers.CREATE_PROJECT,
   RPC_CHANNELS.projectMembers.UPDATE_PROJECT,
   RPC_CHANNELS.projectMembers.LIST_PROJECT_MEMBERS,

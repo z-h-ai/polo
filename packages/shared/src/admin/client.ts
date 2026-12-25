@@ -169,6 +169,11 @@ import {
 import {
   PROJECT_CONTRACT_VERSION,
   PROJECT_CONTRACT_R3_QUERY_VALUE,
+  PROJECT_CONTRACT_R4_QUERY_VALUE,
+  ListProjectsResponseR4NegotiatedSchema,
+  ListPersonalProjectsResponseR4NegotiatedSchema,
+  ProjectMutationResponseR4NegotiatedSchema,
+  PersonalProjectMutationResponseR4NegotiatedSchema,
   PROJECT_ERROR_CODES,
   AddProjectMembersInputSchema,
   CreateMyAppInputSchema,
@@ -207,6 +212,10 @@ import {
   type ListProjectMembersResponseR4,
   type ListProjectsResponse,
   type ListProjectsResponseNegotiated,
+  type ListProjectsResponseR4Negotiated,
+  type ListPersonalProjectsResponseR4Negotiated,
+  type ProjectMutationResponseR4Negotiated,
+  type PersonalProjectMutationResponseR4Negotiated,
   type PersonalProjectMutationResponse,
   type ProjectMigrationMappingResponse,
   type ProjectMutationResponse,
@@ -1069,10 +1078,15 @@ function isRetryableAdminAttempt(
  * `'r1'`/undefined append nothing — an old backend and an un-negotiated
  * request get the identical frozen r1 wire.
  */
-function contractQuerySuffix(contract?: 'r1' | 'r3'): string {
-  return contract === 'r3'
-    ? `?clientProjectContract=${PROJECT_CONTRACT_R3_QUERY_VALUE}`
-    : '';
+function contractQuerySuffix(contract?: 'r1' | 'r3' | 'r4'): string {
+  if (contract === 'r3') return `?clientProjectContract=${PROJECT_CONTRACT_R3_QUERY_VALUE}`;
+  // POO-537 (POL-397 archive slice): the SAME negotiation parameter carries
+  // the r4 literal — an r4-aware backend upgrades the rows with `archivedAt`
+  // and stamps the r4 contractVersion; an old backend ignores the parameter
+  // and answers the frozen r1/r3 wire, which the r4-negotiated union falls
+  // back to (the renderer reads 「无键即未归档」).
+  if (contract === 'r4') return `?clientProjectContract=${PROJECT_CONTRACT_R4_QUERY_VALUE}`;
+  return '';
 }
 
 /**
@@ -3394,13 +3408,59 @@ export class AdminClient {
   async listProjects(
     accessToken: string,
     organizationEnterpriseId: string,
-    contract?: 'r1' | 'r3',
-  ): Promise<ListProjectsResponseNegotiated> {
+    contract?: 'r1' | 'r3' | 'r4',
+  ): Promise<ListProjectsResponseNegotiated | ListProjectsResponseR4Negotiated> {
     const response = await this.request<unknown>(
       `${this.organizationProjectsPath(organizationEnterpriseId, '/projects')}${contractQuerySuffix(contract)}`,
       { method: 'GET', accessToken },
     );
+    // POO-537: an 'r4' request parses the r4-first union — an r4-aware
+    // backend answers ListProjectsResponseR4 (archivedAt on every row,
+    // null = unarchived); an old backend's frozen r1/r3 body falls through
+    // the union unchanged (无键即未归档).
+    if (contract === 'r4') {
+      return this.readSuccessResponse(response, ListProjectsResponseR4NegotiatedSchema);
+    }
     return this.readSuccessResponse(response, ListProjectsResponseNegotiatedSchema);
+  }
+
+  /** GET /api/client/organizations/{orgId}/projects?archived=true — POO-537
+   * (POL-397): the caller's ARCHIVED projects. On an r4-aware backend the
+   * query answers ListProjectsResponseR4 (every row carries a non-null
+   * archivedAt, newest archive first); an old backend ignores the unknown
+   * query and answers the frozen list — the r4-negotiated union keeps the
+   * answer honest, and the CALLER reads the contractVersion literal as the
+   * C-02 capability verdict (r4 = archive slice served). */
+  async listArchivedProjects(accessToken: string, organizationEnterpriseId: string): Promise<ListProjectsResponseR4Negotiated> {
+    const response = await this.request<unknown>(
+      `${this.organizationProjectsPath(organizationEnterpriseId, '/projects')}?archived=true&clientProjectContract=${PROJECT_CONTRACT_R4_QUERY_VALUE}`,
+      { method: 'GET', accessToken },
+    );
+    return this.readSuccessResponse(response, ListProjectsResponseR4NegotiatedSchema);
+  }
+
+  /** POST /api/client/organizations/{orgId}/projects/{projectId}/archive —
+   * POO-537. No request body; the backend stamps archivedAt. Idempotent: a
+   * replay answers 「already this state」 with the ORIGINAL stamp (never a
+   * moved one — spec D10/A-14). 403 prj_forbidden (a member) and the
+   * non-enumerable 404 ride the existing prj_* error mapping — the slice
+   * adds NO new error codes. */
+  async archiveProject(accessToken: string, organizationEnterpriseId: string, projectId: string): Promise<ProjectMutationResponseR4Negotiated> {
+    const response = await this.request<unknown>(
+      `${this.organizationProjectsPath(organizationEnterpriseId, `/projects/${encodeURIComponent(projectId)}/archive`)}`,
+      { method: 'POST', accessToken },
+    );
+    return this.readSuccessResponse(response, ProjectMutationResponseR4NegotiatedSchema);
+  }
+
+  /** POST .../projects/{projectId}/restore — POO-537 「恢复」. Same shape and
+   * idempotency contract as archive above. */
+  async restoreProject(accessToken: string, organizationEnterpriseId: string, projectId: string): Promise<ProjectMutationResponseR4Negotiated> {
+    const response = await this.request<unknown>(
+      `${this.organizationProjectsPath(organizationEnterpriseId, `/projects/${encodeURIComponent(projectId)}/restore`)}`,
+      { method: 'POST', accessToken },
+    );
+    return this.readSuccessResponse(response, ProjectMutationResponseR4NegotiatedSchema);
   }
 
   /** POST /api/client/organizations/{orgId}/projects — lightweight create. */
@@ -3453,6 +3513,36 @@ export class AdminClient {
       { method: 'GET', accessToken },
     );
     return this.readSuccessResponse(response, ListPersonalProjectsResponseSchema);
+  }
+
+  /** GET /api/client/product-spaces/{spaceId}/projects?archived=true — POO-537
+   * personal branch of the archived read (r4 协商; same capability-verdict
+   * contractVersion rule as the organization variant above). */
+  async listArchivedPersonalProjects(accessToken: string, productSpaceId: string): Promise<ListPersonalProjectsResponseR4Negotiated> {
+    const response = await this.request<unknown>(
+      `${this.clientEnterpriseSpacePath(productSpaceId, '/projects')}?archived=true`,
+      { method: 'GET', accessToken },
+    );
+    return this.readSuccessResponse(response, ListPersonalProjectsResponseR4NegotiatedSchema);
+  }
+
+  /** POST /api/client/product-spaces/{spaceId}/projects/{projectId}/archive —
+   * POO-537 personal archive (the account IS the owner; C10). */
+  async archivePersonalProject(accessToken: string, productSpaceId: string, projectId: string): Promise<PersonalProjectMutationResponseR4Negotiated> {
+    const response = await this.request<unknown>(
+      `${this.clientEnterpriseSpacePath(productSpaceId, `/projects/${encodeURIComponent(projectId)}/archive`)}`,
+      { method: 'POST', accessToken },
+    );
+    return this.readSuccessResponse(response, PersonalProjectMutationResponseR4NegotiatedSchema);
+  }
+
+  /** POST .../projects/{projectId}/restore — POO-537 personal restore. */
+  async restorePersonalProject(accessToken: string, productSpaceId: string, projectId: string): Promise<PersonalProjectMutationResponseR4Negotiated> {
+    const response = await this.request<unknown>(
+      `${this.clientEnterpriseSpacePath(productSpaceId, `/projects/${encodeURIComponent(projectId)}/restore`)}`,
+      { method: 'POST', accessToken },
+    );
+    return this.readSuccessResponse(response, PersonalProjectMutationResponseR4NegotiatedSchema);
   }
 
   /** POST /api/client/product-spaces/{spaceId}/projects — 创建个人项目，201。
