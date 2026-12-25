@@ -6,6 +6,7 @@ import { createAgentSession, DefaultResourceLoader, AuthStorage, SessionManager,
 import { createAssistantMessageEventStream, getModel } from '@mariozechner/pi-ai';
 import { PromptTurnContexts, createPiPromptEventDrain } from './prompt-turn-context.ts';
 import { createPoloRetrySettingsManager } from './retry-policy.ts';
+import { createSteerAckController, type SteerAckController } from './steer-ack.ts';
 
 /**
  * Steer/FIFO contract over a REAL SDK session.
@@ -22,9 +23,15 @@ import { createPoloRetrySettingsManager } from './retry-policy.ts';
  *  2. an abort (the production sequence: abortCompaction + clearQueue +
  *     abort) removes a queued steer before the loop polls it — no A model
  *     request carries it and normal B stays clean.
+ *
+ * POO-502 adds the ack bookkeeping over the SAME real base: the
+ * steer-ack controller rides the fixture session and proves the delivery
+ * signal (text gone from getSteeringMessages() when the user message_start
+ * fires) and the finalize sweep on the real queue semantics.
  */
 const A = '11111111-1111-4111-8111-111111111111', B = '22222222-2222-4222-8222-222222222222';
 const STEER = 'owned A queued steering content';
+const ACK_STEER = 'POO-502 acked steer content';
 function deferred() { let resolve!: () => void; const promise = new Promise<void>(r => { resolve = r; }); return { promise, resolve }; }
 async function bounded<T>(promise: Promise<T>): Promise<T> { let timer: ReturnType<typeof setTimeout> | undefined; try { return await Promise.race([promise, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('Owned SDK turn did not settle')), 2500); })]); } finally { clearTimeout(timer); } }
 async function timerWindow() { let timer: ReturnType<typeof setTimeout> | undefined; try { await new Promise<void>(resolve => { timer = setTimeout(resolve, 180); }); } finally { clearTimeout(timer); } }
@@ -41,7 +48,7 @@ interface Fixture {
   cleanup(): Promise<void>;
 }
 
-async function fixture(turns: PromptTurnContexts): Promise<Fixture> {
+async function fixture(turns: PromptTurnContexts, options: { steerOnFirstRequest?: boolean } = {}): Promise<Fixture> {
   const directory = mkdtempSync(join(tmpdir(), 'polo-pi-steer-drain-'));
   const requests: Array<{ turnId: string; content: string }> = [];
   const order: string[] = [];
@@ -60,7 +67,9 @@ async function fixture(turns: PromptTurnContexts): Promise<Fixture> {
     if (count === 1) {
       // A steer arriving while the run is active is delivered at the next
       // loop turn boundary — INSIDE A's run, under A's FIFO identity.
-      void session.steer(STEER);
+      // POO-502 ack tests pass steerOnFirstRequest:false and drive their own
+      // steer through the controller at this same boundary.
+      if (options.steerOnFirstRequest !== false) void session.steer(STEER);
       firstRequestIssued.resolve();
     }
     const stream = createAssistantMessageEventStream(); queueMicrotask(async () => {
@@ -140,4 +149,101 @@ it('abort with the production sequence (abortCompaction + clearQueue + abort) dr
     expect(f.requests[1]!.content).not.toContain(STEER);
     expect(f.session.agent.hasQueuedMessages()).toBe(false);
   } finally { allowB.resolve(); f.releaseFirstStream.resolve(); await f.cleanup(); await bounded(Promise.allSettled([a, b])); }
+});
+
+// ============================================================
+// POO-502 — the steer-ack bookkeeping over the SAME real base.
+// ============================================================
+
+/** Wire the ack controller to the fixture session and feed it the SDK events. */
+function wireSteerAck(session: AgentSession): { steerAck: SteerAckController; acks: Array<{ id: string; accepted: boolean }> } {
+  const acks: Array<{ id: string; accepted: boolean }> = [];
+  const steerAck = createSteerAckController({
+    getSession: () => session,
+    reply: (id, accepted) => acks.push({ id, accepted }),
+  });
+  session.subscribe(event => steerAck.observeSdkEvent(event));
+  return { steerAck, acks };
+}
+
+it('POO-502: a steer queued before the turn starts is injected BEFORE the first model request and acked delivered', async () => {
+  const turns = new PromptTurnContexts(), f = await fixture(turns, { steerOnFirstRequest: false });
+  const { steerAck, acks } = wireSteerAck(f.session);
+  let finish: (() => Promise<void>) | undefined;
+  const a = turns.run(A, async () => {
+    const original = turns.capture(); finish = guardedDrain(f.session);
+    await f.session.prompt('owned A');
+  }, async () => { await finish?.(); });
+  try {
+    steerAck.beginTurn();                              // the gate opens with the turn runtime
+    await steerAck.handleSteer(ACK_STEER, 's1');       // queued while the gate is open, before any prompt
+    await bounded(f.firstRequestIssued.promise);       // request 1 issued
+    // The loop polls the steering queue at start: the injected user message
+    // (and its delivery ack) precede the FIRST model request.
+    expect(f.requests).toHaveLength(1);
+    expect(f.requests[0]!.content).toContain(ACK_STEER);
+    expect(acks).toEqual([{ id: 's1', accepted: true }]);
+    f.releaseFirstStream.resolve();                    // let the turn finish
+    await bounded(a);
+    expect(f.requests).toHaveLength(1);
+    // Delivered entries are retired — the finalize sweep adds nothing.
+    steerAck.closeTurn();
+    expect(acks).toEqual([{ id: 's1', accepted: true }]);
+  } finally { f.releaseFirstStream.resolve(); await f.cleanup(); await bounded(Promise.allSettled([a])); }
+});
+
+it('POO-502: a steer queued mid-turn is taken when the answer completes and acked delivered', async () => {
+  const turns = new PromptTurnContexts(), f = await fixture(turns, { steerOnFirstRequest: false });
+  const { steerAck, acks } = wireSteerAck(f.session);
+  let finish: (() => Promise<void>) | undefined;
+  const a = turns.run(A, async () => {
+    const original = turns.capture(); finish = guardedDrain(f.session);
+    await f.session.prompt('owned A');
+  }, async () => { await finish?.(); });
+  try {
+    steerAck.beginTurn();
+    await bounded(f.firstRequestIssued.promise);       // request 1 in flight
+    await steerAck.handleSteer(ACK_STEER, 's2');       // queued while the run is active
+    f.releaseFirstStream.resolve();                    // round 1 answers → the loop polls steering
+    await bounded(a);
+    // Consumed INSIDE A's run, under A's FIFO identity, before request 2.
+    expect(f.requests.map(request => request.turnId)).toEqual([A, A]);
+    expect(f.requests[1]!.content).toContain(ACK_STEER);
+    // The delivery (user message_start with the text gone from the pending
+    // list) acked it true; the finalize sweep has nothing left to reject.
+    expect(acks).toEqual([{ id: 's2', accepted: true }]);
+    steerAck.closeTurn();
+    expect(acks).toEqual([{ id: 's2', accepted: true }]);
+  } finally { f.releaseFirstStream.resolve(); await f.cleanup(); await bounded(Promise.allSettled([a])); }
+});
+
+it('POO-502: a steer still queued at finalize is swept out of the queue and acked NOT accepted', async () => {
+  const turns = new PromptTurnContexts(), f = await fixture(turns, { steerOnFirstRequest: false });
+  const { steerAck, acks } = wireSteerAck(f.session);
+  let finishA: (() => Promise<void>) | undefined;
+  const a = turns.run(A, async () => {
+    const original = turns.capture(); finishA = guardedDrain(f.session);
+    await f.session.prompt('owned A');
+  }, async () => { await finishA?.(); });
+  try {
+    steerAck.beginTurn();
+    await bounded(f.firstRequestIssued.promise);
+    await steerAck.handleSteer(ACK_STEER, 's3');       // queued while request 1 is in flight
+    // The turn dies before any steering poll (production abort sequence) —
+    // the steer never reached the model.
+    const aborting = turns.abortAndDrain(A, async () => {
+      f.session.abortCompaction();
+      f.session.clearQueue();
+      await f.session.abort();
+    });
+    f.releaseFirstStream.resolve();
+    await bounded(aborting);
+    // The finalize sweep: close the gate, clear the (already emptied) base
+    // queue and ack the never-delivered entry false — the main process then
+    // re-queues it as an ordinary message.
+    steerAck.closeTurn();
+    expect(acks).toEqual([{ id: 's3', accepted: false }]);
+    expect(f.requests).toHaveLength(1);
+    expect(f.session.agent.hasQueuedMessages()).toBe(false);
+  } finally { f.releaseFirstStream.resolve(); await f.cleanup(); await bounded(Promise.allSettled([a])); }
 });
