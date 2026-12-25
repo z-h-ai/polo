@@ -77,9 +77,19 @@ export interface SteerAckController {
   /**
    * SDK event hook: on a user `message_start`, ack the pending items the base
    * just handed to the model (`accepted:true`). Same-text entries are paired
-   * first-come-first-served, by count.
+   * first-come-first-served, by count. On an assistant `message_end` whose
+   * content carries NO toolCall block (the model wrote its answer), the turn
+   * is closed on the spot — before the loop's next steering poll — so a
+   * mid-answer steer cannot vanish into an invisible continuation round
+   * (POO-502 r3, the third loss window).
    */
   observeSdkEvent(event: { type?: unknown; message?: unknown }): void;
+  /**
+   * The message_end handler behind `observeSdkEvent` (kept a named surface
+   * for direct tests): close the turn when the assistant message ends
+   * without toolCall blocks, whatever the stopReason.
+   */
+  onAssistantAnswer(message: unknown): void;
   /** Re-init / shutdown: drop all state. */
   reset(): void;
 }
@@ -174,9 +184,24 @@ export function createSteerAckController(host: SteerAckHost): SteerAckController
         const steering = session.steer(message);
         const remaining = session.getSteeringMessages();
         const queuedText = remaining.length > before ? remaining[remaining.length - 1]! : message;
-        await steering;
-        pending.push({ id, text: queuedText });
-        debug(`steer ${id} queued (${pending.length} pending)`);
+        // Register INSIDE the same synchronous section: from this instant the
+        // queued entry is observable by the base loop, so a delivery (user
+        // message_start) could reconcile before our await settles — the
+        // pending bookkeeping must already exist or the ack would be missed
+        // and the turn-end sweep would wrongly report it undelivered.
+        const entry: PendingSteer = { id, text: queuedText };
+        pending.push(entry);
+        try {
+          await steering;
+          debug(`steer ${id} queued (${pending.length} pending)`);
+        } catch (error) {
+          // Queueing rejected (e.g. an extension command): remove the entry so
+          // no sweep acks a steer that never entered the base queue.
+          const index = pending.indexOf(entry);
+          if (index !== -1) pending.splice(index, 1);
+          debug(`steer ${id} failed: ${error instanceof Error ? error.message : String(error)}`);
+          safeReply(id, false);
+        }
       } catch (error) {
         debug(`steer ${id} failed: ${error instanceof Error ? error.message : String(error)}`);
         safeReply(id, false);
@@ -190,6 +215,10 @@ export function createSteerAckController(host: SteerAckHost): SteerAckController
       // body is contained; a failure retires nothing and the finalize sweep
       // still acks the entry at turn end.
       try {
+        if (event?.type === 'message_end') {
+          this.onAssistantAnswer(event.message);
+          return;
+        }
         if (event?.type !== 'message_start') return;
         const role = (event.message as { role?: unknown } | undefined)?.role;
         if (role !== 'user') return;
@@ -232,6 +261,33 @@ export function createSteerAckController(host: SteerAckHost): SteerAckController
       } catch (error) {
         debug(`delivery reconcile failed: ${error instanceof Error ? error.message : String(error)}`);
       }
+    },
+
+    /**
+     * POO-502 r3 — the THIRD loss window. The base loop's order is
+     * message_end → execute tools → turn_end → poll the steering queue. When
+     * the model writes an answer WITHOUT tool calls, its next action is that
+     * poll: a steer queued while the answer streamed would be taken into an
+     * invisible continuation round whose text the one-final-reply contract
+     * drops (the adapter emits only the FIRST final answer per turn), and the
+     * ack-true we would then send stops the main process from replaying —
+     * message lost. Closing the turn at the answer's message_end happens
+     * BEFORE the poll: still-pending entries are swept out of the queue and
+     * acked false, the main process replays them as a visible turn. Steers
+     * landing BETWEEN tool calls are unaffected (the answer ends with
+     * toolCall blocks → no close here → the loop takes them in-turn as
+     * before). The finalize-time sweep below stays as the last line of
+     * defense.
+     */
+    onAssistantAnswer(message: unknown): void {
+      const msg = message as { role?: unknown; content?: unknown } | undefined;
+      if (msg?.role !== 'assistant') return;
+      const content = Array.isArray(msg.content) ? msg.content : [];
+      const hasToolCall = content.some(block => (block as { type?: unknown } | undefined)?.type === 'toolCall');
+      if (hasToolCall) return;
+      if (pending.length === 0 && !turnOpen) return;
+      debug(`assistant answer without tool calls — closing the turn to pending steers (${pending.length})`);
+      this.closeTurn();
     },
 
     reset(): void {

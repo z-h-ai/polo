@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'bun:test'
 import { PiAgent } from '../pi-agent.ts'
+import { AbortReason } from '../backend/types.ts'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import type { BackendConfig } from '../backend/types.ts'
 
 /**
@@ -142,18 +145,85 @@ describe('PiAgent steer ack handling (POO-502)', () => {
     agent.destroy()
   })
 
-  it('an aborted turn reports never-acked steers too (Claude-channel口径: every exit reports)', async () => {
+  it('a USER stop (abort) clears the registry WITHOUT reporting — the session layer restores the texts', async () => {
+    // POO-502 r3 (P1): "stopping means do not start new turns". The round-1
+    // premise「中止也发」was wrong — the Claude channel's forceAbort /
+    // interruptForHandoff drop pendingSteerMessage WITHOUT reporting
+    // (claude-agent.ts), and a report pushed into cancelProcessing's
+    // just-emptied queue would auto-start a turn the user asked to stop.
     const agent = new PiAgent(createConfig())
     const enqueued: any[] = []
     ;(agent as any).eventQueue.enqueue = (event: any) => { enqueued.push(event) }
-    ;(agent as any).pendingSteerAcks.set('steer-3', 'lost on abort')
+    ;(agent as any).pendingSteerAcks.set('steer-3', 'stopped steer')
     ;(agent as any).subprocessSteerAckSupported = true
     const writes: string[] = []
     ;(agent as any).subprocess = fakeChild({ writable: true, writes })
 
     await agent.abort()
 
-    expect(enqueued).toEqual([{ type: 'steer_undelivered', message: 'lost on abort' }])
+    expect(enqueued.filter((event: any) => event.type === 'steer_undelivered')).toEqual([])
+    expect((agent as any).pendingSteerAcks.size).toBe(0)
+    agent.destroy()
+  })
+
+  it('forceAbort(UserStop) suppresses; forceAbort(Redirect) still reports', () => {
+    const agent = new PiAgent(createConfig())
+    const enqueued: any[] = []
+    ;(agent as any).eventQueue.enqueue = (event: any) => { enqueued.push(event) }
+    ;(agent as any).subprocessSteerAckSupported = true
+    const writes: string[] = []
+    ;(agent as any).subprocess = fakeChild({ writable: true, writes })
+
+    ;(agent as any).pendingSteerAcks.set('steer-4', 'stopped by stop button')
+    agent.forceAbort(AbortReason.UserStop)
+    expect(enqueued.filter((event: any) => event.type === 'steer_undelivered')).toEqual([])
+    expect((agent as any).pendingSteerAcks.size).toBe(0)
+
+    // Redirect keeps reporting: the aborted turn hands control back for a
+    // NEW message, and the undelivered steer must be re-queued with it.
+    ;(agent as any).pendingSteerAcks.set('steer-5', 'lost on redirect')
+    agent.forceAbort(AbortReason.Redirect)
+    expect(enqueued.filter((event: any) => event.type === 'steer_undelivered')).toEqual([
+      { type: 'steer_undelivered', message: 'lost on redirect' },
+    ])
+    agent.destroy()
+  })
+
+  it('a late steer_ack:false arriving during a user stop is dropped silently', async () => {
+    const agent = new PiAgent(createConfig())
+    const enqueued: any[] = []
+    ;(agent as any).eventQueue.enqueue = (event: any) => { enqueued.push(event) }
+    ;(agent as any).subprocessSteerAckSupported = true
+    const writes: string[] = []
+    ;(agent as any).subprocess = fakeChild({ writable: true, writes })
+    ;(agent as any)._isProcessing = true
+
+    // The user stops (the suppression latch is set for this turn); the
+    // worker's finalize lands its steer_ack(false) afterwards.
+    await agent.abort()
+    const steerId = steerThrough(agent, writes, 'raced steer')
+    ;(agent as any).handleLine(JSON.stringify({ type: 'steer_ack', id: steerId, accepted: false }))
+
+    expect(enqueued.filter((event: any) => event.type === 'steer_undelivered')).toEqual([])
+    expect((agent as any).pendingSteerAcks.size).toBe(0)
+    agent.destroy()
+  })
+
+  it('a worker crash mid-turn reports never-acked steers before the queue closes (main-side registry is the last authority)', () => {
+    const agent = new PiAgent(createConfig())
+    const enqueued: any[] = []
+    ;(agent as any).eventQueue.enqueue = (event: any) => { enqueued.push(event) }
+    ;(agent as any)._isProcessing = true
+    ;(agent as any).subprocessSteerAckSupported = true
+    ;(agent as any).pendingSteerAcks.set('steer-6', 'steer into a crashed worker')
+
+    const child = fakeChild({ writable: true, writes: [] })
+    ;(agent as any).subprocess = child
+    ;(agent as any).handleSubprocessExit(child as never, 1, null)
+
+    const undelivered = enqueued.filter((event: any) => event.type === 'steer_undelivered')
+    expect(undelivered).toEqual([{ type: 'steer_undelivered', message: 'steer into a crashed worker' }])
+    expect((agent as any).pendingSteerAcks.size).toBe(0)
     agent.destroy()
   })
 
@@ -183,5 +253,30 @@ describe('PiAgent steer ack handling (POO-502)', () => {
     ;(agent as any).handleLine(JSON.stringify({ type: 'ready', sessionId: null, capabilities: ['other'] }))
     expect((agent as any).subprocessSteerAckSupported).toBe(false)
     agent.destroy()
+  })
+
+  it('both subprocess-death exits sweep the steer registry BEFORE their complete() (structural, source-level)', () => {
+    // handleSubprocessExit's processing branch and the spawn-error handler
+    // both call eventQueue.complete(); the ack sweep must land before it —
+    // after the terminal the main process stops consuming.
+    const source = readFileSync(join(import.meta.dir, '..', 'pi-agent.ts'), 'utf-8')
+
+    const exitStart = source.indexOf('private handleSubprocessExit(')
+    const exitEnd = source.indexOf('Reject pending mini completions')
+    expect(exitStart).toBeGreaterThanOrEqual(0)
+    expect(exitEnd).toBeGreaterThan(exitStart)
+    const exitBody = source.slice(exitStart, exitEnd)
+    const exitFlush = exitBody.indexOf('this.flushPendingSteerAcksAsUndelivered();')
+    const exitComplete = exitBody.indexOf('this.eventQueue.complete();')
+    expect(exitFlush).toBeGreaterThanOrEqual(0)
+    expect(exitComplete).toBeGreaterThan(exitFlush)
+
+    const errorStart = source.indexOf("child.on('error', (error) => {")
+    expect(errorStart).toBeGreaterThanOrEqual(0)
+    const errorBody = source.slice(errorStart, errorStart + 1200)
+    const errorFlush = errorBody.indexOf('this.flushPendingSteerAcksAsUndelivered();')
+    const errorComplete = errorBody.indexOf('this.eventQueue.complete();')
+    expect(errorFlush).toBeGreaterThanOrEqual(0)
+    expect(errorComplete).toBeGreaterThan(errorFlush)
   })
 })

@@ -48,7 +48,7 @@ interface Fixture {
   cleanup(): Promise<void>;
 }
 
-async function fixture(turns: PromptTurnContexts, options: { steerOnFirstRequest?: boolean } = {}): Promise<Fixture> {
+async function fixture(turns: PromptTurnContexts, options: { steerOnFirstRequest?: boolean; firstAnswerToolCall?: boolean } = {}): Promise<Fixture> {
   const directory = mkdtempSync(join(tmpdir(), 'polo-pi-steer-drain-'));
   const requests: Array<{ turnId: string; content: string }> = [];
   const order: string[] = [];
@@ -74,7 +74,13 @@ async function fixture(turns: PromptTurnContexts, options: { steerOnFirstRequest
     }
     const stream = createAssistantMessageEventStream(); queueMicrotask(async () => {
       if (count === 1) await releaseFirstStream.promise;
-      const message = { role: 'assistant' as const, api: 'openai-completions' as const, provider: 'openai', model: 'gpt-4o', content: [{ type: 'text' as const, text: `owned reply ${count}` }], usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: 'stop' as const, timestamp: Date.now() };
+      // POO-502 r3: firstAnswerToolCall gives request 1's answer a toolCall
+      // block (the base executes it as a not-found error result and keeps
+      // polling steering) — the mid-turn-steer-is-consumed contract.
+      const message = { role: 'assistant' as const, api: 'openai-completions' as const, provider: 'openai', model: 'gpt-4o', content: [
+        ...(options.firstAnswerToolCall && count === 1 ? [{ type: 'toolCall' as const, id: 'tc-fixture-1', name: 'fixture_missing_tool', arguments: {} }] : []),
+        { type: 'text' as const, text: `owned reply ${count}` },
+      ], usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: 'stop' as const, timestamp: Date.now() };
       stream.push({ type: 'done', reason: 'stop', message }); stream.end(message);
     });
     return stream;
@@ -192,28 +198,57 @@ it('POO-502: a steer queued before the turn starts is injected BEFORE the first 
   } finally { f.releaseFirstStream.resolve(); await f.cleanup(); await bounded(Promise.allSettled([a])); }
 });
 
-it('POO-502: a steer queued mid-turn is taken when the answer completes and acked delivered', async () => {
+it('POO-502 r3: an answer WITHOUT tool calls closes the turn at its message_end — the mid-answer steer is acked NOT accepted, no invisible second request', async () => {
   const turns = new PromptTurnContexts(), f = await fixture(turns, { steerOnFirstRequest: false });
   const { steerAck, acks } = wireSteerAck(f.session);
-  let finish: (() => Promise<void>) | undefined;
+  let finishA: (() => Promise<void>) | undefined;
+  let b: Promise<void> | undefined;
   const a = turns.run(A, async () => {
-    const original = turns.capture(); finish = guardedDrain(f.session);
+    const original = turns.capture(); finishA = guardedDrain(f.session);
     await f.session.prompt('owned A');
-  }, async () => { await finish?.(); });
+  }, async () => { await finishA?.(); });
   try {
     steerAck.beginTurn();
     await bounded(f.firstRequestIssued.promise);       // request 1 in flight
-    await steerAck.handleSteer(ACK_STEER, 's2');       // queued while the run is active
-    f.releaseFirstStream.resolve();                    // round 1 answers → the loop polls steering
+    await steerAck.handleSteer(ACK_STEER, 's-a');      // queued while the answer streams
+    f.releaseFirstStream.resolve();                    // the answer completes
     await bounded(a);
-    // Consumed INSIDE A's run, under A's FIFO identity, before request 2.
+    // The controller closed the gate AT the answer's message_end — before
+    // the loop's steering poll — so no invisible continuation round ran and
+    // the steer was acked false for a visible replay.
+    expect(f.requests).toHaveLength(1);
+    expect(acks).toEqual([{ id: 's-a', accepted: false }]);
+    expect(f.session.agent.hasQueuedMessages()).toBe(false);
+    // The next turn's request does NOT carry the rejected steer — the main
+    // process replays it as its own turn instead.
+    b = turns.run(B, async () => { const original = turns.capture(); const finishB = guardedDrain(f.session); await f.session.prompt('owned B'); await finishB?.(); });
+    await bounded(b);
+    expect(f.requests.map(request => request.turnId)).toEqual([A, B]);
+    expect(f.requests[1]!.content).not.toContain(ACK_STEER);
+  } finally { f.releaseFirstStream.resolve(); await f.cleanup(); await bounded(Promise.allSettled([a, b])); }
+});
+
+it('POO-502: an answer WITH tool calls keeps the gate open — the mid-answer steer is taken in-turn and acked delivered', async () => {
+  const turns = new PromptTurnContexts(), f = await fixture(turns, { steerOnFirstRequest: false, firstAnswerToolCall: true });
+  const { steerAck, acks } = wireSteerAck(f.session);
+  let finishA: (() => Promise<void>) | undefined;
+  const a = turns.run(A, async () => {
+    const original = turns.capture(); finishA = guardedDrain(f.session);
+    await f.session.prompt('owned A');
+  }, async () => { await finishA?.(); });
+  try {
+    steerAck.beginTurn();
+    await bounded(f.firstRequestIssued.promise);       // request 1 in flight
+    await steerAck.handleSteer(ACK_STEER, 's-b');      // queued while the tool runs
+    f.releaseFirstStream.resolve();                    // tool result lands → the loop polls steering
+    await bounded(a);
+    // Consumed INSIDE A's run: request 2 carries the steer (after the tool
+    // result), and the delivery acked true.
     expect(f.requests.map(request => request.turnId)).toEqual([A, A]);
     expect(f.requests[1]!.content).toContain(ACK_STEER);
-    // The delivery (user message_start with the text gone from the pending
-    // list) acked it true; the finalize sweep has nothing left to reject.
-    expect(acks).toEqual([{ id: 's2', accepted: true }]);
+    expect(acks).toEqual([{ id: 's-b', accepted: true }]);
     steerAck.closeTurn();
-    expect(acks).toEqual([{ id: 's2', accepted: true }]);
+    expect(acks).toEqual([{ id: 's-b', accepted: true }]);
   } finally { f.releaseFirstStream.resolve(); await f.cleanup(); await bounded(Promise.allSettled([a])); }
 });
 

@@ -276,6 +276,119 @@ describe('steer-ack controller (POO-502)', () => {
     expect(acks).toEqual([]);
   });
 
+  it('closes the turn when the model answers WITHOUT tool calls — still-pending entries acked false on the spot (third loss window)', async () => {
+    // The base loop's order: message_end → tools → turn_end → poll the
+    // steering queue. Without this close, a steer queued while the answer
+    // streamed is taken by that poll into an invisible continuation round
+    // whose text the one-final-reply adapter contract drops — the third loss
+    // window (real device: the steer acked true, the second model request
+    // ran, but no reply ever reached the UI).
+    const { session, steered } = fakeSession();
+    const { harness, acks } = createHarness({ getSession: () => session });
+    harness.beginTurn();
+    await harness.handleSteer('queued during the answer', 's15');
+
+    // The model's answer ends without toolCall blocks → the gate closes
+    // BEFORE the loop's steering poll.
+    harness.observeSdkEvent({
+      type: 'message_end',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'final answer' }] },
+    });
+
+    expect(acks).toEqual([{ id: 's15', accepted: false }]);
+    expect(session.getSteeringMessages()).toEqual([]);
+    expect(steered).toEqual(['queued during the answer']);
+    // The gate is closed: a steer arriving after the answer is rejected too.
+    await harness.handleSteer('too late', 's16');
+    expect(acks).toEqual([
+      { id: 's15', accepted: false },
+      { id: 's16', accepted: false },
+    ]);
+  });
+
+  it('an assistant answer WITH tool calls keeps the gate open — the steer is taken in-turn and acked true', async () => {
+    const { session, steered } = fakeSession();
+    const { harness, acks } = createHarness({ getSession: () => session });
+    harness.beginTurn();
+    await harness.handleSteer('between tool calls', 's17');
+
+    harness.observeSdkEvent({
+      type: 'message_end',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'running a tool' }, { type: 'toolCall', id: 't1', name: 'Read' }] },
+    });
+    expect(acks).toEqual([]);
+
+    // The loop takes the steer between tool calls → user message_start with
+    // the text gone from the pending list.
+    session.deliver('between tool calls');
+    harness.observeSdkEvent({ type: 'message_start', message: { role: 'user' } });
+    expect(acks).toEqual([{ id: 's17', accepted: true }]);
+  });
+
+  it('pairs delivery by the EXPANDED text the base queued: expanded taken → true, raw taken → nothing', async () => {
+    // session.steer() expands /skill: commands BEFORE queueing, and the
+    // controller's queuedText is the entry the base actually holds — so only
+    // the EXPANDED text being taken acks true; a raw-text delivery matches
+    // nothing (and the finalize sweep would then ack it false).
+    const remaining: string[] = [];
+    const expandingSession = {
+      async steer(text: string) {
+        remaining.push(text.startsWith('/skill:') ? `<skill>${text.slice(7)}</skill>` : text);
+      },
+      getSteeringMessages() {
+        return [...remaining];
+      },
+      clearQueue() {
+        remaining.length = 0;
+      },
+      deliver(text: string) {
+        const index = remaining.indexOf(text);
+        if (index !== -1) remaining.splice(index, 1);
+      },
+    };
+    const { harness, acks } = createHarness({ getSession: () => expandingSession });
+    harness.beginTurn();
+    await harness.handleSteer('/skill:alpha do it', 's18');
+
+    // The RAW text being taken (as if the expansion had not happened) matches
+    // nothing — the recorded text is the expanded one.
+    expandingSession.deliver('/skill:alpha do it');
+    harness.observeSdkEvent({ type: 'message_start', message: { role: 'user' } });
+    expect(acks).toEqual([]);
+    // The EXPANDED text (what the base really queued) being taken acks true.
+    remaining.push('/skill:alpha do it');
+    expandingSession.deliver('<skill>alpha do it</skill>');
+    harness.observeSdkEvent({ type: 'message_start', message: { role: 'user' } });
+    expect(acks).toEqual([{ id: 's18', accepted: true }]);
+  });
+
+  it('a queueing rejection after registration removes the entry — the sweep does not ack a steer that never entered the base queue', async () => {
+    // The registration happens in the sync section; a rejection at the await
+    // must roll it back (the round-3 review P2 fix).
+    const remaining: string[] = [];
+    const rejectingSession = {
+      async steer(text: string) {
+        remaining.push(text); // queued synchronously (mirrors the base)
+        throw new Error('extension command');
+      },
+      getSteeringMessages() {
+        return [...remaining];
+      },
+      clearQueue() {
+        remaining.length = 0;
+      },
+    };
+    const { harness, acks } = createHarness({ getSession: () => rejectingSession });
+    harness.beginTurn();
+
+    await harness.handleSteer('/boom', 's20');
+
+    expect(acks).toEqual([{ id: 's20', accepted: false }]);
+    // The rollback emptied the pending list: the finalize sweep acks nothing.
+    harness.closeTurn();
+    expect(acks).toEqual([{ id: 's20', accepted: false }]);
+  });
+
   it('reset drops the gate and the pending entries', async () => {
     const { session } = fakeSession();
     const { harness, acks } = createHarness({ getSession: () => session });

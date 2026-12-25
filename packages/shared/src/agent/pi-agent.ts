@@ -999,6 +999,16 @@ export class PiAgent extends BaseAgent {
   // "treated as handed off" behaviour and the turn-end fallback stays off.
   private subprocessSteerAckSupported: boolean = false;
 
+  // POO-502 r3 (P1): set while a USER stop is tearing the turn down. Per the
+  // repo contract "stopping means do not start new turns", undelivered steers
+  // are then only CLEARED — no `steer_undelivered` report, no auto re-queue
+  // (a report pushed into the just-emptied queue would be auto-sent as a new
+  // turn). The session layer restores the texts to the input box instead.
+  // Mirrors the Claude channel: its forceAbort/interruptForHandoff drop
+  // pendingSteerMessage without reporting (claude-agent.ts). Redirect and
+  // handoff reasons keep reporting. Cleared at the next turn start.
+  private suppressSteerReports: boolean = false;
+
   // OAuth token refresh (ChatGPT Plus)
   /**
    * @deprecated Use onBackendAuthRequired (inherited from BaseAgent) instead.
@@ -1500,6 +1510,10 @@ export class PiAgent extends BaseAgent {
         type: 'typed_error',
         error: sessionWorkerExitedError(`Pi subprocess error: ${error.message}`),
       });
+      // POO-502 r3: same authority rule as handleSubprocessExit — the worker
+      // can no longer ack, so the main-process registry reports (or silently
+      // clears on a user stop) before the queue closes.
+      this.flushPendingSteerAcksAsUndelivered();
       this.eventQueue.complete();
     });
   }
@@ -2137,6 +2151,14 @@ export class PiAgent extends BaseAgent {
         }
         this.pendingSteerAcks.delete(steerId);
         if (msg.accepted !== true) {
+          if (this.suppressSteerReports) {
+            // POO-502 r3 (P1): a late ack arriving during/after a USER stop —
+            // the stop must not auto-start new turns ("stopping means do not
+            // start new turns"); the session layer restores the text to the
+            // input box together with the other queued messages.
+            this.debug(`steer ${steerId} not accepted during a user stop — dropped silently`);
+            break;
+          }
           this.debug(`steer ${steerId} was not accepted — reporting undelivered`);
           this.eventQueue.enqueue({ type: 'steer_undelivered', message: sentText });
         }
@@ -2405,13 +2427,20 @@ export class PiAgent extends BaseAgent {
    * POO-502: report every still-unacknowledged steer as `steer_undelivered`
    * (gated on the subprocess' steer_ack capability — without it the old
    * "treated as handed off" behaviour stands). Called at turn end on all
-   * exits: the worker's final agent_end, abort() and forceAbort(). Aborts are
-   * included to mirror the Claude channel, whose steer_undelivered fallback
-   * runs unconditionally in the query's finally (claude-agent.ts) — every
-   * turn exit reports, no exceptions.
+   * exits: the worker's final agent_end, abort() and forceAbort(), plus the
+   * subprocess-death exits (handleSubprocessExit / spawn error).
+   * POO-502 r3 (P1): a USER stop clears silently instead — the session layer
+   * restores the texts to the input box; reporting would auto-queue them into
+   * the just-emptied queue and start a new turn the user asked to stop.
    */
   private flushPendingSteerAcksAsUndelivered(): void {
-    if (!this.subprocessSteerAckSupported || this.pendingSteerAcks.size === 0) return;
+    if (this.pendingSteerAcks.size === 0) return;
+    if (this.suppressSteerReports) {
+      this.debug(`user stop — ${this.pendingSteerAcks.size} unacknowledged steer(s) cleared without reporting`);
+      this.pendingSteerAcks.clear();
+      return;
+    }
+    if (!this.subprocessSteerAckSupported) return;
     for (const [, text] of this.pendingSteerAcks) {
       this.eventQueue.enqueue({ type: 'steer_undelivered', message: text });
     }
@@ -3625,6 +3654,15 @@ export class PiAgent extends BaseAgent {
           error: sessionWorkerExitedError(`Pi subprocess exited unexpectedly (${exitReason})`),
         });
       }
+      // POO-502 r3: the worker can no longer ack — its acks die with the
+      // process. The main-process registry is the last authority: report the
+      // never-acked steers undelivered BEFORE the queue completes (both the
+      // crash and the planned-restart branch; on a user stop the suppression
+      // flag clears silently instead). This also closes the plan's known
+      // remaining gap "crash after redirect, before ack" at the main-process
+      // layer — the steered message is re-queued and replayed by the session
+      // layer instead of vanishing with the dead worker.
+      this.flushPendingSteerAcksAsUndelivered();
       this.eventQueue.complete();
     }
 
@@ -4270,8 +4308,10 @@ export class PiAgent extends BaseAgent {
     this.eventQueue.reset();
     // POO-502: a fresh turn starts with an empty ack registry — every entry
     // the previous turn left was already reported undelivered by its
-    // turn-end fallback (or the subprocess acked it).
+    // turn-end fallback (or the subprocess acked it). The user-stop
+    // suppression flag is a per-turn latch: the next turn reports again.
     this.pendingSteerAcks.clear();
+    this.suppressSteerReports = false;
     this.currentUserMessage = message;
     this.adapter.startTurn();
 
@@ -4887,6 +4927,11 @@ export class PiAgent extends BaseAgent {
     // Fire Stop hook event (fire-and-forget)
     this.emitAutomationEvent('Stop', { hook_event_name: 'Stop' });
 
+    // POO-502 r3 (P1): abort() is the user-stop path (no reason = user stop;
+    // AbortReason.UserStop likewise). Undelivered steers clear silently — the
+    // session layer restores their texts; no report, no auto re-queue.
+    this.suppressSteerReports = reason === undefined || reason === AbortReason.UserStop;
+
     // Deny all pending permissions
     for (const [, pending] of this.pendingPermissions) {
       pending.resolve(false);
@@ -4895,8 +4940,8 @@ export class PiAgent extends BaseAgent {
 
     // Send abort to subprocess
     this.send({ type: 'abort', canonicalTurnId: this.getCanonicalTurnId() });
-    // POO-502: report never-acked steers before the queue closes (see
-    // flushPendingSteerAcksAsUndelivered — abort included, Claude-channel口径).
+    // POO-502: retire never-acked steers before the queue closes (suppressed
+    // on a user stop — see flushPendingSteerAcksAsUndelivered).
     this.flushPendingSteerAcksAsUndelivered();
     this.eventQueue.complete();
 
@@ -4924,7 +4969,10 @@ export class PiAgent extends BaseAgent {
     this.pendingToolExecutions.clear();
 
     // Signal turn complete to wake up any waiting consumers
-    // POO-502: report never-acked steers before the queue closes.
+    // POO-502 r3 (P1): a USER stop clears the steer registry silently (no
+    // report, no auto re-queue — the session layer restores the texts);
+    // Redirect and handoff reasons keep reporting.
+    this.suppressSteerReports = reason === AbortReason.UserStop;
     this.flushPendingSteerAcksAsUndelivered();
     this.eventQueue.complete();
 
