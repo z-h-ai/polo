@@ -832,7 +832,7 @@ const AutomationsScheduleSchema = z.object({
 const AutomationsTriggerSchema = z.object({
   event: z.enum(['labelAdd', 'sessionStatus']).describe('labelAdd = 会话打上某标签时；sessionStatus = 会话状态变为某状态时'),
   labelId: z.string().min(1).max(128).optional().describe('labelAdd 时必填：会话被打上哪个标签时运行。直接填用户说的标签名（例如用户说『已完成』就填 已完成），也可以填标签 id'),
-  status: z.string().min(1).max(64).optional().describe('sessionStatus only: the session status ID whose transition fires the run'),
+  status: z.string().min(1).max(64).optional().describe('sessionStatus 时必填：会话状态变成哪个时运行。直接填用户说的状态名（例如用户说『完成』就填 完成），也可以填状态 id'),
 }).strict();
 
 export const AutomationsCreateArgsSchema = z.object({
@@ -1287,12 +1287,12 @@ Use get_session_info for full details on a specific session (list-then-detail pa
   automations_create: `在当前项目里建一个自动任务（定时任务或触发任务）。用户在对话里说「每周一早上 9 点做周报」「以后会话打上『已完成』标签就把结论整理进周报」这类交办时调用。这个调用会等第一次试做结束才返回：返回里有 firstRunStarted（第一次是否真的启动了：false 表示没启动，照实告诉用户原因，不要说已经在跑）、firstRunResult（第一次的结果全文，你要用普通消息带给用户；没有文字结果时会是一句中性说明，照着转述即可）、firstRunReason 或 firstRunNote（没做成的原因，照实告诉用户，并说明任务本身已经设好）、firstRunPending（第一次还在做，告诉用户做完后在任务的运行记录里看）。不要请求确认；回执（时间和做什么，外加「现在先做第一份给你看」）要在调用这个工具之前先说出来。
 
 - kind=scheduled（定时任务）必填 schedule：freq（daily/weekly/monthly）＋ time（"HH:mm"，北京时间）；weekly 要 weekdays（1=周一…7=周日），monthly 要 monthDay（1-31）。
-- kind=triggered（触发任务）必填 trigger：event=labelAdd 配 labelId——labelId 直接填用户说的标签名（例如用户说『已完成』就填 已完成），也可以填标签 id；名字对不上时工具会返回可用标签名单：名单里有用户说的那个标签，就照着改正重试；没有的话不要拿相近的代替，把名单告诉用户、问清楚（或等用户建好标签）再建。event=sessionStatus 配 status（状态 id），拿不准状态的 id 时，先用可用的状态工具或向用户要原始 id。
+- kind=triggered（触发任务）必填 trigger：event=labelAdd 配 labelId——labelId 直接填用户说的标签名（例如用户说『已完成』就填 已完成），也可以填标签 id；名字对不上时工具会返回可用标签名单：名单里有用户说的那个标签，就照着改正重试；没有的话不要拿相近的代替，把名单告诉用户、问清楚（或等用户建好标签）再建。event=sessionStatus 配 status——status 同样可以直接填用户说的状态名（也可以填状态 id）；名字对不上时工具会返回可用状态清单，有明确对应的就照着改正重试，分不清就把清单告诉用户、问清楚。
 - instruction 写清楚每次运行要做什么（交给运行时的完整指令），不要写时间——时间在 schedule 里。
 
 只在项目对话里可用；任务属于 projectId 指向的这个项目，成员可见。`,
 
-  automations_update: `改一个已有的自动任务：名称、时间（schedule）、触发条件（trigger）、要做什么（instruction），或换 kind（换的时候同一次调用里带上对应的 schedule 或 trigger）。trigger 里的 labelId 可以直接填用户说的标签名（也可以填标签 id），名字对不上时工具会返回可用标签名单：名单里有用户说的那个标签，就照着改正重试；没有的话不要拿相近的代替，把名单告诉用户、问清楚（或等用户建好标签）再建。只带要改的字段。用户说「把周报改成每周五」「换个说法」时调用。不要问确认，改完用一句话告诉用户结果和时间。`,
+  automations_update: `改一个已有的自动任务：名称、时间（schedule）、触发条件（trigger）、要做什么（instruction），或换 kind（换的时候同一次调用里带上对应的 schedule 或 trigger）。trigger 里的 labelId 可以直接填用户说的标签名（也可以填标签 id），名字对不上时工具会返回可用标签名单：名单里有用户说的那个标签，就照着改正重试；没有的话不要拿相近的代替，把名单告诉用户、问清楚（或等用户建好标签）再改。trigger 里的 status（event=sessionStatus 时）同样可以直接填用户说的状态名（也可以填状态 id）；名字对不上时工具会返回可用状态清单，有明确对应的就照着改正重试，分不清就把清单告诉用户、问清楚。只带要改的字段。用户说「把周报改成每周五」「换个说法」时调用。不要问确认，改完用一句话告诉用户结果和时间。`,
 
   automations_set_enabled: `暂停或恢复一个自动任务（enabled=false 暂停，true 恢复）。用户说「先把周报停了」「恢复那个任务」时调用。`,
 
