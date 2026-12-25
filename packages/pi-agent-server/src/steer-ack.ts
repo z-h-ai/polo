@@ -184,44 +184,53 @@ export function createSteerAckController(host: SteerAckHost): SteerAckController
     },
 
     observeSdkEvent(event: { type?: unknown; message?: unknown }): void {
-      if (event?.type !== 'message_start') return;
-      const role = (event.message as { role?: unknown } | undefined)?.role;
-      if (role !== 'user') return;
-      if (pending.length === 0) return;
-      const session = host.getSession();
-      if (!session) return;
-      // delivered copies per text = pending copies − remaining copies. The
-      // base removes the FIRST matching copy of a text, and the pending list
-      // is FIFO in the same order — so the FRONT entries with that text are
-      // the delivered ones (先来先到，按数量算).
-      const remainingCounts = new Map<string, number>();
-      for (const text of session.getSteeringMessages()) {
-        remainingCounts.set(text, (remainingCounts.get(text) ?? 0) + 1);
-      }
-      const pendingCounts = new Map<string, number>();
-      for (const item of pending) {
-        pendingCounts.set(item.text, (pendingCounts.get(item.text) ?? 0) + 1);
-      }
-      const unackedDelivered = new Map<string, number>();
-      for (const [text, count] of pendingCounts) {
-        unackedDelivered.set(text, Math.max(0, count - (remainingCounts.get(text) ?? 0)));
-      }
-      const stillPending: PendingSteer[] = [];
-      const delivered: string[] = [];
-      for (const item of pending) {
-        const left = unackedDelivered.get(item.text) ?? 0;
-        if (left > 0) {
-          unackedDelivered.set(item.text, left - 1);
-          delivered.push(item.id);
-        } else {
-          stillPending.push(item);
+      // This reconcile runs INSIDE the SDK's event dispatch (the per-turn
+      // subscription): a throw here would break the turn's event forwarding.
+      // Best-effort only — the ack rides the safe reply wrapper and the whole
+      // body is contained; a failure retires nothing and the finalize sweep
+      // still acks the entry at turn end.
+      try {
+        if (event?.type !== 'message_start') return;
+        const role = (event.message as { role?: unknown } | undefined)?.role;
+        if (role !== 'user') return;
+        if (pending.length === 0) return;
+        const session = host.getSession();
+        if (!session) return;
+        // delivered copies per text = pending copies − remaining copies. The
+        // base removes the FIRST matching copy of a text, and the pending list
+        // is FIFO in the same order — so the FRONT entries with that text are
+        // the delivered ones (先来先到，按数量算).
+        const remainingCounts = new Map<string, number>();
+        for (const text of session.getSteeringMessages()) {
+          remainingCounts.set(text, (remainingCounts.get(text) ?? 0) + 1);
         }
-      }
-      if (delivered.length === 0) return;
-      pending = stillPending;
-      for (const id of delivered) {
-        debug(`steer ${id} delivered to the model — acking true`);
-        host.reply(id, true);
+        const pendingCounts = new Map<string, number>();
+        for (const item of pending) {
+          pendingCounts.set(item.text, (pendingCounts.get(item.text) ?? 0) + 1);
+        }
+        const unackedDelivered = new Map<string, number>();
+        for (const [text, count] of pendingCounts) {
+          unackedDelivered.set(text, Math.max(0, count - (remainingCounts.get(text) ?? 0)));
+        }
+        const stillPending: PendingSteer[] = [];
+        const delivered: string[] = [];
+        for (const item of pending) {
+          const left = unackedDelivered.get(item.text) ?? 0;
+          if (left > 0) {
+            unackedDelivered.set(item.text, left - 1);
+            delivered.push(item.id);
+          } else {
+            stillPending.push(item);
+          }
+        }
+        if (delivered.length === 0) return;
+        pending = stillPending;
+        for (const id of delivered) {
+          debug(`steer ${id} delivered to the model — acking true`);
+          safeReply(id, true);
+        }
+      } catch (error) {
+        debug(`delivery reconcile failed: ${error instanceof Error ? error.message : String(error)}`);
       }
     },
 

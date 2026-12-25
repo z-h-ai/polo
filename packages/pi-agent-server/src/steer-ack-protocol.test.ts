@@ -197,6 +197,27 @@ describe('session-server steer-ack wiring (structural, source-level)', () => {
     expect(agentEndIndex).toBeGreaterThan(sweepIndex);
   });
 
+  it('the FIFO-rejected exit (handlePrompt catch) also sweeps BEFORE its terminal events', () => {
+    // handlePrompt's own declaration-to-declaration slice (the shared
+    // extractor truncates at its first `const`, which precedes the catch).
+    const start = SESSION_SERVER_SOURCE.indexOf('async function handlePrompt(');
+    const end = SESSION_SERVER_SOURCE.indexOf('async function handleAdmittedPrompt(');
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThan(start);
+    const body = SESSION_SERVER_SOURCE.slice(start, end);
+    const catchIndex = body.indexOf('catch (error) {');
+    expect(catchIndex).toBeGreaterThan(0);
+    const tail = body.slice(catchIndex);
+    const sweepIndex = tail.indexOf('steerAck.closeTurn();');
+    const legacyEndIndex = tail.indexOf("emitLegacyTurnEnd(msg.canonicalTurnId, 'prompt_turn_rejected')");
+    const errorSendIndex = tail.indexOf("send({ type: 'error'");
+    const agentEndIndex = tail.indexOf("event: { type: 'agent_end'");
+    expect(sweepIndex).toBeGreaterThanOrEqual(0);
+    expect(legacyEndIndex).toBeGreaterThan(sweepIndex);
+    expect(errorSendIndex).toBeGreaterThan(sweepIndex);
+    expect(agentEndIndex).toBeGreaterThan(sweepIndex);
+  });
+
   it('the per-turn subscription feeds the delivery reconcile', () => {
     const body = extractFunctionSource(SESSION_SERVER_SOURCE, 'async function handleAdmittedPrompt(');
     expect(body).toContain('steerAck.observeSdkEvent(event);');
@@ -206,6 +227,22 @@ describe('session-server steer-ack wiring (structural, source-level)', () => {
   it('handleInit resets the steer bookkeeping for the fresh session', () => {
     const body = extractFunctionSource(SESSION_SERVER_SOURCE, 'async function handleInit(');
     expect(body).toContain('steerAck.reset()');
+  });
+
+  it('the delivery reconcile is fully contained: safe reply + a body-wide catch', () => {
+    // observeSdkEvent runs INSIDE the SDK's event dispatch — a throw there
+    // would break the turn's event forwarding. The ack must ride the safe
+    // reply wrapper AND the whole body must sit in a catch.
+    const start = STEER_ACK_SOURCE.indexOf('observeSdkEvent(event: { type?: unknown; message?: unknown }): void {');
+    const end = STEER_ACK_SOURCE.indexOf('reset(): void {');
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThan(start);
+    const body = STEER_ACK_SOURCE.slice(start, end);
+    expect(body).toContain('try {');
+    expect(body).toContain('safeReply(id, true);');
+    expect(body).not.toContain('host.reply(');
+    expect(body).toContain('} catch (error) {');
+    expect(body).toContain('delivery reconcile failed');
   });
 
   it('the controller never lets a steer failure escape into the read loop fallback', () => {

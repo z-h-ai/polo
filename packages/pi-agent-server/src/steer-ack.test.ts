@@ -89,6 +89,24 @@ describe('steer-ack controller (POO-502)', () => {
     expect(acks).toEqual([{ id: 's2', accepted: false }]);
   });
 
+  it('rejects an id steer while the turn is open but the session does not exist yet (cold start)', async () => {
+    // This is the ORIGINAL defect branch: the worker's session creation
+    // (100ms+) has not finished when the second message arrives — the old
+    // code dropped it with "Steer ignored — no active session". The ack must
+    // go out immediately and nothing may be queued as pending.
+    let session: FakeSession | null = null;
+    const { harness, acks } = createHarness({ getSession: () => session });
+    harness.beginTurn();
+
+    await harness.handleSteer('second message in the cold-start window', 's-cold');
+
+    expect(acks).toEqual([{ id: 's-cold', accepted: false }]);
+    // Nothing was recorded pending either: the finalize sweep has nothing
+    // left to ack for this turn.
+    harness.closeTurn();
+    expect(acks).toEqual([{ id: 's-cold', accepted: false }]);
+  });
+
   it('queues an id steer into the session while the turn is open and records it pending', async () => {
     const { session, steered } = fakeSession();
     const { harness, acks } = createHarness({ getSession: () => session });
@@ -156,6 +174,30 @@ describe('steer-ack controller (POO-502)', () => {
     harness.observeSdkEvent({ type: 'message_start', message: { role: 'user' } });
 
     expect(acks).toEqual([]);
+  });
+
+  it('a broken reply channel inside the delivery reconcile never throws into the SDK event dispatch', async () => {
+    // The reconcile runs inside the SDK's event dispatch (the per-turn
+    // subscription): a throw here would break the turn's event forwarding.
+    const { session } = fakeSession();
+    let replies = 0;
+    const controller = createSteerAckController({
+      getSession: () => session,
+      reply: () => {
+        replies += 1;
+        throw new Error('stdout broken');
+      },
+    });
+    controller.beginTurn();
+    await controller.handleSteer('delivered steer', 's13');
+    session.deliver('delivered steer');
+
+    expect(() => controller.observeSdkEvent({ type: 'message_start', message: { role: 'user' } })).not.toThrow();
+    expect(replies).toBe(1);
+    // The reconcile still retired the entry (best-effort retire happens
+    // before the reply), so the finalize sweep adds nothing.
+    controller.closeTurn();
+    expect(replies).toBe(1);
   });
 
   it('acks false when session.steer throws — the failure never propagates to the caller', async () => {

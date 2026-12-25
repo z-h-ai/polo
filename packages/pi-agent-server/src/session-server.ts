@@ -2059,6 +2059,11 @@ async function handlePrompt(msg: Extract<InboundMessage, { type: 'prompt' }>): P
     }, runtimeState), async () => { await drainEvents?.(); });
   }
   catch (error) {
+    // POO-502: finalize sweep BEFORE the legacy terminal events (idempotent —
+    // a settled turn already swept through its own terminal). This exit never
+    // owned a turn, so in practice there is nothing to ack; the sweep only
+    // guarantees no steer bookkeeping leaks past a turn boundary.
+    steerAck.closeTurn();
     // Legacy exit 1 (review I2): rejected at the FIFO entry — typically a
     // queued turn aborted before its admission (its context was closed while
     // it waited behind an earlier turn). A runtime-settled turn already sent
