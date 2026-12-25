@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, jest, mock } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
-import { createElement, type ReactElement } from 'react'
+import { createElement, type ReactNode, type ReactElement } from 'react'
 import { I18nextProvider } from 'react-i18next'
 import { i18n, setupI18n } from '@polo-ai/shared/i18n'
 import type {
@@ -13,30 +13,32 @@ import { createHomeQuickAccessContextKey } from '@/lib/home-quick-access'
 import { ProductSpaceProvider } from '@/context/ProductSpaceContext'
 
 /**
- * POO-430 U4 — the home apps area's DEFAULT view (the icon strip) and the
+ * POO-538 — the home apps area's DEFAULT view (the icon strip) and the
  * in-home EXPANDED directory, isolated from the other HomePage suites:
  *
- * - Default view: the strip renders space apps first, then the「我的」group
- *   (device-local + space-saved rows behind the group label), names clamped
- *   to two lines, one stable testid per app (home-apps-strip-item-<appId>).
- * - Strip clicks reuse the established open actions (shared rows through the
- *   resolve-launch flow, device-local through TabShell openApp, space-saved
- *   through the member-app id resolve-launch RPC).
- * - 「全部应用」 expands the complete directory in place (toolbar/grid/我的
- *   应用 partition mount; the search term survives the collapse/expand
- *   round-trip); 「收起目录」 flips back.
+ * - Default view (D4): the strip caps at 9 rows TOTAL (connector pinned
+ *   FIRST, then the recently-used-first / name order; published own apps
+ *   rank in the same run), no horizontal scroll, names clamped to two
+ *   lines. Unpublished rows (device-local + space-saved) NEVER enter —
+ *   they live in the 我做的应用 section below (D6). Unavailable rows are
+ *   counted by the 「N 个应用已不可用 ›」 line instead (M11).
+ * - Strip clicks reuse the established open actions (shared rows through
+ *   the resolve-launch flow, the connector through TabShell openApp, own
+ *   published rows through the member-app id resolve-launch RPC).
+ * - 「全部应用」 expands the complete directory in place (S-07); the
+ *   toolbar (search/source/sort) renders ONLY past 9 apps (S-03) and the
+ *   collapse never resets the search/filter state.
  * - The honest strip-empty face replaces the merged vacuum in the default
- *   view for BOTH space kinds, and never renders while a directory banner is
- *   active.
- * - A personal strip carries ONLY the「我的」group.
+ *   view, and never renders while a directory banner is active.
+ * - The expanded grid carries the whole-card horizontal mid cards; a
+ *   member's own published row carries the hover 「…」 (withdraw + delete,
+ *   M15) and unavailable rows sit in the bottom single-column section with
+ *   the 删除本机份 outlet (Q11-A rewording of the uninstall flow).
  * - POO-430 U5: the directory loading tile and the load-failed retry tile
  *   are reachable in the DEFAULT view (above the strip, which stays out
- *   entirely — an unverified directory never reads as strip-empty), and the
- *   expanded grid keeps its pre-U4 faces when a failed directory is expanded
- *   over an existing myApps partition.
- * - Expanded-view regression: the publish/delete/uninstall confirm dialogs
- *   still open there (the confirm FLOWS stay covered by myapps-partition /
- *   round2).
+ *   entirely — an unverified directory never reads as strip-empty).
+ * - POO-430 Fix-A: the escape hatches (all-hidden / rejected / myApps
+ * -failed / signed-out with local rows) keep their doors.
  */
 
 // Bun does not execute Vite import.meta.glob in the theme loader.
@@ -102,6 +104,55 @@ mock.module('sonner', () => ({
     error: (...args: unknown[]) => toastErrorSpy(...args),
     success: jest.fn(),
   },
+}))
+
+// The Radix dropdown primitives are inert stand-ins (the established
+// interaction-harness trick, same as HomePage.card-menu): menu items render
+// in the DOM without portals; the item mock wires onSelect→onClick so clicks
+// exercise the REAL handlers. Every named binding is provided statically —
+// workbench-controls pulls the two Content primitives eagerly.
+mock.module('@/components/ui/dropdown-menu', () => ({
+  DropdownMenu: (props: { children?: ReactNode }) => props.children,
+  DropdownMenuPortal: (props: { children?: ReactNode }) => props.children,
+  DropdownMenuTrigger: (props: { children?: ReactNode }) => props.children,
+  DropdownMenuContent: (props: { children?: ReactNode } & Record<string, unknown>) =>
+    createElement('div', props, props.children),
+  DropdownMenuGroup: (props: { children?: ReactNode }) => props.children,
+  DropdownMenuLabel: (props: { children?: ReactNode } & Record<string, unknown>) =>
+    createElement('div', props, props.children),
+  DropdownMenuItem: (props: { children?: ReactNode } & Record<string, unknown>) =>
+    createElement('div', props, props.children),
+  DropdownMenuCheckboxItem: (props: { children?: ReactNode } & Record<string, unknown>) =>
+    createElement('div', props, props.children),
+  DropdownMenuRadioGroup: (props: { children?: ReactNode }) => props.children,
+  DropdownMenuRadioItem: (props: { children?: ReactNode } & Record<string, unknown>) =>
+    createElement('div', props, props.children),
+  DropdownMenuSeparator: () => createElement('hr'),
+  DropdownMenuShortcut: (props: { children?: ReactNode }) => createElement('span', null, props.children),
+  DropdownMenuSub: (props: { children?: ReactNode }) => props.children,
+  DropdownMenuSubTrigger: (props: { children?: ReactNode } & Record<string, unknown>) =>
+    createElement('div', props, props.children),
+  DropdownMenuSubContent: (props: { children?: ReactNode } & Record<string, unknown>) =>
+    createElement('div', props, props.children),
+}))
+mock.module('@/components/ui/styled-dropdown', () => ({
+  DropdownMenu: (props: { children?: ReactNode }) => props.children,
+  DropdownMenuTrigger: (props: { children?: ReactNode }) => props.children,
+  DropdownMenuSub: (props: { children?: ReactNode }) => props.children,
+  DropdownMenuShortcut: (props: { children?: ReactNode }) => createElement('span', null, props.children),
+  StyledDropdownMenuContent: (props: { children?: ReactNode; sideOffset?: number } & Record<string, unknown>) => {
+    const { sideOffset: _sideOffset, ...rest } = props
+    return createElement('div', rest, props.children)
+  },
+  StyledDropdownMenuItem: (props: { children?: ReactNode; onSelect?: () => void } & Record<string, unknown>) => {
+    const { onSelect, ...rest } = props
+    return createElement('button', { type: 'button', ...rest, onClick: onSelect }, props.children)
+  },
+  StyledDropdownMenuSeparator: () => createElement('hr'),
+  StyledDropdownMenuSubTrigger: (props: { children?: ReactNode } & Record<string, unknown>) =>
+    createElement('div', props, props.children),
+  StyledDropdownMenuSubContent: (props: { children?: ReactNode } & Record<string, unknown>) =>
+    createElement('div', props, props.children),
 }))
 
 const {
@@ -236,7 +287,7 @@ function workApp(
   }
 }
 
-/** The H1 directory row identity (the testids/uninstall keys derive from
+/** The H1 directory row identity (the testids/unavailable keys derive from
  * `getCatalogAppIdentityKey`, never the display name). */
 const dirKeyFor = (app: CatalogApp) => JSON.stringify([
   'catalog-app-identity',
@@ -335,12 +386,34 @@ function expectOrdered(indexes: number[]) {
   }
 }
 
-/** POO-430 U4: flips the home into the expanded apps directory (the caller
+/** POO-538: flips the home into the expanded apps directory (the caller
  * guarantees some app exists so the「全部应用」link is present). */
 async function expandAppsDirectory() {
   await waitFor(() => expect(screen.getByTestId('home-apps-open-all')).toBeTruthy())
   fireEvent.click(screen.getByTestId('home-apps-open-all'))
   await waitFor(() => expect(screen.getByTestId('home-all-apps-title')).toBeTruthy())
+}
+
+/** Installs an installed-local copy fact for one catalog app (the uninstall
+ * outlet of the unavailable section reads it). */
+function hookWithInstalledApp(catalog: AppCatalogCacheEntry, installed: CatalogApp) {
+  return hookWithCatalog(catalog, {
+    getInstallState: (target: CatalogApp) => target.id === installed.id
+      ? {
+          app: {
+            accountId: ACCOUNT_ID,
+            productSpaceId: ORG_ID,
+            catalogRevision: 'rev-1',
+            catalogEntryId: installed.catalogEntryId!,
+            artifactInstanceId: installed.artifactInstanceId!,
+            versionId: 'version-1',
+            version: '1.0.0',
+          },
+          state: 'installed' as const,
+          currentVersion: '1.0.0',
+        }
+      : undefined,
+  })
 }
 
 /** POO-430 Fix-A: a SIGNED-OUT home — the catalog hook holds NO productSpace
@@ -467,8 +540,8 @@ beforeEach(async () => {
 
 afterEach(cleanup)
 
-describe('U4 默认视图：应用图标条', () => {
-  it('strip 渲染契约：空间应用在前、「我的」分组（本机→空间保存行）在后，名称两行截断，testid 契约', async () => {
+describe('POO-538 默认视图：应用图标行（D4）', () => {
+  it('strip 契约：连接器固定第一、空间应用其后；未发布行（本机/未发布空间行）不进图标行而是「我做的应用」；无「我的」分组', async () => {
     installedApps = [{ id: 'gen-ui-app-strip-local', name: 'Local Canvas' }]
     myAppsList.mockImplementation(async (scope: { productSpaceId: string }) => ({
       contractVersion: MYAPPS_CONTRACT,
@@ -479,48 +552,106 @@ describe('U4 默认视图：应用图标条', () => {
     render(homeTree(enterpriseSpace()))
 
     await waitFor(() => expect(screen.getByTestId('home-apps-strip-item-shared-1')).toBeTruthy())
-    await waitFor(() => expect(screen.getByTestId('home-apps-strip-item-app-1')).toBeTruthy())
+    // The connector is the strip's FIRST item (D4: 连接器固定第一).
+    const [connector, shared] = testidOrder([
+      'home-apps-strip-item-connector',
+      'home-apps-strip-item-shared-1',
+    ])
+    expect(connector).toBeLessThan(shared)
 
-    // Header: title (long-standing home-apps-title marker) + hint + openAll.
+    // The unpublished rows never enter the strip: no「我的」group label and
+    // no items for the device-local or the space-saved (unpublished) row.
+    expect(screen.queryByTestId('home-apps-strip-mine-label')).toBeNull()
+    expect(screen.queryByTestId('home-apps-strip-item-gen-ui-app-strip-local')).toBeNull()
+    expect(screen.queryByTestId('home-apps-strip-item-app-1')).toBeNull()
+
+    // They render as 我做的应用 cards below the strip instead (D6).
+    await waitFor(() => expect(screen.getByTestId('home-myapp-card-app-1')).toBeTruthy())
+    await waitFor(() => expect(screen.getByTestId('home-myapp-local-gen-ui-app-strip-local')).toBeTruthy())
+    expect(screen.getByTestId('home-my-apps-title').textContent).toBe(i18n.t('home.mineApps.title'))
+    expect(screen.getByTestId('home-my-apps-count').textContent).toBe('2')
+
+    // Header: title alone (D4: 标题只留「应用」) + the openAll link.
     expect(screen.getByTestId('home-apps-title').textContent).toBe(i18n.t('home.apps.sectionTitle'))
-    expect(screen.getByTestId('home-apps-strip').textContent).toContain(i18n.t('home.apps.sectionHint'))
+    expect(screen.getByTestId('home-apps-title').textContent).not.toContain(i18n.t('home.apps.sectionHint'))
     expect(screen.getByTestId('home-apps-open-all').textContent).toContain(i18n.t('home.apps.openAll'))
 
-    // Order inside the strip: space app FIRST, then the「我的」group label
-    // with the device-local row and the space-saved row behind it.
-    const [spaceItem, mineLabel, localItem, savedItem] = testidOrder([
-      'home-apps-strip-item-shared-1',
-      'home-apps-strip-mine-label',
-      'home-apps-strip-item-gen-ui-app-strip-local',
-      'home-apps-strip-item-app-1',
-    ])
-    expect(spaceItem).toBeLessThan(mineLabel)
-    expect(mineLabel).toBeLessThan(localItem)
-    expect(localItem).toBeLessThan(savedItem)
-    expect(screen.getByTestId('home-apps-strip-mine-label').textContent).toBe(i18n.t('home.apps.mineGroup'))
-
     // Name truncation contract: every strip label clamps to TWO lines.
-    for (const testid of ['home-apps-strip-item-shared-1', 'home-apps-strip-item-gen-ui-app-strip-local', 'home-apps-strip-item-app-1']) {
+    for (const testid of ['home-apps-strip-item-shared-1', 'home-apps-strip-item-connector']) {
       const label = screen.getByTestId(testid).querySelector('.line-clamp-2')
       expect(label).toBeTruthy()
     }
 
-    // The default view keeps the directory surfaces out of the page.
+    // The default view keeps the expanded directory surfaces out of the page.
     expect(screen.queryByTestId('home-directory-toolbar')).toBeNull()
     expect(screen.queryByTestId('home-directory-app')).toBeNull()
-    expect(screen.queryByTestId('home-my-apps')).toBeNull()
   })
 
-  it('点击图标=沿用既有打开动作：空间应用走 resolve-launch；本机走 openApp；空间保存行走 member-app id RPC', async () => {
-    installedApps = [{ id: 'gen-ui-app-strip-local', name: 'Local Canvas' }]
+  it('strip 排序：连接器第一 → 最近用过的在前 → 没用过的按名称（S-01/S-11；本机使用记录驱动）', async () => {
+    const shared = enterpriseCatalogWith([
+      workApp('alpha', 'Alpha App', 0),
+      workApp('beta', 'Beta App', 1),
+      workApp('gamma', 'Gamma App', 2),
+    ])
+    appCatalogHook = hookWithCatalog(shared)
+    render(homeTree(enterpriseSpace()))
+    await waitFor(() => expect(screen.getByTestId('home-apps-strip-item-alpha')).toBeTruthy())
+
+    // No usage records yet (S-11): unused rows sort by NAME — connector
+    // first, then Alpha/Beta/Gamma.
+    expectOrdered(testidOrder([
+      'home-apps-strip-item-connector',
+      'home-apps-strip-item-alpha',
+      'home-apps-strip-item-beta',
+      'home-apps-strip-item-gamma',
+    ]))
+
+    // Open Beta: the successful open records usage; a REMOUNT re-sorts with
+    // Beta right after the connector (最近用过的在前).
+    fireEvent.click(screen.getByTestId('home-apps-strip-item-beta'))
+    await waitFor(() => expect(resolveLaunchSpy).toHaveBeenCalled())
+    cleanup()
+    render(homeTree(enterpriseSpace()))
+    await waitFor(() => expect(screen.getByTestId('home-apps-strip-item-beta')).toBeTruthy())
+    expectOrdered(testidOrder([
+      'home-apps-strip-item-connector',
+      'home-apps-strip-item-beta',
+      'home-apps-strip-item-alpha',
+      'home-apps-strip-item-gamma',
+    ]))
+  })
+
+  it('strip 上限 9：第 10 个应用不进图标行（不横向滚动），从「全部应用」进（S-01）', async () => {
+    const apps = Array.from({ length: 11 }, (_, i) => workApp(`app-${i}`, `App ${String(i).padStart(2, '0')}`, i))
+    appCatalogHook = hookWithCatalog(enterpriseCatalogWith(apps))
+    render(homeTree(enterpriseSpace()))
+    await waitFor(() => expect(screen.getByTestId('home-apps-strip-item-connector')).toBeTruthy())
+
+    // 9 total INCLUDING the connector → 8 catalog apps.
+    expect(document.querySelectorAll('[data-testid="home-apps-strip"] [data-testid^="home-apps-strip-item-"]').length).toBe(9)
+    for (let i = 0; i < 8; i += 1) {
+      expect(screen.getByTestId(`home-apps-strip-item-app-${i}`)).toBeTruthy()
+    }
+    expect(screen.queryByTestId('home-apps-strip-item-app-8')).toBeNull()
+    // The row never scrolls horizontally (D4) — no overflow container.
+    const row = document.querySelector('[data-testid="home-apps-strip"] div')
+    expect(row?.className).not.toContain('overflow-x-auto')
+  })
+
+  it('点击图标=沿用既有打开动作：连接器走 openApp；空间应用走 resolve-launch；已发布自制应用走 member-app id RPC', async () => {
     myAppsList.mockImplementation(async (scope: { productSpaceId: string }) => ({
       contractVersion: MYAPPS_CONTRACT,
       productSpaceId: scope.productSpaceId,
-      apps: [myAppRow('app-1', 'Saved App')],
+      apps: [myAppRow('app-1', 'Saved App', { publishedEntryId: 'entry-pub' })],
     }))
     appCatalogHook = hookWithCatalog(enterpriseCatalogWith([workApp('shared-1', 'Shared App', 0)]))
     render(homeTree(enterpriseSpace()))
     await waitFor(() => expect(screen.getByTestId('home-apps-strip-item-shared-1')).toBeTruthy())
+    await waitFor(() => expect(screen.getByTestId('home-apps-strip-item-app-1')).toBeTruthy())
+
+    // Connector: the singleton market tab through TabShell.
+    fireEvent.click(screen.getByTestId('home-apps-strip-item-connector'))
+    await waitFor(() => expect(openApp).toHaveBeenCalled())
 
     // Shared row: the SAME trusted open flow as the grid card.
     fireEvent.click(screen.getByTestId('home-apps-strip-item-shared-1'))
@@ -528,59 +659,76 @@ describe('U4 默认视图：应用图标条', () => {
       expect(resolveLaunchSpy).toHaveBeenCalledWith(expect.objectContaining({ id: 'shared-1' }))
     })
 
-    // Device-local row: the SAME TabShell path the merged grid uses.
-    fireEvent.click(screen.getByTestId('home-apps-strip-item-gen-ui-app-strip-local'))
-    await waitFor(() => {
-      expect(openApp).toHaveBeenCalledWith(expect.objectContaining({ id: 'gen-ui-app-strip-local' }))
-    })
-
-    // Space-saved row: resolve-launch keyed on the member-app id DIRECTLY.
+    // Own PUBLISHED row rides the strip (N5-a) with the member-app id RPC.
     fireEvent.click(screen.getByTestId('home-apps-strip-item-app-1'))
     await waitFor(() => {
       expect(resolveLaunchRpcSpy).toHaveBeenCalledWith(ORG_ID, 'app-1')
     })
   })
 
-  it('openAll 展开完整目录（工具栏/网格/我的应用出现）；collapseAll 切回且搜索词保留', async () => {
+  it('openAll 展开完整目录；collapse 切回且搜索词保留；≤9 无工具栏 / >9 有（S-03/S-04/S-07）', async () => {
     myAppsList.mockImplementation(async (scope: { productSpaceId: string }) => ({
       contractVersion: MYAPPS_CONTRACT,
       productSpaceId: scope.productSpaceId,
-      apps: [myAppRow('app-1', 'Saved App')],
+      apps: [myAppRow('app-1', 'Saved App', { publishedEntryId: 'entry-pub' })],
     }))
-    appCatalogHook = hookWithCatalog(enterpriseCatalogWith([workApp('shared-1', 'Shared App', 0)]))
+    const apps = Array.from({ length: 11 }, (_, i) => workApp(`app-${i}`, `App ${String(i).padStart(2, '0')}`, i))
+    appCatalogHook = hookWithCatalog(enterpriseCatalogWith(apps))
     render(homeTree(enterpriseSpace()))
-    await waitFor(() => expect(screen.getByTestId('home-apps-strip-item-shared-1')).toBeTruthy())
+    await waitFor(() => expect(screen.getByTestId('home-apps-strip-item-app-0')).toBeTruthy())
 
     await expandAppsDirectory()
     expect(screen.getByTestId('home-all-apps-title').textContent).toBe(i18n.t('home.allApps.title'))
     expect(screen.getByTestId('home-apps-collapse').textContent).toBe(i18n.t('home.apps.collapseAll'))
+    // 12 apps (>9) → the toolbar renders (S-03)…
     expect(screen.getByTestId('home-directory-toolbar')).toBeTruthy()
-    expect(screen.getByTestId('home-directory-app')).toBeTruthy()
-    expect(screen.getByTestId('home-my-apps')).toBeTruthy()
+    // …and the 我做的应用 section stays EMPTY-state hidden (M-04: no
+    // unpublished rows; the published row lives in the list).
+    expect(screen.queryByTestId('home-my-apps')).toBeNull()
     expect(screen.queryByTestId('home-apps-strip')).toBeNull()
 
     // Search in the expanded view, then collapse: the strip returns and the
-    // directory surfaces leave WITH it.
+    // directory surfaces leave WITH it (S-04 回路).
     fireEvent.change(screen.getByTestId('home-directory-search'), { target: { value: 'zzz-none' } })
     await waitFor(() => expect(screen.getByTestId('home-directory-no-match')).toBeTruthy())
     fireEvent.click(screen.getByTestId('home-apps-collapse'))
-    await waitFor(() => expect(screen.getByTestId('home-apps-strip-item-shared-1')).toBeTruthy())
-    expect(screen.queryByTestId('home-directory-toolbar')).toBeNull()
-    expect(screen.queryByTestId('home-directory-app')).toBeNull()
+    await waitFor(() => expect(screen.getByTestId('home-apps-strip-item-app-0')).toBeTruthy())
+    expect(screen.queryByTestId('home-directory-no-match')).toBeNull()
 
     // Re-expanding keeps the search term (collapse never resets the state).
     await expandAppsDirectory()
     expect((screen.getByTestId('home-directory-search') as HTMLInputElement).value).toBe('zzz-none')
   })
 
-  it('stripEmpty：两类应用都空时显示（企业空间文案）', async () => {
+  it('>9 个应用时工具栏出现：搜索打名字/来源/排序变化清单（S-03/S-04）', async () => {
+    const apps = Array.from({ length: 11 }, (_, i) => workApp(`app-${i}`, `App ${String(i).padStart(2, '0')}`, i))
+    appCatalogHook = hookWithCatalog(enterpriseCatalogWith(apps))
+    render(homeTree(enterpriseSpace()))
+    await expandAppsDirectory()
+    const toolbar = await waitFor(() => screen.getByTestId('home-directory-toolbar'))
+    expect(toolbar).toBeTruthy()
+
+    // Search narrows the grid (name match).
+    fireEvent.change(screen.getByTestId('home-directory-search'), { target: { value: 'App 03' } })
+    await waitFor(() => expect(screen.getAllByTestId('home-directory-app')).toHaveLength(1))
+    fireEvent.change(screen.getByTestId('home-directory-search'), { target: { value: '' } })
+    await waitFor(() => expect(screen.getAllByTestId('home-directory-app')).toHaveLength(11))
+    // The toolbar carries all three controls (search/source/sort).
+    expect(screen.getByTestId('home-directory-source')).toBeTruthy()
+    expect(screen.getByTestId('home-directory-sort')).toBeTruthy()
+  })
+
+  it('stripEmpty：两类应用都空时显示（企业空间文案），无图标行也无「全部应用」链接（S-09）', async () => {
     appCatalogHook = hookWithCatalog(enterpriseCatalogWith([]))
     render(homeTree(enterpriseSpace()))
     const empty = await screen.findByTestId('home-apps-strip-empty')
     expect(empty.textContent).toBe(i18n.t('home.apps.stripEmpty'))
     // No strip content and no openAll while nothing exists.
     expect(screen.queryByTestId('home-apps-open-all')).toBeNull()
+    expect(screen.queryByTestId('home-apps-strip-item-connector')).toBeNull()
     expect(screen.queryByTestId('home-apps-strip-item-shared-1')).toBeNull()
+    // M-04: no unpublished self-made apps → the section is gone entirely.
+    expect(screen.queryByTestId('home-my-apps')).toBeNull()
   })
 
   it('stripEmpty：个人空间同 face', async () => {
@@ -591,7 +739,7 @@ describe('U4 默认视图：应用图标条', () => {
     expect(screen.queryByTestId('home-apps-open-all')).toBeNull()
   })
 
-  it('横幅激活时不渲染 stripEmpty：offline 横幅照常出现在图标条上方，缓存行仍入条', async () => {
+  it('横幅激活时不渲染 stripEmpty：offline 横幅照常出现在图标条上方，缓存行仍入条（禁用观感）', async () => {
     const app = workApp('offline-1', 'Offline App', 0)
     appCatalogHook = hookWithCatalog(
       enterpriseCatalogWith([app]),
@@ -600,14 +748,16 @@ describe('U4 默认视图：应用图标条', () => {
     )
     render(homeTree(enterpriseSpace()))
     await waitFor(() => expect(screen.getByTestId('home-directory-offline-banner')).toBeTruthy())
-    expect(screen.getByTestId('home-apps-strip-item-offline-1')).toBeTruthy()
+    const item = screen.getByTestId('home-apps-strip-item-offline-1')
+    expect(item.getAttribute('aria-disabled')).toBe('true')
+    expect(item.getAttribute('title')).toBe(i18n.t('homeApps.organization.offlineWarning'))
     expect(screen.queryByTestId('home-apps-strip-empty')).toBeNull()
     // Banner sits ABOVE the strip.
     const [banner, strip] = testidOrder(['home-directory-offline-banner', 'home-apps-strip'])
     expect(banner).toBeLessThan(strip)
   })
 
-  it('个人空间 strip 只有「我的」分组（空间应用组不渲染）', async () => {
+  it('个人空间图标行照常摆打得开的应用（无「我的」分组），本地未发布行在「我做的应用」', async () => {
     installedApps = [{ id: 'gen-ui-app-strip-local', name: 'Local Canvas' }]
     appCatalogHook = hookWithCatalog(enterpriseCatalogWith([
       workApp('shared-1', 'Shared App', 0, {
@@ -616,11 +766,117 @@ describe('U4 默认视图：应用图标条', () => {
       }),
     ], { organizationId: PERSONAL_ID }))
     render(homeTree(personalSpace()))
-    await waitFor(() => expect(screen.getByTestId('home-apps-strip-item-gen-ui-app-strip-local')).toBeTruthy())
-    expect(screen.getByTestId('home-apps-strip-mine-label')).toBeTruthy()
-    expect(screen.queryByTestId('home-apps-strip-item-shared-1')).toBeNull()
+    await waitFor(() => expect(screen.getByTestId('home-apps-strip-item-shared-1')).toBeTruthy())
+    expect(screen.queryByTestId('home-apps-strip-mine-label')).toBeNull()
+    expect(screen.queryByTestId('home-apps-strip-item-gen-ui-app-strip-local')).toBeNull()
+    await waitFor(() => expect(screen.getByTestId('home-myapp-local-gen-ui-app-strip-local')).toBeTruthy())
     // The directory still exists →「全部应用」shows.
     expect(screen.getByTestId('home-apps-open-all')).toBeTruthy()
+    // M-11: personal space mine cards carry NO publish button.
+    expect(screen.queryByTestId('home-myapp-publish-gen-ui-app-strip-local')).toBeNull()
+  })
+})
+
+describe('POO-538 — 不可用应用（M11/S-02/S-05）', () => {
+  it('打不开的应用不进图标行；「N 个应用已不可用 ›」计数一致；点它展开并跳到单列区', async () => {
+    const blocked1 = workApp('blocked-1', 'Blocked One', 0, { availability: 'unavailable' })
+    const blocked2 = workApp('blocked-2', 'Blocked Two', 1, { availability: 'unavailable' })
+    const ok = workApp('ok-1', 'Ok App', 2)
+    appCatalogHook = hookWithCatalog(enterpriseCatalogWith([blocked1, blocked2, ok]))
+    render(homeTree(enterpriseSpace()))
+    await waitFor(() => expect(screen.getByTestId('home-apps-strip-item-ok-1')).toBeTruthy())
+
+    // Blocked rows never enter the strip.
+    expect(screen.queryByTestId('home-apps-strip-item-blocked-1')).toBeNull()
+    expect(screen.queryByTestId('home-apps-strip-item-blocked-2')).toBeNull()
+
+    // The honest count line (S-02: N 与实际数量一致).
+    const link = screen.getByTestId('home-apps-unavailable-link')
+    expect(link.textContent).toContain('2')
+
+    // Click: expands the list and scrolls to the single-column section.
+    fireEvent.click(link)
+    await waitFor(() => expect(screen.getByTestId('home-all-apps-title')).toBeTruthy())
+    const section = await waitFor(() => screen.getByTestId('home-apps-unavailable-section'))
+    expect(section).toBeTruthy()
+    expect(screen.getAllByTestId(/^home-apps-unavailable-item-/).length).toBe(2)
+    // The grid holds ONLY launchable rows (+ the connector).
+    expect(screen.getAllByTestId('home-directory-app')).toHaveLength(1)
+    expect(screen.queryByTestId('home-directory-app-blocked')).toBeNull()
+  })
+
+  it('单列区每行写原因；本机装过的出路是「删除本机份」并走确认框（Q11-A 用词）；未装过的没有出路按钮', async () => {
+    const installed = workApp('uninst-1', 'Installed But Blocked', 0, { availability: 'unavailable' })
+    const ghost = workApp('ghost-1', 'Never Installed Blocked', 1, { availability: 'unavailable' })
+    appCatalogHook = hookWithInstalledApp(
+      enterpriseCatalogWith([installed, ghost]),
+      installed,
+    )
+    render(homeTree(enterpriseSpace()))
+    const link = await waitFor(() => screen.getByTestId('home-apps-unavailable-link'))
+    fireEvent.click(link)
+    const section = await waitFor(() => screen.getByTestId('home-apps-unavailable-section'))
+
+    // Reasons render per row.
+    const reason = screen.getByTestId(`home-apps-unavailable-reason-${dirKeyFor(installed)}`)
+    expect(reason.textContent).toBe(i18n.t('homeApps.errors.unavailable'))
+
+    // ONLY the locally-installed row carries the outlet (Q11-A: no 卸载/移除
+    // words — the outlet is 「删除本机份」).
+    const outlet = screen.getByTestId(`home-apps-unavailable-remove-${dirKeyFor(installed)}`)
+    expect(outlet.textContent).toBe(i18n.t('home.apps.removeLocalCopy'))
+    expect(screen.queryByTestId(`home-apps-unavailable-remove-${dirKeyFor(ghost)}`)).toBeNull()
+
+    // The outlet opens the REWORDED confirm dialog; cancel stages nothing.
+    fireEvent.click(outlet)
+    const dialog = await waitFor(() => {
+      const node = screen.getByRole('dialog')
+      if (!node) throw new Error('local-copy dialog pending')
+      return node
+    })
+    expect(dialog.textContent).toContain(i18n.t('home.apps.localCopy.title', { name: 'Installed But Blocked' }))
+    expect(dialog.textContent).not.toContain(i18n.t('homeApps.actions.uninstall'))
+    fireEvent.click(within(dialog).getByText(i18n.t('common.cancel')))
+    await waitFor(() => {
+      if (screen.queryByRole('dialog')) throw new Error('dialog not closed')
+    })
+  })
+})
+
+describe('POO-538 展开视图：横向中卡与自己发布的卡（D5/S-06/M15）', () => {
+  it('自己的已发布卡悬停「…」含撤回发布+删除应用；别人的卡没有「…」；整卡点开', async () => {
+    myAppsList.mockImplementation(async (scope: { productSpaceId: string }) => ({
+      contractVersion: MYAPPS_CONTRACT,
+      productSpaceId: scope.productSpaceId,
+      apps: [
+        myAppRow('app-own', 'My Own Published', { publishedEntryId: 'entry-own' }),
+      ],
+    }))
+    appCatalogHook = hookWithCatalog(enterpriseCatalogWith([workApp('shared-1', 'Shared App', 0)]))
+    render(homeTree(enterpriseSpace()))
+    await expandAppsDirectory()
+    const ownCard = await waitFor(() => screen.getByTestId('home-directory-own-app-own'))
+    // The own card opens through the member-app id RPC (whole-card open).
+    fireEvent.click(ownCard)
+    await waitFor(() => expect(resolveLaunchRpcSpy).toHaveBeenCalledWith(ORG_ID, 'app-own'))
+
+    // The menu trigger exists on the OWN card only.
+    expect(screen.getByTestId('home-directory-own-menu-app-own')).toBeTruthy()
+    expect(screen.queryByTestId('home-directory-own-menu-shared-1')).toBeNull()
+
+    // Menu items: withdraw (one-click) + delete (staged confirm).
+    fireEvent.click(screen.getByTestId('home-directory-own-menu-app-own'))
+    const withdrawItem = await waitFor(() => screen.getByTestId('home-directory-own-withdraw-app-own'))
+    fireEvent.click(withdrawItem)
+    await waitFor(() => expect(resolveLaunchRpcSpy).toHaveBeenCalledTimes(1))
+    fireEvent.click(screen.getByTestId('home-directory-own-menu-app-own'))
+    const deleteItem = await waitFor(() => screen.getByTestId('home-directory-own-delete-app-own'))
+    fireEvent.click(deleteItem)
+    await waitFor(() => expect(screen.getByTestId('home-myapp-delete-confirm-title')).toBeTruthy())
+    fireEvent.click(screen.getByTestId('home-myapp-delete-confirm-cancel'))
+    await waitFor(() => {
+      if (screen.queryByTestId('home-myapp-delete-confirm-title')) throw new Error('dialog not closed')
+    })
   })
 })
 
@@ -690,81 +946,26 @@ describe('POO-430 U5 — 默认视图：目录 loading/失败面可达（P4）',
   })
 })
 
-describe('POO-430 Fix-B（审查修复）— strip 不可用观感 + 「我的」首字母一致', () => {
-  it('blocked 应用条目带 aria-disabled=true、title=现有不可用原因文案与禁用观感；点击仍走现有 toast 门（不 launch）', async () => {
-    // availability 'unavailable' → the directory row launchBlocked (the same
-    // lib/home-app-directory fact the expanded grid's reason line reads).
-    const blocked = workApp('blocked-strip-1', 'Blocked App', 0, { availability: 'unavailable' })
-    appCatalogHook = hookWithCatalog(enterpriseCatalogWith([blocked]))
-    render(homeTree(enterpriseSpace()))
-    await waitFor(() => expect(screen.getByTestId('home-apps-strip-item-blocked-strip-1')).toBeTruthy())
-
-    const item = screen.getByTestId('home-apps-strip-item-blocked-strip-1')
-    expect(item.getAttribute('aria-disabled')).toBe('true')
-    expect(item.getAttribute('title')).toBe(i18n.t('homeApps.errors.unavailable'))
-    expect(item.className).toContain('opacity-60')
-    expect(item.className).toContain('cursor-default')
-
-    // The click path is UNCHANGED: the open handler's gate still toasts and
-    // never launches (no resolve-launch call).
-    fireEvent.click(item)
-    await waitFor(() => expect(toastErrorSpy).toHaveBeenCalledTimes(1))
-    expect(resolveLaunchSpy).not.toHaveBeenCalled()
-  })
-
-  it('非 ready 相位：空间行与空间保存行同样禁用观感（title=offline 文案），本机行不受相位约束（POO-340 承诺）', async () => {
-    const app = workApp('offline-strip-2', 'Offline App', 0)
+describe('POO-538 — 我做的应用卡片与确认对话框（D6/M-01/M-02）', () => {
+  it('未发布行渲染为横向中卡（无打开按钮、无未发布标），整卡点开走 member-app id RPC', async () => {
     myAppsList.mockImplementation(async (scope: { productSpaceId: string }) => ({
       contractVersion: MYAPPS_CONTRACT,
       productSpaceId: scope.productSpaceId,
-      apps: [myAppRow('app-offline-strip', 'Saved App')],
+      apps: [myAppRow('app-2', 'Canvas Two')],
     }))
-    installedApps = [{ id: 'gen-ui-app-local-phase', name: 'Local Canvas' }]
-    appCatalogHook = hookWithCatalog(
-      enterpriseCatalogWith([app]),
-      {},
-      { accessMode: 'offline' },
-    )
+    appCatalogHook = hookWithCatalog(enterpriseCatalogWith([workApp('shared-1', 'Shared App', 0)]))
     render(homeTree(enterpriseSpace()))
-    await waitFor(() => expect(screen.getByTestId('home-directory-offline-banner')).toBeTruthy())
-
-    const offlineTitle = i18n.t('homeApps.organization.offlineWarning')
-    const spaceItem = screen.getByTestId('home-apps-strip-item-offline-strip-2')
-    expect(spaceItem.getAttribute('aria-disabled')).toBe('true')
-    expect(spaceItem.getAttribute('title')).toBe(offlineTitle)
-    // The space-saved row loads asynchronously (myapps:list) — wait for it.
-    await waitFor(() => expect(screen.getByTestId('home-apps-strip-item-app-offline-strip')).toBeTruthy())
-    const savedItem = screen.getByTestId('home-apps-strip-item-app-offline-strip')
-    expect(savedItem.getAttribute('aria-disabled')).toBe('true')
-    expect(savedItem.getAttribute('title')).toBe(offlineTitle)
-    // The device-local row stays plainly openable: a device fact independent
-    // of the space catalog (the POO-340 signed-out promise).
-    const localItem = screen.getByTestId('home-apps-strip-item-gen-ui-app-local-phase')
-    expect(localItem.getAttribute('aria-disabled')).toBeNull()
-    expect(localItem.getAttribute('title')).toBeNull()
-
-    fireEvent.click(spaceItem)
-    await waitFor(() => expect(toastErrorSpy).toHaveBeenCalledTimes(1))
+    const card = await waitFor(() => screen.getByTestId('home-myapp-card-app-2'))
+    // M-01: the retired per-row buttons are gone.
+    expect(screen.queryByTestId('home-myapp-open-app-2')).toBeNull()
+    expect(screen.queryByTestId('home-myapp-badge-app-2')).toBeNull()
+    expect(screen.queryByTestId('home-myapp-delete-app-2')).toBeNull()
+    // Whole-card open.
+    fireEvent.click(card)
+    await waitFor(() => expect(resolveLaunchRpcSpy).toHaveBeenCalledWith(ORG_ID, 'app-2'))
   })
 
-  it('「我的」分组首字母走共享 tileInitialForName 规则（小写拉丁名得到大写 tile）', async () => {
-    myAppsList.mockImplementation(async (scope: { productSpaceId: string }) => ({
-      contractVersion: MYAPPS_CONTRACT,
-      productSpaceId: scope.productSpaceId,
-      apps: [myAppRow('app-lower', 'notes app')],
-    }))
-    appCatalogHook = hookWithCatalog(enterpriseCatalogWith([]))
-    render(homeTree(enterpriseSpace()))
-    await waitFor(() => expect(screen.getByTestId('home-apps-strip-item-app-lower')).toBeTruthy())
-    // The strip item's tile: the accent-soft span wrapping the letter span.
-    const letter = screen.getByTestId('home-apps-strip-item-app-lower')
-      .querySelector('.text-\\[17px\\]')
-    expect(letter?.textContent).toBe('N')
-  })
-})
-
-describe('U4 展开视图回归：确认对话框', () => {
-  it('发布/删除确认对话框在展开态可开（取消不落地）', async () => {
+  it('发布确认对话框从卡片按钮开（取消不落地）；删除走「…」菜单 + 确认（M-02）', async () => {
     myAppsList.mockImplementation(async (scope: { productSpaceId: string }) => ({
       contractVersion: MYAPPS_CONTRACT,
       productSpaceId: scope.productSpaceId,
@@ -775,10 +976,12 @@ describe('U4 展开视图回归：确认对话框', () => {
     }))
     appCatalogHook = hookWithCatalog(enterpriseCatalogWith([workApp('shared-1', 'Shared App', 0)]))
     render(homeTree(enterpriseSpace()))
-    await expandAppsDirectory()
-    await waitFor(() => expect(screen.getAllByTestId('home-myapp-card')).toHaveLength(2))
+    await waitFor(() => expect(screen.getByTestId('home-myapp-card-app-2')).toBeTruthy())
+    // The published row left the section (it lives in the strip/list now).
+    expect(screen.queryByTestId('home-myapp-card-app-1')).toBeNull()
+    expect(screen.getByTestId('home-my-apps-count').textContent).toBe('1')
 
-    // Publish confirm: staged on the row action, dismissed without RPC.
+    // Publish confirm: staged on the card action, dismissed without RPC.
     fireEvent.click(screen.getByTestId('home-myapp-publish-app-2'))
     expect(screen.getByTestId('home-myapp-publish-confirm-title').textContent).toContain('Canvas Two')
     fireEvent.click(screen.getByTestId('home-myapp-publish-confirm-cancel'))
@@ -786,49 +989,37 @@ describe('U4 展开视图回归：确认对话框', () => {
       if (screen.queryByTestId('home-myapp-publish-confirm-title')) throw new Error('dialog not closed')
     })
 
-    // Delete confirm: same expanded-view posture.
-    fireEvent.click(screen.getByTestId('home-myapp-delete-app-2'))
+    // Delete: the hover menu holds ONLY the delete entry; confirm opens the
+    // dialog (unpublished copy: 之后无法再打开), cancel stages nothing.
+    fireEvent.click(screen.getByTestId('home-myapp-menu-app-2'))
+    const deleteItem = await waitFor(() => screen.getByTestId('home-myapp-menu-delete-app-2'))
+    expect(deleteItem.textContent).toBe(i18n.t('poo205.myApps.deleteConfirmAction'))
+    fireEvent.click(deleteItem)
     expect(screen.getByTestId('home-myapp-delete-confirm-title').textContent).toContain('Canvas Two')
+    const body = screen.getByTestId('home-myapp-delete-confirm-body')
+    expect(body.textContent).toBe(i18n.t('poo205.myApps.deleteConfirmBody'))
     fireEvent.click(screen.getByTestId('home-myapp-delete-confirm-cancel'))
     await waitFor(() => {
       if (screen.queryByTestId('home-myapp-delete-confirm-title')) throw new Error('dialog not closed')
     })
   })
 
-  it('卸载确认对话框在展开态可开（已安装的目录行携带卸载入口）', async () => {
-    const installed = workApp('uninstall-1', 'Installed App', 0)
-    appCatalogHook = hookWithCatalog(enterpriseCatalogWith([installed]), {
-      getInstallState: (target: CatalogApp) => target.id === 'uninstall-1'
-        ? {
-            app: {
-              accountId: ACCOUNT_ID,
-              productSpaceId: ORG_ID,
-              catalogRevision: 'rev-1',
-              catalogEntryId: installed.catalogEntryId!,
-              artifactInstanceId: installed.artifactInstanceId!,
-              versionId: 'version-1',
-              version: '1.0.0',
-            },
-            state: 'installed' as const,
-            currentVersion: '1.0.0',
-          }
-        : undefined,
-    })
+  it('本机行「…」菜单同样只有删除，确认后走 TabShell removeApp（Q10-B 按未发布处理）', async () => {
+    installedApps = [{ id: 'gen-ui-app-del', name: 'Local Canvas' }]
+    appCatalogHook = hookWithCatalog(enterpriseCatalogWith([workApp('shared-1', 'Shared App', 0)]))
     render(homeTree(enterpriseSpace()))
-    await expandAppsDirectory()
-    await waitFor(() => expect(screen.getByTestId('home-directory-app')).toBeTruthy())
-    fireEvent.click(screen.getByTestId(`home-directory-uninstall-${dirKeyFor(installed)}`))
-    const dialog = await waitFor(() => {
-      const node = screen.getByRole('dialog')
-      if (!node) throw new Error('uninstall dialog pending')
-      return node
-    })
-    expect(dialog.textContent).toContain(i18n.t('homeApps.uninstall.title', { name: 'Installed App' }))
-    // Cancel stages nothing.
-    fireEvent.click(within(dialog).getByText(i18n.t('common.cancel')))
+    await waitFor(() => expect(screen.getByTestId('home-myapp-local-gen-ui-app-del')).toBeTruthy())
+
+    fireEvent.click(screen.getByTestId('home-myapp-menu-local-gen-ui-app-del'))
+    const deleteItem = await waitFor(() => screen.getByTestId('home-myapp-menu-delete-local-gen-ui-app-del'))
+    fireEvent.click(deleteItem)
+    expect(screen.getByTestId('home-myapp-delete-confirm-title').textContent).toContain('Local Canvas')
+    fireEvent.click(screen.getByTestId('home-myapp-delete-confirm-cancel'))
     await waitFor(() => {
-      if (screen.queryByRole('dialog')) throw new Error('dialog not closed')
+      if (screen.queryByTestId('home-myapp-delete-confirm-title')) throw new Error('dialog not closed')
     })
+    // (The confirm action itself routes through TabShell removeApp — covered
+    // by the myapps-local-items suite's interaction pass.)
   })
 })
 
@@ -902,7 +1093,7 @@ describe('POO-430 Fix-A（审查修复）— 默认视图四条死路的出口',
     expect(screen.queryByTestId('home-apps-strip-empty')).toBeNull()
     fireEvent.click(screen.getByTestId('home-apps-open-all'))
 
-    // The expanded view carries the partition's own error face + retry.
+    // The expanded view carries the section's own error face + retry.
     const errorFace = await waitFor(() => screen.getByTestId('home-my-apps-error'))
     expect(errorFace.textContent).toContain(i18n.t('poo205.myApps.loadFailed'))
     const listCallsBefore = myAppsList.mock.calls.length
@@ -910,22 +1101,20 @@ describe('POO-430 Fix-A（审查修复）— 默认视图四条死路的出口',
     await waitFor(() => expect(myAppsList.mock.calls.length).toBeGreaterThan(listCallsBefore))
   })
 
-  it('(d) signed-out（productSpace=null）+ 本机应用 → strip 渲染「我的」分组、点击可打开', async () => {
+  it('(d) signed-out（productSpace=null）+ 本机应用 → 「我做的应用」区块保留本机行、点击可打开', async () => {
     installedApps = [{ id: 'gen-ui-app-signout', name: 'Signed Out Canvas' }]
     appCatalogHook = signedOutCatalogHook()
     render(signedOutHomeTree())
     await waitFor(() => expect(screen.getByTestId('home-apps-title')).toBeTruthy())
 
-    // The strip is alive WITHOUT any space catalog: the「我的」group carries
-    // the device-local row (the POO-340 promise — signed-out homes keep
-    // their local re-open entry); the space group is naturally empty.
-    expect(screen.getByTestId('home-apps-strip-mine-label').textContent).toBe(i18n.t('home.apps.mineGroup'))
-    expect(screen.getByTestId('home-apps-strip-item-gen-ui-app-signout')).toBeTruthy()
+    // The 我做的应用 section is alive WITHOUT any space catalog: the
+    // device-local row keeps its re-open entry (the POO-340 promise).
+    expect(screen.getByTestId('home-myapp-local-gen-ui-app-signout')).toBeTruthy()
     expect(screen.getByTestId('home-apps-open-all')).toBeTruthy()
     expect(screen.queryByTestId('home-apps-strip-empty')).toBeNull()
 
     // The row opens through the SAME TabShell path.
-    fireEvent.click(screen.getByTestId('home-apps-strip-item-gen-ui-app-signout'))
+    fireEvent.click(screen.getByTestId('home-myapp-local-gen-ui-app-signout'))
     await waitFor(() => {
       expect(openApp).toHaveBeenCalledWith(expect.objectContaining({ id: 'gen-ui-app-signout' }))
     })

@@ -211,9 +211,12 @@ function cardKeyActivation(event: { key: string; preventDefault(): void; target:
  * triggers the card open. `disabledTitle` renders the honest non-launchable
  * look over the same fail-closed open gate.
  */
-export function HomeAppMidCard({ model, testId, onOpen, disabledTitle, actions, ariaBusy }: {
+export function HomeAppMidCard({ model, testId, identityKey, onOpen, disabledTitle, actions, ariaBusy }: {
   model: HomeAppCardModel
   testId: string
+  /** The directory row's stable UI identity (never folded into the test id);
+   * absent for connector/own rows. */
+  identityKey?: string
   onOpen: () => void
   disabledTitle?: string | null
   actions?: ReactNode
@@ -223,6 +226,7 @@ export function HomeAppMidCard({ model, testId, onOpen, disabledTitle, actions, 
   return (
     <article
       data-testid={testId}
+      data-identity-key={identityKey}
       role="button"
       tabIndex={0}
       aria-label={model.name}

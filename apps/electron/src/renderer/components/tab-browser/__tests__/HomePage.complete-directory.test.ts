@@ -605,7 +605,7 @@ describe('HomePage circles navigation (P70-HOME-02 × N1)', () => {
   }
 
   for (const state of ['entitled', 'not_entitled', 'unknown'] as const) {
-    it(`R4FIX-02 actual Home open button consumes ${state} rather than recent history`, async () => {
+    it(`R4FIX-02 actual Home list placement consumes ${state} rather than recent history`, async () => {
       const { currentEntitlementFixture, memberMembershipWireFixture, CURRENT_CIRCLE_ID } = await import('../../../../../../../packages/shared/src/admin/__tests__/fixtures/current-entitlement')
       const { parseMemberMembershipsResponse } = await import('@polo-ai/shared/admin/member-circles')
       const { MemberCircleResourceProvider } = await import('@/context/MemberCircleResourceContext')
@@ -622,8 +622,7 @@ describe('HomePage circles navigation (P70-HOME-02 × N1)', () => {
       stubCatalogEntries = [{ kind: 'app', catalogEntryId: 'r4-current', artifactInstanceId: 'artifact-r4-current', version: { versionId: 'r4-version', version: '1.0.0' }, name: 'Current App', description: '', availability: 'available', deliveryMode: 'remote_url', remoteUrl: 'https://current.example.com', sources: [{ kind: 'creator_circle', circleId: CURRENT_CIRCLE_ID, name: 'Current Circle' }] }]
       // POO-430 U4: the personal strip carries only the「我的」group (empty
       // here) — seed a device-local app so「全部应用」exists, expand, then
-      // drop the seed again so the assertion below sees the ONE grid card's
-      // Open button.
+      // drop the seed again so the assertion below sees the ONE list row.
       installedApps = [{ ...EXPAND_SEED_APP }]
       const view = render(createElement(MemberCircleResourceProvider, { resource: resource as unknown as import('@/context/MemberCircleResourceContext').MemberCirclesResource, children: personalHomeTree() }))
       await expandAppsDirectory()
@@ -633,8 +632,20 @@ describe('HomePage circles navigation (P70-HOME-02 × N1)', () => {
         installedApps = [...BUILTIN_APP_DEFINITIONS]
         view.rerender(createElement(MemberCircleResourceProvider, { resource: resource as unknown as import('@/context/MemberCircleResourceContext').MemberCirclesResource, children: personalHomeTree() }))
       })
-      await waitFor(() => expect(screen.getAllByTestId('home-directory-app')).toHaveLength(1))
-      expect((screen.getByRole('button', { name: i18n.t('common.open') }) as HTMLButtonElement).disabled).toBe(state !== 'entitled')
+      if (state === 'entitled') {
+        // POO-538 (D4): an ENTITLED row is launchable → it holds a grid card
+        // and never lands in the unavailable section.
+        await waitFor(() => expect(screen.getAllByTestId('home-directory-app')).toHaveLength(1))
+        expect(screen.queryByTestId('home-apps-unavailable-section')).toBeNull()
+      } else {
+        // A row whose entitlement is gone is NOT launchable → it leaves the
+        // grid (and the strip) for the unavailable section (D5/S-05), with
+        // its reason and no open control — never a stale launchable card.
+        await waitFor(() => expect(screen.getByTestId('home-apps-unavailable-section')).toBeTruthy())
+        expect(screen.queryByTestId('home-directory-app')).toBeNull()
+        expect(screen.getByTestId('home-apps-unavailable-section').textContent)
+          .toContain(i18n.t('poo70.h3.home.sourceLostReason'))
+      }
       expect(openApp).not.toHaveBeenCalled()
     })
   }
@@ -728,16 +739,16 @@ describe('HomePage circles navigation (P70-HOME-02 × N1)', () => {
         ),
       },
     ))
-    // POO-430 U4: the blocked row renders in the expanded directory.
+    // POO-538 (D5/S-05): the withdrawn row is NOT launchable — it leaves the
+    // grid for the bottom single-column section, with the reason and no open
+    // control.
     await expandAppsDirectory()
     await waitFor(() => {
-      expect(screen.getAllByTestId('home-directory-app')).toHaveLength(1)
+      expect(screen.getByTestId('home-apps-unavailable-section')).toBeTruthy()
     })
-    expect(screen.getByTestId('home-directory-app').getAttribute('data-open-disabled'))
-      .toBe('true')
-    expect((screen.getByRole('button', { name: i18n.t('common.open') }) as HTMLButtonElement).disabled)
-      .toBe(true)
-    expect(screen.getByText(i18n.t('homeApps.errors.unavailable'))).toBeTruthy()
+    expect(screen.queryByTestId('home-directory-app')).toBeNull()
+    expect(screen.getByTestId('home-apps-unavailable-section').textContent)
+      .toContain(i18n.t('homeApps.errors.unavailable'))
     view.unmount()
   })
 
@@ -802,11 +813,17 @@ describe('HomePage circles navigation (P70-HOME-02 × N1)', () => {
     await waitFor(() => {
       expect(storePublish).toHaveBeenCalled()
     })
-    // Recompute the directory during this visit without moving the opened
-    // card. The successful usage becomes visible only on the next visit.
-    fireEvent.change(screen.getByTestId('home-directory-source'), { target: { value: 'catalog:Organization A' } })
-    expect(screen.getAllByTestId('home-directory-app').map(card => card.querySelector('h3')?.textContent))
-      .toEqual(['Alpha App', 'Usage App'])
+    // POO-538: the toolbar (the old in-visit recompute lever here) renders
+    // only past 9 apps, so this visit's recompute collapses and re-expands
+    // instead — the opened card must not move. The successful usage becomes
+    // visible only on the next visit.
+    fireEvent.click(screen.getByTestId('home-apps-collapse'))
+    await waitFor(() => expect(screen.getByTestId('home-apps-open-all')).toBeTruthy())
+    fireEvent.click(screen.getByTestId('home-apps-open-all'))
+    await waitFor(() => {
+      expect(screen.getAllByTestId('home-directory-app').map(card => card.querySelector('h3')?.textContent))
+        .toEqual(['Alpha App', 'Usage App'])
+    })
     view.unmount()
 
     // REAL remount: the record was persisted, the cache re-reads it.

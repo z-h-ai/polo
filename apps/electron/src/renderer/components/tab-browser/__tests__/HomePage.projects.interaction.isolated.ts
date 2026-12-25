@@ -1694,12 +1694,17 @@ describe('HomePage 个人首页文案与卡片 (POO-269 UI-2b, D12)', () => {
     expect(screen.queryByTestId('home-projects-hint')).toBeNull()
     // POO-430 U2: the hero lead is GONE — the greeting h1 replaced it.
     expect(screen.getByTestId('home-quick-access-section').textContent).not.toContain('把资料放进项目，随时开聊。')
-    // 「我的应用」副标题（个人不带发布分句）。
+    // POO-538 (D6): the 「我做的应用」 section carries title + count only —
+    // the old subtitle (with or without the publish clause) is retired; with
+    // no unpublished rows the section stays hidden entirely (M-04).
     await waitFor(() => expect(screen.getByTestId('home-apps-open-all')).toBeTruthy())
     fireEvent.click(screen.getByTestId('home-apps-open-all'))
-    await waitFor(() => expect(screen.getByTestId('home-my-apps')).toBeTruthy())
-    expect(screen.getByTestId('home-my-apps').textContent).toContain('你在对话里做出来的应用。')
-    expect(screen.getByTestId('home-my-apps').textContent).not.toContain('发布后空间成员可见')
+    await waitFor(() => expect(screen.getByTestId('home-all-apps-title')).toBeTruthy())
+    // The seeded device-local row keeps the section alive (treated as
+    // unpublished per Q10-B) — title + count, NO subtitle copy either way.
+    expect(screen.getByTestId('home-my-apps-title').textContent).toBe('我做的应用')
+    expect(screen.queryByText('你在对话里做出来的应用。')).toBeNull()
+    expect(screen.queryByText('发布后空间成员可见')).toBeNull()
   })
 
   it('个人空间：项目卡无角色徽标与人数；企业同夹具对照：标题、说明、徽标与人数保持生产形态', async () => {

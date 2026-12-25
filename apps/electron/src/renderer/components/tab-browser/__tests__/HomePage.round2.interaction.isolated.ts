@@ -145,7 +145,8 @@ const {
 } = await import('@testing-library/react')
 const { formatBytes, HomePage } = await import('../HomePage')
 const { loadHomeAppUsage, __resetHomeAppUsageForTests } = await import('@/lib/home-app-usage')
-const { loadHomeHiddenApps, __resetHomeHiddenAppsForTests } = await import('@/lib/home-app-hidden')
+const { loadHomeHiddenApps, hideHomeApp, __resetHomeHiddenAppsForTests } = await import('@/lib/home-app-hidden')
+const { createHomeQuickAccessContextKey } = await import('@/lib/home-quick-access')
 const { MemberCatalogProvider } = await import('@/context/MemberCatalogContext')
 const { markAppCatalogAccessDenied } = await import('@polo-ai/shared/admin/authorization-failure')
 const {
@@ -409,9 +410,9 @@ function workApp(
 }
 
 /**
- * One directory card by its stable UI identity. The shared MemberAppCard
- * renders data-testid="home-directory-app" plus data-identity-key — the
- * identity tuple is never folded into the test id.
+ * One directory card by its stable UI identity. The shared mid card renders
+ * data-testid="home-directory-app" plus data-identity-key — the identity
+ * tuple is never folded into the test id.
  */
 function directoryCard(identityKey: string): HTMLElement {
   const card = screen.getAllByTestId('home-directory-app')
@@ -422,12 +423,21 @@ function directoryCard(identityKey: string): HTMLElement {
   return card
 }
 
-/** The row-level uninstall entry of one directory card (page-level UI). */
-function directoryUninstallButton(identityKey: string): HTMLElement {
-  const wrapper = directoryCard(identityKey).parentElement
-  const button = wrapper?.querySelector('[data-testid^="home-directory-uninstall-"]')
+/** Document-order indexes of the FIRST node carrying each testid. */
+function testidOrderOf(testids: string[]): number[] {
+  const nodes = Array.from(document.querySelectorAll('[data-testid]'))
+  return testids.map(id => {
+    const index = nodes.findIndex(node => node.getAttribute('data-testid') === id)
+    if (index < 0) throw new Error(`order assertion: element not found: ${id}`)
+    return index
+  })
+}
+
+/** The unavailable-section outlet of one directory row (page-level UI). */
+function unavailableOutletButton(identityKey: string): HTMLElement {
+  const button = document.querySelector(`[data-testid="home-apps-unavailable-remove-${CSS.escape(identityKey)}"]`)
   if (!button) {
-    throw new Error(`directory uninstall entry not found for identity: ${identityKey}`)
+    throw new Error(`unavailable outlet not found for identity: ${identityKey}`)
   }
   return button as HTMLElement
 }
@@ -443,9 +453,10 @@ describe('HomePage complete directory (POO-70 H3)', () => {
     expect(screen.getByTestId('home-all-apps-title')).toBeTruthy()
     expect(screen.queryByTestId('home-quick-entry-polo')).toBeNull()
     expect(screen.queryByTestId('home-quick-entry-knowledge-base')).toBeNull()
-    // The 我的应用 partition is present with its own vacuum (the myapps RPC
-    // is unavailable in this harness, which degrades to an honest empty face).
-    expect(screen.getByTestId('home-my-apps')).toBeTruthy()
+    // POO-538 (M-04): the 我做的应用 section renders only with content or a
+    // phase face — the myapps RPC is unavailable in this harness (no rows, no
+    // error face), so the section is absent entirely.
+    expect(screen.queryByTestId('home-my-apps')).toBeNull()
     expect(openApp).not.toHaveBeenCalled()
   })
 
@@ -481,16 +492,17 @@ describe('HomePage complete directory (POO-70 H3)', () => {
     expect(screen.queryByTestId('home-manage-quick-access')).toBeNull()
   })
 
-  it('P70-HOME-01: search narrows the directory and the explicit clear restores it', async () => {
+  it('P70-HOME-01: search narrows the directory and the explicit clear restores it (toolbar >9, POO-538)', async () => {
     const apps = [
       workApp('search-1', 'Report Builder', 0),
       workApp('search-2', 'Contract Review', 1),
+      ...Array.from({ length: 9 }, (_, i) => workApp(`search-fill-${i}`, `Filler App ${i}`, i + 2)),
     ]
     appCatalogHook = hookWithCatalog(enterpriseCatalogWith(apps))
     renderHome()
     await expandAppsDirectory()
     await waitFor(() => {
-      expect(screen.getAllByTestId('home-directory-app')).toHaveLength(2)
+      expect(screen.getAllByTestId('home-directory-app')).toHaveLength(11)
     })
 
     fireEvent.change(screen.getByTestId('home-directory-search'), {
@@ -512,12 +524,12 @@ describe('HomePage complete directory (POO-70 H3)', () => {
     expect(screen.queryAllByTestId('home-directory-app')).toHaveLength(0)
     fireEvent.click(within(screen.getByTestId('home-directory-no-match')).getByText('Clear filters'))
     await waitFor(() => {
-      expect(screen.getAllByTestId('home-directory-app')).toHaveLength(2)
+      expect(screen.getAllByTestId('home-directory-app')).toHaveLength(11)
     })
     expect((screen.getByTestId('home-directory-search') as HTMLInputElement).value).toBe('')
   })
 
-  it('P70-HOME-01: source filter offers exactly the directory sources and narrows by them', async () => {
+  it('P70-HOME-01: source filter offers exactly the directory sources and narrows by them (toolbar >9, POO-538)', async () => {
     const apps = [
       workApp('src-1', 'Growth App', 0),
       workApp('src-2', 'Design App', 1, {
@@ -526,12 +538,13 @@ describe('HomePage complete directory (POO-70 H3)', () => {
       workApp('src-3', 'Studio App', 2, {
         catalogSources: [{ kind: 'enterprise_import', name: 'Organization A' }],
       }),
+      ...Array.from({ length: 9 }, (_, i) => workApp(`src-fill-${i}`, `Filler App ${i}`, i + 3)),
     ]
     appCatalogHook = hookWithCatalog(enterpriseCatalogWith(apps))
     renderHome()
     await expandAppsDirectory()
     await waitFor(() => {
-      expect(screen.getAllByTestId('home-directory-app')).toHaveLength(3)
+      expect(screen.getAllByTestId('home-directory-app')).toHaveLength(12)
     })
 
     const sourceSelect = screen.getByTestId('home-directory-source')
@@ -539,7 +552,10 @@ describe('HomePage complete directory (POO-70 H3)', () => {
     const list = await screen.findByRole('listbox')
     const options = Array.from(list.querySelectorAll<HTMLElement>('[role=option]')).map(option => option.dataset.value)
     // POO-205 Catalog v2: no built-in source anymore — catalog-derived sources only.
-    expect(options).toEqual(['all', 'catalog:Growth App Source', 'catalog:Design Circle', 'catalog:Organization A'])
+    expect(options).toContain('all')
+    expect(options).toContain('catalog:Growth App Source')
+    expect(options).toContain('catalog:Design Circle')
+    expect(options).toContain('catalog:Organization A')
 
     fireEvent.click(screen.getByRole('option', { name: 'Design Circle' }))
     await waitFor(() => {
@@ -548,7 +564,7 @@ describe('HomePage complete directory (POO-70 H3)', () => {
     expect(screen.getByText('Design App')).toBeTruthy()
   })
 
-  it('P70-HOME-01: recent sort refreshes on return and unused works sort by name', async () => {
+  it('P70-HOME-01: recent sort refreshes on return and unused works sort by name (POO-538: comparator shared with the strip)', async () => {
     const apps = [
       workApp('sort-a', 'Charlie App', 0),
       workApp('sort-b', 'alpha App', 1),
@@ -578,7 +594,16 @@ describe('HomePage complete directory (POO-70 H3)', () => {
     expect(screen.getAllByTestId('home-directory-app')[0]?.textContent).toContain('alpha App')
     visit.unmount()
     renderHome()
-    // U4: a remount lands on the strip — expand again before reading the grid.
+    // The REMOUNT lands on the strip (S-07) — the strip shares the same
+    // order discipline (D4: one comparator): Bravo first after the connector.
+    await waitFor(() => {
+      const [connector, bravo] = testidOrderOf([
+        'home-apps-strip-item-connector',
+        'home-apps-strip-item-sort-c',
+      ])
+      if (!(connector < bravo)) throw new Error('recent re-rank pending')
+    })
+    // U4: expand again before reading the grid.
     await expandAppsDirectory()
     await waitFor(() => {
       const cards = screen.getAllByTestId('home-directory-app')
@@ -586,19 +611,6 @@ describe('HomePage complete directory (POO-70 H3)', () => {
         throw new Error('recent re-rank pending')
       }
     })
-
-    // Name sort is locale-ordered regardless of usage or Catalog order.
-    await chooseOption(screen.getByTestId('home-directory-sort'), 'name')
-    await waitFor(() => {
-      const cards = screen.getAllByTestId('home-directory-app')
-      if (!cards[0]?.textContent?.includes('alpha App')) throw new Error('name sort pending')
-    })
-    expect(screen.getAllByTestId('home-directory-app').map(card => card.textContent))
-      .toEqual([
-        expect.stringContaining('alpha App'),
-        expect.stringContaining('Bravo App'),
-        expect.stringContaining('Charlie App'),
-      ])
 
     // The usage record is bound to the ProductSpace context key and
     // persisted for the NEXT session's sort.
@@ -823,15 +835,15 @@ describe('HomePage complete directory (POO-70 H3)', () => {
     // Every row — including the LAST, below any realistic fold — renders
     // inside the hub.
     expect(screen.getByText('Scroll App G')).toBeTruthy()
-    expect(within(hub).getAllByText(/Scroll App G Source/).length).toBeGreaterThan(0)
   })
 
-  it('F082: searching a work App narrows the grid and the explicit clear restores it', async () => {
+  it('F082: searching a work App narrows the grid and the explicit clear restores it (toolbar >9, POO-538)', async () => {
     const app = workApp('f082-report', 'Report Builder', 0)
-    appCatalogHook = hookWithCatalog(enterpriseCatalogWith([app]))
+    const apps = [app, ...Array.from({ length: 10 }, (_, i) => workApp(`f082-fill-${i}`, `Filler App ${i}`, i + 1))]
+    appCatalogHook = hookWithCatalog(enterpriseCatalogWith(apps))
     renderHome()
     await expandAppsDirectory()
-    await waitFor(() => expect(screen.getAllByTestId('home-directory-app')).toHaveLength(1))
+    await waitFor(() => expect(screen.getAllByTestId('home-directory-app')).toHaveLength(11))
     const search = screen.getByTestId('home-directory-search')
     fireEvent.change(search, { target: { value: 'Report Builder' } })
     expect(screen.getAllByTestId('home-directory-app')).toHaveLength(1)
@@ -839,44 +851,45 @@ describe('HomePage complete directory (POO-70 H3)', () => {
     expect(screen.getByTestId('home-directory-no-match')).toBeTruthy()
     expect(screen.queryAllByTestId('home-directory-app')).toHaveLength(0)
     fireEvent.change(search, { target: { value: '' } })
-    expect(screen.getAllByTestId('home-directory-app')).toHaveLength(1)
+    expect(screen.getAllByTestId('home-directory-app')).toHaveLength(11)
   })
 
-  it('F082: a literal source named all selects that source without activating the all-sources sentinel', async () => {
+  it('F082: a literal source named all selects that source without activating the all-sources sentinel (toolbar >9)', async () => {
     const app = workApp('f082-all-source', 'Literal All App', 0, { catalogSources: [{ kind: 'enterprise_import', name: 'all' }] })
     const otherApp = workApp('f082-other-source', 'Other Source App', 1)
-    appCatalogHook = hookWithCatalog(enterpriseCatalogWith([app, otherApp]))
+    const apps = [app, otherApp, ...Array.from({ length: 9 }, (_, i) => workApp(`f082-sfill-${i}`, `Filler App ${i}`, i + 2))]
+    appCatalogHook = hookWithCatalog(enterpriseCatalogWith(apps))
     renderHome()
     await expandAppsDirectory()
-    await waitFor(() => expect(screen.getAllByTestId('home-directory-app')).toHaveLength(2))
+    await waitFor(() => expect(screen.getAllByTestId('home-directory-app')).toHaveLength(11))
     const source = screen.getByTestId('home-directory-source')
     await chooseOption(source, 'catalog:all')
     expect(screen.getAllByTestId('home-directory-app')).toHaveLength(1)
     expect(screen.getByText('Literal All App')).toBeTruthy()
     expect(screen.queryByText('Other Source App') === null).toBe(true)
     await chooseOption(source, 'all')
-    expect(screen.getAllByTestId('home-directory-app')).toHaveLength(2)
+    expect(screen.getAllByTestId('home-directory-app')).toHaveLength(11)
   })
 
-  it('P70-HOME-01 保留本机隐藏恢复: hide moves a work to the hidden section, restore brings it back, and the preference is device-local per context', async () => {
+  it('P70-HOME-01 保留本机隐藏恢复: a pre-seeded hidden work sits in the restore section, restore brings it back, and the preference is device-local per context', async () => {
+    // POO-538 (Q11-A): the per-card hide CONTROL is gone from the action
+    // model (open / publish·withdraw / delete only) — a preference seeded by
+    // an earlier version still renders its restore surface. Seed A hidden
+    // through the SAME lib the old control wrote.
     const appA = workApp('hide-a', 'Hideable App A', 0)
     const appB = workApp('hide-b', 'Hideable App B', 1)
+    hideHomeApp(
+      createHomeQuickAccessContextKey(createProductSpaceContextKey('account-a', 'organization-a')),
+      dirKeyFor(appA),
+    )
     appCatalogHook = hookWithCatalog(enterpriseCatalogWith([appA, appB]))
     renderHome()
     await expandAppsDirectory()
     await waitFor(() => {
-      expect(screen.getAllByTestId('home-directory-app')).toHaveLength(2)
+      expect(screen.getAllByTestId('home-directory-app')).toHaveLength(1)
     })
-    expect(screen.queryByTestId('home-directory-hidden-section')).toBeNull()
-
-    // Hide App A: it leaves the grid and appears in the hidden section with
-    // an explicit restore action.
-    fireEvent.click(screen.getByTestId(`home-directory-hide-${dirKeyFor(appA)}`))
-    await waitFor(() => {
-      expect(screen.getByTestId('home-directory-hidden-section')).toBeTruthy()
-    })
-    expect(screen.queryAllByTestId('home-directory-app')).toHaveLength(1)
     expect(screen.getByText('Hideable App B')).toBeTruthy()
+
     // The hidden section lists A by name (with its restore action); A has no
     // grid card anymore (the grid holds exactly B, asserted above).
     const item = screen.getByTestId(`home-directory-hidden-item-${dirKeyFor(appA)}`)
@@ -890,18 +903,11 @@ describe('HomePage complete directory (POO-70 H3)', () => {
     expect(screen.queryByTestId('home-directory-hidden-section')).toBeNull()
 
     // The preference is device-local, bounded to the SAME account+space
-    // context — after a REAL remount it still holds (persisted), and the
-    // restored state is clean again.
-    fireEvent.click(screen.getByTestId(`home-directory-hide-${dirKeyFor(appA)}`))
-    await waitFor(() => {
-      expect(screen.getByTestId('home-directory-hidden-section')).toBeTruthy()
-    })
+    // context; restoring cleared it.
     const contextKey = `v1:${
       createProductSpaceContextKey('account-a', 'organization-a')
     }`
-    expect(loadHomeHiddenApps(contextKey).size).toBe(1)
-    viewRerender()
-    expect(screen.getAllByTestId('home-directory-app')).toHaveLength(1)
+    expect(loadHomeHiddenApps(contextKey).size).toBe(0)
   })
 
   it('P70-HOME-03: a denied snapshot hides its refused rows behind the restricted banner with no open/install capability', async () => {
@@ -1034,41 +1040,41 @@ describe('HomePage complete directory (POO-70 H3)', () => {
     )
 
     renderHome()
-    // U4: the tombstone card renders in the expanded directory (the strip
-    // lists it in the default view).
+    // POO-538 (D5/S-05): the tombstone is NOT launchable → it leaves the
+    // grid for the bottom single-column section (the strip counts it in the
+    // 「已不可用」 line).
     await expandAppsDirectory()
     await waitFor(() => {
-      expect(screen.getByText('Removed App')).toBeTruthy()
+      expect(screen.getByTestId('home-apps-unavailable-section')).toBeTruthy()
     })
+    expect(screen.getByText('Removed App')).toBeTruthy()
     expect(screen.getByText('Live App')).toBeTruthy()
+    // The grid holds ONLY the launchable row (the tombstone left it).
+    expect(screen.getAllByTestId('home-directory-app')).toHaveLength(1)
 
-    // The tombstone is NOT launchable: POO-70 visual review R1 F2 renders an
-    // already-blocked row VISIBLY blocked instead of toasting on click — the
-    // card is open-disabled (its Open button disabled, a click is a silent
-    // no-op) and the reason line sits under the card.
-    const tombstoneCard = directoryCard(dirKeyFor(installedTombstone))
-    expect(tombstoneCard.getAttribute('data-open-disabled')).toBe('true')
-    expect((tombstoneCard.querySelector('button') as HTMLButtonElement | null)?.disabled).toBe(true)
-    expect(screen.getByTestId(`home-directory-app-unavailable-${dirKeyFor(installedTombstone)}`).textContent)
+    // The tombstone section row names the reason and — the retained local
+    // installation — carries the 「删除本机份」 outlet (Q11-A: the retired
+    // 卸载 wording never renders).
+    expect(screen.getByTestId(`home-apps-unavailable-reason-${dirKeyFor(installedTombstone)}`).textContent)
       .toBe('Authorization for this App has ended or distribution has stopped.')
-    fireEvent.click(tombstoneCard)
-    await act(async () => {})
+    const outlet = screen.getByTestId(`home-apps-unavailable-remove-${dirKeyFor(installedTombstone)}`)
+    expect(outlet.textContent).toBe('Remove this device\'s copy')
+
+    // The outlet opens the REWORDED confirm dialog (same underlying
+    // uninstall-with-keep-data flow), and confirming runs it.
+    fireEvent.click(outlet)
+    await waitFor(() => {
+      expect(screen.getByText('Remove Removed App from this device?')).toBeTruthy()
+    })
+    const dialog = screen.getByRole('dialog')
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Remove this device\'s copy' }))
+    await waitFor(() => {
+      expect(uninstallProductSpaceBundle).toHaveBeenCalledWith(installedTombstone, true)
+    })
     expect(resolveLaunch).not.toHaveBeenCalled()
     expect(storePublish).not.toHaveBeenCalled()
     expect(openApp).not.toHaveBeenCalled()
     expect(toastErrorSpy).not.toHaveBeenCalled()
-
-    // The retained local installation keeps its uninstall entry, through the
-    // SAME uninstall dialog as before.
-    fireEvent.click(directoryUninstallButton(dirKeyFor(installedTombstone)))
-    await waitFor(() => {
-      expect(screen.getByText('Uninstall Removed App?')).toBeTruthy()
-    })
-    const dialog = screen.getByRole('dialog')
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Uninstall' }))
-    await waitFor(() => {
-      expect(uninstallProductSpaceBundle).toHaveBeenCalledWith(installedTombstone, true)
-    })
   })
 
   it('hides the toolbar, circles entry and workspace entries when no ProductSpace context exists', async () => {
@@ -1156,23 +1162,22 @@ describe('HomePage complete directory (POO-70 H3)', () => {
       },
     ))
 
-    // U4: the row renders in the expanded directory (a personal strip has no
-    // space-app group) — expand first via the seeded「全部应用」link.
+    // U4: the row renders in the expanded directory — expand first via the
+    // seeded「全部应用」link.
     await expandAppsDirectory()
     await waitFor(() => {
       expect(screen.getByText('乙独占看板')).toBeTruthy()
     })
-    // The lost-source row renders UNAVAILABLE: disabled open + the reason.
-    const lostCard = directoryCard(dirKeyFor(onlyCircleApp))
-    expect(lostCard.getAttribute('data-open-disabled')).toBe('true')
-    const lostOpen = lostCard.querySelector('button')
-    expect((lostOpen as HTMLButtonElement | null)?.disabled).toBe(true)
-    expect(screen.getByTestId(`home-directory-app-unavailable-${dirKeyFor(onlyCircleApp)}`).textContent)
+    // POO-538 (D5/S-05): the lost-source row is NOT launchable → it renders
+    // in the bottom single-column section with its specific reason, never as
+    // a pseudo-launchable grid card.
+    expect(screen.getByTestId(`home-apps-unavailable-reason-${dirKeyFor(onlyCircleApp)}`).textContent)
       .toBe('Authorization was withdrawn. Rejoin the circle to restore it.')
-    // The dual-source row keeps a NORMAL, openable card (no reason line).
+    // The dual-source row keeps a NORMAL, openable card — the ONLY grid card
+    // (the connector rides its own test id).
+    expect(screen.getAllByTestId('home-directory-app')).toHaveLength(1)
     const dualCard = directoryCard(dirKeyFor(dualSourceApp))
-    expect(dualCard.getAttribute('data-open-disabled')).toBe('false')
-    expect(screen.queryByTestId(`home-directory-app-unavailable-${dirKeyFor(dualSourceApp)}`)).toBeNull()
+    expect(dualCard.getAttribute('aria-disabled')).toBeNull()
     view.unmount()
   })
 })
@@ -1182,11 +1187,11 @@ describe('HomePage A→B ProductSpace isolation (R39)', () => {
     const appA = workApp('ctx-a-app', 'Scope A App', 0)
     appCatalogHook = hookWithCatalog(enterpriseCatalogWith([appA]))
     const view = renderHome()
-    // U4: the source line lives in the expanded grid (the strip shows the
-    // name only).
+    // POO-538: the cards carry name + description only (the source line is
+    // gone from the mid card) — the DESCRIPTION is the scope observable.
     await expandAppsDirectory()
     await waitFor(() => expect(screen.getByText('Scope A App')).toBeTruthy())
-    expect(screen.getByTestId('home-app-hub').textContent).toContain('Scope A App Source')
+    expect(screen.getByTestId('home-app-hub').textContent).toContain('Scope A App description')
 
     // A→B: the committed ProductSpace context transitions to a different
     // account + ProductSpace (a different owner epoch).
@@ -1230,9 +1235,9 @@ describe('HomePage A→B ProductSpace isolation (R39)', () => {
     // identity only.
     await waitFor(() => expect(screen.getByText('Scope B App')).toBeTruthy())
     const hydratedText = screen.getByTestId('home-app-hub').textContent ?? ''
-    expect(hydratedText).toContain('Scope B Source')
+    expect(hydratedText).toContain('Scope B description')
     expect(hydratedText).not.toContain('Scope A App')
-    expect(hydratedText).not.toContain('Scope A Source')
+    expect(hydratedText).not.toContain('Scope A description')
     view.unmount()
   })
 

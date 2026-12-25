@@ -1818,16 +1818,22 @@ export function HomePage({ onEnterProject }: {
   /** The expanded 全部应用 list (D5): connector + launchable directory rows +
    * published own apps, the toolbar's sort over the SAME comparator. The
    * toolbar's query/source filters apply to the whole list (S-04) — the own
-   * rows match on name/description; a specific source filter passes
-   * directory rows only (an own app's `self` source carries no source label
-   * worth filtering on). */
+   * rows and the connector match on name/description; a specific source
+   * filter passes directory rows only (own and connector rows carry no
+   * catalog source label worth filtering on). Per-ROW unavailability exists
+   * only when the directory can prove facts (ready): a non-ready phase
+   * (offline/denied over cache) keeps its cached rows in the grid under the
+   * phase banner's honest disabled look instead. */
   const allAppsRows = useMemo(() => {
     const rows: HomeAppListRow[] = [
-      connectorRow,
+      ...(connectorRow.name.toLocaleLowerCase().includes(normalizedQuery)
+        || (connectorRow.description ?? '').toLocaleLowerCase().includes(normalizedQuery)
+        ? [connectorRow]
+        : []),
       ...directoryRows.filter(row => {
         const entry = directoryEntryOf(row)
         return entry !== null
-          && !entry.launchBlocked
+          && (phase !== 'ready' || !entry.launchBlocked)
           && homeAppMatchesQuery(entry, normalizedQuery)
           && (sourceFilter === 'all' || (sourceFilter.startsWith('catalog:') && homeAppMatchesSource(entry, sourceFilter.slice('catalog:'.length), { literal: true })))
       }),
@@ -1836,13 +1842,16 @@ export function HomePage({ onEnterProject }: {
         || (row.description ?? '').toLocaleLowerCase().includes(normalizedQuery)),
     ]
     return sortHomeAppCards(withCreatorLines(rows), sortMode, usage)
-  }, [connectorRow, directoryEntryOf, directoryRows, normalizedQuery, ownPublishedRows, sortMode, sourceFilter, usage, withCreatorLines])
+  }, [connectorRow, directoryEntryOf, directoryRows, normalizedQuery, ownPublishedRows, phase, sortMode, sourceFilter, usage, withCreatorLines])
 
   /** The unavailable rows of the FILTERED expanded list (search/source apply;
-   * D5: the list's bottom single-column section). */
+   * D5: the list's bottom single-column section) — per-row facts of a READY
+   * directory only; a phase problem explains itself through its banner. */
   const unavailableVisibleEntries = useMemo(
-    () => visibleEntries.filter(entry => entry.launchBlocked),
-    [visibleEntries],
+    () => (phase === 'ready'
+      ? visibleEntries.filter(entry => entry.launchBlocked)
+      : []),
+    [phase, visibleEntries],
   )
   const launchableVisibleEntries = useMemo(
     () => visibleEntries.filter(entry => !entry.launchBlocked),
@@ -1855,7 +1864,7 @@ export function HomePage({ onEnterProject }: {
   const allAppsTotalCount = 1
     + directoryRows.filter(row => {
       const entry = directoryEntryOf(row)
-      return entry !== null && !entry.launchBlocked
+      return entry !== null && (phase !== 'ready' || !entry.launchBlocked)
     }).length
     + ownPublishedRows.length
   const appsToolbarVisible = allAppsTotalCount > HOME_APPS_TOOLBAR_MIN_APPS
@@ -3185,6 +3194,8 @@ export function HomePage({ onEnterProject }: {
                     key={entry.identityKey}
                     model={row}
                     testId="home-directory-app"
+                    identityKey={entry.identityKey}
+                    disabledTitle={stripUnavailableTitleFor(entry)}
                     ariaBusy={Boolean(memberActions.operationStates[entry.identityKey])}
                     onOpen={() => handleOpenApp(entry)}
                   />
