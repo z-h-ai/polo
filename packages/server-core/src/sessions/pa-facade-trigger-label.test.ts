@@ -126,26 +126,34 @@ describe('PA facade create/update: trigger labelId by NAME (POO-510)', () => {
     setSyncTrustedProductSpaceAccountId(null)
   })
 
-  it('create with a Chinese label NAME → the server receives the resolved label ID', async () => {
-    const result = await facadeFor('trigger-user').create({
-      projectId: 'proj-a',
-      input: { name: '周报', kind: 'triggered', trigger: { event: 'labelAdd', labelId: '已完成' }, instruction: '做周报' },
-    })
+  it('create with a Chinese label NAME → the server receives the resolved label ID, every other field untouched', async () => {
+    const input = { name: '周报', kind: 'triggered', trigger: { event: 'labelAdd', labelId: '已完成' }, instruction: '做周报', enabled: false }
+    const result = await facadeFor('trigger-user').create({ projectId: 'proj-a', input })
     expect(result.ok).toBe(true)
     expect(createCalls).toHaveLength(1)
-    expect((createCalls[0] as { trigger: { labelId: string; event: string } }).trigger).toEqual({
-      event: 'labelAdd',
-      labelId: configuredId,
+    // Full-field equality: ONLY trigger.labelId differs from what was sent.
+    expect(createCalls[0]).toEqual({
+      name: '周报',
+      kind: 'triggered',
+      trigger: { event: 'labelAdd', labelId: configuredId },
+      instruction: '做周报',
+      enabled: false,
     })
   })
 
-  it('create with an exact label ID passes through unchanged', async () => {
-    const result = await facadeFor('trigger-user').create({
-      projectId: 'proj-a',
-      input: { name: '周报', kind: 'triggered', trigger: { event: 'labelAdd', labelId: configuredId }, instruction: '做周报' },
-    })
+  it('create with an exact label ID passes through unchanged (full-field equality)', async () => {
+    const input = { name: '周报', kind: 'triggered', trigger: { event: 'labelAdd', labelId: configuredId }, instruction: '做周报', enabled: false }
+    const result = await facadeFor('trigger-user').create({ projectId: 'proj-a', input })
     expect(result.ok).toBe(true)
-    expect((createCalls[0] as { trigger: { labelId: string } }).trigger.labelId).toBe(configuredId)
+    expect(createCalls[0]).toEqual(input)
+  })
+
+  it('event=sessionStatus trigger passes through VERBATIM (deep-equal input to the server)', async () => {
+    const input = { name: '周报', kind: 'triggered', trigger: { event: 'sessionStatus', status: 'done' }, instruction: '做周报', enabled: false }
+    const result = await facadeFor('trigger-user').create({ projectId: 'proj-a', input })
+    expect(result.ok).toBe(true)
+    expect(createCalls).toHaveLength(1)
+    expect(createCalls[0]).toEqual(input)
   })
 
   it('create with an unknown name fails LOCALLY with the available-label list — server never called', async () => {
@@ -159,16 +167,67 @@ describe('PA facade create/update: trigger labelId by NAME (POO-510)', () => {
     expect(createCalls).toHaveLength(0)
   })
 
-  it('update trigger by NAME → the server receives the resolved label ID (partial input rides along)', async () => {
+  it('trigger NOT an object → never resolved; the contract verdict applies (server untouched)', async () => {
+    const result = await facadeFor('trigger-user').create({
+      projectId: 'proj-a',
+      input: { name: '周报', kind: 'triggered', trigger: ['labelAdd'], instruction: '做周报' },
+    })
+    expect(result.ok).toBe(false)
+    // The generic schema error, NOT the label-resolution error.
+    expect(result.error).not.toContain('没有叫')
+    expect(result.error).not.toContain('已完成')
+    expect(createCalls).toHaveLength(0)
+  })
+
+  it('labelAdd trigger with a MISSING labelId → not resolved; the contract verdict applies', async () => {
+    const result = await facadeFor('trigger-user').create({
+      projectId: 'proj-a',
+      input: { name: '周报', kind: 'triggered', trigger: { event: 'labelAdd' }, instruction: '做周报' },
+    })
+    expect(result.ok).toBe(false)
+    expect(result.error).not.toContain('没有叫')
+    expect(result.error).not.toContain('已完成')
+    expect(createCalls).toHaveLength(0)
+  })
+
+  it('labelAdd trigger with a BLANK labelId → not resolved; the contract verdict applies', async () => {
+    const result = await facadeFor('trigger-user').create({
+      projectId: 'proj-a',
+      input: { name: '周报', kind: 'triggered', trigger: { event: 'labelAdd', labelId: '   ' }, instruction: '做周报' },
+    })
+    expect(result.ok).toBe(false)
+    expect(result.error).not.toContain('没有叫')
+    expect(result.error).not.toContain('已完成')
+    expect(createCalls).toHaveLength(0)
+  })
+
+  it('update trigger by NAME → the server receives the resolved label ID, every other field untouched', async () => {
+    const input = { trigger: { event: 'labelAdd', labelId: ' 已完成 ' }, name: '日报', enabled: true }
     const result = await facadeFor('trigger-user').update({
       projectId: 'proj-a',
       automationId: 'auto-1',
-      input: { trigger: { event: 'labelAdd', labelId: ' 已完成 ' } },
+      input,
     })
     expect(result.ok).toBe(true)
     expect(updateCalls).toHaveLength(1)
-    const sent = updateCalls[0] as { trigger: { labelId: string } }
-    expect(sent.trigger.labelId).toBe(configuredId)
+    // Full-field equality: ONLY trigger.labelId differs from what was sent.
+    expect(updateCalls[0]).toEqual({
+      trigger: { event: 'labelAdd', labelId: configuredId },
+      name: '日报',
+      enabled: true,
+    })
+  })
+
+  it('update with trigger NULL passes through VERBATIM (deep-equal input to the server)', async () => {
+    const input = { trigger: null, name: '改成定时' }
+    const result = await facadeFor('trigger-user').update({
+      projectId: 'proj-a',
+      automationId: 'auto-1',
+      input,
+    })
+    expect(result.ok).toBe(true)
+    expect(updateCalls).toHaveLength(1)
+    expect(updateCalls[0]).toEqual(input)
   })
 
   it('update with an unknown name fails LOCALLY — server never called; non-trigger updates unaffected', async () => {
