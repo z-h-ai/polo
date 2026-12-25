@@ -5311,7 +5311,19 @@ export class SessionManager implements ISessionManager {
     previous: { labels?: string[]; sessionStatus?: string },
   ): void {
     const previousLabels = previous.labels ?? []
-    const addedLabelIds = (managed.labels ?? []).filter((label) => !previousLabels.includes(label))
+    // POO-524: sessions carry valued entries (「priority::3」) but triggers
+    // store BASE ids, and the scheduler matches with .includes() — a raw
+    // entry never matched, so adding a valued label could never fire a
+    // trigger. Report the base ids newly carried now and absent before:
+    // priority::3 fires a priority trigger; a value-only change
+    // (priority::3 → priority::5) is NOT a new label; mixed valued/boolean
+    // entries and duplicates dedupe into one base id each.
+    const previousBaseIds = new Set(previousLabels.map((label) => extractLabelId(label)))
+    const addedLabelIds = [...new Set(
+      (managed.labels ?? [])
+        .filter((label) => !previousBaseIds.has(extractLabelId(label)))
+        .map((label) => extractLabelId(label)),
+    )]
     const sessionStatus = managed.sessionStatus !== previous.sessionStatus && managed.sessionStatus !== undefined
       ? managed.sessionStatus
       : undefined

@@ -138,6 +138,56 @@ describe('session metadata transitions feed the PA trigger path (POO-503)', () =
     })
   })
 
+  // POO-524: sessions carry valued entries (「priority::3」) but triggers store
+  // BASE ids, so the transition payload reports newly-carried BASE ids — a
+  // valued add fires a base-id trigger; a value-only change is not a new label.
+  describe('the valued-entry → base-id mapping (POO-524)', () => {
+    it('a valued entry added from nothing reports the BASE id once', () => {
+      const managed = seedManaged({ id: 'v-1', projectId: 'proj-a', labels: [] })
+      managed.labels = ['priority::3']
+      note(managed, { labels: [], sessionStatus: 'todo' })
+      expect(calls).toEqual([{ sessionId: 'v-1', change: { addedLabelIds: ['priority'] } }])
+    })
+
+    it('a value-only change (priority::3 → priority::5) is NOT a new label', () => {
+      const managed = seedManaged({ id: 'v-2', projectId: 'proj-a', labels: ['priority::3'] })
+      managed.labels = ['priority::5']
+      note(managed, { labels: ['priority::3'], sessionStatus: 'todo' })
+      expect(calls).toEqual([])
+    })
+
+    it('a plain id gained alongside a kept valued entry is the only addition', () => {
+      const managed = seedManaged({ id: 'v-3', projectId: 'proj-a', labels: ['priority::3'] })
+      managed.labels = ['priority::3', 'bug']
+      note(managed, { labels: ['priority::3'], sessionStatus: 'todo' })
+      expect(calls).toEqual([{ sessionId: 'v-3', change: { addedLabelIds: ['bug'] } }])
+    })
+
+    it('a valued entry gained alongside a kept plain id of the SAME label is not an addition', () => {
+      // bug kept, priority switches from boolean to valued — priority is not new.
+      const managed = seedManaged({ id: 'v-4', projectId: 'proj-a', labels: ['bug', 'priority'] })
+      managed.labels = ['bug', 'priority::3']
+      note(managed, { labels: ['bug', 'priority'], sessionStatus: 'todo' })
+      expect(calls).toEqual([])
+    })
+
+    it('mixed valued/boolean additions of one label dedupe into a single base id', () => {
+      const managed = seedManaged({ id: 'v-5', projectId: 'proj-a', labels: [] })
+      managed.labels = ['priority::3', 'priority::5', 'priority']
+      note(managed, { labels: [], sessionStatus: 'todo' })
+      expect(calls).toEqual([{ sessionId: 'v-5', change: { addedLabelIds: ['priority'] } }])
+    })
+
+    it('mixed labels map each to its base id, order preserved', () => {
+      const managed = seedManaged({ id: 'v-6', projectId: 'proj-a', labels: [] })
+      managed.labels = ['bug', 'priority::3', 'due::2026-01-30']
+      note(managed, { labels: [], sessionStatus: 'todo' })
+      expect(calls).toEqual([
+        { sessionId: 'v-6', change: { addedLabelIds: ['bug', 'priority', 'due'] } },
+      ])
+    })
+  })
+
   describe('the real mutation points', () => {
     it('setSessionLabels: an additive write fires once; rewriting the same labels does not', async () => {
       const managed = seedManaged({ id: 'w-labels', projectId: 'proj-a', labels: [] })
