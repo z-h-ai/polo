@@ -2126,6 +2126,15 @@ export function shouldAllowToolInMode(
         // tool the on-demand flow requires. This also means Explore mode
         // never pops the Ask-mode authorization dialog for load_tools.
         includeLoadTools: true,
+        // POO-503: the automations_* tools classify here too (all three are
+        // safeMode 'allow'). Classification is PERMISSION, not visibility —
+        // the visible surface follows the delegation facade
+        // (allowProjectAutomations). This explicit true is a DECLARATION
+        // that the classification allow-set includes these three tools,
+        // nothing more: getSessionToolDefs defaults the visibility flag to
+        // true, so omitting it here would not drop them from this set
+        // anyway.
+        allowProjectAutomations: true,
       });
 
       if (safeAllowedSessionTools.has(toolName)) {

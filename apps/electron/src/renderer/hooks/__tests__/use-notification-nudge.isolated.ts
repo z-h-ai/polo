@@ -152,4 +152,39 @@ describe('useNotificationNudge (POO-468)', () => {
     render(createElement(Harness))
     expect(customCalls.length).toBe(0)
   })
+
+  // POO-499 (PA-NOTIFY): an automation fact dedupes per TASK (its sessionId
+  // is empty) and 去看看 opens the task detail through the
+  // `poloai:open-project-automation` pathway instead of a session.
+  it('an automation payload dedupes per task id and its 去看看 dispatches the task-open event (no session navigation)', async () => {
+    render(createElement(Harness))
+    const automationPayload = payload({
+      sessionId: '',
+      messageId: undefined,
+      kind: 'failed',
+      title: '自动任务：经营周报',
+      body: '没跑成：登录信息过期了，需要你重新登录',
+      automationId: '11111111-1111-4111-8111-111111111111',
+    })
+    capturedCb!(automationPayload)
+    capturedCb!(automationPayload)
+    await waitForCustomCalls(2)
+
+    const ids = customCalls.map(c => c.options?.id)
+    expect(ids[0]).toBe(ids[1])
+    expect(ids[0]).toBe('notification-nudge-task-11111111-1111-4111-8111-111111111111-failed')
+
+    const dispatched: Array<CustomEvent> = []
+    const listener = (event: Event) => dispatched.push(event as CustomEvent)
+    window.addEventListener('poloai:open-project-automation', listener)
+    const node = (customCalls[0]!.arg as (t: string) => unknown)('t-7') as { props: { onOpen: () => void } }
+    node.props.onOpen()
+    window.removeEventListener('poloai:open-project-automation', listener)
+
+    expect(dismissedWith).toEqual(['t-7'])
+    expect(dispatched).toHaveLength(1)
+    expect((dispatched[0] as CustomEvent<unknown>).detail).toEqual({ automationId: '11111111-1111-4111-8111-111111111111' })
+    // No session deep link for a task event.
+    expect(openCalls).toEqual([])
+  })
 })

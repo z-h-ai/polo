@@ -12,6 +12,11 @@ import type { ProjectSkillsErrorCode } from './project-skills-contract.ts';
 // `pskill_*` — they join the AdminErrorCode union by type so AdminError can
 // carry them verbatim.
 import type { ProjectPromptsErrorCode } from './project-prompts-contract.ts';
+// POO-496: the project-automations surface puts stable `pauto_*` codes on the
+// wire (owned by the generated contract). Same registration pattern as
+// `pskill_*` — they join the AdminErrorCode union by type so AdminError can
+// carry them verbatim; the type rides the zod-free mirror leaf (contract-codes).
+import type { ProjectAutomationsErrorCode } from './contract-codes';
 // POO-196 追加轮: the client-enterprise surface puts its own stable codes on
 // the wire (unprefixed, owned by the generated contract). Same registration
 // pattern as `pc_*` — they join the AdminErrorCode union by type so AdminError
@@ -918,6 +923,7 @@ export type AdminErrorCode =
   | ClientEnterpriseErrorCode
   | ProjectErrorCode
   | ProjectSkillsErrorCode
+  | ProjectAutomationsErrorCode
   | ProjectPromptsErrorCode
   | LocalAdminErrorCode
   | SupportReportErrorCode

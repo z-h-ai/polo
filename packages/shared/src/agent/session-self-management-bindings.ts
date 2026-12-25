@@ -169,4 +169,14 @@ export function attachSessionSelfManagementBindings(
     configurable: true,
     enumerable: true,
   });
+
+  // POO-498 (PA-CHAT): the project automations facade — read AT TOOL-CALL
+  // TIME by the automations_* handlers. Null/absent fails the tools closed.
+  Object.defineProperty(context, 'getProjectAutomations', {
+    get() {
+      return getSessionScopedToolCallbacks(sessionId)?.getProjectAutomationsFn;
+    },
+    configurable: true,
+    enumerable: true,
+  });
 }

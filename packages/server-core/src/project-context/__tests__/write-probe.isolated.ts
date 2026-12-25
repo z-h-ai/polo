@@ -12,6 +12,7 @@ import {
   resetProjectFilesWritableProbeForTests,
   setProjectContextActiveProductSpaceReaderForTests,
   setProjectContextAdminForTests,
+  setProjectWriteProbeWaitCapForTests,
 } from '../service'
 import type { HandlerDeps } from '../../handlers/handler-deps'
 import type { ISessionManager } from '../../handlers/session-manager-interface'
@@ -83,6 +84,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  setProjectWriteProbeWaitCapForTests(null)
   resetProjectContextActiveProductSpaceReaderForTests()
   resetProjectContextAdminForTests()
   resetProjectFilesWritableProbeForTests()
@@ -195,6 +197,80 @@ describe('probeProjectFilesWritable (POO-358 rule 17)', () => {
     // A different account is a different key: one fresh wire read.
     expect(await probeProjectFilesWritable(SPACE_ID, PROJECT_ID, 'account-other')).toBe(false)
     expect(calls).toBe(2)
+  })
+})
+
+/**
+ * POO-496 B2 — the probe's own wait cap. The send path awaits this probe
+ * before every project turn; a hanging or slow capabilities read (or the
+ * admin client's retry budget behind it) must never stall the send. The
+ * wait is capped: the underlying request still flies and fills the cache
+ * normally, a capped caller answers from the LAST KNOWN cache conclusion
+ * (even expired) or — with no conclusion at all — the fail-open `true`,
+ * and NO cache entry is written by the cap path itself.
+ */
+describe('probeProjectFilesWritable wait cap (POO-496 B2)', () => {
+  it('capabilities never settle: the probe answers fail-open true within the cap, and the next call is capped the same way', async () => {
+    let calls = 0
+    setProjectContextAdminForTests({
+      capabilities: () => {
+        calls += 1
+        return new Promise<never>(() => {})
+      },
+    } as never)
+
+    // The test seam shortens the cap (150ms) instead of burning the 3s
+    // default per call.
+    setProjectWriteProbeWaitCapForTests(150)
+    const startedAt = Date.now()
+    expect(await probeProjectFilesWritable(SPACE_ID, PROJECT_ID)).toBe(true)
+    const firstElapsed = Date.now() - startedAt
+    expect(firstElapsed).toBeLessThan(2_000)
+
+    // The underlying request is still in flight: the next caller is capped
+    // the same way (never bound to a sibling's unbounded request promise).
+    const secondStartedAt = Date.now()
+    expect(await probeProjectFilesWritable(SPACE_ID, PROJECT_ID)).toBe(true)
+    expect(Date.now() - secondStartedAt).toBeLessThan(2_000)
+    expect(calls).toBe(1)
+  })
+
+  it('a pc_feature_disabled refusal answers writable and costs exactly one read (deterministic failure)', async () => {
+    let calls = 0
+    setProjectContextAdminForTests({
+      capabilities: async () => {
+        calls += 1
+        throw new AdminError('feature disabled', 'pc_feature_disabled', { status: 503 })
+      },
+    } as never)
+
+    // The deterministic refusal surfaces after ONE attempt (the AdminClient
+    // layer owns the no-retry rule; the probe answers fail-open) and the
+    // failure negative cache dedupes the immediate retry behind it.
+    expect(await probeProjectFilesWritable(SPACE_ID, PROJECT_ID)).toBe(true)
+    expect(await probeProjectFilesWritable(SPACE_ID, PROJECT_ID)).toBe(true)
+    expect(calls).toBe(1)
+  })
+
+  it('after a capped wait the still-flying request fills the cache; the next probe is exact and free', async () => {
+    let calls = 0
+    setProjectContextAdminForTests({
+      capabilities: () => new Promise(resolve => {
+        calls += 1
+        // Slower than the shortened cap: the first caller caps out, the
+        // request keeps flying and lands the REAL verdict into the cache.
+        setTimeout(() => resolve({ ...CAPS_BASE, canShare: false }), 400)
+      }),
+    } as never)
+
+    setProjectWriteProbeWaitCapForTests(120)
+    // Capped: fail-open true, nothing verdict-bearing cached by the cap path.
+    expect(await probeProjectFilesWritable(SPACE_ID, PROJECT_ID)).toBe(true)
+    // The real answer lands after the cap and fills the cache normally.
+    await new Promise(resolve => setTimeout(resolve, 500))
+    // Next probe: the exact verdict straight from the cache — no second read.
+    expect(await probeProjectFilesWritable(SPACE_ID, PROJECT_ID)).toBe(false)
+    expect(calls).toBe(1)
   })
 })
 

@@ -160,6 +160,18 @@ function sessionWorkspaceDistribution(sessions: Array<{ workspaceId?: string }>)
 }
 
 /**
+ * POO-498 S1-a (spec §4, 12-24 拍板): a PROJECT automation run session
+ * (`triggeredBy.automationRunId`) never appears in the session LIST RPC —
+ * the run lives in 运行记录, not 「所有会话」. By-id reads
+ * (sessions:getMessages, the「去看」path) are unaffected. Legacy workspace
+ * automation sessions (no automationRunId) stay listed exactly as before.
+ * Pure so the list contract is unit-testable without an RPC server.
+ */
+export function isSessionListable(session: { triggeredBy?: { automationRunId?: string }; hidden?: boolean }): boolean {
+  return !session.triggeredBy?.automationRunId
+}
+
+/**
  * Clean up session file watcher for a client.
  * Called from main process disconnect hooks to prevent watcher leaks.
  */
@@ -314,10 +326,12 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
     // Fail closed: R37-3 — the list filter is bound to ONE atomic complete
     // Main-owned scope capture (fence account == trusted mirror, stable
     // settled epoch, caller Workspace). Split fence/mirror states surface
-    // nothing.
+    // nothing. POO-498 S1-a: automation run sessions never ride the list.
     const listScope = captureCompleteTrustedSessionScope(workspaceId)
     let sessions = listScope
-      ? allSessions.filter(session => trustedScopeMatchesSessionRecord(session, listScope))
+      ? allSessions
+        .filter(session => trustedScopeMatchesSessionRecord(session, listScope))
+        .filter(isSessionListable)
       : []
     // R38-3: post-await CAS before disclosure.
     if (!scopeToken || !isTrustedSessionScopeTokenCurrent(scopeToken)) {

@@ -1001,6 +1001,19 @@ export const RPC_CHANNELS = {
     GET_LAST_EXECUTED: 'automations:getLastExecuted',
     REPLAY: 'automations:replay',
     CHANGED: 'automations:changed',
+    // 项目里的自动任务（POO-496 PA-CORE）：定义存服务端（polo-admin
+    // project-automations 契约），通道面保持既有形状——listProject 取本账号
+    // 相关项目的全部任务，create/update 落服务端，runNow 立即执行一次，
+    // claimRun 执行前防重（plan.md D3/D7）。
+    CREATE: 'automations:create',
+    UPDATE: 'automations:update',
+    RUN_NOW: 'automations:runNow',
+    LIST_PROJECT: 'automations:listProject',
+    CLAIM_RUN: 'automations:claimRun',
+    // POO-497 PA-UI（W5-a）：运行记录整页视图的分页读取（keyset cursor
+    // beforeTs）——转发 admin GET /automations/:id/records；详情摘要走
+    // listProject 的 recentRecords，不经过这条通道。
+    LIST_RECORDS: 'automations:listRecords',
   },
   resources: {
     EXPORT: 'resources:export',

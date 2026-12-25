@@ -24,11 +24,16 @@ import {
   type ClientEnterpriseErrorCode,
 } from '../admin/contract-codes'
 import { PROJECT_SKILLS_ERROR_CODES, type ProjectSkillsErrorCode } from '../admin/contract-codes'
+import { PAUTO_ERROR_CODES, type ProjectAutomationsErrorCode } from '../admin/contract-codes'
 import { PC_LOCAL_ERROR_CODES, type PcLocalErrorCode } from './project-context-codes'
 import {
   PROJECT_SKILLS_LOCAL_ERROR_CODES,
   type ProjectSkillsLocalErrorCode,
 } from './project-skills-codes'
+import {
+  PROJECT_AUTOMATIONS_LOCAL_ERROR_CODES,
+  type ProjectAutomationsLocalErrorCode,
+} from './project-automations-codes'
 import { PM_LOCAL_ERROR_CODES, type PmLocalErrorCode } from './project-members-codes'
 import { SESSION_PROJECT_ERROR_CODES, type SessionProjectErrorCode } from './session-project'
 import { MYAPPS_LOCAL_ERROR_CODES, type MyAppsLocalErrorCode } from './my-apps-codes'
@@ -133,6 +138,8 @@ export type ErrorCode =
   | PcErrorCode
   | ProjectSkillsErrorCode
   | ProjectSkillsLocalErrorCode
+  | ProjectAutomationsErrorCode
+  | ProjectAutomationsLocalErrorCode
   | ClientEnterpriseErrorCode
   | PmLocalErrorCode
   | ProjectErrorCode
@@ -188,6 +195,13 @@ export const KNOWN_ERROR_CODES: ReadonlySet<string> = new Set<string>([
   // pskill_* channels carry these stable codes across the IPC boundary.
   ...PROJECT_SKILLS_ERROR_CODES,
   ...PROJECT_SKILLS_LOCAL_ERROR_CODES,
+  // ProjectAutomationsErrorCode & ProjectAutomationsLocalErrorCode (POO-496):
+  // the automations:create/update/runNow/listProject/claimRun channels carry
+  // the pauto_* codes across the IPC boundary — both the generated contract's
+  // wire codes and the adapter's own unavailable/signed-out codes must survive
+  // the transport, or the renderer's per-code recovery copy collapses.
+  ...PAUTO_ERROR_CODES,
+  ...PROJECT_AUTOMATIONS_LOCAL_ERROR_CODES,
   // ClientEnterpriseErrorCode (POO-196 追加轮): the project-members channels
   // surface the generated contract's stable codes (phone_verification_required,
   // account_enterprise_exists, target_already_member, …). The admin client's

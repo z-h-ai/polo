@@ -121,6 +121,13 @@ export interface ClaudeContextOptions {
    */
   getConnectorTools?: () => import('@polo-ai/session-tools-core').ConnectorToolsFacade | null;
   /**
+   * POO-498 (PA-CHAT): per-call project automations facade factory. Read by
+   * the automations_* handlers AT TOOL-CALL TIME — null/absent fails the
+   * tools closed (只有在项目对话里才能设置). Optional: hosts without the
+   * automations bridge omit it.
+   */
+  getProjectAutomations?: () => import('@polo-ai/session-tools-core').ProjectAutomationsFacade | null;
+  /**
    * POO-361: invoked when a session tool rejects its arguments (strict
    * validation after UI-metadata stripping). Observability only — the handler
    * still returns the readable error to the model itself. Optional: hosts
@@ -152,7 +159,7 @@ export interface ClaudeContextOptions {
  * - Icon management
  */
 export function createClaudeContext(options: ClaudeContextOptions): SessionToolContext {
-  const { sessionId, workspacePath, workspaceId, onPlanSubmitted, onAuthRequest, onQuestionRequested, onAppDecisionRequested, onGoalUpdateReport, getTurnGeneration, getProjectContext, getFileEditAt, getConnectorTools, onArgsRejected } = options;
+  const { sessionId, workspacePath, workspaceId, onPlanSubmitted, onAuthRequest, onQuestionRequested, onAppDecisionRequested, onGoalUpdateReport, getTurnGeneration, getProjectContext, getFileEditAt, getConnectorTools, getProjectAutomations, onArgsRejected } = options;
   const sessionStorage = options.sessionStorage ?? defaultWorkspaceSessionStorage;
 
   // File system implementation
@@ -286,6 +293,7 @@ export function createClaudeContext(options: ClaudeContextOptions): SessionToolC
     getProjectContext,
     ...(getFileEditAt ? { getFileEditAt } : {}),
     ...(getConnectorTools ? { getConnectorTools } : {}),
+    ...(getProjectAutomations ? { getProjectAutomations } : {}),
     onArgsRejected,
     get sourcesPath() { return join(workspacePath, 'sources'); },
     get skillsPath() { return join(workspacePath, 'skills'); },

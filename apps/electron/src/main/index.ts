@@ -1129,6 +1129,14 @@ app.whenReady().then(async () => {
                 .then(({ decideReminder }) => decideReminder(event))
                 .catch((error) => mainLog.warn('Reminder decider dispatch failed:', error))
             },
+            // POO-499 (PA-NOTIFY): automation facts (final failure / auto-pause
+            // / makeup start) ride the same decider — hidden run sessions never
+            // fire session reminders, so this is their only bell lane.
+            onAutomationEvent: (event) => {
+              void import('./notification-decider')
+                .then(({ decideAutomationEvent }) => decideAutomationEvent(event))
+                .catch((error) => mainLog.warn('Automation decider dispatch failed:', error))
+            },
             captureException: (error, context) => {
               Sentry.captureException(error instanceof Error ? error : new Error(String(error)), {
                 tags: {

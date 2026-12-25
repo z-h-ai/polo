@@ -884,3 +884,123 @@ test('[leak fix] auth-retry: an auth-expired turn kills the old subprocess inste
   expect(spawnRecords.length).toBeGreaterThanOrEqual(2)
   expect(alive).toBeLessThanOrEqual(1)
 }, 60_000)
+
+// ---------------------------------------------------------------------------
+// [POO-503 runtime reclaim] Automation-initiated sessions (a project-automation
+// run session AND anything spawned from it — both carry `triggeredBy`) are
+// NEVER viewed while they work: the viewing-leave boundary that reclaims every
+// other session's runtime never fires for them, so before the fix each
+// finished run left a pi-agent-server subprocess alive until quit. The turn-end
+// boundary now marks an unviewed automation session itself ('run-settled') —
+// its turn IS its whole life — while other never-viewed sessions (Edit
+// Popover, Goal continuations, background tasks) keep cross-turn reuse
+// (covered by the never-viewed variant above, which asserts TWO warm
+// subprocesses with zero kills).
+// ---------------------------------------------------------------------------
+const createAutomationSessionRecord = (
+  id: string,
+  triggeredBy: { automationName?: string; timestamp?: number; automationRunId?: string },
+): any => {
+  const managedSession = createSessionRecord(id)
+  managedSession.hidden = true
+  managedSession.triggeredBy = triggeredBy
+  return managedSession
+}
+
+// POO-503 case 1 — the run session itself (triggeredBy carries automationRunId):
+// never registered as viewed, one turn, then the runtime must be handed back at
+// the turn-end boundary ('run-settled'). A follow-up message cold-starts a NEW
+// subprocess — proof the runtime was handed back, not broken.
+test('[POO-503] automation run session hands its runtime back at turn end; next message cold-starts a fresh subprocess', async () => {
+  t0 = Date.now()
+
+  const runSession = createAutomationSessionRecord(`pa-run-${sessionCounter}`, {
+    automationName: 'x', timestamp: Date.now(), automationRunId: 'pa-run-test-1',
+  })
+  // NOTE: no viewing registration — the run session is never viewed.
+  await sm.sendMessage(runSession.id, 'run session first turn')
+  await waitForSessionSettled(runSession)
+  expect(spawnRecords.length).toBe(1)
+  const childRun = fakeChildren[0]!
+
+  // The turn settled with nobody watching → handed back at the same choke point.
+  const childRunKilled = await waitForChildKilled(childRun.pid, 10_000)
+  printTimeline('pa run-settled variant, after turn 1')
+  console.log(`summary pa run-settled turn1: totalSpawns=${spawnRecords.length} totalKills=${killRecords.length} childRunKilled=${childRunKilled}`)
+  expect(childRunKilled).toBe(true)
+  expect(childRun.exited).toBe(true)
+  expect(aliveChildCount()).toBe(0)
+
+  // Second message on the SAME session: a cold start is allowed (the runtime
+  // was handed back), exactly one new spawn, and the old child stays dead.
+  await sm.sendMessage(runSession.id, 'run session second turn after hand-back')
+  await waitForSessionSettled(runSession)
+  const secondChild = fakeChildren[1]!
+  // Turn 2 ends unviewed too — its runtime is handed back at its own turn end
+  // (the hand-back runs async after the settle; wait for it deterministically).
+  const secondChildKilled = await waitForChildKilled(secondChild.pid, 10_000)
+  const spawnedPids = spawnRecords.map(s => s.pid)
+  printTimeline('pa run-settled variant, after turn 2')
+  const alive = aliveChildCount()
+  console.log(`summary pa run-settled turn2: totalSpawns=${spawnRecords.length} totalKills=${killRecords.length} aliveFakeChildren=${alive} pids=${JSON.stringify(spawnedPids)} oldChildStillDead=${childRun.exited} secondChildKilled=${secondChildKilled}`)
+  expect(spawnRecords.length).toBe(2)
+  expect(spawnedPids[1]).not.toBe(childRun.pid)
+  expect(childRun.exited).toBe(true)
+  expect(secondChildKilled).toBe(true)
+  // Bounded: at most one live subprocess at any time, never a pile-up across turns.
+  expect(alive).toBe(0)
+}, 60_000)
+
+// POO-503 case 2 — the user opened the run from the records and IS watching at
+// turn end: the runtime is KEPT (turn-end boundary must not reclaim a viewed
+// session); it is reclaimed afterwards by the ordinary viewing-leave boundary.
+test('[POO-503] automation run session watched at turn end keeps its runtime; leaving hands it back', async () => {
+  t0 = Date.now()
+
+  const runSession = createAutomationSessionRecord(`pa-run-watched-${sessionCounter}`, {
+    automationName: 'x', timestamp: Date.now(), automationRunId: 'pa-run-test-2',
+  })
+  // The user is watching the run when its turn settles.
+  sm.setActiveViewingSession(runSession.id, workspace.id, 'test-token-pa-watched')
+  await sm.sendMessage(runSession.id, 'watched run session turn')
+  await waitForSessionSettled(runSession)
+  expect(spawnRecords.length).toBe(1)
+  const childRun = fakeChildren[0]!
+  // Give any (wrongly) scheduled hand-back a chance to surface before asserting KEPT.
+  await new Promise(resolve => setTimeout(resolve, 300))
+  printTimeline('pa watched variant, after turn')
+  console.log(`summary pa watched: totalSpawns=${spawnRecords.length} totalKills=${killRecords.length} childAlive=${!childRun.exited}`)
+  expect(childRun.exited).toBe(false)
+  expect(killRecords.some(k => k.pid === childRun.pid)).toBe(false)
+
+  // The user navigates away → the ordinary viewing-leave boundary reclaims it.
+  sm.clearActiveViewingSession('test-token-pa-watched', runSession.id, workspace.id)
+  const childRunKilled = await waitForChildKilled(childRun.pid, 10_000)
+  const alive = aliveChildCount()
+  console.log(`summary pa watched leave: childRunKilled=${childRunKilled} aliveFakeChildren=${alive}`)
+  expect(childRunKilled).toBe(true)
+  expect(alive).toBe(0)
+}, 60_000)
+
+// POO-503 case 3 — a DERIVED child session (spawned from a run session: its
+// triggeredBy carries the automation name but NO automationRunId — the exact
+// shape spawn_session stamps). Same reclaim contract as the run session.
+test('[POO-503] derived automation child session (triggeredBy without runId) hands its runtime back at turn end', async () => {
+  t0 = Date.now()
+
+  const childSession = createAutomationSessionRecord(`pa-child-${sessionCounter}`, {
+    automationName: 'x', timestamp: Date.now(),
+  })
+  // NOTE: no viewing registration — nobody ever watches a derived child.
+  await sm.sendMessage(childSession.id, 'derived child session turn')
+  await waitForSessionSettled(childSession)
+  expect(spawnRecords.length).toBe(1)
+  const childDerived = fakeChildren[0]!
+  const childDerivedKilled = await waitForChildKilled(childDerived.pid, 10_000)
+  printTimeline('pa derived-child variant')
+  const alive = aliveChildCount()
+  console.log(`summary pa derived-child: totalSpawns=${spawnRecords.length} totalKills=${killRecords.length} aliveFakeChildren=${alive} childDerivedKilled=${childDerivedKilled}`)
+  expect(childDerivedKilled).toBe(true)
+  expect(childDerived.exited).toBe(true)
+  expect(alive).toBe(0)
+}, 60_000)

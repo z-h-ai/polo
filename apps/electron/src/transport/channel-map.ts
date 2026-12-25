@@ -848,6 +848,16 @@ export const CHANNEL_MAP = {
   replayAutomation: invoke(RPC_CHANNELS.automations.REPLAY),
   onAutomationsChanged: listener(RPC_CHANNELS.automations.CHANGED),
 
+  // POO-496: 项目里的自动任务（定义存服务端，LOCAL_ONLY 通道转发给
+  // server-core 的 project-automations handler，admin 访问在那侧完成）
+  createProjectAutomation: invoke(RPC_CHANNELS.automations.CREATE),
+  updateProjectAutomation: invoke(RPC_CHANNELS.automations.UPDATE),
+  runProjectAutomationNow: invoke(RPC_CHANNELS.automations.RUN_NOW),
+  listProjectAutomations: invoke(RPC_CHANNELS.automations.LIST_PROJECT),
+  claimProjectAutomationRun: invoke(RPC_CHANNELS.automations.CLAIM_RUN),
+  // POO-497 PA-UI (W5-a): paged run-record read for the full record view.
+  listProjectAutomationRecords: invoke(RPC_CHANNELS.automations.LIST_RECORDS),
+
   // Resources (cross-workspace export/import)
   exportResources: invoke(RPC_CHANNELS.resources.EXPORT),
   importResources: invoke(RPC_CHANNELS.resources.IMPORT),

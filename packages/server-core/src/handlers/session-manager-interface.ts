@@ -387,6 +387,12 @@ export interface ISessionManager {
   executePromptAutomation(input: ExecutePromptAutomationInput): Promise<{ sessionId: string }>
 
   /**
+   * POO-496: the project automation scheduler (null before setup or in
+   * hosts that don't run it). The RUN_NOW RPC handler delegates to it.
+   */
+  getProjectAutomationScheduler?(): unknown | null
+
+  /**
    * Install a callback invoked from `executePromptAutomation` after a session
    * is created when the matcher declared `telegramTopic`. Wired by the
    * messaging-gateway bootstrap so the SessionManager doesn't need to import
@@ -423,4 +429,16 @@ export interface ExecutePromptAutomationInput {
    * (created on first use). Silently ignored when prerequisites aren't met.
    */
   telegramTopic?: string
+  /**
+   * POO-496: create the run session INSIDE this project (project resources,
+   * skills and instructions inject as they do for manual project sessions).
+   * Omitted = workspace-level session (legacy workspace automations).
+   */
+  projectId?: string
+  /**
+   * POO-496: correlation id for project-automation runs — stored on the
+   * session's triggeredBy so the turn settlement can write the run record
+   * back through the scheduler.
+   */
+  automationRunId?: string
 }

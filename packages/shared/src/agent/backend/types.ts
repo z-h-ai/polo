@@ -892,6 +892,19 @@ export interface AgentBackend {
   allowProjectContext: boolean;
 
   /**
+   * POO-503: whether the automations_* tools (automations_create /
+   * automations_update / automations_set_enabled) are visible on this
+   * backend. OPTIONAL — unlike the per-turn flags above there is no
+   * session-layer stamping: the canonical fact is the delegation facade the
+   * host registered for the session, and both backends read it at
+   * registration/prompt time via sessionAllowsProjectAutomations(sessionId)
+   * (see pi-agent.ts / claude-agent.ts). Default semantics when absent:
+   * true (today's visible surface — the handlers fail closed without a
+   * facade).
+   */
+  allowProjectAutomations?: boolean;
+
+  /**
    * POO-486 P1-4: per-turn capability flags, ONE PER CONNECTOR FAMILY (the
    * Feishu trio / folder trio / DingTalk pair / WeCom pair). Set by the
    * session layer before each turn — a family's tools are visible ONLY on

@@ -10,10 +10,13 @@ import * as projectContextContract from '../../admin/project-context-contract'
 import * as projectContract from '../../admin/project-contract'
 import * as clientEnterpriseContract from '../../admin/client-enterprise-contract'
 import * as projectSkillsContract from '../../admin/project-skills-contract'
+import * as projectAutomationsContract from '../../admin/project-automations-contract'
 import * as projectContext from '../project-context'
 import * as projectContextCodes from '../project-context-codes'
 import * as projectSkills from '../project-skills'
 import * as projectSkillsCodes from '../project-skills-codes'
+import * as projectAutomations from '../project-automations'
+import * as projectAutomationsCodes from '../project-automations-codes'
 import * as projectMembers from '../project-members'
 import * as projectMembersCodes from '../project-members-codes'
 import * as myApps from '../my-apps'
@@ -32,7 +35,7 @@ import * as protocolTypes from '../types'
  *    production bundle gate (scripts/assert-production-electron-output.ts)
  *    enforces on the built artifact.
  * 2. MIRROR FIDELITY — `admin/contract-codes.ts` mirrors the error-code
- *    arrays of four GENERATED/frozen contract modules (their headers forbid
+ *    arrays of five GENERATED/frozen contract modules (their headers forbid
  *    hand edits, so rule 03's "original re-exports from leaf" is inverted
  *    there). A generated code added or renamed without updating the mirror
  *    fails this deep-equality check instead of silently diverging from the
@@ -50,6 +53,7 @@ const ZOD_FREE_LEAF_SOURCES = [
   'protocol/routing.ts',
   'protocol/project-context-codes.ts',
   'protocol/project-skills-codes.ts',
+  'protocol/project-automations-codes.ts',
   'protocol/project-members-codes.ts',
   'protocol/my-apps-codes.ts',
   'admin/contract-codes.ts',
@@ -92,11 +96,15 @@ describe('POO-422 zod-free protocol code leaves', () => {
     expect([...contractCodes.PROJECT_SKILLS_ERROR_CODES]).toEqual(
       [...projectSkillsContract.PROJECT_SKILLS_ERROR_CODES],
     )
+    expect([...contractCodes.PAUTO_ERROR_CODES]).toEqual(
+      [...projectAutomationsContract.PROJECT_AUTOMATIONS_ERROR_CODES],
+    )
   })
 
   it('schema modules re-export the moved LOCAL codes with module identity', () => {
     expect(projectContext.PC_LOCAL_ERROR_CODES).toBe(projectContextCodes.PC_LOCAL_ERROR_CODES)
     expect(projectSkills.PROJECT_SKILLS_LOCAL_ERROR_CODES).toBe(projectSkillsCodes.PROJECT_SKILLS_LOCAL_ERROR_CODES)
+    expect(projectAutomations.PROJECT_AUTOMATIONS_LOCAL_ERROR_CODES).toBe(projectAutomationsCodes.PROJECT_AUTOMATIONS_LOCAL_ERROR_CODES)
     expect(projectMembers.PM_LOCAL_ERROR_CODES).toBe(projectMembersCodes.PM_LOCAL_ERROR_CODES)
     expect(myApps.MYAPPS_LOCAL_ERROR_CODES).toBe(myAppsCodes.MYAPPS_LOCAL_ERROR_CODES)
   })
@@ -126,7 +134,7 @@ describe('POO-422 zod-free protocol code leaves', () => {
     // does not match '/project-context').
     for (const relative of ZOD_FREE_LEAF_SOURCES) {
       const source = readFileSync(join(SHARED_SRC_DIR, relative), 'utf8')
-      for (const schemaModule of ['project-context', 'project-skills', 'project-members', 'my-apps']) {
+      for (const schemaModule of ['project-context', 'project-skills', 'project-automations', 'project-members', 'my-apps']) {
         expect(source.includes(`/${schemaModule}'`), `${relative} imports the ${schemaModule} schema module`).toBe(false)
         expect(source.includes(`/${schemaModule}"`), `${relative} imports the ${schemaModule} schema module`).toBe(false)
       }

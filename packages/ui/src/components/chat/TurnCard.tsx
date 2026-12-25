@@ -47,6 +47,7 @@ import { ProjectReferencesRow } from './ProjectReferencesRow'
 import { parseProjectRefs, type ProjectRefItem } from './project-refs'
 import { ChatTransferRows, type ChatTransferRowActions } from './ChatTransferRow'
 import { chatTransferMemoSignature, chatTransferToolUseIdsOf, type ChatTransferProgressSnapshot } from './chat-transfer-result'
+import { ProjectAutomationPill, isProjectAutomationsActivityToolName } from './ProjectAutomationPill'
 import { extractGenUiSkeletons, isRenderUiActivityToolName, type GenUiSkeleton } from './genuiSkeleton'
 import { useGenUiToolInputPartials, getGenUiToolInputPartials, clearGenUiToolInputDelta } from './genuiToolInputDeltas'
 import {
@@ -653,6 +654,28 @@ function getToolDisplayName(name: string): string {
   return displayNames[stripped] || stripped
 }
 
+/** POO-504 C4-d: the project-automation session tools speak USER copy in the
+ * expanded 「步骤」 rows — `automations_create` is a developer-facing internal
+ * name. The localized mechanism is TurnCard's own call-time i18n map above
+ * (same discipline as set_session_labels); `automations_set_enabled` reads the
+ * tool input so the row says 暂停了/恢复了 instead of an ambiguous pair.
+ * Undefined for every other tool (the caller falls through). */
+function getAutomationsToolDisplayName(
+  toolName: string | undefined,
+  toolInput: Record<string, unknown> | undefined,
+): string | undefined {
+  if (!toolName) return undefined
+  const stripped = toolName.replace(/^mcp__session__/, '')
+  if (stripped === 'automations_create') return i18n.t('turnCard.automationsCreate')
+  if (stripped === 'automations_update') return i18n.t('turnCard.automationsUpdate')
+  if (stripped === 'automations_set_enabled') {
+    return toolInput?.enabled === false
+      ? i18n.t('turnCard.automationsPaused')
+      : i18n.t('turnCard.automationsResumed')
+  }
+  return undefined
+}
+
 /**
  * Strip session/workspace folder paths from file paths for cleaner display.
  * Only strips paths that match the current session folder path.
@@ -772,6 +795,14 @@ function formatToolDisplay(
 ): { name: string; icon?: string; description?: string } {
   const { toolName, displayName, toolInput, toolDisplayMeta } = activity
 
+  // POO-504 C4-d: the project-automation session tools lead with their user
+  // copy — the expanded 「步骤」 row reads 设了个自动任务 / 改了自动任务 /
+  // 暂停了自动任务 / 恢复了自动任务, never the internal automations_* name.
+  const automationsName = getAutomationsToolDisplayName(toolName, toolInput)
+  if (automationsName !== undefined) {
+    return { name: automationsName }
+  }
+
   // Primary: Use embedded toolDisplayMeta (works in both Electron and viewer)
   if (toolDisplayMeta) {
     // For MCP tools, append the tool slug to the source name
@@ -874,8 +905,10 @@ function getPreviewText(
 
   // Show running tool names
   if (runningTools.length > 0) {
+    // POO-504 C4-d: the automations_* session tools speak user copy in the
+    // collapsed preview too (the input-aware verdict covers set_enabled).
     const toolNames = runningTools
-      .map(a => getToolDisplayName(a.toolName!))
+      .map(a => getAutomationsToolDisplayName(a.toolName, a.toolInput) ?? getToolDisplayName(a.toolName!))
       .slice(0, 3) // Max 3 names
     return `${toolNames.join(', ')}...`
   }
@@ -1102,6 +1135,11 @@ function ActivityRow({ activity, onOpenDetails, isLastChild, sessionFolderPath, 
       </div>
     )
   }
+
+  // POO-496 B1: the automations_* tools no longer render as a pill HERE —
+  // the pill lives outside the collapsible activities section (visible
+  // without expanding, spec §3); in the expanded list they render as this
+  // generic tool row like every other tool.
 
   // Tool activities - show with status icon
   // Format: "[DisplayName] · [Intent/Description] [Params]"
@@ -3245,6 +3283,18 @@ export const TurnCard = React.memo(function TurnCard({
     [sortedActivities]
   )
 
+  // POO-496 B1: this turn's automations_* tool activities (create / update /
+  // set_enabled), in call order. They render as task pills OUTSIDE the
+  // collapsible activities section (spec §3 第 3、4 步: the pill hangs in the
+  // conversation flow while the first run is going and after it lands — the
+  // collapsed 「步骤」 group must not hide it). The expanded activity list
+  // renders the same calls as generic tool rows (the ActivityRow pill
+  // special-case was removed), so each pill exists exactly once.
+  const automationPillActivities = useMemo(
+    () => sortedActivities.filter(a => a.type === 'tool' && isProjectAutomationsActivityToolName(a.toolName)),
+    [sortedActivities]
+  )
+
   // POO-261 C7/D12 「参考了」: merge the PC_REFS_V1 trailing lines of this
   // turn's completed search/read tool messages. Empty (no references) → the
   // row renders nothing.
@@ -3465,6 +3515,28 @@ export const TurnCard = React.memo(function TurnCard({
           the response / inline cards. Not rendered when the turn used no
           skills (the grouping omits `usedSkills` then). */}
       <UsedSkillsRow skills={usedSkills} onOpenSkill={onOpenSkill} />
+
+      {/* POO-496 B1: the automations_* task pills — visible without expanding
+          activities (spec §3): one row per automations_* call in the turn,
+          in call order, under the steps block above the response. Padding and
+          font size mirror the step toggle row (SIZE_CONFIG literals, same
+          convention as UsedSkillsRow). */}
+      {automationPillActivities.map(activity => (
+        <div
+          key={activity.id}
+          data-testid="automation-pill-row"
+          data-search-exclude="true"
+          className="flex items-center gap-2 w-full pl-2.5 pr-1.5 py-1 text-[14px] text-muted-foreground select-none"
+        >
+          <ProjectAutomationPill
+            toolName={activity.toolName}
+            toolInput={activity.toolInput}
+            content={activity.content}
+            error={activity.error}
+            status={activity.status}
+          />
+        </div>
+      ))}
 
       {/* POO-372: declarative inline cards (render_ui) that belong ABOVE the
           reply — the display side of the split (data cards, or a call placed

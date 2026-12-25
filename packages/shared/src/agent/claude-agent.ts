@@ -48,6 +48,7 @@ import {
   cleanupSessionScopedTools,
   type AuthRequest,
 } from './session-scoped-tools.ts';
+import { sessionAllowsProjectAutomations } from './session-scoped-tool-callback-registry.ts';
 import type { SessionScopedToolCallbackLease } from './session-scoped-tool-callback-registry.ts';
 import { type AutomationSystem, type SdkAutomationCallbackMatcher } from '../automations/index.ts';
 import {
@@ -1435,7 +1436,7 @@ export class ClaudeAgent extends BaseAgent {
           undefined,
           this.sessionStorage,
           this.workingDirectory,
-          { allowRequestUserInput: this.allowRequestUserInput, allowRenderUi: this.allowRenderUi, allowGenerateApp: this.allowGenerateApp, allowGoalUpdate: this.allowGoalUpdate, allowProjectContext: this.allowProjectContext, allowFeishuConnectorTools: this.allowFeishuConnectorTools, allowFolderConnectorTools: this.allowFolderConnectorTools, allowDingtalkConnectorTools: this.allowDingtalkConnectorTools, allowWecomConnectorTools: this.allowWecomConnectorTools, projectFilesWritable: this.projectFilesWritable, allowFileEditAt: this.allowFileEditAt, sessionDir: this.resolveSessionDir() },
+          { allowRequestUserInput: this.allowRequestUserInput, allowRenderUi: this.allowRenderUi, allowGenerateApp: this.allowGenerateApp, allowGoalUpdate: this.allowGoalUpdate, allowProjectContext: this.allowProjectContext, allowFeishuConnectorTools: this.allowFeishuConnectorTools, allowFolderConnectorTools: this.allowFolderConnectorTools, allowDingtalkConnectorTools: this.allowDingtalkConnectorTools, allowWecomConnectorTools: this.allowWecomConnectorTools, projectFilesWritable: this.projectFilesWritable, allowFileEditAt: this.allowFileEditAt, allowProjectAutomations: sessionAllowsProjectAutomations(sessionId), sessionDir: this.resolveSessionDir() },
         ),
         // Polo AI documentation - always available for searching setup guides
         // This is a public Mintlify MCP server, no auth needed
@@ -3293,7 +3294,10 @@ This is a branched conversation. All prior messages in this conversation are par
       this.isEnterpriseSession() ? undefined : this.config.session?.workingDirectory,
       undefined, // preset
       undefined, // backendName
-      this.pinnedIncludeCoAuthoredBy ?? undefined
+      this.pinnedIncludeCoAuthoredBy ?? undefined,
+      // POO-503: the 项目自动任务 section rides the SAME delegation-facade
+      // fact as the automations_* tool visibility — no facade, no guidance.
+      { projectAutomations: sessionAllowsProjectAutomations(this.modeSessionId) }
     );
     const projectContext = this.effectiveProjectContext();
     return projectContext

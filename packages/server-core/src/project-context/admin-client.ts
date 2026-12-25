@@ -187,6 +187,14 @@ async function withAdmin<T>(run: (client: AdminClient, accessToken: string) => P
     // POO-382: opt-in wire retry (read-optimized budget; first non-GET
     // attempt keeps full T) within the 24s budget (RPC 30s − 6s headroom).
     retryBudgetMs: 24_000,
+    // POO-496 B2: `pc_feature_disabled` is a DETERMINISTIC configuration
+    // state — the admin answers it with this machine code on every
+    // project-context route of the whole deployment. Retrying it burned the
+    // whole 24s budget per call (the send-path write probe paid it on every
+    // turn); it must surface after ONE attempt. Genuine transients
+    // (`pc_library_not_ready`, plain 5xx, TIMEOUT/NETWORK_ERROR, 429) keep
+    // every retry rule above.
+    noRetryErrorCodes: ['pc_feature_disabled'],
     tokenStore: {
       async getRefreshToken() {
         const current = await getCredentialManager().getAdminTokens()

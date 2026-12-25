@@ -35,10 +35,7 @@
   "notify_cmd": [
     "bash",
     "-c",
-    "python3 \"$HOME/.agents/skills/ai-notify/scripts/ai_notify.py\" --project polo-release --force --json align \"$1\" \"$2\"",
-    "_",
-    "{kind}: polo v{version}",
-    "{message}"
+    "msg='到站核验进行中'; [ \"{event}\" = waiting ] && msg='CI 在等生产放行（过渡期 auto_deploy 未开，需要人工放行一次）'; [ \"{event}\" = published ] && msg='上线核验三项全过，窗口已自动交还'; [ \"{event}\" = alert ] && msg='到站核验有项未过或超时——窗口仍在本机持有，需要人工接管'; python3 \"$HOME/.agents/skills/ai-notify/scripts/ai_notify.py\" --project polo-release --force --json align \"polo {version} 发布动态（{event}）\" \"$msg\""
   ],
   "card_status_cmd": [
     "bash",

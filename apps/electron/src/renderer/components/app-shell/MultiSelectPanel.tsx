@@ -26,7 +26,9 @@ import type { SessionStatusId, SessionStatus } from '@/config/session-status-con
 import type { LabelConfig } from '@polo-ai/shared/labels'
 import { LabelMenuItems, StatusMenuItems } from './SessionMenuParts'
 
-type MultiSelectEntityType = 'automation' | 'session' | 'skill' | 'source'
+// POO-500 PA-LEGACY (D9): the 'automation' entity type is retired with the
+// workspace automations UI.
+type MultiSelectEntityType = 'session' | 'skill' | 'source'
 
 export interface MultiSelectPanelProps {
   /** Number of selected items */
