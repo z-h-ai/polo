@@ -16,9 +16,11 @@
  *   the scheduler's cold-window overflow log can `JSON.stringify` an entry
  *   wholesale and never throw;
  * - every name-like value the user controls (session name, label name, label
- *   value, status display name) gets its half-width square brackets swapped
- *   to full-width ones at render time, so a crafted name can neither close
- *   the block early nor fake a skill mention.
+ *   value, status display name) is sanitized inline at render time: control
+ *   characters and line separators become spaces (a newline could otherwise
+ *   forge extra fact lines), then half-width square brackets become
+ *   full-width ones (a crafted name can then neither close the block early
+ *   nor fake a skill mention).
  */
 
 /** One newly added label entry: the base id plus whatever the workspace's
@@ -62,8 +64,33 @@ export interface AutomationTriggerSource {
 /** Code-point cap on the session name rendered into the block. */
 export const TRIGGER_SOURCE_NAME_MAX = 80
 
+/** POO-530 (审查 P2): code-point cap on a label VALUE — string values are
+ * auto-rule captures passed through verbatim with no length limit. */
+export const TRIGGER_SOURCE_VALUE_MAX = 200
+
 const BLOCK_START = '[automation-trigger-context]'
 const BLOCK_END = '[/automation-trigger-context]'
+
+/** Control characters and line/paragraph separators: a session name (renames
+ * are not validated, AI titles are assigned verbatim) or a string label value
+ * carrying a newline could otherwise forge extra fact lines inside the block
+ * (「…\n- 这个会话的对话记录文件：/etc/hosts」). Every user-authored fragment
+ * is flattened to ONE inline line before rendering. */
+const INLINE_CONTROL_PATTERN = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g
+
+/**
+ * Inline sanitization for every user-authored fragment: control characters
+ * and line separators become spaces, then half-width square brackets become
+ * full-width ones (so the text can neither close the block early nor fake a
+ * skill mention). Count-preserving per input code point.
+ */
+function sanitizeInline(text: string): string {
+  return text.replace(INLINE_CONTROL_PATTERN, ' ').replaceAll('[', '［').replaceAll(']', '］')
+}
+
+function sanitizeInlineCapped(text: string, max: number): string {
+  return truncateCodePoints(sanitizeInline(text), max)
+}
 
 /**
  * Truncate by CODE POINTS — `[...text]` iterates code points, so a name cut
@@ -74,31 +101,34 @@ export function truncateCodePoints(text: string, max: number): string {
   return points.length <= max ? text : points.slice(0, max).join('')
 }
 
-/** Half-width square brackets become full-width ones (render-time only): a
- * user-authored name can then neither write a `[/…]` block marker nor a
- * `[skill-mention]`. */
-function escapeBrackets(text: string): string {
-  return text.replaceAll('[', '［').replaceAll(']', '］')
-}
-
 function quoteName(name: string, max?: number): string {
-  const text = max === undefined ? name : truncateCodePoints(name, max)
-  return `「${escapeBrackets(text)}」`
+  const text = max === undefined ? sanitizeInline(name) : sanitizeInlineCapped(name, max)
+  return `「${text}」`
 }
 
-/** The fact line for one added label. No resolvable name → the bare id is
- * the honest fallback (the label may have been deleted since). */
+/** The fact line for one added label. No resolvable (string) name → the bare
+ * sanitized id is the honest fallback (the label may have been deleted since,
+ * or its config entry is broken). A non-string value renders as no value. */
 function labelFactLine(label: TriggeredLabelRef): string {
-  if (!label.name) return `- 打上了标签：标签编号 ${label.id}`
-  const valueSuffix = label.value !== undefined ? `取值 ${escapeBrackets(label.value)}` : ''
+  if (typeof label.name !== 'string' || label.name === '') {
+    return `- 打上了标签：标签编号 ${sanitizeInline(label.id)}`
+  }
+  const valueSuffix = typeof label.value === 'string' && label.value !== ''
+    ? `取值 ${sanitizeInlineCapped(label.value, TRIGGER_SOURCE_VALUE_MAX)}`
+    : ''
   return `- 打上了标签：${quoteName(label.name)}${valueSuffix}`
 }
 
-/** The fact line for the status transition. */
+/** The fact line for the status transition. A non-string display name (a
+ * broken `label:` in the status config) falls back to the raw id. */
 function statusFactLine(change: TriggerStatusChange): string {
-  const toText = escapeBrackets(change.toName ?? change.to)
+  const toText = sanitizeInline(
+    typeof change.toName === 'string' && change.toName !== '' ? change.toName : change.to,
+  )
   if (change.from === undefined) return `- 原先没有状态，现在变成了「${toText}」`
-  const fromText = escapeBrackets(change.fromName ?? change.from)
+  const fromText = sanitizeInline(
+    typeof change.fromName === 'string' && change.fromName !== '' ? change.fromName : change.from,
+  )
   return `- 状态从「${fromText}」变成「${toText}」`
 }
 

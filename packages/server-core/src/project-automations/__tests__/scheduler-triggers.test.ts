@@ -285,9 +285,9 @@ describe('POO-530: the trigger source rides dispatch → claim → execute', () 
         '22222222-2222-4222-8222-222222222222',
         '77777777-7777-4777-8777-777777777777',
       ])
-      // The SAME object (not a copy): one assembled source, carried verbatim.
-      expect(executeInputs[0]!.triggerSource).toBe(source)
-      expect(executeInputs[1]!.triggerSource).toBe(source)
+      // One assembled source, carried verbatim to BOTH runs.
+      expect(executeInputs[0]!.triggerSource).toEqual(source)
+      expect(executeInputs[1]!.triggerSource).toEqual(source)
     } finally {
       stop(harness)
     }
@@ -310,7 +310,7 @@ describe('POO-530: the trigger source rides dispatch → claim → execute', () 
       await scheduler.onRunSettled(executeInputs[0]!.runId, { status: 'failed', reason: '第一次没跑成', sessionId: 'sess-1' })
       await wait(40)
       expect(executeInputs).toHaveLength(2)
-      expect(executeInputs[1]!.triggerSource).toBe(source)
+      expect(executeInputs[1]!.triggerSource).toEqual(source)
     } finally {
       stop(harness)
     }
@@ -441,7 +441,7 @@ describe('POO-503 M4: the cold window — edge triggers before the first refresh
       harness.releaseFirstRefresh([makeAutomation({ recentRecords: [handledAtNow()] })])
       await new Promise((resolve) => setTimeout(resolve, 20))
       expect(runSessionIds).toHaveLength(1)
-      expect(executeInputs[0]!.triggerSource).toBe(source)
+      expect(executeInputs[0]!.triggerSource).toEqual(source)
     } finally {
       harness.scheduler.stop()
     }
@@ -453,9 +453,13 @@ describe('POO-503 M4: the cold window — edge triggers before the first refresh
     try {
       await new Promise((resolve) => setTimeout(resolve, 10))
       for (let i = 0; i < 105; i++) {
-        await scheduler.onSessionMetadataTransition(`sess-${i}`, { addedLabelIds: [`lbl-${i}`] })
+        // The first few edges carry a source (POO-530): the overflow log
+        // serializes a DROPPED entry wholesale, so the with-source
+        // serialization branch really runs here.
+        const source = i < 10 ? makeTriggerSource({ sessionId: `sess-${i}` }) : undefined
+        await scheduler.onSessionMetadataTransition(`sess-${i}`, { addedLabelIds: [`lbl-${i}`] }, source)
       }
-      const queue = (scheduler as unknown as { coldWindowTransitions: Array<{ sessionId: string }> }).coldWindowTransitions
+      const queue = (scheduler as unknown as { coldWindowTransitions: Array<{ sessionId: string; triggerSource?: unknown }> }).coldWindowTransitions
       expect(queue).toHaveLength(100)
       // Pin WHICH end was dropped: sess-0..4 (oldest) are gone, sess-5..104
       // (newest) survive in arrival order — dropping the NEWEST end instead
@@ -465,6 +469,12 @@ describe('POO-503 M4: the cold window — edge triggers before the first refresh
       expect(queue.map((entry) => entry.sessionId)).toEqual(
         Array.from({ length: 100 }, (_, i) => `sess-${i + 5}`),
       )
+      // The five dropped entries (sess-0..4, sources attached) went through
+      // the overflow log's JSON.stringify — prove the surviving sources are
+      // plain data that survives the same round-trip.
+      for (const entry of queue.slice(0, 5)) {
+        expect(JSON.parse(JSON.stringify(entry))).toEqual(entry)
+      }
     } finally {
       harness.scheduler.stop()
     }

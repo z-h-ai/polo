@@ -5333,17 +5333,26 @@ export class SessionManager implements ISessionManager {
     const previousBaseIds = new Set(previousLabels.map((label) => extractLabelId(label)))
     // POO-530 (复查): one entry PER newly added base id — a session can carry
     // both 「优先级::3」 and 「优先级」 (valued + boolean of the same label, see
-    // the POO-524 note), and the source must not list that label twice. The
-    // FIRST entry of each base id wins (it carries the value the user set).
+    // the POO-524 note), and the source must not list that label twice. When
+    // a LATER entry of the same id carries a value, it REPLACES the stored
+    // one — a boolean echo must not drop the value the user set
+    // (「优先级」 followed by 「优先级::3」 still reports 取值 3).
     const addedEntries: string[] = []
-    const seenAddedIds = new Set<string>()
+    const entryIndexByBaseId = new Map<string, number>()
     for (const entry of managed.labels ?? []) {
       const baseId = extractLabelId(entry)
-      if (previousBaseIds.has(baseId) || seenAddedIds.has(baseId)) continue
-      seenAddedIds.add(baseId)
-      addedEntries.push(entry)
+      if (previousBaseIds.has(baseId)) continue
+      const existingIndex = entryIndexByBaseId.get(baseId)
+      if (existingIndex === undefined) {
+        entryIndexByBaseId.set(baseId, addedEntries.length)
+        addedEntries.push(entry)
+      } else if (baseId !== entry) {
+        // A valued entry (its base id differs from the full entry) wins over
+        // whatever the same id listed before it.
+        addedEntries[existingIndex] = entry
+      }
     }
-    const addedLabelIds = [...seenAddedIds]
+    const addedLabelIds = [...entryIndexByBaseId.keys()]
     const sessionStatus = managed.sessionStatus !== previous.sessionStatus && managed.sessionStatus !== undefined
       ? managed.sessionStatus
       : undefined
@@ -5389,10 +5398,13 @@ export class SessionManager implements ISessionManager {
         }
         triggerSource.addedLabels = addedEntries.map((entry) => {
           const parsed = parseLabelEntry(entry)
+          // POO-530 (审查 P3): a config entry with a non-string name
+          // (labels/config.json 「name: 123」) must not smuggle a number into
+          // the source — omit the name and let the block render the bare id.
           const name = labelNames?.get(parsed.id)
           return {
             id: parsed.id,
-            ...(name ? { name } : {}),
+            ...(typeof name === 'string' && name !== '' ? { name } : {}),
             // rawValue is the stored text after "::" — the honest string form
             // (the typed value may be a Date, which is not display text).
             ...(parsed.rawValue !== undefined ? { value: parsed.rawValue } : {}),
@@ -5409,8 +5421,17 @@ export class SessionManager implements ISessionManager {
             ? statuses.find((status) => status.id === previous.sessionStatus)
             : undefined
           const toStatus = statuses.find((status) => status.id === sessionStatus)
-          if (fromStatus) fromName = getStatusDisplayName(fromStatus, t)
-          if (toStatus) toName = getStatusDisplayName(toStatus, t)
+          // POO-530 (审查 P3): a broken status config (「label: 123」) makes
+          // the resolver return a non-string — omit the display name and let
+          // the block render the raw id instead of a number.
+          if (fromStatus) {
+            const name = getStatusDisplayName(fromStatus, t)
+            if (typeof name === 'string' && name !== '') fromName = name
+          }
+          if (toStatus) {
+            const name = getStatusDisplayName(toStatus, t)
+            if (typeof name === 'string' && name !== '') toName = name
+          }
         } catch (error) {
           sessionLog.warn(`[ProjectAutomations] trigger source: status config read failed, reporting raw values:`, error)
         }

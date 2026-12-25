@@ -120,7 +120,7 @@ describe('session metadata transitions feed the PA trigger path (POO-503)', () =
       const managed = seedManaged({ id: 'diff-1', projectId: 'proj-a', labels: [] })
       managed.labels = ['lbl-a']
       note(managed, { labels: [], sessionStatus: 'todo' })
-      expect(calls).toMatchObject([{ sessionId: 'diff-1', change: { addedLabelIds: ['lbl-a'] } }])
+      expect(calls.map(({ sessionId, change }) => ({ sessionId, change }))).toEqual([{ sessionId: 'diff-1', change: { addedLabelIds: ['lbl-a'] } }])
     })
 
     it('a label merely remaining (reorder/removal) is NOT a change', () => {
@@ -136,7 +136,7 @@ describe('session metadata transitions feed the PA trigger path (POO-503)', () =
       expect(calls).toEqual([])
       managed.sessionStatus = 'done'
       note(managed, { labels: [], sessionStatus: 'todo' })
-      expect(calls).toMatchObject([{ sessionId: 'diff-3', change: { sessionStatus: 'done' } }])
+      expect(calls.map(({ sessionId, change }) => ({ sessionId, change }))).toEqual([{ sessionId: 'diff-3', change: { sessionStatus: 'done' } }])
     })
 
     it('labels and status changing together ride ONE call with both fields', () => {
@@ -144,7 +144,7 @@ describe('session metadata transitions feed the PA trigger path (POO-503)', () =
       managed.labels = ['lbl-x']
       managed.sessionStatus = 'done'
       note(managed, { labels: [], sessionStatus: 'todo' })
-      expect(calls).toMatchObject([{ sessionId: 'diff-4', change: { addedLabelIds: ['lbl-x'], sessionStatus: 'done' } }])
+      expect(calls.map(({ sessionId, change }) => ({ sessionId, change }))).toEqual([{ sessionId: 'diff-4', change: { addedLabelIds: ['lbl-x'], sessionStatus: 'done' } }])
     })
   })
 
@@ -156,7 +156,7 @@ describe('session metadata transitions feed the PA trigger path (POO-503)', () =
       const managed = seedManaged({ id: 'v-1', projectId: 'proj-a', labels: [] })
       managed.labels = ['priority::3']
       note(managed, { labels: [], sessionStatus: 'todo' })
-      expect(calls).toMatchObject([{ sessionId: 'v-1', change: { addedLabelIds: ['priority'] } }])
+      expect(calls.map(({ sessionId, change }) => ({ sessionId, change }))).toEqual([{ sessionId: 'v-1', change: { addedLabelIds: ['priority'] } }])
     })
 
     it('a value-only change (priority::3 → priority::5) is NOT a new label', () => {
@@ -170,7 +170,7 @@ describe('session metadata transitions feed the PA trigger path (POO-503)', () =
       const managed = seedManaged({ id: 'v-3', projectId: 'proj-a', labels: ['priority::3'] })
       managed.labels = ['priority::3', 'bug']
       note(managed, { labels: ['priority::3'], sessionStatus: 'todo' })
-      expect(calls).toMatchObject([{ sessionId: 'v-3', change: { addedLabelIds: ['bug'] } }])
+      expect(calls.map(({ sessionId, change }) => ({ sessionId, change }))).toEqual([{ sessionId: 'v-3', change: { addedLabelIds: ['bug'] } }])
     })
 
     it('a valued entry gained alongside a kept plain id of the SAME label is not an addition', () => {
@@ -193,14 +193,14 @@ describe('session metadata transitions feed the PA trigger path (POO-503)', () =
       const managed = seedManaged({ id: 'v-5', projectId: 'proj-a', labels: [] })
       managed.labels = ['priority::3', 'priority::5', 'priority']
       note(managed, { labels: [], sessionStatus: 'todo' })
-      expect(calls).toMatchObject([{ sessionId: 'v-5', change: { addedLabelIds: ['priority'] } }])
+      expect(calls.map(({ sessionId, change }) => ({ sessionId, change }))).toEqual([{ sessionId: 'v-5', change: { addedLabelIds: ['priority'] } }])
     })
 
     it('mixed labels map each to its base id, order preserved', () => {
       const managed = seedManaged({ id: 'v-6', projectId: 'proj-a', labels: [] })
       managed.labels = ['bug', 'priority::3', 'due::2026-01-30']
       note(managed, { labels: [], sessionStatus: 'todo' })
-      expect(calls).toMatchObject([
+      expect(calls.map(({ sessionId, change }) => ({ sessionId, change }))).toEqual([
         { sessionId: 'v-6', change: { addedLabelIds: ['bug', 'priority', 'due'] } },
       ])
     })
@@ -210,7 +210,7 @@ describe('session metadata transitions feed the PA trigger path (POO-503)', () =
     it('setSessionLabels: an additive write fires once; rewriting the same labels does not', async () => {
       const managed = seedManaged({ id: 'w-labels', projectId: 'proj-a', labels: [] })
       await sm.setSessionLabels('w-labels', ['lbl-a', 'lbl-b'])
-      expect(calls).toMatchObject([{ sessionId: 'w-labels', change: { addedLabelIds: ['lbl-a', 'lbl-b'] } }])
+      expect(calls.map(({ sessionId, change }) => ({ sessionId, change }))).toEqual([{ sessionId: 'w-labels', change: { addedLabelIds: ['lbl-a', 'lbl-b'] } }])
 
       calls = []
       await sm.setSessionLabels('w-labels', ['lbl-a', 'lbl-b'])
@@ -220,7 +220,7 @@ describe('session metadata transitions feed the PA trigger path (POO-503)', () =
     it('setSessionStatus: only the transition into another status fires', async () => {
       seedManaged({ id: 'w-status', projectId: 'proj-a', sessionStatus: 'todo' })
       await sm.setSessionStatus('w-status', 'doing' as never)
-      expect(calls).toMatchObject([{ sessionId: 'w-status', change: { sessionStatus: 'doing' } }])
+      expect(calls.map(({ sessionId, change }) => ({ sessionId, change }))).toEqual([{ sessionId: 'w-status', change: { sessionStatus: 'doing' } }])
 
       calls = []
       await sm.setSessionStatus('w-status', 'doing' as never)
@@ -235,7 +235,7 @@ describe('session metadata transitions feed the PA trigger path (POO-503)', () =
       }).applyExternalSessionMetadata(managed, header)
       // The two mutation points (:4947 labels, :4965 status) each report their
       // own transition — two genuine transitions, one call each.
-      expect(calls).toMatchObject([
+      expect(calls.map(({ sessionId, change }) => ({ sessionId, change }))).toEqual([
         { sessionId: 'w-ext', change: { addedLabelIds: ['lbl-ext'] } },
         { sessionId: 'w-ext', change: { sessionStatus: 'done' } },
       ])
@@ -291,6 +291,10 @@ describe('session metadata transitions feed the PA trigger path (POO-503)', () =
       })
       // The trigger time rides the scheduler's Asia/Shanghai wall clock.
       expect(triggerSource.triggeredAt).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/)
+      // POO-530 (审查): the assembled source IS the plain data — a wholesale
+      // JSON round-trip (what the cold-window overflow log does to a dropped
+      // entry) preserves it exactly.
+      expect(JSON.parse(JSON.stringify(triggerSource))).toEqual(triggerSource)
     })
 
     it('a workspace session (no project) resolves its path in the legacy root', () => {
@@ -360,16 +364,53 @@ describe('session metadata transitions feed the PA trigger path (POO-503)', () =
       expect(triggerSource.sessionFilePath).toBe(getSessionFilePath(projectSessionStoreRoot(tmpRoot, 'proj-a'), 'src-name'))
     })
 
-    it('the same base label added twice (valued + boolean) is listed ONCE, first entry wins', () => {
+    it('the same base label added twice (valued + boolean) is listed ONCE', () => {
       saveLabelConfig(tmpRoot, { version: 1, labels: [{ id: 'priority', name: '优先级' }] })
       const managed = seedManaged({ id: 'src-dedupe', projectId: 'proj-a', labels: [] })
       managed.labels = ['priority::3', 'priority']
       note(managed, { labels: [], sessionStatus: 'todo' })
       expect(calls).toHaveLength(1)
-      // One entry per base id — the FIRST entry carries the value the user
-      // set, the boolean echo is not a second 「优先级」 row.
+      // One entry per base id — the unvalued echo is not a second 「优先级」
+      // row, and the valued entry keeps the value the user set.
       expect(calls[0]!.triggerSource.addedLabels).toEqual([{ id: 'priority', name: '优先级', value: '3' }])
       expect(calls[0]!.change).toEqual({ addedLabelIds: ['priority'] })
+    })
+
+    it('a boolean echo listed BEFORE the valued entry does not drop the value', () => {
+      saveLabelConfig(tmpRoot, { version: 1, labels: [{ id: 'priority', name: '优先级' }] })
+      const managed = seedManaged({ id: 'src-dedupe-rev', projectId: 'proj-a', labels: [] })
+      managed.labels = ['priority', 'priority::3']
+      note(managed, { labels: [], sessionStatus: 'todo' })
+      expect(calls).toHaveLength(1)
+      // POO-530 (审查): the LATER valued entry replaces the boolean one —
+      // 「第一条胜出」 would have thrown the value away.
+      expect(calls[0]!.triggerSource.addedLabels).toEqual([{ id: 'priority', name: '优先级', value: '3' }])
+      expect(calls[0]!.change).toEqual({ addedLabelIds: ['priority'] })
+    })
+
+    it('a broken config (non-string label/status name) degrades to ids and raw values', () => {
+      // labels/config.json with 「name: 123」 and a status labelled 123: the
+      // assembly must not smuggle numbers into the source — the ref carries
+      // only the id and the statusChange falls back to raw values.
+      saveLabelConfig(tmpRoot, { version: 1, labels: [{ id: 'lbl-num', name: 123 as never }] })
+      saveStatusConfig(tmpRoot, {
+        version: 1,
+        statuses: [
+          { id: 'todo', label: '待办中', category: 'open', isFixed: true, isDefault: false, order: 1 },
+          { id: 'done', label: 'Done', category: 'closed', isFixed: true, isDefault: false, order: 2 },
+          { id: 'cancelled', label: 'Cancelled', category: 'closed', isFixed: true, isDefault: false, order: 3 },
+          { id: 'shipped', label: 123 as never, category: 'closed', isFixed: false, isDefault: false, order: 4 },
+        ],
+        defaultStatusId: 'todo',
+      })
+      const managed = seedManaged({ id: 'src-num', projectId: 'proj-a', labels: [], sessionStatus: 'todo' })
+      managed.labels = ['lbl-num::7']
+      managed.sessionStatus = 'shipped'
+      note(managed, { labels: [], sessionStatus: 'todo' })
+      expect(calls).toHaveLength(1)
+      const { triggerSource } = calls[0]!
+      expect(triggerSource.addedLabels).toEqual([{ id: 'lbl-num', value: '7' }])
+      expect(triggerSource.statusChange).toEqual({ from: 'todo', fromName: '待办中', to: 'shipped' })
     })
 
     it('anything else throwing during assembly degrades the source to undefined — the CALL still happens', () => {
