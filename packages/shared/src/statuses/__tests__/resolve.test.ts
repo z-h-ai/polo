@@ -185,3 +185,18 @@ describe('resolveTriggerStatus (POO-525)', () => {
     }
   });
 });
+
+// POO-525: the renderer imports this module BY VALUE (session-status-config
+// delegates getStatusLabel here), so the electron renderer build resolves the
+// subpath through @polo-ai/shared's exports map — a missing entry fails the
+// vite build with "Missing ./statuses/resolve specifier" (main-process esbuild
+// inlines sources and never consults the map, so only this pin catches it).
+describe('the package.json exports map (POO-525)', () => {
+  it('maps ./statuses/resolve → src/statuses/resolve.ts, because the renderer build resolves this subpath through the exports table', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    const pkgPath = join(import.meta.dir, '..', '..', '..', 'package.json');
+    const pkg = JSON.parse(readFileSync(pkgPath, 'utf-8'));
+    expect(pkg.exports['./statuses/resolve']).toBe('./src/statuses/resolve.ts');
+  });
+});
