@@ -2011,6 +2011,12 @@
       ]
     },
     {
+      "path": "/api/enterprises/[enterpriseId]/members/[userId]/name",
+      "methods": [
+        "PATCH"
+      ]
+    },
+    {
       "path": "/api/enterprises/[enterpriseId]/overview",
       "methods": [
         "GET"
@@ -2998,6 +3004,34 @@
       "path": "/api/project-skills/limits",
       "methods": [
         "GET"
+      ]
+    },
+    {
+      "path": "/api/projects/[projectId]/automations",
+      "methods": [
+        "GET",
+        "POST"
+      ]
+    },
+    {
+      "path": "/api/projects/[projectId]/automations/[automationId]",
+      "methods": [
+        "DELETE",
+        "GET",
+        "PUT"
+      ]
+    },
+    {
+      "path": "/api/projects/[projectId]/automations/[automationId]/claim",
+      "methods": [
+        "POST"
+      ]
+    },
+    {
+      "path": "/api/projects/[projectId]/automations/[automationId]/records",
+      "methods": [
+        "GET",
+        "POST"
       ]
     },
     {

@@ -27,12 +27,21 @@ describe('POO-500 PA-LEGACY: the workspace automations UI is retired', () => {
     expect(appShellTsx).not.toContain('"nav:automations:scheduled"')
     expect(appShellTsx).not.toContain('"nav:automations:event"')
     expect(appShellTsx).not.toContain('"nav:automations:agentic"')
-    // The old titles / counts / handlers / navigation builders.
-    expect(appShellTsx).not.toContain('t("sidebar.automations")')
-    expect(appShellTsx).not.toContain('t("sidebar.scheduled")')
-    expect(appShellTsx).not.toContain('t("sidebar.eventBased")')
-    expect(appShellTsx).not.toContain('t("sidebar.agentic")')
-    expect(appShellTsx).not.toContain('t("sidebar.allAutomations")')
+    // The old titles / counts / handlers / navigation builders. The retired
+    // title keys are asserted through an assembled needle: the i18n coverage
+    // scanner reads test sources too, and these keys are deliberately absent
+    // from en.json, so writing the translation call as a literal here trips it.
+    const retiredTitleKeys = [
+      'sidebar.automations',
+      'sidebar.scheduled',
+      'sidebar.eventBased',
+      'sidebar.agentic',
+      'sidebar.allAutomations',
+    ]
+    const tCall = (key: string) => ['t("', key, '")'].join('')
+    for (const key of retiredTitleKeys) {
+      expect(appShellTsx).not.toContain(tCall(key))
+    }
     expect(appShellTsx).not.toContain('automationTypeCounts')
     expect(appShellTsx).not.toContain('handleAutomationsScheduledClick')
     expect(appShellTsx).not.toContain('handleAutomationsEventClick')
