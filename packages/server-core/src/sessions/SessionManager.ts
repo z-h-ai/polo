@@ -289,8 +289,10 @@ import { type ThinkingLevel, type ThinkingPolicy, DEFAULT_THINKING_LEVEL, HELPER
 import type { ThinkingLevelOrigin } from '@polo-ai/shared/sessions'
 import { evaluateAutoLabels } from '@polo-ai/shared/labels/auto'
 import { listLabels, loadLabelConfig } from '@polo-ai/shared/labels/storage'
-import { extractLabelId, resolveSessionLabels } from '@polo-ai/shared/labels'
+import { extractLabelId, resolveSessionLabels, resolveTriggerLabel } from '@polo-ai/shared/labels'
 import { ensureLabelsExist } from '@polo-ai/shared/labels/crud'
+// POO-510: one-time repair of pre-POO-510 empty label ids (non-English names).
+import { repairLegacyLabelIds } from '@polo-ai/shared/labels/repair'
 import { loadStatusConfig } from '@polo-ai/shared/statuses/storage'
 import { AutomationSystem, createPromptHistoryEntry, appendAutomationHistoryEntry, type AutomationSystemMetadataSnapshot } from '@polo-ai/shared/automations'
 import { suspendLegacyWorkspaceAutomations } from '../automations/legacy-suspend'
@@ -4409,7 +4411,14 @@ export class SessionManager implements ISessionManager {
         if (projectId !== sessionProjectId) {
           return { ok: false, error: '只能给当前对话所属的项目设置任务' }
         }
-        const parsed = CreateProjectAutomationInputSchema.safeParse(input)
+        // POO-510: the model may put a spoken label NAME in trigger.labelId —
+        // resolve it (or fail with the available-labels list) BEFORE schema
+        // parsing, so the server never sees an unresolved name.
+        const labelResolved = this.resolveTriggerLabelNameInInput(managed, input)
+        if (!labelResolved.ok) {
+          return { ok: false, error: labelResolved.error }
+        }
+        const parsed = CreateProjectAutomationInputSchema.safeParse(labelResolved.input)
         if (!parsed.success || parsed.data === undefined) {
           return { ok: false, error: '任务设置有缺漏：定时任务要给时间（freq+time，周/月还要 weekdays/monthDay），触发任务要给 event 和对应的标签或状态' }
         }
@@ -4468,7 +4477,15 @@ export class SessionManager implements ISessionManager {
         if (projectId !== sessionProjectId) {
           return { ok: false, error: '只能改当前对话所属的项目的任务' }
         }
-        const parsed = UpdateProjectAutomationInputSchema.safeParse(input)
+        // POO-510: same label-name resolution as create — update inputs are
+        // partial (trigger may be absent/null/only-one-field), so anything
+        // that is not a labelAdd trigger with a non-blank labelId rides
+        // through untouched.
+        const labelResolved = this.resolveTriggerLabelNameInInput(managed, input)
+        if (!labelResolved.ok) {
+          return { ok: false, error: labelResolved.error }
+        }
+        const parsed = UpdateProjectAutomationInputSchema.safeParse(labelResolved.input)
         if (!parsed.success || parsed.data === undefined) {
           return { ok: false, error: '改动有缺漏：至少要带一个要改的字段；定时和触发条件不能同时给' }
         }
@@ -4484,6 +4501,50 @@ export class SessionManager implements ISessionManager {
           return { ok: false, error: failureMessage(error) }
         }
       },
+    }
+  }
+
+  /**
+   * POO-510: the automations_* tools pass `trigger.labelId` through verbatim
+   * and the model has no tool to look up label ids — a label NAME spoken by
+   * the user used to be stored (or schema-rejected) as-is. Before contract
+   * parsing this resolves a labelAdd trigger's labelId against the workspace
+   * label config: an exact label id passes through (matchedBy 'id'), anything
+   * else is matched case/whitespace-insensitively against label names. On
+   * failure the resolution error (which lists the available labels) is
+   * returned and the server is NEVER called. All other fields ride through
+   * untouched — update inputs are partial, so a non-object trigger (absent,
+   * null when switching kinds), another event, or a blank/missing labelId
+   * falls back to the original input and the schema's own verdict.
+   */
+  private resolveTriggerLabelNameInInput(
+    managed: ManagedSession,
+    input: unknown,
+  ): { ok: true; input: unknown } | { ok: false; error: string } {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      return { ok: true, input }
+    }
+    const record = input as Record<string, unknown>
+    const trigger = record.trigger
+    if (!trigger || typeof trigger !== 'object' || Array.isArray(trigger)) {
+      return { ok: true, input }
+    }
+    const triggerRecord = trigger as Record<string, unknown>
+    if (
+      triggerRecord.event !== 'labelAdd'
+      || typeof triggerRecord.labelId !== 'string'
+      || triggerRecord.labelId.trim() === ''
+    ) {
+      return { ok: true, input }
+    }
+    const labelConfig = loadLabelConfig(managed.workspace.rootPath)
+    const resolved = resolveTriggerLabel(triggerRecord.labelId, labelConfig.labels)
+    if (!resolved.ok) {
+      return { ok: false, error: resolved.error }
+    }
+    return {
+      ok: true,
+      input: { ...record, trigger: { ...triggerRecord, labelId: resolved.labelId } },
     }
   }
 
@@ -5675,6 +5736,28 @@ export class SessionManager implements ISessionManager {
           }
         } catch (error) {
           sessionLog.warn('[POO-363] Workspace permission-mode default migration errored; continuing startup:', error)
+        }
+
+        // POO-510: one-time per-workspace repair of pre-POO-510 EMPTY label
+        // ids (non-English label names got id '' under the slug-only rule).
+        // Must run BEFORE session restore below so every downstream reader
+        // (session headers, automations, RPC) sees the renamed id. Best-effort
+        // like the POO-363 migration: a workspace that cannot be repaired is
+        // logged and retried next boot, never blocks startup. Idempotent —
+        // a workspace without empty ids is a zero-write no-op.
+        try {
+          for (const workspace of this.getRuntimeWorkspaces()) {
+            try {
+              const repair = await repairLegacyLabelIds(workspace.rootPath)
+              if (repair.repaired > 0) {
+                sessionLog.info(`[POO-510] Repaired empty label id in ${workspace.id} (${repair.sessionsUpdated} session(s) rewritten)`)
+              }
+            } catch (error) {
+              sessionLog.warn(`[POO-510] Empty label id repair failed for ${workspace.id}; will retry next boot:`, error)
+            }
+          }
+        } catch (error) {
+          sessionLog.warn('[POO-510] Empty label id repair errored; continuing startup:', error)
         }
       }
 

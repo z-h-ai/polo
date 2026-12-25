@@ -79,3 +79,49 @@ export function resolveSessionLabels(
 
   return { resolved, unknown, available, reasons };
 }
+
+// ============================================================
+// Trigger Label Resolution (POO-510)
+// ============================================================
+
+export type ResolveTriggerLabelResult =
+  | { ok: true; labelId: string; matchedBy: 'id' | 'name' }
+  | { ok: false; error: string };
+
+/**
+ * Resolve a trigger's label reference (POO-510) against the workspace's
+ * configured label tree. Pure function — safe for the browser barrel.
+ *
+ * The automations tools pass `trigger.labelId` through verbatim and the model
+ * has no way to look up label ids, so the ref may be a NAME the user spoke.
+ * Resolution order: exact ID first, then case/whitespace-insensitive name —
+ * matching the resolveSessionLabels precedence.
+ *
+ * On failure the error lists the available label names so the model can pick
+ * the right one on the next attempt (first 30, then 「等」; an empty tree
+ * says 「（还没有标签）」).
+ */
+export function resolveTriggerLabel(
+  labelRef: string,
+  labels: LabelConfig[],
+): ResolveTriggerLabelResult {
+  const ref = labelRef.trim();
+  const flat = flattenLabels(labels);
+
+  const byId = flat.find(l => l.id === ref);
+  if (byId) return { ok: true, labelId: byId.id, matchedBy: 'id' };
+
+  const byName = flat.find(l => l.name.trim().toLowerCase() === ref.toLowerCase());
+  if (byName) return { ok: true, labelId: byName.id, matchedBy: 'name' };
+
+  const names = flat.map(l => l.name.trim());
+  const availableList = names.length === 0
+    ? '（还没有标签）'
+    : names.length > 30
+      ? `${names.slice(0, 30).join('、')} 等`
+      : names.join('、');
+  return {
+    ok: false,
+    error: `没有叫「${ref}」的标签。这个工作区里可用的标签：${availableList}`,
+  };
+}

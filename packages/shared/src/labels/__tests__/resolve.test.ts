@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'bun:test';
-import { resolveSessionLabels } from '../resolve.ts';
+import { resolveSessionLabels, resolveTriggerLabel } from '../resolve.ts';
 import type { LabelConfig } from '../types.ts';
 
 // ----- Fixture -----
@@ -170,5 +170,66 @@ describe('resolveSessionLabels', () => {
       const r = resolveSessionLabels(['effort::2'], LABELS);
       expect(r.resolved).toEqual(['effort::2']);
     });
+  });
+});
+
+// POO-510: trigger.labelId may be a spoken label NAME — resolution order is
+// exact ID first, then case/whitespace-insensitive name.
+describe('resolveTriggerLabel (POO-510)', () => {
+  it('resolves an exact ID with matchedBy "id"', () => {
+    const r = resolveTriggerLabel('bug', LABELS);
+    expect(r).toEqual({ ok: true, labelId: 'bug', matchedBy: 'id' });
+  });
+
+  it('resolves a nested child by ID', () => {
+    const r = resolveTriggerLabel('effort', LABELS);
+    expect(r).toEqual({ ok: true, labelId: 'effort', matchedBy: 'id' });
+  });
+
+  it('resolves by display name (matchedBy "name")', () => {
+    const r = resolveTriggerLabel('Bug', LABELS);
+    expect(r).toEqual({ ok: true, labelId: 'bug', matchedBy: 'name' });
+  });
+
+  it('name matching ignores case and surrounding whitespace (both sides)', () => {
+    expect(resolveTriggerLabel('  SUBAGENT  ', LABELS)).toEqual({ ok: true, labelId: 'subagent', matchedBy: 'name' });
+    expect(resolveTriggerLabel('priority', [{ id: 'p1', name: '  Priority  ' }]))
+      .toEqual({ ok: true, labelId: 'p1', matchedBy: 'name' });
+  });
+
+  it('an exact ID wins when some other label carries the same name', () => {
+    const labels: LabelConfig[] = [{ id: 'done', name: 'Bug' }, { id: 'bug', name: 'Done' }];
+    expect(resolveTriggerLabel('bug', labels)).toEqual({ ok: true, labelId: 'bug', matchedBy: 'id' });
+  });
+
+  it('unknown ref fails with the available-name list', () => {
+    const r = resolveTriggerLabel('不存在', LABELS);
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.error).toContain('不存在');
+      expect(r.error).toContain('Bug');
+      expect(r.error).toContain('Effort');
+      expect(r.error).toContain('、');
+    }
+  });
+
+  it('empty tree fails with the no-labels wording', () => {
+    const r = resolveTriggerLabel('已完成', []);
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.error).toContain('（还没有标签）');
+    }
+  });
+
+  it('more than 30 names lists the first 30 plus 等', () => {
+    const many: LabelConfig[] = Array.from({ length: 35 }, (_, i) => ({ id: `l${i}`, name: `标签${i}` }));
+    const r = resolveTriggerLabel('没有的', many);
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.error).toContain('标签0');
+      expect(r.error).toContain('标签29');
+      expect(r.error).toContain(' 等');
+      expect(r.error).not.toContain('标签34');
+    }
   });
 });
