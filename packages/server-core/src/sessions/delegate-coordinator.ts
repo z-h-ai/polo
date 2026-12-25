@@ -146,6 +146,9 @@ export interface DelegateCoordinator {
   inFlightCount(): number;
 }
 
+/** 终审 4：已结算 run 的登记（run + 已落盘日志条目，供迟到用量回写）。 */
+interface SettledRunRecord { run: PendingRun; entry: DelegateLogEntry }
+
 /** Slot-reservation placeholder; replaced by the real PendingRun at start. */
 const PLACEHOLDER_RUN = { placeholder: true } as unknown as PendingRun;
 
@@ -208,7 +211,7 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
   const queued = new Map<string, QueuedDispatch>();
   /** 阻塞 7：取消/崩溃的排队者的预结算交回（dispatch 醒来直接返回）。 */
   const queuedSettledResults = new Map<string, DelegateToolResult>();
-  const settledRuns = new Map<string, PendingRun>();
+  const settledRuns = new Map<string, SettledRunRecord>();
   /** 主人本轮花费的基线（回合开始时的 token 用量快照）。 */
   let mainSpendBaseline = 0;
   /** 低项（审查）：回合失效标记——cancelAll/failAll 后置位，resetTurnBudget
@@ -493,9 +496,6 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
     run.settled = true;
     if (run.timeoutTimer) clearTimeout(run.timeoutTimer);
     if (inFlight.get(run.runId) === run) inFlight.delete(run.runId);
-    // 阻塞 8：登记已结算的 run——迟到的 delegate_result（用量在结算后才到）
-    // 仍要补记账。保留到进程尾（键数量有限：每回合至多几十个）。
-    settledRuns.set(run.runId, run);
     if (extra.release !== false) releaseSlot();
 
     const durationMs = Math.max(0, deps.now() - run.startedAt);
@@ -538,6 +538,10 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
     };
     deps.appendLog(entry);
     deps.emitDiagEvent?.({ status: 'settled', tier: run.tierResolved, ...(extra.failure ? { code: extra.failure.code } : {}) });
+    // 阻塞 8：登记已结算的 run——迟到的 delegate_result（用量在结算后才到）
+    // 仍要补记账。保留到进程尾（键数量有限：每回合至多几十个）。
+    // 终审 4：连同已落盘的日志条目一起保留，迟到用量回写为关联修正记录。
+    settledRuns.set(run.runId, { run, entry });
     run.resolve(result);
   }
 
@@ -901,12 +905,16 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
             ? {
                 failure: outcome.failure
                   ? { code: outcome.failure.code as import('@polo-ai/shared/agent/delegate/contract').DelegateFailureCode, message: outcome.failure.message }
-                  : {
-                      code: 'no_progress' as const,
-                      message: structured.unparseableJson
-                        ? 'delegate reply was truncated or malformed JSON — downgraded to partial'
-                        : `delegate reported ${effectiveStatus}`,
-                    },
+                  : effectiveStatus === 'cancelled'
+                    // 终审 3：worker 主动终止（重初始化/关闭）而主进程未取消
+                    // 时，失败码是 cancelled_by_user，不是 model_error。
+                    ? { code: 'cancelled_by_user' as const, message: 'delegate terminated by the worker' }
+                    : {
+                        code: 'no_progress' as const,
+                        message: structured.unparseableJson
+                          ? 'delegate reply was truncated or malformed JSON — downgraded to partial'
+                          : `delegate reported ${effectiveStatus}`,
+                      },
               }
             : {}),
         };
@@ -919,7 +927,9 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
           uncertainCount: structured.uncertain.length,
           returnSummary: summarizeForLog(structured.conclusion, DELEGATE_RETURN_SUMMARY_CHARS),
           sessionId: ctx.sessionId,
-          ...(outcome.failure ? { failure: outcome.failure } : {}),
+          // 终审 3：合成失败码（worker 终止 → cancelled_by_user 等）同样进
+          // 日志——runResult.failure 已含 outcome.failure 或合成码。
+          ...(runResult.failure ? { failure: runResult.failure } : {}),
         });
       })();
 
@@ -977,10 +987,24 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
      * 实际型号仍进回合预算，不丢计量。
      */
     recordLateResult(runId: string, result: { usage?: DelegateUsage; model?: string }): void {
-      const run = settledRuns.get(runId);
-      if (!run) return;
-      if (result.usage) applyUsageToBudget(result.usage, result.model);
-      deps.emitDiagEvent?.({ status: 'settled', tier: run.tierResolved, code: 'late_usage_recorded' });
+      const settled = settledRuns.get(runId);
+      if (!settled) return;
+      const { entry } = settled;
+      if (result.usage) {
+        const applied = applyUsageToBudget(result.usage, result.model);
+        // 终审 4：迟到用量回写日志——文件 append-only，按仓内惯例补一条
+        // 同 delegateId 的关联修正记录（correction: true），消费方按
+        // delegateId 取末条即得完整计量。
+        deps.appendLog({
+          ...entry,
+          usage: result.usage,
+          cost: applied.cost,
+          pricingEstimated: applied.pricingEstimated,
+          ...(result.model !== undefined ? { modelActual: result.model } : {}),
+          correction: true,
+        });
+      }
+      deps.emitDiagEvent?.({ status: 'settled', tier: entry.tierResolved, code: 'late_usage_recorded' });
     },
 
     /** 阻塞 3：预算按回合并——回合开始时重置并注入主人本轮 **token 用量**

@@ -85,7 +85,7 @@
 
 - [x] 阻塞 1：围栏校验字符串＝工具执行字符串——`~/$HOME/@` 展开形式直接拒（DELEGATE_PATH_FORM_FORBIDDEN）；校验后绝对路径写回参数再执行（照 wrapAppSandboxFileTool 先例）；wire `W-FENCE-FORMS`（~/@ × read/grep/find/ls，无泄漏）
 - [x] 阻塞 2：call_llm 显式点名 `request.model !== undefined` 原样返回（不再被档位默认静默替换）；`pi-query-llm.test.ts` 新用例：点名 X → 请求仍是 X
-- [x] 中 3：W-FR24 重做——`POLO_TURN_RUNTIME_PARAMS = {"firstEventTimeoutMs":2000,"streamIdleTimeoutMs":2000}` 压到 2 秒，真实主回合（模型发起 delegate 工具调用→主进程 delegate_run→工具代执行拖 5 秒→回合收尾），断言 `polo_turn_end.outcome=completed` 且 reasons 不含 no_response/stalled；W-H9 重做——先跑真实主回合携带 `activeSessionTools: []`（过滤器武装）再起脑子，断言脑子代理工具在请求头、未激活的主会话工具被剥
+- [x] 中 3：W-FR24 重做——`POLO_TURN_RUNTIME_PARAMS = {"firstEventTimeoutMs":2000,"streamIdleTimeoutMs":2000}` 压到 2 秒，真实主回合（模型发起 delegate 工具调用→主进程 delegate_run→工具代执行拖 5 秒→回合收尾），断言 `polo_turn_end.outcome=completed` 且 reasons 不含 no_response/stalled；W-H9——**更正（终审 1）**：wire 夹具未加载 `--preload`，生产靠拦截器 bundle 注入请求头过滤器，该用例不可能因过滤器而失败（ H9 本身按构造成立：过滤器只对显式登记名单生效，`pi-context-registry.ts:203-209`，已有单测钉住「未登记名不进 registered 就不剥」）。带 preload 的 wire 用例或验收观察已登记验收清单
 - [x] 中 4：主人花费＝本轮 `tokenUsage.totalTokens` 增量 × 策略最高单价（积分，costUsd 对自定义端点恒 0 弃用）；`delegate-policy.ts`/`budget.ts` 单位注释元→积分
 - [x] 中 5：像 JSON 但解析失败的交回标 `unparseableJson` → 降级 partial + no_progress，结论保留；协调器用例钉住
 - [x] 中 6（Plan r7）：被取消/超时的脑子回**只带用量、不带结论**的 delegate_result；contract 词表加回 cancelled；协调器迟到记账承接；wire `W-CANCEL-USAGE` 钉住（usage-only、text 空、totalTokens>0）
@@ -96,7 +96,13 @@
 
 | 命令 | 结果 |
 |---|---|
-| wire 全量 | 15 pass / 0 fail（28s；含 W-FENCE-FORMS、W-FR24 重做、W-H9 真过滤、W-CANCEL-USAGE） |
+| wire 全量 | 15 pass / 0 fail（28s；含 W-FENCE-FORMS、W-FR24 重做、W-CANCEL-USAGE（W-H9 用例存在但**不验过滤器**——见上更正）） |
 | delegate-coordinator.test.ts | 21 pass / 0 fail（token 增量折算、半截 JSON 降级） |
 | pi-query-llm.test.ts | 7 pass / 0 fail（点名不改＋缺省对照） |
 | 全套（shared agent / server-core sessions / session-tools-core / support / UI） | 复跑于下方总验证 |
+
+
+## 终审收尾登记（终审 1、5；提交见 git log 顶部）
+
+- **H9 验证缺口登记（终审 1）**：现 wire 夹具无 `--preload`，请求头过滤器的生产注入路径（拦截器 bundle）未被 wire 覆盖。已登记验收清单：① 后续给 delegate wire 夹具补 `--preload`（拦截器 bundle）的用例，或 ② 卡 7 验收观察（按需加载开启的会话里跑换脑，确认脑子代理工具不被剥——H9 本身按构造成立：过滤器只按显式登记名单过滤，`pi-context-registry.ts:203-209` 有单测）。
+- **相对上限偏宽登记（终审 5，不改代码）**：`budget.ts` 的主人花费折算现按「每个 token 用输入＋输出价合计」计——比设计宽约一倍。已登记卡 4 / 验收卡清单：放量前把主人花费改为输入/输出 token 分别按对应价计价（`estimateCost` 已具备分项计价能力，改动点只在 SessionManager 注入的 token 增量拆分）。

@@ -7,10 +7,25 @@
  * test below ensures the full request shape propagates end-to-end and fails loudly
  * if someone adds a new LLMQueryRequest field and forgets to plumb it through.
  */
-import { describe, expect, it } from 'bun:test';
-import { PiAgent } from '../pi-agent.ts';
+import { describe, expect, it, mock } from 'bun:test';
 import type { BackendConfig } from '../backend/types.ts';
 import type { LLMQueryRequest, LLMQueryResult } from '../llm-tool.ts';
+
+// 终审 2：桩一个带档位的策略——没有策略时「点名透传」与「走了档位解析」
+// 都原样返回，用例钉不住修复。必须在导入 pi-agent（及其 storage 依赖）前
+// 注册 mock。
+const TIERED_POLICY = {
+  version: 1 as const,
+  tiers: { runner: { defaultModel: 'tier-default-model', models: ['tier-default-model'] } },
+};
+const actualStorage = await import('../../config/storage.ts');
+mock.module('../../config/storage.ts', () => ({
+  ...actualStorage,
+  getAdminDelegatePolicy: () => TIERED_POLICY,
+}));
+const piAgentModule = await import('../pi-agent.ts');
+const PiAgent = piAgentModule.PiAgent;
+type PiAgent = import('../pi-agent.ts').PiAgent;
 
 function createConfig(overrides: Partial<BackendConfig> = {}): BackendConfig {
   return {
@@ -275,10 +290,12 @@ describe('PiAgent.queryLlm — subprocess RPC round-trip', () => {
     const pending = executeSessionTool('call_llm', { prompt: 'do a focused subtask', model: 'named-model-X' });
     await flushMicrotasks();
 
-    // 走了 llm_query 且 request.model 仍是点名的 X。
+    // 走了 llm_query 且 request.model 仍是点名的 X（策略在位——修复前的
+    // 代码会把它静默替换成 tier-default-model）。
     const outbound = sent.find((m: any) => m.type === 'llm_query') as any;
     expect(outbound).toBeDefined();
     expect(outbound.request.model).toBe('named-model-X');
+    expect(outbound.strictModel).toBeUndefined();
 
     (agent as any).handleLine(JSON.stringify({
       type: 'llm_query_result',
@@ -289,14 +306,14 @@ describe('PiAgent.queryLlm — subprocess RPC round-trip', () => {
     expect(toolResult.isError).toBe(false);
     expect(toolResult.content).toContain('named ok');
 
-    // 对照：省略型号时档位解析填入档默认 + strictModel（高 9 的另一半）。
+    // 对照：省略型号时档位解析填入档默认 + strictModel（高 9 的另一半；
+    // 策略在位——这正是「走了档位解析」的判别）。
     const pending2 = executeSessionTool('call_llm', { prompt: 'subtask without a model' });
     await flushMicrotasks();
     const outbound2 = sent.find((m: any) => m.type === 'llm_query' && m.request.prompt === 'subtask without a model') as any;
     expect(outbound2).toBeDefined();
-    // 测试环境的 miniModel 未配档位策略（getAdminDelegatePolicy 为空）——
-    // 竞态回落：请求不带档位型号、也不带 strictModel。
-    expect(outbound2.strictModel).toBeUndefined();
+    expect(outbound2.request.model).toBe('tier-default-model');
+    expect(outbound2.strictModel).toBe(true);
 
     (agent as any).handleLine(JSON.stringify({
       type: 'llm_query_result',

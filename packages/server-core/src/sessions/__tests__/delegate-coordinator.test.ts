@@ -336,6 +336,32 @@ describe('超时计时器（阻塞 8：超时结算发 delegate_cancel）', () =
       model: 'run-default',
     });
     expect(h.deps.budget.delegateSpendSoFar).toBeGreaterThan(spendBefore);
+    // 终审 4：迟到用量回写日志——同 delegateId 的关联修正记录，usage/cost
+    // 齐（RC-01 的超时/取消条目不再空计量）。
+    const corrections = h.logs.filter(e => e.delegateId === h.runIds[0]! && e.correction === true);
+    expect(corrections).toHaveLength(1);
+    expect(corrections[0]!.usage?.totalTokens).toBe(1_000_000);
+    expect(corrections[0]!.cost?.total).toBeGreaterThan(0);
+    expect(corrections[0]!.modelActual).toBe('run-default');
+    expect(corrections[0]!.sessionId).toBe(CTX.sessionId);
+  }, 10_000);
+
+  it('终审 3：worker 主动终止（未取消）的失败码是 cancelled_by_user', async () => {
+    const h = makeHarness();
+    const coordinator = createDelegateCoordinator(h.deps);
+    const p = coordinator.dispatch(input(), CTX);
+    for (let i = 0; i < 50 && h.runIds.length === 0; i++) await sleep(1);
+    // worker 主动终止：runBrain 以 status 'cancelled' 结算（重初始化/关闭
+    // 场景），主进程没有先发 cancel。
+    h.completeRun(h.runIds[0]!, { status: 'cancelled', text: '' });
+    const result = await p;
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.result.status).toBe('cancelled');
+      expect(result.result.failure?.code).toBe('cancelled_by_user');
+    }
+    expect(h.logs[0]!.status).toBe('cancelled');
+    expect(h.logs[0]!.failure?.code).toBe('cancelled_by_user');
   }, 10_000);
 });
 

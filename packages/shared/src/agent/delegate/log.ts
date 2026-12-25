@@ -80,6 +80,9 @@ export interface DelegateLogEntry {
 
   /** 失败。 */
   failure?: { code: string; message: string };
+  /** 终审 4：迟到用量的关联修正记录（同 delegateId 的 append-only 追加行，
+   *  消费方按 delegateId 取末条即得完整计量）。 */
+  correction?: boolean;
 }
 
 /** taskSummary 的截断上限（字）。 */
