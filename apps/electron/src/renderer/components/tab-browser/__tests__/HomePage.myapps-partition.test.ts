@@ -92,6 +92,9 @@ function myAppRow(input: { appId: string; name: string; publishedEntryId?: strin
   return {
     appId: input.appId,
     name: input.name,
+    // POO-537 中修：POL-397 再生的契约把 sourceKey 设为必填（线上旧后台
+    // 缺省读 ''）——测试夹具同步补零值。
+    sourceKey: '',
     description: '',
     ownerAccountId: SCOPE.accountId,
     runtime: 'static',
