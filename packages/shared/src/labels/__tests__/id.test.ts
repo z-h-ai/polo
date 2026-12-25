@@ -72,3 +72,75 @@ describe('generateLabelId', () => {
     expect(generateLabelId('Morning Briefing', new Set())).toBe('morning-briefing');
   });
 });
+
+// ============================================================
+// Differential test vs the LEGACY slug rule (POO-510 review round 3)
+//
+// The pre-POO-510 helper, copied VERBATIM from the old crud.ts
+// (generateLabelSlug) — this is now the only place it exists, kept as the
+// byte-for-byte reference. English-name label ids are persisted data: as long
+// as the legacy slug was non-empty, the new deriveLabelIdBase MUST return it
+// unchanged; when the legacy slug was empty (symbol-only names, where the old
+// code produced the broken '' id) the new base must be non-empty and
+// format-valid.
+// ============================================================
+
+function legacyGenerateLabelSlug(name: string): string {
+  return name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '')
+    .substring(0, 30);
+}
+
+/** Deterministic PRNG so the random corpus is identical on every run. */
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+describe('deriveLabelIdBase vs the legacy slug rule (differential)', () => {
+  const inputs: string[] = [];
+
+  // Every printable ASCII single character (space .. tilde).
+  for (let code = 32; code <= 126; code++) inputs.push(String.fromCharCode(code));
+
+  // Two-character combinations sampled over a hostile alphabet.
+  const alphabet = ['a', 'Z', '5', '-', ' ', '.', '!', '~'];
+  for (const x of alphabet) {
+    for (const y of alphabet) inputs.push(x + y);
+  }
+
+  // Fixed-seed random printable-ASCII strings, 0..48 chars (spaces,
+  // punctuation, digits, mixed case — the shapes legacy labels had).
+  const rand = mulberry32(0x504f4f31);
+  const chars: string[] = [];
+  for (let code = 32; code <= 126; code++) chars.push(String.fromCharCode(code));
+  for (let i = 0; i < 300; i++) {
+    const len = Math.floor(rand() * 49);
+    let s = '';
+    for (let j = 0; j < len; j++) s += chars[Math.floor(rand() * chars.length)]!;
+    inputs.push(s);
+  }
+
+  // Handpicked legacy-boundary shapes (truncation at 30, trailing hyphens).
+  inputs.push('', 'a'.repeat(29) + ' b', 'a'.repeat(30) + ' b', 'Bug 42', 'MI/UX research');
+
+  it('legacy slug non-empty → byte-identical; legacy slug empty → non-empty valid id', () => {
+    for (const name of inputs) {
+      const legacy = legacyGenerateLabelSlug(name);
+      const actual = deriveLabelIdBase(name);
+      if (legacy !== '') {
+        expect(actual).toBe(legacy);
+      } else {
+        expect(actual).not.toBe('');
+        expect(isValidLabelIdFormat(actual)).toBe(true);
+      }
+    }
+  });
+});
