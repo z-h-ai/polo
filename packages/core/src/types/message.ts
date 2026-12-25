@@ -1010,7 +1010,22 @@ export type AgentEvent =
   // reply — the final text is not released until the verification settles,
   // so the material can only get it ON the request. Optional: an older
   // worker omits it and the material marks the gap (no transcript fallback).
-  | { type: 'plan_verify_request'; requestId: string; replyExcerpt?: string };
+  | { type: 'plan_verify_request'; requestId: string; replyExcerpt?: string }
+  // POO-534 (plan §3.6) — the pre-delivery check request (出场② 的新停泊点:
+  // 没有清单循环且成果达到门槛的回合). Same answer pattern as the plan
+  // verify request: the chat loop answers `pre_deliver_verify_response` on
+  // the worker protocol. `writtenPaths` is this turn's written paths,
+  // `replyExcerpt` the held reply's first 2 000 chars, `waitMs` the worker's
+  // own resolved waiting deadline (the main process caps the check brain at
+  // min(preDeliverCheckRunMs, waitMs − 60_000) with it). Optional fields:
+  // an older worker omits them.
+  | {
+      type: 'pre_deliver_verify_request';
+      requestId: string;
+      writtenPaths?: string[];
+      replyExcerpt?: string;
+      waitMs?: number;
+    };
 
 /**
  * Generate a unique message ID

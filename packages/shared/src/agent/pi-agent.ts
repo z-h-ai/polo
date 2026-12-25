@@ -672,7 +672,7 @@ export const ON_DEMAND_PI_TOOL_DESCRIPTION_SUPPLEMENTS: Record<string, string> =
   call_llm: `Key operating points (the compact prompt carries no full LLM Tool section):
 - It is a SINGLE completion: no tools, no multi-turn, and it never sees this conversation's history.
 - Best for batch/parallel processing, structured extraction (\`outputSchema\` guarantees JSON output), large files via \`attachments\` (content is loaded for you, off your context), and deep reasoning on a self-contained subtask via \`model\`.
-- If the subtask needs file/shell tools, delegate to a subagent (spawn_session) instead; if it needs this conversation's context, handle it yourself.`,
+- If the subtask needs file/shell tools, use the \`delegate\` tool instead; open a separate conversation (\`spawn_session\`) ONLY when the user explicitly asks for one; if it needs this conversation's context, handle it yourself.`,
   set_session_labels: `Key operating points (the compact prompt carries no full Session Self-Management section):
 - Labels come in two shapes: boolean (presence-only) labels are a plain ID (e.g. "bug"); valued labels use the \`id::value\` form and are only valid when the label declares a \`valueType\` — \`number\` accepts decimals only (no scientific notation), \`date\` requires \`YYYY-MM-DD\` (or \`YYYY-MM-DDTHH:mm\`), \`string\` accepts anything.
 - Setting labels triggers \`LabelAdd\`/\`LabelRemove\` automation events; a per-entry rejection names the offending entry (unknown base ID, value on a boolean label, or a value that does not match the declared \`valueType\`).`,
@@ -2451,6 +2451,23 @@ export class PiAgent extends BaseAgent {
   respondPlanVerify(response: { requestId: string; ok: boolean; verdict?: unknown; error?: string }): void {
     this.send({
       type: 'plan_verify_response',
+      requestId: response.requestId,
+      ok: response.ok,
+      ...(response.verdict !== undefined ? { verdict: response.verdict } : {}),
+      ...(response.error !== undefined ? { error: response.error } : {}),
+    });
+  }
+
+  /**
+   * POO-534 (plan §3.6): answer one `polo_pre_deliver_verify` request on the
+   * worker protocol. `verdict` shape: `{ overall: 'passed'|'failed',
+   * issues?: [{ kind, detail, sources? }] }` — ok:true + overall:'passed'
+   * also carries the SKIPPED checks (budget / no time / goal covered): a
+   * skipped check reads as a pass on the worker side (FR-18: 回复里不提).
+   */
+  respondPreDeliverVerify(response: { requestId: string; ok: boolean; verdict?: unknown; error?: string }): void {
+    this.send({
+      type: 'pre_deliver_verify_response',
       requestId: response.requestId,
       ok: response.ok,
       ...(response.verdict !== undefined ? { verdict: response.verdict } : {}),

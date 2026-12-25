@@ -139,8 +139,10 @@ import {
 } from './turn-state-machine.ts';
 import {
   buildPlanNudgeReminder,
+  buildPreDeliverFailedReminder,
   buildPlanVerifyFailedReminder,
   PLAN_SPLIT_REMINDER_TEXT,
+  PLAN_VERIFY_ERROR_REMINDER_TEXT,
   TURN_REMINDER_CUSTOM_TYPE,
   TURN_REMINDER_TEXTS,
   type TurnReminderKind,
@@ -299,6 +301,38 @@ export interface TurnRuntimePlanDeps {
   emitFinalSnapshot(turnId: string): void
 }
 
+/**
+ * POO-534 (plan §3.6) — the pre-delivery check surface (出场② 的新停泊点
+ * `polo_pre_deliver_verify`). Optional so every turn without the wiring (and
+ * the whole feature under `TURN_RUNTIME_FLAGS.preDeliverCheck === false`)
+ * keeps the pre-card behaviour byte-for-byte. The session-server wires it to
+ * the worker's per-turn output tracking (够分量门槛) and the
+ * `pre_deliver_verify_response` wire, exactly like `TurnRuntimePlanDeps`
+ * wires the plan store and the `polo_plan_verify` wire.
+ */
+export interface TurnRuntimePreDeliverDeps {
+  /**
+   * True when THIS turn's output reaches the substantial-output threshold
+   * (written/modified files ≥ DELEGATE_RUNTIME.substantialOutputMinBytes
+   * bytes, or `generate_app` was called). The hold gate never parks without
+   * it — small turns (问一句、改一行) keep the plain behaviour (NP-15～17).
+   */
+  preDeliverActive(): boolean
+  /** This turn's written paths (deduped) — rides the `polo_pre_deliver_verify` request. */
+  writtenPaths(): string[]
+  /**
+   * The verification wire (plan §3.6): emits
+   * `polo_pre_deliver_verify {requestId, writtenPaths, replyExcerpt, waitMs}`
+   * and resolves with the main process' `pre_deliver_verify_response`.
+   * `waitMs` is the worker's OWN resolved waiting deadline
+   * (`preDeliverVerifyTimeoutMs`) — the main process caps the check brain at
+   * min(preDeliverCheckRunMs, waitMs − 60_000) with it.
+   */
+  preDeliverVerify(requestId: string, payload: { writtenPaths: string[]; replyExcerpt?: string; waitMs: number }): Promise<{ ok: boolean; verdict?: unknown; error?: string }>
+  /** The wait ended WITHOUT a response (deadline / abort) — the wire may drop the request's resolver. Optional (mirrors planVerifyAbandoned). */
+  preDeliverVerifyAbandoned?(requestId: string): void
+}
+
 export interface TurnRuntimeDeps {
   session: AgentSession;
   turnId: string;
@@ -329,6 +363,8 @@ export interface TurnRuntimeDeps {
   toolTruncation?: ToolTruncationGate;
   /** POO-481 unit U3: the plan continuation surface (optional — absent = the pre-plan behaviour byte-for-byte). */
   plan?: TurnRuntimePlanDeps;
+  /** POO-534: the pre-delivery check surface (optional — absent = the pre-card behaviour byte-for-byte). */
+  preDeliver?: TurnRuntimePreDeliverDeps;
   params?: TurnRuntimeParams;
   clock?: TurnClock;
   debug(message: string): void;
@@ -507,6 +543,34 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
   /** Resolves the in-flight verification wait on requestAbort (plan §5 中止: 放弃等待). */
   let verifyAbortWake: (() => void) | null = null;
 
+  // ---------------------------------------------------------------------------
+  // POO-534 — the pre-delivery check (出场② 的新停泊点). State:
+  //  - pendingPreDeliver: the hold gate parked THIS run's autonomous stop for
+  //    the delivery check (the reply itself sits in pendingSegment — the same
+  //    hold mechanics the plan gate uses: message_end held, turn_end/agent_end
+  //    held, 正文增量照常转发).
+  //  - preDeliverRounds: parkings judged THIS turn. 每次停泊只跑一次核对；
+  //    不过 → 提醒 → 主人改 → 再次停泊再核一次；第二次仍不过 → 放行
+  //    （FR-17，「最多两轮」= 两次独立的停泊，各自计时）。
+  //  - preDeliverSeq: `polo_pre_deliver_verify {requestId}` correlation.
+  // The hold gate is structurally mutually exclusive with the plan gate: it
+  // only fires when planLoopActive() is false, so the single-slot
+  // verifyAbortWake is never contended by both waits.
+  // ---------------------------------------------------------------------------
+  let pendingPreDeliver = false;
+  let preDeliverRounds = 0;
+  let preDeliverSeq = 0;
+  /** 「最多两轮」（plan §3.6 / Q5 的复核轮数口径）：每个停泊点一次核对。 */
+  const PRE_DELIVER_MAX_ROUNDS = 2;
+  /**
+   * POO-534: the per-turn budget for the plan-verify-error self-check
+   * reminders (the error path does NOT bump verificationFailures, so this
+   * local counter is what keeps the loop bounded — see
+   * sendPlanVerifyErrorReminder).
+   */
+  let planVerifyErrorReminders = 0;
+  const PLAN_VERIFY_ERROR_REMINDER_LIMIT = 2;
+
   const debug = (message: string): void => deps.debug(`[turn ${deps.turnId}] ${message}`);
 
   /** Every assistant produced after this moment is THIS turn's (B1). */
@@ -634,6 +698,32 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
     if (!record || record.items.length === 0) return false;
     const prediction = predictPlanAction(record.items, record.noProgressRounds, { verificationEnabled: TURN_RUNTIME_FLAGS.planVerification });
     return prediction.kind === 'nudge' || prediction.kind === 'verify';
+  }
+
+  /**
+   * POO-534 (plan §3.6): the pre-delivery hold-gate predicate — an
+   * INDEPENDENT predicate, deliberately NOT folded into `planHoldCandidate`
+   * (the card forbids changing it). Same shape as the plan gate's held-stop
+   * criteria (autonomous `stop`, body text, no tool calls) plus:
+   *  - `TURN_RUNTIME_FLAGS.preDeliverCheck` (rollback: the parking point
+   *    never fires, behaviour byte-for-byte identical to the现状),
+   *  - `!planLoopActive()` — structural mutual exclusion with the plan gate
+   *    (a turn with a live list goes through `polo_plan_verify`; the
+   *    single-slot `verifyAbortWake` is never contended by both waits),
+   *  - the substantial-output threshold met THIS turn (deps).
+   * Only the finalization boundaries are held (message_end via pendingSegment,
+   * turn_end via heldTurnEnds, agent_end via heldAgentEnd) — `message_update`
+   * body deltas flow through untouched (H1).
+   */
+  function preDeliverHoldCandidate(message: Record<string, unknown>): boolean {
+    if (!TURN_RUNTIME_FLAGS.preDeliverCheck) return false;
+    if (planLoopActive()) return false;
+    if (!deps.preDeliver || !deps.preDeliver.preDeliverActive()) return false;
+    if (pendingSegment) return false;
+    if (message.stopReason !== 'stop') return false;
+    if (extractMessageText(message).length === 0) return false;
+    if (hasToolCallBlock(message)) return false;
+    return true;
   }
 
   /**
@@ -920,6 +1010,45 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
     });
   }
 
+  /**
+   * POO-534 (plan §3.6 出错按通过的替代): the verification could not produce
+   * a verdict (timeout / abort / ok:false / unparseable). The OLD behaviour
+   * finalized the list as completed (按通过处理，只写 diag); now the runtime
+   * sends the FIXED `plan-verify-error` self-check reminder (hidden
+   * custom_message, `display:false`) and keeps the loop going — the model
+   * re-checks every step itself and only keeps the confirmed ones. NOT
+   * counted into `verificationFailures` (the diag reason still rides
+   * polo_turn_end.reasons). The loop stays bounded: the reminder's
+   * continuation round counts through the no-progress rounds like any other
+   * (a round without credited progress walks toward the no-progress stop),
+   * and a reminder-send failure finalizes 'error' inside sendPlanReminder.
+   */
+  async function sendPlanVerifyErrorReminder(): Promise<PlanExit> {
+    // BOUND (本卡自审发现): an ALL-DONE list predicts 'verify' FOREVER
+    // (predictPlanAction ignores noProgressRounds when nothing is
+    // remaining), so without a per-turn bound the error→reminder→re-judge
+    // cycle would never terminate when the verification keeps failing. Two
+    // reminders (the same rhythm as the redo rounds), then the turn falls
+    // back to the old 放行 exit — the reason stays on polo_turn_end.reasons
+    // (diag), verificationFailures stays untouched.
+    planVerifyErrorReminders += 1;
+    if (planVerifyErrorReminders > PLAN_VERIFY_ERROR_REMINDER_LIMIT) {
+      debug(`plan verify error — reminder budget exhausted (${planVerifyErrorReminders - 1} sent) — falling back to the release exit`);
+      reasons.add('plan_verify_error');
+      return finalizePlanCompleted();
+    }
+    debug('plan verify error — sending the plan-verify-error self-check reminder (no verificationFailures bump)');
+    reasons.add('plan_verify_error');
+    counters.planNudges += 1;
+    beginPlanMergeTransition();
+    // Same ordering as the nudge: the redo round's credited-set baseline is
+    // captured BEFORE the reminder send (see the nudge branch).
+    captureRoundStartCredited();
+    await sendPlanReminder(PLAN_VERIFY_ERROR_REMINDER_TEXT, 'plan-verify-error');
+    if (checkHalted()) return 'finalized';
+    return 'continued';
+  }
+
   /** The plan-completed exit's control-flow result (see planCompletedExit). */
   type PlanExit = 'passthrough' | 'finalized' | 'continued';
 
@@ -1025,21 +1154,19 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
       if (checkAborted()) return 'finalized'; // finalized 'aborted'; the held reply still lands
     }
     if (wait.kind !== 'response') {
-      // plan §3: 核验出错（超时、解析失败、无 agent）→ 按通过处理，只写 diag（不卡用户）。
-      // POO-481 review (建议1): the diag rides polo_turn_end.reasons.
-      debug(`plan verify unavailable (${wait.kind}) — treating as passed per plan §3`);
-      reasons.add('plan_verify_error');
-      return finalizePlanCompleted();
+      // POO-534 (plan §3.6): 核验出错（超时、中止后的放弃等待）不再按完成
+      // 放行——发固定自查提醒（plan-verify-error），不计入 verificationFailures。
+      return await sendPlanVerifyErrorReminder();
     }
     const outcome = resolveVerificationOutcome(wait.response.verdict, record.items);
     if (!wait.response.ok || outcome.kind === 'error') {
-      // ok:false (the U2 placeholder / a main-process failure) or a verdict
-      // that failed the strict parse — an ERROR: treat as passed + diag.
+      // ok:false (a main-process failure / a skipped check answers passed —
+      // see SessionManager) or a verdict that failed the strict parse — an
+      // ERROR: POO-534 sends the self-check reminder instead of finalizing.
       // POO-481 review (建议1): ok:false and unparseable verdict each land
       // the same reason — the two non-timeout error paths of the three.
-      debug(`plan verify error (ok=${wait.response.ok}${wait.response.error ? `, error=${wait.response.error}` : ''}${outcome.kind === 'error' ? ', unparseable verdict' : ''}) — treating as passed per plan §3`);
-      reasons.add('plan_verify_error');
-      return finalizePlanCompleted();
+      debug(`plan verify error (ok=${wait.response.ok}${wait.response.error ? `, error=${wait.response.error}` : ''}${outcome.kind === 'error' ? ', unparseable verdict' : ''})`);
+      return await sendPlanVerifyErrorReminder();
     }
     if (outcome.kind === 'passed') {
       return finalizePlanCompleted();
@@ -1074,6 +1201,152 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
     });
     if (checkHalted()) return 'finalized';
     return 'continued';
+  }
+
+  // ---------------------------------------------------------------------------
+  // POO-534 — the pre-delivery check exit (出场② 的新停泊点, plan §3.6).
+  // ---------------------------------------------------------------------------
+
+  /** The pre-delivery wait's resolution: the main process' response, the deadline, or an abort. */
+  type PreDeliverVerifyWait =
+    | { kind: 'response'; response: { ok: boolean; verdict?: unknown; error?: string } }
+    | { kind: 'timeout' }
+    | { kind: 'abort' };
+
+  /**
+   * Emit `polo_pre_deliver_verify {requestId, writtenPaths, replyExcerpt,
+   * waitMs}` and wait for `pre_deliver_verify_response`, bounded by
+   * `preDeliverVerifyTimeoutMs` (300s shipped; POLO_TURN_RUNTIME_PARAMS-
+   * overridable). Reuses the single-slot `verifyAbortWake` — safe because the
+   * hold gate only fires while the plan loop is INACTIVE, so the two waits
+   * never overlap. requestAbort gives the wait up immediately (the loop's
+   * checkAborted then finalizes 'aborted' with the held reply released).
+   */
+  function awaitPreDeliverVerify(requestId: string, payload: { writtenPaths: string[]; replyExcerpt?: string; waitMs: number }): Promise<PreDeliverVerifyWait> {
+    return new Promise<PreDeliverVerifyWait>(resolve => {
+      let settled = false;
+      const finish = (result: PreDeliverVerifyWait): void => {
+        if (settled) return;
+        settled = true;
+        verifyAbortWake = null;
+        clock.clearTimeout(handle);
+        if (result.kind !== 'response') deps.preDeliver?.preDeliverVerifyAbandoned?.(requestId);
+        resolve(result);
+      };
+      const handle = clock.setTimeout(() => finish({ kind: 'timeout' }), params.preDeliverVerifyTimeoutMs);
+      verifyAbortWake = () => finish({ kind: 'abort' });
+      if (abortRequested) {
+        finish({ kind: 'abort' });
+        return;
+      }
+      deps.preDeliver!.preDeliverVerify(requestId, payload).then(
+        response => finish({ kind: 'response', response }),
+        error => {
+          debug(`preDeliverVerify dep rejected: ${error instanceof Error ? error.message : String(error)} — treating the wait as timed out`);
+          finish({ kind: 'timeout' });
+        },
+      );
+    });
+  }
+
+  /**
+   * Tolerant verdict reader for the `pre_deliver_verify_response` payload:
+   * `{ overall: 'passed' | 'failed', issues?: [{kind, detail, sources?}] }`.
+   * Anything else (a skipped marker rides overall:'passed' — the SessionManager
+   * answers skipped checks as a pass, FR-18) reads as NOT failed → release.
+   */
+  function readPreDeliverVerdict(raw: unknown): { overall: 'passed' | 'failed'; issues: Array<{ kind: 'not_done' | 'mismatch'; detail: string; sources?: string[] }> } | undefined {
+    if (typeof raw !== 'object' || raw === null) return undefined;
+    const shaped = raw as { overall?: unknown; issues?: unknown };
+    if (shaped.overall !== 'passed' && shaped.overall !== 'failed') return undefined;
+    const issues: Array<{ kind: 'not_done' | 'mismatch'; detail: string; sources?: string[] }> = [];
+    if (Array.isArray(shaped.issues)) {
+      for (const item of shaped.issues) {
+        if (typeof item !== 'object' || item === null) continue;
+        const entry = item as { kind?: unknown; detail?: unknown; sources?: unknown };
+        if (entry.kind !== 'not_done' && entry.kind !== 'mismatch') continue;
+        if (typeof entry.detail !== 'string' || entry.detail.length === 0) continue;
+        const sources = Array.isArray(entry.sources) ? entry.sources.filter((s): s is string => typeof s === 'string' && s.length > 0) : [];
+        issues.push({ kind: entry.kind, detail: entry.detail, ...(sources.length > 0 ? { sources } : {}) });
+      }
+    }
+    return { overall: shaped.overall, issues };
+  }
+
+  /** The pre-delivery exit's control-flow result (mirrors PlanExit). */
+  type PreDeliverExit = 'passthrough' | 'finalized' | 'continued';
+
+  /**
+   * The completed outcome's pre-delivery judgment — runs ONLY when the plan
+   * loop passed through (no live list → the first parking point did NOT
+   * cover this turn) and the hold gate parked THIS stop. 每次停泊只跑一次
+   * 核对（plan §3.6 的「最多两轮」节奏）：不过 → 回主人改 → 改完再次停泊
+   * 再核一次；第二次仍不过 → 放行并留痕（FR-17）。
+   */
+  async function preDeliverCompletedExit(): Promise<PreDeliverExit> {
+    if (!TURN_RUNTIME_FLAGS.preDeliverCheck || !deps.preDeliver || !pendingPreDeliver) return 'passthrough';
+    if (checkAborted()) return 'finalized';
+    const round = ++preDeliverRounds;
+    if (checkHalted()) return 'finalized';
+    deps.emitEvent({ type: 'polo_turn_status', phase: 'verifying' });
+    const requestId = `${deps.turnId}:pre-deliver-${++preDeliverSeq}`;
+    // The held reply has NOT been forwarded yet (the hold gate keeps it
+    // parked until finalize) — attach its excerpt, exactly like the plan
+    // verify request does (必修2).
+    const replyExcerpt = heldReplyExcerpt();
+    if (replyExcerpt !== undefined) debug(`pre-deliver verify: attaching the held reply excerpt (${replyExcerpt.length} chars)`);
+    const payload = {
+      writtenPaths: deps.preDeliver.writtenPaths(),
+      ...(replyExcerpt !== undefined ? { replyExcerpt } : {}),
+      waitMs: params.preDeliverVerifyTimeoutMs,
+    };
+    debug(`pre-deliver verify: round ${round}, ${payload.writtenPaths.length} written path(s)`);
+    const wait = await awaitPreDeliverVerify(requestId, payload);
+    // Cheap invariant guard (the same shape as the plan exit's): nothing can
+    // finalize while this wait is parked — no watchdog timer is armed here.
+    if (checkHalted()) return 'finalized';
+    if (wait.kind === 'abort') {
+      if (checkAborted()) return 'finalized'; // finalized 'aborted'; the held reply still lands
+    }
+    if (wait.kind === 'timeout') {
+      // The main process did not answer within waitMs (or the wire failed):
+      // the check cannot run — release the reply and leave the trace on
+      // polo_turn_end.reasons (FR-24 出场② 部分：核对脑子超时交回 timed_out
+      // 落自查兜底的自查端；worker 侧不再补刀，主人照常拿到回复).
+      pendingPreDeliver = false;
+      debug('pre-deliver verify timed out — releasing the reply');
+      reasons.add('pre_deliver_verify_timeout');
+      finalize('completed');
+      return 'finalized';
+    }
+    // (After the abort/timeout branches above, TS narrowing keeps
+    // 'response' | 'abort' — read the verdict through the guard.)
+    const verdict = wait.kind === 'response' ? readPreDeliverVerdict(wait.response.verdict) : undefined;
+    const failed = wait.kind === 'response' && wait.response.ok && verdict?.overall === 'failed';
+    if (failed && round < PRE_DELIVER_MAX_ROUNDS) {
+      // 第一轮不过：隐藏提醒带两类问题回给主人改，回合继续。pendingPreDeliver
+      // STAYS set — the fix run's stop is captured by the active merge (the
+      // same mechanics the plan nudge uses), and its completed exit parks the
+      // turn on the SECOND check (an independent parking with its own
+      // deadline — plan §3.6 的「最多两轮」节奏).
+      debug(`pre-deliver verify round ${round}: failed with ${verdict!.issues.length} issue(s) — sending the pre-deliver-failed reminder`);
+      counters.planNudges += 1;
+      beginPlanMergeTransition();
+      captureRoundStartCredited();
+      await sendPlanReminder(buildPreDeliverFailedReminder(verdict!.issues), 'pre-deliver-failed');
+      if (checkHalted()) return 'finalized';
+      return 'continued';
+    }
+    if (failed) {
+      // 第二轮仍不过（FR-17）：放行——回复里说明哪里没改好由主人自己写，
+      // worker 在 polo_turn_end.reasons 留痕，主进程内部记录
+      // preDeliverCheck:'failed'。
+      debug('pre-deliver verify round 2 still failed — releasing the reply (FR-17)');
+      reasons.add('pre_deliver_check_failed');
+    }
+    pendingPreDeliver = false;
+    finalize('completed');
+    return 'finalized';
   }
 
   /**
@@ -1467,6 +1740,15 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
             debug('plan hold gate: holding the autonomous stop as a pending segment');
             return false;
           }
+          // POO-534 (plan §3.6): the pre-delivery hold gate — same held-stop
+          // mechanics, an independent predicate (never changes
+          // planHoldCandidate), mutually exclusive with the plan gate.
+          if (preDeliverHoldCandidate(msg as unknown as Record<string, unknown>)) {
+            pendingSegment = { event, message: msg as unknown as Record<string, unknown> };
+            pendingPreDeliver = true;
+            debug('pre-deliver hold gate: holding the autonomous stop for the delivery check');
+            return false;
+          }
           if (TURN_RUNTIME_FLAGS.autoContinue
             && msg.stopReason === 'length') {
             const shaped = msg as unknown as Record<string, unknown>;
@@ -1689,6 +1971,12 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
             const planExit = await planCompletedExit();
             if (planExit === 'finalized') return;
             if (planExit === 'continued') continue; // drain + judge the continuation run
+            // POO-534 (plan §3.6): the pre-delivery judgment — reached only
+            // when the plan loop passed through (the plan verify parking did
+            // NOT cover this turn) and the hold gate parked this stop.
+            const preDeliverExit = await preDeliverCompletedExit();
+            if (preDeliverExit === 'finalized') return;
+            if (preDeliverExit === 'continued') continue; // drain + judge the fix run
           }
           finalize(step.outcome);
           return;
