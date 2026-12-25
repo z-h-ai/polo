@@ -353,3 +353,29 @@ describe('POO-286 host tool schema shapes (mirror of the app-side host proxy too
     expect(() => schema!.parse({ name: 'demo', includeDirs: 'design' })).toThrow();
   });
 });
+
+describe('delegate visibility (POO-533, fail-closed)', () => {
+  it('allowDelegate defaults to false — the delegate tool never registers', () => {
+    const names = getSessionToolDefs({}).map(d => d.name);
+    expect(names).not.toContain('delegate');
+    expect(getSessionToolNames({}).has('delegate')).toBe(false);
+    const jsonSchemaNames = getToolDefsAsJsonSchema({ prefix: 'mcp__session__' }).map(d => d.name);
+    expect(jsonSchemaNames).not.toContain('mcp__session__delegate');
+  });
+
+  it('allowDelegate: true exposes the delegate tool (backend, safe-allow, read-only)', () => {
+    const defs = getSessionToolDefs({ allowDelegate: true });
+    const def = defs.find(d => d.name === 'delegate');
+    expect(def).toBeDefined();
+    expect(def!.executionMode).toBe('backend');
+    expect(def!.safeMode).toBe('allow');
+    expect(def!.readOnly).toBe(true);
+    expect(def!.handler).toBeNull();
+    const proxyNames = getToolDefsAsJsonSchema({ prefix: 'mcp__session__', allowDelegate: true }).map(d => d.name);
+    expect(proxyNames).toContain('mcp__session__delegate');
+  });
+
+  it('delegate is a backend tool in the canonical registry (parity lists must declare it)', () => {
+    expect(getSessionBackendToolNames({ allowDelegate: true }).has('delegate')).toBe(true);
+  });
+});

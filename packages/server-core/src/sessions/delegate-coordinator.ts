@@ -56,29 +56,8 @@ import { DELEGATE_RUNTIME_DEFAULTS, type DelegateRuntimeParams } from '@polo-ai/
 // 类型
 // ============================================================
 
-/** 子活动事件（B1 接缝的载荷；与 SessionEvent 的 tool_start/tool_result 同形）。 */
-export type DelegateSubactivityEvent =
-  | {
-      type: 'tool_start';
-      sessionId: string;
-      toolName: string;
-      toolUseId: string;
-      toolInput: Record<string, unknown>;
-      turnId?: string;
-      parentToolUseId: string;
-      timestamp?: number;
-    }
-  | {
-      type: 'tool_result';
-      sessionId: string;
-      toolUseId: string;
-      toolName: string;
-      result: string;
-      turnId?: string;
-      parentToolUseId: string;
-      isError?: boolean;
-      timestamp?: number;
-    };
+/** 子活动事件（B1 接缝的载荷；契约与 SessionEvent 的 tool_start/tool_result 同形）。 */
+export type DelegateSubactivityEvent = import('@polo-ai/shared/agent/delegate/contract').DelegateSubactivityEvent;
 
 /** 脑子运行通道的交回（worker 协议 delegate_result 的 result 形状）。 */
 export interface WorkerRunOutcome {
@@ -136,6 +115,11 @@ export interface DelegateCoordinatorDeps {
 export interface DelegateCoordinator {
   /** 派发一件活（delegate 工具的主进程入口）。 */
   dispatch(input: unknown, ctx: DelegateDispatchContext): Promise<DelegateToolResult>;
+  /**
+   * 脑子的工具代执行入口（worker 的 delegate_tool_request 经 agent 路由到
+   * 这里）。白名单复判 + 子活动事件 + 非交互执行（PM-02）。
+   */
+  handleToolRequest(req: { delegateId: string; requestId: string; toolName: string; args: Record<string, unknown> }, ctx: DelegateDispatchContext): Promise<{ content: string; isError: boolean }>;
   /** 取消一个在途脑子（cancel reason 只进内部记录）。 */
   cancel(runId: string, reason: string): void;
   /** 取消全部在途脑子（用户停止 / 关窗 / 断网等出口）。 */
@@ -390,7 +374,7 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
         conclusion: '',
         evidence: [],
         uncertain: [],
-        failure: { code: 'cancelled_by_user', message: `Delegate cancelled: ${reason}` },
+        failure: { code: 'cancelled_by_user' as const, message: `Delegate cancelled: ${reason}` },
       },
     };
     settleRun(run, result, { failure: { code: 'cancelled_by_user', message: reason } });
@@ -398,6 +382,8 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
 
   return {
     inFlightCount: () => inFlight.size,
+
+    handleToolRequest: (req, ctx) => handleToolRequest(req, ctx),
 
     async dispatch(rawInput: unknown, ctx: DelegateDispatchContext): Promise<DelegateToolResult> {
       const startedAt = deps.now();
@@ -437,10 +423,11 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
       }
 
       // 4. 花费闸（R2：触发后批量拒绝；核对保留在 pre-deliver 编排层处理）。
+      deps.budget.inFlightCount = inFlight.size;
       const gate = judgeBudgetGate({
         state: deps.budget,
         policy: deps.policy,
-        params: { ...DELEGATE_RUNTIME_DEFAULTS, ...params },
+        params,
         tier: resolution.tier,
       });
       if (!gate.allowed) {
@@ -480,7 +467,7 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
         let resolveRun: (result: DelegateToolResult) => void = () => {};
         const promise = new Promise<DelegateToolResult>((resolve) => { resolveRun = resolve; });
         run.resolve = resolveRun;
-        const failure = { code: 'queue_timeout', message: `Queued longer than ${params.queueWaitMs} ms.` };
+        const failure: { code: import('@polo-ai/shared/agent/delegate/contract').DelegateFailureCode; message: string } = { code: 'queue_timeout', message: `Queued longer than ${params.queueWaitMs} ms.` };
         settleRun(run, {
           ok: true,
           result: {
@@ -535,7 +522,7 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
       // 单个脑子最长时长（工具执行期间计时，不落在任何回合级计时器内，FR-24）。
       run.timeoutTimer = setTimeout(() => {
         if (run.settled) return;
-        const failure = { code: 'run_timeout', message: `Delegate run exceeded ${params.maxRunMs} ms.` };
+        const failure: { code: import('@polo-ai/shared/agent/delegate/contract').DelegateFailureCode; message: string } = { code: 'run_timeout', message: `Delegate run exceeded ${params.maxRunMs} ms.` };
         settleRun(run, {
           ok: true,
           result: {
@@ -565,7 +552,7 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
           // error 通道上报）。
           if (run.settled) return;
           const message = error instanceof Error ? error.message : String(error);
-          const failure = { code: 'model_error', message };
+          const failure: { code: import('@polo-ai/shared/agent/delegate/contract').DelegateFailureCode; message: string } = { code: 'model_error', message };
           settleRun(run, {
             ok: true,
             result: {

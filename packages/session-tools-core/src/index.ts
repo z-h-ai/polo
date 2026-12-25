@@ -552,6 +552,9 @@ export {
   USE_TOOL_TOOL_NAME,
   USE_TOOL_TOOL_NAME_PREFIXED,
   UseToolSchema,
+  // POO-533 换脑底座: the delegate tool (one-shot sub-brain)
+  DELEGATE_TOOL_NAME,
+  DelegateSchema,
   // POO-498 (PA-CHAT) project automations tools
   AutomationsCreateArgsSchema,
   AutomationsUpdateArgsSchema,

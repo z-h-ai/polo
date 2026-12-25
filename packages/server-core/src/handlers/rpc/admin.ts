@@ -1,4 +1,5 @@
 import { requireMemberCircleAppAdmission, MemberCircleAdmissionError } from '@polo-ai/shared/admin/member-circle-admission-guard'
+import { parseDelegatePolicy } from '@polo-ai/shared/admin/delegate-policy'
 import {setBrowserPolicyReader} from '../../runtime/browser-policy'
 import { paymentHandoffUrl } from './payment-handoff'
 import {
@@ -98,6 +99,7 @@ import {
   getLlmConnection,
   getLlmConnections,
   setAdminConfigVersion,
+  setAdminDelegatePolicy,
   setAdminThinkingPolicy,
   setBrowserFastDeciderEnabled,
   setDefaultLlmConnection,
@@ -5313,6 +5315,10 @@ async function syncAdminConnections(args: {
         // stores "no policy" and the built-in default applies (THK-06).
         const parsedThinkingPolicy = thinkingPolicySchema.safeParse(response.thinkingPolicy)
         setAdminThinkingPolicy(parsedThinkingPolicy.success ? parsedThinkingPolicy.data : undefined)
+        // POO-533: consume the optional delegate policy. Lenient parse — an
+        // absent, malformed or wrong-versioned field stores "no policy" and
+        // the delegate tool never registers (fail closed).
+        setAdminDelegatePolicy(parseDelegatePolicy(response.delegatePolicy))
       }, { phase: 'compute-connection-commit', productSpaceId: requestedSpaceId }),
     )
     if (!applied.applied) throw new AdminSessionChangedError()

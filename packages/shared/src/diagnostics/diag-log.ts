@@ -232,6 +232,10 @@ const EVENT_FIELDS = {
   // codes only — never the prompt material, the file excerpts or the model
   // name.
   plan_verify: ['ok', 'outcome', 'failedCount', 'durationMs', 'errorSummary'],
+  // POO-533: one delegate_run lifecycle record per brain (started / settled /
+  // rejected). Counts, tier names and machine codes only — NEVER the task
+  // text, the model name or the cost (those live in delegate-log.jsonl).
+  delegate_run: ['status', 'tier', 'code', 'durationMs'],
 } as const;
 
 /**

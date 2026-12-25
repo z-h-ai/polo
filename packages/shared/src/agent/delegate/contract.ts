@@ -239,6 +239,8 @@ export interface DelegateRunRequest {
   outputSchema?: Record<string, unknown>;
   /** 单个脑子最长时长（毫秒）。 */
   maxRunMs: number;
+  /** 客户端为每轮生成的批次标识（网关私有头 X-Polo-Delegate-Batch）。 */
+  batchId?: string;
 }
 
 /** 入站：主进程让 worker 起一个脑子。 */
@@ -295,6 +297,39 @@ export interface DelegateResultMessage {
     failure?: { code: DelegateFailureCode; message: string };
   };
 }
+
+// ============================================================
+// 子活动事件（B1 接缝的载荷；与 SessionEvent 的 tool_start/tool_result 同形）
+// ============================================================
+
+/**
+ * 脑子的子活动事件。协调器发、BaseAgent 的接缝
+ * （emitDelegateSubactivity）进 agent 事件队列、processEvent 落盘并推
+ * renderer。`parentToolUseId` 指向 delegate 父条目；`toolUseId` 已由协调器
+ * 规范化为 `${parentToolUseId}::${delegateId}::${rawToolCallId}`。
+ */
+export type DelegateSubactivityEvent =
+  | {
+      type: 'tool_start';
+      sessionId: string;
+      toolName: string;
+      toolUseId: string;
+      toolInput: Record<string, unknown>;
+      turnId?: string;
+      parentToolUseId: string;
+      timestamp?: number;
+    }
+  | {
+      type: 'tool_result';
+      sessionId: string;
+      toolUseId: string;
+      toolName: string;
+      result: string;
+      turnId?: string;
+      parentToolUseId: string;
+      isError?: boolean;
+      timestamp?: number;
+    };
 
 // ============================================================
 // llm_query 信封新字段（请求体 LLMQueryRequest 不变）

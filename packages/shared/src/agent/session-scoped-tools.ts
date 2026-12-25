@@ -115,6 +115,15 @@ export const CLAUDE_BACKEND_SESSION_TOOL_NAMES = new Set<string>([
   'automations_create',
   'automations_update',
   'automations_set_enabled',
+  // POO-533 换脑底座: the delegate tool is a backend tool in the canonical
+  // registry (executed by the main-process coordinator via the agent's
+  // runDelegate path), so the parity guard requires the name here — WITHOUT
+  // it every Claude-channel session creation throws "Claude session tools
+  // missing backend adapter implementations". Like 'use_tool' above, the
+  // Claude adapter does not yet pass allowDelegate (card 5 wires the Claude
+  // side), so the tool is never VISIBLE here; this entry only keeps the
+  // parity guard quiet until then.
+  'delegate',
 ]);
 
 /**
@@ -266,13 +275,15 @@ export interface SessionScopedToolsCacheKeyParts {
   allowFileEditAt: boolean;
   allowProjectAutomations: boolean;
   allowHostTools: boolean;
+  /** POO-533: the delegate tool's per-turn gate (a flip must rebuild). */
+  allowDelegate: boolean;
   /** Catalog signature — a catalog change must rebuild the toolset. */
   renderUiCatalogKey: string;
 }
 
 /** The session tools cache key (pure; byte-identical to the inline template). */
 export function sessionScopedToolsCacheKey(parts: SessionScopedToolsCacheKeyParts): string {
-  return `${parts.sessionId}::${parts.sessionPath}::rui-${parts.allowRequestUserInput ? '1' : '0'}::gui-${parts.allowRenderUi ? '1' : '0'}::gap-${parts.allowGenerateApp ? '1' : '0'}::goal-${parts.allowGoalUpdate ? '1' : '0'}::pctx-${parts.allowProjectContext ? '1' : '0'}::cntf-${parts.allowFeishuConnectorTools ? '1' : '0'}::cntd-${parts.allowFolderConnectorTools ? '1' : '0'}::cntdk-${parts.allowDingtalkConnectorTools ? '1' : '0'}::cntw-${parts.allowWecomConnectorTools ? '1' : '0'}::pfw-${parts.projectFilesWritable ? '1' : '0'}::fea-${parts.allowFileEditAt ? '1' : '0'}::pa-${parts.allowProjectAutomations ? '1' : '0'}::host-${parts.allowHostTools ? '1' : '0'}::cat-${parts.renderUiCatalogKey}`;
+  return `${parts.sessionId}::${parts.sessionPath}::rui-${parts.allowRequestUserInput ? '1' : '0'}::gui-${parts.allowRenderUi ? '1' : '0'}::gap-${parts.allowGenerateApp ? '1' : '0'}::goal-${parts.allowGoalUpdate ? '1' : '0'}::pctx-${parts.allowProjectContext ? '1' : '0'}::cntf-${parts.allowFeishuConnectorTools ? '1' : '0'}::cntd-${parts.allowFolderConnectorTools ? '1' : '0'}::cntdk-${parts.allowDingtalkConnectorTools ? '1' : '0'}::cntw-${parts.allowWecomConnectorTools ? '1' : '0'}::pfw-${parts.projectFilesWritable ? '1' : '0'}::fea-${parts.allowFileEditAt ? '1' : '0'}::pa-${parts.allowProjectAutomations ? '1' : '0'}::host-${parts.allowHostTools ? '1' : '0'}::dlg-${parts.allowDelegate ? '1' : '0'}::cat-${parts.renderUiCatalogKey}`;
 }
 
 // ============================================================
@@ -374,6 +385,14 @@ export interface SessionScopedToolsOptions {
    */
   allowProjectAutomations?: boolean;
   /**
+   * POO-533: register the delegate tool (one-shot sub-brain). Fail-closed —
+   * the session layer arms it per turn only when ≥1 delegate tier is
+   * configured and the session is neither hidden nor mini. The Claude adapter
+   * wiring lands with card 5; until then no caller passes this, so the
+   * toolset is byte-for-byte unchanged. Participates in the cache key.
+   */
+  allowDelegate?: boolean;
+  /**
    * POO-205 C5-fix (§5 X7): the session's ACTUAL store directory (a project
    * session's `project-sessions/<projectId>/sessions/<id>`). Forwarded to the
    * tool context verbatim so generate_app artifacts land beside the session's
@@ -421,6 +440,8 @@ export function getSessionScopedTools(
   // present only where the host stamped a facade. An explicit option wins;
   // otherwise the callback registry is the single source of truth.
   const allowProjectAutomations = deriveSessionAllowProjectAutomations(options?.allowProjectAutomations, sessionId);
+  // POO-533: the delegate tool's per-turn gate (cache key part; fail closed).
+  const allowDelegate = options?.allowDelegate ?? false;
   // POO-286: main-assistant host tools (polo_image_generate / polo_image_batch
   // / polo_publish_airdrop) are visible only when the desktop host installed
   // the executor. Process-level static (plan D1/D16) — NOT a per-turn option,
@@ -446,6 +467,7 @@ export function getSessionScopedTools(
     allowFileEditAt,
     allowProjectAutomations,
     allowHostTools,
+    allowDelegate,
     renderUiCatalogKey,
   });
 
@@ -564,6 +586,7 @@ export function getSessionScopedTools(
       projectFilesWritable,
       allowProjectAutomations,
       allowHostTools,
+      allowDelegate,
     })
       .filter(def => def.handler !== null) // Skip backend-specific tools (call_llm)
       .map(def => registryTool(def.name, def.inputSchema.shape));

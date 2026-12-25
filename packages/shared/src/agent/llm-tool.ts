@@ -82,6 +82,19 @@ export interface LLMQueryOptions {
    * the query can neither act nor load configuration from the host.
    */
   isolation?: 'none' | 'no-tools';
+  /**
+   * POO-533: the thinking level for THIS call (call_llm 并入换脑底座).
+   * Rides the RPC envelope, NOT LLMQueryRequest — the request shape stays
+   * byte-identical. Omitted = the backend's previous behavior (helper
+   * thinking pinned off).
+   */
+  thinkingLevel?: string;
+  /**
+   * POO-533: the model on the request was resolved by the tier resolution
+   * and MUST NOT be silently replaced. The backend fails the call (and
+   * reports the requested model honestly) instead of falling back.
+   */
+  strictModel?: boolean;
 }
 
 /**

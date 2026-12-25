@@ -78,6 +78,9 @@ setBedrockProviderModule(bedrockProviderModule);
 import { resolvePiModel, isDeniedMiniModelId, isModelNotFoundError } from './model-resolution.ts';
 import { pickProviderAppropriateMiniModel } from './pick-mini-model.ts';
 import { ProxyToolRegistry } from './proxy-tool-registry.ts';
+// POO-533 换脑底座：worker 侧脑子运行器（自建工具层、独立在途表，H5/H6/H7/H8）。
+import { DelegateRunner } from './delegate-run.ts';
+import { DELEGATE_PROJECT_CONTEXT_TOOLS, DELEGATE_CONNECTOR_TOOLS } from '../../shared/src/agent/delegate/toolset.ts';
 import {
   buildCustomEndpointModelDef,
   normalizeCustomEndpointModelEntry,
@@ -203,7 +206,20 @@ type InboundMessage =
   | { type: 'pre_tool_use_response'; requestId: string; action: 'allow' | 'block' | 'modify'; input?: Record<string, unknown>; reason?: string }
   | { type: 'abort'; canonicalTurnId?: string }
   | { type: 'mini_completion'; id: string; prompt: string }
-  | { type: 'llm_query'; id: string; request: LLMQueryRequest; isolation?: 'no-tools' }
+  | {
+      type: 'llm_query';
+      id: string;
+      request: LLMQueryRequest;
+      isolation?: 'no-tools';
+      /**
+       * POO-533: 信封新字段（LLMQueryRequest 形状不变）。thinkingLevel =
+       * 这次调用的思考档位（缺省保持 HELPER_THINKING_LEVEL 旧行为）；
+       * strictModel = 主进程已按档位解析好 request.model，worker 不做
+       * 兼容回退，模型不兼容/解析不到时直接失败并如实报型号。
+       */
+      thinkingLevel?: string;
+      strictModel?: boolean;
+    }
   | { type: 'llm_query_cancel'; id: string }
   | { type: 'ensure_session_ready'; id: string }
   | { type: 'set_model'; model: string }
@@ -222,6 +238,10 @@ type InboundMessage =
       verdict?: unknown;
       error?: string;
     }
+  // POO-533 换脑底座：三条入站消息（可选新增；老主进程不发，行为不变）。
+  | { type: 'delegate_run'; id: string; parentToolUseId: string; canonicalTurnId: string; request: import('../../shared/src/agent/delegate/contract.ts').DelegateRunRequest }
+  | { type: 'delegate_cancel'; id: string }
+  | { type: 'delegate_tool_response'; requestId: string; result: { content: string; isError: boolean } }
   | { type: 'shutdown' };
 
 /** Proxy tool definition from main process */
@@ -299,6 +319,19 @@ interface OutboundRuntimeConfigUpdateResult {
 }
 interface OutboundSessionIdUpdate { type: 'session_id_update'; sessionId: string }
 interface OutboundError { type: 'error'; canonicalTurnId?: string; message: string; code?: string }
+// POO-533 换脑底座：两条出站消息（可选新增；老主进程忽略未知类型）。
+interface OutboundDelegateToolReq {
+  type: 'delegate_tool_request';
+  delegateId: string;
+  requestId: string;
+  toolName: string;
+  args: Record<string, unknown>;
+}
+interface OutboundDelegateResult {
+  type: 'delegate_result';
+  id: string;
+  result: import('../../shared/src/agent/delegate/contract.ts').DelegateResultMessage['result'];
+}
 
 type OutboundMessage =
   | OutboundReady
@@ -312,7 +345,9 @@ type OutboundMessage =
   | OutboundSetAutoCompactionResult
   | OutboundRuntimeConfigUpdateResult
   | OutboundSessionIdUpdate
-  | OutboundError;
+  | OutboundError
+  | OutboundDelegateToolReq
+  | OutboundDelegateResult;
 
 // ============================================================
 // State
@@ -1494,6 +1529,13 @@ async function queryLlm(
      * built-in tools, no extensions, no global/project settings discovery.
      */
     isolation?: 'no-tools';
+    /**
+     * POO-533 信封字段（LLMQueryRequest 形状不变）：思考档位与严格型号。
+     * strictModel 为真时模型不兼容/解析不到直接失败（不回退）——型号是
+     * 主进程档位解析的结果，静默替换违反 Q14。
+     */
+    thinkingLevel?: string;
+    strictModel?: boolean;
   },
 ): Promise<LLMQueryResult> {
   if (!initConfig) throw new Error('Cannot run queryLlm: init not received');
@@ -1522,6 +1564,13 @@ async function queryLlm(
     const resolvedProvider = (resolved as any)?.provider;
     const isCompatible = resolvedProvider === authProvider || resolvedProvider === 'custom-endpoint';
     if (!resolved || !isCompatible || isDeniedMiniModelId(model, piAuthProvider)) {
+      // POO-533: strictModel 取代静默回退——档位解析出的型号不兼容时直接
+      // 失败并如实报型号，不换型号。
+      if (hooks?.strictModel) {
+        throw new Error(
+          `[queryLlm] strict model "${model}" is not available for provider "${authProvider}" (resolved: ${resolvedProvider ?? 'unresolvable'}) — not falling back`,
+        );
+      }
       // Anthropic: keep Haiku (the cheap/fast mini). For every other provider
       // Haiku is unresolvable, so walk PI_PREFERRED_DEFAULTS for a model that
       // actually works under the user's auth.
@@ -1560,7 +1609,8 @@ async function queryLlm(
       // POO-435 (review M4): helper calls (mini completions for titles /
       // summaries, call_llm queries) stay pinned to thinking off — without
       // this the pi default ('medium') leaks into every auxiliary call.
-      thinkingLevel: THINKING_TO_PI[HELPER_THINKING_LEVEL],
+      // POO-533: 信封带 thinkingLevel 时用它（换脑的思考按策略解析，BD-07）。
+      thinkingLevel: THINKING_TO_PI[(hooks?.thinkingLevel ?? HELPER_THINKING_LEVEL) as keyof typeof THINKING_TO_PI] ?? THINKING_TO_PI[HELPER_THINKING_LEVEL],
     };
 
     // POO-134 verification isolation: `tools: []` alone is only an allowlist —
@@ -1907,6 +1957,10 @@ const POLO_WARM_ADOPT_BRIDGE_GLOBAL = '__poloInterceptorSetSessionDir';
 async function handleInit(msg: Extract<InboundMessage, { type: 'init' }>): Promise<void> {
   if (initConfig?.toolExecutionPolicy === 'managed-file-only' && msg.toolExecutionPolicy !== 'managed-file-only') throw new Error(MANAGED_TOOL_UNSUPPORTED);
   if (initConfig?.toolExecutionPolicy === 'app-sandbox' && msg.toolExecutionPolicy !== 'app-sandbox') throw new Error(APP_SANDBOX_TOOL_UNSUPPORTED);
+  // POO-533 (H8): re-initialization terminates every in-flight brain before
+  // the old session state goes away (defense in depth against a missed
+  // delegate_cancel from the main process).
+  delegateRunner.terminateAll('worker re-initialized');
   // Clean up any existing session from a previous init
   if (piSession) {
     if (unsubscribeEvents) {
@@ -2203,6 +2257,10 @@ function releasePendingWaitsForAbort(): void {
   pendingPreToolUse.clear();
   for (const [, pending] of pendingToolExecutions) pending.resolve({ content: 'Tool execution cancelled', isError: true });
   pendingToolExecutions.clear();
+  // POO-533 (H8 纵深防御): the abort path terminates ALL in-flight brains —
+  // the main process may never send delegate_cancel (it is best-effort);
+  // leaving a running brain behind means a billing orphan.
+  delegateRunner.terminateAll('turn aborted');
   // POO-481 review (P2): give up the in-flight plan verification waits by
   // CLEARING the table only — never resolve {ok:false} here. This runs BEFORE
   // runtime.requestAbort() fires verifyAbortWake (see handleAbort), so a
@@ -2292,6 +2350,9 @@ async function handleLlmQuery(msg: Extract<InboundMessage, { type: 'llm_query' }
       onStarted: (cancel) => { llmQueryCancellers.set(msg.id, cancel); },
       onCancelled: () => { llmQueryCancellers.delete(msg.id); },
       isolation: msg.isolation,
+      // POO-533 信封字段（缺省 undefined = 旧行为）。
+      thinkingLevel: msg.thinkingLevel,
+      strictModel: msg.strictModel,
     });
     send({ type: 'llm_query_result', id: msg.id, result });
   } catch (error) {
@@ -2323,6 +2384,144 @@ async function handleLlmQueryCancel(msg: Extract<InboundMessage, { type: 'llm_qu
   } catch (error) {
     debugLog(`[handleLlmQueryCancel] Cancel failed: ${error instanceof Error ? error.message : String(error)}`);
   }
+}
+
+// ============================================================
+// POO-533 换脑底座 — worker 侧接线
+// ============================================================
+
+/**
+ * 起一个脑子的临时会话（Pi 通道「有手的脑子」，Plan §3.1.2）：复用
+ * ephemeral 会话的创建形态（PiSessionManager.inMemory()、隔离 agentDir），
+ * 差别：只给 delegate-run 自建的工具层；思考档位按信封；带档位与批次
+ * 私有头的派生模型对象（X-Polo-Model-Tier / X-Polo-Delegate-Batch）。
+ *
+ * H6：输出上限钩子不带回合桥（默认钩子只写 stderr 日志，与 ephemeral
+ * mini-completion 会话同形）；本会话的事件只被 delegate-run 本地 subscribe，
+ * 从不进主事件转发器。
+ */
+async function createBrainSession(
+  request: Extract<InboundMessage, { type: 'delegate_run' }>['request'],
+  tools: ToolDefinition<any>[],
+): Promise<{
+  session: AgentSession;
+  getModelActual: () => string | undefined;
+  captureUsage: () => import('../../shared/src/agent/delegate/contract.ts').DelegateResultMessage['result']['usage'] | undefined;
+}> {
+  if (!initConfig) throw new Error('Cannot create brain session: init not received');
+  const { authStorage, modelRegistry } = createAuthenticatedRegistry();
+
+  // 严格型号（strictModel 同一纪律）：解析不到直接失败，不回退。
+  const piModel = resolveRuntimePiModel(modelRegistry, request.modelId, initConfig.piAuth?.provider, shouldPreferCustomEndpoint());
+  if (!piModel) {
+    throw new Error(`Could not resolve delegate model "${request.modelId}" for provider "${initConfig.piAuth?.provider ?? '(unknown)'}"`);
+  }
+  // 派生模型对象：档位与批次私有头（M1 的读取端在网关；本地凭据代理对
+  // 未知的 X-Polo-* 头透传与否由 invocation-credential-proxy 决定）。
+  const derivedModel = {
+    ...piModel,
+    headers: {
+      ...(piModel.headers ?? {}),
+      'X-Polo-Model-Tier': request.tier,
+      ...(request.batchId ? { 'X-Polo-Delegate-Batch': request.batchId } : {}),
+    },
+  } as typeof piModel;
+
+  const brainAgentDir = initConfig.sessionPath ? join(initConfig.sessionPath, '.pi-agent-delegate') : undefined;
+  if (brainAgentDir) mkdirSync(brainAgentDir, { recursive: true });
+
+  const brainOptions: CreateAgentSessionOptions = {
+    cwd: resolvedCwd(),
+    authStorage,
+    modelRegistry,
+    customTools: tools,
+    tools: tools.map(t => t.name),
+    sessionManager: PiSessionManager.inMemory(),
+    model: derivedModel,
+    // 思考档位：换脑按策略解析（BD-07），不是 HELPER_THINKING_LEVEL。
+    // 主进程在 request.systemPrompt 之外未传档位——按本会话的 Polo 解析值
+    // 走（与主会话同档）。
+    thinkingLevel: THINKING_TO_PI[initConfig.thinkingLevel as keyof typeof THINKING_TO_PI] ?? THINKING_TO_PI[HELPER_THINKING_LEVEL],
+    ...(brainAgentDir ? { agentDir: brainAgentDir } : {}),
+  };
+  brainOptions.settingsManager = createPoloRetrySettingsManager(resolvedCwd(), brainAgentDir);
+  const { session } = await createAgentSession(brainOptions);
+  // H6：只装输出上限（不带回合桥），与 ephemeral mini-completion 同形。
+  installPoloOutputLimit(session);
+  try {
+    await session.setModel(derivedModel);
+  } catch (error) {
+    debugLog(`[delegate] setModel failed on brain session: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (request.systemPrompt) {
+    applySystemPromptOverride(session, request.systemPrompt);
+  }
+
+  let lastUsage: import('../../shared/src/agent/delegate/contract.ts').DelegateResultMessage['result']['usage'] | undefined;
+  let modelActual: string | undefined;
+  session.subscribe((event: AgentSessionEvent) => {
+    if (event.type === 'message_end') {
+      const m = event.message as { role?: string; usage?: Record<string, unknown>; provider?: string; model?: string } | undefined;
+      if (m?.role !== 'assistant' || !m.usage) return;
+      const u = m.usage as Record<string, unknown>;
+      const num = (v: unknown) => typeof v === 'number' && Number.isFinite(v) ? v : undefined;
+      const input = num(u.input), output = num(u.output), cacheRead = num(u.cacheRead), cacheWrite = num(u.cacheWrite);
+      lastUsage = {
+        ...(input !== undefined ? { inputTokens: input } : {}),
+        ...(output !== undefined ? { outputTokens: output } : {}),
+        ...(cacheRead !== undefined ? { cacheReadTokens: cacheRead } : {}),
+        ...(cacheWrite !== undefined ? { cacheWriteTokens: cacheWrite } : {}),
+        ...((input !== undefined || output !== undefined || cacheRead !== undefined || cacheWrite !== undefined)
+          ? { totalTokens: (input ?? 0) + (output ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0) }
+          : {}),
+      };
+      // BD-17：实际服务的型号（上游响应的 reportedModel；与请求的可能不同）。
+      modelActual = typeof m.model === 'string' ? m.model : undefined;
+    }
+  });
+
+  return {
+    session,
+    getModelActual: () => modelActual,
+    captureUsage: () => lastUsage,
+  };
+}
+
+/** 脑子的数据源工具规格：从主会话的 proxy 注册表取同源描述与 schema。 */
+function delegateProxySpecs(): import('./delegate-run.ts').DelegateProxyToolSpec[] {
+  const specs: import('./delegate-run.ts').DelegateProxyToolSpec[] = [];
+  for (const logicalName of [...DELEGATE_PROJECT_CONTEXT_TOOLS, ...DELEGATE_CONNECTOR_TOOLS]) {
+    const def = proxyToolRegistry.tools.find(t => t.name === `mcp__session__${logicalName}`);
+    if (!def) continue; // 本会话不可见的工具对脑子也不存在（fail-closed）
+    specs.push({ logicalName, description: def.description, inputSchema: def.inputSchema });
+  }
+  return specs;
+}
+
+const delegateRunner = new DelegateRunner({
+  send: (message) => send(message),
+  debug: debugLog,
+  cwd: () => resolvedCwd(),
+  get proxySpecs() {
+    return delegateProxySpecs();
+  },
+  createBrainSession,
+});
+
+function handleDelegateRun(msg: Extract<InboundMessage, { type: 'delegate_run' }>): void {
+  if (initConfig?.toolExecutionPolicy === 'managed-file-only') {
+    debugLog(`${MANAGED_TOOL_UNSUPPORTED}: delegate_run rejected`);
+    return;
+  }
+  delegateRunner.handleDelegateRun(msg);
+}
+
+function handleDelegateCancel(msg: Extract<InboundMessage, { type: 'delegate_cancel' }>): void {
+  delegateRunner.handleDelegateCancel(msg);
+}
+
+function handleDelegateToolResponse(msg: Extract<InboundMessage, { type: 'delegate_tool_response' }>): void {
+  delegateRunner.handleDelegateToolResponse(msg);
 }
 
 async function handleEnsureSessionReady(msg: Extract<InboundMessage, { type: 'ensure_session_ready' }>): Promise<void> {
@@ -2609,6 +2808,9 @@ async function handleSetThinkingLevel(msg: Extract<InboundMessage, { type: 'set_
 function handleShutdown(): void {
   promptTurns.abort();
   debugLog('Shutdown requested');
+  // POO-533 (H8): shutdown terminates every in-flight brain — no billing
+  // orphans outlive the worker process.
+  delegateRunner.terminateAll('worker shutdown');
 
   // Unsubscribe events
   if (unsubscribeEvents) {
@@ -2746,6 +2948,19 @@ async function processMessage(msg: InboundMessage): Promise<void> {
       }
       break;
     }
+
+    // POO-533 换脑底座：三条入站消息。
+    case 'delegate_run':
+      handleDelegateRun(msg);
+      break;
+
+    case 'delegate_cancel':
+      handleDelegateCancel(msg);
+      break;
+
+    case 'delegate_tool_response':
+      handleDelegateToolResponse(msg);
+      break;
 
     case 'shutdown':
       handleShutdown();

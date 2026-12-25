@@ -455,6 +455,42 @@ export abstract class BaseAgent implements AgentBackend {
    */
   allowFileEditAt = false;
   /**
+   * POO-533: per-turn capability flag — whether this turn exposes the
+   * delegate tool (one-shot sub-brain). The SessionManager arms it per turn
+   * only when at least one delegate tier is configured (deployed
+   * delegatePolicy) and the session is neither hidden nor mini. Default false
+   * (fail closed) — with no policy deployed the toolset is byte-for-byte
+   * unchanged. Visibility only: the coordinator re-judges tier/budget per
+   * call, and the brain's tool whitelist is structural.
+   */
+  allowDelegate = false;
+  /**
+   * POO-533 (B1): the sub-activity event seam. The delegate coordinator
+   * emits the brain's tool_start/tool_result events ONLY through this hook;
+   * it MUST NOT call SessionManager.sendEvent directly (that pushes the
+   * renderer without persisting — the jsonl would lose every sub-step).
+   * PiAgent/ClaudeAgent implement it with `this.eventQueue.enqueue(...)` so
+   * the events ride the SAME queue into processEvent (persist + forward).
+   * Default null = brains run without sub-activity persistence (tests, and
+   * any backend that has not wired the seam yet).
+   */
+  emitDelegateSubactivity: ((event: import('./delegate/contract.ts').DelegateSubactivityEvent) => void) | null = null;
+  /**
+   * POO-533: the delegate execution entry — resolves the tier, applies the
+   * budget gate, runs the brain via the backend transport, and settles. The
+   * coordinator lives in server-core; the backend exposes this hook so the
+   * session-tool execution branch stays in shared. Null = delegate not
+   * available on this backend (tool should not be visible either).
+   */
+  runDelegate: ((input: Record<string, unknown>, ctx: { sessionId: string; turnId: string; parentToolUseId: string; permissionMode?: string }) => Promise<import('./delegate/contract.ts').DelegateToolResult>) | null = null;
+  /**
+   * POO-533: the brain's tool-execution route — the session layer stamps the
+   * coordinator's handleToolRequest here so a worker's
+   * `delegate_tool_request` reaches the main-process executor (whitelist
+   * re-judged + facades). Null = brains cannot execute tools (fail closed).
+   */
+  onDelegateToolRequest: ((req: { delegateId: string; requestId: string; toolName: string; args: Record<string, unknown> }) => Promise<{ content: string; isError: boolean }>) | null = null;
+  /**
    * POO-196: host-injected per-call re-authorized project context facade
    * factory (from {@link BackendConfig.getProjectContext}). server-core owns
    * the HandlerDeps; shared backends only see this factory and never import

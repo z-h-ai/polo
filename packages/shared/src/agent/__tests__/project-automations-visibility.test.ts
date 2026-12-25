@@ -57,6 +57,7 @@ function keyParts(overrides: Partial<Parameters<typeof sessionScopedToolsCacheKe
     allowFileEditAt: false,
     allowProjectAutomations: false,
     allowHostTools: false,
+    allowDelegate: false,
     renderUiCatalogKey: 'stat-card',
     ...overrides,
   }

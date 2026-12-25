@@ -167,6 +167,8 @@ import {
   handleAutomationsCreate,
   handleAutomationsUpdate,
   handleAutomationsSetEnabled,
+  // POO-533 换脑底座: the delegate tool (one-shot sub-brain).
+  DELEGATE_TOOL_NAME,
 } from '@polo-ai/session-tools-core';
 import { formatStableSkillCatalog } from './canonical-skill-discovery.ts';
 import { createClaudeContext, type SessionToolContext } from './claude-context.ts';
@@ -626,6 +628,12 @@ export const PI_BACKEND_SESSION_TOOL_NAMES = new Set<string>([
   'automations_create',
   'automations_update',
   'automations_set_enabled',
+  // POO-533 换脑底座: the delegate tool — executed host-side through the
+  // coordinator the SessionManager stamps on the agent (BaseAgent.runDelegate).
+  // The canonical registry declares it as a backend tool, so the parity guard
+  // requires the name here. Fail-closed visibility: without the session
+  // layer's allowDelegate flag the tool never registers.
+  DELEGATE_TOOL_NAME,
 ]);
 
 /**
@@ -854,6 +862,19 @@ export class PiAgent extends BaseAgent {
   // pending promise here. Purely local — never serialized onto the wire request.
   private pendingLlmQueryCancellers: Map<string, () => void> = new Map();
 
+  // POO-533 换脑底座: pending delegate runs (correlation map for the worker's
+  // `delegate_result`) and the local cancellation handles used by the
+  // coordinator. Mirrors pendingLlmQueries/pendingLlmQueryCancellers — a
+  // subprocess crash rejects every in-flight brain (FR-14, no half states),
+  // and agent abort cancels them all (FR-05 stop propagation).
+  private pendingDelegates: Map<string, {
+    resolve: (result: import('./delegate/contract.ts').DelegateResultMessage['result']) => void;
+    reject: (error: Error) => void;
+  }> = new Map();
+  private pendingDelegateCancellers: Map<string, (reason: string) => void> = new Map();
+  /** RPC counter for delegate RPC ids (shared with the llm_* counters' spirit). */
+  private delegateRpcIdCounter = 0;
+
   // Pending ensure_session_ready requests (branch preflight handshake)
   private pendingEnsureSessionReady: Map<string, {
     resolve: (sessionId: string | null) => void;
@@ -950,6 +971,11 @@ export class PiAgent extends BaseAgent {
   // _lastRegisteredIncludeLoadTools.
   private _lastRegisteredIncludeUseTool: boolean = false;
 
+  // POO-533: last allowDelegate value sent to the subprocess — drift
+  // detection for the delegate tool (a policy landing or a hidden/mini flip
+  // mid-process must re-register the toolset).
+  private _lastRegisteredAllowDelegate: boolean = false;
+
   // POO-356 Plan A Step 3a: bare session tools whose schema has been delivered
   // INLINE (load_tools deliveryMode 'inline-schema'), canonical
   // `mcp__session__<name>` names, order-preserving. Inline schemas live in
@@ -1043,6 +1069,14 @@ export class PiAgent extends BaseAgent {
     if (!config.isHeadless) {
       this.startConfigWatcher();
     }
+
+    // POO-533 (B1): the delegate sub-activity seam — brain tool_start/tool_result
+    // events enter THIS agent's event queue so processEvent persists them into
+    // the session jsonl and forwards them to the renderer. NEVER sendEvent
+    // directly (renderer-only, no persistence).
+    this.emitDelegateSubactivity = (event) => {
+      this.eventQueue.enqueue(event as never);
+    };
   }
 
   /**
@@ -1562,6 +1596,10 @@ export class PiAgent extends BaseAgent {
       // toolset omits the tools instead of advertising visible-but-refusing
       // ones. Session id read like getSessionToolContext().
       allowProjectAutomations: sessionAllowsProjectAutomations(this.config.session?.id || ''),
+      // POO-533: the delegate tool rides its own per-turn gate (the session
+      // layer arms it when ≥1 tier is configured and the session is neither
+      // hidden nor mini). Participates in the drift detection below.
+      allowDelegate: this.allowDelegate,
     });
 
     // Mirror Claude's gate: hide `browser_tool` when the user has disabled
@@ -1586,11 +1624,21 @@ export class PiAgent extends BaseAgent {
       }
     }
 
-    // Patch call_llm description with provider-specific model hint
+    // Patch call_llm description with provider-specific model hint.
+    // POO-533 (M10): the patch writes the miniModel NAME into the tool
+    // description — with a delegate policy deployed, the tier default is no
+    // longer that model, so the name patch is conditionalized away and a
+    // tier-default note takes its place. With BOTH tiers unconfigured
+    // (or the delegate flag off) the description stays byte-for-byte as
+    // before this card.
     if (this.config.miniModel) {
       const callLlmDef = sessionToolDefs.find(d => d.name === 'mcp__session__call_llm');
       if (callLlmDef) {
-        callLlmDef.description += `\n\nDefault fast model for this session: ${this.config.miniModel}. Omit the model parameter to use it automatically.`;
+        if (this.allowDelegate) {
+          callLlmDef.description += `\n\nOmit the model parameter to use the configured tier default. Name a model only with 'reason' when the tier default cannot do the job.`;
+        } else {
+          callLlmDef.description += `\n\nDefault fast model for this session: ${this.config.miniModel}. Omit the model parameter to use it automatically.`;
+        }
       }
     }
 
@@ -1626,7 +1674,8 @@ export class PiAgent extends BaseAgent {
     this._lastRegisteredAllowFileEditAt = this.allowFileEditAt;
     this._lastRegisteredIncludeLoadTools = this.isOnDemandContextActive();
     this._lastRegisteredIncludeUseTool = this.isUseToolDispatcherActive();
-    this.debug(`Registered ${sessionToolDefs.length} session tools with subprocess (allowRequestUserInput=${this.allowRequestUserInput}, allowRenderUi=${this.allowRenderUi}, allowGenerateApp=${this.allowGenerateApp}, allowGoalUpdate=${this.allowGoalUpdate}, allowProjectContext=${this.allowProjectContext}, allowProjectAutomations=${this._lastRegisteredAllowProjectAutomations}, allowFileEditAt=${this.allowFileEditAt}, includeLoadTools=${this._lastRegisteredIncludeLoadTools}, includeUseTool=${this._lastRegisteredIncludeUseTool})`);
+    this._lastRegisteredAllowDelegate = this.allowDelegate;
+    this.debug(`Registered ${sessionToolDefs.length} session tools with subprocess (allowRequestUserInput=${this.allowRequestUserInput}, allowRenderUi=${this.allowRenderUi}, allowGenerateApp=${this.allowGenerateApp}, allowGoalUpdate=${this.allowGoalUpdate}, allowProjectContext=${this.allowProjectContext}, allowProjectAutomations=${this._lastRegisteredAllowProjectAutomations}, allowFileEditAt=${this.allowFileEditAt}, includeLoadTools=${this._lastRegisteredIncludeLoadTools}, includeUseTool=${this._lastRegisteredIncludeUseTool}, allowDelegate=${this.allowDelegate})`);
   }
 
   /**
@@ -1665,10 +1714,13 @@ export class PiAgent extends BaseAgent {
     // switch (isUseToolDispatcherActive) — drift on EITHER entry re-registers.
     const includeLoadToolsDrifted = this._lastRegisteredIncludeLoadTools !== this.isOnDemandContextActive();
     const includeUseToolDrifted = this._lastRegisteredIncludeUseTool !== this.isUseToolDispatcherActive();
-    if (!ruiDrifted && !guiDrifted && !gapDrifted && !goalDrifted && !pctxDrifted && !cntDrifted && !pfwDrifted && !fileEditDrifted && !includeLoadToolsDrifted && !includeUseToolDrifted && !paDrifted) {
+    // POO-533: the delegate tool's armed flag drifts when a policy lands or a
+    // hidden/mini flip happens mid-process — either direction re-registers.
+    const delegateDrifted = this._lastRegisteredAllowDelegate !== this.allowDelegate;
+    if (!ruiDrifted && !guiDrifted && !gapDrifted && !goalDrifted && !pctxDrifted && !cntDrifted && !pfwDrifted && !fileEditDrifted && !includeLoadToolsDrifted && !includeUseToolDrifted && !paDrifted && !delegateDrifted) {
       return;
     }
-    this.debug(`session tool visibility changed (allowRequestUserInput=${this.allowRequestUserInput}, allowRenderUi=${this.allowRenderUi}, allowGenerateApp=${this.allowGenerateApp}, allowGoalUpdate=${this.allowGoalUpdate}, allowProjectContext=${this.allowProjectContext}, allowProjectAutomations=${sessionAllowsProjectAutomations(this.config.session?.id || '')}, includeLoadToolsDrifted=${includeLoadToolsDrifted}, includeUseToolDrifted=${includeUseToolDrifted}) — re-registering session tools`);
+    this.debug(`session tool visibility changed (allowRequestUserInput=${this.allowRequestUserInput}, allowRenderUi=${this.allowRenderUi}, allowGenerateApp=${this.allowGenerateApp}, allowGoalUpdate=${this.allowGoalUpdate}, allowProjectContext=${this.allowProjectContext}, allowProjectAutomations=${sessionAllowsProjectAutomations(this.config.session?.id || '')}, includeLoadToolsDrifted=${includeLoadToolsDrifted}, includeUseToolDrifted=${includeUseToolDrifted}, delegateDrifted=${delegateDrifted}) — re-registering session tools`);
     this.sendSessionToolRegistration();
   }
 
@@ -2130,6 +2182,29 @@ export class PiAgent extends BaseAgent {
           args: Record<string, unknown>;
         });
         break;
+
+      // POO-533 换脑底座: brain tool execution + structured return.
+      case 'delegate_tool_request':
+        void this.handleDelegateToolRequest(msg as {
+          delegateId: string;
+          requestId: string;
+          toolName: string;
+          args: Record<string, unknown>;
+        });
+        break;
+
+      case 'delegate_result': {
+        const runId = msg.id as string;
+        const pending = this.pendingDelegates.get(runId);
+        if (pending) {
+          this.pendingDelegates.delete(runId);
+          pending.resolve(msg.result as import('./delegate/contract.ts').DelegateResultMessage['result']);
+        } else {
+          // 迟到的交回（已被取消/崩溃清理）忽略。
+          this.debug(`[PiAgent] delegate_result for unknown id ${runId} — dropped`);
+        }
+        break;
+      }
 
       case 'mini_completion_result':
         // Response to a mini_completion request
@@ -2641,6 +2716,10 @@ export class PiAgent extends BaseAgent {
 
       case 'call_llm_intercept':
       case 'spawn_session_intercept':
+      // POO-533 (H2): delegate is a proxy tool handled via tool_execute_request
+      // (its real gate is the session layer's allowDelegate flag + the
+      // coordinator's tier/budget re-judgment) — just allow.
+      case 'delegate_intercept':
         // These tools are proxy tools handled via tool_execute_request — just allow
         await respond({ type: 'pre_tool_use_response', requestId, action: 'allow' });
         return;
@@ -2783,6 +2862,7 @@ export class PiAgent extends BaseAgent {
     canonicalTurnId?: string;
     toolName: string;
     args: Record<string, unknown>;
+    toolCallId?: string;
   }): Promise<void> {
     if (this.managedFileOnly) {
       this.send({ type: 'tool_execute_response', requestId: request.requestId, result: { content: MANAGED_TOOL_UNSUPPORTED, isError: true } });
@@ -2836,7 +2916,7 @@ export class PiAgent extends BaseAgent {
     });
 
     try {
-      const result = await this.routeToolCall(request.toolName, request.args, onDemandCollector);
+      const result = await this.routeToolCall(request.toolName, request.args, onDemandCollector, { toolCallId: request.toolCallId, canonicalTurnId: request.canonicalTurnId });
       this.send(buildResponse(result));
     } catch (error) {
       this.send(buildResponse({
@@ -3002,6 +3082,7 @@ export class PiAgent extends BaseAgent {
     toolName: string,
     args: Record<string, unknown>,
     onDemandCollector?: OnDemandActivationCollector,
+    ids?: { toolCallId?: string; canonicalTurnId?: string },
   ): Promise<{ content: string; isError: boolean }> {
     if (this.managedFileOnly) return { content: MANAGED_TOOL_UNSUPPORTED, isError: true };
     // Session-scoped tools — strip mcp__session__ prefix added by the Pi SDK
@@ -3011,7 +3092,7 @@ export class PiAgent extends BaseAgent {
       : toolName;
 
     if (SESSION_TOOL_NAMES.has(strippedName)) {
-      return this.executeSessionTool(strippedName, args, onDemandCollector);
+      return this.executeSessionTool(strippedName, args, onDemandCollector, { toolCallId: ids?.toolCallId, canonicalTurnId: ids?.canonicalTurnId });
     }
 
     // MCP source tools — route through centralized pool
@@ -3117,7 +3198,7 @@ export class PiAgent extends BaseAgent {
     toolName: string,
     args: Record<string, unknown>,
     onDemandCollector?: OnDemandActivationCollector,
-    options?: { suppressSelfHealPromotion?: boolean },
+    options?: { suppressSelfHealPromotion?: boolean; toolCallId?: string; canonicalTurnId?: string },
   ): Promise<{ content: string; isError: boolean }> {
     try {
       // Server-side capability re-check (defense in depth): the subprocess
@@ -3255,6 +3336,39 @@ export class PiAgent extends BaseAgent {
         } catch (error) {
           const msg = error instanceof Error ? error.message : String(error);
           return { content: `call_llm failed: ${msg}`, isError: true };
+        }
+      }
+
+      // POO-533: delegate — the main-process coordinator (stamped on this
+      // agent by the session layer) resolves the tier, applies the budget
+      // gate, runs the brain and settles. Fail closed: an unarmed turn (or a
+      // backend without the coordinator) answers with plain words instead of
+      // reaching any execution path.
+      if (toolName === DELEGATE_TOOL_NAME) {
+        if (!this.allowDelegate || !this.runDelegate) {
+          return {
+            content: 'delegate is not available in this session. Do the work yourself instead of delegating.',
+            isError: true,
+          };
+        }
+        try {
+          const result = await this.runDelegate(args, {
+            sessionId: this._sessionId,
+            turnId: options?.canonicalTurnId ?? '',
+            parentToolUseId: options?.toolCallId ?? '',
+            permissionMode: this.permissionManager.getPermissionMode(),
+          });
+          // The structured return is the tool content (JSON) — the main agent
+          // reads status/progress/conclusion/evidence from it. RC-04/RC-05:
+          // it carries no model, cost, or token fields by contract.
+          const delegateResult = { content: JSON.stringify(result), isError: false };
+          this.maybePromoteSelfHealedSessionTool(toolName, delegateResult, eligibleNames, onDemandCollector);
+          return delegateResult;
+        } catch (error) {
+          // H7: a delegate failure NEVER rides the generic error channel —
+          // it lands here as an ordinary tool error result for this call only.
+          const msg = error instanceof Error ? error.message : String(error);
+          return { content: `delegate failed: ${msg}`, isError: true };
         }
       }
 
@@ -3580,6 +3694,11 @@ export class PiAgent extends BaseAgent {
     }
     this.pendingLlmQueries.clear();
     this.pendingLlmQueryCancellers.clear();
+
+    // POO-533 (FR-14): a crashed worker rejects every in-flight brain — the
+    // coordinator maps the rejection onto a `failed` settlement, never a
+    // half state.
+    this.rejectPendingDelegatesForSubprocessExit(exitReason);
 
     // Reject pending ensure_session_ready requests
     for (const [, pending] of this.pendingEnsureSessionReady) {
@@ -4827,6 +4946,11 @@ export class PiAgent extends BaseAgent {
     }
     this.pendingPermissions.clear();
 
+    // POO-533 (FR-05/FR-13): a stop takes every in-flight brain with it —
+    // cancelled brains settle locally (no delegate_result from the worker),
+    // completed parts stay.
+    this.cancelAllDelegates(reason ? `agent aborted: ${reason}` : 'agent aborted');
+
     // Send abort to subprocess
     this.send({ type: 'abort', canonicalTurnId: this.getCanonicalTurnId() });
     this.eventQueue.complete();
@@ -4853,6 +4977,10 @@ export class PiAgent extends BaseAgent {
       pending.reject(new Error(`Force aborted: ${reason}`));
     }
     this.pendingToolExecutions.clear();
+
+    // POO-533: a forced abort cancels every in-flight brain too (redirects
+    // and teardowns follow the same settlement path as a user stop).
+    this.cancelAllDelegates(`force aborted: ${reason}`);
 
     // Signal turn complete to wake up any waiting consumers
     this.eventQueue.complete();
@@ -5157,11 +5285,15 @@ export class PiAgent extends BaseAgent {
     try {
       // The isolation flag rides on the RPC envelope, NOT on LLMQueryRequest —
       // the request shape stays byte-identical for existing consumers.
+      // POO-533: thinkingLevel / strictModel ride the envelope the same way
+      // (换脑底座；strictModel 取代静默回退，worker 侧如实报型号不换型号).
       this.send({
         type: 'llm_query',
         id,
         request,
-        ...(options?.isolation === 'no-tools' ? { isolation: 'no-tools' } : {}),
+        ...(options?.isolation === 'no-tools' ? { isolation: 'no-tools' as const } : {}),
+        ...(options?.thinkingLevel !== undefined ? { thinkingLevel: options.thinkingLevel } : {}),
+        ...(options?.strictModel ? { strictModel: true } : {}),
       });
       return await Promise.race([resultPromise, timeout]);
     } finally {
@@ -5172,6 +5304,125 @@ export class PiAgent extends BaseAgent {
         options.signal.removeEventListener('abort', onAbort);
       }
     }
+  }
+
+  // ============================================================
+  // POO-533 换脑底座 — worker delegate RPC (run / cancel / tool response)
+  // ============================================================
+
+  /**
+   * Send one `delegate_run` to the subprocess and await its structured
+   * `delegate_result`. The main-process coordinator drives this through
+   * BaseAgent.runDelegate; cancellation and crash handling mirror the
+   * llm_query tables above. NOTE (H7): a delegate failure NEVER emits a
+   * generic `error` event — the coordinator maps whatever happened onto the
+   * structured result.
+   */
+  sendDelegateRun(input: {
+    runId: string;
+    request: import('./delegate/contract.ts').DelegateRunRequest;
+    parentToolUseId: string;
+    canonicalTurnId: string;
+    onToolRequest: (req: { delegateId: string; requestId: string; toolName: string; args: Record<string, unknown> }) => Promise<{ content: string; isError: boolean }>;
+    signal: AbortSignal;
+  }): Promise<import('./delegate/contract.ts').DelegateResultMessage['result']> {
+    const resultPromise = new Promise<import('./delegate/contract.ts').DelegateResultMessage['result']>((resolve, reject) => {
+      this.pendingDelegates.set(input.runId, { resolve, reject });
+    });
+
+    const cancelLocally = (reason: string) => {
+      this.pendingDelegateCancellers.delete(input.runId);
+      const pending = this.pendingDelegates.get(input.runId);
+      if (pending) {
+        this.pendingDelegates.delete(input.runId);
+        pending.reject(new Error(`delegate cancelled: ${reason}`));
+      }
+    };
+
+    let onAbort: (() => void) | undefined;
+    if (input.signal) {
+      onAbort = () => {
+        try {
+          this.send({ type: 'delegate_cancel', id: input.runId });
+        } catch (error) {
+          this.debug(`[PiAgent.sendDelegateRun] Failed to send delegate_cancel: ${error}`);
+        }
+        cancelLocally('aborted');
+      };
+      input.signal.addEventListener('abort', onAbort, { once: true });
+    }
+    this.pendingDelegateCancellers.set(input.runId, () => cancelLocally('aborted'));
+
+    // The coordinator owns the run timeout (maxRunMs); this side carries NO
+    // extra timeout — a settled-or-cancelled guarantee comes from the signal
+    // or the worker's delegate_result.
+    void input.onToolRequest;
+    this.send({
+      type: 'delegate_run',
+      id: input.runId,
+      parentToolUseId: input.parentToolUseId,
+      canonicalTurnId: input.canonicalTurnId,
+      request: input.request,
+    });
+    return resultPromise.finally(() => {
+      this.pendingDelegateCancellers.delete(input.runId);
+      if (input.signal && onAbort) {
+        input.signal.removeEventListener('abort', onAbort);
+      }
+    });
+  }
+
+  /** Cancel every in-flight brain (stop propagation, FR-05 / FR-13). */
+  cancelAllDelegates(reason: string): void {
+    for (const [runId, cancel] of [...this.pendingDelegateCancellers]) {
+      try {
+        this.send({ type: 'delegate_cancel', id: runId });
+      } catch (error) {
+        this.debug(`[PiAgent.cancelAllDelegates] Failed to send delegate_cancel: ${error}`);
+      }
+      cancel(reason);
+    }
+  }
+
+  /** Subprocess died: reject every in-flight brain (FR-14, no half states). */
+  private rejectPendingDelegatesForSubprocessExit(exitReason: string): void {
+    for (const [, pending] of this.pendingDelegates) {
+      pending.reject(new Error(`Pi subprocess exited unexpectedly (${exitReason})`));
+    }
+    this.pendingDelegates.clear();
+    this.pendingDelegateCancellers.clear();
+  }
+
+  /**
+   * The worker's brain asked the main process to execute one tool — route it
+   * to the coordinator (stamped by the session layer) and answer with
+   * `delegate_tool_response`.
+   */
+  private async handleDelegateToolRequest(msg: { delegateId: string; requestId: string; toolName: string; args: Record<string, unknown> }): Promise<void> {
+    let result: { content: string; isError: boolean };
+    try {
+      if (!this.onDelegateToolRequest) {
+        result = { content: 'delegate tool execution is not available', isError: true };
+      } else {
+        result = await this.onDelegateToolRequest(msg);
+      }
+    } catch (error) {
+      result = { content: error instanceof Error ? error.message : String(error), isError: true };
+    }
+    this.send({ type: 'delegate_tool_response', requestId: msg.requestId, result });
+  }
+
+  /**
+   * POO-533: execute one whitelisted brain tool on the session's own tool
+   * path. The coordinator re-judges the whitelist BEFORE calling this (and
+   * emits the sub-activity events), so this is a plain route into the SAME
+   * executeSessionTool path the session's own tools use — the capability
+   * gates and facades stay authoritative. Non-interactive: a denied call
+   * returns an isError result the brain reports in `notes` (PM-02 — no
+   * permission cards from a brain).
+   */
+  async executeDelegateProxyTool(logicalName: string, args: Record<string, unknown>): Promise<{ content: string; isError: boolean }> {
+    return this.executeSessionTool(logicalName, args, undefined, { suppressSelfHealPromotion: true });
   }
 
   // ============================================================

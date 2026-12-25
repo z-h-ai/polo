@@ -5,6 +5,7 @@ import {
   type SessionToolFilterOptions,
 } from '@polo-ai/session-tools-core';
 import { PI_BACKEND_SESSION_TOOL_NAMES } from '../../pi-agent.ts';
+import { CLAUDE_BACKEND_SESSION_TOOL_NAMES } from '../../session-scoped-tools.ts';
 import { getSessionToolProxyDefs } from './session-tool-defs.ts';
 import { FEATURE_FLAGS } from '../../../feature-flags.ts';
 
@@ -25,6 +26,24 @@ describe('Pi backend session tool parity', () => {
       expect(SESSION_BACKEND_TOOL_NAMES.has(toolName)).toBe(true);
       expect(PI_BACKEND_SESSION_TOOL_NAMES.has(toolName)).toBe(true);
     }
+  });
+
+  it('POO-533 (B2): declares delegate on BOTH backend parity lists', () => {
+    // The canonical registry declares delegate as a backend tool, so BOTH
+    // parity guards must know the name — the Claude guard throws at session
+    // creation without it (B2). The Claude adapter does not yet pass
+    // allowDelegate (card 5 wires it), so the tool stays invisible there;
+    // this only keeps the guard quiet.
+    expect(SESSION_BACKEND_TOOL_NAMES.has('delegate')).toBe(true);
+    expect(PI_BACKEND_SESSION_TOOL_NAMES.has('delegate')).toBe(true);
+    expect(CLAUDE_BACKEND_SESSION_TOOL_NAMES.has('delegate')).toBe(true);
+  });
+
+  it('POO-533 (fail-closed): delegate is NOT visible without allowDelegate', () => {
+    const names = getSessionToolDefs({}).map((d) => d.name);
+    expect(names).not.toContain('delegate');
+    const proxyNames = getSessionToolProxyDefs({}).map((d) => d.name);
+    expect(proxyNames).not.toContain('mcp__session__delegate');
   });
 });
 
@@ -54,6 +73,7 @@ const ALL_VISIBILITY_FLAGS_ON: SessionToolFilterOptions = {
   allowHostTools: true,
   includeLoadTools: true,
   includeUseTool: true,
+  allowDelegate: true,
 };
 
 const SESSION_TOOL_PREFIX = 'mcp__session__';

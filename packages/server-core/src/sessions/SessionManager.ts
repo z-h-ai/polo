@@ -7,6 +7,11 @@ import { MANAGED_TOOL_UNSUPPORTED } from '../../../shared/src/agent/tool-executi
 // (single definition for worker and main process; the worker params file is
 // outside server-core's import reach).
 import { NO_MOTION_RESEND_TIMEOUT_MS, TURN_RUNTIME_FLAGS } from '../../../shared/src/turn-runtime-flags'
+// POO-533 换脑底座: per-turn eligibility + the main-process coordinator.
+import { computeAllowDelegateEligibility } from '../../../shared/src/agent/delegate/eligibility'
+import { resolveDelegateRuntimeParams } from '../../../shared/src/agent/delegate/runtime-params'
+import { getAdminDelegatePolicy } from '@polo-ai/shared/config'
+import { createDelegateCoordinator, type DelegateCoordinator } from './delegate-coordinator'
 import { CliExecutionAuthority } from './cli-execution-authority'
 import { copySessionContentDirsForBranch } from './branch-session-files'
 import type { EventSink, RpcServer } from '@polo-ai/server-core/transport'
@@ -124,7 +129,7 @@ import { matchSkillRead, type SkillReadTarget } from '@polo-ai/shared/agent/skil
 import { createScopedLogger, CONSOLE_LOGGER, type PlatformServices, type Logger } from '@polo-ai/server-core/runtime'
 import { basename, dirname, join, resolve as resolvePath, sep as pathSep } from 'path'
 import { existsSync, realpathSync, unlinkSync } from 'fs'
-import { chmod, mkdir, open, readFile, realpath, rename, stat as fsStat, unlink, writeFile } from 'fs/promises'
+import { appendFile, chmod, mkdir, open, readFile, realpath, rename, stat as fsStat, unlink, writeFile } from 'fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { type AgentEvent, setPermissionMode, hydratePreviousPermissionMode, getPermissionModeDiagnostics, cleanupModeState, type PermissionMode, unregisterSessionScopedToolCallbacks, registerSessionScopedToolCallbacks, installSessionScopedToolCallbackGuard, mergeSessionScopedToolCallbacks, type SessionScopedToolCallbacks, AbortReason, type AuthRequest, type AuthResult, type CredentialAuthRequest, createBrowserFastDecider, type BrowserPaneFns, generateConversationSummary, type SpawnSessionRequest, type SpawnSessionResult, BILLING_ERROR_HTTP_STATUS } from '@polo-ai/shared/agent'
 import { getPermissionMode } from '@polo-ai/shared/agent/mode-manager'
@@ -4899,6 +4904,96 @@ export class SessionManager implements ISessionManager {
    * timer inside deferred-queue). The runner closes over THIS manager.
    */
   private deferredFileEditQueueStarted = false
+
+  /**
+   * POO-533: the delegate coordinator per session (created lazily on the
+   * first armed turn; the per-session budget state accumulates across
+   * brains within the process). A session without the flag simply never
+   * gets one — no coordinator, no delegate execution path.
+   */
+  private delegateCoordinators = new Map<string, DelegateCoordinator>()
+
+  /**
+   * POO-533: lazily create the session's delegate coordinator and stamp the
+   * execution hooks onto the agent. Called from the per-turn flag block when
+   * allowDelegate arms; a session whose policy never arms never builds one.
+   *
+   * B1: sub-activity events ride agent.emitDelegateSubactivity (the agent
+   * event queue → processEvent) — the coordinator NEVER calls sendEvent.
+   */
+  private ensureDelegateCoordinator(managed: ManagedSession, agent: import('@polo-ai/shared/agent/backend/types').AgentBackend): DelegateCoordinator {
+    const existing = this.delegateCoordinators.get(managed.id)
+    if (existing) return existing
+    const params = resolveDelegateRuntimeParams()
+    const policy = getAdminDelegatePolicy()
+    const sessionDir = this.sessionDirFor(managed)
+    const budgetState = { mainSpendSoFar: 0, delegateSpendSoFar: 0, delegateTokensSoFar: 0, inFlightCount: 0 }
+    const delegateLogPath = `${sessionDir}/delegate-log.jsonl`
+    const coordinator = createDelegateCoordinator({
+      params,
+      policy,
+      now: () => Date.now(),
+      enqueueSubactivityEvent: (event) => {
+        // B1: through the agent event queue ONLY. agent.emitDelegateSubactivity
+        // enqueues into processEvent's queue (persist + forward); sendEvent
+        // would leave the jsonl without the sub-steps.
+        agent.emitDelegateSubactivity?.(event)
+      },
+      runBrain: (input) => {
+        const runner = (agent as unknown as {
+          sendDelegateRun?: typeof import('@polo-ai/shared/agent/pi-agent').PiAgent.prototype.sendDelegateRun
+        }).sendDelegateRun
+        if (!runner) {
+          return Promise.reject(new Error('delegate transport is not available on this backend'))
+        }
+        return runner.call(agent, input)
+      },
+      executeBrainTool: async (logicalName, args, ctx) => {
+        // PM-02/BD-05: the brain's tool requests run on the NON-interactive
+        // path — executeDelegateProxyTool answers instead of popping any
+        // permission card; a denied read comes back as an isError result the
+        // brain reports in `notes`.
+        const executor = (agent as unknown as {
+          executeDelegateProxyTool?: (logicalName: string, args: Record<string, unknown>) => Promise<{ content: string; isError: boolean }>
+        }).executeDelegateProxyTool
+        if (!executor) {
+          return { content: `Delegate tool ${logicalName} is not available on this backend.`, isError: true }
+        }
+        void ctx
+        return executor.call(agent, logicalName, args)
+      },
+      appendLog: (entry) => {
+        // RC-01: every delegate run lands ONE line in the session's
+        // delegate-log.jsonl (model, cost, tier — fields the tool result must
+        // never carry). Append failures warn but never break the turn.
+        void appendFile(delegateLogPath, `${JSON.stringify(entry)}\n`, 'utf8').catch((error) => {
+          sessionLog.warn('delegate-log append failed:', error instanceof Error ? error.message : String(error))
+        })
+      },
+      emitDiagEvent: (fields) => {
+        // delegate_run diag event: counts and machine codes only (never task
+        // text, model, or cost).
+        try {
+          writeDiagEvent({
+            event: 'delegate_run',
+            status: fields.status,
+            ...(fields.tier !== undefined ? { tier: fields.tier } : {}),
+            ...(fields.code !== undefined ? { code: fields.code } : {}),
+          })
+        } catch { /* diag must never break the turn */ }
+      },
+      budget: budgetState,
+    })
+    this.delegateCoordinators.set(managed.id, coordinator)
+    agent.runDelegate = (input, ctx) => coordinator.dispatch(input, ctx)
+    agent.onDelegateToolRequest = (req) => coordinator.handleToolRequest(req, {
+      sessionId: managed.id,
+      turnId: req.delegateId,
+      parentToolUseId: '',
+      permissionMode: managed.permissionMode ?? 'allow-all',
+    })
+    return coordinator
+  }
 
   /**
    * POO-450 (U6, mechanism 6) + review P1-6: the shared edit-lease acquire
@@ -15197,6 +15292,23 @@ export class SessionManager implements ISessionManager {
       if (agent.allowWecomConnectorTools !== connectorEligibility.wecom) {
         agent.allowWecomConnectorTools = connectorEligibility.wecom
       }
+      // POO-533: the delegate tool's per-turn verdict — armed when at least
+      // one delegate tier is configured (deployed delegatePolicy) and the
+      // session is neither hidden nor mini. Turn SOURCE is deliberately
+      // unrestricted (出场①② must behave the same at every entry; headless
+      // turns carry session tools). When armed, the coordinator (and the
+      // agent's execution hooks) exist before the first delegate call.
+      const allowDelegateNow = computeAllowDelegateEligibility({
+        policy: getAdminDelegatePolicy(),
+        hidden: managed.hidden,
+        isMini: managed.systemPromptPreset === 'mini',
+      })
+      if (agent.allowDelegate !== allowDelegateNow) {
+        agent.allowDelegate = allowDelegateNow
+      }
+      if (allowDelegateNow) {
+        this.ensureDelegateCoordinator(managed, agent)
+      }
       // POO-358 (POL-379 rule 17): the WRITE visibility gate rides the shared
       // per-project capability probe (60s cache; failure answers WRITABLE —
       // visibility is only visibility, the admin re-judges every call). Only
@@ -16356,6 +16468,15 @@ export class SessionManager implements ISessionManager {
     }
 
     sessionLog.info('Cancelling processing for session:', sessionId, silent ? '(silent)' : '')
+
+    // POO-533 (FR-05/FR-06/FR-07/FR-08): every stop exit settles the in-flight
+    // brains — cancelled status, exactly once, occupancy released, log in its
+    // terminal state. Same-workspace session switches never route through
+    // here (FR-09: the brain keeps running). The agent's own cancel
+    // (forceAbort → cancelAllDelegates) is the second messenger to the
+    // worker; the coordinator settles first, so a late worker result is
+    // dropped.
+    this.delegateCoordinators.get(sessionId)?.cancelAll(silent ? 'turn redirected or internally cancelled' : 'user stop')
 
     // Collect queued message text for input restoration before clearing.
     // POO-479 review (P1-1): the no-motion silent cancel preserves the queue

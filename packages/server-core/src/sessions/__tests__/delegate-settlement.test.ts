@@ -17,7 +17,7 @@
  * 同一工作区内切换会话**不**取消（FR-09）。
  */
 import { describe, expect, it } from 'bun:test';
-import { createDelegateCoordinator, type DelegateCoordinatorDeps } from '../delegate-coordinator.ts';
+import { createDelegateCoordinator, type DelegateCoordinatorDeps, type WorkerRunOutcome } from '../delegate-coordinator.ts';
 import type { DelegateLogEntry } from '@polo-ai/shared/agent/delegate/log';
 import type { DelegateStatus, DelegateToolResult } from '@polo-ai/shared/agent/delegate/contract';
 import { DELEGATE_RUNTIME_DEFAULTS } from '@polo-ai/shared/agent/delegate/runtime-params';
@@ -38,12 +38,14 @@ interface Harness {
   runIds: string[];
 }
 
+type HarnessRunOutcome = Parameters<Harness['completeRun']>[1];
+
 function makeHarness(overrides?: Partial<DelegateCoordinatorDeps>): Harness {
   const logs: DelegateLogEntry[] = [];
   const events: Array<Record<string, unknown>> = [];
   const pendingToolRequests: Harness['pendingToolRequests'] = [];
   const runIds: string[] = [];
-  const completers = new Map<string, (outcome: Parameters<Harness['completeRun']>[1]) => void>();
+  const completers = new Map<string, (outcome: HarnessRunOutcome) => void>();
 
   const deps: DelegateCoordinatorDeps = {
     params: { ...DELEGATE_RUNTIME_DEFAULTS },
@@ -63,8 +65,8 @@ function makeHarness(overrides?: Partial<DelegateCoordinatorDeps>): Harness {
     },
     runBrain: async ({ runId, onToolRequest }) => {
       runIds.push(runId);
-      return await new Promise((resolve) => {
-        completers.set(runId, resolve);
+      return await new Promise<WorkerRunOutcome>((resolve) => {
+        completers.set(runId, resolve as (outcome: HarnessRunOutcome) => void);
         void onToolRequest;
       });
     },
@@ -92,7 +94,7 @@ function makeHarness(overrides?: Partial<DelegateCoordinatorDeps>): Harness {
         status: outcome.status === 'cancelled' ? 'failed' : outcome.status,
         text: outcome.text ?? 'conclusion text',
         failure: outcome.failure,
-      } as never);
+      } as WorkerRunOutcome);
     },
   };
   return harness;

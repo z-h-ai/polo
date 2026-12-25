@@ -905,6 +905,35 @@ export interface AgentBackend {
   allowProjectAutomations?: boolean;
 
   /**
+   * POO-533: per-turn capability flag — whether the delegate tool (one-shot
+   * sub-brain) is visible. Set by the session layer before each turn ONLY
+   * when at least one delegate tier is configured (deployed delegatePolicy)
+   * and the session is neither hidden nor mini; every other turn fails
+   * closed. The Pi backend reads it when registering its toolset and in the
+   * executeSessionTool branch; the Claude backend wires it with card 5.
+   */
+  allowDelegate?: boolean;
+
+  /**
+   * POO-533 (B1): the delegate sub-activity seam — brain tool events enter
+   * the agent event queue (processEvent persists them). Null = not wired.
+   */
+  emitDelegateSubactivity?: ((event: import('../delegate/contract').DelegateSubactivityEvent) => void) | null;
+
+  /**
+   * POO-533: the delegate execution entry — the session layer stamps the
+   * coordinator's dispatch here when the turn arms the tool. Null = delegate
+   * not available on this backend.
+   */
+  runDelegate?: ((input: Record<string, unknown>, ctx: { sessionId: string; turnId: string; parentToolUseId: string; permissionMode?: string }) => Promise<import('../delegate/contract').DelegateToolResult>) | null;
+
+  /**
+   * POO-533: the brain's tool-execution route — the session layer stamps the
+   * coordinator's handleToolRequest here. Null = brains cannot execute tools.
+   */
+  onDelegateToolRequest?: ((req: { delegateId: string; requestId: string; toolName: string; args: Record<string, unknown> }) => Promise<{ content: string; isError: boolean }>) | null;
+
+  /**
    * POO-486 P1-4: per-turn capability flags, ONE PER CONNECTOR FAMILY (the
    * Feishu trio / folder trio / DingTalk pair / WeCom pair). Set by the
    * session layer before each turn — a family's tools are visible ONLY on

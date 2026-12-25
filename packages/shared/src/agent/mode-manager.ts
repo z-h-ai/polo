@@ -2135,6 +2135,11 @@ export function shouldAllowToolInMode(
         // true, so omitting it here would not drop them from this set
         // anyway.
         allowProjectAutomations: true,
+        // POO-533 (H3): the delegate tool is safeMode 'allow' (the brain is
+        // read-only) — classification is PERMISSION, not visibility. Without
+        // this declaration Explore mode would refuse an invoked delegate as
+        // a session "configuration change", the exact opposite of PM-01.
+        allowDelegate: true,
       });
 
       if (safeAllowedSessionTools.has(toolName)) {

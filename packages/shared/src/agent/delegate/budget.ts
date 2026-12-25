@@ -19,7 +19,7 @@
 
 import type { DelegateTier, DelegateUsage } from './contract.ts';
 import type { DelegateModelPricing, ResolvedDelegatePolicy } from '../../admin/delegate-policy.ts';
-import { DELEGATE_RUNTIME_DEFAULTS } from './runtime-params.ts';
+import { DELEGATE_RUNTIME_DEFAULTS, type DelegateRuntimeParams } from './runtime-params.ts';
 
 export type { DelegateUsage as DelegateTokenUsage };
 
@@ -47,7 +47,7 @@ export interface BudgetGateState {
 export interface BudgetGateDecisionInput {
   state: BudgetGateState;
   policy: ResolvedDelegatePolicy | undefined;
-  params: typeof DELEGATE_RUNTIME_DEFAULTS;
+  params: DelegateRuntimeParams;
   /** 本次派发的档位（在途预估用该档单价）。缺省按 runner。 */
   tier?: DelegateTier;
   /** 本次派发是出场② 的核对（闸门触发时保留那一次，R2）。 */
@@ -100,7 +100,7 @@ function pricingForTier(policy: ResolvedDelegatePolicy | undefined, tier: Delega
 }
 
 /** 地板值换算成钱（相对上限分母的下限）。用最高单价（偏严）。 */
-export function pricingFloorAsCost(policy: ResolvedDelegatePolicy | undefined, params: typeof DELEGATE_RUNTIME_DEFAULTS): number {
+export function pricingFloorAsCost(policy: ResolvedDelegatePolicy | undefined, params: DelegateRuntimeParams): number {
   const pricing = getHighestPricing(policy);
   if (!pricing) return 0;
   return (params.relativeBudgetFloorTokens * (pricing.input + pricing.output)) / 1_000_000;
@@ -120,7 +120,7 @@ export function resolveAbsoluteBudgetCap(policy: ResolvedDelegatePolicy | undefi
 }
 
 /** 在途预估成本（元）：在途数 × 单脑 token 预估 × 该档单价。 */
-export function estimateInFlightCost(policy: ResolvedDelegatePolicy | undefined, tier: DelegateTier, params: typeof DELEGATE_RUNTIME_DEFAULTS, inFlightCount: number): number {
+export function estimateInFlightCost(policy: ResolvedDelegatePolicy | undefined, tier: DelegateTier, params: DelegateRuntimeParams, inFlightCount: number): number {
   const pricing = pricingForTier(policy, tier);
   if (!pricing) return 0;
   return (inFlightCount * params.perBrainReserveTokens * (pricing.input + pricing.output)) / 1_000_000;
