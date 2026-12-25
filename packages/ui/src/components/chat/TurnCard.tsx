@@ -3264,6 +3264,9 @@ export const TurnCard = React.memo(function TurnCard({
             html: input.html,
             indexPath: result?.indexPath,
             version: result?.version,
+            // POO-539 (Q13-A): the picked icon rides both save requests so
+            // the device-local entry and the space row carry the same tile.
+            icon: input.icon,
             sessionId: sessionId ?? null,
           }
         })

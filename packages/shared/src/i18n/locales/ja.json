@@ -1533,6 +1533,7 @@
   "genui.app.saveErrorPackage": "このアプリをパッケージ化できませんでした。",
   "genui.app.saveFailed": "アプリの保存に失敗しました。",
   "genui.app.saveHint": "現在のスペースに保存します。公開するとスペースのメンバーが使えます",
+  "genui.app.saveQueuedOffline": "この端末に保存しました。オンラインになると自動的にスペースに保存されます。",
   "genui.app.saveToMyApps": "スペースに保存",
   "genui.app.savedAsNewVersion": "スペースに保存し、既存アプリの新しいバージョンとして更新しました。",
   "genui.app.savedToMyApps": "スペースに保存しました",

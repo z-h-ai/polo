@@ -1533,6 +1533,7 @@
   "genui.app.saveErrorPackage": "No se pudo empaquetar esta app.",
   "genui.app.saveFailed": "No se pudo guardar la app.",
   "genui.app.saveHint": "Guardar en el espacio actual; los miembros del espacio podrán usarla tras publicarla",
+  "genui.app.saveQueuedOffline": "Se guardó en este dispositivo; se guardará en el espacio automáticamente cuando haya conexión.",
   "genui.app.saveToMyApps": "Guardar en el espacio",
   "genui.app.savedAsNewVersion": "Guardada en el espacio y actualizada como nueva versión de la aplicación existente.",
   "genui.app.savedToMyApps": "Guardada en el espacio",

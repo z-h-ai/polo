@@ -1545,6 +1545,7 @@
   "genui.app.saveErrorPackage": "Nie udało się spakować tej aplikacji.",
   "genui.app.saveFailed": "Nie udało się zapisać aplikacji.",
   "genui.app.saveHint": "Zapisz w bieżącej przestrzeni; po opublikowaniu będą z niej mogli korzystać członkowie przestrzeni",
+  "genui.app.saveQueuedOffline": "Zapisano na tym urządzeniu; aplikacja zostanie automatycznie zapisana w przestrzeni po przywróceniu połączenia.",
   "genui.app.saveToMyApps": "Zapisz w przestrzeni",
   "genui.app.savedAsNewVersion": "Zapisano w przestrzeni i zaktualizowano jako nową wersję istniejącej aplikacji.",
   "genui.app.savedToMyApps": "Zapisano w przestrzeni",

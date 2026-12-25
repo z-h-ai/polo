@@ -40,6 +40,16 @@ export interface AppDefinition {
    * renders the letter fallback tile, so old rows keep their look.
    */
   icon?: { glyph: string; palette: number }
+  /**
+   * POO-539 (Q9-A/M16): the save idempotency source key that ties this
+   * device-local entry to its SPACE row (`genui:<sessionId>:<appId>` — the
+   * `member_apps.sourceKey` the admin wire returns on MyAppSummary). Written
+   * at save time by the unified save flow (and backfilled by the legacy
+   * migration); absent on pre-POO-539 rows, which merge only through the
+   * migration. The home merge rule: one sourceKey renders ONE row — the
+   * space row wins and carries the local copy's openability.
+   */
+  sourceKey?: string
   type: AppDefinitionType
   createdAt: number
   order: number

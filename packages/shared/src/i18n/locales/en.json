@@ -1531,6 +1531,7 @@
   "genui.app.saveErrorPackage": "This app could not be packaged for saving.",
   "genui.app.saveFailed": "Saving the app failed.",
   "genui.app.saveHint": "Save to the current space; space members can use it once published",
+  "genui.app.saveQueuedOffline": "Saved to this device; it will be saved into the space automatically once online.",
   "genui.app.saveToMyApps": "Save to space",
   "genui.app.savedAsNewVersion": "Saved to space and updated as a new version of the existing app.",
   "genui.app.savedToMyApps": "Saved to space",

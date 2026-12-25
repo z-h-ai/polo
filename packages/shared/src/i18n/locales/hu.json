@@ -1533,6 +1533,7 @@
   "genui.app.saveErrorPackage": "Az alkalmazást nem sikerült becsomagolni.",
   "genui.app.saveFailed": "Az alkalmazás mentése nem sikerült.",
   "genui.app.saveHint": "Mentés az aktuális térbe; közzététel után a tér tagjai is használhatják",
+  "genui.app.saveQueuedOffline": "Mentve erre az eszközre; a térbe automatikusan mentésre kerül, amint újra online van.",
   "genui.app.saveToMyApps": "Mentés a térbe",
   "genui.app.savedAsNewVersion": "Elmentve a térbe, és a meglévő alkalmazás új verziójaként frissítve.",
   "genui.app.savedToMyApps": "Elmentve a térbe",

@@ -1533,6 +1533,7 @@
   "genui.app.saveErrorPackage": "无法将此应用打包保存。",
   "genui.app.saveFailed": "保存应用失败。",
   "genui.app.saveHint": "保存到当前空间；发布后空间成员可用",
+  "genui.app.saveQueuedOffline": "已存到本机，联网后将自动存入空间。",
   "genui.app.saveToMyApps": "保存到空间",
   "genui.app.savedAsNewVersion": "已保存到空间，并更新为现有应用的新版本。",
   "genui.app.savedToMyApps": "已保存到空间",

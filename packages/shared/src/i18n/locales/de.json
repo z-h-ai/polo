@@ -1533,6 +1533,7 @@
   "genui.app.saveErrorPackage": "Diese App konnte nicht gepackt werden.",
   "genui.app.saveFailed": "Das Speichern der App ist fehlgeschlagen.",
   "genui.app.saveHint": "Im aktuellen Space speichern; nach der Veröffentlichung können Space-Mitglieder die App nutzen",
+  "genui.app.saveQueuedOffline": "Auf diesem Gerät gespeichert; es wird automatisch in den Bereich gespeichert, sobald Sie online sind.",
   "genui.app.saveToMyApps": "Im Space speichern",
   "genui.app.savedAsNewVersion": "Im Space gespeichert und als neue Version der bestehenden App aktualisiert.",
   "genui.app.savedToMyApps": "Im Space gespeichert",
