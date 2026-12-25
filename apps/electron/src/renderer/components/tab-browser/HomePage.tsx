@@ -228,6 +228,36 @@ function homeAppSourceLabel(source: { kind: string; name?: string }): string {
   return (typeof source.name === 'string' ? source.name.trim() : '') || source.kind
 }
 
+/**
+ * POO-538 (D5/S-05): the reason line of an unavailable row. The wire carries
+ * the stable reason ENUM (product-spaces contract) — localized through the
+ * established C4 copy; a legacy free-text reason renders as-is; empty falls
+ * to the caller's per-row fallback. Pure apart from the translator.
+ */
+function homeAppUnavailableReasonText(
+  translate: (key: string) => string,
+  reason: string | undefined,
+): string | null {
+  switch (reason) {
+    case 'authorization_ended':
+      return translate('poo70.c4.content.unavailableReasonAuthorizationEnded')
+    case 'space_restricted':
+      return translate('poo70.c4.content.unavailableReasonSpaceRestricted')
+    case 'version_unavailable':
+      return translate('poo70.c4.content.unavailableReasonVersionUnavailable')
+    case 'version_blocked':
+      return translate('poo70.c4.content.unavailableReasonVersionBlocked')
+    case 'withdrawn':
+      return translate('poo70.c4.content.unavailableReasonWithdrawn')
+    case 'generic':
+      return translate('poo70.c4.content.unavailableReasonGeneric')
+    default: {
+      const freeText = reason?.trim()
+      return freeText ? freeText : null
+    }
+  }
+}
+
 function catalogSourcesOf(entry: HomeAppDirectoryEntry): Array<{ kind: string; name?: string }> {
   return entry.app.catalogSources?.length
     ? [...entry.app.catalogSources]
@@ -3241,9 +3271,10 @@ export function HomePage({ onEnterProject }: {
                         className="min-w-0 truncate text-[12px] leading-[1.5] text-muted-foreground"
                         data-testid={`home-apps-unavailable-reason-${entry.identityKey}`}
                       >
-                        {entry.app.unavailableReason?.trim() || (sourceLost
-                          ? t('poo70.h3.home.sourceLostReason')
-                          : t('homeApps.errors.unavailable'))}
+                        {homeAppUnavailableReasonText(t, entry.app.unavailableReason)
+                          ?? (sourceLost
+                            ? t('poo70.h3.home.sourceLostReason')
+                            : t('homeApps.errors.unavailable'))}
                       </span>
                     </div>
                     {installedHere && (

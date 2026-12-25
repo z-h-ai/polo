@@ -408,6 +408,7 @@ function mapProductSpaceCatalogToCacheEntry(
       name?: string
       description?: string
       iconUrl?: string
+      icon?: { glyph?: unknown; palette?: unknown }
       availability?: string
       sources?: ReadonlyArray<{ kind: string; name?: string }>
       unavailableReason?: string
@@ -460,6 +461,14 @@ function mapProductSpaceCatalogToCacheEntry(
       name: entry.name,
       description: entry.description ?? '',
       iconUrl: entry.iconUrl,
+      // POO-538 (Q13-A): the fixed-library icon spec rides the wire entry
+      // verbatim; the renderer's icon library validates the shape (an
+      // out-of-library glyph or palette degrades to the letter tile). The
+      // raw-entry read is untyped, so widen to the wire truth first — the
+      // zod layer upstream guarantees the {glyph,palette} shape when set.
+      icon: entry.icon && typeof entry.icon.glyph === 'string' && typeof entry.icon.palette === 'number'
+        ? { glyph: entry.icon.glyph, palette: entry.icon.palette }
+        : undefined,
       creatorName: sourceNames.join(' · ') || undefined,
       // ProductSpace delivery is intentionally unknown until resolve-launch.
       // It must never be inferred from fixture-only Catalog fields.

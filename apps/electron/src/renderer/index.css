@@ -212,6 +212,22 @@
   --avatar-71: oklch(0.6521 0.17 340); /* hue 34 mid */
   --avatar-72: oklch(0.6523 0.17 350); /* hue 35 mid */
 
+  /* === HOME APP ICON TONES (POO-538 Q13-A / R1-a): 8 pastel grounds for the
+     fixed glyph library ===
+     Theme-independent light values with a .dark override below (the app's
+     dark mode is a .dark CLASS on <html>, not the OS media query — Tailwind
+     dark:* utilities do not follow it, so the tones ride variables, same
+     discipline as the avatar palette above). Consumed only through
+     renderer/lib/home-app-icon.ts (the palette index is wire data). */
+  --home-app-icon-0-bg: #ede9fe; --home-app-icon-0-fg: #6d28d9; /* violet */
+  --home-app-icon-1-bg: #e0f2fe; --home-app-icon-1-fg: #0369a1; /* sky */
+  --home-app-icon-2-bg: #d1fae5; --home-app-icon-2-fg: #047857; /* emerald */
+  --home-app-icon-3-bg: #fef3c7; --home-app-icon-3-fg: #b45309; /* amber */
+  --home-app-icon-4-bg: #ffe4e6; --home-app-icon-4-fg: #be123c; /* rose */
+  --home-app-icon-5-bg: #ccfbf1; --home-app-icon-5-fg: #0f766e; /* teal */
+  --home-app-icon-6-bg: #ffedd5; --home-app-icon-6-fg: #c2410c; /* orange */
+  --home-app-icon-7-bg: #f1f5f9; --home-app-icon-7-fg: #334155; /* slate */
+
   /* === SHADOW OPACITY (light mode = subtle, dark mode = stronger) === */
   --shadow-border-opacity: 0.08;            /* Border ring opacity */
   --shadow-blur-opacity: 0.06;              /* Blur/spread shadow opacity */
@@ -367,6 +383,15 @@
 
 /* Dark Mode */
 .dark {
+  /* === HOME APP ICON TONES — dark ground (translucent 400 fills, 300 glyphs) === */
+  --home-app-icon-0-bg: rgba(167, 139, 250, 0.15); --home-app-icon-0-fg: #c4b5fd;
+  --home-app-icon-1-bg: rgba(56, 189, 248, 0.15); --home-app-icon-1-fg: #7dd3fc;
+  --home-app-icon-2-bg: rgba(52, 211, 153, 0.15); --home-app-icon-2-fg: #6ee7b7;
+  --home-app-icon-3-bg: rgba(251, 191, 36, 0.15); --home-app-icon-3-fg: #fcd34d;
+  --home-app-icon-4-bg: rgba(251, 113, 133, 0.15); --home-app-icon-4-fg: #fda4af;
+  --home-app-icon-5-bg: rgba(45, 212, 191, 0.15); --home-app-icon-5-fg: #5eead4;
+  --home-app-icon-6-bg: rgba(251, 146, 60, 0.15); --home-app-icon-6-fg: #fdba74;
+  --home-app-icon-7-bg: rgba(148, 163, 184, 0.15); --home-app-icon-7-fg: #cbd5e1;
   /* === 6 BASE COLORS (must match DEFAULT_THEME.dark in theme.ts) === */
   /* POO-434 安静纸面：深色暖黑纸底与暖白正文（旧值偏冷蓝，带紫底子）。 */
   --background: oklch(0.165 0.0045 75);

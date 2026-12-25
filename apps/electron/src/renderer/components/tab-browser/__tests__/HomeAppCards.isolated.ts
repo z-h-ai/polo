@@ -59,11 +59,14 @@ describe('POO-538 home-app icon library (Q13-A)', () => {
     expect(HOME_APP_ICON_GLYPH_IDS).toContain('Gamepad2')
   })
 
-  it('a well-formed spec validates and resolves to its palette classes (dark variants included)', () => {
+  it('a well-formed spec validates and resolves to its palette classes (theme variables)', () => {
     expect(isHomeAppIconSpec({ glyph: 'Calculator', palette: 2 })).toBe(true)
-    expect(homeAppIconToneClass(2)).toContain('bg-emerald-100')
-    expect(homeAppIconToneClass(2)).toContain('dark:bg-emerald-400/15')
-    expect(homeAppIconToneClass(7)).toContain('bg-slate-100')
+    // The tones ride the registered --home-app-icon-* theme variables (the
+    // app's dark mode is the .dark class; dark:* media utilities would not
+    // follow it) — light/dark pairs live in index.css.
+    expect(homeAppIconToneClass(2)).toContain('--home-app-icon-2-bg')
+    expect(homeAppIconToneClass(2)).toContain('--home-app-icon-2-fg')
+    expect(homeAppIconToneClass(7)).toContain('--home-app-icon-7-bg')
   })
 
   it('a malformed or out-of-library spec degrades to the letter tile (挑错退回首字母)', () => {
@@ -83,7 +86,7 @@ describe('POO-538 home-app icon library (Q13-A)', () => {
   it('a valid spec renders the glyph SVG on its pastel ground; iconUrl wins over everything', () => {
     const { container } = render(tileTree('Calc App', { glyph: 'Calculator', palette: 2 }))
     expect(container.querySelector('svg')).toBeTruthy()
-    expect(container.querySelector('.bg-emerald-100')).toBeTruthy()
+    expect(container.querySelector('[class*="--home-app-icon-2-bg"]')).toBeTruthy()
 
     const withUrl = render(tileTree('Calc App', { glyph: 'Calculator', palette: 2 }, 'https://img.example/icon.png'))
     expect(withUrl.container.querySelector('img')).toBeTruthy()

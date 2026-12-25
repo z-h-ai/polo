@@ -56,16 +56,20 @@ export type HomeAppIconGlyphId = (typeof HOME_APP_ICON_GLYPH_IDS)[number]
 
 const HOME_APP_ICON_GLYPH_SET = new Set<string>(HOME_APP_ICON_GLYPH_IDS)
 
-/** The confirmed 8-tone pastel ground, palette index 0–7 in contract order. */
+/** The confirmed 8-tone pastel ground, palette index 0–7 in contract order.
+ * The values ride the registered `--home-app-icon-*` theme variables (the
+ * app's dark mode is the `.dark` CLASS on <html> — Tailwind `dark:*`
+ * utilities follow the OS media query instead, so the light/dark pairs live
+ * in index.css next to the avatar palette). */
 const HOME_APP_ICON_TONE_CLASSES = [
-  'bg-violet-100 text-violet-700 dark:bg-violet-400/15 dark:text-violet-300',
-  'bg-sky-100 text-sky-700 dark:bg-sky-400/15 dark:text-sky-300',
-  'bg-emerald-100 text-emerald-700 dark:bg-emerald-400/15 dark:text-emerald-300',
-  'bg-amber-100 text-amber-700 dark:bg-amber-400/15 dark:text-amber-300',
-  'bg-rose-100 text-rose-700 dark:bg-rose-400/15 dark:text-rose-300',
-  'bg-teal-100 text-teal-700 dark:bg-teal-400/15 dark:text-teal-300',
-  'bg-orange-100 text-orange-700 dark:bg-orange-400/15 dark:text-orange-300',
-  'bg-slate-100 text-slate-700 dark:bg-slate-400/15 dark:text-slate-300',
+  'bg-[var(--home-app-icon-0-bg)] text-[var(--home-app-icon-0-fg)]',
+  'bg-[var(--home-app-icon-1-bg)] text-[var(--home-app-icon-1-fg)]',
+  'bg-[var(--home-app-icon-2-bg)] text-[var(--home-app-icon-2-fg)]',
+  'bg-[var(--home-app-icon-3-bg)] text-[var(--home-app-icon-3-fg)]',
+  'bg-[var(--home-app-icon-4-bg)] text-[var(--home-app-icon-4-fg)]',
+  'bg-[var(--home-app-icon-5-bg)] text-[var(--home-app-icon-5-fg)]',
+  'bg-[var(--home-app-icon-6-bg)] text-[var(--home-app-icon-6-fg)]',
+  'bg-[var(--home-app-icon-7-bg)] text-[var(--home-app-icon-7-fg)]',
 ] as const
 
 /** True when the spec is a well-formed pick from THIS library. A malformed or

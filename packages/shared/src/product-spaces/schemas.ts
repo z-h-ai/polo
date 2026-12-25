@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { AdminEntityIdSchema } from '../admin/schemas.ts'
+import { MyAppIconSpecSchema } from '../admin/project-contract.ts'
 import {
   AccountIdSchema,
   ArtifactInstanceIdSchema,
@@ -142,6 +143,11 @@ const CatalogEntryBaseSchema = z.object({
   name: nonBlankString(512),
   description: z.string().refine(value => Array.from(value).length <= 8_192, 'Description must be at most 8192 characters'),
   iconUrl: httpUrl.optional(),
+  // POO-538 (Q13-A): the fixed-library icon spec a published member app
+  // carries (copied from the my-apps row on publish). Tolerant on read —
+  // old servers omit it and a malformed value degrades to the letter tile,
+  // never a failed catalog.
+  icon: MyAppIconSpecSchema.optional().catch(undefined),
   availability: CatalogEntryAvailabilitySchema,
   unavailableReason: CatalogEntryUnavailableReasonSchema.optional(),
 }).strict()
