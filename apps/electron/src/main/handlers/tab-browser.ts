@@ -20,7 +20,9 @@ export const HANDLED_CHANNELS = [
   RPC_CHANNELS.tabBrowser.SAVE_APPS,
 ] as const
 
-function normalizeApps(apps: unknown): AppDefinition[] {
+/** Exported for the persistence round-trip tests (the POO-539 merge key and
+ * the POO-538 icon pick both die silently if this projection drops them). */
+export function normalizeApps(apps: unknown): AppDefinition[] {
   if (!Array.isArray(apps)) return []
 
   return apps
@@ -38,6 +40,26 @@ function normalizeApps(apps: unknown): AppDefinition[] {
       name: app.name,
       url: app.url,
       iconUrl: typeof app.iconUrl === 'string' ? app.iconUrl : undefined,
+      // POO-538 (Q13-A) + POO-539: the icon spec AND the save idempotency
+      // sourceKey must survive the persisted round-trip — the icon renders
+      // everywhere the app is listed and the sourceKey is the home merge key
+      // tying this entry to its space row. Both are shape/bound-gated here: a
+      // malformed pick degrades to the letter tile renderer-side, a bad key
+      // drops (the row then merges only through the legacy migration) — never
+      // a failed load.
+      icon: app.icon !== undefined
+        && typeof app.icon === 'object' && app.icon !== null
+        && typeof (app.icon as { glyph?: unknown }).glyph === 'string'
+        && (app.icon as { glyph: string }).glyph.length > 0
+        && typeof (app.icon as { palette?: unknown }).palette === 'number'
+        && Number.isInteger((app.icon as { palette: number }).palette)
+        ? { glyph: (app.icon as { glyph: string }).glyph, palette: (app.icon as { palette: number }).palette }
+        : undefined,
+      sourceKey: typeof app.sourceKey === 'string'
+        && app.sourceKey.length > 0
+        && app.sourceKey.length <= 256
+        ? app.sourceKey
+        : undefined,
       type: app.type,
       createdAt: app.createdAt,
       order: app.order,
