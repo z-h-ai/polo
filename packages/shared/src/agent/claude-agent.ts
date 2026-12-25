@@ -40,6 +40,9 @@ import { debug } from '../utils/debug.ts';
 import { guardLargeResult } from '../utils/large-response.ts';
 import { SourceActivationDrainController } from './source-activation-drain.ts';
 import { sanitizeShellToolInput } from './tool-env-sanitizer.ts';
+// POO-534 出场① 的系统兜底提示（与 Pi 通道共用的纯判定与固定文案）。
+import { BATCH_DELEGATE_NUDGE_TEXT, judgeBatchDelegateNudge } from './delegate/batch-nudge.ts';
+import { resolveDelegateRuntimeParams } from './delegate/runtime-params.ts';
 import {
   getLastPlanFilePath,
   clearPlanFileState,
@@ -603,6 +606,54 @@ export class ClaudeAgent extends BaseAgent {
   private lastStderrOutput: string[] = [];
   /** Pending steer message — injected via additionalContext on next PreToolUse */
   private pendingSteerMessage: string | null = null;
+
+  // ------------------------------------------------------------------
+  // POO-534 — 出场① 的系统兜底提示（Claude 通道）. The pure judgment
+  // (judgeBatchDelegateNudge, shared with the Pi channel) fires at most
+  // once per turn; the hint rides the PreToolUse hook's `additionalContext`
+  // (the same field the steer mechanism uses). Availability reads
+  // `runDelegate` — the SessionManager stamps it ONLY on an armed turn, so
+  // without the delegate base the nudge never fires (fail closed).
+  // ------------------------------------------------------------------
+  private batchNudgeReadPaths = new Set<string>();
+  private batchNudgeFired = false;
+
+  private resetBatchNudgeTracking(): void {
+    this.batchNudgeReadPaths = new Set();
+    this.batchNudgeFired = false;
+  }
+
+  /** The distinct read-path count feeds the shared judgment (batch threshold). */
+  private noteBatchNudgeRead(toolName: string, toolInput: Record<string, unknown>): void {
+    const normalized = toolName.trim().toLowerCase();
+    const path =
+      normalized === 'read'
+        ? (typeof toolInput.file_path === 'string' && toolInput.file_path) || (typeof toolInput.path === 'string' ? toolInput.path : undefined)
+        : normalized === 'grep' || normalized === 'glob' || normalized === 'ls'
+          ? (typeof toolInput.path === 'string' && toolInput.path) || undefined
+          : undefined;
+    if (path) this.batchNudgeReadPaths.add(path);
+  }
+
+  /**
+   * The nudge for THIS PreToolUse call, or undefined. Mirrors the worker's
+   * maybeBatchDelegateNudge: read-tool results are the trigger moment, the
+   * batch threshold comes from the shared DELEGATE_RUNTIME parameter table.
+   */
+  private maybeBatchDelegateNudgeContext(toolName: string): string | undefined {
+    const normalized = toolName.trim().toLowerCase();
+    if (normalized !== 'read' && normalized !== 'grep' && normalized !== 'glob' && normalized !== 'ls') return undefined;
+    const shouldNudge = judgeBatchDelegateNudge({
+      distinctReadPaths: this.batchNudgeReadPaths.size,
+      delegateCalled: false, // Claude 通道首版不注册 delegate（卡 5 接线）——安全 fail-closed
+      delegateAvailable: this.runDelegate !== null,
+      batchThreshold: resolveDelegateRuntimeParams().batchThreshold,
+      alreadyNudged: this.batchNudgeFired,
+    });
+    if (!shouldNudge) return undefined;
+    this.batchNudgeFired = true;
+    return BATCH_DELEGATE_NUDGE_TEXT;
+  }
   private invocationCredentialProxy: InvocationCredentialProxy | null = null;
 
   /**
@@ -1344,6 +1395,11 @@ export class ClaudeAgent extends BaseAgent {
     // Clear any leftover steer from a previous turn (safety net — should already be null)
     this.pendingSteerMessage = null;
 
+    // POO-534 (出场① 系统兜底提示): a fresh turn starts with an empty
+    // read-path set and an unfired nudge — the same per-turn discipline the
+    // Pi channel's tracker follows (session-server resetTurnOutputTracking).
+    this.resetBatchNudgeTracking();
+
     try {
       const sessionId = this.config.session?.id || `temp-${Date.now()}`;
 
@@ -1663,6 +1719,10 @@ export class ClaudeAgent extends BaseAgent {
                   this.sessionStorage.owner === 'cli',
                 );
 
+              // POO-534 出场①: the read-path observation precedes the checks
+              // (the Nth read call's PreToolUse is the trigger moment).
+              this.noteBatchNudgeRead(input.tool_name, toolInput);
+
               // Build RTK context fresh per call so toggling the preference
               // takes effect without restart. `getRtkPath()` is cached per
               // process; only the storage read happens each time.
@@ -1709,7 +1769,12 @@ export class ClaudeAgent extends BaseAgent {
                     }
                     const sanitizedInput = sanitizeToolInput(toolInput);
                     const inputChanged = sanitizedInput !== toolInput;
-                    if (!steerMsg && !inputChanged) return { continue: true };
+                    // POO-534 出场①: the batch-delegate hint rides the SAME
+                    // additionalContext field as the steer (an undelivered
+                    // user message wins — the nudge stays unfired for a
+                    // later read call instead of being dropped).
+                    const nudgeContext = steerMsg ? undefined : this.maybeBatchDelegateNudgeContext(input.tool_name);
+                    if (!steerMsg && !inputChanged && !nudgeContext) return { continue: true };
                     return {
                       continue: true,
                       hookSpecificOutput: {
@@ -1717,7 +1782,9 @@ export class ClaudeAgent extends BaseAgent {
                         ...(inputChanged ? { updatedInput: sanitizedInput } : {}),
                         ...(steerMsg
                           ? { additionalContext: `The user just sent a new message while you were working. Stop what you are currently doing and address their message instead:\n\n${steerMsg}` }
-                          : {}),
+                          : nudgeContext
+                            ? { additionalContext: nudgeContext }
+                            : {}),
                       },
                     };
                   }

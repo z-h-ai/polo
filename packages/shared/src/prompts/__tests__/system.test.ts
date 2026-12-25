@@ -9,6 +9,16 @@ mock.module('../../config/preferences.ts', () => ({
   formatPreferencesForPrompt: () => '',
 }))
 
+// POO-534: the 换脑指引段 reads the admin delegate policy — substituted so the
+// tests are deterministic on any machine (the same pattern the compact test
+// uses for the browser-tool toggle).
+const actualStorage = await import('../../config/storage.ts')
+let delegatePolicy: unknown = undefined
+mock.module('../../config/storage.ts', () => ({
+  ...actualStorage,
+  getAdminDelegatePolicy: () => delegatePolicy,
+}))
+
 import { getSystemPrompt } from '../system'
 
 const GIT_CONVENTIONS_HEADING = '## Git Conventions'
@@ -353,5 +363,67 @@ describe('POO-503 项目自动任务（对话交办） section', () => {
     const compactOff = getSystemPrompt(undefined, undefined, '/tmp/workspace', '/tmp/workspace', undefined, 'Polo AI Backend', false, { compact: true, projectAutomations: false })
     expect(compactOff).not.toContain(SECTION_HEADING)
     expect(compactOff).toContain(NEXT_HEADING)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// POO-534 — the 换脑指引段 (delegate guidance) and the rewritten call_llm
+// boundary. Two conditions gate the section: at least ONE delegate tier
+// configured (两档都没配 = the admin's off switch → the whole section
+// vanishes — the model must never see guidance for a nonexistent tool) and
+// the delegate rollback flag. The section is DETERMINISTIC (no time, no
+// session state) — the byte-level prefix gate depends on it.
+// ---------------------------------------------------------------------------
+
+const BOTH_TIERS_POLICY = {
+  version: 1,
+  tiers: {
+    gatekeeper: { defaultModel: 'gate-1', models: ['gate-1'] },
+    runner: { defaultModel: 'run-1', models: ['run-1'] },
+  },
+}
+
+describe('POO-534 换脑指引段 (delegate guidance)', () => {
+  beforeEach(() => {
+    delegatePolicy = undefined
+    mockIncludeCoAuthoredBy = false
+  })
+
+  it('两档都没配时整段不出现（等于运营的关闭开关）', () => {
+    delegatePolicy = undefined
+    const prompt = getSystemPrompt(undefined, undefined, '/tmp/workspace', '/tmp/workspace')
+    expect(prompt).not.toContain('## Delegate（换脑）')
+    expect(prompt).not.toContain('tier "gatekeeper"')
+    expect(prompt).not.toContain('tier "runner"')
+  })
+
+  it('任一档配置时整段出现：两种出场、三问定档一句话版、临时改档一句话', () => {
+    delegatePolicy = BOTH_TIERS_POLICY
+    const prompt = getSystemPrompt(undefined, undefined, '/tmp/workspace', '/tmp/workspace')
+    expect(prompt).toContain('## Delegate（换脑）')
+    expect(prompt).toContain('可数的一批')
+    expect(prompt).toContain('有分量的成果交付前')
+    expect(prompt).toContain('档位三问')
+    expect(prompt).toContain('临时改档')
+    // 另开对话只在用户明确要求时用 (NP-19)。
+    expect(prompt).toContain('只在用户明确要求时用')
+  })
+
+  it('新段确定性：同一策略两次构建逐字节一致（字节级前缀闸的前提）', () => {
+    delegatePolicy = BOTH_TIERS_POLICY
+    const first = getSystemPrompt(undefined, undefined, '/tmp/workspace', '/tmp/workspace')
+    const second = getSystemPrompt(undefined, undefined, '/tmp/workspace', '/tmp/workspace')
+    expect(second).toBe(first)
+  })
+
+  it('「省钱用小模型」与「需要工具用 Task」不再出现；call_llm 边界改指 delegate', () => {
+    delegatePolicy = BOTH_TIERS_POLICY
+    const prompt = getSystemPrompt(undefined, undefined, '/tmp/workspace', '/tmp/workspace')
+    expect(prompt).not.toContain('Cost optimization')
+    expect(prompt).not.toContain('Use Haiku')
+    expect(prompt).not.toContain('use the Task tool with subagents')
+    expect(prompt).not.toContain('`call_llm` vs Task (subagents)')
+    expect(prompt).toContain('use the `delegate` tool instead')
+    expect(prompt).toContain('`call_llm` vs `delegate`')
   })
 })
