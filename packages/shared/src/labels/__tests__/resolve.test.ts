@@ -202,6 +202,37 @@ describe('resolveTriggerLabel (POO-510)', () => {
     expect(resolveTriggerLabel('bug', labels)).toEqual({ ok: true, labelId: 'bug', matchedBy: 'id' });
   });
 
+  it('name matched but the label has an EMPTY id → refuses with the no-usable-id message (审查 round 3 a)', () => {
+    const labels: LabelConfig[] = [{ id: 'bug', name: 'Bug' }, { id: '', name: '已完成' }];
+    const r = resolveTriggerLabel('已完成', labels);
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.error).toBe('标签「已完成」还没有可用的编号，暂时不能用来设置触发任务');
+    }
+  });
+
+  it('empty-id labels are NOT offered in the available-names list (审查 round 3 a)', () => {
+    const labels: LabelConfig[] = [{ id: 'bug', name: 'Bug' }, { id: '', name: '已完成' }];
+    const r = resolveTriggerLabel('没有的', labels);
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.error).toContain('Bug');
+      expect(r.error).not.toContain('已完成');
+    }
+  });
+
+  it('a NAME shared by multiple labels refuses instead of silently picking one (审查 round 3 b)', () => {
+    const labels: LabelConfig[] = [{ id: 'done-a', name: '已完成' }, { id: 'done-b', name: '已完成' }];
+    const r = resolveTriggerLabel('已完成', labels);
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.error).toBe('有不止一个叫「已完成」的标签，说不清是哪一个。请先在标签管理里合并或改名');
+    }
+    // Exactly one match → passes.
+    expect(resolveTriggerLabel('已完成', [{ id: 'done-a', name: '已完成' }]))
+      .toEqual({ ok: true, labelId: 'done-a', matchedBy: 'name' });
+  });
+
   it('unknown ref fails with the available-name list', () => {
     const r = resolveTriggerLabel('不存在', LABELS);
     expect(r.ok).toBe(false);
