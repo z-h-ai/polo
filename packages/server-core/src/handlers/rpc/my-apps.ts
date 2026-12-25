@@ -49,6 +49,12 @@ const CreateSchema = SpaceScopeSchema.extend({
    * instead of a duplicate row (201). Optional for older callers; strict keeps
    * everything else out. */
   sourceKey: z.string().min(1).max(256).optional(),
+  /** POO-538 (Q13-A): the fixed-library icon spec picked at save time —
+   * forwarded verbatim to the admin create body. */
+  icon: z.object({
+    glyph: z.string().min(1).max(64),
+    palette: z.number().int().min(0).max(7),
+  }).strict().optional(),
 }).strict()
 
 const AppIdSchema = SpaceScopeSchema.extend({

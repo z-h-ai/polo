@@ -2,7 +2,7 @@ import { Checkbox } from '@polo-ai/ui/ui/checkbox'
 import { WorkbenchSelect } from '@/components/ui/workbench-controls'
 import { clientWorkbenchFocusClassName, useClientWorkbenchStyle, clientWorkbenchDialogClassName, clientWorkbenchOverlayClassName, clientWorkbenchPrimaryClassName, clientWorkbenchButtonClassName, clientWorkbenchDestructiveClassName } from '@/components/ui/client-workbench'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { AlertTriangle, ChevronRight, CloudOff, EyeOff, LayoutGrid, LoaderCircle, Plug, Plus, Shapes, ShieldQuestion, Trash2, UserRoundPlus, X } from 'lucide-react'
+import { AlertTriangle, ChevronRight, CloudOff, EyeOff, LayoutGrid, LoaderCircle, MoreHorizontal, Plug, Plus, ShieldQuestion, UserRoundPlus, X } from 'lucide-react'
 import type { TFunction } from 'i18next'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@polo-ai/ui'
 import { readRpcErrorCode } from '../../../shared/rpc-error-bridge'
@@ -10,7 +10,10 @@ import type { HomeAppUsageRecord } from '@/lib/home-app-usage'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import type { CatalogApp } from '@polo-ai/shared/admin'
-import { MemberAppCard } from './MemberAppCard'
+import { DropdownMenu, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
+import { StyledDropdownMenuItem } from '@/components/ui/styled-dropdown'
+import { WorkbenchMenuContent } from '@/components/ui/workbench-controls'
+import { HomeAppMidCard, HomeAppIconTile, ConnectorAppIconTile, sortHomeAppCards, type HomeAppCardModel } from './HomeAppCards'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -79,7 +82,7 @@ import {
 } from '@/lib/home-onboarding'
 import { formatHomeGreetingName, greetingKeyForHour } from '@/lib/home-greeting'
 import { useSelfIdentity } from '@/hooks/useSelfIdentity'
-import { CONNECTOR_APP_DEFINITION } from '../../../shared/tab-browser-types'
+import { CONNECTOR_APP_DEFINITION, type AppDefinition } from '../../../shared/tab-browser-types'
 import { countProjectVisibleSessions, resolveProjectLastSession, type ProjectLastSession } from '@/lib/project-last-session'
 import { formatHomeRelativeTime } from '@/lib/relative-time'
 import { tileColorForName, tileInitialForName } from '@/lib/project-visuals'
@@ -104,7 +107,6 @@ import {
   recordHomeAppUsage,
 } from '@/lib/home-app-usage'
 import {
-  hideHomeApp,
   loadHomeHiddenApps,
   restoreHomeApp,
 } from '@/lib/home-app-hidden'
@@ -488,7 +490,58 @@ function HomeAppStripItem({ testId, name, description, tile, onOpen, disabledTit
   )
 }
 
+// ─── POO-538 (D6/M-02) — the 我做的应用 card's hover menu ───────────────────
+
+/**
+ * The hover 「…」 of a 我做的应用 card: sits to the publish button's RIGHT on
+ * the same line (the r4 核对图 fix — never pinned over the button) and holds
+ * ONLY 「删除应用」 (M-02: the confirmed delete; a personal space's card and a
+ * device-local row carry the same single-entry menu). Revealed on hover or
+ * keyboard focus, like every card menu on this page.
+ */
+function MineCardMoreMenu({ testId, deleteTestId, onDelete }: {
+  testId: string
+  deleteTestId: string
+  onDelete: () => void
+}) {
+  const { t } = useTranslation()
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <button
+          type="button"
+          data-testid={testId}
+          aria-label={t('home.apps.mineMenuMore')}
+          aria-haspopup="menu"
+          className="grid size-[28px] place-items-center rounded-lg text-muted-foreground outline-none opacity-0 transition-opacity duration-200 hover:bg-foreground-5 hover:text-foreground focus-visible:bg-foreground-5 focus-visible:text-foreground focus-visible:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100"
+        >
+          <MoreHorizontal className="size-[16px]" aria-hidden="true" />
+        </button>
+      </DropdownMenuTrigger>
+      <WorkbenchMenuContent align="end" sideOffset={6}>
+        <StyledDropdownMenuItem
+          data-testid={deleteTestId}
+          onSelect={onDelete}
+        >
+          <span>{t('poo205.myApps.deleteConfirmAction')}</span>
+        </StyledDropdownMenuItem>
+      </WorkbenchMenuContent>
+    </DropdownMenu>
+  )
+}
+
 // ─── The page ────────────────────────────────────────────────────────────────
+
+/**
+ * POO-538 (D4/S1): the icon strip caps at 9 rows TOTAL (the connector
+ * included) and never scrolls horizontally; the rest hands to 全部应用.
+ */
+const HOME_APPS_STRIP_MAX = 9
+/**
+ * POO-538 (D5/S3): the expanded list's toolbar (search 名称或用途 / source /
+ * sort) renders only when MORE than 9 apps are listed.
+ */
+const HOME_APPS_TOOLBAR_MIN_APPS = 9
 
 /** POO-430 U5 (HOME2-07): the guide card's three steps — literal i18n keys
  * (the typed t() surface), the ordinal IS the step number the click acts on. */
@@ -555,9 +608,17 @@ export function HomePage({ onEnterProject }: {
   const [preserveData, setPreserveData] = useState(true)
   // C12 (R14): publish and delete are EXPLICIT confirmed steps on the
   // 我的应用 rows — publish makes the app space-visible, delete removes the
-  // row (and withdraws the shared entry with it). Local and transient.
+  // row (and withdraws the shared entry with it). POO-538 (D6/M-02): the
+  // delete confirmation covers BOTH kinds of unpublished self-made rows — a
+  // myapps row (myapps:delete) and a device-local canvas app (the TabShell
+  // removeApp path, its 存量「仅本机」 row treated as unpublished per
+  // Q10-B). Local and transient.
   const [publishConfirmTarget, setPublishConfirmTarget] = useState<MyAppSummary | null>(null)
-  const [deleteConfirmTarget, setDeleteConfirmTarget] = useState<MyAppSummary | null>(null)
+  const [deleteConfirmTarget, setDeleteConfirmTarget] = useState<
+    | { kind: 'myapp'; app: MyAppSummary }
+    | { kind: 'local'; app: AppDefinition }
+    | null
+  >(null)
   // Directory toolbar state: search, source filter and sort.
   const [query, setQuery] = useState('')
   const [sourceFilter, setSourceFilter] = useState('all')
@@ -1633,15 +1694,181 @@ export function HomePage({ onEnterProject }: {
     // the stored records; returning to Home mounts a fresh directory order.
     [filteredEntries, sortMode, usage],
   )
-  // POO-430 U4: the strip reads the FULL directory (hidden rows excluded via
-  // `matchableEntries`) WITHOUT the toolbar's query/source filters — a
-  // leftover search from the expanded view must never shrink the default
-  // view's icons. Same sort discipline as the grid (usage ranks, name
-  // fallback) so the two views tell one consistent order.
-  const stripSpaceEntries = useMemo(
-    () => sortHomeAppDirectory(matchableEntries, sortMode, usage),
-    [matchableEntries, sortMode, usage],
+
+  // ── POO-538 (spec D4/D5/D6) — the unified app rows ────────────────────────
+  // ONE row model serves the icon strip (D4), the 全部应用 list (D5) and the
+  // 我做的应用 partition (D6): the connector pinned first, directory rows and
+  // the member's PUBLISHED own apps sorted by the same usage-then-name
+  // comparator, and UNAVAILABLE rows excluded from both strip and grid into
+  // their own surfaces (the strip's 「N 个应用已不可用 ›」 line + the expanded
+  // list's bottom single-column section). Unpublished own rows never enter
+  // these lists — they live in 我做的应用 only (N5-a: one app appears once).
+
+  /** The member's own rows split by publish state (the row's publishedEntryId
+   * is the authority — C12). Published → strip + all-apps list; unpublished →
+   * 我做的应用 only. */
+  const ownPublishedApps = useMemo(
+    () => myApps.state.apps.filter(app => Boolean(app.publishedEntryId)),
+    [myApps.state.apps],
   )
+  const ownUnpublishedApps = useMemo(
+    () => myApps.state.apps.filter(app => !app.publishedEntryId),
+    [myApps.state.apps],
+  )
+
+  type HomeAppListRow = HomeAppCardModel & (
+    | { kind: 'connector' }
+    | { kind: 'directory'; entry: HomeAppDirectoryEntry }
+    | { kind: 'own'; app: MyAppSummary }
+  )
+
+  /** D6: one 我做的应用 card — a space-saved unpublished row or a
+   * device-local canvas row (Q10-B: treated as unpublished). */
+  type HomeMineCard =
+    | { kind: 'local'; app: AppDefinition }
+    | { kind: 'myapp'; app: MyAppSummary }
+
+  /** The catalog rows as sortable card rows. While the directory cannot prove
+   * launchability (non-ready phase over a retained cache) the rows keep their
+   * honest disabled look downstream; at ready phase the launchBlocked rows are
+   * filtered by each consumer (strip/all-apps never mix them in — D4/D5). */
+  const directoryRows = useMemo<HomeAppListRow[]>(() => (
+    matchableEntries.map(entry => ({
+      kind: 'directory' as const,
+      entry,
+      key: entry.identityKey,
+      name: entry.app.name,
+      description: entry.app.description,
+      iconUrl: entry.app.iconUrl,
+      iconSpec: entry.app.icon,
+      usageKey: entry.identityKey,
+    }))
+  ), [matchableEntries])
+  const ownPublishedRows = useMemo<HomeAppListRow[]>(() => (
+    ownPublishedApps.map(app => ({
+      kind: 'own' as const,
+      app,
+      key: `own:${app.appId}`,
+      name: app.name,
+      description: app.description,
+      iconSpec: app.icon,
+      usageKey: app.appId,
+    }))
+  ), [ownPublishedApps])
+
+  /** D5: cards never name their maker — except when two list rows share a
+   * name and would be indistinguishable; then the row carries one creator
+   * line (the catalog's creator attribution). */
+  const withCreatorLines = useCallback((rows: HomeAppListRow[]): HomeAppListRow[] => {
+    const nameCounts = new Map<string, number>()
+    for (const row of rows) nameCounts.set(row.name, (nameCounts.get(row.name) ?? 0) + 1)
+    return rows.map(row => {
+      if (!row.creatorLine && (nameCounts.get(row.name) ?? 0) > 1) {
+        const creator = row.kind === 'directory' ? row.entry.app.creatorName?.trim() : null
+        if (creator) return { ...row, creatorLine: creator }
+      }
+      return row
+    })
+  }, [])
+
+  /** The connector row model (D4: fixed FIRST). */
+  const connectorRow = useMemo<HomeAppListRow>(() => ({
+    kind: 'connector',
+    key: 'connector',
+    name: t('connector.tabTitle'),
+    description: t('connector.market.subtitle'),
+    usageKey: 'connector',
+  }), [t])
+
+  /** The directory row's underlying entry (null for connector/own rows) —
+   * the safe accessor for the combined predicates below. */
+  const directoryEntryOf = useCallback((row: HomeAppListRow): HomeAppDirectoryEntry | null => (
+    row.kind === 'directory' ? row.entry : null
+  ), [])
+
+  /** The icon strip (D4): connector fixed first, then recently-used-first /
+   * name — capped at 9 rows total, no horizontal scroll. Published own apps
+   * rank in the same run (N5-a); unpublished own rows never appear here. At
+   * ready phase only launchable rows enter; a non-ready phase keeps the
+   * cached space rows under their honest disabled look. */
+  const stripRows = useMemo(() => {
+    const rows: HomeAppListRow[] = [
+      connectorRow,
+      ...directoryRows.filter(row => {
+        const entry = directoryEntryOf(row)
+        return entry === null || phase !== 'ready' || !entry.launchBlocked
+      }),
+      ...ownPublishedRows,
+    ]
+    const sorted = sortHomeAppCards(withCreatorLines(rows), 'recent', usage)
+    return sorted.slice(0, HOME_APPS_STRIP_MAX)
+  }, [connectorRow, directoryEntryOf, directoryRows, ownPublishedRows, phase, usage, withCreatorLines])
+
+  /** D4: the count behind 「N 个应用已不可用 ›」 — launchable-excluded rows of
+   * the ready directory (per-row facts; a non-ready phase explains itself
+   * through the banners instead). Unfiltered: the strip never carries the
+   * expanded toolbar's query. */
+  const unavailableEntries = useMemo(
+    () => (phase === 'ready'
+      ? matchableEntries.filter(entry => entry.launchBlocked)
+      : []),
+    [matchableEntries, phase],
+  )
+
+  /** The expanded 全部应用 list (D5): connector + launchable directory rows +
+   * published own apps, the toolbar's sort over the SAME comparator. The
+   * toolbar's query/source filters apply to the whole list (S-04) — the own
+   * rows match on name/description; a specific source filter passes
+   * directory rows only (an own app's `self` source carries no source label
+   * worth filtering on). */
+  const allAppsRows = useMemo(() => {
+    const rows: HomeAppListRow[] = [
+      connectorRow,
+      ...directoryRows.filter(row => {
+        const entry = directoryEntryOf(row)
+        return entry !== null
+          && !entry.launchBlocked
+          && homeAppMatchesQuery(entry, normalizedQuery)
+          && (sourceFilter === 'all' || (sourceFilter.startsWith('catalog:') && homeAppMatchesSource(entry, sourceFilter.slice('catalog:'.length), { literal: true })))
+      }),
+      ...ownPublishedRows.filter(row => !normalizedQuery
+        || row.name.toLocaleLowerCase().includes(normalizedQuery)
+        || (row.description ?? '').toLocaleLowerCase().includes(normalizedQuery)),
+    ]
+    return sortHomeAppCards(withCreatorLines(rows), sortMode, usage)
+  }, [connectorRow, directoryEntryOf, directoryRows, normalizedQuery, ownPublishedRows, sortMode, sourceFilter, usage, withCreatorLines])
+
+  /** The unavailable rows of the FILTERED expanded list (search/source apply;
+   * D5: the list's bottom single-column section). */
+  const unavailableVisibleEntries = useMemo(
+    () => visibleEntries.filter(entry => entry.launchBlocked),
+    [visibleEntries],
+  )
+  const launchableVisibleEntries = useMemo(
+    () => visibleEntries.filter(entry => !entry.launchBlocked),
+    [visibleEntries],
+  )
+
+  /** D5/S-03: the toolbar renders only when MORE than 9 apps are listed —
+   * counted over the UNFILTERED list so a narrowing search never pulls the
+   * controls out from under the member. */
+  const allAppsTotalCount = 1
+    + directoryRows.filter(row => {
+      const entry = directoryEntryOf(row)
+      return entry !== null && !entry.launchBlocked
+    }).length
+    + ownPublishedRows.length
+  const appsToolbarVisible = allAppsTotalCount > HOME_APPS_TOOLBAR_MIN_APPS
+
+  /** D6/M-01: the 我做的应用 cards — ONLY unpublished self-made apps. The
+   * device-local canvas rows (存量「保存到本机」) count as unpublished
+   * (Q10-B: the 仅本机 state is retired from the interface; POO-539 migrates
+   * the data). Device-local rows come first (their local fact is always
+   * authoritative), then the space-saved unpublished rows. */
+  const mineCards = useMemo<HomeMineCard[]>(() => [
+    ...localApps.map(app => ({ kind: 'local' as const, app })),
+    ...ownUnpublishedApps.map(app => ({ kind: 'myapp' as const, app })),
+  ], [localApps, ownUnpublishedApps])
 
   // Open handler: the fail-closed gate demanded by the H1 reviewer contract.
   // A cached row NEVER carries launch authority: offline/denied/error phases
@@ -1680,14 +1907,19 @@ export function HomePage({ onEnterProject }: {
     return null
   }, [phase, t])
 
-  // Local hide (本机隐藏): a display preference of THIS device — never an
-  // uninstall, never an authorization change. The work leaves the grid and
-  // appears in the in-page restore section.
-  const handleHideApp = useCallback((entry: HomeAppDirectoryEntry) => {
-    hideHomeApp(usageContextKeyRef.current, entry.identityKey)
-    setHiddenVersion(version => version + 1)
-  }, [])
+  /** POO-538: the strip's honest disabled look rides the SAME reasons the
+   * open gate toasts (only cached directory rows can be phase-disabled; the
+   * connector and the member's own apps stay always-open). */
+  const stripItemDisabledTitleFor = useCallback((row: HomeAppListRow): string | null => {
+    if (row.kind !== 'directory') return null
+    return stripUnavailableTitleFor(row.entry)
+  }, [stripUnavailableTitleFor])
 
+  // Local hide (本机隐藏) — POO-538 (Q11-A): the per-card hide control is
+  // gone from the action model (open / publish·withdraw / delete only), so
+  // nothing NEW can be hidden from this page. The restore surface below
+  // stays for rows an earlier version hid: the preference of THIS device is
+  // still reversible there.
   const handleRestoreApp = useCallback((entry: HomeAppDirectoryEntry) => {
     restoreHomeApp(usageContextKeyRef.current, entry.identityKey)
     setHiddenVersion(version => version + 1)
@@ -1930,6 +2162,14 @@ export function HomePage({ onEnterProject }: {
     || hiddenVisibleEntries.length > 0
     || directoryRejected
     || !myAppsReady
+  // POO-538 (D6/M-04): the 我做的应用 section exists only while the member
+  // has UNPUBLISHED self-made apps (the myapps list's unpublished rows + the
+  // device-local canvas rows, their 存量「仅本机」 state retired per Q10-B) —
+  // or while its own load phase needs a face. Published rows never count:
+  // they live in the strip / all-apps list (N5-a).
+  const minePhaseFaceOnly = !hasLocalApps && (myApps.state.loading || Boolean(myApps.state.errorCode))
+  const mineSectionVisible = (myApps.scope || hasLocalApps)
+    && (mineCards.length > 0 || minePhaseFaceOnly)
 
   // POO-340 re-review: the space list's loading / failure faces render in TWO
   // spots — before the grid for the no-local case and after it (in the space
@@ -2681,21 +2921,16 @@ export function HomePage({ onEnterProject }: {
       read from the tab shell (a local fact, independent of the catalog
       phases). */}
 
-      {/* ── POO-430 U4 — the apps region, default view ─────────────────────
-      The「应用」icon strip: title + hint with the「全部应用」text link
-      (rendered whenever the expanded view has something to offer — any app,
-      the hidden-restore rows, a rejected directory or a failed 我的应用
-      load), then the horizontally scrollable icon row (space apps first; a
-     「我的」group with the device-local and space-saved rows behind a
-      vertical rule; personal spaces render the「我的」group only). The
-      honest strip-empty face replaces the merged vacuum here; the merged
-      component itself stays with the expanded directory. POO-245
-      (HOME-UI-06): the former manage-skills header entry stays hidden by
-      product decision (2026-12-02). POO-430 Fix-A (review): the strip no
-      longer dies with the space catalog — a signed-out home (no
-      productSpace) that still holds device-local or space-saved rows keeps
-      its strip and its re-open entry (the POO-340 promise); the space group
-      is naturally empty there. */}
+      {/* ── POO-538 (D4) — the apps region, default view ────────────────────
+      The「应用」icon strip: the title alone (D4: 标题只留「应用」) with the
+      「全部应用 ›」link (always while the space holds any app), then ONE row
+      of at most 9 launchable icons — the connector pinned FIRST, then the
+      recently-used-first / name order shared with every other surface
+      (HOME5-S-01/S-11; no horizontal scroll). Published own apps rank in the
+      same run (N5-a); unpublished rows live in 我做的应用 below; unavailable
+      rows never enter — they are the「N 个应用已不可用 ›」line under the row
+      (M11), which expands the list and jumps to their section (D4/Q3). The
+      honest strip-empty face keeps the verified-empty contract. */}
       {!appsDirectoryExpanded && directoryBanners}
 
       {/* POO-430 U5: the shared phase faces render in the default view too —
@@ -2707,20 +2942,12 @@ export function HomePage({ onEnterProject }: {
       {(catalog.productSpace || hasAnyAppsForStrip) && !appsDirectoryExpanded && !directoryPhaseFace && (
         <section className="mb-[36px]" data-testid="home-apps-strip">
           <div className="mb-[16px] flex flex-wrap items-center justify-between gap-[12px]">
-            <div className="flex min-w-0 flex-wrap items-baseline gap-x-[10px] gap-y-[2px]">
-              {/* The strip header keeps the long-standing home-apps-title
-              marker; the old home.apps.title key was retired (the
-              sectionTitle/sectionHint pair replaced it). */}
-              <h2
-                className="m-0 text-[20px] font-[720] tracking-[-0.03em]"
-                data-testid="home-apps-title"
-              >
-                {t('home.apps.sectionTitle')}
-              </h2>
-              <span className="text-[12px] leading-[1.5] text-foreground-60">
-                {t('home.apps.sectionHint')}
-              </span>
-            </div>
+            <h2
+              className="m-0 text-[20px] font-[720] tracking-[-0.03em]"
+              data-testid="home-apps-title"
+            >
+              {t('home.apps.sectionTitle')}
+            </h2>
             {openAllReachable && (
               <button
                 type="button"
@@ -2743,95 +2970,58 @@ export function HomePage({ onEnterProject }: {
             >
               {t('home.apps.stripEmpty')}
             </p>
-          ) : hasAnyAppsForStrip && (
-            <TooltipProvider delayDuration={300}>
-              <div className="-mx-[4px] flex items-start gap-[8px] overflow-x-auto px-[4px] pb-[4px] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-                {spaceKind !== 'personal' && stripSpaceEntries.map((entry) => (
-                  <HomeAppStripItem
-                    key={entry.identityKey}
-                    testId={`home-apps-strip-item-${entry.app.id}`}
-                    name={entry.app.name}
-                    description={entry.app.description}
-                    tile={entry.app.iconUrl
-                      ? <img src={entry.app.iconUrl} alt="" className="size-full object-cover" />
-                      : (
-                        <span className={'grid size-full place-items-center text-[17px] font-semibold text-white ' + tileColorForName(entry.app.name)}>
-                          {tileInitialForName(entry.app.name)}
-                        </span>
-                      )}
-                    disabledTitle={stripUnavailableTitleFor(entry)}
-                    onOpen={() => handleOpenApp(entry)}
-                  />
-                ))}
-                {(localApps.length > 0 || myApps.state.apps.length > 0) && (
-                  <div className="flex shrink-0 items-start gap-[8px] border-l border-border pl-[12px]">
-                    <span
-                      className="whitespace-nowrap pt-[14px] text-[12px] leading-[1.4] text-muted-foreground"
-                      data-testid="home-apps-strip-mine-label"
-                    >
-                      {t('home.apps.mineGroup')}
-                    </span>
-                    {/* The mine group keeps each row's OWN established face:
-                    the device-local Shapes glyph tile and the space-saved
-                    letter tile (both on the accent-soft ground their cards
-                    use), sized exactly like the space-app tiles. Fix-B: the
-                    letter tile uses the SHARED initial rule (CJK verbatim /
-                    Latin upper-cased) — a lowercase latin name no longer
-                    paints a lowercase tile while every other home tile paints
-                    upper. Device-local rows keep their glyph and their
-                    always-open behavior (a device fact, independent of the
-                    space catalog); the space-saved rows take the same
-                    unavailable look as the space group when the directory is
-                    not ready (their open gate toasts identically). */}
-                    {/* POO-486: the connector market's fixed app tile — the
-                    builtin's open door (openApp delegates to the singleton
-                    connector tab). Same strip face as the mine-group tiles;
-                    first position so the market is discoverable without any
-                    catalog or catalog-ready state. */}
-                    <HomeAppStripItem
-                      testId="home-apps-strip-item-connector"
-                      name={t('connector.tabTitle')}
-                      description={t('connector.market.subtitle')}
-                      tile={(
-                        <span className="grid size-full place-items-center bg-[var(--accent-soft)] text-accent">
-                          <Plug className="size-[18px]" aria-hidden="true" />
-                        </span>
-                      )}
-                      onOpen={() => openApp(CONNECTOR_APP_DEFINITION)}
-                    />
-                    {localApps.map((app) => (
+          ) : (
+            <>
+              {stripRows.length > 0 && (
+                <TooltipProvider delayDuration={300}>
+                  <div className="-mx-[4px] flex items-start gap-[8px] px-[4px] pb-[4px]">
+                    {stripRows.map((row) => (
                       <HomeAppStripItem
-                        key={`local-${app.id}`}
-                        testId={`home-apps-strip-item-${app.id}`}
-                        name={pinnedCanvasAppLabel(app, t)}
-                        tile={(
-                          <span className="grid size-full place-items-center bg-[var(--accent-soft)] text-accent">
-                            <Shapes className="size-[18px]" aria-hidden="true" />
-                          </span>
-                        )}
-                        onOpen={() => openApp(app)}
-                      />
-                    ))}
-                    {myApps.state.apps.map((app) => (
-                      <HomeAppStripItem
-                        key={app.appId}
-                        testId={`home-apps-strip-item-${app.appId}`}
-                        name={app.name}
-                        tile={(
-                          <span className="grid size-full place-items-center bg-[var(--accent-soft)] text-accent">
-                            <span className="text-[17px] font-semibold">{tileInitialForName(app.name)}</span>
-                          </span>
-                        )}
-                        disabledTitle={phase !== 'ready'
-                          ? (phase === 'offline' ? t('homeApps.organization.offlineWarning') : t('homeApps.errors.unavailable'))
-                          : null}
-                        onOpen={() => { void handleOpenMyApp(app) }}
+                        key={row.key}
+                        testId={row.kind === 'connector'
+                          ? 'home-apps-strip-item-connector'
+                          : row.kind === 'own'
+                            ? `home-apps-strip-item-${row.app.appId}`
+                            : `home-apps-strip-item-${row.entry.app.id}`}
+                        name={row.name}
+                        description={row.description}
+                        tile={row.kind === 'connector'
+                          ? <ConnectorAppIconTile />
+                          : <HomeAppIconTile name={row.name} iconUrl={row.iconUrl} iconSpec={row.iconSpec} />}
+                        disabledTitle={stripItemDisabledTitleFor(row)}
+                        onOpen={() => {
+                          if (row.kind === 'connector') openApp(CONNECTOR_APP_DEFINITION)
+                          else if (row.kind === 'own') void handleOpenMyApp(row.app)
+                          else handleOpenApp(row.entry)
+                        }}
                       />
                     ))}
                   </div>
-                )}
-              </div>
-            </TooltipProvider>
+                </TooltipProvider>
+              )}
+              {unavailableEntries.length > 0 && (
+                /* D4/M11: the honest count of apps this member cannot open —
+                clicking expands the list and scrolls to the bottom
+                single-column section that names each reason and outlet. */
+                <button
+                  type="button"
+                  data-testid="home-apps-unavailable-link"
+                  className="mt-[14px] inline-flex min-h-[26px] items-center gap-[2px] whitespace-nowrap rounded-lg text-[13px] font-medium text-accent outline-none hover:text-accent focus-visible:text-accent"
+                  onClick={() => {
+                    setAppsDirectoryExpanded(true)
+                    // The expansion paints the section one frame later; wait
+                    // for it before scrolling so the jump always lands.
+                    requestAnimationFrame(() => {
+                      document.querySelector('[data-testid="home-apps-unavailable-section"]')
+                        ?.scrollIntoView({ block: 'center' })
+                    })
+                  }}
+                >
+                  {t('home.apps.unavailableLink', { count: unavailableEntries.length })}
+                  <ChevronRight className="size-[14px]" aria-hidden="true" />
+                </button>
+              )}
+            </>
           )}
         </section>
       )}
@@ -2864,9 +3054,12 @@ export function HomePage({ onEnterProject }: {
       {/* Prototype `.r14-toolbar`: search + source filter + sort. Hidden when
       the directory cannot be verified AND nothing cached is retained (a
       refresh failure over a retained cache keeps the toolbar usable over the
-      stale rows), matching the prototype LOAD-FAIL state. U4: expanded-view
-      only — the strip above reads the full unfiltered directory. */}
-      {catalog.productSpace && appsDirectoryExpanded && (phase !== 'error' || hasCachedCatalog) && (
+      stale rows), matching the prototype LOAD-FAIL state. POO-538 (D5/S-03):
+      expanded-view only AND only when MORE than 9 apps are listed — a small
+      space reads one honest list without controls; the gate counts the
+      UNFILTERED list so a narrowing search never pulls the controls out.
+      The strip above reads the full unfiltered directory regardless. */}
+      {catalog.productSpace && appsDirectoryExpanded && appsToolbarVisible && (phase !== 'error' || hasCachedCatalog) && (
         <div
           className="mb-[24px] flex flex-wrap items-end gap-[16px]"
           data-testid="home-directory-toolbar"
@@ -2913,95 +3106,151 @@ export function HomePage({ onEnterProject }: {
 
       {appsDirectoryExpanded && (
       <section>
+        {/* POO-538 (D5/N2-a): the expanded list is the horizontal mid-card
+        grid — icon left, name + ≤2-line description right, the WHOLE card
+        opens (S-10: long names truncate, long descriptions clamp, the card
+        never grows); three per row on wide windows. Unavailable rows never
+        mix in — they are the bottom single-column section below (S-05).
+        Q11-A: the card carries no per-row hide/uninstall controls — the
+        action model keeps open / publish·withdraw / delete only; a member's
+        own published row carries the hover 「…」 (withdraw + delete, M15:
+        the ONLY management entry of a published app). */}
         <div className="grid grid-cols-1 gap-[16px] min-[761px]:grid-cols-2 min-[1081px]:grid-cols-3">
-          {/* POO-205 Catalog v2: no built-in cards here anymore — the Polo
-          assistant is a base capability (opened from chat) and the enterprise
-          knowledge base retired into the project shared-file area. The grid
-          renders ONLY catalog rows (shared apps/skills). */}
           {/* POO-430 U5: the loading/load-failed tiles are the SHARED
           `directoryPhaseFace` now (same JSX and testids as before — only the
           owner changed). The expanded grid keeps its original spot for them;
           the default view renders the same element above the strip. */}
           {directoryPhaseFace ?? (
             <>
-              {showDirectoryRows && visibleEntries.map((entry) => {
-                // POO-70 visual review R1 F2: a work whose every recorded
-                // source is a lost circle authorization renders UNAVAILABLE —
-                // disabled open (§13.11 不可用需明确原因) + the reason/rejoin
-                // guidance under the card (the C4 不可用作品说明 pattern).
-                // Rows with any remaining valid source keep the normal card.
-                const sourceLost = hasOnlyLostCircleSources(entry)
-                return (
-                  /* POO-245 HOME-UI-07: the grid stretches THIS cell, so the
-                  flex column hands the row height down to the card (h-full)
-                  for equal-height rows. The 不可用 reason line below stays a
-                  cell sibling — it may raise its own row, never one card. */
-                  <div key={entry.identityKey} className="group relative flex flex-col">
-                    <MemberAppCard
-                      variant="home"
-                      app={entry.app}
-                      runtimeStatus={runtimeStatusFor(entry.app)}
-                      identityKey={entry.identityKey}
-                      busy={Boolean(memberActions.operationStates[entry.identityKey])}
-                      testId="home-directory-app"
-                      openDisabled={entry.launchBlocked}
-                      onOpen={() => handleOpenApp(entry)}
+              {showDirectoryRows && allAppsRows.map((row) => {
+                if (row.kind === 'connector') {
+                  return (
+                    <HomeAppMidCard
+                      key={row.key}
+                      model={row}
+                      testId="home-directory-app-connector"
+                      onOpen={() => openApp(CONNECTOR_APP_DEFINITION)}
                     />
-                    {entry.launchBlocked && (
-                      <p
-                        className="m-0 mt-[6px] px-[2px] text-[14px] leading-[1.5] text-muted-foreground"
-                        data-testid={`home-directory-app-unavailable-${entry.identityKey}`}
-                      >
-                        {sourceLost
-                          ? t('poo70.h3.home.sourceLostReason')
-                          : t('homeApps.errors.unavailable')}
-                      </p>
-                    )}
-                    {/* P70-HOME-01 保留本机隐藏恢复: a local hide control on
-                    every row — a display preference of THIS device, never an
-                    uninstall or an authorization change. The work moves to the
-                    in-page restore section below the grid. Rendered on ready
-                    rows only (a cached denied/offline/error row must not invite
-                    preference writes over a non-authoritative view). */}
-                    {phase === 'ready' && (
-                      <button
-                        type="button"
-                        data-testid={`home-directory-hide-${entry.identityKey}`}
-                        aria-label={t('poo70.h3.home.hideAction')}
-                        title={t('poo70.h3.home.hideAction')}
-                        onClick={() => handleHideApp(entry)}
-                        className="absolute right-[10px] top-[10px] grid size-[26px] place-items-center rounded-lg text-foreground-40 opacity-0 transition-opacity hover:bg-foreground-5 hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100"
-                      >
-                        <EyeOff className="size-[13px]" aria-hidden="true" />
-                      </button>
-                    )}
-                    {/* Retained local management: a work App installed on THIS
-                    device keeps its uninstall entry even when the directory row
-                    is not launchable (withdrawn tombstone / blocked row). The
-                    entry is page-level UI on the existing uninstall flow; it
-                    sits beside the hide control when both are present. */}
-                    {catalog.getInstallState(entry.app)?.state === 'installed' && (
-                      <button
-                        type="button"
-                        data-testid={`home-directory-uninstall-${entry.identityKey}`}
-                        aria-label={t('homeApps.actions.uninstall')}
-                        title={t('homeApps.actions.uninstall')}
-                        onClick={() => setUninstallTarget(entry.app)}
-                        className={
-                          phase === 'ready'
-                            ? 'absolute right-[40px] top-[10px] grid size-[26px] place-items-center rounded-lg text-foreground-40 opacity-0 transition-opacity hover:bg-foreground-5 hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100'
-                            : 'absolute right-[10px] top-[10px] grid size-[26px] place-items-center rounded-lg text-foreground-40 opacity-0 transition-opacity hover:bg-foreground-5 hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100'
-                        }
-                      >
-                        <Trash2 className="size-[13px]" aria-hidden="true" />
-                      </button>
-                    )}
-                  </div>
+                  )
+                }
+                if (row.kind === 'own') {
+                  const app = row.app
+                  return (
+                    /* S-06/M15: the member's OWN published card carries the
+                    hover 「…」 (withdraw + delete); other members' cards
+                    carry nothing. */
+                    <div key={row.key} className="relative">
+                      <HomeAppMidCard
+                        model={row}
+                        testId={`home-directory-own-${app.appId}`}
+                        onOpen={() => { void handleOpenMyApp(app) }}
+                        actions={(
+                          <div className="absolute right-[10px] top-[10px] z-10">
+                            <DropdownMenu>
+                              <DropdownMenuTrigger asChild>
+                                <button
+                                  type="button"
+                                  data-testid={`home-directory-own-menu-${app.appId}`}
+                                  aria-label={t('home.apps.ownMenuMore')}
+                                  aria-haspopup="menu"
+                                  className="grid size-[28px] place-items-center rounded-lg text-muted-foreground outline-none opacity-0 transition-opacity duration-200 hover:bg-foreground-5 hover:text-foreground focus-visible:bg-foreground-5 focus-visible:text-foreground focus-visible:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100"
+                                >
+                                  <MoreHorizontal className="size-[16px]" aria-hidden="true" />
+                                </button>
+                              </DropdownMenuTrigger>
+                              <WorkbenchMenuContent align="end" sideOffset={6}>
+                                <StyledDropdownMenuItem
+                                  data-testid={`home-directory-own-withdraw-${app.appId}`}
+                                  onSelect={() => { void handleWithdrawMyApp(app) }}
+                                >
+                                  <span>{t('poo205.myApps.withdrawAction')}</span>
+                                </StyledDropdownMenuItem>
+                                <StyledDropdownMenuItem
+                                  data-testid={`home-directory-own-delete-${app.appId}`}
+                                  onSelect={() => { setDeleteConfirmTarget({ kind: 'myapp', app }) }}
+                                >
+                                  <span>{t('poo205.myApps.deleteConfirmAction')}</span>
+                                </StyledDropdownMenuItem>
+                              </WorkbenchMenuContent>
+                            </DropdownMenu>
+                          </div>
+                        )}
+                      />
+                    </div>
+                  )
+                }
+                const entry = row.entry
+                return (
+                  <HomeAppMidCard
+                    key={entry.identityKey}
+                    model={row}
+                    testId="home-directory-app"
+                    ariaBusy={Boolean(memberActions.operationStates[entry.identityKey])}
+                    onOpen={() => handleOpenApp(entry)}
+                  />
                 )
               })}
             </>
           )}
         </div>
+
+        {showDirectoryRows && unavailableVisibleEntries.length > 0 && (
+          /* D5/S-05 (Q3): the list's bottom single-column section — every
+          app this member cannot open, each with its reason and (when this
+          device holds a copy) the 「删除本机份」 outlet (Q11-A: the retired
+          卸载/移除 words never render; removing the local copy is the way
+          out, POO-C's data layer decides whether the row then disappears
+          for this member). */
+          <div
+            className="mt-[20px] rounded-2xl border border-dashed border-border px-[20px] py-[16px]"
+            data-testid="home-apps-unavailable-section"
+          >
+            <div className="flex items-center gap-[8px]">
+              <CloudOff className="size-[14px] text-muted-foreground" aria-hidden="true" />
+              <h2 className="m-0 text-[14px] font-semibold tracking-[-0.01em] text-muted-foreground">
+                {t('home.apps.unavailableSectionTitle')}
+              </h2>
+              <span className="inline-flex min-h-[18px] items-center rounded-full bg-foreground/6 px-[7px] text-[14px] font-medium text-muted-foreground">
+                {unavailableVisibleEntries.length}
+              </span>
+            </div>
+            <ul className="m-0 mt-[10px] grid list-none gap-[4px] p-0">
+              {unavailableVisibleEntries.map(entry => {
+                const sourceLost = hasOnlyLostCircleSources(entry)
+                const installedHere = catalog.getInstallState(entry.app)?.state === 'installed'
+                return (
+                  <li
+                    key={entry.identityKey}
+                    className="flex min-h-[40px] items-center justify-between gap-[12px] rounded-xl px-[10px] hover:bg-foreground-4"
+                    data-testid={`home-apps-unavailable-item-${entry.identityKey}`}
+                  >
+                    <div className="flex min-w-0 flex-col gap-[2px]">
+                      <span className="min-w-0 truncate text-[14px] font-medium text-foreground-70">{entry.app.name}</span>
+                      <span
+                        className="min-w-0 truncate text-[12px] leading-[1.5] text-muted-foreground"
+                        data-testid={`home-apps-unavailable-reason-${entry.identityKey}`}
+                      >
+                        {entry.app.unavailableReason?.trim() || (sourceLost
+                          ? t('poo70.h3.home.sourceLostReason')
+                          : t('homeApps.errors.unavailable'))}
+                      </span>
+                    </div>
+                    {installedHere && (
+                      <button
+                        type="button"
+                        data-testid={`home-apps-unavailable-remove-${entry.identityKey}`}
+                        className="inline-flex min-h-[28px] shrink-0 items-center justify-center whitespace-nowrap rounded-lg border border-border bg-transparent px-[10px] text-[13px] font-medium text-foreground hover:bg-foreground-5"
+                        onClick={() => setUninstallTarget(entry.app)}
+                      >
+                        {t('home.apps.removeLocalCopy')}
+                      </button>
+                    )}
+                  </li>
+                )
+              })}
+            </ul>
+          </div>
+        )}
 
         {showDirectoryRows && hiddenVisibleEntries.length > 0 && (
           /* P70-HOME-01 保留本机隐藏恢复: the in-page restore surface —
@@ -3108,7 +3357,7 @@ export function HomePage({ onEnterProject }: {
             )}
           </div>
         )}
-        {showDirectoryRows && phase === 'ready' && directory.entries.length === 0 && myApps.state.apps.length > 0 && (
+        {showDirectoryRows && phase === 'ready' && directory.entries.length === 0 && myApps.state.apps.length > 0 && ownPublishedApps.length === 0 && (
           /* POO-205: the space holds ONLY member rows — the shared grid is
           honestly empty while the 我的应用 partition above carries the rows
           (the phase counts both partitions, so this face must exist). */
@@ -3124,7 +3373,7 @@ export function HomePage({ onEnterProject }: {
             </p>
           </div>
         )}
-        {phase === 'ready' && matchableEntries.length > 0 && visibleEntries.length === 0 && (
+        {phase === 'ready' && (matchableEntries.length > 0 || ownPublishedRows.length > 0) && allAppsRows.length === 0 && unavailableVisibleEntries.length === 0 && (
           /* Prototype `[data-library-empty]`: the search/filter vacuum —
           distinct from the directory vacuum above, with the explicit clear
           action. Fully-hidden directories do NOT show this: the restore
@@ -3154,255 +3403,130 @@ export function HomePage({ onEnterProject }: {
       </section>
       )}
 
-      {/* POO-205 (Q7/Q11) 「我的应用」分区 — AFTER the shared directory
-      (C11/R15 IA order): the partition sits AFTER the shared app grid so
-      the toolbar-filtered grid stays adjacent to its toolbar in one
-      segment. POO-340: ONE merged list — the device-local apps (保存到本机)
-      render FIRST, then the space-saved rows, each row marked 「仅本机」 /
-      「已保存到空间」. The space rows keep the open action and (enterprise
-      spaces only) the explicit publish / withdraw actions. The partition
-      carries its own title, vacuum and failure faces; a personal space
-      renders the same partition WITHOUT the publish entry. C12 (R14): the
-      space rows gate on the LIST's committed scope — the member apps render
-      in personal AND enterprise spaces alike; only the publish entry stays
-      enterprise-only. POO-340 visibility: the partition renders when the
-      member is signed in to a space OR at least one device-local app
-      exists (signed-out homes keep their local re-open entry).
-      POO-430 U4: the partition is EXPANDED-view content — the default
-      view's strip carries the same rows as its「我的」group (title and
-      count badge stay here). */}
-      {appsDirectoryExpanded && (myApps.scope || localApps.length > 0) && (
+      {/* POO-538 (D6/M14/M15) — the 我做的应用 section — AFTER the apps
+      region (collapsed strip or expanded list alike): ONLY the member's
+      UNPUBLISHED self-made apps (D6/N5-a: publishing moves a card OUT of
+      here into the strip and the all-apps list, so one app appears once on
+      the home). Same horizontal mid card as 全部应用, whole card opens
+      (M-01: no 打开 button, no 未发布 badge); the enterprise-only
+      「发布到本空间」 button rides the right edge and the hover 「…」 sits
+      to its RIGHT on the same line with the confirmed delete (M-02). A
+      personal space renders no publish button (M-11: 整卡点开就是打开，
+      「…」里是删除). Device-local canvas rows count as unpublished
+      (Q10-B: the 仅本机 state is retired from the interface; POO-539
+      migrates the data). The section disappears entirely when empty
+      (M-04). */}
+      {mineSectionVisible && (
         <section className="mb-[36px]" data-testid="home-my-apps">
-          <div className="mb-[16px] flex flex-wrap items-center justify-between gap-[12px]">
-            <div className="flex min-w-0 items-center gap-[10px]">
-              <h2
-                className="m-0 text-[20px] font-[720] tracking-[-0.03em]"
-                data-testid="home-my-apps-title"
-              >
-                {t('poo205.myApps.title')}
-              </h2>
-              <span
-                className="inline-flex min-h-[20px] items-center rounded-full bg-foreground-5 px-[8px] text-[12px] font-medium text-muted-foreground"
-                data-testid="home-my-apps-count"
-              >
-                {localApps.length + myApps.state.apps.length}
-              </span>
-            </div>
-            <p className="m-0 min-w-0 flex-1 text-[13px] leading-[1.5] text-foreground-60">
-              {/* POO-269 UI-2b (D12): a PERSONAL space cannot publish, so the
-              subtitle swaps to the personal key without the publish clause;
-              enterprise keeps the production key. POO-340: a signed-out home
-              (no space kind) reads the personal key too — there is no space
-              to publish into. */}
-              {spaceKind === 'enterprise' ? t('poo205.myApps.subtitle') : t('poo205.myApps.subtitlePersonal')}
-            </p>
+          <div className="mb-[16px] flex flex-wrap items-center gap-[10px]">
+            <h2
+              className="m-0 text-[20px] font-[720] tracking-[-0.03em]"
+              data-testid="home-my-apps-title"
+            >
+              {t('home.mineApps.title')}
+            </h2>
+            <span
+              className="inline-flex min-h-[20px] items-center rounded-full bg-foreground-5 px-[8px] text-[12px] font-medium text-muted-foreground"
+              data-testid="home-my-apps-count"
+            >
+              {mineCards.length}
+            </span>
           </div>
-          {/* POO-340 review: the loading / failure faces belong to the SPACE
-          rows only, so they gate on `!hasLocalApps` — with device-local tiles
-          present the merged grid below always renders and these faces show
-          after it instead (in the space rows' place). */}
+          {/* The loading / failure faces belong to the SPACE rows only, so
+          they gate on `!hasLocalApps` — with device-local cards present the
+          grid always renders and these faces show after it instead (in the
+          space rows' place). */}
           {!hasLocalApps && myApps.state.loading
             ? renderSpaceRowsPhaseFace('loading', false)
             : !hasLocalApps && myApps.state.errorCode
               ? renderSpaceRowsPhaseFace('error', false)
-              : myApps.state.apps.length === 0 && localApps.length === 0 && !bothPartitionsEmpty ? (
-            /* C11 (R15): this own vacuum only renders when the shared
-            directory still has rows — with BOTH partitions empty the page's
-            single merged empty state (in the shared-grid section above)
-            speaks for both, so the partition keeps just its header row.
-            POO-340: device-local items count as rows here too. */
-            <div
-              className="rounded-2xl border border-dashed border-border px-[20px] py-[24px] text-center text-[13px] text-muted-foreground"
-              data-testid="home-my-apps-empty"
-            >
-              {t('poo205.myApps.empty')}
-            </div>
-          ) : (
-            <div
-              className="grid grid-cols-1 gap-[16px] min-[761px]:grid-cols-2 min-[1081px]:grid-cols-3"
-              data-testid="home-myapp-grid"
-            >
-              {/* POO-340: the device-local apps FIRST (the POO-154 tile
-              treatment — name, 「仅本机」 badge, open, remove — now inside the
-              merged grid). Open/remove go through the same TabShell paths the
-              standalone section used, so the transcript card's saved-state
-              mirror stays one truth. */}
-              {localApps.map((app) => {
-                const label = pinnedCanvasAppLabel(app, t)
-                return (
-                  <div key={app.id} className="group relative flex flex-col">
-                    <article
-                      data-testid={`home-myapp-local-${app.id}`}
-                      className="flex h-full min-h-[210px] min-[1081px]:min-h-[222px] cursor-pointer flex-col rounded-2xl border border-border bg-surface client-material-card p-[18px] transition-colors duration-200 hover:border-foreground-20 min-[1081px]:p-[20px]"
-                      onClick={() => openApp(app)}
-                    >
-                      <div className="mb-[18px] flex items-start justify-between gap-[8px]">
-                        {/* Device-local rows carry no iconUrl either — the
-                        Shapes glyph tile is the local face (ex POO-154). */}
-                        <span className="grid size-[42px] flex-none place-items-center rounded-[13px] bg-[var(--accent-soft)] text-accent"> {/* uio3-exempt: Q14-A 应用图标 tile */}
-                          <Shapes className="size-[18px]" aria-hidden="true" />
-                        </span>
-                        <span className="inline-flex shrink-0 items-center whitespace-nowrap rounded-full bg-foreground-5 px-[8px] py-[1px] text-[11px] font-semibold leading-[1.6] text-muted-foreground">
-                          {t('poo205.myApps.badge.local')}
-                        </span>
-                      </div>
-                      <h3 className="m-0 min-w-0 truncate text-[16px] font-bold leading-[normal]" title={label}>{label}</h3>
-                      <div className="mt-auto flex items-center justify-end gap-[7px] pt-[14px]">
-                        <button
-                          type="button"
-                          data-testid={`home-myapp-local-remove-${app.id}`}
-                          className="inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-lg border border-border bg-transparent px-[12px] text-[13px] font-medium text-foreground hover:bg-foreground-5"
-                          onClick={(event) => {
-                            event.stopPropagation()
-                            void removeApp(app.id)
-                          }}
-                        >
-                          {t('poo205.myApps.removeLocalAction')}
-                        </button>
-                        <button
-                          type="button"
-                          data-testid={`home-myapp-local-open-${app.id}`}
-                          className="inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-lg border border-accent bg-accent px-[12px] text-[13px] font-semibold text-white shadow-minimal transition-[background-color,box-shadow] duration-200 hover:bg-accent/90"
-                          onClick={(event) => {
-                            event.stopPropagation()
-                            openApp(app)
-                          }}
-                        >
-                          {t('homeApps.canvas.open')}
-                        </button>
-                      </div>
-                    </article>
-                  </div>
-                )
-              })}
-              {/* C12 (R14): each row IS a myapps:list entry — no catalog-row
-              correlation. The published badge and the withdraw entry read
-              `publishedEntryId` straight off the row; open keys on the
-              member-app id DIRECTLY. POO-340: every row here is also a
-              saved-to-space app, so it carries the 「已保存到空间」 marker
-              next to the publish state. */}
-              {myApps.state.apps.map((app) => {
-                const publishing = myApps.state.publishingAppIds.has(app.appId)
-                const withdrawing = myApps.state.withdrawingAppIds.has(app.appId)
-                const deleting = myApps.state.deletingAppIds.has(app.appId)
-                const published = Boolean(app.publishedEntryId)
-                return (
-                  /* POO-245 HOME-UI-07: same equal-height rule as the shared
-                  grid — the cell is a flex column, the card fills it. */
-                  <div key={app.appId} className="group relative flex flex-col">
-                    <article
-                      data-testid="home-myapp-card"
-                      data-identity-key={app.appId}
-                      aria-busy={publishing || withdrawing || deleting || undefined}
-                      className="flex h-full min-h-[210px] min-[1081px]:min-h-[222px] flex-col rounded-2xl border border-border bg-surface client-material-card p-[18px] transition-colors duration-200 hover:border-foreground-20 min-[1081px]:p-[20px]"
-                    >
-                      <div className="mb-[18px] flex items-start justify-between gap-[8px]">
-                        {/* myapps:list rows carry no iconUrl (admin wire
-                        has none) — the letter tile is the only face. */}
-                        <span className="grid size-[42px] flex-none place-items-center overflow-hidden rounded-[13px] bg-[var(--accent-soft)] text-accent"> {/* uio3-exempt: Q14-A 应用图标 tile */}
-                          <span className="text-[17px] font-semibold">{app.name.slice(0, 1)}</span>
-                        </span>
-                        {/* POO-340: the space-saved marker distinguishes the
-                        row from the device-local items rendered first; the
-                        published state reads the ROW (C12, R14): a non-null
-                        publishedEntryId IS published — no pairing with the
-                        catalog projection. POO-340 re-review: the pair needs
-                        more width than the card leaves next to the tile in
-                        de/pl around the 1081–1100px window, so the pair may
-                        shrink and the badges wrap onto a second line (small
-                        row gap); each badge itself stays one line. */}
-                        <div className="flex min-w-0 flex-wrap items-center gap-x-[6px] gap-y-[4px]">
-                          <span
-                            data-testid={`home-myapp-badge-saved-${app.appId}`}
-                            className="inline-flex shrink-0 items-center whitespace-nowrap rounded-full bg-foreground-5 px-[8px] py-[1px] text-[11px] font-semibold leading-[1.6] text-muted-foreground"
-                          >
-                            {t('poo205.myApps.badge.saved')}
-                          </span>
-                          <span
-                            data-testid={`home-myapp-badge-${app.appId}`}
-                            className={
-                              published
-                                ? 'inline-flex shrink-0 items-center whitespace-nowrap rounded-full bg-success/10 px-[8px] py-[1px] text-[11px] font-semibold leading-[1.6] text-success'
-                                : 'inline-flex shrink-0 items-center whitespace-nowrap rounded-full bg-foreground-5 px-[8px] py-[1px] text-[11px] font-semibold leading-[1.6] text-muted-foreground'
-                            }
-                          >
-                            {published
-                              ? t('poo205.myApps.badge.published')
-                              : t('poo205.myApps.badge.unpublished')}
-                          </span>
+              : (
+                <div
+                  className="grid grid-cols-1 gap-[16px] min-[761px]:grid-cols-2 min-[1081px]:grid-cols-3"
+                  data-testid="home-myapp-grid"
+                >
+                  {mineCards.map((card) => {
+                    if (card.kind === 'local') {
+                      const app = card.app
+                      const label = pinnedCanvasAppLabel(app, t)
+                      return (
+                        <div key={`local-${app.id}`} className="group relative flex flex-col">
+                          <HomeAppMidCard
+                            model={{
+                              key: `local:${app.id}`,
+                              name: label,
+                              iconSpec: app.icon,
+                              usageKey: app.id,
+                            }}
+                            testId={`home-myapp-local-${app.id}`}
+                            onOpen={() => openApp(app)}
+                            actions={(
+                              <MineCardMoreMenu
+                                testId={`home-myapp-menu-local-${app.id}`}
+                                deleteTestId={`home-myapp-menu-delete-local-${app.id}`}
+                                onDelete={() => { setDeleteConfirmTarget({ kind: 'local', app }) }}
+                              />
+                            )}
+                          />
                         </div>
+                      )
+                    }
+                    const app = card.app
+                    const publishing = myApps.state.publishingAppIds.has(app.appId)
+                    const deleting = myApps.state.deletingAppIds.has(app.appId)
+                    return (
+                      <div key={app.appId} className="group relative flex flex-col">
+                        <HomeAppMidCard
+                          model={{
+                            key: `own:${app.appId}`,
+                            name: app.name,
+                            description: app.description || null,
+                            iconSpec: app.icon,
+                            usageKey: app.appId,
+                          }}
+                          testId={`home-myapp-card-${app.appId}`}
+                          ariaBusy={publishing || deleting || undefined}
+                          onOpen={() => { void handleOpenMyApp(app) }}
+                          actions={(
+                            <>
+                              {/* Publish (enterprise only) — the explicit
+                              confirmation stages the click; a personal space
+                              never renders it (M-11). */}
+                              {myApps.canPublish && (
+                                <button
+                                  type="button"
+                                  data-testid={`home-myapp-publish-${app.appId}`}
+                                  disabled={publishing}
+                                  className="inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-lg border border-border bg-transparent px-[12px] text-[13px] font-medium text-foreground hover:bg-foreground-5 disabled:opacity-60"
+                                  onClick={() => { setPublishConfirmTarget(app) }}
+                                >
+                                  {publishing
+                                    ? t('poo205.myApps.publishingAction')
+                                    : t('poo205.myApps.publishAction')}
+                                </button>
+                              )}
+                              {/* M-02: the 「…」 sits to the publish
+                              button's RIGHT on the same line and only its
+                              delete entry (confirmed); where publish is
+                              absent (personal space) the menu stands alone. */}
+                              <MineCardMoreMenu
+                                testId={`home-myapp-menu-${app.appId}`}
+                                deleteTestId={`home-myapp-menu-delete-${app.appId}`}
+                                onDelete={() => { setDeleteConfirmTarget({ kind: 'myapp', app }) }}
+                              />
+                            </>
+                          )}
+                        />
                       </div>
-                      <h3 className="m-0 min-w-0 truncate text-[16px] font-bold leading-[normal]">{app.name}</h3>
-                      <p className="mt-[17px] line-clamp-3 min-h-[4.8em] text-[14px] leading-[1.6] text-muted-foreground">
-                        {app.description || t('homeApps.noDescription')}
-                      </p>
-                      <div className="mt-auto flex items-center justify-end gap-[7px] pt-[14px]">
-                        {/* Publish (enterprise only) / withdraw / delete —
-                        publish and delete route through their explicit
-                        confirmations; withdraw is reversible and stays
-                        one-click. A personal space never renders publish. */}
-                        {myApps.canPublish && !published && (
-                          <button
-                            type="button"
-                            data-testid={`home-myapp-publish-${app.appId}`}
-                            disabled={publishing}
-                            className="inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-lg border border-border bg-transparent px-[12px] text-[13px] font-medium text-foreground hover:bg-foreground-5 disabled:opacity-60"
-                            onClick={() => { setPublishConfirmTarget(app) }}
-                          >
-                            {publishing
-                              ? t('poo205.myApps.publishingAction')
-                              : t('poo205.myApps.publishAction')}
-                          </button>
-                        )}
-                        {published && (
-                          <button
-                            type="button"
-                            data-testid={`home-myapp-withdraw-${app.appId}`}
-                            disabled={withdrawing}
-                            className="inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-lg border border-border bg-transparent px-[12px] text-[13px] font-medium text-foreground hover:bg-foreground-5 disabled:opacity-60"
-                            onClick={() => { void handleWithdrawMyApp(app) }}
-                          >
-                            {withdrawing
-                              ? t('poo205.myApps.withdrawingAction')
-                              : t('poo205.myApps.withdrawAction')}
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          data-testid={`home-myapp-delete-${app.appId}`}
-                          disabled={deleting}
-                          className="inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-lg border border-transparent bg-transparent px-[12px] text-[13px] font-medium text-destructive hover:bg-destructive/10 disabled:opacity-60"
-                          onClick={() => { setDeleteConfirmTarget(app) }}
-                        >
-                          {deleting
-                            ? t('poo205.myApps.deletingAction')
-                            : t('poo205.myApps.deleteAction')}
-                        </button>
-                        {/* Open keys on the member-app id DIRECTLY (C12,
-                        R14): resolve-launch by appId through the A3a admin
-                        branch, then the SAME install-confirmation/handoff
-                        flow as the shared grid. */}
-                        <button
-                          type="button"
-                          data-testid={`home-myapp-open-${app.appId}`}
-                          disabled={deleting}
-                          className="inline-flex min-h-[30px] items-center justify-center whitespace-nowrap rounded-lg border border-accent bg-accent px-[12px] text-[13px] font-semibold text-white shadow-minimal transition-[background-color,box-shadow] duration-200 hover:bg-accent/90 disabled:cursor-not-allowed disabled:opacity-60"
-                          onClick={() => { void handleOpenMyApp(app) }}
-                        >
-                          {t('common.open')}
-                        </button>
-                      </div>
-                    </article>
-                  </div>
-                )
-              })}
-            </div>
-          )}
-          {/* POO-340 review: with device-local tiles present the space list's
-          phase faces render AFTER the merged grid, in the space rows' place —
-          the tiles above stay visible while the space list loads or fails
-          (retry re-issues myapps:list only). The `!hasLocalApps` branches of
-          the chain above keep the same faces for the no-local case. */}
+                    )
+                  })}
+                </div>
+              )}
+          {/* With device-local cards present the space list's phase faces
+          render AFTER the grid, in the space rows' place — the cards above
+          stay visible while the space list loads or fails (retry re-issues
+          myapps:list only). The `!hasLocalApps` branches of the chain above
+          keep the same faces for the no-local case. */}
           {hasLocalApps && myApps.state.loading && renderSpaceRowsPhaseFace('loading', true)}
           {hasLocalApps && myApps.state.errorCode && renderSpaceRowsPhaseFace('error', true)}
         </section>
@@ -3458,10 +3582,13 @@ export function HomePage({ onEnterProject }: {
         </DialogContent>
       </Dialog>
 
-      {/* POO-205 C12: the delete confirmation — deleting removes the member
-      app AND (admin-side, same transaction) withdraws a published app, so
-      the shared directory entry disappears for every member; the copy says
-      so for published rows. Cancel stages nothing. */}
+      {/* POO-205 C12 + POO-538 (D6): the delete confirmation covers BOTH
+      kinds of unpublished self-made rows. A myapps row: deleting removes the
+      member app AND (admin-side, same transaction) withdraws a published
+      app — the copy names that consequence for published rows. A
+      device-local row (Q10-B, treated as unpublished): the confirm removes
+      the launcher through the same TabShell path as before. Cancel stages
+      nothing. */}
       <Dialog open={Boolean(deleteConfirmTarget)} onOpenChange={(open) => {
         if (!open) setDeleteConfirmTarget(null)
       }}>
@@ -3469,11 +3596,15 @@ export function HomePage({ onEnterProject }: {
           <DialogHeader>
             <DialogTitle data-testid="home-myapp-delete-confirm-title">
               {t('poo205.myApps.deleteConfirmTitle', {
-                name: deleteConfirmTarget?.name ?? t('homeApps.appFallback'),
+                name: deleteConfirmTarget === null
+                  ? t('homeApps.appFallback')
+                  : deleteConfirmTarget.kind === 'myapp'
+                    ? deleteConfirmTarget.app.name
+                    : pinnedCanvasAppLabel(deleteConfirmTarget.app, t),
               })}
             </DialogTitle>
             <DialogDescription data-testid="home-myapp-delete-confirm-body">
-              {deleteConfirmTarget?.publishedEntryId
+              {deleteConfirmTarget?.kind === 'myapp' && deleteConfirmTarget.app.publishedEntryId
                 ? t('poo205.myApps.deleteConfirmPublishedBody')
                 : t('poo205.myApps.deleteConfirmBody')}
             </DialogDescription>
@@ -3493,7 +3624,13 @@ export function HomePage({ onEnterProject }: {
               type="button"
               variant="destructive"
               data-testid="home-myapp-delete-confirm-action"
-              onClick={() => { if (deleteConfirmTarget) void handleDeleteMyApp(deleteConfirmTarget) }}
+              onClick={() => {
+                const target = deleteConfirmTarget
+                if (!target) return
+                setDeleteConfirmTarget(null)
+                if (target.kind === 'myapp') void handleDeleteMyApp(target.app)
+                else void removeApp(target.app.id)
+              }}
             >
               {t('poo205.myApps.deleteConfirmAction')}
             </Button>
@@ -3501,6 +3638,10 @@ export function HomePage({ onEnterProject }: {
         </DialogContent>
       </Dialog>
 
+      {/* POO-538 (D5/Q11-A): the 「删除本机份」 confirmation — the ONLY outlet
+      an installed-but-unopenable app offers (the retired 卸载/移除 words never
+      render; the underlying flow is the established uninstall with its
+      keep-data option, reworded). */}
       <Dialog open={Boolean(uninstallTarget)} onOpenChange={(open) => {
         if (!open) {
           setUninstallTarget(null)
@@ -3510,12 +3651,12 @@ export function HomePage({ onEnterProject }: {
         <DialogContent style={workbenchStyle} overlayStyle={workbenchStyle} overlayClassName={clientWorkbenchOverlayClassName} className={clientWorkbenchDialogClassName}>
           <DialogHeader>
             <DialogTitle>
-              {t('homeApps.uninstall.title', {
+              {t('home.apps.localCopy.title', {
                 name: uninstallTarget?.name ?? t('homeApps.appFallback'),
               })}
             </DialogTitle>
             <DialogDescription>
-              {t('homeApps.uninstall.description')}
+              {t('home.apps.localCopy.description')}
             </DialogDescription>
           </DialogHeader>
           <div className="px-[20px] pb-[18px]">
@@ -3527,10 +3668,10 @@ export function HomePage({ onEnterProject }: {
             />
             <span>
               <span className="block font-medium">
-                {t('homeApps.uninstall.keepData')}
+                {t('home.apps.localCopy.keepData')}
               </span>
               <span className="mt-0.5 block text-xs text-muted-foreground">
-                {t('homeApps.uninstall.keepDataDescription')}
+                {t('home.apps.localCopy.keepDataDescription')}
               </span>
             </span>
           </label>
@@ -3540,7 +3681,7 @@ export function HomePage({ onEnterProject }: {
               {t('common.cancel')}
             </Button>
             <Button className={clientWorkbenchDestructiveClassName} type="button" variant="destructive" onClick={() => { void confirmUninstall() }}>
-              {t('homeApps.actions.uninstall')}
+              {t('home.apps.removeLocalCopy')}
             </Button>
           </DialogFooter>
         </DialogContent>

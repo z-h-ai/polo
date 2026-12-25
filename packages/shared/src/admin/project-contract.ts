@@ -230,6 +230,20 @@ export type ProjectMigrationMappingResponse = z.output<typeof ProjectMigrationMa
 /* My apps (Q7/Q11): per-space "我的应用", publish/withdraw             */
 /* ------------------------------------------------------------------ */
 
+/** POO-538 (Q13-A): the fixed-library icon an app carries — ONE glyph id from
+ * the renderer's fixed lucide subset (the R1-a 淡彩底 + 线条图形 style) and
+ * ONE palette index into the confirmed 8-tone pastel ground. The glyph id
+ * list lives with the renderer's icon library; a spec whose glyph is not in
+ * that library (or a palette out of range) renders the letter fallback tile —
+ * the wire tolerates it here so an out-of-sync client never fails a row.
+ * Absent spec = the member saved before Q13-A (or the AI did not pick) — the
+ * letter fallback applies equally. */
+export const MyAppIconSpecSchema = z.object({
+  glyph: z.string().min(1).max(64),
+  palette: z.number().int().min(0).max(7),
+}).strict()
+export type MyAppIconSpec = z.output<typeof MyAppIconSpecSchema>
+
 /** One member-owned app in a space's "my apps" area. Mirrors the catalog
  * app shape minus space-level catalog identity: it becomes a catalog entry
  * (visibility `space`) only after publish. */
@@ -251,6 +265,10 @@ export const MyAppSummarySchema = z.object({
   // has none. Opened tolerantly like the POO-487 avatar — old admin servers
   // omit the field and it reads as '' (no source key).
   sourceKey: z.string().max(256).catch(''),
+  // POO-538 (Q13-A): the fixed-library icon spec the owner's client saved with
+  // the row. Tolerant on read exactly like sourceKey — old servers omit it and
+  // a malformed value degrades to the letter tile, never a failed list.
+  icon: MyAppIconSpecSchema.optional().catch(undefined),
   createdAt: isoTimestamp,
   updatedAt: isoTimestamp,
 }).strict()
@@ -275,6 +293,10 @@ export const CreateMyAppInputSchema = z.object({
    * canvas, ≤256 chars). The SAME key saves a NEW VERSION of the existing
    * row (answers 200 instead of 201) instead of duplicating it. */
   sourceKey: z.string().trim().min(1).max(256).optional(),
+  /** POO-538 (Q13-A): the fixed-library icon the member's client picked at
+   * save time. Optional — the save chain forwards it only when present, so
+   * an admin server from before this field keeps parsing every save. */
+  icon: MyAppIconSpecSchema.optional(),
 }).strict()
 export type CreateMyAppInput = z.output<typeof CreateMyAppInputSchema>
 

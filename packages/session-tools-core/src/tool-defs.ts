@@ -703,6 +703,16 @@ export const GenerateAppSchema = z.object({
     .regex(GENERATE_APP_ID_PATTERN, 'updateOf must be an app id returned by a previous generate_app call')
     .optional()
     .describe('Id of an existing app to fully rewrite. Omit to create a new app.'),
+  icon: z
+    .object({
+      glyph: z.string().min(1).max(64),
+      palette: z.number().int().min(0).max(7),
+    })
+    .strict()
+    .optional()
+    .describe(
+      'POO-538 Q13-A: pick the app icon from the FIXED library when creating a NEW app: glyph = exactly one id from the library in the tool description (e.g. Calculator, ReceiptText, Gamepad2), palette = 0-7 (0 violet, 1 sky, 2 emerald, 3 amber, 4 rose, 5 teal, 6 orange, 7 slate). Omit only when nothing fits; a wrong id or palette falls back to a letter tile.'
+    ),
 });
 
 export const UpdateAppDataSchema = z.object({
@@ -1139,6 +1149,10 @@ For small interactive tools \`render_ui\` cards cannot express. Read the \`polo-
 - Any other \`poloai://\` link is rejected.
 - Hard limit: 512 KB per bundle.
 - Mutable state: keep it in a data/ JSON declared via \`<meta name="polo-app-data" content="state.json">\` (path relative to the session data/ directory; at most 3 files per app, ≤1MB each). The host pushes the file's content to the card on attach and after every \`update_app_data\` — read it from the ui_state message, never by fetching the file.
+
+**Icon:** when creating a NEW app (no \`updateOf\`), pick the icon shown wherever the app is listed: \`icon\` = \`{"glyph": …, "palette": …}\`. \`glyph\` MUST be exactly one id from this fixed library —
+Gamepad2, ClipboardList, Calculator, NotebookPen, Users, FileSearch, ScrollText, Languages, BarChart3, ListChecks, MapPin, FolderClosed, UserSearch, Target, Boxes, MessagesSquare, ReceiptText, ArrowLeftRight, ListTree, ClipboardCheck, BookOpen, MonitorPlay, ScanSearch, Gift, MapPinned, TrendingDown, FileText, Handshake, Sparkles, CalendarCheck, TrendingUp —
+choose the one that best matches what the app does (e.g. a calculator → Calculator, an expense tracker → ReceiptText, a report generator → ScrollText). \`palette\` is 0–7: 0 violet, 1 sky, 2 emerald, 3 amber, 4 rose, 5 teal, 6 orange, 7 slate — pick a tone that reads well with the glyph. Omit \`icon\` only when nothing in the library fits; a wrong id or palette falls back to a plain letter tile.
 
 **Updates:** pass \`updateOf\` with the app id from a previous call to rewrite that app in place (version increments, full rewrite — send the COMPLETE html every time). Omit \`updateOf\` to create a new app. Keep mutable state in a data/ JSON declared via the polo-app-data meta; iterate data with update_app_data; reserve updateOf for structural changes.
 

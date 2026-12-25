@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { parseThinkingPolicy } from '../agent/thinking-levels.ts'
+import { MyAppIconSpecSchema } from './project-contract'
 export {
   CreatorArtifactCapabilitySchema,
   CreatorArtifactCatalogPageSchema,
@@ -231,6 +232,11 @@ export const CatalogAppSchema = z.object({
   name: nonBlankString(256),
   description: z.string().max(4_096),
   iconUrl: httpUrl.optional(),
+  // POO-538 (Q13-A): the fixed-library icon spec a published member app
+  // carries (the admin side copies it from the my-apps row on publish).
+  // Tolerant on read like the rest of the projection — absent or malformed
+  // specs render the letter fallback tile, never a failed catalog.
+  icon: MyAppIconSpecSchema.optional().catch(undefined),
   creatorName: z.string().max(512).optional(),
   deliveryMode: z.enum(['remote_url', 'local_bundle', 'resolve_launch']),
   remoteUrl: httpUrl.optional(),

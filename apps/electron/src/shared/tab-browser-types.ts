@@ -33,6 +33,13 @@ export interface AppDefinition {
   name: string
   url: string
   iconUrl?: string
+  /**
+   * POO-538 (Q13-A): the fixed-library icon spec a self-made app picked at
+   * save time ({glyph, palette} — the MyAppIconSpec shape). POO-539 writes it
+   * when the device-local entry is created; an absent or out-of-library spec
+   * renders the letter fallback tile, so old rows keep their look.
+   */
+  icon?: { glyph: string; palette: number }
   type: AppDefinitionType
   createdAt: number
   order: number
