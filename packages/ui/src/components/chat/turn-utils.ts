@@ -1660,32 +1660,33 @@ export function countTotalActivities(items: (ActivityItem | ActivityGroup)[]): n
 }
 
 /**
- * POO-533 (M11): count only TOP-LEVEL activities — an activity whose
- * parentId points at an existing parent (a delegate brain's sub-activity, a
- * Task's child) is PART of its parent row, not another step. The collapsed
- * summary "已完成 N 步" must count one delegation as exactly 1 (W6 定案),
- * and the error/preview counts must not inflate from sub-activity failures.
+ * POO-533 (M11, 审查中项 17 修订): count activities EXCLUDING ONLY delegate
+ * sub-activities — a delegate brain's child is PART of its parent row (one
+ * delegation counts as exactly 1, W6 定案), but native Task/Agent children
+ * keep today's counting exactly (关着不变 / VA-06: the flag-off fold line is
+ * byte-identical to before this card).
  */
 export function countTopLevelActivities(activities: ActivityItem[]): number {
-  const parentIds = new Set<string>()
-  for (const activity of activities) {
-    if (activity.toolUseId) parentIds.add(activity.toolUseId)
-  }
-  return activities.filter(a => !a.parentId || !parentIds.has(a.parentId)).length
+  return topLevelActivities(activities).length
 }
 
 /**
- * POO-533 (M11): the top-level subset of an activity list — everything whose
- * parentId does not point at an existing parent in the same list. Every
+ * POO-533 (M11, 审查中项 17 修订): the activities that count as their own
+ * step — everything EXCEPT children of an existing DELEGATE parent. Every
  * collapsed-summary text/count computation must consume THIS, never the full
- * set, so delegate sub-activities never leak into the fold line.
+ * set, so a delegate brain's sub-activities never leak into the fold line —
+ * while Task/Agent sub-activities are counted exactly as before (their
+ * children were never excluded).
  */
 export function topLevelActivities(activities: ActivityItem[]): ActivityItem[] {
-  const parentIds = new Set<string>()
+  const delegateParentIds = new Set<string>()
   for (const activity of activities) {
-    if (activity.toolUseId) parentIds.add(activity.toolUseId)
+    const name = activity.toolName ?? ''
+    if (activity.toolUseId && (name === 'delegate' || name === 'mcp__session__delegate')) {
+      delegateParentIds.add(activity.toolUseId)
+    }
   }
-  return activities.filter(a => !a.parentId || !parentIds.has(a.parentId))
+  return activities.filter(a => !a.parentId || !delegateParentIds.has(a.parentId))
 }
 
 // ============================================================================

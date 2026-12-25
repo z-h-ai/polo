@@ -10,7 +10,7 @@ import { NO_MOTION_RESEND_TIMEOUT_MS, TURN_RUNTIME_FLAGS } from '../../../shared
 // POO-533 换脑底座: per-turn eligibility + the main-process coordinator.
 import { computeAllowDelegateEligibility } from '../../../shared/src/agent/delegate/eligibility'
 import { resolveDelegateRuntimeParams } from '../../../shared/src/agent/delegate/runtime-params'
-import { recordDelegateLogEntryForFeedback } from '../../../shared/src/agent/delegate/log'
+import { recordDelegateLogEntryForFeedback, registerDelegateLogPathForFeedback } from '../../../shared/src/agent/delegate/log'
 import { getAdminDelegatePolicy } from '@polo-ai/shared/config'
 import { createDelegateCoordinator, type DelegateCoordinator } from './delegate-coordinator'
 import { CliExecutionAuthority } from './cli-execution-authority'
@@ -4923,13 +4923,24 @@ export class SessionManager implements ISessionManager {
    * event queue → processEvent) — the coordinator NEVER calls sendEvent.
    */
   private ensureDelegateCoordinator(managed: ManagedSession, agent: import('@polo-ai/shared/agent/backend/types').AgentBackend): DelegateCoordinator {
-    const existing = this.delegateCoordinators.get(managed.id)
-    if (existing) return existing
-    const params = resolveDelegateRuntimeParams()
     const policy = getAdminDelegatePolicy()
+    const existing = this.delegateCoordinators.get(managed.id)
+    if (existing) {
+      // 审查低项：策略重新同步（卡 2 re-pin / 下发变更）后，既有协调器的
+      // 策略引用必须跟着更新——旧策略的档位清单不再被复判使用。
+      if (existing.policy() !== policy) {
+        this.delegateCoordinators.delete(managed.id)
+      } else {
+        return existing
+      }
+    }
+    const params = resolveDelegateRuntimeParams()
     const sessionDir = this.sessionDirFor(managed)
     const budgetState = { mainSpendSoFar: 0, delegateSpendSoFar: 0, delegateTokensSoFar: 0, inFlightCount: 0 }
     const delegateLogPath = `${sessionDir}/delegate-log.jsonl`
+    // 审查高 11：把本会话的 delegate-log.jsonl 登记给反馈附件的磁盘读取
+    // （进程内环重启即空；崩溃后重开本会话即恢复 RC-02 的数据源）。
+    registerDelegateLogPathForFeedback(delegateLogPath)
     const coordinator = createDelegateCoordinator({
       params,
       policy,
@@ -4989,13 +5000,18 @@ export class SessionManager implements ISessionManager {
       budget: budgetState,
     })
     this.delegateCoordinators.set(managed.id, coordinator)
-    agent.runDelegate = (input, ctx) => coordinator.dispatch(input, ctx)
+    // 审查高 10：主进程为每轮生成批次标识（X-Polo-Delegate-Batch 的键，
+    // RC-03 网关按轮汇总）；同一回合内的一批 delegate 共享一个标识。
+    agent.runDelegate = (input, ctx) =>
+      coordinator.dispatch(input, { ...ctx, batchId: `batch-${managed.id}-${managed.processingGeneration}` })
     agent.onDelegateToolRequest = (req) => coordinator.handleToolRequest(req, {
       sessionId: managed.id,
       turnId: req.delegateId,
       parentToolUseId: '',
       permissionMode: managed.permissionMode ?? 'allow-all',
     })
+    // 审查阻塞 8：迟到的 delegate_result 补记账（用量进回合预算）。
+    agent.onDelegateLateResult = (runId, result) => coordinator.recordLateResult(runId, result)
     return coordinator
   }
 
@@ -13521,6 +13537,10 @@ export class SessionManager implements ISessionManager {
       sessionLog.warn(`Cannot delete session: ${sessionId} not found`)
       return
     }
+    // POO-533（审查低项）：会话删除时清理 delegate 协调器（取消在途与
+    // 排队中的脑子，释放并发槽与预算状态）。
+    this.delegateCoordinators.get(sessionId)?.cancelAll('session deleted')
+    this.delegateCoordinators.delete(sessionId)
 
     // POO-432 (BUG-001) invariant P: a shared session's storage may only be
     // deleted while "revoke confirmed" OR "pending-revoke record persisted"
@@ -15311,7 +15331,10 @@ export class SessionManager implements ISessionManager {
         agent.allowDelegate = allowDelegateNow
       }
       if (allowDelegateNow) {
-        this.ensureDelegateCoordinator(managed, agent)
+        const delegateCoordinator = this.ensureDelegateCoordinator(managed, agent)
+        // 审查阻塞 3：预算按回合并——每回合开始重置，并注入「主人本轮真实
+        // 花费」的活读（会话累计 costUsd − 回合开始时的基线）。
+        delegateCoordinator.resetTurnBudget(() => managed.tokenUsage?.costUsd ?? 0)
       }
       // POO-358 (POL-379 rule 17): the WRITE visibility gate rides the shared
       // per-project capability probe (60s cache; failure answers WRITABLE —
@@ -22312,7 +22335,12 @@ export class SessionManager implements ISessionManager {
         // observed again). Finish those runs 'unknown' now instead of letting
         // them hold in-flight admission slots until the admin timeout
         // settlement; the request-level receipts stay journaled as before.
-        if (event.error.code === 'session_worker_exited') this.finishSessionBillingRuns(managed, 'unknown')
+        if (event.error.code === 'session_worker_exited') {
+          this.finishSessionBillingRuns(managed, 'unknown')
+          // POO-533（审查阻塞 7）：worker 崩溃时，排队中的 delegate 派发也
+          // 一并按失败结算（在途的由 runBrain promise 的拒绝路径结算）。
+          this.delegateCoordinators.get(sessionId)?.failAllQueuedAndRunning('Pi worker exited unexpectedly')
+        }
 
         // Build rich error message with all diagnostic fields for persistence and UI display
         const typedErrorMessage: Message = {

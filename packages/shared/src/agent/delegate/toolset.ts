@@ -4,11 +4,12 @@
  * 白名单硬编码：主进程一处定义；worker 侧的代理工具只是转发通道，名单
  * 同源于此。清单外的工具对脑子**不存在**（无法调用，不是「调用后拒绝」）。
  *
- * 在清单内（全部只读）：
- * - 读文件、搜索、列目录（Pi 内建 read / grep / find / ls，主进程代执行，
- *   读围栏与系统授权门只有一处）；
- * - 数据源的只读工具：project_context_{search,read,grep,read_lines}、
- *   各连接器的 search / fetch。
+ * 在清单内（全部只读；r5 修订——内建读工具 worker 侧执行）：
+ * - 读文件、搜索、列目录（Pi 内建 read / grep / find / ls，**worker 侧**
+ *   执行，包加固围栏：realpath 界 + 逐段 lstat 拒符号链接 + 拒空字节，
+ *   违例 throw——见 delegate-run.ts 的 assertBrainReadPath）；
+ * - 数据源的只读工具（**主进程代执行**）：project_context_{search,read,
+ *   grep,read_lines}、各连接器的 search / fetch。
  *
  * 不在清单内（显式排除，M9：use_tool / load_tools 必须显式断言）：
  * - 换脑工具本身（delegate）、use_tool、load_tools（防嵌套/防递归，
@@ -25,7 +26,7 @@
  * registered 列表。
  */
 
-// Pi 内建只读工具（worker 内创建临时会话时通过代理层转发到主进程执行）。
+// Pi 内建只读工具（r5：worker 侧执行，带加固围栏；复判认裸名）。
 export const DELEGATE_BUILTIN_READ_TOOLS = ['read', 'grep', 'find', 'ls'] as const;
 
 // 数据源只读工具（主进程代执行）。

@@ -491,6 +491,11 @@ export abstract class BaseAgent implements AgentBackend {
    */
   onDelegateToolRequest: ((req: { delegateId: string; requestId: string; toolName: string; args: Record<string, unknown> }) => Promise<{ content: string; isError: boolean }>) | null = null;
   /**
+   * POO-533（审查阻塞 8）：迟到的 delegate_result（run 已超时/取消结算）
+   * 补记账钩子——会话层把它 stamp 到协调器的 recordLateResult，用量不丢。
+   */
+  onDelegateLateResult: ((runId: string, result: { usage?: import('./delegate/contract.ts').DelegateUsage; model?: string }) => void) | null = null;
+  /**
    * POO-196: host-injected per-call re-authorized project context facade
    * factory (from {@link BackendConfig.getProjectContext}). server-core owns
    * the HandlerDeps; shared backends only see this factory and never import
@@ -1907,18 +1912,31 @@ ${formattedMessages}
   /**
    * Pre-execute a call_llm request: resolve attachments, validate model, run query.
    * Shared across all backends. Codex overrides validateCallLlmModel() for provider filtering.
+   *
+   * POO-533（审查高 9）：`options.resolveTierModel` 由 PiAgent 在「至少一档
+   * 已配置」时注入——档位解析把具体型号填进 request.model；返回的
+   * `queryOptions` 携带 strictModel（worker 不回退）与思考档位（BD-07）。
+   * 未注入（两档都没配 / 旗标未武装）时行为与升级前逐字节一致。
    */
-  protected async preExecuteCallLlm(input: Record<string, unknown>): Promise<LLMQueryResult> {
+  protected async preExecuteCallLlm(input: Record<string, unknown>, options?: {
+    resolveTierModel?: (request: LLMQueryRequest) => { request: LLMQueryRequest; queryOptions?: LLMQueryOptions };
+  }): Promise<LLMQueryResult> {
     // POO-205 C5: call_llm payload spill goes to the session's ACTUAL store
     // directory (project store for project sessions).
     const sessionPath = this.resolveSessionDir()
       ?? this.sessionStorage.getSessionPath(this.config.workspace.rootPath, this._sessionId);
-    const request = await buildCallLlmRequest(input, {
+    let request = await buildCallLlmRequest(input, {
       backendName: this.backendName,
       sessionPath,
       validateModel: this.validateCallLlmModel?.bind(this),
     });
-    return this.queryLlm(request);
+    let queryOptions: LLMQueryOptions | undefined;
+    if (options?.resolveTierModel) {
+      const resolved = options.resolveTierModel(request);
+      request = resolved.request;
+      queryOptions = resolved.queryOptions;
+    }
+    return this.queryLlm(request, queryOptions);
   }
 
   /**

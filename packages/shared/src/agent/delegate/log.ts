@@ -169,7 +169,13 @@ export function toAttachmentEntry(entry: DelegateLogEntry, redact: (text: string
   if (entry.sessionId !== undefined) out.sessionId = redact(entry.sessionId);
   if (entry.turnId !== undefined) out.turnId = redact(entry.turnId);
   if (entry.batchId !== undefined) out.batchId = redact(entry.batchId);
-  if (entry.item !== undefined) out.item = entry.item;
+  if (entry.item !== undefined) {
+    out.item = {
+      ...entry.item,
+      // 中项（审查 15）：自由文本字段过脱敏。
+      ...(entry.item.label !== undefined ? { label: redact(entry.item.label) } : {}),
+    };
+  }
   if (entry.title !== undefined) out.title = redact(entry.title);
   if (entry.tierRequested !== undefined) out.tierRequested = entry.tierRequested;
   if (entry.modelRequested !== undefined) out.modelRequested = entry.modelRequested;
@@ -181,7 +187,13 @@ export function toAttachmentEntry(entry: DelegateLogEntry, redact: (text: string
   if (entry.cost !== undefined) out.cost = entry.cost;
   if (entry.pricingEstimated !== undefined) out.pricingEstimated = entry.pricingEstimated;
   if (entry.requestIds !== undefined) out.requestIds = entry.requestIds.map(redact);
-  if (entry.progress !== undefined) out.progress = entry.progress;
+  if (entry.progress !== undefined) {
+    out.progress = {
+      ...entry.progress,
+      // 中项（审查 15）：lastItem 是自由文本，过脱敏。
+      ...(entry.progress.lastItem !== undefined ? { lastItem: redact(entry.progress.lastItem) } : {}),
+    };
+  }
   if (entry.evidenceCount !== undefined) out.evidenceCount = entry.evidenceCount;
   if (entry.uncertainCount !== undefined) out.uncertainCount = entry.uncertainCount;
   if (entry.durationMs !== undefined) out.durationMs = entry.durationMs;
@@ -262,4 +274,57 @@ export function getRecentDelegateLogEntriesForFeedback(): DelegateLogEntry[] {
 /** 测试专用：清空近环。 */
 export function resetDelegateFeedbackRingForTests(): void {
   delegateFeedbackRing = [];
+}
+
+// ============================================================
+// 磁盘数据源（审查高 11：反馈附件改读 delegate-log.jsonl）
+// ============================================================
+
+/**
+ * 进程内环形缓冲重启即空——RC-02 的崩溃场景恰恰最常见。会话打开时
+ * SessionManager 登记本会话的 delegate-log.jsonl 路径；反馈装配时**直接
+ * 读盘**（每个文件取尾部若干行，按 startedAt 合并，cap 在条数上限）。
+ * 路径登记是进程内的，但路径本身在会话每次打开时重新登记——崩溃后重启、
+ * 重新打开会话，磁盘数据源即恢复。
+ */
+const DELEGATE_LOG_PATHS_MAX = 200;
+const delegateLogPaths = new Set<string>();
+
+export function registerDelegateLogPathForFeedback(path: string): void {
+  delegateLogPaths.add(path);
+  if (delegateLogPaths.size > DELEGATE_LOG_PATHS_MAX) {
+    const first = delegateLogPaths.values().next().value;
+    if (first !== undefined) delegateLogPaths.delete(first);
+  }
+}
+
+/** 测试专用：清空路径登记。 */
+export function resetDelegateLogPathsForTests(): void {
+  delegateLogPaths.clear();
+}
+
+/**
+ * 读已登记 delegate-log.jsonl 的尾部（每个文件最后 maxPerFile 条），按
+ * startedAt 升序合并（旧→新，与单文件顺序一致）。坏行跳过；读盘失败
+ * 跳过该文件（附件装配不能因单个文件读不到而失败）。
+ */
+export async function readRecentDelegateLogEntriesFromDisk(maxPerFile = DELEGATE_ATTACHMENT_MAX_ENTRIES): Promise<DelegateLogEntry[]> {
+  const merged: DelegateLogEntry[] = [];
+  // 延迟 import：保持本模块可被无 fs 环境的纯消费方加载（契约模块不依赖
+  // node:fs，磁盘读取只在反馈装配处发生）。
+  const { readFileSync } = await import('node:fs');
+  for (const path of delegateLogPaths) {
+    try {
+      const content = readFileSync(path, 'utf8');
+      const lines = content.split('\n').filter(line => line.trim().length > 0);
+      for (const line of lines.slice(-maxPerFile)) {
+        const entry = parseDelegateLogLine(line);
+        if (entry) merged.push(entry);
+      }
+    } catch {
+      // 文件不存在 / 读失败：跳过。
+    }
+  }
+  merged.sort((a, b) => a.startedAt - b.startedAt);
+  return merged;
 }

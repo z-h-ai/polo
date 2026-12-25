@@ -8,8 +8,10 @@
  *   （queueWaitMs 上限，超时按 timed_out / queue_timeout 交回）。
  * - 工具代执行：脑子发来的 `delegate_tool_request` 按白名单复判一次
  *   （防御纵深），经 {@link DelegateCoordinatorDeps.executeBrainTool} 在主
- *   进程执行（权限判定与读围栏只有一处），并以规范化的 toolUseId
+ *   进程执行（数据源工具的权限判定与读围栏一处；内建读工具 worker 侧带
+ *   自己的加固围栏，r5），并以规范化的 toolUseId
  *   `${parentToolUseId}::${delegateId}::${rawToolCallId}` 发子活动事件。
+ *   不存在/已结算的 delegate 的请求一律拒（审查中项 14）。
  * - 子活动事件只经 {@link DelegateCoordinatorDeps.enqueueSubactivityEvent}
  *   （B1 接缝 → agent 事件队列 → processEvent 落盘）。**绝不直调 sendEvent**。
  * - 记录：每次换脑一条 delegate-log.jsonl（含档位、实际型号、花费——这些
@@ -75,6 +77,12 @@ export interface DelegateDispatchContext {
   parentToolUseId: string;
   /** 套用的权限模式（只紧不松；只读白名单下仅用于代执行判定）。 */
   permissionMode?: string;
+  /**
+   * 审查高 10：主进程为每轮生成的批次标识（X-Polo-Delegate-Batch 的键，
+   * RC-03 网关按轮汇总）。同一回合内的一批 delegate 共享一个标识；缺省
+   * 由协调器按回合生成。
+   */
+  batchId?: string;
 }
 
 export interface DelegateCoordinatorDeps {
@@ -117,13 +125,22 @@ export interface DelegateCoordinator {
   dispatch(input: unknown, ctx: DelegateDispatchContext): Promise<DelegateToolResult>;
   /**
    * 脑子的工具代执行入口（worker 的 delegate_tool_request 经 agent 路由到
-   * 这里）。白名单复判 + 子活动事件 + 非交互执行（PM-02）。
+   * 这里）。白名单复判 + 子活动事件 + 非交互执行（PM-02）；不存在/已结算
+   * 的 delegate 一律拒（审查中项 14）。
    */
   handleToolRequest(req: { delegateId: string; requestId: string; toolName: string; args: Record<string, unknown> }, ctx: DelegateDispatchContext): Promise<{ content: string; isError: boolean }>;
-  /** 取消一个在途脑子（cancel reason 只进内部记录）。 */
+  /** 取消一个在途脑子（cancel reason 只进内部记录）。排队中的也取消。 */
   cancel(runId: string, reason: string): void;
-  /** 取消全部在途脑子（用户停止 / 关窗 / 断网等出口）。 */
+  /** 取消全部在途与排队中的脑子（用户停止 / 关窗 / 断网等出口）。 */
   cancelAll(reason: string): void;
+  /** worker 崩溃：在途与排队中的派发全部按失败结算（FR-14、阻塞 7）。 */
+  failAllQueuedAndRunning(reason: string): void;
+  /** 阻塞 8：迟到的 delegate_result 补记账（用量进回合预算）。 */
+  recordLateResult(runId: string, result: { usage?: DelegateUsage; model?: string }): void;
+  /** 阻塞 3：预算按回合并——回合开始时重置并注入主人本轮花费的活读。 */
+  resetTurnBudget(getMainSpendSoFar?: () => number): void;
+  /** 当前策略（调用方判断策略是否变化）。 */
+  policy(): ResolvedDelegatePolicy | undefined;
   /** 在途数量（并发占用）。 */
   inFlightCount(): number;
 }
@@ -133,6 +150,7 @@ const PLACEHOLDER_RUN = { placeholder: true } as unknown as PendingRun;
 
 interface PendingRun {
   runId: string;
+  sessionId: string;
   parentToolUseId: string;
   turnId: string;
   tier: DelegateTier;
@@ -153,6 +171,16 @@ interface PendingRun {
   timeoutTimer: ReturnType<typeof setTimeout> | null;
 }
 
+/** 排队中的派发（阻塞 7：排队者必须在取消/崩溃范围内）。 */
+interface QueuedDispatch {
+  runId: string;
+  timer: ReturnType<typeof setTimeout>;
+  settled: boolean;
+  /** acquired=true 放行启动；acquired=false + settledResult=取消/崩溃的
+   *  预结算交回（dispatch 直接返回，不再走 queue_timeout 分支）。 */
+  resolveSlot: (acquired: boolean, settledResult?: DelegateToolResult) => void;
+}
+
 // ============================================================
 // 工厂
 // ============================================================
@@ -160,13 +188,23 @@ interface PendingRun {
 export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): DelegateCoordinator {
   const params: DelegateRuntimeParams = deps.params ?? { ...DELEGATE_RUNTIME_DEFAULTS };
   const inFlight = new Map<string, PendingRun>();
-  const waiters: Array<() => void> = [];
+  const queued = new Map<string, QueuedDispatch>();
+  /** 阻塞 7：取消/崩溃的排队者的预结算交回（dispatch 醒来直接返回）。 */
+  const queuedSettledResults = new Map<string, DelegateToolResult>();
+  const settledRuns = new Map<string, PendingRun>();
+  /** 主人本轮花费的基线（回合开始时的 session costUsd 快照）。 */
+  let mainSpendBaseline = 0;
+  /** 主人本轮真实花费的活读（SessionManager 注入；缺省恒 0）。 */
+  let readMainSpendSoFar: (() => number) | null = null;
 
   /**
    * Synchronous slot RESERVATION (a placeholder inFlight entry keyed by the
    * run id): three dispatches issued in the same tick must not all pass the
    * gate just because the earlier runs have not started their async bodies
    * yet (FR-21). Release deletes the placeholder.
+   *
+   * 阻塞 7：排队者登记进 `queued`——cancel/cancelAll/worker 崩溃都会把它们
+   * 一并结算，绝不留下「醒来再启动」的链。
    */
   function reserveSlot(runId: string): Promise<boolean> {
     if (inFlight.size < params.maxConcurrent) {
@@ -174,22 +212,43 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
       return Promise.resolve(true);
     }
     return new Promise((resolve) => {
-      const timer = setTimeout(() => {
-        const idx = waiters.indexOf(wake);
-        if (idx >= 0) waiters.splice(idx, 1);
-        resolve(false);
-      }, params.queueWaitMs);
-      const wake = () => {
-        clearTimeout(timer);
-        resolve(inFlight.size < params.maxConcurrent);
+      let resolved = false;
+      const entry: QueuedDispatch = {
+        runId,
+        timer: null as unknown as ReturnType<typeof setTimeout>,
+        settled: false,
+        resolveSlot: (acquired: boolean, settledResult?: DelegateToolResult) => {
+          // 独立的 resolved 守卫：cancel/崩溃路径先置 settled 再调用这里，
+          // 守卫只防 double-resolve，不被 settled 击穿（死锁根因）。
+          if (resolved) return;
+          resolved = true;
+          entry.settled = true;
+          queued.delete(runId);
+          if (entry.timer) clearTimeout(entry.timer);
+          resolve(acquired);
+          // 阻塞 7：取消/崩溃的排队者带着预结算交回——dispatch 直接返回
+          // 该结果，绝不落到 queue_timeout 分支或链式启动。
+          if (settledResult !== undefined) {
+            queuedSettledResults.set(runId, settledResult);
+          }
+        },
       };
-      waiters.push(wake);
+      entry.timer = setTimeout(() => {
+        entry.resolveSlot(false);
+      }, params.queueWaitMs);
+      queued.set(runId, entry);
     });
   }
 
   function releaseSlot(): void {
-    const next = waiters.shift();
-    if (next) next();
+    for (const [, entry] of queued) {
+      if (!entry.settled) {
+        // 唤醒一个排队者；若槽位仍不可用（占位未释放的瞬间），dispatch 的
+        // 槽后复判会把它拒回。
+        entry.resolveSlot(inFlight.size < params.maxConcurrent);
+        return;
+      }
+    }
   }
 
   function normalizeToolUseId(parentToolUseId: string, delegateId: string, rawToolCallId: string): string {
@@ -198,6 +257,14 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
 
   async function handleToolRequest(req: { delegateId: string; requestId: string; toolName: string; args: Record<string, unknown> }, ctx: DelegateDispatchContext): Promise<{ content: string; isError: boolean }> {
     const run = inFlight.get(req.delegateId);
+    // 中项（审查 14）：不存在或已结算的 delegate 一律拒——`::no-such-
+    // delegate::` 这类迟到/伪造的请求绝不能照常执行。
+    if (!run || run === PLACEHOLDER_RUN || run.settled) {
+      return {
+        content: `Delegate tool request denied: no active delegate run "${req.delegateId}" (unknown, cancelled or already settled).`,
+        isError: true,
+      };
+    }
     const parentToolUseId = run?.parentToolUseId ?? ctx.parentToolUseId;
     const turnId = run?.turnId ?? ctx.turnId;
     // 防御纵深：按同一白名单复判一次（FR-19 的结构保证之外的第二道门）。
@@ -254,12 +321,23 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
     return result;
   }
 
-  /** 脑子的结构化交回文本 → 结论/出处/拿不准（容错；非 JSON 时整段当结论）。 */
+  /** evidence / uncertain 的截断上限（审查低项：交回字段也要封顶）。 */
+  const EVIDENCE_MAX_ITEMS = 50;
+  const EVIDENCE_FIELD_MAX_CHARS = 2_000;
+  const UNCERTAIN_MAX_ITEMS = 50;
+  const UNCERTAIN_ITEM_MAX_CHARS = 500;
+
+  /**
+   * 脑子的结构化交回文本 → 结论/出处/拿不准（容错；非 JSON 时整段当结论）。
+   * 阻塞 4：同时读脑子的自报 status（partial 可达，FR-16）；done < total
+   * 时交回降级为 partial。
+   */
   function extractStructured(text: string, outputSchema: Record<string, unknown> | undefined): {
     conclusion: string;
     evidence: Array<{ source: string; quote?: string; locator?: string }>;
     uncertain: string[];
     progress?: { done: number; total: number; lastItem?: string };
+    selfReportedStatus?: 'completed' | 'partial' | 'no_output';
   } {
     const trimmed = text.trim();
     if (!trimmed) return { conclusion: '', evidence: [], uncertain: [] };
@@ -275,13 +353,20 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
       const evidenceRaw = Array.isArray(parsed.evidence) ? parsed.evidence : [];
       const evidence = evidenceRaw
         .filter((e): e is Record<string, unknown> => typeof e === 'object' && e !== null && typeof (e as Record<string, unknown>).source === 'string')
+        .slice(0, EVIDENCE_MAX_ITEMS)
         .map((e) => {
-          const item: { source: string; quote?: string; locator?: string } = { source: String((e as Record<string, unknown>).source) };
-          if (typeof (e as Record<string, unknown>).quote === 'string') item.quote = String((e as Record<string, unknown>).quote);
-          if (typeof (e as Record<string, unknown>).locator === 'string') item.locator = String((e as Record<string, unknown>).locator);
+          const clip = (v: unknown) => typeof v === 'string' ? v.slice(0, EVIDENCE_FIELD_MAX_CHARS) : undefined;
+          const item: { source: string; quote?: string; locator?: string } = { source: String((e as Record<string, unknown>).source).slice(0, EVIDENCE_FIELD_MAX_CHARS) };
+          const quote = clip((e as Record<string, unknown>).quote);
+          const locator = clip((e as Record<string, unknown>).locator);
+          if (quote !== undefined) item.quote = quote;
+          if (locator !== undefined) item.locator = locator;
           return item;
         });
-      const uncertain = Array.isArray(parsed.uncertain) ? parsed.uncertain.filter((u): u is string => typeof u === 'string') : [];
+      const uncertain = (Array.isArray(parsed.uncertain) ? parsed.uncertain : [])
+        .filter((u): u is string => typeof u === 'string')
+        .slice(0, UNCERTAIN_MAX_ITEMS)
+        .map(u => u.slice(0, UNCERTAIN_ITEM_MAX_CHARS));
       const progressRaw = typeof parsed.progress === 'object' && parsed.progress !== null ? parsed.progress as Record<string, unknown> : undefined;
       const progress = progressRaw && typeof progressRaw.done === 'number' && typeof progressRaw.total === 'number'
         ? {
@@ -290,7 +375,10 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
             ...(typeof progressRaw.lastItem === 'string' ? { lastItem: progressRaw.lastItem } : {}),
           }
         : undefined;
-      return { conclusion, evidence, uncertain, ...(progress ? { progress } : {}) };
+      const selfReportedStatus = parsed.status === 'completed' || parsed.status === 'partial' || parsed.status === 'no_output'
+        ? parsed.status
+        : undefined;
+      return { conclusion, evidence, uncertain, ...(progress ? { progress } : {}), ...(selfReportedStatus ? { selfReportedStatus } : {}) };
     } catch {
       // JSON 解析失败：整段当结论（不丢弃脑子的产出）。
       return { conclusion: trimmed, evidence: [], uncertain: [] };
@@ -307,7 +395,57 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
     return truncated;
   }
 
-  /** 结算恰好一次：写日志（终态）、释放并发槽、记账、resolve 派发。 */
+  /**
+   * 记账：用量 × 单价（单价缺失按最高价、标 estimated），累进回合预算。
+   * 阻塞 8：超时结算后迟到的用量也走这里补记账（recordLateResult）。
+   */
+  function applyUsageToBudget(usage: DelegateUsage, modelActual?: string): {
+    pricingEstimated: boolean;
+    cost: DelegateLogEntry['cost'];
+  } {
+    const pricing = (deps.policy && modelActual ? getModelPricing(deps.policy, modelActual) : undefined)
+      ?? getHighestPricing(deps.policy);
+    const estimate = estimateCost(usage, pricing);
+    deps.budget.delegateSpendSoFar += estimate.cost;
+    deps.budget.delegateTokensSoFar += estimate.totalTokens;
+    return {
+      pricingEstimated: estimate.estimated,
+      cost: {
+        ...(estimate.estimated ? {} : {
+          input: ((usage.inputTokens ?? 0) * (pricing?.input ?? 0)) / 1_000_000,
+          output: ((usage.outputTokens ?? 0) * (pricing?.output ?? 0)) / 1_000_000,
+        }),
+        total: estimate.cost,
+      },
+    };
+  }
+
+  /**
+   * 花费闸判定（阻塞 3）：预算状态按回合并——
+   * - `mainSpendSoFar` 是「主人本轮真实花费」（回合开始时的 costUsd 基线
+   *   到现在的增量，`readMainSpendSoFar` 由 SessionManager 注入）；
+   * - `inFlightCount` 取当前真实在途（含本轮已预留）；
+   * - 地板值与预留量的关系修正：地板至少能容下 maxConcurrent 个在途预留，
+   *   回合初 maxConcurrent 个并发同时通过（P9/P10）；单消息大批量（P4）靠
+   *   「拿到槽位后复判」拦截——先到先得闸门，随真实用量累积收紧。
+   */
+  function judgeTurnBudget(tier: DelegateTier): { allowed: true } | { allowed: false; message: string } {
+    deps.budget.inFlightCount = inFlight.size;
+    const liveMainSpend = Math.max(0, (readMainSpendSoFar?.() ?? 0) - mainSpendBaseline);
+    deps.budget.mainSpendSoFar = liveMainSpend;
+    return judgeBudgetGate({
+      state: deps.budget,
+      policy: deps.policy,
+      params,
+      tier,
+    });
+  }
+
+  /**
+   * 结算恰好一次：写日志（终态）、释放并发槽、记账、resolve 派发。
+   * `release`（中项 13）：排队超时的结算**没有占用过槽位**，不能提前唤醒
+   * 下一个排队者（它的额度等待只过了一半）。
+   */
   function settleRun(run: PendingRun, result: DelegateToolResult, extra: {
     usage?: DelegateUsage;
     modelActual?: string;
@@ -316,36 +454,32 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
     progress?: { done: number; total: number; lastItem?: string };
     evidenceCount?: number;
     uncertainCount?: number;
+    sessionId?: string;
+    release?: boolean;
   }): void {
     if (run.settled) return;
     run.settled = true;
     if (run.timeoutTimer) clearTimeout(run.timeoutTimer);
-    inFlight.delete(run.runId);
-    releaseSlot();
+    if (inFlight.get(run.runId) === run) inFlight.delete(run.runId);
+    // 阻塞 8：登记已结算的 run——迟到的 delegate_result（用量在结算后才到）
+    // 仍要补记账。保留到进程尾（键数量有限：每回合至多几十个）。
+    settledRuns.set(run.runId, run);
+    if (extra.release !== false) releaseSlot();
 
     const durationMs = Math.max(0, deps.now() - run.startedAt);
     // 记账：用量 × 单价（单价缺失按最高价、标 estimated）。
     let cost: DelegateLogEntry['cost'];
     let pricingEstimated: boolean | undefined;
     if (extra.usage) {
-      const pricing = (deps.policy && extra.modelActual ? getModelPricing(deps.policy, extra.modelActual) : undefined)
-        ?? getHighestPricing(deps.policy);
-      const estimate = estimateCost(extra.usage, pricing);
-      pricingEstimated = estimate.estimated;
-      deps.budget.delegateSpendSoFar += estimate.cost;
-      deps.budget.delegateTokensSoFar += estimate.totalTokens;
-      cost = {
-        ...(estimate.estimated ? {} : {
-          input: ((extra.usage.inputTokens ?? 0) * (pricing?.input ?? 0)) / 1_000_000,
-          output: ((extra.usage.outputTokens ?? 0) * (pricing?.output ?? 0)) / 1_000_000,
-        }),
-        total: estimate.cost,
-      };
+      const applied = applyUsageToBudget(extra.usage, extra.modelActual);
+      pricingEstimated = applied.pricingEstimated;
+      cost = applied.cost;
     }
     const statusForLog = (result.ok ? result.result.status : 'failed') as string;
     const entry: DelegateLogEntry = {
       v: 1,
       delegateId: run.runId,
+      sessionId: extra.sessionId ?? run.sessionId,
       parentToolUseId: run.parentToolUseId,
       turnId: run.turnId,
       kind: 'delegate',
@@ -373,6 +507,47 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
     deps.appendLog(entry);
     deps.emitDiagEvent?.({ status: 'settled', tier: run.tierResolved, ...(extra.failure ? { code: extra.failure.code } : {}) });
     run.resolve(result);
+  }
+
+  /**
+   * 阻塞 7：结算一个**排队中**的派发——它从未占用槽位、没起过脑子，直接
+   * 落终态并释放等待（绝不链式启动）。`code` 缺省 cancelled_by_user，worker
+   * 崩溃路径传 model_error。
+   */
+  function settleQueuedRun(entry: QueuedDispatch, reason: string, code: 'cancelled_by_user' | 'model_error' = 'cancelled_by_user'): void {
+    if (entry.settled) return;
+    entry.settled = true;
+    queued.delete(entry.runId);
+    if (entry.timer) clearTimeout(entry.timer);
+    const failure = { code, message: code === 'model_error' ? reason : `Delegate cancelled while queued: ${reason}` };
+    const settledResult: DelegateToolResult = {
+      ok: true,
+      result: {
+        status: code === 'model_error' ? 'failed' : 'cancelled',
+        progress: { done: 0, total: 1 },
+        conclusion: '',
+        evidence: [],
+        uncertain: [],
+        failure,
+      },
+    };
+    entry.resolveSlot(false, settledResult); // 不启动（acquired=false + 预结算交回）
+    const logEntry: DelegateLogEntry = {
+      v: 1,
+      delegateId: entry.runId,
+      kind: 'delegate',
+      tierRequested: 'runner',
+      tierResolved: 'runner',
+      upgrade: false,
+      status: code === 'model_error' ? 'failed' : 'cancelled',
+      progress: { done: 0, total: 1 },
+      returnSummary: '',
+      startedAt: deps.now(),
+      durationMs: 0,
+      failure,
+    };
+    deps.appendLog(logEntry);
+    deps.emitDiagEvent?.({ status: 'settled', code: failure.code });
   }
 
   function settleCancelled(run: PendingRun, reason: string): void {
@@ -434,30 +609,32 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
         };
       }
 
-      // 4. 花费闸（R2：触发后批量拒绝；核对保留在 pre-deliver 编排层处理）。
-      deps.budget.inFlightCount = inFlight.size;
-      const gate = judgeBudgetGate({
-        state: deps.budget,
-        policy: deps.policy,
-        params,
-        tier: resolution.tier,
-      });
-      if (!gate.allowed) {
+      // 4. 花费闸——快速前置检查（排队前的廉价拒绝；权威判定在拿到槽位
+      // 之后，见下）。R2：触发后批量拒绝；核对保留在 pre-deliver 编排层。
+      const earlyGate = judgeTurnBudget(resolution.tier);
+      if (!earlyGate.allowed) {
         deps.emitDiagEvent?.({ status: 'rejected', tier: resolution.tier, code: 'budget_exceeded' });
         return {
           ok: false,
-          error: { code: 'budget_exceeded', message: gate.message },
+          error: { code: 'budget_exceeded', message: earlyGate.message },
         };
       }
 
       // 5. 排队（FR-21：上限只在协调器；SDK 不限流）。同步占位，见
-      // reserveSlot。
+      // reserveSlot。排队者已登记进 queued（阻塞 7 的取消/崩溃范围）。
       const runId = `delegate-${startedAt}-${Math.random().toString(36).slice(2, 8)}`;
       const acquired = await reserveSlot(runId);
+      // 阻塞 7：排队期间被取消/崩溃结算的派发——直接返回预结算交回。
+      const queuedSettled = queuedSettledResults.get(runId);
+      if (queuedSettled !== undefined) {
+        queuedSettledResults.delete(runId);
+        return queuedSettled;
+      }
       if (!acquired) {
         // 排队超时按 timed_out / queue_timeout 交回（脑子没启动）。
         const run: PendingRun = {
           runId,
+          sessionId: ctx.sessionId,
           parentToolUseId: ctx.parentToolUseId,
           turnId: ctx.turnId,
           tier: resolution.tier,
@@ -491,13 +668,21 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
             uncertain: [],
             failure,
           },
-        }, { failure, progress: { done: 0, total: run.total } });
+        }, {
+          failure,
+          progress: { done: 0, total: run.total },
+          sessionId: ctx.sessionId,
+          // 中项（审查 13）：排队超时没占用过槽位，不能提前唤醒下一个
+          // 排队者（它的等待只过了一半）。
+          release: false,
+        });
         return promise;
       }
 
       // 6. 起脑子。
       const run: PendingRun = {
         runId,
+        sessionId: ctx.sessionId,
         parentToolUseId: ctx.parentToolUseId,
         turnId: ctx.turnId,
         tier: resolution.tier,
@@ -521,6 +706,20 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
         run.resolve = resolve;
       });
       inFlight.set(runId, run);
+
+      // 4b. 花费闸——权威复判（阻塞 3）：拿到槽位后、起脑子前。单消息大批
+      // 量（P4）在这里被拦：先到先得，随真实用量与在途预留收紧；核对保留
+      // 在 pre-deliver 编排层（R2）。
+      const postGate = judgeTurnBudget(resolution.tier);
+      if (!postGate.allowed) {
+        deps.emitDiagEvent?.({ status: 'rejected', tier: resolution.tier, code: 'budget_exceeded' });
+        const failure: { code: string; message: string } = { code: 'budget_exceeded', message: postGate.message };
+        settleRun(run, {
+          ok: false,
+          error: { code: 'budget_exceeded', message: postGate.message },
+        }, { failure, sessionId: ctx.sessionId, release: true });
+        return dispatchPromise;
+      }
       deps.emitDiagEvent?.({ status: 'started', tier: resolution.tier });
 
       const request: DelegateRunRequest = {
@@ -530,11 +729,18 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
         modelId: resolution.modelId,
         ...(input.outputSchema !== undefined ? { outputSchema: input.outputSchema } : {}),
         maxRunMs: params.maxRunMs,
+        // 审查高 10：回合级批次标识（SessionManager 注入；X-Polo-Delegate-
+        // Batch 真实发出，RC-03 的键）。
+        batchId: ctx.batchId ?? input.item?.batchId,
       };
 
       // 单个脑子最长时长（工具执行期间计时，不落在任何回合级计时器内，FR-24）。
       run.timeoutTimer = setTimeout(() => {
         if (run.settled) return;
+        // 阻塞 8：超时结算同时发 delegate_cancel（signal 触发 →
+        // sendDelegateRun 的监听器向 worker 发取消），迟到的 delegate_result
+        // 由 recordLateResult 补记账。
+        try { run.controller.abort(); } catch { /* already aborted */ }
         const failure: { code: import('@polo-ai/shared/agent/delegate/contract').DelegateFailureCode; message: string } = { code: 'run_timeout', message: `Delegate run exceeded ${params.maxRunMs} ms.` };
         settleRun(run, {
           ok: true,
@@ -546,7 +752,7 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
             uncertain: [],
             failure,
           },
-        }, { failure });
+        }, { failure, sessionId: ctx.sessionId });
       }, params.maxRunMs);
 
       void (async () => {
@@ -579,16 +785,29 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
           }, { failure });
           return;
         }
-        if (run.settled) return; // 已被取消结算（cancelled）
+        if (run.settled) return; // 已被取消结算（cancelled）——迟到交回由 recordLateResult 补记账
         const structured = extractStructured(outcome.text ?? '', input.outputSchema);
+        // 阻塞 4：partial 可达（FR-16）——worker 报 partial，或 done < total
+        // 时降级；no_output 自报同样尊重。
+        const effectiveStatus: DelegateStatus = outcome.status === 'completed'
+          ? (structured.selfReportedStatus === 'partial' || structured.selfReportedStatus === 'no_output'
+            ? structured.selfReportedStatus
+            : structured.progress && structured.progress.total > 0 && structured.progress.done < structured.progress.total
+              ? 'partial'
+              : 'completed')
+          : outcome.status;
         const runResult: Extract<DelegateToolResult, { ok: true }>['result'] = {
-          status: outcome.status,
-          progress: structured.progress ?? { done: outcome.status === 'completed' ? run.total : 0, total: run.total },
+          status: effectiveStatus,
+          progress: structured.progress ?? { done: effectiveStatus === 'completed' ? run.total : 0, total: run.total },
           conclusion: structured.conclusion,
           evidence: structured.evidence,
           uncertain: structured.uncertain,
-          ...(outcome.status !== 'completed' && outcome.failure
-            ? { failure: { code: outcome.failure.code as Extract<DelegateToolResult, { ok: true }>['result']['failure'] extends { code: infer C } ? C : never, message: outcome.failure.message } }
+          ...(effectiveStatus !== 'completed'
+            ? {
+                failure: outcome.failure
+                  ? { code: outcome.failure.code as import('@polo-ai/shared/agent/delegate/contract').DelegateFailureCode, message: outcome.failure.message }
+                  : { code: effectiveStatus === 'partial' ? 'no_progress' : effectiveStatus === 'no_output' ? 'no_progress' : 'model_error', message: `delegate reported ${effectiveStatus}` },
+              }
             : {}),
         };
         const finalResult: DelegateToolResult = { ok: true, result: truncateResult(runResult) };
@@ -599,6 +818,7 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
           evidenceCount: structured.evidence.length,
           uncertainCount: structured.uncertain.length,
           returnSummary: summarizeForLog(structured.conclusion, DELEGATE_RETURN_SUMMARY_CHARS),
+          sessionId: ctx.sessionId,
           ...(outcome.failure ? { failure: outcome.failure } : {}),
         });
       })();
@@ -607,16 +827,70 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
     },
 
     cancel(runId: string, reason: string): void {
+      const queuedEntry = queued.get(runId);
+      if (queuedEntry && !queuedEntry.settled) {
+        // 阻塞 7：排队中的派发直接结算为 cancelled——不唤醒、不链式启动。
+        settleQueuedRun(queuedEntry, reason);
+        return;
+      }
       const run = inFlight.get(runId);
-      if (!run) return;
+      if (!run || run === PLACEHOLDER_RUN) return;
       settleCancelled(run, reason);
     },
 
     cancelAll(reason: string): void {
+      // 阻塞 7：排队者一并取消（直接结算、释放等待、绝不链式启动）。
+      for (const entry of [...queued.values()]) {
+        if (!entry.settled) settleQueuedRun(entry, reason);
+      }
       for (const run of [...inFlight.values()]) {
-        settleCancelled(run, reason);
+        if (run !== PLACEHOLDER_RUN) settleCancelled(run, reason);
       }
     },
+
+    /** worker 崩溃：在途与排队中的派发全部按失败结算（FR-14、阻塞 7）。 */
+    failAllQueuedAndRunning(reason: string): void {
+      for (const entry of [...queued.values()]) {
+        if (!entry.settled) settleQueuedRun(entry, reason, 'model_error');
+      }
+      for (const run of [...inFlight.values()]) {
+        if (run === PLACEHOLDER_RUN || run.settled) continue;
+        const failure = { code: 'model_error' as const, message: reason };
+        settleRun(run, {
+          ok: true,
+          result: {
+            status: 'failed',
+            progress: { done: 0, total: run.total },
+            conclusion: '',
+            evidence: [],
+            uncertain: [],
+            failure,
+          },
+        }, { failure });
+      }
+    },
+
+    /**
+     * 阻塞 8：迟到的 delegate_result（run 已超时/取消结算）补记账——用量与
+     * 实际型号仍进回合预算，不丢计量。
+     */
+    recordLateResult(runId: string, result: { usage?: DelegateUsage; model?: string }): void {
+      const run = settledRuns.get(runId);
+      if (!run) return;
+      if (result.usage) applyUsageToBudget(result.usage, result.model);
+      deps.emitDiagEvent?.({ status: 'settled', tier: run.tierResolved, code: 'late_usage_recorded' });
+    },
+
+    /** 阻塞 3：预算按回合并——回合开始时重置并注入主人本轮花费的活读。 */
+    resetTurnBudget(getMainSpendSoFar?: () => number): void {
+      mainSpendBaseline = getMainSpendSoFar?.() ?? 0;
+      readMainSpendSoFar = getMainSpendSoFar ?? null;
+      deps.budget.delegateSpendSoFar = 0;
+      deps.budget.delegateTokensSoFar = 0;
+      deps.budget.inFlightCount = 0;
+    },
+
+    policy: () => deps.policy,
   };
 }
 

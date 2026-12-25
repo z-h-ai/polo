@@ -934,6 +934,12 @@ export interface AgentBackend {
   onDelegateToolRequest?: ((req: { delegateId: string; requestId: string; toolName: string; args: Record<string, unknown> }) => Promise<{ content: string; isError: boolean }>) | null;
 
   /**
+   * POO-533（审查阻塞 8）：迟到的 delegate_result 补记账钩子——会话层把它
+   * stamp 到协调器的 recordLateResult，超时后到达的用量不丢计量。
+   */
+  onDelegateLateResult?: ((runId: string, result: { usage?: import('../delegate/contract').DelegateUsage; model?: string }) => void) | null;
+
+  /**
    * POO-486 P1-4: per-turn capability flags, ONE PER CONNECTOR FAMILY (the
    * Feishu trio / folder trio / DingTalk pair / WeCom pair). Set by the
    * session layer before each turn — a family's tools are visible ONLY on

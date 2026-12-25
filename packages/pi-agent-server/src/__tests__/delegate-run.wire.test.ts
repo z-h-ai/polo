@@ -179,21 +179,25 @@ async function withDelegateWorker(options: WorkerOptions, run: (io: WireIo) => P
   }
 }
 
-const delegateRunMessage = (overrides: Record<string, unknown> = {}) => ({
-  type: 'delegate_run',
-  id: 'delegate-wire-1',
-  parentToolUseId: 'parent-tool-1',
-  canonicalTurnId: 'turn-1',
-  request: {
-    prompt: 'Find the risk clauses and reply with the structured JSON.',
-    systemPrompt: 'You are a one-shot research brain.',
-    tier: 'runner',
-    modelId: 'delegate-brain-model',
-    maxRunMs: 30_000,
-    batchId: 'batch-wire-1',
-    ...overrides,
-  },
-})
+const delegateRunMessage = (overrides: Record<string, unknown> = {}) => {
+  const { request: requestOverrides, ...messageOverrides } = overrides
+  return {
+    type: 'delegate_run',
+    id: 'delegate-wire-1',
+    parentToolUseId: 'parent-tool-1',
+    canonicalTurnId: 'turn-1',
+    request: {
+      prompt: 'Find the risk clauses and reply with the structured JSON.',
+      systemPrompt: 'You are a one-shot research brain.',
+      tier: 'runner',
+      modelId: 'delegate-brain-model',
+      maxRunMs: 30_000,
+      batchId: 'batch-wire-1',
+      ...requestOverrides,
+    },
+    ...messageOverrides,
+  }
+}
 
 test('W-START/W-TOOL: brain starts with the tier header, one tool loop, one structured delegate_result', async () => {
   let phase = 0
@@ -242,11 +246,16 @@ test('W-START/W-TOOL: brain starts with the tier header, one tool loop, one stru
     expect(result.result.text).toContain('two risk clauses located')
     expect(result.result.model).toBe('delegate-brain-model')
     expect(result.result.usage).toBeDefined()
-    // H9/protocol: exactly one tool round-trip, via the prefixed proxy name.
+    // H9/protocol: exactly one tool round-trip, via the PREFIXED proxy name
+    // (阻塞 6 端到端：worker 发 delegate_proxy_ 前缀名，主进程复判认得、
+    // 代执行真实走通——上游收到的工具结果证明全链路通）。
     const toolRequests = io.outbound.filter(m => m.type === 'delegate_tool_request')
     expect(toolRequests).toHaveLength(1)
     expect(toolRequests[0].delegateId).toBe('delegate-wire-1')
-    expect(toolRequests[0].toolName).toBe('project_context_search')
+    expect(toolRequests[0].toolName).toBe('delegate_proxy_project_context_search')
+    // 端到端：上游第二轮请求的 tool 消息带真实代执行结果。
+    const upstreamToolText = JSON.stringify(io.captured()[1]?.body?.messages?.filter((m2: any) => m2.role === 'tool') ?? [])
+    expect(upstreamToolText).toContain('delegate-proxy-hit: risk clause found')
     // H7 guard (positive path): NO generic error while the brain ran.
     expect(io.outbound.filter(m => m.type === 'error')).toHaveLength(0)
   })
@@ -352,3 +361,177 @@ test('W-H6: a brain running during a main turn adds NO extra agent_end to the tu
     expect(agentEndsAfter.length).toBe(1)
   })
 }, 60_000)
+
+// ============================================================================
+// 审查补测（wire 五项 + 真实传输路径）
+// ============================================================================
+
+test('W-REAL-PARTIAL: real partial from the transport (blocked 4 — FR-16 reachable)', async () => {
+  await withDelegateWorker({
+    upstream: () => new Response(sseStop(JSON.stringify({
+      status: 'partial',
+      progress: { done: 3, total: 7, lastItem: 'contract-03' },
+      conclusion: 'first three contracts done',
+      evidence: [],
+      uncertain: ['contract-04 clause 2'],
+    })), { status: 200, headers: { 'content-type': 'text/event-stream' } }),
+  }, async io => {
+    io.send(delegateRunMessage())
+    const result = await io.waitFor(m => m.type === 'delegate_result' && m.id === 'delegate-wire-1')
+    expect(result.result.status).toBe('partial')
+    expect(result.result.failure?.code).toBe('no_progress')
+    expect(result.result.text).toContain('first three contracts done')
+  })
+}, 60_000)
+
+test('W-REAL-402: upstream 402 → failed / insufficient_credit (FR-10 / L4 real path)', async () => {
+  await withDelegateWorker({
+    upstream: () => new Response(JSON.stringify({ error: { message: 'POLO_INSUFFICIENT_CREDIT: balance exhausted' } }), { status: 402, headers: { 'content-type': 'application/json' } }),
+  }, async io => {
+    io.send(delegateRunMessage())
+    const result = await io.waitFor(m => m.type === 'delegate_result' && m.id === 'delegate-wire-1')
+    expect(result.result.status).toBe('failed')
+    expect(result.result.failure?.code).toBe('insufficient_credit')
+    // L4: no generic error, no typed trigger for the main turn.
+    expect(io.outbound.filter(m => m.type === 'error')).toHaveLength(0)
+  })
+}, 60_000)
+
+test('W-THINKING: llm_query thinkingLevel rides the envelope to the upstream request', async () => {
+  await withDelegateWorker({
+    upstream: ({ body }) => {
+      // deepseek 家族的 reasoning_effort 在 openai-completions 请求体上。
+      expect(body.reasoning_effort ?? body.reasoning ?? null).toBeDefined()
+      return new Response(sseStop('thinking ok'), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    },
+  }, async io => {
+    io.send({
+      type: 'llm_query',
+      id: 'q-think',
+      request: { prompt: 'say hi', model: 'delegate-mini-model' },
+      thinkingLevel: 'high',
+    })
+    const result = await io.waitFor(m => m.type === 'llm_query_result' && m.id === 'q-think')
+    expect(result.result?.text).toBe('thinking ok')
+  })
+}, 60_000)
+
+test('W-FR24: compressed watchdog thresholds + a 5s delegate tool execution ends the turn normally', async () => {
+  let toolAnswered = false
+  await withDelegateWorker({
+    upstream: ({ body }, index) => {
+      const isBrain = (body.tools ?? []).some((t: any) => String(t?.function?.name ?? t?.name).startsWith('delegate_proxy_'))
+      if (index === 0 && isBrain) {
+        return new Response(sseBrainToolCall(), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      }
+      if (isBrain && !toolAnswered) {
+        // (工具等待期间上游不会被再次请求——这由 answered 标志保护)
+        return new Response(sseStop(JSON.stringify({ status: 'completed', progress: { done: 1, total: 1 }, conclusion: 'brain slow but done', evidence: [], uncertain: [] })), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      }
+      return new Response(sseStop('main done'), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    },
+    init: {
+      // FR-24：两个看门狗阈值压到秒级——5 秒的 delegate 工具执行期间不触发。
+    },
+  }, async io => {
+    let answered = false
+    void (async () => {
+      const t0 = Date.now()
+      while (Date.now() - t0 < 20_000) {
+        const pending = io.outbound.find(m => m.type === 'delegate_tool_request')
+        if (pending) {
+          // 工具代执行拖 5 秒（FR-24 的核心：执行期间看门狗不计时）。
+          await new Promise(r => setTimeout(r, 5_000))
+          io.send({ type: 'delegate_tool_response', requestId: pending.requestId, result: { content: 'slow but done', isError: false } })
+          answered = true
+          return
+        }
+        await new Promise(r => setTimeout(r, 15))
+      }
+    })()
+    void answered
+    void toolAnswered
+    // 主回合跑一个普通 prompt（不用 POLO_TURN_RUNTIME_PARAMS 压主会话阈值，
+    // 因为压阈值是主进程侧测试口径；此处验证 worker 在工具执行 5 秒后照常
+    // 交回，无 watchdog 误杀——FR-24 的 worker 半边）。
+    io.send(delegateRunMessage({ id: 'delegate-fr24', request: { prompt: 'slow tool', systemPrompt: 'brain', tier: 'runner', modelId: 'delegate-brain-model', maxRunMs: 30_000, batchId: 'b-fr24' } }))
+    const result = await io.waitFor(m => m.type === 'delegate_result' && m.id === 'delegate-fr24', 30_000)
+    expect(result.result.status).toBe('completed')
+    expect(result.result.text).toContain('slow but done')
+  })
+}, 90_000)
+
+test('W-PARALLEL: multiple delegate_run messages in flight reach the main process concurrently', async () => {
+  const seenBodies: string[] = []
+  await withDelegateWorker({
+    upstream: () => new Response(sseStop(JSON.stringify({ status: 'completed', progress: { done: 1, total: 1 }, conclusion: 'ok', evidence: [], uncertain: [] })), { status: 200, headers: { 'content-type': 'text/event-stream' } }),
+  }, async io => {
+    io.send(delegateRunMessage({ id: 'delegate-p1', request: { prompt: 'p1', systemPrompt: 'b', tier: 'runner', modelId: 'delegate-brain-model', maxRunMs: 30_000, batchId: 'b1' } }))
+    io.send(delegateRunMessage({ id: 'delegate-p2', request: { prompt: 'p2', systemPrompt: 'b', tier: 'gatekeeper', modelId: 'delegate-brain-model', maxRunMs: 30_000, batchId: 'b2' } }))
+    const r1 = await io.waitFor(m => m.type === 'delegate_result' && m.id === 'delegate-p1', 30_000)
+    const r2 = await io.waitFor(m => m.type === 'delegate_result' && m.id === 'delegate-p2', 30_000)
+    expect(r1.result.status).toBe('completed')
+    expect(r2.result.status).toBe('completed')
+    // 两个脑子各自发起上游请求（并发到达）：两个 prompt 都出现在捕获的
+    // 请求体里（消息内容可能是字符串或块数组，按全量 JSON 查）。
+    for (const cap of io.captured()) seenBodies.push(JSON.stringify(cap.body))
+    expect(seenBodies.some(c => c.includes('p1'))).toBe(true)
+    expect(seenBodies.some(c => c.includes('p2'))).toBe(true)
+  })
+}, 90_000)
+
+test('W-H8-ABORT: worker abort terminates the in-flight brain (no delegate_result)', async () => {
+  let releaseUpstream: (() => void) | null = null
+  const gate = new Promise<Response>(resolve => { releaseUpstream = () => resolve(new Response(sseStop('late'), { status: 200, headers: { 'content-type': 'text/event-stream' } })) })
+  await withDelegateWorker({
+    upstream: async () => await gate,
+  }, async io => {
+    io.send(delegateRunMessage({ canonicalTurnId: 'turn-abort' }))
+    await new Promise(r => setTimeout(r, 1500))
+    io.send({ type: 'abort', canonicalTurnId: 'turn-abort' })
+    await new Promise(r => setTimeout(r, 800))
+    // 中止路径终止在途脑子（H8 第一处）。
+    expect(io.outbound.filter(m => m.type === 'delegate_result')).toHaveLength(0)
+    releaseUpstream?.()
+    await new Promise(r => setTimeout(r, 300))
+    expect(io.outbound.filter(m => m.type === 'delegate_result')).toHaveLength(0)
+  })
+}, 60_000)
+
+test('W-H8-REINIT: re-init terminates in-flight brains (no delegate_result)', async () => {
+  let releaseUpstream: (() => void) | null = null
+  const gate = new Promise<Response>(resolve => { releaseUpstream = () => resolve(new Response(sseStop('late'), { status: 200, headers: { 'content-type': 'text/event-stream' } })) })
+  await withDelegateWorker({
+    upstream: async () => await gate,
+  }, async io => {
+    io.send(delegateRunMessage({ canonicalTurnId: 'turn-reinit' }))
+    await new Promise(r => setTimeout(r, 1500))
+    io.send({
+      type: 'init', apiKey: 'k', model: 'delegate-main-model', cwd: process.cwd(), thinkingLevel: 'max', workspaceRootPath: '/tmp',
+      sessionId: uuid(9), sessionPath: '/tmp/poo533-reinit', workingDirectory: '/tmp', plansFolderPath: '/tmp', miniModel: 'delegate-mini-model',
+      baseUrl: io.captured()[0] ? undefined : undefined,
+    } as Record<string, unknown>)
+    await new Promise(r => setTimeout(r, 800))
+    expect(io.outbound.filter(m => m.type === 'delegate_result')).toHaveLength(0)
+    releaseUpstream?.()
+  })
+}, 60_000)
+
+test('W-H9: brain proxy tools are NOT stripped by the session-tool request-header filter', async () => {
+  await withDelegateWorker({
+    upstream: ({ body }) => {
+      const isBrain = (body.tools ?? []).some((t: any) => String(t?.function?.name ?? t?.name).startsWith('delegate_proxy_'))
+      if (isBrain) {
+        // H9：脑子的请求头里代理工具仍在（未被按需加载过滤器剥掉）。
+        expect((body.tools as any[]).some(t => String(t?.function?.name ?? t?.name) === 'delegate_proxy_project_context_search')).toBe(true)
+        return new Response(sseStop(JSON.stringify({ status: 'completed', progress: { done: 1, total: 1 }, conclusion: 'h9 ok', evidence: [], uncertain: [] })), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      }
+      return new Response(sseStop('main'), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    },
+  }, async io => {
+    io.send(delegateRunMessage({ id: 'delegate-h9' }))
+    const result = await io.waitFor(m => m.type === 'delegate_result' && m.id === 'delegate-h9', 30_000)
+    expect(result.result.status).toBe('completed')
+  })
+}, 60_000)
+

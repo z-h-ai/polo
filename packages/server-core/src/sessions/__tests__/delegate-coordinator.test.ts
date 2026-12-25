@@ -19,7 +19,7 @@ function makeHarness(overrides?: {
   const events: Array<Record<string, unknown>> = [];
   const diagEvents: Array<Record<string, unknown>> = [];
   const runIds: string[] = [];
-  type HarnessOutcome = { status: DelegateStatus; text?: string; failure?: { code: string; message: string } };
+  type HarnessOutcome = { status: DelegateStatus; text?: string; failure?: { code: string; message: string }; usage?: { inputTokens?: number; outputTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number; totalTokens?: number }; model?: string };
   const completers = new Map<string, (outcome: HarnessOutcome) => void>();
   const toolRequests: Array<{ delegateId: string; requestId: string; toolName: string; args: Record<string, unknown> }> = [];
 
@@ -221,8 +221,12 @@ describe('工具代执行复判（FR-19、防御纵深）', () => {
   it('白名单内请求发规范化 toolUseId 的 tool_start/tool_result（B1 数据形状）', async () => {
     const h = makeHarness();
     const coordinator = createDelegateCoordinator(h.deps);
+    // 中项（审查 14）：先起一个真实在途 run，再路由工具请求。
+    const p = coordinator.dispatch(input(), CTX);
+    for (let i = 0; i < 50 && h.runIds.length === 0; i++) await sleep(1);
+    const runId = h.runIds[0]!;
     const ok = await coordinator.handleToolRequest(
-      { delegateId: 'dlg-1', requestId: 'raw-call-1', toolName: 'delegate_proxy_project_context_search', args: { query: 'x' } },
+      { delegateId: runId, requestId: 'raw-call-1', toolName: 'delegate_proxy_project_context_search', args: { query: 'x' } },
       CTX,
     );
     expect(ok.isError).toBe(false);
@@ -230,10 +234,34 @@ describe('工具代执行复判（FR-19、防御纵深）', () => {
     const resultEvt = h.events.find(e => (e as { type?: string }).type === 'tool_result') as Record<string, unknown> | undefined;
     expect(start).toBeDefined();
     expect(resultEvt).toBeDefined();
-    expect(start!['toolUseId']).toBe('parent::dlg-1::raw-call-1');
+    expect(start!['toolUseId']).toBe(`parent::${runId}::raw-call-1`);
     expect(start!['parentToolUseId']).toBe('parent');
     expect(start!['toolName']).toBe('project_context_search');
-    expect(resultEvt!['toolUseId']).toBe('parent::dlg-1::raw-call-1');
+    expect(resultEvt!['toolUseId']).toBe(`parent::${runId}::raw-call-1`);
+    h.completeRun(runId, { status: 'completed', text: '{"conclusion":"done"}' });
+    await p;
+  });
+
+  it('中项（审查 14）：不存在/已结算 delegate 的工具请求直接拒', async () => {
+    const h = makeHarness();
+    const coordinator = createDelegateCoordinator(h.deps);
+    const unknown = await coordinator.handleToolRequest(
+      { delegateId: 'no-such-delegate', requestId: 'r1', toolName: 'delegate_proxy_project_context_search', args: {} },
+      CTX,
+    );
+    expect(unknown.isError).toBe(true);
+    expect(unknown.content).toContain('no active delegate run');
+    // 已结算的 run 同样拒。
+    const p = coordinator.dispatch(input(), CTX);
+    for (let i = 0; i < 50 && h.runIds.length === 0; i++) await sleep(1);
+    const runId = h.runIds[0]!;
+    h.completeRun(runId, { status: 'completed', text: '{"conclusion":"done"}' });
+    await p;
+    const settled = await coordinator.handleToolRequest(
+      { delegateId: runId, requestId: 'r2', toolName: 'delegate_proxy_project_context_search', args: {} },
+      CTX,
+    );
+    expect(settled.isError).toBe(true);
   });
 });
 
@@ -268,4 +296,156 @@ describe('L4/FR-10 与 NP-21', () => {
     expect(JSON.stringify(h.diagEvents)).not.toContain('run-default');
     expect(JSON.stringify(h.logs)).toContain('taskSummary');
   });
+});
+
+// ============================================================================
+// 协调器自身路径（审查阻塞 3/7/8、中项 13/14 补测）
+// ============================================================================
+
+describe('超时计时器（阻塞 8：超时结算发 delegate_cancel）', () => {
+  it('maxRunMs 到点 → timed_out，controller.abort 已触发（signal 通道发取消）', async () => {
+    const h = makeHarness({ params: { maxRunMs: 40 } });
+    const coordinator = createDelegateCoordinator(h.deps);
+    const signals: string[] = [];
+    const originalRunBrain = h.deps.runBrain;
+    h.deps.runBrain = async (input) => {
+      input.signal.addEventListener('abort', () => signals.push(input.runId));
+      return originalRunBrain(input);
+    };
+    const p = coordinator.dispatch(input(), CTX);
+    const result = await p;
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.result.status).toBe('timed_out');
+      expect(result.result.failure?.code).toBe('run_timeout');
+    }
+    expect(signals).toEqual(h.runIds); // cancel 经 signal 通道发出
+    expect(h.logs[0]!.status).toBe('timed_out');
+  }, 10_000);
+
+  it('迟到的 delegate_result 补记账（阻塞 8：recordLateResult）', async () => {
+    const h = makeHarness({ params: { maxRunMs: 40 } });
+    const coordinator = createDelegateCoordinator(h.deps);
+    const p = coordinator.dispatch(input(), CTX);
+    const result = await p;
+    expect(result.ok).toBe(true);
+    const spendBefore = h.deps.budget.delegateSpendSoFar;
+    // 迟到的用量（超时结算后上游才回）。
+    coordinator.recordLateResult(h.runIds[0]!, {
+      usage: { inputTokens: 1_000_000, outputTokens: 0, totalTokens: 1_000_000 },
+      model: 'run-default',
+    });
+    expect(h.deps.budget.delegateSpendSoFar).toBeGreaterThan(spendBefore);
+  }, 10_000);
+});
+
+describe('排队者取消与崩溃（阻塞 7）', () => {
+  it('cancelAll 把排队中的派发直接结算为 cancelled，不链式启动', async () => {
+    const h = makeHarness({ params: { maxConcurrent: 1, queueWaitMs: 60_000 } });
+    const coordinator = createDelegateCoordinator(h.deps);
+    const first = coordinator.dispatch(input({ title: 'a' }), CTX);
+    const second = coordinator.dispatch(input({ title: 'b' }), CTX);
+    await sleep(20);
+    expect(h.runIds.length).toBe(1); // 第二份排队中
+    coordinator.cancelAll('user stop');
+    const secondResult = await second;
+    expect(secondResult.ok).toBe(true);
+    if (secondResult.ok) {
+      expect(secondResult.result.status).toBe('cancelled');
+      expect(secondResult.result.failure?.code).toBe('cancelled_by_user');
+    }
+    expect(h.runIds.length).toBe(1); // 排队者从未启动
+    // 第一个照常完成。
+    h.completeRun(h.runIds[0]!, { status: 'completed', text: '{"conclusion":"done"}' });
+    expect((await first).ok).toBe(true);
+  }, 10_000);
+
+  it('worker 崩溃：failAllQueuedAndRunning 把排队者结算为 failed、在途者按失败结算', async () => {
+    const h = makeHarness({ params: { maxConcurrent: 1, queueWaitMs: 60_000 } });
+    const coordinator = createDelegateCoordinator(h.deps);
+    const first = coordinator.dispatch(input({ title: 'a' }), CTX);
+    const second = coordinator.dispatch(input({ title: 'b' }), CTX);
+    await sleep(20);
+    coordinator.failAllQueuedAndRunning('Pi worker exited unexpectedly');
+    const secondResult = await second;
+    expect(secondResult.ok).toBe(true);
+    if (secondResult.ok) {
+      expect(secondResult.result.status).toBe('failed');
+      expect(secondResult.result.failure?.code).toBe('model_error');
+    }
+    const firstResult = await first;
+    expect(firstResult.ok).toBe(true);
+    if (firstResult.ok) expect(firstResult.result.status).toBe('failed');
+    // 排队者从未启动。
+    expect(h.runIds.length).toBe(1);
+  }, 10_000);
+});
+
+describe('槽后复判（阻塞 3 / P4：单消息批量被闸）', () => {
+  it('预算耗尽后拿到槽位的批量派发被拒回 budget_exceeded', async () => {
+    const h = makeHarness({ params: { maxConcurrent: 1, queueWaitMs: 60_000 } });
+    const coordinator = createDelegateCoordinator(h.deps);
+    const first = coordinator.dispatch(input({ title: 'a' }), CTX);
+    const second = coordinator.dispatch(input({ title: 'b' }), CTX);
+    await sleep(20);
+    // 第一份交回真实用量，把回合预算打满（地板 136_000 tokens × 50/1M × K3
+    // = 20.4 元；交回 30 元的用量）。
+    h.completeRun(h.runIds[0]!, {
+      status: 'completed',
+      text: '{"conclusion":"done"}',
+      usage: { inputTokens: 3_000_000, outputTokens: 0, totalTokens: 3_000_000 },
+    });
+    expect((await first).ok).toBe(true);
+    // 第二份拿到槽位后复判：预算耗尽 → budget_exceeded（脑子没启动）。
+    const secondResult = await second;
+    expect(secondResult.ok).toBe(false);
+    if (!secondResult.ok) expect(secondResult.error.code).toBe('budget_exceeded');
+    expect(h.runIds.length).toBe(1); // 第二份从未起脑子
+  }, 10_000);
+
+  it('resetTurnBudget 注入主人本轮真实花费（不再恒 0）', async () => {
+    const h = makeHarness({ params: { queueWaitMs: 60_000 } });
+    const coordinator = createDelegateCoordinator(h.deps);
+    let mainCost = 2;
+    coordinator.resetTurnBudget(() => mainCost);
+    const p = coordinator.dispatch(input({ title: 'a' }), CTX);
+    for (let i = 0; i < 50 && h.runIds.length === 0; i++) await sleep(1);
+    h.completeRun(h.runIds[0]!, { status: 'completed', text: '{"conclusion":"done"}' });
+    expect((await p).ok).toBe(true);
+    // 主人花费涨到 100：下一次派发的 judge 读到增量 98（live getter 生效）。
+    mainCost = 100;
+    const p2 = coordinator.dispatch(input({ title: 'b' }), CTX);
+    for (let i = 0; i < 50 && h.runIds.length < 2; i++) await sleep(1);
+    expect(h.deps.budget.mainSpendSoFar).toBe(98);
+    h.completeRun(h.runIds[1]!, { status: 'completed', text: '{"conclusion":"done"}' });
+    expect((await p2).ok).toBe(true);
+  }, 10_000);
+});
+
+describe('排队超时不提前唤醒（中项 13 / P6）', () => {
+  it('第一个排队者超时结算后，第二个排队者的等待继续（不被提前放行）', async () => {
+    const h = makeHarness({ params: { maxConcurrent: 1, queueWaitMs: 400 } });
+    const coordinator = createDelegateCoordinator(h.deps);
+    const running = coordinator.dispatch(input({ title: 'run' }), CTX);
+    const q1 = coordinator.dispatch(input({ title: 'q1' }), CTX);
+    await sleep(10);
+    // q2 在 t≈10+275=285 发出：q1 计时器 t≈410 到期时 q2 还有 ~125ms。
+    await sleep(275);
+    const q2 = coordinator.dispatch(input({ title: 'q2' }), CTX);
+    await sleep(160); // t≈445：q1 已超时（q2 计时器还剩 ~240ms）
+    const q1Result = await q1;
+    expect(q1Result.ok).toBe(true);
+    if (q1Result.ok) expect(q1Result.result.failure?.code).toBe('queue_timeout');
+    // q2 仍在排队（未启动、未结算）——q1 的超时没有提前唤醒它（探针 P6）。
+    expect(h.runIds.length).toBe(1);
+    // 在途完成后 q2 立刻拿到槽位正常启动（其自身计时器未到）。
+    h.completeRun(h.runIds[0]!, { status: 'completed', text: '{"conclusion":"done"}' });
+    await running;
+    for (let i = 0; i < 100 && h.runIds.length < 2; i++) await sleep(2);
+    expect(h.runIds.length).toBe(2);
+    h.completeRun(h.runIds[1]!, { status: 'completed', text: '{"conclusion":"q2 done"}' });
+    const q2Result = await q2;
+    expect(q2Result.ok).toBe(true);
+    if (q2Result.ok) expect(q2Result.result.status).toBe('completed');
+  }, 15_000);
 });

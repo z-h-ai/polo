@@ -718,6 +718,26 @@ describe('delegate grouping (POO-533, M11)', () => {
     expect(topLevelActivities([parent, ...children, other]).map(a => a.id)).toEqual([parent.id, other.id])
   })
 
+  it('native Task/Agent children keep today\'s counting (审查中项 17：关着不变 / VA-06)', () => {
+    resetCounters()
+    const taskParent = createActivity({ toolName: 'Task' })
+    const taskChildren = [1, 2].map(() => createActivity({ toolName: 'Read', parentId: taskParent.toolUseId }))
+    const agentParent = createActivity({ toolName: 'Agent' })
+    const agentChild = createActivity({ toolName: 'Grep', parentId: agentParent.toolUseId })
+    // 旗标关时的折叠行计数与现状一致：Task/Agent 的子活动照旧计入。
+    expect(countTopLevelActivities([taskParent, ...taskChildren, agentParent, agentChild])).toBe(5)
+    expect(topLevelActivities([taskParent, ...taskChildren, agentParent, agentChild])).toHaveLength(5)
+  })
+
+  it('mixed: delegate children excluded, Task children counted, in one list', () => {
+    resetCounters()
+    const taskParent = createActivity({ toolName: 'Task' })
+    const taskChild = createActivity({ toolName: 'Read', parentId: taskParent.toolUseId })
+    const delegateParent = createActivity({ toolName: 'mcp__session__delegate' })
+    const delegateChild = createActivity({ toolName: 'read', parentId: delegateParent.toolUseId })
+    expect(countTopLevelActivities([taskParent, taskChild, delegateParent, delegateChild])).toBe(3)
+  })
+
   it('orphan sub-activities (parent not in the list) still count at root level', () => {
     resetCounters()
     const orphan = createActivity({ toolName: 'read', parentId: 'missing-parent' })

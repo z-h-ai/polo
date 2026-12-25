@@ -219,4 +219,45 @@ describe('PiAgent.queryLlm — subprocess RPC round-trip', () => {
 
     agent.destroy();
   });
+
+  // POO-533（审查测试缺口）：信封两字段 thinkingLevel / strictModel 完整
+  // 透传；LLMQueryRequest 形状保持不变（漂移守卫同款）。
+  it('propagates thinkingLevel and strictModel on the RPC envelope without touching the request shape', async () => {
+    const agent = new PiAgent(createConfig());
+    const { sent } = installFakeSubprocess(agent);
+
+    const request: LLMQueryRequest = { prompt: 'hello', model: 'tier-default-model' };
+    const pending = agent.queryLlm(request, { thinkingLevel: 'high', strictModel: true });
+    await flushMicrotasks();
+
+    expect(sent).toHaveLength(1);
+    const outbound = sent[0]!;
+    expect(outbound.type).toBe('llm_query');
+    expect(outbound.thinkingLevel).toBe('high');
+    expect(outbound.strictModel).toBe(true);
+    // 请求体形状不变：信封字段不渗入 LLMQueryRequest。
+    expect(JSON.stringify(outbound.request)).toBe(JSON.stringify(request));
+
+    (agent as any).handleLine(JSON.stringify({
+      type: 'llm_query_result',
+      id: outbound.id,
+      result: { text: 'ok', model: 'tier-default-model' },
+    }));
+    expect(await pending).toEqual({ text: 'ok', model: 'tier-default-model' });
+
+    // 缺省调用不带这两个字段（旧行为逐字节）。
+    const plain = agent.queryLlm({ prompt: 'plain' });
+    await flushMicrotasks();
+    const plainOutbound = sent[1]!;
+    expect('thinkingLevel' in plainOutbound).toBe(false);
+    expect('strictModel' in plainOutbound).toBe(false);
+    (agent as any).handleLine(JSON.stringify({
+      type: 'llm_query_result',
+      id: plainOutbound.id,
+      result: { text: 'ok', model: 'm' },
+    }));
+    await plain;
+
+    agent.destroy();
+  });
 });

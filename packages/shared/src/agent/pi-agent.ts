@@ -95,6 +95,9 @@ import type { ThinkingLevel } from './thinking-levels.ts';
 
 // Import models from centralized registry
 import { getModelById } from '../config/models.ts';
+// POO-533 换脑底座：call_llm 并入的档位解析（审查高 9）。
+import { getAdminDelegatePolicy } from '../config/storage.ts';
+import { resolveDelegateModel } from './delegate/tier-resolution.ts';
 import { getPiProviderBaseUrl } from '../config/models-pi.ts';
 
 // BaseAgent provides common functionality
@@ -870,6 +873,8 @@ export class PiAgent extends BaseAgent {
   private pendingDelegates: Map<string, {
     resolve: (result: import('./delegate/contract.ts').DelegateResultMessage['result']) => void;
     reject: (error: Error) => void;
+    /** 审查中项 20/14：本 run 的工具请求路由（协调器的 handleToolRequest）。 */
+    onToolRequest?: (req: { delegateId: string; requestId: string; toolName: string; args: Record<string, unknown> }) => Promise<{ content: string; isError: boolean }>;
   }> = new Map();
   private pendingDelegateCancellers: Map<string, (reason: string) => void> = new Map();
   /** RPC counter for delegate RPC ids (shared with the llm_* counters' spirit). */
@@ -2200,8 +2205,12 @@ export class PiAgent extends BaseAgent {
           this.pendingDelegates.delete(runId);
           pending.resolve(msg.result as import('./delegate/contract.ts').DelegateResultMessage['result']);
         } else {
-          // 迟到的交回（已被取消/崩溃清理）忽略。
-          this.debug(`[PiAgent] delegate_result for unknown id ${runId} — dropped`);
+          // 迟到的交回（已被超时/取消结算）：交回本体丢弃，但**用量补记账**
+          // （审查阻塞 8——超时结算先落终态并发了 delegate_cancel，上游的
+          // 用量随后才到，预算不丢计量）。
+          this.debug(`[PiAgent] delegate_result for settled id ${runId} — late usage recorded`);
+          const late = msg.result as import('./delegate/contract.ts').DelegateResultMessage['result'] | null;
+          if (late) this.onDelegateLateResult?.(runId, { usage: late.usage, model: late.model });
         }
         break;
       }
@@ -3326,10 +3335,18 @@ export class PiAgent extends BaseAgent {
         ? this.currentEligibleSessionToolNames()
         : null;
 
-      // call_llm uses the shared pre-execution pipeline from BaseAgent
+      // call_llm uses the shared pre-execution pipeline from BaseAgent.
+      // POO-533（审查高 9）：至少一档已配置时并入换脑底座——无手的一次性
+      // 干净脑子。主进程先做档位解析把具体型号填进 request.model 并带
+      // strictModel（worker 不回退、如实报型号）；两档都没配（或旗标未
+      // 武装）时保持旧行为（miniModel 快模型），描述补丁同条件回退（M10）。
       if (toolName === 'call_llm') {
         try {
-          const result = await this.preExecuteCallLlm(args);
+          const result = await this.preExecuteCallLlm(args, {
+            resolveTierModel: this.allowDelegate
+              ? (request) => this.resolveDelegateTierModelForCallLlm(request)
+              : undefined,
+          });
           const callLlmResult = { content: result.text || '(Model returned empty response)', isError: false };
           this.maybePromoteSelfHealedSessionTool(toolName, callLlmResult, eligibleNames, onDemandCollector);
           return callLlmResult;
@@ -5307,6 +5324,37 @@ export class PiAgent extends BaseAgent {
   }
 
   // ============================================================
+  // POO-533 换脑底座 — call_llm 并入（审查高 9：档位解析）
+  // ============================================================
+
+  /**
+   * call_llm 的档位解析（无手的一次性脑子走 runner 档，缺档按 R1 升把关）。
+   * 至少一档已配置时把解析出的具体型号填进 request.model 并带
+   * `strictModel: true`（worker 不回退、如实报型号，Q14 同向）；思考档位按
+   * 本会话策略（BD-07）。两档都没配时不会被调用（调用点已按 allowDelegate
+   * 条件化）。
+   */
+  private resolveDelegateTierModelForCallLlm(request: LLMQueryRequest): { request: LLMQueryRequest; queryOptions?: LLMQueryOptions } {
+    const policy = getAdminDelegatePolicy();
+    const resolution = resolveDelegateModel({
+      policy,
+      input: { tier: 'runner' },
+    });
+    if (!resolution.ok) {
+      // 竞态（策略刚被清空）：回落旧行为（miniModel 快模型）。
+      return { request };
+    }
+    return {
+      request: { ...request, model: resolution.modelId },
+      queryOptions: {
+        strictModel: true,
+        // BD-07：思考按策略——call_llm 作为跑腿脑子跟随会话当前档位。
+        ...(this.config.thinkingLevel ? { thinkingLevel: this.config.thinkingLevel } : {}),
+      },
+    };
+  }
+
+  // ============================================================
   // POO-533 换脑底座 — worker delegate RPC (run / cancel / tool response)
   // ============================================================
 
@@ -5327,7 +5375,7 @@ export class PiAgent extends BaseAgent {
     signal: AbortSignal;
   }): Promise<import('./delegate/contract.ts').DelegateResultMessage['result']> {
     const resultPromise = new Promise<import('./delegate/contract.ts').DelegateResultMessage['result']>((resolve, reject) => {
-      this.pendingDelegates.set(input.runId, { resolve, reject });
+      this.pendingDelegates.set(input.runId, { resolve, reject, onToolRequest: input.onToolRequest });
     });
 
     const cancelLocally = (reason: string) => {
@@ -5356,7 +5404,6 @@ export class PiAgent extends BaseAgent {
     // The coordinator owns the run timeout (maxRunMs); this side carries NO
     // extra timeout — a settled-or-cancelled guarantee comes from the signal
     // or the worker's delegate_result.
-    void input.onToolRequest;
     this.send({
       type: 'delegate_run',
       id: input.runId,
@@ -5401,10 +5448,14 @@ export class PiAgent extends BaseAgent {
   private async handleDelegateToolRequest(msg: { delegateId: string; requestId: string; toolName: string; args: Record<string, unknown> }): Promise<void> {
     let result: { content: string; isError: boolean };
     try {
-      if (!this.onDelegateToolRequest) {
+      // 审查中项 14/20：优先走**发起该 run 的协调器路由**（pending 表里
+      // 存着 onToolRequest）；run 不存在/已结算 → 直接拒，绝不到达执行入口。
+      const pendingRoute = this.pendingDelegates.get(msg.delegateId)?.onToolRequest
+        ?? this.onDelegateToolRequest;
+      if (!pendingRoute) {
         result = { content: 'delegate tool execution is not available', isError: true };
       } else {
-        result = await this.onDelegateToolRequest(msg);
+        result = await pendingRoute(msg);
       }
     } catch (error) {
       result = { content: error instanceof Error ? error.message : String(error), isError: true };

@@ -2277,6 +2277,10 @@ function releasePendingWaitsForAbort(): void {
 }
 
 async function handleAbort(canonicalTurnId?: string): Promise<void> {
+  // POO-533（审查阻塞 8 / H8 第一处，wire 补测钉住）：abort 无条件终止全部
+  // 在途脑子——abortAndDrain 对无主回合上下文的 turnId 会提前返回，兜底
+  // 必须放在这个门之外。
+  delegateRunner.terminateAll('turn aborted');
   const runtime = activeTurnRuntime;
   if (runtime && (!canonicalTurnId || runtime.turnId === canonicalTurnId)) {
     // POO-479 unit 3: the turn runtime owns the turn's single agent_end —
@@ -2453,8 +2457,14 @@ async function createBrainSession(
   } catch (error) {
     debugLog(`[delegate] setModel failed on brain session: ${error instanceof Error ? error.message : String(error)}`);
   }
-  if (request.systemPrompt) {
-    applySystemPromptOverride(session, request.systemPrompt);
+  // 中项（审查 16）：outputSchema 接上——拼进系统提示（与 buildCallLlmRequest
+  // 同样的「schema 指令进提示」做法，Pi 的 ephemeral 会话没有原生
+  // structured-output 通道）。
+  const brainSystemPrompt = request.outputSchema
+    ? `${request.systemPrompt || 'Reply with the requested structured result.'}\n\nYour final reply MUST be a single JSON object that validates against this JSON Schema:\n${JSON.stringify(request.outputSchema)}`
+    : (request.systemPrompt || '');
+  if (brainSystemPrompt) {
+    applySystemPromptOverride(session, brainSystemPrompt);
   }
 
   let lastUsage: import('../../shared/src/agent/delegate/contract.ts').DelegateResultMessage['result']['usage'] | undefined;
@@ -2505,12 +2515,28 @@ const delegateRunner = new DelegateRunner({
   get proxySpecs() {
     return delegateProxySpecs();
   },
+  // 阻塞 2（后半）：内建读工具按主会话的 toolExecutionPolicy 收敛——
+  // app-sandbox 且 enableFileSandboxTools === false 时脑子拿不到
+  // read/grep/find/ls（与主会话 :876-880 的形态对齐）。
+  includeBuiltinReadTools: () =>
+    !(initConfig?.toolExecutionPolicy === 'app-sandbox' && initConfig?.enableFileSandboxTools === false),
   createBrainSession,
 });
 
 function handleDelegateRun(msg: Extract<InboundMessage, { type: 'delegate_run' }>): void {
   if (initConfig?.toolExecutionPolicy === 'managed-file-only') {
+    // 中项（审查 18）：managed-file-only（Polo CLI）不换脑——但静默丢弃会
+    // 让主进程挂死在等结果；回一条失败结果让派发立即落终态。
     debugLog(`${MANAGED_TOOL_UNSUPPORTED}: delegate_run rejected`);
+    send({
+      type: 'delegate_result',
+      id: msg.id,
+      result: {
+        status: 'failed',
+        text: '',
+        failure: { code: 'policy_blocked', message: MANAGED_TOOL_UNSUPPORTED },
+      },
+    });
     return;
   }
   delegateRunner.handleDelegateRun(msg);

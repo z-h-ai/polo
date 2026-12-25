@@ -24,7 +24,8 @@
  * 越界读取不弹任何框，返回 isError 结果让脑子回报主人（BD-05、PM-04）。
  */
 
-import { join, isAbsolute, resolve, sep } from 'node:path';
+import { join, relative, isAbsolute, resolve, sep } from 'node:path';
+import { lstatSync, realpathSync } from 'node:fs';
 import {
   createReadToolDefinition,
   createGrepToolDefinition,
@@ -64,6 +65,12 @@ export interface DelegateRunnerDeps {
   cwd: () => string;
   /** 主进程代执行的数据源工具规格（描述与 JSON Schema 同源 proxy defs）。 */
   proxySpecs: readonly DelegateProxyToolSpec[];
+  /**
+   * 阻塞 2（后半）：内建读工具按主会话的 toolExecutionPolicy 收敛——
+   * app-sandbox 且 enableFileSandboxTools === false 时脑子拿不到
+   * read/grep/find/ls（对齐主会话 session-server.ts:876-880 的形态）。
+   */
+  includeBuiltinReadTools: () => boolean;
   /** 起临时会话（session-server 的 createBrainSession 接线）；工具层在
    * 创建时挂上（Pi 的 customTools 只能建会话时给）。 */
   createBrainSession: (request: DelegateRunMessage['request'], tools: ToolDefinition<any>[]) => Promise<{
@@ -75,7 +82,12 @@ export interface DelegateRunnerDeps {
   }>;
 }
 
-type ToolResponseResolver = (result: { content: string; isError: boolean }) => void;
+interface ToolResponseResolver {
+  resolve: (result: { content: string; isError: boolean }) => void;
+  reject: (reason: Error) => void;
+  /** 中止信号接入：信号触发时等待立即落定（审查低项）。 */
+  signal?: AbortSignal;
+}
 
 export interface DelegateBrainHandle {
   id: string;
@@ -104,14 +116,15 @@ export function startDelegateBrain(msg: DelegateRunMessage, deps: DelegateRunner
       const resolver = pendingToolResponses.get(requestId);
       if (!resolver) return false;
       pendingToolResponses.delete(requestId);
-      resolver(result);
+      resolver.resolve(result);
       return true;
     },
     cancel: () => {
       cancelled = true;
-      // 独立在途表清空（迟到的回包找不到对应项即忽略）。
+      // 独立在途表清空（迟到的回包找不到对应项即忽略）；等待中的工具请求
+      // 以 THROW 落定（SDK 契约：失败即 throw）。
       for (const [, pending] of pendingToolResponses) {
-        pending({ content: 'Delegate cancelled', isError: true });
+        try { pending.reject(new Error('Delegate cancelled')); } catch { /* settled */ }
       }
       pendingToolResponses.clear();
       try { abortSession?.(); } catch { /* already disposed */ }
@@ -136,10 +149,21 @@ export function startDelegateBrain(msg: DelegateRunMessage, deps: DelegateRunner
             args,
           });
         },
-        registerPending: (requestId: string, resolver: ToolResponseResolver) => { pendingToolResponses.set(requestId, resolver); },
+        registerPending: (requestId: string, resolver: ToolResponseResolver) => {
+          pendingToolResponses.set(requestId, resolver);
+          if (resolver.signal) {
+            const onAbort = () => {
+              if (pendingToolResponses.delete(requestId)) {
+                try { resolver.reject(new Error('Delegate cancelled')); } catch { /* settled */ }
+              }
+            };
+            if (resolver.signal.aborted) onAbort();
+            else resolver.signal.addEventListener('abort', onAbort, { once: true });
+          }
+        },
         isCancelled: () => cancelled,
       };
-      const tools = buildBrainTools(msg, proxySpecs, wiring);
+      const tools = buildBrainTools(msg, proxySpecs, { ...wiring, includeBuiltins: deps.includeBuiltinReadTools() });
       const { session, getModelActual, captureUsage } = await deps.createBrainSession(msg.request, tools);
       if (cancelled) {
         try { session.dispose(); } catch { /* noop */ }
@@ -152,27 +176,64 @@ export function startDelegateBrain(msg: DelegateRunMessage, deps: DelegateRunner
       };
 
       // H6：本地 subscribe——只用来收割最终文本与 agent_end，绝不转发为
-      // 主回合事件。
+      // 主回合事件。用量按请求**逐条累加**（阻塞 8：不能只留最后一条
+      // assistant 消息的 usage）。
       let resultText = '';
       let lastError = '';
+      let lastStatusFromBrain = '';
       let completionResolve: () => void;
       const completionPromise = new Promise<void>((resolve) => { completionResolve = resolve; });
+      const usageTotals: Required<Pick<import('../../shared/src/agent/delegate/contract.ts').DelegateUsage, 'inputTokens' | 'outputTokens' | 'cacheReadTokens' | 'cacheWriteTokens' | 'totalTokens'>> = {
+        inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0,
+      };
+      let sawAnyUsage = false;
+      let modelActual: string | undefined;
+      const num = (v: unknown) => typeof v === 'number' && Number.isFinite(v) ? v : undefined;
       const unsub = session.subscribe((event: AgentSessionEvent) => {
         if (event.type === 'message_end') {
-          const m = event.message as { role?: string; content?: string | Array<{ type: string; text?: string }>; stopReason?: string; errorMessage?: string };
+          const m = event.message as {
+            role?: string;
+            content?: string | Array<{ type: string; text?: string }>;
+            stopReason?: string;
+            errorMessage?: string;
+            usage?: Record<string, unknown>;
+            provider?: string;
+            model?: string;
+          };
           if (m?.role !== 'assistant') return;
+          // 错误优先收集（阻塞 5：出错脑子只要有过文本就报 completed 是错的
+          // ——状态判定以 lastError 优先）。
           if (m.stopReason === 'error' && m.errorMessage) lastError = m.errorMessage;
           if (typeof m.content === 'string') resultText = m.content;
           else if (Array.isArray(m.content)) {
             resultText = m.content.filter(c => c.type === 'text' && c.text).map(c => c.text!).join('');
           }
+          // 逐请求累加四类 token（BD-17/RC-01：内部记录的计量数据源）。
+          const u = m.usage as Record<string, unknown> | undefined;
+          if (u) {
+            const input = num(u.input) ?? 0;
+            const output = num(u.output) ?? 0;
+            const cacheRead = num(u.cacheRead) ?? 0;
+            const cacheWrite = num(u.cacheWrite) ?? 0;
+            usageTotals.inputTokens += input;
+            usageTotals.outputTokens += output;
+            usageTotals.cacheReadTokens += cacheRead;
+            usageTotals.cacheWriteTokens += cacheWrite;
+            usageTotals.totalTokens += input + output + cacheRead + cacheWrite;
+            sawAnyUsage = true;
+          }
+          // BD-17：实际服务的型号（上游响应的 reportedModel）。
+          if (typeof m.model === 'string' && m.model) modelActual = m.model;
         }
         if (event.type === 'agent_end') completionResolve();
       });
 
-      // 独立超时（maxRunMs）：超时按 timed_out 交回。
+      // 独立超时（maxRunMs）：显式标志（不用 /abort/i 正则猜），超时按
+      // timed_out 交回。
+      let timedOut = false;
       const timeoutTimer = setTimeout(() => {
         if (cancelled) return;
+        timedOut = true;
         try { void session.abort(); } catch { /* noop */ }
       }, msg.request.maxRunMs);
 
@@ -190,21 +251,34 @@ export function startDelegateBrain(msg: DelegateRunMessage, deps: DelegateRunner
         return; // 被取消的脑子不发 delegate_result
       }
 
-      // H7：失败只经 delegate_result。
-      const timedOut = !!lastError && /abort/i.test(lastError);
-      const status: DelegateResultMessage['result']['status'] = resultText.trim()
-        ? 'completed'
-        : timedOut ? 'timed_out' : lastError ? 'failed' : 'no_output';
+      const usage = sawAnyUsage ? { ...usageTotals } : undefined;
+      const model = modelActual ?? getModelActual?.();
+
+      // 状态判定（阻塞 5）：错误优先；显式超时标志；额度/策略错误单独映射
+      // （FR-10/FR-12）；文本只是最后的成功证据，绝不能盖过错误。
+      const failureCode = classifyBrainFailure(lastError, timedOut);
+      const selfReported = lastError ? undefined : brainSelfReportedStatus(resultText);
+      const status: DelegateResultMessage['result']['status'] = failureCode === 'run_timeout'
+        ? 'timed_out'
+        : failureCode !== undefined
+          ? 'failed'
+          : lastError
+            ? 'failed'
+            : selfReported === 'partial' || selfReported === 'no_output'
+              ? selfReported
+              : resultText.trim()
+                ? 'completed'
+                : 'no_output';
       const result: DelegateResultMessage['result'] = {
         status,
         text: resultText,
-        ...(captureUsage() ? { usage: captureUsage() } : {}),
-        ...(getModelActual() ? { model: getModelActual() } : {}),
+        ...(usage ? { usage } : {}),
+        ...(model ? { model } : {}),
         ...(status !== 'completed'
           ? {
               failure: {
-                code: timedOut ? 'run_timeout' : status === 'no_output' ? 'no_progress' : 'model_error',
-                message: lastError || `delegate produced no output`,
+                code: failureCode ?? (status === 'no_output' ? 'no_progress' : status === 'partial' ? 'no_progress' : 'model_error'),
+                message: lastError || (timedOut ? `delegate exceeded ${msg.request.maxRunMs} ms` : `delegate produced no usable output`),
               },
             }
           : {}),
@@ -226,7 +300,7 @@ export function startDelegateBrain(msg: DelegateRunMessage, deps: DelegateRunner
           result: {
             status: 'failed',
             text: '',
-            failure: { code: 'model_error', message },
+            failure: { code: classifyBrainFailure(message, false) ?? 'model_error', message },
           },
         });
       }
@@ -236,6 +310,42 @@ export function startDelegateBrain(msg: DelegateRunMessage, deps: DelegateRunner
   })();
 
   return handle;
+}
+
+// ============================================================
+// 状态判定辅助（阻塞 5）
+// ============================================================
+
+/**
+ * 错误文本 → 机器可读失败码。显式超时标志优先（不用 /abort/i 猜）；
+ * 额度耗尽（402 / POLO_INSUFFICIENT_CREDIT，FR-10/L4）与安全策略拦截
+ * （FR-12）单独映射。
+ */
+function classifyBrainFailure(lastError: string, timedOut: boolean): 'run_timeout' | 'insufficient_credit' | 'policy_blocked' | undefined {
+  if (timedOut) return 'run_timeout';
+  if (!lastError) return undefined;
+  const text = lastError.toLowerCase();
+  if (text.includes('402') || text.includes('insufficient_credit') || text.includes('insufficient credit')) return 'insufficient_credit';
+  if (text.includes('policy') || text.includes('safety') || text.includes('content_filter') || text.includes('content filter')) return 'policy_blocked';
+  return undefined;
+}
+
+/**
+ * 脑子自报的结构化状态（阻塞 4：partial 可达——FR-16）。只认 JSON 里
+ * 顶层的 status 字段；解析失败按没有自报处理。
+ */
+function brainSelfReportedStatus(text: string): 'completed' | 'partial' | 'no_output' | undefined {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith('{')) return undefined;
+  try {
+    const parsed = JSON.parse(trimmed) as { status?: unknown };
+    if (parsed.status === 'partial') return 'partial';
+    if (parsed.status === 'no_output') return 'no_output';
+    if (parsed.status === 'completed') return 'completed';
+    return undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 // ============================================================
@@ -249,42 +359,68 @@ interface BrainToolWiring {
   isCancelled: () => boolean;
 }
 
-/** 会话工作目录的只读范围检查（只紧不松；越界不弹窗，回报主人）。 */
-function makePathGuard(cwd: string): (rawPath: unknown) => { ok: true } | { ok: false; message: string } {
-  const root = resolve(cwd);
-  return (rawPath) => {
-    if (typeof rawPath !== 'string' || !rawPath.trim()) return { ok: true };
-    const candidate = isAbsolute(rawPath) ? resolve(rawPath) : resolve(root, rawPath);
-    if (candidate === root || candidate.startsWith(root + sep)) return { ok: true };
-    return {
-      ok: false,
-      message: `Path "${rawPath}" is outside this session's working directory (${root}). The delegate brain cannot read it without authorization — report this boundary to the caller instead of retrying.`,
-    };
-  };
+/**
+ * 会话工作目录的只读围栏（POO-533 r5 修订：worker 侧执行内建读工具，围栏
+ * 必须加固）。照 `session-server.ts` 的 `assertAppSandboxPath` 纪律：
+ * - `realpathSync(cwd)` 为界（cwd 本身是符号链接时按真实目录算界）；
+ * - 逐段 `lstat` 拒绝符号链接（cwd 内建链接指向目录外必须被拒）；
+ * - 拒绝空字节；
+ * - **违例即 throw**（SDK 契约：失败返回结果＝模型与 UI 看来是 SUCCESS，
+ *   仓库在 session-server.ts:1281-1284 记过这一课）。
+ */
+function assertBrainReadPath(rawPath: unknown, cwd: string): string {
+  const root = realpathSync(cwd);
+  const raw = typeof rawPath === 'string' && rawPath.length > 0 ? rawPath : '.';
+  if (raw.includes('\0')) {
+    throw new Error('DELEGATE_PATH_INVALID: Null byte in path is forbidden');
+  }
+  const candidate = isAbsolute(raw) ? resolve(raw) : resolve(root, raw);
+  const inside = candidate === root || candidate.startsWith(root + sep);
+  if (!inside) {
+    throw new Error(
+      `DELEGATE_PATH_OUTSIDE_BOUNDARY: "${raw}" is outside the delegate brain's working directory (${root}). The brain cannot read it without authorization — report this boundary to the caller instead of retrying.`,
+    );
+  }
+  // 逐段拒绝符号链接（相对 root 的每一段都不允许是 symlink；ENOENT 之后的
+  // 段还不存在，不可能有链接）。
+  const rel = relative(root, candidate);
+  if (rel && rel !== '.') {
+    const segments = rel.split(sep).filter(Boolean);
+    let current = root;
+    for (const segment of segments) {
+      current = join(current, segment);
+      let stats;
+      try {
+        stats = lstatSync(current);
+      } catch (error) {
+        const code = (error as { code?: unknown } | null)?.code;
+        if (code === 'ENOENT') break; // 后续段不存在，链接无从谈起
+        throw error;
+      }
+      if (stats.isSymbolicLink()) {
+        throw new Error(`DELEGATE_PATH_SYMLINK_FORBIDDEN: "${raw}" traverses a symbolic link`);
+      }
+    }
+  }
+  return candidate;
 }
 
 /**
- * 内建只读工具带 cwd 范围检查的包装。参数名（path / cwd / pattern 等）
- * 以 pi-coding-agent 的内建定义为准——包装只拦截结果，不重新实现工具。
+ * 内建只读工具带 cwd 围栏的包装。参数名（path / cwd / pattern 等）以
+ * pi-coding-agent 的内建定义为准——包装只拦截越界，不重新实现工具。
+ * 违例 THROW（见 assertBrainReadPath）。
  */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function guardBuiltinTool(def: ToolDefinition<any>, cwd: string, debug: (m: string) => void): ToolDefinition<any> {
-  const guard = makePathGuard(cwd);
   const pathArgKeys = ['path', 'file', 'cwd', 'dir', 'directory'];
   const wrappedExecute = async (toolCallId: string, params: Record<string, unknown>, signal: AbortSignal | undefined, onUpdate: unknown): Promise<AgentToolResult<unknown>> => {
     const record = (params ?? {}) as Record<string, unknown>;
     for (const key of pathArgKeys) {
       if (record[key] !== undefined) {
-        const verdict = guard(record[key]);
-        if (!verdict.ok) {
-          debug(`[delegate-run] path guard blocked ${def.name}.${key}`);
-          return {
-            content: [{ type: 'text', text: verdict.message }],
-            details: { isError: true },
-          };
-        }
+        assertBrainReadPath(record[key], cwd);
       }
     }
+    void debug;
     return def.execute(toolCallId, params as never, signal, onUpdate as never, undefined as never);
   };
   return {
@@ -302,14 +438,16 @@ function buildProxyBrainTool(spec: DelegateProxyToolSpec, delegateId: string, wi
     description: spec.description,
     promptSnippet: spec.description.length > 200 ? `${spec.description.slice(0, 197)}...` : spec.description,
     parameters: spec.inputSchema as never,
-    execute: async (toolCallId: string, params: Record<string, unknown>): Promise<AgentToolResult<unknown>> => {
-      if (wiring.isCancelled()) {
-        return { content: [{ type: 'text', text: 'Delegate cancelled' }], details: { isError: true } };
+    execute: async (toolCallId: string, params: Record<string, unknown>, signal: AbortSignal | undefined): Promise<AgentToolResult<unknown>> => {
+      // 中止信号接入（审查低项）：信号已触发或脑子已取消时不再向主进程
+      // 发请求；等待中的请求被取消路径清理。
+      if (wiring.isCancelled() || signal?.aborted) {
+        throw new Error('Delegate cancelled');
       }
       const requestId = `dtl-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      const result = await new Promise<{ content: string; isError: boolean }>((resolveTool) => {
-        wiring.registerPending(requestId, resolveTool);
-        wiring.sendToolRequest(requestId, spec.logicalName, params ?? {});
+      const result = await new Promise<{ content: string; isError: boolean }>((resolveTool, rejectTool) => {
+        wiring.registerPending(requestId, { resolve: resolveTool, reject: rejectTool, signal });
+        wiring.sendToolRequest(requestId, delegateProxyToolName(spec.logicalName), params ?? {});
       });
       return {
         content: [{ type: 'text', text: result.content }],
@@ -323,10 +461,10 @@ function buildProxyBrainTool(spec: DelegateProxyToolSpec, delegateId: string, wi
  * 脑子的完整工具层。内建只读工具在 worker 侧执行（带 cwd 范围检查），
  * 数据源工具转发主进程。
  */
-export function buildBrainTools(msg: DelegateRunMessage, proxySpecs: readonly DelegateProxyToolSpec[], wiring: BrainToolWiring & { cwd: string }): ToolDefinition<any>[] {
+export function buildBrainTools(msg: DelegateRunMessage, proxySpecs: readonly DelegateProxyToolSpec[], wiring: BrainToolWiring & { cwd: string; includeBuiltins: boolean }): ToolDefinition<any>[] {
   const builtins: ToolDefinition<any>[] = [];
   const cwd = wiring.cwd;
-  for (const name of DELEGATE_BUILTIN_READ_TOOLS) {
+  for (const name of wiring.includeBuiltins ? DELEGATE_BUILTIN_READ_TOOLS : []) {
     const def = (name === 'read' ? createReadToolDefinition(cwd)
       : name === 'grep' ? createGrepToolDefinition(cwd)
         : name === 'find' ? createFindToolDefinition(cwd)

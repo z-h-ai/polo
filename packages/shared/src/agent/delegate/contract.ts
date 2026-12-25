@@ -2,7 +2,9 @@
  * POO-533 换脑底座 — 契约（工具 schema、交回与错误码类型、worker 协议类型）
  *
  * 本模块是「换脑」客户端底座的唯一契约来源：
- * - `DELEGATE_TOOL_INPUT_SCHEMA`：`delegate` 工具的输入 schema（zod）。
+ * - `parseDelegateToolInput`：`delegate` 工具的输入校验器（shared 不依赖
+ *   zod；SDK 注册用的 zod schema 在 session-tools-core 的 DelegateSchema，
+ *   两形状由 delegate-registration.test 钉住）。
  * - 交回状态位沿用 `host-llm-contract.ts` 的词表（completed / partial /
  *   no_output / timed_out / failed / cancelled）。
  * - worker 协议五条消息：入站 `delegate_run` / `delegate_cancel` /

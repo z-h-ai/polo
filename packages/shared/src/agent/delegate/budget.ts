@@ -99,24 +99,36 @@ function pricingForTier(policy: ResolvedDelegatePolicy | undefined, tier: Delega
   return tierPricing ?? getHighestPricing(policy);
 }
 
+/**
+ * 地板值（token）——审查阻塞 3 的地板/预留关系修正：地板必须至少容下
+ * maxConcurrent 个在途预留，回合初 maxConcurrent 个并发才能同时通过
+ * （P9/P10）；运营配置比工程默认更低时取运营值。
+ */
+export function resolveFloorTokens(params: DelegateRuntimeParams): number {
+  const concurrentFloor = params.maxConcurrent * params.perBrainReserveTokens;
+  return Math.max(params.relativeBudgetFloorTokens, concurrentFloor);
+}
+
 /** 地板值换算成钱（相对上限分母的下限）。用最高单价（偏严）。 */
 export function pricingFloorAsCost(policy: ResolvedDelegatePolicy | undefined, params: DelegateRuntimeParams): number {
   const pricing = getHighestPricing(policy);
   if (!pricing) return 0;
-  return (params.relativeBudgetFloorTokens * (pricing.input + pricing.output)) / 1_000_000;
+  return (resolveFloorTokens(params) * (pricing.input + pricing.output)) / 1_000_000;
 }
 
 /**
- * 绝对上限（钱）：运营 `budget.perTurnAbsolute`；未配时返回 +∞（钱模式下
- * 只由相对上限约束——工程默认的绝对上限是 token 形态
- * （`absoluteBudgetTokens`），仅在单价表缺失的 token 闸里生效）。
+ * 绝对上限（钱，高 12）：min(工程默认, 运营 `budget.perTurnAbsolute`)。
+ * 工程默认取「地板成本 × K」——与相对上限在回合初的量级一致；运营只能
+ * 配得更低。
  */
-export function resolveAbsoluteBudgetCap(policy: ResolvedDelegatePolicy | undefined): number {
+export function resolveAbsoluteBudgetCap(policy: ResolvedDelegatePolicy | undefined, params: DelegateRuntimeParams): number {
+  const floorCost = pricingFloorAsCost(policy, params);
+  const engineeringDefault = floorCost * params.relativeBudgetK;
   const configured = policy?.budget?.perTurnAbsolute;
-  if (isNum(configured) && configured > 0) {
+  if (isNum(configured) && configured > 0 && configured < engineeringDefault) {
     return configured;
   }
-  return Number.POSITIVE_INFINITY;
+  return engineeringDefault;
 }
 
 /** 在途预估成本（元）：在途数 × 单脑 token 预估 × 该档单价。 */
@@ -156,13 +168,15 @@ export function judgeBudgetGate(input: BudgetGateDecisionInput): BudgetGateDecis
 
   if (hasPricing) {
     const projected = state.delegateSpendSoFar + estimateInFlightCost(policy, tier, params, state.inFlightCount);
+    // 阻塞 3：地板含 maxConcurrent × 预留——回合初满并发可同时通过；
+    // 主人已有花费时跟随放大（K 倍）。
     const relativeCap = params.relativeBudgetK * Math.max(state.mainSpendSoFar, pricingFloorAsCost(policy, params));
-    const absoluteCap = resolveAbsoluteBudgetCap(policy);
+    const absoluteCap = resolveAbsoluteBudgetCap(policy, params);
     return judgeWithCaps(projected, relativeCap, absoluteCap, state.delegateSpendSoFar, isPreDeliverCheck === true);
   }
 
-  // token 数闸（相对与绝对各一个 token 阈值）。
-  const relativeTokenCap = params.relativeBudgetK * params.relativeBudgetFloorTokens;
+  // token 数闸（相对与绝对各一个 token 阈值）；地板同钱模式的关系修正。
+  const relativeTokenCap = params.relativeBudgetK * resolveFloorTokens(params);
   const projectedTokens = state.delegateTokensSoFar + inFlightCostTokens;
   return judgeWithCaps(projectedTokens, relativeTokenCap, params.absoluteBudgetTokens, state.delegateTokensSoFar, isPreDeliverCheck === true);
 }
