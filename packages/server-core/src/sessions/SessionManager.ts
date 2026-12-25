@@ -5331,9 +5331,19 @@ export class SessionManager implements ISessionManager {
     // (priority::3 → priority::5) is NOT a new label; mixed valued/boolean
     // entries and duplicates dedupe into one base id each.
     const previousBaseIds = new Set(previousLabels.map((label) => extractLabelId(label)))
-    const addedEntries = (managed.labels ?? [])
-      .filter((label) => !previousBaseIds.has(extractLabelId(label)))
-    const addedLabelIds = [...new Set(addedEntries.map((label) => extractLabelId(label)))]
+    // POO-530 (复查): one entry PER newly added base id — a session can carry
+    // both 「优先级::3」 and 「优先级」 (valued + boolean of the same label, see
+    // the POO-524 note), and the source must not list that label twice. The
+    // FIRST entry of each base id wins (it carries the value the user set).
+    const addedEntries: string[] = []
+    const seenAddedIds = new Set<string>()
+    for (const entry of managed.labels ?? []) {
+      const baseId = extractLabelId(entry)
+      if (previousBaseIds.has(baseId) || seenAddedIds.has(baseId)) continue
+      seenAddedIds.add(baseId)
+      addedEntries.push(entry)
+    }
+    const addedLabelIds = [...seenAddedIds]
     const sessionStatus = managed.sessionStatus !== previous.sessionStatus && managed.sessionStatus !== undefined
       ? managed.sessionStatus
       : undefined
@@ -5345,60 +5355,75 @@ export class SessionManager implements ISessionManager {
     // POO-530: assemble the trigger source HERE and nowhere else — the five
     // mutation points above stay untouched, and the scheduler gets the same
     // context for every one of them. Plain data only (the cold window may
-    // JSON.stringify an entry wholesale when it overflows). Every config read
-    // below is a sync disk read and gets its own fault tolerance: a failing
-    // lookup degrades THAT field to ids / raw values, while the session
-    // name, the record path, the timestamp and — above all — the CALL itself
-    // always go through. A trigger must never be lost to a config read.
-    const triggerSource: AutomationTriggerSource = {
-      sessionId: managed.id,
-      ...(managed.name ? { sessionName: truncateCodePoints(managed.name, TRIGGER_SOURCE_NAME_MAX) } : {}),
-      triggeredAt: shanghaiDateTimeStamp(Date.now()),
-      sessionFilePath: this.sessionStorage.getSessionFilePath(this.storeRootForManaged(managed), managed.id),
-      ...(managed.projectId ? { projectId: managed.projectId } : {}),
-    }
-    if (addedEntries.length > 0) {
-      // One flat read covers every added entry; missing configs seed a write
-      // that can itself throw — the catch keeps the trigger alive.
-      let labelNames: Map<string, string> | null = null
-      try {
-        labelNames = new Map(listLabelsFlat(managed.workspace.rootPath).map((label) => [label.id, label.name]))
-      } catch (error) {
-        sessionLog.warn(`[ProjectAutomations] trigger source: label config read failed, reporting ids only:`, error)
+    // JSON.stringify an entry wholesale when it overflows). TWO fault layers,
+    // so a trigger can never be lost and the mutation points never see a
+    // synchronous throw:
+    // - per-field catches: a failing label/status config read (sync disk,
+    //   missing configs seed a write that can itself throw) degrades THAT
+    //   field to ids / raw values;
+    // - one outer barrier around the WHOLE assembly: anything else that
+    //   throws (a hostile session object, a surprise store root, …) leaves
+    //   the source undefined — one warn line, and the CALL still happens
+    //   with the bare change instead of bubbling back into the mutation
+    //   points and breaking the label/status write itself.
+    let triggerSource: AutomationTriggerSource | undefined
+    try {
+      triggerSource = {
+        sessionId: managed.id,
+        // A non-string name must not enter truncateCodePoints (it would
+        // throw) — omit the name instead.
+        ...(typeof managed.name === 'string' && managed.name
+          ? { sessionName: truncateCodePoints(managed.name, TRIGGER_SOURCE_NAME_MAX) }
+          : {}),
+        triggeredAt: shanghaiDateTimeStamp(Date.now()),
+        sessionFilePath: this.sessionStorage.getSessionFilePath(this.storeRootForManaged(managed), managed.id),
+        ...(managed.projectId ? { projectId: managed.projectId } : {}),
       }
-      triggerSource.addedLabels = addedEntries.map((entry) => {
-        const parsed = parseLabelEntry(entry)
-        const name = labelNames?.get(parsed.id)
-        return {
-          id: parsed.id,
-          ...(name ? { name } : {}),
-          // rawValue is the stored text after "::" — the honest string form
-          // (the typed value may be a Date, which is not display text).
-          ...(parsed.rawValue !== undefined ? { value: parsed.rawValue } : {}),
+      if (addedEntries.length > 0) {
+        // One flat read covers every added entry.
+        let labelNames: Map<string, string> | null = null
+        try {
+          labelNames = new Map(listLabelsFlat(managed.workspace.rootPath).map((label) => [label.id, label.name]))
+        } catch (error) {
+          sessionLog.warn(`[ProjectAutomations] trigger source: label config read failed, reporting ids only:`, error)
         }
-      })
-    }
-    if (sessionStatus !== undefined) {
-      let fromName: string | undefined
-      let toName: string | undefined
-      try {
-        const statuses = listStatuses(managed.workspace.rootPath)
-        const t = setupI18n().t
-        const fromStatus = previous.sessionStatus !== undefined
-          ? statuses.find((status) => status.id === previous.sessionStatus)
-          : undefined
-        const toStatus = statuses.find((status) => status.id === sessionStatus)
-        if (fromStatus) fromName = getStatusDisplayName(fromStatus, t)
-        if (toStatus) toName = getStatusDisplayName(toStatus, t)
-      } catch (error) {
-        sessionLog.warn(`[ProjectAutomations] trigger source: status config read failed, reporting raw values:`, error)
+        triggerSource.addedLabels = addedEntries.map((entry) => {
+          const parsed = parseLabelEntry(entry)
+          const name = labelNames?.get(parsed.id)
+          return {
+            id: parsed.id,
+            ...(name ? { name } : {}),
+            // rawValue is the stored text after "::" — the honest string form
+            // (the typed value may be a Date, which is not display text).
+            ...(parsed.rawValue !== undefined ? { value: parsed.rawValue } : {}),
+          }
+        })
       }
-      triggerSource.statusChange = {
-        ...(previous.sessionStatus !== undefined ? { from: previous.sessionStatus } : {}),
-        ...(fromName !== undefined ? { fromName } : {}),
-        to: sessionStatus,
-        ...(toName !== undefined ? { toName } : {}),
+      if (sessionStatus !== undefined) {
+        let fromName: string | undefined
+        let toName: string | undefined
+        try {
+          const statuses = listStatuses(managed.workspace.rootPath)
+          const t = setupI18n().t
+          const fromStatus = previous.sessionStatus !== undefined
+            ? statuses.find((status) => status.id === previous.sessionStatus)
+            : undefined
+          const toStatus = statuses.find((status) => status.id === sessionStatus)
+          if (fromStatus) fromName = getStatusDisplayName(fromStatus, t)
+          if (toStatus) toName = getStatusDisplayName(toStatus, t)
+        } catch (error) {
+          sessionLog.warn(`[ProjectAutomations] trigger source: status config read failed, reporting raw values:`, error)
+        }
+        triggerSource.statusChange = {
+          ...(previous.sessionStatus !== undefined ? { from: previous.sessionStatus } : {}),
+          ...(fromName !== undefined ? { fromName } : {}),
+          to: sessionStatus,
+          ...(toName !== undefined ? { toName } : {}),
+        }
       }
+    } catch (error) {
+      sessionLog.warn(`[ProjectAutomations] trigger source assembly failed, handing the scheduler the bare change:`, error)
+      triggerSource = undefined
     }
     this.projectAutomationScheduler?.onSessionMetadataTransition(managed.id, change, triggerSource).catch((error) => {
       sessionLog.error(`[ProjectAutomations] trigger evaluation failed:`, error)

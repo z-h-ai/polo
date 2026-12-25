@@ -344,5 +344,47 @@ describe('session metadata transitions feed the PA trigger path (POO-503)', () =
         rmSync(join(tmpRoot, 'labels'), { force: true })
       }
     })
+
+    it('a non-string session name neither throws nor lands in the source — the call still happens', () => {
+      saveLabelConfig(tmpRoot, { version: 1, labels: [{ id: 'lbl-po', name: 'PO号' }] })
+      const managed = seedManaged({ id: 'src-name', projectId: 'proj-a', labels: [] })
+      ;(managed as unknown as { name: unknown }).name = 123
+      managed.labels = ['lbl-po::4321']
+      expect(() => note(managed, { labels: [], sessionStatus: 'todo' })).not.toThrow()
+      expect(calls).toHaveLength(1)
+      const { triggerSource } = calls[0]!
+      expect(triggerSource).toBeDefined()
+      expect(triggerSource.sessionName).toBeUndefined()
+      // Everything else about the source is untouched.
+      expect(triggerSource.addedLabels).toEqual([{ id: 'lbl-po', name: 'PO号', value: '4321' }])
+      expect(triggerSource.sessionFilePath).toBe(getSessionFilePath(projectSessionStoreRoot(tmpRoot, 'proj-a'), 'src-name'))
+    })
+
+    it('the same base label added twice (valued + boolean) is listed ONCE, first entry wins', () => {
+      saveLabelConfig(tmpRoot, { version: 1, labels: [{ id: 'priority', name: '优先级' }] })
+      const managed = seedManaged({ id: 'src-dedupe', projectId: 'proj-a', labels: [] })
+      managed.labels = ['priority::3', 'priority']
+      note(managed, { labels: [], sessionStatus: 'todo' })
+      expect(calls).toHaveLength(1)
+      // One entry per base id — the FIRST entry carries the value the user
+      // set, the boolean echo is not a second 「优先级」 row.
+      expect(calls[0]!.triggerSource.addedLabels).toEqual([{ id: 'priority', name: '优先级', value: '3' }])
+      expect(calls[0]!.change).toEqual({ addedLabelIds: ['priority'] })
+    })
+
+    it('anything else throwing during assembly degrades the source to undefined — the CALL still happens', () => {
+      // A synthetic barrier drill: a corrupt managed session makes the
+      // store-root resolution throw INSIDE the assembly (past the per-field
+      // catches). The mutation point must see neither a throw nor a lost
+      // trigger — just a bare change.
+      const managed = seedManaged({ id: 'src-barrier', projectId: 'proj-a', labels: [] })
+      ;(managed as unknown as { workspace: unknown }).workspace = null
+      managed.labels = ['lbl-po::4321']
+      expect(() => note(managed, { labels: [], sessionStatus: 'todo' })).not.toThrow()
+      expect(calls).toHaveLength(1)
+      expect(calls[0]!.sessionId).toBe('src-barrier')
+      expect(calls[0]!.change).toEqual({ addedLabelIds: ['lbl-po'] })
+      expect(calls[0]!.triggerSource).toBeUndefined()
+    })
   })
 })
