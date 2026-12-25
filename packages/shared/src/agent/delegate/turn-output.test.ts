@@ -33,7 +33,7 @@ describe('POO-534 — 回合产出记账 (turn-output)', () => {
     })).toBe(6000)
   })
 
-  it('Edit：顶层 newText 兼容；new_string（Claude 形状）兼容；两者共存不重复计', () => {
+  it('Edit：顶层 newText 兼容；new_string（Claude 形状）兼容；两种形状共存时相加', () => {
     expect(writtenContentBytes('Edit', { path: 'a.md', newText: 'c'.repeat(100) })).toBe(100)
     expect(writtenContentBytes('Edit', { path: 'a.md', new_string: 'c'.repeat(100) })).toBe(100)
     expect(writtenContentBytes('Edit', { edits: [{ oldText: 'x', newText: 'c'.repeat(50) }], newText: 'c'.repeat(100) })).toBe(150)
