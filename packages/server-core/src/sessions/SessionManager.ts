@@ -4684,6 +4684,14 @@ export class SessionManager implements ISessionManager {
       sessionRuntimeHooks.onSessionStarted()
     } else if (was && !processing) {
       managed.browserFastAbortController?.abort()
+      // POO-502: the turn boundary retires the steers recorded this round. A
+      // steer that WAS delivered never reports back, so without this sweep its
+      // record would linger and a later same-text undelivered report (「继续」
+      // is the common case) would pair to the STALE record and re-queue the
+      // old message id instead of the new one. Every steer_undelivered event
+      // is consumed before the turn's terminal reaches this exit, so the
+      // sweep cannot eat a report that still belongs to this round.
+      managed.pendingSteerSends = []
       sessionRuntimeHooks.onSessionStopped()
     }
   }

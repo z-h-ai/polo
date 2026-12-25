@@ -1204,6 +1204,97 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     expect(chatCalls[1]!.message).toContain('<file_edit_target>')
   }, 20_000)
 
+  it('POO-502: a delivered steer leaves no stale record — a later same-text undelivered steer re-queues its OWN message id', async () => {
+    // 「继续」is the everyday repeated short text: if turn 1's DELIVERED
+    // steer record lingered past its turn, turn 2's undelivered report would
+    // pair to the stale record and re-queue turn 1's message id — the new
+    // bubble would sit at「已转交」with no reply. The turn boundary (true→
+    // false in setProcessing) sweeps the records; steer_undelivered events
+    // are all consumed before that exit.
+    const fakeAgent = installAgent()
+    // Ack-style redirect: success on the wire, records ride pendingSteerSends.
+    ;(fakeAgent as unknown as { redirect: (text: string) => boolean }).redirect = (text: string) => {
+      redirectCalls.push(text)
+      return true
+    }
+    let releaseTurn1: () => void = () => {}
+    const turnGate1 = new Promise<void>(resolve => { releaseTurn1 = resolve })
+    let releaseTurn2: () => void = () => {}
+    const turnGate2 = new Promise<void>(resolve => { releaseTurn2 = resolve })
+    let pendingSteer2: string | null = null
+    ;(fakeAgent as unknown as { chat: unknown }).chat = async function* (message: string, attachments: unknown, options: unknown) {
+      chatCalls.push({ message, attachments, options })
+      if (chatCalls.length === 1) await turnGate1
+      if (chatCalls.length === 2) {
+        await turnGate2
+        // Turn 2's steer is reported undelivered by the exact text handed to
+        // redirect(); turn 1's steer was DELIVERED and reports nothing.
+        if (pendingSteer2 !== null) {
+          const text = pendingSteer2
+          pendingSteer2 = null
+          yield { type: 'steer_undelivered' as const, message: text }
+        }
+      }
+      for (const event of [{ type: 'complete' as const }]) yield event
+    }
+    const managed = seedProjectSession('sm-ack-steer-stale-record', { isProcessing: false }) as never as {
+      agent?: unknown
+      isProcessing: boolean
+      messageQueue: Array<{ messageId?: string }>
+      pendingSteerSends?: Array<{ text: string; messageId: string; message: string }>
+      messages: Array<{ id: string; role: string; content: string }>
+    }
+    managed.agent = fakeAgent
+
+    // Turn 1: steer「继续」into the live turn — the base delivers it, so NO
+    // undelivered report ever comes back.
+    const first = sm.sendMessage('sm-ack-steer-stale-record', 'first message')
+    await waitUntil(() => chatCalls.length === 1)
+    expect(managed.isProcessing).toBe(true)
+    const steer1 = sm.sendMessage('sm-ack-steer-stale-record', '继续')
+    await steer1
+    const steerBubbles1 = managed.messages.filter(m => m.role === 'user' && m.content === '继续')
+    expect(steerBubbles1).toHaveLength(1)
+    const steer1Id = steerBubbles1[0]!.id
+    expect(managed.pendingSteerSends).toHaveLength(1)
+    expect(managed.pendingSteerSends![0]!.messageId).toBe(steer1Id)
+
+    // Turn 1 ends: the record is swept with the turn boundary.
+    releaseTurn1()
+    await first
+    await waitUntil(() => managed.isProcessing === false)
+    expect(managed.pendingSteerSends).toHaveLength(0)
+
+    // Turn 2: the SAME text steered into a NEW turn — and this time NOT
+    // delivered.
+    const second = sm.sendMessage('sm-ack-steer-stale-record', 'second message')
+    await waitUntil(() => chatCalls.length === 2)
+    const steer2 = sm.sendMessage('sm-ack-steer-stale-record', '继续')
+    await steer2
+    const steerBubbles2 = managed.messages.filter(m => m.role === 'user' && m.content === '继续')
+    expect(steerBubbles2).toHaveLength(2)
+    const steer2Id = steerBubbles2[1]!.id
+    expect(managed.pendingSteerSends).toHaveLength(1)
+    expect(managed.pendingSteerSends![0]!.messageId).toBe(steer2Id)
+
+    releaseTurn2()
+    pendingSteer2 = '继续'
+    await second
+    // The report pairs to turn 2's record: the replay runs on turn 2's
+    // message id (observable through the replay's user_message event — the
+    // existingMessageId path emits the EXISTING bubble, no new one).
+    await waitUntil(() => chatCalls.length === 3)
+    expect(managed.messageQueue).toHaveLength(0)
+    expect(managed.pendingSteerSends).toHaveLength(0)
+    const processingEvents = events.filter(e => e.type === 'user_message' && (e as { status?: string }).status === 'processing') as Array<{ message: { id: string } }>
+    expect(processingEvents.length).toBeGreaterThanOrEqual(1)
+    expect(processingEvents.at(-1)!.message.id).toBe(steer2Id)
+    // No duplicate bubble: still exactly two「继续」bubbles.
+    expect(managed.messages.filter(m => m.role === 'user' && m.content === '继续')).toHaveLength(2)
+    // The replayed turn got the original text.
+    expect(chatCalls[2]!.message).toContain('继续')
+  }, 20_000)
+
   it('a replayed message steered into ANOTHER live turn gets its snapshot bodies in the redirect; storage untouched (patch A4 P3)', async () => {
     catalogBehavior.catalog = { callable: [projectSkillFixture('alpha', 'Alpha')], unavailable: [] }
     redirectSteers = true
