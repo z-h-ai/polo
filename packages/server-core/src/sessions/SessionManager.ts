@@ -16432,6 +16432,39 @@ export class SessionManager implements ISessionManager {
       }
     }
 
+    // POO-502 r3 (P1): steers handed to the live turn ride the SAME restore
+    // path as queued messages. The engine clears its ack registry silently on
+    // a user stop (no steer_undelivered report — a report here would push the
+    // text back into the just-emptied queue and auto-start a new turn the
+    // user asked to stop), so without this the record would be swept at the
+    // turn boundary and the steered message lost. Not lost, not auto-sent:
+    //  - queue preserved (no-motion watchdog replay): re-queue the records —
+    //    they replay behind the wedged turn's own message, the same outcome
+    //    the report used to produce;
+    //  - queue cleared: merge the record bodies into queuedTexts so they are
+    //    restored to the input box together with the other queued messages
+    //    (both the silent and the non-silent interrupted event carry them).
+    const pendingSteerRecords = managed.pendingSteerSends ?? []
+    if (pendingSteerRecords.length > 0) {
+      managed.pendingSteerSends = []
+      if (options?.preserveQueuedMessages) {
+        for (const record of pendingSteerRecords) {
+          managed.messageQueue.push({
+            message: record.message,
+            attachments: record.attachments,
+            storedAttachments: record.storedAttachments,
+            options: record.options,
+            messageId: record.messageId,
+            optimisticMessageId: record.optimisticMessageId,
+          })
+        }
+      } else {
+        for (const record of pendingSteerRecords) {
+          queuedTexts.push(record.message)
+        }
+      }
+    }
+
     // POO-481 U4 re-review (E3 narrowing): the same-turn identity of a re-stop
     // is NOT stopRequested — a silent cancel (redirect / no-motion watchdog)
     // arms it within an unrelated turn too, which made that turn's user Stop
@@ -22494,7 +22527,12 @@ export class SessionManager implements ISessionManager {
             optimisticMessageId: recorded.optimisticMessageId,
           })
           this.persistSession(managed)
-          managed.wasInterrupted = true
+          // POO-502 r3 (review P2): no wasInterrupted here. The replayed
+          // message is its OWN turn whose PREVIOUS turn ended completely —
+          // stamping「被打断」would inject the "previous response was cut
+          // short" context note built on a false fact (every cold-start
+          // replay carried it on the real device). The legacy fallback path
+          // below keeps its original stamping behaviour.
           break
         }
         // POO-293 patch A4 (review P2): since patch A3 the steer text is the

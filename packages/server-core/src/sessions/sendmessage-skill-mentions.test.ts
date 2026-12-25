@@ -1196,6 +1196,11 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     expect(chatCalls[1]!.message).toContain('check [skill:alpha] steered mid-turn')
     expect(chatCalls[1]!.message).not.toContain('<invoked_skills>')
     expect(chatCalls[1]!.message).not.toContain('INSTRUCTIONS FOR Alpha')
+    // POO-502 r3 (review P2): the recorded path does NOT stamp
+    // wasInterrupted — the replay's previous turn ended completely, so the
+    // "previous response was cut short" context note (built on a false fact)
+    // must be absent.
+    expect(chatCalls[1]!.message).not.toContain('previous assistant response was interrupted')
     const replayOptions = chatCalls[1]!.options as { satisfiedSkillSlugs?: string[] }
     expect(replayOptions.satisfiedSkillSlugs).toEqual(['alpha'])
     // The recorded send options survive the re-queue: the replayed turn binds
@@ -1293,6 +1298,59 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     expect(managed.messages.filter(m => m.role === 'user' && m.content === '继续')).toHaveLength(2)
     // The replayed turn got the original text.
     expect(chatCalls[2]!.message).toContain('继续')
+  }, 20_000)
+
+  it('POO-502 r3: a user stop restores the undelivered-steer text to the input box — no report, no auto new turn', async () => {
+    const fakeAgent = installAgent()
+    // Ack-style redirect: success on the wire. The engine clears its ack
+    // registry SILENTLY on a user stop (pi-agent.ts r3 — "stopping means do
+    // not start new turns"), so NO steer_undelivered event arrives and the
+    // session layer must restore the record itself.
+    ;(fakeAgent as unknown as { redirect: (text: string) => boolean }).redirect = (text: string) => {
+      redirectCalls.push(text)
+      return true
+    }
+    let releaseControl: () => void = () => {}
+    const turnGate = new Promise<void>(resolve => { releaseControl = resolve })
+    ;(fakeAgent as unknown as { chat: unknown }).chat = async function* (message: string, attachments: unknown, options: unknown) {
+      chatCalls.push({ message, attachments, options })
+      if (chatCalls.length === 1) await turnGate
+      for (const event of [{ type: 'complete' as const }]) yield event
+    }
+    const managed = seedProjectSession('sm-ack-steer-userstop', { isProcessing: false }) as never as {
+      agent?: unknown
+      isProcessing: boolean
+      messageQueue: Array<Record<string, unknown>>
+      pendingSteerSends?: Array<{ text: string; messageId: string; message: string }>
+      messages: Array<{ id: string; role: string; content: string }>
+    }
+    managed.agent = fakeAgent
+
+    const first = sm.sendMessage('sm-ack-steer-userstop', 'first message')
+    await waitUntil(() => chatCalls.length === 1)
+    expect(managed.isProcessing).toBe(true)
+
+    // Steer「继续」into the live turn: recorded; no ack comes back before
+    // the user stops.
+    const steer = sm.sendMessage('sm-ack-steer-userstop', '继续')
+    await steer
+    expect(managed.pendingSteerSends).toHaveLength(1)
+    expect(managed.messageQueue).toHaveLength(0)
+
+    // The user stops: the record body rides the queued-texts restoration.
+    await sm.cancelProcessing('sm-ack-steer-userstop')
+    const interrupted = events.find(e => e.type === 'interrupted') as { queuedMessages?: string[] } | undefined
+    expect(interrupted).toBeDefined()
+    expect(interrupted!.queuedMessages).toContain('继续')
+    expect(managed.messageQueue).toHaveLength(0)
+    expect(managed.pendingSteerSends).toHaveLength(0)
+
+    // The turn's own exit finds an empty queue: nothing auto-replays.
+    releaseControl()
+    await first
+    await waitUntil(() => managed.isProcessing === false)
+    expect(chatCalls).toHaveLength(1)
+    expect(managed.messageQueue).toHaveLength(0)
   }, 20_000)
 
   it('a replayed message steered into ANOTHER live turn gets its snapshot bodies in the redirect; storage untouched (patch A4 P3)', async () => {

@@ -397,6 +397,37 @@ describe('no-motion watchdog: silent replay once, then no_response (POO-479)', (
     expect(aborts).toEqual(['forceAbort'])
   })
 
+  it('POO-502 r3 — the watchdog replay re-queues the undelivered-steer records behind the wedged message (no loss on the silent path)', async () => {
+    // The engine clears its ack registry silently on the watchdog's stop
+    // (UserStop reason — no steer_undelivered report), so the record the
+    // session holds is all that is left of the steered message. The silent
+    // cancel PRESERVES the queue: the records re-queue there and replay
+    // behind the wedged turn's own message.
+    const aborts: string[] = []
+    const managed = seedSession('sess-no-motion-steer-record', aborts)
+    ;(managed as unknown as { pendingSteerSends?: Array<Record<string, unknown>> }).pendingSteerSends = [{
+      text: '继续',
+      messageId: 'steered-msg-1',
+      message: '继续',
+      options: undefined,
+      attachments: undefined,
+      storedAttachments: undefined,
+      optimisticMessageId: undefined,
+    }]
+    ;(managed as unknown as { messages: Array<{ id?: string; role?: string; content?: string; timestamp?: number }> }).messages.push({ id: 'steered-msg-1', role: 'user', content: '继续', timestamp: Date.now() })
+
+    sm['noteTurnEventForNoMotionWatch'](managed as never, { type: 'prompt_dispatched' }, loopContext())
+    sm['handleNoMotionTimeout']('sess-no-motion-steer-record')
+    await new Promise(r => setTimeout(r, 30))
+
+    const typedManaged = managed as unknown as { messageQueue: Array<{ messageId?: string; message?: string }>; pendingSteerSends?: Array<unknown> }
+    // The wedged message replays at the queue FRONT; the steered record
+    // follows it (it was sent during the wedged turn).
+    expect(typedManaged.messageQueue.map(entry => entry.messageId)).toEqual([TEST_MESSAGE_ID, 'steered-msg-1'])
+    expect(typedManaged.messageQueue[1]!.message).toBe('继续')
+    expect(typedManaged.pendingSteerSends).toHaveLength(0)
+  })
+
   it('review P1-2 — TURN_RUNTIME_FLAGS.watchdogs:false gates the main process: no arming, no resend, no terminal', () => {
     TURN_RUNTIME_FLAGS.watchdogs = false
     const aborts: string[] = []
