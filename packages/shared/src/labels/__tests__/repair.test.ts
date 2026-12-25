@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
-import { mkdtempSync, readFileSync, rmSync, statSync, existsSync } from 'fs';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, existsSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { repairLegacyLabelIds } from '../repair.ts';
@@ -122,5 +122,33 @@ describe('repairLegacyLabelIds (POO-510)', () => {
     const result = await repairLegacyLabelIds(workspaceRoot);
     expect(result).toEqual({ repaired: 1, sessionsUpdated: 0 });
     expect(flattenLabels(loadLabelConfig(workspaceRoot).labels)[0]!.id).toBe(deriveLabelIdBase('已完成'));
+  });
+
+  it('session write failure → config.json untouched and repair REJECTS (sessions-before-config order)', async () => {
+    seedConfig([{ id: 'bug', name: 'Bug' }, { id: '', name: '已完成' }]);
+    const created = await createSession(workspaceRoot, { name: 's1', labels: ['', 'bug'] });
+
+    // Sabotage the session WRITE for real: the persistence queue writes a
+    // temp file inside the session dir and renames it over session.jsonl —
+    // a read-only session dir makes that fail with EACCES, and flush()
+    // rethrows the persisted error, so updateSessionMetadata rejects.
+    const sessionDir = join(workspaceRoot, 'sessions', created.id);
+    chmodSync(sessionDir, 0o500);
+    try {
+      const configPath = join(workspaceRoot, 'labels/config.json');
+      const before = { content: readFileSync(configPath, 'utf-8'), mtimeMs: statSync(configPath).mtimeMs };
+
+      // The repair must refuse, not half-apply: the rename must never reach
+      // the config when a session step fails — the next boot recomputes the
+      // SAME new id (deterministic algorithm + unchanged config) and redoes it.
+      await expect(repairLegacyLabelIds(workspaceRoot)).rejects.toThrow();
+
+      const config = loadLabelConfig(workspaceRoot);
+      expect(config.labels.find(l => l.name === '已完成')!.id).toBe('');
+      expect(readFileSync(configPath, 'utf-8')).toBe(before.content);
+      expect(statSync(configPath).mtimeMs).toBe(before.mtimeMs);
+    } finally {
+      chmodSync(sessionDir, 0o700); // let afterEach's rmSync work
+    }
   });
 });

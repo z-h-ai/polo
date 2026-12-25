@@ -49,8 +49,11 @@ export async function repairLegacyLabelIds(
   // to one empty-id node vs another, so renaming more than one would guess
   // which entries belong where. In practice a workspace only ever has ONE —
   // the legacy uniqueness loop handed the second Chinese-named label '-2'.
-  // ('-2' and friends are format-valid ids and keep working as-is; they are
-  // deliberately not renamed.)
+  // ('-2' and friends are ids the old collision loop bumped out of an EMPTY
+  // base. They are NOT format-valid — isValidLabelIdFormat('-2') is false,
+  // the first character is '-' — but session entries still match them by
+  // exact id equality, so they keep resolving. This hot fix deliberately
+  // leaves them alone.)
   const existing = collectAllIds(config.labels);
   existing.delete('');
   const newId = generateLabelId(emptyNode.name, existing);
