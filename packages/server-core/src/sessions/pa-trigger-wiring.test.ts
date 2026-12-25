@@ -206,8 +206,10 @@ describe('POO-503: the auto-label mutation point fires the trigger (behavioral)'
     // The mutation: the label entry joined the session…
     expect(managed.labels).toContain('lbl-po::4321')
     // …and the trigger path saw the EDGE (one call, only the ADDED ids).
+    // POO-524: the payload carries the BASE id — valued entries and their
+    // base id are the same label for trigger matching.
     expect(transitions).toEqual([
-      { sessionId: 'auto-label-1', change: { addedLabelIds: ['lbl-po::4321'] } },
+      { sessionId: 'auto-label-1', change: { addedLabelIds: ['lbl-po'] } },
     ])
     await sending
   })

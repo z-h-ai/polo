@@ -191,7 +191,7 @@ import {
   type AssistantStartReservation,
 } from '../runtime/assistant-executions'
 import { InitGate } from '@polo-ai/server-core/domain'
-import { i18n, LOCALE_REGISTRY, type LanguageCode } from '@polo-ai/shared/i18n'
+import { i18n, setupI18n, LOCALE_REGISTRY, type LanguageCode } from '@polo-ai/shared/i18n'
 import { writeDiagEvent } from '@polo-ai/shared/diagnostics'
 import {
   getWorkspaces,
@@ -291,7 +291,8 @@ import { evaluateAutoLabels } from '@polo-ai/shared/labels/auto'
 import { listLabels, loadLabelConfig } from '@polo-ai/shared/labels/storage'
 import { extractLabelId, resolveSessionLabels, resolveTriggerLabel } from '@polo-ai/shared/labels'
 import { ensureLabelsExist } from '@polo-ai/shared/labels/crud'
-import { loadStatusConfig } from '@polo-ai/shared/statuses/storage'
+import { loadStatusConfig, listStatuses } from '@polo-ai/shared/statuses/storage'
+import { resolveTriggerStatus } from '@polo-ai/shared/statuses/resolve'
 import { AutomationSystem, createPromptHistoryEntry, appendAutomationHistoryEntry, type AutomationSystemMetadataSnapshot } from '@polo-ai/shared/automations'
 import { suspendLegacyWorkspaceAutomations } from '../automations/legacy-suspend'
 // POO-496: project automation scheduler + its admin adapter (server-side).
@@ -4409,10 +4410,11 @@ export class SessionManager implements ISessionManager {
         if (projectId !== sessionProjectId) {
           return { ok: false, error: '只能给当前对话所属的项目设置任务' }
         }
-        // POO-510: the model may put a spoken label NAME in trigger.labelId —
-        // resolve it (or fail with the available-labels list) BEFORE schema
-        // parsing, so the server never sees an unresolved name.
-        const labelResolved = this.resolveTriggerLabelNameInInput(managed, input)
+        // POO-510/POO-525: the model may put a spoken label/status NAME in
+        // trigger.labelId / trigger.status — resolve them (or fail with the
+        // available list) BEFORE schema parsing, so the server never sees an
+        // unresolved name.
+        const labelResolved = this.resolveTriggerRefsInInput(managed, input)
         if (!labelResolved.ok) {
           return { ok: false, error: labelResolved.error }
         }
@@ -4475,11 +4477,11 @@ export class SessionManager implements ISessionManager {
         if (projectId !== sessionProjectId) {
           return { ok: false, error: '只能改当前对话所属的项目的任务' }
         }
-        // POO-510: same label-name resolution as create — update inputs are
-        // partial (trigger may be absent/null/only-one-field), so anything
-        // that is not a labelAdd trigger with a non-blank labelId rides
-        // through untouched.
-        const labelResolved = this.resolveTriggerLabelNameInInput(managed, input)
+        // POO-510/POO-525: same trigger-name resolution as create — update
+        // inputs are partial (trigger may be absent/null/only-one-field), so
+        // anything that is not a labelAdd/sessionStatus trigger with a
+        // non-blank labelId/status rides through untouched.
+        const labelResolved = this.resolveTriggerRefsInInput(managed, input)
         if (!labelResolved.ok) {
           return { ok: false, error: labelResolved.error }
         }
@@ -4503,19 +4505,22 @@ export class SessionManager implements ISessionManager {
   }
 
   /**
-   * POO-510: the automations_* tools pass `trigger.labelId` through verbatim
-   * and the model has no tool to look up label ids — a label NAME spoken by
-   * the user used to be stored (or schema-rejected) as-is. Before contract
-   * parsing this resolves a labelAdd trigger's labelId against the workspace
-   * label config: an exact label id passes through (matchedBy 'id'), anything
-   * else is matched case/whitespace-insensitively against label names. On
-   * failure the resolution error (which lists the available labels) is
+   * POO-510/POO-525: the automations_* tools pass `trigger.labelId` /
+   * `trigger.status` through verbatim and the model has no tool to look up
+   * label or status ids — a NAME spoken by the user used to be stored (or
+   * schema-rejected) as-is. Before contract parsing this resolves a labelAdd
+   * trigger's labelId against the workspace label config and a sessionStatus
+   * trigger's status against the workspace statuses (exact id, then the
+   * localized display name the user sees, and only when no display name
+   * matched the raw label): an exact id passes
+   * through (matchedBy 'id'), anything else is matched by name. On failure
+   * the resolution error (which lists the available labels/statuses) is
    * returned and the server is NEVER called. All other fields ride through
    * untouched — update inputs are partial, so a non-object trigger (absent,
-   * null when switching kinds), another event, or a blank/missing labelId
+   * null when switching kinds), another event, or a blank/missing field
    * falls back to the original input and the schema's own verdict.
    */
-  private resolveTriggerLabelNameInInput(
+  private resolveTriggerRefsInInput(
     managed: ManagedSession,
     input: unknown,
   ): { ok: true; input: unknown } | { ok: false; error: string } {
@@ -4528,21 +4533,43 @@ export class SessionManager implements ISessionManager {
       return { ok: true, input }
     }
     const triggerRecord = trigger as Record<string, unknown>
+    let resolvedTrigger: Record<string, unknown> = triggerRecord
+    // POO-510: a spoken label NAME in a labelAdd trigger resolves to the id.
     if (
-      triggerRecord.event !== 'labelAdd'
-      || typeof triggerRecord.labelId !== 'string'
-      || triggerRecord.labelId.trim() === ''
+      triggerRecord.event === 'labelAdd'
+      && typeof triggerRecord.labelId === 'string'
+      && triggerRecord.labelId.trim() !== ''
     ) {
-      return { ok: true, input }
+      const labelConfig = loadLabelConfig(managed.workspace.rootPath)
+      const resolved = resolveTriggerLabel(triggerRecord.labelId, labelConfig.labels)
+      if (!resolved.ok) {
+        return { ok: false, error: resolved.error }
+      }
+      resolvedTrigger = { ...triggerRecord, labelId: resolved.labelId }
     }
-    const labelConfig = loadLabelConfig(managed.workspace.rootPath)
-    const resolved = resolveTriggerLabel(triggerRecord.labelId, labelConfig.labels)
-    if (!resolved.ok) {
-      return { ok: false, error: resolved.error }
+    // POO-525: a spoken status NAME (or its localized display name) in a
+    // sessionStatus trigger resolves to the status id.
+    if (
+      triggerRecord.event === 'sessionStatus'
+      && typeof triggerRecord.status === 'string'
+      && triggerRecord.status.trim() !== ''
+    ) {
+      const resolved = resolveTriggerStatus(
+        triggerRecord.status,
+        listStatuses(managed.workspace.rootPath),
+        setupI18n().t,
+      )
+      if (!resolved.ok) {
+        return { ok: false, error: resolved.error }
+      }
+      resolvedTrigger = { ...triggerRecord, status: resolved.statusId }
+    }
+    if (resolvedTrigger === triggerRecord) {
+      return { ok: true, input }
     }
     return {
       ok: true,
-      input: { ...record, trigger: { ...triggerRecord, labelId: resolved.labelId } },
+      input: { ...record, trigger: resolvedTrigger },
     }
   }
 
@@ -5285,7 +5312,19 @@ export class SessionManager implements ISessionManager {
     previous: { labels?: string[]; sessionStatus?: string },
   ): void {
     const previousLabels = previous.labels ?? []
-    const addedLabelIds = (managed.labels ?? []).filter((label) => !previousLabels.includes(label))
+    // POO-524: sessions carry valued entries (「priority::3」) but triggers
+    // store BASE ids, and the scheduler matches with .includes() — a raw
+    // entry never matched, so adding a valued label could never fire a
+    // trigger. Report the base ids newly carried now and absent before:
+    // priority::3 fires a priority trigger; a value-only change
+    // (priority::3 → priority::5) is NOT a new label; mixed valued/boolean
+    // entries and duplicates dedupe into one base id each.
+    const previousBaseIds = new Set(previousLabels.map((label) => extractLabelId(label)))
+    const addedLabelIds = [...new Set(
+      (managed.labels ?? [])
+        .filter((label) => !previousBaseIds.has(extractLabelId(label)))
+        .map((label) => extractLabelId(label)),
+    )]
     const sessionStatus = managed.sessionStatus !== previous.sessionStatus && managed.sessionStatus !== undefined
       ? managed.sessionStatus
       : undefined

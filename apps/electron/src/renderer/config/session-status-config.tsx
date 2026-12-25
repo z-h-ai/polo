@@ -3,6 +3,7 @@ import { i18n } from '@polo-ai/shared/i18n'
 import type { TFunction } from 'i18next'
 import type { CSSProperties } from 'react'
 import type { StatusConfig } from '@polo-ai/shared/statuses'
+import { getStatusDisplayName } from '@polo-ai/shared/statuses/resolve'
 import { isEmoji } from '@polo-ai/shared/utils/icon-constants'
 import { resolveEntityColor, getDefaultStatusColor } from '@polo-ai/shared/colors'
 import type { EntityColor } from '@polo-ai/shared/colors'
@@ -145,23 +146,14 @@ export function getStateColor(
   return states.find(s => s.id === stateId)?.resolvedColor
 }
 
-// Canonical labels from shared/statuses/storage.ts. These are identity checks,
-// not translated config: renamed defaults and custom states keep their own text.
-const SYSTEM_STATUS_LABELS: Record<string, { label: string; key: string }> = {
-  backlog: { label: 'Backlog', key: 'status.backlog' },
-  todo: { label: 'Todo', key: 'status.todo' },
-  'needs-review': { label: 'Needs Review', key: 'status.needs-review' },
-  done: { label: 'Done', key: 'status.done' },
-  cancelled: { label: 'Cancelled', key: 'status.cancelled' },
-}
-
+// The canonical system-default table (id → English label + i18n key) lives in
+// shared/statuses/resolve.ts (POO-525) — the automations facade resolves spoken
+// status names against the SAME display rule the renderer shows. These are
+// identity checks, not translated config: renamed defaults and custom states
+// keep their own text.
 /** Resolve only unrenamed system defaults, at render/call time. */
 export function getStatusLabel(state: SessionStatus, t: TFunction = i18n.t): string {
-  const system = Object.hasOwn(SYSTEM_STATUS_LABELS, state.id) ? SYSTEM_STATUS_LABELS[state.id] : undefined
-  if (system && (state.isFixed || state.isDefault) && state.label === system.label) {
-    return t(system.key)
-  }
-  return state.label || state.id
+  return getStatusDisplayName(state, t)
 }
 
 /**
