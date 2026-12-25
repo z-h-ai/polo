@@ -1211,3 +1211,75 @@ test('W25 (P1-2) the continuation request fails with a plain 500: the already-wr
     expect((errorEnds[0]!.event.message.usage as { input?: number } | undefined)?.input ?? 0).toBe(0)
   })
 }, 120_000)
+
+// ---------------------------------------------------------------------------
+// POO-534 (plan §3.6) — the pre-delivery check parking point over the REAL
+// worker: a turn that writes a substantial file (≥ the shared
+// substantialOutputMinBytes threshold) and stops autonomously parks on
+// `polo_pre_deliver_verify {requestId, writtenPaths, replyExcerpt, waitMs}`;
+// the main process' answer (ok:true + overall:'passed') releases the held
+// reply. 收尾边界 only: message_end held until the answer, body deltas
+// (message_update) flowed through live.
+// ---------------------------------------------------------------------------
+
+test('W28 pre-deliver parking: substantial write → polo_pre_deliver_verify (writtenPaths/replyExcerpt/waitMs) → passed answer releases ONE message_end, verifying status, deltas live', async () => {
+  let streamingRequests = 0
+  const bigContent = 'x'.repeat(6_000) // ≥ the 4096-byte threshold (shared DELEGATE_RUNTIME)
+  await withWireWorker({
+    contextWindow: 200_000,
+    toolExecutionPolicy: 'full',
+    upstream: (_body) => {
+      streamingRequests++
+      if (streamingRequests === 1) {
+        return new Response(sseToolCalls([
+          { id: 'call-write', name: 'write', args: JSON.stringify({ path: 'big.txt', content: bigContent }) },
+        ], 'tool_calls'), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      }
+      return new Response(sseStop('the report is complete', 150), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    },
+  }, async io => {
+    const started = io.startTurn('pre-deliver check')
+    // The Write tool asks for permission (full policy) — allow it.
+    const approval = await io.waitFor(m => m.type === 'pre_tool_use_request' && m.canonicalTurnId === started.turnId)
+    io.send({ type: 'pre_tool_use_response', requestId: approval.requestId, action: 'allow' })
+
+    // The worker parks on the pre-delivery check: the request carries the
+    // written path, the held reply's excerpt and the worker's OWN deadline.
+    const requestEnvelope = await io.waitFor(m => m.type === 'event' && m.event?.type === 'polo_pre_deliver_verify', 30_000)
+    const request = requestEnvelope.event
+    expect(request.requestId).toBe(`${started.turnId}:pre-deliver-1`)
+    expect(request.writtenPaths).toEqual(['big.txt'])
+    expect(request.replyExcerpt).toContain('the report is complete')
+    expect(request.waitMs).toBe(300_000)
+
+    // The main process answers: passed → the reply releases, the turn completes.
+    io.send({
+      type: 'pre_deliver_verify_response',
+      requestId: request.requestId,
+      ok: true,
+      verdict: { overall: 'passed', issues: [], summary: 'ok' },
+    })
+    const turn = { turnId: started.turnId, events: (await started.done).events }
+    expectTurnContract(turn.turnId, turn.events, 'completed')
+    const turnEvents = turn.events.filter(m => m.type === 'event' && m.canonicalTurnId === turn.turnId)
+    // The verifying status rode the parking (the「正在核对是否都做到了…」行).
+    expect(turnEvents.some(m => m.event?.type === 'polo_turn_status' && m.event.phase === 'verifying')).toBe(true)
+    // 收尾边界: the tool-call segment's message_end flowed through LIVE (it
+    // carries a toolCall block — the hold gate never parks it); the HELD
+    // final reply is the ONLY assistant message_end after the
+    // polo_pre_deliver_verify request, released before polo_turn_end.
+    const requestIndex = turnEvents.findIndex(m => m.event?.type === 'polo_pre_deliver_verify')
+    const assistantEnds = turnEvents.filter(m => m.event?.type === 'message_end' && m.event.message?.role === 'assistant')
+    expect(assistantEnds).toHaveLength(2)
+    const heldEnds = assistantEnds.filter(m => turnEvents.indexOf(m) > requestIndex)
+    expect(heldEnds).toHaveLength(1)
+    expect(heldEnds[0]!.event.message.content).toEqual([{ type: 'text', text: 'the report is complete' }])
+    // H1: the body deltas reached the main process LIVE (before the terminal).
+    const terminalIndex = turnEvents.findIndex(m => m.event?.type === 'polo_turn_end')
+    const deltas = turnEvents.slice(0, terminalIndex).filter(m => m.event?.type === 'message_update')
+    expect(deltas.length).toBeGreaterThanOrEqual(1)
+    // The write landed on disk (the tracker's byte count came from the file).
+    const cwd = io.sessionPath.replace(/\/session$/, '/cwd')
+    expect(existsSync(join(cwd, 'big.txt'))).toBe(true)
+  })
+}, 120_000)
