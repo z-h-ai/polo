@@ -364,6 +364,39 @@ describe('no-motion watchdog: silent replay once, then no_response (POO-479)', (
     expect(diagLines().filter(line => line.event === 'turn_no_motion_resend')).toHaveLength(0)
   })
 
+  it('POO-502 — steer_undelivered neither arms nor disarms the watch: the report must not clear the cold-start net', async () => {
+    // The Pi worker's undelivered-steer report can arrive BEFORE the turn's
+    // first sign of life (the steer it reports was rejected in the cold-start
+    // window, before the turn even started). Counting it as motion would
+    // clear the 30s fallback and leave a wedged worker without a net; arming
+    // from it would key the replay budget to the wrong message.
+    const aborts: string[] = []
+    const managed = seedSession('sess-no-motion-steer-undelivered', aborts)
+    const typedManaged = managed as unknown as { noMotionWatch?: { timer: ReturnType<typeof setTimeout> }; messageQueue: Array<{ messageId?: string }> }
+
+    // Not armed: the report neither arms nor leaves replay state behind.
+    sm['noteTurnEventForNoMotionWatch'](managed as never, { type: 'steer_undelivered', message: 'rejected steer' } as AgentEvent, loopContext())
+    expect(typedManaged.noMotionWatch).toBeUndefined()
+    sm['handleNoMotionTimeout']('sess-no-motion-steer-undelivered')
+    await new Promise(r => setTimeout(r, 30))
+    expect(typedManaged.messageQueue).toHaveLength(0)
+
+    // Armed in the cold-start window: the report does NOT disarm — the net
+    // stays live for the wedged turn.
+    sm['noteTurnEventForNoMotionWatch'](managed as never, { type: 'prompt_dispatched' }, loopContext())
+    expect(typedManaged.noMotionWatch).toBeDefined()
+    sm['noteTurnEventForNoMotionWatch'](managed as never, { type: 'steer_undelivered', message: 'rejected steer' } as AgentEvent, loopContext())
+    expect(typedManaged.noMotionWatch).toBeDefined()
+
+    // The deadline still fires: the same user message is replayed at the
+    // queue FRONT and the wedged turn cancelled silently.
+    sm['handleNoMotionTimeout']('sess-no-motion-steer-undelivered')
+    await new Promise(r => setTimeout(r, 30))
+    expect(typedManaged.messageQueue).toHaveLength(1)
+    expect(typedManaged.messageQueue[0]!.messageId).toBe(TEST_MESSAGE_ID)
+    expect(aborts).toEqual(['forceAbort'])
+  })
+
   it('review P1-2 — TURN_RUNTIME_FLAGS.watchdogs:false gates the main process: no arming, no resend, no terminal', () => {
     TURN_RUNTIME_FLAGS.watchdogs = false
     const aborts: string[] = []

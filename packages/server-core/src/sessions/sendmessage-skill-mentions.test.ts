@@ -1108,6 +1108,102 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     expect(JSON.stringify(chatCalls[1]).split('INSTRUCTIONS FOR Alpha')).toHaveLength(2)
   }, 20_000)
 
+  it('POO-502: an ack-reported undelivered steer re-queues the FULL original send shape — original bubble text, options, attachments, ids preserved', async () => {
+    catalogBehavior.catalog = { callable: [projectSkillFixture('alpha', 'Alpha')], unavailable: [] }
+    const fakeAgent = installAgent()
+    // Ack-style redirect: success on the wire, and the turn reports the steer
+    // undelivered by the EXACT text it handed to redirect() (the Pi wrapper's
+    // steer_ack{accepted:false} / turn-end fallback shape).
+    let pendingSteer: string | null = null
+    ;(fakeAgent as unknown as { redirect: (text: string) => boolean }).redirect = (text: string) => {
+      redirectCalls.push(text)
+      pendingSteer = text
+      return true
+    }
+    let releaseControl: () => void = () => {}
+    const turnGate = new Promise<void>(resolve => { releaseControl = resolve })
+    const invocationSources: Array<string | undefined> = []
+    ;(fakeAgent as unknown as { setCurrentTurnInvocationSource: (source: unknown) => void }).setCurrentTurnInvocationSource = (source: unknown) => {
+      invocationSources.push(source as string | undefined)
+    }
+    ;(fakeAgent as unknown as { chat: unknown }).chat = async function* (message: string, attachments: unknown, options: unknown) {
+      chatCalls.push({ message, attachments, options })
+      if (chatCalls.length === 1) await turnGate
+      if (pendingSteer !== null) {
+        const text = pendingSteer
+        pendingSteer = null
+        yield { type: 'steer_undelivered' as const, message: text }
+      }
+      for (const event of [{ type: 'complete' as const }]) yield event
+    }
+    const managed = seedProjectSession('sm-ack-steer-undelivered', { isProcessing: false }) as never as {
+      agent?: unknown
+      isProcessing: boolean
+      messageQueue: Array<Record<string, unknown>>
+      pendingSteerSends?: Array<Record<string, unknown>>
+      messages: Array<{ id: string; role: string; content: string }>
+    }
+    managed.agent = fakeAgent
+
+    const first = sm.sendMessage('sm-ack-steer-undelivered', 'first message')
+    await waitUntil(() => chatCalls.length === 1)
+    expect(managed.isProcessing).toBe(true)
+
+    // Steer a mention message WITH the full send shape into the live turn.
+    const sendOptions = {
+      invocationSource: 'desktop' as const,
+      fileEdit: { target: { path: '/tmp/report.md', fileName: 'report.md' } },
+      optimisticMessageId: 'optimistic-1',
+    }
+    const attachments = [{ type: 'text' as const, path: '/tmp/notes.txt', name: 'notes.txt', mimeType: 'text/plain', size: 12 }]
+    const storedAttachments = [{ id: 'att-1', type: 'text', name: 'notes.txt', mimeType: 'text/plain', size: 12, storedPath: '/tmp/stored/notes.txt' }]
+    const second = sm.sendMessage(
+      'sm-ack-steer-undelivered',
+      'check [skill:alpha] steered mid-turn',
+      attachments as never,
+      storedAttachments as never,
+      sendOptions as never,
+    )
+    await second
+    const steeredId = managed.messages.find(m => m.role === 'user' && m.content.startsWith('check [skill:alpha]'))!.id
+
+    // The runtime record keeps the assembled redirect text AND the original
+    // bubble text side by side.
+    expect(managed.pendingSteerSends).toHaveLength(1)
+    const record = managed.pendingSteerSends![0]!
+    expect(redirectCalls[0]).toContain('<invoked_skills>')
+    expect(record.text).toBe(redirectCalls[0])
+    expect(record.message).toBe('check [skill:alpha] steered mid-turn')
+    expect(record.messageId).toBe(steeredId)
+    expect(record.options).toEqual(sendOptions)
+    expect(record.attachments).toEqual(attachments)
+    expect(record.storedAttachments).toEqual(storedAttachments)
+    expect(record.optimisticMessageId).toBe('optimistic-1')
+
+    // The turn ends with the steer undelivered: the report pairs to the
+    // record and re-queues the FULL original shape (the ordinary queue-entry
+    // field set), never the skill-assembled text.
+    releaseControl()
+    await first
+    await waitUntil(() => chatCalls.length === 2)
+    expect(managed.messageQueue).toHaveLength(0)
+    expect(managed.pendingSteerSends).toHaveLength(0)
+    // The replay ran on the SAME message id with the user bubble's ORIGINAL
+    // text (plus the turn's own context blocks — the wasInterrupted reminder
+    // and the recorded fileEdit target — but never the skill-assembled body);
+    // the bodies reached the model exactly once via the replay-assembled
+    // options.
+    expect(chatCalls[1]!.message).toContain('check [skill:alpha] steered mid-turn')
+    expect(chatCalls[1]!.message).not.toContain('<invoked_skills>')
+    expect(chatCalls[1]!.message).not.toContain('INSTRUCTIONS FOR Alpha')
+    const replayOptions = chatCalls[1]!.options as { satisfiedSkillSlugs?: string[] }
+    expect(replayOptions.satisfiedSkillSlugs).toEqual(['alpha'])
+    // The recorded send options survive the re-queue: the replayed turn binds
+    // the recorded invocationSource and rides the recorded fileEdit target.
+    expect(invocationSources.at(-1)).toBe('desktop')
+    expect(chatCalls[1]!.message).toContain('<file_edit_target>')
+  }, 20_000)
+
   it('a replayed message steered into ANOTHER live turn gets its snapshot bodies in the redirect; storage untouched (patch A4 P3)', async () => {
     catalogBehavior.catalog = { callable: [projectSkillFixture('alpha', 'Alpha')], unavailable: [] }
     redirectSteers = true
