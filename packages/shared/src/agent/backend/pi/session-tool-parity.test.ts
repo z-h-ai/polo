@@ -5,9 +5,17 @@ import {
   type SessionToolFilterOptions,
 } from '@polo-ai/session-tools-core';
 import { PI_BACKEND_SESSION_TOOL_NAMES } from '../../pi-agent.ts';
-import { CLAUDE_BACKEND_SESSION_TOOL_NAMES } from '../../session-scoped-tools.ts';
+import { CLAUDE_BACKEND_SESSION_TOOL_NAMES, getSessionScopedTools } from '../../session-scoped-tools.ts';
 import { getSessionToolProxyDefs } from './session-tool-defs.ts';
 import { FEATURE_FLAGS } from '../../../feature-flags.ts';
+
+/** The installed SDK keeps the registered tools on `instance._registeredTools`
+ * keyed by bare tool name (same seam as project-automations-visibility.test.ts
+ * and assistant-host-tools-routing.test.ts). */
+function claudeRegisteredTools(server: unknown): Record<string, unknown> {
+  const instance = (server as { instance?: { _registeredTools?: Record<string, unknown> } }).instance;
+  return instance?._registeredTools ?? {};
+}
 
 describe('Pi backend session tool parity', () => {
   it('implements all backend-mode session tools from core registry', () => {
@@ -110,5 +118,39 @@ describe('Pi proxy defs vs canonical defs parity (full-visibility matrix)', () =
     // from getSessionToolProxyDefs and goal_update silently vanished on Pi),
     // never an accepted asymmetry — do not add silent exceptions here.
     expect([...proxyNames].sort()).toEqual([...canonicalNames].sort());
+  });
+});
+
+describe('POO-535: delegate joins BOTH channels under the same flag (UC-04)', () => {
+  const WS = '/tmp/parity-delegate-ws';
+
+  it('Pi channel: mcp__session__delegate is visible under the full-visibility matrix', () => {
+    const proxyNames = getSessionToolProxyDefs(ALL_VISIBILITY_FLAGS_ON).map((d) => d.name);
+    expect(proxyNames).toContain('mcp__session__delegate');
+  });
+
+  it('Claude channel: the adapter mounts the delegate tool when allowDelegate arms', () => {
+    const armed = claudeRegisteredTools(
+      getSessionScopedTools('parity-delegate-armed', WS, WS, undefined, undefined, { allowDelegate: true }),
+    );
+    expect(Object.keys(armed)).toContain('delegate');
+  });
+
+  it('Claude channel: fail-closed — no flag, no delegate tool', () => {
+    const unarmed = claudeRegisteredTools(
+      getSessionScopedTools('parity-delegate-unarmed', WS, WS, undefined, undefined, { allowDelegate: false }),
+    );
+    expect(Object.keys(unarmed)).not.toContain('delegate');
+  });
+
+  it('two channels see the SAME canonical name under the flag (one registry, two spellings)', () => {
+    // The canonical registry owns the name once; Pi prefixes mcp__session__,
+    // the Claude adapter registers the bare name (the SDK prefixes it at the
+    // protocol level). The parity guard already forces both backend lists to
+    // declare it — this pins the VISIBLE surfaces to the same flag.
+    expect(getSessionToolDefs(ALL_VISIBILITY_FLAGS_ON).map((d) => d.name)).toContain('delegate');
+    expect(SESSION_BACKEND_TOOL_NAMES.has('delegate')).toBe(true);
+    expect(PI_BACKEND_SESSION_TOOL_NAMES.has('delegate')).toBe(true);
+    expect(CLAUDE_BACKEND_SESSION_TOOL_NAMES.has('delegate')).toBe(true);
   });
 });

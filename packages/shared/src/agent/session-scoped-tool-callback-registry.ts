@@ -131,6 +131,14 @@ export interface SessionScopedToolCallbacks {
   spawnSessionFn?: SpawnSessionFn;
 
   /**
+   * POO-535: callback for the delegate tool (one-shot sub-brain). Each agent
+   * backend routes this into the session-stamped runDelegate (the
+   * main-process coordinator). Fail-closed: absent = the tool answers with
+   * plain words instead of reaching any execution path.
+   */
+  delegateFn?: (input: Record<string, unknown>) => Promise<import('./delegate/contract.ts').DelegateToolResult>;
+
+  /**
    * Browser pane functions for browser_* tools.
    * Set by the Electron session manager — wraps BrowserPaneManager
    * with the session's bound browser instance.
