@@ -14,10 +14,11 @@
  * 2. `resolveTriggerStatus`: the automations tools pass `trigger.status`
  *    through verbatim and the model has no tool to look up status ids, so
  *    the ref may be a NAME the user spoke. Resolution order: exact id, then
- *    case/whitespace-insensitive label, then the LOCALIZED display name the
- *    user actually sees (「完成」 must reach `done`). A name shared by
- *    multiple distinct statuses refuses instead of silently picking the
- *    first; on failure the error lists the available statuses.
+ *    the LOCALIZED display name the user actually sees (「完成」 must reach
+ *    `done`), and only when no display name matched the case/whitespace-
+ *    insensitive raw label (「Done」 still reaches `done` on a Chinese UI).
+ *    A name shared by multiple distinct statuses refuses instead of silently
+ *    picking the first; on failure the error lists the available statuses.
  */
 
 import type { StatusConfig } from './types.ts';
@@ -102,9 +103,10 @@ export type ResolveTriggerStatusResult =
  * - a name matching MULTIPLE distinct statuses refuses with the conflicting
  *   statuses listed (`id（显示名）`, or just `id` when the display name
  *   equals the id) instead of silently picking the first;
- * - statuses with an EMPTY/blank id join no matching layer and appear in no
- *   list — they cannot back a trigger; a name matched only by such a status
- *   gets a dedicated error (labels/resolve.ts:131-149 precedent);
+ * - statuses with an EMPTY/blank id — or a MISSING/non-string id, which
+ *   reads as empty — join no matching layer and appear in no list; they
+ *   cannot back a trigger. A name matched only by such a status gets a
+ *   dedicated error (labels/resolve.ts:131-149 precedent);
  * - a status with a MISSING label (undefined) never throws — the label layer
  *   treats it as unmatched, the display name falls back to the id;
  * - a blank ref fails with 「没有指定状态」 plus the available list (the
@@ -121,15 +123,25 @@ export function resolveTriggerStatus(
 ): ResolveTriggerStatusResult {
   const ref = statusRef.trim();
 
+  /** Text of a status's id: a MISSING or non-string id (broken config entry)
+   * reads as empty — such statuses are treated exactly like empty-id ones
+   * (no matching layer, no list) instead of crashing the resolution. */
+  const idText = (s: StatusConfig): string => (typeof s.id === 'string' ? s.id : '');
+  /** Text guard for display-name consumption: `getStatusDisplayName` follows
+   * the UI rule (`label || id`) and may hand back a non-string truthy label
+   * (e.g. 123) — coerce before trim/compare instead of throwing. */
+  const asText = (v: unknown): string => (typeof v === 'string' ? v : String(v ?? ''));
+
   // An empty/blank id cannot back a trigger: excluded from every matching
   // layer and from every list. Kept aside so a name matching ONLY such a
   // status can get the dedicated no-usable-id error.
-  const usable = statuses.filter(s => s.id.trim() !== '');
-  const noUsableId = statuses.filter(s => s.id.trim() === '');
+  const usable = statuses.filter(s => idText(s).trim() !== '');
+  const noUsableId = statuses.filter(s => idText(s).trim() === '');
 
   const formatEntry = (s: StatusConfig): string => {
-    const displayName = getStatusDisplayName(s, t);
-    return displayName === s.id ? s.id : `${s.id}（${displayName}）`;
+    const id = idText(s);
+    const displayName = asText(getStatusDisplayName(s, t));
+    return displayName === id ? id : `${id}（${displayName}）`;
   };
   const availableList = usable.length === 0
     ? '（还没有状态）'
@@ -139,8 +151,8 @@ export function resolveTriggerStatus(
     return { ok: false, error: `没有指定状态。这个工作区里可用的状态：${availableList}` };
   }
 
-  const byId = usable.find(s => s.id === ref);
-  if (byId) return { ok: true, statusId: byId.id, matchedBy: 'id' };
+  const byId = usable.find(s => idText(s) === ref);
+  if (byId) return { ok: true, statusId: idText(byId), matchedBy: 'id' };
 
   /** One name-matching layer over the usable statuses: exactly one distinct
    * id wins; more than one refuses with the conflicting statuses listed;
@@ -154,19 +166,19 @@ export function resolveTriggerStatus(
     if (byName.length === 0) return null;
     const distinct: StatusConfig[] = [];
     for (const s of byName) {
-      if (!distinct.some(d => d.id === s.id)) distinct.push(s);
+      if (!distinct.some(d => idText(d) === idText(s))) distinct.push(s);
     }
     if (distinct.length > 1) {
       return {
         ok: false,
-        error: `有不止一个叫「${ref}」的状态，说不清是哪一个：${distinct.map(formatEntry).join('、')}。请直接说状态编号，或换一个只对应一个状态的说法`,
+        error: `有不止一个叫「${ref}」的状态，说不清是哪一个：${distinct.map(formatEntry).join('、')}。请先向用户确认是哪一个，确认后用状态编号重试；或换一个只对应一个状态的说法`,
       };
     }
-    return { ok: true, statusId: distinct[0]!.id, matchedBy };
+    return { ok: true, statusId: idText(distinct[0]!), matchedBy };
   };
 
   // (b) the localized display name the user actually sees.
-  const byDisplayName = matchLayer(s => getStatusDisplayName(s, t), 'localizedName');
+  const byDisplayName = matchLayer(s => asText(getStatusDisplayName(s, t)), 'localizedName');
   if (byDisplayName) return byDisplayName;
 
   // (c) the raw configured label (missing label → unmatched, never throws).
@@ -175,12 +187,12 @@ export function resolveTriggerStatus(
 
   // The name matched ONLY an empty-id status — it cannot back a trigger.
   const excludedMatch = noUsableId.find(
-    s => getStatusDisplayName(s, t).trim().toLowerCase() === ref.toLowerCase(),
+    s => asText(getStatusDisplayName(s, t)).trim().toLowerCase() === ref.toLowerCase(),
   );
   if (excludedMatch) {
     return {
       ok: false,
-      error: `状态「${getStatusDisplayName(excludedMatch, t).trim()}」还没有可用的编号，暂时不能用来设置触发任务`,
+      error: `状态「${asText(getStatusDisplayName(excludedMatch, t)).trim()}」还没有可用的编号，暂时不能用来设置触发任务`,
     };
   }
 

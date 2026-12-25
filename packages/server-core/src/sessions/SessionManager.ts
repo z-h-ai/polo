@@ -4510,8 +4510,9 @@ export class SessionManager implements ISessionManager {
    * label or status ids — a NAME spoken by the user used to be stored (or
    * schema-rejected) as-is. Before contract parsing this resolves a labelAdd
    * trigger's labelId against the workspace label config and a sessionStatus
-   * trigger's status against the workspace statuses (exact id, then label,
-   * then the localized display name the user sees): an exact id passes
+   * trigger's status against the workspace statuses (exact id, then the
+   * localized display name the user sees, and only when no display name
+   * matched the raw label): an exact id passes
    * through (matchedBy 'id'), anything else is matched by name. On failure
    * the resolution error (which lists the available labels/statuses) is
    * returned and the server is NEVER called. All other fields ride through

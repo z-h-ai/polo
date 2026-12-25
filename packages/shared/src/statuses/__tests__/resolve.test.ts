@@ -129,7 +129,7 @@ describe('resolveTriggerStatus (POO-525)', () => {
     if (!r.ok) {
       expect(r.error).toBe(
         '有不止一个叫「完成」的状态，说不清是哪一个：custom-finish（完成）、done（完成）。'
-        + '请直接说状态编号，或换一个只对应一个状态的说法',
+        + '请先向用户确认是哪一个，确认后用状态编号重试；或换一个只对应一个状态的说法',
       );
       // Only the conflicting statuses are listed — not the whole workspace.
       expect(r.error).not.toContain('todo');
@@ -173,7 +173,7 @@ describe('resolveTriggerStatus (POO-525)', () => {
     if (!r.ok) {
       expect(r.error).toBe(
         '有不止一个叫「已完成」的状态，说不清是哪一个：done-a（已完成）、done-b（已完成）。'
-        + '请直接说状态编号，或换一个只对应一个状态的说法',
+        + '请先向用户确认是哪一个，确认后用状态编号重试；或换一个只对应一个状态的说法',
       );
     }
   });
@@ -186,7 +186,7 @@ describe('resolveTriggerStatus (POO-525)', () => {
     if (!r.ok) {
       expect(r.error).toContain('有不止一个叫「完成」的状态，说不清是哪一个：');
       expect(r.error).toContain('done（完成）');
-      expect(r.error).toContain('请直接说状态编号');
+      expect(r.error).toContain('请先向用户确认是哪一个，确认后用状态编号重试');
     }
   });
 
@@ -246,6 +246,67 @@ describe('resolveTriggerStatus (POO-525)', () => {
     if (!empty.ok) {
       expect(empty.error).toBe('没有指定状态。这个工作区里可用的状态：（还没有状态）');
     }
+  });
+
+  it('an entry with a MISSING id never throws: exact ids still resolve, its own name gets the dedicated error', () => {
+    const statuses = [
+      { label: '已完成', category: 'closed', isFixed: false, isDefault: false, order: 0 }, // no id
+      { id: 'done', label: 'Done', category: 'closed', isFixed: true, isDefault: false, order: 1 },
+    ] as unknown as StatusConfig[];
+    // Exact-id resolution is untouched by the broken entry.
+    expect(resolveTriggerStatus('done', statuses, zhT))
+      .toEqual({ ok: true, statusId: 'done', matchedBy: 'id' });
+    // The missing-id status's name matched → dedicated no-usable-id error.
+    const r = resolveTriggerStatus('已完成', statuses, zhT);
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.error).toBe('状态「已完成」还没有可用的编号，暂时不能用来设置触发任务');
+    }
+    // And it is not offered in the available list.
+    const miss = resolveTriggerStatus('没有的', statuses, zhT);
+    expect(miss.ok).toBe(false);
+    if (!miss.ok) {
+      expect(miss.error).toBe('没有叫「没有的」的状态。这个工作区里可用的状态：done（完成）');
+    }
+  });
+
+  it('an entry with a NON-STRING id (number) never throws: treated like an empty-id status', () => {
+    const statuses = [
+      { id: 123, label: '已完成', category: 'closed', isFixed: false, isDefault: false, order: 0 },
+      { id: 'done', label: 'Done', category: 'closed', isFixed: true, isDefault: false, order: 1 },
+    ] as unknown as StatusConfig[];
+    expect(resolveTriggerStatus('done', statuses, zhT))
+      .toEqual({ ok: true, statusId: 'done', matchedBy: 'id' });
+    const r = resolveTriggerStatus('已完成', statuses, zhT);
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.error).toBe('状态「已完成」还没有可用的编号，暂时不能用来设置触发任务');
+    }
+  });
+
+  it('a status whose label is a NON-STRING truthy value (123) never throws: listed with its id, others still resolve', () => {
+    const statuses = [
+      { id: 'num', label: 123, category: 'closed', isFixed: false, isDefault: false, order: 0 },
+      { id: 'done', label: 'Done', category: 'closed', isFixed: true, isDefault: false, order: 1 },
+    ] as unknown as StatusConfig[];
+    const r = resolveTriggerStatus('没有的', statuses, zhT);
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.error).toBe('没有叫「没有的」的状态。这个工作区里可用的状态：num（123）、done（完成）');
+    }
+    expect(resolveTriggerStatus('Done', statuses, zhT))
+      .toEqual({ ok: true, statusId: 'done', matchedBy: 'label' });
+  });
+
+  it('an empty-id status next to a NORMAL same-named status resolves to the normal one (intentionally unlike the label resolver, which would report ambiguity)', () => {
+    // The empty-id status cannot back a trigger, so it neither matches nor
+    // counts toward ambiguity — the usable same-named status wins cleanly.
+    const statuses: StatusConfig[] = [
+      { id: '', label: '已完成', category: 'closed', isFixed: false, isDefault: false, order: 0 },
+      { id: 'done', label: '已完成', category: 'closed', isFixed: false, isDefault: false, order: 1 },
+    ];
+    expect(resolveTriggerStatus('已完成', statuses, zhT))
+      .toEqual({ ok: true, statusId: 'done', matchedBy: 'localizedName' });
   });
 
   it('an unknown ref fails with the full available list (id + localized name)', () => {
