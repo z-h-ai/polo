@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { createLabel, ensureLabelsExist } from '../crud.ts';
-import { loadLabelConfig, saveLabelConfig } from '../storage.ts';
+import { loadLabelConfig, saveLabelConfig, isValidLabelIdFormat } from '../storage.ts';
 import { flattenLabels } from '../tree.ts';
 
 let workspaceRoot: string;
@@ -101,5 +101,43 @@ describe('ensureLabelsExist', () => {
   it('returns empty array for empty input', () => {
     const result = ensureLabelsExist(workspaceRoot, []);
     expect(result).toEqual([]);
+  });
+});
+
+// POO-510: non-English names must get stable, unique, format-valid ids.
+describe('createLabel with non-English names (POO-510)', () => {
+  it('Chinese name gets a valid u- id instead of an empty one', () => {
+    const label = createLabel(workspaceRoot, { name: '已完成', color: 'foreground/50' });
+    expect(label.id).not.toBe('');
+    expect(label.id.startsWith('u-')).toBe(true);
+    expect(isValidLabelIdFormat(label.id)).toBe(true);
+  });
+
+  it('empty name throws', () => {
+    expect(() => createLabel(workspaceRoot, { name: '   ', color: 'foreground/50' }))
+      .toThrow('Label name cannot be empty');
+  });
+
+  it('two different Chinese names get different valid ids (the old second-label "-2" bug)', () => {
+    const first = createLabel(workspaceRoot, { name: '已完成', color: 'foreground/50' });
+    const second = createLabel(workspaceRoot, { name: '待跟进', color: 'foreground/50' });
+    expect(first.id).not.toBe(second.id);
+    expect(first.id).not.toBe('');
+    expect(second.id).not.toBe('-2');
+    expect(isValidLabelIdFormat(first.id)).toBe(true);
+    expect(isValidLabelIdFormat(second.id)).toBe(true);
+  });
+
+  it('English-name slugs are unchanged (legacy rule intact)', () => {
+    const label = createLabel(workspaceRoot, { name: 'Morning Briefing', color: 'foreground/50' });
+    expect(label.id).toBe('morning-briefing');
+  });
+
+  it('ensureLabelsExist still titlecases slug ids into identical labels', () => {
+    const result = ensureLabelsExist(workspaceRoot, ['chinese-probe']);
+    expect(result).toEqual(['chinese-probe']);
+    const created = flattenLabels(loadLabelConfig(workspaceRoot).labels).find(l => l.id === 'chinese-probe');
+    expect(created).toBeDefined();
+    expect(created!.name).toBe('Chinese Probe');
   });
 });

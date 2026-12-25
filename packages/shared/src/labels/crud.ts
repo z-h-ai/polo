@@ -9,23 +9,14 @@
 import { loadLabelConfig, saveLabelConfig, isValidLabelId, isValidLabelIdFormat } from './storage.ts';
 import { findLabelById, collectAllIds, getDescendantIds, getLabelDisplayName } from './tree.ts';
 import { extractLabelId, parseLabelEntry, formatLabelEntry } from './values.ts';
+import { generateLabelId } from './id.ts';
 import type { LabelConfig, CreateLabelInput, UpdateLabelInput } from './types.ts';
-
-/**
- * Generate URL-safe slug from name
- */
-function generateLabelSlug(name: string): string {
-  return name
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-|-$/g, '')
-    .substring(0, 30);
-}
 
 /**
  * Create a new label.
  * Inserts into the specified parent's children array, or at root level.
- * Generates a globally unique slug from the name.
+ * Generates a globally unique id from the name (legacy slug for English-ish
+ * names, stable `u-` hash for names that produce an empty slug — POO-510).
  */
 export function createLabel(
   workspaceRootPath: string,
@@ -35,12 +26,7 @@ export function createLabel(
 
   // Generate unique ID across the entire tree
   const existingIds = collectAllIds(config.labels);
-  let id = generateLabelSlug(input.name);
-  let suffix = 2;
-  while (existingIds.has(id)) {
-    id = `${generateLabelSlug(input.name)}-${suffix}`;
-    suffix++;
-  }
+  const id = generateLabelId(input.name, existingIds);
 
   const label: LabelConfig = {
     id,
