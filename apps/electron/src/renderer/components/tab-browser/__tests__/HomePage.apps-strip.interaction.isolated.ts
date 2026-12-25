@@ -573,7 +573,6 @@ describe('POO-538 默认视图：应用图标行（D4）', () => {
 
     // Header: title alone (D4: 标题只留「应用」) + the openAll link.
     expect(screen.getByTestId('home-apps-title').textContent).toBe(i18n.t('home.apps.sectionTitle'))
-    expect(screen.getByTestId('home-apps-title').textContent).not.toContain(i18n.t('home.apps.sectionHint'))
     expect(screen.getByTestId('home-apps-open-all').textContent).toContain(i18n.t('home.apps.openAll'))
 
     // Name truncation contract: every strip label clamps to TWO lines.
