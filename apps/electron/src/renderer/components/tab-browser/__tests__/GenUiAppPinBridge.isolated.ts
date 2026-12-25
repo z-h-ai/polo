@@ -142,7 +142,7 @@ describe('GenUiAppPinBridge mounted — the unified save leg (POO-539 Q10-B)', (
       pin(request: { requestId: string; icon?: { glyph: string; palette: number } }) {
         act(() => {
           window.dispatchEvent(new CustomEvent(GENUI_APP_PIN_EVENT, {
-            detail: { requestId: request.requestId, sessionId: 'sess-1', appId: 'app-1', title: 'Demo', indexPath: INDEX_PATH, ...request },
+            detail: { sessionId: 'sess-1', appId: 'app-1', title: 'Demo', indexPath: INDEX_PATH, ...request },
           }))
         })
       },

@@ -274,8 +274,8 @@ describe('GenUiAppPublishBridge mounted — the POO-539 unified save (本机入�
       myAppsCreate: async () => { throw new Error('network unreachable') },
     })
     try {
-      const results: Array<Record<string, unknown>> = []
-      const unsubscribe = onGenUiAppPublishResult('unified-offline', (result) => { results.push(result as Record<string, unknown>) })
+      const results: GenUiAppPublishResult[] = []
+      const unsubscribe = onGenUiAppPublishResult('unified-offline', (result) => { results.push(result) })
       harness.dispatch({
         requestId: 'unified-offline',
         indexPath: '/home/u/sessions/sess-1/data/genui-apps/app-1/index.html',
@@ -327,8 +327,8 @@ describe('GenUiAppPublishBridge mounted — the POO-539 unified save (本机入�
       myAppsCreate: async () => { createCalls += 1; return { status: 201 } },
     })
     try {
-      const results: Array<Record<string, unknown>> = []
-      const unsubscribe = onGenUiAppPublishResult('unified-personal', (result) => { results.push(result as Record<string, unknown>) })
+      const results: GenUiAppPublishResult[] = []
+      const unsubscribe = onGenUiAppPublishResult('unified-personal', (result) => { results.push(result) })
       harness.dispatch({
         requestId: 'unified-personal',
         indexPath: '/home/u/sessions/sess-1/data/genui-apps/app-1/index.html',

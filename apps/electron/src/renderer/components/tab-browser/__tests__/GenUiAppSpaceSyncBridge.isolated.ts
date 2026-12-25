@@ -177,8 +177,8 @@ describe('GenUiAppSpaceSyncBridge — the pending-save drain (HOME5-M-06)', () =
       enqueuedAt: 2000,
     })
     const harness = mountBridge({
-      myAppsCreate: async (request: Record<string, unknown>) => {
-        if (request.sourceKey === 'genui:sess-1:app-1') throw new Error('space restricted')
+      myAppsCreate: async (request: unknown) => {
+        if ((request as { sourceKey?: string }).sourceKey === 'genui:sess-1:app-1') throw new Error('space restricted')
         return { status: 201 }
       },
     })
