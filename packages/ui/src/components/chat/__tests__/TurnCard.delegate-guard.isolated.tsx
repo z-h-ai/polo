@@ -1,4 +1,5 @@
-// POO-533 (M11, RC-04 / RC-05 / VA-06) — the step-list guard points for the
+// POO-533 (M11, RC-04 / RC-05 / VA-06) + POO-536 (r2 定案 W6-a/W7-a, VA-05 /
+// VA-07) — the step-list guard points and the decided row form for the
 // delegate parent row. Fixed fixture: 1 delegate parent row + 3 sub-activities
 // + 2 plain steps. Assertions:
 //   - collapsed count badge counts TOP-LEVEL steps only (5, not 8)
@@ -9,8 +10,13 @@
 //     sub-activity but a completed delegate parent still renders)
 //   - formatToolInput is EMPTY for the delegate row (no tier / task / model /
 //     reason leakage in any row text)
-//   - the delegate parent row has NO "open details" button
-//   - no duration / token stats render for the delegate row
+//   - each delegation row carries the decided badge — 「子智能体」 (zh-Hans) /
+//     'Subagent' (en); a pre_deliver_check row carries 「核对」 / 'Verify';
+//     an unknown kind marker falls back to the per-delegation badge
+//   - the row's text content is exactly badge + item title (chevron and
+//     status icon are svg) — no duration, no token count
+//   - the parent row expands IN PLACE (children + their own detail buttons
+//     appear on click) and has NO "open details" button of its own
 // Harness family: TurnCard.automation-pill.isolated.tsx (real TurnCard;
 // markdown, motion and pdf.js mocked at their boundaries; REAL shared i18n).
 // Run per-file:
@@ -53,7 +59,7 @@ mock.module('motion/react', () => ({
 }))
 mock.module('pdfjs-dist/build/pdf.worker.min.mjs?url', () => ({ default: 'data:application/pdf' }))
 
-const { render, cleanup } = await import('@testing-library/react')
+const { render, screen, fireEvent, cleanup, act } = await import('@testing-library/react')
 const { TurnCard } = await import('../TurnCard')
 const { PlatformProvider } = await import('../../../context/PlatformContext')
 import type { ActivityItem, ResponseContent } from '../TurnCard'
@@ -166,7 +172,7 @@ describe('TurnCard delegate guard points (POO-533 M11)', () => {
     expect(container.textContent).not.toContain(REASON_VALUE)
   })
 
-  it('expanded: the delegate parent row shows the item title, empty inline input, and NO raw input anywhere', () => {
+  it('expanded: the delegate row is the decided badge + item title + status icon, and NO raw input anywhere', () => {
     const { container } = render(cardEl({
       activities: fixtureActivities(),
       isStreaming: false,
@@ -174,6 +180,9 @@ describe('TurnCard delegate guard points (POO-533 M11)', () => {
       isExpanded: true,
     }))
     expect(container.textContent).toContain('劳动合同-01.pdf')
+    // POO-536 (r2 W7-a): the per-delegation badge renders the decided key
+    // (en default here; the zh-Hans wording is pinned below).
+    expect(screen.getByText('Subagent')).toBeTruthy()
     // RC-04/RC-05: no protocol field value anywhere in the expanded list.
     expect(container.textContent).not.toContain(TASK_VALUE)
     expect(container.textContent).not.toContain(TIER_VALUE)
@@ -182,6 +191,54 @@ describe('TurnCard delegate guard points (POO-533 M11)', () => {
     // No duration / token stats for the delegate row (it has no
     // taskOutputData by design — the口径 is don't show them).
     expect(container.textContent).not.toContain('tokens')
+  })
+
+  it('expanded (zh-Hans): the delegation row text is exactly badge 「子智能体」 + item title, with a status icon and NO open-details of its own', async () => {
+    await i18n.changeLanguage('zh-Hans')
+    const { container } = render(cardEl({
+      activities: fixtureActivities(),
+      isStreaming: false,
+      isComplete: true,
+      isExpanded: true,
+    }))
+    const badge = screen.getByText('子智能体')
+    const headerRow = badge.parentElement as HTMLElement
+    // The row's ONLY text is the badge and the item title — chevron and
+    // status icon are svg, no duration, no token count, no inline input text.
+    expect((headerRow.textContent ?? '').replace(/\s+/g, '')).toBe('子智能体劳动合同-01.pdf')
+    expect(headerRow.querySelector('svg')).toBeTruthy()
+    expect(headerRow.querySelector('div[role="button"]')).toBeNull()
+  })
+
+  it('a pre_deliver_check row carries the 「核对」 badge; an unknown kind marker falls back to the per-delegation badge', async () => {
+    await i18n.changeLanguage('zh-Hans')
+    const verifyRow = activity({
+      toolName: 'delegate',
+      toolInput: { title: '交回内容抽查', kind: 'pre_deliver_check', task: TASK_VALUE, tier: TIER_VALUE, model: MODEL_VALUE, reason: REASON_VALUE },
+      status: 'completed',
+      timestamp: 5,
+    })
+    const oddRow = activity({
+      toolName: 'delegate',
+      toolInput: { title: 'odd-kind-marker', kind: 'pre_deliver_check_typo' },
+      status: 'completed',
+      timestamp: 6,
+    })
+    const { container } = render(cardEl({
+      activities: [...fixtureActivities(), verifyRow, oddRow],
+      isStreaming: false,
+      isComplete: true,
+      isExpanded: true,
+    }))
+    // Per-delegation rows (the fixture's row + the unknown-kind fallback)…
+    expect(screen.getAllByText('子智能体').length).toBe(2)
+    // …and the pre-deliver check row gets its own badge.
+    expect(screen.getByText('核对')).toBeTruthy()
+    expect(screen.getByText('交回内容抽查')).toBeTruthy()
+    // The verify row carries no protocol values either (RC-04).
+    expect(container.textContent).not.toContain(TIER_VALUE)
+    expect(container.textContent).not.toContain(MODEL_VALUE)
+    expect(container.textContent).not.toContain(REASON_VALUE)
   })
 
   it('expanded: the delegate parent row has NO open-details button', () => {
@@ -206,6 +263,26 @@ describe('TurnCard delegate guard points (POO-533 M11)', () => {
     // delegate parent row renders none.
     const detailButtons = Array.from(container.querySelectorAll('div[role="button"]'))
     expect(detailButtons.length).toBe(1)
+  })
+
+  it('the delegate parent row expands IN PLACE: children (with their own detail buttons) appear on click', async () => {
+    const { container } = render(cardEl({
+      activities: fixtureActivities(),
+      isStreaming: false,
+      isComplete: true,
+      isExpanded: true,
+    }))
+    // The group starts collapsed: only the 2 plain rows carry detail buttons;
+    // the delegate parent has none and its children are not rendered.
+    expect(container.querySelectorAll('div[role="button"]').length).toBe(2)
+    const headerRow = screen.getByText('Subagent').parentElement as HTMLElement
+    await act(async () => {
+      fireEvent.click(headerRow)
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+    // The 3 sub-activities joined the list, each with its own open-details
+    // button — the parent row itself gained none (2 + 3, still no parent one).
+    expect(container.querySelectorAll('div[role="button"]').length).toBe(5)
   })
 
   it('a sub-activity error does NOT inflate the error count or hide the card', () => {

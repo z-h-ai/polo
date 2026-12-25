@@ -32,12 +32,13 @@ const TOOL_DISPLAY_NAMES: Record<string, string> = {
   'edit_file_at': 'Editing File',
   'open_file_in_sidebar': 'Opening File',
 
-  // POO-533: the delegate parent row. RC-04/RC-05: the display name stays a
-  // neutral machine-facing fallback — the visible badge wording is the UI's
-  // i18n keys (card 6), and the inline label reads toolInput.title, never
-  // this mapping.
-  'delegate': 'Delegating',
-  'mcp__session__delegate': 'Delegating',
+  // POO-533: the delegate parent row. POO-536 (r2 定案): the display name is
+  // the decision wording in this mapping's fixed-English register
+  // (zh-Hans renders 「子智能体」 through the UI's turnCard.delegateBadge
+  // i18n key; the inline label reads toolInput.title, never this mapping).
+  // A neutral noun — carries no tier / model / cost wording (RC-04/RC-05).
+  'delegate': 'Subagent',
+  'mcp__session__delegate': 'Subagent',
 };
 
 /**

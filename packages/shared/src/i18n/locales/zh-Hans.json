@@ -4716,6 +4716,8 @@
   "turnCard.automationsPaused": "暂停了自动任务",
   "turnCard.automationsResumed": "恢复了自动任务",
   "turnCard.automationsUpdate": "改了自动任务",
+  "turnCard.delegateBadge": "子智能体",
+  "turnCard.delegateVerifyBadge": "核对",
   "turnCard.elapsedSuffix": "，已耗时 {{duration}}",
   "turnCard.errorCount_one": " · {{count}} 个错误",
   "turnCard.errorCount_other": " · {{count}} 个错误",

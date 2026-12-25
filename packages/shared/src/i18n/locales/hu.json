@@ -4716,6 +4716,8 @@
   "turnCard.automationsPaused": "Paused the task",
   "turnCard.automationsResumed": "Resumed the task",
   "turnCard.automationsUpdate": "Updated the task",
+  "turnCard.delegateBadge": "Alagent",
+  "turnCard.delegateVerifyBadge": "Ellenőrzés",
   "turnCard.elapsedSuffix": ", eltelt idő: {{duration}}",
   "turnCard.errorCount_one": " · {{count}} hiba",
   "turnCard.errorCount_other": " · {{count}} hiba",

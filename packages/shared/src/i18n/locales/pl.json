@@ -4742,6 +4742,8 @@
   "turnCard.automationsPaused": "Paused the task",
   "turnCard.automationsResumed": "Resumed the task",
   "turnCard.automationsUpdate": "Updated the task",
+  "turnCard.delegateBadge": "Podagent",
+  "turnCard.delegateVerifyBadge": "Weryfikacja",
   "turnCard.elapsedSuffix": ", upłynęło {{duration}}",
   "turnCard.errorCount_one": " · {{count}} błąd",
   "turnCard.errorCount_other": " · {{count}} błędów",
