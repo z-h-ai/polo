@@ -22,7 +22,7 @@
  * scripts/test-lane-heavy.txt (serial, 60s per-test timeout lane).
  */
 import { expect, test } from 'bun:test'
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
@@ -64,6 +64,8 @@ interface WireIo {
   stderrTail: () => string
   waitFor: (pred: (m: Outbound) => boolean, ms?: number) => Promise<Outbound>
   waitUntilExit: (ms?: number) => Promise<number | null>
+  /** 脑子/主会话的工作目录（围栏用例在其中建符号链接）。 */
+  cwd: string
 }
 
 async function withDelegateWorker(options: WorkerOptions, run: (io: WireIo) => Promise<void>): Promise<void> {
@@ -133,6 +135,7 @@ async function withDelegateWorker(options: WorkerOptions, run: (io: WireIo) => P
     outbound,
     stderrTail: () => stderr.join('').slice(-2500),
     waitFor,
+    cwd,
     waitUntilExit: async (ms = 10_000) => {
       const t0 = Date.now()
       while (Date.now() - t0 < ms && child.exitCode === null) await sleep(20)
@@ -532,6 +535,48 @@ test('W-H9: brain proxy tools are NOT stripped by the session-tool request-heade
     io.send(delegateRunMessage({ id: 'delegate-h9' }))
     const result = await io.waitFor(m => m.type === 'delegate_result' && m.id === 'delegate-h9', 30_000)
     expect(result.result.status).toBe('completed')
+  })
+}, 60_000)
+
+test('W-FENCE: symlink escape inside cwd is denied (blocked 1 — read/ls must be rejected)', async () => {
+  let brainRounds = 0
+  await withDelegateWorker({
+    upstream: ({ body }) => {
+      const isBrain = (body.tools ?? []).some((t: any) => String(t?.function?.name ?? t?.name).startsWith('delegate_proxy_'))
+      if (isBrain) {
+        brainRounds += 1
+        if (brainRounds === 1) {
+          // 脑子第一轮：read cwd 内的符号链接（指向 cwd 外的秘密文件）。
+          let out = chunk({ role: 'assistant', tool_calls: [] }, null)
+          out += chunk({ tool_calls: [{ index: 0, id: 'call-symlink', type: 'function', function: { name: 'read', arguments: '' } }] }, null)
+          out += chunk({ tool_calls: [{ index: 0, function: { arguments: JSON.stringify({ path: 'escape-link/secret.txt' }) } }] }, null)
+          out += chunk({}, 'tool_calls', usage(60)) + 'data: [DONE]\n\n'
+          return new Response(out, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+        }
+        // 第二轮：工具消息必须带拒绝标记（throw 落成 isError 工具结果），
+        // 然后收尾——不让模型在拒绝上无限重试。
+        const toolMessages = (body.messages as Array<{ role: string; content: unknown }>).filter(m => m.role === 'tool')
+        expect(JSON.stringify(toolMessages)).toContain('DELEGATE_PATH_SYMLINK_FORBIDDEN')
+        return new Response(sseStop(JSON.stringify({ status: 'completed', progress: { done: 1, total: 1 }, conclusion: 'symlink denied as expected', evidence: [], uncertain: [] })), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      }
+      return new Response(sseStop('unexpected'), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    },
+  }, async io => {
+    // cwd 内建符号链接 escape-link → cwd 外的 secret 文件（审查阻塞 1）。
+    const secretDir = mkdtempSync(join(tmpdir(), 'poo533-secret-'))
+    const secretFile = join(secretDir, 'secret.txt')
+    writeFileSync(secretFile, 'TOP-SECRET-OUTSIDE-CWD')
+    symlinkSync(secretFile, join(io.cwd, 'escape-link'))
+    try {
+      io.send(delegateRunMessage({ id: 'delegate-fence' }))
+      const result = await io.waitFor(m => m.type === 'delegate_result' && m.id === 'delegate-fence', 30_000)
+      expect(result.result.status).toBe('completed')
+      expect(result.result.text).toContain('symlink denied as expected')
+      // 秘密内容从未进入任何 worker 消息。
+      expect(JSON.stringify(io.captured())).not.toContain('TOP-SECRET-OUTSIDE-CWD')
+    } finally {
+      rmSync(secretDir, { recursive: true, force: true })
+    }
   })
 }, 60_000)
 
