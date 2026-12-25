@@ -550,7 +550,8 @@ describe('POO-534 — the pre-delivery gates (no threshold / plan loop / flag / 
   it('NP-16（真实计算）: a ≥4KB file with a ONE-LINE edit stays below the threshold — no parking, no request', async () => {
     const bigExisting = 'x'.repeat(6_000);
     const { env, verifyRequests } = trackedHarness({
-      edits: [{ toolName: 'Edit', args: { file_path: '/ws/big.md', old_string: 'a', new_string: 'b' } }],
+      // Pi SDK 0.73.1 的真实 edit 形状：path + edits[{oldText,newText}]。
+      edits: [{ toolName: 'Edit', args: { path: '/ws/big.md', edits: [{ oldText: 'a', newText: 'b' }] } }],
     });
     expect(env.preDeliver.preDeliverActive()).toBe(false); // 本回合写入字节 = 1，盘上 6KB 不计
     const { session, reminders } = scriptedSession(singleStop());
@@ -566,7 +567,7 @@ describe('POO-534 — the pre-delivery gates (no threshold / plan loop / flag / 
   it('NP-15～17（真实计算）: a substantial Edit / a brand-new Write crosses the threshold — the parking fires', async () => {
     {
       const { env, verifyRequests } = trackedHarness({
-        edits: [{ toolName: 'Edit', args: { file_path: '/ws/report.md', old_string: 'a', new_string: 'c'.repeat(5_000) } }],
+        edits: [{ toolName: 'Edit', args: { path: '/ws/report.md', edits: [{ oldText: 'a', newText: 'c'.repeat(5_000) }] } }],
       });
       expect(env.preDeliver.preDeliverActive()).toBe(true);
       const { session } = scriptedSession(singleStop());
@@ -702,6 +703,59 @@ describe('POO-534 — the pre-delivery gates (no threshold / plan loop / flag / 
     const withCheckDeltas = withCheck.filter(event => event.type === 'message_update');
     expect(JSON.stringify(withCheckDeltas)).toBe(JSON.stringify(baselineDeltas));
     expect(withCheckDeltas.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('顺手 1（三轮补回）: flag OFF (preDeliverCheck=false) vs the no-preDeliver-deps BASELINE — full skeleton byte-identical', async () => {
+    const scripted = (): ScriptedRun[] => [
+      {
+        deltas: [deltaEvent('seg-1', 'the report')],
+        assistant: [assistantMessage({ text: 'the report', id: 'seg-1' })],
+      },
+    ];
+    const runWith = (wiring: 'off' | 'baseline'): Promise<Array<Record<string, unknown>>> => {
+      const { session } = scriptedSession(scripted());
+      const events: Array<Record<string, unknown>> = [];
+      if (wiring === 'off') flags.preDeliverCheck = false;
+      const runtime = createTurnRuntime({
+        session,
+        turnId: 'off-diff-turn',
+        userMessage: 'hello',
+        emitEvent: event => events.push(event),
+        forwardEvent: event => events.push(event as unknown as Record<string, unknown>),
+        emitError: () => { },
+        reserveTokens: () => 16_384,
+        compactionChain: { run: async operation => operation() },
+        // 'baseline' wires NO preDeliver deps at all (the pre-card shape);
+        // 'off' wires the deps but the flag disarms them.
+        ...(wiring === 'off'
+          ? {
+              preDeliver: {
+                preDeliverActive: () => true, // threshold MET — the flag alone must disarm
+                writtenPaths: () => ['/tmp/report.md'],
+                preDeliverVerify: () => new Promise(() => { }),
+              },
+            }
+          : {}),
+        params: {
+          firstEventTimeoutMs: 30_000, streamIdleTimeoutMs: 600_000, compactResendStartTimeoutMs: 10_000,
+          drainDeadlineMs: 10_000, compactionDeadlineMs: 300_000, planVerifyTimeoutMs: 300_000, preDeliverVerifyTimeoutMs: 300_000,
+        },
+        clock: fakeClock(),
+        debug: () => { },
+      });
+      session.subscribe(event => {
+        if (runtime.observe(event as never)) events.push(event as Record<string, unknown>);
+      });
+      return runtime.run().then(() => events);
+    };
+
+    const off = await runWith('off');
+    const baseline = await runWith('baseline');
+    // Byte-for-byte IDENTICAL — the flag OFF is the现状 even with the
+    // threshold met (the review probe's contract, pinned here).
+    expect(JSON.stringify(off)).toBe(JSON.stringify(baseline));
+    expect(off.some(event => event.type === 'polo_turn_status' && event.phase === 'verifying')).toBe(false);
+    flags.preDeliverCheck = true; // restore for later tests
   });
 
   it('阻塞 6: the body deltas reach the main process BEFORE the check request (H1 + ordering)', async () => {

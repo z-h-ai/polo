@@ -343,7 +343,7 @@ export async function runPreDeliverCheckBrain(input: {
     return { kind: 'error', error: 'check brain answer did not contain the required verdict JSON', status: run.status, durationMs };
   }
 
-// 6. 原始 verdict 交调用方映射（建议 8：映射在 SessionManager 统一做——
+  // 6. 原始 verdict 交调用方映射（建议 8：映射在 SessionManager 统一做——
   // 校验失败的 verdict **不落话确记录**（旧行为：记录先写 not_passed、
   // worker 却拿到 ok:false），映射成功后由调用方写。orchestration 只负责
   // skip 行。

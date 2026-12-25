@@ -3566,7 +3566,8 @@ export class SessionManager implements ISessionManager {
         return
       }
       // Ruling ①: query failed / abnormal / unparseable / strict-parse error —
-      // ok:false with the error text; the worker treats it as PASSED.
+      // ok:false with the error text; POO-534: the worker sends the
+      // plan-verify-error self-check reminder (NOT 按通过 any more).
       const error = run.kind === 'error' ? run.error : 'plan verification verdict failed the strict parse'
       const outcome = run.kind === 'error' ? run.phase : 'error'
       agent.respondPlanVerify?.({ requestId, ok: false, error })
@@ -3577,7 +3578,7 @@ export class SessionManager implements ISessionManager {
         durationMs,
         errorSummary: error.replace(/\s+/g, ' ').slice(0, 200),
       })
-      sessionLog.warn(`[plan] verify ${requestId}: ${outcome} — ok:false per the error ruling (worker treats as passed): ${error}`)
+      sessionLog.warn(`[plan] verify ${requestId}: ${outcome} — ok:false per the error ruling (the worker sends the self-check reminder): ${error}`)
     } catch (error) {
       // The query surfaced unexpectedly (an abort rejects through here too).
       if (controller.signal.aborted) {
@@ -13995,11 +13996,11 @@ export class SessionManager implements ISessionManager {
       sessionLog.warn(`Cannot delete session: ${sessionId} not found`)
       return
     }
-    // POO-533（审查低项）：会话删除时清理 delegate 协调器（取消在途与
-    // 排队中的脑子，释放并发槽与预算状态）。
-        this.delegateCoordinators.get(sessionId)?.cancelAll('session deleted')
-        this.delegateCoordinators.delete(sessionId)
-        this.delegateCheckRuntimes.delete(sessionId)
+    // POO-533（审查低项）＋POO-534：会话删除时清理 delegate 协调器与出场②
+    // 运行面（取消在途与排队中的脑子，释放并发槽与预算状态）。
+    this.delegateCoordinators.get(sessionId)?.cancelAll('session deleted')
+    this.delegateCoordinators.delete(sessionId)
+    this.delegateCheckRuntimes.delete(sessionId)
 
     // POO-432 (BUG-001) invariant P: a shared session's storage may only be
     // deleted while "revoke confirmed" OR "pending-revoke record persisted"

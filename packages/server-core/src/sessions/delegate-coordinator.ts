@@ -536,14 +536,20 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
       else if (item.completed) completed.push(`${index}${label}`);
       else failedOrCancelled.push(`${index}${label}`);
     }
+    // 三轮顺手 2：全交回 → 无提示（master 看得到每份结果，冗余总结是噪音）；
+    // 只有在途（无缺失、无未完成）→ 措辞**不带**补派尾句（与「still running」
+    // 矛盾的话不会出现）；确有缺失或未完成 → 带补派尾句。
     if (missing.length === 0 && failedOrCancelled.length === 0 && pending.length === 0) {
-      return `Batch ${batchId}: all ${batch.total} items completed.`;
+      return undefined;
     }
     const parts: string[] = [`${completed.length} of ${batch.total} items completed`];
     if (failedOrCancelled.length > 0) parts.push(`not completed: ${failedOrCancelled.join(', ')}`);
     if (pending.length > 0) parts.push(`still running: ${pending.join(', ')}`);
     if (missing.length > 0) parts.push(`never dispatched: ${missing.join(', ')}`);
-    return `Batch ${batchId} completeness check: ${parts.join('; ')}. Dispatch the missing/not-completed items with the delegate tool (the item field; the per-turn budget gate may refuse) or do them yourself.`;
+    const tail = missing.length > 0 || failedOrCancelled.length > 0
+      ? ' Dispatch the missing/not-completed items with the delegate tool (the item field; the per-turn budget gate may refuse) or do them yourself.'
+      : '';
+    return `Batch ${batchId} completeness check: ${parts.join('; ')}.${tail}`;
   }
 
   /**

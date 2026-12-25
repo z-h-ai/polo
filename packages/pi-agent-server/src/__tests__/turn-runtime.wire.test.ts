@@ -1359,3 +1359,78 @@ test('W29 出场① wiring: three successful reads with `mcp__session__delegate`
     expect(String((withHint[0] as { tool_call_id?: string }).tool_call_id)).toMatch(/call-r\d/)
   })
 }, 120_000)
+
+
+// ---------------------------------------------------------------------------
+// POO-534 三轮阻塞：REAL `edit` byte accounting on the wire. Pi SDK 0.73.1's
+// `edit` args are `path + edits[{oldText,newText}]` — the pre-round-3
+// accounting read `new_string` (a shape production never sends) and the
+// edits summed to ZERO bytes, so 5×3000-char edits never crossed the
+// threshold. W30: write a file, then FIVE real edits ×3000 chars → the
+// substantial-output threshold met → the pre-deliver parking FIRES.
+// ---------------------------------------------------------------------------
+
+test('W30 real edit accounting: five Pi-shape edits ×3000 chars cross the threshold → polo_pre_deliver_verify fires', async () => {
+  let streamingRequests = 0
+  await withWireWorker({
+    contextWindow: 200_000,
+    toolExecutionPolicy: 'full',
+    upstream: (_body) => {
+      streamingRequests++
+      if (streamingRequests === 1) {
+        // Five UNIQUE anchors — every edit's oldText matches exactly one spot
+        // regardless of execution order (the edit tool requires uniqueness).
+        return new Response(sseToolCalls([
+          { id: 'call-w', name: 'write', args: JSON.stringify({ path: 'report.md', content: 'AnchorA\nAnchorB\nAnchorC\nAnchorD\nAnchorE\n' }) },
+        ], 'tool_calls'), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      }
+      if (streamingRequests === 2) {
+        const edit = (id: string, anchor: string) => ({
+          id,
+          name: 'edit',
+          args: JSON.stringify({ path: 'report.md', edits: [{ oldText: anchor, newText: 'c'.repeat(3000) }] }),
+        })
+        return new Response(sseToolCalls([
+          edit('call-e1', 'AnchorA'),
+          edit('call-e2', 'AnchorB'),
+          edit('call-e3', 'AnchorC'),
+          edit('call-e4', 'AnchorD'),
+          edit('call-e5', 'AnchorE'),
+        ], 'tool_calls'), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      }
+      return new Response(sseStop('the report is complete', 150), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    },
+  }, async io => {
+    const started = io.startTurn('real edit accounting')
+    // One write + five edits → six approvals (full policy); dedupe by
+    // requestId (waitFor replays history).
+    const answered = new Set<string>()
+    for (let index = 0; index < 6; index++) {
+      const approval = await io.waitFor(m => m.type === 'pre_tool_use_request' && m.canonicalTurnId === started.turnId && !answered.has(m.requestId))
+      answered.add(approval.requestId)
+      io.send({ type: 'pre_tool_use_response', requestId: approval.requestId, action: 'allow' })
+    }
+    // 5 × 3000 = 15 000 written bytes ≥ the 4096 threshold → the parking
+    // fires (the round-3 blocker's exact scenario; pre-fix this never fired).
+    let requestEnvelope: Outbound | undefined
+    try {
+      requestEnvelope = await io.waitFor(m => m.type === 'event' && m.event?.type === 'polo_pre_deliver_verify', 30_000)
+    } catch (error) {
+      const allRequests = io.captured().filter(c => isStreamingRequest(c.body) && !isCompactionRequest(c.body))
+      const lastBody = allRequests.at(-1)?.body as { messages?: Array<{ role: string; content: unknown }> } | undefined
+      console.error(`[w30-debug] tool results:\n${(lastBody?.messages ?? []).filter(m => m.role === 'tool').map(m => JSON.stringify(m).slice(0, 200)).join('\n')}`)
+      throw error
+    }
+    const request = requestEnvelope.event
+    expect(request.requestId).toBe(`${started.turnId}:pre-deliver-1`)
+    expect(request.writtenPaths).toEqual(['report.md'])
+    io.send({
+      type: 'pre_deliver_verify_response',
+      requestId: request.requestId,
+      ok: true,
+      verdict: { overall: 'passed', issues: [], summary: 'ok' },
+    })
+    const turn = { turnId: started.turnId, events: (await started.done).events }
+    expectTurnContract(turn.turnId, turn.events, 'completed')
+  })
+}, 120_000)
