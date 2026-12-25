@@ -39,3 +39,43 @@
 - 未做：出场①② 编排（卡 4）、Claude 通道 `runDelegate` 投放（卡 5）、换脑行徽标（卡 6）、卡 2 联调 re-pin、真实崩溃恢复 manual、分享页截图对比。
 - delegate-events.test.ts 的「换脑跑完后重载 jsonl」段需完整 SessionManager 夹具，本卡以协调器形状断言（tool_start/tool_result、规范化 toolUseId、parentToolUseId）＋ wire 层 H6 覆盖，jsonl 落盘路径由 processEvent 既有机制承接，未做端到端重载断言。
 - 内建读工具（read/grep/find/ls）在 worker 侧执行（带 cwd 范围检查），数据源工具走 delegate_tool_request 主进程代执行——与 Plan「全部主进程代执行」的差异见最终报告。
+
+
+## 审查修复轮（r5 修订后，提交 `7a1a6b63e` ＋ `8922e0819`）
+
+- [x] 阻塞 1：路径围栏重做（realpathSync 界 + 逐段 lstat 拒 symlink + 拒空字节）＋符号链接逃逸 wire 用例
+- [x] 阻塞 2：围栏违例 throw（SDK 契约）＋app-sandbox 且 enableFileSandboxTools=false 时脑子拿不到内建读工具
+- [x] 阻塞 3：预算按回合并——resetTurnBudget（SessionManager 每回合注入主人 costUsd 活读）、槽后权威复判（P4）、地板 ≥ maxConcurrent×预留（P9/P10）
+- [x] 阻塞 4：extractStructured 读脑子自报 status；done<total 降级 partial（FR-16 可达，wire 真实链路钉住）
+- [x] 阻塞 5：worker 状态判定错误优先；402/policy 显式映射；超时显式标志
+- [x] 阻塞 6：worker 发 delegate_proxy_ 前缀名；wire 端到端钉住（前缀名→复判→代执行→上游收到结果）
+- [x] 阻塞 7：排队者纳入取消/崩溃（queuedSettledResults 预结算交回，绝不链式启动）；abort 路径无条件终止脑子（abortAndDrain 早退门的教训由 wire 钉住）
+- [x] 阻塞 8：worker 逐请求累加用量；协调器超时结算 abort controller（发 delegate_cancel）；onDelegateLateResult → recordLateResult 补记账
+- [x] 高 9：call_llm 档位解析（allowDelegate 时 runner 档 → model + strictModel + thinkingLevel 信封；两档没配回旧行为）
+- [x] 高 10：SessionManager 每轮生成 batchId → X-Polo-Delegate-Batch 真实发出
+- [x] 高 11：日志 sessionId（PendingRun 携带，cancel/超时路径全覆盖）；反馈附件磁盘优先（登记 delegate-log.jsonl 路径 + 尾读合并环）
+- [x] 高 12：钱模式绝对上限 = min(地板成本×K, 运营值)
+- [x] 中 13：排队超时结算不提前唤醒（release:false；P6 wire/单测钉住）
+- [x] 中 14：不存在/已结算 delegate 的工具请求直接拒（协调器 + agent 双层）
+- [x] 中 15：附件条目 item.label / progress.lastItem 过脱敏
+- [x] 中 16：outputSchema 拼进脑子系统提示；supportsToolCalls 机制就位、数据源待卡 2/网关下发（诚实未接线，注释已记）
+- [x] 中 17：顶层过滤只剔 delegate 子活动；Task/Agent 照现状计数（VA-06 钉子三条）
+- [x] 中 18：managed-file-only 的 delegate_run 回失败结果
+- [x] 中 19：三处头注照 r5 修订；contract.ts 坏引用删除
+- [x] 中 20：onToolRequest 经 pendingDelegates 路由；代理工具接中止信号；evidence≤50/字段≤2000、uncertain≤50×500 截断；deleteSession 清理协调器；策略变更重建协调器
+- [x] 测试缺口：delegate-events 端到端（接缝→processEvent→重载载荷＋存储往返）、tool-payload-integrity 规范化 id 用例、wire 七项新增（fence/thinking/FR24/parallel/H8-abort/H8-reinit/H9 + 真实 partial/402）、协调器自身路径六例、pi-query-llm 信封用例
+
+### 审查修复轮验证（如实数字）
+
+| 命令 | 结果 |
+|---|---|
+| `bun test ./packages/pi-agent-server/src/__tests__/delegate-run.wire.test.ts` | 14 pass / 0 fail（含 fence/abort/reinit/parallel/FR24/thinking/H9/real-partial/real-402） |
+| `bun test packages/server-core/src/sessions/__tests__/delegate-coordinator.test.ts` | 20 pass / 0 fail（含排队取消/崩溃/槽后复判/P6/超时计时器/迟到记账） |
+| `bun test packages/server-core/src/sessions/__tests__/delegate-events.test.ts` | 1 pass / 0 fail（接缝端到端） |
+| `bun test packages/server-core/src/sessions/tool-payload-integrity.test.ts` | 2 pass / 0 fail |
+| `bun test packages/shared/src/agent/__tests__/` | 1648 pass / 0 fail |
+| `bun test packages/server-core/src/sessions/__tests__/` | 325 pass / 1 fail（session-credential-value 并行隔离 flake，单跑 4/4，与本卡无关） |
+| `bun test packages/session-tools-core/src/` | 590 pass / 0 fail |
+| `bun test packages/shared/src/agent/__tests__/pi-query-llm.test.ts` 等 | 30 pass / 0 fail |
+| wire 全量（14 项）单独跑 | 26.3s，两轮复跑均绿 |
+| i18n 三闸 / typecheck 八包 | 全过（claude-agent.ts(1589) 基线已有，照旧标注） |
