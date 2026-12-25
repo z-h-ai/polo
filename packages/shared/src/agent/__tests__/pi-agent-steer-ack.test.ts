@@ -1,0 +1,187 @@
+import { describe, expect, it } from 'bun:test'
+import { PiAgent } from '../pi-agent.ts'
+import type { BackendConfig } from '../backend/types.ts'
+
+/**
+ * POO-502 — the Pi engine wrapper's steer-ack contract (mirror of
+ * pi-agent-error-handling.test.ts: real wrapper + captured event-queue
+ * enqueues + injected subprocess lines). The Claude channel reports an
+ * undelivered steer as `steer_undelivered` and the session layer re-queues
+ * it; the Pi channel used to have NO such report — a steer the worker never
+ * delivered (cold start, turn just finalized) stayed "handed off" and the
+ * user's message was lost for good.
+ */
+
+function createConfig(): BackendConfig {
+  return {
+    provider: 'pi',
+    workspace: {
+      id: 'ws-test',
+      name: 'Test Workspace',
+      rootPath: '/tmp/polo-ai-test',
+    } as any,
+    session: {
+      id: 'session-test',
+      workspaceRootPath: '/tmp/polo-ai-test',
+      createdAt: Date.now(),
+      lastUsedAt: Date.now(),
+    } as any,
+    isHeadless: true,
+  }
+}
+
+interface FakeStdin {
+  writable: boolean
+  writes: string[]
+}
+
+function fakeChild(options: { writable: boolean; writes?: string[] }): { kill: () => void; stdin: FakeStdin } {
+  const writes = options.writes ?? []
+  return {
+    kill: () => {},
+    stdin: {
+      writable: options.writable,
+      writes,
+      write: (line: string) => { writes.push(line) },
+    } as FakeStdin & { write: (line: string) => void },
+  }
+}
+
+/** Send one steer through the real wrapper and return the id it put on the wire. */
+function steerThrough(agent: PiAgent, writes: string[], message: string): string | null {
+  const accepted = agent.redirect(message)
+  if (!accepted) return null
+  const line = writes.at(-1)!
+  const parsed = JSON.parse(line) as { type: string; id?: string; message: string }
+  expect(parsed.type).toBe('steer')
+  expect(parsed.message).toBe(message)
+  return parsed.id ?? null
+}
+
+describe('PiAgent steer ack handling (POO-502)', () => {
+  it('accepted:false retires the entry and enqueues steer_undelivered with the SENT text', () => {
+    const agent = new PiAgent(createConfig())
+    const enqueued: any[] = []
+    ;(agent as any).eventQueue.enqueue = (event: any) => { enqueued.push(event) }
+    const writes: string[] = []
+    ;(agent as any).subprocess = fakeChild({ writable: true, writes })
+    ;(agent as any)._isProcessing = true
+
+    const steerId = steerThrough(agent, writes, 'the second message')
+    expect(steerId).toBeString()
+    expect((agent as any).pendingSteerAcks.get(steerId)).toBe('the second message')
+
+    ;(agent as any).handleLine(JSON.stringify({ type: 'steer_ack', id: steerId, accepted: false }))
+
+    expect(enqueued).toEqual([{ type: 'steer_undelivered', message: 'the second message' }])
+    expect((agent as any).pendingSteerAcks.has(steerId!)).toBe(false)
+    agent.destroy()
+  })
+
+  it('accepted:true retires the entry and reports nothing', () => {
+    const agent = new PiAgent(createConfig())
+    const enqueued: any[] = []
+    ;(agent as any).eventQueue.enqueue = (event: any) => { enqueued.push(event) }
+    const writes: string[] = []
+    ;(agent as any).subprocess = fakeChild({ writable: true, writes })
+    ;(agent as any)._isProcessing = true
+
+    const steerId = steerThrough(agent, writes, 'steered mid-stream')
+    ;(agent as any).handleLine(JSON.stringify({ type: 'steer_ack', id: steerId, accepted: true }))
+
+    expect(enqueued).toEqual([])
+    expect((agent as any).pendingSteerAcks.size).toBe(0)
+    agent.destroy()
+  })
+
+  it('an ack for an unknown/stale id is dropped silently', () => {
+    const agent = new PiAgent(createConfig())
+    const enqueued: any[] = []
+    ;(agent as any).eventQueue.enqueue = (event: any) => { enqueued.push(event) }
+
+    ;(agent as any).handleLine(JSON.stringify({ type: 'steer_ack', id: 'steer-404', accepted: false }))
+
+    expect(enqueued).toEqual([])
+    agent.destroy()
+  })
+
+  it('a non-writable stdin returns false WITHOUT the abort fallback', () => {
+    const agent = new PiAgent(createConfig())
+    let aborts = 0
+    ;(agent as any).forceAbort = () => { aborts += 1 }
+    const writes: string[] = []
+    ;(agent as any).subprocess = fakeChild({ writable: false, writes })
+    ;(agent as any)._isProcessing = true
+
+    expect(agent.redirect('must not ride a dead stream')).toBe(false)
+    expect(aborts).toBe(0)
+    expect(writes).toEqual([])
+    agent.destroy()
+  })
+
+  it('turn end with never-acked steers reports them undelivered BEFORE the queue completes (capability declared)', () => {
+    const agent = new PiAgent(createConfig())
+    const enqueued: any[] = []
+    ;(agent as any).eventQueue.enqueue = (event: any) => { enqueued.push(event) }
+    ;(agent as any).pendingSteerAcks.set('steer-1', 'never confirmed one')
+    ;(agent as any).pendingSteerAcks.set('steer-2', 'never confirmed two')
+    // The live subprocess advertised steer_ack in its ready capabilities.
+    ;(agent as any).subprocessSteerAckSupported = true
+
+    ;(agent as any).handleSubprocessEvent({ type: 'agent_end', messages: [] })
+
+    // Both reports are enqueued before the queue completes (the adapter's own
+    // `complete` mapping may ride ahead — same order as the Claude channel's
+    // finally), FIFO by ack registration.
+    const undelivered = enqueued.filter((event: any) => event.type === 'steer_undelivered')
+    expect(undelivered).toEqual([
+      { type: 'steer_undelivered', message: 'never confirmed one' },
+      { type: 'steer_undelivered', message: 'never confirmed two' },
+    ])
+    expect((agent as any).pendingSteerAcks.size).toBe(0)
+    agent.destroy()
+  })
+
+  it('an aborted turn reports never-acked steers too (Claude-channel口径: every exit reports)', async () => {
+    const agent = new PiAgent(createConfig())
+    const enqueued: any[] = []
+    ;(agent as any).eventQueue.enqueue = (event: any) => { enqueued.push(event) }
+    ;(agent as any).pendingSteerAcks.set('steer-3', 'lost on abort')
+    ;(agent as any).subprocessSteerAckSupported = true
+    const writes: string[] = []
+    ;(agent as any).subprocess = fakeChild({ writable: true, writes })
+
+    await agent.abort()
+
+    expect(enqueued).toEqual([{ type: 'steer_undelivered', message: 'lost on abort' }])
+    agent.destroy()
+  })
+
+  it('an old subprocess without the capability keeps the status quo: no undelivered report', () => {
+    const agent = new PiAgent(createConfig())
+    const enqueued: any[] = []
+    ;(agent as any).eventQueue.enqueue = (event: any) => { enqueued.push(event) }
+    ;(agent as any).pendingSteerAcks.set('steer-4', 'old worker steer')
+    // Capability never advertised (the ready line carried no steer_ack).
+    ;(agent as any).subprocessSteerAckSupported = false
+
+    ;(agent as any).handleSubprocessEvent({ type: 'agent_end', messages: [] })
+
+    expect(enqueued.filter((event: any) => event.type === 'steer_undelivered')).toEqual([])
+    agent.destroy()
+  })
+
+  it('the ready capabilities gate the fallback: steer_ack declared → on, absent → off', () => {
+    const agent = new PiAgent(createConfig())
+
+    ;(agent as any).handleLine(JSON.stringify({ type: 'ready', sessionId: null, capabilities: ['steer_ack'] }))
+    expect((agent as any).subprocessSteerAckSupported).toBe(true)
+
+    ;(agent as any).handleLine(JSON.stringify({ type: 'ready', sessionId: null }))
+    expect((agent as any).subprocessSteerAckSupported).toBe(false)
+
+    ;(agent as any).handleLine(JSON.stringify({ type: 'ready', sessionId: null, capabilities: ['other'] }))
+    expect((agent as any).subprocessSteerAckSupported).toBe(false)
+    agent.destroy()
+  })
+})

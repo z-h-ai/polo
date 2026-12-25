@@ -988,6 +988,17 @@ export class PiAgent extends BaseAgent {
   // RPC request counter for unique IDs
   private rpcIdCounter: number = 0;
 
+  // POO-502: steers handed to the subprocess and not yet acknowledged —
+  // `steer id` → the exact text that was sent. An `accepted:true` ack retires
+  // the entry; `accepted:false` (or the turn ending with the entry still
+  // pending) reports it as `steer_undelivered` so the session layer re-queues.
+  private pendingSteerAcks = new Map<string, string>();
+
+  // POO-502: whether the LIVE subprocess advertised `steer_ack` in its ready
+  // capabilities. Old subprocesses stay silent — their steers keep today's
+  // "treated as handed off" behaviour and the turn-end fallback stays off.
+  private subprocessSteerAckSupported: boolean = false;
+
   // OAuth token refresh (ChatGPT Plus)
   /**
    * @deprecated Use onBackendAuthRequired (inherited from BaseAgent) instead.
@@ -2101,8 +2112,36 @@ export class PiAgent extends BaseAgent {
           this.piSessionId = msg.sessionId as string;
           this.config.onSdkSessionIdUpdate?.(this.piSessionId!);
         }
+        // POO-502: the ack fallback at turn end is gated on the LIVE
+        // subprocess' capability declaration (old workers keep the old
+        // behaviour — steers count as handed off, nothing is reported).
+        this.subprocessSteerAckSupported = Array.isArray(msg.capabilities)
+          && (msg.capabilities as unknown[]).includes('steer_ack');
         this.subprocessReadyResolve?.();
         break;
+
+      case 'steer_ack': {
+        // POO-502: the worker's answer to one id-bearing steer.
+        // accepted:true  → the base handed the message to the model; retire.
+        // accepted:false → not delivered (rejected at admission, queueing
+        //                  threw, or left queued at turn finalize); report so
+        //                  the session layer re-queues it as an ordinary
+        //                  message. Same enqueue as prompt_dispatched: the
+        //                  event is buffered by the queue and consumed by the
+        //                  running turn's drain (arrives before the terminal).
+        const steerId = msg.id as string;
+        const sentText = this.pendingSteerAcks.get(steerId);
+        if (sentText === undefined) {
+          this.debug(`steer_ack for unknown/stale steer id ${steerId} — dropped`);
+          break;
+        }
+        this.pendingSteerAcks.delete(steerId);
+        if (msg.accepted !== true) {
+          this.debug(`steer ${steerId} was not accepted — reporting undelivered`);
+          this.eventQueue.enqueue({ type: 'steer_undelivered', message: sentText });
+        }
+        break;
+      }
 
       case 'event':
         if (typeof msg.canonicalTurnId === 'string' && msg.canonicalTurnId !== this.getCanonicalTurnId()) break;
@@ -2353,8 +2392,31 @@ export class PiAgent extends BaseAgent {
     // front of it as turn_outcome). The adapter's overflow-driven
     // shouldCompleteQueue gate is gone with the deleted state machine.
     if (eventType === 'agent_end') {
+      // POO-502 turn-end fallback: acks the worker never sent (crash, lost
+      // reply) are reported undelivered BEFORE the queue completes — after
+      // the terminal the main process stops consuming. The ack path itself
+      // retires entries; only never-acked ones survive to here.
+      this.flushPendingSteerAcksAsUndelivered();
       this.eventQueue.complete();
     }
+  }
+
+  /**
+   * POO-502: report every still-unacknowledged steer as `steer_undelivered`
+   * (gated on the subprocess' steer_ack capability — without it the old
+   * "treated as handed off" behaviour stands). Called at turn end on all
+   * exits: the worker's final agent_end, abort() and forceAbort(). Aborts are
+   * included to mirror the Claude channel, whose steer_undelivered fallback
+   * runs unconditionally in the query's finally (claude-agent.ts) — every
+   * turn exit reports, no exceptions.
+   */
+  private flushPendingSteerAcksAsUndelivered(): void {
+    if (!this.subprocessSteerAckSupported || this.pendingSteerAcks.size === 0) return;
+    for (const [, text] of this.pendingSteerAcks) {
+      this.eventQueue.enqueue({ type: 'steer_undelivered', message: text });
+    }
+    this.debug(`turn ended with ${this.pendingSteerAcks.size} unacknowledged steer(s) — reporting undelivered`);
+    this.pendingSteerAcks.clear();
   }
 
   /**
@@ -4206,6 +4268,10 @@ export class PiAgent extends BaseAgent {
     this._isProcessing = true;
     this.abortReason = undefined;
     this.eventQueue.reset();
+    // POO-502: a fresh turn starts with an empty ack registry — every entry
+    // the previous turn left was already reported undelivered by its
+    // turn-end fallback (or the subprocess acked it).
+    this.pendingSteerAcks.clear();
     this.currentUserMessage = message;
     this.adapter.startTurn();
 
@@ -4829,6 +4895,9 @@ export class PiAgent extends BaseAgent {
 
     // Send abort to subprocess
     this.send({ type: 'abort', canonicalTurnId: this.getCanonicalTurnId() });
+    // POO-502: report never-acked steers before the queue closes (see
+    // flushPendingSteerAcksAsUndelivered — abort included, Claude-channel口径).
+    this.flushPendingSteerAcksAsUndelivered();
     this.eventQueue.complete();
 
     // Clear bridge cache for this interrupted turn.
@@ -4855,6 +4924,8 @@ export class PiAgent extends BaseAgent {
     this.pendingToolExecutions.clear();
 
     // Signal turn complete to wake up any waiting consumers
+    // POO-502: report never-acked steers before the queue closes.
+    this.flushPendingSteerAcksAsUndelivered();
     this.eventQueue.complete();
 
     // Clear bridge cache for aborted turn.
@@ -4874,6 +4945,12 @@ export class PiAgent extends BaseAgent {
    * Delivers the message after the current tool finishes, skips remaining
    * queued tools, and continues with full context intact.
    * Events flow through the existing generator — no abort needed.
+   *
+   * POO-502: the steer carries an id and the worker acknowledges it
+   * (`steer_ack`); delivery is now confirmed instead of assumed. A closed
+   * input stream returns false WITHOUT the abort fallback — the write would
+   * silently no-op while the abort adds a stray Stop event; the child exits
+   * on its closed stdin and the turn ends on its own.
    */
   override redirect(message: string): boolean {
     if (!this._isProcessing || !this.subprocess) {
@@ -4881,8 +4958,14 @@ export class PiAgent extends BaseAgent {
       this.forceAbort(AbortReason.Redirect);
       return false;
     }
-    this.debug(`Steering mid-stream: "${message.slice(0, 100)}"`);
-    this.send({ type: 'steer', message });
+    if (!this.subprocess.stdin?.writable) {
+      this.debug('Cannot steer mid-stream: subprocess stdin not writable');
+      return false;
+    }
+    const steerId = `steer-${++this.rpcIdCounter}`;
+    this.pendingSteerAcks.set(steerId, message);
+    this.debug(`Steering mid-stream (${steerId}): "${message.slice(0, 100)}"`);
+    this.send({ type: 'steer', id: steerId, message });
     return true;
   }
 
