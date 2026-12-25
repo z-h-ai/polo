@@ -46,6 +46,8 @@ import {
   type PlanVerificationOutcome,
 } from '@polo-ai/shared/protocol'
 import type { LLMQueryOptions, LLMQueryRequest, LLMQueryResult } from '@polo-ai/shared/agent/llm-tool'
+import type { CheckBrainRun } from './pre-deliver-check'
+import { mapPlanCheckVerdict } from './pre-deliver-check'
 
 // ---------------------------------------------------------------------------
 // Bounded budgets (plan §6 — the goal verifier's char budgets, the worker's
@@ -126,9 +128,18 @@ export interface PlanVerificationInput {
    * transcript holds the PREVIOUS turn's reply at this point, or nothing).
    */
   replyExcerpt?: string
+  /** The USER's own words this turn (POO-534：材料＋用户原话). Optional — the material marks the gap when absent. */
+  userMessage?: string
   /** `managed.model ?? agent.getModel()` — undefined = backend default. */
   model?: string
-  /** The agent-native no-tools query (agent.queryLlm). */
+  /**
+   * POO-534: the 出场② check-brain executor (把关档、有手). Present → it
+   * REPLACES the no-tools query. Absent (换脑底座不可用：无策略 / 无协调
+   * 器 / 旗标关) → the POO-481 no-tools query below keeps the pre-card
+   * behaviour byte-for-byte.
+   */
+  runCheckBrain?: (task: string, waitMs: number, signal: AbortSignal) => Promise<CheckBrainRun>
+  /** The agent-native no-tools query (agent.queryLlm) — the FALLBACK executor. */
   queryLlm: (request: LLMQueryRequest, options: LLMQueryOptions) => Promise<LLMQueryResult>
   /** The fenced evidence reader (the goal/plan shared SessionManager fence). */
   inspectFile: (rawPath: string) => Promise<PlanVerifyFencedRead>
@@ -190,12 +201,23 @@ export function buildPlanVerificationPrompt(material: {
   /** Written paths the budget cut short or left out entirely (U5 review 建议3). */
   truncated?: readonly string[]
   replyExcerpt?: string
+  /** POO-534: the USER's own words this turn (用户原话 — the requirement source). */
+  userMessage?: string
 }): string {
   const lines: string[] = []
-  lines.push('You are an independent completion verifier for a task list. You have NO tools: judge ONLY from the material below.')
+  // POO-534: the executor may be the check brain (把关档、有手) or the
+  // POO-481 no-tools query — the header stays executor-agnostic.
+  lines.push('You are an independent completion verifier for a task list. Judge from the material below; if you have read-only tools, use them to inspect the original material before judging.')
   lines.push('')
   lines.push('Original objective:')
   lines.push(material.objective || '(none recorded)')
+  // POO-534 (plan §3.6): 用户原话 rides the material — the requirement source
+  // the verifier judges against, not just the recorded objective.
+  lines.push('')
+  lines.push('The user\'s own words for this turn:')
+  lines.push(material.userMessage !== undefined && material.userMessage.length > 0
+    ? Array.from(material.userMessage).slice(0, PLAN_VERIFY_LAST_MESSAGE_CHARS).join('')
+    : '(not attached)')
   lines.push('')
   lines.push('Task list (every step must be judged):')
   for (const item of material.items) {
@@ -355,7 +377,58 @@ export async function runPlanVerification(input: PlanVerificationInput): Promise
     unreadable: collected.unreadable,
     truncated: collected.truncated,
     replyExcerpt: input.replyExcerpt,
+    ...(input.userMessage !== undefined ? { userMessage: input.userMessage } : {}),
   })
+
+  // ------------------------------------------------------------------
+  // POO-534 (plan §3.6): the 出场② check brain REPLACES the no-tools
+  // query when the SessionManager supplied the executor (把关档、有手 —
+  // 材料 unchanged, 用户原话 added). Its verdict is mapped back to the
+  // SAME `{overall, items, summary}` shape — the wire contract with the
+  // worker is unchanged (the worker re-runs the strict
+  // resolveVerificationOutcome parse). 换脑底座不可用 → the POO-481
+  // no-tools query below keeps the pre-card behaviour.
+  // ------------------------------------------------------------------
+  if (input.runCheckBrain) {
+    // The worker's wait deadline mirrors the shipped janitor (plan §3.6:
+    // the main process reads the session-side planVerifyTimeoutMs — same
+    // 300_000 value); the orchestration takes min(preDeliverCheckRunMs,
+    // waitMs − 60_000) from it.
+    const run = await input.runCheckBrain(prompt, PLAN_VERIFICATION_TIMEOUT_MS, input.signal)
+    if (run.kind === 'skipped') {
+      // FR-18: a skipped check reads as a PASS on the worker side (the
+      // SessionManager answers a passed verdict; 「这次没核」只进内部记录).
+      return finish({
+        kind: 'verdict',
+        verdict: { overall: 'passed', items: input.items.map(item => ({ id: item.id, passed: true })), summary: `verification skipped (${run.skip}) — treated as passed` },
+        outcome: { kind: 'passed' },
+        ...(input.model ? { model: input.model } : {}),
+      })
+    }
+    if (run.kind === 'error') {
+      return finish({
+        kind: 'error',
+        error: run.error,
+        phase: 'query_failed',
+        ...(input.model ? { model: input.model } : {}),
+      })
+    }
+    const mapped = mapPlanCheckVerdict(run.verdict)
+    if (!mapped) {
+      return finish({
+        kind: 'error',
+        error: 'plan verification answer was not the required JSON verdict',
+        phase: 'unparseable',
+        ...(input.model ? { model: input.model } : {}),
+      })
+    }
+    return finish({
+      kind: 'verdict',
+      verdict: mapped,
+      outcome: resolveVerificationOutcome(mapped, input.items),
+      ...(input.model ? { model: input.model } : {}),
+    })
+  }
 
   let result: LLMQueryResult
   try {

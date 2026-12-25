@@ -236,6 +236,12 @@ const EVENT_FIELDS = {
   // rejected). Counts, tier names and machine codes only — NEVER the task
   // text, the model name or the cost (those live in delegate-log.jsonl).
   delegate_run: ['status', 'tier', 'code', 'durationMs'],
+  // POO-534: one line per pre-delivery check request (出场② 的新停泊点).
+  // `outcome` is the closed token: 'passed' | 'failed(round N)' |
+  // 'skipped_budget' | 'skipped_no_time' | 'skipped_goal' | 'unavailable' |
+  // 'unparseable' | 'timeout' | 'cancelled' | 'no_agent' | 'error' — counts
+  // and machine codes only (details live in delegate-log.jsonl).
+  pre_deliver_verify: ['ok', 'outcome', 'durationMs', 'errorSummary'],
 } as const;
 
 /**
