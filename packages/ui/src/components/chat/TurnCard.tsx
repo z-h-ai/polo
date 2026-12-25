@@ -1507,8 +1507,10 @@ function ActivityGroupRow({ group, expandedGroups: externalExpandedGroups, onExp
           {description || t('turnCard.taskFallback')}
         </span>
 
-        {/* Duration and token stats from TaskOutput (only when complete) */}
-        {isComplete && group.taskOutputData && (
+        {/* Duration and token stats from TaskOutput (only when complete).
+            POO-536 VA-05 hard口径: a delegate parent row never renders them,
+            even if a taskOutputData shape ever appears on the group. */}
+        {isComplete && !isDelegateGroup && group.taskOutputData && (
           <span className="shrink-0 text-muted-foreground/60 tabular-nums">
             {group.taskOutputData.durationMs !== undefined && (
               <span>{formatDuration(group.taskOutputData.durationMs)}</span>

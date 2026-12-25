@@ -2,7 +2,7 @@
 // VA-07) — the step-list guard points and the decided row form for the
 // delegate parent row. Fixed fixture: 1 delegate parent row + 3 sub-activities
 // + 2 plain steps. Assertions:
-//   - collapsed count badge counts TOP-LEVEL steps only (5, not 8)
+//   - collapsed count badge counts TOP-LEVEL steps only (3, not 6)
 //   - the collapsed preview goes through turnCard.stepsCompleted (never the
 //     delegate task text)
 //   - a sub-activity error does NOT add to the error count
@@ -15,6 +15,9 @@
 //     an unknown kind marker falls back to the per-delegation badge
 //   - the row's text content is exactly badge + item title (chevron and
 //     status icon are svg) — no duration, no token count
+//   - VA-07: the row uses the SAME status icons as any step — completed
+//     checkmark (svg.text-success), running spinner, error (svg.text-
+//     destructive)
 //   - the parent row expands IN PLACE (children + their own detail buttons
 //     appear on click) and has NO "open details" button of its own
 // Harness family: TurnCard.automation-pill.isolated.tsx (real TurnCard;
@@ -148,7 +151,7 @@ afterEach(() => {
 })
 
 describe('TurnCard delegate guard points (POO-533 M11)', () => {
-  it('collapsed count badge counts TOP-LEVEL steps only (5, one delegation = 1)', () => {
+  it('collapsed count badge counts TOP-LEVEL steps only (3, one delegation = 1)', () => {
     const { container } = render(cardEl({
       activities: fixtureActivities(),
       isStreaming: false,
@@ -206,8 +209,56 @@ describe('TurnCard delegate guard points (POO-533 M11)', () => {
     // The row's ONLY text is the badge and the item title — chevron and
     // status icon are svg, no duration, no token count, no inline input text.
     expect((headerRow.textContent ?? '').replace(/\s+/g, '')).toBe('子智能体劳动合同-01.pdf')
-    expect(headerRow.querySelector('svg')).toBeTruthy()
+    // VA-07: completed uses the shared completed icon (green checkmark svg).
+    // Scoped to text-success so the assertion targets the STATUS icon, not
+    // the leading chevron.
+    expect(headerRow.querySelector('svg.text-success')).toBeTruthy()
     expect(headerRow.querySelector('div[role="button"]')).toBeNull()
+  })
+
+  it('VA-07: the delegate row uses the same status icons as any step — running spinner, error destructive', async () => {
+    // Pin the language: the afterEach reset is not awaited, so a test that
+    // follows a zh-Hans test may otherwise start before the switch lands.
+    await i18n.changeLanguage('en')
+    const running = activity({
+      toolName: 'delegate',
+      toolInput: { title: '劳动合同-running.pdf', task: TASK_VALUE, tier: TIER_VALUE },
+      status: 'running',
+      timestamp: 5,
+    })
+    render(cardEl({
+      activities: [running],
+      isStreaming: false,
+      isComplete: false,
+      isExpanded: true,
+    }))
+    const runningRow = screen.getByText('Subagent').parentElement as HTMLElement
+    // running → the shared spinner (role="status"), same as any running step.
+    expect(runningRow.querySelector('[role="status"]')).toBeTruthy()
+    cleanup()
+
+    const failed = activity({
+      toolName: 'delegate',
+      toolInput: { title: '劳动合同-error.pdf', task: TASK_VALUE, tier: TIER_VALUE },
+      status: 'error',
+      timestamp: 6,
+    })
+    const errorRender = render(cardEl({
+      activities: [failed],
+      // A lone errored tool with no response hides the whole card
+      // (hasNoMeaningfulWork) — carry a response so the row itself renders.
+      response: { text: '部分未完成。', isStreaming: false, messageId: 'm-err' },
+      isStreaming: false,
+      isComplete: true,
+      isExpanded: true,
+    }))
+    const errorRow = screen.getByText('Subagent').parentElement as HTMLElement
+    // error → the shared destructive icon (XCircle svg), same as any failed
+    // step. Scoped to the svg so the title's destructive text class cannot
+    // satisfy the assertion.
+    expect(errorRow.querySelector('svg.text-destructive')).toBeTruthy()
+    expect(errorRender.container.textContent).not.toContain('tokens')
+    errorRender.unmount()
   })
 
   it('a pre_deliver_check row carries the 「核对」 badge; an unknown kind marker falls back to the per-delegation badge', async () => {
@@ -241,7 +292,10 @@ describe('TurnCard delegate guard points (POO-533 M11)', () => {
     expect(container.textContent).not.toContain(REASON_VALUE)
   })
 
-  it('expanded: the delegate parent row has NO open-details button', () => {
+  it('expanded: the delegate parent row has NO open-details button', async () => {
+    // Pin the language: badge-word assertions below (Subagent) need the en
+    // pack — the afterEach reset is not awaited (see the VA-07 test).
+    await i18n.changeLanguage('en')
     const { container } = render(cardEl({
       activities: [
         activity({ toolName: 'Task', toolInput: { description: 'legacy task', subagent_type: 'worker' }, status: 'completed', timestamp: 1 }),
@@ -263,6 +317,12 @@ describe('TurnCard delegate guard points (POO-533 M11)', () => {
     // delegate parent row renders none.
     const detailButtons = Array.from(container.querySelectorAll('div[role="button"]'))
     expect(detailButtons.length).toBe(1)
+    // Non-delegate groups keep their subagent_type badge — the legacy row
+    // itself must not pick up the delegate badge wording (VA-05 regression
+    // pin). Scoped to the legacy row: the fixture's delegate row legitimately
+    // renders its own 'Subagent' badge.
+    const workerBadge = screen.getByText('worker')
+    expect(workerBadge.parentElement?.textContent).not.toContain('Subagent')
   })
 
   it('the delegate parent row expands IN PLACE: children (with their own detail buttons) appear on click', async () => {
