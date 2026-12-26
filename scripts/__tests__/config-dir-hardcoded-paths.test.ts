@@ -16,6 +16,11 @@
  * import、动态 import()、require、值再导出（`export { x } from '…'`）都算
  * 运行时导入；`export type … from` 不算。基线既有的对 ./pi-context-registry.ts
  * 的值再导出在放行清单里，且放行要求片段仍在文件里（片段没了提示删放行）。
+ *
+ * 已知盲区：正则字面量与字符串里的注释符不参与词法，切分器可能把这些片段误读
+ * 成字符串/注释；兜底是「剥注释后的源码含 `.polo-ai` 却没有一条语句含它」时
+ * 让该文件的扫描失败并给出文件名（见 splitFileStatements），不做正则字面量的
+ * 完整解析。
  */
 import { describe, expect, it } from 'bun:test'
 import { join } from 'node:path'
@@ -51,9 +56,14 @@ const STANDALONE_COPY_ALLOWED_REEXPORTS: Record<string, Record<string, string>> 
 /**
  * 去掉块注释与行注释（跟随 no-interceptor-import-in-host.test.ts 的写法，
  * 行注释扫描带字符串状态，避免把字符串里的 `https://` 当成注释起点）。
+ *
+ * 两者都必须保留换行：块注释把非换行字符替换成空格（总长度一比一，偏移不
+ * 漂移）；行注释逐字符扫描、跳过内容时换行照原样落进结果。剥注释后算出的
+ * 行号因此与真实文件一致——POO-551 复审实测：把多行块注释换成一个空格会让
+ * 之后的违规行号整体前移。
  */
 function stripBlockComments(source: string): string {
-  return source.replace(/\/\*[\s\S]*?\*\//g, ' ')
+  return source.replace(/\/\*[\s\S]*?\*\//g, (match) => match.replace(/[^\n]/g, ' '))
 }
 
 function stripLineComments(text: string): string {
@@ -234,10 +244,14 @@ function collectImportSpecifiers(source: string): Set<string> {
 // 产品源码扫描范围：apps/electron/src、apps/cli/src 与各 package 的 src 下的
 // .ts/.tsx（剔除测试文件与 __tests__ 目录）。按路径正则筛选，不用 pathspec
 // 通配符（`src/**/*.ts` 在 git 里匹配不到 src 直属文件，POO-551 实测）。
+// `--cached --others --exclude-standard`：已跟踪文件之外，未跟踪的新文件也
+// 要扫到——定向门禁（run-directed-tests.ts）把未跟踪文件算作改动，守卫漏掉
+// 它们就是漏掉本轮改动。`--exclude-standard` 走标准忽略规则（根 .gitignore
+// 覆盖 node_modules/、dist/），构建产物不会进清单。
 // 说明用行注释承载：这段文字里的 `*/` 会提前终止块注释。
 function listProductSources(): string[] {
   const run = Bun.spawnSync(
-    ['git', 'ls-files', 'apps/electron/src', 'apps/cli/src', 'packages'],
+    ['git', 'ls-files', '--cached', '--others', '--exclude-standard', 'apps/electron/src', 'apps/cli/src', 'packages'],
     { cwd: REPO_ROOT, stdout: 'pipe', stderr: 'pipe' },
   )
   if (run.exitCode !== 0) {
@@ -255,20 +269,48 @@ function listProductSources(): string[] {
     .filter(path => !path.includes('/__tests__/') && !path.includes('.test.') && !path.includes('.isolated.'))
 }
 
+/**
+ * 剥注释 + 切语句的低成本兜底（POO-551 复审）：文件剥注释后的源码里有
+ * `.polo-ai`、切出来的语句却一条都不含它——说明切分器被已知盲区（正则字面量、
+ * 字符串里的注释符等）带偏，把片段吞进了某条伪字符串里，违规会被静默漏掉。
+ * 这种情况直接抛错，让该文件的扫描失败；调用方附上文件名。不做正则字面量的
+ * 完整解析。
+ */
+function splitFileStatements(path: string, content: string): { cleaned: string; statements: ScannedStatement[] } {
+  const cleaned = stripLineComments(stripBlockComments(content))
+  const statements = splitStatements(cleaned)
+  if (cleaned.includes('.polo-ai') && !statements.some(statement => statement.text.includes('.polo-ai'))) {
+    throw new Error('切分器遇到不认识的结构：剥注释后的源码含 `.polo-ai`，但没有一条语句含它（片段被词法盲区吞进伪字符串，违规会被静默漏掉）')
+  }
+  return { cleaned, statements }
+}
+
 describe('config dir hardcoded paths (POO-551)', () => {
   it('扫描面非空：文件清单、语句流与 .polo-ai 样本都必须真的被看到', async () => {
     const files = listProductSources()
     expect(files.length, 'git ls-files 扫描清单为空——守卫没有扫描任何东西').toBeGreaterThan(0)
 
+    const splitFailures: string[] = []
     let statementCount = 0
     let poloAiStatementCount = 0
     for (const path of files) {
       const content = await Bun.file(join(REPO_ROOT, path)).text()
-      for (const statement of splitStatements(stripLineComments(stripBlockComments(content)))) {
+      let statements: ScannedStatement[]
+      try {
+        statements = splitFileStatements(path, content).statements
+      } catch (error) {
+        splitFailures.push(`${path}: ${(error as Error).message}`)
+        continue
+      }
+      for (const statement of statements) {
         statementCount++
         if (statement.text.includes('.polo-ai')) poloAiStatementCount++
       }
     }
+    expect(
+      splitFailures,
+      ['以下文件的语句切分失败（切分器遇到不认识的结构，扫描被跳过即静默漏扫）:', ...splitFailures].join('\n'),
+    ).toEqual([])
     expect(statementCount, '剥注释后的语句流为空——语句切分或文件读取坏了').toBeGreaterThan(0)
     expect(
       poloAiStatementCount,
@@ -281,9 +323,17 @@ describe('config dir hardcoded paths (POO-551)', () => {
 
     for (const path of listProductSources()) {
       const content = await Bun.file(join(REPO_ROOT, path)).text()
-      const cleaned = stripLineComments(stripBlockComments(content))
-      if (!cleaned.includes('.polo-ai')) continue
-      for (const statement of splitStatements(cleaned)) {
+      let cleaned: string
+      let statements: ScannedStatement[]
+      try {
+        const scanned = splitFileStatements(path, content)
+        cleaned = scanned.cleaned
+        statements = scanned.statements
+      } catch (error) {
+        violations.push(`${path}: ${(error as Error).message}`)
+        continue
+      }
+      for (const statement of statements) {
         const markers = flaggedMarkers(statement.text)
         if (markers.length === 0) continue
         if (path in WHITELIST) continue
@@ -350,6 +400,31 @@ describe('config dir hardcoded paths (POO-551)', () => {
     const commentOnly = splitStatements(stripLineComments(stripBlockComments("// join(homedir(), '.polo-ai')\nconst ok = 1")))
     expect(commentOnly.some(s => s.text.includes('.polo-ai'))).toBe(false)
     expect(commentOnly.flatMap(s => flaggedMarkers(s.text))).toEqual([])
+  })
+
+  it('剥注释保留换行：块注释之后的违规行号不被前移（与真实文件行号一致）', () => {
+    const sample = [
+      '/**',
+      ' * 文件头块注释，',
+      ' * 足足三行。',
+      ' */',
+      "const ok = 1 // 行注释也保留换行",
+      '/* 中间的块注释',
+      '   跨两行 */',
+      "const p = join(homedir(), '.polo-ai', 'workspaces')",
+    ].join('\n')
+    const cleaned = stripLineComments(stripBlockComments(sample))
+    // 块注释内容换成空格、换行原样保留；行注释内容删掉但换行也保留——
+    // 两者都不改变换行数，行号换算与真实文件一致。
+    expect(cleaned.split('\n')).toHaveLength(sample.split('\n').length)
+    const statement = splitStatements(cleaned).find(s => s.text.includes('.polo-ai'))
+    expect(statement).toBeDefined()
+    // 与违规扫描同一套行号换算。
+    const markerOffset = cleaned.indexOf('.polo-ai', statement!.start)
+    const line = cleaned.slice(0, markerOffset).split('\n').length
+    // 违规在真实第 8 行：多行块注释（第 1–3、6–7 行）没有让行号前移。
+    expect(line).toBe(8)
+    expect(sample.split('\n')[line - 1]).toContain(".polo-ai")
   })
 
   it('整文件拷贝单独运行的模块（interceptor-common.ts）运行时导入只允许 node: 内置与放行清单', async () => {
