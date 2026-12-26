@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { Script } from 'node:vm'
 import {
   assertOutsideRepo,
   attachStderrTail,
@@ -655,6 +656,7 @@ describe('verifyAfterLaunch（七项核对，含 app_home 与 open-external guar
         runtime_discovery_in_profile: true,
         protocol_handler_changed: false,
         build_older_than_head: false,
+        open_external_guard: GUARD_DIAG_OK,
       })
     } finally {
       rmSync(instanceDir, { recursive: true, force: true })
@@ -1027,6 +1029,12 @@ describe('GUARD_PRELOAD_SOURCE（preload 世界拦截脚本，POO-544）', () =>
     // 中文注释改写成 \uXXXX 字面转义（只落在注释里，生成的 .cjs 功能不受影响），所以
     // 断言只钉 ASCII 结构标记，不钉中文原文。
     expect(GUARD_PRELOAD_SOURCE).toContain("} catch { /*")
+  })
+
+  test('两个内嵌脚本模板都能被 node:vm 编译（可加载性校验，防坏档静默注册）', () => {
+    // wrapper 注册 preload 前跑的就是 vm.Script 编译校验——这里钉模板本身语法有效。
+    expect(() => new Script(WRAPPER_SOURCE, { filename: 'launch-wrapper.cjs' })).not.toThrow()
+    expect(() => new Script(GUARD_PRELOAD_SOURCE, { filename: 'guard-preload.cjs' })).not.toThrow()
   })
 })
 

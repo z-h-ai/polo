@@ -68,7 +68,7 @@ export interface HandlerSnapshot {
 }
 
 /** wrapper-diag.json 的 open_external_guard 节（POO-544 guard 显形，缺字段按未就位处理）。 */
-interface OpenExternalGuardDiag {
+export interface OpenExternalGuardDiag {
   main_hooked?: boolean
   ipc_channel?: boolean
   preload_registered_sessions?: number
@@ -106,6 +106,8 @@ export interface LaunchEvidence {
   runtime_discovery_in_profile: boolean
   protocol_handler_changed: boolean
   build_older_than_head: boolean
+  /** 第 7 项通过时的 open_external_guard 快照（wrapper-diag 原样），随 launch-result 落证据可查。 */
+  open_external_guard: OpenExternalGuardDiag
 }
 
 export interface LaunchResult {
@@ -267,6 +269,10 @@ saveDiag();
 const registerGuardPreload = (session) => {
   try { session.unregisterPreloadScript('poo544-open-external-guard'); } catch {}
   try {
+    // 可加载性校验（第 7 项盲区补）：注册前先读 guard 文件并 vm 编译——坏档/缺档在
+    // 这里显形（preload_register_error）且不计入注册数，不会注册出一个加载即炸的 preload。
+    const guardSource = fs.readFileSync(config.guard_preload_file, 'utf8');
+    new (require('node:vm')).Script(guardSource, { filename: 'guard-preload.cjs' });
     session.registerPreloadScript({ id: 'poo544-open-external-guard', filePath: config.guard_preload_file, type: 'frame' });
     guardDiag.preload_registered_sessions += 1;
   } catch (error) {
@@ -1089,10 +1095,11 @@ export async function verifyAfterLaunch(
     if (guard?.main_hooked && guard?.ipc_channel && (guard.preload_registered_sessions ?? 0) >= 1) break
     await sleep(300)
   }
-  if (!guard?.main_hooked || !guard?.ipc_channel || (guard.preload_registered_sessions ?? 0) < 1) {
+  const guardSnapshot: OpenExternalGuardDiag = guard ?? {}
+  if (!guardSnapshot.main_hooked || !guardSnapshot.ipc_channel || (guardSnapshot.preload_registered_sessions ?? 0) < 1) {
     throw new LiveAdminError(
       'OPEN_EXTERNAL_GUARD_NOT_INSTALLED',
-      `wrapper-diag 的 open_external_guard 未就位：${JSON.stringify(guard ?? null)}`,
+      `wrapper-diag 的 open_external_guard 未就位：${JSON.stringify(guardSnapshot)}`,
       1,
       '主进程挂钩、IPC 通道、preload 注册任一缺失都会让验收实例向系统浏览器真开页面；查 run/client-stderr.log、run/wrapper-diag.json 与 run/guard-preload.cjs。',
     )
@@ -1106,6 +1113,7 @@ export async function verifyAfterLaunch(
     runtime_discovery_in_profile: true,
     protocol_handler_changed: false,
     build_older_than_head: false,
+    open_external_guard: guardSnapshot,
   }
 }
 

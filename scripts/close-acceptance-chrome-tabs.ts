@@ -100,17 +100,26 @@ function runOsaScript(source: string): OsaResult {
   }
 }
 
+/**
+ * ps 命令行行是否是「用户日常 Chrome」的主二进制进程（reviewer 配方）：
+ * 只认 argv[0] 锚定主二进制 `Google Chrome.app/Contents/MacOS/Google Chrome`（后面是
+ * 空白或行尾）——chrome_crashpad_handler（Contents/Library 下，不带 headless 标志）、
+ * Helper 子进程（argv[0] 是 `…MacOS/Google Chrome Helper`）、以及只是提到 "Google
+ * Chrome" 字样的无关进程（awk/zsh 等）都不算；主二进制再排除 --headless 与
+ * --user-data-dir=（journey 的一次性 profile 实例）。
+ */
+export function isUserChromeCommandLine(line: string): boolean {
+  const match = /^.*?Google Chrome\.app\/Contents\/MacOS\/Google Chrome(?:\s+(.*))?$/.exec(line.trim())
+  if (!match) return false
+  const args = match[1] ?? ''
+  return !args.startsWith('Helper') && !/--headless/.test(args) && !/--user-data-dir=/.test(args)
+}
+
 /** 用户日常 Chrome 是否在运行。 */
 function chromeRunning(): boolean {
-  // 不用 pgrep -x：它会把本仓 journey 起的 headless Chrome（--headless=new
-  // --user-data-dir=<一次性目录>）也算成「用户 Chrome 在运行」。按命令行过滤：
-  // 是 Google Chrome 本体且不带 headless / 自带 user-data-dir（一次性 profile 是
-  // 测试实例的特征）的进程，才算用户的日常 Chrome。
   const result = spawnSync('ps', ['-axo', 'command='], { encoding: 'utf8' })
   for (const line of (result.stdout ?? '').split('\n')) {
-    if (!line.includes('Google Chrome')) continue
-    if (/--headless/.test(line) || /--user-data-dir=/.test(line)) continue
-    return true
+    if (isUserChromeCommandLine(line)) return true
   }
   return false
 }

@@ -824,7 +824,7 @@ describe('POO-494 e2e-preflight', () => {
       expect(verdict).toEqual({ ok: true, missing: [] })
     })
 
-    it('旧候选树（标记被抹掉）→ blocked，缺项列全 5 个', () => {
+    it('旧候选树（标记被抹掉）→ blocked，缺项列全 7 处（含 GUARD_PRELOAD_SOURCE 关键标记）', () => {
       const root = tempRoot('guard-old')
       const worktree = makeGreenWorktree(root)
       const launchTs = join(worktree, 'apps', 'electron', 'e2e', 'live-admin', 'launch.ts')
@@ -834,13 +834,15 @@ describe('POO-494 e2e-preflight', () => {
         .replaceAll('registerPreloadScript', 'registerXPreloadScript')
         .replace('open_external_log: join(runDir,', 'openXlog: join(runDir,')
         .replaceAll("join(runDir, 'guard-preload.cjs')", "join(runDir, 'guardX.cjs')")
+        .replaceAll('ipcRenderer.send', 'ipcX.send')
       writeFileSync(launchTs, stripped)
       const verdict = inspectOpenExternalGuard(worktree)
       expect(verdict.ok).toBe(false)
-      expect(verdict.missing).toHaveLength(5)
+      expect(verdict.missing).toHaveLength(7)
       expect(verdict.missing.join('；')).toContain('shell.openExternal')
       expect(verdict.missing.join('；')).toContain('poo544:record-open-external')
       expect(verdict.missing.join('；')).toContain('guard-preload')
+      expect(verdict.missing.join('；')).toContain('ipcRenderer.send')
     })
 
     it('接线检查不被 WRAPPER_SOURCE 正文里的标记串糊弄（只认剔掉正文后的接线行）', () => {

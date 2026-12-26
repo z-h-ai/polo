@@ -5,7 +5,7 @@
 
 import { describe, expect, it } from 'bun:test'
 
-import { closeExitCode, closeOrder, matchesAcceptanceTab, type AcceptanceTabMatch } from './close-acceptance-chrome-tabs'
+import { closeExitCode, closeOrder, isUserChromeCommandLine, matchesAcceptanceTab, type AcceptanceTabMatch } from './close-acceptance-chrome-tabs'
 
 describe('matchesAcceptanceTab（验收遗留页匹配器）', () => {
   it('正例：staging 的 /desktop-login?flow=…', () => {
@@ -63,6 +63,37 @@ describe('closeOrder（--close 的关闭顺序）', () => {
     ]
     closeOrder(matches)
     expect(matches.map((m) => m.tab)).toEqual([3, 1])
+  })
+})
+
+describe('isUserChromeCommandLine（chromeRunning 的主二进制判定）', () => {
+  const BIN = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+
+  it('正例：真 GUI 主进程（裸起 / 带常规参数）算', () => {
+    expect(isUserChromeCommandLine(BIN)).toBe(true)
+    expect(isUserChromeCommandLine(`${BIN} --restore-last-session`)).toBe(true)
+  })
+
+  it('反例：chrome_crashpad_handler 不算（argv[0] 不是主二进制，且不带 headless 标志也不蒙混）', () => {
+    expect(
+      isUserChromeCommandLine(
+        '/Applications/Google Chrome.app/Contents/Library/chrome_crashpad_handler --database=/Users/x/Library/Application Support/Google/Crashpad',
+      ),
+    ).toBe(false)
+  })
+
+  it('反例：Helper 子进程不算（argv[0] 是 …MacOS/Google Chrome Helper）', () => {
+    expect(isUserChromeCommandLine(`${BIN} Helper (Renderer) --type=renderer`)).toBe(false)
+  })
+
+  it('反例：journey 的 headless / 一次性 profile 实例不算', () => {
+    expect(isUserChromeCommandLine(`${BIN} --headless=new --user-data-dir=/tmp/browser-login-real-chrome-x about:blank`)).toBe(false)
+    expect(isUserChromeCommandLine(`${BIN} --user-data-dir=/tmp/browser-login-real-chrome-x about:blank`)).toBe(false)
+  })
+
+  it('反例：只是提到 Google Chrome 字样的无关进程不算', () => {
+    expect(isUserChromeCommandLine(`awk '/Google Chrome/ {print}' notes.md`)).toBe(false)
+    expect(isUserChromeCommandLine(`vim "/Applications/Google Chrome.app/README"`)).toBe(false)
   })
 })
 
