@@ -1123,9 +1123,9 @@ Rules:
 - 'tier': 'runner' for per-item reading/extraction, 'gatekeeper' for judgment, verification, or rule-setting.
 - For a batch, pass 'item' {batchId, index, total} and issue one call per item.
 - Only name 'model' when the tier default genuinely cannot do the job; a named model requires 'reason'.
-- The result returns status (completed / partial / no_output / timed_out / failed), progress (what is done), conclusion, evidence (sources + quotes) and uncertain items. If status is 'partial', re-dispatch exactly what is missing or do it yourself; never assume unread material was read.
+- The result returns status (completed / partial / no_output / timed_out / failed), progress (what is done), conclusion, evidence (sources + quotes) and uncertain items. If status is 'partial', re-dispatch exactly what is missing or do it yourself; never assume unread material was read. If status is 'timed_out' or 'failed', treat that item as NOT done: either re-dispatch it (one fresh call per item) or do it yourself before assembling the deliverable — a batch is complete only when every item returned a usable result.
 - The sub-brain is read-only and cannot reach you: it never asks the user anything, and anything it could not do comes back in the result. Do not mention the delegation machinery in replies unless a result was affected.
-- Do NOT use this for trivial one-line lookups, and never have the sub-brain write the final deliverable — you write it yourself.`,
+- Do NOT use this for trivial one-line lookups, and never have the sub-brain write the final deliverable — you write it yourself. When the user asks for a deliverable file, resolve its path against the PROJECT WORKING DIRECTORY (the workspace root the task is about), not the session's internal directory.`,
 
 
   goal_update: `Report structured progress on the ACTIVE GOAL of this session (progress / clarification / candidate). This is the ONLY channel the goal system reads — a plain-text summary never updates the goal's state.

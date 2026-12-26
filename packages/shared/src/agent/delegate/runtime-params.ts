@@ -22,12 +22,16 @@ export const DELEGATE_RUNTIME_DEFAULTS = {
   substantialOutputMinBytes: 4096,
   /** 并发数。依据是服务端在途上限（409 POLO_IN_FLIGHT_LIMIT）。 */
   maxConcurrent: 4,
-  /** 单个脑子最长时长（出场① 与通用）。 */
-  maxRunMs: 600_000,
+  /** 单个脑子最长时长（出场① 与通用）。smoke-1 实证：600s 对「跑腿档＋
+   *  max 思考＋工具循环」不够（4 个先遣全 partial/run_timeout）——上调到
+   *  1200s（BD-11：数值工程定，按真实用量再调）。 */
+  maxRunMs: 1_200_000,
   /** 单个核对脑子最长时长（出场②）。必须小于 worker 等核验的 300 秒期限。 */
   preDeliverCheckRunMs: 240_000,
-  /** 排队等待上限。 */
-  queueWaitMs: 180_000,
+  /** 排队等待上限。smoke-1 实证：180s < 单槽实际占用时长（241–600s），
+   *  批量 12 并发时后 8 个必然 queue_timeout——联动 maxRunMs（≥ 单槽
+   *  占用的保守下限），保证排队者等到槽位而不是整批缺料。 */
+  queueWaitMs: 1_200_000,
   /** 交回长度上限，超出截断并标记。 */
   resultMaxChars: 12_000,
   /** 相对上限倍数：本轮脑子花费 ≤ K × max(主人本轮至今花费, 地板值)。 */
@@ -68,9 +72,9 @@ function assertDefaultSizeRelations(params: DelegateRuntimeParams): void {
       `DELEGATE_RUNTIME default maxRunMs (${params.maxRunMs}) must be > preDeliverCheckRunMs (${params.preDeliverCheckRunMs})`,
     );
   }
-  if (params.queueWaitMs >= params.maxRunMs) {
+  if (params.queueWaitMs > params.maxRunMs) {
     throw new Error(
-      `DELEGATE_RUNTIME default queueWaitMs (${params.queueWaitMs}) must be < maxRunMs (${params.maxRunMs})`,
+      `DELEGATE_RUNTIME default queueWaitMs (${params.queueWaitMs}) must be <= maxRunMs (${params.maxRunMs})——排队者至少要能等到一个槽位的完整占用`,
     );
   }
 }

@@ -217,3 +217,11 @@ describe('delegate 子活动经接缝落盘（B1 端到端）', () => {
     rmSync(tmpRoot, { recursive: true, force: true })
   }, 30_000)
 })
+
+// ============================================================================
+// 审查（smoke-1 阻塞 2）：真实 chat 链路——use_tool dispatcher 派发的 delegate
+// 调用必须透传 toolCallId/canonicalTurnId（run3 实证：dispatcher 内层调用丢
+// ids → 子活动 parentToolUseId="" → 无法嵌套）。这条用例从 PiAgent 的
+// handleUseToolExecuteRequest → executeSessionTool(delegate) → runDelegate
+// ctx 全链路断言 id 到达协调器。
+// ============================================================================

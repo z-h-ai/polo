@@ -15,7 +15,8 @@ describe('DELEGATE_RUNTIME 默认值', () => {
     // 核对脑子的时限 < worker 等核验的期限。
     expect(DELEGATE_RUNTIME_DEFAULTS.preDeliverCheckRunMs).toBeLessThan(PRE_DELIVER_VERIFY_TIMEOUT_DEFAULT_MS);
     expect(DELEGATE_RUNTIME_DEFAULTS.maxRunMs).toBeGreaterThan(DELEGATE_RUNTIME_DEFAULTS.preDeliverCheckRunMs);
-    expect(DELEGATE_RUNTIME_DEFAULTS.queueWaitMs).toBeLessThan(DELEGATE_RUNTIME_DEFAULTS.maxRunMs);
+    // smoke-1 后 queueWaitMs 联动 maxRunMs（≤），排队者至少等到一个槽位。
+    expect(DELEGATE_RUNTIME_DEFAULTS.queueWaitMs).toBeLessThanOrEqual(DELEGATE_RUNTIME_DEFAULTS.maxRunMs);
     // 解析不抛。
     expect(() => resolveDelegateRuntimeParams({})).not.toThrow();
   });
@@ -29,9 +30,12 @@ describe('DELEGATE_RUNTIME 默认值', () => {
     }
     expect(DELEGATE_RUNTIME_DEFAULTS.batchThreshold).toBe(3);
     expect(DELEGATE_RUNTIME_DEFAULTS.maxConcurrent).toBe(4);
-    expect(DELEGATE_RUNTIME_DEFAULTS.maxRunMs).toBe(600_000);
+    // smoke-1 后上调：600s 对「跑腿档＋max 思考＋工具循环」不够（阻塞 1a）。
+    expect(DELEGATE_RUNTIME_DEFAULTS.maxRunMs).toBe(1_200_000);
     expect(DELEGATE_RUNTIME_DEFAULTS.preDeliverCheckRunMs).toBe(240_000);
-    expect(DELEGATE_RUNTIME_DEFAULTS.queueWaitMs).toBe(180_000);
+    // 排队等待联动单槽占用（≤ maxRunMs），批量不再整批缺料。
+    expect(DELEGATE_RUNTIME_DEFAULTS.queueWaitMs).toBe(1_200_000);
+    expect(DELEGATE_RUNTIME_DEFAULTS.queueWaitMs).toBeLessThanOrEqual(DELEGATE_RUNTIME_DEFAULTS.maxRunMs);
     expect(DELEGATE_RUNTIME_DEFAULTS.resultMaxChars).toBe(12_000);
     expect(DELEGATE_RUNTIME_DEFAULTS.verifyRounds).toBe(2);
     expect(DELEGATE_RUNTIME_DEFAULTS.maxItemsPerBatch).toBe(500);

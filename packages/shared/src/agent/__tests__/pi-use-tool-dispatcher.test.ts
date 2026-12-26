@@ -98,9 +98,9 @@ function getEmittedSinceCompact(agent: PiAgentType): string[] {
 
 function makeExecute(agent: PiAgentType) {
   return (agent as unknown as {
-    handleToolExecuteRequest: (r: { requestId: string; toolName: string; args: Record<string, unknown> }) => Promise<void>;
+    handleToolExecuteRequest: (r: { requestId: string; canonicalTurnId?: string; toolName: string; args: Record<string, unknown>; toolCallId?: string }) => Promise<void>;
   }).handleToolExecuteRequest.bind(agent) as (
-    r: { requestId: string; toolName: string; args: Record<string, unknown> },
+    r: { requestId: string; canonicalTurnId?: string; toolName: string; args: Record<string, unknown>; toolCallId?: string },
   ) => Promise<void>;
 }
 
@@ -344,6 +344,36 @@ describe('use_tool execute path (dispatcher entry)', () => {
     // and the loaded set did not grow even though the call succeeded.
     expect(msg!.activeSessionTools).toBeUndefined();
     expect(getLoaded(agent)).toEqual([]);
+    agent.destroy();
+  });
+
+  // POO-533（smoke-1 阻塞 2）：派发信封的 toolCallId/canonicalTurnId 必须
+  // 透传进内层 executeSessionTool 的 options——delegate 分支用它们作为 run
+  // 的 parentToolUseId/turnId（子活动嵌套的父锚点）。run3 实证：丢失导致
+  // 子活动 parentToolUseId 为空、平铺顶层。
+  it('forwards toolCallId and canonicalTurnId into the inner executeSessionTool options', async () => {
+    const agent = makeAgent('poo533-ids-forward', true);
+    // delegate 分支的旗标（inner eligibility re-check 需要 delegate 在
+    // eligible 集里——allowDelegate on 即入集）。
+    (agent as unknown as { allowDelegate: boolean }).allowDelegate = true;
+    const executeCalls: Array<Record<string, unknown>> = [];
+    (agent as unknown as { executeSessionTool: (...a: unknown[]) => Promise<{ content: string; isError: boolean }> })
+      .executeSessionTool = async (...callArgs: unknown[]) => {
+        executeCalls.push(callArgs[3] as Record<string, unknown>);
+        return { content: '{"status":"pending"}', isError: false };
+      };
+
+    await makeExecute(agent)({
+      requestId: 'ids1',
+      canonicalTurnId: 'turn-poo533',
+      toolCallId: 'call_delegate_parent',
+      toolName: USE_TOOL,
+      args: { name: 'mcp__session__delegate', arguments: { title: '劳动合同-01', task: '审查', tier: 'runner' } },
+    });
+
+    expect(executeCalls).toHaveLength(1);
+    expect(executeCalls[0]!['toolCallId']).toBe('call_delegate_parent');
+    expect(executeCalls[0]!['canonicalTurnId']).toBe('turn-poo533');
     agent.destroy();
   });
 
