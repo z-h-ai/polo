@@ -951,14 +951,17 @@ describe('POO-494 e2e-preflight', () => {
       expect(report.exitCode).toBe(2)
     })
 
-    it('POO-547 m2：resolve 耗时计入 heal_ms，不计入 detection_ms（异步计时）', async () => {
+    it('POO-547 m2：resolve 耗时计入 heal_ms，不计入 detection_ms（可注入时钟，不依赖真实时间）', async () => {
       const root = tempRoot('ab-timing')
       const worktree = makeGreenWorktree(root)
+      let clock = 1_700_000_000_000
+      const now = () => clock
       const report = await runPreflight({
         ...baseOptions(root, worktree, root),
+        now,
         acceptanceBrowser: {
           resolveBrowser: async () => {
-            await Bun.sleep(150)
+            clock += 150
             return { version: '159.0.8154.112', binary: '/bin/echo' }
           },
         },
@@ -968,9 +971,9 @@ describe('POO-494 e2e-preflight', () => {
       expect(match).not.toBeNull()
       const detectionMs = Number(match?.[1])
       const healMs = Number(match?.[2])
-      // resolve 的 150ms 进了 heal、被排除在 detection 之外（detection 其余项只有几 ms）。
-      expect(healMs).toBeGreaterThanOrEqual(150)
-      expect(detectionMs).toBeLessThan(healMs)
+      // 假时钟下精确可断言：resolve 的 150ms 全进 heal、detection 为 0（机器负载不再影响结果）。
+      expect(healMs).toBe(150)
+      expect(detectionMs).toBe(0)
     })
   })
 
