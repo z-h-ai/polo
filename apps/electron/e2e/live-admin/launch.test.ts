@@ -12,6 +12,7 @@ import {
   buildChildEnv,
   commandLineOf,
   extractDevToolsPort,
+  GUARD_PRELOAD_SOURCE,
   launchIsolatedClient,
   loadAccountProfile,
   parseCliArgs,
@@ -955,9 +956,42 @@ describe('WRAPPER_SOURCE（open-external guard，POO-544）', () => {
     expect(WRAPPER_SOURCE).toContain('open-external')
   })
 
+  test('preload 侧接线：poo544 录制通道、guard-preload 按会话注册（主进程 patch 够不着 preload 世界）', () => {
+    expect(WRAPPER_SOURCE).toContain('poo544:record-open-external')
+    expect(WRAPPER_SOURCE).toContain("ipcMain.on('poo544:record-open-external'")
+    expect(WRAPPER_SOURCE).toContain('registerPreloadScript')
+    expect(WRAPPER_SOURCE).toContain("session-created")
+    expect(WRAPPER_SOURCE).toContain("once('ready'")
+    expect(WRAPPER_SOURCE).toContain('config.guard_preload_file')
+  })
+
   test('launch.ts 主体有 wrapper config 的 open_external_log 接线（指向实例 run 目录）', () => {
     const source = readFileSync(join(import.meta.dir, 'launch.ts'), 'utf8')
     expect(source).toContain("open_external_log: join(runDir, 'open-external.jsonl')")
+  })
+
+  test('launch.ts 主体生成 guard-preload.cjs：config 接线 + 与 wrapper 同步写盘', () => {
+    const source = readFileSync(join(import.meta.dir, 'launch.ts'), 'utf8')
+    expect(source).toContain("guard_preload_file: join(runDir, 'guard-preload.cjs')")
+    expect(source).toContain("writePrivate(join(runDir, 'guard-preload.cjs'), GUARD_PRELOAD_SOURCE)")
+  })
+})
+
+describe('GUARD_PRELOAD_SOURCE（preload 世界拦截脚本，POO-544）', () => {
+  test('patch preload 的 shell.openExternal：发 poo544 录制通道、返回已兑现 Promise、永不真开', () => {
+    expect(GUARD_PRELOAD_SOURCE).toContain('ipcRenderer.send')
+    expect(GUARD_PRELOAD_SOURCE).toContain('poo544:record-open-external')
+    expect(GUARD_PRELOAD_SOURCE).toContain('return Promise.resolve();')
+    expect(GUARD_PRELOAD_SOURCE).not.toContain('openExternal(') // 没有任何对真实 openExternal 的调用
+  })
+
+  test('preload 不许炸：全程 try/catch，shell 不存在时静默跳过', () => {
+    expect(GUARD_PRELOAD_SOURCE.startsWith("'use strict';")).toBe(true)
+    expect(GUARD_PRELOAD_SOURCE).toContain("typeof electron.shell.openExternal === 'function'")
+    // 外层 catch 带注释（与内层 send 的裸 catch {} 区分）。注意 bun 转译会把 raw 模板里的
+    // 中文注释改写成 \uXXXX 字面转义（只落在注释里，生成的 .cjs 功能不受影响），所以
+    // 断言只钉 ASCII 结构标记，不钉中文原文。
+    expect(GUARD_PRELOAD_SOURCE).toContain("} catch { /*")
   })
 })
 

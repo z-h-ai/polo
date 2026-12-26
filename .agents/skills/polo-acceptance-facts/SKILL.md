@@ -68,7 +68,7 @@ polo 客户端（本仓库）发布前后验收的唯一入口：隔离启动、
 
 ## 验收浏览器纪律
 
-1. 验收实例的 `shell.openExternal` 一律由 launch wrapper 录制不真开（`<实例目录>/run/open-external.jsonl`，一行一条 `{ts,url}`）：用户日常浏览器零新页。journey 断言录制记录（browser-login-real approve 轮询等同 URL 记录、deny 收尾断言恰 1 条）；`launch.ts stop` 结果 JSON 带 `open_external_count`。
+1. 验收实例的 `shell.openExternal` 一律由 launch wrapper 录制不真开——主进程与 preload 双进程 patch（preload 侧经 `run/guard-preload.cjs` 注入，CLIENT_OPEN_EXTERNAL 能力处理器跑在 preload 进程，只 patch 主进程够不着）（记录在 `<实例目录>/run/open-external.jsonl`，一行一条 `{ts,url}`）：用户日常浏览器零新页。journey 断言录制记录（browser-login-real approve 轮询等同 URL 记录、deny 收尾断言恰 1 条）；`launch.ts stop` 结果 JSON 带 `open_external_count`。
 2. 浏览器腿一律用专用 headless Chrome + CDP（browser-login-real 现状：一次性 user-data-dir，用完必杀并删目录）；不把验收页开进用户日常浏览器。
 3. 用户 Chrome 里的存量遗留验收页（POO-544 之前真开进去的 `/desktop-login?flow=…`）用 `scripts/close-acceptance-chrome-tabs.ts` 清理：默认 dry-run 只列出，显式 `--close` 才关；首次运行 macOS 可能弹自动化授权框，授权后重跑。
 

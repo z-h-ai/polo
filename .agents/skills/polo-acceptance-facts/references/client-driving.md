@@ -48,5 +48,5 @@
 
 ## 6. openExternal 录制与断言（POO-544）
 
-- launch wrapper 把验收实例的 `shell.openExternal` 拦成「录制不真开」：每次调用把 `{ts, url}` 追加写进 `<实例目录>/run/open-external.jsonl`（JSONL，一行一条），返回已兑现的 Promise，永不真开系统浏览器。`launch.ts stop` 的结果 JSON 带 `open_external_count`；解析入口是 `readOpenExternalRecords(path)`（browser-login-real.ts，坏行跳过）。
+- launch wrapper 把验收实例的 `shell.openExternal` 拦成「录制不真开」：主进程与 preload 双进程 patch（登录卡 CLIENT_OPEN_EXTERNAL 能力处理器跑在 preload 进程，preload 侧由 `session.registerPreloadScript` 注入 `<实例目录>/run/guard-preload.cjs`，把 preload 世界的 shell 换成向主进程发 `poo544:record-open-external` 落盘）。每次调用把 `{ts, url}` 追加写进 `<实例目录>/run/open-external.jsonl`（JSONL，一行一条），返回已兑现的 Promise，永不真开系统浏览器。`launch.ts stop` 的结果 JSON 带 `open_external_count`；解析入口是 `readOpenExternalRecords(path)`（browser-login-real.ts，坏行跳过）。
 - journey 断言（browser-login-real，需实例由本仓 launch.ts 启动）：approve 场景剪贴板取得 authorizeUrl 后轮询（≤5s）等录制文件出现同 URL 记录，等不到报 `OPEN_EXTERNAL_NOT_RECORDED`（拦截未生效，别再跑下去）；deny 场景收尾断言恰 1 条与本次 authorizeUrl 一致的记录，否则报 `OPEN_EXTERNAL_RECORD_MISMATCH`。结果 JSON 的 `open_external_recorded` 字段是记录数。历史遗留的真开页用 `scripts/close-acceptance-chrome-tabs.ts` 清理（默认 dry-run）。

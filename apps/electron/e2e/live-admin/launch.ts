@@ -192,13 +192,29 @@ for (const method of ['setAsDefaultProtocolClient', 'removeAsDefaultProtocolClie
   electron.app[method] = function (...args) { registrations.push({ method, scheme: args[0], at: new Date().toISOString() }); save(); return false; };
 }
 // POO-544 open-external guard：验收实例对系统浏览器的 openExternal 一律录制不真开——
-// 把 {ts,url} 追加写进 open-external.jsonl，返回已兑现的 Promise，绝不打开用户日常浏览器；
-// 写失败不炸客户端（try/catch 吞掉），也绝不回落到真实 openExternal。
+// 主进程与 preload 两个世界的 shell 都要拦：登录卡「浏览器登录」的 CLIENT_OPEN_EXTERNAL
+// 能力处理器跑在 preload 进程（apps/electron/src/preload/bootstrap.ts），主进程 patch
+// 够不着另一份模块实例，preload 侧由 guard-preload.cjs（session.registerPreloadScript
+// 注入）向主进程发 poo544:record-open-external，由这里的 ipcMain 落盘。两处共用一个
+// 录制函数：{ts,url} 追加写 open-external.jsonl，写失败不炸客户端，永不真开。
+const recordOpenExternal = (url) => {
+  try { fs.appendFileSync(config.open_external_log, JSON.stringify({ ts: new Date().toISOString(), url: String(url) }) + '\n', { mode: 0o600 }); } catch {}
+};
 if (typeof electron.shell.openExternal !== 'function') throw new Error('electron shell openExternal missing: open-external guard not installed');
 electron.shell.openExternal = function (...args) {
-  try { fs.appendFileSync(config.open_external_log, JSON.stringify({ ts: new Date().toISOString(), url: String(args[0]) }) + '\n', { mode: 0o600 }); } catch {}
+  recordOpenExternal(args[0]);
   return Promise.resolve();
 };
+electron.ipcMain.on('poo544:record-open-external', (event, url) => { recordOpenExternal(url); });
+// preload 拦截脚本按 session 注册（Electron registerPreloadScript，frame 上下文先于普通
+// preload 执行）：session-created 逐个注册；defaultSession 在 ready 时显式补一次，防默认
+// 会话不触发 session-created 或时序问题。unregister 先行保证幂等（重复注册会抛错）。
+const registerGuardPreload = (session) => {
+  try { session.unregisterPreloadScript('poo544-open-external-guard'); } catch {}
+  try { session.registerPreloadScript({ id: 'poo544-open-external-guard', filePath: config.guard_preload_file, type: 'frame' }); } catch {}
+};
+electron.app.on('session-created', (session) => { registerGuardPreload(session); });
+electron.app.once('ready', () => { try { registerGuardPreload(electron.session.defaultSession); } catch {} });
 const realShowOpenDialog = electron.dialog.showOpenDialog;
 const answeredShowOpenDialog = async function (...args) {
   let answer = null;
@@ -236,6 +252,26 @@ electron.app.setPath('logs', config.logs_dir);
 fs.writeFileSync(config.diag_file, JSON.stringify({ homedir: os.homedir(), app_home: electron.app.getPath('home'), user_data: electron.app.getPath('userData'), logs: electron.app.getPath('logs'), dialog_hooked, message_box_hooked }, null, 2), { mode: 0o600 });
 if (crypto.createHash('sha256').update(fs.readFileSync(config.main_bundle)).digest('hex') !== config.main_sha256) { electron.app.exit(1); throw new Error('main bundle drift'); }
 require(config.main_bundle);
+`
+
+/**
+ * preload 世界的 open-external 拦截脚本（POO-544）：登录卡「浏览器登录」的
+ * CLIENT_OPEN_EXTERNAL 能力处理器跑在 preload 进程，主进程的 shell patch 够不着
+ * 另一份模块实例；本脚本由 wrapper 经 session.registerPreloadScript 注入每个 session
+ * （frame 上下文先于普通 preload 执行），把 preload 世界的 shell.openExternal 换成
+ * 向主进程发 poo544:record-open-external、返回已兑现 Promise。preload 不许炸：全部
+ * try/catch，shell 不存在时静默跳过。
+ */
+export const GUARD_PRELOAD_SOURCE = String.raw`'use strict';
+try {
+  const electron = require('electron');
+  if (electron && electron.shell && typeof electron.shell.openExternal === 'function') {
+    electron.shell.openExternal = function (...args) {
+      try { electron.ipcRenderer.send('poo544:record-open-external', String(args[0])); } catch {}
+      return Promise.resolve();
+    };
+  }
+} catch { /* preload 拦不住也不能炸 */ }
 `
 
 /** macOS 协议处理器快照（LaunchServices 经 JXA；rehearsal 169-215 行收编）。 */
@@ -1143,8 +1179,10 @@ export async function launchIsolatedClient(options: LaunchOptions): Promise<Laun
       message_box_answer_file: join(runDir, 'message-box-answer.json'),
       message_box_calls_file: join(runDir, 'message-box-calls.jsonl'),
       open_external_log: join(runDir, 'open-external.jsonl'),
+      guard_preload_file: join(runDir, 'guard-preload.cjs'),
     }, null, 2))
     writePrivate(wrapperPath, WRAPPER_SOURCE)
+    writePrivate(join(runDir, 'guard-preload.cjs'), GUARD_PRELOAD_SOURCE)
 
     // 11) 调试端口提前失败：指定端口被占用就不起进程。
     const requestedPort = options.debugPort ?? 0
