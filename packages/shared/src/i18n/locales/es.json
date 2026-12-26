@@ -4454,6 +4454,7 @@
   "status.todo": "Por hacer",
   "support.report.account": "Cuenta",
   "support.report.anonymous": "Anónimo: sin sesión iniciada o sesión caducada.",
+  "support.report.attachment.delegateRecords": "Registros de subagente ({{entries}})",
   "support.report.attachment.diagTail_one": "Registro de diagnóstico (última {{count}} línea)",
   "support.report.attachment.diagTail_other": "Registro de diagnóstico (últimas {{count}} líneas)",
   "support.report.attachment.recentFailures": "Solicitudes fallidas recientes ({{entries}})",

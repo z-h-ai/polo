@@ -647,7 +647,12 @@ export type PreToolUseCheckResult =
     }
   | { type: 'source_activation_needed'; sourceSlug: string; sourceExists: boolean }
   | { type: 'call_llm_intercept'; input: Record<string, unknown> }
-  | { type: 'spawn_session_intercept'; input: Record<string, unknown> };
+  | { type: 'spawn_session_intercept'; input: Record<string, unknown> }
+  // POO-533 (H2): the delegate tool is a backend tool executed by the
+  // main-process coordinator — like call_llm/spawn_session it must pass the
+  // pre-execution pipeline straight to the agent's execution entry, or it is
+  // intercepted as an ordinary session tool and never reaches the coordinator.
+  | { type: 'delegate_intercept'; input: Record<string, unknown> };
 
 /**
  * Input for `runPreToolUseChecks()`. Each agent builds this from its SDK-specific
@@ -1502,13 +1507,17 @@ export function runPreToolUseChecks(ctx: PreToolUseInput): PreToolUseCheckResult
   }
 
   // ============================================================
-  // 4. CALL_LLM / SPAWN_SESSION INTERCEPTION
+  // 4. CALL_LLM / SPAWN_SESSION / DELEGATE INTERCEPTION
   // ============================================================
   if (toolName === 'mcp__session__call_llm') {
     return { type: 'call_llm_intercept', input };
   }
   if (toolName === 'mcp__session__spawn_session') {
     return { type: 'spawn_session_intercept', input };
+  }
+  // POO-533 (H2): delegate goes straight to the main-process coordinator.
+  if (toolName === 'mcp__session__delegate') {
+    return { type: 'delegate_intercept', input };
   }
 
   // ============================================================

@@ -36,6 +36,17 @@ export const TURN_RUNTIME = {
    * treated as PASSED per the plan §3 ruling (写 diag，不卡用户).
    */
   planVerifyTimeoutMs: 300_000,
+  /**
+   * POO-534 (plan §3.6): the worker's deadline for awaiting the main process'
+   * answer to a `polo_pre_deliver_verify` request (交付前核一遍，出场② 的
+   * 新停泊点). Same value as `planVerifyTimeoutMs` — the check brain runs
+   * INSIDE this wait, so the main process caps its run at
+   * min(DELEGATE_RUNTIME.preDeliverCheckRunMs, waitMs − 60_000). Override via
+   * POLO_TURN_RUNTIME_PARAMS like every value above. Gated by
+   * TURN_RUNTIME_FLAGS.preDeliverCheck (false = the parking point never
+   * fires; the turn behaviour stays byte-for-byte identical).
+   */
+  preDeliverVerifyTimeoutMs: 300_000,
 } as const;
 
 /**

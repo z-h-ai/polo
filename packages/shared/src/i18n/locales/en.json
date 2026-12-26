@@ -4452,6 +4452,7 @@
   "status.todo": "Todo",
   "support.report.account": "Account",
   "support.report.anonymous": "Anonymous — not signed in, or the session expired.",
+  "support.report.attachment.delegateRecords": "Subagent records ({{entries}})",
   "support.report.attachment.diagTail_one": "Diagnostic log (last {{count}} line)",
   "support.report.attachment.diagTail_other": "Diagnostic log (last {{count}} lines)",
   "support.report.attachment.recentFailures": "Recent failed requests ({{entries}})",

@@ -531,7 +531,9 @@ describe('prompts and projection', () => {
   it('the verification prompt carries objective, criteria, material and JSON contract', () => {
     const goal = makeGoal({ candidate: { summary: 'Done the work', reportedAt: 1, evidence: [] } })
     const prompt = buildVerificationPrompt(goal, '[evidence 0] file /tmp/x')
-    expect(prompt).toContain('NO tools')
+    // POO-534: the executor may be the check brain (把关档、有手) or the
+    // no-tools query — the header is executor-agnostic now.
+    expect(prompt).toContain('if you have read-only tools, use them to inspect the original evidence')
     expect(prompt).toContain('Write the report file')
     expect(prompt).toContain('[evidence 0] file /tmp/x')
     expect(prompt).toContain('"not_satisfied"')
@@ -1927,6 +1929,123 @@ describe('F-R2-2: the verification prompt carries the REAL accepted supplement t
     expect(managed.goal?.verification?.status).toBe('failed')
     expect(managed.goal?.verification?.error).toContain('m-gone')
     expect(managed.goal?.verification?.error).toContain('no longer persisted')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// POO-534 (plan §3.6) — the goal verification's EXECUTOR swaps to the 出场②
+// check brain (把关档、有手) when the host provides `runCheckBrain`. Its
+// verdict feeds the SAME strict parse, and the error ruling is UNCHANGED:
+// 出错仍是拒绝 (a skipped check rejects too — FR-18 keeps no unverified
+// completion). 换脑底座不可用 (runCheckBrain absent/undefined return) → the
+// POO-134 no-tools query keeps the pre-card behaviour.
+// ---------------------------------------------------------------------------
+
+describe('POO-534: goal verification executor swap (runCheckBrain)', () => {
+  function goalVerifyFixture() {
+    const { host, state } = makeHost()
+    const controller = new GoalController(host)
+    const goal = makeGoal()
+    const managed = managedWith(goal)
+    const binding = { goalId: goal.id, runGeneration: goal.runGeneration, generation: 5 }
+    managed.goalRuntime!.turn = binding
+    state.files.set('/tmp/report.md', { content: '# Report\nsummary present' })
+    return { host, state, controller, goal, managed, binding }
+  }
+
+  it('the check brain replaces the queryLlm: its verdict feeds the SAME strict parse (passed → goal completes)', async () => {
+    const { host, state, controller, goal, managed, binding } = goalVerifyFixture()
+    const tasks: string[] = []
+    host.runCheckBrain = async (_sessionId, input) => {
+      tasks.push(input.task)
+      return {
+        kind: 'verdict',
+        verdict: JSON.parse(JSON.stringify({
+          status: 'completed',
+          conclusion: { overall: 'passed', criteria: [{ criterion: goal.criteria[0], passed: true, evidenceIds: [0] }], summary: 'verified' },
+          evidence: [],
+          uncertain: [],
+        })).conclusion as Record<string, unknown>,
+        status: 'completed',
+        durationMs: 5,
+      }
+    }
+    let queryCalls = 0
+    host.queryLlm = async () => {
+      queryCalls += 1
+      throw new Error('queryLlm must not run when the check brain is wired')
+    }
+
+    await stageThenObserve(controller, managed, binding, 5, candidateReport([{ kind: 'file', path: '/tmp/report.md' }]))
+
+    expect(queryCalls).toBe(0)
+    expect(tasks).toHaveLength(1)
+    // The material (objective, criteria, evidence excerpts) rides the task —
+    // the brain reads the original files with its own tools on top.
+    expect(tasks[0]).toContain('Write the report file')
+    // completeGoal clears managed.goal — the receipt lives on the history.
+    expect(managed.goal).toBeUndefined()
+    const completed = managed.goalHistory![managed.goalHistory!.length - 1]
+    expect(completed.status).toBe('completed')
+    expect(completed.verification?.status).toBe('passed')
+  })
+
+  it('a not_satisfied verdict from the brain keeps the SAME semantics (back to active)', async () => {
+    const { host, state, controller, goal, managed, binding } = goalVerifyFixture()
+    host.runCheckBrain = async () => ({
+      kind: 'verdict',
+      verdict: { overall: 'not_satisfied', criteria: [{ criterion: goal.criteria[0], passed: false, evidenceIds: [0], note: 'no summary' }], summary: 'unmet' },
+      status: 'completed',
+      durationMs: 5,
+    })
+    state.queryResults.push({ ok: true, text: verdict('passed') }) // must stay unused
+
+    await stageThenObserve(controller, managed, binding, 5, candidateReport([{ kind: 'file', path: '/tmp/report.md' }]))
+
+    expect(managed.goal?.status).toBe('active')
+    expect(managed.goal?.verification?.status).toBe('not_satisfied')
+  })
+
+  it('a brain FAILURE is still a rejection (出错仍是拒绝)', async () => {
+    const { host, state, controller, managed, binding } = goalVerifyFixture()
+    host.runCheckBrain = async () => ({ kind: 'error', error: 'check brain timed out after 240000 ms', status: 'timed_out', durationMs: 240_000 })
+    state.queryResults.push({ ok: true, text: verdict('passed') }) // must stay unused
+
+    await stageThenObserve(controller, managed, binding, 5, candidateReport([{ kind: 'file', path: '/tmp/report.md' }]))
+
+    expect(managed.goal?.verification?.status).toBe('failed')
+    expect(managed.goal?.verification?.error).toContain('timed out')
+  })
+
+  it('a SKIPPED check rejects too — FR-18 keeps no unverified completion', async () => {
+    const { host, state, controller, managed, binding } = goalVerifyFixture()
+    host.runCheckBrain = async () => ({ kind: 'skipped', skip: 'budget', message: 'budget exhausted', durationMs: 0 })
+    state.queryResults.push({ ok: true, text: verdict('passed') }) // must stay unused
+
+    await stageThenObserve(controller, managed, binding, 5, candidateReport([{ kind: 'file', path: '/tmp/report.md' }]))
+
+    expect(managed.goal?.verification?.status).toBe('failed')
+    expect(managed.goal?.verification?.error).toContain('skipped')
+    expect(managed.goal?.status).not.toBe('completed')
+  })
+
+  it('the host returning undefined (换脑底座不可用) falls back to the no-tools query', async () => {
+    const { host, state, controller, managed, binding } = goalVerifyFixture()
+    let brainCalls = 0
+    host.runCheckBrain = async () => {
+      brainCalls += 1
+      return undefined
+    }
+    state.queryResults.push({ ok: true, text: verdict('passed') })
+
+    await stageThenObserve(controller, managed, binding, 5, candidateReport([{ kind: 'file', path: '/tmp/report.md' }]))
+
+    expect(brainCalls).toBe(1)
+    expect(state.queryCalls).toBe(1)
+    expect(managed.goal).toBeUndefined()
+    const completed = managed.goalHistory![managed.goalHistory!.length - 1]
+    expect(completed.status).toBe('completed')
+    expect(completed.verification?.status).toBe('passed')
   })
 })
 

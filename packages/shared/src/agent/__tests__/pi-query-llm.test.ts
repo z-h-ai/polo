@@ -7,10 +7,25 @@
  * test below ensures the full request shape propagates end-to-end and fails loudly
  * if someone adds a new LLMQueryRequest field and forgets to plumb it through.
  */
-import { describe, expect, it } from 'bun:test';
-import { PiAgent } from '../pi-agent.ts';
+import { describe, expect, it, mock } from 'bun:test';
 import type { BackendConfig } from '../backend/types.ts';
 import type { LLMQueryRequest, LLMQueryResult } from '../llm-tool.ts';
+
+// 终审 2：桩一个带档位的策略——没有策略时「点名透传」与「走了档位解析」
+// 都原样返回，用例钉不住修复。必须在导入 pi-agent（及其 storage 依赖）前
+// 注册 mock。
+const TIERED_POLICY = {
+  version: 1 as const,
+  tiers: { runner: { defaultModel: 'tier-default-model', models: ['tier-default-model'] } },
+};
+const actualStorage = await import('../../config/storage.ts');
+mock.module('../../config/storage.ts', () => ({
+  ...actualStorage,
+  getAdminDelegatePolicy: () => TIERED_POLICY,
+}));
+const piAgentModule = await import('../pi-agent.ts');
+const PiAgent = piAgentModule.PiAgent;
+type PiAgent = import('../pi-agent.ts').PiAgent;
 
 function createConfig(overrides: Partial<BackendConfig> = {}): BackendConfig {
   return {
@@ -216,6 +231,96 @@ describe('PiAgent.queryLlm — subprocess RPC round-trip', () => {
     expect((r1 as PromiseRejectedResult).reason.message).toMatch(/subprocess exited/i);
     expect((r2 as PromiseRejectedResult).reason.message).toMatch(/subprocess exited/i);
     expect((agent as any).pendingLlmQueries.size).toBe(0);
+
+    agent.destroy();
+  });
+
+  // POO-533（审查测试缺口）：信封两字段 thinkingLevel / strictModel 完整
+  // 透传；LLMQueryRequest 形状保持不变（漂移守卫同款）。
+  it('propagates thinkingLevel and strictModel on the RPC envelope without touching the request shape', async () => {
+    const agent = new PiAgent(createConfig());
+    const { sent } = installFakeSubprocess(agent);
+
+    const request: LLMQueryRequest = { prompt: 'hello', model: 'tier-default-model' };
+    const pending = agent.queryLlm(request, { thinkingLevel: 'high', strictModel: true });
+    await flushMicrotasks();
+
+    expect(sent).toHaveLength(1);
+    const outbound = sent[0]!;
+    expect(outbound.type).toBe('llm_query');
+    expect(outbound.thinkingLevel).toBe('high');
+    expect(outbound.strictModel).toBe(true);
+    // 请求体形状不变：信封字段不渗入 LLMQueryRequest。
+    expect(JSON.stringify(outbound.request)).toBe(JSON.stringify(request));
+
+    (agent as any).handleLine(JSON.stringify({
+      type: 'llm_query_result',
+      id: outbound.id,
+      result: { text: 'ok', model: 'tier-default-model' },
+    }));
+    expect(await pending).toEqual({ text: 'ok', model: 'tier-default-model' });
+
+    // 缺省调用不带这两个字段（旧行为逐字节）。
+    const plain = agent.queryLlm({ prompt: 'plain' });
+    await flushMicrotasks();
+    const plainOutbound = sent[1]!;
+    expect('thinkingLevel' in plainOutbound).toBe(false);
+    expect('strictModel' in plainOutbound).toBe(false);
+    (agent as any).handleLine(JSON.stringify({
+      type: 'llm_query_result',
+      id: plainOutbound.id,
+      result: { text: 'ok', model: 'm' },
+    }));
+    await plain;
+
+    agent.destroy();
+  });
+
+  // POO-533（审查阻塞 2）：call_llm 显式点名的型号不被档位默认静默替换
+  // ——「显式点名不改」与 queryLlm 的 honor request.model 契约。
+  it('call_llm with a named model keeps request.model unchanged through tier resolution', async () => {
+    const agent = new PiAgent(createConfig());
+    const { sent } = installFakeSubprocess(agent);
+    // 模拟武装：allowDelegate=true（档位解析路径激活）。
+    (agent as any).allowDelegate = true;
+
+    const executeSessionTool = (agent as any).executeSessionTool.bind(agent) as (
+      toolName: string, args: Record<string, unknown>,
+    ) => Promise<{ content: string; isError: boolean }>;
+    const pending = executeSessionTool('call_llm', { prompt: 'do a focused subtask', model: 'named-model-X' });
+    await flushMicrotasks();
+
+    // 走了 llm_query 且 request.model 仍是点名的 X（策略在位——修复前的
+    // 代码会把它静默替换成 tier-default-model）。
+    const outbound = sent.find((m: any) => m.type === 'llm_query') as any;
+    expect(outbound).toBeDefined();
+    expect(outbound.request.model).toBe('named-model-X');
+    expect(outbound.strictModel).toBeUndefined();
+
+    (agent as any).handleLine(JSON.stringify({
+      type: 'llm_query_result',
+      id: outbound.id,
+      result: { text: 'named ok', model: 'named-model-X' },
+    }));
+    const toolResult = await pending;
+    expect(toolResult.isError).toBe(false);
+    expect(toolResult.content).toContain('named ok');
+
+    // 对照：省略型号时档位解析填入档默认 + strictModel（高 9 的另一半；
+    // 策略在位——这正是「走了档位解析」的判别）。
+    const pending2 = executeSessionTool('call_llm', { prompt: 'subtask without a model' });
+    await flushMicrotasks();
+    const outbound2 = sent.find((m: any) => m.type === 'llm_query' && m.request.prompt === 'subtask without a model') as any;
+    expect(outbound2).toBeDefined();
+    expect(outbound2.request.model).toBe('tier-default-model');
+    expect(outbound2.strictModel).toBe(true);
+
+    (agent as any).handleLine(JSON.stringify({
+      type: 'llm_query_result',
+      id: outbound2.id,
+      result: { text: 'ok', model: 'm' },
+    }));
+    await pending2;
 
     agent.destroy();
   });

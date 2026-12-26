@@ -1,0 +1,350 @@
+/**
+ * POO-533 换脑底座 — 契约（工具 schema、交回与错误码类型、worker 协议类型）
+ *
+ * 本模块是「换脑」客户端底座的唯一契约来源：
+ * - `parseDelegateToolInput`：`delegate` 工具的输入校验器（shared 不依赖
+ *   zod；SDK 注册用的 zod schema 在 session-tools-core 的 DelegateSchema，
+ *   两形状由 delegate-registration.test 钉住）。
+ * - 交回状态位沿用 `host-llm-contract.ts` 的词表（completed / partial /
+ *   no_output / timed_out / failed / cancelled）。
+ * - worker 协议五条消息：入站 `delegate_run` / `delegate_cancel` /
+ *   `delegate_tool_response`，出站 `delegate_tool_request` / `delegate_result`。
+ *
+ * 设计约束（Plan §3.1/§3.2）：
+ * - 交回是一次结构化返回（不是流式多次回）；状态位与错误码词表与
+ *   host-llm-contract 同源。
+ * - 给主 agent 的交回**不含**实际型号、花费、token 数（RC-04/RC-05）；
+ *   那些只进内部记录（delegate-log.jsonl）。
+ * - 拒绝（脑子没启动）与跑过（其余全部）是两种形态。
+ * - 本模块不得反向依赖 pi-agent-server / server-core。
+ */
+
+// 注意：shared 对 zod 只有 peerDependency（运行时不保证可解析），本模块
+// 用手写校验器承载工具输入契约；注册到 SDK 的 zod schema 在
+// session-tools-core 的 tool-defs.ts 里（那里 zod 是 dependencies），
+// 两处必须保持一致（delegate-registration.test 钉住）。
+
+// ============================================================
+// 工具输入 schema
+// ============================================================
+
+/** 档位：跑腿档读、把关档判（Q11）。 */
+export const DELEGATE_TIERS = ['runner', 'gatekeeper'] as const;
+export type DelegateTier = (typeof DELEGATE_TIERS)[number];
+
+/** 短标签（条目名），专供步骤行显示；界面不截长描述。 */
+export const DELEGATE_TITLE_MAX_CHARS = 60;
+
+/** 批次标识：出场① 的数量核对靠它。 */
+export interface DelegateItem {
+  batchId: string;
+  index: number;
+  total: number;
+  label?: string;
+}
+
+/** `delegate` 工具输入（校验后的形状）。 */
+export interface DelegateToolInput {
+  title: string;
+  task: string;
+  tier: DelegateTier;
+  item?: DelegateItem;
+  model?: string;
+  reason?: string;
+  outputSchema?: Record<string, unknown>;
+}
+
+export interface DelegateInputIssue {
+  path: string;
+  message: string;
+}
+
+export type DelegateToolInputParse =
+  | { ok: true; input: DelegateToolInput }
+  | { ok: false; issues: DelegateInputIssue[] };
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function parseItem(raw: unknown): { ok: true; item: DelegateItem } | { ok: false; issue: DelegateInputIssue } {
+  if (!isPlainObject(raw)) return { ok: false, issue: { path: 'item', message: 'expected an object' } };
+  const batchId = raw.batchId;
+  const index = raw.index;
+  const total = raw.total;
+  if (typeof batchId !== 'string' || !batchId) return { ok: false, issue: { path: 'item.batchId', message: 'expected a non-empty string' } };
+  if (typeof index !== 'number' || !Number.isInteger(index) || index < 1) return { ok: false, issue: { path: 'item.index', message: 'expected a positive integer' } };
+  if (typeof total !== 'number' || !Number.isInteger(total) || total < 1) return { ok: false, issue: { path: 'item.total', message: 'expected a positive integer' } };
+  if (raw.label !== undefined && (typeof raw.label !== 'string' || raw.label.length > 200)) return { ok: false, issue: { path: 'item.label', message: 'expected a string of at most 200 chars' } };
+  return {
+    ok: true,
+    item: { batchId, index, total, ...(raw.label !== undefined ? { label: raw.label as string } : {}) },
+  };
+}
+
+/**
+ * `delegate` 工具输入校验。`title`/`task`/`tier` 必填；`model` 存在时
+ * `reason` 必填（reason_required 的判定在解析层做，校验器不跨字段表达）。
+ */
+export function parseDelegateToolInput(raw: unknown): DelegateToolInputParse {
+  const issues: DelegateInputIssue[] = [];
+  if (!isPlainObject(raw)) {
+    return { ok: false, issues: [{ path: '', message: 'expected an object' }] };
+  }
+  const title = raw.title;
+  if (typeof title !== 'string' || !title.trim()) issues.push({ path: 'title', message: 'expected a non-empty string' });
+  else if (title.length > DELEGATE_TITLE_MAX_CHARS) issues.push({ path: 'title', message: `expected at most ${DELEGATE_TITLE_MAX_CHARS} chars` });
+  const task = raw.task;
+  if (typeof task !== 'string' || !task.trim()) issues.push({ path: 'task', message: 'expected a non-empty string' });
+  const tier = raw.tier;
+  if (typeof tier !== 'string' || !(DELEGATE_TIERS as readonly string[]).includes(tier)) {
+    issues.push({ path: 'tier', message: `expected one of ${DELEGATE_TIERS.join(' | ')}` });
+  }
+  let item: DelegateItem | undefined;
+  if (raw.item !== undefined) {
+    const parsedItem = parseItem(raw.item);
+    if (!parsedItem.ok) issues.push(parsedItem.issue);
+    else item = parsedItem.item;
+  }
+  let model: string | undefined;
+  if (raw.model !== undefined) {
+    if (typeof raw.model !== 'string' || !raw.model.trim()) issues.push({ path: 'model', message: 'expected a non-empty string' });
+    else model = raw.model;
+  }
+  let reason: string | undefined;
+  if (raw.reason !== undefined) {
+    if (typeof raw.reason !== 'string') issues.push({ path: 'reason', message: 'expected a string' });
+    else if (raw.reason.length > 500) issues.push({ path: 'reason', message: 'expected at most 500 chars' });
+    else reason = raw.reason;
+  }
+  let outputSchema: Record<string, unknown> | undefined;
+  if (raw.outputSchema !== undefined) {
+    if (!isPlainObject(raw.outputSchema)) issues.push({ path: 'outputSchema', message: 'expected an object' });
+    else outputSchema = raw.outputSchema;
+  }
+  if (issues.length > 0) return { ok: false, issues };
+  return {
+    ok: true,
+    input: {
+      title: title as string,
+      task: task as string,
+      tier: tier as DelegateTier,
+      ...(item ? { item } : {}),
+      ...(model !== undefined ? { model } : {}),
+      ...(reason !== undefined ? { reason } : {}),
+      ...(outputSchema !== undefined ? { outputSchema } : {}),
+    },
+  };
+}
+
+// ============================================================
+// 交回状态位与错误码（与 host-llm-contract 词表同源）
+// ============================================================
+
+/** 交回状态位：六个出口。 */
+export const DELEGATE_STATUSES = [
+  'completed',
+  'partial',
+  'no_output',
+  'timed_out',
+  'failed',
+  'cancelled',
+] as const;
+export type DelegateStatus = (typeof DELEGATE_STATUSES)[number];
+
+/** 脑子跑过之后失败/超时/被停的机器可读原因。 */
+export const DELEGATE_FAILURE_CODES = [
+  'queue_timeout',
+  'run_timeout',
+  'cancelled_by_user',
+  'insufficient_credit',
+  'model_error',
+  'policy_blocked',
+  'no_progress',
+] as const;
+export type DelegateFailureCode = (typeof DELEGATE_FAILURE_CODES)[number];
+
+/** 派发被拒（脑子没启动）的错误码。 */
+export const DELEGATE_REJECT_CODES = [
+  'model_not_allowed',
+  'tier_mismatch',
+  'tier_unavailable',
+  'reason_required',
+  'budget_exceeded',
+  'unavailable',
+  'invalid_request',
+] as const;
+export type DelegateRejectCode = (typeof DELEGATE_REJECT_CODES)[number];
+
+// ============================================================
+// 交回形状
+// ============================================================
+
+/** 已完成到哪。 */
+export interface DelegateProgress {
+  done: number;
+  total: number;
+  lastItem?: string;
+}
+
+/** 出处。 */
+export interface DelegateEvidenceItem {
+  source: string;
+  quote?: string;
+  locator?: string;
+}
+
+/** 仅出场②：两类问题（没做到用户要求的 / 与原始材料不符的）。 */
+export interface DelegateIssue {
+  kind: 'not_done' | 'mismatch';
+  detail: string;
+  evidence: DelegateEvidenceItem[];
+}
+
+/** 脑子跑过：一次结构化交回（不含型号、花费、token 数）。 */
+export interface DelegateRunResult {
+  status: DelegateStatus;
+  progress: DelegateProgress;
+  conclusion: string;
+  evidence: DelegateEvidenceItem[];
+  uncertain: string[];
+  issues?: DelegateIssue[];
+  /** 越界回报（BD-05、PM-02）：脑子遇到需确认动作时不弹窗，回报主人。 */
+  notes?: string;
+  /** 非 completed 时的机器可读原因。 */
+  failure?: { code: DelegateFailureCode; message: string };
+}
+
+/** 派发被拒：可选项回给主 agent（Q14）。 */
+export interface DelegateRejectOptions {
+  tiers: string[];
+  models: string[];
+}
+
+/** 工具结果的两形态。 */
+export type DelegateToolResult =
+  | { ok: false; error: { code: DelegateRejectCode; message: string; options?: DelegateRejectOptions } }
+  | { ok: true; result: DelegateRunResult };
+
+// ============================================================
+// worker 协议（主进程 ↔ Pi worker 子进程）
+// ============================================================
+
+/** 脑子的运行请求（入站 `delegate_run`）。 */
+export interface DelegateRunRequest {
+  prompt: string;
+  systemPrompt: string;
+  /** 解析后的档位（用于网关私有头 X-Polo-Model-Tier）。 */
+  tier: DelegateTier;
+  /** 解析后的具体型号（严格使用，不回退）。 */
+  modelId: string;
+  outputSchema?: Record<string, unknown>;
+  /** 单个脑子最长时长（毫秒）。 */
+  maxRunMs: number;
+  /** 客户端为每轮生成的批次标识（网关私有头 X-Polo-Delegate-Batch）。 */
+  batchId?: string;
+}
+
+/** 入站：主进程让 worker 起一个脑子。 */
+export interface DelegateRunMessage {
+  type: 'delegate_run';
+  id: string;
+  parentToolUseId: string;
+  canonicalTurnId: string;
+  request: DelegateRunRequest;
+}
+
+/** 入站：取消一个在途脑子（被停的脑子不发 delegate_result，worker 直接终止会话）。 */
+export interface DelegateCancelMessage {
+  type: 'delegate_cancel';
+  id: string;
+}
+
+/** 入站：主进程代执行脑子工具的回包。 */
+export interface DelegateToolResponseMessage {
+  type: 'delegate_tool_response';
+  requestId: string;
+  result: { content: string; isError: boolean };
+}
+
+/** 出站：脑子请求主进程代执行一个工具。 */
+export interface DelegateToolRequestMessage {
+  type: 'delegate_tool_request';
+  delegateId: string;
+  requestId: string;
+  toolName: string;
+  args: Record<string, unknown>;
+}
+
+/** 脑子的用量（只进内部记录，不进交回）。 */
+export interface DelegateUsage {
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  totalTokens?: number;
+}
+
+/** 出站：脑子的结构化交回。被取消的脑子不发这条消息。 */
+export interface DelegateResultMessage {
+  type: 'delegate_result';
+  id: string;
+  result: {
+    // r7 修订：词表含 cancelled——被取消/超时的脑子回一条**只带用量、不带
+    // 结论**的结果（审查中项 6），协调器经迟到路径补记账。
+    status: DelegateStatus;
+    /** 脑子自己的最终文本（结论 + 出处序列化之前的原始产物）。 */
+    text: string;
+    usage?: DelegateUsage;
+    /** 实际服务的型号（BD-17：与请求的型号可能不同，如实记录）。 */
+    model?: string;
+    failure?: { code: DelegateFailureCode; message: string };
+  };
+}
+
+// ============================================================
+// 子活动事件（B1 接缝的载荷；与 SessionEvent 的 tool_start/tool_result 同形）
+// ============================================================
+
+/**
+ * 脑子的子活动事件。协调器发、BaseAgent 的接缝
+ * （emitDelegateSubactivity）进 agent 事件队列、processEvent 落盘并推
+ * renderer。`parentToolUseId` 指向 delegate 父条目；`toolUseId` 已由协调器
+ * 规范化为 `${parentToolUseId}::${delegateId}::${rawToolCallId}`。
+ */
+export type DelegateSubactivityEvent =
+  | {
+      type: 'tool_start';
+      sessionId: string;
+      toolName: string;
+      toolUseId: string;
+      toolInput: Record<string, unknown>;
+      turnId?: string;
+      parentToolUseId: string;
+      timestamp?: number;
+    }
+  | {
+      type: 'tool_result';
+      sessionId: string;
+      toolUseId: string;
+      toolName: string;
+      result: string;
+      turnId?: string;
+      parentToolUseId: string;
+      isError?: boolean;
+      timestamp?: number;
+    };
+
+// ============================================================
+// llm_query 信封新字段（请求体 LLMQueryRequest 不变）
+// ============================================================
+
+/**
+ * `call_llm` 并入底座：至少一档已配置时主进程先做档位解析把具体型号填进
+ * `request.model`，并带 `strictModel: true`（worker 不回退，直接失败并报错）；
+ * 思考档位按信封解析而不是钉死 off。两个都是可选信封字段，缺省 = 旧行为。
+ */
+export interface LlmQueryEnvelopeExtras {
+  thinkingLevel?: string;
+  strictModel?: boolean;
+}

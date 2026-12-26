@@ -58,8 +58,12 @@ export type TurnReason =
   | 'plan_no_progress'
   /** POO-481 (plan §3/§4): the independent verification rejected the list. */
   | 'plan_verify_failed'
-  /** POO-481 review (建议1): the verification itself ERRORED (deadline / ok:false / unparseable verdict) and was treated as passed per plan §3 — diag only, the turn still completes. The main-process aggregation is unit U4. */
-  | 'plan_verify_error';
+  /** POO-481 review (建议1): the verification itself ERRORED (deadline / ok:false / unparseable verdict) — POO-534 sends the plan-verify-error self-check reminder instead of finalizing (diag only). The main-process aggregation is unit U4. */
+  | 'plan_verify_error'
+  /** POO-534 (plan §3.6): the pre-delivery check wait timed out — the reply released, FR-24 的自查兜底端（diag only）. */
+  | 'pre_deliver_verify_timeout'
+  /** POO-534 (FR-17): the SECOND pre-delivery check still failed — the reply released with the trace (the unfixed issues go back to the master). */
+  | 'pre_deliver_check_failed';
 
 /**
  * The auto counters reported on every `polo_turn_end` (plan §3). Unit 3 only

@@ -19,6 +19,7 @@ import type { AdminErrorCode, SupportReportRateLimitWindow } from '../admin/type
 import type { DiagAppInfo } from '../diagnostics/diag-log.ts';
 import type { RecentAdminFailure } from '../diagnostics/recent-failures.ts';
 import type { CredentialStoreStatus } from '../credentials/backends/types.ts';
+import { buildDelegateRecordsAttachment as buildDelegateRecordsNdjson } from '../agent/delegate/log.ts';
 
 export const SUPPORT_REPORT_PATH = '/api/support/reports';
 
@@ -278,6 +279,47 @@ export function buildRecentFailuresAttachment(
   return {
     name: SUPPORT_REPORT_RECENT_FAILURES_ATTACHMENT_NAME,
     contentType: 'application/json',
+    content,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// POO-533 (M8, RC-02): the delegate-records attachment. A SEPARATE file in the
+// feedback package (NOT squeezed into the diag tail — that ring is capped at
+// 400 lines and a busy run would flush the delegate records out). No new
+// attachment type: `application/x-ndjson` is already whitelisted; no new
+// attachment slot: it rides `includeDiagTail` and the existing 4-attachment /
+// 256 KB ceilings. Task text never travels — neither `taskSummary` nor
+// `returnSummary` is included, and every field value is redacted again here.
+// ---------------------------------------------------------------------------
+
+export const SUPPORT_REPORT_DELEGATE_RECORDS_ATTACHMENT_NAME = 'delegate-records.ndjson';
+/** 工程定：diag-tail 160KB + recent-failures 64KB 已占 224KB / 256KB。 */
+export const SUPPORT_REPORT_DELEGATE_RECORDS_MAX_BYTES = 24 * 1024;
+/** 工程定：先裁条数再裁字节（同 buildRecentFailuresAttachment）。 */
+export const SUPPORT_REPORT_DELEGATE_RECORDS_MAX_ENTRIES = 50;
+
+/**
+ * The delegate records as one NDJSON attachment, newest line first. Each line
+ * is a redacted `DelegateLogEntry` without the task text. `null` when there
+ * is nothing to attach.
+ */
+export function buildDelegateRecordsAttachment(
+  entries: readonly import('../agent/delegate/log').DelegateLogEntry[],
+  options: { maxEntries?: number; maxBytes?: number } = {},
+): SupportReportAttachment | null {
+  if (entries.length === 0) return null;
+  const payload = buildDelegateRecordsNdjson({
+    entries,
+    maxEntries: options.maxEntries ?? SUPPORT_REPORT_DELEGATE_RECORDS_MAX_ENTRIES,
+    maxBytes: options.maxBytes ?? SUPPORT_REPORT_DELEGATE_RECORDS_MAX_BYTES,
+    redact: redactDiagText,
+  });
+  if (payload.entries.length === 0) return null;
+  const content = normalizeSupportReportText(payload.ndjson);
+  return {
+    name: SUPPORT_REPORT_DELEGATE_RECORDS_ATTACHMENT_NAME,
+    contentType: 'application/x-ndjson',
     content,
   };
 }

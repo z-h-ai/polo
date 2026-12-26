@@ -49,6 +49,19 @@ export const TURN_RUNTIME_FLAGS = {
    * four-state prediction (plan-state.predictPlanAction).
    */
   planVerification: true,
+  /**
+   * POO-533 换脑底座（plan 回滚）：false = `delegate` 工具不注册（会话层
+   * 每回合的 allowDelegate 判定一律 false）、`call_llm` 不做档位解析。
+   * 关掉后行为与卡合并前逐字节一致——配置没下发时本来就 fail-closed，
+   * 这个开关是工程侧的总闸。
+   */
+  delegate: true,
+  /**
+   * POO-533/POO-534（plan 回滚，卡 4 消费）：false = 交付前核对的**新停泊
+   * 点**不触发（回合行为与现状逐字节一致）。出场② 的既有核验停泊点不归
+   * 本开关管。本卡只定义开关本身，不接线。
+   */
+  preDeliverCheck: true,
 }
 
 /**

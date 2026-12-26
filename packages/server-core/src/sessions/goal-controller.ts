@@ -43,6 +43,7 @@ import type {
 import { computeGoalElapsedMs, isGoalRunning, isGoalTerminal, planItemMarker } from '@polo-ai/shared/protocol'
 import type { LLMQueryOptions, LLMQueryRequest, LLMQueryResult } from '@polo-ai/shared/agent/llm-tool'
 import type { GoalUpdateReport } from '@polo-ai/session-tools-core'
+import type { CheckBrainRun } from './pre-deliver-check'
 import { sanitizeLastStopTail } from './last-stop-sanitize'
 
 // ============================================================
@@ -605,7 +606,9 @@ export function buildVerificationPrompt(
   executionFacts?: { text: string },
 ): string {
   const lines: string[] = []
-  lines.push('You are an independent completion verifier for a Goal. You have NO tools: judge ONLY from the material below.')
+  // POO-534: the executor may be the check brain (把关档、有手) or the
+  // POO-134 no-tools query — the header stays executor-agnostic.
+  lines.push('You are an independent completion verifier for a Goal. Judge from the material below; if you have read-only tools, use them to inspect the original evidence before judging.')
   lines.push('')
   lines.push('Original objective:')
   lines.push(record.objective)
@@ -873,6 +876,13 @@ export interface GoalControllerHost {
   canStartTurn(sessionId: string): boolean
   /** Abort the in-flight independent verification for a session, if any. */
   cancelGoalVerification?(sessionId: string): void
+  /**
+   * POO-534 (plan §3.6): the 出场② check-brain executor (把关档、有手) for
+   * the goal verification. Present → verifyCandidateInner uses it INSTEAD of
+   * the no-tools query; absent (换脑底座不可用) → the POO-134 no-tools query
+   * keeps the pre-card behaviour. Errors remain REJECTIONS either way.
+   */
+  runCheckBrain?(sessionId: string, input: { task: string; waitMs: number; signal: AbortSignal; turnId: string; round: number }): Promise<CheckBrainRun | undefined>
 }
 
 // ============================================================
@@ -1962,6 +1972,44 @@ export class GoalController {
     }
   }
 
+  /**
+   * POO-534: the POO-134 no-tools query — the verification executor's
+   * FALLBACK (换脑底座不可用，or it declined mid-run). Same contract as the
+   * pre-card inline path: query errors convert to the reject ruling (a query
+   * failure is a rejection, never an exception through the goal pipeline),
+   * the caller's deadline is cleared in finally.
+   */
+  private async fallbackQuery(
+    managed: { id: string },
+    runtime: GoalRuntimeState,
+    prompt: string,
+    controller: AbortController,
+    deadline: ReturnType<typeof setTimeout>,
+    reject: (error: string, extra?: Partial<GoalVerificationReceipt>) => { receipt: GoalVerificationReceipt; evidence: GoalEvidence[] },
+  ): Promise<{ result: LLMQueryResult } | { rejected: { receipt: GoalVerificationReceipt; evidence: GoalEvidence[] } }> {
+    try {
+      return {
+        result: await this.host.queryLlm(
+          managed.id,
+          {
+            prompt,
+            systemPrompt: 'You are a strict, independent completion verifier. Respond with ONLY the requested JSON object.',
+            model: runtime.verificationModel,
+            temperature: 0,
+            outputSchema: GOAL_VERIFICATION_OUTPUT_SCHEMA,
+          },
+          { signal: controller.signal, isolation: 'no-tools' },
+        ),
+      }
+    } catch (error) {
+      return { rejected: reject(`verification query failed: ${error instanceof Error ? error.message : String(error)}`) }
+    } finally {
+      // The runtime slot itself is released by the verifyCandidate wrapper's
+      // finally — only its OWN controller's slot, never a later one's.
+      clearTimeout(deadline)
+    }
+  }
+
   private async verifyCandidateInner(
     managed: { id: string; goal?: GoalRecord; goalRuntime?: GoalRuntimeState },
     binding: GoalTurnBinding,
@@ -2061,25 +2109,56 @@ export class GoalController {
     // (and recorded on the receipt) instead of silently assumed complete.
     this.commitFacts(managed)
     const factsBlock = this.factsBlockFor({ ...managed, goal: managed.goal ?? goal })
+    const verificationPrompt = buildVerificationPrompt(goal, materialParts.join('\n\n'), evidence.length, supplementTexts, { text: factsBlock.text })
+    // ------------------------------------------------------------------
+    // POO-534 (plan §3.6): the verification EXECUTOR swaps to the 出场②
+    // check brain (把关档、有手) when the host provides it. Its verdict
+    // feeds the SAME strict parse (parseVerificationAnswer) below, and the
+    // error ruling is UNCHANGED — 出错仍是拒绝 (a skipped check rejects
+    // too: FR-18's 「这次没核」 must never read as a completion). 换脑底座
+    // 不可用 → the POO-134 no-tools query keeps the pre-card behaviour.
+    // ------------------------------------------------------------------
     let result: LLMQueryResult
-    try {
-      result = await this.host.queryLlm(
-        managed.id,
-        {
-          prompt: buildVerificationPrompt(goal, materialParts.join('\n\n'), evidence.length, supplementTexts, { text: factsBlock.text }),
-          systemPrompt: 'You are a strict, independent completion verifier. Respond with ONLY the requested JSON object.',
-          model: runtime.verificationModel,
-          temperature: 0,
-          outputSchema: GOAL_VERIFICATION_OUTPUT_SCHEMA,
-        },
-        { signal: controller.signal, isolation: 'no-tools' },
-      )
-    } catch (error) {
-      return reject(`verification query failed: ${error instanceof Error ? error.message : String(error)}`)
-    } finally {
-      // The runtime slot itself is released by the verifyCandidate wrapper's
-      // finally — only its OWN controller's slot, never a later one's.
-      clearTimeout(deadline)
+    if (this.host.runCheckBrain) {
+      const checkTurnId = `turn-${binding.runGeneration}`
+      // 建议 14：真实轮次——同一候选的连续 not_satisfied 计数（GOALW-02 的
+      // budget）+1，不再写死 1；首次核验为 1。
+      const goalVerifyRound = (runtime.verifyFailure?.count ?? 0) + 1
+      const run = await this.host.runCheckBrain(managed.id, {
+        task: verificationPrompt,
+        waitMs: GOAL_VERIFICATION_TIMEOUT_MS,
+        signal: controller.signal,
+        turnId: checkTurnId,
+        round: goalVerifyRound,
+      })
+      if (run && run.kind === 'skipped') {
+        clearTimeout(deadline)
+        return reject(`verification skipped (${run.skip}) — FR-18 keeps no unverified completion`)
+      }
+      if (run && run.kind === 'error') {
+        clearTimeout(deadline)
+        return reject(`verification query failed: ${run.error}`)
+      }
+      if (run) {
+        result = {
+          // The brain's verdict rides the same strict parse below; the
+          // brain's own answer text (status/conclusion envelope) is reduced
+          // to the verdict object serialized.
+          text: run.kind === 'verdict' ? JSON.stringify(run.verdict) : undefined,
+        } as LLMQueryResult
+        clearTimeout(deadline)
+      } else {
+        // The executor declined (换脑底座 flipped unavailable mid-run —
+        // policy resync / teardown): fall back to the no-tools query, the
+        // pre-card behaviour.
+        const fallback = await this.fallbackQuery(managed, runtime, verificationPrompt, controller, deadline, reject)
+        if ('rejected' in fallback) return fallback.rejected
+        result = fallback.result
+      }
+    } else {
+      const fallback = await this.fallbackQuery(managed, runtime, verificationPrompt, controller, deadline, reject)
+      if ('rejected' in fallback) return fallback.rejected
+      result = fallback.result
     }
     if (controller.signal.aborted) {
       // Distinguish the real causes (attempt-8: a deadline abort surfaced as a

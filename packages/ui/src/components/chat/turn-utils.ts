@@ -1659,6 +1659,36 @@ export function countTotalActivities(items: (ActivityItem | ActivityGroup)[]): n
   return count
 }
 
+/**
+ * POO-533 (M11, 审查中项 17 修订): count activities EXCLUDING ONLY delegate
+ * sub-activities — a delegate brain's child is PART of its parent row (one
+ * delegation counts as exactly 1, W6 定案), but native Task/Agent children
+ * keep today's counting exactly (关着不变 / VA-06: the flag-off fold line is
+ * byte-identical to before this card).
+ */
+export function countTopLevelActivities(activities: ActivityItem[]): number {
+  return topLevelActivities(activities).length
+}
+
+/**
+ * POO-533 (M11, 审查中项 17 修订): the activities that count as their own
+ * step — everything EXCEPT children of an existing DELEGATE parent. Every
+ * collapsed-summary text/count computation must consume THIS, never the full
+ * set, so a delegate brain's sub-activities never leak into the fold line —
+ * while Task/Agent sub-activities are counted exactly as before (their
+ * children were never excluded).
+ */
+export function topLevelActivities(activities: ActivityItem[]): ActivityItem[] {
+  const delegateParentIds = new Set<string>()
+  for (const activity of activities) {
+    const name = activity.toolName ?? ''
+    if (activity.toolUseId && (name === 'delegate' || name === 'mcp__session__delegate')) {
+      delegateParentIds.add(activity.toolUseId)
+    }
+  }
+  return activities.filter(a => !a.parentId || !delegateParentIds.has(a.parentId))
+}
+
 // ============================================================================
 // 保存到项目文件 entry helpers (POO-367 unit 2/3)
 // ============================================================================

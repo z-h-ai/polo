@@ -62,6 +62,10 @@ export function getSessionToolProxyDefs(options?: SessionToolFilterOptions): Ses
     // (default true — only a session without the host-stamped facade turns
     // it off, so its toolset omits the tools instead of advertising them).
     allowProjectAutomations: options?.allowProjectAutomations,
+    // POO-533 换脑底座: the delegate tool rides its own per-turn gate
+    // (default false, fail closed — with no deployed policy the toolset is
+    // byte-for-byte unchanged).
+    allowDelegate: options?.allowDelegate,
     // POO-104 model-side component index: default to the host runtime
     // registry (builtin catalog until third-party installs exist); an explicit
     // renderUiCatalog option wins.

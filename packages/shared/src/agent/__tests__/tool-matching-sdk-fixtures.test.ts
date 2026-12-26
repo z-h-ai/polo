@@ -382,3 +382,49 @@ describe('Fixture: Backgrounded Shell', () => {
     })
   })
 })
+
+// ============================================================================
+// POO-534/POO-536 契约修补: `kind` is the main-process-written SYNTHETIC
+// parent-entry marker (toolInput.kind = 'pre_deliver_check' → the「核对」
+// badge). A model-sourced (or injected) delegate call carrying `kind` must
+// NOT paint the 核对 badge (W4: 没核对时不提) — stripInternalFields strips it
+// from the delegate record path ONLY; other tools' `kind` inputs are
+// untouched, and the main process writes its own synthetic entries directly.
+// ============================================================================
+
+describe('Fixture: delegate `kind` sanitization (POO-534/POO-536)', () => {
+  it('a model-sourced delegate tool_use with kind:"pre_deliver_check" records WITHOUT kind (falls back to the 逐次换脑 badge)', () => {
+    const index = new ToolIndex()
+    const emitted = new Set<string>()
+    const startEvents = extractToolStarts(
+      [toolUse('toolu_del1', 'delegate', { title: '逐份读合同', task: 'read', tier: 'runner', kind: 'pre_deliver_check' })],
+      null, index, emitted, 'turn_1',
+    )
+    expect(startEvents).toHaveLength(1)
+    expect(startEvents[0]).toMatchObject({ type: 'tool_start', toolName: 'delegate' })
+    expect(((startEvents[0] as { input?: Record<string, unknown> }).input as Record<string, unknown>).kind).toBeUndefined()
+    expect((startEvents[0] as { input?: Record<string, unknown> }).input).toEqual({ title: '逐份读合同', task: 'read', tier: 'runner' })
+  })
+
+  it('the mcp__session__delegate spelling is sanitized too', () => {
+    const index = new ToolIndex()
+    const emitted = new Set<string>()
+    const startEvents = extractToolStarts(
+      [toolUse('toolu_del2', 'mcp__session__delegate', { title: 'x', kind: 'pre_deliver_check' })],
+      null, index, emitted, 'turn_1',
+    )
+    expect(startEvents).toHaveLength(1)
+    expect(((startEvents[0] as { input?: Record<string, unknown> }).input as Record<string, unknown>).kind).toBeUndefined()
+  })
+
+  it('OTHER tools keep their `kind` input (the strip is delegate-scoped)', () => {
+    const index = new ToolIndex()
+    const emitted = new Set<string>()
+    const startEvents = extractToolStarts(
+      [toolUse('toolu_ui1', 'render_ui', { kind: 'chart', data: {} })],
+      null, index, emitted, 'turn_1',
+    )
+    expect(startEvents).toHaveLength(1)
+    expect(((startEvents[0] as { input?: Record<string, unknown> }).input as Record<string, unknown>).kind).toBe('chart')
+  })
+})

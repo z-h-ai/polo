@@ -53,6 +53,7 @@ import { Checkbox } from '@polo-ai/ui/ui/checkbox'
 import {
   LOCAL_SUPPORT_REPORT_ERROR_CODES,
   SUPPORT_REPORT_CATEGORY_VALUES,
+  SUPPORT_REPORT_DELEGATE_RECORDS_ATTACHMENT_NAME,
   SUPPORT_REPORT_DIAG_TAIL_ATTACHMENT_NAME,
   SUPPORT_REPORT_EMPTY_MESSAGE,
   SUPPORT_REPORT_MESSAGE_MAX_LENGTH,
@@ -78,6 +79,10 @@ function attachmentLabel(item: SupportReportAttachmentSummary, t: TFunction): st
       return t('support.report.attachment.diagTail', { count: item.entries })
     case SUPPORT_REPORT_RECENT_FAILURES_ATTACHMENT_NAME:
       return t('support.report.attachment.recentFailures', { entries: item.entries })
+    // POO-533 (M8): the delegate-records attachment has its own readable
+    // label; no new checkbox — it rides the diag-tail toggle.
+    case SUPPORT_REPORT_DELEGATE_RECORDS_ATTACHMENT_NAME:
+      return t('support.report.attachment.delegateRecords', { entries: item.entries })
     default:
       return item.name
   }

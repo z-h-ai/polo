@@ -107,9 +107,23 @@ export type ContentBlock = ToolUseBlock | ToolResultBlock | TextBlock | { type: 
 // Pure extraction functions
 // ============================================================================
 
-/** Strip internal metadata fields (_displayName, _intent) from tool input */
-function stripInternalFields(input: unknown): Record<string, unknown> {
+/**
+ * Strip internal metadata fields (_displayName, _intent) from tool input.
+ *
+ * POO-534/POO-536 契约修补: `kind` is the main-process-written SYNTHETIC
+ * parent-entry marker (toolInput.kind = 'pre_deliver_check' → the「核对」
+ * badge in the steps list). DelegateSchema is non-strict, so a model-sourced
+ * (or injected) delegate call could carry `kind` and paint the 核对 badge
+ * without any check having run (W4: 没核对时不提) — strip it from the
+ * delegate record path. The main process writes its own synthetic entries
+ * directly (SessionManager runCheckBrainForSession) and never passes through
+ * this extractor, so genuine checks keep their marker.
+ */
+function stripInternalFields(input: unknown, toolName?: string): Record<string, unknown> {
   const { _displayName, _intent, ...clean } = input as Record<string, unknown>;
+  if (toolName === 'delegate' || toolName === 'mcp__session__delegate') {
+    delete clean.kind;
+  }
   return clean;
 }
 
@@ -182,7 +196,7 @@ export function extractToolStarts(
           type: 'tool_start',
           toolName: toolBlock.name,
           toolUseId: toolBlock.id,
-          input: stripInternalFields(toolBlock.input),
+          input: stripInternalFields(toolBlock.input, toolBlock.name),
           intent,
           displayName,
           turnId,
@@ -200,7 +214,7 @@ export function extractToolStarts(
       type: 'tool_start',
       toolName: toolBlock.name,
       toolUseId: toolBlock.id,
-      input: stripInternalFields(toolBlock.input),
+      input: stripInternalFields(toolBlock.input, toolBlock.name),
       intent,
       displayName,
       turnId,

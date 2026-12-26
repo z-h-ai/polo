@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'bun:test';
-import { buildPlanNudgeReminder, buildPlanVerifyFailedReminder, PLAN_SPLIT_REMINDER_TEXT } from './reminders.ts';
+import {
+  BATCH_DELEGATE_NUDGE_TEXT,
+  PLAN_VERIFY_ERROR_REMINDER_TEXT,
+  buildPlanNudgeReminder,
+  buildPlanVerifyFailedReminder,
+  buildPreDeliverFailedReminder,
+  PLAN_SPLIT_REMINDER_TEXT,
+  TURN_REMINDER_CUSTOM_TYPE,
+} from './reminders.ts';
 
 /**
  * POO-481 review P3 — the three PLAN reminders are FIXED copy (plan §8):
@@ -7,6 +15,14 @@ import { buildPlanNudgeReminder, buildPlanVerifyFailedReminder, PLAN_SPLIT_REMIN
  * can re-word them. The fixed sentences match plan §8 word for word; each
  * step line carries `- [<id>]` followed by the step (the nudge additionally
  * shows the step's status marker, the verify-failed list its note).
+ *
+ * POO-534 — the three DELEGATE reminders: `plan-verify-error` (the
+ * verification could not run — the self-check reminder replaces the old
+ * error-as-passed finalization), `pre-deliver-failed` (BUILT per send with
+ * the two issue classes) and `batch-delegate-nudge` (出场① 的兜底提示，
+ * shared bytes with the Claude channel). The two message-channel reminders
+ * ride `sendCustomMessage` with `display: false` (NP-21) — pinned by the
+ * runtime tests; this file pins the copy verbatim.
  */
 
 describe('POO-481 — plan reminder copy (plan §8)', () => {
@@ -60,5 +76,45 @@ describe('POO-481 — plan reminder copy (plan §8)', () => {
         + 'Break the remaining work into small steps: list them with the todo tool first, then write them one at a time, each small enough to finish in one reply.',
       '</system-reminder>',
     ].join('\n'));
+  });
+});
+
+describe('POO-534 — the delegate reminder copy (fixed, hidden channel)', () => {
+  it('plan-verify-error: the fixed self-check copy, envelope included (replaces 出错按通过)', () => {
+    expect(PLAN_VERIFY_ERROR_REMINDER_TEXT).toBe([
+      '<system-reminder>',
+      'The independent verification of your task list could not run this time (it timed out or failed).',
+      'Do NOT treat the list as verified. Check every step yourself against what you actually did and the original material,',
+      'and keep a step marked completed only if you have confirmed it is really done; reopen the ones you cannot confirm and finish them.',
+      '</system-reminder>',
+    ].join('\n'));
+  });
+
+  it('pre-deliver-failed: built per send from the two issue classes, sources cited', () => {
+    const text = buildPreDeliverFailedReminder([
+      { kind: 'not_done', detail: 'the second section is missing', sources: ['report.md'] },
+      { kind: 'mismatch', detail: 'the total contradicts the spreadsheet', sources: ['data.xlsx', '合同原文.pdf'] },
+      { kind: 'not_done', detail: 'no sources given' },
+    ]);
+    expect(text).toBe([
+      '<system-reminder>',
+      'A pre-delivery check against the original material found problems with the work:',
+      '- [not_done] the second section is missing (source: report.md)',
+      '- [mismatch] the total contradicts the spreadsheet (source: data.xlsx; 合同原文.pdf)',
+      '- [not_done] no sources given',
+      'Fix these problems now — correct the work against the original material — then finish again.',
+      'Do not claim the problems are fixed unless you actually fixed them; after the next check still fails, state plainly what remains unfixed.',
+      '</system-reminder>',
+    ].join('\n'));
+  });
+
+  it('batch-delegate-nudge: the fixed 出场① copy, shared bytes for both channels', () => {
+    expect(BATCH_DELEGATE_NUDGE_TEXT).toContain('<system-reminder>');
+    expect(BATCH_DELEGATE_NUDGE_TEXT).toContain('`delegate`');
+    expect(BATCH_DELEGATE_NUDGE_TEXT).toContain('tier "gatekeeper"');
+    expect(BATCH_DELEGATE_NUDGE_TEXT).toContain('tier "runner"');
+    expect(BATCH_DELEGATE_NUDGE_TEXT).toContain('</system-reminder>');
+    // Deterministic copy: no timestamps, no counts, no session state.
+    expect(BATCH_DELEGATE_NUDGE_TEXT).not.toMatch(/\d{4}-\d{2}-\d{2}/);
   });
 });

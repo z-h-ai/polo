@@ -37,9 +37,14 @@ mock.module('../../config/generative-ui.ts', () => ({
 
 const actualStorage = await import('../../config/storage.ts')
 let browserEnabled = true
+// POO-534: the 换脑指引段 appears only when at least one delegate tier is
+// configured — the admin policy is substituted so the tests are deterministic
+// on any machine (the same pattern as the browser-tool toggle).
+let delegatePolicy: unknown = undefined
 mock.module('../../config/storage.ts', () => ({
   ...actualStorage,
   getBrowserToolEnabled: () => browserEnabled,
+  getAdminDelegatePolicy: () => delegatePolicy,
 }))
 
 let mockIncludeCoAuthoredBy = false
@@ -95,7 +100,17 @@ beforeEach(() => {
   canvasEnabled = true
   browserEnabled = true
   mockIncludeCoAuthoredBy = false
+  delegatePolicy = undefined
 })
+
+/** A minimal resolved policy with both tiers configured (the shape the admin sync stores). */
+const BOTH_TIERS_POLICY = {
+  version: 1,
+  tiers: {
+    gatekeeper: { defaultModel: 'gate-1', models: ['gate-1'] },
+    runner: { defaultModel: 'run-1', models: ['run-1'] },
+  },
+}
 
 describe('compact flag default behavior', () => {
   it('omitting the 8th argument, {} and {compact:false} are byte-for-byte identical', () => {
@@ -274,5 +289,63 @@ describe('POO-425 Finding files guidance (shared by both variants)', () => {
     expect(section).not.toContain('attach the folder')
     expect(section).not.toContain('paste its full path')
     expect(section).not.toContain('are refused with guidance')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// POO-534 — the 换脑指引段 (delegate guidance). Variant-invariant (shared
+// section, the Finding-files precedent): BOTH variants carry the SAME bytes
+// when at least one tier is configured; when 两档都没配 (or the flag is off,
+// covered in the section's own gate) the section vanishes ENTIRELY — the
+// model must never see guidance for a tool that does not exist. The old
+// sentences («省钱用小模型» / «需要工具用 Task») are gone from BOTH variants.
+// ---------------------------------------------------------------------------
+
+describe('POO-534 换脑指引段 (delegate guidance, variant-invariant)', () => {
+  it('两档都没配时整段不出现（两个变体都不出现）', () => {
+    delegatePolicy = undefined
+    const full = buildPrompt({ compact: false })
+    const compact = buildPrompt({ compact: true })
+    expect(full).not.toContain('## Delegate（换脑）')
+    expect(compact).not.toContain('## Delegate（换脑）')
+    expect(full).not.toContain('tier "gatekeeper"')
+    expect(compact).not.toContain('tier "gatekeeper"')
+  })
+
+  it('任一档配置时两个变体都携带同一段（variant-invariant）', () => {
+    delegatePolicy = BOTH_TIERS_POLICY
+    const full = buildPrompt({ compact: false })
+    const compact = buildPrompt({ compact: true })
+    const section = sectionOf(full, '## Delegate（换脑）')
+    expect(compact).toContain(section)
+    // Deterministic content: the two出场, the three-question tier rule and
+    // the temporary-tier sentence are present; nothing time/session bound.
+    expect(section).toContain('可数的一批')
+    expect(section).toContain('有分量的成果交付前')
+    expect(section).toContain('三问')
+    expect(section).toContain('临时改档')
+    // Determinism: two builds with the same policy are byte-identical.
+    expect(buildPrompt({ compact: true })).toBe(compact)
+  })
+
+  it('只配一档也出现（≥1 tier configured）', () => {
+    delegatePolicy = { version: 1, tiers: { runner: { defaultModel: 'run-1', models: ['run-1'] } } }
+    expect(buildPrompt({ compact: true })).toContain('## Delegate（换脑）')
+  })
+
+  it('旧句不再出现：「省钱用小模型」与「需要工具用 Task」从两个变体消失', () => {
+    delegatePolicy = BOTH_TIERS_POLICY
+    const full = buildPrompt({ compact: false })
+    const compact = buildPrompt({ compact: true })
+    for (const prompt of [full, compact]) {
+      expect(prompt).not.toContain('Cost optimization')
+      expect(prompt).not.toContain('Use Haiku')
+      expect(prompt).not.toContain('use the Task tool with subagents')
+      expect(prompt).not.toContain('`call_llm` vs Task (subagents)')
+    }
+    // The rewritten call_llm boundary points at delegate — the sentence
+    // lives in the FULL section (compact collapses it to the load_tools
+    // pointer, which never carried the old sentences).
+    expect(full).toContain('use the `delegate` tool instead')
   })
 })

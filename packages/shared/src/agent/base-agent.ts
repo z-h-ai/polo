@@ -455,6 +455,47 @@ export abstract class BaseAgent implements AgentBackend {
    */
   allowFileEditAt = false;
   /**
+   * POO-533: per-turn capability flag — whether this turn exposes the
+   * delegate tool (one-shot sub-brain). The SessionManager arms it per turn
+   * only when at least one delegate tier is configured (deployed
+   * delegatePolicy) and the session is neither hidden nor mini. Default false
+   * (fail closed) — with no policy deployed the toolset is byte-for-byte
+   * unchanged. Visibility only: the coordinator re-judges tier/budget per
+   * call, and the brain's tool whitelist is structural.
+   */
+  allowDelegate = false;
+  /**
+   * POO-533 (B1): the sub-activity event seam. The delegate coordinator
+   * emits the brain's tool_start/tool_result events ONLY through this hook;
+   * it MUST NOT call SessionManager.sendEvent directly (that pushes the
+   * renderer without persisting — the jsonl would lose every sub-step).
+   * PiAgent/ClaudeAgent implement it with `this.eventQueue.enqueue(...)` so
+   * the events ride the SAME queue into processEvent (persist + forward).
+   * Default null = brains run without sub-activity persistence (tests, and
+   * any backend that has not wired the seam yet).
+   */
+  emitDelegateSubactivity: ((event: import('./delegate/contract.ts').DelegateSubactivityEvent) => void) | null = null;
+  /**
+   * POO-533: the delegate execution entry — resolves the tier, applies the
+   * budget gate, runs the brain via the backend transport, and settles. The
+   * coordinator lives in server-core; the backend exposes this hook so the
+   * session-tool execution branch stays in shared. Null = delegate not
+   * available on this backend (tool should not be visible either).
+   */
+  runDelegate: ((input: Record<string, unknown>, ctx: { sessionId: string; turnId: string; parentToolUseId: string; permissionMode?: string }) => Promise<import('./delegate/contract.ts').DelegateToolResult>) | null = null;
+  /**
+   * POO-533: the brain's tool-execution route — the session layer stamps the
+   * coordinator's handleToolRequest here so a worker's
+   * `delegate_tool_request` reaches the main-process executor (whitelist
+   * re-judged + facades). Null = brains cannot execute tools (fail closed).
+   */
+  onDelegateToolRequest: ((req: { delegateId: string; requestId: string; toolName: string; args: Record<string, unknown> }) => Promise<{ content: string; isError: boolean }>) | null = null;
+  /**
+   * POO-533（审查阻塞 8）：迟到的 delegate_result（run 已超时/取消结算）
+   * 补记账钩子——会话层把它 stamp 到协调器的 recordLateResult，用量不丢。
+   */
+  onDelegateLateResult: ((runId: string, result: { usage?: import('./delegate/contract.ts').DelegateUsage; model?: string }) => void) | null = null;
+  /**
    * POO-196: host-injected per-call re-authorized project context facade
    * factory (from {@link BackendConfig.getProjectContext}). server-core owns
    * the HandlerDeps; shared backends only see this factory and never import
@@ -1871,18 +1912,31 @@ ${formattedMessages}
   /**
    * Pre-execute a call_llm request: resolve attachments, validate model, run query.
    * Shared across all backends. Codex overrides validateCallLlmModel() for provider filtering.
+   *
+   * POO-533（审查高 9）：`options.resolveTierModel` 由 PiAgent 在「至少一档
+   * 已配置」时注入——档位解析把具体型号填进 request.model；返回的
+   * `queryOptions` 携带 strictModel（worker 不回退）与思考档位（BD-07）。
+   * 未注入（两档都没配 / 旗标未武装）时行为与升级前逐字节一致。
    */
-  protected async preExecuteCallLlm(input: Record<string, unknown>): Promise<LLMQueryResult> {
+  protected async preExecuteCallLlm(input: Record<string, unknown>, options?: {
+    resolveTierModel?: (request: LLMQueryRequest) => { request: LLMQueryRequest; queryOptions?: LLMQueryOptions };
+  }): Promise<LLMQueryResult> {
     // POO-205 C5: call_llm payload spill goes to the session's ACTUAL store
     // directory (project store for project sessions).
     const sessionPath = this.resolveSessionDir()
       ?? this.sessionStorage.getSessionPath(this.config.workspace.rootPath, this._sessionId);
-    const request = await buildCallLlmRequest(input, {
+    let request = await buildCallLlmRequest(input, {
       backendName: this.backendName,
       sessionPath,
       validateModel: this.validateCallLlmModel?.bind(this),
     });
-    return this.queryLlm(request);
+    let queryOptions: LLMQueryOptions | undefined;
+    if (options?.resolveTierModel) {
+      const resolved = options.resolveTierModel(request);
+      request = resolved.request;
+      queryOptions = resolved.queryOptions;
+    }
+    return this.queryLlm(request, queryOptions);
   }
 
   /**

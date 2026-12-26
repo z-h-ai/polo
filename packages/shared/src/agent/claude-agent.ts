@@ -40,11 +40,35 @@ import { debug } from '../utils/debug.ts';
 import { guardLargeResult } from '../utils/large-response.ts';
 import { SourceActivationDrainController } from './source-activation-drain.ts';
 import { sanitizeShellToolInput } from './tool-env-sanitizer.ts';
+// POO-534 出场① 的系统兜底提示（与 Pi 通道共用的纯判定与固定文案）。
+import { BATCH_DELEGATE_NUDGE_TEXT, judgeBatchDelegateNudge } from './delegate/batch-nudge.ts';
+import { resolveDelegateRuntimeParams } from './delegate/runtime-params.ts';
+// POO-535 换脑·两通道一致：脑子收场的状态判定（与 Pi worker 的
+// delegate-run 同词表同优先级）＋脑子的结构性收窄工具集（读围栏、
+// 数据源代理、显式排除名单）。
+import { classifyBrainFailure, decideBrainRunOutcomeStatus } from './delegate/brain-status.ts';
+import {
+  DELEGATE_BRAIN_DISALLOWED_TOOLS,
+  DELEGATE_BRAIN_MAX_TURNS,
+  DELEGATE_BRAIN_SDK_READ_TOOLS,
+  createDelegateBrainProxyServer,
+  guardDelegateBrainReadPath,
+  visibleDelegateBrainDataSourceNames,
+} from './claude-delegate-brain.ts';
+import type {
+  DelegateRunRequest,
+  DelegateResultMessage,
+  DelegateSubactivityEvent,
+  DelegateToolResult,
+} from './delegate/contract.ts';
+import { delegateProxyToolName } from './delegate/toolset.ts';
+import { SESSION_TOOL_REGISTRY, type SessionToolContext } from '@polo-ai/session-tools-core';
 import {
   getLastPlanFilePath,
   clearPlanFileState,
   registerSessionScopedToolCallbacks,
   getSessionScopedTools,
+  createClaudeSessionToolContext,
   cleanupSessionScopedTools,
   type AuthRequest,
 } from './session-scoped-tools.ts';
@@ -184,6 +208,86 @@ export function resolveClaudeThinkingOptions(args: {
   return {
     maxThinkingTokens: getThinkingTokens(thinkingLevel, model),
   };
+}
+
+/**
+ * The blocked built-in tool names for a Claude turn, composed by the
+ * session's per-turn delegate verdict.
+ *
+ * POO-535（审查裁决 13）: `'Task'` and `'Agent'` are disallowed ONLY on a
+ * turn the session layer armed with `allowDelegate` — the native subagent
+ * paths close exactly when the unified brain path opens, and a session
+ * without the delegate policy keeps its pre-upgrade surface (the rollback
+ * switch means "back to baseline"; Q13: only an armed turn carries the
+ * unified behavior). The names stay in `PARENT_TASK_TOOLS`
+ * (utils/toolNames.ts) for old-session replay grouping — only the LIVE tool
+ * surface is gated here. Exported pure so claude-delegate.test.ts pins both
+ * states.
+ */
+export function claudeDisallowedTools(allowDelegate: boolean): string[] {
+  return [
+    // Block SDK tools that require UI we don't have:
+    // - EnterPlanMode/ExitPlanMode: We use safe mode instead (user-controlled via UI)
+    // - AskUserQuestion: Requires interactive UI to show question options to user
+    'EnterPlanMode',
+    'ExitPlanMode',
+    'AskUserQuestion',
+    'Skill',
+    // POO-535: on an armed turn the native subagent paths are off —
+    // `delegate` is the only brain path (one coordinator, one whitelist,
+    // one budget gate).
+    ...(allowDelegate ? ['Task', 'Agent'] : []),
+  ];
+}
+
+/**
+ * POO-535 (H2): the backend-executed session tools the Claude adapter lets
+ * through PreToolUse — they run in-process via the SDK MCP server (the real
+ * gates are the per-turn allowDelegate flag + the coordinator's tier/budget
+ * re-judgment). `delegate_intercept` joins call_llm/spawn_session: card 3
+ * produced the pipeline entry, this decision is the Claude half of the
+ * two-channel release (without it the delegate call is intercepted as an
+ * ordinary session tool and never reaches the coordinator). Exported pure so
+ * the claude half of delegate-pre-tool-use is testable.
+ */
+export function isClaudeInProcessSessionToolIntercept(checkType: string): boolean {
+  return (
+    checkType === 'call_llm_intercept'
+    || checkType === 'spawn_session_intercept'
+    || checkType === 'delegate_intercept'
+  );
+}
+
+/**
+ * POO-535（审查阻塞 4）: what the PreToolUse hook does with an UNDELIVERED
+ * steer when it lands on one of the in-process session-tool intercepts.
+ *
+ * - `delegate` → `blockDelegateForSteer`: the user just redirected the turn;
+ *   letting the brain run (up to maxRunMs) on superseded work and only then
+ *   surfacing the steer wastes the budget, so THIS delegate call is blocked
+ *   with the steer text as the reason — the model pivots immediately (the
+ *   same semantics as the ordinary allow-branch injection, one call earlier).
+ * - `call_llm` / `spawn_session` → `allowWithSteerContext`: those calls are
+ *   short; keep their historical plain-allow behavior but deliver the steer
+ *   as additionalContext instead of silently dropping it.
+ *
+ * Exported pure so the steer-on-intercept behavior is testable.
+ */
+export function claudeDelegateSteerDecision(
+  steerPending: boolean,
+  checkType: string,
+): 'proceed' | 'allowWithSteerContext' | 'blockDelegateForSteer' {
+  if (!steerPending) return 'proceed';
+  if (checkType === 'delegate_intercept') return 'blockDelegateForSteer';
+  if (checkType === 'call_llm_intercept' || checkType === 'spawn_session_intercept') {
+    return 'allowWithSteerContext';
+  }
+  return 'proceed';
+}
+
+/** The steer text injected/blocked-with when a steer lands on an intercept. */
+export function claudeSteerInterceptReason(steerMessage: string): string {
+  return `STOP. The user just sent a new message while you were working. Do not delegate or call further tools. Address their message instead:\n\n${steerMessage}`;
 }
 
 export interface ClaudeAgentConfig {
@@ -603,6 +707,130 @@ export class ClaudeAgent extends BaseAgent {
   private lastStderrOutput: string[] = [];
   /** Pending steer message — injected via additionalContext on next PreToolUse */
   private pendingSteerMessage: string | null = null;
+
+  // ------------------------------------------------------------------
+  // POO-534 — 出场① 的系统兜底提示（Claude 通道）. The pure judgment
+  // (judgeBatchDelegateNudge, shared with the Pi channel) fires at most
+  // once per turn; the hint rides the PreToolUse hook's `additionalContext`
+  // (the same field the steer mechanism uses).
+  //
+  // 建议 12/13 修正：
+  //  - availability reads `isDelegateToolRegistered()` — the delegate tool's
+  //    REAL registration in this channel's toolset, NOT `runDelegate` (the
+  //    SessionManager stamps that on an armed turn even when the tool is not
+  //    in the Claude toolset — pointing the model at a nonexistent tool is
+  //    the bug). POO-535 wired the registration: the tool mounts exactly
+  //    when allowDelegate arms, so the flag IS the registration fact here.
+  //  - `delegateCalled` is genuinely tracked from PreToolUse observations.
+  //  - read paths count ONLY `Read` (file reads; directory tools' arguments
+  //    do not inflate the count — same 口径 as the Pi channel). 已知局限：
+  //    the count happens at PreToolUse (pre-execution), so a DENIED Read
+  //    still counts — the Pi channel counts success-side only. 左限注记，
+  //    Claude 通道无结果侧钩子可用的现状下接受。
+  // ------------------------------------------------------------------
+  private batchNudgeReadPaths = new Set<string>();
+  private batchNudgeDelegateCalled = false;
+  private batchNudgeFired = false;
+
+  // ------------------------------------------------------------------
+  // POO-535 换脑·两通道一致 — Claude 通道的脑子（delegate）执行面
+  // ------------------------------------------------------------------
+  /**
+   * The delegate calls' SDK tool_use ids, stamped in PreToolUse (the only
+   * surface that sees them; strictly precedes execution). The in-process
+   * delegate tool handler pops the OLDEST entry (FIFO — 审查建议 9: parallel
+   * delegate calls in one batch correlate in dispatch order); the queue
+   * resets at every turn start so a broken turn cannot cross-contaminate.
+   */
+  private pendingDelegateToolUseIds: string[] = [];
+  /**
+   * POO-535 (B1): the brain's sub-activity events. The coordinator emits
+   * them through `emitDelegateSubactivity` (the BaseAgent seam) and the chat
+   * generator interleaves them into the event stream at the drain points —
+   * before every terminal `complete` (审查阻塞 5), at each SDK-message
+   * boundary, and at turn-end flush — so SessionManager's processEvent
+   * persists them. Never sendEvent (that would leave the jsonl without the
+   * sub-steps). Practical note: the outer SDK query is quiet while a tool
+   * executes, so entries queued during a brain run flush when the delegate
+   * tool_result message arrives (after the brain settles) or at the
+   * terminal event — jsonl ordering (sub-entries after the parent entry)
+   * is preserved either way.
+   */
+  private pendingDelegateSubactivity: import('@polo-ai/core/types').AgentEvent[] = [];
+  /**
+   * Lazily built Claude session-tool context for the brain proxy execution
+   * route (executeDelegateProxyTool) — the SAME surface the main session's
+   * toolset uses (facades resolve at call time; see
+   * createClaudeSessionToolContext).
+   */
+  private delegateBrainToolContext: SessionToolContext | null = null;
+  /**
+   * POO-535 (审查建议 13d): the working directory THIS turn's main query was
+   * spawned with (stamped in chatImpl; a branched session's branch cwd
+   * included). The brain runs in the same directory — re-deriving it in
+   * sendDelegateRun with isRetry:true would silently differ from the main
+   * query's view.
+   */
+  private currentTurnSpawnCwd: string | null = null;
+  /**
+   * POO-535 (审查建议 8): the in-flight brains' AbortControllers, keyed by
+   * the coordinator run id. agent-level abort / forceAbort /
+   * interruptForHandoff cancel them all (Plan §3.8.3 two-channel parity —
+   * the Pi channel cancels in both abort and forceAbort; the coordinator's
+   * own cancelAll remains the first messenger on user stop).
+   */
+  private readonly activeBrainAbortControllers = new Map<string, AbortController>();
+
+  private resetBatchNudgeTracking(): void {
+    this.batchNudgeReadPaths = new Set();
+    this.batchNudgeDelegateCalled = false;
+    this.batchNudgeFired = false;
+  }
+
+  /**
+   * Whether the `delegate` tool is REALLY registered for this session's
+   * toolset. POO-535: the tool mounts on this channel exactly when the
+   * session layer armed the turn (allowDelegate drives the registration in
+   * getSessionScopedTools), so the flag IS the registration fact here.
+   */
+  private isDelegateToolRegistered(): boolean {
+    return this.allowDelegate;
+  }
+
+  /** The distinct read-path count feeds the shared judgment (batch threshold). */
+  private noteBatchNudgeObservation(toolName: string, toolInput: Record<string, unknown>): void {
+    const normalized = toolName.trim().toLowerCase();
+    if (normalized === 'delegate' || normalized === 'mcp__session__delegate') {
+      // 建议 12: a delegate call silences the nudge for the rest of the turn.
+      this.batchNudgeDelegateCalled = true;
+      return;
+    }
+    // 建议 13: ONLY file reads count (directory tools' path arguments do not).
+    if (normalized !== 'read') return;
+    const path =
+      (typeof toolInput.file_path === 'string' && toolInput.file_path) || (typeof toolInput.path === 'string' ? toolInput.path : undefined);
+    if (path) this.batchNudgeReadPaths.add(path.replace(/\/+/g, '/').replace(/\/+$/, '').trim());
+  }
+
+  /**
+   * The nudge for THIS PreToolUse call, or undefined. Mirrors the worker's
+   * maybeBatchDelegateNudge: read-tool calls are the trigger moment, the
+   * batch threshold comes from the shared DELEGATE_RUNTIME parameter table.
+   */
+  private maybeBatchDelegateNudgeContext(toolName: string): string | undefined {
+    const normalized = toolName.trim().toLowerCase();
+    if (normalized !== 'read') return undefined;
+    const shouldNudge = judgeBatchDelegateNudge({
+      distinctReadPaths: this.batchNudgeReadPaths.size,
+      delegateCalled: this.batchNudgeDelegateCalled,
+      delegateAvailable: this.isDelegateToolRegistered(),
+      batchThreshold: resolveDelegateRuntimeParams().batchThreshold,
+      alreadyNudged: this.batchNudgeFired,
+    });
+    if (!shouldNudge) return undefined;
+    this.batchNudgeFired = true;
+    return BATCH_DELEGATE_NUDGE_TEXT;
+  }
   private invocationCredentialProxy: InvocationCredentialProxy | null = null;
 
   /**
@@ -866,7 +1094,21 @@ export class ClaudeAgent extends BaseAgent {
       getConnectorTools: () => this.getConnectorTools?.() ?? null,
       queryFn: (request) => this.queryLlm(request),
       spawnSessionFn: (input) => this.preExecuteSpawnSession(input),
+      // POO-535: the delegate tool's execution route — the session-stamped
+      // runDelegate (the main-process coordinator) behind a fail-closed
+      // wrapper. Unarmed turn / missing coordinator answers with plain words.
+      delegateFn: (input) => this.executeDelegate(input),
     }, ownerToken);
+    // POO-535 (B1): the sub-activity seam — the coordinator's ONLY channel
+    // for brain tool events. Queued here and interleaved into the chat
+    // stream by drainDelegateSubactivity (chatImpl's message loop + finally),
+    // so processEvent persists them. Never sendEvent. Assigned in the
+    // constructor exactly like the Pi channel's queue-enqueue assignment
+    // (BaseAgent declares the property; the mapping lives in the prototype
+    // method above so tests that bypass the constructor can pin it).
+    this.emitDelegateSubactivity = (event: DelegateSubactivityEvent): void => {
+      this.pendingDelegateSubactivity.push(this.mapDelegateSubactivityToAgentEvent(event));
+    };
 
     // Start config watcher for hot-reloading source changes
     // Only start in non-headless mode to avoid overhead in batch/script scenarios
@@ -1344,6 +1586,11 @@ export class ClaudeAgent extends BaseAgent {
     // Clear any leftover steer from a previous turn (safety net — should already be null)
     this.pendingSteerMessage = null;
 
+    // POO-534 (出场① 系统兜底提示): a fresh turn starts with an empty
+    // read-path set and an unfired nudge — the same per-turn discipline the
+    // Pi channel's tracker follows (session-server resetTurnOutputTracking).
+    this.resetBatchNudgeTracking();
+
     try {
       const sessionId = this.config.session?.id || `temp-${Date.now()}`;
 
@@ -1382,6 +1629,10 @@ export class ClaudeAgent extends BaseAgent {
       // Validate we have something to send
       if (!userMessage.trim() && (!attachments || attachments.length === 0)) {
         yield { type: 'error', message: 'Cannot send empty message' };
+        // POO-535 (B1, 审查阻塞 5): brain sub-activity entries queued during the
+        // turn (abort paths included) land BEFORE the terminal event — after
+        // 'complete' processEvent would drop or misplace them.
+        yield* this.drainDelegateSubactivity();
         yield { type: 'complete' };
         return;
       }
@@ -1406,11 +1657,17 @@ export class ClaudeAgent extends BaseAgent {
       // This ensures Claude and Codex agents use the same detection and constants
       const miniConfig = this.getMiniAgentConfig();
 
-      // Block SDK tools that require UI we don't have:
-      // - EnterPlanMode/ExitPlanMode: We use safe mode instead (user-controlled via UI)
-      // - AskUserQuestion: Requires interactive UI to show question options to user
+      // Block SDK tools that require UI we don't have (plus, POO-535, on an
+      // armed turn the Claude-native subagent paths — see
+      // claudeDisallowedTools: Task/Agent close exactly when the unified
+      // delegate path opens; an unarmed turn keeps the pre-upgrade surface).
       // Note: Mini agents use a minimal tool list directly, so no additional blocking needed
-      const disallowedTools: string[] = ['EnterPlanMode', 'ExitPlanMode', 'AskUserQuestion', 'Skill'];
+      const disallowedTools: string[] = claudeDisallowedTools(this.allowDelegate);
+
+      // POO-535 (审查建议 9): the delegate parent-id FIFO resets with the
+      // turn — stamps from a broken previous turn must never satisfy this
+      // turn's handlers.
+      this.pendingDelegateToolUseIds = [];
 
       // Build MCP servers config
       // Mini agents: only session tools (config_validate) to minimize token usage
@@ -1436,7 +1693,7 @@ export class ClaudeAgent extends BaseAgent {
           undefined,
           this.sessionStorage,
           this.workingDirectory,
-          { allowRequestUserInput: this.allowRequestUserInput, allowRenderUi: this.allowRenderUi, allowGenerateApp: this.allowGenerateApp, allowGoalUpdate: this.allowGoalUpdate, allowProjectContext: this.allowProjectContext, allowFeishuConnectorTools: this.allowFeishuConnectorTools, allowFolderConnectorTools: this.allowFolderConnectorTools, allowDingtalkConnectorTools: this.allowDingtalkConnectorTools, allowWecomConnectorTools: this.allowWecomConnectorTools, projectFilesWritable: this.projectFilesWritable, allowFileEditAt: this.allowFileEditAt, allowProjectAutomations: sessionAllowsProjectAutomations(sessionId), sessionDir: this.resolveSessionDir() },
+          { allowRequestUserInput: this.allowRequestUserInput, allowRenderUi: this.allowRenderUi, allowGenerateApp: this.allowGenerateApp, allowGoalUpdate: this.allowGoalUpdate, allowProjectContext: this.allowProjectContext, allowFeishuConnectorTools: this.allowFeishuConnectorTools, allowFolderConnectorTools: this.allowFolderConnectorTools, allowDingtalkConnectorTools: this.allowDingtalkConnectorTools, allowWecomConnectorTools: this.allowWecomConnectorTools, projectFilesWritable: this.projectFilesWritable, allowFileEditAt: this.allowFileEditAt, allowProjectAutomations: sessionAllowsProjectAutomations(sessionId), allowDelegate: this.allowDelegate, sessionDir: this.resolveSessionDir() },
         ),
         // Polo AI documentation - always available for searching setup guides
         // This is a public Mintlify MCP server, no auth needed
@@ -1516,6 +1773,11 @@ export class ClaudeAgent extends BaseAgent {
       // field) so the catch handler reads the value passed to *this*
       // chatImpl invocation, not state left over from an earlier call.
       const resolvedCwd = this.resolveSpawnCwd({ isRetry: _isRetry, sessionId });
+      // POO-535 (审查建议 13d): the brain runs in the SAME working directory
+      // as THIS turn's main query (a branched session's branch cwd included)
+      // — re-deriving it with isRetry:true in sendDelegateRun would silently
+      // differ from the main query's view.
+      this.currentTurnSpawnCwd = resolvedCwd;
 
       const options: Options = {
         ...this.getInvocationDefaultOptions(),
@@ -1663,6 +1925,10 @@ export class ClaudeAgent extends BaseAgent {
                   this.sessionStorage.owner === 'cli',
                 );
 
+              // POO-534 出场①: the observation precedes the checks (the Nth
+              // read call's PreToolUse is the trigger moment).
+              this.noteBatchNudgeObservation(input.tool_name, toolInput);
+
               // Build RTK context fresh per call so toggling the preference
               // takes effect without restart. `getRtkPath()` is cached per
               // process; only the storage read happens each time.
@@ -1698,6 +1964,47 @@ export class ClaudeAgent extends BaseAgent {
                 this.debug(`Injecting steer via additionalContext on ${input.tool_name}`);
               }
 
+              // POO-535 (H2): the backend-executed session tools (call_llm /
+              // spawn_session / delegate) run in-process via the SDK MCP
+              // server — allow straight through. The decision lives in the
+              // exported, tested helper (the Claude half of the two-channel
+              // delegate-pre-tool-use release); delegate_intercept joined it
+              // in this card.
+              if (isClaudeInProcessSessionToolIntercept(checkResult.type)) {
+                // POO-535 (审查阻塞 4): an undelivered steer landing on an
+                // intercept must reach the model — blocked outright on a
+                // delegate call (pivoting beats paying for a superseded
+                // brain), delivered as additionalContext on the short
+                // call_llm/spawn_session calls.
+                switch (claudeDelegateSteerDecision(!!steerMsg, checkResult.type)) {
+                  case 'blockDelegateForSteer':
+                    return blockWithReason(claudeSteerInterceptReason(steerMsg!));
+                  case 'allowWithSteerContext':
+                    return {
+                      continue: true,
+                      hookSpecificOutput: {
+                        hookEventName: 'PreToolUse' as const,
+                        additionalContext: `The user just sent a new message while you were working. Stop what you are currently doing and address their message instead:\n\n${steerMsg}`,
+                      },
+                    };
+                  default:
+                    // POO-535 (审查三轮顺手 1): the FIFO stamp lands ONLY on a
+                    // call that will actually execute — every deny above (mode
+                    // block, steer block, source activation) returns without
+                    // stamping, so a blocked delegate never occupies a slot and
+                    // later calls in the same batch keep their alignment.
+                    // PreToolUse is the only surface that sees the tool_use id
+                    // and it strictly precedes execution; the handler pops the
+                    // OLDEST stamp (审查建议 9: hooks fire per call in dispatch
+                    // order before the batch executes; the FIFO resets per
+                    // turn).
+                    if (input.tool_name === 'mcp__session__delegate' || input.tool_name === 'delegate') {
+                      this.pendingDelegateToolUseIds.push(input.tool_use_id);
+                    }
+                    return { continue: true };
+                }
+              }
+
               // Translate result to SDK format
               switch (checkResult.type) {
                 case 'allow':
@@ -1709,7 +2016,12 @@ export class ClaudeAgent extends BaseAgent {
                     }
                     const sanitizedInput = sanitizeToolInput(toolInput);
                     const inputChanged = sanitizedInput !== toolInput;
-                    if (!steerMsg && !inputChanged) return { continue: true };
+                    // POO-534 出场①: the batch-delegate hint rides the SAME
+                    // additionalContext field as the steer (an undelivered
+                    // user message wins — the nudge stays unfired for a
+                    // later read call instead of being dropped).
+                    const nudgeContext = steerMsg ? undefined : this.maybeBatchDelegateNudgeContext(input.tool_name);
+                    if (!steerMsg && !inputChanged && !nudgeContext) return { continue: true };
                     return {
                       continue: true,
                       hookSpecificOutput: {
@@ -1717,7 +2029,9 @@ export class ClaudeAgent extends BaseAgent {
                         ...(inputChanged ? { updatedInput: sanitizedInput } : {}),
                         ...(steerMsg
                           ? { additionalContext: `The user just sent a new message while you were working. Stop what you are currently doing and address their message instead:\n\n${steerMsg}` }
-                          : {}),
+                          : nudgeContext
+                            ? { additionalContext: nudgeContext }
+                            : {}),
                       },
                     };
                   }
@@ -1795,7 +2109,9 @@ export class ClaudeAgent extends BaseAgent {
 
                 case 'call_llm_intercept':
                 case 'spawn_session_intercept':
-                  // Claude's session tools run in-process via SDK — just allow
+                case 'delegate_intercept':
+                  // Unreachable — isClaudeInProcessSessionToolIntercept (the
+                  // single decision, POO-535) already allowed these above.
                   return { continue: true };
 
                 case 'prompt': {
@@ -2147,6 +2463,10 @@ This is a branched conversation. All prior messages in this conversation are par
             }
           }
 
+          // POO-535 (B1): sub-activity events queued by the delegate
+          // coordinator ride the SAME chat stream — interleaved ahead of the
+          // next adapted event so processEvent persists them (never sendEvent).
+          yield* this.drainDelegateSubactivity();
           const events = await this.eventAdapter.adapt(message);
           for (const event of events) {
             // After source_test (or any session-scoped tool) successfully activates a
@@ -2366,6 +2686,10 @@ This is a branched conversation. All prior messages in this conversation are par
 
         // Defensive: emit complete if SDK didn't send result message
         if (!receivedComplete) {
+          // POO-535 (B1, 审查阻塞 5): brain sub-activity entries queued during the
+          // turn (abort paths included) land BEFORE the terminal event — after
+          // 'complete' processEvent would drop or misplace them.
+          yield* this.drainDelegateSubactivity();
           yield { type: 'complete' };
         }
       } catch (sdkError) {
@@ -2402,6 +2726,10 @@ This is a branched conversation. All prior messages in this conversation are par
           if (reason === AbortReason.UserStop) {
             yield { type: 'status', message: 'Interrupted' };
           }
+          // POO-535 (B1, 审查阻塞 5): brain sub-activity entries queued during the
+          // turn (abort paths included) land BEFORE the terminal event — after
+          // 'complete' processEvent would drop or misplace them.
+          yield* this.drainDelegateSubactivity();
           yield { type: 'complete' };
           return;
         }
@@ -2429,6 +2757,10 @@ This is a branched conversation. All prior messages in this conversation are par
           // Auth errors surface immediately - session manager handles retry by recreating agent
           const typedError = parseError(new Error(rawErrorMsg));
           yield { type: 'typed_error', error: typedError };
+          // POO-535 (B1, 审查阻塞 5): brain sub-activity entries queued during the
+          // turn (abort paths included) land BEFORE the terminal event — after
+          // 'complete' processEvent would drop or misplace them.
+          yield* this.drainDelegateSubactivity();
           yield { type: 'complete' };
           return;
         }
@@ -2443,6 +2775,10 @@ This is a branched conversation. All prior messages in this conversation are par
           // Parse to typed error using the captured/processed error message
           const typedError = parseError(new Error(rawErrorMsg));
           yield { type: 'typed_error', error: typedError };
+          // POO-535 (B1, 审查阻塞 5): brain sub-activity entries queued during the
+          // turn (abort paths included) land BEFORE the terminal event — after
+          // 'complete' processEvent would drop or misplace them.
+          yield* this.drainDelegateSubactivity();
           yield { type: 'complete' };
           return;
         }
@@ -2458,6 +2794,10 @@ This is a branched conversation. All prior messages in this conversation are par
           // This ensures parseError sees "402 Payment required" instead of "process exited with code 1"
           const typedError = parseError(new Error(rawErrorMsg));
           yield { type: 'typed_error', error: typedError };
+          // POO-535 (B1, 审查阻塞 5): brain sub-activity entries queued during the
+          // turn (abort paths included) land BEFORE the terminal event — after
+          // 'complete' processEvent would drop or misplace them.
+          yield* this.drainDelegateSubactivity();
           yield { type: 'complete' };
           return;
         }
@@ -2651,6 +2991,10 @@ This is a branched conversation. All prior messages in this conversation are par
               originalError: rawErrorMsg,
             },
           };
+          // POO-535 (B1, 审查阻塞 5): brain sub-activity entries queued during the
+          // turn (abort paths included) land BEFORE the terminal event — after
+          // 'complete' processEvent would drop or misplace them.
+          yield* this.drainDelegateSubactivity();
           yield { type: 'complete' };
           return;
         }
@@ -2664,6 +3008,10 @@ This is a branched conversation. All prior messages in this conversation are par
           const windowsSkillsError = buildWindowsSkillsDirError(stderrContext || rawErrorMsg);
           if (windowsSkillsError) {
             yield windowsSkillsError;
+            // POO-535 (B1, 审查阻塞 5): brain sub-activity entries queued during the
+            // turn (abort paths included) land BEFORE the terminal event — after
+            // 'complete' processEvent would drop or misplace them.
+            yield* this.drainDelegateSubactivity();
             yield { type: 'complete' };
             return;
           }
@@ -2730,6 +3078,10 @@ This is a branched conversation. All prior messages in this conversation are par
               originalError: stderrContext || rawErrorMsg,
             },
           };
+          // POO-535 (B1, 审查阻塞 5): brain sub-activity entries queued during the
+          // turn (abort paths included) land BEFORE the terminal event — after
+          // 'complete' processEvent would drop or misplace them.
+          yield* this.drainDelegateSubactivity();
           yield { type: 'complete' };
           return;
         }
@@ -2774,6 +3126,10 @@ This is a branched conversation. All prior messages in this conversation are par
         const rawMessage = sdkError instanceof Error ? sdkError.message : String(sdkError);
 
         yield { type: 'error', message: rawMessage };
+        // POO-535 (B1, 审查阻塞 5): brain sub-activity entries queued during the
+        // turn (abort paths included) land BEFORE the terminal event — after
+        // 'complete' processEvent would drop or misplace them.
+        yield* this.drainDelegateSubactivity();
         yield { type: 'complete' };
         return;
       }
@@ -2795,10 +3151,21 @@ This is a branched conversation. All prior messages in this conversation are par
         yield { type: 'error', message: errorMessage };
       }
       // emit complete even on error so application knows we're done
+      // POO-535 (B1, 审查阻塞 5): brain sub-activity entries queued during the
+      // turn (abort paths included) land BEFORE the terminal event — after
+      // 'complete' processEvent would drop or misplace them.
+      yield* this.drainDelegateSubactivity();
       yield { type: 'complete' };
     } finally {
       originalQueryAbortController.abort();
       this.currentQuery = null;
+
+      // POO-535 (B1, 审查阻塞 5): every terminal `complete` above drains the
+      // queue itself; THIS flush is the safety net for exits that return
+      // without one (e.g. the source-activation restart path), and it also
+      // CLEARS the residue so a broken turn can never leak queued events
+      // into the next turn.
+      yield* this.flushDelegateSubactivityAtTurnEnd();
 
       // If a steer message was never delivered (no PreToolUse fired), notify the session
       // layer so it can re-queue the message for the next turn.
@@ -3204,6 +3571,10 @@ This is a branched conversation. All prior messages in this conversation are par
   override interruptForHandoff(reason: AbortReason): void {
     this.lastAbortReason = reason;
     this.pendingSteerMessage = null; // Clear any undelivered steer
+    // POO-535 (审查建议 8): a handoff pauses the turn for the UI — an
+    // in-flight brain would run to completion against a paused turn for
+    // nothing. Cancel it (the coordinator settles it locally).
+    this.cancelAllDelegates(`handoff interrupt: ${reason}`);
 
     if (!this.currentQuery) {
       return;
@@ -3224,6 +3595,11 @@ This is a branched conversation. All prior messages in this conversation are par
   forceAbort(reason: AbortReason = AbortReason.UserStop): void {
     this.lastAbortReason = reason;
     this.pendingSteerMessage = null; // Clear any undelivered steer
+    // POO-535 (审查建议 8, Plan §3.8.3 two-channel parity): an agent-level
+    // force abort takes every in-flight brain with it — cancelled brains
+    // settle locally through the coordinator (the Pi channel cancels in
+    // both abort and forceAbort).
+    this.cancelAllDelegates(`force aborted: ${reason}`);
     if (this.currentQueryAbortController) {
       this.currentQueryAbortController.abort(reason);
       this.currentQueryAbortController = null;
@@ -3689,6 +4065,420 @@ This is a branched conversation. All prior messages in this conversation are par
         options.signal.removeEventListener('abort', onAbort);
       }
     }
+  }
+
+  // ============================================================
+  // POO-535 换脑·两通道一致 — 脑子执行（嵌套 query）
+  //
+  // 与 Pi 通道同一条主进程链路：SessionManager 在旗标武装的回合把
+  // delegate-coordinator 印到 BaseAgent.runDelegate（花费闸、记录、结算、
+  // B1 子活动接缝都在那一侧）；本类提供的是**脑子运行通道**
+  // （sendDelegateRun，coordinator 的 runBrain 依赖按名查找）与工具代执行
+  // 路由（executeDelegateProxyTool）。SDK 超时核实（2026-12-25，
+  // @anthropic-ai/claude-agent-sdk 0.2.123）：进程内 SDK MCP 工具调用在
+  // TS 侧无超时（handleControlRequest 原样 await）；子进程侧的
+  // MCP_TOOL_TIMEOUT 默认 1e8 ms（≈27.8h，二进制常量 CF5=1e8），无实际
+  // 上限——sdk.d.ts 里 CLAUDE_CODE_STREAM_CLOSE_TIMEOUT 的 60s 注释在本
+  // 版本的二进制中不存在。因此 Claude 通道的 maxRunMs 直接沿用协调器
+  // 默认（600s），不需要「上限减余量」；若未来 SDK 版本恢复 60s 级别的
+  // 上限，这里需要重核并改取「上限减余量」。
+  // ============================================================
+
+  /**
+   * The delegate tool's execution entry (callback registry's delegateFn).
+   * Fail-closed: an unarmed turn or a backend without the stamped
+   * coordinator answers with the contract's reject form (plain words for the
+   * model) instead of reaching any execution path — the same shape the Pi
+   * channel's executeSessionTool branch answers with.
+   */
+  async executeDelegate(input: Record<string, unknown>): Promise<DelegateToolResult> {
+    if (!this.allowDelegate || !this.runDelegate) {
+      return {
+        ok: false,
+        error: {
+          code: 'unavailable',
+          message: 'delegate is not available in this session. Do the work yourself instead of delegating.',
+        },
+      };
+    }
+    return this.runDelegate(input, {
+      sessionId: this.config.session?.id ?? '',
+      turnId: this.getCanonicalTurnId() ?? '',
+      // 审查建议 9: FIFO — the OLDEST PreToolUse stamp belongs to the call
+      // whose handler is running now (hooks fire per call, in dispatch
+      // order, before the batch executes).
+      parentToolUseId: this.pendingDelegateToolUseIds.shift() ?? '',
+      permissionMode: this.permissionManager.getPermissionMode(),
+    });
+  }
+
+  /**
+   * Run one brain to completion: a NESTED SDK `query()` with the
+   * structurally narrowed toolset (read whitelist + data-source proxies),
+   * synchronous await, cancellable through the coordinator's abort signal,
+   * `maxTurns` as the loop backstop. The coordinator owns the run deadline
+   * (maxRunMs); this side carries NO extra timeout — the same contract as
+   * the Pi transport. NOTE (H7): a brain failure NEVER emits a generic
+   * `error` event — whatever happened is mapped onto the structured result.
+   */
+  sendDelegateRun(input: {
+    runId: string;
+    request: DelegateRunRequest;
+    parentToolUseId: string;
+    canonicalTurnId: string;
+    onToolRequest: (req: { delegateId: string; requestId: string; toolName: string; args: Record<string, unknown> }) => Promise<{ content: string; isError: boolean }>;
+    signal: AbortSignal;
+  }): Promise<DelegateResultMessage['result']> {
+    return this.runDelegateBrain(input);
+  }
+
+  /**
+   * The SDK query seam for the brain — overridable in tests (the brain run
+   * is otherwise a real subprocess spawn).
+   */
+  protected delegateBrainQuery(prompt: string, options: Options): Query {
+    return query({ prompt, options });
+  }
+
+  /**
+   * POO-535 (审查建议 8): cancel every in-flight brain (agent-level abort /
+   * forceAbort / interruptForHandoff all route here — Plan §3.8.3
+   * two-channel parity; the coordinator's cancelAll is the first messenger
+   * on user stop, this is the agent-side backstop that also covers exits
+   * the session layer does not route through the coordinator).
+   */
+  cancelAllDelegates(reason: string): void {
+    // Guard for prototype-stamped test agents (the instance field is
+    // constructor-initialized); a real construction always has the map.
+    if (!this.activeBrainAbortControllers) return;
+    for (const [, controller] of [...this.activeBrainAbortControllers]) {
+      try {
+        controller.abort(reason);
+      } catch (error) {
+        this.debug(`[ClaudeAgent.cancelAllDelegates] abort failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    this.activeBrainAbortControllers.clear();
+  }
+
+  private async runDelegateBrain(input: {
+    runId: string;
+    request: DelegateRunRequest;
+    parentToolUseId: string;
+    canonicalTurnId: string;
+    onToolRequest: (req: { delegateId: string; requestId: string; toolName: string; args: Record<string, unknown> }) => Promise<{ content: string; isError: boolean }>;
+    signal: AbortSignal;
+  }): Promise<DelegateResultMessage['result']> {
+    const { request } = input;
+    const brainAbortController = new AbortController();
+    const cancelled = (): boolean => input.signal.aborted;
+    let onAbort: (() => void) | undefined;
+    if (input.signal.aborted) {
+      brainAbortController.abort(input.signal.reason);
+    } else {
+      onAbort = () => brainAbortController.abort(input.signal.reason);
+      input.signal.addEventListener('abort', onAbort, { once: true });
+    }
+    this.activeBrainAbortControllers.set(input.runId, brainAbortController);
+
+    // 脑子的数据源代理服务器：只挂当回合可见的白名单数据源工具（fail
+    // closed），调用经本 run 的协调器路由（白名单复判＋B1 子活动＋PM-02
+    // 都在那一侧发生）。绝不复用主会话的 'session' 服务器（H9/H5）。
+    // 审查建议 13b：一个可见的数据源都没有就不建空 MCP 服务器。
+    const dataSources = visibleDelegateBrainDataSourceNames({
+      projectContext: this.allowProjectContext,
+      feishu: this.allowFeishuConnectorTools,
+      folder: this.allowFolderConnectorTools,
+      dingtalk: this.allowDingtalkConnectorTools,
+      wecom: this.allowWecomConnectorTools,
+    });
+    const proxyServer = dataSources.length > 0
+      ? createDelegateBrainProxyServer(dataSources, {
+          delegateId: input.runId,
+          isCancelled: cancelled,
+          onToolRequest: input.onToolRequest,
+        })
+      : null;
+    const proxyToolNames = dataSources.map((logical) => `mcp__delegate_brain__${delegateProxyToolName(logical)}`);
+    // 审查建议 13d：与 Pi 一致——脑子 cwd 取会话当前主 query 的 resolved
+    // cwd（含分支会话的分支 cwd），不在传输层另行推导。
+    const brainCwd = this.currentTurnSpawnCwd
+      ?? this.resolveSpawnCwd({ isRetry: true, sessionId: this.config.session?.id ?? null });
+
+    // ---- 收场采集（审查阻塞 3＋6：与 Pi delegate-run 的 message_end 逐条
+    // 口径一致）----
+    let lastError = ''; // iterable 抛错（abort/崩溃）
+    let resultError = ''; // result 消息非 success 子型的摘要
+    let resultText = ''; // 只保留**最后一条** assistant 消息的文本
+    let structuredOutput: unknown = undefined;
+    let modelActual: string | undefined;
+    let sawAnyUsage = false;
+    const usageTotals = {
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      totalTokens: 0,
+    };
+    const num = (v: unknown): number => typeof v === 'number' && Number.isFinite(v) ? v : 0;
+
+    try {
+      const baseOptions = this.getInvocationDefaultOptions();
+      const existingCustomHeaders = baseOptions.env?.ANTHROPIC_CUSTOM_HEADERS ?? '';
+      const brainOptions: Options = {
+        ...baseOptions,
+        model: request.modelId,
+        // Loop backstop — the BINDING deadline is the coordinator's maxRunMs
+        // (abort via the signal above).
+        maxTurns: DELEGATE_BRAIN_MAX_TURNS,
+        systemPrompt: request.systemPrompt,
+        // 结构性收窄：显式工具数组（清单外对脑子不存在）＋显式排除名单
+        // （Task/Agent、bash/写、主会话的会话域工具——M9 防回归）。
+        tools: [...DELEGATE_BRAIN_SDK_READ_TOOLS, ...proxyToolNames],
+        disallowedTools: [...DELEGATE_BRAIN_DISALLOWED_TOOLS],
+        ...(proxyServer ? { mcpServers: { delegate_brain: proxyServer } as Options['mcpServers'] } : {}),
+        // 审查阻塞 2（queryLlm 隔离路径同形）：干净脑子——SDK 不读用户/
+        // 文件系统/项目三层 settings 级联（各层 settings hooks 不会进脑子
+        // 子进程）、严格 MCP 配置（项目 .mcp.json 不进）、不复用主会话的
+        // SDK 会话存储。清单外无权限闸，隔离必须在这里完成。
+        settingSources: [] as never[],
+        strictMcpConfig: true,
+        persistSession: false,
+        ...this.enterpriseSdkOptionOverrides(),
+        // 与主会话同款：SDK 权限系统旁路（脑子的权限语义由白名单＋协调器
+        // 的代执行判定承担，弹不出也不该弹权限框——PM-02）。
+        permissionMode: 'bypassPermissions',
+        allowDangerouslySkipPermissions: true,
+        cwd: brainCwd,
+        // 审查阻塞 7（RC-03 网关按轮汇总两通道覆盖）：档位与批次私有头经
+        // ANTHROPIC_CUSTOM_HEADERS 进脑子子进程（Name: Value 换行分隔；
+        // 仓内 invocation-credential-proxy 对未知 X-Polo-* 头原样转发，
+        // Pi 通道派生模型对象带同样的两个头）。存在即发，与 Pi 同形。
+        env: {
+          ...baseOptions.env,
+          ANTHROPIC_CUSTOM_HEADERS: [
+            existingCustomHeaders,
+            `X-Polo-Model-Tier: ${request.tier}`,
+            ...(request.batchId ? [`X-Polo-Delegate-Batch: ${request.batchId}`] : []),
+          ].filter((line) => line.trim()).join('\n'),
+        },
+        // 内建读工具的路径界（PreToolUse 拒绝式围栏，Pi 的加固围栏对应
+        // 物）；放行时把校验后的绝对路径写回参数（审查阻塞 1：SDK 先
+        // trim 再展开 `~`，校验串必须等于执行串）。
+        hooks: {
+          PreToolUse: [{
+            matcher: DELEGATE_BRAIN_SDK_READ_TOOLS.join('|'),
+            hooks: [async (hookInput) => {
+              if (hookInput.hook_event_name !== 'PreToolUse') return { continue: true };
+              const verdict = guardDelegateBrainReadPath(
+                hookInput.tool_name,
+                (hookInput.tool_input ?? {}) as Record<string, unknown>,
+                brainCwd,
+              );
+              if (verdict.deny) return blockWithReason(verdict.deny);
+              if (verdict.updatedInput) {
+                return {
+                  continue: true,
+                  hookSpecificOutput: {
+                    hookEventName: 'PreToolUse' as const,
+                    updatedInput: verdict.updatedInput,
+                  },
+                };
+              }
+              return { continue: true };
+            }],
+          }],
+        },
+        ...(request.outputSchema ? {
+          outputFormat: { type: 'json_schema' as const, schema: request.outputSchema },
+        } : {}),
+        abortController: brainAbortController,
+      };
+
+      // 专用消费循环（不复用 consumeLlmQueryMessages 的跨消息累加）：
+      // 文本只取最后一条 assistant 消息（审查阻塞 3，Pi :207-209 同形）；
+      // 用量按 assistant 消息逐条累加四类 token（审查阻塞 6，Pi :211-224
+      // 同形——跑满 maxRunMs 的脑子也完整计账）。
+      for await (const message of this.delegateBrainQuery(request.prompt, brainOptions)) {
+        if (message.type === 'assistant') {
+          const m = (message as unknown as { message?: { content?: unknown; usage?: Record<string, unknown>; model?: unknown } }).message ?? {};
+          const content = Array.isArray(m.content) ? m.content : [];
+          resultText = content
+            .filter((c) => (c as { type?: unknown }).type === 'text' && typeof (c as { text?: unknown }).text === 'string')
+            .map((c) => (c as { text: string }).text)
+            .join('');
+          const u = m.usage as Record<string, unknown> | undefined;
+          if (u) {
+            const inputTokens = num(u.input_tokens);
+            const outputTokens = num(u.output_tokens);
+            const cacheRead = num(u.cache_read_input_tokens);
+            const cacheWrite = num(u.cache_creation_input_tokens);
+            usageTotals.inputTokens += inputTokens;
+            usageTotals.outputTokens += outputTokens;
+            usageTotals.cacheReadTokens += cacheRead;
+            usageTotals.cacheWriteTokens += cacheWrite;
+            usageTotals.totalTokens += inputTokens + outputTokens + cacheRead + cacheWrite;
+            sawAnyUsage = true;
+          }
+          if (typeof m.model === 'string' && m.model) modelActual = m.model;
+        } else if (message.type === 'result') {
+          const resultMsg = message as { subtype?: unknown; structured_output?: unknown; model?: unknown; errors?: unknown; num_turns?: unknown; stop_reason?: unknown };
+          if (typeof resultMsg.model === 'string' && resultMsg.model) modelActual = resultMsg.model;
+          if (resultMsg.subtype !== 'success') {
+            resultError = `SDK result subtype=${String(resultMsg.subtype)}`
+              + ` num_turns=${String(resultMsg.num_turns)}`
+              + ` stop_reason=${String(resultMsg.stop_reason)}`
+              + ` errors=${JSON.stringify(resultMsg.errors ?? [])}`;
+          } else {
+            structuredOutput = resultMsg.structured_output;
+          }
+        }
+      }
+    } catch (error) {
+      lastError = error instanceof Error ? error.message : String(error);
+    } finally {
+      if (onAbort && input.signal) {
+        input.signal.removeEventListener('abort', onAbort);
+      }
+      this.activeBrainAbortControllers.delete(input.runId);
+    }
+
+    const usage: DelegateResultMessage['result']['usage'] | undefined = sawAnyUsage ? { ...usageTotals } : undefined;
+    const model = modelActual;
+
+    if (cancelled()) {
+      // 被取消的脑子：协调器已本地结算（cancelled/timed_out）；照常补迟到
+      // 记账（审查阻塞 6：超时 SIGTERM 无 result 消息的路径用量不丢——与
+      // Pi worker 的「cancelled delegate_result 只带用量」同形）。没有可记
+      // 的计量就不发空记账（审查建议 12：空 late_usage_recorded 是噪音）。
+      if ((usage || model !== undefined) && this.onDelegateLateResult) {
+        this.onDelegateLateResult(input.runId, {
+          ...(usage ? { usage } : {}),
+          ...(model !== undefined ? { model } : {}),
+        });
+      }
+      return {
+        status: 'cancelled',
+        text: '',
+        ...(usage ? { usage } : {}),
+        ...(model !== undefined ? { model } : {}),
+      };
+    }
+
+    // structured_output（json_schema 交回）序列化为交回文本；旁白不算
+    // 结论——只有最后一条 assistant 消息（或结构化输出）算（审查阻塞 3）。
+    if (structuredOutput !== undefined) {
+      resultText = JSON.stringify(structuredOutput, null, 2);
+    }
+
+    // 状态判定与 Pi worker 同词表同优先级（错误优先；文本只是最后的
+    // 成功证据）。
+    const decision = decideBrainRunOutcomeStatus(
+      { lastError: lastError || resultError, timedOut: false, resultText },
+      request.maxRunMs,
+    );
+    return {
+      status: decision.status,
+      text: resultText,
+      ...(usage ? { usage } : {}),
+      ...(model !== undefined ? { model } : {}),
+      ...(decision.failure ? { failure: decision.failure } : {}),
+    };
+  }
+
+  /**
+   * POO-533: execute one whitelisted brain tool on the session's own tool
+   * path — the Claude-channel twin of PiAgent.executeDelegateProxyTool. The
+   * coordinator re-judges the whitelist BEFORE calling this (and emits the
+   * sub-activity events), so this is a plain route into the canonical
+   * handler against the SAME session-tool context the main session's toolset
+   * uses — the capability gates and facades stay authoritative.
+   * Non-interactive: a denied call returns an isError result the brain
+   * reports in `notes` (PM-02 — no permission cards from a brain).
+   */
+  async executeDelegateProxyTool(logicalName: string, args: Record<string, unknown>): Promise<{ content: string; isError: boolean }> {
+    // 审查建议 10: the per-turn family-flag re-judgment (Pi's
+    // executeSessionTool gate mirrors it) — an UNARMED turn must not serve
+    // brain tool executions even if a stale route survived.
+    if (!this.allowDelegate) {
+      return { content: 'Delegate tool execution is not available in this session.', isError: true };
+    }
+    const def = SESSION_TOOL_REGISTRY.get(logicalName);
+    if (!def?.handler) {
+      return { content: `Delegate tool ${logicalName} is not available on this backend.`, isError: true };
+    }
+    try {
+      if (!this.delegateBrainToolContext) {
+        this.delegateBrainToolContext = createClaudeSessionToolContext(
+          this.modeSessionId,
+          this.workspaceRootPath,
+          this.sessionStorage,
+          this.workingDirectory,
+          this.resolveSessionDir(),
+        );
+      }
+      const result = await def.handler(this.delegateBrainToolContext, args as never);
+      return {
+        content: result.content.map((c) => c.text).join('\n'),
+        isError: !!result.isError,
+      };
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      return { content: `Delegate tool ${logicalName} failed: ${msg}`, isError: true };
+    }
+  }
+
+  /**
+   * POO-533 (B1): map a DelegateSubactivityEvent onto the AgentEvent shape
+   * the chat stream carries. The SEAM itself is the constructor's
+   * `emitDelegateSubactivity` assignment (BaseAgent declares an instance
+   * property; Pi mirrors it with a queue-enqueue assignment) — the mapping
+   * stays a prototype method so tests that bypass the constructor can pin it.
+   */
+  mapDelegateSubactivityToAgentEvent(event: DelegateSubactivityEvent): import('@polo-ai/core/types').AgentEvent {
+    if (event.type === 'tool_start') {
+      return {
+        type: 'tool_start',
+        toolName: event.toolName,
+        toolUseId: event.toolUseId,
+        input: event.toolInput,
+        ...(event.turnId !== undefined ? { turnId: event.turnId } : {}),
+        parentToolUseId: event.parentToolUseId,
+      };
+    }
+    return {
+      type: 'tool_result',
+      toolUseId: event.toolUseId,
+      toolName: event.toolName,
+      result: event.result,
+      isError: !!event.isError,
+      ...(event.turnId !== undefined ? { turnId: event.turnId } : {}),
+      parentToolUseId: event.parentToolUseId,
+    };
+  }
+
+  /** Flush the queued sub-activity events into the chat generator (B1). */
+  private *drainDelegateSubactivity(): Generator<import('@polo-ai/core/types').AgentEvent> {
+    while (this.pendingDelegateSubactivity.length > 0) {
+      const event = this.pendingDelegateSubactivity.shift()!;
+      yield event;
+    }
+  }
+
+  /**
+   * Turn-end flush (chatImpl finally, 审查阻塞 5): yield any remaining
+   * sub-activity events (an aborted turn keeps its completed parts, FR-05)
+   * and CLEAR the residue so a broken turn can never leak queued events
+   * into the next one. The queue is detached and cleared BEFORE the first
+   * yield (审查三轮顺手 2): if the consumer `return()`s at a suspension
+   * point, the clear line after a yield would never run — take-then-emit
+   * makes the clear unconditional.
+   */
+  private *flushDelegateSubactivityAtTurnEnd(): Generator<import('@polo-ai/core/types').AgentEvent> {
+    const residue = this.pendingDelegateSubactivity;
+    if (residue.length === 0) return;
+    this.pendingDelegateSubactivity = [];
+    yield* residue;
   }
 
   // ============================================================

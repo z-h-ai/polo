@@ -232,6 +232,13 @@ export interface AdminLlmConnectionsResponse {
    * its built-in default thinking level.
    */
   thinkingPolicy?: import("../agent/thinking-levels").ThinkingPolicy;
+  /**
+   * POO-533: optional delegate policy (the per-space tier opening + defaults
+   * + pricing evaluated at deploy time). Leniently parsed by the consumer
+   * (`parseDelegatePolicy`) — an absent, malformed or wrong-versioned field
+   * counts as "no policy" and the delegate tool never registers.
+   */
+  delegatePolicy?: import("./delegate-policy").ResolvedDelegatePolicy;
   /** Server-authorized space owning these dedicated compute credentials. */
   productSpaceId?: string;
   configVersion: string;

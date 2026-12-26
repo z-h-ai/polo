@@ -34,6 +34,9 @@ import {
   getSessionToolDefs,
   TOOL_DESCRIPTIONS as BASE_DESCRIPTIONS,
   buildRenderUiToolDescription,
+  // POO-533: the canonical delegate tool name + schema owner (card 5 mounts
+  // the Claude-side registration on the same canonical def).
+  DELEGATE_TOOL_NAME,
   // POO-361: metadata-key tolerance shared by both backends.
   stripUndeclaredPoloAiMetadata,
   // POO-498 (PA-CHAT): the project automations shared handlers.
@@ -115,6 +118,15 @@ export const CLAUDE_BACKEND_SESSION_TOOL_NAMES = new Set<string>([
   'automations_create',
   'automations_update',
   'automations_set_enabled',
+  // POO-533 换脑底座: the delegate tool is a backend tool in the canonical
+  // registry (executed by the main-process coordinator via the agent's
+  // runDelegate path), so the parity guard requires the name here — WITHOUT
+  // it every Claude-channel session creation throws "Claude session tools
+  // missing backend adapter implementations". POO-535 (card 5) wired the
+  // Claude side: the adapter now passes allowDelegate per turn and mounts
+  // the in-process delegate tool (its execution routes through the
+  // delegateFn callback into the agent's stamped coordinator entry).
+  'delegate',
 ]);
 
 /**
@@ -266,13 +278,15 @@ export interface SessionScopedToolsCacheKeyParts {
   allowFileEditAt: boolean;
   allowProjectAutomations: boolean;
   allowHostTools: boolean;
+  /** POO-533: the delegate tool's per-turn gate (a flip must rebuild). */
+  allowDelegate: boolean;
   /** Catalog signature — a catalog change must rebuild the toolset. */
   renderUiCatalogKey: string;
 }
 
 /** The session tools cache key (pure; byte-identical to the inline template). */
 export function sessionScopedToolsCacheKey(parts: SessionScopedToolsCacheKeyParts): string {
-  return `${parts.sessionId}::${parts.sessionPath}::rui-${parts.allowRequestUserInput ? '1' : '0'}::gui-${parts.allowRenderUi ? '1' : '0'}::gap-${parts.allowGenerateApp ? '1' : '0'}::goal-${parts.allowGoalUpdate ? '1' : '0'}::pctx-${parts.allowProjectContext ? '1' : '0'}::cntf-${parts.allowFeishuConnectorTools ? '1' : '0'}::cntd-${parts.allowFolderConnectorTools ? '1' : '0'}::cntdk-${parts.allowDingtalkConnectorTools ? '1' : '0'}::cntw-${parts.allowWecomConnectorTools ? '1' : '0'}::pfw-${parts.projectFilesWritable ? '1' : '0'}::fea-${parts.allowFileEditAt ? '1' : '0'}::pa-${parts.allowProjectAutomations ? '1' : '0'}::host-${parts.allowHostTools ? '1' : '0'}::cat-${parts.renderUiCatalogKey}`;
+  return `${parts.sessionId}::${parts.sessionPath}::rui-${parts.allowRequestUserInput ? '1' : '0'}::gui-${parts.allowRenderUi ? '1' : '0'}::gap-${parts.allowGenerateApp ? '1' : '0'}::goal-${parts.allowGoalUpdate ? '1' : '0'}::pctx-${parts.allowProjectContext ? '1' : '0'}::cntf-${parts.allowFeishuConnectorTools ? '1' : '0'}::cntd-${parts.allowFolderConnectorTools ? '1' : '0'}::cntdk-${parts.allowDingtalkConnectorTools ? '1' : '0'}::cntw-${parts.allowWecomConnectorTools ? '1' : '0'}::pfw-${parts.projectFilesWritable ? '1' : '0'}::fea-${parts.allowFileEditAt ? '1' : '0'}::pa-${parts.allowProjectAutomations ? '1' : '0'}::host-${parts.allowHostTools ? '1' : '0'}::dlg-${parts.allowDelegate ? '1' : '0'}::cat-${parts.renderUiCatalogKey}`;
 }
 
 // ============================================================
@@ -287,6 +301,91 @@ const TOOL_DESCRIPTIONS: Record<string, string> = {
   mermaid_validate: BASE_DESCRIPTIONS.mermaid_validate + `\n\n**Reference:** ${DOC_REFS.mermaid}`,
   source_test: BASE_DESCRIPTIONS.source_test + `\n\n**Reference:** ${DOC_REFS.sources}`,
 };
+
+// ============================================================
+// POO-535: shared Claude session-tool context factory
+// ============================================================
+
+/**
+ * Build the Claude session-tool context (the SAME capability surface the
+ * main session's toolset uses). POO-535: exported so the delegate brain's
+ * main-process proxy execution route (ClaudeAgent.executeDelegateProxyTool)
+ * invokes the canonical data-source handlers against THIS context instead of
+ * a hand-rolled twin — the facades resolve AT TOOL-CALL TIME through the
+ * callback registry, so a cached context stays live across capability flips.
+ */
+export function createClaudeSessionToolContext(
+  sessionId: string,
+  workspaceRootPath: string,
+  storage: SessionStorage = defaultWorkspaceSessionStorage,
+  workingDirectory?: string,
+  sessionDir?: string,
+  workspaceId?: string,
+): ReturnType<typeof createClaudeContext> {
+  const ctx = createClaudeContext({
+    sessionId,
+    workspacePath: workspaceRootPath,
+    workspaceId: workspaceId || basename(workspaceRootPath) || '',
+    sessionStorage: storage,
+    workingDirectory,
+    // POO-205 C5-fix (§5 X7): the store directory wins over the workspace
+    // layout — generate_app writes must land beside the session jsonl.
+    ...(sessionDir ? { sessionDir } : {}),
+    // Tool-call-time generation reader:
+    // the handler invokes this SYNCHRONOUSLY at initiation and binds the
+    // returned value immutably into the callback chain.
+    getTurnGeneration: () => getSessionScopedToolCallbacks(sessionId)?.getTurnGeneration?.() ?? 0,
+    // POO-196: facade read happens AT TOOL-CALL TIME (never cached here) —
+    // the callback registry entry the backend registered/merged carries the
+    // host-injected factory.
+    getProjectContext: () => getSessionScopedToolCallbacks(sessionId)?.getProjectContext?.() ?? null,
+    // POO-486 U2: the connector facade resolves at tool-call time.
+    getConnectorTools: () => getSessionScopedToolCallbacks(sessionId)?.getConnectorTools?.() ?? null,
+    // POO-450 (U6): same live factory read for the file-edit facade — the
+    // session layer injects it through the callback registry; null/absent
+    // fails the tools closed.
+    getFileEditAt: () => getSessionScopedToolCallbacks(sessionId)?.getFileEditAt?.() ?? null,
+    onPlanSubmitted: (planPath: string) => {
+      setLastPlanFilePath(sessionId, planPath);
+      const callbacks = getSessionScopedToolCallbacks(sessionId);
+      callbacks?.onPlanSubmitted?.(planPath);
+    },
+    onAuthRequest: (request: unknown) => {
+      const callbacks = getSessionScopedToolCallbacks(sessionId);
+      callbacks?.onAuthRequest?.(request as AuthRequest);
+    },
+    onQuestionRequested: (questions, generationAtRequest) => {
+      // Propagate the promise: the tool handler awaits the durable handoff
+      // (persist+flush+question_request) before reporting success.
+      // `generationAtRequest` was snapshotted at tool-call initiation by
+      // the handler — forward it as-is.
+      const callbacks = getSessionScopedToolCallbacks(sessionId);
+      return callbacks?.onQuestionRequested?.(questions, generationAtRequest);
+    },
+    // POO-331 S3: same promise-propagating discipline — the install tool
+    // only reports the awaiting snapshot after the durable handoff landed.
+    onAppDecisionRequested: (decision, generationAtRequest) => {
+      const callbacks = getSessionScopedToolCallbacks(sessionId);
+      return callbacks?.onAppDecisionRequested?.(decision, generationAtRequest);
+    },
+    onGoalUpdateReport: (report, generationAtRequest) => {
+      // Same discipline as onQuestionRequested: the handler awaits the
+      // host's durable accounting of the report, and the generation was
+      // snapshotted at tool-call initiation by the handler.
+      const callbacks = getSessionScopedToolCallbacks(sessionId);
+      return callbacks?.onGoalUpdateReport?.(report, generationAtRequest);
+    },
+    // POO-361 (rule 05): a rejected session-tool call lands in the
+    // diagnostic log, the same bridge the Pi backend uses. No model
+    // accessor exists on this path (the callback registry carries none), so
+    // the event goes without the model field.
+    onArgsRejected: (info) => reportSessionToolArgsRejected(info),
+  });
+
+  // Attach session self-management bindings (lazy getters from callback registry)
+  attachSessionSelfManagementBindings(ctx, sessionId);
+  return ctx;
+}
 
 // ============================================================
 // Main Factory Function
@@ -374,6 +473,15 @@ export interface SessionScopedToolsOptions {
    */
   allowProjectAutomations?: boolean;
   /**
+   * POO-533: register the delegate tool (one-shot sub-brain). Fail-closed —
+   * the session layer arms it per turn only when ≥1 delegate tier is
+   * configured and the session is neither hidden nor mini. POO-535 wired the
+   * Claude adapter: ClaudeAgent now passes the per-turn flag here and the
+   * backend-specific delegate tool mounts on armed turns. Participates in
+   * the cache key.
+   */
+  allowDelegate?: boolean;
+  /**
    * POO-205 C5-fix (§5 X7): the session's ACTUAL store directory (a project
    * session's `project-sessions/<projectId>/sessions/<id>`). Forwarded to the
    * tool context verbatim so generate_app artifacts land beside the session's
@@ -421,6 +529,8 @@ export function getSessionScopedTools(
   // present only where the host stamped a facade. An explicit option wins;
   // otherwise the callback registry is the single source of truth.
   const allowProjectAutomations = deriveSessionAllowProjectAutomations(options?.allowProjectAutomations, sessionId);
+  // POO-533: the delegate tool's per-turn gate (cache key part; fail closed).
+  const allowDelegate = options?.allowDelegate ?? false;
   // POO-286: main-assistant host tools (polo_image_generate / polo_image_batch
   // / polo_publish_airdrop) are visible only when the desktop host installed
   // the executor. Process-level static (plan D1/D16) — NOT a per-turn option,
@@ -446,6 +556,7 @@ export function getSessionScopedTools(
     allowFileEditAt,
     allowProjectAutomations,
     allowHostTools,
+    allowDelegate,
     renderUiCatalogKey,
   });
 
@@ -453,69 +564,17 @@ export function getSessionScopedTools(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let tools: any[] | undefined = sessionToolsCache.get(cacheKey);
   if (!tools) {
-    // Create Claude context with full capabilities
-    const ctx = createClaudeContext({
+    // Create Claude context with full capabilities (POO-535: extracted into
+    // createClaudeSessionToolContext so the delegate brain's proxy execution
+    // route shares the SAME surface).
+    const ctx = createClaudeSessionToolContext(
       sessionId,
-      workspacePath: workspaceRootPath,
-      workspaceId: workspaceId || basename(workspaceRootPath) || '',
-      sessionStorage: storage,
+      workspaceRootPath,
+      storage,
       workingDirectory,
-      // POO-205 C5-fix (§5 X7): the store directory wins over the workspace
-      // layout — generate_app writes must land beside the session jsonl.
-      ...(options?.sessionDir ? { sessionDir: options.sessionDir } : {}),
-      // Tool-call-time generation reader:
-      // the handler invokes this SYNCHRONOUSLY at initiation and binds the
-      // returned value immutably into the callback chain.
-      getTurnGeneration: () => getSessionScopedToolCallbacks(sessionId)?.getTurnGeneration?.() ?? 0,
-      // POO-196: facade read happens AT TOOL-CALL TIME (never cached here) —
-      // the callback registry entry the backend registered/merged carries the
-      // host-injected factory.
-      getProjectContext: () => getSessionScopedToolCallbacks(sessionId)?.getProjectContext?.() ?? null,
-      // POO-486 U2: the connector facade resolves at tool-call time.
-      getConnectorTools: () => getSessionScopedToolCallbacks(sessionId)?.getConnectorTools?.() ?? null,
-      // POO-450 (U6): same live factory read for the file-edit facade — the
-      // session layer injects it through the callback registry; null/absent
-      // fails the tools closed.
-      getFileEditAt: () => getSessionScopedToolCallbacks(sessionId)?.getFileEditAt?.() ?? null,
-      onPlanSubmitted: (planPath: string) => {
-        setLastPlanFilePath(sessionId, planPath);
-        const callbacks = getSessionScopedToolCallbacks(sessionId);
-        callbacks?.onPlanSubmitted?.(planPath);
-      },
-      onAuthRequest: (request: unknown) => {
-        const callbacks = getSessionScopedToolCallbacks(sessionId);
-        callbacks?.onAuthRequest?.(request as AuthRequest);
-      },
-      onQuestionRequested: (questions, generationAtRequest) => {
-        // Propagate the promise: the tool handler awaits the durable handoff
-        // (persist+flush+question_request) before reporting success.
-        // `generationAtRequest` was snapshotted at tool-call initiation by
-        // the handler — forward it as-is.
-        const callbacks = getSessionScopedToolCallbacks(sessionId);
-        return callbacks?.onQuestionRequested?.(questions, generationAtRequest);
-      },
-      // POO-331 S3: same promise-propagating discipline — the install tool
-      // only reports the awaiting snapshot after the durable handoff landed.
-      onAppDecisionRequested: (decision, generationAtRequest) => {
-        const callbacks = getSessionScopedToolCallbacks(sessionId);
-        return callbacks?.onAppDecisionRequested?.(decision, generationAtRequest);
-      },
-      onGoalUpdateReport: (report, generationAtRequest) => {
-        // Same discipline as onQuestionRequested: the handler awaits the
-        // host's durable accounting of the report, and the generation was
-        // snapshotted at tool-call initiation by the handler.
-        const callbacks = getSessionScopedToolCallbacks(sessionId);
-        return callbacks?.onGoalUpdateReport?.(report, generationAtRequest);
-      },
-      // POO-361 (rule 05): a rejected session-tool call lands in the
-      // diagnostic log, the same bridge the Pi backend uses. No model
-      // accessor exists on this path (the callback registry carries none), so
-      // the event goes without the model field.
-      onArgsRejected: (info) => reportSessionToolArgsRejected(info),
-    });
-
-    // Attach session self-management bindings (lazy getters from callback registry)
-    attachSessionSelfManagementBindings(ctx, sessionId);
+      options?.sessionDir,
+      workspaceId,
+    );
 
     // Helper to create a tool from the canonical registry.
     // The `as any` on schema bridges a Zod generic-variance issue when .shape
@@ -564,6 +623,7 @@ export function getSessionScopedTools(
       projectFilesWritable,
       allowProjectAutomations,
       allowHostTools,
+      allowDelegate,
     })
       .filter(def => def.handler !== null) // Skip backend-specific tools (call_llm)
       .map(def => registryTool(def.name, def.inputSchema.shape));
@@ -579,6 +639,54 @@ export function getSessionScopedTools(
         },
       }),
     );
+
+    // POO-535: the delegate tool joins the backend-specific registrations
+    // (call_llm / spawn_session) — the canonical def carries handler: null, so
+    // the filtered loop above never mounts it. The Claude-side execution entry
+    // is the agent's session-stamped runDelegate (the main-process
+    // coordinator), reached through the delegateFn callback. Registered ONLY
+    // on a turn the session layer armed with allowDelegate — fail closed, and
+    // the allowDelegate cache-key part makes a flip rebuild the toolset (H4).
+    if (allowDelegate) {
+      const delegateDef = SESSION_TOOL_REGISTRY.get(DELEGATE_TOOL_NAME);
+      if (delegateDef) {
+        // The `as any` on schema bridges the same Zod generic-variance issue
+        // as registryTool above (the rule doesn't flag `.shape as any`, so
+        // unlike registryTool this needs no directive).
+        const delegateSchema = delegateDef.inputSchema.shape as any;
+        tools.push(
+          tool(
+            DELEGATE_TOOL_NAME,
+            delegateDef.description,
+            delegateSchema,
+            async (args: Record<string, unknown>) => {
+              const delegateFn = getSessionScopedToolCallbacks(sessionId)?.delegateFn;
+              if (!delegateFn) {
+                // Unarmed turn / backend without the coordinator: plain words,
+                // never an execution path (same fail-closed shape as Pi).
+                return {
+                  content: [{ type: 'text' as const, text: 'delegate is not available in this session. Do the work yourself instead of delegating.' }],
+                  isError: true,
+                };
+              }
+              try {
+                // The structured return is the tool content (JSON) — the main
+                // agent reads status/progress/conclusion/evidence from it.
+                // RC-04/RC-05: it carries no model, cost, or token fields.
+                const result = await delegateFn(args ?? {});
+                return { content: [{ type: 'text' as const, text: JSON.stringify(result) }], isError: false };
+              } catch (error) {
+                // H7: a delegate failure NEVER rides the generic error channel —
+                // it lands here as an ordinary tool error result for this call only.
+                const msg = error instanceof Error ? error.message : String(error);
+                return { content: [{ type: 'text' as const, text: `delegate failed: ${msg}` }], isError: true };
+              }
+            },
+            delegateDef.readOnly ? { annotations: { readOnlyHint: true } } : undefined,
+          ),
+        );
+      }
+    }
 
     // Add spawn_session — backend-specific (not in registry handler)
     tools.push(

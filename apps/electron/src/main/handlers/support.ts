@@ -33,6 +33,7 @@ import {
   SUPPORT_REPORT_CATEGORY_VALUES,
   SUPPORT_REPORT_CLIENT_FIELD_MAX_LENGTH,
   SUPPORT_REPORT_DIAG_TAIL_MAX_LINES,
+  buildDelegateRecordsAttachment,
   buildDiagTailAttachment,
   buildRecentFailuresAttachment,
   invalidSupportReportOutcome,
@@ -49,6 +50,15 @@ import {
   type SupportReportPreviewInput,
   type SupportDiagnosticsInfo,
 } from '@polo-ai/shared/support'
+// POO-533 (RC-02, 审查高 11): the delegate-records source — DISK FIRST
+// (delegate-log.jsonl files registered by the SessionManager; the in-process
+// ring dies with the process, and the crash scenario is exactly when the
+// package is sent), merged with the live ring for entries not yet flushed.
+import {
+  getRecentDelegateLogEntriesForFeedback,
+  readRecentDelegateLogEntriesFromDisk,
+  type DelegateLogEntry,
+} from '@polo-ai/shared/agent/delegate/log'
 // Main process only: the client builds on AdminClient and must never reach
 // the renderer bundle (see packages/shared/src/support/index.ts).
 import { submitSupportReport } from '@polo-ai/shared/support/report-client'
@@ -79,6 +89,12 @@ export interface SupportHandlerPorts {
   readAccessToken: () => Promise<string | null>
   readDiagTail: () => string[]
   readRecentFailures: () => readonly RecentAdminFailure[]
+  /**
+   * POO-533 (RC-02): the recent delegate records for the feedback package's
+   * `delegate-records.ndjson` attachment. Default = DISK (registered
+   * delegate-log.jsonl tails) merged with the in-process ring; tests override.
+   */
+  readDelegateRecords?: () => Promise<readonly DelegateLogEntry[]> | readonly DelegateLogEntry[]
   diagLog: () => { enabled: boolean; path: string }
   inspectCredentialStore: () => Promise<CredentialStoreStatus>
   appInfo: () => DiagAppInfo
@@ -150,6 +166,28 @@ export const defaultPorts: SupportHandlerPorts = {
   submit: submitSupportReport,
 }
 
+/**
+ * 审查高 11：默认数据源 = 磁盘（已登记 delegate-log.jsonl 尾部）＋进程内环
+ * 的并集（按 delegateId+startedAt 去重、按 startedAt 升序）。磁盘崩溃场景
+ * 优先；环覆盖「刚结算还没落盘刷完」的窗口。
+ */
+async function defaultReadDelegateRecords(): Promise<readonly DelegateLogEntry[]> {
+  const [disk, ring] = await Promise.all([
+    readRecentDelegateLogEntriesFromDisk(),
+    Promise.resolve(getRecentDelegateLogEntriesForFeedback()),
+  ])
+  const seen = new Set<string>()
+  const merged: DelegateLogEntry[] = []
+  for (const entry of [...disk, ...ring]) {
+    const key = `${entry.delegateId}:${entry.startedAt}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    merged.push(entry)
+  }
+  merged.sort((a, b) => a.startedAt - b.startedAt)
+  return merged
+}
+
 /** The renderer's toggles; anything missing or malformed means "on". */
 function parsePreviewInput(raw: unknown): SupportReportPreviewInput {
   const value = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
@@ -200,6 +238,15 @@ async function buildPreview(input: SupportReportPreviewInput, ports: SupportHand
   if (input.includeDiagTail) {
     const tail = buildDiagTailAttachment(ports.readDiagTail())
     if (tail) add(tail, tail.content.trimEnd().split('\n').length)
+    // POO-533 (RC-02, 审查高 11): the delegate records ride the 诊断日志
+    // toggle — no new checkbox, the dialog shows them as their own untickable
+    // row. DISK first (crash scenario), merged with the live ring for entries
+    // not yet flushed. Task text never leaves the machine (the builder strips
+    // it; redaction runs again at submission).
+    const readDelegateRecords = ports.readDelegateRecords ?? defaultReadDelegateRecords
+    const delegateEntries = await readDelegateRecords()
+    const delegateRecords = buildDelegateRecordsAttachment(delegateEntries)
+    if (delegateRecords) add(delegateRecords, delegateRecords.content.trimEnd().split('\n').length)
   }
   if (input.includeRecentFailures) {
     const attachment = buildRecentFailuresAttachment(failures)

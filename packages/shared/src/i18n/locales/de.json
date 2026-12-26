@@ -4454,6 +4454,7 @@
   "status.todo": "Aufgabe",
   "support.report.account": "Konto",
   "support.report.anonymous": "Anonym – nicht angemeldet oder Sitzung abgelaufen.",
+  "support.report.attachment.delegateRecords": "Subagenten-Einträge ({{entries}})",
   "support.report.attachment.diagTail_one": "Diagnoseprotokoll (letzte {{count}} Zeile)",
   "support.report.attachment.diagTail_other": "Diagnoseprotokoll (letzte {{count}} Zeilen)",
   "support.report.attachment.recentFailures": "Fehlgeschlagene Anfragen ({{entries}})",

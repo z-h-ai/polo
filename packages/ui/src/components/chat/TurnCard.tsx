@@ -57,7 +57,7 @@ import {
   parseGenUiAppInput,
   parseGenUiAppResult,
 } from './GenUiAppCard'
-import { computeLastChildSet, groupActivitiesByParent, isActivityGroup, formatDuration, formatTokens, deriveTurnPhase, shouldShowThinkingIndicator, turnSaveToProjectFiles, type ActivityGroup, type AssistantTurn, type UsedSkill } from './turn-utils'
+import { computeLastChildSet, groupActivitiesByParent, isActivityGroup, formatDuration, formatTokens, deriveTurnPhase, shouldShowThinkingIndicator, turnSaveToProjectFiles, countTopLevelActivities, topLevelActivities, type ActivityGroup, type AssistantTurn, type UsedSkill } from './turn-utils'
 import { SaveToProjectTurnButton } from './SaveToProjectTurnButton'
 import { UsedSkillsRow } from './UsedSkillsRow'
 import { extractAnnotationSelectedText } from './follow-up-helpers'
@@ -709,6 +709,12 @@ function formatToolInput(
 ): string {
   if (!input || Object.keys(input).length === 0) return ''
 
+  // POO-533 (M11/RC-05): the delegate row's inline label is toolInput.title
+  // (read by the group-row header) — dumping the raw input here would leak
+  // the tier value, the task text and a named model into the step line. Both
+  // channel spellings.
+  if (toolName === 'delegate' || toolName === 'mcp__session__delegate') return ''
+
   // For call_llm: model shown as badge, prompt duplicates intent
   if (toolName === 'mcp__session__call_llm') return ''
 
@@ -872,18 +878,26 @@ function getPreviewText(
   hasResponse?: boolean,
   isComplete?: boolean
 ): string {
+  // POO-533 (M11): every count/name/description below reads the TOP-LEVEL
+  // subset — a delegate brain's sub-activities are part of their parent row,
+  // so their names, descriptions and errors never leak into the fold line
+  // (one delegation counts as exactly one step).
+  const topLevel = topLevelActivities(activities)
+
   // If we have an explicit intent, use it
   if (intent) return intent
 
   // Find the most relevant activity intent
-  const activityWithIntent = activities.find(a => a.intent)
+  const activityWithIntent = topLevel.find(a => a.intent)
   if (activityWithIntent?.intent) return activityWithIntent.intent
 
   // Check if we're in responding state
   if (isStreaming && hasResponse) return i18n.t('turnCard.responding')
 
-  // Find running Task tools and show their description
-  const runningTask = activities.find(a => isParentTaskTool(a.toolName ?? '') && a.status === 'running')
+  // Find running Task tools and show their description. POO-533: a delegate
+  // row reads toolInput.title (not description) and NEVER feeds the preview —
+  // its task text must not surface in the fold line.
+  const runningTask = topLevel.find(a => isParentTaskTool(a.toolName ?? '') && a.status === 'running')
   if (runningTask?.toolInput?.description) {
     return runningTask.toolInput.description as string
   }
@@ -891,7 +905,7 @@ function getPreviewText(
   // While still streaming, show the latest intermediate message content
   // This gives visibility into what the LLM is "thinking"
   if (isStreaming && !isComplete) {
-    const latestIntermediate = [...activities]
+    const latestIntermediate = [...topLevel]
       .reverse()
       .find(a => a.type === 'intermediate' && a.content)
     if (latestIntermediate?.content) {
@@ -900,21 +914,31 @@ function getPreviewText(
   }
 
   // Get running and completed tools (not intermediate messages)
-  const runningTools = activities.filter(a => a.status === 'running' && a.toolName)
-  const errorCount = activities.filter(a => a.status === 'error').length
+  const runningTools = topLevel.filter(a => a.status === 'running' && a.toolName)
+  const errorCount = topLevel.filter(a => a.status === 'error').length
 
   // Show running tool names
   if (runningTools.length > 0) {
     // POO-504 C4-d: the automations_* session tools speak user copy in the
     // collapsed preview too (the input-aware verdict covers set_enabled).
+    // POO-533: the delegate parent row shows its item label, not a tool name
+    // dump (and never its input fields).
     const toolNames = runningTools
-      .map(a => getAutomationsToolDisplayName(a.toolName, a.toolInput) ?? getToolDisplayName(a.toolName!))
+      .map(a => {
+        if (a.toolName === 'delegate' || a.toolName === 'mcp__session__delegate') {
+          const title = a.toolInput?.title as string | undefined
+          return title ?? getToolDisplayName(a.toolName!)
+        }
+        return getAutomationsToolDisplayName(a.toolName, a.toolInput) ?? getToolDisplayName(a.toolName!)
+      })
       .slice(0, 3) // Max 3 names
     return `${toolNames.join(', ')}...`
   }
 
-  // When complete, show first Task's description if available
-  const firstTask = activities.find(a => isParentTaskTool(a.toolName ?? ''))
+  // When complete, show first Task's description if available. POO-533: a
+  // delegate parent carries `title` (not description) — it falls through to
+  // the generic summary below and its task text stays out of the fold line.
+  const firstTask = topLevel.find(a => isParentTaskTool(a.toolName ?? ''))
   if (firstTask?.toolInput?.description) {
     const errorSuffix = errorCount > 0
       ? i18n.t('turnCard.errorCount', { count: errorCount })
@@ -1415,7 +1439,17 @@ function ActivityGroupRow({ group, expandedGroups: externalExpandedGroups, onExp
     setExpandedGroups(next)
   }, [groupId, expandedGroups, setExpandedGroups])
 
-  const description = group.parent.toolInput?.description as string | undefined
+  // POO-533: the delegate parent row. RC-04/RC-05: the head line reads
+  // toolInput.title (the short item label), the badge slot stays EMPTY (card
+  // 6 replaces it with the i18n badge keys), duration/token stats never
+  // render (a delegate has no taskOutputData by design), and the parent row
+  // gets NO "open details" affordance — the raw tier/model/reason input must
+  // not be openable from the step list. Children keep their own rows.
+  const isDelegateGroup = group.parent.toolName === 'delegate' || group.parent.toolName === 'mcp__session__delegate'
+
+  const description = isDelegateGroup
+    ? (group.parent.toolInput?.title as string | undefined)
+    : (group.parent.toolInput?.description as string | undefined)
   const subagentType = group.parent.toolInput?.subagent_type as string | undefined
   const isComplete = group.parent.status === 'completed' || group.parent.status === 'error'
   const hasError = group.parent.status === 'error'
@@ -1449,10 +1483,13 @@ function ActivityGroupRow({ group, expandedGroups: externalExpandedGroups, onExp
         {/* Status icon - aligned with tool call icons */}
         <ActivityStatusIcon status={group.parent.status} toolName={group.parent.toolName} />
 
-        {/* Subagent type badge */}
-        <span className="shrink-0 px-1.5 py-0.5 rounded-sm bg-background shadow-minimal text-[14px] font-medium">
-          {subagentType || t('turnCard.taskFallback')}
-        </span>
+        {/* Subagent type badge — POO-533: a delegate parent row leaves the
+            badge slot empty (card 6 swaps in the i18n badge keys). */}
+        {!isDelegateGroup && (
+          <span className="shrink-0 px-1.5 py-0.5 rounded-sm bg-background shadow-minimal text-[14px] font-medium">
+            {subagentType || t('turnCard.taskFallback')}
+          </span>
+        )}
 
         {/* Task description or fallback */}
         <span className={cn(
@@ -1483,8 +1520,10 @@ function ActivityGroupRow({ group, expandedGroups: externalExpandedGroups, onExp
         {/* Spacer to push details button to right */}
         <span className="flex-1" />
 
-        {/* Open details button for the Task itself */}
-        {onOpenActivityDetails && isComplete && (
+        {/* Open details button for the Task itself — POO-533: a delegate
+            parent row never gets one (the raw input carries tier/model/
+            reason protocol data; RC-04/RC-05). Child rows keep theirs. */}
+        {onOpenActivityDetails && isComplete && !isDelegateGroup && (
           <div
             role="button"
             tabIndex={0}
@@ -3318,8 +3357,11 @@ export const TurnCard = React.memo(function TurnCard({
   // - No response text to show
   // - No plan activities
   // The "Response interrupted" info banner alone is sufficient feedback.
+  // POO-533 (M11): the judgment reads TOP-LEVEL activities only — a
+  // delegate brain's sub-activity failures must not hide the whole card when
+  // the parent row itself succeeded.
   const hasNoMeaningfulWork = activities.length > 0
-    && activities.every(a => {
+    && topLevelActivities(activities).every(a => {
       // Tool activities must be errors (interrupted/failed)
       if (a.type === 'tool') return a.status === 'error'
       // Intermediate activities must have no meaningful content
@@ -3368,9 +3410,10 @@ export const TurnCard = React.memo(function TurnCard({
               <ChevronRight className={SIZE_CONFIG.iconSize} />
             </motion.div>
 
-            {/* Step count badge */}
+            {/* Step count badge — POO-533 (M11): TOP-LEVEL steps only; a
+                delegation counts as exactly one step (W6 定案). */}
             <span className="-ml-0.5 shrink-0 px-1.5 py-0.5 rounded-sm bg-background shadow-minimal text-[14px] font-medium tabular-nums">
-              {activities.length}
+              {countTopLevelActivities(activities)}
             </span>
 
             {/* Preview text with crossfade + inline failure count */}

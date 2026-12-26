@@ -152,6 +152,8 @@ interface WorkerOptions {
   /** Upstream handler per captured request, in arrival order. */
   upstream: (body: any, index: number) => Response | Promise<Response>
   withSessionTool?: boolean
+  /** POO-534 阻塞 1: register these REAL session tool names (e.g. `mcp__session__delegate`) instead of probe_tool. */
+  sessionToolNames?: string[]
   /**
    * 'app-sandbox' (default) = the POO-479 fixture shape (file tools off).
    * 'full' = no toolExecutionPolicy — built-in tools (Write/Bash/…) available
@@ -175,6 +177,8 @@ interface WireIo {
   outbound: Outbound[]
   /** The fixture's sessionPath — for SDK session-file (JSONL) assertions. */
   sessionPath: string
+  /** The worker's stderr tail (W29 diagnosis; only populated on demand). */
+  stderrTail: () => string
 }
 
 async function withWireWorker(options: WorkerOptions, run: (io: WireIo) => Promise<void>): Promise<void> {
@@ -294,6 +298,7 @@ async function withWireWorker(options: WorkerOptions, run: (io: WireIo) => Promi
     captured: () => captured,
     outbound,
     sessionPath,
+    stderrTail: () => stderr.slice(-40).join(''),
   }
 
   try {
@@ -307,7 +312,8 @@ async function withWireWorker(options: WorkerOptions, run: (io: WireIo) => Promi
     })
     await waitFor(m => m.type === 'ready')
     if (options.withSessionTool) {
-      send({ type: 'register_tools', scope: 'session', tools: [{ name: 'probe_tool', description: 'probe tool', inputSchema: { type: 'object', properties: {} } }] })
+      const names = options.sessionToolNames ?? ['probe_tool']
+      send({ type: 'register_tools', scope: 'session', tools: names.map(name => ({ name, description: `${name} probe`, inputSchema: { type: 'object', properties: {} } })) })
       await sleep(150)
     }
     await run(io)
@@ -1209,5 +1215,222 @@ test('W25 (P1-2) the continuation request fails with a plain 500: the already-wr
     expect(turnEvents.indexOf(errorEnds[0]!)).toBeLessThan(turnEvents.findIndex(m => m.event?.type === 'polo_turn_end'))
     // The error is the continuation segment's — never merged into the buffer.
     expect((errorEnds[0]!.event.message.usage as { input?: number } | undefined)?.input ?? 0).toBe(0)
+  })
+}, 120_000)
+
+// ---------------------------------------------------------------------------
+// POO-534 (plan §3.6) — the pre-delivery check parking point over the REAL
+// worker: a turn that writes a substantial file (≥ the shared
+// substantialOutputMinBytes threshold) and stops autonomously parks on
+// `polo_pre_deliver_verify {requestId, writtenPaths, replyExcerpt, waitMs}`;
+// the main process' answer (ok:true + overall:'passed') releases the held
+// reply. 收尾边界 only: message_end held until the answer, body deltas
+// (message_update) flowed through live.
+// ---------------------------------------------------------------------------
+
+test('W28 pre-deliver parking: substantial write → polo_pre_deliver_verify (writtenPaths/replyExcerpt/waitMs) → passed answer releases ONE message_end, verifying status, deltas live', async () => {
+  let streamingRequests = 0
+  const bigContent = 'x'.repeat(6_000) // ≥ the 4096-byte threshold (shared DELEGATE_RUNTIME)
+  await withWireWorker({
+    contextWindow: 200_000,
+    toolExecutionPolicy: 'full',
+    upstream: (_body) => {
+      streamingRequests++
+      if (streamingRequests === 1) {
+        return new Response(sseToolCalls([
+          { id: 'call-write', name: 'write', args: JSON.stringify({ path: 'big.txt', content: bigContent }) },
+        ], 'tool_calls'), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      }
+      return new Response(sseStop('the report is complete', 150), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    },
+  }, async io => {
+    const started = io.startTurn('pre-deliver check')
+    // The Write tool asks for permission (full policy) — allow it.
+    const approval = await io.waitFor(m => m.type === 'pre_tool_use_request' && m.canonicalTurnId === started.turnId)
+    io.send({ type: 'pre_tool_use_response', requestId: approval.requestId, action: 'allow' })
+
+    // The worker parks on the pre-delivery check: the request carries the
+    // written path, the held reply's excerpt and the worker's OWN deadline.
+    const requestEnvelope = await io.waitFor(m => m.type === 'event' && m.event?.type === 'polo_pre_deliver_verify', 30_000)
+    const request = requestEnvelope.event
+    expect(request.requestId).toBe(`${started.turnId}:pre-deliver-1`)
+    expect(request.writtenPaths).toEqual(['big.txt'])
+    expect(request.replyExcerpt).toContain('the report is complete')
+    expect(request.waitMs).toBe(300_000)
+
+    // The main process answers: passed → the reply releases, the turn completes.
+    io.send({
+      type: 'pre_deliver_verify_response',
+      requestId: request.requestId,
+      ok: true,
+      verdict: { overall: 'passed', issues: [], summary: 'ok' },
+    })
+    const turn = { turnId: started.turnId, events: (await started.done).events }
+    expectTurnContract(turn.turnId, turn.events, 'completed')
+    const turnEvents = turn.events.filter(m => m.type === 'event' && m.canonicalTurnId === turn.turnId)
+    // The verifying status rode the parking (the「正在核对是否都做到了…」行).
+    expect(turnEvents.some(m => m.event?.type === 'polo_turn_status' && m.event.phase === 'verifying')).toBe(true)
+    // 收尾边界: the tool-call segment's message_end flowed through LIVE (it
+    // carries a toolCall block — the hold gate never parks it); the HELD
+    // final reply is the ONLY assistant message_end after the
+    // polo_pre_deliver_verify request, released before polo_turn_end.
+    const requestIndex = turnEvents.findIndex(m => m.event?.type === 'polo_pre_deliver_verify')
+    const assistantEnds = turnEvents.filter(m => m.event?.type === 'message_end' && m.event.message?.role === 'assistant')
+    expect(assistantEnds).toHaveLength(2)
+    const heldEnds = assistantEnds.filter(m => turnEvents.indexOf(m) > requestIndex)
+    expect(heldEnds).toHaveLength(1)
+    expect(heldEnds[0]!.event.message.content).toEqual([{ type: 'text', text: 'the report is complete' }])
+    // H1: the body deltas reached the main process LIVE (before the terminal).
+    const terminalIndex = turnEvents.findIndex(m => m.event?.type === 'polo_turn_end')
+    const deltas = turnEvents.slice(0, terminalIndex).filter(m => m.event?.type === 'message_update')
+    expect(deltas.length).toBeGreaterThanOrEqual(1)
+    // The write landed on disk (the tracker's byte count came from the file).
+    const cwd = io.sessionPath.replace(/\/session$/, '/cwd')
+    expect(existsSync(join(cwd, 'big.txt'))).toBe(true)
+  })
+}, 120_000)
+
+
+// ---------------------------------------------------------------------------
+// POO-534 阻塞 1（出场① 接线用例）：the 出场① nudge fires on the REAL
+// registered session-tool name. Pi session tools register as
+// `mcp__session__<name>` (session-tool-defs.ts), so the tracking used to be
+// dead code (`=== 'delegate'` never matched). W29 registers
+// `mcp__session__delegate`, has the model read three distinct files, and
+// pins the fixed hint appended to the THIRD read result (the threshold
+// moment) — with the tool really registered. A `delegate` CALL would
+// silence the nudge; that branch is covered by the shared judgment unit.
+// ---------------------------------------------------------------------------
+
+test('W29 出场① wiring: three successful reads with `mcp__session__delegate` REGISTERED → the fixed batch hint is appended to the third read result', async () => {
+  let streamingRequests = 0
+  await withWireWorker({
+    contextWindow: 200_000,
+    toolExecutionPolicy: 'full',
+    withSessionTool: true,
+    sessionToolNames: ['mcp__session__delegate'],
+    upstream: (_body) => {
+      streamingRequests++
+      if (streamingRequests === 1) {
+        // Write the three files FIRST (their own batch — the reads in a LATER
+        // batch then succeed; the read-path count only counts successful
+        // reads, 建议 13).
+        return new Response(sseToolCalls([
+          { id: 'call-w1', name: 'write', args: JSON.stringify({ path: 'a.md', content: 'alpha' }) },
+          { id: 'call-w2', name: 'write', args: JSON.stringify({ path: 'b.md', content: 'beta' }) },
+          { id: 'call-w3', name: 'write', args: JSON.stringify({ path: 'c.md', content: 'gamma' }) },
+        ], 'tool_calls'), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      }
+      if (streamingRequests === 2) {
+        return new Response(sseToolCalls([
+          { id: 'call-r1', name: 'read', args: JSON.stringify({ path: 'a.md' }) },
+          { id: 'call-r2', name: 'read', args: JSON.stringify({ path: 'b.md' }) },
+          { id: 'call-r3', name: 'read', args: JSON.stringify({ path: 'c.md' }) },
+        ], 'tool_calls'), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      }
+      return new Response(sseStop('done reading the batch', 150), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    },
+  }, async io => {
+    const started = io.startTurn('batch reading')
+    // Six tool calls → six approvals (full policy). The waitFor replays
+    // history — dedupe by requestId so each approval is answered exactly once.
+    const answered = new Set<string>()
+    for (let index = 0; index < 6; index++) {
+      const approval = await io.waitFor(m => m.type === 'pre_tool_use_request' && m.canonicalTurnId === started.turnId && !answered.has(m.requestId))
+      answered.add(approval.requestId)
+      io.send({ type: 'pre_tool_use_response', requestId: approval.requestId, action: 'allow' })
+    }
+    const turn = { turnId: started.turnId, events: (await started.done).events }
+    expectTurnContract(turn.turnId, turn.events, 'completed')
+    // The THIRD upstream request carries the three READ results — the
+    // threshold-crossing read result carries the FIXED hint bytes.
+    const thirdRequest = io.captured().filter(c => isStreamingRequest(c.body) && !isCompactionRequest(c.body))[2]!
+    const toolMessages = (thirdRequest.body.messages as Array<{ role: string; content: unknown }>).filter(m => m.role === 'tool')
+    // The transcript carries ALL SIX tool results (writes + reads) — the
+    // threshold-crossing read result carries the hint EXACTLY once.
+    expect(toolMessages).toHaveLength(6)
+    // Match on the RAW content string (JSON.stringify escapes the quotes and
+    // would never contain `tier "gatekeeper"`).
+    const withHint = toolMessages.filter(m => typeof m.content === 'string' && m.content.includes('tier "gatekeeper"'))
+    // The reads run concurrently — the hint lands on WHICHEVER read crosses
+    // the threshold — but EXACTLY ONCE (每轮最多一次) and on a read result.
+    expect(withHint).toHaveLength(1)
+    expect(withHint[0]).toMatchObject({ role: 'tool' })
+    expect(String((withHint[0] as { tool_call_id?: string }).tool_call_id)).toMatch(/call-r\d/)
+  })
+}, 120_000)
+
+
+// ---------------------------------------------------------------------------
+// POO-534 三轮阻塞：REAL `edit` byte accounting on the wire. Pi SDK 0.73.1's
+// `edit` args are `path + edits[{oldText,newText}]` — the pre-round-3
+// accounting read `new_string` (a shape production never sends) and the
+// edits summed to ZERO bytes, so 5×3000-char edits never crossed the
+// threshold. W30: write a file, then FIVE real edits ×3000 chars → the
+// substantial-output threshold met → the pre-deliver parking FIRES.
+// ---------------------------------------------------------------------------
+
+test('W30 real edit accounting: five Pi-shape edits ×3000 chars cross the threshold → polo_pre_deliver_verify fires', async () => {
+  let streamingRequests = 0
+  await withWireWorker({
+    contextWindow: 200_000,
+    toolExecutionPolicy: 'full',
+    upstream: (_body) => {
+      streamingRequests++
+      if (streamingRequests === 1) {
+        // Five UNIQUE anchors — every edit's oldText matches exactly one spot
+        // regardless of execution order (the edit tool requires uniqueness).
+        return new Response(sseToolCalls([
+          { id: 'call-w', name: 'write', args: JSON.stringify({ path: 'report.md', content: 'AnchorA\nAnchorB\nAnchorC\nAnchorD\nAnchorE\n' }) },
+        ], 'tool_calls'), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      }
+      if (streamingRequests === 2) {
+        const edit = (id: string, anchor: string) => ({
+          id,
+          name: 'edit',
+          args: JSON.stringify({ path: 'report.md', edits: [{ oldText: anchor, newText: 'c'.repeat(3000) }] }),
+        })
+        return new Response(sseToolCalls([
+          edit('call-e1', 'AnchorA'),
+          edit('call-e2', 'AnchorB'),
+          edit('call-e3', 'AnchorC'),
+          edit('call-e4', 'AnchorD'),
+          edit('call-e5', 'AnchorE'),
+        ], 'tool_calls'), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      }
+      return new Response(sseStop('the report is complete', 150), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    },
+  }, async io => {
+    const started = io.startTurn('real edit accounting')
+    // One write + five edits → six approvals (full policy); dedupe by
+    // requestId (waitFor replays history).
+    const answered = new Set<string>()
+    for (let index = 0; index < 6; index++) {
+      const approval = await io.waitFor(m => m.type === 'pre_tool_use_request' && m.canonicalTurnId === started.turnId && !answered.has(m.requestId))
+      answered.add(approval.requestId)
+      io.send({ type: 'pre_tool_use_response', requestId: approval.requestId, action: 'allow' })
+    }
+    // 5 × 3000 = 15 000 written bytes ≥ the 4096 threshold → the parking
+    // fires (the round-3 blocker's exact scenario; pre-fix this never fired).
+    let requestEnvelope: Outbound | undefined
+    try {
+      requestEnvelope = await io.waitFor(m => m.type === 'event' && m.event?.type === 'polo_pre_deliver_verify', 30_000)
+    } catch (error) {
+      const allRequests = io.captured().filter(c => isStreamingRequest(c.body) && !isCompactionRequest(c.body))
+      const lastBody = allRequests.at(-1)?.body as { messages?: Array<{ role: string; content: unknown }> } | undefined
+      console.error(`[w30-debug] tool results:\n${(lastBody?.messages ?? []).filter(m => m.role === 'tool').map(m => JSON.stringify(m).slice(0, 200)).join('\n')}`)
+      throw error
+    }
+    const request = requestEnvelope.event
+    expect(request.requestId).toBe(`${started.turnId}:pre-deliver-1`)
+    expect(request.writtenPaths).toEqual(['report.md'])
+    io.send({
+      type: 'pre_deliver_verify_response',
+      requestId: request.requestId,
+      ok: true,
+      verdict: { overall: 'passed', issues: [], summary: 'ok' },
+    })
+    const turn = { turnId: started.turnId, events: (await started.done).events }
+    expectTurnContract(turn.turnId, turn.events, 'completed')
   })
 }, 120_000)
