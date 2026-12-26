@@ -364,12 +364,17 @@ describe('steer-ack controller (POO-502)', () => {
 
   it('a queueing rejection after registration removes the entry — the sweep does not ack a steer that never entered the base queue', async () => {
     // The registration happens in the sync section; a rejection at the await
-    // must roll it back (the round-3 review P2 fix).
+    // must roll it back (the round-3 review P2 fix). The fixture mirrors the
+    // REAL base: an extension command throws BEFORE anything is queued
+    // (steer() checks the command first, then queues) — so after the rollback
+    // neither the pending list nor the base queue may hold a residue.
     const remaining: string[] = [];
     const rejectingSession = {
       async steer(text: string) {
-        remaining.push(text); // queued synchronously (mirrors the base)
-        throw new Error('extension command');
+        // Mirror the base: the extension-command check rejects BEFORE the
+        // queue push (steer() → _throwIfExtensionCommand → _queueSteer).
+        if (text.startsWith('/boom')) throw new Error('extension command');
+        remaining.push(text);
       },
       getSteeringMessages() {
         return [...remaining];
@@ -384,9 +389,13 @@ describe('steer-ack controller (POO-502)', () => {
     await harness.handleSteer('/boom', 's20');
 
     expect(acks).toEqual([{ id: 's20', accepted: false }]);
-    // The rollback emptied the pending list: the finalize sweep acks nothing.
+    // No residue anywhere: the base queue never received the text (the throw
+    // preceded the push) and the pending entry was rolled back — the finalize
+    // sweep acks nothing.
+    expect(remaining).toEqual([]);
     harness.closeTurn();
     expect(acks).toEqual([{ id: 's20', accepted: false }]);
+    expect(remaining).toEqual([]);
   });
 
   it('reset drops the gate and the pending entries', async () => {

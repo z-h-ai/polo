@@ -3,18 +3,24 @@
  *
  * The worker previously accepted every inbound `steer` unconditionally
  * (`session.steer()` queues it) and the main process recorded the message as
- * "handed off". Two windows then lost the message for good:
+ * "handed off". Three windows then lost the message for good:
  *   1. cold start — the turn is running but the worker's session does not
  *      exist yet (session creation takes 100ms+): the SDK path dropped the
  *      steer with "no active session";
  *   2. turn just finished, main process not yet idle (tens of ms): the steer
- *      entered the base queue with no next loop turn to pick it up.
+ *      entered the base queue with no next loop turn to pick it up;
+ *   3. the steer queued while the model streamed a tool-free answer: the
+ *      loop's next steering poll took it into an invisible continuation
+ *      round whose text the one-final-reply adapter contract drops — the
+ *      model saw and answered it, but no reply ever reached the UI (the
+ *      real-device hot-session run lost every such steer).
  *
  * The fix mirrors the Claude channel's `steer_undelivered` mechanism: every
  * id-bearing steer is acknowledged (`steer_ack`) either `accepted:true` (the
  * base really handed it to the model) or `accepted:false` (rejected at
- * admission, queueing threw, or still queued when the turn finalized — the
- * main process then re-queues it as an ordinary message).
+ * admission, queueing threw, still queued when the turn finalized, or left
+ * queued when the model wrote a tool-free answer — the main process then
+ * re-queues it as an ordinary message).
  *
  * This module is deliberately pure — all side effects ride the injected host
  * — so tests can import it directly (session-server.ts runs main() at module
@@ -28,7 +34,10 @@
  *     round, and when a taken message is emitted as `message_start` (role
  *     user) the session removes its text from the pending list BEFORE the
  *     event reaches subscribers — so "text absent from
- *     `session.getSteeringMessages()`" is the delivery proof.
+ *     `session.getSteeringMessages()`" is the delivery proof;
+ *   - the loop's order is message_end → execute tools → turn_end → poll the
+ *     steering queue, which is why a tool-free answer's message_end is the
+ *     latest safe close point ahead of that poll.
  */
 
 /** The slice of the SDK session the controller touches. */
@@ -37,7 +46,7 @@ export interface SteerAckSession {
   steer(text: string): Promise<unknown>;
   /** The session's REMAINING (undelivered) steering texts, in FIFO order. */
   getSteeringMessages(): readonly string[];
-  /** Clear every queued steering/follow-up message (turn-finalize sweep). */
+  /** Clear every queued steering/follow-up message (answer-time and finalize sweeps). */
   clearQueue(): unknown;
 }
 
@@ -62,9 +71,13 @@ export interface SteerAckController {
    */
   beginTurn(): void;
   /**
-   * Turn finalize: close the gate (later steers are rejected immediately),
-   * sweep the still-queued pending items out of the base queue and ack each
-   * `accepted:false`. Idempotent within a turn.
+   * Close the gate (later steers are rejected immediately), sweep the
+   * still-queued pending items out of the base queue and ack each
+   * `accepted:false`. Called from BOTH closure points: the turn finalize
+   * (polo_turn_end / agent_end interception and the legacy exits — the last
+   * line of defense) and the moment the model writes a tool-free answer
+   * (POO-502 r3's third loss window — before the loop's next steering poll).
+   * Idempotent within a turn.
    */
   closeTurn(): void;
   /**
