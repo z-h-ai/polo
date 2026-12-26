@@ -3483,6 +3483,43 @@ export class SessionManager implements ISessionManager {
       return
     }
 
+    const checkTurnId = `turn-${managed.processingGeneration}`
+    const checkRound = Number.parseInt(requestId.match(/plan-verify-(\d+)$/)?.[1] ?? '1', 10) || 1
+    const useCheckBrain = this.checkBrainAvailableFor(managed)
+    // F2（POO-534 真机 smoke-final）：queryLlm 兜底路径（换脑底座不可用）
+    // 也要让「核对」行出现——步骤列表投影只从合成 delegate 条目
+    // （toolInput.kind='pre_deliver_check'）读徽标，此前只有换脑分支写它。
+    // 两条执行路径同构：start 在跑前，result 在每个终点（verdict / error /
+    // abort）；title 取本活动的名字（与换脑分支的 '计划核验' 一致）。
+    const fallbackParentId = `pre-deliver-check-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+    const fallbackParentActive = !useCheckBrain && agent != null
+    const finalizeFallbackParent = (resultText: string, isError: boolean): void => {
+      if (!fallbackParentActive) return
+      agent?.emitDelegateSubactivity?.({
+        type: 'tool_result',
+        sessionId: managed.id,
+        toolUseId: fallbackParentId,
+        toolName: 'delegate',
+        result: resultText,
+        turnId: checkTurnId,
+        parentToolUseId: '',
+        isError,
+        timestamp: Date.now(),
+      })
+    }
+    if (fallbackParentActive) {
+      agent?.emitDelegateSubactivity?.({
+        type: 'tool_start',
+        sessionId: managed.id,
+        toolName: 'delegate',
+        toolUseId: fallbackParentId,
+        toolInput: { title: '计划核验', kind: 'pre_deliver_check' },
+        turnId: checkTurnId,
+        parentToolUseId: '',
+        timestamp: Date.now(),
+      })
+    }
+
     const controller = new AbortController()
     managed.planVerify = { controller, requestId }
     // Review r1 F2 (the goal verifier's arming rule): arm BEFORE any await so
@@ -3526,9 +3563,6 @@ export class SessionManager implements ISessionManager {
       // query when the delegate base is usable (把关档、有手；材料沿用现有
       // ＋用户原话；结论映射回现有 verdict 形状，wire 契约不变). 换脑底座
       // 不可用 → the POO-481 no-tools query keeps the pre-card behaviour.
-      const checkTurnId = `turn-${managed.processingGeneration}`
-      const checkRound = Number.parseInt(requestId.match(/plan-verify-(\d+)$/)?.[1] ?? '1', 10) || 1
-      const useCheckBrain = this.checkBrainAvailableFor(managed)
       // 裁决 B：waitMs 接 worker 被覆盖后的实际 planVerifyTimeoutMs（同一
       // env 解析；CLI worker 剥环境时两侧同为默认值）。
       const planWaitMs = this.workerPlanVerifyTimeoutMs()
@@ -3575,6 +3609,7 @@ export class SessionManager implements ISessionManager {
         // discarded UNANSWERED — a verdict born after a cancel is never one.
         sessionLog.info(`[plan] verify ${requestId}: aborted mid-query (${run.kind}) — no response, the worker's abort path owns the turn`)
         const timeoutReason = controller.signal.reason instanceof Error && controller.signal.reason.message === 'plan verification timed out'
+        finalizeFallbackParent(JSON.stringify({ check: 'pre_deliver_check', error: timeoutReason ? 'plan verification timed out' : 'cancelled' }), true)
         writeDiagEvent({ event: 'plan_verify', ok: false, outcome: timeoutReason ? 'timeout' : 'cancelled', durationMs: Math.round(performance.now() - startedAt) })
         return
       }
@@ -3583,6 +3618,7 @@ export class SessionManager implements ISessionManager {
         // A worker-parseable verdict: ok:true rides it; the worker re-runs the
         // SAME strict parse (the shared function) and owns the list mutation.
         agent.respondPlanVerify?.({ requestId, ok: true, verdict: run.verdict })
+        finalizeFallbackParent(JSON.stringify({ check: 'pre_deliver_check', overall: run.outcome.kind }), false)
         writeDiagEvent({
           event: 'plan_verify',
           ok: true,
@@ -3599,6 +3635,7 @@ export class SessionManager implements ISessionManager {
       const error = run.kind === 'error' ? run.error : 'plan verification verdict failed the strict parse'
       const outcome = run.kind === 'error' ? run.phase : 'error'
       agent.respondPlanVerify?.({ requestId, ok: false, error })
+      finalizeFallbackParent(JSON.stringify({ check: 'pre_deliver_check', error: error.slice(0, 200) }), true)
       writeDiagEvent({
         event: 'plan_verify',
         ok: false,
@@ -3617,6 +3654,7 @@ export class SessionManager implements ISessionManager {
       }
       const message = error instanceof Error ? error.message : String(error)
       sessionLog.warn(`[plan] verify ${requestId}: unexpected failure — ok:false per the error ruling: ${message}`)
+      finalizeFallbackParent(JSON.stringify({ check: 'pre_deliver_check', error: message.slice(0, 200) }), true)
       writeDiagEvent({
         event: 'plan_verify',
         ok: false,
@@ -3739,6 +3777,9 @@ export class SessionManager implements ISessionManager {
       })
       if (!run) {
         // Availability flipped between the gate and here (policy resync).
+        // F2''：这条 skip 原本无 diag——真机 vivid-bronze 的「静默无核对」
+        // 正是它，诊断困难全因不可见。补 diag（outcome=unavailable）。
+        writeDiagEvent({ event: 'pre_deliver_verify', ok: false, outcome: 'unavailable', durationMs: 0, errorSummary: 'availability flipped between the gate and the dispatch (policy resync)' })
         respondSkipped('unavailable', 'the delegate base is not configured for this session')
         return
       }
@@ -5313,7 +5354,10 @@ export class SessionManager implements ISessionManager {
     if (existing) {
       // 审查低项：策略重新同步（卡 2 re-pin / 下发变更）后，既有协调器的
       // 策略引用必须跟着更新——旧策略的档位清单不再被复判使用。
-      if (existing.policy() !== policy) {
+      // F2''（真机实锤）：getAdminDelegatePolicy 每次从重解析的 config 返回
+      // 新对象——身份比较在任意 config 重写后必然失配，协调器被无谓销毁
+      // 重建。按值比较（policy 小，开销可忽略）。
+      if (JSON.stringify(existing.policy()) !== JSON.stringify(policy)) {
         this.delegateCoordinators.delete(managed.id)
       } else {
         return existing
@@ -5451,7 +5495,12 @@ export class SessionManager implements ISessionManager {
     const runtime = this.delegateCheckRuntimes.get(managed.id)
     if (!runtime || !TURN_RUNTIME_FLAGS.delegate) return undefined
     const policy = getAdminDelegatePolicy()
-    if (runtime.coordinator.policy() !== policy) return undefined
+    // F2'' 字段/身份双修（真机 vivid-bronze 实锤）：config 在 gate 与
+    // dispatch 之间被 touchLlmConnection 等重写后，getAdminDelegatePolicy
+    // 返回新对象——身份比较必然失配 → return undefined → respondSkipped
+    // （无 diag 无合成条目，「核对」行消失）。按值比较（policy 小，字符串化
+    // 开销可忽略）。
+    if (JSON.stringify(runtime.coordinator.policy()) !== JSON.stringify(policy)) return undefined
     const agent = managed.agent
     const parentToolUseId = `pre-deliver-check-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
     agent?.emitDelegateSubactivity?.({
@@ -22679,7 +22728,18 @@ export class SessionManager implements ISessionManager {
         // layer; until that's wanted, the alias display stays unresolved.
         // Shallow-copy: managed.messages[].toolInput must not alias the live
         // event object, so later in-place edits cannot corrupt the source event.
-        const toolInput = event.input ? { ...event.input } : event.input
+        // F2'（POO-534 真机 soft-raven line20 实锤）：字段对位——DTO 契约
+        // （protocol/dto.ts SessionEvent tool_start）的载荷字段是
+        // `toolInput`（enqueue 子活动链：delegate-coordinator、换脑合成、
+        // plan-verify 兜底都发它）；worker 转发的 core AgentEvent 用
+        // `input`。DTO 权威优先，SDK 形状兜底——缺了任一来源都不丢
+        // `toolInput.kind='pre_deliver_check'`（「核对」行的渲染依据）。
+        const dtoToolInput = (event as { toolInput?: Record<string, unknown> }).toolInput
+        const toolInput = dtoToolInput
+          ? { ...dtoToolInput }
+          : event.input
+            ? { ...event.input }
+            : event.input
 
         // Resolve tool display metadata (icon, displayName) for skills/sources
         // Only resolve when we have input (second event for SDK dual-event pattern)

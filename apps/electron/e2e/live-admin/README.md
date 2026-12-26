@@ -24,7 +24,7 @@ bun apps/electron/e2e/live-admin/launch.ts --fake-admin --instance 907 --evidenc
 bun apps/electron/e2e/live-admin/login.ts --account enterprise --instance 907 --evidence-dir <目录>
 ```
 
-真链路浏览器登录（POO-430，对真实地址实例全自动：headless Chrome 先用账号档案的密码在同源页面 `POST /api/auth/login`（头 `x-client: organization-console`）拿到 `organization_session` cookie，再打开客户端「复制登录链接」给的 authorizeUrl 出 consent 卡并点批准/拒绝；不需要短信。`--admin-origin` 必须与 launch 的 `--admin-url` 同源；账号读 `~/.polo-acceptance/accounts.json` 的 `--account-role` 档案，密码不进日志与结果 JSON。consent 卡账号标签默认「非空即放行」——displayName 与档案末四位不一致不再误报 `ACCOUNT_LABEL_MISMATCH`，结果 JSON 记 `account_label_check: accepted-non-matching` 与 `account_label`，stderr 有提示；`--strict-account-label` 恢复末四位严格断言。短信验证码模式（`--sms-bearer`）已预留未实现）：
+真链路浏览器登录（POO-430，对真实地址实例全自动：验收浏览器入口（`acceptance-browser.ts`，POO-547）起的 Chrome for Testing 先用账号档案的密码在同源页面 `POST /api/auth/login`（头 `x-client: organization-console`）拿到 `organization_session` cookie，再打开客户端「复制登录链接」给的 authorizeUrl 出 consent 卡并点批准/拒绝；不需要短信。证据目录的 `browser.json` 记本次浏览器（二进制/版本/bundle id/关闭方式与耗时；入口拒绝或启动失败时写 rejected 原因）。`--admin-origin` 必须与 launch 的 `--admin-url` 同源；账号读 `~/.polo-acceptance/accounts.json` 的 `--account-role` 档案，密码不进日志与结果 JSON。consent 卡账号标签默认「非空即放行」——displayName 与档案末四位不一致不再误报 `ACCOUNT_LABEL_MISMATCH`，结果 JSON 记 `account_label_check: accepted-non-matching` 与 `account_label`，stderr 有提示；`--strict-account-label` 恢复末四位严格断言。短信验证码模式（`--sms-bearer`）已预留未实现）：
 
 ```
 bun apps/electron/e2e/live-admin/browser-login-real.ts --instance 907 --evidence-dir <目录> --admin-origin https://staging.admin.z-h-ai.com --scenario approve --account-role enterprise
@@ -63,6 +63,7 @@ stub 复用生产分享服务的路由实现（`apps/public-api`）加进程内�
 | `--evidence-dir <目录>` | 证据目录；不能在工作树内；缺省也读环境变量 `POLO_ACCEPTANCE_EVIDENCE_DIR`（只对 launch 与 login 生效，stop 不读环境变量）；`login.ts` 必须给 |
 | `--debug-port <端口>` | 缺省 0（系统分配）；指定了且被占用就直接失败，不起进程 |
 | `--viewer-url <回环 origin>` | POO-432：分享服务地址覆盖，写入子进程环境 `POLO_AI_VIEWER_URL`。只接受 `http://127.0.0.1:<端口>`、`http://localhost:<端口>` 或 `http://[::1]:<端口>`（必带显式端口，不带路径/查询/锚点；非法值解析期即拒，退出 2）。仅未打包运行生效——打包客户端恒用生产常量 `app.polo.z-h-ai.com`，环境变量被忽略。`stop` 不接受该参数 |
+| `--seed-connectors` | POO-546：启动前把连接器身份夹具（`~/.polo-acceptance/connector-identities/`，可用环境变量 `POLO_ACCEPTANCE_CONNECTOR_IDENTITIES_DIR` 覆盖）合并播种进实例 `config/connectors/`，连接器「已连接」状态免扫码（夹具绑定验收账号与空间）。清空实例目录之前先完成预检与夹具账号记录解析（G4）：夹具目录缺失或没有平台带 `config/connectors` 报 `SEED_CONNECTORS_MISSING`、账号记录损坏报 `SEED_CONNECTORS_INVALID`，都退出 2 且实例目录原样保留。播种只带本平台的连接记录（记录里混着的其他平台行不进实例），多个平台提供同名账号记录时按 `space + connectorId` 并集合并，不后写覆盖先写。结果 JSON 带 `seeded_connectors` 字段。`stop` 不接受该参数 |
 | `stop --purge` | 收尾时删除整个实例目录 |
 
 退出码：0 成功；1 启动或登录失败（进程已清理）；2 用法错误。标准输出只有一个 JSON 结果对象，过程信息走标准错误（前缀 `[live-admin]`）。失败时字段是 `ok`、`code`、`message`、`hint`、`stderrTail`（客户端标准错误末 20 行，已脱敏）。

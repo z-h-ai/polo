@@ -152,6 +152,7 @@ export class CdpClient {
 /** 请求 /json/version 取浏览器级 webSocketDebuggerUrl。单次请求，重试交给调用方轮询。 */
 export async function fetchBrowserWsUrl(port: number, timeoutMs = 5000): Promise<string> {
   const response = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(timeoutMs) })
+  if (!response.ok) throw new CdpError(`/json/version HTTP ${response.status}`)
   const body = await response.json() as { webSocketDebuggerUrl?: string }
   if (!body.webSocketDebuggerUrl) throw new CdpError('/json/version 无 webSocketDebuggerUrl')
   return body.webSocketDebuggerUrl

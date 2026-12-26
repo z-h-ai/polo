@@ -302,6 +302,16 @@ describe('L4/FR-10 与 NP-21', () => {
 // 协调器自身路径（审查阻塞 3/7/8、中项 13/14 补测）
 // ============================================================================
 
+describe('脑子提示词纪律（终审 F2，smoke-final 实证）', () => {
+  it('系统提示词含一次成型/范围纪律/空收尾即失败条目', () => {
+    const { BRAIN_SYSTEM_PROMPT } = require('../delegate-coordinator.ts');
+    expect(BRAIN_SYSTEM_PROMPT).toContain('ONE pass');
+    expect(BRAIN_SYSTEM_PROMPT).toContain('Do NOT draft-then-polish');
+    expect(BRAIN_SYSTEM_PROMPT).toContain('1-2 sample files');
+    expect(BRAIN_SYSTEM_PROMPT).toContain('FAILED run');
+  });
+});
+
 describe('超时计时器（阻塞 8：超时结算发 delegate_cancel）', () => {
   it('maxRunMs 到点 → timed_out，controller.abort 已触发（signal 通道发取消）', async () => {
     const h = makeHarness({ params: { maxRunMs: 40 } });

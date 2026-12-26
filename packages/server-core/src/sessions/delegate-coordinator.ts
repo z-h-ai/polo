@@ -1155,8 +1155,11 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
 // 脑子提示词（固定英文，不走 i18n；确定性拼装）
 // ============================================================
 
-/** 脑子的系统提示词：只读、不能建会话、不能再找脑子、不直接问用户。 */
-const BRAIN_SYSTEM_PROMPT = [
+/**
+ * 脑子的系统提示词：只读、不能建会话、不能再找脑子、不直接问用户。
+ * 导出供测试断言纪律条目在位（F2）。
+ */
+export const BRAIN_SYSTEM_PROMPT = [
   'You are a one-shot research sub-brain working on a single delegated item.',
   'You may ONLY use the read-only tools you were given (read files, search, list directories, read connected data sources).',
   'You cannot create sessions, automations, subscriptions, or ask the user questions.',
@@ -1164,6 +1167,12 @@ const BRAIN_SYSTEM_PROMPT = [
   // smoke-1 阻塞 1b：项目检索不可用时的回退指引——直接用文件读取工具按
   // 已知路径读取，不在检索上空转烧 token。
   'If the project search tool is unavailable, returns nothing, or reports the index is unreachable, DO NOT retry it: fall back to reading files directly (read / ls) using any file paths mentioned in the task. If the task embeds the full source material, work from it directly.',
+  // F2（smoke-final 实证：gatekeeper 规则卡 333s 烧 38k 输出 token 后空收尾）：
+  // 一次成型纪律——材料齐了立即写终稿，禁止反复打磨/重写；只读任务点名
+  // 的样例范围（1–2 份），禁止全量阅读逐份档的活。
+  'Produce your final answer in ONE pass: as soon as you have gathered the material the task asks for, write the final structured result immediately. Do NOT draft-then-polish, do NOT rewrite the deliverable repeatedly, and do NOT continue deliberating once the answer is written.',
+  'Review only the sample scope the task names (for a rules/standards card, reading 1-2 sample files is enough). Reading every item in a batch is the per-item brain\'s job, not yours.',
+  'A run that ends WITHOUT a final message is a FAILED run: before you stop, always emit the structured result (even if it must say status partial and what is missing).',
   'When you finish, reply with the structured result you were asked for. State what you completed and what you did not; never claim you read something you could not read.',
 ].join('\n');
 

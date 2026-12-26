@@ -3,7 +3,8 @@
 // 默认「非空即放行」，--strict-account-label 恢复严格断言）。
 // POO-544 补 open-external 录制断言的纯逻辑：readOpenExternalRecords 解析、
 // approve 记录匹配、deny 恰 1 条收尾断言。
-// 不起实例、不开 Chrome：只测 journey 用来决策的纯函数。
+// POO-547 补 browser.json 证据组装（入口起的 Chrome for Testing 与关闭回执）的形状钉。
+// 不起实例、不开浏览器：只测 journey 用来决策的纯函数。
 
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -13,6 +14,8 @@ import { describe, expect, it } from 'bun:test'
 import { readOpenExternalRecords } from './launch.ts'
 import {
   accountLabelMatchesIdentifier,
+  acceptanceBrowserStartOptions,
+  buildBrowserEvidence,
   checkDenyOpenExternalRecord,
   clipboardAuthorizeUrl,
   decideAccountLabel,
@@ -170,5 +173,50 @@ describe('openExternalRecorded 与 deny 增量恰 1 条断言（POO-544）', () 
     const mismatch = checkDenyOpenExternalRecord([record(otherFlowUrl)], authorizeUrl, 0)
     expect(mismatch.ok).toBe(false)
     if (!mismatch.ok) expect(mismatch.reason).toContain('URL 一致 0 条')
+  })
+})
+
+describe('buildBrowserEvidence（browser.json 证据，POO-547）', () => {
+  it('形状：二进制/版本/bundle id/关闭方式与耗时/退出与否/归属记录路径', () => {
+    const evidence = buildBrowserEvidence(
+      {
+        binary: '/Users/x/Library/Caches/polo-acceptance/chrome-for-testing/159.0.8154.112/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing',
+        version: '159.0.8154.112',
+        bundleId: 'com.google.chrome.for.testing',
+        recordPath: '/tmp/polo-acceptance-browser-abc.json',
+      },
+      { via: 'browser-close', elapsed_ms: 812, exited: true },
+    )
+    expect(evidence).toEqual({
+      binary: '/Users/x/Library/Caches/polo-acceptance/chrome-for-testing/159.0.8154.112/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing',
+      version: '159.0.8154.112',
+      bundle_id: 'com.google.chrome.for.testing',
+      close_via: 'browser-close',
+      close_elapsed_ms: 812,
+      exited: true,
+      record_path: '/tmp/polo-acceptance-browser-abc.json',
+    })
+  })
+
+  it('升级关闭（sigkill）也如实记录', () => {
+    const evidence = buildBrowserEvidence(
+      { binary: '/bin/x', version: '1', bundleId: 'com.google.chrome.for.testing', recordPath: '/tmp/r.json' },
+      { via: 'sigkill', elapsed_ms: 15300, exited: false },
+    )
+    expect(evidence.close_via).toBe('sigkill')
+    expect(evidence.exited).toBe(false)
+  })
+})
+
+describe('acceptanceBrowserStartOptions（传给验收浏览器入口的启动参数，POO-547）', () => {
+  it('进程内调用带 ownerPid=本进程：启动方退出后下一次 sweep 立刻收', () => {
+    const options = acceptanceBrowserStartOptions(0)
+    expect(options.ownerPid).toBe(process.pid)
+    expect(options.extraArgs).toEqual(['--disable-gpu'])
+  })
+
+  it('固定调试端口原样透传给入口', () => {
+    expect(acceptanceBrowserStartOptions(9222).port).toBe(9222)
+    expect(acceptanceBrowserStartOptions(0).port).toBe(0)
   })
 })

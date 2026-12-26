@@ -40,8 +40,10 @@ export const DELEGATE_RUNTIME_DEFAULTS = {
   relativeBudgetFloorTokens: 20_000,
   /** 单价表缺失时的绝对上限（token）。 */
   absoluteBudgetTokens: 1_500_000,
-  /** 单个脑子的在途预估（token）。 */
-  perBrainReserveTokens: 34_000,
+  /** 单个脑子的在途预估（token）。终审后 smoke-final 实证校正：gatekeeper
+   *  档 max 思考规则卡脑子实际烧 80,541 total（38,095 输出）——34k 偏小
+   *  2.4 倍，按 81k 校准（覆盖实测值，BD-11：真机数据出处）。 */
+  perBrainReserveTokens: 81_000,
   /** 复核轮数（Q5 定案）。 */
   verifyRounds: 2,
   /** 一批的上限（BD-12）。 */

@@ -83,7 +83,7 @@ import { DelegateRunner } from './delegate-run.ts';
 import { DELEGATE_PROJECT_CONTEXT_TOOLS, DELEGATE_CONNECTOR_TOOLS } from '../../shared/src/agent/delegate/toolset.ts';
 import { BATCH_DELEGATE_NUDGE_TEXT, judgeBatchDelegateNudge } from '../../shared/src/agent/delegate/batch-nudge.ts';
 import { resolveDelegateRuntimeParams } from '../../shared/src/agent/delegate/runtime-params.ts';
-import { createTurnOutputState, noteSuccessfulRead, noteSuccessfulWrite, substantialOutputMet, type TurnOutputState } from '../../shared/src/agent/delegate/turn-output.ts';
+import { createTurnOutputState, delegateSettlementDelivered, noteReadishObservation, noteSuccessfulWrite, substantialOutputMet, type TurnOutputState } from '../../shared/src/agent/delegate/turn-output.ts';
 import { unwrapUseToolInvocation } from '@polo-ai/session-tools-core';
 import {
   buildCustomEndpointModelDef,
@@ -598,20 +598,28 @@ function bareObservedToolName(toolName: string): string {
  *    acceptance observation);
  *  - read paths = SUCCESSFUL `Read` calls only (directory tools' arguments
  *    do not count — 阻塞 1/建议 13 口径), strings normalized;
- *  - `delegate` marks on ANY outcome, `generate_app` on success only.
+ *  - `delegate` marks on DELIVERED settlements only (F1: the settlement rides
+ *    in-band on the same result with isError=false — no_output / cancelled /
+ *    timed_out / errored calls must keep the 出场① nudge armed);
+ *  - `generate_app` on success only.
  */
-function noteTurnToolObservation(sdkToolName: string, inputObj: Record<string, unknown>, isError: boolean): void {
+function noteTurnToolObservation(sdkToolName: string, inputObj: Record<string, unknown>, isError: boolean, resultText?: string): void {
   const bareName = bareObservedToolName(sdkToolName);
   if (bareName === 'use_tool') {
     // A use_tool dispatch: observe the INNER tool with its unwrapped args.
     const unwrapped = unwrapUseToolInvocation(inputObj, bare => true);
     if (unwrapped.ok) {
-      noteTurnToolObservation(bareObservedToolName(unwrapped.bareName), unwrapped.args, isError);
+      noteTurnToolObservation(bareObservedToolName(unwrapped.bareName), unwrapped.args, isError, resultText);
     }
     return;
   }
   if (bareName === 'delegate') {
-    turnTracking.delegateCalled = true;
+    // F1（真机 coral-thunder）: only a delegate that DELIVERED counts as
+    // called. The failed gatekeeper set this flag unconditionally and
+    // silenced the batch hint for the WHOLE turn — the main agent self-read
+    // all 12 contracts. An errored call or a no_output/cancelled/timed_out
+    // settlement leaves the nudge armed.
+    turnTracking.delegateCalled = isError ? false : delegateSettlementDelivered(resultText);
     return;
   }
   if (bareName === 'generate_app') {
@@ -620,7 +628,7 @@ function noteTurnToolObservation(sdkToolName: string, inputObj: Record<string, u
   }
   if (isError) return;
   noteSuccessfulWrite(turnTracking, bareName, inputObj);
-  noteSuccessfulRead(turnTracking, bareName, inputObj);
+  noteReadishObservation(turnTracking, bareName, inputObj);
 }
 
 /** Whether the delegate tool is REALLY registered this session (the Pi session set carries the `mcp__session__` prefix). */
@@ -632,8 +640,10 @@ function delegateRegisteredForSession(): boolean {
  * The 出场① nudge (plan §3.6): evaluated on a SUCCESSFUL read result —
  * the moment the model has demonstrated batch reading. All judgment inputs
  * come from THIS turn's tracker; fires at most once per turn (alreadyNudged),
- * never after a `delegate` call, never without the tool REALLY registered
- * (阻塞 1: the registered name carries the session prefix).
+ * never after a DELIVERED `delegate` settlement (F1: a failed one —
+ * no_output/cancelled/timed_out/errored — keeps the nudge armed), never
+ * without the tool REALLY registered (阻塞 1: the registered name carries
+ * the session prefix).
  */
 function maybeBatchDelegateNudge(sdkToolName: string): string | undefined {
   if (bareObservedToolName(sdkToolName) !== 'Read') return undefined;
@@ -1520,17 +1530,19 @@ function wrapSingleTool(tool: ToolDefinition<any, any>): ToolDefinition<any, any
     // POO-534: feed the per-turn output tracker (written/read paths,
     // delegate & generate_app marks) — observation only, the result is
     // untouched here. Runs for EVERY tool result, all execution policies.
-    {
-      const detailsForTracking = result.details as { isError?: unknown } | null | undefined;
-      noteTurnToolObservation(sdkToolName, inputObj, detailsForTracking?.isError === true);
-    }
-
-    // --- Post-execute: large response summarization ---
-
+    // F1: the delegate branch needs the result TEXT (the settlement rides
+    // in-band with isError=false), so the text joins BEFORE the observation.
     const resultText = result.content
       .filter((c): c is PiTextContent => c.type === 'text')
       .map(c => c.text)
       .join('');
+
+    {
+      const detailsForTracking = result.details as { isError?: unknown } | null | undefined;
+      noteTurnToolObservation(sdkToolName, inputObj, detailsForTracking?.isError === true, resultText);
+    }
+
+    // --- Post-execute: large response summarization ---
 
     // Source the active model's contextWindow each call so the threshold
     // tracks set_model mid-session, not the model that was active at session
