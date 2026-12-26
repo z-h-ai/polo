@@ -173,7 +173,7 @@ function makeApi(options: { gates?: { inline: boolean; canvas: boolean } } = {})
         return state.gates
       },
       getToolIconMappings: async () => [{ iconDataUrl: 'data:image/png;base64,x', displayName: 'read', commands: ['read'] }],
-      getHomeDir: async () => '/tmp/home',
+      getToolIconConfigPath: async () => '/tmp/polo-config/tool-icons/tool-icons.json',
     },
   })
   return { state, calls }

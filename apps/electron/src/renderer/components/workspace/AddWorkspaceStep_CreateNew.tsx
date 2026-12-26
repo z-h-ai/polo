@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react"
+import { useState, useEffect, useCallback, useRef } from "react"
 import { useTranslation } from "react-i18next"
 import { ArrowLeft } from "lucide-react"
 import { cn } from "@/lib/utils"
@@ -23,7 +23,8 @@ interface AddWorkspaceStep_CreateNewProps {
  *
  * Fields:
  * - Workspace name (required)
- * - Location: Default (~/.polo-ai/workspaces/) or Custom
+ * - Location: Default (a workspaces/ folder under the config dir — the final
+ *   path comes from the backend's checkWorkspaceSlug, POO-551) or Custom
  */
 export function AddWorkspaceStep_CreateNew({
   onBack,
@@ -34,19 +35,20 @@ export function AddWorkspaceStep_CreateNew({
   const [name, setName] = useState('')
   const [locationOption, setLocationOption] = useState<LocationOption>('default')
   const [customPath, setCustomPath] = useState<string | null>(null)
-  const [homeDir, setHomeDir] = useState('')
+  // 默认位置的最终路径由后端（checkWorkspaceSlug）给出，跟随配置目录（POO-551）。
+  // 只在「当前 slug 已校验通过」时有效：slug 变了、校验还没回来时视为还没有。
+  const [validatedSlugPath, setValidatedSlugPath] = useState<{ slug: string; path: string } | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [isValidating, setIsValidating] = useState(false)
 
-  // Get home directory on mount
-  useEffect(() => {
-    window.electronAPI.getHomeDir().then(setHomeDir)
-  }, [])
-
   const slug = slugify(name)
-  const defaultBasePath = homeDir ? `${homeDir}/.polo-ai/workspaces` : null
+
+  // 防抖校验的响应回来时 slug 可能又变了：用它挡住过期响应，不沿用上一个 slug 的路径。
+  const latestSlugRef = useRef(slug)
+  latestSlugRef.current = slug
+
   const finalPath = locationOption === 'default'
-    ? (defaultBasePath && slug ? `${defaultBasePath}/${slug}` : null)
+    ? (validatedSlugPath && validatedSlugPath.slug === slug && validatedSlugPath.path ? validatedSlugPath.path : null)
     : customPath && slug
       ? `${customPath}/${slug}`
       : null
@@ -55,6 +57,7 @@ export function AddWorkspaceStep_CreateNew({
   useEffect(() => {
     if (!slug) {
       setError(null)
+      setValidatedSlugPath(null)
       return
     }
 
@@ -62,15 +65,18 @@ export function AddWorkspaceStep_CreateNew({
       setIsValidating(true)
       try {
         const result = await window.electronAPI.checkWorkspaceSlug(slug)
+        if (latestSlugRef.current !== slug) return
         if (result.exists) {
           setError(`A workspace named "${slug}" already exists`)
+          setValidatedSlugPath(null)
         } else {
           setError(null)
+          setValidatedSlugPath({ slug, path: result.path })
         }
       } catch (err) {
         console.error('Failed to validate workspace slug:', err)
       } finally {
-        setIsValidating(false)
+        if (latestSlugRef.current === slug) setIsValidating(false)
       }
     }
 

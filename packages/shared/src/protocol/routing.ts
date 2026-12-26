@@ -948,6 +948,7 @@ export const REMOTE_ELIGIBLE_CHANNELS = new Set<string>([
 
   // toolIcons — workspace config
   RPC_CHANNELS.toolIcons.GET_MAPPINGS,
+  RPC_CHANNELS.toolIcons.GET_CONFIG_PATH,
 
   // logo — workspace config
   RPC_CHANNELS.logo.GET_URL,

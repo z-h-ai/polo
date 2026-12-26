@@ -156,7 +156,7 @@ function makeApi(options: { input?: Partial<Pick<HarnessState, 'autoCapitalisati
         return state.gates
       },
       getToolIconMappings: async () => [],
-      getHomeDir: async () => '/tmp/home',
+      getToolIconConfigPath: async () => '/tmp/polo-config/tool-icons/tool-icons.json',
     },
   })
   return { state, calls }

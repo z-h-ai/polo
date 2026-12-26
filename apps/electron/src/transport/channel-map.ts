@@ -625,6 +625,8 @@ export const CHANNEL_MAP = {
 
   // Tool icon mappings
   getToolIconMappings: invoke(RPC_CHANNELS.toolIcons.GET_MAPPINGS),
+  // Real tool-icons.json path (resolved backend-side; follows the config dir, POO-551)
+  getToolIconConfigPath: invoke(RPC_CHANNELS.toolIcons.GET_CONFIG_PATH),
 
   // Workspace images
   readWorkspaceImage: invoke(RPC_CHANNELS.workspace.READ_IMAGE),

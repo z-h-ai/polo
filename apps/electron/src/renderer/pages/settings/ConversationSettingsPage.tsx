@@ -112,12 +112,13 @@ function ToolIconsSection({ t }: { t: TFunction }) {
     const load = async () => {
       if (!window.electronAPI) return
       try {
-        const [mappings, homeDir] = await Promise.all([
+        // POO-551: the real path comes from the backend (follows the config dir).
+        const [mappings, configPath] = await Promise.all([
           window.electronAPI.getToolIconMappings(),
-          window.electronAPI.getHomeDir(),
+          window.electronAPI.getToolIconConfigPath(),
         ])
         setToolIcons(mappings)
-        setToolIconsJsonPath(`${homeDir}/.polo-ai/tool-icons/tool-icons.json`)
+        setToolIconsJsonPath(configPath)
       } catch (error) {
         console.error('Failed to load tool icon mappings:', error)
       }

@@ -92,7 +92,7 @@ function resetApi(): void {
     loadPresetThemes: async () => [],
     getAllWorkspaceThemes: async () => ({}),
     getToolIconMappings: async () => [],
-    getHomeDir: async () => '/home/test',
+    getToolIconConfigPath: async () => '/tmp/polo-config/tool-icons/tool-icons.json',
     // Zoom contract
     getUiZoomLevel: async () => zoomGetAnswer,
     setUiZoomLevel: async (level: number) => {

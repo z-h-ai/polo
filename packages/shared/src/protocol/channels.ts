@@ -780,6 +780,8 @@ export const RPC_CHANNELS = {
   },
   toolIcons: {
     GET_MAPPINGS: 'toolIcons:getMappings',
+    /** POO-551: the real tool-icons.json path, resolved backend-side so it follows the config dir. */
+    GET_CONFIG_PATH: 'toolIcons:getConfigPath',
   },
   logo: {
     GET_URL: 'logo:getUrl',
