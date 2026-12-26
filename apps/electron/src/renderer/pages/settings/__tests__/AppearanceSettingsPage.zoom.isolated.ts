@@ -63,13 +63,21 @@ mock.module('@/components/ui/scroll-area', () => ({
 mock.module('@/components/ui/HeaderMenu', () => ({
   HeaderMenu: () => null,
 }))
+// EditPopover records its props instead of rendering: the POO-551 review
+// assertions need to see which config path the edit entry received.
+const editPopoverProps: Array<Record<string, unknown>> = []
 mock.module('@/components/ui/EditPopover', () => ({
-  EditPopover: () => null,
+  EditPopover: (props: Record<string, unknown>) => { editPopoverProps.push(props); return null },
   EditButton: () => null,
   getEditConfig: () => ({}),
 }))
 mock.module('@/components/info/Info_DataTable', () => ({
-  Info_DataTable: () => null,
+  // Plain counter div so the POO-551 review assertions can see whether the
+  // tool-icon table rendered (and with how many mappings).
+  Info_DataTable: (props: { data?: unknown[] }) => {
+    const { createElement } = require('react')
+    return createElement('div', { 'data-testid': 'tool-icons-table', 'data-count': String(props.data?.length ?? 0) })
+  },
   SortableHeader: () => null,
 }))
 mock.module('@/components/info/Info_Badge', () => ({
@@ -82,17 +90,26 @@ const zoomSets: number[] = []
 let zoomGetAnswer: number | null = null
 let failZoomSets = false
 let zoomChangeListeners: Array<(level: number) => void> = []
+// POO-551 review: tool-icon channel knobs — mappings handed to the table and
+// whether the config-path channel rejects (legacy server, CHANNEL_NOT_FOUND).
+let toolIconMappings: Array<Record<string, unknown>> = []
+let failToolIconConfigPath = false
 
 function resetApi(): void {
   zoomSets.length = 0
   failZoomSets = false
   zoomChangeListeners = []
+  toolIconMappings = []
+  failToolIconConfigPath = false
   Object.assign(electronApi, {
     // Appearance page mounts load preset themes / workspace themes / tool icons.
     loadPresetThemes: async () => [],
     getAllWorkspaceThemes: async () => ({}),
-    getToolIconMappings: async () => [],
-    getToolIconConfigPath: async () => '/tmp/polo-config/tool-icons/tool-icons.json',
+    getToolIconMappings: async () => toolIconMappings,
+    getToolIconConfigPath: async () => {
+      if (failToolIconConfigPath) throw new Error('CHANNEL_NOT_FOUND')
+      return '/tmp/polo-config/tool-icons/tool-icons.json'
+    },
     // Zoom contract
     getUiZoomLevel: async () => zoomGetAnswer,
     setUiZoomLevel: async (level: number) => {
@@ -148,6 +165,7 @@ beforeEach(() => {
   themeValue = themeDefaults()
   resetApi()
   shellWorkspaces.length = 0
+  editPopoverProps.length = 0
   setSpaceKind('enterprise')
   getDefaultStore().set(uiZoomLevelAtom, null)
   toasts.length = 0
@@ -279,5 +297,30 @@ describe('AppearanceSettingsPage · POO-391 U4 dark-only notice', () => {
     renderPage()
     await screen.findByTestId('appearance-ui-size')
     expect(screen.queryByTestId('appearance-dark-only-notice')).toBeNull()
+  })
+})
+
+describe('AppearanceSettingsPage · POO-551 review tool-icon channels', () => {
+  it('a failed config-path channel keeps the tool-icon table and only hides the edit entry', async () => {
+    // The path channel is remote-eligible: a legacy server rejects it with
+    // CHANNEL_NOT_FOUND. The mappings (local channel) must still land.
+    setSpaceKind(null)
+    toolIconMappings = [{ iconDataUrl: 'data:image/png;base64,x', displayName: 'read', commands: ['read'] }]
+    failToolIconConfigPath = true
+    renderPage()
+    await screen.findByTestId('appearance-ui-size')
+
+    await waitFor(() => expect(screen.getByTestId('tool-icons-table').getAttribute('data-count')).toBe('1'))
+    expect(editPopoverProps).toEqual([])
+  })
+
+  it('the edit entry receives the backend-returned config path', async () => {
+    setSpaceKind(null)
+    renderPage()
+    await screen.findByTestId('appearance-ui-size')
+
+    await waitFor(() => expect(editPopoverProps.length).toBeGreaterThan(0))
+    const secondaryAction = editPopoverProps[0]!.secondaryAction as { filePath: string }
+    expect(secondaryAction.filePath).toBe('/tmp/polo-config/tool-icons/tool-icons.json')
   })
 })

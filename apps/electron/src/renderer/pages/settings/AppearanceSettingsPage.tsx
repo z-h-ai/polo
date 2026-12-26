@@ -245,16 +245,22 @@ export default function AppearanceSettingsPage() {
   useEffect(() => {
     const load = async () => {
       if (!window.electronAPI) return
+      // POO-551 review: the two channels fail independently. Mappings ride a
+      // local channel and must keep filling the table; the config path is
+      // remote-eligible, so a legacy server can reject it (CHANNEL_NOT_FOUND)
+      // — a path failure only hides the edit entry, never empties the table.
       try {
-        // POO-551: the real path comes from the backend (follows the config dir).
-        const [mappings, configPath] = await Promise.all([
-          window.electronAPI.getToolIconMappings(),
-          window.electronAPI.getToolIconConfigPath(),
-        ])
+        const mappings = await window.electronAPI.getToolIconMappings()
         setToolIcons(mappings)
-        setToolIconsJsonPath(configPath)
       } catch (error) {
         console.error('Failed to load tool icon mappings:', error)
+      }
+      try {
+        // POO-551: the real path comes from the backend (follows the config dir).
+        setToolIconsJsonPath(await window.electronAPI.getToolIconConfigPath())
+      } catch (error) {
+        console.warn('Failed to resolve the tool icon config path:', error)
+        setToolIconsJsonPath(null)
       }
     }
     load()

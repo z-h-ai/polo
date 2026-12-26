@@ -864,6 +864,7 @@ async function main(): Promise<number> {
       case 'loadPresetThemes': return []
       case 'getAllWorkspaceThemes': return {}
       case 'getToolIconMappings': return []
+      case 'getToolIconConfigPath': return '/tmp/polo-fixture-config/tool-icons/tool-icons.json'
       case 'getNotificationsEnabled': return false
       case 'getKeepAwakeWhileRunning': return false
       case 'getSession':
