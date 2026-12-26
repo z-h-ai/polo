@@ -41,6 +41,7 @@
 import {
   normalizeDelegateCapability,
   parseDelegateToolInput,
+  pinDelegateCapabilityToMode,
   type DelegateCapability,
   type DelegateRunRequest,
   type DelegateStatus,
@@ -64,6 +65,7 @@ import {
 } from '@polo-ai/shared/agent/delegate/log';
 import type { ResolvedDelegatePolicy } from '@polo-ai/shared/admin/delegate-policy';
 import { DELEGATE_RUNTIME_DEFAULTS, type DelegateRuntimeParams } from '@polo-ai/shared/agent/delegate/runtime-params';
+import { brainToolDisclosureLine, grantedSurfaceForCapability } from '@polo-ai/shared/agent/delegate/brain-prompt';
 
 // ============================================================
 // 类型
@@ -168,8 +170,6 @@ export interface DelegateCoordinator {
   policy(): ResolvedDelegatePolicy | undefined;
   /** 在途数量。 */
   inFlightCount(): number;
-  /** POO-553：花费闸已撤——恒放行（保留接口形状，核对编排的调用点不变）。 */
-  checkBudgetGate(): { allowed: true };
   /** POO-534：直写一条内部记录（核对话确行 / 跳过行——append-only）。 */
   appendLogEntry(entry: DelegateLogEntry): void;
 }
@@ -566,9 +566,13 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
       const logKind = ctx.logKind ?? 'delegate';
       // POO-553 第二裁定：工具面档位随输入归一（contract 层已缺省 'read'）；
       // 核对脑子（出场②）强制 'read'——裁判无笔，不接受调用方覆盖。
+      // POO-553 审查修复（owner 裁决）：受限权限模式钉档——safe/ask 一律
+      // 钉 'read'，allow-all 照请求（只紧不松）。delegate 注册面的
+      // readOnly:true / safeMode:'allow' 旗标保持不动：受限模式的写/命令
+      // 面语义由这里承担。
       const effectiveCapability: DelegateCapability = logKind === 'pre_deliver_check'
         ? 'read'
-        : normalizeDelegateCapability(input.capability);
+        : pinDelegateCapabilityToMode(normalizeDelegateCapability(input.capability), ctx.permissionMode);
 
       // 2. 批次上限（BD-12；POO-553 后保留的唯一数量上限）。
       if (input.item && (input.item.total > params.maxItemsPerBatch || input.item.index > input.item.total)) {
@@ -844,11 +848,6 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
 
     policy: () => deps.policy,
 
-    checkBudgetGate(): { allowed: true } {
-      // POO-553：花费闸已撤——恒放行（核对编排的活读调用点保持不变）。
-      return { allowed: true };
-    },
-
     appendLogEntry(entry: DelegateLogEntry): void {
       // POO-534：核对话确行 / 跳过行（append-only 的关联记录）。
       deps.appendLog(entry);
@@ -863,15 +862,13 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
 /**
  * 脑子的系统提示词（按档位装配）：不能建会话、不能再找脑子、不直接问
  * 用户；工具面纪律随 capability——read（缺省）只读，write 可改工作区内
- * 文件，bash 再加命令（POO-553 第二裁定）。BRAIN_SYSTEM_PROMPT 保留为
+ * 文件，bash 再加命令（POO-553 第二裁定）。声明句的单一来源是 shared 的
+ * brainToolDisclosureLine（worker 侧 app-sandbox 降级时按实际授予面改写
+ * 同一句——POO-553 审查修复：降级不静默）。BRAIN_SYSTEM_PROMPT 保留为
  * read 档的形状（导出供测试断言纪律条目在位，F2）。
  */
 export function buildBrainSystemPrompt(capability: DelegateCapability): string {
-  const toolLine = capability === 'read'
-    ? 'You may ONLY use the read-only tools you were given (read files, search, list directories, read connected data sources).'
-    : capability === 'write'
-      ? 'Use ONLY the tools you were given (read files, search, list directories, read connected data sources, and edit/write files). Write access is fenced to the working directory: paths outside it are denied — report the boundary instead of retrying.'
-      : 'Use ONLY the tools you were given (read files, search, list directories, read connected data sources, edit/write files, and shell commands). Write access is fenced to the working directory: paths outside it are denied — report the boundary instead of retrying. Shell commands run with the working directory as their cwd.';
+  const toolLine = brainToolDisclosureLine(grantedSurfaceForCapability(capability));
   return [
     'You are a one-shot research sub-brain working on a single delegated item.',
     toolLine,

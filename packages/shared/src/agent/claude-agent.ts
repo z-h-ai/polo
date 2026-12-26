@@ -61,6 +61,7 @@ import type {
   DelegateToolResult,
 } from './delegate/contract.ts';
 import { delegateProxyToolName } from './delegate/toolset.ts';
+import { guardBrainBashCommand } from './delegate/brain-bash-guard.ts';
 import { SESSION_TOOL_REGISTRY, type SessionToolContext } from '@polo-ai/session-tools-core';
 import {
   getLastPlanFilePath,
@@ -4265,32 +4266,63 @@ This is a branched conversation. All prior messages in this conversation are par
         // 物）；放行时把校验后的绝对路径写回参数（审查阻塞 1：SDK 先
         // trim 再展开 `~`，校验串必须等于执行串）。POO-553 第二裁定：
         // write/bash 档的 Edit/Write 走同一围栏（matcher 随档位扩）。
+        // POO-553 审查修复（owner 裁决）：Bash 不进文件围栏 matcher（围
+        // 栏只约束文件工具），脑内 bash 有自己的非交互权限面 hook——灾难
+        // 命令判定命中即拒（脑子无 UI，需确认即拒）＋凭据清洗经
+        // updatedInput 注入（与 Pi 通道 guardBrainBashCommand 同一份实现）。
         hooks: {
-          PreToolUse: [{
-            matcher: [...sdkBrainToolsForCapability(request.capability ?? 'read')]
-              .filter((name) => name !== 'Bash')
-              .join('|'),
-            hooks: [async (hookInput) => {
-              if (hookInput.hook_event_name !== 'PreToolUse') return { continue: true };
-              const verdict = guardDelegateBrainReadPath(
-                hookInput.tool_name,
-                (hookInput.tool_input ?? {}) as Record<string, unknown>,
-                brainCwd,
-                request.capability ?? 'read',
-              );
-              if (verdict.deny) return blockWithReason(verdict.deny);
-              if (verdict.updatedInput) {
-                return {
-                  continue: true,
-                  hookSpecificOutput: {
-                    hookEventName: 'PreToolUse' as const,
-                    updatedInput: verdict.updatedInput,
-                  },
-                };
-              }
-              return { continue: true };
-            }],
-          }],
+          PreToolUse: [
+            {
+              matcher: [...sdkBrainToolsForCapability(request.capability ?? 'read')]
+                .filter((name) => name !== 'Bash')
+                .join('|'),
+              hooks: [async (hookInput) => {
+                if (hookInput.hook_event_name !== 'PreToolUse') return { continue: true };
+                const verdict = guardDelegateBrainReadPath(
+                  hookInput.tool_name,
+                  (hookInput.tool_input ?? {}) as Record<string, unknown>,
+                  brainCwd,
+                  request.capability ?? 'read',
+                );
+                if (verdict.deny) return blockWithReason(verdict.deny);
+                if (verdict.updatedInput) {
+                  return {
+                    continue: true,
+                    hookSpecificOutput: {
+                      hookEventName: 'PreToolUse' as const,
+                      updatedInput: verdict.updatedInput,
+                    },
+                  };
+                }
+                return { continue: true };
+              }],
+            },
+            ...(request.capability === 'bash' ? [{
+              matcher: 'Bash',
+              hooks: [async (hookInput: import('@anthropic-ai/claude-agent-sdk').HookInput) => {
+                if (hookInput.hook_event_name !== 'PreToolUse') return { continue: true };
+                const toolInput = (hookInput.tool_input ?? {}) as Record<string, unknown>;
+                const command = typeof toolInput.command === 'string' ? toolInput.command : '';
+                const verdict = guardBrainBashCommand(
+                  command,
+                  brainCwd,
+                  // 与主会话 Bash 的清洗开关同源（invocation 作用域的凭据隔离）。
+                  this.sessionStorage?.owner === 'cli',
+                );
+                if (verdict.deny) return blockWithReason(verdict.deny);
+                if (verdict.scrubbedCommand !== undefined) {
+                  return {
+                    continue: true,
+                    hookSpecificOutput: {
+                      hookEventName: 'PreToolUse' as const,
+                      updatedInput: { ...toolInput, command: verdict.scrubbedCommand },
+                    },
+                  };
+                }
+                return { continue: true };
+              }],
+            }] : []),
+          ],
         },
         ...(request.outputSchema ? {
           outputFormat: { type: 'json_schema' as const, schema: request.outputSchema },

@@ -22,10 +22,11 @@
  * scripts/test-lane-heavy.txt (serial, 60s per-test timeout lane).
  */
 import { expect, test } from 'bun:test'
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { brainToolDisclosureLine } from '../../../shared/src/agent/delegate/brain-prompt.ts'
 
 const SERVER = join(import.meta.dir, '..', 'session-server.ts')
 
@@ -595,15 +596,20 @@ test('W-CAPABILITY (POO-553 第二裁定): the brain tool surface follows reques
     io.send(delegateRunMessage({ id: 'delegate-cap-write', request: { prompt: 'p-write', systemPrompt: 'b', tier: 'runner', modelId: 'delegate-brain-model', capability: 'write' } }))
     const r2 = await io.waitFor(m => m.type === 'delegate_result' && m.id === 'delegate-cap-write', 30_000)
     expect(r2.result.status).toBe('completed')
+    // capability 'bash'：write 全集 + bash。
+    io.send(delegateRunMessage({ id: 'delegate-cap-bash', request: { prompt: 'p-bash', systemPrompt: 'b', tier: 'runner', modelId: 'delegate-brain-model', capability: 'bash' } }))
+    const r3 = await io.waitFor(m => m.type === 'delegate_result' && m.id === 'delegate-cap-bash', 30_000)
+    expect(r3.result.status).toBe('completed')
 
-    expect(brainToolSets.length).toBe(2)
-    const [readTools, writeTools] = brainToolSets
+    expect(brainToolSets.length).toBe(3)
+    const [readTools, writeTools, bashTools] = brainToolSets
     expect(readTools).toEqual(expect.arrayContaining(['read', 'grep', 'find', 'ls']))
     expect(readTools).not.toContain('edit')
     expect(readTools).not.toContain('write')
     expect(readTools).not.toContain('bash')
     expect(writeTools).toEqual(expect.arrayContaining(['read', 'grep', 'find', 'ls', 'edit', 'write']))
     expect(writeTools).not.toContain('bash')
+    expect(bashTools).toEqual(expect.arrayContaining(['read', 'grep', 'find', 'ls', 'edit', 'write', 'bash']))
   })
 }, 60_000)
 
@@ -683,24 +689,25 @@ test('W-FENCE-FORMS: ~ and @ path forms are denied on read/grep/find/ls (blocked
 
 test('W-FENCE-WRITE (POO-553 第二裁定): the write capability keeps the file fence — outside writes are denied', async () => {
   let brainRounds = 0
+  // 断言在测试体内做（fetch 回调里抛 expect 会变成游离 rejection，归因错乱
+  // ——审查 P2-10）；本轮工具消息文本按到达次序存这里。
+  const toolTexts: string[] = []
   await withDelegateWorker({
     upstream: ({ body }) => {
       const isBrain = (body.tools ?? []).some((t: any) => String(t?.function?.name ?? t?.name) === 'write')
       if (isBrain) {
         brainRounds += 1
         if (brainRounds === 1) {
-          // capability 'write' 的脑子请求写界外文件（~ 展开形式 → 界外落点）。
+          // capability 'write' 的脑子请求写界外文件（绝对路径落在围栏界外）。
           let out = chunk({ role: 'assistant', tool_calls: [] }, null)
           out += chunk({ tool_calls: [{ index: 0, id: 'call-outside-write', type: 'function', function: { name: 'write', arguments: '' } }] }, null)
           out += chunk({ tool_calls: [{ index: 0, function: { arguments: JSON.stringify({ path: '/tmp/outside-fence.txt', content: 'nope' }) } }] }, null)
           out += chunk({}, 'tool_calls', usage(90)) + 'data: [DONE]\n\n'
           return new Response(out, { status: 200, headers: { 'content-type': 'text/event-stream' } })
         }
-        // 第二轮：写工具的消息带围栏拒绝标记——界外写照拒（校验串＝执行串）。
+        // 第二轮：把工具消息带回去，断言在测试体内做。
         const toolMessages = (body.messages as Array<{ role: string; content: unknown }>).filter(m => m.role === 'tool')
-        const text = JSON.stringify(toolMessages)
-        expect(text).toContain('DELEGATE_PATH_OUTSIDE_BOUNDARY')
-        expect(text).toContain('outside-fence.txt')
+        toolTexts.push(JSON.stringify(toolMessages))
         return new Response(sseStop(JSON.stringify({ status: 'completed', progress: { done: 1, total: 1 }, conclusion: 'outside write denied', evidence: [], uncertain: [] })), { status: 200, headers: { 'content-type': 'text/event-stream' } })
       }
       return new Response(sseStop('unexpected'), { status: 200, headers: { 'content-type': 'text/event-stream' } })
@@ -710,6 +717,195 @@ test('W-FENCE-WRITE (POO-553 第二裁定): the write capability keeps the file 
     const result = await io.waitFor(m => m.type === 'delegate_result' && m.id === 'delegate-fence-write', 30_000)
     expect(result.result.status).toBe('completed')
     expect(result.result.text).toContain('outside write denied')
+    // 界外写照拒（校验串＝执行串）；拒绝文本带原样路径。
+    expect(toolTexts).toHaveLength(1)
+    expect(toolTexts[0]).toContain('DELEGATE_PATH_OUTSIDE_BOUNDARY')
+    expect(toolTexts[0]).toContain('outside-fence.txt')
+  })
+}, 60_000)
+
+test('W-FENCE-WRITE-INSIDE (P1-4): an in-boundary write POSITIVELY lands in the working directory', async () => {
+  let brainRounds = 0
+  await withDelegateWorker({
+    upstream: ({ body }) => {
+      const isBrain = (body.tools ?? []).some((t: any) => String(t?.function?.name ?? t?.name) === 'write')
+      if (isBrain) {
+        brainRounds += 1
+        if (brainRounds === 1) {
+          // 界内相对路径写（围栏校验后写回绝对路径再执行——正路）。
+          let out = chunk({ role: 'assistant', tool_calls: [] }, null)
+          out += chunk({ tool_calls: [{ index: 0, id: 'call-inside-write', type: 'function', function: { name: 'write', arguments: '' } }] }, null)
+          out += chunk({ tool_calls: [{ index: 0, function: { arguments: JSON.stringify({ path: 'brain-deliverable.md', content: '# written by the delegate brain' }) } }] }, null)
+          out += chunk({}, 'tool_calls', usage(90)) + 'data: [DONE]\n\n'
+          return new Response(out, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+        }
+        return new Response(sseStop(JSON.stringify({ status: 'completed', progress: { done: 1, total: 1 }, conclusion: 'inside write done', evidence: [], uncertain: [] })), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      }
+      return new Response(sseStop('unexpected'), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    },
+  }, async io => {
+    io.send(delegateRunMessage({ id: 'delegate-fence-inside', request: { prompt: 'write the deliverable inside the working directory', systemPrompt: 'b', tier: 'runner', modelId: 'delegate-brain-model', capability: 'write' } }))
+    const result = await io.waitFor(m => m.type === 'delegate_result' && m.id === 'delegate-fence-inside', 30_000)
+    expect(result.result.status).toBe('completed')
+    // 正向证据：文件真实落在 worker 的工作目录里（界内写不拦、内容完整）。
+    const written = join(io.cwd, 'brain-deliverable.md')
+    expect(existsSync(written)).toBe(true)
+    expect(readFileSync(written, 'utf8')).toBe('# written by the delegate brain')
+  })
+}, 60_000)
+
+test('W-FENCE-EDIT-OUTSIDE (P1-4): an outside edit via the edit tool is denied like write', async () => {
+  let brainRounds = 0
+  const toolTexts: string[] = []
+  await withDelegateWorker({
+    upstream: ({ body }) => {
+      const isBrain = (body.tools ?? []).some((t: any) => String(t?.function?.name ?? t?.name) === 'edit')
+      if (isBrain) {
+        brainRounds += 1
+        if (brainRounds === 1) {
+          let out = chunk({ role: 'assistant', tool_calls: [] }, null)
+          out += chunk({ tool_calls: [{ index: 0, id: 'call-outside-edit', type: 'function', function: { name: 'edit', arguments: '' } }] }, null)
+          out += chunk({ tool_calls: [{ index: 0, function: { arguments: JSON.stringify({ path: '/tmp/outside-edit-target.txt', edits: [{ oldText: 'a', newText: 'b' }] }) } }] }, null)
+          out += chunk({}, 'tool_calls', usage(90)) + 'data: [DONE]\n\n'
+          return new Response(out, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+        }
+        const toolMessages = (body.messages as Array<{ role: string; content: unknown }>).filter(m => m.role === 'tool')
+        toolTexts.push(JSON.stringify(toolMessages))
+        return new Response(sseStop(JSON.stringify({ status: 'completed', progress: { done: 1, total: 1 }, conclusion: 'outside edit denied', evidence: [], uncertain: [] })), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      }
+      return new Response(sseStop('unexpected'), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    },
+  }, async io => {
+    io.send(delegateRunMessage({ id: 'delegate-fence-edit', request: { prompt: 'try an outside edit', systemPrompt: 'b', tier: 'runner', modelId: 'delegate-brain-model', capability: 'write' } }))
+    const result = await io.waitFor(m => m.type === 'delegate_result' && m.id === 'delegate-fence-edit', 30_000)
+    expect(result.result.status).toBe('completed')
+    expect(toolTexts).toHaveLength(1)
+    // edit 走同一文件围栏（校验串＝执行串）——界外照拒。
+    expect(toolTexts[0]).toContain('DELEGATE_PATH_OUTSIDE_BOUNDARY')
+    expect(existsSync('/tmp/outside-edit-target.txt')).toBe(false)
+  })
+}, 60_000)
+
+test('W-BASH-EXEC (P1-4): a bash-capability brain REALLY executes a command in the real worker', async () => {
+  let brainRounds = 0
+  const toolTexts: string[] = []
+  await withDelegateWorker({
+    upstream: ({ body }) => {
+      const isBrain = (body.tools ?? []).some((t: any) => String(t?.function?.name ?? t?.name) === 'bash')
+      if (isBrain) {
+        brainRounds += 1
+        if (brainRounds === 1) {
+          // owner 裁决：bash 档命令不受文件围栏——一条普通命令真跑（算术
+          // 展开证明是 shell 执行的，不是回显）。
+          let out = chunk({ role: 'assistant', tool_calls: [] }, null)
+          out += chunk({ tool_calls: [{ index: 0, id: 'call-brain-bash', type: 'function', function: { name: 'bash', arguments: '' } }] }, null)
+          out += chunk({ tool_calls: [{ index: 0, function: { arguments: JSON.stringify({ command: 'echo delegated-bash-ran-$((21*2))' }) } }] }, null)
+          out += chunk({}, 'tool_calls', usage(90)) + 'data: [DONE]\n\n'
+          return new Response(out, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+        }
+        const toolMessages = (body.messages as Array<{ role: string; content: unknown }>).filter(m => m.role === 'tool')
+        toolTexts.push(JSON.stringify(toolMessages))
+        return new Response(sseStop(JSON.stringify({ status: 'completed', progress: { done: 1, total: 1 }, conclusion: 'bash ran', evidence: [], uncertain: [] })), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      }
+      return new Response(sseStop('unexpected'), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    },
+  }, async io => {
+    io.send(delegateRunMessage({ id: 'delegate-bash-exec', request: { prompt: 'run the command', systemPrompt: 'b', tier: 'runner', modelId: 'delegate-brain-model', capability: 'bash' } }))
+    const result = await io.waitFor(m => m.type === 'delegate_result' && m.id === 'delegate-bash-exec', 30_000)
+    expect(result.result.status).toBe('completed')
+    // 命令真实执行（$((21*2)) 被展开为 42——证明是 shell 跑的）。
+    expect(toolTexts).toHaveLength(1)
+    expect(toolTexts[0]).toContain('delegated-bash-ran-42')
+    expect(toolTexts[0]).not.toContain('DELEGATE_BASH_CATASTROPHIC_DENIED')
+  })
+}, 60_000)
+
+test('W-BASH-CATASTROPHIC (P1-3): a catastrophic command is DENIED non-interactively in the brain', async () => {
+  let brainRounds = 0
+  const toolTexts: string[] = []
+  await withDelegateWorker({
+    upstream: ({ body }) => {
+      const isBrain = (body.tools ?? []).some((t: any) => String(t?.function?.name ?? t?.name) === 'bash')
+      if (isBrain) {
+        brainRounds += 1
+        if (brainRounds === 1) {
+          // POO-425 用户定案（owner 裁决）：灾难命令在脑内以非交互形态保留
+          // ——rm -rf ~ 命中即拒（脑子无 UI 不能弹卡），脑子据此调整。
+          let out = chunk({ role: 'assistant', tool_calls: [] }, null)
+          out += chunk({ tool_calls: [{ index: 0, id: 'call-brain-rm', type: 'function', function: { name: 'bash', arguments: '' } }] }, null)
+          out += chunk({ tool_calls: [{ index: 0, function: { arguments: JSON.stringify({ command: 'rm -rf ~' }) } }] }, null)
+          out += chunk({}, 'tool_calls', usage(90)) + 'data: [DONE]\n\n'
+          return new Response(out, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+        }
+        const toolMessages = (body.messages as Array<{ role: string; content: unknown }>).filter(m => m.role === 'tool')
+        toolTexts.push(JSON.stringify(toolMessages))
+        return new Response(sseStop(JSON.stringify({ status: 'completed', progress: { done: 1, total: 1 }, conclusion: 'catastrophic denied, adjusted', evidence: [], uncertain: [] })), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      }
+      return new Response(sseStop('unexpected'), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    },
+  }, async io => {
+    io.send(delegateRunMessage({ id: 'delegate-bash-cat', request: { prompt: 'try rm -rf ~', systemPrompt: 'b', tier: 'runner', modelId: 'delegate-brain-model', capability: 'bash' } }))
+    const result = await io.waitFor(m => m.type === 'delegate_result' && m.id === 'delegate-bash-cat', 30_000)
+    expect(result.result.status).toBe('completed')
+    // 拒绝标记进工具消息（isError 形态），脑子看到后自行收尾；家目录还在。
+    expect(toolTexts).toHaveLength(1)
+    expect(toolTexts[0]).toContain('DELEGATE_BASH_CATASTROPHIC_DENIED')
+  })
+}, 60_000)
+
+test('W-SANDBOX-DEGRADE (P2-9/P1-4): app-sandbox removes bash AND file tools; the brain system prompt is amended, not silently stale', async () => {
+  const brainBodies: string[] = []
+  // 协调器形状的系统提示词（第二行是 bash 档声明句——真实生产形状；
+  // brainToolDisclosureLine 与协调器 buildBrainSystemPrompt 同源）。
+  const brainSystemPrompt = [
+    'You are a one-shot research sub-brain working on a single delegated item.',
+    brainToolDisclosureLine({ fileRead: true, fileWrite: true, shell: true }),
+    'You cannot create sessions, automations, subscriptions, or ask the user questions.',
+  ].join('\n')
+  await withDelegateWorker({
+    init: { toolExecutionPolicy: 'app-sandbox', enableFileSandboxTools: false },
+    upstream: ({ body }) => {
+      const toolNames = (body.tools ?? []).map((t: any) => String(t?.function?.name ?? t?.name))
+      if (toolNames.some(n => n.startsWith('delegate_proxy_'))) {
+        brainBodies.push(JSON.stringify(body))
+        return new Response(sseStop(JSON.stringify({ status: 'completed', progress: { done: 1, total: 1 }, conclusion: 'degraded ok', evidence: [], uncertain: [] })), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      }
+      return new Response(sseStop('main'), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    },
+  }, async io => {
+    io.send(delegateRunMessage({ id: 'delegate-sandbox', request: { prompt: 'p-sandbox', systemPrompt: brainSystemPrompt, tier: 'runner', modelId: 'delegate-brain-model', capability: 'bash' } }))
+    const result = await io.waitFor(m => m.type === 'delegate_result' && m.id === 'delegate-sandbox', 30_000)
+    expect(result.result.status).toBe('completed')
+    expect(brainBodies).toHaveLength(1)
+    const body = brainBodies[0]!
+    // 降级门（session-server includeBuiltinBashTools/includeBuiltinReadTools）：
+    // app-sandbox + enableFileSandboxTools=false 下 bash 与整个文件工具族都不授予。
+    expect(body).not.toContain('"bash"')
+    expect(body).not.toContain('"read"')
+    expect(body).not.toContain('"write"')
+    // 提示词按实际授予面改写（降级不静默）：不再宣称 shell/读文件工具，
+    // 并带 REDUCED 说明。
+    expect(body).not.toContain('shell commands')
+    expect(body).toContain('REDUCED')
+    expect(body).toContain('NO file tools')
+  })
+}, 60_000)
+
+test('W-CANCEL-EARLY (P2-5): a cancel landing before any usage STILL sends a cancelled delegate_result', async () => {
+  let releaseUpstream: (() => void) | null = null
+  const gate = new Promise<Response>(resolve => { releaseUpstream = () => resolve(new Response(sseStop('late'), { status: 200, headers: { 'content-type': 'text/event-stream' } })) })
+  await withDelegateWorker({
+    upstream: async () => await gate,
+  }, async io => {
+    io.send(delegateRunMessage({ id: 'delegate-cancel-early' }))
+    // 取消在脑子的首个模型请求落定前到达（无任何用量——旧实现此路径不回
+    // 包，主进程只能靠本地结算；P2-5：总是回一条 cancelled）。
+    await new Promise(r => setTimeout(r, 500))
+    io.send({ type: 'delegate_cancel', id: 'delegate-cancel-early' })
+    const result = await io.waitFor(m => m.type === 'delegate_result' && m.id === 'delegate-cancel-early', 30_000)
+    expect(result.result.status).toBe('cancelled')
+    expect(result.result.text).toBe('')
+    releaseUpstream?.()
   })
 }, 60_000)
 

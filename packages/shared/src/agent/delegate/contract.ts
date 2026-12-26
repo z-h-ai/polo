@@ -37,9 +37,15 @@ export type DelegateTier = (typeof DELEGATE_TIERS)[number];
  * 选——查证/检索/判断类 → 'read'（只读）；整理产出/写文档类 → 'write'
  * （可改工作区内文件）；要跑命令的 → 'bash'（写＋命令）。缺省 'read'。
  * 系统驱动的核对脑子（出场②）强制 'read'（裁判无笔），不接受调用方覆盖。
- * 三个档位都受 POO-533/535 的文件围栏约束（写档界外照拒；bash 的 cwd 钉
- * 在工作区内，与主会话 bash 同一姿态）。网络面（WebFetch/WebSearch）v1
- * 不随本裁定放开。
+ *
+ * 围栏姿态（POO-553 审查修复口径）：文件围栏只约束**文件工具**（read/
+ * grep/find/ls/edit/write 的路径参数界内校验，三档一致）；bash 档的 cwd
+ * 钉在工作区内，但命令本身不受文件围栏——与主会话 bash 同一姿态：可联
+ * 网、可触达工作区外的路径。灾难命令判定（POO-425）在脑内以非交互形态
+ * 保留：命中即拒（脑子无 UI，需确认即拒）。受限权限模式（safe/ask）下
+ * capability 一律钉为 'read'（{@link pinDelegateCapabilityToMode}）。
+ * WebFetch/WebSearch 工具本身 v1 不随本裁定放开（任何档位都没有——bash
+ * 档的联网走命令，不走这两个工具）。
  */
 export const DELEGATE_CAPABILITIES = ['read', 'write', 'bash'] as const;
 export type DelegateCapability = (typeof DELEGATE_CAPABILITIES)[number];
@@ -52,6 +58,18 @@ export function normalizeDelegateCapability(value: unknown): DelegateCapability 
     return value as DelegateCapability;
   }
   return DEFAULT_DELEGATE_CAPABILITY;
+}
+
+/**
+ * POO-553 审查修复（owner 裁决）：受限权限模式钉档——协调器按
+ * ctx.permissionMode 钉 capability：safe → 'read'、ask → 'read'、
+ * allow-all（与未知/缺省）→ 照请求。只紧不松：write/bash 请求在受限模式
+ * 下降为 read，read 请求不受影响。delegate 工具注册面的 readOnly:true /
+ * safeMode:'allow' 旗标保持不动——受限模式的语义由本钉档承担。
+ */
+export function pinDelegateCapabilityToMode(capability: DelegateCapability, permissionMode: string | undefined): DelegateCapability {
+  if (permissionMode === 'safe' || permissionMode === 'ask') return 'read';
+  return capability;
 }
 
 /** 短标签（条目名），专供步骤行显示；界面不截长描述。 */
@@ -193,6 +211,9 @@ export const DELEGATE_FAILURE_CODES = [
   'model_error',
   'policy_blocked',
   'no_progress',
+  // POO-553 审查修复（P2-6）：网关在途上限的 409 拒绝（POO-239 的
+  // in_flight_limit）单独成码——交回可辨识，主人指引「不要立即重派」。
+  'in_flight_limit',
 ] as const;
 export type DelegateFailureCode = (typeof DELEGATE_FAILURE_CODES)[number];
 

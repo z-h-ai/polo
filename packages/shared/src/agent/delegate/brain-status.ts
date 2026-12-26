@@ -17,18 +17,22 @@ import type { DelegateFailureCode, DelegateStatus } from './contract.ts';
 
 /**
  * 错误文本 → 机器可读失败码。显式超时标志优先（不用 /abort/i 猜）；
- * 额度耗尽（402 / insufficient credit，FR-10/L4）与安全策略拦截
- * （FR-12）单独映射。与 delegate-run.ts 的 classifyBrainFailure 同形
- * （低项：402 用词边界精确匹配——`4021ms` 这类子串不得误判）。
+ * 额度耗尽（402 / insufficient credit，FR-10/L4）、安全策略拦截
+ * （FR-12）与网关在途上限的 409 in_flight_limit（POO-239；P2-6——交回
+ * 可辨识，主人指引「不要立即重派」）单独映射。与 delegate-run.ts 的
+ * classifyBrainFailure 同形（低项：402 用词边界精确匹配——`4021ms`
+ * 这类子串不得误判）。
  */
 export function classifyBrainFailure(
   lastError: string,
   timedOut: boolean,
-): 'run_timeout' | 'insufficient_credit' | 'policy_blocked' | undefined {
+): 'run_timeout' | 'insufficient_credit' | 'policy_blocked' | 'in_flight_limit' | undefined {
   if (timedOut) return 'run_timeout';
   if (!lastError) return undefined;
   const text = lastError.toLowerCase();
   if (/(^|\D)402($|\D)/.test(text) || text.includes('insufficient_credit') || text.includes('insufficient credit')) return 'insufficient_credit';
+  // P2-6：在途上限的确定性 409（POO-239 的 in_flight_limit wire 码）。
+  if (/(^|\D)in_flight_limit($|\D)/.test(text) || /in-flight limit/.test(text)) return 'in_flight_limit';
   if (/(^|\D)(policy_blocked|content_filter)($|\D)/.test(text) || text.includes('policy') || text.includes('safety') || text.includes('content filter')) return 'policy_blocked';
   return undefined;
 }

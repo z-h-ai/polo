@@ -19,6 +19,13 @@ import type { ResolvedDelegatePolicy } from '@polo-ai/shared/admin/delegate-poli
 function makeHarness(overrides?: {
   params?: Partial<DelegateRuntimeParams>;
   runBrain?: DelegateCoordinatorDeps['runBrain'];
+  /**
+   * 默认假执行器什么都成功——真实的执行入口（SessionManager 的
+   * executeDelegateProxyTool → executeSessionTool）对**裸内建名**（read/
+   * edit/write/bash——worker 侧执行，不在主进程工具面）报 unknown tool。
+   * 需要「放行≠代执行」语义的测试传 strict: true。
+   */
+  strictExecutor?: boolean;
 }) {
   const logs: DelegateLogEntry[] = [];
   const events: Array<Record<string, unknown>> = [];
@@ -26,7 +33,6 @@ function makeHarness(overrides?: {
   const runIds: string[] = [];
   type HarnessOutcome = { status: DelegateStatus; text?: string; failure?: { code: string; message: string }; usage?: { inputTokens?: number; outputTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number; totalTokens?: number }; model?: string };
   const completers = new Map<string, (outcome: HarnessOutcome) => void>();
-  const toolRequests: Array<{ delegateId: string; requestId: string; toolName: string; args: Record<string, unknown> }> = [];
 
   const requests: Array<Record<string, unknown>> = [];
   const deps: DelegateCoordinatorDeps = {
@@ -57,7 +63,14 @@ function makeHarness(overrides?: {
         completers.set(input.runId, resolve as (outcome: HarnessOutcome) => void);
       });
     },
-    executeBrainTool: async (logicalName) => ({ content: `executed:${logicalName}`, isError: false }),
+    executeBrainTool: overrides?.strictExecutor
+      ? async (logicalName) => (
+          // 真实执行入口的语义镜像：裸内建名不在主进程工具面 → unknown tool。
+          logicalName.startsWith('delegate_proxy_')
+            ? { content: `executed:${logicalName}`, isError: false }
+            : { content: `Unknown proxy tool: ${logicalName}`, isError: true }
+        )
+      : async (logicalName) => ({ content: `executed:${logicalName}`, isError: false }),
     appendLog: (entry) => {
       logs.push(entry);
     },
@@ -73,7 +86,6 @@ function makeHarness(overrides?: {
     diagEvents,
     runIds,
     requests,
-    toolRequests,
     completeRun: (runId: string, outcome: HarnessOutcome) => {
       const complete = completers.get(runId);
       if (!complete) return; // already completed (idempotent cleanup)
@@ -90,7 +102,9 @@ const input = (overrides?: Record<string, unknown>) => ({
   tier: 'runner',
   ...overrides,
 });
-const CTX = { sessionId: 'sess', turnId: 'turn', parentToolUseId: 'parent', permissionMode: 'ask' as const };
+// 缺省 CTX 走 allow-all（不受钉档影响）；受限模式（safe/ask）的钉档语义
+// 由九格矩阵与 pinDelegateCapabilityToMode 的用例显式覆盖。
+const CTX = { sessionId: 'sess', turnId: 'turn', parentToolUseId: 'parent', permissionMode: 'allow-all' as const };
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 
 describe('并发无上限（POO-553：RML-02）', () => {
@@ -327,13 +341,15 @@ describe('脑子提示词纪律（终审 F2，smoke-final 实证）', () => {
 });
 
 describe('取消与迟到记账（阻塞 8；POO-553 后由显式取消驱动）', () => {
-  it('超长脑子跑满不被截断（RML-01）：完成时照常 completed（无墙钟定时器）', async () => {
-    const h = makeHarness();
+  it('超长脑子跑满不被截断（RML-01）：注入遗留 maxRunMs:20 也无墙钟定时器，完成时照常 completed', async () => {
+    // P2-10（审查：空断言改可区分）：把**已撤除的** maxRunMs=20 注入 params
+    // （POO-553 后协调器不再读它）——若存在任何按该值的墙钟定时器，100ms
+    // 内必然把 run 截断结算；断言「仍在途、无日志」即可区分「没定时器」与
+    // 「定时器还没响」。
+    const h = makeHarness({ params: { maxRunMs: 20 } as unknown as Partial<DelegateRuntimeParams> });
     const coordinator = createDelegateCoordinator(h.deps);
     const p = coordinator.dispatch(input(), CTX);
-    // 无 maxRunMs 定时器：无论真实时间过多久（这里只验证没有短定时器），
-    // 只有显式 completeRun 才结算。
-    await sleep(60);
+    await sleep(100); // > 任何遗留 maxRunMs 可能设下的截断点
     expect(h.logs).toHaveLength(0);
     expect(coordinator.inFlightCount()).toBe(1);
     h.completeRun(h.runIds[0]!, { status: 'completed', text: '{"conclusion":"finished at leisure"}' });
@@ -461,8 +477,8 @@ describe('无花费闸（POO-553：审查阻塞 3 / P4 的撤除）', () => {
     for (let i = 0; i < 50 && h.runIds.length === 0; i++) await sleep(1);
     h.completeRun(h.runIds[0]!, { status: 'completed', text: '{"conclusion":"done"}' });
     expect((await p).ok).toBe(true);
-    // checkBudgetGate 恒放行（核对编排的调用点保持不变）。
-    expect(coordinator.checkBudgetGate()).toEqual({ allowed: true });
+    // POO-553 审查修复（P3-11）：checkBudgetGate 死接口已删（协调器无任何
+    // 花费判定出口）；派发即起跑本身证明无预算拦截。
   }, 10_000);
 
   it('中 5：半截 JSON（解析失败）的交回降级 partial，绝不 completed', async () => {
@@ -489,7 +505,7 @@ describe('无花费闸（POO-553：审查阻塞 3 / P4 的撤除）', () => {
 // 记录随档位。
 // ---------------------------------------------------------------------------
 
-describe('capability：请求装配、复判档位与内部记录（POO-553 第二裁定）', () => {
+describe('capability：请求装配、复判档位与内部记录（POO-553 第二裁定：RML-05）', () => {
   it('缺省 read：request.capability 与系统提示词都是只读档', async () => {
     const h = makeHarness();
     const coordinator = createDelegateCoordinator(h.deps);
@@ -518,7 +534,7 @@ describe('capability：请求装配、复判档位与内部记录（POO-553 第�
     }
   });
 
-  it('核对脑子强制 read：logKind pre_deliver_check 覆盖调用方传的 write（裁判无笔）', async () => {
+  it('核对脑子强制 read（RML-06）：logKind pre_deliver_check 覆盖调用方传的 write（裁判无笔）', async () => {
     const h = makeHarness();
     const coordinator = createDelegateCoordinator(h.deps);
     const p = coordinator.dispatch(
@@ -533,7 +549,7 @@ describe('capability：请求装配、复判档位与内部记录（POO-553 第�
     expect(h.logs[0]!.capability).toBe('read');
   });
 
-  it('复判按档位：read 档的 write 请求被拒；write/bash 档放行对应工具', async () => {
+  it('复判按档位（RML-05）：read 档的 write 请求被拒；write/bash 档放行对应裸名——但放行≠代执行（P3-11：裸内建名应报 unknown tool）', async () => {
     // read 档（缺省）：edit 请求拒绝（不存在该工具）。
     const hRead = makeHarness();
     const readCoordinator = createDelegateCoordinator(hRead.deps);
@@ -548,8 +564,10 @@ describe('capability：请求装配、复判档位与内部记录（POO-553 第�
     hRead.completeRun(hRead.runIds[0]!, { status: 'completed', text: '{"conclusion":"done"}' });
     await pRead;
 
-    // write 档：edit 放行（白名单复判过 → 主进程代执行）；bash 仍拒。
-    const hWrite = makeHarness();
+    // write 档：edit **复判放行**（tool_start 照发），但裸内建名不在主进程
+    // 工具面——真实执行入口报 unknown tool（放行≠代执行；内建工具是 worker
+    // 侧执行的，正常路径根本不会发 delegate_tool_request 到主进程）。
+    const hWrite = makeHarness({ strictExecutor: true });
     const writeCoordinator = createDelegateCoordinator(hWrite.deps);
     const pWrite = writeCoordinator.dispatch(input({ capability: 'write' }), CTX);
     for (let i = 0; i < 50 && hWrite.runIds.length === 0; i++) await sleep(1);
@@ -557,17 +575,21 @@ describe('capability：请求装配、复判档位与内部记录（POO-553 第�
       { delegateId: hWrite.runIds[0]!, requestId: 'r2', toolName: 'edit', args: { path: 'a.md', edits: [] } },
       CTX,
     );
-    expect(allowed.isError).toBe(false);
+    expect(allowed.isError).toBe(true);
+    expect(allowed.content).toContain('Unknown proxy tool: edit');
+    const editStart = hWrite.events.find(e => (e as { type?: string }).type === 'tool_start') as Record<string, unknown> | undefined;
+    expect(editStart!['toolName']).toBe('edit'); // 复判放行（事件照发）
     const deniedBash = await writeCoordinator.handleToolRequest(
       { delegateId: hWrite.runIds[0]!, requestId: 'r3', toolName: 'bash', args: { command: 'ls' } },
       CTX,
     );
     expect(deniedBash.isError).toBe(true);
+    expect(deniedBash.content).toContain('not in the delegate whitelist for capability "write"');
     hWrite.completeRun(hWrite.runIds[0]!, { status: 'completed', text: '{"conclusion":"done"}' });
     await pWrite;
 
-    // bash 档：bash 放行。
-    const hBash = makeHarness();
+    // bash 档：bash 复判放行（同样报 unknown tool——代执行在 worker 侧）。
+    const hBash = makeHarness({ strictExecutor: true });
     const bashCoordinator = createDelegateCoordinator(hBash.deps);
     const pBash = bashCoordinator.dispatch(input({ capability: 'bash' }), CTX);
     for (let i = 0; i < 50 && hBash.runIds.length === 0; i++) await sleep(1);
@@ -575,7 +597,8 @@ describe('capability：请求装配、复判档位与内部记录（POO-553 第�
       { delegateId: hBash.runIds[0]!, requestId: 'r4', toolName: 'bash', args: { command: 'ls' } },
       CTX,
     );
-    expect(bashAllowed.isError).toBe(false);
+    expect(bashAllowed.isError).toBe(true);
+    expect(bashAllowed.content).toContain('Unknown proxy tool: bash');
     hBash.completeRun(hBash.runIds[0]!, { status: 'completed', text: '{"conclusion":"done"}' });
     await pBash;
   }, 15_000);
@@ -586,6 +609,63 @@ describe('capability：请求装配、复判档位与内部记录（POO-553 第�
     expect(BRAIN_SYSTEM_PROMPT).toContain('FAILED run');
     expect(buildBrainSystemPrompt('write')).not.toBe(BRAIN_SYSTEM_PROMPT);
     expect(buildBrainSystemPrompt('bash')).not.toBe(BRAIN_SYSTEM_PROMPT);
+  });
+
+  it('bash 档提示词姿态（owner 裁决）：声明命令不受文件围栏、可联网', () => {
+    const { buildBrainSystemPrompt } = require('../delegate-coordinator.ts');
+    const bashPrompt = String(buildBrainSystemPrompt('bash'));
+    expect(bashPrompt).toContain('the file fence binds the FILE tools only');
+    expect(bashPrompt).toContain('including the network');
+    // write 档没有 shell 宣称。
+    const writePrompt = String(buildBrainSystemPrompt('write'));
+    expect(writePrompt).not.toContain('shell commands');
+  });
+
+  it('受限权限模式钉档（P0-1，owner 裁决）：permissionMode × capability 九格', async () => {
+    // safe → read、ask → read（只紧不松）；allow-all 与缺省 → 照请求。
+    for (const mode of ['safe', 'ask'] as const) {
+      for (const requested of ['read', 'write', 'bash'] as const) {
+        const h = makeHarness();
+        const coordinator = createDelegateCoordinator(h.deps);
+        const p = coordinator.dispatch(input({ capability: requested }), { ...CTX, permissionMode: mode });
+        await sleep(10);
+        expect(h.requests[0]!.capability).toBe('read');
+        expect(String(h.requests[0]!.systemPrompt)).toContain('ONLY use the read-only tools');
+        h.completeRun(h.runIds[0]!, { status: 'completed', text: '{"conclusion":"done"}' });
+        await p;
+        expect(h.logs[0]!.capability).toBe('read');
+      }
+    }
+    for (const mode of ['allow-all', undefined] as const) {
+      for (const requested of ['read', 'write', 'bash'] as const) {
+        const h = makeHarness();
+        const coordinator = createDelegateCoordinator(h.deps);
+        const p = coordinator.dispatch(input({ capability: requested }), { ...CTX, ...(mode !== undefined ? { permissionMode: mode } : {}) });
+        await sleep(10);
+        expect(h.requests[0]!.capability).toBe(requested);
+        h.completeRun(h.runIds[0]!, { status: 'completed', text: '{"conclusion":"done"}' });
+        await p;
+        expect(h.logs[0]!.capability).toBe(requested);
+      }
+    }
+  }, 15_000);
+
+  it('在途上限 409 → failed / in_flight_limit 可辨识交回（P2-6）', async () => {
+    const h = makeHarness();
+    const coordinator = createDelegateCoordinator(h.deps);
+    const p = coordinator.dispatch(input(), CTX);
+    await sleep(10);
+    h.completeRun(h.runIds[0]!, {
+      status: 'failed',
+      failure: { code: 'in_flight_limit', message: 'HTTP 409 in_flight_limit: the gateway in-flight ceiling refused this start' },
+    });
+    const result = await p;
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.result.status).toBe('failed');
+      expect(result.result.failure?.code).toBe('in_flight_limit');
+    }
+    expect(h.logs[0]!.failure?.code).toBe('in_flight_limit');
   });
 });
 
@@ -606,7 +686,7 @@ describe('FR-16 批次数量核对提示（三轮）', () => {
     const first = coordinator.dispatch(input({ item: { batchId: 'b1', index: 1, total: 3 } }), BATCH_CTX);
     const second = coordinator.dispatch(input({ item: { batchId: 'b1', index: 2, total: 3 } }), BATCH_CTX);
     const third = coordinator.dispatch(input({ item: { batchId: 'b1', index: 3, total: 3 } }), BATCH_CTX);
-    await sleep(20); // runIds land on a microtask after dispatch's first await
+    await sleep(20); // 等三个并行派发都登记完 runIds（runBrain 在 dispatch 的异步段里被调）
     for (const runId of h.runIds) h.completeRun(runId, { status: 'completed', text: 'done' });
     const result1 = await first as Extract<DelegateToolResult, { ok: true }>;
     const result2 = await second as Extract<DelegateToolResult, { ok: true }>;

@@ -11,8 +11,9 @@
  *   违例 throw——见 delegate-run.ts 的 assertBrainReadPath）；
  * - write：read 全集 ＋ edit/write（同一围栏——校验后的绝对路径写回参数
  *   再执行，界外照拒）；
- * - bash：write 全集 ＋ bash（cwd 钉在工作区内，与主会话 bash 同一姿态，
- *   复用 worker 现有实现与其超时树杀）。
+ * - bash：write 全集 ＋ bash（**不受文件围栏**——owner 裁决：围栏只约束
+ *   文件工具；cwd 钉在工作区内，命令本身可联网、可触达界外，与主会话
+ *   bash 同一姿态；非交互权限面：灾难命令判定命中即拒＋凭据清洗）。
  * 数据源的只读工具（**主进程代执行**，与档位无关）：project_context_*、
  * 各连接器的 search / fetch。
  *
@@ -22,8 +23,9 @@
  * - spawn_session、send_agent_message、任务订阅四个、automations_*（FR-19）；
  * - request_user_input、render_ui、generate_app、update_app_data、
  *   edit_file_at、browser_tool、宿主工具（polo_image_*、polo_publish_airdrop）、
- *   call_llm。bash/edit/write 改随档位（capabilityBuiltinTools）；网络面
- *   （web-search/web-fetch）v1 不随本裁定放开，任何档位都没有。
+ *   call_llm。bash/edit/write 改随档位（capabilityBuiltinTools）；网络
+ *   **工具**（web-search/web-fetch）v1 不随本裁定放开，任何档位都没有
+ *   ——bash 档的联网走命令本身，不走这两个工具。
  *
  * H9（命名不撞车）：脑子代理工具名**不得与主会话登记的任何工具名重合**。
  * 主会话登记的是 `mcp__session__*`（会话域）与 `mcp__<source>__*`（池），
@@ -73,7 +75,8 @@ export const DELEGATE_TOOL_WHITELIST: ReadonlySet<string> = new Set<string>([
  * - read（缺省）：read/grep/find/ls（全部带文件围栏）；
  * - write：read 全集 ＋ edit/write（同一围栏——校验后的绝对路径写回参数
  *   再执行，界外照拒）；
- * - bash：write 全集 ＋ bash（cwd 钉在工作区内，与主会话 bash 同一姿态）。
+ * - bash：write 全集 ＋ bash（cwd 钉在工作区内；命令不受文件围栏——围栏
+ *   只约束文件工具，owner 裁决——可联网）。
  * 数据源代理工具（delegate_proxy_*）与档位无关，三个档位一致。
  */
 export function capabilityBuiltinTools(capability: 'read' | 'write' | 'bash'): readonly string[] {

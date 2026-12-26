@@ -2788,9 +2788,20 @@ const delegateRunner = new DelegateRunner({
     !(initConfig?.toolExecutionPolicy === 'app-sandbox' && initConfig?.enableFileSandboxTools === false),
   // POO-553 第二裁定：bash 的策略门——app-sandbox 姿态下主会话本就没有
   // bash（内建装配在该策略从不注册 bash），脑子同样不给（fail closed
-  // 降级：bash 档退化为 write 工具面）；managed-file-only 的 delegate_run
-  // 已被整条拒绝，不在此列。
+  // 降级：bash 档退化为 write 工具面；系统提示词按实际授予面改写——
+  // delegate-run 的 amendBrainSystemPromptForGrantedSurface）；managed-
+  // file-only 的 delegate_run 已被整条拒绝，不在此列。
   includeBuiltinBashTools: () => initConfig?.toolExecutionPolicy !== 'app-sandbox',
+  // POO-553 审查修复（P1-3）：脑内 bash 的凭据清洗开关与主会话
+  // wrapSingleTool 同源（credentialIsolation）。
+  sanitizeBrainBash: () => initConfig?.credentialIsolation === true,
+  // POO-553 审查修复（P2-8）：写档脑子的产出接回合观测——路径与内容字节
+  // 进本回合的 turnTracking（与主会话自己的 edit/write 同一口径），使
+  // 「全部由写档脑子产出的交付物」也能触发出场② 够分量门槛、文件路径进
+  // 核对材料。
+  onBrainWriteObservation: (toolName, args) => {
+    noteSuccessfulWrite(turnTracking, toolName, args);
+  },
   createBrainSession,
 });
 

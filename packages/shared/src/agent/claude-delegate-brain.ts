@@ -43,9 +43,12 @@ export const DELEGATE_BRAIN_SDK_READ_TOOLS = ['Read', 'Grep', 'Glob'] as const;
 
 /**
  * POO-553 第二裁定：write/bash 档的 Claude SDK 对应名。Edit/Write 是
- * SDK 原生文件写工具（file_path 参数，走 PreToolUse 围栏）；Bash 的 cwd
- * 钉在 query 的 cwd（= 会话工作目录），与主会话 bash 同一姿态。网络面
- * （WebFetch/WebSearch）v1 不随本裁定放开。
+ * SDK 原生文件写工具（file_path 参数，走 PreToolUse 文件围栏）；Bash 的
+ * cwd 钉在 query 的 cwd（= 会话工作目录），与主会话 bash 同一姿态——
+ * owner 裁决：文件围栏只约束文件工具，Bash 不进围栏 matcher，命令本身
+ * 可联网，另有非交互灾难命令判定（PreToolUse 命中即拒）。网络**工具**
+ * （WebFetch/WebSearch）v1 不随本裁定放开——bash 档的联网走命令，不走
+ * 这两个工具。
  */
 export const DELEGATE_BRAIN_SDK_WRITE_TOOLS = ['Edit', 'Write'] as const;
 export const DELEGATE_BRAIN_SDK_SHELL_TOOLS = ['Bash'] as const;
@@ -89,7 +92,9 @@ export const DELEGATE_BRAIN_DISALLOWED_TOOLS: readonly string[] = [
   'Bash',
   'Edit',
   'Write',
-  // network surface — NOT opened by the POO-553 second ruling (v1)
+  // network TOOLS — not granted at ANY tier (v1); a bash-tier brain still
+  // reaches the network through Bash commands (owner ruling), not through
+  // these.
   'WebFetch',
   'WebSearch',
   // other writes the explicit tools array never grants (belt-and-braces)
@@ -126,8 +131,9 @@ export const DELEGATE_BRAIN_DISALLOWED_TOOLS: readonly string[] = [
 /**
  * POO-553 第二裁定：按档位收窄的排除名单——Edit/Write/Bash 随档位进入
  * 显式 tools 数组后，从 belt-and-braces 名单里让位（结构性收窄靠显式
- * tools 数组；本名单只兜底）。Task/Agent 嵌套、宿主会话域工具、网络面
- * （WebFetch/WebSearch）在任何档位都结构性排除。
+ * tools 数组；本名单只兜底）。Task/Agent 嵌套、宿主会话域工具、网络
+ * 工具（WebFetch/WebSearch 工具面；bash 档的联网走命令）在任何档位都
+ * 结构性排除。
  */
 export function delegateBrainDisallowedToolsFor(capability: 'read' | 'write' | 'bash'): readonly string[] {
   const granted: ReadonlySet<string> = new Set(sdkBrainToolsForCapability(capability));

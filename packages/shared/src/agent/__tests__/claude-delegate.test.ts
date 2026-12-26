@@ -26,7 +26,7 @@
  */
 import { afterAll, describe, expect, it } from 'bun:test';
 import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
@@ -501,6 +501,66 @@ describe('POO-553 第二裁定: 脑子工具面随 capability 装配', () => {
     expect(guardDelegateBrainReadPath('Bash', { command: 'ls' }, '/tmp', 'bash').deny).toBeUndefined();
     // 缺省参数 = read（向后兼容）。
     expect(guardDelegateBrainReadPath('Read', { file_path: 'a.txt' }, '/tmp').deny).toBeUndefined();
+  });
+
+  it('PreToolUse matcher 随档联动（P1-4）：文件围栏含 Edit/Write、恒不含 Bash；bash 档另有 Bash 护栏 hook', async () => {
+    const runWithCapability = async (capability?: string): Promise<Record<string, unknown>> => {
+      const agent = makeAgent();
+      let captured: Record<string, unknown> | null = null;
+      agent.delegateBrainQuery = (_prompt: string, options: Record<string, unknown>) => {
+        captured = options;
+        return (async function* () {
+          yield { type: 'result', subtype: 'success' };
+        })();
+      };
+      await agent.sendDelegateRun(runRequest(capability ? { request: { capability } } : {}));
+      return captured!;
+    };
+
+    // read 档：文件围栏 matcher 只含读工具；无 Bash 护栏 hook（Bash 结构性
+    // 不存在）。
+    const readHooks = ((readOptions => (readOptions as Record<string, unknown>).hooks as { PreToolUse: Array<{ matcher: string }> })(await runWithCapability())).PreToolUse;
+    expect(readHooks).toHaveLength(1);
+    expect(readHooks[0]!.matcher).toBe('Read|Grep|Glob');
+
+    // write 档：文件围栏 matcher 扩到 Edit/Write；仍无 Bash 护栏 hook。
+    const writeHooks = ((writeOptions => (writeOptions as Record<string, unknown>).hooks as { PreToolUse: Array<{ matcher: string }> })(await runWithCapability('write')).PreToolUse);
+    expect(writeHooks).toHaveLength(1);
+    expect(writeHooks[0]!.matcher).toBe('Read|Grep|Glob|Edit|Write');
+
+    // bash 档：文件围栏 matcher 仍不含 Bash（owner 裁决：围栏只约束文件
+    // 工具）；另有 matcher 'Bash' 的非交互权限面 hook（灾难命令判定＋凭据
+    // 清洗）。
+    const bashOptions = await runWithCapability('bash');
+    const bashHooks = (bashOptions as Record<string, unknown>).hooks as { PreToolUse: Array<{ matcher: string }> };
+    expect(bashHooks.PreToolUse).toHaveLength(2);
+    expect(bashHooks.PreToolUse[0]!.matcher).toBe('Read|Grep|Glob|Edit|Write');
+    expect(bashHooks.PreToolUse[0]!.matcher).not.toContain('Bash');
+    expect(bashHooks.PreToolUse[1]!.matcher).toBe('Bash');
+  });
+
+  it('脑内 bash 非交互权限面（P1-3）：灾难命令命中即拒；凭据清洗改写命令；普通命令放行', async () => {
+    const { guardBrainBashCommand } = await import('../delegate/brain-bash-guard.ts');
+    const cwd = '/tmp';
+    // 灾难命令（rm -rf 主目录——POO-425 用户定案的确认级命令）：命中即拒，
+    // 错误文本可辨识（脑子无 UI：需确认即拒，自行调整）。
+    const denied = guardBrainBashCommand(`rm -rf ${homedir()}`, cwd, false);
+    expect(denied.deny).toBeDefined();
+    expect(denied.deny).toContain('DELEGATE_BASH_CATASTROPHIC_DENIED');
+    // 普通命令放行、无清洗（credentialIsolation 关）。
+    const plain = guardBrainBashCommand('ls -la', cwd, false);
+    expect(plain.deny).toBeUndefined();
+    expect(plain.scrubbedCommand).toBeUndefined();
+    // 凭据清洗（credentialIsolation 开）：命令前缀注入 scrub marker。
+    const scrubbed = guardBrainBashCommand('ls -la', cwd, true);
+    expect(scrubbed.deny).toBeUndefined();
+    expect(scrubbed.scrubbedCommand).toBeDefined();
+    expect(scrubbed.scrubbedCommand).toContain('# polo: invocation credential isolation');
+    expect(scrubbed.scrubbedCommand!.endsWith('ls -la')).toBe(true);
+    // 灾难命令在清洗开启时仍拒（判定先于清洗，清洗不掩盖命中）。
+    const deniedScrub = guardBrainBashCommand(`rm -rf ${homedir()}`, cwd, true);
+    expect(deniedScrub.deny).toContain('DELEGATE_BASH_CATASTROPHIC_DENIED');
+    expect(deniedScrub.scrubbedCommand).toBeUndefined();
   });
 });
 
