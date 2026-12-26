@@ -3782,6 +3782,9 @@ export class SessionManager implements ISessionManager {
       })
       if (!run) {
         // Availability flipped between the gate and here (policy resync).
+        // F2''：这条 skip 原本无 diag——真机 vivid-bronze 的「静默无核对」
+        // 正是它，诊断困难全因不可见。补 diag（outcome=unavailable）。
+        writeDiagEvent({ event: 'pre_deliver_verify', ok: false, outcome: 'unavailable', durationMs: 0, errorSummary: 'availability flipped between the gate and the dispatch (policy resync)' })
         respondSkipped('unavailable', 'the delegate base is not configured for this session')
         return
       }
@@ -5356,7 +5359,10 @@ export class SessionManager implements ISessionManager {
     if (existing) {
       // 审查低项：策略重新同步（卡 2 re-pin / 下发变更）后，既有协调器的
       // 策略引用必须跟着更新——旧策略的档位清单不再被复判使用。
-      if (existing.policy() !== policy) {
+      // F2''（真机实锤）：getAdminDelegatePolicy 每次从重解析的 config 返回
+      // 新对象——身份比较在任意 config 重写后必然失配，协调器被无谓销毁
+      // 重建。按值比较（policy 小，开销可忽略）。
+      if (JSON.stringify(existing.policy()) !== JSON.stringify(policy)) {
         this.delegateCoordinators.delete(managed.id)
       } else {
         return existing
@@ -5494,7 +5500,12 @@ export class SessionManager implements ISessionManager {
     const runtime = this.delegateCheckRuntimes.get(managed.id)
     if (!runtime || !TURN_RUNTIME_FLAGS.delegate) return undefined
     const policy = getAdminDelegatePolicy()
-    if (runtime.coordinator.policy() !== policy) return undefined
+    // F2'' 字段/身份双修（真机 vivid-bronze 实锤）：config 在 gate 与
+    // dispatch 之间被 touchLlmConnection 等重写后，getAdminDelegatePolicy
+    // 返回新对象——身份比较必然失配 → return undefined → respondSkipped
+    // （无 diag 无合成条目，「核对」行消失）。按值比较（policy 小，字符串化
+    // 开销可忽略）。
+    if (JSON.stringify(runtime.coordinator.policy()) !== JSON.stringify(policy)) return undefined
     const agent = managed.agent
     const parentToolUseId = `pre-deliver-check-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
     agent?.emitDelegateSubactivity?.({
