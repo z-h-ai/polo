@@ -569,7 +569,8 @@ function pruneOldCacheVersions(
 /**
  * 下载并安装进缓存：zip 与解压都落在缓存卷上的临时目录，解出 App 校验通过后原子 rename
  * 进 `<cacheRoot>/<版本>/`。目标已存在时：校验通过直接复用；校验不过挪到
- * `.broken-<版本>-<时间戳>`（不删，留人查）再装新的——坏目录能自愈。解出后去 quarantine。
+ * `.broken-<版本>-<时间戳>`（同一次安装尾部的残留清理会把 .broken-* 一并清掉——按
+ * 「只留最近两版、坏目录不保留」的口径）再装新的——坏目录能自愈。解出后去 quarantine。
  */
 export async function downloadAndInstallChromeForTesting(
   download: ManifestDownload,
@@ -589,7 +590,8 @@ export async function downloadAndInstallChromeForTesting(
   } catch {
     throw new Error(`下载地址不是合法 URL：${download.zipUrl}`)
   }
-  const loopback = zipHost === 'localhost' || zipHost === '127.0.0.1' || zipHost === '::1'
+  // URL.hostname 对 IPv6 带方括号（'[::1]'），两种形态都按回环放行。
+  const loopback = zipHost === 'localhost' || zipHost === '127.0.0.1' || zipHost === '::1' || zipHost === '[::1]'
   if (zipProtocol !== 'https:' && !(zipProtocol === 'http:' && loopback)) {
     throw new Error(`下载地址只接受 https（本机回环允许 http）：${download.zipUrl}`)
   }
@@ -635,7 +637,7 @@ export async function downloadAndInstallChromeForTesting(
       if (inspectAppBundle(targetApp).ok) {
         // 好的：复用现有，丢掉本次解出的。
       } else {
-        // 坏的：挪到 .broken-<版本>-<时间戳> 留人查，再装新的。
+        // 坏的：挪到 .broken-<版本>-<时间戳>，再装新的（同次安装尾部的残留清理会清掉 .broken-*）。
         try {
           renameSync(targetApp, join(cacheRoot, `.broken-${download.version}-${Date.now()}`))
         } catch { /* 挪不走就直接覆盖试试 */ }
@@ -1174,7 +1176,7 @@ export interface CloseAcceptanceBrowserOptions extends OwnershipIdentityDeps {
   signal?: (pid: number, signal: 'SIGTERM' | 'SIGKILL') => void
   /** /json/version 取 ws 地址（测试注入假端点）；缺省 cdp.ts 的 fetchBrowserWsUrl。 */
   fetchWsUrlImpl?: (port: number) => Promise<string>
-  /** 发 Browser.close（测试注入）；缺省 CdpClient 版 requestBrowserCloseViaCdp。 */
+  /** 发 Browser.close（测试注入）；缺省裸 WebSocket 版 requestBrowserCloseViaCdp（发出即视为送达）。 */
   requestCloseImpl?: (wsUrl: string) => Promise<void>
   cleanup?: boolean
 }
@@ -1435,7 +1437,7 @@ export async function sweepAcceptanceBrowsers(deps: SweepDeps = {}): Promise<Swe
         })
         continue
       }
-      counts.closed += 1
+      counts.closed += orphaned ? 0 : 1 // 互斥：closed 只计陈旧关闭，孤儿单独计 closedOrphaned（重复计数会让预检把 1 条写成 2 条）
       if (orphaned) counts.closedOrphaned += 1
       entries.push({
         recordPath,

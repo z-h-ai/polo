@@ -712,6 +712,12 @@ describe('downloadAndInstallChromeForTesting（真实 ditto + 回环下载）', 
       cacheRoot,
       { downloadZip: async (_url, dest) => { writeFileSync(dest, readFileSync(badZip)) } },
     )).rejects.toThrow('ditto')
+    // IPv6 回环同样放行（URL.hostname 是带方括号的 '[::1]'，两种形态都算回环）。
+    await expect(downloadAndInstallChromeForTesting(
+      { version: '162.0.0.1', zipUrl: 'http://[::1]:1/chrome.zip' },
+      cacheRoot,
+      { downloadZip: async (_url, dest) => { writeFileSync(dest, readFileSync(badZip)) } },
+    )).rejects.toThrow('ditto')
   })
 })
 
@@ -1264,11 +1270,20 @@ describe('closeAcceptanceBrowser（身份四道 + 关闭升级）', () => {
     )
     expect(verdict.ok).toBe(true)
 
-    // 启动（env 直指改名 App）：校验通过、正常起、写归属记录。
+    // 真走 POLO_ACCEPTANCE_CHROME 环境变量解析（inspectAppBundle 对改名 App 的四道校验），
+    // 解析结果交给入口启动——不注伪造的 resolveBrowser。
+    const resolved = await resolveAcceptanceBrowser({
+      cacheRoot: join(root, 'cache'),
+      env: { POLO_ACCEPTANCE_CHROME: renamed.binary },
+    })
+    expect(resolved.source).toBe('env')
+    expect(resolved.binary).toBe(renamed.binary)
+
+    // 启动：校验通过、正常起、写归属记录。
     const endpoint = makeFakeEndpoint()
     const child = makeFakeChild(424251)
     const started = await startAcceptanceBrowser({
-      resolveBrowser: async () => ({ binary: renamed.binary, appDir: renamed.appDir, version: '159.0.8154.112', bundleId: CF_TESTING_BUNDLE_ID, source: 'env' as const }),
+      resolveBrowser: async () => resolved,
       spawnImpl: () => {
         setTimeout(() => child.emitStderr(`DevTools listening on ws://127.0.0.1:${endpoint.port}/devtools/browser/abc`), 15)
         return child
@@ -1612,7 +1627,7 @@ describe('sweepAcceptanceBrowsers 启动方孤儿回收（会话被掐断 → �
       isAlive: (pid) => pid === BROWSER_PID, // 启动方 5000 已不在
     })
     expect(result.closedOrphaned).toBe(1)
-    expect(result.closed).toBe(1)
+    expect(result.closed).toBe(0) // 互斥口径：closed 只计陈旧关闭，孤儿只计 closedOrphaned（预检按两者求和）
     expect(result.kept).toBe(0)
     const entry = result.entries.find((e) => e.action === 'closed-orphaned')
     expect(entry?.detail).toContain('启动方已退出')
