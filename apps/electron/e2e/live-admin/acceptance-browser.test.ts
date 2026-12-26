@@ -102,6 +102,20 @@ function makeFakeApp(
     return { appDir, binary }
 }
 
+/** 建一个 .install-* 形状的暂存并把目录树回拨 ageMs（ageMs=0 保持当前时间）；返回其路径。 */
+function makeStageDir(cacheRoot: string, name: string, ageMs: number): string {
+  const full = join(cacheRoot, name)
+  mkdirSync(join(full, 'extract'), { recursive: true })
+  writeFileSync(join(full, 'chrome.zip'), 'half')
+  if (ageMs > 0) {
+    const stamp = (Date.now() - ageMs) / 1000
+    utimesSync(join(full, 'chrome.zip'), stamp, stamp)
+    utimesSync(join(full, 'extract'), stamp, stamp)
+    utimesSync(full, stamp, stamp)
+  }
+  return full
+}
+
 /** 按缓存布局放一个假版本：<cacheRoot>/<version>/Google Chrome for Testing.app。 */
 function makeCachedVersion(root: string, version: string): { binary: string } {
   const dir = join(root, version)
@@ -719,6 +733,59 @@ describe('downloadAndInstallChromeForTesting（真实 ditto + 回环下载）', 
     expect(existsSync(join(cacheRoot, '.install-old'))).toBe(false)
     expect(existsSync(join(cacheRoot, '.install-live'))).toBe(true)
     expect(inspectAppBundle(join(cacheRoot, '163.0.0.1', 'Google Chrome for Testing.app', 'Contents', 'MacOS', 'Google Chrome for Testing')).ok).toBe(true)
+  })
+
+  it('暂存新鲜度取目录树内最近 mtime：zip 仍新（目录与 extract 回拨 30 分钟）保留；9分59秒保留、10分01秒清除', async () => {
+    const root = tempRoot('install-stage-freshness')
+    const cacheRoot = join(root, 'cache')
+    // 实测 ditto 会把解出条目的 mtime 回写成归档旧值，进行中的安装靠 zip（下载结束）与
+    // extract/（解压开始）兜底——退回成只看目录自身 mtime 的实现会让本用例失败。
+    const zipFresh = makeStageDir(cacheRoot, '.install-zipfresh', 0)
+    const deepStamp = (Date.now() - 30 * 60_000) / 1000
+    utimesSync(join(zipFresh, 'extract'), deepStamp, deepStamp)
+    utimesSync(zipFresh, deepStamp, deepStamp)
+    makeStageDir(cacheRoot, '.install-edge-kept', INSTALL_STAGE_STALE_AFTER_MS - 1000) // 9 分 59 秒
+    makeStageDir(cacheRoot, '.install-edge-clean', INSTALL_STAGE_STALE_AFTER_MS + 1000) // 10 分 01 秒
+
+    const zipPath = makeCfTZip(root, '164.0.0.1')
+    const server = Bun.serve({ port: 0, fetch: () => new Response(Bun.file(zipPath)) })
+    servers.push(server)
+    await downloadAndInstallChromeForTesting(
+      { version: '164.0.0.1', zipUrl: `http://127.0.0.1:${server.port}/chrome.zip` },
+      cacheRoot,
+    )
+    expect(existsSync(zipFresh)).toBe(true)
+    expect(existsSync(join(cacheRoot, '.install-edge-kept'))).toBe(true)
+    expect(existsSync(join(cacheRoot, '.install-edge-clean'))).toBe(false)
+  })
+
+  it('旧暂存逐条容错：中间那个删不掉，前后两个仍被清掉（不整批放弃）', async () => {
+    const root = tempRoot('install-stage-partial')
+    const cacheRoot = join(root, 'cache')
+    makeStageDir(cacheRoot, '.install-a', INSTALL_STAGE_STALE_AFTER_MS + 60_000)
+    makeStageDir(cacheRoot, '.install-c', INSTALL_STAGE_STALE_AFTER_MS + 60_000)
+    // 中间的：0o500（无写位）子目录里有文件，rmSync 递归删除在 unlink 时抛 EACCES。
+    const midLocked = join(cacheRoot, '.install-mid', 'locked')
+    mkdirSync(midLocked, { recursive: true })
+    writeFileSync(join(midLocked, 'busy'), 'x')
+    const staleStamp = (Date.now() - INSTALL_STAGE_STALE_AFTER_MS - 60_000) / 1000
+    utimesSync(join(midLocked, 'busy'), staleStamp, staleStamp)
+    utimesSync(midLocked, staleStamp, staleStamp)
+    utimesSync(join(cacheRoot, '.install-mid'), staleStamp, staleStamp)
+    chmodSync(midLocked, 0o500)
+
+    const zipPath = makeCfTZip(root, '165.0.0.1')
+    const server = Bun.serve({ port: 0, fetch: () => new Response(Bun.file(zipPath)) })
+    servers.push(server)
+    await downloadAndInstallChromeForTesting(
+      { version: '165.0.0.1', zipUrl: `http://127.0.0.1:${server.port}/chrome.zip` },
+      cacheRoot,
+    )
+    expect(existsSync(join(cacheRoot, '.install-a'))).toBe(false)
+    expect(existsSync(join(cacheRoot, '.install-c'))).toBe(false)
+    expect(existsSync(join(cacheRoot, '.install-mid'))).toBe(true)
+    // 恢复权限，让 afterEach 的 rmSync 能清场。
+    chmodSync(midLocked, 0o700)
   })
 
   it('y8：非回环的 http 下载地址拒绝，回环 http 放行（协议校验）', async () => {

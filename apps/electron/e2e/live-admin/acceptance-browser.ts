@@ -93,7 +93,13 @@ export function predictableZipUrl(version: string): string {
 export const CACHE_KEEP_VERSIONS = 2
 /** .install- 残留的清理门槛：超过 1 天才动（正在进行的安装不碰）。 */
 export const CACHE_STAGE_GARBAGE_AFTER_MS = 24 * 60 * 60 * 1000
-/** 新安装开始前清旧 .install-* 暂存的门槛：10 分钟没动静（进行中的安装持续被写入，不会误删）。 */
+/**
+ * 新安装开始前清旧 .install-* 暂存的门槛：10 分钟没动静。进行中的安装安全的依据：
+ * 下载阶段 zip 内容持续写入刷新 zip mtime；下载结束后新鲜的还有 zip mtime（下载结束
+ * 时刻）与 extract/ mtime（解压开始时刻）——ditto 会把解出条目的 mtime 回写成归档里
+ * 的旧值，靠不住；此后尾巴有硬上限（ditto 300s + PlistBuddy/xattr/ps 超时 ≈ 6 分钟）
+ * 小于本门槛。调大 ditto 超时或在下载后加慢步骤时，必须重新对账这个阈值。
+ */
 export const INSTALL_STAGE_STALE_AFTER_MS = 10 * 60 * 1000
 
 const VERSION_PATTERN = /^\d+(\.\d+)+$/
@@ -199,9 +205,11 @@ export interface CachedBrowserInstall {
 }
 
 /**
- * 目录树内最近一次修改时间（含目录自身，限深）——判断安装暂存是否还在被写入：
- * 下载阶段 zip 文件内容持续写入会刷新文件 mtime，解压阶段持续建条目会刷新父目录
- * mtime，所以「进行中」的暂存新鲜、「打断遗留」的旧。条目 stat 失败按「刚刚动过」
+ * 目录树内最近一次修改时间（含目录自身，限深）——判断安装暂存是否还在被写入。
+ * 下载阶段 zip 内容持续写入刷新 zip mtime；ditto 会把解出条目的 mtime 回写成归档里的
+ * 旧值（不能靠解出条目），下载结束后靠 zip（下载结束时刻）与 extract/（解压开始时刻）
+ * 的新鲜 mtime 兜底，此后尾巴有硬上限（ditto 300s + PlistBuddy/xattr/ps 超时 ≈ 6 分钟）
+ * 小于 INSTALL_STAGE_STALE_AFTER_MS（对账说明见该常量注释）。条目 stat 失败按「刚刚动过」
  * 处理（保守不删）。
  */
 function newestMtimeMs(dir: string, depth = 4): number {
@@ -641,18 +649,24 @@ export async function downloadAndInstallChromeForTesting(
 
   mkdirSync(cacheRoot, { recursive: true })
   // 打断的安装留下半截 .install-* 暂存（真机实测：弱网下载 ~12.5 分钟，一次打断留 128MB，
-  // 原口径要等 24h 残留清理）。开始新安装前先清掉 10 分钟没动静的旧暂存；正在进行的安装
-  // （zip 持续写入、解压持续建条目）最近修改时间是新鲜的，不会被误删。.broken-* 口径不变
-  // （仍由安装尾部的残留清理统一清）。
+  // 原口径要等 24h 残留清理）。开始新安装前先清掉 10 分钟没动静的旧暂存；进行中的安装
+  // 靠 zip（下载结束时刻）与 extract/（解压开始时刻）的新鲜 mtime 兜底（ditto 会把解出
+  // 条目的 mtime 回写成归档旧值，靠不住），尾巴硬上限 ≈ 6 分钟 < 门槛，对账说明见
+  // INSTALL_STAGE_STALE_AFTER_MS。.broken-* 口径不变（仍由安装尾部的残留清理统一清）。
+  let stageEntries: string[] = []
   try {
-    for (const name of readdirSync(cacheRoot)) {
-      if (!name.startsWith('.install-')) continue
-      const full = join(cacheRoot, name)
+    stageEntries = readdirSync(cacheRoot)
+  } catch { /* 缓存根读不了：旧暂存留给下次，新暂存照常建 */ }
+  for (const name of stageEntries) {
+    if (!name.startsWith('.install-')) continue
+    const full = join(cacheRoot, name)
+    // 逐条容错：删不掉的跳过，继续清下一个（同安装尾部残留清理口径），不整批放弃。
+    try {
       if (Date.now() - newestMtimeMs(full) > INSTALL_STAGE_STALE_AFTER_MS) {
         rmSync(full, { recursive: true, force: true })
       }
-    }
-  } catch { /* 缓存根读不了：旧暂存留给下次，新暂存照常建 */ }
+    } catch { /* 单个暂存删除失败不挡后面的 */ }
+  }
   const stageDir = mkdtempSync(join(cacheRoot, '.install-'))
   try {
     const extractDir = join(stageDir, 'extract')
