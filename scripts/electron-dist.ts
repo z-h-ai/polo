@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 
+import { existsSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { isDeepStrictEqual, parseArgs } from 'node:util'
@@ -9,7 +10,14 @@ import {
   stagePlatformRuntimeHelpers,
   type PreparePlatformRuntimeOptions,
 } from './prepare-platform-runtime'
-import type { Arch, Platform } from './build/common'
+import {
+  ensureBundledDwsCli,
+  ensureBundledLarkCli,
+  getBundledDwsCliPath,
+  getBundledLarkCliPath,
+  type Arch,
+  type Platform,
+} from './build/common'
 import { finalizeMacUpdateManifest } from './finalize-electron-update-manifest'
 
 export interface ElectronDistOptions {
@@ -98,6 +106,7 @@ export async function writeDragFallbackBuilderConfig(electronDir: string): Promi
 }
 
 interface ElectronDistDependencies {
+  ensureConnectorRuntime: (options: ElectronDistOptions, env: Record<string, string>) => Promise<void>
   prepareRuntime: (options: PreparePlatformRuntimeOptions) => Promise<void>
   build: (options: ElectronDistOptions, env: Record<string, string>) => Promise<void>
   stageHelpers: (
@@ -132,13 +141,81 @@ async function runCommand(
   }
 }
 
+/**
+ * POO-486 hard packaging gate: the pinned lark-cli/dws binaries and the built
+ * WhatsApp/WeChat worker bundles MUST exist for the target platform before
+ * electron-builder runs. electron-builder silently skips absent sources in
+ * `files`/extraResources, so a package produced without them ships unable to
+ * connect (real devices observed CONNECT_CLI_MISSING for Feishu/DingTalk and
+ * the WeChat worker dying with spawn exit 1). Failing the release loudly is
+ * the only acceptable outcome; runElectronDist bootstraps all four before the
+ * build, so a throw here means that bootstrap failed or its output was
+ * removed.
+ */
+export function assertConnectorRuntimeArtifacts(options: ElectronDistOptions): void {
+  const platformKey = `${options.platform}-${options.arch}`
+  const required = [
+    {
+      name: 'bundled lark-cli (Feishu connector)',
+      path: getBundledLarkCliPath(options.platform, options.arch, options.electronDir),
+    },
+    {
+      name: 'bundled dws (DingTalk connector)',
+      path: getBundledDwsCliPath(options.platform, options.arch, options.electronDir),
+    },
+    {
+      name: 'WhatsApp worker bundle',
+      path: resolve(options.rootDir, 'packages', 'messaging-whatsapp-worker', 'dist', 'worker.cjs'),
+    },
+    {
+      name: 'WeChat worker bundle',
+      path: resolve(options.rootDir, 'packages', 'messaging-wechat-worker', 'dist', 'worker.cjs'),
+    },
+  ]
+  for (const { name, path } of required) {
+    if (!existsSync(path)) {
+      throw new Error(
+        `Required packaged artifact is missing for ${platformKey}: ${name} at ${path} — `
+        + `electron-builder skips absent sources, so the app would ship unable to connect `
+        + `(POO-486: CONNECT_CLI_MISSING / worker spawn exit 1). Refusing to package; the `
+        + `connector-runtime bootstrap must produce it before the electron-builder run.`,
+      )
+    }
+  }
+}
+
 const defaultDependencies: ElectronDistDependencies = {
+  // POO-486: the DMG must carry the pinned lark-cli/dws binaries AND the built
+  // WhatsApp/WeChat worker bundles. All four previously existed only via
+  // dev-chain side effects (scripts/electron-dev.ts) or stale worktree
+  // artifacts, so release packaging silently shipped without them. Bootstrap
+  // BEFORE electron:build (its electron:validate:cli chain re-asserts the
+  // artifacts), and assertConnectorRuntimeArtifacts hard-gates again right
+  // before electron-builder inside `package`.
+  async ensureConnectorRuntime(options, env) {
+    await ensureBundledLarkCli(options.platform, options.arch, options.electronDir)
+    await ensureBundledDwsCli(options.platform, options.arch, options.electronDir)
+    // Same worker builds the dev entry runs (build:wa-worker/build:wechat-worker).
+    await runCommand(
+      [process.execPath, 'run', 'scripts/build-wa-worker.ts'],
+      options.rootDir,
+      env,
+    )
+    await runCommand(
+      [process.execPath, 'run', 'scripts/build-wechat-worker.ts'],
+      options.rootDir,
+      env,
+    )
+  },
   prepareRuntime: preparePlatformRuntime,
   async build(options, env) {
     await runCommand([process.execPath, 'run', 'electron:build'], options.rootDir, env)
   },
   stageHelpers: stagePlatformRuntimeHelpers,
   async package(options, env) {
+    // POO-486: final gate immediately before electron-builder — never let a
+    // broken bootstrap turn into a silently broken DMG.
+    assertConnectorRuntimeArtifacts(options)
     const targetFlag = {
       darwin: '--mac',
       win32: '--win',
@@ -208,6 +285,10 @@ export async function runElectronDist(
     ...(options.dev ? { POLO_AI_DEV_RUNTIME: '1' } : {}),
   })
 
+  // POO-486: bootstrap the target platform's connector runtime (pinned
+  // lark-cli/dws downloads + WhatsApp/WeChat worker builds) BEFORE the build
+  // chain — electron:validate:cli inside it re-asserts their existence.
+  await dependencies.ensureConnectorRuntime(options, env)
   await dependencies.prepareRuntime(runtimeOptions)
   await dependencies.build(options, env)
   dependencies.stageHelpers(runtimeOptions)

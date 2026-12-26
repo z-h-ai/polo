@@ -25,9 +25,8 @@ export interface ConnectorCatalogEntry {
 }
 
 /**
- * The eight built-in bundles, in market-grid order (two columns, row-major,
- * exactly the confirmed picture): 飞书 / 钉钉 · 企业微信 / 微信 ·
- * 下载 / 桌面 · 文档 / 其他文件夹.
+ * The four built-in cloud bundles, in market-grid order (two columns,
+ * row-major, exactly the confirmed picture): 飞书 / 钉钉 · 企业微信 / 微信.
  */
 export const CONNECTOR_CATALOG: readonly ConnectorCatalogEntry[] = [
   {
@@ -56,30 +55,6 @@ export const CONNECTOR_CATALOG: readonly ConnectorCatalogEntry[] = [
     taglineKey: 'connector.bundle.wechat.tagline',
     icon: 'wechat',
   },
-  {
-    id: 'folder-downloads',
-    nameKey: 'connector.bundle.folderDownloads.name',
-    taglineKey: 'connector.bundle.folderDownloads.tagline',
-    icon: 'folder-downloads',
-  },
-  {
-    id: 'folder-desktop',
-    nameKey: 'connector.bundle.folderDesktop.name',
-    taglineKey: 'connector.bundle.folderDesktop.tagline',
-    icon: 'folder-desktop',
-  },
-  {
-    id: 'folder-documents',
-    nameKey: 'connector.bundle.folderDocuments.name',
-    taglineKey: 'connector.bundle.folderDocuments.tagline',
-    icon: 'folder-documents',
-  },
-  {
-    id: 'folder-custom',
-    nameKey: 'connector.bundle.folderCustom.name',
-    taglineKey: 'connector.bundle.folderCustom.tagline',
-    icon: 'folder-custom',
-  },
 ] as const
 
 const CATALOG_BY_ID = new Map<string, ConnectorCatalogEntry>(
@@ -91,7 +66,7 @@ export function getConnectorCatalogEntry(id: string): ConnectorCatalogEntry | un
   return CATALOG_BY_ID.get(id)
 }
 
-/** True when the id names one of the eight built-in bundles. */
+/** True when the id names one of the four built-in bundles. */
 export function isConnectorId(id: string): id is ConnectorId {
   return CATALOG_BY_ID.has(id)
 }

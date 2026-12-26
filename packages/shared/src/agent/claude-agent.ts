@@ -1693,7 +1693,7 @@ export class ClaudeAgent extends BaseAgent {
           undefined,
           this.sessionStorage,
           this.workingDirectory,
-          { allowRequestUserInput: this.allowRequestUserInput, allowRenderUi: this.allowRenderUi, allowGenerateApp: this.allowGenerateApp, allowGoalUpdate: this.allowGoalUpdate, allowProjectContext: this.allowProjectContext, allowFeishuConnectorTools: this.allowFeishuConnectorTools, allowFolderConnectorTools: this.allowFolderConnectorTools, allowDingtalkConnectorTools: this.allowDingtalkConnectorTools, allowWecomConnectorTools: this.allowWecomConnectorTools, projectFilesWritable: this.projectFilesWritable, allowFileEditAt: this.allowFileEditAt, allowProjectAutomations: sessionAllowsProjectAutomations(sessionId), allowDelegate: this.allowDelegate, sessionDir: this.resolveSessionDir() },
+          { allowRequestUserInput: this.allowRequestUserInput, allowRenderUi: this.allowRenderUi, allowGenerateApp: this.allowGenerateApp, allowGoalUpdate: this.allowGoalUpdate, allowProjectContext: this.allowProjectContext, allowFeishuConnectorTools: this.allowFeishuConnectorTools, allowDingtalkConnectorTools: this.allowDingtalkConnectorTools, allowWecomConnectorTools: this.allowWecomConnectorTools, projectFilesWritable: this.projectFilesWritable, allowFileEditAt: this.allowFileEditAt, allowProjectAutomations: sessionAllowsProjectAutomations(sessionId), allowDelegate: this.allowDelegate, sessionDir: this.resolveSessionDir() },
         ),
         // Polo AI documentation - always available for searching setup guides
         // This is a public Mintlify MCP server, no auth needed
@@ -4189,7 +4189,6 @@ This is a branched conversation. All prior messages in this conversation are par
     const dataSources = visibleDelegateBrainDataSourceNames({
       projectContext: this.allowProjectContext,
       feishu: this.allowFeishuConnectorTools,
-      folder: this.allowFolderConnectorTools,
       dingtalk: this.allowDingtalkConnectorTools,
       wecom: this.allowWecomConnectorTools,
     });

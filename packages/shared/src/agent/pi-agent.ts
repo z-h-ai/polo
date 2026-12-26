@@ -149,7 +149,6 @@ import {
   GOAL_UPDATE_TOOL_NAME,
   PROJECT_CONTEXT_TOOL_NAME_SET,
   CONNECTOR_FEISHU_TOOL_NAME_SET,
-  CONNECTOR_FOLDER_TOOL_NAME_SET,
   CONNECTOR_DINGTALK_TOOL_NAME_SET,
   CONNECTOR_WECOM_TOOL_NAME_SET,
   LOAD_TOOLS_TOOL_NAME,
@@ -959,7 +958,6 @@ export class PiAgent extends BaseAgent {
   // subprocess — same drift detection, one tracker per family (a family
   // connecting/disconnecting mid-process re-registers exactly its tools).
   private _lastRegisteredAllowFeishuConnectorTools: boolean = false;
-  private _lastRegisteredAllowFolderConnectorTools: boolean = false;
   private _lastRegisteredAllowDingtalkConnectorTools: boolean = false;
   private _lastRegisteredAllowWecomConnectorTools: boolean = false;
 
@@ -1608,7 +1606,6 @@ export class PiAgent extends BaseAgent {
       // POO-486 P1-4: the connector tools ride the per-turn PER-FAMILY
       // connected verdicts — each participates in the drift detection below.
       allowFeishuConnectorTools: this.allowFeishuConnectorTools,
-      allowFolderConnectorTools: this.allowFolderConnectorTools,
       allowDingtalkConnectorTools: this.allowDingtalkConnectorTools,
       allowWecomConnectorTools: this.allowWecomConnectorTools,
       // POO-358: the two project WRITE tools ride their own per-turn gate
@@ -1710,7 +1707,6 @@ export class PiAgent extends BaseAgent {
     this._lastRegisteredAllowProjectContext = this.allowProjectContext;
     this._lastRegisteredAllowProjectAutomations = sessionAllowsProjectAutomations(this.config.session?.id || '');
     this._lastRegisteredAllowFeishuConnectorTools = this.allowFeishuConnectorTools;
-    this._lastRegisteredAllowFolderConnectorTools = this.allowFolderConnectorTools;
     this._lastRegisteredAllowDingtalkConnectorTools = this.allowDingtalkConnectorTools;
     this._lastRegisteredAllowWecomConnectorTools = this.allowWecomConnectorTools;
     this._lastRegisteredProjectFilesWritable = this.projectFilesWritable;
@@ -1740,10 +1736,9 @@ export class PiAgent extends BaseAgent {
     // family connects/disconnects for the session's space — either direction
     // re-registers the toolset.
     const cntFeishuDrifted = this._lastRegisteredAllowFeishuConnectorTools !== this.allowFeishuConnectorTools;
-    const cntFolderDrifted = this._lastRegisteredAllowFolderConnectorTools !== this.allowFolderConnectorTools;
     const cntDingtalkDrifted = this._lastRegisteredAllowDingtalkConnectorTools !== this.allowDingtalkConnectorTools;
     const cntWecomDrifted = this._lastRegisteredAllowWecomConnectorTools !== this.allowWecomConnectorTools;
-    const cntDrifted = cntFeishuDrifted || cntFolderDrifted || cntDingtalkDrifted || cntWecomDrifted;
+    const cntDrifted = cntFeishuDrifted || cntDingtalkDrifted || cntWecomDrifted;
     const pfwDrifted = this._lastRegisteredProjectFilesWritable !== this.projectFilesWritable;
     // POO-450 (U6): the file-editor tools' armed flag drifts between an
     // armed turn (named-file authorization carried / allow-all) and a bare
@@ -3419,16 +3414,10 @@ export class PiAgent extends BaseAgent {
       // space has THEIR OWN family connected — a stale registration (or a
       // use_tool dispatch) must never reach the handler when that family's
       // gate is off. Each message names the family the invoked tool belongs
-      // to (飞书 / 文件夹 / 钉钉 / 企业微信).
+      // to (飞书 / 钉钉 / 企业微信).
       if (CONNECTOR_FEISHU_TOOL_NAME_SET.has(toolName) && !this.allowFeishuConnectorTools) {
         return {
           content: '当前会话的空间还没有连接飞书。你可以在连接器页面点击飞书卡片完成连接，连接后再试一次。',
-          isError: true,
-        };
-      }
-      if (CONNECTOR_FOLDER_TOOL_NAME_SET.has(toolName) && !this.allowFolderConnectorTools) {
-        return {
-          content: '当前会话的空间还没有连接文件夹。你可以在连接器页面连接「下载 / 桌面 / 文稿 / 其他文件夹」后再试一次。',
           isError: true,
         };
       }

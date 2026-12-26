@@ -248,6 +248,16 @@ export class DingtalkConnectorDriver {
     return this.activeSessions.has(key)
   }
 
+  /**
+   * The authorization page URL the live session last opened (null when no
+   * live session or nothing admitted yet) — re-opened on a second connect
+   * click instead of CONNECT_SESSION_EXISTS (the Feishu-driver discipline).
+   */
+  lastVerificationUrl(accountId: string, productSpaceId: string): string | null {
+    const key = connectorInstanceKey(accountId, productSpaceId, 'dingtalk')
+    return this.activeSessions.get(key)?.lastVerificationUrl ?? null
+  }
+
   /** Cancel any live session for the scope (no-op when none). */
   cancelActiveSession(accountId: string, productSpaceId: string): void {
     const key = connectorInstanceKey(accountId, productSpaceId, 'dingtalk')
@@ -287,7 +297,7 @@ export class DingtalkConnectorDriver {
   async isAuthorized(accountId: string, productSpaceId: string): Promise<boolean> {
     const result = await this.runCli(accountId, productSpaceId, ['auth', 'status', '--readonly', '--format', 'json'])
     if (!result.ok) return false
-    return parseDingtalkAuthStatusAuthorized(result.stdout)
+    return parseDingtalkAuthStatusAuthorized(`${result.stdout}\n${result.stderr}`)
   }
 
   /** `doc search --query <q> --format json` — the user's own readable docs. */
@@ -393,30 +403,46 @@ export class DingtalkConnectorDriver {
       })
     })
 
-    // The raw stream is buffered: event delivery can lose the race against a
-    // fast first poll, and the loop below re-extracts BOTH signals (URL and
-    // admin-pending) from the buffer so each hook always fires exactly once
-    // no matter which ordering wins.
+    // The raw streams are buffered: event delivery can lose the race against
+    // a fast first poll, and the loop below re-extracts BOTH signals (URL and
+    // admin-pending) from the buffers so each hook always fires exactly once
+    // no matter which ordering wins. STDERR is scanned side by side with
+    // stdout — the lark-cli lesson (POO-486 真机验收): CLIs route QR art,
+    // verification URLs and human-readable status through stderr freely, and
+    // an output stream that only watches stdout silently loses the page.
     let verificationUrl: string | null = null
     let stdoutBuffer = ''
+    let stderrBuffer = ''
     const admitVerificationUrl = (found: string | null): void => {
       if (!found || verificationUrl) return
       // 授权 URL 白名单: only the official DingTalk domains ever reach the
       // system browser; a rejected URL does not consume the slot.
       if (!isAllowedDingtalkAuthUrl(found)) return
       verificationUrl = found
+      session.noteVerificationUrl(found)
+      // Full URL on purpose: the walkthrough may need to deliver the page
+      // manually when LaunchServices is wedged (see the Feishu driver).
+      console.error(`[dingtalk-driver] verification URL admitted: ${found}`)
       try {
         hooks.onVerificationUrl?.(found)
       } catch {
         // A broken browser-open hook must not fail the connect itself.
       }
     }
-    child.stdout?.on('data', (chunk: Buffer) => {
+    const admitStreamChunk = (chunk: Buffer, target: 'stdout' | 'stderr'): void => {
       if (session.finished) return
-      stdoutBuffer += String(chunk)
-      admitVerificationUrl(extractDingtalkVerificationUrl(stdoutBuffer))
-      admitAdminPending(session, stdoutBuffer, hooks)
-    })
+      if (target === 'stdout') {
+        stdoutBuffer += String(chunk)
+        if (stdoutBuffer.length > 1024 * 1024) stdoutBuffer = stdoutBuffer.slice(-512 * 1024)
+      } else {
+        stderrBuffer += String(chunk)
+        if (stderrBuffer.length > 1024 * 1024) stderrBuffer = stderrBuffer.slice(-512 * 1024)
+      }
+      admitVerificationUrl(extractDingtalkVerificationUrl(stdoutBuffer) ?? extractDingtalkVerificationUrl(stderrBuffer))
+      admitAdminPending(session, `${stdoutBuffer}\n${stderrBuffer}`, hooks)
+    }
+    child.stdout?.on('data', (chunk: Buffer) => admitStreamChunk(chunk, 'stdout'))
+    child.stderr?.on('data', (chunk: Buffer) => admitStreamChunk(chunk, 'stderr'))
 
     child.on('close', (code) => {
       if (session.finished) return
@@ -424,6 +450,11 @@ export class DingtalkConnectorDriver {
       // still are) waiting on the admin's approval the outcome names THAT
       // stall — the card's wait line already told the user what happened —
       // otherwise it's a plain CLI failure.
+      if (!session.adminPendingSeen) {
+        console.error(
+          `[dingtalk-driver] auth login --device exited ${code ?? 'signal ' + String(child.signalCode)}; stderr tail: ${stderrBuffer.trim().slice(-400) || '(empty)'}`,
+        )
+      }
       session.finish({
         outcome: 'failed',
         reason: session.adminPendingSeen ? 'admin_pending' : 'cli_error',
@@ -434,9 +465,9 @@ export class DingtalkConnectorDriver {
 
     // Poll authorization status until connected / cancelled / deadline.
     while (!session.finished) {
-      // Ordering-proof signal pickup from the buffered stream.
-      if (!verificationUrl) admitVerificationUrl(extractDingtalkVerificationUrl(stdoutBuffer))
-      admitAdminPending(session, stdoutBuffer, hooks)
+      // Ordering-proof signal pickup from the buffered streams.
+      if (!verificationUrl) admitVerificationUrl(extractDingtalkVerificationUrl(stdoutBuffer) ?? extractDingtalkVerificationUrl(stderrBuffer))
+      admitAdminPending(session, `${stdoutBuffer}\n${stderrBuffer}`, hooks)
       const authorized = await this.pollAuthorizedSafe(session, accountId, productSpaceId)
       if (session.finished) break
       if (authorized) {
@@ -460,7 +491,7 @@ export class DingtalkConnectorDriver {
       )
       if (session.finished) return false
       if (!result.ok) return false
-      return parseDingtalkAuthStatusAuthorized(result.stdout)
+      return parseDingtalkAuthStatusAuthorized(`${result.stdout}\n${result.stderr}`)
     } catch {
       return false
     }
@@ -471,7 +502,7 @@ export class DingtalkConnectorDriver {
     accountId: string,
     productSpaceId: string,
     args: string[],
-  ): Promise<{ ok: boolean; stdout: string }> {
+  ): Promise<{ ok: boolean; stdout: string; stderr: string }> {
     const home = this.instanceHomeDir(accountId, productSpaceId)
     mkdirSync(join(home, '.config'), { recursive: true, mode: 0o700 })
     return this.runCliIn(home, args)
@@ -482,37 +513,42 @@ export class DingtalkConnectorDriver {
     args: string[],
     session?: DingtalkConnectSessionImpl,
     timeoutMs: number = CLI_RUN_TIMEOUT_MS,
-  ): Promise<{ ok: boolean; stdout: string }> {
+  ): Promise<{ ok: boolean; stdout: string; stderr: string }> {
     // P1-2: every spawn (polls, one-shots, logout) rides the staged copy.
     let cliPath: string
     try {
       cliPath = await this.resolveRunnableCliPath()
     } catch {
-      return { ok: false, stdout: '' }
+      return { ok: false, stdout: '', stderr: '' }
     }
     return new Promise((resolve) => {
       let child: ChildProcess
       try {
         child = spawn(cliPath, args, { env: instanceCliEnv(home), stdio: ['ignore', 'pipe', 'pipe'] })
       } catch {
-        resolve({ ok: false, stdout: '' })
+        resolve({ ok: false, stdout: '', stderr: '' })
         return
       }
       if (session) session.attachTransientChild(child)
       let stdout = ''
+      let stderr = ''
       const timer = setTimeout(() => child.kill('SIGKILL'), timeoutMs)
       timer.unref?.()
       child.stdout?.on('data', (chunk: Buffer) => {
         stdout += String(chunk)
         if (stdout.length > 8 * 1024 * 1024) child.kill('SIGKILL')
       })
+      child.stderr?.on('data', (chunk: Buffer) => {
+        stderr += String(chunk)
+        if (stderr.length > 8 * 1024 * 1024) child.kill('SIGKILL')
+      })
       child.on('error', () => {
         clearTimeout(timer)
-        resolve({ ok: false, stdout })
+        resolve({ ok: false, stdout, stderr })
       })
       child.on('close', (code) => {
         clearTimeout(timer)
-        resolve({ ok: code === 0, stdout })
+        resolve({ ok: code === 0, stdout, stderr })
       })
     })
   }
@@ -546,6 +582,17 @@ class DingtalkConnectSessionImpl {
 
   get finished(): boolean {
     return this._finished
+  }
+
+  /** Latest admitted authorization page URL (re-open affordance; see driver). */
+  private _lastVerificationUrl: string | null = null
+
+  noteVerificationUrl(url: string): void {
+    this._lastVerificationUrl = url
+  }
+
+  get lastVerificationUrl(): string | null {
+    return this._lastVerificationUrl
   }
 
   /** True once the「待管理员审批」state has been seen on the CLI stream. */

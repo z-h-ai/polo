@@ -305,6 +305,84 @@ describe('WecomConnectorDriver session (fake socket doubles)', () => {
 })
 
 // ---------------------------------------------------------------------------
+// QR pairing — the official「扫码接入智能机器人」open channel
+// ---------------------------------------------------------------------------
+
+describe('WecomConnectorDriver QR pairing (fetch double)', () => {
+  function makeFetch(
+    queryResults: Array<Record<string, unknown>>,
+  ): { fetchImpl: (input: string, init?: RequestInit) => Promise<Response>; calls: Array<{ url: string; init?: RequestInit }> } {
+    const calls: Array<{ url: string; init?: RequestInit }> = []
+    let poll = 0
+    const fetchImpl = async (input: string, init?: RequestInit) => {
+      calls.push({ url: input, init })
+      if (input.includes('/ai/qc/generate')) {
+        return new Response(JSON.stringify({ data: { scode: 'SC-1', auth_url: 'https://work.weixin.qq.com/ai/qc/c?x' } }), { status: 200 })
+      }
+      if (input.includes('/ai/qc/query_result')) {
+        const body = queryResults[Math.min(poll, queryResults.length - 1)]
+        poll += 1
+        return new Response(JSON.stringify(body), { status: 200 })
+      }
+      return new Response('no route', { status: 404 })
+    }
+    return { fetchImpl, calls }
+  }
+
+  test('mints the scode, opens the wizard page, and hands back BotID+Secret on success', async () => {
+    const { fetchImpl, calls } = makeFetch([
+      { data: { status: 'waiting' } },
+      { data: { status: 'success', bot_info: { botid: 'bot-9', secret: 'sec-9' } } },
+    ])
+    const driver = new WecomConnectorDriver({ fetchImpl, now: () => Date.now() })
+    const urls: string[] = []
+    const session = driver.startQrPairing('acc-qr', 'space-qr', {
+      onVerificationUrl: (url) => urls.push(url),
+    })
+    const outcome = await session.done
+    expect(outcome.outcome).toBe('connected')
+    if (outcome.outcome === 'connected') {
+      expect(outcome.credentials).toEqual({ botId: 'bot-9', secret: 'sec-9' })
+    }
+    // The wizard page URL rode the hook (source + scode, verbatim Today shape).
+    expect(urls).toEqual(['https://work.weixin.qq.com/ai/qc/gen?source=wecom_cli_external&scode=SC-1'])
+    // Generate is anonymous + carries the wecom_cli_external source constant.
+    expect(calls[0]?.url).toContain('https://work.weixin.qq.com/ai/qc/generate?source=wecom_cli_external')
+  })
+
+  test('maps a lapsed pairing window to an honest timeout failure', async () => {
+    const driver = new WecomConnectorDriver({
+      fetchImpl: async (input) => {
+        if (input.includes('/ai/qc/generate')) {
+          return new Response(JSON.stringify({ data: { scode: 'SC-T', auth_url: 'https://work.weixin.qq.com/ai/qc/c?x' } }), { status: 200 })
+        }
+        return new Response(JSON.stringify({ data: { status: 'waiting' } }), { status: 200 })
+      },
+      // Accelerated clock (1 real second = 1000 virtual seconds): the
+      // 5-minute pairing window lapses in ~0.3 real seconds → honest
+      // timeout without any real waiting.
+      now: (() => {
+        const t0 = Date.now()
+        return () => t0 + (Date.now() - t0) * 1000
+      })(),
+    })
+    const session = driver.startQrPairing('acc-qr-t', 'space-qr-t')
+    const outcome = await session.done
+    expect(outcome.outcome).toBe('failed')
+    if (outcome.outcome === 'failed') expect(outcome.reason).toBe('timeout')
+  })
+
+  test('cancel settles the session immediately', async () => {
+    const { fetchImpl } = makeFetch([{ data: { status: 'waiting' } }])
+    const driver = new WecomConnectorDriver({ fetchImpl, now: () => Date.now() })
+    const session = driver.startQrPairing('acc-qr-c', 'space-qr-c')
+    session.cancel()
+    const outcome = await session.done
+    expect(outcome.outcome).toBe('cancelled')
+  })
+})
+
+// ---------------------------------------------------------------------------
 // The official doc-MCP client (streamableHTTP JSON-RPC)
 // ---------------------------------------------------------------------------
 

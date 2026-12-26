@@ -50,7 +50,6 @@ function keyParts(overrides: Partial<Parameters<typeof sessionScopedToolsCacheKe
     allowGoalUpdate: false,
     allowProjectContext: false,
     allowFeishuConnectorTools: false,
-    allowFolderConnectorTools: false,
     allowDingtalkConnectorTools: false,
     allowWecomConnectorTools: false,
     projectFilesWritable: true,

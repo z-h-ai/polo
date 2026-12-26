@@ -9,8 +9,6 @@
  */
 export {
   connectorInstanceKey,
-  FOLDER_CONNECTOR_IDS,
-  isFolderConnectorId,
   type ConnectionInstance,
   type ConnectorConnectFailureReason,
   type ConnectorId,
@@ -18,8 +16,6 @@ export {
   type ConnectorScope,
   type ConnectorStatus,
   type DingtalkConnectFailureReason,
-  type FolderConnectorId,
-  type FolderConnectFailureReason,
   type WecomConnectFailureReason,
 } from './types'
 export {

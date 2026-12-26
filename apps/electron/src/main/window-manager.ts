@@ -17,6 +17,30 @@ import { applyPersistedZoomOnLoad } from './ui-zoom'
 import type { WorkbenchWindowContext, NewWindowRequestSource, NewWindowResult } from '../shared/types'
 import { captureTrustedSessionScope, getAccountTransitionEpoch, getTrustedAccountGeneration, isAccountTransitionInProgress } from '@polo-ai/server-core/handlers/rpc/trusted-product-space-account'
 import { isSwitchInProgress, isRuntimeOfflineReadOnly, isRuntimeProductSpaceRestricted } from '@polo-ai/server-core/runtime/product-space-executions'
+// POO-486: the connector auth window navigates ONLY within the same official
+// domains the drivers' URL whitelist gates — reuse the exact predicates so
+// the window can never be pointed anywhere else.
+import { isAllowedFeishuAuthUrl } from './connectors/feishu-driver'
+import { isAllowedDingtalkAuthUrl } from './connectors/dingtalk-driver'
+
+/**
+ * POO-486: connector help/guide pages ride the same Polo-owned window. The
+ * allowlist is its own tiny const — these are DOCUMENTATION hosts, not
+ * authorization hosts, so the drivers' auth predicates deliberately do not
+ * cover them.
+ */
+const CONNECTOR_GUIDE_URL_DOMAINS = ['work.weixin.qq.com']
+
+export function isAllowedConnectorGuideUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url)
+    if (parsed.protocol !== 'https:') return false
+    const host = parsed.hostname.toLowerCase()
+    return CONNECTOR_GUIDE_URL_DOMAINS.some(domain => host === domain || host.endsWith(`.${domain}`))
+  } catch {
+    return false
+  }
+}
 
 // Vite dev server URL for hot reload
 const VITE_DEV_SERVER_URL = process.env.VITE_DEV_SERVER_URL
@@ -95,6 +119,17 @@ export interface CreateWindowOptions {
 
 export class WindowManager {
   private auxiliaryRenderers = new Map<number, { workspaceId: string | null; host: BrowserWindow }>()
+  /**
+   * POO-486: the dedicated connector authorization windows (飞书/钉钉), keyed
+   * by connector id. Today-style UX — the pairing page opens in a SMALL
+   * SELF-OWNED window instead of hijacking the user's browser tabs, and Polo
+   * closes it itself the moment the connect session settles (the driver keeps
+   * polling auth status server-side, so no callback scheme is needed to
+   * detect "done"). The auth partition is persistent and connector-local:
+   * repeat connects keep the provider login state (Today's shared-login
+   * behavior), and the user's own browser profile is never touched.
+   */
+  private connectorAuthWindows = new Map<string, BrowserWindow>()
   private windows: Map<number, ManagedWindow> = new Map()  // webContents.id → ManagedWindow
   private focusedModeWindows: Set<number> = new Set()  // webContents.id of windows in focused mode
   private pendingCloseTimeouts: Map<number, NodeJS.Timeout> = new Map()  // Fallback timeouts for window close
@@ -304,12 +339,112 @@ export class WindowManager {
       return
     }
 
+    // POO-486: connector help/guide pages (e.g. the WeCom modal's「如何获取
+    // Bot ID」doc) are part of the CONNECT flow — they open in Polo's own
+    // window like every authorization surface, never hijacking the user's
+    // browser (and never depending on the OS open funnel being healthy).
+    if (isAllowedConnectorGuideUrl(url)) {
+      this.openConnectorAuthWindow(url, 'guide')
+      return
+    }
+
     void shell.openExternal(url).catch(() => {
       windowLog.warn(
         `[url-safety] Failed to open external URL from ${context}`,
         describeUrlForLog(url),
       )
     })
+  }
+
+  /**
+   * POO-486 — the connector authorization page opens in a dedicated,
+   * Polo-owned compact window (the Today pattern): never the user's browser,
+   * closed BY Polo when the connect session settles. One window per
+   * connector: the Feishu create→authorize auto-chain navigates the SAME
+   * window (page 2 replaces page 1), exactly like Today's single auth
+   * surface. The persistent `connector-auth` partition keeps the provider
+   * login state across connects (system-browser-like), while staying fully
+   * separate from both the user's browser profile and Polo's webview
+   * partitions.
+   */
+  openConnectorAuthWindow(url: string, connectorId: 'feishu' | 'dingtalk' | 'wecom' | 'guide'): void {
+    const allowed =
+      connectorId === 'feishu'
+        ? isAllowedFeishuAuthUrl
+        : connectorId === 'dingtalk'
+          ? isAllowedDingtalkAuthUrl
+          // wecom (ai/qc/* wizard) and guide pages live on work.weixin.qq.com
+          : isAllowedConnectorGuideUrl
+    // The drivers already whitelist-gate every URL handed here; the window's
+    // navigation guard re-checks so nothing inside the session can steer it
+    // off the official domains.
+    if (!allowed(url)) {
+      windowLog.warn(`[connector-auth] Refused non-official ${connectorId} auth URL`, describeUrlForLog(url))
+      return
+    }
+    const existing = this.connectorAuthWindows.get(connectorId)
+    if (existing && !existing.isDestroyed()) {
+      void existing.loadURL(url)
+      if (existing.isMinimized()) existing.restore()
+      existing.show()
+      existing.focus()
+      return
+    }
+    const title =
+      connectorId === 'feishu'
+        ? '连接飞书 · Polo'
+        : connectorId === 'dingtalk'
+          ? '连接钉钉 · Polo'
+          : connectorId === 'wecom'
+            ? '连接企业微信 · Polo'
+            : '帮助 · Polo'
+    const win = new BrowserWindow({
+      width: 480,
+      height: 680,
+      show: false,
+      title,
+      autoHideMenuBar: true,
+      backgroundColor: '#ffffff',
+      webPreferences: {
+        partition: 'persist:connector-auth',
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        spellcheck: false,
+      },
+    })
+    win.webContents.on('will-navigate', (event, navUrl) => {
+      if (!allowed(navUrl)) {
+        windowLog.warn(`[connector-auth] Blocked ${connectorId} window navigation off official domains`, describeUrlForLog(navUrl))
+        event.preventDefault()
+      }
+    })
+    // Popups (OAuth helper windows etc.) fold back into the same window when
+    // official; everything else is denied outright.
+    win.webContents.setWindowOpenHandler(({ url: popupUrl }) => {
+      if (allowed(popupUrl)) {
+        void win.loadURL(popupUrl)
+      } else {
+        windowLog.warn(`[connector-auth] Blocked ${connectorId} window popup`, describeUrlForLog(popupUrl))
+      }
+      return { action: 'deny' }
+    })
+    win.on('closed', () => {
+      if (this.connectorAuthWindows.get(connectorId) === win) this.connectorAuthWindows.delete(connectorId)
+    })
+    win.once('ready-to-show', () => win.show())
+    this.connectorAuthWindows.set(connectorId, win)
+    void win.loadURL(url)
+  }
+
+  /**
+   * Close the connector's auth window — called when the connect session
+   * settles (connected / cancelled / failed). No-op when nothing is open.
+   */
+  closeConnectorAuthWindow(connectorId: 'feishu' | 'dingtalk' | 'wecom'): void {
+    const win = this.connectorAuthWindows.get(connectorId)
+    this.connectorAuthWindows.delete(connectorId)
+    if (win && !win.isDestroyed()) win.destroy()
   }
 
   private setupWebviewSecurity(): void {

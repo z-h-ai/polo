@@ -15,13 +15,9 @@ describe('connector catalog', () => {
     'dingtalk',
     'wecom',
     'wechat',
-    'folder-downloads',
-    'folder-desktop',
-    'folder-documents',
-    'folder-custom',
   ]
 
-  it('lists exactly the eight built-in bundles in market-grid order', () => {
+  it('lists exactly the four built-in bundles in market-grid order', () => {
     expect(CONNECTOR_CATALOG.map(entry => entry.id)).toEqual(EXPECTED_IDS)
   })
 

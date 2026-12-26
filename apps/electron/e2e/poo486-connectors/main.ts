@@ -219,7 +219,7 @@ const MARKET_PROBE = `(() => {
     id: (c.getAttribute('data-testid') || '').replace('connector-card-', ''),
     status: c.getAttribute('data-status'),
   }))
-  const privacy = Array.from(view.querySelectorAll('p')).find(p => (p.innerText || '').includes('随时断开连接')) || null
+  const privacy = Array.from(view.querySelectorAll('p')).find(p => (p.innerText || '').includes('断开连接')) || null
   let privacyVisible = false
   let privacyInViewport = false
   if (privacy) {
@@ -232,7 +232,7 @@ const MARKET_PROBE = `(() => {
   return {
     present: true,
     h1,
-    subtitle: text.includes('连接你常用的服务'),
+    subtitle: text.includes('选一个你天天在用的，连上就能用。'),
     spaceNote: text.includes('连接按空间各自独立，互不影响'),
     cardCount: cards.length,
     cards,
@@ -582,11 +582,11 @@ async function journeyMain() {
 
   await until(async () => (await js<MarketProbe>(MARKET_PROBE)).present === true, 10000)
   const market = await js<MarketProbe>(MARKET_PROBE)
-  check('C1', 'C1 market page title 「我需要了解你，才能帮助你」', market.h1 === '我需要了解你，才能帮助你', { h1: market.h1 })
+  check('C1', 'C1 market page title 「连上后，Polo 就能在这些地方帮你做事」', market.h1 === '连上后，Polo 就能在这些地方帮你做事', { h1: market.h1 })
   check('C1', 'C1 subtitle + space-independence small-print render',
     market.subtitle === true && market.spaceNote === true, { subtitle: market.subtitle, spaceNote: market.spaceNote })
-  check('C1', 'C1 exactly 8 catalog cards render', market.cardCount === 8, { cardCount: market.cardCount, cards: market.cards })
-  const expectedCards = ['feishu', 'dingtalk', 'wecom', 'wechat', 'folder-downloads', 'folder-desktop', 'folder-documents', 'folder-custom']
+  check('C1', 'C1 exactly 4 catalog cards render', market.cardCount === 4, { cardCount: market.cardCount, cards: market.cards })
+  const expectedCards = ['feishu', 'dingtalk', 'wecom', 'wechat']
   const cardIds = (market.cards ?? []).map(c => c.id)
   check('C1', 'C1 cards carry the catalog ids in market order', JSON.stringify(cardIds) === JSON.stringify(expectedCards), { cardIds })
   check('C1', 'C1 all cards idle before any connect', (market.cards ?? []).every(c => c.status === 'idle'), { cards: market.cards })
@@ -782,7 +782,7 @@ async function journeyRestore() {
     await clickSelector('[data-tab-id="connector"]'), null)
   await until(async () => (await js<MarketProbe>(MARKET_PROBE)).present === true, 10000)
   const market = await js<MarketProbe>(MARKET_PROBE)
-  check('C6', 'C6 restored market renders (8 cards)', market.present === true && market.cardCount === 8, { cardCount: market.cardCount })
+  check('C6', 'C6 restored market renders (4 cards)', market.present === true && market.cardCount === 4, { cardCount: market.cardCount })
 
   await until(async () => (await cardState('feishu')).status === 'connected', 10000)
   const feishuCard = await cardState('feishu')

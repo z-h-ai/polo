@@ -13,7 +13,7 @@ import {
 
 describe('delegate 工具白名单', () => {
   it('只读工具在清单内', () => {
-    for (const name of ['read', 'grep', 'find', 'ls', 'project_context_search', 'project_context_read', 'project_context_grep', 'project_context_read_lines', 'connector_feishu_search', 'connector_feishu_fetch', 'connector_folder_read', 'connector_dingtalk_search', 'connector_wecom_fetch']) {
+    for (const name of ['read', 'grep', 'find', 'ls', 'project_context_search', 'project_context_read', 'project_context_grep', 'project_context_read_lines', 'connector_feishu_search', 'connector_feishu_fetch', 'connector_dingtalk_search', 'connector_wecom_fetch']) {
       expect(isDelegateToolAllowed(name)).toBe(true);
     }
   });

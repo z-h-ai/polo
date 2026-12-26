@@ -668,11 +668,14 @@ describe('C11 R16 管理技能入口', () => {
     expect(screen.queryByTestId('home-apps-manage-skills')).toBeNull()
   })
 
-  it('无已提交空间时整行应用标题不渲染 → 入口也不存在', async () => {
+  it('无已提交空间时 strip 行渲染但只含连接器 tile（POO-486 常驻入口）', async () => {
     // Signed-out MemberCatalog hook (productSpace null): the page still needs
-    // the ProductSpaceProvider mount (the launch-handoff hook requires it),
-    // but with no committed space on the catalog the Apps header row — and
-    // with it the entry — never renders.
+    // the ProductSpaceProvider mount (the launch-handoff hook requires it).
+    // POO-486: the connector tile lives at the strip's head UNCONDITIONALLY —
+    // the builtin's open door no longer dies with the committed space — so
+    // the apps section (title + row) renders with ONLY the connector tile
+    // (no space entries, no mine group); the manage-skills entry stays
+    // absent.
     appCatalogHook = signedOutCatalogHook()
     const value = {
       accountId: ACCOUNT_ID,
@@ -703,8 +706,12 @@ describe('C11 R16 管理技能入口', () => {
       ) },
     ))
     await waitFor(() => expect(screen.getByTestId('home-app-hub')).toBeTruthy())
-    expect(screen.queryByTestId('home-apps-title')).toBeNull()
+    expect(screen.getByTestId('home-apps-title')).toBeTruthy()
     expect(screen.queryByTestId('home-apps-manage-skills')).toBeNull()
+    // The row renders with ONLY the connector tile (strip head, POO-486).
+    const stripItems = screen.queryAllByTestId(/^home-apps-strip-item-/)
+    expect(stripItems).toHaveLength(1)
+    expect(stripItems[0].getAttribute('data-testid')).toBe('home-apps-strip-item-connector')
   })
 })
 

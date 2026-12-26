@@ -19,7 +19,7 @@ import {
   renameSync,
   writeFileSync,
 } from 'fs';
-import { join, dirname } from 'path';
+import { join, dirname, resolve } from 'path';
 import { createHash } from 'crypto';
 
 export type Platform = 'darwin' | 'win32' | 'linux';
@@ -965,6 +965,91 @@ export async function downloadDwsCli(config: BuildConfig): Promise<void> {
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
   }
+}
+
+// ---------------------------------------------------------------------------
+// Shared bundled-CLI bootstrap (POO-486) — the dev entry (electron-dev.ts) and
+// the release packaging entry (electron-dist.ts) must boot/pack the SAME
+// pinned binaries, so the ensure logic lives here instead of a dev-only local
+// function. Idempotent: an existing binary is left untouched (exactly the
+// dev-chain semantics; the download functions themselves re-verify pinned
+// checksums whenever they do run).
+// ---------------------------------------------------------------------------
+
+/** Absolute path of the bundled lark-cli binary: resources/bin/<platformKey>/lark-cli(.exe). */
+export function getBundledLarkCliPath(platform: Platform, arch: Arch, electronDir: string): string {
+  const cliBinaryName = platform === 'win32' ? 'lark-cli.exe' : 'lark-cli';
+  return join(electronDir, 'resources', 'bin', getPlatformKey(platform, arch), cliBinaryName);
+}
+
+/** Absolute path of the bundled dws binary: resources/bin/<platformKey>/dws(.exe). */
+export function getBundledDwsCliPath(platform: Platform, arch: Arch, electronDir: string): string {
+  const binaryName = platform === 'win32' ? 'dws.exe' : 'dws';
+  return join(electronDir, 'resources', 'bin', getPlatformKey(platform, arch), binaryName);
+}
+
+function bundledCliDownloadConfig(
+  platform: Platform,
+  arch: Arch,
+  electronDir: string,
+): BuildConfig {
+  return {
+    platform,
+    arch,
+    upload: false,
+    uploadLatest: false,
+    uploadScript: false,
+    // <root>/apps/electron → <root>; the lark/dws download paths only consume
+    // platform/arch/electronDir, the rest of BuildConfig stays inert.
+    rootDir: resolve(electronDir, '..', '..'),
+    electronDir,
+  };
+}
+
+/**
+ * POO-486 U2: make sure the pinned lark-cli binary exists at
+ * resources/bin/<platformKey>/lark-cli(.exe), downloading the checksum-pinned
+ * release when missing. Shared by dev boot and release packaging so the
+ * packaged Feishu connector can never spawn a missing CLI (CONNECT_CLI_MISSING).
+ * `download` is injectable for tests; production uses downloadLarkCli.
+ */
+export async function ensureBundledLarkCli(
+  platform: Platform,
+  arch: Arch,
+  electronDir: string,
+  download: (config: BuildConfig) => Promise<void> = downloadLarkCli,
+): Promise<void> {
+  const cliPath = getBundledLarkCliPath(platform, arch, electronDir);
+  if (existsSync(cliPath)) {
+    console.log(`✅ Bundled lark-cli present: ${cliPath}`);
+    return;
+  }
+
+  console.log(`⬇️  Bundled lark-cli missing, bootstrapping ${getPlatformKey(platform, arch)}...`);
+  await download(bundledCliDownloadConfig(platform, arch, electronDir));
+}
+
+/**
+ * POO-486 U3: make sure the pinned dws binary exists at
+ * resources/bin/<platformKey>/dws(.exe), downloading the checksum-pinned npm
+ * release when missing. Shared by dev boot and release packaging so the
+ * packaged DingTalk connector can never spawn a missing CLI.
+ * `download` is injectable for tests; production uses downloadDwsCli.
+ */
+export async function ensureBundledDwsCli(
+  platform: Platform,
+  arch: Arch,
+  electronDir: string,
+  download: (config: BuildConfig) => Promise<void> = downloadDwsCli,
+): Promise<void> {
+  const binaryPath = getBundledDwsCliPath(platform, arch, electronDir);
+  if (existsSync(binaryPath)) {
+    console.log(`✅ Bundled dws present: ${binaryPath}`);
+    return;
+  }
+
+  console.log(`⬇️  Bundled dws missing, bootstrapping ${getPlatformKey(platform, arch)}...`);
+  await download(bundledCliDownloadConfig(platform, arch, electronDir));
 }
 
 /**

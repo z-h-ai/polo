@@ -53,7 +53,7 @@ export const FEISHU_NOT_CONNECTED_MESSAGE = '当前会话的空间还没有连�
  * resolving on the next call. POO-486 P1-4: EVERY data method re-judges the
  * connected row FIRST — a visible-but-not-connected call answers the human
  * connect hint and NEVER spawns the CLI. Returns only the Feishu HALF of the
- * plane — the boot composes it with the U1 folder half (folder-data-plane.ts).
+ * plane — the boot composes it with the DingTalk/WeCom halves.
  */
 export function createFeishuConnectorDataPlane(): Pick<
   ConnectorToolsDataPlane,

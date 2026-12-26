@@ -1,14 +1,11 @@
 /**
- * Connector session tools (POO-486 U2 + U1 + U3) — leaf module.
+ * Connector session tools (POO-486 U2 + U3) — leaf module.
  *
- * Ten model-facing tools over the user's CONNECTED connector bundles:
+ * Seven model-facing tools over the user's CONNECTED connector bundles:
  * `connector_feishu_search` / `connector_feishu_fetch` read Feishu docs,
  * `connector_put_to_library` files a fetched document (or a placeholder for a
  * sheet/attachment) into the CURRENT project's library via the existing
- * upload→version→index pipeline, the U1 folder trio
- * (`connector_folder_read` / `connector_folder_search` /
- * `connector_folder_put_to_library`) reads, searches and archives files from
- * the user's CONNECTED local folders, and the U3 pairs
+ * upload→version→index pipeline, and the U3 pairs
  * (`connector_dingtalk_search` / `connector_dingtalk_fetch`,
  * `connector_wecom_search` / `connector_wecom_fetch`) read the connected
  * DingTalk / WeCom surfaces (the WeCom one boundary-aware).
@@ -30,30 +27,23 @@ import { z } from 'zod';
 export const CONNECTOR_FEISHU_SEARCH_TOOL_NAME = 'connector_feishu_search';
 export const CONNECTOR_FEISHU_FETCH_TOOL_NAME = 'connector_feishu_fetch';
 export const CONNECTOR_PUT_TO_LIBRARY_TOOL_NAME = 'connector_put_to_library';
-export const CONNECTOR_FOLDER_READ_TOOL_NAME = 'connector_folder_read';
-export const CONNECTOR_FOLDER_SEARCH_TOOL_NAME = 'connector_folder_search';
-export const CONNECTOR_FOLDER_PUT_TO_LIBRARY_TOOL_NAME = 'connector_folder_put_to_library';
 export const CONNECTOR_DINGTALK_SEARCH_TOOL_NAME = 'connector_dingtalk_search';
 export const CONNECTOR_DINGTALK_FETCH_TOOL_NAME = 'connector_dingtalk_fetch';
 export const CONNECTOR_WECOM_SEARCH_TOOL_NAME = 'connector_wecom_search';
 export const CONNECTOR_WECOM_FETCH_TOOL_NAME = 'connector_wecom_fetch';
 
 /**
- * The ten connector tool names, mirrored by the Pi dispatcher gate
+ * The connector tool names, mirrored by the Pi dispatcher gate
  * (pi-agent.ts) so the copies cannot drift. POO-486 P1-4 (review round):
  * VISIBILITY is per FAMILY — allowFeishuConnectorTools /
- * allowFolderConnectorTools / allowDingtalkConnectorTools /
- * allowWecomConnectorTools arm their own subset (see the *_TOOL_NAME_SET
- * constants below); each call still re-judges ITS OWN connector's connection
- * behind the facade.
+ * allowDingtalkConnectorTools / allowWecomConnectorTools arm their own
+ * subset (see the *_TOOL_NAME_SET constants below); each call still
+ * re-judges ITS OWN connector's connection behind the facade.
  */
 export const CONNECTOR_TOOL_NAMES = [
   CONNECTOR_FEISHU_SEARCH_TOOL_NAME,
   CONNECTOR_FEISHU_FETCH_TOOL_NAME,
   CONNECTOR_PUT_TO_LIBRARY_TOOL_NAME,
-  CONNECTOR_FOLDER_READ_TOOL_NAME,
-  CONNECTOR_FOLDER_SEARCH_TOOL_NAME,
-  CONNECTOR_FOLDER_PUT_TO_LIBRARY_TOOL_NAME,
   CONNECTOR_DINGTALK_SEARCH_TOOL_NAME,
   CONNECTOR_DINGTALK_FETCH_TOOL_NAME,
   CONNECTOR_WECOM_SEARCH_TOOL_NAME,
@@ -67,13 +57,6 @@ export const CONNECTOR_FEISHU_TOOL_NAME_SET: ReadonlySet<string> = new Set<strin
   CONNECTOR_FEISHU_SEARCH_TOOL_NAME,
   CONNECTOR_FEISHU_FETCH_TOOL_NAME,
   CONNECTOR_PUT_TO_LIBRARY_TOOL_NAME,
-]);
-
-/** POO-486 P1-4: the U1 folder half of the group (per-name fail-closed). */
-export const CONNECTOR_FOLDER_TOOL_NAME_SET: ReadonlySet<string> = new Set<string>([
-  CONNECTOR_FOLDER_READ_TOOL_NAME,
-  CONNECTOR_FOLDER_SEARCH_TOOL_NAME,
-  CONNECTOR_FOLDER_PUT_TO_LIBRARY_TOOL_NAME,
 ]);
 
 /** The U3 DingTalk half of the group (same per-name dispatcher message). */
@@ -159,45 +142,6 @@ export const ConnectorWecomFetchArgsSchema = z
 export type ConnectorWecomFetchArgs = z.output<typeof ConnectorWecomFetchArgsSchema>;
 
 // ============================================================
-// POO-486 U1: local-folder tool schemas
-// ============================================================
-
-/**
- * A folder path: ABSOLUTE (must land inside one of the space's connected
- * folders) or relative to the first connected folder's root. Omitted = the
- * first connected folder's root. Enforced main-side; the schema only shapes.
- */
-const ConnectorFolderPathSchema = z.string().min(1).max(4096);
-
-export const ConnectorFolderReadArgsSchema = z
-  .object({
-    /** A file or directory inside a connected folder; omitted = the root. */
-    path: ConnectorFolderPathSchema.optional(),
-  })
-  .strict();
-export type ConnectorFolderReadArgs = z.output<typeof ConnectorFolderReadArgsSchema>;
-
-export const ConnectorFolderSearchArgsSchema = z
-  .object({
-    /** The directory to walk (inside a connected folder); omitted = the root. */
-    path: ConnectorFolderPathSchema.optional(),
-    /** Case-insensitive substring matched against file names AND text content. */
-    query: z.string().min(1).max(256),
-  })
-  .strict();
-export type ConnectorFolderSearchArgs = z.output<typeof ConnectorFolderSearchArgsSchema>;
-
-export const ConnectorFolderPutToLibraryArgsSchema = z
-  .object({
-    /** The file inside a connected folder to archive. */
-    path: ConnectorFolderPathSchema,
-    /** Library display name; defaults to the file's own name. */
-    name: z.string().min(1).max(200).optional(),
-  })
-  .strict();
-export type ConnectorFolderPutToLibraryArgs = z.output<typeof ConnectorFolderPutToLibraryArgsSchema>;
-
-// ============================================================
 // Results
 // ============================================================
 
@@ -231,33 +175,11 @@ export interface ConnectorPutToLibraryResult {
 }
 
 // ============================================================
-// POO-486 U1: local-folder results
-// ============================================================
-
-/**
- * The folder read/search answers carry the composed model-facing text (the
- * roots header plus the listing/content/hits) — the fs judgment stays
- * main-process side, the facade only forwards.
- */
-export interface ConnectorFolderReadResult {
-  ok: boolean;
-  text?: string;
-  /** Human-readable reason when ok is false (never error codes/fields). */
-  error?: string;
-}
-
-export interface ConnectorFolderSearchResult {
-  ok: boolean;
-  text?: string;
-  error?: string;
-}
-
-// ============================================================
 // Facade
 // ============================================================
 
 /**
- * POO-486 U2 + U1 + U3: the per-call re-authorized connector facade.
+ * POO-486 U2 + U3: the per-call re-authorized connector facade.
  * Null/absent = the turn is not eligible (no connector connected for the
  * session's space, non-desktop turn, stale registration) — the handlers
  * fail closed. Read at TOOL-CALL TIME so a disconnect mid-session stops
@@ -268,12 +190,6 @@ export interface ConnectorToolsFacade {
   feishuSearch(query: string): Promise<ConnectorFeishuSearchResult>;
   feishuFetch(urlOrToken: string): Promise<ConnectorFeishuFetchResult>;
   putToLibrary(input: { name: string; kind: ConnectorLibraryKind; sourceRef: string }): Promise<ConnectorPutToLibraryResult>;
-  /** Read ONE file or list ONE directory inside a connected folder (U1). */
-  folderRead(path: string | undefined): Promise<ConnectorFolderReadResult>;
-  /** Search file names and text content under ONE folder path (U1). */
-  folderSearch(path: string | undefined, query: string): Promise<ConnectorFolderSearchResult>;
-  /** Archive ONE folder file into the CURRENT project's library (U1). */
-  folderPutToLibrary(input: { path: string; name?: string }): Promise<ConnectorPutToLibraryResult>;
   /** Search the connected DingTalk docs (U3; result types shared with Feishu). */
   dingtalkSearch(query: string): Promise<ConnectorFeishuSearchResult>;
   /** Read ONE DingTalk document as markdown (U3). */

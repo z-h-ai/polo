@@ -68,10 +68,10 @@ describe('connector instance storage', () => {
   it('upserts into the account file, grouped by productSpaceId', () => {
     upsertConnectorInstance(ACCOUNT_A, SPACE_1, instance('feishu', 'connecting'))
     upsertConnectorInstance(ACCOUNT_A, SPACE_1, instance('feishu', 'connected', { connectedAt: '2026-12-22T00:00:00.000Z' }))
-    upsertConnectorInstance(ACCOUNT_A, SPACE_1, instance('folder-desktop', 'connected'))
+    upsertConnectorInstance(ACCOUNT_A, SPACE_1, instance('dingtalk', 'connected'))
 
     const space1 = readConnectorInstances(ACCOUNT_A, SPACE_1)
-    expect(space1.map(row => row.connectorId).sort()).toEqual(['feishu', 'folder-desktop'])
+    expect(space1.map(row => row.connectorId).sort()).toEqual(['dingtalk', 'feishu'])
     expect(space1.find(row => row.connectorId === 'feishu')?.status).toBe('connected')
 
     // The second space of the SAME account stays untouched (键隔离).
@@ -90,7 +90,7 @@ describe('connector instance storage', () => {
   it('removes back to idle and keeps other rows', () => {
     upsertConnectorInstance(ACCOUNT_A, SPACE_1, instance('wecom', 'connected'))
     const after = removeConnectorInstance(ACCOUNT_A, SPACE_1, 'wecom')
-    expect(after.map(row => row.connectorId).sort()).toEqual(['feishu', 'folder-desktop'])
+    expect(after.map(row => row.connectorId).sort()).toEqual(['dingtalk', 'feishu'])
     expect(readConnectorInstances(ACCOUNT_A, SPACE_1)).toEqual(after)
   })
 
@@ -98,21 +98,16 @@ describe('connector instance storage', () => {
     expect(() => upsertConnectorInstance(ACCOUNT_A, SPACE_1, { connectorId: 'feishu', status: 'idle' } as ConnectionInstance)).toThrow()
     expect(() => upsertConnectorInstance(ACCOUNT_A, SPACE_1, { connectorId: 'feishu', status: 'connected', connectedAt: 42 } as unknown as ConnectionInstance)).toThrow()
     // Nothing was written by the failed upserts.
-    expect(readConnectorInstances(ACCOUNT_A, SPACE_1).map(row => row.connectorId).sort()).toEqual(['feishu', 'folder-desktop'])
+    expect(readConnectorInstances(ACCOUNT_A, SPACE_1).map(row => row.connectorId).sort()).toEqual(['dingtalk', 'feishu'])
   })
 
-  it('persists the folder root path (U1 folder-custom survives a restart) and drops it on disconnect', () => {
-    upsertConnectorInstance(ACCOUNT_A, SPACE_2, instance('folder-custom', 'connected', { path: '/Users/x/项目资料' }))
-    const stored = readConnectorInstances(ACCOUNT_A, SPACE_2).find(row => row.connectorId === 'folder-custom')
-    expect(stored?.path).toBe('/Users/x/项目资料')
+  it('drops a disconnected row and leaves the scope clean (断开 = 清状态)', () => {
+    upsertConnectorInstance(ACCOUNT_A, SPACE_2, instance('wechat', 'connected'))
+    const stored = readConnectorInstances(ACCOUNT_A, SPACE_2).find(row => row.connectorId === 'wechat')
+    expect(stored?.status).toBe('connected')
 
-    // A wrong-typed path is a caller bug and throws (strict write path).
-    expect(() => upsertConnectorInstance(ACCOUNT_A, SPACE_2, instance('folder-custom', 'connected', { path: 42 } as unknown as Partial<ConnectionInstance>))).toThrow()
-
-    // 断开 = 清状态: the row (and the stored path with it) disappears; nothing
-    // else in the account file is touched.
-    const after = removeConnectorInstance(ACCOUNT_A, SPACE_2, 'folder-custom')
+    // 断开: the row disappears; nothing else in the account file is touched.
+    const after = removeConnectorInstance(ACCOUNT_A, SPACE_2, 'wechat')
     expect(after.map(row => row.connectorId)).toEqual(['feishu'])
-    expect(after.some(row => row.path !== undefined)).toBe(false)
   })
 })

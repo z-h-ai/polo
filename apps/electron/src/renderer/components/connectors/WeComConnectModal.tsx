@@ -56,11 +56,23 @@ function wecomConnectErrorKey(error: unknown): string {
   return 'connector.wecom.connectFailed'
 }
 
+/**
+ * The official gateway's raw failure text ("invalid bot_id or secret, hint:
+ * [ … ], from ip: …") is developer diagnostics, not user copy — render the
+ * human family line instead (the raw text stays available as the tooltip).
+ */
+function wecomTestDisplayKey(rawError: string): string {
+  if (/network|timeout|unreachable|ECONN|socket|DNS|fetch/i.test(rawError)) {
+    return 'connector.modal.wecom.errNetwork'
+  }
+  return 'connector.modal.wecom.testFailed'
+}
+
 type TestResult =
   | { state: 'idle' }
   | { state: 'testing' }
   | { state: 'success' }
-  | { state: 'error'; error: string }
+  | { state: 'error'; error: string; raw?: string }
 
 export function WeComConnectModal({ open, onOpenChange, instance, onConnect }: WeComConnectModalProps) {
   const { t } = useTranslation()
@@ -104,7 +116,8 @@ export function WeComConnectModal({ open, onOpenChange, instance, onConnect }: W
       if (result.success) {
         setTest({ state: 'success' })
       } else {
-        setTest({ state: 'error', error: result.error || t('connector.modal.wecom.testFailed') })
+        const raw = result.error || ''
+        setTest({ state: 'error', error: t(wecomTestDisplayKey(raw)), ...(raw ? { raw } : {}) })
       }
     } catch (err) {
       setTest({ state: 'error', error: err instanceof Error ? err.message : t('connector.modal.wecom.testFailed') })
@@ -221,7 +234,7 @@ export function WeComConnectModal({ open, onOpenChange, instance, onConnect }: W
                       </span>
                     )}
                     {test.state === 'error' && (
-                      <span className="inline-flex items-center gap-[4px] text-[11px] text-destructive">
+                      <span className="inline-flex items-center gap-[4px] text-[11px] text-destructive" title={test.raw}>
                         <X className="size-[12px]" />
                         {test.error}
                       </span>

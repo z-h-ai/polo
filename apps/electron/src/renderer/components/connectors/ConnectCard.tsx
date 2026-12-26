@@ -9,19 +9,21 @@
  * privacy line promises "你可以随时断开连接").
  */
 
-import { ArrowDownToLine, Check, ClipboardCopy, FolderOpen, FolderPlus, Monitor, Plus, X } from 'lucide-react'
+import { Check, ClipboardCopy, ExternalLink, Plus, X } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import { Spinner } from '@polo-ai/ui'
 import type { ConnectorCatalogEntry } from '@polo-ai/shared/connectors'
 import type { ConnectionInstance } from '@polo-ai/shared/connectors'
-import larkIcon from '@/assets/messaging-icons/lark.svg'
+import { ConnectorBrandIcon } from '@/components/connectors/ConnectorBrandIcon'
+import type { ConnectorBrand } from '@/components/connectors/ConnectorBrandIcon'
 
-/** Brand marks keep their official colors (品牌色不参与 currentColor). */
-const BRAND_GLYPHS: Partial<Record<ConnectorCatalogEntry['id'], { glyph: string; color: string }>> = {
-  dingtalk: { glyph: '钉', color: '#007FFF' }, // uio3-exempt: 钉钉品牌色
-  wecom: { glyph: '企', color: '#3B7BF6' }, // uio3-exempt: 企业微信品牌色
-  wechat: { glyph: '微', color: '#07C160' }, // uio3-exempt: 微信品牌色
+/** Every catalog bundle is a cloud service with an official brand tile. */
+const BRAND_TILES: Partial<Record<ConnectorCatalogEntry['id'], ConnectorBrand>> = {
+  feishu: 'feishu',
+  dingtalk: 'dingtalk',
+  wecom: 'wecom',
+  wechat: 'wechat',
 }
 
 interface ConnectCardProps {
@@ -30,12 +32,18 @@ interface ConnectCardProps {
   instance: ConnectionInstance | null | undefined
   onConnect: () => void
   onDisconnect: () => void
+  /**
+   * POO-486 真机重设计: the secondary「手动填写」entry (WeCom only) — the
+   * QR pairing flow is the primary path; users who ALREADY have a robot
+   * can open the credentials modal through this instead of scanning.
+   */
+  onOpenManualEntry?: () => void
 }
 
-export function ConnectCard({ entry, instance, onConnect, onDisconnect }: ConnectCardProps) {
+export function ConnectCard({ entry, instance, onConnect, onDisconnect, onOpenManualEntry }: ConnectCardProps) {
   const { t } = useTranslation()
   const status = instance?.status === 'connecting' || instance?.status === 'connected' ? instance.status : 'idle'
-  const brand = BRAND_GLYPHS[entry.id]
+  const brand = BRAND_TILES[entry.id]
   // POO-486 U3 审批卡住态: the DingTalk device-code flow is parked on the
   // admin's one-click CLI-access approval. The card shows an explicit wait
   // line (NOT the plain spinner) plus a copy button with forwardable text —
@@ -60,23 +68,7 @@ export function ConnectCard({ entry, instance, onConnect, onDisconnect }: Connec
       data-status={status}
       className="flex items-center gap-[14px] rounded-2xl border border-border bg-surface p-[16px] client-material-card transition-colors duration-150 hover:border-foreground-20"
     >
-      <span
-        aria-hidden
-        className="grid size-[42px] flex-none place-items-center overflow-hidden rounded-[13px] bg-[var(--accent-soft)] text-accent"
-      > {/* uio3-exempt: Q14-A 应用图标 tile，13px 角是图标形状组成部分 */}
-        {entry.id === 'feishu' && <img src={larkIcon} alt="" className="size-full" />}
-        {brand && (
-          <span className="text-[20px] font-bold leading-none" style={{ color: brand.color }}>{brand.glyph}</span>
-        )}
-        {!brand && entry.id !== 'feishu' && (
-          <>
-            {entry.id === 'folder-downloads' && <ArrowDownToLine className="size-[20px]" strokeWidth={1.5} />}
-            {entry.id === 'folder-desktop' && <Monitor className="size-[20px]" strokeWidth={1.5} />}
-            {entry.id === 'folder-documents' && <FolderOpen className="size-[20px]" strokeWidth={1.5} />}
-            {entry.id === 'folder-custom' && <FolderPlus className="size-[20px]" strokeWidth={1.5} />}
-          </>
-        )}
-      </span>
+      {brand && <ConnectorBrandIcon platform={brand} />}
 
       <div className="min-w-0 flex-1">
         <h3 className="m-0 text-[15px] font-semibold leading-[1.4] text-foreground">{t(entry.nameKey)}</h3>
@@ -87,19 +79,47 @@ export function ConnectCard({ entry, instance, onConnect, onDisconnect }: Connec
       </div>
 
       {status === 'idle' && (
-        <button
-          type="button"
-          className="grid size-[30px] flex-none place-items-center self-center rounded-md border border-border bg-transparent text-muted-foreground outline-none transition-colors duration-150 hover:border-accent hover:text-accent focus-visible:outline-[3px] focus-visible:outline-[color-mix(in_srgb,var(--accent)_24%,transparent)] focus-visible:outline-offset-[2px]"
-          aria-label={t('common.connect')}
-          onClick={onConnect}
-        >
-          <Plus className="size-[16px]" strokeWidth={1.5} />
-        </button>
+        <span className="flex flex-none items-center gap-[8px] self-center">
+          {onOpenManualEntry && (
+            <button
+              type="button"
+              className="rounded-md px-[6px] py-[4px] text-[11px] leading-none text-muted-foreground outline-none transition-colors duration-150 hover:text-accent focus-visible:outline-[3px] focus-visible:outline-[color-mix(in_srgb,var(--accent)_24%,transparent)] focus-visible:outline-offset-[2px]"
+              onClick={onOpenManualEntry}
+            >
+              {t('connector.card.manualEntry')}
+            </button>
+          )}
+          <button
+            type="button"
+            className="grid size-[30px] flex-none place-items-center self-center rounded-md border border-border bg-transparent text-muted-foreground outline-none transition-colors duration-150 hover:border-accent hover:text-accent focus-visible:outline-[3px] focus-visible:outline-[color-mix(in_srgb,var(--accent)_24%,transparent)] focus-visible:outline-offset-[2px]"
+            aria-label={t('common.connect')}
+            onClick={onConnect}
+          >
+            <Plus className="size-[16px]" strokeWidth={1.5} />
+          </button>
+        </span>
       )}
       {status === 'connecting' && !adminPending && (
         <span className="flex flex-none items-center gap-[6px] self-center text-[12px] text-muted-foreground">
           <Spinner className="text-[14px]" />
           {t('common.connecting')}
+          {/* POO-486 真机打磨（Today 的重开机制）: the auth window may be
+              closed by accident mid-flow — for the auth-window connectors a
+              second connect click re-opens the SAME authorization page (the
+              handler detects the live session and navigates the window; no
+              error, no new session). wecom/wechat use in-app modals instead,
+              so the affordance is only for the two window-based flows. */}
+          {(brand === 'feishu' || brand === 'dingtalk') && (
+            <button
+              type="button"
+              className="grid size-[24px] place-items-center rounded-md border border-border bg-transparent text-muted-foreground outline-none transition-colors duration-150 hover:border-accent hover:text-accent focus-visible:outline-[3px] focus-visible:outline-[color-mix(in_srgb,var(--accent)_24%,transparent)] focus-visible:outline-offset-[2px]"
+              aria-label={t('connector.card.reopenAuth')}
+              title={t('connector.card.reopenAuth')}
+              onClick={onConnect}
+            >
+              <ExternalLink className="size-[12px]" strokeWidth={1.5} />
+            </button>
+          )}
           {/* P1-5: a connecting card is always cancellable — the X rides the
               existing DISCONNECT (main cancels the live session), so a
               stalled device-code flow can never trap the user. */}

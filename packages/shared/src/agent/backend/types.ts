@@ -957,13 +957,12 @@ export interface AgentBackend {
 
   /**
    * POO-486 P1-4: per-turn capability flags, ONE PER CONNECTOR FAMILY (the
-   * Feishu trio / folder trio / DingTalk pair / WeCom pair). Set by the
-   * session layer before each turn — a family's tools are visible ONLY on
-   * turns whose session's CURRENT space has THAT family connected (and the
-   * desktop matrix holds). Every other turn fails closed without them.
+   * Feishu trio / DingTalk pair / WeCom pair). Set by the session layer
+   * before each turn — a family's tools are visible ONLY on turns whose
+   * session's CURRENT space has THAT family connected (and the desktop
+   * matrix holds). Every other turn fails closed without them.
    */
   allowFeishuConnectorTools: boolean;
-  allowFolderConnectorTools: boolean;
   allowDingtalkConnectorTools: boolean;
   allowWecomConnectorTools: boolean;
 

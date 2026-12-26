@@ -73,28 +73,21 @@ import {
   handleEmitTaskEvent,
 } from './handlers/task-events.ts';
 import { handleProjectContextSearch, handleProjectContextRead, handleProjectContextSuggest, handleProposeProjectSkill, handleProposeProjectPrompt, handleInspectProjectSkill, handleInstallProjectSkill, handleUploadProjectFiles, handleProjectContextGrep, handleProjectContextReadLines } from './handlers/project-context.ts';
-// POO-486 U2 + U1 + U3: the connector tools (leaf module + handlers).
+// POO-486 U2 + U3: the connector tools (leaf module + handlers).
 import {
   CONNECTOR_FEISHU_SEARCH_TOOL_NAME,
   CONNECTOR_FEISHU_FETCH_TOOL_NAME,
   CONNECTOR_PUT_TO_LIBRARY_TOOL_NAME,
-  CONNECTOR_FOLDER_READ_TOOL_NAME,
-  CONNECTOR_FOLDER_SEARCH_TOOL_NAME,
-  CONNECTOR_FOLDER_PUT_TO_LIBRARY_TOOL_NAME,
   CONNECTOR_DINGTALK_SEARCH_TOOL_NAME,
   CONNECTOR_DINGTALK_FETCH_TOOL_NAME,
   CONNECTOR_WECOM_SEARCH_TOOL_NAME,
   CONNECTOR_WECOM_FETCH_TOOL_NAME,
   CONNECTOR_FEISHU_TOOL_NAME_SET,
-  CONNECTOR_FOLDER_TOOL_NAME_SET,
   CONNECTOR_DINGTALK_TOOL_NAME_SET,
   CONNECTOR_WECOM_TOOL_NAME_SET,
   ConnectorFeishuSearchArgsSchema,
   ConnectorFeishuFetchArgsSchema,
   ConnectorPutToLibraryArgsSchema,
-  ConnectorFolderReadArgsSchema,
-  ConnectorFolderSearchArgsSchema,
-  ConnectorFolderPutToLibraryArgsSchema,
   ConnectorDingtalkSearchArgsSchema,
   ConnectorDingtalkFetchArgsSchema,
   ConnectorWecomSearchArgsSchema,
@@ -104,9 +97,6 @@ import {
   handleConnectorFeishuSearch,
   handleConnectorFeishuFetch,
   handleConnectorPutToLibrary,
-  handleConnectorFolderRead,
-  handleConnectorFolderSearch,
-  handleConnectorFolderPutToLibrary,
   handleConnectorDingtalkSearch,
   handleConnectorDingtalkFetch,
   handleConnectorWecomSearch,
@@ -1542,23 +1532,6 @@ The full readable text comes back as markdown (title and source link included wh
 
 \`kind\` selects the form: \`document\` files a read-only markdown COPY of the doc (full text lands in the library, tagged as coming from Feishu); \`sheet\` or \`file\` creates a placeholder entry with the title and a「在飞书中查看」back-link instead (the content stays in Feishu). \`name\` is the library display name; \`source_ref\` is the doc URL from search/fetch. A same-name item is overwritten as a NEW VERSION (recorded) — the call never stalls waiting for a conflict decision.`,
 
-  // POO-486 U1: the local-folder connector tools. ONLY available when the
-  // session's space has a CONNECTED folder instance (下载/桌面/文稿/其他) —
-  // that gate rides the description (惯例：门控描述内嵌) so the model
-  // explains the unavailability instead of retrying; the paths themselves
-  // stay fenced inside the connected folders main-side.
-  connector_folder_read: `Read ONE file or list ONE directory inside the user's CONNECTED folder (下载 / 桌面 / 文稿 / 其他文件夹). 仅当对应文件夹已连接时可用：this tool ONLY exists in sessions whose space has at least one connected folder; when none is, tell the user to connect a folder on the connectors page — do not retry.
-
-\`path\` accepts an ABSOLUTE path inside any connected folder, or a path relative to the first connected folder's root; omit it to list the root. The result's header lists every connected folder with its absolute path — use those to address the others. A directory answer is a bounded listing; a file answer is its text content (binary files and files over 50MB are reported, not read). The path MUST stay inside a connected folder — anything else (including \.\. escapes or other user directories) is refused; never fabricate entries that were not returned.`,
-
-  connector_folder_search: `Search file names AND text content under ONE directory of the user's CONNECTED folder (下载 / 桌面 / 文稿 / 其他文件夹). 仅当对应文件夹已连接时可用：ONLY in sessions whose space has at least one connected folder; when none is, tell the user to connect a folder on the connectors page — do not retry.
-
-\`query\` is matched case-insensitively as a substring (file names, and the first matching line of text files ≤1MB); \`path\` scopes the walk (absolute inside a connected folder, or relative to the first connected root; omitted = the root). Dot-directories, node_modules, directory symlinks and binary files are skipped. Returns up to 20 hits with relative paths and snippets — read the full file with \`connector_folder_read\` using the given absolute path. The search never leaves the connected folder; never invent hits that were not returned.`,
-
-  connector_folder_put_to_library: `Archive ONE file from the user's CONNECTED folder into the CURRENT project's library so the whole team can read it. 仅当对应文件夹已连接时可用：ONLY in sessions whose space has at least one connected folder; and it only works INSIDE a project session — outside one it answers with a hint instead of writing anything.
-
-\`path\` is the file inside a connected folder (absolute, or relative to the first connected root); \`name\` optionally renames it in the library (defaults to the file's own name). The library copy is tagged as coming from the folder; a same-name item is overwritten as a NEW VERSION (recorded) — the call never stalls waiting for a conflict decision. Files over 50MB are refused.`,
-
   // POO-486 U3: the DingTalk connector tools. ONLY available when the
   // session's space has a CONNECTED DingTalk instance — same description
   // gate as the Feishu pair.
@@ -1786,14 +1759,6 @@ export const SESSION_TOOL_DEFS: SessionToolDef[] = [
   { name: CONNECTOR_FEISHU_SEARCH_TOOL_NAME, description: TOOL_DESCRIPTIONS.connector_feishu_search, inputSchema: ConnectorFeishuSearchArgsSchema, executionMode: 'registry', safeMode: 'allow', readOnly: true, handler: handleConnectorFeishuSearch },
   { name: CONNECTOR_FEISHU_FETCH_TOOL_NAME, description: TOOL_DESCRIPTIONS.connector_feishu_fetch, inputSchema: ConnectorFeishuFetchArgsSchema, executionMode: 'registry', safeMode: 'allow', readOnly: true, handler: handleConnectorFeishuFetch },
   { name: CONNECTOR_PUT_TO_LIBRARY_TOOL_NAME, description: TOOL_DESCRIPTIONS.connector_put_to_library, inputSchema: ConnectorPutToLibraryArgsSchema, executionMode: 'registry', safeMode: 'block', readOnly: false, handler: handleConnectorPutToLibrary },
-  // POO-486 U1: the local-folder connector tools — gated by their OWN family
-  // flag (allowFolderConnectorTools, P1-4; each call re-judges its own
-  // connector behind the facade). read/search are read-only lookups
-  // (safe-mode allowed); the put tool OPENS a write into the project library
-  // — safe-mode blocked and NOT readOnly, exactly like connector_put_to_library.
-  { name: CONNECTOR_FOLDER_READ_TOOL_NAME, description: TOOL_DESCRIPTIONS.connector_folder_read, inputSchema: ConnectorFolderReadArgsSchema, executionMode: 'registry', safeMode: 'allow', readOnly: true, handler: handleConnectorFolderRead },
-  { name: CONNECTOR_FOLDER_SEARCH_TOOL_NAME, description: TOOL_DESCRIPTIONS.connector_folder_search, inputSchema: ConnectorFolderSearchArgsSchema, executionMode: 'registry', safeMode: 'allow', readOnly: true, handler: handleConnectorFolderSearch },
-  { name: CONNECTOR_FOLDER_PUT_TO_LIBRARY_TOOL_NAME, description: TOOL_DESCRIPTIONS.connector_folder_put_to_library, inputSchema: ConnectorFolderPutToLibraryArgsSchema, executionMode: 'registry', safeMode: 'block', readOnly: false, handler: handleConnectorFolderPutToLibrary },
   // POO-486 U3: the DingTalk + WeCom read pairs — each gated by its OWN
   // family flag (allowDingtalkConnectorTools / allowWecomConnectorTools,
   // P1-4; each call re-judges its own connector behind the facade). Both are read-only lookups: safe-mode allowed and NOT writes.
@@ -1898,8 +1863,6 @@ export interface SessionToolFilterOptions {
    * spawn). Family → flag mapping:
    * - allowFeishuConnectorTools: connector_feishu_search / connector_feishu_fetch
    *   / connector_put_to_library;
-   * - allowFolderConnectorTools: connector_folder_read / connector_folder_search
-   *   / connector_folder_put_to_library;
    * - allowDingtalkConnectorTools: connector_dingtalk_search / connector_dingtalk_fetch;
    * - allowWecomConnectorTools: connector_wecom_search / connector_wecom_fetch.
    * Each call STILL re-judges ITS OWN connector's connection behind the
@@ -1911,7 +1874,6 @@ export interface SessionToolFilterOptions {
    * all fail closed. These flags are only tool VISIBILITY.
    */
   allowFeishuConnectorTools?: boolean;
-  allowFolderConnectorTools?: boolean;
   allowDingtalkConnectorTools?: boolean;
   allowWecomConnectorTools?: boolean;
   /**
@@ -2018,10 +1980,9 @@ export function getSessionToolDefs(options?: SessionToolFilterOptions): SessionT
   const allowGenerateApp = options?.allowGenerateApp ?? false;
   const allowGoalUpdate = options?.allowGoalUpdate ?? false;
   const allowProjectContext = options?.allowProjectContext ?? false;
-  // POO-486 P1-4: the four connector-family visibility flags (fail closed
+  // POO-486 P1-4: the connector-family visibility flags (fail closed
   // like allowProjectContext — one flag per family, not one for the group).
   const allowFeishuConnectorTools = options?.allowFeishuConnectorTools ?? false;
-  const allowFolderConnectorTools = options?.allowFolderConnectorTools ?? false;
   const allowDingtalkConnectorTools = options?.allowDingtalkConnectorTools ?? false;
   const allowWecomConnectorTools = options?.allowWecomConnectorTools ?? false;
   const projectFilesWritable = options?.projectFilesWritable ?? true;
@@ -2079,9 +2040,6 @@ export function getSessionToolDefs(options?: SessionToolFilterOptions): SessionT
     // for this turn (that family connected for the session's space); each
     // call re-judges its own connector behind the facade.
     if (!allowFeishuConnectorTools && CONNECTOR_FEISHU_TOOL_NAME_SET.has(def.name)) {
-      return false;
-    }
-    if (!allowFolderConnectorTools && CONNECTOR_FOLDER_TOOL_NAME_SET.has(def.name)) {
       return false;
     }
     if (!allowDingtalkConnectorTools && CONNECTOR_DINGTALK_TOOL_NAME_SET.has(def.name)) {
@@ -2249,7 +2207,6 @@ export function getToolDefsAsJsonSchema(opts?: {
   allowProjectContext?: boolean;
   /** POO-486 P1-4: the connector tools' PER-FAMILY per-turn gates (default false). */
   allowFeishuConnectorTools?: boolean;
-  allowFolderConnectorTools?: boolean;
   allowDingtalkConnectorTools?: boolean;
   allowWecomConnectorTools?: boolean;
   /** POO-358: the project WRITE tools' per-turn gate (default true). */
@@ -2274,7 +2231,6 @@ export function getToolDefsAsJsonSchema(opts?: {
     allowGoalUpdate: opts?.allowGoalUpdate,
     allowProjectContext: opts?.allowProjectContext,
     allowFeishuConnectorTools: opts?.allowFeishuConnectorTools,
-    allowFolderConnectorTools: opts?.allowFolderConnectorTools,
     allowDingtalkConnectorTools: opts?.allowDingtalkConnectorTools,
     allowWecomConnectorTools: opts?.allowWecomConnectorTools,
     projectFilesWritable: opts?.projectFilesWritable,

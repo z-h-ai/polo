@@ -16,29 +16,24 @@ import { useOptionalProductSpaceContext } from '@/context/ProductSpaceContext'
  * isolated test mounts) degrades to an empty idle view, never to fabricated
  * rows.
  *
- * POO-486 U1: a failed folder connect rides the push's `lastConnectFailure`
- * and surfaces ONE explanatory toast (授权拒绝 / 超时 / 目录不存在) — the
- * card itself just returns to「未连接」.
+ * POO-486: a failed connect rides the push's `lastConnectFailure` and
+ * surfaces ONE explanatory toast — the card itself just returns to「未连接」.
  */
 export interface ConnectorsApi {
   /** Non-idle instances of the CURRENT scope ('connecting'/'connected'). */
   instances: ConnectionInstance[]
   loading: boolean
-  /** U1: folder-custom passes the user-picked directory via options.folderPath.
-   *  U3: wecom passes the modal's Test→Save credentials via options.wecomCredentials. */
-  connect: (connectorId: ConnectorId, options?: { folderPath?: string; wecomCredentials?: { botId: string; secret: string; docMcpUrl?: string } }) => Promise<void>
+  /** U3: wecom passes the modal's Test→Save credentials via options.wecomCredentials. */
+  connect: (connectorId: ConnectorId, options?: { wecomCredentials?: { botId: string; secret: string; docMcpUrl?: string } }) => Promise<void>
   disconnect: (connectorId: ConnectorId) => Promise<void>
 }
 
 /**
- * POO-486 U1/U3: the failure-family → toast-key map (one honest sentence
+ * POO-486 U3/U4: the failure-family → toast-key map (one honest sentence
  * per family). Unknown families degrade to the generic key — never a
  * fabricated success.
  */
 const FAILURE_TOAST_KEYS: Record<string, string> = {
-  user_denied: 'connector.folder.fail.userDenied',
-  timeout: 'connector.folder.fail.timeout',
-  path_missing: 'connector.folder.fail.pathMissing',
   user_cancelled: 'connector.fail.userCancelled',
   admin_pending: 'connector.dingtalk.fail.adminPending',
   cli_error: 'connector.fail.cliError',
@@ -110,8 +105,8 @@ export function useConnectors(): ConnectorsApi {
     }
   }, [accountId, productSpaceId, refresh])
 
-  // Live sync: only THIS scope's transitions are applied. A folder connect
-  // that ended in denial/timeout/missing path surfaces one honest toast.
+  // Live sync: only THIS scope's transitions are applied. A connect that
+  // failed surfaces one honest toast.
   useEffect(() => {
     const off = window.electronAPI?.onConnectorsChanged?.((update) => {
       const scope = scopeRef.current
@@ -131,7 +126,7 @@ export function useConnectors(): ConnectorsApi {
     return off
   }, [t])
 
-  const connect = useCallback(async (connectorId: ConnectorId, options?: { folderPath?: string; wecomCredentials?: { botId: string; secret: string; docMcpUrl?: string } }): Promise<void> => {
+  const connect = useCallback(async (connectorId: ConnectorId, options?: { wecomCredentials?: { botId: string; secret: string; docMcpUrl?: string } }): Promise<void> => {
     if (!scopeRef.current) return
     // The transition itself arrives via connectors:changed (and the direct
     // return value is only a same-tick backstop for a dropped push).

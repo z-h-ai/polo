@@ -67,10 +67,12 @@ function startFakeGateway(): FakeServer {
       }
       server.requests.push({ url, body, auth: request.headers.get('Authorization') ?? undefined })
 
-      if (url === '/api/v1/wechat/qrcode') {
-        return respond({ qrcode_url: `${server.url}/qr-image`, qrcode: 'qr-token-1' })
+      if (url === '/ilink/bot/get_bot_qrcode') {
+        // Real iLink contract (clawbot.ts): `qrcode_img_content` is the URL
+        // CONTENT to encode into a QR, `qrcode` is the long-poll token.
+        return respond({ ret: 0, qrcode_img_content: `${server.url}/qr-image`, qrcode: 'qr-token-1' })
       }
-      if (url === '/api/v1/wechat/qrcode/status') {
+      if (url === '/ilink/bot/get_qrcode_status') {
         const next = server.statusScript.shift()
         if (!next) {
           // Long-poll hold — the worker keeps polling while we drive the test.
@@ -226,7 +228,7 @@ describe('WeChatAdapter × worker (fake gateway)', () => {
 
     // Clean shutdown lands as an ordinary request log entry; assert the
     // pairing requests used the documented endpoints.
-    const fetchQrReq = gateway.requests.find((r) => r.url.endsWith('/api/v1/wechat/qrcode') && !r.url.includes('status'))
+    const fetchQrReq = gateway.requests.find((r) => r.url.endsWith('/ilink/bot/get_bot_qrcode') && !r.url.includes('status'))
     expect(fetchQrReq).toBeDefined()
   }, 20_000)
 

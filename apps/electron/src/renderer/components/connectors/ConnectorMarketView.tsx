@@ -3,7 +3,7 @@
  *
  * Follows the user-confirmed picture (market.png): page heading
  * 「我需要了解你，才能帮助你」 + subtitle + space-independence small-print,
- * a two-column card grid of the 8 built-in bundles, and the privacy line
+ * a two-column card grid of the 4 built-in bundles, and the privacy line
  * pinned to the page bottom. All copy is i18n (`connector.*`); layout keeps
  * the workbench container discipline (1260px canvas, 44px side padding).
  *
@@ -14,7 +14,7 @@
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
-import { CONNECTOR_CATALOG, isFolderConnectorId, type ConnectorId } from '@polo-ai/shared/connectors'
+import { CONNECTOR_CATALOG, type ConnectorId } from '@polo-ai/shared/connectors'
 import { useConnectors } from '@/hooks/useConnectors'
 import { ConnectCard } from './ConnectCard'
 import { WechatConnectModal } from './WechatConnectModal'
@@ -31,26 +31,19 @@ export function ConnectorMarketView() {
 
   const handleConnect = async (id: ConnectorId): Promise<void> => {
     try {
-      // POO-486 U1: 其他文件夹 first asks WHICH directory to connect — the
-      // existing native folder dialog; a cancel aborts the connect quietly.
-      let folderPath: string | undefined
-      if (id === 'folder-custom') {
-        const picked = await window.electronAPI?.openFolderDialog?.()
-        if (!picked) return
-        folderPath = picked
-      }
-      await connect(id, folderPath ? { folderPath } : undefined)
-      // POO-486 U2: Feishu's authorization happens in the SYSTEM browser —
-      // tell the user where to go while the card spins「正在连接」.
+      await connect(id)
+      // POO-486 U2: Feishu's authorization page opens in POLO'S OWN window —
+      // tell the user where to look while the card spins「正在连接」.
       if (id === 'feishu') toast.info(t('connector.feishu.authorizeOpening'))
-      // POO-486 U3: DingTalk's device-code page ALSO opens in the system
-      // browser; when the org hasn't enabled CLI access yet the card shows
-      // the explicit「等待管理员确认」line by itself (approval auto-flips
-      // the card green through the same polling).
+      // POO-486 U3: DingTalk's device-code page opens in Polo's window too;
+      // when the org hasn't enabled CLI access yet the card shows the
+      // explicit「等待管理员确认」line by itself (approval auto-flips the
+      // card green through the same polling).
       if (id === 'dingtalk') toast.info(t('connector.dingtalk.authorizeOpening'))
-      // POO-486 U1: folders connect through a reachability probe; on macOS
-      // the FIRST access puts up the system authorization dialog (TCC).
-      if (isFolderConnectorId(id)) toast.info(t('connector.folder.authorizeHint'))
+      // POO-486 U3 (真机重设计): the WeCom QR pairing wizard opens in Polo's
+      // window as well — the user scans, taps 一键创建 on their phone, and
+      // the card flips green with zero manual credentials.
+      if (id === 'wecom') toast.info(t('connector.wecom.authorizeOpening'))
     } catch (error) {
       // The card keeps/returns its previous state; surface the failure
       // honestly (never a fabricated green). The next push or refresh
@@ -91,13 +84,15 @@ export function ConnectorMarketView() {
               entry={entry}
               instance={instanceOf(entry.id)}
               onConnect={() => {
-                // WeChat rides its own modal (U0 stub flow); WeCom rides the
-                // U3 credentials modal; every other bundle connects straight
-                // away.
+                // WeChat rides its own modal (U0 stub flow); WeCom「+」now
+                // runs the QR pairing flow DIRECTLY (POO-486 真机重设计 —
+                // the official「扫码接入智能机器人」channel; the manual
+                // credentials modal stays reachable via the card's secondary
+                // entry); every other bundle connects straight away.
                 if (entry.id === 'wechat') setWechatModalOpen(true)
-                else if (entry.id === 'wecom') setWecomModalOpen(true)
                 else void handleConnect(entry.id)
               }}
+              onOpenManualEntry={entry.id === 'wecom' ? () => setWecomModalOpen(true) : undefined}
               onDisconnect={() => void handleDisconnect(entry.id, disconnect)}
             />
           ))}
