@@ -259,6 +259,8 @@ export interface PreflightOptions {
   connectorCliRunner?: CliRunner
   /** 可注入：验收浏览器三件探测（单测用 stub，不真解析/不真 sweep，POO-547） */
   acceptanceBrowser?: AcceptanceBrowserProbe
+  /** 可注入的时钟（毫秒时间戳），缺省 Date.now；单测用它把自愈/检测计时定死，不依赖真实时间。 */
+  now?: () => number
 }
 
 export interface PreflightReport {
@@ -1005,23 +1007,24 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
   const queryStaging = options.queryStaging ?? defaultStagingQuery
   const items: PreflightItem[] = []
   const log: string[] = []
-  const startedAt = new Date()
+  const now = options.now ?? Date.now
+  const startedAt = new Date(now())
   let healMs = 0
   const timedHeal = <T>(action: () => T): T => {
-    const start = Date.now()
+    const start = now()
     try {
       return action()
     } finally {
-      healMs += Date.now() - start
+      healMs += now() - start
     }
   }
   // 异步版：验收浏览器解析（可能下载安装，分钟级）同样不计入检测预算（POO-547 m2）。
   const timedHealAsync = async <T>(action: () => Promise<T>): Promise<T> => {
-    const start = Date.now()
+    const start = now()
     try {
       return await action()
     } finally {
-      healMs += Date.now() - start
+      healMs += now() - start
     }
   }
 
@@ -1035,7 +1038,7 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
       status: 'blocked',
       detail: `实例目录不存在：${instanceRoot}`,
     })
-    return finish(items, log, options, startedAt, healMs, instanceRoot, worktree)
+    return finish(items, log, options, startedAt, healMs, instanceRoot, worktree, '', now)
   }
   if (!existsSync(worktree)) {
     items.push({
@@ -1043,7 +1046,7 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
       status: 'blocked',
       detail: `工作树不存在：${worktree}`,
     })
-    return finish(items, log, options, startedAt, healMs, instanceRoot, worktree)
+    return finish(items, log, options, startedAt, healMs, instanceRoot, worktree, '', now)
   }
   const realInstance = realpathSync(instanceRoot)
   if (realInstance !== instanceRoot) {
@@ -1370,7 +1373,7 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
       status: 'blocked',
       detail: `测试旋钮 ${ACCEPTANCE_BROWSER_STUB_ENV} 被设为「${stubEnvValue}」但缺确认变量 ${ACCEPTANCE_BROWSER_STUB_ACK_ENV}=1——该旋钮只供测试配套使用，真实运行里出现说明环境被误设/残留；取消两个变量后重跑预检`,
     })
-    return finish(items, log, options, startedAt, healMs, instanceRoot, worktree)
+    return finish(items, log, options, startedAt, healMs, instanceRoot, worktree, '', now)
   }
   if (stubbed) {
     // 旋钮生效必须显性化（y4：措辞如实——只有第 8 项是假的）：stdout 醒目横幅 + 第 8 项
@@ -1459,7 +1462,7 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
     const stubbedItem = items.find((item) => item.id === 'acceptance-browser')
     if (stubbedItem) stubbedItem.detail = `[STUB] ${stubbedItem.detail}`
   }
-  return finish(items, log, options, startedAt, healMs, instanceRoot, worktree, stubbed ? '[STUB:第8项]' : '')
+  return finish(items, log, options, startedAt, healMs, instanceRoot, worktree, stubbed ? '[STUB:第8项]' : '', now)
 }
 
 function finish(
@@ -1472,8 +1475,10 @@ function finish(
   worktree: string,
   /** stub 探测生效时的汇总行前缀（如 '[STUB:第8项]'），让假结果无法冒充真实结果。 */
   summaryPrefix = '',
+  /** 与 runPreflight 同源的时钟（毫秒时间戳），缺省 Date.now；finishedAt 必须和 startedAt 用同一时钟。 */
+  now: () => number = Date.now,
 ): PreflightReport {
-  const finishedAt = new Date()
+  const finishedAt = new Date(now())
   const blocked = items.filter((item) => item.status === 'blocked')
   const passed = items.filter((item) => item.status !== 'blocked').length
   const detectionMs = Math.max(0, finishedAt.getTime() - startedAt.getTime() - healMs)
