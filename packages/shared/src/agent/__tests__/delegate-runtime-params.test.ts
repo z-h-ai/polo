@@ -36,6 +36,10 @@ describe('DELEGATE_RUNTIME 默认值', () => {
     // 排队等待联动单槽占用（≤ maxRunMs），批量不再整批缺料。
     expect(DELEGATE_RUNTIME_DEFAULTS.queueWaitMs).toBe(1_200_000);
     expect(DELEGATE_RUNTIME_DEFAULTS.queueWaitMs).toBeLessThanOrEqual(DELEGATE_RUNTIME_DEFAULTS.maxRunMs);
+    // 终审 F2（smoke-final 校准）：在途预留 ≥ 实测 gatekeeper max 思考脑子
+    // 的真实总消耗 80,541 tok。
+    expect(DELEGATE_RUNTIME_DEFAULTS.perBrainReserveTokens).toBe(81_000);
+    expect(DELEGATE_RUNTIME_DEFAULTS.perBrainReserveTokens).toBeGreaterThanOrEqual(80_541);
     expect(DELEGATE_RUNTIME_DEFAULTS.resultMaxChars).toBe(12_000);
     expect(DELEGATE_RUNTIME_DEFAULTS.verifyRounds).toBe(2);
     expect(DELEGATE_RUNTIME_DEFAULTS.maxItemsPerBatch).toBe(500);
