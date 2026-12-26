@@ -373,7 +373,7 @@ describe('POO-494 e2e-preflight', () => {
     const items = lines
       .slice(0, -1)
       .filter((line) => line.startsWith('{'))
-      .map((line) => JSON.parse(line) as { id: string; detail: string })
+      .map((line) => JSON.parse(line) as { id: string; detail: string; status: string })
     expect(items).toHaveLength(8)
     expect(items.find((item) => item.id === 'acceptance-browser')?.status).toBe('pass')
     // 只有第 8 项带 [STUB] 前缀，其余 7 项是真实检测、不带。
