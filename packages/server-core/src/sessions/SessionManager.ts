@@ -3455,6 +3455,43 @@ export class SessionManager implements ISessionManager {
       return
     }
 
+    const checkTurnId = `turn-${managed.processingGeneration}`
+    const checkRound = Number.parseInt(requestId.match(/plan-verify-(\d+)$/)?.[1] ?? '1', 10) || 1
+    const useCheckBrain = this.checkBrainAvailableFor(managed)
+    // F2（POO-534 真机 smoke-final）：queryLlm 兜底路径（换脑底座不可用）
+    // 也要让「核对」行出现——步骤列表投影只从合成 delegate 条目
+    // （toolInput.kind='pre_deliver_check'）读徽标，此前只有换脑分支写它。
+    // 两条执行路径同构：start 在跑前，result 在每个终点（verdict / error /
+    // abort）；title 取本活动的名字（与换脑分支的 '计划核验' 一致）。
+    const fallbackParentId = `pre-deliver-check-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+    const fallbackParentActive = !useCheckBrain && agent != null
+    const finalizeFallbackParent = (resultText: string, isError: boolean): void => {
+      if (!fallbackParentActive) return
+      agent?.emitDelegateSubactivity?.({
+        type: 'tool_result',
+        sessionId: managed.id,
+        toolUseId: fallbackParentId,
+        toolName: 'delegate',
+        result: resultText,
+        turnId: checkTurnId,
+        parentToolUseId: '',
+        isError,
+        timestamp: Date.now(),
+      })
+    }
+    if (fallbackParentActive) {
+      agent?.emitDelegateSubactivity?.({
+        type: 'tool_start',
+        sessionId: managed.id,
+        toolName: 'delegate',
+        toolUseId: fallbackParentId,
+        toolInput: { title: '计划核验', kind: 'pre_deliver_check' },
+        turnId: checkTurnId,
+        parentToolUseId: '',
+        timestamp: Date.now(),
+      })
+    }
+
     const controller = new AbortController()
     managed.planVerify = { controller, requestId }
     // Review r1 F2 (the goal verifier's arming rule): arm BEFORE any await so
@@ -3498,9 +3535,6 @@ export class SessionManager implements ISessionManager {
       // query when the delegate base is usable (把关档、有手；材料沿用现有
       // ＋用户原话；结论映射回现有 verdict 形状，wire 契约不变). 换脑底座
       // 不可用 → the POO-481 no-tools query keeps the pre-card behaviour.
-      const checkTurnId = `turn-${managed.processingGeneration}`
-      const checkRound = Number.parseInt(requestId.match(/plan-verify-(\d+)$/)?.[1] ?? '1', 10) || 1
-      const useCheckBrain = this.checkBrainAvailableFor(managed)
       // 裁决 B：waitMs 接 worker 被覆盖后的实际 planVerifyTimeoutMs（同一
       // env 解析；CLI worker 剥环境时两侧同为默认值）。
       const planWaitMs = this.workerPlanVerifyTimeoutMs()
@@ -3547,6 +3581,7 @@ export class SessionManager implements ISessionManager {
         // discarded UNANSWERED — a verdict born after a cancel is never one.
         sessionLog.info(`[plan] verify ${requestId}: aborted mid-query (${run.kind}) — no response, the worker's abort path owns the turn`)
         const timeoutReason = controller.signal.reason instanceof Error && controller.signal.reason.message === 'plan verification timed out'
+        finalizeFallbackParent(JSON.stringify({ check: 'pre_deliver_check', error: timeoutReason ? 'plan verification timed out' : 'cancelled' }), true)
         writeDiagEvent({ event: 'plan_verify', ok: false, outcome: timeoutReason ? 'timeout' : 'cancelled', durationMs: Math.round(performance.now() - startedAt) })
         return
       }
@@ -3555,6 +3590,7 @@ export class SessionManager implements ISessionManager {
         // A worker-parseable verdict: ok:true rides it; the worker re-runs the
         // SAME strict parse (the shared function) and owns the list mutation.
         agent.respondPlanVerify?.({ requestId, ok: true, verdict: run.verdict })
+        finalizeFallbackParent(JSON.stringify({ check: 'pre_deliver_check', overall: run.outcome.kind }), false)
         writeDiagEvent({
           event: 'plan_verify',
           ok: true,
@@ -3571,6 +3607,7 @@ export class SessionManager implements ISessionManager {
       const error = run.kind === 'error' ? run.error : 'plan verification verdict failed the strict parse'
       const outcome = run.kind === 'error' ? run.phase : 'error'
       agent.respondPlanVerify?.({ requestId, ok: false, error })
+      finalizeFallbackParent(JSON.stringify({ check: 'pre_deliver_check', error: error.slice(0, 200) }), true)
       writeDiagEvent({
         event: 'plan_verify',
         ok: false,
@@ -3589,6 +3626,7 @@ export class SessionManager implements ISessionManager {
       }
       const message = error instanceof Error ? error.message : String(error)
       sessionLog.warn(`[plan] verify ${requestId}: unexpected failure — ok:false per the error ruling: ${message}`)
+      finalizeFallbackParent(JSON.stringify({ check: 'pre_deliver_check', error: message.slice(0, 200) }), true)
       writeDiagEvent({
         event: 'plan_verify',
         ok: false,

@@ -11,8 +11,9 @@ import { join } from 'path'
  *    marker — the worker reads it as a release; FR-18 回复里不提);
  *  - the synthetic parent entry (POO-536 contract): toolInput carries
  *    `kind: 'pre_deliver_check'` AND the title;
- *  - 不可用回退: without the delegate base the plan verify still answers via
- *    queryLlm (no synthetic check entry, no skipped answer);
+ *  - F2 不可用回退: without the delegate base the plan verify still answers
+ *    via queryLlm — AND writes the same synthetic 「核对」 entry (both plan
+ *    verify executor paths render the badge);
  *  - workerPlanVerifyTimeoutMs: the shipped default and the env override.
  */
 
@@ -273,7 +274,7 @@ describe('pre-delivery check at the SessionManager level (POO-534 二轮)', () =
     expect(logEntries[0]).toMatchObject({ kind: 'pre_deliver_check', preDeliverCheck: 'passed' })
   })
 
-  it('不可用回退 queryLlm（计划路径）：无 delegate 底座时计划核验照常应答（无合成核对条目）', async () => {
+  it('F2 不可用回退 queryLlm（计划路径）：换脑底座不可用时照常应答，且「核对」合成条目两条路径都出现', async () => {
     const capture = { preDeliverResponses: [] as PreDeliverResponse[], planResponses: [] as PreDeliverResponse[], subactivities: [] as SubactivityEvent[] }
     const managed = buildSession('pd-plan-fallback')
     ;(managed as unknown as { plan: unknown }).plan = {
@@ -295,8 +296,18 @@ describe('pre-delivery check at the SessionManager level (POO-534 二轮)', () =
     expect(capture.planResponses).toHaveLength(1)
     expect(capture.planResponses[0]!.ok).toBe(true)
     expect((capture.planResponses[0]!.verdict as { overall: string }).overall).toBe('passed')
-    // NO synthetic check entry (the delegate base is unavailable).
-    expect(capture.subactivities).toHaveLength(0)
+    // F2：queryLlm 兜底路径同样落合成条目（start 带 kind='pre_deliver_check'
+    // + title；result 落 passed 且非 error）——步骤列表投影两条执行路径都
+    // 渲染「核对」徽标。
+    const starts = capture.subactivities.filter(e => e.type === 'tool_start')
+    expect(starts).toHaveLength(1)
+    expect(starts[0]!.toolName).toBe('delegate')
+    expect(starts[0]!.toolInput).toMatchObject({ title: '计划核验', kind: 'pre_deliver_check' })
+    const results = capture.subactivities.filter(e => e.type === 'tool_result')
+    expect(results).toHaveLength(1)
+    expect(results[0]!.toolUseId).toBe(starts[0]!.toolUseId)
+    expect(results[0]!.isError).toBe(false)
+    expect(String(results[0]!.result)).toContain('"overall":"passed"')
     expect(capture.preDeliverResponses).toHaveLength(0)
   })
 
