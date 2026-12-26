@@ -609,6 +609,13 @@ async function main(): Promise<void> {
     if (scenarioArg !== 'approve' && scenarioArg !== 'deny') {
       throw new LiveAdminError('USAGE_ERROR', `--scenario 只收 approve/deny，收到：${scenarioArg}`, 2)
     }
+    if (hasArg('--chrome-binary')) {
+      throw new LiveAdminError(
+        'USAGE_ERROR',
+        '--chrome-binary 已移除（POO-547）：浏览器腿一律走验收浏览器入口（Chrome for Testing，入口自行解析与校验），不再接受指向任意浏览器；要换调试端口用 --chrome-debug-port',
+        2,
+      )
+    }
     const scenario = scenarioArg as BrowserLoginRealScenario
     // TODO(POO-430 follow-up)：短信验证码预登录（--sms-bearer，polo-admin 仓
     // scripts/run-phone-auth-e2e.ts 起的 provider，/sms/latest 带 bearer）。参数先
@@ -697,8 +704,21 @@ async function main(): Promise<void> {
 
       // 起验收浏览器（POO-547 统一入口：Chrome for Testing + 一次性身份目录 + 归属记录），
       // 并附着它的 page。没有「指向任意浏览器」的选项——入口自己解析与校验。
+      // extraArgs 带回旧实现的 --disable-gpu（连同入口默认的 --window-size=1440,900，
+      // 视口与改前一致）；入口拒绝或启动失败也要留 browser.json（m8）。
       console.error(`[live-admin] 经验收浏览器入口启动 Chrome for Testing（remote-debugging-port=${chromeDebugPort}）`)
-      startedBrowser = await startAcceptanceBrowser({ port: chromeDebugPort })
+      try {
+        startedBrowser = await startAcceptanceBrowser({ port: chromeDebugPort, extraArgs: ['--disable-gpu'] })
+      } catch (error) {
+        const rejection = {
+          rejected: true,
+          code: error instanceof LiveAdminError ? error.code : 'START_FAILED',
+          message: error instanceof Error ? error.message : String(error),
+        }
+        writeFileSync(join(dir, 'browser.json'), `${JSON.stringify(rejection, null, 2)}\n`, { mode: 0o600 })
+        console.error(`[live-admin] 验收浏览器未能启动（已写 browser.json）：${rejection.message}`)
+        throw error
+      }
       console.error(`[live-admin] 验收浏览器就绪（版本 ${startedBrowser.version}，pid ${startedBrowser.pid}，调试端口 ${startedBrowser.port}）`)
       chromeCdp = await CdpClient.connect(startedBrowser.wsUrl)
       const chromeSession = await attachChromePage(chromeCdp)

@@ -2,30 +2,28 @@
 // POO-547 — 验收浏览器统一入口：解析、启动、关闭、巡检（sweep）、只报不动（list-unmanaged）
 // Chrome for Testing；browser-login-real 等验收链路与各会话的临时浏览器用法都走这里。
 //
-// 规范（2026-12-26 拍板）：验收一律用 Chrome for Testing，一次性 user-data-dir，用完由
-// 入口正常关闭并删目录；任何情况下不回退到 /Applications/Google Chrome.app（用户的
-// Chrome 程序），也不提供「指向任意浏览器」的选项。POLO_ACCEPTANCE_CHROME 可以显式
-// 指定 Chrome for Testing 可执行文件，但必须通过「是 Chrome for Testing」校验
-// （Info.plist 的 CFBundleIdentifier === com.google.chrome.for.testing），否则拒绝。
+// 规范：验收一律用 Chrome for Testing，一次性 user-data-dir，用完由入口正常关闭并删目录；
+// 任何情况下不回退到 /Applications/Google Chrome.app，也不提供「指向任意浏览器」的选项。
+// POLO_ACCEPTANCE_CHROME 可显式指定，但必须通过 bundle id 校验（com.google.chrome.for.testing
+// 且可执行文件真实落在该 App 内），否则拒绝。
 //
-// 解析顺序（POO-547 定案：跟随 Chrome 正式版最新稳定版；取不到新版用上次缓存的）：
-// POLO_ACCEPTANCE_CHROME（校验不过直接拒绝，不回落）→ 查官方最新稳定版清单（缓存目录里的
-// latest-stable.json 记录 24 小时内直接用该版本号，超龄或 resolve --refresh 才真查；查失败
-// 沿用记录版本号）→ 该版本缓存里有就用、没有就下载安装（mac-arm64）；清单查询或下载失败
-// 回落缓存里版本最新的一版；缓存也没有 → 明确报错并给手动安装命令。
+// 解析顺序（跟随 Chrome 正式版最新稳定版；取不到新版用上次缓存的）：
+// POLO_ACCEPTANCE_CHROME → 查官方最新稳定版清单（缓存目录里 latest-stable.json 记录 24h 内
+// 直接用，超龄或 resolve --refresh 才真查；查失败沿用记录版本号）→ 该版本缓存有就用、没有
+// 就下载安装（mac-arm64）→ 清单查询或下载失败回落缓存里最新的一版 → 缓存也没有报错并给
+// 手动安装命令。
 //
-// 关闭（POO-547 实测教训）：CDP Browser.close 的地址必须从 /json/version 的
-// webSocketDebuggerUrl 取（身份目录里 DevToolsActivePort 文件对固定端口实例发关闭
-// 会 15 秒无响应）。先 Browser.close 等最多 20s（159 实测约 10.3s 退出，留足余量）→
-// 不退 SIGTERM 等最多 5s → 仍不退 SIGKILL；退出后删一次性身份目录与归属记录，回执带
-// 关闭方式与耗时。
+// 关闭：CDP Browser.close 的地址一律从 /json/version 取（DevToolsActivePort 文件对固定端口
+// 实例发关闭会 15 秒无响应的实测教训）；等最多 20s（159 实测 ~10.3s 退出）→ SIGTERM 5s →
+// SIGKILL。发信号与关闭命令之前核对归属记录与进程身份（pid 正整数、命令行以记录 binary 开头
+// 且带本次 --user-data-dir、调试端口监听者就是该 pid），核对不过只处理记录、绝不动进程与目录。
 //
 // CLI：
-//   bun acceptance-browser.ts resolve                     # 打印二进制与版本，缺则安装
-//   bun acceptance-browser.ts start [--headed] [--port N] # 起浏览器，打印一行 JSON
-//   bun acceptance-browser.ts stop <归属记录路径>          # 按关闭流程收，打印回执 JSON
-//   bun acceptance-browser.ts sweep                       # 巡检遗留（只动带归属记录的）
-//   bun acceptance-browser.ts list-unmanaged              # 只报不动：正式版 Chrome 带调试端口
+//   bun acceptance-browser.ts resolve [--refresh]          # 打印二进制与版本，缺则安装
+//   bun acceptance-browser.ts start [--headed] [--port N]  # 起浏览器，打印一行 JSON
+//   bun acceptance-browser.ts stop <归属记录路径>           # 按关闭流程收，打印回执 JSON
+//   bun acceptance-browser.ts sweep                        # 巡检遗留（只动带归属记录的）
+//   bun acceptance-browser.ts list-unmanaged               # 只报不动：正式版 Chrome 带调试端口
 
 import { spawn as nodeSpawn, spawnSync, type ChildProcess } from 'node:child_process'
 import {
@@ -36,17 +34,19 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
+  statSync,
   unlinkSync,
   writeFileSync,
   writeSync,
 } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { sleep } from './cdp.ts'
-import { LiveAdminError } from './launch.ts'
+import { CdpClient, fetchBrowserWsUrl, sleep } from './cdp.ts'
+import { commandLineOf, LiveAdminError } from './launch.ts'
 
 // ------------------------------------------------------------------ 常量
 
@@ -67,31 +67,31 @@ export const OWNERSHIP_RECORD_PREFIX = 'polo-acceptance-browser-'
 export const CF_TESTING_MANIFEST_URL =
   'https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json'
 
-/** 官方清单请求超时（10 秒，失败一律回落缓存）。 */
 export const MANIFEST_TIMEOUT_MS = 10_000
 /** 下载请求：10 秒内没拿到响应头即放弃；正文分块之间闲置超过 10 秒视为挂死（150MB 级正文不做总时限）。 */
 export const DOWNLOAD_CONNECT_TIMEOUT_MS = 10_000
 export const DOWNLOAD_IDLE_TIMEOUT_MS = 10_000
 
-/** 关闭三段的默认等待预算：Browser.close 20s → SIGTERM 5s → SIGKILL 5s。
- *  20s 的依据：Chrome for Testing 159 headless 实测收到 Browser.close（58ms 内即确认）
- *  后进程约 10.3s 才真正退出，10s 预算会让正常路径总是落到 SIGTERM（POO-547 定案放宽）。 */
+/** 关闭三段的等待预算。20s 的依据：Chrome for Testing 159 headless 收到 Browser.close
+ *  （58ms 内即确认）后进程约 10.3s 才真正退出，10s 预算会让正常路径总是落到 SIGTERM。 */
 export const CLOSE_WAIT_MS = 20_000
 export const TERM_WAIT_MS = 5_000
 export const KILL_WAIT_MS = 5_000
 
-/** sweep 认定为「会话掐断遗留」的存活门槛：启动超过 24 小时且调试端口无已建立连接。 */
 export const SWEEP_STALE_AFTER_MS = 24 * 60 * 60 * 1000
 
-/** latest-stable.json：上次查到的最新稳定版号与查询时间，落缓存目录省得每次验收都打网络。 */
 export const LATEST_STABLE_RECORD_FILE = 'latest-stable.json'
-/** 记录超过这个年龄（24 小时）才重新查清单；查失败沿用记录里的版本号。 */
 export const LATEST_STABLE_REFRESH_AFTER_MS = 24 * 60 * 60 * 1000
 
 /** 官方下载 URL 形态稳定可预测：24h 内记录命中但缓存缺该版本时，不打清单直接按此下载。 */
 export function predictableZipUrl(version: string): string {
   return `https://storage.googleapis.com/chrome-for-testing-public/${version}/mac-arm64/chrome-mac-arm64.zip`
 }
+
+/** 安装成功后缓存里保留的版本数（每版 ~378MB，只留最近两个，旧的自愈式清理）。 */
+export const CACHE_KEEP_VERSIONS = 2
+
+const VERSION_PATTERN = /^\d+(\.\d+)+$/
 
 // ------------------------------------------------------------------ 类型
 
@@ -101,7 +101,7 @@ export interface ResolvedAcceptanceBrowser {
   version: string
   bundleId: string
   source: 'env' | 'cache' | 'download'
-  /** 解析过程里值得记录的一句话（如「清单查询失败，沿用上次版本 vX」）；resolve 输出与预检 detail 可见。 */
+  /** 解析过程里值得记录的一句话（如「清单查询失败…沿用上次版本 vX」）；resolve 输出与预检 detail 可见。 */
   note?: string
 }
 
@@ -111,37 +111,13 @@ export interface LatestStableRecord {
   checked_at: string
 }
 
-/** 读上次查询记录（<cacheRoot>/latest-stable.json）；文件不存在/形状不对/过期字段按无记录处理。 */
-export function readLatestStableRecord(cacheRoot: string): { version: string; checkedAtMs: number } | null {
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(readFileSync(join(cacheRoot, LATEST_STABLE_RECORD_FILE), 'utf8'))
-  } catch {
-    return null
-  }
-  const record = parsed as Partial<LatestStableRecord>
-  if (record.schema_version !== 1 || typeof record.version !== 'string' || typeof record.checked_at !== 'string') return null
-  const checkedAtMs = Date.parse(record.checked_at)
-  if (!Number.isFinite(checkedAtMs) || !/^\d+(\.\d+)+$/.test(record.version)) return null
-  return { version: record.version, checkedAtMs }
-}
-
-function writeLatestStableRecord(cacheRoot: string, version: string, checkedAtMs: number): void {
-  const record: LatestStableRecord = {
-    schema_version: 1,
-    version,
-    checked_at: new Date(checkedAtMs).toISOString(),
-  }
-  try {
-    mkdirSync(cacheRoot, { recursive: true })
-    writeFileSync(join(cacheRoot, LATEST_STABLE_RECORD_FILE), `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 })
-  } catch { /* 记录写不进不影响解析（下次重查就是了） */ }
-}
-
 export interface OwnershipRecord {
   schema_version: 1
+  /** 正整数；非正整数视为非法记录，任何信号与删除都不会碰它。 */
   pid: number
+  /** 0..65535；「启动中」的临时记录为 0。 */
   port: number
+  /** 浏览器级调试地址；「启动中」的临时记录为空串。 */
   ws_url: string
   user_data_dir: string
   binary: string
@@ -164,31 +140,41 @@ export interface StartedBrowser {
   record: OwnershipRecord
 }
 
-/** 靠哪种方式关掉：browser-close（CDP 正常关闭通道）/ sigterm / sigkill；already-exited 表示关闭前进程已经不在。 */
-export type BrowserCloseVia = 'browser-close' | 'sigterm' | 'sigkill' | 'already-exited'
+/** 靠哪种方式关掉；invalid/pid-reused 表示归属记录身份核对不过（绝不动那个进程）。 */
+export type BrowserCloseVia = 'browser-close' | 'sigterm' | 'sigkill' | 'already-exited' | 'invalid' | 'pid-reused'
 
 export interface CloseReceipt {
   via: BrowserCloseVia
-  /** 整个关闭流程（从进函数到确认退出）耗时毫秒。 */
   elapsed_ms: number
   pid: number
   port: number
   exited: boolean
+  /** 身份目录没删（不在 tmpdir 直下或前缀不符）时为 true。 */
+  dir_skipped?: boolean
+  /** SIGKILL 后仍未退出，保留归属记录与身份目录时为 true。 */
+  record_kept?: boolean
 }
 
 export interface UnmanagedChromeProcess {
   pid: number
-  /** --user-data-dir= 值；用户日常 Chrome 不带该参数时为 null。 */
   profileDir: string | null
-  /** --remote-debugging-port= 值（列本表的前提，不会是 null，字段留作协议稳定）。 */
   port: number | null
-  /** ps lstart 原文（如「Fri Dec 26 10:11:12 2026」）。 */
   startedAt: string | null
+}
+
+export interface ManifestDownload {
+  version: string
+  zipUrl: string
+}
+
+export interface CachedBrowserInstall {
+  version: string
+  appDir: string
+  binary: string
 }
 
 // ------------------------------------------------------------------ 纯函数（单测钉形状）
 
-/** 版本号比较：按 '.' 分段数值比，缺段当 0；非数字段当 0。 */
 export function compareVersions(a: string, b: string): number {
   const pa = a.split('.').map((part) => Number.parseInt(part, 10) || 0)
   const pb = b.split('.').map((part) => Number.parseInt(part, 10) || 0)
@@ -202,8 +188,8 @@ export function compareVersions(a: string, b: string): number {
 }
 
 /**
- * ps 的一行（pid=,lstart=,command=）拆 pid / 启动时间 / 命令；不匹配返回 null。
- * lstart 固定 24 字符（如「Fri Dec 26 10:11:12 2026」），据此切分 command。
+ * ps 的一行（pid=,lstart=,command=）拆 pid / 启动时间 / 命令。lstart 在 LC_ALL=C 下固定
+ * 24 字符（如「Fri Dec 26 10:11:12 2026」），ps 调用统一带 LC_ALL=C（见 runPsCommandList）。
  */
 export function parseChromeProcessLine(line: string): { pid: number; startedAt: string; command: string } | null {
   const match = /^\s*(\d+)\s+(.{24})\s+(.+)$/.exec(line.trimEnd())
@@ -214,10 +200,9 @@ export function parseChromeProcessLine(line: string): { pid: number; startedAt: 
 }
 
 /**
- * 是否是「正式版 Google Chrome 主进程且带调试端口」（list-unmanaged 的判定，POO-547）：
- * argv[0] 以 `Google Chrome.app/Contents/MacOS/Google Chrome` 结尾（其后是空白或行尾），
- * 显式排除 `Google Chrome for Testing.app` 与 Helper 子进程；命令行必须带
- * --remote-debugging-port=。匹配返回 profile 目录与端口，否则 null。
+ * 「正式版 Google Chrome 主进程且带调试端口」（list-unmanaged 判定）：argv[0] 以
+ * `Google Chrome.app/Contents/MacOS/Google Chrome` 结尾，显式排除 for Testing 与 Helper；
+ * 必须带 --remote-debugging-port=（用户日常 Chrome 不带，不会进清单）。
  */
 export function parseStockChromeWithDebugPort(
   command: string,
@@ -230,13 +215,12 @@ export function parseStockChromeWithDebugPort(
   if (args.startsWith('Helper')) return null
   const portMatch = /--remote-debugging-port=(\d+)/.exec(args)
   if (!portMatch) return null
-  const port = Number.parseInt(portMatch[1] ?? '', 10)
-  if (!Number.isFinite(port)) return null
+  // 正则 \d+ 保证是数字，parseInt 不会 NaN。
+  const port = Number.parseInt(portMatch[1] ?? '0', 10)
   const profileDir = /--user-data-dir=(\S+)/.exec(args)?.[1] ?? null
   return { profileDir, port }
 }
 
-/** 解析 ps 全量输出里的「非入口启动的验收浏览器」（正式版 Chrome 主进程 + 调试端口）。 */
 export function parseUnmanagedChromeProcesses(psOutput: string): UnmanagedChromeProcess[] {
   const out: UnmanagedChromeProcess[] = []
   for (const line of psOutput.split('\n')) {
@@ -249,12 +233,15 @@ export function parseUnmanagedChromeProcesses(psOutput: string): UnmanagedChrome
   return out
 }
 
-/** 归属记录文件名是否归本入口管（sweep 的 glob 口径：<前缀>*.json）。 */
 export function isOwnershipRecordFileName(name: string): boolean {
   return name.startsWith(OWNERSHIP_RECORD_PREFIX) && name.endsWith('.json')
 }
 
-/** 读并校验一条归属记录；形状不对抛 LiveAdminError（sweep 按不动处理）。 */
+/**
+ * 读并校验一条归属记录。pid 必须是正整数、port 0..65535、user_data_dir/binary 非空——
+ * 任何一项不过都抛 OWNERSHIP_RECORD_CORRUPT（sweep 标 invalid 不动；stop 报错退出），
+ * 绝不让伪造的 pid/目录进入发信号或递归删除的路径。ws_url 允许空串（「启动中」的临时记录）。
+ */
 export function parseOwnershipRecordFile(path: string): OwnershipRecord {
   let parsed: unknown
   try {
@@ -263,22 +250,24 @@ export function parseOwnershipRecordFile(path: string): OwnershipRecord {
     throw new LiveAdminError('OWNERSHIP_RECORD_CORRUPT', `归属记录不可读：${path}（${error instanceof Error ? error.name : String(error)}）`, 1)
   }
   const record = parsed as Partial<OwnershipRecord>
-  if (record.schema_version !== 1 || typeof record.pid !== 'number' || typeof record.port !== 'number'
-    || typeof record.user_data_dir !== 'string' || typeof record.started_at !== 'string') {
-    throw new LiveAdminError('OWNERSHIP_RECORD_CORRUPT', `归属记录形状不对（缺 pid/port/user_data_dir/started_at 或 schema_version≠1）：${path}`, 1)
-  }
+  const bad = (why: string): LiveAdminError =>
+    new LiveAdminError('OWNERSHIP_RECORD_CORRUPT', `归属记录形状不对（${why}）：${path}——不据此文件发信号或删除任何东西`, 1)
+  if (record.schema_version !== 1) throw bad('schema_version≠1')
+  if (typeof record.pid !== 'number' || !Number.isInteger(record.pid) || record.pid <= 0) throw bad('pid 不是正整数')
+  if (typeof record.port !== 'number' || !Number.isInteger(record.port) || record.port < 0 || record.port > 65535) throw bad('port 不在 0..65535')
+  if (typeof record.user_data_dir !== 'string' || record.user_data_dir.length === 0) throw bad('user_data_dir 为空')
+  if (typeof record.binary !== 'string' || record.binary.length === 0) throw bad('binary 为空')
+  if (typeof record.started_at !== 'string' || !Number.isFinite(Date.parse(record.started_at))) throw bad('started_at 不是时间')
+  if (typeof record.ws_url !== 'string') throw bad('ws_url 缺失')
+  if (typeof record.bundle_id !== 'string' || typeof record.version !== 'string' || typeof record.launcher_cwd !== 'string') throw bad('缺 version/bundle_id/launcher_cwd')
   return record as OwnershipRecord
 }
 
-/** CLI 参数解析（单测覆盖）：resolve / start / stop / sweep / list-unmanaged。 */
 export interface AcceptanceBrowserCliArgs {
   command: 'resolve' | 'start' | 'stop' | 'sweep' | 'list-unmanaged'
   headed: boolean
-  /** resolve --refresh：跳过 24h 记录有效期强制重查清单（人工排查用）。 */
   refresh: boolean
-  /** 0 = 随机调试端口（--remote-debugging-port=0，Chrome 自选）。 */
   port: number
-  /** stop 子命令的归属记录路径（位置参数）。 */
   recordPath?: string
 }
 
@@ -344,15 +333,19 @@ function plistValue(plist: string, key: string): string | null {
   return value || null
 }
 
+function isInsideDir(dir: string, candidate: string): boolean {
+  const base = dir.endsWith('/') ? dir : dir + '/'
+  return candidate === dir || candidate.startsWith(base)
+}
+
 /**
- * 「是 Chrome for Testing」校验：接受 .app 目录或其可执行文件路径；读 Contents/Info.plist
- * 的 CFBundleIdentifier，必须恰为 com.google.chrome.for.testing（不是就拒绝启动，任何
- * 情况下不回退到 /Applications/Google Chrome.app）。ok 时附可执行文件路径与 plist 版本。
+ * 「是 Chrome for Testing」校验：接受 .app 目录或其可执行文件路径。四道：Info.plist 可读、
+ * CFBundleIdentifier 恰为 com.google.chrome.for.testing、可执行文件存在且有执行位、
+ * realpath(可执行文件) 真实落在 realpath(App) 内（仿冒 bundle id 的软链/外部二进制挡下）。
  */
 export function inspectAppBundle(appOrBinaryPath: string): AppBundleInspection {
   const path = appOrBinaryPath.trim()
   if (!path) return { ok: false, reason: '浏览器路径为空' }
-  // 可执行文件 → MacOS → Contents → .app（三级 dirname）。
   const appDir = path.endsWith('.app') ? path : dirname(dirname(dirname(path)))
   const plist = join(appDir, 'Contents', 'Info.plist')
   if (!existsSync(plist)) {
@@ -369,19 +362,25 @@ export function inspectAppBundle(appOrBinaryPath: string): AppBundleInspection {
   if (!existsSync(binary)) {
     return { ok: false, reason: `Chrome for Testing 可执行文件不存在：${binary}` }
   }
+  try {
+    const mode = statSync(binary).mode & 0o111
+    if (mode === 0) {
+      return { ok: false, reason: `可执行文件没有执行位：${binary}` }
+    }
+    const realBinary = realpathSync(binary)
+    const realApp = realpathSync(appDir)
+    if (!isInsideDir(realApp, realBinary)) {
+      return { ok: false, reason: `可执行文件 realpath（${realBinary}）不在 App（${realApp}）内——bundle id 可能是仿冒的` }
+    }
+  } catch (error) {
+    return { ok: false, reason: `可执行文件校验失败：${error instanceof Error ? error.message : String(error)}` }
+  }
   const version = plistValue(plist, 'CFBundleShortVersionString') ?? ''
   return { ok: true, appDir, binary, bundleId, version }
 }
 
 // ------------------------------------------------------------------ 缓存与下载
 
-export interface CachedBrowserInstall {
-  version: string
-  appDir: string
-  binary: string
-}
-
-/** 扫缓存目录：`<root>/<版本>/Google Chrome for Testing.app`，按版本升序返回（最新在末尾）。 */
 export function scanCacheVersions(cacheRoot: string): CachedBrowserInstall[] {
   let entries: string[]
   try {
@@ -391,7 +390,7 @@ export function scanCacheVersions(cacheRoot: string): CachedBrowserInstall[] {
   }
   const out: CachedBrowserInstall[] = []
   for (const name of entries) {
-    if (!/^\d+(\.\d+)+$/.test(name)) continue
+    if (!VERSION_PATTERN.test(name)) continue
     const appDir = join(cacheRoot, name, CF_TESTING_APP_NAME)
     const binary = join(appDir, CF_TESTING_BINARY_RELATIVE)
     if (!existsSync(binary)) continue
@@ -401,15 +400,6 @@ export function scanCacheVersions(cacheRoot: string): CachedBrowserInstall[] {
   return out
 }
 
-export interface ManifestDownload {
-  version: string
-  zipUrl: string
-}
-
-/**
- * 查官方最新稳定版（channels.Stable）与 mac-arm64 的 chrome 下载地址；10 秒超时，
- * 失败由调用方回落缓存。
- */
 export async function fetchLatestStableManifest(
   manifestUrl: string = CF_TESTING_MANIFEST_URL,
   timeoutMs: number = MANIFEST_TIMEOUT_MS,
@@ -422,17 +412,17 @@ export async function fetchLatestStableManifest(
   const stable = body.channels?.Stable
   const version = stable?.version
   const entry = stable?.downloads?.chrome?.find((item) => item.platform === 'mac-arm64')
-  if (!version || !entry?.url) throw new Error('清单里没有 channels.Stable 的 mac-arm64 chrome 下载项')
+  // version 先过格式再进任何路径拼接，清单内容不可信。
+  if (!version || !VERSION_PATTERN.test(version) || !entry?.url) {
+    throw new Error('清单里没有 channels.Stable 的 mac-arm64 chrome 下载项（或版本号格式不对）')
+  }
   return { version, zipUrl: entry.url }
 }
 
-/** 手动安装命令（解析失败且缓存为空时报错文本里给出）。 */
-export function manualInstallHint(cacheRoot: string, zipUrl?: string): string {
-  const url = zipUrl
-    ?? 'https://storage.googleapis.com/chrome-for-testing-public/<最新稳定版>/mac-arm64/chrome-mac-arm64.zip（最新稳定版号见 https://googlechromelabs.github.io/chrome-for-testing/）'
+export function manualInstallHint(cacheRoot: string): string {
   return [
     '自动解析 Chrome for Testing 失败且本机缓存为空。手动安装命令：',
-    `  curl -f -o /tmp/chrome-mac-arm64.zip "${url}"`,
+    '  curl -f -o /tmp/chrome-mac-arm64.zip "https://storage.googleapis.com/chrome-for-testing-public/<最新稳定版>/mac-arm64/chrome-mac-arm64.zip"（最新稳定版号见 https://googlechromelabs.github.io/chrome-for-testing/ ）',
     '  ditto -x -k /tmp/chrome-mac-arm64.zip /tmp/chrome-for-testing-extract',
     `  mkdir -p "${cacheRoot}/<版本号>"`,
     `  mv "/tmp/chrome-for-testing-extract/chrome-mac-arm64/${CF_TESTING_APP_NAME}" "${cacheRoot}/<版本号>/"`,
@@ -440,9 +430,30 @@ export function manualInstallHint(cacheRoot: string, zipUrl?: string): string {
   ].join('\n')
 }
 
-export interface DownloadInstallDeps {
-  /** 下载 zip 到 <tmp>/chrome-mac-arm64.zip（测试注入假下载）。 */
-  downloadZip?: (zipUrl: string, zipPath: string) => Promise<void>
+export function readLatestStableRecord(cacheRoot: string): { version: string; checkedAtMs: number } | null {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(readFileSync(join(cacheRoot, LATEST_STABLE_RECORD_FILE), 'utf8'))
+  } catch {
+    return null
+  }
+  const record = parsed as Partial<LatestStableRecord>
+  if (record.schema_version !== 1 || typeof record.version !== 'string' || typeof record.checked_at !== 'string') return null
+  const checkedAtMs = Date.parse(record.checked_at)
+  if (!Number.isFinite(checkedAtMs) || !VERSION_PATTERN.test(record.version)) return null
+  return { version: record.version, checkedAtMs }
+}
+
+function writeLatestStableRecord(cacheRoot: string, version: string, checkedAtMs: number): void {
+  const record: LatestStableRecord = {
+    schema_version: 1,
+    version,
+    checked_at: new Date(checkedAtMs).toISOString(),
+  }
+  try {
+    mkdirSync(cacheRoot, { recursive: true })
+    writeFileSync(join(cacheRoot, LATEST_STABLE_RECORD_FILE), `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 })
+  } catch { /* 记录写不进不影响解析（下次重查就是了） */ }
 }
 
 async function defaultDownloadZip(zipUrl: string, zipPath: string): Promise<void> {
@@ -481,17 +492,44 @@ async function defaultDownloadZip(zipUrl: string, zipPath: string): Promise<void
   }
 }
 
+export interface DownloadInstallDeps {
+  downloadZip?: (zipUrl: string, zipPath: string) => Promise<void>
+}
+
+/** 安装成功后只保留最近 CACHE_KEEP_VERSIONS 个版本（每版 ~378MB）；刚装的这个必在保留集里。 */
+function pruneOldCacheVersions(cacheRoot: string, keep: number = CACHE_KEEP_VERSIONS): void {
+  const cached = scanCacheVersions(cacheRoot)
+  if (cached.length <= keep) return
+  for (const entry of cached.slice(0, cached.length - keep)) {
+    try { rmSync(join(cacheRoot, entry.version), { recursive: true, force: true }) } catch { /* 尽力删 */ }
+  }
+}
+
 /**
- * 下载并安装进缓存：zip 与解压都落在缓存卷上的临时目录，解出 App 校验通过后原子
- * rename 进 `<cacheRoot>/<版本>/`；同版本已存在直接复用。解出后去掉 quarantine 属性。
+ * 下载并安装进缓存：zip 与解压都落在缓存卷上的临时目录，解出 App 校验通过后原子 rename
+ * 进 `<cacheRoot>/<版本>/`。目标已存在时：校验通过直接复用；校验不过挪到
+ * `.broken-<版本>-<时间戳>`（不删，留人查）再装新的——坏目录能自愈。解出后去 quarantine。
  */
 export async function downloadAndInstallChromeForTesting(
   download: ManifestDownload,
   cacheRoot: string,
   deps: DownloadInstallDeps = {},
 ): Promise<CachedBrowserInstall> {
-  const existing = scanCacheVersions(cacheRoot).find((entry) => entry.version === download.version)
-  if (existing) return existing
+  if (!VERSION_PATTERN.test(download.version)) {
+    throw new Error(`版本号格式不对，拒绝拼缓存路径：${download.version}`)
+  }
+  let protocol: string
+  try {
+    protocol = new URL(download.zipUrl).protocol
+  } catch {
+    throw new Error(`下载地址不是合法 URL：${download.zipUrl}`)
+  }
+  if (protocol !== 'https:' && protocol !== 'http:') {
+    throw new Error(`下载地址只接受 http(s)：${download.zipUrl}`)
+  }
+
+  const versionDir = join(cacheRoot, download.version)
+  const targetApp = join(versionDir, CF_TESTING_APP_NAME)
 
   mkdirSync(cacheRoot, { recursive: true })
   const stageDir = mkdtempSync(join(cacheRoot, '.install-'))
@@ -510,44 +548,178 @@ export async function downloadAndInstallChromeForTesting(
     // 首次启动防 Gatekeeper 拦截：有 quarantine 属性就去掉（失败不挡流程）。
     spawnSync('xattr', ['-rd', 'com.apple.quarantine', extractedApp], { timeout: 30_000 })
 
-    const versionDir = join(cacheRoot, download.version)
     mkdirSync(versionDir, { recursive: true })
-    const targetApp = join(versionDir, CF_TESTING_APP_NAME)
+    let installed = false
     try {
-      renameSync(extractedApp, targetApp) // 同卷 rename，原子进缓存
+      renameSync(extractedApp, targetApp)
+      installed = true
     } catch {
-      // 并发装同版本时目标已存在：复用现有，丢掉本次解出的。
+      // 目标已存在（并发装同版本，或上次留下坏目录）。
+      if (inspectAppBundle(targetApp).ok) {
+        // 好的：复用现有，丢掉本次解出的。
+      } else {
+        // 坏的：挪到 .broken-<版本>-<时间戳> 留人查，再装新的。
+        try {
+          renameSync(targetApp, join(cacheRoot, `.broken-${download.version}-${Date.now()}`))
+        } catch { /* 挪不走就直接覆盖试试 */ }
+        renameSync(extractedApp, targetApp)
+        installed = true
+      }
     }
     const binary = join(targetApp, CF_TESTING_BINARY_RELATIVE)
     if (!existsSync(binary)) throw new Error(`安装后可执行文件缺失：${binary}`)
+    if (installed) pruneOldCacheVersions(cacheRoot)
     return { version: download.version, appDir: targetApp, binary }
   } finally {
     rmSync(stageDir, { recursive: true, force: true })
   }
 }
 
+// ------------------------------------------------------------------ 归属身份核对（Blocker 四道）
+
+export interface OwnershipIdentityDeps {
+  /** 取 pid 命令行（测试注入）；缺省 launch.ts 的 commandLineOf。 */
+  commandLineImpl?: (pid: number) => string | null
+  /** 端口监听者 pid 集合（测试注入）；null=查不到（按不信任处理）；缺省 lsof。 */
+  portListenerPidsImpl?: (port: number) => number[] | null
+}
+
+function defaultPortListenerPids(port: number): number[] | null {
+  const result = spawnSync('lsof', ['-nP', '-iTCP:' + String(port), '-sTCP:LISTEN', '-Fp'], {
+    encoding: 'utf8',
+    timeout: 10_000,
+    env: { ...process.env, LC_ALL: 'C' },
+  })
+  if (result.error || result.status === null || result.status > 1) return null
+  return [...(result.stdout ?? '').matchAll(/^p(\d+)$/gm)]
+    .map((m) => Number.parseInt(m[1] ?? '', 10))
+    .filter((pid) => Number.isInteger(pid))
+}
+
+/**
+ * 第二道：记录与进程身份核对——命令行以记录 binary 开头，且带本次 --user-data-dir=。
+ * 对不上说明 pid 已被别的进程复用（或记录是伪造的），只删记录、绝不动进程。
+ */
+export function recordIdentityMatchesProcess(
+  record: Pick<OwnershipRecord, 'pid' | 'binary' | 'user_data_dir'>,
+  deps: OwnershipIdentityDeps = {},
+): { ok: true } | { ok: false; reason: string } {
+  if (!Number.isInteger(record.pid) || record.pid <= 0) {
+    return { ok: false, reason: `pid 不是正整数（${String(record.pid)}）` }
+  }
+  const commandLine = (deps.commandLineImpl ?? commandLineOf)(record.pid)
+  if (commandLine === null || commandLine.length === 0) {
+    return { ok: false, reason: `取不到 pid ${record.pid} 的命令行` }
+  }
+  if (!commandLine.startsWith(record.binary)) {
+    return { ok: false, reason: `pid ${record.pid} 的命令行不是记录里的二进制（${record.binary}）` }
+  }
+  if (!commandLine.includes(`--user-data-dir=${record.user_data_dir}`)) {
+    return { ok: false, reason: `pid ${record.pid} 的命令行不带本次 --user-data-dir=${record.user_data_dir}` }
+  }
+  return { ok: true }
+}
+
+/**
+ * 第三道：调试端口监听者必须恰为 record.pid（lsof -nP -iTCP:<port> -sTCP:LISTEN -Fp）。
+ * lsof 缺失、出错、查不到或对不上 → false：不发 Browser.close（防止把关闭命令打到
+ * 复用了该端口的别人进程上）。
+ */
+export function portOwnedByPid(
+  port: number,
+  pid: number,
+  deps: OwnershipIdentityDeps = {},
+): boolean {
+  if (!Number.isInteger(port) || port <= 0 || !Number.isInteger(pid) || pid <= 0) return false
+  const listeners = (deps.portListenerPidsImpl ?? defaultPortListenerPids)(port)
+  if (listeners === null) return false
+  return listeners.length === 1 && listeners[0] === pid
+}
+
+/**
+ * 第四道：身份目录删除的安全检查——realpath 后必须恰在 os.tmpdir() 直下、且基名以本入口
+ * 前缀开头。不满足 → 不删（dir-skipped），只删归属记录。trustDir=true 仅限 start 自己清理
+ * 刚 mkdtemp 出来的身份目录（所有权由构造保证，但仍要求前缀符合）。
+ */
+export function isSafeIdentityDir(userDataDir: string, trustDir = false): boolean {
+  try {
+    const real = realpathSync(userDataDir)
+    if (!basename(real).startsWith(OWNERSHIP_RECORD_PREFIX)) return false
+    if (trustDir) return true
+    return dirname(real) === realpathSync(tmpdir())
+  } catch {
+    return false
+  }
+}
+
+/** 清一次性现场：身份目录（过第四道检查才删）+ 归属记录（尽力删）。 */
+function cleanupOwnership(
+  userDataDir: string | undefined,
+  recordPath: string | undefined,
+  options: { trustDir?: boolean } = {},
+): { dirRemoved: boolean; dirSkipped: boolean; recordRemoved: boolean } {
+  let dirRemoved = false
+  let dirSkipped = false
+  let recordRemoved = false
+  if (userDataDir) {
+    if (!existsSync(userDataDir)) {
+      // 没什么可删。
+    } else if (isSafeIdentityDir(userDataDir, options.trustDir === true)) {
+      try {
+        rmSync(userDataDir, { recursive: true, force: true })
+        dirRemoved = true
+      } catch {
+        dirSkipped = true
+      }
+    } else {
+      dirSkipped = true
+    }
+  }
+  if (recordPath) {
+    try {
+      unlinkSync(recordPath)
+      recordRemoved = true
+    } catch { /* 尽力删 */ }
+  }
+  return { dirRemoved, dirSkipped, recordRemoved }
+}
+
 // ------------------------------------------------------------------ 解析器
 
 export interface ResolveAcceptanceBrowserDeps {
   cacheRoot?: string
-  /** 环境变量源（测试注入）；缺省 process.env。 */
   env?: Record<string, string | undefined>
-  /** 最新稳定版查询（测试注入假实现）；缺省 fetchLatestStableManifest。 */
   fetchManifest?: () => Promise<ManifestDownload>
-  /** 下载安装（测试注入假实现）；缺省 downloadAndInstallChromeForTesting。 */
   downloadInstall?: (download: ManifestDownload, cacheRoot: string) => Promise<CachedBrowserInstall>
-  /** 显式刷新：跳过 24h 记录有效期强制重查清单（resolve --refresh）。 */
   refresh?: boolean
-  /** 时钟（测试注入）；缺省 Date.now。 */
   now?: () => number
 }
 
+/** 缓存里版本最新的一版（清单查询/下载失败时的最后防线）；空则报错给手动安装命令。 */
+function fallbackToCache(cacheRoot: string, reason: string, note?: string): ResolvedAcceptanceBrowser {
+  const cached = scanCacheVersions(cacheRoot)
+  const latest = cached[cached.length - 1]
+  if (!latest) {
+    throw new LiveAdminError(
+      'ACCEPTANCE_BROWSER_UNAVAILABLE',
+      `没有可用的 Chrome for Testing（${reason}），缓存 ${cacheRoot} 也是空的。\n${manualInstallHint(cacheRoot)}`,
+      1,
+    )
+  }
+  const verdict = inspectAppBundle(latest.binary)
+  if (!verdict.ok) {
+    throw new LiveAdminError(
+      'ACCEPTANCE_BROWSER_UNAVAILABLE',
+      `缓存里的 Chrome for Testing 校验失败：${verdict.reason}。\n${manualInstallHint(cacheRoot)}`,
+      1,
+    )
+  }
+  const fullNote = `${note ? note + '；' : ''}${reason}，回落到缓存最新 ${latest.version}`
+  return { binary: verdict.binary, appDir: verdict.appDir, version: latest.version, bundleId: verdict.bundleId, source: 'cache', note: fullNote }
+}
+
 /**
- * 解析测试专用浏览器（POO-547 定案：跟随 Chrome 正式版最新稳定版；取不到新版用上次缓存的）：
- * 环境变量 POLO_ACCEPTANCE_CHROME（校验不过直接拒绝，不回落）→ 查官方最新稳定版
- * （latest-stable.json 记录 24 小时内直接用，超龄或 --refresh 才真查；查失败沿用记录版本）
- * → 该版本缓存里有就用、没有就下载 → 清单查询或下载失败回落缓存里最新的一版
- * → 缓存也没有才报错并给手动安装命令。任何路径不返回 /Applications/Google Chrome.app。
+ * 解析测试专用浏览器：顺序见文件头。env 直指时 bundle id 校验不过直接拒绝、不回落。
  */
 export async function resolveAcceptanceBrowser(
   deps: ResolveAcceptanceBrowserDeps = {},
@@ -556,7 +728,6 @@ export async function resolveAcceptanceBrowser(
   const env = deps.env ?? process.env
   const now = deps.now ?? Date.now
   const explicit = env.POLO_ACCEPTANCE_CHROME?.trim()
-
   if (explicit) {
     const verdict = inspectAppBundle(explicit)
     if (!verdict.ok) {
@@ -566,126 +737,86 @@ export async function resolveAcceptanceBrowser(
         1,
       )
     }
-    return {
-      binary: verdict.binary,
-      appDir: verdict.appDir,
-      version: verdict.version,
-      bundleId: verdict.bundleId,
-      source: 'env',
-    }
-  }
-
-  // 回落：缓存里版本最新的一版（清单查询/下载失败、或安装产物校验失败时的最后防线）。
-  const useCache = (reason: string, note?: string): ResolvedAcceptanceBrowser => {
-    const cached = scanCacheVersions(cacheRoot)
-    const latest = cached[cached.length - 1]
-    if (!latest) {
-      throw new LiveAdminError(
-        'ACCEPTANCE_BROWSER_UNAVAILABLE',
-        `没有可用的 Chrome for Testing（${reason}），缓存 ${cacheRoot} 也是空的。\n${manualInstallHint(cacheRoot)}`,
-        1,
-      )
-    }
-    const verdict = inspectAppBundle(latest.binary)
-    if (!verdict.ok) {
-      throw new LiveAdminError(
-        'ACCEPTANCE_BROWSER_UNAVAILABLE',
-        `缓存里的 Chrome for Testing 校验失败：${verdict.reason}。\n${manualInstallHint(cacheRoot)}`,
-        1,
-      )
-    }
-    const fullNote = note
-      ? `${note}；${reason}，回落到缓存最新 ${latest.version}`
-      : `${reason}，回落到缓存最新 ${latest.version}`
-    return { binary: verdict.binary, appDir: verdict.appDir, version: latest.version, bundleId: verdict.bundleId, source: 'cache', note: fullNote }
-  }
-
-  // 目标版本下载/复用：缓存里有该版本直接用（fromCache），没有就按给定 zipUrl（或可预测
-  // URL）下载安装。任何失败交由调用方回落。
-  const ensureVersionInstalled = async (version: string, zipUrl: string | undefined): Promise<{ install: CachedBrowserInstall; fromCache: boolean }> => {
-    const cached = scanCacheVersions(cacheRoot).find((entry) => entry.version === version)
-    if (cached) return { install: cached, fromCache: true }
-    const downloadInstall = deps.downloadInstall ?? ((download: ManifestDownload) => downloadAndInstallChromeForTesting(download, cacheRoot))
-    const install = await downloadInstall({ version, zipUrl: zipUrl ?? predictableZipUrl(version) }, cacheRoot)
-    return { install, fromCache: false }
+    return { binary: verdict.binary, appDir: verdict.appDir, version: verdict.version, bundleId: verdict.bundleId, source: 'env' }
   }
 
   const record = readLatestStableRecord(cacheRoot)
   const recordFresh =
     record !== null
-    && now() - record.checkedAtMs < LATEST_STABLE_REFRESH_AFTER_MS
     && now() - record.checkedAtMs >= 0
-  const noteParts: string[] = []
+    && now() - record.checkedAtMs < LATEST_STABLE_REFRESH_AFTER_MS
+  const notes: string[] = []
 
-  let targetVersion: string | null = null
-  let targetZipUrl: string | undefined
-  let queryFailed = false
+  let target: { version: string; zipUrl?: string }
   if (deps.refresh === true || !recordFresh) {
     try {
       const manifest = await (deps.fetchManifest ?? (() => fetchLatestStableManifest()))()
       writeLatestStableRecord(cacheRoot, manifest.version, now())
-      targetVersion = manifest.version
-      targetZipUrl = manifest.zipUrl
-      if (deps.refresh === true) noteParts.push(`--refresh 已强制重查清单`)
+      target = { version: manifest.version, zipUrl: manifest.zipUrl }
+      if (deps.refresh === true) notes.push('--refresh 已强制重查清单')
     } catch (error) {
-      queryFailed = true
       const reason = error instanceof Error ? error.message : String(error)
       if (record) {
-        // 清单查询失败：沿用上次记录的版本号（24h 内外一致），照常下载/复用，失败再回落缓存。
-        targetVersion = record.version
-        noteParts.push(`清单查询失败（${reason}），沿用上次版本 ${record.version}`)
+        // 清单查询失败：沿用上次记录的版本号（24h 内外一致），失败再回落缓存。
+        target = { version: record.version }
+        notes.push(`清单查询失败（${reason}），沿用上次版本 ${record.version}`)
       } else {
-        return useCache(`查询最新稳定版失败（${reason}）`, deps.refresh === true ? 'resolve --refresh 也未能查询清单' : undefined)
+        return fallbackToCache(cacheRoot, `查询最新稳定版失败（${reason}）`, deps.refresh === true ? 'resolve --refresh 也未能查询清单' : undefined)
       }
     }
   } else {
-    // 24h 内记录命中：不打网络，直接用记录里的版本号（缓存有就用，没有就按可预测 URL 下载）。
-    targetVersion = record.version
+    // 24h 内记录命中：不打网络；缓存缺该版本时按可预测 URL 下载。
+    target = { version: record.version }
   }
 
-  if (targetVersion === null) {
-    // 不可达（上面每个分支都给出 targetVersion 或提前 return/useCache）；类型收窄兜底。
-    return useCache('未能确定目标版本')
-  }
   try {
-    const { install, fromCache } = await ensureVersionInstalled(targetVersion, targetZipUrl)
+    const cached = scanCacheVersions(cacheRoot).find((entry) => entry.version === target.version)
+    if (cached) {
+      const verdict = inspectAppBundle(cached.binary)
+      if (!verdict.ok) {
+        return fallbackToCache(cacheRoot, `版本 ${target.version} 的缓存产物校验失败（${verdict.reason}）`, notes.join('；') || undefined)
+      }
+      return {
+        binary: verdict.binary,
+        appDir: verdict.appDir,
+        version: cached.version,
+        bundleId: verdict.bundleId,
+        source: 'cache',
+        ...(notes.length > 0 ? { note: notes.join('；') } : {}),
+      }
+    }
+    const downloadInstall = deps.downloadInstall ?? ((download: ManifestDownload) => downloadAndInstallChromeForTesting(download, cacheRoot))
+    const install = await downloadInstall({ version: target.version, zipUrl: target.zipUrl ?? predictableZipUrl(target.version) }, cacheRoot)
     const verdict = inspectAppBundle(install.binary)
     if (!verdict.ok) {
-      return useCache(`版本 ${targetVersion} 的安装产物校验失败（${verdict.reason}）`, noteParts.join('；') || undefined)
+      return fallbackToCache(cacheRoot, `版本 ${target.version} 的安装产物校验失败（${verdict.reason}）`, notes.join('；') || undefined)
     }
-    const finalNote = noteParts.length > 0 ? noteParts.join('；') : undefined
     return {
       binary: verdict.binary,
       appDir: verdict.appDir,
-      // 版本以安装目标（缓存目录名/清单版本）为准——latest-stable 记录、缓存查找与下载
-      // URL 都键在这个版本上；plist 的 ShortVersion 仅用于 env 直指时的展示。
       version: install.version,
       bundleId: verdict.bundleId,
-      source: fromCache ? 'cache' : 'download',
-      ...(finalNote ? { note: finalNote } : {}),
+      source: 'download',
+      ...(notes.length > 0 ? { note: notes.join('；') } : {}),
     }
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error)
-    return useCache(`版本 ${targetVersion} 下载安装失败（${reason}）`, noteParts.join('；') || undefined)
+    return fallbackToCache(cacheRoot, `版本 ${target.version} 下载安装失败（${reason}）`, notes.join('；') || undefined)
   }
 }
 
 // ------------------------------------------------------------------ 启动
 
-export interface StartAcceptanceBrowserOptions {
-  /** 带窗口（默认无头 --headless=new）。 */
+export interface StartAcceptanceBrowserOptions extends OwnershipIdentityDeps {
   headed?: boolean
   /** 固定调试端口；0（默认）= --remote-debugging-port=0 让 Chrome 自选。 */
   port?: number
-  /** 测试/调用方注入：解析浏览器（缺省 resolveAcceptanceBrowser()）。 */
+  /** 额外参数，透传给浏览器（如 browser-login-real 传 --disable-gpu 保持视口等价）。 */
+  extraArgs?: string[]
   resolveBrowser?: () => Promise<ResolvedAcceptanceBrowser>
-  /** 测试注入：spawn 假进程；缺省 node child_process spawn。 */
   spawnImpl?: (binary: string, args: string[]) => ChildProcess
-  /** 测试注入：归属记录目录；缺省 os.tmpdir()。 */
   recordsDir?: string
-  /** 测试注入：一次性身份目录的父目录；缺省 os.tmpdir()。 */
   userDataDirRoot?: string
-  /** 等调试端点就绪的预算；缺省 20s。 */
   startTimeoutMs?: number
 }
 
@@ -694,49 +825,20 @@ function processAlive(pid: number): boolean {
     process.kill(pid, 0)
     return true
   } catch (error) {
-    // ESRCH = 不存在；EPERM = 存在但没权限（按存活处理）。
     return (error as NodeJS.ErrnoException)?.code !== 'ESRCH'
   }
 }
 
-/** GET /json/version 取浏览器级 webSocketDebuggerUrl（关闭地址的唯一取法，POO-547 教训）。 */
-export async function fetchBrowserVersionWsUrl(port: number, timeoutMs = 5000): Promise<string> {
-  const response = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(timeoutMs) })
-  if (!response.ok) throw new Error(`/json/version HTTP ${response.status}`)
-  const body = await response.json() as { webSocketDebuggerUrl?: string }
-  const wsUrl = body.webSocketDebuggerUrl
-  if (!wsUrl) throw new Error('/json/version 缺 webSocketDebuggerUrl')
-  return wsUrl
-}
-
 /** 连调试 WebSocket 发 Browser.close（发完即关连接；浏览器收到后自行退出）。 */
-function requestBrowserClose(wsUrl: string, timeoutMs = 5000): Promise<void> {
-  return new Promise((resolveSend, rejectSend) => {
-    let ws: WebSocket
-    try {
-      ws = new WebSocket(wsUrl)
-    } catch (error) {
-      rejectSend(error instanceof Error ? error : new Error(String(error)))
-      return
-    }
-    const timer = setTimeout(() => {
-      try { ws.close() } catch { /* 已关 */ }
-      rejectSend(new Error(`Browser.close 请求超时（${timeoutMs}ms）`))
-    }, timeoutMs)
-    ws.addEventListener('open', () => {
-      ws.send(JSON.stringify({ id: 1, method: 'Browser.close' }))
-      clearTimeout(timer)
-      try { ws.close() } catch { /* 已关 */ }
-      resolveSend()
-    })
-    ws.addEventListener('error', () => {
-      clearTimeout(timer)
-      rejectSend(new Error('Browser.close 的 WebSocket 连接失败'))
-    })
-  })
+async function requestBrowserCloseViaCdp(wsUrl: string): Promise<void> {
+  const cdp = await CdpClient.connect(wsUrl, 3000)
+  try {
+    await cdp.send('Browser.close', {}, undefined, 3000)
+  } finally {
+    cdp.close()
+  }
 }
 
-/** 轮询等进程退出；预算内退了返回 true。 */
 async function waitUntilDead(pid: number, timeoutMs: number, isAlive: (pid: number) => boolean): Promise<boolean> {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
@@ -746,21 +848,10 @@ async function waitUntilDead(pid: number, timeoutMs: number, isAlive: (pid: numb
   return !isAlive(pid)
 }
 
-/** 清一次性现场：身份目录 + 归属记录（都尽力删，失败不抛）。 */
-function cleanupOwnership(userDataDir: string | undefined, recordPath: string | undefined): void {
-  if (userDataDir) {
-    try { rmSync(userDataDir, { recursive: true, force: true }) } catch { /* 尽力删 */ }
-  }
-  if (recordPath) {
-    try { unlinkSync(recordPath) } catch { /* 尽力删 */ }
-  }
-}
-
 export async function startAcceptanceBrowser(
   options: StartAcceptanceBrowserOptions = {},
 ): Promise<StartedBrowser> {
   const resolved = await (options.resolveBrowser ?? (() => resolveAcceptanceBrowser()))()
-  // 防线：解析产物再校验一次（env 注入的路径也过这道），不是 Chrome for Testing 拒绝启动。
   const verdict = inspectAppBundle(resolved.binary)
   if (!verdict.ok) {
     throw new LiveAdminError(
@@ -777,100 +868,142 @@ export async function startAcceptanceBrowser(
   const requestedPort = options.port ?? 0
 
   const userDataDir = mkdtempSync(join(userDataDirRoot, OWNERSHIP_RECORD_PREFIX))
+  const recordPath = join(recordsDir, `${OWNERSHIP_RECORD_PREFIX}${randomUUID()}.json`)
+
   const args = [
     ...(options.headed ? [] : ['--headless=new']),
     '--no-first-run',
     '--no-default-browser-check',
+    '--window-size=1440,900',
     `--user-data-dir=${userDataDir}`,
     `--remote-debugging-port=${requestedPort}`,
+    ...(options.extraArgs ?? []),
     'about:blank',
   ]
   const child = spawnImpl(verdict.binary, args)
   const pid = child.pid ?? -1
 
-  const failStart = async (message: string, hint?: string): Promise<never> => {
-    // 起动失败：快速收掉进程（SIGTERM → 2s → SIGKILL）并删一次性目录，归属记录还没写过。
-    try {
-      process.kill(pid, 'SIGTERM')
-    } catch { /* 已退 */ }
-    const deadline = Date.now() + 2000
-    while (Date.now() < deadline && processAlive(pid)) await sleep(100)
-    try {
-      if (processAlive(pid)) process.kill(pid, 'SIGKILL')
-    } catch { /* 已退 */ }
-    cleanupOwnership(userDataDir, undefined)
-    throw new LiveAdminError('CHROME_LAUNCH_FAILED', message, 1, hint)
+  // spawn 失败（ENOENT/EACCES 等）不触发 exit 事件，必须单独接 error。
+  let spawnFailed: Error | null = null
+  child.on('error', (error: Error) => {
+    spawnFailed = error
+  })
+
+  /** 启动失败时的快速收尾：杀进程（pid 合法才发信号）、删身份目录、删「启动中」记录。 */
+  const failStart = async (code: string, message: string, hint?: string): Promise<never> => {
+    if (Number.isInteger(pid) && pid > 0 && processAlive(pid)) {
+      try { process.kill(pid, 'SIGTERM') } catch { /* 已退 */ }
+      const deadline = Date.now() + 2000
+      while (Date.now() < deadline && processAlive(pid)) await sleep(100)
+      try {
+        if (processAlive(pid)) process.kill(pid, 'SIGKILL')
+      } catch { /* 已退 */ }
+    }
+    cleanupOwnership(userDataDir, recordPath, { trustDir: true })
+    throw new LiveAdminError(code, message, 1, hint)
   }
 
-  // —— 发现调试端口：固定端口直接轮询 /json/version；随机端口从 stderr 的
-  //    DevTools listening 行取实际端口，随后一律再从 /json/version 取浏览器级 ws 地址。
-  const deadline = Date.now() + startTimeoutMs
-  let actualPort: number | null = null
-  if (requestedPort > 0) {
-    actualPort = requestedPort
-  } else {
-    const portFromStderr = new Promise<number>((resolvePort) => {
-      child.stderr?.on('data', (chunk: Buffer) => {
-        const match = /DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//.exec(String(chunk))
-        if (match) resolvePort(Number.parseInt(match[1] ?? '', 10))
+  // pid 非正整数绝不进任何信号路径。
+  if (!Number.isInteger(pid) || pid <= 0) {
+    cleanupOwnership(userDataDir, recordPath)
+    throw new LiveAdminError('CHROME_LAUNCH_FAILED', `spawn 没返回有效 pid（${String(child.pid)}），拒绝继续`, 1)
+  }
+
+  // m9：spawn 一成功就先写「启动中」临时记录（ws_url 空、port 0）——启动方在中间被掐断，
+  // sweep 也能看见这个浏览器。拿到调试地址后再更新同一份记录。
+  const writeRecord = (wsUrl: string, port: number): void => {
+    const record: OwnershipRecord = {
+      schema_version: 1,
+      pid,
+      port,
+      ws_url: wsUrl,
+      user_data_dir: userDataDir,
+      binary: verdict.binary,
+      version: verdict.version || resolved.version,
+      bundle_id: verdict.bundleId,
+      started_at: new Date().toISOString(),
+      launcher_cwd: process.cwd(),
+    }
+    writeFileSync(recordPath, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 })
+  }
+  writeRecord('', 0)
+
+  // —— 发现调试端口。固定端口直接轮询 /json/version；随机端口从 stderr 的 DevTools
+  //    listening 行取实际端口（分块可能截断行，先累积再匹配）。拿到地址后一律再核对
+  //    固定端口的监听者就是本进程（M2：端口被别人占时绝不把别人的地址写进记录）。
+  const discoverEndpoint = async (): Promise<{ port: number; wsUrl: string }> => {
+    const deadline = Date.now() + startTimeoutMs
+    let actualPort: number
+    if (requestedPort > 0) {
+      actualPort = requestedPort
+    } else {
+      let stderrText = ''
+      const portFromStderr = new Promise<number>((resolvePort) => {
+        child.stderr?.on('data', (chunk: Buffer) => {
+          stderrText = (stderrText + String(chunk)).slice(-64 * 1024)
+          const match = /DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//.exec(stderrText)
+          if (match) resolvePort(Number.parseInt(match[1] ?? '', 10))
+        })
       })
-    })
-    portFromStderr.catch(() => {})
-    const exitedEarly = new Promise<null>((resolveExit) => {
-      child.once('exit', () => resolveExit(null))
-    })
-    exitedEarly.catch(() => {})
-    const race = await Promise.race([
-      portFromStderr.catch(() => null),
-      exitedEarly,
-      sleep(startTimeoutMs).then(() => null),
-    ])
-    if (race === null) {
-      const early = child.exitCode !== null || child.signalCode !== null
-      await failStart(
-        early
-          ? 'Chrome for Testing 提前退出（没等到 DevTools 监听端口就退了）'
-          : `${startTimeoutMs}ms 内没等到 Chrome for Testing 的 DevTools 监听端口（stderr 没出现 DevTools listening 行）`,
-        '确认缓存里的 Chrome for Testing 可用：bun apps/electron/e2e/live-admin/acceptance-browser.ts resolve',
+      portFromStderr.catch(() => {})
+      const exitedEarly = new Promise<null>((resolveExit) => {
+        child.once('exit', () => resolveExit(null))
+      })
+      exitedEarly.catch(() => {})
+      // 计时器 unref + race 出结果即清：CLI start 打完 JSON 要能立刻退出。
+      let startTimer: ReturnType<typeof setTimeout> | null = null
+      const timeout = new Promise<null>((resolveTimer) => {
+        startTimer = setTimeout(() => resolveTimer(null), startTimeoutMs)
+        startTimer?.unref?.()
+      })
+      const race = await Promise.race([portFromStderr.catch(() => null), exitedEarly, timeout])
+      if (startTimer) clearTimeout(startTimer)
+      if (race === null) {
+        const early = child.exitCode !== null || child.signalCode !== null
+        return await failStart(
+          'CHROME_LAUNCH_FAILED',
+          early
+            ? `Chrome for Testing 提前退出（没等到 DevTools 监听端口就退了）${spawnFailed ? `：${String(spawnFailed)}` : ''}`
+            : `${startTimeoutMs}ms 内没等到 Chrome for Testing 的 DevTools 监听端口（stderr 没出现 DevTools listening 行）`,
+          '确认缓存里的 Chrome for Testing 可用：bun apps/electron/e2e/live-admin/acceptance-browser.ts resolve',
+        )
+      }
+      actualPort = race
+    }
+
+    let wsUrl: string | null = null
+    while (Date.now() < deadline && wsUrl === null) {
+      if (child.exitCode !== null || child.signalCode !== null || spawnFailed !== null) break
+      wsUrl = await fetchBrowserWsUrl(actualPort, 2000).catch(() => null)
+      if (wsUrl === null) await sleep(300)
+    }
+    if (wsUrl === null) {
+      return await failStart(
+        'CHROME_LAUNCH_FAILED',
+        spawnFailed !== null
+          ? `spawn 失败：${String(spawnFailed)}`
+          : `${startTimeoutMs}ms 内没从 /json/version 拿到浏览器级调试地址（端口 ${actualPort}）`,
+        '确认 Chrome for Testing 能起：bun apps/electron/e2e/live-admin/acceptance-browser.ts resolve && bun acceptance-browser.ts start',
       )
     }
-    actualPort = race
+    if (requestedPort > 0) {
+      // 端口被别人占：Chrome 起不来或根本没监听这个端口，/json/version 返回的是别人的——
+      // 绝不把别人的调试地址写进记录。
+      const listeners = (options.portListenerPidsImpl ?? defaultPortListenerPids)(actualPort)
+      if (listeners === null || !(listeners.length === 1 && listeners[0] === pid)) {
+        return await failStart(
+          'PORT_OCCUPIED',
+          `调试端口 ${requestedPort} 没有被本进程（pid ${pid}）监听（lsof 查到的监听者：${listeners === null ? '未知' : listeners.join('、') || '无'}）——换 --port 或用随机端口（默认）`,
+        )
+      }
+    }
+    return { port: actualPort, wsUrl }
   }
 
-  let wsUrl: string | null = null
-  while (Date.now() < deadline && !wsUrl) {
-    if (child.exitCode !== null || child.signalCode !== null) break
-    wsUrl = await fetchBrowserVersionWsUrl(actualPort ?? 0, 2000).catch(() => null)
-    if (!wsUrl) await sleep(300)
-  }
-  if (!wsUrl || actualPort === null) {
-    await failStart(
-      `${startTimeoutMs}ms 内没从 /json/version 拿到浏览器级调试地址（端口 ${actualPort ?? requestedPort}）`,
-      '确认 Chrome for Testing 能起：bun apps/electron/e2e/live-admin/acceptance-browser.ts resolve && bun acceptance-browser.ts start',
-    )
-  }
-  // failStart 必然抛出（收尾后 throw），下面的 ?? 兜底只为类型收窄、运行时不可达。
-  const browserPort: number = actualPort ?? requestedPort
-  const browserWsUrl: string = wsUrl ?? ''
+  const { port: browserPort, wsUrl } = await discoverEndpoint()
+  writeRecord(wsUrl, browserPort)
 
-  const now = new Date()
-  const record: OwnershipRecord = {
-    schema_version: 1,
-    pid,
-    port: browserPort,
-    ws_url: browserWsUrl,
-    user_data_dir: userDataDir,
-    binary: verdict.binary,
-    version: verdict.version || resolved.version,
-    bundle_id: verdict.bundleId,
-    started_at: now.toISOString(),
-    launcher_cwd: process.cwd(),
-  }
-  const recordPath = join(recordsDir, `${OWNERSHIP_RECORD_PREFIX}${randomUUID()}.json`)
-  writeFileSync(recordPath, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 })
-
-  // CLI start 要退出而浏览器留下：unref 子进程与 stderr 管道（不 destroy，避免浏览器
-  // 写 stderr 时 SIGPIPE）；journey 进程内使用不受影响（事件循环本来就忙）。
+  // CLI start 要退出而浏览器留下：unref 子进程与 stderr 管道（不 destroy，避免 SIGPIPE）。
   try { (child as unknown as { unref?: () => void }).unref?.() } catch { /* 不支持就不 unref */ }
   try { (child.stderr as unknown as { unref?: () => void } | null)?.unref?.() } catch { /* 同上 */ }
 
@@ -878,41 +1011,40 @@ export async function startAcceptanceBrowser(
     child,
     pid,
     port: browserPort,
-    wsUrl: browserWsUrl,
+    wsUrl,
     userDataDir,
     binary: verdict.binary,
     version: verdict.version || resolved.version,
     bundleId: verdict.bundleId,
     recordPath,
-    record,
+    record: parseOwnershipRecordFile(recordPath),
   }
 }
 
 // ------------------------------------------------------------------ 关闭
 
-export interface CloseAcceptanceBrowserOptions {
+export interface CloseAcceptanceBrowserOptions extends OwnershipIdentityDeps {
   closeWaitMs?: number
   termWaitMs?: number
   killWaitMs?: number
-  /** 存活探测（测试注入假进程）；缺省 process.kill(pid, 0)。 */
   isAlive?: (pid: number) => boolean
-  /** 发信号（测试注入）；缺省 process.kill。 */
   signal?: (pid: number, signal: 'SIGTERM' | 'SIGKILL') => void
-  /** /json/version 取 ws 地址（测试注入假端点）；缺省 fetchBrowserVersionWsUrl。 */
-  fetchVersionWsUrlImpl?: (port: number) => Promise<string>
-  /** 发 Browser.close（测试注入）；缺省 requestBrowserClose。 */
+  /** /json/version 取 ws 地址（测试注入假端点）；缺省 cdp.ts 的 fetchBrowserWsUrl。 */
+  fetchWsUrlImpl?: (port: number) => Promise<string>
+  /** 发 Browser.close（测试注入）；缺省 CdpClient 版 requestBrowserCloseViaCdp。 */
   requestCloseImpl?: (wsUrl: string) => Promise<void>
-  /** 关完是否清身份目录与归属记录；缺省 true。 */
   cleanup?: boolean
 }
 
 /**
- * 关闭流程（POO-547）：CDP Browser.close（地址一律取 /json/version）等最多 20s →
- * SIGTERM 等最多 5s → 仍不退 SIGKILL。退出后删一次性身份目录与归属记录，回执带
- * 「靠哪种方式关闭」与耗时。
+ * 关闭流程：身份核对（pid 正整数；命令行以记录 binary 开头且带本次 --user-data-dir）→
+ * 第三道端口监听核对过了才发 CDP Browser.close（地址一律取 /json/version）等最多 20s →
+ * SIGTERM 5s → SIGKILL。核对不过（invalid/pid-reused）只删记录、绝不动进程与目录；
+ * SIGKILL 后仍未退出则保留记录与目录（record_kept）。正常退出删身份目录（过第四道检查）
+ * 与归属记录。
  */
 export async function closeAcceptanceBrowser(
-  target: { pid: number; port: number; userDataDir?: string; recordPath?: string },
+  target: { pid: number; port: number; userDataDir?: string; recordPath?: string; binary?: string },
   options: CloseAcceptanceBrowserOptions = {},
 ): Promise<CloseReceipt> {
   const startedAt = Date.now()
@@ -921,51 +1053,79 @@ export async function closeAcceptanceBrowser(
   const killWaitMs = options.killWaitMs ?? KILL_WAIT_MS
   const isAlive = options.isAlive ?? processAlive
   const signal = options.signal ?? ((pid, sig) => { try { process.kill(pid, sig) } catch { /* 已退 */ } })
-  const fetchWs = options.fetchVersionWsUrlImpl ?? ((port) => fetchBrowserVersionWsUrl(port, 3000))
-  const requestClose = options.requestCloseImpl ?? ((wsUrl) => requestBrowserClose(wsUrl))
-  const finish = (via: BrowserCloseVia, exited: boolean): CloseReceipt => ({
+  const fetchWs = options.fetchWsUrlImpl ?? ((port) => fetchBrowserWsUrl(port, 3000))
+  const requestClose = options.requestCloseImpl ?? requestBrowserCloseViaCdp
+
+  const finish = (via: BrowserCloseVia, exited: boolean, extra: Partial<CloseReceipt> = {}): CloseReceipt => ({
     via,
     elapsed_ms: Date.now() - startedAt,
     pid: target.pid,
     port: target.port,
     exited,
+    ...extra,
   })
 
-  // 已经不在：只清现场（sweep 的 dead 分支与此同口径）。
+  // 第一道：pid 必须是正整数——负 pid 会按进程组发信号（-1 = 本用户全部进程），绝不放行。
+  if (!Number.isInteger(target.pid) || target.pid <= 0) {
+    return finish('invalid', false)
+  }
+
+  // 已经不在：只清现场（目录过第四道检查）。
   if (!isAlive(target.pid)) {
-    if (options.cleanup !== false) cleanupOwnership(target.userDataDir, target.recordPath)
-    return finish('already-exited', true)
+    const cleanupResult = options.cleanup !== false ? cleanupOwnership(target.userDataDir, target.recordPath) : { dirRemoved: false, dirSkipped: false, recordRemoved: false }
+    return finish('already-exited', true, cleanupResult.dirSkipped ? { dir_skipped: true } : {})
   }
 
-  // 第 1 段：CDP Browser.close。发不出（端点已不响应/连不上）就不白等 10s，短暂宽限后升级。
+  // 第二道：进程身份核对（命令行以记录 binary 开头 + 本次 --user-data-dir）。
+  if (target.binary !== undefined) {
+    const identity = recordIdentityMatchesProcess(
+      { pid: target.pid, binary: target.binary, user_data_dir: target.userDataDir ?? '' },
+      options,
+    )
+    if (!identity.ok) {
+      // pid 被复用/记录被伪造：只删记录，进程与目录都不动。
+      if (target.recordPath && options.cleanup !== false) {
+        try { unlinkSync(target.recordPath) } catch { /* 尽力删 */ }
+      }
+      return finish('pid-reused', false)
+    }
+  }
+
+  // 第三道：端口监听者恰为本 pid 才发 Browser.close（防止端口复用把关闭命令打给别人）。
+  const maySendBrowserClose = portOwnedByPid(target.port, target.pid, options)
   let sent = false
-  try {
-    const wsUrl = await fetchWs(target.port)
-    await requestClose(wsUrl)
-    sent = true
-  } catch { /* 端点不响应 → 升级 */ }
+  if (maySendBrowserClose) {
+    try {
+      const wsUrl = await fetchWs(target.port)
+      await requestClose(wsUrl)
+      sent = true
+    } catch { /* 端点不响应 → 升级 */ }
+  }
   if (await waitUntilDead(target.pid, sent ? closeWaitMs : 300, isAlive)) {
-    if (options.cleanup !== false) cleanupOwnership(target.userDataDir, target.recordPath)
-    return finish('browser-close', true)
+    const cleanupResult = options.cleanup !== false ? cleanupOwnership(target.userDataDir, target.recordPath) : { dirRemoved: false, dirSkipped: false, recordRemoved: false }
+    return finish('browser-close', true, cleanupResult.dirSkipped ? { dir_skipped: true } : {})
   }
 
-  // 第 2 段：SIGTERM。
+  // SIGTERM。
   signal(target.pid, 'SIGTERM')
   if (await waitUntilDead(target.pid, termWaitMs, isAlive)) {
-    if (options.cleanup !== false) cleanupOwnership(target.userDataDir, target.recordPath)
-    return finish('sigterm', true)
+    const cleanupResult = options.cleanup !== false ? cleanupOwnership(target.userDataDir, target.recordPath) : { dirRemoved: false, dirSkipped: false, recordRemoved: false }
+    return finish('sigterm', true, cleanupResult.dirSkipped ? { dir_skipped: true } : {})
   }
 
-  // 第 3 段：SIGKILL。
+  // SIGKILL；仍未退出则保留记录与目录（回执如实写 record_kept）。
   signal(target.pid, 'SIGKILL')
   const exited = await waitUntilDead(target.pid, killWaitMs, isAlive)
-  if (options.cleanup !== false) cleanupOwnership(target.userDataDir, target.recordPath)
-  return finish('sigkill', exited)
+  if (!exited) {
+    return finish('sigkill', false, { record_kept: true })
+  }
+  const cleanupResult = options.cleanup !== false ? cleanupOwnership(target.userDataDir, target.recordPath) : { dirRemoved: false, dirSkipped: false, recordRemoved: false }
+  return finish('sigkill', true, cleanupResult.dirSkipped ? { dir_skipped: true } : {})
 }
 
 // ------------------------------------------------------------------ sweep（巡检遗留）
 
-export type SweepAction = 'cleaned-dead' | 'closed-stale' | 'kept' | 'invalid'
+export type SweepAction = 'cleaned-dead' | 'closed-stale' | 'kept' | 'invalid' | 'pid-reused'
 
 export interface SweepEntry {
   recordPath: string
@@ -978,19 +1138,19 @@ export interface SweepEntry {
 
 export interface SweepResult {
   entries: SweepEntry[]
-  /** 进程已不在、只清现场的条数。 */
   cleaned: number
-  /** 按关闭流程关掉的条数。 */
   closed: number
-  /** 不动的条数。 */
   kept: number
+  /** 归属记录形状/字段非法：只报不动。 */
+  invalid: number
+  /** 记录与进程身份对不上（pid 被复用或伪造）：只删记录，进程与目录不动。 */
+  pidReused: number
 }
 
-export interface SweepDeps {
+export interface SweepDeps extends OwnershipIdentityDeps {
   recordsDir?: string
   now?: () => number
   isAlive?: (pid: number) => boolean
-  /** 调试端口有没有已建立的 TCP 连接（true/不确定 = 不动，宁可错放不可误杀）。 */
   hasActiveConnections?: (port: number) => boolean
   closeImpl?: typeof closeAcceptanceBrowser
   staleAfterMs?: number
@@ -998,15 +1158,19 @@ export interface SweepDeps {
 
 /** lsof 查调试端口有没有 ESTABLISHED 连接；lsof 不可用/查不到结果时按「有连接」处理（不动）。 */
 export function portHasEstablishedConnections(port: number): boolean {
-  const result = spawnSync('lsof', ['-iTCP:' + String(port), '-sTCP:ESTABLISHED', '-Fp'], { encoding: 'utf8', timeout: 10_000 })
+  const result = spawnSync('lsof', ['-iTCP:' + String(port), '-sTCP:ESTABLISHED', '-Fp'], {
+    encoding: 'utf8',
+    timeout: 10_000,
+    env: { ...process.env, LC_ALL: 'C' },
+  })
   if (result.error || result.status === null || result.status > 1) return true
   return /^p\d+/m.test(result.stdout ?? '')
 }
 
 /**
- * sweep（POO-547）：逐条归属记录处理——进程已不在：删身份目录与记录；进程还在、调试
- * 端口没有任何已建立连接、启动超过 24 小时：按关闭流程关掉（留处理清单）；其余不动。
- * 只动带本入口归属记录（tmpdir 下 polo-acceptance-browser-*.json）的浏览器。
+ * sweep：逐条归属记录处理。pid/形状非法 → invalid 不动；进程已不在 → 清现场（目录过
+ * 第四道检查）；进程还在但身份核对不过 → pid-reused 只删记录；核对过且陈旧（>24h）且
+ * 调试端口无已建立连接 → 按关闭流程收掉；其余不动。只动带本入口归属记录的浏览器。
  */
 export async function sweepAcceptanceBrowsers(deps: SweepDeps = {}): Promise<SweepResult> {
   const recordsDir = deps.recordsDir ?? tmpdir()
@@ -1020,78 +1184,104 @@ export async function sweepAcceptanceBrowsers(deps: SweepDeps = {}): Promise<Swe
   try {
     files = readdirSync(recordsDir).filter(isOwnershipRecordFileName).sort()
   } catch {
-    return { entries: [], cleaned: 0, closed: 0, kept: 0 }
+    return { entries: [], cleaned: 0, closed: 0, kept: 0, invalid: 0, pidReused: 0 }
   }
 
   const entries: SweepEntry[] = []
-  let cleaned = 0
-  let closed = 0
-  let kept = 0
+  const counts = { cleaned: 0, closed: 0, kept: 0, invalid: 0, pidReused: 0 }
   for (const name of files) {
     const recordPath = join(recordsDir, name)
     let record: OwnershipRecord
     try {
       record = parseOwnershipRecordFile(recordPath)
     } catch (error) {
+      counts.invalid += 1
       entries.push({
         recordPath,
         pid: 0,
         port: null,
         action: 'invalid',
-        detail: `归属记录读不了，不动：${error instanceof Error ? error.message : String(error)}`,
+        detail: `归属记录非法，不动：${error instanceof Error ? error.message : String(error)}`,
       })
       continue
     }
     if (!isAlive(record.pid)) {
-      cleanupOwnership(record.user_data_dir, recordPath)
-      cleaned += 1
-      entries.push({ recordPath, pid: record.pid, port: record.port, action: 'cleaned-dead', detail: `进程 ${record.pid} 已不在：删身份目录与归属记录` })
+      const { dirSkipped } = cleanupOwnership(record.user_data_dir, recordPath)
+      counts.cleaned += 1
+      entries.push({
+        recordPath,
+        pid: record.pid,
+        port: record.port,
+        action: 'cleaned-dead',
+        detail: `进程 ${record.pid} 已不在：删身份目录与归属记录${dirSkipped ? '（身份目录不在 tmpdir 直下/前缀不符，未删：dir-skipped）' : ''}`,
+      })
+      continue
+    }
+    const identity = recordIdentityMatchesProcess(record, deps)
+    if (!identity.ok) {
+      // pid 被复用或记录被伪造：只删记录，绝不动进程与目录。
+      try { unlinkSync(recordPath) } catch { /* 尽力删 */ }
+      counts.pidReused += 1
+      entries.push({
+        recordPath,
+        pid: record.pid,
+        port: record.port,
+        action: 'pid-reused',
+        detail: `身份核对不过（${identity.reason}）：只删归属记录，进程与目录不动`,
+      })
       continue
     }
     const age = now() - Date.parse(record.started_at)
     const stale = Number.isFinite(age) && age > staleAfterMs
-    const busy = hasActiveConnections(record.port)
+    const busy = record.port > 0 ? hasActiveConnections(record.port) : true
     if (stale && !busy) {
       const receipt = await closeImpl(
-        { pid: record.pid, port: record.port, userDataDir: record.user_data_dir, recordPath },
-        { isAlive },
+        { pid: record.pid, port: record.port, userDataDir: record.user_data_dir, recordPath, binary: record.binary },
+        { isAlive, commandLineImpl: deps.commandLineImpl, portListenerPidsImpl: deps.portListenerPidsImpl },
       )
-      closed += 1
+      counts.closed += 1
       entries.push({
         recordPath,
         pid: record.pid,
         port: record.port,
         action: 'closed-stale',
-        detail: `启动超过 24 小时且调试端口无连接：按关闭流程收掉（via=${receipt.via}，${receipt.elapsed_ms}ms）`,
+        detail: `启动超过 24 小时且调试端口无连接：按关闭流程收掉（via=${receipt.via}，${receipt.elapsed_ms}ms${receipt.record_kept ? '，进程未退，记录保留' : ''}）`,
         receipt,
       })
       continue
     }
-    kept += 1
+    counts.kept += 1
     entries.push({
       recordPath,
       pid: record.pid,
       port: record.port,
       action: 'kept',
-      detail: stale ? `启动超过 24 小时但调试端口有已建立连接，不动` : `启动 ${Math.max(0, Math.floor(age / 60000))} 分钟，不到 24 小时，不动`,
+      detail: stale
+        ? '启动超过 24 小时但调试端口有已建立连接，不动'
+        : `启动 ${Math.max(0, Math.floor((now() - Date.parse(record.started_at)) / 60000))} 分钟，不到 24 小时，不动`,
     })
   }
-  return { entries, cleaned, closed, kept }
+  return { entries, ...counts }
 }
 
 // ------------------------------------------------------------------ list-unmanaged（只报不动）
 
-/** 默认 ps 取全量进程行（pid / lstart / command）。 */
-function runPsCommandList(): string {
-  const result = spawnSync('ps', ['-axo', 'pid=,lstart=,command='], { encoding: 'utf8', timeout: 15_000 })
+/** ps 取全量进程行；统一 LC_ALL=C（lstart 才是可解析的固定格式），错误与退出码不吞。 */
+export function runPsCommandList(): string {
+  const result = spawnSync('ps', ['-axo', 'pid=,lstart=,command='], {
+    encoding: 'utf8',
+    timeout: 15_000,
+    env: { ...process.env, LC_ALL: 'C' },
+  })
+  if (result.error) {
+    throw new LiveAdminError('PS_FAILED', `ps 不可用：${String(result.error)}`, 1)
+  }
+  if (result.status !== 0) {
+    throw new LiveAdminError('PS_FAILED', `ps 退出码 ${result.status ?? '未知'}`, 1)
+  }
   return result.stdout ?? ''
 }
 
-/**
- * list-unmanaged（POO-547，只报不动）：列出本机「正式版 Google Chrome 且带
- * --remote-debugging-port=」的主进程（排除 Google Chrome for Testing 与 Helper）。
- * 供预检与证据展示，不关闭、不发信号。
- */
 export function listUnmanagedChrome(runPs: () => string = runPsCommandList): UnmanagedChromeProcess[] {
   return parseUnmanagedChromeProcesses(runPs())
 }
@@ -1106,6 +1296,23 @@ function outputFailure(error: LiveAdminError): void {
     ...(error.hint ? { hint: error.hint } : {}),
   }
   console.log(JSON.stringify(failure, null, 2))
+}
+
+/** stop 的记录路径必须在 os.tmpdir() 直下且符合本入口记录文件命名——别的路径一律用法错误。 */
+export function assertStopRecordPath(recordPath: string): void {
+  let real: string
+  try {
+    real = realpathSync(recordPath)
+  } catch {
+    throw new LiveAdminError('USAGE_ERROR', `归属记录不存在：${recordPath}`, 2)
+  }
+  if (dirname(real) !== realpathSync(tmpdir()) || !isOwnershipRecordFileName(basename(real))) {
+    throw new LiveAdminError(
+      'USAGE_ERROR',
+      `归属记录路径不合法（须是 ${tmpdir()} 直下的 ${OWNERSHIP_RECORD_PREFIX}*.json）：${recordPath}`,
+      2,
+    )
+  }
 }
 
 async function main(argv: string[]): Promise<void> {
@@ -1147,12 +1354,14 @@ async function main(argv: string[]): Promise<void> {
     }
     if (parsed.command === 'stop') {
       const recordPath = parsed.recordPath ?? ''
+      assertStopRecordPath(recordPath)
       const record = parseOwnershipRecordFile(recordPath)
       const receipt = await closeAcceptanceBrowser({
         pid: record.pid,
         port: record.port,
         userDataDir: record.user_data_dir,
         recordPath,
+        binary: record.binary,
       })
       console.log(JSON.stringify(receipt))
       process.exitCode = receipt.exited ? 0 : 1
