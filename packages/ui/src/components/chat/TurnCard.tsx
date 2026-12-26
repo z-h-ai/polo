@@ -27,6 +27,7 @@ import {
 } from 'lucide-react'
 import { cn } from '../../lib/utils'
 import { PREVIEW_TEXT_THROTTLE_INTERVAL_MS, useThrottledValue } from '../../lib/useThrottledValue'
+import { buildDelegateDisplay } from '../../lib/delegate-display'
 import { Markdown, ShallowMemoMarkdown, type OnProjectFileClick, type OnFactEntryClick } from '../markdown'
 import { Spinner } from '../ui/LoadingIndicator'
 import { type IslandTransitionConfig } from '../ui'
@@ -1440,15 +1441,20 @@ function ActivityGroupRow({ group, expandedGroups: externalExpandedGroups, onExp
   }, [groupId, expandedGroups, setExpandedGroups])
 
   // POO-533: the delegate parent row. RC-04/RC-05: the head line reads
-  // toolInput.title (the short item label), the badge slot stays EMPTY (card
-  // 6 replaces it with the i18n badge keys), duration/token stats never
+  // toolInput.title (the short item label), duration/token stats never
   // render (a delegate has no taskOutputData by design), and the parent row
   // gets NO "open details" affordance — the raw tier/model/reason input must
   // not be openable from the step list. Children keep their own rows.
+  // POO-536 (r2 定案 W6-a/W7-a): the row form is chevron + status icon +
+  // badge + item title, one row per delegation, expandable like any Task
+  // group. The badge goes through the display projection — 「子智能体」 for
+  // each delegation, 「核对」 for the pre-deliver check row (picked by the
+  // projected kind, never from raw tier/model fields).
   const isDelegateGroup = group.parent.toolName === 'delegate' || group.parent.toolName === 'mcp__session__delegate'
+  const delegateDisplay = isDelegateGroup ? buildDelegateDisplay(group.parent) : undefined
 
   const description = isDelegateGroup
-    ? (group.parent.toolInput?.title as string | undefined)
+    ? delegateDisplay?.title
     : (group.parent.toolInput?.description as string | undefined)
   const subagentType = group.parent.toolInput?.subagent_type as string | undefined
   const isComplete = group.parent.status === 'completed' || group.parent.status === 'error'
@@ -1483,13 +1489,15 @@ function ActivityGroupRow({ group, expandedGroups: externalExpandedGroups, onExp
         {/* Status icon - aligned with tool call icons */}
         <ActivityStatusIcon status={group.parent.status} toolName={group.parent.toolName} />
 
-        {/* Subagent type badge — POO-533: a delegate parent row leaves the
-            badge slot empty (card 6 swaps in the i18n badge keys). */}
-        {!isDelegateGroup && (
-          <span className="shrink-0 px-1.5 py-0.5 rounded-sm bg-background shadow-minimal text-[14px] font-medium">
-            {subagentType || t('turnCard.taskFallback')}
-          </span>
-        )}
+        {/* Row badge — same pill as every group row. POO-536 (r2 定案 W7-a):
+            a delegate parent row renders the decision badge keys through the
+            display projection — 「子智能体」 per delegation, 「核对」 for the
+            pre-deliver check row. Other groups keep the subagent_type badge. */}
+        <span className="shrink-0 px-1.5 py-0.5 rounded-sm bg-background shadow-minimal text-[14px] font-medium">
+          {isDelegateGroup
+            ? t(delegateDisplay?.kind === 'pre_deliver_check' ? 'turnCard.delegateVerifyBadge' : 'turnCard.delegateBadge')
+            : (subagentType || t('turnCard.taskFallback'))}
+        </span>
 
         {/* Task description or fallback */}
         <span className={cn(
@@ -1499,8 +1507,10 @@ function ActivityGroupRow({ group, expandedGroups: externalExpandedGroups, onExp
           {description || t('turnCard.taskFallback')}
         </span>
 
-        {/* Duration and token stats from TaskOutput (only when complete) */}
-        {isComplete && group.taskOutputData && (
+        {/* Duration and token stats from TaskOutput (only when complete).
+            POO-536 VA-05 hard口径: a delegate parent row never renders them,
+            even if a taskOutputData shape ever appears on the group. */}
+        {isComplete && !isDelegateGroup && group.taskOutputData && (
           <span className="shrink-0 text-muted-foreground/60 tabular-nums">
             {group.taskOutputData.durationMs !== undefined && (
               <span>{formatDuration(group.taskOutputData.durationMs)}</span>
