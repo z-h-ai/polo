@@ -11,15 +11,40 @@ import {
   rmSync,
   symlinkSync,
   utimesSync,
+  writeFileSync,
 } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join, sep } from 'node:path'
-import { isolateConfigDir, sweepStaleIsolatedConfigDirs } from '../test-support/isolate-config-dir'
+
+// 先抓「本测试文件被加载时」的环境状态，再动态导入被测模块：静态导入会把模块
+// 求值提到一切语句之前——子目录裸跑（没有 preload）时模块会在导入瞬间自己建
+// 目录，「入口是否先生效」就永远测不真（审查意见 B）。
+const configDirAtTestFileLoad = process.env.POLO_AI_CONFIG_DIR
+const {
+  isolateConfigDir,
+  sweepStaleIsolatedConfigDirs,
+  sweepStaleIsolatedConfigDirsIfDue,
+  entryCreatedIsolatedDir,
+} = await import('../test-support/isolate-config-dir')
 
 const repoRoot = join(import.meta.dir, '..', '..')
 const sourceConfigDefaults = join(repoRoot, 'apps', 'electron', 'resources', 'config-defaults.json')
 const ISOLATED_PREFIX = 'polo-test-config-'
+const OWNER_FILE_NAME = '.owner'
+const SWEEP_STAMP_FILE_NAME = 'polo-test-config-sweep-stamp'
 const HOUR_MS = 60 * 60 * 1000
+
+/**
+ * 仅当「外部显式设置了 POLO_AI_CONFIG_DIR、且那个目录不是本入口建的」（没有
+ * .owner 属主文件）时跳过第一条；是不是入口建的目录看 .owner 存在与否，不靠目录名猜。
+ */
+const externallyConfigured = (() => {
+  const configured = configDirAtTestFileLoad
+  if (typeof configured !== 'string' || configured.length === 0) {
+    return false
+  }
+  return !existsSync(join(configured, OWNER_FILE_NAME))
+})()
 
 const cleanupPaths: string[] = []
 
@@ -29,32 +54,30 @@ afterEach(() => {
   }
 })
 
-/**
- * 入口对「别人显式设置的 POLO_AI_CONFIG_DIR」明确不干预；此时「由本入口创建」的
- * 断言不适用，第一条用例应跳过而不是误红。判定依据：当前值是存在目录、且真实
- * 路径的目录名带一次性前缀（即确实由 preload 创建）。
- */
-const preloadedIsolatedConfigDir = (() => {
-  const configured = process.env.POLO_AI_CONFIG_DIR
-  if (typeof configured !== 'string' || configured.length === 0 || !existsSync(configured)) {
-    return false
-  }
-  try {
-    return basename(realpathSync(configured)).startsWith(ISOLATED_PREFIX)
-  } catch {
-    return false
-  }
-})()
+function writeOwner(dir: string, pid: string | number): void {
+  writeFileSync(join(dir, OWNER_FILE_NAME), String(pid))
+}
 
 describe('isolate-config-dir test entry', () => {
-  it.skipIf(!preloadedIsolatedConfigDir)(
-    'preload 已在测试进程生效：process.env 指向一次性目录并预置了逐字节相同的 config-defaults.json',
+  it.skipIf(externallyConfigured)(
+    'preload 已在测试进程生效：env 在测试文件加载前就指向入口建的一次性目录，且预置了逐字节相同的 config-defaults.json',
     () => {
-      const configured = process.env.POLO_AI_CONFIG_DIR
-      expect(typeof configured === 'string' && configured.length > 0).toBe(true)
+      // 入口必须先于本测试文件生效（preload 接线）：从子目录裸跑、或根
+      // bunfig.toml 的 [test] preload 被删时，这里必须红。
+      expect(
+        configDirAtTestFileLoad,
+        'bun test 公共入口没有先生效：应从仓库根目录跑，根 bunfig.toml 的 [test] preload',
+      ).toBeTypeOf('string')
+      expect(
+        entryCreatedIsolatedDir,
+        'bun test 公共入口没有先生效：应从仓库根目录跑，根 bunfig.toml 的 [test] preload',
+      ).toBe(true)
 
-      expect(existsSync(configured!)).toBe(true)
-      const realDir = realpathSync(configured!)
+      const configured = configDirAtTestFileLoad as string
+      expect(existsSync(join(configured, OWNER_FILE_NAME))).toBe(true)
+
+      expect(existsSync(configured)).toBe(true)
+      const realDir = realpathSync(configured)
 
       // 在 tmpdir 的真实路径之下，且目录名带一次性前缀（macOS 的 tmpdir 可能带 /private 前缀，比 realpath）。
       const realTmp = realpathSync(tmpdir())
@@ -62,7 +85,7 @@ describe('isolate-config-dir test entry', () => {
       expect(basename(realDir).startsWith(ISOLATED_PREFIX)).toBe(true)
 
       // 与 apps/electron/resources/config-defaults.json 逐字节相同。
-      const copied = readFileSync(join(configured!, 'config-defaults.json'))
+      const copied = readFileSync(join(configured, 'config-defaults.json'))
       const source = readFileSync(sourceConfigDefaults)
       expect(copied.equals(source)).toBe(true)
 
@@ -87,7 +110,7 @@ describe('isolate-config-dir test entry', () => {
     expect(readdirSync(sandbox)).toEqual([])
   })
 
-  it('env 未设时在私有沙箱 parentDir 下创建一次性目录并预置逐字节相同的 config-defaults.json', () => {
+  it('env 未设时在私有沙箱 parentDir 下创建一次性目录（带 .owner 属主文件）并预置逐字节相同的 config-defaults.json', () => {
     const sandbox = mkdtempSync(join(tmpdir(), 'polo-isolate-sandbox-'))
     cleanupPaths.push(sandbox)
     const fakeEnv: NodeJS.ProcessEnv = {}
@@ -99,13 +122,29 @@ describe('isolate-config-dir test entry', () => {
     expect(existsSync(created!)).toBe(true)
     expect(dirname(created!)).toBe(sandbox)
     expect(basename(created!).startsWith(ISOLATED_PREFIX)).toBe(true)
+    expect(existsSync(join(created!, OWNER_FILE_NAME))).toBe(true)
+    expect(readFileSync(join(created!, OWNER_FILE_NAME), 'utf8')).toBe(String(process.pid))
 
     const copied = readFileSync(join(created!, 'config-defaults.json'))
     const source = readFileSync(sourceConfigDefaults)
     expect(copied.equals(source)).toBe(true)
   })
 
-  it('清扫只删 24 小时前带前缀的真实目录，符号链接与不带前缀的一概不碰', () => {
+  it('预置失败（源缺失）退回原状：env 保持未设，不留任何目录', () => {
+    const sandbox = mkdtempSync(join(tmpdir(), 'polo-isolate-nosource-'))
+    cleanupPaths.push(sandbox)
+    const fakeEnv: NodeJS.ProcessEnv = {}
+
+    isolateConfigDir(fakeEnv, {
+      parentDir: sandbox,
+      configDefaultsSourcePath: join(sandbox, 'missing-config-defaults.json'),
+    })
+
+    expect(fakeEnv.POLO_AI_CONFIG_DIR).toBeUndefined()
+    expect(readdirSync(sandbox)).toEqual([])
+  })
+
+  it('清扫：无属主按 24 小时兜底，符号链接与不带前缀的一概不碰', () => {
     const sandbox = mkdtempSync(join(tmpdir(), 'polo-sweep-sandbox-'))
     cleanupPaths.push(sandbox)
 
@@ -135,5 +174,71 @@ describe('isolate-config-dir test entry', () => {
     expect(lstatSync(staleSymlink).isSymbolicLink()).toBe(true)
     expect(realpathSync(staleSymlink)).toBe(realpathSync(outsideTarget))
     expect(existsSync(outsideTarget)).toBe(true)
+  })
+
+  it('清扫：有属主按属主是否存活回收（默认谓词走真实 kill(pid, 0)）', () => {
+    const sandbox = mkdtempSync(join(tmpdir(), 'polo-sweep-owner-'))
+    cleanupPaths.push(sandbox)
+
+    const deadPidDir = join(sandbox, `${ISOLATED_PREFIX}dead-pid`)
+    const alivePidDir = join(sandbox, `${ISOLATED_PREFIX}alive-pid`)
+    mkdirSync(deadPidDir)
+    mkdirSync(alivePidDir)
+    // 超出任何真实 pid 上限的编号，默认谓词下必然 ESRCH（进程不存在）。
+    writeOwner(deadPidDir, 999_999_999)
+    writeOwner(alivePidDir, process.pid)
+
+    sweepStaleIsolatedConfigDirs(Date.now(), sandbox)
+
+    expect(existsSync(deadPidDir)).toBe(false)
+    expect(existsSync(alivePidDir)).toBe(true)
+  })
+
+  it('清扫：属主存活优先于目录年龄；属主死亡与年龄无关；属主解析失败按无属主兜底', () => {
+    const sandbox = mkdtempSync(join(tmpdir(), 'polo-sweep-owner2-'))
+    cleanupPaths.push(sandbox)
+
+    const staleTime = new Date(Date.now() - 25 * HOUR_MS)
+    const aliveLong = join(sandbox, `${ISOLATED_PREFIX}alive-long`)
+    const deadFresh = join(sandbox, `${ISOLATED_PREFIX}dead-fresh`)
+    const garbageOwner = join(sandbox, `${ISOLATED_PREFIX}garbage-owner`)
+    for (const dir of [aliveLong, deadFresh, garbageOwner]) {
+      mkdirSync(dir)
+    }
+    writeOwner(aliveLong, 1)
+    writeOwner(deadFresh, 2)
+    writeOwner(garbageOwner, 'not-a-pid')
+    utimesSync(aliveLong, staleTime, staleTime)
+
+    // 属主存活 → 即使目录已 25 小时也保留（可能是在跑的测试进程，或 pid 被复用）。
+    sweepStaleIsolatedConfigDirs(Date.now(), sandbox, () => true)
+    expect(existsSync(aliveLong)).toBe(true)
+
+    // 属主不存活 → 即使目录是新建的也删（死亡与年龄无关）。
+    sweepStaleIsolatedConfigDirs(Date.now(), sandbox, () => false)
+    expect(existsSync(deadFresh)).toBe(false)
+    // 属主文件解析不出正整数 → 按无属主走时间兜底 → 未满 24 小时 → 留。
+    expect(existsSync(garbageOwner)).toBe(true)
+  })
+
+  it('清扫节流：stamp 距今不足 60 秒就跳过，stamp 缺失时恢复清扫并补写 stamp', () => {
+    const sandbox = mkdtempSync(join(tmpdir(), 'polo-sweep-throttle-'))
+    cleanupPaths.push(sandbox)
+
+    const now = Date.now()
+    const deadOwned = join(sandbox, `${ISOLATED_PREFIX}dead-owned`)
+    mkdirSync(deadOwned)
+    writeOwner(deadOwned, 999_999_999)
+    const stampPath = join(sandbox, SWEEP_STAMP_FILE_NAME)
+    writeFileSync(stampPath, String(now))
+
+    expect(sweepStaleIsolatedConfigDirsIfDue(now, sandbox)).toBe(false)
+    expect(existsSync(deadOwned)).toBe(true)
+    expect(existsSync(stampPath)).toBe(true)
+
+    rmSync(stampPath)
+    expect(sweepStaleIsolatedConfigDirsIfDue(now, sandbox)).toBe(true)
+    expect(existsSync(deadOwned)).toBe(false)
+    expect(readFileSync(stampPath, 'utf8')).toBe(String(now))
   })
 })
