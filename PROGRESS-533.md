@@ -126,3 +126,17 @@
 - 6. 无核对行/无核对状态行：run3 回合被 no_response abort 在交付前，出场② 未走到——阻塞 1 修复后随 smoke-2 复测。
 - 7. client-driving.md §4 密码登录链在 HEAD 已失效（POO-401 后只剩浏览器授权）——文档修正项，不急。
 - 4. 交付物落点根因：主 agent 把相对路径按会话 CWD 解析（会话 CWD=会话目录）——指引层已改（delegate 工具描述）；主回合提示词侧措辞归卡 4。
+
+
+## smoke-2 真机重放（POO-532 复测驱动；证据 smoke-2/）
+
+### 已验证（真机，本分支构建 HEAD 588bda4d7 = dev 全量 + 本卡全部修复）
+- 实例 pool417 以本分支构建启动（launch PASS，admin-url staging 正确）。
+- **allowDelegate=true 实测武装**：4 个新会话回合的注册日志全部 `Registered 54 session tools (... allowDelegate=true)`（run/client-stdout.log 02:02/02:04/02:13/02:19 四条）——政策挂载→工具注册链路真机打通。
+- 任务已发入 4 个新会话（261225-amber-bear 等），NP-21 持续干净（sessionRows 只随手动新建增长、unreadEls 恒 0）。
+- 权限链路真机验证：问题卡（文件位置）radio 选择→确认→Bash 全盘搜索 允许一次 审批，全流程 CDP 驱动可用（shots/question-card.png、radio-selected.png）。
+- 证据：smoke-2/（shots/ 6 张、observe-*.log 6 份、diag-log-snapshot、electron-build 日志）。
+
+### 未达成（如实）
+- **4 次新会话模型均未选择委托**（attempt1/2/3 自读自答收尾；attempt4 在权限批准后深度思考中）。策略与工具注册实测在位（上方日志），但模型是否发起委托＝MS-01「该换脑时换」的真模型行为项，属 POO-532 集中验收维度——本卡底座修复（父 id 透传、时限、指引）已由单测/wire 钉住；「真实委托发生时的子活动嵌套」待 MS-01 首次自然触发或卡 7 验收观察。
+- run3（委托正路径）跑在修复前的构建上；修复后的真机正路径验证待上述触发。
