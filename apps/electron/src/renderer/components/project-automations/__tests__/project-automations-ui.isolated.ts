@@ -257,6 +257,48 @@ describe('ProjectAutomationsPage list cards (W3-a)', () => {
     expect(meta).toContain('会话打上『done-label』标签时')
   })
 
+  // POO-527 (LEGACY-03): the host's tri-state resolver — a labelAdd ref that
+  // matches NEITHER the id NOR the name of any existing label is a DEAD
+  // condition (the legacy stored name was never self-healed): the line says
+  // 触发条件已失效 with the original value instead of echoing it like a
+  // working condition. This resolver mimics AppShell's.
+  const rosterResolver = (trigger: { event?: string; labelId?: string } | null):
+    { kind: 'resolved'; name: string } | { kind: 'unresolved' } | null => {
+    if (!trigger || trigger.event !== 'labelAdd') return null
+    if (!trigger.labelId) return null
+    if (trigger.labelId === 'done-label') return { kind: 'resolved', name: '已完成' }
+    return { kind: 'unresolved' }
+  }
+
+  it('a trigger whose label has vanished reads 触发条件已失效：原标签（…）已不存在 (POO-527)', async () => {
+    await renderList({
+      __automations: [makeAutomation({
+        kind: 'triggered',
+        schedule: null,
+        trigger: { event: 'labelAdd', labelId: '已完成' },
+      })],
+      resolveTriggerName: rosterResolver as never,
+    })
+    const meta = screen.getByTestId('project-automations-row-meta').textContent ?? ''
+    expect(meta).toContain('触发条件已失效：原标签（已完成）已不存在')
+    // And it does NOT read like a live condition.
+    expect(meta).not.toContain('会话打上')
+  })
+
+  it('an unjudgeable ref (config not loaded → resolver null) keeps the raw-value fallback — no false 已失效 (POO-527)', async () => {
+    await renderList({
+      __automations: [makeAutomation({
+        kind: 'triggered',
+        schedule: null,
+        trigger: { event: 'labelAdd', labelId: '已完成' },
+      })],
+      resolveTriggerName: () => null,
+    })
+    const meta = screen.getByTestId('project-automations-row-meta').textContent ?? ''
+    expect(meta).toContain('会话打上『已完成』标签时')
+    expect(meta).not.toContain('触发条件已失效')
+  })
+
   it('filter chips narrow the list (全部/定时/触发)', async () => {
     const automations = [
       makeAutomation(),
@@ -386,6 +428,24 @@ describe('ProjectAutomationDetailPage (PA-UI-03/05)', () => {
     const row = screen.getByTestId('project-automation-record-row')
     expect(row.textContent).toContain('项目里上周没有新数据')
     expect(screen.getByTestId('project-automation-record-status').className).toContain('text-destructive')
+  })
+
+  // POO-527 (LEGACY-03): the detail page marks the same dead condition —
+  // one resolver, one copy, consistent with the list card and the editor.
+  it('the detail page marks a dead labelAdd condition too (POO-527)', async () => {
+    await renderDetail({
+      __automation: makeAutomation({
+        kind: 'triggered',
+        schedule: null,
+        trigger: { event: 'labelAdd', labelId: '已完成' },
+      }),
+      resolveTriggerName: (trigger: ProjectAutomationWithRecords['trigger']) =>
+        trigger?.event === 'labelAdd' && trigger.labelId && trigger.labelId !== 'done-label'
+          ? { kind: 'unresolved' as const }
+          : null,
+    })
+    const triggerLine = screen.getByTestId('project-automation-detail-trigger').textContent ?? ''
+    expect(triggerLine).toContain('触发条件已失效：原标签（已完成）已不存在')
   })
 })
 

@@ -24,7 +24,7 @@ import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
-import { describeTrigger, draftToSchedule, scheduleToDraft, type ScheduleEditorDraft } from './project-automations-format'
+import { describeTrigger, draftToSchedule, scheduleToDraft, type ProjectAutomationTriggerNameResolution, type ScheduleEditorDraft } from './project-automations-format'
 
 export interface ProjectAutomationEditorDialogProps {
   open: boolean
@@ -32,7 +32,10 @@ export interface ProjectAutomationEditorDialogProps {
   saving: boolean
   /** A FAILED save keeps the dialog open and shows the localized wire error. */
   errorMessage?: string | null
-  resolveTriggerName?: (trigger: ProjectAutomationWithRecords['trigger']) => string | null
+  /** POO-527 tri-state: the trigger's display name ({resolved}), a dead
+   * labelAdd condition ({unresolved} → the 已失效 copy), or null when the
+   * host cannot judge (config still loading → raw-value fallback). */
+  resolveTriggerName?: (trigger: ProjectAutomationWithRecords['trigger']) => ProjectAutomationTriggerNameResolution | null
   onCancel: () => void
   /** The host performs updateAutomation + the 下一次 toast. */
   onSave: (input: UpdateProjectAutomationInput) => void

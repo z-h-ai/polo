@@ -113,11 +113,36 @@ export function describeScheduleCron(schedule: ProjectAutomationSchedule): strin
 // Trigger → human line (条件人话)
 // ---------------------------------------------------------------------------
 
+/** POO-527: the host's trigger-target resolution, now TRI-STATE.
+ * - resolved — the ref matched an existing target (label id / legacy name /
+ *   session status) → speak its display name;
+ * - unresolved — labelAdd only: the ref matches NEITHER the id NOR the name
+ *   of any configured label → the condition is dead (the legacy name was
+ *   never healed) and gets the dedicated 已失效 copy;
+ * - null — cannot judge (no trigger, blank field, status list miss, or the
+ *   label config has not loaded yet) → the OLD raw-value fallback applies,
+ *   never a false 已失效 while the config loads. */
+export type ProjectAutomationTriggerNameResolution =
+  | { kind: 'resolved'; name: string }
+  | { kind: 'unresolved' }
+
 /** 「会话打上『已完成』标签时」／「会话状态变为「已完成」时」— the label/status
  * display name resolves through the host's live lists; a vanished target
- * falls back to its raw id (never a blank line). */
-export function describeTrigger(trigger: ProjectAutomationTrigger, resolve: (trigger: ProjectAutomationTrigger) => string | null, t: TFunction): string {
-  const name = resolve(trigger) ?? (trigger.labelId ?? trigger.status ?? '')
+ * falls back to its raw id (never a blank line).
+ * POO-527: a labelAdd trigger whose ref matches no existing label id or name
+ * is DEAD (the stored legacy name was never self-healed) — instead of echoing
+ * the raw ref like a working condition, the line says 触发条件已失效 with the
+ * original value. */
+export function describeTrigger(
+  trigger: ProjectAutomationTrigger,
+  resolve: (trigger: ProjectAutomationTrigger) => ProjectAutomationTriggerNameResolution | null,
+  t: TFunction,
+): string {
+  const resolution = resolve(trigger)
+  if (trigger.event === 'labelAdd' && resolution?.kind === 'unresolved') {
+    return t('projectAutomations.trigger.labelAddInvalid', { label: trigger.labelId ?? '' })
+  }
+  const name = resolution?.kind === 'resolved' ? resolution.name : (trigger.labelId ?? trigger.status ?? '')
   if (trigger.event === 'labelAdd') {
     return t('projectAutomations.trigger.labelAdd', { label: name })
   }

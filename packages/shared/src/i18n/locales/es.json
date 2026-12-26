@@ -2783,6 +2783,7 @@
   "projectAutomations.toast.saved": "Saved",
   "projectAutomations.toast.savedNext": "Saved · {{next}}",
   "projectAutomations.trigger.labelAdd": "When a session gets the \"{{label}}\" label",
+  "projectAutomations.trigger.labelAddInvalid": "Trigger condition no longer valid: the original label \"{{label}}\" no longer exists",
   "projectAutomations.trigger.note": "It only acts when there is a conclusion worth capturing",
   "projectAutomations.trigger.sessionStatus": "When a session moves to \"{{status}}\"",
   "projectAutomations.weekday.1": "Mon",
