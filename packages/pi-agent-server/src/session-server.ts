@@ -118,6 +118,9 @@ import {
 // (module top level creates/rotates the interceptor log) in this subprocess.
 import { clearActiveSessionTools } from '../../shared/src/pi-context-registry.ts';
 import { applyPromptActiveSessionTools, applyToolResponseActiveSessionTools } from './active-session-tools.ts';
+// POO-502: steer acknowledgement bookkeeping (see the module header for the
+// two loss windows this closes). The controller is pure; this file only wires it.
+import { createSteerAckController } from './steer-ack.ts';
 
 // ============================================================
 // Types — JSONL Protocol
@@ -231,7 +234,7 @@ type InboundMessage =
   | { type: 'compact'; id: string; customInstructions?: string }
   | { type: 'set_auto_compaction'; id: string; enabled: boolean }
   | RuntimeConfigUpdateMessage
-  | { type: 'steer'; message: string }
+  | { type: 'steer'; id?: string; message: string }
   | { type: 'token_update'; piAuth: { provider: string; credential: PiCredential } }
   | {
       /** POO-481 (plan §4): the main process' answer to one `polo_plan_verify` request. */
@@ -278,7 +281,9 @@ type EnrichedToolExecutionStartEvent = Extract<AgentSessionEvent, { type: 'tool_
 type OutboundAgentEvent = AgentSessionEvent | EnrichedToolExecutionStartEvent;
 
 /** Messages to main process (stdout) */
-interface OutboundReady { type: 'ready'; sessionId: string | null }
+// POO-502: capabilities advertises optional protocol features; the ack
+// counterpart of an id-bearing `steer` is `{ type: 'steer_ack', id, accepted }`.
+interface OutboundReady { type: 'ready'; sessionId: string | null; capabilities: readonly string[] }
 interface OutboundEvent { type: 'event'; canonicalTurnId: string; event: OutboundAgentEvent }
 interface OutboundPreToolUseReq {
   type: 'pre_tool_use_request';
@@ -345,6 +350,8 @@ interface OutboundDelegateResult {
   id: string;
   result: import('../../shared/src/agent/delegate/contract.ts').DelegateResultMessage['result'];
 }
+/** POO-502: acknowledgement for one id-bearing inbound `steer`. */
+interface OutboundSteerAck { type: 'steer_ack'; id: string; accepted: boolean }
 
 type OutboundMessage =
   | OutboundReady
@@ -358,6 +365,7 @@ type OutboundMessage =
   | OutboundSetAutoCompactionResult
   | OutboundRuntimeConfigUpdateResult
   | OutboundSessionIdUpdate
+  | OutboundSteerAck
   | OutboundError
   | OutboundDelegateToolReq
   | OutboundDelegateResult;
@@ -386,6 +394,19 @@ let unsubscribeEvents: (() => void) | null = null;
 let activeTurnRuntime: TurnRuntime | null = null;
 let mainSettingsManager: ReturnType<typeof createPoloRetrySettingsManager> | null = null;
 const compactionChain = createCompactionChain();
+
+/**
+ * POO-502: id-bearing steers are acknowledged (`steer_ack`) instead of being
+ * silently handed to the base queue. `beginTurn`/`closeTurn` bracket the turn
+ * in handleAdmittedPrompt; the finalize-time close fires from the runtime's
+ * emit closures BEFORE the terminal events (and from the legacy error catch),
+ * so the main process still consumes the acks within the ending turn.
+ */
+const steerAck = createSteerAckController({
+  getSession: () => piSession,
+  reply: (id, accepted) => send({ type: 'steer_ack', id, accepted }),
+  debug: debugLog,
+});
 
 /**
  * POO-435 (review R2): the most recent Polo-resolved thinking level, as the
@@ -2184,6 +2205,9 @@ async function handleInit(msg: Extract<InboundMessage, { type: 'init' }>): Promi
   // registry's "unset" (no filtering) state, whatever a previous session left.
   clearActiveSessionTools();
 
+  // POO-502: a fresh session starts with no steer bookkeeping either.
+  steerAck.reset();
+
   // Azure OpenAI requires a tenant-specific endpoint URL.
   // The Pi SDK (via Vercel AI SDK) reads AZURE_OPENAI_BASE_URL from env.
   if (msg.piAuth?.provider === 'azure-openai-responses' && (msg.credentialProxy?.baseUrl || msg.baseUrl)) {
@@ -2194,6 +2218,9 @@ async function handleInit(msg: Extract<InboundMessage, { type: 'init' }>): Promi
   send({
     type: 'ready',
     sessionId: null,
+    // POO-502: the worker acknowledges id-bearing steers (steer_ack) and the
+    // main process may fall back to steer_undelivered at turn end.
+    capabilities: ['steer_ack'],
   });
 }
 
@@ -2216,6 +2243,21 @@ function emitLegacyTurnEnd(canonicalTurnId: string, reason: string): void {
       reasons: [reason],
     } as unknown as OutboundAgentEvent,
   });
+}
+
+/**
+ * POO-502: the turn-finalize steer sweep (close the gate + ack leftovers
+ * `accepted:false`) must run BEFORE the turn's terminal events reach the wire
+ * — the main process stops consuming the event queue at agent_end. The
+ * runtime releases polo_turn_end and exactly one final agent_end through the
+ * emit closures below, so intercepting those two types there covers every
+ * runtime-owned exit (normal, error, abort, watchdog halt); the legacy exits
+ * call closeTurn explicitly in their catch.
+ */
+function steerAckBeforeTerminalEvent(event: { type?: unknown }): void {
+  if (event?.type === 'polo_turn_end' || event?.type === 'agent_end') {
+    steerAck.closeTurn();
+  }
 }
 
 async function handlePrompt(msg: Extract<InboundMessage, { type: 'prompt' }>): Promise<void> {
@@ -2245,6 +2287,11 @@ async function handlePrompt(msg: Extract<InboundMessage, { type: 'prompt' }>): P
     }, runtimeState), async () => { await drainEvents?.(); });
   }
   catch (error) {
+    // POO-502: finalize sweep BEFORE the legacy terminal events (idempotent —
+    // a settled turn already swept through its own terminal). This exit never
+    // owned a turn, so in practice there is nothing to ack; the sweep only
+    // guarantees no steer bookkeeping leaks past a turn boundary.
+    steerAck.closeTurn();
     // Legacy exit 1 (review I2): rejected at the FIFO entry — typically a
     // queued turn aborted before its admission (its context was closed while
     // it waited behind an earlier turn). A runtime-settled turn already sent
@@ -2306,13 +2353,19 @@ async function handleAdmittedPrompt(msg: Extract<InboundMessage, { type: 'prompt
       turnId: msg.canonicalTurnId,
       userMessage: msg.message,
       images: msg.images,
-      emitEvent: event => send({ type: 'event', canonicalTurnId: msg.canonicalTurnId, event: event as unknown as OutboundAgentEvent }),
+      emitEvent: event => {
+        steerAckBeforeTerminalEvent(event);
+        send({ type: 'event', canonicalTurnId: msg.canonicalTurnId, event: event as unknown as OutboundAgentEvent });
+      },
       // The runtime releases exactly ONE final agent_end (after polo_turn_end).
       // It must reach the main process even when the turn's FIFO context was
       // closed by an abort, so it bypasses handleSessionEvent's
       // promptTurns.assert gate — an agent_end needs no strip/anchor/prefetch
       // handling (those attach to message_* / tool events only).
-      forwardEvent: event => send({ type: 'event', canonicalTurnId: msg.canonicalTurnId, event: event as unknown as OutboundAgentEvent }),
+      forwardEvent: event => {
+        steerAckBeforeTerminalEvent(event);
+        send({ type: 'event', canonicalTurnId: msg.canonicalTurnId, event: event as unknown as OutboundAgentEvent });
+      },
       emitError: (message, code) => send({ type: 'error', canonicalTurnId: msg.canonicalTurnId, message, code }),
       reserveTokens: () => mainSettingsManager?.getCompactionSettings().reserveTokens ?? DEFAULT_COMPACTION_RESERVE_TOKENS,
       compactionChain,
@@ -2332,6 +2385,9 @@ async function handleAdmittedPrompt(msg: Extract<InboundMessage, { type: 'prompt
       debug: turnRuntimeDebugLog,
     });
     activeTurnRuntime = runtime;
+    // POO-502: the turn now owns the worker — id-bearing steers are accepted
+    // into the base queue until the finalize sweep closes the gate.
+    steerAck.beginTurn();
 
     // Wire up event handler THROUGH the runtime's gate: mid-turn agent_ends
     // are held (exactly one final agent_end is released after polo_turn_end)
@@ -2340,6 +2396,9 @@ async function handleAdmittedPrompt(msg: Extract<InboundMessage, { type: 'prompt
       unsubscribeEvents();
     }
     unsubscribeEvents = session.subscribe(event => {
+      // POO-502: a user message_start that consumed a queued steer is the
+      // delivery proof — ack it before/independently of the runtime's gate.
+      steerAck.observeSdkEvent(event);
       if (!runtime!.observe(event)) return;
       handleSessionEvent(event, originalTurn);
     });
@@ -2353,6 +2412,12 @@ async function handleAdmittedPrompt(msg: Extract<InboundMessage, { type: 'prompt
       runtimeState.settled = true;
     }
   } catch (error) {
+    // POO-502: finalize sweep BEFORE the legacy terminal events — a hard
+    // failure after the runtime opened the steer gate leaves the gate open
+    // (no polo_turn_end ever went through the emit closures), so the catch is
+    // this exit's only sweep point. Idempotent when the runtime already
+    // finalized through its own terminal.
+    steerAck.closeTurn();
     // Failures BEFORE the runtime started (session creation, subscription
     // setup) keep the legacy exit (review I2: now WITH the turn's
     // polo_turn_end): error channel + synthetic agent_end so the main
@@ -3125,12 +3190,10 @@ async function processMessage(msg: InboundMessage): Promise<void> {
       break;
 
     case 'steer':
-      if (piSession) {
-        debugLog(`Steering with: "${msg.message.slice(0, 100)}"`);
-        await piSession.steer(msg.message);
-      } else {
-        debugLog('Steer ignored — no active session');
-      }
+      // POO-502: routed through the ack controller — a fault here stays local
+      // (it must never reach this catch's fallback, which would emit an error
+      // onto the running turn). Legacy id-less steers keep today's behaviour.
+      await steerAck.handleSteer(msg.message, msg.id);
       break;
 
     case 'token_update':

@@ -364,6 +364,76 @@ describe('no-motion watchdog: silent replay once, then no_response (POO-479)', (
     expect(diagLines().filter(line => line.event === 'turn_no_motion_resend')).toHaveLength(0)
   })
 
+  it('POO-502 — steer_undelivered neither arms nor disarms the watch: the report must not clear the cold-start net', async () => {
+    // The Pi worker's undelivered-steer report can arrive BEFORE the turn's
+    // first sign of life (the steer it reports was rejected in the cold-start
+    // window, before the turn even started). Counting it as motion would
+    // clear the 30s fallback and leave a wedged worker without a net; arming
+    // from it would key the replay budget to the wrong message.
+    const aborts: string[] = []
+    const managed = seedSession('sess-no-motion-steer-undelivered', aborts)
+    const typedManaged = managed as unknown as { noMotionWatch?: { timer: ReturnType<typeof setTimeout> }; messageQueue: Array<{ messageId?: string }> }
+
+    // Not armed: the report neither arms nor leaves replay state behind.
+    sm['noteTurnEventForNoMotionWatch'](managed as never, { type: 'steer_undelivered', message: 'rejected steer' } as AgentEvent, loopContext())
+    expect(typedManaged.noMotionWatch).toBeUndefined()
+    sm['handleNoMotionTimeout']('sess-no-motion-steer-undelivered')
+    await new Promise(r => setTimeout(r, 30))
+    expect(typedManaged.messageQueue).toHaveLength(0)
+
+    // Armed in the cold-start window: the report does NOT disarm — the net
+    // stays live for the wedged turn.
+    sm['noteTurnEventForNoMotionWatch'](managed as never, { type: 'prompt_dispatched' }, loopContext())
+    expect(typedManaged.noMotionWatch).toBeDefined()
+    sm['noteTurnEventForNoMotionWatch'](managed as never, { type: 'steer_undelivered', message: 'rejected steer' } as AgentEvent, loopContext())
+    expect(typedManaged.noMotionWatch).toBeDefined()
+
+    // The deadline still fires: the same user message is replayed at the
+    // queue FRONT and the wedged turn cancelled silently.
+    sm['handleNoMotionTimeout']('sess-no-motion-steer-undelivered')
+    await new Promise(r => setTimeout(r, 30))
+    expect(typedManaged.messageQueue).toHaveLength(1)
+    expect(typedManaged.messageQueue[0]!.messageId).toBe(TEST_MESSAGE_ID)
+    expect(aborts).toEqual(['forceAbort'])
+  })
+
+  it('POO-502 r3 — the watchdog replay re-queues the undelivered-steer records behind the wedged message (no loss on the silent path)', async () => {
+    // The engine clears its ack registry silently on the watchdog's stop
+    // (UserStop reason — no steer_undelivered report), so the record the
+    // session holds is all that is left of the steered message. The silent
+    // cancel PRESERVES the queue: the records re-queue there and replay
+    // behind the wedged turn's own message.
+    const aborts: string[] = []
+    const managed = seedSession('sess-no-motion-steer-record', aborts)
+    ;(managed as unknown as { pendingSteerSends?: Array<Record<string, unknown>> }).pendingSteerSends = [{
+      text: '继续',
+      messageId: 'steered-msg-1',
+      message: '继续',
+      options: undefined,
+      attachments: undefined,
+      storedAttachments: undefined,
+      optimisticMessageId: undefined,
+    }]
+    ;(managed as unknown as { messages: Array<{ id?: string; role?: string; content?: string; steered?: boolean; timestamp?: number }> }).messages.push({ id: 'steered-msg-1', role: 'user', content: '继续', steered: true, timestamp: Date.now() })
+    ;(managed as unknown as { steeredUserMessageId?: string }).steeredUserMessageId = 'steered-msg-1'
+
+    sm['noteTurnEventForNoMotionWatch'](managed as never, { type: 'prompt_dispatched' }, loopContext())
+    sm['handleNoMotionTimeout']('sess-no-motion-steer-record')
+    await new Promise(r => setTimeout(r, 30))
+
+    const typedManaged = managed as unknown as { messageQueue: Array<{ messageId?: string; message?: string }>; pendingSteerSends?: Array<unknown>; steeredUserMessageId?: string; messages: Array<{ id?: string; steered?: boolean }> }
+    // The wedged message replays at the queue FRONT; the steered record
+    // follows it (it was sent during the wedged turn).
+    expect(typedManaged.messageQueue.map(entry => entry.messageId)).toEqual([TEST_MESSAGE_ID, 'steered-msg-1'])
+    expect(typedManaged.messageQueue[1]!.message).toBe('继续')
+    expect(typedManaged.pendingSteerSends).toHaveLength(0)
+    // r4 P1-2: the replay is the steered message's OWN queued turn — the
+    // admission stamp is shed and the single-slot fallback retired (same
+    // semantics as the steer_undelivered handler's record path).
+    expect(typedManaged.messages.find(m => m.id === 'steered-msg-1')!.steered).toBeFalsy()
+    expect(typedManaged.steeredUserMessageId).toBeUndefined()
+  })
+
   it('review P1-2 — TURN_RUNTIME_FLAGS.watchdogs:false gates the main process: no arming, no resend, no terminal', () => {
     TURN_RUNTIME_FLAGS.watchdogs = false
     const aborts: string[] = []

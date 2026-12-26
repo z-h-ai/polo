@@ -555,6 +555,19 @@ export interface AgentBackend {
   forceAbort(reason: AbortReason): void;
 
   /**
+   * POO-502 r4 (P2): the session layer is starting a stop teardown of the
+   * live turn — latch undelivered-steer reporting NOW, before the teardown's
+   * await windows (e.g. a durable goal-pause flush) open. A steer report
+   * arriving inside those windows must clear silently: reporting would
+   * re-queue the message behind the teardown and auto-start a turn the user
+   * asked to stop ("stopping means do not start new turns"). Optional —
+   * backends whose undelivered-steer reporting has no async window (the
+   * legacy in-process single slot is cleared synchronously by forceAbort)
+   * need not implement it.
+   */
+  beginStopTeardown?(): void;
+
+  /**
    * Interrupt the current turn because control is being handed to the UI.
    *
    * Used for pause points like plan submission and auth requests, where the

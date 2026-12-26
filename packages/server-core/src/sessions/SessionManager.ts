@@ -1776,6 +1776,30 @@ interface ManagedSession {
    *  `steer_undelivered` handler consumes and clears it. */
   steeredUserMessageId?: string
   /**
+   * POO-502: original send info of EVERY steer handed to a live turn, FIFO.
+   * The engine reports an undelivered steer by TEXT only (`steer_undelivered`
+   * carries the context-assembled redirect text), so the session layer pairs
+   * it back to this record (first match wins) to re-queue the message with
+   * its FULL original send shape — user-bubble text (never the skill-assembled
+   * body), attachments, stored attachments, options, ids — exactly like the
+   * ordinary queue entry. Runtime-only — never persisted. Consumed (and
+   * cleared) by the `steer_undelivered` handler; a record whose steer WAS
+   * delivered simply lingers (same-text pairing then prefers it first —
+   * same bubble text, harmless).
+   */
+  pendingSteerSends?: Array<{
+    /** The exact text handed to `redirect()` (may carry inlined skill bodies). */
+    text: string
+    /** The persisted user bubble the steer carried (new or replayed). */
+    messageId: string
+    /** The user bubble's ORIGINAL text (before skill-body assembly). */
+    message: string
+    options?: SendMessageOptions
+    attachments?: FileAttachment[]
+    storedAttachments?: StoredAttachment[]
+    optimisticMessageId?: string
+  }>
+  /**
    * Runtime-only: Pi SDK message id → Polo AI assistant message id.
    * Populated when a `text_complete` arrives carrying `sdkMessageId`, and read
    * when the follow-up `pi_turn_anchor` event arrives (deferred by one microtask
@@ -4909,6 +4933,22 @@ export class SessionManager implements ISessionManager {
     if (!was && processing) {
       managed.browserFastAbortController?.abort()
       managed.browserFastAbortController = new AbortController()
+      // POO-502 r4 (P1-1): the turn boundary retires the steers recorded by
+      // the PREVIOUS round — HERE at the next turn's start, not at the
+      // previous turn's end. The handoff exits (plan submission, auth
+      // request, structured question) run interruptForHandoff →
+      // setProcessing(false) synchronously while the engine's
+      // steer_undelivered report for a pending steer is still queued; a
+      // sweep at the end would drop the records before the event loop
+      // consumes the report and the re-queue would fall back to the legacy
+      // single-slot shape (attachments and send options lost). By the time a
+      // new turn starts, every report of the previous round has been
+      // consumed (the engine enqueues them before its terminal and the queue
+      // drains fully), so this sweep cannot eat a live report. A steer that
+      // WAS delivered never reports back — without the sweep its record
+      // would linger and a later same-text undelivered report (「继续」 is
+      // the common case) would pair to the STALE record.
+      managed.pendingSteerSends = []
       // POO-265 U3a (decision E): sending the next message hands the browser
       // back to the assistant automatically (spec R2-A) — every turn starts
       // with the control mode reset to 'none'. The desktop is notified so a
@@ -14513,6 +14553,10 @@ export class SessionManager implements ISessionManager {
       skillMentionResolution = await this.resolveSkillMentionsForMessage(managed, message)
     }
     let steered = false
+    // POO-502: the exact text handed to redirect() — kept for the
+    // pendingSteerSends record so a steer_undelivered report (which carries
+    // only this text) can be paired back to its original send shape.
+    let redirectText = ''
     if (behavior === 'steer' && !legalGoalStart) {
       this.browserActionAuthorizations.get(sessionId)?.cancel()
       // POO-286: a steered turn denies pending publish confirmations too.
@@ -14526,7 +14570,7 @@ export class SessionManager implements ISessionManager {
       // false and the message takes the ordinary queue + post-resolution
       // kick path below.
       if (managed.isProcessing) {
-        const redirectText = skillMentionResolution?.context
+        redirectText = skillMentionResolution?.context
           ? `${message}\n\n${skillMentionResolution.context}`
           : message
         steered = agent?.redirect(redirectText) ?? false
@@ -14582,6 +14626,20 @@ export class SessionManager implements ISessionManager {
       // branches above: a newly created message and a replayed
       // existingMessageId that was steered into ANOTHER live turn alike.
       managed.steeredUserMessageId = userMessage.id
+      // POO-502: record the FULL original send shape for the ack-driven
+      // `steer_undelivered` re-queue. `message` is the user bubble's ORIGINAL
+      // text (new sends keep the raw message; a replayed existingMessageId
+      // keeps the stored content) — never the skill-assembled redirect text.
+      if (!managed.pendingSteerSends) managed.pendingSteerSends = []
+      managed.pendingSteerSends.push({
+        text: redirectText,
+        messageId: userMessage.id,
+        message: userMessage.content,
+        ...(options ? { options } : {}),
+        ...(attachments ? { attachments } : {}),
+        ...(storedAttachments ? { storedAttachments } : {}),
+        ...(options?.optimisticMessageId !== undefined ? { optimisticMessageId: options.optimisticMessageId } : {}),
+      })
     }
     // POO-293 patch B6: stamp the dedicated steer signal on the message —
     // this is the only writer, so the flag survives reloads. `isQueued`
@@ -17079,6 +17137,14 @@ export class SessionManager implements ISessionManager {
 
     sessionLog.info('Cancelling processing for session:', sessionId, silent ? '(silent)' : '')
 
+    // POO-502 r4 (P2): latch the engine BEFORE any record/queue teardown.
+    // The only await between this point and forceAbort is the goal pause's
+    // durable flush below — a steer_ack:false the worker emits inside that
+    // window (e.g. the model finishing a tool-free answer right then) would
+    // otherwise be reported AFTER the records are gone, fall back to the
+    // legacy single-slot re-queue and auto-start a turn behind the user's
+    // stop. The latch makes every later report clear silently.
+    managed.agent?.beginStopTeardown?.()
     // POO-533 (FR-05/FR-06/FR-07/FR-08): every stop exit settles the in-flight
     // brains — cancelled status, exactly once, occupancy released, log in its
     // terminal state. Same-workspace session switches never route through
@@ -17097,12 +17163,63 @@ export class SessionManager implements ISessionManager {
       ? []
       : managed.messageQueue.map(q => q.message)
 
+    // POO-502 r4 (P1-2): steers handed to the live turn are retired through
+    // EXACTLY the queued-message semantics — bubbles, texts and the single
+    // slot all follow the same fate as the queued entries. The engine has
+    // been latched above (silent ack-registry clear on a stop), so no report
+    // will re-queue them behind this teardown.
+    //  - queue preserved (no-motion watchdog replay): re-queue the records —
+    //    they replay behind the wedged turn's own message, the same outcome
+    //    the report used to produce; the `steered` admission stamp is shed
+    //    (POO-293 patch B7: the entry replays as its OWN queued turn) and the
+    //    single-slot fallback is retired;
+    //  - queue cleared: the record bodies merge into queuedTexts and the
+    //    record messageIds join queuedMessageIds, so the bubbles are removed
+    //    exactly like the queued ones. On the USER stop the texts are
+    //    restored to the input box with the other queued texts; on the
+    //    silent teardowns (cancelAllProcessing, goal pause/end) the texts are
+    //    dropped the same way the queued ones are (the silent interrupted
+    //    event carries them but the renderer restores nothing and relies on
+    //    replay — which this teardown intentionally cancels).
+    const pendingSteerRecords = managed.pendingSteerSends ?? []
+    if (pendingSteerRecords.length > 0) {
+      managed.pendingSteerSends = []
+      // The single-slot fallback must not resurrect a retired record.
+      managed.steeredUserMessageId = undefined
+      if (options?.preserveQueuedMessages) {
+        for (const record of pendingSteerRecords) {
+          // Shed the admission stamp so the replay does not read as steered
+          // (same stamp semantics as the steer_undelivered handler below).
+          const steeredMessage = managed.messages.find(candidate => candidate.id === record.messageId)
+          if (steeredMessage) steeredMessage.steered = undefined
+          managed.messageQueue.push({
+            message: record.message,
+            attachments: record.attachments,
+            storedAttachments: record.storedAttachments,
+            options: record.options,
+            messageId: record.messageId,
+            optimisticMessageId: record.optimisticMessageId,
+          })
+        }
+      } else {
+        for (const record of pendingSteerRecords) {
+          queuedTexts.push(record.message)
+        }
+      }
+    }
+
     if (!options?.preserveQueuedMessages) {
       // Collect queued message IDs so we can remove them from the messages array
       // (they were added when sendMessage was called during processing)
+      // POO-502 r4 (P1-2): the steered records' messageIds join the set —
+      // their bubbles go away with the queued ones instead of lingering as
+      // 「已转交」 ghosts the model never saw.
       const queuedMessageIds = new Set(
         managed.messageQueue.map(q => q.messageId).filter((id): id is string => !!id)
       )
+      for (const record of pendingSteerRecords) {
+        queuedMessageIds.add(record.messageId)
+      }
 
       // Clear queue - user explicitly stopped, don't process queued messages
       managed.messageQueue = []
@@ -17720,6 +17837,12 @@ export class SessionManager implements ISessionManager {
       this.noteNoMotionStarted(managed)
     } else if (event.type === 'prompt_dispatched') {
       this.maybeArmNoMotionWatch(managed, context)
+    } else if (event.type === 'steer_undelivered') {
+      // POO-502: neither arm nor disarm. In the cold-start window the report
+      // arrives BEFORE the turn's `turn_started` (the steer it reports was
+      // rejected by the worker) — counting it as motion would clear the
+      // 30s fallback and leave a wedged worker without a net; arming it
+      // would key the replay budget to the wrong message.
     } else {
       this.noteNoMotionActivity(managed)
     }
@@ -23145,6 +23268,44 @@ export class SessionManager implements ISessionManager {
         // Steer message was not delivered (no PreToolUse fired before turn ended).
         // Re-queue it so it's sent as a normal message on the next turn.
         sessionLog.info(`Steer message undelivered, re-queuing for session ${sessionId}`)
+        // POO-502: the engine reports the undelivered steer by the text that
+        // was handed to redirect(). Pair it back to the recorded send (FIFO,
+        // first match wins) and re-queue the FULL original shape — the same
+        // field set the ordinary queue path pushes. The record's `message`
+        // is the user bubble's ORIGINAL text, so the replay never re-persists
+        // the skill-assembled redirect text.
+        const recorded = (managed.pendingSteerSends ?? []).find(entry => entry.text === event.message)
+        if (recorded) {
+          managed.pendingSteerSends = (managed.pendingSteerSends ?? []).filter(entry => entry !== recorded)
+          // The single-slot fallback must not double-requeue this steer: when
+          // the slot still points at the consumed record's message, retire it.
+          if (managed.steeredUserMessageId === recorded.messageId) {
+            managed.steeredUserMessageId = undefined
+          }
+          const steeredMessage = managed.messages.find(candidate => candidate.id === recorded.messageId)
+          // Same stamp semantics as below (patch B7 review P2): the message
+          // now replays as its OWN queued turn and must shed the `steered`
+          // stamp; persisted so the cleared state survives a reload.
+          if (steeredMessage) steeredMessage.steered = undefined
+          managed.messageQueue.push({
+            // Same field set as the ordinary queue push in
+            // steerOrQueueMidStreamSend — field-for-field.
+            message: recorded.message,
+            attachments: recorded.attachments,
+            storedAttachments: recorded.storedAttachments,
+            options: recorded.options,
+            messageId: recorded.messageId,
+            optimisticMessageId: recorded.optimisticMessageId,
+          })
+          this.persistSession(managed)
+          // POO-502 r3 (review P2): no wasInterrupted here. The replayed
+          // message is its OWN turn whose PREVIOUS turn ended completely —
+          // stamping「被打断」would inject the "previous response was cut
+          // short" context note built on a false fact (every cold-start
+          // replay carried it on the real device). The legacy fallback path
+          // below keeps its original stamping behaviour.
+          break
+        }
         // POO-293 patch A4 (review P2): since patch A3 the steer text is the
         // original message PLUS the inlined `<invoked_skills>` bodies. The
         // event carries that assembled text; re-queueing it verbatim would
