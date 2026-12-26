@@ -748,6 +748,8 @@ async function main(): Promise<void> {
           port: startedBrowser.port,
           userDataDir: startedBrowser.userDataDir,
           recordPath: startedBrowser.recordPath,
+          binary: startedBrowser.binary,
+          bundleId: startedBrowser.bundleId,
         })
         const evidence = buildBrowserEvidence(startedBrowser, receipt)
         writeFileSync(join(dir, 'browser.json'), `${JSON.stringify(evidence, null, 2)}\n`, { mode: 0o600 })

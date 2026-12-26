@@ -11,7 +11,7 @@
 
 import { afterAll, afterEach, describe, expect, it } from 'bun:test'
 import { spawn as nodeSpawn, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { ChildProcess } from 'node:child_process'
@@ -31,6 +31,7 @@ import {
   parseStockChromeWithDebugPort,
   parseUnmanagedChromeProcesses,
   portHasEstablishedConnections,
+  recordIdentityMatchesProcess,
   portOwnedByPid,
   predictableZipUrl,
   readLatestStableRecord,
@@ -233,7 +234,7 @@ const baseRecord = (overrides: Partial<OwnershipRecord> = {}): Partial<Ownership
   port: 0,
   ws_url: 'ws://127.0.0.1:1/devtools/browser/x',
   user_data_dir: join(tmpdir(), 'poo547-no-such-dir'),
-  binary: '/bin/echo',
+  binary: CFT_LAYOUT_BINARY,
   version: '1.0.0.0',
   bundle_id: CF_TESTING_BUNDLE_ID,
   started_at: new Date().toISOString(),
@@ -242,8 +243,16 @@ const baseRecord = (overrides: Partial<OwnershipRecord> = {}): Partial<Ownership
 })
 
 /** 假浏览器命令行（身份核对注入用）：与真实 Chrome 命令行同构。 */
+/** 入口布局的可执行文件路径（x4 廉价约束要求 record.binary 以它结尾）。 */
+const CFT_LAYOUT_BINARY = '/fake/cache/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing'
+
 const fakeCommandLine = (binary: string, userDataDir: string): string =>
   `${binary} --headless=new --no-first-run --user-data-dir=${userDataDir} --remote-debugging-port=0 about:blank`
+
+/** close 的目标：binary/bundleId 现为必填（x1）。 */
+const closeTarget = (overrides: Partial<{ pid: number; port: number; userDataDir: string; recordPath: string; binary: string; bundleId: string }> = {}): {
+  pid: number; port: number; userDataDir?: string; recordPath?: string; binary: string; bundleId: string
+} => ({ pid: 99, port: 1, binary: CFT_LAYOUT_BINARY, bundleId: CF_TESTING_BUNDLE_ID, ...overrides })
 
 // ------------------------------------------------------------------ 校验
 
@@ -268,6 +277,16 @@ describe('inspectAppBundle（是 Chrome for Testing 吗，真 PlistBuddy）', ()
     const verdict = inspectAppBundle(binary)
     expect(verdict.ok).toBe(false)
     if (!verdict.ok) expect(verdict.reason).toContain('com.google.Chrome')
+  })
+
+  it('可执行文件位置是目录 → 拒（y9）', () => {
+    const root = tempRoot('inspect-dirbinary')
+    const appDir = join(root, 'DirBinary.app')
+    mkdirSync(join(appDir, 'Contents', 'MacOS', 'Google Chrome for Testing'), { recursive: true })
+    writeFileSync(join(appDir, 'Contents', 'Info.plist'), PLIST_TEMPLATE(CF_TESTING_BUNDLE_ID, '1.0.0.0'), { mode: 0o644 })
+    const verdict = inspectAppBundle(appDir)
+    expect(verdict.ok).toBe(false)
+    if (!verdict.ok) expect(verdict.reason).toContain('普通文件')
   })
 
   it('仿冒 bundle（plist 是 CfT、二进制软链到 App 外）被拒（m3）', () => {
@@ -502,6 +521,29 @@ describe('resolveAcceptanceBrowser（解析顺序与不回退）', () => {
     expect(resolved.binary).toBe(installedAt)
   })
 
+  it('x3：缓存目录在但校验不过（丢执行位）→ 对目标版本重装而不是直接回落', async () => {
+    const root = tempRoot('resolve-corrupt')
+    const cacheRoot = join(root, 'cache')
+    makeFakeApp(join(cacheRoot, '164.0.0.1'), { execBit: false }) // 坏目录：binary 在但没执行位
+    let downloadCalls = 0
+    const resolved = await resolveAcceptanceBrowser({
+      cacheRoot,
+      env: {},
+      fetchManifest: async () => ({ version: '164.0.0.1', zipUrl: 'https://example.invalid/chrome.zip' }),
+      downloadInstall: async (download) => {
+        downloadCalls += 1
+        const app = makeCachedVersion(cacheRoot, download.version)
+        // 重写已存在的文件不会改 mode（writeFileSync 的 mode 只在创建时生效）——补执行位。
+        chmodSync(app.binary, 0o755)
+        return { version: download.version, appDir: join(cacheRoot, download.version), binary: app.binary }
+      },
+    })
+    expect(downloadCalls).toBe(1) // 触发了重装
+    expect(resolved.source).toBe('download')
+    expect(resolved.version).toBe('164.0.0.1')
+    expect(resolved.note).toContain('重装')
+  })
+
   it('resolve --refresh → 24h 内也强制重查清单并更新记录', async () => {
     const root = tempRoot('resolve-refresh')
     const cacheRoot = join(root, 'cache')
@@ -594,9 +636,14 @@ describe('downloadAndInstallChromeForTesting（真实 ditto + 回环下载）', 
       cacheRoot,
     )
     expect(inspectAppBundle(install.binary).ok).toBe(true)
+    // y7：坏目录挪到 .broken-* 后会被安装尾部的残留清理当场清掉——版本目录里只剩新装的
+    // 合法 App（junk 不复存在），这就是自愈后的状态。
     const entries = readdirSync(cacheRoot)
-    expect(entries.some((name) => name.startsWith('.broken-161.0.0.1-'))).toBe(true)
     expect(entries).toContain('161.0.0.1')
+    expect(entries.some((name) => name.startsWith('.broken-'))).toBe(false)
+    const appDir = join(cacheRoot, '161.0.0.1', 'Google Chrome for Testing.app')
+    expect(existsSync(join(appDir, 'Contents', 'Info.plist'))).toBe(true)
+    expect(existsSync(join(appDir, 'junk'))).toBe(false)
   })
 
   it('安装成功后只保留最近两个版本（m10）', async () => {
@@ -613,6 +660,52 @@ describe('downloadAndInstallChromeForTesting（真实 ditto + 回环下载）', 
     )
     const versions = readdirSync(cacheRoot).filter((name) => /^\d+(\.\d+)+$/.test(name)).sort()
     expect(versions).toEqual(['151.0.0.1', '160.0.0.1'])
+  })
+
+  it('y7：版本裁剪跳过被进程命令行引用的版本目录；ps 不可用时不裁剪', async () => {
+    const root = tempRoot('install-prune-ref')
+    const cacheRoot = join(root, 'cache')
+    makeCachedVersion(cacheRoot, '150.0.0.1')
+    makeCachedVersion(cacheRoot, '151.0.0.1')
+    const zipPath = makeCfTZip(root, '160.0.0.1')
+    const server = Bun.serve({ port: 0, fetch: () => new Response(Bun.file(zipPath)) })
+    servers.push(server)
+    // 150 正被一个进程引用（命令行含其版本目录）——裁剪要跳过它，删的是次旧的 151。
+    const referenced = `${CFT_LAYOUT_BINARY} --user-data-dir=${join(cacheRoot, '150.0.0.1')}`
+    await downloadAndInstallChromeForTesting(
+      { version: '160.0.0.1', zipUrl: `http://127.0.0.1:${server.port}/chrome.zip` },
+      cacheRoot,
+      { psCommandLines: () => referenced },
+    )
+    let versions = readdirSync(cacheRoot).filter((name) => /^\d+(\.\d+)+$/.test(name)).sort()
+    expect(versions).toEqual(['150.0.0.1', '151.0.0.1', '160.0.0.1'])
+    // ps 挂了 → 无法确认引用 → 保守放弃版本裁剪（残留清理照做）。
+    await downloadAndInstallChromeForTesting(
+      { version: '161.0.0.1', zipUrl: 'https://example.invalid/chrome-161.zip' },
+      cacheRoot,
+      { downloadZip: async (_url, dest) => { writeFileSync(dest, readFileSync(zipPath)) }, psCommandLines: () => { throw new Error('ps 不可用') } },
+    )
+    versions = readdirSync(cacheRoot).filter((name) => /^\d+(\.\d+)+$/.test(name)).sort()
+    expect(versions).toEqual(['150.0.0.1', '151.0.0.1', '160.0.0.1', '161.0.0.1'])
+  })
+
+  it('y8：非回环的 http 下载地址拒绝，回环 http 放行（协议校验）', async () => {
+    const root = tempRoot('install-https')
+    const cacheRoot = join(root, 'cache')
+    try {
+      await downloadAndInstallChromeForTesting({ version: '162.0.0.1', zipUrl: 'http://example.invalid/chrome.zip' }, cacheRoot)
+      throw new Error('应当拒绝')
+    } catch (error) {
+      expect((error as Error).message).toContain('只接受 https')
+    }
+    // 回环 http 走到下载阶段（这里给个坏 zip 让它在 ditto 处失败即可，协议已放行）。
+    const badZip = join(root, 'bad.zip')
+    writeFileSync(badZip, 'not a zip')
+    await expect(downloadAndInstallChromeForTesting(
+      { version: '162.0.0.1', zipUrl: 'http://127.0.0.1:1/chrome.zip' },
+      cacheRoot,
+      { downloadZip: async (_url, dest) => { writeFileSync(dest, readFileSync(badZip)) } },
+    )).rejects.toThrow('ditto')
   })
 })
 
@@ -772,13 +865,34 @@ describe('startAcceptanceBrowser（假进程 + 假调试端点）', () => {
     expect(finalRecord.port).toBe(endpoint.port)
   })
 
-  it('start 就绪后立刻返回，不会被 startTimeoutMs 拖满（M1 钉子）', async () => {
-    const root = tempRoot('start-fast')
-    const endpoint = makeFakeEndpoint()
-    const child = makeFakeChild(424247)
+  it('spawn 同步抛错（如 ENOEXEC）→ CHROME_LAUNCH_FAILED 且身份目录删净（x5）', async () => {
+    const root = tempRoot('start-sync-throw')
+    const child = makeFakeChild(424248)
+    try {
+      await startAcceptanceBrowser({
+        ...startBaseOptions(root, child, 59999, 59999),
+        spawnImpl: () => {
+          throw new Error('spawn ENOEXEC')
+        },
+      })
+      throw new Error('应当启动失败')
+    } catch (error) {
+      expect((error as LiveAdminError).code).toBe('CHROME_LAUNCH_FAILED')
+      expect((error as Error).message).toContain('ENOEXEC')
+    }
+    expect(readdirSync(root).filter((name) => isOwnershipRecordFileName(name))).toEqual([])
+    expect(readdirSync(root).filter((name) => name.startsWith(OWNERSHIP_RECORD_PREFIX))).toEqual([])
+  })
+
+  it('z1/M1 进程级钉子：start 完成后事件循环自然排空（driver 子进程短超时内退出）', () => {
+    const driver = join(import.meta.dir, 'start-driver.fixture.ts')
     const began = Date.now()
-    await startAcceptanceBrowser({ ...startBaseOptions(root, child, endpoint.port, 'random'), startTimeoutMs: 3000 })
-    expect(Date.now() - began).toBeLessThan(1500)
+    // driver 不调用 process.exit：若 race 计时器没清/unref，它会挂满注入的 60s 才退。
+    const proc = spawnSync('bun', [driver, '60000'], { encoding: 'utf8', timeout: 8000 })
+    const elapsed = Date.now() - began
+    expect(proc.status).toBe(0) // 超时被杀时 status 为 null
+    expect(elapsed).toBeLessThan(7000)
+    expect((proc.stdout ?? '')).toContain('"port"')
   })
 })
 
@@ -799,10 +913,10 @@ describe('closeAcceptanceBrowser（身份四道 + 关闭升级）', () => {
     endpoint.onCloseRequest(() => {
       exited = true
     })
-    const binary = '/bin/fake-cft'
+    const binary = CFT_LAYOUT_BINARY
     const signals: string[] = []
     const receipt = await closeAcceptanceBrowser(
-      { pid: 99, port: endpoint.port, userDataDir, recordPath, binary },
+      closeTarget({ pid: 99, port: endpoint.port, userDataDir, recordPath, binary }),
       {
         ...identityDeps(binary, userDataDir, 99),
         isAlive: () => !exited,
@@ -825,10 +939,10 @@ describe('closeAcceptanceBrowser（身份四道 + 关闭升级）', () => {
     const endpoint = makeFakeEndpoint()
     const userDataDir = makeIdentityDir()
     const recordPath = writeRecordFile(root, 'polo-acceptance-browser-tampered.json', baseRecord({ pid: 77, port: endpoint.port }))
-    const binary = '/bin/fake-cft'
+    const binary = CFT_LAYOUT_BINARY
     const signals: string[] = []
     const receipt = await closeAcceptanceBrowser(
-      { pid: 77, port: endpoint.port, userDataDir, recordPath, binary },
+      closeTarget({ pid: 77, port: endpoint.port, userDataDir, recordPath, binary }),
       {
         // 命令行对不上：pid 77 实际是个无辜进程。
         commandLineImpl: () => '/bin/zsh -c echo innocent',
@@ -858,7 +972,7 @@ describe('closeAcceptanceBrowser（身份四道 + 关闭升级）', () => {
       const recordPath = writeRecordFile(root, `polo-acceptance-browser-bad-${badPid}.json`, baseRecord({ pid: badPid }))
       let signaled = false
       const receipt = await closeAcceptanceBrowser(
-        { pid: badPid, port: 1, userDataDir, recordPath },
+        closeTarget({ pid: badPid, port: 1, userDataDir, recordPath }),
         { isAlive: () => true, signal: () => { signaled = true } },
       )
       expect(receipt.via).toBe('invalid')
@@ -872,9 +986,9 @@ describe('closeAcceptanceBrowser（身份四道 + 关闭升级）', () => {
     const root = tempRoot('close-portmismatch')
     const endpoint = makeFakeEndpoint()
     let exited = false
-    const binary = '/bin/fake-cft'
+    const binary = CFT_LAYOUT_BINARY
     const receipt = await closeAcceptanceBrowser(
-      { pid: 104, port: endpoint.port, binary },
+      closeTarget({ pid: 104, port: endpoint.port, binary }),
       {
         commandLineImpl: (pid) => (pid === 104 ? fakeCommandLine(binary, '/tmp/polo-acceptance-browser-whatever') : ''),
         portListenerPidsImpl: () => [5555], // 端口实际是别人的
@@ -900,8 +1014,9 @@ describe('closeAcceptanceBrowser（身份四道 + 关闭升级）', () => {
     let exited = false
     const signals: string[] = []
     const receipt = await closeAcceptanceBrowser(
-      { pid: 100, port: endpoint.port },
+      closeTarget({ pid: 100, port: endpoint.port }),
       {
+        commandLineImpl: (pid) => (pid === 100 ? fakeCommandLine(CFT_LAYOUT_BINARY, '') : ''),
         portListenerPidsImpl: () => [100],
         isAlive: () => !exited,
         signal: (_pid, sig) => {
@@ -922,8 +1037,9 @@ describe('closeAcceptanceBrowser（身份四道 + 关闭升级）', () => {
     // 真实情形 1:10 缩放注入：预算 2s，进程在预算过半（~1.0s，等效真实 ~10.3s）才退出。
     let polls = 0
     const receipt = await closeAcceptanceBrowser(
-      { pid: 103, port: 1 },
+      closeTarget({ pid: 103, port: 1 }),
       {
+        commandLineImpl: (pid) => (pid === 103 ? fakeCommandLine(CFT_LAYOUT_BINARY, '') : ''),
         portListenerPidsImpl: () => [103],
         fetchWsUrlImpl: async () => 'ws://127.0.0.1:1/devtools/browser/x',
         requestCloseImpl: async () => { /* 假端点已收下 Browser.close */ },
@@ -950,8 +1066,9 @@ describe('closeAcceptanceBrowser（身份四道 + 关闭升级）', () => {
     let exited = false
     const signals: string[] = []
     const receipt = await closeAcceptanceBrowser(
-      { pid: 101, port: endpoint.port },
+      closeTarget({ pid: 101, port: endpoint.port }),
       {
+        commandLineImpl: (pid) => (pid === 101 ? fakeCommandLine(CFT_LAYOUT_BINARY, '') : ''),
         portListenerPidsImpl: () => [101],
         isAlive: () => !exited,
         signal: (_pid, sig) => {
@@ -973,8 +1090,9 @@ describe('closeAcceptanceBrowser（身份四道 + 关闭升级）', () => {
     const userDataDir = makeIdentityDir()
     const recordPath = writeRecordFile(root, 'polo-acceptance-browser-keep.json', baseRecord({ pid: 105 }))
     const receipt = await closeAcceptanceBrowser(
-      { pid: 105, port: 2, userDataDir, recordPath },
+      closeTarget({ pid: 105, port: 2, userDataDir, recordPath }),
       {
+        ...identityDeps(CFT_LAYOUT_BINARY, userDataDir, 105),
         portListenerPidsImpl: () => [105],
         fetchWsUrlImpl: async () => 'ws://127.0.0.1:2/devtools/browser/x',
         requestCloseImpl: async () => {},
@@ -997,7 +1115,7 @@ describe('closeAcceptanceBrowser（身份四道 + 关闭升级）', () => {
     const userDataDir = makeIdentityDir()
     const recordPath = writeRecordFile(root, 'polo-acceptance-browser-b.json', baseRecord({ pid: 102 }))
     const receipt = await closeAcceptanceBrowser(
-      { pid: 102, port: 1, userDataDir, recordPath },
+      closeTarget({ pid: 102, port: 1, userDataDir, recordPath }),
       {
         isAlive: () => false,
         signal: () => {
@@ -1017,7 +1135,7 @@ describe('closeAcceptanceBrowser（身份四道 + 关闭升级）', () => {
     mkdirSync(decoy, { recursive: true })
     const recordPath = writeRecordFile(root, 'polo-acceptance-browser-c.json', baseRecord({ pid: 106 }))
     const receipt = await closeAcceptanceBrowser(
-      { pid: 106, port: 1, userDataDir: decoy, recordPath },
+      closeTarget({ pid: 106, port: 1, userDataDir: decoy, recordPath }),
       { isAlive: () => false },
     )
     expect(receipt.via).toBe('already-exited')
@@ -1032,6 +1150,99 @@ describe('closeAcceptanceBrowser（身份四道 + 关闭升级）', () => {
     expect(portOwnedByPid(9222, 7, { portListenerPidsImpl: () => [8] })).toBe(false)
     expect(portOwnedByPid(9222, 7, { portListenerPidsImpl: () => [7] })).toBe(true)
     expect(portOwnedByPid(0, 7, { portListenerPidsImpl: () => [7] })).toBe(false)
+  })
+
+  it('x1：不传 binary/bundleId → 无核对材料，不发任何信号，按身份核对不过处理', async () => {
+    const root = tempRoot('close-nobinary')
+    const userDataDir = makeIdentityDir()
+    const recordPath = writeRecordFile(root, 'polo-acceptance-browser-nobin.json', baseRecord({ pid: 107 }))
+    let signaled = false
+    const receipt = await closeAcceptanceBrowser(
+      { pid: 107, port: 1, userDataDir, recordPath } as Parameters<typeof closeAcceptanceBrowser>[0],
+      {
+        portListenerPidsImpl: () => [107],
+        isAlive: () => true,
+        signal: () => { signaled = true },
+        requestCloseImpl: async () => {
+          throw new Error('不该发 Browser.close')
+        },
+        closeWaitMs: 100,
+        termWaitMs: 100,
+        killWaitMs: 100,
+      },
+    )
+    expect(signaled).toBe(false)
+    expect(receipt.exited).toBe(false)
+    expect(receipt.via).toBe('pid-reused') // 身份核对不过：只删记录
+    expect(existsSync(recordPath)).toBe(false)
+    expect(existsSync(userDataDir)).toBe(true)
+  })
+
+  it('x4：binary 不是入口布局 / bundle_id 不对 → 照抄命令行也判 pid-reused', async () => {
+    const userDataDir = makeIdentityDir()
+    // binary 与命令行完全一致，但不是入口布局 → 拒。
+    const v1 = recordIdentityMatchesProcess(
+      { pid: 108, binary: '/bin/echo', user_data_dir: userDataDir, bundle_id: CF_TESTING_BUNDLE_ID },
+      { commandLineImpl: (pid) => (pid === 108 ? fakeCommandLine('/bin/echo', userDataDir) : '') },
+    )
+    expect(v1.ok).toBe(false)
+    if (!v1.ok) expect(v1.kind).toBe('mismatch')
+    // 布局对但 bundle_id 冒充 → 拒。
+    const v2 = recordIdentityMatchesProcess(
+      { pid: 108, binary: CFT_LAYOUT_BINARY, user_data_dir: userDataDir, bundle_id: 'com.google.Chrome' },
+      { commandLineImpl: (pid) => (pid === 108 ? fakeCommandLine(CFT_LAYOUT_BINARY, userDataDir) : '') },
+    )
+    expect(v2.ok).toBe(false)
+    if (!v2.ok) expect(v2.kind).toBe('mismatch')
+  })
+
+  it('y3：取不到命令行（ps 一时失败）→ via=unverifiable：保留记录不发信号', async () => {
+    const root = tempRoot('close-unverifiable')
+    const userDataDir = makeIdentityDir()
+    const recordPath = writeRecordFile(root, 'polo-acceptance-browser-unk.json', baseRecord({ pid: 109 }))
+    let signaled = false
+    const receipt = await closeAcceptanceBrowser(
+      closeTarget({ pid: 109, port: 1, userDataDir, recordPath }),
+      {
+        commandLineImpl: () => null, // ps 一时失败
+        portListenerPidsImpl: () => [109],
+        isAlive: () => true,
+        signal: () => { signaled = true },
+        closeWaitMs: 100,
+        termWaitMs: 100,
+        killWaitMs: 100,
+      },
+    )
+    expect(signaled).toBe(false)
+    expect(receipt.via).toBe('unverifiable')
+    expect(receipt.exited).toBe(false)
+    expect(existsSync(recordPath)).toBe(true) // 记录保留
+    expect(existsSync(userDataDir)).toBe(true) // 目录不动
+  })
+
+  it('y2：Browser.close 被第三道拦下而进程在宽限内自己退出 → 如实记 already-exited', async () => {
+    const endpoint = makeFakeEndpoint()
+    let polls = 0
+    const receipt = await closeAcceptanceBrowser(
+      closeTarget({ pid: 110, port: endpoint.port }),
+      {
+        commandLineImpl: (pid) => (pid === 110 ? fakeCommandLine(CFT_LAYOUT_BINARY, '') : ''),
+        portListenerPidsImpl: () => [5555], // 端口是别人的 → 不发 Browser.close
+        isAlive: () => {
+          polls += 1
+          return polls <= 2 // 宽限期内自己退出
+        },
+        signal: () => {
+          throw new Error('宽限内已退出，不该升级')
+        },
+        closeWaitMs: 1000,
+        termWaitMs: 200,
+        killWaitMs: 200,
+      },
+    )
+    expect(endpoint.closeRequests()).toBe(0)
+    expect(receipt.via).toBe('already-exited')
+    expect(receipt.exited).toBe(true)
   })
 })
 
@@ -1089,7 +1300,7 @@ describe('sweepAcceptanceBrowsers（巡检：invalid / cleaned-dead / pid-reused
     const decoy = join(root, 'someone-elses-dir')
     mkdirSync(decoy, { recursive: true })
     const path = writeRecordFile(recordsDir, 'polo-acceptance-browser-dead-decoy.json', baseRecord({ pid: 211, user_data_dir: decoy }))
-    const result = await sweepAcceptanceBrowsers({ recordsDir })
+    const result = await sweepAcceptanceBrowsers({ recordsDir, isAlive: () => false })
     expect(result.cleaned).toBe(1)
     expect(result.entries[0]?.detail).toContain('dir-skipped')
     expect(existsSync(decoy)).toBe(true)
@@ -1109,7 +1320,6 @@ describe('sweepAcceptanceBrowsers（巡检：invalid / cleaned-dead / pid-reused
       pid: 112,
       port: 7777,
       user_data_dir: staleDir,
-      binary: '/bin/echo',
       started_at: new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString(),
     }))
 
@@ -1131,7 +1341,7 @@ describe('sweepAcceptanceBrowsers（巡检：invalid / cleaned-dead / pid-reused
     const result = await sweepAcceptanceBrowsers({
       recordsDir,
       isAlive: (pid) => pid !== 111,
-      commandLineImpl: (pid) => (dirsByPid[pid] === undefined ? '' : `/bin/echo --user-data-dir=${dirsByPid[pid] ?? ''}`),
+      commandLineImpl: (pid) => (dirsByPid[pid] === undefined ? '' : `${CFT_LAYOUT_BINARY} --headless=new --user-data-dir=${dirsByPid[pid] ?? ''}`),
       hasActiveConnections: (port) => port === 7778,
       closeImpl: async (target) => {
         closeCalls.push({ pid: target.pid, port: target.port, recordPath: target.recordPath })
@@ -1157,6 +1367,83 @@ describe('sweepAcceptanceBrowsers（巡检：invalid / cleaned-dead / pid-reused
     const busyEntry = result.entries.find((entry) => entry.pid === 113)
     expect(busyEntry?.action).toBe('kept')
     expect(busyEntry?.detail).toContain('有已建立连接')
+  })
+
+  it('x2：「启动中」记录（port 0、身份核对通过）超过 24h → 走关闭流程收掉', async () => {
+    const root = tempRoot('sweep-starting')
+    const recordsDir = join(root, 'records')
+    mkdirSync(recordsDir, { recursive: true })
+    const startingDir = makeIdentityDir()
+    writeRecordFile(recordsDir, 'polo-acceptance-browser-starting.json', baseRecord({
+      pid: 121,
+      port: 0,
+      ws_url: '',
+      user_data_dir: startingDir,
+      started_at: new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString(),
+    }))
+    const closeCalls: Array<{ pid: number; port: number }> = []
+    const result = await sweepAcceptanceBrowsers({
+      recordsDir,
+      isAlive: () => true,
+      commandLineImpl: (pid) => (pid === 121 ? `${CFT_LAYOUT_BINARY} --user-data-dir=${startingDir}` : ''),
+      closeImpl: async (target) => {
+        closeCalls.push({ pid: target.pid, port: target.port })
+        rmSync(target.userDataDir ?? '', { recursive: true, force: true })
+        if (target.recordPath) rmSync(target.recordPath, { force: true })
+        return { via: 'sigterm', elapsed_ms: 5, pid: target.pid, port: target.port, exited: true }
+      },
+    })
+    expect(result.closed).toBe(1)
+    expect(closeCalls).toEqual([{ pid: 121, port: 0 }])
+    const entry = result.entries.find((e) => e.action === 'closed-stale')
+    expect(entry?.detail).toContain('启动中记录')
+    expect(existsSync(startingDir)).toBe(false)
+  })
+
+  it('y3：sweep 取不到命令行 → kept，保留记录不动（不删不发信号）', async () => {
+    const root = tempRoot('sweep-unverifiable')
+    const recordsDir = join(root, 'records')
+    mkdirSync(recordsDir, { recursive: true })
+    const path = writeRecordFile(recordsDir, 'polo-acceptance-browser-unk.json', baseRecord({
+      pid: 122,
+      started_at: new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString(),
+    }))
+    const result = await sweepAcceptanceBrowsers({
+      recordsDir,
+      isAlive: () => true,
+      commandLineImpl: () => '', // ps 一时失败
+    })
+    expect(result.pidReused).toBe(0)
+    expect(result.kept).toBe(1)
+    const entry = result.entries.find((e) => e.action === 'kept')
+    expect(entry?.detail).toContain('身份无法核对')
+    expect(existsSync(path)).toBe(true)
+  })
+
+  it('y6：关闭未成功（exited=false）→ 不计 closed、动作记 kept 且详情写明记录保留', async () => {
+    const root = tempRoot('sweep-unclosed')
+    const recordsDir = join(root, 'records')
+    mkdirSync(recordsDir, { recursive: true })
+    const dir = makeIdentityDir()
+    writeRecordFile(recordsDir, 'polo-acceptance-browser-stubborn.json', baseRecord({
+      pid: 123,
+      port: 7790,
+      user_data_dir: dir,
+      started_at: new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString(),
+    }))
+    const result = await sweepAcceptanceBrowsers({
+      recordsDir,
+      isAlive: () => true,
+      commandLineImpl: (pid) => (pid === 123 ? `${CFT_LAYOUT_BINARY} --user-data-dir=${dir}` : ''),
+      hasActiveConnections: () => false,
+      closeImpl: async (target) => ({ via: 'sigkill', elapsed_ms: 5, pid: target.pid, port: target.port, exited: false, record_kept: true }),
+    })
+    expect(result.closed).toBe(0)
+    expect(result.kept).toBe(1)
+    const entry = result.entries.find((e) => e.action === 'kept')
+    expect(entry?.detail).toContain('关闭未成功')
+    expect(entry?.detail).toContain('记录保留')
+    expect(entry?.receipt?.exited).toBe(false)
   })
 })
 
@@ -1303,14 +1590,19 @@ describe('compareVersions / 归属记录文件与形状 / stop 路径校验', ()
     const nestedDir = join(root, 'nested')
     mkdirSync(nestedDir, { recursive: true })
     const nested = writeRecordFile(nestedDir, 'polo-acceptance-browser-x.json', baseRecord())
+    // y1：经软链路径 stop——返回值是 realpath，后续读写删除都落在真实记录上。
+    const link = join(root, 'link-to-record')
+    symlinkSync(good, link)
     try {
-      expect(() => assertStopRecordPath(good)).not.toThrow()
+      expect(assertStopRecordPath(good)).toBe(realpathSync(good))
+      expect(assertStopRecordPath(link)).toBe(realpathSync(good))
       expect(() => assertStopRecordPath(nested)).toThrow('不合法')
       const wrongName = writeRecordFile(root, 'not-our-name.json', baseRecord())
       expect(() => assertStopRecordPath(wrongName)).toThrow('不合法')
       expect(() => assertStopRecordPath(join(tmpdir(), 'polo-acceptance-browser-missing.json'))).toThrow('不存在')
     } finally {
       rmSync(good, { force: true })
+      rmSync(link, { force: true })
     }
   })
 

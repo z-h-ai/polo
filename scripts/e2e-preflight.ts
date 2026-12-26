@@ -130,7 +130,7 @@ export type StagingQuery = (input: StagingQueryInput) => Promise<StagingQueryRes
 /** 第 7 项（POO-547）的三件探测：解析浏览器 / sweep / list-unmanaged（单测注入 stub）。 */
 export interface AcceptanceBrowserProbe {
   resolveBrowser?: () => Promise<{ version: string; binary: string; note?: string }>
-  sweep?: () => Promise<{ cleaned: number; closed: number; kept: number }>
+  sweep?: () => Promise<{ cleaned: number; closed: number; kept: number; pidReused?: number; invalid?: number }>
   listUnmanaged?: () => Promise<Array<{ pid: number; port: number | null }>>
 }
 
@@ -142,7 +142,7 @@ export const defaultAcceptanceBrowserProbe: Required<AcceptanceBrowserProbe> = {
   },
   sweep: async () => {
     const result = await sweepAcceptanceBrowsers()
-    return { cleaned: result.cleaned, closed: result.closed, kept: result.kept }
+    return { cleaned: result.cleaned, closed: result.closed, kept: result.kept, pidReused: result.pidReused, invalid: result.invalid }
   },
   listUnmanaged: async () => listUnmanagedChrome(),
 }
@@ -894,9 +894,9 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
     return finish(items, log, options, startedAt, healMs, instanceRoot, worktree)
   }
   if (stubbed) {
-    // 旋钮生效必须显性化（m4）：stdout 醒目横幅 + 全部明细带 [STUB] 前缀 + 汇总行带 [STUB]，
-    // 防止「真实运行误设双旋钮 → 第 7 项假绿且看不出是假的」。
-    const banner = `── [STUB] ${ACCEPTANCE_BROWSER_STUB_ENV} + ${ACCEPTANCE_BROWSER_STUB_ACK_ENV} 已覆盖第 7 项探测：全部结果来自内置假探测（仅供测试驱动，正常使用不要设置）`
+    // 旋钮生效必须显性化（y4：措辞如实——只有第 7 项是假的）：stdout 醒目横幅 + 第 7 项
+    // 明细带 [STUB] 前缀 + 汇总行带 [STUB:第7项] 标记。
+    const banner = `── [STUB] ${ACCEPTANCE_BROWSER_STUB_ENV} + ${ACCEPTANCE_BROWSER_STUB_ACK_ENV} 已覆盖第 7 项探测：仅第 7 项（acceptance-browser）的结果来自内置假探测，其余各项为真实检测（仅供测试驱动，正常使用不要设置）`
     console.log(banner)
     logLine(log, banner)
   }
@@ -924,7 +924,11 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
     const sweep = await browserProbe.sweep()
     const sweptCount = sweep.cleaned + sweep.closed
     sweepPart = sweptCount > 0 ? `；sweep 清理 ${sweptCount} 条遗留（已不在 ${sweep.cleaned}、陈旧关闭 ${sweep.closed}）` : '；sweep 无遗留'
-    logLine(log, `# acceptance-browser sweep: cleaned=${sweep.cleaned} closed=${sweep.closed} kept=${sweep.kept}`)
+    const pidReused = sweep.pidReused ?? 0
+    const invalidRecords = sweep.invalid ?? 0
+    if (pidReused > 0) sweepPart += `；sweep 另删 ${pidReused} 条身份核对不过的记录（进程未动）`
+    if (invalidRecords > 0) sweepPart += `；${invalidRecords} 条非法归属记录未动`
+    logLine(log, `# acceptance-browser sweep: cleaned=${sweep.cleaned} closed=${sweep.closed} kept=${sweep.kept} pidReused=${pidReused} invalid=${invalidRecords}`)
   } catch (error) {
     sweepPart = `；sweep 失败（${error instanceof Error ? error.message : String(error)}，遗留未清，非阻断）`
     logLine(log, `# acceptance-browser sweep failed: ${error instanceof Error ? error.name : String(error)}`)
@@ -957,11 +961,13 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
         },
   )
 
-  // m4：stub 生效时全部明细带 [STUB] 前缀，汇总行同样带标记——假探测的结果不能看起来像真的。
+  // y4：stub 生效时只有第 7 项明细带 [STUB] 前缀（其余各项是真实检测），汇总行带
+  // [STUB:第7项] 标记——假探测的结果不能看起来像真的，也不能让人误以为全部是假的。
   if (stubbed) {
-    for (const item of items) item.detail = `[STUB] ${item.detail}`
+    const stubbedItem = items.find((item) => item.id === 'acceptance-browser')
+    if (stubbedItem) stubbedItem.detail = `[STUB] ${stubbedItem.detail}`
   }
-  return finish(items, log, options, startedAt, healMs, instanceRoot, worktree, stubbed ? '[STUB]' : '')
+  return finish(items, log, options, startedAt, healMs, instanceRoot, worktree, stubbed ? '[STUB:第7项]' : '')
 }
 
 function finish(
@@ -972,7 +978,7 @@ function finish(
   healMs: number,
   instanceRoot: string,
   worktree: string,
-  /** m4：stub 探测生效时的汇总行前缀（如 '[STUB]'），让假结果无法冒充真实结果。 */
+  /** stub 探测生效时的汇总行前缀（如 '[STUB:第7项]'），让假结果无法冒充真实结果。 */
   summaryPrefix = '',
 ): PreflightReport {
   const finishedAt = new Date()

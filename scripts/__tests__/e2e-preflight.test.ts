@@ -346,21 +346,26 @@ describe('POO-494 e2e-preflight', () => {
     )
     expect(proc.status).toBe(0)
     const stdoutRaw = proc.stdout ?? ''
-    // m4：stub 生效必须显性化——stdout 醒目横幅 + 汇总行 [STUB] 前缀。
+    // y4：stub 生效必须显性化且措辞如实——横幅写明只有第 7 项是假的；汇总行 [STUB:第7项]。
     expect(stdoutRaw).toContain('[STUB]')
-    expect(stdoutRaw).toContain('已覆盖第 7 项探测')
+    expect(stdoutRaw).toContain('仅第 7 项（acceptance-browser）的结果来自内置假探测')
     const lines = stdoutRaw.trim().split('\n')
     const summaryLine = lines[lines.length - 1]
-    expect(summaryLine).toMatch(/^\[STUB\] 总结论=green \| 检查=7\/7 通过 \| blocked=无 \| 日志=/)
+    expect(summaryLine).toMatch(/^\[STUB:第7项\] 总结论=green \| 检查=7\/7 通过 \| blocked=无 \| 日志=/)
     // SHAPE 旋钮覆盖（本用例设置了 env）会先打醒目横幅：逐项 JSON 按行首过滤
     const items = lines
       .slice(0, -1)
       .filter((line) => line.startsWith('{'))
-      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .map((line) => JSON.parse(line) as { id: string; detail: string })
     expect(items).toHaveLength(7)
     expect(items.find((item) => item.id === 'acceptance-browser')?.status).toBe('pass')
+    // 只有第 7 项带 [STUB] 前缀，其余 6 项是真实检测、不带。
     for (const item of items) {
-      expect(String(item.detail).startsWith('[STUB] ')).toBe(true)
+      if (item.id === 'acceptance-browser') {
+        expect(item.detail.startsWith('[STUB] ')).toBe(true)
+      } else {
+        expect(item.detail.startsWith('[STUB]')).toBe(false)
+      }
     }
     for (const item of items) {
       expect(Object.keys(item).sort()).toEqual(['detail', 'id', 'status'])
