@@ -11,14 +11,18 @@ import type {
   ListOrganizationColleaguesResponse,
   ListOrganizationColleaguesResponseR4,
   ListPersonalProjectsResponse,
+  ListPersonalProjectsResponseR4Negotiated,
   ListProjectMembersResponse,
   ListProjectMembersResponseR4,
   ListProjectsResponse,
   ListProjectsResponseNegotiated,
+  ListProjectsResponseR4Negotiated,
   PmProductSpacesListR3Response,
   PersonalProjectMutationResponse,
+  PersonalProjectMutationResponseR4Negotiated,
   ProjectMutationResponse,
   ProjectMutationResponseNegotiated,
+  ProjectMutationResponseR4Negotiated,
   RemoveProjectMemberResponse,
   UpdateProjectInput,
   UpdateProjectInputR3,
@@ -71,7 +75,7 @@ export interface ProjectMembersAdmin {
    * POL-379: `contract: 'r3'` negotiates the r3 shapes (fileEditPolicy on
    * every summary); an old backend ignores the parameter and answers the
    * frozen r1 shape — the negotiated union covers both. */
-  listProjects(organizationEnterpriseId: string, contract?: 'r1' | 'r3'): Promise<ListProjectsResponseNegotiated>
+  listProjects(organizationEnterpriseId: string, contract?: 'r1' | 'r3' | 'r4'): Promise<ListProjectsResponseNegotiated | ListProjectsResponseR4Negotiated>
   /** POST /api/client/organizations/{orgId}/projects — lightweight create. */
   createProject(organizationEnterpriseId: string, input: CreateProjectInput, contract?: 'r1' | 'r3'): Promise<ProjectMutationResponseNegotiated>
   /** PATCH /api/client/organizations/{orgId}/projects/{projectId} —
@@ -97,6 +101,29 @@ export interface ProjectMembersAdmin {
   listOrganizationColleagues(organizationEnterpriseId: string): Promise<ListOrganizationColleaguesResponse | ListOrganizationColleaguesResponseR4>
   /** R3 (D6): negotiated R3 product-space list for the signed-in account. */
   listProductSpacesR3(): Promise<PmProductSpacesListR3Response>
+
+  /* ------------------------------------------------------------------
+   * POO-537 (POL-397 archive slice): archive/restore writes and the
+   * archived-list read. The enterprise branch negotiates r4 like POL-379
+   * negotiated r3; the archived read doubles as the renderer's C-02
+   * capability probe (the answer's contractVersion literal is the verdict).
+   * The personal branch mirrors the personal family above.
+   * ------------------------------------------------------------------ */
+
+  /** GET .../projects?archived=true — the caller's ARCHIVED projects (r4
+   * 协商; an old backend's frozen answer falls through the union and the
+   * CALLER reads the contractVersion as 「归档切片不存在」). */
+  listArchivedProjects(organizationEnterpriseId: string): Promise<ListProjectsResponseR4Negotiated>
+  /** POST .../projects/{projectId}/archive — stamp archivedAt (idempotent). */
+  archiveProject(organizationEnterpriseId: string, projectId: string): Promise<ProjectMutationResponseR4Negotiated>
+  /** POST .../projects/{projectId}/restore — clear the stamp (idempotent). */
+  restoreProject(organizationEnterpriseId: string, projectId: string): Promise<ProjectMutationResponseR4Negotiated>
+  /** Personal archived read (r4 协商; same capability-verdict contract). */
+  listArchivedPersonalProjects(accountId: string, productSpaceId: string): Promise<ListPersonalProjectsResponseR4Negotiated>
+  /** Personal archive write (the account IS the owner; C10). */
+  archivePersonalProject(accountId: string, productSpaceId: string, projectId: string): Promise<PersonalProjectMutationResponseR4Negotiated>
+  /** Personal restore write. */
+  restorePersonalProject(accountId: string, productSpaceId: string, projectId: string): Promise<PersonalProjectMutationResponseR4Negotiated>
 
   /* ------------------------------------------------------------------
    * POO-269 (POL-309 A2): the signed-in account's OWN projects —
@@ -237,6 +264,21 @@ export function getProjectMembersAdmin(): ProjectMembersAdmin {
       withAdmin((client, token) => client.listOrganizationColleagues(token, organizationEnterpriseId)),
     listProductSpacesR3: () =>
       withAdmin((client, token) => client.listProductSpacesR3(token)),
+    // POO-537 (POL-397 archive slice): the six archive methods ride the same
+    // withAdmin session/refresh contract; `accountId` stays service-layer-only
+    // on the personal branch (the backend derives it from the session).
+    listArchivedProjects: (organizationEnterpriseId) =>
+      withAdmin((client, token) => client.listArchivedProjects(token, organizationEnterpriseId)),
+    archiveProject: (organizationEnterpriseId, projectId) =>
+      withAdmin((client, token) => client.archiveProject(token, organizationEnterpriseId, projectId)),
+    restoreProject: (organizationEnterpriseId, projectId) =>
+      withAdmin((client, token) => client.restoreProject(token, organizationEnterpriseId, projectId)),
+    listArchivedPersonalProjects: (accountId, productSpaceId) =>
+      withAdmin((client, token) => client.listArchivedPersonalProjects(token, productSpaceId)),
+    archivePersonalProject: (accountId, productSpaceId, projectId) =>
+      withAdmin((client, token) => client.archivePersonalProject(token, productSpaceId, projectId)),
+    restorePersonalProject: (accountId, productSpaceId, projectId) =>
+      withAdmin((client, token) => client.restorePersonalProject(token, productSpaceId, projectId)),
     // POO-269 (D4): the backend identifies the account from the signed-in
     // session, so `accountId` is ignored on the wire; the service layer keeps
     // it for the per-call ownership re-proof. Same timeout and the same

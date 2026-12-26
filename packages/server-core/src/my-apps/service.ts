@@ -265,6 +265,9 @@ export async function myAppsCreateFromFile(input: {
    * renderer; the SAME key saves a new version (admin answers 200) instead
    * of duplicating the row. */
   sourceKey?: string
+  /** POO-538 (Q13-A): the fixed-library icon spec picked at save time —
+   * forwarded verbatim to the admin create body. */
+  icon?: { glyph: string; palette: number }
 }): Promise<MyAppMutationResponse & { status: number }> {
   await requireCommittedSpaceScope(input)
   try {
@@ -273,6 +276,7 @@ export async function myAppsCreateFromFile(input: {
       name: input.name,
       ...(input.description !== undefined && input.description !== '' ? { description: input.description } : {}),
       ...(input.sourceKey !== undefined && input.sourceKey !== '' ? { sourceKey: input.sourceKey } : {}),
+      ...(input.icon !== undefined ? { icon: input.icon } : {}),
       payloadBase64: payload.payloadBase64,
       checksumSha256: payload.checksumSha256,
     }))

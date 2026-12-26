@@ -50,6 +50,14 @@ export interface AppCatalogState {
   /** Installation-only projection. Runtime lifecycle remains owned by POO-47. */
   installStates: Record<string, ProductSpaceAppInstallState>
   /**
+   * POO-539 (M18/S9): true once the latest install-state probe ANSWERED for
+   * the CURRENT catalog (success or a verified "nothing to probe"). Consumers
+   * use it as the tri-state gate for withdrawn-stub filtering: a probe still
+   * in flight or failed keeps every withdrawn tombstone visible (the old
+   * behavior) instead of misreading the empty map as "nothing installed".
+   */
+  installStatesLoaded: boolean
+  /**
    * CreatorCircle relations visible in the active space's Catalog, derived
    * from the entries' creator_circle sources (REQ-022: the "我的圈子"
    * relation entry). Empty for enterprise spaces and when nothing was
@@ -408,6 +416,7 @@ function mapProductSpaceCatalogToCacheEntry(
       name?: string
       description?: string
       iconUrl?: string
+      icon?: { glyph?: unknown; palette?: unknown }
       availability?: string
       sources?: ReadonlyArray<{ kind: string; name?: string }>
       unavailableReason?: string
@@ -460,6 +469,14 @@ function mapProductSpaceCatalogToCacheEntry(
       name: entry.name,
       description: entry.description ?? '',
       iconUrl: entry.iconUrl,
+      // POO-538 (Q13-A): the fixed-library icon spec rides the wire entry
+      // verbatim; the renderer's icon library validates the shape (an
+      // out-of-library glyph or palette degrades to the letter tile). The
+      // raw-entry read is untyped, so widen to the wire truth first — the
+      // zod layer upstream guarantees the {glyph,palette} shape when set.
+      icon: entry.icon && typeof entry.icon.glyph === 'string' && typeof entry.icon.palette === 'number'
+        ? { glyph: entry.icon.glyph, palette: entry.icon.palette }
+        : undefined,
       creatorName: sourceNames.join(' · ') || undefined,
       // ProductSpace delivery is intentionally unknown until resolve-launch.
       // It must never be inferred from fixture-only Catalog fields.
@@ -530,6 +547,7 @@ export function useAppCatalog() {
     accessMode: null,
     statuses: {},
     installStates: {},
+    installStatesLoaded: false,
     creatorCircles: [],
     memberCatalogEntryIds: {},
     host: null,
@@ -645,7 +663,7 @@ export function useAppCatalog() {
         activeIdentities.push(identityForProductSpaceApp(catalog, app))
       }
       if (activeIdentities.length === 0 && withdrawnIdentities.length === 0) {
-        setState(current => ({ ...current, installStates: {} }))
+        setState(current => ({ ...current, installStates: {}, installStatesLoaded: true }))
         return
       }
       const [activeStates, withdrawnStates] = await Promise.all([
@@ -692,11 +710,14 @@ export function useAppCatalog() {
         throw new Error(i18n.t('homeApps.errors.staleContext'))
       }
       setState(current => isCurrentSnapshot(snapshot)
-        ? { ...current, installStates: next }
+        ? { ...current, installStates: next, installStatesLoaded: true }
         : current)
     } catch {
       if (isCurrentSnapshot(snapshot)) {
-        setState(current => ({ ...current, installStates: {} }))
+        // POO-539 (M18/S9): a failed probe must NOT read as "nothing
+        // installed" — the loaded gate stays closed so withdrawn stubs keep
+        // their retention until the probe answers.
+        setState(current => ({ ...current, installStates: {}, installStatesLoaded: false }))
       }
     }
   }, [isCurrentSnapshot])
@@ -885,6 +906,7 @@ export function useAppCatalog() {
         accessMode: null,
         statuses: {},
         installStates: {},
+        installStatesLoaded: false,
         creatorCircles: [],
         memberCatalogEntryIds: {},
       }))
@@ -971,6 +993,7 @@ export function useAppCatalog() {
             statusLoadingScopeKeys: {},
             accessMode: 'denied',
             installStates: {},
+            installStatesLoaded: false,
             creatorCircles: [],
             memberCatalogEntryIds: {},
           }))
@@ -1094,6 +1117,12 @@ export function useAppCatalog() {
           errorCode: null,
           accessMode: result.accessMode,
           statusLoadingScopeKeys,
+          // POO-539 (M18/S9): the fresh catalog's install probe has not run
+          // yet — close the loaded gate so the withdrawn-stub filter never
+          // reads the PREVIOUS context's states (or an empty map) as the new
+          // catalog's install facts. refreshProductSpaceInstallStates opens
+          // it again when its snapshot commits.
+          installStatesLoaded: false,
           creatorCircles,
           memberCatalogEntryIds: result.memberCatalogEntryIds,
         }
@@ -1129,6 +1158,7 @@ export function useAppCatalog() {
           statusLoadingScopeKeys: {},
           accessMode: 'denied',
           installStates: {},
+          installStatesLoaded: false,
           creatorCircles: [],
           memberCatalogEntryIds: {},
         }))
@@ -1197,6 +1227,7 @@ export function useAppCatalog() {
       accessMode: null,
       statuses: {},
       installStates: {},
+      installStatesLoaded: false,
       creatorCircles: [],
       memberCatalogEntryIds: {},
     }))

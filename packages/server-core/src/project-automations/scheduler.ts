@@ -4,7 +4,7 @@ import type {
   AppendAutomationRunRecordInput,
 } from '@polo-ai/shared/admin/project-automations-contract'
 import { getRuntimeActiveProductSpaceScope } from '../runtime/product-space-executions'
-import { pmListProjects, pmListProductSpacesR3 } from '../project-members/service'
+import { pmListArchivedProjects, pmListProjects, pmListProductSpacesR3 } from '../project-members/service'
 import type { ProjectAutomationNotificationEvent } from '../sessions'
 import type { ProjectAutomationsAdmin } from './admin-client'
 
@@ -490,7 +490,16 @@ export class ProjectAutomationScheduler {
   /** The signed-in account's projects (enterprise spaces + personal), via the
    * same pm service functions the renderer's project list uses. Null = the
    * enumeration itself failed (POO-503 审查 A3: that must not read as「no
-   * projects」— the caller keeps the cold window open and retries). */
+   * projects」— the caller keeps the cold window open and retries).
+   *
+   * POO-537 (A2-b, HOME5-A-11): the list is「默认列表 + 已归档列表」merged —
+   * the r4 default list EXCLUDES archived projects, and an archived project's
+   * automations must keep running (归档后照常运行). The archived read rides
+   * the same per-space try/catch: a backend without the archive slice (404 /
+   * frozen shape) simply contributes nothing and the automations of its
+   * archived projects pause on THAT legacy backend — the documented old-client
+   * transition behavior, never an enumeration failure. Duplicate ids fold
+   * through the final Set. */
   async listAccountProjectIds(): Promise<string[] | null> {
     const scope = getRuntimeActiveProductSpaceScope()
     if (!scope) return null
@@ -514,6 +523,20 @@ export class ProjectAutomationScheduler {
         } catch (error) {
           this.deps.logger.warn(`[ProjectAutomations] list projects for space ${productSpaceId} failed:`, error)
         }
+        // POO-537: the archived partition of the SAME space — archived
+        // projects keep their automations alive (A2-b).
+        try {
+          const archived = await pmListArchivedProjects({
+            accountId: scope.accountId,
+            productSpaceId,
+            organizationEnterpriseId: enterpriseId,
+          })
+          if ('projects' in archived) {
+            for (const project of archived.projects) ids.push(String(project.id))
+          }
+        } catch (error) {
+          this.deps.logger.warn(`[ProjectAutomations] list archived projects for space ${productSpaceId} failed:`, error)
+        }
       }
       // Personal space (POO-269): a single product space, personal scope call.
       try {
@@ -527,10 +550,23 @@ export class ProjectAutomationScheduler {
       } catch (error) {
         this.deps.logger.warn('[ProjectAutomations] list personal projects failed:', error)
       }
+      try {
+        const archived = await pmListArchivedProjects({
+          accountId: scope.accountId,
+          productSpaceId: String(spaces.spaces.personalProductSpaceId),
+        })
+        if ('projects' in archived) {
+          for (const project of archived.projects) ids.push(String(project.id))
+        }
+      } catch (error) {
+        this.deps.logger.warn('[ProjectAutomations] list archived personal projects failed:', error)
+      }
     } catch (error) {
       this.deps.logger.warn('[ProjectAutomations] list spaces failed:', error)
       return null
     }
+    // 清单去重 (HOME5-A-11): a project listed by BOTH partitions (a race
+    // between an archive write and this sweep) appears once.
     return [...new Set(ids)]
   }
 

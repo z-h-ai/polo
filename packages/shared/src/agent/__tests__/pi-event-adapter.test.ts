@@ -1671,6 +1671,48 @@ describe('PiEventAdapter', () => {
     });
   });
 
+  describe('pre-deliver verify wire (POO-534, plan §3.6)', () => {
+    it('polo_pre_deliver_verify maps to the internal pre_deliver_verify_request with writtenPaths, replyExcerpt and waitMs', () => {
+      const events = collect(adapter.adaptEvent({
+        type: 'polo_pre_deliver_verify',
+        requestId: 'turn-1:pre-deliver-1',
+        writtenPaths: ['/ws/report.md', '/ws/data.csv'],
+        replyExcerpt: 'The held merged reply.',
+        waitMs: 300_000,
+      } as any));
+      expect(events).toEqual([{
+        type: 'pre_deliver_verify_request',
+        requestId: 'turn-1:pre-deliver-1',
+        writtenPaths: ['/ws/report.md', '/ws/data.csv'],
+        replyExcerpt: 'The held merged reply.',
+        waitMs: 300_000,
+      }]);
+    });
+
+    it('an old worker without the optional fields maps to a bare request', () => {
+      const events = collect(adapter.adaptEvent({
+        type: 'polo_pre_deliver_verify',
+        requestId: 'turn-1:pre-deliver-2',
+      } as any));
+      expect(events).toEqual([{ type: 'pre_deliver_verify_request', requestId: 'turn-1:pre-deliver-2' }]);
+    });
+
+    it('a request without a requestId is dropped (same guard as the plan wire)', () => {
+      const events = collect(adapter.adaptEvent({ type: 'polo_pre_deliver_verify' } as any));
+      expect(events).toEqual([]);
+    });
+
+    it('non-positive / non-finite waitMs is dropped from the mapped request', () => {
+      const events = collect(adapter.adaptEvent({
+        type: 'polo_pre_deliver_verify',
+        requestId: 'turn-1:pre-deliver-3',
+        waitMs: -1,
+      } as any));
+      expect(events).toHaveLength(1);
+      expect(events[0]).not.toHaveProperty('waitMs');
+    });
+  });
+
   describe('plan verification wire (POO-481 U5 review 必修2)', () => {
     it('polo_plan_verify maps to the internal plan_verify_request WITH the reply excerpt', () => {
       const events = collect(adapter.adaptEvent({
@@ -1709,3 +1751,55 @@ describe('PiEventAdapter', () => {
     });
   });
 });
+
+// ---------------------------------------------------------------------------
+// POO-534/POO-536 契约修补: `kind` is the main-process-written SYNTHETIC
+// parent-entry marker (toolInput.kind = 'pre_deliver_check' → the「核对」
+// badge). A model-sourced (or injected) delegate call carrying `kind` must
+// NOT paint the 核对 badge (W4: 没核对时不提) — the Pi record path strips it;
+// the main process writes its own synthetic entries directly (never through
+// this adapter), so genuine checks keep their marker.
+// ---------------------------------------------------------------------------
+
+describe('delegate `kind` sanitization on the Pi record path (POO-534/POO-536)', () => {
+  function makeAdapter() {
+    const Ctor = PiEventAdapter as unknown as new (config: Record<string, unknown>) => {
+      adaptEvent: (event: unknown) => Generator<{ type: string; toolName?: string; input?: Record<string, unknown> }>
+    }
+    return new Ctor({
+      miniModel: 'mini-x',
+      getCanonicalTurnId: () => 'turn-1',
+    })
+  }
+
+  function collectStart(toolName: string, args: Record<string, unknown>): { toolName?: string; input?: Record<string, unknown> } {
+    const adapter = makeAdapter()
+    let start: { toolName?: string; input?: Record<string, unknown> } | undefined
+    for (const event of adapter.adaptEvent({
+      type: 'tool_execution_start',
+      toolCallId: 'tool-del-1',
+      toolName,
+      args,
+    })) {
+      if (event.type === 'tool_start') start = event
+    }
+    return start ?? {}
+  }
+
+  it('a model-sourced delegate call with kind:"pre_deliver_check" records WITHOUT kind', () => {
+    const start = collectStart('delegate', { title: '逐份读', task: 't', tier: 'runner', kind: 'pre_deliver_check' })
+    expect(start.toolName).toBe('delegate')
+    expect(start.input?.kind).toBeUndefined()
+    expect(start.input).toEqual({ title: '逐份读', task: 't', tier: 'runner' })
+  })
+
+  it('the mcp__session__delegate spelling is sanitized too', () => {
+    const start = collectStart('mcp__session__delegate', { title: 'x', kind: 'pre_deliver_check' })
+    expect(start.input?.kind).toBeUndefined()
+  })
+
+  it('OTHER tools keep their `kind` input (the strip is delegate-scoped)', () => {
+    const start = collectStart('render_ui', { kind: 'chart', data: {} })
+    expect(start.input?.kind).toBe('chart')
+  })
+})

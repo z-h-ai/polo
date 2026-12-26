@@ -168,6 +168,13 @@ const BROWSER_FLOW = {
 const BROWSER_POLL_USER = { ...FIXTURE_USER, role: 'admin', groupIds: [] }
 
 const electronApiExplicit: Record<string, unknown> = {
+  // POO-537 archive slice: the home mount probes the archived-list
+  // channel (C-02) — a frozen r1 body keeps every archive entry
+  // hidden; these journeys never archive, so the writes stay
+  // fail-fast like the rest of the fixture.
+  pmListArchivedProjects: async () => ({ contractVersion: 'poo205-contract-r1', projects: [] }),
+  pmArchiveProject: async () => { throw new Error('electronAPI fixture: pmArchiveProject is not reachable in the authentication journey fixture') },
+  pmRestoreProject: async () => { throw new Error('electronAPI fixture: pmRestoreProject is not reachable in the authentication journey fixture') },
   isDebugMode: async () => false,
   getWindowWorkspace: async () => 'ws-auth-unit',
   // Route read added in v0.17.0 (routeThroughProductSpace); the preload

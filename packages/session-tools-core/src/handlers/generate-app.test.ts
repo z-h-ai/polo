@@ -145,6 +145,31 @@ describe('generate_app schema validation', () => {
       expect(result.success).toBe(false);
     }
   });
+
+  // POO-538 (Q13-A): the optional fixed-library icon — glyph id + palette
+  // 0-7; anything else (extra keys, out-of-range palette, non-object) is
+  // rejected so a wrong pick never reaches the wire (the renderer degrades
+  // to the letter tile for absent specs only via its own validation).
+  it('accepts an in-contract icon and rejects malformed ones', () => {
+    const ok = GenerateAppSchema.safeParse({
+      title: 'x',
+      html: '<p>y</p>',
+      icon: { glyph: 'Calculator', palette: 3 },
+    });
+    expect(ok.success).toBe(true);
+    for (const bad of [
+      { glyph: 'Calculator', palette: 8 },
+      { glyph: 'Calculator', palette: -1 },
+      { glyph: 'Calculator', palette: 1.5 },
+      { glyph: '', palette: 0 },
+      { palette: 0 },
+      { glyph: 'Calculator', palette: 0, extra: true },
+      'Calculator',
+    ]) {
+      const result = GenerateAppSchema.safeParse({ title: 'x', html: '<p>y</p>', icon: bad });
+      expect(result.success).toBe(false);
+    }
+  });
 });
 
 // ============================================================

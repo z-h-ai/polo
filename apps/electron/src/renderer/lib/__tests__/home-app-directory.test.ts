@@ -480,3 +480,112 @@ describe('selectHomeAppDirectory — P70-CATALOG-03 separated states', () => {
     expect(directory.entries[0]!.launchBlocked).toBe(true)
   })
 })
+
+describe('selectHomeAppDirectory — POO-539 (M18/S9) withdrawn-stub gate', () => {
+  /** One live row + one withdrawn tombstone (a DIFFERENT identity — not the
+   * upgrade-collapse fixture), as the catalog projection emits them. */
+  function withdrawnCatalog(): AppCatalogCacheEntry {
+    return personalCatalog(
+      [
+        catalogApp({
+          id: 'entry-live',
+          catalogEntryId: 'entry-live',
+          artifactInstanceId: 'artifact-live',
+          name: '在分发作品',
+          catalogSources: [{ kind: 'polo', name: 'Polo' }],
+        }),
+      ],
+      {
+        withdrawnApps: [
+          catalogApp({
+            id: 'entry-withdrawn',
+            catalogEntryId: 'entry-withdrawn',
+            artifactInstanceId: 'artifact-withdrawn',
+            name: '已撤下作品',
+            catalogSources: [{ kind: 'polo', name: 'Polo' }],
+            availability: 'withdrawn',
+            rawAvailability: 'withdrawn',
+          }),
+        ],
+      },
+    )
+  }
+
+  const withdrawnKey = JSON.stringify([
+    'catalog-app-identity',
+    'account-1',
+    'space-personal',
+    'entry-withdrawn',
+    'artifact-withdrawn',
+  ])
+
+  it('a member who never installed the work sees the withdrawn stub DISAPPEAR (M-08)', () => {
+    // The install probe answered: nothing on this device is installed.
+    const directory = selectHomeAppDirectory(withdrawnCatalog(), {
+      ...memberContext,
+      withdrawnInstalledKeys: new Set<string>(),
+    })
+    expect(directory.entries.map(entry => entry.app.id)).toEqual(['entry-live'])
+    expect(directory.stats.withdrawnDropped).toBe(1)
+    expect(directory.stats.catalogRows).toBe(2)
+    expect(directory.rejections).toEqual([])
+  })
+
+  it('a member who installed the work keeps the「已不可用」row with its 删除本机份 outlet', () => {
+    const directory = selectHomeAppDirectory(withdrawnCatalog(), {
+      ...memberContext,
+      withdrawnInstalledKeys: new Set([withdrawnKey]),
+    })
+    expect(directory.entries).toHaveLength(2)
+    const withdrawn = directory.entries.find(entry => entry.availability === 'withdrawn')!
+    expect(withdrawn.app.id).toBe('entry-withdrawn')
+    expect(withdrawn.launchBlocked).toBe(true)
+    expect(directory.stats.withdrawnDropped).toBe(0)
+  })
+
+  it('the tri-state default: an unanswered (undefined) probe keeps the old retention', () => {
+    // No dropped stubs while the probe has not answered — a slow probe must
+    // never flash a row away and back.
+    const directory = selectHomeAppDirectory(withdrawnCatalog(), memberContext)
+    expect(directory.entries).toHaveLength(2)
+    expect(directory.stats.withdrawnDropped).toBe(0)
+  })
+
+  it('dropping is keyed by the STABLE identity — an installed sibling stays while a never-installed twin drops', () => {
+    const catalog = personalCatalog([], {
+      withdrawnApps: [
+        catalogApp({
+          id: 'entry-gone',
+          catalogEntryId: 'entry-gone',
+          artifactInstanceId: 'artifact-gone',
+          name: '没装过的撤下作品',
+          catalogSources: [{ kind: 'polo', name: 'Polo' }],
+          availability: 'withdrawn',
+          rawAvailability: 'withdrawn',
+        }),
+        catalogApp({
+          id: 'entry-held',
+          catalogEntryId: 'entry-held',
+          artifactInstanceId: 'artifact-held',
+          name: '装过的撤下作品',
+          catalogSources: [{ kind: 'polo', name: 'Polo' }],
+          availability: 'withdrawn',
+          rawAvailability: 'withdrawn',
+        }),
+      ],
+    })
+    const heldKey = JSON.stringify([
+      'catalog-app-identity',
+      'account-1',
+      'space-personal',
+      'entry-held',
+      'artifact-held',
+    ])
+    const directory = selectHomeAppDirectory(catalog, {
+      ...memberContext,
+      withdrawnInstalledKeys: new Set([heldKey]),
+    })
+    expect(directory.entries.map(entry => entry.app.id)).toEqual(['entry-held'])
+    expect(directory.stats.withdrawnDropped).toBe(1)
+  })
+})

@@ -114,7 +114,12 @@ export function ClientHomeRouter({ onReauthenticateRequest }: ClientHomeRouterPr
           </main>
         </div>
       )}
-      {!returnActive && route.kind === 'home' && <HomePage />}
+      {/* POO-537 (G4, spec D2): the project pages are IN-HOME page switches —
+      HomePage stays the single owner of the project directory snapshot and
+      renders the 全部项目 / 已归档项目 surface itself from the client-page
+      route, so navigating between them never remounts the directory (the
+      home search word and scroll survive the round trip, HOME5-P-02). */}
+      {!returnActive && (route.kind === 'home' || route.kind === 'all-projects' || route.kind === 'archived-projects') && <HomePage />}
       {!returnActive && route.kind === 'circles' && <MyCirclesPage />}
       {!returnActive && route.kind === 'circle-detail' && (
         // Keyed by circleId: a different circle remounts the page (identity

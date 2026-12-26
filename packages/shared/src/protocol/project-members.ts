@@ -263,6 +263,39 @@ export const PmUpdateProjectInputR2Schema = z.union([
 export type PmUpdateProjectInputR2 = z.output<typeof PmUpdateProjectInputR2Schema>
 
 /* ------------------------------------------------------------------ */
+/* POO-537 (POL-397 archive slice): archive / restore / archived list   */
+/* ------------------------------------------------------------------ */
+
+/** pm:archiveProject / pm:restoreProject — either committed scope (the
+ * organization project scope or the personal project scope, discriminated by
+ * `organizationEnterpriseId`). No command body: the write is one click, the
+ * backend stamps `archivedAt`, and replays are idempotent (a repeat lands on
+ * 「already this state」 without moving the stamp — spec D10/A-14). The pm
+ * service re-proves the 项目管理员 gate; the renderer's menu already gates on
+ * the directory row's role, so a member never even renders the item (A-07). */
+export const PmArchiveProjectInputR2Schema = z.union([
+  PmProjectScopeSchema,
+  PmPersonalProjectScopeSchema,
+])
+export type PmArchiveProjectInputR2 = z.output<typeof PmArchiveProjectInputR2Schema>
+
+export const PmRestoreProjectInputR2Schema = z.union([
+  PmProjectScopeSchema,
+  PmPersonalProjectScopeSchema,
+])
+export type PmRestoreProjectInputR2 = z.output<typeof PmRestoreProjectInputR2Schema>
+
+/** pm:listArchivedProjects — the committed scope's ARCHIVED projects (the
+ * 「已归档项目」 page's rows and the renderer's C-02 capability probe: the
+ * answer's `contractVersion` literal decides whether the backend serves the
+ * archive slice at all). Personal spaces take the strict personal scope. */
+export const PmListArchivedProjectsInputR2Schema = z.union([
+  PmOrganizationScopeSchema,
+  PmPersonalScopeSchema,
+])
+export type PmListArchivedProjectsInputR2 = z.output<typeof PmListArchivedProjectsInputR2Schema>
+
+/* ------------------------------------------------------------------ */
 /* POL-379 r3：企业项目摘要的共享内部形状（策略键可空）                  */
 /* ------------------------------------------------------------------ */
 

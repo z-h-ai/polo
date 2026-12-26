@@ -33,6 +33,9 @@ function summary(input: {
     appId: input.appId,
     name: input.name ?? `App ${input.appId}`,
     description: '',
+    // POO-537 中修：POL-397 再生的契约把 sourceKey 设为必填（线上旧后台
+    // 缺省读 ''）——测试夹具同步补零值。
+    sourceKey: '',
     ownerAccountId: SCOPE.accountId,
     runtime: 'static',
     publishedEntryId: input.publishedEntryId ?? null,

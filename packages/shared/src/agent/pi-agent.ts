@@ -97,6 +97,9 @@ import type { ThinkingLevel } from './thinking-levels.ts';
 import { getModelById } from '../config/models.ts';
 // POO-533 换脑底座：call_llm 并入的档位解析（审查高 9）。
 import { getAdminDelegatePolicy } from '../config/storage.ts';
+// POO-534 阻塞 3：call_llm 补充说明的 delegate 指针与换脑指引段同一分支。
+import { hasAnyTierConfigured } from '../admin/delegate-policy.ts';
+import { TURN_RUNTIME_FLAGS } from '../turn-runtime-flags.ts';
 import { resolveDelegateModel } from './delegate/tier-resolution.ts';
 import { getPiProviderBaseUrl } from '../config/models-pi.ts';
 
@@ -669,10 +672,20 @@ export const ON_DEMAND_PI_TOOL_DESCRIPTION_SUPPLEMENTS: Record<string, string> =
 - \`suggest <sub-step>\` asks a fast dual-model layer to locate a planned sub-step on the current snapshot; it is read-only — verify the suggested ref, then run the command yourself.
 - Run \`browser_tool --help\` whenever you are unsure about syntax or which commands exist.
 - Lifecycle when done: \`close\` destroys the window, \`release\` dismisses the agent overlay but leaves the page to the user, \`hide\` preserves state so \`open\` re-shows it instantly.`,
-  call_llm: `Key operating points (the compact prompt carries no full LLM Tool section):
+  // POO-534 阻塞 3 修正: the delegate pointer branches on the SAME
+  // `delegateConfigured` gate as the system prompt's 换脑指引段 — a getter so
+  // each tool-build read sees the CURRENT policy (admin sync lands before
+  // the per-turn tool build). 未配置时写回 spawn_session 旧语义，不提
+  // delegate（模型绝不能被指向一个不存在的工具）。
+  get call_llm() {
+    const delegateConfigured = TURN_RUNTIME_FLAGS.delegate && hasAnyTierConfigured(getAdminDelegatePolicy());
+    return `Key operating points (the compact prompt carries no full LLM Tool section):
 - It is a SINGLE completion: no tools, no multi-turn, and it never sees this conversation's history.
 - Best for batch/parallel processing, structured extraction (\`outputSchema\` guarantees JSON output), large files via \`attachments\` (content is loaded for you, off your context), and deep reasoning on a self-contained subtask via \`model\`.
-- If the subtask needs file/shell tools, delegate to a subagent (spawn_session) instead; if it needs this conversation's context, handle it yourself.`,
+- If the subtask needs file/shell tools, ${delegateConfigured
+    ? 'use the `delegate` tool instead; open a separate conversation (`spawn_session`) ONLY when the user explicitly asks for one'
+    : 'delegate to a subagent (spawn_session) instead'}; if it needs this conversation's context, handle it yourself.`;
+  },
   set_session_labels: `Key operating points (the compact prompt carries no full Session Self-Management section):
 - Labels come in two shapes: boolean (presence-only) labels are a plain ID (e.g. "bug"); valued labels use the \`id::value\` form and are only valid when the label declares a \`valueType\` — \`number\` accepts decimals only (no scientific notation), \`date\` requires \`YYYY-MM-DD\` (or \`YYYY-MM-DDTHH:mm\`), \`string\` accepts anything.
 - Setting labels triggers \`LabelAdd\`/\`LabelRemove\` automation events; a per-entry rejection names the offending entry (unknown base ID, value on a boolean label, or a value that does not match the declared \`valueType\`).`,
@@ -2452,6 +2465,23 @@ export class PiAgent extends BaseAgent {
   respondPlanVerify(response: { requestId: string; ok: boolean; verdict?: unknown; error?: string }): void {
     this.send({
       type: 'plan_verify_response',
+      requestId: response.requestId,
+      ok: response.ok,
+      ...(response.verdict !== undefined ? { verdict: response.verdict } : {}),
+      ...(response.error !== undefined ? { error: response.error } : {}),
+    });
+  }
+
+  /**
+   * POO-534 (plan §3.6): answer one `polo_pre_deliver_verify` request on the
+   * worker protocol. `verdict` shape: `{ overall: 'passed'|'failed',
+   * issues?: [{ kind, detail, sources? }] }` — ok:true + overall:'passed'
+   * also carries the SKIPPED checks (budget / no time / goal covered): a
+   * skipped check reads as a pass on the worker side (FR-18: 回复里不提).
+   */
+  respondPreDeliverVerify(response: { requestId: string; ok: boolean; verdict?: unknown; error?: string }): void {
+    this.send({
+      type: 'pre_deliver_verify_response',
       requestId: response.requestId,
       ok: response.ok,
       ...(response.verdict !== undefined ? { verdict: response.verdict } : {}),

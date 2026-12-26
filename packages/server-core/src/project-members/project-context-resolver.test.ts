@@ -13,6 +13,7 @@ import {
 } from './project-context-resolver'
 import {
   PROJECT_CONTRACT_VERSION_R2,
+  PROJECT_CONTRACT_VERSION_R4,
   type ListPersonalProjectsResponse,
   type PersonalProjectSummary,
   type ProjectSummary,
@@ -111,7 +112,8 @@ function personalListResponse(projects: PersonalProjectSummary[]): ListPersonalP
 
 function adminMock(
   projects: ProjectSummary[] | Error,
-  calls?: { count: number },
+  calls?: { count: number; archivedCount?: number },
+  archived?: ProjectSummary[] | Error,
 ): ProjectMembersAdmin {
   return {
     listProjects: async () => {
@@ -121,6 +123,20 @@ function adminMock(
         contractVersion: 'poo205-contract-r1' as never,
         organizationEnterpriseId: enterpriseId,
         projects,
+      }
+    },
+    // POO-537 追修 (E2E Bug1): the resolver merges the archived partition into
+    // the same cached read; the default-only mocks above keep working through
+    // the adapter's structural-subset detection (no archived method → no
+    // archived partition), while tests below pass `archived` to model an
+    // r4 backend that serves the slice.
+    listArchivedProjects: async () => {
+      if (calls) calls.archivedCount = (calls.archivedCount ?? 0) + 1
+      if (archived instanceof Error) throw archived
+      return {
+        contractVersion: 'poo205-contract-r4' as never,
+        organizationEnterpriseId: enterpriseId,
+        projects: archived ?? [],
       }
     },
   } as unknown as ProjectMembersAdmin
@@ -413,5 +429,118 @@ describe('project-context-resolver (POO-205 C7a)', () => {
     expect(__projectContextResolverStateForTests().cachedKeys().sort()).toEqual(
       [keyOf(accountA), keyOf(accountB)].sort(),
     )
+  })
+
+  // -------------------------------------------------------------------------
+  // POO-537 追修 (E2E Bug1): the r4 default list EXCLUDES archived rows, so
+  // the pre-write membership re-proof refused every write to an ARCHIVED
+  // project with `prj_not_found`（「你已不在这个项目中…」）. The read is now
+  // 「默认列表 ∪ 已归档列表」(the automations scheduler's merge, brought to the
+  // session path): archived rows prove membership and carry the authoritative
+  // snapshot exactly like default rows — archivedAt 不改变可写性.
+  // -------------------------------------------------------------------------
+
+  it('archived project → member: the archived partition proves membership (E2E Bug1 ①)', async () => {
+    const calls = { count: 0, archivedCount: 0 }
+    const archivedRow = { ...project('proj-arch', { name: '归档后的项目', purpose: 'still writable', instructions: 'keep going' }), archivedAt: '2026-12-24T00:00:00.000Z' }
+    setProjectContextResolverAdminForTests(adminMock([project('proj-1')], calls, [archivedRow as ProjectSummary]))
+    const r = await resolveProjectContext({ accountId: accountA, productSpaceId: enterpriseSpaceId, projectId: 'proj-arch' })
+    // Both partitions were consulted (the default list alone misses the row).
+    expect(calls.count).toBe(1)
+    expect(calls.archivedCount).toBe(1)
+    expect(isMember(r)).toBe(true)
+    if (isMember(r)) {
+      expect(r.context).toEqual({
+        name: '归档后的项目',
+        purpose: 'still writable',
+        instructions: 'keep going',
+      })
+    }
+  })
+
+  it('personal archived project → member via listArchivedPersonalProjects (E2E Bug1 ①, personal branch)', async () => {
+    seedPersonalScope()
+    const archivedRow = { ...personalProject('pproj-arch', { name: 'My Archived Own' }), archivedAt: '2026-12-24T00:00:00.000Z' }
+    setProjectContextResolverAdminForTests({
+      listPersonalProjects: async () => personalListResponse([personalProject('pproj-1')]),
+      listArchivedPersonalProjects: async (accountId: string, productSpaceId: string) => {
+        expect(accountId).toBe(accountA)
+        expect(productSpaceId).toBe(personalSpaceId)
+        return {
+          contractVersion: PROJECT_CONTRACT_VERSION_R4,
+          productSpaceId: personalSpaceId,
+          projects: [archivedRow],
+        } as never
+      },
+    } as unknown as ProjectMembersAdmin)
+    const r = await resolveProjectContext({ accountId: accountA, productSpaceId: personalSpaceId, projectId: 'pproj-arch' })
+    expect(isMember(r)).toBe(true)
+    if (isMember(r)) expect(r.context.name).toBe('My Archived Own')
+  })
+
+  it('unarchived project → resolution unchanged; the merged read never turns a default hit into not_member (E2E Bug1 ②)', async () => {
+    const calls = { count: 0, archivedCount: 0 }
+    setProjectContextResolverAdminForTests(adminMock([project('proj-1', { instructions: 'v1' })], calls, []))
+    const r = await resolveProjectContext({ accountId: accountA, productSpaceId: enterpriseSpaceId, projectId: 'proj-1' })
+    expect(isMember(r)).toBe(true)
+    if (isMember(r)) expect(r.context.instructions).toBe('v1')
+  })
+
+  it('non-member → still refused with not_member when BOTH partitions miss (E2E Bug1 ③; 404/403 semantics unchanged)', async () => {
+    const calls = { count: 0, archivedCount: 0 }
+    setProjectContextResolverAdminForTests(adminMock([project('proj-1')], calls, [project('proj-arch') as ProjectSummary]))
+    const r = await resolveProjectContext({ accountId: accountA, productSpaceId: enterpriseSpaceId, projectId: 'proj-removed' })
+    expect(r.status).toBe('not_member')
+    expect(calls.count).toBe(1)
+    expect(calls.archivedCount).toBe(1)
+    // The merge rides ONE cache entry: the successful read is cached under
+    // the old discipline (the refusal verdict is the row MISS, not a fetch
+    // failure) — the pm-write invalidation is what refreshes it.
+    expect(__projectContextResolverStateForTests().cachedKeys())
+      .toEqual([`${accountA}\u0000${enterpriseId}`])
+  })
+
+  it('the archived partition is best-effort: its failure contributes nothing (legacy backend without the slice still resolves not_member, never unavailable)', async () => {
+    const calls = { count: 0, archivedCount: 0 }
+    setProjectContextResolverAdminForTests(adminMock([project('proj-1')], calls, new AdminError('Not Found', 'NOT_FOUND', { status: 404 })))
+    const r = await resolveProjectContext({ accountId: accountA, productSpaceId: enterpriseSpaceId, projectId: 'proj-1' })
+    expect(calls.archivedCount).toBe(1)
+    expect(isMember(r)).toBe(true)
+    // And the merged rows still cached → the next send fires NO list at all.
+    await resolveProjectContext({ accountId: accountA, productSpaceId: enterpriseSpaceId, projectId: 'proj-1' })
+    expect(calls.count).toBe(1)
+    expect(calls.archivedCount).toBe(1)
+  })
+
+  it('archived partition failure over a default miss reads not_member (fail-closed preserved, not degraded to unavailable)', async () => {
+    setProjectContextResolverAdminForTests(adminMock([], undefined, new Error('connect ECONNREFUSED')))
+    const r = await resolveProjectContext({ accountId: accountA, productSpaceId: enterpriseSpaceId, projectId: 'proj-arch' })
+    expect(r.status).toBe('not_member')
+    // The DEFAULT read succeeded and is cached (merged with the empty
+    // archived contribution); only a failed DEFAULT read leaves no cache.
+    expect(__projectContextResolverStateForTests().cachedKeys())
+      .toEqual([`${accountA}\u0000${enterpriseId}`])
+  })
+
+  it('the merged read rides the ONE cache entry: a burst inside the TTL fires each list once; pm-write invalidation refetches both partitions', async () => {
+    const calls = { count: 0, archivedCount: 0 }
+    const archivedRow = { ...project('proj-arch'), archivedAt: '2026-12-24T00:00:00.000Z' }
+    setProjectContextResolverAdminForTests(adminMock([project('proj-1')], calls, [archivedRow as ProjectSummary]))
+    const archivedInput = { accountId: accountA, productSpaceId: enterpriseSpaceId, projectId: 'proj-arch' }
+    const first = await resolveProjectContext(archivedInput)
+    expect(isMember(first)).toBe(true)
+    expect(calls.count).toBe(1)
+    expect(calls.archivedCount).toBe(1)
+    // A burst of sends within the TTL: zero additional list calls.
+    await resolveProjectContext(archivedInput)
+    await resolveProjectContext(archivedInput)
+    expect(calls.count).toBe(1)
+    expect(calls.archivedCount).toBe(1)
+    // The archive write's invalidation (service.ts pmArchiveProject hook)
+    // drops the scope so the next send re-proves against fresh partitions.
+    invalidateProjectContextCache(enterpriseId)
+    await resolveProjectContext(archivedInput)
+    expect(calls.count).toBe(2)
+    expect(calls.archivedCount).toBe(2)
   })
 })

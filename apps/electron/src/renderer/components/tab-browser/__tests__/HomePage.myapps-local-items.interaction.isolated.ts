@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, jest, mock } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
-import { createElement, type ReactElement } from 'react'
+import { createElement, type ReactElement, type ReactNode } from 'react'
 import { I18nextProvider } from 'react-i18next'
 import { i18n, setupI18n } from '@polo-ai/shared/i18n'
 import type { AppCatalogCacheEntry, CatalogApp } from '@polo-ai/shared/admin'
@@ -8,12 +8,14 @@ import { createProductSpaceContextKey } from '@/lib/product-space-storage'
 import { ProductSpaceProvider } from '@/context/ProductSpaceContext'
 
 /**
- * POO-340 — the merged「我的应用」grid: device-local apps (保存到本机) and
- * space-saved rows in ONE list, local items FIRST, each side carrying its own
- * marker (「仅本机」/ "On this device" vs "Saved to space"), the count badge
- * being the SUM, and the partition's visibility rule (signed in to a space OR
- * at least one device-local app). Open/remove go through the TabShell paths
- * the former standalone section used.
+ * POO-538 (D6/Q10-B) — the 我做的应用 section with device-local items: the
+ * 存量「保存到本机」rows are treated as UNPUBLISHED self-made apps (the
+ * 「仅本机」 state is retired from the interface; POO-539 migrates the data).
+ * Device-local cards and space-saved unpublished rows share ONE grid — local
+ * FIRST — the count badge is their SUM, whole cards open, and the delete goes
+ * through the confirmed 「…」 menu (TabShell removeApp for local rows,
+ * myapps:delete for space rows). The section's visibility rule: signed in to
+ * a space OR at least one device-local app (with content or a phase face).
  */
 
 // Bun does not execute Vite import.meta.glob in the theme loader.
@@ -25,6 +27,51 @@ if (typeof window === 'undefined') {
 }
 HTMLElement.prototype.scrollIntoView ??= () => {}
 setupI18n()
+
+// Plain-DOM menu stand-ins (the established interaction-harness trick).
+mock.module('@/components/ui/dropdown-menu', () => ({
+  DropdownMenu: (props: { children?: ReactNode }) => props.children,
+  DropdownMenuPortal: (props: { children?: ReactNode }) => props.children,
+  DropdownMenuTrigger: (props: { children?: ReactNode }) => props.children,
+  DropdownMenuContent: (props: { children?: ReactNode } & Record<string, unknown>) =>
+    createElement('div', props, props.children),
+  DropdownMenuGroup: (props: { children?: ReactNode }) => props.children,
+  DropdownMenuLabel: (props: { children?: ReactNode } & Record<string, unknown>) =>
+    createElement('div', props, props.children),
+  DropdownMenuItem: (props: { children?: ReactNode } & Record<string, unknown>) =>
+    createElement('div', props, props.children),
+  DropdownMenuCheckboxItem: (props: { children?: ReactNode } & Record<string, unknown>) =>
+    createElement('div', props, props.children),
+  DropdownMenuRadioGroup: (props: { children?: ReactNode }) => props.children,
+  DropdownMenuRadioItem: (props: { children?: ReactNode } & Record<string, unknown>) =>
+    createElement('div', props, props.children),
+  DropdownMenuSeparator: () => createElement('hr'),
+  DropdownMenuShortcut: (props: { children?: ReactNode }) => createElement('span', null, props.children),
+  DropdownMenuSub: (props: { children?: ReactNode }) => props.children,
+  DropdownMenuSubTrigger: (props: { children?: ReactNode } & Record<string, unknown>) =>
+    createElement('div', props, props.children),
+  DropdownMenuSubContent: (props: { children?: ReactNode } & Record<string, unknown>) =>
+    createElement('div', props, props.children),
+}))
+mock.module('@/components/ui/styled-dropdown', () => ({
+  DropdownMenu: (props: { children?: ReactNode }) => props.children,
+  DropdownMenuTrigger: (props: { children?: ReactNode }) => props.children,
+  DropdownMenuSub: (props: { children?: ReactNode }) => props.children,
+  DropdownMenuShortcut: (props: { children?: ReactNode }) => createElement('span', null, props.children),
+  StyledDropdownMenuContent: (props: { children?: ReactNode; sideOffset?: number } & Record<string, unknown>) => {
+    const { sideOffset: _sideOffset, ...rest } = props
+    return createElement('div', rest, props.children)
+  },
+  StyledDropdownMenuItem: (props: { children?: ReactNode; onSelect?: () => void } & Record<string, unknown>) => {
+    const { onSelect, ...rest } = props
+    return createElement('button', { type: 'button', ...rest, onClick: onSelect }, props.children)
+  },
+  StyledDropdownMenuSeparator: () => createElement('hr'),
+  StyledDropdownMenuSubTrigger: (props: { children?: ReactNode } & Record<string, unknown>) =>
+    createElement('div', props, props.children),
+  StyledDropdownMenuSubContent: (props: { children?: ReactNode } & Record<string, unknown>) =>
+    createElement('div', props, props.children),
+}))
 
 const openApp = jest.fn()
 const removeApp = jest.fn(async () => {})
@@ -198,7 +245,7 @@ function workApp(id: string, name: string, index: number): CatalogApp {
   }
 }
 
-/** One myapps:list row (the partition renders the LIST rows directly). */
+/** One myapps:list row (the section renders the LIST rows directly). */
 function myAppRow(appId: string, name: string): Record<string, unknown> {
   return {
     appId,
@@ -310,10 +357,8 @@ function testidOrder(testids: string[]): number[] {
 }
 
 /**
- * POO-430 U4: the merged 我的应用 grid renders inside the EXPANDED apps
- * directory — expand through the strip's「全部应用」link (it exists whenever
- * the strip holds any app; the seeded device-local tile makes it exist in
- * every scenario below).
+ * POO-538: the 我做的应用 section renders in the DEFAULT view too (it is
+ * expansion-state independent).
  */
 async function expandAppsDirectory() {
   await waitFor(() => expect(screen.getByTestId('home-apps-open-all')).toBeTruthy())
@@ -372,8 +417,8 @@ afterEach(cleanup)
 
 const LOCAL_APP = { id: 'gen-ui-app-local-1', name: 'Weather', url: 'https://app.example', type: 'webapp', createdAt: 1, order: 0 }
 
-describe('HomePage 我的应用 × POO-340 merged local items', () => {
-  it('local items and space rows share one grid: local FIRST, count is the SUM, markers differ', async () => {
+describe('HomePage 我做的应用 × POO-538 local items', () => {
+  it('local cards and unpublished space rows share one grid: local FIRST, count is the SUM, no retired markers', async () => {
     installedApps = [{ id: 'web-side', name: 'Sideloaded', url: 'https://web.example', type: 'webapp', createdAt: 1, order: 0 }, { ...LOCAL_APP }]
     myAppsList.mockImplementation(async (scope: { productSpaceId: string }) => ({
       contractVersion: MYAPPS_CONTRACT,
@@ -381,117 +426,112 @@ describe('HomePage 我的应用 × POO-340 merged local items', () => {
       apps: [myAppRow('app-1', 'Report')],
     }))
     render(homeTree(enterpriseSpace()))
-    await expandAppsDirectory()
     await waitFor(() => expect(screen.getByTestId('home-myapp-local-gen-ui-app-local-1')).toBeTruthy())
-    await waitFor(() => expect(screen.getByTestId('home-myapp-card')).toBeTruthy())
+    await waitFor(() => expect(screen.getByTestId('home-myapp-card-app-1')).toBeTruthy())
 
-    // One grid, local tile BEFORE the space row (DOM order).
-    const [localTile, spaceRow] = testidOrder([
+    // One grid, local card BEFORE the space row (DOM order).
+    const [localCard, spaceCard] = testidOrder([
       'home-myapp-local-gen-ui-app-local-1',
-      'home-myapp-card',
+      'home-myapp-card-app-1',
     ])
-    expect(localTile).toBeLessThan(spaceRow)
+    expect(localCard).toBeLessThan(spaceCard)
 
-    // ONE list (review 2a): the local tile and the space row share the SAME
-    // home-myapp-grid ancestor — the merged grid is one container.
+    // ONE grid (D6): the local card and the space row share the SAME
+    // home-myapp-grid ancestor.
     const gridAncestorOf = (testid: string): Element | null =>
       screen.getByTestId(testid).closest('[data-testid="home-myapp-grid"]')
     const localGrid = gridAncestorOf('home-myapp-local-gen-ui-app-local-1')
     expect(localGrid).toBeTruthy()
-    expect(localGrid).toBe(gridAncestorOf('home-myapp-card'))
+    expect(localGrid).toBe(gridAncestorOf('home-myapp-card-app-1'))
 
-    // Count badge = device-local items + space rows (sideloaded webapps stay
-    // out — the gen-ui-app- prefix is the only local shape). The badge's
-    // exact text is pinned through its own test id (review item 3).
+    // Count = device-local cards + unpublished space rows (sideloaded webapps
+    // stay out — the gen-ui-app- prefix is the only local shape).
     expect(screen.getByTestId('home-my-apps-count').textContent).toBe('2')
 
-    // Markers: the local tile reads 仅本机 (On this device), the space row
-    // carries BOTH the saved-to-space marker and the publish state.
-    expect(screen.getByTestId('home-myapp-local-gen-ui-app-local-1').textContent).toContain('On this device')
-    expect(screen.getByTestId('home-myapp-badge-saved-app-1')).toBeTruthy()
-    expect(screen.getByTestId('home-myapp-card').textContent).toContain('Saved to space')
-    expect(screen.getByTestId('home-myapp-badge-app-1').textContent).not.toContain('Saved to space')
+    // Q10-B: the retired markers never render — no 仅本机 badge, no
+    // saved-to-space badge, no publish-state badge (M-01).
+    expect(screen.getByTestId('home-myapp-local-gen-ui-app-local-1').textContent).not.toContain('On this device')
+    expect(screen.queryByTestId('home-myapp-badge-saved-app-1')).toBeNull()
+    expect(screen.queryByTestId('home-myapp-badge-app-1')).toBeNull()
   })
 
-  it('open and remove delegate to the TabShell paths (openApp / removeApp)', async () => {
+  it('open delegates to TabShell openApp (whole card); remove goes through the confirmed menu to removeApp', async () => {
     installedApps = [{ ...LOCAL_APP }]
     render(homeTree(enterpriseSpace()))
-    await expandAppsDirectory()
     await waitFor(() => expect(screen.getByTestId('home-myapp-local-gen-ui-app-local-1')).toBeTruthy())
 
-    fireEvent.click(screen.getByTestId('home-myapp-local-open-gen-ui-app-local-1'))
+    // Whole-card open (M-01: no 打开 button anymore).
+    expect(screen.queryByTestId('home-myapp-local-open-gen-ui-app-local-1')).toBeNull()
+    expect(screen.queryByTestId('home-myapp-local-remove-gen-ui-app-local-1')).toBeNull()
+    fireEvent.click(screen.getByTestId('home-myapp-local-gen-ui-app-local-1'))
     expect(openApp).toHaveBeenCalledTimes(1)
     expect(openApp).toHaveBeenCalledWith(expect.objectContaining({ id: 'gen-ui-app-local-1' }))
 
-    // POO-434 裁定 B: the local open button keeps the hairline shadow token
-    // and hovers as a subtle accent wash — no translate lift, no hover shadow.
-    const openClass = screen.getByTestId('home-myapp-local-open-gen-ui-app-local-1').className
-    expect(openClass).toContain('shadow-minimal')
-    expect(openClass).toContain('hover:bg-accent/90')
-    expect(openClass).not.toContain('-translate-y')
-    expect(openClass).not.toContain('hover:shadow')
+    // The menu holds ONLY the delete entry (M-02); cancel stages nothing.
+    fireEvent.click(screen.getByTestId('home-myapp-menu-local-gen-ui-app-local-1'))
+    fireEvent.click(screen.getByTestId('home-myapp-menu-delete-local-gen-ui-app-local-1'))
+    expect(screen.getByTestId('home-myapp-delete-confirm-title').textContent).toContain('Weather')
+    expect(removeApp).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByTestId('home-myapp-delete-confirm-cancel'))
+    await waitFor(() => {
+      if (screen.queryByTestId('home-myapp-delete-confirm-title')) throw new Error('dialog not closed')
+    })
+    expect(removeApp).not.toHaveBeenCalled()
 
-    fireEvent.click(screen.getByTestId('home-myapp-local-remove-gen-ui-app-local-1'))
-    expect(removeApp).toHaveBeenCalledTimes(1)
+    // CONFIRM: the TabShell removeApp path (existing semantics).
+    fireEvent.click(screen.getByTestId('home-myapp-menu-local-gen-ui-app-local-1'))
+    fireEvent.click(screen.getByTestId('home-myapp-menu-delete-local-gen-ui-app-local-1'))
+    await waitFor(() => expect(screen.getByTestId('home-myapp-delete-confirm-action')).toBeTruthy())
+    fireEvent.click(screen.getByTestId('home-myapp-delete-confirm-action'))
+    await waitFor(() => expect(removeApp).toHaveBeenCalledTimes(1))
     expect(removeApp).toHaveBeenCalledWith('gen-ui-app-local-1')
   })
 
-  it('signed-out home with a device-local app: the partition renders with ONLY the local tile, the personal subtitle, and no RPC', async () => {
+  it('signed-out home with a device-local app: the section renders with ONLY the local card and no RPC', async () => {
     // No workspace leg AND a null-space provider value ⇒ myapps scope null
-    // (signed out); the device-local app alone keeps the partition alive.
+    // (signed out); the device-local app alone keeps the section alive.
     appShellAvailable = false
     installedApps = [{ ...LOCAL_APP }]
     render(nullSpaceHomeTree())
-    await expandAppsDirectory()
     await waitFor(() => expect(screen.getByTestId('home-myapp-local-gen-ui-app-local-1')).toBeTruthy())
 
     expect(screen.getByTestId('home-my-apps')).toBeTruthy()
     expect(screen.getByTestId('home-my-apps-count').textContent).toBe('1')
-    expect(screen.queryByTestId('home-myapp-card')).toBeNull()
-    // A local tile is real content — the partition's own vacuum is suppressed.
-    expect(screen.queryByTestId('home-my-apps-empty')).toBeNull()
-    // No space kind ⇒ the subtitle reads the PERSONAL key (there is no space
-    // to publish into). POO-340 re-review: the EN enterprise subtitle BEGINS
-    // with the same sentence, so a section-level `toContain` cannot fail —
-    // the subtitle element's text must EQUAL the personal key exactly, and
-    // the publish clause carried only by the enterprise copy stays absent.
-    expect(screen.getByText(i18n.t('poo205.myApps.subtitlePersonal')).textContent).toBe(
-      i18n.t('poo205.myApps.subtitlePersonal'),
-    )
-    expect(screen.getByTestId('home-my-apps').textContent).not.toContain('Once published')
+    expect(screen.queryByTestId('home-myapp-card-app-1')).toBeNull()
+    // No publish entry without a space to publish into (M-11 shape).
+    expect(screen.queryByTestId(/^home-myapp-publish-/)).toBeNull()
     // Scope discipline: a signed-out home never issues myapps:list.
     expect(myAppsList).not.toHaveBeenCalled()
   })
 
-  it('signed-out home without device-local apps: the partition stays hidden', async () => {
+  it('signed-out home without device-local apps: the section stays hidden', async () => {
     appShellAvailable = false
     installedApps = []
     render(homeTree(enterpriseSpace()))
     // Give the page a tick to settle its phases.
     await waitFor(() => expect(screen.getByTestId('home-app-hub')).toBeTruthy())
     expect(screen.queryByTestId('home-my-apps')).toBeNull()
-    // U4: the partition is expanded-view content — even inside the expanded
-    // directory (the shared row makes「全部应用」exist) a signed-out home
-    // with no device-local apps keeps it hidden.
+    // Even inside the expanded directory (the shared row makes「全部应用」
+    // exist) a signed-out home with no device-local apps keeps it hidden
+    // (M-04: an empty section never renders).
     await expandAppsDirectory()
     expect(screen.queryByTestId('home-my-apps')).toBeNull()
   })
 
-  it('space list FAILS with a device-local app: the tile still renders and opens, the failure face + retry show', async () => {
+  it('space list FAILS with a device-local app: the card still renders and opens, the failure face + retry show', async () => {
     installedApps = [{ ...LOCAL_APP }]
     myAppsList.mockImplementation(async () => {
       throw new Error('myapps_service_unavailable')
     })
     render(homeTree(enterpriseSpace()))
-    await expandAppsDirectory()
-    // The device-local tile SURVIVES the space list's failure (review 2b)…
+    // The device-local card SURVIVES the space list's failure…
     await waitFor(() => expect(screen.getByTestId('home-myapp-local-gen-ui-app-local-1')).toBeTruthy())
     await waitFor(() => expect(screen.getByTestId('home-my-apps-error')).toBeTruthy())
     expect(screen.getByTestId('home-my-apps-retry')).toBeTruthy()
 
-    // POO-340 re-review: with tiles visible only the SPACE part failed — the
+    // POO-340 re-review: with cards visible only the SPACE part failed — the
     // after-grid face reads the space-rows key, never the whole-partition
-    // copy, and the badge still counts the ONE device-local tile.
+    // copy, and the badge still counts the ONE device-local card.
     expect(screen.getByTestId('home-my-apps-error').textContent).not.toContain(
       i18n.t('poo205.myApps.loadFailed'),
     )
@@ -500,36 +540,29 @@ describe('HomePage 我的应用 × POO-340 merged local items', () => {
     )
     expect(screen.getByTestId('home-my-apps-count').textContent).toBe('1')
 
-    // …and the failure face sits AFTER the merged grid in DOM order (the
-    // tiles above stay visible while the space part fails; re-review item 4).
-    const grid = screen.getByTestId('home-myapp-grid')
-    const errorPanel = screen.getByTestId('home-my-apps-error')
-    expect(grid.compareDocumentPosition(errorPanel) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-
     // …and stays openable while the space part shows its failure face.
-    fireEvent.click(screen.getByTestId('home-myapp-local-open-gen-ui-app-local-1'))
+    fireEvent.click(screen.getByTestId('home-myapp-local-gen-ui-app-local-1'))
     expect(openApp).toHaveBeenCalledTimes(1)
     expect(openApp).toHaveBeenCalledWith(expect.objectContaining({ id: 'gen-ui-app-local-1' }))
 
-    // Retry still works in the merged layout: it re-issues myapps:list.
+    // Retry still works: it re-issues myapps:list.
     const callsAfterFailure = myAppsList.mock.calls.length
     fireEvent.click(screen.getByTestId('home-my-apps-retry'))
     await waitFor(() => expect(myAppsList.mock.calls.length).toBeGreaterThan(callsAfterFailure))
   })
 
-  it('space list PENDING with a device-local app: the tile still renders beside the loading face', async () => {
+  it('space list PENDING with a device-local app: the card still renders beside the loading face', async () => {
     installedApps = [{ ...LOCAL_APP }]
     myAppsList.mockImplementation(() => new Promise(() => {}))
     render(homeTree(enterpriseSpace()))
-    await expandAppsDirectory()
     await waitFor(() => expect(screen.getByTestId('home-myapp-local-gen-ui-app-local-1')).toBeTruthy())
-    // The loading face belongs to the space rows; the tile renders WITH it,
+    // The loading face belongs to the space rows; the card renders WITH it,
     // never hidden behind it (review 2c).
     expect(screen.getByTestId('home-my-apps-loading')).toBeTruthy()
 
-    // POO-340 re-review (item 4): the badge counts the device-local tile only
-    // while the space list is pending, and the loading face renders AFTER the
-    // merged grid in DOM order — the tile stays visible, not behind the face.
+    // The badge counts the device-local card only while the space list is
+    // pending, and the loading face renders AFTER the grid in DOM order —
+    // the card stays visible, not behind the face.
     expect(screen.getByTestId('home-my-apps-count').textContent).toBe('1')
     const grid = screen.getByTestId('home-myapp-grid')
     const loadingPanel = screen.getByTestId('home-my-apps-loading')

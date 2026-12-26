@@ -364,6 +364,10 @@ export async function enterProjectLightweight(
     ...(project.fileEditPolicy !== undefined
       ? { fileEditPolicy: project.fileEditPolicy }
       : {}),
+    // POO-537 (POL-397): the archive stamp rides the payload — the tab badge
+    // (「已归档」小标, HOME5-A-05) renders from it and the reconciliation
+    // refresh flips it live (A-08). Absent = unarchived.
+    ...(project.archivedAt !== undefined ? { archivedAt: project.archivedAt } : {}),
     organizationProductSpaceId: project.organizationProductSpaceId,
     myRole: project.myRole,
   })

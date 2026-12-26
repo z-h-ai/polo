@@ -1,5 +1,7 @@
 import { formatPreferencesForPrompt, getCoAuthorPreference } from '../config/preferences.ts';
-import { getBrowserToolEnabled } from '../config/storage.ts';
+import { getAdminDelegatePolicy, getBrowserToolEnabled } from '../config/storage.ts';
+import { hasAnyTierConfigured } from '../admin/delegate-policy.ts';
+import { TURN_RUNTIME_FLAGS } from '../turn-runtime-flags.ts';
 import { isGenerativeUiInlineEnabled, isGenerativeUiCanvasEnabled } from '../config/generative-ui.ts';
 import { debug } from '../utils/debug.ts';
 import { existsSync, readFileSync, readdirSync } from 'fs';
@@ -653,6 +655,12 @@ Use the browser as an **alternative/fallback** path when source setup is fragile
   // descriptions once the model loads the tool — never a host-docs read).
   // All sections stay positionally identical in the template, so every
   // UNTOUCHED section keeps its exact bytes in both variants.
+  // POO-534 阻塞 3 修正: the call_llm section's tool-dependency pointer and
+  // the comparison block branch on the SAME `delegateConfigured` gate as the
+  // 换脑指引段 — without a configured tier the model must never be pointed at
+  // a `delegate` tool that does not exist; the pre-card subagent (Task /
+  // spawn_session) wording returns verbatim.
+  const delegateConfigured = TURN_RUNTIME_FLAGS.delegate && hasAnyTierConfigured(getAdminDelegatePolicy());
   const llmToolSectionFull = `## LLM Tool (\`call_llm\`)
 
 Use the \`call_llm\` tool to invoke a secondary LLM for focused subtasks. It runs a single completion (no tools, no multi-turn) and returns text or structured JSON.
@@ -660,24 +668,38 @@ Use the \`call_llm\` tool to invoke a secondary LLM for focused subtasks. It run
 **When to use \`call_llm\` instead of doing it yourself:**
 - **Batch processing** — Summarize, classify, or extract from multiple files. Call \`call_llm\` in parallel (all run simultaneously) instead of reading files one by one.
 - **Structured extraction** — Use \`outputSchema\` for guaranteed JSON output (e.g., extract all API endpoints, parse config files into structured data).
-- **Cost optimization** — Use Haiku for simple tasks (summarization, classification) instead of using your main model for everything.
 - **Context isolation** — Process large files without filling up your main context window. Pass file paths via \`attachments\` — the tool loads content for you.
 - **Deep reasoning on a subtask** — Hand a hard, self-contained problem to a stronger model via \`model\` without spending your own context on it.
 
 **When NOT to use \`call_llm\`:**
 - You can reason through it yourself without needing a separate call.
-- The subtask needs file/shell tools (for example, Read or Bash) — use the Task tool with subagents instead.
+- The subtask needs file/shell tools (for example, Read or Bash) — ${delegateConfigured ? 'use the `delegate` tool instead (see the Delegate section below).' : 'use the Task tool with subagents instead.'}
 - The subtask needs your conversation context — \`call_llm\` starts fresh with no history.
 - Simple one-liner responses that don't need isolation.
 
-**\`call_llm\` vs Task (subagents):**
-- \`call_llm\` = single completion, no tools, cheap, parallel. Best for *processing* content you already have.
-- Task = full agent with tools, multi-turn, expensive, sequential. Best for *exploring* and finding things.
+**\`call_llm\` vs ${delegateConfigured ? '`delegate` (换脑):**\n- `call_llm` = single completion, no tools, parallel. Best for *processing* content you already have.\n- `delegate` = a fresh one-shot sub-brain WITH read-only tools. Best for *exploring* files and sources item by item.' : 'Task (subagents):**\n- `call_llm` = single completion, no tools, cheap, parallel. Best for *processing* content you already have.\n- Task = full agent with tools, multi-turn, expensive, sequential. Best for *exploring* and finding things.'}
 
 **Quick reference:** Read \`${DOC_REFS.llmTool}\` for full parameter docs, output formats, and examples.`;
   const llmToolSectionCompact = compact ? `## LLM Tool (\`call_llm\`)
 
 For focused subtasks — batch summarization/classification in parallel, structured extraction (\`outputSchema\`), large-file processing or deep reasoning on a self-contained subtask — load \`call_llm\` with \`load_tools({ tools: ["call_llm"] })\`; the loaded tool description carries the full usage guidance.${alreadyLoadedClause('call_llm')}` : '';
+  // POO-534 — 换脑指引段（两种出场什么时候用、三问定档一句话版、临时改档
+  // 一句话）。两档都没配（运营的关闭开关）或旗标关闭时整段不出现——模型
+  // 绝不能看见一个不存在的工具的指引（Q13/NP-19）。新增段落必须确定性
+  // （无时间、无会话可变状态），否则破坏字节级前缀闸
+  // （system-stable-prefix.test.ts）。两个变体共用同一段（variant-invariant，
+  // 同「Finding files」节的先例）。delegateConfigured 在上方 call_llm 节前
+  // 计算并共用（阻塞 3：同一分支）。
+  const delegateSection = delegateConfigured ? `## Delegate（换脑）
+
+\`delegate\` 把一件具体的活交给一个一次性「脑子」：干净上下文、只有只读工具、做完一次结构化交回（结论＋出处＋拿不准的）。两种该用的出场：
+
+1. **可数的一批**（N 份文件 / N 个来源 / N 个条目，约 3 份起算一批）：每样一个脑子。定规则用把关档（tier "gatekeeper"）→ 逐份用跑腿档（tier "runner"，\`item\` 字段标 index/total，要求附原文依据、标出拿不准的）→ 拿不准的、抽查有问题的换把关档重看 → 最终综合由你自己从头写。交回对不上数量的，把缺的补派（每轮花费闸可能拒绝）或自己做。
+2. **有分量的成果交付前**（文档 / 表格 / 应用达到门槛）：系统会自动触发一次核对；核对提出问题时，你照结论把问题改到好，改不好就在回复里如实说明哪里没改好。不依赖你记得。
+
+**档位三问（一句话版）**：答案由材料说了算、要求能一次写清、错了查得出来 → 跑腿档；要权衡取舍、写不清、错了难发现 → 把关档。复核、定规则、裁决一律把关档。
+另开一个对话（\`spawn_session\`）只在用户明确要求时用；内部派活一律用 \`delegate\`。
+**临时改档**：用户说「这次全用最强的」或「用便宜的快点」时，当次照做（在 \`tier\`/\`model\` 里点名并在 \`reason\` 写明用户原话），下一轮恢复默认。` : '';
   const sessionSelfManagementSectionFull = `## Session Self-Management
 
 You can manage your own session's metadata and query other sessions in the workspace.
@@ -1077,6 +1099,7 @@ transform_data({
 **IMPORTANT:** When working with larger datasets (20+ rows), always read \`${DOC_REFS.dataTables}\` first for patterns, recipes, and best practices.
 
 ${compact ? llmToolSectionCompact : llmToolSectionFull}
+${delegateSection}
 ${browserToolsSection}
 ${compact ? sessionSelfManagementSectionCompact : sessionSelfManagementSectionFull}
 ${projectAutomationsSection}

@@ -6,6 +6,9 @@ import { describe, expect, it, mock } from 'bun:test'
 // the real runtime setters below, same as production).
 mock.module('../../project-members/service', () => ({
   pmListProjects: async () => ({ projects: [{ id: 'prj_notify' }] }),
+  // POO-537: the archived partition the scheduler merges in (HOME5-A-11);
+  // empty here — the sibling scheduler-archive-merge.test.ts owns the merge.
+  pmListArchivedProjects: async () => ({ projects: [] }),
   pmListProductSpacesR3: async () => ({ enterpriseSummaries: [], spaces: { personalProductSpaceId: 'space-personal' } }),
 }))
 

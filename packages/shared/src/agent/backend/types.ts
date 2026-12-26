@@ -1031,6 +1031,16 @@ export interface AgentBackend {
    */
   respondPlanVerify?(response: { requestId: string; ok: boolean; verdict?: unknown; error?: string }): void;
 
+  /**
+   * POO-534 (plan §3.6): answer one `pre_deliver_verify_request` on the
+   * worker protocol (`pre_deliver_verify_response`). Optional — only the pi
+   * backend speaks the pre-delivery wire; the SessionManager guards on the
+   * method's presence. `ok:true` + `overall:'passed'` also carries the
+   * SKIPPED checks (budget / no time / goal covered) — a skipped check reads
+   * as a pass on the worker side (FR-18: 回复里不提).
+   */
+  respondPreDeliverVerify?(response: { requestId: string; ok: boolean; verdict?: unknown; error?: string }): void;
+
   /** Called when a source config changes */
   onSourceChange: SourceChangeCallback | null;
 

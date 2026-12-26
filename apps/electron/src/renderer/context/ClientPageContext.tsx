@@ -49,6 +49,12 @@ export type ClientPageRoute =
   | { kind: 'home' }
   | { kind: 'circles' }
   | { kind: 'circle-detail'; circleId: string; section: 'content' | 'updates' | 'subscription' }
+  /** POO-537 (G4, spec D2): the 「全部项目」 in-home page switch — same tab,
+   * a page-internal route pushed onto this stack (the circle-detail
+   * precedent), never a nav-state mutation. */
+  | { kind: 'all-projects' }
+  /** POO-537 (G4): the 「已归档项目」 page, reached from 全部项目's header. */
+  | { kind: 'archived-projects' }
 
 export type ClientCircleDetailSection = Extract<
   ClientPageRoute,

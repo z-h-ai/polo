@@ -3,12 +3,14 @@
  * 管线里被放行到主进程执行入口，而不是被当作普通会话工具拦下。
  *
  * Pi 通道：`runPreToolUseChecks({ toolName: 'mcp__session__delegate' })`
- * 返回 `delegate_intercept`。Claude 通道消费同一份管线输出的同一拦截类型
- * （`claude-agent.ts` 的 switch 由卡 5 接线；本测试钉住「管线的产物形状」
- * 是两通道共同的契约）。
+ * 返回 `delegate_intercept`，`pi-agent.ts` 的 switch 放行。
+ * Claude 通道：同一份管线产物，`claude-agent.ts` 的 PreToolUse 翻译经
+ * `isClaudeInProcessSessionToolIntercept`（卡 5 接线）放行——本文件钉住
+ * 「管线的产物形状」与「两通道的放行判定」是共同契约。
  */
 import { describe, expect, it } from 'bun:test';
 import { runPreToolUseChecks } from '../core/pre-tool-use.ts';
+import { isClaudeInProcessSessionToolIntercept } from '../claude-agent.ts';
 
 function baseInput(toolName: string) {
   return {
@@ -49,5 +51,17 @@ describe('delegate 预执行放行（H2）', () => {
   it('对照：普通会话工具不被 delegate_intercept 吞掉', () => {
     const result = runPreToolUseChecks(baseInput('mcp__session__get_session_info'));
     expect(result.type).not.toBe('delegate_intercept');
+  });
+
+  it('Claude 半边：delegate_intercept 在 Claude 的 PreToolUse 翻译里被放行（卡 5 接线）', () => {
+    expect(isClaudeInProcessSessionToolIntercept('delegate_intercept')).toBe(true);
+    // 同一放行面里的两位先例不回归。
+    expect(isClaudeInProcessSessionToolIntercept('call_llm_intercept')).toBe(true);
+    expect(isClaudeInProcessSessionToolIntercept('spawn_session_intercept')).toBe(true);
+    // 非拦截产物（allow/block/prompt/…）不走这条放行。
+    expect(isClaudeInProcessSessionToolIntercept('allow')).toBe(false);
+    expect(isClaudeInProcessSessionToolIntercept('block')).toBe(false);
+    expect(isClaudeInProcessSessionToolIntercept('prompt')).toBe(false);
+    expect(isClaudeInProcessSessionToolIntercept('source_activation_needed')).toBe(false);
   });
 });

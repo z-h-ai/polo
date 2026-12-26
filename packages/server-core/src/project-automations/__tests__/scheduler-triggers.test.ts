@@ -8,6 +8,9 @@ import { describe, expect, it, mock } from 'bun:test'
 const spacesFailure = { active: false }
 mock.module('../../project-members/service', () => ({
   pmListProjects: async () => ({ projects: [{ id: 'prj_trg' }] }),
+  // POO-537: the archived partition the scheduler merges in (HOME5-A-11);
+  // empty here — the sibling scheduler-archive-merge.test.ts owns the merge.
+  pmListArchivedProjects: async () => ({ projects: [] }),
   pmListProductSpacesR3: async () => {
     if (spacesFailure.active) throw new Error('list spaces failed: admin unreachable (simulated)')
     return { enterpriseSummaries: [], spaces: { personalProductSpaceId: 'space-personal' } }

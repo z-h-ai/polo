@@ -138,6 +138,45 @@ const PROJECTS_LIST: ListProjectsResponse = {
   projects: [PROJECT_SUMMARY],
 }
 
+// POO-537 (POL-397 archive slice): r4 fixtures for the archive write/read
+// channels. `archivedAt` rides every r4 row (null = unarchived; the archived
+// list's rows are stamped, newest first — the backend's order).
+const ARCHIVED_AT = '2026-12-24T00:00:00.000Z'
+const ARCHIVE_MUTATION = {
+  contractVersion: 'poo205-contract-r4',
+  project: { ...PROJECT_SUMMARY, archivedAt: ARCHIVED_AT },
+}
+const RESTORE_MUTATION = {
+  contractVersion: 'poo205-contract-r4',
+  project: { ...PROJECT_SUMMARY, archivedAt: null },
+}
+const ARCHIVED_LIST = {
+  contractVersion: 'poo205-contract-r4',
+  organizationEnterpriseId: ORG_ID,
+  projects: [{ ...PROJECT_SUMMARY, archivedAt: ARCHIVED_AT }],
+}
+const PERSONAL_ARCHIVE_MUTATION = {
+  contractVersion: 'poo205-contract-r4',
+  project: {
+    id: PROJECT_ID,
+    name: PROJECT_SUMMARY.name,
+    createdByAccountId: ACCOUNT_ID,
+    createdAt: PROJECT_SUMMARY.createdAt,
+    updatedAt: PROJECT_SUMMARY.updatedAt,
+    myRole: 'owner' as const,
+    memberCount: 1 as const,
+    archivedAt: ARCHIVED_AT,
+  },
+}
+const PERSONAL_RESTORE_MUTATION = {
+  ...PERSONAL_ARCHIVE_MUTATION,
+  project: { ...PERSONAL_ARCHIVE_MUTATION.project, archivedAt: null },
+}
+const PERSONAL_ARCHIVED_LIST = {
+  contractVersion: 'poo205-contract-r4',
+  projects: [PERSONAL_ARCHIVE_MUTATION.project],
+}
+
 /** Committed ENTERPRISE (organization) fence — every project command's precondition. */
 function commitEnterpriseFence(accountId = ACCOUNT_ID): void {
   setRuntimeActiveProductSpace(SPACE_ID, 'enterprise')
@@ -184,6 +223,12 @@ function createHarness() {
 
 interface AdminCalls {
   listProjects: string[]
+  archiveProject: Array<{ orgId: string; projectId: string }>
+  restoreProject: Array<{ orgId: string; projectId: string }>
+  listArchivedProjects: string[]
+  archivePersonalProject: Array<{ spaceId: string; projectId: string }>
+  restorePersonalProject: Array<{ spaceId: string; projectId: string }>
+  listArchivedPersonalProjects: string[]
   createProject: Array<{ orgId: string; command: Record<string, unknown> }>
   updateProject: Array<{ orgId: string; projectId: string; command: Record<string, unknown> }>
   listProjectMembers: Array<{ orgId: string; projectId: string }>
@@ -241,6 +286,33 @@ function recordingAdmin(calls: AdminCalls, overrides: Partial<ProjectMembersAdmi
       calls.listR3 += 1
       return r3Envelope(v1List())
     },
+    // POO-537 (POL-397 archive slice): the archive writes answer the r4
+    // mutation shape; the archived read answers the r4 list (archivedAt
+    // stamped, newest first — the backend's order).
+    archiveProject: async (organizationEnterpriseId: string, projectId: string) => {
+      calls.archiveProject.push({ orgId: organizationEnterpriseId, projectId })
+      return ARCHIVE_MUTATION
+    },
+    restoreProject: async (organizationEnterpriseId: string, projectId: string) => {
+      calls.restoreProject.push({ orgId: organizationEnterpriseId, projectId })
+      return RESTORE_MUTATION
+    },
+    listArchivedProjects: async (organizationEnterpriseId: string) => {
+      calls.listArchivedProjects.push(organizationEnterpriseId)
+      return ARCHIVED_LIST
+    },
+    archivePersonalProject: async (_accountId: string, productSpaceId: string, projectId: string) => {
+      calls.archivePersonalProject.push({ spaceId: productSpaceId, projectId })
+      return PERSONAL_ARCHIVE_MUTATION
+    },
+    restorePersonalProject: async (_accountId: string, productSpaceId: string, projectId: string) => {
+      calls.restorePersonalProject.push({ spaceId: productSpaceId, projectId })
+      return PERSONAL_RESTORE_MUTATION
+    },
+    listArchivedPersonalProjects: async (_accountId: string, productSpaceId: string) => {
+      calls.listArchivedPersonalProjects.push(productSpaceId)
+      return PERSONAL_ARCHIVED_LIST
+    },
     ...overrides,
   } as unknown as ProjectMembersAdmin
 }
@@ -248,6 +320,12 @@ function recordingAdmin(calls: AdminCalls, overrides: Partial<ProjectMembersAdmi
 function emptyCalls(): AdminCalls {
   return {
     listProjects: [],
+    archiveProject: [],
+    restoreProject: [],
+    listArchivedProjects: [],
+    archivePersonalProject: [],
+    restorePersonalProject: [],
+    listArchivedPersonalProjects: [],
     createProject: [],
     updateProject: [],
     listProjectMembers: [],
@@ -284,6 +362,61 @@ describe('channel closure (POO-205 + retained R3)', () => {
     // to RPC_CHANNELS may silently skip the handler/gate layer.
     expect([...PROJECT_MEMBERS_HANDLED_CHANNELS].sort())
       .toEqual(Object.values(RPC_CHANNELS.projectMembers).slice().sort())
+  })
+})
+
+describe('POO-537 — pm:archiveProject / pm:restoreProject / pm:listArchivedProjects', () => {
+  it('archive forwards the re-proved organization id and answers the r4 mutation (no confirmation lives in the channel)', async () => {
+    setProjectMembersAdminForTests(recordingAdmin(emptyCalls()))
+    const { invoke } = createHarness()
+    const response = await invoke(RPC_CHANNELS.projectMembers.ARCHIVE_PROJECT, { ...ORG_SCOPE, projectId: PROJECT_ID })
+    expect(response).toEqual(ARCHIVE_MUTATION)
+    const calls = emptyCalls()
+    setProjectMembersAdminForTests(recordingAdmin(calls))
+    await invoke(RPC_CHANNELS.projectMembers.ARCHIVE_PROJECT, { ...ORG_SCOPE, projectId: PROJECT_ID })
+    expect(calls.archiveProject).toEqual([{ orgId: ORG_ID, projectId: PROJECT_ID }])
+  })
+
+  it('restore forwards the same scope and answers the r4 mutation with the stamp cleared', async () => {
+    const calls = emptyCalls()
+    setProjectMembersAdminForTests(recordingAdmin(calls))
+    const { invoke } = createHarness()
+    const response = await invoke(RPC_CHANNELS.projectMembers.RESTORE_PROJECT, { ...ORG_SCOPE, projectId: PROJECT_ID })
+    expect(response).toEqual(RESTORE_MUTATION)
+    expect(calls.restoreProject).toEqual([{ orgId: ORG_ID, projectId: PROJECT_ID }])
+  })
+
+  it('the archived list forwards the re-proved organization id and answers the stamped rows (newest first, backend order)', async () => {
+    const calls = emptyCalls()
+    setProjectMembersAdminForTests(recordingAdmin(calls))
+    const { invoke } = createHarness()
+    const response = await invoke(RPC_CHANNELS.projectMembers.LIST_ARCHIVED_PROJECTS, { accountId: ORG_SCOPE.accountId, productSpaceId: ORG_SCOPE.productSpaceId, organizationEnterpriseId: ORG_SCOPE.organizationEnterpriseId })
+    expect(response).toEqual(ARCHIVED_LIST)
+    expect(calls.listArchivedProjects).toEqual([ORG_ID])
+  })
+
+  it('the PERSONAL branch (owner = the account, C10): archive/restore/list ride the personal scope', async () => {
+    commitPersonalFence()
+    const calls = emptyCalls()
+    setProjectMembersAdminForTests(recordingAdmin(calls))
+    const { invoke } = createHarness()
+    const archiveScope = { accountId: ACCOUNT_ID, productSpaceId: PERSONAL_SPACE_ID, projectId: PROJECT_ID }
+    expect(await invoke(RPC_CHANNELS.projectMembers.ARCHIVE_PROJECT, archiveScope)).toEqual(PERSONAL_ARCHIVE_MUTATION)
+    expect(await invoke(RPC_CHANNELS.projectMembers.RESTORE_PROJECT, archiveScope)).toEqual(PERSONAL_RESTORE_MUTATION)
+    expect(await invoke(RPC_CHANNELS.projectMembers.LIST_ARCHIVED_PROJECTS, {
+      accountId: ACCOUNT_ID,
+      productSpaceId: PERSONAL_SPACE_ID,
+    })).toEqual(PERSONAL_ARCHIVED_LIST)
+    expect(calls.archivePersonalProject).toEqual([{ spaceId: PERSONAL_SPACE_ID, projectId: PROJECT_ID }])
+    expect(calls.restorePersonalProject).toEqual([{ spaceId: PERSONAL_SPACE_ID, projectId: PROJECT_ID }])
+    expect(calls.listArchivedPersonalProjects).toEqual([PERSONAL_SPACE_ID])
+  })
+
+  it('an uncommitted fence is refused (the fence gate stays in front of the archive write)', async () => {
+    setRuntimeActiveProductSpace(null)
+    setProjectMembersAdminForTests(recordingAdmin(emptyCalls()))
+    const { invoke } = createHarness()
+    await expect(invoke(RPC_CHANNELS.projectMembers.ARCHIVE_PROJECT, { ...ORG_SCOPE, projectId: PROJECT_ID })).rejects.toThrow()
   })
 })
 

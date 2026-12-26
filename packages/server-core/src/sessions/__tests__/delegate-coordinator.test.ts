@@ -8,7 +8,7 @@ import { describe, expect, it } from 'bun:test';
 import { createDelegateCoordinator, type DelegateCoordinatorDeps, type WorkerRunOutcome } from '../delegate-coordinator.ts';
 import type { DelegateLogEntry } from '@polo-ai/shared/agent/delegate/log';
 import { DELEGATE_RUNTIME_DEFAULTS, type DelegateRuntimeParams } from '@polo-ai/shared/agent/delegate/runtime-params';
-import type { DelegateStatus } from '@polo-ai/shared/agent/delegate/contract';
+import type { DelegateStatus, DelegateToolResult } from '@polo-ai/shared/agent/delegate/contract';
 import type { ResolvedDelegatePolicy } from '@polo-ai/shared/admin/delegate-policy';
 
 function makeHarness(overrides?: {
@@ -493,3 +493,77 @@ describe('排队超时不提前唤醒（中项 13 / P6）', () => {
     if (q2Result.ok) expect(q2Result.result.status).toBe('completed');
   }, 15_000);
 });
+
+// ---------------------------------------------------------------------------
+// POO-534（FR-16，三轮顺手 2）：批次数量核对提示——
+//  - 全交回（全部 completed）→ 无提示（冗余总结是噪音）;
+//  - 缺 1 份（只派了 2/3）→ 提示**列出缺哪份**＋补派尾句;
+//  - 部分交回部分在途（无缺失无未完成）→ 措辞不带补派尾句（与
+//    "still running" 不矛盾）。
+// ---------------------------------------------------------------------------
+
+describe('FR-16 批次数量核对提示（三轮）', () => {
+  const BATCH_CTX = { ...CTX, batchId: 'batch-fr16' };
+
+  it('全交回：三份全部 completed → 交回 notes 不带批次提示', async () => {
+    const h = makeHarness();
+    const coordinator = createDelegateCoordinator(h.deps);
+    const first = coordinator.dispatch(input({ item: { batchId: 'b1', index: 1, total: 3 } }), BATCH_CTX);
+    const second = coordinator.dispatch(input({ item: { batchId: 'b1', index: 2, total: 3 } }), BATCH_CTX);
+    const third = coordinator.dispatch(input({ item: { batchId: 'b1', index: 3, total: 3 } }), BATCH_CTX);
+    await sleep(20); // runIds land on a microtask after dispatch's first await
+    for (const runId of h.runIds) h.completeRun(runId, { status: 'completed', text: 'done' });
+    const result1 = await first as Extract<DelegateToolResult, { ok: true }>;
+    const result2 = await second as Extract<DelegateToolResult, { ok: true }>;
+    const result3 = await third as Extract<DelegateToolResult, { ok: true }>;
+    // 中间结算（2、3 尚未落账的时刻）允许带 progress 注记——但**绝不带补派
+    // 尾句**（无缺失无未完成，"still running" 与补派指引矛盾就是本轮修的）。
+    for (const result of [result1, result2, result3]) {
+      expect(result.result.notes ?? '').not.toContain('Dispatch the missing/not-completed items');
+    }
+    // 全部结算完的**最后一次**交回不再追加（无提示口径）。
+    expect(result3.result.notes ?? '').not.toContain('completeness check');
+  });
+
+  it('缺 1 份：只派 2/3 → 提示列出 never dispatched 的那份＋补派尾句', async () => {
+    const h = makeHarness();
+    const coordinator = createDelegateCoordinator(h.deps);
+    const first = coordinator.dispatch(input({ item: { batchId: 'b2', index: 1, total: 3 } }), BATCH_CTX);
+    const second = coordinator.dispatch(input({ item: { batchId: 'b2', index: 2, total: 3 } }), BATCH_CTX);
+    await sleep(20);
+    expect(h.runIds.length).toBe(2);
+    h.completeRun(h.runIds[0]!, { status: 'completed', text: 'done 1' });
+    h.completeRun(h.runIds[1]!, { status: 'completed', text: 'done 2' });
+    const result2 = await second as Extract<DelegateToolResult, { ok: true }>;
+    const note = result2.result.notes ?? '';
+    expect(note).toContain('completeness check');
+    expect(note).toContain('2 of 3 items completed');
+    expect(note).toContain('never dispatched: 3');
+    expect(note).toContain('Dispatch the missing/not-completed items');
+  });
+
+  it('部分交回部分在途：无缺失无未完成 → 提及 still running 但不带补派尾句（措辞不矛盾）', async () => {
+    const h = makeHarness();
+    const coordinator = createDelegateCoordinator(h.deps);
+    const first = coordinator.dispatch(input({ item: { batchId: 'b3', index: 1, total: 3 } }), BATCH_CTX);
+    const second = coordinator.dispatch(input({ item: { batchId: 'b3', index: 2, total: 3 } }), BATCH_CTX);
+    const third = coordinator.dispatch(input({ item: { batchId: 'b3', index: 3, total: 3 } }), BATCH_CTX);
+    await sleep(20);
+    expect(h.runIds.length).toBe(3);
+    h.completeRun(h.runIds[0]!, { status: 'completed', text: 'done 1' });
+    const result1 = await first as Extract<DelegateToolResult, { ok: true }>;
+    expect(result1.result.notes ?? '').toContain('completeness check');
+    expect(result1.result.notes).toContain('1 of 3 items completed');
+    expect(result1.result.notes).toContain('still running');
+    expect(result1.result.notes ?? '').not.toContain('never dispatched');
+    expect(result1.result.notes ?? '').not.toContain('Dispatch the missing/not-completed items');
+    h.completeRun(h.runIds[1]!, { status: 'completed', text: 'done 2' });
+    h.completeRun(h.runIds[2]!, { status: 'completed', text: 'done 3' });
+    const result2 = await second as Extract<DelegateToolResult, { ok: true }>;
+    const result3 = await third as Extract<DelegateToolResult, { ok: true }>;
+    // 中间结算可带 progress 注记，但绝不带补派尾句（无缺失无未完成）。
+    expect(result2.result.notes ?? '').not.toContain('Dispatch the missing/not-completed items');
+    // 最后一份的结算不再追加（无提示口径）。
+    expect(result3.result.notes ?? '').not.toContain('completeness check');
+  });
+})

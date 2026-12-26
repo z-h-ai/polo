@@ -29,7 +29,7 @@ import { createPoloRetrySettingsManager } from './retry-policy.ts';
 import { createOutputLimitPolicy, installOutputLimitStream, type OutputLimitHooks, type OutputLimitPolicy } from './turn-runtime/output-limit.ts';
 import { DEFAULT_COMPACTION_RESERVE_TOKENS, createCompactionChain, runCompactionWithDeadline } from './turn-runtime/compaction.ts';
 import { CONTINUATION_LIMITS, zeroAutoCounters } from './turn-runtime/turn-state-machine.ts';
-import { createTurnRuntime, type TurnRuntime, type TurnRuntimePlanDeps } from './turn-runtime/turn-runtime.ts';
+import { createTurnRuntime, type TurnRuntime, type TurnRuntimePlanDeps, type TurnRuntimePreDeliverDeps } from './turn-runtime/turn-runtime.ts';
 import { createToolTruncationGate, type ToolTruncationGate } from './turn-runtime/tool-truncation.ts';
 import { INCOMPLETE_TOOL_ARGS_RESULT } from './turn-runtime/reminders.ts';
 import { resolveTurnRuntimeParams } from './turn-runtime/params.ts';
@@ -81,6 +81,10 @@ import { ProxyToolRegistry } from './proxy-tool-registry.ts';
 // POO-533 换脑底座：worker 侧脑子运行器（自建工具层、独立在途表，H5/H6/H7/H8）。
 import { DelegateRunner } from './delegate-run.ts';
 import { DELEGATE_PROJECT_CONTEXT_TOOLS, DELEGATE_CONNECTOR_TOOLS } from '../../shared/src/agent/delegate/toolset.ts';
+import { BATCH_DELEGATE_NUDGE_TEXT, judgeBatchDelegateNudge } from '../../shared/src/agent/delegate/batch-nudge.ts';
+import { resolveDelegateRuntimeParams } from '../../shared/src/agent/delegate/runtime-params.ts';
+import { createTurnOutputState, noteSuccessfulRead, noteSuccessfulWrite, substantialOutputMet, type TurnOutputState } from '../../shared/src/agent/delegate/turn-output.ts';
+import { unwrapUseToolInvocation } from '@polo-ai/session-tools-core';
 import {
   buildCustomEndpointModelDef,
   normalizeCustomEndpointModelEntry,
@@ -242,6 +246,15 @@ type InboundMessage =
   | { type: 'delegate_run'; id: string; parentToolUseId: string; canonicalTurnId: string; request: import('../../shared/src/agent/delegate/contract.ts').DelegateRunRequest }
   | { type: 'delegate_cancel'; id: string }
   | { type: 'delegate_tool_response'; requestId: string; result: { content: string; isError: boolean } }
+  | {
+      /** POO-534: the main process' answer to one `polo_pre_deliver_verify` request. */
+      type: 'pre_deliver_verify_response';
+      requestId: string;
+      ok: boolean;
+      /** ok=true: `{ overall: 'passed'|'failed', issues?: [{kind, detail, sources?}] }` (plan §3.6). */
+      verdict?: unknown;
+      error?: string;
+    }
   | { type: 'shutdown' };
 
 /** Proxy tool definition from main process */
@@ -513,6 +526,145 @@ function planRuntimeDeps(turnId: string): TurnRuntimePlanDeps {
     emitFinalSnapshot: tid => {
       const record = store.getRecord();
       if (record) emitPlanUpdate(record, undefined, tid);
+    },
+  };
+}
+
+/**
+ * POO-534 (plan §3.6) — the main process' answers to `polo_pre_deliver_verify`
+ * requests. Same resolver-table discipline as `pendingPlanVerifies`:
+ * registration BEFORE the request goes on the wire, `preDeliverVerifyAbandoned`
+ * drops the entry, and a late `pre_deliver_verify_response` without a pending
+ * request is dropped.
+ */
+const pendingPreDeliverVerifies = new Map<string, (response: { ok: boolean; verdict?: unknown; error?: string }) => void>();
+
+// ============================================================
+// POO-534 — the per-turn output tracking (够分量门槛) and the 出场① nudge
+// observation. ONE module-level tracker, reset at every turn admission; the
+// tool wrapper (wrapSingleTool — EVERY tool, builtin and proxy alike, runs
+// through it) feeds it.
+// ============================================================
+
+/** POO-534: the per-turn tracker state comes from the SHARED pure accounting (turn-output.ts — the same口径 the tests drive). */
+let turnTracking: TurnOutputState = createTurnOutputState();
+
+/** Turn admission / teardown resets the tracker — stale turns never leak in. */
+function resetTurnOutputTracking(): void {
+  turnTracking = createTurnOutputState();
+}
+
+/**
+ * POO-534 阻塞 1 修正: Pi session tools register as `mcp__session__<name>`
+ * (session-tool-defs.ts adds the prefix the Pi SDK expects), so BARE-name
+ * comparisons (`=== 'delegate'`) never matched — the whole 出场① /
+ * threshold tracking was dead code on the Pi channel. Strip the prefix
+ * first; a `use_tool` dispatch is unwrapped to the INNER tool (its args are
+ * `{ name, arguments }`).
+ */
+function bareObservedToolName(toolName: string): string {
+  return toolName.replace(/^(mcp__session__|session__)/, '');
+}
+
+/**
+ * Record one tool observation into the per-turn tracker (called for EVERY
+ * executed tool result, error or not). The write/read byte·path accounting
+ * lives in the SHARED pure module (turn-output.ts):
+ *  - written bytes = THIS turn's actually-written content (Write.content /
+ *    Edit new_string), NOT the on-disk size — a one-line edit of a ≥4KB
+ *    file stays below the threshold (NP-16); files produced by Bash etc.
+ *    carry no content bytes and are NOT counted (known limitation, left to
+ *    acceptance observation);
+ *  - read paths = SUCCESSFUL `Read` calls only (directory tools' arguments
+ *    do not count — 阻塞 1/建议 13 口径), strings normalized;
+ *  - `delegate` marks on ANY outcome, `generate_app` on success only.
+ */
+function noteTurnToolObservation(sdkToolName: string, inputObj: Record<string, unknown>, isError: boolean): void {
+  const bareName = bareObservedToolName(sdkToolName);
+  if (bareName === 'use_tool') {
+    // A use_tool dispatch: observe the INNER tool with its unwrapped args.
+    const unwrapped = unwrapUseToolInvocation(inputObj, bare => true);
+    if (unwrapped.ok) {
+      noteTurnToolObservation(bareObservedToolName(unwrapped.bareName), unwrapped.args, isError);
+    }
+    return;
+  }
+  if (bareName === 'delegate') {
+    turnTracking.delegateCalled = true;
+    return;
+  }
+  if (bareName === 'generate_app') {
+    if (!isError) turnTracking.generateAppCalled = true;
+    return;
+  }
+  if (isError) return;
+  noteSuccessfulWrite(turnTracking, bareName, inputObj);
+  noteSuccessfulRead(turnTracking, bareName, inputObj);
+}
+
+/** Whether the delegate tool is REALLY registered this session (the Pi session set carries the `mcp__session__` prefix). */
+function delegateRegisteredForSession(): boolean {
+  return proxyToolRegistry.sessionToolNames.includes(`mcp__session__delegate`);
+}
+
+/**
+ * The 出场① nudge (plan §3.6): evaluated on a SUCCESSFUL read result —
+ * the moment the model has demonstrated batch reading. All judgment inputs
+ * come from THIS turn's tracker; fires at most once per turn (alreadyNudged),
+ * never after a `delegate` call, never without the tool REALLY registered
+ * (阻塞 1: the registered name carries the session prefix).
+ */
+function maybeBatchDelegateNudge(sdkToolName: string): string | undefined {
+  if (bareObservedToolName(sdkToolName) !== 'Read') return undefined;
+  const shouldNudge = judgeBatchDelegateNudge({
+    distinctReadPaths: turnTracking.readPaths.size,
+    delegateCalled: turnTracking.delegateCalled,
+    delegateAvailable: delegateRegisteredForSession(),
+    batchThreshold: resolveDelegateRuntimeParams().batchThreshold,
+    alreadyNudged: turnTracking.batchNudged,
+  });
+  if (!shouldNudge) return undefined;
+  turnTracking.batchNudged = true;
+  debugLog(`batch-delegate-nudge: ${turnTracking.readPaths.size} distinct read paths this turn — appending the 出场① hint`);
+  return BATCH_DELEGATE_NUDGE_TEXT;
+}
+
+/**
+ * POO-534 — the turn runtime's pre-delivery surface, wired to the tracker and
+ * the `pre_deliver_verify` wire (the exact surface session-server passes to
+ * createTurnRuntime). The substantial-output threshold reads the SHARED
+ * DELEGATE_RUNTIME parameter table (`substantialOutputMinBytes`; the sum of
+ * this turn's written/modified files, or `generate_app` was called).
+ */
+function preDeliverRuntimeDeps(turnId: string): TurnRuntimePreDeliverDeps {
+  return {
+    preDeliverActive: () => {
+      if (!TURN_RUNTIME_FLAGS.preDeliverCheck) return false;
+      // 阻塞 2 修正口径: THIS turn's actually-written content bytes (see
+      // turn-output.ts), not the on-disk file size.
+      return substantialOutputMet(turnTracking, resolveDelegateRuntimeParams().substantialOutputMinBytes);
+    },
+    writtenPaths: () => [...turnTracking.writtenPaths],
+    preDeliverVerify: (requestId, payload) => new Promise<{ ok: boolean; verdict?: unknown; error?: string }>(resolve => {
+      pendingPreDeliverVerifies.set(requestId, resolve);
+      send({
+        type: 'event',
+        canonicalTurnId: turnId,
+        event: {
+          type: 'polo_pre_deliver_verify',
+          requestId,
+          writtenPaths: payload.writtenPaths,
+          ...(payload.replyExcerpt ? { replyExcerpt: payload.replyExcerpt } : {}),
+          waitMs: payload.waitMs,
+        } as unknown as OutboundAgentEvent,
+      });
+    }),
+    preDeliverVerifyAbandoned: requestId => {
+      const resolver = pendingPreDeliverVerifies.get(requestId);
+      if (resolver) {
+        pendingPreDeliverVerifies.delete(requestId);
+        resolver({ ok: false, error: 'pre-deliver verification wait abandoned' });
+      }
     },
   };
 }
@@ -1344,6 +1496,14 @@ function wrapSingleTool(tool: ToolDefinition<any, any>): ToolDefinition<any, any
       throw error;
     }
 
+    // POO-534: feed the per-turn output tracker (written/read paths,
+    // delegate & generate_app marks) — observation only, the result is
+    // untouched here. Runs for EVERY tool result, all execution policies.
+    {
+      const detailsForTracking = result.details as { isError?: unknown } | null | undefined;
+      noteTurnToolObservation(sdkToolName, inputObj, detailsForTracking?.isError === true);
+    }
+
     // --- Post-execute: large response summarization ---
 
     const resultText = result.content
@@ -1417,6 +1577,20 @@ function wrapSingleTool(tool: ToolDefinition<any, any>): ToolDefinition<any, any
           };
         }
       }
+    }
+
+    // POO-534 出场① (plan §3.6): one FIXED hint appended to a SUCCESSFUL
+    // read-tool result when this turn crosses the batch threshold — the same
+    // wrapper-append surface `buildSystemPermissionHint` uses (output is
+    // never rewritten; one appended text item at the very end). Gated by the
+    // shared pure judgment (threshold from DELEGATE_RUNTIME; never fires
+    // without the delegate tool or after a delegate call; once per turn).
+    const batchNudge = maybeBatchDelegateNudge(sdkToolName);
+    if (batchNudge) {
+      return {
+        content: [...result.content, { type: 'text', text: batchNudge }],
+        details: result.details,
+      };
     }
 
     return result;
@@ -2088,6 +2262,9 @@ async function handleAdmittedPrompt(msg: Extract<InboundMessage, { type: 'prompt
   // "unset" (no filtering), the same state pre-U2a turns ran in.
   applyPromptActiveSessionTools(msg.activeSessionTools, proxyToolRegistry.sessionToolNames);
   currentUserMessage = msg.message;
+  // POO-534: a fresh turn starts with an empty output tracker (written paths,
+  // read paths, delegate/generate_app marks, the once-per-turn nudge).
+  resetTurnOutputTracking();
   // POO-481 (plan §4): turn admission begins the plan turn — adopt the main
   // process' `prompt.plan` record (if any) and note whether THIS turn may
   // auto-continue from the list. Absent field → continuation=false (plan §11:
@@ -2147,6 +2324,11 @@ async function handleAdmittedPrompt(msg: Extract<InboundMessage, { type: 'prompt
       // hold gate, the terminal-exit judgment, the per-segment budget and the
       // verification wire all read the worker plan store through it.
       plan: planRuntimeDeps(msg.canonicalTurnId),
+      // POO-534 (plan §3.6): the pre-delivery check surface — the hold gate's
+      // substantial-output threshold, the written-path payload and the
+      // `pre_deliver_verify` wire all read the per-turn tracker through it.
+      // Inert under TURN_RUNTIME_FLAGS.preDeliverCheck === false.
+      preDeliver: preDeliverRuntimeDeps(msg.canonicalTurnId),
       debug: turnRuntimeDebugLog,
     });
     activeTurnRuntime = runtime;
@@ -2273,6 +2455,12 @@ function releasePendingWaitsForAbort(): void {
   // and is dropped — parking is impossible because the runtime never awaits
   // this promise past finish() (the abort wake / deadline settle it).
   pendingPlanVerifies.clear();
+  // POO-534: the pre-delivery wait follows the same discipline — cleared
+  // WITHOUT resolving; the runtime's abort wake (verifyAbortWake, shared
+  // single slot) settles the wait as 'abort' and drops the entry through
+  // preDeliverVerifyAbandoned. A late response hits the "no pending request"
+  // drop.
+  pendingPreDeliverVerifies.clear();
   prefetchCache.clear();
 }
 
@@ -2971,6 +3159,21 @@ async function processMessage(msg: InboundMessage): Promise<void> {
         debugLog(`plan_verify_response ${msg.requestId} resolved (ok=${msg.ok})`);
       } else {
         debugLog(`plan_verify_response ${msg.requestId} has no pending request — dropped`);
+      }
+      break;
+    }
+
+    case 'pre_deliver_verify_response': {
+      // POO-534 (plan §3.6): the main process' answer to a
+      // `polo_pre_deliver_verify` request. Same discipline as the plan table:
+      // a response without a pending request is logged and dropped.
+      const preDeliverResolver = pendingPreDeliverVerifies.get(msg.requestId);
+      if (preDeliverResolver) {
+        pendingPreDeliverVerifies.delete(msg.requestId);
+        preDeliverResolver({ ok: msg.ok, ...(msg.verdict !== undefined ? { verdict: msg.verdict } : {}), ...(msg.error !== undefined ? { error: msg.error } : {}) });
+        debugLog(`pre_deliver_verify_response ${msg.requestId} resolved (ok=${msg.ok})`);
+      } else {
+        debugLog(`pre_deliver_verify_response ${msg.requestId} has no pending request — dropped`);
       }
       break;
     }

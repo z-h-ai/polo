@@ -84,6 +84,18 @@ export interface DelegateDispatchContext {
    * 由协调器按回合生成。
    */
   batchId?: string;
+  /**
+   * POO-534：内部记录的种类。缺省 'delegate'（模型发起的换脑）；出场② 的
+   * 核对脑子（主进程编排派发，无模型工具调用）传 'pre_deliver_check'——
+   * delegate-log.jsonl 的 kind 字段与 UI 投影的「核对」徽标（合成父条目的
+   * toolInput.kind，由调用方直写）都靠它区分。
+   */
+  logKind?: 'delegate' | 'pre_deliver_check';
+  /**
+   * POO-534：调用方指定的 runId（出场② 的编排要能在超时/中止时
+   * cancel 这个在途核对脑子）。缺省由协调器生成。
+   */
+  runId?: string;
 }
 
 export interface DelegateCoordinatorDeps {
@@ -130,8 +142,9 @@ export interface DelegateCoordinator {
    * 的 delegate 一律拒（审查中项 14）。
    */
   handleToolRequest(req: { delegateId: string; requestId: string; toolName: string; args: Record<string, unknown> }, ctx: DelegateDispatchContext): Promise<{ content: string; isError: boolean }>;
-  /** 取消一个在途脑子（cancel reason 只进内部记录）。排队中的也取消。 */
-  cancel(runId: string, reason: string): void;
+  /** 取消一个在途脑子（cancel reason 只进内部记录；code 区分 run_timeout
+   *  与用户取消——建议 14：超时核对脑子记 run_timeout）。排队中的也取消。 */
+  cancel(runId: string, reason: string, code?: 'cancelled_by_user' | 'run_timeout'): void;
   /** 取消全部在途与排队中的脑子（用户停止 / 关窗 / 断网等出口）。 */
   cancelAll(reason: string): void;
   /** worker 崩溃：在途与排队中的派发全部按失败结算（FR-14、阻塞 7）。 */
@@ -144,6 +157,14 @@ export interface DelegateCoordinator {
   policy(): ResolvedDelegatePolicy | undefined;
   /** 在途数量（并发占用）。 */
   inFlightCount(): number;
+  /**
+   * POO-534：出场② 的花费闸预判（FR-18 / R2——核对保留一次的
+   * isPreDeliverCheck 语义）。不占用、不记账，只读判定；权威复判仍在
+   * dispatch 拿到槽位之后（logKind 'pre_deliver_check' 的派发走同一闸）。
+   */
+  checkBudgetGate(): { allowed: true } | { allowed: false; message: string };
+  /** POO-534：直写一条内部记录（核对话确行 / 跳过行——append-only）。 */
+  appendLogEntry(entry: DelegateLogEntry): void;
 }
 
 /** 终审 4：已结算 run 的登记（run + 已落盘日志条目，供迟到用量回写）。 */
@@ -160,6 +181,8 @@ interface PendingRun {
   tier: DelegateTier;
   tierResolved: string;
   upgrade: boolean;
+  /** POO-534：内部记录的种类（模型发起 = 'delegate'；编排派发的核对脑子 = 'pre_deliver_check'）。 */
+  logKind: 'delegate' | 'pre_deliver_check';
   title?: string;
   taskSummary: string;
   modelRequested?: string;
@@ -173,6 +196,13 @@ interface PendingRun {
   settled: boolean;
   resolve: (result: DelegateToolResult) => void;
   timeoutTimer: ReturnType<typeof setTimeout> | null;
+}
+
+/** POO-534（FR-16）：一个批次的记账——每个 index 的派发与收场，供数量核对。 */
+interface BatchTracking {
+  total: number;
+  /** index → 派发/收场状态（registered at DISPATCH；settled+completed at settle）。 */
+  items: Map<number, { dispatched: boolean; settled: boolean; completed: boolean; label?: string }>;
 }
 
 /** 排队中的派发（阻塞 7：排队者必须在取消/崩溃范围内）。 */
@@ -191,6 +221,8 @@ interface QueuedDispatch {
     taskSummary: string;
     tierResolved: string;
     upgrade: boolean;
+    /** POO-534：内部记录的种类（见 DelegateDispatchContext.logKind）。 */
+    logKind: 'delegate' | 'pre_deliver_check';
     batchId?: string;
     item?: { index: number; total: number; label?: string };
     modelRequested?: string;
@@ -219,6 +251,8 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
   let turnInvalidated = false;
   /** 主人本轮真实花费的活读（SessionManager 注入；缺省恒 0）。 */
   let readMainSpendSoFar: (() => number) | null = null;
+  /** POO-534（FR-16）：批次记账——键为 batchId（缺省归入 'unbatched'）。 */
+  const batches = new Map<string, BatchTracking>();
 
   /**
    * Synchronous slot RESERVATION (a placeholder inFlight entry keyed by the
@@ -374,9 +408,13 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
     }
     try {
       const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      // 建议 10: a reply that is ONLY a bare object (e.g. the pre-delivery
+      // checker's verdict JSON — no `conclusion` field at all) keeps its RAW
+      // text as the conclusion; collapsing it to `parsed.summary` would
+      // destroy the verdict the caller needs to parse.
       const conclusion = typeof parsed.conclusion === 'string'
         ? parsed.conclusion
-        : typeof parsed.summary === 'string' ? parsed.summary : trimmed;
+        : trimmed;
       const evidenceRaw = Array.isArray(parsed.evidence) ? parsed.evidence : [];
       const evidence = evidenceRaw
         .filter((e): e is Record<string, unknown> => typeof e === 'object' && e !== null && typeof (e as Record<string, unknown>).source === 'string')
@@ -458,7 +496,7 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
    *   回合初 maxConcurrent 个并发同时通过（P9/P10）；单消息大批量（P4）靠
    *   「拿到槽位后复判」拦截——先到先得闸门，随真实用量累积收紧。
    */
-  function judgeTurnBudget(tier: DelegateTier): { allowed: true } | { allowed: false; message: string } {
+  function judgeTurnBudget(tier: DelegateTier, isPreDeliverCheck = false): { allowed: true } | { allowed: false; message: string } {
     deps.budget.inFlightCount = inFlight.size;
     // 中 4（审查）：主人花费 = 本轮主人 token 用量增量 × 策略单价（积分，
     // 与脑子的积分口径同单位；网关自定义端点的 costUsd 恒 0，不能用作
@@ -473,7 +511,45 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
       policy: deps.policy,
       params,
       tier,
+      isPreDeliverCheck,
     });
+  }
+
+  /**
+   * POO-534（FR-16，建议 11 修正口径）：批次数量核对——按批次比对**已交回/
+   * 已取消/在途/从未派发**：缺失（从未派发，例如花费闸拒绝）或未完成即在
+   * 本次交回的 notes 里提示，不再等「全部结算」——「派了 1/3 就收手」也
+   * 提示。补派受花费闸约束，由主人决定，系统只提示。
+   */
+  function batchCompletenessNote(batchId: string): string | undefined {
+    const batch = batches.get(batchId);
+    if (!batch) return undefined;
+    const completed: string[] = [];
+    const failedOrCancelled: string[] = [];
+    const pending: string[] = [];
+    const missing: string[] = [];
+    for (let index = 1; index <= batch.total; index++) {
+      const item = batch.items.get(index);
+      const label = item?.label ? ` (${item.label})` : '';
+      if (!item || !item.dispatched) missing.push(`${index}${label}`);
+      else if (!item.settled) pending.push(`${index}${label}`);
+      else if (item.completed) completed.push(`${index}${label}`);
+      else failedOrCancelled.push(`${index}${label}`);
+    }
+    // 三轮顺手 2：全交回 → 无提示（master 看得到每份结果，冗余总结是噪音）；
+    // 只有在途（无缺失、无未完成）→ 措辞**不带**补派尾句（与「still running」
+    // 矛盾的话不会出现）；确有缺失或未完成 → 带补派尾句。
+    if (missing.length === 0 && failedOrCancelled.length === 0 && pending.length === 0) {
+      return undefined;
+    }
+    const parts: string[] = [`${completed.length} of ${batch.total} items completed`];
+    if (failedOrCancelled.length > 0) parts.push(`not completed: ${failedOrCancelled.join(', ')}`);
+    if (pending.length > 0) parts.push(`still running: ${pending.join(', ')}`);
+    if (missing.length > 0) parts.push(`never dispatched: ${missing.join(', ')}`);
+    const tail = missing.length > 0 || failedOrCancelled.length > 0
+      ? ' Dispatch the missing/not-completed items with the delegate tool (the item field; the per-turn budget gate may refuse) or do them yourself.'
+      : '';
+    return `Batch ${batchId} completeness check: ${parts.join('; ')}.${tail}`;
   }
 
   /**
@@ -514,7 +590,7 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
       sessionId: extra.sessionId ?? run.sessionId,
       parentToolUseId: run.parentToolUseId,
       turnId: run.turnId,
-      kind: 'delegate',
+      kind: run.logKind,
       ...(run.title !== undefined ? { title: run.title } : {}),
       taskSummary: run.taskSummary,
       tierRequested: run.tier,
@@ -538,6 +614,25 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
     };
     deps.appendLog(entry);
     deps.emitDiagEvent?.({ status: 'settled', tier: run.tierResolved, ...(extra.failure ? { code: extra.failure.code } : {}) });
+    // POO-534（FR-16，建议 11）：本次结算入账；批次存在缺失（从未派发）
+    // 或未完成项时即把数量核对结论追加进这次交回的 notes——不再要求全部
+    // 结算（「派了 1/3 就收手」也提示）。
+    if (run.batchId && run.item) {
+      const batch = batches.get(run.batchId) ?? { total: run.item.total, items: new Map() };
+      if (!batches.has(run.batchId)) batches.set(run.batchId, batch);
+      batch.items.set(run.item.index, {
+        dispatched: true,
+        settled: true,
+        completed: result.ok && result.result.status === 'completed',
+        ...(run.item.label !== undefined ? { label: run.item.label } : {}),
+      });
+      if (result.ok) {
+        const note = batchCompletenessNote(run.batchId);
+        if (note) {
+          result.result.notes = result.result.notes ? `${result.result.notes} ${note}` : note;
+        }
+      }
+    }
     // 阻塞 8：登记已结算的 run——迟到的 delegate_result（用量在结算后才到）
     // 仍要补记账。保留到进程尾（键数量有限：每回合至多几十个）。
     // 终审 4：连同已落盘的日志条目一起保留，迟到用量回写为关联修正记录。
@@ -574,7 +669,7 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
       sessionId: entry.meta.sessionId,
       turnId: entry.meta.turnId,
       parentToolUseId: entry.meta.parentToolUseId,
-      kind: 'delegate',
+      kind: entry.meta.logKind,
       ...(entry.meta.title !== undefined ? { title: entry.meta.title } : {}),
       taskSummary: entry.meta.taskSummary,
       tierRequested: entry.meta.tier,
@@ -595,21 +690,24 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
     deps.emitDiagEvent?.({ status: 'settled', code: failure.code });
   }
 
-  function settleCancelled(run: PendingRun, reason: string): void {
+  function settleCancelled(run: PendingRun, reason: string, code: 'cancelled_by_user' | 'run_timeout' = 'cancelled_by_user'): void {
     if (run.settled) return;
     try { run.controller.abort(); } catch { /* already aborted */ }
+    // 建议 14: a deadline-driven cancel settles as timed_out/run_timeout —
+    // the delegate-log records the REAL cause, never a user cancellation.
+    const status: DelegateStatus = code === 'run_timeout' ? 'timed_out' : 'cancelled';
     const result: DelegateToolResult = {
       ok: true,
       result: {
-        status: 'cancelled',
+        status,
         progress: { done: 0, total: run.total },
         conclusion: '',
         evidence: [],
         uncertain: [],
-        failure: { code: 'cancelled_by_user' as const, message: `Delegate cancelled: ${reason}` },
+        failure: { code, message: code === 'run_timeout' ? `Delegate run exceeded its deadline: ${reason}` : `Delegate cancelled: ${reason}` },
       },
     };
-    settleRun(run, result, { failure: { code: 'cancelled_by_user', message: reason } });
+    settleRun(run, result, { failure: { code, message: reason } });
   }
 
   return {
@@ -630,6 +728,9 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
         };
       }
       const input = parsed.input as DelegateToolInput;
+      // POO-534：编排派发的核对脑子带 logKind 'pre_deliver_check'（内部
+      // 记录的 kind 与花费闸的「核对保留一次」语义都靠它）。
+      const logKind = ctx.logKind ?? 'delegate';
 
       // 2. 批次上限（BD-12）。
       if (input.item && (input.item.total > params.maxItemsPerBatch || input.item.index > input.item.total)) {
@@ -655,8 +756,9 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
       }
 
       // 4. 花费闸——快速前置检查（排队前的廉价拒绝；权威判定在拿到槽位
-      // 之后，见下）。R2：触发后批量拒绝；核对保留在 pre-deliver 编排层。
-      const earlyGate = judgeTurnBudget(resolution.tier);
+      // 之后，见下）。R2：触发后批量拒绝；核对保留在 pre-deliver 编排层
+      // （核对派发走 isPreDeliverCheck 语义：已有花费仍在限内时放行）。
+      const earlyGate = judgeTurnBudget(resolution.tier, logKind === 'pre_deliver_check');
       if (!earlyGate.allowed) {
         deps.emitDiagEvent?.({ status: 'rejected', tier: resolution.tier, code: 'budget_exceeded' });
         return {
@@ -667,13 +769,14 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
 
       // 5. 排队（FR-21：上限只在协调器；SDK 不限流）。同步占位，见
       // reserveSlot。排队者已登记进 queued（阻塞 7 的取消/崩溃范围）。
-      const runId = `delegate-${startedAt}-${Math.random().toString(36).slice(2, 8)}`;
+      const runId = ctx.runId ?? `delegate-${startedAt}-${Math.random().toString(36).slice(2, 8)}`;
       const queuedMeta: QueuedDispatch['meta'] = {
         sessionId: ctx.sessionId,
         turnId: ctx.turnId,
         parentToolUseId: ctx.parentToolUseId,
         tier: resolution.tier,
         total: input.item?.total ?? 1,
+        logKind,
         ...(input.title !== undefined ? { title: input.title } : {}),
         taskSummary: summarizeForLog(input.task, DELEGATE_TASK_SUMMARY_CHARS),
         tierResolved: resolution.tier,
@@ -700,7 +803,7 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
           sessionId: queuedMeta.sessionId,
           turnId: queuedMeta.turnId,
           parentToolUseId: queuedMeta.parentToolUseId,
-          kind: 'delegate',
+          kind: queuedMeta.logKind,
           ...(queuedMeta.title !== undefined ? { title: queuedMeta.title } : {}),
           taskSummary: queuedMeta.taskSummary,
           tierRequested: queuedMeta.tier,
@@ -739,6 +842,7 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
           tier: resolution.tier,
           tierResolved: resolution.tier,
           upgrade: resolution.upgrade,
+          logKind,
           ...(input.title !== undefined ? { title: input.title } : {}),
           taskSummary: summarizeForLog(input.task, DELEGATE_TASK_SUMMARY_CHARS),
           ...(input.model !== undefined ? { modelRequested: input.model } : {}),
@@ -787,6 +891,7 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
         tier: resolution.tier,
         tierResolved: resolution.tier,
         upgrade: resolution.upgrade,
+        logKind,
         ...(input.title !== undefined ? { title: input.title } : {}),
         taskSummary: summarizeForLog(input.task, DELEGATE_TASK_SUMMARY_CHARS),
         ...(input.model !== undefined ? { modelRequested: input.model } : {}),
@@ -805,11 +910,21 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
         run.resolve = resolve;
       });
       inFlight.set(runId, run);
+      // 建议 11（FR-16）：派发即登记批次成员——从未派发的 index（花费闸
+      // 拒绝等）与在途/已交回在数量核对里可区分。
+      if (run.batchId && run.item) {
+        const batch = batches.get(run.batchId) ?? { total: run.item.total, items: new Map() };
+        if (!batches.has(run.batchId)) batches.set(run.batchId, batch);
+        const existing = batch.items.get(run.item.index);
+        if (!existing || !existing.settled) {
+          batch.items.set(run.item.index, { dispatched: true, settled: false, completed: false, ...(run.item.label !== undefined ? { label: run.item.label } : {}) });
+        }
+      }
 
       // 4b. 花费闸——权威复判（阻塞 3）：拿到槽位后、起脑子前。单消息大批
-      // 量（P4）在这里被拦：先到先得，随真实用量与在途预留收紧；核对保留
-      // 在 pre-deliver 编排层（R2）。
-      const postGate = judgeTurnBudget(resolution.tier);
+      // 量（P4）在这里被拦：先到先得，随真实用量与在途预留收紧；核对
+      // （logKind 'pre_deliver_check'）走「保留一次」语义（R2）。
+      const postGate = judgeTurnBudget(resolution.tier, logKind === 'pre_deliver_check');
       if (!postGate.allowed) {
         deps.emitDiagEvent?.({ status: 'rejected', tier: resolution.tier, code: 'budget_exceeded' });
         const failure: { code: string; message: string } = { code: 'budget_exceeded', message: postGate.message };
@@ -936,7 +1051,7 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
       return dispatchPromise;
     },
 
-    cancel(runId: string, reason: string): void {
+    cancel(runId: string, reason: string, code: 'cancelled_by_user' | 'run_timeout' = 'cancelled_by_user'): void {
       const queuedEntry = queued.get(runId);
       if (queuedEntry && !queuedEntry.settled) {
         // 阻塞 7：排队中的派发直接结算为 cancelled——不唤醒、不链式启动。
@@ -945,7 +1060,7 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
       }
       const run = inFlight.get(runId);
       if (!run || run === PLACEHOLDER_RUN) return;
-      settleCancelled(run, reason);
+      settleCancelled(run, reason, code);
     },
 
     cancelAll(reason: string): void {
@@ -1016,9 +1131,23 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
       deps.budget.delegateTokensSoFar = 0;
       deps.budget.inFlightCount = 0;
       turnInvalidated = false; // 新回合
+      // POO-534：批次按回合并——上一回合的批次图景不再参与本回合的数量核对。
+      batches.clear();
     },
 
     policy: () => deps.policy,
+
+    checkBudgetGate(): { allowed: true } | { allowed: false; message: string } {
+      // POO-534（FR-18 / R2）：出场② 核对的预判——「核对保留一次」的
+      // isPreDeliverCheck 语义（已有花费仍在限内时放行）。只读判定，不占
+      // 槽位不记账；权威复判仍在 dispatch 内。
+      return judgeTurnBudget('gatekeeper', true);
+    },
+
+    appendLogEntry(entry: DelegateLogEntry): void {
+      // POO-534：核对话确行 / 跳过行（append-only 的关联记录）。
+      deps.appendLog(entry);
+    },
   };
 }
 

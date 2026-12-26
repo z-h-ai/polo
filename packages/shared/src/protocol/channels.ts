@@ -719,6 +719,15 @@ export const RPC_CHANNELS = {
     // (contract poo205-contract-r1). All LOCAL_ONLY, committed-organization
     // scope re-proved per entry.
     LIST_PROJECTS: 'pm:listProjects',
+    // POO-537 (POL-397 archive slice): archive/restore write commands and the
+    // archived-list read. LOCAL_ONLY like the rest of the namespace — the pm
+    // service re-proves the committed-space fence and the 项目管理员 role on
+    // every entry; polo-admin remains the authority. The archived read is
+    // also the renderer's capability probe: an old backend answers the frozen
+    // r1/r3 shape (or 404s) and the caller keeps every archive entry hidden.
+    ARCHIVE_PROJECT: 'pm:archiveProject',
+    RESTORE_PROJECT: 'pm:restoreProject',
+    LIST_ARCHIVED_PROJECTS: 'pm:listArchivedProjects',
     CREATE_PROJECT: 'pm:createProject',
     UPDATE_PROJECT: 'pm:updateProject',
     LIST_PROJECT_MEMBERS: 'pm:listProjectMembers',

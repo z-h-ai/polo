@@ -33,6 +33,23 @@ export interface AppDefinition {
   name: string
   url: string
   iconUrl?: string
+  /**
+   * POO-538 (Q13-A): the fixed-library icon spec a self-made app picked at
+   * save time ({glyph, palette} — the MyAppIconSpec shape). POO-539 writes it
+   * when the device-local entry is created; an absent or out-of-library spec
+   * renders the letter fallback tile, so old rows keep their look.
+   */
+  icon?: { glyph: string; palette: number }
+  /**
+   * POO-539 (Q9-A/M16): the save idempotency source key that ties this
+   * device-local entry to its SPACE row (`genui:<sessionId>:<appId>` — the
+   * `member_apps.sourceKey` the admin wire returns on MyAppSummary). Written
+   * at save time by the unified save flow (and backfilled by the legacy
+   * migration); absent on pre-POO-539 rows, which merge only through the
+   * migration. The home merge rule: one sourceKey renders ONE row — the
+   * space row wins and carries the local copy's openability.
+   */
+  sourceKey?: string
   type: AppDefinitionType
   createdAt: number
   order: number
@@ -81,6 +98,11 @@ export interface TabInstance {
      * r3; `null`/absent = unknown (r1 answer / personal project). */
     fileEditPolicy?: import('@polo-ai/shared/protocol').ProjectFileEditPolicy | null
     myRole: 'owner' | 'manager' | 'member'
+    /** POO-537 (POL-397 archive slice): the project's archive moment — the
+     * 「已归档」 tab badge rides it (HOME5-A-05). Absent/null = unarchived;
+     * the reconciliation refresh (A-08) flips the badge live when another
+     * manager archives a project this device keeps open. */
+    archivedAt?: string | null
   }
   runtimeError?: string
   /** Explicit background choice hides the tab while retaining its guest. */

@@ -19,10 +19,23 @@ export interface DelegateDisplayActivity {
   status?: string;
 }
 
-/** 投影输出：只有条目名与状态。 */
+/**
+ * 步骤行徽标的种类（POO-536，r2 定案 W7-a：逐次换脑「子智能体」、交付前
+ * 核一遍「核对」，按条目的 kind 取文案键）。取值对应内部记录 kind 词表
+ * （DelegateLogKind）里会以 delegate 父条目出现在步骤列表的那两种；
+ * `call_llm` 不产生 delegate 父条目，不在其中。
+ */
+export type DelegateDisplayKind = 'delegate' | 'pre_deliver_check';
+
+/** 出场② 的父条目标记（出场② 编排写入合成父条目的 toolInput；其余一律按逐次换脑渲染）。 */
+const PRE_DELIVER_CHECK_KIND = 'pre_deliver_check';
+
+/** 投影输出：只有条目名、状态与徽标种类——不含 tier、model、reason、cost、token。 */
 export interface DelegateDisplay {
   title: string;
   status: 'running' | 'completed' | 'error' | 'pending' | (string & {});
+  /** 徽标种类：逐次换脑用 delegateBadge、交付前核对用 delegateVerifyBadge。 */
+  kind: DelegateDisplayKind;
 }
 
 /** 两个通道拼写（Claude 裸名 / Pi 的 mcp__session__ 前缀）。 */
@@ -33,8 +46,9 @@ export function isDelegateActivity(activity: DelegateDisplayActivity | undefined
 
 /**
  * 构建投影。非 delegate 活动返回 undefined（调用方走原路径）。
- * 徽标文案不在这里（卡 6 的 i18n 键）；时长与 token 不投影（口径是
- * 不显示，没有另造数据源）。
+ * 徽标文案不在这里（界面按 kind 取 i18n 键渲染）；时长与 token 不投影
+ * （口径是不显示，没有另造数据源）。kind 只认 `pre_deliver_check` 这个
+ * 精确值，其余一律按逐次换脑（fail-safe：未知标记不得造出新徽标）。
  */
 export function buildDelegateDisplay(activity: DelegateDisplayActivity): DelegateDisplay | undefined {
   if (!isDelegateActivity(activity)) return undefined;
@@ -43,5 +57,6 @@ export function buildDelegateDisplay(activity: DelegateDisplayActivity): Delegat
   return {
     title,
     status: activity.status ?? 'pending',
+    kind: activity.toolInput?.kind === PRE_DELIVER_CHECK_KIND ? 'pre_deliver_check' : 'delegate',
   };
 }
