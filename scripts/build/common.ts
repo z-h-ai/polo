@@ -932,7 +932,13 @@ export async function downloadDwsCli(config: BuildConfig): Promise<void> {
     console.log('  Checksum verified ✓');
 
     mkdirSync(extractDir, { recursive: true });
-    await $`tar -xzf ${tarballPath} -C ${extractDir}`;
+    if (process.platform === 'win32') {
+      // Windows GNU tar reads `D:\...` as a remote host unless forced local
+      // (the npm tarball is always .tar.gz, so Windows CI hits this branch).
+      await $`tar --force-local -xzf ${tarballPath} -C ${extractDir}`;
+    } else {
+      await $`tar -xzf ${tarballPath} -C ${extractDir}`;
+    }
 
     const assetsDir = join(extractDir, 'package', 'assets');
     const assetPath = join(assetsDir, assetName);
