@@ -1208,7 +1208,8 @@ app.whenReady().then(async () => {
               return ws ? join(ws.rootPath, 'messaging') : undefined
             },
             // Route messaging diagnostics through the dedicated messaging log
-            // at ~/.polo-ai/logs/messaging-gateway.log.
+            // under the config dir (<配置目录>/logs/messaging-gateway.log，
+            // 跟随 POLO_AI_CONFIG_DIR，POO-551).
             logger: messagingGatewayLog,
             // WhatsApp worker runs under Electron's embedded Node via
             // ELECTRON_RUN_AS_NODE (WhatsAppAdapter defaults nodeBin to

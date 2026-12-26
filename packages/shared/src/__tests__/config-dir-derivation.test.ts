@@ -37,7 +37,14 @@ describe('config dir derivation (POO-551 HCP-04)', () => {
           `,
         ],
         {
-          env: { ...process.env, POLO_AI_CONFIG_DIR: configDir },
+          env: {
+            ...process.env,
+            POLO_AI_CONFIG_DIR: configDir,
+            // HOME/USERPROFILE 也指到同一个临时目录：将来若模块回归成用
+            // homedir() 自算，子进程加载时创建日志目录也不会碰到真实档案。
+            HOME: configDir,
+            USERPROFILE: configDir,
+          },
           stdout: 'pipe',
           stderr: 'pipe',
         },

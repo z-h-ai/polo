@@ -75,8 +75,12 @@ export function getElectronRuntimeDiscoveryPath(options?: {
     return join(base, 'Polo AI', 'runtime', 'electron.json')
   }
 
-  // 跟随配置目录（POO-551），未设置时仍是 ~/.polo-ai；显式 homeDir 仅供测试注入
-  return join(options?.homeDir ?? CONFIG_DIR, 'runtime', 'electron.json')
+  // 跟随配置目录（POO-551），未设置时仍是 ~/.polo-ai；显式 homeDir 与
+  // terminal-integration.ts 同款：拿到的是主目录，补上原来的 .polo-ai 一层
+  //（验收/测试注入）。
+  return options?.homeDir
+    ? join(options.homeDir, '.polo-ai', 'runtime', 'electron.json')
+    : join(CONFIG_DIR, 'runtime', 'electron.json')
 }
 
 export function getMajorVersion(version: string): number | null {

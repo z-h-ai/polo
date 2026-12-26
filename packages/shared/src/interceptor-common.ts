@@ -19,8 +19,9 @@ import { join } from 'node:path';
 // ============================================================================
 
 /**
- * 配置目录（POO-551）：必须与 config/paths.ts 保持一致；本文件被整文件拷贝
- * （scripts/build/common.ts）到运行时目录单独运行，不能导入其它模块。
+ * 配置目录（POO-551）：必须与 config/paths.ts 保持一致；不新增对其它模块的
+ * 运行时导入（既有的对 ./pi-context-registry.ts 的再导出除外）。本文件会被
+ * 整文件拷贝到运行时目录（scripts/build/common.ts），也打成 dist/interceptor.cjs。
  */
 const CONFIG_DIR = process.env.POLO_AI_CONFIG_DIR || join(homedir(), '.polo-ai');
 

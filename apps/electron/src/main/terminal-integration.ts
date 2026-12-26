@@ -182,7 +182,8 @@ exec ${shellQuote(bun)} run ${shellQuote(cli)} "$@"
 }
 
 function statePath(options: TerminalIntegrationOptions): string {
-  // 跟随配置目录（POO-551），未设置时仍是 ~/.polo-ai；显式 homeDir 仅供测试注入
+  // 跟随配置目录（POO-551），未设置时仍是 ~/.polo-ai；显式 homeDir 供测试与
+  // 验收注入（POLO_AI_TERMINAL_HOME，见 main/index.ts 与 main/menu.ts）。
   return options.homeDir
     ? join(options.homeDir, '.polo-ai', 'terminal-integration.json')
     : join(CONFIG_DIR, 'terminal-integration.json')
@@ -1029,7 +1030,8 @@ export function uninstallTerminalIntegration(options: TerminalIntegrationOptions
 }
 
 function promptStatePath(options: TerminalIntegrationOptions): string {
-  // 跟随配置目录（POO-551），未设置时仍是 ~/.polo-ai；显式 homeDir 仅供测试注入
+  // 跟随配置目录（POO-551），未设置时仍是 ~/.polo-ai；显式 homeDir 供测试与
+  // 验收注入（POLO_AI_TERMINAL_HOME，见 main/index.ts 与 main/menu.ts）。
   return options.homeDir
     ? join(options.homeDir, '.polo-ai', 'terminal-setup.json')
     : join(CONFIG_DIR, 'terminal-setup.json')
