@@ -7,8 +7,8 @@
 import { describe, it, expect, beforeEach, mock } from 'bun:test';
 import type { PrerequisiteManager as PrerequisiteManagerType } from '../prerequisite-manager.ts';
 import { existsSync, readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { resolve, join } from 'node:path';
+import { CONFIG_DIR } from '../../../config/paths.ts';
 
 // Mock existsSync to control guide.md existence
 const originalExistsSync = existsSync;
@@ -36,8 +36,11 @@ function guidePath(slug: string): string {
   return resolve(WORKSPACE_ROOT, 'sources', slug, 'guide.md');
 }
 
+// 期望路径必须与产品侧同源：产品经 getDocPath → CONFIG_DIR 解析该文档路径，
+// 而 bunfig.toml 的公共测试 preload 会把 CONFIG_DIR 指到一次性配置目录，
+// 写死真实 ~/.polo-ai 路径会与产品解析结果对不上。
 function browserDocPath(): string {
-  return resolve(join(homedir(), '.polo-ai', 'docs', 'browser-tools.md'));
+  return resolve(join(CONFIG_DIR, 'docs', 'browser-tools.md'));
 }
 
 describe('PrerequisiteManager', () => {
