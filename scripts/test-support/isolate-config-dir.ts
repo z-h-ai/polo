@@ -17,10 +17,12 @@
  *    导致这批测试随本机真实档案的状态变红变绿。
  *
  * 生效范围：只对从仓库根目录起的 `bun test` 生效（`[test] preload`；发版门禁
- * scripts/run-test-lanes.sh、scripts/run-isolated-tests.sh 都从根目录跑）。
+ * scripts/run-test-lanes.sh、scripts/run-isolated-tests.sh 都从根目录跑；从
+ * packages/shared 起跑的测试经该目录 bunfig.toml 的同款接线生效，POO-551）。
  * 测试进程派生且继承父进程环境的子进程，会经由 `POLO_AI_CONFIG_DIR` 用到
- * 父进程的同一个一次性目录，除非调用方显式过滤了该变量；产品代码里不经
- * `POLO_AI_CONFIG_DIR`、直接拼 `homedir()` 的路径不受本入口影响。
+ * 父进程的同一个一次性目录，除非调用方显式过滤了该变量；产品代码已统一
+ * 跟随配置目录（POO-551），仅凭据迁移的旧位置有意保留（secure-storage.ts
+ * 的 DEFAULT_CREDENTIALS_DIR）。
  *
  * 不干预原则：测试代码或跑测试的人自己设了 `POLO_AI_CONFIG_DIR` 时不做任何事。
  *
