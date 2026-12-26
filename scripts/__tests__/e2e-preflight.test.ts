@@ -18,7 +18,6 @@ import { join } from 'node:path'
 import {
   ACCEPTANCE_BROWSER_STUB_ACK_ENV,
   ACCEPTANCE_BROWSER_STUB_ENV,
-  defaultAcceptanceBrowserProbe,
   defaultRunner,
   inspectBuildFreshness,
   inspectOpenExternalGuard,
@@ -346,9 +345,13 @@ describe('POO-494 e2e-preflight', () => {
       { encoding: 'utf8', env: { ...process.env, [PRODUCTION_SHAPE_CMD_ENV]: 'exit 0', [ACCEPTANCE_BROWSER_STUB_ENV]: '1', [ACCEPTANCE_BROWSER_STUB_ACK_ENV]: '1' } },
     )
     expect(proc.status).toBe(0)
-    const lines = (proc.stdout ?? '').trim().split('\n')
+    const stdoutRaw = proc.stdout ?? ''
+    // m4：stub 生效必须显性化——stdout 醒目横幅 + 汇总行 [STUB] 前缀。
+    expect(stdoutRaw).toContain('[STUB]')
+    expect(stdoutRaw).toContain('已覆盖第 7 项探测')
+    const lines = stdoutRaw.trim().split('\n')
     const summaryLine = lines[lines.length - 1]
-    expect(summaryLine).toMatch(/^总结论=green \| 检查=7\/7 通过 \| blocked=无 \| 日志=/)
+    expect(summaryLine).toMatch(/^\[STUB\] 总结论=green \| 检查=7\/7 通过 \| blocked=无 \| 日志=/)
     // SHAPE 旋钮覆盖（本用例设置了 env）会先打醒目横幅：逐项 JSON 按行首过滤
     const items = lines
       .slice(0, -1)
@@ -356,6 +359,9 @@ describe('POO-494 e2e-preflight', () => {
       .map((line) => JSON.parse(line) as Record<string, unknown>)
     expect(items).toHaveLength(7)
     expect(items.find((item) => item.id === 'acceptance-browser')?.status).toBe('pass')
+    for (const item of items) {
+      expect(String(item.detail).startsWith('[STUB] ')).toBe(true)
+    }
     for (const item of items) {
       expect(Object.keys(item).sort()).toEqual(['detail', 'id', 'status'])
       expect(item.status).toBe('pass')
@@ -900,10 +906,26 @@ describe('POO-494 e2e-preflight', () => {
       expect(report.exitCode).toBe(2)
     })
 
-    it('未注入 stub 且未设旋钮时默认真探测（defaultAcceptanceBrowserProbe 已接线）', () => {
-      expect(defaultAcceptanceBrowserProbe.resolveBrowser).toBeInstanceOf(Function)
-      expect(defaultAcceptanceBrowserProbe.sweep).toBeInstanceOf(Function)
-      expect(defaultAcceptanceBrowserProbe.listUnmanaged).toBeInstanceOf(Function)
+    it('POO-547 m2：resolve 耗时计入 heal_ms，不计入 detection_ms（异步计时）', async () => {
+      const root = tempRoot('ab-timing')
+      const worktree = makeGreenWorktree(root)
+      const report = await runPreflight({
+        ...baseOptions(root, worktree, root),
+        acceptanceBrowser: {
+          resolveBrowser: async () => {
+            await Bun.sleep(150)
+            return { version: '159.0.8154.112', binary: '/bin/echo' }
+          },
+        },
+      })
+      const log = readFileSync(report.logPath, 'utf8')
+      const match = /# detection_ms: (\d+) \(heal_ms excluded from detection: (\d+)\)/.exec(log)
+      expect(match).not.toBeNull()
+      const detectionMs = Number(match?.[1])
+      const healMs = Number(match?.[2])
+      // resolve 的 150ms 进了 heal、被排除在 detection 之外（detection 其余项只有几 ms）。
+      expect(healMs).toBeGreaterThanOrEqual(150)
+      expect(detectionMs).toBeLessThan(healMs)
     })
   })
 

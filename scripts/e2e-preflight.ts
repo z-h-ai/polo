@@ -558,6 +558,15 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
       healMs += Date.now() - start
     }
   }
+  // 异步版：验收浏览器解析（可能下载安装，分钟级）同样不计入检测预算（POO-547 m2）。
+  const timedHealAsync = async <T>(action: () => Promise<T>): Promise<T> => {
+    const start = Date.now()
+    try {
+      return await action()
+    } finally {
+      healMs += Date.now() - start
+    }
+  }
 
   // ── 第 1 项：目录真实路径（实例目录 + 工作树都过 realpath） ──────────
   let instanceRoot = resolve(options.instanceRoot)
@@ -885,7 +894,11 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
     return finish(items, log, options, startedAt, healMs, instanceRoot, worktree)
   }
   if (stubbed) {
-    logLine(log, `# ${ACCEPTANCE_BROWSER_STUB_ENV} + ${ACCEPTANCE_BROWSER_STUB_ACK_ENV} 已覆盖第 7 项探测：内置假探测（仅供测试驱动，正常使用不要设置）`)
+    // 旋钮生效必须显性化（m4）：stdout 醒目横幅 + 全部明细带 [STUB] 前缀 + 汇总行带 [STUB]，
+    // 防止「真实运行误设双旋钮 → 第 7 项假绿且看不出是假的」。
+    const banner = `── [STUB] ${ACCEPTANCE_BROWSER_STUB_ENV} + ${ACCEPTANCE_BROWSER_STUB_ACK_ENV} 已覆盖第 7 项探测：全部结果来自内置假探测（仅供测试驱动，正常使用不要设置）`
+    console.log(banner)
+    logLine(log, banner)
   }
   const browserProbe: Required<AcceptanceBrowserProbe> = {
     ...(stubbed ? stubbedAcceptanceBrowserProbe : defaultAcceptanceBrowserProbe),
@@ -897,7 +910,7 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
   let resolvedVersion: string | null = null
   let resolvedNote: string | undefined
   try {
-    const resolved = await timedHeal(() => browserProbe.resolveBrowser())
+    const resolved = await timedHealAsync(() => browserProbe.resolveBrowser())
     resolvedVersion = resolved.version
     resolvedNote = resolved.note
     logLine(log, `# acceptance-browser resolved: ${resolved.version} (${resolved.binary})${resolved.note ? ` note: ${resolved.note}` : ''}`)
@@ -944,7 +957,11 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
         },
   )
 
-  return finish(items, log, options, startedAt, healMs, instanceRoot, worktree)
+  // m4：stub 生效时全部明细带 [STUB] 前缀，汇总行同样带标记——假探测的结果不能看起来像真的。
+  if (stubbed) {
+    for (const item of items) item.detail = `[STUB] ${item.detail}`
+  }
+  return finish(items, log, options, startedAt, healMs, instanceRoot, worktree, stubbed ? '[STUB]' : '')
 }
 
 function finish(
@@ -955,6 +972,8 @@ function finish(
   healMs: number,
   instanceRoot: string,
   worktree: string,
+  /** m4：stub 探测生效时的汇总行前缀（如 '[STUB]'），让假结果无法冒充真实结果。 */
+  summaryPrefix = '',
 ): PreflightReport {
   const finishedAt = new Date()
   const blocked = items.filter((item) => item.status === 'blocked')
@@ -972,7 +991,7 @@ function finish(
     logPath = `(日志未落盘：log-dir 不可用 ${logDir}：${error instanceof Error ? error.name : String(error)})`
   }
 
-  const summaryLine = formatGateSummary({
+  const gateSummary = formatGateSummary({
     verdict: blocked.length === 0 ? 'green' : 'red',
     counts: `${passed}/${items.length} 通过`,
     countsKey: '检查',
@@ -980,6 +999,7 @@ function finish(
     failures: blocked.map((item) => item.id),
     logPath,
   })
+  const summaryLine = summaryPrefix ? `${summaryPrefix} ${gateSummary}` : gateSummary
 
   const header = [
     '# polo e2e preflight (POO-494)',
@@ -1003,16 +1023,7 @@ function finish(
     }
   }
 
-  const finalSummary = logPath.startsWith('(')
-    ? formatGateSummary({
-        verdict: blocked.length === 0 ? 'green' : 'red',
-        counts: `${passed}/${items.length} 通过`,
-        countsKey: '检查',
-        failuresKey: 'blocked',
-        failures: blocked.map((item) => item.id),
-        logPath,
-      })
-    : summaryLine
+  const finalSummary = summaryLine
 
   return {
     items,

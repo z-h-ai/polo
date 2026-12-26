@@ -5,7 +5,7 @@
 ## 1. 证据放哪
 
 - 目录：`--evidence-dir` 指定；验收惯例 `/Users/wow/project/z-h-ai/polo-dir/.task/acceptance/<卡号>/<运行编号>/`（第 N 次尝试开新编号目录，失败轮保留不删——它们是预检/流程改进的证据）。
-- 每轮产物：逐场景截图（文件名含场景 ID）、`result.json`（逐场景 verdict + 失败原因）、驱动脚本副本或路径。浏览器腿的证据必含 `browser.json`（验收浏览器入口写入：二进制 `binary`、版本 `version`、bundle id `bundle_id`、关闭方式 `close_via` 与耗时 `close_elapsed_ms`——不是 Chrome for Testing 这次验收不通过）。
+- 每轮产物：逐场景截图（文件名含场景 ID）、`result.json`（逐场景 verdict + 失败原因）、驱动脚本副本或路径。浏览器腿的证据必含 `browser.json`（由 journey 写入：入口起、入口收的回执——二进制 `binary`、版本 `version`、bundle id `bundle_id`、关闭方式 `close_via` 与耗时 `close_elapsed_ms`，不是 Chrome for Testing 这次验收不通过；入口拒绝或启动失败时由 journey 写入 `{rejected: true, code, message}`）。
 - 真机类证据（横幅连拍、电源断言）同样进该目录，注明「真机」与在场人。
 - 证据目录不在仓库工作树内；仓库里只留结论与指针。
 
