@@ -21,7 +21,7 @@
  * 本模块必须静默：不打印任何东西；任何异常都在顶层被吞掉并退回原状
  * （环境变量保持原样），绝不因入口自身的问题让测试进程跑不起来。
  */
-import { copyFileSync, existsSync, mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs'
+import { copyFileSync, existsSync, lstatSync, mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -86,6 +86,7 @@ export function isolateConfigDir(env: NodeJS.ProcessEnv, options: IsolateConfigD
 /**
  * 清扫过期的一次性配置目录：只处理 listDir（默认 tmpdir）下名字以
  * `polo-test-config-` 开头、且修改时间早于 24 小时的目录，逐个删；
+ * 类型判断用 lstatSync（不跟随符号链接），符号链接、普通文件一律跳过；
  * 任何一项失败只跳过那一项；别的名字一概不碰。
  */
 export function sweepStaleIsolatedConfigDirs(now: number, listDir: string = tmpdir()): void {
@@ -101,7 +102,7 @@ export function sweepStaleIsolatedConfigDirs(now: number, listDir: string = tmpd
     }
     const fullPath = join(listDir, name)
     try {
-      const stat = statSync(fullPath)
+      const stat = lstatSync(fullPath)
       if (!stat.isDirectory()) {
         continue
       }
