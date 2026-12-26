@@ -1,3 +1,7 @@
+// Hermetic config root FIRST: CONFIG_DIR is captured at module load, and the
+// machine's real ~/.polo-ai (admin-managed default connection) must not leak
+// into this fixture — see ./__tests__/hermetic-config-root.ts.
+import './__tests__/hermetic-config-root.ts'
 import { afterAll, afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
