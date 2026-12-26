@@ -14,14 +14,19 @@
  * 无会话可变状态），两通道消费同一字节。
  */
 
-/** 出场① 的固定提示文案（Pi 工具包装层追加与 Claude additionalContext 同一字节）。 */
+/** 出场① 的固定提示文案（Pi 工具包装层追加与 Claude additionalContext 同一字节）。
+ * MS-01 真机修正（strong-directive form）：真机上模型收到旧文案后无视并继续
+ * 自读——改为强指令形态（MUST / 禁止自读＋正例调用），文案保持确定性。 */
 export const BATCH_DELEGATE_NUDGE_TEXT = [
   '<system-reminder>',
-  'This turn is reading a countable batch of files or sources one by one.',
-  'When a task amounts to a countable batch (one item per source/file), use the `delegate` tool instead of reading every item yourself:',
-  'define the rule once (tier "gatekeeper"), then dispatch ONE `delegate` call per item (tier "runner", with the `item` field: index/total of the batch) asking for the relevant content WITH verbatim evidence and the uncertain items marked.',
-  'Re-check uncertain or sampled items with the gatekeeper tier, then write the final synthesis yourself.',
-  'If some items come back missing or incomplete, dispatch the missing ones (the per-turn budget gate may refuse) or do them yourself.',
+  'STOP reading the files yourself. This turn is processing a countable batch (one item per source/file), and the `delegate` tool is the ONLY way to work a batch like this: reading the items one by one yourself is NOT acceptable batch processing.',
+  'You MUST dispatch ONE `delegate` call PER ITEM now — all the calls together in your NEXT message so they run in parallel:',
+  'delegate({ "title": "<short item label, e.g. 劳动合同-02>", "task": "Read /workspace/劳动合同-02.md. Extract: the two parties, key dates, salary/amounts, termination and liability clauses. For EVERY finding quote the original text verbatim and cite the file path. Mark anything you could not verify in `uncertain`.", "tier": "runner", "item": { "batchId": "batch-1", "index": 2, "total": 12 } })',
+  'Rules for the dispatch:',
+  '- tier "runner" for per-item reading/extraction; set `item` {batchId, index, total} for EVERY call of the batch.',
+  '- NEVER re-read an item yourself after dispatching it — the sub-brain reads it; you consume its structured result.',
+  '- After the results: re-check uncertain or sampled items with tier "gatekeeper", then write the final synthesis yourself from the returned conclusions + evidence.',
+  '- If some items come back missing or incomplete, dispatch the missing ones (the per-turn budget gate may refuse) or do them yourself.',
   '</system-reminder>',
 ].join('\n');
 

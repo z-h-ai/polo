@@ -365,6 +365,16 @@ export function createTurnWatchdogs(
   callbacks: TurnWatchdogCallbacks,
   clock: TurnClock = realTurnClock,
   params: TurnRuntimeParams = { ...TURN_RUNTIME },
+  /**
+   * POO-534 MS-02: the first-event deadline SOURCE, evaluated at arming
+   * time. The turn runtime supplies a provider that keeps the flat
+   * `firstEventTimeoutMs` for the turn's FIRST request and extends for
+   * later ones with the live context size (capped — see
+   * `lateTurnFirstEventCapMs`). Optional: absent → the flat param (the
+   * pre-POO-534 behaviour, unit tests unchanged). The arming mechanics
+   * (slots, disarm points) are untouched.
+   */
+  firstEventDeadlineMs?: () => number,
 ): TurnWatchdogs {
   let disposed = false;
   /**
@@ -417,7 +427,7 @@ export function createTurnWatchdogs(
       // The follow-up request IS out — the resend-start gap is over (I3);
       // firstEvent now owns the request's silence.
       clearResendStart();
-      armPhase('firstEvent', params.firstEventTimeoutMs, callbacks.onFirstEventTimeout);
+      armPhase('firstEvent', firstEventDeadlineMs?.() ?? params.firstEventTimeoutMs, callbacks.onFirstEventTimeout);
     },
     onProviderEvent() {
       if (phase?.kind === 'firstEvent' || phase?.kind === 'streamIdle') {
