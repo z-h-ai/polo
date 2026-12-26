@@ -593,6 +593,63 @@ describe('POO-535 (B1): 子活动经 emitDelegateSubactivity 入队、chat 排�
     expect(c2.signal.aborted).toBe(true);
     expect(agent.activeBrainAbortControllers.size).toBe(0);
   });
+
+  it('回合末 flush 先取走数组再 yield（审查三轮顺手 2）：消费方在暂停点 return() 清空已生效', () => {
+    const agent = makeAgent();
+    agent.pendingDelegateSubactivity = [
+      agent.mapDelegateSubactivityToAgentEvent({
+        type: 'tool_start', sessionId: 's1', toolName: 'Read', toolUseId: 'tu::r::q1',
+        toolInput: { file_path: 'a.txt' }, turnId: 't1', parentToolUseId: 'tu',
+      }),
+      agent.mapDelegateSubactivityToAgentEvent({
+        type: 'tool_result', sessionId: 's1', toolUseId: 'tu::r::q1', toolName: 'Read',
+        result: 'c', turnId: 't1', parentToolUseId: 'tu', isError: false,
+      }),
+    ];
+    const flush = agent.flushDelegateSubactivityAtTurnEnd();
+    const first = flush.next(); // 生成器惰性——取走数组并清空发生在首次 next()
+    expect((first.value as { type: string }).type).toBe('tool_start');
+    expect(agent.pendingDelegateSubactivity).toEqual([]); // 取走即清（先于第一个 yield 完成）
+    flush.return(); // 消费方在暂停点提前退场（complete 后 return 的边界）
+    expect(agent.pendingDelegateSubactivity).toEqual([]); // 清空不受 return 影响
+    expect([...agent.flushDelegateSubactivityAtTurnEnd()]).toEqual([]);
+  });
+
+  it('排水先于 complete（审查三轮顺手 3，真实 chatImpl 出口锚）：子条目先于终态事件落出，回合末清空', async () => {
+    const agent = makeAgent();
+    // 跳过首回合 pinning（空消息出口不触达 query 创建，纯生成器路径）。
+    agent.pinnedPreferencesPrompt = '';
+    agent.pinnedIncludeCoAuthoredBy = '';
+    // 预排子条目——模拟「delegate 运行中入队、到达一个漏排水的出口」情形：
+    // 即便走到终态，子条目也必须先于 complete 出现（processEvent 才会落盘）。
+    agent.pendingDelegateSubactivity.push(
+      agent.mapDelegateSubactivityToAgentEvent({
+        type: 'tool_start', sessionId: 's1', toolName: 'project_context_search',
+        toolUseId: 'tu-parent::delegate-test-1::q1', toolInput: { query: 'x' },
+        turnId: 'turn-1', parentToolUseId: 'tu-parent',
+      }),
+    );
+    agent.pendingDelegateSubactivity.push(
+      agent.mapDelegateSubactivityToAgentEvent({
+        type: 'tool_result', sessionId: 's1', toolUseId: 'tu-parent::delegate-test-1::q1',
+        toolName: 'project_context_search', result: 'found', turnId: 'turn-1',
+        parentToolUseId: 'tu-parent', isError: false,
+      }),
+    );
+    const events: Array<{ type: string }> = [];
+    for await (const event of (agent as any).chatImpl('', undefined)) {
+      events.push(event as { type: string });
+    }
+    const types = events.map((e) => e.type);
+    const start = types.indexOf('tool_start');
+    const result = types.indexOf('tool_result');
+    const complete = types.lastIndexOf('complete');
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(result).toBe(start + 1); // 子条目保持成对次序
+    expect(complete).toBe(types.length - 1); // 终态是最后一个事件
+    expect(complete).toBeGreaterThan(result); // 排水先于 complete（本钉子的锚）
+    expect(agent.pendingDelegateSubactivity).toEqual([]); // 回合末清空残留
+  });
 });
 
 // ============================================================
@@ -741,5 +798,28 @@ describe('POO-535: 内建读工具的路径围栏（trim 形式拒绝＋verified
     // 化为 /private/var 真实界路径，写回正是要消灭这种差异）。
     expect(guardDelegateBrainReadPath('Read', { file_path: join(realInside, 'a.txt') }, insideDir).updatedInput).toBeUndefined();
     expect(guardDelegateBrainReadPath('Read', { file_path: join(insideDir, 'a.txt') }, insideDir).updatedInput).toBeDefined();
+  });
+
+  it('阻塞（三轮）：Glob 绝对 pattern 拒绝（SDK 会把它拆成界外搜索根，path 管不住）', () => {
+    const probe = guardDelegateBrainReadPath('Glob', { pattern: '/Users/*/.ssh/*', path: insideDir }, insideDir);
+    expect(probe.deny).toContain('DELEGATE_PATH_OUTSIDE_BOUNDARY');
+    expect(probe.deny).toContain('absolute');
+    // 界内绝对 pattern 同样拒（基目录即搜索根，规则不看它落不落在界内）。
+    expect(guardDelegateBrainReadPath('Glob', { pattern: join(insideDir, '*.txt') }, insideDir).deny).toContain('DELEGATE_PATH_OUTSIDE_BOUNDARY');
+  });
+
+  it('阻塞（三轮）：Glob pattern 含 .. 段拒绝；正常相对 pattern 放行', () => {
+    const dotDot = guardDelegateBrainReadPath('Glob', { pattern: 'src/../../etc/*' }, insideDir);
+    expect(dotDot.deny).toContain('DELEGATE_PATH_OUTSIDE_BOUNDARY');
+    expect(dotDot.deny).toContain('..');
+    // 正常相对 pattern（含 glob 语法）放行，path 参数照常走路径校验/写回。
+    const ok = guardDelegateBrainReadPath('Glob', { pattern: '**/*.txt', path: '.' }, insideDir);
+    expect(ok.deny).toBeUndefined();
+    expect(ok.updatedInput).toBeDefined(); // path '.' 规范化为真实界绝对路径
+    const noPath = guardDelegateBrainReadPath('Glob', { pattern: '*.txt' }, insideDir);
+    expect(noPath.deny).toBeUndefined();
+    expect(noPath.updatedInput).toBeUndefined(); // 无路径参数则不写回
+    // Grep 的 pattern 是正则不是路径——绝对样式的正则不触发此规则。
+    expect(guardDelegateBrainReadPath('Grep', { pattern: '/abs/regex/', path: '.' }, insideDir).deny).toBeUndefined();
   });
 });

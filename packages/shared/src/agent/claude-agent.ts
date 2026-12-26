@@ -1929,17 +1929,6 @@ export class ClaudeAgent extends BaseAgent {
               // read call's PreToolUse is the trigger moment).
               this.noteBatchNudgeObservation(input.tool_name, toolInput);
 
-              // POO-535: capture the delegate call's SDK tool_use id — PreToolUse
-              // is the only surface that sees it and it strictly precedes
-              // execution (a block decision suppresses the call). The in-process
-              // delegate tool handler pops the OLDEST stamp (审查建议 9: FIFO —
-              // hooks fire per call before the batch executes, so parallel
-              // delegate calls correlate in dispatch order; a malformed turn
-              // cannot cross-contaminate because the FIFO resets per turn).
-              if (input.tool_name === 'mcp__session__delegate' || input.tool_name === 'delegate') {
-                this.pendingDelegateToolUseIds.push(input.tool_use_id);
-              }
-
               // Build RTK context fresh per call so toggling the preference
               // takes effect without restart. `getRtkPath()` is cached per
               // process; only the storage read happens each time.
@@ -1999,6 +1988,19 @@ export class ClaudeAgent extends BaseAgent {
                       },
                     };
                   default:
+                    // POO-535 (审查三轮顺手 1): the FIFO stamp lands ONLY on a
+                    // call that will actually execute — every deny above (mode
+                    // block, steer block, source activation) returns without
+                    // stamping, so a blocked delegate never occupies a slot and
+                    // later calls in the same batch keep their alignment.
+                    // PreToolUse is the only surface that sees the tool_use id
+                    // and it strictly precedes execution; the handler pops the
+                    // OLDEST stamp (审查建议 9: hooks fire per call in dispatch
+                    // order before the batch executes; the FIFO resets per
+                    // turn).
+                    if (input.tool_name === 'mcp__session__delegate' || input.tool_name === 'delegate') {
+                      this.pendingDelegateToolUseIds.push(input.tool_use_id);
+                    }
                     return { continue: true };
                 }
               }
@@ -4467,11 +4469,16 @@ This is a branched conversation. All prior messages in this conversation are par
    * Turn-end flush (chatImpl finally, 审查阻塞 5): yield any remaining
    * sub-activity events (an aborted turn keeps its completed parts, FR-05)
    * and CLEAR the residue so a broken turn can never leak queued events
-   * into the next one.
+   * into the next one. The queue is detached and cleared BEFORE the first
+   * yield (审查三轮顺手 2): if the consumer `return()`s at a suspension
+   * point, the clear line after a yield would never run — take-then-emit
+   * makes the clear unconditional.
    */
   private *flushDelegateSubactivityAtTurnEnd(): Generator<import('@polo-ai/core/types').AgentEvent> {
-    yield* this.drainDelegateSubactivity();
+    const residue = this.pendingDelegateSubactivity;
+    if (residue.length === 0) return;
     this.pendingDelegateSubactivity = [];
+    yield* residue;
   }
 
   // ============================================================

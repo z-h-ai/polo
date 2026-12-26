@@ -162,6 +162,25 @@ export function guardDelegateBrainReadPath(
       updatedInput = { ...input, [key]: verdict.verified };
     }
   }
+  // 审查三轮阻塞：SDK Glob 遇到**绝对 pattern** 会拆成「基目录＋相对模
+  // 式」并以该基目录为搜索根——`path` 参数管不住，绝对 pattern 等于把搜
+  // 索根改到界外。拒绝绝对 pattern，顺带拒含 `..` 段的（同一逃逸类）；
+  // 正常 cwd 相对 pattern 不受影响。Grep 的 pattern 是正则不是路径，不在此列。
+  if (toolName === 'Glob') {
+    const pattern = input?.pattern;
+    if (typeof pattern === 'string' && pattern !== '') {
+      if (isAbsolute(pattern)) {
+        return {
+          deny: `DELEGATE_PATH_OUTSIDE_BOUNDARY: Glob pattern "${pattern}" is absolute — the runtime turns it into its own search root, outside the brain's verified boundary. Use a cwd-relative pattern (with the path parameter) instead.`,
+        };
+      }
+      if (pattern.split(/[\\/]+/).includes('..')) {
+        return {
+          deny: `DELEGATE_PATH_OUTSIDE_BOUNDARY: Glob pattern "${pattern}" traverses parent segments (..) — the search root cannot be verified. Use a cwd-relative pattern instead.`,
+        };
+      }
+    }
+  }
   return updatedInput ? { updatedInput } : {};
 }
 
