@@ -120,6 +120,8 @@ export interface OwnershipRecord {
   pid: number
   /** 0..65535；「启动中」的临时记录为 0。 */
   port: number
+  /** 启动方（进程内调用入口的进程）pid；命令行 start 不带 → null。启动方退出后 sweep 立刻收。 */
+  owner_pid: number | null
   /** 浏览器级调试地址；「启动中」的临时记录为空串。 */
   ws_url: string
   user_data_dir: string
@@ -281,7 +283,12 @@ export function parseOwnershipRecordFile(path: string): OwnershipRecord {
   if (typeof record.started_at !== 'string' || !Number.isFinite(Date.parse(record.started_at))) throw bad('started_at 不是时间')
   if (typeof record.ws_url !== 'string') throw bad('ws_url 缺失')
   if (typeof record.bundle_id !== 'string' || typeof record.version !== 'string' || typeof record.launcher_cwd !== 'string') throw bad('缺 version/bundle_id/launcher_cwd')
-  return record as OwnershipRecord
+  // owner_pid：新记录必有（number | null）；旧记录（加字段前）缺字段按 null（命令行启动口径）。
+  if (record.owner_pid !== undefined && record.owner_pid !== null
+    && (typeof record.owner_pid !== 'number' || !Number.isInteger(record.owner_pid) || record.owner_pid <= 0)) {
+    throw bad('owner_pid 不是正整数或 null')
+  }
+  return { ...record, owner_pid: record.owner_pid ?? null } as OwnershipRecord
 }
 
 export interface AcceptanceBrowserCliArgs {
@@ -906,6 +913,10 @@ export interface StartAcceptanceBrowserOptions extends OwnershipIdentityDeps {
   port?: number
   /** 额外参数，透传给浏览器（如 browser-login-real 传 --disable-gpu 保持视口等价）。 */
   extraArgs?: string[]
+  /** 启动方（进程内调用并自己负责关闭的调用方，如 browser-login-real）进程号——写进归属
+   *  记录 owner_pid，启动方退出后下一次 sweep 立刻收掉该浏览器；命令行 start 不传（打印完
+   *  即退出，之后由 Agent 会话经调试地址使用浏览器，按 24 小时宽限口径巡检）。 */
+  ownerPid?: number
   resolveBrowser?: () => Promise<ResolvedAcceptanceBrowser>
   spawnImpl?: (binary: string, args: string[]) => ChildProcess
   recordsDir?: string
@@ -1036,6 +1047,7 @@ export async function startAcceptanceBrowser(
       schema_version: 1,
       pid,
       port,
+      owner_pid: typeof options.ownerPid === 'number' && Number.isInteger(options.ownerPid) && options.ownerPid > 0 ? options.ownerPid : null,
       ws_url: wsUrl,
       user_data_dir: userDataDir,
       binary: verdict.binary,
@@ -1260,7 +1272,7 @@ export async function closeAcceptanceBrowser(
 
 // ------------------------------------------------------------------ sweep（巡检遗留）
 
-export type SweepAction = 'cleaned-dead' | 'closed-stale' | 'kept' | 'invalid' | 'pid-reused'
+export type SweepAction = 'cleaned-dead' | 'closed-stale' | 'closed-orphaned' | 'kept' | 'invalid' | 'pid-reused'
 
 export interface SweepEntry {
   recordPath: string
@@ -1268,13 +1280,18 @@ export interface SweepEntry {
   port: number | null
   action: SweepAction
   detail: string
+  /** 记录的 started_at（invalid 记录没有）；预检日志行列 kept 条目用。 */
+  startedAt?: string | null
   receipt?: CloseReceipt
 }
 
 export interface SweepResult {
   entries: SweepEntry[]
   cleaned: number
+  /** 陈旧（>24h 且无连接）按关闭流程收掉的条数。 */
   closed: number
+  /** 启动方已退出且无连接、立刻按关闭流程收掉的条数（不看启动时间）。 */
+  closedOrphaned: number
   kept: number
   /** 归属记录形状/字段非法：只报不动。 */
   invalid: number
@@ -1304,8 +1321,10 @@ export function portHasEstablishedConnections(port: number): boolean {
 
 /**
  * sweep：逐条归属记录处理。pid/形状非法 → invalid 不动；进程已不在 → 清现场（目录过
- * 第四道检查）；进程还在但身份核对不过 → pid-reused 只删记录；核对过且陈旧（>24h）且
- * 调试端口无已建立连接 → 按关闭流程收掉；其余不动。只动带本入口归属记录的浏览器。
+ * 第四道检查）；进程还在但身份核对不过 → pid-reused 只删记录；核对过后——记录带 owner_pid
+ * 且启动方已退出且调试端口无已建立连接 → 立刻按关闭流程收掉（closed-orphaned，不看启动
+ * 时间，会话被掐断后的遗留在下一次巡检即清）；否则陈旧（>24h）且无连接 → closed-stale；
+ * 其余不动。只动带本入口归属记录的浏览器。
  */
 export async function sweepAcceptanceBrowsers(deps: SweepDeps = {}): Promise<SweepResult> {
   const recordsDir = deps.recordsDir ?? tmpdir()
@@ -1319,11 +1338,11 @@ export async function sweepAcceptanceBrowsers(deps: SweepDeps = {}): Promise<Swe
   try {
     files = readdirSync(recordsDir).filter(isOwnershipRecordFileName).sort()
   } catch {
-    return { entries: [], cleaned: 0, closed: 0, kept: 0, invalid: 0, pidReused: 0 }
+    return { entries: [], cleaned: 0, closed: 0, closedOrphaned: 0, kept: 0, invalid: 0, pidReused: 0 }
   }
 
   const entries: SweepEntry[] = []
-  const counts = { cleaned: 0, closed: 0, kept: 0, invalid: 0, pidReused: 0 }
+  const counts = { cleaned: 0, closed: 0, closedOrphaned: 0, kept: 0, invalid: 0, pidReused: 0 }
   for (const name of files) {
     const recordPath = join(recordsDir, name)
     let record: OwnershipRecord
@@ -1348,6 +1367,7 @@ export async function sweepAcceptanceBrowsers(deps: SweepDeps = {}): Promise<Swe
         pid: record.pid,
         port: record.port,
         action: 'cleaned-dead',
+        startedAt: record.started_at,
         detail: `进程 ${record.pid} 已不在：删身份目录与归属记录${dirSkipped ? '（身份目录不在 tmpdir 直下/前缀不符，未删：dir-skipped）' : ''}`,
       })
       continue
@@ -1362,6 +1382,7 @@ export async function sweepAcceptanceBrowsers(deps: SweepDeps = {}): Promise<Swe
           pid: record.pid,
           port: record.port,
           action: 'kept',
+          startedAt: record.started_at,
           detail: `身份无法核对（${identity.reason}）：保留归属记录，不发信号不动目录`,
         })
         continue
@@ -1374,6 +1395,7 @@ export async function sweepAcceptanceBrowsers(deps: SweepDeps = {}): Promise<Swe
         pid: record.pid,
         port: record.port,
         action: 'pid-reused',
+        startedAt: record.started_at,
         detail: `身份核对不过（${identity.reason}）：只删归属记录，进程与目录不动`,
       })
       continue
@@ -1383,7 +1405,12 @@ export async function sweepAcceptanceBrowsers(deps: SweepDeps = {}): Promise<Swe
     // x2：port 0 是「启动中」的临时记录（身份核对已通过，说明是本入口的浏览器）——
     // 不当 busy，让它走关闭流程（没有 CDP 端口，会落到 SIGTERM，这是预期）。
     const busy = record.port > 0 ? hasActiveConnections(record.port) : false
-    if (stale && !busy) {
+    // 启动方孤儿：记录带 owner_pid、启动方已退出、且调试端口无已建立连接 → 立刻收，
+    // 不看启动时间（会话被掐断杀掉启动方后，下一次开跑前的自检巡检即清）。
+    const ownerPid = record.owner_pid
+    const ownerGone = ownerPid !== null && !isAlive(ownerPid)
+    const orphaned = ownerGone && !busy
+    if (orphaned || (stale && !busy)) {
       const receipt = await closeImpl(
         { pid: record.pid, port: record.port, userDataDir: record.user_data_dir, recordPath, binary: record.binary, bundleId: record.bundle_id },
         { isAlive, commandLineImpl: deps.commandLineImpl, portListenerPidsImpl: deps.portListenerPidsImpl },
@@ -1396,18 +1423,23 @@ export async function sweepAcceptanceBrowsers(deps: SweepDeps = {}): Promise<Swe
           pid: record.pid,
           port: record.port,
           action: 'kept',
+          startedAt: record.started_at,
           detail: `关闭未成功（via=${receipt.via}，进程未退，归属记录保留），下次 sweep 再处理`,
           receipt,
         })
         continue
       }
       counts.closed += 1
+      if (orphaned) counts.closedOrphaned += 1
       entries.push({
         recordPath,
         pid: record.pid,
         port: record.port,
-        action: 'closed-stale',
-        detail: `${record.port === 0 ? '启动中记录（未写调试端口）' : '启动超过 24 小时且调试端口无连接'}：按关闭流程收掉（via=${receipt.via}，${receipt.elapsed_ms}ms${receipt.record_kept ? '，进程未退，记录保留' : ''}）`,
+        action: orphaned ? 'closed-orphaned' : 'closed-stale',
+        startedAt: record.started_at,
+        detail: orphaned
+          ? `启动方已退出（owner pid ${ownerPid}）${record.port === 0 ? '，启动中记录（未写调试端口）' : '，调试端口无已建立连接'}：按关闭流程收掉（via=${receipt.via}，${receipt.elapsed_ms}ms${receipt.record_kept ? '，进程未退，记录保留' : ''}）`
+          : `${record.port === 0 ? '启动中记录（未写调试端口）' : '启动超过 24 小时且调试端口无连接'}：按关闭流程收掉（via=${receipt.via}，${receipt.elapsed_ms}ms${receipt.record_kept ? '，进程未退，记录保留' : ''}）`,
         receipt,
       })
       continue
@@ -1418,9 +1450,12 @@ export async function sweepAcceptanceBrowsers(deps: SweepDeps = {}): Promise<Swe
       pid: record.pid,
       port: record.port,
       action: 'kept',
-      detail: stale
-        ? '启动超过 24 小时但调试端口有已建立连接，不动'
-        : `启动 ${Math.max(0, Math.floor((now() - Date.parse(record.started_at)) / 60000))} 分钟，不到 24 小时，不动`,
+      startedAt: record.started_at,
+      detail: ownerGone && busy
+        ? '启动方已退出但调试端口有已建立连接（有人在用），不动'
+        : stale
+          ? '启动超过 24 小时但调试端口有已建立连接，不动'
+          : `启动 ${Math.max(0, Math.floor((now() - Date.parse(record.started_at)) / 60000))} 分钟，不到 24 小时，不动`,
     })
   }
   return { entries, ...counts }

@@ -14,6 +14,7 @@ import { describe, expect, it } from 'bun:test'
 import { readOpenExternalRecords } from './launch.ts'
 import {
   accountLabelMatchesIdentifier,
+  acceptanceBrowserStartOptions,
   buildBrowserEvidence,
   checkDenyOpenExternalRecord,
   clipboardAuthorizeUrl,
@@ -204,5 +205,18 @@ describe('buildBrowserEvidence（browser.json 证据，POO-547）', () => {
     )
     expect(evidence.close_via).toBe('sigkill')
     expect(evidence.exited).toBe(false)
+  })
+})
+
+describe('acceptanceBrowserStartOptions（传给验收浏览器入口的启动参数，POO-547）', () => {
+  it('进程内调用带 ownerPid=本进程：启动方退出后下一次 sweep 立刻收', () => {
+    const options = acceptanceBrowserStartOptions(0)
+    expect(options.ownerPid).toBe(process.pid)
+    expect(options.extraArgs).toEqual(['--disable-gpu'])
+  })
+
+  it('固定调试端口原样透传给入口', () => {
+    expect(acceptanceBrowserStartOptions(9222).port).toBe(9222)
+    expect(acceptanceBrowserStartOptions(0).port).toBe(0)
   })
 })

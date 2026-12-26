@@ -854,7 +854,13 @@ describe('POO-494 e2e-preflight', () => {
             binary: '/bin/echo',
             note: '清单查询失败（网络不可达），沿用上次版本 159.0.8154.112',
           }),
-          sweep: async () => ({ cleaned: 2, closed: 1, kept: 3 }),
+          sweep: async () => ({
+            cleaned: 2,
+            closed: 1,
+            closedOrphaned: 1,
+            kept: 3,
+            keptEntries: [{ pid: 113, startedAt: '2026-12-26T08:00:00.000Z' }],
+          }),
           listUnmanaged: async () => ({
             unmanaged: [{ pid: 201, profileDir: null, port: 9222, startedAt: null }, { pid: 207, profileDir: '/Users/wow/pool417-profile', port: 9333, startedAt: null }],
             stranded: [{ pid: 301, userDataDir: '/tmp/polo-acceptance-browser-x', port: 0, startedAt: null }],
@@ -865,10 +871,11 @@ describe('POO-494 e2e-preflight', () => {
       expect(item?.status).toBe('pass')
       expect(item?.detail).toContain('159.0.8154.112')
       expect(item?.detail).toContain('沿用上次版本 159.0.8154.112')
-      expect(item?.detail).toContain('sweep 清理 3 条遗留（已不在 2、陈旧关闭 1）')
+      expect(item?.detail).toContain('sweep 清理 4 条遗留（已不在 2、陈旧关闭 1、启动方已退出 1）')
       expect(item?.detail).toContain('发现 2 个非入口启动的验收浏览器')
       expect(item?.detail).toContain('发现 1 个失联的入口浏览器')
       const log = readFileSync(report.logPath, 'utf8')
+      expect(log).toContain('# acceptance-browser sweep: cleaned=2 closed=1 closedOrphaned=1 kept=3（pid=113（启动 2026-12-26T08:00:00.000Z）） pidReused=0 invalid=0')
       expect(log).toContain('# acceptance-browser list-unmanaged: unmanaged pid=201,pid=207 / stranded pid=301')
       expect(report.exitCode).toBe(0)
     })

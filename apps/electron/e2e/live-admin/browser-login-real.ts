@@ -37,6 +37,7 @@ import {
   type BrowserCloseVia,
   type CloseReceipt,
   type StartedBrowser,
+  type StartAcceptanceBrowserOptions,
 } from './acceptance-browser.ts'
 import {
   attachMainWindow,
@@ -240,6 +241,15 @@ export function buildBrowserEvidence(
     exited: receipt.exited,
     record_path: browser.recordPath,
   }
+}
+
+/**
+ * 本 driver 经验收浏览器入口起浏览器的参数（纯函数，单测钉形状）：进程内调用并自己负责
+ * 关闭的调用方带 ownerPid=本进程——driver 被掐断后，下一次开跑前的自检巡检（sweep）会
+ * 立刻收掉这份浏览器，而不是等 24 小时宽限（POO-547 会话被掐断场景）。
+ */
+export function acceptanceBrowserStartOptions(chromeDebugPort: number): StartAcceptanceBrowserOptions {
+  return { ownerPid: process.pid, port: chromeDebugPort, extraArgs: ['--disable-gpu'] }
 }
 
 /** 附着 headless Chrome 的首个 page 目标（--headless=new 自带 about:blank）。 */
@@ -708,7 +718,7 @@ async function main(): Promise<void> {
       // 视口与改前一致）；入口拒绝或启动失败也要留 browser.json（m8）。
       console.error(`[live-admin] 经验收浏览器入口启动 Chrome for Testing（remote-debugging-port=${chromeDebugPort}）`)
       try {
-        startedBrowser = await startAcceptanceBrowser({ port: chromeDebugPort, extraArgs: ['--disable-gpu'] })
+        startedBrowser = await startAcceptanceBrowser(acceptanceBrowserStartOptions(chromeDebugPort))
       } catch (error) {
         const rejection = {
           rejected: true,

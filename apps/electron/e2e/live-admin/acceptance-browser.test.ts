@@ -45,6 +45,7 @@ import {
   sweepAcceptanceBrowsers,
   type CloseReceipt,
   type OwnershipRecord,
+  type SweepDeps,
 } from './acceptance-browser.ts'
 import { sleep } from './cdp.ts'
 import { LiveAdminError } from './launch.ts'
@@ -236,6 +237,7 @@ const baseRecord = (overrides: Partial<OwnershipRecord> = {}): Partial<Ownership
   schema_version: 1,
   pid: 1,
   port: 0,
+  owner_pid: null,
   ws_url: 'ws://127.0.0.1:1/devtools/browser/x',
   user_data_dir: join(tmpdir(), 'poo547-no-such-dir'),
   binary: CFT_LAYOUT_BINARY,
@@ -749,8 +751,21 @@ describe('startAcceptanceBrowser（假进程 + 假调试端点）', () => {
     expect(record.schema_version).toBe(1)
     expect(record.pid).toBe(424242)
     expect(record.port).toBe(endpoint.port)
+    expect(record.owner_pid).toBeNull() // 命令行口径：不带 ownerPid → null（按 24 小时宽限巡检）
     expect(record.user_data_dir).toBe(started.userDataDir)
     expect(record.bundle_id).toBe(CF_TESTING_BUNDLE_ID)
+  })
+
+  it('ownerPid：进程内调用方（browser-login-real）传入 → 写进归属记录 owner_pid', async () => {
+    const root = tempRoot('start-ownerpid')
+    const endpoint = makeFakeEndpoint()
+    const child = makeFakeChild(424252)
+    const started = await startAcceptanceBrowser({
+      ...startBaseOptions(root, child, endpoint.port, 'random'),
+      ownerPid: process.pid,
+    })
+    const record = JSON.parse(readFileSync(started.recordPath, 'utf8')) as OwnershipRecord
+    expect(record.owner_pid).toBe(process.pid)
   })
 
   it('默认参数带 --window-size=1440,900，extraArgs 透传（M3）', async () => {
@@ -1513,6 +1528,107 @@ describe('sweepAcceptanceBrowsers（巡检：invalid / cleaned-dead / pid-reused
   })
 })
 
+// ------------------------------------------------------------------ 启动方孤儿回收（closed-orphaned）
+
+describe('sweepAcceptanceBrowsers 启动方孤儿回收（会话被掐断 → 下一次巡检立刻收，POO-547）', () => {
+  const BROWSER_PID = 300
+  const OWNER_PID = 5000
+
+  /** 夹具：一条 10 分钟前启动（未满 24h）、身份核对可过的记录；启动方存活可注入（不依赖真实 pid）。 */
+  async function runOrphanSweep(recordOverrides: Partial<OwnershipRecord>, depsOverrides: Partial<SweepDeps> = {}) {
+    const root = tempRoot('orphan-sweep')
+    const recordsDir = join(root, 'records')
+    mkdirSync(recordsDir, { recursive: true })
+    const identityDir = makeIdentityDir()
+    const recordPath = writeRecordFile(recordsDir, 'polo-acceptance-browser-orphan.json', baseRecord({
+      pid: BROWSER_PID,
+      port: 7788,
+      owner_pid: OWNER_PID,
+      user_data_dir: identityDir,
+      started_at: new Date(Date.now() - 10 * 60 * 1000).toISOString(),
+      ...recordOverrides,
+    }))
+    const closeCalls: Array<{ pid: number; port: number; recordPath?: string }> = []
+    const result = await sweepAcceptanceBrowsers({
+      recordsDir,
+      // 默认：浏览器活着、命令行与记录一致（带夹具真实身份目录）、启动方活着、无已建立连接；各项按用例覆盖。
+      isAlive: (pid) => (pid === BROWSER_PID ? true : pid === OWNER_PID),
+      commandLineImpl: (pid) => (pid === BROWSER_PID ? `${CFT_LAYOUT_BINARY} --headless=new --user-data-dir=${identityDir}` : ''),
+      hasActiveConnections: () => false,
+      closeImpl: async (target) => {
+        closeCalls.push({ pid: target.pid, port: target.port, recordPath: target.recordPath })
+        rmSync(target.userDataDir ?? '', { recursive: true, force: true })
+        if (target.recordPath) rmSync(target.recordPath, { force: true })
+        return { via: 'browser-close', elapsed_ms: 5, pid: target.pid, port: target.port, exited: true }
+      },
+      ...depsOverrides,
+    })
+    return { result, closeCalls, identityDir, recordPath }
+  }
+
+  it('启动方在、无连接、未满 24 小时 → 不动（宽限期内）', async () => {
+    const { result, closeCalls, identityDir, recordPath } = await runOrphanSweep({})
+    expect(result.closedOrphaned).toBe(0)
+    expect(result.closed).toBe(0)
+    expect(result.kept).toBe(1)
+    expect(closeCalls).toEqual([])
+    expect(existsSync(recordPath)).toBe(true)
+    expect(existsSync(identityDir)).toBe(true)
+    expect(typeof result.entries[0]?.startedAt).toBe('string') // kept 条目带 startedAt 供预检日志列 pid 与启动时间
+  })
+
+  it('启动方已不在、无连接 → 立刻收：closed-orphaned（不看启动时间），现场清净', async () => {
+    const { result, closeCalls, identityDir, recordPath } = await runOrphanSweep({}, {
+      isAlive: (pid) => pid === BROWSER_PID, // 启动方 5000 已不在
+    })
+    expect(result.closedOrphaned).toBe(1)
+    expect(result.closed).toBe(1)
+    expect(result.kept).toBe(0)
+    const entry = result.entries.find((e) => e.action === 'closed-orphaned')
+    expect(entry?.detail).toContain('启动方已退出')
+    expect(closeCalls).toEqual([{ pid: BROWSER_PID, port: 7788, recordPath }])
+    expect(existsSync(recordPath)).toBe(false)
+    expect(existsSync(identityDir)).toBe(false)
+  })
+
+  it('启动方已不在、但调试端口有已建立连接 → 不动（有人在用）', async () => {
+    const { result, closeCalls, identityDir, recordPath } = await runOrphanSweep({}, {
+      isAlive: (pid) => pid === BROWSER_PID,
+      hasActiveConnections: () => true,
+    })
+    expect(result.closedOrphaned).toBe(0)
+    expect(result.kept).toBe(1)
+    expect(closeCalls).toEqual([])
+    expect(existsSync(recordPath)).toBe(true)
+    expect(existsSync(identityDir)).toBe(true)
+    expect(result.entries[0]?.detail).toContain('有人在用')
+  })
+
+  it('没有 owner_pid（命令行启动）且未满 24 小时 → 不动（按 24 小时宽限口径）', async () => {
+    const { result, closeCalls, identityDir, recordPath } = await runOrphanSweep({ owner_pid: null }, {
+      isAlive: (pid) => pid === BROWSER_PID, // 除浏览器 pid 外一律算不在：没 owner_pid 也不触发孤儿回收
+    })
+    expect(result.closedOrphaned).toBe(0)
+    expect(result.kept).toBe(1)
+    expect(closeCalls).toEqual([])
+    expect(existsSync(recordPath)).toBe(true)
+    expect(existsSync(identityDir)).toBe(true)
+  })
+
+  it('port 0（启动中记录）且启动方已不在 → 立刻收 closed-orphaned', async () => {
+    const { result, closeCalls, identityDir, recordPath } = await runOrphanSweep({ port: 0, ws_url: '' }, {
+      isAlive: (pid) => pid === BROWSER_PID,
+    })
+    expect(result.closedOrphaned).toBe(1)
+    const entry = result.entries.find((e) => e.action === 'closed-orphaned')
+    expect(entry?.detail).toContain('启动方已退出')
+    expect(entry?.detail).toContain('启动中记录')
+    expect(closeCalls).toEqual([{ pid: BROWSER_PID, port: 0, recordPath }])
+    expect(existsSync(recordPath)).toBe(false)
+    expect(existsSync(identityDir)).toBe(false)
+  })
+})
+
 // ------------------------------------------------------------------ list-unmanaged
 
 describe('parseUnmanagedChromeProcesses / listUnmanagedChrome（只报不动的清单解析）', () => {
@@ -1690,6 +1806,11 @@ describe('compareVersions / 归属记录文件与形状 / stop 路径校验', ()
     expect(parseOwnershipRecordFile(ok).pid).toBe(1)
     const starting = writeRecordFile(root, 'polo-acceptance-browser-starting.json', baseRecord({ ws_url: '', port: 0 }))
     expect(parseOwnershipRecordFile(starting).ws_url).toBe('')
+    // 旧记录（owner_pid 字段出现前）：缺字段按 null 解析（命令行启动口径），不判非法。
+    const legacy = JSON.parse(JSON.stringify(baseRecord())) as Record<string, unknown>
+    delete legacy.owner_pid
+    const legacyPath = writeRecordFile(root, 'polo-acceptance-browser-legacy.json', legacy as Partial<OwnershipRecord>)
+    expect(parseOwnershipRecordFile(legacyPath).owner_pid).toBeNull()
 
     const cases: Array<[string, Partial<OwnershipRecord>, string]> = [
       ['neg-pid', baseRecord({ pid: -3 }), 'pid 不是正整数'],
@@ -1698,6 +1819,8 @@ describe('compareVersions / 归属记录文件与形状 / stop 路径校验', ()
       ['bad-port', baseRecord({ port: 70000 }), 'port'],
       ['empty-dir', baseRecord({ user_data_dir: '' }), 'user_data_dir'],
       ['bad-time', baseRecord({ started_at: 'not-a-time' }), 'started_at'],
+      ['bad-owner-pid', baseRecord({ owner_pid: 0 }), 'owner_pid'],
+      ['neg-owner-pid', baseRecord({ owner_pid: -2 }), 'owner_pid'],
     ]
     for (const [name, record, why] of cases) {
       const path = writeRecordFile(root, `polo-acceptance-browser-${name}.json`, record)

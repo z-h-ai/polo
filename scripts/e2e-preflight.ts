@@ -131,7 +131,17 @@ export type StagingQuery = (input: StagingQueryInput) => Promise<StagingQueryRes
 /** 第 7 项（POO-547）的三件探测：解析浏览器 / sweep / list-unmanaged（单测注入 stub）。 */
 export interface AcceptanceBrowserProbe {
   resolveBrowser?: () => Promise<{ version: string; binary: string; note?: string }>
-  sweep?: () => Promise<{ cleaned: number; closed: number; kept: number; pidReused?: number; invalid?: number }>
+  sweep?: () => Promise<{
+    cleaned: number
+    closed: number
+    /** 启动方已退出且无连接、立刻按关闭流程收掉的条数。 */
+    closedOrphaned?: number
+    kept: number
+    pidReused?: number
+    invalid?: number
+    /** 宽限期内不动的条目（pid 与启动时间）：预检日志行列出，方便人看见。 */
+    keptEntries?: ReadonlyArray<{ pid: number; startedAt?: string | null }>
+  }>
   listUnmanaged?: () => Promise<UnmanagedChromeReport>
 }
 
@@ -143,7 +153,17 @@ export const defaultAcceptanceBrowserProbe: Required<AcceptanceBrowserProbe> = {
   },
   sweep: async () => {
     const result = await sweepAcceptanceBrowsers()
-    return { cleaned: result.cleaned, closed: result.closed, kept: result.kept, pidReused: result.pidReused, invalid: result.invalid }
+    return {
+      cleaned: result.cleaned,
+      closed: result.closed,
+      closedOrphaned: result.closedOrphaned,
+      kept: result.kept,
+      pidReused: result.pidReused,
+      invalid: result.invalid,
+      keptEntries: result.entries
+        .filter((entry) => entry.action === 'kept')
+        .map((entry) => ({ pid: entry.pid, startedAt: entry.startedAt ?? null })),
+    }
   },
   listUnmanaged: async () => listUnmanagedAndStrandedChrome(),
 }
@@ -160,7 +180,7 @@ export const ACCEPTANCE_BROWSER_STUB_ENV = 'POO_E2E_PREFLIGHT_AB_STUB'
 export const ACCEPTANCE_BROWSER_STUB_ACK_ENV = 'POO_E2E_PREFLIGHT_AB_STUB_ACK'
 const stubbedAcceptanceBrowserProbe: Required<AcceptanceBrowserProbe> = {
   resolveBrowser: async () => ({ version: '159.0.8154.112-stub', binary: '/bin/echo' }),
-  sweep: async () => ({ cleaned: 0, closed: 0, kept: 0 }),
+  sweep: async () => ({ cleaned: 0, closed: 0, closedOrphaned: 0, kept: 0 }),
   listUnmanaged: async () => ({ unmanaged: [], stranded: [] }),
 }
 
@@ -923,13 +943,19 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
   let sweepPart = ''
   try {
     const sweep = await browserProbe.sweep()
-    const sweptCount = sweep.cleaned + sweep.closed
-    sweepPart = sweptCount > 0 ? `；sweep 清理 ${sweptCount} 条遗留（已不在 ${sweep.cleaned}、陈旧关闭 ${sweep.closed}）` : '；sweep 无遗留'
+    const closedOrphaned = sweep.closedOrphaned ?? 0
+    const sweptCount = sweep.cleaned + sweep.closed + closedOrphaned
+    const orphanedPart = closedOrphaned > 0 ? `、启动方已退出 ${closedOrphaned}` : ''
+    sweepPart = sweptCount > 0 ? `；sweep 清理 ${sweptCount} 条遗留（已不在 ${sweep.cleaned}、陈旧关闭 ${sweep.closed}${orphanedPart}）` : '；sweep 无遗留'
     const pidReused = sweep.pidReused ?? 0
     const invalidRecords = sweep.invalid ?? 0
     if (pidReused > 0) sweepPart += `；sweep 另删 ${pidReused} 条身份核对不过的记录（进程未动）`
     if (invalidRecords > 0) sweepPart += `；${invalidRecords} 条非法归属记录未动`
-    logLine(log, `# acceptance-browser sweep: cleaned=${sweep.cleaned} closed=${sweep.closed} kept=${sweep.kept} pidReused=${pidReused} invalid=${invalidRecords}`)
+    // kept 条目（宽限期内不动）列出 pid 与启动时间，非阻断，方便人看见还有什么在宽限。
+    const keptList = (sweep.keptEntries ?? [])
+      .map((entry) => `pid=${entry.pid}${entry.startedAt ? `（启动 ${entry.startedAt}）` : ''}`)
+      .join('、')
+    logLine(log, `# acceptance-browser sweep: cleaned=${sweep.cleaned} closed=${sweep.closed} closedOrphaned=${closedOrphaned} kept=${sweep.kept}${keptList ? `（${keptList}）` : ''} pidReused=${pidReused} invalid=${invalidRecords}`)
   } catch (error) {
     sweepPart = `；sweep 失败（${error instanceof Error ? error.message : String(error)}，遗留未清，非阻断）`
     logLine(log, `# acceptance-browser sweep failed: ${error instanceof Error ? error.name : String(error)}`)
