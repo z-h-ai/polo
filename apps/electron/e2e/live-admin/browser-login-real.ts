@@ -2,16 +2,19 @@
 // 的隔离客户端，用「密码预登录 + 真实 consent 页」走完浏览器登录。
 //
 // 与 browser-login.ts（fake-admin 决策端点扮演确认）不同，这里没有人肉或假端点：
-// headless Chrome 打开 authorizeUrl（与 admin 同源）→ 在同一页面上下文里 fetch
+// 验收浏览器入口（acceptance-browser.ts，POO-547）启动的 Chrome for Testing 打开
+// authorizeUrl（与 admin 同源）→ 在同一页面上下文里 fetch
 // POST /api/auth/login（头 x-client: organization-console，body {identifier, password}，
-// business 账号只发 organization_session HttpOnly cookie）→ cookie 落进这个 Chrome
-// 的 cookie jar → 重新 goto authorizeUrl → 确认页直接出 consent 卡 → 点击批准/拒绝
+// business 账号只发 organization_session HttpOnly cookie）→ cookie 落进这个
+// 浏览器的 cookie jar → 重新 goto authorizeUrl → 确认页直接出 consent 卡 → 点击批准/拒绝
 // → 客户端侧轮询登录结果。密码预登录是 staging 验收唯一不需要短信的可行路径。
 //
 // authorizeUrl 来源：客户端登录卡的「复制登录链接」按钮（Electron clipboard 写的是
 // 系统剪贴板），本进程 pbpaste 轮询读取。客户端点开始触发的 shell.openExternal 由
 // launch wrapper 拦成「录制不真开」（POO-544，记录在实例 run/open-external.jsonl），
 // 用户日常浏览器零新页；本 journey 断言录制记录与剪贴板 authorizeUrl 一致。
+// 浏览器腿一律走验收浏览器入口（POO-547）：Chrome for Testing + 一次性身份目录，
+// 用完由入口正常关闭并删目录，证据目录写 browser.json（二进制/版本/bundle id/关闭方式与耗时）。
 //
 // 用法（先 launch.ts 起实例，--admin-url 与本 journey 的 --admin-origin 必须同源）：
 //   bun apps/electron/e2e/live-admin/launch.ts --admin-url https://staging.admin.z-h-ai.com/ --account enterprise
@@ -25,10 +28,17 @@
 // 短信验证码模式（--sms-bearer，polo-admin 仓 scripts/run-phone-auth-e2e.ts 起的
 // provider）只在参数层预留，尚未实现：给了参数直接报用法错误。
 
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
+import { spawnSync } from 'node:child_process'
+import {
+  closeAcceptanceBrowser,
+  startAcceptanceBrowser,
+  type BrowserCloseVia,
+  type CloseReceipt,
+  type StartedBrowser,
+  type StartAcceptanceBrowserOptions,
+} from './acceptance-browser.ts'
 import {
   attachMainWindow,
   attachTarget,
@@ -81,7 +91,6 @@ const LOGIN_X_CLIENT = 'organization-console'
 /** deny 后客户端登录卡的拒绝文案锚（与 browser-login.ts 的 DENIED_PATTERN 同一 locale 键）。 */
 const DENIED_PATTERN = 'declined in the browser|拒绝了本次登录'
 
-const CHROME_DEFAULT_BINARY = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
 const CHROME_START_TIMEOUT_MS = 20000
 const PAGE_LOAD_TIMEOUT_MS = 20000
 const CONSENT_WAIT_TIMEOUT_MS = 20000
@@ -203,84 +212,44 @@ export function checkDenyOpenExternalRecord(records: OpenExternalRecord[], autho
   }
 }
 
-// ------------------------------------------------------------------ headless Chrome
+// ------------------------------------------------------------------ 验收浏览器（POO-547）
 
-interface HeadlessChromeHandle {
-  child: ChildProcess
-  wsUrl: string
-  userDataDir: string
+/** browser.json 证据（浏览器腿必含，evidence-and-report.md §1）：入口起、入口收的回执。 */
+export interface BrowserEvidence {
+  binary: string
+  version: string
+  bundle_id: string
+  close_via: BrowserCloseVia
+  /** 关闭流程耗时毫秒（从进关闭函数到确认退出）。 */
+  close_elapsed_ms: number
+  exited: boolean
+  /** 归属记录路径（启动时写、正常关闭后删）。 */
+  record_path: string
+}
+
+/** 组装 browser.json（纯函数，单测钉形状）。 */
+export function buildBrowserEvidence(
+  browser: Pick<StartedBrowser, 'binary' | 'version' | 'bundleId' | 'recordPath'>,
+  receipt: Pick<CloseReceipt, 'via' | 'elapsed_ms' | 'exited'>,
+): BrowserEvidence {
+  return {
+    binary: browser.binary,
+    version: browser.version,
+    bundle_id: browser.bundleId,
+    close_via: receipt.via,
+    close_elapsed_ms: receipt.elapsed_ms,
+    exited: receipt.exited,
+    record_path: browser.recordPath,
+  }
 }
 
 /**
- * 起独立 headless Chrome（每次新建 user-data-dir，cookie jar 只属于本次）。
- * --remote-debugging-port=0 时从 stderr 解析「DevTools listening on ws://…」；
- * 固定端口（--chrome-debug-port）改轮询 /json/version（fetchBrowserWsUrl）。
+ * 本 driver 经验收浏览器入口起浏览器的参数（纯函数，单测钉形状）：进程内调用并自己负责
+ * 关闭的调用方带 ownerPid=本进程——driver 被掐断后，下一次开跑前的自检巡检（sweep）会
+ * 立刻收掉这份浏览器，而不是等 24 小时宽限（POO-547 会话被掐断场景）。
  */
-async function launchHeadlessChrome(options: { binary: string; debugPort: number }): Promise<HeadlessChromeHandle> {
-  const userDataDir = mkdtempSync(join(tmpdir(), 'browser-login-real-chrome-'))
-  const child = spawn(options.binary, [
-    '--headless=new',
-    '--disable-gpu',
-    '--no-first-run',
-    `--user-data-dir=${userDataDir}`,
-    `--remote-debugging-port=${options.debugPort}`,
-    '--window-size=1440,900',
-    'about:blank',
-  ], { stdio: ['ignore', 'ignore', 'pipe'] })
-
-  let stderrText = ''
-  const wsFromStderr = new Promise<string>((resolveWs, rejectWs) => {
-    child.stderr?.on('data', (chunk: Buffer) => {
-      stderrText += chunk.toString()
-      const match = /DevTools listening on (ws:\/\/\S+)/.exec(stderrText)
-      if (match) resolveWs(match[1])
-    })
-    child.once('exit', () => rejectWs(new LiveAdminError('CHROME_LAUNCH_FAILED', 'headless Chrome 提前退出（没等到 DevTools 监听行）', 1)))
-  })
-  // 超时/失败路径上的悬挂 rejection 不炸进程。
-  wsFromStderr.catch(() => {})
-
-  const deadline = Date.now() + CHROME_START_TIMEOUT_MS
-  let wsUrl: string | null = null
-  if (options.debugPort > 0) {
-    while (Date.now() < deadline && !wsUrl) {
-      if (child.exitCode !== null || child.signalCode !== null) break
-      wsUrl = await fetchBrowserWsUrl(options.debugPort, 2000).catch(() => null)
-      if (!wsUrl) await sleep(300)
-    }
-  } else {
-    // 计时器在 race 出结果后清掉，不挂事件循环（否则进程收尾要多等满 20 秒）。
-    let startTimer: ReturnType<typeof setTimeout> | null = null
-    const timeout = new Promise<null>((resolveTimer) => {
-      startTimer = setTimeout(() => resolveTimer(null), CHROME_START_TIMEOUT_MS)
-    })
-    wsUrl = await Promise.race([wsFromStderr.catch(() => null), timeout])
-    if (startTimer) clearTimeout(startTimer)
-  }
-  if (!wsUrl) {
-    await killChrome(child)
-    rmSync(userDataDir, { recursive: true, force: true })
-    throw new LiveAdminError(
-      'CHROME_LAUNCH_FAILED',
-      `${CHROME_START_TIMEOUT_MS}ms 内没拿到 headless Chrome 的调试 WebSocket${options.debugPort > 0 ? '（/json/version 轮询超时）' : '（stderr 未出现 DevTools listening 行）'}`,
-      1,
-      '核对 --chrome-binary 指向的 Chrome 可执行文件存在；或用 --chrome-debug-port 指定固定端口。',
-    )
-  }
-  return { child, wsUrl, userDataDir }
-}
-
-/** 关 Chrome：先 SIGTERM 给 3 秒善后，不退再 SIGKILL。 */
-async function killChrome(child: ChildProcess): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) return
-  child.kill('SIGTERM')
-  await new Promise<void>((resolveKill) => {
-    const timer = setTimeout(() => {
-      try { child.kill('SIGKILL') } catch { /* 已退出 */ }
-      resolveKill()
-    }, 3000)
-    child.once('exit', () => { clearTimeout(timer); resolveKill() })
-  })
+export function acceptanceBrowserStartOptions(chromeDebugPort: number): StartAcceptanceBrowserOptions {
+  return { ownerPid: process.pid, port: chromeDebugPort, extraArgs: ['--disable-gpu'] }
 }
 
 /** 附着 headless Chrome 的首个 page 目标（--headless=new 自带 about:blank）。 */
@@ -635,7 +604,7 @@ export async function runBrowserLoginReal(
 
 async function main(): Promise<void> {
   let clientStderrPath: string | null = null
-  let chromeHandle: HeadlessChromeHandle | null = null
+  let startedBrowser: StartedBrowser | null = null
   let chromeCdp: CdpClient | null = null
   try {
     const argv = process.argv.slice(2)
@@ -649,6 +618,13 @@ async function main(): Promise<void> {
     const scenarioArg = getArg('--scenario') ?? 'approve'
     if (scenarioArg !== 'approve' && scenarioArg !== 'deny') {
       throw new LiveAdminError('USAGE_ERROR', `--scenario 只收 approve/deny，收到：${scenarioArg}`, 2)
+    }
+    if (hasArg('--chrome-binary')) {
+      throw new LiveAdminError(
+        'USAGE_ERROR',
+        '--chrome-binary 已移除（POO-547）：浏览器腿一律走验收浏览器入口（Chrome for Testing，入口自行解析与校验），不再接受指向任意浏览器；要换调试端口用 --chrome-debug-port',
+        2,
+      )
     }
     const scenario = scenarioArg as BrowserLoginRealScenario
     // TODO(POO-430 follow-up)：短信验证码预登录（--sms-bearer，polo-admin 仓
@@ -730,20 +706,31 @@ async function main(): Promise<void> {
     if (!Number.isFinite(chromeDebugPort) || chromeDebugPort < 0 || chromeDebugPort > 65535) {
       throw new LiveAdminError('USAGE_ERROR', `--chrome-debug-port 必须是 0..65535，收到：${chromeDebugPortRaw}`, 2)
     }
-    const chromeBinary = getArg('--chrome-binary') ?? CHROME_DEFAULT_BINARY
-    if (!existsSync(chromeBinary)) {
-      throw new LiveAdminError('CHROME_BINARY_MISSING', `Chrome 可执行文件不存在：${chromeBinary}`, 1, '用 --chrome-binary 指向本机 Chrome（或 Chromium）可执行文件。')
-    }
 
     // 连客户端主窗口。
     const cdp = await CdpClient.connect(session.cdp_ws_url)
     try {
       const mainSession = await attachMainWindow(cdp)
 
-      // 起独立 headless Chrome 并附着它的 page。
-      console.error(`[live-admin] 启动 headless Chrome（remote-debugging-port=${chromeDebugPort}，user-data-dir 每次新建）`)
-      chromeHandle = await launchHeadlessChrome({ binary: chromeBinary, debugPort: chromeDebugPort })
-      chromeCdp = await CdpClient.connect(chromeHandle.wsUrl)
+      // 起验收浏览器（POO-547 统一入口：Chrome for Testing + 一次性身份目录 + 归属记录），
+      // 并附着它的 page。没有「指向任意浏览器」的选项——入口自己解析与校验。
+      // extraArgs 带回旧实现的 --disable-gpu（连同入口默认的 --window-size=1440,900，
+      // 视口与改前一致）；入口拒绝或启动失败也要留 browser.json（m8）。
+      console.error(`[live-admin] 经验收浏览器入口启动 Chrome for Testing（remote-debugging-port=${chromeDebugPort}）`)
+      try {
+        startedBrowser = await startAcceptanceBrowser(acceptanceBrowserStartOptions(chromeDebugPort))
+      } catch (error) {
+        const rejection = {
+          rejected: true,
+          code: error instanceof LiveAdminError ? error.code : 'START_FAILED',
+          message: error instanceof Error ? error.message : String(error),
+        }
+        writeFileSync(join(dir, 'browser.json'), `${JSON.stringify(rejection, null, 2)}\n`, { mode: 0o600 })
+        console.error(`[live-admin] 验收浏览器未能启动（已写 browser.json）：${rejection.message}`)
+        throw error
+      }
+      console.error(`[live-admin] 验收浏览器就绪（版本 ${startedBrowser.version}，pid ${startedBrowser.pid}，调试端口 ${startedBrowser.port}）`)
+      chromeCdp = await CdpClient.connect(startedBrowser.wsUrl)
       const chromeSession = await attachChromePage(chromeCdp)
 
       const result = await runBrowserLoginReal(mainSession, chromeSession, {
@@ -763,9 +750,20 @@ async function main(): Promise<void> {
       process.exitCode = result.ok ? 0 : 1
     } finally {
       chromeCdp?.close()
-      if (chromeHandle) {
-        await killChrome(chromeHandle.child)
-        rmSync(chromeHandle.userDataDir, { recursive: true, force: true })
+      // 入口正常关闭（Browser.close → SIGTERM → SIGKILL 升级）并删一次性身份目录与归属
+      // 记录；browser.json（浏览器与版本、关闭方式与耗时）写进证据目录。
+      if (startedBrowser) {
+        const receipt = await closeAcceptanceBrowser({
+          pid: startedBrowser.pid,
+          port: startedBrowser.port,
+          userDataDir: startedBrowser.userDataDir,
+          recordPath: startedBrowser.recordPath,
+          binary: startedBrowser.binary,
+          bundleId: startedBrowser.bundleId,
+        })
+        const evidence = buildBrowserEvidence(startedBrowser, receipt)
+        writeFileSync(join(dir, 'browser.json'), `${JSON.stringify(evidence, null, 2)}\n`, { mode: 0o600 })
+        console.error(`[live-admin] 验收浏览器已关闭（via=${receipt.via}，${receipt.elapsed_ms}ms，exited=${receipt.exited}）`)
       }
       cdp.close()
     }

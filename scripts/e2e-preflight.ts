@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * POO-494 — E2E 起跑环境预检（polo-acceptance-facts SKILL.md §1 七项自检的脚本化）。
+ * POO-494 — E2E 起跑环境预检（polo-acceptance-facts SKILL.md §1 八项自检的脚本化）。
  *
  * 用法：
  *   bun scripts/e2e-preflight.ts --instance-root <路径> --worktree <路径> \
@@ -68,6 +68,12 @@
  *                   输出卫生（审查 P2-2）：tokenStatus 走白名单、时间经 Date.parse 校验后
  *                   toISOString，detail/notes 只含平台、状态、ISO 时间、白名单版本串与固定文案，
  *                   CLI 原文/令牌/结果内容一律不透传。
+ *   acceptance-browser（POO-547）
+ *                   解析测试专用浏览器 Chrome for Testing（缺则自动装进
+ *                   ~/Library/Caches/polo-acceptance/；装成功或缓存可用 = pass；失败且无
+ *                   缓存 = blocked 并给手动安装命令）；跑一次 sweep 清会话掐断遗留（清掉
+ *                   几条写进 detail）；list-unmanaged 的结果作为非阻断提醒写进 detail
+ *                   （「发现 N 个非入口启动的验收浏览器」，只提醒不关）
  *
  * 检测本体目标 ≤1 分钟（第 7 项保活最长约 90 秒：状态查询 30s + 保活调用 60s；
  * 自愈触发的重构建/重装时间不计入检测，见日志 detection_ms）。
@@ -86,6 +92,12 @@ import {
 import { homedir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { parseArgs } from 'node:util'
+import {
+  listUnmanagedAndStrandedChrome,
+  resolveAcceptanceBrowser,
+  sweepAcceptanceBrowsers,
+  type UnmanagedChromeReport,
+} from '../apps/electron/e2e/live-admin/acceptance-browser.ts'
 import { formatGateSummary } from './gate-summary.ts'
 // POO-546 审查修复（P3-4）：夹具根解析与环境变量名的唯一出处（与 launch 侧共用同一模块）。
 import {
@@ -151,6 +163,62 @@ export interface StagingQueryResult {
 }
 export type StagingQuery = (input: StagingQueryInput) => Promise<StagingQueryResult>
 
+/** 第 8 项（POO-547）的三件探测：解析浏览器 / sweep / list-unmanaged（单测注入 stub）。 */
+export interface AcceptanceBrowserProbe {
+  resolveBrowser?: () => Promise<{ version: string; binary: string; note?: string }>
+  sweep?: () => Promise<{
+    cleaned: number
+    closed: number
+    /** 启动方已退出且无连接、立刻按关闭流程收掉的条数。 */
+    closedOrphaned?: number
+    kept: number
+    pidReused?: number
+    invalid?: number
+    /** 宽限期内不动的条目（pid 与启动时间）：预检日志行列出，方便人看见。 */
+    keptEntries?: ReadonlyArray<{ pid: number; startedAt?: string | null }>
+  }>
+  listUnmanaged?: () => Promise<UnmanagedChromeReport>
+}
+
+/** 默认真实现：走验收浏览器统一入口（acceptance-browser.ts）。 */
+export const defaultAcceptanceBrowserProbe: Required<AcceptanceBrowserProbe> = {
+  resolveBrowser: async () => {
+    const resolved = await resolveAcceptanceBrowser()
+    return { version: resolved.version, binary: resolved.binary, ...(resolved.note ? { note: resolved.note } : {}) }
+  },
+  sweep: async () => {
+    const result = await sweepAcceptanceBrowsers()
+    return {
+      cleaned: result.cleaned,
+      closed: result.closed,
+      closedOrphaned: result.closedOrphaned,
+      kept: result.kept,
+      pidReused: result.pidReused,
+      invalid: result.invalid,
+      keptEntries: result.entries
+        .filter((entry) => entry.action === 'kept')
+        .map((entry) => ({ pid: entry.pid, startedAt: entry.startedAt ?? null })),
+    }
+  },
+  listUnmanaged: async () => listUnmanagedAndStrandedChrome(),
+}
+
+/**
+ * 测试旋钮（同 PRODUCTION_SHAPE_CMD_ENV 惯例）：`POO_E2E_PREFLIGHT_AB_STUB` 设了、且配套
+ * 确认变量 `POO_E2E_PREFLIGHT_AB_STUB_ACK=1` 也在（只有测试会同时设两个），第 8 项才换内置
+ * 假探测（固定版本、sweep 零清理、无非受管浏览器），单测跑真脚本时不查清单、不下载、不真
+ * sweep——真探测会动本机缓存甚至网络下载 150MB，且 sweep 会碰他线会话的归属记录。
+ * 只设旋钮不设确认（真实运行被误设/残留）→ 第 8 项 fail-closed 判不通过并说明，绝不假绿。
+ * 正常使用两个都不要设置。
+ */
+export const ACCEPTANCE_BROWSER_STUB_ENV = 'POO_E2E_PREFLIGHT_AB_STUB'
+export const ACCEPTANCE_BROWSER_STUB_ACK_ENV = 'POO_E2E_PREFLIGHT_AB_STUB_ACK'
+const stubbedAcceptanceBrowserProbe: Required<AcceptanceBrowserProbe> = {
+  resolveBrowser: async () => ({ version: '159.0.8154.112-stub', binary: '/bin/echo' }),
+  sweep: async () => ({ cleaned: 0, closed: 0, closedOrphaned: 0, kept: 0 }),
+  listUnmanaged: async () => ({ unmanaged: [], stranded: [] }),
+}
+
 export const DEFAULT_STAGING_BASE_URL = 'https://staging.admin.z-h-ai.com/'
 export const DEFAULT_BUILD_CMD = 'bun run electron:build'
 
@@ -189,6 +257,8 @@ export interface PreflightOptions {
   connectorCliPath?: string | null
   /** 第 7 项可注入：lark-cli 命令跑器（单测假 CLI） */
   connectorCliRunner?: CliRunner
+  /** 可注入：验收浏览器三件探测（单测用 stub，不真解析/不真 sweep，POO-547） */
+  acceptanceBrowser?: AcceptanceBrowserProbe
 }
 
 export interface PreflightReport {
@@ -945,6 +1015,15 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
       healMs += Date.now() - start
     }
   }
+  // 异步版：验收浏览器解析（可能下载安装，分钟级）同样不计入检测预算（POO-547 m2）。
+  const timedHealAsync = async <T>(action: () => Promise<T>): Promise<T> => {
+    const start = Date.now()
+    try {
+      return await action()
+    } finally {
+      healMs += Date.now() - start
+    }
+  }
 
   // ── 第 1 项：目录真实路径（实例目录 + 工作树都过 realpath） ──────────
   let instanceRoot = resolve(options.instanceRoot)
@@ -1279,7 +1358,108 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
   for (const note of connectorIdentity.notes) logLine(log, note)
   items.push({ id: 'connector-identity', status: connectorIdentity.status, detail: connectorIdentity.detail })
 
-  return finish(items, log, options, startedAt, healMs, instanceRoot, worktree)
+  // ── 第 8 项：验收浏览器 Chrome for Testing（解析/巡检/只报不动，POO-547） ──
+  const stubEnvValue = process.env[ACCEPTANCE_BROWSER_STUB_ENV]
+  const stubAcked = process.env[ACCEPTANCE_BROWSER_STUB_ACK_ENV] === '1'
+  const stubbed = Boolean(stubEnvValue) && stubAcked
+  // 旋钮被设但缺确认变量：真实运行被误设/残留——fail-closed 判不通过，绝不假绿。
+  if (stubEnvValue && !stubAcked) {
+    logLine(log, `# ${ACCEPTANCE_BROWSER_STUB_ENV}=${stubEnvValue} 被设但缺 ${ACCEPTANCE_BROWSER_STUB_ACK_ENV}=1：真实运行不使用该旋钮，第 8 项判不通过`)
+    items.push({
+      id: 'acceptance-browser',
+      status: 'blocked',
+      detail: `测试旋钮 ${ACCEPTANCE_BROWSER_STUB_ENV} 被设为「${stubEnvValue}」但缺确认变量 ${ACCEPTANCE_BROWSER_STUB_ACK_ENV}=1——该旋钮只供测试配套使用，真实运行里出现说明环境被误设/残留；取消两个变量后重跑预检`,
+    })
+    return finish(items, log, options, startedAt, healMs, instanceRoot, worktree)
+  }
+  if (stubbed) {
+    // 旋钮生效必须显性化（y4：措辞如实——只有第 8 项是假的）：stdout 醒目横幅 + 第 8 项
+    // 明细带 [STUB] 前缀 + 汇总行带 [STUB:第8项] 标记。
+    const banner = `── [STUB] ${ACCEPTANCE_BROWSER_STUB_ENV} + ${ACCEPTANCE_BROWSER_STUB_ACK_ENV} 已覆盖第 8 项探测：仅第 8 项（acceptance-browser）的结果来自内置假探测，其余各项为真实检测（仅供测试驱动，正常使用不要设置）`
+    console.log(banner)
+    logLine(log, banner)
+  }
+  const browserProbe: Required<AcceptanceBrowserProbe> = {
+    ...(stubbed ? stubbedAcceptanceBrowserProbe : defaultAcceptanceBrowserProbe),
+    ...(options.acceptanceBrowser ?? {}),
+  }
+  // 解析：缺则自动安装（安装时间不计入检测预算，与自愈同口径）；失败且无缓存 = blocked，
+  // 报错文本自带手动安装命令。
+  let resolveDetail: string | null = null
+  let resolvedVersion: string | null = null
+  let resolvedNote: string | undefined
+  try {
+    const resolved = await timedHealAsync(() => browserProbe.resolveBrowser())
+    resolvedVersion = resolved.version
+    resolvedNote = resolved.note
+    logLine(log, `# acceptance-browser resolved: ${resolved.version} (${resolved.binary})${resolved.note ? ` note: ${resolved.note}` : ''}`)
+  } catch (error) {
+    resolveDetail = error instanceof Error ? error.message : String(error)
+    logLine(log, `# acceptance-browser resolve failed: ${resolveDetail.replaceAll('\n', ' | ')}`)
+  }
+  // sweep：跑一次清遗留（只动带归属记录的浏览器），清掉几条写进报告；失败不阻断（只记）。
+  let sweepPart = ''
+  try {
+    const sweep = await browserProbe.sweep()
+    const closedOrphaned = sweep.closedOrphaned ?? 0
+    const sweptCount = sweep.cleaned + sweep.closed + closedOrphaned
+    const orphanedPart = closedOrphaned > 0 ? `、启动方已退出 ${closedOrphaned}` : ''
+    sweepPart = sweptCount > 0 ? `；sweep 清理 ${sweptCount} 条遗留（已不在 ${sweep.cleaned}、陈旧关闭 ${sweep.closed}${orphanedPart}）` : '；sweep 无遗留'
+    const pidReused = sweep.pidReused ?? 0
+    const invalidRecords = sweep.invalid ?? 0
+    if (pidReused > 0) sweepPart += `；sweep 另删 ${pidReused} 条身份核对不过的记录（进程未动）`
+    if (invalidRecords > 0) sweepPart += `；${invalidRecords} 条非法归属记录未动`
+    // kept 条目（宽限期内不动）列出 pid 与启动时间，非阻断，方便人看见还有什么在宽限。
+    const keptList = (sweep.keptEntries ?? [])
+      .map((entry) => `pid=${entry.pid}${entry.startedAt ? `（启动 ${entry.startedAt}）` : ''}`)
+      .join('、')
+    logLine(log, `# acceptance-browser sweep: cleaned=${sweep.cleaned} closed=${sweep.closed} closedOrphaned=${closedOrphaned} kept=${sweep.kept}${keptList ? `（${keptList}）` : ''} pidReused=${pidReused} invalid=${invalidRecords}`)
+  } catch (error) {
+    sweepPart = `；sweep 失败（${error instanceof Error ? error.message : String(error)}，遗留未清，非阻断）`
+    logLine(log, `# acceptance-browser sweep failed: ${error instanceof Error ? error.name : String(error)}`)
+  }
+  // list-unmanaged：非阻断提醒（非入口启动的正式版 Chrome + 失联的入口浏览器），只报不动。
+  let reminder = ''
+  try {
+    const { unmanaged, stranded } = await browserProbe.listUnmanaged()
+    const notices: string[] = []
+    if (unmanaged.length > 0) {
+      notices.push(`发现 ${unmanaged.length} 个非入口启动的验收浏览器（pid：${unmanaged.map((entry) => entry.pid).join('、')}）——提醒，不关闭不阻断`)
+    }
+    if (stranded.length > 0) {
+      notices.push(`发现 ${stranded.length} 个失联的入口浏览器（pid：${stranded.map((entry) => entry.pid).join('、')}）——提醒，不关闭不阻断`)
+    }
+    reminder = notices.length > 0 ? `；${notices.join('；')}` : '；无非入口启动的验收浏览器'
+    logLine(
+      log,
+      `# acceptance-browser list-unmanaged: unmanaged ${unmanaged.map((entry) => `pid=${entry.pid}`).join(',') || '-'} / stranded ${stranded.map((entry) => `pid=${entry.pid}`).join(',') || '-'}`,
+    )
+  } catch (error) {
+    reminder = `；list-unmanaged 失败（${error instanceof Error ? error.message : String(error)}，非阻断）`
+    logLine(log, `# acceptance-browser list-unmanaged failed: ${error instanceof Error ? error.name : String(error)}`)
+  }
+  const notePart = resolvedNote ? `（${resolvedNote}）` : ''
+  items.push(
+    resolveDetail === null
+      ? {
+          id: 'acceptance-browser',
+          status: 'pass',
+          detail: `Chrome for Testing 就绪（版本 ${resolvedVersion}）${notePart}${sweepPart}${reminder}`,
+        }
+      : {
+          id: 'acceptance-browser',
+          status: 'blocked',
+          detail: `验收浏览器不可用：${resolveDetail.split('\n')[0]}${sweepPart}${reminder}——手动安装命令见报错全文（日志），装好或设 POLO_ACCEPTANCE_CHROME 后重跑`,
+        },
+  )
+
+  // y4：stub 生效时只有第 8 项明细带 [STUB] 前缀（其余各项是真实检测），汇总行带
+  // [STUB:第8项] 标记——假探测的结果不能看起来像真的，也不能让人误以为全部是假的。
+  if (stubbed) {
+    const stubbedItem = items.find((item) => item.id === 'acceptance-browser')
+    if (stubbedItem) stubbedItem.detail = `[STUB] ${stubbedItem.detail}`
+  }
+  return finish(items, log, options, startedAt, healMs, instanceRoot, worktree, stubbed ? '[STUB:第8项]' : '')
 }
 
 function finish(
@@ -1290,6 +1470,8 @@ function finish(
   healMs: number,
   instanceRoot: string,
   worktree: string,
+  /** stub 探测生效时的汇总行前缀（如 '[STUB:第8项]'），让假结果无法冒充真实结果。 */
+  summaryPrefix = '',
 ): PreflightReport {
   const finishedAt = new Date()
   const blocked = items.filter((item) => item.status === 'blocked')
@@ -1307,7 +1489,7 @@ function finish(
     logPath = `(日志未落盘：log-dir 不可用 ${logDir}：${error instanceof Error ? error.name : String(error)})`
   }
 
-  const summaryLine = formatGateSummary({
+  const gateSummary = formatGateSummary({
     verdict: blocked.length === 0 ? 'green' : 'red',
     counts: `${passed}/${items.length} 通过`,
     countsKey: '检查',
@@ -1315,6 +1497,7 @@ function finish(
     failures: blocked.map((item) => item.id),
     logPath,
   })
+  const summaryLine = summaryPrefix ? `${summaryPrefix} ${gateSummary}` : gateSummary
 
   const header = [
     '# polo e2e preflight (POO-494)',
@@ -1338,16 +1521,7 @@ function finish(
     }
   }
 
-  const finalSummary = logPath.startsWith('(')
-    ? formatGateSummary({
-        verdict: blocked.length === 0 ? 'green' : 'red',
-        counts: `${passed}/${items.length} 通过`,
-        countsKey: '检查',
-        failuresKey: 'blocked',
-        failures: blocked.map((item) => item.id),
-        logPath,
-      })
-    : summaryLine
+  const finalSummary = summaryLine
 
   return {
     items,

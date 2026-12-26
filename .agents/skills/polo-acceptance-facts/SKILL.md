@@ -1,6 +1,6 @@
 ---
 name: polo-acceptance-facts
-description: polo 客户端发布前后验收的唯一入口——隔离启动、验收账号、自主/必问边界、E2E 起跑前七项自检、staging 与后台核验入口。发布前后做验收、起隔离验收客户端、取验收账号、E2E 起跑前自检时先读本文。
+description: polo 客户端发布前后验收的唯一入口——隔离启动、验收账号、自主/必问边界、E2E 起跑前八项自检、staging 与后台核验入口。发布前后做验收、起隔离验收客户端、取验收账号、E2E 起跑前自检时先读本文。
 ---
 
 # polo 客户端验收事实与自主边界
@@ -29,9 +29,9 @@ polo 客户端（本仓库）发布前后验收的唯一入口：隔离启动、
 - 用户自有第三方 key（自带 key 回归类）。
 - 一切**生产**运营配置写入（生产算力配置、生产兑换码）——配方在 references，执行前必问。
 
-## 1. E2E 起跑前自检七项（不过不起跑；保活最长约 90 秒）
+## 1. E2E 起跑前自检八项（不过不起跑；保活最长约 90 秒）
 
-任何真实客户端 E2E 起跑前过一遍；逐项结果（PASS/AUTO-FIXED/BLOCKED）写进 E2E 回执。**先跑 `scripts/e2e-preflight.ts`（POO-494），以脚本的逐项 JSON 结果与四字段汇总为准；脚本不可用时退回下面七项文档查法。**查法细节见 `references/client-driving.md`。
+任何真实客户端 E2E 起跑前过一遍；逐项结果（PASS/AUTO-FIXED/BLOCKED）写进 E2E 回执。**先跑 `scripts/e2e-preflight.ts`（POO-494），以脚本的逐项 JSON 结果与四字段汇总为准；脚本不可用时退回下面八项文档查法。**查法细节见 `references/client-driving.md`。
 
 1. 实例目录是真实路径：项目工作目录与实例目录先 `realpath`，落在软链（如 `/var/folders`）会被文件校验拒绝。
 2. 构建产物与源树一致：显式检查构建退出码（`BUILD_EXIT=1` 被吞会跑旧产物假绿）；产物 mtime/哈希对不上就重建。
@@ -40,6 +40,7 @@ polo 客户端（本仓库）发布前后验收的唯一入口：隔离启动、
 5. 端口与隔离无冲突：实例号、调试端口空闲；发现被占，报告占用者等人裁决，不 kill 他方进程。
 6. open-external 拦截接线（POO-544）：候选树 `apps/electron/e2e/live-admin/launch.ts` 的 WRAPPER_SOURCE 内嵌 `shell.openExternal` 录制不真开拦截，且 wrapper config 接好 `open_external_log`。任一缺失 → blocked（旧候选树不起跑：会把登录确认页真开进用户日常浏览器）。
 7. 连接器身份夹具保活（POO-546）：夹具在时预检自动刷新（autofixed），失效或没有 `lark-cli` 只提示不阻塞；本项永远 PASS/AUTO-FIXED，只影响需要连接器「已连接」状态的旅程。
+8. 验收浏览器入口（POO-547）：`scripts/e2e-preflight.ts` 第 8 项解析 Chrome for Testing（缺则自动装进 `~/Library/Caches/polo-acceptance/chrome-for-testing/`；失败且无缓存 → blocked 并给手动安装命令）、跑一次 sweep 清会话掐断遗留（清掉几条写进报告）、list-unmanaged 以非阻断提醒列出非入口启动的正式版 Chrome（带调试端口，只提醒不关）。浏览器腿一律走入口 `apps/electron/e2e/live-admin/acceptance-browser.ts` 起停，任何情况下不用 `/Applications/Google Chrome.app`。
 
 ## 2. 服务端地址怎么配
 
@@ -78,7 +79,7 @@ polo 客户端（本仓库）发布前后验收的唯一入口：隔离启动、
 ### 验收浏览器纪律
 
 1. 验收实例的 `shell.openExternal` 一律由 launch wrapper 录制不真开——主进程与 preload 双进程 patch（preload 侧经 `run/guard-preload.cjs` 注入，CLIENT_OPEN_EXTERNAL 能力处理器跑在 preload 进程，只 patch 主进程够不着），openExternal 造成的浏览器新页为零（记录在 `<实例目录>/run/open-external.jsonl`，一行一条 `{ts,url}`；已知局限：`shell.openPath` 打开本地文件——如右键「默认应用打开」.html——可落到默认浏览器，不在本护栏内，当前无 journey 触发）。journey 断言录制记录（browser-login-real approve/deny 都在点「开始」后轮询等同 URL 记录、deny 收尾另断言本次新增恰 1 条）；`launch.ts stop` 结果 JSON 带 `open_external_count`。
-2. 浏览器腿一律用专用 headless Chrome + CDP（browser-login-real 现状：一次性 user-data-dir，用完必杀并删目录）；不把验收页开进用户日常浏览器。
+2. 浏览器腿一律走验收浏览器入口启动 Chrome for Testing（`apps/electron/e2e/live-admin/acceptance-browser.ts`：一次性 user-data-dir，用完由入口正常关闭并删目录，回执 browser.json 记录浏览器与版本）；不借用用户的 Chrome 程序（/Applications/Google Chrome.app），不把验收页开进用户日常浏览器。
 3. 用户 Chrome 里的存量遗留验收页（POO-544 之前真开进去的 `/desktop-login?flow=…`）用 `scripts/close-acceptance-chrome-tabs.ts` 清理：匹配器只认 staging.admin.z-h-ai.com 的确认页（只关 staging 验收遗留页，不动其他页），默认 dry-run 只列出，显式 `--close` 才关；首次运行 macOS 可能弹自动化授权框，授权后重跑。
 
 ## 5. 仍会碰到的两处
@@ -118,7 +119,7 @@ staging 库只读查询、AI 服务配置点亮、计费核验、兑换码、真
 
 ## 9. 驱动真实客户端（入口）
 
-CDP 连接方式、webview guest target、驱动脚本用法坑、登录选择器、预检七项的具体查法：`references/client-driving.md`。
+CDP 连接方式、webview guest target、驱动脚本用法坑、登录选择器、预检八项的具体查法、验收浏览器入口用法：`references/client-driving.md`。
 
 ## 10. 证据与回执（入口）
 
