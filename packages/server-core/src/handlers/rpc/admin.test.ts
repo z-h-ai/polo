@@ -582,7 +582,6 @@ mock.module('@polo-ai/shared/admin', () => ({
 }))
 
 mock.module('@polo-ai/shared/config', () => ({
-  setAdminDelegatePolicy: () => {},  // POO-530 追加：生产导入的新 config seam，本旅程走不到
   CONFIG_DIR: join(tmpdir(), `polo-native-admin-session-test-${process.pid}`),
   getWorkspaceByNameOrId: () => null,
   setSetupDeferred: () => {},
