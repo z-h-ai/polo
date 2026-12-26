@@ -106,3 +106,42 @@
 
 - **H9 验证缺口登记（终审 1）**：现 wire 夹具无 `--preload`，请求头过滤器的生产注入路径（拦截器 bundle）未被 wire 覆盖。已登记验收清单：① 后续给 delegate wire 夹具补 `--preload`（拦截器 bundle）的用例，或 ② 卡 7 验收观察（按需加载开启的会话里跑换脑，确认脑子代理工具不被剥——H9 本身按构造成立：过滤器只按显式登记名单过滤，`pi-context-registry.ts:203-209` 有单测）。
 - **相对上限偏宽登记（终审 5，不改代码）**：`budget.ts` 的主人花费折算现按「每个 token 用输入＋输出价合计」计——比设计宽约一倍。已登记卡 4 / 验收卡清单：放量前把主人花费改为输入/输出 token 分别按对应价计价（`estimateCost` 已具备分项计价能力，改动点只在 SessionManager 注入的 token 增量拆分）。
+
+
+## smoke-1 真机冒烟修复轮（POO-532 复测驱动；证据 smoke-1/observations.md ＋ run3-artifacts）
+
+### 修复
+- **阻塞 2（子活动未嵌套）**：根因＝run3 的 dispatcher 模式在场（先 load_tools 再调用），12 个 delegate 走 `handleUseToolExecuteRequest` 内层派发，该路径**丢 toolCallId/canonicalTurnId** → run 的 parentToolUseId 为空 → 子活动平铺。修复：`pi-agent.ts` handleUseToolExecuteRequest 签名加 `toolCallId`，内层 `executeSessionTool` 调用透传（`{ suppressSelfHealPromotion, toolCallId, canonicalTurnId }`）；delegate 分支 turnId 兜底回合规范 id。用例：`pi-use-tool-dispatcher.test.ts`（dispatcher 信封 ids 透传进内层 options）；`delegate-events.test.ts` 协调器形状＋存储往返既有用例保持。
+- **阻塞 1a（时限）**：smoke-1 实证 600s 对「runner 档＋max 思考＋工具循环」不够（4 个先遣全 partial/run_timeout，241–600s、2.8–6.6 万 token）；`queueWaitMs=180s` < 单槽占用时长 → 后 8 个必然 queue_timeout。修复：`maxRunMs 600s→1200s`、`queueWaitMs 180s→1200s`（≤ maxRunMs，排队者至少等到一个槽位）；自检断言同步（runtime-params 测试）。
+- **阻塞 1b（检索空转）**：脑子系统提示词与任务提示词加回退指引——检索不可用/无结果时不重试，直接用 read/ls 按已知路径读取；task 内嵌原文或给了路径时优先直读（`delegate-coordinator.ts` BRAIN_SYSTEM_PROMPT / buildBrainPrompt）。
+- **阻塞 1c/4（指引层）**：delegate 工具描述补两条——timed_out/failed 的份视为未完成，补派（一份一call）或自做后再拼交付物（一批完整的判据＝每份都有可用结果）；成果文件路径按**项目工作目录**解析，不用会话内部目录（run3 把对照表写进了 sessions/<会话>/）。
+
+### 阻塞 3 根因（diag 证据）与登记
+- run3 尾态 aborted 的直接原因（diag-log-snapshot.log）：`turn_outcome no_response` @ 01:36:21，`turn_timing totalMs=1,209,598`——**不是 delegate 等待期间**（12 份结果最迟 600s 已全部回到主模型，交付文件其后已写盘），而是**收尾模型请求**（写完文件后的下一步）首事件超 30s 无事件，worker 首事件看门狗按现有判断收 no_response → abort。
+- 修复归属：turn-runtime.ts / createTurnWatchdogs 属卡 4（Plan §5 明确本卡不改该文件）——已登记卡 4 / 验收卡：重负载长回合（>20min、max 思考、staging 网关）的 no_response 判定需分级（有交付物时以正常完成收尾或仅提示重发最后一步）。
+- 本卡已做的缓解：queueWaitMs 联动后 8 个 queue_timeout 消失（不再有整批缺料的收尾压力）；delegate 工具指引要求逐份补派/自做后再收尾。
+
+### 非阻塞登记
+- 5. adminDelegatePolicy 落盘晚于首轮工具构建（run1/run2 零换脑，run3 正常）——同步时点与回合工具构建的竞态，观察项；后续会话自愈。
+- 6. 无核对行/无核对状态行：run3 回合被 no_response abort 在交付前，出场② 未走到——阻塞 1 修复后随 smoke-2 复测。
+- 7. client-driving.md §4 密码登录链在 HEAD 已失效（POO-401 后只剩浏览器授权）——文档修正项，不急。
+- 4. 交付物落点根因：主 agent 把相对路径按会话 CWD 解析（会话 CWD=会话目录）——指引层已改（delegate 工具描述）；主回合提示词侧措辞归卡 4。
+
+
+## smoke-2 真机重放（POO-532 复测驱动；证据 smoke-2/）
+
+### 已验证（真机，本分支构建 HEAD 588bda4d7 = dev 全量 + 本卡全部修复）
+- 实例 pool417 以本分支构建启动（launch PASS，admin-url staging 正确）。
+- **allowDelegate=true 实测武装**：4 个新会话回合的注册日志全部 `Registered 54 session tools (... allowDelegate=true)`（run/client-stdout.log 02:02/02:04/02:13/02:19 四条）——政策挂载→工具注册链路真机打通。
+- 任务已发入 4 个新会话（261225-amber-bear 等），NP-21 持续干净（sessionRows 只随手动新建增长、unreadEls 恒 0）。
+- 权限链路真机验证：问题卡（文件位置）radio 选择→确认→Bash 全盘搜索 允许一次 审批，全流程 CDP 驱动可用（shots/question-card.png、radio-selected.png）。
+- 证据：smoke-2/（shots/ 6 张、observe-*.log 6 份、diag-log-snapshot、electron-build 日志）。
+
+### 未达成（如实）
+- **4 次新会话模型均未选择委托**（attempt1/2/3 自读自答收尾；attempt4 在权限批准后深度思考中）。策略与工具注册实测在位（上方日志），但模型是否发起委托＝MS-01「该换脑时换」的真模型行为项，属 POO-532 集中验收维度——本卡底座修复（父 id 透传、时限、指引）已由单测/wire 钉住；「真实委托发生时的子活动嵌套」待 MS-01 首次自然触发或卡 7 验收观察。
+- run3（委托正路径）跑在修复前的构建上；修复后的真机正路径验证待上述触发。
+
+
+### smoke-2 重放终态（4 次尝试后）
+- attempt4（答完文件位置＋批准全盘搜索后）回合处理 17.7 分钟后自然收尾，同样**未委托**——4 次新会话全部由主模型自读自答。delegate-log 未产生（策略挂载与工具注册均在位，见上节日志证据）。
+- 结论：本卡底座修复（代码层）全部落地并有测试钉住；「模型是否发起委托」＝MS-01 真模型行为项（POO-532 集中验收维度）——4 次重放的负结果本身是 MS-01 的首批量化数据（指引效果不足，非底座缺陷；delegate 工具在册且可调用）。run3 正路径跑在修复前构建上；修复后真机正路径待 MS-01 首次触发（驱动/实例/脚本均可复用）。
