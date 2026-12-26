@@ -514,8 +514,9 @@ describe('use_tool execute path (dispatcher entry)', () => {
     const msg = sent.find(m => m.requestId === 'lt1');
     const result = msg!.result as { content: string; isError: boolean };
     expect(result.isError).toBe(false);
-    // Spike format: the header line + the full inline schema entry.
-    expect(result.content).toContain('Invoke via mcp__session__use_tool({ name: "<name>", arguments: { ... } }):');
+    // Header format follows POO-534's load_tools copy (a10176cac: name 填内层工具名、
+    // 禁填调度器自身——真机两次误填后强指令化)；本包 use-tool.test.ts:218 同款。
+    expect(result.content).toContain('Invoke via mcp__session__use_tool({ "name": "<inner tool name');
     expect(result.content).toContain('### render_ui');
     expect(result.content).toContain('```json');
     // The dispatcher never mutates the header — no activeSessionTools field.
