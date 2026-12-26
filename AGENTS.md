@@ -48,9 +48,9 @@
 核心三条：新子域名必须"双登记"（阿里云 alidns 生效解析 + 腾讯 DNSPod 登记，缺一可能被腾讯侧拦截）；CI 部署走 `https://deploy.z-h-ai.com` + token，禁止回退 SSH 传输；禁止给腾讯 CWP 加地区登录白名单（会把真实入侵静音）。
 
 ## 验收（发布前与发布后）
-- 一切验收先读 `.agents/skills/polo-acceptance-facts/SKILL.md`（自主/必问边界、起跑自检六项、账号与隔离三件套）；验收实例不要用 `bun run electron:dev` 起。
+- 一切验收先读 `.agents/skills/polo-acceptance-facts/SKILL.md`（自主/必问边界、起跑自检七项、账号与隔离三件套）；验收实例不要用 `bun run electron:dev` 起。
 - 绿单内自主执行不打扰人（staging 只读查询、配置点亮、计费核验、数据准备、证据采集、清场）；红单才找用户（真机专属项、生产放行、删共享/生产数据、花钱或注册外部账号、生产配置写入），攒批问、不逐条问。
-- E2E 起跑前过六项预检，不过不起跑；staging 与后台核验配方在同目录 `references/`（密钥不进仓）。逐项证据与回执按 `references/evidence-and-report.md`。
+- E2E 起跑前过七项预检，不过不起跑；staging 与后台核验配方在同目录 `references/`（密钥不进仓）。逐项证据与回执按 `references/evidence-and-report.md`。
 - 验收实例对系统浏览器的 openExternal 一律由 launch wrapper 录制不真开（openExternal 造成的浏览器新页为零，记录在实例 `run/open-external.jsonl`；已知局限：`shell.openPath` 打开本地文件可落到默认浏览器，不在护栏内）；浏览器腿用专用 headless Chrome（一次性 profile 用完必杀）；用户 Chrome 遗留验收页用 `scripts/close-acceptance-chrome-tabs.ts`（默认 dry-run，只关 staging 验收遗留页）清理。
 
 ### 门禁分层与结果复用（POO-494）

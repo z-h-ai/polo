@@ -1,8 +1,8 @@
 # 驱动真实客户端：配方、坑与起跑预检
 
-> 配套 SKILL.md 第 1 节（起跑自检六项）与第 4 节（隔离三件套）。所有驱动都在隔离实例上做；驱动脚本与本节探针范例属于开发自测工具，验收用例放 `apps/electron/e2e/live-admin/journeys/`。
+> 配套 SKILL.md 第 1 节（起跑自检七项）与第 4 节（隔离三件套）。所有驱动都在隔离实例上做；驱动脚本与本节探针范例属于开发自测工具，验收用例放 `apps/electron/e2e/live-admin/journeys/`。
 
-## 1. 起跑自检六项的具体查法
+## 1. 起跑自检七项的具体查法
 
 1. **实例目录真实路径**：`realpath <项目实例目录>`；macOS `/var` 是 `/private/var` 的软链，落在里面的路径会被客户端文件校验（POO-330 约束）拒绝。起实例时显式传真实目录（如 `~/polo-acceptance-<N>`）。
 2. **构建产物一致**：记录构建命令退出码再看产物（后台构建 `BUILD_EXIT=1` 被吞，E2E 会跑旧产物假绿）；比 `apps/electron/dist/main.cjs` 的 mtime 与源树最新提交时间，落后就重建。
@@ -10,6 +10,7 @@
 4. **staging 配置点亮**：开放模型、空间 AI 服务、额度三项齐备才算点亮；配方见 `staging-admin-verification.md` 第 2 节。点亮失败→停+一句话报告缺什么。
 5. **端口与隔离**：实例号（`POLO_AI_INSTANCE`）与 CDP 端口要空闲；`lsof -iTCP:<port> -sTCP:LISTEN` 查占用。被占时报告占用者（进程名+启动时间），等人裁决，不 kill 他方进程（本机多次发现并行会话的验收实例挂着）。
 6. **open-external 拦截接线（POO-544）**：`scripts/e2e-preflight.ts` 第 6 项静态断言候选树 `apps/electron/e2e/live-admin/launch.ts` 的 WRAPPER_SOURCE 含 `shell.openExternal` 拦截与 wrapper config 的 `open_external_log` 接线；任一缺失 → blocked（旧候选树不起跑）。手工复核：`grep -n "shell.openExternal" apps/electron/e2e/live-admin/launch.ts`。
+7. **连接器身份夹具保活（POO-546）**：`scripts/e2e-preflight.ts` 第 7 项自动保活连接器身份夹具（无夹具/无 `lark-cli`/已失效都只提示不阻塞）；用法与采集见 SKILL.md 第 3 节「连接器身份夹具」。
 
 ## 2. CDP 连接方式
 

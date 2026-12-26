@@ -12,7 +12,7 @@
 ## 2. REPORT.md 最小结构
 
 1. **一句话结论**：VERDICT=pass/fail + 通过数（如 9/9）。
-2. **预检记录**：六项逐项 PASS/AUTO-FIXED/BLOCKED（含 AUTO-FIXED 做了什么）——「为什么能起跑」可追溯。
+2. **预检记录**：七项逐项 PASS/AUTO-FIXED/BLOCKED（含 AUTO-FIXED 做了什么）——「为什么能起跑」可追溯。
 3. **逐场景表**：ID｜结论｜证据文件｜一句话偏差。
 4. **修复记录**：发现的高风险缺陷与修复提交号，修复后复验结论。
 5. **已知偏差与 SKIP**：如实记（上游限制、staging 不具备项），不粉饰。
@@ -22,7 +22,7 @@
 - `verdict`：pass / fail / pass-with-notes
 - `candidate`：被测树 commit + 构建产物标识（防「验的不是发的那棵树」）
 - `scenarios`：`[{id, verdict, evidence}]`
-- `preflight`：六项状态
+- `preflight`：七项状态
 - `open_items`：遗留缺陷/未验项（同步开卡或进台账标红）
 
 ## 4. 大输出落盘纪律
