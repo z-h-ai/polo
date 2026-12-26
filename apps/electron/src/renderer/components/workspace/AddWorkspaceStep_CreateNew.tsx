@@ -75,6 +75,13 @@ export function AddWorkspaceStep_CreateNew({
         }
       } catch (err) {
         console.error('Failed to validate workspace slug:', err)
+        // POO-551 review: a failed validation request (e.g. a legacy server
+        // without the channel) used to disable Create silently. Tell the user
+        // instead — but only for the slug that actually failed.
+        if (latestSlugRef.current === slug) {
+          setError('Could not validate the workspace location')
+          setValidatedSlugPath(null)
+        }
       } finally {
         if (latestSlugRef.current === slug) setIsValidating(false)
       }

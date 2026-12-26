@@ -42,6 +42,9 @@ mock.module('@/hooks/useDirectoryPicker', () => ({
 
 // Mutable fixtures — tests reassign before a fresh render.
 let slugResults: Record<string, { exists: boolean; path: string }> = {}
+// Slugs whose validation request itself fails (POO-551 review: the page must
+// surface the failure instead of silently disabling Create).
+let slugErrors: Record<string, string> = {}
 const checkSlugCalls: string[] = []
 const getHomeDirCalls: number[] = []
 let onCreateCalls: Array<{ folderPath: string; name: string }> = []
@@ -49,6 +52,7 @@ let onCreateCalls: Array<{ folderPath: string; name: string }> = []
 Object.defineProperty(window, 'electronAPI', { configurable: true, value: {
   checkWorkspaceSlug: async (slug: string) => {
     checkSlugCalls.push(slug)
+    if (slug in slugErrors) throw new Error(slugErrors[slug]!)
     return slugResults[slug] ?? { exists: false, path: `/tmp/polo-config/workspaces/${slug}` }
   },
   getHomeDir: async () => {
@@ -73,6 +77,7 @@ function tree() {
 afterEach(() => {
   cleanup()
   slugResults = {}
+  slugErrors = {}
   checkSlugCalls.length = 0
   getHomeDirCalls.length = 0
   onCreateCalls = []
@@ -139,6 +144,22 @@ describe('AddWorkspaceStep_CreateNew default location (POO-551)', () => {
       expect(screen.getByText('A workspace named "taken" already exists')).toBeTruthy()
       , { timeout: 5000 })
     expect(createButton().disabled).toBe(true)
+    expect(onCreateCalls).toEqual([])
+  })
+
+  it('校验请求本身失败时显示错误且不触发创建（POO-551 复审：不静默禁用）', async () => {
+    slugErrors['broken-slug'] = 'CHANNEL_NOT_FOUND'
+    render(tree())
+
+    await typeName('Broken Slug')
+    await waitFor(() =>
+      expect(screen.getByText('Could not validate the workspace location')).toBeTruthy()
+      , { timeout: 5000 })
+    // 校验请求确实发出并被夹具拒绝过。
+    expect(checkSlugCalls).toContain('broken-slug')
+    // Create 保持禁用，点击也不会触发创建。
+    expect(createButton().disabled).toBe(true)
+    fireEvent.click(createButton())
     expect(onCreateCalls).toEqual([])
   })
 })

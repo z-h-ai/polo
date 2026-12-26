@@ -28,10 +28,15 @@ const REPO_ROOT = join(import.meta.dir, '..', '..', '..', '..', '..')
 describe('terminal-integration state paths follow POLO_AI_CONFIG_DIR (POO-551)', () => {
   it('默认分支（不传 homeDir）：terminal-setup.json 读写都落在配置目录下', () => {
     const configDir = mkdtempSync(join(tmpdir(), 'polo-terminal-cfgdir-'))
+    // POO-551 复审：HOME/USERPROFILE 也指到一次性目录——默认分支若回归
+    // homedir()，写入先落在临时档案里，断言失败时也绝不碰本机真实 ~/.polo-ai。
+    const fakeHome = mkdtempSync(join(tmpdir(), 'polo-terminal-home-'))
     try {
       const env: Record<string, string | undefined> = {
         ...process.env,
         POLO_AI_CONFIG_DIR: configDir,
+        HOME: fakeHome,
+        USERPROFILE: fakeHome,
       }
       delete env.POLO_AI_TERMINAL_HOME
       const run = Bun.spawnSync(
@@ -74,6 +79,7 @@ describe('terminal-integration state paths follow POLO_AI_CONFIG_DIR (POO-551)',
       expect(parsed.stateFileExists).toBe(false)
     } finally {
       rmSync(configDir, { recursive: true, force: true })
+      rmSync(fakeHome, { recursive: true, force: true })
     }
   })
 })
