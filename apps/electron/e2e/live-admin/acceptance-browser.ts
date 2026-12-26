@@ -38,6 +38,7 @@ import {
   rmSync,
   unlinkSync,
   writeFileSync,
+  writeSync,
 } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -410,7 +411,7 @@ async function defaultDownloadZip(zipUrl: string, zipPath: string): Promise<void
         () => controller.abort(new Error(`下载停滞（${DOWNLOAD_IDLE_TIMEOUT_MS}ms 没有新数据）`)),
         DOWNLOAD_IDLE_TIMEOUT_MS,
       )
-      let chunk: ReadableStreamReadResult<Uint8Array>
+      let chunk: Awaited<ReturnType<typeof reader.read>>
       try {
         chunk = await reader.read()
       } finally {
@@ -736,13 +737,16 @@ export async function startAcceptanceBrowser(
       '确认 Chrome for Testing 能起：bun apps/electron/e2e/live-admin/acceptance-browser.ts resolve && bun acceptance-browser.ts start',
     )
   }
+  // failStart 必然抛出（收尾后 throw），下面的 ?? 兜底只为类型收窄、运行时不可达。
+  const browserPort: number = actualPort ?? requestedPort
+  const browserWsUrl: string = wsUrl ?? ''
 
   const now = new Date()
   const record: OwnershipRecord = {
     schema_version: 1,
     pid,
-    port: actualPort,
-    ws_url: wsUrl,
+    port: browserPort,
+    ws_url: browserWsUrl,
     user_data_dir: userDataDir,
     binary: verdict.binary,
     version: verdict.version || resolved.version,
@@ -761,8 +765,8 @@ export async function startAcceptanceBrowser(
   return {
     child,
     pid,
-    port: actualPort,
-    wsUrl,
+    port: browserPort,
+    wsUrl: browserWsUrl,
     userDataDir,
     binary: verdict.binary,
     version: verdict.version || resolved.version,

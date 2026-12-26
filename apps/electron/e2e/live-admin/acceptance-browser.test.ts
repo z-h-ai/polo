@@ -91,7 +91,7 @@ function makeFakeChild(pid: number): FakeChild {
   const stderrData: Array<(chunk: Buffer) => void> = []
   const child = {
     pid,
-    exitCode: null,
+    exitCode: null as number | null,
     signalCode: null,
     spawnargs: [],
     stderr: {
@@ -172,7 +172,7 @@ function makeFakeEndpoint(): FakeEndpoint {
   })
   servers.push(server)
   return {
-    port: server.port,
+    port: server.port as number,
     stop: () => server.stop(true),
     closeRequests: () => closeCount,
     onCloseRequest: (cb) => {
