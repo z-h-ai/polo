@@ -933,9 +933,12 @@ export async function downloadDwsCli(config: BuildConfig): Promise<void> {
 
     mkdirSync(extractDir, { recursive: true });
     if (process.platform === 'win32') {
-      // Windows GNU tar reads `D:\...` as a remote host unless forced local
-      // (the npm tarball is always .tar.gz, so Windows CI hits this branch).
-      await $`tar --force-local -xzf ${tarballPath} -C ${extractDir}`;
+      // Windows GNU tar: `D:` reads as a remote host unless forced local, and
+      // backslash paths get mangled by its colon escaping — pass forward
+      // slashes (npm tarball is always .tar.gz, so Windows CI hits this).
+      const tf = tarballPath.replaceAll('\\', '/')
+      const ed = extractDir.replaceAll('\\', '/')
+      await $`tar --force-local -xzf ${tf} -C ${ed}`;
     } else {
       await $`tar -xzf ${tarballPath} -C ${extractDir}`;
     }
