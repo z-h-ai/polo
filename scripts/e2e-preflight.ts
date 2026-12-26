@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * POO-494 — E2E 起跑环境预检（polo-acceptance-facts SKILL.md §1 六项自检的脚本化）。
+ * POO-494 — E2E 起跑环境预检（polo-acceptance-facts SKILL.md §1 自检的脚本化；POO-547 起为七项）。
  *
  * 用法：
  *   bun scripts/e2e-preflight.ts --instance-root <路径> --worktree <路径> \
@@ -43,6 +43,12 @@
  *                   WRAPPER_SOURCE 内嵌 shell.openExternal 拦截（录制不真开）与 wrapper
  *                   config 的 open_external_log 接线；任一缺失 → blocked（旧候选树不起跑：
  *                   验收实例会把 polo-admin /desktop-login?flow=… 页真开进用户日常浏览器）
+ *   acceptance-browser（POO-547）
+ *                   解析测试专用浏览器 Chrome for Testing（缺则自动装进
+ *                   ~/Library/Caches/polo-acceptance/；装成功或缓存可用 = pass；失败且无
+ *                   缓存 = blocked 并给手动安装命令）；跑一次 sweep 清会话掐断遗留（清掉
+ *                   几条写进 detail）；list-unmanaged 的结果作为非阻断提醒写进 detail
+ *                   （「发现 N 个非入口启动的验收浏览器」，只提醒不关）
  *
  * 检测本体目标 ≤1 分钟（自愈触发的重构建/重装时间不计入检测，见日志 detection_ms）。
  */
@@ -60,6 +66,11 @@ import {
 import { homedir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { parseArgs } from 'node:util'
+import {
+  listUnmanagedChrome,
+  resolveAcceptanceBrowser,
+  sweepAcceptanceBrowsers,
+} from '../apps/electron/e2e/live-admin/acceptance-browser.ts'
 import { formatGateSummary } from './gate-summary.ts'
 
 export type PreflightStatus = 'pass' | 'autofixed' | 'blocked'
@@ -116,6 +127,38 @@ export interface StagingQueryResult {
 }
 export type StagingQuery = (input: StagingQueryInput) => Promise<StagingQueryResult>
 
+/** 第 7 项（POO-547）的三件探测：解析浏览器 / sweep / list-unmanaged（单测注入 stub）。 */
+export interface AcceptanceBrowserProbe {
+  resolveBrowser?: () => Promise<{ version: string; binary: string }>
+  sweep?: () => Promise<{ cleaned: number; closed: number; kept: number }>
+  listUnmanaged?: () => Promise<Array<{ pid: number; port: number | null }>>
+}
+
+/** 默认真实现：走验收浏览器统一入口（acceptance-browser.ts）。 */
+export const defaultAcceptanceBrowserProbe: Required<AcceptanceBrowserProbe> = {
+  resolveBrowser: async () => {
+    const resolved = await resolveAcceptanceBrowser()
+    return { version: resolved.version, binary: resolved.binary }
+  },
+  sweep: async () => {
+    const result = await sweepAcceptanceBrowsers()
+    return { cleaned: result.cleaned, closed: result.closed, kept: result.kept }
+  },
+  listUnmanaged: async () => listUnmanagedChrome(),
+}
+
+/**
+ * 测试旋钮（同 PRODUCTION_SHAPE_CMD_ENV 惯例）：设了它，第 7 项换内置假探测（固定版本、
+ * sweep 零清理、无非受管浏览器），单测跑真脚本时不查清单、不下载、不真 sweep——真探测
+ * 会动本机缓存甚至网络下载 150MB，且 sweep 会碰他线会话的归属记录。正常使用不要设置。
+ */
+export const ACCEPTANCE_BROWSER_STUB_ENV = 'POO_E2E_PREFLIGHT_AB_STUB'
+const stubbedAcceptanceBrowserProbe: Required<AcceptanceBrowserProbe> = {
+  resolveBrowser: async () => ({ version: '159.0.8154.112-stub', binary: '/bin/echo' }),
+  sweep: async () => ({ cleaned: 0, closed: 0, kept: 0 }),
+  listUnmanaged: async () => [],
+}
+
 export const DEFAULT_STAGING_BASE_URL = 'https://staging.admin.z-h-ai.com/'
 export const DEFAULT_BUILD_CMD = 'bun run electron:build'
 
@@ -148,6 +191,8 @@ export interface PreflightOptions {
   runner?: SyncRunner
   /** 可注入：staging 只读查询（单测用 stub，不真连 staging） */
   queryStaging?: StagingQuery
+  /** 可注入：验收浏览器三件探测（单测用 stub，不真解析/不真 sweep，POO-547） */
+  acceptanceBrowser?: AcceptanceBrowserProbe
 }
 
 export interface PreflightReport {
@@ -818,6 +863,65 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
           id: 'open-external-guard',
           status: 'blocked',
           detail: `候选树 launch.ts 缺 open-external 拦截接线（${openExternalGuard.missing.join('；')}）——旧候选树不起跑：会把登录确认页真开进用户日常浏览器`,
+        },
+  )
+
+  // ── 第 7 项：验收浏览器 Chrome for Testing（解析/巡检/只报不动，POO-547） ──
+  const stubbed = Boolean(process.env[ACCEPTANCE_BROWSER_STUB_ENV])
+  if (stubbed) {
+    logLine(log, `# ${ACCEPTANCE_BROWSER_STUB_ENV} 已覆盖第 7 项探测：内置假探测（仅供测试驱动，正常使用不要设置）`)
+  }
+  const browserProbe: Required<AcceptanceBrowserProbe> = {
+    ...(stubbed ? stubbedAcceptanceBrowserProbe : defaultAcceptanceBrowserProbe),
+    ...(options.acceptanceBrowser ?? {}),
+  }
+  // 解析：缺则自动安装（安装时间不计入检测预算，与自愈同口径）；失败且无缓存 = blocked，
+  // 报错文本自带手动安装命令。
+  let resolveDetail: string | null = null
+  let resolvedVersion: string | null = null
+  try {
+    const resolved = await timedHeal(() => browserProbe.resolveBrowser())
+    resolvedVersion = resolved.version
+    logLine(log, `# acceptance-browser resolved: ${resolved.version} (${resolved.binary})`)
+  } catch (error) {
+    resolveDetail = error instanceof Error ? error.message : String(error)
+    logLine(log, `# acceptance-browser resolve failed: ${resolveDetail.replaceAll('\n', ' | ')}`)
+  }
+  // sweep：跑一次清遗留（只动带归属记录的浏览器），清掉几条写进报告；失败不阻断（只记）。
+  let sweepPart = ''
+  try {
+    const sweep = await browserProbe.sweep()
+    const sweptCount = sweep.cleaned + sweep.closed
+    sweepPart = sweptCount > 0 ? `；sweep 清理 ${sweptCount} 条遗留（已不在 ${sweep.cleaned}、陈旧关闭 ${sweep.closed}）` : '；sweep 无遗留'
+    logLine(log, `# acceptance-browser sweep: cleaned=${sweep.cleaned} closed=${sweep.closed} kept=${sweep.kept}`)
+  } catch (error) {
+    sweepPart = `；sweep 失败（${error instanceof Error ? error.message : String(error)}，遗留未清，非阻断）`
+    logLine(log, `# acceptance-browser sweep failed: ${error instanceof Error ? error.name : String(error)}`)
+  }
+  // list-unmanaged：非阻断提醒（发现几个非入口启动的正式版 Chrome 带调试端口），不动手。
+  let reminder = ''
+  try {
+    const unmanaged = await browserProbe.listUnmanaged()
+    reminder =
+      unmanaged.length > 0
+        ? `；发现 ${unmanaged.length} 个非入口启动的验收浏览器（pid：${unmanaged.map((entry) => entry.pid).join('、')}）——提醒，不关闭不阻断`
+        : '；无非入口启动的验收浏览器'
+    logLine(log, `# acceptance-browser list-unmanaged: ${unmanaged.map((entry) => `pid=${entry.pid}`).join(',') || '-'}`)
+  } catch (error) {
+    reminder = `；list-unmanaged 失败（${error instanceof Error ? error.message : String(error)}，非阻断）`
+    logLine(log, `# acceptance-browser list-unmanaged failed: ${error instanceof Error ? error.name : String(error)}`)
+  }
+  items.push(
+    resolveDetail === null
+      ? {
+          id: 'acceptance-browser',
+          status: 'pass',
+          detail: `Chrome for Testing 就绪（版本 ${resolvedVersion}）${sweepPart}${reminder}`,
+        }
+      : {
+          id: 'acceptance-browser',
+          status: 'blocked',
+          detail: `验收浏览器不可用：${resolveDetail.split('\n')[0]}${sweepPart}${reminder}——手动安装命令见报错全文（日志），装好或设 POLO_ACCEPTANCE_CHROME 后重跑`,
         },
   )
 

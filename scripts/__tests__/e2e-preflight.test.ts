@@ -16,6 +16,8 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
+  ACCEPTANCE_BROWSER_STUB_ENV,
+  defaultAcceptanceBrowserProbe,
   defaultRunner,
   inspectBuildFreshness,
   inspectOpenExternalGuard,
@@ -24,6 +26,7 @@ import {
   runPreflight,
   validateStagingBaseUrl,
   defaultStagingQuery,
+  type AcceptanceBrowserProbe,
   type SyncRunner,
 } from '../e2e-preflight.ts'
 
@@ -97,6 +100,13 @@ const touchesArtifact = (worktree: string) => () => {
   writeFileSync(artifact, 'console.log("rebuilt")\n')
 }
 
+/** 第 7 项（POO-547）的良性 stub：多数用例不关心这项，给固定绿、不真解析/不真 sweep。 */
+const benignBrowserProbe: AcceptanceBrowserProbe = {
+  resolveBrowser: async () => ({ version: '159.0.8154.112', binary: '/bin/echo' }),
+  sweep: async () => ({ cleaned: 0, closed: 0, kept: 0 }),
+  listUnmanaged: async () => [],
+}
+
 const baseOptions = (root: string, worktree: string, instanceRoot: string) => ({
   instanceRoot,
   worktree,
@@ -104,6 +114,7 @@ const baseOptions = (root: string, worktree: string, instanceRoot: string) => ({
   ports: [] as number[],
   logDir: join(root, 'cache'),
   queryStaging: async () => ({ lit: [], missing: [] }),
+  acceptanceBrowser: benignBrowserProbe,
 })
 
 describe('POO-494 e2e-preflight', () => {
@@ -331,18 +342,19 @@ describe('POO-494 e2e-preflight', () => {
     const proc = spawnSync(
       'bun',
       [script, '--instance-root', instanceDir, '--worktree', realpathSync(worktree), '--log-dir', join(root, 'cache')],
-      { encoding: 'utf8', env: { ...process.env, [PRODUCTION_SHAPE_CMD_ENV]: 'exit 0' } },
+      { encoding: 'utf8', env: { ...process.env, [PRODUCTION_SHAPE_CMD_ENV]: 'exit 0', [ACCEPTANCE_BROWSER_STUB_ENV]: '1' } },
     )
     expect(proc.status).toBe(0)
     const lines = (proc.stdout ?? '').trim().split('\n')
     const summaryLine = lines[lines.length - 1]
-    expect(summaryLine).toMatch(/^总结论=green \| 检查=6\/6 通过 \| blocked=无 \| 日志=/)
+    expect(summaryLine).toMatch(/^总结论=green \| 检查=7\/7 通过 \| blocked=无 \| 日志=/)
     // SHAPE 旋钮覆盖（本用例设置了 env）会先打醒目横幅：逐项 JSON 按行首过滤
     const items = lines
       .slice(0, -1)
       .filter((line) => line.startsWith('{'))
       .map((line) => JSON.parse(line) as Record<string, unknown>)
-    expect(items).toHaveLength(6)
+    expect(items).toHaveLength(7)
+    expect(items.find((item) => item.id === 'acceptance-browser')?.status).toBe('pass')
     for (const item of items) {
       expect(Object.keys(item).sort()).toEqual(['detail', 'id', 'status'])
       expect(item.status).toBe('pass')
@@ -778,7 +790,7 @@ describe('POO-494 e2e-preflight', () => {
       runner: stubRunner([], []),
       logDir: blocker,
     })
-    expect(report.items).toHaveLength(6)
+    expect(report.items).toHaveLength(7)
     expect(report.logPath).toContain('日志未落盘')
     expect(report.summaryLine).toContain('日志未落盘')
     expect(report.exitCode).toBe(0)
@@ -794,7 +806,7 @@ describe('POO-494 e2e-preflight', () => {
     const proc = spawnSync(
       'bun',
       [script, '--instance-root', instanceDir, '--worktree', realpathSync(worktree), '--log-dir', join(root, 'cache')],
-      { encoding: 'utf8', env: { ...process.env, [PRODUCTION_SHAPE_CMD_ENV]: fakeShape } },
+      { encoding: 'utf8', env: { ...process.env, [PRODUCTION_SHAPE_CMD_ENV]: fakeShape, [ACCEPTANCE_BROWSER_STUB_ENV]: '1' } },
     )
     expect(proc.status).toBe(0)
     const stdout = proc.stdout ?? ''
@@ -804,7 +816,7 @@ describe('POO-494 e2e-preflight', () => {
     // pass 明细行用实际命令
     const jsonLines = stdout.trim().split('\n').filter((line) => line.startsWith('{'))
     const items = jsonLines.map((line) => JSON.parse(line) as { id: string; detail: string })
-    expect(items).toHaveLength(6)
+    expect(items).toHaveLength(7)
     const buildItem = items.find((item) => item.id === 'build-freshness')
     expect(buildItem?.detail).toContain(`${fakeShape} exit 0`)
     expect(buildItem?.detail).not.toContain('assert-production-electron-output')
@@ -815,6 +827,56 @@ describe('POO-494 e2e-preflight', () => {
     const logContent = readFileSync(logPath, 'utf8')
     expect(logContent).toContain(`# shape-cmd: ${fakeShape}`)
     expect(logContent).toContain(`${PRODUCTION_SHAPE_CMD_ENV} 已覆盖生产形态断言命令：${fakeShape}`)
+  })
+
+  describe('POO-547 第 7 项 acceptance-browser 两态', () => {
+    it('解析成功（缓存可用）→ pass；detail 带版本、sweep 清理数与非受管提醒；不阻断起跑', async () => {
+      const root = tempRoot('ab-pass')
+      const worktree = makeGreenWorktree(root)
+      const report = await runPreflight({
+        ...baseOptions(root, worktree, root),
+        runner: stubRunner([], []),
+        acceptanceBrowser: {
+          resolveBrowser: async () => ({ version: '159.0.8154.112', binary: '/bin/echo' }),
+          sweep: async () => ({ cleaned: 2, closed: 1, kept: 3 }),
+          listUnmanaged: async () => [{ pid: 201, port: 9222 }, { pid: 207, port: 9333 }],
+        },
+      })
+      const item = report.items.find((entry) => entry.id === 'acceptance-browser')
+      expect(item?.status).toBe('pass')
+      expect(item?.detail).toContain('159.0.8154.112')
+      expect(item?.detail).toContain('sweep 清理 3 条遗留（已不在 2、陈旧关闭 1）')
+      expect(item?.detail).toContain('发现 2 个非入口启动的验收浏览器')
+      expect(report.exitCode).toBe(0)
+    })
+
+    it('解析失败且无缓存 → blocked；detail 给手动安装指引与非受管提醒；起跑被拦', async () => {
+      const root = tempRoot('ab-blocked')
+      const worktree = makeGreenWorktree(root)
+      const report = await runPreflight({
+        ...baseOptions(root, worktree, root),
+        acceptanceBrowser: {
+          resolveBrowser: async () => {
+            throw new Error('没有可用的 Chrome for Testing（查询/下载失败且缓存为空）。手动安装命令：curl -f -o /tmp/chrome-mac-arm64.zip "…"')
+          },
+          sweep: async () => ({ cleaned: 0, closed: 0, kept: 0 }),
+          listUnmanaged: async () => [{ pid: 201, port: 9222 }],
+        },
+      })
+      const item = report.items.find((entry) => entry.id === 'acceptance-browser')
+      expect(item?.status).toBe('blocked')
+      expect(item?.detail).toContain('验收浏览器不可用')
+      expect(item?.detail).toContain('手动安装命令')
+      expect(item?.detail).toContain('发现 1 个非入口启动的验收浏览器')
+      expect(item?.detail).toContain('POLO_ACCEPTANCE_CHROME')
+      expect(report.exitCode).toBe(2)
+    })
+
+    it('未注入 stub 且未设旋钮时默认真探测（defaultAcceptanceBrowserProbe 已接线）', () => {
+      expect(defaultAcceptanceBrowserProbe.resolveBrowser).toBeInstanceOf(Function)
+      expect(defaultAcceptanceBrowserProbe.sweep).toBeInstanceOf(Function)
+      expect(defaultAcceptanceBrowserProbe.listUnmanaged).toBeInstanceOf(Function)
+    })
   })
 
   describe('open-external-guard 静态检查（POO-544 第 6 项本体）', () => {
