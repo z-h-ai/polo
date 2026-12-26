@@ -6517,7 +6517,12 @@ export class SessionManager implements ISessionManager {
                 sessionLog.info(`[POO-523] Repaired empty label id in ${workspace.id} (${repair.sessionsUpdated} session(s) rewritten)`)
               }
               if (!repair.ok && repair.failedSessionPath) {
-                sessionLog.warn(`[POO-523] Empty label id repair rolled back for ${workspace.id} (session write failed: ${repair.failedSessionPath}); will retry next boot`)
+                // Rollback is best-effort: sessions whose rollback write failed
+                // even after a retry still carry the NEW id — surface each one.
+                for (const path of repair.rollbackFailed ?? []) {
+                  sessionLog.warn(`[POO-523] Empty label id repair rollback write failed in ${workspace.id}: ${path} keeps the new id (config not saved; will retry next boot)`)
+                }
+                sessionLog.warn(`[POO-523] Empty label id repair rolled back for ${workspace.id} (session write failed: ${repair.failedSessionPath}${repair.rollbackFailed?.length ? `; rollback failed for ${repair.rollbackFailed.length} session(s)` : ''}); will retry next boot`)
               }
             } catch (error) {
               sessionLog.warn(`[POO-523] Empty label id repair failed for ${workspace.id}; will retry next boot:`, error)

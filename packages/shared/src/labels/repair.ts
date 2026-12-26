@@ -29,9 +29,11 @@
  * could instead leave sessions pointing at an id that exists nowhere.
  *
  * Failure atomicity (LREPAIR-02): if any session write fails, every session
- * already rewritten in this run is restored to its original bytes, the config
- * is NOT saved, and the result reports the failure — no half-repaired
- * workspace.
+ * already rewritten in this run is rolled back to its original bytes and the
+ * config is NOT saved — no half-repaired workspace. The rollback itself is
+ * best-effort: a session whose rollback write fails even after one retry
+ * KEEPS the new id and is reported via RepairLegacyLabelIdsResult.
+ * rollbackFailed.
  */
 
 import { existsSync, readdirSync, readFileSync } from 'fs';
@@ -40,7 +42,7 @@ import { loadLabelConfigReadOnly, saveLabelConfig } from './storage.ts';
 import { flattenLabels, collectAllIds } from './tree.ts';
 import { extractLabelId, parseLabelEntry, formatLabelEntry } from './values.ts';
 import { generateLabelId } from './id.ts';
-import { atomicWriteFileSync } from '../utils/files.ts';
+import { atomicWriteFileSync, safeJsonParse } from '../utils/files.ts';
 import { debug } from '../utils/debug.ts';
 import type { LabelConfig } from './types.ts';
 
@@ -53,6 +55,14 @@ export interface RepairLegacyLabelIdsResult {
   ok: boolean;
   /** Path of the session whose read/write failed (present only when ok=false). */
   failedSessionPath?: string;
+  /**
+   * Sessions whose rollback write failed even after one retry (present only
+   * when ok=false and non-empty). Each such file KEEPS THE NEW id — its
+   * original forward write had already succeeded — and the config is not
+   * saved, so the deterministic next boot recomputes the same id and
+   * converges. Callers must surface these paths.
+   */
+  rollbackFailed?: string[];
 }
 
 const NO_REPAIR: RepairLegacyLabelIdsResult = { repaired: 0, sessionsUpdated: 0, ok: true };
@@ -65,6 +75,8 @@ const NO_REPAIR: RepairLegacyLabelIdsResult = { repaired: 0, sessionsUpdated: 0,
  */
 export function repairLegacyLabelIds(
   workspaceRootPath: string,
+  /** Test seam only: the session write primitive (defaults to atomicWriteFileSync). */
+  writeSessionFile: (path: string, data: Buffer) => void = atomicWriteFileSync,
 ): RepairLegacyLabelIdsResult {
   // READ-ONLY config access: never seeds defaults, never creates files.
   const config = loadLabelConfigReadOnly(workspaceRootPath);
@@ -95,7 +107,7 @@ export function repairLegacyLabelIds(
       original = readFileSync(sessionFile);
     } catch (error) {
       debug('[repairLegacyLabelIds] Cannot read session, failing:', sessionFile, error);
-      return failRun(rewritten, sessionFile);
+      return failRun(rewritten, sessionFile, writeSessionFile);
     }
 
     // First line only; UTF-8 multibyte sequences never contain 0x0a, so the
@@ -106,7 +118,11 @@ export function repairLegacyLabelIds(
 
     let header: { labels?: unknown };
     try {
-      header = JSON.parse(rawHeader) as { labels?: unknown };
+      // safeJsonParse (not bare JSON.parse): some editors prepend a UTF-8 BOM
+      // to session files, which makes JSON.parse throw and would leave those
+      // sessions permanently unrepaired. The BOM sits BEFORE the "labels"
+      // needle, so the byte-surgical splice below preserves it.
+      header = safeJsonParse(rawHeader) as { labels?: unknown };
     } catch {
       // Unparsable header: nothing to attribute or rewrite safely — skip.
       debug('[repairLegacyLabelIds] Skipping session with unparsable header:', sessionFile);
@@ -134,10 +150,10 @@ export function repairLegacyLabelIds(
     ]);
 
     try {
-      atomicWriteFileSync(sessionFile, updated);
+      writeSessionFile(sessionFile, updated);
     } catch (error) {
       debug('[repairLegacyLabelIds] Failed to rewrite session, rolling back:', sessionFile, error);
-      return failRun([...rewritten, { path: sessionFile, original }], sessionFile);
+      return failRun([...rewritten, { path: sessionFile, original }], sessionFile, writeSessionFile);
     }
     rewritten.push({ path: sessionFile, original });
   }
@@ -208,28 +224,54 @@ function spliceHeaderLabelsLine(rawHeader: string, oldLabels: string[], newLabel
       + '"labels":' + JSON.stringify(newLabels)
       + rawHeader.slice(start + needle.length);
   }
-  const header = JSON.parse(rawHeader) as Record<string, unknown>;
+  // Fallback (non-canonical formatting): safeJsonParse too — a BOM-prefixed
+  // header reaches here when its formatting is non-canonical, and a bare
+  // JSON.parse would crash the whole run.
+  const header = safeJsonParse(rawHeader) as Record<string, unknown>;
   header.labels = newLabels;
   return JSON.stringify(header);
 }
 
 /**
  * Roll every session rewritten in this run back to its original bytes, then
- * report failure WITHOUT saving the config — the workspace stays exactly as
- * before the run (LREPAIR-02). Rollbacks are best-effort: one that fails
- * (e.g. the directory is still unwritable) is logged and the file is left
- * untouched anyway, because its write never succeeded.
+ * report failure WITHOUT saving the config (LREPAIR-02). A rollback write is
+ * retried ONCE synchronously (atomicWriteFileSync already fsyncs); when it
+ * fails both times (e.g. the directory stays unwritable) the file KEEPS THE
+ * NEW id — its original forward write had already succeeded, so the rewritten
+ * state is the only one on disk — and its path is collected in rollbackFailed
+ * for the caller to surface. The id is deterministic, so once the write
+ * condition clears the next boot recomputes the same id and converges.
  */
 function failRun(
   rewritten: Array<{ path: string; original: Buffer }>,
   failedSessionPath: string,
+  writeSessionFile: (path: string, data: Buffer) => void,
 ): RepairLegacyLabelIdsResult {
+  const rollbackFailed: string[] = [];
   for (const { path, original } of rewritten) {
-    try {
-      atomicWriteFileSync(path, original);
-    } catch (error) {
-      debug('[repairLegacyLabelIds] Rollback write failed (file left untouched):', path, error);
+    let rolledBack = false;
+    for (let attempt = 0; attempt < 2 && !rolledBack; attempt++) {
+      try {
+        writeSessionFile(path, original);
+        rolledBack = true;
+      } catch (error) {
+        debug(
+          attempt === 0
+            ? '[repairLegacyLabelIds] Rollback write failed, retrying once:'
+            : '[repairLegacyLabelIds] Rollback write failed again (file keeps the new id):',
+          path,
+          error,
+        );
+      }
     }
+    if (!rolledBack) rollbackFailed.push(path);
   }
-  return { repaired: 0, sessionsUpdated: 0, ok: false, failedSessionPath };
+  const result: RepairLegacyLabelIdsResult = {
+    repaired: 0,
+    sessionsUpdated: 0,
+    ok: false,
+    failedSessionPath,
+  };
+  if (rollbackFailed.length > 0) result.rollbackFailed = rollbackFailed;
+  return result;
 }
