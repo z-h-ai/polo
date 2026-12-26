@@ -104,7 +104,7 @@ const touchesArtifact = (worktree: string) => () => {
 const benignBrowserProbe: AcceptanceBrowserProbe = {
   resolveBrowser: async () => ({ version: '159.0.8154.112', binary: '/bin/echo' }),
   sweep: async () => ({ cleaned: 0, closed: 0, kept: 0 }),
-  listUnmanaged: async () => [],
+  listUnmanaged: async () => ({ unmanaged: [], stranded: [] }),
 }
 
 const baseOptions = (root: string, worktree: string, instanceRoot: string) => ({
@@ -842,7 +842,7 @@ describe('POO-494 e2e-preflight', () => {
   })
 
   describe('POO-547 第 7 项 acceptance-browser 两态', () => {
-    it('解析成功（缓存可用）→ pass；detail 带版本、沿用说明、sweep 清理数与非受管提醒；不阻断起跑', async () => {
+    it('解析成功（缓存可用）→ pass；detail 带版本、沿用说明、sweep 清理数与非受管/失联提醒；不阻断起跑', async () => {
       const root = tempRoot('ab-pass')
       const worktree = makeGreenWorktree(root)
       const report = await runPreflight({
@@ -855,7 +855,10 @@ describe('POO-494 e2e-preflight', () => {
             note: '清单查询失败（网络不可达），沿用上次版本 159.0.8154.112',
           }),
           sweep: async () => ({ cleaned: 2, closed: 1, kept: 3 }),
-          listUnmanaged: async () => [{ pid: 201, port: 9222 }, { pid: 207, port: 9333 }],
+          listUnmanaged: async () => ({
+            unmanaged: [{ pid: 201, profileDir: null, port: 9222, startedAt: null }, { pid: 207, profileDir: '/Users/wow/pool417-profile', port: 9333, startedAt: null }],
+            stranded: [{ pid: 301, userDataDir: '/tmp/polo-acceptance-browser-x', port: 0, startedAt: null }],
+          }),
         },
       })
       const item = report.items.find((entry) => entry.id === 'acceptance-browser')
@@ -864,6 +867,9 @@ describe('POO-494 e2e-preflight', () => {
       expect(item?.detail).toContain('沿用上次版本 159.0.8154.112')
       expect(item?.detail).toContain('sweep 清理 3 条遗留（已不在 2、陈旧关闭 1）')
       expect(item?.detail).toContain('发现 2 个非入口启动的验收浏览器')
+      expect(item?.detail).toContain('发现 1 个失联的入口浏览器')
+      const log = readFileSync(report.logPath, 'utf8')
+      expect(log).toContain('# acceptance-browser list-unmanaged: unmanaged pid=201,pid=207 / stranded pid=301')
       expect(report.exitCode).toBe(0)
     })
 
@@ -899,7 +905,7 @@ describe('POO-494 e2e-preflight', () => {
             throw new Error('没有可用的 Chrome for Testing（查询/下载失败且缓存为空）。手动安装命令：curl -f -o /tmp/chrome-mac-arm64.zip "…"')
           },
           sweep: async () => ({ cleaned: 0, closed: 0, kept: 0 }),
-          listUnmanaged: async () => [{ pid: 201, port: 9222 }],
+          listUnmanaged: async () => ({ unmanaged: [{ pid: 201, profileDir: null, port: 9222, startedAt: null }], stranded: [] }),
         },
       })
       const item = report.items.find((entry) => entry.id === 'acceptance-browser')

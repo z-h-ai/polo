@@ -21,14 +21,18 @@ import {
   assertStopRecordPath,
   closeAcceptanceBrowser,
   compareVersions,
+  collectReferencedPids,
   downloadAndInstallChromeForTesting,
   inspectAppBundle,
   isOwnershipRecordFileName,
+  listUnmanagedAndStrandedChrome,
   listUnmanagedChrome,
   parseChromeProcessLine,
   parseCliArgs,
+  parseEntryChromeForTestingProcess,
   parseOwnershipRecordFile,
   parseStockChromeWithDebugPort,
+  parseStrandedChromeProcesses,
   parseUnmanagedChromeProcesses,
   portHasEstablishedConnections,
   recordIdentityMatchesProcess,
@@ -1194,6 +1198,68 @@ describe('closeAcceptanceBrowser（身份四道 + 关闭升级）', () => {
     )
     expect(v2.ok).toBe(false)
     if (!v2.ok) expect(v2.kind).toBe('mismatch')
+    // 正式版 Chrome 的二进制（…/Contents/MacOS/Google Chrome，结尾没有 for Testing）→ 仍拒。
+    const v3 = recordIdentityMatchesProcess(
+      { pid: 108, binary: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', user_data_dir: userDataDir, bundle_id: CF_TESTING_BUNDLE_ID },
+      { commandLineImpl: (pid) => (pid === 108 ? fakeCommandLine('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', userDataDir) : '') },
+    )
+    expect(v3.ok).toBe(false)
+    if (!v3.ok) expect(v3.kind).toBe('mismatch')
+  })
+
+  it('POLO_ACCEPTANCE_CHROME 指向改名 App 目录（Link.app）→ 启动后关闭走 browser-close，不判 pid-reused（x4 放宽）', async () => {
+    const root = tempRoot('close-renamed-app')
+    // 改名 .app（Link.app）但 bundle id 与二进制布局合法（PlistBuddy 真读）：纯函数先钉住放行。
+    const renamed = makeFakeApp(join(root, 'renamed'), { appName: 'Link.app' })
+    expect(renamed.binary.endsWith('/Link.app/Contents/MacOS/Google Chrome for Testing')).toBe(true)
+    const identityDir = makeIdentityDir()
+    const verdict = recordIdentityMatchesProcess(
+      { pid: 111, binary: renamed.binary, user_data_dir: identityDir, bundle_id: CF_TESTING_BUNDLE_ID },
+      { commandLineImpl: (pid) => (pid === 111 ? fakeCommandLine(renamed.binary, identityDir) : '') },
+    )
+    expect(verdict.ok).toBe(true)
+
+    // 启动（env 直指改名 App）：校验通过、正常起、写归属记录。
+    const endpoint = makeFakeEndpoint()
+    const child = makeFakeChild(424251)
+    const started = await startAcceptanceBrowser({
+      resolveBrowser: async () => ({ binary: renamed.binary, appDir: renamed.appDir, version: '159.0.8154.112', bundleId: CF_TESTING_BUNDLE_ID, source: 'env' as const }),
+      spawnImpl: () => {
+        setTimeout(() => child.emitStderr(`DevTools listening on ws://127.0.0.1:${endpoint.port}/devtools/browser/abc`), 15)
+        return child
+      },
+      recordsDir: root,
+      startTimeoutMs: 5000,
+      portListenerPidsImpl: () => [child.pid ?? -1],
+    })
+    // 修复前这里会因 binary 不以 …/Google Chrome for Testing.app/… 结尾被判 pid-reused。
+    expect(started.record.binary).toBe(renamed.binary)
+    expect(started.record.bundle_id).toBe(CF_TESTING_BUNDLE_ID)
+
+    // 按记录关闭：走正常关闭（Browser.close 生效），进程收掉、记录与身份目录删净。
+    let exited = false
+    endpoint.onCloseRequest(() => {
+      exited = true
+    })
+    const signals: string[] = []
+    const receipt = await closeAcceptanceBrowser(
+      { pid: started.pid, port: started.port, userDataDir: started.userDataDir, recordPath: started.recordPath, binary: started.record.binary, bundleId: started.record.bundle_id },
+      {
+        commandLineImpl: (pid) => (pid === started.pid ? fakeCommandLine(renamed.binary, started.userDataDir) : ''),
+        portListenerPidsImpl: (port) => (port === started.port ? [started.pid] : []),
+        isAlive: () => !exited,
+        signal: (_pid, sig) => signals.push(sig),
+        closeWaitMs: 2000,
+        termWaitMs: 200,
+        killWaitMs: 200,
+      },
+    )
+    expect(receipt.via).toBe('browser-close')
+    expect(receipt.exited).toBe(true)
+    expect(signals).toEqual([])
+    expect(endpoint.closeRequests()).toBe(1)
+    expect(existsSync(started.recordPath)).toBe(false)
+    expect(existsSync(started.userDataDir)).toBe(false)
   })
 
   it('y3：取不到命令行（ps 一时失败）→ via=unverifiable：保留记录不发信号', async () => {
@@ -1503,6 +1569,68 @@ describe('parseUnmanagedChromeProcesses / listUnmanagedChrome（只报不动的�
       }
     }
   })
+})
+
+// ------------------------------------------------------------------ 失联的入口浏览器（stranded）
+
+describe('parseEntryChromeForTestingProcess / parseStrandedChromeProcesses / listUnmanagedAndStrandedChrome（第二类只报不动）', () => {
+  const STRANDED_PS = [
+    // 失联：标准缓存布局，身份目录前缀符合。
+    '  401 Fri Dec 26 10:00:00 2026 /Users/wow/Library/Caches/polo-acceptance/chrome-for-testing/159.0.8154.112/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing --headless=new --no-first-run --user-data-dir=/tmp/polo-acceptance-browser-aaa --remote-debugging-port=0 about:blank',
+    // 失联：改名 App 目录（Link.app，POLO_ACCEPTANCE_CHROME 场景）也算。
+    '  402 Fri Dec 26 10:01:00 2026 /tmp/x/Link.app/Contents/MacOS/Google Chrome for Testing --headless=new --user-data-dir=/tmp/polo-acceptance-browser-bbb --remote-debugging-port=9223 about:blank',
+    // 有归属记录引用的入口浏览器：不列（归 sweep/stop 管）。
+    '  403 Fri Dec 26 10:02:00 2026 /Users/wow/Library/Caches/polo-acceptance/chrome-for-testing/159.0.8154.112/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing --headless=new --user-data-dir=/tmp/polo-acceptance-browser-ccc --remote-debugging-port=0 about:blank',
+    // 身份目录前缀不符的 for Testing（puppeteer 等别的工具的）：不列。
+    '  404 Fri Dec 26 10:03:00 2026 /Users/wow/.cache/puppeteer/chrome/mac_arm-153.0.8010.36/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing --headless=new --remote-debugging-port=0 --user-data-dir=/tmp/cft',
+    // Helper：不列。
+    '  405 Fri Dec 26 10:04:00 2026 /Users/wow/Library/Caches/polo-acceptance/chrome-for-testing/159.0.8154.112/Google Chrome for Testing Helper (Renderer).app/Contents/MacOS/Google Chrome for Testing Helper (Renderer) --type=renderer --user-data-dir=/tmp/polo-acceptance-browser-ddd',
+    // 非入口的正式版 Chrome 带调试端口：不属 stranded（第一类管）。
+    '  207 Fri Dec 26 09:06:00 2026 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --remote-debugging-port=9333 --user-data-dir=/tmp/polo-acceptance-browser-eee',
+  ].join('\n')
+
+  it('失联进程被列出（含改名 App 布局），带 pid/身份目录/调试端口/启动时间', () => {
+    const listed = parseStrandedChromeProcesses(STRANDED_PS, new Set([403]))
+    expect(listed.map((p) => p.pid)).toEqual([401, 402])
+    expect(listed[0]?.userDataDir).toBe('/tmp/polo-acceptance-browser-aaa')
+    expect(listed[0]?.port).toBe(0) // 随机端口：命令行里就是 0
+    expect(listed[0]?.startedAt).toBe('Fri Dec 26 10:00:00 2026')
+    expect(listed[1]?.userDataDir).toBe('/tmp/polo-acceptance-browser-bbb')
+    expect(listed[1]?.port).toBe(9223)
+  })
+
+  it('有归属记录引用的 pid 不列；前缀不符的 for Testing、Helper、正式版 Chrome 不列', () => {
+    const listed = parseStrandedChromeProcesses(STRANDED_PS, new Set([401, 403]))
+    expect(listed.map((p) => p.pid)).toEqual([402])
+  })
+
+  it('parseEntryChromeForTestingProcess 边界：无 --user-data-dir → null', () => {
+    expect(parseEntryChromeForTestingProcess('/x/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing --headless=new')).toBeNull()
+  })
+
+  it('listUnmanagedAndStrandedChrome：两类齐全，被记录引用的 pid 只在 stranded 里隐藏（注入 ps + 真记录目录）', () => {
+    const recordsDir = tempRoot('stranded-records')
+    // 403 有归属记录：stranded 不报它；记录目录里没有别的 pid。
+    writeRecordFile(recordsDir, 'polo-acceptance-browser-live.json', baseRecord({ pid: 403, port: 0, ws_url: '' }))
+    const report = listUnmanagedAndStrandedChrome(() => STRANDED_PS, recordsDir)
+    expect(report.stranded.map((p) => p.pid)).toEqual([401, 402])
+    // 第一类照旧：正式版 Chrome 带调试端口（207），与 stranded 互不混入。
+    expect(report.unmanaged.map((p) => p.pid)).toEqual([207])
+    expect(report.unmanaged.map((p) => p.profileDir)).toEqual(['/tmp/polo-acceptance-browser-eee'])
+  })
+
+  it('collectReferencedPids：合法记录收 pid，非法记录跳过，目录不存在给空集', () => {
+    const recordsDir = tempRoot('stranded-pids')
+    writeRecordFile(recordsDir, 'polo-acceptance-browser-ok.json', baseRecord({ pid: 501 }))
+    writeFileSync(join(recordsDir, 'polo-acceptance-browser-bad.json'), '{ 不是 JSON')
+    writeFileSync(join(recordsDir, 'polo-acceptance-browser-negpid.json'), `${JSON.stringify(baseRecord({ pid: -7 }), null, 2)}\n`)
+    expect(collectReferencedPids(recordsDir)).toEqual(new Set([501]))
+    expect(collectReferencedPids(join(recordsDir, 'no-such-dir'))).toEqual(new Set())
+  })
+
+  // 「只报不动」由结构保证：list-unmanaged 全链路（parseStrandedChromeProcesses →
+  // listUnmanagedAndStrandedChrome → CLI main）是纯读（ps 文本 + 记录目录），不持有任何
+  // 信号/删除路径；真实机验证见预检第 7 项与验收报告的 list-unmanaged 实跑输出。
 })
 
 // ------------------------------------------------------------------ 端口连接探测

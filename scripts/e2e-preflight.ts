@@ -67,9 +67,10 @@ import { homedir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { parseArgs } from 'node:util'
 import {
-  listUnmanagedChrome,
+  listUnmanagedAndStrandedChrome,
   resolveAcceptanceBrowser,
   sweepAcceptanceBrowsers,
+  type UnmanagedChromeReport,
 } from '../apps/electron/e2e/live-admin/acceptance-browser.ts'
 import { formatGateSummary } from './gate-summary.ts'
 
@@ -131,7 +132,7 @@ export type StagingQuery = (input: StagingQueryInput) => Promise<StagingQueryRes
 export interface AcceptanceBrowserProbe {
   resolveBrowser?: () => Promise<{ version: string; binary: string; note?: string }>
   sweep?: () => Promise<{ cleaned: number; closed: number; kept: number; pidReused?: number; invalid?: number }>
-  listUnmanaged?: () => Promise<Array<{ pid: number; port: number | null }>>
+  listUnmanaged?: () => Promise<UnmanagedChromeReport>
 }
 
 /** 默认真实现：走验收浏览器统一入口（acceptance-browser.ts）。 */
@@ -144,7 +145,7 @@ export const defaultAcceptanceBrowserProbe: Required<AcceptanceBrowserProbe> = {
     const result = await sweepAcceptanceBrowsers()
     return { cleaned: result.cleaned, closed: result.closed, kept: result.kept, pidReused: result.pidReused, invalid: result.invalid }
   },
-  listUnmanaged: async () => listUnmanagedChrome(),
+  listUnmanaged: async () => listUnmanagedAndStrandedChrome(),
 }
 
 /**
@@ -160,7 +161,7 @@ export const ACCEPTANCE_BROWSER_STUB_ACK_ENV = 'POO_E2E_PREFLIGHT_AB_STUB_ACK'
 const stubbedAcceptanceBrowserProbe: Required<AcceptanceBrowserProbe> = {
   resolveBrowser: async () => ({ version: '159.0.8154.112-stub', binary: '/bin/echo' }),
   sweep: async () => ({ cleaned: 0, closed: 0, kept: 0 }),
-  listUnmanaged: async () => [],
+  listUnmanaged: async () => ({ unmanaged: [], stranded: [] }),
 }
 
 export const DEFAULT_STAGING_BASE_URL = 'https://staging.admin.z-h-ai.com/'
@@ -933,15 +934,22 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
     sweepPart = `；sweep 失败（${error instanceof Error ? error.message : String(error)}，遗留未清，非阻断）`
     logLine(log, `# acceptance-browser sweep failed: ${error instanceof Error ? error.name : String(error)}`)
   }
-  // list-unmanaged：非阻断提醒（发现几个非入口启动的正式版 Chrome 带调试端口），不动手。
+  // list-unmanaged：非阻断提醒（非入口启动的正式版 Chrome + 失联的入口浏览器），只报不动。
   let reminder = ''
   try {
-    const unmanaged = await browserProbe.listUnmanaged()
-    reminder =
-      unmanaged.length > 0
-        ? `；发现 ${unmanaged.length} 个非入口启动的验收浏览器（pid：${unmanaged.map((entry) => entry.pid).join('、')}）——提醒，不关闭不阻断`
-        : '；无非入口启动的验收浏览器'
-    logLine(log, `# acceptance-browser list-unmanaged: ${unmanaged.map((entry) => `pid=${entry.pid}`).join(',') || '-'}`)
+    const { unmanaged, stranded } = await browserProbe.listUnmanaged()
+    const notices: string[] = []
+    if (unmanaged.length > 0) {
+      notices.push(`发现 ${unmanaged.length} 个非入口启动的验收浏览器（pid：${unmanaged.map((entry) => entry.pid).join('、')}）——提醒，不关闭不阻断`)
+    }
+    if (stranded.length > 0) {
+      notices.push(`发现 ${stranded.length} 个失联的入口浏览器（pid：${stranded.map((entry) => entry.pid).join('、')}）——提醒，不关闭不阻断`)
+    }
+    reminder = notices.length > 0 ? `；${notices.join('；')}` : '；无非入口启动的验收浏览器'
+    logLine(
+      log,
+      `# acceptance-browser list-unmanaged: unmanaged ${unmanaged.map((entry) => `pid=${entry.pid}`).join(',') || '-'} / stranded ${stranded.map((entry) => `pid=${entry.pid}`).join(',') || '-'}`,
+    )
   } catch (error) {
     reminder = `；list-unmanaged 失败（${error instanceof Error ? error.message : String(error)}，非阻断）`
     logLine(log, `# acceptance-browser list-unmanaged failed: ${error instanceof Error ? error.name : String(error)}`)

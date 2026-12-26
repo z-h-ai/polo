@@ -23,7 +23,8 @@
 //   bun acceptance-browser.ts start [--headed] [--port N]  # 起浏览器，打印一行 JSON
 //   bun acceptance-browser.ts stop <归属记录路径>           # 按关闭流程收，打印回执 JSON
 //   bun acceptance-browser.ts sweep                        # 巡检遗留（只动带归属记录的）
-//   bun acceptance-browser.ts list-unmanaged               # 只报不动：正式版 Chrome 带调试端口
+//   bun acceptance-browser.ts list-unmanaged               # 只报不动：非入口的正式版 Chrome
+//                                                          #   （带调试端口）+ 失联的入口浏览器
 
 import { spawn as nodeSpawn, spawnSync, type ChildProcess } from 'node:child_process'
 import {
@@ -162,6 +163,24 @@ export interface UnmanagedChromeProcess {
   profileDir: string | null
   port: number | null
   startedAt: string | null
+}
+
+/** 失联的入口浏览器（list-unmanaged 第二类 stranded）：pid、身份目录、调试端口、启动时间。 */
+export interface StrandedChromeProcess {
+  pid: number
+  /** 进程命令行里的 --user-data-dir（本入口身份目录）。 */
+  userDataDir: string
+  /** 命令行 --remote-debugging-port= 的值；0=随机端口（实际值只写在记录里，已失联无从得知）。 */
+  port: number | null
+  startedAt: string | null
+}
+
+/** list-unmanaged 的两类清单（都只报不动）。 */
+export interface UnmanagedChromeReport {
+  /** 非入口启动的正式版 Chrome 主进程且带调试端口。 */
+  unmanaged: UnmanagedChromeProcess[]
+  /** 本入口启动但归属记录丢失的 Chrome for Testing（失联）。 */
+  stranded: StrandedChromeProcess[]
 }
 
 export interface ManifestDownload {
@@ -653,9 +672,12 @@ export type IdentityVerdict =
 
 /**
  * 第二道：记录与进程身份核对。两类不过：
- * - mismatch（pid 非正整数、binary 不是入口布局、bundle_id 不对、命令行对不上）——记录很
- *   可能是伪造或 pid 已被复用，只删记录、绝不动进程与目录。x4 的两条廉价约束保证照抄
- *   目标命令行的伪造记录也过不了（入口只用一种 .app 布局）。
+ * - mismatch（pid 非正整数、binary 不是 Chrome for Testing 布局、bundle_id 不对、命令行
+ *   对不上）——记录很可能是伪造或 pid 已被复用，只删记录、绝不动进程与目录。x4 的两条
+ *   廉价约束保证照抄目标命令行的伪造记录也过不了：binary 必须以 …/Contents/MacOS/
+ *   Google Chrome for Testing 结尾（.app 目录名不限——POLO_ACCEPTANCE_CHROME 允许指向
+ *   改名后的 App 目录），且 bundle_id 恰为 com.google.chrome.for.testing；正式版 Chrome
+ *   的二进制以 …/Contents/MacOS/Google Chrome 结尾，仍被排除。
  * - unverifiable（y3：取不到命令行——ps 一时失败、僵尸等）——不能确认也不能否定，
  *   保留记录不发信号、不动目录。
  */
@@ -666,11 +688,11 @@ export function recordIdentityMatchesProcess(
   if (!Number.isInteger(record.pid) || record.pid <= 0) {
     return { ok: false, kind: 'mismatch', reason: `pid 不是正整数（${String(record.pid)}）` }
   }
-  if (!record.binary.endsWith(`/${CF_TESTING_APP_NAME}/Contents/MacOS/Google Chrome for Testing`)) {
+  if (!record.binary.endsWith(`/${CF_TESTING_BINARY_RELATIVE}`)) {
     return {
       ok: false,
       kind: 'mismatch',
-      reason: `binary 不是入口布局（…/${CF_TESTING_APP_NAME}/Contents/MacOS/Google Chrome for Testing）：${record.binary}`,
+      reason: `binary 不是 Chrome for Testing 布局（…/${CF_TESTING_BINARY_RELATIVE}）：${record.binary}`,
     }
   }
   if (record.bundle_id !== CF_TESTING_BUNDLE_ID) {
@@ -1140,7 +1162,8 @@ export interface CloseAcceptanceBrowserOptions extends OwnershipIdentityDeps {
 }
 
 /**
- * 关闭流程：身份核对（pid 正整数；binary 必填且须为入口布局 + bundle_id 正确；命令行以
+ * 关闭流程：身份核对（pid 正整数；binary 必填且须为 Chrome for Testing 布局（…/Contents/
+ * MacOS/Google Chrome for Testing，.app 目录名不限）+ bundle_id 正确；命令行以
  * 记录 binary 开头且带本次 --user-data-dir）→ 第三道端口监听核对过了才发 CDP
  * Browser.close（地址一律取 /json/version）等最多 20s → SIGTERM 5s → SIGKILL。
  * mismatch（含 binary/bundleId 缺省）只删记录、绝不动进程与目录；unverifiable（取不到
@@ -1425,6 +1448,79 @@ export function listUnmanagedChrome(runPs: () => string = runPsCommandList): Unm
   return parseUnmanagedChromeProcesses(runPs())
 }
 
+/**
+ * 「本入口失联候选」的进程判定：argv[0] 以 …/Contents/MacOS/Google Chrome for Testing 结尾
+ * （.app 目录名不限——POLO_ACCEPTANCE_CHROME 允许改名 App），必须带 --user-data-dir= 且其
+ * 基名以本入口身份目录前缀开头。Helper 的路径里也含这段布局（捕获组会在 Help 前 (Renderer)
+ * 前截住、让 args 以 Helper 开头），与 parseStockChromeWithDebugPort 同法排除。
+ */
+export function parseEntryChromeForTestingProcess(
+  command: string,
+): { userDataDir: string; port: number | null } | null {
+  const match = /^(.*\/Contents\/MacOS\/Google Chrome for Testing)(?:\s+(.*))?$/.exec(command.trim())
+  if (!match) return null
+  const args = match[2] ?? ''
+  if (args.startsWith('Helper')) return null
+  const userDataDir = /--user-data-dir=(\S+)/.exec(args)?.[1]
+  if (userDataDir === undefined || !basename(userDataDir).startsWith(OWNERSHIP_RECORD_PREFIX)) return null
+  const portMatch = /--remote-debugging-port=(\d+)/.exec(args)
+  return { userDataDir, port: portMatch ? Number.parseInt(portMatch[1] ?? '0', 10) : null }
+}
+
+/**
+ * 失联的入口浏览器（stranded）：本入口布局的 Chrome for Testing 主进程，且临时目录下没有
+ * 任何归属记录引用该 pid（有记录的归 sweep/stop 管，不在这里重复报）。
+ */
+export function parseStrandedChromeProcesses(
+  psOutput: string,
+  referencedPids: ReadonlySet<number>,
+): StrandedChromeProcess[] {
+  const out: StrandedChromeProcess[] = []
+  for (const line of psOutput.split('\n')) {
+    const parsed = parseChromeProcessLine(line)
+    if (!parsed) continue
+    if (referencedPids.has(parsed.pid)) continue
+    const verdict = parseEntryChromeForTestingProcess(parsed.command)
+    if (!verdict) continue
+    out.push({ pid: parsed.pid, userDataDir: verdict.userDataDir, port: verdict.port, startedAt: parsed.startedAt || null })
+  }
+  return out
+}
+
+/** 归属记录（recordsDir 直下）引用的 pid 集；非法/不可读记录不引用任何 pid，跳过。 */
+export function collectReferencedPids(recordsDir: string): Set<number> {
+  const out = new Set<number>()
+  let names: string[]
+  try {
+    names = readdirSync(recordsDir).filter(isOwnershipRecordFileName)
+  } catch {
+    return out
+  }
+  for (const name of names) {
+    try {
+      out.add(parseOwnershipRecordFile(join(recordsDir, name)).pid)
+    } catch { /* 记录非法：不引用任何 pid */ }
+  }
+  return out
+}
+
+/**
+ * list-unmanaged 全量两类：unmanaged（非入口的正式版 Chrome 带调试端口）+ stranded（本入口
+ * 启动但归属记录丢失的 Chrome for Testing）。只报不动——本函数纯读（ps 文本 + 归属记录
+ * 目录），不发任何信号、不删任何东西。
+ */
+export function listUnmanagedAndStrandedChrome(
+  runPs: () => string = runPsCommandList,
+  recordsDir: string = tmpdir(),
+): UnmanagedChromeReport {
+  const psOutput = runPs()
+  const referencedPids = collectReferencedPids(recordsDir)
+  return {
+    unmanaged: parseUnmanagedChromeProcesses(psOutput),
+    stranded: parseStrandedChromeProcesses(psOutput, referencedPids),
+  }
+}
+
 // ------------------------------------------------------------------ CLI
 
 function outputFailure(error: LiveAdminError): void {
@@ -1513,7 +1609,7 @@ async function main(argv: string[]): Promise<void> {
       console.log(JSON.stringify(await sweepAcceptanceBrowsers(), null, 2))
       return
     }
-    console.log(JSON.stringify(listUnmanagedChrome(), null, 2))
+    console.log(JSON.stringify(listUnmanagedAndStrandedChrome(), null, 2))
   } catch (error) {
     if (error instanceof LiveAdminError) {
       outputFailure(error)
