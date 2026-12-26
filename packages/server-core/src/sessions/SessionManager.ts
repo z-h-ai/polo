@@ -4668,6 +4668,22 @@ export class SessionManager implements ISessionManager {
     if (!was && processing) {
       managed.browserFastAbortController?.abort()
       managed.browserFastAbortController = new AbortController()
+      // POO-502 r4 (P1-1): the turn boundary retires the steers recorded by
+      // the PREVIOUS round — HERE at the next turn's start, not at the
+      // previous turn's end. The handoff exits (plan submission, auth
+      // request, structured question) run interruptForHandoff →
+      // setProcessing(false) synchronously while the engine's
+      // steer_undelivered report for a pending steer is still queued; a
+      // sweep at the end would drop the records before the event loop
+      // consumes the report and the re-queue would fall back to the legacy
+      // single-slot shape (attachments and send options lost). By the time a
+      // new turn starts, every report of the previous round has been
+      // consumed (the engine enqueues them before its terminal and the queue
+      // drains fully), so this sweep cannot eat a live report. A steer that
+      // WAS delivered never reports back — without the sweep its record
+      // would linger and a later same-text undelivered report (「继续」 is
+      // the common case) would pair to the STALE record.
+      managed.pendingSteerSends = []
       // POO-265 U3a (decision E): sending the next message hands the browser
       // back to the assistant automatically (spec R2-A) — every turn starts
       // with the control mode reset to 'none'. The desktop is notified so a
@@ -4684,14 +4700,6 @@ export class SessionManager implements ISessionManager {
       sessionRuntimeHooks.onSessionStarted()
     } else if (was && !processing) {
       managed.browserFastAbortController?.abort()
-      // POO-502: the turn boundary retires the steers recorded this round. A
-      // steer that WAS delivered never reports back, so without this sweep its
-      // record would linger and a later same-text undelivered report (「继续」
-      // is the common case) would pair to the STALE record and re-queue the
-      // old message id instead of the new one. Every steer_undelivered event
-      // is consumed before the turn's terminal reaches this exit, so the
-      // sweep cannot eat a report that still belongs to this round.
-      managed.pendingSteerSends = []
       sessionRuntimeHooks.onSessionStopped()
     }
   }
@@ -16407,6 +16415,15 @@ export class SessionManager implements ISessionManager {
 
     sessionLog.info('Cancelling processing for session:', sessionId, silent ? '(silent)' : '')
 
+    // POO-502 r4 (P2): latch the engine BEFORE any record/queue teardown.
+    // The only await between this point and forceAbort is the goal pause's
+    // durable flush below — a steer_ack:false the worker emits inside that
+    // window (e.g. the model finishing a tool-free answer right then) would
+    // otherwise be reported AFTER the records are gone, fall back to the
+    // legacy single-slot re-queue and auto-start a turn behind the user's
+    // stop. The latch makes every later report clear silently.
+    managed.agent?.beginStopTeardown?.()
+
     // Collect queued message text for input restoration before clearing.
     // POO-479 review (P1-1): the no-motion silent cancel preserves the queue
     // — a wedged turn's watchdog must not swallow messages the user queued
@@ -16416,39 +16433,35 @@ export class SessionManager implements ISessionManager {
       ? []
       : managed.messageQueue.map(q => q.message)
 
-    if (!options?.preserveQueuedMessages) {
-      // Collect queued message IDs so we can remove them from the messages array
-      // (they were added when sendMessage was called during processing)
-      const queuedMessageIds = new Set(
-        managed.messageQueue.map(q => q.messageId).filter((id): id is string => !!id)
-      )
-
-      // Clear queue - user explicitly stopped, don't process queued messages
-      managed.messageQueue = []
-
-      // Remove queued user messages from the persisted messages array
-      if (queuedMessageIds.size > 0) {
-        managed.messages = managed.messages.filter(m => !queuedMessageIds.has(m.id))
-      }
-    }
-
-    // POO-502 r3 (P1): steers handed to the live turn ride the SAME restore
-    // path as queued messages. The engine clears its ack registry silently on
-    // a user stop (no steer_undelivered report — a report here would push the
-    // text back into the just-emptied queue and auto-start a new turn the
-    // user asked to stop), so without this the record would be swept at the
-    // turn boundary and the steered message lost. Not lost, not auto-sent:
+    // POO-502 r4 (P1-2): steers handed to the live turn are retired through
+    // EXACTLY the queued-message semantics — bubbles, texts and the single
+    // slot all follow the same fate as the queued entries. The engine has
+    // been latched above (silent ack-registry clear on a stop), so no report
+    // will re-queue them behind this teardown.
     //  - queue preserved (no-motion watchdog replay): re-queue the records —
     //    they replay behind the wedged turn's own message, the same outcome
-    //    the report used to produce;
-    //  - queue cleared: merge the record bodies into queuedTexts so they are
-    //    restored to the input box together with the other queued messages
-    //    (both the silent and the non-silent interrupted event carry them).
+    //    the report used to produce; the `steered` admission stamp is shed
+    //    (POO-293 patch B7: the entry replays as its OWN queued turn) and the
+    //    single-slot fallback is retired;
+    //  - queue cleared: the record bodies merge into queuedTexts and the
+    //    record messageIds join queuedMessageIds, so the bubbles are removed
+    //    exactly like the queued ones. On the USER stop the texts are
+    //    restored to the input box with the other queued texts; on the
+    //    silent teardowns (cancelAllProcessing, goal pause/end) the texts are
+    //    dropped the same way the queued ones are (the silent interrupted
+    //    event carries them but the renderer restores nothing and relies on
+    //    replay — which this teardown intentionally cancels).
     const pendingSteerRecords = managed.pendingSteerSends ?? []
     if (pendingSteerRecords.length > 0) {
       managed.pendingSteerSends = []
+      // The single-slot fallback must not resurrect a retired record.
+      managed.steeredUserMessageId = undefined
       if (options?.preserveQueuedMessages) {
         for (const record of pendingSteerRecords) {
+          // Shed the admission stamp so the replay does not read as steered
+          // (same stamp semantics as the steer_undelivered handler below).
+          const steeredMessage = managed.messages.find(candidate => candidate.id === record.messageId)
+          if (steeredMessage) steeredMessage.steered = undefined
           managed.messageQueue.push({
             message: record.message,
             attachments: record.attachments,
@@ -16462,6 +16475,28 @@ export class SessionManager implements ISessionManager {
         for (const record of pendingSteerRecords) {
           queuedTexts.push(record.message)
         }
+      }
+    }
+
+    if (!options?.preserveQueuedMessages) {
+      // Collect queued message IDs so we can remove them from the messages array
+      // (they were added when sendMessage was called during processing)
+      // POO-502 r4 (P1-2): the steered records' messageIds join the set —
+      // their bubbles go away with the queued ones instead of lingering as
+      // 「已转交」 ghosts the model never saw.
+      const queuedMessageIds = new Set(
+        managed.messageQueue.map(q => q.messageId).filter((id): id is string => !!id)
+      )
+      for (const record of pendingSteerRecords) {
+        queuedMessageIds.add(record.messageId)
+      }
+
+      // Clear queue - user explicitly stopped, don't process queued messages
+      managed.messageQueue = []
+
+      // Remove queued user messages from the persisted messages array
+      if (queuedMessageIds.size > 0) {
+        managed.messages = managed.messages.filter(m => !queuedMessageIds.has(m.id))
       }
     }
 

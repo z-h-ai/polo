@@ -209,6 +209,30 @@ describe('PiAgent steer ack handling (POO-502)', () => {
     agent.destroy()
   })
 
+  it('beginStopTeardown latches the suppression BEFORE the teardown await windows (r4 P2)', () => {
+    // cancelProcessing latches the engine right at its record/queue teardown,
+    // before the goal-pause durable-flush await — a steer_ack:false the
+    // worker emits inside that window (model finishing a tool-free answer at
+    // that exact moment) must clear silently, not re-queue behind the stop.
+    const agent = new PiAgent(createConfig())
+    const enqueued: any[] = []
+    ;(agent as any).eventQueue.enqueue = (event: any) => { enqueued.push(event) }
+    ;(agent as any).subprocessSteerAckSupported = true
+    const writes: string[] = []
+    ;(agent as any).subprocess = fakeChild({ writable: true, writes })
+    ;(agent as any)._isProcessing = true
+
+    // The session layer arms the latch (no abort yet — forceAbort comes only
+    // after the teardown's awaits), then a steer acks false in the window.
+    agent.beginStopTeardown()
+    const steerId = steerThrough(agent, writes, 'steer acked inside the teardown window')
+    ;(agent as any).handleLine(JSON.stringify({ type: 'steer_ack', id: steerId, accepted: false }))
+
+    expect(enqueued.filter((event: any) => event.type === 'steer_undelivered')).toEqual([])
+    expect((agent as any).pendingSteerAcks.size).toBe(0)
+    agent.destroy()
+  })
+
   it('a worker crash mid-turn reports never-acked steers before the queue closes (main-side registry is the last authority)', () => {
     const agent = new PiAgent(createConfig())
     const enqueued: any[] = []

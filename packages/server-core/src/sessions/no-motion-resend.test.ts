@@ -414,18 +414,24 @@ describe('no-motion watchdog: silent replay once, then no_response (POO-479)', (
       storedAttachments: undefined,
       optimisticMessageId: undefined,
     }]
-    ;(managed as unknown as { messages: Array<{ id?: string; role?: string; content?: string; timestamp?: number }> }).messages.push({ id: 'steered-msg-1', role: 'user', content: '继续', timestamp: Date.now() })
+    ;(managed as unknown as { messages: Array<{ id?: string; role?: string; content?: string; steered?: boolean; timestamp?: number }> }).messages.push({ id: 'steered-msg-1', role: 'user', content: '继续', steered: true, timestamp: Date.now() })
+    ;(managed as unknown as { steeredUserMessageId?: string }).steeredUserMessageId = 'steered-msg-1'
 
     sm['noteTurnEventForNoMotionWatch'](managed as never, { type: 'prompt_dispatched' }, loopContext())
     sm['handleNoMotionTimeout']('sess-no-motion-steer-record')
     await new Promise(r => setTimeout(r, 30))
 
-    const typedManaged = managed as unknown as { messageQueue: Array<{ messageId?: string; message?: string }>; pendingSteerSends?: Array<unknown> }
+    const typedManaged = managed as unknown as { messageQueue: Array<{ messageId?: string; message?: string }>; pendingSteerSends?: Array<unknown>; steeredUserMessageId?: string; messages: Array<{ id?: string; steered?: boolean }> }
     // The wedged message replays at the queue FRONT; the steered record
     // follows it (it was sent during the wedged turn).
     expect(typedManaged.messageQueue.map(entry => entry.messageId)).toEqual([TEST_MESSAGE_ID, 'steered-msg-1'])
     expect(typedManaged.messageQueue[1]!.message).toBe('继续')
     expect(typedManaged.pendingSteerSends).toHaveLength(0)
+    // r4 P1-2: the replay is the steered message's OWN queued turn — the
+    // admission stamp is shed and the single-slot fallback retired (same
+    // semantics as the steer_undelivered handler's record path).
+    expect(typedManaged.messages.find(m => m.id === 'steered-msg-1')!.steered).toBeFalsy()
+    expect(typedManaged.steeredUserMessageId).toBeUndefined()
   })
 
   it('review P1-2 — TURN_RUNTIME_FLAGS.watchdogs:false gates the main process: no arming, no resend, no terminal', () => {

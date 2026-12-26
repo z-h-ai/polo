@@ -2424,6 +2424,16 @@ export class PiAgent extends BaseAgent {
   }
 
   /**
+   * POO-502 r4 (P2): the session layer's stop teardown latches reporting
+   * BEFORE its await windows (goal-pause durable flush) open — a steer report
+   * landing inside them clears silently instead of re-queueing behind the
+   * teardown. The latch is per-turn: chatImpl resets it.
+   */
+  beginStopTeardown(): void {
+    this.suppressSteerReports = true;
+  }
+
+  /**
    * POO-502: report every still-unacknowledged steer as `steer_undelivered`
    * (gated on the subprocess' steer_ack capability — without it the old
    * "treated as handed off" behaviour stands). Called at turn end on all
