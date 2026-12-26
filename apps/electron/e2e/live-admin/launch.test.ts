@@ -129,6 +129,23 @@ describe('parseCliArgs', () => {
     expect(() => parseCliArgs(['stop', '--admin-url', 'https://x/'])).toThrow(LiveAdminError)
   })
 
+  test('--seed-connectors 布尔旗标进 launch options（POO-546）', () => {
+    expect((parseCliArgs(['--fake-admin', '--seed-connectors']).options as { seedConnectors?: boolean }).seedConnectors).toBe(true)
+    // 不带旗标是 false（不是 undefined）：结果 JSON 的 seeded_connectors 恒为数组。
+    expect((parseCliArgs(['--fake-admin']).options as { seedConnectors?: boolean }).seedConnectors).toBe(false)
+  })
+
+  test('stop 不接受 --seed-connectors（POO-546）', () => {
+    try {
+      parseCliArgs(['stop', '--seed-connectors'])
+      expect.unreachable()
+    } catch (error) {
+      expect(error).toBeInstanceOf(LiveAdminError)
+      expect((error as LiveAdminError).code).toBe('USAGE_ERROR')
+      expect((error as LiveAdminError).exitCode).toBe(2)
+    }
+  })
+
   test('--viewer-url 只收回环 origin（POO-432）', () => {
     const parsed = parseCliArgs(['--fake-admin', '--viewer-url', 'http://127.0.0.1:8787'])
     expect((parsed.options as { viewerUrl?: string }).viewerUrl).toBe('http://127.0.0.1:8787')
