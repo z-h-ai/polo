@@ -26,7 +26,7 @@
  */
 import { afterAll, describe, expect, it } from 'bun:test';
 import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
@@ -37,10 +37,11 @@ import {
 } from '../claude-agent.ts';
 import {
   DELEGATE_BRAIN_DISALLOWED_TOOLS,
-  DELEGATE_BRAIN_MAX_TURNS,
   DELEGATE_BRAIN_SDK_READ_TOOLS,
   buildDelegateBrainProxyTools,
+  delegateBrainDisallowedToolsFor,
   guardDelegateBrainReadPath,
+  sdkBrainToolsForCapability,
   verifyBrainPathForm,
   visibleDelegateBrainDataSourceNames,
 } from '../claude-delegate-brain.ts';
@@ -90,7 +91,6 @@ function runRequest(overrides: Partial<Record<string, unknown>> = {}): Record<st
       systemPrompt: 's',
       tier: 'gatekeeper',
       modelId: 'test-model',
-      maxRunMs: 600_000,
       batchId: 'batch-s-7',
     },
     parentToolUseId: 'tu-parent',
@@ -142,13 +142,12 @@ describe('POO-535: 脑子工具集只含白名单', () => {
     expect(DELEGATE_BRAIN_SDK_READ_TOOLS).not.toContain('LS');
   });
 
-  it('显式排除名单钉住「不在清单内」的词表（M9：防嵌套/防递归/防写）', () => {
+  it('显式排除名单钉住「不在清单内」的词表（M9：防嵌套/防递归；POO-553 第二裁定后 Edit/Write/Bash 随档位放开，网络面恒排除）', () => {
     for (const excluded of [
       'Task',
       'Agent',
-      'Bash',
-      'Write',
-      'Edit',
+      'WebFetch',
+      'WebSearch',
       'mcp__session__delegate',
       'mcp__session__call_llm',
       'mcp__session__spawn_session',
@@ -175,9 +174,11 @@ describe('POO-535: 脑子工具集只含白名单', () => {
     })).toEqual([]);
   });
 
-  it('maxTurns 兜底存在（真正的截止是协调器的 maxRunMs）', () => {
-    expect(DELEGATE_BRAIN_MAX_TURNS).toBeGreaterThan(1);
-    expect(DELEGATE_BRAIN_MAX_TURNS).toBeLessThan(1000);
+  it('POO-553：maxTurns 兜底已撤（模块不再导出 DELEGATE_BRAIN_MAX_TURNS）', async () => {
+    // 脑子回合上限完全取消，终止只剩显式取消；query 选项不得再出现
+    // maxTurns（由下方 runDelegateBrain 的选项断言钉）。
+    const brainModule = await import('../claude-delegate-brain.ts') as Record<string, unknown>;
+    expect('DELEGATE_BRAIN_MAX_TURNS' in brainModule).toBe(false);
   });
 
   it('代理工具的调用经 wiring 转发主进程，工具名带 H9 前缀', async () => {
@@ -279,7 +280,7 @@ describe('POO-535: sendDelegateRun（嵌套 query 的脑子执行）', () => {
     expect(headers).toContain('X-Polo-Model-Tier: gatekeeper');
     expect(headers).toContain('X-Polo-Delegate-Batch: batch-s-7');
 
-    // 白名单工具面（LS 幻影名已除名）＋ maxTurns 兜底＋显式排除名单。
+    // 白名单工具面（LS 幻影名已除名）＋显式排除名单；POO-553：无 maxTurns。
     const tools = capturedOptions!.tools as string[];
     expect(tools.filter((t) => (DELEGATE_BRAIN_SDK_READ_TOOLS as readonly string[]).includes(t))).toEqual([...DELEGATE_BRAIN_SDK_READ_TOOLS]);
     for (const tool of tools) {
@@ -288,7 +289,8 @@ describe('POO-535: sendDelegateRun（嵌套 query 的脑子执行）', () => {
       expect(isProxy || isRead).toBe(true);
     }
     expect(tools).toContain(`mcp__delegate_brain__${DELEGATE_PROXY_TOOL_PREFIX}project_context_search`);
-    expect(capturedOptions!.maxTurns).toBe(DELEGATE_BRAIN_MAX_TURNS);
+    // POO-553：SDK query 不再传 maxTurns（单次寿命/回合上限撤除）。
+    expect(capturedOptions!.maxTurns).toBeUndefined();
     const disallowed = capturedOptions!.disallowedTools as string[];
     expect(disallowed).toContain('Task');
     expect(disallowed).toContain('Agent');
@@ -353,7 +355,7 @@ describe('POO-535: sendDelegateRun（嵌套 query 的脑子执行）', () => {
     expect(brainController!.signal.aborted).toBe(true);
     const outcome = await promise;
     expect(outcome.status).toBe('cancelled');
-    // 阻塞 6：跑满 600s 被取消的脑子用量照常计账。
+    // 阻塞 6：跑满时限才被取消的脑子用量照常计账。
     expect(outcome.usage).toEqual({
       inputTokens: 40,
       outputTokens: 6,
@@ -419,6 +421,146 @@ describe('POO-535: sendDelegateRun（嵌套 query 的脑子执行）', () => {
       };
       return a.sendDelegateRun(runRequest()) as Promise<DelegateResultMessage['result']>;
     }
+  });
+});
+
+// ============================================================
+// 3b. POO-553 第二裁定：工具面随 capability 装配（read/write/bash）
+// ============================================================
+
+describe('POO-553 第二裁定: 脑子工具面随 capability 装配', () => {
+  it('sdkBrainToolsForCapability：read 只读；write +Edit/Write；bash 再 +Bash', () => {
+    expect(sdkBrainToolsForCapability('read')).toEqual(['Read', 'Grep', 'Glob']);
+    expect(sdkBrainToolsForCapability('write')).toEqual(['Read', 'Grep', 'Glob', 'Edit', 'Write']);
+    expect(sdkBrainToolsForCapability('bash')).toEqual(['Read', 'Grep', 'Glob', 'Edit', 'Write', 'Bash']);
+  });
+
+  it('delegateBrainDisallowedToolsFor：Task/Agent/网络面/会话域恒排除；Edit/Write/Bash 随档位让位', () => {
+    for (const name of ['Task', 'Agent', 'WebFetch', 'WebSearch', 'mcp__session__delegate']) {
+      expect(delegateBrainDisallowedToolsFor('read')).toContain(name);
+      expect(delegateBrainDisallowedToolsFor('bash')).toContain(name);
+    }
+    expect(delegateBrainDisallowedToolsFor('read')).toContain('Edit');
+    expect(delegateBrainDisallowedToolsFor('write')).not.toContain('Edit');
+    expect(delegateBrainDisallowedToolsFor('write')).not.toContain('Write');
+    expect(delegateBrainDisallowedToolsFor('write')).toContain('Bash');
+    expect(delegateBrainDisallowedToolsFor('bash')).not.toContain('Bash');
+    expect(delegateBrainDisallowedToolsFor('bash')).not.toContain('Edit');
+    // 网络面 v1 不放开：任何档位都被排除。
+    expect(delegateBrainDisallowedToolsFor('bash')).toContain('WebFetch');
+    expect(delegateBrainDisallowedToolsFor('bash')).toContain('WebSearch');
+  });
+
+  it('缺省 read：query 的 tools 只有读工具；write/bash 装配对应写/命令工具', async () => {
+    const runWithCapability = async (capability?: string): Promise<Record<string, unknown>> => {
+      const agent = makeAgent();
+      let captured: Record<string, unknown> | null = null;
+      agent.delegateBrainQuery = (_prompt: string, options: Record<string, unknown>) => {
+        captured = options;
+        return (async function* () {
+          yield { type: 'result', subtype: 'success' };
+        })();
+      };
+      await agent.sendDelegateRun(runRequest(capability ? { request: { capability } } : {}));
+      return captured!;
+    };
+
+    // 缺省 read：无写/命令工具；排除名单仍含 Edit/Write/Bash。
+    const readOptions = await runWithCapability();
+    expect((readOptions.tools as string[]).sort()).toEqual(['Glob', 'Grep', 'Read']);
+    expect(readOptions.disallowedTools).toContain('Edit');
+    expect(readOptions.disallowedTools).toContain('Write');
+    expect(readOptions.disallowedTools).toContain('Bash');
+
+    // write：+Edit/Write；排除名单让位；Bash 仍排除。
+    const writeOptions = await runWithCapability('write');
+    expect((writeOptions.tools as string[]).sort()).toEqual(['Edit', 'Glob', 'Grep', 'Read', 'Write']);
+    expect(writeOptions.disallowedTools).not.toContain('Edit');
+    expect(writeOptions.disallowedTools).not.toContain('Write');
+    expect(writeOptions.disallowedTools).toContain('Bash');
+
+    // bash：+Edit/Write/Bash；排除名单三者都让位。
+    const bashOptions = await runWithCapability('bash');
+    expect((bashOptions.tools as string[]).sort()).toEqual(['Bash', 'Edit', 'Glob', 'Grep', 'Read', 'Write']);
+    expect(bashOptions.disallowedTools).not.toContain('Bash');
+    expect(bashOptions.disallowedTools).not.toContain('Edit');
+    expect(bashOptions.disallowedTools).not.toContain('Write');
+  });
+
+  it('围栏随档位扩展：Edit/Write 的 file_path 走同一界校验（write 档）；read 档不拦（工具不存在）', () => {
+    const outside = { file_path: '/etc/passwd' } as Record<string, unknown>;
+    // read 档：Edit 不在护栏范围（该档下工具结构性不存在，guard 直放行——
+    // 真正的拦截由显式 tools 数组承担）。
+    expect(guardDelegateBrainReadPath('Edit', outside, '/tmp', 'read').deny).toBeUndefined();
+    // write 档：Edit/Write 界外照拒；界内写回校验后的绝对路径。
+    const denied = guardDelegateBrainReadPath('Edit', outside, '/tmp', 'write');
+    expect(denied.deny).toContain('DELEGATE_PATH_OUTSIDE_BOUNDARY');
+    const deniedWrite = guardDelegateBrainReadPath('Write', { file_path: '~/x' }, '/tmp', 'write');
+    expect(deniedWrite.deny).toContain('DELEGATE_PATH_FORM_FORBIDDEN');
+    // Bash 不在护栏（命令不是路径参数；cwd 钉在 query 的 cwd）。
+    expect(guardDelegateBrainReadPath('Bash', { command: 'ls' }, '/tmp', 'bash').deny).toBeUndefined();
+    // 缺省参数 = read（向后兼容）。
+    expect(guardDelegateBrainReadPath('Read', { file_path: 'a.txt' }, '/tmp').deny).toBeUndefined();
+  });
+
+  it('PreToolUse matcher 随档联动（P1-4）：文件围栏含 Edit/Write、恒不含 Bash；bash 档另有 Bash 护栏 hook', async () => {
+    const runWithCapability = async (capability?: string): Promise<Record<string, unknown>> => {
+      const agent = makeAgent();
+      let captured: Record<string, unknown> | null = null;
+      agent.delegateBrainQuery = (_prompt: string, options: Record<string, unknown>) => {
+        captured = options;
+        return (async function* () {
+          yield { type: 'result', subtype: 'success' };
+        })();
+      };
+      await agent.sendDelegateRun(runRequest(capability ? { request: { capability } } : {}));
+      return captured!;
+    };
+
+    // read 档：文件围栏 matcher 只含读工具；无 Bash 护栏 hook（Bash 结构性
+    // 不存在）。
+    const readHooks = ((readOptions => (readOptions as Record<string, unknown>).hooks as { PreToolUse: Array<{ matcher: string }> })(await runWithCapability())).PreToolUse;
+    expect(readHooks).toHaveLength(1);
+    expect(readHooks[0]!.matcher).toBe('Read|Grep|Glob');
+
+    // write 档：文件围栏 matcher 扩到 Edit/Write；仍无 Bash 护栏 hook。
+    const writeHooks = ((writeOptions => (writeOptions as Record<string, unknown>).hooks as { PreToolUse: Array<{ matcher: string }> })(await runWithCapability('write')).PreToolUse);
+    expect(writeHooks).toHaveLength(1);
+    expect(writeHooks[0]!.matcher).toBe('Read|Grep|Glob|Edit|Write');
+
+    // bash 档：文件围栏 matcher 仍不含 Bash（owner 裁决：围栏只约束文件
+    // 工具）；另有 matcher 'Bash' 的非交互权限面 hook（灾难命令判定＋凭据
+    // 清洗）。
+    const bashOptions = await runWithCapability('bash');
+    const bashHooks = (bashOptions as Record<string, unknown>).hooks as { PreToolUse: Array<{ matcher: string }> };
+    expect(bashHooks.PreToolUse).toHaveLength(2);
+    expect(bashHooks.PreToolUse[0]!.matcher).toBe('Read|Grep|Glob|Edit|Write');
+    expect(bashHooks.PreToolUse[0]!.matcher).not.toContain('Bash');
+    expect(bashHooks.PreToolUse[1]!.matcher).toBe('Bash');
+  });
+
+  it('脑内 bash 非交互权限面（P1-3）：灾难命令命中即拒；凭据清洗改写命令；普通命令放行', async () => {
+    const { guardBrainBashCommand } = await import('../delegate/brain-bash-guard.ts');
+    const cwd = '/tmp';
+    // 灾难命令（rm -rf 主目录——POO-425 用户定案的确认级命令）：命中即拒，
+    // 错误文本可辨识（脑子无 UI：需确认即拒，自行调整）。
+    const denied = guardBrainBashCommand(`rm -rf ${homedir()}`, cwd, false);
+    expect(denied.deny).toBeDefined();
+    expect(denied.deny).toContain('DELEGATE_BASH_CATASTROPHIC_DENIED');
+    // 普通命令放行、无清洗（credentialIsolation 关）。
+    const plain = guardBrainBashCommand('ls -la', cwd, false);
+    expect(plain.deny).toBeUndefined();
+    expect(plain.scrubbedCommand).toBeUndefined();
+    // 凭据清洗（credentialIsolation 开）：命令前缀注入 scrub marker。
+    const scrubbed = guardBrainBashCommand('ls -la', cwd, true);
+    expect(scrubbed.deny).toBeUndefined();
+    expect(scrubbed.scrubbedCommand).toBeDefined();
+    expect(scrubbed.scrubbedCommand).toContain('# polo: invocation credential isolation');
+    expect(scrubbed.scrubbedCommand!.endsWith('ls -la')).toBe(true);
+    // 灾难命令在清洗开启时仍拒（判定先于清洗，清洗不掩盖命中）。
+    const deniedScrub = guardBrainBashCommand(`rm -rf ${homedir()}`, cwd, true);
+    expect(deniedScrub.deny).toContain('DELEGATE_BASH_CATASTROPHIC_DENIED');
+    expect(deniedScrub.scrubbedCommand).toBeUndefined();
   });
 });
 
@@ -694,24 +836,23 @@ describe('POO-535: 交回状态位与 Pi 同词表（host-llm-contract 同源）
   });
 
   it('判定优先级与 Pi worker 同形：错误优先、显式超时次之、文本只是成功证据', () => {
-    expect(decideBrainRunOutcomeStatus({ lastError: '', timedOut: false, resultText: 'done' }, 600_000))
+    expect(decideBrainRunOutcomeStatus({ lastError: '', timedOut: false, resultText: 'done' }))
       .toEqual({ status: 'completed' });
     expect(decideBrainRunOutcomeStatus(
       { lastError: '', timedOut: false, resultText: '{"status":"partial","progress":{"done":1,"total":3}}' },
-      600_000,
     ).status).toBe('partial');
-    const noOutput = decideBrainRunOutcomeStatus({ lastError: '', timedOut: false, resultText: '   ' }, 600_000);
+    const noOutput = decideBrainRunOutcomeStatus({ lastError: '', timedOut: false, resultText: '   ' });
     expect(noOutput.status).toBe('no_output');
     expect(noOutput.failure?.code).toBe('no_progress');
-    const failed = decideBrainRunOutcomeStatus({ lastError: 'HTTP 402 insufficient credit', timedOut: false, resultText: '看起来完成了' }, 600_000);
+    const failed = decideBrainRunOutcomeStatus({ lastError: 'HTTP 402 insufficient credit', timedOut: false, resultText: '看起来完成了' });
     expect(failed.status).toBe('failed');
     expect(failed.failure?.code).toBe('insufficient_credit');
-    const policy = decideBrainRunOutcomeStatus({ lastError: 'request rejected by content filter', timedOut: false, resultText: '' }, 600_000);
+    const policy = decideBrainRunOutcomeStatus({ lastError: 'request rejected by content filter', timedOut: false, resultText: '' });
     expect(policy.failure?.code).toBe('policy_blocked');
-    const timedOut = decideBrainRunOutcomeStatus({ lastError: '', timedOut: true, resultText: '' }, 600_000);
+    const timedOut = decideBrainRunOutcomeStatus({ lastError: '', timedOut: true, resultText: '' });
     expect(timedOut.status).toBe('timed_out');
     expect(timedOut.failure?.code).toBe('run_timeout');
-    const notCredit = decideBrainRunOutcomeStatus({ lastError: 'timed out after 4021ms', timedOut: false, resultText: '' }, 600_000);
+    const notCredit = decideBrainRunOutcomeStatus({ lastError: 'timed out after 4021ms', timedOut: false, resultText: '' });
     expect(notCredit.status).toBe('failed');
     expect(notCredit.failure?.code).toBe('model_error');
   });

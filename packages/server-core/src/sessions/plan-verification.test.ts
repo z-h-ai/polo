@@ -452,13 +452,13 @@ describe('POO-534 — the check-brain executor (查询换成核对脑子)', () =
     expect(run.outcome).toEqual({ kind: 'error' })
   })
 
-  it('裁决 B: a skipped check (budget / no time) surfaces the ERROR ruling — the worker sends the plan-verify-error self-check reminder (no faked passed)', async () => {
+  it('裁决 B: a skipped check (no_time; POO-553 撤花费闸后 skip 只剩这一种) surfaces the ERROR ruling — the worker sends the plan-verify-error self-check reminder (no faked passed)', async () => {
     const run = await runPlanVerification(baseInput({
-      runCheckBrain: async () => ({ kind: 'skipped', skip: 'budget', message: 'budget exhausted', durationMs: 0 }),
+      runCheckBrain: async () => ({ kind: 'skipped', skip: 'no_time', message: 'check brain window is not positive (waitMs=0)', durationMs: 0 }),
     }))
     expect(run).toMatchObject({ kind: 'error', phase: 'query_failed' })
     if (run.kind !== 'error') return
-    expect(run.error).toContain('skipped (budget)')
+    expect(run.error).toContain('skipped (no_time)')
   })
 
   it('裁决 B: an executor that returns undefined (底座中途不可用) falls back to the no-tools query', async () => {

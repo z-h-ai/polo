@@ -3,7 +3,7 @@
  *
  * 形态（Plan §3.1.2）：复用 ephemeral 会话的创建形态（PiSessionManager
  * .inMemory()、隔离 agentDir），差别有三点：只给自建的代理工具层；思考档位
- * 按信封解析而不是 HELPER_THINKING_LEVEL；可取消、有独立超时。
+ * 按信封解析而不是 HELPER_THINKING_LEVEL；可取消（POO-553：无墙钟超时）。
  *
  * 硬约束落实：
  * - H5：**自建工具层**，绝不复用 buildProxyTools()（它带主回合的截断闸、
@@ -31,6 +31,9 @@ import {
   createGrepToolDefinition,
   createFindToolDefinition,
   createLsToolDefinition,
+  createEditToolDefinition,
+  createWriteToolDefinition,
+  createBashToolDefinition,
   type ToolDefinition,
 } from '@mariozechner/pi-coding-agent';
 import type { AgentSession, AgentSessionEvent, AgentToolResult } from '@mariozechner/pi-coding-agent';
@@ -45,8 +48,12 @@ import {
   DELEGATE_BUILTIN_READ_TOOLS,
   DELEGATE_PROJECT_CONTEXT_TOOLS,
   DELEGATE_CONNECTOR_TOOLS,
+  capabilityBuiltinTools,
   delegateProxyToolName,
 } from '../../shared/src/agent/delegate/toolset.ts';
+import { amendBrainSystemPromptForGrantedSurface, type BrainGrantedSurface } from '../../shared/src/agent/delegate/brain-prompt.ts';
+import { guardBrainBashCommand } from '../../shared/src/agent/delegate/brain-bash-guard.ts';
+import { normalizeDelegateCapability } from '../../shared/src/agent/delegate/contract.ts';
 
 /** 主进程代执行的数据源工具（JSON Schema 由主会话的 proxy defs 同源下发）。 */
 export interface DelegateProxyToolSpec {
@@ -69,8 +76,28 @@ export interface DelegateRunnerDeps {
    * 阻塞 2（后半）：内建读工具按主会话的 toolExecutionPolicy 收敛——
    * app-sandbox 且 enableFileSandboxTools === false 时脑子拿不到
    * read/grep/find/ls（对齐主会话 session-server.ts:876-880 的形态）。
+   * POO-553 第二裁定：同一门收敛 write 档的 edit/write（文件工具族同门）。
    */
   includeBuiltinReadTools: () => boolean;
+  /**
+   * POO-553 第二裁定：bash 的策略门（app-sandbox 姿态下主会话没有 bash，
+   * 脑子同样不给——bash 档 fail closed 降级为 write 工具面）。缺省实现
+   * （未接线时）恒 false——bash 只在显式放行的宿主里存在。
+   */
+  includeBuiltinBashTools?: () => boolean;
+  /**
+   * POO-553 审查修复（P1-3）：脑内 bash 的凭据清洗开关（非交互过滤——
+   * 与主会话 wrapSingleTool 的 sanitizeShellToolInput 同一开关源：
+   * credentialIsolation）。未接线时不开。
+   */
+  sanitizeBrainBash?: () => boolean;
+  /**
+   * POO-553 审查修复（P2-8）：写档脑子的产出接回合观测——脑子 edit/write
+   * 成功后，把路径与内容字节喂进 worker 的回合记账（turn-output 口径），
+   * 使「全部由写档脑子产出的交付物」也能触发出场② 够分量门槛。未接线时
+   * 不观测（老测试形状）。
+   */
+  onBrainWriteObservation?: (toolName: 'Write' | 'Edit', args: Record<string, unknown>) => void;
   /** 起临时会话（session-server 的 createBrainSession 接线）；工具层在
    * 创建时挂上（Pi 的 customTools 只能建会话时给）。 */
   createBrainSession: (request: DelegateRunMessage['request'], tools: ToolDefinition<any>[]) => Promise<{
@@ -101,7 +128,7 @@ export interface DelegateBrainHandle {
 
 /**
  * 一个脑子 = 一次 delegate_run。自包含：自建工具层、独立在途表、本地
- * subscribe、独立超时与取消。
+ * subscribe、独立取消。
  */
 export function startDelegateBrain(msg: DelegateRunMessage, deps: DelegateRunnerDeps, proxySpecs: readonly DelegateProxyToolSpec[]): DelegateBrainHandle {
   const pendingToolResponses = new Map<string, ToolResponseResolver>();
@@ -163,10 +190,38 @@ export function startDelegateBrain(msg: DelegateRunMessage, deps: DelegateRunner
         },
         isCancelled: () => cancelled,
       };
-      const tools = buildBrainTools(msg, proxySpecs, { ...wiring, includeBuiltins: deps.includeBuiltinReadTools() });
-      const { session, getModelActual, captureUsage } = await deps.createBrainSession(msg.request, tools);
+      const tools = buildBrainTools(msg, proxySpecs, {
+        ...wiring,
+        includeBuiltins: deps.includeBuiltinReadTools(),
+        includeBashTools: deps.includeBuiltinBashTools?.() ?? false,
+        onBrainWriteObservation: deps.onBrainWriteObservation,
+        sanitizeBrainBash: deps.sanitizeBrainBash?.() ?? false,
+      });
+      // POO-553 审查修复（P2-9）：策略门把授予面降掉时，脑子的系统提示词
+      // 按实际授予面改写（工具面声明句替换＋降级说明）——降级不再静默，
+      // 脑子提示词不得宣称它实际没有的 shell/文件工具。
+      const grantedSurface: BrainGrantedSurface = {
+        fileRead: deps.includeBuiltinReadTools(),
+        fileWrite: deps.includeBuiltinReadTools() && capabilityBuiltinTools(normalizeDelegateCapability(msg.request.capability)).some(n => n === 'edit' || n === 'write'),
+        shell: deps.includeBuiltinReadTools() && (deps.includeBuiltinBashTools?.() ?? false),
+      };
+      const amendedPrompt = amendBrainSystemPromptForGrantedSurface(msg.request.systemPrompt, grantedSurface);
+      if (amendedPrompt.degraded) {
+        deps.debug(`[delegate-run] brain ${msg.id} tool surface degraded by policy — system prompt amended (fileRead=${grantedSurface.fileRead} fileWrite=${grantedSurface.fileWrite} shell=${grantedSurface.shell})`);
+      }
+      const { session, getModelActual, captureUsage } = await deps.createBrainSession(
+        amendedPrompt.degraded ? { ...msg.request, systemPrompt: amendedPrompt.prompt } : msg.request,
+        tools,
+      );
       if (cancelled) {
+        // P2-5（审查）：取消总是回一条 cancelled 结果——不再依赖取消落在
+        // 会话创建前/后的顺序（本路径是「cancel 先于会话创建完成」的分支）。
         try { session.dispose(); } catch { /* noop */ }
+        deps.send({
+          type: 'delegate_result',
+          id: msg.id,
+          result: { status: 'cancelled', text: '' },
+        });
         return;
       }
       abortSession = () => {
@@ -228,61 +283,56 @@ export function startDelegateBrain(msg: DelegateRunMessage, deps: DelegateRunner
         if (event.type === 'agent_end') completionResolve();
       });
 
-      // 独立超时（maxRunMs）：显式标志（不用 /abort/i 正则猜），超时按
-      // timed_out 交回。
-      let timedOut = false;
-      const timeoutTimer = setTimeout(() => {
-        if (cancelled) return;
-        timedOut = true;
-        try { void session.abort(); } catch { /* noop */ }
-      }, msg.request.maxRunMs);
-
+      // POO-553：worker 侧不再有墙钟超时定时器（原 maxRunMs timer）——
+      // 脑子跑到自然收场（交回 / 出错 / 取消 / worker 终止）。run_timeout
+      // 状态枚举保留：主进程编排层（核对脑子的 deadline）经 delegate_cancel
+      // 显式取消时，由主进程本地结算 timed_out。
       try {
         await session.prompt(msg.request.prompt);
         await completionPromise;
       } catch (error) {
         lastError = error instanceof Error ? error.message : String(error);
       } finally {
-        clearTimeout(timeoutTimer);
         unsub();
       }
       if (cancelled) {
-        // 中 6（Plan r7 修订）：被取消的脑子回一条**只带用量、不带结论**的
-        // delegate_result——协调器已本地结算 cancelled，这条经 agent 的迟到
-        // 路径进 recordLateResult 补记账（超时结算先 abort 的用量不丢）。
+        // 中 6（Plan r7 修订）＋P2-5（审查）：被取消的脑子**总是**回一条
+        // 只带用量、不带结论的 delegate_result（有用量带用量，没有也回）——
+        // 消除对「取消 vs 脑子终态谁先到」的顺序依赖。协调器已本地结算
+        // cancelled，这条经 agent 的迟到路径进 recordLateResult 补记账
+        // （取消结算先 abort 的用量不丢）。
         try { session.dispose(); } catch { /* noop */ }
-        if (sawAnyUsage) {
-          deps.send({
-            type: 'delegate_result',
-            id: msg.id,
-            result: {
-              status: 'cancelled',
-              text: '',
-              usage: { ...usageTotals },
-            },
-          });
-        }
+        deps.send({
+          type: 'delegate_result',
+          id: msg.id,
+          result: {
+            status: 'cancelled',
+            text: '',
+            ...(sawAnyUsage ? { usage: { ...usageTotals } } : {}),
+          },
+        });
         return;
       }
 
       const usage = sawAnyUsage ? { ...usageTotals } : undefined;
       const model = modelActual ?? getModelActual?.();
 
-      // 状态判定（阻塞 5）：错误优先；显式超时标志；额度/策略错误单独映射
-      // （FR-10/FR-12）；文本只是最后的成功证据，绝不能盖过错误。
-      const failureCode = classifyBrainFailure(lastError, timedOut);
+      // 状态判定（阻塞 5）：错误优先；额度/策略/在途上限错误单独映射
+      // （FR-10/FR-12、P2-6）；文本只是最后的成功证据，绝不能盖过错误。
+      // POO-553：本侧不再产生 run_timeout（无墙钟定时器）——worker 侧的
+      // timed_out 死分支已删；timed_out/queue_timeout 只保留在结算枚举里
+      // （主进程编排层经 cancel(code 'run_timeout') 显式驱动）。
+      const failureCode = classifyBrainFailure(lastError, false);
       const selfReported = lastError ? undefined : brainSelfReportedStatus(resultText);
-      const status: DelegateResultMessage['result']['status'] = failureCode === 'run_timeout'
-        ? 'timed_out'
-        : failureCode !== undefined
+      const status: DelegateResultMessage['result']['status'] = failureCode !== undefined
+        ? 'failed'
+        : lastError
           ? 'failed'
-          : lastError
-            ? 'failed'
-            : selfReported === 'partial' || selfReported === 'no_output'
-              ? selfReported
-              : resultText.trim()
-                ? 'completed'
-                : 'no_output';
+          : selfReported === 'partial' || selfReported === 'no_output'
+            ? selfReported
+            : resultText.trim()
+              ? 'completed'
+              : 'no_output';
       const result: DelegateResultMessage['result'] = {
         status,
         text: resultText,
@@ -292,7 +342,7 @@ export function startDelegateBrain(msg: DelegateRunMessage, deps: DelegateRunner
           ? {
               failure: {
                 code: failureCode ?? (status === 'no_output' ? 'no_progress' : status === 'partial' ? 'no_progress' : 'model_error'),
-                message: lastError || (timedOut ? `delegate exceeded ${msg.request.maxRunMs} ms` : `delegate produced no usable output`),
+                message: lastError || `delegate produced no usable output`,
               },
             }
           : {}),
@@ -304,10 +354,17 @@ export function startDelegateBrain(msg: DelegateRunMessage, deps: DelegateRunner
       });
       try { session.dispose(); } catch { /* noop */ }
     } catch (error) {
-      // H7：任何异常都只经 delegate_result（不发通用 error）。
+      // H7：任何异常都只经 delegate_result（不发通用 error）。P2-5：已取消
+      // 的脑子同样回一条 cancelled（不再静默——终态回包与取消顺序解耦）。
       const message = error instanceof Error ? error.message : String(error);
       deps.debug(`[delegate-run] brain ${msg.id} failed: ${message}`);
-      if (!cancelled) {
+      if (cancelled) {
+        deps.send({
+          type: 'delegate_result',
+          id: msg.id,
+          result: { status: 'cancelled', text: '' },
+        });
+      } else {
         deps.send({
           type: 'delegate_result',
           id: msg.id,
@@ -332,15 +389,19 @@ export function startDelegateBrain(msg: DelegateRunMessage, deps: DelegateRunner
 
 /**
  * 错误文本 → 机器可读失败码。显式超时标志优先（不用 /abort/i 猜）；
- * 额度耗尽（402 / POLO_INSUFFICIENT_CREDIT，FR-10/L4）与安全策略拦截
- * （FR-12）单独映射。
+ * 额度耗尽（402 / POLO_INSUFFICIENT_CREDIT，FR-10/L4）、安全策略拦截
+ * （FR-12）与网关在途上限的 409 in_flight_limit（POO-239；P2-6——交回
+ * 可辨识，主人指引「不要立即重派」）单独映射。
  */
-function classifyBrainFailure(lastError: string, timedOut: boolean): 'run_timeout' | 'insufficient_credit' | 'policy_blocked' | undefined {
+function classifyBrainFailure(lastError: string, timedOut: boolean): 'run_timeout' | 'insufficient_credit' | 'policy_blocked' | 'in_flight_limit' | undefined {
   if (timedOut) return 'run_timeout';
   if (!lastError) return undefined;
   const text = lastError.toLowerCase();
   // 低项（审查）：402 用词边界精确匹配——`4021ms` 这类子串不得误判。
   if (/(^|\D)402($|\D)/.test(text) || text.includes('insufficient_credit') || text.includes('insufficient credit')) return 'insufficient_credit';
+  // P2-6：在途上限的确定性 409（POO-239 的 in_flight_limit wire 码）。
+  // 先于 policy 兜底匹配（错误文本里的 'limit' 一词不落 policy 类）。
+  if (/(^|\D)in_flight_limit($|\D)/.test(text) || /in-flight limit/.test(text)) return 'in_flight_limit';
   if (/(^|\D)(policy_blocked|content_filter)($|\D)/.test(text) || text.includes('policy') || text.includes('safety') || text.includes('content filter')) return 'policy_blocked';
   return undefined;
 }
@@ -502,24 +563,126 @@ function buildProxyBrainTool(spec: DelegateProxyToolSpec, delegateId: string, wi
 }
 
 /**
- * 脑子的完整工具层。内建只读工具在 worker 侧执行（带 cwd 范围检查），
- * 数据源工具转发主进程。
+ * 内建工具名 → 定义工厂的查表（P2-7 审查：替换 if/else 工厂链——清单外
+ * 的名字抛错，绝不静默落 bash）。泛型全 any：SDK 各工厂的具体泛型形与
+ * ToolDefinition<any> 之间协变不合（与 session-scoped-tools.ts 的
+ * registryTool 同款松化）。
  */
-export function buildBrainTools(msg: DelegateRunMessage, proxySpecs: readonly DelegateProxyToolSpec[], wiring: BrainToolWiring & { cwd: string; includeBuiltins: boolean }): ToolDefinition<any>[] {
+const BRAIN_BUILTIN_TOOL_FACTORIES: Record<string, (cwd: string) => ToolDefinition<any, any, any>> = {
+  read: createReadToolDefinition,
+  grep: createGrepToolDefinition,
+  find: createFindToolDefinition,
+  ls: createLsToolDefinition,
+  edit: createEditToolDefinition,
+  write: createWriteToolDefinition,
+  bash: createBashToolDefinition,
+};
+
+/**
+ * 脑内 bash 的非交互权限面（P1-3，owner 裁决：POO-425 的灾难命令确认在
+ * 脑内以非交互形态保留）。判定与清洗的单一实现是 shared 的
+ * guardBrainBashCommand（Claude 通道同源）；本包装把 verdict 落到 Pi 工
+ * 具契约：deny → throw（SDK 把失败标成 isError 结果，脑子据此调整）；
+ * 清洗 → 清洗后的命令写回参数再执行。
+ */
+function guardBrainBashTool(def: ToolDefinition<any>, wiring: BrainToolWiring & { cwd: string; sanitizeBrainBash: boolean }): ToolDefinition<any> {
+  const wrappedExecute = async (toolCallId: string, params: Record<string, unknown>, signal: AbortSignal | undefined, onUpdate: unknown): Promise<AgentToolResult<unknown>> => {
+    const command = typeof params?.command === 'string' ? params.command : '';
+    const verdict = guardBrainBashCommand(command, wiring.cwd, wiring.sanitizeBrainBash);
+    if (verdict.deny) {
+      // 脑内非交互拒绝：清晰错误文本让脑子自行调整（不弹卡、不确认）。
+      throw new Error(verdict.deny);
+    }
+    const prepared = verdict.scrubbedCommand !== undefined
+      ? { ...(params ?? {}), command: verdict.scrubbedCommand }
+      : params;
+    return def.execute(toolCallId, prepared as never, signal, onUpdate as never, undefined as never);
+  };
+  return {
+    ...def,
+    execute: wrappedExecute as ToolDefinition<any>['execute'],
+  };
+}
+
+/** 脑子 edit/write 成功后的回合观测回调（P2-8；归一成 turn-output 的大写名）。 */
+function noteBrainWriteForTurnTracking(
+  onBrainWriteObservation: ((toolName: 'Write' | 'Edit', args: Record<string, unknown>) => void) | undefined,
+  name: string,
+  params: Record<string, unknown>,
+  result: AgentToolResult<unknown>,
+): void {
+  if (!onBrainWriteObservation) return;
+  if (name !== 'edit' && name !== 'write') return;
+  const details = result.details as { isError?: unknown } | null | undefined;
+  if (details?.isError === true) return; // 失败的写入不计（turn-output 口径）
+  onBrainWriteObservation(name === 'write' ? 'Write' : 'Edit', params ?? {});
+}
+
+/**
+ * 脑子的完整工具层。内建工具在 worker 侧执行，数据源工具转发主进程。
+ * POO-553 第二裁定：内建工具面随 `msg.request.capability` 装配——
+ * - read（缺省）：read/grep/find/ls（guardBuiltinTool 围栏）；
+ * - write：+ edit/write（同一围栏——校验后的绝对路径写回参数再执行，
+ *   界外照拒；新建文件的路径段不存在时围栏按 ENOENT 放行）；
+ * - bash：+ bash（**不受文件围栏**——owner 裁决：围栏只约束文件工具；
+ *   cwd 钉在定义的 cwd＝会话工作目录，命令可联网，与主会话 bash 同一
+ *   姿态；复用其超时与树杀实现。非交互权限面：灾难命令判定命中即拒＋
+ *   凭据清洗，见 guardBrainBashTool）。
+ * `includeBuiltins` 是文件工具族的策略门（app-sandbox 关文件工具时
+ * read/edit/write 一并消失）；`includeBashTools` 是 bash 的策略门
+ * （app-sandbox 姿态下主会话本就没有 bash，脑子同样不给——fail closed
+ * 降级：bash 档退化为 write 工具面；系统提示词按实际授予面改写，
+ * 见 startDelegateBrain 的 amendBrainSystemPromptForGrantedSurface）。
+ */
+export function buildBrainTools(msg: DelegateRunMessage, proxySpecs: readonly DelegateProxyToolSpec[], wiring: BrainToolWiring & { cwd: string; includeBuiltins: boolean; includeBashTools?: boolean; onBrainWriteObservation?: (toolName: 'Write' | 'Edit', args: Record<string, unknown>) => void; sanitizeBrainBash: boolean }): ToolDefinition<any>[] {
   const builtins: ToolDefinition<any>[] = [];
   const cwd = wiring.cwd;
-  for (const name of wiring.includeBuiltins ? DELEGATE_BUILTIN_READ_TOOLS : []) {
-    const def = (name === 'read' ? createReadToolDefinition(cwd)
-      : name === 'grep' ? createGrepToolDefinition(cwd)
-        : name === 'find' ? createFindToolDefinition(cwd)
-          : createLsToolDefinition(cwd)) as ToolDefinition<any>;
-    builtins.push(guardBuiltinTool(def, cwd, wiring.debug));
+  const capability = normalizeDelegateCapability(msg.request.capability);
+  const granted = new Set<string>(wiring.includeBuiltins ? capabilityBuiltinTools(capability) : []);
+  if (!wiring.includeBashTools) granted.delete('bash');
+  for (const name of granted) {
+    const factory = BRAIN_BUILTIN_TOOL_FACTORIES[name];
+    if (!factory) {
+      // P2-7（审查）：未知名字抛错——绝不静默落 bash。
+      throw new Error(`unknown delegate builtin tool "${name}" (capability "${capability}")`);
+    }
+    const def = factory(cwd) as ToolDefinition<any>;
+    // 文件工具（read/edit/write + grep/find/ls 的路径参数）走同一围栏；
+    // bash 走非交互权限面（灾难命令判定＋凭据清洗；命令不是路径参数，
+    // 不进文件围栏——owner 裁决）。
+    const wrapped = name === 'bash'
+      ? guardBrainBashTool(def, wiring)
+      : guardBuiltinTool(def, cwd, wiring.debug);
+    if (name === 'edit' || name === 'write') {
+      // P2-8：edit/write 的成功产出喂回合观测（围栏照常先跑）。
+      builtins.push(withBrainWriteObservation(wrapped, name, wiring.onBrainWriteObservation));
+    } else {
+      builtins.push(wrapped);
+    }
   }
   const proxies = proxySpecs.map(spec => buildProxyBrainTool(spec, msg.id, wiring));
   return [...builtins, ...proxies];
 }
 
-/** 白名单对应的内建与代理工具名清单（接线方校验用）。 */
+/** edit/write 外层再包一层成功观测（P2-8；不改变结果形状）。 */
+function withBrainWriteObservation(
+  def: ToolDefinition<any>,
+  name: 'edit' | 'write',
+  onBrainWriteObservation: ((toolName: 'Write' | 'Edit', args: Record<string, unknown>) => void) | undefined,
+): ToolDefinition<any> {
+  if (!onBrainWriteObservation) return def;
+  const wrappedExecute = async (toolCallId: string, params: Record<string, unknown>, signal: AbortSignal | undefined, onUpdate: unknown): Promise<AgentToolResult<unknown>> => {
+    const result = await def.execute(toolCallId, params as never, signal, onUpdate as never, undefined as never);
+    noteBrainWriteForTurnTracking(onBrainWriteObservation, name, params, result);
+    return result;
+  };
+  return {
+    ...def,
+    execute: wrappedExecute as ToolDefinition<any>['execute'],
+  };
+}
+
+/** 白名单对应的内建与代理工具名清单（接线方校验用；read 基线）。 */
 export const DELEGATE_BRAIN_TOOL_NAMES: readonly string[] = [
   ...DELEGATE_BUILTIN_READ_TOOLS,
   ...DELEGATE_PROJECT_CONTEXT_TOOLS.map(delegateProxyToolName),

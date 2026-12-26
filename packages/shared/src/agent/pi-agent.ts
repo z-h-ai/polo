@@ -2572,8 +2572,8 @@ export class PiAgent extends BaseAgent {
    * POO-534 (plan §3.6): answer one `polo_pre_deliver_verify` request on the
    * worker protocol. `verdict` shape: `{ overall: 'passed'|'failed',
    * issues?: [{ kind, detail, sources? }] }` — ok:true + overall:'passed'
-   * also carries the SKIPPED checks (budget / no time / goal covered): a
-   * skipped check reads as a pass on the worker side (FR-18: 回复里不提).
+   * also carries the SKIPPED checks (no time / goal covered; POO-553 撤了
+   * 花费闸): a skipped check reads as a pass on the worker side (FR-18: 回复里不提).
    */
   respondPreDeliverVerify(response: { requestId: string; ok: boolean; verdict?: unknown; error?: string }): void {
     this.send({
@@ -2854,7 +2854,7 @@ export class PiAgent extends BaseAgent {
       case 'spawn_session_intercept':
       // POO-533 (H2): delegate is a proxy tool handled via tool_execute_request
       // (its real gate is the session layer's allowDelegate flag + the
-      // coordinator's tier/budget re-judgment) — just allow.
+      // coordinator's tier re-judgment) — just allow.
       case 'delegate_intercept':
         // These tools are proxy tools handled via tool_execute_request — just allow
         await respond({ type: 'pre_tool_use_response', requestId, action: 'allow' });
@@ -3487,10 +3487,10 @@ export class PiAgent extends BaseAgent {
       }
 
       // POO-533: delegate — the main-process coordinator (stamped on this
-      // agent by the session layer) resolves the tier, applies the budget
-      // gate, runs the brain and settles. Fail closed: an unarmed turn (or a
-      // backend without the coordinator) answers with plain words instead of
-      // reaching any execution path.
+      // agent by the session layer) resolves the tier, runs the brain and
+      // settles. Fail closed: an unarmed turn (or a backend without the
+      // coordinator) answers with plain words instead of reaching any
+      // execution path.
       if (toolName === DELEGATE_TOOL_NAME) {
         if (!this.allowDelegate || !this.runDelegate) {
           return {
@@ -5578,9 +5578,10 @@ export class PiAgent extends BaseAgent {
     }
     this.pendingDelegateCancellers.set(input.runId, () => cancelLocally('aborted'));
 
-    // The coordinator owns the run timeout (maxRunMs); this side carries NO
-    // extra timeout — a settled-or-cancelled guarantee comes from the signal
-    // or the worker's delegate_result.
+    // POO-553: the coordinator no longer owns a run timeout (maxRunMs
+    // removed with the four hard limits); this side carries NO extra timeout
+    // — a settled-or-cancelled guarantee comes from the signal or the
+    // worker's delegate_result.
     this.send({
       type: 'delegate_run',
       id: input.runId,

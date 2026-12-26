@@ -244,6 +244,12 @@ export const DelegateSchema = z.object({
   title: z.string().min(1).max(60).describe('Short item label for the step list. Keep it brief — an item name, not a description.'),
   task: z.string().min(1).describe('The full requirement for this item. The sub-brain only sees THIS text — it must be self-contained.'),
   tier: z.enum(['runner', 'gatekeeper']).describe("Which model tier to use. 'runner' for per-item reading/extraction; 'gatekeeper' for judgment/verification/rule-setting."),
+  // POO-553 第二裁定: the PARENT picks the brain's tool surface by task type.
+  // Optional; the coordinator normalizes the default to 'read'. POO-553 审查
+  // 修复: the FILE fence binds the FILE tools only — the bash tier's commands
+  // are not path-fenced and can reach the network; restricted permission
+  // modes (safe/ask) pin the capability to 'read'.
+  capability: z.enum(['read', 'write', 'bash']).optional().describe("Which tools the sub-brain gets — pick by the item's task type. 'read' (default): read/search/list only, for verification and research items. 'write': the read tools PLUS edit/write on files inside the working directory, for organizing material or drafting documents. 'bash': the write tools PLUS shell commands (cwd pinned to the working directory), for items that must run commands. The file fence binds the FILE tools at every tier (read/edit/write paths outside the working directory are denied and reported back, never retried); 'bash' commands themselves are NOT path-fenced — they run with full host reach, including the network. In restricted permission modes (safe/ask) the capability is pinned to 'read'. In unrestricted modes catastrophic commands (e.g. rm -rf on protected locations) are still denied without a confirmation card — the brain reports the denial and adjusts."),
   item: z.object({
     batchId: z.string().min(1),
     index: z.number().int().min(1),
@@ -1113,19 +1119,25 @@ Call this when the tool you need is listed in <tool_catalog> but missing from yo
 
   // POO-533: the tool description states WHAT the return looks like; badge
   // wording and step-list presentation live in the UI (i18n keys), never here.
+  // POO-553 第二裁定: the brain's tool surface follows 'capability' — the
+  // parent picks it per task type. POO-553 审查修复口径: the file fence binds
+  // the FILE tools only; bash-tier commands are not path-fenced and can reach
+  // the network; restricted permission modes pin the capability to 'read'.
   delegate: `Hand ONE item to a clean one-shot sub-brain and wait for its structured result in this same turn.
 
-Use this when a turn involves many similar items (one call per item — issue several calls in ONE message and they run in parallel, bounded by the system) or when a substantial deliverable needs an independent pass over the raw material.
+Use this when a turn involves many similar items (one call per item — issue several calls in ONE message and they run in parallel) or when a substantial deliverable needs an independent pass over the raw material.
 
 Rules:
 - 'title' is a short item label for the step list — an item name, kept brief.
 - 'task' must be self-contained: the sub-brain sees ONLY this text, never your conversation.
 - 'tier': 'runner' for per-item reading/extraction, 'gatekeeper' for judgment, verification, or rule-setting.
+- 'capability' picks the sub-brain's tools BY TASK TYPE: 'read' (default) for verification/research items — read, search, list, connected data sources only; 'write' for organizing material or drafting documents — the read tools plus edit/write on files inside the working directory; 'bash' for items that must run commands — the write tools plus shell commands (cwd pinned to the working directory). The file fence binds the FILE tools: read/edit/write paths outside the working directory are denied and reported back. A 'bash' brain's commands themselves are NOT path-fenced — they run like the main session's own commands (full host reach, network included). Verification/judgment items must stay on 'read' — the referee holds no pen. In restricted permission modes (safe/ask) the capability is pinned to 'read' regardless of what you ask for.
 - For a batch, pass 'item' {batchId, index, total} and issue one call per item.
 - Only name 'model' when the tier default genuinely cannot do the job; a named model requires 'reason'.
-- The result returns status (completed / partial / no_output / timed_out / failed), progress (what is done), conclusion, evidence (sources + quotes) and uncertain items. If status is 'partial', re-dispatch exactly what is missing or do it yourself; never assume unread material was read. If status is 'timed_out' or 'failed', treat that item as NOT done: either re-dispatch it (one fresh call per item) or do it yourself before assembling the deliverable — a batch is complete only when every item returned a usable result.
-- The sub-brain is read-only and cannot reach you: it never asks the user anything, and anything it could not do comes back in the result. Do not mention the delegation machinery in replies unless a result was affected.
-- Do NOT use this for trivial one-line lookups, and never have the sub-brain write the final deliverable — you write it yourself. When the user asks for a deliverable file, resolve its path against the PROJECT WORKING DIRECTORY (the workspace root the task is about), not the session's internal directory.`,
+- The result returns status (completed / partial / no_output / timed_out / failed), progress (what is done), conclusion, evidence (sources + quotes) and uncertain items. If status is 'partial', re-dispatch exactly what is missing or do it yourself; never assume unread material was read. If status is 'timed_out' or 'failed', treat that item as NOT done: either re-dispatch it (one fresh call per item) or do it yourself before assembling the deliverable — a batch is complete only when every item returned a usable result. EXCEPTION: failure code 'in_flight_limit' means the model gateway's in-flight ceiling refused to start the brain — do NOT re-dispatch immediately; finish or collect the results already in flight first, then re-dispatch.
+- The sub-brain cannot reach you: it never asks the user anything, and anything it could not do comes back in the result. Do not mention the delegation machinery in replies unless a result was affected.
+- A 'bash' brain runs commands WITHOUT a default timeout: a long-lived command (a dev server, tail -f) occupies the brain until it is stopped — prefer finite commands for delegated items, or stop the delegation yourself.
+- Do NOT use this for trivial one-line lookups. When a 'write'/'bash' item produces files, the sub-brain works inside the working directory — you still assemble the FINAL deliverable yourself. When the user asks for a deliverable file, resolve its path against the PROJECT WORKING DIRECTORY (the workspace root the task is about), not the session's internal directory.`,
 
 
   goal_update: `Report structured progress on the ACTIVE GOAL of this session (progress / clarification / candidate). This is the ONLY channel the goal system reads — a plain-text summary never updates the goal's state.
@@ -1790,8 +1802,11 @@ export const SESSION_TOOL_DEFS: SessionToolDef[] = [
   // POO-533 换脑底座: the delegate tool — hand ONE item to a clean one-shot
   // sub-brain and synchronously wait for ONE structured return (conclusion +
   // evidence + progress). Backend-executed (the main-process coordinator runs
-  // the brain), handler: null. safeMode 'allow': the brain is read-only, so
-  // Explore mode may use it (PM-01). Deliberately NOT executionMode
+  // the brain), handler: null. safeMode 'allow' + readOnly true stay UNCHANGED
+  // (owner ruling, POO-553 review): restricted permission modes pin the
+  // brain's capability to 'read' at the coordinator — the write/bash surface
+  // never exists there, so the registration flags keep their read-only
+  // premise (PM-01). Deliberately NOT executionMode
   // 'sequential' — the SDK would turn the whole batch of parallel calls in
   // one message into sequential execution. VISIBILITY is fail-closed:
   // registered ONLY when SessionToolFilterOptions.allowDelegate is true (the

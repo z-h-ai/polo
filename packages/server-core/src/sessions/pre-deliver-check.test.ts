@@ -21,15 +21,16 @@ import { DELEGATE_RUNTIME_DEFAULTS, type DelegateRuntimeParams } from '@polo-ai/
  *    worker 的停泊点强制）;
  *  - 时限取小 min(preDeliverCheckRunMs, waitMs − 60_000)，不大于 0 →
  *    skipped_no_time；waitMs 被覆盖调小后随之取小;
- *  - 花费闸（FR-18 / 建议 9）：走 coordinator.checkBudgetGate() 的**活读**；
- *    派发后被权威闸拒绝（budget_exceeded）→ 记 skipped_budget 而非 error;
+ *  - POO-553（2026-12-26 用户裁定）：花费闸已撤——原 checkBudgetGate
+ *    前置闸与派发后 budget_exceeded → skipped_budget 的两条路径删除；
  *  - 超时兜底（FR-24 / 建议 14）：**计时器触发**的 timed_out 分支——取消
  *    带 run_timeout code（非 cancelled_by_user）;
  *  - 结论解析（含「只回对象」的裸 verdict 与信封两种形状）与形状映射
  *    （建议 8：宽容——坏 issue 条目跳过；failed 必带 issues）;
  *  - FR-17 词表（resolvePreDeliverCheckWord）：passed→passed；fr17 最后
  *    一轮 failed→failed；其余不过→not_passed（含 goal 的 not_satisfied）;
- *  - 派发的输入形状：把关档、logKind 'pre_deliver_check'、调用方 runId。
+ *  - 派发的输入形状：把关档、logKind 'pre_deliver_check'、调用方 runId、
+ *    capability 强制 'read'（POO-553 第二裁定：裁判无笔）。
  */
 
 const baseParams: DelegateRuntimeParams = { ...DELEGATE_RUNTIME_DEFAULTS }
@@ -189,8 +190,6 @@ interface HarnessDeps {
   skippedRecords: Array<Record<string, unknown>>
   /** The dispatch's settled result (or a throw). */
   result: DelegateToolResult | Error
-  /** The coordinator's live budget-gate verdict (建议 9). */
-  budgetAllowed: boolean
   /** Resolves dispatch lazily (for the timeout race). */
   holdDispatch?: boolean
   release?: () => void
@@ -210,7 +209,6 @@ function harnessDeps(harness: HarnessDeps): CheckBrainDispatchDeps {
       return harness.result
     },
     cancelRun: (runId, reason, code) => { harness.cancels.push({ runId, reason, code }) },
-    checkBudgetGate: () => harness.budgetAllowed ? { allowed: true } : { allowed: false, message: 'Per-turn delegate budget is exhausted.' },
     appendSkippedRecord: entry => { harness.skippedRecords.push(entry as Record<string, unknown>) },
   }
 }
@@ -246,11 +244,14 @@ function runInput(overrides: Partial<Parameters<typeof runPreDeliverCheckBrain>[
 
 describe('POO-534 — 编排 (runPreDeliverCheckBrain)', () => {
   it('派发形状：把关档、logKind pre_deliver_check、调用方 runId；verdict 交调用方映射（不在此落话确记录）', async () => {
-    const harness: HarnessDeps = { dispatches: [], cancels: [], skippedRecords: [], result: COMPLETED_BRAIN, budgetAllowed: true }
+    const harness: HarnessDeps = { dispatches: [], cancels: [], skippedRecords: [], result: COMPLETED_BRAIN }
     const run = await runPreDeliverCheckBrain(runInput({ deps: harnessDeps(harness) }))
     expect(harness.dispatches).toHaveLength(1)
     const dispatched = harness.dispatches[0]!
     expect(dispatched.input.tier).toBe('gatekeeper')
+    // POO-553 第二裁定：核对脑子强制 read（裁判无笔）——编排层显式钉死，
+    // 协调器对 logKind 'pre_deliver_check' 再归一一次。
+    expect(dispatched.input.capability).toBe('read')
     expect(dispatched.input.title).toBe('交付前核对')
     expect(dispatched.input.task).toContain('the assembled material prompt')
     expect(dispatched.ctx.logKind).toBe('pre_deliver_check')
@@ -262,28 +263,8 @@ describe('POO-534 — 编排 (runPreDeliverCheckBrain)', () => {
     expect(harness.skippedRecords).toHaveLength(0)
   })
 
-  it('前置花费闸拒绝（建议 9 活读）：不派发、落 skipped_budget（FR-18「这次没核」）', async () => {
-    const harness: HarnessDeps = { dispatches: [], cancels: [], skippedRecords: [], result: COMPLETED_BRAIN, budgetAllowed: false }
-    const run = await runPreDeliverCheckBrain(runInput({ deps: harnessDeps(harness) }))
-    expect(harness.dispatches).toHaveLength(0)
-    expect(run).toMatchObject({ kind: 'skipped', skip: 'budget' })
-    expect(harness.skippedRecords).toHaveLength(1)
-    expect((harness.skippedRecords[0] as { skip?: string }).skip).toBe('budget')
-  })
-
-  it('派发后被权威闸拒绝（建议 9 第二半）：budget_exceeded → skipped_budget 而非 error', async () => {
-    const harness: HarnessDeps = {
-      dispatches: [], cancels: [], skippedRecords: [], budgetAllowed: true,
-      result: { ok: false, error: { code: 'budget_exceeded', message: 'Relative delegate budget for this turn is exhausted.' } },
-    }
-    const run = await runPreDeliverCheckBrain(runInput({ deps: harnessDeps(harness) }))
-    expect(run).toMatchObject({ kind: 'skipped', skip: 'budget' })
-    expect(harness.skippedRecords).toHaveLength(1)
-    expect((harness.skippedRecords[0] as { skip?: string }).skip).toBe('budget')
-  })
-
   it('时限不大于 0 → skipped_no_time（waitMs 被调小后随之跳过）', async () => {
-    const harness: HarnessDeps = { dispatches: [], cancels: [], skippedRecords: [], result: COMPLETED_BRAIN, budgetAllowed: true }
+    const harness: HarnessDeps = { dispatches: [], cancels: [], skippedRecords: [], result: COMPLETED_BRAIN }
     const run = await runPreDeliverCheckBrain(runInput({ deps: harnessDeps(harness), waitMs: 30_000 }))
     expect(harness.dispatches).toHaveLength(0)
     expect(run).toMatchObject({ kind: 'skipped', skip: 'no_time' })
@@ -291,7 +272,7 @@ describe('POO-534 — 编排 (runPreDeliverCheckBrain)', () => {
   })
 
   it('计时器触发的 timed_out（测试缺口）：取消带 run_timeout code（非 cancelled_by_user）', async () => {
-    const harness: HarnessDeps = { dispatches: [], cancels: [], skippedRecords: [], result: COMPLETED_BRAIN, budgetAllowed: true, holdDispatch: true }
+    const harness: HarnessDeps = { dispatches: [], cancels: [], skippedRecords: [], result: COMPLETED_BRAIN, holdDispatch: true }
     const controller = new AbortController()
     const pending = runPreDeliverCheckBrain(runInput({
       deps: harnessDeps(harness),
@@ -314,7 +295,7 @@ describe('POO-534 — 编排 (runPreDeliverCheckBrain)', () => {
   })
 
   it('abort（用户停止）：取消带 cancelled_by_user code，按取消不答', async () => {
-    const harness: HarnessDeps = { dispatches: [], cancels: [], skippedRecords: [], result: COMPLETED_BRAIN, budgetAllowed: true, holdDispatch: true }
+    const harness: HarnessDeps = { dispatches: [], cancels: [], skippedRecords: [], result: COMPLETED_BRAIN, holdDispatch: true }
     const controller = new AbortController()
     const pending = runPreDeliverCheckBrain(runInput({ deps: harnessDeps(harness), signal: controller.signal }))
     await new Promise(resolve => setTimeout(resolve, 10))
@@ -328,7 +309,7 @@ describe('POO-534 — 编排 (runPreDeliverCheckBrain)', () => {
 
   it('脑子没跑完（timed_out / failed）按出错处理，状态如实带回', async () => {
     const harness: HarnessDeps = {
-      dispatches: [], cancels: [], skippedRecords: [], budgetAllowed: true,
+      dispatches: [], cancels: [], skippedRecords: [],
       result: {
         ok: true,
         result: {
@@ -345,9 +326,9 @@ describe('POO-534 — 编排 (runPreDeliverCheckBrain)', () => {
     expect(run).toMatchObject({ kind: 'error', status: 'timed_out' })
   })
 
-  it('派发被拒（档位未配置等，非 budget）按出错处理', async () => {
+  it('派发被拒（档位未配置等结构性原因；POO-553 后不再有 budget 拒绝）按出错处理', async () => {
     const harness: HarnessDeps = {
-      dispatches: [], cancels: [], skippedRecords: [], budgetAllowed: true,
+      dispatches: [], cancels: [], skippedRecords: [],
       result: { ok: false, error: { code: 'tier_unavailable', message: 'gatekeeper tier is not configured' } },
     }
     const run = await runPreDeliverCheckBrain(runInput({ deps: harnessDeps(harness) }))

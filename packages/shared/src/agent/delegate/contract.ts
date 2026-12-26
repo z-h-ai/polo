@@ -32,6 +32,46 @@
 export const DELEGATE_TIERS = ['runner', 'gatekeeper'] as const;
 export type DelegateTier = (typeof DELEGATE_TIERS)[number];
 
+/**
+ * 脑子的工具面档位（POO-553 第二裁定，2026-12-26）：父智能体按任务类型
+ * 选——查证/检索/判断类 → 'read'（只读）；整理产出/写文档类 → 'write'
+ * （可改工作区内文件）；要跑命令的 → 'bash'（写＋命令）。缺省 'read'。
+ * 系统驱动的核对脑子（出场②）强制 'read'（裁判无笔），不接受调用方覆盖。
+ *
+ * 围栏姿态（POO-553 审查修复口径）：文件围栏只约束**文件工具**（read/
+ * grep/find/ls/edit/write 的路径参数界内校验，三档一致）；bash 档的 cwd
+ * 钉在工作区内，但命令本身不受文件围栏——与主会话 bash 同一姿态：可联
+ * 网、可触达工作区外的路径。灾难命令判定（POO-425）在脑内以非交互形态
+ * 保留：命中即拒（脑子无 UI，需确认即拒）。受限权限模式（safe/ask）下
+ * capability 一律钉为 'read'（{@link pinDelegateCapabilityToMode}）。
+ * WebFetch/WebSearch 工具本身 v1 不随本裁定放开（任何档位都没有——bash
+ * 档的联网走命令，不走这两个工具）。
+ */
+export const DELEGATE_CAPABILITIES = ['read', 'write', 'bash'] as const;
+export type DelegateCapability = (typeof DELEGATE_CAPABILITIES)[number];
+
+export const DEFAULT_DELEGATE_CAPABILITY: DelegateCapability = 'read';
+
+/** 脑子工具面档位的归一化：非法/缺省值一律回落 'read'（contract 层归一）。 */
+export function normalizeDelegateCapability(value: unknown): DelegateCapability {
+  if (typeof value === 'string' && (DELEGATE_CAPABILITIES as readonly string[]).includes(value)) {
+    return value as DelegateCapability;
+  }
+  return DEFAULT_DELEGATE_CAPABILITY;
+}
+
+/**
+ * POO-553 审查修复（owner 裁决）：受限权限模式钉档——协调器按
+ * ctx.permissionMode 钉 capability：safe → 'read'、ask → 'read'、
+ * allow-all（与未知/缺省）→ 照请求。只紧不松：write/bash 请求在受限模式
+ * 下降为 read，read 请求不受影响。delegate 工具注册面的 readOnly:true /
+ * safeMode:'allow' 旗标保持不动——受限模式的语义由本钉档承担。
+ */
+export function pinDelegateCapabilityToMode(capability: DelegateCapability, permissionMode: string | undefined): DelegateCapability {
+  if (permissionMode === 'safe' || permissionMode === 'ask') return 'read';
+  return capability;
+}
+
 /** 短标签（条目名），专供步骤行显示；界面不截长描述。 */
 export const DELEGATE_TITLE_MAX_CHARS = 60;
 
@@ -48,6 +88,8 @@ export interface DelegateToolInput {
   title: string;
   task: string;
   tier: DelegateTier;
+  /** 工具面档位（POO-553 第二裁定）：解析层归一化，缺省 'read'。 */
+  capability: DelegateCapability;
   item?: DelegateItem;
   model?: string;
   reason?: string;
@@ -100,6 +142,13 @@ export function parseDelegateToolInput(raw: unknown): DelegateToolInputParse {
   if (typeof tier !== 'string' || !(DELEGATE_TIERS as readonly string[]).includes(tier)) {
     issues.push({ path: 'tier', message: `expected one of ${DELEGATE_TIERS.join(' | ')}` });
   }
+  // POO-553 第二裁定：capability 可选，缺省归一化为 'read'；显式传值时
+  // 必须在枚举内（错值在解析层报 issue，而不是静默回落）。
+  if (raw.capability !== undefined
+    && (typeof raw.capability !== 'string' || !(DELEGATE_CAPABILITIES as readonly string[]).includes(raw.capability))) {
+    issues.push({ path: 'capability', message: `expected one of ${DELEGATE_CAPABILITIES.join(' | ')}` });
+  }
+  const capability = normalizeDelegateCapability(raw.capability);
   let item: DelegateItem | undefined;
   if (raw.item !== undefined) {
     const parsedItem = parseItem(raw.item);
@@ -129,6 +178,7 @@ export function parseDelegateToolInput(raw: unknown): DelegateToolInputParse {
       title: title as string,
       task: task as string,
       tier: tier as DelegateTier,
+      capability,
       ...(item ? { item } : {}),
       ...(model !== undefined ? { model } : {}),
       ...(reason !== undefined ? { reason } : {}),
@@ -161,6 +211,9 @@ export const DELEGATE_FAILURE_CODES = [
   'model_error',
   'policy_blocked',
   'no_progress',
+  // POO-553 审查修复（P2-6）：网关在途上限的 409 拒绝（POO-239 的
+  // in_flight_limit）单独成码——交回可辨识，主人指引「不要立即重派」。
+  'in_flight_limit',
 ] as const;
 export type DelegateFailureCode = (typeof DELEGATE_FAILURE_CODES)[number];
 
@@ -236,13 +289,15 @@ export interface DelegateRunRequest {
   systemPrompt: string;
   /** 解析后的档位（用于网关私有头 X-Polo-Model-Tier）。 */
   tier: DelegateTier;
+  /** 工具面档位（POO-553 第二裁定）：协调器按输入装配（核对脑子强制 read）。 */
+  capability: DelegateCapability;
   /** 解析后的具体型号（严格使用，不回退）。 */
   modelId: string;
   outputSchema?: Record<string, unknown>;
-  /** 单个脑子最长时长（毫秒）。 */
-  maxRunMs: number;
   /** 客户端为每轮生成的批次标识（网关私有头 X-Polo-Delegate-Batch）。 */
   batchId?: string;
+  // POO-553：原 maxRunMs（单脑墙钟上限）随四类硬限制撤销一并移除——worker
+  // 侧不再有墙钟定时器，交回状态枚举（timed_out/queue_timeout 等）保留。
 }
 
 /** 入站：主进程让 worker 起一个脑子。 */
