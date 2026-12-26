@@ -10,13 +10,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'bun:test'
 
+import { readOpenExternalRecords } from './launch.ts'
 import {
   accountLabelMatchesIdentifier,
   checkDenyOpenExternalRecord,
   clipboardAuthorizeUrl,
   decideAccountLabel,
   openExternalRecorded,
-  readOpenExternalRecords,
 } from './browser-login-real.ts'
 
 const STAGING_ORIGIN = 'https://staging.admin.z-h-ai.com'
@@ -134,32 +134,41 @@ describe('readOpenExternalRecords（open-external.jsonl 解析，POO-544）', ()
   })
 })
 
-describe('openExternalRecorded 与 deny 恰 1 条断言（POO-544）', () => {
+describe('openExternalRecorded 与 deny 增量恰 1 条断言（POO-544）', () => {
   const authorizeUrl = `${STAGING_ORIGIN}/desktop-login?flow=f_abc123`
+  const prevFlowUrl = `${STAGING_ORIGIN}/desktop-login?flow=f_prev`
+  const otherFlowUrl = `${STAGING_ORIGIN}/desktop-login?flow=f_other`
   const record = (url: string): { ts: string; url: string } => ({ ts: '2026-12-25T00:00:00.000Z', url })
 
   it('approve 匹配：存在同 URL 记录为真；异 flow、空记录为假', () => {
     expect(openExternalRecorded([record(authorizeUrl)], authorizeUrl)).toBe(true)
-    expect(openExternalRecorded([record(`${STAGING_ORIGIN}/desktop-login?flow=f_other`)], authorizeUrl)).toBe(false)
+    expect(openExternalRecorded([record(otherFlowUrl)], authorizeUrl)).toBe(false)
     expect(openExternalRecorded([], authorizeUrl)).toBe(false)
   })
 
-  it('deny 恰 1 条且 URL 一致：通过', () => {
-    expect(checkDenyOpenExternalRecord([record(authorizeUrl)], authorizeUrl)).toEqual({ ok: true })
+  it('deny 基线 0、新增恰 1 条且 URL 一致：通过', () => {
+    expect(checkDenyOpenExternalRecord([record(authorizeUrl)], authorizeUrl, 0)).toEqual({ ok: true })
   })
 
-  it('deny 零记录 / 记录对不上 URL：拒绝且原因带计数', () => {
-    const empty = checkDenyOpenExternalRecord([], authorizeUrl)
-    expect(empty.ok).toBe(false)
-    if (!empty.ok) expect(empty.reason).toContain('实际 0 条')
-    const mismatch = checkDenyOpenExternalRecord([record(`${STAGING_ORIGIN}/desktop-login?flow=f_other`)], authorizeUrl)
+  it('deny 同实例重试（基线 1、本次新增 1 条一致）：通过，不误报上一轮记录', () => {
+    expect(checkDenyOpenExternalRecord([record(prevFlowUrl), record(authorizeUrl)], authorizeUrl, 1)).toEqual({ ok: true })
+  })
+
+  it('deny 本次新增多条（重试又点了一次开始）：拒绝且原因带基线/增量', () => {
+    const verdict = checkDenyOpenExternalRecord([record(prevFlowUrl), record(authorizeUrl), record(otherFlowUrl)], authorizeUrl, 1)
+    expect(verdict.ok).toBe(false)
+    if (!verdict.ok) {
+      expect(verdict.reason).toContain('新增 2 条')
+      expect(verdict.reason).toContain('基线 1')
+    }
+  })
+
+  it('deny 新增 0 条（文件被动过/回退）与 URL 对不上：都拒绝', () => {
+    const zeroAdded = checkDenyOpenExternalRecord([record(authorizeUrl)], authorizeUrl, 1)
+    expect(zeroAdded.ok).toBe(false)
+    if (!zeroAdded.ok) expect(zeroAdded.reason).toContain('新增 0 条')
+    const mismatch = checkDenyOpenExternalRecord([record(otherFlowUrl)], authorizeUrl, 0)
     expect(mismatch.ok).toBe(false)
     if (!mismatch.ok) expect(mismatch.reason).toContain('URL 一致 0 条')
-  })
-
-  it('deny 多条记录（重复 openExternal 或别调用混入）：拒绝', () => {
-    const duplicated = checkDenyOpenExternalRecord([record(authorizeUrl), record(authorizeUrl)], authorizeUrl)
-    expect(duplicated.ok).toBe(false)
-    if (!duplicated.ok) expect(duplicated.reason).toContain('实际 2 条')
   })
 })

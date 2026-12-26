@@ -11,12 +11,14 @@
  *   bun scripts/close-acceptance-chrome-tabs.ts            # 默认 dry-run：只列出匹配标签页，不关闭
  *   bun scripts/close-acceptance-chrome-tabs.ts --close    # 显式关闭匹配标签页（关前重读 URL 复验）
  *
- * 匹配器（matchesAcceptanceTab）：URL 主机名以 z-h-ai.com 结尾（z-h-ai.com 本身或
- * *.z-h-ai.com 子域，伪装域 evilz-h-ai.com 不算）且 pathname 以 /desktop-login 开头
- * 且带非空 flow 参数；解析失败不匹配。
+ * 匹配器（matchesAcceptanceTab）：URL 主机名精确等于 staging.admin.z-h-ai.com（裸域、
+ * 其他子域、生产 admin 与后缀伪装域都不匹配——只关 staging 验收遗留页）且 pathname
+ * 以 /desktop-login 开头且带非空 flow 参数；解析失败不匹配。
  *
  * 输出 JSON：{ mode, chrome_running, matches: [{window, tab, url, title, closed?}] }。
- * Chrome 未运行（pgrep -x "Google Chrome" 无结果）→ {"chrome_running":false,"matches":[]} 退出 0。
+ * 退出码：dry-run 恒 0；--close 有任何一条没关成（复验不匹配/关闭失败）→ 1。
+ * Chrome 未运行（用户日常 Chrome；journey 起的 headless 实例不算）→
+ * {"chrome_running":false,"matches":[]} 退出 0。
  * 首次运行 macOS 可能弹「自动化」授权框（允许终端控制 Google Chrome），授权后重跑。
  */
 
@@ -25,9 +27,9 @@ import { spawnSync } from 'node:child_process'
 // ------------------------------------------------------------------ 匹配器（纯函数，单测覆盖）
 
 /**
- * 是否是验收遗留的桌面登录确认页：host 为 z-h-ai.com 或以 .z-h-ai.com 结尾
- * （ends-with 判定带点边界，evilz-h-ai.com 这类后缀伪装不匹配）、pathname 以
- * /desktop-login 开头、带非空 flow 参数。URL 解析失败返回 false。
+ * 是否是验收遗留的桌面登录确认页：host 精确等于 staging.admin.z-h-ai.com（审查收窄——
+ * 裸域、其他子域、生产 admin 与后缀伪装域都不匹配，工具只关 staging 验收遗留页），
+ * pathname 以 /desktop-login 开头、带非空 flow 参数。URL 解析失败返回 false。
  */
 export function matchesAcceptanceTab(url: string): boolean {
   let parsed: URL
@@ -36,8 +38,7 @@ export function matchesAcceptanceTab(url: string): boolean {
   } catch {
     return false
   }
-  const host = parsed.hostname.toLowerCase()
-  if (host !== 'z-h-ai.com' && !host.endsWith('.z-h-ai.com')) return false
+  if (parsed.hostname.toLowerCase() !== 'staging.admin.z-h-ai.com') return false
   if (!parsed.pathname.startsWith('/desktop-login')) return false
   if (!parsed.searchParams.get('flow')) return false
   return true
@@ -60,6 +61,15 @@ export interface AcceptanceTabMatch {
  */
 export function closeOrder(matches: AcceptanceTabMatch[]): AcceptanceTabMatch[] {
   return [...matches].sort((a, b) => (b.window - a.window) || (b.tab - a.tab))
+}
+
+/**
+ * 退出码：--close 时有任何 closed=false（复验不匹配 / osascript 关闭失败）→ 1，
+ * 全部关成（或本就无匹配项）→ 0；dry-run 无论结果恒 0（只列出，不算失败）。
+ */
+export function closeExitCode(results: AcceptanceTabMatch[], mode: 'dry-run' | 'close'): number {
+  if (mode !== 'close') return 0
+  return results.some((entry) => entry.closed !== true) ? 1 : 0
 }
 
 // ------------------------------------------------------------------ osascript（JXA）
@@ -90,10 +100,19 @@ function runOsaScript(source: string): OsaResult {
   }
 }
 
-/** Chrome 是否在运行（pgrep 按进程名精确匹配；Helper 等子进程不算）。 */
+/** 用户日常 Chrome 是否在运行。 */
 function chromeRunning(): boolean {
-  const result = spawnSync('pgrep', ['-x', 'Google Chrome'], { encoding: 'utf8' })
-  return result.status === 0 && (result.stdout ?? '').trim().length > 0
+  // 不用 pgrep -x：它会把本仓 journey 起的 headless Chrome（--headless=new
+  // --user-data-dir=<一次性目录>）也算成「用户 Chrome 在运行」。按命令行过滤：
+  // 是 Google Chrome 本体且不带 headless / 自带 user-data-dir（一次性 profile 是
+  // 测试实例的特征）的进程，才算用户的日常 Chrome。
+  const result = spawnSync('ps', ['-axo', 'command='], { encoding: 'utf8' })
+  for (const line of (result.stdout ?? '').split('\n')) {
+    if (!line.includes('Google Chrome')) continue
+    if (/--headless/.test(line) || /--user-data-dir=/.test(line)) continue
+    return true
+  }
+  return false
 }
 
 /** 关前复验：重读指定窗口/标签的 URL；读不到（下标失效/窗口已关）返回 null。 */
@@ -168,7 +187,8 @@ function main(): void {
     results.push(closed ? { ...target, closed: true } : { ...target, closed: false, note: 'osascript 关闭失败' })
   }
   console.log(JSON.stringify({ mode, chrome_running: true, matches: results }))
-  process.exitCode = 0
+  // --close 有任何一条没关成（复验不匹配 / 关闭失败）→ 退出码 1；dry-run 恒 0。
+  process.exitCode = closeExitCode(results, mode)
 }
 
 if (import.meta.main) main()

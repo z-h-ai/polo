@@ -300,11 +300,14 @@ export function inspectPort(port: number, runner: SyncRunner = defaultRunner): {
 
 /**
  * 第 6 项（POO-544）：open-external 拦截接线静态检查。读候选树 launch.ts 源码，五个
- * 标记缺一不可：WRAPPER_SOURCE 内的主进程 shell.openExternal 拦截、poo544:record-open-external
+ * 标记缺一不可：WRAPPER_SOURCE 内的主进程 shell.openExternal 拦截（钉真挂钩语句
+ * `electron.shell.openExternal = function`，注释字面量不算）、poo544:record-open-external
  * IPC 录制接线（preload 侧上报通道）、registerPreloadScript 注册接线（guard-preload 注入
  * preload 世界——CLIENT_OPEN_EXTERNAL 能力处理器跑在 preload 进程，只 patch 主进程够不着）；
- * 全文的 open_external_log 接线与 guard-preload.cjs 生成。任一缺失 = blocked（旧候选树
- * 不起跑，起跑会把登录确认页真开进用户日常浏览器）；文件不可读同样 blocked（fail-closed）。
+ * 以及「剔掉 WRAPPER_SOURCE 正文后」再查的 open_external_log 接线行与 guard-preload.cjs
+ * 生成（WRAPPER_SOURCE 自己就含这些标记串，不剔掉则接线检查形同虚设）。任一缺失 =
+ * blocked（旧候选树不起跑，起跑会把登录确认页真开进用户日常浏览器）；文件不可读同样
+ * blocked（fail-closed）。
  */
 export function inspectOpenExternalGuard(worktree: string): { ok: boolean; missing: string[] } {
   const launchTs = join(worktree, 'apps', 'electron', 'e2e', 'live-admin', 'launch.ts')
@@ -319,12 +322,15 @@ export function inspectOpenExternalGuard(worktree: string): { ok: boolean; missi
   if (!wrapperMatch) {
     missing.push('launch.ts 缺 WRAPPER_SOURCE 定义')
   } else {
-    if (!wrapperMatch[1].includes('shell.openExternal')) missing.push('WRAPPER_SOURCE 缺主进程 shell.openExternal 拦截标记')
+    if (!wrapperMatch[1].includes('electron.shell.openExternal = function')) missing.push('WRAPPER_SOURCE 缺主进程 shell.openExternal 拦截（electron.shell.openExternal = function）')
     if (!wrapperMatch[1].includes('poo544:record-open-external')) missing.push('WRAPPER_SOURCE 缺 poo544:record-open-external IPC 录制接线')
     if (!wrapperMatch[1].includes('registerPreloadScript')) missing.push('WRAPPER_SOURCE 缺 registerPreloadScript（guard-preload 注入）接线')
   }
-  if (!source.includes('guard-preload')) missing.push('launch.ts 缺 guard-preload.cjs 生成与接线')
-  if (!source.includes('open_external_log')) missing.push('launch.ts 缺 wrapper config 的 open_external_log 接线')
+  const withoutWrapper = wrapperMatch ? source.replace(wrapperMatch[0], '') : source
+  if (!withoutWrapper.includes('open_external_log: join(runDir,')) missing.push('launch.ts 缺 wrapper config 的 open_external_log 接线')
+  // 接线形态钉到 join(runDir, 'guard-preload.cjs')（config 值 + writePrivate 落盘两处共用），
+  // 不被 verifyAfterLaunch 失败提示等其他 'guard-preload' 字面量糊弄。
+  if (!withoutWrapper.includes("join(runDir, 'guard-preload.cjs')")) missing.push('launch.ts 缺 guard-preload.cjs 生成与接线')
   return { ok: missing.length === 0, missing }
 }
 

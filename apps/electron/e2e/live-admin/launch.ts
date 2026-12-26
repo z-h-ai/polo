@@ -67,6 +67,15 @@ export interface HandlerSnapshot {
   schemes: Record<string, HandlerEntry | null>
 }
 
+/** wrapper-diag.json 的 open_external_guard 节（POO-544 guard 显形，缺字段按未就位处理）。 */
+interface OpenExternalGuardDiag {
+  main_hooked?: boolean
+  ipc_channel?: boolean
+  preload_registered_sessions?: number
+  ipc_channel_error?: string
+  preload_register_error?: string
+}
+
 export interface SessionInfo {
   schema_version: 1
   instance: number
@@ -191,30 +200,6 @@ for (const method of ['setAsDefaultProtocolClient', 'removeAsDefaultProtocolClie
   if (typeof electron.app[method] !== 'function') throw new Error('electron app protocol method missing: ' + method);
   electron.app[method] = function (...args) { registrations.push({ method, scheme: args[0], at: new Date().toISOString() }); save(); return false; };
 }
-// POO-544 open-external guard：验收实例对系统浏览器的 openExternal 一律录制不真开——
-// 主进程与 preload 两个世界的 shell 都要拦：登录卡「浏览器登录」的 CLIENT_OPEN_EXTERNAL
-// 能力处理器跑在 preload 进程（apps/electron/src/preload/bootstrap.ts），主进程 patch
-// 够不着另一份模块实例，preload 侧由 guard-preload.cjs（session.registerPreloadScript
-// 注入）向主进程发 poo544:record-open-external，由这里的 ipcMain 落盘。两处共用一个
-// 录制函数：{ts,url} 追加写 open-external.jsonl，写失败不炸客户端，永不真开。
-const recordOpenExternal = (url) => {
-  try { fs.appendFileSync(config.open_external_log, JSON.stringify({ ts: new Date().toISOString(), url: String(url) }) + '\n', { mode: 0o600 }); } catch {}
-};
-if (typeof electron.shell.openExternal !== 'function') throw new Error('electron shell openExternal missing: open-external guard not installed');
-electron.shell.openExternal = function (...args) {
-  recordOpenExternal(args[0]);
-  return Promise.resolve();
-};
-electron.ipcMain.on('poo544:record-open-external', (event, url) => { recordOpenExternal(url); });
-// preload 拦截脚本按 session 注册（Electron registerPreloadScript，frame 上下文先于普通
-// preload 执行）：session-created 逐个注册；defaultSession 在 ready 时显式补一次，防默认
-// 会话不触发 session-created 或时序问题。unregister 先行保证幂等（重复注册会抛错）。
-const registerGuardPreload = (session) => {
-  try { session.unregisterPreloadScript('poo544-open-external-guard'); } catch {}
-  try { session.registerPreloadScript({ id: 'poo544-open-external-guard', filePath: config.guard_preload_file, type: 'frame' }); } catch {}
-};
-electron.app.on('session-created', (session) => { registerGuardPreload(session); });
-electron.app.once('ready', () => { try { registerGuardPreload(electron.session.defaultSession); } catch {} });
 const realShowOpenDialog = electron.dialog.showOpenDialog;
 const answeredShowOpenDialog = async function (...args) {
   let answer = null;
@@ -245,11 +230,60 @@ const answeredShowMessageBox = async function (...args) {
 };
 let message_box_hooked = false;
 try { electron.dialog.showMessageBox = answeredShowMessageBox; message_box_hooked = electron.dialog.showMessageBox === answeredShowMessageBox; } catch { message_box_hooked = false; }
+// POO-544 open-external guard：验收实例对系统浏览器的 openExternal 一律录制不真开——
+// 主进程与 preload 两个世界的 shell 都要拦：登录卡「浏览器登录」的 CLIENT_OPEN_EXTERNAL
+// 能力处理器跑在 preload 进程（apps/electron/src/preload/bootstrap.ts），主进程 patch
+// 够不着另一份模块实例，preload 侧由 guard-preload.cjs（session.registerPreloadScript
+// 注入）向主进程发 poo544:record-open-external，由这里的 ipcMain 落盘。两处共用一个
+// 录制函数：{ts,url} 追加写 open-external.jsonl，写失败不炸客户端，永不真开。
+// 显式失败路径：挂钩与注册结果全部显形进 wrapper-diag.json 的 open_external_guard 节
+// （main_hooked / ipc_channel / preload_registered_sessions / 各 error 字段），每次尝试
+// 都刷新——静默吞掉等于静默无 guard，真机会重演把确认页开进用户日常浏览器。
+const guardDiag = { main_hooked: false, ipc_channel: false, preload_registered_sessions: 0, ipc_channel_error: '', preload_register_error: '' };
+const saveDiag = () => {
+  try { fs.writeFileSync(config.diag_file, JSON.stringify({ homedir: os.homedir(), app_home: electron.app.getPath('home'), user_data: electron.app.getPath('userData'), logs: electron.app.getPath('logs'), dialog_hooked, message_box_hooked, open_external_guard: guardDiag }, null, 2), { mode: 0o600 }); } catch {}
+};
+const recordOpenExternal = (url) => {
+  try { fs.appendFileSync(config.open_external_log, JSON.stringify({ ts: new Date().toISOString(), url: String(url) }) + '\n', { mode: 0o600 }); } catch {}
+};
+if (typeof electron.shell.openExternal !== 'function') throw new Error('electron shell openExternal missing: open-external guard not installed');
+electron.shell.openExternal = function poo544PatchedOpenExternal(...args) {
+  recordOpenExternal(args[0]);
+  return Promise.resolve();
+};
+guardDiag.main_hooked = electron.shell.openExternal.name === 'poo544PatchedOpenExternal';
+try {
+  electron.ipcMain.on('poo544:record-open-external', (event, url) => { recordOpenExternal(url); });
+  guardDiag.ipc_channel = true;
+} catch (error) {
+  guardDiag.ipc_channel_error = String((error && error.message) || error);
+}
+saveDiag();
+// preload 拦截脚本按 session 注册（Electron registerPreloadScript，frame 上下文先于普通
+// preload 执行）：session-created 逐个注册；defaultSession 在 ready 时显式补一次，防默认
+// 会话不触发 session-created 或时序问题。unregister 先行保证幂等（重复注册会抛错）；
+// 每次尝试的成功计数/失败原因都刷进 diag，由启动后的核对硬检查（launch.ts verifyAfterLaunch
+// 第 7 项）裁决，不在 wrapper 里静默放过。
+const registerGuardPreload = (session) => {
+  try { session.unregisterPreloadScript('poo544-open-external-guard'); } catch {}
+  try {
+    session.registerPreloadScript({ id: 'poo544-open-external-guard', filePath: config.guard_preload_file, type: 'frame' });
+    guardDiag.preload_registered_sessions += 1;
+  } catch (error) {
+    guardDiag.preload_register_error = String((error && error.message) || error);
+  }
+  saveDiag();
+};
+electron.app.on('session-created', (session) => { registerGuardPreload(session); });
+electron.app.once('ready', () => {
+  try { registerGuardPreload(electron.session.defaultSession); }
+  catch (error) { guardDiag.preload_register_error = String((error && error.message) || error); saveDiag(); }
+});
 for (const dir of [config.user_data_dir, path.join(config.user_data_dir, 'session'), config.logs_dir]) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 electron.app.setPath('userData', config.user_data_dir);
 electron.app.setPath('sessionData', path.join(config.user_data_dir, 'session'));
 electron.app.setPath('logs', config.logs_dir);
-fs.writeFileSync(config.diag_file, JSON.stringify({ homedir: os.homedir(), app_home: electron.app.getPath('home'), user_data: electron.app.getPath('userData'), logs: electron.app.getPath('logs'), dialog_hooked, message_box_hooked }, null, 2), { mode: 0o600 });
+saveDiag(); // setPath 之后再落一次：诊断里的 userData/logs 字段此时才是实例值
 if (crypto.createHash('sha256').update(fs.readFileSync(config.main_bundle)).digest('hex') !== config.main_sha256) { electron.app.exit(1); throw new Error('main bundle drift'); }
 require(config.main_bundle);
 `
@@ -547,27 +581,44 @@ export function pickEvidenceDir(
 }
 
 /**
- * 实例 run/open-external.jsonl 的记录数（POO-544 open-external guard）：wrapper 把验收
- * 实例的 shell.openExternal 拦成「录制不真开」，每次调用追加一行 {ts,url}。缺文件按 0，
- * 空行与坏行不计。stop 的结果 JSON 用它回报 open_external_count（--purge 前读取）。
+ * open-external.jsonl 的一行（wrapper 把 shell.openExternal 拦成「录制不真开」时写入）。
  */
-export function readOpenExternalCount(instanceDir: string): number {
+export interface OpenExternalRecord { ts: string; url: string }
+
+/**
+ * 解析实例 run/open-external.jsonl（POO-544 的唯一解析口径，journey 断言与 stop 计数
+ * 都从这里出，坏行口径不可能分叉）：一行一条 {ts,url} 的 JSONL。缺文件返回空数组；
+ * 空行、坏行、缺字段的行跳过。
+ */
+export function readOpenExternalRecords(path: string): OpenExternalRecord[] {
   let text: string
   try {
-    text = readFileSync(join(instanceDir, 'run', 'open-external.jsonl'), 'utf8')
+    text = readFileSync(path, 'utf8')
   } catch {
-    return 0
+    return []
   }
-  let count = 0
+  const records: OpenExternalRecord[] = []
   for (const line of text.split('\n')) {
     const trimmed = line.trim()
     if (!trimmed) continue
     try {
-      const parsed: unknown = JSON.parse(trimmed)
-      if (parsed && typeof parsed === 'object') count += 1
-    } catch { /* 坏行不计 */ }
+      const parsed = JSON.parse(trimmed) as { ts?: unknown; url?: unknown }
+      if (typeof parsed?.ts === 'string' && typeof parsed?.url === 'string') {
+        records.push({ ts: parsed.ts, url: parsed.url })
+      }
+    } catch { /* 坏行跳过 */ }
   }
-  return count
+  return records
+}
+
+/**
+ * 实例 run/open-external.jsonl 的记录数（POO-544 open-external guard）：wrapper 把验收
+ * 实例的 shell.openExternal 拦成「录制不真开」，每次调用追加一行 {ts,url}。缺文件按 0，
+ * 空行与坏行不计（口径 = readOpenExternalRecords）。stop 的结果 JSON 用它回报
+ * open_external_count（--purge 前读取）。
+ */
+export function readOpenExternalCount(instanceDir: string): number {
+  return readOpenExternalRecords(join(instanceDir, 'run', 'open-external.jsonl')).length
 }
 
 function parsePositiveInt(value: string | null | undefined, label: string): number {
@@ -905,14 +956,17 @@ export async function terminateLaunched(session: {
 // ------------------------------------------------------------------ 启动
 
 /**
- * 六项核对：读回 adminUrl、wrapper 诊断（HOME 与 userData）、协议注册回执、
- * 运行时发现文件落位、userData 写入、协议处理器不变。任一不过抛 LiveAdminError。
+ * 七项核对：读回 adminUrl、wrapper 诊断（HOME 与 userData）、协议注册回执、
+ * 运行时发现文件落位、userData 写入、协议处理器不变、open-external guard 显形就位。
+ * 任一不过抛 LiveAdminError。
  */
 export async function verifyAfterLaunch(
   session: SessionInfo,
   instanceDir: string,
   expectedAdminUrl: string,
   main: CdpSession,
+  /** 第 7 项等 diag 刷新的预算；单测注入短预算验证失败路径。 */
+  guardWaitMs: number = WAIT_TIMEOUT_MS,
 ): Promise<LaunchEvidence> {
   const configJsonPath = join(instanceDir, 'config', 'config.json')
   const diagPath = join(instanceDir, 'run', 'wrapper-diag.json')
@@ -1019,6 +1073,28 @@ export async function verifyAfterLaunch(
       `协议处理器在启动期间被改变：之前 ${JSON.stringify(session.handler_before.schemes)} → 现在 ${JSON.stringify(handlerAfter.schemes)}`,
       1,
       '已终止验收进程。恢复办法：重启一次日常客户端，或按快照手工恢复。',
+    )
+  }
+
+  // 7) open-external guard 显形核对（POO-544）：wrapper-diag 的 open_external_guard 节必须
+  //    main_hooked / ipc_channel / preload_registered_sessions≥1 全就位——guard 静默缺失会在
+  //    真机重演「确认页开进用户日常浏览器」（AOG-01 抓过 preload 盲区）。preload 注册在
+  //    ready 之后异步刷新 diag，启动初期的快照可能还是 0，所以轮询等就位而非读一次就判。
+  const guardDeadline = Date.now() + guardWaitMs
+  let guard: OpenExternalGuardDiag | undefined
+  while (Date.now() < guardDeadline) {
+    try {
+      guard = (JSON.parse(readFileSync(diagPath, 'utf8')) as { open_external_guard?: OpenExternalGuardDiag }).open_external_guard
+    } catch { guard = undefined }
+    if (guard?.main_hooked && guard?.ipc_channel && (guard.preload_registered_sessions ?? 0) >= 1) break
+    await sleep(300)
+  }
+  if (!guard?.main_hooked || !guard?.ipc_channel || (guard.preload_registered_sessions ?? 0) < 1) {
+    throw new LiveAdminError(
+      'OPEN_EXTERNAL_GUARD_NOT_INSTALLED',
+      `wrapper-diag 的 open_external_guard 未就位：${JSON.stringify(guard ?? null)}`,
+      1,
+      '主进程挂钩、IPC 通道、preload 注册任一缺失都会让验收实例向系统浏览器真开页面；查 run/client-stderr.log、run/wrapper-diag.json 与 run/guard-preload.cjs。',
     )
   }
 
@@ -1220,7 +1296,7 @@ export async function launchIsolatedClient(options: LaunchOptions): Promise<Laun
       throw new LiveAdminError('SPAWN_FAILED', '客户端进程没有起来', 1, undefined, stderrTail(stderrPath))
     }
 
-    // 从这里到返回结果都在清理范围内：任何一步抛错都终止刚起的客户端（含六项核对与写会话文件）。
+    // 从这里到返回结果都在清理范围内：任何一步抛错都终止刚起的客户端（含七项核对与写会话文件）。
     let mainPid = spawnedPid
     let debugPort = 0
     let wsUrl = ''
@@ -1262,7 +1338,7 @@ export async function launchIsolatedClient(options: LaunchOptions): Promise<Laun
         throw new LiveAdminError('CDP_CONNECT_FAILED', `CDP 连接或主窗口附着失败：${error instanceof Error ? error.message : String(error)}`, 1, undefined, stderrTail(stderrPath))
       }
 
-      // 16) 六项核对。
+      // 16) 七项核对。
       let evidence: LaunchEvidence
       try {
         evidence = await verifyAfterLaunch(

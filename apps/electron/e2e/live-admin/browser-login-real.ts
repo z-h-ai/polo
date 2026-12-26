@@ -49,9 +49,11 @@ import {
   commandLineOf,
   loadAccountProfile,
   LiveAdminError,
+  readOpenExternalRecords,
   resolveInstanceDir,
   stderrTail,
   validateAdminUrl,
+  type OpenExternalRecord,
   type SessionInfo,
 } from './launch.ts'
 import { LOGIN_SELECTORS, passThroughPreScreens, waitLoginOutcome, whichScreen } from './login.ts'
@@ -173,33 +175,8 @@ export function decideAccountLabel(label: string, identifier: string, strictAcco
 
 // ------------------------------------------------------------------ openExternal 录制（POO-544）
 
-/** open-external.jsonl 的一行（wrapper 把 shell.openExternal 拦成录制不真开时写入）。 */
-export interface OpenExternalRecord { ts: string; url: string }
-
-/**
- * 解析 open-external.jsonl：一行一条 {ts,url} 的 JSONL。缺文件返回空数组；
- * 空行、坏行、缺字段的行跳过（录制的容错口径与 readOpenExternalCount 一致）。
- */
-export function readOpenExternalRecords(path: string): OpenExternalRecord[] {
-  let text: string
-  try {
-    text = readFileSync(path, 'utf8')
-  } catch {
-    return []
-  }
-  const records: OpenExternalRecord[] = []
-  for (const line of text.split('\n')) {
-    const trimmed = line.trim()
-    if (!trimmed) continue
-    try {
-      const parsed = JSON.parse(trimmed) as { ts?: unknown; url?: unknown }
-      if (typeof parsed?.ts === 'string' && typeof parsed?.url === 'string') {
-        records.push({ ts: parsed.ts, url: parsed.url })
-      }
-    } catch { /* 坏行跳过 */ }
-  }
-  return records
-}
+// 解析口径统一：readOpenExternalRecords / OpenExternalRecord 的唯一实现在 launch.ts
+// （stop 的 open_external_count 同源），这里只复用，不再各写一份。
 
 /** 录制记录里是否已有与本次 authorizeUrl 完全一致的记录（同源同 flow，字符串相等）。 */
 export function openExternalRecorded(records: OpenExternalRecord[], authorizeUrl: string): boolean {
@@ -210,16 +187,19 @@ export function openExternalRecorded(records: OpenExternalRecord[], authorizeUrl
 export type DenyOpenExternalCheck = { ok: true } | { ok: false; reason: string }
 
 /**
- * deny 场景的 open-external 录制断言（journey 成功收尾时调用）：录制文件必须
- * 恰有 1 条记录，且 url 与本次 authorizeUrl 一致——多了说明 wrapper 只放行了
- * 别的调用，对不上说明录的是别的 flow；都不允许。
+ * deny 场景的 open-external 录制断言（journey 成功收尾时调用）：本次 journey 期间
+ * （baseline = 点「开始」前的记录数）必须恰新增 1 条，且 url 与本次 authorizeUrl 一致——
+ * 新增多于 1 条说明同一次登录向系统浏览器方向发了多次 openExternal，对不上说明录的是
+ * 别的 flow；都不允许。基线取增量口径：同一实例重试 journey（如 429 后按提示重跑）时
+ * 上一次的记录不误报。
  */
-export function checkDenyOpenExternalRecord(records: OpenExternalRecord[], authorizeUrl: string): DenyOpenExternalCheck {
+export function checkDenyOpenExternalRecord(records: OpenExternalRecord[], authorizeUrl: string, baselineCount = 0): DenyOpenExternalCheck {
   const matching = records.filter((record) => record.url === authorizeUrl).length
-  if (records.length === 1 && matching === 1) return { ok: true }
+  const added = records.length - baselineCount
+  if (added === 1 && matching === 1) return { ok: true }
   return {
     ok: false,
-    reason: `deny 收尾断言失败：open-external.jsonl 应恰有 1 条与本次 authorizeUrl 一致的记录，实际 ${records.length} 条（URL 一致 ${matching} 条）`,
+    reason: `deny 收尾断言失败：本次 journey 期间 open-external.jsonl 应恰新增 1 条与本次 authorizeUrl 一致的记录，实际新增 ${added} 条（基线 ${baselineCount}、现共 ${records.length} 条），URL 一致 ${matching} 条`,
   }
 }
 
@@ -411,8 +391,8 @@ export interface BrowserLoginRealOptions {
   /** consent 卡账号标签末四位严格断言（--strict-account-label）；缺省非空即放行。 */
   strictAccountLabel?: boolean
   clientStderrPath?: string
-  /** open-external 录制文件（<实例目录>/run/open-external.jsonl）；缺省跳过录制断言（程序化调用未接线时）。 */
-  openExternalLogPath?: string
+  /** open-external 录制文件（<实例目录>/run/open-external.jsonl）；必填——安全断言不允许静默跳过。 */
+  openExternalLogPath: string
 }
 
 export async function runBrowserLoginReal(
@@ -424,7 +404,7 @@ export async function runBrowserLoginReal(
   const shots: string[] = []
   const timeoutMs = options.timeoutMs ?? 300_000
   const stderrTailNow = (): string => (options.clientStderrPath ? stderrTail(options.clientStderrPath) ?? '' : '')
-  const countRecords = (): number => (options.openExternalLogPath ? readOpenExternalRecords(options.openExternalLogPath).length : 0)
+  const countRecords = (): number => readOpenExternalRecords(options.openExternalLogPath).length
   const fail = (code: string, message: string, extra: { hint?: string } = {}): BrowserLoginRealResult => ({
     ok: false, scenario, code, message, screenshots: shots, open_external_recorded: countRecords(), ...extra, stderrTail: stderrTailNow(),
   })
@@ -460,6 +440,10 @@ export async function runBrowserLoginReal(
     if (!present) return fail('LOGIN_CARD_NOT_REACHED', '浏览器开始按钮没有出现（配置读取未完成或卡片异常）')
     return fail('BROWSER_LOGIN_UNAVAILABLE', '浏览器登录按钮不可用（部署开关关）：' + redactSecrets(await alertText(main)).slice(0, 200))
   }
+  // openExternal 基线：点「开始」是客户端唯一触发 shell.openExternal 的动作，之后的
+  // deny 增量断言都按这份基线取增量——同一实例重试 journey（如 429 后重跑）时，
+  // 上一轮的记录不会误报成本场多开。
+  const openExternalBaseline = countRecords()
   await clickSelector(main, LOGIN_SELECTORS.browserStart, 10000)
   try {
     // 等待块出现且复制链接按钮可用（authorizeUrl 已就位、isWaiting 为真）。
@@ -486,26 +470,24 @@ export async function runBrowserLoginReal(
   }
   console.error(`[live-admin] authorizeUrl 已从剪贴板取得（origin 一致，路径 ${new URL(authorizeUrl).pathname}）`)
 
-  // ---- openExternal 录制断言（POO-544，approve）：客户端点开始触发的 openExternal 必须
-  // 被 wrapper 拦成「录制不真开」，录制文件里出现本次 authorizeUrl。等不到 = 拦截未生效，
-  // 用户日常浏览器可能已被真开，终止 journey 不让验收继续跑在泄漏路径上。
-  if (options.openExternalLogPath) {
-    const guardDeadline = Date.now() + OPEN_EXTERNAL_RECORD_TIMEOUT_MS
-    let guardRecords = readOpenExternalRecords(options.openExternalLogPath)
-    while (!openExternalRecorded(guardRecords, authorizeUrl) && Date.now() < guardDeadline) {
-      await sleep(OPEN_EXTERNAL_RECORD_POLL_INTERVAL_MS)
-      guardRecords = readOpenExternalRecords(options.openExternalLogPath)
-    }
-    if (!openExternalRecorded(guardRecords, authorizeUrl)) {
-      await shoot(main, evidenceDir, 'browser-login-real-open-external-not-recorded', shots)
-      return fail(
-        'OPEN_EXTERNAL_NOT_RECORDED',
-        `剪贴板取得 authorizeUrl 后 ${OPEN_EXTERNAL_RECORD_TIMEOUT_MS}ms 内录制文件（${options.openExternalLogPath}）没有出现同 URL 记录：wrapper 的 openExternal 拦截可能未生效`,
-        { hint: '核对实例是否由本仓 launch.ts 启动（wrapper 注入 open-external guard）；查看 run/wrapper-config.json 的 open_external_log 与 run/client-stderr.log。' },
-      )
-    }
-    console.error(`[live-admin] open-external 录制已确认（拦截生效，未真开系统浏览器）`)
+  // ---- openExternal 录制断言（POO-544，approve/deny 都走这道轮询）：客户端点开始触发的
+  // openExternal 必须被 wrapper 拦成「录制不真开」，录制文件里出现本次 authorizeUrl。
+  // 等不到 = 拦截未生效，用户日常浏览器可能已被真开，终止 journey 不让验收继续跑在泄漏路径上。
+  const guardDeadline = Date.now() + OPEN_EXTERNAL_RECORD_TIMEOUT_MS
+  let guardRecords = readOpenExternalRecords(options.openExternalLogPath)
+  while (!openExternalRecorded(guardRecords, authorizeUrl) && Date.now() < guardDeadline) {
+    await sleep(OPEN_EXTERNAL_RECORD_POLL_INTERVAL_MS)
+    guardRecords = readOpenExternalRecords(options.openExternalLogPath)
   }
+  if (!openExternalRecorded(guardRecords, authorizeUrl)) {
+    await shoot(main, evidenceDir, 'browser-login-real-open-external-not-recorded', shots)
+    return fail(
+      'OPEN_EXTERNAL_NOT_RECORDED',
+      `剪贴板取得 authorizeUrl 后 ${OPEN_EXTERNAL_RECORD_TIMEOUT_MS}ms 内录制文件（${options.openExternalLogPath}）没有出现同 URL 记录：wrapper 的 openExternal 拦截可能未生效`,
+      { hint: '核对实例是否由本仓 launch.ts 启动（wrapper 注入 open-external guard）；查看 run/wrapper-diag.json 的 open_external_guard 与 run/client-stderr.log。' },
+    )
+  }
+  console.error(`[live-admin] open-external 录制已确认（拦截生效，未真开系统浏览器）`)
 
   // ---- headless Chrome：首次打开 authorizeUrl（未登录态也允许打开，页面出登录表单/QR 不影响）。
   try {
@@ -634,14 +616,13 @@ export async function runBrowserLoginReal(
     })()`, 300)
     await shoot(main, evidenceDir, 'browser-login-real-denied', shots)
     await waitFor(main, '开始按钮回到登录卡', 10000, `Boolean(document.querySelector(${JSON.stringify(LOGIN_SELECTORS.browserStart)}) && !document.querySelector(${JSON.stringify(LOGIN_SELECTORS.browserWaiting)}))`, 300)
-    // deny 收尾断言（POO-544）：录制文件必须恰有 1 条与本次 authorizeUrl 一致的记录——
-    // 整场 journey 里客户端只应触发一次 openExternal，且被 wrapper 录下而非真开。
-    if (options.openExternalLogPath) {
-      const denyCheck = checkDenyOpenExternalRecord(readOpenExternalRecords(options.openExternalLogPath), authorizeUrl)
-      if (!denyCheck.ok) {
-        await shoot(main, evidenceDir, 'browser-login-real-open-external-record-mismatch', shots)
-        return fail('OPEN_EXTERNAL_RECORD_MISMATCH', denyCheck.reason)
-      }
+    // deny 收尾断言（POO-544）：本次 journey 期间必须恰新增 1 条与本次 authorizeUrl 一致的
+    // 记录——点「开始」只应触发一次 openExternal，且被 wrapper 录下而非真开；增量口径
+    // （基线在点开始前记录）让同一实例的重试 journey 不误报上一轮的记录。
+    const denyCheck = checkDenyOpenExternalRecord(readOpenExternalRecords(options.openExternalLogPath), authorizeUrl, openExternalBaseline)
+    if (!denyCheck.ok) {
+      await shoot(main, evidenceDir, 'browser-login-real-open-external-record-mismatch', shots)
+      return fail('OPEN_EXTERNAL_RECORD_MISMATCH', denyCheck.reason)
     }
     return { ok: true, scenario, screen: 'login-card', screenshots: shots, account_profile: options.accountProfile, alertText: text, open_external_recorded: countRecords(), ...accountLabelNote }
   } catch {
