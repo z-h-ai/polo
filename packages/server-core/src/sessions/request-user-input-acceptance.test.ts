@@ -37,6 +37,12 @@
 // event, pendingQuestion persisted → answer/cancel → ONE readable message →
 // the session continues (answer) / does not (cancel).
 
+// Hermetic config root FIRST: CONFIG_DIR is captured at module load, and the
+// machine's real ~/.polo-ai (admin-managed default connection) must not leak
+// into this fixture — see ./__tests__/hermetic-config-root.ts. The static
+// serverCoreDomain import below evaluates BEFORE any module-body assignment,
+// so the inline env override that used to sit under it never took effect.
+import { hermeticConfigRoot } from './__tests__/hermetic-config-root.ts'
 import { afterAll, afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
@@ -56,11 +62,10 @@ mock.module('@polo-ai/server-core/domain', () => ({
   },
 }))
 
-// HERMETIC CONFIG — must be set before the first @polo-ai import (the config
-// root is captured at module load). Test connections are injected through the
-// production in-memory invocation override (setInvocationLlmConnections).
-const configRoot = mkdtempSync(join(tmpdir(), 'sm-acceptance-config-'))
-process.env.POLO_AI_CONFIG_DIR = configRoot
+// HERMETIC CONFIG — installed by the side-effect import above (the config
+// root is captured at module load, before the first @polo-ai import here).
+// Test connections are injected through the production in-memory invocation
+// override (setInvocationLlmConnections).
 
 const { SessionManager, createManagedSession, setSessionPlatform } = await import('./SessionManager.ts')
 const { getSessionFilePath, listSessions } = await import('@polo-ai/shared/sessions')
@@ -151,7 +156,7 @@ describe('request_user_input outside-in acceptance (production agents)', () => {
       rmSync(piStagingLayout, { recursive: true, force: true })
       piStagingLayout = null
     }
-    rmSync(configRoot, { recursive: true, force: true })
+    rmSync(hermeticConfigRoot, { recursive: true, force: true })
   })
 
   function buildWorkspacePre() {

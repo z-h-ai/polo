@@ -21,6 +21,10 @@
  * `bun test ./packages/server-core/src/sessions/__tests__/session-branch-files-copy.test.ts`
  */
 
+// Hermetic config root FIRST: CONFIG_DIR is captured at module load, and the
+// machine's real ~/.polo-ai (admin-managed default connection) must not leak
+// into this fixture — see ./hermetic-config-root.ts.
+import './hermetic-config-root.ts'
 import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
