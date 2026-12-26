@@ -1,44 +1,53 @@
 #!/bin/sh
 # POO-486 journey fixture — the FAKE lark-cli the harness injects through the
-# driver's POLO_TEST_LARK_CLI seam. Zero real network, zero real authorization:
-# every subcommand prints FIXED envelopes. The connect verdict is controlled by
-# the orchestrator through the state file named by POO486_LARK_STATE (inherited
-# by every spawn — the driver spreads the parent env): a file containing
-# "connected" flips `auth status` authorized so the polling can settle the
-# session. `config init --new` prints the NON-whitelisted verification URL
-# (example.invalid) on purpose — the driver's authorization-URL whitelist must
-# refuse it and no system browser may ever open (the harness records
-# shell.openExternal and asserts it stays empty).
-#
-# Contract mirrored from the real CLI (see src/main/connectors/feishu-driver.ts
-# and the driver unit tests, which pin these parsers):
-#   config init --new  → JSON line with verification_url, then idles (killed
-#                        by the session on cancel/connect/quit).
-#   auth status --json → {"ok":true,"authorized":<bool>,"status":...}.
-#   docs +search --query Q --as user → fixed {"ok":true,"items":[...]} hit.
-#   docs +fetch --doc X --doc-format markdown --as user → fixed envelope.
+# driver's POLO_TEST_LARK_CLI seam. Zero real network, zero real authorization.
+# Three-stage contract per the ACCEPTANCE-FIXED driver (config init exit 0 →
+# auto-chained auth login; the auth status probe decides the stage):
+#   auth status --json → pre-init:  error.not_configured envelope;
+#                        init done, no user id: real envelope, user missing;
+#                        STATE=connected: real envelope, user ready.
+#   config init --new  → non-whitelisted verification URL (example.invalid —
+#                        the whitelist must refuse it; openUrl stays empty),
+#                        then exit 0 (app created → driver auto-chains).
+#   auth login --domain→ non-whitelisted URL-2 (refused as well), exit 0;
+#                        the envelope carries a device_code so the driver's
+#                        REAL two-command contract fires L2 below.
+#   auth login --device-code → the L2 exchange — touches the state file the
+#                        orchestrator flips to "connected", exit 0.
+# docs +search / +fetch → fixed envelopes.
 
 STATE_FILE="${POO486_LARK_STATE:-}"
-# Evidence trail: EVERY invocation appends one line (the orchestrator reads
-# this to prove the REAL driver spawned THIS fake CLI through the seam).
+INIT_MARKER="${HOME}/poo486-cli-init-done"
 if [ -n "${POO486_CLI_LOG:-}" ]; then
   echo "lark-cli $* home=${HOME}" >> "$POO486_CLI_LOG" 2>/dev/null
 fi
 
-case "$1 $2" in
-  "config init")
-    # Instance-isolation marker: the driver must run us with HOME pointing
-    # INTO the scope's feishu-home dir — leave the proof there.
+case "$1 $2 $3" in
+  "config init --new")
+    touch "$INIT_MARKER" 2>/dev/null
     touch "$HOME/poo486-cli-home-marker" 2>/dev/null
     echo '{"verification_url":"https://example.invalid/authorize?token=poo486-fixture"}'
-    echo '{"ok":true,"status":"waiting"}'
-    exec sleep 300
+    exit 0
     ;;
-  "auth status")
-    if [ -n "$STATE_FILE" ] && [ -f "$STATE_FILE" ] && grep -q connected "$STATE_FILE" 2>/dev/null; then
-      echo '{"ok":true,"authorized":true,"status":"connected"}'
+  "auth login --domain")
+    echo '{"verification_url":"https://example.invalid/authorize?user-scope=poo486-fixture","device_code":"fake-dc","expires_in":600}'
+    exit 0
+    ;;
+  "auth login --device-code")
+    # L2 exchange ran — record the evidence but do NOT flip the verdict:
+    # authorization stays orchestrator-controlled via STATE_FILE (the real
+    # L2 blocks until the user grants; the fake completes at once, and the
+    # user identity follows the orchestrator's timing like before).
+    touch "$HOME/poo486-cli-exchange-done" 2>/dev/null
+    exit 0
+    ;;
+  "auth status --json")
+    if [ ! -f "$INIT_MARKER" ]; then
+      echo '{"ok":false,"error":{"type":"config","subtype":"not_configured","message":"not configured"}}'
+    elif [ -n "$STATE_FILE" ] && [ -f "$STATE_FILE" ] && grep -q connected "$STATE_FILE" 2>/dev/null; then
+      echo '{"ok":true,"appId":"cli_poo486fixture","identities":{"bot":{"status":"ready","available":true},"user":{"status":"ready","available":true}},"identity":"user"}'
     else
-      echo '{"ok":true,"authorized":false,"status":"waiting"}'
+      echo '{"ok":true,"appId":"cli_poo486fixture","identities":{"bot":{"status":"ready","available":true},"user":{"status":"missing","available":false}},"identity":"bot"}'
     fi
     exit 0
     ;;

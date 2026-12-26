@@ -35,6 +35,12 @@
 import WebSocket from 'ws'
 import { connectorInstanceKey } from '@polo-ai/shared/connectors'
 
+/**
+ * Minimal transport shape for the ai/qc pairing HTTP calls — deliberately
+ * NOT `typeof fetch` (runtime hosts with extended fetch types must satisfy).
+ */
+export type WecomFetchLike = (input: string, init?: RequestInit) => Promise<Response>
+
 /** The stored credential payload for one WeCom robot instance (encrypted at rest). */
 export interface WecomCredentials {
   botId: string
@@ -82,6 +88,51 @@ export interface WecomConnectHooks {
   onDisconnected?: (reason: string) => void
 }
 
+// ---------------------------------------------------------------------------
+// QR pairing — the official「扫码接入智能机器人」open channel
+// ---------------------------------------------------------------------------
+
+/** The anonymous session-mint endpoint (official wecom-cli contract). */
+export const WECOM_QR_GENERATE_URL =
+  'https://work.weixin.qq.com/ai/qc/generate?source=wecom_cli_external&plat=1'
+/** The wizard page shown in the Polo auth window (the page renders its own QR). */
+export const wecomQrWizardPageUrl = (scode: string): string =>
+  `https://work.weixin.qq.com/ai/qc/gen?source=wecom_cli_external&scode=${encodeURIComponent(scode)}`
+/** The poll endpoint the CLI long-cycles while the user pairs on their phone. */
+export const wecomQrQueryUrl = (scode: string): string =>
+  `https://work.weixin.qq.com/ai/qc/query_result?scode=${encodeURIComponent(scode)}`
+
+/** Poll cadence + overall window (the bundled CLI uses the same shape). */
+export const WECOM_QR_POLL_INTERVAL_MS = 3_000
+export const WECOM_QR_WINDOW_MS = 5 * 60_000
+/** The wizard/poll HTTP calls are quick request/response. */
+export const WECOM_QR_HTTP_TIMEOUT_MS = 15_000
+
+export interface WecomQrPairingHooks {
+  /**
+   * Fired once with the wizard page URL — the caller opens it in Polo's
+   * own authorization window (the page renders its own QR card).
+   */
+  onVerificationUrl?: (url: string) => void
+}
+
+export type WecomQrPairingOutcome =
+  | { outcome: 'connected'; credentials: WecomCredentials; durationMs: number }
+  | { outcome: 'cancelled'; durationMs: number }
+  | {
+      outcome: 'failed'
+      reason: 'timeout' | 'network_error'
+      message?: string
+      durationMs: number
+    }
+
+export interface WecomQrPairingSession {
+  /** Settles exactly once: credentials (green next) / cancelled / failed. */
+  done: Promise<WecomQrPairingOutcome>
+  /** Idempotent; stops the poll loop and resolves with 'cancelled'. */
+  cancel(): void
+}
+
 export interface WecomConnectSession {
   /** Settles exactly once, with the terminal outcome (auth verdict). */
   done: Promise<WecomConnectOutcome>
@@ -123,6 +174,8 @@ export interface WecomDriverOptions {
   heartbeatIntervalMs?: number
   /** Live-drop reconnect delay (production: WECOM_RECONNECT_DELAY_MS). */
   reconnectDelayMs?: number
+  /** Injectable HTTP fetch for the ai/qc pairing endpoints (tests). */
+  fetchImpl?: WecomFetchLike
   now?: () => number
 }
 
@@ -280,6 +333,51 @@ export class WecomConnectorDriver {
   cancelActiveSession(accountId: string, productSpaceId: string): void {
     this.activeSessions.get(connectorInstanceKey(accountId, productSpaceId, 'wecom'))?.cancel()
   }
+
+  // -- QR pairing (the official「扫码接入智能机器人」open channel) ------------
+
+  /**
+   * The official「扫码接入智能机器人」open channel (the same flow the
+   * WeCom-bundled wecom-cli drives and the one Today uses — POO-486 真机
+   * redesign): an anonymous GET mints a session code (scode), the Polo
+   * window opens the wizard page, the user scans → taps 一键创建 on their
+   * phone → whole-capability grant, and the poll hands back the robot's
+   * BotID+Secret. NO manual credentials anywhere. Open to third parties by
+   * design (`source=wecom_cli_external` is the bundled CLI's own constant;
+   * the official page invites AI clients to integrate), no ISV qualification.
+   */
+  startQrPairing(
+    accountId: string,
+    productSpaceId: string,
+    hooks: WecomQrPairingHooks = {},
+  ): WecomQrPairingSession {
+    const key = connectorInstanceKey(accountId, productSpaceId, 'wecom')
+    const session = new WecomQrPairingSessionImpl(this.options, hooks, () => {
+      this.qrSessions.delete(key)
+    })
+    this.qrSessions.set(key, session)
+    session.begin()
+    return session
+  }
+
+  /** Cancel any live QR pairing session for the scope (no-op when none). */
+  cancelQrPairing(accountId: string, productSpaceId: string): void {
+    this.qrSessions.get(connectorInstanceKey(accountId, productSpaceId, 'wecom'))?.cancel()
+  }
+
+  /** Cancel every live QR pairing session (before-quit; idempotent). */
+  cancelAllQrPairings(): void {
+    for (const session of this.qrSessions.values()) session.cancel()
+    this.qrSessions.clear()
+  }
+
+  /** True while a QR pairing session is live for the scope. */
+  hasActiveQrPairing(accountId: string, productSpaceId: string): boolean {
+    return this.qrSessions.has(connectorInstanceKey(accountId, productSpaceId, 'wecom'))
+  }
+
+  /** Internal — QR sessions keyed like the connect sessions they precede. */
+  private readonly qrSessions = new Map<string, WecomQrPairingSessionImpl>()
 
   /**
    * The official doc-MCP surface for the data plane: the robot's authorized
@@ -620,6 +718,181 @@ class WecomConnectSessionImpl {
       // Already gone.
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// QR pairing session impl — the official「扫码接入智能机器人」open channel
+// ---------------------------------------------------------------------------
+
+interface WecomQrGenerateResponse {
+  data?: { scode?: string; auth_url?: string }
+  errcode?: number
+  errmsg?: string
+}
+
+interface WecomQrQueryResponse {
+  data?: {
+    status?: string
+    bot_info?: { botid?: string; secret?: string }
+    errmsg?: string
+  }
+}
+
+class WecomQrPairingSessionImpl {
+  private _finished = false
+  private settle: (outcome: WecomQrPairingOutcome) => void = () => {}
+  readonly done: Promise<WecomQrPairingOutcome>
+  /** Abort handle for the in-flight HTTP call (poll tick or generate). */
+  private aborter: AbortController | null = null
+
+  constructor(
+    private readonly options: WecomDriverOptions,
+    private readonly hooks: WecomQrPairingHooks,
+    private readonly cleanup: () => void,
+  ) {
+    this.done = new Promise<WecomQrPairingOutcome>((resolve) => {
+      this.settle = resolve
+    })
+  }
+
+  get finished(): boolean {
+    return this._finished
+  }
+
+  begin(): void {
+    void this.run()
+  }
+
+  cancel(): void {
+    this.finish({ outcome: 'cancelled', durationMs: 0 })
+  }
+
+  private finish(outcome: WecomQrPairingOutcome): void {
+    if (this._finished) return
+    this._finished = true
+    this.aborter?.abort()
+    try {
+      this.cleanup()
+    } catch {
+      // Bookkeeping — never rethrow.
+    }
+    this.settle(outcome)
+  }
+
+  private duration(startedAt: number): number {
+    return (this.options.now?.() ?? Date.now()) - startedAt
+  }
+
+  private async run(): Promise<void> {
+    const startedAt = this.options.now?.() ?? Date.now()
+    const fetchImpl = this.options.fetchImpl ?? ((input: string, init?: RequestInit) => fetch(input, init))
+
+    // Step 1 — mint the session (anonymous; the bundled CLI does exactly
+    // this with no credential headers).
+    let scode: string
+    try {
+      scode = await this.generateScode(fetchImpl)
+    } catch (err) {
+      this.finish({
+        outcome: 'failed',
+        reason: 'network_error',
+        message: err instanceof Error ? err.message : String(err),
+        durationMs: this.duration(startedAt),
+      })
+      return
+    }
+    if (this._finished) return
+
+    // Step 2 — open the wizard page in the caller's auth window. The page
+    // renders its own QR card (the same surface Today shows).
+    try {
+      this.hooks.onVerificationUrl?.(wecomQrWizardPageUrl(scode))
+    } catch {
+      // A broken window hook must not fail the pairing itself.
+    }
+
+    // Step 3 — poll until the phone-side create+grant completes (or the
+    // window lapses). The bundled CLI uses a 3s cadence and a 5-minute cap.
+    const deadline = startedAt + WECOM_QR_WINDOW_MS
+    while (!this._finished && (this.options.now?.() ?? Date.now()) < deadline) {
+      let credentials: WecomCredentials | null = null
+      try {
+        credentials = await this.pollOnce(scode, fetchImpl)
+      } catch (err) {
+        // A single poll tick failing (network hiccup) is wait-and-retry;
+        // only the deadline or cancel ends the session here.
+        if (this._finished) return
+        await sleepQr(WECOM_QR_POLL_INTERVAL_MS)
+        continue
+      }
+      if (this._finished) return
+      if (credentials) {
+        this.finish({ outcome: 'connected', credentials, durationMs: this.duration(startedAt) })
+        return
+      }
+      await sleepQr(WECOM_QR_POLL_INTERVAL_MS)
+    }
+    if (!this._finished) {
+      this.finish({
+        outcome: 'failed',
+        reason: 'timeout',
+        message: 'qr pairing window lapsed without a completed grant',
+        durationMs: this.duration(startedAt),
+      })
+    }
+  }
+
+  private async generateScode(fetchImpl: WecomFetchLike): Promise<string> {
+    const controller = new AbortController()
+    this.aborter = controller
+    const timer = setTimeout(() => controller.abort(), WECOM_QR_HTTP_TIMEOUT_MS)
+    try {
+      const res = await fetchImpl(WECOM_QR_GENERATE_URL, { signal: controller.signal })
+      const text = await res.text()
+      if (!res.ok) {
+        throw new Error(`ai/qc/generate ${res.status}: ${text.slice(0, 150)}`)
+      }
+      const parsed = JSON.parse(text) as WecomQrGenerateResponse
+      const scode = parsed.data?.scode
+      if (typeof scode !== 'string' || !scode.trim()) {
+        throw new Error(`ai/qc/generate returned no scode: ${text.slice(0, 150)}`)
+      }
+      return scode
+    } finally {
+      clearTimeout(timer)
+      if (this.aborter === controller) this.aborter = null
+    }
+  }
+
+  /**
+   * One poll tick. Returns credentials on success; null means "keep
+   * waiting" (waiting/scanned/unknown statuses, transient HTTP failures).
+   */
+  private async pollOnce(scode: string, fetchImpl: WecomFetchLike): Promise<WecomCredentials | null> {
+    const controller = new AbortController()
+    this.aborter = controller
+    const timer = setTimeout(() => controller.abort(), WECOM_QR_HTTP_TIMEOUT_MS)
+    try {
+      const res = await fetchImpl(wecomQrQueryUrl(scode), { signal: controller.signal })
+      const text = await res.text()
+      if (!res.ok) return null
+      const parsed = JSON.parse(text) as WecomQrQueryResponse
+      const status = parsed.data?.status
+      const botid = parsed.data?.bot_info?.botid
+      const secret = parsed.data?.bot_info?.secret
+      if (status === 'success' && typeof botid === 'string' && botid.trim() && typeof secret === 'string' && secret.trim()) {
+        return { botId: botid, secret }
+      }
+      return null
+    } finally {
+      clearTimeout(timer)
+      if (this.aborter === controller) this.aborter = null
+    }
+  }
+}
+
+async function sleepQr(ms: number): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, ms))
 }
 
 // ---------------------------------------------------------------------------

@@ -73,7 +73,6 @@ const ALL_VISIBILITY_FLAGS_ON: SessionToolFilterOptions = {
   allowGoalUpdate: true,
   allowProjectContext: true,
   allowFeishuConnectorTools: true,
-  allowFolderConnectorTools: true,
   allowDingtalkConnectorTools: true,
   allowWecomConnectorTools: true,
   projectFilesWritable: true,

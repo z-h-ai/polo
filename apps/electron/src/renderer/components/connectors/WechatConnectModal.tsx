@@ -186,9 +186,16 @@ export function WechatConnectModal({ open, onOpenChange, instance, onConnect }: 
           {phase.kind === 'show_qr' && (
             <div className="flex flex-col items-center gap-[10px]">
               <div className="rounded-lg bg-white p-[12px]">
-                {phase.qrcodeUrl
-                  ? <img src={phase.qrcodeUrl} alt="" className="size-[200px]" data-testid="connector-wechat-qr-image" />
-                  : <QRCodeSVG value={phase.qrcode} size={200} level="M" data-testid="connector-wechat-qr-token" />}
+                {/* POO-486 真机契约: the iLink pairing QR carries a URL
+                    CONTENT (qrcode_url / the raw token fallback) that must be
+                    ENCODED into the rendered QR — WeChat scans it directly.
+                    It is never an <img src>. */}
+                <QRCodeSVG
+                  value={phase.qrcodeUrl || phase.qrcode}
+                  size={200}
+                  level="M"
+                  data-testid="connector-wechat-qr-token"
+                />
               </div>
               <p className="m-0 text-center text-[13px] leading-[1.5] text-muted-foreground">
                 {t('connector.modal.wechat.qrHint')}

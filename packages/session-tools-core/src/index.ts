@@ -210,15 +210,12 @@ export {
   PROJECT_CONTEXT_TOOL_NAME_SET,
 } from './project-context-types.ts';
 
-// POO-486 U2 + U1: the connector tools (leaf module, same discipline as
+// POO-486 U2 + U3: the connector tools (leaf module, same discipline as
 // project-context-types).
 export {
   CONNECTOR_FEISHU_SEARCH_TOOL_NAME,
   CONNECTOR_FEISHU_FETCH_TOOL_NAME,
   CONNECTOR_PUT_TO_LIBRARY_TOOL_NAME,
-  CONNECTOR_FOLDER_READ_TOOL_NAME,
-  CONNECTOR_FOLDER_SEARCH_TOOL_NAME,
-  CONNECTOR_FOLDER_PUT_TO_LIBRARY_TOOL_NAME,
   CONNECTOR_DINGTALK_SEARCH_TOOL_NAME,
   CONNECTOR_DINGTALK_FETCH_TOOL_NAME,
   CONNECTOR_WECOM_SEARCH_TOOL_NAME,
@@ -226,16 +223,12 @@ export {
   CONNECTOR_TOOL_NAMES,
   CONNECTOR_TOOL_NAME_SET,
   CONNECTOR_FEISHU_TOOL_NAME_SET,
-  CONNECTOR_FOLDER_TOOL_NAME_SET,
   CONNECTOR_DINGTALK_TOOL_NAME_SET,
   CONNECTOR_WECOM_TOOL_NAME_SET,
   CONNECTOR_LIBRARY_KINDS,
   ConnectorFeishuSearchArgsSchema,
   ConnectorFeishuFetchArgsSchema,
   ConnectorPutToLibraryArgsSchema,
-  ConnectorFolderReadArgsSchema,
-  ConnectorFolderSearchArgsSchema,
-  ConnectorFolderPutToLibraryArgsSchema,
   ConnectorDingtalkSearchArgsSchema,
   ConnectorDingtalkFetchArgsSchema,
   ConnectorWecomSearchArgsSchema,
@@ -247,8 +240,6 @@ export type {
   ConnectorFeishuSearchResult,
   ConnectorFeishuFetchResult,
   ConnectorPutToLibraryResult,
-  ConnectorFolderReadResult,
-  ConnectorFolderSearchResult,
   ConnectorLibraryKind,
   ConnectorToolsFacade,
 } from './connector-tools-types.ts';

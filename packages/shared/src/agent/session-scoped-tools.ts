@@ -271,7 +271,6 @@ export interface SessionScopedToolsCacheKeyParts {
   allowGoalUpdate: boolean;
   allowProjectContext: boolean;
   allowFeishuConnectorTools: boolean;
-  allowFolderConnectorTools: boolean;
   allowDingtalkConnectorTools: boolean;
   allowWecomConnectorTools: boolean;
   projectFilesWritable: boolean;
@@ -286,7 +285,7 @@ export interface SessionScopedToolsCacheKeyParts {
 
 /** The session tools cache key (pure; byte-identical to the inline template). */
 export function sessionScopedToolsCacheKey(parts: SessionScopedToolsCacheKeyParts): string {
-  return `${parts.sessionId}::${parts.sessionPath}::rui-${parts.allowRequestUserInput ? '1' : '0'}::gui-${parts.allowRenderUi ? '1' : '0'}::gap-${parts.allowGenerateApp ? '1' : '0'}::goal-${parts.allowGoalUpdate ? '1' : '0'}::pctx-${parts.allowProjectContext ? '1' : '0'}::cntf-${parts.allowFeishuConnectorTools ? '1' : '0'}::cntd-${parts.allowFolderConnectorTools ? '1' : '0'}::cntdk-${parts.allowDingtalkConnectorTools ? '1' : '0'}::cntw-${parts.allowWecomConnectorTools ? '1' : '0'}::pfw-${parts.projectFilesWritable ? '1' : '0'}::fea-${parts.allowFileEditAt ? '1' : '0'}::pa-${parts.allowProjectAutomations ? '1' : '0'}::host-${parts.allowHostTools ? '1' : '0'}::dlg-${parts.allowDelegate ? '1' : '0'}::cat-${parts.renderUiCatalogKey}`;
+  return `${parts.sessionId}::${parts.sessionPath}::rui-${parts.allowRequestUserInput ? '1' : '0'}::gui-${parts.allowRenderUi ? '1' : '0'}::gap-${parts.allowGenerateApp ? '1' : '0'}::goal-${parts.allowGoalUpdate ? '1' : '0'}::pctx-${parts.allowProjectContext ? '1' : '0'}::cntf-${parts.allowFeishuConnectorTools ? '1' : '0'}::cntdk-${parts.allowDingtalkConnectorTools ? '1' : '0'}::cntw-${parts.allowWecomConnectorTools ? '1' : '0'}::pfw-${parts.projectFilesWritable ? '1' : '0'}::fea-${parts.allowFileEditAt ? '1' : '0'}::pa-${parts.allowProjectAutomations ? '1' : '0'}::host-${parts.allowHostTools ? '1' : '0'}::dlg-${parts.allowDelegate ? '1' : '0'}::cat-${parts.renderUiCatalogKey}`;
 }
 
 // ============================================================
@@ -437,11 +436,10 @@ export interface SessionScopedToolsOptions {
    * POO-486 P1-4 (review round): the connector tools are gated PER FAMILY —
    * a turn sees exactly the families whose connector is connected for the
    * session's CURRENT space (the ONE-flag form left never-connected
-   * connectors' tools visible). All four default false — fail closed — and
+   * connectors' tools visible). All default false — fail closed — and
    * each participates in the cache key so family flips never share a toolset.
    */
   allowFeishuConnectorTools?: boolean;
-  allowFolderConnectorTools?: boolean;
   allowDingtalkConnectorTools?: boolean;
   allowWecomConnectorTools?: boolean;
   /**
@@ -517,9 +515,8 @@ export function getSessionScopedTools(
   const allowGenerateApp = options?.allowGenerateApp ?? false;
   const allowGoalUpdate = options?.allowGoalUpdate ?? false;
   const allowProjectContext = options?.allowProjectContext ?? false;
-  // POO-486 P1-4: the four connector-family per-turn flags (cache key parts).
+  // POO-486 P1-4: the connector-family per-turn flags (cache key parts).
   const allowFeishuConnectorTools = options?.allowFeishuConnectorTools ?? false;
-  const allowFolderConnectorTools = options?.allowFolderConnectorTools ?? false;
   const allowDingtalkConnectorTools = options?.allowDingtalkConnectorTools ?? false;
   const allowWecomConnectorTools = options?.allowWecomConnectorTools ?? false;
   const projectFilesWritable = options?.projectFilesWritable ?? true;
@@ -549,7 +546,6 @@ export function getSessionScopedTools(
     allowGoalUpdate,
     allowProjectContext,
     allowFeishuConnectorTools,
-    allowFolderConnectorTools,
     allowDingtalkConnectorTools,
     allowWecomConnectorTools,
     projectFilesWritable,
@@ -617,7 +613,6 @@ export function getSessionScopedTools(
       allowGoalUpdate,
       allowProjectContext,
       allowFeishuConnectorTools,
-      allowFolderConnectorTools,
       allowDingtalkConnectorTools,
       allowWecomConnectorTools,
       projectFilesWritable,

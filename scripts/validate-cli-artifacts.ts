@@ -2,6 +2,12 @@ import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { createRequire } from 'node:module'
+import {
+  getBundledDwsCliPath,
+  getBundledLarkCliPath,
+  type Arch,
+  type Platform,
+} from './build/common'
 
 const root = join(import.meta.dir, '..')
 const electronDir = join(root, 'apps', 'electron')
@@ -115,6 +121,33 @@ if (!wrapper.includes('dist/cli/polo-cli.js') || !windows.includes('dist\\cli\\p
 const bundledBun = join(electronDir, 'vendor', 'bun', process.platform === 'win32' ? 'bun.exe' : 'bun')
 if (process.env.POLO_AI_REQUIRE_BUNDLED_RUNTIME === '1' && !existsSync(bundledBun)) {
   throw new Error(`Bundled Bun runtime is missing: ${bundledBun}`)
+}
+// POO-486: the release chain (electron:dist sets POLO_AI_REQUIRE_BUNDLED_RUNTIME=1)
+// must carry the pinned Feishu/DingTalk connector CLIs and the built
+// WhatsApp/WeChat worker bundles — electron-builder silently skips absent
+// sources, so a package produced without them fails every connect on real
+// devices (CONNECT_CLI_MISSING / worker spawn exit 1). The same flag gates
+// the bundled-Bun check above: plain dev `electron:build` runs are not
+// required to have bootstrapped these artifacts yet (electron:dist does it
+// before the build chain; this script is the independent in-chain gate).
+if (process.env.POLO_AI_REQUIRE_BUNDLED_RUNTIME === '1') {
+  const platform = process.platform as Platform
+  const arch: Arch = process.arch === 'arm64' ? 'arm64' : 'x64'
+  const bundledConnectorArtifacts = [
+    getBundledLarkCliPath(platform, arch, electronDir),
+    getBundledDwsCliPath(platform, arch, electronDir),
+    join(root, 'packages', 'messaging-whatsapp-worker', 'dist', 'worker.cjs'),
+    join(root, 'packages', 'messaging-wechat-worker', 'dist', 'worker.cjs'),
+  ]
+  for (const path of bundledConnectorArtifacts) {
+    if (!existsSync(path)) {
+      throw new Error(
+        `Bundled connector runtime artifact is missing for ${platform}-${arch}: ${path} — `
+        + `the packaged app would fail to connect (POO-486). Run the release packaging entry `
+        + `(electron:dist) so it is bootstrapped/built before the packaging chain.`,
+      )
+    }
+  }
 }
 const bunExecutable = existsSync(bundledBun) ? bundledBun : process.execPath
 const versionCheck = Bun.spawnSync([bunExecutable, 'run', cliPath, '--version'], {

@@ -40,8 +40,6 @@ export const DELEGATE_PROJECT_CONTEXT_TOOLS = [
 export const DELEGATE_CONNECTOR_TOOLS = [
   'connector_feishu_search',
   'connector_feishu_fetch',
-  'connector_folder_read',
-  'connector_folder_search',
   'connector_dingtalk_search',
   'connector_dingtalk_fetch',
   'connector_wecom_search',

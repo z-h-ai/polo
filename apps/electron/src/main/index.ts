@@ -160,7 +160,6 @@ import { createDingtalkConnectorDataPlane } from './connectors/dingtalk-data-pla
 // the before-quit session cancel live in the connectors handler module.
 import { cancelAllConnectorSessions, rebuildWechatWorkspaceMappings, sweepStaleConnectingRows } from './handlers/connectors'
 import { createFeishuConnectorDataPlane } from './connectors/feishu-data-plane'
-import { createFolderConnectorDataPlane } from './connectors/folder-data-plane'
 import { createWecomConnectorDataPlane } from './connectors/wecom-data-plane'
 import {
   removeElectronRuntimeDiscovery,
@@ -1156,14 +1155,12 @@ app.whenReady().then(async () => {
           installAssistantHostToolExecutor()
           const sm = new SessionManager()
           sm.setBrowserPaneManager(browserPaneManager!)
-          // POO-486 U2 + U1 + U3: the connector bridge — the session tools'
+          // POO-486 U2 + U3: the connector bridge — the session tools'
           // connector_* facade resolves through this data plane (the bundled
-          // lark-cli/dws, the folder fs + the connector store all live in
-          // THIS process). The Feishu/folder/DingTalk/WeCom halves compose
-          // into one plane.
+          // lark-cli/dws + the connector store all live in THIS process).
+          // The Feishu/DingTalk/WeCom halves compose into one plane.
           sm.setConnectorToolsDataPlane({
             ...createFeishuConnectorDataPlane(),
-            ...createFolderConnectorDataPlane(),
             ...createDingtalkConnectorDataPlane(),
             ...createWecomConnectorDataPlane(),
           })

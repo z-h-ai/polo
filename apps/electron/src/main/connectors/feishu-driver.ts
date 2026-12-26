@@ -190,6 +190,16 @@ export class FeishuConnectorDriver {
     return this.activeSessions.has(key)
   }
 
+  /**
+   * The authorization page URL the live session last opened (null when no
+   * live session or nothing admitted yet). The handler re-opens it on a
+   * second connect click instead of failing with CONNECT_SESSION_EXISTS.
+   */
+  lastVerificationUrl(accountId: string, productSpaceId: string): string | null {
+    const key = connectorInstanceKey(accountId, productSpaceId, 'feishu')
+    return this.activeSessions.get(key)?.lastVerificationUrl ?? null
+  }
+
   /** Cancel any live session for the scope (no-op when none). */
   cancelActiveSession(accountId: string, productSpaceId: string): void {
     const key = connectorInstanceKey(accountId, productSpaceId, 'feishu')
@@ -211,7 +221,7 @@ export class FeishuConnectorDriver {
   async isAuthorized(accountId: string, productSpaceId: string): Promise<boolean> {
     const result = await this.runCli(accountId, productSpaceId, ['auth', 'status', '--json'])
     if (!result.ok) return false
-    return parseAuthStatusAuthorized(result.stdout)
+    return parseAuthStatusAuthorized(`${result.stdout}\n${result.stderr}`)
   }
 
   /**
@@ -222,9 +232,13 @@ export class FeishuConnectorDriver {
   async search(accountId: string, productSpaceId: string, query: string): Promise<FeishuSearchResult> {
     const result = await this.runCli(accountId, productSpaceId, ['docs', '+search', '--query', query, '--as', 'user'])
     // 成败按信封的 `ok` 字段判 (falls back to the exit code): the real CLI
-    // answers `{"ok":false,...}` on a refused search even with exit 0.
-    if (!result.ok || !isFeishuEnvelopeOk(result.stdout)) throw new Error('CONNECT_FETCH_FAILED')
-    return { hits: parseSearchEnvelope(result.stdout) }
+    // answers `{"ok":false,...}` on a refused search even with exit 0 — and
+    // routes SOME envelopes to stderr (every stream is captured; the verdict
+    // reads the combined output, content prefers stdout).
+    const output = `${result.stdout}\n${result.stderr}`
+    if (!result.ok || !isFeishuEnvelopeOk(output)) throw new Error('CONNECT_FETCH_FAILED')
+    const hits = parseSearchEnvelope(result.stdout)
+    return { hits: hits.length > 0 ? hits : parseSearchEnvelope(output) }
   }
 
   /** `docs +fetch --doc <url|token> --doc-format markdown --as user`. */
@@ -234,8 +248,10 @@ export class FeishuConnectorDriver {
       productSpaceId,
       ['docs', '+fetch', '--doc', urlOrToken, '--doc-format', 'markdown', '--as', 'user'],
     )
-    if (!result.ok || !isFeishuEnvelopeOk(result.stdout)) throw new Error('CONNECT_FETCH_FAILED')
-    return parseFetchEnvelope(result.stdout)
+    const output = `${result.stdout}\n${result.stderr}`
+    if (!result.ok || !isFeishuEnvelopeOk(output)) throw new Error('CONNECT_FETCH_FAILED')
+    const fromStdout = parseFetchEnvelope(result.stdout)
+    return fromStdout.markdown ? fromStdout : parseFetchEnvelope(output)
   }
 
   // ------------------------------------------------------------------
@@ -264,12 +280,44 @@ export class FeishuConnectorDriver {
       return
     }
 
-    let child: ChildProcess
+    // POO-486 真机修复: the CLI defaults its DPoP master key to the macOS
+    // Keychain — a GUI-spawned child pops a system Keychain dialog on the
+    // user's screen ("找不到用于储存 master.key 的钥匙串"), and a
+    // keychain-held key would also SURVIVE the scorched-earth home burn,
+    // defeating instance isolation. `config keychain-downgrade` on a FRESH
+    // home is dialog-free (verified live): it generates the master key INTO
+    // the home — the path is HOME-relative, so it lands inside the instance
+    // home — and pins every subsequent read there. ~150ms, once per connect;
+    // a failed downgrade only restores the old behavior, never fails the
+    // connect itself.
     try {
-      child = spawn(cliPath, ['config', 'init', '--new'], {
-        env: instanceCliEnv(home),
-        stdio: ['ignore', 'pipe', 'pipe'],
-      })
+      await this.runCliIn(home, ['config', 'keychain-downgrade'], session)
+      if (session.finished) return
+    } catch {
+      // Best-effort — see above.
+    }
+
+    const startedAt = this.options.now?.() ?? Date.now()
+
+    // POO-486 acceptance fix: decide the stage from the home's CURRENT state
+    // instead of always running `config init --new` (which would create a
+    // duplicate Feishu app for anyone whose home already has one). The CLI's
+    // own two-command design maps to three stages:
+    //   not configured          → config init --new   (create app, page 1)
+    //   app created, no user id → auth login          (user scopes, page 2)
+    //   user identity ready     → connected instantly (no pages at all)
+    let stage: 'init' | 'login'
+    let userReadyAlready = false
+    try {
+      const probe = await this.runCliIn(home, ['auth', 'status', '--json'], session)
+      if (session.finished) return
+      // The REAL CLI routes the not_configured envelope to STDERR when
+      // XDG_CONFIG_HOME is set (stdout stays empty, exit 3) and to stdout
+      // otherwise — the stage verdict reads the COMBINED output.
+      const probeOutput = `${probe.stdout}\n${probe.stderr}`
+      const notConfigured = /not_configured/.test(probeOutput)
+      userReadyAlready = notConfigured ? false : parseAuthStatusAuthorized(probeOutput)
+      stage = notConfigured ? 'init' : 'login'
     } catch (error) {
       session.finish({
         outcome: 'failed',
@@ -279,9 +327,10 @@ export class FeishuConnectorDriver {
       })
       return
     }
-    session.attachInitChild(child)
-
-    const startedAt = this.options.now?.() ?? Date.now()
+    if (userReadyAlready) {
+      session.finish({ outcome: 'connected', durationMs: 0 })
+      return
+    }
 
     // 45-minute hard deadline (spec §5.1): kill the CLI, report timeout.
     const deadline = setTimeout(() => {
@@ -294,22 +343,17 @@ export class FeishuConnectorDriver {
     deadline.unref?.()
     session.onFinish(() => clearTimeout(deadline))
 
-    child.on('error', (error) => {
-      session.finish({
-        outcome: 'failed',
-        reason: 'spawn_failed',
-        message: error.message,
-        durationMs: (this.options.now?.() ?? Date.now()) - startedAt,
-      })
-    })
-
-    // verification_url comes off stdout (tolerant parser — the acceptance run
-    // pins the real envelope; the fake-double tests pin this parser). The raw
-    // stream is ALSO buffered: event delivery can lose the race against a
-    // fast first poll, and the loop below re-extracts from the buffer so the
-    // hook always fires exactly once no matter which ordering wins.
+    // verification_url comes off the CLI output (tolerant parser — the
+    // acceptance run pins the real envelope; the fake-double tests pin this
+    // parser). The real CLI prints the QR art AND the verification URL on
+    // STDERR ("打开以下链接配置应用: https://open.feishu.cn/page/cli?…") and
+    // keeps stdout empty the whole wait — both streams are buffered and
+    // scanned, and re-extraction in the poll loop below guarantees the hook
+    // fires exactly once no matter which ordering wins.
     let verificationUrl: string | null = null
     let stdoutBuffer = ''
+    let stderrBuffer = ''
+
     const admitVerificationUrl = (found: string | null): void => {
       if (!found || verificationUrl) return
       // 授权 URL 白名单: only the official domains ever reach the system
@@ -318,29 +362,245 @@ export class FeishuConnectorDriver {
       // opens the flow.
       if (!isAllowedFeishuAuthUrl(found)) return
       verificationUrl = found
+      session.noteVerificationUrl(found)
+      // Full URL on purpose: the acceptance walkthrough may need to deliver
+      // the page manually when LaunchServices is wedged; a pairing user_code
+      // is worthless without the live CLI session holding it.
+      console.error(`[feishu-driver] verification URL admitted: ${found}`)
       try {
         hooks.onVerificationUrl?.(found)
       } catch {
         // A broken browser-open hook must not fail the connect itself.
       }
     }
-    child.stdout?.on('data', (chunk: Buffer) => {
+    const admitStreamChunk = (chunk: Buffer, target: 'stdout' | 'stderr'): void => {
       if (session.finished) return
-      stdoutBuffer += String(chunk)
-      admitVerificationUrl(extractVerificationUrl(stdoutBuffer))
-    })
+      if (target === 'stdout') {
+        stdoutBuffer += String(chunk)
+        if (stdoutBuffer.length > 8 * 1024 * 1024) stdoutBuffer = stdoutBuffer.slice(-1024 * 1024)
+        admitVerificationUrl(extractVerificationUrl(stdoutBuffer))
+      } else {
+        stderrBuffer += String(chunk)
+        if (stderrBuffer.length > 1024 * 1024) stderrBuffer = stderrBuffer.slice(-512 * 1024)
+        admitVerificationUrl(extractVerificationUrl(stderrBuffer))
+      }
+    }
 
-    child.on('close', (code) => {
-      if (session.finished) return
-      // config init exiting before authorization just means the device-code
-      // window ended (expired/denied); the outcome wording stays 'cli_exit'.
-      session.finish({
-        outcome: 'failed',
-        reason: 'cli_exit',
-        message: `config init exited ${code ?? 'unknown'}`,
-        durationMs: (this.options.now?.() ?? Date.now()) - startedAt,
+    // ------------------------------------------------------------------
+    // POO-486 真机契约（the deep one): the real CLI's user login is
+    // TWO commands, not one. `auth login --no-wait --json` (L1) prints the
+    // device-code JSON — { device_code, expires_in, verification_url } — and
+    // EXITS at once; opening the page alone grants NOTHING. The exchange
+    // that actually stores the user identity is a separate BLOCKING call,
+    // `auth login --device-code <device_code>` (L2), which returns once the
+    // user authorizes (or the code expires, ~10 min). The driver therefore
+    // runs login rounds: L1 opens the page, L2 waits for the user, and a
+    // nonzero L2 (expired/denied) re-issues a FRESH page in the same window
+    // until the deadline. `auth status` flips ready only after L2 stored the
+    // tokens — which is why a poll-only driver never saw green.
+    // ------------------------------------------------------------------
+    let loginRounds = 0
+    const runLoginRound = (): void => {
+      if (session.finished || loginRounds >= 4) {
+        // The CLI kept failing before a grant — fail honestly instead of
+        // spinning against a broken binary until the deadline.
+        if (!session.finished) {
+          session.finish({
+            outcome: 'failed',
+            reason: 'cli_exit',
+            message: 'auth login rounds kept failing',
+            durationMs: (this.options.now?.() ?? Date.now()) - startedAt,
+          })
+        }
+        return
+      }
+      loginRounds += 1
+      // Each round opens ITS OWN page (create → authorize walks page 1 then
+      // page 2; an expired/denied round re-issues a fresh page). This is
+      // deliberately NOT the init-stage URL slot above — that one only ever
+      // holds the FIRST page, and routing later rounds through it would
+      // silently drop every following page. One page PER round: pipe chunks
+      // can split the envelope mid-URL, so a partial match yields to a
+      // longer extraction of the SAME url and only that fires the hook.
+      let admittedRoundUrl: string | null = null
+      const admitRoundUrl = (found: string | null): void => {
+        if (!found) return
+        if (!isAllowedFeishuAuthUrl(found)) return
+        const fire = (url: string): void => {
+          console.error(`[feishu-driver] login page admitted: ${url}`)
+          try {
+            hooks.onVerificationUrl?.(url)
+          } catch {
+            // A broken browser-open hook must not fail the connect itself.
+          }
+        }
+        if (admittedRoundUrl) {
+          if (found === admittedRoundUrl || found.startsWith(admittedRoundUrl) || admittedRoundUrl.startsWith(found)) {
+            if (found.length > admittedRoundUrl.length) {
+              admittedRoundUrl = found
+              session.noteVerificationUrl(found)
+              fire(found)
+            }
+            return
+          }
+        }
+        admittedRoundUrl = found
+        session.noteVerificationUrl(found)
+        fire(found)
+      }
+      const failOrRetry = (message: string): void => {
+        console.error(`[feishu-driver] ${message}`)
+        runLoginRound()
+      }
+      let roundOut = ''
+      let deviceCode: string | null = null
+      let exchangeStarted = false
+      const startExchange = (): void => {
+        if (session.finished || exchangeStarted || !deviceCode) return
+        exchangeStarted = true
+        let l2: ChildProcess
+        try {
+          l2 = spawn(cliPath, ['auth', 'login', '--device-code', deviceCode], {
+            env: instanceCliEnv(home),
+            stdio: ['ignore', 'pipe', 'pipe'],
+          })
+        } catch {
+          return
+        }
+        // The exchange is THE long-running child of the login stage — it
+        // must die with the session (cancel / deadline / quit).
+        session.attachStageChild(l2)
+        l2.on('error', () => {})
+        l2.on('close', (code) => {
+          if (session.finished) return
+          if (code === 0) return // tokens stored — the poll flips green
+          failOrRetry(`device-code exchange exited ${code ?? 'signal ' + String(l2.signalCode)} — re-issuing a fresh login page`)
+        })
+      }
+      let l1: ChildProcess
+      try {
+        l1 = spawn(cliPath, ['auth', 'login', '--domain', 'docs,drive,wiki', '--no-wait', '--json'], {
+          env: instanceCliEnv(home),
+          stdio: ['ignore', 'pipe', 'pipe'],
+        })
+      } catch {
+        return
+      }
+      session.attachTransientChild(l1)
+      l1.on('error', () => {})
+      const admitRoundChunk = (raw: string): void => {
+        if (session.finished) return
+        roundOut += raw
+        if (roundOut.length > 1024 * 1024) roundOut = roundOut.slice(-512 * 1024)
+        admitRoundUrl(extractVerificationUrl(roundOut))
+        if (!deviceCode) {
+          const envelope = parseFirstJsonObject(roundOut)
+          const candidate = envelope?.['device_code']
+          if (typeof candidate === 'string' && candidate.trim()) deviceCode = candidate.trim()
+        }
+      }
+      l1.stdout?.on('data', (chunk: Buffer) => admitRoundChunk(String(chunk)))
+      l1.stderr?.on('data', (chunk: Buffer) => {
+        // The real --json envelope rides stdout, but chatty stderr still
+        // gets the same tolerant scan (双流纪律).
+        admitRoundChunk(String(chunk))
       })
-    })
+      l1.on('close', (code) => {
+        if (session.finished) return
+        if (code !== 0) {
+          failOrRetry(`auth login --no-wait exited ${code ?? 'unknown'} — re-issuing a fresh login page`)
+          return
+        }
+        // L1 printed and exited; run the exchange for the user's grant.
+        startExchange()
+      })
+    }
+
+    if (stage === 'login') {
+      // No long-running stage child here — the login round owns the child
+      // lifecycle (L1 exits at once, L2 blocks for the user's grant).
+      runLoginRound()
+    } else {
+      let child: ChildProcess
+      try {
+        child = spawn(cliPath, ['config', 'init', '--new'], {
+          env: instanceCliEnv(home),
+          stdio: ['ignore', 'pipe', 'pipe'],
+        })
+      } catch (error) {
+        session.finish({
+          outcome: 'failed',
+          reason: 'spawn_failed',
+          message: error instanceof Error ? error.message : String(error),
+          durationMs: 0,
+        })
+        return
+      }
+      session.attachStageChild(child)
+
+      child.stdout?.on('data', (chunk: Buffer) => admitStreamChunk(chunk, 'stdout'))
+      child.stderr?.on('data', (chunk: Buffer) => admitStreamChunk(chunk, 'stderr'))
+
+      child.on('error', (error) => {
+        if (session.finished) return
+        session.finish({
+          outcome: 'failed',
+          reason: 'spawn_failed',
+          message: error instanceof Error ? error.message : String(error),
+          durationMs: (this.options.now?.() ?? Date.now()) - startedAt,
+        })
+      })
+
+      child.on('close', (code) => {
+        if (session.finished) return
+        if (code !== 0) {
+          // 看状态不看退出码: the real CLI may end the init stage WITHOUT a
+          // clean exit 0 after the app was actually created (a nonzero
+          // completion code, or the process getting SIGTERM'd by an app
+          // restart / external cleanup moments after the user clicked 创建).
+          // Trust the STATE: if the home now has a configured app (auth status
+          // is no longer not_configured), the create stage IS done — chain the
+          // user-scope login instead of failing a flow the user just half
+          // finished. Only a still-unconfigured home is a real failure.
+          console.error(
+            `[feishu-driver] config init exited ${code ?? 'signal ' + String(child.signalCode)} after ${Math.round(((this.options.now?.() ?? Date.now()) - startedAt))}ms; stderr tail: ${stderrBuffer.trim().slice(-400) || '(empty)'}`,
+          )
+          void (async () => {
+            try {
+              const probe = await this.runCliIn(home, ['auth', 'status', '--json'], session)
+              if (session.finished) return
+              const stillUnconfigured = /not_configured/.test(`${probe.stdout}\n${probe.stderr}`)
+              if (stillUnconfigured) {
+                session.finish({
+                  outcome: 'failed',
+                  reason: 'cli_exit',
+                  message: `config init exited ${code ?? 'unknown'}`,
+                  durationMs: (this.options.now?.() ?? Date.now()) - startedAt,
+                })
+                return
+              }
+              console.error('[feishu-driver] init closed without exit 0 but the app is configured — chaining auth login')
+              runLoginRound()
+            } catch {
+              // Probe infrastructure failure — fall back to the honest failure.
+              if (!session.finished) {
+                session.finish({
+                  outcome: 'failed',
+                  reason: 'cli_exit',
+                  message: `config init exited ${code ?? 'unknown'}`,
+                  durationMs: (this.options.now?.() ?? Date.now()) - startedAt,
+                })
+              }
+            }
+          })()
+          return
+        }
+        // POO-486 smoothness chain: app creation settled — fire the user-scope
+        // auth login page immediately (page 2 opens; the user never returns to
+        // Polo between the two steps).
+        runLoginRound()
+      })
+    }
 
     // Poll authorization status until connected / cancelled / deadline.
     while (!session.finished) {
@@ -357,6 +617,7 @@ export class FeishuConnectorDriver {
     }
   }
 
+
   private async pollAuthorizedSafe(
     session: FeishuConnectSessionImpl,
     accountId: string,
@@ -367,7 +628,7 @@ export class FeishuConnectorDriver {
       const result = await this.runCliIn(home, ['auth', 'status', '--json'], session)
       if (session.finished) return false
       if (!result.ok) return false
-      return parseAuthStatusAuthorized(result.stdout)
+      return parseAuthStatusAuthorized(`${result.stdout}\n${result.stderr}`)
     } catch {
       return false
     }
@@ -378,7 +639,7 @@ export class FeishuConnectorDriver {
     accountId: string,
     productSpaceId: string,
     args: string[],
-  ): Promise<{ ok: boolean; stdout: string }> {
+  ): Promise<{ ok: boolean; stdout: string; stderr: string }> {
     const home = this.instanceHomeDir(accountId, productSpaceId)
     mkdirSync(join(home, '.config'), { recursive: true, mode: 0o700 })
     return this.runCliIn(home, args)
@@ -388,31 +649,36 @@ export class FeishuConnectorDriver {
     home: string,
     args: string[],
     session?: FeishuConnectSessionImpl,
-  ): Promise<{ ok: boolean; stdout: string }> {
+  ): Promise<{ ok: boolean; stdout: string; stderr: string }> {
     const cliPath = this.resolveCliPath()
     return new Promise((resolve) => {
       let child: ChildProcess
       try {
         child = spawn(cliPath, args, { env: instanceCliEnv(home), stdio: ['ignore', 'pipe', 'pipe'] })
       } catch {
-        resolve({ ok: false, stdout: '' })
+        resolve({ ok: false, stdout: '', stderr: '' })
         return
       }
       if (session) session.attachTransientChild(child)
       let stdout = ''
+      let stderr = ''
       const timer = setTimeout(() => child.kill('SIGKILL'), CLI_RUN_TIMEOUT_MS)
       timer.unref?.()
       child.stdout?.on('data', (chunk: Buffer) => {
         stdout += String(chunk)
         if (stdout.length > 8 * 1024 * 1024) child.kill('SIGKILL')
       })
+      child.stderr?.on('data', (chunk: Buffer) => {
+        stderr += String(chunk)
+        if (stderr.length > 8 * 1024 * 1024) child.kill('SIGKILL')
+      })
       child.on('error', () => {
         clearTimeout(timer)
-        resolve({ ok: false, stdout })
+        resolve({ ok: false, stdout, stderr })
       })
       child.on('close', (code) => {
         clearTimeout(timer)
-        resolve({ ok: code === 0, stdout })
+        resolve({ ok: code === 0, stdout, stderr })
       })
     })
   }
@@ -447,8 +713,24 @@ class FeishuConnectSessionImpl {
     return this._finished
   }
 
+  /**
+   * The latest admitted authorization page URL (Today-pattern: a second
+   * connect click while the flow is live RE-OPENS this page in the auth
+   * window instead of erroring — the user may have closed the window by
+   * accident and must never lose a half-finished session to that).
+   */
+  private _lastVerificationUrl: string | null = null
+
+  noteVerificationUrl(url: string): void {
+    this._lastVerificationUrl = url
+  }
+
+  get lastVerificationUrl(): string | null {
+    return this._lastVerificationUrl
+  }
+
   /** Register the connect-flow child (the one that MUST die with the session). */
-  attachInitChild(child: ChildProcess): void {
+  attachStageChild(child: ChildProcess): void {
     this.initChild = child
   }
 
@@ -616,6 +898,14 @@ export function parseAuthStatusAuthorized(stdout: string): boolean {
   }
   const deep = findFirstField(parsed, ['authorized', 'logged_in', 'loggedIn', 'authenticated'], 0)
   if (typeof deep === 'boolean') return deep
+  // POO-486 acceptance pin: the REAL `auth status --json` envelope carries no
+  // authorized/logged_in booleans at all — the per-identity statuses are the
+  // truth. The card flips green only when the USER identity is ready (bot
+  // alone cannot read the user's docs), so check the identities block BEFORE
+  // the generic status-string scan (whose first hit is bot's 'ready').
+  const identities = (parsed as { identities?: { user?: { status?: unknown; available?: unknown } } }).identities
+  const userStatus = identities?.user?.status
+  if (userStatus === 'ready' || identities?.user?.available === true) return true
   const status = findFirstField(parsed, ['status', 'state'], 0)
   if (typeof status === 'string') {
     return ['authorized', 'authenticated', 'logged_in', 'connected'].includes(status)

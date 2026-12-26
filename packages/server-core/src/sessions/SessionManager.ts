@@ -2146,8 +2146,6 @@ export function computeFileEditAtEligibility(params: {
 export interface ConnectorFamilyEligibility {
   /** The Feishu trio (connector_feishu_search / fetch / put_to_library). */
   feishu: boolean
-  /** The U1 folder trio (connector_folder_read / search / put_to_library). */
-  folder: boolean
   /** The U3 DingTalk pair (connector_dingtalk_search / fetch). */
   dingtalk: boolean
   /** The U3 WeCom pair (connector_wecom_search / fetch). */
@@ -2167,8 +2165,8 @@ export interface ConnectorFamilyEligibility {
  *   drifted sessions fail closed;
  * - the family is armed ONLY when ITS connector is connected (the electron
  *   bridge answers from the connector store; a probe failure reads NOT
- *   connected — never fail open). The old ONE-flag form armed all ten tools
-   * whenever ANY family was connected, leaving never-connected connectors'
+ *   connected — never fail open). The old ONE-flag form armed every connector
+   * tool whenever ANY family was connected, leaving never-connected connectors'
  *   tools visible; visibility now follows the family. Each call still
  *   re-judges its own connector behind the facade.
  *
@@ -2184,8 +2182,6 @@ export function computeConnectorToolsEligibility(params: {
   activeProductSpaceId: string | null | undefined
   /** The electron bridge's Feishu connected verdict for this account+space. */
   feishuConnected: boolean
-  /** POO-486 U1: the bridge's any-folder-connected verdict (default false). */
-  folderConnected?: boolean
   /** POO-486 U3: the bridge's DingTalk connected verdict (default false). */
   dingtalkConnected?: boolean
   /** POO-486 U3: the bridge's WeCom connected verdict (default false). */
@@ -2198,7 +2194,6 @@ export function computeConnectorToolsEligibility(params: {
     && computeRequestUserInputEligibility(params.invocationSource, params.hidden, params.isMini, params.origin)
   return {
     feishu: matrix && params.feishuConnected,
-    folder: matrix && (params.folderConnected ?? false),
     dingtalk: matrix && (params.dingtalkConnected ?? false),
     wecom: matrix && (params.wecomConnected ?? false),
   }
@@ -16074,12 +16069,12 @@ export class SessionManager implements ISessionManager {
       if (agent.allowProjectContext !== allowProjectContextNow) {
         agent.allowProjectContext = allowProjectContextNow
       }
-      // POO-486 U2 + U1 + U3, review round P1-4: the connector tools ride the
+      // POO-486 U2 + U3, review round P1-4: the connector tools ride the
       // same per-turn matrix plus the PER-FAMILY connected verdicts for THIS
       // session's account+space (the electron bridge; a missing bridge or
       // empty scope reads NOT connected). One visibility flag PER FAMILY —
-      // Feishu / folders / DingTalk / WeCom arm independently, so a
-      // never-connected connector's tools are never visible.
+      // Feishu / DingTalk / WeCom arm independently, so a never-connected
+      // connector's tools are never visible.
       const connectorScope = {
         accountId: managed.accountId ?? getRuntimeActiveProductSpaceScope()?.accountId ?? '',
         productSpaceId: managed.productSpaceId ?? '',
@@ -16094,9 +16089,6 @@ export class SessionManager implements ISessionManager {
         feishuConnected: this.connectorToolsDataPlane !== null
           && !!managed.productSpaceId
           && this.connectorToolsDataPlane.feishuConnected(connectorScope),
-        folderConnected: this.connectorToolsDataPlane !== null
-          && !!managed.productSpaceId
-          && this.connectorToolsDataPlane.folderConnected(connectorScope),
         dingtalkConnected: this.connectorToolsDataPlane !== null
           && !!managed.productSpaceId
           && this.connectorToolsDataPlane.dingtalkConnected(connectorScope),
@@ -16106,9 +16098,6 @@ export class SessionManager implements ISessionManager {
       })
       if (agent.allowFeishuConnectorTools !== connectorEligibility.feishu) {
         agent.allowFeishuConnectorTools = connectorEligibility.feishu
-      }
-      if (agent.allowFolderConnectorTools !== connectorEligibility.folder) {
-        agent.allowFolderConnectorTools = connectorEligibility.folder
       }
       if (agent.allowDingtalkConnectorTools !== connectorEligibility.dingtalk) {
         agent.allowDingtalkConnectorTools = connectorEligibility.dingtalk

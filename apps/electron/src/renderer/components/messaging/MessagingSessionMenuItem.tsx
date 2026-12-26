@@ -69,6 +69,10 @@ export function useMessagingConnect({
       if (!isConnected) {
         if (platform === 'whatsapp') {
           setMessagingDialog({ kind: 'wa_connect', continueToPairingSessionId: sessionId })
+        } else if (platform === 'wechat') {
+          // POO-486: WeChat connects through the CONNECTOR market (the
+          // ClawBot QR pairing), not Settings — point the user there.
+          toast.info(t('toast.wechatNotConfiguredOpenConnector'))
         } else if (onTelegramNotConfigured) {
           onTelegramNotConfigured()
         } else {
@@ -135,6 +139,12 @@ export function MessagingSessionMenuItem(props: MessagingSessionMenuItemProps) {
         </MenuItem>
         <MenuItem onClick={() => handleConnectMessaging('lark')}>
           <span>Lark / Feishu</span>
+        </MenuItem>
+        {/* POO-486: WeChat rides the connector market's ClawBot pairing —
+            pairing codes were already supported backend-side (registry +
+            /pair from WeChat); only this menu entry was missing. */}
+        <MenuItem onClick={() => handleConnectMessaging('wechat')}>
+          <span>WeChat / 微信</span>
         </MenuItem>
       </SubContent>
     </Sub>

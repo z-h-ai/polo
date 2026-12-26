@@ -1792,6 +1792,15 @@ export function HomePage({ onEnterProject }: {
   // independent of the catalog phases, so it is read straight from the tab
   // shell exactly like the former standalone section did.
   const { installedApps, openApp, removeApp } = useTabShell()
+  // POO-486 acceptance seam (DEV BUILDS ONLY): the walkthrough drives the
+  // connector market through the REAL openApp delegation while the production
+  // home entry placement is still being decided. Packaged builds never get
+  // the window handle (import.meta.env.DEV guard, mirrors SurfaceLeaveDismiss).
+  useEffect(() => {
+    if (!import.meta.env.DEV) return
+    ;(window as unknown as Record<string, unknown>).__poo486OpenConnector = () => openApp(CONNECTOR_APP_DEFINITION)
+    return () => { delete (window as unknown as Record<string, unknown>).__poo486OpenConnector }
+  }, [openApp])
   const localApps = useMemo(() => selectPinnedCanvasApps(installedApps), [installedApps])
   // POO-340 review: non-empty ⇒ the merged grid renders REGARDLESS of the
   // space list's phase — the loading / failure faces below describe the
@@ -3125,7 +3134,14 @@ export function HomePage({ onEnterProject }: {
       are never painted as 「还没有应用」 (P4). */}
       {!appsDirectoryExpanded && directoryPhaseFace}
 
-      {(catalog.productSpace || hasAnyAppsForStrip) && !appsDirectoryExpanded && !directoryPhaseFace && (
+      {/* POO-486: with the connector tile living permanently at the strip's
+      head the section ALWAYS has content — the former
+      (catalog.productSpace || hasAnyAppsForStrip) gate would erase the
+      builtin's open door for a zero-app user (the exact「先把资料搬进来才能
+      用」anti-pattern the interviews flagged), so the gate collapses to the
+      expanded/phase conditions alone. The loading / load-failed phase faces
+      still suppress the strip — those states keep their own honest face. */}
+      {!appsDirectoryExpanded && !directoryPhaseFace && (
         <section className="mb-[36px]" data-testid="home-apps-strip">
           <div className="mb-[16px] flex flex-wrap items-center justify-between gap-[12px]">
             <h2

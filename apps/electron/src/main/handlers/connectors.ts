@@ -3,19 +3,17 @@ import type { RpcServer } from '@polo-ai/server-core/transport'
 import { pushTyped } from '@polo-ai/server-core/transport'
 // Catalog guards come from the renderer-safe barrel; the node-only instance
 // storage rides its own subpath (never pulled into the renderer bundle).
-import { getConnectorCatalogEntry, isConnectorId, isFolderConnectorId, type ConnectionInstance, type ConnectorConnectFailureReason, type ConnectorId } from '@polo-ai/shared/connectors'
+import { getConnectorCatalogEntry, isConnectorId, type ConnectionInstance, type ConnectorConnectFailureReason, type ConnectorId } from '@polo-ai/shared/connectors'
 import { readConnectorInstances, readConnectorSpaces, removeConnectorInstance, upsertConnectorInstance } from '@polo-ai/shared/connectors/storage'
 import { getCredentialManager } from '@polo-ai/shared/credentials'
 import { writeDiagEvent } from '@polo-ai/shared/diagnostics'
 import type { WechatEventSubscriber } from '@polo-ai/messaging-gateway'
 import { getDingtalkConnectorDriver } from '../connectors/dingtalk-data-plane'
 import type { DingtalkConnectSession } from '../connectors/dingtalk-driver'
-import { getFolderConnectorDriver } from '../connectors/folder-data-plane'
-import type { FolderConnectSession } from '../connectors/folder-driver'
 import { getFeishuConnectorDriver } from '../connectors/feishu-data-plane'
 import type { FeishuConnectSession } from '../connectors/feishu-driver'
 import { getWecomConnectorDriver } from '../connectors/wecom-data-plane'
-import { parseWecomCredentialValue, type WecomConnectSession, type WecomCredentials } from '../connectors/wecom-driver'
+import { parseWecomCredentialValue, type WecomConnectSession, type WecomCredentials, type WecomQrPairingSession } from '../connectors/wecom-driver'
 import type { HandlerDeps } from './handler-deps'
 import { deriveTrustedScopeTriple } from './tab-browser'
 
@@ -33,31 +31,23 @@ export interface ConnectorHandlerDeps {
 }
 
 /**
- * Optional CONNECT payload (POO-486 U1/U3): the folder-custom picked
- * directory, and the WeCom robot credentials the modal's Test→Save gate
- * hands over (saved main-side into the credential store; never logged).
+ * Optional CONNECT payload (POO-486 U3): the WeCom robot credentials the
+ * modal's Test→Save gate hands over (saved main-side into the credential
+ * store; never logged).
  */
 export interface ConnectorConnectOptions {
-  /** folder-custom only: the absolute directory the user picked in the dialog. */
-  folderPath?: string
   /** wecom only: the robot credentials to save before connecting. */
   wecomCredentials?: { botId: string; secret: string; docMcpUrl?: string }
 }
 
 /**
- * POO-486 U0/U1/U2/U3/U4 — connector instance handlers (LOCAL_ONLY, GUI group).
+ * POO-486 U0/U2/U3/U4 — connector instance handlers (LOCAL_ONLY, GUI group).
  *
  * Scope discipline is the tab-browser/payment one: the trusted
  * account+ProductSpace+Workspace triple is derived Main-side on EVERY call
  * (deriveTrustedScopeTriple); the renderer never names the scope. A signed-out
  * local-account window (null triple) has no connector store — GET answers an
  * empty list and CONNECT/DISCONNECT fail closed (CONNECTORS_SCOPE_REQUIRED).
- *
- * U1: the folder bundles run the REAL probe flow (a 10s reachability probe on
- * the mapped directory — macOS puts up the TCC dialog on the first access)
- * — see ../connectors/folder-driver. A failure (user_denied / timeout /
- * path_missing) returns the card to「未连接」and rides the CHANGED push's
- * lastConnectFailure so the renderer can say WHY in one toast.
  *
  * U2/U3/U4: the Feishu, DingTalk, WeCom and WeChat bundles run their REAL
  * flows through their drivers (../connectors/*-driver.ts).
@@ -72,9 +62,6 @@ export interface ConnectorConnectOptions {
 
 /** Live Feishu device-code sessions, keyed like the instances they flip. */
 const pendingFeishuSessions = new Map<string, FeishuConnectSession>()
-
-/** Live folder probe sessions, keyed like the instances they flip. */
-const pendingFolderSessions = new Map<string, FolderConnectSession>()
 
 /** POO-486 U3: live DingTalk device-code sessions, keyed like the instances. */
 const pendingDingtalkSessions = new Map<string, DingtalkConnectSession>()
@@ -104,9 +91,14 @@ function wechatFailureReason(reason: string): ConnectorConnectFailureReason {
 
 function clearPendingConnect(key: string): void {
   pendingFeishuSessions.get(key)?.cancel()
-  pendingFolderSessions.get(key)?.cancel()
   pendingDingtalkSessions.get(key)?.cancel()
   pendingWecomSessions.get(key)?.cancel()
+  // POO-486 真机重设计: the WeCom QR pairing session rides the same key —
+  // a disconnect during pairing cancels the wizard poll too.
+  const parts = key.split('::')
+  if (parts.length === 3 && parts[2] === 'wecom') {
+    getWecomConnectorDriver().cancelQrPairing(parts[0], parts[1])
+  }
 }
 
 /**
@@ -117,13 +109,12 @@ function clearPendingConnect(key: string): void {
  */
 export function cancelAllConnectorSessions(): void {
   for (const session of pendingFeishuSessions.values()) session.cancel()
-  for (const session of pendingFolderSessions.values()) session.cancel()
   for (const session of pendingDingtalkSessions.values()) session.cancel()
   for (const session of pendingWecomSessions.values()) session.cancel()
   pendingFeishuSessions.clear()
-  pendingFolderSessions.clear()
   pendingDingtalkSessions.clear()
   pendingWecomSessions.clear()
+  getWecomConnectorDriver().cancelAllQrPairings()
 }
 
 /**
@@ -373,33 +364,25 @@ export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHand
     const connectorId = rawConnectorId
     // Catalog proof (defense in depth — isConnectorId already implies this).
     if (!getConnectorCatalogEntry(connectorId)) throw new Error('CONNECTORS_ID_INVALID')
-    // POO-486 U1: only folder-custom carries a picked directory; a foreign
-    // shape fails closed (a non-string or empty path is no path at all).
     const options = (rawOptions && typeof rawOptions === 'object' ? rawOptions : {}) as ConnectorConnectOptions
-    const folderPath = options.folderPath
-    if (connectorId === 'folder-custom' && (typeof folderPath !== 'string' || folderPath.trim().length === 0)) {
-      throw new Error('CONNECTORS_FOLDER_PATH_REQUIRED')
-    }
-    // POO-486 U3: the WeCom connect FAILS CLOSED BEFORE the row flips — a
-    // credential-less connect (or a failed save) must never leave a stuck
-    // 'connecting' card. The modal's Test→Save gate hands the credentials
-    // over on the connect call (即测即存); they are persisted first.
-    if (connectorId === 'wecom') {
-      if (options.wecomCredentials) {
-        const credentials = parseWecomTestCredentials(options.wecomCredentials)
-        if (!credentials) throw new Error('CONNECTORS_WECOM_CREDENTIALS_INVALID')
-        try {
-          await getCredentialManager().set({
-            type: 'connector',
-            accountId: triple.accountId,
-            spaceId: triple.productSpaceId,
-            connectorId: 'wecom',
-          }, { value: JSON.stringify(credentials) })
-        } catch (error) {
-          throw new Error(error instanceof Error ? error.message : 'CONNECTORS_WECOM_CREDENTIALS_SAVE_FAILED')
-        }
+    // POO-486 U3 (真机重设计): the manual modal's Test→Save gate hands the
+    // credentials over on the connect call (即测即存) — persisted BEFORE the
+    // row flips, so a failed save can never leave a stuck 'connecting' card.
+    // A connect WITHOUT credentials no longer fails closed: the QR pairing
+    // session (the official「扫码接入智能机器人」channel) runs instead.
+    if (connectorId === 'wecom' && options.wecomCredentials) {
+      const credentials = parseWecomTestCredentials(options.wecomCredentials)
+      if (!credentials) throw new Error('CONNECTORS_WECOM_CREDENTIALS_INVALID')
+      try {
+        await getCredentialManager().set({
+          type: 'connector',
+          accountId: triple.accountId,
+          spaceId: triple.productSpaceId,
+          connectorId: 'wecom',
+        }, { value: JSON.stringify(credentials) })
+      } catch (error) {
+        throw new Error(error instanceof Error ? error.message : 'CONNECTORS_WECOM_CREDENTIALS_SAVE_FAILED')
       }
-      await requireWecomCredentials(triple.accountId, triple.productSpaceId)
     }
     // POO-486 U4: the WeChat channel runs in the workspace messaging
     // gateway — without it (headless/test hosts) the connect fails closed
@@ -451,13 +434,29 @@ export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHand
       // POO-486 U2: the REAL device-code flow. The session whitelist lives in
       // the driver (one live session per instance); a second click on the
       // card while one is running fails closed BEFORE the row flips.
+      const feishuDriver = getFeishuConnectorDriver()
+      if (feishuDriver.hasActiveSession(triple.accountId, triple.productSpaceId)) {
+        // Today-pattern re-open (POO-486 真机打磨): the auth window may have
+        // been closed by accident mid-flow — a second connect click on a
+        // LIVE session re-opens the SAME authorization page instead of
+        // erroring; the session, its CLI and the row all stay untouched.
+        const url = feishuDriver.lastVerificationUrl(triple.accountId, triple.productSpaceId)
+        // No URL yet (the flow is still probing/starting) — nothing to
+        // re-open; return the live row gracefully instead of an error.
+        if (url) {
+          const wm = deps.windowManager
+          if (typeof wm?.openConnectorAuthWindow === 'function') wm.openConnectorAuthWindow(url, 'feishu')
+          else wm?.openExternalUrl(url, 'connector-feishu')
+        }
+        return readConnectorInstances(triple.accountId, triple.productSpaceId).find(row => row.connectorId === 'feishu') ?? null
+      }
       const session = startFeishuSession(deps, triple.accountId, triple.productSpaceId)
       instances = upsertConnectorInstance(triple.accountId, triple.productSpaceId, {
         connectorId,
         status: 'connecting',
       })
       pushInstancesChanged(server, triple.accountId, triple.productSpaceId, instances)
-      wireFeishuOutcome(server, triple.accountId, triple.productSpaceId, session)
+      wireFeishuOutcome(deps, server, triple.accountId, triple.productSpaceId, session)
     } else if (connectorId === 'dingtalk') {
       // POO-486 U3: the REAL dws device-code flow (admin-approval aware).
       // The row flips FIRST (P1-5's sanctioned alternative: catch → remove +
@@ -465,6 +464,18 @@ export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHand
       // created before the flip could have its「等待管理员确认」marker
       // overwritten by this plain 'connecting' upsert. A synchronous driver
       // failure removes the row again; no stuck spinner either way.
+      const dingtalkDriver = getDingtalkConnectorDriver()
+      if (dingtalkDriver.hasActiveSession(triple.accountId, triple.productSpaceId)) {
+        // Today-pattern re-open (same discipline as the Feishu branch).
+        const url = dingtalkDriver.lastVerificationUrl(triple.accountId, triple.productSpaceId)
+        // Same graceful path as the Feishu branch above.
+        if (url) {
+          const wm = deps.windowManager
+          if (typeof wm?.openConnectorAuthWindow === 'function') wm.openConnectorAuthWindow(url, 'dingtalk')
+          else wm?.openExternalUrl(url, 'connector-dingtalk')
+        }
+        return readConnectorInstances(triple.accountId, triple.productSpaceId).find(row => row.connectorId === 'dingtalk') ?? null
+      }
       instances = upsertConnectorInstance(triple.accountId, triple.productSpaceId, {
         connectorId,
         status: 'connecting',
@@ -478,22 +489,41 @@ export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHand
         pushInstancesChanged(server, triple.accountId, triple.productSpaceId, rows)
         throw error
       }
-      wireDingtalkOutcome(server, triple.accountId, triple.productSpaceId, session)
+      wireDingtalkOutcome(deps, server, triple.accountId, triple.productSpaceId, session)
     } else if (connectorId === 'wecom') {
-      // POO-486 U3: the REAL robot long connection — credentials and the
-      // driver session are both secured BEFORE the row flips (P1-5).
-      instances = await beginWecomConnect(server, triple.accountId, triple.productSpaceId)
-    } else if (isFolderConnectorId(connectorId)) {
-      // POO-486 U1: the REAL probe flow (10s budget; macOS TCC dialog) —
-      // the probe starts before the flip (P1-5; the driver's own
-      // path-resolution failure settles the session, never the row).
-      const session = getFolderConnectorDriver().startConnect(triple.accountId, triple.productSpaceId, connectorId, folderPath)
+      // POO-486 U3 (真机重设计 — the Today pattern): saved credentials mean
+      // RECONNECT — the long connection starts directly, no scan. No
+      // credentials means the QR pairing session (the official「扫码接入
+      // 智能机器人」open channel): the wizard page opens in Polo's window,
+      // the user scans → 一键创建 → whole-capability grant on their phone,
+      // and the poll hands back the BotID+Secret which get stored and feed
+      // the same long connection. The manual modal stays as the card's
+      // secondary entry (已有机器人的用户).
+      const wecomDriver = getWecomConnectorDriver()
+      if (wecomDriver.hasActiveQrPairing(triple.accountId, triple.productSpaceId)) {
+        // Second click while the wizard is live — the window is already
+        // open; return the live row gracefully.
+        return readConnectorInstances(triple.accountId, triple.productSpaceId).find(row => row.connectorId === 'wecom') ?? null
+      }
+      const saved = await readStoredWecomCredentials(triple.accountId, triple.productSpaceId)
+      if (saved) {
+        instances = await beginWecomConnect(server, triple.accountId, triple.productSpaceId)
+        return instances.find(row => row.connectorId === connectorId) ?? null
+      }
+      const qrSession = wecomDriver.startQrPairing(triple.accountId, triple.productSpaceId, {
+        onVerificationUrl: (url) => {
+          const wm = deps.windowManager
+          if (typeof wm?.openConnectorAuthWindow === 'function') wm.openConnectorAuthWindow(url, 'wecom')
+          else wm?.openExternalUrl(url, 'connector-wecom')
+        },
+      })
+      wireWecomQrOutcome(deps, server, triple.accountId, triple.productSpaceId, qrSession)
       instances = upsertConnectorInstance(triple.accountId, triple.productSpaceId, {
         connectorId,
         status: 'connecting',
       })
       pushInstancesChanged(server, triple.accountId, triple.productSpaceId, instances)
-      wireFolderOutcome(server, triple.accountId, triple.productSpaceId, connectorId, session)
+      return instances.find(row => row.connectorId === connectorId) ?? null
     } else {
       // Unreachable: every catalog connector has a real flow above and the
       // id+catalog guards closed the rest. Kept as a typed exhaustiveness
@@ -568,9 +598,6 @@ export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHand
       }
       wechatWorkspaceSpaces.delete(triple.workspaceId)
     }
-    // Folders (U1): 断开 = 清状态 only — the session cancels above, the row
-    // (and with it folder-custom's stored path) drops below; the USER'S files
-    // are never touched.
     const instances = removeConnectorInstance(triple.accountId, triple.productSpaceId, rawConnectorId)
     pushInstancesChanged(server, triple.accountId, triple.productSpaceId, instances)
   })
@@ -598,7 +625,14 @@ function parseWecomTestCredentials(raw: unknown): WecomCredentials | null {
 }
 
 /** Fail the CONNECT before the row flips when no valid credential is saved. */
-async function requireWecomCredentials(accountId: string, productSpaceId: string): Promise<void> {
+/**
+ * The stored WeCom credentials (null when none / unreadable / shapeless).
+ * Used to decide reconnect-without-scan vs the QR pairing session.
+ */
+async function readStoredWecomCredentials(
+  accountId: string,
+  productSpaceId: string,
+): Promise<WecomCredentials | null> {
   try {
     const stored = await getCredentialManager().get({
       type: 'connector',
@@ -606,11 +640,109 @@ async function requireWecomCredentials(accountId: string, productSpaceId: string
       spaceId: productSpaceId,
       connectorId: 'wecom',
     })
-    if (stored?.value && parseWecomCredentialValue(stored.value)) return
+    return stored?.value ? parseWecomCredentialValue(stored.value) : null
   } catch {
-    // Fall through to the explicit failure below.
+    return null
   }
-  throw new Error('CONNECTORS_WECOM_CREDENTIALS_REQUIRED')
+}
+
+/**
+ * POO-486 U3 (真机重设计) — the WeCom QR pairing outcome wiring. The session
+ * is created BEFORE the row flips (P1-5); outcomes drive the rows:
+ * - connected → credentials stored (Secret rides ONLY this once) → the
+ *   existing long-connection flow starts (beginWecomConnect) → the poll
+ *   flips the card green;
+ * - credential-save failure / long-connection start failure → back to
+ *   未连接 with the honest reason family;
+ * - cancelled (a disconnect during pairing) → the disconnect owns the row;
+ * - failed (the 5-minute window lapsed without a grant) → back to 未连接.
+ * The wizard window closes on every settle path.
+ */
+function wireWecomQrOutcome(
+  deps: ConnectorHandlerDeps,
+  server: RpcServer,
+  accountId: string,
+  productSpaceId: string,
+  session: WecomQrPairingSession,
+): void {
+  writeDiagEvent({ event: 'connector_connect_started', connector: 'wecom' })
+  void session.done
+    .then(async (outcome) => {
+      if (outcome.outcome === 'connected') {
+        try {
+          await getCredentialManager().set({
+            type: 'connector',
+            accountId,
+            spaceId: productSpaceId,
+            connectorId: 'wecom',
+          }, { value: JSON.stringify(outcome.credentials) })
+        } catch (error) {
+          try {
+            const rows = removeConnectorInstance(accountId, productSpaceId, 'wecom')
+            pushInstancesChanged(server, accountId, productSpaceId, rows, {
+              connectorId: 'wecom',
+              reason: 'network_error',
+            })
+          } catch {
+            // Same store-vanished tolerance as every other path.
+          }
+          writeDiagEvent({
+            event: 'connector_connect_finished',
+            connector: 'wecom',
+            ok: false,
+            reason: error instanceof Error ? error.message : 'credential save failed',
+          })
+          return
+        }
+        try {
+          await beginWecomConnect(server, accountId, productSpaceId)
+        } catch (error) {
+          try {
+            const rows = removeConnectorInstance(accountId, productSpaceId, 'wecom')
+            pushInstancesChanged(server, accountId, productSpaceId, rows, {
+              connectorId: 'wecom',
+              reason: 'network_error',
+            })
+          } catch {
+            // Same store-vanished tolerance as above.
+          }
+          writeDiagEvent({
+            event: 'connector_connect_finished',
+            connector: 'wecom',
+            ok: false,
+            reason: error instanceof Error ? error.message : 'wecom connect failed',
+          })
+        }
+        return
+      }
+      if (outcome.outcome === 'cancelled') {
+        // The disconnect owns the row/push — nothing to add here.
+        return
+      }
+      try {
+        const rows = removeConnectorInstance(accountId, productSpaceId, 'wecom')
+        pushInstancesChanged(server, accountId, productSpaceId, rows, {
+          connectorId: 'wecom',
+          reason: outcome.reason,
+        })
+      } catch {
+        // Same store-vanished tolerance as above.
+      }
+      writeDiagEvent({
+        event: 'connector_connect_finished',
+        connector: 'wecom',
+        ok: false,
+        reason: outcome.reason,
+        durationMs: outcome.durationMs,
+      })
+    })
+    .finally(() => {
+      // The wizard window's job is done (green / cancelled / failed) —
+      // close it (the Today auto-close behavior).
+      if (typeof deps.windowManager?.closeConnectorAuthWindow === 'function') {
+        deps.windowManager.closeConnectorAuthWindow('wecom')
+      }
+    })
 }
 
 /**
@@ -633,9 +765,12 @@ function startFeishuSession(
 ): FeishuConnectSession {
   const session = getFeishuConnectorDriver().startConnect(accountId, productSpaceId, {
     onVerificationUrl: (url) => {
-      // The authorization page opens in the SYSTEM BROWSER through the
-      // window-manager funnel (same classification as renderer opens).
-      deps.windowManager?.openExternalUrl(url, 'connector-feishu')
+      // The pairing page opens in Polo's OWN dedicated auth window (the
+      // Today pattern — 独立小窗、连上自动关), never the user's browser.
+      // Older windowManager doubles (tests) only know openExternalUrl.
+      const wm = deps.windowManager
+      if (typeof wm?.openConnectorAuthWindow === 'function') wm.openConnectorAuthWindow(url, 'feishu')
+      else wm?.openExternalUrl(url, 'connector-feishu')
     },
   })
   pendingFeishuSessions.set(`${accountId}::${productSpaceId}::feishu`, session)
@@ -644,6 +779,7 @@ function startFeishuSession(
 }
 
 function wireFeishuOutcome(
+  deps: ConnectorHandlerDeps,
   server: RpcServer,
   accountId: string,
   productSpaceId: string,
@@ -691,74 +827,11 @@ function wireFeishuOutcome(
     })
     .finally(() => {
       pendingFeishuSessions.delete(`${accountId}::${productSpaceId}::feishu`)
-    })
-}
-
-/**
- * POO-486 U1 — the folder probe connect outcome wiring (the session itself
- * is created in the CONNECT handler BEFORE the row flips, P1-5). The card
- * sits on 'connecting' while the driver runs the 10s reachability probe
- * (macOS puts up the TCC dialog on the first access); outcomes drive the rows:
- * - connected → upsert 'connected' with the root path (folder-custom's
- *   user-chosen directory persists on the row; fixed folders re-derive
- *   theirs from the OS on every use) — 卡片翻绿;
- * - user_denied / timeout / path_missing → back to 未连接 (row removed);
- *   the reason rides the CHANGED push's lastConnectFailure for the one
- *   renderer toast, and the diag record keeps the same family;
- * - cancelled (a disconnect during the probe) → nothing: the disconnect
- *   already removed the row and pushed.
- * Analytics (开始/完成/时长) ride the diag log — counts and codes only.
- */
-function wireFolderOutcome(
-  server: RpcServer,
-  accountId: string,
-  productSpaceId: string,
-  connectorId: Extract<ConnectorId, 'folder-downloads' | 'folder-desktop' | 'folder-documents' | 'folder-custom'>,
-  session: FolderConnectSession,
-): void {
-  pendingFolderSessions.set(`${accountId}::${productSpaceId}::${connectorId}`, session)
-  writeDiagEvent({ event: 'connector_connect_started', connector: connectorId })
-  void session.done
-    .then((outcome) => {
-      if (outcome.outcome === 'connected') {
-        try {
-          const instances = upsertConnectorInstance(accountId, productSpaceId, {
-            connectorId,
-            status: 'connected',
-            connectedAt: new Date().toISOString(),
-            path: outcome.rootPath,
-          })
-          pushInstancesChanged(server, accountId, productSpaceId, instances)
-        } catch {
-          // The scope store vanished mid-connect (sandbox/tests) — the next
-          // GET re-syncs the renderer to the real state.
-        }
-        writeDiagEvent({ event: 'connector_connect_finished', connector: connectorId, ok: true, durationMs: outcome.durationMs })
-        return
+      // The connect session settled (green / cancelled / failed) — the auth
+      // window's job is done, close it (Today's auto-close behavior).
+      if (typeof deps.windowManager?.closeConnectorAuthWindow === 'function') {
+        deps.windowManager.closeConnectorAuthWindow('feishu')
       }
-      if (outcome.outcome === 'cancelled') {
-        // The disconnect owns the row/push — nothing to add here.
-        return
-      }
-      try {
-        const instances = removeConnectorInstance(accountId, productSpaceId, connectorId)
-        pushInstancesChanged(server, accountId, productSpaceId, instances, {
-          connectorId,
-          reason: outcome.reason,
-        })
-      } catch {
-        // Same store-vanished tolerance as above.
-      }
-      writeDiagEvent({
-        event: 'connector_connect_finished',
-        connector: connectorId,
-        ok: false,
-        reason: outcome.reason,
-        durationMs: outcome.durationMs,
-      })
-    })
-    .finally(() => {
-      pendingFolderSessions.delete(`${accountId}::${productSpaceId}::${connectorId}`)
     })
 }
 
@@ -786,9 +859,12 @@ function startDingtalkSession(
 ): DingtalkConnectSession {
   const session = getDingtalkConnectorDriver().startConnect(accountId, productSpaceId, {
     onVerificationUrl: (url) => {
-      // The device-code page opens in the SYSTEM BROWSER through the
-      // window-manager funnel (same classification as renderer opens).
-      deps.windowManager?.openExternalUrl(url, 'connector-dingtalk')
+      // The device-code page opens in Polo's OWN dedicated auth window (the
+      // Today pattern), never the user's browser. Older windowManager
+      // doubles (tests) only know openExternalUrl.
+      const wm = deps.windowManager
+      if (typeof wm?.openConnectorAuthWindow === 'function') wm.openConnectorAuthWindow(url, 'dingtalk')
+      else wm?.openExternalUrl(url, 'connector-dingtalk')
     },
     onAdminPending: () => {
       // Mirror the stall into the row so the card can show the wait line.
@@ -811,6 +887,7 @@ function startDingtalkSession(
 }
 
 function wireDingtalkOutcome(
+  deps: ConnectorHandlerDeps,
   server: RpcServer,
   accountId: string,
   productSpaceId: string,
@@ -864,6 +941,12 @@ function wireDingtalkOutcome(
     })
     .finally(() => {
       pendingDingtalkSessions.delete(`${accountId}::${productSpaceId}::dingtalk`)
+      // Session settled (green / cancelled / admin-stall death) — close the
+      // auth window. The admin-pending stall keeps the SESSION alive (and
+      // the window open) until it resolves or the deadline hits.
+      if (typeof deps.windowManager?.closeConnectorAuthWindow === 'function') {
+        deps.windowManager.closeConnectorAuthWindow('dingtalk')
+      }
     })
 }
 

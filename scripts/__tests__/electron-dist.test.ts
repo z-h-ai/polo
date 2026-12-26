@@ -1,11 +1,12 @@
 import { describe, expect, it } from 'bun:test'
 import { createRequire } from 'node:module'
-import { copyFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import {
   applyDragFallbackDmgConfig,
+  assertConnectorRuntimeArtifacts,
   runElectronDist,
   usesDragFallbackDmgLayout,
   writeDragFallbackBuilderConfig,
@@ -46,6 +47,9 @@ describe('target-aware Electron release entry', () => {
     }
 
     await runElectronDist(options, {
+      ensureConnectorRuntime: async (runtime) => {
+        calls.push(`connector-runtime:${runtime.platform}-${runtime.arch}`)
+      },
       prepareRuntime: async (runtime) => {
         calls.push(`prepare:${runtime.platform}-${runtime.arch}`)
       },
@@ -68,6 +72,7 @@ describe('target-aware Electron release entry', () => {
     })
 
     expect(calls).toEqual([
+      `connector-runtime:${options.platform}-${options.arch}`,
       `prepare:${options.platform}-${options.arch}`,
       'build',
       'helpers',
@@ -79,6 +84,7 @@ describe('target-aware Electron release entry', () => {
   it('refuses a non-native release target before mutating runtime state', async () => {
     const foreignPlatform = process.platform === 'darwin' ? 'linux' : 'darwin'
     let prepared = false
+    let connectorRuntimeEnsured = false
 
     await expect(runElectronDist({
       platform: foreignPlatform,
@@ -87,6 +93,9 @@ describe('target-aware Electron release entry', () => {
       rootDir: '/fixture/root',
       electronDir: '/fixture/root/apps/electron',
     }, {
+      ensureConnectorRuntime: async () => {
+        connectorRuntimeEnsured = true
+      },
       prepareRuntime: async () => {
         prepared = true
       },
@@ -96,6 +105,7 @@ describe('target-aware Electron release entry', () => {
       finalizeArtifacts: async () => {},
     })).rejects.toThrow('must run on its native platform')
     expect(prepared).toBe(false)
+    expect(connectorRuntimeEnsured).toBe(false)
   })
 })
 
@@ -170,5 +180,135 @@ describe('drag-to-install DMG fallback layout (POO-485)', () => {
     } finally {
       rmSync(electronDir, { recursive: true, force: true })
     }
+  })
+})
+
+describe('connector runtime packaging gate (POO-486)', () => {
+  const platform = process.platform as Platform
+  const arch: Arch = process.arch === 'arm64' ? 'arm64' : 'x64'
+
+  function writeBundledClis(
+    electronDir: string,
+    platformKey: string,
+    binaryNames: string[],
+  ): void {
+    const binDir = join(electronDir, 'resources', 'bin', platformKey)
+    mkdirSync(binDir, { recursive: true })
+    for (const binaryName of binaryNames) writeFileSync(join(binDir, binaryName), '#!/bin/sh\n')
+  }
+
+  function writeWorkerBundles(
+    rootDir: string,
+    workers: Array<'messaging-whatsapp-worker' | 'messaging-wechat-worker'>,
+  ): void {
+    for (const worker of workers) {
+      const distDir = join(rootDir, 'packages', worker, 'dist')
+      mkdirSync(distDir, { recursive: true })
+      writeFileSync(join(distDir, 'worker.cjs'), 'module.exports = {};\n')
+    }
+  }
+
+  function gateOptions(overrides: Partial<ElectronDistOptions> = {}): ElectronDistOptions {
+    return {
+      platform,
+      arch,
+      dev: false,
+      rootDir: '/fixture/root',
+      electronDir: '/fixture/root/apps/electron',
+      ...overrides,
+    }
+  }
+
+  function writeAllGateArtifacts(rootDir: string, electronDir: string): void {
+    writeBundledClis(electronDir, `${platform}-${arch}`, [
+      platform === 'win32' ? 'lark-cli.exe' : 'lark-cli',
+      platform === 'win32' ? 'dws.exe' : 'dws',
+    ])
+    writeWorkerBundles(rootDir, ['messaging-whatsapp-worker', 'messaging-wechat-worker'])
+  }
+
+  it('passes when the pinned connector CLIs and both worker bundles exist', () => {
+    const rootDir = mkdtempSync(join(tmpdir(), 'polo-gate-pass-'))
+    const electronDir = join(rootDir, 'apps', 'electron')
+    try {
+      writeAllGateArtifacts(rootDir, electronDir)
+      expect(() => assertConnectorRuntimeArtifacts(gateOptions({ rootDir, electronDir }))).not.toThrow()
+    } finally {
+      rmSync(rootDir, { recursive: true, force: true })
+    }
+  })
+
+  it('throws naming the missing artifact instead of silently packaging a broken app', () => {
+    const cases: Array<{
+      skip: 'lark' | 'dws' | 'waWorker' | 'wechatWorker'
+      expected: string
+    }> = [
+      { skip: 'lark', expected: platform === 'win32' ? 'lark-cli.exe' : 'bundled lark-cli' },
+      { skip: 'dws', expected: platform === 'win32' ? 'dws.exe' : 'bundled dws' },
+      { skip: 'waWorker', expected: 'WhatsApp worker bundle' },
+      { skip: 'wechatWorker', expected: 'WeChat worker bundle' },
+    ]
+    for (const { skip, expected } of cases) {
+      const rootDir = mkdtempSync(join(tmpdir(), `polo-gate-missing-${skip}-`))
+      const electronDir = join(rootDir, 'apps', 'electron')
+      try {
+        if (skip !== 'lark') {
+          writeBundledClis(electronDir, `${platform}-${arch}`, [platform === 'win32' ? 'lark-cli.exe' : 'lark-cli'])
+        }
+        if (skip !== 'dws') {
+          writeBundledClis(electronDir, `${platform}-${arch}`, [platform === 'win32' ? 'dws.exe' : 'dws'])
+        }
+        if (skip !== 'waWorker') {
+          writeWorkerBundles(rootDir, ['messaging-whatsapp-worker'])
+        }
+        if (skip !== 'wechatWorker') {
+          writeWorkerBundles(rootDir, ['messaging-wechat-worker'])
+        }
+        expect(() => assertConnectorRuntimeArtifacts(gateOptions({ rootDir, electronDir })))
+          .toThrow(expected)
+        expect(() => assertConnectorRuntimeArtifacts(gateOptions({ rootDir, electronDir })))
+          .toThrow('Refusing to package')
+      } finally {
+        rmSync(rootDir, { recursive: true, force: true })
+      }
+    }
+  })
+
+  it('resolves the windows .exe binary names for the gated paths', () => {
+    const rootDir = mkdtempSync(join(tmpdir(), 'polo-gate-win32-'))
+    const electronDir = join(rootDir, 'apps', 'electron')
+    try {
+      writeWorkerBundles(rootDir, ['messaging-whatsapp-worker', 'messaging-wechat-worker'])
+      writeBundledClis(electronDir, 'win32-x64', ['dws.exe'])
+      const options = gateOptions({ rootDir, electronDir, platform: 'win32', arch: 'x64' })
+      expect(() => assertConnectorRuntimeArtifacts(options)).toThrow('lark-cli.exe')
+      writeBundledClis(electronDir, 'win32-x64', ['lark-cli.exe'])
+      expect(() => assertConnectorRuntimeArtifacts(options)).not.toThrow()
+    } finally {
+      rmSync(rootDir, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps the bootstrap ahead of the build and the gate inside packaging before electron-builder', () => {
+    const source = readFileSync(join(import.meta.dir, '..', 'electron-dist.ts'), 'utf8')
+    const ensureCall = source.indexOf('await dependencies.ensureConnectorRuntime(options, env)')
+    const prepareCall = source.indexOf('await dependencies.prepareRuntime(runtimeOptions)')
+    expect(ensureCall).toBeGreaterThan(-1)
+    expect(ensureCall).toBeLessThan(prepareCall)
+
+    const packageStart = source.indexOf('async package(options, env)')
+    const gateCall = source.indexOf('assertConnectorRuntimeArtifacts(options)', packageStart)
+    const builderCall = source.indexOf("'electron-builder'", packageStart)
+    expect(gateCall).toBeGreaterThan(-1)
+    expect(gateCall).toBeLessThan(builderCall)
+
+    // The default bootstrap mirrors the dev chain: pinned CLI downloads plus
+    // both worker builds the dev entry runs.
+    const ensureStart = source.indexOf('async ensureConnectorRuntime(options, env)')
+    const ensureBody = source.slice(ensureStart, source.indexOf('prepareRuntime: preparePlatformRuntime'))
+    expect(ensureBody).toContain('ensureBundledLarkCli(options.platform, options.arch, options.electronDir)')
+    expect(ensureBody).toContain('ensureBundledDwsCli(options.platform, options.arch, options.electronDir)')
+    expect(ensureBody).toContain("'run', 'scripts/build-wa-worker.ts'")
+    expect(ensureBody).toContain("'run', 'scripts/build-wechat-worker.ts'")
   })
 })

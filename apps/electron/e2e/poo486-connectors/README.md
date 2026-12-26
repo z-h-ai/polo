@@ -57,12 +57,12 @@ bun apps/electron/e2e/poo486-connectors/run.mjs
 
 | # | 驱动 | 断言（results.json 具名检查） |
 |---|---|---|
-| C1 | 生产入口（openAppTab 委派）打开连接器页签 | 页签条出现且激活、标题「连接器」；市场页标题「我需要了解你，才能帮助你」+ 副题 + 空间独立小字；8 张卡按目录序渲染且全 idle；飞书/钉钉/企微/微信卡名正确、钉钉管理员小字可见；底部隐私行渲染且可见（CONN-01） |
+| C1 | 生产入口（openAppTab 委派）打开连接器页签 | 页签条出现且激活、标题「连接器」；市场页标题「连上后，Polo 就能在这些地方帮你做事」+ 副题 + 空间独立小字；4 张卡按目录序渲染且全 idle；飞书/钉钉/企微/微信卡名正确、钉钉管理员小字可见；底部隐私行渲染且可见（CONN-01） |
 | C2 | 点飞书卡「+」（假 CLI waiting 态） | 卡翻「正在连接」稳定态（Spinner 文案 + P2 取消 X，P1-5 session-first 才翻行）；全程无中间页（页签集合不变、零 webview、零 shell:openUrl、零 openExternal——example.invalid 被授权 URL 白名单拒绝）；orchestrator 翻状态文件 → 驱动 2.5s 轮询 → 卡翻绿「已连接」（CONN-03）；存储行 connected；调用日志证明真驱动经接缝拉起假 CLI（`config init --new` + `auth status --json`）；隔离 HOME 标记落在 feishu-home/<实例键> |
 | C3 | 点钉钉卡「+」再点卡上取消 X | 卡到「正在连接」（假 dws staging 成功）→ 点 X → 回「+」；存储无行；dingtalk-home 烧掉（scorched earth）；调用日志含 `auth login --device` 与 `auth logout`（CONN-04 部分） |
 | C4 | 点微信卡「+」→ 模态 | 模态「连接微信」弹出，经 starting（等待授权中）到 show_qr（本地 QR token）；卡在模态后「正在连接」；关模态后卡**如实留在「正在连接」**（定案对齐 WhatsApp 对话框：关模态不中止流程，P2 的卡上 X 负责取消）→ 点 X → 回「+」；网关 double 收到 startWechatConnect(ws-a) 与 disconnectPlatform(ws-a, wechat)；存储无行；全程无中间页 |
 | C5 | 点已连接飞书卡（绿勾 = 断开连接） | 卡回「+」（CONN-12 部分）；存储无行；feishu-home 烧掉（令牌不残留） |
-| C6 | 第二次 Electron 启动（同 profile/config）+ main 末尾种子（飞书重连保持绿） | 连接器页签恢复到页签条（inactive、标题渲染期本地化）；存储仍读 feishu connected；boot sweep 未碰 connected 行；激活页签后市场渲染 8 卡、飞书卡绿、钉钉/微信/企微 idle；页签条无重复；零 openUrl/openExternal |
+| C6 | 第二次 Electron 启动（同 profile/config）+ main 末尾种子（飞书重连保持绿） | 连接器页签恢复到页签条（inactive、标题渲染期本地化）；存储仍读 feishu connected；boot sweep 未碰 connected 行；激活页签后市场渲染 4 卡、飞书卡绿、钉钉/微信/企微 idle；页签条无重复；零 openUrl/openExternal |
 
 ## 文件
 
@@ -85,8 +85,8 @@ bun apps/electron/e2e/poo486-connectors/run.mjs
 
 ## 红线与边界
 
-- 不真实触发 TCC 系统框：文件夹卡场景不进本 journey 自动部分（C1 只断言
-  文件夹卡渲染）。
+- 不真实触发 TCC 系统框：连接器市场现仅 4 张云卡（用户 12-23 拍板移除
+  本地文件夹连接器），无文件夹场景。
 - 不动生产语义：唯一生产代码改动是飞书驱动新增受守卫的 `POLO_TEST_LARK_CLI`
   测试接缝（打包产物强制随包路径，见
   `src/main/__tests__/feishu-connector-driver.test.ts` 的守卫单测）。

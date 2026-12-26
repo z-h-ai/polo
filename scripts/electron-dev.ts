@@ -7,7 +7,7 @@ import { spawn, type Subprocess } from "bun";
 import { existsSync, rmSync, cpSync, readFileSync, statSync, mkdirSync } from "fs";
 import { join, basename } from "path";
 import * as esbuild from "esbuild";
-import { downloadDwsCli, downloadLarkCli, downloadUv, type Platform, type Arch } from "./build/common";
+import { downloadUv, ensureBundledDwsCli, ensureBundledLarkCli, type Platform, type Arch } from "./build/common";
 
 import { piAgentServerBuildArgs } from "./build/pi-build-args.ts";
 
@@ -73,58 +73,15 @@ async function ensureBundledUvForCurrentPlatform(): Promise<void> {
   });
 }
 
-// POO-486 U2: the Feishu connector spawns the BUNDLED lark-cli — dev boots the
-// same pinned binary the packaged app ships (self-contained, ~47MB, cached).
-async function ensureBundledLarkCliForCurrentPlatform(): Promise<void> {
-  const platform = resolveBuildPlatform();
-  const arch = resolveBuildArch();
-  const platformKey = `${platform}-${arch}`;
-  const cliBinary = platform === "win32" ? "lark-cli.exe" : "lark-cli";
-  const cliPath = join(ELECTRON_DIR, "resources", "bin", platformKey, cliBinary);
+// POO-486 U2/U3: dev boots the same pinned lark-cli/dws binaries the packaged
+// app ships (self-contained, cached) — the ensure logic is SHARED with the
+// release packaging entry via scripts/build/common.ts so a packaging run can
+// never skip the bootstrap the dev chain performs.
+const ensureBundledLarkCliForCurrentPlatform = () =>
+  ensureBundledLarkCli(resolveBuildPlatform(), resolveBuildArch(), ELECTRON_DIR);
 
-  if (existsSync(cliPath)) {
-    console.log(`✅ Bundled lark-cli present: ${cliPath}`);
-    return;
-  }
-
-  console.log(`⬇️  Bundled lark-cli missing, bootstrapping ${platformKey}...`);
-  await downloadLarkCli({
-    platform,
-    arch,
-    upload: false,
-    uploadLatest: false,
-    uploadScript: false,
-    rootDir: ROOT_DIR,
-    electronDir: ELECTRON_DIR,
-  });
-}
-
-// POO-486 U3: the DingTalk connector spawns the BUNDLED dws CLI — dev boots
-// the same pinned binary the packaged app ships (npm tarball carries every
-// platform archive; ~20MB per platform, cached).
-async function ensureBundledDwsCliForCurrentPlatform(): Promise<void> {
-  const platform = resolveBuildPlatform();
-  const arch = resolveBuildArch();
-  const platformKey = `${platform}-${arch}`;
-  const cliBinary = platform === "win32" ? "dws.exe" : "dws";
-  const cliPath = join(ELECTRON_DIR, "resources", "bin", platformKey, cliBinary);
-
-  if (existsSync(cliPath)) {
-    console.log(`✅ Bundled dws present: ${cliPath}`);
-    return;
-  }
-
-  console.log(`⬇️  Bundled dws missing, bootstrapping ${platformKey}...`);
-  await downloadDwsCli({
-    platform,
-    arch,
-    upload: false,
-    uploadLatest: false,
-    uploadScript: false,
-    rootDir: ROOT_DIR,
-    electronDir: ELECTRON_DIR,
-  });
-}
+const ensureBundledDwsCliForCurrentPlatform = () =>
+  ensureBundledDwsCli(resolveBuildPlatform(), resolveBuildArch(), ELECTRON_DIR);
 
 // Multi-instance detection (matches detect-instance.sh logic)
 // Detects instance number from folder name suffix (e.g., polo-ai-1 → instance 1)

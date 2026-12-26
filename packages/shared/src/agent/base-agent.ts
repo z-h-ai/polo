@@ -363,14 +363,13 @@ export abstract class BaseAgent implements AgentBackend {
   allowProjectContext = false;
   /**
    * POO-486 P1-4: per-turn capability flags, ONE PER CONNECTOR FAMILY: the
-   * Feishu trio / folder trio / DingTalk pair / WeCom pair are visible only
-   * on turns whose session's CURRENT space has THAT family connected. Set by
-   * the SessionManager before each turn; every other turn fails closed.
+   * Feishu trio / DingTalk pair / WeCom pair are visible only on turns
+   * whose session's CURRENT space has THAT family connected. Set by the
+   * SessionManager before each turn; every other turn fails closed.
    * (Review round: the single allowConnectorTools flag left tools of
    * never-connected connectors visible — visibility now follows the family.)
    */
   allowFeishuConnectorTools = false;
-  allowFolderConnectorTools = false;
   allowDingtalkConnectorTools = false;
   allowWecomConnectorTools = false;
   /**

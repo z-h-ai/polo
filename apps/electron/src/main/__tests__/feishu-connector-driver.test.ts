@@ -10,7 +10,7 @@
  */
 
 import { describe, expect, test } from 'bun:test'
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -88,6 +88,19 @@ describe('parseAuthStatusAuthorized', () => {
   test('garbage answers false', () => {
     expect(parseAuthStatusAuthorized('not json at all')).toBe(false)
   })
+
+  // POO-486 acceptance pins of the REAL `auth status --json` envelope:
+  test('real envelope: bot ready + user missing stays false (bot alone cannot read docs)', () => {
+    expect(parseAuthStatusAuthorized(
+      '{"appId":"cli_fake","identities":{"bot":{"status":"ready","available":true},"user":{"status":"missing","available":false}},"identity":"bot"}',
+    )).toBe(false)
+  })
+
+  test('real envelope: user identity ready flips connected', () => {
+    expect(parseAuthStatusAuthorized(
+      '{"appId":"cli_fake","identities":{"bot":{"status":"ready","available":true},"user":{"status":"ready","available":true}},"identity":"user"}',
+    )).toBe(true)
+  })
 })
 
 describe('parseSearchEnvelope', () => {
@@ -164,21 +177,33 @@ describe('isAllowedFeishuAuthUrl (P2 授权 URL 白名单)', () => {
 describe('FeishuConnectorDriver flows (fake CLI doubles)', () => {
   test('device-code flow: verification URL hook fires, polling flips connected', async () => {
     const root = makeTempRoot()
+    // Insurance against a hung flow: a timed-out test must not leave its
+    // poll loop orphaned (it would slow every later test in this file).
+    let session: ReturnType<FeishuConnectorDriver['startConnect']> | null = null
     try {
-      // The fake init prints the verification URL then idles (the user would
-      // scan the QR in the real world); the fake auth status flips to
-      // authorized only after the URL has landed (see the 1.5s flag below).
+      // POO-486 three-stage semantics: the probe sees not_configured → the
+      // driver runs `config init --new` (page-1 URL, exit 0 = app created) →
+      // auto-chains `auth login --no-wait` (page-2 URL, exit 0). The fake
+      // auth status mirrors the REAL CLI's three states off the marker files.
       const cliPath = writeFakeCli(root, `#!/bin/sh
-case "$1 $2" in
-  "config init")
-    ( echo '{"verification_url":"https://open.feishu.cn/verify?code=fake"}' )
-    exec sleep 30
+case "$1 $2 $3" in
+  "config init --new")
+    echo '{"verification_url":"https://open.feishu.cn/verify?code=fake-create"}'
+    touch "$FAKE_INIT_FILE"
+    exit 0
     ;;
-  "auth status")
-    if [ -f "$FAKE_AUTH_FILE" ]; then
-      echo '{"authorized":true}'
+  "auth login --domain")
+    echo '{"verification_url":"https://accounts.feishu.cn/verify?code=fake-auth"}'
+    touch "$FAKE_LOGIN_FILE"
+    exit 0
+    ;;
+  "auth status --json")
+    if [ ! -f "$FAKE_INIT_FILE" ]; then
+      echo '{"error":{"type":"config","subtype":"not_configured","message":"not configured"}}'
+    elif [ ! -f "$FAKE_LOGIN_FILE" ]; then
+      echo '{"appId":"cli_fake","identities":{"bot":{"status":"ready","available":true},"user":{"status":"missing","available":false}},"identity":"bot"}'
     else
-      echo '{"authorized":false}'
+      echo '{"appId":"cli_fake","identities":{"bot":{"status":"ready","available":true},"user":{"status":"ready","available":true}},"identity":"user"}'
     fi
     ;;
   *)
@@ -187,29 +212,31 @@ case "$1 $2" in
     ;;
 esac
 `)
-      // Flip the fake auth state at 1.5s — LONG after the verification URL
-      // has landed (worst-case cold-start pipe latency measured ~600ms), so
-      // the hook-vs-poll ordering stays deterministic in the double.
-      const flagFile = join(root, 'auth-flag')
-      setTimeout(() => writeFileSync(flagFile, '1'), 1_500)
-      process.env.FAKE_AUTH_FILE = flagFile
+      process.env.FAKE_INIT_FILE = join(root, 'init-done')
+      process.env.FAKE_LOGIN_FILE = join(root, 'login-done')
 
       const driver = new FeishuConnectorDriver({ resourcesBase: root, cliPathOverride: cliPath, authPollIntervalMs: 200 })
       const urls: string[] = []
-      const session = driver.startConnect('acc-1', 'space-1', {
+      session = driver.startConnect('acc-1', 'space-1', {
         onVerificationUrl: (url) => urls.push(url),
       })
       const outcome = await session.done
       // The outcome assertion FIRST: a failed/cancelled outcome here is a
       // driver bug, not a hook-ordering problem, and deserves its own message.
       expect(`${outcome.outcome}:${'reason' in outcome ? outcome.reason : ''}`).toBe('connected:')
-      expect(urls).toEqual(['https://open.feishu.cn/verify?code=fake'])
+      // Page 1 (app creation) then page 2 (user-scope authorize), in order.
+      expect(urls).toEqual([
+        'https://open.feishu.cn/verify?code=fake-create',
+        'https://accounts.feishu.cn/verify?code=fake-auth',
+      ])
       if (outcome.outcome === 'connected') expect(outcome.durationMs).toBeGreaterThanOrEqual(0)
       // Instance isolation: the CLI ran with HOME inside feishu-home (the
       // fake script wrote nothing, but the driver created the isolated dir).
       expect(driver.hasActiveSession('acc-1', 'space-1')).toBe(false)
     } finally {
-      delete process.env.FAKE_AUTH_FILE
+      session?.cancel()
+      delete process.env.FAKE_INIT_FILE
+      delete process.env.FAKE_LOGIN_FILE
       rmSync(root, { recursive: true, force: true })
     }
   })
@@ -218,6 +245,10 @@ esac
     const root = makeTempRoot()
     try {
       const cliPath = writeFakeCli(root, `#!/bin/sh
+if [ "$1 $2 $3" = "auth status --json" ]; then
+  echo '{"error":{"type":"config","subtype":"not_configured","message":"not configured"}}'
+  exit 0
+fi
 if [ "$1 $2" = "config init" ]; then
   echo '{"verification_url":"https://x/v"}'
   exec sleep 30
@@ -231,6 +262,267 @@ fi
       expect(outcome.outcome).toBe('cancelled')
       expect(outcome).toMatchObject({ outcome: 'cancelled', reason: 'user_cancelled' })
     } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  // POO-486 acceptance fix: `config init` exit 0 chains the user-scope
+  // `auth login` round automatically — its URL rides the same hook, and the
+  // poll only flips connected on the REAL envelope shape (identities.user).
+  test('两段式自动链接: init exit 0 后自动发起 auth login，两个 URL 都经钩子打开，真实信封 user ready 判连接', async () => {
+    const root = makeTempRoot()
+    let session: ReturnType<FeishuConnectorDriver['startConnect']> | null = null
+    try {
+      const cliPath = writeFakeCli(root, `#!/bin/sh
+echo "called: $1 $2 $3" >> "$CALL_LOG"
+case "$1 $2 $3" in
+  "config init --new")
+    echo '{"verification_url":"https://open.feishu.cn/page/cli?code=fake-create"}'
+    touch "$FAKE_INIT_FILE"
+    sleep 1
+    exit 0
+    ;;
+  "auth login --domain")
+    echo '{"verification_url":"https://accounts.feishu.cn/oauth/v1/device/verify?code=fake-auth","device_code":"fake-dc","expires_in":600}'
+    exit 0
+    ;;
+  "auth login --device-code")
+    touch "$FAKE_LOGIN_FILE"
+    exit 0
+    ;;
+  "auth status --json")
+    if [ ! -f "$FAKE_INIT_FILE" ]; then
+      echo '{"error":{"type":"config","subtype":"not_configured","message":"not configured"}}'
+    elif [ ! -f "$FAKE_LOGIN_FILE" ]; then
+      echo '{"appId":"cli_fake","identities":{"bot":{"status":"ready","available":true},"user":{"status":"missing","available":false}},"identity":"bot"}'
+    else
+      echo '{"appId":"cli_fake","identities":{"bot":{"status":"ready","available":true},"user":{"status":"ready","available":true}},"identity":"user"}'
+    fi
+    ;;
+  *)
+    echo "unknown: $*" >&2
+    exit 1
+    ;;
+esac
+`)
+      const initFile = join(root, 'init-done')
+      const callLog = join(root, 'fake-calls.log')
+      process.env.CALL_LOG = callLog
+      const loginMarker = join(root, 'auth-login-called')
+      process.env.FAKE_INIT_FILE = initFile
+      process.env.FAKE_LOGIN_FILE = loginMarker
+
+      const driver = new FeishuConnectorDriver({ resourcesBase: root, cliPathOverride: cliPath, authPollIntervalMs: 200 })
+      const urls: string[] = []
+      session = driver.startConnect('acc-chain', 'space-chain', {
+        onVerificationUrl: (url) => urls.push(url),
+      })
+      const outcome = await session.done
+      expect(outcome.outcome).toBe('connected')
+      // Page 1 (create) and page 2 (user-scope authorize) both opened, in order.
+      expect(urls).toEqual([
+        'https://open.feishu.cn/page/cli?code=fake-create',
+        'https://accounts.feishu.cn/oauth/v1/device/verify?code=fake-auth',
+      ])
+      // The auth login round ran exactly once, AFTER init settled.
+      expect(existsSync(loginMarker)).toBe(true)
+    } finally {
+      session?.cancel()
+      delete process.env.FAKE_INIT_FILE
+      delete process.env.FAKE_LOGIN_FILE
+      delete process.env.CALL_LOG
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  // POO-486 真机验收修复: the REAL CLI prints the QR art AND the verification
+  // URL on STDERR ("打开以下链接配置应用: https://open.feishu.cn/page/cli?…")
+  // and keeps stdout EMPTY the whole wait; the fresh-home probe also exits 3
+  // (not 0) with the not_configured envelope. This test pins the whole real
+  // shape: URL admission from stderr on BOTH stages, probe exit-code
+  // tolerance, and the connected verdict from the real envelope.
+  test('真实 CLI 形状: URL 在 stderr（两段都是）、probe exit 3 not_configured、stderr 尾巴不进白名单不开浏览器', async () => {
+    const root = makeTempRoot()
+    let session: ReturnType<FeishuConnectorDriver['startConnect']> | null = null
+    try {
+      const cliPath = writeFakeCli(root, `#!/bin/sh
+case "$1 $2 $3" in
+  "config init --new")
+    printf '%s' '████ QR art ████' >&2
+    printf '\\n打开以下链接配置应用:\\n\\n  https://open.feishu.cn/page/cli?user_code=REAL-1\\n' >&2
+    printf '\\n等待配置应用...\\n' >&2
+    touch "$FAKE_INIT_FILE"
+    exit 0
+    ;;
+  "auth login --domain")
+    printf '\\n打开以下链接配置应用:\\n\\n  https://open.feishu.cn/page/cli?user_code=REAL-2\\n\\n等待配置应用...\\n' >&2
+    touch "$FAKE_LOGIN_FILE"
+    exit 0
+    ;;
+  "auth status --json")
+    if [ ! -f "$FAKE_INIT_FILE" ]; then
+      echo '{"ok":false,"error":{"type":"config","subtype":"not_configured","message":"not configured"}}'
+      exit 3
+    elif [ ! -f "$FAKE_LOGIN_FILE" ]; then
+      echo '{"appId":"cli_real","identities":{"bot":{"status":"ready","available":true},"user":{"status":"missing","available":false}},"identity":"bot"}'
+      exit 0
+    else
+      echo '{"appId":"cli_real","identities":{"bot":{"status":"ready","available":true},"user":{"status":"needs_refresh","available":true}},"identity":"user"}'
+      exit 0
+    fi
+  ;;
+esac
+`)
+      process.env.FAKE_INIT_FILE = join(root, 'init-done')
+      process.env.FAKE_LOGIN_FILE = join(root, 'login-done')
+      const driver = new FeishuConnectorDriver({ resourcesBase: root, cliPathOverride: cliPath, authPollIntervalMs: 200 })
+      const urls: string[] = []
+      session = driver.startConnect('acc-stderr', 'space-stderr', {
+        onVerificationUrl: (url) => urls.push(url),
+      })
+      const outcome = await session.done
+      expect(outcome.outcome).toBe('connected')
+      // Both stderr URLs admitted through the whitelist, in stage order.
+      expect(urls).toEqual([
+        'https://open.feishu.cn/page/cli?user_code=REAL-1',
+        'https://open.feishu.cn/page/cli?user_code=REAL-2',
+      ])
+    } finally {
+      session?.cancel()
+      delete process.env.FAKE_INIT_FILE
+      delete process.env.FAKE_LOGIN_FILE
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  // POO-486 真机修复: the create stage may close WITHOUT exit 0 after the
+  // app was actually created (nonzero completion code / an external SIGTERM
+  // right after the user clicked 创建). The driver must trust the STATE —
+  // a configured home means the create stage is DONE and the user-scope
+  // auth login chains anyway; only a still-unconfigured home is a failure.
+  test('init 非零退出但应用已建成：按状态链接 auth login 而不是失败', async () => {
+    const root = makeTempRoot()
+    let session: ReturnType<FeishuConnectorDriver['startConnect']> | null = null
+    try {
+      const cliPath = writeFakeCli(root, `#!/bin/sh
+case "$1 $2 $3" in
+  "config init --new")
+    echo '{"verification_url":"https://open.feishu.cn/page/cli?code=create-1"}'
+    touch "$FAKE_INIT_FILE"
+    sleep 1
+    exit 1
+    ;;
+  "auth login --domain")
+    echo '{"verification_url":"https://open.feishu.cn/page/cli?code=login-2"}'
+    touch "$FAKE_LOGIN_FILE"
+    exit 0
+    ;;
+  "auth status --json")
+    if [ ! -f "$FAKE_INIT_FILE" ]; then
+      echo '{"error":{"type":"config","subtype":"not_configured","message":"not configured"}}'
+      exit 3
+    elif [ ! -f "$FAKE_LOGIN_FILE" ]; then
+      echo '{"appId":"cli_x","identities":{"bot":{"status":"ready","available":true},"user":{"status":"missing","available":false}}}'
+      exit 0
+    else
+      echo '{"appId":"cli_x","identities":{"bot":{"status":"ready","available":true},"user":{"status":"ready","available":true}}}'
+      exit 0
+    fi
+  ;;
+esac
+`)
+      process.env.FAKE_INIT_FILE = join(root, 'init-done')
+      process.env.FAKE_LOGIN_FILE = join(root, 'login-done')
+      const driver = new FeishuConnectorDriver({ resourcesBase: root, cliPathOverride: cliPath, authPollIntervalMs: 200 })
+      const urls: string[] = []
+      session = driver.startConnect('acc-unclean', 'space-unclean', {
+        onVerificationUrl: (url) => urls.push(url),
+      })
+      const outcome = await session.done
+      expect(outcome.outcome).toBe('connected')
+      // Page 1 opened, the unclean init exit still chained page 2.
+      expect(urls).toEqual([
+        'https://open.feishu.cn/page/cli?code=create-1',
+        'https://open.feishu.cn/page/cli?code=login-2',
+      ])
+    } finally {
+      session?.cancel()
+      delete process.env.FAKE_INIT_FILE
+      delete process.env.FAKE_LOGIN_FILE
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  // POO-486 真机深坑（用户走完全流程、授权窗自动关了、卡却永远「连接中」的根因）:
+  // the REAL CLI's user login is TWO commands — `auth login --no-wait --json`
+  // (L1) only prints { device_code, expires_in, verification_url } on stdout
+  // and exits; the exchange that actually STORES the user identity is a
+  // separate blocking `auth login --device-code <device_code>` (L2). A
+  // poll-only driver never flips green. This test pins the full contract.
+  test('真实两段式: L1 出码即退 → L2 --device-code 换取身份 → 轮询判连接', async () => {
+    const root = makeTempRoot()
+    let session: ReturnType<FeishuConnectorDriver['startConnect']> | null = null
+    try {
+      const cliPath = writeFakeCli(root, `#!/bin/sh
+echo "called: $1 $2 $3 $4 $5" >> "$CALL_LOG"
+case "$1 $2" in
+  "auth login")
+    if [ "$3" = "--domain" ]; then
+      printf '%s' '{"device_code":"DC-EXCHANGE-1","expires_in":600,"verification_url":"https://accounts.feishu.cn/oauth/v1/device/verify?user_code=LOGIN-9"}'
+      exit 0
+    fi
+    if [ "$3" = "--device-code" ]; then
+      touch "$FAKE_LOGIN_FILE"
+      exit 0
+    fi
+    exit 1
+    ;;
+  "config init")
+    echo '{"verification_url":"https://open.feishu.cn/page/cli?code=create-1"}' >&2
+    touch "$FAKE_INIT_FILE"
+    sleep 1
+    exit 0
+    ;;
+esac
+case "$1 $2 $3" in
+  "auth status --json")
+    if [ ! -f "$FAKE_INIT_FILE" ]; then
+      echo '{"error":{"type":"config","subtype":"not_configured","message":"not configured"}}'
+      exit 3
+    elif [ ! -f "$FAKE_LOGIN_FILE" ]; then
+      echo '{"appId":"cli_two","identities":{"bot":{"status":"ready","available":true},"user":{"status":"missing","available":false}}}'
+      exit 0
+    else
+      echo '{"appId":"cli_two","identities":{"bot":{"status":"ready","available":true},"user":{"status":"ready","available":true}}}'
+      exit 0
+    fi
+  ;;
+esac
+echo "unknown: $*" >&2
+exit 1
+`)
+      const loginMarker = join(root, 'login-done')
+      process.env.FAKE_INIT_FILE = join(root, 'init-done')
+      process.env.FAKE_LOGIN_FILE = loginMarker
+      const callLog = join(root, 'fake-calls.log')
+      process.env.CALL_LOG = callLog
+      const driver = new FeishuConnectorDriver({ resourcesBase: root, cliPathOverride: cliPath, authPollIntervalMs: 200 })
+      const urls: string[] = []
+      session = driver.startConnect('acc-two', 'space-two', {
+        onVerificationUrl: (url) => urls.push(url),
+      })
+      const outcome = await session.done
+      expect(outcome.outcome).toBe('connected')
+      // L1's verification page opened through the hook.
+      expect(urls).toContain('https://accounts.feishu.cn/oauth/v1/device/verify?user_code=LOGIN-9')
+      // The exchange actually ran WITH the device code from L1's envelope.
+      const calls = readFileSync(callLog, 'utf8')
+      expect(calls).toContain('auth login --device-code DC-EXCHANGE-1')
+    } finally {
+      session?.cancel()
+      delete process.env.FAKE_INIT_FILE
+      delete process.env.FAKE_LOGIN_FILE
+      delete process.env.CALL_LOG
       rmSync(root, { recursive: true, force: true })
     }
   })
@@ -368,8 +660,16 @@ exit 1
 
   test('removeInstanceHome clears the isolated config directory', async () => {
     const root = makeTempRoot()
+    let session: ReturnType<FeishuConnectorDriver['startConnect']> | null = null
     try {
+      // The probe must answer not_configured so the flow enters the init
+      // stage; the long-blocking `config init --new` mirrors the real CLI's
+      // waiting-for-QR state and is killed by the cancel below.
       const cliPath = writeFakeCli(root, `#!/bin/sh
+if [ "$1 $2 $3" = "auth status --json" ]; then
+  echo '{"error":{"type":"config","subtype":"not_configured","message":"not configured"}}'
+  exit 0
+fi
 if [ "$1 $2" = "config init" ]; then
   echo '{"verification_url":"https://x/v"}'
   touch "$HOME/isolated-marker"
@@ -377,7 +677,7 @@ if [ "$1 $2" = "config init" ]; then
 fi
 `)
       const driver = new FeishuConnectorDriver({ resourcesBase: root, cliPathOverride: cliPath, authPollIntervalMs: 200 })
-      const session = driver.startConnect('acc-7', 'space-7')
+      session = driver.startConnect('acc-7', 'space-7')
       // Wait for the fake CLI's marker (poll instead of a fixed sleep — the
       // spawn is async and a fixed wait is flaky on a busy machine).
       const home = driver.instanceHomeDir('acc-7', 'space-7')
@@ -393,6 +693,7 @@ fi
       driver.removeInstanceHome('acc-7', 'space-7')
       expect(require('node:fs').existsSync(home)).toBe(false)
     } finally {
+      session?.cancel()
       rmSync(root, { recursive: true, force: true })
     }
   })

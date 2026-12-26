@@ -166,12 +166,12 @@ describe('POO-535: 脑子工具集只含白名单', () => {
 
   it('数据源工具全部带 H9 前缀且在共享白名单内；旗标全关时对脑子不存在', () => {
     const all = visibleDelegateBrainDataSourceNames({
-      projectContext: true, feishu: true, folder: true, dingtalk: true, wecom: true,
+      projectContext: true, feishu: true, dingtalk: true, wecom: true,
     });
     expect(all).toEqual([...DELEGATE_PROJECT_CONTEXT_TOOLS, ...DELEGATE_CONNECTOR_TOOLS]);
     for (const logical of all) expect(DELEGATE_TOOL_WHITELIST.has(logical)).toBe(true);
     expect(visibleDelegateBrainDataSourceNames({
-      projectContext: false, feishu: false, folder: false, dingtalk: false, wecom: false,
+      projectContext: false, feishu: false, dingtalk: false, wecom: false,
     })).toEqual([]);
   });
 

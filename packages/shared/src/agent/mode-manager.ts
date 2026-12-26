@@ -2111,11 +2111,10 @@ export function shouldAllowToolInMode(
         // POO-486 P1-4: the connector read tools ride the PER-FAMILY flags
         // (search/fetch are safeMode 'allow'; the put tools are 'block' and
         // must NOT join this set). Classification is PERMISSION, not
-        // visibility — all four families classify here so an invoked tool is
+        // visibility — all three families classify here so an invoked tool is
         // judged by its real safeMode metadata regardless of its family's
         // per-turn visibility verdict.
         allowFeishuConnectorTools: true,
-        allowFolderConnectorTools: true,
         allowDingtalkConnectorTools: true,
         allowWecomConnectorTools: true,
         // POO-349 U2b: classify the CANONICAL allow set (includeLoadTools:

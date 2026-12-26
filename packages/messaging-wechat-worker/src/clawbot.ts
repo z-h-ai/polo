@@ -1,23 +1,26 @@
 /**
  * ClawBot/iLink HTTP client — the official WeChat bot channel
- * (gateway ilinkai.weixin.qq.com, per the WeChat open docs
- * 「智能对话-知识助理 · clawbot 相关接口」).
+ * (gateway ilinkai.weixin.qq.com).
  *
- * Wire surface (documented):
- * 1. POST /api/v1/wechat/qrcode
- *      → { qrcode_url, qrcode }                       (qrcode_url is an
- *        image URL that can be rendered directly)
- * 2. POST /api/v1/wechat/qrcode/status                 (long-poll)
+ * Wire surface — the REAL, live-verified contract (POO-486 真机验收：the
+ * /api/v1/wechat/* paths in the open docs 404 on the gateway itself, both
+ * from a residential network and from a datacenter; the LIVE paths are the
+ * /ilink/bot/* family, pinned against the OpenClaw weixin client):
+ * 1. GET  ilink/bot/get_bot_qrcode?bot_type=3
+ *      → { qrcode, qrcode_img_content, ret }   (qrcode_img_content is the
+ *        URL CONTENT to encode into a QR — not an image src)
+ * 2. GET  ilink/bot/get_qrcode_status?qrcode=…   (long-poll, server holds
+ *        up to ~35s; header iLink-App-ClientVersion: 1)
  *      → { status: 'wait' | 'scaned' | 'confirmed' | 'expired', ... }
  *      - confirmed carries the pairing grant:
  *        { bot_token, ilink_bot_id, ilink_user_id, baseurl }
- * 3. POST /ilink/bot/getupdates                        (Bearer bot_token)
- *      → { ret, msgs, get_updates_buf }               (cursor semantics:
+ * 3. POST ilink/bot/getupdates                    (Bearer bot_token)
+ *      → { ret, msgs, get_updates_buf }           (cursor semantics:
  *        send back the previous get_updates_buf)
- * 4. POST /ilink/bot/sendmessage                       (Bearer bot_token)
+ * 4. POST ilink/bot/sendmessage                   (Bearer bot_token)
  *      - replies MUST carry the context_token received with the inbound
  *        message, or the message doesn't land in the right conversation
- * 5. POST /ilink/bot/sendtyping                        (Bearer bot_token)
+ * 5. POST ilink/bot/sendtyping                    (Bearer bot_token)
  *
  * The client is transport-agnostic: the fetch implementation is injectable
  * so tests drive it against a fake server (or in-process double) without
@@ -28,6 +31,12 @@ import type { WechatCredentials, WechatQrPollStatus } from './protocol'
 
 /** Official iLink gateway (fixed by the ClawBot docs). */
 export const DEFAULT_CLAWBOT_BASE_URL = 'https://ilinkai.weixin.qq.com'
+
+/** The pairing QR flavor this build requests (OpenClaw-pinned default). */
+export const ILINK_BOT_TYPE = '3'
+
+/** Version header the /ilink/bot/* status long-poll expects. */
+export const ILINK_APP_CLIENT_VERSION = '1'
 
 /** The status endpoint is a long-poll; the server holds up to ~35s. */
 export const QR_STATUS_LONG_POLL_TIMEOUT_MS = 40_000
@@ -170,15 +179,21 @@ export class ClawBotClient {
   // -- Pairing --------------------------------------------------------------
 
   /**
-   * Step 1 — request a pairing QR. Returns the image URL (render directly)
-   * and the raw token (encode into a QR when the image can't be shown).
+   * Step 1 — request a pairing QR. `qrcodeUrl` is the URL CONTENT that must
+   * be encoded into the displayed QR (WeChat scans it directly — it is NOT
+   * an image src); `qrcode` is the raw token for the status long-poll.
    */
   async fetchQr(): Promise<{ qrcodeUrl: string; qrcode: string }> {
-    const raw = await this.request<RawQrResponse>('POST', 'api/v1/wechat/qrcode', {}, { noAuth: true })
-    const qrcodeUrl = raw.qrcode_url ?? raw.qrcode_img_content ?? ''
+    const raw = await this.request<RawQrResponse>(
+      'GET',
+      `ilink/bot/get_bot_qrcode?bot_type=${encodeURIComponent(ILINK_BOT_TYPE)}`,
+      undefined,
+      { noAuth: true, versionHeader: true },
+    )
+    const qrcodeUrl = raw.qrcode_img_content ?? raw.qrcode_url ?? ''
     const qrcode = raw.qrcode ?? ''
     if (!qrcodeUrl || !qrcode) {
-      throw new ClawBotError('protocol', 'QR response missing qrcode_url/qrcode fields')
+      throw new ClawBotError('protocol', 'QR response missing qrcode_img_content/qrcode fields')
     }
     return { qrcodeUrl, qrcode }
   }
@@ -197,10 +212,10 @@ export class ClawBotClient {
     let raw: RawStatusResponse
     try {
       raw = await this.request<RawStatusResponse>(
-        'POST',
-        'api/v1/wechat/qrcode/status',
-        { qrcode },
-        { noAuth: true, timeoutMs: this.qrStatusTimeoutMs, signal },
+        'GET',
+        `ilink/bot/get_qrcode_status?qrcode=${encodeURIComponent(qrcode)}`,
+        undefined,
+        { noAuth: true, timeoutMs: this.qrStatusTimeoutMs, signal, versionHeader: true },
       )
     } catch (err) {
       if (isAbortError(err)) throw err
@@ -313,7 +328,7 @@ export class ClawBotClient {
   // -- Transport ------------------------------------------------------------
 
   private async request<T>(
-    method: 'POST',
+    method: 'GET' | 'POST',
     endpoint: string,
     body: unknown,
     opts: {
@@ -322,6 +337,7 @@ export class ClawBotClient {
       timeoutMs?: number
       signal?: AbortSignal
       baseUrl?: string
+      versionHeader?: boolean
     } = {},
   ): Promise<T> {
     const base = (opts.baseUrl ?? this.baseUrl).replace(/\/+$/, '')
@@ -332,7 +348,13 @@ export class ClawBotClient {
     const onExternalAbort = () => controller.abort()
     opts.signal?.addEventListener('abort', onExternalAbort)
     try {
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+      const headers: Record<string, string> = {}
+      if (opts.versionHeader) {
+        headers['iLink-App-ClientVersion'] = ILINK_APP_CLIENT_VERSION
+      }
+      if (method === 'POST') {
+        headers['Content-Type'] = 'application/json'
+      }
       if (opts.token) {
         headers.Authorization = `Bearer ${opts.token}`
         headers.AuthorizationType = 'ilink_bot_token'
@@ -340,7 +362,7 @@ export class ClawBotClient {
       const res = await this.fetchImpl(url, {
         method,
         headers,
-        body: JSON.stringify(body),
+        ...(method === 'POST' ? { body: JSON.stringify(body) } : {}),
         signal: controller.signal,
       })
       const text = await res.text()

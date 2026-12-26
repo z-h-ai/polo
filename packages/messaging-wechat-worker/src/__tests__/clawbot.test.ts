@@ -36,28 +36,30 @@ function makeFetch(
 const JSON_HEADERS = { 'content-type': 'application/json' }
 
 describe('ClawBotClient — pairing', () => {
-  it('fetchQr posts to the documented endpoint and prefers qrcode_url', async () => {
+  it('fetchQr GETs the LIVE ilink endpoint with the version header and returns the QR CONTENT', async () => {
     const { fetchImpl, calls } = makeFetch((url) => {
-      if (url.endsWith('/api/v1/wechat/qrcode')) {
-        return { body: { qrcode_url: 'https://img.example/qr', qrcode: 'tok123' } }
+      if (url.endsWith('/ilink/bot/get_bot_qrcode?bot_type=3')) {
+        return { body: { qrcode: 'tok123', qrcode_img_content: 'https://liteapp.weixin.qq.com/q/abc?tok' , ret: 0 } }
       }
       return { body: {} }
     })
     const client = new ClawBotClient({ baseUrl: 'https://gw.example', fetchImpl })
     const qr = await client.fetchQr()
-    expect(qr).toEqual({ qrcodeUrl: 'https://img.example/qr', qrcode: 'tok123' })
-    expect(calls[0]?.url).toBe('https://gw.example/api/v1/wechat/qrcode')
-    expect(calls[0]?.init?.method).toBe('POST')
-    // Pairing endpoints carry NO Authorization header.
+    expect(qr).toEqual({ qrcodeUrl: 'https://liteapp.weixin.qq.com/q/abc?tok', qrcode: 'tok123' })
+    expect(calls[0]?.url).toBe('https://gw.example/ilink/bot/get_bot_qrcode?bot_type=3')
+    expect(calls[0]?.init?.method).toBe('GET')
+    // Pairing endpoints carry NO Authorization header; the status-version
+    // header rides along per the live gateway contract.
     const headers = new Headers(calls[0]?.init?.headers)
     expect(headers.get('Authorization')).toBeNull()
+    expect(headers.get('iLink-App-ClientVersion')).toBe('1')
   })
 
-  it('fetchQr falls back to the alternate qrcode_img_content spelling', async () => {
-    const { fetchImpl } = makeFetch(() => ({ body: { qrcode_img_content: 'https://alt.example/qr', qrcode: 't' } }))
+  it('fetchQr prefers qrcode_img_content over the legacy qrcode_url spelling', async () => {
+    const { fetchImpl } = makeFetch(() => ({ body: { qrcode_url: 'https://legacy.example/qr', qrcode_img_content: 'https://live.example/qr', qrcode: 't' } }))
     const client = new ClawBotClient({ baseUrl: 'https://gw.example', fetchImpl })
     const qr = await client.fetchQr()
-    expect(qr.qrcodeUrl).toBe('https://alt.example/qr')
+    expect(qr.qrcodeUrl).toBe('https://live.example/qr')
   })
 
   it('fetchQr throws a protocol error when the response is shapeless', async () => {
@@ -66,12 +68,21 @@ describe('ClawBotClient — pairing', () => {
     expect(client.fetchQr()).rejects.toBeInstanceOf(ClawBotError)
   })
 
-  it('pollQrStatus normalizes status casing and carries the raw payload', async () => {
-    const { fetchImpl } = makeFetch(() => ({ body: { status: 'CONFIRMED', bot_token: 'tk', ilink_user_id: 'u@im.wechat' } }))
+  it('pollQrStatus GETs the live long-poll endpoint with the version header and normalizes status casing', async () => {
+    const { fetchImpl, calls } = makeFetch((url) => {
+      if (url.includes('/ilink/bot/get_qrcode_status?qrcode=')) {
+        return { body: { status: 'CONFIRMED', bot_token: 'tk', ilink_user_id: 'u@im.wechat' } }
+      }
+      return { body: {} }
+    })
     const client = new ClawBotClient({ baseUrl: 'https://gw.example', fetchImpl })
     const res = await client.pollQrStatus('tok')
     expect(res.status).toBe('confirmed')
     expect((res.raw as { bot_token?: string }).bot_token).toBe('tk')
+    expect(calls[0]?.url).toBe('https://gw.example/ilink/bot/get_qrcode_status?qrcode=tok')
+    expect(calls[0]?.init?.method).toBe('GET')
+    const headers = new Headers(calls[0]?.init?.headers)
+    expect(headers.get('iLink-App-ClientVersion')).toBe('1')
   })
 
   it('pollQrStatus maps network failures to wait (long-poll loop keeps going)', async () => {

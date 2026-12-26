@@ -1029,12 +1029,11 @@ export interface ElectronAPI {
   // trusted state on every call (the renderer never names it). GET returns
   // the CURRENT account+space's non-idle instances; CONNECT/DISCONNECT flip
   // local instance state; every transition re-pushes `connectors:changed`
-  // with the full scope list (U1: a failed folder connect additionally
-  // carries `lastConnectFailure` for the one explanatory toast).
+  // with the full scope list (a failed connect additionally carries
+  // `lastConnectFailure` for the one explanatory toast).
   connectorsGet(): Promise<import('@polo-ai/shared/connectors').ConnectionInstance[]>
-  /** U1: folder-custom connects the user-picked directory (options.folderPath).
-   *  U3: wecom connects with the modal's Test→Save credentials (options.wecomCredentials, saved main-side). */
-  connectorsConnect(connectorId: import('@polo-ai/shared/connectors').ConnectorId, options?: { folderPath?: string; wecomCredentials?: { botId: string; secret: string; docMcpUrl?: string } }): Promise<import('@polo-ai/shared/connectors').ConnectionInstance | null>
+  /** U3: wecom connects with the modal's Test→Save credentials (options.wecomCredentials, saved main-side). */
+  connectorsConnect(connectorId: import('@polo-ai/shared/connectors').ConnectorId, options?: { wecomCredentials?: { botId: string; secret: string; docMcpUrl?: string } }): Promise<import('@polo-ai/shared/connectors').ConnectionInstance | null>
   connectorsDisconnect(connectorId: import('@polo-ai/shared/connectors').ConnectorId): Promise<void>
   /** U3: the WeCom modal's Test gate — one-shot credential handshake, nothing stored. */
   connectorsTestWecom(creds: { botId: string; secret: string; docMcpUrl?: string }): Promise<{ success: boolean; error?: string; reason?: 'auth_failed' | 'network_error' | 'timeout' }>

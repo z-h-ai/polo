@@ -100,7 +100,6 @@ export const DELEGATE_BRAIN_DISALLOWED_TOOLS: readonly string[] = [
 export interface DelegateBrainDataSources {
   projectContext: boolean;
   feishu: boolean;
-  folder: boolean;
   dingtalk: boolean;
   wecom: boolean;
 }
@@ -115,7 +114,6 @@ export function visibleDelegateBrainDataSourceNames(
   const names: string[] = [];
   if (sources.projectContext) names.push(...DELEGATE_PROJECT_CONTEXT_TOOLS);
   if (sources.feishu) names.push('connector_feishu_search', 'connector_feishu_fetch');
-  if (sources.folder) names.push('connector_folder_read', 'connector_folder_search');
   if (sources.dingtalk) names.push('connector_dingtalk_search', 'connector_dingtalk_fetch');
   if (sources.wecom) names.push('connector_wecom_search', 'connector_wecom_fetch');
   return names;

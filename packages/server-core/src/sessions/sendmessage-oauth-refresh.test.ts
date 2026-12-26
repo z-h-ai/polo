@@ -198,7 +198,6 @@ describe('sendMessage turn-failure recovery (POO-247)', () => {
       allowProjectContext: false,
       // POO-486 P1-4: the connector tools' PER-FAMILY per-turn flags (fail closed).
       allowFeishuConnectorTools: false,
-      allowFolderConnectorTools: false,
       allowDingtalkConnectorTools: false,
       allowWecomConnectorTools: false,
       supportsBranching: true,
