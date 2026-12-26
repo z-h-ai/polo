@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, jest, mock } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
-import { createElement } from 'react'
+import { createElement, type ReactNode } from 'react'
 import { I18nextProvider } from 'react-i18next'
 import { i18n, setupI18n } from '@polo-ai/shared/i18n'
 import type {
@@ -17,19 +17,68 @@ import { BUILTIN_APP_DEFINITIONS } from '../../../../shared/tab-browser-types'
 import { ProductSpaceProvider } from '@/context/ProductSpaceContext'
 
 /**
- * POO-205 C12 — the 我的应用 partition renders the myapps:list rows DIRECTLY
- * (each row IS a MyAppSummary, the count IS the list length, published reads
- * the row's publishedEntryId), open keys on the member-app id DIRECTLY, and
- * publish/delete route through explicit confirmations that stage nothing on
- * cancel. Real hooks, mocked transport — the same runtime-boundary posture as
- * HomePage.real-hook-runtime-boundary.test.ts.
- * POO-430 U4: the partition is expanded-view content — the harness expands
- * the directory (「全部应用」) before the assertions run; the default view's
- * strip「我的」group is covered in HomePage.apps-strip.interaction.isolated.ts.
+ * POO-538 — the 我做的应用 section × C12: the myapps:list rows remain the
+ * single source, split by the row's publish state (D6/N5-a):
+ *
+ * - ONLY unpublished rows render here (published rows leave for the strip /
+ *   全部应用 list); the count badge IS the unpublished count.
+ * - Cards are the horizontal mid cards: NO 打开 button, NO 未发布 badge —
+ *   the whole card opens by the member-app id DIRECTLY.
+ * - The enterprise-only 「发布到本空间」 button sits on the card; the hover
+ *   「…」 (its right neighbor) holds ONLY the confirmed delete; the confirm
+ *   copy differs for published vs unpublished rows (the published copy is
+ *   exercised from the all-apps own-card menu in apps-strip).
+ * - A personal space renders NO publish entry (M-11); open and delete stay.
  */
 
 // Bun does not execute Vite import.meta.glob in the theme loader.
 mock.module('@/context/ThemeContext', () => ({ useOptionalTheme: () => undefined }))
+
+// Plain-DOM menu stand-ins (the established interaction-harness trick): the
+// content is always "open", items are buttons wiring onSelect→onClick.
+mock.module('@/components/ui/dropdown-menu', () => ({
+  DropdownMenu: (props: { children?: ReactNode }) => props.children,
+  DropdownMenuPortal: (props: { children?: ReactNode }) => props.children,
+  DropdownMenuTrigger: (props: { children?: ReactNode }) => props.children,
+  DropdownMenuContent: (props: { children?: ReactNode } & Record<string, unknown>) =>
+    createElement('div', props, props.children),
+  DropdownMenuGroup: (props: { children?: ReactNode }) => props.children,
+  DropdownMenuLabel: (props: { children?: ReactNode } & Record<string, unknown>) =>
+    createElement('div', props, props.children),
+  DropdownMenuItem: (props: { children?: ReactNode } & Record<string, unknown>) =>
+    createElement('div', props, props.children),
+  DropdownMenuCheckboxItem: (props: { children?: ReactNode } & Record<string, unknown>) =>
+    createElement('div', props, props.children),
+  DropdownMenuRadioGroup: (props: { children?: ReactNode }) => props.children,
+  DropdownMenuRadioItem: (props: { children?: ReactNode } & Record<string, unknown>) =>
+    createElement('div', props, props.children),
+  DropdownMenuSeparator: () => createElement('hr'),
+  DropdownMenuShortcut: (props: { children?: ReactNode }) => createElement('span', null, props.children),
+  DropdownMenuSub: (props: { children?: ReactNode }) => props.children,
+  DropdownMenuSubTrigger: (props: { children?: ReactNode } & Record<string, unknown>) =>
+    createElement('div', props, props.children),
+  DropdownMenuSubContent: (props: { children?: ReactNode } & Record<string, unknown>) =>
+    createElement('div', props, props.children),
+}))
+mock.module('@/components/ui/styled-dropdown', () => ({
+  DropdownMenu: (props: { children?: ReactNode }) => props.children,
+  DropdownMenuTrigger: (props: { children?: ReactNode }) => props.children,
+  DropdownMenuSub: (props: { children?: ReactNode }) => props.children,
+  DropdownMenuShortcut: (props: { children?: ReactNode }) => createElement('span', null, props.children),
+  StyledDropdownMenuContent: (props: { children?: ReactNode; sideOffset?: number } & Record<string, unknown>) => {
+    const { sideOffset: _sideOffset, ...rest } = props
+    return createElement('div', rest, props.children)
+  },
+  StyledDropdownMenuItem: (props: { children?: ReactNode; onSelect?: () => void } & Record<string, unknown>) => {
+    const { onSelect, ...rest } = props
+    return createElement('button', { type: 'button', ...rest, onClick: onSelect }, props.children)
+  },
+  StyledDropdownMenuSeparator: () => createElement('hr'),
+  StyledDropdownMenuSubTrigger: (props: { children?: ReactNode } & Record<string, unknown>) =>
+    createElement('div', props, props.children),
+  StyledDropdownMenuSubContent: (props: { children?: ReactNode } & Record<string, unknown>) =>
+    createElement('div', props, props.children),
+}))
 
 if (typeof window === 'undefined') {
   GlobalRegistrator.register()
@@ -92,6 +141,9 @@ function myAppRow(input: { appId: string; name: string; publishedEntryId?: strin
   return {
     appId: input.appId,
     name: input.name,
+    // POO-537 中修：POL-397 再生的契约把 sourceKey 设为必填（线上旧后台
+    // 缺省读 ''）——测试夹具同步补零值。
+    sourceKey: '',
     description: '',
     ownerAccountId: SCOPE.accountId,
     runtime: 'static',
@@ -105,7 +157,7 @@ function myAppRow(input: { appId: string; name: string; publishedEntryId?: strin
 }
 
 // One shared directory entry (an admin-imported work App), so the page has a
-// shared grid AND a my-apps partition — the C11 merged-vacuum path stays out
+// shared grid AND a 我做的应用 section — the C11 merged-vacuum path stays out
 // of the way.
 function rawCatalogResponse() {
   return {
@@ -136,7 +188,8 @@ beforeEach(() => {
   resolveLaunchSpy.mockClear()
   adminGetStatus.mockClear()
   // THREE rows: one published (publishedEntryId set on the ROW), two not —
-  // the badge/withdraw flip must read the row, not a catalog pairing.
+  // the published row LEAVES for the strip / 全部应用 list (N5-a); the
+  // section renders ONLY the two unpublished ones.
   myAppsListResponse = {
     contractVersion: 1,
     productSpaceId: SCOPE.productSpaceId,
@@ -278,56 +331,39 @@ async function renderHome(kind: 'enterprise' | 'personal' = 'enterprise') {
     },
   )
   render(tree)
-  // POO-430 U4: the partition renders inside the EXPANDED directory. The
-  // list rows themselves make the「全部应用」link exist — wait for the link,
-  // expand, then treat the partition as mounted.
+  // POO-538: the section renders in the DEFAULT view too (it is expansion
+  // -state independent) — wait for the unpublished rows to mount.
   await waitFor(() => {
-    if (!screen.getByTestId('home-apps-open-all')) throw new Error('open-all link not mounted')
-  })
-  fireEvent.click(screen.getByTestId('home-apps-open-all'))
-  await waitFor(() => {
-    if (!screen.getByTestId('home-my-apps')) throw new Error('my-apps partition not mounted')
-  })
-  // The partition renders as soon as the LIST loaded (scope gate), even while
-  // the shared catalog is still hydrating.
-  await waitFor(() => {
-    if (screen.getAllByTestId('home-myapp-card').length !== 3) throw new Error('rows not rendered')
+    if (screen.getAllByTestId(/^home-myapp-card-/).length !== 2) throw new Error('rows not rendered')
   })
 }
 
-describe('HomePage 我的应用 partition × C12 (list is the single source)', () => {
-  it('renders N list rows with the count N, keyed by appId, badges read the row', async () => {
+describe('HomePage 我做的应用 section × POO-538 (list is the single source)', () => {
+  it('renders ONLY the unpublished rows with the count N, keyed by appId; published rows leave for the strip/list', async () => {
     await renderHome()
-    // The count badge IS the list length — never a catalog-correlated count.
-    expect(screen.getByTestId('home-my-apps').textContent).toContain('3')
-    expect(screen.getAllByTestId('home-myapp-card')).toHaveLength(3)
+    // The count badge IS the UNPUBLISHED count (published rows left).
+    expect(screen.getByTestId('home-my-apps').textContent).toContain('2')
+    expect(screen.getAllByTestId(/^home-myapp-card-/)).toHaveLength(2)
 
-    // Row testids key on the member-app id.
-    expect(screen.getByTestId('home-myapp-open-app-1')).toBeTruthy()
-    expect(screen.getByTestId('home-myapp-open-app-2')).toBeTruthy()
-    expect(screen.getByTestId('home-myapp-open-app-3')).toBeTruthy()
+    // Row testids key on the member-app id; the published row is GONE.
+    expect(screen.getByTestId('home-myapp-card-app-2')).toBeTruthy()
+    expect(screen.getByTestId('home-myapp-card-app-3')).toBeTruthy()
+    expect(screen.queryByTestId('home-myapp-card-app-1')).toBeNull()
 
-    // POO-434 裁定 B: the row's primary open button lifts nothing — hover is
-    // the subtle accent wash only (no translate, no hover shadow).
-    const openClass = screen.getByTestId('home-myapp-open-app-2').className
-    expect(openClass).toContain('hover:bg-accent/90')
-    expect(openClass).not.toContain('-translate-y')
-    expect(openClass).not.toContain('hover:shadow')
-
-    // app-1 carries publishedEntryId ON THE ROW → published badge + withdraw,
-    // no publish entry; the unpublished rows flip the other way.
-    expect(screen.getByTestId('home-myapp-badge-app-1').textContent).toBe('Published')
-    expect(screen.getByTestId('home-myapp-withdraw-app-1')).toBeTruthy()
-    expect(screen.queryByTestId('home-myapp-publish-app-1')).toBeNull()
-    expect(screen.getByTestId('home-myapp-badge-app-2').textContent).toBe('Not published')
+    // M-01: no 打开 button, no 未发布 badge — the card's actions hold the
+    // publish button and the hover menu only.
+    expect(screen.queryByTestId('home-myapp-open-app-2')).toBeNull()
+    expect(screen.queryByTestId('home-myapp-badge-app-2')).toBeNull()
+    expect(screen.queryByTestId('home-myapp-badge-saved-app-2')).toBeNull()
     expect(screen.getByTestId('home-myapp-publish-app-2')).toBeTruthy()
-    expect(screen.queryByTestId('home-myapp-withdraw-app-2')).toBeNull()
+    expect(screen.getByTestId('home-myapp-menu-app-2')).toBeTruthy()
+    expect(screen.queryByTestId('home-myapp-menu-app-1')).toBeNull()
   })
 
-  it('opens by the member-app id DIRECTLY (resolve-launch receives the appId)', async () => {
+  it('opens by the member-app id DIRECTLY (whole-card click; resolve-launch receives the appId)', async () => {
     await renderHome()
     await act(async () => {
-      fireEvent.click(screen.getByTestId('home-myapp-open-app-2'))
+      fireEvent.click(screen.getByTestId('home-myapp-card-app-2'))
     })
     await waitFor(() => {
       if (resolveLaunchSpy.mock.calls.length === 0) throw new Error('resolve-launch not called')
@@ -366,10 +402,11 @@ describe('HomePage 我的应用 partition × C12 (list is the single source)', (
     })
   })
 
-  it('delete routes through the confirmation; a published row names the shared-directory consequence', async () => {
+  it('delete routes through the card 「…」 menu + confirmation; the unpublished copy names the consequence', async () => {
     await renderHome()
-    // CANCEL path on the unpublished row: dialog appears, cancel, no RPC.
-    fireEvent.click(screen.getByTestId('home-myapp-delete-app-2'))
+    // CANCEL path: menu → dialog appears → cancel → no RPC.
+    fireEvent.click(screen.getByTestId('home-myapp-menu-app-2'))
+    fireEvent.click(screen.getByTestId('home-myapp-menu-delete-app-2'))
     expect(screen.getByTestId('home-myapp-delete-confirm-title').textContent).toContain('Canvas Two')
     expect(deleteSpy).not.toHaveBeenCalled()
     fireEvent.click(screen.getByTestId('home-myapp-delete-confirm-cancel'))
@@ -378,12 +415,11 @@ describe('HomePage 我的应用 partition × C12 (list is the single source)', (
     })
     expect(deleteSpy).not.toHaveBeenCalled()
 
-    // CONFIRM path on the PUBLISHED row: the body must speak the withdrawal
-    // consequence (the admin transaction removes the shared entry too).
-    fireEvent.click(screen.getByTestId('home-myapp-delete-app-1'))
+    // CONFIRM path on the unpublished row (D6: 之后无法再打开 copy).
+    fireEvent.click(screen.getByTestId('home-myapp-menu-app-2'))
+    fireEvent.click(screen.getByTestId('home-myapp-menu-delete-app-2'))
     const body = screen.getByTestId('home-myapp-delete-confirm-body')
-    expect(body.textContent).not.toBe(screen.queryByTestId('home-myapp-delete-confirm-title')!.textContent)
-    expect(body.textContent.length).toBeGreaterThan(0)
+    expect(body.textContent).toBe(i18n.t('poo205.myApps.deleteConfirmBody'))
     await act(async () => {
       fireEvent.click(screen.getByTestId('home-myapp-delete-confirm-action'))
     })
@@ -394,39 +430,38 @@ describe('HomePage 我的应用 partition × C12 (list is the single source)', (
       accountId: SCOPE.accountId,
       workspaceId: SCOPE.workspaceId,
       productSpaceId: SCOPE.productSpaceId,
-      appId: 'app-1',
+      appId: 'app-2',
     })
   })
 
-  it('renders the partition in a PERSONAL space (rows visible, no publish entries)', async () => {
+  it('renders the section in a PERSONAL space (rows visible, no publish entries, menu delete stays)', async () => {
     await renderHome('personal')
-    expect(screen.getAllByTestId('home-myapp-card')).toHaveLength(3)
+    expect(screen.getAllByTestId(/^home-myapp-card-/)).toHaveLength(2)
     // Publish is enterprise-only — and it stays hidden even for the row the
-    // admin wire would refuse anyway.
+    // admin wire would refuse anyway (M-11).
     expect(screen.queryByTestId('home-myapp-publish-app-2')).toBeNull()
     expect(screen.queryByTestId('home-myapp-publish-app-3')).toBeNull()
     // Open and delete stay available in personal spaces.
-    expect(screen.getByTestId('home-myapp-open-app-2')).toBeTruthy()
-    expect(screen.getByTestId('home-myapp-delete-app-2')).toBeTruthy()
+    expect(screen.getByTestId('home-myapp-card-app-2')).toBeTruthy()
+    expect(screen.getByTestId('home-myapp-menu-app-2')).toBeTruthy()
   })
 
-  it('POO-245 HOME-UI-07: my-app cards fill the grid cell and pin name/description to a fixed shape', async () => {
+  it('POO-538 card shape: name truncates one line, description clamps to two, the cell hands height down', async () => {
     await renderHome()
-    for (const card of screen.getAllByTestId('home-myapp-card')) {
-      // h-full + the cell's flex column make every row equal height; the
-      // action row stays pinned to the card bottom (mt-auto).
+    for (const card of screen.getAllByTestId(/^home-myapp-card-/)) {
+      // h-full keeps equal-height rows; the name truncates (S-10).
       expect(card.className).toContain('h-full')
-      expect(card.className).toContain('flex-col')
       const heading = card.querySelector('h3')
       expect(heading?.className).toContain('truncate')
       expect(heading?.className).toContain('min-w-0')
-      const description = card.querySelector('h3 + p')
-      expect(description?.className).toContain('line-clamp-3')
-      expect(description?.className).toContain('min-h-[4.8em]')
+      // A present description clamps to TWO lines (an empty one renders no
+      // paragraph at all).
+      const description = card.querySelector('p')
+      if (description) expect(description.className).toContain('line-clamp-2')
     }
     // The wrapping grid cell carries the flex column that hands the row
     // height down to the card.
-    const cell = screen.getAllByTestId('home-myapp-card')[0]!.parentElement!
+    const cell = screen.getAllByTestId(/^home-myapp-card-/)[0]!.parentElement!
     expect(cell.className).toContain('flex flex-col')
   })
 })

@@ -633,11 +633,15 @@ describe('RightSidebarPane renders the browser area (POO-265 U4b)', () => {
     const view = mountPane(store)
 
     await openCanvasMenuAndClick(view, 'browser-area-canvas-menu-save-space')
+    // POO-539 (Q10-B): both save dispatches carry indexPath/version so the
+    // unified save-to-space chain can rebuild the local identity.
     expect(publishEvents).toEqual([{
       requestId: expect.any(String),
       sessionId: SESSION,
       appId: CANVAS_APP.appId,
       title: CANVAS_APP.title,
+      indexPath: CANVAS_APP.indexPath,
+      version: CANVAS_APP.version,
     }])
     expect(pinEvents).toEqual([])
   })

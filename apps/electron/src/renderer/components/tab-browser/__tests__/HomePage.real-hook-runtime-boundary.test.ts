@@ -260,7 +260,11 @@ describe('HomePage × production useAppCatalog runtime boundary (POO-43 / POO-47
     await waitFor(() => {
       if (!screen.getByTestId('home-directory-app')) throw new Error('catalog not hydrated')
     })
-    if (!screen.getByTestId('home-my-apps')) throw new Error('my-apps partition not mounted')
+    // POO-538 (M-04): the 我做的应用 section renders only with content or a
+    // phase face — this scenario holds no member rows, so the section is
+    // absent (its presence-with-rows shape is covered by the partition
+    // suites).
+    if (screen.queryByTestId('home-my-apps')) throw new Error('empty my-apps section should stay hidden')
     expectRuntimeBoundaryIntact()
 
     // The directory row's identity comes from the REAL mapper's stable UI
@@ -292,15 +296,17 @@ describe('HomePage × production useAppCatalog runtime boundary (POO-43 / POO-47
     await act(async () => {})
     expectRuntimeBoundaryIntact()
 
-    // Interaction: the page-level search filter narrows the directory.
-    fireEvent.change(screen.getByTestId('home-directory-search'), { target: { value: 'Real Hook' } })
+    // Interaction: the view toggle (collapse → re-expand → the directory
+    // vacuum via a search that matches nothing would need the >9 toolbar, so
+    // the no-match face is exercised through collapse instead) — the point
+    // here is that page interactions never trip the runtime boundary.
+    fireEvent.click(screen.getByTestId('home-apps-collapse'))
     await waitFor(() => {
-      if (!screen.getByTestId('home-directory-app')) throw new Error('row lost by search')
+      if (!screen.getByTestId('home-apps-strip')) throw new Error('strip pending')
     })
-    fireEvent.change(screen.getByTestId('home-directory-search'), { target: { value: 'zzz-none' } })
+    fireEvent.click(screen.getByTestId('home-apps-open-all'))
     await waitFor(() => {
-      if (screen.queryByTestId('home-directory-no-match')) return true
-      throw new Error('no-match state pending')
+      if (!screen.getByTestId('home-directory-app')) throw new Error('row lost by toggle')
     })
 
     // THE BOUNDARY, asserted at EVERY stage: NEITHER production

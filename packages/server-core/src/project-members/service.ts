@@ -22,8 +22,10 @@ import type {
   ListProjectsResponseNegotiated,
   PmAddProjectMembersInput,
   PmCreateProjectInputR2,
+  PmArchiveProjectInputR2,
   PmEnsureDefaultProjectInput,
   PmEnsureDefaultProjectResult,
+  PmListArchivedProjectsInputR2,
   PmListOrganizationColleaguesInput,
   PmListProductSpacesR3Input,
   PmListProjectMembersInput,
@@ -33,12 +35,17 @@ import type {
   PmPersonalScopeInput,
   PmProductSpacesListR3Response,
   PmRemoveProjectMemberInput,
+  PmRestoreProjectInputR2,
   PmUpdateProjectInputR2,
   PmUpdateProjectMemberInput,
+  ListPersonalProjectsResponseR4Negotiated,
+  ListProjectsResponseR4Negotiated,
   PersonalProjectMutationResponse,
+  PersonalProjectMutationResponseR4Negotiated,
   PersonalProjectSummary,
   ProjectMutationResponse,
   ProjectMutationResponseNegotiated,
+  ProjectMutationResponseR4Negotiated,
   ProjectSummary,
   RemoveProjectMemberResponse,
   UpdateProjectMemberResponse,
@@ -423,16 +430,22 @@ function assertPersonalScopeCurrent(scope: ProjectMembersPersonalScope): void {
  * (personal R2 branch, POO-269 D7) the account's own projects in the committed
  * personal space. The union is discriminated by the presence of
  * `organizationEnterpriseId`; personal responses carry the r2 contract version.
- * POL-379: the enterprise branch ALWAYS negotiates r3 — an old backend ignores
- * the parameter and answers r1, so the summary's `fileEditPolicy` key is
- * optional in the caller's hands (`?? null` = unknown / old backend). */
+ * POL-379: the enterprise branch negotiated r3 — an old backend ignores the
+ * parameter and answers r1, so the summary's `fileEditPolicy` key is optional
+ * in the caller's hands (`?? null` = unknown / old backend).
+ * POO-537 (POL-397 archive slice): the negotiation upgrades to r4 — an
+ * r4-aware backend stamps `archivedAt` on EVERY row (null = unarchived) and
+ * EXCLUDES archived projects from the default list (spec D9); an old backend
+ * answers the frozen r1/r3 wire and the r4-negotiated union falls back to it
+ * (the renderer reads 「无键即未归档」). The default list stays the archive
+ * EXCLUSION surface; the archived rows live behind pm:listArchivedProjects. */
 export async function pmListProjects(
   input: PmListProjectsInputR2,
-): Promise<ListProjectsResponseNegotiated | ListPersonalProjectsResponse> {
+): Promise<ListProjectsResponseR4Negotiated | ListPersonalProjectsResponseR4Negotiated> {
   if ('organizationEnterpriseId' in input) {
     const scope = await requireOrganizationScope(input)
     try {
-      const result = await theAdmin().listProjects(scope.organizationEnterpriseId, 'r3')
+      const result = await theAdmin().listProjects(scope.organizationEnterpriseId, 'r4')
       assertOrganizationScopeCurrent(scope)
       return result
     } catch (error) {
@@ -442,6 +455,100 @@ export async function pmListProjects(
   const scope = await requirePersonalScope(input)
   try {
     const result = await theAdmin().listPersonalProjects(scope.accountId, scope.productSpaceId)
+    assertPersonalScopeCurrent(scope)
+    return result
+  } catch (error) {
+    throw mapPersonalAdminFailure(error)
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* POO-537 (POL-397 archive slice): archive / restore / archived list  */
+/* ------------------------------------------------------------------ */
+
+/** pm:archiveProject — the 项目管理员 (or the personal project's owner, C10)
+ * stamps `archivedAt`. NO confirmation lives here (spec: 不弹确认); the wire
+ * is idempotent (a replay answers the ORIGINAL stamp — D10/A-14) and the
+ * backend remains the role authority: a member's direct call is refused
+ * 403 `prj_forbidden`, mapped onto the frozen vocabulary like every other
+ * admin failure. Both branches invalidate the project-context resolver so the
+ * next session send re-proves against the fresh row. */
+export async function pmArchiveProject(
+  input: PmArchiveProjectInputR2,
+): Promise<ProjectMutationResponseR4Negotiated | PersonalProjectMutationResponseR4Negotiated> {
+  if ('organizationEnterpriseId' in input) {
+    const scope = await requireOrganizationScope(input)
+    try {
+      const result = await theAdmin().archiveProject(scope.organizationEnterpriseId, input.projectId)
+      assertOrganizationScopeCurrent(scope)
+      invalidateProjectContextCache(scope.organizationEnterpriseId)
+      return result
+    } catch (error) {
+      throw mapAdminFailure(error)
+    }
+  }
+  const scope = await requirePersonalScope(input)
+  try {
+    const result = await theAdmin().archivePersonalProject(scope.accountId, scope.productSpaceId, input.projectId)
+    assertPersonalScopeCurrent(scope)
+    invalidatePersonalProjectContextCache(scope.productSpaceId)
+    return result
+  } catch (error) {
+    throw mapPersonalAdminFailure(error)
+  }
+}
+
+/** pm:restoreProject — POL-397 「恢复」: clears the archived stamp. Same
+ * gates and idempotency as the archive write; a restored project returns to
+ * the default lists un-pinned (the device pin was cleared at archive time —
+ * spec S4). */
+export async function pmRestoreProject(
+  input: PmRestoreProjectInputR2,
+): Promise<ProjectMutationResponseR4Negotiated | PersonalProjectMutationResponseR4Negotiated> {
+  if ('organizationEnterpriseId' in input) {
+    const scope = await requireOrganizationScope(input)
+    try {
+      const result = await theAdmin().restoreProject(scope.organizationEnterpriseId, input.projectId)
+      assertOrganizationScopeCurrent(scope)
+      invalidateProjectContextCache(scope.organizationEnterpriseId)
+      return result
+    } catch (error) {
+      throw mapAdminFailure(error)
+    }
+  }
+  const scope = await requirePersonalScope(input)
+  try {
+    const result = await theAdmin().restorePersonalProject(scope.accountId, scope.productSpaceId, input.projectId)
+    assertPersonalScopeCurrent(scope)
+    invalidatePersonalProjectContextCache(scope.productSpaceId)
+    return result
+  } catch (error) {
+    throw mapPersonalAdminFailure(error)
+  }
+}
+
+/** pm:listArchivedProjects — the committed scope's ARCHIVED projects, newest
+ * archive first (the backend's order; spec D2). The answer's `contractVersion`
+ * literal is the renderer's C-02 capability verdict: r4 = the backend serves
+ * the archive slice; an old backend answers the frozen r1/r2 shape (or 404s)
+ * and the caller keeps every archive entry hidden while everything else works
+ * untouched. */
+export async function pmListArchivedProjects(
+  input: PmListArchivedProjectsInputR2,
+): Promise<ListProjectsResponseR4Negotiated | ListPersonalProjectsResponseR4Negotiated> {
+  if ('organizationEnterpriseId' in input) {
+    const scope = await requireOrganizationScope(input)
+    try {
+      const result = await theAdmin().listArchivedProjects(scope.organizationEnterpriseId)
+      assertOrganizationScopeCurrent(scope)
+      return result
+    } catch (error) {
+      throw mapAdminFailure(error)
+    }
+  }
+  const scope = await requirePersonalScope(input)
+  try {
+    const result = await theAdmin().listArchivedPersonalProjects(scope.accountId, scope.productSpaceId)
     assertPersonalScopeCurrent(scope)
     return result
   } catch (error) {

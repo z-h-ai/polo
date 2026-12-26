@@ -229,10 +229,63 @@ async function fetchProjectsWithTimeout(
     : admin.listPersonalProjects(scope.accountId, scope.productSpaceId).then(response => response.projects)
   let timer: ReturnType<typeof setTimeout> | undefined
   try {
-    return await Promise.race([
+    const projects = await Promise.race([
       request,
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => reject(new Error('project context lookup timed out')), LIST_TIMEOUT_MS)
+      }),
+    ])
+    // POO-537 追修（E2E Bug1）: the scope's ARCHIVED partition rides the SAME
+    // read — the r4 default list EXCLUDES archived rows (spec D9), so the
+    // pre-write membership re-proof refused every write to an archived
+    // project with `prj_not_found` once the backend served the archive slice.
+    // The automations scheduler already merges the same two partitions
+    // (scheduler.ts listAccountProjectIds); the session path now does too
+    // (archivedAt 不改变可写性). The merged rows share the ONE cache entry and
+    // its TTL below, so a burst of sends never fires two lists per write.
+    const archived = await fetchArchivedPartitionWithTimeout(admin, scope)
+    return [...projects, ...archived]
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
+/** The scope's archived partition, BEST-EFFORT with the same deadline: it is
+ * consulted only after the default read answered, and any rejection (a
+ * backend without the archive slice — 404 / frozen shape, a transient
+ * failure, the timeout) contributes nothing instead of failing the
+ * resolution. Fail-closed stays byte-identical for non-members (both lists
+ * miss → `not_member`), and legacy backends keep today's behavior (nothing
+ * can be archived there). An adapter that predates the archive slice (a
+ * structural subset — test seams, older embedders) is detected and
+ * contributes nothing as well. */
+async function fetchArchivedPartitionWithTimeout(
+  admin: ProjectMembersAdmin,
+  scope: ResolvedCommittedScope,
+): Promise<ResolvedProjectRow[]> {
+  // Construction is guarded too: an adapter whose archived method throws
+  // synchronously (the tests' `boom` stubs) must contribute nothing, not
+  // fail the resolution — the promise's own `.catch` below would never
+  // attach past a construction-time throw.
+  let request: Promise<ResolvedProjectRow[]> | null = null
+  try {
+    request = scope.branch === 'enterprise'
+      ? typeof admin.listArchivedProjects === 'function'
+        ? admin.listArchivedProjects(scope.organizationEnterpriseId).then(response => response.projects)
+        : null
+      : typeof admin.listArchivedPersonalProjects === 'function'
+        ? admin.listArchivedPersonalProjects(scope.accountId, scope.productSpaceId).then(response => response.projects)
+        : null
+  } catch {
+    return []
+  }
+  if (!request) return []
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      request.catch(() => [] as ResolvedProjectRow[]),
+      new Promise<ResolvedProjectRow[]>(resolve => {
+        timer = setTimeout(() => resolve([]), LIST_TIMEOUT_MS)
       }),
     ])
   } finally {

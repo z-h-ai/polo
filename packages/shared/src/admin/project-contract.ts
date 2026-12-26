@@ -230,6 +230,20 @@ export type ProjectMigrationMappingResponse = z.output<typeof ProjectMigrationMa
 /* My apps (Q7/Q11): per-space "我的应用", publish/withdraw             */
 /* ------------------------------------------------------------------ */
 
+/** POO-538 (Q13-A): the fixed-library icon an app carries — ONE glyph id from
+ * the renderer's fixed lucide subset (the R1-a 淡彩底 + 线条图形 style) and
+ * ONE palette index into the confirmed 8-tone pastel ground. The glyph id
+ * list lives with the renderer's icon library; a spec whose glyph is not in
+ * that library (or a palette out of range) renders the letter fallback tile —
+ * the wire tolerates it here so an out-of-sync client never fails a row.
+ * Absent spec = the member saved before Q13-A (or the AI did not pick) — the
+ * letter fallback applies equally. */
+export const MyAppIconSpecSchema = z.object({
+  glyph: z.string().min(1).max(64),
+  palette: z.number().int().min(0).max(7),
+}).strict()
+export type MyAppIconSpec = z.output<typeof MyAppIconSpecSchema>
+
 /** One member-owned app in a space's "my apps" area. Mirrors the catalog
  * app shape minus space-level catalog identity: it becomes a catalog entry
  * (visibility `space`) only after publish. */
@@ -246,6 +260,15 @@ export const MyAppSummarySchema = z.object({
   publishedAt: isoTimestamp.nullable(),
   version: nonBlank(512),
   sizeBytes: z.number().int().min(0),
+  // POL-397: the app's save idempotency source key (`member_apps.sourceKey`,
+  // e.g. `genui:<sessionId>:<appId>`), passed through verbatim; '' = the row
+  // has none. Opened tolerantly like the POO-487 avatar — old admin servers
+  // omit the field and it reads as '' (no source key).
+  sourceKey: z.string().max(256).catch(''),
+  // POO-538 (Q13-A): the fixed-library icon spec the owner's client saved with
+  // the row. Tolerant on read exactly like sourceKey — old servers omit it and
+  // a malformed value degrades to the letter tile, never a failed list.
+  icon: MyAppIconSpecSchema.optional().catch(undefined),
   createdAt: isoTimestamp,
   updatedAt: isoTimestamp,
 }).strict()
@@ -270,6 +293,10 @@ export const CreateMyAppInputSchema = z.object({
    * canvas, ≤256 chars). The SAME key saves a NEW VERSION of the existing
    * row (answers 200 instead of 201) instead of duplicating it. */
   sourceKey: z.string().trim().min(1).max(256).optional(),
+  /** POO-538 (Q13-A): the fixed-library icon the member's client picked at
+   * save time. Optional — the save chain forwards it only when present, so
+   * an admin server from before this field keeps parsing every save. */
+  icon: MyAppIconSpecSchema.optional(),
 }).strict()
 export type CreateMyAppInput = z.output<typeof CreateMyAppInputSchema>
 
@@ -450,3 +477,96 @@ export const ListOrganizationColleaguesResponseR4Schema = ListOrganizationCollea
   contractVersion: z.literal(CLIENT_ENTERPRISE_CONTRACT_VERSION_R4),
 }).strict()
 export type ListOrganizationColleaguesResponseR4 = z.output<typeof ListOrganizationColleaguesResponseR4Schema>
+
+
+// ===== 追加区起点（POL-397，poo205 r4 归档切片）。上方 r1/r2/r3 常量与
+// ===== 全部 schema 一字不动。协商语义与 r3 同形：缺省/未知值答冻结形状；
+// ===== 仅精确 r4 字面量升级。归档/恢复命令无新错误码——403/404 沿用
+// ===== 既有角色面与不可枚举 404（错误词表冻结，只增不改，本切片零增）。
+// ===== admin 侧同源实现：polo-admin `src/lib/projects/contracts.ts` 的同名
+// ===== 追加区（语义逐字一致；仅引号风格随本文件）。
+
+/** POL-397：归档切片协商。r4 请求在 r3 形状上加 `archivedAt`（企业摘要与
+ * 个人摘要各自一份）；其余请求保持冻结字节——旧客户端永远看不到新键。 */
+export const PROJECT_CONTRACT_VERSION_R4 = 'poo205-contract-r4'
+/** 协商 r4 的查询参数值（与版本字面量同值；分开命名便于 grep 参数 token）。 */
+export const PROJECT_CONTRACT_R4_QUERY_VALUE = 'poo205-contract-r4'
+
+/** 线上的 `archivedAt`：ISO 时间串（已归档）或 null（未归档）。按冻结措辞
+ * 可选且可空——服务端在 r4 应答里总是写键（未归档为 null），可选性只为
+ * 容忍缓存/派生产物。 */
+const archivedAtWire = z.string().datetime({ offset: true }).nullable().optional()
+
+/** r4 企业摘要 = r3 摘要 + `archivedAt`。键序保持 r1-then-r3-then-r4，
+ * 每个旧形状是严格前缀。 */
+export const ProjectSummaryR4Schema = ProjectSummaryR3Schema.extend({
+  archivedAt: archivedAtWire,
+}).strict()
+export type ProjectSummaryR4 = z.output<typeof ProjectSummaryR4Schema>
+
+export const ListProjectsResponseR4Schema = ListProjectsResponseR3Schema.extend({
+  contractVersion: z.literal(PROJECT_CONTRACT_VERSION_R4),
+  projects: z.array(ProjectSummaryR4Schema).max(PROJECT_LIST_LIMIT_MAX),
+}).strict()
+export type ListProjectsResponseR4 = z.output<typeof ListProjectsResponseR4Schema>
+
+export const ProjectMutationResponseR4Schema = ProjectMutationResponseR3Schema.extend({
+  contractVersion: z.literal(PROJECT_CONTRACT_VERSION_R4),
+  project: ProjectSummaryR4Schema,
+}).strict()
+export type ProjectMutationResponseR4 = z.output<typeof ProjectMutationResponseR4Schema>
+
+/** r4 个人摘要 = 冻结 r2 摘要 + `archivedAt`（同样可选可空措辞）。个人面
+ * 不协商时仍答冻结 r2——客户端的 r2 支持探针字节不变。 */
+export const PersonalProjectSummaryR4Schema = PersonalProjectSummarySchema.extend({
+  archivedAt: archivedAtWire,
+}).strict()
+export type PersonalProjectSummaryR4 = z.output<typeof PersonalProjectSummaryR4Schema>
+
+export const ListPersonalProjectsResponseR4Schema = ListPersonalProjectsResponseSchema.extend({
+  contractVersion: z.literal(PROJECT_CONTRACT_VERSION_R4),
+  projects: z.array(PersonalProjectSummaryR4Schema).max(PROJECT_LIST_LIMIT_MAX),
+}).strict()
+export type ListPersonalProjectsResponseR4 = z.output<typeof ListPersonalProjectsResponseR4Schema>
+
+export const PersonalProjectMutationResponseR4Schema =
+  PersonalProjectMutationResponseSchema.extend({
+    contractVersion: z.literal(PROJECT_CONTRACT_VERSION_R4),
+    project: PersonalProjectSummaryR4Schema,
+  }).strict()
+export type PersonalProjectMutationResponseR4 = z.output<
+  typeof PersonalProjectMutationResponseR4Schema
+>
+
+// ===== POO-537 追加（POL-397 r4 协商联合）。语义与上方 r1/r3 联合同形：
+// ===== `archivedAt` 可选可空，r1/r3 体不带该键，因此联合的判定完全由
+// ===== `contractVersion` 字面量承担——r4 体被 r3/r1 的 `.strict()` 拒收
+// =====（多键），r1/r3 体被 r4 的版本字面量拒收；解析结果无歧义。调用方
+// =====（pm 服务的 r4 协商与渲染端的 C-02 探测）以应答的 contractVersion
+// ===== 是否为 `poo205-contract-r4` 读出后台是否服务归档切片。
+
+export const ListProjectsResponseR4NegotiatedSchema = z.union([
+  ListProjectsResponseR4Schema,
+  ListProjectsResponseR3Schema,
+  ListProjectsResponseSchema,
+])
+export type ListProjectsResponseR4Negotiated = z.output<typeof ListProjectsResponseR4NegotiatedSchema>
+
+export const ListPersonalProjectsResponseR4NegotiatedSchema = z.union([
+  ListPersonalProjectsResponseR4Schema,
+  ListPersonalProjectsResponseSchema,
+])
+export type ListPersonalProjectsResponseR4Negotiated = z.output<typeof ListPersonalProjectsResponseR4NegotiatedSchema>
+
+export const ProjectMutationResponseR4NegotiatedSchema = z.union([
+  ProjectMutationResponseR4Schema,
+  ProjectMutationResponseR3Schema,
+  ProjectMutationResponseSchema,
+])
+export type ProjectMutationResponseR4Negotiated = z.output<typeof ProjectMutationResponseR4NegotiatedSchema>
+
+export const PersonalProjectMutationResponseR4NegotiatedSchema = z.union([
+  PersonalProjectMutationResponseR4Schema,
+  PersonalProjectMutationResponseSchema,
+])
+export type PersonalProjectMutationResponseR4Negotiated = z.output<typeof PersonalProjectMutationResponseR4NegotiatedSchema>

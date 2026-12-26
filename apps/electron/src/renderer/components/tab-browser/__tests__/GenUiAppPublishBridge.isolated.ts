@@ -39,8 +39,9 @@ type GenUiAppPublishResult = import('@polo-ai/ui/chat/GenUiAppCard').GenUiAppPub
 
 const toastSuccess = mock((_message: string, _opts?: unknown) => {})
 const toastError = mock((_message: string, _opts?: unknown) => {})
+const toastInfo = mock((_message: string, _opts?: unknown) => {})
 mock.module('sonner', () => ({
-  toast: { success: toastSuccess, error: toastError, warning: () => {}, info: () => {} },
+  toast: { success: toastSuccess, error: toastError, warning: () => {}, info: toastInfo },
 }))
 mock.module('react-i18next', () => ({
   useTranslation: () => ({ t: (key: string) => key }),
@@ -48,17 +49,47 @@ mock.module('react-i18next', () => ({
 }))
 // The bridge reads the optional contexts at click time and needs a committed
 // scope triple for the save leg — the stubs provide it; the Main legs
-// themselves are stubbed in `electronAPI` per test.
+// themselves are stubbed in `electronAPI` per test. POO-539: the unified save
+// also reads the TabShell launcher (the device-local entry leg), so the
+// context is mocked with a recording installApp the tests can assert on.
+const installedApps: Array<Record<string, unknown>> = []
+const installAppCalls: Array<Record<string, unknown>> = []
+let spaceContextValue: Record<string, unknown> = {
+  accountId: 'acc-1',
+  activeProductSpaceId: 'space-1',
+  productSpaceContextKey: 'acc-1|space-1',
+}
 mock.module('@/context/ProductSpaceContext', () => ({
-  useOptionalProductSpaceContext: () => ({ accountId: 'acc-1', activeProductSpaceId: 'space-1' }),
+  useOptionalProductSpaceContext: () => spaceContextValue,
 }))
 mock.module('@/context/AppShellContext', () => ({
   useOptionalAppShellContext: () => ({ activeWorkspaceId: 'ws-1' }),
 }))
+mock.module('@/context/TabShellContext', () => ({
+  useTabShell: () => ({
+    installedApps,
+    installApp: async (app: Record<string, unknown>) => { installAppCalls.push(app) },
+    openApp: () => {},
+    removeApp: async () => {},
+    isReady: true,
+  }),
+}))
 
-afterEach(() => {
+afterEach(async () => {
   toastSuccess.mockClear()
   toastError.mockClear()
+  toastInfo.mockClear()
+  installedApps.length = 0
+  installAppCalls.length = 0
+  spaceContextValue = {
+    accountId: 'acc-1',
+    activeProductSpaceId: 'space-1',
+    productSpaceContextKey: 'acc-1|space-1',
+  }
+  window.localStorage.clear()
+  // The queue keeps a module-level cache — drop it so tests read fresh.
+  const { __resetGenUiAppSpaceSyncForTests } = await import('@/lib/gen-ui-app-space-sync')
+  __resetGenUiAppSpaceSyncForTests()
 })
 
 const { render, cleanup, act } = await import('@testing-library/react')
@@ -123,30 +154,31 @@ describe('watchUnclaimedPublishResult (⋯ menu 保存到空间 result toast, PO
   })
 })
 
-describe('GenUiAppPublishBridge mounted — the ⋯-menu save toasts its outcome (POO-341)', () => {
-  /** Mount the REAL bridge with the Main legs stubbed in `electronAPI`. */
-  function mountBridge(mainLegs: { packageGenUiAppArtifact?: (...args: unknown[]) => Promise<unknown>; myAppsCreate?: (...args: unknown[]) => Promise<unknown> }) {
-    const original = Object.getOwnPropertyDescriptor(window, 'electronAPI')
-    Object.defineProperty(window, 'electronAPI', {
-      configurable: true,
-      value: {
-        packageGenUiAppArtifact: mainLegs.packageGenUiAppArtifact,
-        myAppsCreate: mainLegs.myAppsCreate,
-      },
-    })
-    const view = render(React.createElement(GenUiAppPublishBridge))
-    return {
-      dispatch(request: { requestId: string }) {
-        act(() => { window.dispatchEvent(new CustomEvent(GENUI_APP_PUBLISH_EVENT, { detail: { sessionId: 'sess-1', appId: 'app-1', title: 'Demo', ...request } })) })
-      },
-      restore() {
-        cleanup()
-        if (original) Object.defineProperty(window, 'electronAPI', original)
-        else delete (window as { electronAPI?: unknown }).electronAPI
-      },
-    }
+/** Mount the REAL bridge with the Main legs stubbed in `electronAPI`. */
+function mountBridge(mainLegs: { packageGenUiAppArtifact?: (...args: unknown[]) => Promise<unknown>; myAppsCreate?: (...args: unknown[]) => Promise<unknown>; pinCanvasTab?: (...args: unknown[]) => Promise<unknown> }) {
+  const original = Object.getOwnPropertyDescriptor(window, 'electronAPI')
+  Object.defineProperty(window, 'electronAPI', {
+    configurable: true,
+    value: {
+      packageGenUiAppArtifact: mainLegs.packageGenUiAppArtifact,
+      myAppsCreate: mainLegs.myAppsCreate,
+      browserArea: mainLegs.pinCanvasTab ? { pinCanvasTab: mainLegs.pinCanvasTab } : undefined,
+    },
+  })
+  const view = render(React.createElement(GenUiAppPublishBridge))
+  return {
+    dispatch(request: { requestId: string; indexPath?: string; version?: number; icon?: { glyph: string; palette: number } }) {
+      act(() => { window.dispatchEvent(new CustomEvent(GENUI_APP_PUBLISH_EVENT, { detail: { sessionId: 'sess-1', appId: 'app-1', title: 'Demo', ...request } })) })
+    },
+    restore() {
+      cleanup()
+      if (original) Object.defineProperty(window, 'electronAPI', original)
+      else delete (window as { electronAPI?: unknown }).electronAPI
+    },
   }
+}
 
+describe('GenUiAppPublishBridge mounted — the ⋯-menu save toasts its outcome (POO-341)', () => {
   it('an UNCLAIMED save (⋯ menu) runs the chain and toasts SUCCESS', async () => {
     const harness = mountBridge({
       packageGenUiAppArtifact: async () => ({ ok: true, bundleTempPath: '/tmp/poo341/bundle.zip' }),
@@ -197,6 +229,137 @@ describe('GenUiAppPublishBridge mounted — the ⋯-menu save toasts its outcome
       expect(toastError).not.toHaveBeenCalled()
     } finally {
       unsubscribe()
+      harness.restore()
+    }
+  })
+})
+
+describe('GenUiAppPublishBridge mounted — the POO-539 unified save (本机入口 + 空间行 + 待补队列)', () => {
+  it('a save with an indexPath runs the LOCAL leg first: audited install with sourceKey + icon + file URL', async () => {
+    const harness = mountBridge({
+      pinCanvasTab: async () => ({ ok: true }),
+      packageGenUiAppArtifact: async () => ({ ok: true, bundleTempPath: '/tmp/poo539/bundle.zip' }),
+      myAppsCreate: async () => ({ status: 201 }),
+    })
+    try {
+      harness.dispatch({
+        requestId: 'unified-ok',
+        indexPath: '/home/u/sessions/sess-1/data/genui-apps/app-1/index.html',
+        icon: { glyph: 'Calculator', palette: 2 },
+      })
+      await act(async () => {})
+      expect(toastSuccess).toHaveBeenCalledWith('genui.app.savedToMyApps')
+      // The device-local entry carries the merge key, the icon pick and the
+      // pinned bundle URL.
+      expect(installAppCalls).toEqual([{
+        id: 'gen-ui-app-app-1',
+        name: 'Demo',
+        url: expect.stringMatching(/^file:\/\/\/.*\/app-1\/index\.html$/),
+        icon: { glyph: 'Calculator', palette: 2 },
+        sourceKey: 'genui:sess-1:app-1',
+        type: 'webapp',
+        createdAt: expect.any(Number),
+        order: 1,
+      }])
+      expect(toastError).not.toHaveBeenCalled()
+    } finally {
+      harness.restore()
+    }
+  })
+
+  it('an OFFLINE space leg keeps the local entry and QUEUES the save (queuedLocally)', async () => {
+    const harness = mountBridge({
+      pinCanvasTab: async () => ({ ok: true }),
+      packageGenUiAppArtifact: async () => ({ ok: true, bundleTempPath: '/tmp/poo539/bundle.zip' }),
+      myAppsCreate: async () => { throw new Error('network unreachable') },
+    })
+    try {
+      const results: GenUiAppPublishResult[] = []
+      const unsubscribe = onGenUiAppPublishResult('unified-offline', (result) => { results.push(result) })
+      harness.dispatch({
+        requestId: 'unified-offline',
+        indexPath: '/home/u/sessions/sess-1/data/genui-apps/app-1/index.html',
+      })
+      await act(async () => {})
+      unsubscribe()
+      // The card hears a failure, but a DEFERRED one — the device-local
+      // entry stands and the save rides the queue.
+      expect(results).toEqual([{
+        requestId: 'unified-offline',
+        ok: false,
+        error: 'network unreachable',
+        errorCode: 'save-failed',
+        queuedLocally: true,
+      }])
+      expect(installAppCalls).toHaveLength(1)
+      // The queue holds the save under this context and drops it on a
+      // sourceKey match (the drain's dedupe).
+      const { loadPendingGenUiSaves } = await import('@/lib/gen-ui-app-space-sync')
+      const saves = loadPendingGenUiSaves('v1:acc-1|space-1')
+      expect(saves).toEqual([expect.objectContaining({
+        sourceKey: 'genui:sess-1:app-1',
+        sessionId: 'sess-1',
+        appId: 'app-1',
+      })])
+      // The claimed request keeps the card's own inline state; the SAME
+      // dispatch UNCLAIMED (the ⋯ menu) reports the queued state as a toast.
+      harness.dispatch({ requestId: 'unified-offline-menu', indexPath: '/home/u/sessions/sess-1/data/genui-apps/app-1/index.html' })
+      await act(async () => {})
+      expect(toastInfo).toHaveBeenCalledWith('genui.app.saveQueuedOffline')
+      // Dedupe by sourceKey: two failures, still one queue entry.
+      expect(loadPendingGenUiSaves('v1:acc-1|space-1')).toHaveLength(1)
+    } finally {
+      harness.restore()
+    }
+  })
+
+  it('a PERSONAL space saves device-locally only — no space leg, no queue', async () => {
+    spaceContextValue = {
+      accountId: 'acc-1',
+      activeProductSpaceId: 'space-1',
+      productSpaceContextKey: 'acc-1|space-1',
+      activeProductSpace: { kind: 'personal' },
+    }
+    let createCalls = 0
+    const harness = mountBridge({
+      pinCanvasTab: async () => ({ ok: true }),
+      packageGenUiAppArtifact: async () => ({ ok: true, bundleTempPath: '/tmp/poo539/bundle.zip' }),
+      myAppsCreate: async () => { createCalls += 1; return { status: 201 } },
+    })
+    try {
+      const results: GenUiAppPublishResult[] = []
+      const unsubscribe = onGenUiAppPublishResult('unified-personal', (result) => { results.push(result) })
+      harness.dispatch({
+        requestId: 'unified-personal',
+        indexPath: '/home/u/sessions/sess-1/data/genui-apps/app-1/index.html',
+      })
+      await act(async () => {})
+      unsubscribe()
+      expect(results).toEqual([{ requestId: 'unified-personal', ok: true, savedAsNewVersion: false }])
+      expect(createCalls).toBe(0)
+      expect(installAppCalls).toHaveLength(1)
+      const { loadPendingGenUiSaves } = await import('@/lib/gen-ui-app-space-sync')
+      expect(loadPendingGenUiSaves('v1:acc-1|space-1')).toEqual([])
+    } finally {
+      harness.restore()
+    }
+  })
+
+  it('a failed AUDIT leaves no local entry; the space-only save still succeeds', async () => {
+    const harness = mountBridge({
+      pinCanvasTab: async () => ({ ok: false, error: 'bundle not found' }),
+      packageGenUiAppArtifact: async () => ({ ok: true, bundleTempPath: '/tmp/poo539/bundle.zip' }),
+      myAppsCreate: async () => ({ status: 201 }),
+    })
+    try {
+      harness.dispatch({
+        requestId: 'unified-audit-fail',
+        indexPath: '/home/u/sessions/sess-1/data/genui-apps/app-1/index.html',
+      })
+      await act(async () => {})
+      expect(installAppCalls).toHaveLength(0)
+      expect(toastSuccess).toHaveBeenCalledWith('genui.app.savedToMyApps')
+    } finally {
       harness.restore()
     }
   })

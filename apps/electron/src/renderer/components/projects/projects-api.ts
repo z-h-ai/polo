@@ -135,6 +135,13 @@ export function toLightweightProjectInput(project: WireProjectSummary, productSp
     ...('fileEditPolicy' in project
       ? { fileEditPolicy: project.fileEditPolicy ?? null }
       : {}),
+    // POO-537 (POL-397 r4): the archive stamp travels with the row so a
+    // tab opened from it wears the 「已归档」 badge (HOME5-A-05). Tolerant
+    // read: r1/r3 rows carry no key = unarchived; an r4 row's null is
+    // normalized to absent (未归档) at this boundary.
+    ...('archivedAt' in project && typeof project.archivedAt === 'string'
+      ? { archivedAt: project.archivedAt }
+      : {}),
     myRole: project.myRole,
   }
 }

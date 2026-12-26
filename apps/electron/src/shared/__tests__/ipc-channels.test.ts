@@ -420,13 +420,16 @@ const EXPECTED_CHANNELS: string[] = [
   "pi:getProviderBaseUrl",
   "pi:getProviderModels",
   "pm:addProjectMembers",
+  "pm:archiveProject",
   "pm:createProject",
   "pm:ensureDefaultProject",
+  "pm:listArchivedProjects",
   "pm:listOrganizationColleagues",
   "pm:listProductSpacesR3",
   "pm:listProjectMembers",
   "pm:listProjects",
   "pm:removeProjectMember",
+  "pm:restoreProject",
   "pm:updateProject",
   "pm:updateProjectMember",
   "power:getKeepAwake",
@@ -656,7 +659,7 @@ const EXPECTED_CHANNELS: string[] = [
   "workspaces:checkSlug",
   "workspaces:create",
   "workspaces:get",
-  "workspaces:updateRemote",
+  "workspaces:updateRemote"
 ]
 
 const EXPECTED_COUNT = EXPECTED_CHANNELS.length

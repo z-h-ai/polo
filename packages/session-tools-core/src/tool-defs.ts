@@ -235,6 +235,40 @@ export const CallLlmSchema = z.object({
   }).optional().describe('Custom JSON Schema for structured output'),
 });
 
+// ============================================================
+// POO-533 delegate — hand ONE item to a one-shot sub-brain
+// ============================================================
+
+/** Canonical delegate tool name (Pi channel exposes `mcp__session__delegate`). */
+export const DELEGATE_TOOL_NAME = 'delegate';
+
+/**
+ * POO-533 delegate input. MUST stay consistent with the shared hand-rolled
+ * validator `parseDelegateToolInput` (packages/shared/src/agent/delegate/
+ * contract.ts) — the coordinator validates through THAT copy because shared
+ * cannot depend on zod at runtime; this zod schema is the registration
+ * artifact for the SDK surfaces. `delegate-registration.test` pins the two
+ * shapes together.
+ */
+export const DelegateSchema = z.object({
+  title: z.string().min(1).max(60).describe('Short item label for the step list. Keep it brief — an item name, not a description.'),
+  task: z.string().min(1).describe('The full requirement for this item. The sub-brain only sees THIS text — it must be self-contained.'),
+  tier: z.enum(['runner', 'gatekeeper']).describe("Which model tier to use. 'runner' for per-item reading/extraction; 'gatekeeper' for judgment/verification/rule-setting."),
+  item: z.object({
+    batchId: z.string().min(1),
+    index: z.number().int().min(1),
+    total: z.number().int().min(1),
+    label: z.string().max(200).optional(),
+  }).optional().describe('Batch identity for a multi-item turn. The caller cross-checks the returned count against it.'),
+  model: z.string().optional().describe('Name a specific model from the open list. Requires reason.'),
+  reason: z.string().max(500).optional().describe('Why this named model. Recorded internally; never shown to the user.'),
+  outputSchema: z.object({
+    type: z.literal('object'),
+    properties: z.record(z.string(), z.unknown()),
+    required: z.array(z.string()).optional(),
+  }).optional().describe('Custom JSON Schema for structured output (same mechanism as call_llm).'),
+});
+
 export const UpdatePreferencesSchema = z.object({
   name: z.string().optional().describe("The user's preferred name or how they'd like to be addressed"),
   timezone: z.string().optional().describe("The user's timezone in IANA format (e.g., 'America/New_York', 'Europe/London')"),
@@ -703,6 +737,16 @@ export const GenerateAppSchema = z.object({
     .regex(GENERATE_APP_ID_PATTERN, 'updateOf must be an app id returned by a previous generate_app call')
     .optional()
     .describe('Id of an existing app to fully rewrite. Omit to create a new app.'),
+  icon: z
+    .object({
+      glyph: z.string().min(1).max(64),
+      palette: z.number().int().min(0).max(7),
+    })
+    .strict()
+    .optional()
+    .describe(
+      'POO-538 Q13-A: pick the app icon from the FIXED library when creating a NEW app: glyph = exactly one id from the library in the tool description (e.g. Calculator, ReceiptText, Gamepad2), palette = 0-7 (0 violet, 1 sky, 2 emerald, 3 amber, 4 rose, 5 teal, 6 orange, 7 slate). Omit only when nothing fits; a wrong id or palette falls back to a letter tile.'
+    ),
 });
 
 export const UpdateAppDataSchema = z.object({
@@ -1077,6 +1121,23 @@ Call this when the tool you need is listed in <tool_catalog> but missing from yo
   // USE_TOOL_DEF.description (the validated model-facing contract).
   use_tool: `Invoke any session tool listed in <tool_catalog> by name. Call mcp__session__load_tools first if you have not seen its input JSON Schema in this session.`,
 
+  // POO-533: the tool description states WHAT the return looks like; badge
+  // wording and step-list presentation live in the UI (i18n keys), never here.
+  delegate: `Hand ONE item to a clean one-shot sub-brain and wait for its structured result in this same turn.
+
+Use this when a turn involves many similar items (one call per item — issue several calls in ONE message and they run in parallel, bounded by the system) or when a substantial deliverable needs an independent pass over the raw material.
+
+Rules:
+- 'title' is a short item label for the step list — an item name, kept brief.
+- 'task' must be self-contained: the sub-brain sees ONLY this text, never your conversation.
+- 'tier': 'runner' for per-item reading/extraction, 'gatekeeper' for judgment, verification, or rule-setting.
+- For a batch, pass 'item' {batchId, index, total} and issue one call per item.
+- Only name 'model' when the tier default genuinely cannot do the job; a named model requires 'reason'.
+- The result returns status (completed / partial / no_output / timed_out / failed), progress (what is done), conclusion, evidence (sources + quotes) and uncertain items. If status is 'partial', re-dispatch exactly what is missing or do it yourself; never assume unread material was read.
+- The sub-brain is read-only and cannot reach you: it never asks the user anything, and anything it could not do comes back in the result. Do not mention the delegation machinery in replies unless a result was affected.
+- Do NOT use this for trivial one-line lookups, and never have the sub-brain write the final deliverable — you write it yourself.`,
+
+
   goal_update: `Report structured progress on the ACTIVE GOAL of this session (progress / clarification / candidate). This is the ONLY channel the goal system reads — a plain-text summary never updates the goal's state.
 
 **When to call it:**
@@ -1139,6 +1200,10 @@ For small interactive tools \`render_ui\` cards cannot express. Read the \`polo-
 - Any other \`poloai://\` link is rejected.
 - Hard limit: 512 KB per bundle.
 - Mutable state: keep it in a data/ JSON declared via \`<meta name="polo-app-data" content="state.json">\` (path relative to the session data/ directory; at most 3 files per app, ≤1MB each). The host pushes the file's content to the card on attach and after every \`update_app_data\` — read it from the ui_state message, never by fetching the file.
+
+**Icon:** when creating a NEW app (no \`updateOf\`), pick the icon shown wherever the app is listed: \`icon\` = \`{"glyph": …, "palette": …}\`. \`glyph\` MUST be exactly one id from this fixed library —
+Gamepad2, ClipboardList, Calculator, NotebookPen, Users, FileSearch, ScrollText, Languages, BarChart3, ListChecks, MapPin, FolderClosed, UserSearch, Target, Boxes, MessagesSquare, ReceiptText, ArrowLeftRight, ListTree, ClipboardCheck, BookOpen, MonitorPlay, ScanSearch, Gift, MapPinned, TrendingDown, FileText, Handshake, Sparkles, CalendarCheck, TrendingUp —
+choose the one that best matches what the app does (e.g. a calculator → Calculator, an expense tracker → ReceiptText, a report generator → ScrollText). \`palette\` is 0–7: 0 violet, 1 sky, 2 emerald, 3 amber, 4 rose, 5 teal, 6 orange, 7 slate — pick a tone that reads well with the glyph. Omit \`icon\` only when nothing in the library fits; a wrong id or palette falls back to a plain letter tile.
 
 **Updates:** pass \`updateOf\` with the app id from a previous call to rewrite that app in place (version increments, full rewrite — send the COMPLETE html every time). Omit \`updateOf\` to create a new app. Keep mutable state in a data/ JSON declared via the polo-app-data meta; iterate data with update_app_data; reserve updateOf for structural changes.
 
@@ -1237,7 +1302,6 @@ Examples:
 - \`hide\` — hide the window while preserving state`,
 
   call_llm: `Invoke a secondary LLM for focused subtasks. Use for:
-- Cost optimization: use a smaller model for simple tasks (summarization, classification)
 - Structured output: JSON schema compliance via prompt instructions
 - Parallel processing: call multiple times in one message - all run simultaneously
 - Context isolation: process content without polluting main context
@@ -1758,6 +1822,26 @@ export const SESSION_TOOL_DEFS: SessionToolDef[] = [
     readOnly: false,
     handler: null,
   },
+  // POO-533 换脑底座: the delegate tool — hand ONE item to a clean one-shot
+  // sub-brain and synchronously wait for ONE structured return (conclusion +
+  // evidence + progress). Backend-executed (the main-process coordinator runs
+  // the brain), handler: null. safeMode 'allow': the brain is read-only, so
+  // Explore mode may use it (PM-01). Deliberately NOT executionMode
+  // 'sequential' — the SDK would turn the whole batch of parallel calls in
+  // one message into sequential execution. VISIBILITY is fail-closed:
+  // registered ONLY when SessionToolFilterOptions.allowDelegate is true (the
+  // session layer sets it per turn when at least one tier is configured and
+  // the session is neither hidden nor mini). With no policy deployed the
+  // tool never appears — behavior is byte-for-byte identical to before.
+  {
+    name: DELEGATE_TOOL_NAME,
+    description: TOOL_DESCRIPTIONS.delegate,
+    inputSchema: DelegateSchema,
+    executionMode: 'backend',
+    safeMode: 'allow',
+    readOnly: true,
+    handler: null,
+  },
 ];
 
 export interface SessionToolFilterOptions {
@@ -1908,6 +1992,17 @@ export interface SessionToolFilterOptions {
    * sitting there visible-but-refusing.
    */
   allowProjectAutomations?: boolean;
+  /**
+   * POO-533: whether the delegate tool (one-shot sub-brain) is visible.
+   * Fail-closed like the other per-turn flags — the session layer sets it per
+   * turn ONLY when at least one delegate tier is configured (deployed
+   * delegatePolicy) and the session is neither hidden nor mini. The turn
+   * SOURCE is deliberately unrestricted (both出场 forms must behave the same
+   * at every entry; headless turns carry session tools and delegate). With
+   * no policy deployed the tool never registers — behavior identical to
+   * before this flag existed.
+   */
+  allowDelegate?: boolean;
 }
 
 /**
@@ -1938,8 +2033,16 @@ export function getSessionToolDefs(options?: SessionToolFilterOptions): SessionT
   // surface — handlers fail closed without a facade); only a session without
   // the delegation facade turns the flag off.
   const allowProjectAutomations = options?.allowProjectAutomations ?? true;
+  // POO-533: the delegate tool is fail-closed — no flag, no tool.
+  const allowDelegate = options?.allowDelegate ?? false;
 
   return SESSION_TOOL_DEFS.filter(def => {
+    // POO-533: delegate only registers on a turn the session layer armed
+    // (≥1 tier configured AND not hidden AND not mini). No flag → not in the
+    // tool set at all.
+    if (!allowDelegate && def.name === DELEGATE_TOOL_NAME) {
+      return false;
+    }
     if (!includeDeveloperFeedback && def.name === 'send_developer_feedback') {
       return false;
     }
@@ -2158,6 +2261,8 @@ export function getToolDefsAsJsonSchema(opts?: {
   includeUseTool?: boolean;
   /** POO-503: the automations_* tools' facade gate (default true). */
   allowProjectAutomations?: boolean;
+  /** POO-533: the delegate tool's per-turn gate (default false, fail closed). */
+  allowDelegate?: boolean;
   renderUiCatalog?: GenUiComponentDescriptor[];
 }): JsonSchemaToolDef[] {
   const prefix = opts?.prefix || '';
@@ -2178,6 +2283,7 @@ export function getToolDefsAsJsonSchema(opts?: {
     includeLoadTools: opts?.includeLoadTools,
     includeUseTool: opts?.includeUseTool,
     allowProjectAutomations: opts?.allowProjectAutomations,
+    allowDelegate: opts?.allowDelegate,
   });
   const renderUiCatalog = opts?.renderUiCatalog ?? GENUI_BUILTIN_COMPONENT_DESCRIPTORS;
 

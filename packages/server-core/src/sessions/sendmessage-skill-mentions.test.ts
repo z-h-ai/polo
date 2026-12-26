@@ -1108,6 +1108,387 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     expect(JSON.stringify(chatCalls[1]).split('INSTRUCTIONS FOR Alpha')).toHaveLength(2)
   }, 20_000)
 
+  it('POO-502: an ack-reported undelivered steer re-queues the FULL original send shape — original bubble text, options, attachments, ids preserved', async () => {
+    catalogBehavior.catalog = { callable: [projectSkillFixture('alpha', 'Alpha')], unavailable: [] }
+    const fakeAgent = installAgent()
+    // Ack-style redirect: success on the wire, and the turn reports the steer
+    // undelivered by the EXACT text it handed to redirect() (the Pi wrapper's
+    // steer_ack{accepted:false} / turn-end fallback shape).
+    let pendingSteer: string | null = null
+    ;(fakeAgent as unknown as { redirect: (text: string) => boolean }).redirect = (text: string) => {
+      redirectCalls.push(text)
+      pendingSteer = text
+      return true
+    }
+    let releaseControl: () => void = () => {}
+    const turnGate = new Promise<void>(resolve => { releaseControl = resolve })
+    const invocationSources: Array<string | undefined> = []
+    ;(fakeAgent as unknown as { setCurrentTurnInvocationSource: (source: unknown) => void }).setCurrentTurnInvocationSource = (source: unknown) => {
+      invocationSources.push(source as string | undefined)
+    }
+    ;(fakeAgent as unknown as { chat: unknown }).chat = async function* (message: string, attachments: unknown, options: unknown) {
+      chatCalls.push({ message, attachments, options })
+      if (chatCalls.length === 1) await turnGate
+      if (pendingSteer !== null) {
+        const text = pendingSteer
+        pendingSteer = null
+        yield { type: 'steer_undelivered' as const, message: text }
+      }
+      for (const event of [{ type: 'complete' as const }]) yield event
+    }
+    const managed = seedProjectSession('sm-ack-steer-undelivered', { isProcessing: false }) as never as {
+      agent?: unknown
+      isProcessing: boolean
+      messageQueue: Array<Record<string, unknown>>
+      pendingSteerSends?: Array<Record<string, unknown>>
+      messages: Array<{ id: string; role: string; content: string }>
+    }
+    managed.agent = fakeAgent
+
+    const first = sm.sendMessage('sm-ack-steer-undelivered', 'first message')
+    await waitUntil(() => chatCalls.length === 1)
+    expect(managed.isProcessing).toBe(true)
+
+    // Steer a mention message WITH the full send shape into the live turn.
+    const sendOptions = {
+      invocationSource: 'desktop' as const,
+      fileEdit: { target: { path: '/tmp/report.md', fileName: 'report.md' } },
+      optimisticMessageId: 'optimistic-1',
+    }
+    const attachments = [{ type: 'text' as const, path: '/tmp/notes.txt', name: 'notes.txt', mimeType: 'text/plain', size: 12 }]
+    const storedAttachments = [{ id: 'att-1', type: 'text', name: 'notes.txt', mimeType: 'text/plain', size: 12, storedPath: '/tmp/stored/notes.txt' }]
+    const second = sm.sendMessage(
+      'sm-ack-steer-undelivered',
+      'check [skill:alpha] steered mid-turn',
+      attachments as never,
+      storedAttachments as never,
+      sendOptions as never,
+    )
+    await second
+    const steeredId = managed.messages.find(m => m.role === 'user' && m.content.startsWith('check [skill:alpha]'))!.id
+
+    // The runtime record keeps the assembled redirect text AND the original
+    // bubble text side by side.
+    expect(managed.pendingSteerSends).toHaveLength(1)
+    const record = managed.pendingSteerSends![0]!
+    expect(redirectCalls[0]).toContain('<invoked_skills>')
+    expect(record.text).toBe(redirectCalls[0])
+    expect(record.message).toBe('check [skill:alpha] steered mid-turn')
+    expect(record.messageId).toBe(steeredId)
+    expect(record.options).toEqual(sendOptions)
+    expect(record.attachments).toEqual(attachments)
+    expect(record.storedAttachments).toEqual(storedAttachments)
+    expect(record.optimisticMessageId).toBe('optimistic-1')
+
+    // The turn ends with the steer undelivered: the report pairs to the
+    // record and re-queues the FULL original shape (the ordinary queue-entry
+    // field set), never the skill-assembled text.
+    releaseControl()
+    await first
+    await waitUntil(() => chatCalls.length === 2)
+    expect(managed.messageQueue).toHaveLength(0)
+    expect(managed.pendingSteerSends).toHaveLength(0)
+    // The replay ran on the SAME message id with the user bubble's ORIGINAL
+    // text (plus the turn's own context blocks — the wasInterrupted reminder
+    // and the recorded fileEdit target — but never the skill-assembled body);
+    // the bodies reached the model exactly once via the replay-assembled
+    // options.
+    expect(chatCalls[1]!.message).toContain('check [skill:alpha] steered mid-turn')
+    expect(chatCalls[1]!.message).not.toContain('<invoked_skills>')
+    expect(chatCalls[1]!.message).not.toContain('INSTRUCTIONS FOR Alpha')
+    // POO-502 r3 (review P2): the recorded path does NOT stamp
+    // wasInterrupted — the replay's previous turn ended completely, so the
+    // "previous response was cut short" context note (built on a false fact)
+    // must be absent.
+    expect(chatCalls[1]!.message).not.toContain('previous assistant response was interrupted')
+    const replayOptions = chatCalls[1]!.options as { satisfiedSkillSlugs?: string[] }
+    expect(replayOptions.satisfiedSkillSlugs).toEqual(['alpha'])
+    // The recorded send options survive the re-queue: the replayed turn binds
+    // the recorded invocationSource and rides the recorded fileEdit target.
+    expect(invocationSources.at(-1)).toBe('desktop')
+    expect(chatCalls[1]!.message).toContain('<file_edit_target>')
+  }, 20_000)
+
+  it('POO-502: a delivered steer leaves no stale record — a later same-text undelivered steer re-queues its OWN message id', async () => {
+    // 「继续」is the everyday repeated short text: if turn 1's DELIVERED
+    // steer record lingered past its turn, turn 2's undelivered report would
+    // pair to the stale record and re-queue turn 1's message id — the new
+    // bubble would sit at「已转交」with no reply. The turn boundary sweeps
+    // the records at the NEXT turn's start (r4 P1-1: not at the previous
+    // turn's end — the handoff exits must keep the records alive until their
+    // steer_undelivered report is consumed); steer_undelivered events are all
+    // consumed before that point.
+    const fakeAgent = installAgent()
+    // Ack-style redirect: success on the wire, records ride pendingSteerSends.
+    ;(fakeAgent as unknown as { redirect: (text: string) => boolean }).redirect = (text: string) => {
+      redirectCalls.push(text)
+      return true
+    }
+    let releaseTurn1: () => void = () => {}
+    const turnGate1 = new Promise<void>(resolve => { releaseTurn1 = resolve })
+    let releaseTurn2: () => void = () => {}
+    const turnGate2 = new Promise<void>(resolve => { releaseTurn2 = resolve })
+    let pendingSteer2: string | null = null
+    ;(fakeAgent as unknown as { chat: unknown }).chat = async function* (message: string, attachments: unknown, options: unknown) {
+      chatCalls.push({ message, attachments, options })
+      if (chatCalls.length === 1) await turnGate1
+      if (chatCalls.length === 2) {
+        await turnGate2
+        // Turn 2's steer is reported undelivered by the exact text handed to
+        // redirect(); turn 1's steer was DELIVERED and reports nothing.
+        if (pendingSteer2 !== null) {
+          const text = pendingSteer2
+          pendingSteer2 = null
+          yield { type: 'steer_undelivered' as const, message: text }
+        }
+      }
+      for (const event of [{ type: 'complete' as const }]) yield event
+    }
+    const managed = seedProjectSession('sm-ack-steer-stale-record', { isProcessing: false }) as never as {
+      agent?: unknown
+      isProcessing: boolean
+      messageQueue: Array<{ messageId?: string }>
+      pendingSteerSends?: Array<{ text: string; messageId: string; message: string }>
+      messages: Array<{ id: string; role: string; content: string }>
+    }
+    managed.agent = fakeAgent
+
+    // Turn 1: steer「继续」into the live turn — the base delivers it, so NO
+    // undelivered report ever comes back.
+    const first = sm.sendMessage('sm-ack-steer-stale-record', 'first message')
+    await waitUntil(() => chatCalls.length === 1)
+    expect(managed.isProcessing).toBe(true)
+    const steer1 = sm.sendMessage('sm-ack-steer-stale-record', '继续')
+    await steer1
+    const steerBubbles1 = managed.messages.filter(m => m.role === 'user' && m.content === '继续')
+    expect(steerBubbles1).toHaveLength(1)
+    const steer1Id = steerBubbles1[0]!.id
+    expect(managed.pendingSteerSends).toHaveLength(1)
+    expect(managed.pendingSteerSends![0]!.messageId).toBe(steer1Id)
+
+    // Turn 1 ends: the record LINGERS past the boundary (r4 P1-1 — a handoff
+    // exit may still owe the report its record) …
+    releaseTurn1()
+    await first
+    await waitUntil(() => managed.isProcessing === false)
+    expect(managed.pendingSteerSends).toHaveLength(1)
+
+    // Turn 2: the SAME text steered into a NEW turn — and this time NOT
+    // delivered. The sweep fires at the NEXT turn's start, before turn 2
+    // records anything of its own.
+    const second = sm.sendMessage('sm-ack-steer-stale-record', 'second message')
+    await waitUntil(() => chatCalls.length === 2)
+    // The next turn's start swept turn 1's record.
+    expect(managed.pendingSteerSends).toHaveLength(0)
+    const steer2 = sm.sendMessage('sm-ack-steer-stale-record', '继续')
+    await steer2
+    const steerBubbles2 = managed.messages.filter(m => m.role === 'user' && m.content === '继续')
+    expect(steerBubbles2).toHaveLength(2)
+    const steer2Id = steerBubbles2[1]!.id
+    expect(managed.pendingSteerSends).toHaveLength(1)
+    expect(managed.pendingSteerSends![0]!.messageId).toBe(steer2Id)
+
+    releaseTurn2()
+    pendingSteer2 = '继续'
+    await second
+    // The report pairs to turn 2's record: the replay runs on turn 2's
+    // message id (observable through the replay's user_message event — the
+    // existingMessageId path emits the EXISTING bubble, no new one).
+    await waitUntil(() => chatCalls.length === 3)
+    expect(managed.messageQueue).toHaveLength(0)
+    expect(managed.pendingSteerSends).toHaveLength(0)
+    const processingEvents = events.filter(e => e.type === 'user_message' && (e as { status?: string }).status === 'processing') as Array<{ message: { id: string } }>
+    expect(processingEvents.length).toBeGreaterThanOrEqual(1)
+    expect(processingEvents.at(-1)!.message.id).toBe(steer2Id)
+    // No duplicate bubble: still exactly two「继续」bubbles.
+    expect(managed.messages.filter(m => m.role === 'user' && m.content === '继续')).toHaveLength(2)
+    // The replayed turn got the original text.
+    expect(chatCalls[2]!.message).toContain('继续')
+  }, 20_000)
+
+  it('POO-502 r3: a user stop restores the undelivered-steer text to the input box — no report, no auto new turn', async () => {
+    const fakeAgent = installAgent()
+    // Ack-style redirect: success on the wire. The engine clears its ack
+    // registry SILENTLY on a user stop (pi-agent.ts r3 — "stopping means do
+    // not start new turns"), so NO steer_undelivered event arrives and the
+    // session layer must restore the record itself.
+    ;(fakeAgent as unknown as { redirect: (text: string) => boolean }).redirect = (text: string) => {
+      redirectCalls.push(text)
+      return true
+    }
+    const teardownLatches: number[] = []
+    ;(fakeAgent as unknown as { beginStopTeardown?: () => void }).beginStopTeardown = () => {
+      teardownLatches.push(1)
+    }
+    let releaseControl: () => void = () => {}
+    const turnGate = new Promise<void>(resolve => { releaseControl = resolve })
+    ;(fakeAgent as unknown as { chat: unknown }).chat = async function* (message: string, attachments: unknown, options: unknown) {
+      chatCalls.push({ message, attachments, options })
+      if (chatCalls.length === 1) await turnGate
+      for (const event of [{ type: 'complete' as const }]) yield event
+    }
+    const managed = seedProjectSession('sm-ack-steer-userstop', { isProcessing: false }) as never as {
+      agent?: unknown
+      isProcessing: boolean
+      messageQueue: Array<Record<string, unknown>>
+      pendingSteerSends?: Array<{ text: string; messageId: string; message: string }>
+      messages: Array<{ id: string; role: string; content: string }>
+    }
+    managed.agent = fakeAgent
+
+    const first = sm.sendMessage('sm-ack-steer-userstop', 'first message')
+    await waitUntil(() => chatCalls.length === 1)
+    expect(managed.isProcessing).toBe(true)
+
+    // Steer「继续」into the live turn: recorded; no ack comes back before
+    // the user stops.
+    const steer = sm.sendMessage('sm-ack-steer-userstop', '继续')
+    await steer
+    expect(managed.pendingSteerSends).toHaveLength(1)
+    expect(managed.messageQueue).toHaveLength(0)
+    const steerBubbleId = managed.messages.find(m => m.role === 'user' && m.content === '继续')!.id
+
+    // The user stops: the record body rides the queued-texts restoration, the
+    // engine latch is armed BEFORE any await window (r4 P2), and the steered
+    // bubble goes away exactly like the queued ones (r4 P1-2 — the renderer
+    // only drops isQueued bubbles, so the server must remove this one).
+    await sm.cancelProcessing('sm-ack-steer-userstop')
+    const interrupted = events.find(e => e.type === 'interrupted') as { queuedMessages?: string[] } | undefined
+    expect(interrupted).toBeDefined()
+    expect(interrupted!.queuedMessages).toContain('继续')
+    expect(managed.messageQueue).toHaveLength(0)
+    expect(managed.pendingSteerSends).toHaveLength(0)
+    expect(teardownLatches).toHaveLength(1)
+    expect(managed.messages.some(m => m.id === steerBubbleId)).toBe(false)
+
+    // The turn's own exit finds an empty queue: nothing auto-replays.
+    releaseControl()
+    await first
+    await waitUntil(() => managed.isProcessing === false)
+    expect(chatCalls).toHaveLength(1)
+    expect(managed.messageQueue).toHaveLength(0)
+  }, 20_000)
+
+  it('POO-502 r4: a handoff boundary keeps the records until the report is consumed — the re-queue keeps the full send shape', async () => {
+    // The plan-submission / auth-request / question exits run
+    // interruptForHandoff → setProcessing(false) SYNCHRONOUSLY while the
+    // engine's steer_undelivered report is still queued (Pi reports on
+    // handoff reasons). The records must survive that boundary — a sweep at
+    // the end would drop them before the report is consumed and the re-queue
+    // would fall back to the legacy single-slot shape.
+    catalogBehavior.catalog = { callable: [projectSkillFixture('alpha', 'Alpha')], unavailable: [] }
+    const fakeAgent = installAgent()
+    // Ack-style redirect: success on the wire; the engine's report (simulated
+    // below through processEvent) carries the assembled text.
+    ;(fakeAgent as unknown as { redirect: (text: string) => boolean }).redirect = (text: string) => {
+      redirectCalls.push(text)
+      return true
+    }
+    let releaseControl: () => void = () => {}
+    const turnGate = new Promise<void>(resolve => { releaseControl = resolve })
+    ;(fakeAgent as unknown as { chat: unknown }).chat = async function* (message: string, attachments: unknown, options: unknown) {
+      chatCalls.push({ message, attachments, options })
+      if (chatCalls.length === 1) await turnGate
+      for (const event of [{ type: 'complete' as const }]) yield event
+    }
+    const managed = seedProjectSession('sm-ack-steer-handoff', { isProcessing: false }) as never as {
+      agent?: unknown
+      isProcessing: boolean
+      messageQueue: Array<Record<string, unknown>>
+      pendingSteerSends?: Array<{ text: string; messageId: string; message: string }>
+      steeredUserMessageId?: string
+      messages: Array<{ id: string; role: string; content: string; steered?: boolean }>
+    }
+    managed.agent = fakeAgent
+
+    // A live turn with a mention message steered into it: the record carries
+    // the assembled redirect text AND the original bubble text.
+    const first = sm.sendMessage('sm-ack-steer-handoff', 'first message')
+    await waitUntil(() => chatCalls.length === 1)
+    expect(managed.isProcessing).toBe(true)
+    const steer = sm.sendMessage('sm-ack-steer-handoff', 'check [skill:alpha] steered mid-turn')
+    await steer
+    expect(managed.pendingSteerSends).toHaveLength(1)
+    const record = managed.pendingSteerSends![0]!
+    expect(record.text).toBe(redirectCalls[0])
+    const steeredBubbleId = record.messageId
+    expect(managed.steeredUserMessageId).toBe(steeredBubbleId)
+
+    // The handoff boundary: interruptForHandoff (the engine's report is
+    // queued behind it) then setProcessing(false) — the records MUST still be
+    // there afterwards.
+    ;(fakeAgent as unknown as { interruptForHandoff: (reason: unknown) => void }).interruptForHandoff = () => {}
+    ;(sm as unknown as { setProcessing: (m: unknown, processing: boolean) => void }).setProcessing(managed, false)
+    expect(managed.pendingSteerSends).toHaveLength(1)
+
+    // The event loop now consumes the engine's report (simulated with the
+    // exact text the engine was handed): it must hit the record and re-queue
+    // the FULL original shape.
+    await sm['processEvent'](managed as never, { type: 'steer_undelivered' as const, message: record.text })
+    expect(managed.messageQueue).toHaveLength(1)
+    const entry = managed.messageQueue[0] as Record<string, unknown>
+    expect(entry.message).toBe('check [skill:alpha] steered mid-turn')
+    expect(entry.messageId).toBe(steeredBubbleId)
+    expect(managed.pendingSteerSends).toHaveLength(0)
+    expect(managed.steeredUserMessageId).toBeUndefined()
+    const bubble = managed.messages.find(m => m.id === steeredBubbleId) as { steered?: boolean } | undefined
+    expect(bubble).toBeDefined()
+    expect(bubble!.steered).toBeFalsy()
+    releaseControl()
+    await first
+  }, 20_000)
+
+  it('POO-502 r4: a silent teardown with the queue cleared drops the steer exactly like the queued messages', async () => {
+    // cancelAllProcessing / goal pause / goal end run the SILENT cancel with
+    // the queue cleared: the renderer neither restores queued texts nor drops
+    // queued bubbles on a message-less interrupted event. The steered records
+    // follow the SAME fate — bubble removed (server-side), text dropped, no
+    // auto replay.
+    const fakeAgent = installAgent()
+    ;(fakeAgent as unknown as { redirect: (text: string) => boolean }).redirect = (text: string) => {
+      redirectCalls.push(text)
+      return true
+    }
+    let releaseControl: () => void = () => {}
+    const turnGate = new Promise<void>(resolve => { releaseControl = resolve })
+    ;(fakeAgent as unknown as { chat: unknown }).chat = async function* (message: string, attachments: unknown, options: unknown) {
+      chatCalls.push({ message, attachments, options })
+      if (chatCalls.length === 1) await turnGate
+      for (const event of [{ type: 'complete' as const }]) yield event
+    }
+    const managed = seedProjectSession('sm-ack-steer-silent', { isProcessing: false }) as never as {
+      agent?: unknown
+      isProcessing: boolean
+      messageQueue: Array<Record<string, unknown>>
+      pendingSteerSends?: Array<{ text: string; messageId: string; message: string }>
+      messages: Array<{ id: string; role: string; content: string }>
+    }
+    managed.agent = fakeAgent
+
+    const first = sm.sendMessage('sm-ack-steer-silent', 'first message')
+    await waitUntil(() => chatCalls.length === 1)
+    const steer = sm.sendMessage('sm-ack-steer-silent', '继续')
+    await steer
+    expect(managed.pendingSteerSends).toHaveLength(1)
+    const steerBubbleId = managed.messages.find(m => m.role === 'user' && m.content === '继续')!.id
+
+    await sm.cancelProcessing('sm-ack-steer-silent', true)
+    const interrupted = events.filter(e => e.type === 'interrupted').at(-1) as { message?: unknown; queuedMessages?: string[] } | undefined
+    expect(interrupted).toBeDefined()
+    expect(interrupted!.message).toBeUndefined()
+    expect(interrupted!.queuedMessages).toContain('继续')
+    // Bubble removed server-side; nothing left to auto-replay.
+    expect(managed.messages.some(m => m.id === steerBubbleId)).toBe(false)
+    expect(managed.messageQueue).toHaveLength(0)
+    expect(managed.pendingSteerSends).toHaveLength(0)
+
+    releaseControl()
+    await first
+    await waitUntil(() => managed.isProcessing === false)
+    expect(chatCalls).toHaveLength(1)
+    expect(managed.messageQueue).toHaveLength(0)
+  }, 20_000)
+
   it('a replayed message steered into ANOTHER live turn gets its snapshot bodies in the redirect; storage untouched (patch A4 P3)', async () => {
     catalogBehavior.catalog = { callable: [projectSkillFixture('alpha', 'Alpha')], unavailable: [] }
     redirectSteers = true

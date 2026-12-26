@@ -31,16 +31,32 @@ const TOOL_DISPLAY_NAMES: Record<string, string> = {
   // names are the canonical registry names used by the Claude adapter).
   'edit_file_at': 'Editing File',
   'open_file_in_sidebar': 'Opening File',
+
+  // POO-533: the delegate parent row. POO-536 (r2 定案): the display name is
+  // the decision wording in this mapping's fixed-English register
+  // (zh-Hans renders 「子智能体」 through the UI's turnCard.delegateBadge
+  // i18n key; the inline label reads toolInput.title, never this mapping).
+  // A neutral noun — carries no tier / model / cost wording (RC-04/RC-05).
+  'delegate': 'Subagent',
+  'mcp__session__delegate': 'Subagent',
 };
 
 /**
  * Set of tool names that represent parent task tools (subagent launchers).
  * The SDK renamed 'Task' to 'Agent' in v0.2.72 — both must be recognised.
  * Add future renames here instead of scattering checks across the codebase.
+ *
+ * POO-533: the delegate tool joins the parent-task family in BOTH channel
+ * spellings (`delegate` bare = Claude channel, `mcp__session__delegate` = Pi
+ * channel). Consequences (M11 — same commit as the tool registration): the
+ * step list groups the brain's sub-activities under the delegate row, the
+ * collapsed summary counts the whole delegation as ONE step, and the parent
+ * row's renderer path treats it as a parent (no "open details", no inline
+ * tier/model leakage — see TurnCard's delegate guards).
  */
-export const PARENT_TASK_TOOLS: ReadonlySet<string> = new Set(['Task', 'Agent']);
+export const PARENT_TASK_TOOLS: ReadonlySet<string> = new Set(['Task', 'Agent', 'delegate', 'mcp__session__delegate']);
 
-/** Check whether a tool name is a parent task tool (Task or Agent). */
+/** Check whether a tool name is a parent task tool (Task, Agent or delegate). */
 export const isParentTaskTool = (name: string): boolean => PARENT_TASK_TOOLS.has(name);
 
 /**

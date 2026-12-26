@@ -59,6 +59,9 @@ export type LightweightProjectInput = {
   /** POL-379 (POO-358): see ActiveProjectRef.fileEditPolicy. */
   fileEditPolicy?: ProjectFileEditPolicy | null
   myRole: ProjectRole
+  /** POO-537 (POL-397): the archive moment the tab badge renders; absent =
+   * unarchived (an r1/r3 row, or the r4 row's null normalized away). */
+  archivedAt?: string
 }
 
 export function activeProjectRefOf(accountId: string, project: LightweightProjectInput): ActiveProjectRef {

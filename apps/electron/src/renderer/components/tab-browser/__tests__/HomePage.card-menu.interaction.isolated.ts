@@ -344,7 +344,7 @@ function workCard(projectId: string): HTMLElement {
 // =============================================================================
 
 describe('POO-430 U3 — 悬停显隐（⋯ 与 继续/开始 按钮）', () => {
-  it('横卡与工作卡都是 group 卡：⋯ 按钮 28px 方、默认透明、group-hover/group-focus-within 浮现，aria-label=更多操作', async () => {
+  it('工作卡 ⋯ 按钮 28px 方、默认透明、group-hover/group-focus-within 浮现，aria-label=更多操作；继续卡 POO-537 起没有「…」（spec M7/D1，HOME5-P-11）', async () => {
     installProjectDirectory([projectSummary('pj-hover', '悬停项目')])
     render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
     await waitFor(() => expect(screen.getAllByTestId('home-project-card')).toHaveLength(1))
@@ -365,11 +365,12 @@ describe('POO-430 U3 — 悬停显隐（⋯ 与 继续/开始 按钮）', () => 
     expect(menu.className).toContain('group-focus-within:opacity-100')
     expect(menu.className).toContain('focus-visible:opacity-100')
 
-    const continueMenu = screen.getByTestId('home-continue-card')
-      .querySelector('[data-testid="home-project-menu"]') as HTMLButtonElement
-    expect(continueMenu.className).toContain('group-hover:opacity-100')
-    expect(continueMenu.className).toContain('group-focus-within:opacity-100')
-    expect(screen.getByTestId('home-continue-card').className).toContain('group')
+    // POO-537 (M7 定案): the continue card has NO ⋯ menu at all — it is
+    // 「你手上正在做的事」, not a directory row. The card keeps its group
+    // chrome (the 继续/开始 button still hover-reveals).
+    const continueCard = screen.getByTestId('home-continue-card')
+    expect(continueCard.querySelector('[data-testid="home-project-menu"]')).toBeNull()
+    expect(continueCard.className).toContain('group')
   })
 
   it('工作卡右下角继续/开始文字按钮同款显隐：有真实会话=继续对话，没有=开始对话', async () => {
@@ -615,17 +616,17 @@ describe('POO-430 U3 + Fix-A（审查修复）— 重命名/项目设置/成员 
     await waitFor(() => expect(enterProjectLightweightSpy).toHaveBeenCalledTimes(1))
     expect(enterProjectLightweightSpy.mock.calls[0]?.[3]).toBeUndefined()
 
-    // The continue card carries a REAL conversation — its whole-card onClick
-    // enters WITH the target. A menu item click through the fence would fire a
-    // SECOND (plain) enter; the fence keeps it at exactly one.
-    fireEvent.click(screen.getByTestId('home-continue-card').querySelector('[data-testid="home-project-menu-pin"]')!)
-    await waitFor(() => expect(enterProjectLightweightSpy).toHaveBeenCalledTimes(1))
+    // POO-537 (M7): the continue card has no menu — the former「横卡同款
+    // 不冒泡」third act is moot (a menu-click through a fence cannot happen
+    // where no menu exists). Its whole-card click still enters exactly once.
+    fireEvent.click(screen.getByTestId('home-continue-card'))
+    await waitFor(() => expect(enterProjectLightweightSpy).toHaveBeenCalledTimes(2))
 
     // The work-card 继续 button DOES enter — with the forced target, once.
     fireEvent.click(workCard('pj-card').querySelector('[data-testid="home-project-resume"]')!)
-    await waitFor(() => expect(enterProjectLightweightSpy).toHaveBeenCalledTimes(2))
-    expect(enterProjectLightweightSpy.mock.calls[1]?.[1]).toMatchObject({ id: 'pj-card' })
-    expect(enterProjectLightweightSpy.mock.calls[1]?.[3]).toEqual({ targetSessionId: 's-card' })
+    await waitFor(() => expect(enterProjectLightweightSpy).toHaveBeenCalledTimes(3))
+    expect(enterProjectLightweightSpy.mock.calls[2]?.[1]).toMatchObject({ id: 'pj-card' })
+    expect(enterProjectLightweightSpy.mock.calls[2]?.[3]).toEqual({ targetSessionId: 's-card' })
   })
 })
 

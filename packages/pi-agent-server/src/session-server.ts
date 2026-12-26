@@ -29,7 +29,7 @@ import { createPoloRetrySettingsManager } from './retry-policy.ts';
 import { createOutputLimitPolicy, installOutputLimitStream, type OutputLimitHooks, type OutputLimitPolicy } from './turn-runtime/output-limit.ts';
 import { DEFAULT_COMPACTION_RESERVE_TOKENS, createCompactionChain, runCompactionWithDeadline } from './turn-runtime/compaction.ts';
 import { CONTINUATION_LIMITS, zeroAutoCounters } from './turn-runtime/turn-state-machine.ts';
-import { createTurnRuntime, type TurnRuntime, type TurnRuntimePlanDeps } from './turn-runtime/turn-runtime.ts';
+import { createTurnRuntime, type TurnRuntime, type TurnRuntimePlanDeps, type TurnRuntimePreDeliverDeps } from './turn-runtime/turn-runtime.ts';
 import { createToolTruncationGate, type ToolTruncationGate } from './turn-runtime/tool-truncation.ts';
 import { INCOMPLETE_TOOL_ARGS_RESULT } from './turn-runtime/reminders.ts';
 import { resolveTurnRuntimeParams } from './turn-runtime/params.ts';
@@ -78,6 +78,13 @@ setBedrockProviderModule(bedrockProviderModule);
 import { resolvePiModel, isDeniedMiniModelId, isModelNotFoundError } from './model-resolution.ts';
 import { pickProviderAppropriateMiniModel } from './pick-mini-model.ts';
 import { ProxyToolRegistry } from './proxy-tool-registry.ts';
+// POO-533 换脑底座：worker 侧脑子运行器（自建工具层、独立在途表，H5/H6/H7/H8）。
+import { DelegateRunner } from './delegate-run.ts';
+import { DELEGATE_PROJECT_CONTEXT_TOOLS, DELEGATE_CONNECTOR_TOOLS } from '../../shared/src/agent/delegate/toolset.ts';
+import { BATCH_DELEGATE_NUDGE_TEXT, judgeBatchDelegateNudge } from '../../shared/src/agent/delegate/batch-nudge.ts';
+import { resolveDelegateRuntimeParams } from '../../shared/src/agent/delegate/runtime-params.ts';
+import { createTurnOutputState, noteSuccessfulRead, noteSuccessfulWrite, substantialOutputMet, type TurnOutputState } from '../../shared/src/agent/delegate/turn-output.ts';
+import { unwrapUseToolInvocation } from '@polo-ai/session-tools-core';
 import {
   buildCustomEndpointModelDef,
   normalizeCustomEndpointModelEntry,
@@ -111,6 +118,9 @@ import {
 // (module top level creates/rotates the interceptor log) in this subprocess.
 import { clearActiveSessionTools } from '../../shared/src/pi-context-registry.ts';
 import { applyPromptActiveSessionTools, applyToolResponseActiveSessionTools } from './active-session-tools.ts';
+// POO-502: steer acknowledgement bookkeeping (see the module header for the
+// two loss windows this closes). The controller is pure; this file only wires it.
+import { createSteerAckController } from './steer-ack.ts';
 
 // ============================================================
 // Types — JSONL Protocol
@@ -203,7 +213,20 @@ type InboundMessage =
   | { type: 'pre_tool_use_response'; requestId: string; action: 'allow' | 'block' | 'modify'; input?: Record<string, unknown>; reason?: string }
   | { type: 'abort'; canonicalTurnId?: string }
   | { type: 'mini_completion'; id: string; prompt: string }
-  | { type: 'llm_query'; id: string; request: LLMQueryRequest; isolation?: 'no-tools' }
+  | {
+      type: 'llm_query';
+      id: string;
+      request: LLMQueryRequest;
+      isolation?: 'no-tools';
+      /**
+       * POO-533: 信封新字段（LLMQueryRequest 形状不变）。thinkingLevel =
+       * 这次调用的思考档位（缺省保持 HELPER_THINKING_LEVEL 旧行为）；
+       * strictModel = 主进程已按档位解析好 request.model，worker 不做
+       * 兼容回退，模型不兼容/解析不到时直接失败并如实报型号。
+       */
+      thinkingLevel?: string;
+      strictModel?: boolean;
+    }
   | { type: 'llm_query_cancel'; id: string }
   | { type: 'ensure_session_ready'; id: string }
   | { type: 'set_model'; model: string }
@@ -211,7 +234,7 @@ type InboundMessage =
   | { type: 'compact'; id: string; customInstructions?: string }
   | { type: 'set_auto_compaction'; id: string; enabled: boolean }
   | RuntimeConfigUpdateMessage
-  | { type: 'steer'; message: string }
+  | { type: 'steer'; id?: string; message: string }
   | { type: 'token_update'; piAuth: { provider: string; credential: PiCredential } }
   | {
       /** POO-481 (plan §4): the main process' answer to one `polo_plan_verify` request. */
@@ -219,6 +242,19 @@ type InboundMessage =
       requestId: string;
       ok: boolean;
       /** ok=true: `{ overall, items: [{ id, passed, note? }], summary }` (plan §4). */
+      verdict?: unknown;
+      error?: string;
+    }
+  // POO-533 换脑底座：三条入站消息（可选新增；老主进程不发，行为不变）。
+  | { type: 'delegate_run'; id: string; parentToolUseId: string; canonicalTurnId: string; request: import('../../shared/src/agent/delegate/contract.ts').DelegateRunRequest }
+  | { type: 'delegate_cancel'; id: string }
+  | { type: 'delegate_tool_response'; requestId: string; result: { content: string; isError: boolean } }
+  | {
+      /** POO-534: the main process' answer to one `polo_pre_deliver_verify` request. */
+      type: 'pre_deliver_verify_response';
+      requestId: string;
+      ok: boolean;
+      /** ok=true: `{ overall: 'passed'|'failed', issues?: [{kind, detail, sources?}] }` (plan §3.6). */
       verdict?: unknown;
       error?: string;
     }
@@ -245,7 +281,9 @@ type EnrichedToolExecutionStartEvent = Extract<AgentSessionEvent, { type: 'tool_
 type OutboundAgentEvent = AgentSessionEvent | EnrichedToolExecutionStartEvent;
 
 /** Messages to main process (stdout) */
-interface OutboundReady { type: 'ready'; sessionId: string | null }
+// POO-502: capabilities advertises optional protocol features; the ack
+// counterpart of an id-bearing `steer` is `{ type: 'steer_ack', id, accepted }`.
+interface OutboundReady { type: 'ready'; sessionId: string | null; capabilities: readonly string[] }
 interface OutboundEvent { type: 'event'; canonicalTurnId: string; event: OutboundAgentEvent }
 interface OutboundPreToolUseReq {
   type: 'pre_tool_use_request';
@@ -299,6 +337,21 @@ interface OutboundRuntimeConfigUpdateResult {
 }
 interface OutboundSessionIdUpdate { type: 'session_id_update'; sessionId: string }
 interface OutboundError { type: 'error'; canonicalTurnId?: string; message: string; code?: string }
+// POO-533 换脑底座：两条出站消息（可选新增；老主进程忽略未知类型）。
+interface OutboundDelegateToolReq {
+  type: 'delegate_tool_request';
+  delegateId: string;
+  requestId: string;
+  toolName: string;
+  args: Record<string, unknown>;
+}
+interface OutboundDelegateResult {
+  type: 'delegate_result';
+  id: string;
+  result: import('../../shared/src/agent/delegate/contract.ts').DelegateResultMessage['result'];
+}
+/** POO-502: acknowledgement for one id-bearing inbound `steer`. */
+interface OutboundSteerAck { type: 'steer_ack'; id: string; accepted: boolean }
 
 type OutboundMessage =
   | OutboundReady
@@ -312,7 +365,10 @@ type OutboundMessage =
   | OutboundSetAutoCompactionResult
   | OutboundRuntimeConfigUpdateResult
   | OutboundSessionIdUpdate
-  | OutboundError;
+  | OutboundSteerAck
+  | OutboundError
+  | OutboundDelegateToolReq
+  | OutboundDelegateResult;
 
 // ============================================================
 // State
@@ -338,6 +394,19 @@ let unsubscribeEvents: (() => void) | null = null;
 let activeTurnRuntime: TurnRuntime | null = null;
 let mainSettingsManager: ReturnType<typeof createPoloRetrySettingsManager> | null = null;
 const compactionChain = createCompactionChain();
+
+/**
+ * POO-502: id-bearing steers are acknowledged (`steer_ack`) instead of being
+ * silently handed to the base queue. `beginTurn`/`closeTurn` bracket the turn
+ * in handleAdmittedPrompt; the finalize-time close fires from the runtime's
+ * emit closures BEFORE the terminal events (and from the legacy error catch),
+ * so the main process still consumes the acks within the ending turn.
+ */
+const steerAck = createSteerAckController({
+  getSession: () => piSession,
+  reply: (id, accepted) => send({ type: 'steer_ack', id, accepted }),
+  debug: debugLog,
+});
 
 /**
  * POO-435 (review R2): the most recent Polo-resolved thinking level, as the
@@ -478,6 +547,145 @@ function planRuntimeDeps(turnId: string): TurnRuntimePlanDeps {
     emitFinalSnapshot: tid => {
       const record = store.getRecord();
       if (record) emitPlanUpdate(record, undefined, tid);
+    },
+  };
+}
+
+/**
+ * POO-534 (plan §3.6) — the main process' answers to `polo_pre_deliver_verify`
+ * requests. Same resolver-table discipline as `pendingPlanVerifies`:
+ * registration BEFORE the request goes on the wire, `preDeliverVerifyAbandoned`
+ * drops the entry, and a late `pre_deliver_verify_response` without a pending
+ * request is dropped.
+ */
+const pendingPreDeliverVerifies = new Map<string, (response: { ok: boolean; verdict?: unknown; error?: string }) => void>();
+
+// ============================================================
+// POO-534 — the per-turn output tracking (够分量门槛) and the 出场① nudge
+// observation. ONE module-level tracker, reset at every turn admission; the
+// tool wrapper (wrapSingleTool — EVERY tool, builtin and proxy alike, runs
+// through it) feeds it.
+// ============================================================
+
+/** POO-534: the per-turn tracker state comes from the SHARED pure accounting (turn-output.ts — the same口径 the tests drive). */
+let turnTracking: TurnOutputState = createTurnOutputState();
+
+/** Turn admission / teardown resets the tracker — stale turns never leak in. */
+function resetTurnOutputTracking(): void {
+  turnTracking = createTurnOutputState();
+}
+
+/**
+ * POO-534 阻塞 1 修正: Pi session tools register as `mcp__session__<name>`
+ * (session-tool-defs.ts adds the prefix the Pi SDK expects), so BARE-name
+ * comparisons (`=== 'delegate'`) never matched — the whole 出场① /
+ * threshold tracking was dead code on the Pi channel. Strip the prefix
+ * first; a `use_tool` dispatch is unwrapped to the INNER tool (its args are
+ * `{ name, arguments }`).
+ */
+function bareObservedToolName(toolName: string): string {
+  return toolName.replace(/^(mcp__session__|session__)/, '');
+}
+
+/**
+ * Record one tool observation into the per-turn tracker (called for EVERY
+ * executed tool result, error or not). The write/read byte·path accounting
+ * lives in the SHARED pure module (turn-output.ts):
+ *  - written bytes = THIS turn's actually-written content (Write.content /
+ *    Edit new_string), NOT the on-disk size — a one-line edit of a ≥4KB
+ *    file stays below the threshold (NP-16); files produced by Bash etc.
+ *    carry no content bytes and are NOT counted (known limitation, left to
+ *    acceptance observation);
+ *  - read paths = SUCCESSFUL `Read` calls only (directory tools' arguments
+ *    do not count — 阻塞 1/建议 13 口径), strings normalized;
+ *  - `delegate` marks on ANY outcome, `generate_app` on success only.
+ */
+function noteTurnToolObservation(sdkToolName: string, inputObj: Record<string, unknown>, isError: boolean): void {
+  const bareName = bareObservedToolName(sdkToolName);
+  if (bareName === 'use_tool') {
+    // A use_tool dispatch: observe the INNER tool with its unwrapped args.
+    const unwrapped = unwrapUseToolInvocation(inputObj, bare => true);
+    if (unwrapped.ok) {
+      noteTurnToolObservation(bareObservedToolName(unwrapped.bareName), unwrapped.args, isError);
+    }
+    return;
+  }
+  if (bareName === 'delegate') {
+    turnTracking.delegateCalled = true;
+    return;
+  }
+  if (bareName === 'generate_app') {
+    if (!isError) turnTracking.generateAppCalled = true;
+    return;
+  }
+  if (isError) return;
+  noteSuccessfulWrite(turnTracking, bareName, inputObj);
+  noteSuccessfulRead(turnTracking, bareName, inputObj);
+}
+
+/** Whether the delegate tool is REALLY registered this session (the Pi session set carries the `mcp__session__` prefix). */
+function delegateRegisteredForSession(): boolean {
+  return proxyToolRegistry.sessionToolNames.includes(`mcp__session__delegate`);
+}
+
+/**
+ * The 出场① nudge (plan §3.6): evaluated on a SUCCESSFUL read result —
+ * the moment the model has demonstrated batch reading. All judgment inputs
+ * come from THIS turn's tracker; fires at most once per turn (alreadyNudged),
+ * never after a `delegate` call, never without the tool REALLY registered
+ * (阻塞 1: the registered name carries the session prefix).
+ */
+function maybeBatchDelegateNudge(sdkToolName: string): string | undefined {
+  if (bareObservedToolName(sdkToolName) !== 'Read') return undefined;
+  const shouldNudge = judgeBatchDelegateNudge({
+    distinctReadPaths: turnTracking.readPaths.size,
+    delegateCalled: turnTracking.delegateCalled,
+    delegateAvailable: delegateRegisteredForSession(),
+    batchThreshold: resolveDelegateRuntimeParams().batchThreshold,
+    alreadyNudged: turnTracking.batchNudged,
+  });
+  if (!shouldNudge) return undefined;
+  turnTracking.batchNudged = true;
+  debugLog(`batch-delegate-nudge: ${turnTracking.readPaths.size} distinct read paths this turn — appending the 出场① hint`);
+  return BATCH_DELEGATE_NUDGE_TEXT;
+}
+
+/**
+ * POO-534 — the turn runtime's pre-delivery surface, wired to the tracker and
+ * the `pre_deliver_verify` wire (the exact surface session-server passes to
+ * createTurnRuntime). The substantial-output threshold reads the SHARED
+ * DELEGATE_RUNTIME parameter table (`substantialOutputMinBytes`; the sum of
+ * this turn's written/modified files, or `generate_app` was called).
+ */
+function preDeliverRuntimeDeps(turnId: string): TurnRuntimePreDeliverDeps {
+  return {
+    preDeliverActive: () => {
+      if (!TURN_RUNTIME_FLAGS.preDeliverCheck) return false;
+      // 阻塞 2 修正口径: THIS turn's actually-written content bytes (see
+      // turn-output.ts), not the on-disk file size.
+      return substantialOutputMet(turnTracking, resolveDelegateRuntimeParams().substantialOutputMinBytes);
+    },
+    writtenPaths: () => [...turnTracking.writtenPaths],
+    preDeliverVerify: (requestId, payload) => new Promise<{ ok: boolean; verdict?: unknown; error?: string }>(resolve => {
+      pendingPreDeliverVerifies.set(requestId, resolve);
+      send({
+        type: 'event',
+        canonicalTurnId: turnId,
+        event: {
+          type: 'polo_pre_deliver_verify',
+          requestId,
+          writtenPaths: payload.writtenPaths,
+          ...(payload.replyExcerpt ? { replyExcerpt: payload.replyExcerpt } : {}),
+          waitMs: payload.waitMs,
+        } as unknown as OutboundAgentEvent,
+      });
+    }),
+    preDeliverVerifyAbandoned: requestId => {
+      const resolver = pendingPreDeliverVerifies.get(requestId);
+      if (resolver) {
+        pendingPreDeliverVerifies.delete(requestId);
+        resolver({ ok: false, error: 'pre-deliver verification wait abandoned' });
+      }
     },
   };
 }
@@ -1309,6 +1517,14 @@ function wrapSingleTool(tool: ToolDefinition<any, any>): ToolDefinition<any, any
       throw error;
     }
 
+    // POO-534: feed the per-turn output tracker (written/read paths,
+    // delegate & generate_app marks) — observation only, the result is
+    // untouched here. Runs for EVERY tool result, all execution policies.
+    {
+      const detailsForTracking = result.details as { isError?: unknown } | null | undefined;
+      noteTurnToolObservation(sdkToolName, inputObj, detailsForTracking?.isError === true);
+    }
+
     // --- Post-execute: large response summarization ---
 
     const resultText = result.content
@@ -1382,6 +1598,20 @@ function wrapSingleTool(tool: ToolDefinition<any, any>): ToolDefinition<any, any
           };
         }
       }
+    }
+
+    // POO-534 出场① (plan §3.6): one FIXED hint appended to a SUCCESSFUL
+    // read-tool result when this turn crosses the batch threshold — the same
+    // wrapper-append surface `buildSystemPermissionHint` uses (output is
+    // never rewritten; one appended text item at the very end). Gated by the
+    // shared pure judgment (threshold from DELEGATE_RUNTIME; never fires
+    // without the delegate tool or after a delegate call; once per turn).
+    const batchNudge = maybeBatchDelegateNudge(sdkToolName);
+    if (batchNudge) {
+      return {
+        content: [...result.content, { type: 'text', text: batchNudge }],
+        details: result.details,
+      };
     }
 
     return result;
@@ -1494,6 +1724,13 @@ async function queryLlm(
      * built-in tools, no extensions, no global/project settings discovery.
      */
     isolation?: 'no-tools';
+    /**
+     * POO-533 信封字段（LLMQueryRequest 形状不变）：思考档位与严格型号。
+     * strictModel 为真时模型不兼容/解析不到直接失败（不回退）——型号是
+     * 主进程档位解析的结果，静默替换违反 Q14。
+     */
+    thinkingLevel?: string;
+    strictModel?: boolean;
   },
 ): Promise<LLMQueryResult> {
   if (!initConfig) throw new Error('Cannot run queryLlm: init not received');
@@ -1522,6 +1759,13 @@ async function queryLlm(
     const resolvedProvider = (resolved as any)?.provider;
     const isCompatible = resolvedProvider === authProvider || resolvedProvider === 'custom-endpoint';
     if (!resolved || !isCompatible || isDeniedMiniModelId(model, piAuthProvider)) {
+      // POO-533: strictModel 取代静默回退——档位解析出的型号不兼容时直接
+      // 失败并如实报型号，不换型号。
+      if (hooks?.strictModel) {
+        throw new Error(
+          `[queryLlm] strict model "${model}" is not available for provider "${authProvider}" (resolved: ${resolvedProvider ?? 'unresolvable'}) — not falling back`,
+        );
+      }
       // Anthropic: keep Haiku (the cheap/fast mini). For every other provider
       // Haiku is unresolvable, so walk PI_PREFERRED_DEFAULTS for a model that
       // actually works under the user's auth.
@@ -1560,7 +1804,8 @@ async function queryLlm(
       // POO-435 (review M4): helper calls (mini completions for titles /
       // summaries, call_llm queries) stay pinned to thinking off — without
       // this the pi default ('medium') leaks into every auxiliary call.
-      thinkingLevel: THINKING_TO_PI[HELPER_THINKING_LEVEL],
+      // POO-533: 信封带 thinkingLevel 时用它（换脑的思考按策略解析，BD-07）。
+      thinkingLevel: THINKING_TO_PI[(hooks?.thinkingLevel ?? HELPER_THINKING_LEVEL) as keyof typeof THINKING_TO_PI] ?? THINKING_TO_PI[HELPER_THINKING_LEVEL],
     };
 
     // POO-134 verification isolation: `tools: []` alone is only an allowlist —
@@ -1907,6 +2152,10 @@ const POLO_WARM_ADOPT_BRIDGE_GLOBAL = '__poloInterceptorSetSessionDir';
 async function handleInit(msg: Extract<InboundMessage, { type: 'init' }>): Promise<void> {
   if (initConfig?.toolExecutionPolicy === 'managed-file-only' && msg.toolExecutionPolicy !== 'managed-file-only') throw new Error(MANAGED_TOOL_UNSUPPORTED);
   if (initConfig?.toolExecutionPolicy === 'app-sandbox' && msg.toolExecutionPolicy !== 'app-sandbox') throw new Error(APP_SANDBOX_TOOL_UNSUPPORTED);
+  // POO-533 (H8): re-initialization terminates every in-flight brain before
+  // the old session state goes away (defense in depth against a missed
+  // delegate_cancel from the main process).
+  delegateRunner.terminateAll('worker re-initialized');
   // Clean up any existing session from a previous init
   if (piSession) {
     if (unsubscribeEvents) {
@@ -1956,6 +2205,9 @@ async function handleInit(msg: Extract<InboundMessage, { type: 'init' }>): Promi
   // registry's "unset" (no filtering) state, whatever a previous session left.
   clearActiveSessionTools();
 
+  // POO-502: a fresh session starts with no steer bookkeeping either.
+  steerAck.reset();
+
   // Azure OpenAI requires a tenant-specific endpoint URL.
   // The Pi SDK (via Vercel AI SDK) reads AZURE_OPENAI_BASE_URL from env.
   if (msg.piAuth?.provider === 'azure-openai-responses' && (msg.credentialProxy?.baseUrl || msg.baseUrl)) {
@@ -1966,6 +2218,9 @@ async function handleInit(msg: Extract<InboundMessage, { type: 'init' }>): Promi
   send({
     type: 'ready',
     sessionId: null,
+    // POO-502: the worker acknowledges id-bearing steers (steer_ack) and the
+    // main process may fall back to steer_undelivered at turn end.
+    capabilities: ['steer_ack'],
   });
 }
 
@@ -1988,6 +2243,21 @@ function emitLegacyTurnEnd(canonicalTurnId: string, reason: string): void {
       reasons: [reason],
     } as unknown as OutboundAgentEvent,
   });
+}
+
+/**
+ * POO-502: the turn-finalize steer sweep (close the gate + ack leftovers
+ * `accepted:false`) must run BEFORE the turn's terminal events reach the wire
+ * — the main process stops consuming the event queue at agent_end. The
+ * runtime releases polo_turn_end and exactly one final agent_end through the
+ * emit closures below, so intercepting those two types there covers every
+ * runtime-owned exit (normal, error, abort, watchdog halt); the legacy exits
+ * call closeTurn explicitly in their catch.
+ */
+function steerAckBeforeTerminalEvent(event: { type?: unknown }): void {
+  if (event?.type === 'polo_turn_end' || event?.type === 'agent_end') {
+    steerAck.closeTurn();
+  }
 }
 
 async function handlePrompt(msg: Extract<InboundMessage, { type: 'prompt' }>): Promise<void> {
@@ -2017,6 +2287,11 @@ async function handlePrompt(msg: Extract<InboundMessage, { type: 'prompt' }>): P
     }, runtimeState), async () => { await drainEvents?.(); });
   }
   catch (error) {
+    // POO-502: finalize sweep BEFORE the legacy terminal events (idempotent —
+    // a settled turn already swept through its own terminal). This exit never
+    // owned a turn, so in practice there is nothing to ack; the sweep only
+    // guarantees no steer bookkeeping leaks past a turn boundary.
+    steerAck.closeTurn();
     // Legacy exit 1 (review I2): rejected at the FIFO entry — typically a
     // queued turn aborted before its admission (its context was closed while
     // it waited behind an earlier turn). A runtime-settled turn already sent
@@ -2034,6 +2309,9 @@ async function handleAdmittedPrompt(msg: Extract<InboundMessage, { type: 'prompt
   // "unset" (no filtering), the same state pre-U2a turns ran in.
   applyPromptActiveSessionTools(msg.activeSessionTools, proxyToolRegistry.sessionToolNames);
   currentUserMessage = msg.message;
+  // POO-534: a fresh turn starts with an empty output tracker (written paths,
+  // read paths, delegate/generate_app marks, the once-per-turn nudge).
+  resetTurnOutputTracking();
   // POO-481 (plan §4): turn admission begins the plan turn — adopt the main
   // process' `prompt.plan` record (if any) and note whether THIS turn may
   // auto-continue from the list. Absent field → continuation=false (plan §11:
@@ -2075,13 +2353,19 @@ async function handleAdmittedPrompt(msg: Extract<InboundMessage, { type: 'prompt
       turnId: msg.canonicalTurnId,
       userMessage: msg.message,
       images: msg.images,
-      emitEvent: event => send({ type: 'event', canonicalTurnId: msg.canonicalTurnId, event: event as unknown as OutboundAgentEvent }),
+      emitEvent: event => {
+        steerAckBeforeTerminalEvent(event);
+        send({ type: 'event', canonicalTurnId: msg.canonicalTurnId, event: event as unknown as OutboundAgentEvent });
+      },
       // The runtime releases exactly ONE final agent_end (after polo_turn_end).
       // It must reach the main process even when the turn's FIFO context was
       // closed by an abort, so it bypasses handleSessionEvent's
       // promptTurns.assert gate — an agent_end needs no strip/anchor/prefetch
       // handling (those attach to message_* / tool events only).
-      forwardEvent: event => send({ type: 'event', canonicalTurnId: msg.canonicalTurnId, event: event as unknown as OutboundAgentEvent }),
+      forwardEvent: event => {
+        steerAckBeforeTerminalEvent(event);
+        send({ type: 'event', canonicalTurnId: msg.canonicalTurnId, event: event as unknown as OutboundAgentEvent });
+      },
       emitError: (message, code) => send({ type: 'error', canonicalTurnId: msg.canonicalTurnId, message, code }),
       reserveTokens: () => mainSettingsManager?.getCompactionSettings().reserveTokens ?? DEFAULT_COMPACTION_RESERVE_TOKENS,
       compactionChain,
@@ -2093,9 +2377,17 @@ async function handleAdmittedPrompt(msg: Extract<InboundMessage, { type: 'prompt
       // hold gate, the terminal-exit judgment, the per-segment budget and the
       // verification wire all read the worker plan store through it.
       plan: planRuntimeDeps(msg.canonicalTurnId),
+      // POO-534 (plan §3.6): the pre-delivery check surface — the hold gate's
+      // substantial-output threshold, the written-path payload and the
+      // `pre_deliver_verify` wire all read the per-turn tracker through it.
+      // Inert under TURN_RUNTIME_FLAGS.preDeliverCheck === false.
+      preDeliver: preDeliverRuntimeDeps(msg.canonicalTurnId),
       debug: turnRuntimeDebugLog,
     });
     activeTurnRuntime = runtime;
+    // POO-502: the turn now owns the worker — id-bearing steers are accepted
+    // into the base queue until the finalize sweep closes the gate.
+    steerAck.beginTurn();
 
     // Wire up event handler THROUGH the runtime's gate: mid-turn agent_ends
     // are held (exactly one final agent_end is released after polo_turn_end)
@@ -2104,6 +2396,9 @@ async function handleAdmittedPrompt(msg: Extract<InboundMessage, { type: 'prompt
       unsubscribeEvents();
     }
     unsubscribeEvents = session.subscribe(event => {
+      // POO-502: a user message_start that consumed a queued steer is the
+      // delivery proof — ack it before/independently of the runtime's gate.
+      steerAck.observeSdkEvent(event);
       if (!runtime!.observe(event)) return;
       handleSessionEvent(event, originalTurn);
     });
@@ -2117,6 +2412,12 @@ async function handleAdmittedPrompt(msg: Extract<InboundMessage, { type: 'prompt
       runtimeState.settled = true;
     }
   } catch (error) {
+    // POO-502: finalize sweep BEFORE the legacy terminal events — a hard
+    // failure after the runtime opened the steer gate leaves the gate open
+    // (no polo_turn_end ever went through the emit closures), so the catch is
+    // this exit's only sweep point. Idempotent when the runtime already
+    // finalized through its own terminal.
+    steerAck.closeTurn();
     // Failures BEFORE the runtime started (session creation, subscription
     // setup) keep the legacy exit (review I2: now WITH the turn's
     // polo_turn_end): error channel + synthetic agent_end so the main
@@ -2203,6 +2504,10 @@ function releasePendingWaitsForAbort(): void {
   pendingPreToolUse.clear();
   for (const [, pending] of pendingToolExecutions) pending.resolve({ content: 'Tool execution cancelled', isError: true });
   pendingToolExecutions.clear();
+  // POO-533 (H8 纵深防御): the abort path terminates ALL in-flight brains —
+  // the main process may never send delegate_cancel (it is best-effort);
+  // leaving a running brain behind means a billing orphan.
+  delegateRunner.terminateAll('turn aborted');
   // POO-481 review (P2): give up the in-flight plan verification waits by
   // CLEARING the table only — never resolve {ok:false} here. This runs BEFORE
   // runtime.requestAbort() fires verifyAbortWake (see handleAbort), so a
@@ -2215,10 +2520,20 @@ function releasePendingWaitsForAbort(): void {
   // and is dropped — parking is impossible because the runtime never awaits
   // this promise past finish() (the abort wake / deadline settle it).
   pendingPlanVerifies.clear();
+  // POO-534: the pre-delivery wait follows the same discipline — cleared
+  // WITHOUT resolving; the runtime's abort wake (verifyAbortWake, shared
+  // single slot) settles the wait as 'abort' and drops the entry through
+  // preDeliverVerifyAbandoned. A late response hits the "no pending request"
+  // drop.
+  pendingPreDeliverVerifies.clear();
   prefetchCache.clear();
 }
 
 async function handleAbort(canonicalTurnId?: string): Promise<void> {
+  // POO-533（审查阻塞 8 / H8 第一处，wire 补测钉住）：abort 无条件终止全部
+  // 在途脑子——abortAndDrain 对无主回合上下文的 turnId 会提前返回，兜底
+  // 必须放在这个门之外。
+  delegateRunner.terminateAll('turn aborted');
   const runtime = activeTurnRuntime;
   if (runtime && (!canonicalTurnId || runtime.turnId === canonicalTurnId)) {
     // POO-479 unit 3: the turn runtime owns the turn's single agent_end —
@@ -2292,6 +2607,9 @@ async function handleLlmQuery(msg: Extract<InboundMessage, { type: 'llm_query' }
       onStarted: (cancel) => { llmQueryCancellers.set(msg.id, cancel); },
       onCancelled: () => { llmQueryCancellers.delete(msg.id); },
       isolation: msg.isolation,
+      // POO-533 信封字段（缺省 undefined = 旧行为）。
+      thinkingLevel: msg.thinkingLevel,
+      strictModel: msg.strictModel,
     });
     send({ type: 'llm_query_result', id: msg.id, result });
   } catch (error) {
@@ -2323,6 +2641,166 @@ async function handleLlmQueryCancel(msg: Extract<InboundMessage, { type: 'llm_qu
   } catch (error) {
     debugLog(`[handleLlmQueryCancel] Cancel failed: ${error instanceof Error ? error.message : String(error)}`);
   }
+}
+
+// ============================================================
+// POO-533 换脑底座 — worker 侧接线
+// ============================================================
+
+/**
+ * 起一个脑子的临时会话（Pi 通道「有手的脑子」，Plan §3.1.2）：复用
+ * ephemeral 会话的创建形态（PiSessionManager.inMemory()、隔离 agentDir），
+ * 差别：只给 delegate-run 自建的工具层；思考档位按信封；带档位与批次
+ * 私有头的派生模型对象（X-Polo-Model-Tier / X-Polo-Delegate-Batch）。
+ *
+ * H6：输出上限钩子不带回合桥（默认钩子只写 stderr 日志，与 ephemeral
+ * mini-completion 会话同形）；本会话的事件只被 delegate-run 本地 subscribe，
+ * 从不进主事件转发器。
+ */
+async function createBrainSession(
+  request: Extract<InboundMessage, { type: 'delegate_run' }>['request'],
+  tools: ToolDefinition<any>[],
+): Promise<{
+  session: AgentSession;
+  getModelActual: () => string | undefined;
+  captureUsage: () => import('../../shared/src/agent/delegate/contract.ts').DelegateResultMessage['result']['usage'] | undefined;
+}> {
+  if (!initConfig) throw new Error('Cannot create brain session: init not received');
+  const { authStorage, modelRegistry } = createAuthenticatedRegistry();
+
+  // 严格型号（strictModel 同一纪律）：解析不到直接失败，不回退。
+  const piModel = resolveRuntimePiModel(modelRegistry, request.modelId, initConfig.piAuth?.provider, shouldPreferCustomEndpoint());
+  if (!piModel) {
+    throw new Error(`Could not resolve delegate model "${request.modelId}" for provider "${initConfig.piAuth?.provider ?? '(unknown)'}"`);
+  }
+  // 派生模型对象：档位与批次私有头（M1 的读取端在网关；本地凭据代理对
+  // 未知的 X-Polo-* 头透传与否由 invocation-credential-proxy 决定）。
+  const derivedModel = {
+    ...piModel,
+    headers: {
+      ...(piModel.headers ?? {}),
+      'X-Polo-Model-Tier': request.tier,
+      ...(request.batchId ? { 'X-Polo-Delegate-Batch': request.batchId } : {}),
+    },
+  } as typeof piModel;
+
+  const brainAgentDir = initConfig.sessionPath ? join(initConfig.sessionPath, '.pi-agent-delegate') : undefined;
+  if (brainAgentDir) mkdirSync(brainAgentDir, { recursive: true });
+
+  const brainOptions: CreateAgentSessionOptions = {
+    cwd: resolvedCwd(),
+    authStorage,
+    modelRegistry,
+    customTools: tools,
+    tools: tools.map(t => t.name),
+    sessionManager: PiSessionManager.inMemory(),
+    model: derivedModel,
+    // 思考档位：换脑按策略解析（BD-07），不是 HELPER_THINKING_LEVEL。
+    // 主进程在 request.systemPrompt 之外未传档位——按本会话的 Polo 解析值
+    // 走（与主会话同档）。
+    thinkingLevel: THINKING_TO_PI[initConfig.thinkingLevel as keyof typeof THINKING_TO_PI] ?? THINKING_TO_PI[HELPER_THINKING_LEVEL],
+    ...(brainAgentDir ? { agentDir: brainAgentDir } : {}),
+  };
+  brainOptions.settingsManager = createPoloRetrySettingsManager(resolvedCwd(), brainAgentDir);
+  const { session } = await createAgentSession(brainOptions);
+  // H6：只装输出上限（不带回合桥），与 ephemeral mini-completion 同形。
+  installPoloOutputLimit(session);
+  try {
+    await session.setModel(derivedModel);
+  } catch (error) {
+    debugLog(`[delegate] setModel failed on brain session: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  // 中项（审查 16）：outputSchema 接上——拼进系统提示（与 buildCallLlmRequest
+  // 同样的「schema 指令进提示」做法，Pi 的 ephemeral 会话没有原生
+  // structured-output 通道）。
+  const brainSystemPrompt = request.outputSchema
+    ? `${request.systemPrompt || 'Reply with the requested structured result.'}\n\nYour final reply MUST be a single JSON object that validates against this JSON Schema:\n${JSON.stringify(request.outputSchema)}`
+    : (request.systemPrompt || '');
+  if (brainSystemPrompt) {
+    applySystemPromptOverride(session, brainSystemPrompt);
+  }
+
+  let lastUsage: import('../../shared/src/agent/delegate/contract.ts').DelegateResultMessage['result']['usage'] | undefined;
+  let modelActual: string | undefined;
+  session.subscribe((event: AgentSessionEvent) => {
+    if (event.type === 'message_end') {
+      const m = event.message as { role?: string; usage?: Record<string, unknown>; provider?: string; model?: string } | undefined;
+      if (m?.role !== 'assistant' || !m.usage) return;
+      const u = m.usage as Record<string, unknown>;
+      const num = (v: unknown) => typeof v === 'number' && Number.isFinite(v) ? v : undefined;
+      const input = num(u.input), output = num(u.output), cacheRead = num(u.cacheRead), cacheWrite = num(u.cacheWrite);
+      lastUsage = {
+        ...(input !== undefined ? { inputTokens: input } : {}),
+        ...(output !== undefined ? { outputTokens: output } : {}),
+        ...(cacheRead !== undefined ? { cacheReadTokens: cacheRead } : {}),
+        ...(cacheWrite !== undefined ? { cacheWriteTokens: cacheWrite } : {}),
+        ...((input !== undefined || output !== undefined || cacheRead !== undefined || cacheWrite !== undefined)
+          ? { totalTokens: (input ?? 0) + (output ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0) }
+          : {}),
+      };
+      // BD-17：实际服务的型号（上游响应的 reportedModel；与请求的可能不同）。
+      modelActual = typeof m.model === 'string' ? m.model : undefined;
+    }
+  });
+
+  return {
+    session,
+    getModelActual: () => modelActual,
+    captureUsage: () => lastUsage,
+  };
+}
+
+/** 脑子的数据源工具规格：从主会话的 proxy 注册表取同源描述与 schema。 */
+function delegateProxySpecs(): import('./delegate-run.ts').DelegateProxyToolSpec[] {
+  const specs: import('./delegate-run.ts').DelegateProxyToolSpec[] = [];
+  for (const logicalName of [...DELEGATE_PROJECT_CONTEXT_TOOLS, ...DELEGATE_CONNECTOR_TOOLS]) {
+    const def = proxyToolRegistry.tools.find(t => t.name === `mcp__session__${logicalName}`);
+    if (!def) continue; // 本会话不可见的工具对脑子也不存在（fail-closed）
+    specs.push({ logicalName, description: def.description, inputSchema: def.inputSchema });
+  }
+  return specs;
+}
+
+const delegateRunner = new DelegateRunner({
+  send: (message) => send(message),
+  debug: debugLog,
+  cwd: () => resolvedCwd(),
+  get proxySpecs() {
+    return delegateProxySpecs();
+  },
+  // 阻塞 2（后半）：内建读工具按主会话的 toolExecutionPolicy 收敛——
+  // app-sandbox 且 enableFileSandboxTools === false 时脑子拿不到
+  // read/grep/find/ls（与主会话 :876-880 的形态对齐）。
+  includeBuiltinReadTools: () =>
+    !(initConfig?.toolExecutionPolicy === 'app-sandbox' && initConfig?.enableFileSandboxTools === false),
+  createBrainSession,
+});
+
+function handleDelegateRun(msg: Extract<InboundMessage, { type: 'delegate_run' }>): void {
+  if (initConfig?.toolExecutionPolicy === 'managed-file-only') {
+    // 中项（审查 18）：managed-file-only（Polo CLI）不换脑——但静默丢弃会
+    // 让主进程挂死在等结果；回一条失败结果让派发立即落终态。
+    debugLog(`${MANAGED_TOOL_UNSUPPORTED}: delegate_run rejected`);
+    send({
+      type: 'delegate_result',
+      id: msg.id,
+      result: {
+        status: 'failed',
+        text: '',
+        failure: { code: 'policy_blocked', message: MANAGED_TOOL_UNSUPPORTED },
+      },
+    });
+    return;
+  }
+  delegateRunner.handleDelegateRun(msg);
+}
+
+function handleDelegateCancel(msg: Extract<InboundMessage, { type: 'delegate_cancel' }>): void {
+  delegateRunner.handleDelegateCancel(msg);
+}
+
+function handleDelegateToolResponse(msg: Extract<InboundMessage, { type: 'delegate_tool_response' }>): void {
+  delegateRunner.handleDelegateToolResponse(msg);
 }
 
 async function handleEnsureSessionReady(msg: Extract<InboundMessage, { type: 'ensure_session_ready' }>): Promise<void> {
@@ -2609,6 +3087,9 @@ async function handleSetThinkingLevel(msg: Extract<InboundMessage, { type: 'set_
 function handleShutdown(): void {
   promptTurns.abort();
   debugLog('Shutdown requested');
+  // POO-533 (H8): shutdown terminates every in-flight brain — no billing
+  // orphans outlive the worker process.
+  delegateRunner.terminateAll('worker shutdown');
 
   // Unsubscribe events
   if (unsubscribeEvents) {
@@ -2709,12 +3190,10 @@ async function processMessage(msg: InboundMessage): Promise<void> {
       break;
 
     case 'steer':
-      if (piSession) {
-        debugLog(`Steering with: "${msg.message.slice(0, 100)}"`);
-        await piSession.steer(msg.message);
-      } else {
-        debugLog('Steer ignored — no active session');
-      }
+      // POO-502: routed through the ack controller — a fault here stays local
+      // (it must never reach this catch's fallback, which would emit an error
+      // onto the running turn). Legacy id-less steers keep today's behaviour.
+      await steerAck.handleSteer(msg.message, msg.id);
       break;
 
     case 'token_update':
@@ -2746,6 +3225,34 @@ async function processMessage(msg: InboundMessage): Promise<void> {
       }
       break;
     }
+
+    case 'pre_deliver_verify_response': {
+      // POO-534 (plan §3.6): the main process' answer to a
+      // `polo_pre_deliver_verify` request. Same discipline as the plan table:
+      // a response without a pending request is logged and dropped.
+      const preDeliverResolver = pendingPreDeliverVerifies.get(msg.requestId);
+      if (preDeliverResolver) {
+        pendingPreDeliverVerifies.delete(msg.requestId);
+        preDeliverResolver({ ok: msg.ok, ...(msg.verdict !== undefined ? { verdict: msg.verdict } : {}), ...(msg.error !== undefined ? { error: msg.error } : {}) });
+        debugLog(`pre_deliver_verify_response ${msg.requestId} resolved (ok=${msg.ok})`);
+      } else {
+        debugLog(`pre_deliver_verify_response ${msg.requestId} has no pending request — dropped`);
+      }
+      break;
+    }
+
+    // POO-533 换脑底座：三条入站消息。
+    case 'delegate_run':
+      handleDelegateRun(msg);
+      break;
+
+    case 'delegate_cancel':
+      handleDelegateCancel(msg);
+      break;
+
+    case 'delegate_tool_response':
+      handleDelegateToolResponse(msg);
+      break;
 
     case 'shutdown':
       handleShutdown();

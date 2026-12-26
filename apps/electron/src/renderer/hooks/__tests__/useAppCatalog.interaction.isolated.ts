@@ -2132,32 +2132,37 @@ describe('raw Catalog payload drives the production Home open/uninstall paths', 
       entries,
     }).success).toBe(true)
 
+    // POO-538 (Q11-A) re-route: the uninstall leg flips this impl to the
+    // entry-level 404 so both rows land in the unavailable section — the
+    // ONLY surface that still carries the uninstall (「删除本机份」) outlet.
+    let resolveLaunchImpl: (productSpaceId: string, catalogEntryId: string) => unknown
+    resolveLaunchImpl = (productSpaceId, catalogEntryId) => {
+      const appEntry = entries.find(
+        candidate => candidate.catalogEntryId === catalogEntryId,
+      ) as { artifactInstanceId: string; version: { versionId: string; version: string } }
+      return {
+        success: true as const,
+        launch: {
+          contractVersion: 1,
+          productSpaceId,
+          catalogEntryId,
+          resolvedAt: '2099-01-01T00:00:00.000Z',
+          expiresAt: '2099-01-01T00:10:00.000Z',
+          subject: {
+            kind: 'artifact_instance',
+            artifactType: 'app',
+            artifactInstanceId: appEntry.artifactInstanceId,
+            versionId: appEntry.version.versionId,
+            version: appEntry.version.version,
+          },
+          payer: { kind: 'personal', accountId: scopeA.accountId },
+          delivery: { kind: 'web_url', url: 'https://launched.example.com', launchToken: 't' },
+        },
+      }
+    }
     const api = wireElectronApi({
       entries,
-      resolveLaunch: (productSpaceId, catalogEntryId) => {
-        const appEntry = entries.find(
-          candidate => candidate.catalogEntryId === catalogEntryId,
-        ) as { artifactInstanceId: string; version: { versionId: string; version: string } }
-        return {
-          success: true as const,
-          launch: {
-            contractVersion: 1,
-            productSpaceId,
-            catalogEntryId,
-            resolvedAt: '2099-01-01T00:00:00.000Z',
-            expiresAt: '2099-01-01T00:10:00.000Z',
-            subject: {
-              kind: 'artifact_instance',
-              artifactType: 'app',
-              artifactInstanceId: appEntry.artifactInstanceId,
-              versionId: appEntry.version.versionId,
-              version: appEntry.version.version,
-            },
-            payer: { kind: 'personal', accountId: scopeA.accountId },
-            delivery: { kind: 'web_url', url: 'https://launched.example.com', launchToken: 't' },
-          },
-        }
-      },
+      resolveLaunch: (productSpaceId, catalogEntryId) => resolveLaunchImpl(productSpaceId, catalogEntryId),
     })
     api.setInstalled(['artifact-alpha', 'artifact-beta'])
     getProductSpaceWithdrawnInstallStates = mock(async (identities: any[]) =>
@@ -2187,9 +2192,9 @@ describe('raw Catalog payload drives the production Home open/uninstall paths', 
       throw new Error('open-all link pending')
     })
     react.fireEvent.click(within(view.container).getByTestId('home-apps-open-all'))
-    await waitFor(() => {
-      expect(within(view.container).getByTestId('home-my-apps')).toBeTruthy()
-    })
+    // POO-538 (D6): the 我做的应用 partition lists ONLY unpublished
+    // self-made rows — this space has none, so the partition is legitimately
+    // absent and the expanded grid's directory cards are the ready marker.
     await waitFor(() => {
       if (view.container.querySelectorAll('[data-testid="home-directory-app"]').length >= 2) {
         return true
@@ -2262,25 +2267,48 @@ describe('raw Catalog payload drives the production Home open/uninstall paths', 
     ]))
 
     // ---- UNINSTALL through the production uninstall RPC (both collision
-    // directions are installed rows; the page-level uninstall entries sit on
-    // the directory card wrappers) ----
+    // directions) ----
+    // POO-538 (Q11-A): an installed + openable card carries NO uninstall
+    // outlet anymore — the only page-level uninstall surface is the
+    // unavailable section's 「删除本机份」 row outlet. Mark BOTH rows
+    // unavailable through the production artifact-404 path (R7 semantics:
+    // the entry-level refusal keeps the space online), then drive the
+    // outlets the same way a member would.
+    resolveLaunchImpl = () => ({
+      success: false as const,
+      errorCode: 'NOT_FOUND',
+      status: 404,
+      message: 'marked unavailable for the uninstall leg',
+    })
+    for (let round = 0; round < 4; round++) {
+      if (view.container.querySelectorAll('[data-testid^="home-apps-unavailable-remove-"]').length >= 2) break
+      const card = view.container.querySelectorAll('[data-testid="home-directory-app"]')[0]
+      if (!card) break
+      fireEvent.click(card)
+      await waitFor(() => {
+        if (view.container.querySelectorAll('[data-testid^="home-apps-unavailable-remove-"]').length < round + 1) {
+          throw new Error('unavailable outlet pending')
+        }
+      }, { timeout: 2000 })
+    }
     const uninstallButtons = Array.from(
-      view.container.querySelectorAll('[data-testid^="home-directory-uninstall-"]'),
+      view.container.querySelectorAll('[data-testid^="home-apps-unavailable-remove-"]'),
     )
     expect(uninstallButtons).toHaveLength(2)
-    for (const button of uninstallButtons) {
-      fireEvent.click(button)
-      // The confirm dialog's destructive action carries the uninstall copy.
+    for (let index = 0; index < uninstallButtons.length; index++) {
+      fireEvent.click(uninstallButtons[index]!)
+      // The confirm dialog's destructive action carries the 「删除本机份」
+      // copy (the retired 卸载/移除 words never render).
       const confirm = await waitFor(() => {
         const dialog = document.querySelector('[role="dialog"]')
         const buttons = dialog ? Array.from(dialog.querySelectorAll('button')) : []
-        const target = buttons.find(candidate => candidate.textContent === 'Uninstall')
+        const target = buttons.find(candidate => candidate.textContent === i18n.t('home.apps.removeLocalCopy'))
         if (!target) throw new Error('confirm pending')
         return target
       })
       fireEvent.click(confirm)
       await waitFor(() => {
-        if (api.uninstallCalls.length === 0) throw new Error('uninstall rpc pending')
+        if (api.uninstallCalls.length <= index) throw new Error('uninstall rpc pending')
       }, { timeout: 2000 })
     }
     await waitFor(() => {

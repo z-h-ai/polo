@@ -6,6 +6,7 @@ import type { AppRuntimeStartInput, BillingRuntimeUsageInput, BillingRuntimeFini
 // single source of truth for the code list.
 import type { PcEditLeaseDto, PcErrorCode } from './project-context-contract.ts';
 import type { ProjectErrorCode } from './project-contract.ts';
+import type { MyAppIconSpec } from './project-contract.ts';
 import type { ProjectSkillsErrorCode } from './project-skills-contract.ts';
 // POO-305: the project-prompts surface puts stable `pprompt_*` codes on the
 // wire (owned by the generated contract). Same registration pattern as
@@ -231,6 +232,13 @@ export interface AdminLlmConnectionsResponse {
    * its built-in default thinking level.
    */
   thinkingPolicy?: import("../agent/thinking-levels").ThinkingPolicy;
+  /**
+   * POO-533: optional delegate policy (the per-space tier opening + defaults
+   * + pricing evaluated at deploy time). Leniently parsed by the consumer
+   * (`parseDelegatePolicy`) — an absent, malformed or wrong-versioned field
+   * counts as "no policy" and the delegate tool never registers.
+   */
+  delegatePolicy?: import("./delegate-policy").ResolvedDelegatePolicy;
   /** Server-authorized space owning these dedicated compute credentials. */
   productSpaceId?: string;
   configVersion: string;
@@ -368,6 +376,9 @@ export interface CatalogApp {
   name: string;
   description: string;
   iconUrl?: string;
+  /** POO-538 (Q13-A): fixed-library icon spec of a published member app;
+   * absent/malformed specs render the letter fallback tile. */
+  icon?: MyAppIconSpec;
   creatorName?: string;
   deliveryMode: CatalogAppDeliveryMode;
   remoteUrl?: string;

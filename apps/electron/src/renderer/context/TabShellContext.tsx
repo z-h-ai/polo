@@ -37,6 +37,7 @@ import { useOptionalProductSpaceContext } from '@/context/ProductSpaceContext'
 import { ProductSpaceAppLaunchBridge } from '@/components/tab-browser/ProductSpaceAppLaunchBridge'
 import { GenUiAppPinBridge } from '@/components/tab-browser/GenUiAppPinBridge'
 import { GenUiAppPublishBridge } from '@/components/tab-browser/GenUiAppPublishBridge'
+import { GenUiAppSpaceSyncBridge } from '@/components/tab-browser/GenUiAppSpaceSyncBridge'
 import { GenUiCardRegistryBridge } from '@/components/tab-browser/GenUiCardRegistryBridge'
 import { GenUiCanvasBridge } from '@/components/tab-browser/GenUiCanvasBridge'
 import { GENUI_PINNED_APP_ID_PREFIX } from '../../shared/types'
@@ -596,6 +597,7 @@ export function TabShellProvider({ workspaceId, productSpaceScope, children }: T
       {liveProductSpace && <ProjectDirectoryTabSyncBridge scope={{ accountId: liveProductSpace.accountId, productSpaceId: liveProductSpace.activeProductSpaceId }} />}
       <GenUiAppPinBridge />
       <GenUiAppPublishBridge />
+      <GenUiAppSpaceSyncBridge />
       <GenUiCardRegistryBridge />
       <GenUiCanvasBridge onPresented={shellContext?.onHideFilePreview} />
       {children}

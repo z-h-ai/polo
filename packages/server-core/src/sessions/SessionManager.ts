@@ -7,6 +7,24 @@ import { MANAGED_TOOL_UNSUPPORTED } from '../../../shared/src/agent/tool-executi
 // (single definition for worker and main process; the worker params file is
 // outside server-core's import reach).
 import { NO_MOTION_RESEND_TIMEOUT_MS, TURN_RUNTIME_FLAGS } from '../../../shared/src/turn-runtime-flags'
+// POO-533 换脑底座: per-turn eligibility + the main-process coordinator.
+import { computeAllowDelegateEligibility } from '../../../shared/src/agent/delegate/eligibility'
+import { resolveDelegateRuntimeParams } from '../../../shared/src/agent/delegate/runtime-params'
+import type { DelegateRuntimeParams } from '../../../shared/src/agent/delegate/runtime-params'
+import { DELEGATE_RETURN_SUMMARY_CHARS, DELEGATE_TASK_SUMMARY_CHARS, recordDelegateLogEntryForFeedback, registerDelegateLogPathForFeedback, summarizeForLog, type DelegateLogEntry } from '../../../shared/src/agent/delegate/log'
+import type { BudgetGateState } from '../../../shared/src/agent/delegate/budget'
+import type { ResolvedDelegatePolicy } from '../../../shared/src/admin/delegate-policy'
+import { getAdminDelegatePolicy } from '@polo-ai/shared/config'
+import { createDelegateCoordinator, type DelegateCoordinator } from './delegate-coordinator'
+// POO-534 出场② 的编排（pre-deliver-check.ts）。
+import {
+  buildPreDeliverCheckPrompt,
+  mapPlanCheckVerdict,
+  mapPreDeliverCheckVerdict,
+  resolvePreDeliverCheckWord,
+  runPreDeliverCheckBrain,
+  type CheckBrainRun,
+} from './pre-deliver-check'
 import { CliExecutionAuthority } from './cli-execution-authority'
 import { copySessionContentDirsForBranch } from './branch-session-files'
 import type { EventSink, RpcServer } from '@polo-ai/server-core/transport'
@@ -124,7 +142,7 @@ import { matchSkillRead, type SkillReadTarget } from '@polo-ai/shared/agent/skil
 import { createScopedLogger, CONSOLE_LOGGER, type PlatformServices, type Logger } from '@polo-ai/server-core/runtime'
 import { basename, dirname, join, resolve as resolvePath, sep as pathSep } from 'path'
 import { existsSync, realpathSync, unlinkSync } from 'fs'
-import { chmod, mkdir, open, readFile, realpath, rename, stat as fsStat, unlink, writeFile } from 'fs/promises'
+import { appendFile, chmod, mkdir, open, readFile, realpath, rename, stat as fsStat, unlink, writeFile } from 'fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { type AgentEvent, setPermissionMode, hydratePreviousPermissionMode, getPermissionModeDiagnostics, cleanupModeState, type PermissionMode, unregisterSessionScopedToolCallbacks, registerSessionScopedToolCallbacks, installSessionScopedToolCallbackGuard, mergeSessionScopedToolCallbacks, type SessionScopedToolCallbacks, AbortReason, type AuthRequest, type AuthResult, type CredentialAuthRequest, createBrowserFastDecider, type BrowserPaneFns, generateConversationSummary, type SpawnSessionRequest, type SpawnSessionResult, BILLING_ERROR_HTTP_STATUS } from '@polo-ai/shared/agent'
 import { getPermissionMode } from '@polo-ai/shared/agent/mode-manager'
@@ -288,15 +306,18 @@ import type { SummarizeCallback } from '@polo-ai/shared/sources'
 import { type ThinkingLevel, type ThinkingPolicy, DEFAULT_THINKING_LEVEL, HELPER_THINKING_LEVEL, isCallerLevelAllowed, isLegacyDefaultThinkingLevel, normalizeThinkingLevel, parseThinkingPolicy, resolveEffectiveThinkingLevel } from '@polo-ai/shared/agent/thinking-levels'
 import type { ThinkingLevelOrigin } from '@polo-ai/shared/sessions'
 import { evaluateAutoLabels } from '@polo-ai/shared/labels/auto'
-import { listLabels, loadLabelConfig } from '@polo-ai/shared/labels/storage'
-import { extractLabelId, resolveSessionLabels, resolveTriggerLabel } from '@polo-ai/shared/labels'
+import { listLabels, listLabelsFlat, loadLabelConfig } from '@polo-ai/shared/labels/storage'
+import { extractLabelId, parseLabelEntry, resolveSessionLabels, resolveTriggerLabel } from '@polo-ai/shared/labels'
 import { ensureLabelsExist } from '@polo-ai/shared/labels/crud'
 import { loadStatusConfig, listStatuses } from '@polo-ai/shared/statuses/storage'
-import { resolveTriggerStatus } from '@polo-ai/shared/statuses/resolve'
+import { getStatusDisplayName, resolveTriggerStatus } from '@polo-ai/shared/statuses/resolve'
 import { AutomationSystem, createPromptHistoryEntry, appendAutomationHistoryEntry, type AutomationSystemMetadataSnapshot } from '@polo-ai/shared/automations'
 import { suspendLegacyWorkspaceAutomations } from '../automations/legacy-suspend'
 // POO-496: project automation scheduler + its admin adapter (server-side).
-import { ProjectAutomationScheduler, occurrencesBetween, waitForFirstRunOutcome } from '../project-automations/scheduler'
+import { ProjectAutomationScheduler, occurrencesBetween, shanghaiDateTimeStamp, waitForFirstRunOutcome } from '../project-automations/scheduler'
+// POO-530: the trigger source the SessionManager assembles for a transition
+// and the facts block it renders into a run session's first message.
+import { buildTriggeredRunPrompt, truncateCodePoints, TRIGGER_SOURCE_NAME_MAX, type AutomationTriggerSource } from '../project-automations/trigger-source'
 // POO-503: the facade and the scheduler resolve through the SAME seam as the
 // RPC handlers (the test override wins; production resolves the live adapter).
 import { resolveProjectAutomationsAdmin } from '../project-automations/admin-client'
@@ -325,7 +346,7 @@ import {
   type PlanDirective,
   type ResolvedPlanTurn,
 } from './plan-controller'
-import { PLAN_VERIFICATION_TIMEOUT_MS, runPlanVerification } from './plan-verification'
+import { PLAN_VERIFICATION_TIMEOUT_MS, collectPlanFileExcerpts, runPlanVerification } from './plan-verification'
 import { hasUncompletedItems, isPlanTerminal, type PlanFact, type PlanProjection, type PlanRecord } from '@polo-ai/shared/protocol'
 
 // Import from server-core domain utilities
@@ -1754,6 +1775,30 @@ interface ManagedSession {
    *  single-slot `pendingSteerMessage`: each new steer overwrites it, and the
    *  `steer_undelivered` handler consumes and clears it. */
   steeredUserMessageId?: string
+  /**
+   * POO-502: original send info of EVERY steer handed to a live turn, FIFO.
+   * The engine reports an undelivered steer by TEXT only (`steer_undelivered`
+   * carries the context-assembled redirect text), so the session layer pairs
+   * it back to this record (first match wins) to re-queue the message with
+   * its FULL original send shape — user-bubble text (never the skill-assembled
+   * body), attachments, stored attachments, options, ids — exactly like the
+   * ordinary queue entry. Runtime-only — never persisted. Consumed (and
+   * cleared) by the `steer_undelivered` handler; a record whose steer WAS
+   * delivered simply lingers (same-text pairing then prefers it first —
+   * same bubble text, harmless).
+   */
+  pendingSteerSends?: Array<{
+    /** The exact text handed to `redirect()` (may carry inlined skill bodies). */
+    text: string
+    /** The persisted user bubble the steer carried (new or replayed). */
+    messageId: string
+    /** The user bubble's ORIGINAL text (before skill-body assembly). */
+    message: string
+    options?: SendMessageOptions
+    attachments?: FileAttachment[]
+    storedAttachments?: StoredAttachment[]
+    optimisticMessageId?: string
+  }>
   /**
    * Runtime-only: Pi SDK message id → Polo AI assistant message id.
    * Populated when a `text_complete` arrives carrying `sdkMessageId`, and read
@@ -3285,6 +3330,31 @@ export class SessionManager implements ISessionManager {
         const controller = managed?.goalRuntime?.verification?.controller
         if (controller && !controller.signal.aborted) controller.abort(new Error('verification cancelled'))
       },
+      // POO-534 (plan §3.6): the goal verification's executor swap — the
+      // 出场② check brain (把关档、有手) when the delegate base is usable;
+      // undefined keeps the POO-134 no-tools query (goal-controller falls
+      // back). Errors remain rejections either way.
+      runCheckBrain: async (sessionId, input) => {
+        const managed = managedOf(sessionId)
+        if (!managed) return undefined
+        return this.runCheckBrainForSession(managed, {
+          turnId: input.turnId,
+          title: '目标核验',
+          task: input.task,
+          waitMs: input.waitMs,
+          signal: input.signal,
+          round: input.round,
+          // 建议 8/14：goal verdict 的词表是 passed | not_satisfied——映射
+          // 校验（宽容口径、失败不落话确记录）在这里统一。
+          mapVerdict: (verdict) => {
+            const overall = (verdict as { overall?: unknown }).overall
+            if (overall !== 'passed' && overall !== 'not_satisfied') {
+              return { ok: false as const, error: 'goal verification answer was not the required JSON verdict' }
+            }
+            return { ok: true as const, overall }
+          },
+        }) ?? undefined
+      },
     }
   }
 
@@ -3359,13 +3429,15 @@ export class SessionManager implements ISessionManager {
    * abort `managed.planVerify.controller`; this method answers ONLY when the
    * run settles un-aborted. A cancelled or timed-out run responds NOTHING —
    * the worker's abort path finalizes the turn; an ok:false born from a
-   * cancel would read as a verification error (→ 按通过) and mark the list
+   * cancel would read as a verification error (POO-534: → the worker's
+   * self-check reminder) and mark the list
    * completed on a turn the user just stopped.
    *
    * Error ruling (plan §3 ①): a failed query, an abnormal query, an
    * unparseable verdict, a strict-parse `error` outcome or a missing
-   * agent/list answers `ok:false` with the error text — the worker treats it
-   * as PASSED (按通过处理) — and the attempt lands on the `plan_verify` diag
+   * agent/list answers `ok:false` with the error text - POO-534: the worker
+   * responds by sending the `plan-verify-error` self-check reminder (NOT
+   * 按通过 any more) - and the attempt lands on the `plan_verify` diag
    * family plus the session log (trace).
    */
   private async runPlanVerifyAndRespond(
@@ -3374,6 +3446,7 @@ export class SessionManager implements ISessionManager {
     replyExcerpt: string | undefined,
     turnFacts: readonly PlanFact[],
     turnWrittenPaths: readonly string[],
+    turnUserMessage: string | undefined,
   ): Promise<void> {
     const plan = managed.plan
     const agent = managed.agent
@@ -3397,7 +3470,7 @@ export class SessionManager implements ISessionManager {
     // The worker never asks without a live list; a missing one is a main-side
     // regression — answer the error ruling (never a fabricated verdict).
     if (!plan || plan.items.length === 0) {
-      sessionLog.warn(`[plan] verify ${requestId}: no live list — answering the error ruling (treated as passed)`)
+      sessionLog.warn(`[plan] verify ${requestId}: no live list — answering the error ruling (the worker sends the self-check reminder)`)
       writeDiagEvent({ event: 'plan_verify', ok: false, outcome: 'no_list', errorSummary: 'no live plan list' })
       agent?.respondPlanVerify?.({ requestId, ok: false, error: 'no live plan list' })
       return
@@ -3448,13 +3521,50 @@ export class SessionManager implements ISessionManager {
       })
       const materialWrittenPaths = [...plan.writtenPaths, ...turnPaths]
         .slice(-PLAN_MAX_WRITTEN_PATHS)
+      // POO-534 (plan §3.6): the 出场② check brain REPLACES the no-tools
+      // query when the delegate base is usable (把关档、有手；材料沿用现有
+      // ＋用户原话；结论映射回现有 verdict 形状，wire 契约不变). 换脑底座
+      // 不可用 → the POO-481 no-tools query keeps the pre-card behaviour.
+      const checkTurnId = `turn-${managed.processingGeneration}`
+      const checkRound = Number.parseInt(requestId.match(/plan-verify-(\d+)$/)?.[1] ?? '1', 10) || 1
+      const useCheckBrain = this.checkBrainAvailableFor(managed)
+      // 裁决 B：waitMs 接 worker 被覆盖后的实际 planVerifyTimeoutMs（同一
+      // env 解析；CLI worker 剥环境时两侧同为默认值）。
+      const planWaitMs = this.workerPlanVerifyTimeoutMs()
       const run = await runPlanVerification({
         objective: plan.objective,
         items: plan.items,
         facts: materialFacts,
         writtenPaths: materialWrittenPaths,
         replyExcerpt,
+        ...(turnUserMessage !== undefined ? { userMessage: turnUserMessage } : {}),
+        ...(useCheckBrain ? { checkWaitMs: planWaitMs } : {}),
         model: managed.model ?? agent.getModel() ?? undefined,
+        ...(useCheckBrain
+          ? {
+              // The prompt (材料沿用现有＋用户原话) is assembled inside
+              // runPlanVerification and handed over as `task`. 建议 15：
+              // executor 返回 undefined（底座中途不可用）→ runPlanVerification
+              // 显式回退 queryLlm——不再 `as Promise<CheckBrainRun>` 硬转。
+              runCheckBrain: async (task, waitMs, signal) => {
+                const run = await this.runCheckBrainForSession(managed, {
+                  turnId: checkTurnId,
+                  title: '计划核验',
+                  task,
+                  waitMs,
+                  signal,
+                  round: checkRound,
+                  fr17Rounds: false, // 计划核验的两轮由 verificationFailures 管
+                  mapVerdict: (verdict) => {
+                    const mappedPlan = mapPlanCheckVerdict(verdict)
+                    if (!mappedPlan) return { ok: false as const, error: 'plan verification answer was not the required JSON verdict' }
+                    return { ok: true as const, overall: mappedPlan.overall }
+                  },
+                })
+                return run ?? undefined
+              },
+            }
+          : {}),
         queryLlm: (request, options) => agent.queryLlm(request, options),
         inspectFile: rawPath => this.inspectEvidenceFileInFence(managed, rawPath),
         signal: controller.signal,
@@ -3483,7 +3593,8 @@ export class SessionManager implements ISessionManager {
         return
       }
       // Ruling ①: query failed / abnormal / unparseable / strict-parse error —
-      // ok:false with the error text; the worker treats it as PASSED.
+      // ok:false with the error text; POO-534: the worker sends the
+      // plan-verify-error self-check reminder (NOT 按通过 any more).
       const error = run.kind === 'error' ? run.error : 'plan verification verdict failed the strict parse'
       const outcome = run.kind === 'error' ? run.phase : 'error'
       agent.respondPlanVerify?.({ requestId, ok: false, error })
@@ -3494,7 +3605,7 @@ export class SessionManager implements ISessionManager {
         durationMs,
         errorSummary: error.replace(/\s+/g, ' ').slice(0, 200),
       })
-      sessionLog.warn(`[plan] verify ${requestId}: ${outcome} — ok:false per the error ruling (worker treats as passed): ${error}`)
+      sessionLog.warn(`[plan] verify ${requestId}: ${outcome} — ok:false per the error ruling (the worker sends the self-check reminder): ${error}`)
     } catch (error) {
       // The query surfaced unexpectedly (an abort rejects through here too).
       if (controller.signal.aborted) {
@@ -3516,6 +3627,176 @@ export class SessionManager implements ISessionManager {
     } finally {
       clearTimeout(deadline)
       if (managed.planVerify?.requestId === requestId) managed.planVerify = undefined
+    }
+  }
+
+  /**
+   * POO-534 (plan §3.6): run the pre-delivery check for ONE
+   * `pre_deliver_verify_request` (出场② 的新停泊点——没有清单循环且成果达到
+   * 门槛的回合) and answer on the worker protocol. Called INLINE from the
+   * chat loop; the worker holds its turn on the answer (its own deadline is
+   * the `waitMs` it attached to the request).
+   *
+   * 分工（plan §3.6）：worker 只判「本回合没有清单循环且成果达到门槛」；
+   * 目标的有无由主进程判——收到请求时有活跃 Goal（active/verifying）说明
+   * 这一轮的核验已由目标核验覆盖，直接答复「本轮由目标核验负责」并放行，
+   * 不跑第二个核对脑子。
+   *
+   * 材料：用户原话（本轮 user message）＋本回合写入文件的围栏摘录（预算
+   * 同计划核验的 24k/96k 算术）＋被扣回复摘录。结论是
+   * `{overall, issues}`——ok:true + overall:'passed' 同时承载跳过（预算/
+   * 无时限/Goal 覆盖）：跳过在 worker 侧读作放行（FR-18：回复里不提），
+   * 「这次没核」只进 delegate-log 的 preDeliverCheck 字段。
+   */
+  private async runPreDeliverVerifyAndRespond(
+    managed: ManagedSession,
+    request: { requestId: string; writtenPaths?: string[]; replyExcerpt?: string; waitMs?: number },
+    turnUserMessage: string,
+  ): Promise<void> {
+    const requestId = request.requestId
+    const agent = managed.agent
+    if (!agent) {
+      // Nothing to answer on (the agent is gone — teardown): diag only.
+      sessionLog.warn(`[pre-deliver] verify ${requestId}: no live agent — recording only`)
+      writeDiagEvent({ event: 'pre_deliver_verify', ok: false, outcome: 'no_agent', errorSummary: 'session has no live agent' })
+      return
+    }
+    if (managed.stopRequested || !managed.isProcessing) {
+      // Same settled-window ruling as the plan verify: a request arriving
+      // after the settle gets diag + no answer (the worker's abort path owns
+      // the turn).
+      sessionLog.info(`[pre-deliver] verify ${requestId}: the turn is not live — skipping unanswered`)
+      writeDiagEvent({ event: 'pre_deliver_verify', ok: false, outcome: 'cancelled', durationMs: 0, errorSummary: 'skipped — the turn was stop-requested or already settled' })
+      return
+    }
+    const turnId = `turn-${managed.processingGeneration}`
+    const round = Number.parseInt(requestId.match(/pre-deliver-(\d+)$/)?.[1] ?? '1', 10) || 1
+    const waitMs = request.waitMs ?? 300_000
+    const writtenPaths = Array.isArray(request.writtenPaths) ? request.writtenPaths : []
+
+    const respondSkipped = (reason: 'goal_active' | 'budget' | 'no_time' | 'unavailable', summary: string): void => {
+      // ok:true + overall:'passed' — a skipped check reads as a pass on the
+      // worker side (FR-18：回复里不提). The marker rides the verdict for
+      // the wire tests; 「这次没核」只进内部记录（由 runCheckBrainForSession
+      // 或这里的 skip 行承载）。
+      agent.respondPreDeliverVerify?.({
+        requestId,
+        ok: true,
+        verdict: { overall: 'passed', issues: [], summary, skipped: reason },
+      })
+    }
+
+    // 有**待定候选核验**的 Goal（verifying）→ 本轮由目标核验负责（plan
+    // §3.6 的分工；裁决 A 收窄：目标核验只在有待定候选时跑——`active` 而
+    // 无候选的中间回合两种核对都没有，新停泊点接管），放行。
+    if (managed.goal && managed.goal.status === 'verifying') {
+      sessionLog.info(`[pre-deliver] verify ${requestId}: a Goal verification (verifying) covers this turn — releasing without a second check`)
+      writeDiagEvent({ event: 'pre_deliver_verify', ok: true, outcome: 'skipped_goal', durationMs: 0 })
+      respondSkipped('goal_active', 'this turn\'s verification is covered by the active Goal check')
+      return
+    }
+
+    // 换脑底座不可用（无策略 / 无协调器 / 旗标关）→ 放行 + diag；换脑功能
+    // 整体关闭时本停泊点不该出现（worker 侧旗标同源），这里是防御。
+    if (!this.checkBrainAvailableFor(managed)) {
+      sessionLog.info(`[pre-deliver] verify ${requestId}: delegate base unavailable — releasing without a check`)
+      writeDiagEvent({ event: 'pre_deliver_verify', ok: false, outcome: 'unavailable', durationMs: 0 })
+      respondSkipped('unavailable', 'the delegate base is not configured for this session')
+      return
+    }
+
+    const controller = new AbortController()
+    const deadline = setTimeout(() => controller.abort(new Error('pre-deliver verification timed out')), Math.max(1000, waitMs))
+    const startedAt = performance.now()
+    try {
+      if (controller.signal.aborted) return
+      // 材料：围栏摘录（预算与计划核验同算术）。
+      const collected = await collectPlanFileExcerpts(writtenPaths, rawPath => this.inspectEvidenceFileInFence(managed, rawPath))
+      const task = buildPreDeliverCheckPrompt({
+        userMessage: turnUserMessage,
+        fileExcerpts: collected.excerpts,
+        unreadable: collected.unreadable,
+        truncated: collected.truncated,
+        ...(request.replyExcerpt !== undefined ? { replyExcerpt: request.replyExcerpt } : {}),
+      })
+      const run = await this.runCheckBrainForSession(managed, {
+        turnId,
+        title: '交付前核对',
+        task,
+        waitMs,
+        signal: controller.signal,
+        round,
+        // FR-17：第二次停泊仍不过 → 记录 'failed'（放行）。
+        fr17Rounds: round >= 2,
+        // 建议 8：宽容映射＋failed 必带 issues；映射后的规范化 verdict
+        // （issues 跳过坏条目后的形状）直接回 worker。
+        mapVerdict: (verdict) => {
+          const mappedPreDeliver = mapPreDeliverCheckVerdict(verdict)
+          if (!mappedPreDeliver) return { ok: false as const, error: 'pre-delivery check verdict was invalid (unrecognizable overall, or failed with no usable issues)' }
+          return { ok: true as const, overall: mappedPreDeliver.overall, value: mappedPreDeliver }
+        },
+      })
+      if (!run) {
+        // Availability flipped between the gate and here (policy resync).
+        respondSkipped('unavailable', 'the delegate base is not configured for this session')
+        return
+      }
+      if (controller.signal.aborted) {
+        sessionLog.info(`[pre-deliver] verify ${requestId}: aborted mid-check — the worker's deadline owns the release`)
+        writeDiagEvent({ event: 'pre_deliver_verify', ok: false, outcome: 'timeout', durationMs: Math.round(performance.now() - startedAt) })
+        return
+      }
+      const durationMs = Math.round(performance.now() - startedAt)
+      if (run.kind === 'verdict') {
+        // 建议 8：映射与校验已在 runCheckBrainForSession 统一完成——这里的
+        // verdict 是规范化后的形状（worker 侧宽容口径同源），直接应答。
+        const verdict = run.verdict as { overall: 'passed' | 'failed'; issues: Array<{ kind: 'not_done' | 'mismatch'; detail: string; sources?: string[] }>; summary: string }
+        agent.respondPreDeliverVerify?.({ requestId, ok: true, verdict })
+        writeDiagEvent({
+          event: 'pre_deliver_verify',
+          ok: true,
+          outcome: verdict.overall === 'passed' ? 'passed' : `failed(round ${round})`,
+          durationMs,
+        })
+        sessionLog.info(`[pre-deliver] verify ${requestId}: round ${round} ${verdict.overall} (${verdict.issues.length} issue(s)) in ${durationMs}ms`)
+        return
+      }
+      if (run.kind === 'skipped') {
+        // FR-18：核对被花费闸/时限跳过——内部记录已由编排落（
+        // skipped_budget / skipped_no_time），worker 侧读作放行。
+        respondSkipped(run.skip, `check skipped (${run.skip})`)
+        writeDiagEvent({ event: 'pre_deliver_verify', ok: true, outcome: `skipped_${run.skip}`, durationMs })
+        return
+      }
+      // 出错（脑子超时/失败/结论不可解析）：ok:false —— worker 读作放行
+      // （与新停泊点的口径一致：核对不可用时不拦交付），脑子侧的
+      // timed_out/failed 已由协调器如实落内部记录。
+      agent.respondPreDeliverVerify?.({ requestId, ok: false, error: run.error })
+      writeDiagEvent({
+        event: 'pre_deliver_verify',
+        ok: false,
+        outcome: run.status ?? 'error',
+        durationMs,
+        errorSummary: run.error.replace(/\s+/g, ' ').slice(0, 200),
+      })
+      sessionLog.warn(`[pre-deliver] verify ${requestId}: check error (${run.status ?? 'error'}) — ok:false (worker releases): ${run.error}`)
+    } catch (error) {
+      if (controller.signal.aborted) {
+        writeDiagEvent({ event: 'pre_deliver_verify', ok: false, outcome: 'timeout', durationMs: Math.round(performance.now() - startedAt) })
+        return
+      }
+      const message = error instanceof Error ? error.message : String(error)
+      sessionLog.warn(`[pre-deliver] verify ${requestId}: unexpected failure — ok:false (worker releases): ${message}`)
+      writeDiagEvent({
+        event: 'pre_deliver_verify',
+        ok: false,
+        outcome: 'error',
+        durationMs: Math.round(performance.now() - startedAt),
+        errorSummary: message.replace(/\s+/g, ' ').slice(0, 200),
+      })
+      agent.respondPreDeliverVerify?.({ requestId, ok: false, error: `pre-delivery check failed: ${message}` })
+    } finally {
+      clearTimeout(deadline)
     }
   }
 
@@ -4273,13 +4554,21 @@ export class SessionManager implements ISessionManager {
       getAdmin: () => resolveProjectAutomationsAdmin(),
       getAccountId: () => getRuntimeActiveProductSpaceScope()?.accountId ?? null,
       getDevice: () => os.hostname(),
-      executeRun: async ({ automation, runId }) => {
+      executeRun: async ({ automation, runId, triggerSource }) => {
         const workspace = this.getRuntimeWorkspaces()[0]
         if (!workspace) throw new Error('没有可用的工作区，任务无法运行')
         return this.executePromptAutomation({
           workspaceId: workspace.id,
           workspaceRootPath: workspace.rootPath,
-          prompt: automation.instruction,
+          // POO-530: a triggered run's first message leads with the trigger
+          // source block (which session, what happened, where its record
+          // lives) followed by the instruction verbatim; the scheduled /
+          // manual / makeup line keeps the bare instruction. Deliberately a
+          // plain sendMessage prompt (NOT the ephemeral effectiveMessage
+          // injection) so the source lives in the run session's own
+          // transcript. executePromptAutomation itself is untouched — four
+          // caller families share it.
+          prompt: triggerSource ? buildTriggeredRunPrompt(automation.instruction, triggerSource) : automation.instruction,
           // POO-504 C1: the run rides the SAME authorization posture as the
           // creator's own conversations — workspace default → global default →
           // DEFAULT_PERMISSION_MODE (product default allow-all). The old
@@ -4644,6 +4933,22 @@ export class SessionManager implements ISessionManager {
     if (!was && processing) {
       managed.browserFastAbortController?.abort()
       managed.browserFastAbortController = new AbortController()
+      // POO-502 r4 (P1-1): the turn boundary retires the steers recorded by
+      // the PREVIOUS round — HERE at the next turn's start, not at the
+      // previous turn's end. The handoff exits (plan submission, auth
+      // request, structured question) run interruptForHandoff →
+      // setProcessing(false) synchronously while the engine's
+      // steer_undelivered report for a pending steer is still queued; a
+      // sweep at the end would drop the records before the event loop
+      // consumes the report and the re-queue would fall back to the legacy
+      // single-slot shape (attachments and send options lost). By the time a
+      // new turn starts, every report of the previous round has been
+      // consumed (the engine enqueues them before its terminal and the queue
+      // drains fully), so this sweep cannot eat a live report. A steer that
+      // WAS delivered never reports back — without the sweep its record
+      // would linger and a later same-text undelivered report (「继续」 is
+      // the common case) would pair to the STALE record.
+      managed.pendingSteerSends = []
       // POO-265 U3a (decision E): sending the next message hands the browser
       // back to the assistant automatically (spec R2-A) — every turn starts
       // with the control mode reset to 'none'. The desktop is notified so a
@@ -4899,6 +5204,320 @@ export class SessionManager implements ISessionManager {
    * timer inside deferred-queue). The runner closes over THIS manager.
    */
   private deferredFileEditQueueStarted = false
+
+  /**
+   * POO-533: the delegate coordinator per session (created lazily on the
+   * first armed turn; the per-session budget state accumulates across
+   * brains within the process). A session without the flag simply never
+   * gets one — no coordinator, no delegate execution path.
+   */
+  private delegateCoordinators = new Map<string, DelegateCoordinator>()
+
+  /**
+   * POO-534：出场② 编排的每会话运行面——协调器连同它的花费闸状态、参数
+   * 与策略（ensureDelegateCoordinator 建协调器时一并登记；策略重同步会换
+   * 协调器，这里跟着失效）。核对脑子经它派发（kind 'pre_deliver_check'）。
+   */
+  private delegateCheckRuntimes = new Map<string, {
+    coordinator: DelegateCoordinator
+    budget: BudgetGateState
+    params: DelegateRuntimeParams
+    policy: ResolvedDelegatePolicy | undefined
+  }>()
+
+  /**
+   * POO-533: lazily create the session's delegate coordinator and stamp the
+   * execution hooks onto the agent. Called from the per-turn flag block when
+   * allowDelegate arms; a session whose policy never arms never builds one.
+   *
+   * B1: sub-activity events ride agent.emitDelegateSubactivity (the agent
+   * event queue → processEvent) — the coordinator NEVER calls sendEvent.
+   */
+  private ensureDelegateCoordinator(managed: ManagedSession, agent: import('@polo-ai/shared/agent/backend/types').AgentBackend): DelegateCoordinator {
+    const policy = getAdminDelegatePolicy()
+    const existing = this.delegateCoordinators.get(managed.id)
+    if (existing) {
+      // 审查低项：策略重新同步（卡 2 re-pin / 下发变更）后，既有协调器的
+      // 策略引用必须跟着更新——旧策略的档位清单不再被复判使用。
+      if (existing.policy() !== policy) {
+        this.delegateCoordinators.delete(managed.id)
+      } else {
+        return existing
+      }
+    }
+    const params = resolveDelegateRuntimeParams()
+    const sessionDir = this.sessionDirFor(managed)
+    const budgetState = { mainSpendSoFar: 0, delegateSpendSoFar: 0, delegateTokensSoFar: 0, inFlightCount: 0 }
+    const delegateLogPath = `${sessionDir}/delegate-log.jsonl`
+    // 审查高 11：把本会话的 delegate-log.jsonl 登记给反馈附件的磁盘读取
+    // （进程内环重启即空；崩溃后重开本会话即恢复 RC-02 的数据源）。
+    registerDelegateLogPathForFeedback(delegateLogPath)
+    const coordinator = createDelegateCoordinator({
+      params,
+      policy,
+      now: () => Date.now(),
+      enqueueSubactivityEvent: (event) => {
+        // B1: through the agent event queue ONLY. agent.emitDelegateSubactivity
+        // enqueues into processEvent's queue (persist + forward); sendEvent
+        // would leave the jsonl without the sub-steps.
+        agent.emitDelegateSubactivity?.(event)
+      },
+      runBrain: (input) => {
+        const runner = (agent as unknown as {
+          sendDelegateRun?: typeof import('@polo-ai/shared/agent/pi-agent').PiAgent.prototype.sendDelegateRun
+        }).sendDelegateRun
+        if (!runner) {
+          return Promise.reject(new Error('delegate transport is not available on this backend'))
+        }
+        return runner.call(agent, input)
+      },
+      executeBrainTool: async (logicalName, args, ctx) => {
+        // PM-02/BD-05: the brain's tool requests run on the NON-interactive
+        // path — executeDelegateProxyTool answers instead of popping any
+        // permission card; a denied read comes back as an isError result the
+        // brain reports in `notes`.
+        const executor = (agent as unknown as {
+          executeDelegateProxyTool?: (logicalName: string, args: Record<string, unknown>) => Promise<{ content: string; isError: boolean }>
+        }).executeDelegateProxyTool
+        if (!executor) {
+          return { content: `Delegate tool ${logicalName} is not available on this backend.`, isError: true }
+        }
+        void ctx
+        return executor.call(agent, logicalName, args)
+      },
+      appendLog: (entry) => {
+        // RC-01: every delegate run lands ONE line in the session's
+        // delegate-log.jsonl (model, cost, tier — fields the tool result must
+        // never carry). Append failures warn but never break the turn.
+        void appendFile(delegateLogPath, `${JSON.stringify(entry)}\n`, 'utf8').catch((error) => {
+          sessionLog.warn('delegate-log append failed:', error instanceof Error ? error.message : String(error))
+        })
+        // RC-02: feed the in-process feedback ring (the support package's
+        // delegate-records attachment reads it without scanning session dirs).
+        recordDelegateLogEntryForFeedback(entry)
+      },
+      emitDiagEvent: (fields) => {
+        // delegate_run diag event: counts and machine codes only (never task
+        // text, model, or cost).
+        try {
+          writeDiagEvent({
+            event: 'delegate_run',
+            status: fields.status,
+            ...(fields.tier !== undefined ? { tier: fields.tier } : {}),
+            ...(fields.code !== undefined ? { code: fields.code } : {}),
+          })
+        } catch { /* diag must never break the turn */ }
+      },
+      budget: budgetState,
+    })
+    this.delegateCoordinators.set(managed.id, coordinator)
+    // 审查高 10：主进程为每轮生成批次标识（X-Polo-Delegate-Batch 的键，
+    // RC-03 网关按轮汇总）；同一回合内的一批 delegate 共享一个标识。
+    agent.runDelegate = (input, ctx) =>
+      coordinator.dispatch(input, { ...ctx, batchId: `batch-${managed.id}-${managed.processingGeneration}` })
+    agent.onDelegateToolRequest = (req) => coordinator.handleToolRequest(req, {
+      sessionId: managed.id,
+      turnId: req.delegateId,
+      parentToolUseId: '',
+      permissionMode: managed.permissionMode ?? 'allow-all',
+    })
+    // 审查阻塞 8：迟到的 delegate_result 补记账（用量进回合预算）。
+    agent.onDelegateLateResult = (runId, result) => coordinator.recordLateResult(runId, result)
+    // POO-534：出场② 编排的运行面（策略重同步换协调器时由
+    // ensureDelegateCoordinator 的清理路径一并失效）。
+    this.delegateCheckRuntimes.set(managed.id, { coordinator, budget: budgetState, params, policy })
+    return coordinator
+  }
+
+  /**
+   * POO-534：出场② 的核对脑子执行器——三个触发点（计划核验停泊点、目标
+   * 核验、回合末交付前核对）共用这一个入口。职责：
+   *  - 合成父条目（POO-536 契约）：主进程直写一条 `delegate` 工具条目，
+   *    toolInput.kind = 'pre_deliver_check' 让步骤列表投影读出「核对」
+   *    徽标；脑子的子活动（工具代执行）经 parentToolUseId 挂到它下面。
+   *    交回是给主人的可见摘要 JSON（不含型号与花费，RC-04/05）。
+   *  - pre-deliver-check.ts 的编排：花费闸（FR-18 核对保留一次）、时限
+   *    取小（plan §3.6）、超时取消（FR-24）、核对话确/跳过记录。
+   * 换脑底座不可用（无协调器 / 无策略 / 旗标关）→ undefined，调用方走
+   * 各自的兜底（计划/目标核验回退 queryLlm；新停泊点直接放行）。
+   */
+  /** POO-534：换脑底座对本会话是否可用（只判可用性，不启动任何东西）。 */
+  private checkBrainAvailableFor(managed: ManagedSession): boolean {
+    if (!TURN_RUNTIME_FLAGS.delegate) return false
+    const runtime = this.delegateCheckRuntimes.get(managed.id)
+    if (!runtime) return false
+    return runtime.coordinator.policy() === getAdminDelegatePolicy()
+  }
+
+  private runCheckBrainForSession(
+    managed: ManagedSession,
+    input: {
+      turnId: string
+      title: string
+      task: string
+      waitMs: number
+      signal: AbortSignal
+      round: number
+      /**
+       * 建议 8（阻塞 8 主进程侧）：verdict 的映射与校验统一在这里做——
+       * 宽容（坏 issue 条目跳过，不整体丢弃）；`failed` 必须至少带一条
+       * issue（零条 → ok:false，worker 放行且**不落话确记录**）。映射成功
+       * 才写 delegate-log 的话确行（旧行为：记录先写 not_passed、worker 却
+       * 拿到 ok:false——两侧宽严不一的问题根因）。
+       */
+      mapVerdict: (verdict: Record<string, unknown>) => { ok: true; overall: 'passed' | 'failed' | 'not_satisfied'; value?: unknown } | { ok: false; error: string }
+      /**
+       * FR-17 的两轮词表只属于新停泊点：true（且映射为 failed）→ 记录
+       * 'failed'；否则 'not_passed'（计划核验的两轮由 verificationFailures
+       * 管，目标核验由 receipt 管）。
+       */
+      fr17Rounds?: boolean
+    },
+  ): Promise<CheckBrainRun> | undefined {
+    const runtime = this.delegateCheckRuntimes.get(managed.id)
+    if (!runtime || !TURN_RUNTIME_FLAGS.delegate) return undefined
+    const policy = getAdminDelegatePolicy()
+    if (runtime.coordinator.policy() !== policy) return undefined
+    const agent = managed.agent
+    const parentToolUseId = `pre-deliver-check-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+    agent?.emitDelegateSubactivity?.({
+      type: 'tool_start',
+      sessionId: managed.id,
+      toolName: 'delegate',
+      toolUseId: parentToolUseId,
+      toolInput: { title: input.title, kind: 'pre_deliver_check' },
+      turnId: input.turnId,
+      parentToolUseId: '',
+      timestamp: Date.now(),
+    })
+    const finalizeParent = (resultText: string, isError: boolean): void => {
+      agent?.emitDelegateSubactivity?.({
+        type: 'tool_result',
+        sessionId: managed.id,
+        toolUseId: parentToolUseId,
+        toolName: 'delegate',
+        result: resultText,
+        turnId: input.turnId,
+        parentToolUseId: '',
+        isError,
+        timestamp: Date.now(),
+      })
+    }
+    const writeVerdictRecord = (runId: string, startedAt: number, durationMs: number, preDeliverCheck: 'passed' | 'not_passed' | 'failed', summary: string): void => {
+      runtime.coordinator.appendLogEntry({
+        v: 1,
+        delegateId: runId,
+        sessionId: managed.id,
+        turnId: input.turnId,
+        parentToolUseId,
+        kind: 'pre_deliver_check',
+        title: input.title,
+        taskSummary: summarizeForLog(input.task, DELEGATE_TASK_SUMMARY_CHARS),
+        tierRequested: 'gatekeeper',
+        tierResolved: 'gatekeeper',
+        upgrade: false,
+        status: 'completed',
+        preDeliverCheck,
+        returnSummary: summarizeForLog(summary, DELEGATE_RETURN_SUMMARY_CHARS),
+        startedAt,
+        durationMs,
+      })
+    }
+    const promise = runPreDeliverCheckBrain({
+      deps: {
+        sessionId: managed.id,
+        turnId: input.turnId,
+        parentToolUseId,
+        dispatch: (raw, ctx) => runtime.coordinator.dispatch(raw, ctx),
+        cancelRun: (runId, reason, code) => runtime.coordinator.cancel(runId, reason, code),
+        checkBudgetGate: () => runtime.coordinator.checkBudgetGate(),
+        appendSkippedRecord: (e) => runtime.coordinator.appendLogEntry({
+          v: 1,
+          delegateId: e.runId,
+          sessionId: managed.id,
+          turnId: input.turnId,
+          parentToolUseId,
+          kind: 'pre_deliver_check',
+          title: input.title,
+          status: 'cancelled',
+          preDeliverCheck: e.skip === 'budget' ? 'skipped_budget' : 'skipped_no_time',
+          startedAt: e.startedAt,
+          durationMs: 0,
+          failure: {
+            code: e.skip === 'budget' ? 'budget_exceeded' : 'no_time',
+            message: e.skip === 'budget' ? 'delegate budget exhausted — check skipped' : 'check brain window not positive — check skipped',
+          },
+        }),
+      },
+      params: runtime.params,
+      now: () => Date.now(),
+      task: input.task,
+      title: input.title,
+      waitMs: input.waitMs,
+      signal: input.signal,
+      round: input.round,
+    })
+    return promise.then(
+      run => {
+        if (run.kind === 'verdict') {
+          const mapped = input.mapVerdict(run.verdict)
+          if (!mapped.ok) {
+            // 建议 8：校验失败的 verdict → error（worker 放行），话确记录
+            // 不落（旧行为的「记录与交回不一致」在这里消除）。
+            finalizeParent(JSON.stringify({ check: 'pre_deliver_check', error: mapped.error.slice(0, 200) }), true)
+            return { kind: 'error', error: mapped.error, durationMs: run.durationMs } as CheckBrainRun
+          }
+          // 话确记录（映射成功才落）：passed → 'passed'；FR-17 最后一轮的
+          // failed → 'failed'；其余不过 → 'not_passed'（含 not_satisfied）。
+          const preDeliverCheck = resolvePreDeliverCheckWord(mapped.overall, input.fr17Rounds === true)
+          writeVerdictRecord(
+            `pre-deliver-check-verdict-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+            Date.now() - Math.round(run.durationMs),
+            run.durationMs,
+            preDeliverCheck,
+            mapped.overall === 'passed' ? 'pre-delivery check passed' : `pre-delivery check found problems (${mapped.overall})`,
+          )
+          finalizeParent(JSON.stringify({ check: 'pre_deliver_check', overall: mapped.overall === 'failed' ? 'failed' : mapped.overall === 'passed' ? 'passed' : 'not_satisfied' }), false)
+          if (mapped.value !== undefined) {
+            return { ...run, verdict: mapped.value } as CheckBrainRun
+          }
+          return run
+        }
+        if (run.kind === 'skipped') {
+          finalizeParent(JSON.stringify({ check: 'pre_deliver_check', skipped: run.skip }), false)
+        } else {
+          finalizeParent(JSON.stringify({ check: 'pre_deliver_check', error: run.error.slice(0, 200) }), true)
+        }
+        return run
+      },
+      error => {
+        finalizeParent(JSON.stringify({ check: 'pre_deliver_check', error: String(error instanceof Error ? error.message : error).slice(0, 200) }), true)
+        throw error
+      },
+    )
+  }
+
+  /**
+   * POO-534 裁决 B：resolve the worker-side `planVerifyTimeoutMs` from the
+   * SAME `POLO_TURN_RUNTIME_PARAMS` env the worker resolves (same validation:
+   * JSON object, known key, positive finite number; invalid/absent → the
+   * shipped default 300_000). The CLI worker strips the env
+   * (runtime-env.ts SAFE_RUNTIME_ENV_KEYS), where the default applies — the
+   * same value both sides. server-core cannot import the worker's params
+   * module (the turn-runtime-flags.ts boundary), so the key name + default
+   * are pinned by test (workerPlanVerifyTimeoutMs pins 300_000).
+   */
+  private workerPlanVerifyTimeoutMs(): number {
+    try {
+      const raw = process.env.POLO_TURN_RUNTIME_PARAMS
+      if (!raw) return 300_000
+      const parsed = JSON.parse(raw) as Record<string, unknown>
+      const value = parsed.planVerifyTimeoutMs
+      return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 300_000
+    } catch {
+      return 300_000
+    }
+  }
 
   /**
    * POO-450 (U6, mechanism 6) + review P1-6: the shared edit-lease acquire
@@ -5320,19 +5939,122 @@ export class SessionManager implements ISessionManager {
     // (priority::3 → priority::5) is NOT a new label; mixed valued/boolean
     // entries and duplicates dedupe into one base id each.
     const previousBaseIds = new Set(previousLabels.map((label) => extractLabelId(label)))
-    const addedLabelIds = [...new Set(
-      (managed.labels ?? [])
-        .filter((label) => !previousBaseIds.has(extractLabelId(label)))
-        .map((label) => extractLabelId(label)),
-    )]
+    // POO-530 (复查): one entry PER newly added base id — a session can carry
+    // both 「优先级::3」 and 「优先级」 (valued + boolean of the same label, see
+    // the POO-524 note), and the source must not list that label twice. When
+    // a LATER entry of the same id carries a value, it REPLACES the stored
+    // one — a boolean echo must not drop the value the user set
+    // (「优先级」 followed by 「优先级::3」 still reports 取值 3).
+    const addedEntries: string[] = []
+    const entryIndexByBaseId = new Map<string, number>()
+    for (const entry of managed.labels ?? []) {
+      const baseId = extractLabelId(entry)
+      if (previousBaseIds.has(baseId)) continue
+      const existingIndex = entryIndexByBaseId.get(baseId)
+      if (existingIndex === undefined) {
+        entryIndexByBaseId.set(baseId, addedEntries.length)
+        addedEntries.push(entry)
+      } else if (baseId !== entry) {
+        // A valued entry (its base id differs from the full entry) wins over
+        // whatever the same id listed before it.
+        addedEntries[existingIndex] = entry
+      }
+    }
+    const addedLabelIds = [...entryIndexByBaseId.keys()]
     const sessionStatus = managed.sessionStatus !== previous.sessionStatus && managed.sessionStatus !== undefined
       ? managed.sessionStatus
       : undefined
     if (addedLabelIds.length === 0 && sessionStatus === undefined) return
-    this.projectAutomationScheduler?.onSessionMetadataTransition(managed.id, {
+    const change = {
       ...(addedLabelIds.length > 0 ? { addedLabelIds } : {}),
       ...(sessionStatus !== undefined ? { sessionStatus } : {}),
-    }).catch((error) => {
+    }
+    // POO-530: assemble the trigger source HERE and nowhere else — the five
+    // mutation points above stay untouched, and the scheduler gets the same
+    // context for every one of them. Plain data only (the cold window may
+    // JSON.stringify an entry wholesale when it overflows). TWO fault layers,
+    // so a trigger can never be lost and the mutation points never see a
+    // synchronous throw:
+    // - per-field catches: a failing label/status config read (sync disk,
+    //   missing configs seed a write that can itself throw) degrades THAT
+    //   field to ids / raw values;
+    // - one outer barrier around the WHOLE assembly: anything else that
+    //   throws (a hostile session object, a surprise store root, …) leaves
+    //   the source undefined — one warn line, and the CALL still happens
+    //   with the bare change instead of bubbling back into the mutation
+    //   points and breaking the label/status write itself.
+    let triggerSource: AutomationTriggerSource | undefined
+    try {
+      triggerSource = {
+        sessionId: managed.id,
+        // A non-string name must not enter truncateCodePoints (it would
+        // throw) — omit the name instead.
+        ...(typeof managed.name === 'string' && managed.name
+          ? { sessionName: truncateCodePoints(managed.name, TRIGGER_SOURCE_NAME_MAX) }
+          : {}),
+        triggeredAt: shanghaiDateTimeStamp(Date.now()),
+        sessionFilePath: this.sessionStorage.getSessionFilePath(this.storeRootForManaged(managed), managed.id),
+        ...(managed.projectId ? { projectId: managed.projectId } : {}),
+      }
+      if (addedEntries.length > 0) {
+        // One flat read covers every added entry.
+        let labelNames: Map<string, string> | null = null
+        try {
+          labelNames = new Map(listLabelsFlat(managed.workspace.rootPath).map((label) => [label.id, label.name]))
+        } catch (error) {
+          sessionLog.warn(`[ProjectAutomations] trigger source: label config read failed, reporting ids only:`, error)
+        }
+        triggerSource.addedLabels = addedEntries.map((entry) => {
+          const parsed = parseLabelEntry(entry)
+          // POO-530 (审查 P3): a config entry with a non-string name
+          // (labels/config.json 「name: 123」) must not smuggle a number into
+          // the source — omit the name and let the block render the bare id.
+          const name = labelNames?.get(parsed.id)
+          return {
+            id: parsed.id,
+            ...(typeof name === 'string' && name !== '' ? { name } : {}),
+            // rawValue is the stored text after "::" — the honest string form
+            // (the typed value may be a Date, which is not display text).
+            ...(parsed.rawValue !== undefined ? { value: parsed.rawValue } : {}),
+          }
+        })
+      }
+      if (sessionStatus !== undefined) {
+        let fromName: string | undefined
+        let toName: string | undefined
+        try {
+          const statuses = listStatuses(managed.workspace.rootPath)
+          const t = setupI18n().t
+          const fromStatus = previous.sessionStatus !== undefined
+            ? statuses.find((status) => status.id === previous.sessionStatus)
+            : undefined
+          const toStatus = statuses.find((status) => status.id === sessionStatus)
+          // POO-530 (审查 P3): a broken status config (「label: 123」) makes
+          // the resolver return a non-string — omit the display name and let
+          // the block render the raw id instead of a number.
+          if (fromStatus) {
+            const name = getStatusDisplayName(fromStatus, t)
+            if (typeof name === 'string' && name !== '') fromName = name
+          }
+          if (toStatus) {
+            const name = getStatusDisplayName(toStatus, t)
+            if (typeof name === 'string' && name !== '') toName = name
+          }
+        } catch (error) {
+          sessionLog.warn(`[ProjectAutomations] trigger source: status config read failed, reporting raw values:`, error)
+        }
+        triggerSource.statusChange = {
+          ...(previous.sessionStatus !== undefined ? { from: previous.sessionStatus } : {}),
+          ...(fromName !== undefined ? { fromName } : {}),
+          to: sessionStatus,
+          ...(toName !== undefined ? { toName } : {}),
+        }
+      }
+    } catch (error) {
+      sessionLog.warn(`[ProjectAutomations] trigger source assembly failed, handing the scheduler the bare change:`, error)
+      triggerSource = undefined
+    }
+    this.projectAutomationScheduler?.onSessionMetadataTransition(managed.id, change, triggerSource).catch((error) => {
       sessionLog.error(`[ProjectAutomations] trigger evaluation failed:`, error)
     })
   }
@@ -7238,6 +7960,12 @@ export class SessionManager implements ISessionManager {
    */
   private async loadMessagesFromDisk(managed: ManagedSession): Promise<void> {
     const storedSession = this.sessionStorage.load(this.storeRootForManaged(managed), managed.id)
+    // 审查低项：delegate-log.jsonl 的磁盘反馈源在**会话打开**（消息加载，
+    // 打开/切换会话都会走这里）时登记——崩溃后重启、重新打开该会话即可
+    // 恢复 RC-02 附件的数据源，不依赖「该会话再跑一次武装回合」。
+    try {
+      registerDelegateLogPathForFeedback(join(this.sessionDirFor(managed), 'delegate-log.jsonl'))
+    } catch { /* 登记失败不影响会话加载 */ }
     if (!storedSession && this.hasPersistedSessionFile(managed)) {
       // X2: the record exists but could not be read. Leave messagesLoaded
       // false (a retry re-runs this loader) and raise a coded error so
@@ -13422,6 +14150,11 @@ export class SessionManager implements ISessionManager {
       sessionLog.warn(`Cannot delete session: ${sessionId} not found`)
       return
     }
+    // POO-533（审查低项）＋POO-534：会话删除时清理 delegate 协调器与出场②
+    // 运行面（取消在途与排队中的脑子，释放并发槽与预算状态）。
+    this.delegateCoordinators.get(sessionId)?.cancelAll('session deleted')
+    this.delegateCoordinators.delete(sessionId)
+    this.delegateCheckRuntimes.delete(sessionId)
 
     // POO-432 (BUG-001) invariant P: a shared session's storage may only be
     // deleted while "revoke confirmed" OR "pending-revoke record persisted"
@@ -13820,6 +14553,10 @@ export class SessionManager implements ISessionManager {
       skillMentionResolution = await this.resolveSkillMentionsForMessage(managed, message)
     }
     let steered = false
+    // POO-502: the exact text handed to redirect() — kept for the
+    // pendingSteerSends record so a steer_undelivered report (which carries
+    // only this text) can be paired back to its original send shape.
+    let redirectText = ''
     if (behavior === 'steer' && !legalGoalStart) {
       this.browserActionAuthorizations.get(sessionId)?.cancel()
       // POO-286: a steered turn denies pending publish confirmations too.
@@ -13833,7 +14570,7 @@ export class SessionManager implements ISessionManager {
       // false and the message takes the ordinary queue + post-resolution
       // kick path below.
       if (managed.isProcessing) {
-        const redirectText = skillMentionResolution?.context
+        redirectText = skillMentionResolution?.context
           ? `${message}\n\n${skillMentionResolution.context}`
           : message
         steered = agent?.redirect(redirectText) ?? false
@@ -13889,6 +14626,20 @@ export class SessionManager implements ISessionManager {
       // branches above: a newly created message and a replayed
       // existingMessageId that was steered into ANOTHER live turn alike.
       managed.steeredUserMessageId = userMessage.id
+      // POO-502: record the FULL original send shape for the ack-driven
+      // `steer_undelivered` re-queue. `message` is the user bubble's ORIGINAL
+      // text (new sends keep the raw message; a replayed existingMessageId
+      // keeps the stored content) — never the skill-assembled redirect text.
+      if (!managed.pendingSteerSends) managed.pendingSteerSends = []
+      managed.pendingSteerSends.push({
+        text: redirectText,
+        messageId: userMessage.id,
+        message: userMessage.content,
+        ...(options ? { options } : {}),
+        ...(attachments ? { attachments } : {}),
+        ...(storedAttachments ? { storedAttachments } : {}),
+        ...(options?.optimisticMessageId !== undefined ? { optimisticMessageId: options.optimisticMessageId } : {}),
+      })
     }
     // POO-293 patch B6: stamp the dedicated steer signal on the message —
     // this is the only writer, so the flag survives reloads. `isQueued`
@@ -15197,6 +15948,27 @@ export class SessionManager implements ISessionManager {
       if (agent.allowWecomConnectorTools !== connectorEligibility.wecom) {
         agent.allowWecomConnectorTools = connectorEligibility.wecom
       }
+      // POO-533: the delegate tool's per-turn verdict — armed when at least
+      // one delegate tier is configured (deployed delegatePolicy) and the
+      // session is neither hidden nor mini. Turn SOURCE is deliberately
+      // unrestricted (出场①② must behave the same at every entry; headless
+      // turns carry session tools). When armed, the coordinator (and the
+      // agent's execution hooks) exist before the first delegate call.
+      const allowDelegateNow = computeAllowDelegateEligibility({
+        policy: getAdminDelegatePolicy(),
+        hidden: managed.hidden,
+        isMini: managed.systemPromptPreset === 'mini',
+      })
+      if (agent.allowDelegate !== allowDelegateNow) {
+        agent.allowDelegate = allowDelegateNow
+      }
+      if (allowDelegateNow) {
+        const delegateCoordinator = this.ensureDelegateCoordinator(managed, agent)
+        // 审查中 4（r6 口径）：预算按回合并——每回合开始重置，并注入「主人
+        // 本轮 token 用量」活读（增量 × 策略单价＝积分；costUsd 对自定义
+        // 端点恒 0，不用）。
+        delegateCoordinator.resetTurnBudget(() => managed.tokenUsage?.totalTokens ?? 0)
+      }
       // POO-358 (POL-379 rule 17): the WRITE visibility gate rides the shared
       // per-project capability probe (60s cache; failure answers WRITABLE —
       // visibility is only visibility, the admin re-judges every call). Only
@@ -15754,7 +16526,15 @@ export class SessionManager implements ISessionManager {
           // good; a worker without the field leaves the material section
           // honestly marked as missing. The staged facts/writtenPaths ride
           // along too (必修1 — the turn-end merge has not happened yet).
-          await this.runPlanVerifyAndRespond(managed, event.requestId, event.replyExcerpt, planFacts, planWrittenPaths)
+          // POO-534: the USER's own words ride along (材料＋用户原话).
+          await this.runPlanVerifyAndRespond(managed, event.requestId, event.replyExcerpt, planFacts, planWrittenPaths, effectiveMessage)
+          continue
+        }
+        // POO-534 (plan §3.6): the pre-delivery check request (出场② 的新
+        // 停泊点) — the check brain runs here and answers on the worker
+        // protocol. Internal event, never reaches processEvent/renderer.
+        if (event.type === 'pre_deliver_verify_request') {
+          await this.runPreDeliverVerifyAndRespond(managed, event, effectiveMessage)
           continue
         }
         // Log events (skip noisy text_delta)
@@ -16357,6 +17137,23 @@ export class SessionManager implements ISessionManager {
 
     sessionLog.info('Cancelling processing for session:', sessionId, silent ? '(silent)' : '')
 
+    // POO-502 r4 (P2): latch the engine BEFORE any record/queue teardown.
+    // The only await between this point and forceAbort is the goal pause's
+    // durable flush below — a steer_ack:false the worker emits inside that
+    // window (e.g. the model finishing a tool-free answer right then) would
+    // otherwise be reported AFTER the records are gone, fall back to the
+    // legacy single-slot re-queue and auto-start a turn behind the user's
+    // stop. The latch makes every later report clear silently.
+    managed.agent?.beginStopTeardown?.()
+    // POO-533 (FR-05/FR-06/FR-07/FR-08): every stop exit settles the in-flight
+    // brains — cancelled status, exactly once, occupancy released, log in its
+    // terminal state. Same-workspace session switches never route through
+    // here (FR-09: the brain keeps running). The agent's own cancel
+    // (forceAbort → cancelAllDelegates) is the second messenger to the
+    // worker; the coordinator settles first, so a late worker result is
+    // dropped.
+    this.delegateCoordinators.get(sessionId)?.cancelAll(silent ? 'turn redirected or internally cancelled' : 'user stop')
+
     // Collect queued message text for input restoration before clearing.
     // POO-479 review (P1-1): the no-motion silent cancel preserves the queue
     // — a wedged turn's watchdog must not swallow messages the user queued
@@ -16366,12 +17163,63 @@ export class SessionManager implements ISessionManager {
       ? []
       : managed.messageQueue.map(q => q.message)
 
+    // POO-502 r4 (P1-2): steers handed to the live turn are retired through
+    // EXACTLY the queued-message semantics — bubbles, texts and the single
+    // slot all follow the same fate as the queued entries. The engine has
+    // been latched above (silent ack-registry clear on a stop), so no report
+    // will re-queue them behind this teardown.
+    //  - queue preserved (no-motion watchdog replay): re-queue the records —
+    //    they replay behind the wedged turn's own message, the same outcome
+    //    the report used to produce; the `steered` admission stamp is shed
+    //    (POO-293 patch B7: the entry replays as its OWN queued turn) and the
+    //    single-slot fallback is retired;
+    //  - queue cleared: the record bodies merge into queuedTexts and the
+    //    record messageIds join queuedMessageIds, so the bubbles are removed
+    //    exactly like the queued ones. On the USER stop the texts are
+    //    restored to the input box with the other queued texts; on the
+    //    silent teardowns (cancelAllProcessing, goal pause/end) the texts are
+    //    dropped the same way the queued ones are (the silent interrupted
+    //    event carries them but the renderer restores nothing and relies on
+    //    replay — which this teardown intentionally cancels).
+    const pendingSteerRecords = managed.pendingSteerSends ?? []
+    if (pendingSteerRecords.length > 0) {
+      managed.pendingSteerSends = []
+      // The single-slot fallback must not resurrect a retired record.
+      managed.steeredUserMessageId = undefined
+      if (options?.preserveQueuedMessages) {
+        for (const record of pendingSteerRecords) {
+          // Shed the admission stamp so the replay does not read as steered
+          // (same stamp semantics as the steer_undelivered handler below).
+          const steeredMessage = managed.messages.find(candidate => candidate.id === record.messageId)
+          if (steeredMessage) steeredMessage.steered = undefined
+          managed.messageQueue.push({
+            message: record.message,
+            attachments: record.attachments,
+            storedAttachments: record.storedAttachments,
+            options: record.options,
+            messageId: record.messageId,
+            optimisticMessageId: record.optimisticMessageId,
+          })
+        }
+      } else {
+        for (const record of pendingSteerRecords) {
+          queuedTexts.push(record.message)
+        }
+      }
+    }
+
     if (!options?.preserveQueuedMessages) {
       // Collect queued message IDs so we can remove them from the messages array
       // (they were added when sendMessage was called during processing)
+      // POO-502 r4 (P1-2): the steered records' messageIds join the set —
+      // their bubbles go away with the queued ones instead of lingering as
+      // 「已转交」 ghosts the model never saw.
       const queuedMessageIds = new Set(
         managed.messageQueue.map(q => q.messageId).filter((id): id is string => !!id)
       )
+      for (const record of pendingSteerRecords) {
+        queuedMessageIds.add(record.messageId)
+      }
 
       // Clear queue - user explicitly stopped, don't process queued messages
       managed.messageQueue = []
@@ -16489,8 +17337,9 @@ export class SessionManager implements ISessionManager {
     // POO-481 U5 (plan §6 取消): abort the in-flight independent plan
     // verification WITH the turn — and answer NOTHING. A cancel is never a
     // verdict: an ok:false born here would read as a verification error on
-    // the worker (→ 按通过) and mark the list completed on a turn the user
-    // just stopped. The worker's own abort path gives up the verify wait.
+    // the worker (POO-534: → the self-check reminder) and mark the list
+    // completed on a turn the user just stopped. The worker's own abort path
+    // gives up the verify wait.
     if (managed.planVerify && !managed.planVerify.controller.signal.aborted) {
       managed.planVerify.controller.abort(new Error('plan verification cancelled'))
     }
@@ -16988,6 +17837,12 @@ export class SessionManager implements ISessionManager {
       this.noteNoMotionStarted(managed)
     } else if (event.type === 'prompt_dispatched') {
       this.maybeArmNoMotionWatch(managed, context)
+    } else if (event.type === 'steer_undelivered') {
+      // POO-502: neither arm nor disarm. In the cold-start window the report
+      // arrives BEFORE the turn's `turn_started` (the steer it reports was
+      // rejected by the worker) — counting it as motion would clear the
+      // 30s fallback and leave a wedged worker without a net; arming it
+      // would key the replay budget to the wrong message.
     } else {
       this.noteNoMotionActivity(managed)
     }
@@ -22187,7 +23042,12 @@ export class SessionManager implements ISessionManager {
         // observed again). Finish those runs 'unknown' now instead of letting
         // them hold in-flight admission slots until the admin timeout
         // settlement; the request-level receipts stay journaled as before.
-        if (event.error.code === 'session_worker_exited') this.finishSessionBillingRuns(managed, 'unknown')
+        if (event.error.code === 'session_worker_exited') {
+          this.finishSessionBillingRuns(managed, 'unknown')
+          // POO-533（审查阻塞 7）：worker 崩溃时，排队中的 delegate 派发也
+          // 一并按失败结算（在途的由 runBrain promise 的拒绝路径结算）。
+          this.delegateCoordinators.get(sessionId)?.failAllQueuedAndRunning('Pi worker exited unexpectedly')
+        }
 
         // Build rich error message with all diagnostic fields for persistence and UI display
         const typedErrorMessage: Message = {
@@ -22408,6 +23268,44 @@ export class SessionManager implements ISessionManager {
         // Steer message was not delivered (no PreToolUse fired before turn ended).
         // Re-queue it so it's sent as a normal message on the next turn.
         sessionLog.info(`Steer message undelivered, re-queuing for session ${sessionId}`)
+        // POO-502: the engine reports the undelivered steer by the text that
+        // was handed to redirect(). Pair it back to the recorded send (FIFO,
+        // first match wins) and re-queue the FULL original shape — the same
+        // field set the ordinary queue path pushes. The record's `message`
+        // is the user bubble's ORIGINAL text, so the replay never re-persists
+        // the skill-assembled redirect text.
+        const recorded = (managed.pendingSteerSends ?? []).find(entry => entry.text === event.message)
+        if (recorded) {
+          managed.pendingSteerSends = (managed.pendingSteerSends ?? []).filter(entry => entry !== recorded)
+          // The single-slot fallback must not double-requeue this steer: when
+          // the slot still points at the consumed record's message, retire it.
+          if (managed.steeredUserMessageId === recorded.messageId) {
+            managed.steeredUserMessageId = undefined
+          }
+          const steeredMessage = managed.messages.find(candidate => candidate.id === recorded.messageId)
+          // Same stamp semantics as below (patch B7 review P2): the message
+          // now replays as its OWN queued turn and must shed the `steered`
+          // stamp; persisted so the cleared state survives a reload.
+          if (steeredMessage) steeredMessage.steered = undefined
+          managed.messageQueue.push({
+            // Same field set as the ordinary queue push in
+            // steerOrQueueMidStreamSend — field-for-field.
+            message: recorded.message,
+            attachments: recorded.attachments,
+            storedAttachments: recorded.storedAttachments,
+            options: recorded.options,
+            messageId: recorded.messageId,
+            optimisticMessageId: recorded.optimisticMessageId,
+          })
+          this.persistSession(managed)
+          // POO-502 r3 (review P2): no wasInterrupted here. The replayed
+          // message is its OWN turn whose PREVIOUS turn ended completely —
+          // stamping「被打断」would inject the "previous response was cut
+          // short" context note built on a false fact (every cold-start
+          // replay carried it on the real device). The legacy fallback path
+          // below keeps its original stamping behaviour.
+          break
+        }
         // POO-293 patch A4 (review P2): since patch A3 the steer text is the
         // original message PLUS the inlined `<invoked_skills>` bodies. The
         // event carries that assembled text; re-queueing it verbatim would

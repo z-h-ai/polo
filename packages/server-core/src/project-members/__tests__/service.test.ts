@@ -173,6 +173,12 @@ function unusedAdmin(): ProjectMembersAdmin {
   }
   return {
     listProjects: boom,
+    listArchivedProjects: boom,
+    archiveProject: boom,
+    restoreProject: boom,
+    listArchivedPersonalProjects: boom,
+    archivePersonalProject: boom,
+    restorePersonalProject: boom,
     createProject: boom,
     updateProject: boom,
     listProjectMembers: boom,

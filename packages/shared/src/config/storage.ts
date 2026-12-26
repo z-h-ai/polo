@@ -24,6 +24,7 @@ import type { StoredAttachment, StoredMessage } from '@polo-ai/core/types';
 import type { Plan } from '../agent/plan-types.ts';
 import type { PermissionMode } from '../agent/mode-manager.ts';
 import type { ThinkingLevel, ThinkingPolicy } from '../agent/thinking-levels.ts';
+import type { ResolvedDelegatePolicy } from '../admin/delegate-policy.ts';
 import { DEFAULT_THINKING_LEVEL, isValidThinkingLevel, normalizeThinkingLevel } from '../agent/thinking-levels.ts';
 import { parsePermissionMode, DEFAULT_PERMISSION_MODE, DEFAULT_CYCLABLE_PERMISSION_MODES } from '../agent/mode-types.ts';
 import { type ConfigDefaults, type ContextOnDemandSetting } from './config-defaults-schema.ts';
@@ -89,6 +90,11 @@ export interface StoredConfig {
   // Invalid payloads never land here — sync stores parseThinkingPolicy() output
   // only, so an absent/invalid policy falls back to the built-in default.
   adminThinkingPolicy?: ThinkingPolicy;
+  // POO-533: delegate policy synced from Admin (the /api/llm-connections
+  // `delegatePolicy` field). Invalid payloads never land here — sync stores
+  // parseDelegatePolicy() output only; an absent/invalid policy means the
+  // delegate tool never registers (fail closed).
+  adminDelegatePolicy?: ResolvedDelegatePolicy;
 
   workspaces: Workspace[];
   activeWorkspaceId: string | null;
@@ -3326,6 +3332,29 @@ export function setAdminThinkingPolicy(policy: ThinkingPolicy | undefined): void
       config.adminThinkingPolicy = policy;
     } else {
       delete config.adminThinkingPolicy;
+    }
+  });
+}
+
+/**
+ * POO-533: the delegate policy consumed by the per-turn allowDelegate
+ * eligibility. Written by the admin connection sync (optional top-level
+ * `delegatePolicy` field on the llm-connections response); an invalid or
+ * absent policy clears the stored value so the delegate tool never registers.
+ */
+export function getAdminDelegatePolicy(): ResolvedDelegatePolicy | undefined {
+  // Read-only: this getter runs on per-turn eligibility paths and must never
+  // trigger the startup repair behavior of loadStoredConfig().
+  const config = loadStoredConfigReadonly();
+  return config?.adminDelegatePolicy;
+}
+
+export function setAdminDelegatePolicy(policy: ResolvedDelegatePolicy | undefined): void {
+  updateStoredConfig(config => {
+    if (policy) {
+      config.adminDelegatePolicy = policy;
+    } else {
+      delete config.adminDelegatePolicy;
     }
   });
 }

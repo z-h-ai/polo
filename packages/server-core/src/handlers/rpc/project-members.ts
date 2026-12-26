@@ -1,13 +1,16 @@
 import { RPC_CHANNELS } from '@polo-ai/shared/protocol'
 import {
   PmAddProjectMembersInputSchema,
+  PmArchiveProjectInputR2Schema,
   PmCreateProjectInputR2Schema,
   PmEnsureDefaultProjectInputSchema,
+  PmListArchivedProjectsInputR2Schema,
   PmListOrganizationColleaguesInputSchema,
   PmListProductSpacesR3InputSchema,
   PmListProjectMembersInputSchema,
   PmListProjectsInputR2Schema,
   PmRemoveProjectMemberInputSchema,
+  PmRestoreProjectInputR2Schema,
   PmUpdateProjectInputR2Schema,
   PmUpdateProjectMemberInputSchema,
 } from '@polo-ai/shared/protocol'
@@ -15,14 +18,17 @@ import type { RpcServer } from '@polo-ai/server-core/transport'
 import type { RequestContext } from '@polo-ai/server-core/transport'
 import {
   pmAddProjectMembers,
+  pmArchiveProject,
   pmCreateProject,
   pmEnsureDefaultProject,
   pmError,
+  pmListArchivedProjects,
   pmListOrganizationColleagues,
   pmListProductSpacesR3,
   pmListProjectMembers,
   pmListProjects,
   pmRemoveProjectMember,
+  pmRestoreProject,
   pmUpdateProject,
   pmUpdateProjectMember,
 } from '../../project-members/service'
@@ -48,6 +54,11 @@ import {
  * test consumes this; keep in sync with the server.handle calls below). */
 export const PROJECT_MEMBERS_HANDLED_CHANNELS = [
   RPC_CHANNELS.projectMembers.LIST_PROJECTS,
+  // POO-537 (POL-397 archive slice): the archive/restore writes and the
+  // archived-list read (the renderer's C-02 capability probe rides it).
+  RPC_CHANNELS.projectMembers.ARCHIVE_PROJECT,
+  RPC_CHANNELS.projectMembers.RESTORE_PROJECT,
+  RPC_CHANNELS.projectMembers.LIST_ARCHIVED_PROJECTS,
   RPC_CHANNELS.projectMembers.CREATE_PROJECT,
   RPC_CHANNELS.projectMembers.UPDATE_PROJECT,
   RPC_CHANNELS.projectMembers.LIST_PROJECT_MEMBERS,
@@ -69,6 +80,22 @@ function parseOrThrow<T>(schema: { safeParse(input: unknown): { success: boolean
 export function registerProjectMembersHandlers(server: RpcServer): void {
   server.handle(RPC_CHANNELS.projectMembers.LIST_PROJECTS, async (_ctx: RequestContext, rawInput: unknown) => {
     return pmListProjects(parseOrThrow(PmListProjectsInputR2Schema, rawInput))
+  })
+
+  // POO-537 (POL-397 archive slice): thin parse-and-delegate like every
+  // channel above — the committed-space fence and the 项目管理员 gate live
+  // in the service; the backend stays the role authority (A-07: a member's
+  // direct call is refused 403 prj_forbidden server-side).
+  server.handle(RPC_CHANNELS.projectMembers.ARCHIVE_PROJECT, async (_ctx: RequestContext, rawInput: unknown) => {
+    return pmArchiveProject(parseOrThrow(PmArchiveProjectInputR2Schema, rawInput))
+  })
+
+  server.handle(RPC_CHANNELS.projectMembers.RESTORE_PROJECT, async (_ctx: RequestContext, rawInput: unknown) => {
+    return pmRestoreProject(parseOrThrow(PmRestoreProjectInputR2Schema, rawInput))
+  })
+
+  server.handle(RPC_CHANNELS.projectMembers.LIST_ARCHIVED_PROJECTS, async (_ctx: RequestContext, rawInput: unknown) => {
+    return pmListArchivedProjects(parseOrThrow(PmListArchivedProjectsInputR2Schema, rawInput))
   })
 
   server.handle(RPC_CHANNELS.projectMembers.CREATE_PROJECT, async (_ctx: RequestContext, rawInput: unknown) => {

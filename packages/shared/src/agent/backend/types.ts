@@ -555,6 +555,19 @@ export interface AgentBackend {
   forceAbort(reason: AbortReason): void;
 
   /**
+   * POO-502 r4 (P2): the session layer is starting a stop teardown of the
+   * live turn — latch undelivered-steer reporting NOW, before the teardown's
+   * await windows (e.g. a durable goal-pause flush) open. A steer report
+   * arriving inside those windows must clear silently: reporting would
+   * re-queue the message behind the teardown and auto-start a turn the user
+   * asked to stop ("stopping means do not start new turns"). Optional —
+   * backends whose undelivered-steer reporting has no async window (the
+   * legacy in-process single slot is cleared synchronously by forceAbort)
+   * need not implement it.
+   */
+  beginStopTeardown?(): void;
+
+  /**
    * Interrupt the current turn because control is being handed to the UI.
    *
    * Used for pause points like plan submission and auth requests, where the
@@ -905,6 +918,41 @@ export interface AgentBackend {
   allowProjectAutomations?: boolean;
 
   /**
+   * POO-533: per-turn capability flag — whether the delegate tool (one-shot
+   * sub-brain) is visible. Set by the session layer before each turn ONLY
+   * when at least one delegate tier is configured (deployed delegatePolicy)
+   * and the session is neither hidden nor mini; every other turn fails
+   * closed. The Pi backend reads it when registering its toolset and in the
+   * executeSessionTool branch; the Claude backend wires it with card 5.
+   */
+  allowDelegate?: boolean;
+
+  /**
+   * POO-533 (B1): the delegate sub-activity seam — brain tool events enter
+   * the agent event queue (processEvent persists them). Null = not wired.
+   */
+  emitDelegateSubactivity?: ((event: import('../delegate/contract').DelegateSubactivityEvent) => void) | null;
+
+  /**
+   * POO-533: the delegate execution entry — the session layer stamps the
+   * coordinator's dispatch here when the turn arms the tool. Null = delegate
+   * not available on this backend.
+   */
+  runDelegate?: ((input: Record<string, unknown>, ctx: { sessionId: string; turnId: string; parentToolUseId: string; permissionMode?: string }) => Promise<import('../delegate/contract').DelegateToolResult>) | null;
+
+  /**
+   * POO-533: the brain's tool-execution route — the session layer stamps the
+   * coordinator's handleToolRequest here. Null = brains cannot execute tools.
+   */
+  onDelegateToolRequest?: ((req: { delegateId: string; requestId: string; toolName: string; args: Record<string, unknown> }) => Promise<{ content: string; isError: boolean }>) | null;
+
+  /**
+   * POO-533（审查阻塞 8）：迟到的 delegate_result 补记账钩子——会话层把它
+   * stamp 到协调器的 recordLateResult，超时后到达的用量不丢计量。
+   */
+  onDelegateLateResult?: ((runId: string, result: { usage?: import('../delegate/contract').DelegateUsage; model?: string }) => void) | null;
+
+  /**
    * POO-486 P1-4: per-turn capability flags, ONE PER CONNECTOR FAMILY (the
    * Feishu trio / folder trio / DingTalk pair / WeCom pair). Set by the
    * session layer before each turn — a family's tools are visible ONLY on
@@ -995,6 +1043,16 @@ export interface AgentBackend {
    * so the SessionManager guards on the method's presence.
    */
   respondPlanVerify?(response: { requestId: string; ok: boolean; verdict?: unknown; error?: string }): void;
+
+  /**
+   * POO-534 (plan §3.6): answer one `pre_deliver_verify_request` on the
+   * worker protocol (`pre_deliver_verify_response`). Optional — only the pi
+   * backend speaks the pre-delivery wire; the SessionManager guards on the
+   * method's presence. `ok:true` + `overall:'passed'` also carries the
+   * SKIPPED checks (budget / no time / goal covered) — a skipped check reads
+   * as a pass on the worker side (FR-18: 回复里不提).
+   */
+  respondPreDeliverVerify?(response: { requestId: string; ok: boolean; verdict?: unknown; error?: string }): void;
 
   /** Called when a source config changes */
   onSourceChange: SourceChangeCallback | null;

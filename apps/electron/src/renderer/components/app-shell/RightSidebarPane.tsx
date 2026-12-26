@@ -371,6 +371,9 @@ export function RightSidebarPane({
   // POO-341: the ⋯ menu 「保存到空间」 reuses the card button's flow — the
   // SAME `craft:publish-genui-app` event; GenUiAppPublishBridge packages +
   // saves and toasts the outcome (a menu dispatch claims no result listener).
+  // POO-539 (Q10-B): the dispatch now carries indexPath/version so the
+  // unified save ALSO installs the offline-usable device-local entry — the
+  // menu save behaves exactly like the card's save button.
   const handleSaveCanvasToSpace = useCallback((tab: BrowserAreaTabInfo) => {
     if (!tab.app) return
     const requestId = createBridgeRequestId('publish')
@@ -379,6 +382,8 @@ export function RightSidebarPane({
       sessionId: mirror?.info.sessionId ?? currentSessionId ?? '',
       appId: tab.app.appId,
       title: tab.app.title,
+      indexPath: tab.app.indexPath,
+      version: tab.app.version,
     })
   }, [mirror, currentSessionId])
 

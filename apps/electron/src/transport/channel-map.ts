@@ -571,6 +571,11 @@ export const CHANNEL_MAP = {
   // organization and members are picked from the organization roster; the
   // committed-organization scope is re-proved in the service on every call.
   pmListProjects: invokeCoded(RPC_CHANNELS.projectMembers.LIST_PROJECTS),
+  // POO-537 (POL-397 archive slice): the archive/restore writes and the
+  // archived-list read (the renderer's C-02 capability probe rides the list).
+  pmArchiveProject: invokeCoded(RPC_CHANNELS.projectMembers.ARCHIVE_PROJECT),
+  pmRestoreProject: invokeCoded(RPC_CHANNELS.projectMembers.RESTORE_PROJECT),
+  pmListArchivedProjects: invokeCoded(RPC_CHANNELS.projectMembers.LIST_ARCHIVED_PROJECTS),
   pmCreateProject: invokeCoded(RPC_CHANNELS.projectMembers.CREATE_PROJECT),
   pmUpdateProject: invokeCoded(RPC_CHANNELS.projectMembers.UPDATE_PROJECT),
   pmListProjectMembers: invokeCoded(RPC_CHANNELS.projectMembers.LIST_PROJECT_MEMBERS),

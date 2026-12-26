@@ -47,6 +47,11 @@ export type ProjectDirectoryEntry = {
    * deliberately NOT null) — the settings view keeps its read-only posture
    * and the entry pipeline passes the absence through untouched. */
   fileEditPolicy?: import('@polo-ai/shared/protocol').ProjectFileEditPolicy
+  /** POO-537 (POL-397 archive slice, spec D3): the project's archive moment
+   * (ISO instant). ABSENT = unarchived — the rows a backend without the
+   * archive slice serves carry no key, and every consumer treats absence as
+   * 「未归档」 (spec D9: 后台未上线时一切按未归档处理). */
+  archivedAt?: string
 }
 
 const PROJECT_VISIT_STORAGE_PREFIX = 'poo196.projects:visit-order:'
@@ -207,6 +212,7 @@ function isProjectDirectoryEntry(value: unknown): value is ProjectDirectoryEntry
     && (entry.fileEditPolicy === undefined
       || entry.fileEditPolicy === 'everyone'
       || entry.fileEditPolicy === 'managers')
+    && (entry.archivedAt === undefined || typeof entry.archivedAt === 'string')
 }
 
 /**

@@ -11,7 +11,7 @@
 import { describe, expect, it } from 'bun:test'
 import type { AppDefinition } from '../../../shared/tab-browser-types'
 
-import { isPinnedCanvasApp, pinnedCanvasAppLabel, selectPinnedCanvasApps } from '../pinned-apps'
+import { isPinnedCanvasApp, mergeLocalAppsWithSpaceApps, pinnedCanvasAppLabel, selectPinnedCanvasApps } from '../pinned-apps'
 
 const { POLO_APP_DEFINITION } = await import(
   '../../../shared/tab-browser-types'
@@ -62,5 +62,50 @@ describe('pinnedCanvasAppLabel', () => {
 
   it('falls back when the saved entry lost its title', () => {
     expect(pinnedCanvasAppLabel(app('gen-ui-app-a', ''), t)).toBe('App')
+  })
+})
+
+describe('mergeLocalAppsWithSpaceApps — POO-539 (Q9-A) sourceKey merge', () => {
+  function localApp(id: string, name: string, sourceKey?: string): AppDefinition {
+    return { id, name, url: 'file:///s/sess-1/data/genui-apps/app-1/index.html', type: 'webapp', createdAt: 1, order: 0, ...(sourceKey ? { sourceKey } : {}) }
+  }
+  const spaceRow = (sourceKey: string) => ({ sourceKey })
+
+  it('the SAME sourceKey renders ONE row: the space row wins, the local twin is absorbed', () => {
+    const result = mergeLocalAppsWithSpaceApps(
+      [localApp('gen-ui-app-a', '报销计算器', 'genui:sess-1:app-a')],
+      [spaceRow('genui:sess-1:app-a')],
+    )
+    expect(result.visibleLocalApps).toEqual([])
+    expect(result.localBySourceKey.get('genui:sess-1:app-a')?.id).toBe('gen-ui-app-a')
+  })
+
+  it('local rows without a matching space row stay visible (offline save / legacy row)', () => {
+    const result = mergeLocalAppsWithSpaceApps(
+      [
+        localApp('gen-ui-app-a', '离线保存', 'genui:sess-1:app-a'),
+        localApp('gen-ui-app-b', '存量本机行'),
+      ],
+      [spaceRow('genui:sess-2:app-x')],
+    )
+    expect(result.visibleLocalApps.map(candidate => candidate.id)).toEqual(['gen-ui-app-a', 'gen-ui-app-b'])
+    expect(result.localBySourceKey.get('genui:sess-1:app-a')?.id).toBe('gen-ui-app-a')
+  })
+
+  it('space rows without a sourceKey (old servers) never absorb a local row', () => {
+    const result = mergeLocalAppsWithSpaceApps(
+      [localApp('gen-ui-app-a', '本机份', 'genui:sess-1:app-a')],
+      [{ sourceKey: '' }],
+    )
+    expect(result.visibleLocalApps).toHaveLength(1)
+  })
+
+  it('the merge keys on sourceKey, never on name', () => {
+    const result = mergeLocalAppsWithSpaceApps(
+      [localApp('gen-ui-app-a', '同名应用', 'genui:sess-1:app-a')],
+      [spaceRow('genui:sess-9:app-z')],
+    )
+    expect(result.visibleLocalApps).toHaveLength(1)
+    expect(result.localBySourceKey.has('genui:sess-9:app-z')).toBe(false)
   })
 })

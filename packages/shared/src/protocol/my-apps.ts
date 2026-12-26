@@ -3,6 +3,7 @@ import {
   CreateMyAppInputSchema,
   DeleteMyAppResponseSchema,
   ListMyAppsResponseSchema,
+  MyAppIconSpecSchema,
   MyAppMutationResponseSchema,
   PublishMyAppResponseSchema,
   WithdrawMyAppResponseSchema,
@@ -76,6 +77,10 @@ export const MyAppsCreateFromFileInputSchema = MyAppsSpaceScopeSchema.extend({
    * this field the strict envelope rejected every save with VALIDATION_ERROR
    * (masked by X7's packaging failure until that was fixed). */
   sourceKey: z.string().min(1).max(256).optional(),
+  /** POO-538 (Q13-A): the fixed-library icon spec picked at save time —
+   * forwarded verbatim to the admin create body (optional; absent = the
+   * letter fallback tile renders). */
+  icon: MyAppIconSpecSchema.optional(),
 }).strict()
 export type MyAppsCreateFromFileInput = z.output<typeof MyAppsCreateFromFileInputSchema>
 

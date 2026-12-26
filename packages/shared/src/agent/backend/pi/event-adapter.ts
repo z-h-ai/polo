@@ -33,6 +33,7 @@ import { parseError } from '../../errors.ts';
 // POO-356 Plan A Step 3a: unwrap a use_tool dispatch so the UI sees the REAL
 // inner tool, exactly like a native call.
 import {
+  DELEGATE_TOOL_NAME,
   SESSION_TOOL_NAMES,
   SESSION_TOOL_NAME_PREFIX,
   USE_TOOL_TOOL_NAME_PREFIXED,
@@ -48,7 +49,8 @@ type PoloWorkerTurnEvent =
   | { type: 'polo_turn_status'; phase?: string; reason?: string; attempt?: number }
   | { type: 'polo_turn_end'; outcome?: string; auto?: Record<string, number>; reasons?: string[] }
   | { type: 'polo_plan_update'; supersededId?: string; snapshot?: unknown }
-  | { type: 'polo_plan_verify'; requestId?: string; replyExcerpt?: string };
+  | { type: 'polo_plan_verify'; requestId?: string; replyExcerpt?: string }
+  | { type: 'polo_pre_deliver_verify'; requestId?: string; writtenPaths?: string[]; replyExcerpt?: string; waitMs?: number };
 
 /**
  * Combined event type the adapter can handle.
@@ -450,6 +452,18 @@ export class PiEventAdapter extends BaseEventAdapter {
         // (diff stats, diff overlay, document routing all expect Claude Code format)
         const args = this.normalizeToolInput(toolName, rawArgs);
 
+        // POO-534/POO-536 契约修补: `kind` is the main-process-written
+        // SYNTHETIC parent-entry marker (toolInput.kind = 'pre_deliver_check'
+        // → the「核对」badge). DelegateSchema is non-strict, so a model-sourced
+        // (or injected) delegate call could carry `kind` and paint the 核对
+        // badge without any check having run (W4: 没核对时不提) — strip it on
+        // the delegate record path. The main process writes its own synthetic
+        // entries directly (SessionManager runCheckBrainForSession) and never
+        // passes through this adapter, so genuine checks keep their marker.
+        if (toolName === DELEGATE_TOOL_NAME || toolName === `${SESSION_TOOL_NAME_PREFIX}${DELEGATE_TOOL_NAME}`) {
+          delete args.kind;
+        }
+
         // For call_llm, fill in the default display model when the caller didn't
         // specify one — Pi's call_llm defaults to miniModel. We only fill the gap;
         // we never overwrite an explicit agent-provided model (that was the #596 bug).
@@ -677,6 +691,32 @@ export class PiEventAdapter extends BaseEventAdapter {
             requestId: verifyEvent.requestId,
             ...(typeof verifyEvent.replyExcerpt === 'string' && verifyEvent.replyExcerpt.length > 0
               ? { replyExcerpt: verifyEvent.replyExcerpt }
+              : {}),
+          };
+        }
+        break;
+      }
+
+      case 'polo_pre_deliver_verify': {
+        // POO-534 (plan §3.6): the worker parks the turn on the pre-delivery
+        // check (出场② 的新停泊点 — no live list, substantial output). The
+        // internal `pre_deliver_verify_request` rides the same chat-loop
+        // answer pattern (`pre_deliver_verify_response`); never forwarded to
+        // the renderer. writtenPaths / replyExcerpt / waitMs ride through;
+        // an older worker without them maps to a request without them.
+        const preDeliverEvent = event as unknown as { requestId?: unknown; writtenPaths?: unknown; replyExcerpt?: unknown; waitMs?: unknown };
+        if (typeof preDeliverEvent.requestId === 'string') {
+          yield {
+            type: 'pre_deliver_verify_request',
+            requestId: preDeliverEvent.requestId,
+            ...(Array.isArray(preDeliverEvent.writtenPaths)
+              ? { writtenPaths: preDeliverEvent.writtenPaths.filter((p): p is string => typeof p === 'string') }
+              : {}),
+            ...(typeof preDeliverEvent.replyExcerpt === 'string' && preDeliverEvent.replyExcerpt.length > 0
+              ? { replyExcerpt: preDeliverEvent.replyExcerpt }
+              : {}),
+            ...(typeof preDeliverEvent.waitMs === 'number' && Number.isFinite(preDeliverEvent.waitMs) && preDeliverEvent.waitMs > 0
+              ? { waitMs: preDeliverEvent.waitMs }
               : {}),
           };
         }

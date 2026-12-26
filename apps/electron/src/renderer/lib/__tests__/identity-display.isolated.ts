@@ -9,6 +9,7 @@ import {
   avatarColorIndex,
   avatarColorStyle,
   AVATAR_COLOR_PALETTE,
+  AVATAR_COLOR_PALETTE_LENGTH,
   firstNonBlank,
   fnv1a32,
   initialOf,
@@ -67,7 +68,7 @@ describe('POO-487 avatar color stability (IDNC-08)', () => {
     expect(avatarColorIndex(null, '139****1234')).toBe(avatarColorIndex(null, '139****1234'))
   })
 
-  it('different people spread across the 8-color palette', () => {
+  it('different people spread across the palette', () => {
     const names = ['王工', '王芳', '李明', 'Alex', 'Bob', 'Carol', 'Dave', 'Eve', 'Frank', '张小明', 'user_a', 'user_b']
     const seen = new Set(names.map(name => avatarColorIndex(name)))
     // Not a collision-free guarantee, but 12 names must occupy several slots.
@@ -89,17 +90,28 @@ describe('POO-487 avatar color stability (IDNC-08)', () => {
     expect(avatarColorIndex('王工', null, '   ')).toBe(avatarColorIndex('王工'))
   })
 
-  it('the palette has exactly 8 token-derived entries and the style getter is stable', () => {
-    expect(AVATAR_COLOR_PALETTE).toHaveLength(8)
+  it('the palette has exactly 72 registered token entries and the style getter is stable (POO-537 D7)', () => {
+    expect(AVATAR_COLOR_PALETTE).toHaveLength(72)
+    expect(AVATAR_COLOR_PALETTE_LENGTH).toBe(72)
     expect(avatarColorStyle(3)).toBe(AVATAR_COLOR_PALETTE[3])
     // Out-of-range indices wrap (never undefined).
-    expect(avatarColorStyle(8)).toBe(AVATAR_COLOR_PALETTE[0])
-    expect(avatarColorStyle(-1)).toBe(AVATAR_COLOR_PALETTE[7])
-    // Every entry derives from design tokens (var(--…) / color-mix only).
-    for (const entry of AVATAR_COLOR_PALETTE) {
-      expect(entry.bg).toContain('var(--')
-      expect(entry.fg).toContain('var(--')
+    expect(avatarColorStyle(72)).toBe(AVATAR_COLOR_PALETTE[0])
+    expect(avatarColorStyle(-1)).toBe(AVATAR_COLOR_PALETTE[71])
+    // Every entry is a pure design-token reference: the bg names exactly one
+    // registered `--avatar-N` sheet token (index alignment is the contract)
+    // and the fg is the shared white-initial token — never a concrete color.
+    for (const [index, entry] of AVATAR_COLOR_PALETTE.entries()) {
+      expect(entry.bg).toBe(`var(--avatar-${index + 1})`)
+      expect(entry.fg).toBe('var(--avatar-foreground)')
     }
+  })
+
+  it('the 72-color spread puts different people on different entries (POO-537 D7)', () => {
+    // The former 8-blend palette wrapped heavily; the 72-entry spread must
+    // keep the name hash from clustering into a handful of slots.
+    const names = Array.from({ length: 24 }, (_, i) => `成员${i}`)
+    const seen = new Set(names.map(name => avatarColorIndex(name)))
+    expect(seen.size).toBeGreaterThanOrEqual(18)
   })
 
   it('initialOf takes the first grapheme, uppercased; empty stays empty', () => {

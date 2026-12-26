@@ -37,6 +37,13 @@ export interface SessionListRow {
   item: SessionMeta
 }
 
+/**
+ * POO-537 S6（定案，2026-12-25）: 归档只收「找项目的地方」（首页项目区、
+ * 「全部项目」默认列表、两个搜索框）。一个项目归档后，它的会话照常出现在
+ * 这份左侧会话列表里（那正是你最近在用的对话）——本组件不按项目的
+ * archivedAt 过滤，这不是疏漏，是定案；不要在这里加归档过滤。
+ */
+
 /** Grouping mode for chat list */
 export type ChatGroupingMode = 'date' | 'status' | 'unread'
 

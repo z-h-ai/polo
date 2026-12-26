@@ -70,13 +70,31 @@ export function parseGenUiAppResult(resultText: string | null | undefined): GenU
 }
 
 /** Tolerant parse of the tool input; silently rejects unusable payloads. */
-export function parseGenUiAppInput(input: unknown): { title: string; html: string } | null {
+export function parseGenUiAppInput(input: unknown): {
+  title: string
+  html: string
+  /** POO-539 (Q13-A): the picked icon spec, carried to both save targets. */
+  icon?: { glyph: string; palette: number }
+} | null {
   if (!input || typeof input !== 'object') return null
   const title = (input as { title?: unknown }).title
   const html = (input as { html?: unknown }).html
   if (typeof title !== 'string' || title.length === 0) return null
   if (typeof html !== 'string' || html.length === 0) return null
-  return { title, html }
+  // The Q13-A icon pick rides along only when well-shaped; a malformed spec
+  // is silently dropped (the letter tile renders) — never a failed card.
+  const rawIcon = (input as { icon?: unknown }).icon
+  let icon: { glyph: string; palette: number } | undefined
+  if (
+    rawIcon && typeof rawIcon === 'object'
+    && typeof (rawIcon as { glyph?: unknown }).glyph === 'string'
+    && (rawIcon as { glyph: string }).glyph.length > 0
+    && typeof (rawIcon as { palette?: unknown }).palette === 'number'
+    && Number.isInteger((rawIcon as { palette: number }).palette)
+  ) {
+    icon = { glyph: (rawIcon as { glyph: string }).glyph, palette: (rawIcon as { palette: number }).palette }
+  }
+  return icon ? { title, html, icon } : { title, html }
 }
 
 // ── Ephemeral partition naming (must match Main's GENUI_APP_PARTITION_PATTERN)
@@ -134,6 +152,9 @@ export interface GenUiAppPinRequest {
   title: string
   indexPath: string
   version?: number
+  /** POO-539 (Q13-A): the picked icon spec — written into the device-local
+   * entry AND the space row the unified save creates. */
+  icon?: { glyph: string; palette: number }
 }
 
 export interface GenUiAppPinResult {
@@ -273,6 +294,13 @@ export interface GenUiAppPublishRequest {
   sessionId: string
   appId: string
   title: string
+  /** POO-539 (Q10-B): the bundle entry file — lets the save ALSO install the
+   * offline-usable device-local entry (the unified save). Absent dispatchers
+   * (older hosts) keep the space-only save. */
+  indexPath?: string
+  version?: number
+  /** POO-539 (Q13-A): the picked icon spec — written into BOTH save targets. */
+  icon?: { glyph: string; palette: number }
 }
 
 /**
@@ -290,6 +318,10 @@ export interface GenUiAppPublishResult {
   /** POO-205 A3b: the save hit the same sourceKey and landed as a NEW
    * VERSION of the existing row (HTTP 200), not a brand-new row (201). */
   savedAsNewVersion?: boolean
+  /** POO-539 (Q10-B): the space leg failed (offline / restricted) but the
+   * device-local entry was created and the save rides the pending queue —
+   * the client retries automatically once the space answers again. */
+  queuedLocally?: boolean
 }
 
 export function dispatchGenUiAppPublish(request: GenUiAppPublishRequest): void {
@@ -430,6 +462,10 @@ export interface GenUiAppCardProps {
   indexPath?: string
   version?: number
   sessionId?: string | null
+  /** POO-539 (Q13-A): the icon the model picked for this app — rides both
+   * save requests so the device-local entry and the space row render the
+   * same tile. */
+  icon?: { glyph: string; palette: number }
   className?: string
 }
 
@@ -538,7 +574,7 @@ export function createMountNonce(): string {
   return Math.random().toString(36).slice(2, 10)
 }
 
-export function GenUiAppCard({ appId, title, html, indexPath, version, sessionId, className }: GenUiAppCardProps) {
+export function GenUiAppCard({ appId, title, html, indexPath, version, sessionId, icon, className }: GenUiAppCardProps) {
   const { t } = useTranslation()
   const webviewRef = React.useRef<HTMLElement | null>(null)
   const [pinState, setPinState] = React.useState<'idle' | 'pending' | 'pinned' | 'error'>('idle')
@@ -680,8 +716,9 @@ export function GenUiAppCard({ appId, title, html, indexPath, version, sessionId
       title,
       indexPath,
       version,
+      icon,
     })
-  }, [appId, indexPath, pinState, sessionId, t, title, version])
+  }, [appId, icon, indexPath, pinState, sessionId, t, title, version])
 
   // POO-154: unpinning removes the launcher entry (and closes its tab). The
   // bridge's broadcast is the authoritative state; the local mirror update
@@ -743,11 +780,16 @@ export function GenUiAppCard({ appId, title, html, indexPath, version, sessionId
         // The raw error text may be a server-language diagnostic; the stable
         // error code localizes, the raw text stays in the tooltip.
         setPublishError(
-          result.errorCode === 'no-active-space'
-            ? t('genui.app.saveErrorNoSpace')
-            : result.errorCode === 'packaging-failed'
-              ? t('genui.app.saveErrorPackage')
-              : t('genui.app.saveFailed'),
+          // POO-539 (Q10-B): a queued save (space leg failed, device-local
+          // entry kept) is not a dead end — the client retries it
+          // automatically once the space answers again.
+          result.queuedLocally
+            ? t('genui.app.saveQueuedOffline')
+            : result.errorCode === 'no-active-space'
+              ? t('genui.app.saveErrorNoSpace')
+              : result.errorCode === 'packaging-failed'
+                ? t('genui.app.saveErrorPackage')
+                : t('genui.app.saveFailed'),
         )
         if (result.error) setPublishErrorDetail(result.error)
       }
@@ -757,8 +799,14 @@ export function GenUiAppCard({ appId, title, html, indexPath, version, sessionId
       sessionId: sessionId!,
       appId,
       title,
+      // POO-539 (Q10-B): the unified save — the bridge installs the
+      // offline-usable device-local entry from these, then saves into the
+      // space (a failure queues the space leg for the automatic retry).
+      indexPath,
+      version,
+      icon,
     })
-  }, [appId, canPublish, publishState, sessionId, t, title])
+  }, [appId, canPublish, icon, indexPath, publishState, sessionId, t, title, version])
 
   const publishTitle = t('genui.app.saveHint')
 

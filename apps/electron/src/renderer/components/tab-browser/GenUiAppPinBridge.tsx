@@ -38,6 +38,8 @@ import { useCallback, useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import { useTabShell } from '@/context/TabShellContext'
+import { useOptionalProductSpaceContext } from '@/context/ProductSpaceContext'
+import { useOptionalAppShellContext } from '@/context/AppShellContext'
 import {
   GENUI_APP_PIN_EVENT,
   GENUI_APP_PIN_STATE_EVENT,
@@ -54,6 +56,14 @@ import {
 } from '@polo-ai/ui/chat/GenUiAppCard'
 import { GENUI_PINNED_APP_ID_PREFIX } from '../../../shared/types'
 import type { AppDefinition } from '../../../shared/tab-browser-types'
+import { createHomeQuickAccessContextKey } from '@/lib/home-quick-access'
+import {
+  buildGenUiSourceKey,
+  createSpaceRowFromCanvasApp,
+  enqueuePendingGenUiSave,
+  notifyGenUiMyAppsChanged,
+  removePendingGenUiSave,
+} from '@/lib/gen-ui-app-space-sync'
 
 /** Bare canvas app ids of the installed pinned canvas apps (launcher order). */
 function pinnedAppIdsOf(apps: AppDefinition[]): string[] {
@@ -81,6 +91,29 @@ export function watchUnclaimedPinFailure(request: { requestId: string }, onFaile
 export function GenUiAppPinBridge() {
   const { t } = useTranslation()
   const { installApp, openApp, removeApp, installedApps } = useTabShell()
+  // POO-539 (Q10-B): the committed space scope + kind — the unified save
+  // also lands the app in the space list of an ENTERPRISE space (a personal
+  // space's self-made apps stay device-local, spec D6). Refs keep the window
+  // listener stable across scope transitions; the save reads the scope at
+  // click time and the trusted side re-proves the fence anyway.
+  const spaceContext = useOptionalProductSpaceContext()
+  const appShell = useOptionalAppShellContext()
+  const scopeRef = useRef<{ accountId: string; workspaceId: string; productSpaceId: string } | null>(null)
+  const spaceKindRef = useRef<'personal' | 'enterprise' | null>(null)
+  const contextKeyRef = useRef<string | null>(null)
+  scopeRef.current = spaceContext?.accountId && appShell?.activeWorkspaceId && spaceContext.activeProductSpaceId
+    ? {
+        accountId: spaceContext.accountId,
+        workspaceId: appShell.activeWorkspaceId,
+        productSpaceId: spaceContext.activeProductSpaceId,
+      }
+    : null
+  spaceKindRef.current = spaceContext?.activeProductSpace?.kind ?? null
+  // The pending-save queue's per-account+space context — the SAME wrapped key
+  // the publish bridge enqueues under and the space-sync bridge drains.
+  contextKeyRef.current = spaceContext?.productSpaceContextKey
+    ? createHomeQuickAccessContextKey(spaceContext.productSpaceContextKey)
+    : null
   // Refs keep the window listener stable across renders (no re-subscribe churn
   // when the installed-apps list changes underneath a pending pin).
   const installAppRef = useRef(installApp)
@@ -111,18 +144,53 @@ export function GenUiAppPinBridge() {
 
       // 2. Install (or update) + open the tab. The entry file is the same
       //    bundle the inline card renders, so pinning never duplicates
-      //    content into the launcher config.
+      //    content into the launcher config. POO-539: the entry carries the
+      //    save idempotency sourceKey (the home merge key) and the Q13-A
+      //    icon pick.
       const order = installedAppsRef.current.reduce((max, app) => Math.max(max, app.order), 0) + 1
+      const sourceKey = buildGenUiSourceKey(request.sessionId, request.appId)
       const app: AppDefinition = {
         id: `${GENUI_PINNED_APP_ID_PREFIX}${request.appId}`,
         name: request.title,
         url: buildGenUiAppSrc(request.indexPath, ''),
+        ...(request.icon ? { icon: { glyph: request.icon.glyph, palette: request.icon.palette } } : {}),
+        sourceKey,
         type: 'webapp',
         createdAt: Date.now(),
         order,
       }
       await installAppRef.current(app)
       openAppRef.current(app)
+
+      // 3. POO-539 (Q10-B): the unified save — an ENTERPRISE space also gets
+      //    the my-apps row in the same step (unpublished, owner-visible), so
+      //    the home renders one merged row instead of a device-local twin.
+      //    Best-effort: the local save already succeeded, so a space failure
+      //    (offline, space restricted) rides the per-space pending queue the
+      //    space-sync bridge drains automatically — the pin result stays ok.
+      const scope = scopeRef.current
+      const contextKey = contextKeyRef.current
+      if (scope && contextKey && spaceKindRef.current !== 'personal') {
+        try {
+          await createSpaceRowFromCanvasApp(scope, {
+            sessionId: request.sessionId,
+            appId: request.appId,
+            title: request.title,
+            sourceKey,
+            ...(request.icon ? { icon: { glyph: request.icon.glyph, palette: request.icon.palette } } : {}),
+          })
+          notifyGenUiMyAppsChanged()
+        } catch {
+          enqueuePendingGenUiSave(contextKey, {
+            sourceKey,
+            sessionId: request.sessionId,
+            appId: request.appId,
+            title: request.title,
+            ...(request.icon ? { icon: { glyph: request.icon.glyph, palette: request.icon.palette } } : {}),
+            enqueuedAt: Date.now(),
+          })
+        }
+      }
 
       dispatchGenUiAppPinResult({ requestId: request.requestId, ok: true })
     } catch (error) {
@@ -137,9 +205,19 @@ export function GenUiAppPinBridge() {
   // POO-154: unpin removes the launcher entry; its tabs close with it
   // (removeApp already drops them and re-homes the active tab). Idempotent —
   // unpinning an unknown app still answers ok so the card's mirror resets.
-  const handleUnpin = useCallback(async (request: { requestId: string; appId: string }) => {
+  // POO-539: the entry's pending space save (if any) dies with it — an
+  // un-pinned app must not resurrect as a space row (the unpin request
+  // carries the session id, so the save's sourceKey is derivable).
+  const handleUnpin = useCallback(async (request: { requestId: string; sessionId?: string; appId: string }) => {
     try {
       await removeAppRef.current(`${GENUI_PINNED_APP_ID_PREFIX}${request.appId}`)
+      const contextKey = contextKeyRef.current
+      if (contextKey && request.sessionId) {
+        removePendingGenUiSave(
+          contextKey,
+          buildGenUiSourceKey(request.sessionId, request.appId),
+        )
+      }
       dispatchGenUiAppUnpinResult({ requestId: request.requestId, ok: true })
     } catch (error) {
       dispatchGenUiAppUnpinResult({
@@ -161,9 +239,13 @@ export function GenUiAppPinBridge() {
       void handlePin(detail)
     }
     const unpinListener = (event: Event) => {
-      const detail = (event as CustomEvent<{ requestId?: unknown; appId?: unknown }>).detail
+      const detail = (event as CustomEvent<{ requestId?: unknown; sessionId?: unknown; appId?: unknown }>).detail
       if (!detail || typeof detail.requestId !== 'string' || typeof detail.appId !== 'string') return
-      void handleUnpin({ requestId: detail.requestId, appId: detail.appId })
+      void handleUnpin({
+        requestId: detail.requestId,
+        ...(typeof detail.sessionId === 'string' ? { sessionId: detail.sessionId } : {}),
+        appId: detail.appId,
+      })
     }
     const queryListener = () => {
       broadcastPinState(pinnedAppIdsOf(installedAppsRef.current))

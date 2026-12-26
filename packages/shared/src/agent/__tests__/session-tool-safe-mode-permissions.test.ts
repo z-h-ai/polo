@@ -56,3 +56,43 @@ describe('session tool safe-mode classification', () => {
     }
   });
 });
+
+describe('delegate safe-mode classification (POO-533 H3/M9)', () => {
+  it('allows the delegate tool in safe mode (the brain is read-only, PM-01)', () => {
+    const result = shouldAllowToolInMode('mcp__session__delegate', {}, 'safe');
+    expect(result.allowed).toBe(true);
+  });
+
+  it('use_tool({name: delegate}) re-classifies through the SAME rule and is allowed (M9)', () => {
+    // The dispatcher unwrap re-classifies the INNER tool — an Explore-mode
+    // session dispatching use_tool({name:'delegate'}) must get the same
+    // verdict as the direct call (allowed — the brain is read-only), never a
+    // dispatcher-envelope blanket block or a blanket bypass.
+    const result = shouldAllowToolInMode('mcp__session__use_tool', { name: 'delegate', arguments: {} }, 'safe');
+    expect(result.allowed).toBe(true);
+  });
+
+  it('use_tool({name: spawn_session}) re-classification stays BLOCKED (M9 regression)', () => {
+    const result = shouldAllowToolInMode('mcp__session__use_tool', { name: 'spawn_session', arguments: {} }, 'safe');
+    expect(result.allowed).toBe(false);
+  });
+});
+
+describe('delegate three-mode verdict is channel-independent (POO-535, UC-04)', () => {
+  // Both channels classify through the SAME metadata-driven rule; the Pi
+  // channel and the Claude channel both surface the call as
+  // `mcp__session__delegate` at PreToolUse (the Claude adapter registers the
+  // bare name; the SDK prefixes mcp__session__ at the protocol level). The
+  // bare spelling is pinned too so a future dispatcher unwrap can never
+  // produce a DIFFERENT verdict from the direct call.
+  for (const toolName of ['mcp__session__delegate', 'delegate']) {
+    it(`classifies ${toolName} identically across safe / ask / allow-all`, () => {
+      const safe = shouldAllowToolInMode(toolName, {}, 'safe');
+      expect(safe.allowed).toBe(true); // PM-01: the brain is read-only
+      const ask = shouldAllowToolInMode(toolName, {}, 'ask');
+      expect(ask.allowed).toBe(true); // ask mode prompts, never blanket-blocks
+      const allowAll = shouldAllowToolInMode(toolName, {}, 'allow-all');
+      expect(allowAll.allowed).toBe(true);
+    });
+  }
+});

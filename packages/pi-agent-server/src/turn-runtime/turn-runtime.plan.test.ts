@@ -752,7 +752,13 @@ describe('POO-481 U3 — 独立核验线缆 (plan §4/§5; U5 换真核验)', ()
     expect(turnEndOf(events)!.reasons).toContain('plan_no_progress');
   });
 
-  it('the U2 placeholder (ok:false) is an ERROR: treated as passed per plan §3, no reminder, completed', async () => {
+  // POO-534 (plan §3.6 出错按通过的替代): the error paths no longer finalize
+  // as completed directly — the runtime sends the FIXED plan-verify-error
+  // self-check reminder (hidden custom_message) and keeps the loop going,
+  // WITHOUT bumping verificationFailures. The reminders are BOUNDED per turn
+  // (2 — an all-done list predicts 'verify' forever, so the third error
+  // falls back to the old release exit with the diag reason).
+  it('the U2 placeholder (ok:false) is an ERROR: two plan-verify-error reminders, then the release fallback (POO-534)', async () => {
     const { env, store } = makePlanHarness(almostDoneRecord(), true);
     const { session, reminders } = scriptedSession([
       { todo: completeAll, assistant: [assistantMessage({ text: 'everything is done', stopReason: 'stop', id: 'seg-1' })] },
@@ -760,16 +766,20 @@ describe('POO-481 U3 — 独立核验线缆 (plan §4/§5; U5 换真核验)', ()
     const { runtime, events } = harness(session, env);
     await runtime.run();
 
-    expect(env.verifyRequests).toHaveLength(1);
-    expect(reminders).toHaveLength(0);
-    expect(statusesOf(events, 'continuing')).toHaveLength(0);
+    // Three verification attempts (reminder → re-judge → verify again), two
+    // reminders, then the bounded release.
+    expect(env.verifyRequests).toHaveLength(3);
+    expect(reminderKinds(reminders)).toEqual(['plan-verify-error', 'plan-verify-error']);
+    expect(reminders.every(reminder => reminder.message.display === false && reminder.options.triggerTurn === true)).toBe(true);
+    // The failure counter is NOT bumped (POO-534: 出错不计入失败).
+    expect(store.getRecord()!.verificationFailures).toBe(0);
     expect(store.getRecord()!.status).toBe('completed');
     expect(turnEndOf(events)).toMatchObject({ outcome: 'completed' });
     // POO-481 review (建议1): ok:false lands the diag reason on the terminal.
     expect(turnEndOf(events)!.reasons).toContain('plan_verify_error');
   });
 
-  it('an unparseable verdict is an error: treated as passed per plan §3', async () => {
+  it('an unparseable verdict is an error: plan-verify-error reminders, then the release fallback (POO-534)', async () => {
     const { env, store, setVerifyResponse } = makePlanHarness(almostDoneRecord(), true);
     // Missing t2 in the verdict items → strict structure violation → error.
     setVerifyResponse({ ok: true, verdict: { overall: 'passed', items: [{ id: 't1', passed: true }] } });
@@ -779,14 +789,15 @@ describe('POO-481 U3 — 独立核验线缆 (plan §4/§5; U5 换真核验)', ()
     const { runtime, events } = harness(session, env);
     await runtime.run();
 
-    expect(reminders).toHaveLength(0);
+    expect(reminderKinds(reminders)).toEqual(['plan-verify-error', 'plan-verify-error']);
+    expect(store.getRecord()!.verificationFailures).toBe(0);
     expect(store.getRecord()!.status).toBe('completed');
     expect(turnEndOf(events)).toMatchObject({ outcome: 'completed' });
     // POO-481 review (建议1): the parse failure is the third error path.
     expect(turnEndOf(events)!.reasons).toContain('plan_verify_error');
   });
 
-  it('the verification deadline gives up and treats the verification as passed (real clock, tightened planVerifyTimeoutMs)', async () => {
+  it('the verification deadline sends the bounded self-check reminders and then releases (real clock, tightened planVerifyTimeoutMs; POO-534)', async () => {
     const { env, store, hangVerify } = makePlanHarness(almostDoneRecord(), true);
     hangVerify();
     const { session, reminders } = scriptedSession([
@@ -795,15 +806,21 @@ describe('POO-481 U3 — 独立核验线缆 (plan §4/§5; U5 换真核验)', ()
     const { runtime, events } = harness(session, env, { params: { planVerifyTimeoutMs: 60 }, clock: realTurnClock });
     const started = Date.now();
     await runtime.run();
+    // Three attempts × 60ms deadline each — well inside the old budget.
     expect(Date.now() - started).toBeLessThan(2_000);
-    expect(env.verifyRequests).toHaveLength(1);
-    expect(reminders).toHaveLength(0);
+    expect(env.verifyRequests).toHaveLength(3);
+    expect(reminderKinds(reminders)).toEqual(['plan-verify-error', 'plan-verify-error']);
+    expect(store.getRecord()!.verificationFailures).toBe(0);
     expect(store.getRecord()!.status).toBe('completed');
     expect(turnEndOf(events)).toMatchObject({ outcome: 'completed' });
     // POO-481 review (建议1): the deadline is an error path — diag reason.
     expect(turnEndOf(events)!.reasons).toContain('plan_verify_error');
-    // POO-481 review (建议5): the give-up reached the wire (resolver drop).
-    expect(env.abandonedRequests).toEqual([`${env.turnId}:plan-verify-1`]);
+    // POO-481 review (建议5): every give-up reached the wire (resolver drop).
+    expect(env.abandonedRequests).toEqual([
+      `${env.turnId}:plan-verify-1`,
+      `${env.turnId}:plan-verify-2`,
+      `${env.turnId}:plan-verify-3`,
+    ]);
   });
 
   it('an abort during the verification wait gives up the wait, finalizes aborted, and does NOT touch the plan status', async () => {

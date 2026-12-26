@@ -4,9 +4,12 @@ import type {
   AppendAutomationRunRecordInput,
 } from '@polo-ai/shared/admin/project-automations-contract'
 import { getRuntimeActiveProductSpaceScope } from '../runtime/product-space-executions'
-import { pmListProjects, pmListProductSpacesR3 } from '../project-members/service'
+import { pmListArchivedProjects, pmListProjects, pmListProductSpacesR3 } from '../project-members/service'
 import type { ProjectAutomationNotificationEvent } from '../sessions'
 import type { ProjectAutomationsAdmin } from './admin-client'
+// POO-530: type-only — the scheduler carries the trigger source along, the
+// SessionManager assembles it (this module stays free of the session layer).
+import type { AutomationTriggerSource } from './trigger-source'
 
 /**
  * POO-496 PA-CORE-b — the project automation scheduler (plan.md D2–D6).
@@ -84,6 +87,14 @@ const RUN_WATCHDOG_MS = 4 * 60 * 60 * 1000
 function shanghaiHhMm(ms: number): string {
   const wall = localWall(ms)
   return `${wall.hour}:${String(wall.minute).padStart(2, '0')}`
+}
+
+/** POO-530: Asia/Shanghai wall-clock stamp 「2026-12-25 18:01」 — the same
+ * fixed-offset clock the occurrence math runs on, exported so the trigger
+ * source's 触发时间 shares ONE copy of it (no second clock to drift). */
+export function shanghaiDateTimeStamp(ms: number): string {
+  const wall = localWall(ms)
+  return `${wall.year}-${String(wall.month).padStart(2, '0')}-${String(wall.day).padStart(2, '0')} ${String(wall.hour).padStart(2, '0')}:${String(wall.minute).padStart(2, '0')}`
 }
 
 /** One-line human message for a thrown run error (record reason + bell copy). */
@@ -221,6 +232,10 @@ export interface ProjectAutomationSchedulerDeps {
     occurrenceTs: string
     makeupOf?: string
     runId: string
+    /** POO-530: the trigger source a labelAdd/sessionStatus run carries so
+     * the run session knows WHICH session the instruction talks about.
+     * Undefined on the scheduled / manual / makeup line. */
+    triggerSource?: AutomationTriggerSource
   }): Promise<{ sessionId: string }>
   /** Session → project + source snapshot for trigger matching. A session an
    * automation initiated (`automationInitiated`, POO-503) is never a trigger
@@ -270,6 +285,10 @@ interface PendingRun {
    * handed to the caller the moment the run settles. Tick/catch-up/retry
    * runs set no resolver (nobody is awaiting them). */
   resolveSettled?: (outcome: ProjectAutomationRunOutcome) => void
+  /** POO-530: the trigger source (which session, what happened, where its
+   * record lives) set for a TRIGGERED dispatch only. The retry ladder spreads
+   * the pending entry, so the retry carries the SAME source. */
+  triggerSource?: AutomationTriggerSource
 }
 
 interface CachedDefinition {
@@ -317,8 +336,15 @@ export class ProjectAutomationScheduler {
    * start(), AFTER the first successful refresh. */
   private startupCatchUpDone = false
   /** POO-503 (审查 M4): transitions that fired before the first refresh
-   * finished — bounded (oldest dropped past 100) and replayed in order. */
-  private readonly coldWindowTransitions: Array<{ sessionId: string; change: { addedLabelIds?: string[]; sessionStatus?: string } }> = []
+   * finished — bounded (oldest dropped past 100) and replayed in order.
+   * POO-530: each entry keeps the trigger source beside the change so the
+   * replay dispatches the same context (plain data only — the overflow log
+   * below serializes a dropped entry wholesale). */
+  private readonly coldWindowTransitions: Array<{
+    sessionId: string
+    change: { addedLabelIds?: string[]; sessionStatus?: string }
+    triggerSource?: AutomationTriggerSource
+  }> = []
   private running = false
   private runSeq = 0
 
@@ -490,7 +516,16 @@ export class ProjectAutomationScheduler {
   /** The signed-in account's projects (enterprise spaces + personal), via the
    * same pm service functions the renderer's project list uses. Null = the
    * enumeration itself failed (POO-503 审查 A3: that must not read as「no
-   * projects」— the caller keeps the cold window open and retries). */
+   * projects」— the caller keeps the cold window open and retries).
+   *
+   * POO-537 (A2-b, HOME5-A-11): the list is「默认列表 + 已归档列表」merged —
+   * the r4 default list EXCLUDES archived projects, and an archived project's
+   * automations must keep running (归档后照常运行). The archived read rides
+   * the same per-space try/catch: a backend without the archive slice (404 /
+   * frozen shape) simply contributes nothing and the automations of its
+   * archived projects pause on THAT legacy backend — the documented old-client
+   * transition behavior, never an enumeration failure. Duplicate ids fold
+   * through the final Set. */
   async listAccountProjectIds(): Promise<string[] | null> {
     const scope = getRuntimeActiveProductSpaceScope()
     if (!scope) return null
@@ -514,6 +549,20 @@ export class ProjectAutomationScheduler {
         } catch (error) {
           this.deps.logger.warn(`[ProjectAutomations] list projects for space ${productSpaceId} failed:`, error)
         }
+        // POO-537: the archived partition of the SAME space — archived
+        // projects keep their automations alive (A2-b).
+        try {
+          const archived = await pmListArchivedProjects({
+            accountId: scope.accountId,
+            productSpaceId,
+            organizationEnterpriseId: enterpriseId,
+          })
+          if ('projects' in archived) {
+            for (const project of archived.projects) ids.push(String(project.id))
+          }
+        } catch (error) {
+          this.deps.logger.warn(`[ProjectAutomations] list archived projects for space ${productSpaceId} failed:`, error)
+        }
       }
       // Personal space (POO-269): a single product space, personal scope call.
       try {
@@ -527,10 +576,23 @@ export class ProjectAutomationScheduler {
       } catch (error) {
         this.deps.logger.warn('[ProjectAutomations] list personal projects failed:', error)
       }
+      try {
+        const archived = await pmListArchivedProjects({
+          accountId: scope.accountId,
+          productSpaceId: String(spaces.spaces.personalProductSpaceId),
+        })
+        if ('projects' in archived) {
+          for (const project of archived.projects) ids.push(String(project.id))
+        }
+      } catch (error) {
+        this.deps.logger.warn('[ProjectAutomations] list archived personal projects failed:', error)
+      }
     } catch (error) {
       this.deps.logger.warn('[ProjectAutomations] list spaces failed:', error)
       return null
     }
+    // 清单去重 (HOME5-A-11): a project listed by BOTH partitions (a race
+    // between an archive write and this sweep) appears once.
     return [...new Set(ids)]
   }
 
@@ -813,8 +875,9 @@ export class ProjectAutomationScheduler {
   private enqueueColdTransition(
     sessionId: string,
     change: { addedLabelIds?: string[]; sessionStatus?: string },
+    triggerSource?: AutomationTriggerSource,
   ): void {
-    this.coldWindowTransitions.push({ sessionId, change })
+    this.coldWindowTransitions.push({ sessionId, change, triggerSource })
     if (this.coldWindowTransitions.length > 100) {
       const dropped = this.coldWindowTransitions.shift()
       // POO-503 (审查 A7/N5): dropping the OLDEST entry is by design (bounded
@@ -829,7 +892,7 @@ export class ProjectAutomationScheduler {
     void (async () => {
       for (const item of queued) {
         try {
-          await this.onSessionMetadataTransition(item.sessionId, item.change)
+          await this.onSessionMetadataTransition(item.sessionId, item.change, item.triggerSource)
         } catch (error) {
           this.deps.logger.warn('[ProjectAutomations] cold-window trigger replay failed:', error)
         }
@@ -840,10 +903,14 @@ export class ProjectAutomationScheduler {
   /** Trigger path (D5): called by the SessionManager at the points where a
    * session's in-memory labels/status actually CHANGE — never from the raw
    * file-watch funnel (one atomic write fires fs.watch 2+ times, and every
-   * later header rewrite would re-fire a level-triggered match). */
+   * later header rewrite would re-fire a level-triggered match).
+   * POO-530: `triggerSource` (optional) rides the whole chain — park/replay,
+   * dispatch, claim, execute, retry — so the run session learns which session
+   * the instruction talks about. Existing two-argument callers are unaffected. */
   async onSessionMetadataTransition(
     sessionId: string,
     change: { addedLabelIds?: string[]; sessionStatus?: string },
+    triggerSource?: AutomationTriggerSource,
   ): Promise<void> {
     if (!this.running) return
     // POO-503 (审查 M4/A3): an edge trigger that fires before the definition
@@ -853,7 +920,7 @@ export class ProjectAutomationScheduler {
     // signed-out / failed-enumeration stretch (A3) — so the park check runs
     // BEFORE the account gate.
     if (!this.definitionsReady) {
-      this.enqueueColdTransition(sessionId, change)
+      this.enqueueColdTransition(sessionId, change, triggerSource)
       return
     }
     const accountId = this.deps.getAccountId()
@@ -875,7 +942,7 @@ export class ProjectAutomationScheduler {
         && def.trigger.event === 'sessionStatus'
         && def.trigger.status === change.sessionStatus
       if (labelMatches || statusMatches) {
-        await this.dispatchOccurrence(def, cached.projectId, new Date(Date.now()).toISOString(), { isManual: false })
+        await this.dispatchOccurrence(def, cached.projectId, new Date(Date.now()).toISOString(), { isManual: false, triggerSource })
       }
     }
   }
@@ -981,11 +1048,16 @@ export class ProjectAutomationScheduler {
     }
 
     try {
+      // POO-530: the retry carries the SAME trigger source as the original
+      // dispatch — a retried run without it would only get the bare
+      // instruction, not know which session to act on, and almost surely
+      // fail again (counting toward the auto-pause).
       const { sessionId } = await this.deps.executeRun({
         automation: cached.automation,
         occurrenceTs: original.occurrenceTs,
         makeupOf: original.makeupOf,
         runId: next.runId,
+        triggerSource: original.triggerSource,
       })
       const held = this.pending.get(next.runId)
       if (held) held.sessionId = sessionId
@@ -1014,7 +1086,7 @@ export class ProjectAutomationScheduler {
     def: ProjectAutomation,
     projectId: string,
     occurrenceTs: string,
-    options: { makeupOf?: string; isManual: boolean },
+    options: { makeupOf?: string; isManual: boolean; triggerSource?: AutomationTriggerSource },
   ): Promise<void> {
     // POO-503 (审查 V1): every dispatch holds a concurrency slot; with every
     // slot taken the dispatch parks in the FIFO queue and the caller (tick /
@@ -1030,6 +1102,7 @@ export class ProjectAutomationScheduler {
       occurrenceTs,
       makeupOf: options.makeupOf,
       attempt: 0,
+      triggerSource: options.triggerSource,
     })
     this.armWatchdog(runId)
     const dispatch: QueuedDispatch = {
@@ -1048,7 +1121,7 @@ export class ProjectAutomationScheduler {
     def: ProjectAutomation,
     projectId: string,
     occurrenceTs: string,
-    options: { makeupOf?: string; isManual: boolean },
+    options: { makeupOf?: string; isManual: boolean; triggerSource?: AutomationTriggerSource },
     runId: string,
   ): Promise<void> {
     // POO-503 (审查 A5): a queued dispatch re-checks its definition AT START —
@@ -1101,7 +1174,7 @@ export class ProjectAutomationScheduler {
       })
     }
     try {
-      const { sessionId } = await this.deps.executeRun({ automation: def, occurrenceTs, makeupOf: options.makeupOf, runId })
+      const { sessionId } = await this.deps.executeRun({ automation: def, occurrenceTs, makeupOf: options.makeupOf, runId, triggerSource: options.triggerSource })
       const held = this.pending.get(runId)
       if (held) held.sessionId = sessionId
     } catch (error) {
