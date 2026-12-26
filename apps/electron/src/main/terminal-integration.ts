@@ -17,6 +17,7 @@ import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import { CONFIG_DIR } from '@polo-ai/shared/config/paths'
 import type {
   TerminalIntegrationErrorCode,
   TerminalIntegrationErrorPayload,
@@ -181,7 +182,10 @@ exec ${shellQuote(bun)} run ${shellQuote(cli)} "$@"
 }
 
 function statePath(options: TerminalIntegrationOptions): string {
-  return join(options.homeDir ?? homedir(), '.polo-ai', 'terminal-integration.json')
+  // 跟随配置目录（POO-551），未设置时仍是 ~/.polo-ai；显式 homeDir 仅供测试注入
+  return options.homeDir
+    ? join(options.homeDir, '.polo-ai', 'terminal-integration.json')
+    : join(CONFIG_DIR, 'terminal-integration.json')
 }
 
 function readState(options: TerminalIntegrationOptions): TerminalIntegrationState | null {
@@ -1025,7 +1029,10 @@ export function uninstallTerminalIntegration(options: TerminalIntegrationOptions
 }
 
 function promptStatePath(options: TerminalIntegrationOptions): string {
-  return join(options.homeDir ?? homedir(), '.polo-ai', 'terminal-setup.json')
+  // 跟随配置目录（POO-551），未设置时仍是 ~/.polo-ai；显式 homeDir 仅供测试注入
+  return options.homeDir
+    ? join(options.homeDir, '.polo-ai', 'terminal-setup.json')
+    : join(CONFIG_DIR, 'terminal-setup.json')
 }
 
 export function wasTerminalSetupDismissed(options: TerminalIntegrationOptions): boolean {

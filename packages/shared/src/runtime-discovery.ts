@@ -12,8 +12,8 @@ import {
 } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
+import { CONFIG_DIR } from './config/paths'
 import { getProcessInstanceFingerprint } from './utils/files'
 
 export const RUNTIME_DISCOVERY_SCHEMA_VERSION = 2
@@ -75,7 +75,8 @@ export function getElectronRuntimeDiscoveryPath(options?: {
     return join(base, 'Polo AI', 'runtime', 'electron.json')
   }
 
-  return join(options?.homeDir ?? homedir(), '.polo-ai', 'runtime', 'electron.json')
+  // 跟随配置目录（POO-551），未设置时仍是 ~/.polo-ai；显式 homeDir 仅供测试注入
+  return join(options?.homeDir ?? CONFIG_DIR, 'runtime', 'electron.json')
 }
 
 export function getMajorVersion(version: string): number | null {
