@@ -406,7 +406,7 @@ describe('取消与迟到记账（阻塞 8；POO-553 后由显式取消驱动）
 });
 
 describe('在途脑子取消与崩溃（阻塞 7；POO-553：不再有 queued 态）', () => {
-  it('cancelAll 把全部在途脑子结算为 cancelled', async () => {
+  it('cancelAll 把全部在途脑子结算为 cancelled（RML-05 结算回归）', async () => {
     const h = makeHarness();
     const coordinator = createDelegateCoordinator(h.deps);
     const promises = Array.from({ length: 3 }, (_, i) => coordinator.dispatch(input({ title: `c${i}` }), CTX));
@@ -505,7 +505,7 @@ describe('无花费闸（POO-553：审查阻塞 3 / P4 的撤除）', () => {
 // 记录随档位。
 // ---------------------------------------------------------------------------
 
-describe('capability：请求装配、复判档位与内部记录（POO-553 第二裁定：RML-05）', () => {
+describe('capability：请求装配、复判档位与内部记录（POO-553 第二裁定：RML-06）', () => {
   it('缺省 read：request.capability 与系统提示词都是只读档', async () => {
     const h = makeHarness();
     const coordinator = createDelegateCoordinator(h.deps);
@@ -549,7 +549,7 @@ describe('capability：请求装配、复判档位与内部记录（POO-553 第�
     expect(h.logs[0]!.capability).toBe('read');
   });
 
-  it('复判按档位（RML-05）：read 档的 write 请求被拒；write/bash 档放行对应裸名——但放行≠代执行（P3-11：裸内建名应报 unknown tool）', async () => {
+  it('复判按档位：read 档的 write 请求被拒；write/bash 档放行对应裸名——但放行≠代执行（P3-11：裸内建名应报 unknown tool）', async () => {
     // read 档（缺省）：edit 请求拒绝（不存在该工具）。
     const hRead = makeHarness();
     const readCoordinator = createDelegateCoordinator(hRead.deps);
