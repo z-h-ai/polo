@@ -6,17 +6,20 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { Script } from 'node:vm'
 import {
   assertOutsideRepo,
   attachStderrTail,
   buildChildEnv,
   commandLineOf,
   extractDevToolsPort,
+  GUARD_PRELOAD_SOURCE,
   launchIsolatedClient,
   loadAccountProfile,
   parseCliArgs,
   pickEvidenceDir,
   processesWithMarker,
+  readOpenExternalCount,
   readProtocolHandler,
   resolveInstanceDir,
   stopIsolatedClient,
@@ -26,6 +29,7 @@ import {
   validateInstanceRoot,
   validateViewerUrl,
   verifyAfterLaunch,
+  WRAPPER_SOURCE,
   LiveAdminError,
 } from './launch.ts'
 import { resolveLoginProfile } from './login.ts'
@@ -597,8 +601,10 @@ describe('resolveLoginProfile（缺档案名不缺省假账号）', () => {
   })
 })
 
-describe('verifyAfterLaunch（六项核对，含 app_home）', () => {
+describe('verifyAfterLaunch（七项核对，含 app_home 与 open-external guard 显形）', () => {
   const ADMIN_URL = 'http://127.0.0.1:9/'
+  /** 第 7 项要的 guard 就位形态：主进程挂钩、IPC 通道、preload 注册全部就绪。 */
+  const GUARD_DIAG_OK = { main_hooked: true, ipc_channel: true, preload_registered_sessions: 1 }
 
   async function makeInstanceDir(): Promise<string> {
     const base = mkdtempSync(join(tmpdir(), 'polo-live-admin-verify-'))
@@ -636,11 +642,11 @@ describe('verifyAfterLaunch（六项核对，含 app_home）', () => {
     }
   }
 
-  test('诊断齐全（app_home 等于实例 home）时六项全过', async () => {
+  test('诊断齐全（app_home 等于实例 home、guard 就位）时七项全过', async () => {
     const instanceDir = await makeInstanceDir()
     try {
       const home = join(instanceDir, 'home')
-      writeFileSync(join(instanceDir, 'run', 'wrapper-diag.json'), `${JSON.stringify({ homedir: home, app_home: home, user_data: join(instanceDir, 'user-data'), logs: join(instanceDir, 'logs') })}\n`, { mode: 0o600 })
+      writeFileSync(join(instanceDir, 'run', 'wrapper-diag.json'), `${JSON.stringify({ homedir: home, app_home: home, user_data: join(instanceDir, 'user-data'), logs: join(instanceDir, 'logs'), open_external_guard: GUARD_DIAG_OK })}\n`, { mode: 0o600 })
       const evidence = await verifyAfterLaunch(await makeSession(instanceDir), instanceDir, ADMIN_URL, null as unknown as CdpSession)
       expect(evidence).toEqual({
         homedir_applied: true,
@@ -650,6 +656,7 @@ describe('verifyAfterLaunch（六项核对，含 app_home）', () => {
         runtime_discovery_in_profile: true,
         protocol_handler_changed: false,
         build_older_than_head: false,
+        open_external_guard: GUARD_DIAG_OK,
       })
     } finally {
       rmSync(instanceDir, { recursive: true, force: true })
@@ -659,7 +666,7 @@ describe('verifyAfterLaunch（六项核对，含 app_home）', () => {
   test('app_home 不在实例 home 时不抛，evidence 里记 app_home_applied 为 false', async () => {
     const instanceDir = await makeInstanceDir()
     try {
-      writeFileSync(join(instanceDir, 'run', 'wrapper-diag.json'), `${JSON.stringify({ homedir: join(instanceDir, 'home'), app_home: '/Users/someone', user_data: join(instanceDir, 'user-data'), logs: join(instanceDir, 'logs') })}\n`, { mode: 0o600 })
+      writeFileSync(join(instanceDir, 'run', 'wrapper-diag.json'), `${JSON.stringify({ homedir: join(instanceDir, 'home'), app_home: '/Users/someone', user_data: join(instanceDir, 'user-data'), logs: join(instanceDir, 'logs'), open_external_guard: GUARD_DIAG_OK })}\n`, { mode: 0o600 })
       // macOS 的 app.getPath('home') 不跟随 HOME（2026-12-08 假服务探针实测），按布尔记录，不按 HOME_NOT_APPLIED 终止。
       const evidence = await verifyAfterLaunch(await makeSession(instanceDir), instanceDir, ADMIN_URL, null as unknown as CdpSession)
       expect(evidence.app_home_applied).toBe(false)
@@ -675,11 +682,35 @@ describe('verifyAfterLaunch（六项核对，含 app_home）', () => {
     const instanceDir = await makeInstanceDir()
     try {
       const realHome = realpathSync(join(instanceDir, 'home'))
-      writeFileSync(join(instanceDir, 'run', 'wrapper-diag.json'), `${JSON.stringify({ homedir: join(instanceDir, 'home'), app_home: realHome, user_data: join(instanceDir, 'user-data'), logs: join(instanceDir, 'logs') })}\n`, { mode: 0o600 })
+      writeFileSync(join(instanceDir, 'run', 'wrapper-diag.json'), `${JSON.stringify({ homedir: join(instanceDir, 'home'), app_home: realHome, user_data: join(instanceDir, 'user-data'), logs: join(instanceDir, 'logs'), open_external_guard: GUARD_DIAG_OK })}\n`, { mode: 0o600 })
       const evidence = await verifyAfterLaunch(await makeSession(instanceDir), instanceDir, ADMIN_URL, null as unknown as CdpSession)
       expect(evidence.app_home_applied).toBe(true)
     } finally {
       rmSync(instanceDir, { recursive: true, force: true })
+    }
+  })
+
+  test('open_external_guard 未就位（静默无 guard）→ OPEN_EXTERNAL_GUARD_NOT_INSTALLED', async () => {
+    for (const guard of [
+      undefined,
+      { main_hooked: true, ipc_channel: true, preload_registered_sessions: 0 }, // preload 注册没发生
+      { main_hooked: false, ipc_channel: true, preload_registered_sessions: 1 }, // 主进程 patch 没挂上
+    ]) {
+      const instanceDir = await makeInstanceDir()
+      try {
+        const home = join(instanceDir, 'home')
+        writeFileSync(join(instanceDir, 'run', 'wrapper-diag.json'), `${JSON.stringify({ homedir: home, app_home: home, user_data: join(instanceDir, 'user-data'), logs: join(instanceDir, 'logs'), ...(guard ? { open_external_guard: guard } : {}) })}\n`, { mode: 0o600 })
+        try {
+          // 短预算：负例只验证 fail-closed 本身，不等满 60 秒。
+          await verifyAfterLaunch(await makeSession(instanceDir), instanceDir, ADMIN_URL, null as unknown as CdpSession, 600)
+          expect.unreachable()
+        } catch (error) {
+          expect(error).toBeInstanceOf(LiveAdminError)
+          expect((error as LiveAdminError).code).toBe('OPEN_EXTERNAL_GUARD_NOT_INSTALLED')
+        }
+      } finally {
+        rmSync(instanceDir, { recursive: true, force: true })
+      }
     }
   })
 })
@@ -940,6 +971,105 @@ describe('launchIsolatedClient（程序化调用的用法校验）', () => {
       expect(error).toBeInstanceOf(LiveAdminError)
       expect((error as LiveAdminError).code).toBe('USAGE_ERROR')
       expect((error as LiveAdminError).exitCode).toBe(2)
+    }
+  })
+})
+
+describe('WRAPPER_SOURCE（open-external guard，POO-544）', () => {
+  test('内嵌 shell.openExternal 拦截：录制进 open_external_log、返回已兑现 Promise、永不真开', () => {
+    // 预检第 6 项（scripts/e2e-preflight.ts open-external-guard）静态识别的就是这些标记：
+    // 钉真挂钩语句而非注释字面量（注释被改写后不应误报绿）。
+    expect(WRAPPER_SOURCE).toContain('electron.shell.openExternal = function')
+    expect(WRAPPER_SOURCE).toContain('config.open_external_log')
+    expect(WRAPPER_SOURCE).toContain('return Promise.resolve();')
+    expect(WRAPPER_SOURCE).toContain('open-external')
+  })
+
+  test('guard 显形：挂钩/IPC/preload 注册结果写进 wrapper-diag（open_external_guard 节）', () => {
+    expect(WRAPPER_SOURCE).toContain('open_external_guard')
+    expect(WRAPPER_SOURCE).toContain('main_hooked')
+    expect(WRAPPER_SOURCE).toContain('ipc_channel')
+    expect(WRAPPER_SOURCE).toContain('preload_registered_sessions')
+    expect(WRAPPER_SOURCE).toContain('saveDiag();')
+  })
+
+  test('diag 晚写竞态防护（909 实证）：baseDiag 快照固化，saveDiag 不再实时 getPath', () => {
+    // guard 注册（session-created / ready 都在产品主代码之后异步发生）每次 saveDiag 整份
+    // 重写 diag；若 saveDiag 实时 getPath，产品追加的 instance-N 后缀 user_data 会被刷进
+    // 快照，launch 核对误报 USERDATA_NOT_ISOLATED。saveDiag 必须只写 {...baseDiag} 快照。
+    expect((WRAPPER_SOURCE.match(/const saveDiag = \(\) => \{/g) ?? []).length).toBe(1) // 早写与晚写合并成同一实现
+    expect(WRAPPER_SOURCE).toContain('const baseDiag = { homedir: os.homedir()')
+    expect(WRAPPER_SOURCE).toContain('{ ...baseDiag, open_external_guard: guardDiag }')
+    const saveDiagBlock = /const saveDiag = \(\) => \{[\s\S]*?\n\};/.exec(WRAPPER_SOURCE)?.[0] ?? ''
+    expect(saveDiagBlock).toContain('...baseDiag')
+    expect(saveDiagBlock).not.toContain('getPath')
+  })
+
+  test('preload 侧接线：poo544 录制通道、guard-preload 按会话注册（主进程 patch 够不着 preload 世界）', () => {
+    expect(WRAPPER_SOURCE).toContain('poo544:record-open-external')
+    expect(WRAPPER_SOURCE).toContain("ipcMain.on('poo544:record-open-external'")
+    expect(WRAPPER_SOURCE).toContain('registerPreloadScript')
+    expect(WRAPPER_SOURCE).toContain("session-created")
+    expect(WRAPPER_SOURCE).toContain("once('ready'")
+    expect(WRAPPER_SOURCE).toContain('config.guard_preload_file')
+  })
+
+  test('launch.ts 主体有 wrapper config 的 open_external_log 接线（指向实例 run 目录）', () => {
+    const source = readFileSync(join(import.meta.dir, 'launch.ts'), 'utf8')
+    expect(source).toContain("open_external_log: join(runDir, 'open-external.jsonl')")
+  })
+
+  test('launch.ts 主体生成 guard-preload.cjs：config 接线 + 与 wrapper 同步写盘', () => {
+    const source = readFileSync(join(import.meta.dir, 'launch.ts'), 'utf8')
+    expect(source).toContain("guard_preload_file: join(runDir, 'guard-preload.cjs')")
+    expect(source).toContain("writePrivate(join(runDir, 'guard-preload.cjs'), GUARD_PRELOAD_SOURCE)")
+  })
+})
+
+describe('GUARD_PRELOAD_SOURCE（preload 世界拦截脚本，POO-544）', () => {
+  test('patch preload 的 shell.openExternal：发 poo544 录制通道、返回已兑现 Promise、永不真开', () => {
+    expect(GUARD_PRELOAD_SOURCE).toContain('ipcRenderer.send')
+    expect(GUARD_PRELOAD_SOURCE).toContain('poo544:record-open-external')
+    expect(GUARD_PRELOAD_SOURCE).toContain('return Promise.resolve();')
+    expect(GUARD_PRELOAD_SOURCE).not.toContain('openExternal(') // 没有任何对真实 openExternal 的调用
+  })
+
+  test('preload 不许炸：全程 try/catch，shell 不存在时静默跳过', () => {
+    expect(GUARD_PRELOAD_SOURCE.startsWith("'use strict';")).toBe(true)
+    expect(GUARD_PRELOAD_SOURCE).toContain("typeof electron.shell.openExternal === 'function'")
+    // 外层 catch 带注释（与内层 send 的裸 catch {} 区分）。注意 bun 转译会把 raw 模板里的
+    // 中文注释改写成 \uXXXX 字面转义（只落在注释里，生成的 .cjs 功能不受影响），所以
+    // 断言只钉 ASCII 结构标记，不钉中文原文。
+    expect(GUARD_PRELOAD_SOURCE).toContain("} catch { /*")
+  })
+
+  test('两个内嵌脚本模板都能被 node:vm 编译（可加载性校验，防坏档静默注册）', () => {
+    // wrapper 注册 preload 前跑的就是 vm.Script 编译校验——这里钉模板本身语法有效。
+    expect(() => new Script(WRAPPER_SOURCE, { filename: 'launch-wrapper.cjs' })).not.toThrow()
+    expect(() => new Script(GUARD_PRELOAD_SOURCE, { filename: 'guard-preload.cjs' })).not.toThrow()
+  })
+})
+
+describe('readOpenExternalCount（open-external.jsonl 记录数）', () => {
+  test('缺文件按 0（实例目录不存在也算）', () => {
+    expect(readOpenExternalCount(join(tmpdir(), 'polo-live-admin-no-such-openext'))).toBe(0)
+  })
+
+  test('正常计数；空行与坏行不计', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'polo-live-admin-openext-'))
+    try {
+      mkdirSync(join(dir, 'run'), { recursive: true, mode: 0o700 })
+      const log = join(dir, 'run', 'open-external.jsonl')
+      writeFileSync(log, [
+        JSON.stringify({ ts: '2026-12-25T00:00:00.000Z', url: 'https://staging.admin.z-h-ai.com/desktop-login?flow=a' }),
+        '',
+        '不是 JSON 的一行',
+        JSON.stringify({ ts: '2026-12-25T00:00:01.000Z', url: 'https://staging.admin.z-h-ai.com/desktop-login?flow=b' }),
+        '',
+      ].join('\n'), { mode: 0o600 })
+      expect(readOpenExternalCount(dir)).toBe(2)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
     }
   })
 })

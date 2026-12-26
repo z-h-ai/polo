@@ -322,6 +322,26 @@ describe('session project-boundary guards (POO-205 C6)', () => {
   })
 
   // -------------------------------------------------------------------------
+  // POO-526: get_session_info carries the project id
+  // -------------------------------------------------------------------------
+
+  describe('get_session_info carries the project id (POO-526)', () => {
+    it('a project session returns its projectId; a projectless session returns null', () => {
+      setRuntimeActiveProductSpace(enterpriseSpaceId, 'enterprise')
+      seedManaged({ id: 'pid-proj', projectId: 'proj-a', projectContext: { name: 'Project A' } })
+      seedManaged({ id: 'pid-free' })
+
+      const projectInfo = toolCallbacks('pid-proj').getSessionInfoFn() as { projectId: string | null }
+      expect(projectInfo.projectId).toBe('proj-a')
+      // Explicit null (never undefined) — the model reads a stable key.
+      expect(projectInfo.projectId).not.toBeUndefined()
+
+      const personalInfo = toolCallbacks('pid-free').getSessionInfoFn() as { projectId: string | null }
+      expect(personalInfo.projectId).toBeNull()
+    })
+  })
+
+  // -------------------------------------------------------------------------
   // Branch (P2-4) + spawn_session
   // -------------------------------------------------------------------------
 

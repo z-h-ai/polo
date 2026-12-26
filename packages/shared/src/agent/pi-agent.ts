@@ -2259,6 +2259,7 @@ export class PiAgent extends BaseAgent {
           canonicalTurnId?: string;
           toolName: string;
           args: Record<string, unknown>;
+          toolCallId?: string;
         });
         break;
 
@@ -3098,6 +3099,7 @@ export class PiAgent extends BaseAgent {
     canonicalTurnId?: string;
     toolName: string;
     args: Record<string, unknown>;
+    toolCallId?: string;
   }): Promise<void> {
     const respond = (result: { content: string; isError: boolean }): void => {
       this.send({
@@ -3198,7 +3200,15 @@ export class PiAgent extends BaseAgent {
       // promotion is suppressed: a dispatched call is one-shot — it must not
       // add the tool to the loaded set (the header is the dispatcher's to
       // mutate, never a use_tool call's).
-      const result = await this.executeSessionTool(innerBareName, dispatchedArgs, undefined, { suppressSelfHealPromotion: true });
+      // POO-533（smoke-1 阻塞 2）：派发的内层调用（如经 dispatcher 的
+      // delegate）必须透传 toolCallId/canonicalTurnId——delegate 分支用它们
+      // 作为 run 的 parentToolUseId/turnId；丢失会导致子活动 parentToolUseId
+      // 为空、无法嵌套到父行（真机 run3 实证）。
+      const result = await this.executeSessionTool(innerBareName, dispatchedArgs, undefined, {
+        suppressSelfHealPromotion: true,
+        toolCallId: request.toolCallId,
+        canonicalTurnId: request.canonicalTurnId,
+      });
       respond(result);
     } catch (error) {
       respond({
@@ -3502,7 +3512,7 @@ export class PiAgent extends BaseAgent {
         try {
           const result = await this.runDelegate(args, {
             sessionId: this._sessionId,
-            turnId: options?.canonicalTurnId ?? '',
+            turnId: options?.canonicalTurnId ?? this.getCanonicalTurnId() ?? '',
             parentToolUseId: options?.toolCallId ?? '',
             permissionMode: this.permissionManager.getPermissionMode(),
           });
@@ -4026,9 +4036,10 @@ export class PiAgent extends BaseAgent {
    * turn. Kept as a method so the per-turn read is directly testable.
    */
   protected buildTurnSystemPrompt(baseSystemPrompt: string): string {
-    const projectContext = this.effectiveProjectContext();
+    // POO-526: the stable project id rides the same block as its own line.
+    const { context: projectContext, projectId } = this.effectiveProjectContext();
     return projectContext
-      ? `${baseSystemPrompt}\n\n${formatProjectContextSystemAppend(projectContext)}`
+      ? `${baseSystemPrompt}\n\n${formatProjectContextSystemAppend(projectContext, projectId)}`
       : baseSystemPrompt;
   }
 

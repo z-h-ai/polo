@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -17,6 +18,7 @@ import { join } from 'node:path'
 import {
   defaultRunner,
   inspectBuildFreshness,
+  inspectOpenExternalGuard,
   inspectWorkerLink,
   PRODUCTION_SHAPE_CMD_ENV,
   runPreflight,
@@ -37,7 +39,10 @@ function tempRoot(label: string): string {
   return root
 }
 
-/** 绿色工作树布局：产物新鲜（无源文件）、两个 worker 产物真实存在。 */
+/** 真仓 launch.ts：第 6 项 open-external-guard 读候选树该文件静态断言 guard 接线（POO-544）。 */
+const REAL_LAUNCH_TS = join(import.meta.dir, '..', '..', 'apps', 'electron', 'e2e', 'live-admin', 'launch.ts')
+
+/** 绿色工作树布局：产物新鲜（无源文件）、两个 worker 产物真实存在、launch.ts 带全部 guard 标记。 */
 function makeGreenWorktree(root: string, name = 'wt'): string {
   const worktree = join(root, name)
   mkdirSync(join(worktree, 'apps', 'electron', 'dist'), { recursive: true })
@@ -46,6 +51,10 @@ function makeGreenWorktree(root: string, name = 'wt'): string {
     mkdirSync(join(worktree, 'packages', pkg, 'dist'), { recursive: true })
     writeFileSync(join(worktree, 'packages', pkg, 'dist', 'worker.cjs'), 'module.exports = 1\n')
   }
+  // 第 6 项 fail-closed：夹具缺 launch.ts 会把「全绿」场景打成 exit 2。拷真仓 launch.ts，
+  // guard 标记随源码演进不落空。
+  mkdirSync(join(worktree, 'apps', 'electron', 'e2e', 'live-admin'), { recursive: true })
+  copyFileSync(REAL_LAUNCH_TS, join(worktree, 'apps', 'electron', 'e2e', 'live-admin', 'launch.ts'))
   return worktree
 }
 
@@ -327,13 +336,13 @@ describe('POO-494 e2e-preflight', () => {
     expect(proc.status).toBe(0)
     const lines = (proc.stdout ?? '').trim().split('\n')
     const summaryLine = lines[lines.length - 1]
-    expect(summaryLine).toMatch(/^总结论=green \| 检查=5\/5 通过 \| blocked=无 \| 日志=/)
+    expect(summaryLine).toMatch(/^总结论=green \| 检查=6\/6 通过 \| blocked=无 \| 日志=/)
     // SHAPE 旋钮覆盖（本用例设置了 env）会先打醒目横幅：逐项 JSON 按行首过滤
     const items = lines
       .slice(0, -1)
       .filter((line) => line.startsWith('{'))
       .map((line) => JSON.parse(line) as Record<string, unknown>)
-    expect(items).toHaveLength(5)
+    expect(items).toHaveLength(6)
     for (const item of items) {
       expect(Object.keys(item).sort()).toEqual(['detail', 'id', 'status'])
       expect(item.status).toBe('pass')
@@ -769,7 +778,7 @@ describe('POO-494 e2e-preflight', () => {
       runner: stubRunner([], []),
       logDir: blocker,
     })
-    expect(report.items).toHaveLength(5)
+    expect(report.items).toHaveLength(6)
     expect(report.logPath).toContain('日志未落盘')
     expect(report.summaryLine).toContain('日志未落盘')
     expect(report.exitCode).toBe(0)
@@ -795,7 +804,7 @@ describe('POO-494 e2e-preflight', () => {
     // pass 明细行用实际命令
     const jsonLines = stdout.trim().split('\n').filter((line) => line.startsWith('{'))
     const items = jsonLines.map((line) => JSON.parse(line) as { id: string; detail: string })
-    expect(items).toHaveLength(5)
+    expect(items).toHaveLength(6)
     const buildItem = items.find((item) => item.id === 'build-freshness')
     expect(buildItem?.detail).toContain(`${fakeShape} exit 0`)
     expect(buildItem?.detail).not.toContain('assert-production-electron-output')
@@ -806,5 +815,57 @@ describe('POO-494 e2e-preflight', () => {
     const logContent = readFileSync(logPath, 'utf8')
     expect(logContent).toContain(`# shape-cmd: ${fakeShape}`)
     expect(logContent).toContain(`${PRODUCTION_SHAPE_CMD_ENV} 已覆盖生产形态断言命令：${fakeShape}`)
+  })
+
+  describe('open-external-guard 静态检查（POO-544 第 6 项本体）', () => {
+    it('候选树 launch.ts 带全部 guard 标记 → pass（绿色夹具拷真仓 launch.ts）', () => {
+      const root = tempRoot('guard-ok')
+      const verdict = inspectOpenExternalGuard(makeGreenWorktree(root))
+      expect(verdict).toEqual({ ok: true, missing: [] })
+    })
+
+    it('旧候选树（标记被抹掉）→ blocked，缺项列全 7 处（含 GUARD_PRELOAD_SOURCE 关键标记）', () => {
+      const root = tempRoot('guard-old')
+      const worktree = makeGreenWorktree(root)
+      const launchTs = join(worktree, 'apps', 'electron', 'e2e', 'live-admin', 'launch.ts')
+      const stripped = readFileSync(launchTs, 'utf8')
+        .replace('electron.shell.openExternal = function', 'electron.shell.openXternal = function')
+        .replaceAll('poo544:record-open-external', 'poo544:record-X')
+        .replaceAll('registerPreloadScript', 'registerXPreloadScript')
+        .replace('open_external_log: join(runDir,', 'openXlog: join(runDir,')
+        .replaceAll("join(runDir, 'guard-preload.cjs')", "join(runDir, 'guardX.cjs')")
+        .replaceAll('ipcRenderer.send', 'ipcX.send')
+      writeFileSync(launchTs, stripped)
+      const verdict = inspectOpenExternalGuard(worktree)
+      expect(verdict.ok).toBe(false)
+      expect(verdict.missing).toHaveLength(7)
+      expect(verdict.missing.join('；')).toContain('shell.openExternal')
+      expect(verdict.missing.join('；')).toContain('poo544:record-open-external')
+      expect(verdict.missing.join('；')).toContain('guard-preload')
+      expect(verdict.missing.join('；')).toContain('ipcRenderer.send')
+    })
+
+    it('接线检查不被 WRAPPER_SOURCE 正文里的标记串糊弄（只认剔掉正文后的接线行）', () => {
+      const root = tempRoot('guard-wiring')
+      const worktree = makeGreenWorktree(root)
+      const launchTs = join(worktree, 'apps', 'electron', 'e2e', 'live-admin', 'launch.ts')
+      // 只抹掉 wrapper 外的接线行：WRAPPER_SOURCE 正文里仍有同名标记串——
+      // 旧实现（全文 includes）会在这里假绿。
+      const stripped = readFileSync(launchTs, 'utf8')
+        .replace("open_external_log: join(runDir,", "openXlog: join(runDir,")
+        .replaceAll("join(runDir, 'guard-preload.cjs')", "join(runDir, 'guardX.cjs')")
+      writeFileSync(launchTs, stripped)
+      const verdict = inspectOpenExternalGuard(worktree)
+      expect(verdict.ok).toBe(false)
+      expect(verdict.missing).toContain('launch.ts 缺 wrapper config 的 open_external_log 接线')
+      expect(verdict.missing).toContain('launch.ts 缺 guard-preload.cjs 生成与接线')
+    })
+
+    it('launch.ts 不可读 → fail-closed blocked', () => {
+      const root = tempRoot('guard-missing')
+      const verdict = inspectOpenExternalGuard(root)
+      expect(verdict.ok).toBe(false)
+      expect(verdict.missing[0]).toContain('不可读')
+    })
   })
 })

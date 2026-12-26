@@ -9,11 +9,11 @@
  * Labels are visual by color only (colored circles in the UI).
  */
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync } from 'fs';
 import { join } from 'path';
 import type { WorkspaceLabelConfig, LabelConfig } from './types.ts';
 import { flattenLabels, findLabelById } from './tree.ts';
-import { readJsonFileSync } from '../utils/files.ts';
+import { readJsonFileSync, atomicWriteFileSync } from '../utils/files.ts';
 import { migrateLabelColors } from '../colors/migrate.ts';
 import { debug } from '../utils/debug.ts';
 
@@ -94,6 +94,27 @@ export function getDefaultLabelConfig(): WorkspaceLabelConfig {
 }
 
 /**
+ * Read the workspace label configuration WITHOUT side effects.
+ * Unlike loadLabelConfig, this never seeds defaults, never creates the
+ * labels directory or its config file, and never migrates colors: the file
+ * on disk is parsed and returned, or null when missing/corrupt/unshaped.
+ * Used by startup-time repair paths that must stay zero-write on healthy
+ * workspaces (POO-523).
+ */
+export function loadLabelConfigReadOnly(workspaceRootPath: string): WorkspaceLabelConfig | null {
+  const configPath = join(workspaceRootPath, LABEL_CONFIG_FILE);
+  if (!existsSync(configPath)) return null;
+  try {
+    const config = readJsonFileSync<WorkspaceLabelConfig>(configPath);
+    if (!config || !Array.isArray(config.labels)) return null;
+    return config;
+  } catch (error) {
+    debug('[loadLabelConfigReadOnly] Failed to parse config:', error);
+    return null;
+  }
+}
+
+/**
  * Load workspace label configuration.
  * Returns empty config if no file exists or parsing fails.
  * Auto-migrates old Tailwind color format to EntityColor on first load.
@@ -131,6 +152,8 @@ export function loadLabelConfig(workspaceRootPath: string): WorkspaceLabelConfig
 /**
  * Save workspace label configuration to disk.
  * Creates the labels directory if missing.
+ * Atomic (temp file + rename) so a crash mid-save can never leave a
+ * truncated config behind (POO-523; same helper as every other shared store).
  */
 export function saveLabelConfig(
   workspaceRootPath: string,
@@ -144,7 +167,7 @@ export function saveLabelConfig(
   }
 
   try {
-    writeFileSync(configPath, JSON.stringify(config, null, 2), 'utf-8');
+    atomicWriteFileSync(configPath, JSON.stringify(config, null, 2));
   } catch (error) {
     debug('[saveLabelConfig] Failed to save config:', error);
     throw error;

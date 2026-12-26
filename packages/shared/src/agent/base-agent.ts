@@ -1832,17 +1832,36 @@ ${formattedMessages}
   protected projectContextOverride?: { name: string; purpose?: string; instructions?: string };
 
   /**
-   * The project context the backend should inject this turn: the live
-   * override, else the session config's persisted snapshot.
+   * POO-526: the session's project id, pushed live by the session layer
+   * alongside the context snapshot. Kept OUTSIDE {@link projectContextOverride}
+   * on purpose — that object is replaced wholesale on every admin edit and
+   * would drop the id. The live value shadows the session config's
+   * `sessionProjectId` exactly like the context override shadows its snapshot.
    */
-  protected effectiveProjectContext(): { name: string; purpose?: string; instructions?: string } | undefined {
-    return this.projectContextOverride ?? this.config.session?.projectContext;
+  protected sessionProjectIdOverride?: string;
+
+  /**
+   * The project context the backend should inject this turn: the live
+   * override, else the session config's persisted snapshot — returned
+   * together with the session's stable project id (POO-526), which is NOT
+   * part of that snapshot for the same replace-wholesale reason.
+   */
+  protected effectiveProjectContext(): {
+    context: { name: string; purpose?: string; instructions?: string } | undefined;
+    projectId: string | undefined;
+  } {
+    return {
+      context: this.projectContextOverride ?? this.config.session?.projectContext,
+      projectId: this.sessionProjectIdOverride ?? this.config.session?.sessionProjectId,
+    };
   }
 
   /** AgentBackend contract — stores the override for the NEXT system-prompt
-   * assembly (both backends rebuild per turn). */
-  updateProjectContext(context: { name: string; purpose?: string; instructions?: string } | undefined): void {
+   * assembly (both backends rebuild per turn). POO-526: the optional second
+   * argument carries the session's project id onto the same live override. */
+  updateProjectContext(context: { name: string; purpose?: string; instructions?: string } | undefined, projectId?: string): void {
     this.projectContextOverride = context;
+    if (projectId !== undefined) this.sessionProjectIdOverride = projectId;
   }
 
   // POO-205 C7b (P1-5): enterprise sessions never read personal scope

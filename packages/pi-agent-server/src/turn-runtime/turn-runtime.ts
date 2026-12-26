@@ -162,6 +162,7 @@ const RECOVERY_REMINDER: Record<'text' | 'thinking' | 'empty' | 'split', { kind:
 };
 import {
   dropTrailingErrorAssistant,
+  estimateContextTokensOfMessages,
   overflowProximity,
   preSendCompactionDue,
   runCompactionWithDeadline,
@@ -465,6 +466,15 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
    *「prompt written → request issued」gap.
    */
   let startedSignaled = false;
+  /**
+   * POO-534 MS-02: how many model requests THIS turn has issued. The
+   * first-event deadline keeps the flat calibrated value for the FIRST
+   * request and grows with the live context for later ones (a long turn's
+   * wrap-up request on a near-full transcript with max thinking could not
+   * emit its first event within a flat 30s — real-machine smoke-1/smoke-2
+   * evidence: killed as no_response with the deliverables already on disk).
+   */
+  let modelRequestsIssued = 0;
   /** Watchdog halt's secondary deadline (review I1) — cleared by finalize. */
   let haltBailHandle: unknown;
 
@@ -1424,11 +1434,25 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
     onCompactionEnded() { },
     dispose() { },
   };
+  /**
+   * MS-02: the first-event deadline source. Request 1 keeps the flat
+   * calibrated 30s (staging p95 855ms, ~35x margin); requests 2+ add
+   * ~1ms per live context token, capped at `lateTurnFirstEventCapMs`
+   * (default 120s → a 150k-token wrap-up gets 150s). The arming mechanics
+   * are untouched — only the deadline value scales.
+   */
+  const effectiveFirstEventTimeoutMs = (): number => {
+    if (modelRequestsIssued <= 1) return params.firstEventTimeoutMs;
+    const contextTokens = estimateContextTokensOfMessages(deps.session.agent.state.messages);
+    const extension = Math.min(Math.max(contextTokens, 0), params.lateTurnFirstEventCapMs);
+    return params.firstEventTimeoutMs + extension;
+  };
   const watchdogs = TURN_RUNTIME_FLAGS.watchdogs ? createTurnWatchdogs({
     onFirstEventTimeout: () => {
       // Ruling (plan §7 #1): the request WAS issued — no automatic resend;
-      // end the turn as no_response (calibration owns the 30s constant).
-      halt('no_response', `no first provider event within ${params.firstEventTimeoutMs}ms of the issued request`);
+      // end the turn as no_response (the deadline: flat for request 1,
+      // context-scaled for later ones — MS-02).
+      halt('no_response', `no first provider event within ${effectiveFirstEventTimeoutMs()}ms of the issued request`);
     },
     onStreamIdleTimeout: () => halt('stalled', `no stream data for ${params.streamIdleTimeoutMs}ms while a request was in flight`),
     // Ruling ③ (plan §7): this timer guards ONLY the Polo-internal gap between
@@ -1440,7 +1464,7 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
       // caller-visible failure; this callback only keeps the log line.
       debug('compaction deadline reached');
     },
-  }, clock, params) : noopWatchdogs;
+  }, clock, params, effectiveFirstEventTimeoutMs) : noopWatchdogs;
 
   /**
    * POO-480 review P3-3: the abort/halt flush grace. The SDK's aborted
@@ -1840,6 +1864,9 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
         startedSignaled = true;
         deps.emitEvent({ type: 'polo_turn_status', phase: 'started' });
       }
+      // MS-02: the ordinal feeds the first-event deadline provider (request 1
+      // flat 30s; later ones context-scaled — see effectiveFirstEventTimeoutMs).
+      modelRequestsIssued += 1;
       watchdogs.onRequestIssued();
     },
     onProviderEvent() { watchdogs.onProviderEvent(); },

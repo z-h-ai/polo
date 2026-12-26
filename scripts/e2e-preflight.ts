@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * POO-494 — E2E 起跑环境预检（polo-acceptance-facts SKILL.md §1 五项自检的脚本化）。
+ * POO-494 — E2E 起跑环境预检（polo-acceptance-facts SKILL.md §1 六项自检的脚本化）。
  *
  * 用法：
  *   bun scripts/e2e-preflight.ts --instance-root <路径> --worktree <路径> \
@@ -38,6 +38,11 @@
  *                   重定向（redirect: 'error'，含密码请求体不得重发））
  *   port-free       lsof 检查端口占用；被占 → blocked 并输出占用者 pid 与 cwd，
  *                   任何情况下不 kill 进程
+ *   open-external-guard（POO-544）
+ *                   读 --worktree 下 apps/electron/e2e/live-admin/launch.ts 源码，静态断言
+ *                   WRAPPER_SOURCE 内嵌 shell.openExternal 拦截（录制不真开）与 wrapper
+ *                   config 的 open_external_log 接线；任一缺失 → blocked（旧候选树不起跑：
+ *                   验收实例会把 polo-admin /desktop-login?flow=… 页真开进用户日常浏览器）
  *
  * 检测本体目标 ≤1 分钟（自愈触发的重构建/重装时间不计入检测，见日志 detection_ms）。
  */
@@ -291,6 +296,52 @@ export function inspectPort(port: number, runner: SyncRunner = defaultRunner): {
   const commRes = runner(['ps', '-p', pid, '-o', 'comm='], process.cwd())
   const comm = commRes.stdout.trim()
   return { occupied: true, occupant: { pid, cwd, process: comm || undefined } }
+}
+
+/**
+ * 第 6 项（POO-544）：open-external 拦截接线静态检查。读候选树 launch.ts 源码，七处
+ * 缺一不可：WRAPPER_SOURCE 内的主进程 shell.openExternal 拦截（钉真挂钩语句
+ * `electron.shell.openExternal = function`，注释字面量不算）、poo544:record-open-external
+ * IPC 录制接线（preload 侧上报通道）、registerPreloadScript 注册接线（guard-preload 注入
+ * preload 世界——CLIENT_OPEN_EXTERNAL 能力处理器跑在 preload 进程，只 patch 主进程够不着）；
+ * 「剔掉 WRAPPER_SOURCE 正文后」再查的 open_external_log 接线行与 guard-preload.cjs
+ * 生成（WRAPPER_SOURCE 自己就含这些标记串，不剔掉则接线检查形同虚设）；以及
+ * GUARD_PRELOAD_SOURCE 模板在且带 ipcRenderer.send / poo544 通道关键标记（防被清空的树
+ * 过闸后注册出无效 preload）。任一缺失 = blocked（旧候选树不起跑，起跑会把登录确认页
+ * 真开进用户日常浏览器）；文件不可读同样 blocked（fail-closed）。
+ */
+export function inspectOpenExternalGuard(worktree: string): { ok: boolean; missing: string[] } {
+  const launchTs = join(worktree, 'apps', 'electron', 'e2e', 'live-admin', 'launch.ts')
+  let source: string
+  try {
+    source = readFileSync(launchTs, 'utf8')
+  } catch {
+    return { ok: false, missing: [`launch.ts 不可读：${launchTs}`] }
+  }
+  const missing: string[] = []
+  const wrapperMatch = /const WRAPPER_SOURCE = String\.raw`([\s\S]*?)`/.exec(source)
+  if (!wrapperMatch) {
+    missing.push('launch.ts 缺 WRAPPER_SOURCE 定义')
+  } else {
+    if (!wrapperMatch[1].includes('electron.shell.openExternal = function')) missing.push('WRAPPER_SOURCE 缺主进程 shell.openExternal 拦截（electron.shell.openExternal = function）')
+    if (!wrapperMatch[1].includes('poo544:record-open-external')) missing.push('WRAPPER_SOURCE 缺 poo544:record-open-external IPC 录制接线')
+    if (!wrapperMatch[1].includes('registerPreloadScript')) missing.push('WRAPPER_SOURCE 缺 registerPreloadScript（guard-preload 注入）接线')
+  }
+  const withoutWrapper = wrapperMatch ? source.replace(wrapperMatch[0], '') : source
+  if (!withoutWrapper.includes('open_external_log: join(runDir,')) missing.push('launch.ts 缺 wrapper config 的 open_external_log 接线')
+  // 接线形态钉到 join(runDir, 'guard-preload.cjs')（config 值 + writePrivate 落盘两处共用），
+  // 不被 verifyAfterLaunch 失败提示等其他 'guard-preload' 字面量糊弄。
+  if (!withoutWrapper.includes("join(runDir, 'guard-preload.cjs')")) missing.push('launch.ts 缺 guard-preload.cjs 生成与接线')
+  // GUARD_PRELOAD_SOURCE（preload 侧拦截脚本模板）也要在且带关键标记——防被清空的树
+  // （wrapper 完好、preload 模板被删/掏空）过闸后注册出无效 preload。
+  const guardSourceMatch = /const GUARD_PRELOAD_SOURCE = String\.raw`([\s\S]*?)`/.exec(source)
+  if (!guardSourceMatch) {
+    missing.push('launch.ts 缺 GUARD_PRELOAD_SOURCE 定义')
+  } else {
+    if (!guardSourceMatch[1].includes('ipcRenderer.send')) missing.push('GUARD_PRELOAD_SOURCE 缺 ipcRenderer.send 上报标记')
+    if (!guardSourceMatch[1].includes('poo544:record-open-external')) missing.push('GUARD_PRELOAD_SOURCE 缺 poo544:record-open-external 通道标记')
+  }
+  return { ok: missing.length === 0, missing }
 }
 
 // ---------------------------------------------------------------------------
@@ -752,6 +803,23 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
       })
     }
   }
+
+  // ── 第 6 项：open-external 拦截接线（静态检查，POO-544） ───────────────
+  const openExternalGuard = inspectOpenExternalGuard(worktree)
+  logLine(log, `# open-external-guard: ${openExternalGuard.ok ? 'pass' : openExternalGuard.missing.join('; ')}`)
+  items.push(
+    openExternalGuard.ok
+      ? {
+          id: 'open-external-guard',
+          status: 'pass',
+          detail: '候选树 launch.ts 已内嵌 openExternal 录制不真开拦截与 open_external_log 接线（用户日常浏览器零新页）',
+        }
+      : {
+          id: 'open-external-guard',
+          status: 'blocked',
+          detail: `候选树 launch.ts 缺 open-external 拦截接线（${openExternalGuard.missing.join('；')}）——旧候选树不起跑：会把登录确认页真开进用户日常浏览器`,
+        },
+  )
 
   return finish(items, log, options, startedAt, healMs, instanceRoot, worktree)
 }

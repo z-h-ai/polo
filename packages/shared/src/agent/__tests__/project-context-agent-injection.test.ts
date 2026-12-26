@@ -134,9 +134,56 @@ describe('project context injection into system prompts (POO-205 C7a)', () => {
   it('BaseAgent: the override shadows the config snapshot for both backends (R12)', async () => {
     for (const agent of [track(piAgent(V1)), track(claudeAgent(V1))]) {
       const effective = (agent as unknown as { effectiveProjectContext(): unknown }).effectiveProjectContext()
-      expect(effective).toEqual(V1)
+      // POO-526: the effective read returns the context AND the session's
+      // project id together — the id rides OUTSIDE the replaceable snapshot.
+      expect(effective).toEqual({ context: V1, projectId: undefined })
       agent.updateProjectContext(V2)
-      expect((agent as unknown as { effectiveProjectContext(): unknown }).effectiveProjectContext()).toEqual(V2)
+      expect((agent as unknown as { effectiveProjectContext(): unknown }).effectiveProjectContext()).toEqual({ context: V2, projectId: undefined })
     }
+  })
+
+  // ------------------------------------------------------------------
+  // POO-526 — the stable project id rides the same block
+  // ------------------------------------------------------------------
+
+  it('POO-526: a sessionProjectId in the session config renders the Project id line on BOTH backends', () => {
+    const piWithId = track(new PiAgent(createMockBackendConfig({
+      provider: 'pi',
+      workspace: createMockWorkspace(),
+      session: createMockSession({
+        id: 'pi-pid-session',
+        projectContext: V1,
+        sessionProjectId: 'proj-abc',
+      } as never),
+    })))
+    const piPrompt = (piWithId as unknown as { buildTurnSystemPrompt(b: string): string }).buildTurnSystemPrompt('BASE-PROMPT')
+    expect(piPrompt).toContain('Project id: proj-abc')
+
+    const claudeWithId = track(new ClaudeAgent({
+      ...createMockBackendConfig({
+        workspace: createMockWorkspace(),
+        session: createMockSession({
+          id: 'claude-pid-session',
+          projectContext: V1,
+          sessionProjectId: 'proj-abc',
+        } as never),
+      }),
+      sessionCallbackOwnerToken: 'poo526-pid-test-owner',
+    } as never))
+    const claudeAppend = (claudeWithId as unknown as { buildPresetAppendSystemPrompt(): string }).buildPresetAppendSystemPrompt()
+    expect(claudeAppend).toContain('Project id: proj-abc')
+  })
+
+  it('POO-526: updateProjectContext carries the live project id; omitting it keeps the previous one', () => {
+    const agent = track(piAgent(V1))
+    const build = (agent as unknown as { buildTurnSystemPrompt(b: string): string }).buildTurnSystemPrompt.bind(agent)
+    expect(build('BASE')).not.toContain('Project id:')
+    // The session layer pushes the id alongside the refreshed snapshot.
+    agent.updateProjectContext(V2, 'proj-live')
+    expect(build('BASE')).toContain('Project id: proj-live')
+    // A context-only push (projectId omitted) keeps the live id.
+    agent.updateProjectContext({ ...V2, name: 'Renamed Again' })
+    expect(build('BASE')).toContain('Project id: proj-live')
+    expect(build('BASE')).toContain('Project name: Renamed Again')
   })
 })
