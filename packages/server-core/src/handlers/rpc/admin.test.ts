@@ -582,7 +582,10 @@ mock.module('@polo-ai/shared/admin', () => ({
 }))
 
 mock.module('@polo-ai/shared/config', () => ({
-  setAdminDelegatePolicy: () => {},  // POO-530 追加：生产导入的新 config seam，本旅程走不到
+  // POO-533 delegate policy: admin.ts now imports the setter through the
+  // barrel — the mock must provide it (captured like its siblings; the
+  // resolver itself is exercised by the delegate suites). Replaces the
+  // POO-530-era no-op stub of the same name (duplicate object key, TS1117).
   CONFIG_DIR: join(tmpdir(), `polo-native-admin-session-test-${process.pid}`),
   getWorkspaceByNameOrId: () => null,
   setSetupDeferred: () => {},
