@@ -993,6 +993,18 @@ describe('WRAPPER_SOURCE（open-external guard，POO-544）', () => {
     expect(WRAPPER_SOURCE).toContain('saveDiag();')
   })
 
+  test('diag 晚写竞态防护（909 实证）：baseDiag 快照固化，saveDiag 不再实时 getPath', () => {
+    // guard 注册（session-created / ready 都在产品主代码之后异步发生）每次 saveDiag 整份
+    // 重写 diag；若 saveDiag 实时 getPath，产品追加的 instance-N 后缀 user_data 会被刷进
+    // 快照，launch 核对误报 USERDATA_NOT_ISOLATED。saveDiag 必须只写 {...baseDiag} 快照。
+    expect((WRAPPER_SOURCE.match(/const saveDiag = \(\) => \{/g) ?? []).length).toBe(1) // 早写与晚写合并成同一实现
+    expect(WRAPPER_SOURCE).toContain('const baseDiag = { homedir: os.homedir()')
+    expect(WRAPPER_SOURCE).toContain('{ ...baseDiag, open_external_guard: guardDiag }')
+    const saveDiagBlock = /const saveDiag = \(\) => \{[\s\S]*?\n\};/.exec(WRAPPER_SOURCE)?.[0] ?? ''
+    expect(saveDiagBlock).toContain('...baseDiag')
+    expect(saveDiagBlock).not.toContain('getPath')
+  })
+
   test('preload 侧接线：poo544 录制通道、guard-preload 按会话注册（主进程 patch 够不着 preload 世界）', () => {
     expect(WRAPPER_SOURCE).toContain('poo544:record-open-external')
     expect(WRAPPER_SOURCE).toContain("ipcMain.on('poo544:record-open-external'")

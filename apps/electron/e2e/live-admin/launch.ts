@@ -242,9 +242,6 @@ try { electron.dialog.showMessageBox = answeredShowMessageBox; message_box_hooke
 // （main_hooked / ipc_channel / preload_registered_sessions / 各 error 字段），每次尝试
 // 都刷新——静默吞掉等于静默无 guard，真机会重演把确认页开进用户日常浏览器。
 const guardDiag = { main_hooked: false, ipc_channel: false, preload_registered_sessions: 0, ipc_channel_error: '', preload_register_error: '' };
-const saveDiag = () => {
-  try { fs.writeFileSync(config.diag_file, JSON.stringify({ homedir: os.homedir(), app_home: electron.app.getPath('home'), user_data: electron.app.getPath('userData'), logs: electron.app.getPath('logs'), dialog_hooked, message_box_hooked, open_external_guard: guardDiag }, null, 2), { mode: 0o600 }); } catch {}
-};
 const recordOpenExternal = (url) => {
   try { fs.appendFileSync(config.open_external_log, JSON.stringify({ ts: new Date().toISOString(), url: String(url) }) + '\n', { mode: 0o600 }); } catch {}
 };
@@ -260,7 +257,6 @@ try {
 } catch (error) {
   guardDiag.ipc_channel_error = String((error && error.message) || error);
 }
-saveDiag();
 // preload 拦截脚本按 session 注册（Electron registerPreloadScript，frame 上下文先于普通
 // preload 执行）：session-created 逐个注册；defaultSession 在 ready 时显式补一次，防默认
 // 会话不触发 session-created 或时序问题。unregister 先行保证幂等（重复注册会抛错）；
@@ -289,7 +285,16 @@ for (const dir of [config.user_data_dir, path.join(config.user_data_dir, 'sessio
 electron.app.setPath('userData', config.user_data_dir);
 electron.app.setPath('sessionData', path.join(config.user_data_dir, 'session'));
 electron.app.setPath('logs', config.logs_dir);
-saveDiag(); // setPath 之后再落一次：诊断里的 userData/logs 字段此时才是实例值
+// wrapper 时刻的快照值固化（909 竞态实证）：产品码起跑后会把 userData 追加 instance-N
+// 后缀，guard 注册（session-created / ready 都在主代码之后异步发生）每次 saveDiag 都
+// 整份重写 diag——若这里实时 getPath，晚写就把后缀值刷进快照，launch 核对读到即误报
+// USERDATA_NOT_ISOLATED。快照只取一次，此后所有 saveDiag（含 guard 注册路径）只换
+// open_external_guard 节，绝不再实时 getPath。
+const baseDiag = { homedir: os.homedir(), app_home: electron.app.getPath('home'), user_data: electron.app.getPath('userData'), logs: electron.app.getPath('logs'), dialog_hooked, message_box_hooked };
+const saveDiag = () => {
+  try { fs.writeFileSync(config.diag_file, JSON.stringify({ ...baseDiag, open_external_guard: guardDiag }, null, 2), { mode: 0o600 }); } catch {}
+};
+saveDiag();
 if (crypto.createHash('sha256').update(fs.readFileSync(config.main_bundle)).digest('hex') !== config.main_sha256) { electron.app.exit(1); throw new Error('main bundle drift'); }
 require(config.main_bundle);
 `
