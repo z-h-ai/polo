@@ -111,8 +111,9 @@ const MAX_SKIP_BACKFILL = 10
 /** POO-527 (LEGACY-01): how often ONE definition's legacy label-name trigger
  * may be repair-attempted per process. Every attempt counts — including
  * 'unresolvable' — so a vanished label is not probed on every 60 s refresh
- * forever, and a 'repaired' outcome closes the ledger entry (the def then
- * carries the id and needs no further probing). */
+ * forever; a 'repaired' outcome and the already-an-id 'skipped' (the dep
+ * settles it via markTriggerRepairSettled) close the ledger entry (the def
+ * then carries the id and needs no further probing). */
 const MAX_TRIGGER_REPAIR_ATTEMPTS = 3
 
 interface LocalWallParts {
@@ -274,13 +275,15 @@ export interface ProjectAutomationSchedulerDeps {
    * trigger stores a spoken label NAME (pre-v0.97.1 data) instead of the id
    * the trigger comparison matches against — such a task could never fire.
    * Called at most once per def per refresh (each defId is attempted at most
-   * MAX_TRIGGER_REPAIR_ATTEMPTS times per process, a 'repaired' outcome
-   * closes the ledger); the SessionManager resolves the ref against the
-   * workspace label config and rewrites the stored trigger via the admin
-   * update. Outcomes:
+   * MAX_TRIGGER_REPAIR_ATTEMPTS times per process; a 'repaired' outcome and
+   * the already-an-id 'skipped' — the dep settles that itself via
+   * markTriggerRepairSettled — close the ledger); the SessionManager
+   * resolves the ref against the workspace label config and rewrites the
+   * stored trigger via the admin update. Outcomes:
    * - 'repaired'     — the stored ref now points at the label id;
    * - 'unresolvable' — the label is gone (or the write failed); def kept;
-   * - 'skipped'      — nothing to do (already an id, or nothing to judge with).
+   * - 'skipped'      — nothing to do (already an id → ledger closed, or no
+   *                    workspace yet → still retryable).
    * A throw counts like 'unresolvable' and never breaks the refresh. Absent
    * (tests / hosts without the seam) skips the repair entirely. */
   repairTriggerLabelRef?(def: ProjectAutomationWithRecords): Promise<'repaired' | 'unresolvable' | 'skipped'>
@@ -336,8 +339,9 @@ export class ProjectAutomationScheduler {
   private readonly pending = new Map<string, PendingRun>()
   /** POO-527 (LEGACY-01): per-defId repair-attempt ledger (in-process). Every
    * repairTriggerLabelRef call counts (unresolvable included) toward
-   * MAX_TRIGGER_REPAIR_ATTEMPTS, and a 'repaired' outcome fills the ledger —
-   * the 60 s refresh never repeats a hit past that. */
+   * MAX_TRIGGER_REPAIR_ATTEMPTS, and a 'repaired' outcome — or the
+   * already-an-id 'skipped' the dep settles via markTriggerRepairSettled —
+   * fills the ledger: the 60 s refresh never repeats a hit past that. */
   private readonly triggerRepairAttempts = new Map<string, number>()
   private readonly retryTimers = new Set<ReturnType<typeof setTimeout>>()
   /** POO-499: tasks whose consecutive-failures pause already rang the bell —
@@ -701,9 +705,15 @@ export class ProjectAutomationScheduler {
   private async repairLegacyTriggerLabelRefs(): Promise<void> {
     const repair = this.deps.repairTriggerLabelRef
     if (!repair) return
+    const accountId = this.deps.getAccountId()
     for (const cached of [...this.definitions.values()]) {
       const def = cached.automation
       if (def.kind !== 'triggered' || def.trigger?.event !== 'labelAdd' || !def.trigger.labelId) continue
+      // Creator-scoped, the same rule as the tick/catchUp paths: the repair
+      // rewrites a trigger through the admin API, and this process only
+      // self-heals definitions its own account created — never another
+      // member's cached definition.
+      if (def.createdByAccountId !== accountId) continue
       const attempts = this.triggerRepairAttempts.get(def.id) ?? 0
       if (attempts >= MAX_TRIGGER_REPAIR_ATTEMPTS) continue
       // The ledger bumps BEFORE the call: a throw counts like 'unresolvable'.
@@ -1262,6 +1272,16 @@ export class ProjectAutomationScheduler {
     const full: ProjectAutomationWithRecords = { ...automation, recentRecords }
     this.definitions.set(full.id, { projectId: full.projectId, automation: full })
     if (full.pausedReason !== 'consecutiveFailures') this.pausedNotified.delete(full.id)
+  }
+
+  /** POO-527 (审查): fill ONE def's trigger-repair ledger — the repair dep
+   * settled it ('skipped' because the stored ref is ALREADY the configured
+   * id), so probing again would only repeat the host's synchronous
+   * label-config read on every refresh. Only the already-an-id skip settles:
+   * the no-runtime-workspace 'skipped' must stay retryable, so a definition
+   * probed before any workspace opened still heals once one exists. */
+  markTriggerRepairSettled(defId: string): void {
+    this.triggerRepairAttempts.set(defId, MAX_TRIGGER_REPAIR_ATTEMPTS)
   }
 
   private async writeFailure(

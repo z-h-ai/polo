@@ -4660,8 +4660,10 @@ export class SessionManager implements ISessionManager {
    * Outcomes the scheduler's attempt ledger consumes:
    * - 'repaired'     — the stored ref now points at the label id;
    * - 'unresolvable' — the label is gone / the write failed → nothing written;
-   * - 'skipped'      — nothing to do (already the configured id, no runtime
-   *                    workspace, or the def is not a labelAdd trigger).
+   * - 'skipped'      — nothing to do: already the configured id (the ledger
+   *                    is settled via markTriggerRepairSettled — re-probing
+   *                    would only repeat a synchronous read), no runtime
+   *                    workspace (still retryable), or not a labelAdd trigger.
    */
   private async repairTriggerLabelRef(
     def: import('@polo-ai/shared/admin/project-automations-contract').ProjectAutomationWithRecords,
@@ -4672,12 +4674,24 @@ export class SessionManager implements ISessionManager {
     if (!workspace) return 'skipped'
     const resolved = resolveTriggerLabel(trigger.labelId, loadLabelConfig(workspace.rootPath).labels)
     if (!resolved.ok) {
-      sessionLog.warn(`[ProjectAutomations] trigger label repair unresolvable for ${def.id}: ${resolved.error}`)
+      // The resolver's error is MODEL-facing copy — its no-match variant ends
+      // with the whole available-label roster (up to 30 names) so the model
+      // can retry. The op log keeps one short reason line; the full copy
+      // goes to debug.
+      sessionLog.warn(`[ProjectAutomations] trigger label repair unresolvable for ${def.id}: 标签引用「${trigger.labelId}」解析不到可用的标签`)
+      sessionLog.debug(`[ProjectAutomations] trigger label repair unresolvable for ${def.id}: ${resolved.error}`)
       return 'unresolvable'
     }
     // Already the configured id (resolveTriggerLabel matched by id) — nothing
-    // to heal; the def stays as-is.
-    if (resolved.labelId === trigger.labelId) return 'skipped'
+    // to heal. Settle the scheduler's ledger BEFORE returning: every re-probe
+    // costs a synchronous label-config read in this process, and this def can
+    // never change its verdict. (The no-workspace 'skipped' below stays
+    // retryable — a def probed before any workspace opened must still heal
+    // once one exists.)
+    if (resolved.labelId === trigger.labelId) {
+      this.projectAutomationScheduler?.markTriggerRepairSettled(def.id)
+      return 'skipped'
+    }
     const input: import('@polo-ai/shared/admin/project-automations-contract').UpdateProjectAutomationInput = {
       trigger: { event: 'labelAdd', labelId: resolved.labelId },
     }

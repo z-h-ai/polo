@@ -43,6 +43,7 @@ import type { ProjectAutomationWithRecords } from '@polo-ai/shared/admin/project
  */
 
 const ACCOUNT = 'account-a'
+const OTHER = 'account-b'
 const SPACE_ID = 'space-ent'
 const WORKSPACE_ID = 'ws_repair'
 const DEF_ID = '22222222-2222-4222-8222-222222222222'
@@ -174,6 +175,31 @@ describe('POO-527 scheduler repair: legacy label-name triggers self-heal on refr
     expect(updateCalls).toHaveLength(0)
     // The cache keeps the untouched definition.
     expect(cachedTriggerLabelId()).toBe(configuredId)
+    // POO-527 (审查封账): the already-an-id 'skipped' settles the ledger —
+    // the FIRST refresh probed once, and from the second refresh on the
+    // repair dep is never called again (each probe costs the host a
+    // synchronous label-config read).
+    expect(repairCalls).toBe(1)
+    await refresh()
+    expect(repairCalls).toBe(1)
+    expect(updateCalls).toHaveLength(0)
+  })
+
+  // POO-527 (审查越权写): the self-heal rewrites a trigger through the admin
+  // API — creator-scoped exactly like the tick/catchUp paths. A definition
+  // another member created is NEVER repaired by this process, not even
+  // probed.
+  it('another member\'s labelAdd task gets zero repair calls and zero admin writes', async () => {
+    listed = [makeAutomation({ createdByAccountId: OTHER })] // trigger.labelId = '已完成' (the NAME)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    await refresh()
+    await refresh()
+    await refresh()
+
+    expect(repairCalls).toBe(0)
+    expect(updateCalls).toHaveLength(0)
+    // The other member's stored ref stays untouched (no silent rewrite).
+    expect(cachedTriggerLabelId()).toBe('已完成')
   })
 
   it('an unresolvable name (label gone) writes NOTHING and the attempts cap at 3 per process', async () => {
