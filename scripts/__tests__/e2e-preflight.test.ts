@@ -17,6 +17,7 @@ import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   CONNECTOR_IDENTITIES_DIR_ENV,
+  defaultCliRunner,
   defaultRunner,
   inspectBuildFreshness,
   inspectConnectorIdentity,
@@ -899,6 +900,11 @@ describe('POO-494 e2e-preflight', () => {
     'DECOY-STATUS-STDERR-8d2',
     'DECOY-KEEPALIVE-STDOUT-9f3',
     'DECOY-KEEPALIVE-STDERR-2b7',
+    'DECOY-TOKEN-STATUS-5a',
+    'DECOY-REFRESH-ISO-2k',
+    'DECOY-EXPIRES-ISO-7m',
+    'DECOY-VERSION-X9',
+    'DECOY-INTERNAL-3d',
   ]
 
   const HOUR = 3600_000
@@ -906,7 +912,12 @@ describe('POO-494 e2e-preflight', () => {
   const iso = (offsetMs: number): string => new Date(Date.now() + offsetMs).toISOString()
 
   /** 真实 `lark-cli auth status --json` 的 stdout 形状（已脱敏），夹带诱饵字段。 */
-  function statusJson(tokenStatus: 'valid' | 'needs_refresh', refreshIso: string, expiresIso: string): string {
+  function statusJson(
+    tokenStatus: 'valid' | 'needs_refresh',
+    refreshIso: string,
+    expiresIso: string,
+    userOverrides: Record<string, unknown> = {},
+  ): string {
     return JSON.stringify({
       appId: 'cli_xxx',
       identities: {
@@ -918,7 +929,20 @@ describe('POO-494 e2e-preflight', () => {
           expiresAt: expiresIso,
           refreshExpiresAt: refreshIso,
           grantedAt: '2026-12-23T09:21:17-08:00',
+          ...userOverrides,
         },
+      },
+      identity: 'user',
+      decoyField: 'DECOY-STATUS-BODY-4c1',
+    })
+  }
+
+  /** 旧版工具读不懂新版凭据时 identities.user 的形状（真机 1.0.98 对 1.0.101 实测，已脱敏）。 */
+  function missingStatusJson(): string {
+    return JSON.stringify({
+      appId: 'cli_xxx',
+      identities: {
+        user: { status: 'missing', available: false },
       },
       identity: 'user',
       decoyField: 'DECOY-STATUS-BODY-4c1',
@@ -941,19 +965,38 @@ describe('POO-494 e2e-preflight', () => {
   }
 
   /**
-   * 假 lark-cli：shell 脚本 + 状态文件。`auth status --json` 读状态文件；
-   * `drive +search` 把 <state>.next 覆盖到 <state>（模拟滚动刷新），stdout/stderr 都带诱饵串。
+   * 假 lark-cli：shell 脚本 + 状态文件。`auth status --json` 读状态文件（<state>.mode
+   * 可注入失败模式：exit-nonzero / garbage / empty）；`--version` 回 FAKE_LARK_VERSION；
+   * `drive +search` 把 <state>.next 覆盖到 <state>（模拟滚动刷新），stdout/stderr 都带诱饵串，
+   * FAKE_LARK_DRIVE_EXIT / FAKE_LARK_KEEPALIVE_STDOUT 可注入保活失败形态。
    */
   const FAKE_LARK_CLI_SOURCE = `#!/bin/sh
 STATE="$FAKE_LARK_STATE"
+if [ "$1" = "--version" ]; then
+  echo "$FAKE_LARK_VERSION"
+  exit 0
+fi
 if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
   echo "DECOY-STATUS-STDERR-8d2" >&2
+  if [ -f "$STATE.mode" ]; then
+    MODE=$(cat "$STATE.mode")
+    case "$MODE" in
+      exit-nonzero) exit "$FAKE_LARK_STATUS_EXIT" ;;
+      garbage) printf 'STATUS-OUTPUT-GARBAGE {{ not-json'; exit 0 ;;
+      empty) exit 0 ;;
+    esac
+  fi
   cat "$STATE"
   exit 0
 fi
 if [ "$1" = "drive" ]; then
+  if [ -n "$FAKE_LARK_DRIVE_EXIT" ]; then exit "$FAKE_LARK_DRIVE_EXIT"; fi
   cp "$STATE.next" "$STATE"
-  echo '{"decoy":"DECOY-KEEPALIVE-STDOUT-9f3","items":[]}'
+  OUT="$FAKE_LARK_KEEPALIVE_STDOUT"
+  if [ -z "$OUT" ]; then
+    OUT='{"decoy":"DECOY-KEEPALIVE-STDOUT-9f3","items":[]}'
+  fi
+  echo "$OUT"
   echo "DECOY-KEEPALIVE-STDERR-2b7" >&2
   exit 0
 fi
@@ -962,8 +1005,19 @@ exit 3
 
   interface CliCall { cmd: string[]; env: Record<string, string>; timeoutMs: number }
 
+  interface FakeCliOptions {
+    /** `--version` 的输出（只允许版本串形态的值才有意义；诱饵值用于卫生断言） */
+    version?: string
+    /** 状态查询模式 exit-nonzero 时的退出码 */
+    statusExit?: string
+    /** 保活调用（drive …）的退出码 */
+    driveExit?: string
+    /** 保活调用的 stdout 覆盖（如 {"ok":false} 信封） */
+    keepaliveStdout?: string
+  }
+
   /** 真 spawnSync 跑假脚本（脚本从状态文件取状态），调用序列与环境留断言用。 */
-  function makeFakeCli(root: string): { cliPath: string; stateFile: string; runner: CliRunner; calls: CliCall[] } {
+  function makeFakeCli(root: string, options: FakeCliOptions = {}): { cliPath: string; stateFile: string; runner: CliRunner; calls: CliCall[] } {
     const cliPath = join(root, 'fake-lark-cli.sh')
     writeFileSync(cliPath, FAKE_LARK_CLI_SOURCE, { mode: 0o755 })
     const stateFile = join(root, 'lark-state.json')
@@ -971,10 +1025,19 @@ exit 3
     const runner: CliRunner = (cmd, env, timeoutMs) => {
       calls.push({ cmd, env, timeoutMs })
       const res = spawnSync(cmd[0], cmd.slice(1), {
-        env: { ...env, FAKE_LARK_STATE: stateFile },
+        env: {
+          ...env,
+          FAKE_LARK_STATE: stateFile,
+          FAKE_LARK_VERSION: options.version ?? '1.0.101',
+          ...(options.statusExit !== undefined ? { FAKE_LARK_STATUS_EXIT: options.statusExit } : {}),
+          ...(options.driveExit !== undefined ? { FAKE_LARK_DRIVE_EXIT: options.driveExit } : {}),
+          ...(options.keepaliveStdout !== undefined ? { FAKE_LARK_KEEPALIVE_STDOUT: options.keepaliveStdout } : {}),
+        },
         encoding: 'utf8',
         timeout: timeoutMs,
       })
+      // 与生产 defaultCliRunner 同规：spawnSync 出错（EACCES/超时 kill）时退出码按 null 交付。
+      if (res.error) return { exitCode: null, stdout: '', stderrTail: String(res.error) }
       return { exitCode: res.status, stdout: res.stdout ?? '', stderrTail: (res.stderr ?? '').trim() }
     }
     return { cliPath, stateFile, runner, calls }
@@ -989,12 +1052,12 @@ exit 3
       )
     })
 
-    it('CI-01 令牌有效：只查一次状态不发起保活（随包 lark-cli 优先），detail 带有效期限且不透传原文', () => {
+    it('CI-01 令牌有效：只查一次状态不发起保活（随包 lark-cli 按驱动同款规则解析），detail 带有效期限且不透传原文', () => {
       const root = tempRoot('ci01')
       const { identitiesRoot, identityDir } = makeIdentityFixture(root)
       const { stateFile, runner, calls } = makeFakeCli(root)
-      // 随包形态：<worktree>/apps/electron/resources/bin/darwin-<arch>/lark-cli（存在即入选，本测试不真执行产品 CLI）
-      const archDir = process.arch === 'arm64' ? 'darwin-arm64' : 'darwin-x64'
+      // 随包形态：<worktree>/apps/electron/resources/bin/<platform>-<arch>/lark-cli（存在即入选，本测试不真执行产品 CLI）
+      const archDir = `${process.platform}-${process.arch}`
       const bundled = join(root, 'apps', 'electron', 'resources', 'bin', archDir, 'lark-cli')
       mkdirSync(join(root, 'apps', 'electron', 'resources', 'bin', archDir), { recursive: true })
       writeFileSync(bundled, FAKE_LARK_CLI_SOURCE, { mode: 0o755 })
@@ -1007,7 +1070,7 @@ exit 3
       expect(inspection.detail).toContain('刷新凭据有效至')
       expect(inspection.detail).toContain(refreshIso)
       expect(calls).toHaveLength(1) // 令牌有效不联网、不发起保活
-      expect(calls[0]?.cmd[0]).toBe(bundled) // 随包优先于 PATH
+      expect(calls[0]?.cmd[0]).toBe(bundled) // 随包候选路径入选
       expect(calls[0]?.cmd.slice(1)).toEqual(['auth', 'status', '--json'])
       expect(calls[0]?.timeoutMs).toBe(30_000)
       expect(calls[0]?.env.HOME).toBe(identityDir)
@@ -1015,7 +1078,7 @@ exit 3
       for (const decoy of DECOYS) expect(inspection.detail).not.toContain(decoy)
     })
 
-    it('CI-02 快过期 → 保活调用后复检变 valid：autofixed，detail 带新的 refreshExpiresAt', () => {
+    it('CI-02 快过期 → 保活调用后复检变 valid：autofixed，调用显式带 --as user（审查 P1-1）', () => {
       const root = tempRoot('ci02')
       const { identitiesRoot, identityDir } = makeIdentityFixture(root)
       const { cliPath, stateFile, runner, calls } = makeFakeCli(root)
@@ -1039,7 +1102,8 @@ exit 3
       expect(keepaliveArgs[1]).toBe('+search')
       expect(keepaliveArgs[2]).toBe('--query')
       expect((keepaliveArgs[3] ?? '').length).toBeGreaterThan(0) // 随机无意义词
-      expect(keepaliveArgs.slice(4)).toEqual(['--page-size', '1'])
+      // 审查 P1-1：刷新只发生在 user 调用上（产品 feishu-driver.ts 同款），--as user 必须显式带上。
+      expect(keepaliveArgs.slice(4)).toEqual(['--as', 'user', '--page-size', '1'])
       expect(calls[1]?.timeoutMs).toBe(60_000)
       expect(calls[2]?.cmd.slice(1)).toEqual(['auth', 'status', '--json'])
       for (const call of calls) expect(call.env.HOME).toBe(identityDir)
@@ -1065,7 +1129,7 @@ exit 3
       for (const decoy of DECOYS) expect(inspection.detail).not.toContain(decoy)
     })
 
-    it('CI-04 无夹具 / 无可识别身份 → pass 跳过；其他平台点名未支持保活；找不到 CLI 也不阻塞', () => {
+    it('CI-04 无夹具 / 无可识别身份 → pass 跳过；其他平台点名未支持保活；随包 CLI 未安装 → pass 写明路径并劝阻 PATH', () => {
       const root = tempRoot('ci04')
       const missing = inspectConnectorIdentity({ identitiesDir: join(root, 'no-such') })
       expect(missing.status).toBe('pass')
@@ -1084,11 +1148,13 @@ exit 3
       expect(other.status).toBe('pass')
       expect(other.detail).toContain('dingtalk 未支持保活')
 
-      // feishu 身份在但 CLI 找不到 → pass 不阻塞
+      // feishu 身份在但随包 CLI 未安装 → pass，写明候选路径，明确劝阻 PATH 版本（审查 P2-1）
       const { identitiesRoot } = makeIdentityFixture(root)
       const noCli = inspectConnectorIdentity({ identitiesDir: identitiesRoot, cliPath: null })
       expect(noCli.status).toBe('pass')
-      expect(noCli.detail).toContain('找不到 lark-cli')
+      expect(noCli.detail).toContain('未安装')
+      expect(noCli.detail).toContain('不要改用 PATH')
+      expect(noCli.detail).toContain('版本不一致会读不懂夹具')
       expect(noCli.detail).toContain('未保活')
     })
 
@@ -1111,6 +1177,241 @@ exit 3
       expect(item?.status).toBe('autofixed')
       expect(item?.detail).toContain('已自动保活')
       expect(report.items).toHaveLength(7)
+      expect(report.exitCode).toBe(0)
+      expect(report.summaryLine).toContain('总结论=green')
+    })
+
+    it('CI-06 defaultCliRunner（生产跑器）直测：成功拿到退出码与 stdout，超时命令退出码为 null', () => {
+      const root = tempRoot('ci06-default-runner')
+      const ok = defaultCliRunner(['/bin/sh', '-c', 'echo runner-ok'], {}, 10_000)
+      expect(ok.exitCode).toBe(0)
+      expect(ok.stdout.trim()).toBe('runner-ok')
+      const slow = join(root, 'slow.sh')
+      writeFileSync(slow, '#!/bin/sh\nsleep 5\n', { mode: 0o755 })
+      const timedOut = defaultCliRunner([slow], {}, 400)
+      expect(timedOut.exitCode).toBeNull()
+    })
+
+    it('CI-07 工具缺失时不使用 PATH 上的工具（PATH 前的假 CLI 不被触发），结果 pass 带「未安装」', () => {
+      const root = tempRoot('ci07')
+      const { identitiesRoot } = makeIdentityFixture(root)
+      // PATH 前面放一个会留痕迹的假 lark-cli：若解析回落 PATH，它会写出 marker。
+      const pathDir = join(root, 'path-fake')
+      mkdirSync(pathDir, { recursive: true, mode: 0o700 })
+      const marker = join(root, 'path-fake-invoked.marker')
+      writeFileSync(join(pathDir, 'lark-cli'), `#!/bin/sh\ntouch "$1"\n`, { mode: 0o755 })
+      const savedPath = process.env.PATH
+      const savedResourcesBase = process.env.POLO_AI_RESOURCES_BASE
+      process.env.PATH = `${pathDir}:${savedPath ?? ''}`
+      delete process.env.POLO_AI_RESOURCES_BASE
+      try {
+        // worktree 里没有随包 CLI：解析应停在候选路径判「未安装」，绝不执行 PATH 上的假工具。
+        const inspection = inspectConnectorIdentity({
+          identitiesDir: identitiesRoot,
+          worktree: join(root, 'wt-without-cli'),
+          cliRunner: makeFakeCli(root).runner,
+        })
+        expect(inspection.status).toBe('pass')
+        expect(inspection.detail).toContain('未安装')
+        expect(inspection.detail).toContain('不要改用 PATH')
+        expect(existsSync(marker)).toBe(false)
+        expect(inspection.notes.join('\n')).not.toContain(pathDir + '/lark-cli')
+      } finally {
+        if (savedPath === undefined) delete process.env.PATH
+        else process.env.PATH = savedPath
+        if (savedResourcesBase === undefined) delete process.env.POLO_AI_RESOURCES_BASE
+        else process.env.POLO_AI_RESOURCES_BASE = savedResourcesBase
+      }
+    })
+
+    it('CI-08 读不出按原因分流四态（审查 P1-2）：超时/无法执行、退出码非 0、输出无法解析、工具读不出身份——都不误导重新授权', () => {
+      // a) 退出码 null（无法执行：cli 文件不带执行位 → spawnSync EACCES）
+      const rootA = tempRoot('ci08a')
+      const { identitiesRoot: irA } = makeIdentityFixture(rootA)
+      const cliA = join(rootA, 'not-executable-lark-cli')
+      writeFileSync(cliA, '#!/bin/sh\necho should-not-run\n') // 0644，不可执行
+      const a = inspectConnectorIdentity({ identitiesDir: irA, cliPath: cliA, cliRunner: makeFakeCli(rootA).runner })
+      expect(a.status).toBe('pass')
+      expect(a.detail).toContain('保活检查未完成（工具超时或无法执行）')
+      expect(a.detail).not.toContain('重新真实授权')
+
+      // b) 退出码非 0 → 「状态查询退出码 7」
+      const rootB = tempRoot('ci08b')
+      const { identitiesRoot: irB } = makeIdentityFixture(rootB)
+      const fakeB = makeFakeCli(rootB, { statusExit: '7' })
+      writeFileSync(`${fakeB.stateFile}.mode`, 'exit-nonzero')
+      const b = inspectConnectorIdentity({ identitiesDir: irB, cliPath: fakeB.cliPath, cliRunner: fakeB.runner })
+      expect(b.status).toBe('pass')
+      expect(b.detail).toContain('状态查询退出码 7')
+      expect(b.detail).not.toContain('重新真实授权')
+
+      // c) 输出无法解析（退出 0 但 stdout 不是 JSON）
+      const rootC = tempRoot('ci08c')
+      const { identitiesRoot: irC } = makeIdentityFixture(rootC)
+      const fakeC = makeFakeCli(rootC)
+      writeFileSync(`${fakeC.stateFile}.mode`, 'garbage')
+      const c = inspectConnectorIdentity({ identitiesDir: irC, cliPath: fakeC.cliPath, cliRunner: fakeC.runner })
+      expect(c.status).toBe('pass')
+      expect(c.detail).toContain('状态查询输出无法解析')
+      expect(c.detail).not.toContain('重新真实授权')
+
+      // d) 目录里有凭据库（.lark-cli）而工具报 status:missing → 「工具读不出这份身份」+ 白名单版本串
+      const rootD = tempRoot('ci08d')
+      const { identitiesRoot: irD, identityDir } = makeIdentityFixture(rootD)
+      const fakeD = makeFakeCli(rootD, { version: '1.0.98' })
+      writeFileSync(fakeD.stateFile, missingStatusJson())
+      const d = inspectConnectorIdentity({ identitiesDir: irD, cliPath: fakeD.cliPath, cliRunner: fakeD.runner })
+      expect(d.status).toBe('pass')
+      expect(d.detail).toContain('工具读不出这份身份（多半是 lark-cli 版本与建立夹具时不一致）')
+      expect(d.detail).toContain('工具版本 1.0.98')
+      expect(d.detail).not.toContain('重新真实授权')
+      expect(d.notes.join('\n')).toContain('identity unreadable by cli (version 1.0.98)')
+      // 真跑过 --version 探针
+      expect(fakeD.calls.some((call) => call.cmd.slice(1)[0] === '--version')).toBe(true)
+      expect(existsSync(join(identityDir, '.lark-cli'))).toBe(true)
+    })
+
+    it('CI-09 版本串卫生：--version 输出不是 1.0.101 形态时一律不带出（审查 P1-2/P2-2）', () => {
+      const root = tempRoot('ci09')
+      const { identitiesRoot } = makeIdentityFixture(root)
+      const fake = makeFakeCli(root, { version: '1.0.98-beta DECOY-VERSION-X9' })
+      writeFileSync(fake.stateFile, missingStatusJson())
+      const inspection = inspectConnectorIdentity({ identitiesDir: identitiesRoot, cliPath: fake.cliPath, cliRunner: fake.runner })
+      expect(inspection.detail).toContain('工具读不出这份身份')
+      expect(inspection.detail).not.toContain('工具版本')
+      expect(inspection.detail).not.toContain('1.0.98-beta')
+      expect(inspection.detail).not.toContain('DECOY-VERSION-X9')
+      expect(inspection.notes.join('\n')).not.toContain('DECOY-VERSION-X9')
+    })
+
+    it('CI-10 保活调用失败三态（审查 P2-1/P2-3）：退出非 0、退出 0 但 ok:false、复检仍 needs_refresh → 「未能保活」不误导', () => {
+      // a) 保活调用退出非 0 → 保活调用未成功，且不再复检
+      const rootA = tempRoot('ci10a')
+      const { identitiesRoot: irA } = makeIdentityFixture(rootA)
+      const fakeA = makeFakeCli(rootA, { driveExit: '5' })
+      writeFileSync(fakeA.stateFile, statusJson('needs_refresh', iso(1 * DAY), iso(-HOUR)))
+      const a = inspectConnectorIdentity({ identitiesDir: irA, cliPath: fakeA.cliPath, cliRunner: fakeA.runner })
+      expect(a.status).toBe('pass')
+      expect(a.detail).toContain('未能保活（保活调用未成功）')
+      expect(a.detail).not.toContain('重新真实授权')
+      expect(fakeA.calls).toHaveLength(2) // 状态 + 保活；无复检
+
+      // b) 保活调用退出 0 但信封 ok:false（真工具被拒形态）→ 同样按未成功
+      const rootB = tempRoot('ci10b')
+      const { identitiesRoot: irB } = makeIdentityFixture(rootB)
+      const fakeB = makeFakeCli(rootB, { keepaliveStdout: '{"ok":false,"decoy":"DECOY-KEEPALIVE-STDOUT-9f3"}' })
+      writeFileSync(fakeB.stateFile, statusJson('needs_refresh', iso(1 * DAY), iso(-HOUR)))
+      const b = inspectConnectorIdentity({ identitiesDir: irB, cliPath: fakeB.cliPath, cliRunner: fakeB.runner })
+      expect(b.status).toBe('pass')
+      expect(b.detail).toContain('未能保活（保活调用未成功）')
+      expect(b.detail).not.toContain('重新真实授权')
+      expect(b.notes.join('\n')).toContain('keepalive envelope: ok=false')
+      expect(fakeB.calls).toHaveLength(2)
+
+      // c) 保活退出 0 且信封 ok:true，但复检仍是 needs_refresh → 保活后令牌仍未刷新
+      const rootC = tempRoot('ci10c')
+      const { identitiesRoot: irC } = makeIdentityFixture(rootC)
+      const fakeC = makeFakeCli(rootC)
+      const stillNeeds = statusJson('needs_refresh', iso(1 * DAY), iso(-HOUR))
+      writeFileSync(fakeC.stateFile, stillNeeds)
+      writeFileSync(`${fakeC.stateFile}.next`, stillNeeds) // 保活「成功」但状态没变
+      const c = inspectConnectorIdentity({ identitiesDir: irC, cliPath: fakeC.cliPath, cliRunner: fakeC.runner })
+      expect(c.status).toBe('pass')
+      expect(c.detail).toContain('未能保活（保活后令牌仍未刷新）')
+      expect(c.detail).not.toContain('重新真实授权')
+      expect(fakeC.calls).toHaveLength(3)
+    })
+
+    it('CI-11 注入 now 的过期边界：refreshExpiresAt 恰好等于现在按过期，晚 1 秒仍可保活', () => {
+      const now = new Date('2026-12-26T00:00:00.000Z')
+      // 边界：恰好等于 now → isFuture 严格大于 → 按过期 → 已失效，不保活
+      const rootA = tempRoot('ci11a')
+      const { identitiesRoot: irA } = makeIdentityFixture(rootA)
+      const fakeA = makeFakeCli(rootA)
+      writeFileSync(fakeA.stateFile, statusJson('needs_refresh', '2026-12-26T00:00:00.000Z', '2026-12-25T00:00:00.000Z'))
+      const a = inspectConnectorIdentity({ identitiesDir: irA, cliPath: fakeA.cliPath, cliRunner: fakeA.runner, now })
+      expect(a.status).toBe('pass')
+      expect(a.detail.startsWith('⚠️ 身份夹具已失效')).toBe(true)
+      expect(fakeA.calls).toHaveLength(1)
+
+      // +1 秒 → 未过期 → 发起保活 → 复检 valid → autofixed
+      const rootB = tempRoot('ci11b')
+      const { identitiesRoot: irB } = makeIdentityFixture(rootB)
+      const fakeB = makeFakeCli(rootB)
+      writeFileSync(fakeB.stateFile, statusJson('needs_refresh', '2026-12-26T00:00:01.000Z', '2026-12-25T00:00:00.000Z'))
+      writeFileSync(`${fakeB.stateFile}.next`, statusJson('valid', '2027-01-02T00:00:00.000Z', iso(2 * HOUR)))
+      const b = inspectConnectorIdentity({ identitiesDir: irB, cliPath: fakeB.cliPath, cliRunner: fakeB.runner, now })
+      expect(b.status).toBe('autofixed')
+      expect(b.detail).toContain('已自动保活')
+      expect(fakeB.calls).toHaveLength(3)
+    })
+
+    it('CI-12 身份目录识别：Library/Application Support/lark-cli 分支（无 .lark-cli 目录）', () => {
+      const root = tempRoot('ci12')
+      const identitiesRoot = join(root, 'connector-identities')
+      const identityDir = join(identitiesRoot, 'feishu', 'config', 'connectors', 'feishu-home', 'scope')
+      mkdirSync(join(identityDir, 'Library', 'Application Support', 'lark-cli'), { recursive: true, mode: 0o700 })
+      const fake = makeFakeCli(root)
+      const refreshIso = iso(5 * DAY)
+      writeFileSync(fake.stateFile, statusJson('valid', refreshIso, iso(2 * HOUR)))
+
+      const inspection = inspectConnectorIdentity({ identitiesDir: identitiesRoot, cliPath: fake.cliPath, cliRunner: fake.runner })
+
+      expect(inspection.status).toBe('pass')
+      expect(inspection.detail).toContain('刷新凭据有效至')
+      expect(inspection.detail).toContain(refreshIso)
+      expect(fake.calls).toHaveLength(1)
+      expect(fake.calls[0]?.env.HOME).toBe(identityDir)
+    })
+
+    it('CI-13 输出卫生加强（审查 P2-2）：tokenStatus / refreshExpiresAt / expiresAt 里的诱饵串不进 detail 也不进 notes', () => {
+      // a) 诱饵 tokenStatus + 诱饵时间字段：状态判读不了 → 「输出无法解析」，诱饵不出现在任何输出
+      const rootA = tempRoot('ci13a')
+      const { identitiesRoot: irA } = makeIdentityFixture(rootA)
+      const fakeA = makeFakeCli(rootA)
+      writeFileSync(
+        fakeA.stateFile,
+        statusJson('needs_refresh', 'DECOY-REFRESH-ISO-2k', 'DECOY-EXPIRES-ISO-7m', { tokenStatus: 'DECOY-TOKEN-STATUS-5a' }),
+      )
+      const a = inspectConnectorIdentity({ identitiesDir: irA, cliPath: fakeA.cliPath, cliRunner: fakeA.runner })
+      expect(a.status).toBe('pass')
+      expect(a.detail).toContain('状态查询输出无法解析')
+      expect(a.detail).not.toContain('重新真实授权')
+
+      // b) 令牌有效但时间字段是诱饵串 → 有效 + (未知)，诱饵不出现
+      const rootB = tempRoot('ci13b')
+      const { identitiesRoot: irB } = makeIdentityFixture(rootB)
+      const fakeB = makeFakeCli(rootB)
+      writeFileSync(fakeB.stateFile, statusJson('valid', 'DECOY-REFRESH-ISO-2k', 'DECOY-EXPIRES-ISO-7m'))
+      const b = inspectConnectorIdentity({ identitiesDir: irB, cliPath: fakeB.cliPath, cliRunner: fakeB.runner })
+      expect(b.status).toBe('pass')
+      expect(b.detail).toContain('刷新凭据有效至 (未知)')
+
+      for (const inspection of [a, b]) {
+        for (const decoy of DECOYS) {
+          expect(inspection.detail).not.toContain(decoy)
+          expect(inspection.notes.join('\n')).not.toContain(decoy)
+        }
+      }
+    })
+
+    it('CI-14 第 7 项兜底（审查 P3-6）：注入跑器抛错 → 该项 pass 带「内部错误」类名，整次预检不受拖累', async () => {
+      const root = tempRoot('ci14')
+      const worktree = makeGreenWorktree(root)
+      const { identitiesRoot } = makeIdentityFixture(root)
+      const report = await runPreflight({
+        ...baseOptions(root, worktree, root),
+        runner: stubRunner([], []),
+        connectorIdentitiesDir: identitiesRoot,
+        connectorCliPath: join(root, 'some-cli'),
+        connectorCliRunner: (): never => {
+          throw new TypeError('boom DECOY-INTERNAL-3d')
+        },
+      })
+      const item = report.items.find((entry) => entry.id === 'connector-identity')
+      expect(item?.status).toBe('pass')
+      expect(item?.detail).toContain('保活检查未完成（内部错误：TypeError）')
+      expect(item?.detail).not.toContain('DECOY-INTERNAL')
       expect(report.exitCode).toBe(0)
       expect(report.summaryLine).toContain('总结论=green')
     })

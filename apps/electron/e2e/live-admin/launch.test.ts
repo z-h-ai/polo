@@ -34,6 +34,7 @@ import {
 } from './launch.ts'
 import { resolveLoginProfile } from './login.ts'
 import { redactSecrets, sleep, type CdpSession } from './cdp.ts'
+import { CONNECTOR_IDENTITIES_DIR_ENV } from './connector-identity-paths.ts'
 
 const REPO_ROOT = join(import.meta.dir, '..', '..', '..', '..')
 
@@ -988,6 +989,43 @@ describe('launchIsolatedClient（程序化调用的用法校验）', () => {
       expect(error).toBeInstanceOf(LiveAdminError)
       expect((error as LiveAdminError).code).toBe('USAGE_ERROR')
       expect((error as LiveAdminError).exitCode).toBe(2)
+    }
+  })
+})
+
+describe('launchIsolatedClient --seed-connectors（POO-546 审查 P3-1：夹具缺失要在清空实例目录之前失败）', () => {
+  test('夹具根缺失 → SEED_CONNECTORS_MISSING（退出码 2），实例目录与标记文件原样保留', async () => {
+    const savedIdentities = process.env[CONNECTOR_IDENTITIES_DIR_ENV]
+    process.env[CONNECTOR_IDENTITIES_DIR_ENV] = '/nonexistent-poo546-f7-identities'
+    const base = mkdtempSync(join(homedir(), 'polo-live-admin-seedorder-'))
+    const repoRoot = mkdtempSync(join(tmpdir(), 'polo-live-admin-seedrepo-'))
+    try {
+      // 合成仓库根：走到播种预检只需要构建产物（resolveRepoRoot）与 Electron 可执行文件存在。
+      mkdirSync(join(repoRoot, 'apps', 'electron', 'dist'), { recursive: true, mode: 0o700 })
+      writeFileSync(join(repoRoot, 'apps', 'electron', 'dist', 'main.cjs'), 'console.log("main")\n', { mode: 0o644 })
+      mkdirSync(join(repoRoot, 'node_modules', 'electron', 'dist', 'Electron.app', 'Contents', 'MacOS'), { recursive: true, mode: 0o700 })
+      writeFileSync(join(repoRoot, 'node_modules', 'electron', 'dist', 'Electron.app', 'Contents', 'MacOS', 'Electron'), '#!/bin/sh\n', { mode: 0o755 })
+      const instanceRoot = join(base, 'acceptance')
+      const instanceDir = resolveInstanceDir(repoRoot, 913, instanceRoot)
+      mkdirSync(instanceDir, { recursive: true, mode: 0o700 })
+      // 标记文件：若实现在 rmSync 之后才发现夹具缺失，它会被整份抹掉。
+      writeFileSync(join(instanceDir, 'marker-before-rmsync.txt'), 'keep-me', { mode: 0o600 })
+      try {
+        await launchIsolatedClient({ fakeAdmin: true, seedConnectors: true, instance: 913, instanceRoot, repoRoot })
+        expect.unreachable()
+      } catch (error) {
+        expect(error).toBeInstanceOf(LiveAdminError)
+        expect((error as LiveAdminError).code).toBe('SEED_CONNECTORS_MISSING')
+        expect((error as LiveAdminError).exitCode).toBe(2)
+      }
+      // 关键断言：失败发生在 rmSync 之前，实例目录与标记文件原样保留。
+      expect(existsSync(instanceDir)).toBe(true)
+      expect(readFileSync(join(instanceDir, 'marker-before-rmsync.txt'), 'utf8')).toBe('keep-me')
+    } finally {
+      if (savedIdentities === undefined) delete process.env[CONNECTOR_IDENTITIES_DIR_ENV]
+      else process.env[CONNECTOR_IDENTITIES_DIR_ENV] = savedIdentities
+      rmSync(base, { recursive: true, force: true })
+      rmSync(repoRoot, { recursive: true, force: true })
     }
   })
 })

@@ -5,37 +5,33 @@
 // `<账号>::<空间>::<平台>` 的 URL 编码，`::` 写成 `%3A%3A`）。
 // 启动器每次启动先 rmSync 整个实例目录再重建（launchIsolatedClient 第 4 步），
 // 所以播种必须由启动器在重建之后、拉起任何进程（假服务、客户端）之前完成。
-// 访问令牌 2 小时过期、刷新凭据 7 天滚动（7 天内刷新一次就永不重新扫码）；
-// 预检第 7 项（scripts/e2e-preflight.ts）负责过期前的自动保活。
+// 访问令牌 2 小时过期、刷新凭据 7 天滚动；实例里播种的是副本，副本自己刷新后
+// 可能与夹具分叉，长时间运行后以实例为准重新采集；过期前的自动保活由预检
+// 第 7 项（scripts/e2e-preflight.ts）负责。
 //
-// 本模块与 launch.ts 是双向引用：launch.ts 在启动链里调用 seedConnectorIdentities，
-// 这里复用它的 LiveAdminError（只在函数体内使用，模块求值期不触碰）。
+// POO-546 审查修复（P3-5）：本模块不再反向引用 launch.ts——LiveAdminError 从
+// live-admin-error.ts 引入；夹具根解析从 connector-identity-paths.ts 引入并
+// 原样再导出（既有导入方不变）。
 
 import {
   chmodSync,
   copyFileSync,
   existsSync,
   mkdirSync,
+  readFileSync,
   readdirSync,
   readlinkSync,
   rmSync,
   statSync,
   symlinkSync,
+  writeFileSync,
 } from 'node:fs'
-import { homedir } from 'node:os'
-import { join, resolve } from 'node:path'
-import { LiveAdminError } from './launch.ts'
+import { join } from 'node:path'
+import { LiveAdminError } from './live-admin-error.ts'
+import { CONNECTOR_IDENTITIES_DIR_ENV, resolveConnectorIdentitiesDir } from './connector-identity-paths.ts'
 
-/** 夹具根目录的环境变量覆盖（预检第 7 项 scripts/e2e-preflight.ts 用同名同义规则解析）。 */
-export const CONNECTOR_IDENTITIES_DIR_ENV = 'POLO_ACCEPTANCE_CONNECTOR_IDENTITIES_DIR'
-
-/** 夹具根目录：环境变量优先，缺省 ~/.polo-acceptance/connector-identities。 */
-export function resolveConnectorIdentitiesDir(
-  env: Record<string, string | undefined> = process.env as Record<string, string | undefined>,
-): string {
-  const raw = env[CONNECTOR_IDENTITIES_DIR_ENV]?.trim()
-  return raw ? resolve(raw) : join(homedir(), '.polo-acceptance', 'connector-identities')
-}
+// 夹具根解析的唯一出处是 connector-identity-paths.ts；这里原样再导出保持既有导入方不变。
+export { CONNECTOR_IDENTITIES_DIR_ENV, resolveConnectorIdentitiesDir }
 
 export interface SeedConnectorIdentitiesInput {
   instanceDir: string
@@ -46,13 +42,11 @@ const SEED_HINT =
   '先对验收实例做一次真实授权（连接飞书），再把实例 config/connectors/ 下的账号记录与 feishu-home/<作用域目录> 采集进夹具目录（保持 <平台>/config/connectors/ 结构），之后启动加 --seed-connectors 即可免扫码。'
 
 /**
- * 把夹具播种进实例：<identitiesDir>/<平台>/config/connectors 的内容逐平台合并拷入
- * <instanceDir>/config/connectors/（递归、目录一律 0700、文件保留源权限、软链不跟随——
- * 原样复制链接本身）。目标已有时合并不清空。返回播种的平台名（按字典序）。
- * 夹具目录不存在或没有任何平台的 config/connectors 时抛 SEED_CONNECTORS_MISSING（退出码 2）：
- * 宁可明确失败，不静默退化成「未播种还继续跑」。
+ * 播种前的存在性预检（审查 P3-1）：夹具根存在，且至少一个平台带 config/connectors。
+ * 返回可播种的平台名（字典序）；不满足就抛 SEED_CONNECTORS_MISSING（退出码 2）。
+ * launch.ts 在清空实例目录之前调用它——夹具缺失时实例目录原样保留，不被 rmSync 抹掉。
  */
-export function seedConnectorIdentities({ instanceDir, identitiesDir }: SeedConnectorIdentitiesInput): string[] {
+export function assertSeedableIdentities(identitiesDir: string): string[] {
   if (!existsSync(identitiesDir)) {
     throw new LiveAdminError(
       'SEED_CONNECTORS_MISSING',
@@ -61,16 +55,12 @@ export function seedConnectorIdentities({ instanceDir, identitiesDir }: SeedConn
       SEED_HINT,
     )
   }
-  const target = join(instanceDir, 'config', 'connectors')
-  const seeded: string[] = []
-  for (const entry of readdirSync(identitiesDir, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue
-    const connectorsDir = join(identitiesDir, entry.name, 'config', 'connectors')
-    if (!existsSync(connectorsDir)) continue
-    copyIdentityTree(connectorsDir, target)
-    seeded.push(entry.name)
-  }
-  if (seeded.length === 0) {
+  const platforms = readdirSync(identitiesDir, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name)
+    .filter((name) => existsSync(join(identitiesDir, name, 'config', 'connectors')))
+    .sort()
+  if (platforms.length === 0) {
     throw new LiveAdminError(
       'SEED_CONNECTORS_MISSING',
       `连接器身份夹具里没有任何平台带 config/connectors：${identitiesDir}`,
@@ -78,18 +68,183 @@ export function seedConnectorIdentities({ instanceDir, identitiesDir }: SeedConn
       SEED_HINT,
     )
   }
-  return seeded.sort()
+  return platforms
+}
+
+/** 账号记录文件名 → spaceId → connectorId → 行（连接实例）。 */
+type AccountRecordBuffer = Map<string, Map<string, Map<string, Record<string, unknown>>>>
+
+/**
+ * 把夹具播种进实例（POO-546；审查 P1-3/P3-3 修订）：
+ * - 身份目录（<平台>-home/ 等）逐平台递归拷入 <instanceDir>/config/connectors/，
+ *   目录一律 0700、文件保留源权限、软链不跟随——原样复制链接本身；每层跳过
+ *   locks/ 目录与 *.tmp.* 临时文件（审查 P3-2）。
+ * - 账号记录（顶层 *.json）按平台过滤：只取 connectorId === <平台> 的行（真机冒烟：
+ *   飞书夹具的记录里混着 wechat 行，全量拷会把「微信已连接」凭空带进实例）。
+ *   多个平台提供同名账号记录、或实例已有同名文件时，按 space + connectorId
+ *   做并集合并写进同一份文件，不后写覆盖先写、不清空既有行。
+ * 夹具目录不存在或没有任何平台的 config/connectors 时抛 SEED_CONNECTORS_MISSING
+ * （退出码 2）：宁可明确失败，不静默退化成「未播种还继续跑」。
+ * 返回播种的平台名（按字典序）。
+ */
+export function seedConnectorIdentities({ instanceDir, identitiesDir }: SeedConnectorIdentitiesInput): string[] {
+  const platforms = assertSeedableIdentities(identitiesDir)
+  const target = join(instanceDir, 'config', 'connectors')
+  const accountRecords: AccountRecordBuffer = new Map()
+  for (const platform of platforms) {
+    const connectorsDir = join(identitiesDir, platform, 'config', 'connectors')
+    for (const entry of readdirSync(connectorsDir, { withFileTypes: true })) {
+      if (isSkippedName(entry.name, entry.isDirectory())) continue
+      const from = join(connectorsDir, entry.name)
+      const to = join(target, entry.name)
+      if (entry.isDirectory()) {
+        copyIdentityTree(from, to)
+      } else if (entry.isSymbolicLink()) {
+        rmSync(to, { force: true })
+        symlinkSync(readlinkSync(from), to)
+      } else if (entry.isFile()) {
+        if (entry.name.endsWith('.json')) {
+          collectPlatformAccountRows(from, entry.name, platform, accountRecords)
+        } else {
+          copyFileSync(from, to)
+          chmodSync(to, statSync(from).mode & 0o777)
+        }
+      }
+    }
+  }
+  for (const [name, bySpace] of [...accountRecords].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+    writeMergedAccountRecord(target, name, bySpace)
+  }
+  return platforms
+}
+
+/** F8：拷贝跳过 locks/ 目录与 *.tmp.* 临时文件（任意层级）。 */
+function isSkippedName(name: string, isDirectory: boolean): boolean {
+  return (name === 'locks' && isDirectory) || name.includes('.tmp.')
+}
+
+/**
+ * 读一份账号记录，只收集 connectorId === platform 的行进合并缓冲（F6）。
+ * 记录形状与产品侧一致（packages/shared/src/connectors/storage.ts）：
+ * `{ version, spaces: { <spaceId>: ConnectionInstance[] } }`。spaces 缺失或
+ * 不是对象按零贡献处理（其他平台可能仍贡献同名文件）；JSON 坏了明确失败——
+ * 带不完整凭据的夹具宁可让人重采，不静默播一半。
+ */
+function collectPlatformAccountRows(
+  file: string,
+  name: string,
+  platform: string,
+  buffer: AccountRecordBuffer,
+): void {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(readFileSync(file, 'utf8')) as unknown
+  } catch {
+    throw new LiveAdminError(
+      'SEED_CONNECTORS_INVALID',
+      `连接器身份夹具的账号记录不是合法 JSON：${file}`,
+      2,
+      SEED_HINT,
+    )
+  }
+  const spaces = (parsed as { spaces?: unknown } | null)?.spaces
+  if (!spaces || typeof spaces !== 'object') return
+  for (const [spaceId, rows] of Object.entries(spaces as Record<string, unknown>)) {
+    if (!Array.isArray(rows)) continue
+    for (const row of rows) {
+      if (!row || typeof row !== 'object' || Array.isArray(row)) continue
+      if ((row as { connectorId?: unknown }).connectorId !== platform) continue
+      let bySpace = buffer.get(name)
+      if (!bySpace) {
+        bySpace = new Map()
+        buffer.set(name, bySpace)
+      }
+      let byConnector = bySpace.get(spaceId)
+      if (!byConnector) {
+        byConnector = new Map()
+        bySpace.set(spaceId, byConnector)
+      }
+      // 并集去重键就是 space + connectorId：同名文件里同一平台的重复行先到先得。
+      if (!byConnector.has(platform)) byConnector.set(platform, row as Record<string, unknown>)
+    }
+  }
+}
+
+/**
+ * 把某账号记录的合并结果写进实例（F6/审查 P3-3）：实例已有同名文件时既有行
+ * 先入并集（不清空、同 space+connectorId 保留实例行），夹具贡献行补缺；都没有
+ * 贡献就不动实例文件。实例同名文件坏了明确失败，不覆盖。
+ */
+function writeMergedAccountRecord(
+  target: string,
+  name: string,
+  contributed: Map<string, Map<string, Record<string, unknown>>>,
+): void {
+  const to = join(target, name)
+  const spaces = new Map<string, Map<string, Record<string, unknown>>>()
+  let version = 1
+  if (existsSync(to)) {
+    let parsed: { version?: unknown; spaces?: unknown }
+    try {
+      parsed = JSON.parse(readFileSync(to, 'utf8')) as { version?: unknown; spaces?: unknown }
+    } catch {
+      throw new LiveAdminError(
+        'SEED_CONNECTORS_INVALID',
+        `实例已有同名账号记录但不是合法 JSON，拒绝覆盖：${to}`,
+        2,
+        '实例目录每次启动都会重建，出现坏文件说明上一轮启动被打断；删掉该实例目录重试。',
+      )
+    }
+    if (typeof parsed.version === 'number') version = parsed.version
+    if (parsed.spaces && typeof parsed.spaces === 'object') {
+      for (const [spaceId, rows] of Object.entries(parsed.spaces as Record<string, unknown>)) {
+        if (!Array.isArray(rows)) continue
+        let byConnector = spaces.get(spaceId)
+        if (!byConnector) {
+          byConnector = new Map()
+          spaces.set(spaceId, byConnector)
+        }
+        for (const row of rows) {
+          if (!row || typeof row !== 'object' || Array.isArray(row)) continue
+          const connectorId = (row as { connectorId?: unknown }).connectorId
+          if (typeof connectorId === 'string' && !byConnector.has(connectorId)) {
+            byConnector.set(connectorId, row as Record<string, unknown>)
+          }
+        }
+      }
+    }
+  }
+  for (const [spaceId, byConnector] of contributed) {
+    let out = spaces.get(spaceId)
+    if (!out) {
+      out = new Map()
+      spaces.set(spaceId, out)
+    }
+    for (const [connectorId, row] of byConnector) {
+      if (!out.has(connectorId)) out.set(connectorId, row)
+    }
+  }
+  const spacesOut: Record<string, Record<string, unknown>[]> = {}
+  for (const spaceId of [...spaces.keys()].sort()) {
+    const rows = [...spaces.get(spaceId)!.values()]
+    if (rows.length > 0) spacesOut[spaceId] = rows
+  }
+  mkdirSync(target, { recursive: true, mode: 0o700 })
+  chmodSync(target, 0o700)
+  writeFileSync(to, `${JSON.stringify({ version, spaces: spacesOut }, null, 2)}\n`, { mode: 0o600 })
 }
 
 /**
  * 递归拷贝：目录一律 0700（mkdir 的 mode 受 umask 影响，chmod 兜底）；
  * 文件用 copyFileSync 后按源权限 chmod（保留权限，身份文件含凭据不放宽）；
- * 软链不跟随（lstat 语义：链接条目不会进目录/文件分支），原样复制链接本身，同名先删再建。
+ * 软链不跟随（lstat 语义：链接条目不会进目录/文件分支），原样复制链接本身，同名先删再建；
+ * 每层跳过 locks/ 目录与 *.tmp.* 临时文件（审查 P3-2：夹具采集可能带上运行残渣）。
  */
 function copyIdentityTree(src: string, dest: string): void {
   mkdirSync(dest, { recursive: true, mode: 0o700 })
   chmodSync(dest, 0o700)
   for (const entry of readdirSync(src, { withFileTypes: true })) {
+    if (isSkippedName(entry.name, entry.isDirectory())) continue
     const from = join(src, entry.name)
     const to = join(dest, entry.name)
     if (entry.isDirectory()) {

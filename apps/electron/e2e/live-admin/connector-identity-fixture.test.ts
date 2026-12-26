@@ -4,8 +4,10 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
+// 故意从 launch.ts 引 LiveAdminError：钉住审查修复 P3-5 的「launch.ts 原样再导出」承诺。
 import { LiveAdminError } from './launch.ts'
 import {
+  assertSeedableIdentities,
   CONNECTOR_IDENTITIES_DIR_ENV,
   resolveConnectorIdentitiesDir,
   seedConnectorIdentities,
@@ -27,7 +29,9 @@ const modeOf = (path: string): number => statSync(path).mode & 0o777
 
 /**
  * 造共享夹具根：<共享根>/<平台>/config/connectors/（账号记录 + <平台>-home/<作用域>/.lark-cli），
- * 与真实夹具目录同构。返回共享根路径。
+ * 与真实夹具目录同构；账号记录与产品同构（packages/shared/src/connectors/storage.ts：
+ * `{ version, spaces: { <spaceId>: 连接行[] } }`）。飞书平台的记录里夹带一条 wechat 行
+ * （真机冒烟踩到的形态：飞书夹具的记录混着 wechat 的 connected 行），断言播种后不被带入。
  */
 function makeSharedRoot(root: string, platforms: string[]): string {
   const shared = join(root, 'connector-identities')
@@ -42,10 +46,24 @@ function makeSharedRoot(root: string, platforms: string[]): string {
       `{"appId":"cli_${platform}"}\n`,
       { mode: 0o600 },
     )
-    writeFileSync(join(connectorsDir, 'account-1.json'), '{"account":1}\n', { mode: 0o600 })
+    const rows: Array<Record<string, string>> = [
+      { connectorId: platform, status: 'connected', connectedAt: '2026-12-25T00:00:00.000Z' },
+    ]
+    if (platform === 'feishu') rows.push({ connectorId: 'wechat', status: 'connected' })
+    writeFileSync(
+      join(connectorsDir, 'account-1.json'),
+      `${JSON.stringify({ version: 1, spaces: { 'space-1': rows } }, null, 2)}\n`,
+      { mode: 0o600 },
+    )
   }
   return shared
 }
+
+/** 实例账号记录的期望形状（写盘后读回断言用）。 */
+const recordOf = (...rows: Array<Record<string, string>>) => ({
+  version: 1,
+  spaces: { 'space-1': rows },
+})
 
 function instanceOf(root: string): string {
   const instanceDir = join(root, 'instance-907')
@@ -67,6 +85,31 @@ describe('resolveConnectorIdentitiesDir', () => {
   })
 })
 
+describe('assertSeedableIdentities（POO-546 审查 P3-1 的存在性预检本体）', () => {
+  test('夹具可播种 → 返回字典序平台名；根缺失 / 无平台带 config/connectors → SEED_CONNECTORS_MISSING', () => {
+    const root = rootOf('assert')
+    const shared = makeSharedRoot(root, ['feishu', 'dingtalk'])
+    expect(assertSeedableIdentities(shared)).toEqual(['dingtalk', 'feishu'])
+
+    try {
+      assertSeedableIdentities(join(root, 'no-such'))
+      expect.unreachable()
+    } catch (error) {
+      expect(error).toBeInstanceOf(LiveAdminError)
+      expect((error as LiveAdminError).code).toBe('SEED_CONNECTORS_MISSING')
+      expect((error as LiveAdminError).exitCode).toBe(2)
+    }
+    const empty = join(root, 'empty-identities')
+    mkdirSync(join(empty, 'feishu'), { recursive: true, mode: 0o700 })
+    try {
+      assertSeedableIdentities(empty)
+      expect.unreachable()
+    } catch (error) {
+      expect((error as LiveAdminError).code).toBe('SEED_CONNECTORS_MISSING')
+    }
+  })
+})
+
 describe('seedConnectorIdentities', () => {
   test('拷入账号记录与身份目录、目录 0700、文件保留源权限，返回平台名', () => {
     const root = rootOf('seed')
@@ -77,7 +120,6 @@ describe('seedConnectorIdentities', () => {
 
     expect(seeded).toEqual(['feishu'])
     const target = join(instanceDir, 'config', 'connectors')
-    expect(readFileSync(join(target, 'account-1.json'), 'utf8')).toBe('{"account":1}\n')
     expect(modeOf(join(target, 'account-1.json'))).toBe(0o600)
     expect(
       readFileSync(join(target, 'feishu-home', 'acct%3A%3Aspace%3A%3Afeishu', '.lark-cli', 'config.json'), 'utf8'),
@@ -87,6 +129,21 @@ describe('seedConnectorIdentities', () => {
     expect(modeOf(join(target, 'feishu-home'))).toBe(0o700)
     expect(modeOf(join(target, 'feishu-home', 'acct%3A%3Aspace%3A%3Afeishu'))).toBe(0o700)
     expect(modeOf(join(target, 'feishu-home', 'acct%3A%3Aspace%3A%3Afeishu', '.lark-cli'))).toBe(0o700)
+  })
+
+  test('账号记录只带本平台行（审查 P1-3/ACI-12）：飞书夹具里的 wechat 行不进实例', () => {
+    const root = rootOf('platform-filter')
+    const shared = makeSharedRoot(root, ['feishu'])
+    const instanceDir = instanceOf(root)
+
+    seedConnectorIdentities({ instanceDir, identitiesDir: shared })
+
+    const seeded = JSON.parse(readFileSync(join(instanceDir, 'config', 'connectors', 'account-1.json'), 'utf8'))
+    // 内容断言（不只是文件存在）：只有飞书行，wechat 行被过滤。
+    expect(seeded).toEqual(
+      recordOf({ connectorId: 'feishu', status: 'connected', connectedAt: '2026-12-25T00:00:00.000Z' }),
+    )
+    expect(JSON.stringify(seeded)).not.toContain('wechat')
   })
 
   test('软链不跟随：链接条目原样复制（不物化目标内容）', () => {
@@ -104,7 +161,7 @@ describe('seedConnectorIdentities', () => {
     expect(readlinkSync(copied)).toBe(outside)
   })
 
-  test('多平台合并进同一目标，返回按字典序的平台名', () => {
+  test('多平台同名账号记录按 space+connectorId 并集合并（审查 P3-3），内容断言、不后写覆盖先写', () => {
     const root = rootOf('multi')
     const shared = makeSharedRoot(root, ['feishu', 'dingtalk'])
     const instanceDir = instanceOf(root)
@@ -113,10 +170,100 @@ describe('seedConnectorIdentities', () => {
 
     expect(seeded).toEqual(['dingtalk', 'feishu'])
     const target = join(instanceDir, 'config', 'connectors')
-    expect(existsSync(join(target, 'account-1.json'))).toBe(true)
+    // 合并后的账号记录同时含两平台各自的行（后写的飞书不覆盖先写的钉钉），
+    // wechat 行（只在飞书夹具里）不出现。
+    expect(readFileSync(join(target, 'account-1.json'), 'utf8')).toBeTruthy()
+    const merged = JSON.parse(readFileSync(join(target, 'account-1.json'), 'utf8'))
+    expect(merged).toEqual(
+      recordOf(
+        { connectorId: 'dingtalk', status: 'connected', connectedAt: '2026-12-25T00:00:00.000Z' },
+        { connectorId: 'feishu', status: 'connected', connectedAt: '2026-12-25T00:00:00.000Z' },
+      ),
+    )
+    expect(JSON.stringify(merged)).not.toContain('wechat')
     expect(existsSync(join(target, 'dingtalk-home', 'acct%3A%3Aspace%3A%3Afeishu', '.lark-cli', 'config.json'))).toBe(true)
     expect(existsSync(join(target, 'feishu-home', 'acct%3A%3Aspace%3A%3Afeishu', '.lark-cli', 'config.json'))).toBe(true)
     expect(modeOf(target)).toBe(0o700)
+  })
+
+  test('实例已有同名账号记录时同样合并不清空：既有行（含其他平台、其他空间）保留，夹具行补缺', () => {
+    const root = rootOf('merge-existing')
+    const shared = makeSharedRoot(root, ['feishu'])
+    const instanceDir = instanceOf(root)
+    const target = join(instanceDir, 'config', 'connectors')
+    mkdirSync(target, { recursive: true, mode: 0o700 })
+    writeFileSync(
+      join(target, 'account-1.json'),
+      `${JSON.stringify({
+        version: 1,
+        spaces: {
+          'space-1': [{ connectorId: 'folder', status: 'connected' }],
+          'space-2': [{ connectorId: 'folder', status: 'connected' }],
+        },
+      }, null, 2)}\n`,
+      { mode: 0o600 },
+    )
+
+    const seeded = seedConnectorIdentities({ instanceDir, identitiesDir: shared })
+
+    expect(seeded).toEqual(['feishu'])
+    const merged = JSON.parse(readFileSync(join(target, 'account-1.json'), 'utf8'))
+    expect(merged).toEqual({
+      version: 1,
+      spaces: {
+        'space-1': [
+          { connectorId: 'folder', status: 'connected' },
+          { connectorId: 'feishu', status: 'connected', connectedAt: '2026-12-25T00:00:00.000Z' },
+        ],
+        // 夹具没碰到的空间原样保留，不清空。
+        'space-2': [{ connectorId: 'folder', status: 'connected' }],
+      },
+    })
+    expect(modeOf(target)).toBe(0o700)
+  })
+
+  test('拷贝跳过 locks/ 目录与 *.tmp.* 临时文件（审查 P3-2，任意层级）', () => {
+    const root = rootOf('locks-tmp')
+    const shared = makeSharedRoot(root, ['feishu'])
+    const connectorsDir = join(shared, 'feishu', 'config', 'connectors')
+    mkdirSync(join(connectorsDir, 'locks'), { recursive: true, mode: 0o700 })
+    writeFileSync(join(connectorsDir, 'locks', 'account-1.json.lock'), 'x', { mode: 0o600 })
+    writeFileSync(join(connectorsDir, 'scratch.tmp.123'), 'partial write', { mode: 0o600 })
+    writeFileSync(
+      join(connectorsDir, 'feishu-home', 'acct%3A%3Aspace%3A%3Afeishu', '.lark-cli', 'cache.tmp.1'),
+      'runtime residue',
+      { mode: 0o600 },
+    )
+    const instanceDir = instanceOf(root)
+
+    seedConnectorIdentities({ instanceDir, identitiesDir: shared })
+
+    const target = join(instanceDir, 'config', 'connectors')
+    expect(existsSync(join(target, 'locks'))).toBe(false)
+    expect(existsSync(join(target, 'scratch.tmp.123'))).toBe(false)
+    expect(
+      existsSync(join(target, 'feishu-home', 'acct%3A%3Aspace%3A%3Afeishu', '.lark-cli', 'cache.tmp.1')),
+    ).toBe(false)
+    // 正常内容不受影响。
+    expect(existsSync(join(target, 'feishu-home', 'acct%3A%3Aspace%3A%3Afeishu', '.lark-cli', 'config.json'))).toBe(true)
+  })
+
+  test('账号记录不是合法 JSON → SEED_CONNECTORS_INVALID（退出码 2，宁可明确失败不播一半）', () => {
+    const root = rootOf('bad-record')
+    const shared = makeSharedRoot(root, ['feishu'])
+    writeFileSync(join(shared, 'feishu', 'config', 'connectors', 'account-2.json'), '{ broken', { mode: 0o600 })
+    const instanceDir = instanceOf(root)
+
+    try {
+      seedConnectorIdentities({ instanceDir, identitiesDir: shared })
+      expect.unreachable()
+    } catch (error) {
+      expect(error).toBeInstanceOf(LiveAdminError)
+      const e = error as LiveAdminError
+      expect(e.code).toBe('SEED_CONNECTORS_INVALID')
+      expect(e.exitCode).toBe(2)
+      expect(e.message).toContain('account-2.json')
+    }
   })
 
   test('缺夹具目录或没有任何平台的 config/connectors → SEED_CONNECTORS_MISSING（退出码 2，message 点名路径）', () => {

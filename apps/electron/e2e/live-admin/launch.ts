@@ -33,7 +33,12 @@ import {
 } from './cdp.ts'
 import { startFakeAdmin, type FakeAdminHandle } from './fake-admin.ts'
 // POO-546：连接器身份夹具播种（--seed-connectors；在实例目录重建后、拉起任何进程之前调用）。
-import { resolveConnectorIdentitiesDir, seedConnectorIdentities } from './connector-identity-fixture.ts'
+import { assertSeedableIdentities, seedConnectorIdentities } from './connector-identity-fixture.ts'
+// POO-546 审查修复（P3-4/P3-5）：夹具根解析走 connector-identity-paths.ts（与预检同一份规则），
+// LiveAdminError 抽到独立模块、这里原样再导出保持既有导入方不变。
+import { resolveConnectorIdentitiesDir } from './connector-identity-paths.ts'
+import { LiveAdminError } from './live-admin-error.ts'
+export { LiveAdminError } from './live-admin-error.ts'
 // POO-432: 与产品侧 getViewerUrl() 共用同一份回环覆盖判定，避免两处规则漂移。
 import { parseLoopbackViewerOverride } from '@polo-ai/shared/branding'
 
@@ -167,22 +172,7 @@ export interface AccountProfile {
   password: string
 }
 
-export class LiveAdminError extends Error {
-  readonly code: string
-  readonly hint?: string
-  /** 客户端标准错误末若干行（已脱敏）；只有客户端已经起过的失败才带（Plan 失败字段）。 */
-  readonly stderrTail?: string
-  readonly exitCode: 1 | 2
-
-  constructor(code: string, message: string, exitCode: 1 | 2, hint?: string, stderrTail?: string) {
-    super(message)
-    this.name = 'LiveAdminError'
-    this.code = code
-    this.exitCode = exitCode
-    this.hint = hint
-    this.stderrTail = stderrTail
-  }
-}
+// LiveAdminError 原样再导出（定义在 live-admin-error.ts，POO-546 审查修复 P3-5）。
 
 // ------------------------------------------------------------------ 常量
 
@@ -1216,6 +1206,11 @@ export async function launchIsolatedClient(options: LaunchOptions): Promise<Laun
       // 会话文件坏了视同没有实例（活进程已由上面的标记检查兜住）。
     }
   }
+  // 3.9) 连接器身份夹具播种的预检（POO-546，--seed-connectors；审查 P3-1）：
+  // 带旗标启动时在清空实例目录之前先确认夹具可播种；缺失就在 rmSync 之前以
+  // 退出码 2 失败，实例目录原样保留（不被整份抹掉后再发现播不了种）。
+  if (options.seedConnectors) assertSeedableIdentities(resolveConnectorIdentitiesDir())
+
   rmSync(instanceDir, { recursive: true, force: true })
   for (const dir of ['config', 'credentials', 'home', 'user-data', 'logs', 'runtime', 'run']) {
     mkdirSync(join(instanceDir, dir), { recursive: true, mode: 0o700 })
@@ -1223,7 +1218,8 @@ export async function launchIsolatedClient(options: LaunchOptions): Promise<Laun
 
   // 4.5) 连接器身份夹具播种（POO-546，--seed-connectors）：实例目录刚被整份重建，
   // 必须在拉起任何进程（假服务、客户端）之前把夹具拷回 config/connectors；
-  // 夹具缺失或为空抛 SEED_CONNECTORS_MISSING（退出码 2），不静默退化成未播种。
+  // 夹具缺失或为空抛 SEED_CONNECTORS_MISSING（退出码 2），不静默退化成未播种
+  // （存在性已在 3.9 于 rmSync 之前预检过，这里正常不会抛）。
   const seededConnectors = options.seedConnectors
     ? seedConnectorIdentities({ instanceDir, identitiesDir: resolveConnectorIdentitiesDir() })
     : []
