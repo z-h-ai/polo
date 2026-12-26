@@ -166,6 +166,31 @@ export function bashReadPaths(command: string): string[] {
 }
 
 /**
+ * F1（POO-534 真机 smoke-final）：delegate 的结算沿**同一条**工具结果带回
+ * （`{"ok":true,"result":{"status":...}}`，isError=false），失败形态在
+ * isError 通道不可见。一个 delegate 只有**成功交回**（completed / partial
+ * 有产出）才算「已调用」——no_output / cancelled / timed_out 必须保持出场①
+ * nudge 可触发（coral-thunder 回合：gatekeeper 失败后整轮自读 12 份的坏
+ * 路径，根因即 `delegateCalled` 被无条件置位）。
+ *
+ * 信封形状不可辨识（非 JSON / 无 result.status / undefined）→ 保守按已
+ * 调用（维持旧行为；未知形状反复 nudge 比静默自读更可接受）。
+ */
+export function delegateSettlementDelivered(resultText: string | undefined): boolean {
+  if (resultText === undefined) return true;
+  try {
+    const parsed = JSON.parse(resultText) as { ok?: unknown; result?: { status?: unknown } } | null;
+    if (!parsed || typeof parsed !== 'object') return true;
+    if (parsed.ok === false) return false;
+    const status = parsed.result?.status;
+    if (typeof status !== 'string') return true;
+    return status === 'completed' || status === 'partial';
+  } catch {
+    return true;
+  }
+}
+
+/**
  * 够分量门槛：本回合写入内容字节合计 ≥ substantialOutputMinBytes，或调用
  * 过 `generate_app`。
  */

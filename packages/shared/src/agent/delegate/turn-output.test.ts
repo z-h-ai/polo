@@ -2,6 +2,7 @@ import { describe, expect, it } from 'bun:test'
 import {
   bashReadPaths,
   createTurnOutputState,
+  delegateSettlementDelivered,
   normalizeTrackedPath,
   noteReadishObservation,
   noteSuccessfulWrite,
@@ -100,5 +101,35 @@ describe('POO-534 — bashReadPaths（MS-01 口径）', () => {
     expect(bashReadPaths('npm install left-pad')).toEqual([])
     expect(bashReadPaths("grep -n '甲方' '劳动合同-01.md'")).toEqual(['劳动合同-01.md'])
     expect(bashReadPaths('cat ~/.polo/config.json ../report.md')).toEqual(['~/.polo/config.json', '../report.md'])
+  })
+})
+
+/**
+ * F1（POO-534 真机 smoke-final）— delegate 结算信封的「成功交回」判读：
+ * 结算沿同一条工具结果带回（isError=false），no_output / cancelled /
+ * timed_out 不得记为已调用（否则整轮压制出场① nudge——coral-thunder 坏
+ * 路径）；信封不可辨识时保守按已调用（维持旧行为）。
+ */
+describe('POO-534 F1 — delegateSettlementDelivered', () => {
+  it('completed / partial：成功交回 → true', () => {
+    expect(delegateSettlementDelivered(JSON.stringify({ ok: true, result: { status: 'completed', progress: { done: 1, total: 1 } } }))).toBe(true)
+    expect(delegateSettlementDelivered(JSON.stringify({ ok: true, result: { status: 'partial', progress: { done: 2, total: 5 } } }))).toBe(true)
+  })
+
+  it('no_output / cancelled / timed_out：未交回 → false（nudge 保持可触发）', () => {
+    expect(delegateSettlementDelivered(JSON.stringify({ ok: true, result: { status: 'no_output', progress: { done: 0, total: 1 } } }))).toBe(false)
+    expect(delegateSettlementDelivered(JSON.stringify({ ok: true, result: { status: 'cancelled' } }))).toBe(false)
+    expect(delegateSettlementDelivered(JSON.stringify({ ok: true, result: { status: 'timed_out' } }))).toBe(false)
+  })
+
+  it('信封级失败（ok:false）→ false', () => {
+    expect(delegateSettlementDelivered(JSON.stringify({ ok: false, error: 'delegate transport is not available' }))).toBe(false)
+  })
+
+  it('信封不可辨识（非 JSON / 无 status / undefined）→ 保守 true（维持旧行为）', () => {
+    expect(delegateSettlementDelivered('Running delegate...')).toBe(true)
+    expect(delegateSettlementDelivered(JSON.stringify({ ok: true, result: { progress: { done: 1, total: 1 } } }))).toBe(true)
+    expect(delegateSettlementDelivered(undefined)).toBe(true)
+    expect(delegateSettlementDelivered('null')).toBe(true)
   })
 })
