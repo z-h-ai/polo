@@ -42,6 +42,28 @@ import {
 export const DELEGATE_BRAIN_SDK_READ_TOOLS = ['Read', 'Grep', 'Glob'] as const;
 
 /**
+ * POO-553 第二裁定：write/bash 档的 Claude SDK 对应名。Edit/Write 是
+ * SDK 原生文件写工具（file_path 参数，走 PreToolUse 围栏）；Bash 的 cwd
+ * 钉在 query 的 cwd（= 会话工作目录），与主会话 bash 同一姿态。网络面
+ * （WebFetch/WebSearch）v1 不随本裁定放开。
+ */
+export const DELEGATE_BRAIN_SDK_WRITE_TOOLS = ['Edit', 'Write'] as const;
+export const DELEGATE_BRAIN_SDK_SHELL_TOOLS = ['Bash'] as const;
+
+/** 档位 → SDK 工具面（与 shared 的 capabilityBuiltinTools 同构）。 */
+export function sdkBrainToolsForCapability(capability: 'read' | 'write' | 'bash'): readonly string[] {
+  switch (capability) {
+    case 'write':
+      return [...DELEGATE_BRAIN_SDK_READ_TOOLS, ...DELEGATE_BRAIN_SDK_WRITE_TOOLS];
+    case 'bash':
+      return [...DELEGATE_BRAIN_SDK_READ_TOOLS, ...DELEGATE_BRAIN_SDK_WRITE_TOOLS, ...DELEGATE_BRAIN_SDK_SHELL_TOOLS];
+    case 'read':
+    default:
+      return [...DELEGATE_BRAIN_SDK_READ_TOOLS];
+  }
+}
+
+/**
  * POO-553（2026-12-26 用户裁定）：DELEGATE_BRAIN_MAX_TURNS=40 已撤——SDK
  * query 调用不再传 maxTurns（脑子单次寿命与回合上限类限制完全取消）。
  * 「模型无限工具循环」的风险由该裁定明示接受；真正的截止只剩显式取消
@@ -49,25 +71,30 @@ export const DELEGATE_BRAIN_SDK_READ_TOOLS = ['Read', 'Grep', 'Glob'] as const;
  */
 
 /**
- * 脑子嵌套 query 的显式排除名单（belt-and-braces；结构性收窄靠
- * `tools: [...读工具, ...代理工具]` 的显式数组，这里把 Plan §3.2 的
- * 「不在清单内」逐名钉住）：原生子智能体（Task/Agent——本卡关闭的两条
- * 路）、bash/写工具、宿主工具、一次性模型调用，以及主会话的会话域工具
- * 名（脑子只挂 delegate_brain 服务器，这些名字在它的子进程里本就
- * 不存在；显式列出是 M9 的防回归断言）。
+ * 脑子嵌套 query 的显式排除名单（belt-and-braces 的 read 基线；结构性收
+ * 窄靠 `tools: [...档位工具, ...代理工具]` 的显式数组，这里把 Plan §3.2
+ * 的「不在清单内」逐名钉住）：原生子智能体（Task/Agent——POO-535 关闭的
+ * 两条路）、写/shell（POO-553 第二裁定后随档位放开，见
+ * {@link delegateBrainDisallowedToolsFor}）、网络面（WebFetch/WebSearch
+ * ——v1 不随裁定放开，任何档位都排除）、宿主工具、一次性模型调用，以及
+ * 主会话的会话域工具名（脑子只挂 delegate_brain 服务器，这些名字在它的
+ * 子进程里本就不存在；显式列出是 M9 的防回归断言）。
  */
 export const DELEGATE_BRAIN_DISALLOWED_TOOLS: readonly string[] = [
   // Claude-native subagent paths — closed by POO-535.
   'Task',
   'Agent',
-  // writes / shell / web / interactive UI
+  // writes / shell — POO-553 第二裁定后随档位放开（read 档保持排除；
+  // delegateBrainDisallowedToolsFor 按 capability 让位）。
   'Bash',
   'Edit',
   'Write',
-  'MultiEdit',
-  'NotebookEdit',
+  // network surface — NOT opened by the POO-553 second ruling (v1)
   'WebFetch',
   'WebSearch',
+  // other writes the explicit tools array never grants (belt-and-braces)
+  'MultiEdit',
+  'NotebookEdit',
   'TodoWrite',
   'EnterPlanMode',
   'ExitPlanMode',
@@ -95,6 +122,17 @@ export const DELEGATE_BRAIN_DISALLOWED_TOOLS: readonly string[] = [
   'polo_image_batch',
   'polo_publish_airdrop',
 ];
+
+/**
+ * POO-553 第二裁定：按档位收窄的排除名单——Edit/Write/Bash 随档位进入
+ * 显式 tools 数组后，从 belt-and-braces 名单里让位（结构性收窄靠显式
+ * tools 数组；本名单只兜底）。Task/Agent 嵌套、宿主会话域工具、网络面
+ * （WebFetch/WebSearch）在任何档位都结构性排除。
+ */
+export function delegateBrainDisallowedToolsFor(capability: 'read' | 'write' | 'bash'): readonly string[] {
+  const granted: ReadonlySet<string> = new Set(sdkBrainToolsForCapability(capability));
+  return DELEGATE_BRAIN_DISALLOWED_TOOLS.filter((name) => !granted.has(name));
+}
 
 /** 脑子可见的数据源工具族开关（与主会话当回合的旗标同源，缺省=不可见）。 */
 export interface DelegateBrainDataSources {
@@ -140,15 +178,25 @@ export interface DelegateBrainReadVerdict {
  * 所以除拒绝「前后空白」形式外，还必须让围栏校验的字符串等于工具执行
  * 的字符串，与 Pi 的「校验后写回」同语义；0.2.123 二进制已确认尊重
  * updatedInput）。纪律与 Pi 的 assertBrainReadPath 一致：拒空字节、拒
- * ~/$HOME 展开形式、界外拒绝、逐段 lstat 拒符号链接。
+ * ~/$HOME 展开形式、界外拒绝、逐段 lstat 拒符号链接。POO-553 第二裁定：
+ * write/bash 档的 Edit/Write 走同一围栏（写界外照拒），Bash 不拦（命令
+ * 不是路径参数）。
  */
 export function guardDelegateBrainReadPath(
   toolName: string,
   input: Record<string, unknown>,
   cwd: string,
+  capability: 'read' | 'write' | 'bash' = 'read',
 ): DelegateBrainReadVerdict {
-  // 只护栏内建读工具；代理工具（delegate_proxy_*）不在此列。
-  if (!(DELEGATE_BRAIN_SDK_READ_TOOLS as readonly string[]).includes(toolName)) return {};
+  // 护栏范围：内建读工具恒在栏内；POO-553 第二裁定后 write/bash 档的
+  // Edit/Write 走同一文件围栏（校验串＝执行串）。代理工具
+  // （delegate_proxy_*）与 Bash（命令不是路径参数；cwd 钉在 query 的
+  // cwd，与主会话 bash 同一姿态）不在此列。
+  const guarded = new Set<string>([
+    ...DELEGATE_BRAIN_SDK_READ_TOOLS,
+    ...(capability === 'read' ? [] : DELEGATE_BRAIN_SDK_WRITE_TOOLS),
+  ]);
+  if (!guarded.has(toolName)) return {};
   const pathArgKeys = ['file_path', 'path', 'file', 'cwd', 'dir', 'directory'];
   let updatedInput: Record<string, unknown> | undefined;
   for (const key of pathArgKeys) {

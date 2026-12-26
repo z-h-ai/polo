@@ -48,10 +48,10 @@ import { resolveDelegateRuntimeParams } from './delegate/runtime-params.ts';
 // 数据源代理、显式排除名单）。
 import { classifyBrainFailure, decideBrainRunOutcomeStatus } from './delegate/brain-status.ts';
 import {
-  DELEGATE_BRAIN_DISALLOWED_TOOLS,
-  DELEGATE_BRAIN_SDK_READ_TOOLS,
   createDelegateBrainProxyServer,
+  delegateBrainDisallowedToolsFor,
   guardDelegateBrainReadPath,
+  sdkBrainToolsForCapability,
   visibleDelegateBrainDataSourceNames,
 } from './claude-delegate-brain.ts';
 import type {
@@ -4230,9 +4230,11 @@ This is a branched conversation. All prior messages in this conversation are par
         // controller（上方 signal 接线）。
         systemPrompt: request.systemPrompt,
         // 结构性收窄：显式工具数组（清单外对脑子不存在）＋显式排除名单
-        // （Task/Agent、bash/写、主会话的会话域工具——M9 防回归）。
-        tools: [...DELEGATE_BRAIN_SDK_READ_TOOLS, ...proxyToolNames],
-        disallowedTools: [...DELEGATE_BRAIN_DISALLOWED_TOOLS],
+        // （Task/Agent、网络面、主会话的会话域工具——M9 防回归）。
+        // POO-553 第二裁定：工具面随 capability 装配（缺省 'read'；
+        // write = +Edit/Write，bash = +Bash；围栏照常生效）。
+        tools: [...sdkBrainToolsForCapability(request.capability ?? 'read'), ...proxyToolNames],
+        disallowedTools: [...delegateBrainDisallowedToolsFor(request.capability ?? 'read')],
         ...(proxyServer ? { mcpServers: { delegate_brain: proxyServer } as Options['mcpServers'] } : {}),
         // 审查阻塞 2（queryLlm 隔离路径同形）：干净脑子——SDK 不读用户/
         // 文件系统/项目三层 settings 级联（各层 settings hooks 不会进脑子
@@ -4261,16 +4263,20 @@ This is a branched conversation. All prior messages in this conversation are par
         },
         // 内建读工具的路径界（PreToolUse 拒绝式围栏，Pi 的加固围栏对应
         // 物）；放行时把校验后的绝对路径写回参数（审查阻塞 1：SDK 先
-        // trim 再展开 `~`，校验串必须等于执行串）。
+        // trim 再展开 `~`，校验串必须等于执行串）。POO-553 第二裁定：
+        // write/bash 档的 Edit/Write 走同一围栏（matcher 随档位扩）。
         hooks: {
           PreToolUse: [{
-            matcher: DELEGATE_BRAIN_SDK_READ_TOOLS.join('|'),
+            matcher: [...sdkBrainToolsForCapability(request.capability ?? 'read')]
+              .filter((name) => name !== 'Bash')
+              .join('|'),
             hooks: [async (hookInput) => {
               if (hookInput.hook_event_name !== 'PreToolUse') return { continue: true };
               const verdict = guardDelegateBrainReadPath(
                 hookInput.tool_name,
                 (hookInput.tool_input ?? {}) as Record<string, unknown>,
                 brainCwd,
+                request.capability ?? 'read',
               );
               if (verdict.deny) return blockWithReason(verdict.deny);
               if (verdict.updatedInput) {

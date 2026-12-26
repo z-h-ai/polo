@@ -29,7 +29,8 @@ import { DELEGATE_RUNTIME_DEFAULTS, type DelegateRuntimeParams } from '@polo-ai/
  *    （建议 8：宽容——坏 issue 条目跳过；failed 必带 issues）;
  *  - FR-17 词表（resolvePreDeliverCheckWord）：passed→passed；fr17 最后
  *    一轮 failed→failed；其余不过→not_passed（含 goal 的 not_satisfied）;
- *  - 派发的输入形状：把关档、logKind 'pre_deliver_check'、调用方 runId。
+ *  - 派发的输入形状：把关档、logKind 'pre_deliver_check'、调用方 runId、
+ *    capability 强制 'read'（POO-553 第二裁定：裁判无笔）。
  */
 
 const baseParams: DelegateRuntimeParams = { ...DELEGATE_RUNTIME_DEFAULTS }
@@ -248,6 +249,9 @@ describe('POO-534 — 编排 (runPreDeliverCheckBrain)', () => {
     expect(harness.dispatches).toHaveLength(1)
     const dispatched = harness.dispatches[0]!
     expect(dispatched.input.tier).toBe('gatekeeper')
+    // POO-553 第二裁定：核对脑子强制 read（裁判无笔）——编排层显式钉死，
+    // 协调器对 logKind 'pre_deliver_check' 再归一一次。
+    expect(dispatched.input.capability).toBe('read')
     expect(dispatched.input.title).toBe('交付前核对')
     expect(dispatched.input.task).toContain('the assembled material prompt')
     expect(dispatched.ctx.logKind).toBe('pre_deliver_check')

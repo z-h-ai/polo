@@ -28,6 +28,7 @@ function makeHarness(overrides?: {
   const completers = new Map<string, (outcome: HarnessOutcome) => void>();
   const toolRequests: Array<{ delegateId: string; requestId: string; toolName: string; args: Record<string, unknown> }> = [];
 
+  const requests: Array<Record<string, unknown>> = [];
   const deps: DelegateCoordinatorDeps = {
     params: { ...DELEGATE_RUNTIME_DEFAULTS, ...overrides?.params },
     policy: {
@@ -50,6 +51,7 @@ function makeHarness(overrides?: {
     },
     runBrain: async (input) => {
       runIds.push(input.runId);
+      requests.push(input.request as unknown as Record<string, unknown>);
       void input.onToolRequest;
       return await new Promise<WorkerRunOutcome>((resolve) => {
         completers.set(input.runId, resolve as (outcome: HarnessOutcome) => void);
@@ -70,6 +72,7 @@ function makeHarness(overrides?: {
     events,
     diagEvents,
     runIds,
+    requests,
     toolRequests,
     completeRun: (runId: string, outcome: HarnessOutcome) => {
       const complete = completers.get(runId);
@@ -478,6 +481,112 @@ describe('无花费闸（POO-553：审查阻塞 3 / P4 的撤除）', () => {
       expect(result.result.conclusion).toContain('前半段结论');
     }
   }, 10_000);
+});
+
+// ---------------------------------------------------------------------------
+// POO-553 第二裁定：工具面档位（capability）——父智能体按任务类型选，
+// 缺省 read；核对脑子强制 read（裁判无笔，覆盖调用方值）；复判与内部
+// 记录随档位。
+// ---------------------------------------------------------------------------
+
+describe('capability：请求装配、复判档位与内部记录（POO-553 第二裁定）', () => {
+  it('缺省 read：request.capability 与系统提示词都是只读档', async () => {
+    const h = makeHarness();
+    const coordinator = createDelegateCoordinator(h.deps);
+    const p = coordinator.dispatch(input(), CTX);
+    await sleep(10);
+    expect(h.requests[0]!.capability).toBe('read');
+    expect(String(h.requests[0]!.systemPrompt)).toContain('ONLY use the read-only tools');
+    h.completeRun(h.runIds[0]!, { status: 'completed', text: '{"conclusion":"done"}' });
+    await p;
+    expect(h.logs[0]!.capability).toBe('read');
+  });
+
+  it('write / bash 档透传：request 带档位、系统提示词随档位、记录落 capability', async () => {
+    for (const capability of ['write', 'bash'] as const) {
+      const h = makeHarness();
+      const coordinator = createDelegateCoordinator(h.deps);
+      const p = coordinator.dispatch(input({ capability }), CTX);
+      await sleep(10);
+      expect(h.requests[0]!.capability).toBe(capability);
+      const prompt = String(h.requests[0]!.systemPrompt);
+      expect(prompt).toContain('fenced to the working directory');
+      if (capability === 'bash') expect(prompt).toContain('Shell commands run with the working directory as their cwd');
+      h.completeRun(h.runIds[0]!, { status: 'completed', text: '{"conclusion":"done"}' });
+      await p;
+      expect(h.logs[0]!.capability).toBe(capability);
+    }
+  });
+
+  it('核对脑子强制 read：logKind pre_deliver_check 覆盖调用方传的 write（裁判无笔）', async () => {
+    const h = makeHarness();
+    const coordinator = createDelegateCoordinator(h.deps);
+    const p = coordinator.dispatch(
+      input({ capability: 'write' }),
+      { ...CTX, logKind: 'pre_deliver_check' as const, runId: 'pre-deliver-check-force-read' },
+    );
+    await sleep(10);
+    expect(h.requests[0]!.capability).toBe('read');
+    expect(String(h.requests[0]!.systemPrompt)).toContain('ONLY use the read-only tools');
+    h.completeRun('pre-deliver-check-force-read', { status: 'completed', text: '{"conclusion":"passed"}' });
+    await p;
+    expect(h.logs[0]!.capability).toBe('read');
+  });
+
+  it('复判按档位：read 档的 write 请求被拒；write/bash 档放行对应工具', async () => {
+    // read 档（缺省）：edit 请求拒绝（不存在该工具）。
+    const hRead = makeHarness();
+    const readCoordinator = createDelegateCoordinator(hRead.deps);
+    const pRead = readCoordinator.dispatch(input(), CTX);
+    for (let i = 0; i < 50 && hRead.runIds.length === 0; i++) await sleep(1);
+    const denied = await readCoordinator.handleToolRequest(
+      { delegateId: hRead.runIds[0]!, requestId: 'r1', toolName: 'write', args: { path: 'a.md', content: 'x' } },
+      CTX,
+    );
+    expect(denied.isError).toBe(true);
+    expect(denied.content).toContain('not in the delegate whitelist for capability "read"');
+    hRead.completeRun(hRead.runIds[0]!, { status: 'completed', text: '{"conclusion":"done"}' });
+    await pRead;
+
+    // write 档：edit 放行（白名单复判过 → 主进程代执行）；bash 仍拒。
+    const hWrite = makeHarness();
+    const writeCoordinator = createDelegateCoordinator(hWrite.deps);
+    const pWrite = writeCoordinator.dispatch(input({ capability: 'write' }), CTX);
+    for (let i = 0; i < 50 && hWrite.runIds.length === 0; i++) await sleep(1);
+    const allowed = await writeCoordinator.handleToolRequest(
+      { delegateId: hWrite.runIds[0]!, requestId: 'r2', toolName: 'edit', args: { path: 'a.md', edits: [] } },
+      CTX,
+    );
+    expect(allowed.isError).toBe(false);
+    const deniedBash = await writeCoordinator.handleToolRequest(
+      { delegateId: hWrite.runIds[0]!, requestId: 'r3', toolName: 'bash', args: { command: 'ls' } },
+      CTX,
+    );
+    expect(deniedBash.isError).toBe(true);
+    hWrite.completeRun(hWrite.runIds[0]!, { status: 'completed', text: '{"conclusion":"done"}' });
+    await pWrite;
+
+    // bash 档：bash 放行。
+    const hBash = makeHarness();
+    const bashCoordinator = createDelegateCoordinator(hBash.deps);
+    const pBash = bashCoordinator.dispatch(input({ capability: 'bash' }), CTX);
+    for (let i = 0; i < 50 && hBash.runIds.length === 0; i++) await sleep(1);
+    const bashAllowed = await bashCoordinator.handleToolRequest(
+      { delegateId: hBash.runIds[0]!, requestId: 'r4', toolName: 'bash', args: { command: 'ls' } },
+      CTX,
+    );
+    expect(bashAllowed.isError).toBe(false);
+    hBash.completeRun(hBash.runIds[0]!, { status: 'completed', text: '{"conclusion":"done"}' });
+    await pBash;
+  }, 15_000);
+
+  it('系统提示词导出形状：BRAIN_SYSTEM_PROMPT 是 read 档（纪律条目在位）', () => {
+    const { BRAIN_SYSTEM_PROMPT, buildBrainSystemPrompt } = require('../delegate-coordinator.ts');
+    expect(BRAIN_SYSTEM_PROMPT).toContain('ONE pass');
+    expect(BRAIN_SYSTEM_PROMPT).toContain('FAILED run');
+    expect(buildBrainSystemPrompt('write')).not.toBe(BRAIN_SYSTEM_PROMPT);
+    expect(buildBrainSystemPrompt('bash')).not.toBe(BRAIN_SYSTEM_PROMPT);
+  });
 });
 
 // ---------------------------------------------------------------------------

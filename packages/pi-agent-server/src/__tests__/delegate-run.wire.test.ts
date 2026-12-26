@@ -573,6 +573,40 @@ test('W-H8-REINIT: re-init terminates in-flight brains (no delegate_result)', as
   })
 }, 60_000)
 
+test('W-CAPABILITY (POO-553 第二裁定): the brain tool surface follows request.capability', async () => {
+  // 按到达次序记录每个「内建工具面请求」的工具名（断言在测试体内做——
+  // fetch 回调里抛 expect 会变成游离 rejection，归因错乱）。
+  const brainToolSets: string[][] = []
+  await withDelegateWorker({
+    upstream: ({ body }) => {
+      const toolNames = (body.tools ?? []).map((t: any) => String(t?.function?.name ?? t?.name))
+      if (toolNames.includes('read')) {
+        brainToolSets.push(toolNames.sort())
+        return new Response(sseStop(JSON.stringify({ status: 'completed', progress: { done: 1, total: 1 }, conclusion: 'cap ok', evidence: [], uncertain: [] })), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      }
+      return new Response(sseStop('unexpected'), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    },
+  }, async io => {
+    // 缺省（不带 capability）：worker 侧归一化 read → 只有读工具。
+    io.send(delegateRunMessage({ id: 'delegate-cap-default', request: { prompt: 'p-read', systemPrompt: 'b', tier: 'runner', modelId: 'delegate-brain-model' } }))
+    const r1 = await io.waitFor(m => m.type === 'delegate_result' && m.id === 'delegate-cap-default', 30_000)
+    expect(r1.result.status).toBe('completed')
+    // capability 'write'：读工具 + edit/write。
+    io.send(delegateRunMessage({ id: 'delegate-cap-write', request: { prompt: 'p-write', systemPrompt: 'b', tier: 'runner', modelId: 'delegate-brain-model', capability: 'write' } }))
+    const r2 = await io.waitFor(m => m.type === 'delegate_result' && m.id === 'delegate-cap-write', 30_000)
+    expect(r2.result.status).toBe('completed')
+
+    expect(brainToolSets.length).toBe(2)
+    const [readTools, writeTools] = brainToolSets
+    expect(readTools).toEqual(expect.arrayContaining(['read', 'grep', 'find', 'ls']))
+    expect(readTools).not.toContain('edit')
+    expect(readTools).not.toContain('write')
+    expect(readTools).not.toContain('bash')
+    expect(writeTools).toEqual(expect.arrayContaining(['read', 'grep', 'find', 'ls', 'edit', 'write']))
+    expect(writeTools).not.toContain('bash')
+  })
+}, 60_000)
+
 test('W-H9: with the session-tool filter ARMED, brain proxy tools survive the request-header filter', async () => {
   await withDelegateWorker({
     upstream: ({ body }) => {
@@ -644,6 +678,38 @@ test('W-FENCE-FORMS: ~ and @ path forms are denied on read/grep/find/ls (blocked
     io.send(delegateRunMessage({ id: 'delegate-fence-forms' }))
     const result = await io.waitFor(m => m.type === 'delegate_result' && m.id === 'delegate-fence-forms', 30_000)
     expect(result.result.status).toBe('completed')
+  })
+}, 60_000)
+
+test('W-FENCE-WRITE (POO-553 第二裁定): the write capability keeps the file fence — outside writes are denied', async () => {
+  let brainRounds = 0
+  await withDelegateWorker({
+    upstream: ({ body }) => {
+      const isBrain = (body.tools ?? []).some((t: any) => String(t?.function?.name ?? t?.name) === 'write')
+      if (isBrain) {
+        brainRounds += 1
+        if (brainRounds === 1) {
+          // capability 'write' 的脑子请求写界外文件（~ 展开形式 → 界外落点）。
+          let out = chunk({ role: 'assistant', tool_calls: [] }, null)
+          out += chunk({ tool_calls: [{ index: 0, id: 'call-outside-write', type: 'function', function: { name: 'write', arguments: '' } }] }, null)
+          out += chunk({ tool_calls: [{ index: 0, function: { arguments: JSON.stringify({ path: '/tmp/outside-fence.txt', content: 'nope' }) } }] }, null)
+          out += chunk({}, 'tool_calls', usage(90)) + 'data: [DONE]\n\n'
+          return new Response(out, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+        }
+        // 第二轮：写工具的消息带围栏拒绝标记——界外写照拒（校验串＝执行串）。
+        const toolMessages = (body.messages as Array<{ role: string; content: unknown }>).filter(m => m.role === 'tool')
+        const text = JSON.stringify(toolMessages)
+        expect(text).toContain('DELEGATE_PATH_OUTSIDE_BOUNDARY')
+        expect(text).toContain('outside-fence.txt')
+        return new Response(sseStop(JSON.stringify({ status: 'completed', progress: { done: 1, total: 1 }, conclusion: 'outside write denied', evidence: [], uncertain: [] })), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      }
+      return new Response(sseStop('unexpected'), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    },
+  }, async io => {
+    io.send(delegateRunMessage({ id: 'delegate-fence-write', request: { prompt: 'try an outside write', systemPrompt: 'b', tier: 'runner', modelId: 'delegate-brain-model', capability: 'write' } }))
+    const result = await io.waitFor(m => m.type === 'delegate_result' && m.id === 'delegate-fence-write', 30_000)
+    expect(result.result.status).toBe('completed')
+    expect(result.result.text).toContain('outside write denied')
   })
 }, 60_000)
 

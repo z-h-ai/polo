@@ -33,6 +33,7 @@ describe('delegate-log.jsonl 一条一字段（RC-01）', () => {
     tierRequested: 'runner',
     tierResolved: 'gatekeeper',
     upgrade: true,
+    capability: 'write',
     modelRequested: undefined,
     modelActual: 'actual-model-id',
     usage: { inputTokens: 100, outputTokens: 50, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 150 },
@@ -53,6 +54,8 @@ describe('delegate-log.jsonl 一条一字段（RC-01）', () => {
     expect(entry.tierRequested).toBe('runner');
     expect(entry.tierResolved).toBe('gatekeeper');
     expect(entry.upgrade).toBe(true);
+    // POO-553 第二裁定：内部记录带工具面档位。
+    expect(entry.capability).toBe('write');
     expect(entry.modelActual).toBe('actual-model-id');
     expect(entry.usage?.totalTokens).toBe(150);
     expect(entry.cost?.total).toBe(0.003);
@@ -72,6 +75,12 @@ describe('delegate-log.jsonl 一条一字段（RC-01）', () => {
     expect(parsed?.status).toBe('completed');
     expect(parseDelegateLogLine('not json')).toBeUndefined();
     expect(parseDelegateLogLine('{"no":"required fields"}')).toBeUndefined();
+  });
+
+  it('POO-553 第二裁定：capability 进附件条目（内部记录字段不裁剪）', () => {
+    const attachment = buildDelegateRecordsAttachment({ entries: [entry], redact: (t) => t });
+    expect(attachment.entries[0]!.capability).toBe('write');
+    expect(attachment.ndjson).toContain('"capability":"write"');
   });
 });
 

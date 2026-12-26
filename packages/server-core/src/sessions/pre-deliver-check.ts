@@ -267,6 +267,10 @@ export async function runPreDeliverCheckBrain(input: {
       title: input.title,
       task,
       tier: 'gatekeeper' as const,
+      // POO-553 第二裁定：核对脑子强制 read（裁判无笔）。编排自建派发输入
+      // 本就不透传调用方字段；这里显式钉 read，协调器对 logKind
+      // 'pre_deliver_check' 再强制归一一次（双保险）。
+      capability: 'read' as const,
       reason: `pre-delivery check round ${input.round}`,
     },
     { sessionId: deps.sessionId, turnId: deps.turnId, parentToolUseId: deps.parentToolUseId, logKind: 'pre_deliver_check', runId },

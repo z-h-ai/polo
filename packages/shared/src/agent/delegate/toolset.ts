@@ -4,12 +4,17 @@
  * 白名单硬编码：主进程一处定义；worker 侧的代理工具只是转发通道，名单
  * 同源于此。清单外的工具对脑子**不存在**（无法调用，不是「调用后拒绝」）。
  *
- * 在清单内（全部只读；r5 修订——内建读工具 worker 侧执行）：
- * - 读文件、搜索、列目录（Pi 内建 read / grep / find / ls，**worker 侧**
+ * POO-553 第二裁定（2026-12-26）：工具面不再硬编码只读——由父智能体按
+ * 任务类型选档（DelegateToolInput.capability，缺省 'read'）：
+ * - read：读文件、搜索、列目录（Pi 内建 read/grep/find/ls，**worker 侧**
  *   执行，包加固围栏：realpath 界 + 逐段 lstat 拒符号链接 + 拒空字节，
  *   违例 throw——见 delegate-run.ts 的 assertBrainReadPath）；
- * - 数据源的只读工具（**主进程代执行**）：project_context_{search,read,
- *   grep,read_lines}、各连接器的 search / fetch。
+ * - write：read 全集 ＋ edit/write（同一围栏——校验后的绝对路径写回参数
+ *   再执行，界外照拒）；
+ * - bash：write 全集 ＋ bash（cwd 钉在工作区内，与主会话 bash 同一姿态，
+ *   复用 worker 现有实现与其超时树杀）。
+ * 数据源的只读工具（**主进程代执行**，与档位无关）：project_context_*、
+ * 各连接器的 search / fetch。
  *
  * 不在清单内（显式排除，M9：use_tool / load_tools 必须显式断言）：
  * - 换脑工具本身（delegate）、use_tool、load_tools（防嵌套/防递归，
@@ -17,7 +22,8 @@
  * - spawn_session、send_agent_message、任务订阅四个、automations_*（FR-19）；
  * - request_user_input、render_ui、generate_app、update_app_data、
  *   edit_file_at、browser_tool、宿主工具（polo_image_*、polo_publish_airdrop）、
- *   call_llm、bash / edit / write 等一切写工具。
+ *   call_llm。bash/edit/write 改随档位（capabilityBuiltinTools）；网络面
+ *   （web-search/web-fetch）v1 不随本裁定放开，任何档位都没有。
  *
  * H9（命名不撞车）：脑子代理工具名**不得与主会话登记的任何工具名重合**。
  * 主会话登记的是 `mcp__session__*`（会话域）与 `mcp__<source>__*`（池），
@@ -28,6 +34,12 @@
 
 // Pi 内建只读工具（r5：worker 侧执行，带加固围栏；复判认裸名）。
 export const DELEGATE_BUILTIN_READ_TOOLS = ['read', 'grep', 'find', 'ls'] as const;
+
+// POO-553 第二裁定：write/bash 档的 worker 内建工具（照 read 同一纪律：
+// worker 侧执行；edit/write 带同一文件围栏，bash 的 cwd 钉在工作区内、
+// 与主会话 bash 同一姿态）。网络面（web search/fetch）v1 不放开。
+export const DELEGATE_BUILTIN_WRITE_TOOLS = ['edit', 'write'] as const;
+export const DELEGATE_BUILTIN_SHELL_TOOLS = ['bash'] as const;
 
 // 数据源只读工具（主进程代执行）。
 export const DELEGATE_PROJECT_CONTEXT_TOOLS = [
@@ -55,6 +67,26 @@ export const DELEGATE_TOOL_WHITELIST: ReadonlySet<string> = new Set<string>([
   ...DELEGATE_PROJECT_CONTEXT_TOOLS,
   ...DELEGATE_CONNECTOR_TOOLS,
 ]);
+
+/**
+ * POO-553 第二裁定：按档位给出的 worker 内建工具集。
+ * - read（缺省）：read/grep/find/ls（全部带文件围栏）；
+ * - write：read 全集 ＋ edit/write（同一围栏——校验后的绝对路径写回参数
+ *   再执行，界外照拒）；
+ * - bash：write 全集 ＋ bash（cwd 钉在工作区内，与主会话 bash 同一姿态）。
+ * 数据源代理工具（delegate_proxy_*）与档位无关，三个档位一致。
+ */
+export function capabilityBuiltinTools(capability: 'read' | 'write' | 'bash'): readonly string[] {
+  switch (capability) {
+    case 'write':
+      return [...DELEGATE_BUILTIN_READ_TOOLS, ...DELEGATE_BUILTIN_WRITE_TOOLS];
+    case 'bash':
+      return [...DELEGATE_BUILTIN_READ_TOOLS, ...DELEGATE_BUILTIN_WRITE_TOOLS, ...DELEGATE_BUILTIN_SHELL_TOOLS];
+    case 'read':
+    default:
+      return [...DELEGATE_BUILTIN_READ_TOOLS];
+  }
+}
 
 /** 显式排除名单（M9：防回归的断言用，也是主进程复判的deny清单）。 */
 export const DELEGATE_EXPLICITLY_EXCLUDED_TOOLS: ReadonlySet<string> = new Set<string>([
@@ -91,11 +123,13 @@ export const DELEGATE_EXPLICITLY_EXCLUDED_TOOLS: ReadonlySet<string> = new Set<s
   'polo_image_generate',
   'polo_image_batch',
   'polo_publish_airdrop',
-  // 一次性模型调用与一切写工具
+  // 一次性模型调用
   'call_llm',
-  'bash',
-  'edit',
-  'write',
+  // POO-553 第二裁定：bash/edit/write 不再在此一刀切排除——它们随档位
+  // （capability 'write'/'bash'）进入 worker 内建工具面，由
+  // capabilityBuiltinTools / judgeDelegateToolRequest 的档位判定管。
+  // 网络面（WebFetch/WebSearch 的 Pi 对应物 web-search/web-fetch）v1 仍不
+  // 放开：它们本来就不在任何档位的内建集里。
 ]);
 
 /** 裸逻辑名是否在白名单内。 */
@@ -116,12 +150,16 @@ export function delegateLogicalToolName(proxyName: string): string | undefined {
 
 /**
  * 主进程复判（防御纵深）：收到 `delegate_tool_request` 时按同一白名单
- * 复判一次。Pi 内建的 read/grep/find/ls 走裸名转发（worker 代理层定义的
- * 同名工具在 H9 意义上是安全的——它们不在主会话的 registered 列表）；
- * 数据源工具走 `delegate_proxy_` 前缀。复判不接受任何显式排除名单里的
- * 名字（含 `mcp__session__delegate` 等一切拼装形式）。
+ * 复判一次。Pi 内建名（read/grep/find/ls + write/bash 档的 edit/write/
+ * bash）走裸名转发（worker 代理层定义的同名工具在 H9 意义上是安全的——
+ * 它们不在主会话的 registered 列表）；数据源工具走 `delegate_proxy_`
+ * 前缀。复判不接受任何显式排除名单里的名字（含 `mcp__session__delegate`
+ * 等一切拼装形式）。
+ *
+ * POO-553 第二裁定：`capability` 决定裸内建名集合（缺省 'read'——
+ * edit/write/bash 对只读档不存在）。
  */
-export function judgeDelegateToolRequest(toolName: string): { allowed: true; logicalName: string } | { allowed: false; reason: string } {
+export function judgeDelegateToolRequest(toolName: string, capability: 'read' | 'write' | 'bash' = 'read'): { allowed: true; logicalName: string } | { allowed: false; reason: string } {
   if (DELEGATE_EXPLICITLY_EXCLUDED_TOOLS.has(toolName)) {
     return { allowed: false, reason: `tool ${toolName} is not available to a delegate brain` };
   }
@@ -132,9 +170,10 @@ export function judgeDelegateToolRequest(toolName: string): { allowed: true; log
     }
     return { allowed: true, logicalName: fromProxy };
   }
-  // 裸内建名（read/grep/find/ls）。
-  if (DELEGATE_BUILTIN_READ_TOOLS.includes(toolName as (typeof DELEGATE_BUILTIN_READ_TOOLS)[number])) {
+  // 裸内建名（按档位）。
+  const builtins = capabilityBuiltinTools(capability);
+  if (builtins.includes(toolName)) {
     return { allowed: true, logicalName: toolName };
   }
-  return { allowed: false, reason: `tool ${toolName} is not in the delegate whitelist` };
+  return { allowed: false, reason: `tool ${toolName} is not in the delegate whitelist for capability "${capability}"` };
 }

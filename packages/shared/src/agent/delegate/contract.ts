@@ -32,6 +32,28 @@
 export const DELEGATE_TIERS = ['runner', 'gatekeeper'] as const;
 export type DelegateTier = (typeof DELEGATE_TIERS)[number];
 
+/**
+ * 脑子的工具面档位（POO-553 第二裁定，2026-12-26）：父智能体按任务类型
+ * 选——查证/检索/判断类 → 'read'（只读）；整理产出/写文档类 → 'write'
+ * （可改工作区内文件）；要跑命令的 → 'bash'（写＋命令）。缺省 'read'。
+ * 系统驱动的核对脑子（出场②）强制 'read'（裁判无笔），不接受调用方覆盖。
+ * 三个档位都受 POO-533/535 的文件围栏约束（写档界外照拒；bash 的 cwd 钉
+ * 在工作区内，与主会话 bash 同一姿态）。网络面（WebFetch/WebSearch）v1
+ * 不随本裁定放开。
+ */
+export const DELEGATE_CAPABILITIES = ['read', 'write', 'bash'] as const;
+export type DelegateCapability = (typeof DELEGATE_CAPABILITIES)[number];
+
+export const DEFAULT_DELEGATE_CAPABILITY: DelegateCapability = 'read';
+
+/** 脑子工具面档位的归一化：非法/缺省值一律回落 'read'（contract 层归一）。 */
+export function normalizeDelegateCapability(value: unknown): DelegateCapability {
+  if (typeof value === 'string' && (DELEGATE_CAPABILITIES as readonly string[]).includes(value)) {
+    return value as DelegateCapability;
+  }
+  return DEFAULT_DELEGATE_CAPABILITY;
+}
+
 /** 短标签（条目名），专供步骤行显示；界面不截长描述。 */
 export const DELEGATE_TITLE_MAX_CHARS = 60;
 
@@ -48,6 +70,8 @@ export interface DelegateToolInput {
   title: string;
   task: string;
   tier: DelegateTier;
+  /** 工具面档位（POO-553 第二裁定）：解析层归一化，缺省 'read'。 */
+  capability: DelegateCapability;
   item?: DelegateItem;
   model?: string;
   reason?: string;
@@ -100,6 +124,13 @@ export function parseDelegateToolInput(raw: unknown): DelegateToolInputParse {
   if (typeof tier !== 'string' || !(DELEGATE_TIERS as readonly string[]).includes(tier)) {
     issues.push({ path: 'tier', message: `expected one of ${DELEGATE_TIERS.join(' | ')}` });
   }
+  // POO-553 第二裁定：capability 可选，缺省归一化为 'read'；显式传值时
+  // 必须在枚举内（错值在解析层报 issue，而不是静默回落）。
+  if (raw.capability !== undefined
+    && (typeof raw.capability !== 'string' || !(DELEGATE_CAPABILITIES as readonly string[]).includes(raw.capability))) {
+    issues.push({ path: 'capability', message: `expected one of ${DELEGATE_CAPABILITIES.join(' | ')}` });
+  }
+  const capability = normalizeDelegateCapability(raw.capability);
   let item: DelegateItem | undefined;
   if (raw.item !== undefined) {
     const parsedItem = parseItem(raw.item);
@@ -129,6 +160,7 @@ export function parseDelegateToolInput(raw: unknown): DelegateToolInputParse {
       title: title as string,
       task: task as string,
       tier: tier as DelegateTier,
+      capability,
       ...(item ? { item } : {}),
       ...(model !== undefined ? { model } : {}),
       ...(reason !== undefined ? { reason } : {}),
@@ -236,6 +268,8 @@ export interface DelegateRunRequest {
   systemPrompt: string;
   /** 解析后的档位（用于网关私有头 X-Polo-Model-Tier）。 */
   tier: DelegateTier;
+  /** 工具面档位（POO-553 第二裁定）：协调器按输入装配（核对脑子强制 read）。 */
+  capability: DelegateCapability;
   /** 解析后的具体型号（严格使用，不回退）。 */
   modelId: string;
   outputSchema?: Record<string, unknown>;

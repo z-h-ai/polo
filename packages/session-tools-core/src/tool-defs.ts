@@ -244,6 +244,9 @@ export const DelegateSchema = z.object({
   title: z.string().min(1).max(60).describe('Short item label for the step list. Keep it brief — an item name, not a description.'),
   task: z.string().min(1).describe('The full requirement for this item. The sub-brain only sees THIS text — it must be self-contained.'),
   tier: z.enum(['runner', 'gatekeeper']).describe("Which model tier to use. 'runner' for per-item reading/extraction; 'gatekeeper' for judgment/verification/rule-setting."),
+  // POO-553 第二裁定: the PARENT picks the brain's tool surface by task type.
+  // Optional; the coordinator normalizes the default to 'read'.
+  capability: z.enum(['read', 'write', 'bash']).optional().describe("Which tools the sub-brain gets — pick by the item's task type. 'read' (default): read/search/list only, for verification and research items. 'write': the read tools PLUS edit/write on files inside the working directory, for organizing material or drafting documents. 'bash': the write tools PLUS shell commands (cwd pinned to the working directory), for items that must run commands. The file fence applies at every tier: paths outside the working directory are denied and reported back, never retried."),
   item: z.object({
     batchId: z.string().min(1),
     index: z.number().int().min(1),
@@ -1113,19 +1116,22 @@ Call this when the tool you need is listed in <tool_catalog> but missing from yo
 
   // POO-533: the tool description states WHAT the return looks like; badge
   // wording and step-list presentation live in the UI (i18n keys), never here.
+  // POO-553 第二裁定: the brain's tool surface follows 'capability' — the
+  // parent picks it per task type; write/bash stay inside the file fence.
   delegate: `Hand ONE item to a clean one-shot sub-brain and wait for its structured result in this same turn.
 
-Use this when a turn involves many similar items (one call per item — issue several calls in ONE message and they run in parallel, bounded by the system) or when a substantial deliverable needs an independent pass over the raw material.
+Use this when a turn involves many similar items (one call per item — issue several calls in ONE message and they run in parallel) or when a substantial deliverable needs an independent pass over the raw material.
 
 Rules:
 - 'title' is a short item label for the step list — an item name, kept brief.
 - 'task' must be self-contained: the sub-brain sees ONLY this text, never your conversation.
 - 'tier': 'runner' for per-item reading/extraction, 'gatekeeper' for judgment, verification, or rule-setting.
+- 'capability' picks the sub-brain's tools BY TASK TYPE: 'read' (default) for verification/research items — read, search, list, connected data sources only; 'write' for organizing material or drafting documents — the read tools plus edit/write on files inside the working directory; 'bash' for items that must run commands — the write tools plus shell commands (cwd pinned to the working directory). The file fence applies at every tier: paths outside the working directory are denied and reported back. Verification/judgment items must stay on 'read' — the referee holds no pen.
 - For a batch, pass 'item' {batchId, index, total} and issue one call per item.
 - Only name 'model' when the tier default genuinely cannot do the job; a named model requires 'reason'.
 - The result returns status (completed / partial / no_output / timed_out / failed), progress (what is done), conclusion, evidence (sources + quotes) and uncertain items. If status is 'partial', re-dispatch exactly what is missing or do it yourself; never assume unread material was read. If status is 'timed_out' or 'failed', treat that item as NOT done: either re-dispatch it (one fresh call per item) or do it yourself before assembling the deliverable — a batch is complete only when every item returned a usable result.
-- The sub-brain is read-only and cannot reach you: it never asks the user anything, and anything it could not do comes back in the result. Do not mention the delegation machinery in replies unless a result was affected.
-- Do NOT use this for trivial one-line lookups, and never have the sub-brain write the final deliverable — you write it yourself. When the user asks for a deliverable file, resolve its path against the PROJECT WORKING DIRECTORY (the workspace root the task is about), not the session's internal directory.`,
+- The sub-brain cannot reach you: it never asks the user anything, and anything it could not do comes back in the result. Do not mention the delegation machinery in replies unless a result was affected.
+- Do NOT use this for trivial one-line lookups. When a 'write'/'bash' item produces files, the sub-brain works inside the working directory — you still assemble the FINAL deliverable yourself. When the user asks for a deliverable file, resolve its path against the PROJECT WORKING DIRECTORY (the workspace root the task is about), not the session's internal directory.`,
 
 
   goal_update: `Report structured progress on the ACTIVE GOAL of this session (progress / clarification / candidate). This is the ONLY channel the goal system reads — a plain-text summary never updates the goal's state.

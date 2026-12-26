@@ -39,7 +39,9 @@ import {
   DELEGATE_BRAIN_DISALLOWED_TOOLS,
   DELEGATE_BRAIN_SDK_READ_TOOLS,
   buildDelegateBrainProxyTools,
+  delegateBrainDisallowedToolsFor,
   guardDelegateBrainReadPath,
+  sdkBrainToolsForCapability,
   verifyBrainPathForm,
   visibleDelegateBrainDataSourceNames,
 } from '../claude-delegate-brain.ts';
@@ -140,13 +142,12 @@ describe('POO-535: 脑子工具集只含白名单', () => {
     expect(DELEGATE_BRAIN_SDK_READ_TOOLS).not.toContain('LS');
   });
 
-  it('显式排除名单钉住「不在清单内」的词表（M9：防嵌套/防递归/防写）', () => {
+  it('显式排除名单钉住「不在清单内」的词表（M9：防嵌套/防递归；POO-553 第二裁定后 Edit/Write/Bash 随档位放开，网络面恒排除）', () => {
     for (const excluded of [
       'Task',
       'Agent',
-      'Bash',
-      'Write',
-      'Edit',
+      'WebFetch',
+      'WebSearch',
       'mcp__session__delegate',
       'mcp__session__call_llm',
       'mcp__session__spawn_session',
@@ -420,6 +421,86 @@ describe('POO-535: sendDelegateRun（嵌套 query 的脑子执行）', () => {
       };
       return a.sendDelegateRun(runRequest()) as Promise<DelegateResultMessage['result']>;
     }
+  });
+});
+
+// ============================================================
+// 3b. POO-553 第二裁定：工具面随 capability 装配（read/write/bash）
+// ============================================================
+
+describe('POO-553 第二裁定: 脑子工具面随 capability 装配', () => {
+  it('sdkBrainToolsForCapability：read 只读；write +Edit/Write；bash 再 +Bash', () => {
+    expect(sdkBrainToolsForCapability('read')).toEqual(['Read', 'Grep', 'Glob']);
+    expect(sdkBrainToolsForCapability('write')).toEqual(['Read', 'Grep', 'Glob', 'Edit', 'Write']);
+    expect(sdkBrainToolsForCapability('bash')).toEqual(['Read', 'Grep', 'Glob', 'Edit', 'Write', 'Bash']);
+  });
+
+  it('delegateBrainDisallowedToolsFor：Task/Agent/网络面/会话域恒排除；Edit/Write/Bash 随档位让位', () => {
+    for (const name of ['Task', 'Agent', 'WebFetch', 'WebSearch', 'mcp__session__delegate']) {
+      expect(delegateBrainDisallowedToolsFor('read')).toContain(name);
+      expect(delegateBrainDisallowedToolsFor('bash')).toContain(name);
+    }
+    expect(delegateBrainDisallowedToolsFor('read')).toContain('Edit');
+    expect(delegateBrainDisallowedToolsFor('write')).not.toContain('Edit');
+    expect(delegateBrainDisallowedToolsFor('write')).not.toContain('Write');
+    expect(delegateBrainDisallowedToolsFor('write')).toContain('Bash');
+    expect(delegateBrainDisallowedToolsFor('bash')).not.toContain('Bash');
+    expect(delegateBrainDisallowedToolsFor('bash')).not.toContain('Edit');
+    // 网络面 v1 不放开：任何档位都被排除。
+    expect(delegateBrainDisallowedToolsFor('bash')).toContain('WebFetch');
+    expect(delegateBrainDisallowedToolsFor('bash')).toContain('WebSearch');
+  });
+
+  it('缺省 read：query 的 tools 只有读工具；write/bash 装配对应写/命令工具', async () => {
+    const runWithCapability = async (capability?: string): Promise<Record<string, unknown>> => {
+      const agent = makeAgent();
+      let captured: Record<string, unknown> | null = null;
+      agent.delegateBrainQuery = (_prompt: string, options: Record<string, unknown>) => {
+        captured = options;
+        return (async function* () {
+          yield { type: 'result', subtype: 'success' };
+        })();
+      };
+      await agent.sendDelegateRun(runRequest(capability ? { request: { capability } } : {}));
+      return captured!;
+    };
+
+    // 缺省 read：无写/命令工具；排除名单仍含 Edit/Write/Bash。
+    const readOptions = await runWithCapability();
+    expect((readOptions.tools as string[]).sort()).toEqual(['Glob', 'Grep', 'Read']);
+    expect(readOptions.disallowedTools).toContain('Edit');
+    expect(readOptions.disallowedTools).toContain('Write');
+    expect(readOptions.disallowedTools).toContain('Bash');
+
+    // write：+Edit/Write；排除名单让位；Bash 仍排除。
+    const writeOptions = await runWithCapability('write');
+    expect((writeOptions.tools as string[]).sort()).toEqual(['Edit', 'Glob', 'Grep', 'Read', 'Write']);
+    expect(writeOptions.disallowedTools).not.toContain('Edit');
+    expect(writeOptions.disallowedTools).not.toContain('Write');
+    expect(writeOptions.disallowedTools).toContain('Bash');
+
+    // bash：+Edit/Write/Bash；排除名单三者都让位。
+    const bashOptions = await runWithCapability('bash');
+    expect((bashOptions.tools as string[]).sort()).toEqual(['Bash', 'Edit', 'Glob', 'Grep', 'Read', 'Write']);
+    expect(bashOptions.disallowedTools).not.toContain('Bash');
+    expect(bashOptions.disallowedTools).not.toContain('Edit');
+    expect(bashOptions.disallowedTools).not.toContain('Write');
+  });
+
+  it('围栏随档位扩展：Edit/Write 的 file_path 走同一界校验（write 档）；read 档不拦（工具不存在）', () => {
+    const outside = { file_path: '/etc/passwd' } as Record<string, unknown>;
+    // read 档：Edit 不在护栏范围（该档下工具结构性不存在，guard 直放行——
+    // 真正的拦截由显式 tools 数组承担）。
+    expect(guardDelegateBrainReadPath('Edit', outside, '/tmp', 'read').deny).toBeUndefined();
+    // write 档：Edit/Write 界外照拒；界内写回校验后的绝对路径。
+    const denied = guardDelegateBrainReadPath('Edit', outside, '/tmp', 'write');
+    expect(denied.deny).toContain('DELEGATE_PATH_OUTSIDE_BOUNDARY');
+    const deniedWrite = guardDelegateBrainReadPath('Write', { file_path: '~/x' }, '/tmp', 'write');
+    expect(deniedWrite.deny).toContain('DELEGATE_PATH_FORM_FORBIDDEN');
+    // Bash 不在护栏（命令不是路径参数；cwd 钉在 query 的 cwd）。
+    expect(guardDelegateBrainReadPath('Bash', { command: 'ls' }, '/tmp', 'bash').deny).toBeUndefined();
+    // 缺省参数 = read（向后兼容）。
+    expect(guardDelegateBrainReadPath('Read', { file_path: 'a.txt' }, '/tmp').deny).toBeUndefined();
   });
 });
 

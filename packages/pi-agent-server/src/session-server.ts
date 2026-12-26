@@ -2782,9 +2782,15 @@ const delegateRunner = new DelegateRunner({
   },
   // 阻塞 2（后半）：内建读工具按主会话的 toolExecutionPolicy 收敛——
   // app-sandbox 且 enableFileSandboxTools === false 时脑子拿不到
-  // read/grep/find/ls（与主会话 :876-880 的形态对齐）。
+  // read/grep/find/ls（与主会话 :876-880 的形态对齐）。POO-553 第二裁定：
+  // 同一门收敛 write 档的 edit/write（文件工具族同门）。
   includeBuiltinReadTools: () =>
     !(initConfig?.toolExecutionPolicy === 'app-sandbox' && initConfig?.enableFileSandboxTools === false),
+  // POO-553 第二裁定：bash 的策略门——app-sandbox 姿态下主会话本就没有
+  // bash（内建装配在该策略从不注册 bash），脑子同样不给（fail closed
+  // 降级：bash 档退化为 write 工具面）；managed-file-only 的 delegate_run
+  // 已被整条拒绝，不在此列。
+  includeBuiltinBashTools: () => initConfig?.toolExecutionPolicy !== 'app-sandbox',
   createBrainSession,
 });
 

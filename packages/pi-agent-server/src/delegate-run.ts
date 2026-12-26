@@ -31,6 +31,9 @@ import {
   createGrepToolDefinition,
   createFindToolDefinition,
   createLsToolDefinition,
+  createEditToolDefinition,
+  createWriteToolDefinition,
+  createBashToolDefinition,
   type ToolDefinition,
 } from '@mariozechner/pi-coding-agent';
 import type { AgentSession, AgentSessionEvent, AgentToolResult } from '@mariozechner/pi-coding-agent';
@@ -45,8 +48,10 @@ import {
   DELEGATE_BUILTIN_READ_TOOLS,
   DELEGATE_PROJECT_CONTEXT_TOOLS,
   DELEGATE_CONNECTOR_TOOLS,
+  capabilityBuiltinTools,
   delegateProxyToolName,
 } from '../../shared/src/agent/delegate/toolset.ts';
+import { normalizeDelegateCapability } from '../../shared/src/agent/delegate/contract.ts';
 
 /** 主进程代执行的数据源工具（JSON Schema 由主会话的 proxy defs 同源下发）。 */
 export interface DelegateProxyToolSpec {
@@ -69,8 +74,15 @@ export interface DelegateRunnerDeps {
    * 阻塞 2（后半）：内建读工具按主会话的 toolExecutionPolicy 收敛——
    * app-sandbox 且 enableFileSandboxTools === false 时脑子拿不到
    * read/grep/find/ls（对齐主会话 session-server.ts:876-880 的形态）。
+   * POO-553 第二裁定：同一门收敛 write 档的 edit/write（文件工具族同门）。
    */
   includeBuiltinReadTools: () => boolean;
+  /**
+   * POO-553 第二裁定：bash 的策略门（app-sandbox 姿态下主会话没有 bash，
+   * 脑子同样不给——bash 档 fail closed 降级为 write 工具面）。缺省实现
+   * （未接线时）恒 false——bash 只在显式放行的宿主里存在。
+   */
+  includeBuiltinBashTools?: () => boolean;
   /** 起临时会话（session-server 的 createBrainSession 接线）；工具层在
    * 创建时挂上（Pi 的 customTools 只能建会话时给）。 */
   createBrainSession: (request: DelegateRunMessage['request'], tools: ToolDefinition<any>[]) => Promise<{
@@ -163,7 +175,11 @@ export function startDelegateBrain(msg: DelegateRunMessage, deps: DelegateRunner
         },
         isCancelled: () => cancelled,
       };
-      const tools = buildBrainTools(msg, proxySpecs, { ...wiring, includeBuiltins: deps.includeBuiltinReadTools() });
+      const tools = buildBrainTools(msg, proxySpecs, {
+        ...wiring,
+        includeBuiltins: deps.includeBuiltinReadTools(),
+        includeBashTools: deps.includeBuiltinBashTools?.() ?? false,
+      });
       const { session, getModelActual, captureUsage } = await deps.createBrainSession(msg.request, tools);
       if (cancelled) {
         try { session.dispose(); } catch { /* noop */ }
@@ -497,24 +513,41 @@ function buildProxyBrainTool(spec: DelegateProxyToolSpec, delegateId: string, wi
 }
 
 /**
- * 脑子的完整工具层。内建只读工具在 worker 侧执行（带 cwd 范围检查），
- * 数据源工具转发主进程。
+ * 脑子的完整工具层。内建工具在 worker 侧执行，数据源工具转发主进程。
+ * POO-553 第二裁定：内建工具面随 `msg.request.capability` 装配——
+ * - read（缺省）：read/grep/find/ls（guardBuiltinTool 围栏）；
+ * - write：+ edit/write（同一围栏——校验后的绝对路径写回参数再执行，
+ *   界外照拒；新建文件的路径段不存在时围栏按 ENOENT 放行）；
+ * - bash：+ bash（**不包围栏**：命令不是路径参数；cwd 钉在定义的 cwd
+ *   ＝会话工作目录，与主会话 bash 同一姿态，复用其超时与树杀实现）。
+ * `includeBuiltins` 是文件工具族的策略门（app-sandbox 关文件工具时
+ * read/edit/write 一并消失）；`includeBashTools` 是 bash 的策略门
+ * （app-sandbox 姿态下主会话本就没有 bash，脑子同样不给——fail closed
+ * 降级：bash 档退化为 write 工具面）。
  */
-export function buildBrainTools(msg: DelegateRunMessage, proxySpecs: readonly DelegateProxyToolSpec[], wiring: BrainToolWiring & { cwd: string; includeBuiltins: boolean }): ToolDefinition<any>[] {
+export function buildBrainTools(msg: DelegateRunMessage, proxySpecs: readonly DelegateProxyToolSpec[], wiring: BrainToolWiring & { cwd: string; includeBuiltins: boolean; includeBashTools?: boolean }): ToolDefinition<any>[] {
   const builtins: ToolDefinition<any>[] = [];
   const cwd = wiring.cwd;
-  for (const name of wiring.includeBuiltins ? DELEGATE_BUILTIN_READ_TOOLS : []) {
+  const capability = normalizeDelegateCapability(msg.request.capability);
+  const granted = new Set<string>(wiring.includeBuiltins ? capabilityBuiltinTools(capability) : []);
+  if (!wiring.includeBashTools) granted.delete('bash');
+  for (const name of granted) {
     const def = (name === 'read' ? createReadToolDefinition(cwd)
       : name === 'grep' ? createGrepToolDefinition(cwd)
         : name === 'find' ? createFindToolDefinition(cwd)
-          : createLsToolDefinition(cwd)) as ToolDefinition<any>;
-    builtins.push(guardBuiltinTool(def, cwd, wiring.debug));
+          : name === 'ls' ? createLsToolDefinition(cwd)
+            : name === 'edit' ? createEditToolDefinition(cwd)
+              : name === 'write' ? createWriteToolDefinition(cwd)
+                : createBashToolDefinition(cwd)) as ToolDefinition<any>;
+    // 文件工具（read/edit/write + grep/find/ls 的路径参数）走同一围栏；
+    // bash 不拦（命令不是路径参数，姿态与主会话一致）。
+    builtins.push(name === 'bash' ? def : guardBuiltinTool(def, cwd, wiring.debug));
   }
   const proxies = proxySpecs.map(spec => buildProxyBrainTool(spec, msg.id, wiring));
   return [...builtins, ...proxies];
 }
 
-/** 白名单对应的内建与代理工具名清单（接线方校验用）。 */
+/** 白名单对应的内建与代理工具名清单（接线方校验用；read 基线）。 */
 export const DELEGATE_BRAIN_TOOL_NAMES: readonly string[] = [
   ...DELEGATE_BUILTIN_READ_TOOLS,
   ...DELEGATE_PROJECT_CONTEXT_TOOLS.map(delegateProxyToolName),
