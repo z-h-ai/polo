@@ -990,8 +990,8 @@ if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
   exit 0
 fi
 if [ "$1" = "drive" ]; then
-  if [ -n "$FAKE_LARK_DRIVE_EXIT" ]; then exit "$FAKE_LARK_DRIVE_EXIT"; fi
   cp "$STATE.next" "$STATE"
+  if [ -n "$FAKE_LARK_DRIVE_EXIT" ]; then exit "$FAKE_LARK_DRIVE_EXIT"; fi
   OUT="$FAKE_LARK_KEEPALIVE_STDOUT"
   if [ -z "$OUT" ]; then
     OUT='{"decoy":"DECOY-KEEPALIVE-STDOUT-9f3","items":[]}'
@@ -1006,7 +1006,7 @@ exit 3
   interface CliCall { cmd: string[]; env: Record<string, string>; timeoutMs: number }
 
   interface FakeCliOptions {
-    /** `--version` 的输出（只允许版本串形态的值才有意义；诱饵值用于卫生断言） */
+    /** `--version` 的输出（真实工具是 `lark-cli version 1.0.101` 形态；诱饵值用于卫生断言） */
     version?: string
     /** 状态查询模式 exit-nonzero 时的退出码 */
     statusExit?: string
@@ -1028,7 +1028,8 @@ exit 3
         env: {
           ...env,
           FAKE_LARK_STATE: stateFile,
-          FAKE_LARK_VERSION: options.version ?? '1.0.101',
+          // 真实工具的 --version 输出形态（G1）：`lark-cli version 1.0.101`，不是裸版本号。
+          FAKE_LARK_VERSION: options.version ?? 'lark-cli version 1.0.101',
           ...(options.statusExit !== undefined ? { FAKE_LARK_STATUS_EXIT: options.statusExit } : {}),
           ...(options.driveExit !== undefined ? { FAKE_LARK_DRIVE_EXIT: options.driveExit } : {}),
           ...(options.keepaliveStdout !== undefined ? { FAKE_LARK_KEEPALIVE_STDOUT: options.keepaliveStdout } : {}),
@@ -1063,19 +1064,26 @@ exit 3
       writeFileSync(bundled, FAKE_LARK_CLI_SOURCE, { mode: 0o755 })
       const refreshIso = iso(5 * DAY)
       writeFileSync(stateFile, statusJson('valid', refreshIso, iso(2 * HOUR)))
+      // 审查 G6：钉住 POLO_AI_RESOURCES_BASE——环境里设了它，解析会改道资源根，随包路径断言就失真。
+      const savedResourcesBase = process.env.POLO_AI_RESOURCES_BASE
+      delete process.env.POLO_AI_RESOURCES_BASE
+      try {
+        const inspection = inspectConnectorIdentity({ identitiesDir: identitiesRoot, worktree: root, cliRunner: runner })
 
-      const inspection = inspectConnectorIdentity({ identitiesDir: identitiesRoot, worktree: root, cliRunner: runner })
-
-      expect(inspection.status).toBe('pass')
-      expect(inspection.detail).toContain('刷新凭据有效至')
-      expect(inspection.detail).toContain(refreshIso)
-      expect(calls).toHaveLength(1) // 令牌有效不联网、不发起保活
-      expect(calls[0]?.cmd[0]).toBe(bundled) // 随包候选路径入选
-      expect(calls[0]?.cmd.slice(1)).toEqual(['auth', 'status', '--json'])
-      expect(calls[0]?.timeoutMs).toBe(30_000)
-      expect(calls[0]?.env.HOME).toBe(identityDir)
-      expect(calls[0]?.env.XDG_CONFIG_HOME).toBe(join(identityDir, '.config'))
-      for (const decoy of DECOYS) expect(inspection.detail).not.toContain(decoy)
+        expect(inspection.status).toBe('pass')
+        expect(inspection.detail).toContain('刷新凭据有效至')
+        expect(inspection.detail).toContain(refreshIso)
+        expect(calls).toHaveLength(1) // 令牌有效不联网、不发起保活
+        expect(calls[0]?.cmd[0]).toBe(bundled) // 随包候选路径入选
+        expect(calls[0]?.cmd.slice(1)).toEqual(['auth', 'status', '--json'])
+        expect(calls[0]?.timeoutMs).toBe(30_000)
+        expect(calls[0]?.env.HOME).toBe(identityDir)
+        expect(calls[0]?.env.XDG_CONFIG_HOME).toBe(join(identityDir, '.config'))
+        for (const decoy of DECOYS) expect(inspection.detail).not.toContain(decoy)
+      } finally {
+        if (savedResourcesBase === undefined) delete process.env.POLO_AI_RESOURCES_BASE
+        else process.env.POLO_AI_RESOURCES_BASE = savedResourcesBase
+      }
     })
 
     it('CI-02 快过期 → 保活调用后复检变 valid：autofixed，调用显式带 --as user（审查 P1-1）', () => {
@@ -1195,15 +1203,18 @@ exit 3
     it('CI-07 工具缺失时不使用 PATH 上的工具（PATH 前的假 CLI 不被触发），结果 pass 带「未安装」', () => {
       const root = tempRoot('ci07')
       const { identitiesRoot } = makeIdentityFixture(root)
-      // PATH 前面放一个会留痕迹的假 lark-cli：若解析回落 PATH，它会写出 marker。
+      // PATH 前面放一个会留痕迹的假 lark-cli：若解析回落 PATH，它会 touch FAKE_PATH_MARKER
+      // 指向的路径（审查 G6：marker 路径经环境变量传入，断言才不是空的）。
       const pathDir = join(root, 'path-fake')
       mkdirSync(pathDir, { recursive: true, mode: 0o700 })
       const marker = join(root, 'path-fake-invoked.marker')
-      writeFileSync(join(pathDir, 'lark-cli'), `#!/bin/sh\ntouch "$1"\n`, { mode: 0o755 })
+      writeFileSync(join(pathDir, 'lark-cli'), `#!/bin/sh\ntouch "$FAKE_PATH_MARKER"\n`, { mode: 0o755 })
       const savedPath = process.env.PATH
       const savedResourcesBase = process.env.POLO_AI_RESOURCES_BASE
+      const savedPathMarker = process.env.FAKE_PATH_MARKER
       process.env.PATH = `${pathDir}:${savedPath ?? ''}`
       delete process.env.POLO_AI_RESOURCES_BASE
+      process.env.FAKE_PATH_MARKER = marker
       try {
         // worktree 里没有随包 CLI：解析应停在候选路径判「未安装」，绝不执行 PATH 上的假工具。
         const inspection = inspectConnectorIdentity({
@@ -1221,6 +1232,8 @@ exit 3
         else process.env.PATH = savedPath
         if (savedResourcesBase === undefined) delete process.env.POLO_AI_RESOURCES_BASE
         else process.env.POLO_AI_RESOURCES_BASE = savedResourcesBase
+        if (savedPathMarker === undefined) delete process.env.FAKE_PATH_MARKER
+        else process.env.FAKE_PATH_MARKER = savedPathMarker
       }
     })
 
@@ -1255,71 +1268,123 @@ exit 3
       expect(c.detail).toContain('状态查询输出无法解析')
       expect(c.detail).not.toContain('重新真实授权')
 
-      // d) 目录里有凭据库（.lark-cli）而工具报 status:missing → 「工具读不出这份身份」+ 白名单版本串
+      // d) 工具报 status:missing → 「读不出身份」成因并列三种；锁定版本可读且与当前不同时点名版本不一致
+      //    （G1：真实工具 --version 输出是 `lark-cli version 1.0.98`，取首行里的版本片段）
       const rootD = tempRoot('ci08d')
       const { identitiesRoot: irD, identityDir } = makeIdentityFixture(rootD)
-      const fakeD = makeFakeCli(rootD, { version: '1.0.98' })
+      const fakeD = makeFakeCli(rootD, { version: 'lark-cli version 1.0.98' })
       writeFileSync(fakeD.stateFile, missingStatusJson())
-      const d = inspectConnectorIdentity({ identitiesDir: irD, cliPath: fakeD.cliPath, cliRunner: fakeD.runner })
+      const d = inspectConnectorIdentity({
+        identitiesDir: irD,
+        cliPath: fakeD.cliPath,
+        cliRunner: fakeD.runner,
+        lockedLarkCliVersion: '1.0.101',
+      })
       expect(d.status).toBe('pass')
-      expect(d.detail).toContain('工具读不出这份身份（多半是 lark-cli 版本与建立夹具时不一致）')
-      expect(d.detail).toContain('工具版本 1.0.98')
+      expect(d.detail).toContain('工具读不出这份身份（未完成授权、授权已被撤销，或工具版本与建立夹具时不一致）')
+      expect(d.detail).toContain('版本不一致（当前 1.0.98，锁定 1.0.101）')
       expect(d.detail).not.toContain('重新真实授权')
-      expect(d.notes.join('\n')).toContain('identity unreadable by cli (version 1.0.98)')
+      expect(d.notes.join('\n')).toContain('identity unreadable by cli (version 1.0.98, locked 1.0.101)')
       // 真跑过 --version 探针
       expect(fakeD.calls.some((call) => call.cmd.slice(1)[0] === '--version')).toBe(true)
       expect(existsSync(join(identityDir, '.lark-cli'))).toBe(true)
     })
 
-    it('CI-09 版本串卫生：--version 输出不是 1.0.101 形态时一律不带出（审查 P1-2/P2-2）', () => {
+    it('CI-09 版本串卫生：--version 输出取不到白名单片段时一律不带出（审查 P1-2/P2-2/G1）', () => {
       const root = tempRoot('ci09')
       const { identitiesRoot } = makeIdentityFixture(root)
-      const fake = makeFakeCli(root, { version: '1.0.98-beta DECOY-VERSION-X9' })
+      const fake = makeFakeCli(root, { version: 'lark-cli version unknown DECOY-VERSION-X9' })
       writeFileSync(fake.stateFile, missingStatusJson())
-      const inspection = inspectConnectorIdentity({ identitiesDir: identitiesRoot, cliPath: fake.cliPath, cliRunner: fake.runner })
+      const inspection = inspectConnectorIdentity({
+        identitiesDir: identitiesRoot,
+        cliPath: fake.cliPath,
+        cliRunner: fake.runner,
+        lockedLarkCliVersion: null,
+      })
       expect(inspection.detail).toContain('工具读不出这份身份')
-      expect(inspection.detail).not.toContain('工具版本')
-      expect(inspection.detail).not.toContain('1.0.98-beta')
+      expect(inspection.detail).not.toContain('版本不一致')
       expect(inspection.detail).not.toContain('DECOY-VERSION-X9')
       expect(inspection.notes.join('\n')).not.toContain('DECOY-VERSION-X9')
     })
 
-    it('CI-10 保活调用失败三态（审查 P2-1/P2-3）：退出非 0、退出 0 但 ok:false、复检仍 needs_refresh → 「未能保活」不误导', () => {
-      // a) 保活调用退出非 0 → 保活调用未成功，且不再复检
+    it('CI-15 锁定版本与当前工具相同时不提版本不一致（G2：版本只能证伪不能证实）', () => {
+      const root = tempRoot('ci15')
+      const { identitiesRoot } = makeIdentityFixture(root)
+      const fake = makeFakeCli(root, { version: 'lark-cli version 1.0.101' })
+      writeFileSync(fake.stateFile, missingStatusJson())
+      const inspection = inspectConnectorIdentity({
+        identitiesDir: identitiesRoot,
+        cliPath: fake.cliPath,
+        cliRunner: fake.runner,
+        lockedLarkCliVersion: '1.0.101',
+      })
+      expect(inspection.status).toBe('pass')
+      expect(inspection.detail).toContain('工具读不出这份身份（未完成授权、授权已被撤销，或工具版本与建立夹具时不一致）')
+      expect(inspection.detail).not.toContain('版本不一致')
+      expect(inspection.detail).not.toContain('重新真实授权')
+    })
+
+    it('CI-10 保活之后一律复检（G3）：退出非 0 / ok:false 只在复检仍失败时选原因；搜索被拒但令牌已刷新 → autofixed', () => {
+      const stillNeeds = statusJson('needs_refresh', iso(1 * DAY), iso(-HOUR))
+
+      // a) 保活调用退出非 0，复检仍是 needs_refresh → 原因选「保活调用退出码 5」，复检确实发生
       const rootA = tempRoot('ci10a')
       const { identitiesRoot: irA } = makeIdentityFixture(rootA)
       const fakeA = makeFakeCli(rootA, { driveExit: '5' })
-      writeFileSync(fakeA.stateFile, statusJson('needs_refresh', iso(1 * DAY), iso(-HOUR)))
+      writeFileSync(fakeA.stateFile, stillNeeds)
+      writeFileSync(`${fakeA.stateFile}.next`, stillNeeds)
       const a = inspectConnectorIdentity({ identitiesDir: irA, cliPath: fakeA.cliPath, cliRunner: fakeA.runner })
       expect(a.status).toBe('pass')
-      expect(a.detail).toContain('未能保活（保活调用未成功）')
+      expect(a.detail).toContain('未能保活（保活调用退出码 5）')
       expect(a.detail).not.toContain('重新真实授权')
-      expect(fakeA.calls).toHaveLength(2) // 状态 + 保活；无复检
+      expect(fakeA.calls).toHaveLength(3) // 状态 + 保活 + 复检（G3：不再跳过复检）
 
-      // b) 保活调用退出 0 但信封 ok:false（真工具被拒形态）→ 同样按未成功
+      // b) 保活退出 0 但信封 ok:false，复检仍 needs_refresh → 「保活调用未成功（工具返回 ok:false）」
       const rootB = tempRoot('ci10b')
       const { identitiesRoot: irB } = makeIdentityFixture(rootB)
       const fakeB = makeFakeCli(rootB, { keepaliveStdout: '{"ok":false,"decoy":"DECOY-KEEPALIVE-STDOUT-9f3"}' })
-      writeFileSync(fakeB.stateFile, statusJson('needs_refresh', iso(1 * DAY), iso(-HOUR)))
+      writeFileSync(fakeB.stateFile, stillNeeds)
+      writeFileSync(`${fakeB.stateFile}.next`, stillNeeds)
       const b = inspectConnectorIdentity({ identitiesDir: irB, cliPath: fakeB.cliPath, cliRunner: fakeB.runner })
       expect(b.status).toBe('pass')
-      expect(b.detail).toContain('未能保活（保活调用未成功）')
+      expect(b.detail).toContain('未能保活（保活调用未成功（工具返回 ok:false））')
       expect(b.detail).not.toContain('重新真实授权')
       expect(b.notes.join('\n')).toContain('keepalive envelope: ok=false')
-      expect(fakeB.calls).toHaveLength(2)
+      expect(fakeB.calls).toHaveLength(3)
 
-      // c) 保活退出 0 且信封 ok:true，但复检仍是 needs_refresh → 保活后令牌仍未刷新
+      // c) 保活退出 0 且信封 ok:true，复检仍 needs_refresh → 「保活后令牌仍未刷新」
       const rootC = tempRoot('ci10c')
       const { identitiesRoot: irC } = makeIdentityFixture(rootC)
       const fakeC = makeFakeCli(rootC)
-      const stillNeeds = statusJson('needs_refresh', iso(1 * DAY), iso(-HOUR))
       writeFileSync(fakeC.stateFile, stillNeeds)
-      writeFileSync(`${fakeC.stateFile}.next`, stillNeeds) // 保活「成功」但状态没变
+      writeFileSync(`${fakeC.stateFile}.next`, stillNeeds)
       const c = inspectConnectorIdentity({ identitiesDir: irC, cliPath: fakeC.cliPath, cliRunner: fakeC.runner })
       expect(c.status).toBe('pass')
       expect(c.detail).toContain('未能保活（保活后令牌仍未刷新）')
       expect(c.detail).not.toContain('重新真实授权')
       expect(fakeC.calls).toHaveLength(3)
+
+      // d) 搜索被拒（退出非 0）但令牌其实已刷新 → autofixed（G3 关键回归：不再留假「未能保活」）
+      const rootD = tempRoot('ci10d')
+      const { identitiesRoot: irD } = makeIdentityFixture(rootD)
+      const fakeD = makeFakeCli(rootD, { driveExit: '5' })
+      writeFileSync(fakeD.stateFile, statusJson('needs_refresh', iso(1 * DAY), iso(-HOUR)))
+      writeFileSync(`${fakeD.stateFile}.next`, statusJson('valid', iso(6 * DAY), iso(2 * HOUR)))
+      const d = inspectConnectorIdentity({ identitiesDir: irD, cliPath: fakeD.cliPath, cliRunner: fakeD.runner })
+      expect(d.status).toBe('autofixed')
+      expect(d.detail).toContain('已自动保活')
+      expect(fakeD.calls).toHaveLength(3)
+
+      // e) 信封 ok:false 但令牌其实已刷新 → 同样 autofixed
+      const rootE = tempRoot('ci10e')
+      const { identitiesRoot: irE } = makeIdentityFixture(rootE)
+      const fakeE = makeFakeCli(rootE, { keepaliveStdout: '{"ok":false}' })
+      writeFileSync(fakeE.stateFile, statusJson('needs_refresh', iso(1 * DAY), iso(-HOUR)))
+      writeFileSync(`${fakeE.stateFile}.next`, statusJson('valid', iso(6 * DAY), iso(2 * HOUR)))
+      const e = inspectConnectorIdentity({ identitiesDir: irE, cliPath: fakeE.cliPath, cliRunner: fakeE.runner })
+      expect(e.status).toBe('autofixed')
+      expect(e.detail).toContain('已自动保活')
+      expect(fakeE.calls).toHaveLength(3)
     })
 
     it('CI-11 注入 now 的过期边界：refreshExpiresAt 恰好等于现在按过期，晚 1 秒仍可保活', () => {

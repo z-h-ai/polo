@@ -54,13 +54,16 @@
  *                   1.0.98 读不动 1.0.101 建的身份）；未安装 → pass 写明候选路径并提示不要改用
  *                   PATH 版本。feishu 身份跑 `lark-cli auth status --json`（HOME/XDG_CONFIG_HOME
  *                   指到身份目录，30s 超时）：tokenStatus=valid → pass；needs_refresh 且刷新
- *                   凭据未过期 → 发一次保活调用（60s 超时，显式 --as user，信封 ok:false 按未成功）
- *                   后复检，变 valid → autofixed，否则 pass 带「未能保活」原因类别。读不出按
- *                   原因分流（审查 P1-2，全部仍 pass 不阻塞、不误导去重新授权）：退出码拿不到 →
- *                   「工具超时或无法执行」；退出码非 0 → 「状态查询退出码 N」；输出无法解析 →
- *                   「输出无法解析」；目录里有凭据库但工具报 missing/缺 user → 「工具读不出这份
- *                   身份」（多半是 lark-cli 版本与建立夹具时不一致，附白名单版本串）。只有刷新
- *                   凭据明确已过期或明确未配置才报「身份夹具已失效」与采集处置。本项永远不阻塞
+ *                   凭据未过期（或状态未知）→ 发一次保活调用（60s 超时，显式 --as user）之后
+ *                   一律复检（G3：搜索被拒不代表令牌没刷新），复检变 valid → autofixed，仍失败
+ *                   才按调用结果选原因（退出非 0 → 「保活调用退出码 N」；退出 0 但信封 ok:false →
+ *                   「保活调用未成功（工具返回 ok:false）」；其余 → 「保活后令牌仍未刷新」）。
+ *                   读不出按原因分流（审查 P1-2，全部仍 pass 不阻塞、不误导去重新授权）：退出码
+ *                   拿不到 → 「工具超时或无法执行」；退出码非 0 → 「状态查询退出码 N」；输出无法
+ *                   解析 → 「输出无法解析」；工具报 missing/缺 user → 「工具读不出这份身份」，
+ *                   成因并列未完成授权、授权已被撤销、工具版本与建立夹具时不一致（G2：锁定版本
+ *                   可读且与当前不同才点名版本不一致）。只有刷新凭据明确已过期才报「身份夹具
+ *                   已失效」与采集处置。本项永远不阻塞
  *                   且整项包 try/catch 兜底（审查 P3-6：内部错误也落 pass，绝不拖垮整次预检）。
  *                   输出卫生（审查 P2-2）：tokenStatus 走白名单、时间经 Date.parse 校验后
  *                   toISOString，detail/notes 只含平台、状态、ISO 时间、白名单版本串与固定文案，
@@ -182,7 +185,7 @@ export interface PreflightOptions {
   queryStaging?: StagingQuery
   /** 第 7 项可注入：连接器身份夹具根目录；缺省按 POLO_ACCEPTANCE_CONNECTOR_IDENTITIES_DIR / 默认路径解析（POO-546） */
   connectorIdentitiesDir?: string
-  /** 第 7 项可注入：lark-cli 路径（null=按找不到处理）；缺省随包 → PATH 自动解析 */
+  /** 第 7 项可注入：lark-cli 路径（null=按找不到处理）；缺省按随包候选路径存在性解析，不回落 PATH（G7） */
   connectorCliPath?: string | null
   /** 第 7 项可注入：lark-cli 命令跑器（单测假 CLI） */
   connectorCliRunner?: CliRunner
@@ -537,23 +540,32 @@ function readUserIdentityStatus(cliPath: string, identityDir: string, cliRunner:
   }
 }
 
-/** 只放行形如 `1.0.101` 的版本串（审查 P1-2）：其余一律不带，任意文本进不了输出。 */
-const CLI_VERSION_PATTERN = /^\d+\.\d+\.\d+$/
+/** 只放行形如 `1.0.101` 的版本串（审查 P1-2/G1）：真实工具输出是 `lark-cli version 1.0.101`，
+ * 所以取首行里第一个匹配片段；其余一律不带，任意文本进不了输出。 */
+const CLI_VERSION_PATTERN = /\d+\.\d+\.\d+/
 
-/** 探一次工具版本号（只在「工具读不出身份」时用于诊断）；拿不到就省略，不编造。 */
+/** 探一次工具版本号（只在「工具读不出身份」时用于诊断）；首行取不到版本片段就按 unknown，不编造。 */
 function probeCliVersion(cliPath: string, cliRunner: CliRunner): string | null {
   const run = cliRunner([cliPath, '--version'], { ...process.env } as Record<string, string>, VERSION_TIMEOUT_MS)
   if (run.exitCode !== 0) return null
   const firstLine = run.stdout.trim().split('\n')[0]?.trim() ?? ''
-  return CLI_VERSION_PATTERN.test(firstLine) ? firstLine : null
+  return firstLine.match(CLI_VERSION_PATTERN)?.[0] ?? null
 }
 
-/** 身份目录里是否还留着 CLI 的凭据库（.lark-cli 或 Library/Application Support/lark-cli）。 */
-function hasLocalCredentialStore(identityDir: string): boolean {
-  return (
-    existsSync(join(identityDir, '.lark-cli')) ||
-    existsSync(join(identityDir, 'Library', 'Application Support', 'lark-cli'))
-  )
+/**
+ * 读 scripts/lark-cli-runtime-lock.json 里的锁定版本（审查 G2）：与当前工具版本不同时，
+ * 「读不出身份」文案点名版本不一致。读不到文件、字段缺失或不是裸版本串形态都按 unknown。
+ */
+function readLockedLarkCliVersion(worktree: string): string | null {
+  try {
+    const parsed = JSON.parse(
+      readFileSync(join(worktree, 'scripts', 'lark-cli-runtime-lock.json'), 'utf8'),
+    ) as { version?: unknown }
+    const version = typeof parsed.version === 'string' ? parsed.version : ''
+    return /^\d+\.\d+\.\d+$/.test(version) ? version : null
+  } catch {
+    return null
+  }
 }
 
 function isFuture(iso: string | undefined, now: Date): boolean {
@@ -571,14 +583,16 @@ type IdentityOutcome =
   | { kind: 'unreadable'; reason: string } // 审查 P1-2 分流：固定文案（可含数字/白名单版本串）
 
 /**
- * 对一个 feishu 身份目录做保活（POO-546；审查 P1-2/P1-1/P2-1 修订）：
+ * 对一个 feishu 身份目录做保活（POO-546；审查 P1-2/P1-1/P2-1/G2/G3 修订）：
  * valid 直接过（不联网）；needs_refresh 且刷新凭据未过期（或状态未知）→ 发一次
- * 显式 `--as user` 的只读搜索触发滚动刷新（60s 超时，信封 ok:false 按未成功——
- * 真工具被拒时退出 0 返回 {"ok":false}），复检变 valid 即 autofixed；读不出按
- * 原因分流（超时/退出码非 0/输出无法解析/工具读不出身份——目录里还有凭据库而
- * 工具报 missing 或干脆没有 user，多半是 CLI 版本与建立夹具时不一致，附白名单
- * 版本串）；只有刷新凭据明确已过期或明确未配置才判 stale（重新授权处置）。全部
- * 永不阻塞。命令输出读完即丢——只进日志类别与数字，不进 detail。
+ * 显式 `--as user` 的只读搜索触发滚动刷新（60s 超时），之后**一律复检**（G3：搜索
+ * 被拒——退出非 0 或信封 ok:false——不代表令牌没刷新，缺权限/限流都会留下假失败；
+ * 复检变 valid 即 autofixed，调用结果只在复检仍失败时用来选原因文案）。读不出按
+ * 原因分流（超时/退出码非 0/输出无法解析/工具读不出身份——身份目录本来就按有凭据库
+ * 筛出，工具报 missing 或干脆没有 user 时成因并列：未完成授权、授权已被撤销、工具
+ * 版本与建立夹具时不一致；锁定版本可读且与当前不同时点名版本不一致）。只有刷新凭据
+ * 明确已过期才判 stale（重新授权处置）。全部永不阻塞。命令输出读完即丢——只进日志
+ * 类别与数字，不进 detail。
  */
 function keepaliveIdentity(
   cliPath: string,
@@ -586,6 +600,7 @@ function keepaliveIdentity(
   cliRunner: CliRunner,
   now: Date,
   notes: string[],
+  lockedVersion: string | null,
 ): IdentityOutcome {
   const read = readUserIdentityStatus(cliPath, identityDir, cliRunner)
   if (read.kind === 'no-answer') {
@@ -602,21 +617,15 @@ function keepaliveIdentity(
   }
   const user = read.user
   if (!user || user.reportedStatus === 'missing') {
-    // 目录里还有凭据库而工具报 missing / 干脆没报 user = 工具读不出这份身份
-    // （旧版 CLI 读不懂新版建立的凭据，1.0.98 对 1.0.101 实证）；没有凭据库才是
-    // 真未配置。旧实现把两者都折成「已失效」，会把人引向最贵的重新扫码。
-    if (user === null || hasLocalCredentialStore(identityDir)) {
-      const version = probeCliVersion(cliPath, cliRunner)
-      notes.push(`# status read: identity unreadable by cli (version ${version ?? 'unknown'})`)
-      return {
-        kind: 'unreadable',
-        reason: version
-          ? `工具读不出这份身份（多半是 lark-cli 版本与建立夹具时不一致），工具版本 ${version}`
-          : '工具读不出这份身份（多半是 lark-cli 版本与建立夹具时不一致）',
-      }
+    // 工具报 missing / 干脆没报 user：成因并列三种（G2），版本只能证伪不能证实——
+    // 锁定版本与当前工具不同才点名版本不一致，相同或读不到就不提版本这一条。
+    const currentVersion = probeCliVersion(cliPath, cliRunner)
+    notes.push(`# status read: identity unreadable by cli (version ${currentVersion ?? 'unknown'}, locked ${lockedVersion ?? 'unknown'})`)
+    let reason = '工具读不出这份身份（未完成授权、授权已被撤销，或工具版本与建立夹具时不一致）'
+    if (lockedVersion && currentVersion && lockedVersion !== currentVersion) {
+      reason += `；版本不一致（当前 ${currentVersion}，锁定 ${lockedVersion}）`
     }
-    notes.push('# status: not configured in this identity dir')
-    return { kind: 'stale' }
+    return { kind: 'unreadable', reason }
   }
   if (user.tokenStatus === 'valid') {
     notes.push(`# token valid, refresh until ${user.refreshExpiresAt ?? '-'}`)
@@ -637,15 +646,21 @@ function keepaliveIdentity(
       KEEPALIVE_TIMEOUT_MS,
     )
     notes.push(`# keepalive call exit ${run.exitCode ?? 'unknown'}`)
-    if (run.exitCode !== 0) return { kind: 'keepalive-failed', reason: '保活调用未成功' }
-    try {
-      const envelope = JSON.parse(run.stdout) as { ok?: unknown }
-      if (envelope !== null && typeof envelope === 'object' && envelope.ok === false) {
-        notes.push('# keepalive envelope: ok=false')
-        return { kind: 'keepalive-failed', reason: '保活调用未成功' }
+    // G3：调用结果只用来在复检仍失败时选原因文案，不再据此提前返回——
+    // 搜索被拒（退出非 0 / 信封 ok:false）不代表令牌没刷新。
+    let callFailureReason: string | null = null
+    if (run.exitCode !== 0) {
+      callFailureReason = `保活调用退出码 ${run.exitCode}`
+    } else {
+      try {
+        const envelope = JSON.parse(run.stdout) as { ok?: unknown }
+        if (envelope !== null && typeof envelope === 'object' && envelope.ok === false) {
+          notes.push('# keepalive envelope: ok=false')
+          callFailureReason = '保活调用未成功（工具返回 ok:false）'
+        }
+      } catch {
+        // stdout 不是 JSON 信封：只按复检裁决。
       }
-    } catch {
-      // stdout 不是 JSON 信封：退出 0 就继续复检，由复检裁决。
     }
     const after = readUserIdentityStatus(cliPath, identityDir, cliRunner)
     if (after.kind === 'ok' && after.user?.tokenStatus === 'valid') {
@@ -653,7 +668,7 @@ function keepaliveIdentity(
       return { kind: 'autofixed', refreshExpiresAt: after.user.refreshExpiresAt }
     }
     notes.push('# recheck: still not valid')
-    return { kind: 'keepalive-failed', reason: '保活后令牌仍未刷新' }
+    return { kind: 'keepalive-failed', reason: callFailureReason ?? '保活后令牌仍未刷新' }
   }
   if (refreshKnownExpired) {
     notes.push(`# token ${user.tokenStatus}, refresh expired at ${user.refreshExpiresAt}`)
@@ -674,6 +689,8 @@ export interface ConnectorIdentityInspectionInput {
   cliRunner?: CliRunner
   /** 注入当前时间（单测定死「过期/未过期」边界） */
   now?: Date
+  /** 注入锁定版本（单测）；缺省读 <worktree>/scripts/lark-cli-runtime-lock.json，读不到按 unknown（G2） */
+  lockedLarkCliVersion?: string | null
 }
 
 export interface ConnectorIdentityInspection {
@@ -723,9 +740,13 @@ export function inspectConnectorIdentity(input: ConnectorIdentityInspectionInput
 
   const cliRunner = input.cliRunner ?? defaultCliRunner
   const now = input.now ?? new Date()
+  const lockedVersion = input.lockedLarkCliVersion !== undefined
+    ? input.lockedLarkCliVersion
+    : readLockedLarkCliVersion(input.worktree ?? process.cwd())
+  notes.push(`# lark-cli locked version: ${lockedVersion ?? 'unknown'}`)
   const outcomes = feishuIdentities.map((identity) => {
     notes.push(`# identity: ${identity.dir}`)
-    return keepaliveIdentity(cliPath, identity.dir, cliRunner, now, notes)
+    return keepaliveIdentity(cliPath, identity.dir, cliRunner, now, notes, lockedVersion)
   })
 
   // detail：问题短语在前（「⚠️ 身份夹具已失效」「⚠️ 未能保活」「⚠️ 读不出/未完成」要在开头），健康短语在后。

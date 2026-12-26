@@ -63,7 +63,7 @@ stub 复用生产分享服务的路由实现（`apps/public-api`）加进程内�
 | `--evidence-dir <目录>` | 证据目录；不能在工作树内；缺省也读环境变量 `POLO_ACCEPTANCE_EVIDENCE_DIR`（只对 launch 与 login 生效，stop 不读环境变量）；`login.ts` 必须给 |
 | `--debug-port <端口>` | 缺省 0（系统分配）；指定了且被占用就直接失败，不起进程 |
 | `--viewer-url <回环 origin>` | POO-432：分享服务地址覆盖，写入子进程环境 `POLO_AI_VIEWER_URL`。只接受 `http://127.0.0.1:<端口>`、`http://localhost:<端口>` 或 `http://[::1]:<端口>`（必带显式端口，不带路径/查询/锚点；非法值解析期即拒，退出 2）。仅未打包运行生效——打包客户端恒用生产常量 `app.polo.z-h-ai.com`，环境变量被忽略。`stop` 不接受该参数 |
-| `--seed-connectors` | POO-546：启动前把连接器身份夹具（`~/.polo-acceptance/connector-identities/`，可用环境变量 `POLO_ACCEPTANCE_CONNECTOR_IDENTITIES_DIR` 覆盖）合并播种进实例 `config/connectors/`，连接器「已连接」状态免扫码（夹具绑定验收账号与空间）。夹具目录缺失或没有任何平台的 `config/connectors` 直接失败（`SEED_CONNECTORS_MISSING`，退出 2），不静默退化。结果 JSON 带 `seeded_connectors` 字段。`stop` 不接受该参数 |
+| `--seed-connectors` | POO-546：启动前把连接器身份夹具（`~/.polo-acceptance/connector-identities/`，可用环境变量 `POLO_ACCEPTANCE_CONNECTOR_IDENTITIES_DIR` 覆盖）合并播种进实例 `config/connectors/`，连接器「已连接」状态免扫码（夹具绑定验收账号与空间）。清空实例目录之前先完成预检与夹具账号记录解析（G4）：夹具目录缺失或没有平台带 `config/connectors` 报 `SEED_CONNECTORS_MISSING`、账号记录损坏报 `SEED_CONNECTORS_INVALID`，都退出 2 且实例目录原样保留。播种只带本平台的连接记录（记录里混着的其他平台行不进实例），多个平台提供同名账号记录时按 `space + connectorId` 并集合并，不后写覆盖先写。结果 JSON 带 `seeded_connectors` 字段。`stop` 不接受该参数 |
 | `stop --purge` | 收尾时删除整个实例目录 |
 
 退出码：0 成功；1 启动或登录失败（进程已清理）；2 用法错误。标准输出只有一个 JSON 结果对象，过程信息走标准错误（前缀 `[live-admin]`）。失败时字段是 `ok`、`code`、`message`、`hint`、`stderrTail`（客户端标准错误末 20 行，已脱敏）。

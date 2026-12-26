@@ -41,12 +41,30 @@ export interface SeedConnectorIdentitiesInput {
 const SEED_HINT =
   '先对验收实例做一次真实授权（连接飞书），再把实例 config/connectors/ 下的账号记录与 feishu-home/<作用域目录> 采集进夹具目录（保持 <平台>/config/connectors/ 结构），之后启动加 --seed-connectors 即可免扫码。'
 
+/** 夹具账号记录损坏时的处置（审查 G4：让人重采夹具，不劝人重新授权）。 */
+const SEED_INVALID_HINT =
+  '夹具账号记录损坏：重新采集夹具——以验收实例 config/connectors/ 为准重新拷一份进夹具目录（保持 <平台>/config/connectors/ 结构）。'
+
+/** 账号记录文件名 → spaceId → connectorId → 行（连接实例）。 */
+type AccountRecordBuffer = Map<string, Map<string, Map<string, Record<string, unknown>>>>
+
+/** 播种计划：夹具根、可播种平台名与已解析的账号记录行（全部纯读，在清空实例目录之前算好）。 */
+export interface SeedPlan {
+  identitiesDir: string
+  platforms: string[]
+  accountRecords: AccountRecordBuffer
+}
+
 /**
- * 播种前的存在性预检（审查 P3-1）：夹具根存在，且至少一个平台带 config/connectors。
- * 返回可播种的平台名（字典序）；不满足就抛 SEED_CONNECTORS_MISSING（退出码 2）。
- * launch.ts 在清空实例目录之前调用它——夹具缺失时实例目录原样保留，不被 rmSync 抹掉。
+ * 播种前的存在性预检 + 夹具账号记录解析（审查 P3-1/G4：纯读操作全部在清空实例
+ * 目录之前完成，夹具缺失或记录损坏时实例目录原样保留，不被 rmSync 抹掉）：
+ * - 夹具根存在，且至少一个平台带 config/connectors，否则抛 SEED_CONNECTORS_MISSING
+ *   （退出码 2）；
+ * - 各平台顶层的 *.json 账号记录就地读取解析（只收集 connectorId === <平台> 的行），
+ *   记录不是合法 JSON 抛 SEED_CONNECTORS_INVALID（退出码 2，处置是重新采集夹具）。
+ * 清空之后只做拷贝与写入（applySeedConnectorIdentities），不再读夹具。
  */
-export function assertSeedableIdentities(identitiesDir: string): string[] {
+export function assertSeedableIdentities(identitiesDir: string): SeedPlan {
   if (!existsSync(identitiesDir)) {
     throw new LiveAdminError(
       'SEED_CONNECTORS_MISSING',
@@ -68,31 +86,33 @@ export function assertSeedableIdentities(identitiesDir: string): string[] {
       SEED_HINT,
     )
   }
-  return platforms
-}
-
-/** 账号记录文件名 → spaceId → connectorId → 行（连接实例）。 */
-type AccountRecordBuffer = Map<string, Map<string, Map<string, Record<string, unknown>>>>
-
-/**
- * 把夹具播种进实例（POO-546；审查 P1-3/P3-3 修订）：
- * - 身份目录（<平台>-home/ 等）逐平台递归拷入 <instanceDir>/config/connectors/，
- *   目录一律 0700、文件保留源权限、软链不跟随——原样复制链接本身；每层跳过
- *   locks/ 目录与 *.tmp.* 临时文件（审查 P3-2）。
- * - 账号记录（顶层 *.json）按平台过滤：只取 connectorId === <平台> 的行（真机冒烟：
- *   飞书夹具的记录里混着 wechat 行，全量拷会把「微信已连接」凭空带进实例）。
- *   多个平台提供同名账号记录、或实例已有同名文件时，按 space + connectorId
- *   做并集合并写进同一份文件，不后写覆盖先写、不清空既有行。
- * 夹具目录不存在或没有任何平台的 config/connectors 时抛 SEED_CONNECTORS_MISSING
- * （退出码 2）：宁可明确失败，不静默退化成「未播种还继续跑」。
- * 返回播种的平台名（按字典序）。
- */
-export function seedConnectorIdentities({ instanceDir, identitiesDir }: SeedConnectorIdentitiesInput): string[] {
-  const platforms = assertSeedableIdentities(identitiesDir)
-  const target = join(instanceDir, 'config', 'connectors')
   const accountRecords: AccountRecordBuffer = new Map()
   for (const platform of platforms) {
     const connectorsDir = join(identitiesDir, platform, 'config', 'connectors')
+    for (const entry of readdirSync(connectorsDir, { withFileTypes: true })) {
+      if (isSkippedName(entry.name, entry.isDirectory())) continue
+      if (entry.isFile() && entry.name.endsWith('.json')) {
+        collectPlatformAccountRows(join(connectorsDir, entry.name), entry.name, platform, accountRecords)
+      }
+    }
+  }
+  return { identitiesDir, platforms, accountRecords }
+}
+
+/**
+ * 把播种计划落进实例（POO-546；审查 P1-3/P3-3/G4 修订；调用前实例目录已被清空重建）：
+ * - 身份目录（<平台>-home/ 等）逐平台递归拷入 <instanceDir>/config/connectors/，
+ *   目录一律 0700、文件保留源权限、软链不跟随——原样复制链接本身；每层跳过
+ *   locks/ 目录与 *.tmp.* / 以 .tmp 结尾的临时文件（审查 P3-2/G5：产品原子写的
+ *   临时文件形如 `.<文件名>.<pid>.<uuid>.tmp`）。
+ * - 账号记录不再从这里读夹具（解析已在计划里完成），只把已收集的行按
+ *   space + connectorId 并集合并写进实例的同名文件，不后写覆盖先写、不清空既有行。
+ * 返回播种的平台名（按字典序）。
+ */
+export function applySeedConnectorIdentities(instanceDir: string, plan: SeedPlan): string[] {
+  const target = join(instanceDir, 'config', 'connectors')
+  for (const platform of plan.platforms) {
+    const connectorsDir = join(plan.identitiesDir, platform, 'config', 'connectors')
     for (const entry of readdirSync(connectorsDir, { withFileTypes: true })) {
       if (isSkippedName(entry.name, entry.isDirectory())) continue
       const from = join(connectorsDir, entry.name)
@@ -103,24 +123,26 @@ export function seedConnectorIdentities({ instanceDir, identitiesDir }: SeedConn
         rmSync(to, { force: true })
         symlinkSync(readlinkSync(from), to)
       } else if (entry.isFile()) {
-        if (entry.name.endsWith('.json')) {
-          collectPlatformAccountRows(from, entry.name, platform, accountRecords)
-        } else {
-          copyFileSync(from, to)
-          chmodSync(to, statSync(from).mode & 0o777)
-        }
+        if (entry.name.endsWith('.json')) continue // 账号记录走 plan 的合并写出，不原样拷
+        copyFileSync(from, to)
+        chmodSync(to, statSync(from).mode & 0o777)
       }
     }
   }
-  for (const [name, bySpace] of [...accountRecords].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+  for (const [name, bySpace] of [...plan.accountRecords].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
     writeMergedAccountRecord(target, name, bySpace)
   }
-  return platforms
+  return plan.platforms
 }
 
-/** F8：拷贝跳过 locks/ 目录与 *.tmp.* 临时文件（任意层级）。 */
+/** 一步式（预检 + 落地）：程序化调用与既有导入方的兼容入口。 */
+export function seedConnectorIdentities({ instanceDir, identitiesDir }: SeedConnectorIdentitiesInput): string[] {
+  return applySeedConnectorIdentities(instanceDir, assertSeedableIdentities(identitiesDir))
+}
+
+/** F8/G5：拷贝跳过 locks/ 目录与 *.tmp.*、以 .tmp 结尾的临时文件（任意层级）。 */
 function isSkippedName(name: string, isDirectory: boolean): boolean {
-  return (name === 'locks' && isDirectory) || name.includes('.tmp.')
+  return (name === 'locks' && isDirectory) || name.includes('.tmp.') || name.endsWith('.tmp')
 }
 
 /**
@@ -144,7 +166,7 @@ function collectPlatformAccountRows(
       'SEED_CONNECTORS_INVALID',
       `连接器身份夹具的账号记录不是合法 JSON：${file}`,
       2,
-      SEED_HINT,
+      SEED_INVALID_HINT,
     )
   }
   const spaces = (parsed as { spaces?: unknown } | null)?.spaces

@@ -1028,6 +1028,44 @@ describe('launchIsolatedClient --seed-connectors（POO-546 审查 P3-1：夹具�
       rmSync(repoRoot, { recursive: true, force: true })
     }
   })
+
+  test('夹具账号记录损坏 → SEED_CONNECTORS_INVALID（退出码 2）同样发生在清空实例目录之前（G4）', async () => {
+    const base = mkdtempSync(join(homedir(), 'polo-live-admin-seedinvalid-'))
+    const repoRoot = mkdtempSync(join(tmpdir(), 'polo-live-admin-seedrepo-b-'))
+    const identitiesRoot = join(base, 'connector-identities')
+    const savedIdentities = process.env[CONNECTOR_IDENTITIES_DIR_ENV]
+    process.env[CONNECTOR_IDENTITIES_DIR_ENV] = identitiesRoot
+    try {
+      // 夹具存在、平台带 config/connectors，但账号记录不是合法 JSON——纯读解析要在清空前拦下。
+      const connectorsDir = join(identitiesRoot, 'feishu', 'config', 'connectors')
+      mkdirSync(join(connectorsDir, 'feishu-home', 'scope'), { recursive: true, mode: 0o700 })
+      writeFileSync(join(connectorsDir, 'account-1.json'), '{ broken', { mode: 0o600 })
+      mkdirSync(join(repoRoot, 'apps', 'electron', 'dist'), { recursive: true, mode: 0o700 })
+      writeFileSync(join(repoRoot, 'apps', 'electron', 'dist', 'main.cjs'), 'console.log("main")\n', { mode: 0o644 })
+      mkdirSync(join(repoRoot, 'node_modules', 'electron', 'dist', 'Electron.app', 'Contents', 'MacOS'), { recursive: true, mode: 0o700 })
+      writeFileSync(join(repoRoot, 'node_modules', 'electron', 'dist', 'Electron.app', 'Contents', 'MacOS', 'Electron'), '#!/bin/sh\n', { mode: 0o755 })
+      const instanceRoot = join(base, 'acceptance')
+      const instanceDir = resolveInstanceDir(repoRoot, 914, instanceRoot)
+      mkdirSync(instanceDir, { recursive: true, mode: 0o700 })
+      writeFileSync(join(instanceDir, 'marker-before-rmsync.txt'), 'keep-me', { mode: 0o600 })
+      try {
+        await launchIsolatedClient({ fakeAdmin: true, seedConnectors: true, instance: 914, instanceRoot, repoRoot })
+        expect.unreachable()
+      } catch (error) {
+        expect(error).toBeInstanceOf(LiveAdminError)
+        expect((error as LiveAdminError).code).toBe('SEED_CONNECTORS_INVALID')
+        expect((error as LiveAdminError).exitCode).toBe(2)
+        expect((error as LiveAdminError).hint).toContain('重新采集夹具')
+      }
+      expect(existsSync(instanceDir)).toBe(true)
+      expect(readFileSync(join(instanceDir, 'marker-before-rmsync.txt'), 'utf8')).toBe('keep-me')
+    } finally {
+      if (savedIdentities === undefined) delete process.env[CONNECTOR_IDENTITIES_DIR_ENV]
+      else process.env[CONNECTOR_IDENTITIES_DIR_ENV] = savedIdentities
+      rmSync(base, { recursive: true, force: true })
+      rmSync(repoRoot, { recursive: true, force: true })
+    }
+  })
 })
 
 describe('WRAPPER_SOURCE（open-external guard，POO-544）', () => {

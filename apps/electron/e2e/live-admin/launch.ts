@@ -33,7 +33,7 @@ import {
 } from './cdp.ts'
 import { startFakeAdmin, type FakeAdminHandle } from './fake-admin.ts'
 // POO-546：连接器身份夹具播种（--seed-connectors；在实例目录重建后、拉起任何进程之前调用）。
-import { assertSeedableIdentities, seedConnectorIdentities } from './connector-identity-fixture.ts'
+import { applySeedConnectorIdentities, assertSeedableIdentities } from './connector-identity-fixture.ts'
 // POO-546 审查修复（P3-4/P3-5）：夹具根解析走 connector-identity-paths.ts（与预检同一份规则），
 // LiveAdminError 抽到独立模块、这里原样再导出保持既有导入方不变。
 import { resolveConnectorIdentitiesDir } from './connector-identity-paths.ts'
@@ -1206,10 +1206,11 @@ export async function launchIsolatedClient(options: LaunchOptions): Promise<Laun
       // 会话文件坏了视同没有实例（活进程已由上面的标记检查兜住）。
     }
   }
-  // 3.9) 连接器身份夹具播种的预检（POO-546，--seed-connectors；审查 P3-1）：
-  // 带旗标启动时在清空实例目录之前先确认夹具可播种；缺失就在 rmSync 之前以
-  // 退出码 2 失败，实例目录原样保留（不被整份抹掉后再发现播不了种）。
-  if (options.seedConnectors) assertSeedableIdentities(resolveConnectorIdentitiesDir())
+  // 3.9) 连接器身份夹具播种的预检（POO-546，--seed-connectors；审查 P3-1/G4）：
+  // 带旗标启动时在清空实例目录之前完成全部纯读操作（夹具存在性 + 账号记录解析）；
+  // 夹具缺失（SEED_CONNECTORS_MISSING）或记录损坏（SEED_CONNECTORS_INVALID）都在
+  // rmSync 之前以退出码 2 失败，实例目录原样保留（不被整份抹掉后再发现播不了种）。
+  const seedPlan = options.seedConnectors ? assertSeedableIdentities(resolveConnectorIdentitiesDir()) : null
 
   rmSync(instanceDir, { recursive: true, force: true })
   for (const dir of ['config', 'credentials', 'home', 'user-data', 'logs', 'runtime', 'run']) {
@@ -1218,11 +1219,8 @@ export async function launchIsolatedClient(options: LaunchOptions): Promise<Laun
 
   // 4.5) 连接器身份夹具播种（POO-546，--seed-connectors）：实例目录刚被整份重建，
   // 必须在拉起任何进程（假服务、客户端）之前把夹具拷回 config/connectors；
-  // 夹具缺失或为空抛 SEED_CONNECTORS_MISSING（退出码 2），不静默退化成未播种
-  // （存在性已在 3.9 于 rmSync 之前预检过，这里正常不会抛）。
-  const seededConnectors = options.seedConnectors
-    ? seedConnectorIdentities({ instanceDir, identitiesDir: resolveConnectorIdentitiesDir() })
-    : []
+  // 只做拷贝与合并写入（解析已在 3.9 的播种计划里完成，G4），不再读夹具。
+  const seededConnectors = seedPlan ? applySeedConnectorIdentities(instanceDir, seedPlan) : []
 
   // 5) 证据目录（可选；--evidence-dir 或环境变量 POLO_ACCEPTANCE_EVIDENCE_DIR）。
   const evidenceDir: string | null = pickEvidenceDir(options.evidenceDir)

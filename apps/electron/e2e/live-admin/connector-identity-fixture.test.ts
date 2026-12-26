@@ -85,11 +85,18 @@ describe('resolveConnectorIdentitiesDir', () => {
   })
 })
 
-describe('assertSeedableIdentities（POO-546 审查 P3-1 的存在性预检本体）', () => {
-  test('夹具可播种 → 返回字典序平台名；根缺失 / 无平台带 config/connectors → SEED_CONNECTORS_MISSING', () => {
+describe('assertSeedableIdentities（POO-546 审查 P3-1/G4：清空前的纯读预检 + 记录解析）', () => {
+  test('夹具可播种 → 返回播种计划（平台字典序 + 已解析的本平台行）；根缺失 / 无平台带 config/connectors → SEED_CONNECTORS_MISSING', () => {
     const root = rootOf('assert')
     const shared = makeSharedRoot(root, ['feishu', 'dingtalk'])
-    expect(assertSeedableIdentities(shared)).toEqual(['dingtalk', 'feishu'])
+    const plan = assertSeedableIdentities(shared)
+    expect(plan.identitiesDir).toBe(shared)
+    expect(plan.platforms).toEqual(['dingtalk', 'feishu'])
+    // 账号记录解析进了计划：只收本平台行，wechat 行不进来（清空之后不再读夹具）。
+    const rows = plan.accountRecords.get('account-1.json')?.get('space-1')
+    expect(rows?.has('dingtalk')).toBe(true)
+    expect(rows?.has('feishu')).toBe(true)
+    expect(rows?.has('wechat')).toBe(false)
 
     try {
       assertSeedableIdentities(join(root, 'no-such'))
@@ -106,6 +113,23 @@ describe('assertSeedableIdentities（POO-546 审查 P3-1 的存在性预检本�
       expect.unreachable()
     } catch (error) {
       expect((error as LiveAdminError).code).toBe('SEED_CONNECTORS_MISSING')
+    }
+  })
+
+  test('夹具账号记录损坏 → 预检本身抛 SEED_CONNECTORS_INVALID（G4：纯读在清空前完成，提示重新采集）', () => {
+    const root = rootOf('assert-invalid')
+    const shared = makeSharedRoot(root, ['feishu'])
+    writeFileSync(join(shared, 'feishu', 'config', 'connectors', 'account-2.json'), '{ broken', { mode: 0o600 })
+    try {
+      assertSeedableIdentities(shared)
+      expect.unreachable()
+    } catch (error) {
+      expect(error).toBeInstanceOf(LiveAdminError)
+      const e = error as LiveAdminError
+      expect(e.code).toBe('SEED_CONNECTORS_INVALID')
+      expect(e.exitCode).toBe(2)
+      expect(e.hint).toContain('重新采集夹具')
+      expect(e.hint).not.toContain('真实授权')
     }
   })
 })
@@ -222,15 +246,18 @@ describe('seedConnectorIdentities', () => {
     expect(modeOf(target)).toBe(0o700)
   })
 
-  test('拷贝跳过 locks/ 目录与 *.tmp.* 临时文件（审查 P3-2，任意层级）', () => {
+  test('拷贝跳过 locks/ 目录与临时文件（审查 P3-2/G5：含产品原子写的 .<文件名>.<pid>.<uuid>.tmp 形态，任意层级）', () => {
     const root = rootOf('locks-tmp')
     const shared = makeSharedRoot(root, ['feishu'])
     const connectorsDir = join(shared, 'feishu', 'config', 'connectors')
     mkdirSync(join(connectorsDir, 'locks'), { recursive: true, mode: 0o700 })
     writeFileSync(join(connectorsDir, 'locks', 'account-1.json.lock'), 'x', { mode: 0o600 })
+    // 产品原子写的临时文件名（packages/shared/src/utils/files.ts）：以 .tmp 结尾，中间没有 .tmp.
+    writeFileSync(join(connectorsDir, '.account-1.json.907.e3b0c44298fc1c14.tmp'), 'partial write', { mode: 0o600 })
+    // 旧的 *.tmp.* 中段形态也继续跳过
     writeFileSync(join(connectorsDir, 'scratch.tmp.123'), 'partial write', { mode: 0o600 })
     writeFileSync(
-      join(connectorsDir, 'feishu-home', 'acct%3A%3Aspace%3A%3Afeishu', '.lark-cli', 'cache.tmp.1'),
+      join(connectorsDir, 'feishu-home', 'acct%3A%3Aspace%3A%3Afeishu', '.lark-cli', '.config.json.908.b1946ac9249.tmp'),
       'runtime residue',
       { mode: 0o600 },
     )
@@ -240,15 +267,16 @@ describe('seedConnectorIdentities', () => {
 
     const target = join(instanceDir, 'config', 'connectors')
     expect(existsSync(join(target, 'locks'))).toBe(false)
+    expect(existsSync(join(target, '.account-1.json.907.e3b0c44298fc1c14.tmp'))).toBe(false)
     expect(existsSync(join(target, 'scratch.tmp.123'))).toBe(false)
     expect(
-      existsSync(join(target, 'feishu-home', 'acct%3A%3Aspace%3A%3Afeishu', '.lark-cli', 'cache.tmp.1')),
+      existsSync(join(target, 'feishu-home', 'acct%3A%3Aspace%3A%3Afeishu', '.lark-cli', '.config.json.908.b1946ac9249.tmp')),
     ).toBe(false)
     // 正常内容不受影响。
     expect(existsSync(join(target, 'feishu-home', 'acct%3A%3Aspace%3A%3Afeishu', '.lark-cli', 'config.json'))).toBe(true)
   })
 
-  test('账号记录不是合法 JSON → SEED_CONNECTORS_INVALID（退出码 2，宁可明确失败不播一半）', () => {
+  test('账号记录不是合法 JSON → SEED_CONNECTORS_INVALID（退出码 2，提示重新采集夹具）', () => {
     const root = rootOf('bad-record')
     const shared = makeSharedRoot(root, ['feishu'])
     writeFileSync(join(shared, 'feishu', 'config', 'connectors', 'account-2.json'), '{ broken', { mode: 0o600 })
@@ -263,6 +291,7 @@ describe('seedConnectorIdentities', () => {
       expect(e.code).toBe('SEED_CONNECTORS_INVALID')
       expect(e.exitCode).toBe(2)
       expect(e.message).toContain('account-2.json')
+      expect(e.hint).toContain('重新采集夹具')
     }
   })
 
