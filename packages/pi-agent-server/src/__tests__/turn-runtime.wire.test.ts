@@ -1412,7 +1412,15 @@ test('W30 real edit accounting: five Pi-shape edits ×3000 chars cross the thres
     }
     // 5 × 3000 = 15 000 written bytes ≥ the 4096 threshold → the parking
     // fires (the round-3 blocker's exact scenario; pre-fix this never fired).
-    const requestEnvelope = await io.waitFor(m => m.type === 'event' && m.event?.type === 'polo_pre_deliver_verify', 30_000)
+    let requestEnvelope: Outbound | undefined
+    try {
+      requestEnvelope = await io.waitFor(m => m.type === 'event' && m.event?.type === 'polo_pre_deliver_verify', 30_000)
+    } catch (error) {
+      const allRequests = io.captured().filter(c => isStreamingRequest(c.body) && !isCompactionRequest(c.body))
+      const lastBody = allRequests.at(-1)?.body as { messages?: Array<{ role: string; content: unknown }> } | undefined
+      console.error(`[w30-debug] tool results:\n${(lastBody?.messages ?? []).filter(m => m.role === 'tool').map(m => JSON.stringify(m).slice(0, 200)).join('\n')}`)
+      throw error
+    }
     const request = requestEnvelope.event
     expect(request.requestId).toBe(`${started.turnId}:pre-deliver-1`)
     expect(request.writtenPaths).toEqual(['report.md'])

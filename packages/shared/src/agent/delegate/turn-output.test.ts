@@ -1,9 +1,8 @@
 import { describe, expect, it } from 'bun:test'
 import {
-  bashReadPaths,
   createTurnOutputState,
   normalizeTrackedPath,
-  noteReadishObservation,
+  noteSuccessfulRead,
   noteSuccessfulWrite,
   substantialOutputMet,
   writtenContentBytes,
@@ -34,7 +33,7 @@ describe('POO-534 — 回合产出记账 (turn-output)', () => {
     })).toBe(6000)
   })
 
-  it('Edit：顶层 newText 兼容；new_string（Claude 形状）兼容；两种形状共存时相加', () => {
+  it('Edit：顶层 newText 兼容；new_string（Claude 形状）兼容；两者共存不重复计', () => {
     expect(writtenContentBytes('Edit', { path: 'a.md', newText: 'c'.repeat(100) })).toBe(100)
     expect(writtenContentBytes('Edit', { path: 'a.md', new_string: 'c'.repeat(100) })).toBe(100)
     expect(writtenContentBytes('Edit', { edits: [{ oldText: 'x', newText: 'c'.repeat(50) }], newText: 'c'.repeat(100) })).toBe(150)
@@ -67,38 +66,18 @@ describe('POO-534 — 回合产出记账 (turn-output)', () => {
     expect(failed.writtenBytesTotal).toBe(0)
   })
 
-  it('读取口径（MS-01 修正）：Read/Ls/Bash 读动词计数；Grep/Glob 不计；路径归一化', () => {
+  it('读取口径：只计成功 Read、目录工具不计、路径归一化去尾斜杠', () => {
     const state = createTurnOutputState()
-    noteReadishObservation(state, 'Read', { file_path: '/ws/a.md' })
-    noteReadishObservation(state, 'Read', { path: '/ws/b.md/' })
-    noteReadishObservation(state, 'Read', { file_path: '/ws/a.md' }) // 去重
-    noteReadishObservation(state, 'Ls', { path: '/ws/contracts' }) // 目录计（真机模型用 Ls 开路读批）
-    noteReadishObservation(state, 'Bash', { command: 'cat /ws/contracts/劳动合同-01.md /ws/contracts/劳动合同-02.md' })
-    noteReadishObservation(state, 'Bash', { command: 'head -20 /ws/contracts/劳动合同-03.md' })
-    noteReadishObservation(state, 'Bash', { command: 'npm install left-pad' }) // 非读动词：不计
-    noteReadishObservation(state, 'Grep', { path: '/ws/dir' }) // 搜索不计
-    noteReadishObservation(state, 'Glob', { path: '/ws/glob-dir' })
-    expect(state.readPaths.has('/ws/a.md')).toBe(true)
-    expect(state.readPaths.has('/ws/b.md')).toBe(true)
-    expect(state.readPaths.has('/ws/contracts')).toBe(true)
-    expect(state.readPaths.has('/ws/contracts/劳动合同-01.md')).toBe(true)
-    expect(state.readPaths.has('/ws/contracts/劳动合同-02.md')).toBe(true)
-    expect(state.readPaths.has('/ws/contracts/劳动合同-03.md')).toBe(true)
-    expect(state.readPaths.size).toBe(6)
+    noteSuccessfulRead(state, 'Read', { file_path: '/ws/a.md' })
+    noteSuccessfulRead(state, 'Read', { path: '/ws/b.md/' })
+    noteSuccessfulRead(state, 'Read', { file_path: '/ws/a.md' }) // 去重
+    noteSuccessfulRead(state, 'Grep', { path: '/ws/dir' }) // 目录不计
+    noteSuccessfulRead(state, 'Glob', { path: '/ws/glob-dir' })
+    expect([...state.readPaths]).toEqual(['/ws/a.md', '/ws/b.md'])
   })
 
   it('normalizeTrackedPath：trim＋去尾斜杠', () => {
     expect(normalizeTrackedPath('  /ws/a.md/  ')).toBe('/ws/a.md')
     expect(normalizeTrackedPath('/ws/dir///')).toBe('/ws/dir')
-  })
-})
-
-describe('POO-534 — bashReadPaths（MS-01 口径）', () => {
-  it('读动词切段提取：&& 复合、旗标跳过、路径形参数', () => {
-    expect(bashReadPaths('cat a.md b.md')).toEqual(['a.md', 'b.md'])
-    expect(bashReadPaths('cd /ws && head -20 contracts/c.md | wc -l')).toEqual(['contracts/c.md']) // cd 是导航，不是读取
-    expect(bashReadPaths('npm install left-pad')).toEqual([])
-    expect(bashReadPaths("grep -n '甲方' '劳动合同-01.md'")).toEqual(['劳动合同-01.md'])
-    expect(bashReadPaths('cat ~/.polo/config.json ../report.md')).toEqual(['~/.polo/config.json', '../report.md'])
   })
 })

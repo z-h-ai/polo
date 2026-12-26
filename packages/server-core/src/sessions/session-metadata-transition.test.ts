@@ -434,15 +434,16 @@ describe('session metadata transitions feed the PA trigger path (POO-503)', () =
       managed.sessionStatus = 'shipped'
       note(managed, { labels: [], sessionStatus: 'todo' })
       expect(calls).toHaveLength(1)
-      const { statusChange } = calls[0]!.triggerSource
-      expect(statusChange).toBeTruthy()
+      // statusChange is optional on the type — the assertions below pin the
+      // exact shape, so a non-null local keeps the strict tsc run happy.
+      const statusChange = calls[0]!.triggerSource.statusChange!
       // The raw ids survive…
-      expect(statusChange!.from).toBe('todo')
-      expect(statusChange!.to).toBe('shipped')
+      expect(statusChange.from).toBe('todo')
+      expect(statusChange.to).toBe('shipped')
       // …and the display names are ABSENT from the source object — a number
       // from the config must not leak into the plain-data source.
-      expect(statusChange!.fromName).toBeUndefined()
-      expect(statusChange!.toName).toBeUndefined()
+      expect(statusChange.fromName).toBeUndefined()
+      expect(statusChange.toName).toBeUndefined()
       expect(statusChange).toEqual({ from: 'todo', to: 'shipped' })
     })
 

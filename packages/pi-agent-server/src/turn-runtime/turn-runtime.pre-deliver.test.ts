@@ -3,7 +3,7 @@ import { TURN_RUNTIME_FLAGS } from '../../../shared/src/turn-runtime-flags.ts';
 import type { AgentMessage } from '@mariozechner/pi-agent-core';
 import { realTurnClock, type TurnClock } from './turn-state-machine.ts';
 import { TURN_REMINDER_CUSTOM_TYPE } from './reminders.ts';
-import { createTurnOutputState, noteReadishObservation, noteSuccessfulWrite, substantialOutputMet } from '../../../shared/src/agent/delegate/turn-output.ts';
+import { createTurnOutputState, noteSuccessfulRead, noteSuccessfulWrite, substantialOutputMet } from '../../../shared/src/agent/delegate/turn-output.ts';
 import { resolveDelegateRuntimeParams } from '../../../shared/src/agent/delegate/runtime-params.ts';
 
 /**
@@ -538,7 +538,7 @@ describe('POO-534 — the pre-delivery gates (no threshold / plan loop / flag / 
       noteSuccessfulWrite(state, edit.toolName, edit.args);
     }
     for (let index = 0; index < options.reads ?? 0; index++) {
-      noteReadishObservation(state, 'Read', { file_path: `/ws/read-${index}.md` });
+      noteSuccessfulRead(state, 'Read', { file_path: `/ws/read-${index}.md` });
     }
     if (options.generateApp) state.generateAppCalled = true;
     const { env } = makePreDeliverHarness();

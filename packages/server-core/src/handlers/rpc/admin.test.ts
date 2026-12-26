@@ -445,6 +445,7 @@ const configState: {
   webAppArtifactPolicy?: unknown
   browserFastDeciderEnabled?: boolean
   thinkingPolicy?: unknown
+  delegatePolicy?: unknown
 } = {
   adminUrl: 'https://admin.example.com',
   adminConfigVersion: undefined,
@@ -453,6 +454,7 @@ const configState: {
   generativeUiRemoteCapability: undefined,
   webAppArtifactPolicy: undefined,
   browserFastDeciderEnabled: undefined,
+  delegatePolicy: undefined,
   thinkingPolicy: undefined,
 }
 
@@ -595,6 +597,12 @@ mock.module('@polo-ai/shared/config', () => ({
   getAdminConfigVersion: () => configState.adminConfigVersion,
   setAdminConfigVersion: (version: string | undefined) => {
     configState.adminConfigVersion = version
+  },
+  // POO-533 delegate policy: admin.ts now imports the setter through the
+  // barrel — the mock must provide it (captured like its siblings; the
+  // resolver itself is exercised by the delegate suites).
+  setAdminDelegatePolicy: (policy: unknown) => {
+    configState.delegatePolicy = policy ?? undefined
   },
   getLlmConnection: (slug: string) =>
     configState.connections.find(item => item.slug === slug) ?? null,
