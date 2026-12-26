@@ -93,6 +93,8 @@ export function predictableZipUrl(version: string): string {
 export const CACHE_KEEP_VERSIONS = 2
 /** .install- 残留的清理门槛：超过 1 天才动（正在进行的安装不碰）。 */
 export const CACHE_STAGE_GARBAGE_AFTER_MS = 24 * 60 * 60 * 1000
+/** 新安装开始前清旧 .install-* 暂存的门槛：10 分钟没动静（进行中的安装持续被写入，不会误删）。 */
+export const INSTALL_STAGE_STALE_AFTER_MS = 10 * 60 * 1000
 
 const VERSION_PATTERN = /^\d+(\.\d+)+$/
 
@@ -194,6 +196,33 @@ export interface CachedBrowserInstall {
   version: string
   appDir: string
   binary: string
+}
+
+/**
+ * 目录树内最近一次修改时间（含目录自身，限深）——判断安装暂存是否还在被写入：
+ * 下载阶段 zip 文件内容持续写入会刷新文件 mtime，解压阶段持续建条目会刷新父目录
+ * mtime，所以「进行中」的暂存新鲜、「打断遗留」的旧。条目 stat 失败按「刚刚动过」
+ * 处理（保守不删）。
+ */
+function newestMtimeMs(dir: string, depth = 4): number {
+  try {
+    let newest = statSync(dir).mtimeMs
+    if (depth > 0) {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = join(dir, entry.name)
+        let m: number
+        try {
+          m = entry.isDirectory() ? newestMtimeMs(full, depth - 1) : statSync(full).mtimeMs
+        } catch {
+          m = Date.now() // stat 不了：按刚动过（保守不删）
+        }
+        if (m > newest) newest = m
+      }
+    }
+    return newest
+  } catch {
+    return Date.now() // 目录读不了：按刚动过（保守不删）
+  }
 }
 
 // ------------------------------------------------------------------ 纯函数（单测钉形状）
@@ -611,6 +640,19 @@ export async function downloadAndInstallChromeForTesting(
   }
 
   mkdirSync(cacheRoot, { recursive: true })
+  // 打断的安装留下半截 .install-* 暂存（真机实测：弱网下载 ~12.5 分钟，一次打断留 128MB，
+  // 原口径要等 24h 残留清理）。开始新安装前先清掉 10 分钟没动静的旧暂存；正在进行的安装
+  // （zip 持续写入、解压持续建条目）最近修改时间是新鲜的，不会被误删。.broken-* 口径不变
+  // （仍由安装尾部的残留清理统一清）。
+  try {
+    for (const name of readdirSync(cacheRoot)) {
+      if (!name.startsWith('.install-')) continue
+      const full = join(cacheRoot, name)
+      if (Date.now() - newestMtimeMs(full) > INSTALL_STAGE_STALE_AFTER_MS) {
+        rmSync(full, { recursive: true, force: true })
+      }
+    }
+  } catch { /* 缓存根读不了：旧暂存留给下次，新暂存照常建 */ }
   const stageDir = mkdtempSync(join(cacheRoot, '.install-'))
   try {
     const extractDir = join(stageDir, 'extract')
@@ -1003,6 +1045,11 @@ export async function startAcceptanceBrowser(
     // Page.navigate 挂起（网络日志停在 URL_REQUEST_START_JOB，无代理/建连记录），
     // 隐身身份 0.25s 返回 200；隐身也正合「一次性身份、什么都不留下」的语义。勿删。
     ...(wantsIncognito ? ['--incognito'] : []),
+    // 用户实报（2026-12-26）：CfT 读钥匙串「Chromium Safe Storage」加密 cookie，与用户
+    // 正式版是不同程序，macOS 每个实例都弹系统授权框（无头也弹）。--use-mock-keychain
+    // 改用固定假钥匙、完全不碰真实钥匙串（Puppeteer/Playwright 同款通行做法）——一次性
+    // 身份本就不需要真实钥匙串保护。勿删。
+    '--use-mock-keychain',
     '--no-first-run',
     '--no-default-browser-check',
     '--window-size=1440,900',

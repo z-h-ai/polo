@@ -11,7 +11,7 @@
 
 import { afterAll, afterEach, describe, expect, it } from 'bun:test'
 import { spawn as nodeSpawn, spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { ChildProcess } from 'node:child_process'
@@ -24,6 +24,7 @@ import {
   collectReferencedPids,
   downloadAndInstallChromeForTesting,
   inspectAppBundle,
+  INSTALL_STAGE_STALE_AFTER_MS,
   isOwnershipRecordFileName,
   listUnmanagedAndStrandedChrome,
   listUnmanagedChrome,
@@ -695,6 +696,31 @@ describe('downloadAndInstallChromeForTesting（真实 ditto + 回环下载）', 
     expect(versions).toEqual(['150.0.0.1', '151.0.0.1', '160.0.0.1', '161.0.0.1'])
   })
 
+  it('开始新安装前清掉 10 分钟没动静的 .install-* 旧暂存；新鲜暂存不动（打断安装残留）', async () => {
+    const root = tempRoot('install-stale-stage')
+    const cacheRoot = join(root, 'cache')
+    // 旧暂存（被打断的安装）：目录与条目都停在 10 分钟前。
+    mkdirSync(join(cacheRoot, '.install-old', 'extract'), { recursive: true })
+    writeFileSync(join(cacheRoot, '.install-old', 'chrome.zip'), 'half')
+    const staleStamp = (Date.now() - INSTALL_STAGE_STALE_AFTER_MS - 60_000) / 1000
+    utimesSync(join(cacheRoot, '.install-old', 'chrome.zip'), staleStamp, staleStamp)
+    utimesSync(join(cacheRoot, '.install-old', 'extract'), staleStamp, staleStamp)
+    utimesSync(join(cacheRoot, '.install-old'), staleStamp, staleStamp)
+    // 新鲜暂存（进行中的并发安装）：保留。
+    mkdirSync(join(cacheRoot, '.install-live'), { recursive: true })
+
+    const zipPath = makeCfTZip(root, '163.0.0.1')
+    const server = Bun.serve({ port: 0, fetch: () => new Response(Bun.file(zipPath)) })
+    servers.push(server)
+    await downloadAndInstallChromeForTesting(
+      { version: '163.0.0.1', zipUrl: `http://127.0.0.1:${server.port}/chrome.zip` },
+      cacheRoot,
+    )
+    expect(existsSync(join(cacheRoot, '.install-old'))).toBe(false)
+    expect(existsSync(join(cacheRoot, '.install-live'))).toBe(true)
+    expect(inspectAppBundle(join(cacheRoot, '163.0.0.1', 'Google Chrome for Testing.app', 'Contents', 'MacOS', 'Google Chrome for Testing')).ok).toBe(true)
+  })
+
   it('y8：非回环的 http 下载地址拒绝，回环 http 放行（协议校验）', async () => {
     const root = tempRoot('install-https')
     const cacheRoot = join(root, 'cache')
@@ -821,6 +847,24 @@ describe('startAcceptanceBrowser（假进程 + 假调试端点）', () => {
     })
     expect(dedupArgs.filter((arg) => arg === '--incognito')).toHaveLength(1)
     expect(dedupArgs).toContain('--disable-gpu')
+  })
+
+  it('默认参数带 --use-mock-keychain（用户实报：CfT 读「Chromium Safe Storage」每实例弹系统钥匙串框）', async () => {
+    const root = tempRoot('start-mock-keychain')
+    const endpoint = makeFakeEndpoint()
+    const args: string[] = []
+    const child = makeFakeChild(424255)
+    await startAcceptanceBrowser({
+      ...startBaseOptions(root, child, endpoint.port, endpoint.port),
+      spawnImpl: (_binary, seen) => {
+        args.push(...seen)
+        return child
+      },
+    })
+    expect(args.filter((arg) => arg === '--use-mock-keychain')).toHaveLength(1)
+    // 与 --incognito 同段（一次性身份语义），都在 --no-first-run 附近。
+    expect(args.indexOf('--use-mock-keychain')).toBeGreaterThan(args.indexOf('--incognito'))
+    expect(args.indexOf('--use-mock-keychain')).toBeLessThan(args.indexOf('--no-first-run'))
   })
 
   it('固定端口：不依赖 stderr，直接轮询 /json/version，监听者核对放行（M2）', async () => {
