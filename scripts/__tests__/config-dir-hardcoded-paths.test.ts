@@ -231,28 +231,26 @@ function collectImportSpecifiers(source: string): Set<string> {
   return specifiers
 }
 
+// 产品源码扫描范围：apps/electron/src、apps/cli/src 与各 package 的 src 下的
+// .ts/.tsx（剔除测试文件与 __tests__ 目录）。按路径正则筛选，不用 pathspec
+// 通配符（`src/**/*.ts` 在 git 里匹配不到 src 直属文件，POO-551 实测）。
+// 说明用行注释承载：这段文字里的 `*/` 会提前终止块注释。
 function listProductSources(): string[] {
   const run = Bun.spawnSync(
-    [
-      'git',
-      'ls-files',
-      'apps/electron/src/**/*.ts',
-      'apps/electron/src/**/*.tsx',
-      'apps/cli/src/**/*.ts',
-      'packages/*/src/**/*.ts',
-      'packages/*/src/**/*.tsx',
-    ],
+    ['git', 'ls-files', 'apps/electron/src', 'apps/cli/src', 'packages'],
     { cwd: REPO_ROOT, stdout: 'pipe', stderr: 'pipe' },
   )
   if (run.exitCode !== 0) {
     throw new Error(`git ls-files failed: ${run.stderr.toString()}`)
   }
+  const productSourcePattern = /^(apps\/(electron|cli)\/src|packages\/[^/]+\/src)\/.*\.(ts|tsx)$/
   return run
     .stdout
     .toString()
     .split('\n')
     .map(line => line.trim())
     .filter(line => line.length > 0)
+    .filter(path => productSourcePattern.test(path))
     // 剔除测试文件与 __tests__ 目录。
     .filter(path => !path.includes('/__tests__/') && !path.includes('.test.') && !path.includes('.isolated.'))
 }
