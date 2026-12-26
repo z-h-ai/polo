@@ -5,14 +5,14 @@
 ## 1. 证据放哪
 
 - 目录：`--evidence-dir` 指定；验收惯例 `/Users/wow/project/z-h-ai/polo-dir/.task/acceptance/<卡号>/<运行编号>/`（第 N 次尝试开新编号目录，失败轮保留不删——它们是预检/流程改进的证据）。
-- 每轮产物：逐场景截图（文件名含场景 ID）、`result.json`（逐场景 verdict + 失败原因）、驱动脚本副本或路径。
+- 每轮产物：逐场景截图（文件名含场景 ID）、`result.json`（逐场景 verdict + 失败原因）、驱动脚本副本或路径。浏览器腿的证据必含 `browser.json`（验收浏览器入口写入：二进制 `binary`、版本 `version`、bundle id `bundle_id`、关闭方式 `close_via` 与耗时 `close_elapsed_ms`——不是 Chrome for Testing 这次验收不通过）。
 - 真机类证据（横幅连拍、电源断言）同样进该目录，注明「真机」与在场人。
 - 证据目录不在仓库工作树内；仓库里只留结论与指针。
 
 ## 2. REPORT.md 最小结构
 
 1. **一句话结论**：VERDICT=pass/fail + 通过数（如 9/9）。
-2. **预检记录**：六项逐项 PASS/AUTO-FIXED/BLOCKED（含 AUTO-FIXED 做了什么）——「为什么能起跑」可追溯。
+2. **预检记录**：七项逐项 PASS/AUTO-FIXED/BLOCKED（含 AUTO-FIXED 做了什么）——「为什么能起跑」可追溯。
 3. **逐场景表**：ID｜结论｜证据文件｜一句话偏差。
 4. **修复记录**：发现的高风险缺陷与修复提交号，修复后复验结论。
 5. **已知偏差与 SKIP**：如实记（上游限制、staging 不具备项），不粉饰。
@@ -22,7 +22,7 @@
 - `verdict`：pass / fail / pass-with-notes
 - `candidate`：被测树 commit + 构建产物标识（防「验的不是发的那棵树」）
 - `scenarios`：`[{id, verdict, evidence}]`
-- `preflight`：六项状态
+- `preflight`：七项状态
 - `open_items`：遗留缺陷/未验项（同步开卡或进台账标红）
 
 ## 4. 大输出落盘纪律
