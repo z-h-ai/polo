@@ -344,7 +344,13 @@ export async function handleLoadTools(ctx: SessionToolContext, args: unknown): P
         // Exact spike format (glm-dispatcher-spike.ts): header line, then one
         // contiguous `### <bare>` block per tool with the single-line compact
         // JSON schema.
-        toolLines.push(`Loaded ${loaded.length} tool schema(s). Invoke via mcp__session__use_tool({ name: "<name>", arguments: { ... } }):`);
+        // POO-534 MS-01 (real-machine smoke-3): the model filled `name` with
+        // the DISPATCHER's own name ("mcp__session__use_tool") and nested the
+        // real dispatch under `arguments` — the recursion guard correctly
+        // rejected it, twice. Spell the shape out so the mistake cannot
+        // happen: `name` is the INNER tool's name from the blocks below.
+        toolLines.push(`Loaded ${loaded.length} tool schema(s). Invoke via mcp__session__use_tool({ "name": "<inner tool name from the blocks below — e.g. "delegate" — NEVER "mcp__session__use_tool" itself>", "arguments": { ...that tool's arguments... } }).`);
+        toolLines.push(`Example: mcp__session__use_tool({ "name": "transform_data", "arguments": { "language": "python3", "script": "..." } }) — "name" is the tool YOU want to run, not the dispatcher.`);
         for (const bare of loaded) {
           // POO-356 review: reuse the definition captured during the
           // deliverable() lookup — one host lookup per tool, not two.

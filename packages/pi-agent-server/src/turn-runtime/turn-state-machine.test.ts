@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'bun:test';
+import { TURN_RUNTIME } from './params.ts';
 import {
   classifyStep,
   CONTINUATION_LIMITS,
@@ -418,3 +419,39 @@ describe('POO-479 unit 3 — watchdog thresholds on a fake clock (plan Q6)', () 
     expect(typeof realTurnClock.now()).toBe('number');
   });
 });
+
+// ---------------------------------------------------------------------------
+// POO-534 MS-02 — the LATE-TURN first-event extension. A long turn's wrap-up
+// request on a near-full transcript with max thinking could not emit its
+// first event within the flat 30s and was killed as no_response (real
+// machine: POO-532 smoke-1/smoke-2 — deliverables already on disk, the turn
+// LOOKED like "no answer"). The deadline keeps the flat calibrated 30s for
+// the turn's FIRST request and grows ~1ms per live context token (capped)
+// for later ones. The arming mechanics are untouched — only the value.
+// ---------------------------------------------------------------------------
+
+describe('POO-534 MS-02 — late-turn first-event extension (watchdog level)', () => {
+  it('a provider deadline arms the extension (150s fires; 30s does not)', () => {
+    const clock = fakeClock();
+    const { fired, callbacks } = recordingCallbacks();
+    const dogs = createTurnWatchdogs(callbacks, clock, { ...TURN_RUNTIME }, () => 150_000);
+    dogs.onRequestIssued();
+    clock.advance(30_000);
+    expect(fired).toEqual([]); // the flat deadline did NOT fire
+    clock.advance(119_999);
+    expect(fired).toEqual([]);
+    clock.advance(1);
+    expect(fired).toEqual(['firstEvent']);
+    dogs.dispose();
+  });
+
+  it('no provider → the flat 30s (pre-POO-534 behaviour unchanged)', () => {
+    const clock = fakeClock();
+    const { fired, callbacks } = recordingCallbacks();
+    const dogs = createTurnWatchdogs(callbacks, clock);
+    dogs.onRequestIssued();
+    clock.advance(30_000);
+    expect(fired).toEqual(['firstEvent']);
+    dogs.dispose();
+  });
+})

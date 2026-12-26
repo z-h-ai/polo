@@ -83,7 +83,7 @@ import { DelegateRunner } from './delegate-run.ts';
 import { DELEGATE_PROJECT_CONTEXT_TOOLS, DELEGATE_CONNECTOR_TOOLS } from '../../shared/src/agent/delegate/toolset.ts';
 import { BATCH_DELEGATE_NUDGE_TEXT, judgeBatchDelegateNudge } from '../../shared/src/agent/delegate/batch-nudge.ts';
 import { resolveDelegateRuntimeParams } from '../../shared/src/agent/delegate/runtime-params.ts';
-import { createTurnOutputState, noteSuccessfulRead, noteSuccessfulWrite, substantialOutputMet, type TurnOutputState } from '../../shared/src/agent/delegate/turn-output.ts';
+import { createTurnOutputState, noteReadishObservation, noteSuccessfulWrite, substantialOutputMet, type TurnOutputState } from '../../shared/src/agent/delegate/turn-output.ts';
 import { unwrapUseToolInvocation } from '@polo-ai/session-tools-core';
 import {
   buildCustomEndpointModelDef,
@@ -620,7 +620,7 @@ function noteTurnToolObservation(sdkToolName: string, inputObj: Record<string, u
   }
   if (isError) return;
   noteSuccessfulWrite(turnTracking, bareName, inputObj);
-  noteSuccessfulRead(turnTracking, bareName, inputObj);
+  noteReadishObservation(turnTracking, bareName, inputObj);
 }
 
 /** Whether the delegate tool is REALLY registered this session (the Pi session set carries the `mcp__session__` prefix). */
@@ -635,8 +635,10 @@ function delegateRegisteredForSession(): boolean {
  * never after a `delegate` call, never without the tool REALLY registered
  * (阻塞 1: the registered name carries the session prefix).
  */
+const NUDGE_TRIGGER_TOOLS = new Set(['Read', 'Ls', 'Bash']);
+
 function maybeBatchDelegateNudge(sdkToolName: string): string | undefined {
-  if (bareObservedToolName(sdkToolName) !== 'Read') return undefined;
+  if (!NUDGE_TRIGGER_TOOLS.has(bareObservedToolName(sdkToolName))) return undefined;
   const shouldNudge = judgeBatchDelegateNudge({
     distinctReadPaths: turnTracking.readPaths.size,
     delegateCalled: turnTracking.delegateCalled,

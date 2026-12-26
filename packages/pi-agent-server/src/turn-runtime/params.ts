@@ -19,6 +19,20 @@ export const TURN_RUNTIME = {
    * non-streaming probes, not the streaming production path.
    */
   firstEventTimeoutMs: 30_000,
+  /**
+   * POO-534 MS-02 — the LATE-TURN first-event extension cap. Watchdog
+   * deadline for a model request = `firstEventTimeoutMs` for the FIRST
+   * request of a turn (the 2026-12-22 calibration: p95 855ms, ~35x margin)
+   * — but for SUBSEQUENT requests the deadline grows with the live context:
+   * base + min(contextTokens, this cap) milliseconds (~1s per 1k tokens,
+   * capped). Real-machine evidence (POO-532 smoke-1/smoke-2): a long turn's
+   * WRAP-UP request on a ~full-context transcript with max thinking could
+   * not produce its first event within the flat 30s and was killed as
+   * no_response — the deliverables were already on disk and the turn LOOKED
+   * like "no answer". The arming mechanics are unchanged; only the deadline
+   * value scales. 工程定，POLO_TURN_RUNTIME_PARAMS-overridable.
+   */
+  lateTurnFirstEventCapMs: 120_000,
   /** Watchdog: no stream data for this long while a request is in flight ends the turn as stalled. */
   streamIdleTimeoutMs: 600_000,
   /** After a compaction, this long without the resend starting ends the turn. */

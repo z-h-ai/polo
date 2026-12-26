@@ -215,7 +215,8 @@ describe('handleLoadTools inline-schema delivery (dispatcher mode)', () => {
     const expectedSchema = JSON.stringify(SCHEMAS.render_ui!.inputSchema);
     expect(resultText(result)).toBe(
       [
-        'Loaded 1 tool schema(s). Invoke via mcp__session__use_tool({ name: "<name>", arguments: { ... } }):',
+        `Loaded 1 tool schema(s). Invoke via mcp__session__use_tool({ "name": "<inner tool name from the blocks below — e.g. "delegate" — NEVER "mcp__session__use_tool" itself>", "arguments": { ...that tool's arguments... } }).`,
+        'Example: mcp__session__use_tool({ "name": "transform_data", "arguments": { "language": "python3", "script": "..." } }) — "name" is the tool YOU want to run, not the dispatcher.',
         `### render_ui`,
         `Description: ${SCHEMAS.render_ui!.description}`,
         'Input JSON Schema:',

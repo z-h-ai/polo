@@ -1123,9 +1123,9 @@ Call this when the tool you need is listed in <tool_catalog> but missing from yo
 
   // POO-533: the tool description states WHAT the return looks like; badge
   // wording and step-list presentation live in the UI (i18n keys), never here.
-  delegate: `Hand ONE item to a clean one-shot sub-brain and wait for its structured result in this same turn.
+  delegate: `This tool is the ONLY correct way to process a countable batch (3 or more similar items: files, sources, list entries) — one call per item, all issued together in ONE message. When such a batch appears, you MUST dispatch the items here; reading the whole batch yourself is not acceptable batch processing.
 
-Use this when a turn involves many similar items (one call per item — issue several calls in ONE message and they run in parallel, bounded by the system) or when a substantial deliverable needs an independent pass over the raw material.
+Hand ONE item to a clean one-shot sub-brain and wait for its structured result in this same turn. A substantial deliverable can also get an independent pass over the raw material this way.
 
 Rules:
 - 'title' is a short item label for the step list — an item name, kept brief.
