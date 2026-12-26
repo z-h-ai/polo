@@ -603,8 +603,11 @@ export interface AgentBackend {
    * message is appended. `undefined` clears the override, falling back to the
    * session-config snapshot. Backends without per-turn system-prompt
    * assembly may ignore it (the next turn rebuilds from config anyway).
+   * POO-526: the optional second argument rides the session's stable project
+   * id on the same live override — kept out of the snapshot object, which is
+   * replaced wholesale and would drop it.
    */
-  updateProjectContext(context: { name: string; purpose?: string; instructions?: string } | undefined): void;
+  updateProjectContext(context: { name: string; purpose?: string; instructions?: string } | undefined, projectId?: string): void;
 
   /**
    * Run a simple text completion using the backend's auth infrastructure.

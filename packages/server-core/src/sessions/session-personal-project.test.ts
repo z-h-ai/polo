@@ -50,6 +50,8 @@ interface CanonicalSkillsCallbacks {
 interface FactoryCapture {
   sessionId?: string
   workspaceRootPath?: string
+  // POO-526 接线（变红验证 P3）：spawn 配置里的 sessionProjectId 留痕。
+  sessionProjectId?: string | null
   canonicalSkills?: CanonicalSkillsCallbacks
 }
 const factoryCaptures: FactoryCapture[] = []
@@ -58,7 +60,7 @@ mock.module('@polo-ai/shared/agent/backend', () => ({
   ...backendModule,
   createBackendFromResolvedContext: (args: {
     coreConfig?: {
-      session?: { id?: string }
+      session?: { id?: string; sessionProjectId?: string | null }
       workspace?: { rootPath?: string }
       canonicalSkills?: CanonicalSkillsCallbacks
     }
@@ -66,6 +68,9 @@ mock.module('@polo-ai/shared/agent/backend', () => ({
     factoryCaptures.push({
       sessionId: args?.coreConfig?.session?.id,
       workspaceRootPath: args?.coreConfig?.workspace?.rootPath,
+      // POO-526 接线（变红验证 P3）：捕获 spawn 的 sessionConfig 是否带上
+      // managed.projectId。
+      sessionProjectId: args?.coreConfig?.session?.sessionProjectId ?? null,
       canonicalSkills: args?.coreConfig?.canonicalSkills,
     })
     throw FACTORY_BOUNDARY
@@ -1127,6 +1132,25 @@ describe('personal project sessions (POO-269 D1+D4 skeleton)', () => {
       const projectSkill = loaded.find(skill => skill.slug === 'project-playbook')
       expect(projectSkill?.source).toBe('project')
       expect(loaded.some(skill => skill.canonicalInstallation?.slug === 'circle-helper')).toBe(true)
+    })
+
+    it('POO-526 接线（变红验证 P3）：spawn 的 sessionConfig 携带 managed 的 projectId', async () => {
+      const bound = await constructAndCapture({
+        id: 'poo526-spawn-pid',
+        productSpaceId: personalSpaceId,
+        projectId: skillsProjectId,
+      })
+      // SessionManager 构造 agent 时必须把 managed.projectId 放进
+      // coreConfig.session.sessionProjectId——改实现为 undefined 本断言变红
+      //（<project_context> 块会因此丢 Project id 行）。
+      expect(bound.sessionProjectId).toBe(skillsProjectId)
+
+      const unbound = await constructAndCapture({
+        id: 'poo526-spawn-free',
+        productSpaceId: personalSpaceId,
+      })
+      // 无绑定的会话不带 id（捕获层归一成 null，不出现幽灵值）。
+      expect(unbound.sessionProjectId).toBeNull()
     })
   })
 })

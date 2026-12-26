@@ -4036,9 +4036,10 @@ export class PiAgent extends BaseAgent {
    * turn. Kept as a method so the per-turn read is directly testable.
    */
   protected buildTurnSystemPrompt(baseSystemPrompt: string): string {
-    const projectContext = this.effectiveProjectContext();
+    // POO-526: the stable project id rides the same block as its own line.
+    const { context: projectContext, projectId } = this.effectiveProjectContext();
     return projectContext
-      ? `${baseSystemPrompt}\n\n${formatProjectContextSystemAppend(projectContext)}`
+      ? `${baseSystemPrompt}\n\n${formatProjectContextSystemAppend(projectContext, projectId)}`
       : baseSystemPrompt;
   }
 

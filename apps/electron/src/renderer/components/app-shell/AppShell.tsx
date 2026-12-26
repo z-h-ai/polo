@@ -137,7 +137,7 @@ import { ProjectPromptReviewPanel } from "@/components/project-prompts/ProjectPr
 import { ProjectAutomationsPage, type ProjectAutomationsFilter } from "@/components/project-automations/ProjectAutomationsPage"
 import { ProjectAutomationDetailPage } from "@/components/project-automations/ProjectAutomationDetailPage"
 import { ProjectAutomationEditorDialog } from "@/components/project-automations/ProjectAutomationEditorDialog"
-import { describeNextRun } from "@/components/project-automations/project-automations-format"
+import { describeNextRun, resolveAutomationTriggerName, type ProjectAutomationTriggerNameResolution } from "@/components/project-automations/project-automations-format"
 import { useProjectAutomations, projectAutomationFailureMessage } from "@/hooks/useProjectAutomations"
 import type { ProjectAutomationRunRecord, ProjectAutomationWithRecords, UpdateProjectAutomationInput } from "@polo-ai/shared/admin/project-automations-contract"
 import { useProjectPrompts, refreshProjectPrompts, usePromptsViewClosedWhileSkillsViewOpen } from "@/atoms/projectPrompts"
@@ -1433,7 +1433,7 @@ function AppShellContent({
   }, [sessionStatuses, optimisticStatusOrder])
 
   // Load labels from workspace config
-  const { labels: labelConfigs } = useLabels(activeWorkspace?.id || null)
+  const { labels: labelConfigs, flatLabels: flatLabelConfigs, isLoading: labelConfigsLoading, error: labelConfigsError } = useLabels(activeWorkspace?.id || null)
   const displayLabelConfigs = useMemo(() => sortLabelsForDisplay(labelConfigs), [labelConfigs])
 
   // Views: compiled once on config load, evaluated per session in list/chat
@@ -2650,19 +2650,33 @@ function AppShellContent({
     [projectAutomations, selectedProjectAutomationId],
   )
 
-  /** Trigger target display names for the human line — labels from the live
-   * workspace label tree, session statuses from the effective list. A
-   * vanished target returns null (the UI falls back to the raw id). */
-  const resolveProjectAutomationTriggerName = useCallback((trigger: ProjectAutomationWithRecords['trigger']): string | null => {
-    if (!trigger) return null
-    if (trigger.event === 'labelAdd') {
-      if (!trigger.labelId) return null
-      return findLabelById(labelConfigs, trigger.labelId)?.name ?? null
-    }
-    if (!trigger.status) return null
-    const state = effectiveSessionStatuses.find((s) => s.id === trigger.status)
-    return state ? getStatusLabel(state, t) : null
-  }, [effectiveSessionStatuses, labelConfigs, t])
+  /** Trigger target resolution for the human line — POO-527 TRI-STATE, one
+   * pure resolver shared with the isolated suite
+   * (resolveAutomationTriggerName in project-automations-format.ts):
+   * - {resolved, name}: the ref matched an existing label (by id, or by
+   *   exactly ONE name — the legacy pre-v0.97.1 form, same precedence and
+   *   same-name refusal as the backend resolver) / session status → speak
+   *   its display name;
+   * - {unresolved}: labelAdd only — the ref matches NEITHER the id NOR
+   *   exactly one label name (gone or ambiguous) → the condition is dead
+   *   (the legacy name was never self-healed) and describeTrigger says so;
+   * - null: cannot judge — absent trigger, blank field, a status the
+   *   effective list doesn't know (the old raw-value fallback), the label
+   *   config STILL LOADING, the read FAILED, or no active workspace (an
+   *   empty/untrusted tree cannot distinguish 已失效 from 还没读到 — never
+   *   a false 已失效). */
+  const resolveProjectAutomationTriggerName = useCallback((trigger: ProjectAutomationWithRecords['trigger']): ProjectAutomationTriggerNameResolution | null => {
+    return resolveAutomationTriggerName(trigger, {
+      labels: flatLabelConfigs,
+      labelsLoading: labelConfigsLoading,
+      labelsError: labelConfigsError,
+      activeWorkspaceId: activeWorkspace?.id ?? null,
+      resolveSessionStatus: (status) => {
+        const state = effectiveSessionStatuses.find((s) => s.id === status)
+        return state ? { kind: 'resolved', name: getStatusLabel(state, t) } : null
+      },
+    })
+  }, [activeWorkspace?.id, effectiveSessionStatuses, flatLabelConfigs, labelConfigsLoading, labelConfigsError, t])
 
   // D12 editor — hosted at the shell level like the prompt create editor.
   const [projectAutomationEditorOpen, setProjectAutomationEditorOpen] = useState(false)

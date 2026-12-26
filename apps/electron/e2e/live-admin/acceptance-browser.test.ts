@@ -1902,7 +1902,7 @@ describe('parseEntryChromeForTestingProcess / parseStrandedChromeProcesses / lis
 
   // 「只报不动」由结构保证：list-unmanaged 全链路（parseStrandedChromeProcesses →
   // listUnmanagedAndStrandedChrome → CLI main）是纯读（ps 文本 + 记录目录），不持有任何
-  // 信号/删除路径；真实机验证见预检第 7 项与验收报告的 list-unmanaged 实跑输出。
+  // 信号/删除路径；真实机验证见预检第 8 项与验收报告的 list-unmanaged 实跑输出。
 })
 
 // ------------------------------------------------------------------ 端口连接探测

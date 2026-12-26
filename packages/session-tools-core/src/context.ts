@@ -721,6 +721,10 @@ export interface ResolvedStatusResult {
 export interface SessionInfo {
   id: string;
   name: string;
+  /** POO-526: the conversation's project id — `null` outside a project.
+   *  Optional on the type (back-compat providers/tests may omit it) but the
+   *  SessionManager provider always emits the key. */
+  projectId?: string | null;
   labels: string[];
   status: string;
   permissionMode: string;

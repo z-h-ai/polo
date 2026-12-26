@@ -24,6 +24,7 @@ import {
   describePausedReason,
   describeSchedule,
   describeTrigger,
+  type ProjectAutomationTriggerNameResolution,
 } from './project-automations-format'
 
 export type ProjectAutomationsFilter = 'all' | 'scheduled' | 'triggered'
@@ -40,8 +41,10 @@ export interface ProjectAutomationsPageProps {
   onSelect: (automation: ProjectAutomationWithRecords) => void
   /** Roster display name for the「××创建」tag (null falls back to 成员). */
   resolveMemberName?: (accountId: string) => string | null
-  /** Label/status display names for the trigger's human line. */
-  resolveTriggerName?: (trigger: ProjectAutomationWithRecords['trigger']) => string | null
+  /** POO-527 tri-state: the trigger's display name ({resolved}), a dead
+   * labelAdd condition ({unresolved} → the 已失效 copy), or null when the
+   * host cannot judge (config still loading → raw-value fallback). */
+  resolveTriggerName?: (trigger: ProjectAutomationWithRecords['trigger']) => ProjectAutomationTriggerNameResolution | null
   viewerAccountId?: string | null
   /** List-card switch flip — the HOST owns the update + toasts. */
   onEnabledChange: (automation: ProjectAutomationWithRecords, enabled: boolean) => void

@@ -515,7 +515,10 @@ describe('use_tool execute path (dispatcher entry)', () => {
     const result = msg!.result as { content: string; isError: boolean };
     expect(result.isError).toBe(false);
     // Spike format: the header line + the full inline schema entry.
-    expect(result.content).toContain('Invoke via mcp__session__use_tool({ name: "<name>", arguments: { ... } }):');
+    // POO-534 (a10176cac) rewrote the invoke header: quoted keys + the
+    // inner-tool-name placeholder (models kept filling the dispatcher itself).
+    expect(result.content).toContain('Invoke via mcp__session__use_tool({ "name":');
+    expect(result.content).toContain('NEVER "mcp__session__use_tool" itself');
     expect(result.content).toContain('### render_ui');
     expect(result.content).toContain('```json');
     // The dispatcher never mutates the header — no activeSessionTools field.

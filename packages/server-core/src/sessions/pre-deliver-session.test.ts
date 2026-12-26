@@ -11,8 +11,9 @@ import { join } from 'path'
  *    marker — the worker reads it as a release; FR-18 回复里不提);
  *  - the synthetic parent entry (POO-536 contract): toolInput carries
  *    `kind: 'pre_deliver_check'` AND the title;
- *  - 不可用回退: without the delegate base the plan verify still answers via
- *    queryLlm (no synthetic check entry, no skipped answer);
+ *  - F2 不可用回退: without the delegate base the plan verify still answers
+ *    via queryLlm — AND writes the same synthetic 「核对」 entry (both plan
+ *    verify executor paths render the badge);
  *  - workerPlanVerifyTimeoutMs: the shipped default and the env override.
  */
 
@@ -271,9 +272,19 @@ describe('pre-delivery check at the SessionManager level (POO-534 二轮)', () =
     // The verdict record lands ONLY after a successful mapping (建议 8).
     expect(logEntries).toHaveLength(1)
     expect(logEntries[0]).toMatchObject({ kind: 'pre_deliver_check', preDeliverCheck: 'passed' })
+    // F2' 字段对位（soft-raven line20 实锤）：把捕获的 tool_start 按真实
+    // 链路回放进记录器（emitDelegateSubactivity → 事件队列 → processEvent），
+    // 断言落盘条目带 toolInput（DTO 权威字段）——记录器读得到 kind，投影才
+    // 渲染「核对」行。
+    const proc = (sm as unknown as { processEvent: (m: unknown, e: unknown) => Promise<void> }).processEvent
+    await proc.call(sm, managed, starts[0] as never)
+    const msgs = (managed as unknown as { messages: Array<Record<string, unknown>> }).messages
+    const synthRecord = msgs.find(m => m.toolUseId === starts[0]!.toolUseId)
+    expect(synthRecord).toBeDefined()
+    expect(synthRecord!.toolInput).toMatchObject({ title: '交付前核对', kind: 'pre_deliver_check' })
   })
 
-  it('不可用回退 queryLlm（计划路径）：无 delegate 底座时计划核验照常应答（无合成核对条目）', async () => {
+  it('F2 不可用回退 queryLlm（计划路径）：换脑底座不可用时照常应答，且「核对」合成条目两条路径都出现', async () => {
     const capture = { preDeliverResponses: [] as PreDeliverResponse[], planResponses: [] as PreDeliverResponse[], subactivities: [] as SubactivityEvent[] }
     const managed = buildSession('pd-plan-fallback')
     ;(managed as unknown as { plan: unknown }).plan = {
@@ -295,8 +306,27 @@ describe('pre-delivery check at the SessionManager level (POO-534 二轮)', () =
     expect(capture.planResponses).toHaveLength(1)
     expect(capture.planResponses[0]!.ok).toBe(true)
     expect((capture.planResponses[0]!.verdict as { overall: string }).overall).toBe('passed')
-    // NO synthetic check entry (the delegate base is unavailable).
-    expect(capture.subactivities).toHaveLength(0)
+    // F2：queryLlm 兜底路径同样落合成条目（start 带 kind='pre_deliver_check'
+    // + title；result 落 passed 且非 error）——步骤列表投影两条执行路径都
+    // 渲染「核对」徽标。
+    const starts = capture.subactivities.filter(e => e.type === 'tool_start')
+    expect(starts).toHaveLength(1)
+    expect(starts[0]!.toolName).toBe('delegate')
+    expect(starts[0]!.toolInput).toMatchObject({ title: '计划核验', kind: 'pre_deliver_check' })
+    const results = capture.subactivities.filter(e => e.type === 'tool_result')
+    expect(results).toHaveLength(1)
+    expect(results[0]!.toolUseId).toBe(starts[0]!.toolUseId)
+    expect(results[0]!.isError).toBe(false)
+    expect(String(results[0]!.result)).toContain('"overall":"passed"')
+    // F2' 字段对位：queryLlm 兜底路径的合成条目同样按真实链路回放进记录器，
+    // 落盘条目带 toolInput（soft-raven line20 实锤的对位——没有它投影渲染
+    // 不出「核对」行）。
+    const proc = (sm as unknown as { processEvent: (m: unknown, e: unknown) => Promise<void> }).processEvent
+    await proc.call(sm, managed, starts[0] as never)
+    const fallbackMsgs = (managed as unknown as { messages: Array<Record<string, unknown>> }).messages
+    const fallbackRecord = fallbackMsgs.find(m => m.toolUseId === starts[0]!.toolUseId)
+    expect(fallbackRecord).toBeDefined()
+    expect(fallbackRecord!.toolInput).toMatchObject({ title: '计划核验', kind: 'pre_deliver_check' })
     expect(capture.preDeliverResponses).toHaveLength(0)
   })
 

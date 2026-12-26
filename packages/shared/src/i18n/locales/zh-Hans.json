@@ -2783,6 +2783,7 @@
   "projectAutomations.toast.saved": "已保存",
   "projectAutomations.toast.savedNext": "已保存 · {{next}}",
   "projectAutomations.trigger.labelAdd": "会话打上『{{label}}』标签时",
+  "projectAutomations.trigger.labelAddInvalid": "触发条件已失效：原标签（{{label}}）已不存在",
   "projectAutomations.trigger.note": "只在有结论可整理时才做",
   "projectAutomations.trigger.sessionStatus": "会话状态变为「{{status}}」时",
   "projectAutomations.weekday.1": "周一",

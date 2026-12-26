@@ -114,11 +114,88 @@ export function noteSuccessfulWrite(state: TurnOutputState, toolName: string, ar
   state.writtenBytesTotal += writtenContentBytes(toolName, args);
 }
 
-/** 记录一次成功的读取（只计 `Read` 的文件路径；目录类工具不计）。 */
+/**
+ * 记录一次成功的「读取类」观察（MS-01 口径，见文件头注）：Read 的文件
+ * 路径、Ls 的目录参数、Bash 读动词命令的路径参数——都进 `readPaths`。
+ */
+/** 记录一次成功的读取（只计 `Read` 的文件路径；目录类工具不计）。\n * POO-533 线的窄口径计数器（POO-534 的 MS-01 宽口径见 noteReadishObservation）；
+ * 仍导出以钉住窄口径语义，会话层当前只用宽口径。 */
 export function noteSuccessfulRead(state: TurnOutputState, toolName: string, args: TurnOutputToolArgs): void {
   if (toolName !== 'Read') return;
   const path = trackedPathOf(args);
   if (path) state.readPaths.add(path);
+}
+
+export function noteReadishObservation(state: TurnOutputState, toolName: string, args: TurnOutputToolArgs): void {
+  if (toolName === 'Read' || toolName === 'Ls') {
+    const path = trackedPathOf(args);
+    if (path) state.readPaths.add(path);
+    return;
+  }
+  if (toolName === 'Bash') {
+    const command = args.command;
+    if (typeof command !== 'string' || command.length === 0) return;
+    for (const path of bashReadPaths(command)) state.readPaths.add(path);
+  }
+}
+
+/** Bash 读动词（保守清单——只收「读文件」的命令，不收写/网络/构建）。 */
+const BASH_READ_VERBS = new Set(['cat', 'head', 'tail', 'less', 'more', 'wc', 'stat', 'file', 'strings', 'jq', 'grep', 'rg', 'awk', 'sed']);
+
+/** 判断一个 token 是否像路径：含 / . ~ 或以常见文档扩展结尾。 */
+function looksLikePath(token: string): boolean {
+  if (token.includes('/') || token.startsWith('~') || token.startsWith('.')) return true;
+  return /\.(md|txt|csv|xlsx|pdf|docx?|json|ya?ml|log|html?|tsv|pptx?|zip)$/i.test(token);
+}
+
+/**
+ * 从一条 Bash 命令里提取「读动词」命中的路径参数（MS-01 口径）：命令按
+ * && / ; / | / 子壳切段，每段的头一个非旗标 token 是动词；动词在保守清单
+ * 里时，收该段的路径形参数（每段至多 8 个，防 find 类泛洪）。
+ */
+export function bashReadPaths(command: string): string[] {
+  const paths = new Set<string>();
+  for (const segment of command.split(/&&|;|\||\$\(/)) {
+    const tokens = segment.trim().split(/\s+/).map(token => token.replace(/^["']|["']$/g, '')).filter(token => token.length > 0);
+    const verbIndex = tokens.findIndex(token => !token.startsWith('-') && !/^[A-Za-z_][A-Za-z0-9_]*=/.test(token));
+    if (verbIndex < 0) continue;
+    const verb = tokens[verbIndex]!.replace(/^.*\//, '');
+    if (!BASH_READ_VERBS.has(verb)) continue;
+    let taken = 0;
+    for (const token of tokens.slice(verbIndex + 1)) {
+      if (token.startsWith('-')) continue;
+      if (!looksLikePath(token)) continue;
+      paths.add(normalizeTrackedPath(token));
+      taken += 1;
+      if (taken >= 8) break;
+    }
+  }
+  return [...paths];
+}
+
+/**
+ * F1（POO-534 真机 smoke-final）：delegate 的结算沿**同一条**工具结果带回
+ * （`{"ok":true,"result":{"status":...}}`，isError=false），失败形态在
+ * isError 通道不可见。一个 delegate 只有**成功交回**（completed / partial
+ * 有产出）才算「已调用」——no_output / cancelled / timed_out 必须保持出场①
+ * nudge 可触发（coral-thunder 回合：gatekeeper 失败后整轮自读 12 份的坏
+ * 路径，根因即 `delegateCalled` 被无条件置位）。
+ *
+ * 信封形状不可辨识（非 JSON / 无 result.status / undefined）→ 保守按已
+ * 调用（维持旧行为；未知形状反复 nudge 比静默自读更可接受）。
+ */
+export function delegateSettlementDelivered(resultText: string | undefined): boolean {
+  if (resultText === undefined) return true;
+  try {
+    const parsed = JSON.parse(resultText) as { ok?: unknown; result?: { status?: unknown } } | null;
+    if (!parsed || typeof parsed !== 'object') return true;
+    if (parsed.ok === false) return false;
+    const status = parsed.result?.status;
+    if (typeof status !== 'string') return true;
+    return status === 'completed' || status === 'partial';
+  } catch {
+    return true;
+  }
 }
 
 /**

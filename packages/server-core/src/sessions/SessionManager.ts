@@ -309,6 +309,8 @@ import { evaluateAutoLabels } from '@polo-ai/shared/labels/auto'
 import { listLabels, listLabelsFlat, loadLabelConfig } from '@polo-ai/shared/labels/storage'
 import { extractLabelId, parseLabelEntry, resolveSessionLabels, resolveTriggerLabel } from '@polo-ai/shared/labels'
 import { ensureLabelsExist } from '@polo-ai/shared/labels/crud'
+// POO-523: one-time repair of pre-POO-510 empty label ids (non-English names).
+import { repairLegacyLabelIds } from '@polo-ai/shared/labels/repair'
 import { loadStatusConfig, listStatuses } from '@polo-ai/shared/statuses/storage'
 import { getStatusDisplayName, resolveTriggerStatus } from '@polo-ai/shared/statuses/resolve'
 import { AutomationSystem, createPromptHistoryEntry, appendAutomationHistoryEntry, type AutomationSystemMetadataSnapshot } from '@polo-ai/shared/automations'
@@ -2789,6 +2791,10 @@ export class SessionManager implements ISessionManager {
         return {
           id: session.id,
           name: session.name ?? session.id,
+          // POO-526: the conversation's project id (null outside a project) —
+          // the model no longer has to reverse-engineer it from the store
+          // path when delegating (automations_* 交办前直接可读).
+          projectId: session.projectId ?? null,
           labels: session.labels ?? [],
           status: session.sessionStatus ?? 'todo',
           // POO-363 规则 05: no stored mode → resolve via the restore chain
@@ -3482,6 +3488,43 @@ export class SessionManager implements ISessionManager {
       return
     }
 
+    const checkTurnId = `turn-${managed.processingGeneration}`
+    const checkRound = Number.parseInt(requestId.match(/plan-verify-(\d+)$/)?.[1] ?? '1', 10) || 1
+    const useCheckBrain = this.checkBrainAvailableFor(managed)
+    // F2（POO-534 真机 smoke-final）：queryLlm 兜底路径（换脑底座不可用）
+    // 也要让「核对」行出现——步骤列表投影只从合成 delegate 条目
+    // （toolInput.kind='pre_deliver_check'）读徽标，此前只有换脑分支写它。
+    // 两条执行路径同构：start 在跑前，result 在每个终点（verdict / error /
+    // abort）；title 取本活动的名字（与换脑分支的 '计划核验' 一致）。
+    const fallbackParentId = `pre-deliver-check-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+    const fallbackParentActive = !useCheckBrain && agent != null
+    const finalizeFallbackParent = (resultText: string, isError: boolean): void => {
+      if (!fallbackParentActive) return
+      agent?.emitDelegateSubactivity?.({
+        type: 'tool_result',
+        sessionId: managed.id,
+        toolUseId: fallbackParentId,
+        toolName: 'delegate',
+        result: resultText,
+        turnId: checkTurnId,
+        parentToolUseId: '',
+        isError,
+        timestamp: Date.now(),
+      })
+    }
+    if (fallbackParentActive) {
+      agent?.emitDelegateSubactivity?.({
+        type: 'tool_start',
+        sessionId: managed.id,
+        toolName: 'delegate',
+        toolUseId: fallbackParentId,
+        toolInput: { title: '计划核验', kind: 'pre_deliver_check' },
+        turnId: checkTurnId,
+        parentToolUseId: '',
+        timestamp: Date.now(),
+      })
+    }
+
     const controller = new AbortController()
     managed.planVerify = { controller, requestId }
     // Review r1 F2 (the goal verifier's arming rule): arm BEFORE any await so
@@ -3525,9 +3568,6 @@ export class SessionManager implements ISessionManager {
       // query when the delegate base is usable (把关档、有手；材料沿用现有
       // ＋用户原话；结论映射回现有 verdict 形状，wire 契约不变). 换脑底座
       // 不可用 → the POO-481 no-tools query keeps the pre-card behaviour.
-      const checkTurnId = `turn-${managed.processingGeneration}`
-      const checkRound = Number.parseInt(requestId.match(/plan-verify-(\d+)$/)?.[1] ?? '1', 10) || 1
-      const useCheckBrain = this.checkBrainAvailableFor(managed)
       // 裁决 B：waitMs 接 worker 被覆盖后的实际 planVerifyTimeoutMs（同一
       // env 解析；CLI worker 剥环境时两侧同为默认值）。
       const planWaitMs = this.workerPlanVerifyTimeoutMs()
@@ -3574,6 +3614,7 @@ export class SessionManager implements ISessionManager {
         // discarded UNANSWERED — a verdict born after a cancel is never one.
         sessionLog.info(`[plan] verify ${requestId}: aborted mid-query (${run.kind}) — no response, the worker's abort path owns the turn`)
         const timeoutReason = controller.signal.reason instanceof Error && controller.signal.reason.message === 'plan verification timed out'
+        finalizeFallbackParent(JSON.stringify({ check: 'pre_deliver_check', error: timeoutReason ? 'plan verification timed out' : 'cancelled' }), true)
         writeDiagEvent({ event: 'plan_verify', ok: false, outcome: timeoutReason ? 'timeout' : 'cancelled', durationMs: Math.round(performance.now() - startedAt) })
         return
       }
@@ -3582,6 +3623,7 @@ export class SessionManager implements ISessionManager {
         // A worker-parseable verdict: ok:true rides it; the worker re-runs the
         // SAME strict parse (the shared function) and owns the list mutation.
         agent.respondPlanVerify?.({ requestId, ok: true, verdict: run.verdict })
+        finalizeFallbackParent(JSON.stringify({ check: 'pre_deliver_check', overall: run.outcome.kind }), false)
         writeDiagEvent({
           event: 'plan_verify',
           ok: true,
@@ -3598,6 +3640,7 @@ export class SessionManager implements ISessionManager {
       const error = run.kind === 'error' ? run.error : 'plan verification verdict failed the strict parse'
       const outcome = run.kind === 'error' ? run.phase : 'error'
       agent.respondPlanVerify?.({ requestId, ok: false, error })
+      finalizeFallbackParent(JSON.stringify({ check: 'pre_deliver_check', error: error.slice(0, 200) }), true)
       writeDiagEvent({
         event: 'plan_verify',
         ok: false,
@@ -3616,6 +3659,7 @@ export class SessionManager implements ISessionManager {
       }
       const message = error instanceof Error ? error.message : String(error)
       sessionLog.warn(`[plan] verify ${requestId}: unexpected failure — ok:false per the error ruling: ${message}`)
+      finalizeFallbackParent(JSON.stringify({ check: 'pre_deliver_check', error: message.slice(0, 200) }), true)
       writeDiagEvent({
         event: 'plan_verify',
         ok: false,
@@ -4628,6 +4672,11 @@ export class SessionManager implements ISessionManager {
         }
         return undefined
       },
+      // POO-527 (LEGACY-01): self-heal legacy label-name triggers. The
+      // SessionManager owns the label config, the admin write and the cache
+      // upsert; the scheduler only decides WHEN (each refresh) and HOW OFTEN
+      // (its per-defId attempt ledger). Account-scope — no session involved.
+      repairTriggerLabelRef: (def) => this.repairTriggerLabelRef(def),
 
       logger: sessionLog,
     })
@@ -4638,6 +4687,74 @@ export class SessionManager implements ISessionManager {
   /** POO-496: the RUN_NOW RPC handler delegates here. */
   getProjectAutomationScheduler() {
     return this.projectAutomationScheduler
+  }
+
+  /**
+   * POO-527 (LEGACY-01): self-heal a trigger definition whose labelAdd
+   * trigger stores a spoken label NAME (pre-v0.97.1 data) instead of the id
+   * the trigger comparison matches against — such a task could never fire,
+   * and the UI (read-only condition) gave no way to fix it. Account-scope
+   * (NOT per session): resolve the stored ref against the runtime workspace's
+   * label config with the SAME resolver the create/update facade uses (exact
+   * id first, then name), and when it maps to a DIFFERENT id rewrite the
+   * stored trigger through the admin update — schema-checked BEFORE the write
+   * — then join the healed definition into the scheduler's cache from the
+   * response (same zero-network rule as the facade writes).
+   *
+   * Outcomes the scheduler's attempt ledger consumes:
+   * - 'repaired'     — the stored ref now points at the label id;
+   * - 'unresolvable' — the label is gone / the write failed → nothing written;
+   * - 'skipped'      — nothing to do: already the configured id (the ledger
+   *                    is settled via markTriggerRepairSettled — re-probing
+   *                    would only repeat a synchronous read), no runtime
+   *                    workspace (still retryable), or not a labelAdd trigger.
+   */
+  private async repairTriggerLabelRef(
+    def: import('@polo-ai/shared/admin/project-automations-contract').ProjectAutomationWithRecords,
+  ): Promise<'repaired' | 'unresolvable' | 'skipped'> {
+    const trigger = def.kind === 'triggered' ? def.trigger : null
+    if (!trigger || trigger.event !== 'labelAdd' || !trigger.labelId) return 'skipped'
+    const workspace = this.getRuntimeWorkspaces()[0]
+    if (!workspace) return 'skipped'
+    const resolved = resolveTriggerLabel(trigger.labelId, loadLabelConfig(workspace.rootPath).labels)
+    if (!resolved.ok) {
+      // The resolver's error is MODEL-facing copy — its no-match variant ends
+      // with the whole available-label roster (up to 30 names) so the model
+      // can retry. The op log keeps one short reason line; the full copy
+      // goes to debug.
+      sessionLog.warn(`[ProjectAutomations] trigger label repair unresolvable for ${def.id}: 标签引用「${trigger.labelId}」解析不到可用的标签`)
+      sessionLog.debug(`[ProjectAutomations] trigger label repair unresolvable for ${def.id}: ${resolved.error}`)
+      return 'unresolvable'
+    }
+    // Already the configured id (resolveTriggerLabel matched by id) — nothing
+    // to heal. Settle the scheduler's ledger BEFORE returning: every re-probe
+    // costs a synchronous label-config read in this process, and this def can
+    // never change its verdict. (The no-workspace 'skipped' below stays
+    // retryable — a def probed before any workspace opened must still heal
+    // once one exists.)
+    if (resolved.labelId === trigger.labelId) {
+      this.projectAutomationScheduler?.markTriggerRepairSettled(def.id)
+      return 'skipped'
+    }
+    const input: import('@polo-ai/shared/admin/project-automations-contract').UpdateProjectAutomationInput = {
+      trigger: { event: 'labelAdd', labelId: resolved.labelId },
+    }
+    // The wire schema verdict BEFORE the write — a malformed repair never
+    // reaches the server (same posture as the create/update facade).
+    const parsed = UpdateProjectAutomationInputSchema.safeParse(input)
+    if (!parsed.success || parsed.data === undefined) {
+      sessionLog.warn(`[ProjectAutomations] trigger label repair schema-rejected for ${def.id}`)
+      return 'unresolvable'
+    }
+    try {
+      const response = await resolveProjectAutomationsAdmin().updateProjectAutomation(def.projectId, def.id, parsed.data)
+      this.projectAutomationScheduler?.upsertDefinition(response.automation)
+      sessionLog.info(`[ProjectAutomations] repaired legacy trigger label for ${def.id}: 「${trigger.labelId}」→ ${resolved.labelId}`)
+      return 'repaired'
+    } catch (error) {
+      sessionLog.warn(`[ProjectAutomations] trigger label repair write failed for ${def.id}:`, error)
+      return 'unresolvable'
+    }
   }
 
   /**
@@ -6495,6 +6612,39 @@ export class SessionManager implements ISessionManager {
           }
         } catch (error) {
           sessionLog.warn('[POO-363] Workspace permission-mode default migration errored; continuing startup:', error)
+        }
+
+        // POO-523: one-time per-workspace repair of pre-POO-510 EMPTY label
+        // ids (non-English label names got id '' under the slug-only rule).
+        // Must run BEFORE session restore below so every downstream reader
+        // (session headers, automations, RPC) sees the renamed id, and it
+        // covers BOTH session stores — the personal {workspace}/sessions/
+        // root and every {workspace}/project-sessions/{projectId}/sessions/
+        // store (the omission of the latter is what sank the POO-510 hot
+        // fix). Best-effort like the POO-363 migration: a workspace that
+        // cannot be repaired is logged and retried next boot, never blocks
+        // startup. Idempotent — a workspace without empty ids is zero-write.
+        try {
+          for (const workspace of this.getRuntimeWorkspaces()) {
+            try {
+              const repair = repairLegacyLabelIds(workspace.rootPath)
+              if (repair.repaired > 0) {
+                sessionLog.info(`[POO-523] Repaired empty label id in ${workspace.id} (${repair.sessionsUpdated} session(s) rewritten)`)
+              }
+              if (!repair.ok && repair.failedSessionPath) {
+                // Rollback is best-effort: sessions whose rollback write failed
+                // even after a retry still carry the NEW id — surface each one.
+                for (const path of repair.rollbackFailed ?? []) {
+                  sessionLog.warn(`[POO-523] Empty label id repair rollback write failed in ${workspace.id}: ${path} keeps the new id (config not saved; will retry next boot)`)
+                }
+                sessionLog.warn(`[POO-523] Empty label id repair rolled back for ${workspace.id} (session write failed: ${repair.failedSessionPath}${repair.rollbackFailed?.length ? `; rollback failed for ${repair.rollbackFailed.length} session(s)` : ''}); will retry next boot`)
+              }
+            } catch (error) {
+              sessionLog.warn(`[POO-523] Empty label id repair failed for ${workspace.id}; will retry next boot:`, error)
+            }
+          }
+        } catch (error) {
+          sessionLog.warn('[POO-523] Empty label id repair errored; continuing startup:', error)
         }
       }
 
@@ -10602,6 +10752,10 @@ export class SessionManager implements ISessionManager {
         // P12-5: re-sent on every spawn (create, auth-retry, restart/resume)
         // so the model request context always carries the project metadata.
         projectContext: managed.projectContext,
+        // POO-526: the stable project id rides as its OWN config field —
+        // never inside projectContext, which the per-send live override
+        // replaces wholesale and would drop the id.
+        sessionProjectId: managed.projectId,
         model: managed.model,
         llmConnection: managed.llmConnection,
         permissionMode: managed.permissionMode,
@@ -15284,7 +15438,10 @@ export class SessionManager implements ISessionManager {
                 // R12: the live backend picks the new context up for THIS
                 // turn (Claude rebuilds `options` per chat call; Pi reads
                 // the override at each turn's system-prompt assembly).
-                managed.agent?.updateProjectContext(next)
+                // POO-526: managed.projectId rides along on the same live
+                // override so the <project_context> block keeps its
+                // `Project id:` line regardless of the config snapshot.
+                managed.agent?.updateProjectContext(next, managed.projectId)
               }
             } else if (resolution.status === 'not_member') {
               throw new CodedError('prj_not_found', '你已不在这个项目中，或项目已不可访问')
@@ -22571,7 +22728,18 @@ export class SessionManager implements ISessionManager {
         // layer; until that's wanted, the alias display stays unresolved.
         // Shallow-copy: managed.messages[].toolInput must not alias the live
         // event object, so later in-place edits cannot corrupt the source event.
-        const toolInput = event.input ? { ...event.input } : event.input
+        // F2'（POO-534 真机 soft-raven line20 实锤）：字段对位——DTO 契约
+        // （protocol/dto.ts SessionEvent tool_start）的载荷字段是
+        // `toolInput`（enqueue 子活动链：delegate-coordinator、换脑合成、
+        // plan-verify 兜底都发它）；worker 转发的 core AgentEvent 用
+        // `input`。DTO 权威优先，SDK 形状兜底——缺了任一来源都不丢
+        // `toolInput.kind='pre_deliver_check'`（「核对」行的渲染依据）。
+        const dtoToolInput = (event as { toolInput?: Record<string, unknown> }).toolInput
+        const toolInput = dtoToolInput
+          ? { ...dtoToolInput }
+          : event.input
+            ? { ...event.input }
+            : event.input
 
         // Resolve tool display metadata (icon, displayName) for skills/sources
         // Only resolve when we have input (second event for SDK dual-event pattern)

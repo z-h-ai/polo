@@ -36,6 +36,7 @@ import {
   describeSchedule,
   describeScheduleCron,
   describeTrigger,
+  type ProjectAutomationTriggerNameResolution,
 } from './project-automations-format'
 
 export interface ProjectAutomationDetailPageProps {
@@ -45,7 +46,10 @@ export interface ProjectAutomationDetailPageProps {
   onBack: () => void
   /** 返回列表 — clears the selection only (compact). */
   onBackToList: () => void
-  resolveTriggerName?: (trigger: ProjectAutomationWithRecords['trigger']) => string | null
+  /** POO-527 tri-state: the trigger's display name ({resolved}), a dead
+   * labelAdd condition ({unresolved} → the 已失效 copy), or null when the
+   * host cannot judge (config still loading → raw-value fallback). */
+  resolveTriggerName?: (trigger: ProjectAutomationWithRecords['trigger']) => ProjectAutomationTriggerNameResolution | null
   onEdit: () => void
   /** 立即运行 — host calls runNow + toasts; `runStarting` disables the button. */
   onRunNow: () => void

@@ -294,13 +294,20 @@ describe('session project-context membership re-proof (POO-205 C7a)', () => {
 
   describe('sendMessage on a project-bound session', () => {
     let capturedContexts: Array<{ name: string; purpose?: string; instructions?: string } | undefined>
+    // POO-526 接线（变红验证 P5）：updateProjectContext 的第二参（managed
+    // .projectId）单独留痕，热更新漏传 id 时由此捕获。
+    let capturedProjectIds: Array<string | undefined>
     let acked: string | null
 
     function captureAgent() {
       capturedContexts = []
+      capturedProjectIds = []
       acked = null
       return {
-        updateProjectContext: (ctx: { name: string } | undefined) => { capturedContexts.push(ctx) },
+        updateProjectContext: (ctx: { name: string } | undefined, projectId?: string) => {
+          capturedContexts.push(ctx)
+          capturedProjectIds.push(projectId)
+        },
         redirect: () => false,
         isProcessing: () => false,
         // POO-365 seam: the sendMessage pre-chat surface — real agents
@@ -338,6 +345,10 @@ describe('session project-context membership re-proof (POO-205 C7a)', () => {
 
       expect(acked).not.toBeNull()
       expect(capturedContexts).toEqual([{ name: 'Live Project Renamed', instructions: 'v2 instructions.' }])
+      // POO-526 接线（变红验证 P5）：热更新必须把 managed.projectId 作为
+      // updateProjectContext 的第二参传给 agent——漏传（只推快照）会让
+      // <project_context> 块丢 Project id 行，此断言变红。
+      expect(capturedProjectIds).toEqual(['proj-live'])
       expect((sm as unknown as { sessions: Map<string, ManagedRecord> }).sessions.get('send-v1v2')!.projectContext).toEqual({
         name: 'Live Project Renamed',
         instructions: 'v2 instructions.',
@@ -365,6 +376,8 @@ describe('session project-context membership re-proof (POO-205 C7a)', () => {
       }).catch(() => { /* post-ack harness failure expected */ })
       expect(acked).not.toBeNull()
       expect(capturedContexts).toEqual([])
+      // POO-526 接线：快照未变时不推送——id 与快照同进同退，不应单独出现。
+      expect(capturedProjectIds).toEqual([])
     })
 
     it('not_member → prj_not_found, NOTHING appended, NOTHING written', async () => {

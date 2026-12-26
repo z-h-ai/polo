@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * POO-494 — E2E 起跑环境预检（polo-acceptance-facts SKILL.md §1 自检的脚本化；POO-547 起为七项）。
+ * POO-494 — E2E 起跑环境预检（polo-acceptance-facts SKILL.md §1 八项自检的脚本化）。
  *
  * 用法：
  *   bun scripts/e2e-preflight.ts --instance-root <路径> --worktree <路径> \
@@ -43,6 +43,31 @@
  *                   WRAPPER_SOURCE 内嵌 shell.openExternal 拦截（录制不真开）与 wrapper
  *                   config 的 open_external_log 接线；任一缺失 → blocked（旧候选树不起跑：
  *                   验收实例会把 polo-admin /desktop-login?flow=… 页真开进用户日常浏览器）
+ *   connector-identity（POO-546）
+ *                   连接器身份夹具保活。夹具根 = POLO_ACCEPTANCE_CONNECTOR_IDENTITIES_DIR
+ *                   或 ~/.polo-acceptance/connector-identities（唯一出处：
+ *                   apps/electron/e2e/live-admin/connector-identity-paths.ts，与 launch 侧
+ *                   同一解析规则）；不存在/无可识别身份 → pass 跳过。lark-cli 只用随包
+ *                   （POLO_AI_RESOURCES_BASE 或 <候选树>/apps/electron 下
+ *                   resources/bin/<platform>-<arch>/lark-cli，与产品驱动同一条规则）——不回落
+ *                   PATH（审查 P2-1：PATH 上的版本与建立夹具时不一致会读不懂凭据，真机实证
+ *                   1.0.98 读不动 1.0.101 建的身份）；未安装 → pass 写明候选路径并提示不要改用
+ *                   PATH 版本。feishu 身份跑 `lark-cli auth status --json`（HOME/XDG_CONFIG_HOME
+ *                   指到身份目录，30s 超时）：tokenStatus=valid → pass；needs_refresh 且刷新
+ *                   凭据未过期（或状态未知）→ 发一次保活调用（60s 超时，显式 --as user）之后
+ *                   一律复检（G3：搜索被拒不代表令牌没刷新），复检变 valid → autofixed，仍失败
+ *                   才按调用结果选原因（退出非 0 → 「保活调用退出码 N」；退出 0 但信封 ok:false →
+ *                   「保活调用未成功（工具返回 ok:false）」；其余 → 「保活后令牌仍未刷新」）。
+ *                   读不出按原因分流（审查 P1-2，全部仍 pass 不阻塞、不误导去重新授权）：退出码
+ *                   拿不到 → 「工具超时或无法执行」；退出码非 0 → 「状态查询退出码 N」；输出无法
+ *                   解析 → 「输出无法解析」；工具报 missing/缺 user → 「工具读不出这份身份」，
+ *                   成因并列未完成授权、授权已被撤销、工具版本与建立夹具时不一致（G2：锁定版本
+ *                   可读且与当前不同才点名版本不一致）。只有刷新凭据明确已过期才报「身份夹具
+ *                   已失效」与采集处置。本项永远不阻塞
+ *                   且整项包 try/catch 兜底（审查 P3-6：内部错误也落 pass，绝不拖垮整次预检）。
+ *                   输出卫生（审查 P2-2）：tokenStatus 走白名单、时间经 Date.parse 校验后
+ *                   toISOString，detail/notes 只含平台、状态、ISO 时间、白名单版本串与固定文案，
+ *                   CLI 原文/令牌/结果内容一律不透传。
  *   acceptance-browser（POO-547）
  *                   解析测试专用浏览器 Chrome for Testing（缺则自动装进
  *                   ~/Library/Caches/polo-acceptance/；装成功或缓存可用 = pass；失败且无
@@ -50,7 +75,8 @@
  *                   几条写进 detail）；list-unmanaged 的结果作为非阻断提醒写进 detail
  *                   （「发现 N 个非入口启动的验收浏览器」，只提醒不关）
  *
- * 检测本体目标 ≤1 分钟（自愈触发的重构建/重装时间不计入检测，见日志 detection_ms）。
+ * 检测本体目标 ≤1 分钟（第 7 项保活最长约 90 秒：状态查询 30s + 保活调用 60s；
+ * 自愈触发的重构建/重装时间不计入检测，见日志 detection_ms）。
  */
 
 import { spawnSync } from 'node:child_process'
@@ -73,6 +99,15 @@ import {
   type UnmanagedChromeReport,
 } from '../apps/electron/e2e/live-admin/acceptance-browser.ts'
 import { formatGateSummary } from './gate-summary.ts'
+// POO-546 审查修复（P3-4）：夹具根解析与环境变量名的唯一出处（与 launch 侧共用同一模块）。
+import {
+  CONNECTOR_IDENTITIES_DIR_ENV,
+  connectorCliPathFor,
+  resolveConnectorIdentitiesDir,
+} from '../apps/electron/e2e/live-admin/connector-identity-paths.ts'
+
+// 原样再导出：既有导入方（scripts/__tests__/e2e-preflight.test.ts 等）不变。
+export { CONNECTOR_IDENTITIES_DIR_ENV, resolveConnectorIdentitiesDir }
 
 export type PreflightStatus = 'pass' | 'autofixed' | 'blocked'
 
@@ -128,7 +163,7 @@ export interface StagingQueryResult {
 }
 export type StagingQuery = (input: StagingQueryInput) => Promise<StagingQueryResult>
 
-/** 第 7 项（POO-547）的三件探测：解析浏览器 / sweep / list-unmanaged（单测注入 stub）。 */
+/** 第 8 项（POO-547）的三件探测：解析浏览器 / sweep / list-unmanaged（单测注入 stub）。 */
 export interface AcceptanceBrowserProbe {
   resolveBrowser?: () => Promise<{ version: string; binary: string; note?: string }>
   sweep?: () => Promise<{
@@ -170,10 +205,10 @@ export const defaultAcceptanceBrowserProbe: Required<AcceptanceBrowserProbe> = {
 
 /**
  * 测试旋钮（同 PRODUCTION_SHAPE_CMD_ENV 惯例）：`POO_E2E_PREFLIGHT_AB_STUB` 设了、且配套
- * 确认变量 `POO_E2E_PREFLIGHT_AB_STUB_ACK=1` 也在（只有测试会同时设两个），第 7 项才换内置
+ * 确认变量 `POO_E2E_PREFLIGHT_AB_STUB_ACK=1` 也在（只有测试会同时设两个），第 8 项才换内置
  * 假探测（固定版本、sweep 零清理、无非受管浏览器），单测跑真脚本时不查清单、不下载、不真
  * sweep——真探测会动本机缓存甚至网络下载 150MB，且 sweep 会碰他线会话的归属记录。
- * 只设旋钮不设确认（真实运行被误设/残留）→ 第 7 项 fail-closed 判不通过并说明，绝不假绿。
+ * 只设旋钮不设确认（真实运行被误设/残留）→ 第 8 项 fail-closed 判不通过并说明，绝不假绿。
  * 正常使用两个都不要设置。
  */
 export const ACCEPTANCE_BROWSER_STUB_ENV = 'POO_E2E_PREFLIGHT_AB_STUB'
@@ -216,6 +251,12 @@ export interface PreflightOptions {
   runner?: SyncRunner
   /** 可注入：staging 只读查询（单测用 stub，不真连 staging） */
   queryStaging?: StagingQuery
+  /** 第 7 项可注入：连接器身份夹具根目录；缺省按 POLO_ACCEPTANCE_CONNECTOR_IDENTITIES_DIR / 默认路径解析（POO-546） */
+  connectorIdentitiesDir?: string
+  /** 第 7 项可注入：lark-cli 路径（null=按找不到处理）；缺省按随包候选路径存在性解析，不回落 PATH（G7） */
+  connectorCliPath?: string | null
+  /** 第 7 项可注入：lark-cli 命令跑器（单测假 CLI） */
+  connectorCliRunner?: CliRunner
   /** 可注入：验收浏览器三件探测（单测用 stub，不真解析/不真 sweep，POO-547） */
   acceptanceBrowser?: AcceptanceBrowserProbe
 }
@@ -412,6 +453,401 @@ export function inspectOpenExternalGuard(worktree: string): { ok: boolean; missi
     if (!guardSourceMatch[1].includes('poo544:record-open-external')) missing.push('GUARD_PRELOAD_SOURCE 缺 poo544:record-open-external 通道标记')
   }
   return { ok: missing.length === 0, missing }
+}
+
+// ---------------------------------------------------------------------------
+// 第 7 项：连接器身份夹具保活（POO-546；本项永远不阻塞）
+// ---------------------------------------------------------------------------
+
+// CONNECTOR_IDENTITIES_DIR_ENV 与 resolveConnectorIdentitiesDir 在文件头 import 处
+// 从 apps/electron/e2e/live-admin/connector-identity-paths.ts 再导出（审查 P3-4：
+// 与 launch 侧同一份规则，不再两处各写一份）。
+
+export interface ConnectorIdentityDir {
+  platform: string
+  dir: string
+}
+
+/**
+ * 身份目录识别：<根>/<平台>/config/connectors/<平台>-home/<作用域>/，且其下有
+ * .lark-cli 或 Library/Application Support/lark-cli。找不出按没有身份处理。
+ */
+export function findConnectorIdentityDirs(identitiesRoot: string): ConnectorIdentityDir[] {
+  const out: ConnectorIdentityDir[] = []
+  let platforms: string[] = []
+  try {
+    platforms = readdirSync(identitiesRoot, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name)
+  } catch {
+    return out
+  }
+  for (const platform of platforms) {
+    const homeDir = join(identitiesRoot, platform, 'config', 'connectors', `${platform}-home`)
+    let scopes: string[] = []
+    try {
+      scopes = readdirSync(homeDir, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory())
+        .map((entry) => entry.name)
+    } catch {
+      continue
+    }
+    for (const scope of scopes) {
+      const dir = join(homeDir, scope)
+      if (
+        existsSync(join(dir, '.lark-cli')) ||
+        existsSync(join(dir, 'Library', 'Application Support', 'lark-cli'))
+      ) {
+        out.push({ platform, dir })
+      }
+    }
+  }
+  return out
+}
+
+export interface CliRunResult {
+  exitCode: number | null
+  stdout: string
+  stderrTail: string
+}
+
+/**
+ * lark-cli 命令跑器：env 由检查项构造（HOME/XDG_CONFIG_HOME 指到身份目录）；
+ * timeoutMs 区分状态查询（30s）与保活调用（60s）。单测注入假 CLI（脚本 + 状态文件）。
+ */
+export type CliRunner = (cmd: string[], env: Record<string, string>, timeoutMs: number) => CliRunResult
+
+export const defaultCliRunner: CliRunner = (cmd, env, timeoutMs) => {
+  const res = spawnSync(cmd[0], cmd.slice(1), { env, encoding: 'utf8', timeout: timeoutMs })
+  if (res.error) return { exitCode: null, stdout: '', stderrTail: String(res.error) }
+  return {
+    exitCode: res.status,
+    stdout: res.stdout ?? '',
+    stderrTail: (res.stderr ?? '').trim().split('\n').slice(-8).join('\n'),
+  }
+}
+
+/**
+ * 随包 lark-cli 解析（审查 P2-1）：只认随包——`connectorCliPathFor`（与产品驱动
+ * 同一条规则：POLO_AI_RESOURCES_BASE，缺省 <候选树>/apps/electron，再拼
+ * resources/bin/<platform>-<arch>/lark-cli，Windows 为 lark-cli.exe）。不再回落 PATH：
+ * 真机实证 PATH 上的 1.0.98 读不动 1.0.101 建的凭据，会把有效身份报成失效，把人
+ * 引向最贵的重新扫码。
+ */
+function resolveLarkCli(worktree: string): { path: string; installed: boolean } {
+  const path = connectorCliPathFor(worktree)
+  return { path, installed: existsSync(path) }
+}
+
+/** `lark-cli auth status --json` stdout 里 identities.user 的原始形状（先校验再输出）。 */
+interface RawLarkUserIdentity {
+  status?: unknown
+  available?: unknown
+  tokenStatus?: unknown
+  expiresAt?: unknown
+  refreshExpiresAt?: unknown
+}
+
+/**
+ * 输出卫生（审查 P2-2）校验后的安全视图：detail 与 notes 只允许出现这里的值——
+ * tokenStatus 白名单（valid / needs_refresh，其余一律 unknown），时间字段经
+ * Date.parse 校验后 toISOString（非法/缺失不带字段）。任意文本进不了输出。
+ */
+interface SanitizedUserIdentity {
+  tokenStatus: 'valid' | 'needs_refresh' | 'unknown'
+  /** 工具报的 identities.user.status 原始类别；'missing' 是旧版 CLI 读不懂新版凭据的信号 */
+  reportedStatus: string | null
+  expiresAt?: string
+  refreshExpiresAt?: string
+}
+
+function sanitizeIso(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const time = Date.parse(value)
+  return Number.isFinite(time) ? new Date(time).toISOString() : undefined
+}
+
+function sanitizeUserIdentity(raw: RawLarkUserIdentity | null | undefined): SanitizedUserIdentity | null {
+  if (!raw || typeof raw !== 'object') return null
+  const tokenStatus = raw.tokenStatus === 'valid' || raw.tokenStatus === 'needs_refresh' ? raw.tokenStatus : 'unknown'
+  return {
+    tokenStatus,
+    reportedStatus: typeof raw.status === 'string' ? raw.status : null,
+    expiresAt: sanitizeIso(raw.expiresAt),
+    refreshExpiresAt: sanitizeIso(raw.refreshExpiresAt),
+  }
+}
+
+/** 身份目录专用的 CLI 环境：HOME 与 XDG_CONFIG_HOME 都指到身份目录。 */
+function identityEnv(identityDir: string): Record<string, string> {
+  return { ...process.env, HOME: identityDir, XDG_CONFIG_HOME: join(identityDir, '.config') } as Record<string, string>
+}
+
+const AUTH_STATUS_TIMEOUT_MS = 30_000
+const KEEPALIVE_TIMEOUT_MS = 60_000
+const VERSION_TIMEOUT_MS = 10_000
+
+/** 状态查询的一次读取结果（审查 P1-2：按原因分流，不再全折成「已失效」）。 */
+type StatusRead =
+  | { kind: 'ok'; user: SanitizedUserIdentity | null } // user=null：stdout 是 JSON 但缺 identities.user
+  | { kind: 'no-answer' } // 退出码为 null：超时或无法执行
+  | { kind: 'nonzero-exit'; exitCode: number }
+  | { kind: 'unparseable' } // stdout 为空或 JSON 解析失败
+
+/**
+ * 查一次 user 身份状态。传输层失败按原因分流返回（超时/退出码/解析失败），
+ * 解析成功则先过 F4 校验（白名单 + 时间规范化）再往下走——CLI 原文不出这个函数。
+ */
+function readUserIdentityStatus(cliPath: string, identityDir: string, cliRunner: CliRunner): StatusRead {
+  const run = cliRunner([cliPath, 'auth', 'status', '--json'], identityEnv(identityDir), AUTH_STATUS_TIMEOUT_MS)
+  if (run.exitCode === null) return { kind: 'no-answer' }
+  if (run.exitCode !== 0) return { kind: 'nonzero-exit', exitCode: run.exitCode }
+  try {
+    const parsed = JSON.parse(run.stdout) as { identities?: { user?: RawLarkUserIdentity } }
+    return { kind: 'ok', user: sanitizeUserIdentity(parsed.identities?.user ?? null) }
+  } catch {
+    return { kind: 'unparseable' }
+  }
+}
+
+/** 只放行形如 `1.0.101` 的版本串（审查 P1-2/G1）：真实工具输出是 `lark-cli version 1.0.101`，
+ * 所以取首行里第一个匹配片段；其余一律不带，任意文本进不了输出。 */
+const CLI_VERSION_PATTERN = /\d+\.\d+\.\d+/
+
+/** 探一次工具版本号（只在「工具读不出身份」时用于诊断）；首行取不到版本片段就按 unknown，不编造。 */
+function probeCliVersion(cliPath: string, cliRunner: CliRunner): string | null {
+  const run = cliRunner([cliPath, '--version'], { ...process.env } as Record<string, string>, VERSION_TIMEOUT_MS)
+  if (run.exitCode !== 0) return null
+  const firstLine = run.stdout.trim().split('\n')[0]?.trim() ?? ''
+  return firstLine.match(CLI_VERSION_PATTERN)?.[0] ?? null
+}
+
+/**
+ * 读 scripts/lark-cli-runtime-lock.json 里的锁定版本（审查 G2）：与当前工具版本不同时，
+ * 「读不出身份」文案点名版本不一致。读不到文件、字段缺失或不是裸版本串形态都按 unknown。
+ */
+function readLockedLarkCliVersion(worktree: string): string | null {
+  try {
+    const parsed = JSON.parse(
+      readFileSync(join(worktree, 'scripts', 'lark-cli-runtime-lock.json'), 'utf8'),
+    ) as { version?: unknown }
+    const version = typeof parsed.version === 'string' ? parsed.version : ''
+    return /^\d+\.\d+\.\d+$/.test(version) ? version : null
+  } catch {
+    return null
+  }
+}
+
+function isFuture(iso: string | undefined, now: Date): boolean {
+  if (!iso) return false
+  const time = new Date(iso).getTime()
+  return Number.isFinite(time) && time > now.getTime()
+}
+
+/** 单个身份的判定结果。 */
+type IdentityOutcome =
+  | { kind: 'valid'; refreshExpiresAt?: string }
+  | { kind: 'autofixed'; refreshExpiresAt?: string }
+  | { kind: 'keepalive-failed'; reason: string } // 原因类别是固定文案，不含 CLI 原文
+  | { kind: 'stale' }
+  | { kind: 'unreadable'; reason: string } // 审查 P1-2 分流：固定文案（可含数字/白名单版本串）
+
+/**
+ * 对一个 feishu 身份目录做保活（POO-546；审查 P1-2/P1-1/P2-1/G2/G3 修订）：
+ * valid 直接过（不联网）；needs_refresh 且刷新凭据未过期（或状态未知）→ 发一次
+ * 显式 `--as user` 的只读搜索触发滚动刷新（60s 超时），之后**一律复检**（G3：搜索
+ * 被拒——退出非 0 或信封 ok:false——不代表令牌没刷新，缺权限/限流都会留下假失败；
+ * 复检变 valid 即 autofixed，调用结果只在复检仍失败时用来选原因文案）。读不出按
+ * 原因分流（超时/退出码非 0/输出无法解析/工具读不出身份——身份目录本来就按有凭据库
+ * 筛出，工具报 missing 或干脆没有 user 时成因并列：未完成授权、授权已被撤销、工具
+ * 版本与建立夹具时不一致；锁定版本可读且与当前不同时点名版本不一致）。只有刷新凭据
+ * 明确已过期才判 stale（重新授权处置）。全部永不阻塞。命令输出读完即丢——只进日志
+ * 类别与数字，不进 detail。
+ */
+function keepaliveIdentity(
+  cliPath: string,
+  identityDir: string,
+  cliRunner: CliRunner,
+  now: Date,
+  notes: string[],
+  lockedVersion: string | null,
+): IdentityOutcome {
+  const read = readUserIdentityStatus(cliPath, identityDir, cliRunner)
+  if (read.kind === 'no-answer') {
+    notes.push('# status read: no exit code (timeout or unspawnable)')
+    return { kind: 'unreadable', reason: '保活检查未完成（工具超时或无法执行）' }
+  }
+  if (read.kind === 'nonzero-exit') {
+    notes.push(`# status read: exit ${read.exitCode}`)
+    return { kind: 'unreadable', reason: `状态查询退出码 ${read.exitCode}` }
+  }
+  if (read.kind === 'unparseable') {
+    notes.push('# status read: unparseable output')
+    return { kind: 'unreadable', reason: '状态查询输出无法解析' }
+  }
+  const user = read.user
+  if (!user || user.reportedStatus === 'missing') {
+    // 工具报 missing / 干脆没报 user：成因并列三种（G2），版本只能证伪不能证实——
+    // 锁定版本与当前工具不同才点名版本不一致，相同或读不到就不提版本这一条。
+    const currentVersion = probeCliVersion(cliPath, cliRunner)
+    notes.push(`# status read: identity unreadable by cli (version ${currentVersion ?? 'unknown'}, locked ${lockedVersion ?? 'unknown'})`)
+    let reason = '工具读不出这份身份（未完成授权、授权已被撤销，或工具版本与建立夹具时不一致）'
+    if (lockedVersion && currentVersion && lockedVersion !== currentVersion) {
+      reason += `；版本不一致（当前 ${currentVersion}，锁定 ${lockedVersion}）`
+    }
+    return { kind: 'unreadable', reason }
+  }
+  if (user.tokenStatus === 'valid') {
+    notes.push(`# token valid, refresh until ${user.refreshExpiresAt ?? '-'}`)
+    return { kind: 'valid', refreshExpiresAt: user.refreshExpiresAt }
+  }
+  // 刷新凭据明确已过（isFuture 严格大于，「恰好等于现在」按过期）→ 保活救不回，
+  // 直接判 stale；刷新凭据未过期或状态未知 → 由保活调用 + 复检裁决。
+  const refreshKnownExpired = user.refreshExpiresAt !== undefined && !isFuture(user.refreshExpiresAt, now)
+  if (user.tokenStatus === 'needs_refresh') {
+    if (refreshKnownExpired) {
+      notes.push(`# token needs_refresh, refresh expired at ${user.refreshExpiresAt}`)
+      return { kind: 'stale' }
+    }
+    const query = `preflight-keepalive-${Math.random().toString(36).slice(2, 10)}`
+    const run = cliRunner(
+      [cliPath, 'drive', '+search', '--query', query, '--as', 'user', '--page-size', '1'],
+      identityEnv(identityDir),
+      KEEPALIVE_TIMEOUT_MS,
+    )
+    notes.push(`# keepalive call exit ${run.exitCode ?? 'unknown'}`)
+    // G3：调用结果只用来在复检仍失败时选原因文案，不再据此提前返回——
+    // 搜索被拒（退出非 0 / 信封 ok:false）不代表令牌没刷新。
+    let callFailureReason: string | null = null
+    if (run.exitCode !== 0) {
+      callFailureReason = `保活调用退出码 ${run.exitCode}`
+    } else {
+      try {
+        const envelope = JSON.parse(run.stdout) as { ok?: unknown }
+        if (envelope !== null && typeof envelope === 'object' && envelope.ok === false) {
+          notes.push('# keepalive envelope: ok=false')
+          callFailureReason = '保活调用未成功（工具返回 ok:false）'
+        }
+      } catch {
+        // stdout 不是 JSON 信封：只按复检裁决。
+      }
+    }
+    const after = readUserIdentityStatus(cliPath, identityDir, cliRunner)
+    if (after.kind === 'ok' && after.user?.tokenStatus === 'valid') {
+      notes.push(`# refreshed, valid until ${after.user.expiresAt ?? '-'}, refresh until ${after.user.refreshExpiresAt ?? '-'}`)
+      return { kind: 'autofixed', refreshExpiresAt: after.user.refreshExpiresAt }
+    }
+    notes.push('# recheck: still not valid')
+    return { kind: 'keepalive-failed', reason: callFailureReason ?? '保活后令牌仍未刷新' }
+  }
+  if (refreshKnownExpired) {
+    notes.push(`# token ${user.tokenStatus}, refresh expired at ${user.refreshExpiresAt}`)
+    return { kind: 'stale' }
+  }
+  notes.push(`# token status unreadable (${user.tokenStatus})`)
+  return { kind: 'unreadable', reason: '状态查询输出无法解析' }
+}
+
+export interface ConnectorIdentityInspectionInput {
+  /** 注入夹具根（单测）；缺省按环境变量/默认路径解析 */
+  identitiesDir?: string
+  /** 候选树：随包 lark-cli 从这里解析；缺省按 cwd */
+  worktree?: string
+  /** 注入 CLI 路径；null=按找不到处理；缺省按随包候选路径存在性解析（审查 P2-1：不回落 PATH） */
+  cliPath?: string | null
+  /** 注入命令跑器（单测假 CLI）；缺省 spawnSync */
+  cliRunner?: CliRunner
+  /** 注入当前时间（单测定死「过期/未过期」边界） */
+  now?: Date
+  /** 注入锁定版本（单测）；缺省读 <worktree>/scripts/lark-cli-runtime-lock.json，读不到按 unknown（G2） */
+  lockedLarkCliVersion?: string | null
+}
+
+export interface ConnectorIdentityInspection {
+  status: PreflightStatus
+  detail: string
+  /** 日志明细（可含路径/退出码/时间/白名单版本串）；detail 只含平台、状态、ISO 时间与固定文案 */
+  notes: string[]
+}
+
+/**
+ * 第 7 项本体：连接器身份夹具保活（POO-546）。判定见文件头注释；输出卫生硬要求
+ * （审查 P2-2）：tokenStatus 白名单、时间经 Date.parse 校验后 toISOString，detail
+ * 只含平台、状态、ISO 时间、白名单版本串与固定文案，CLI 的 stdout/stderr 原文、
+ * 令牌、搜索结果内容一律不透传（命令输出读完即丢）。
+ */
+export function inspectConnectorIdentity(input: ConnectorIdentityInspectionInput = {}): ConnectorIdentityInspection {
+  const root = input.identitiesDir ? resolve(input.identitiesDir) : resolveConnectorIdentitiesDir()
+  const notes: string[] = []
+  if (!existsSync(root)) {
+    return { status: 'pass', detail: '无连接器身份夹具，跳过保活', notes: [...notes, `# no identities dir: ${root}`] }
+  }
+  notes.push(`# identities dir: ${root}`)
+  const identities = findConnectorIdentityDirs(root)
+  if (identities.length === 0) {
+    return { status: 'pass', detail: '连接器身份夹具里没有可识别的身份目录，跳过保活', notes }
+  }
+  const feishuIdentities = identities.filter((identity) => identity.platform === 'feishu')
+  const unsupported = [...new Set(identities.filter((identity) => identity.platform !== 'feishu').map((identity) => identity.platform))].sort()
+  const unsupportedNote = unsupported.length > 0 ? `；${unsupported.join('、')} 未支持保活` : ''
+  notes.push(`# feishu identities: ${feishuIdentities.length}; unsupported: ${unsupported.join(',') || '-'}`)
+  if (feishuIdentities.length === 0) {
+    return { status: 'pass', detail: `无 feishu 身份目录，跳过保活${unsupportedNote}`, notes }
+  }
+
+  // 工具解析（审查 P2-1）：只认随包候选路径，不存在就 pass 并写明路径——绝不改用
+  // PATH 上的版本（版本与建立夹具时不一致会读不懂凭据）。
+  const cliCandidate = resolveLarkCli(input.worktree ?? process.cwd())
+  const cliPath = input.cliPath === undefined ? (cliCandidate.installed ? cliCandidate.path : null) : input.cliPath
+  if (!cliPath) {
+    return {
+      status: 'pass',
+      detail: `随包 lark-cli 未安装（${cliCandidate.path}），本次未保活；不要改用 PATH 上的版本，版本不一致会读不懂夹具${unsupportedNote}`,
+      notes: [...notes, `# lark-cli not installed at ${cliCandidate.path}`],
+    }
+  }
+  notes.push(`# lark-cli: ${cliPath}`)
+
+  const cliRunner = input.cliRunner ?? defaultCliRunner
+  const now = input.now ?? new Date()
+  const lockedVersion = input.lockedLarkCliVersion !== undefined
+    ? input.lockedLarkCliVersion
+    : readLockedLarkCliVersion(input.worktree ?? process.cwd())
+  notes.push(`# lark-cli locked version: ${lockedVersion ?? 'unknown'}`)
+  const outcomes = feishuIdentities.map((identity) => {
+    notes.push(`# identity: ${identity.dir}`)
+    return keepaliveIdentity(cliPath, identity.dir, cliRunner, now, notes, lockedVersion)
+  })
+
+  // detail：问题短语在前（「⚠️ 身份夹具已失效」「⚠️ 未能保活」「⚠️ 读不出/未完成」要在开头），健康短语在后。
+  const problemParts: string[] = []
+  const okParts: string[] = []
+  let sawAutofixed = false
+  let sawProblem = false
+  for (const outcome of outcomes) {
+    if (outcome.kind === 'valid') {
+      okParts.push(`feishu 身份已连接，刷新凭据有效至 ${outcome.refreshExpiresAt ?? '(未知)'}`)
+    } else if (outcome.kind === 'autofixed') {
+      sawAutofixed = true
+      okParts.push(`feishu 身份已自动保活，刷新凭据有效至 ${outcome.refreshExpiresAt ?? '(未知)'}`)
+    } else if (outcome.kind === 'keepalive-failed') {
+      sawProblem = true
+      problemParts.push(`⚠️ 未能保活（${outcome.reason}）`)
+    } else if (outcome.kind === 'unreadable') {
+      // 审查 P1-2：读不出按原因分流，绝不误导成「已失效/重新授权」。
+      sawProblem = true
+      problemParts.push(`⚠️ ${outcome.reason}`)
+    } else {
+      sawProblem = true
+      problemParts.push('⚠️ 身份夹具已失效：需要重新真实授权一次，再把验收实例 config/connectors/ 的账号记录与 feishu-home/<作用域> 采集成夹具')
+    }
+  }
+  const status: PreflightStatus = sawProblem ? 'pass' : sawAutofixed ? 'autofixed' : 'pass'
+  return {
+    status,
+    detail: [...problemParts, ...okParts].join('；') + unsupportedNote,
+    notes,
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -900,13 +1336,35 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
         },
   )
 
-  // ── 第 7 项：验收浏览器 Chrome for Testing（解析/巡检/只报不动，POO-547） ──
+  // ── 第 7 项：连接器身份夹具保活（POO-546；夹具只影响需要已连接状态的旅程，永不阻塞） ──
+  // 审查 P3-6：整项包兜底——任何意外抛错（夹具目录读不到、JSON 炸了等）都落成
+  // pass + 固定文案，绝不让整次预检因第 7 项退出 2。错误只报类名，不带消息原文。
+  let connectorIdentity: ConnectorIdentityInspection
+  try {
+    connectorIdentity = inspectConnectorIdentity({
+      identitiesDir: options.connectorIdentitiesDir,
+      worktree,
+      cliPath: options.connectorCliPath,
+      cliRunner: options.connectorCliRunner,
+    })
+  } catch (error) {
+    const errName = error instanceof Error ? error.name : 'Unknown'
+    connectorIdentity = {
+      status: 'pass',
+      detail: `保活检查未完成（内部错误：${errName}）`,
+      notes: [`# connector-identity internal error: ${errName}`],
+    }
+  }
+  for (const note of connectorIdentity.notes) logLine(log, note)
+  items.push({ id: 'connector-identity', status: connectorIdentity.status, detail: connectorIdentity.detail })
+
+  // ── 第 8 项：验收浏览器 Chrome for Testing（解析/巡检/只报不动，POO-547） ──
   const stubEnvValue = process.env[ACCEPTANCE_BROWSER_STUB_ENV]
   const stubAcked = process.env[ACCEPTANCE_BROWSER_STUB_ACK_ENV] === '1'
   const stubbed = Boolean(stubEnvValue) && stubAcked
   // 旋钮被设但缺确认变量：真实运行被误设/残留——fail-closed 判不通过，绝不假绿。
   if (stubEnvValue && !stubAcked) {
-    logLine(log, `# ${ACCEPTANCE_BROWSER_STUB_ENV}=${stubEnvValue} 被设但缺 ${ACCEPTANCE_BROWSER_STUB_ACK_ENV}=1：真实运行不使用该旋钮，第 7 项判不通过`)
+    logLine(log, `# ${ACCEPTANCE_BROWSER_STUB_ENV}=${stubEnvValue} 被设但缺 ${ACCEPTANCE_BROWSER_STUB_ACK_ENV}=1：真实运行不使用该旋钮，第 8 项判不通过`)
     items.push({
       id: 'acceptance-browser',
       status: 'blocked',
@@ -915,9 +1373,9 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
     return finish(items, log, options, startedAt, healMs, instanceRoot, worktree)
   }
   if (stubbed) {
-    // 旋钮生效必须显性化（y4：措辞如实——只有第 7 项是假的）：stdout 醒目横幅 + 第 7 项
-    // 明细带 [STUB] 前缀 + 汇总行带 [STUB:第7项] 标记。
-    const banner = `── [STUB] ${ACCEPTANCE_BROWSER_STUB_ENV} + ${ACCEPTANCE_BROWSER_STUB_ACK_ENV} 已覆盖第 7 项探测：仅第 7 项（acceptance-browser）的结果来自内置假探测，其余各项为真实检测（仅供测试驱动，正常使用不要设置）`
+    // 旋钮生效必须显性化（y4：措辞如实——只有第 8 项是假的）：stdout 醒目横幅 + 第 8 项
+    // 明细带 [STUB] 前缀 + 汇总行带 [STUB:第8项] 标记。
+    const banner = `── [STUB] ${ACCEPTANCE_BROWSER_STUB_ENV} + ${ACCEPTANCE_BROWSER_STUB_ACK_ENV} 已覆盖第 8 项探测：仅第 8 项（acceptance-browser）的结果来自内置假探测，其余各项为真实检测（仅供测试驱动，正常使用不要设置）`
     console.log(banner)
     logLine(log, banner)
   }
@@ -995,13 +1453,13 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
         },
   )
 
-  // y4：stub 生效时只有第 7 项明细带 [STUB] 前缀（其余各项是真实检测），汇总行带
-  // [STUB:第7项] 标记——假探测的结果不能看起来像真的，也不能让人误以为全部是假的。
+  // y4：stub 生效时只有第 8 项明细带 [STUB] 前缀（其余各项是真实检测），汇总行带
+  // [STUB:第8项] 标记——假探测的结果不能看起来像真的，也不能让人误以为全部是假的。
   if (stubbed) {
     const stubbedItem = items.find((item) => item.id === 'acceptance-browser')
     if (stubbedItem) stubbedItem.detail = `[STUB] ${stubbedItem.detail}`
   }
-  return finish(items, log, options, startedAt, healMs, instanceRoot, worktree, stubbed ? '[STUB:第7项]' : '')
+  return finish(items, log, options, startedAt, healMs, instanceRoot, worktree, stubbed ? '[STUB:第8项]' : '')
 }
 
 function finish(
@@ -1012,7 +1470,7 @@ function finish(
   healMs: number,
   instanceRoot: string,
   worktree: string,
-  /** stub 探测生效时的汇总行前缀（如 '[STUB:第7项]'），让假结果无法冒充真实结果。 */
+  /** stub 探测生效时的汇总行前缀（如 '[STUB:第8项]'），让假结果无法冒充真实结果。 */
   summaryPrefix = '',
 ): PreflightReport {
   const finishedAt = new Date()

@@ -19,7 +19,7 @@ mock.module('../../config/storage.ts', () => ({
   getAdminDelegatePolicy: () => delegatePolicy,
 }))
 
-import { getSystemPrompt } from '../system'
+import { formatProjectContextSystemAppend, getSystemPrompt } from '../system'
 
 const GIT_CONVENTIONS_HEADING = '## Git Conventions'
 const CO_AUTHOR_TRAILER = 'Co-Authored-By: Polo AI <agents-noreply@polo.ai>'
@@ -434,5 +434,41 @@ describe('POO-534 换脑指引段 (delegate guidance)', () => {
     expect(prompt).not.toContain('`call_llm` vs Task (subagents)')
     expect(prompt).toContain('use the `delegate` tool instead')
     expect(prompt).toContain('`call_llm` vs `delegate`')
+  })
+})
+
+describe('POO-526 project id in <project_context>', () => {
+  it('带 projectId 时块内出现 Project id 行（在闭合标签之前）', () => {
+    const out = formatProjectContextSystemAppend({ name: 'Acme' }, 'proj-123')
+    expect(out).toContain('<project_context>')
+    expect(out).toContain('Project id: proj-123')
+    // The id line lives INSIDE the context block, before its closer.
+    expect(out.indexOf('Project id: proj-123')).toBeLessThan(out.indexOf('</project_context>'))
+  })
+
+  it('带 projectId 的整块确定性输出（行序固定）', () => {
+    const out = formatProjectContextSystemAppend({ name: 'Acme', purpose: 'Plan the quarter' }, 'proj-123')
+    expect(out).toBe([
+      '<project_context>',
+      'The session belongs to the following project. Treat the project name and introduction as authoritative project context metadata.',
+      'Project name: Acme',
+      'Project id: proj-123',
+      'Project introduction: Plan the quarter',
+      '</project_context>',
+    ].join('\n'))
+  })
+
+  it('不带 projectId 时与现状逐字节一致（个人会话形状，无 Project id 行）', () => {
+    const implicit = formatProjectContextSystemAppend({ name: 'Acme', purpose: 'Plan the quarter' })
+    const explicitUndefined = formatProjectContextSystemAppend({ name: 'Acme', purpose: 'Plan the quarter' }, undefined)
+    expect(explicitUndefined).toBe(implicit)
+    expect(implicit).toBe([
+      '<project_context>',
+      'The session belongs to the following project. Treat the project name and introduction as authoritative project context metadata.',
+      'Project name: Acme',
+      'Project introduction: Plan the quarter',
+      '</project_context>',
+    ].join('\n'))
+    expect(implicit).not.toContain('Project id')
   })
 })
