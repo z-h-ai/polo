@@ -4628,6 +4628,11 @@ export class SessionManager implements ISessionManager {
         }
         return undefined
       },
+      // POO-527 (LEGACY-01): self-heal legacy label-name triggers. The
+      // SessionManager owns the label config, the admin write and the cache
+      // upsert; the scheduler only decides WHEN (each refresh) and HOW OFTEN
+      // (its per-defId attempt ledger). Account-scope — no session involved.
+      repairTriggerLabelRef: (def) => this.repairTriggerLabelRef(def),
 
       logger: sessionLog,
     })
@@ -4638,6 +4643,60 @@ export class SessionManager implements ISessionManager {
   /** POO-496: the RUN_NOW RPC handler delegates here. */
   getProjectAutomationScheduler() {
     return this.projectAutomationScheduler
+  }
+
+  /**
+   * POO-527 (LEGACY-01): self-heal a trigger definition whose labelAdd
+   * trigger stores a spoken label NAME (pre-v0.97.1 data) instead of the id
+   * the trigger comparison matches against — such a task could never fire,
+   * and the UI (read-only condition) gave no way to fix it. Account-scope
+   * (NOT per session): resolve the stored ref against the runtime workspace's
+   * label config with the SAME resolver the create/update facade uses (exact
+   * id first, then name), and when it maps to a DIFFERENT id rewrite the
+   * stored trigger through the admin update — schema-checked BEFORE the write
+   * — then join the healed definition into the scheduler's cache from the
+   * response (same zero-network rule as the facade writes).
+   *
+   * Outcomes the scheduler's attempt ledger consumes:
+   * - 'repaired'     — the stored ref now points at the label id;
+   * - 'unresolvable' — the label is gone / the write failed → nothing written;
+   * - 'skipped'      — nothing to do (already the configured id, no runtime
+   *                    workspace, or the def is not a labelAdd trigger).
+   */
+  private async repairTriggerLabelRef(
+    def: import('@polo-ai/shared/admin/project-automations-contract').ProjectAutomationWithRecords,
+  ): Promise<'repaired' | 'unresolvable' | 'skipped'> {
+    const trigger = def.kind === 'triggered' ? def.trigger : null
+    if (!trigger || trigger.event !== 'labelAdd' || !trigger.labelId) return 'skipped'
+    const workspace = this.getRuntimeWorkspaces()[0]
+    if (!workspace) return 'skipped'
+    const resolved = resolveTriggerLabel(trigger.labelId, loadLabelConfig(workspace.rootPath).labels)
+    if (!resolved.ok) {
+      sessionLog.warn(`[ProjectAutomations] trigger label repair unresolvable for ${def.id}: ${resolved.error}`)
+      return 'unresolvable'
+    }
+    // Already the configured id (resolveTriggerLabel matched by id) — nothing
+    // to heal; the def stays as-is.
+    if (resolved.labelId === trigger.labelId) return 'skipped'
+    const input: import('@polo-ai/shared/admin/project-automations-contract').UpdateProjectAutomationInput = {
+      trigger: { event: 'labelAdd', labelId: resolved.labelId },
+    }
+    // The wire schema verdict BEFORE the write — a malformed repair never
+    // reaches the server (same posture as the create/update facade).
+    const parsed = UpdateProjectAutomationInputSchema.safeParse(input)
+    if (!parsed.success || parsed.data === undefined) {
+      sessionLog.warn(`[ProjectAutomations] trigger label repair schema-rejected for ${def.id}`)
+      return 'unresolvable'
+    }
+    try {
+      const response = await resolveProjectAutomationsAdmin().updateProjectAutomation(def.projectId, def.id, parsed.data)
+      this.projectAutomationScheduler?.upsertDefinition(response.automation)
+      sessionLog.info(`[ProjectAutomations] repaired legacy trigger label for ${def.id}: 「${trigger.labelId}」→ ${resolved.labelId}`)
+      return 'repaired'
+    } catch (error) {
+      sessionLog.warn(`[ProjectAutomations] trigger label repair write failed for ${def.id}:`, error)
+      return 'unresolvable'
+    }
   }
 
   /**
