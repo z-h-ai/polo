@@ -299,6 +299,35 @@ describe('ProjectAutomationsPage list cards (W3-a)', () => {
     expect(meta).not.toContain('触发条件已失效')
   })
 
+  // POO-527 (审查一致性): TWO labels share the stored name — the old UI
+  // picked the first and read like a working condition while the backend
+  // resolveTriggerLabel refuses the ambiguity. With the shared pure resolver
+  // the card reads 失效, consistent with the backend. The REAL resolver runs
+  // here (no AppShell stub) — through the real copy path.
+  it('two same-name labels + labelId = that name → 失效 copy, consistent with the backend refusal (POO-527)', async () => {
+    const { resolveAutomationTriggerName } = await import('../project-automations-format')
+    const resolve = (trigger: ProjectAutomationWithRecords['trigger']) =>
+      resolveAutomationTriggerName(trigger, {
+        labels: [{ id: 'done-a', name: '已完成' }, { id: 'done-b', name: '已完成' }],
+        labelsLoading: false,
+        labelsError: null,
+        activeWorkspaceId: 'ws-1',
+        resolveSessionStatus: () => null,
+      })
+    await renderList({
+      __automations: [makeAutomation({
+        kind: 'triggered',
+        schedule: null,
+        trigger: { event: 'labelAdd', labelId: '已完成' },
+      })],
+      resolveTriggerName: resolve as never,
+    })
+    const meta = screen.getByTestId('project-automations-row-meta').textContent ?? ''
+    expect(meta).toContain('触发条件已失效：原标签（已完成）已不存在')
+    // And it does NOT read like a live condition.
+    expect(meta).not.toContain('会话打上')
+  })
+
   it('filter chips narrow the list (全部/定时/触发)', async () => {
     const automations = [
       makeAutomation(),
@@ -488,6 +517,83 @@ describe('ProjectAutomationDetailPage 重跑这一次 (POO-499 PA-NOTIFY)', () =
     expect(rerun.getAttribute('aria-disabled')).toBe('true')
     fireEvent.click(rerun)
     expect(calls.rerunRecords).toHaveLength(0)
+  })
+})
+
+// POO-527 (审查误报门): the tri-state trigger-name resolver as a PURE
+// function (project-automations-format.ts) — none of these go through
+// AppShell. One case per review line: the misfire gates return null (never
+// a false 已失效 while the tree is loading/failed/absent), the happy paths
+// resolve, a name shared by SEVERAL labels reads unresolved (same refusal
+// as the backend resolveTriggerLabel), and an unknown session status keeps
+// the old raw-value fallback (null).
+describe('resolveAutomationTriggerName (POO-527 误报门)', () => {
+  const baseLabels = [
+    { id: 'done-label', name: '已完成' },
+    { id: 'wip', name: '进行中' },
+  ]
+
+  const resolve = async (overrides: {
+    __trigger?: unknown
+    labels?: unknown[]
+    labelsLoading?: boolean
+    labelsError?: string | null
+    activeWorkspaceId?: string | null
+  }) => {
+    const { resolveAutomationTriggerName } = await import('../project-automations-format')
+    return resolveAutomationTriggerName(
+      (overrides.__trigger ?? { event: 'labelAdd', labelId: '已完成' }) as never,
+      {
+        labels: baseLabels,
+        labelsLoading: false,
+        labelsError: null,
+        activeWorkspaceId: 'ws-1',
+        resolveSessionStatus: (status: string) =>
+          status === 'done' ? { kind: 'resolved' as const, name: '已完成' } : null,
+        ...overrides,
+      } as never,
+    )
+  }
+
+  it('loading → null (an empty tree cannot distinguish 已失效 from 还没读到)', async () => {
+    expect(await resolve({ labelsLoading: true })).toBeNull()
+  })
+
+  it('failed label read → null (the tree cannot be trusted either)', async () => {
+    expect(await resolve({ labelsError: 'listLabels failed' })).toBeNull()
+  })
+
+  it('no active workspace → null (no config to judge with)', async () => {
+    expect(await resolve({ activeWorkspaceId: null })).toBeNull()
+  })
+
+  it('ref hits a label id → resolved with that name', async () => {
+    expect(await resolve({ __trigger: { event: 'labelAdd', labelId: 'done-label' } }))
+      .toEqual({ kind: 'resolved', name: '已完成' })
+  })
+
+  it('ref matches exactly one name → resolved (legacy pre-v0.97.1 form)', async () => {
+    expect(await resolve({})).toEqual({ kind: 'resolved', name: '已完成' })
+  })
+
+  it('a name shared by MULTIPLE labels → unresolved (backend resolveTriggerLabel refuses the ambiguity)', async () => {
+    expect(await resolve({
+      labels: [{ id: 'done-a', name: '已完成' }, { id: 'done-b', name: '已完成' }],
+    })).toEqual({ kind: 'unresolved' })
+  })
+
+  it('ref matches neither id nor name → unresolved (dead condition)', async () => {
+    expect(await resolve({ __trigger: { event: 'labelAdd', labelId: '消失的标签' } }))
+      .toEqual({ kind: 'unresolved' })
+  })
+
+  it('unknown session status → null (the old raw-value fallback)', async () => {
+    expect(await resolve({ __trigger: { event: 'sessionStatus', status: 'ghost' } })).toBeNull()
+  })
+
+  it('known session status → resolved through the injected status list', async () => {
+    expect(await resolve({ __trigger: { event: 'sessionStatus', status: 'done' } }))
+      .toEqual({ kind: 'resolved', name: '已完成' })
   })
 })
 

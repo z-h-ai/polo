@@ -18,6 +18,7 @@
  * concepts like 资料库) never appear in user-facing copy produced here.
  */
 import type { TFunction } from 'i18next'
+import type { LabelConfig } from '@polo-ai/shared/labels'
 import type {
   ProjectAutomationPausedReason,
   ProjectAutomationRunRecord,
@@ -125,6 +126,70 @@ export function describeScheduleCron(schedule: ProjectAutomationSchedule): strin
 export type ProjectAutomationTriggerNameResolution =
   | { kind: 'resolved'; name: string }
   | { kind: 'unresolved' }
+
+/** Everything the trigger-name resolver judges with — facts the host
+ * (AppShell) already holds, so the function stays pure and testable without
+ * AppShell (POO-527 审查误报门). */
+export interface AutomationTriggerNameInput {
+  /** The ACTIVE workspace's flattened label list (useLabels().flatLabels). */
+  labels: LabelConfig[]
+  /** The label config is still loading — an empty tree cannot distinguish
+   * 已失效 from 还没读到. */
+  labelsLoading: boolean
+  /** The label-config read FAILED — the (possibly stale/empty) tree cannot
+   * be trusted either. */
+  labelsError: string | null
+  /** The active workspace id — with none there is no config to judge with. */
+  activeWorkspaceId: string | null
+  /** sessionStatus triggers delegate here; a status the effective list does
+   * not know stays null (the old raw-value fallback). */
+  resolveSessionStatus: (status: string) => ProjectAutomationTriggerNameResolution | null
+}
+
+/** POO-527: the host's TRI-STATE trigger-target resolver as ONE pure
+ * function (AppShell used to inline it and gated only on `loading`; a failed
+ * read or a missing workspace leaves an equally empty tree, and a NAME
+ * shared by several labels was silently resolved to the first while the
+ * backend refuses the ambiguity).
+ *
+ * Returns:
+ * - {resolved, name} — the ref matched a live target: exact label id first,
+ *   then exactly ONE case/whitespace-insensitive name match (same
+ *   precedence — and same same-name refusal — as the backend
+ *   resolveTriggerLabel), or a known session status;
+ * - {unresolved} — labelAdd only, gates passed, and the ref matched neither
+ *   any label id nor exactly one label name (zero = the legacy name was
+ *   never self-healed; several = ambiguous like the backend) → the
+ *   condition is dead;
+ * - null — cannot judge: no trigger, blank ref, config still loading, read
+ *   failed, no active workspace, or an unknown session status (the
+ *   raw-value fallback applies — never a false 已失效). */
+export function resolveAutomationTriggerName(
+  trigger: ProjectAutomationTrigger | null,
+  input: AutomationTriggerNameInput,
+): ProjectAutomationTriggerNameResolution | null {
+  if (!trigger) return null
+  if (trigger.event !== 'labelAdd') {
+    if (!trigger.status) return null
+    return input.resolveSessionStatus(trigger.status)
+  }
+  if (!trigger.labelId) return null
+  // The misfire gates: each of these leaves the tree empty or untrustworthy,
+  // and an empty tree cannot tell 已失效 from 还没读到.
+  if (input.labelsLoading) return null
+  if (input.labelsError) return null
+  if (!input.activeWorkspaceId) return null
+  const ref = trigger.labelId.trim()
+  if (ref === '') return null
+  const byId = input.labels.find((l) => l.id === ref)
+  if (byId) return { kind: 'resolved', name: byId.name }
+  const lower = ref.toLowerCase()
+  const byName = input.labels.filter((l) => l.name.trim().toLowerCase() === lower)
+  if (byName.length === 1) return { kind: 'resolved', name: byName[0]!.name }
+  // Zero matches (dead ref) and several same-name matches (ambiguous — the
+  // backend resolveTriggerLabel refuses those too) both read 已失效.
+  return { kind: 'unresolved' }
+}
 
 /** 「会话打上『已完成』标签时」／「会话状态变为「已完成」时」— the label/status
  * display name resolves through the host's live lists; a vanished target
