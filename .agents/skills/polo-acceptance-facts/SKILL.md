@@ -1,5 +1,6 @@
 ---
 name: polo-acceptance-facts
+description: polo 客户端发布前后验收的唯一入口——隔离启动、验收账号、自主/必问边界、E2E 起跑前七项自检、staging 与后台核验入口。发布前后做验收、起隔离验收客户端、取验收账号、E2E 起跑前自检时先读本文。
 ---
 
 # polo 客户端验收事实与自主边界
@@ -28,9 +29,9 @@ polo 客户端（本仓库）发布前后验收的唯一入口：隔离启动、
 - 用户自有第三方 key（自带 key 回归类）。
 - 一切**生产**运营配置写入（生产算力配置、生产兑换码）——配方在 references，执行前必问。
 
-## 1. E2E 起跑前自检六项（不过不起跑，≤1 分钟）
+## 1. E2E 起跑前自检七项（不过不起跑，≤1 分钟）
 
-任何真实客户端 E2E 起跑前过一遍；逐项结果（PASS/AUTO-FIXED/BLOCKED）写进 E2E 回执。**先跑 `scripts/e2e-preflight.ts`（POO-494），以脚本的逐项 JSON 结果与四字段汇总为准；脚本不可用时退回下面六项文档查法。**查法细节见 `references/client-driving.md`。
+任何真实客户端 E2E 起跑前过一遍；逐项结果（PASS/AUTO-FIXED/BLOCKED）写进 E2E 回执。**先跑 `scripts/e2e-preflight.ts`（POO-494），以脚本的逐项 JSON 结果与四字段汇总为准；脚本不可用时退回下面七项文档查法。**查法细节见 `references/client-driving.md`。
 
 1. 实例目录是真实路径：项目工作目录与实例目录先 `realpath`，落在软链（如 `/var/folders`）会被文件校验拒绝。
 2. 构建产物与源树一致：显式检查构建退出码（`BUILD_EXIT=1` 被吞会跑旧产物假绿）；产物 mtime/哈希对不上就重建。
@@ -38,6 +39,7 @@ polo 客户端（本仓库）发布前后验收的唯一入口：隔离启动、
 4. staging 配置已点亮：验收所需配置项齐备（开放模型、空间 AI 服务、额度）。缺哪项按绿单自主点亮后重检；点亮失败或缺存档凭据→停、一句话报告缺什么。
 5. 端口与隔离无冲突：实例号、调试端口空闲；发现被占，报告占用者等人裁决，不 kill 他方进程。
 6. open-external 拦截接线（POO-544）：候选树 `apps/electron/e2e/live-admin/launch.ts` 的 WRAPPER_SOURCE 内嵌 `shell.openExternal` 录制不真开拦截，且 wrapper config 接好 `open_external_log`。任一缺失 → blocked（旧候选树不起跑：会把登录确认页真开进用户日常浏览器）。
+7. 连接器身份夹具保活（POO-546）：夹具在时预检自动刷新（autofixed），失效或没有 `lark-cli` 只提示不阻塞；本项永远 PASS/AUTO-FIXED，只影响需要连接器「已连接」状态的旅程。
 
 ## 2. 服务端地址怎么配
 
@@ -53,6 +55,13 @@ polo 客户端（本仓库）发布前后验收的唯一入口：隔离启动、
 - 取法：启动/登录命令的 `--account <档案名>`。密码只在进程内使用，不进命令行、不进日志、不进证据文件。
 - staging 登录优先密码登录（免短信）；生产登录需种验证码——属红单前置（碰生产库），非必要不做。
 - 账号没建时用 `--fake-admin`（本地假服务 + 内置假账号，账号档案名 `fake`），**不拿日常账号顶替**。
+
+### 连接器身份夹具（连接器「已连接」状态免扫码）
+
+- **在哪**：`~/.polo-acceptance/connector-identities/<平台>/config/connectors/`——某次真实授权后验收实例 `config/connectors/` 的快照：`<账号id>.json` 连接记录 + `<平台>-home/<作用域>/` 身份目录（作用域目录名是 `<账号>::<空间>::<平台>` 的 URL 编码）。路径可用环境变量 `POLO_ACCEPTANCE_CONNECTOR_IDENTITIES_DIR` 覆盖。当前支持 feishu。
+- **怎么用**：启动验收客户端加 `--seed-connectors`，启动器在重建实例目录后、拉起任何进程之前把夹具合并播种进实例 `config/connectors/`（目录 0700、软链不跟随）。夹具绑定验收账号与空间：账号或空间不同不会显示已连接。
+- **怎么保活**：E2E 预检第 7 项自动刷新（随包或 PATH 上的 `lark-cli`）。访问令牌 2 小时过期、刷新凭据 7 天且滚动——7 天内跑过一次验收或预检就永不需要重新扫码；超过 7 天没跑会失效。
+- **过期了怎么办**：预检该项提示「身份夹具已失效」但不阻塞起跑（只影响需要已连接状态的旅程）。重新对验收实例真实授权一次，再把该实例 `config/connectors/` 下的连接记录与 `feishu-home/<作用域>` 目录拷进夹具目录（保持 `<平台>/config/connectors/` 结构），下次启动即可继续免扫码。
 
 ## 4. 隔离必须设的三项
 
@@ -109,7 +118,7 @@ staging 库只读查询、AI 服务配置点亮、计费核验、兑换码、真
 
 ## 9. 驱动真实客户端（入口）
 
-CDP 连接方式、webview guest target、驱动脚本用法坑、登录选择器、预检六项的具体查法：`references/client-driving.md`。
+CDP 连接方式、webview guest target、驱动脚本用法坑、登录选择器、预检七项的具体查法：`references/client-driving.md`。
 
 ## 10. 证据与回执（入口）
 
