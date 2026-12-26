@@ -993,8 +993,14 @@ export async function startAcceptanceBrowser(
   const userDataDir = mkdtempSync(join(userDataDirRoot, OWNERSHIP_RECORD_PREFIX))
   const recordPath = join(recordsDir, `${OWNERSHIP_RECORD_PREFIX}${randomUUID()}.json`)
 
+  // extraArgs 已带 --incognito 时不重复加（幂等去重：调用方意图与本默认一致，不算静默忽略）。
+  const wantsIncognito = !(options.extraArgs ?? []).includes('--incognito')
   const args = [
     ...(options.headed ? [] : ['--headless=new']),
+    // 真机实测（POO-547 验收 2026-12-26）：Chrome for Testing 159 以持久身份启动时
+    // Page.navigate 挂起（网络日志停在 URL_REQUEST_START_JOB，无代理/建连记录），
+    // 隐身身份 0.25s 返回 200；隐身也正合「一次性身份、什么都不留下」的语义。勿删。
+    ...(wantsIncognito ? ['--incognito'] : []),
     '--no-first-run',
     '--no-default-browser-check',
     '--window-size=1440,900',

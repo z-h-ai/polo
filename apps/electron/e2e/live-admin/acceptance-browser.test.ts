@@ -787,6 +787,36 @@ describe('startAcceptanceBrowser（假进程 + 假调试端点）', () => {
     expect(seenArgs[seenArgs.length - 1]).toBe('about:blank')
   })
 
+  it('默认参数带 --incognito（真机实测 CfT 159 持久身份导航挂起，隐身正常）；extraArgs 重复时不双传', async () => {
+    const root = tempRoot('start-incognito')
+    const endpoint = makeFakeEndpoint()
+    // 默认：恰好一个 --incognito，位置在 --no-first-run 附近。
+    const defaultArgs: string[] = []
+    const child1 = makeFakeChild(424253)
+    await startAcceptanceBrowser({
+      ...startBaseOptions(root, child1, endpoint.port, endpoint.port),
+      spawnImpl: (_binary, args) => {
+        defaultArgs.push(...args)
+        return child1
+      },
+    })
+    expect(defaultArgs.filter((arg) => arg === '--incognito')).toHaveLength(1)
+    expect(defaultArgs.indexOf('--incognito')).toBeLessThan(defaultArgs.indexOf('--no-first-run'))
+    // 调用方 extraArgs 已带 --incognito：幂等去重，不双传。
+    const dedupArgs: string[] = []
+    const child2 = makeFakeChild(424254)
+    await startAcceptanceBrowser({
+      ...startBaseOptions(root, child2, endpoint.port, endpoint.port),
+      extraArgs: ['--disable-gpu', '--incognito'],
+      spawnImpl: (_binary, args) => {
+        dedupArgs.push(...args)
+        return child2
+      },
+    })
+    expect(dedupArgs.filter((arg) => arg === '--incognito')).toHaveLength(1)
+    expect(dedupArgs).toContain('--disable-gpu')
+  })
+
   it('固定端口：不依赖 stderr，直接轮询 /json/version，监听者核对放行（M2）', async () => {
     const root = tempRoot('start-fixed')
     const endpoint = makeFakeEndpoint()
