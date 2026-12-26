@@ -11,16 +11,20 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { ChildProcess } from 'node:child_process'
 import {
+  CLOSE_WAIT_MS,
   CF_TESTING_BUNDLE_ID,
   closeAcceptanceBrowser,
   compareVersions,
   inspectAppBundle,
   isOwnershipRecordFileName,
+  LATEST_STABLE_RECORD_FILE,
   listUnmanagedChrome,
   parseCliArgs,
   parseOwnershipRecordFile,
   parseStockChromeWithDebugPort,
   parseUnmanagedChromeProcesses,
+  predictableZipUrl,
+  readLatestStableRecord,
   resolveAcceptanceBrowser,
   startAcceptanceBrowser,
   sweepAcceptanceBrowsers,
@@ -78,6 +82,16 @@ function makeCachedVersion(root: string, version: string): { binary: string } {
   const dir = join(root, version)
   mkdirSync(dir, { recursive: true })
   return makeFakeApp(dir)
+}
+
+/** 预写 latest-stable.json 记录（24h 有效期测试用）。 */
+function writeLatestRecord(cacheRoot: string, version: string, checkedAtMs: number): void {
+  mkdirSync(cacheRoot, { recursive: true })
+  writeFileSync(
+    join(cacheRoot, LATEST_STABLE_RECORD_FILE),
+    `${JSON.stringify({ schema_version: 1, version, checked_at: new Date(checkedAtMs).toISOString() }, null, 2)}\n`,
+    { mode: 0o600 },
+  )
 }
 
 interface FakeChild extends ChildProcess {
@@ -276,16 +290,39 @@ describe('resolveAcceptanceBrowser（解析顺序与不回退）', () => {
     expect(resolved.version).toBe('159.0.8154.112')
   })
 
-  it('缓存命中选最新（不查清单、不下载）', async () => {
+  it('无记录时查清单：版本已在缓存 → 直接用（source=cache，不下载），并落 latest-stable 记录', async () => {
     const root = tempRoot('resolve-cache')
     const cacheRoot = join(root, 'cache')
     makeCachedVersion(cacheRoot, '100.0.1.2')
     const newest = makeCachedVersion(cacheRoot, '122.0.5.1')
+    let downloadCalls = 0
     const resolved = await resolveAcceptanceBrowser({
       cacheRoot,
       env: {},
+      fetchManifest: async () => ({ version: '122.0.5.1', zipUrl: 'https://example.invalid/chrome.zip' }),
+      downloadInstall: async () => {
+        downloadCalls += 1
+        throw new Error('缓存命中时不应下载')
+      },
+    })
+    expect(resolved.source).toBe('cache')
+    expect(resolved.version).toBe('122.0.5.1')
+    expect(resolved.binary).toBe(newest.binary)
+    expect(downloadCalls).toBe(0)
+    expect(readLatestStableRecord(cacheRoot)?.version).toBe('122.0.5.1')
+  })
+
+  it('24h 内记录命中 → 不查清单，直接用记录版本（缓存命中）', async () => {
+    const root = tempRoot('resolve-fresh')
+    const cacheRoot = join(root, 'cache')
+    const app = makeCachedVersion(cacheRoot, '122.0.5.1')
+    writeLatestRecord(cacheRoot, '122.0.5.1', Date.now() - 60_000)
+    const resolved = await resolveAcceptanceBrowser({
+      cacheRoot,
+      env: {},
+      now: () => Date.now(),
       fetchManifest: async () => {
-        throw new Error('缓存命中时不应查清单')
+        throw new Error('24h 内不应查清单')
       },
       downloadInstall: async () => {
         throw new Error('缓存命中时不应下载')
@@ -293,10 +330,79 @@ describe('resolveAcceptanceBrowser（解析顺序与不回退）', () => {
     })
     expect(resolved.source).toBe('cache')
     expect(resolved.version).toBe('122.0.5.1')
-    expect(resolved.binary).toBe(newest.binary)
+    expect(resolved.binary).toBe(app.binary)
+    expect(resolved.note).toBeUndefined()
   })
 
-  it('查询最新稳定版失败 → 回落缓存里最新的一版（不下载）', async () => {
+  it('24h 内记录命中但缓存缺该版本 → 打可预测 URL 下载，不打清单', async () => {
+    const root = tempRoot('resolve-fresh-download')
+    const cacheRoot = join(root, 'cache')
+    writeLatestRecord(cacheRoot, '123.0.0.1', Date.now() - 60_000)
+    const seenZipUrls: string[] = []
+    const resolved = await resolveAcceptanceBrowser({
+      cacheRoot,
+      env: {},
+      fetchManifest: async () => {
+        throw new Error('24h 内不应查清单')
+      },
+      downloadInstall: async (download) => {
+        seenZipUrls.push(download.zipUrl)
+        const app = makeCachedVersion(cacheRoot, download.version)
+        return { version: download.version, appDir: join(cacheRoot, download.version), binary: app.binary }
+      },
+    })
+    expect(resolved.source).toBe('download')
+    expect(resolved.version).toBe('123.0.0.1')
+    expect(seenZipUrls).toEqual([predictableZipUrl('123.0.0.1')])
+    expect(seenZipUrls[0]).toContain('/123.0.0.1/mac-arm64/chrome-mac-arm64.zip')
+  })
+
+  it('记录超过 24h → 重查清单并更新记录，清单版本在缓存则直接用', async () => {
+    const root = tempRoot('resolve-stale')
+    const cacheRoot = join(root, 'cache')
+    const app = makeCachedVersion(cacheRoot, '122.0.5.1')
+    writeLatestRecord(cacheRoot, '100.0.1.2', Date.now() - 25 * 60 * 60 * 1000)
+    let manifestCalls = 0
+    const resolved = await resolveAcceptanceBrowser({
+      cacheRoot,
+      env: {},
+      fetchManifest: async () => {
+        manifestCalls += 1
+        return { version: '122.0.5.1', zipUrl: 'https://example.invalid/chrome.zip' }
+      },
+      downloadInstall: async () => {
+        throw new Error('缓存命中时不应下载')
+      },
+    })
+    expect(manifestCalls).toBe(1)
+    expect(resolved.source).toBe('cache')
+    expect(resolved.binary).toBe(app.binary)
+    expect(readLatestStableRecord(cacheRoot)?.version).toBe('122.0.5.1')
+  })
+
+  it('查清单失败 + 有记录 → 沿用上次版本号（note 说明），缓存命中该版本', async () => {
+    const root = tempRoot('resolve-stale-fallback')
+    const cacheRoot = join(root, 'cache')
+    const app = makeCachedVersion(cacheRoot, '100.0.1.2')
+    writeLatestRecord(cacheRoot, '100.0.1.2', Date.now() - 25 * 60 * 60 * 1000)
+    const resolved = await resolveAcceptanceBrowser({
+      cacheRoot,
+      env: {},
+      fetchManifest: async () => {
+        throw new Error('清单超时')
+      },
+      downloadInstall: async () => {
+        throw new Error('沿用版本已在缓存，不应下载')
+      },
+    })
+    expect(resolved.source).toBe('cache')
+    expect(resolved.version).toBe('100.0.1.2')
+    expect(resolved.binary).toBe(app.binary)
+    expect(resolved.note).toContain('清单查询失败')
+    expect(resolved.note).toContain('沿用上次版本 100.0.1.2')
+  })
+
+  it('查清单失败 + 无记录 → 回落缓存里最新的一版（不下载）', async () => {
     const root = tempRoot('resolve-fallback')
     const cacheRoot = join(root, 'cache')
     const cached = makeCachedVersion(cacheRoot, '100.0.4896.1')
@@ -312,6 +418,7 @@ describe('resolveAcceptanceBrowser（解析顺序与不回退）', () => {
     })
     expect(resolved.source).toBe('cache')
     expect(resolved.binary).toBe(cached.binary)
+    expect(resolved.note).toContain('回落到缓存最新 100.0.4896.1')
   })
 
   it('缓存也没有且查询失败 → 明确报错并给手动安装命令，绝不回退正式版 Chrome', async () => {
@@ -347,6 +454,7 @@ describe('resolveAcceptanceBrowser（解析顺序与不回退）', () => {
       downloadInstall: async (download, targetRoot) => {
         expect(targetRoot).toBe(cacheRoot)
         expect(download.version).toBe('158.0.1.1')
+        expect(download.zipUrl).toBe('https://example.invalid/chrome.zip')
         const app = makeCachedVersion(cacheRoot, download.version)
         installedAt = app.binary
         return { version: download.version, appDir: join(cacheRoot, download.version), binary: app.binary }
@@ -355,6 +463,30 @@ describe('resolveAcceptanceBrowser（解析顺序与不回退）', () => {
     expect(resolved.source).toBe('download')
     expect(resolved.version).toBe('158.0.1.1')
     expect(resolved.binary).toBe(installedAt)
+  })
+
+  it('resolve --refresh → 24h 内也强制重查清单并更新记录', async () => {
+    const root = tempRoot('resolve-refresh')
+    const cacheRoot = join(root, 'cache')
+    const app = makeCachedVersion(cacheRoot, '123.0.9.9')
+    writeLatestRecord(cacheRoot, '100.0.1.2', Date.now() - 60_000)
+    let manifestCalls = 0
+    const resolved = await resolveAcceptanceBrowser({
+      cacheRoot,
+      env: {},
+      refresh: true,
+      fetchManifest: async () => {
+        manifestCalls += 1
+        return { version: '123.0.9.9', zipUrl: 'https://example.invalid/chrome.zip' }
+      },
+      downloadInstall: async () => {
+        throw new Error('缓存命中时不应下载')
+      },
+    })
+    expect(manifestCalls).toBe(1)
+    expect(resolved.source).toBe('cache')
+    expect(resolved.binary).toBe(app.binary)
+    expect(readLatestStableRecord(cacheRoot)?.version).toBe('123.0.9.9')
   })
 })
 
@@ -527,6 +659,37 @@ describe('closeAcceptanceBrowser（关闭三段升级，假进程/假端点/假�
     expect(existsSync(userDataDir)).toBe(false)
     expect(existsSync(recordPath)).toBe(false)
   })
+
+  it('Browser.close 后的等待预算是 20s（定案 2；159 实测 ~10.3s 退出，留足余量）', () => {
+    expect(CLOSE_WAIT_MS).toBe(20_000)
+  })
+
+  it('进程在旧预算线（10s）之后、新预算（20s）之内退出 → via 记 browser-close 不升级', async () => {
+    // 真实情形 1:10 缩放注入：预算 2s，进程在预算过半（~1.0s，等效真实 ~10.3s）才退出。
+    // 若等待上限还是旧的 10s 语义，这条会升级到 SIGTERM 而不是 browser-close。
+    let polls = 0
+    const receipt = await closeAcceptanceBrowser(
+      { pid: 103, port: 1 },
+      {
+        fetchVersionWsUrlImpl: async () => 'ws://127.0.0.1:1/devtools/browser/x',
+        requestCloseImpl: async () => { /* 假端点已收下 Browser.close */ },
+        isAlive: () => {
+          polls += 1
+          return polls <= 10 // 第 11 次探测起视为已退出（每轮 ~100ms，≈ 预算 50%+）
+        },
+        signal: () => {
+          throw new Error('预算内退出，不该升级信号')
+        },
+        closeWaitMs: 2000,
+        termWaitMs: 200,
+        killWaitMs: 200,
+      },
+    )
+    expect(receipt.via).toBe('browser-close')
+    expect(receipt.exited).toBe(true)
+    expect(receipt.elapsed_ms).toBeGreaterThanOrEqual(800)
+    expect(receipt.elapsed_ms).toBeLessThan(2000)
+  })
 })
 
 // ------------------------------------------------------------------ sweep
@@ -638,6 +801,17 @@ describe('parseUnmanagedChromeProcesses / listUnmanagedChrome（只报不动的�
     expect(listUnmanagedChrome(() => PS_OUTPUT)).toHaveLength(3)
     expect(listUnmanagedChrome(() => '')).toEqual([])
   })
+
+  it('用户自己日常开着的 Chrome（不带调试端口）不列（顺带确认 2 钉子）', () => {
+    const dailyChrome = [
+      // 日常 Chrome 主进程：无参数、或带常规参数但没有任何 --remote-debugging-port=。
+      '  301 Sat Dec 26 08:00:00 2026 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      '  302 Sat Dec 26 08:00:01 2026 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=/Users/wow/Library/Application Support/Google/Chrome --restore-last-session=true',
+    ].join('\n')
+    expect(parseUnmanagedChromeProcesses(dailyChrome)).toEqual([])
+    expect(parseStockChromeWithDebugPort('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --remote-debugging-port=9222')).not.toBeNull()
+    expect(parseStockChromeWithDebugPort('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --restore-last-session=true')).toBeNull()
+  })
 })
 
 // ------------------------------------------------------------------ 杂项纯函数与 CLI
@@ -670,14 +844,22 @@ describe('compareVersions / 归属记录文件名 / parseOwnershipRecordFile', (
 
 describe('parseCliArgs（命令行参数解析）', () => {
   it('start 默认无头随机端口；--headed/--port 生效', () => {
-    expect(parseCliArgs(['start'])).toEqual({ command: 'start', headed: false, port: 0 })
-    expect(parseCliArgs(['start', '--headed', '--port', '9222'])).toEqual({ command: 'start', headed: true, port: 9222 })
+    expect(parseCliArgs(['start'])).toEqual({ command: 'start', headed: false, refresh: false, port: 0 })
+    expect(parseCliArgs(['start', '--headed', '--port', '9222'])).toEqual({ command: 'start', headed: true, refresh: false, port: 9222 })
+  })
+
+  it('resolve --refresh 生效；--refresh 放别的子命令报用法错', () => {
+    expect(parseCliArgs(['resolve'])).toEqual({ command: 'resolve', headed: false, refresh: false, port: 0 })
+    expect(parseCliArgs(['resolve', '--refresh'])).toEqual({ command: 'resolve', headed: false, refresh: true, port: 0 })
+    expect(() => parseCliArgs(['start', '--refresh'])).toThrow('--refresh 只属于 resolve')
+    expect(() => parseCliArgs(['sweep', '--refresh'])).toThrow('--refresh 只属于 resolve')
   })
 
   it('stop 取位置参数；缺了报用法错', () => {
     expect(parseCliArgs(['stop', '/tmp/polo-acceptance-browser-x.json'])).toEqual({
       command: 'stop',
       headed: false,
+      refresh: false,
       port: 0,
       recordPath: '/tmp/polo-acceptance-browser-x.json',
     })

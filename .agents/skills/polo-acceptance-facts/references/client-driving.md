@@ -57,6 +57,6 @@
 浏览器腿统一走 `apps/electron/e2e/live-admin/acceptance-browser.ts`，一条命令起、一条命令收；各会话 Agent 临时用浏览器也走这组命令，不再手写 spawn，也不借用用户的 Chrome 程序（`/Applications/Google Chrome.app`，入口根本不提供这个选项）。
 
 - 起：`bun apps/electron/e2e/live-admin/acceptance-browser.ts start`（默认无头、`--remote-debugging-port=0` 随机端口；`--headed` 带窗口、`--port N` 固定端口）。输出一行 JSON：`ws_url`/`port`/`pid`/`record_path`/`binary`/`version`。
-- 收：`bun apps/electron/e2e/live-admin/acceptance-browser.ts stop <record_path>`——先 CDP `Browser.close`（地址取自 /json/version）等 10 秒 → SIGTERM 等 5 秒 → 仍不退才 SIGKILL；退出后删一次性身份目录与归属记录，回执 JSON 带 `via`（browser-close/sigterm/sigkill）与 `elapsed_ms`。
+- 收：`bun apps/electron/e2e/live-admin/acceptance-browser.ts stop <record_path>`——先 CDP `Browser.close`（地址取自 /json/version）等 20 秒（159 实测约 10.3 秒退出，留足余量）→ SIGTERM 等 5 秒 → 仍不退才 SIGKILL；退出后删一次性身份目录与归属记录，回执 JSON 带 `via`（browser-close/sigterm/sigkill）与 `elapsed_ms`。
 - 巡检遗留：`… sweep` 只动带本入口归属记录（tmpdir 下 `polo-acceptance-browser-*.json`）的浏览器——进程已不在的删现场；存活、调试端口无已建立连接且启动超过 24 小时的按关闭流程收掉；其余不动。`… list-unmanaged` 只报不动（正式版 Chrome 主进程且带 `--remote-debugging-port=`，排除 for Testing 与 Helper）。
 - 解析与缓存：`… resolve` 打印二进制与版本（缺则从官方最新稳定版清单下载装进 `~/Library/Caches/polo-acceptance/chrome-for-testing/<版本>/`）；`POLO_ACCEPTANCE_CHROME` 可显式指定 Chrome for Testing 可执行文件，bundle id 不是 `com.google.chrome.for.testing` 就拒绝（不回退到任何别的浏览器）。

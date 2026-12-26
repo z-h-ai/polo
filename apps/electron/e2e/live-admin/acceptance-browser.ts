@@ -8,15 +8,17 @@
 // 指定 Chrome for Testing 可执行文件，但必须通过「是 Chrome for Testing」校验
 // （Info.plist 的 CFBundleIdentifier === com.google.chrome.for.testing），否则拒绝。
 //
-// 解析顺序：POLO_ACCEPTANCE_CHROME（校验不过直接拒绝，不回落）→ 本机缓存
-// ~/Library/Caches/polo-acceptance/chrome-for-testing/<版本>/ 已有则用（多版取最新）→
-// 查官方最新稳定版清单（last-known-good-versions-with-downloads，mac-arm64）下载安装；
-// 查询或下载失败回落缓存里最新的一版；缓存也没有 → 明确报错并给手动安装命令。
+// 解析顺序（POO-547 定案：跟随 Chrome 正式版最新稳定版；取不到新版用上次缓存的）：
+// POLO_ACCEPTANCE_CHROME（校验不过直接拒绝，不回落）→ 查官方最新稳定版清单（缓存目录里的
+// latest-stable.json 记录 24 小时内直接用该版本号，超龄或 resolve --refresh 才真查；查失败
+// 沿用记录版本号）→ 该版本缓存里有就用、没有就下载安装（mac-arm64）；清单查询或下载失败
+// 回落缓存里版本最新的一版；缓存也没有 → 明确报错并给手动安装命令。
 //
 // 关闭（POO-547 实测教训）：CDP Browser.close 的地址必须从 /json/version 的
 // webSocketDebuggerUrl 取（身份目录里 DevToolsActivePort 文件对固定端口实例发关闭
-// 会 15 秒无响应）。先 Browser.close 等最多 10s → 不退 SIGTERM 等最多 5s → 仍不退
-// SIGKILL；退出后删一次性身份目录与归属记录，回执带关闭方式与耗时。
+// 会 15 秒无响应）。先 Browser.close 等最多 20s（159 实测约 10.3s 退出，留足余量）→
+// 不退 SIGTERM 等最多 5s → 仍不退 SIGKILL；退出后删一次性身份目录与归属记录，回执带
+// 关闭方式与耗时。
 //
 // CLI：
 //   bun acceptance-browser.ts resolve                     # 打印二进制与版本，缺则安装
@@ -71,13 +73,25 @@ export const MANIFEST_TIMEOUT_MS = 10_000
 export const DOWNLOAD_CONNECT_TIMEOUT_MS = 10_000
 export const DOWNLOAD_IDLE_TIMEOUT_MS = 10_000
 
-/** 关闭三段的默认等待预算：Browser.close 10s → SIGTERM 5s → SIGKILL 5s。 */
-export const CLOSE_WAIT_MS = 10_000
+/** 关闭三段的默认等待预算：Browser.close 20s → SIGTERM 5s → SIGKILL 5s。
+ *  20s 的依据：Chrome for Testing 159 headless 实测收到 Browser.close（58ms 内即确认）
+ *  后进程约 10.3s 才真正退出，10s 预算会让正常路径总是落到 SIGTERM（POO-547 定案放宽）。 */
+export const CLOSE_WAIT_MS = 20_000
 export const TERM_WAIT_MS = 5_000
 export const KILL_WAIT_MS = 5_000
 
 /** sweep 认定为「会话掐断遗留」的存活门槛：启动超过 24 小时且调试端口无已建立连接。 */
 export const SWEEP_STALE_AFTER_MS = 24 * 60 * 60 * 1000
+
+/** latest-stable.json：上次查到的最新稳定版号与查询时间，落缓存目录省得每次验收都打网络。 */
+export const LATEST_STABLE_RECORD_FILE = 'latest-stable.json'
+/** 记录超过这个年龄（24 小时）才重新查清单；查失败沿用记录里的版本号。 */
+export const LATEST_STABLE_REFRESH_AFTER_MS = 24 * 60 * 60 * 1000
+
+/** 官方下载 URL 形态稳定可预测：24h 内记录命中但缓存缺该版本时，不打清单直接按此下载。 */
+export function predictableZipUrl(version: string): string {
+  return `https://storage.googleapis.com/chrome-for-testing-public/${version}/mac-arm64/chrome-mac-arm64.zip`
+}
 
 // ------------------------------------------------------------------ 类型
 
@@ -87,6 +101,41 @@ export interface ResolvedAcceptanceBrowser {
   version: string
   bundleId: string
   source: 'env' | 'cache' | 'download'
+  /** 解析过程里值得记录的一句话（如「清单查询失败，沿用上次版本 vX」）；resolve 输出与预检 detail 可见。 */
+  note?: string
+}
+
+export interface LatestStableRecord {
+  schema_version: 1
+  version: string
+  checked_at: string
+}
+
+/** 读上次查询记录（<cacheRoot>/latest-stable.json）；文件不存在/形状不对/过期字段按无记录处理。 */
+export function readLatestStableRecord(cacheRoot: string): { version: string; checkedAtMs: number } | null {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(readFileSync(join(cacheRoot, LATEST_STABLE_RECORD_FILE), 'utf8'))
+  } catch {
+    return null
+  }
+  const record = parsed as Partial<LatestStableRecord>
+  if (record.schema_version !== 1 || typeof record.version !== 'string' || typeof record.checked_at !== 'string') return null
+  const checkedAtMs = Date.parse(record.checked_at)
+  if (!Number.isFinite(checkedAtMs) || !/^\d+(\.\d+)+$/.test(record.version)) return null
+  return { version: record.version, checkedAtMs }
+}
+
+function writeLatestStableRecord(cacheRoot: string, version: string, checkedAtMs: number): void {
+  const record: LatestStableRecord = {
+    schema_version: 1,
+    version,
+    checked_at: new Date(checkedAtMs).toISOString(),
+  }
+  try {
+    mkdirSync(cacheRoot, { recursive: true })
+    writeFileSync(join(cacheRoot, LATEST_STABLE_RECORD_FILE), `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 })
+  } catch { /* 记录写不进不影响解析（下次重查就是了） */ }
 }
 
 export interface OwnershipRecord {
@@ -225,6 +274,8 @@ export function parseOwnershipRecordFile(path: string): OwnershipRecord {
 export interface AcceptanceBrowserCliArgs {
   command: 'resolve' | 'start' | 'stop' | 'sweep' | 'list-unmanaged'
   headed: boolean
+  /** resolve --refresh：跳过 24h 记录有效期强制重查清单（人工排查用）。 */
+  refresh: boolean
   /** 0 = 随机调试端口（--remote-debugging-port=0，Chrome 自选）。 */
   port: number
   /** stop 子命令的归属记录路径（位置参数）。 */
@@ -241,12 +292,17 @@ export function parseCliArgs(argv: string[]): AcceptanceBrowserCliArgs {
       2,
     )
   }
-  const parsed: AcceptanceBrowserCliArgs = { command, headed: false, port: 0 }
+  const parsed: AcceptanceBrowserCliArgs = { command, headed: false, refresh: false, port: 0 }
   for (let i = 0; i < rest.length; i++) {
     const token = rest[i] ?? ''
     if (token === '--headed') {
       if (command !== 'start') throw new LiveAdminError('USAGE_ERROR', '--headed 只属于 start 子命令', 2)
       parsed.headed = true
+      continue
+    }
+    if (token === '--refresh') {
+      if (command !== 'resolve') throw new LiveAdminError('USAGE_ERROR', '--refresh 只属于 resolve 子命令', 2)
+      parsed.refresh = true
       continue
     }
     if (token === '--port') {
@@ -480,18 +536,25 @@ export interface ResolveAcceptanceBrowserDeps {
   fetchManifest?: () => Promise<ManifestDownload>
   /** 下载安装（测试注入假实现）；缺省 downloadAndInstallChromeForTesting。 */
   downloadInstall?: (download: ManifestDownload, cacheRoot: string) => Promise<CachedBrowserInstall>
+  /** 显式刷新：跳过 24h 记录有效期强制重查清单（resolve --refresh）。 */
+  refresh?: boolean
+  /** 时钟（测试注入）；缺省 Date.now。 */
+  now?: () => number
 }
 
 /**
- * 解析测试专用浏览器（POO-547 顺序，见文件头）：环境变量（校验不过直接拒绝，不回落）
- * → 缓存最新 → 查最新稳定版下载 → 失败回落缓存 → 报错并给手动安装命令。
- * 任何路径都不返回 /Applications/Google Chrome.app——本函数根本不引用那个路径。
+ * 解析测试专用浏览器（POO-547 定案：跟随 Chrome 正式版最新稳定版；取不到新版用上次缓存的）：
+ * 环境变量 POLO_ACCEPTANCE_CHROME（校验不过直接拒绝，不回落）→ 查官方最新稳定版
+ * （latest-stable.json 记录 24 小时内直接用，超龄或 --refresh 才真查；查失败沿用记录版本）
+ * → 该版本缓存里有就用、没有就下载 → 清单查询或下载失败回落缓存里最新的一版
+ * → 缓存也没有才报错并给手动安装命令。任何路径不返回 /Applications/Google Chrome.app。
  */
 export async function resolveAcceptanceBrowser(
   deps: ResolveAcceptanceBrowserDeps = {},
 ): Promise<ResolvedAcceptanceBrowser> {
   const cacheRoot = deps.cacheRoot ?? ACCEPTANCE_CACHE_ROOT
   const env = deps.env ?? process.env
+  const now = deps.now ?? Date.now
   const explicit = env.POLO_ACCEPTANCE_CHROME?.trim()
 
   if (explicit) {
@@ -512,7 +575,8 @@ export async function resolveAcceptanceBrowser(
     }
   }
 
-  const useCache = (reason: string): ResolvedAcceptanceBrowser => {
+  // 回落：缓存里版本最新的一版（清单查询/下载失败、或安装产物校验失败时的最后防线）。
+  const useCache = (reason: string, note?: string): ResolvedAcceptanceBrowser => {
     const cached = scanCacheVersions(cacheRoot)
     const latest = cached[cached.length - 1]
     if (!latest) {
@@ -530,32 +594,80 @@ export async function resolveAcceptanceBrowser(
         1,
       )
     }
-    return { binary: verdict.binary, appDir: verdict.appDir, version: latest.version, bundleId: verdict.bundleId, source: 'cache' }
+    const fullNote = note
+      ? `${note}；${reason}，回落到缓存最新 ${latest.version}`
+      : `${reason}，回落到缓存最新 ${latest.version}`
+    return { binary: verdict.binary, appDir: verdict.appDir, version: latest.version, bundleId: verdict.bundleId, source: 'cache', note: fullNote }
   }
 
-  const cachedBefore = scanCacheVersions(cacheRoot)
-  const latestCached = cachedBefore[cachedBefore.length - 1]
-  if (latestCached) {
-    return useCache(`按解析顺序优先用缓存（已有 ${cachedBefore.length} 个版本）`)
-  }
-
-  let installed: CachedBrowserInstall | null = null
-  let installError: string | null = null
-  try {
-    const manifest = await (deps.fetchManifest ?? (() => fetchLatestStableManifest()))()
+  // 目标版本下载/复用：缓存里有该版本直接用（fromCache），没有就按给定 zipUrl（或可预测
+  // URL）下载安装。任何失败交由调用方回落。
+  const ensureVersionInstalled = async (version: string, zipUrl: string | undefined): Promise<{ install: CachedBrowserInstall; fromCache: boolean }> => {
+    const cached = scanCacheVersions(cacheRoot).find((entry) => entry.version === version)
+    if (cached) return { install: cached, fromCache: true }
     const downloadInstall = deps.downloadInstall ?? ((download: ManifestDownload) => downloadAndInstallChromeForTesting(download, cacheRoot))
-    installed = await downloadInstall(manifest, cacheRoot)
-  } catch (error) {
-    installError = error instanceof Error ? error.message : String(error)
+    const install = await downloadInstall({ version, zipUrl: zipUrl ?? predictableZipUrl(version) }, cacheRoot)
+    return { install, fromCache: false }
   }
-  if (installed) {
-    const verdict = inspectAppBundle(installed.binary)
-    if (verdict.ok) {
-      return { binary: verdict.binary, appDir: verdict.appDir, version: installed.version, bundleId: verdict.bundleId, source: 'download' }
+
+  const record = readLatestStableRecord(cacheRoot)
+  const recordFresh =
+    record !== null
+    && now() - record.checkedAtMs < LATEST_STABLE_REFRESH_AFTER_MS
+    && now() - record.checkedAtMs >= 0
+  const noteParts: string[] = []
+
+  let targetVersion: string | null = null
+  let targetZipUrl: string | undefined
+  let queryFailed = false
+  if (deps.refresh === true || !recordFresh) {
+    try {
+      const manifest = await (deps.fetchManifest ?? (() => fetchLatestStableManifest()))()
+      writeLatestStableRecord(cacheRoot, manifest.version, now())
+      targetVersion = manifest.version
+      targetZipUrl = manifest.zipUrl
+      if (deps.refresh === true) noteParts.push(`--refresh 已强制重查清单`)
+    } catch (error) {
+      queryFailed = true
+      const reason = error instanceof Error ? error.message : String(error)
+      if (record) {
+        // 清单查询失败：沿用上次记录的版本号（24h 内外一致），照常下载/复用，失败再回落缓存。
+        targetVersion = record.version
+        noteParts.push(`清单查询失败（${reason}），沿用上次版本 ${record.version}`)
+      } else {
+        return useCache(`查询最新稳定版失败（${reason}）`, deps.refresh === true ? 'resolve --refresh 也未能查询清单' : undefined)
+      }
     }
-    installError = verdict.reason
+  } else {
+    // 24h 内记录命中：不打网络，直接用记录里的版本号（缓存有就用，没有就按可预测 URL 下载）。
+    targetVersion = record.version
   }
-  return useCache(`查询/下载最新稳定版失败（${installError ?? '未知原因'}）`)
+
+  if (targetVersion === null) {
+    // 不可达（上面每个分支都给出 targetVersion 或提前 return/useCache）；类型收窄兜底。
+    return useCache('未能确定目标版本')
+  }
+  try {
+    const { install, fromCache } = await ensureVersionInstalled(targetVersion, targetZipUrl)
+    const verdict = inspectAppBundle(install.binary)
+    if (!verdict.ok) {
+      return useCache(`版本 ${targetVersion} 的安装产物校验失败（${verdict.reason}）`, noteParts.join('；') || undefined)
+    }
+    const finalNote = noteParts.length > 0 ? noteParts.join('；') : undefined
+    return {
+      binary: verdict.binary,
+      appDir: verdict.appDir,
+      // 版本以安装目标（缓存目录名/清单版本）为准——latest-stable 记录、缓存查找与下载
+      // URL 都键在这个版本上；plist 的 ShortVersion 仅用于 env 直指时的展示。
+      version: install.version,
+      bundleId: verdict.bundleId,
+      source: fromCache ? 'cache' : 'download',
+      ...(finalNote ? { note: finalNote } : {}),
+    }
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error)
+    return useCache(`版本 ${targetVersion} 下载安装失败（${reason}）`, noteParts.join('；') || undefined)
+  }
 }
 
 // ------------------------------------------------------------------ 启动
@@ -795,7 +907,7 @@ export interface CloseAcceptanceBrowserOptions {
 }
 
 /**
- * 关闭流程（POO-547）：CDP Browser.close（地址一律取 /json/version）等最多 10s →
+ * 关闭流程（POO-547）：CDP Browser.close（地址一律取 /json/version）等最多 20s →
  * SIGTERM 等最多 5s → 仍不退 SIGKILL。退出后删一次性身份目录与归属记录，回执带
  * 「靠哪种方式关闭」与耗时。
  */
@@ -1011,8 +1123,14 @@ async function main(argv: string[]): Promise<void> {
 
   try {
     if (parsed.command === 'resolve') {
-      const resolved = await resolveAcceptanceBrowser()
-      console.log(JSON.stringify({ binary: resolved.binary, version: resolved.version, bundle_id: resolved.bundleId, source: resolved.source }))
+      const resolved = await resolveAcceptanceBrowser({ refresh: parsed.refresh })
+      console.log(JSON.stringify({
+        binary: resolved.binary,
+        version: resolved.version,
+        bundle_id: resolved.bundleId,
+        source: resolved.source,
+        ...(resolved.note ? { note: resolved.note } : {}),
+      }))
       return
     }
     if (parsed.command === 'start') {

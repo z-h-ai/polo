@@ -129,7 +129,7 @@ export type StagingQuery = (input: StagingQueryInput) => Promise<StagingQueryRes
 
 /** 第 7 项（POO-547）的三件探测：解析浏览器 / sweep / list-unmanaged（单测注入 stub）。 */
 export interface AcceptanceBrowserProbe {
-  resolveBrowser?: () => Promise<{ version: string; binary: string }>
+  resolveBrowser?: () => Promise<{ version: string; binary: string; note?: string }>
   sweep?: () => Promise<{ cleaned: number; closed: number; kept: number }>
   listUnmanaged?: () => Promise<Array<{ pid: number; port: number | null }>>
 }
@@ -138,7 +138,7 @@ export interface AcceptanceBrowserProbe {
 export const defaultAcceptanceBrowserProbe: Required<AcceptanceBrowserProbe> = {
   resolveBrowser: async () => {
     const resolved = await resolveAcceptanceBrowser()
-    return { version: resolved.version, binary: resolved.binary }
+    return { version: resolved.version, binary: resolved.binary, ...(resolved.note ? { note: resolved.note } : {}) }
   },
   sweep: async () => {
     const result = await sweepAcceptanceBrowsers()
@@ -148,11 +148,15 @@ export const defaultAcceptanceBrowserProbe: Required<AcceptanceBrowserProbe> = {
 }
 
 /**
- * 测试旋钮（同 PRODUCTION_SHAPE_CMD_ENV 惯例）：设了它，第 7 项换内置假探测（固定版本、
- * sweep 零清理、无非受管浏览器），单测跑真脚本时不查清单、不下载、不真 sweep——真探测
- * 会动本机缓存甚至网络下载 150MB，且 sweep 会碰他线会话的归属记录。正常使用不要设置。
+ * 测试旋钮（同 PRODUCTION_SHAPE_CMD_ENV 惯例）：`POO_E2E_PREFLIGHT_AB_STUB` 设了、且配套
+ * 确认变量 `POO_E2E_PREFLIGHT_AB_STUB_ACK=1` 也在（只有测试会同时设两个），第 7 项才换内置
+ * 假探测（固定版本、sweep 零清理、无非受管浏览器），单测跑真脚本时不查清单、不下载、不真
+ * sweep——真探测会动本机缓存甚至网络下载 150MB，且 sweep 会碰他线会话的归属记录。
+ * 只设旋钮不设确认（真实运行被误设/残留）→ 第 7 项 fail-closed 判不通过并说明，绝不假绿。
+ * 正常使用两个都不要设置。
  */
 export const ACCEPTANCE_BROWSER_STUB_ENV = 'POO_E2E_PREFLIGHT_AB_STUB'
+export const ACCEPTANCE_BROWSER_STUB_ACK_ENV = 'POO_E2E_PREFLIGHT_AB_STUB_ACK'
 const stubbedAcceptanceBrowserProbe: Required<AcceptanceBrowserProbe> = {
   resolveBrowser: async () => ({ version: '159.0.8154.112-stub', binary: '/bin/echo' }),
   sweep: async () => ({ cleaned: 0, closed: 0, kept: 0 }),
@@ -867,9 +871,21 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
   )
 
   // ── 第 7 项：验收浏览器 Chrome for Testing（解析/巡检/只报不动，POO-547） ──
-  const stubbed = Boolean(process.env[ACCEPTANCE_BROWSER_STUB_ENV])
+  const stubEnvValue = process.env[ACCEPTANCE_BROWSER_STUB_ENV]
+  const stubAcked = process.env[ACCEPTANCE_BROWSER_STUB_ACK_ENV] === '1'
+  const stubbed = Boolean(stubEnvValue) && stubAcked
+  // 旋钮被设但缺确认变量：真实运行被误设/残留——fail-closed 判不通过，绝不假绿。
+  if (stubEnvValue && !stubAcked) {
+    logLine(log, `# ${ACCEPTANCE_BROWSER_STUB_ENV}=${stubEnvValue} 被设但缺 ${ACCEPTANCE_BROWSER_STUB_ACK_ENV}=1：真实运行不使用该旋钮，第 7 项判不通过`)
+    items.push({
+      id: 'acceptance-browser',
+      status: 'blocked',
+      detail: `测试旋钮 ${ACCEPTANCE_BROWSER_STUB_ENV} 被设为「${stubEnvValue}」但缺确认变量 ${ACCEPTANCE_BROWSER_STUB_ACK_ENV}=1——该旋钮只供测试配套使用，真实运行里出现说明环境被误设/残留；取消两个变量后重跑预检`,
+    })
+    return finish(items, log, options, startedAt, healMs, instanceRoot, worktree)
+  }
   if (stubbed) {
-    logLine(log, `# ${ACCEPTANCE_BROWSER_STUB_ENV} 已覆盖第 7 项探测：内置假探测（仅供测试驱动，正常使用不要设置）`)
+    logLine(log, `# ${ACCEPTANCE_BROWSER_STUB_ENV} + ${ACCEPTANCE_BROWSER_STUB_ACK_ENV} 已覆盖第 7 项探测：内置假探测（仅供测试驱动，正常使用不要设置）`)
   }
   const browserProbe: Required<AcceptanceBrowserProbe> = {
     ...(stubbed ? stubbedAcceptanceBrowserProbe : defaultAcceptanceBrowserProbe),
@@ -879,10 +895,12 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
   // 报错文本自带手动安装命令。
   let resolveDetail: string | null = null
   let resolvedVersion: string | null = null
+  let resolvedNote: string | undefined
   try {
     const resolved = await timedHeal(() => browserProbe.resolveBrowser())
     resolvedVersion = resolved.version
-    logLine(log, `# acceptance-browser resolved: ${resolved.version} (${resolved.binary})`)
+    resolvedNote = resolved.note
+    logLine(log, `# acceptance-browser resolved: ${resolved.version} (${resolved.binary})${resolved.note ? ` note: ${resolved.note}` : ''}`)
   } catch (error) {
     resolveDetail = error instanceof Error ? error.message : String(error)
     logLine(log, `# acceptance-browser resolve failed: ${resolveDetail.replaceAll('\n', ' | ')}`)
@@ -911,12 +929,13 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
     reminder = `；list-unmanaged 失败（${error instanceof Error ? error.message : String(error)}，非阻断）`
     logLine(log, `# acceptance-browser list-unmanaged failed: ${error instanceof Error ? error.name : String(error)}`)
   }
+  const notePart = resolvedNote ? `（${resolvedNote}）` : ''
   items.push(
     resolveDetail === null
       ? {
           id: 'acceptance-browser',
           status: 'pass',
-          detail: `Chrome for Testing 就绪（版本 ${resolvedVersion}）${sweepPart}${reminder}`,
+          detail: `Chrome for Testing 就绪（版本 ${resolvedVersion}）${notePart}${sweepPart}${reminder}`,
         }
       : {
           id: 'acceptance-browser',

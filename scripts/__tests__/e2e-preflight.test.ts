@@ -16,6 +16,7 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
+  ACCEPTANCE_BROWSER_STUB_ACK_ENV,
   ACCEPTANCE_BROWSER_STUB_ENV,
   defaultAcceptanceBrowserProbe,
   defaultRunner,
@@ -342,7 +343,7 @@ describe('POO-494 e2e-preflight', () => {
     const proc = spawnSync(
       'bun',
       [script, '--instance-root', instanceDir, '--worktree', realpathSync(worktree), '--log-dir', join(root, 'cache')],
-      { encoding: 'utf8', env: { ...process.env, [PRODUCTION_SHAPE_CMD_ENV]: 'exit 0', [ACCEPTANCE_BROWSER_STUB_ENV]: '1' } },
+      { encoding: 'utf8', env: { ...process.env, [PRODUCTION_SHAPE_CMD_ENV]: 'exit 0', [ACCEPTANCE_BROWSER_STUB_ENV]: '1', [ACCEPTANCE_BROWSER_STUB_ACK_ENV]: '1' } },
     )
     expect(proc.status).toBe(0)
     const lines = (proc.stdout ?? '').trim().split('\n')
@@ -806,7 +807,7 @@ describe('POO-494 e2e-preflight', () => {
     const proc = spawnSync(
       'bun',
       [script, '--instance-root', instanceDir, '--worktree', realpathSync(worktree), '--log-dir', join(root, 'cache')],
-      { encoding: 'utf8', env: { ...process.env, [PRODUCTION_SHAPE_CMD_ENV]: fakeShape, [ACCEPTANCE_BROWSER_STUB_ENV]: '1' } },
+      { encoding: 'utf8', env: { ...process.env, [PRODUCTION_SHAPE_CMD_ENV]: fakeShape, [ACCEPTANCE_BROWSER_STUB_ENV]: '1', [ACCEPTANCE_BROWSER_STUB_ACK_ENV]: '1' } },
     )
     expect(proc.status).toBe(0)
     const stdout = proc.stdout ?? ''
@@ -830,14 +831,18 @@ describe('POO-494 e2e-preflight', () => {
   })
 
   describe('POO-547 第 7 项 acceptance-browser 两态', () => {
-    it('解析成功（缓存可用）→ pass；detail 带版本、sweep 清理数与非受管提醒；不阻断起跑', async () => {
+    it('解析成功（缓存可用）→ pass；detail 带版本、沿用说明、sweep 清理数与非受管提醒；不阻断起跑', async () => {
       const root = tempRoot('ab-pass')
       const worktree = makeGreenWorktree(root)
       const report = await runPreflight({
         ...baseOptions(root, worktree, root),
         runner: stubRunner([], []),
         acceptanceBrowser: {
-          resolveBrowser: async () => ({ version: '159.0.8154.112', binary: '/bin/echo' }),
+          resolveBrowser: async () => ({
+            version: '159.0.8154.112',
+            binary: '/bin/echo',
+            note: '清单查询失败（网络不可达），沿用上次版本 159.0.8154.112',
+          }),
           sweep: async () => ({ cleaned: 2, closed: 1, kept: 3 }),
           listUnmanaged: async () => [{ pid: 201, port: 9222 }, { pid: 207, port: 9333 }],
         },
@@ -845,9 +850,32 @@ describe('POO-494 e2e-preflight', () => {
       const item = report.items.find((entry) => entry.id === 'acceptance-browser')
       expect(item?.status).toBe('pass')
       expect(item?.detail).toContain('159.0.8154.112')
+      expect(item?.detail).toContain('沿用上次版本 159.0.8154.112')
       expect(item?.detail).toContain('sweep 清理 3 条遗留（已不在 2、陈旧关闭 1）')
       expect(item?.detail).toContain('发现 2 个非入口启动的验收浏览器')
       expect(report.exitCode).toBe(0)
+    })
+
+    it('测试旋钮被设但缺 ACK 确认变量 → 第 7 项 fail-closed 判不通过（防真实运行被误设假绿）', async () => {
+      const root = tempRoot('ab-stub-guard')
+      const worktree = makeGreenWorktree(root)
+      const prevStub = process.env[ACCEPTANCE_BROWSER_STUB_ENV]
+      const prevAck = process.env[ACCEPTANCE_BROWSER_STUB_ACK_ENV]
+      process.env[ACCEPTANCE_BROWSER_STUB_ENV] = '1'
+      delete process.env[ACCEPTANCE_BROWSER_STUB_ACK_ENV]
+      try {
+        const report = await runPreflight({ ...baseOptions(root, worktree, root) })
+        const item = report.items.find((entry) => entry.id === 'acceptance-browser')
+        expect(item?.status).toBe('blocked')
+        expect(item?.detail).toContain(ACCEPTANCE_BROWSER_STUB_ACK_ENV)
+        expect(item?.detail).toContain('误设')
+        expect(report.exitCode).toBe(2)
+      } finally {
+        if (prevStub === undefined) delete process.env[ACCEPTANCE_BROWSER_STUB_ENV]
+        else process.env[ACCEPTANCE_BROWSER_STUB_ENV] = prevStub
+        if (prevAck === undefined) delete process.env[ACCEPTANCE_BROWSER_STUB_ACK_ENV]
+        else process.env[ACCEPTANCE_BROWSER_STUB_ACK_ENV] = prevAck
+      }
     })
 
     it('解析失败且无缓存 → blocked；detail 给手动安装指引与非受管提醒；起跑被拦', async () => {
