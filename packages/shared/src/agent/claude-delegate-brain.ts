@@ -42,11 +42,11 @@ import {
 export const DELEGATE_BRAIN_SDK_READ_TOOLS = ['Read', 'Grep', 'Glob'] as const;
 
 /**
- * maxTurns 兜底（Plan §3.2：Claude 通道 runDelegate 用 maxTurns 与
- * abortController 兜底）。真正的截止是协调器的 maxRunMs（默认 600s）；
- * 这个上限只防「模型无限工具循环」——一次正常的读搜 + 交回远用不到。
+ * POO-553（2026-12-26 用户裁定）：DELEGATE_BRAIN_MAX_TURNS=40 已撤——SDK
+ * query 调用不再传 maxTurns（脑子单次寿命与回合上限类限制完全取消）。
+ * 「模型无限工具循环」的风险由该裁定明示接受；真正的截止只剩显式取消
+ * （abortController，用户停止 / worker 终止）。
  */
-export const DELEGATE_BRAIN_MAX_TURNS = 40;
 
 /**
  * 脑子嵌套 query 的显式排除名单（belt-and-braces；结构性收窄靠

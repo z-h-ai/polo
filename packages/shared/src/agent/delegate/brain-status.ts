@@ -57,7 +57,8 @@ export function brainSelfReportedStatus(
 export interface BrainRunOutcomeFacts {
   /** 脑子循环的错误文本（无错误为空）。 */
   lastError: string;
-  /** 显式超时标志（通道自己的 maxRunMs 计时置位，不靠错误文本猜）。 */
+  /** 显式超时标志（POO-553 后通道自身不再有墙钟计时；保留给显式置位方，
+   *  如主进程编排层对核对脑子的 deadline 取消路径）。 */
   timedOut: boolean;
   /** 脑子最终文本（结论 + 出处序列化之前的原始产物）。 */
   resultText: string;
@@ -79,7 +80,6 @@ export interface BrainRunOutcomeStatus {
  */
 export function decideBrainRunOutcomeStatus(
   facts: BrainRunOutcomeFacts,
-  maxRunMs: number,
 ): BrainRunOutcomeStatus {
   const { lastError, timedOut, resultText } = facts;
   const failureCode = classifyBrainFailure(lastError, timedOut);
@@ -102,7 +102,7 @@ export function decideBrainRunOutcomeStatus(
       code: failureCode
         ?? (status === 'no_output' || status === 'partial' ? 'no_progress' : 'model_error'),
       message: lastError
-        || (timedOut ? `delegate exceeded ${maxRunMs} ms` : 'delegate produced no usable output'),
+        || (timedOut ? 'delegate exceeded its deadline' : 'delegate produced no usable output'),
     },
   };
 }

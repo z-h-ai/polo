@@ -13,9 +13,6 @@
  *
  * 编排内容（每次调用恰好一次核对，「每次停泊只跑一次核对」由 worker 的
  * 停泊点保证；「最多两轮」是两次独立的停泊/请求）：
- *  - 花费闸（FR-18）：核对保留一次——judgeBudgetGate 的 isPreDeliverCheck
- *    语义（已有花费仍在限内时放行）；连它也超了 → skipped_budget，内部
- *    记录「这次没核」，回复里不提。
  *  - 时限取小（plan §3.6，主进程是唯一同时知道两边实际值的地方）：
  *    min(DELEGATE_RUNTIME.preDeliverCheckRunMs, waitMs − 60_000)；不大于 0
  *    → skipped_no_time（记录原因，跳过核对）。
@@ -23,6 +20,10 @@
  *    白名单保证）、经会话的 delegate 协调器派发（kind 'pre_deliver_check'
  *    落内部记录）；超时 cancel 并按 timed_out 兜底（FR-24）。
  *  - 结论解析：从脑子的交回 conclusion 里容错取出 verdict JSON。
+ *
+ * POO-553（2026-12-26 用户裁定）：花费闸（FR-18 的核对保留一次/
+ * skipped_budget 路径）已随一轮花费闸一并撤销——核对脑子派发不再受任何
+ * 花费判定拦截；skipped_no_time（时限窗口不大于 0）保留。
  *
  * 本模块不做 I/O、不直调 sendEvent、不建会话（NP-21）；所有副作用
  * （派发、取消、记账、记录）由注入的 deps 承载。shared 的静态自检管
@@ -201,7 +202,7 @@ export function mapPreDeliverCheckVerdict(verdict: Record<string, unknown>): Pre
 /** 一次核对脑子的运行结论（调用方按触发点语义消费）。 */
 export type CheckBrainRun =
   | { kind: 'verdict'; verdict: Record<string, unknown>; status: DelegateStatus; durationMs: number }
-  | { kind: 'skipped'; skip: 'budget' | 'no_time'; message: string; durationMs: number }
+  | { kind: 'skipped'; skip: 'no_time'; message: string; durationMs: number }
   | { kind: 'error'; error: string; status?: DelegateStatus; durationMs: number };
 
 /** 派发通道（SessionManager 用会话的 delegate 协调器实现）。 */
@@ -214,24 +215,19 @@ export interface CheckBrainDispatchDeps {
   dispatch: (input: unknown, ctx: { sessionId: string; turnId: string; parentToolUseId: string; logKind: 'pre_deliver_check'; runId: string }) => Promise<DelegateToolResult>;
   /** 超时/中止时取消在途核对脑子（code 区分 run_timeout 与用户取消）。 */
   cancelRun: (runId: string, reason: string, code?: 'cancelled_by_user' | 'run_timeout') => void;
-  /**
-   * 花费闸的**活读**判定（建议 9）：coordinator.checkBudgetGate()——在途
-   * 计数在协调器内刷新后再判，不吃调用方快照。
-   */
-  checkBudgetGate: () => { allowed: true } | { allowed: false; message: string };
-  /** 跳过核对的内部记录（FR-18：「这次没核」）。 */
+  /** 跳过核对的内部记录（时限窗口不大于 0 →「这次没核」）。 */
   appendSkippedRecord: (entry: {
     runId: string;
     sessionId: string;
     turnId: string;
     parentToolUseId: string;
-    skip: 'budget' | 'no_time';
+    skip: 'no_time';
     startedAt: number;
   }) => void;
 }
 
 /**
- * 跑一次核对脑子：花费闸 → 时限取小 → 派发（把关档）→ 超时取消 →
+ * 跑一次核对脑子：时限取小 → 派发（把关档）→ 超时取消 →
  * 结论解析。`round` 只进点名理由（两轮上限由 worker 的停泊点强制）；
  * 最后一轮仍不过的 'failed' 记录由调用方在 appendVerdictRecord 里映射。
  */
@@ -249,22 +245,14 @@ export async function runPreDeliverCheckBrain(input: {
   const { deps } = input;
   const runId = `pre-deliver-check-${startedAt}-${Math.random().toString(36).slice(2, 8)}`;
 
-  // 1. 花费闸（FR-18：核对保留一次；连它也超了 → skipped_budget）。
-  // 建议 9：走 coordinator.checkBudgetGate() 的活读（在途计数先刷新）。
-  const budget = deps.checkBudgetGate();
-  if (!budget.allowed) {
-    deps.appendSkippedRecord({ runId, sessionId: deps.sessionId, turnId: deps.turnId, parentToolUseId: deps.parentToolUseId, skip: 'budget', startedAt });
-    return { kind: 'skipped', skip: 'budget', message: budget.message, durationMs: 0 };
-  }
-
-  // 2. 时限取小（plan §3.6）：不大于 0 → skipped_no_time。
+  // 1. 时限取小（plan §3.6）：不大于 0 → skipped_no_time。
   const timeout = resolveCheckBrainTimeoutMs(input.params, input.waitMs);
   if (!timeout.ok) {
     deps.appendSkippedRecord({ runId, sessionId: deps.sessionId, turnId: deps.turnId, parentToolUseId: deps.parentToolUseId, skip: 'no_time', startedAt });
     return { kind: 'skipped', skip: 'no_time', message: `check brain window is not positive (waitMs=${input.waitMs})`, durationMs: 0 };
   }
 
-  // 3. 派核对脑子（把关档；任务提示词由调用方按触发点组装好——用户原话
+  // 2. 派核对脑子（把关档；任务提示词由调用方按触发点组装好——用户原话
   // 与 verdict JSON 契约已在其中，建议 10：输出格式只在这**一层**说明）。
   const task = [
     input.task,
@@ -284,7 +272,7 @@ export async function runPreDeliverCheckBrain(input: {
     { sessionId: deps.sessionId, turnId: deps.turnId, parentToolUseId: deps.parentToolUseId, logKind: 'pre_deliver_check', runId },
   );
 
-  // 4. 超时兜底（FR-24 出场② 部分）：核对脑子最长 timeout.timeoutMs——
+  // 3. 超时兜底（FR-24 出场② 部分）：核对脑子最长 timeout.timeoutMs——
   // 必须 < worker 的等待期限（留 60 秒给材料组装与答复）。超时取消脑子
   // （交回 timed_out，落自查兜底），不拖垮这一轮。
   let timedOut = false;
@@ -322,12 +310,7 @@ export async function runPreDeliverCheckBrain(input: {
     return { kind: 'error', error: `pre-delivery check brain timed out after ${timeout.timeoutMs} ms`, status: 'timed_out', durationMs };
   }
   if (!result.ok) {
-    // 建议 9：派发后被权威闸（拿到槽位后的复判）拒绝 → 记 skipped_budget
-    // 而非 error——FR-18 的「这次没核」与前置闸同一词表。
-    if (result.error.code === 'budget_exceeded') {
-      deps.appendSkippedRecord({ runId, sessionId: deps.sessionId, turnId: deps.turnId, parentToolUseId: deps.parentToolUseId, skip: 'budget', startedAt });
-      return { kind: 'skipped', skip: 'budget', message: result.error.message, durationMs };
-    }
+    // POO-553：花费闸已撤——派发被拒只剩档位等结构性原因，按出错处理。
     return { kind: 'error', error: `check brain rejected: ${result.error.message} (${result.error.code})`, durationMs };
   }
   const run = result.result;
@@ -337,13 +320,13 @@ export async function runPreDeliverCheckBrain(input: {
     return { kind: 'error', error: run.failure?.message ?? `check brain reported ${run.status}`, status: run.status, durationMs };
   }
 
-  // 5. 结论解析：verdict JSON 在交回的 conclusion 里。
+  // 4. 结论解析：verdict JSON 在交回的 conclusion 里。
   const verdict = extractVerdictObject(run.conclusion);
   if (!verdict) {
     return { kind: 'error', error: 'check brain answer did not contain the required verdict JSON', status: run.status, durationMs };
   }
 
-  // 6. 原始 verdict 交调用方映射（建议 8：映射在 SessionManager 统一做——
+  // 5. 原始 verdict 交调用方映射（建议 8：映射在 SessionManager 统一做——
   // 校验失败的 verdict **不落话确记录**（旧行为：记录先写 not_passed、
   // worker 却拿到 ok:false），映射成功后由调用方写。orchestration 只负责
   // skip 行。

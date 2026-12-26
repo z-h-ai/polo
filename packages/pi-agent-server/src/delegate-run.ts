@@ -3,7 +3,7 @@
  *
  * 形态（Plan §3.1.2）：复用 ephemeral 会话的创建形态（PiSessionManager
  * .inMemory()、隔离 agentDir），差别有三点：只给自建的代理工具层；思考档位
- * 按信封解析而不是 HELPER_THINKING_LEVEL；可取消、有独立超时。
+ * 按信封解析而不是 HELPER_THINKING_LEVEL；可取消（POO-553：无墙钟超时）。
  *
  * 硬约束落实：
  * - H5：**自建工具层**，绝不复用 buildProxyTools()（它带主回合的截断闸、
@@ -101,7 +101,7 @@ export interface DelegateBrainHandle {
 
 /**
  * 一个脑子 = 一次 delegate_run。自包含：自建工具层、独立在途表、本地
- * subscribe、独立超时与取消。
+ * subscribe、独立取消。
  */
 export function startDelegateBrain(msg: DelegateRunMessage, deps: DelegateRunnerDeps, proxySpecs: readonly DelegateProxyToolSpec[]): DelegateBrainHandle {
   const pendingToolResponses = new Map<string, ToolResponseResolver>();
@@ -228,28 +228,22 @@ export function startDelegateBrain(msg: DelegateRunMessage, deps: DelegateRunner
         if (event.type === 'agent_end') completionResolve();
       });
 
-      // 独立超时（maxRunMs）：显式标志（不用 /abort/i 正则猜），超时按
-      // timed_out 交回。
-      let timedOut = false;
-      const timeoutTimer = setTimeout(() => {
-        if (cancelled) return;
-        timedOut = true;
-        try { void session.abort(); } catch { /* noop */ }
-      }, msg.request.maxRunMs);
-
+      // POO-553：worker 侧不再有墙钟超时定时器（原 maxRunMs timer）——
+      // 脑子跑到自然收场（交回 / 出错 / 取消 / worker 终止）。run_timeout
+      // 状态枚举保留：主进程编排层（核对脑子的 deadline）经 delegate_cancel
+      // 显式取消时，由主进程本地结算 timed_out。
       try {
         await session.prompt(msg.request.prompt);
         await completionPromise;
       } catch (error) {
         lastError = error instanceof Error ? error.message : String(error);
       } finally {
-        clearTimeout(timeoutTimer);
         unsub();
       }
       if (cancelled) {
         // 中 6（Plan r7 修订）：被取消的脑子回一条**只带用量、不带结论**的
         // delegate_result——协调器已本地结算 cancelled，这条经 agent 的迟到
-        // 路径进 recordLateResult 补记账（超时结算先 abort 的用量不丢）。
+        // 路径进 recordLateResult 补记账（取消结算先 abort 的用量不丢）。
         try { session.dispose(); } catch { /* noop */ }
         if (sawAnyUsage) {
           deps.send({
@@ -268,9 +262,10 @@ export function startDelegateBrain(msg: DelegateRunMessage, deps: DelegateRunner
       const usage = sawAnyUsage ? { ...usageTotals } : undefined;
       const model = modelActual ?? getModelActual?.();
 
-      // 状态判定（阻塞 5）：错误优先；显式超时标志；额度/策略错误单独映射
-      // （FR-10/FR-12）；文本只是最后的成功证据，绝不能盖过错误。
-      const failureCode = classifyBrainFailure(lastError, timedOut);
+      // 状态判定（阻塞 5）：错误优先；额度/策略错误单独映射（FR-10/FR-12）；
+      // 文本只是最后的成功证据，绝不能盖过错误。POO-553：本侧不再产生
+      // run_timeout（无墙钟定时器）。
+      const failureCode = classifyBrainFailure(lastError, false);
       const selfReported = lastError ? undefined : brainSelfReportedStatus(resultText);
       const status: DelegateResultMessage['result']['status'] = failureCode === 'run_timeout'
         ? 'timed_out'
@@ -292,7 +287,7 @@ export function startDelegateBrain(msg: DelegateRunMessage, deps: DelegateRunner
           ? {
               failure: {
                 code: failureCode ?? (status === 'no_output' ? 'no_progress' : status === 'partial' ? 'no_progress' : 'model_error'),
-                message: lastError || (timedOut ? `delegate exceeded ${msg.request.maxRunMs} ms` : `delegate produced no usable output`),
+                message: lastError || `delegate produced no usable output`,
               },
             }
           : {}),

@@ -49,7 +49,6 @@ import { resolveDelegateRuntimeParams } from './delegate/runtime-params.ts';
 import { classifyBrainFailure, decideBrainRunOutcomeStatus } from './delegate/brain-status.ts';
 import {
   DELEGATE_BRAIN_DISALLOWED_TOOLS,
-  DELEGATE_BRAIN_MAX_TURNS,
   DELEGATE_BRAIN_SDK_READ_TOOLS,
   createDelegateBrainProxyServer,
   guardDelegateBrainReadPath,
@@ -235,7 +234,7 @@ export function claudeDisallowedTools(allowDelegate: boolean): string[] {
     'Skill',
     // POO-535: on an armed turn the native subagent paths are off —
     // `delegate` is the only brain path (one coordinator, one whitelist,
-    // one budget gate).
+    // one record/settlement lane).
     ...(allowDelegate ? ['Task', 'Agent'] : []),
   ];
 }
@@ -243,7 +242,7 @@ export function claudeDisallowedTools(allowDelegate: boolean): string[] {
 /**
  * POO-535 (H2): the backend-executed session tools the Claude adapter lets
  * through PreToolUse — they run in-process via the SDK MCP server (the real
- * gates are the per-turn allowDelegate flag + the coordinator's tier/budget
+ * gates are the per-turn allowDelegate flag + the coordinator's tier
  * re-judgment). `delegate_intercept` joins call_llm/spawn_session: card 3
  * produced the pipeline entry, this decision is the Claude half of the
  * two-channel release (without it the delegate call is intercepted as an
@@ -263,8 +262,8 @@ export function isClaudeInProcessSessionToolIntercept(checkType: string): boolea
  * steer when it lands on one of the in-process session-tool intercepts.
  *
  * - `delegate` → `blockDelegateForSteer`: the user just redirected the turn;
- *   letting the brain run (up to maxRunMs) on superseded work and only then
- *   surfacing the steer wastes the budget, so THIS delegate call is blocked
+ *   letting the brain run on superseded work and only then surfacing the
+ *   steer wastes spend, so THIS delegate call is blocked
  *   with the steer text as the reason — the model pivots immediately (the
  *   same semantics as the ordinary allow-branch injection, one call earlier).
  * - `call_llm` / `spawn_session` → `allowWithSteerContext`: those calls are
@@ -4072,17 +4071,16 @@ This is a branched conversation. All prior messages in this conversation are par
   // POO-535 换脑·两通道一致 — 脑子执行（嵌套 query）
   //
   // 与 Pi 通道同一条主进程链路：SessionManager 在旗标武装的回合把
-  // delegate-coordinator 印到 BaseAgent.runDelegate（花费闸、记录、结算、
+  // delegate-coordinator 印到 BaseAgent.runDelegate（记录、结算、
   // B1 子活动接缝都在那一侧）；本类提供的是**脑子运行通道**
   // （sendDelegateRun，coordinator 的 runBrain 依赖按名查找）与工具代执行
   // 路由（executeDelegateProxyTool）。SDK 超时核实（2026-12-25，
   // @anthropic-ai/claude-agent-sdk 0.2.123）：进程内 SDK MCP 工具调用在
   // TS 侧无超时（handleControlRequest 原样 await）；子进程侧的
   // MCP_TOOL_TIMEOUT 默认 1e8 ms（≈27.8h，二进制常量 CF5=1e8），无实际
-  // 上限——sdk.d.ts 里 CLAUDE_CODE_STREAM_CLOSE_TIMEOUT 的 60s 注释在本
-  // 版本的二进制中不存在。因此 Claude 通道的 maxRunMs 直接沿用协调器
-  // 默认（600s），不需要「上限减余量」；若未来 SDK 版本恢复 60s 级别的
-  // 上限，这里需要重核并改取「上限减余量」。
+  // 上限。POO-553（2026-12-26 用户裁定）：本通道不再传 maxTurns、协调器
+  // 也不再设 maxRunMs 墙钟——脑子跑到自然收场或显式取消；若未来 SDK 版本
+  // 恢复 60s 级别的工具调用上限，需要重核并按「上限减余量」接回。
   // ============================================================
 
   /**
@@ -4116,10 +4114,10 @@ This is a branched conversation. All prior messages in this conversation are par
   /**
    * Run one brain to completion: a NESTED SDK `query()` with the
    * structurally narrowed toolset (read whitelist + data-source proxies),
-   * synchronous await, cancellable through the coordinator's abort signal,
-   * `maxTurns` as the loop backstop. The coordinator owns the run deadline
-   * (maxRunMs); this side carries NO extra timeout — the same contract as
-   * the Pi transport. NOTE (H7): a brain failure NEVER emits a generic
+   * synchronous await, cancellable through the coordinator's abort signal.
+   * POO-553: no maxTurns, no wall-clock deadline — the brain runs to its
+   * natural end or an explicit cancel (the same contract as the Pi
+   * transport). NOTE (H7): a brain failure NEVER emits a generic
    * `error` event — whatever happened is mapped onto the structured result.
    */
   sendDelegateRun(input: {
@@ -4228,9 +4226,8 @@ This is a branched conversation. All prior messages in this conversation are par
       const brainOptions: Options = {
         ...baseOptions,
         model: request.modelId,
-        // Loop backstop — the BINDING deadline is the coordinator's maxRunMs
-        // (abort via the signal above).
-        maxTurns: DELEGATE_BRAIN_MAX_TURNS,
+        // POO-553：不传 maxTurns（脑子回合上限已撤）——终止只经 abort
+        // controller（上方 signal 接线）。
         systemPrompt: request.systemPrompt,
         // 结构性收窄：显式工具数组（清单外对脑子不存在）＋显式排除名单
         // （Task/Agent、bash/写、主会话的会话域工具——M9 防回归）。
@@ -4298,7 +4295,7 @@ This is a branched conversation. All prior messages in this conversation are par
       // 专用消费循环（不复用 consumeLlmQueryMessages 的跨消息累加）：
       // 文本只取最后一条 assistant 消息（审查阻塞 3，Pi :207-209 同形）；
       // 用量按 assistant 消息逐条累加四类 token（审查阻塞 6，Pi :211-224
-      // 同形——跑满 maxRunMs 的脑子也完整计账）。
+      // 同形——跑到自然收场或被取消的脑子都完整计账）。
       for await (const message of this.delegateBrainQuery(request.prompt, brainOptions)) {
         if (message.type === 'assistant') {
           const m = (message as unknown as { message?: { content?: unknown; usage?: Record<string, unknown>; model?: unknown } }).message ?? {};
@@ -4375,7 +4372,6 @@ This is a branched conversation. All prior messages in this conversation are par
     // 成功证据）。
     const decision = decideBrainRunOutcomeStatus(
       { lastError: lastError || resultError, timedOut: false, resultText },
-      request.maxRunMs,
     );
     return {
       status: decision.status,

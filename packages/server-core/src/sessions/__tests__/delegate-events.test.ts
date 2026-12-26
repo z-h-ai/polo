@@ -136,7 +136,6 @@ describe('delegate 子活动经接缝落盘（B1 端到端）', () => {
       },
       executeBrainTool: async (logicalName: string) => ({ content: `executed:${logicalName}`, isError: false }),
       appendLog: () => { /* log covered elsewhere */ },
-      budget: { mainSpendSoFar: 0, delegateSpendSoFar: 0, delegateTokensSoFar: 0, inFlightCount: 0 },
     })
 
     // 父条目先落（生产中由 PiEventAdapter 承载 delegate 的 tool_start）。

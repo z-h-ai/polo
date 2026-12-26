@@ -239,10 +239,10 @@ export interface DelegateRunRequest {
   /** 解析后的具体型号（严格使用，不回退）。 */
   modelId: string;
   outputSchema?: Record<string, unknown>;
-  /** 单个脑子最长时长（毫秒）。 */
-  maxRunMs: number;
   /** 客户端为每轮生成的批次标识（网关私有头 X-Polo-Delegate-Batch）。 */
   batchId?: string;
+  // POO-553：原 maxRunMs（单脑墙钟上限）随四类硬限制撤销一并移除——worker
+  // 侧不再有墙钟定时器，交回状态枚举（timed_out/queue_timeout 等）保留。
 }
 
 /** 入站：主进程让 worker 起一个脑子。 */

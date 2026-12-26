@@ -37,7 +37,6 @@ import {
 } from '../claude-agent.ts';
 import {
   DELEGATE_BRAIN_DISALLOWED_TOOLS,
-  DELEGATE_BRAIN_MAX_TURNS,
   DELEGATE_BRAIN_SDK_READ_TOOLS,
   buildDelegateBrainProxyTools,
   guardDelegateBrainReadPath,
@@ -90,7 +89,6 @@ function runRequest(overrides: Partial<Record<string, unknown>> = {}): Record<st
       systemPrompt: 's',
       tier: 'gatekeeper',
       modelId: 'test-model',
-      maxRunMs: 600_000,
       batchId: 'batch-s-7',
     },
     parentToolUseId: 'tu-parent',
@@ -175,9 +173,11 @@ describe('POO-535: 脑子工具集只含白名单', () => {
     })).toEqual([]);
   });
 
-  it('maxTurns 兜底存在（真正的截止是协调器的 maxRunMs）', () => {
-    expect(DELEGATE_BRAIN_MAX_TURNS).toBeGreaterThan(1);
-    expect(DELEGATE_BRAIN_MAX_TURNS).toBeLessThan(1000);
+  it('POO-553：maxTurns 兜底已撤（模块不再导出 DELEGATE_BRAIN_MAX_TURNS）', async () => {
+    // 脑子回合上限完全取消，终止只剩显式取消；query 选项不得再出现
+    // maxTurns（由下方 runDelegateBrain 的选项断言钉）。
+    const brainModule = await import('../claude-delegate-brain.ts') as Record<string, unknown>;
+    expect('DELEGATE_BRAIN_MAX_TURNS' in brainModule).toBe(false);
   });
 
   it('代理工具的调用经 wiring 转发主进程，工具名带 H9 前缀', async () => {
@@ -279,7 +279,7 @@ describe('POO-535: sendDelegateRun（嵌套 query 的脑子执行）', () => {
     expect(headers).toContain('X-Polo-Model-Tier: gatekeeper');
     expect(headers).toContain('X-Polo-Delegate-Batch: batch-s-7');
 
-    // 白名单工具面（LS 幻影名已除名）＋ maxTurns 兜底＋显式排除名单。
+    // 白名单工具面（LS 幻影名已除名）＋显式排除名单；POO-553：无 maxTurns。
     const tools = capturedOptions!.tools as string[];
     expect(tools.filter((t) => (DELEGATE_BRAIN_SDK_READ_TOOLS as readonly string[]).includes(t))).toEqual([...DELEGATE_BRAIN_SDK_READ_TOOLS]);
     for (const tool of tools) {
@@ -288,7 +288,8 @@ describe('POO-535: sendDelegateRun（嵌套 query 的脑子执行）', () => {
       expect(isProxy || isRead).toBe(true);
     }
     expect(tools).toContain(`mcp__delegate_brain__${DELEGATE_PROXY_TOOL_PREFIX}project_context_search`);
-    expect(capturedOptions!.maxTurns).toBe(DELEGATE_BRAIN_MAX_TURNS);
+    // POO-553：SDK query 不再传 maxTurns（单次寿命/回合上限撤除）。
+    expect(capturedOptions!.maxTurns).toBeUndefined();
     const disallowed = capturedOptions!.disallowedTools as string[];
     expect(disallowed).toContain('Task');
     expect(disallowed).toContain('Agent');
@@ -353,7 +354,7 @@ describe('POO-535: sendDelegateRun（嵌套 query 的脑子执行）', () => {
     expect(brainController!.signal.aborted).toBe(true);
     const outcome = await promise;
     expect(outcome.status).toBe('cancelled');
-    // 阻塞 6：跑满 600s 被取消的脑子用量照常计账。
+    // 阻塞 6：跑满时限才被取消的脑子用量照常计账。
     expect(outcome.usage).toEqual({
       inputTokens: 40,
       outputTokens: 6,
@@ -694,24 +695,23 @@ describe('POO-535: 交回状态位与 Pi 同词表（host-llm-contract 同源）
   });
 
   it('判定优先级与 Pi worker 同形：错误优先、显式超时次之、文本只是成功证据', () => {
-    expect(decideBrainRunOutcomeStatus({ lastError: '', timedOut: false, resultText: 'done' }, 600_000))
+    expect(decideBrainRunOutcomeStatus({ lastError: '', timedOut: false, resultText: 'done' }))
       .toEqual({ status: 'completed' });
     expect(decideBrainRunOutcomeStatus(
       { lastError: '', timedOut: false, resultText: '{"status":"partial","progress":{"done":1,"total":3}}' },
-      600_000,
     ).status).toBe('partial');
-    const noOutput = decideBrainRunOutcomeStatus({ lastError: '', timedOut: false, resultText: '   ' }, 600_000);
+    const noOutput = decideBrainRunOutcomeStatus({ lastError: '', timedOut: false, resultText: '   ' });
     expect(noOutput.status).toBe('no_output');
     expect(noOutput.failure?.code).toBe('no_progress');
-    const failed = decideBrainRunOutcomeStatus({ lastError: 'HTTP 402 insufficient credit', timedOut: false, resultText: '看起来完成了' }, 600_000);
+    const failed = decideBrainRunOutcomeStatus({ lastError: 'HTTP 402 insufficient credit', timedOut: false, resultText: '看起来完成了' });
     expect(failed.status).toBe('failed');
     expect(failed.failure?.code).toBe('insufficient_credit');
-    const policy = decideBrainRunOutcomeStatus({ lastError: 'request rejected by content filter', timedOut: false, resultText: '' }, 600_000);
+    const policy = decideBrainRunOutcomeStatus({ lastError: 'request rejected by content filter', timedOut: false, resultText: '' });
     expect(policy.failure?.code).toBe('policy_blocked');
-    const timedOut = decideBrainRunOutcomeStatus({ lastError: '', timedOut: true, resultText: '' }, 600_000);
+    const timedOut = decideBrainRunOutcomeStatus({ lastError: '', timedOut: true, resultText: '' });
     expect(timedOut.status).toBe('timed_out');
     expect(timedOut.failure?.code).toBe('run_timeout');
-    const notCredit = decideBrainRunOutcomeStatus({ lastError: 'timed out after 4021ms', timedOut: false, resultText: '' }, 600_000);
+    const notCredit = decideBrainRunOutcomeStatus({ lastError: 'timed out after 4021ms', timedOut: false, resultText: '' });
     expect(notCredit.status).toBe('failed');
     expect(notCredit.failure?.code).toBe('model_error');
   });

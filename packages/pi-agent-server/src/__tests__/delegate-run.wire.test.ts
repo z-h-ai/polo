@@ -203,7 +203,6 @@ const delegateRunMessage = (overrides: Record<string, unknown> = {}) => {
       systemPrompt: 'You are a one-shot research brain.',
       tier: 'runner',
       modelId: 'delegate-brain-model',
-      maxRunMs: 30_000,
       batchId: 'batch-wire-1',
       ...requestOverrides,
     },
@@ -478,7 +477,7 @@ test('W-FR24: POLO_TURN_RUNTIME_PARAMS compresses watchdogs to seconds; a real m
           delegateReq = io.outbound.find(m => m.type === 'tool_execute_request' && /delegate/.test(String(m.toolName))) ?? null
           if (delegateReq) {
             brainId = `delegate-fr24-${Date.now()}`
-            io.send({ type: 'delegate_run', id: brainId, parentToolUseId: delegateReq.toolCallId ?? 'pt', canonicalTurnId: delegateReq.canonicalTurnId, request: { prompt: 'slow', systemPrompt: 'b', tier: 'runner', modelId: 'delegate-brain-model', maxRunMs: 25_000, batchId: 'b-fr24' } })
+            io.send({ type: 'delegate_run', id: brainId, parentToolUseId: delegateReq.toolCallId ?? 'pt', canonicalTurnId: delegateReq.canonicalTurnId, request: { prompt: 'slow', systemPrompt: 'b', tier: 'runner', modelId: 'delegate-brain-model', batchId: 'b-fr24' } })
           }
         } else {
           const brainTool = io.outbound.find(m => m.type === 'delegate_tool_request' && m.delegateId === brainId)
@@ -517,8 +516,8 @@ test('W-PARALLEL: multiple delegate_run messages in flight reach the main proces
   await withDelegateWorker({
     upstream: () => new Response(sseStop(JSON.stringify({ status: 'completed', progress: { done: 1, total: 1 }, conclusion: 'ok', evidence: [], uncertain: [] })), { status: 200, headers: { 'content-type': 'text/event-stream' } }),
   }, async io => {
-    io.send(delegateRunMessage({ id: 'delegate-p1', request: { prompt: 'p1', systemPrompt: 'b', tier: 'runner', modelId: 'delegate-brain-model', maxRunMs: 30_000, batchId: 'b1' } }))
-    io.send(delegateRunMessage({ id: 'delegate-p2', request: { prompt: 'p2', systemPrompt: 'b', tier: 'gatekeeper', modelId: 'delegate-brain-model', maxRunMs: 30_000, batchId: 'b2' } }))
+    io.send(delegateRunMessage({ id: 'delegate-p1', request: { prompt: 'p1', systemPrompt: 'b', tier: 'runner', modelId: 'delegate-brain-model', batchId: 'b1' } }))
+    io.send(delegateRunMessage({ id: 'delegate-p2', request: { prompt: 'p2', systemPrompt: 'b', tier: 'gatekeeper', modelId: 'delegate-brain-model', batchId: 'b2' } }))
     const r1 = await io.waitFor(m => m.type === 'delegate_result' && m.id === 'delegate-p1', 30_000)
     const r2 = await io.waitFor(m => m.type === 'delegate_result' && m.id === 'delegate-p2', 30_000)
     expect(r1.result.status).toBe('completed')
