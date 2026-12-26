@@ -309,6 +309,8 @@ import { evaluateAutoLabels } from '@polo-ai/shared/labels/auto'
 import { listLabels, listLabelsFlat, loadLabelConfig } from '@polo-ai/shared/labels/storage'
 import { extractLabelId, parseLabelEntry, resolveSessionLabels, resolveTriggerLabel } from '@polo-ai/shared/labels'
 import { ensureLabelsExist } from '@polo-ai/shared/labels/crud'
+// POO-523: one-time repair of pre-POO-510 empty label ids (non-English names).
+import { repairLegacyLabelIds } from '@polo-ai/shared/labels/repair'
 import { loadStatusConfig, listStatuses } from '@polo-ai/shared/statuses/storage'
 import { getStatusDisplayName, resolveTriggerStatus } from '@polo-ai/shared/statuses/resolve'
 import { AutomationSystem, createPromptHistoryEntry, appendAutomationHistoryEntry, type AutomationSystemMetadataSnapshot } from '@polo-ai/shared/automations'
@@ -6495,6 +6497,39 @@ export class SessionManager implements ISessionManager {
           }
         } catch (error) {
           sessionLog.warn('[POO-363] Workspace permission-mode default migration errored; continuing startup:', error)
+        }
+
+        // POO-523: one-time per-workspace repair of pre-POO-510 EMPTY label
+        // ids (non-English label names got id '' under the slug-only rule).
+        // Must run BEFORE session restore below so every downstream reader
+        // (session headers, automations, RPC) sees the renamed id, and it
+        // covers BOTH session stores — the personal {workspace}/sessions/
+        // root and every {workspace}/project-sessions/{projectId}/sessions/
+        // store (the omission of the latter is what sank the POO-510 hot
+        // fix). Best-effort like the POO-363 migration: a workspace that
+        // cannot be repaired is logged and retried next boot, never blocks
+        // startup. Idempotent — a workspace without empty ids is zero-write.
+        try {
+          for (const workspace of this.getRuntimeWorkspaces()) {
+            try {
+              const repair = repairLegacyLabelIds(workspace.rootPath)
+              if (repair.repaired > 0) {
+                sessionLog.info(`[POO-523] Repaired empty label id in ${workspace.id} (${repair.sessionsUpdated} session(s) rewritten)`)
+              }
+              if (!repair.ok && repair.failedSessionPath) {
+                // Rollback is best-effort: sessions whose rollback write failed
+                // even after a retry still carry the NEW id — surface each one.
+                for (const path of repair.rollbackFailed ?? []) {
+                  sessionLog.warn(`[POO-523] Empty label id repair rollback write failed in ${workspace.id}: ${path} keeps the new id (config not saved; will retry next boot)`)
+                }
+                sessionLog.warn(`[POO-523] Empty label id repair rolled back for ${workspace.id} (session write failed: ${repair.failedSessionPath}${repair.rollbackFailed?.length ? `; rollback failed for ${repair.rollbackFailed.length} session(s)` : ''}); will retry next boot`)
+              }
+            } catch (error) {
+              sessionLog.warn(`[POO-523] Empty label id repair failed for ${workspace.id}; will retry next boot:`, error)
+            }
+          }
+        } catch (error) {
+          sessionLog.warn('[POO-523] Empty label id repair errored; continuing startup:', error)
         }
       }
 
