@@ -103,17 +103,24 @@ mock.module('@/lib/project-archive', () => ({
   // The probe AND the archived fetch both key on this flag: true = the
   // backend serves the slice and the archived partition carries one manager
   // row (enough for the page/permission assertions); false = C-02 hidden.
+  // POO-537 追修: the fetch answers the tri-state read (`ok` rows vs the
+  // definitive `not-served` verdict — a `failed` UNKNOWN partition would
+  // keep reconciliation conservative, which these page/permission assertions
+  // never exercise).
   probeProjectArchiveCapability: async () => probeResultForTest,
   fetchArchivedProjects: async () => probeResultForTest
-    ? [{
-        id: 'pj-arch-mgr',
-        name: '已归档管理卡',
-        role: 'manager' as const,
-        organizationEnterpriseId: ORG_ENTERPRISE_ID,
-        organizationProductSpaceId: CURRENT_ORG_ID,
-        archivedAt: '2026-12-24T00:00:00.000Z',
-      }]
-    : null,
+    ? {
+        kind: 'ok' as const,
+        rows: [{
+          id: 'pj-arch-mgr',
+          name: '已归档管理卡',
+          role: 'manager' as const,
+          organizationEnterpriseId: ORG_ENTERPRISE_ID,
+          organizationProductSpaceId: CURRENT_ORG_ID,
+          archivedAt: '2026-12-24T00:00:00.000Z',
+        }],
+      }
+    : { kind: 'not-served' as const },
   requestProjectArchive: (...args: unknown[]) => archiveRpcSpy(...(args as [])),
   requestProjectUnarchive: (...args: unknown[]) => unarchiveRpcSpy(...(args as [])),
 }))

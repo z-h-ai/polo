@@ -208,20 +208,46 @@ export async function probeProjectArchiveCapability(
   }
 }
 
+/** The archived read's three-way outcome (POO-537 追修, E2E Bug2/3 — the
+ * reconciliation freshness gate needs to know WHY a read produced no rows):
+ * - `ok`         — the backend serves the slice and the read landed; `rows`
+ *                  is the honest archived partition (newest archive first).
+ * - `not-served` — the DEFINITIVE C-02 verdict: the backend has no archive
+ *                  slice (frozen r1/r2 shape, absent bridge). The archived
+ *                  partition is provably EMPTY — reconciliation may treat
+ *                  「不在已归档清单」 as a fact.
+ * - `failed`     — a transport failure over a (potentially) SERVING backend:
+ *                  the partition is UNKNOWN. Reconciliation must NOT close an
+ *                  unlisted live tab on an unknown partition (A-08: 不关活页签)
+ *                  — the next reload retries. */
+export type ArchivedProjectsRead =
+  | { kind: 'ok'; rows: ArchivedProjectRow[] }
+  | { kind: 'not-served' }
+  | { kind: 'failed' }
+
 /**
  * The archived rows for one scope: normalized directory entries (newest
  * archive first — the backend's order, and normalizeArchivedRow preserves
- * it). Null = the backend does not serve the slice (the C-02 probe failed)
- * — callers render the archived partition as empty and keep the header link
- * hidden. A call failure (transport blip over a SERVING backend) also reads
- * null; the next reload retries.
+ * them). See {@link ArchivedProjectsRead} for the three outcomes; UI callers
+ * render `ok` rows and keep the archived entries hidden on both other kinds
+ * (the next reload retries a `failed` read, and a later-served slice lights
+ * the entries up on the next mount).
  */
 export async function fetchArchivedProjects(
   scope: ProjectArchiveScopeInput,
-): Promise<ArchivedProjectRow[] | null> {
-  if (!(await probeProjectArchiveCapability(scope))) return null
+): Promise<ArchivedProjectsRead> {
+  const key = `${scope.accountId}:${scope.productSpaceId}`
   const bridge = archiveBridge('pmListArchivedProjects')
-  if (!bridge) return null
+  if (!bridge) {
+    archiveCapabilityByScope.set(key, false)
+    return { kind: 'not-served' }
+  }
+  if (!(await probeProjectArchiveCapability(scope))) {
+    // `false` is definitive ONLY when the probe SET the verdict (a frozen
+    // r1/r2 body); an unset cache means the probe itself transported-failed —
+    // the partition is unknown, never provably empty (A-08 fail-safe).
+    return archiveCapabilityByScope.get(key) === false ? { kind: 'not-served' } : { kind: 'failed' }
+  }
   try {
     // Same full-scope discipline as the probe: an ENTERPRISE scope must ride
     // the organization id or the pm R2 union parses it as the PERSONAL branch
@@ -238,9 +264,9 @@ export async function fetchArchivedProjects(
       const entry = normalizeArchivedRow(row, scope.productSpaceId)
       if (entry) normalized.push(entry)
     }
-    return normalized
+    return { kind: 'ok', rows: normalized }
   } catch {
-    return null
+    return { kind: 'failed' }
   }
 }
 

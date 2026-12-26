@@ -70,6 +70,16 @@ export function reconcileProjectTabRemovals(input: {
   archivedProjects?: ReadonlyArray<{ id: string; archivedAt?: string }>
   /** The full open-tab list (the atom, not the space-visible projection). */
   openTabs: ReadonlyArray<TabInstance>
+  /** POO-537 追修 (E2E Bug3, A-08 硬要求「不关活页签」): keep-first for tabs
+   * whose project sits in NEITHER list. When the archived partition is not
+   * proven fresh for THIS read (its re-read still in flight, or its last read
+   * failed), a project missing from both lists may be JUST-ARCHIVED — the r4
+   * default list already dropped the row while the stale archived partition
+   * doesn't hold it yet, and closing on that unproven pair is exactly the
+   * j1-16 race. Callers pass true to keep those tabs (the fresh partition's
+   * follow-up reconcile decides later); the default (false) is the
+   * proven-pair semantics every pre-existing caller keeps. */
+  keepUnlistedProjectTabs?: boolean
 }): ProjectTabRemoval[] {
   const visible = new Set(input.visibleProjects.map(project => project.id))
   for (const archived of input.archivedProjects ?? []) visible.add(archived.id)
@@ -78,6 +88,7 @@ export function reconcileProjectTabRemovals(input: {
   for (const tab of input.openTabs) {
     if (tab.type !== 'project' || !tab.project?.projectId) continue
     if (visible.has(tab.project.projectId)) continue
+    if (input.keepUnlistedProjectTabs === true) continue
     if (seen.has(tab.project.projectId)) continue
     seen.add(tab.project.projectId)
     const tabTitle = tab.title
@@ -134,12 +145,17 @@ export function reconcileOpenProjectTabs(
     archivedProjects?: ReadonlyArray<{ id: string; archivedAt: string }>
     /** The workspace scope for the per-project last-selected cleanup. */
     workspaceId?: string | null
+    /** POO-537 追修 (E2E Bug3): keep-first for unproven pairs — see
+     * reconcileProjectTabRemovals. The fresh partition's follow-up reconcile
+     * (the archived read's settle) runs with this OFF and owns the close. */
+    keepUnlistedProjectTabs?: boolean
   },
 ): ProjectTabRemoval[] {
   const removals = reconcileProjectTabRemovals({
     visibleProjects: input.visibleProjects,
     archivedProjects: input.archivedProjects,
     openTabs: store.get<ReadonlyArray<TabInstance>>(openTabsAtom),
+    keepUnlistedProjectTabs: input.keepUnlistedProjectTabs,
   })
   for (const removal of removals) {
     // The ACTIVE project tab closes too — closeTabAtom returns Home for it

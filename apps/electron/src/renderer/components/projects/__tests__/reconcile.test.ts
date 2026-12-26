@@ -329,4 +329,90 @@ describe('POO-537 — archived tabs survive reconciliation and wear the badge (A
     })
     expect(JSON.stringify(store.get(openTabsAtom))).toBe(before)
   })
+
+  // ── POO-537 追修 (E2E Bug3, A-08 硬要求「不关活页签」): the archive-write
+  // re-read race, both branches. The archive action bumps BOTH surfaces; the
+  // default list lands first and pairs with the partition read that is still
+  // in flight (branch「后到」) — the just-archived project sits in NEITHER
+  // list and the pre-fix reconcile closed its live tab (j1-16). The fix:
+  // keep-first while the partition is unproven; the partition's settle runs
+  // the follow-up reconcile over the fresh pair (branch「先到」的配对结果). ──
+
+  it('race branch「后到」: an unproven partition keeps the just-archived live tab (no toast), and the fresh partition settle badges it', () => {
+    const store = createStore()
+    store.set(openTabsAtom, [projectTab('pj-just-archived')])
+    // The directory read landed while the archived re-read was still in
+    // flight: the stale partition holds nothing, the caller passes the
+    // keep-first flag (pending ∨ unproven).
+    const removals = reconcileOpenProjectTabs(store, {
+      visibleProjects: [{ id: 'pj-other', archivedAt: null }] as ReadonlyArray<{ id: string; archivedAt?: string | null }>,
+      archivedProjects: [],
+      workspaceId: 'ws-x',
+      keepUnlistedProjectTabs: true,
+    })
+    expect(removals).toEqual([])
+    expect(toastErrors).toEqual([])
+    expect(store.get(openTabsAtom).some(tab => tab.id === projectTabId('pj-just-archived'))).toBe(true)
+    // The partition's settle landed (fresh ok rows): the follow-up reconcile
+    // over the fresh pair flips the badge — the tab never closed.
+    reconcileOpenProjectTabs(store, {
+      visibleProjects: [{ id: 'pj-other', archivedAt: null }] as ReadonlyArray<{ id: string; archivedAt?: string | null }>,
+      archivedProjects: [{ id: 'pj-just-archived', archivedAt: '2026-12-24T00:00:00Z' }],
+      workspaceId: 'ws-x',
+    })
+    const tab = store.get(openTabsAtom).find(t => t.id === projectTabId('pj-just-archived'))
+    expect(tab?.project?.archivedAt).toBe('2026-12-24T00:00:00Z')
+    expect(toastErrors).toEqual([])
+  })
+
+  it('race branch「先到」: a fresh partition lets the directory reconcile keep-and-badge in ONE pass', () => {
+    const store = createStore()
+    store.set(openTabsAtom, [projectTab('pj-just-archived')])
+    // The partition settled BEFORE the directory read: its settle-time rows
+    // ride the reconcile directly, no keep-first needed.
+    const removals = reconcileOpenProjectTabs(store, {
+      visibleProjects: [{ id: 'pj-other', archivedAt: null }] as ReadonlyArray<{ id: string; archivedAt?: string | null }>,
+      archivedProjects: [{ id: 'pj-just-archived', archivedAt: '2026-12-24T00:00:00Z' }],
+      workspaceId: 'ws-x',
+    })
+    expect(removals).toEqual([])
+    const tab = store.get(openTabsAtom).find(t => t.id === projectTabId('pj-just-archived'))
+    expect(tab?.project?.archivedAt).toBe('2026-12-24T00:00:00Z')
+    expect(toastErrors).toEqual([])
+  })
+
+  it('keep-first is scoped to the UNPROVEN pass only: a genuinely deleted project closes on the fresh pair', () => {
+    const store = createStore()
+    store.set(openTabsAtom, [projectTab('pj-deleted')])
+    // The unproven pass keeps it (indistinguishable from just-archived).
+    reconcileOpenProjectTabs(store, {
+      visibleProjects: [{ id: 'pj-other', archivedAt: null }] as ReadonlyArray<{ id: string; archivedAt?: string | null }>,
+      archivedProjects: [],
+      workspaceId: 'ws-x',
+      keepUnlistedProjectTabs: true,
+    })
+    expect(store.get(openTabsAtom).some(tab => tab.id === projectTabId('pj-deleted'))).toBe(true)
+    expect(toastErrors).toEqual([])
+    // The fresh partition (the project is in NEITHER list) proves the loss —
+    // the follow-up reconcile closes it with the same copy as before the fix.
+    const removals = reconcileOpenProjectTabs(store, {
+      visibleProjects: [{ id: 'pj-other', archivedAt: null }] as ReadonlyArray<{ id: string; archivedAt?: string | null }>,
+      archivedProjects: [],
+      workspaceId: 'ws-x',
+    })
+    expect(removals.map(r => r.projectId)).toEqual(['pj-deleted'])
+    expect(store.get(openTabsAtom).some(tab => tab.id === projectTabId('pj-deleted'))).toBe(false)
+    expect(toastErrors).toHaveLength(1)
+    expect(toastErrors[0]).toContain('项目 pj-deleted')
+  })
+
+  it('the pure resolver honors keepUnlistedProjectTabs: nothing unlisted closes while the flag is on', () => {
+    const removals = reconcileProjectTabRemovals({
+      visibleProjects: [{ id: 'pj-live' }],
+      archivedProjects: [],
+      openTabs: [projectTab('pj-just-archived'), projectTab('pj-deleted')],
+      keepUnlistedProjectTabs: true,
+    })
+    expect(removals).toEqual([])
+  })
 })

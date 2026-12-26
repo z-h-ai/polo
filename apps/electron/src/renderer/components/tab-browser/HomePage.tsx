@@ -930,6 +930,9 @@ export function HomePage({ onEnterProject }: {
   // empty `[]`) keeps it under the stale banner; the version-unsupported face
   // and a failure with no cached/verified truth keep the explicit error faces.
   useEffect(() => {
+    // POO-537 追修 (E2E Bug3): the fix-up pairing is PER SCOPE — a scope
+    // switch invalidates whatever the previous scope's read reconciled with.
+    lastReconciledVisibleRowsRef.current = null
     if (!projectsOrgScope) {
       projectsRefreshInFlightRef.current = null
       setProjectsRefreshing(false)
@@ -1016,6 +1019,15 @@ export function HomePage({ onEnterProject }: {
         // every open project tab the list no longer carries closes here with
         // one toast (deleted or no-longer-a-member; not distinguished). A
         // failed read never reaches this, so a network blip cannot strip tabs.
+        // POO-537 追修 (E2E Bug3): record the rows this reconcile pairs with —
+        // the archived partition's settle runs the follow-up reconcile over
+        // them (the freshness gate's event-shaped half). And the close votes
+        // stay CONSERVATIVE while the archived partition cannot prove absence:
+        // a re-read in flight (every archive/restore write bumps it), or a
+        // failed/unproven partition, means a project missing from BOTH lists
+        // may be just-archived — keep its tab (A-08 不关活页签); the fresh
+        // partition's settle owns the real close/badge decision.
+        lastReconciledVisibleRowsRef.current = response.projects
         reconcileOpenProjectTabs(jotaiStore, {
           visibleProjects: response.projects,
           // POO-537 (A-08): the archived partition rides the SAME read — an
@@ -1023,6 +1035,7 @@ export function HomePage({ onEnterProject }: {
           // r4 default list's exclusion; it stays usable with the badge.
           archivedProjects: latestArchivedRowsRef.current,
           workspaceId: appShellForReconcile?.activeWorkspaceId ?? null,
+          keepUnlistedProjectTabs: archivedReadPendingRef.current || !archivedPartitionProvenRef.current,
         })
         return { kind: 'ok', entries }
       } catch (error) {
@@ -1157,16 +1170,32 @@ export function HomePage({ onEnterProject }: {
   const [archivedRows, setArchivedRows] = useState<ArchivedProjectRow[]>([])
   const [archivedReloadTick, setArchivedReloadTick] = useState(0)
   const reloadArchived = useCallback(() => setArchivedReloadTick(tick => tick + 1), [])
-  // The render-current archived partition, readable from long-lived closures
-  // (the directory read's reconcile below always sees the LATEST rows —
-  // HOME5-A-08's badge flip rides the next successful read, never a stale
-  // capture).
+  // POO-537 追修 (E2E Bug2/3, HOME5-A-08 硬要求「不关活页签」): the archived
+  // partition state the directory read's reconcile pairs with, kept in refs
+  // written at SETTLE time. The former render-time assignment lagged the wire
+  // by a commit: right after an archive write both surfaces re-read, the
+  // default list landed first, paired with the STALE partition, found the
+  // just-archived project in NEITHER list and closed its live tab (j1-16) —
+  // and the badge never came while the user stayed inside the project (j1b-3).
   const latestArchivedRowsRef = useRef<ArchivedProjectRow[]>([])
-  latestArchivedRowsRef.current = archivedRows
+  // `proven` = the ref rows came from a settled ok/not-served read — only a
+  // proven partition may vote 「不在已归档清单」 in a close decision.
+  // `pending` = a re-read is in flight (every archive/restore write bumps the
+  // tick) — its settle owns the follow-up reconcile.
+  const archivedPartitionProvenRef = useRef(false)
+  const archivedReadPendingRef = useRef(false)
+  // The default-list rows the LAST directory reconcile ran with — the fresh
+  // partition's settle pairs with them (「两份清单都是本次动作后的新数据」,
+  // event-shaped: whichever read lands last reconciles over the fresh pair).
+  // Null = no directory read has reconciled this scope yet.
+  const lastReconciledVisibleRowsRef = useRef<ReadonlyArray<{ id: string; archivedAt?: string | null }> | null>(null)
   useEffect(() => {
     if (!projectsOrgScope || !projectsAccountId) {
       setArchiveAvailable(false)
       setArchivedRows([])
+      latestArchivedRowsRef.current = []
+      archivedPartitionProvenRef.current = false
+      archivedReadPendingRef.current = false
       return
     }
     let cancelled = false
@@ -1177,14 +1206,42 @@ export function HomePage({ onEnterProject }: {
         ? { organizationEnterpriseId: projectsOrgScope.organizationEnterpriseId }
         : {}),
     }
+    archivedReadPendingRef.current = true
     void (async () => {
-      const rows = await fetchArchivedProjects(scope)
+      const read = await fetchArchivedProjects(scope)
       if (cancelled) return
-      // Null = not served (or the read failed over a serving backend): the
-      // honest archived partition is EMPTY and the entries stay hidden; the
-      // next reload/mount retries.
-      setArchiveAvailable(rows !== null)
-      setArchivedRows(rows ?? [])
+      archivedReadPendingRef.current = false
+      if (read.kind === 'ok') {
+        setArchiveAvailable(true)
+        setArchivedRows(read.rows)
+        latestArchivedRowsRef.current = read.rows
+        archivedPartitionProvenRef.current = true
+      } else {
+        // not-served = the honest partition is provably EMPTY (a backend
+        // without the slice — entries stay hidden); failed = UNKNOWN — same
+        // hidden/empty UI, but the partition stays UNPROVEN so no close
+        // decision may lean on it (A-08 fail-safe). The next reload/mount
+        // retries a failed read.
+        setArchiveAvailable(false)
+        setArchivedRows([])
+        latestArchivedRowsRef.current = []
+        archivedPartitionProvenRef.current = read.kind === 'not-served'
+      }
+      // The freshness gate's second half (E2E Bug3): when this fresh
+      // partition lands AFTER the directory read it must pair with, run the
+      // reconcile ONCE over the fresh pair — the just-archived project's kept
+      // tab gets its「已归档」badge here, and a project the stale partition
+      // wrongly masked closes here with the same copy. A failed read proves
+      // nothing and reconciles nothing. Idempotent: over unchanged state the
+      // reconcile finds nothing.
+      const visibleRows = lastReconciledVisibleRowsRef.current
+      if (read.kind !== 'failed' && visibleRows !== null) {
+        reconcileOpenProjectTabs(jotaiStore, {
+          visibleProjects: visibleRows,
+          archivedProjects: latestArchivedRowsRef.current,
+          workspaceId: appShellForReconcile?.activeWorkspaceId ?? null,
+        })
+      }
     })()
     return () => { cancelled = true }
   }, [projectsAccountId, projectsOrgScope, archivedReloadTick])
@@ -1476,6 +1533,13 @@ export function HomePage({ onEnterProject }: {
           // and the settings view falls back to its read-only posture.
           ...(targetRow.fileEditPolicy !== undefined
             ? { fileEditPolicy: targetRow.fileEditPolicy }
+            : {}),
+          // POO-537 追修 (E2E Bug2): the archive stamp rides the entry too —
+          // without it a tab opened from the 已归档项目 page (or any entry
+          // whose row carries the stamp) lost the「已归档」badge (j1b-3).
+          // Absent = unarchived, exactly like the tab payload's own rule.
+          ...(targetRow.archivedAt !== undefined
+            ? { archivedAt: targetRow.archivedAt }
             : {}),
           myRole: targetRow.role,
         },
