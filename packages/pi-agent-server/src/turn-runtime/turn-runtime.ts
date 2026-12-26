@@ -732,18 +732,30 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
    * body deltas flow through untouched (H1).
    */
   function preDeliverHoldCandidate(message: Record<string, unknown>): boolean {
-    if (!TURN_RUNTIME_FLAGS.preDeliverCheck) return false;
+    // F2'' 定位诊断（POO_TURN_RUNTIME_DEBUG 下可见）：逐条件记录未布防原因。
+    const diag = (why: string) => { debug(`pre-deliver hold gate: NOT armed — ${why}`); return false; };
+    if (!TURN_RUNTIME_FLAGS.preDeliverCheck) return diag('flag preDeliverCheck off');
     // 阻塞 5: the parking NEEDS the auto-continue merge machinery — without
     // it the run-final turn_end forwards BEFORE the held message_end (the
     // POO-480 P2-2 order contract breaks) and the "continuation" after the
     // check has no carrier. The parking is structurally inert without it.
-    if (!TURN_RUNTIME_FLAGS.autoContinue) return false;
-    if (planLoopActive()) return false;
-    if (!deps.preDeliver || !deps.preDeliver.preDeliverActive()) return false;
-    if (pendingSegment) return false;
-    if (message.stopReason !== 'stop') return false;
-    if (extractMessageText(message).length === 0) return false;
-    if (hasToolCallBlock(message)) return false;
+    if (!TURN_RUNTIME_FLAGS.autoContinue) return diag('flag autoContinue off');
+    // F2'' 收窄（真机诊断实锤）：planLoopActive() 是回合级能力旗标
+    // （continuation-enabled 的提示整回合为真，与有无清单无关）——用它做
+    // 互斥把**无清单回合**的交付前核对也永久排除了（safe-spruce/new-pulsar
+    // /awake-sapphire 三轮全部因此未布防）。互斥的本意是「有活清单时计划门
+    // 持有 stop」：收窄到存在非空清单才让位；无清单回合由出场② 停泊点接管
+    // （planHoldCandidate 无清单时本就为 false，两门依旧互斥，verifyAbortWake
+    // 单槽无争用）。
+    if (planLoopActive() && (deps.plan?.getRecord()?.items?.length ?? 0) > 0) {
+      return diag('plan loop active with a live list (plan gate owns the stop)');
+    }
+    if (!deps.preDeliver || !deps.preDeliver.preDeliverActive()) return diag('preDeliverActive false — substantial-output threshold not met THIS turn');
+    if (pendingSegment) return diag('a pendingSegment already held');
+    if (message.stopReason !== 'stop') return diag(`stopReason=${message.stopReason} (not 'stop')`);
+    if (extractMessageText(message).length === 0) return diag('empty body text');
+    if (hasToolCallBlock(message)) return diag('message carries tool calls');
+    debug('pre-deliver hold gate: ARMED (all conditions met)');
     return true;
   }
 
