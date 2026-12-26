@@ -1,9 +1,12 @@
 /**
  * bun test 公共入口（由根目录 bunfig.toml 的 [test] preload 加载）。
  *
- * 是什么：给每个测试进程在导入任何业务模块之前，准备一个一次性的配置目录，
- * 预置一份 `config-defaults.json`，写入属主文件（`.owner`，内容为当前进程 pid），
- * 再通过 `POLO_AI_CONFIG_DIR` 指过去。
+ * 是什么：给每个测试单元——`--isolate` 下是每个测试文件、否则是每个进程——
+ * 在导入任何业务模块之前，准备一个一次性的配置目录（每个测试单元各得一个
+ * 新目录，环境变量不在测试文件之间共享），预置一份 `config-defaults.json`，
+ * 写入属主文件（`.owner`，内容为当前进程 pid），再通过 `POLO_AI_CONFIG_DIR`
+ * 指过去。一次全量门禁会产生上千个这样的目录，由后续清扫按节流回收、
+ * 数量有上界。
  *
  * 为什么需要：业务代码在模块加载时就把配置目录定死——
  * 1. `packages/shared/src/config/paths.ts` 顶部：
@@ -22,8 +25,9 @@
  * 不干预原则：测试代码或跑测试的人自己设了 `POLO_AI_CONFIG_DIR` 时不做任何事。
  *
  * 生命周期：实测 `bun test` 结束时不发 `exit`/`beforeExit`，靠不住退出钩子清理；
- * 每个一次性目录带 `.owner`（pid），由后续测试进程的清扫按「属主是否还活着」
- * 回收，没有属主且超过 24 小时的目录按时间兜底删除（见 sweepStaleIsolatedConfigDirs）。
+ * 每个一次性目录带 `.owner`（pid），由后续测试单元启动时的清扫按「属主是否
+ * 还活着」回收（属主死后有 60 秒宽限，另有 7 天硬上限兜底），没有属主且
+ * 超过 24 小时的目录按时间兜底删除（见 sweepStaleIsolatedConfigDirs）。
  *
  * 本模块必须静默：不打印任何东西；任何异常都在顶层被吞掉并退回原状
  * （环境变量保持原样），绝不因入口自身的问题让测试进程跑不起来。
@@ -53,6 +57,20 @@ const STALE_ISOLATED_CONFIG_DIR_MAX_AGE_MS = 24 * 60 * 60 * 1000
 
 /** 机器级清扫节流：同一个 tmpdir 距今不足 60 秒扫过就不再扫。 */
 const SWEEP_THROTTLE_MS = 60 * 1000
+
+/**
+ * 属主死亡后的宽限期：属主 pid 已不存活时，目录修改时间距 now 超过该值才删。
+ * 测试派生的子进程可能继承父进程的这个目录、又比父进程活得久，给它一点缓冲；
+ * 目录 mtime 在目录内增删条目时会更新，刚还在动的目录不会落进宽限之外。
+ */
+const DEAD_OWNER_ISOLATED_CONFIG_DIR_GRACE_MS = 60 * 1000
+
+/**
+ * 硬上限：不论属主是否存活，目录修改时间早于该值一律删。防止某些平台
+ * kill(pid, 0) 对不存在的 pid 不返回 ESRCH、或 pid 被常驻进程复用，
+ * 使存活判断永远报「存活」、目录永远不被回收。
+ */
+const ISOLATED_CONFIG_DIR_HARD_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
 
 /** 清扫节流的时间戳文件名，写在被清扫的目录（默认 tmpdir）根下；普通文件，清扫自己会跳过。 */
 const SWEEP_STAMP_FILE_NAME = 'polo-test-config-sweep-stamp'
@@ -136,10 +154,13 @@ export function isolateConfigDir(env: NodeJS.ProcessEnv, options: IsolateConfigD
 }
 
 /**
- * 清扫一次性配置目录（按属主存活回收，时间只兜底）：
+ * 清扫一次性配置目录：
  * - 只处理 listDir（默认 tmpdir）下名字以 `polo-test-config-` 开头的条目，
  *   类型判断用 lstatSync（不跟随符号链接），符号链接、普通文件一律跳过；
- * - 有 `.owner` 且能解析出正整数 pid：属主已不存活 → 删；存活 → 留
+ * - 硬上限：修改时间早于 7 天的一律删，不论属主是否存活（见
+ *   ISOLATED_CONFIG_DIR_HARD_MAX_AGE_MS）；
+ * - 有 `.owner` 且能解析出正整数 pid：属主已不存活 → 修改时间距 now 已超过
+ *   60 秒才删（见 DEAD_OWNER_ISOLATED_CONFIG_DIR_GRACE_MS）；存活 → 留
  *   （可能是正在跑的其它测试进程，或 pid 被复用）；
  * - 没有 `.owner`（缺失/不可读/解析不出）：修改时间不足 24 小时 → 留
  *   （可能是正在创建中的目录）；超过 24 小时 → 兜底删；
@@ -166,9 +187,14 @@ export function sweepStaleIsolatedConfigDirs(
       if (!stat.isDirectory()) {
         continue
       }
+      // 硬上限先判：即使存活判断失灵，目录最迟 7 天也会被回收。
+      if (now - stat.mtimeMs >= ISOLATED_CONFIG_DIR_HARD_MAX_AGE_MS) {
+        rmSync(fullPath, { recursive: true, force: true })
+        continue
+      }
       const ownerPid = readOwnerPid(fullPath)
       if (ownerPid !== null) {
-        if (!isPidAlive(ownerPid)) {
+        if (!isPidAlive(ownerPid) && now - stat.mtimeMs > DEAD_OWNER_ISOLATED_CONFIG_DIR_GRACE_MS) {
           rmSync(fullPath, { recursive: true, force: true })
         }
         continue
@@ -185,7 +211,7 @@ export function sweepStaleIsolatedConfigDirs(
 /**
  * 带机器级节流的清扫入口（preload 顶层用）：同一个 tmpdir 距今不足 60 秒扫过
  * 就跳过——tmpdir 常有数万条目，一次 readdirSync 要几十到两百毫秒，全量门禁
- * 会起上千个测试进程。stamp 是普通文件，清扫按 lstat 跳过，不会误删自己；
+ * 会起上千个测试单元。stamp 是普通文件，清扫按 lstat 跳过，不会误删自己；
  * 读写失败一律忽略（节流失灵只是多扫/少扫几次，不影响正确性）。
  * 返回本次是否真的扫了。
  */

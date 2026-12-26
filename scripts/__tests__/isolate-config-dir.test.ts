@@ -58,6 +58,12 @@ function writeOwner(dir: string, pid: string | number): void {
   writeFileSync(join(dir, OWNER_FILE_NAME), String(pid))
 }
 
+/** 把目录 mtime 拨到 61 秒前——落在模块内「属主死亡 60 秒宽限」之外。 */
+function setMtimeOutsideDeadOwnerGrace(dir: string, now: number): void {
+  const outside = new Date(now - 61 * 1000)
+  utimesSync(dir, outside, outside)
+}
+
 describe('isolate-config-dir test entry', () => {
   it.skipIf(externallyConfigured)(
     'preload 已在测试进程生效：env 在测试文件加载前就指向入口建的一次性目录，且预置了逐字节相同的 config-defaults.json',
@@ -187,6 +193,8 @@ describe('isolate-config-dir test entry', () => {
     // 超出任何真实 pid 上限的编号，默认谓词下必然 ESRCH（进程不存在）。
     writeOwner(deadPidDir, 999_999_999)
     writeOwner(alivePidDir, process.pid)
+    // mtime 拨到 60 秒属主死亡宽限之外：属主已死仍会被回收。
+    setMtimeOutsideDeadOwnerGrace(deadPidDir, Date.now())
 
     sweepStaleIsolatedConfigDirs(Date.now(), sandbox)
 
@@ -194,7 +202,7 @@ describe('isolate-config-dir test entry', () => {
     expect(existsSync(alivePidDir)).toBe(true)
   })
 
-  it('清扫：属主存活优先于目录年龄；属主死亡与年龄无关；属主解析失败按无属主兜底', () => {
+  it('清扫：属主存活优先于目录年龄；属主死后有 60 秒宽限；属主解析失败按无属主兜底', () => {
     const sandbox = mkdtempSync(join(tmpdir(), 'polo-sweep-owner2-'))
     cleanupPaths.push(sandbox)
 
@@ -214,11 +222,35 @@ describe('isolate-config-dir test entry', () => {
     sweepStaleIsolatedConfigDirs(Date.now(), sandbox, () => true)
     expect(existsSync(aliveLong)).toBe(true)
 
-    // 属主不存活 → 即使目录是新建的也删（死亡与年龄无关）。
+    // 属主不存活但目录刚建（mtime 不足 60 秒宽限）→ 留：测试派生的子进程
+    // 可能继承父进程的这个目录、又比父进程活得久，给一点缓冲。
+    sweepStaleIsolatedConfigDirs(Date.now(), sandbox, () => false)
+    expect(existsSync(deadFresh)).toBe(true)
+
+    // 宽限之外（mtime 拨到 61 秒前）→ 属主死 → 删。
+    setMtimeOutsideDeadOwnerGrace(deadFresh, Date.now())
     sweepStaleIsolatedConfigDirs(Date.now(), sandbox, () => false)
     expect(existsSync(deadFresh)).toBe(false)
+
     // 属主文件解析不出正整数 → 按无属主走时间兜底 → 未满 24 小时 → 留。
     expect(existsSync(garbageOwner)).toBe(true)
+  })
+
+  it('清扫：7 天硬上限——属主存活但目录修改时间在 8 天前也删', () => {
+    const sandbox = mkdtempSync(join(tmpdir(), 'polo-sweep-hardcap-'))
+    cleanupPaths.push(sandbox)
+
+    const aliveEightDays = join(sandbox, `${ISOLATED_PREFIX}alive-8d`)
+    mkdirSync(aliveEightDays)
+    writeOwner(aliveEightDays, 1)
+    // mtime 拨到 8 天前：防止某些平台 kill(pid, 0) 对不存在的 pid 不返回
+    // ESRCH、或 pid 被常驻进程复用导致存活误判、目录永远不被回收。
+    const eightDaysAgo = new Date(Date.now() - 8 * 24 * HOUR_MS)
+    utimesSync(aliveEightDays, eightDaysAgo, eightDaysAgo)
+
+    sweepStaleIsolatedConfigDirs(Date.now(), sandbox, () => true)
+
+    expect(existsSync(aliveEightDays)).toBe(false)
   })
 
   it('清扫节流：stamp 距今不足 60 秒就跳过，stamp 缺失时恢复清扫并补写 stamp', () => {
@@ -229,6 +261,8 @@ describe('isolate-config-dir test entry', () => {
     const deadOwned = join(sandbox, `${ISOLATED_PREFIX}dead-owned`)
     mkdirSync(deadOwned)
     writeOwner(deadOwned, 999_999_999)
+    // mtime 拨到 60 秒属主死亡宽限之外，恢复清扫后才能按「属主死」删掉它。
+    setMtimeOutsideDeadOwnerGrace(deadOwned, now)
     const stampPath = join(sandbox, SWEEP_STAMP_FILE_NAME)
     writeFileSync(stampPath, String(now))
 

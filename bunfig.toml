@@ -9,7 +9,8 @@ preload = ["./packages/shared/src/unified-network-interceptor.ts"]
 [install]
 linker = "hoisted"
 
-# [test] preload：bun test 公共入口。每个测试进程在导入任何业务模块之前，先通过
+# [test] preload：bun test 公共入口。每个测试单元——`--isolate` 下是每个测试
+# 文件、否则是每个进程——在导入任何业务模块之前，先通过
 # scripts/test-support/isolate-config-dir.ts 拿到一个一次性的配置目录（预置
 # config-defaults.json）：经由 POLO_AI_CONFIG_DIR 解析配置目录的读取不再落到
 # 本机真实的 ~/.polo-ai；产品代码里直接拼 homedir() 的路径不受本入口影响。
