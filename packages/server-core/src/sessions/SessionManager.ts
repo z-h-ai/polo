@@ -306,15 +306,18 @@ import type { SummarizeCallback } from '@polo-ai/shared/sources'
 import { type ThinkingLevel, type ThinkingPolicy, DEFAULT_THINKING_LEVEL, HELPER_THINKING_LEVEL, isCallerLevelAllowed, isLegacyDefaultThinkingLevel, normalizeThinkingLevel, parseThinkingPolicy, resolveEffectiveThinkingLevel } from '@polo-ai/shared/agent/thinking-levels'
 import type { ThinkingLevelOrigin } from '@polo-ai/shared/sessions'
 import { evaluateAutoLabels } from '@polo-ai/shared/labels/auto'
-import { listLabels, loadLabelConfig } from '@polo-ai/shared/labels/storage'
-import { extractLabelId, resolveSessionLabels, resolveTriggerLabel } from '@polo-ai/shared/labels'
+import { listLabels, listLabelsFlat, loadLabelConfig } from '@polo-ai/shared/labels/storage'
+import { extractLabelId, parseLabelEntry, resolveSessionLabels, resolveTriggerLabel } from '@polo-ai/shared/labels'
 import { ensureLabelsExist } from '@polo-ai/shared/labels/crud'
 import { loadStatusConfig, listStatuses } from '@polo-ai/shared/statuses/storage'
-import { resolveTriggerStatus } from '@polo-ai/shared/statuses/resolve'
+import { getStatusDisplayName, resolveTriggerStatus } from '@polo-ai/shared/statuses/resolve'
 import { AutomationSystem, createPromptHistoryEntry, appendAutomationHistoryEntry, type AutomationSystemMetadataSnapshot } from '@polo-ai/shared/automations'
 import { suspendLegacyWorkspaceAutomations } from '../automations/legacy-suspend'
 // POO-496: project automation scheduler + its admin adapter (server-side).
-import { ProjectAutomationScheduler, occurrencesBetween, waitForFirstRunOutcome } from '../project-automations/scheduler'
+import { ProjectAutomationScheduler, occurrencesBetween, shanghaiDateTimeStamp, waitForFirstRunOutcome } from '../project-automations/scheduler'
+// POO-530: the trigger source the SessionManager assembles for a transition
+// and the facts block it renders into a run session's first message.
+import { buildTriggeredRunPrompt, truncateCodePoints, TRIGGER_SOURCE_NAME_MAX, type AutomationTriggerSource } from '../project-automations/trigger-source'
 // POO-503: the facade and the scheduler resolve through the SAME seam as the
 // RPC handlers (the test override wins; production resolves the live adapter).
 import { resolveProjectAutomationsAdmin } from '../project-automations/admin-client'
@@ -4527,13 +4530,21 @@ export class SessionManager implements ISessionManager {
       getAdmin: () => resolveProjectAutomationsAdmin(),
       getAccountId: () => getRuntimeActiveProductSpaceScope()?.accountId ?? null,
       getDevice: () => os.hostname(),
-      executeRun: async ({ automation, runId }) => {
+      executeRun: async ({ automation, runId, triggerSource }) => {
         const workspace = this.getRuntimeWorkspaces()[0]
         if (!workspace) throw new Error('没有可用的工作区，任务无法运行')
         return this.executePromptAutomation({
           workspaceId: workspace.id,
           workspaceRootPath: workspace.rootPath,
-          prompt: automation.instruction,
+          // POO-530: a triggered run's first message leads with the trigger
+          // source block (which session, what happened, where its record
+          // lives) followed by the instruction verbatim; the scheduled /
+          // manual / makeup line keeps the bare instruction. Deliberately a
+          // plain sendMessage prompt (NOT the ephemeral effectiveMessage
+          // injection) so the source lives in the run session's own
+          // transcript. executePromptAutomation itself is untouched — four
+          // caller families share it.
+          prompt: triggerSource ? buildTriggeredRunPrompt(automation.instruction, triggerSource) : automation.instruction,
           // POO-504 C1: the run rides the SAME authorization posture as the
           // creator's own conversations — workspace default → global default →
           // DEFAULT_PERMISSION_MODE (product default allow-all). The old
@@ -5888,19 +5899,122 @@ export class SessionManager implements ISessionManager {
     // (priority::3 → priority::5) is NOT a new label; mixed valued/boolean
     // entries and duplicates dedupe into one base id each.
     const previousBaseIds = new Set(previousLabels.map((label) => extractLabelId(label)))
-    const addedLabelIds = [...new Set(
-      (managed.labels ?? [])
-        .filter((label) => !previousBaseIds.has(extractLabelId(label)))
-        .map((label) => extractLabelId(label)),
-    )]
+    // POO-530 (复查): one entry PER newly added base id — a session can carry
+    // both 「优先级::3」 and 「优先级」 (valued + boolean of the same label, see
+    // the POO-524 note), and the source must not list that label twice. When
+    // a LATER entry of the same id carries a value, it REPLACES the stored
+    // one — a boolean echo must not drop the value the user set
+    // (「优先级」 followed by 「优先级::3」 still reports 取值 3).
+    const addedEntries: string[] = []
+    const entryIndexByBaseId = new Map<string, number>()
+    for (const entry of managed.labels ?? []) {
+      const baseId = extractLabelId(entry)
+      if (previousBaseIds.has(baseId)) continue
+      const existingIndex = entryIndexByBaseId.get(baseId)
+      if (existingIndex === undefined) {
+        entryIndexByBaseId.set(baseId, addedEntries.length)
+        addedEntries.push(entry)
+      } else if (baseId !== entry) {
+        // A valued entry (its base id differs from the full entry) wins over
+        // whatever the same id listed before it.
+        addedEntries[existingIndex] = entry
+      }
+    }
+    const addedLabelIds = [...entryIndexByBaseId.keys()]
     const sessionStatus = managed.sessionStatus !== previous.sessionStatus && managed.sessionStatus !== undefined
       ? managed.sessionStatus
       : undefined
     if (addedLabelIds.length === 0 && sessionStatus === undefined) return
-    this.projectAutomationScheduler?.onSessionMetadataTransition(managed.id, {
+    const change = {
       ...(addedLabelIds.length > 0 ? { addedLabelIds } : {}),
       ...(sessionStatus !== undefined ? { sessionStatus } : {}),
-    }).catch((error) => {
+    }
+    // POO-530: assemble the trigger source HERE and nowhere else — the five
+    // mutation points above stay untouched, and the scheduler gets the same
+    // context for every one of them. Plain data only (the cold window may
+    // JSON.stringify an entry wholesale when it overflows). TWO fault layers,
+    // so a trigger can never be lost and the mutation points never see a
+    // synchronous throw:
+    // - per-field catches: a failing label/status config read (sync disk,
+    //   missing configs seed a write that can itself throw) degrades THAT
+    //   field to ids / raw values;
+    // - one outer barrier around the WHOLE assembly: anything else that
+    //   throws (a hostile session object, a surprise store root, …) leaves
+    //   the source undefined — one warn line, and the CALL still happens
+    //   with the bare change instead of bubbling back into the mutation
+    //   points and breaking the label/status write itself.
+    let triggerSource: AutomationTriggerSource | undefined
+    try {
+      triggerSource = {
+        sessionId: managed.id,
+        // A non-string name must not enter truncateCodePoints (it would
+        // throw) — omit the name instead.
+        ...(typeof managed.name === 'string' && managed.name
+          ? { sessionName: truncateCodePoints(managed.name, TRIGGER_SOURCE_NAME_MAX) }
+          : {}),
+        triggeredAt: shanghaiDateTimeStamp(Date.now()),
+        sessionFilePath: this.sessionStorage.getSessionFilePath(this.storeRootForManaged(managed), managed.id),
+        ...(managed.projectId ? { projectId: managed.projectId } : {}),
+      }
+      if (addedEntries.length > 0) {
+        // One flat read covers every added entry.
+        let labelNames: Map<string, string> | null = null
+        try {
+          labelNames = new Map(listLabelsFlat(managed.workspace.rootPath).map((label) => [label.id, label.name]))
+        } catch (error) {
+          sessionLog.warn(`[ProjectAutomations] trigger source: label config read failed, reporting ids only:`, error)
+        }
+        triggerSource.addedLabels = addedEntries.map((entry) => {
+          const parsed = parseLabelEntry(entry)
+          // POO-530 (审查 P3): a config entry with a non-string name
+          // (labels/config.json 「name: 123」) must not smuggle a number into
+          // the source — omit the name and let the block render the bare id.
+          const name = labelNames?.get(parsed.id)
+          return {
+            id: parsed.id,
+            ...(typeof name === 'string' && name !== '' ? { name } : {}),
+            // rawValue is the stored text after "::" — the honest string form
+            // (the typed value may be a Date, which is not display text).
+            ...(parsed.rawValue !== undefined ? { value: parsed.rawValue } : {}),
+          }
+        })
+      }
+      if (sessionStatus !== undefined) {
+        let fromName: string | undefined
+        let toName: string | undefined
+        try {
+          const statuses = listStatuses(managed.workspace.rootPath)
+          const t = setupI18n().t
+          const fromStatus = previous.sessionStatus !== undefined
+            ? statuses.find((status) => status.id === previous.sessionStatus)
+            : undefined
+          const toStatus = statuses.find((status) => status.id === sessionStatus)
+          // POO-530 (审查 P3): a broken status config (「label: 123」) makes
+          // the resolver return a non-string — omit the display name and let
+          // the block render the raw id instead of a number.
+          if (fromStatus) {
+            const name = getStatusDisplayName(fromStatus, t)
+            if (typeof name === 'string' && name !== '') fromName = name
+          }
+          if (toStatus) {
+            const name = getStatusDisplayName(toStatus, t)
+            if (typeof name === 'string' && name !== '') toName = name
+          }
+        } catch (error) {
+          sessionLog.warn(`[ProjectAutomations] trigger source: status config read failed, reporting raw values:`, error)
+        }
+        triggerSource.statusChange = {
+          ...(previous.sessionStatus !== undefined ? { from: previous.sessionStatus } : {}),
+          ...(fromName !== undefined ? { fromName } : {}),
+          to: sessionStatus,
+          ...(toName !== undefined ? { toName } : {}),
+        }
+      }
+    } catch (error) {
+      sessionLog.warn(`[ProjectAutomations] trigger source assembly failed, handing the scheduler the bare change:`, error)
+      triggerSource = undefined
+    }
+    this.projectAutomationScheduler?.onSessionMetadataTransition(managed.id, change, triggerSource).catch((error) => {
       sessionLog.error(`[ProjectAutomations] trigger evaluation failed:`, error)
     })
   }

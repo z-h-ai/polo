@@ -111,6 +111,8 @@ interface Harness {
   runIds: string[]
   /** makeupOf values seen by executeRun, in order. */
   makeupOfs: Array<string | undefined>
+  /** POO-530: the full executeRun inputs, in order. */
+  executeInputs: Array<{ runId: string; makeupOf?: string; triggerSource?: unknown }>
   refreshWith(automation: ProjectAutomationWithRecords): Promise<void>
 }
 
@@ -131,6 +133,7 @@ function makeHarness(options: HarnessOptions = {}): Harness {
   const records: Harness['records'] = []
   const runIds: string[] = []
   const makeupOfs: Array<string | undefined> = []
+  const executeInputs: Harness['executeInputs'] = []
   let listed: ProjectAutomationWithRecords[] = [makeAutomation()]
 
   const admin = {
@@ -182,9 +185,10 @@ function makeHarness(options: HarnessOptions = {}): Harness {
     getAdmin: () => admin,
     getAccountId: () => ACCOUNT,
     getDevice: () => 'device-a',
-    executeRun: async ({ runId, makeupOf }) => {
-      runIds.push(runId)
-      makeupOfs.push(makeupOf)
+    executeRun: async (input) => {
+      executeInputs.push(input)
+      runIds.push(input.runId)
+      makeupOfs.push(input.makeupOf)
       if (options.executeRunError) throw options.executeRunError
       return { sessionId: `sess-${runIds.length}` }
     },
@@ -201,6 +205,7 @@ function makeHarness(options: HarnessOptions = {}): Harness {
     records,
     runIds,
     makeupOfs,
+    executeInputs,
     refreshWith: async (automation: ProjectAutomationWithRecords) => {
       listed = [automation]
       await scheduler.refreshDefinitions()
@@ -227,12 +232,14 @@ describe('PA-NOTIFY runFailed timing (重试耗尽才发)', () => {
     const now = Date.now()
     const { schedule, boundary } = dueDailyWindow(now)
     const harness = makeHarness()
-    const { scheduler, events, runIds } = harness
+    const { scheduler, events, runIds, executeInputs } = harness
     try {
       await started(harness, makeAutomation({ schedule, recentRecords: [handledAt(now)] }))
 
       await scheduler.tick(boundary)
       expect(runIds).toHaveLength(1)
+      // POO-530: the scheduled tick line carries NO trigger source.
+      expect(executeInputs[0]!.triggerSource).toBeUndefined()
 
       // Attempt 0 fails → retry 1 scheduled, NO bell row yet.
       await scheduler.onRunSettled(runIds[0]!, { status: 'failed', reason: '登录信息过期了，需要你重新登录', sessionId: 'sess-1' })
@@ -377,7 +384,7 @@ describe('PA-NOTIFY makeup timing (补做发一次)', () => {
     const now = Date.now()
     const missedWall = shanghaiHhMm(now - 90_000)
     const harness = makeHarness()
-    const { scheduler, events, makeupOfs } = harness
+    const { scheduler, events, makeupOfs, executeInputs } = harness
     try {
       // No recentRecords: the STARTUP chain itself claims and makeups the
       // missed occurrence (the production path). The missed schedule must be
@@ -387,6 +394,8 @@ describe('PA-NOTIFY makeup timing (补做发一次)', () => {
       await wait(30)
       expect(makeupOfs).toHaveLength(1)
       expect(makeupOfs[0]).toBeDefined()
+      // POO-530: the catch-up makeup line carries NO trigger source either.
+      expect(executeInputs[0]!.triggerSource).toBeUndefined()
       expect(events).toHaveLength(1)
       expect(events[0]).toMatchObject({
         kind: 'makeup',

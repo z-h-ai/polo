@@ -19,6 +19,7 @@ mock.module('../../project-members/service', () => ({
 
 import { ProjectAutomationScheduler, type ProjectAutomationSchedulerDeps } from '../scheduler'
 import type { ProjectAutomationsAdmin } from '../admin-client'
+import type { AutomationTriggerSource } from '../trigger-source'
 import type {
   AppendAutomationRunRecordInput,
   ProjectAutomationWithRecords,
@@ -37,6 +38,21 @@ const ACCOUNT = 'account-1'
 const OTHER_ACCOUNT = 'account-2'
 const PROJECT_ID = 'prj_trg'
 const LABEL_ID = 'lbl-1'
+
+/** POO-530: the plain-data source the SessionManager would assemble for a
+ * transition that both added a label and moved the status. */
+function makeTriggerSource(overrides: Partial<AutomationTriggerSource> = {}): AutomationTriggerSource {
+  return {
+    sessionId: 'sess-a',
+    sessionName: '外部评审纪要',
+    triggeredAt: '2026-12-25 18:01',
+    sessionFilePath: '/ws/sessions/sess-a/session.jsonl',
+    projectId: PROJECT_ID,
+    addedLabels: [{ id: LABEL_ID, name: '待整理', value: '3' }],
+    statusChange: { from: 'todo', fromName: '待办', to: 'done', toName: '已完成' },
+    ...overrides,
+  }
+}
 
 setRuntimeActiveProductSpace('space-personal', 'personal')
 setRuntimeActiveProductSpaceAccount(ACCOUNT)
@@ -65,12 +81,15 @@ interface Harness {
   scheduler: ProjectAutomationScheduler
   /** The session ids executeRun started, in order. */
   runSessionIds: string[]
+  /** POO-530: the full executeRun inputs, in order (trigger source included). */
+  executeInputs: Array<{ automation: { id: string }; triggerSource?: AutomationTriggerSource; runId: string }>
   setListed(automations: ProjectAutomationWithRecords[]): Promise<void>
   setSessionContext(sessionId: string, context: { projectId?: string; automationInitiated: boolean } | null): void
 }
 
 function makeHarness(): Harness {
   const runSessionIds: string[] = []
+  const executeInputs: Harness['executeInputs'] = []
   const contexts = new Map<string, { projectId?: string; automationInitiated: boolean } | null>()
   let listed: ProjectAutomationWithRecords[] = [makeAutomation()]
 
@@ -99,7 +118,8 @@ function makeHarness(): Harness {
     getAdmin: () => admin,
     getAccountId: () => ACCOUNT,
     getDevice: () => 'device-a',
-    executeRun: async () => {
+    executeRun: async (input) => {
+      executeInputs.push(input)
       runSessionIds.push(`sess-${runSessionIds.length + 1}`)
       return { sessionId: runSessionIds[runSessionIds.length - 1]! }
     },
@@ -113,6 +133,7 @@ function makeHarness(): Harness {
   return {
     scheduler,
     runSessionIds,
+    executeInputs,
     setListed: async (automations) => {
       listed = automations
       await scheduler.refreshDefinitions()
@@ -244,6 +265,61 @@ describe('POO-503 sessionStatus transitions', () => {
   })
 })
 
+describe('POO-530: the trigger source rides dispatch → claim → execute', () => {
+  it('executeRun receives the SAME source for both the label hit and the status hit', async () => {
+    const harness = makeHarness()
+    const { scheduler, executeInputs } = harness
+    try {
+      // Two tasks share ONE transition — a labelAdd task and a sessionStatus
+      // task — so the same assembled source must reach both runs.
+      await harness.setListed([
+        makeAutomation({ id: '22222222-2222-4222-8222-222222222222' }),
+        makeAutomation({ id: '77777777-7777-4777-8777-777777777777', trigger: { event: 'sessionStatus', status: 'done' } }),
+      ])
+      harness.setSessionContext('sess-a', { projectId: PROJECT_ID, automationInitiated: false })
+      const source = makeTriggerSource()
+      await scheduler.onSessionMetadataTransition(
+        'sess-a',
+        { addedLabelIds: [LABEL_ID], sessionStatus: 'done' },
+        source,
+      )
+      expect(executeInputs).toHaveLength(2)
+      expect(executeInputs.map((input) => input.automation.id)).toEqual([
+        '22222222-2222-4222-8222-222222222222',
+        '77777777-7777-4777-8777-777777777777',
+      ])
+      // One assembled source, carried verbatim to BOTH runs.
+      expect(executeInputs[0]!.triggerSource).toEqual(source)
+      expect(executeInputs[1]!.triggerSource).toEqual(source)
+    } finally {
+      stop(harness)
+    }
+  })
+
+  it('the retry of a failed run carries the same source', async () => {
+    const harness = makeHarness()
+    const { scheduler, executeInputs } = harness
+    // A millisecond retry ladder so the test drives it directly.
+    ;(scheduler as unknown as { deps: ProjectAutomationSchedulerDeps }).deps.retryDelaysMs = [5, 5]
+    try {
+      await harness.setListed([makeAutomation()])
+      harness.setSessionContext('sess-a', { projectId: PROJECT_ID, automationInitiated: false })
+      const source = makeTriggerSource()
+      await scheduler.onSessionMetadataTransition('sess-a', { addedLabelIds: [LABEL_ID] }, source)
+      expect(executeInputs).toHaveLength(1)
+
+      // The first attempt settles failed → the retry ladder re-runs the SAME
+      // occurrence with the SAME source.
+      await scheduler.onRunSettled(executeInputs[0]!.runId, { status: 'failed', reason: '第一次没跑成', sessionId: 'sess-1' })
+      await wait(40)
+      expect(executeInputs).toHaveLength(2)
+      expect(executeInputs[1]!.triggerSource).toEqual(source)
+    } finally {
+      stop(harness)
+    }
+  })
+})
+
 describe('POO-503 M4: the cold window — edge triggers before the first refresh are not lost', () => {
   /** A harness whose FIRST definition refresh is gated: the scheduler runs
    * (transitions are accepted) but `definitionsReady` stays false until the
@@ -251,11 +327,13 @@ describe('POO-503 M4: the cold window — edge triggers before the first refresh
   function makeGatedHarness(): {
     scheduler: ProjectAutomationScheduler
     runSessionIds: string[]
+    executeInputs: Array<{ automation: { id: string }; triggerSource?: AutomationTriggerSource; runId: string }>
     setSessionContext(sessionId: string, context: { projectId?: string; automationInitiated: boolean } | null): void
     releaseFirstRefresh(automations: ProjectAutomationWithRecords[]): void
     coldQueueDepth(): number
   } {
     const runSessionIds: string[] = []
+    const executeInputs: Array<{ automation: { id: string }; triggerSource?: AutomationTriggerSource; runId: string }> = []
     const contexts = new Map<string, { projectId?: string; automationInitiated: boolean } | null>()
     let releaseGate!: () => void
     const gate = new Promise<void>((resolve) => { releaseGate = resolve })
@@ -286,7 +364,8 @@ describe('POO-503 M4: the cold window — edge triggers before the first refresh
       getAdmin: () => admin,
       getAccountId: () => ACCOUNT,
       getDevice: () => 'device-a',
-      executeRun: async () => {
+      executeRun: async (input) => {
+        executeInputs.push(input)
         runSessionIds.push(`sess-${runSessionIds.length + 1}`)
         return { sessionId: runSessionIds[runSessionIds.length - 1]! }
       },
@@ -298,6 +377,7 @@ describe('POO-503 M4: the cold window — edge triggers before the first refresh
     return {
       scheduler,
       runSessionIds,
+      executeInputs,
       setSessionContext: (sessionId, context) => { contexts.set(sessionId, context) },
       releaseFirstRefresh: (automations) => {
         listed = automations
@@ -350,15 +430,39 @@ describe('POO-503 M4: the cold window — edge triggers before the first refresh
     }
   })
 
+  it('the replay of a parked transition carries the trigger source back (POO-530)', async () => {
+    const harness = makeGatedHarness()
+    const { scheduler, runSessionIds, executeInputs } = harness
+    try {
+      harness.setSessionContext('sess-cold-src', { projectId: PROJECT_ID, automationInitiated: false })
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      const source = makeTriggerSource({ sessionId: 'sess-cold-src' })
+      await scheduler.onSessionMetadataTransition('sess-cold-src', { addedLabelIds: [LABEL_ID] }, source)
+      expect(executeInputs).toHaveLength(0)
+
+      // The first refresh completes → the parked edge replays WITH its source.
+      harness.releaseFirstRefresh([makeAutomation({ recentRecords: [handledAtNow()] })])
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      expect(runSessionIds).toHaveLength(1)
+      expect(executeInputs[0]!.triggerSource).toEqual(source)
+    } finally {
+      harness.scheduler.stop()
+    }
+  })
+
   it('the cold-window queue is bounded (100) — the OLDEST transitions are dropped, the newest 100 kept in order (A9)', async () => {
     const harness = makeGatedHarness()
     const { scheduler } = harness
     try {
       await new Promise((resolve) => setTimeout(resolve, 10))
       for (let i = 0; i < 105; i++) {
-        await scheduler.onSessionMetadataTransition(`sess-${i}`, { addedLabelIds: [`lbl-${i}`] })
+        // The first few edges carry a source (POO-530): the overflow log
+        // serializes a DROPPED entry wholesale, so the with-source
+        // serialization branch really runs here.
+        const source = i < 10 ? makeTriggerSource({ sessionId: `sess-${i}` }) : undefined
+        await scheduler.onSessionMetadataTransition(`sess-${i}`, { addedLabelIds: [`lbl-${i}`] }, source)
       }
-      const queue = (scheduler as unknown as { coldWindowTransitions: Array<{ sessionId: string }> }).coldWindowTransitions
+      const queue = (scheduler as unknown as { coldWindowTransitions: Array<{ sessionId: string; triggerSource?: unknown }> }).coldWindowTransitions
       expect(queue).toHaveLength(100)
       // Pin WHICH end was dropped: sess-0..4 (oldest) are gone, sess-5..104
       // (newest) survive in arrival order — dropping the NEWEST end instead
@@ -368,6 +472,12 @@ describe('POO-503 M4: the cold window — edge triggers before the first refresh
       expect(queue.map((entry) => entry.sessionId)).toEqual(
         Array.from({ length: 100 }, (_, i) => `sess-${i + 5}`),
       )
+      // The five dropped entries (sess-0..4, sources attached) went through
+      // the overflow log's JSON.stringify — prove the surviving sources are
+      // plain data that survives the same round-trip.
+      for (const entry of queue.slice(0, 5)) {
+        expect(JSON.parse(JSON.stringify(entry))).toEqual(entry)
+      }
     } finally {
       harness.scheduler.stop()
     }
