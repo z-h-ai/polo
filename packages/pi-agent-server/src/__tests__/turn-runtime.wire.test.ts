@@ -1362,6 +1362,115 @@ test('W29 出场① wiring: three successful reads with `mcp__session__delegate`
 
 
 // ---------------------------------------------------------------------------
+// F1（POO-534 真机 smoke-final）：a FAILED delegate settlement rides IN-BAND
+// on the same tool result (`{"ok":true,"result":{"status":"no_output"}}`,
+// isError=false) and used to pin `delegateCalled` for the WHOLE turn — the
+// batch hint never fired and the main agent self-read everything
+// (coral-thunder). Both states on the REAL wiring:
+//  - F1a: a no_output settlement leaves the nudge ARMED — the hint still
+//    lands on the threshold-crossing read;
+//  - F1b: a completed settlement counts as called — the hint stays silent
+//    (成功交回才计已调用).
+// ---------------------------------------------------------------------------
+
+function f1WireUpstream() {
+  let streamingRequests = 0
+  return (_body: any) => {
+    streamingRequests++
+    if (streamingRequests === 1) {
+      return new Response(sseToolCalls([
+        { id: 'call-w1', name: 'write', args: JSON.stringify({ path: 'a.md', content: 'alpha' }) },
+        { id: 'call-w2', name: 'write', args: JSON.stringify({ path: 'b.md', content: 'beta' }) },
+        { id: 'call-w3', name: 'write', args: JSON.stringify({ path: 'c.md', content: 'gamma' }) },
+      ], 'tool_calls'), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    }
+    if (streamingRequests === 2) {
+      return new Response(sseToolCalls([
+        { id: 'call-d1', name: 'mcp__session__delegate', args: JSON.stringify({ title: '规则卡', task: 'make the review rules', tier: 'gatekeeper' }) },
+      ], 'tool_calls'), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    }
+    if (streamingRequests === 3) {
+      return new Response(sseToolCalls([
+        { id: 'call-r1', name: 'read', args: JSON.stringify({ path: 'a.md' }) },
+        { id: 'call-r2', name: 'read', args: JSON.stringify({ path: 'b.md' }) },
+        { id: 'call-r3', name: 'read', args: JSON.stringify({ path: 'c.md' }) },
+      ], 'tool_calls'), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    }
+    return new Response(sseStop('done reading the batch', 150), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+  }
+}
+
+async function f1RunAndCapture(io: { startTurn: (label: string, message?: string) => { turnId: string; done: Promise<{ events: Outbound[] }> }; waitFor: (pred: (m: Outbound) => boolean, ms?: number) => Promise<Outbound>; waitForToolRequest: (turnId: string) => Promise<string>; send: (msg: unknown) => void }, settlementStatus: string) {
+  const started = io.startTurn('batch reading after a delegate')
+  // Answer approvals greedily (any order, any count — the delegate call may
+  // surface more than one request), and answer the delegate's
+  // tool_execute_request with the FAILED settlement the moment it appears.
+  const answered = new Set<string>()
+  const approvals = (async () => {
+    while (true) {
+      let approval: Outbound
+      try {
+        approval = await io.waitFor(m => m.type === 'pre_tool_use_request' && !answered.has(m.requestId), 15_000)
+      } catch { return } // no further approvals within the window — the turn is settling
+      answered.add(approval.requestId)
+      io.send({ type: 'pre_tool_use_response', requestId: approval.requestId, action: 'allow' })
+    }
+  })()
+  const settlement = (async () => {
+    const requestId = await io.waitForToolRequest(started.turnId)
+    io.send({ type: 'tool_execute_response', requestId, result: { content: JSON.stringify({ ok: true, result: { status: settlementStatus, progress: { done: 0, total: 1 } } }), isError: false } })
+  })()
+  const events = (await started.done).events
+  void approvals
+  void settlement
+  return { turnId: started.turnId, events }
+}
+
+test('F1a 出场① wiring: a FAILED delegate settlement (no_output, in-band) leaves the batch hint ARMED — it lands on the threshold read', async () => {
+  await withWireWorker({
+    contextWindow: 200_000,
+    toolExecutionPolicy: 'full',
+    withSessionTool: true,
+    sessionToolNames: ['mcp__session__delegate'],
+    upstream: f1WireUpstream(),
+  }, async io => {
+    const turn = await f1RunAndCapture(io, 'no_output')
+    expectTurnContract(turn.turnId, turn.events, 'completed')
+    // The FOURTH upstream request carries ALL seven tool results (3 writes +
+    // the delegate settlement + the 3 reads — the reads' results land one
+    // request later than W29 because the delegate call spends its own round).
+    const readsRequest = io.captured().filter(c => isStreamingRequest(c.body) && !isCompactionRequest(c.body))[3]!
+    const toolMessages = (readsRequest.body.messages as Array<{ role: string; content: unknown }>).filter(m => m.role === 'tool')
+    expect(toolMessages).toHaveLength(7)
+    // The FAILED settlement did NOT silence the hint: exactly one read result
+    // carries the fixed bytes (the raw-string match — JSON.stringify escapes
+    // the quotes and would never contain `tier "gatekeeper"`).
+    const withHint = toolMessages.filter(m => typeof m.content === 'string' && m.content.includes('tier "gatekeeper"'))
+    expect(withHint).toHaveLength(1)
+    expect(withHint[0]).toMatchObject({ role: 'tool' })
+  })
+}, 120_000)
+
+test('F1b 出场① wiring: a COMPLETED delegate settlement still counts as called — the hint stays silent', async () => {
+  await withWireWorker({
+    contextWindow: 200_000,
+    toolExecutionPolicy: 'full',
+    withSessionTool: true,
+    sessionToolNames: ['mcp__session__delegate'],
+    upstream: f1WireUpstream(),
+  }, async io => {
+    const turn = await f1RunAndCapture(io, 'completed')
+    expectTurnContract(turn.turnId, turn.events, 'completed')
+    const readsRequest = io.captured().filter(c => isStreamingRequest(c.body) && !isCompactionRequest(c.body))[3]!
+    const toolMessages = (readsRequest.body.messages as Array<{ role: string; content: unknown }>).filter(m => m.role === 'tool')
+    expect(toolMessages).toHaveLength(7)
+    const withHint = toolMessages.filter(m => typeof m.content === 'string' && m.content.includes('tier "gatekeeper"'))
+    expect(withHint).toHaveLength(0)
+  })
+}, 120_000)
+
+
+// ---------------------------------------------------------------------------
 // POO-534 三轮阻塞：REAL `edit` byte accounting on the wire. Pi SDK 0.73.1's
 // `edit` args are `path + edits[{oldText,newText}]` — the pre-round-3
 // accounting read `new_string` (a shape production never sends) and the
