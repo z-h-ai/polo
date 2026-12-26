@@ -68,9 +68,9 @@ describe('地板值与预留量关系（阻塞 3 / P9 / P10）', () => {
   });
 
   it('真实用量累积超过 K × 地板后拒绝（P4 的闸门收紧路径）', () => {
-    // 地板按最高单价（10+40）/M 计：136_000 × 50/1M = 6.8 元；K=3 → 20.4 元。
+    // 地板按最高单价（10+40）/M 计：324_000 × 50/1M = 16.2 元；K=3 → 48.6 元。
     const d = judgeBudgetGate({
-      state: state({ delegateSpendSoFar: 21 }),
+      state: state({ delegateSpendSoFar: 49 }),
       policy: PRICED_POLICY,
       params: DELEGATE_RUNTIME_DEFAULTS,
     });
@@ -79,9 +79,9 @@ describe('地板值与预留量关系（阻塞 3 / P9 / P10）', () => {
   });
 
   it('在途预留与已结算花费合并投影后超限拒绝', () => {
-    // 已结算 20 + 在途 4 × 34_000 × (2+8)/1M = 1.36 → 21.36 > 20.4。
+    // 已结算 48 + 在途 4 × 81_000 × (2+8)/1M = 3.24 → 51.24 > 48.6。
     const d = judgeBudgetGate({
-      state: state({ delegateSpendSoFar: 20, inFlightCount: 4 }),
+      state: state({ delegateSpendSoFar: 48, inFlightCount: 4 }),
       policy: PRICED_POLICY,
       params: DELEGATE_RUNTIME_DEFAULTS,
     });
