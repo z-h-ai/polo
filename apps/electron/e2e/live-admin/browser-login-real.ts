@@ -9,7 +9,9 @@
 // → 客户端侧轮询登录结果。密码预登录是 staging 验收唯一不需要短信的可行路径。
 //
 // authorizeUrl 来源：客户端登录卡的「复制登录链接」按钮（Electron clipboard 写的是
-// 系统剪贴板），本进程 pbpaste 轮询读取——客户端 openExternal 会真开系统浏览器，无妨。
+// 系统剪贴板），本进程 pbpaste 轮询读取。客户端点开始触发的 shell.openExternal 由
+// launch wrapper 拦成「录制不真开」（POO-544，记录在实例 run/open-external.jsonl），
+// 用户日常浏览器零新页；本 journey 断言录制记录与剪贴板 authorizeUrl 一致。
 //
 // 用法（先 launch.ts 起实例，--admin-url 与本 journey 的 --admin-origin 必须同源）：
 //   bun apps/electron/e2e/live-admin/launch.ts --admin-url https://staging.admin.z-h-ai.com/ --account enterprise
@@ -86,6 +88,11 @@ const CLIPBOARD_POLL_INTERVAL_MS = 400
 const CLIPBOARD_RECLICK_INTERVAL_MS = 4000
 /** deny 文案的等待：客户端轮询周期是秒级，60 秒足够覆盖网络抖动。 */
 const DENIED_WAIT_TIMEOUT_MS = 60000
+/** open-external 录制的等待：wrapper 在点开始时就同步写文件，5 秒足够覆盖调度抖动。 */
+const OPEN_EXTERNAL_RECORD_TIMEOUT_MS = 5000
+const OPEN_EXTERNAL_RECORD_POLL_INTERVAL_MS = 300
+/** 录制文件名（wrapper config 的 open_external_log，落在实例 run 目录）。 */
+const OPEN_EXTERNAL_LOG_BASENAME = 'open-external.jsonl'
 
 export type BrowserLoginRealScenario = 'approve' | 'deny'
 
@@ -100,6 +107,8 @@ export type BrowserLoginRealResult =
       /** consent 卡账号标签非空但末四位与 identifier 不一致、默认放行时记录（标签是 displayName，非机密）。 */
       account_label?: string
       account_label_check?: 'accepted-non-matching'
+      /** open-external.jsonl 里的记录数（POO-544；未接录制文件时为 0）。 */
+      open_external_recorded: number
     }
   | {
       ok: false
@@ -109,6 +118,8 @@ export type BrowserLoginRealResult =
       screenshots: string[]
       hint?: string
       stderrTail: string
+      /** open-external.jsonl 里的记录数（POO-544；失败时刻读取，未接录制文件时为 0）。 */
+      open_external_recorded: number
     }
 
 // ------------------------------------------------------------------ 纯函数（单测钉形状）
@@ -158,6 +169,58 @@ export function decideAccountLabel(label: string, identifier: string, strictAcco
   if (accountLabelMatchesIdentifier(label, identifier)) return { action: 'pass' }
   if (!strictAccountLabel && label) return { action: 'accept', accountLabel: label }
   return { action: 'fail', reason: strictAccountLabel && label ? 'strict-mismatch' : 'empty-label' }
+}
+
+// ------------------------------------------------------------------ openExternal 录制（POO-544）
+
+/** open-external.jsonl 的一行（wrapper 把 shell.openExternal 拦成录制不真开时写入）。 */
+export interface OpenExternalRecord { ts: string; url: string }
+
+/**
+ * 解析 open-external.jsonl：一行一条 {ts,url} 的 JSONL。缺文件返回空数组；
+ * 空行、坏行、缺字段的行跳过（录制的容错口径与 readOpenExternalCount 一致）。
+ */
+export function readOpenExternalRecords(path: string): OpenExternalRecord[] {
+  let text: string
+  try {
+    text = readFileSync(path, 'utf8')
+  } catch {
+    return []
+  }
+  const records: OpenExternalRecord[] = []
+  for (const line of text.split('\n')) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    try {
+      const parsed = JSON.parse(trimmed) as { ts?: unknown; url?: unknown }
+      if (typeof parsed?.ts === 'string' && typeof parsed?.url === 'string') {
+        records.push({ ts: parsed.ts, url: parsed.url })
+      }
+    } catch { /* 坏行跳过 */ }
+  }
+  return records
+}
+
+/** 录制记录里是否已有与本次 authorizeUrl 完全一致的记录（同源同 flow，字符串相等）。 */
+export function openExternalRecorded(records: OpenExternalRecord[], authorizeUrl: string): boolean {
+  return records.some((record) => record.url === authorizeUrl)
+}
+
+/** deny 收尾断言的结论：ok，或带一句可回显的原因。 */
+export type DenyOpenExternalCheck = { ok: true } | { ok: false; reason: string }
+
+/**
+ * deny 场景的 open-external 录制断言（journey 成功收尾时调用）：录制文件必须
+ * 恰有 1 条记录，且 url 与本次 authorizeUrl 一致——多了说明 wrapper 只放行了
+ * 别的调用，对不上说明录的是别的 flow；都不允许。
+ */
+export function checkDenyOpenExternalRecord(records: OpenExternalRecord[], authorizeUrl: string): DenyOpenExternalCheck {
+  const matching = records.filter((record) => record.url === authorizeUrl).length
+  if (records.length === 1 && matching === 1) return { ok: true }
+  return {
+    ok: false,
+    reason: `deny 收尾断言失败：open-external.jsonl 应恰有 1 条与本次 authorizeUrl 一致的记录，实际 ${records.length} 条（URL 一致 ${matching} 条）`,
+  }
 }
 
 // ------------------------------------------------------------------ headless Chrome
@@ -348,6 +411,8 @@ export interface BrowserLoginRealOptions {
   /** consent 卡账号标签末四位严格断言（--strict-account-label）；缺省非空即放行。 */
   strictAccountLabel?: boolean
   clientStderrPath?: string
+  /** open-external 录制文件（<实例目录>/run/open-external.jsonl）；缺省跳过录制断言（程序化调用未接线时）。 */
+  openExternalLogPath?: string
 }
 
 export async function runBrowserLoginReal(
@@ -359,8 +424,9 @@ export async function runBrowserLoginReal(
   const shots: string[] = []
   const timeoutMs = options.timeoutMs ?? 300_000
   const stderrTailNow = (): string => (options.clientStderrPath ? stderrTail(options.clientStderrPath) ?? '' : '')
+  const countRecords = (): number => (options.openExternalLogPath ? readOpenExternalRecords(options.openExternalLogPath).length : 0)
   const fail = (code: string, message: string, extra: { hint?: string } = {}): BrowserLoginRealResult => ({
-    ok: false, scenario, code, message, screenshots: shots, ...extra, stderrTail: stderrTailNow(),
+    ok: false, scenario, code, message, screenshots: shots, open_external_recorded: countRecords(), ...extra, stderrTail: stderrTailNow(),
   })
 
   // 已在主页/空间选择就不必登录（幂等入口）。
@@ -369,7 +435,7 @@ export async function runBrowserLoginReal(
     `Boolean(document.querySelector(${JSON.stringify(LOGIN_SELECTORS.homeHub)}) || document.querySelector(${JSON.stringify(LOGIN_SELECTORS.spaceSelectScreen)}))`,
   ).catch(() => false)
   if (already) {
-    return { ok: true, scenario, screen: await whichScreen(main), screenshots: shots, account_profile: options.accountProfile }
+    return { ok: true, scenario, screen: await whichScreen(main), screenshots: shots, account_profile: options.accountProfile, open_external_recorded: countRecords() }
   }
 
   // ---- 客户端侧：过前置页 → 登录卡 → 开始按钮 → 等待块（与 login.ts/browser-login.ts 同一节拍）。
@@ -419,6 +485,27 @@ export async function runBrowserLoginReal(
     return fail('AUTHORIZE_URL_MISSING', String(error instanceof Error ? error.message : error))
   }
   console.error(`[live-admin] authorizeUrl 已从剪贴板取得（origin 一致，路径 ${new URL(authorizeUrl).pathname}）`)
+
+  // ---- openExternal 录制断言（POO-544，approve）：客户端点开始触发的 openExternal 必须
+  // 被 wrapper 拦成「录制不真开」，录制文件里出现本次 authorizeUrl。等不到 = 拦截未生效，
+  // 用户日常浏览器可能已被真开，终止 journey 不让验收继续跑在泄漏路径上。
+  if (options.openExternalLogPath) {
+    const guardDeadline = Date.now() + OPEN_EXTERNAL_RECORD_TIMEOUT_MS
+    let guardRecords = readOpenExternalRecords(options.openExternalLogPath)
+    while (!openExternalRecorded(guardRecords, authorizeUrl) && Date.now() < guardDeadline) {
+      await sleep(OPEN_EXTERNAL_RECORD_POLL_INTERVAL_MS)
+      guardRecords = readOpenExternalRecords(options.openExternalLogPath)
+    }
+    if (!openExternalRecorded(guardRecords, authorizeUrl)) {
+      await shoot(main, evidenceDir, 'browser-login-real-open-external-not-recorded', shots)
+      return fail(
+        'OPEN_EXTERNAL_NOT_RECORDED',
+        `剪贴板取得 authorizeUrl 后 ${OPEN_EXTERNAL_RECORD_TIMEOUT_MS}ms 内录制文件（${options.openExternalLogPath}）没有出现同 URL 记录：wrapper 的 openExternal 拦截可能未生效`,
+        { hint: '核对实例是否由本仓 launch.ts 启动（wrapper 注入 open-external guard）；查看 run/wrapper-config.json 的 open_external_log 与 run/client-stderr.log。' },
+      )
+    }
+    console.error(`[live-admin] open-external 录制已确认（拦截生效，未真开系统浏览器）`)
+  }
 
   // ---- headless Chrome：首次打开 authorizeUrl（未登录态也允许打开，页面出登录表单/QR 不影响）。
   try {
@@ -535,7 +622,7 @@ export async function runBrowserLoginReal(
       await sleep(500)
     }
     await shoot(main, evidenceDir, 'browser-login-real-success', shots)
-    return { ok: true, scenario, screen, screenshots: shots, account_profile: options.accountProfile, ...accountLabelNote }
+    return { ok: true, scenario, screen, screenshots: shots, account_profile: options.accountProfile, open_external_recorded: countRecords(), ...accountLabelNote }
   }
 
   // deny：登录卡回到开始态并出现拒绝文案（客户端轮询感知 flow 被拒）。
@@ -547,7 +634,16 @@ export async function runBrowserLoginReal(
     })()`, 300)
     await shoot(main, evidenceDir, 'browser-login-real-denied', shots)
     await waitFor(main, '开始按钮回到登录卡', 10000, `Boolean(document.querySelector(${JSON.stringify(LOGIN_SELECTORS.browserStart)}) && !document.querySelector(${JSON.stringify(LOGIN_SELECTORS.browserWaiting)}))`, 300)
-    return { ok: true, scenario, screen: 'login-card', screenshots: shots, account_profile: options.accountProfile, alertText: text, ...accountLabelNote }
+    // deny 收尾断言（POO-544）：录制文件必须恰有 1 条与本次 authorizeUrl 一致的记录——
+    // 整场 journey 里客户端只应触发一次 openExternal，且被 wrapper 录下而非真开。
+    if (options.openExternalLogPath) {
+      const denyCheck = checkDenyOpenExternalRecord(readOpenExternalRecords(options.openExternalLogPath), authorizeUrl)
+      if (!denyCheck.ok) {
+        await shoot(main, evidenceDir, 'browser-login-real-open-external-record-mismatch', shots)
+        return fail('OPEN_EXTERNAL_RECORD_MISMATCH', denyCheck.reason)
+      }
+    }
+    return { ok: true, scenario, screen: 'login-card', screenshots: shots, account_profile: options.accountProfile, alertText: text, open_external_recorded: countRecords(), ...accountLabelNote }
   } catch {
     await shoot(main, evidenceDir, 'browser-login-real-denied-missing', shots)
     return fail('DENIED_COPY_MISSING', `deny 后没有出现拒绝文案（锚：${DENIED_PATTERN}）；alert：${redactSecrets(await alertText(main)).slice(0, 200)}`)
@@ -618,6 +714,9 @@ async function main(): Promise<void> {
     if (!session.marker || session.marker !== join(instanceDir, 'run', 'launch-wrapper.cjs')) {
       throw new LiveAdminError('SESSION_CORRUPT', `会话文件损坏：marker 不是本实例的包装入口路径：${sessionFile}`, 1)
     }
+    // open-external 录制文件（POO-544）：wrapper 把客户端的 shell.openExternal 拦成录制不真开，
+    // journey 据此断言用户日常浏览器零新页。
+    const openExternalLogPath = join(instanceDir, 'run', OPEN_EXTERNAL_LOG_BASENAME)
     const pidAlive = (() => { try { process.kill(session.pid, 0); return true } catch { return false } })()
     if (!pidAlive) throw new LiveAdminError('SESSION_NOT_RUNNING', `客户端进程不在了（pid ${session.pid}）`, 1)
     if (!commandLineOf(session.pid).includes(session.marker)) {
@@ -676,6 +775,7 @@ async function main(): Promise<void> {
         ...(timeoutMs !== undefined ? { timeoutMs } : {}),
         strictAccountLabel,
         clientStderrPath,
+        openExternalLogPath,
       })
       writeFileSync(join(dir, `browser-login-real-${scenario}-result.json`), `${JSON.stringify(result, null, 2)}\n`, { mode: 0o600 })
       console.log(JSON.stringify(result, null, 2))

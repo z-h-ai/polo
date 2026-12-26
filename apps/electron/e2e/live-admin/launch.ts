@@ -126,6 +126,8 @@ export interface StopResult {
   other_instances_still_running: number[] | null
   purged: boolean
   profile_dir: string
+  /** open-external.jsonl 记录数（POO-544）：wrapper 把 openExternal 拦成录制不真开；缺文件按 0。 */
+  open_external_count: number
 }
 
 export interface FailureResult {
@@ -176,8 +178,8 @@ export const MARKER_SUFFIX = '/run/launch-wrapper.cjs'
 
 const SCHEMES = ['poloai', 'polo'] as const
 
-/** 拦协议注册、重定向 userData/sessionData/logs、自检后加载原样 main.cjs 的窄包装入口（Plan 固定内容）。 */
-const WRAPPER_SOURCE = String.raw`'use strict';
+/** 拦协议注册、拦 openExternal（录制不真开）、重定向 userData/sessionData/logs、自检后加载原样 main.cjs 的窄包装入口（Plan 固定内容）。 */
+export const WRAPPER_SOURCE = String.raw`'use strict';
 const fs = require('node:fs'); const path = require('node:path'); const os = require('node:os');
 const crypto = require('node:crypto'); const electron = require('electron');
 const config = JSON.parse(fs.readFileSync(process.env.POLO_LIVE_ADMIN_WRAPPER_CONFIG, 'utf8'));
@@ -189,6 +191,14 @@ for (const method of ['setAsDefaultProtocolClient', 'removeAsDefaultProtocolClie
   if (typeof electron.app[method] !== 'function') throw new Error('electron app protocol method missing: ' + method);
   electron.app[method] = function (...args) { registrations.push({ method, scheme: args[0], at: new Date().toISOString() }); save(); return false; };
 }
+// POO-544 open-external guard：验收实例对系统浏览器的 openExternal 一律录制不真开——
+// 把 {ts,url} 追加写进 open-external.jsonl，返回已兑现的 Promise，绝不打开用户日常浏览器；
+// 写失败不炸客户端（try/catch 吞掉），也绝不回落到真实 openExternal。
+if (typeof electron.shell.openExternal !== 'function') throw new Error('electron shell openExternal missing: open-external guard not installed');
+electron.shell.openExternal = function (...args) {
+  try { fs.appendFileSync(config.open_external_log, JSON.stringify({ ts: new Date().toISOString(), url: String(args[0]) }) + '\n', { mode: 0o600 }); } catch {}
+  return Promise.resolve();
+};
 const realShowOpenDialog = electron.dialog.showOpenDialog;
 const answeredShowOpenDialog = async function (...args) {
   let answer = null;
@@ -498,6 +508,30 @@ export function pickEvidenceDir(
 ): string | null {
   const raw = (explicit ?? env.POLO_ACCEPTANCE_EVIDENCE_DIR ?? '').trim()
   return raw ? resolve(raw) : null
+}
+
+/**
+ * 实例 run/open-external.jsonl 的记录数（POO-544 open-external guard）：wrapper 把验收
+ * 实例的 shell.openExternal 拦成「录制不真开」，每次调用追加一行 {ts,url}。缺文件按 0，
+ * 空行与坏行不计。stop 的结果 JSON 用它回报 open_external_count（--purge 前读取）。
+ */
+export function readOpenExternalCount(instanceDir: string): number {
+  let text: string
+  try {
+    text = readFileSync(join(instanceDir, 'run', 'open-external.jsonl'), 'utf8')
+  } catch {
+    return 0
+  }
+  let count = 0
+  for (const line of text.split('\n')) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    try {
+      const parsed: unknown = JSON.parse(trimmed)
+      if (parsed && typeof parsed === 'object') count += 1
+    } catch { /* 坏行不计 */ }
+  }
+  return count
 }
 
 function parsePositiveInt(value: string | null | undefined, label: string): number {
@@ -1108,6 +1142,7 @@ export async function launchIsolatedClient(options: LaunchOptions): Promise<Laun
       dialog_calls_file: join(runDir, 'open-dialog-calls.jsonl'),
       message_box_answer_file: join(runDir, 'message-box-answer.json'),
       message_box_calls_file: join(runDir, 'message-box-calls.jsonl'),
+      open_external_log: join(runDir, 'open-external.jsonl'),
     }, null, 2))
     writePrivate(wrapperPath, WRAPPER_SOURCE)
 
@@ -1335,6 +1370,7 @@ export async function stopIsolatedClient(options: StopOptions): Promise<StopResu
           fake_admin_marker: null,
         }, wrapperMarker)
       : { quit_via: 'not-running', signaled_pids: [], descendants_cleaned: [], no_residual_process: true }
+    const openExternalCount = readOpenExternalCount(instanceDir) // --purge 删除前读
     if (options.purge) {
       rmSync(instanceDir, { recursive: true, force: true })
     }
@@ -1348,6 +1384,7 @@ export async function stopIsolatedClient(options: StopOptions): Promise<StopResu
       other_instances_still_running: null,
       purged: options.purge,
       profile_dir: options.purge ? '(已删除)' : instanceDir,
+      open_external_count: openExternalCount,
     }
     if (options.evidenceDir) {
       const dir = resolve(options.evidenceDir)
@@ -1373,6 +1410,7 @@ export async function stopIsolatedClient(options: StopOptions): Promise<StopResu
 
   const stillRunning = session.other_instances_at_launch.filter((pid) => alive(pid))
 
+  const openExternalCount = readOpenExternalCount(instanceDir) // --purge 删除前读
   if (options.purge) {
     rmSync(instanceDir, { recursive: true, force: true })
   }
@@ -1387,6 +1425,7 @@ export async function stopIsolatedClient(options: StopOptions): Promise<StopResu
     other_instances_still_running: stillRunning,
     purged: options.purge,
     profile_dir: options.purge ? '(已删除)' : instanceDir,
+    open_external_count: openExternalCount,
   }
   if (options.evidenceDir) {
     const dir = resolve(options.evidenceDir)

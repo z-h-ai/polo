@@ -17,6 +17,7 @@ import {
   parseCliArgs,
   pickEvidenceDir,
   processesWithMarker,
+  readOpenExternalCount,
   readProtocolHandler,
   resolveInstanceDir,
   stopIsolatedClient,
@@ -26,6 +27,7 @@ import {
   validateInstanceRoot,
   validateViewerUrl,
   verifyAfterLaunch,
+  WRAPPER_SOURCE,
   LiveAdminError,
 } from './launch.ts'
 import { resolveLoginProfile } from './login.ts'
@@ -940,6 +942,45 @@ describe('launchIsolatedClient（程序化调用的用法校验）', () => {
       expect(error).toBeInstanceOf(LiveAdminError)
       expect((error as LiveAdminError).code).toBe('USAGE_ERROR')
       expect((error as LiveAdminError).exitCode).toBe(2)
+    }
+  })
+})
+
+describe('WRAPPER_SOURCE（open-external guard，POO-544）', () => {
+  test('内嵌 shell.openExternal 拦截：录制进 open_external_log、返回已兑现 Promise、永不真开', () => {
+    // 预检第 6 项（scripts/e2e-preflight.ts open-external-guard）静态识别的就是这些标记。
+    expect(WRAPPER_SOURCE).toContain('shell.openExternal')
+    expect(WRAPPER_SOURCE).toContain('config.open_external_log')
+    expect(WRAPPER_SOURCE).toContain('return Promise.resolve();')
+    expect(WRAPPER_SOURCE).toContain('open-external')
+  })
+
+  test('launch.ts 主体有 wrapper config 的 open_external_log 接线（指向实例 run 目录）', () => {
+    const source = readFileSync(join(import.meta.dir, 'launch.ts'), 'utf8')
+    expect(source).toContain("open_external_log: join(runDir, 'open-external.jsonl')")
+  })
+})
+
+describe('readOpenExternalCount（open-external.jsonl 记录数）', () => {
+  test('缺文件按 0（实例目录不存在也算）', () => {
+    expect(readOpenExternalCount(join(tmpdir(), 'polo-live-admin-no-such-openext'))).toBe(0)
+  })
+
+  test('正常计数；空行与坏行不计', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'polo-live-admin-openext-'))
+    try {
+      mkdirSync(join(dir, 'run'), { recursive: true, mode: 0o700 })
+      const log = join(dir, 'run', 'open-external.jsonl')
+      writeFileSync(log, [
+        JSON.stringify({ ts: '2026-12-25T00:00:00.000Z', url: 'https://staging.admin.z-h-ai.com/desktop-login?flow=a' }),
+        '',
+        '不是 JSON 的一行',
+        JSON.stringify({ ts: '2026-12-25T00:00:01.000Z', url: 'https://staging.admin.z-h-ai.com/desktop-login?flow=b' }),
+        '',
+      ].join('\n'), { mode: 0o600 })
+      expect(readOpenExternalCount(dir)).toBe(2)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
     }
   })
 })

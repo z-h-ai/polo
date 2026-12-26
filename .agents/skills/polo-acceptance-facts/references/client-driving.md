@@ -1,14 +1,15 @@
 # 驱动真实客户端：配方、坑与起跑预检
 
-> 配套 SKILL.md 第 1 节（起跑自检五项）与第 4 节（隔离三件套）。所有驱动都在隔离实例上做；驱动脚本与本节探针范例属于开发自测工具，验收用例放 `apps/electron/e2e/live-admin/journeys/`。
+> 配套 SKILL.md 第 1 节（起跑自检六项）与第 4 节（隔离三件套）。所有驱动都在隔离实例上做；驱动脚本与本节探针范例属于开发自测工具，验收用例放 `apps/electron/e2e/live-admin/journeys/`。
 
-## 1. 起跑自检五项的具体查法
+## 1. 起跑自检六项的具体查法
 
 1. **实例目录真实路径**：`realpath <项目实例目录>`；macOS `/var` 是 `/private/var` 的软链，落在里面的路径会被客户端文件校验（POO-330 约束）拒绝。起实例时显式传真实目录（如 `~/polo-acceptance-<N>`）。
 2. **构建产物一致**：记录构建命令退出码再看产物（后台构建 `BUILD_EXIT=1` 被吞，E2E 会跑旧产物假绿）；比 `apps/electron/dist/main.cjs` 的 mtime 与源树最新提交时间，落后就重建。
 3. **依赖与包链接**：release/E2E 工作树先装依赖——native worker 包没链接时构建"成功"但跑的是别的旧产物（12-23 两次踩同一坑）。`bun install` 后再构建。
 4. **staging 配置点亮**：开放模型、空间 AI 服务、额度三项齐备才算点亮；配方见 `staging-admin-verification.md` 第 2 节。点亮失败→停+一句话报告缺什么。
 5. **端口与隔离**：实例号（`POLO_AI_INSTANCE`）与 CDP 端口要空闲；`lsof -iTCP:<port> -sTCP:LISTEN` 查占用。被占时报告占用者（进程名+启动时间），等人裁决，不 kill 他方进程（本机多次发现并行会话的验收实例挂着）。
+6. **open-external 拦截接线（POO-544）**：`scripts/e2e-preflight.ts` 第 6 项静态断言候选树 `apps/electron/e2e/live-admin/launch.ts` 的 WRAPPER_SOURCE 含 `shell.openExternal` 拦截与 wrapper config 的 `open_external_log` 接线；任一缺失 → blocked（旧候选树不起跑）。手工复核：`grep -n "shell.openExternal" apps/electron/e2e/live-admin/launch.ts`。
 
 ## 2. CDP 连接方式
 
@@ -44,3 +45,8 @@
 
 - 长期验收实例放在 `~/polo-acceptance-<N>` 这类真实路径；profile 内保留 staging 登录态与验收专用项目，可跨会话复用。
 - 实例号分配先查活性（并行会话常挂 6 小时级验收实例）；确认无主再复用号段，清场只清自己起的。
+
+## 6. openExternal 录制与断言（POO-544）
+
+- launch wrapper 把验收实例的 `shell.openExternal` 拦成「录制不真开」：每次调用把 `{ts, url}` 追加写进 `<实例目录>/run/open-external.jsonl`（JSONL，一行一条），返回已兑现的 Promise，永不真开系统浏览器。`launch.ts stop` 的结果 JSON 带 `open_external_count`；解析入口是 `readOpenExternalRecords(path)`（browser-login-real.ts，坏行跳过）。
+- journey 断言（browser-login-real，需实例由本仓 launch.ts 启动）：approve 场景剪贴板取得 authorizeUrl 后轮询（≤5s）等录制文件出现同 URL 记录，等不到报 `OPEN_EXTERNAL_NOT_RECORDED`（拦截未生效，别再跑下去）；deny 场景收尾断言恰 1 条与本次 authorizeUrl 一致的记录，否则报 `OPEN_EXTERNAL_RECORD_MISMATCH`。结果 JSON 的 `open_external_recorded` 字段是记录数。历史遗留的真开页用 `scripts/close-acceptance-chrome-tabs.ts` 清理（默认 dry-run）。

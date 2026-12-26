@@ -12,7 +12,7 @@ polo 客户端（本仓库）发布前后验收的唯一入口：隔离启动、
 
 **绿单（自主执行，无需请示）**
 
-- 起停隔离验收客户端、CDP 驱动、截图与证据采集、清场（只清自己起的实例与进程）。
+- 起停隔离验收客户端、CDP 驱动、截图与证据采集、清场（只清自己起的实例与进程）；验收实例永不向系统浏览器 openExternal（wrapper 录制不真开，记录在实例 run/open-external.jsonl）。
 - staging polo-admin 数据库只读查询（计费/账本/收据/在途数核查）。
 - staging AI 服务配置点亮与调整：算力控制平面草稿→check→重认证激活、开放模型增补、空间投递、礼品额度批条——用本机存档运营凭据走正规流程（配方 `references/staging-admin-verification.md`）。
 - staging 计费核验与对账（billing runs、收据↔账本分录、积分流水）；staging 测试用兑换码创建/停用。
@@ -28,15 +28,16 @@ polo 客户端（本仓库）发布前后验收的唯一入口：隔离启动、
 - 用户自有第三方 key（自带 key 回归类）。
 - 一切**生产**运营配置写入（生产算力配置、生产兑换码）——配方在 references，执行前必问。
 
-## 1. E2E 起跑前自检五项（不过不起跑，≤1 分钟）
+## 1. E2E 起跑前自检六项（不过不起跑，≤1 分钟）
 
-任何真实客户端 E2E 起跑前过一遍；逐项结果（PASS/AUTO-FIXED/BLOCKED）写进 E2E 回执。**先跑 `scripts/e2e-preflight.ts`（POO-494），以脚本的逐项 JSON 结果与四字段汇总为准；脚本不可用时退回下面五项文档查法。**查法细节见 `references/client-driving.md`。
+任何真实客户端 E2E 起跑前过一遍；逐项结果（PASS/AUTO-FIXED/BLOCKED）写进 E2E 回执。**先跑 `scripts/e2e-preflight.ts`（POO-494），以脚本的逐项 JSON 结果与四字段汇总为准；脚本不可用时退回下面六项文档查法。**查法细节见 `references/client-driving.md`。
 
 1. 实例目录是真实路径：项目工作目录与实例目录先 `realpath`，落在软链（如 `/var/folders`）会被文件校验拒绝。
 2. 构建产物与源树一致：显式检查构建退出码（`BUILD_EXIT=1` 被吞会跑旧产物假绿）；产物 mtime/哈希对不上就重建。
 3. 依赖与包链接完好：release/E2E 工作树要重新装依赖（native worker 包不链接→跑的是别人的旧产物）。
 4. staging 配置已点亮：验收所需配置项齐备（开放模型、空间 AI 服务、额度）。缺哪项按绿单自主点亮后重检；点亮失败或缺存档凭据→停、一句话报告缺什么。
 5. 端口与隔离无冲突：实例号、调试端口空闲；发现被占，报告占用者等人裁决，不 kill 他方进程。
+6. open-external 拦截接线（POO-544）：候选树 `apps/electron/e2e/live-admin/launch.ts` 的 WRAPPER_SOURCE 内嵌 `shell.openExternal` 录制不真开拦截，且 wrapper config 接好 `open_external_log`。任一缺失 → blocked（旧候选树不起跑：会把登录确认页真开进用户日常浏览器）。
 
 ## 2. 服务端地址怎么配
 
@@ -64,6 +65,12 @@ polo 客户端（本仓库）发布前后验收的唯一入口：隔离启动、
 启动命令还设了 `HOME`、`POLO_AI_RUNTIME_DISCOVERY_FILE`、`POLO_AI_TERMINAL_HOME`、`POLO_AI_APP_NAME` 并用包装入口拦掉协议注册（`setAsDefaultProtocolClient` / `removeAsDefaultProtocolClient`）。
 
 **不要用 `bun run electron:dev` 起验收实例**：预加载被编成端到端模式，协议注册拦不住。贴近生产形态用 `bun run electron:build` 后跑产物。
+
+## 验收浏览器纪律
+
+1. 验收实例的 `shell.openExternal` 一律由 launch wrapper 录制不真开（`<实例目录>/run/open-external.jsonl`，一行一条 `{ts,url}`）：用户日常浏览器零新页。journey 断言录制记录（browser-login-real approve 轮询等同 URL 记录、deny 收尾断言恰 1 条）；`launch.ts stop` 结果 JSON 带 `open_external_count`。
+2. 浏览器腿一律用专用 headless Chrome + CDP（browser-login-real 现状：一次性 user-data-dir，用完必杀并删目录）；不把验收页开进用户日常浏览器。
+3. 用户 Chrome 里的存量遗留验收页（POO-544 之前真开进去的 `/desktop-login?flow=…`）用 `scripts/close-acceptance-chrome-tabs.ts` 清理：默认 dry-run 只列出，显式 `--close` 才关；首次运行 macOS 可能弹自动化授权框，授权后重跑。
 
 ## 5. 仍会碰到的两处
 
@@ -102,7 +109,7 @@ staging 库只读查询、AI 服务配置点亮、计费核验、兑换码、真
 
 ## 9. 驱动真实客户端（入口）
 
-CDP 连接方式、webview guest target、驱动脚本用法坑、登录选择器、预检五项的具体查法：`references/client-driving.md`。
+CDP 连接方式、webview guest target、驱动脚本用法坑、登录选择器、预检六项的具体查法：`references/client-driving.md`。
 
 ## 10. 证据与回执（入口）
 

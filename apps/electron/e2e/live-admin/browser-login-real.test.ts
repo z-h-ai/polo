@@ -1,11 +1,23 @@
 // POO-430：browser-login-real.ts 纯函数的形状钉子——剪贴板 authorizeUrl 校验
 // （同源 + /desktop-login 路径 + flow 参数）与 consent 账号标签的处置（末四位断言；
 // 默认「非空即放行」，--strict-account-label 恢复严格断言）。
-// 不起实例、不开 Chrome：只测 journey 用来决策的三个纯函数。
+// POO-544 补 open-external 录制断言的纯逻辑：readOpenExternalRecords 解析、
+// approve 记录匹配、deny 恰 1 条收尾断言。
+// 不起实例、不开 Chrome：只测 journey 用来决策的纯函数。
 
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it } from 'bun:test'
 
-import { accountLabelMatchesIdentifier, clipboardAuthorizeUrl, decideAccountLabel } from './browser-login-real.ts'
+import {
+  accountLabelMatchesIdentifier,
+  checkDenyOpenExternalRecord,
+  clipboardAuthorizeUrl,
+  decideAccountLabel,
+  openExternalRecorded,
+  readOpenExternalRecords,
+} from './browser-login-real.ts'
 
 const STAGING_ORIGIN = 'https://staging.admin.z-h-ai.com'
 
@@ -90,5 +102,64 @@ describe('decideAccountLabel（consent 账号标签处置：默认非空放行 /
   it('空标签：默认与 strict 都拒（无法核对账号）', () => {
     expect(decideAccountLabel('', '+8613800005678', false)).toEqual({ action: 'fail', reason: 'empty-label' })
     expect(decideAccountLabel('', '+8613800005678', true)).toEqual({ action: 'fail', reason: 'empty-label' })
+  })
+})
+
+describe('readOpenExternalRecords（open-external.jsonl 解析，POO-544）', () => {
+  const authorizeUrl = `${STAGING_ORIGIN}/desktop-login?flow=f_abc123`
+
+  it('逐行解析 {ts,url}；空行与坏行跳过；缺字段行不算记录', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'browser-login-real-openext-'))
+    try {
+      mkdirSync(dir, { recursive: true, mode: 0o700 })
+      const log = join(dir, 'open-external.jsonl')
+      writeFileSync(log, [
+        JSON.stringify({ ts: '2026-12-25T00:00:00.000Z', url: authorizeUrl }),
+        '',
+        '不是 JSON 的一行',
+        JSON.stringify({ ts: '2026-12-25T00:00:01.000Z' }), // 缺 url
+        JSON.stringify({ ts: '2026-12-25T00:00:02.000Z', url: `${STAGING_ORIGIN}/desktop-login?flow=f_other` }),
+      ].join('\n'), { mode: 0o600 })
+      expect(readOpenExternalRecords(log)).toEqual([
+        { ts: '2026-12-25T00:00:00.000Z', url: authorizeUrl },
+        { ts: '2026-12-25T00:00:02.000Z', url: `${STAGING_ORIGIN}/desktop-login?flow=f_other` },
+      ])
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('缺文件返回空数组（journey 据此继续轮询而不是炸掉）', () => {
+    expect(readOpenExternalRecords(join(tmpdir(), 'browser-login-real-no-such', 'open-external.jsonl'))).toEqual([])
+  })
+})
+
+describe('openExternalRecorded 与 deny 恰 1 条断言（POO-544）', () => {
+  const authorizeUrl = `${STAGING_ORIGIN}/desktop-login?flow=f_abc123`
+  const record = (url: string): { ts: string; url: string } => ({ ts: '2026-12-25T00:00:00.000Z', url })
+
+  it('approve 匹配：存在同 URL 记录为真；异 flow、空记录为假', () => {
+    expect(openExternalRecorded([record(authorizeUrl)], authorizeUrl)).toBe(true)
+    expect(openExternalRecorded([record(`${STAGING_ORIGIN}/desktop-login?flow=f_other`)], authorizeUrl)).toBe(false)
+    expect(openExternalRecorded([], authorizeUrl)).toBe(false)
+  })
+
+  it('deny 恰 1 条且 URL 一致：通过', () => {
+    expect(checkDenyOpenExternalRecord([record(authorizeUrl)], authorizeUrl)).toEqual({ ok: true })
+  })
+
+  it('deny 零记录 / 记录对不上 URL：拒绝且原因带计数', () => {
+    const empty = checkDenyOpenExternalRecord([], authorizeUrl)
+    expect(empty.ok).toBe(false)
+    if (!empty.ok) expect(empty.reason).toContain('实际 0 条')
+    const mismatch = checkDenyOpenExternalRecord([record(`${STAGING_ORIGIN}/desktop-login?flow=f_other`)], authorizeUrl)
+    expect(mismatch.ok).toBe(false)
+    if (!mismatch.ok) expect(mismatch.reason).toContain('URL 一致 0 条')
+  })
+
+  it('deny 多条记录（重复 openExternal 或别调用混入）：拒绝', () => {
+    const duplicated = checkDenyOpenExternalRecord([record(authorizeUrl), record(authorizeUrl)], authorizeUrl)
+    expect(duplicated.ok).toBe(false)
+    if (!duplicated.ok) expect(duplicated.reason).toContain('实际 2 条')
   })
 })
