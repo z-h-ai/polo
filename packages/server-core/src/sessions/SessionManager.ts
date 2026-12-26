@@ -2789,6 +2789,10 @@ export class SessionManager implements ISessionManager {
         return {
           id: session.id,
           name: session.name ?? session.id,
+          // POO-526: the conversation's project id (null outside a project) —
+          // the model no longer has to reverse-engineer it from the store
+          // path when delegating (automations_* 交办前直接可读).
+          projectId: session.projectId ?? null,
           labels: session.labels ?? [],
           status: session.sessionStatus ?? 'todo',
           // POO-363 规则 05: no stored mode → resolve via the restore chain
@@ -10602,6 +10606,10 @@ export class SessionManager implements ISessionManager {
         // P12-5: re-sent on every spawn (create, auth-retry, restart/resume)
         // so the model request context always carries the project metadata.
         projectContext: managed.projectContext,
+        // POO-526: the stable project id rides as its OWN config field —
+        // never inside projectContext, which the per-send live override
+        // replaces wholesale and would drop the id.
+        sessionProjectId: managed.projectId,
         model: managed.model,
         llmConnection: managed.llmConnection,
         permissionMode: managed.permissionMode,
@@ -15284,7 +15292,10 @@ export class SessionManager implements ISessionManager {
                 // R12: the live backend picks the new context up for THIS
                 // turn (Claude rebuilds `options` per chat call; Pi reads
                 // the override at each turn's system-prompt assembly).
-                managed.agent?.updateProjectContext(next)
+                // POO-526: managed.projectId rides along on the same live
+                // override so the <project_context> block keeps its
+                // `Project id:` line regardless of the config snapshot.
+                managed.agent?.updateProjectContext(next, managed.projectId)
               }
             } else if (resolution.status === 'not_member') {
               throw new CodedError('prj_not_found', '你已不在这个项目中，或项目已不可访问')

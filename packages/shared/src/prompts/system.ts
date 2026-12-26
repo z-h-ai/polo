@@ -386,12 +386,17 @@ Use config_validate to verify changes match the expected schema.
  * pass through here — and closing-tag lookalikes inside any field are
  * neutralized so member-authored text cannot break out of (or forge content
  * after) the surrounding blocks.
+ *
+ * POO-526: the optional second argument adds the project's stable id as a
+ * `Project id:` line inside the block. It rides OUTSIDE the projectContext
+ * object on purpose — the live override replaces that object wholesale and
+ * would drop the id.
  */
 export function formatProjectContextSystemAppend(projectContext: {
   name: string;
   purpose?: string;
   instructions?: string;
-}): string {
+}, projectId?: string): string {
   const clamp = (value: string, max: number): string => value.length > max ? value.slice(0, max) : value;
   // `</project_` is the prefix of every block closer this format emits; the
   // escaped form is inert inside the prompt but still human-readable.
@@ -399,6 +404,11 @@ export function formatProjectContextSystemAppend(projectContext: {
   const sanitize = (value: string, max: number): string => neutralize(clamp(value, max));
 
   const name = sanitize(projectContext.name, PROJECT_NAME_MAX_CHARS).trim() || 'Unnamed project';
+  // POO-526: the project's stable id rides the identity block as its own line
+  // so the model never has to reverse-engineer it from store paths (e.g. when
+  // delegating via automations_*). Only rendered when known — a session
+  // without a project id keeps the block byte-for-byte identical to before.
+  const projectIdLine = projectId ? `Project id: ${projectId}` : '';
   const purpose = projectContext.purpose?.trim();
   const purposeLine = purpose ? `Project introduction: ${sanitize(purpose, PROJECT_PURPOSE_MAX_CHARS)}` : '';
   const instructions = projectContext.instructions?.trim();
@@ -415,6 +425,7 @@ export function formatProjectContextSystemAppend(projectContext: {
     '<project_context>',
     'The session belongs to the following project. Treat the project name and introduction as authoritative project context metadata.',
     `Project name: ${name}`,
+    projectIdLine,
     purposeLine,
     '</project_context>',
   ].filter(Boolean).join('\n') + instructionsBlock;

@@ -3675,9 +3675,10 @@ This is a branched conversation. All prior messages in this conversation are par
       // fact as the automations_* tool visibility — no facade, no guidance.
       { projectAutomations: sessionAllowsProjectAutomations(this.modeSessionId) }
     );
-    const projectContext = this.effectiveProjectContext();
+    // POO-526: the stable project id rides the same block as its own line.
+    const { context: projectContext, projectId } = this.effectiveProjectContext();
     return projectContext
-      ? `${base}\n\n${formatProjectContextSystemAppend(projectContext)}`
+      ? `${base}\n\n${formatProjectContextSystemAppend(projectContext, projectId)}`
       : base;
   }
 

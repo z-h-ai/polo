@@ -226,6 +226,12 @@ export interface SessionConfig {
    *  Spawn/resume re-injects the snapshot into the model request context;
    *  instructions are refreshed live per send when the project is reachable. */
   projectContext?: { name: string; purpose?: string; instructions?: string };
+  /** POO-526: the session's stable project id as an INDEPENDENT config field
+   *  (never inside projectContext — the live per-send override replaces that
+   *  object wholesale and would drop the id). The backends render it as the
+   *  `Project id:` line of the <project_context> block. Session-layer config
+   *  seam only; the persisted record keeps carrying `projectId`. */
+  sessionProjectId?: string;
   /** POO-240: migration stamp on a personal-history session's first line. */
   historyMigration?: SessionHistoryMigration;
   /** Optional user-defined name */
