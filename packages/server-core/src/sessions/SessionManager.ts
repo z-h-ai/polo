@@ -22372,7 +22372,18 @@ export class SessionManager implements ISessionManager {
         // layer; until that's wanted, the alias display stays unresolved.
         // Shallow-copy: managed.messages[].toolInput must not alias the live
         // event object, so later in-place edits cannot corrupt the source event.
-        const toolInput = event.input ? { ...event.input } : event.input
+        // F2'（POO-534 真机 soft-raven line20 实锤）：字段对位——DTO 契约
+        // （protocol/dto.ts SessionEvent tool_start）的载荷字段是
+        // `toolInput`（enqueue 子活动链：delegate-coordinator、换脑合成、
+        // plan-verify 兜底都发它）；worker 转发的 core AgentEvent 用
+        // `input`。DTO 权威优先，SDK 形状兜底——缺了任一来源都不丢
+        // `toolInput.kind='pre_deliver_check'`（「核对」行的渲染依据）。
+        const dtoToolInput = (event as { toolInput?: Record<string, unknown> }).toolInput
+        const toolInput = dtoToolInput
+          ? { ...dtoToolInput }
+          : event.input
+            ? { ...event.input }
+            : event.input
 
         // Resolve tool display metadata (icon, displayName) for skills/sources
         // Only resolve when we have input (second event for SDK dual-event pattern)
