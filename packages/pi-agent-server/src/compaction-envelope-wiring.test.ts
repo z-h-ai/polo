@@ -109,7 +109,7 @@ describe('main-process envelope summary skip (POO-568 A1)', () => {
 describe('microcompact request-time wiring (POO-568 A3)', () => {
   const body = stripComments(SESSION_SERVER_SOURCE);
 
-  it('the install point sits directly after installPoloOutputLimit (INSIDE the output-limit wrap)', () => {
+  it('the install point sits directly after installPoloOutputLimit (the transform then wraps UPSTREAM of it)', () => {
     const installIndex = body.indexOf('mainSessionOutputLimitPolicy = installPoloOutputLimit(session, turnRuntimeBridgeHooks());');
     expect(installIndex).toBeGreaterThanOrEqual(0);
     const microIndex = body.indexOf('installMicrocompactStream(session, {');

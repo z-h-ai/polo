@@ -428,7 +428,8 @@ function errorEventFor(error: unknown, model: Model<Api>): AssistantMessageEvent
 }
 
 // ---------------------------------------------------------------------------
-// POO-568 A3 — pressure-triggered microcompact, INSIDE the output-limit wrap
+// POO-568 A3 — pressure-triggered microcompact (wraps OUTSIDE/UPSTREAM of the
+// output-limit wrapper; see installMicrocompactStream)
 // ---------------------------------------------------------------------------
 
 export interface MicrocompactClearedInfo {
