@@ -13,7 +13,7 @@ import { resolveDelegateRuntimeParams } from '../../../shared/src/agent/delegate
 import type { DelegateRuntimeParams } from '../../../shared/src/agent/delegate/runtime-params'
 import { DELEGATE_RETURN_SUMMARY_CHARS, DELEGATE_TASK_SUMMARY_CHARS, recordDelegateLogEntryForFeedback, registerDelegateLogPathForFeedback, summarizeForLog, type DelegateLogEntry } from '../../../shared/src/agent/delegate/log'
 import type { ResolvedDelegatePolicy } from '../../../shared/src/admin/delegate-policy'
-import { getAdminDelegatePolicy } from '@polo-ai/shared/config'
+import { delegatePolicyMatches, getAdminDelegatePolicy } from '@polo-ai/shared/config'
 import { createDelegateCoordinator, type DelegateCoordinator } from './delegate-coordinator'
 // POO-560 脑库卡 E：主进程接线（活的读 resolver / 结算观察 / 每回合目录）。
 import { buildSubAgentCatalogForTurn, createBrainLibraryAgentsResolver, observeDelegateSettlement } from './brain-library-service'
@@ -5411,8 +5411,8 @@ export class SessionManager implements ISessionManager {
       // 策略引用必须跟着更新——旧策略的档位清单不再被复判使用。
       // F2''（真机实锤）：getAdminDelegatePolicy 每次从重解析的 config 返回
       // 新对象——身份比较在任意 config 重写后必然失配，协调器被无谓销毁
-      // 重建。按值比较（policy 小，开销可忽略）。
-      if (JSON.stringify(existing.policy()) !== JSON.stringify(policy)) {
+      // 重建。按值比较（POO-563 复查：抽共用 helper，三处同源）。
+      if (!delegatePolicyMatches(policy, existing.policy())) {
         this.delegateCoordinators.delete(managed.id)
       } else {
         // POO-563 P1：复用分支同样重新盖章——新 agent 实例缺 runDelegate
@@ -5568,7 +5568,11 @@ export class SessionManager implements ISessionManager {
     if (!TURN_RUNTIME_FLAGS.delegate) return false
     const runtime = this.delegateCheckRuntimes.get(managed.id)
     if (!runtime) return false
-    return runtime.coordinator.policy() === getAdminDelegatePolicy()
+    // POO-563 复查 P1（同型 F2''）：getAdminDelegatePolicy 每次现读返回新
+    // 对象——恒等比较必然失配，配置了策略时本判定恒 false → 交付前核对
+    // （出场②）恒 respondSkipped('unavailable')、计划核验恒走 queryLlm 兜底，
+    // 核对脑子从不运行。与 :5415 / :5607 同源，按值比较。
+    return delegatePolicyMatches(getAdminDelegatePolicy(), runtime.coordinator.policy())
   }
 
   private runCheckBrainForSession(
@@ -5602,9 +5606,9 @@ export class SessionManager implements ISessionManager {
     // F2'' 字段/身份双修（真机 vivid-bronze 实锤）：config 在 gate 与
     // dispatch 之间被 touchLlmConnection 等重写后，getAdminDelegatePolicy
     // 返回新对象——身份比较必然失配 → return undefined → respondSkipped
-    // （无 diag 无合成条目，「核对」行消失）。按值比较（policy 小，字符串化
-    // 开销可忽略）。
-    if (JSON.stringify(runtime.coordinator.policy()) !== JSON.stringify(policy)) return undefined
+    // （无 diag 无合成条目，「核对」行消失）。按值比较（POO-563 复查：
+    // 抽共用 helper，三处同源）。
+    if (!delegatePolicyMatches(policy, runtime.coordinator.policy())) return undefined
     const agent = managed.agent
     const parentToolUseId = `pre-deliver-check-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
     agent?.emitDelegateSubactivity?.({

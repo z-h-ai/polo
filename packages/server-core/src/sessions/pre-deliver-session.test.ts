@@ -3,7 +3,7 @@
 // into this fixture — see ./__tests__/hermetic-config-root.ts.
 import './__tests__/hermetic-config-root.ts'
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
-import { mkdtempSync, rmSync } from 'fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 
@@ -25,6 +25,8 @@ const { SessionManager, createManagedSession } = await import('./SessionManager.
 const { setRuntimeActiveProductSpace, setRuntimeActiveProductSpaceAccount } = await import('../runtime/product-space-executions')
 const { setSyncTrustedProductSpaceAccountId, setTrustedProductSpaceAccountProvider } = await import('../handlers/rpc/trusted-product-space-account')
 const { DELEGATE_RUNTIME_DEFAULTS } = await import('@polo-ai/shared/agent/delegate/runtime-params')
+const { getAdminDelegatePolicy, setAdminDelegatePolicy } = await import('@polo-ai/shared/config')
+type ResolvedDelegatePolicy = import('@polo-ai/shared/admin').ResolvedDelegatePolicy
 
 const TEST_ACCOUNT_ID = 'account-pre-deliver-session'
 const TEST_SPACE_ID = 'space-pre-deliver-session'
@@ -348,5 +350,84 @@ describe('pre-delivery check at the SessionManager level (POO-534 二轮)', () =
     process.env.POLO_TURN_RUNTIME_PARAMS = JSON.stringify({ planVerifyTimeoutMs: -1 })
     expect(smAny.workerPlanVerifyTimeoutMs()).toBe(300_000)
     delete process.env.POLO_TURN_RUNTIME_PARAMS
+  })
+
+  it('正向钉（POO-563 复查 P1）：策略同值（无重写）时 checkBrainAvailableFor 放行——核对脑子正常运行并交回真实 verdict，不是 unavailable 跳过', async () => {
+    // 复现形状（SM:5571 恒 false 的生产机制）：协调器创建时存下的是当时
+    // getAdminDelegatePolicy() 返回的那份对象，之后每次现读都从 config.json
+    // 重解析返回**新对象**——两侧同值、身份永不相等。既有用例只钉了
+    // unavailable / goal_active 两种跳过（夹具里两侧都是 undefined，=== 碰巧
+    // 成立），恒 false 因此漏网。本用例走**真实**装甲链：策略已配 →
+    // ensureDelegateCoordinator 真建协调器（存下创建时身份）→ 交付前核对
+    // 放行 → 派把关档脑子 → 真实 verdict 回 worker。
+    const TEST_POLICY = {
+      version: 1,
+      tiers: {
+        gatekeeper: { defaultModel: 'gk-pre-deliver', models: ['gk-pre-deliver'] },
+        runner: { defaultModel: 'run-pre-deliver', models: ['run-pre-deliver'] },
+      },
+    } as ResolvedDelegatePolicy
+    // updateStoredConfig 对缺 workspaces 数组的配置一律 no-op——hermetic 根
+    // 里没有 config.json，先补最小种子（同 delegate-stamp-rebuild.test.ts）。
+    const configDir = process.env.POLO_AI_CONFIG_DIR
+    expect(configDir).toBeTruthy()
+    writeFileSync(join(configDir!, 'config.json'), JSON.stringify({ version: 1, workspaces: [] }), 'utf-8')
+    setAdminDelegatePolicy(TEST_POLICY)
+    try {
+      // 同值确认：现读返回的是**新对象**（每次重解析），与写入值同值不同身份。
+      const read1 = getAdminDelegatePolicy()
+      const read2 = getAdminDelegatePolicy()
+      expect(read1).not.toBeUndefined()
+      expect(read1).not.toBe(read2)
+      expect(JSON.stringify(read1)).toBe(JSON.stringify(TEST_POLICY))
+
+      const capture = { preDeliverResponses: [] as PreDeliverResponse[], planResponses: [] as PreDeliverResponse[], subactivities: [] as SubactivityEvent[] }
+      const managed = buildSession('pd-policy-match')
+      const agent = makeFakeAgent([
+        { type: 'pre_deliver_verify_request', requestId: 'pd-match-1', writtenPaths: [], waitMs: 300_000, replyExcerpt: 'the reply' },
+        { type: 'text_complete', text: 'done', isIntermediate: false, turnId: 't1' },
+        { type: 'turn_outcome', outcome: 'completed', auto: WORKER_AUTO, reasons: [] },
+        { type: 'complete' },
+      ] as Array<Record<string, unknown>>, capture) as unknown as Record<string, unknown>
+      // 脑子通道：真协调器的 runBrain 经 sendDelegateRun 起脑子（生产接缝）。
+      // 脑子直接交回 verdict JSON（extractVerdictObject 的直读形状）。
+      let runBrainCalls = 0
+      ;(agent as Record<string, unknown>).sendDelegateRun = () => {
+        runBrainCalls++
+        return Promise.resolve({
+          status: 'completed',
+          text: JSON.stringify({ overall: 'passed', issues: [], summary: 'ok' }),
+          usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+          model: 'gk-pre-deliver',
+        })
+      }
+      managed.agent = agent as unknown as Record<string, unknown>
+
+      await sm.sendMessage('pd-policy-match', 'do the work', undefined, undefined, { invocationSource: 'desktop' })
+
+      // 核对脑子**正常运行**：把关档 dispatch 真的起了一次脑子。
+      expect(runBrainCalls).toBe(1)
+      // worker 拿到的是脑子的**真实** verdict——不是 skipped:'unavailable' 应答。
+      expect(capture.preDeliverResponses).toHaveLength(1)
+      const response = capture.preDeliverResponses[0]!
+      expect(response.requestId).toBe('pd-match-1')
+      expect(response.ok).toBe(true)
+      const verdict = response.verdict as { overall: string; issues: unknown[]; summary: string; skipped?: string }
+      expect(verdict.overall).toBe('passed')
+      expect(verdict.issues).toEqual([])
+      expect(verdict.skipped).toBeUndefined()
+      // 合成父条目（换脑路径的 POO-536 契约）照常落。
+      const starts = capture.subactivities.filter(e => e.type === 'tool_start')
+      expect(starts).toHaveLength(1)
+      expect(starts[0]!.toolName).toBe('delegate')
+      expect(starts[0]!.toolInput).toMatchObject({ title: '交付前核对', kind: 'pre_deliver_check' })
+      const results = capture.subactivities.filter(e => e.type === 'tool_result')
+      expect(results).toHaveLength(1)
+      expect(results[0]!.toolUseId).toBe(starts[0]!.toolUseId)
+      expect(results[0]!.isError).toBe(false)
+    } finally {
+      // 清干净：本文件后续（无）与其它用例的「fresh machine」形状不受污染。
+      setAdminDelegatePolicy(undefined)
+    }
   })
 })
