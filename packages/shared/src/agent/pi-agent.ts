@@ -3319,7 +3319,8 @@ export class PiAgent extends BaseAgent {
       onArgsRejected: (info) => reportSessionToolArgsRejected(info, { model: this._model }),
       onPlanSubmitted: (planPath: string) => {
         setLastPlanFilePath(sessionId, planPath);
-        this.onPlanSubmitted?.(planPath);
+        // POO-565 U5: forward the outcome — the SubmitPlan handler awaits it.
+        return this.onPlanSubmitted?.(planPath);
       },
       onAuthRequest: (request: unknown) => {
         this.onAuthRequest?.(request as any);
@@ -4542,7 +4543,7 @@ export class PiAgent extends BaseAgent {
       const lease = mergeSessionScopedToolCallbacks(
         sessionId,
         {
-          onPlanSubmitted: (planPath) => this.onPlanSubmitted?.(planPath),
+          onPlanSubmitted: (planPath) => this.onPlanSubmitted?.(planPath), // POO-565 U5: outcome forwarded
           onAuthRequest: (request) => this.onAuthRequest?.(request),
           onQuestionRequested: (questions) => this.onQuestionRequested?.(questions, generationAtRegistration),
           // POO-331 S3: the per-turn merge carries the SAME generation capture

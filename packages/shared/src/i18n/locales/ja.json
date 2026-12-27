@@ -2359,6 +2359,7 @@
   "plan.additionalUserContext": "追加のユーザーコンテキスト",
   "plan.approved": "プランが承認されました。実行してください。",
   "plan.executeImmediately": "プランをすぐに実行",
+  "plan.review.readyNotice": "プランが準備できました。パソコンで確認してください。",
   "plan.worksForComplex": "複雑で長いプランに最適",
   "poo205.create.goOrganization": "「{{name}}」へ移動",
   "poo205.create.orgRequired": "プロジェクトの作成は組織スペース内で行われます。先に組織スペースに入ってください。",

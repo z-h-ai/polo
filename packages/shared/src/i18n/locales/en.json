@@ -2357,6 +2357,7 @@
   "plan.additionalUserContext": "Additional user context",
   "plan.approved": "Plan approved, please execute.",
   "plan.executeImmediately": "Execute the plan immediately",
+  "plan.review.readyNotice": "Plan is ready — please confirm it on your computer.",
   "plan.worksForComplex": "Works best for complex, longer plans",
   "poo205.create.goOrganization": "Go to “{{name}}”",
   "poo205.create.orgRequired": "Creating a project happens inside your organization space. Enter an organization space first.",

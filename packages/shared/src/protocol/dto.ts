@@ -591,6 +591,15 @@ export interface SendMessageOptions {
    *  it to the superseded plan it revises. Internal — resolved by
    *  resolvePlanReview, never sent by clients (DTO field is host-consumed). */
   planReview?: { action: 'revise'; planPath: string }
+  /**
+   * POO-565 U5 (D17): messaging turns only — whether the platform can render
+   * the plan approval card (Telegram/Lark true; WeChat/WhatsApp default
+   * false). Bound to the turn's processing generation; a plan submitted on a
+   * non-capable messaging turn is UNATTENDED (the turn continues and the
+   * channel gets the plain ready notice). Non-messaging sources ignore it.
+   * Host-consumed: set by the messaging gateway, not by RPC clients.
+   */
+  planReviewCapable?: boolean
   optimisticMessageId?: string
   /**
    * Where this turn was invoked from. Only `desktop` turns register the

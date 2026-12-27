@@ -29,6 +29,7 @@
 import { readFile } from 'fs/promises'
 import { createScopedLogger, CONSOLE_LOGGER, type Logger } from '@polo-ai/server-core/runtime'
 import { AbortReason } from '@polo-ai/shared/agent'
+import type { PlanSubmitToolOutcome } from '@polo-ai/session-tools-core'
 import type { Message } from '@polo-ai/core/types'
 
 const sessionLog: Logger = createScopedLogger(CONSOLE_LOGGER, 'session')
@@ -80,17 +81,39 @@ export type PlanReviewAction =
   | { action: 'discard'; planPath: string }
 
 /**
+ * Options for {@link handlePlanSubmitted}.
+ */
+export interface HandlePlanSubmittedOptions {
+  /**
+   * POO-565 U5 (D17): whether anyone on THIS turn can review/approve plans
+   * (computed by SessionManager via computePlanReviewEligibility). Default
+   * true (the attended handoff). False = UNATTENDED: the plan message is
+   * still written and persisted (the WeChat notice points desktop users at
+   * it), the `plan_submitted {review:'unattended'}` event goes out, but the
+   * turn is NOT interrupted, `goalPlanReviewPending` stays unset and NO
+   * `complete` is emitted — the SubmitPlan handler answers with the
+   * unattended notice and the model keeps working.
+   */
+  reviewEligible?: boolean
+}
+
+/**
  * Extracted from SessionManager's onPlanSubmitted callback (U4). Writes the
  * plan message, stamps `pendingPlanReview`, sends `plan_submitted
  * {review:'awaiting_review'}` and interrupts the turn for the handoff.
- * U5 will add the unattended branch on top of this seam.
+ *
+ * U5 (D17): with `reviewEligible: false` the unattended branch runs instead —
+ * write + persist + `review:'unattended'` event only, and the caller returns
+ * `{kind:'unattended'}` so the tool result tells the model to keep going.
  */
 export async function handlePlanSubmitted(
   host: PlanReviewHost,
   managed: ManagedSessionLike,
   planPath: string,
-): Promise<void> {
-  sessionLog.info(`Plan submitted for session ${managed.id}:`, planPath)
+  options?: HandlePlanSubmittedOptions,
+): Promise<PlanSubmitToolOutcome> {
+  const reviewEligible = options?.reviewEligible !== false
+  sessionLog.info(`Plan submitted for session ${managed.id}:`, planPath, reviewEligible ? '(awaiting review)' : '(unattended)')
   try {
     // Read the plan file content
     const planContent = await readFile(planPath, 'utf-8')
@@ -128,20 +151,31 @@ export async function handlePlanSubmitted(
     managed.lastMessageRole = 'plan'
 
     // POO-565 U4: persist the review-pending record so a restart restores the
-    // review surface (and resolvePlanReview can clear it).
+    // review surface (and resolvePlanReview can clear it). Also stamped on the
+    // unattended branch: the plan message stays awaiting, so a desktop user
+    // arriving later (the WeChat notice's promise) can still resolve it.
     managed.pendingPlanReview = {
       planPath,
       planMessageId: planMessage.id,
       submittedAt: planMessage.timestamp,
     }
 
-    // Send event to renderer
+    // Send event to renderer — the `review` discriminates the two branches.
     host.sendEvent({
       type: 'plan_submitted',
       sessionId: managed.id,
       message: planMessage,
-      review: 'awaiting_review',
+      ...(reviewEligible ? { review: 'awaiting_review' } : { review: 'unattended' }),
     }, managed.workspace.id)
+
+    if (!reviewEligible) {
+      // POO-565 U5 (D17): UNATTENDED — nobody can review or approve plans on
+      // this turn. Do NOT interrupt, do NOT set goalPlanReviewPending, do NOT
+      // send `complete`: the turn keeps running and the SubmitPlan tool result
+      // (the unattended notice) flows back to the model.
+      host.persistSession(managed)
+      return { kind: 'unattended' }
+    }
 
     // Interrupt execution - plan presentation is a stopping point
     // The user needs to review and respond before continuing
@@ -172,8 +206,12 @@ export async function handlePlanSubmitted(
 
     // Persist session state (also when the turn had already ended).
     host.persistSession(managed)
+    return { kind: 'awaiting_review' }
   } catch (error) {
     sessionLog.error(`Failed to read plan file:`, error)
+    // The plan message never landed — nothing is awaiting review. The handler
+    // falls back to the waiting text (the historical failure behavior).
+    return { kind: 'awaiting_review' }
   }
 }
 

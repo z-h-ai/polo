@@ -2359,6 +2359,7 @@
   "plan.additionalUserContext": "Zusätzlicher Benutzerkontext",
   "plan.approved": "Plan genehmigt, bitte ausführen.",
   "plan.executeImmediately": "Den Plan sofort ausführen",
+  "plan.review.readyNotice": "Plan ist bereit – bitte am Computer bestätigen.",
   "plan.worksForComplex": "Am besten für komplexe, umfangreichere Pläne geeignet",
   "poo205.create.goOrganization": "Zu „{{name}}“ wechseln",
   "poo205.create.orgRequired": "Projekte entstehen im Organisationsraum. Betrete zuerst einen Organisationsraum.",

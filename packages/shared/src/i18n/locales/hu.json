@@ -2359,6 +2359,7 @@
   "plan.additionalUserContext": "További felhasználói kontextus",
   "plan.approved": "Terv jóváhagyva, kérlek hajtsd végre.",
   "plan.executeImmediately": "A terv azonnali végrehajtása",
+  "plan.review.readyNotice": "A terv kész – kérlek, a számítógépen erősítsd meg.",
   "plan.worksForComplex": "Összetett, hosszabb tervekhez a legjobb",
   "poo205.create.goOrganization": "Ugrás ide: „{{name}}”",
   "poo205.create.orgRequired": "A projekt létrehozása a szervezeti térben történik. Előbb lépj be egy szervezeti térbe.",

@@ -349,7 +349,9 @@ export function createClaudeSessionToolContext(
     onPlanSubmitted: (planPath: string) => {
       setLastPlanFilePath(sessionId, planPath);
       const callbacks = getSessionScopedToolCallbacks(sessionId);
-      callbacks?.onPlanSubmitted?.(planPath);
+      // POO-565 U5: propagate the outcome (unattended vs awaiting review) —
+      // the SubmitPlan handler awaits it and picks the tool result off it.
+      return callbacks?.onPlanSubmitted?.(planPath);
     },
     onAuthRequest: (request: unknown) => {
       const callbacks = getSessionScopedToolCallbacks(sessionId);

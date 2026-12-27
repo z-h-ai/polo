@@ -2359,6 +2359,7 @@
   "plan.additionalUserContext": "额外的用户上下文",
   "plan.approved": "计划已批准，请执行。",
   "plan.executeImmediately": "立即执行计划",
+  "plan.review.readyNotice": "计划已就绪，请在电脑确认",
   "plan.worksForComplex": "适用于复杂或较长的计划",
   "poo205.create.goOrganization": "前往「{{name}}」",
   "poo205.create.orgRequired": "创建项目需要在组织空间中进行，请先进入你的组织空间。",

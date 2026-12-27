@@ -375,6 +375,8 @@ export type {
 export type {
   SessionToolContext,
   SessionToolCallbacks,
+  // POO-565 U5: plan submission outcome (unattended vs awaiting review)
+  PlanSubmitToolOutcome,
   // POO-361: one session-tool argument rejection (observability payload for
   // the hosts' diagnostic wiring, carried by SessionToolContext.onArgsRejected).
   SessionToolArgsRejectedInfo,

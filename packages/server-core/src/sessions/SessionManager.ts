@@ -1613,6 +1613,13 @@ interface ManagedSession {
    */
    activeTurnSource?: InvocationSource
   /**
+   * POO-565 U5 (D17): the CURRENT turn's messaging plan-review capability —
+   * SendMessageOptions.planReviewCapable bound to the same processing
+   * generation as activeTurnSource (Telegram/Lark true, WeChat etc. false).
+   * Only consulted when the active turn's source is 'messaging'.
+   */
+   activeTurnPlanReviewCapable?: boolean
+  /**
    * Question-lifecycle TOMBSTONE. Set AFTER a
    * durable stop/archive clear of the pending question; cleared when a NEW
    * turn starts (generation bump). A late onQuestionRequested callback from
@@ -2033,6 +2040,28 @@ export function computeRequestUserInputEligibility(
     return hidden === true && isMini === true
   }
   return !hidden && !isMini
+}
+
+/**
+ * POO-565 U5 (D17): per-turn eligibility for the plan review handoff — can
+ * anyone on THIS turn review and approve a submitted plan?
+ * - Desktop interactive turns (not hidden, not mini): yes.
+ * - Messaging turns: only when the platform can render the approval card
+ *   (SendMessageOptions.planReviewCapable — Telegram/Lark true). WeChat and
+ *   friends stay unattended: they still get the plain ready notice (D17),
+ *   but no turn pause and no Goal review marker.
+ * - automation / headless / internal (spawn_session children ride
+ *   'internal'): no — fail closed like the other eligibility matrices.
+ */
+export function computePlanReviewEligibility(
+  invocationSource: InvocationSource | undefined,
+  hidden: boolean | undefined,
+  isMini: boolean | undefined,
+  messagingReviewCapable: boolean | undefined,
+): boolean {
+  if (invocationSource === 'desktop') return !hidden && !isMini
+  if (invocationSource === 'messaging') return messagingReviewCapable === true
+  return false
 }
 
 /**
@@ -11875,9 +11904,18 @@ export class SessionManager implements ISessionManager {
       // R38-2: registered through the authoritative guard inventory.
       // POO-565 U4: the body lives in plan-review.ts (handlePlanSubmitted) —
       // SessionManager only wires the host surface.
+      // POO-565 U5 (D17): the eligibility verdict rides the ACTIVE turn
+      // (source + messaging capability), and the outcome flows back to the
+      // SubmitPlan handler. CLI sessions no longer throw here — they run the
+      // unattended branch like any other unreviewable entry point.
       managed.agent.onPlanSubmitted = this.guardManagedCallback(managed, 'agent.onPlanSubmitted', async (planPath) => {
-        if (this.isOwnedCliSession(managed)) throw new Error('CLI_INTERACTIVE_REQUEST_UNSUPPORTED')
-        await handlePlanSubmitted(this.planReviewHost(), managed, planPath)
+        const reviewEligible = computePlanReviewEligibility(
+          managed.activeTurnSource,
+          managed.hidden,
+          managed.systemPromptPreset === 'mini',
+          managed.activeTurnPlanReviewCapable,
+        )
+        return await handlePlanSubmitted(this.planReviewHost(), managed, planPath, { reviewEligible })
       })
 
       // Wire up onAuthRequest to add auth message to conversation and pause execution
@@ -15307,7 +15345,7 @@ export class SessionManager implements ISessionManager {
     let planTurnResolution: ResolvedPlanTurn | undefined
     if (claimedAtEntry) {
       managed.turnStartReserved = true
-      this.applyTurnInvocationSource(managed, invocationSource)
+      this.applyTurnInvocationSource(managed, invocationSource, options)
       // NOTE: the owner's execution registration runs INSIDE the locked
       // section (see the owner path below), not here: awaiting it between
       // the claim and the lock would open a window where an answer/another
@@ -15531,7 +15569,7 @@ export class SessionManager implements ISessionManager {
         // requests from this turn stamp THIS source — messages that arrive
         // mid-turn and get queued keep their own options for their own future
         // turn.
-        this.applyTurnInvocationSource(managed, invocationSource)
+        this.applyTurnInvocationSource(managed, invocationSource, options)
 
         // ProductSpace execution registration (R33-1/R37-4): the owner
         // registers its immutable execution scope HERE — inside the lock,
@@ -19081,9 +19119,17 @@ export class SessionManager implements ISessionManager {
    * queued/steered messages keep their own options for their own future turn
    * and never overwrite an in-flight turn's source.
    */
-  private applyTurnInvocationSource(managed: ManagedSession, invocationSource: InvocationSource): void {
+  private applyTurnInvocationSource(
+    managed: ManagedSession,
+    invocationSource: InvocationSource,
+    turnOptions?: { planReviewCapable?: boolean },
+  ): void {
     managed.invocationSource = invocationSource
     managed.activeTurnSource = invocationSource
+    // POO-565 U5 (D17): bind the messaging review capability to the SAME
+    // processing generation as the source — queued/steered messages keep
+    // their own options for their own future turn.
+    managed.activeTurnPlanReviewCapable = turnOptions?.planReviewCapable === true
     const allowRequestUserInput = computeRequestUserInputEligibility(
       invocationSource,
       managed.hidden,

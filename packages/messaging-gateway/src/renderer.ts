@@ -44,6 +44,8 @@ function bindingOpts(binding: ChannelBinding): SendOptions {
   return binding.threadId !== undefined ? { threadId: binding.threadId } : {}
 }
 import type { PlanTokenRegistry } from './plan-tokens'
+// POO-565 U5 (D17): the no-button platforms' ready notice is localized.
+import { i18n } from '@polo-ai/shared/i18n'
 
 /** Session event shape (subset of the full SessionEvent from server-core). */
 export interface SessionEvent {
@@ -578,11 +580,13 @@ Approve in the desktop app to continue.`,
     binding: ChannelBinding,
     adapter: PlatformAdapter,
   ): Promise<void> {
-    // WhatsApp: no interactive buttons yet — keep the generic pointer.
-    if (binding.platform === 'whatsapp') {
+    // POO-565 U5 (D17): the no-button platforms (WhatsApp / WeChat / WeCom)
+    // get the plain ready notice for BOTH review states — attended or
+    // unattended, the plan is ready and the desktop is where it is confirmed.
+    if (binding.platform === 'whatsapp' || binding.platform === 'wechat' || binding.platform === 'wecom') {
       await adapter.sendText(
         binding.channelId,
-        '📝 A plan is ready for review. Open the desktop app to inspect and approve it.',
+        `📝 ${i18n.t('plan.review.readyNotice')}`,
         bindingOpts(binding),
       )
       return

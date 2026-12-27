@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { handlePlanSubmitted, resolvePlanReview, type PlanReviewHost, type ManagedSessionLike } from '../plan-review'
+import { computePlanReviewEligibility } from '../SessionManager'
 import { readSessionJsonl } from '@polo-ai/shared/sessions/jsonl'
 
 // POO-565 U4 (PLAN-03 / PLAN-04): the three-exit plan review. The overlay is
@@ -108,6 +109,131 @@ describe('plan-review: handlePlanSubmitted (extracted body)', () => {
 
     await handlePlanSubmitted(host, managed, planPath)
     expect((managed.messages.find(m => m.id === 'p-old') as { planReviewState?: string }).planReviewState).toBe('superseded')
+  })
+})
+
+describe('plan-review: U5 unattended branch (D17)', () => {
+  it('computePlanReviewEligibility: desktop×visible=yes, hidden/mini=no, messaging only when capable, automation/headless/internal/child=no', () => {
+    const YES = true
+    expect(computePlanReviewEligibility('desktop', false, false, undefined)).toBe(YES)
+    expect(computePlanReviewEligibility('desktop', true, false, undefined)).toBe(false)
+    expect(computePlanReviewEligibility('desktop', false, true, undefined)).toBe(false)
+    // messaging: rides SendMessageOptions.planReviewCapable (default false).
+    expect(computePlanReviewEligibility('messaging', false, false, true)).toBe(YES)
+    expect(computePlanReviewEligibility('messaging', false, false, false)).toBe(false)
+    expect(computePlanReviewEligibility('messaging', false, false, undefined)).toBe(false)
+    // Unreviewable entry points — automation, headless, internal (spawn_session
+    // children ride 'internal'), unknown.
+    expect(computePlanReviewEligibility('automation', false, false, true)).toBe(false)
+    expect(computePlanReviewEligibility('headless', false, false, true)).toBe(false)
+    expect(computePlanReviewEligibility('internal', false, false, true)).toBe(false)
+    expect(computePlanReviewEligibility(undefined, false, false, true)).toBe(false)
+  })
+
+  it('an unattended submission writes + persists the plan but does NOT interrupt, complete, or set the goal marker', async () => {
+    const { host, calls } = makeHost()
+    const managed = makeManaged({ planMode: true, goalPlanReviewPending: undefined })
+
+    const dir = mkdtempSync(join(tmpdir(), 'plan-review-unattended-'))
+    tempDirs.push(dir)
+    const planPath = join(dir, 'plan.md')
+    writeFileSync(planPath, '# Unattended Plan', 'utf-8')
+
+    const outcome = await handlePlanSubmitted(host, managed, planPath, { reviewEligible: false })
+
+    // The tool outcome tells the handler to hand back the unattended notice.
+    expect(outcome).toEqual({ kind: 'unattended' })
+    // The plan message landed and stays awaiting (a desktop user arriving
+    // later — the WeChat notice's promise — can still resolve it).
+    const planMessage = managed.messages.find(m => m.role === 'plan')
+    expect(planMessage?.planPath).toBe(planPath)
+    expect(managed.pendingPlanReview?.planPath).toBe(planPath)
+    // review:'unattended' on the event.
+    const submitted = events(calls).find(e => e.type === 'plan_submitted') as { review?: string } | undefined
+    expect(submitted?.review).toBe('unattended')
+    // NO turn interruption (no setProcessing / consumeTitle / browser release)
+    // and NO complete event — the turn keeps running.
+    expect(calls.some(c => c.kind === 'setProcessing')).toBe(false)
+    expect(calls.some(c => c.kind === 'consumeTitle')).toBe(false)
+    expect(calls.some(c => c.kind === 'releaseBrowser')).toBe(false)
+    expect(events(calls).some(e => e.type === 'complete')).toBe(false)
+    // The Goal run is untouched — nothing is waiting for review.
+    expect(managed.goalPlanReviewPending).toBeUndefined()
+    // State was still persisted.
+    expect(calls.some(c => c.kind === 'persist')).toBe(true)
+  })
+
+  it('a messaging turn: capable platform keeps the attended handoff, incapable platform goes unattended (wired via eligibility)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'plan-review-messaging-'))
+    tempDirs.push(dir)
+    const planPath = join(dir, 'plan.md')
+    writeFileSync(planPath, '# Messaging Plan', 'utf-8')
+
+    // Telegram/Lark turn (planReviewCapable=true) → attended handoff.
+    const attended = makeHost()
+    const attendedOutcome = await handlePlanSubmitted(
+      attended.host,
+      makeManaged(),
+      planPath,
+      { reviewEligible: computePlanReviewEligibility('messaging', false, false, true) },
+    )
+    expect(attendedOutcome).toEqual({ kind: 'awaiting_review' })
+    expect(attended.calls.some(c => c.kind === 'setProcessing')).toBe(true)
+    expect((events(attended.calls).find(e => e.type === 'plan_submitted') as { review?: string })?.review).toBe('awaiting_review')
+
+    // WeChat turn (planReviewCapable=false, default) → unattended.
+    const unattended = makeHost()
+    const unattendedOutcome = await handlePlanSubmitted(
+      unattended.host,
+      makeManaged(),
+      planPath,
+      { reviewEligible: computePlanReviewEligibility('messaging', false, false, false) },
+    )
+    expect(unattendedOutcome).toEqual({ kind: 'unattended' })
+    expect((events(unattended.calls).find(e => e.type === 'plan_submitted') as { review?: string })?.review).toBe('unattended')
+  })
+
+  it('an internal-source turn (CLI exec / spawn_session child) is unattended — plan submission no longer throws for CLI sessions', async () => {
+    const { host, calls } = makeHost()
+    const managed = makeManaged()
+    const dir = mkdtempSync(join(tmpdir(), 'plan-review-cli-'))
+    tempDirs.push(dir)
+    const planPath = join(dir, 'plan.md')
+    writeFileSync(planPath, '# CLI Plan', 'utf-8')
+
+    // The wiring computes eligibility from the ACTIVE turn source; an owned
+    // CLI session's turns ride 'internal' → reviewEligible=false. The old
+    // CLI_INTERACTIVE_REQUEST_UNSUPPORTED throw is GONE — this resolves.
+    const outcome = await handlePlanSubmitted(
+      host,
+      managed,
+      planPath,
+      { reviewEligible: computePlanReviewEligibility('internal', false, false, undefined) },
+    )
+    expect(outcome).toEqual({ kind: 'unattended' })
+    expect(calls.some(c => c.kind === 'setProcessing')).toBe(false)
+    expect(events(calls).some(e => e.type === 'complete')).toBe(false)
+  })
+
+  it('the desktop attended handoff is unchanged (interrupt + goal marker + complete + awaiting_review)', async () => {
+    const { host, calls } = makeHost()
+    const managed = makeManaged()
+    const dir = mkdtempSync(join(tmpdir(), 'plan-review-desktop-'))
+    tempDirs.push(dir)
+    const planPath = join(dir, 'plan.md')
+    writeFileSync(planPath, '# Desktop Plan', 'utf-8')
+
+    const outcome = await handlePlanSubmitted(
+      host,
+      managed,
+      planPath,
+      { reviewEligible: computePlanReviewEligibility('desktop', false, false, undefined) },
+    )
+    expect(outcome).toEqual({ kind: 'awaiting_review' })
+    expect(calls.some(c => c.kind === 'setProcessing')).toBe(true)
+    expect(managed.goalPlanReviewPending).toBe(true)
+    expect(events(calls).some(e => e.type === 'complete')).toBe(true)
+    expect((events(calls).find(e => e.type === 'plan_submitted') as { review?: string })?.review).toBe('awaiting_review')
   })
 })
 

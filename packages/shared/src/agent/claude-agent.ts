@@ -1052,7 +1052,8 @@ export class ClaudeAgent extends BaseAgent {
     registerSessionScopedToolCallbacks(sessionId, {
       onPlanSubmitted: (planPath) => {
         this.onDebug?.(`[ClaudeAgent] onPlanSubmitted received: ${planPath}`);
-        this.onPlanSubmitted?.(planPath);
+        // POO-565 U5: forward the outcome — the SubmitPlan handler awaits it.
+        return this.onPlanSubmitted?.(planPath);
       },
       onAuthRequest: (request) => {
         this.onDebug?.(`[ClaudeAgent] onAuthRequest received: ${request.sourceSlug} (type: ${request.type})`);

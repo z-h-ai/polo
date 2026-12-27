@@ -12,6 +12,7 @@
  */
 
 import { describe, expect, it, beforeEach } from 'bun:test'
+import { i18n, setupI18n } from '@polo-ai/shared/i18n'
 import { Renderer, type SessionEvent } from '../renderer'
 import {
   DEFAULT_BINDING_CONFIG,
@@ -563,6 +564,9 @@ describe('Renderer — WhatsApp desktop-only approvals', () => {
   })
 
   it('plan_submitted on WhatsApp sends an informational desktop-only message', async () => {
+    // POO-565 U5 (D17): the no-button platforms' notice is the localized
+    // readyNotice (replacing the old hardcoded desktop-app pointer).
+    setupI18n()
     const renderer = new Renderer()
     const adapter = makeAdapter({ inlineButtons: false, messageEditing: false, markdown: 'whatsapp' })
     ;(adapter as any).platform = 'whatsapp'
@@ -584,7 +588,7 @@ describe('Renderer — WhatsApp desktop-only approvals', () => {
 
     const sends = adapter.calls.filter((c) => c.kind === 'sendText')
     expect(sends).toHaveLength(1)
-    expect(sends[0]!.text).toContain('plan is ready')
-    expect(sends[0]!.text).toContain('desktop app')
+    expect(sends[0]!.text).toContain(i18n.t('plan.review.readyNotice'))
+    expect(adapter.calls.some((c) => c.kind === 'sendButtons')).toBe(false)
   })
 })
