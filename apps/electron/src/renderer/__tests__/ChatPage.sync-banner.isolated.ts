@@ -212,7 +212,7 @@ mock.module('@/context/AppShellContext', () => ({
     setOption: noop,
     setOptions: noop,
     setPermissionMode: noop,
-    isSafeModeActive: () => false,
+    isPlanModeActive: () => false,
   }),
   usePendingPermission: () => undefined,
   usePendingCredential: () => undefined,

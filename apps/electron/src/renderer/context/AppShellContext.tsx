@@ -505,7 +505,8 @@ export function useSessionOptionsFor(sessionId: string): {
   setOption: <K extends keyof SessionOptions>(key: K, value: SessionOptions[K]) => void
   setOptions: (updates: SessionOptionUpdates) => void
   setPermissionMode: (mode: PermissionMode) => void
-  isSafeModeActive: () => boolean
+  /** POO-565: whether the session's plan-mode overlay is on (read-only enforced). */
+  isPlanModeActive: () => boolean
 } {
   const { sessionOptions, onSessionOptionsChange } = useAppShellContext()
 
@@ -526,18 +527,16 @@ export function useSessionOptionsFor(sessionId: string): {
     setOption('permissionMode', mode)
   }, [setOption])
 
-  // POO-565 (transitional, U3 renames to isPlanModeActive): the read-only
-  // 'safe' permission mode is gone; the overlay state joins SessionOptions
-  // with the storage codec work.
-  const isSafeModeActive = useCallback(() => {
-    return false
-  }, [])
+  // POO-565: the plan overlay replaces the read-only 'safe' permission mode.
+  const isPlanModeActive = useCallback(() => {
+    return options.planMode === true
+  }, [options.planMode])
 
   return {
     options,
     setOption,
     setOptions,
     setPermissionMode,
-    isSafeModeActive,
+    isPlanModeActive,
   }
 }

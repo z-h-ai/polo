@@ -72,6 +72,8 @@ interface ScopeDraft {
   elementReferences: WebElementReference[]
   projectAssetRefs: ProjectAssetMentionDraft[]
   permissionMode?: PermissionMode
+  /** POO-565: the landing draft's plan-overlay toggle (SHIFT+TAB). */
+  planMode?: boolean
   /** POO-391 缺陷② (fix-E): the workspace default permission mode this
    * draft's picked mode was last validated against — `undefined` means the
    * draft has never been synced under a loaded default (first-load window:
@@ -508,9 +510,11 @@ export function ProjectConversationEmptyState({
         // instructions) the entry published. Without an entered project the
         // creation stays unbound (the trusted side owns the default binding).
         const entered = getActiveProjectFor(accountId, productSpaceId)
-        const permissionModeOption = draft.permissionMode
-          ? { permissionMode: draft.permissionMode }
-          : {}
+        const permissionModeOption = {
+          ...(draft.permissionMode ? { permissionMode: draft.permissionMode } : {}),
+          // POO-565: the overlay toggle rides into the created session.
+          ...(draft.planMode !== undefined ? { planMode: draft.planMode } : {}),
+        }
         const session = await onCreateSession(workspaceId, entered
           ? {
             ...permissionModeOption,
@@ -630,15 +634,11 @@ export function ProjectConversationEmptyState({
   const projectPaneVisible = projectScope !== null && projectTab !== 'messages'
   const projectPaneKey = `${accountId}:${productSpaceId}:${projectId ?? ''}`
 
-  // POO-249: Shift+Tab cycles permission mode on the landing page when no
-  // project sub-pane (文件/事实) or modal overlay is open.
+  // POO-249 (POO-565): Shift+Tab toggles the landing draft's plan overlay when
+  // no project sub-pane (文件/事实) or modal overlay is open — the base
+  // permission mode is untouched.
   useAction('chat.cyclePermissionMode', () => {
-    const modes = enabledModes && enabledModes.length >= 2
-      ? enabledModes
-      : DEFAULT_CYCLABLE_PERMISSION_MODES
-    const currentIndex = modes.indexOf(activePermissionMode)
-    const nextIndex = currentIndex === -1 ? 0 : (currentIndex + 1) % modes.length
-    handlePermissionModeChange(modes[nextIndex])
+    draft.planMode = !(draft.planMode === true)
   }, {
     enabled: () => !projectPaneVisible && !hasOpenOverlay(),
   })

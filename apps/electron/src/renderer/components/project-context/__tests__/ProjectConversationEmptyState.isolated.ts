@@ -1128,17 +1128,18 @@ describe('ProjectConversationEmptyState 极简落地页 + 一次性拉人 (PROJ-
     expect(screen.getByTestId('empty-state-composer').getAttribute('data-permission-mode')).toBe('allow-all')
 
     // Open dropdown: goal-mode item must NOT appear (no onGoalModeToggle on landing).
+    // POO-565: the dropdown offers the two base modes only.
     fireEvent.click(trigger)
-    await waitFor(() => expect(screen.getByText(i18n.t('mode.safe'))).toBeTruthy())
+    await waitFor(() => expect(screen.getByText(i18n.t('mode.askToEdit'))).toBeTruthy())
     expect(screen.queryByText(i18n.t('goal.modeMenuLabel'))).toBeNull()
 
-    // Select 'safe' mode and send first message.
-    fireEvent.click(screen.getByText(i18n.t('mode.safe')))
-    expect(screen.getByTestId('empty-state-composer').getAttribute('data-permission-mode')).toBe('safe')
+    // Select the 'ask' base mode and send first message.
+    fireEvent.click(screen.getByText(i18n.t('mode.askToEdit')))
+    expect(screen.getByTestId('empty-state-composer').getAttribute('data-permission-mode')).toBe('ask')
 
     fireEvent.click(screen.getByTestId('empty-state-send'))
     await waitFor(() => expect(createArgs).toHaveLength(1))
-    expect(createArgs[0].options?.permissionMode).toBe('safe')
+    expect(createArgs[0].options?.permissionMode).toBe('ask')
   })
 
   it('compact landing omits desktop toolbarLeadingSlot, wires compact permission selector, and forwards chosen mode to onCreateSession', async () => {
@@ -1173,50 +1174,92 @@ describe('ProjectConversationEmptyState 极简落地页 + 一次性拉人 (PROJ-
     expect(createArgs[0].options?.permissionMode).toBe('allow-all')
   })
 
-  it('Shift+Tab (chat.cyclePermissionMode) cycles landing permissionMode and stops when project pane or overlay is open', async () => {
+  it('Shift+Tab (chat.cyclePermissionMode) toggles the landing plan overlay and never touches the base mode (POO-565)', async () => {
     makeHarness()
+    const createArgs: Array<{ options?: Record<string, unknown> }> = []
     const contextValue = {
-      onCreateSession: async () => ({
-        id: 'session-cycle',
-        accountId: SCOPE.accountId,
-        productSpaceId: SCOPE.productSpaceId,
-        projectId: ACTIVE_PROJECT.projectId,
-      }),
+      onCreateSession: async (_workspaceId: string, options?: Record<string, unknown>) => {
+        createArgs.push({ options })
+        return {
+          id: 'session-cycle',
+          accountId: SCOPE.accountId,
+          productSpaceId: SCOPE.productSpaceId,
+          projectId: ACTIVE_PROJECT.projectId,
+        }
+      },
       onSendMessage: () => {},
       filePreview: null,
       filePreviewVisible: false,
       isCompactMode: false,
-      enabledModes: ['safe', 'ask', 'allow-all'],
+      enabledModes: ['ask', 'allow-all'],
     }
     renderEmptyState(contextValue)
 
     const composer = screen.getByTestId('empty-state-composer')
-    // POO-363 规则 01: initial mode is the shared default (allow-all).
+    // POO-363 规则 01: initial mode is the shared default (allow-all). SHIFT+TAB
+    // no longer rotates it (POO-565) — the base mode stays untouched.
     expect(composer.getAttribute('data-permission-mode')).toBe('allow-all')
 
-    // Shift+Tab cycles allow-all -> safe -> ask (harness enables all 3 modes)
+    // Shift+Tab #1 → plan overlay ON; Shift+Tab #2 → OFF.
     fireEvent.keyDown(document.body, { key: 'Tab', code: 'Tab', shiftKey: true })
-    expect(composer.getAttribute('data-permission-mode')).toBe('safe')
-
     fireEvent.keyDown(document.body, { key: 'Tab', code: 'Tab', shiftKey: true })
-    expect(composer.getAttribute('data-permission-mode')).toBe('ask')
 
-    // When a dialog overlay is open, Shift+Tab must NOT cycle (mode stays at 'ask')
+    // The first send carries the toggled overlay; NO setPermissionMode-style
+    // explicit base mode rides along (the draft pick is untouched).
+    fireEvent.click(screen.getByTestId('empty-state-send'))
+    await waitFor(() => expect(createArgs).toHaveLength(1))
+    expect(createArgs[0].options?.permissionMode).toBeUndefined()
+    expect(createArgs[0].options?.planMode).toBe(false)
+
+    // A follow-up Shift+Tab turns the overlay back ON for the next session.
+    fireEvent.keyDown(document.body, { key: 'Tab', code: 'Tab', shiftKey: true })
+    fireEvent.click(screen.getByTestId('empty-state-send'))
+    await waitFor(() => expect(createArgs).toHaveLength(2))
+    expect(createArgs[1].options?.permissionMode).toBeUndefined()
+    expect(createArgs[1].options?.planMode).toBe(true)
+  })
+
+  it('Shift+Tab is suppressed while a dialog overlay or project sub-pane is open (POO-565)', async () => {
+    makeHarness()
+    const createArgs: Array<{ options?: Record<string, unknown> }> = []
+    const contextValue = {
+      onCreateSession: async (_workspaceId: string, options?: Record<string, unknown>) => {
+        createArgs.push({ options })
+        return {
+          id: 'session-cycle-gated',
+          accountId: SCOPE.accountId,
+          productSpaceId: SCOPE.productSpaceId,
+          projectId: ACTIVE_PROJECT.projectId,
+        }
+      },
+      onSendMessage: () => {},
+      filePreview: null,
+      filePreviewVisible: false,
+      isCompactMode: false,
+      enabledModes: ['ask', 'allow-all'],
+    }
+    renderEmptyState(contextValue)
+
+    // When a dialog overlay is open, Shift+Tab must NOT toggle the overlay.
     const dialog = document.createElement('div')
     dialog.setAttribute('role', 'dialog')
     document.body.appendChild(dialog)
     try {
       fireEvent.keyDown(document.body, { key: 'Tab', code: 'Tab', shiftKey: true })
-      expect(composer.getAttribute('data-permission-mode')).toBe('ask')
     } finally {
       dialog.remove()
     }
 
-    // When project sub-pane (文件) is visible, Shift+Tab must NOT cycle
+    // When the project sub-pane (文件) is visible, Shift+Tab must NOT toggle.
     const filesBtn = screen.getByTestId('pc-tab-files')
     fireEvent.click(filesBtn)
     fireEvent.keyDown(document.body, { key: 'Tab', code: 'Tab', shiftKey: true })
-    expect(composer.getAttribute('data-permission-mode')).toBe('ask')
+
+    // Neither suppressed press reached the draft: the created session options
+    // carry no planMode key at all.
+    fireEvent.click(screen.getByTestId('empty-state-send'))
+    await waitFor(() => expect(createArgs).toHaveLength(1))
+    expect(createArgs[0].options?.planMode).toBeUndefined()
   })
 
   it('switching between Project A and Project B keeps per-project permissionMode drafts isolated without stale state', async () => {
@@ -1281,13 +1324,13 @@ describe('ProjectConversationEmptyState 极简落地页 + 一次性拉人 (PROJ-
       filePreview: null,
       filePreviewVisible: false,
       isCompactMode: true,
-      defaultPermissionMode: 'safe',
+      defaultPermissionMode: 'ask',
     }
     const retryProject = { ...ACTIVE_PROJECT, projectId: 'proj-retry-mode', name: '重试项目' }
     setActiveProject(retryProject)
     renderEmptyState(contextValue)
 
-    expect(screen.getByTestId('empty-state-composer').getAttribute('data-permission-mode')).toBe('safe')
+    expect(screen.getByTestId('empty-state-composer').getAttribute('data-permission-mode')).toBe('ask')
 
     // User selects 'allow-all'
     fireEvent.click(screen.getByTestId('compact-permission-mode-trigger'))
@@ -1299,13 +1342,13 @@ describe('ProjectConversationEmptyState 极简落地页 + 一次性拉人 (PROJ-
     expect(createArgs[0].options?.permissionMode).toBe('allow-all')
     expect(screen.getByTestId('empty-state-composer').getAttribute('data-permission-mode')).toBe('allow-all')
 
-    // Retry succeeds -> sends 'allow-all', then clears draft and resets to workspace default ('safe')
+    // Retry succeeds -> sends 'allow-all', then clears draft and resets to workspace default ('ask')
     shouldFail = false
     fireEvent.click(screen.getByTestId('empty-state-send'))
     await waitFor(() => expect(createArgs).toHaveLength(2))
     expect(createArgs[1].options?.permissionMode).toBe('allow-all')
     await waitFor(() => {
-      expect(screen.getByTestId('empty-state-composer').getAttribute('data-permission-mode')).toBe('safe')
+      expect(screen.getByTestId('empty-state-composer').getAttribute('data-permission-mode')).toBe('ask')
     })
   })
 
@@ -1326,13 +1369,13 @@ describe('ProjectConversationEmptyState 极简落地页 + 一次性拉人 (PROJ-
       filePreview: null,
       filePreviewVisible: false,
       isCompactMode: false,
-      defaultPermissionMode: 'safe',
+      defaultPermissionMode: 'ask',
     }
     setActiveProject({ ...ACTIVE_PROJECT, projectId: 'proj-ws-default', name: '默认权限项目' })
     renderEmptyState(contextValue)
 
-    // UI displays workspace default ('safe')
-    expect(screen.getByTestId('empty-state-composer').getAttribute('data-permission-mode')).toBe('safe')
+    // UI displays workspace default ('ask')
+    expect(screen.getByTestId('empty-state-composer').getAttribute('data-permission-mode')).toBe('ask')
 
     // Sending without touching the picker omits permissionMode so SessionManager applies workspace default authoritatively
     fireEvent.click(screen.getByTestId('empty-state-send'))
@@ -1376,7 +1419,7 @@ describe('ProjectConversationEmptyState 极简落地页 + 一次性拉人 (PROJ-
       filePreview: null,
       filePreviewVisible: false,
       isCompactMode: false,
-      enabledModes: ['safe', 'ask', 'allow-all'],
+      enabledModes: ['ask', 'allow-all'],
     }
 
     setActiveProject({ ...ACTIVE_PROJECT, projectId: 'proj-competing-cycle', name: '竞争注册项目' })
@@ -1438,16 +1481,16 @@ describe('ProjectConversationEmptyState 极简落地页 + 一次性拉人 (PROJ-
     expect(composer.getAttribute('data-permission-mode')).toBe('allow-all')
     expect(trigger.textContent).toContain(i18n.t('mode.allow-all'))
 
-    // Dispatch Shift+Tab: landing page cycles allow-all -> safe -> ask,
-    // and the competing AppShell handler is NOT invoked (0 calls).
+    // Dispatch Shift+Tab: the landing page toggles the plan overlay (the base
+    // mode badge is untouched — POO-565) and the competing AppShell handler is
+    // NOT invoked (0 calls).
     fireEvent.keyDown(document.body, { key: 'Tab', code: 'Tab', shiftKey: true })
-    expect(composer.getAttribute('data-permission-mode')).toBe('safe')
-    expect(trigger.textContent).toContain(i18n.t('mode.safe'))
+    expect(composer.getAttribute('data-permission-mode')).toBe('allow-all')
+    expect(trigger.textContent).toContain(i18n.t('mode.allow-all'))
     expect(appShellCycleCalls).toHaveLength(0)
 
     fireEvent.keyDown(document.body, { key: 'Tab', code: 'Tab', shiftKey: true })
-    expect(composer.getAttribute('data-permission-mode')).toBe('ask')
-    expect(trigger.textContent).toContain(i18n.t('mode.ask'))
+    expect(composer.getAttribute('data-permission-mode')).toBe('allow-all')
     expect(appShellCycleCalls).toHaveLength(0)
   })
 })
