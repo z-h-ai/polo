@@ -888,6 +888,11 @@ test('W-SANDBOX-DEGRADE (P2-9/P1-4): app-sandbox removes bash AND file tools; th
     expect(body).not.toContain('shell commands')
     expect(body).toContain('REDUCED')
     expect(body).toContain('NO file tools')
+    // POO-563：降级尾部澄清必须排在 brief 之后（brief 宣称 shell，尾部压住）。
+    expect(body).toContain('capability brief above may describe broader tools')
+    expect(body.indexOf('capability brief above may describe broader tools')).toBeGreaterThan(
+      body.indexOf('NO file tools'),
+    )
   })
 }, 60_000)
 

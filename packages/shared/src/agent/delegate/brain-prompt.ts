@@ -55,6 +55,11 @@ export function brainToolDisclosureLine(granted: BrainGrantedSurface): string {
  */
 const REDUCED_NOTE = 'Your requested tool surface was REDUCED by this environment\'s sandbox policy: the tools described above are ALL you have — do not attempt the missing kinds, and report what could not be done.';
 
+/** 降级时追加在提示词最末（brief 之后）：brief 的能力描述按请求档位写成，
+ * 环境降级后实际授予面更窄——在末尾显式压住，避免脑子照 brief 尝试缺失的
+ * 工具（卡 B 审查 P2-1 的 worker 侧残留收口，POO-563）。 */
+const DEGRADED_BRIEF_TAIL_NOTE = 'Finally: a capability brief above may describe broader tools than you actually have in this environment (for example running commands or editing files). Your real tool surface is exactly the tool list declared at the top — stay inside it, and say plainly what could not be done.';
+
 export function amendBrainSystemPromptForGrantedSurface(
   systemPrompt: string,
   granted: BrainGrantedSurface,
@@ -75,6 +80,10 @@ export function amendBrainSystemPromptForGrantedSurface(
       if (line === replacement) return { prompt: systemPrompt, degraded: false };
       lines[i] = replacement;
       lines.splice(i + 1, 0, REDUCED_NOTE);
+      // 尾部澄清压住 brief：brief（任务简报）总在提示词末尾，降级说明必须
+      // 排在它之后才生效——否则脑子先读到「有 shell」的 brief 再无修正。
+      lines.push('');
+      lines.push(DEGRADED_BRIEF_TAIL_NOTE);
       return { prompt: lines.join('\n'), degraded: true };
     }
   }
