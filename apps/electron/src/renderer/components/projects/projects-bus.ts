@@ -218,6 +218,21 @@ export function publishProjectRemoved(projectId: string): void {
   for (const listener of projectDirectoryListeners) listener(event)
 }
 
+/** POO-562 S1 (复查): the production loss paths — reconcileOpenProjectTabs
+ * (the directory read is the authority) and closeProjectTabForLostProject
+ * (the prj_not_found closing move) — already own their tab closes and
+ * toasts, so this clears the matching last-active memory WITHOUT publishing
+ * a `removed` directory event: the TabShell bridge's removed branch must not
+ * re-run the closing move behind them (clear-only, 关页签逻辑保持现状).
+ * A remembered project that left the directory must not keep feeding a
+ * 「当前项目」 group; the listeners fire so a mounted consumer re-reads. */
+export function clearLastActiveProjectIfLost(projectId: string): void {
+  if (lastActiveProject?.projectId === projectId) {
+    lastActiveProject = null
+    notifyActiveProjectListeners()
+  }
+}
+
 /** Host-effect hygiene: drop the active project the moment its scope stamp
  * stops matching the committed account + organization space. Callers pass
  * their CURRENT live scope; a mismatch (or absence) is normalized to null. */

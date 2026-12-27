@@ -62,6 +62,12 @@ const {
   reconcileOpenProjectTabs,
   reconcileProjectTabRemovals,
 } = await import('../reconcile')
+const {
+  getLastActiveProjectFor,
+  setActiveProject,
+  subscribeProjectDirectory,
+  __resetLastActiveProjectForTests,
+} = await import('../projects-bus')
 
 function projectTab(projectId: string, name = `项目 ${projectId}`): TabInstance {
   return {
@@ -98,6 +104,10 @@ beforeEach(() => {
 })
 afterEach(() => {
   delete (toast as unknown as { error?: unknown }).error
+  // POO-562 S1 (复查): the bus memory is module-level and shared by every
+  // test file in this process — reset both slots the S1 tests wrote.
+  setActiveProject(null)
+  __resetLastActiveProjectForTests()
 })
 
 describe('reconcileProjectTabRemovals (pure)', () => {
@@ -414,5 +424,119 @@ describe('POO-537 — archived tabs survive reconciliation and wear the badge (A
       keepUnlistedProjectTabs: true,
     })
     expect(removals).toEqual([])
+  })
+})
+
+describe('POO-562 S1 (复查) — the directory authority drops the last-active memory', () => {
+  const memoryRef = (projectId: string, accountId = 'account-1', spaceId = 'space-1') => ({
+    accountId,
+    organizationProductSpaceId: spaceId,
+    projectId,
+    name: `项目 ${projectId}`,
+    myRole: 'member' as const,
+  })
+
+  it('a remembered project NEITHER list carries leaves the memory — clear-only, no removed event', () => {
+    setActiveProject(memoryRef('pj-gone'))
+    const events: unknown[] = []
+    const unsubscribe = subscribeProjectDirectory(event => { events.push(event) })
+    try {
+      const store = createStore()
+      const removals = reconcileOpenProjectTabs(store, {
+        visibleProjects: [{ id: 'pj-live', archivedAt: null }],
+        archivedProjects: [],
+        accountId: 'account-1',
+        organizationProductSpaceId: 'space-1',
+      })
+      expect(removals).toEqual([])
+      expect(getLastActiveProjectFor('account-1', 'space-1')).toBeNull()
+      // Clear-only: the TabShell bridge's removed branch must not re-run the
+      // closing move behind the reconcile's own.
+      expect(events).toEqual([])
+    } finally {
+      unsubscribe()
+    }
+  })
+
+  it('a remembered project still in the ARCHIVED partition stays remembered (A-08: archived stays usable)', () => {
+    setActiveProject(memoryRef('pj-archived'))
+    reconcileOpenProjectTabs(createStore(), {
+      visibleProjects: [{ id: 'pj-live', archivedAt: null }],
+      archivedProjects: [{ id: 'pj-archived', archivedAt: '2026-12-24T00:00:00Z' }],
+      accountId: 'account-1',
+      organizationProductSpaceId: 'space-1',
+    })
+    expect(getLastActiveProjectFor('account-1', 'space-1')?.projectId).toBe('pj-archived')
+  })
+
+  it('the unproven pass (keepUnlistedProjectTabs) defers the memory drop with the tab close; the fresh pair owns it', () => {
+    setActiveProject(memoryRef('pj-just-archived'))
+    const store = createStore()
+    reconcileOpenProjectTabs(store, {
+      visibleProjects: [{ id: 'pj-other', archivedAt: null }],
+      archivedProjects: [],
+      accountId: 'account-1',
+      organizationProductSpaceId: 'space-1',
+      keepUnlistedProjectTabs: true,
+    })
+    // Absence is not proven yet — memory stays with the kept tab.
+    expect(getLastActiveProjectFor('account-1', 'space-1')?.projectId).toBe('pj-just-archived')
+    // The fresh partition proves the loss — the follow-up reconcile drops it.
+    reconcileOpenProjectTabs(store, {
+      visibleProjects: [{ id: 'pj-other', archivedAt: null }],
+      archivedProjects: [],
+      accountId: 'account-1',
+      organizationProductSpaceId: 'space-1',
+    })
+    expect(getLastActiveProjectFor('account-1', 'space-1')).toBeNull()
+  })
+
+  it('a foreign-scope memory is untouched (the fenced read answers null before any clear)', () => {
+    setActiveProject(memoryRef('pj-elsewhere', 'account-2', 'space-2'))
+    reconcileOpenProjectTabs(createStore(), {
+      visibleProjects: [],
+      archivedProjects: [],
+      accountId: 'account-1',
+      organizationProductSpaceId: 'space-1',
+    })
+    expect(getLastActiveProjectFor('account-2', 'space-2')?.projectId).toBe('pj-elsewhere')
+  })
+
+  it('no scope on the reconcile input = no memory check (test callers without a memory concern)', () => {
+    setActiveProject(memoryRef('pj-gone'))
+    reconcileOpenProjectTabs(createStore(), {
+      visibleProjects: [],
+      archivedProjects: [],
+    })
+    expect(getLastActiveProjectFor('account-1', 'space-1')?.projectId).toBe('pj-gone')
+  })
+
+  it('closeProjectTabForLostProject drops the memory even when no tab is open (the project is lost regardless)', () => {
+    setActiveProject(memoryRef('proj-x'))
+    const store = createStore()
+    const handled = closeProjectTabForLostProject(store, { projectId: 'proj-x', workspaceId: 'ws-2' })
+    expect(handled).toBe(false)
+    expect(toastErrors).toEqual([])
+    expect(getLastActiveProjectFor('account-1', 'space-1')).toBeNull()
+  })
+
+  it('handleCodedProjectLoss (prj_not_found) drops the memory through the same closing move', () => {
+    setActiveProject(memoryRef('proj-r'))
+    const store = createStore()
+    store.set(openTabsAtom, [projectTab('proj-r', '被拒的项目')])
+    const handled = handleCodedProjectLoss(store, {
+      error: { code: 'prj_not_found', message: 'wire:prj_not_found' },
+      projectId: 'proj-r',
+      workspaceId: 'ws-3',
+    })
+    expect(handled).toBe(true)
+    expect(getLastActiveProjectFor('account-1', 'space-1')).toBeNull()
+    // Other codes never touch the memory (nothing else moved either).
+    setActiveProject(memoryRef('proj-r'))
+    expect(handleCodedProjectLoss(store, {
+      error: { code: 'prj_forbidden', message: 'wire:prj_forbidden' },
+      projectId: 'proj-r',
+    })).toBe(false)
+    expect(getLastActiveProjectFor('account-1', 'space-1')?.projectId).toBe('proj-r')
   })
 })

@@ -1040,6 +1040,11 @@ export function HomePage({ onEnterProject }: {
           archivedProjects: latestArchivedRowsRef.current,
           workspaceId: appShellForReconcile?.activeWorkspaceId ?? null,
           keepUnlistedProjectTabs: archivedReadPendingRef.current || !archivedPartitionProvenRef.current,
+          // POO-562 S1 (复查): the read's scope fences the last-active memory
+          // check — a remembered project this directory no longer lists
+          // leaves the memory (the brain library's 「当前项目」 group goes).
+          accountId: projectsOrgScope.accountId,
+          organizationProductSpaceId: projectsOrgScope.productSpaceId,
         })
         return { kind: 'ok', entries }
       } catch (error) {
@@ -1244,6 +1249,10 @@ export function HomePage({ onEnterProject }: {
           visibleProjects: visibleRows,
           archivedProjects: latestArchivedRowsRef.current,
           workspaceId: appShellForReconcile?.activeWorkspaceId ?? null,
+          // POO-562 S1 (复查): the fresh pair is a proven directory authority —
+          // the memory check fences on the same account + committed space.
+          accountId: projectsOrgScope.accountId,
+          organizationProductSpaceId: projectsOrgScope.productSpaceId,
         })
       }
     })()

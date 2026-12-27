@@ -29,9 +29,14 @@ import { ProductSpaceProvider } from '@/context/ProductSpaceContext'
  *   error + retry.
  * - Re-lists (S2): a same-context reload keeps the previous ready result
  *   mounted (no spinner swap, no scroll reset); the tab-activation signal
- *   (`active` prop) and a NOT_FOUND delete trigger re-lists too (S3).
- * - The last-active project memory rides directory events (S1): renamed →
- *   group title follows; removed → the 当前项目 group disappears.
+ *   (`active` prop) and a NOT_FOUND delete trigger re-lists too (S3). The
+ *   keep-previous dimming is GATED on a completed load (复查): a FIRST load
+ *   never dims / aria-busy.
+ * - The last-active project memory rides the directory facts (S1): renamed
+ *   (the production-wired updated event) → group title follows; the directory
+ *   reconciliation — the REAL entry (reconcileOpenProjectTabs) — clears a
+ *   remembered project the directory no longer lists → the 当前项目 group
+ *   disappears.
  */
 
 // Bun does not execute Vite import.meta.glob in the theme loader.
@@ -56,7 +61,7 @@ mock.module('sonner', () => ({
   toast: { error: jest.fn(), success: jest.fn(), info: jest.fn() },
 }))
 
-const { cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react')
+const { act, cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react')
 const { BrainLibraryView, deleteFailureText } = await import('../BrainLibraryView')
 const {
   publishProjectRemoved,
@@ -64,6 +69,10 @@ const {
   setActiveProject,
   __resetLastActiveProjectForTests,
 } = await import('@/components/projects/projects-bus')
+// S1（复查）真实入口：目录对账（生产路径 reconcileOpenProjectTabs）驱动
+// 记忆清理——removed 侧的行为不再靠直接调 bus 函数背书。
+const { createStore } = await import('jotai/vanilla')
+const { reconcileOpenProjectTabs } = await import('@/components/projects/reconcile')
 
 function builtin(): BrainLibraryListResult['builtin'] {
   return [
@@ -584,11 +593,15 @@ describe('POO-562 S1：记忆随目录事件同步', () => {
     await waitFor(() => expect(screen.getByTestId('brain-library-subgroup-project')).toBeTruthy())
     expect(document.body.textContent).toContain(i18n.t('brainLibrary.group.project', { name: 'Alpha 项目' }))
 
-    publishProjectUpdated({
-      id: PROJECT_ID,
-      organizationProductSpaceId: SPACE_ID,
-      name: 'Beta 项目',
-      myRole: 'owner',
+    // 同步状态更新（订阅回调里的 setProject）必须包在 act 内，否则 React
+    // 报 act 警告（复查项）。
+    act(() => {
+      publishProjectUpdated({
+        id: PROJECT_ID,
+        organizationProductSpaceId: SPACE_ID,
+        name: 'Beta 项目',
+        myRole: 'owner',
+      })
     })
     await waitFor(() => {
       expect(document.body.textContent).toContain(i18n.t('brainLibrary.group.project', { name: 'Beta 项目' }))
@@ -598,7 +611,7 @@ describe('POO-562 S1：记忆随目录事件同步', () => {
     expect(brainLibraryList).toHaveBeenCalledTimes(1)
   })
 
-  it('目录 removed 事件（同名 id）→ 记忆清空，「当前项目」组消失（请求退回个人层）', async () => {
+  it('目录对账真实入口（记忆项目不在「可见 ∪ 已归档」）→ 记忆清空、「当前项目」组消失（请求退回个人层）', async () => {
     setActiveProject({
       accountId: ACCOUNT_ID,
       organizationProductSpaceId: SPACE_ID,
@@ -610,7 +623,18 @@ describe('POO-562 S1：记忆随目录事件同步', () => {
     await renderView()
     await waitFor(() => expect(screen.getByTestId('brain-library-subgroup-project')).toBeTruthy())
 
-    publishProjectRemoved(PROJECT_ID)
+    // 真实入口（生产同路径）：权威目录读回——记忆项目不在「可见 ∪ 已归档」
+    // 目录。bus 内清记忆（clearLastActiveProjectIfLost，不发 removed 事件，
+    // 关页签逻辑保持 reconcile 自己的那份），订阅方（本视图）立即重读。
+    // 不再直接调 publishProjectRemoved 背书——生产没有那个调用方。
+    act(() => {
+      reconcileOpenProjectTabs(createStore(), {
+        visibleProjects: [],
+        archivedProjects: [],
+        accountId: ACCOUNT_ID,
+        organizationProductSpaceId: SPACE_ID,
+      })
+    })
     // projectId 变化触发按新形状重列（无键）。
     await waitFor(() => expect(brainLibraryList).toHaveBeenCalledTimes(2))
     expect(brainLibraryList.mock.calls[1]?.[0]).toEqual({})
@@ -646,6 +670,39 @@ describe('POO-562 S1：记忆随目录事件同步', () => {
 })
 
 describe('POO-562 S2/S3：重列保留 ready 结果、页签激活重列', () => {
+  it('无项目上下文首载：不灰显、不带 aria-busy（S2 复查：keepingPrevious 以完成过一次加载为前置）', async () => {
+    const gate: { release: (() => void) | null } = { release: null }
+    const firstList = new Promise<BrainLibraryListResult>(resolve => {
+      gate.release = () => resolve(readyResult({ personal: [personalEntry()] }))
+    })
+    brainLibraryList.mockImplementation(() => firstList)
+    const { rerender } = render(viewTree())
+    await waitFor(() => expect(screen.getByTestId('brain-library-loading')).toBeTruthy())
+    const container = () => screen.getByTestId('brain-library-view').firstElementChild as HTMLElement
+    // 首载在途：没有可保留的 ready 结果——容器不灰显、无 aria-busy。
+    expect(container().className).not.toContain('opacity-60')
+    expect(container().getAttribute('aria-busy')).toBeNull()
+
+    gate.release?.()
+    await waitFor(() => expect(screen.getByTestId('brain-library-card-dep_personal1')).toBeTruthy())
+    expect(container().getAttribute('aria-busy')).toBeNull()
+
+    // 对照：完成过一次加载后的重列（S3 激活边沿）仍走灰显 + aria-busy。
+    const secondList = new Promise<BrainLibraryListResult>(resolve => {
+      gate.release = () => resolve(readyResult({ personal: [personalEntry({ id: 'dep_p2', name: '重列后的新条目' })] }))
+    })
+    brainLibraryList.mockImplementation(() => secondList)
+    rerender(viewTree(false))
+    rerender(viewTree(true))
+    await waitFor(() => expect(brainLibraryList.mock.calls.length).toBe(2))
+    expect(container().className).toContain('opacity-60')
+    expect(container().getAttribute('aria-busy')).toBe('true')
+
+    gate.release?.()
+    await waitFor(() => expect(screen.getByTestId('brain-library-card-dep_p2')).toBeTruthy())
+    expect(container().getAttribute('aria-busy')).toBeNull()
+  })
+
   it('删除成功触发的重列：旧列表保持挂载（无 loading 回转圈），新结果落地后原位刷新', async () => {
     // Holder object: a `let` captured by the executor callback would be
     // control-flow-narrowed to `null` at the release call site (TS2349).

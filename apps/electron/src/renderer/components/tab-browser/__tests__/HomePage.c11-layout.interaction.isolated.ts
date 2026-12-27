@@ -668,7 +668,7 @@ describe('C11 R16 管理技能入口', () => {
     expect(screen.queryByTestId('home-apps-manage-skills')).toBeNull()
   })
 
-  it('无已提交空间时 strip 行渲染但只含连接器 tile（POO-486 常驻入口）', async () => {
+  it('无已提交空间时 strip 行渲染两内置 tile（连接器+脑库）（POO-486/POO-562 常驻入口）', async () => {
     // Signed-out MemberCatalog hook (productSpace null): the page still needs
     // the ProductSpaceProvider mount (the launch-handoff hook requires it).
     // POO-486: the connector tile lives at the strip's head UNCONDITIONALLY —

@@ -114,6 +114,10 @@ export function BrainLibraryView({ active = true }: { active?: boolean }) {
   // change reloads through the loading face (old entries belong to another
   // query — keeping them would misattribute them to the new group title).
   const loadedProjectIdRef = useRef<string | undefined>(undefined)
+  // S2（复查）: keepingPrevious 的前置条件——至少一次加载已完成（有 ready
+  // 结果可保留）。首载从未有可保留的结果（首载时 loadedProjectIdRef 与
+  // projectId 同为 undefined 也一样），不得灰显/aria-busy。
+  const hasCompletedLoadRef = useRef(false)
 
   const load = useCallback(async (signalProjectId: string | undefined): Promise<BrainLibraryListResult> => {
     const request = signalProjectId ? { projectId: signalProjectId } : {}
@@ -122,7 +126,9 @@ export function BrainLibraryView({ active = true }: { active?: boolean }) {
 
   useEffect(() => {
     let cancelled = false
-    const keepingPrevious = loadedProjectIdRef.current === projectId
+    // S2（复查）: the completed-load gate — a FIRST load (no ready result to
+    // keep, with or without a project context) never dims / aria-busy.
+    const keepingPrevious = hasCompletedLoadRef.current && loadedProjectIdRef.current === projectId
     setReloading(keepingPrevious)
     setPhase(prev => (keepingPrevious && prev.status === 'ready' ? prev : { status: 'loading' }))
     void (async () => {
@@ -142,6 +148,7 @@ export function BrainLibraryView({ active = true }: { active?: boolean }) {
         }
         if (cancelled) return
         loadedProjectIdRef.current = projectId
+        hasCompletedLoadRef.current = true
         setReloading(false)
         setPhase({ status: 'ready', result })
       } catch (error) {
