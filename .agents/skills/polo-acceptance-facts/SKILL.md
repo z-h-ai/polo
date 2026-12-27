@@ -86,11 +86,27 @@ polo 客户端（本仓库）发布前后验收的唯一入口：隔离启动、
 
 产品代码里原先按主目录写死的那批位置——消息网关日志、登出/「重置」删 `config.json`、消息目录、审计日志、`interceptor.log`、运行时发现文件 `runtime/electron.json`——已统一跟随配置目录 `POLO_AI_CONFIG_DIR`（POO-551；仅凭据迁移前的旧位置有意保留）。没设该变量时回落到 `homedir()` 下的 `.polo-ai`，仍被启动命令设的 `HOME=<实例目录>/home` 接住：隔离语义不变，只是解析入口统一了。`POLO_AI_RUNTIME_DISCOVERY_FILE` 继续由启动命令指到实例目录。
 
+跑测试不用手动指：根 `bunfig.toml` 与 `packages/shared/bunfig.toml` 的测试入口（`scripts/test-support/isolate-config-dir.ts`，POO-549）给每个测试进程建一次性配置目录，已设 `POLO_AI_CONFIG_DIR` 时不干预。
+
 ### 环境变量接不住的
 
 - **进程内的 app home**：macOS 上 `app.getPath('home')` 底层是 NSHomeDirectory，不跟随 `HOME` 环境变量——2026-12-08 假服务探针实测。按它解析的路径会落到实例外，涉及 auto-update 的更新缓存路径（`apps/electron/src/main/auto-update.ts:44`）。验收实例跑的是非打包产物，产品只在 `app.isPackaged` 时做启动更新检查，这条路径在验收实例上走不到；候选安装包上才是真实风险。
 - **钥匙串**：macOS 钥匙串里的 Electron Safe Storage 条目，环境变量接不住；首次运行可能弹钥匙串授权框。启动命令设了 `POLO_AI_APP_NAME=Polo AI Acceptance <N>`，但条目是否按应用名隔离没有核实过，不作为隔离依据。
 - **系统对 Electron.app 路径的登记**：LaunchServices 会登记运行过的应用路径；包装入口已拦掉协议注册，但 dev Electron 路径仍可能被系统记录。协议处理器变了的恢复办法：重启一次日常客户端。
+- **测试里手写环境的子进程**：测试入口只作用于测试进程本身，子进程整体继承环境时才带得过去。测试自己给子进程手写环境（例如只带 `PATH` 和真实 `HOME` 的密封环境）时隔离变量传不过去，子进程按主目录回落到开发者的真实档案——2026-12-26 实测 `packages/pi-agent-server/src/__tests__/host-completion.test.ts` 的 worker 把报错写进真实 `~/.polo-ai/api-error.json`，测试照样全过。规矩：手写环境时 `HOME` 用一次性目录。
+
+### 怎么证明一批测试没碰真实档案
+
+监视目录事件和前后快照只能证明「没有被写」，读看不见，多会话机器上还混得进别人的写入。结论性的办法是把测试放进禁读禁写的沙箱跑，再看沙箱拒绝日志：
+
+```
+sandbox-exec -p '(version 1)(allow default)(deny file-read* file-write* (subpath "/Users/wow/.polo-ai"))(allow process-exec (with no-sandbox) (literal "/bin/ps"))' bun test --isolate <文件…>
+/usr/bin/log show --start "<起跑时间>" --style compact --predicate 'eventMessage CONTAINS "Sandbox:"' | grep 'deny('
+```
+
+- 放行 `/bin/ps`：跨进程文件锁靠它取进程启动指纹，不放行会出「Cannot determine process start fingerprint」的假失败。
+- 拒绝日志带进程名、进程号、操作和路径，被代码吞掉的读写尝试也会留痕（上一条就是这样抓到的：测试全过，日志里有两条写 `api-error.json`）。日志里出现 `.polo-ai` 就算碰过，零条才算没碰。
+- zsh 里 `log` 是内建命令，要写全路径 `/usr/bin/log`；系统自己的沙箱也会往这份日志里写报告，按进程名筛掉再看。
 
 ## 6. 入口通道名
 
