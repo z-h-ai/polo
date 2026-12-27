@@ -5,6 +5,11 @@
  * 归到同一个键上——NFKC → 小写 → 去标点/空白/括号 → 去全部数字。例：
  * 「核对第3章引用」与「核对第 5 章 引用」同键。
  *
+ * POO-559 卡 D 在此追加目录印名侧的两个导出：sanitizeSubAgentCatalogName
+ * （目录行名字的清洗，catalog.ts 同用一份）与 isPublishableSubAgentName
+ * （可发布名判定，卡 C 的 store 写入侧将复用它拒绝不可发布名）——清洗
+ * 逻辑单源在这里，防目录块与判定两处漂移。
+ *
  * 沉淀 brief 用固定模板生成、不存自由文本：模板只嵌清洗后的条目名与
  * capability/tier，长度有界（≤600）。清洗（单行化、剥引号/反斜杠与控制/
  * 格式字符）保证的是模板形状稳定与长度有界，**不是**防注入保证——brief
@@ -57,4 +62,43 @@ export function buildSubAgentBrief(input: { name: string; capability: DelegateCa
   const name = sanitizeTemplateText(input.name, SUB_AGENT_NAME_MAX_CHARS);
   const brief = `Sub-agent distilled from repeated completed delegations of the same task shape ("${name}"). Tool surface: ${input.capability}. Model tier: ${input.tier} (resolved against the deployed delegate policy at call time). Treat 'task' as the full self-contained requirement and return the standard structured result.`;
   return brief.slice(0, SUB_AGENT_BRIEF_MAX_CHARS);
+}
+
+/**
+ * 条目名进目录行前的清洗（POO-559 卡 D）：空白（含换行/制表）折叠成单
+ * 空格、剥控制/格式字符、按码点截到条目名上限——保证目录行恒为「一行
+ * 一条」，且不在代理对中间截断（码元截断会切出孤立代理项，模型照抄
+ * 即是坏名字）。顺序：先折叠、再剥 \p{C}、剥完**再折叠修剪一次**——
+ * ZWSP 这类不属 \s 的格式字符剥掉后，原被它隔开的两个空格要靠第二轮
+ * 折叠合并（修 `a \u200B b → a  b` 的双空格）。与 sanitizeTemplateText
+ * 同族但更宽：目录行的名字不嵌在引号里，引号/反斜杠是合法名字字符，
+ * 不剥。
+ */
+export function sanitizeSubAgentCatalogName(name: string): string {
+  const cleaned = name
+    .replace(/\s+/g, ' ')
+    .replace(/\p{C}+/gu, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  // 按码点截断（Array.from 按码点迭代）：不会把代理对从中间切断。
+  return Array.from(cleaned).slice(0, SUB_AGENT_NAME_MAX_CHARS).join('');
+}
+
+/** 目录名里的保留序列：标签符会破块/伪造块结构（`<`、`>` 已把
+ * `</sub_agents>` / `<sub_agents>` 两种形态都涵盖，显式列出只为自文档）；
+ * ` — ` 是目录行「名 — 徽标」的分隔符，名字里出现即无法原样解析行。 */
+const UNPUBLISHABLE_NAME_SEQUENCES: readonly string[] = ['</sub_agents>', '<', '>', ' — '];
+
+/**
+ * 可发布名判定（POO-559 卡 D，跨卡契约）：名字清洗后等于自身（含
+ * \u00a0、ZWJ/ZWSP、超长等任何会被清洗改写的名字都不可发布——否则目录
+ * 印的是清洗后的展示名，模型照抄，协调器按原名解析即 Unknown agent），
+ * 且不含保留序列。目录下发（catalog.ts）对不可发布条目整条跳过、不破坏
+ * 块结构；**卡 C 的 store 写入侧将用它拒绝不可发布名**（卡 D 只出判定
+ * 与测试，不改卡 C 文件）。空名不可发布。
+ */
+export function isPublishableSubAgentName(name: string): boolean {
+  if (name.length === 0) return false;
+  if (UNPUBLISHABLE_NAME_SEQUENCES.some(seq => name.includes(seq))) return false;
+  return sanitizeSubAgentCatalogName(name) === name;
 }

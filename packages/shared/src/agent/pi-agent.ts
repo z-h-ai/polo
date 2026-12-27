@@ -524,6 +524,9 @@ export function extractMentionedSessionTools(
  * - `<skill_hints>` (POO-350 U3) quotes skill descriptions for the same
  *   reason — BaseAgent.chat keeps it out of the scan texts; this strip is the
  *   defensive second layer.
+ * - `<sub_agents>` (POO-559 card D) is the brain-library catalog appended at
+ *   the turn tail — it lists distilled sub-agent names/labels and must never
+ *   preload session tools on its own (same system-injected-block discipline).
  * - `<active_tools>` (POO-349 CTX-04 follow-up) is appended AFTER scanning
  *   and only ever names tools that are already active, so it can never add a
  *   preload — stripped here so a replayed turn carrying one stays a no-op.
@@ -539,6 +542,7 @@ export function extractPreloadScannableText(rawMessage: string): string {
     .replace(/<native_skill_discovery>[\s\S]*?<\/native_skill_discovery>/g, ' ')
     .replace(/<skill_catalog>[\s\S]*?<\/skill_catalog>/g, ' ')
     .replace(/<skill_hints>[\s\S]*?<\/skill_hints>/g, ' ')
+    .replace(/<sub_agents>[\s\S]*?<\/sub_agents>/g, ' ')
     .replace(/<active_tools>[\s\S]*?<\/active_tools>/g, ' ')
     .replace(/<preloaded_tool_schemas>[\s\S]*?<\/preloaded_tool_schemas>/g, ' ')
     .replace(/<branch_seed_context>[\s\S]*?<\/branch_seed_context>/g, ' ')

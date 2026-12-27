@@ -484,6 +484,17 @@ export interface ChatOptions {
    * v0.91.0 (plan §11). Other backends ignore it.
    */
   planTurn?: { record: import('@polo-ai/core/types').PlanRecordSnapshot | null; continuation: boolean };
+  /**
+   * POO-559 卡 D: this turn's reusable sub-agent catalog (brain library,
+   * pre-formatted `<sub_agents>…</sub_agents>` block from
+   * delegate/library/catalog.ts). Appended by BaseAgent.chat as the LAST
+   * message part — after mention parsing, never scanned for mentions and
+   * never treated as the turn's user message (same discipline as
+   * {@link ChatOptions.invokedSkillsContext}). Empty / absent adds zero
+   * bytes: turns without library entries are byte-identical to before.
+   * Wiring (who fills it per turn) lands with the SessionManager card.
+   */
+  subAgentCatalog?: string;
 }
 
 /**
