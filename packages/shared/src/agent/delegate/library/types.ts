@@ -3,20 +3,24 @@
  *
  * 本模块只做类型面：定义形状（Plan §3.2 的 SubAgentDefinition）、证据
  * 快照、两层（项目层 / 个人层）存储文件的磁盘形状。内置与沉淀共用同一
- * 定义形状（layer 区分来源）；协调器装配、存储 IO、沉淀引擎分别在
- * 卡 B / C / D 落地。
+ * 定义形状（layer 区分来源）；协调器装配在卡 B、存储 IO 与沉淀引擎在
+ * 卡 C 落地（目录下发在卡 D）。
  *
- * 命名与上限常量也在这里（单源）：name 1-60、brief ≤600、沉淀 id 前缀
- * dep_、证据样例标题 ≤3。
+ * 命名与上限常量也在这里（单源）：name 上限引用契约层的 agent 名上限、
+ * brief ≤600、沉淀 id 前缀 dep_、证据样例标题 ≤3。
  */
 
-import type { DelegateCapability, DelegateTier } from '../contract.ts';
+import { DELEGATE_AGENT_NAME_MAX_CHARS, type DelegateCapability, type DelegateTier } from '../contract.ts';
 
 /** 子智能体来源层：内置（代码常量）/ 项目层 / 个人层。 */
 export type SubAgentLayer = 'builtin' | 'project' | 'personal';
 
-/** name（条目名）的字符上限（与 delegate 输入的 title/agent 上限同宽）。 */
-export const SUB_AGENT_NAME_MAX_CHARS = 60;
+/**
+ * name（条目名）的字符上限——引用 contract 的 agent 名上限（同一个 60，
+ * 卡 A 审查：两个 60 常量必须一个引用另一个，防漂移；title 上限同为 60
+ * 但语义独立，不并）。
+ */
+export const SUB_AGENT_NAME_MAX_CHARS = DELEGATE_AGENT_NAME_MAX_CHARS;
 /** brief 的字符上限（Plan §3.2）。 */
 export const SUB_AGENT_BRIEF_MAX_CHARS = 600;
 /** 沉淀条目 id 前缀：dep_<10位随机>（内置用 builtin:scout / builtin:general）。 */

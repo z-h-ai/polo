@@ -8,8 +8,9 @@ import {
   BUILTIN_SUB_AGENTS,
   BUILTIN_SUB_AGENT_SCOUT,
   BUILTIN_SUB_AGENT_GENERAL,
-  BUILTIN_SUB_AGENT_KEYS,
+  BUILTIN_SUB_AGENT_NAME_KEYS,
   BUILTIN_SUB_AGENT_NAMES,
+  isReservedSubAgentName,
 } from '../delegate/library/builtin-agents.ts';
 import {
   SUB_AGENT_NAME_MAX_CHARS,
@@ -18,6 +19,7 @@ import {
   type SubAgentDefinition,
   type SubAgentLibraryFile,
 } from '../delegate/library/types.ts';
+import { DELEGATE_AGENT_NAME_MAX_CHARS } from '../delegate/contract.ts';
 
 describe('normalizeTitleKey — 分桶键归一（Plan §2.2）', () => {
   it('确定性：同形标题同键——数字与空白差异不改变键', () => {
@@ -66,6 +68,18 @@ describe('buildSubAgentBrief — 沉淀 brief 固定模板（不存自由文本�
     expect(long).not.toContain('a'.repeat(61));
   });
 
+  it('卡 B 审查补清洗：控制/格式字符剥除（U+001B ESC / U+202E RLO / U+200B 零宽空格）', () => {
+    // ESC（Cc，非 \s）与 RLO/ZWSP（Cf）直接剥除；换行（\s 类）照旧折叠成空格。
+    const stripped = buildSubAgentBrief({ name: 'a\u001Bb\u202Ec\u200Bd\ne', capability: 'read', tier: 'runner' });
+    expect(stripped).not.toContain('\u001B');
+    expect(stripped).not.toContain('\u202E');
+    expect(stripped).not.toContain('\u200B');
+    expect(stripped).toContain('abcd e');
+    // DEL/软连字符同样剥除；普通文本原样保留。
+    const more = buildSubAgentBrief({ name: 'x\u007Fy\u00ADz', capability: 'read', tier: 'runner' });
+    expect(more).toContain('xyz');
+  });
+
   it('同输入恒同输出（确定性）', () => {
     const a = buildSubAgentBrief({ name: '整理会议纪要', capability: 'write', tier: 'runner' });
     const b = buildSubAgentBrief({ name: '整理会议纪要', capability: 'write', tier: 'runner' });
@@ -101,17 +115,29 @@ describe('内置子智能体定义（Plan §2.4：不可删恒排前）', () => 
     expect(BUILTIN_SUB_AGENTS.length).toBe(2);
   });
 
-  it('保留键集合 = 内置名的归一键；内置名在集合内', () => {
+  it('保留键集合 = 内置名的归一键；内置名在集合内（卡 B 审查：改名为 NAME_KEYS，与卡 C 桶键划界）', () => {
     expect(BUILTIN_SUB_AGENT_NAMES).toEqual(['探查', '通用']);
-    expect(BUILTIN_SUB_AGENT_KEYS).toEqual([normalizeTitleKey('探查'), normalizeTitleKey('通用')]);
-    expect(BUILTIN_SUB_AGENT_KEYS).toContain('探查');
+    expect(BUILTIN_SUB_AGENT_NAME_KEYS).toEqual([normalizeTitleKey('探查'), normalizeTitleKey('通用')]);
+    expect(BUILTIN_SUB_AGENT_NAME_KEYS).toContain('探查');
     for (const name of BUILTIN_SUB_AGENT_NAMES) {
-      expect(BUILTIN_SUB_AGENT_KEYS).toContain(normalizeTitleKey(name));
+      expect(BUILTIN_SUB_AGENT_NAME_KEYS).toContain(normalizeTitleKey(name));
     }
+    // isReservedSubAgentName 按名字归一键比较：变形名撞内置保留名，无关名不撞。
+    expect(isReservedSubAgentName('探查')).toBe(true);
+    expect(isReservedSubAgentName(' 探查 ')).toBe(true);
+    expect(isReservedSubAgentName('探查!')).toBe(true);
+    expect(isReservedSubAgentName('通用')).toBe(true);
+    expect(isReservedSubAgentName('核对引用')).toBe(false);
+    expect(isReservedSubAgentName('')).toBe(false);
   });
 });
 
 describe('类型面（编译期形状；运行期抽样钉磁盘文件形状）', () => {
+  it('卡 B 审查：SUB_AGENT_NAME_MAX_CHARS 引用契约层 agent 名上限（同一个 60，不漂移）', () => {
+    expect(SUB_AGENT_NAME_MAX_CHARS).toBe(DELEGATE_AGENT_NAME_MAX_CHARS);
+    expect(SUB_AGENT_NAME_MAX_CHARS).toBe(60);
+  });
+
   it('SubAgentLibraryFile 磁盘形状字段在位（v=1 / layer / scope / revision / agents / dismissed）', () => {
     const file: SubAgentLibraryFile = {
       v: 1,

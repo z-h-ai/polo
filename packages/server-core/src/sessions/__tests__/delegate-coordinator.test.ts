@@ -181,19 +181,21 @@ describe('派发被拒（Q14 两形态）', () => {
     if (!result.ok) expect(result.error.code).toBe('invalid_request');
   });
 
-  it('POO-556 卡 A：agent 具名引用在协调器无目录阶段一律按未知名拒（fail-closed，不静默降级）', async () => {
+  it('POO-556 卡 B：未知名 agent → invalid_request 并列可用名清单（内置名可解析——装配行为在 delegate-coordinator-agent.test）', async () => {
     const h = makeHarness();
     const coordinator = createDelegateCoordinator(h.deps);
-    // 带合法 agent 形状（内置名也一样）——解析装配是卡 B 的事，本卡阶段全拒。
-    for (const agent of ['探查', '通用', '不存在的名字']) {
-      const result = await coordinator.dispatch(input({ agent }), CTX);
-      expect(result.ok).toBe(false);
-      if (!result.ok) {
-        expect(result.error.code).toBe('invalid_request');
-        expect(result.error.message).toContain(agent);
-      }
+    // 卡 A 的 fail-closed 全拒守卫已被卡 B 的真解析替换：内置名不再在此
+    // 拒（探查/通用的装配主形状见 delegate-coordinator-agent.test.ts），
+    // 本用例只钉未知名路径——消息带可用名清单。
+    const result = await coordinator.dispatch(input({ agent: '不存在的名字' }), CTX);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.error.code).toBe('invalid_request');
+      expect(result.error.message).toContain('Unknown agent "不存在的名字"');
+      expect(result.error.message).toContain('探查');
+      expect(result.error.message).toContain('通用');
     }
-    // 带引用的派发不启动脑子、不落记录。
+    // 带未知名引用的派发不启动脑子、不落记录。
     expect(h.runIds.length).toBe(0);
     expect(h.logs.length).toBe(0);
   });

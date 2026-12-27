@@ -95,15 +95,26 @@ describe('parseDelegatePolicy — 宽松解析', () => {
     });
 
     it('非法形状当缺失：不拖垮策略其余部分（tiers/pricing/budget 照常解析）', () => {
-      for (const badBrainLibrary of ['x', 3, [], null, { deposit: true, extra: 'ok' }]) {
+      for (const badBrainLibrary of ['x', 3, [], null]) {
         const parsed = parseDelegatePolicy({ ...VALID, brainLibrary: badBrainLibrary });
         expect(parsed).toBeDefined();
         expect(parsed?.tiers.gatekeeper?.defaultModel).toBe('gk');
         expect(parsed?.pricing?.gk).toEqual({ input: 10, output: 40 });
         expect(parsed?.budget?.perTurnAbsolute).toBe(5);
       }
-      // 对象形状 + deposit === true 才解析为开（多余字段不拖垮也不丢弃语义）。
+      // 对象形状 + deposit === true 才解析为开。
       expect(parseDelegatePolicy({ ...VALID, brainLibrary: { deposit: true } })?.brainLibrary).toEqual({ deposit: true });
+    });
+
+    it('卡 B 审查补：对象带多余键时只取 deposit——多余键丢弃、开关照常开、其余策略不拖垮', () => {
+      const parsed = parseDelegatePolicy({ ...VALID, brainLibrary: { deposit: true, futureFlag: 'x', nested: { a: 1 } } });
+      // 取值断言：投影成精确的 { deposit: true }（多余键不进解析结果）。
+      expect(parsed?.brainLibrary).toEqual({ deposit: true });
+      expect(parsed?.tiers.gatekeeper?.defaultModel).toBe('gk');
+      expect(parsed?.pricing?.gk).toEqual({ input: 10, output: 40 });
+      expect(parsed?.budget?.perTurnAbsolute).toBe(5);
+      // 多余键 + deposit 非 true 仍是关。
+      expect(parseDelegatePolicy({ ...VALID, brainLibrary: { deposit: false, futureFlag: 'x' } })?.brainLibrary).toBeUndefined();
     });
   });
 });

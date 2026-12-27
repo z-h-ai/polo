@@ -39,6 +39,7 @@
  */
 
 import {
+  DELEGATE_CAPABILITIES,
   normalizeDelegateCapability,
   parseDelegateToolInput,
   pinDelegateCapabilityToMode,
@@ -66,6 +67,8 @@ import {
 import type { ResolvedDelegatePolicy } from '@polo-ai/shared/admin/delegate-policy';
 import { DELEGATE_RUNTIME_DEFAULTS, type DelegateRuntimeParams } from '@polo-ai/shared/agent/delegate/runtime-params';
 import { brainToolDisclosureLine, grantedSurfaceForCapability } from '@polo-ai/shared/agent/delegate/brain-prompt';
+import { BUILTIN_SUB_AGENTS } from '@polo-ai/shared/agent/delegate/library/builtin-agents';
+import type { SubAgentDefinition } from '@polo-ai/shared/agent/delegate/library/types';
 
 // ============================================================
 // 类型
@@ -142,6 +145,22 @@ export interface DelegateCoordinatorDeps {
   emitDiagEvent?: (fields: { status: 'started' | 'settled' | 'rejected'; tier?: string; code?: string }) => void;
   /** 型号是否支持工具调用（能力未知 = undefined，不拦）。 */
   supportsToolCalls?: (modelId: string) => boolean | undefined;
+  /**
+   * POO-556 卡 B：脑库具名引用的项目层/个人层解析源——沉淀条目（来源层看
+   * {@link SubAgentDefinition.layer}）。契约三点（卡 B 审查收尾 P3-2）：
+   * - 开关门控归 resolver：`brainLibrary.deposit !== true` 时返回空数组
+   *   （条目不可引用、不进目录）；
+   * - 返回顺序 = 项目层在前、个人层在后，并按名去重（同名条目项目层遮
+   *   个人层——协调器取首个命中）；
+   * - 未知名清单由协调器按 libraryCatalogMaxBytes 预算截断（「…and N
+   *   more」；展示预算非能力上限）。
+   * 内置名不经本依赖（协调器先查 BUILTIN_SUB_AGENTS，未命中才调用——
+   * P3-1：内置命中省一次目录调用）。卡 B 阶段存储未接：调用方不注入
+   * （缺省恒空数组＝只有内置可引用），卡 E 接真库。返回值不信任：resolver
+   * 抛错或返回坏形状按「无目录/坏条目丢弃」处理（P2-2：try 罩整个解析块
+   * + 逐条形状校验，坏条目不进解析也不进可用名清单），绝不打断派发。
+   */
+  listLibraryAgents?: () => readonly SubAgentDefinition[];
 }
 
 export interface DelegateCoordinator {
@@ -189,6 +208,10 @@ interface PendingRun {
   logKind: 'delegate' | 'pre_deliver_check';
   /** POO-553 第二裁定：工具面档位（核对脑子强制 'read'——裁判无笔）。 */
   capability: DelegateCapability;
+  /** POO-556 卡 B：请求的具名引用（原值，未 trim/未解析）；不引用缺省。 */
+  agent?: string;
+  /** POO-556 卡 B：解析到的层（内置 / 项目层 / 个人层）；不引用缺省。 */
+  agentLayer?: SubAgentDefinition['layer'];
   title?: string;
   taskSummary: string;
   modelRequested?: string;
@@ -208,6 +231,58 @@ interface BatchTracking {
   total: number;
   /** index → 派发/收场状态（registered at DISPATCH；settled+completed at settle）。 */
   items: Map<number, { dispatched: boolean; settled: boolean; completed: boolean; label?: string }>;
+}
+
+// ============================================================
+// resolver 边界（POO-556 卡 B 审查收尾：形状校验与目录预算）
+// ============================================================
+
+/**
+ * POO-556 卡 B 审查收尾（P2-2）：resolver 返回条目的逐条形状校验。
+ * resolver 是注入依赖（卡 E 接真库后是磁盘 IO 的产物），返回值不可信：
+ * 只有完整定义形状（id/name/capability/tier/brief 为 string、capability
+ * ∈ read/write/bash、layer ∈ 三层）的条目才可进解析与可用名清单，坏条目
+ * 一律丢弃——宁可少一条，不可让坏形状进 dispatch（reviewer 实测：
+ * [null] 在取名处抛错、capability:'exec' 照常起跑、brief undefined 字面
+ * 量进提示词，都必须在这里挡住）。capability 仍过一遍
+ * normalizeDelegateCapability（定义路径缺失的归一化在装配处补上）。
+ */
+function isShapedLibraryAgent(def: unknown): def is SubAgentDefinition {
+  if (def === null || typeof def !== 'object' || Array.isArray(def)) return false;
+  const rec = def as Record<string, unknown>;
+  return typeof rec.id === 'string'
+    && typeof rec.name === 'string'
+    && typeof rec.capability === 'string'
+    && (DELEGATE_CAPABILITIES as readonly string[]).includes(rec.capability)
+    && typeof rec.tier === 'string'
+    && typeof rec.brief === 'string'
+    && (rec.layer === 'builtin' || rec.layer === 'project' || rec.layer === 'personal');
+}
+
+/**
+ * POO-556 卡 B 审查收尾（P3-2）：未知名清单按 libraryCatalogMaxBytes 的
+ * 字节预算截断（展示预算非能力上限）——超预算时从清单头部保序收名，尾缀
+ * 「, …and N more」如实报剩余数量；预算放得下时原样返回（不引入任何字节
+ * 差异）。
+ */
+function availableNamesWithinBudget(names: readonly string[], maxBytes: number): string {
+  const full = names.join(', ');
+  if (Buffer.byteLength(full, 'utf8') <= maxBytes) return full;
+  let kept = 0;
+  let bytes = 0;
+  for (; kept < names.length; kept++) {
+    const piece = `${kept > 0 ? ', ' : ''}${names[kept]}`;
+    const remainingAfter = names.length - kept - 1;
+    const suffixBytes = remainingAfter > 0
+      ? Buffer.byteLength(`, …and ${remainingAfter} more`, 'utf8')
+      : 0;
+    if (bytes + Buffer.byteLength(piece, 'utf8') + suffixBytes > maxBytes) break;
+    bytes += Buffer.byteLength(piece, 'utf8');
+  }
+  const remaining = names.length - kept;
+  const keptList = names.slice(0, kept).join(', ');
+  if (remaining <= 0) return keptList;
+  return keptList.length > 0 ? `${keptList}, …and ${remaining} more` : `…and ${remaining} more`;
 }
 
 // ============================================================
@@ -478,9 +553,11 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
       tierRequested: run.tier,
       ...(run.modelRequested !== undefined ? { modelRequested: run.modelRequested } : {}),
       ...(run.reason !== undefined ? { reason: run.reason } : {}),
+      ...(run.agent !== undefined ? { agent: run.agent } : {}),
       tierResolved: run.tierResolved,
       upgrade: run.upgrade,
       capability: run.capability,
+      ...(run.agentLayer !== undefined ? { agentLayer: run.agentLayer } : {}),
       ...(run.batchId !== undefined ? { batchId: run.batchId } : {}),
       ...(run.item !== undefined ? { item: run.item } : {}),
       ...(extra.usage ? { usage: extra.usage } : {}),
@@ -561,29 +638,113 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
         };
       }
       const input = parsed.input as DelegateToolInput;
-      // POO-556 卡 A：agent 具名引用的解析与装配在卡 B 落地（内置→项目层
-      // →个人层、定义装配 tier/capability、brief 追加）。本卡契约层放行
-      // 合法形状后，协调器在没有目录解析的阶段一律按「未知名」拒绝——
-      // fail-closed，绝不静默降级为无引用跑。卡 B 把这一段替换为真解析。
-      if (input.agent !== undefined) {
-        deps.emitDiagEvent?.({ status: 'rejected', code: 'invalid_request' });
-        return {
-          ok: false,
-          error: { code: 'invalid_request', message: `Sub-agent "${input.agent}" is not available.` },
-        };
-      }
       // POO-534：编排派发的核对脑子带 logKind 'pre_deliver_check'（内部
-      // 记录的 kind 靠它区分）。
+      // 记录的 kind 靠它区分）。POO-556 卡 B：紧随其后的 agent 解析要
+      // 先拿到它（核对脑子引用具名子智能体一律拒）。
       const logKind = ctx.logKind ?? 'delegate';
+
+      // POO-556 卡 B：agent 具名引用的解析与装配（Plan §3.1 的 dispatch
+      // 顺序）。解析顺序 = 内置（BUILTIN_SUB_AGENTS，恒可引用）→ 项目层
+      // → 个人层（后两层经注入的 resolver，卡 B 阶段恒空数组，卡 E 接
+      // 真库）。名字按 trim 后的值匹配（contract 侧判空用 trim、存原值）；
+      // 内置名是中文标识符「探查」「通用」，精确匹配不建别名。
+      let agentDefinition: SubAgentDefinition | undefined;
+      if (input.agent !== undefined) {
+        const agentRef = input.agent; // 块内恒 string（原值，未 trim）
+        // 核对脑子（出场②）裁判无笔：不跑具名引用——在解析之前先拒。
+        if (logKind === 'pre_deliver_check') {
+          deps.emitDiagEvent?.({ status: 'rejected', code: 'invalid_request' });
+          return {
+            ok: false,
+            error: { code: 'invalid_request', message: 'A verification brain cannot reference a named sub-agent.' },
+          };
+        }
+        // P3-1（审查）：内置名先查（恒可引用），未命中才调 resolver——
+        // 内置命中省一次目录调用。
+        const trimmedRef = agentRef.trim();
+        agentDefinition = BUILTIN_SUB_AGENTS.find(def => def.name === trimmedRef);
+        if (!agentDefinition) {
+          // P2-2（审查）：try 罩整个解析块——resolver 是边界，返回值不可
+          // 信：抛错、非数组、坏形状条目一律按「无目录/坏条目丢弃」处理
+          // （卡 C 的「损坏当不存在」同侧闭合），绝不让 dispatch 抛错或让
+          // 坏形状起跑。合法条目的 capability 过 normalizeDelegateCapability
+          // （定义路径缺失的归一化在装配处补上）。
+          let catalog: readonly SubAgentDefinition[] = BUILTIN_SUB_AGENTS;
+          try {
+            const returned = deps.listLibraryAgents?.() ?? [];
+            const libraryAgents = Array.isArray(returned)
+              ? returned
+                .filter(def => isShapedLibraryAgent(def))
+                .map(def => ({ ...def, capability: normalizeDelegateCapability(def.capability) }))
+              : [];
+            // 数组只拼一次（find 与可用名清单共用，P3-1）。
+            catalog = [...BUILTIN_SUB_AGENTS, ...libraryAgents];
+          } catch {
+            // resolver 失败 = 无目录：走未知名拒绝路径，绝不打断派发。
+          }
+          agentDefinition = catalog.find(def => def.name === trimmedRef);
+          if (!agentDefinition) {
+            // P3-2（审查）：可用名清单按 libraryCatalogMaxBytes 预算截断
+            // （展示预算非能力上限）。
+            const available = availableNamesWithinBudget(
+              catalog.map(def => def.name),
+              params.libraryCatalogMaxBytes,
+            );
+            deps.emitDiagEvent?.({ status: 'rejected', code: 'invalid_request' });
+            return {
+              ok: false,
+              error: {
+                code: 'invalid_request',
+                message: `Unknown agent "${agentRef}". Available named sub-agents: ${available}.`,
+              },
+            };
+          }
+        }
+        // 显式 tier/capability 与定义不一致 → 拒（Plan §2.3：不静默替换）。
+        // capability 读原始输入值——contract 把缺省归一成 'read'，省略时由
+        // 定义装配（不是冲突）；显式传了枚举内值才比对。
+        if (input.tier !== undefined && input.tier !== agentDefinition.tier) {
+          deps.emitDiagEvent?.({ status: 'rejected', tier: input.tier, code: 'invalid_request' });
+          return {
+            ok: false,
+            error: {
+              code: 'invalid_request',
+              message: `Explicit tier "${input.tier}" disagrees with sub-agent "${agentDefinition.name}" (defined tier: "${agentDefinition.tier}"). Omit 'tier' or pass the definition's value.`,
+            },
+          };
+        }
+        const rawCapability = rawInput !== null && typeof rawInput === 'object' && !Array.isArray(rawInput)
+          ? (rawInput as Record<string, unknown>).capability
+          : undefined;
+        if (rawCapability !== undefined && rawCapability !== agentDefinition.capability) {
+          deps.emitDiagEvent?.({ status: 'rejected', code: 'invalid_request' });
+          return {
+            ok: false,
+            error: {
+              code: 'invalid_request',
+              message: `Explicit capability "${String(rawCapability)}" disagrees with sub-agent "${agentDefinition.name}" (defined capability: "${agentDefinition.capability}"). Omit 'capability' or pass the definition's value.`,
+            },
+          };
+        }
+      }
+
       // POO-553 第二裁定：工具面档位随输入归一（contract 层已缺省 'read'）；
       // 核对脑子（出场②）强制 'read'——裁判无笔，不接受调用方覆盖。
       // POO-553 审查修复（owner 裁决）：受限权限模式钉档——safe/ask 一律
-      // 钉 'read'，allow-all 照请求（只紧不松）。delegate 注册面的
-      // readOnly:true / safeMode:'allow' 旗标保持不动：受限模式的写/命令
-      // 面语义由这里承担。
+      // 钉 'read'，allow-all 照请求（只紧不松）。POO-556 卡 B：具名引用时
+      // 装配定义的 capability——定义路径的归一化在解析边界补齐（P2-2 形状
+      // 校验后过 normalizeDelegateCapability），钉档只紧不松对引用照常
+      // 叠加。delegate 注册面的 readOnly:true / safeMode:'allow' 旗标
+      // 保持不动：受限模式的写/命令面语义由这里承担。
       const effectiveCapability: DelegateCapability = logKind === 'pre_deliver_check'
         ? 'read'
-        : pinDelegateCapabilityToMode(normalizeDelegateCapability(input.capability), ctx.permissionMode);
+        : pinDelegateCapabilityToMode(
+            agentDefinition ? agentDefinition.capability : normalizeDelegateCapability(input.capability),
+            ctx.permissionMode,
+          );
+      // POO-556 卡 B：生效 tier——具名引用取定义的 tier（显式不一致已在
+      // 上面拒绝），否则取输入的 tier。档位解析收到的恒是生效 tier。
+      const effectiveTier: DelegateTier = agentDefinition ? agentDefinition.tier : (input.tier as DelegateTier);
 
       // 2. 批次上限（BD-12；POO-553 后保留的唯一数量上限）。
       if (input.item && (input.item.total > params.maxItemsPerBatch || input.item.index > input.item.total)) {
@@ -595,15 +756,15 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
       }
 
       // 3. 档位解析（不静默替换，BD-15/16/19、Q14）。校验器保证：无 agent
-      // 的输入必带 tier（带 agent 的输入已在上面守卫拒绝）——这里的断言
-      // 只是类型面收紧，不是行为选择。
+      // 的输入必带 tier；带 agent 的输入由上面的定义解析装配出生效 tier
+      // （卡 B）——这里的断言只是类型面收紧，不是行为选择。
       const resolution = resolveDelegateModel({
         policy: deps.policy,
-        input: { tier: input.tier as DelegateTier, ...(input.model !== undefined ? { model: input.model } : {}), ...(input.reason !== undefined ? { reason: input.reason } : {}) },
+        input: { tier: effectiveTier, ...(input.model !== undefined ? { model: input.model } : {}), ...(input.reason !== undefined ? { reason: input.reason } : {}) },
         supportsToolCalls: deps.supportsToolCalls,
       });
       if (!resolution.ok) {
-        deps.emitDiagEvent?.({ status: 'rejected', tier: input.tier, code: resolution.code });
+        deps.emitDiagEvent?.({ status: 'rejected', tier: effectiveTier, code: resolution.code });
         return {
           ok: false,
           error: { code: resolution.code, message: `${resolution.message} Available tiers: ${resolution.options.tiers.join(', ') || '(none)'}.`, options: resolution.options },
@@ -628,9 +789,11 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
           tierRequested: resolution.tier,
           ...(input.model !== undefined ? { modelRequested: input.model } : {}),
           ...(input.reason !== undefined ? { reason: input.reason } : {}),
+          ...(input.agent !== undefined ? { agent: input.agent } : {}),
           tierResolved: resolution.tier,
           upgrade: resolution.upgrade,
           capability: effectiveCapability,
+          ...(agentDefinition ? { agentLayer: agentDefinition.layer } : {}),
           ...(input.item?.batchId !== undefined ? { batchId: input.item.batchId } : {}),
           ...(input.item ? { item: { index: input.item.index, total: input.item.total, ...(input.item.label !== undefined ? { label: input.item.label } : {}) } } : {}),
           status: 'cancelled',
@@ -666,6 +829,8 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
         upgrade: resolution.upgrade,
         logKind,
         capability: effectiveCapability,
+        ...(input.agent !== undefined ? { agent: input.agent } : {}),
+        ...(agentDefinition ? { agentLayer: agentDefinition.layer } : {}),
         ...(input.title !== undefined ? { title: input.title } : {}),
         taskSummary: summarizeForLog(input.task, DELEGATE_TASK_SUMMARY_CHARS),
         ...(input.model !== undefined ? { modelRequested: input.model } : {}),
@@ -695,9 +860,23 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
       }
       deps.emitDiagEvent?.({ status: 'started', tier: resolution.tier });
 
+      // POO-556 卡 B：具名引用时定义的 brief 追加在系统提示词**末尾**（单
+      // 个换行衔接）——worker 侧降级改写只动声明句，brief 必须留在末尾才
+      // 不被挤进改写段。不引用时与既有字节完全相同。
+      // P2-1（审查）：钉档把定义 capability 收窄（生效 ≠ 定义，safe/ask 引
+      // 用 bash/write 条目）时，brief 会宣称它实际没有的工具面（brain-
+      // prompt.ts 头注释口径：脑子提示词不得宣称它实际没有的工具）——在
+      // brief 之后追加一行收窄说明；位置仍在尾部（worker 侧降级改写只动
+      // 声明句附近，尾部追加不受影响）。未收窄时不追加（字节与定义装配
+      // 一致；钉档只紧不松，生效只可能等于定义或收窄为 read）。
+      const systemPrompt = agentDefinition
+        ? agentDefinition.capability !== effectiveCapability
+          ? `${buildBrainSystemPrompt(effectiveCapability)}\n${agentDefinition.brief}\n${NARROWED_TOOL_SURFACE_NOTE}`
+          : `${buildBrainSystemPrompt(effectiveCapability)}\n${agentDefinition.brief}`
+        : buildBrainSystemPrompt(effectiveCapability);
       const request: DelegateRunRequest = {
         prompt: buildBrainPrompt(input),
-        systemPrompt: buildBrainSystemPrompt(effectiveCapability),
+        systemPrompt,
         tier: resolution.tier,
         capability: effectiveCapability,
         modelId: resolution.modelId,
@@ -902,6 +1081,14 @@ export function buildBrainSystemPrompt(capability: DelegateCapability): string {
 
 /** read 档的系统提示词（历史导出形状；测试钉纪律条目在位）。 */
 export const BRAIN_SYSTEM_PROMPT = buildBrainSystemPrompt('read');
+
+/**
+ * P2-1（POO-556 卡 B 审查收尾）：钉档把具名引用的定义 capability 收窄
+ * （safe/ask 下 bash/write → read）时，追加在 brief 之后的收窄说明（模型
+ * 可见）——brief 不删不改，靠尾注声明实际面，消除「brief 宣称写/命令面、
+ * 实际只有读」的自相矛盾。
+ */
+export const NARROWED_TOOL_SURFACE_NOTE = 'Note: in the current permission mode this sub-agent\'s tool surface is narrowed to read-only; ignore any broader capability described above.';
 
 /** 脑子的任务提示词（自足：脑子只拿到这一段）。 */
 function buildBrainPrompt(input: DelegateToolInput): string {

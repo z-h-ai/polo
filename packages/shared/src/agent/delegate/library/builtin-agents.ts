@@ -40,10 +40,22 @@ export const BUILTIN_SUB_AGENTS: readonly [SubAgentDefinition, SubAgentDefinitio
 ];
 
 /**
- * 保留键集合 = 内置名的归一键（Plan §2.2：内置名保留键——沉淀引擎不得
- * 产出与内置同键的新条目）。
+ * 内置名的归一键集合（POO-556 卡 A 审查改名：原 BUILTIN_SUB_AGENT_KEYS
+ * 易与卡 C 的沉淀分桶键混淆——那是 normalizeTitleKey(name)+capability+tier
+ * 的三元键，勿混）。本集合的比较对象只是**名字归一键**（Plan §2.2：内置
+ * 名保留键——沉淀引擎不得产出与内置同名的沉淀条目）。
  */
-export const BUILTIN_SUB_AGENT_KEYS: readonly string[] = BUILTIN_SUB_AGENTS.map(def => normalizeTitleKey(def.name));
+export const BUILTIN_SUB_AGENT_NAME_KEYS: readonly string[] = BUILTIN_SUB_AGENTS.map(def => normalizeTitleKey(def.name));
 
 /** 内置名集合（引用时精确匹配用；顺序同 BUILTIN_SUB_AGENTS）。 */
 export const BUILTIN_SUB_AGENT_NAMES: readonly string[] = BUILTIN_SUB_AGENTS.map(def => def.name);
+
+/**
+ * 名字是否撞内置保留名（按名字归一键比较，NFKC/小写/去标点空白后相等即
+ * 保留——沉淀引擎与存储层用它拒绝同名的沉淀与解析）。内置引用解析本身
+ * 不走这里（协调器按定义的原始名字精确匹配）。
+ */
+export function isReservedSubAgentName(name: string): boolean {
+  const key = normalizeTitleKey(name);
+  return key.length > 0 && BUILTIN_SUB_AGENT_NAME_KEYS.includes(key);
+}

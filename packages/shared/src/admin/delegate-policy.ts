@@ -108,6 +108,11 @@ function parseBudget(raw: unknown): ResolvedDelegatePolicy['budget'] | undefined
  *
  * 兼容：某档形如 `{ tagCondition, defaultModel }`（calling payload 形状）
  * 时按未配置档处理（客户端拿不到求值清单，没有可解析的 models）。
+ *
+ * POO-556 脑库：`brainLibrary` 是宽松旁路——只有 `deposit === true` 才
+ * 保留开关（语义：沉淀开闸、沉淀条目可引用可进目录）；false / 缺键 /
+ * 非对象 / 类型错 / 多余键一律只取 `deposit`、其余丢弃，整体当关处理，
+ * 绝不拖垮策略其余部分（内置子智能体不受本开关约束，产品裁决 1）。
  */
 export function parseDelegatePolicy(raw: unknown): ResolvedDelegatePolicy | undefined {
   if (!isPlainObject(raw)) return undefined;
