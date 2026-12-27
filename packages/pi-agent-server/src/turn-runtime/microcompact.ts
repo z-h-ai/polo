@@ -270,8 +270,14 @@ export function planMicrocompact(
   // path surrogate — the wiring writes exactly that name, so the estimate is
   // within a few tokens of the real placeholder (paths differ only by the
   // session-directory prefix, constant across the session's requests).
+  // estimateTokens only reads message shapes: a string-content user message
+  // is the chars/4 estimator for plain text.
   const placeholderCost = toClear.reduce(
-    (sum, candidate) => sum + estimateTokens(buildClearedPlaceholder(clearedResultFileName(candidate.toolCallId), candidate.estTokens)),
+    (sum, candidate) => sum + estimateTokens({
+      role: 'user',
+      content: buildClearedPlaceholder(clearedResultFileName(candidate.toolCallId), candidate.estTokens),
+      timestamp: 0,
+    } as AgentMessage),
     0,
   );
   const tokensSaved = Math.max(0, toClear.reduce((sum, candidate) => sum + candidate.estTokens, 0) - placeholderCost);
