@@ -1303,8 +1303,9 @@ async function ensureSession(): Promise<AgentSession> {
   // P1-4: join('', 'long_responses') is a relative path — files would land in
   // the worker's cwd). The OPERATIONAL switch is judged PER REQUEST inside the
   // transform (deps.enabled → runtimeCompactionAutomation, review P1-3), so a
-  // mid-run admin flip takes effect on the next request in BOTH directions;
-  // off → the untouched context object goes out (byte-identical to before).
+  // mid-run admin flip takes effect from the next TURN (the value refreshes
+  // when each prompt message arrives, review round 2 P2-2); off → the
+  // untouched context object goes out (byte-identical to before).
   if (
     TURN_RUNTIME_FLAGS.compactionAutomation
     && initConfig?.toolExecutionPolicy !== 'app-sandbox'

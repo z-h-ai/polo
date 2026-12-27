@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import type { AgentMessage } from '@mariozechner/pi-agent-core';
 import type { Context } from '@mariozechner/pi-ai';
 import type { StreamFn } from '@mariozechner/pi-agent-core';
-import { installMicrocompactStream, type MicrocompactClearedInfo, type MicrocompactStreamDeps } from './output-limit.ts';
+import { installMicrocompactStream, SDK_COMPACTION_SUMMARY_PREFIX, type MicrocompactClearedInfo, type MicrocompactStreamDeps } from './output-limit.ts';
 import {
   buildClearedPlaceholder,
   clearedResultFileName,
@@ -10,6 +10,7 @@ import {
   MICROCOMPACT_PLACEHOLDER_PREFIX,
   planMicrocompact,
 } from './microcompact.ts';
+import { convertToLlm } from '@mariozechner/pi-coding-agent';
 import { TURN_RUNTIME_FLAGS } from '../../../shared/src/turn-runtime-flags.ts';
 import { setTurnRuntimeDiagWriter } from '../../../shared/src/diagnostics/turn-runtime-diag.ts';
 
@@ -55,6 +56,38 @@ function groups(n: number): AgentMessage[] {
   const messages: AgentMessage[] = [userMessage()];
   for (let g = 0; g < n; g++) messages.push(assistantMessage(), toolResult(`call_${g}`));
   return messages;
+}
+
+/** A big bash result whose text length (chars ≈ tokens×4) is controllable. */
+function toolResultWithText(toolCallId: string, chars: number): AgentMessage {
+  return {
+    role: 'toolResult',
+    toolCallId,
+    toolName: 'bash',
+    content: [{ type: 'text', text: 'a'.repeat(chars) }],
+    isError: false,
+    timestamp: 3,
+  } as unknown as AgentMessage;
+}
+
+/** A toolUse assistant optionally carrying the context usage of its request. */
+function assistantWithUsage(id: string, usageTokens: number | undefined, timestamp: number): AgentMessage {
+  return {
+    role: 'assistant',
+    content: [{ type: 'toolCall', id, name: 'bash', arguments: { command: 'ls' } }],
+    stopReason: 'toolUse',
+    timestamp,
+    ...(usageTokens !== undefined
+      ? { usage: { input: usageTokens, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 } }
+      : {}),
+  } as unknown as AgentMessage;
+}
+
+/** True when a message is a cleared-result placeholder in the sent copy. */
+function isPlaceholderMessage(message: AgentMessage): boolean {
+  const shaped = message as unknown as { role?: string; content?: Array<{ text?: string }> };
+  return shaped.role === 'toolResult'
+    && String(shaped.content?.[0]?.text ?? '').startsWith(MICROCOMPACT_PLACEHOLDER_PREFIX);
 }
 
 function fakeSession() {
@@ -265,7 +298,7 @@ describe('installMicrocompactStream — pressure transform', () => {
 
   // ── POO-568 review P1-1: usage self-calibration of the pressure reading ──
 
-  it('P1-1: a large fixed overhead is calibrated in — the message estimate misses the threshold, the calibrated reading crosses it', async () => {
+  it('P1-1: a large fixed overhead is calibrated in — usage minus the LAST EMITTED estimate crosses the threshold the message estimate alone misses (review round 2 defect 1)', async () => {
     const { session, received } = fakeSession();
     const diagEvents: Array<{ event: string; reason: string }> = [];
     setTurnRuntimeDiagWriter(event => {
@@ -282,8 +315,14 @@ describe('installMicrocompactStream — pressure transform', () => {
       onCleared: () => {},
     }));
 
-    // One earlier assistant turn CARRIES the usage evidence (a ~128k-token
-    // request); the message copy itself estimates to ~7k tokens.
+    // Request 1: a tiny copy — records the emitted estimate this install
+    // calibrates against, falls back to the pure estimate (no usage yet).
+    await session.agent.streamFn({} as never, { messages: [userMessage()] as never[] }, {});
+    expect(diagEvents.some(e => e.event === 'microcompact_estimate_fallback')).toBe(true);
+
+    // Request 2: the new assistant CARRIES the usage of the request that
+    // just went out (~128k tokens incl. the fixed overhead); the message
+    // copy itself estimates far below threshold.
     const assistantWithUsage: AgentMessage = {
       role: 'assistant',
       content: [{ type: 'text', text: 'earlier turn' }],
@@ -303,14 +342,16 @@ describe('installMicrocompactStream — pressure transform', () => {
     // The calibrated reading (≈ usage 128100) crosses 114688 → the oldest
     // group is cleared. Slots: user@0, assistant-with-usage@1, assistant@2,
     // result call_0@3.
-    const sent = received[0]!.messages as unknown as AgentMessage[];
+    const sent = received[1]!.messages as unknown as AgentMessage[];
     const clearedSlot = sent[3] as unknown as { content: Array<{ text: string }> };
     expect(clearedSlot.content[0]!.text).toContain('/tmp/session/long_responses/cleared_call_0.txt');
-    // Exactly one first-calibration diag line, no fallback (usage existed).
+    // Exactly one first-calibration diag line naming the two inputs, and
+    // only the one pre-usage fallback line from request 1.
     const calibrated = diagEvents.filter(e => e.event === 'microcompact_estimate_calibrated');
     expect(calibrated).toHaveLength(1);
     expect(calibrated[0]!.reason).toContain('128100');
-    expect(diagEvents.some(e => e.event === 'microcompact_estimate_fallback')).toBe(false);
+    expect(calibrated[0]!.reason).toContain('last-emitted estimate');
+    expect(diagEvents.filter(e => e.event === 'microcompact_estimate_fallback')).toHaveLength(1);
   });
 
   it('P1-1: no usage in the request copy → pure message-estimate fallback + one fallback diag line, no calibration line', async () => {
@@ -329,6 +370,183 @@ describe('installMicrocompactStream — pressure transform', () => {
     expect((received[0]!.messages as unknown[])[2]).not.toBe(messages[2]);
     expect(diagEvents.some(e => e.event === 'microcompact_estimate_fallback')).toBe(true);
     expect(diagEvents.some(e => e.event === 'microcompact_estimate_calibrated')).toBe(false);
+  });
+
+  // ── POO-568 review round 2, defect 1: the slim/fat oscillation ──
+  // The shipped reading max(E_all, U − E_all) clamped to 0 after a slim
+  // request (the raw copy is back above the trigger), let ONE fat request
+  // out (135221 > 131072 at OH=25k, step 44 in the review probe), then
+  // slimmed again — rewriting the prompt cache every other step (CEV-06).
+
+  it('P1-1 defect 1: a usage-fed multi-step sequence keeps EVERY post-trigger request slim and never crosses the window', async () => {
+    const WINDOW = 131_072;
+    const RESERVE = 16_384;
+    const RESULT_CHARS = 10_000; // ~2500 tokens per tool result, one per step
+
+    const runFeedLoop = async (overheadTokens: number, steps: number, label: string) => {
+      const { session, received } = fakeSession();
+      const diagEvents: string[] = [];
+      setTurnRuntimeDiagWriter(event => {
+        if (event.event === 'microcompact_estimate_calibrated' || event.event === 'microcompact_estimate_fallback') {
+          diagEvents.push(event.event);
+        }
+      });
+      installMicrocompactStream(session, deps({
+        contextWindow: () => WINDOW,
+        reserveTokens: () => RESERVE,
+        onCleared: () => {},
+      }));
+
+      // Production shape: the SESSION state never shrinks — every request
+      // carries the full history plus one new (assistant[usage of the
+      // request that produced it], big result) group, and the provider's
+      // usage reflects the SENT copy plus the fixed overhead.
+      const history: AgentMessage[] = [userMessage()];
+      const slimmedByStep: boolean[] = [];
+      const realSentByStep: number[] = [];
+      let lastUsage: number | undefined;
+      for (let step = 0; step < steps; step++) {
+        if (step > 0) {
+          history.push(assistantWithUsage(`a${step - 1}`, lastUsage, step));
+          history.push(toolResultWithText(`call_${step - 1}`, RESULT_CHARS));
+        }
+        await session.agent.streamFn({} as never, { messages: [...history] as never[] }, {});
+        const sent = received[step]!.messages as unknown as AgentMessage[];
+        slimmedByStep.push(sent.some(isPlaceholderMessage));
+        const realSent = estimateRequestTokens(sent) + overheadTokens;
+        realSentByStep.push(realSent);
+        lastUsage = realSent;
+      }
+
+      const triggerStep = slimmedByStep.findIndex(Boolean);
+      expect(triggerStep).toBeGreaterThan(0); // pressure did build up
+      // After the trigger EVERY request stays slim — no fat/unslimmed
+      // request ever re-appears (the shipped formula alternated S/F/S/F).
+      expect(slimmedByStep.slice(triggerStep).every(Boolean)).toBe(true);
+      // No step's real sent size (copy estimate + fixed overhead) crosses
+      // the window; before the fix the OH=25k variant sent 135221 > 131072.
+      expect(Math.max(...realSentByStep)).toBeLessThanOrEqual(WINDOW);
+      // The reading bookkeeping stays quiet: exactly one pre-usage fallback
+      // (step 0) and one first-calibration line for the whole sequence.
+      expect(diagEvents.filter(e => e === 'microcompact_estimate_fallback')).toHaveLength(1);
+      expect(diagEvents.filter(e => e === 'microcompact_estimate_calibrated')).toHaveLength(1);
+      return `${label}: trigger@${triggerStep}, maxRealSent=${Math.max(...realSentByStep)}`;
+    };
+
+    const summary = [
+      await runFeedLoop(20_000, 51, 'OH=20k'), // the review's mandated sequence
+      await runFeedLoop(25_000, 51, 'OH=25k'), // the variant that overflowed pre-fix
+    ].join('; ');
+    expect(summary).toContain('trigger@');
+  });
+
+  // ── POO-568 review round 2, defect 2: post-compaction stale usage ──
+
+  it('P1-1 defect 2 guard ①: a compaction summary stamped after the last usage → the stale pre-compaction usage is NOT calibrated (no clears, fallback diag, no calibrated diag)', async () => {
+    const { session, received } = fakeSession();
+    const diagEvents: Array<{ event: string; reason: string }> = [];
+    setTurnRuntimeDiagWriter(event => {
+      if (event.event === 'microcompact_estimate_calibrated' || event.event === 'microcompact_estimate_fallback') {
+        diagEvents.push({ event: event.event, reason: event.reason });
+      }
+    });
+    installMicrocompactStream(session, deps({
+      contextWindow: () => 131_072,
+      reserveTokens: () => 16_384,
+      onCleared: () => {},
+    }));
+
+    // Request 1: a modest history records the emitted estimate (below the
+    // big-window threshold — nothing clears, no usage evidence yet).
+    await session.agent.streamFn({} as never, { messages: groups(7) as never[] }, {});
+
+    // Request 2: the post-compaction copy as convertToLlm shapes it — the
+    // summary as a USER message, then the kept tail whose assistants still
+    // carry the PRE-compaction usage (~118k). Real context ≈ 43k tokens,
+    // far below threshold 114688; the review's probe measured a bogus
+    // calibration of 94965 tokens and clears of call_0/call_1 here.
+    const summary: AgentMessage = {
+      role: 'user',
+      content: [{ type: 'text', text: SDK_COMPACTION_SUMMARY_PREFIX + 'earlier conversation summary' }],
+      timestamp: 1_000, // the compaction ran AFTER the kept messages
+    } as unknown as AgentMessage;
+    const postCompaction: AgentMessage[] = [summary];
+    for (let g = 0; g < 7; g++) {
+      postCompaction.push(assistantWithUsage(`k${g}`, 118_000, 900));
+      postCompaction.push(toolResult(`kept_${g}`));
+    }
+    await session.agent.streamFn({} as never, { messages: [...postCompaction] as never[] }, {});
+
+    const sent = received[1]!.messages as unknown as AgentMessage[];
+    // Nothing cleared — the stale usage must not read as current occupancy.
+    expect(sent.some(isPlaceholderMessage)).toBe(false);
+    expect(sent[2]).toBe(postCompaction[2]); // kept results keep object identity
+
+    // The fallback diag names the staleness; no calibration line. (Request 1
+    // produced the first fallback — no usage; request 2 trips guard ①.)
+    const fallbacks = diagEvents.filter(e => e.event === 'microcompact_estimate_fallback');
+    expect(fallbacks).toHaveLength(2);
+    expect(fallbacks[1]!.reason).toContain('compaction after the last usage');
+    expect(diagEvents.some(e => e.event === 'microcompact_estimate_calibrated')).toBe(false);
+
+    // Recovery: once a POST-compaction usage exists (timestamp after the
+    // summary), calibration resumes — this time against honest numbers.
+    const recovered = [...postCompaction, assistantWithUsage('fresh', 29_000, 1_001), toolResult('new_0')];
+    await session.agent.streamFn({} as never, { messages: [...recovered] as never[] }, {});
+    const calibrated = diagEvents.filter(e => e.event === 'microcompact_estimate_calibrated');
+    expect(calibrated).toHaveLength(1);
+    expect(calibrated[0]!.reason).toContain('29000');
+  });
+
+  it('P1-1 defect 2 guard ②: a copy with FEWER messages than the last emitted request (compaction/truncation) is not calibrated', async () => {
+    const { session, received } = fakeSession();
+    const diagEvents: Array<{ event: string; reason: string }> = [];
+    setTurnRuntimeDiagWriter(event => {
+      if (event.event === 'microcompact_estimate_calibrated' || event.event === 'microcompact_estimate_fallback') {
+        diagEvents.push({ event: event.event, reason: event.reason });
+      }
+    });
+    installMicrocompactStream(session, deps({
+      contextWindow: () => 131_072,
+      reserveTokens: () => 16_384,
+      onCleared: () => {},
+    }));
+
+    // Request 1 records a 15-message emission.
+    await session.agent.streamFn({} as never, { messages: groups(7) as never[] }, {});
+
+    // Request 2: 14 messages — one message was dropped upstream, and the
+    // surviving assistant carries a huge stale usage. No summary in the copy
+    // (guard ① must NOT be what fires here); unguarded, 130000 − recorded
+    // would read ~130k occupancy and clear call_0.
+    const truncated: AgentMessage[] = [userMessage(), assistantWithUsage('stale', 130_000, 500)];
+    for (let g = 0; g < 6; g++) {
+      truncated.push(assistantMessage(), toolResult(`kept_${g}`));
+    }
+    expect(truncated.length).toBe(14);
+    await session.agent.streamFn({} as never, { messages: [...truncated] as never[] }, {});
+
+    const sent = received[1]!.messages as unknown as AgentMessage[];
+    expect(sent.some(isPlaceholderMessage)).toBe(false);
+    expect(sent[3]).toBe(truncated[3]); // kept results keep object identity
+    const fallbacks = diagEvents.filter(e => e.event === 'microcompact_estimate_fallback');
+    expect(fallbacks).toHaveLength(2);
+    expect(fallbacks[1]!.reason).toContain('fewer messages');
+    expect(diagEvents.some(e => e.event === 'microcompact_estimate_calibrated')).toBe(false);
+  });
+
+  it('P1-1 defect 2: the pinned summary prefix matches what the SDK actually puts on the wire (convertToLlm output)', () => {
+    const shaped = convertToLlm([
+      {
+        role: 'compactionSummary',
+        summary: 'hello',
+        tokensBefore: 1,
+        timestamp: 1,
+      } as unknown as AgentMessage,
+    ]);
+    const text = (shaped[0] as unknown as { content: Array<{ type: string; text: string }> }).content
+      .find(block => block.type === 'text')!.text;
+    expect(text.startsWith(SDK_COMPACTION_SUMMARY_PREFIX)).toBe(true);
   });
 
   // ── POO-568 review P1-2: bounded event/write amplification ──

@@ -192,11 +192,20 @@ export interface PoloEnvelopeCompactionEvent {
 /** POO-568 A3: one pressure-triggered microcompact applied to a request. */
 export interface PoloMicrocompactCompactionEvent {
   kind: 'microcompact';
-  /** toolCallIds whose results were replaced by placeholders. */
+  /**
+   * toolCallIds NEWLY cleared by THIS event (review P1-2: an already-cleared
+   * id is never re-listed — the cleared set only grows, so an unchanged set
+   * emits no event at all).
+   */
   clearedToolCallIds: string[];
   /** long_responses/cleared_*.txt absolute paths (原始绝对路径). */
   files: string[];
-  /** Estimated tokens saved (the planner's number). */
+  /**
+   * Estimated tokens saved, recomputed from the candidates ACTUALLY cleared
+   * (writes succeeded) minus their placeholder cost — review P2-6: not the
+   * planner's plan-level number, which assumes every planned candidate
+   * landed.
+   */
   tokensSaved: number;
 }
 
