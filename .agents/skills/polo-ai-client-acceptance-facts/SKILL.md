@@ -42,6 +42,8 @@ polo 客户端（本仓库）发布前后验收的唯一入口：隔离启动、
 7. 连接器身份夹具保活（POO-546）：夹具在时预检自动刷新（autofixed），失效或没有 `lark-cli` 只提示不阻塞；本项永远 PASS/AUTO-FIXED，只影响需要连接器「已连接」状态的旅程。
 8. 验收浏览器入口（POO-547）：`scripts/e2e-preflight.ts` 第 8 项解析 Chrome for Testing（缺则自动装进 `~/Library/Caches/polo-acceptance/chrome-for-testing/`；失败且无缓存 → blocked 并给手动安装命令）、跑一次 sweep 清会话掐断遗留（清掉几条写进报告）、list-unmanaged 以非阻断提醒列出非入口启动的正式版 Chrome（带调试端口，只提醒不关）。浏览器腿一律走入口 `apps/electron/e2e/live-admin/acceptance-browser.ts` 起停，任何情况下不用 `/Applications/Google Chrome.app`。
 
+另（建议项、不阻断起跑）：staging 验收账号先查在途 run 与结算状态，防间歇 409 假打断验收——查法与解锁见 §3 与 `references/staging-admin-verification.md` §3。
+
 ## 2. 服务端地址怎么配
 
 - 客户端没有环境变量或启动参数能改地址；地址来自配置目录里 `config.json` 的 `adminUrl`（`packages/shared/src/config/storage.ts` 的 `getAdminUrl()`），没有才回落到 `apps/electron/resources/config-defaults.json` 的生产地址。

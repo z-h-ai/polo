@@ -18,7 +18,7 @@ description: polo 客户端仓库「发版」这一步的规定——取号发�
 1. 过门禁：发布门禁的唯一入口是 `scripts/release-gate.sh`，无参数全量绿才算门禁过。
 2. 取号发车：`git-flow-release-finish "<发布说明>"`（热修用 `git-flow-hotfix-finish`）。
 3. 中途断了：重跑 `git-flow-release-finish --resume "<发布说明>"` 接着发。
-4. 上线核验：三件套全过——CI success ＋ 更新通道版本翻转 ＋ 三平台更新包 206 可达——然后 `git-flow-release-finish --done` 交还窗口（核验的自主/必问边界见验收技能 `../polo-ai-client-acceptance-facts/SKILL.md`）。
+4. 上线核验：三件套全过——CI success ＋ 更新通道版本翻转 ＋ 三平台更新包探测可达（对应 `.release-lane.json` 的三项自动核验：通道版本/CI/产物 URL）——然后 `git-flow-release-finish --done` 交还窗口。发号器的自动交还开启时，由机器核验并自动 `--done`＋飞书通报；未开启时人工核验后手动 `--done`（核验的自主/必问边界见验收技能 `../polo-ai-client-acceptance-facts/SKILL.md`）。
 
 完成的标志：已上线、上线核验三件套全过、窗口已用 `--done` 交还。
 
