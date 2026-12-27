@@ -12813,11 +12813,19 @@ export class SessionManager implements ISessionManager {
     // as pending-plan.
     managed.goalPlanReviewPending = undefined
 
-    // POO-569 B2: the marker lands BEFORE the approval message (写入标记先于
-    // 发消息). The messaging accept passes entry.planPath; the desktop RPC
-    // accept resolves the session's most recent plan file when absent.
-    const planPath = _planPath?.trim() || this.getMostRecentPlanFilePath(managed)
+    // POO-569 B2 (review P2-5, comment fix): acceptPlan is ONLY the
+    // messaging gateway's accept entry (packages/messaging-gateway
+    // gateway.ts) — the desktop accept rides FreeFormInput's
+    // craft:approve-plan handler + the normal sendMessage path and never
+    // reaches this method. The marker lands BEFORE the approval message
+    // (写入标记先于发消息); the most-recent-plan fallback covers gateway
+    // entries that arrive without an explicit planPath (the hit is logged).
+    const explicitPlanPath = _planPath?.trim()
+    const planPath = explicitPlanPath || this.getMostRecentPlanFilePath(managed)
     if (planPath) {
+      if (!explicitPlanPath) {
+        sessionLog.info(`acceptPlan: session ${sessionId} accepted without an explicit planPath — fell back to the most recent plan file: ${planPath}`)
+      }
       await this.setApprovedPlan(sessionId, planPath)
     } else {
       sessionLog.warn(`acceptPlan: session ${sessionId} has no plan file to mark — injection stays off`)

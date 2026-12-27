@@ -86,8 +86,9 @@ function savedOutputLine(event: { path?: unknown; bytes?: unknown; estTokens?: u
 
 /**
  * The saved-outputs list (D11/D12): every large tool result the envelope
- * saved to long_responses/, oldest first, at most REINJECT_LIMITS.
- * envelopeListMaxItems entries — enough for the model to KNOW the full
+ * saved to long_responses/ — review P2-2: the NEWEST
+ * REINJECT_LIMITS.envelopeListMaxItems entries (the slice itself stays
+ * oldest-first for stable reading) — enough for the model to KNOW the full
  * outputs exist on disk and can be retrieved by path.
  *
  * Read shape (review P0-1): appendCompactionEvent writes through
@@ -106,7 +107,7 @@ export function savedOutputLinesFromEntries(entries: readonly DerivableSessionEn
     const line = savedOutputLine(data as Record<string, unknown>);
     if (line) lines.push(line);
   }
-  return lines.slice(0, REINJECT_LIMITS.envelopeListMaxItems);
+  return lines.slice(Math.max(0, lines.length - REINJECT_LIMITS.envelopeListMaxItems));
 }
 
 /**
@@ -264,7 +265,7 @@ export function buildRecentFileLines(
       continue;
     }
     usedTokens += tokenCost;
-    lines.push(`<file path="${path}" status="${label}" restored="true">\n${content!.toString('utf8')}\n</file>`);
+    lines.push(`<file path="${path}" status="${label}" restored="true">\n${escapeClosingTags(content!.toString('utf8'))}\n</file>`);
   }
   return lines;
 }
@@ -331,6 +332,19 @@ function capChars(text: string, maxChars: number): string {
 }
 
 /**
+ * Review P2-1: verbatim content must not be able to CLOSE the surrounding
+ * high-authority structure — a file body containing `</file>` (or a plan /
+ * requirement containing `</key-requirements>` / `</context-restored>`)
+ * could forge sections after it. Rendered copies escape those closing tags
+ * (`</` → `<\/`); the PERSISTED bytes stay verbatim — only the render
+ * escapes, and every wrapper is built after escaping so the structure
+ * itself stays intact.
+ */
+function escapeClosingTags(text: string): string {
+  return text.replace(/<\/(file|recent-files|saved-outputs|key-requirements|approved-plan|context-restored)>/g, '<\\/$1>');
+}
+
+/**
  * The message builder: verbatim sections inside <context-restored>, budgets
  * and the priority trim applied. Null when NOTHING is injectable (plan B1:
  * 无可注入内容不追加空消息 — the caller must not append an empty message).
@@ -350,7 +364,7 @@ export function buildReinjectMessage(
   const totalBudget = REINJECT_LIMITS.totalTokens(contextWindowTokens);
 
   // --- plan body (highest trim priority: never trimmed) ---
-  const planBody = inputs.planText ? capChars(inputs.planText.trim(), REINJECT_LIMITS.planMaxChars) : '';
+  const planBody = inputs.planText ? escapeClosingTags(capChars(inputs.planText.trim(), REINJECT_LIMITS.planMaxChars)) : '';
 
   // --- requirement lines (review P1-6): the PRIMARY requirement renders
   // FIRST, the rest newest-first, until the budget is used up. The stored
@@ -367,7 +381,7 @@ export function buildReinjectMessage(
       const rest = items.filter((_, index) => index !== primaryIndex);
       for (const item of [primary, ...rest.reverse()]) {
         const isPrimary = item === primary;
-        const capped = capChars(item.text.trim(), REINJECT_LIMITS.keyRequirementMaxChars);
+        const capped = escapeClosingTags(capChars(item.text.trim(), REINJECT_LIMITS.keyRequirementMaxChars));
         if (total + capped.length > REINJECT_LIMITS.keyRequirementsMaxTotalChars) continue;
         total += capped.length;
         requirementLines.push(isPrimary ? `- [primary requirement] ${capped}` : `- ${capped}`);
@@ -379,8 +393,12 @@ export function buildReinjectMessage(
   // subtracts exactly the dropped unit ---
   const fileLines = (inputs.recentFileLines ?? []).filter(line => typeof line === 'string' && line.length > 0);
   const fileTokens = fileLines.map(line => estimateSectionTokens(line));
+  // Review P2-1: a saved-output PATH could carry a closing tag too — the
+  // escape rides at render (the file-line wrappers were already escaped at
+  // their own build site; re-escaping here is a no-op for them).
   const savedOutputLines = (inputs.savedOutputLines ?? []).filter(line => typeof line === 'string' && line.length > 0)
-    .slice(0, REINJECT_LIMITS.envelopeListMaxItems);
+    .slice(0, REINJECT_LIMITS.envelopeListMaxItems)
+    .map(line => (line.includes('</') ? escapeClosingTags(line) : line));
   const savedOutputTokens = estimateSectionTokens(savedOutputLines.join('\n'));
 
   const fileLinesTokens = (): number => fileTokens.reduce((sum, cost) => sum + cost, 0);
