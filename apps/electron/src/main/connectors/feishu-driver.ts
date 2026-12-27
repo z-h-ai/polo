@@ -28,6 +28,15 @@ import { existsSync, mkdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { CONFIG_DIR } from '@polo-ai/shared/config/paths'
 import { connectorInstanceKey } from '@polo-ai/shared/connectors'
+import {
+  FeishuMessageConsumer,
+  classifyPreflight,
+  parseEventStatusConsumers,
+  probeChannelAuthorization,
+  type FeishuChannelContext,
+  type FeishuInboundEvent,
+  type PreflightVerdict,
+} from './feishu-message-channel'
 
 /** One-shot CLI invocations (auth status / docs search / fetch) get this long. */
 const CLI_RUN_TIMEOUT_MS = 60_000
@@ -43,15 +52,63 @@ export type FeishuConnectFailureReason =
   | 'cli_exit'
   | 'cli_error'
   | 'spawn_failed'
+  /**
+   * POO-513 U5: the identity half succeeded but the MESSAGING half never
+   * came up (dry-run preflight failed for non-permission reasons, the
+   * 补开页 re-check never flipped green within the deadline, or the event
+   * consumer could not reach readiness). The instance home burns like any
+   * other failure — a half-connected channel must not linger.
+   */
+  | 'messaging_unavailable'
 
 export type FeishuConnectOutcome =
-  | { outcome: 'connected'; durationMs: number }
+  | {
+      outcome: 'connected'
+      durationMs: number
+      /**
+       * POO-513 U5: the connecting user's platform identity (open_id/user_id
+       * from `auth status --json` identities.user). Absent when the envelope
+       * didn't carry them (parser is tolerant; U6/U7 backfill later). The
+       * driver's OWN lightweight shape — the row-level ConnectorOwner
+       * conversion lives in the orchestration layer.
+       */
+      owner?: { ids: string[]; source: 'connect_identity' }
+      /**
+       * POO-513 U5: the messaging channel's state at connect time. Only
+       * 'ready' is ever set here (connected implies the consumer is live);
+       * 'starting'/'unavailable' ride the onChannelState hook.
+       */
+      channel?: { state: 'ready' | 'starting' | 'unavailable' }
+    }
   | { outcome: 'cancelled'; reason: Extract<FeishuConnectFailureReason, 'user_cancelled'>; durationMs: number }
   | { outcome: 'failed'; reason: Exclude<FeishuConnectFailureReason, 'user_cancelled'>; message?: string; durationMs: number }
 
 export interface FeishuConnectHooks {
   /** Fired once, when `config init --new` surfaces the authorization URL. */
   onVerificationUrl?: (url: string) => void
+  /**
+   * POO-513 U5: message-stage channel health transitions. PRESENCE of this
+   * hook ENABLES the message stage after the identity is ready — without it
+   * the connect flow behaves exactly as before U5 (the handler/U7
+   * orchestrator opts in; the legacy fake-CLI tests and the pre-U5 e2e
+   * fake CLI have no event subcommand and must keep passing untouched).
+   */
+  onChannelState?: (state: 'ready' | 'starting' | 'unavailable') => void
+  /**
+   * POO-513 U5: every inbound owner message the consumer maps. Optional —
+   * the U6/U7 orchestrator owns the gateway/owner wiring; the driver only
+   * transports. (The consumer runs regardless of this hook once the stage
+   * is enabled.)
+   */
+  onChannelEvent?: (event: FeishuInboundEvent) => void
+  /**
+   * POO-513 U7: invoked exactly once, right before the connected outcome —
+   * ownership of the LIVE consumer transfers to the caller (the channel
+   * orchestrator keeps it running after the connect session ends). Without
+   * this hook the consumer is stopped when the session finishes (the U5
+   * default: nothing outside the session holds it).
+   */
+  onChannelConsumer?: (consumer: FeishuMessageConsumer) => void
 }
 
 export interface FeishuConnectSession {
@@ -88,6 +145,13 @@ export interface FeishuDriverOptions {
   cliPathOverride?: string
   /** Poll cadence override for tests (production: AUTH_POLL_INTERVAL_MS). */
   authPollIntervalMs?: number
+  /**
+   * P2-2（审查修复轮）: the message stage's READINESS wait deadline
+   * (`event status` active consumers ≥ 1), separate from the 45-minute
+   * session deadline so a never-ready consumer fails in minutes, not
+   * three quarters of an hour. Default 60s.
+   */
+  messageReadinessTimeoutMs?: number
   now?: () => number
 }
 
@@ -161,6 +225,22 @@ export class FeishuConnectorDriver {
   }
 
   /**
+   * POO-513 U5: the CLI call context for the MESSAGE channel — the same
+   * instance-isolated HOME pair and the same guard-chained CLI path the
+   * connect flow uses (授权域白名单 lives in the channel module's URL
+   * extraction). The orchestrator (U6/U7) uses this for its own channel
+   * calls (sendBotText / health probes) outside the connect session.
+   */
+  channelContext(accountId: string, productSpaceId: string): FeishuChannelContext {
+    const home = this.instanceHomeDir(accountId, productSpaceId)
+    return {
+      cliPath: this.resolveCliPath(),
+      home,
+      env: instanceCliEnv(home),
+    }
+  }
+
+  /**
    * Start ONE device-code connect session for the scope. Throws
    * CONNECT_SESSION_EXISTS when a session is already live (发起白名单).
    */
@@ -222,6 +302,18 @@ export class FeishuConnectorDriver {
     const result = await this.runCli(accountId, productSpaceId, ['auth', 'status', '--json'])
     if (!result.ok) return false
     return parseAuthStatusAuthorized(`${result.stdout}\n${result.stderr}`)
+  }
+
+  /**
+   * POO-513 U6: the connecting user's platform identity from the instance's
+   * `auth status --json` (boot backfill for connected rows without an
+   * owner). Null when the CLI fails or the envelope carries no identity —
+   * the backfill then leaves the row untouched (claim-code fallback).
+   */
+  async readOwnerIdentity(accountId: string, productSpaceId: string): Promise<{ openId?: string; userId?: string } | null> {
+    const result = await this.runCli(accountId, productSpaceId, ['auth', 'status', '--json'])
+    if (!result.ok) return null
+    return parseAuthStatusOwner(`${result.stdout}\n${result.stderr}`)
   }
 
   /**
@@ -328,6 +420,13 @@ export class FeishuConnectorDriver {
       return
     }
     if (userReadyAlready) {
+      // POO-513 U5: with the message stage enabled the flow does NOT stop at
+      // identity — the messaging half still has to come up before the row
+      // may flip green.
+      if (hooks.onChannelState) {
+        await this.runMessageStage(session, cliPath, accountId, productSpaceId, home, hooks, startedAt)
+        return
+      }
       session.finish({ outcome: 'connected', durationMs: 0 })
       return
     }
@@ -610,8 +709,210 @@ export class FeishuConnectorDriver {
       const authorized = await this.pollAuthorizedSafe(session, accountId, productSpaceId, home)
       if (session.finished) break
       if (authorized) {
-        session.finish({ outcome: 'connected', durationMs: (this.options.now?.() ?? Date.now()) - startedAt })
+        // POO-513 U5: identity ready. With the message stage enabled the
+        // flow continues into the messaging half; without it, byte-identical
+        // legacy behavior.
+        if (hooks.onChannelState) {
+          await this.runMessageStage(session, cliPath, accountId, productSpaceId, home, hooks, startedAt)
+        } else {
+          session.finish({ outcome: 'connected', durationMs: (this.options.now?.() ?? Date.now()) - startedAt })
+        }
         break
+      }
+      await sleep(session, this.options.authPollIntervalMs ?? AUTH_POLL_INTERVAL_MS)
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // POO-513 U5 — the message stage (identity ready → channel ready)
+  // ------------------------------------------------------------------
+
+  /**
+   * The messaging half of the connect flow (Plan §1.4). Runs ONLY when the
+   * caller opted in via hooks.onChannelState:
+   *   1. dry-run preflight — ok → proceed; missing permission (+ official
+   *      link) → open the 补开页 via onVerificationUrl and re-check every
+   *      2.5s until it flips (bounded by the connect hard deadline);
+   *      anything else → messaging_unavailable (the home burns handler-side
+   *      like any other failure);
+   *   2. spawn the event consumer (stdin stays open) and wait for readiness
+   *      (`event status` active consumers ≥ 1);
+   *   3. resolve the owner identity from `auth status` and finish connected
+   *      with owner + channel.
+   * Cancel-safe throughout: session.finish kills the transient CLI children
+   * and stops the consumer via the finish listener.
+   */
+  private async runMessageStage(
+    session: FeishuConnectSessionImpl,
+    cliPath: string,
+    accountId: string,
+    productSpaceId: string,
+    home: string,
+    hooks: FeishuConnectHooks,
+    flowStartedAt: number,
+  ): Promise<void> {
+    const startedAt = this.options.now?.() ?? Date.now()
+    const deadlineAt = startedAt + CONNECT_HARD_DEADLINE_MS
+    const onChannelState = hooks.onChannelState
+    if (!onChannelState) return
+    onChannelState('starting')
+    let lastVerificationUrl: string | null = null
+    const openGrantPage = (url: string | null): void => {
+      if (!url || url === lastVerificationUrl) return
+      lastVerificationUrl = url
+      session.noteVerificationUrl(url)
+      console.error(`[feishu-driver] messaging preflight needs a grant; opening: ${url}`)
+      try {
+        hooks.onVerificationUrl?.(url)
+      } catch {
+        // A broken browser-open hook must not fail the stage.
+      }
+    }
+
+    // The consumer dies with the session (cancel / deadline / app quit) —
+    // UNLESS the connected path transfers it (POO-513 U7: the orchestrator
+    // keeps the channel alive after the connect session ends).
+    let consumerTransferred = false
+    // N2（修复轮 2）: the CLI's stderr `[event] ready` line is the PRIMARY
+    // readiness signal (second-level); the `event status` poll is the
+    // fallback for CLIs that never print it.
+    let consumerReadySignaled = false
+    const consumer = new FeishuMessageConsumer({
+      ctx: { cliPath, home, env: instanceCliEnv(home) },
+      onEvent: (event) => {
+        try {
+          hooks.onChannelEvent?.(event)
+        } catch {
+          // Handler exceptions must not kill the consumer loop.
+        }
+      },
+      onReady: () => { consumerReadySignaled = true },
+      logger: {
+        info: (message, meta) => console.log('[feishu-driver]', message, meta ?? ''),
+        warn: (message, meta) => console.warn('[feishu-driver]', message, meta ?? ''),
+        error: (message, meta) => console.error('[feishu-driver]', message, meta ?? ''),
+      },
+    })
+    const stopListener = session.onFinish(() => {
+      if (!consumerTransferred) void consumer.stop()
+    })
+
+    // P2-1（审查修复轮）: the failure settlement WAITS for the consumer's
+    // own stop (stdin → 3s grace → `event stop` daemon one-shots) BEFORE
+    // the session settles — the handler burns the instance home on the
+    // failed outcome, and a fire-and-forget stop used to race the burn
+    // (the daemon stop then ran against a deleted home → orphan bus).
+    const failMessaging = async (message: string): Promise<void> => {
+      await consumer.stop()
+      session.finish({
+        outcome: 'failed',
+        reason: 'messaging_unavailable',
+        message,
+        durationMs: (this.options.now?.() ?? Date.now()) - flowStartedAt,
+      })
+    }
+
+    // P2-2（审查修复轮）+ N2（修复轮 2）: the readiness wait gets its own
+    // SHORT deadline, ANCHORED AT CONSUMER START (not at the message-stage
+    // start) — a human 补开 grant that takes longer than the readiness
+    // budget must not consume the readiness window before it even opens.
+    const readinessTimeoutMs = this.options.messageReadinessTimeoutMs ?? 60_000
+
+    // ---- 1. dry-run preflight (with the 补开页 re-check loop) ----
+    for (;;) {
+      if (session.finished) return
+      if ((this.options.now?.() ?? Date.now()) > deadlineAt) {
+        await failMessaging('messaging preflight never came back within the deadline')
+        return
+      }
+      const probe = await this.runCliIn(home, ['event', 'consume', 'im.message.receive_v1', '--as', 'bot', '--dry-run'], session)
+      if (session.finished) return
+      const verdict: PreflightVerdict = classifyPreflight(probe.ok, `${probe.stdout}\n${probe.stderr}`)
+      if (verdict.kind === 'ok') break
+      if (verdict.kind === 'missing_permission') {
+        // P2-2（审查修复轮）: 缺权限且带有白名单链接 → open the 补开页 and
+        // keep re-checking. WITHOUT an official link there is nothing the
+        // user can complete — fail fast instead of re-dry-running until the
+        // 45-minute deadline.
+        if (!verdict.url) {
+          await failMessaging('messaging preflight needs a grant but no official link was offered')
+          return
+        }
+        openGrantPage(verdict.url)
+        await sleep(session, this.options.authPollIntervalMs ?? AUTH_POLL_INTERVAL_MS)
+        continue
+      }
+      await failMessaging(`messaging preflight failed: ${verdict.message}`)
+      return
+    }
+    if (session.finished) return
+
+    // ---- 2. consumer + readiness ----
+    const readinessStartedAt = this.options.now?.() ?? Date.now()
+    const readinessDeadlineAt = readinessStartedAt + readinessTimeoutMs
+    consumer.start()
+
+    // ---- 3. owner identity ----
+    const resolveOwnerIds = async (): Promise<string[]> => {
+      const status = await this.runCliIn(home, ['auth', 'status', '--json'], session)
+      if (session.finished) return []
+      const owner = parseAuthStatusOwner(`${status.stdout}\n${status.stderr}`)
+      const ids = [owner?.openId, owner?.userId].filter((id): id is string => Boolean(id))
+      return ids
+    }
+
+    for (;;) {
+      if (session.finished) return
+      if ((this.options.now?.() ?? Date.now()) > readinessDeadlineAt) {
+        await failMessaging('messaging consumer never reached readiness within the deadline')
+        return
+      }
+      if (consumer.revoked) {
+        await failMessaging('messaging consumer reported a revoked authorization during startup')
+        return
+      }
+      // PRIMARY: the CLI's documented stderr `[event] ready event_key=…`
+      // line — second-level readiness without an `event status` roundtrip.
+      const consumers = consumerReadySignaled
+        ? 1
+        : await (async () => {
+            // FALLBACK: the status poll (for CLIs that never print the line).
+            const statusProbe = await this.runCliIn(home, ['event', 'status', '--current', '--json'], session)
+            if (session.finished) return null
+            return parseEventStatusConsumers(`${statusProbe.stdout}\n${statusProbe.stderr}`)
+          })()
+      if (consumers !== null && consumers >= 1) {
+        const ownerIds = await resolveOwnerIds()
+        if (session.finished) return
+        onChannelState('ready')
+        // Ownership transfer: ONLY when the host declares a consumer owner
+        // (the U7 orchestrator). Without the hook the consumer keeps its
+        // auto-stop on session finish (the legacy/e2e behavior — a host
+        // that ignores the hand-off must never leak a live channel).
+        if (hooks.onChannelConsumer) {
+          consumerTransferred = true
+          stopListener()
+          try {
+            hooks.onChannelConsumer(consumer)
+          } catch {
+            // A broken hand-off must not fail the connect itself.
+          }
+        }
+        session.finish({
+          outcome: 'connected',
+          durationMs: (this.options.now?.() ?? Date.now()) - flowStartedAt,
+          ...(ownerIds.length > 0 ? { owner: { ids: ownerIds, source: 'connect_identity' as const } } : {}),
+          channel: { state: 'ready' },
+        })
+        return
+      }
+      // Health sanity while waiting: an authorization pulled mid-stage is a
+      // revoked outcome, not a readiness retry.
+      const health = await probeChannelAuthorization({ cliPath, home, env: instanceCliEnv(home) })
+      if (session.finished) return
+      if (health === 'unauthorized') {
+        await failMessaging('authorization was revoked while the message channel was starting')
+        return
       }
       await sleep(session, this.options.authPollIntervalMs ?? AUTH_POLL_INTERVAL_MS)
     }
@@ -802,7 +1103,7 @@ class FeishuConnectSessionImpl {
 }
 
 /** The spawn environment: the ONLY special part is the isolated HOME pair. */
-function instanceCliEnv(home: string): NodeJS.ProcessEnv {
+export function instanceCliEnv(home: string): NodeJS.ProcessEnv {
   return {
     ...process.env,
     HOME: home,
@@ -911,6 +1212,37 @@ export function parseAuthStatusAuthorized(stdout: string): boolean {
     return ['authorized', 'authenticated', 'logged_in', 'connected'].includes(status)
   }
   return false
+}
+
+/**
+ * POO-513 U5: the connecting USER's platform identity from the
+ * `auth status --json` envelope (`identities.user.open_id` / `user_id` —
+ * the fields Plan §1.4 pins for the master-owner backfill). Tolerant by
+ * contract: an unparsable envelope or missing fields answer undefined
+ * fields, never a throw — the row simply carries no owner and the
+ * orchestrator backfills at startup (FCHAT-08).
+ */
+export function parseAuthStatusOwner(stdout: string): { openId?: string; userId?: string } | null {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(stdout.trim())
+  } catch {
+    const start = stdout.indexOf('{')
+    const end = stdout.lastIndexOf('}')
+    if (start === -1 || end <= start) return null
+    try {
+      parsed = JSON.parse(stdout.slice(start, end + 1))
+    } catch {
+      return null
+    }
+  }
+  const identities = (parsed as { identities?: { user?: Record<string, unknown> } }).identities
+  const user = identities?.user
+  if (!user || typeof user !== 'object') return null
+  const openId = typeof user['open_id'] === 'string' && user['open_id'].trim() ? user['open_id'].trim() : undefined
+  const userId = typeof user['user_id'] === 'string' && user['user_id'].trim() ? user['user_id'].trim() : undefined
+  if (!openId && !userId) return null
+  return { ...(openId ? { openId } : {}), ...(userId ? { userId } : {}) }
 }
 
 function findFirstField(value: unknown, fields: string[], depth: number): unknown {

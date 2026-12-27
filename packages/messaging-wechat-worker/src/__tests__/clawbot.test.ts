@@ -152,6 +152,64 @@ describe('ClawBotClient — bot API', () => {
     expect(body.get_updates_buf).toBe('buf-1')
   })
 
+
+  it('getUpdates parses the quoted ref_msg id leniently (POO-513 U4)', async () => {
+    const { fetchImpl } = makeFetch((url) => {
+      if (url.endsWith('/ilink/bot/getupdates')) {
+        return {
+          body: {
+            ret: 0,
+            get_updates_buf: 'buf-q',
+            msgs: [
+              // Quoted: item_list[].ref_msg.message_item.msg_id present.
+              {
+                message_id: 'q1',
+                from_user_id: 'u@im.wechat',
+                context_token: 'ctx-q',
+                create_time: 1_700_000_100,
+                item_list: [
+                  {
+                    type: 1,
+                    text_item: { text: '这条再展开下' },
+                    ref_msg: { message_item: { msg_id: 'srv-quoted-9' } },
+                  },
+                ],
+              },
+              // Unquoted: no ref_msg at all — refMessageId stays absent.
+              {
+                message_id: 'p1',
+                from_user_id: 'u@im.wechat',
+                context_token: 'ctx-p',
+                create_time: 1_700_000_200,
+                item_list: [{ type: 1, text_item: { text: '不带引用' } }],
+              },
+              // Malformed ref_msg shapes degrade to absent, never fabricated.
+              {
+                message_id: 'm1',
+                from_user_id: 'u@im.wechat',
+                context_token: 'ctx-m',
+                create_time: 1_700_000_300,
+                item_list: [
+                  { type: 1, text_item: { text: 'x' }, ref_msg: { message_item: {} } },
+                  { type: 1, text_item: { text: 'y' }, ref_msg: 'not-an-object' },
+                ],
+              },
+            ],
+          },
+        }
+      }
+      return { body: {} }
+    })
+    const client = new ClawBotClient({ baseUrl: 'https://gw.example', fetchImpl })
+    const res = await client.getUpdates(creds, '')
+    expect(res.msgs).toHaveLength(3)
+    expect(res.msgs[0]).toMatchObject({ messageId: 'q1', refMessageId: 'srv-quoted-9' })
+    expect(res.msgs[1]).toMatchObject({ messageId: 'p1' })
+    expect('refMessageId' in res.msgs[1]!).toBe(false)
+    expect(res.msgs[2]).toMatchObject({ messageId: 'm1' })
+    expect('refMessageId' in res.msgs[2]!).toBe(false)
+  })
+
   it('getUpdates parses voice transcripts and media placeholders', async () => {
     const { fetchImpl } = makeFetch(() => ({
       body: {

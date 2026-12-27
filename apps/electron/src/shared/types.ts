@@ -1035,6 +1035,13 @@ export interface ElectronAPI {
   /** U3: wecom connects with the modal's Test→Save credentials (options.wecomCredentials, saved main-side). */
   connectorsConnect(connectorId: import('@polo-ai/shared/connectors').ConnectorId, options?: { wecomCredentials?: { botId: string; secret: string; docMcpUrl?: string } }): Promise<import('@polo-ai/shared/connectors').ConnectionInstance | null>
   connectorsDisconnect(connectorId: import('@polo-ai/shared/connectors').ConnectorId): Promise<void>
+  /**
+   * POO-512/513 U6 (the real channel lands here): the ONE-TIME claim code
+   * of a connected-but-unclaimed messaging connector in the current scope —
+   * { code, expiresAt } or null when unavailable/claimed/rate-limited.
+   * 10-minute TTL, one-shot; the card re-requests on expiry.
+   */
+  connectorsClaimCode(connectorId: import('@polo-ai/shared/connectors').ConnectorId): Promise<{ code: string; expiresAt: string } | null>
   /** U3: the WeCom modal's Test gate — one-shot credential handshake, nothing stored. */
   connectorsTestWecom(creds: { botId: string; secret: string; docMcpUrl?: string }): Promise<{ success: boolean; error?: string; reason?: 'auth_failed' | 'network_error' | 'timeout' }>
   onConnectorsChanged(callback: (update: import('@polo-ai/shared/connectors').ConnectorInstancesChanged) => void): () => void

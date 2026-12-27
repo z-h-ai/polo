@@ -1,0 +1,280 @@
+/**
+ * POO-513 U6 — the MAIN-PROCESS ConnectorChannelDeps implementation
+ * (Plan §1.3): the owner-gate knowledge + the transitional unbound-target
+ * resolver + the PAGE-03 first-inbound flag, bridging the messaging gateway
+ * (workspace-scoped) onto the connector instance store (account×space
+ * scoped) and pushing `connectors:changed` on every row mutation.
+ *
+ * Platform identity mapping: the GATEWAY speaks messaging platform ids
+ * ('lark', 'wechat', …); the connector store speaks CATALOG ids ('feishu',
+ * 'wechat', …). Every row read/write here goes through
+ * {@link gatewayPlatformToConnectorId} — 'lark' ↔ 'feishu', everything else
+ * is identity.
+ *
+ * The transitional resolver (POO-514 前的临时语义 — Plan §1.3 ④): where an
+ * owner's free-text message lands when its channel has NO binding:
+ *   ① the space's settled DEFAULT-PROJECT marker
+ *      (getDefaultProjectEntry — the DEVICE-LOCAL preferences.json marker;
+ *      readable without a request-context token, which is exactly why
+ *      pmEnsureDefaultProject itself must NEVER be called from this path —
+ *      it re-proves a trusted scope that messaging turns don't have);
+ *   ② no marker → the most recent session of the space carries a projectId;
+ *   ③ a projectId → sessionManager.createSession(workspaceId, { projectId })
+ *      (the generic create path; only the projectId rides in — SessionManager
+ *      derives everything else itself);
+ *      no projectId at all → null.
+ *   A space that is not the CURRENTLY ACTIVE space answers null too (the
+ *   gateway replies the package's targetUnavailable sentence — the
+ *   scopeInactive distinction intentionally does NOT exist at this seam:
+ *   §1.3 says resolver-null → targetUnavailable, and one honest sentence
+ *   covers both).
+ */
+
+import { getDefaultProjectEntry } from '@polo-ai/shared/config/default-project-entry'
+import { createProductSpaceContextKey } from '@polo-ai/shared/product-spaces'
+import { CONNECTOR_PACKAGES, type ConnectionInstance, type ConnectorId } from '@polo-ai/shared/connectors'
+import { readConnectorInstances, upsertConnectorInstance } from '@polo-ai/shared/connectors/storage'
+import type { RpcServer } from '@polo-ai/server-core/transport'
+import { pushTyped } from '@polo-ai/server-core/transport'
+import { RPC_CHANNELS } from '@polo-ai/shared/protocol'
+import type { ISessionManager } from '@polo-ai/server-core/handlers'
+import type { ConnectorChannelDeps, PlatformType } from '@polo-ai/messaging-gateway'
+import { ownerClaimCodeStore, type ClaimCodeScope } from './owner-claim-codes'
+
+/** Gateway platform id → connector store catalog id ('lark' ↔ 'feishu'). */
+export function gatewayPlatformToConnectorId(platform: PlatformType): ConnectorId | null {
+  if (platform === 'lark') return 'feishu'
+  if (platform === 'telegram' || platform === 'whatsapp') return null
+  return platform
+}
+
+export interface ConnectorChannelHost {
+  /** Push transport for the connectors:changed fan-out. */
+  server: RpcServer
+  /** Session creation + the recent-session lookup (level ③ / ②). */
+  sessionManager: ISessionManager
+  /**
+   * workspaceId → the account+ProductSpace whose card owns this gateway
+   * channel (the wechatWorkspaceSpaces map + the handler's last-known fence
+   * cache). SYNC on purpose: §1.3's `isManaged` is a SYNC member and the
+   * inbound chain consults it per message. Null → the workspace is unknown
+   * to the connector store; nothing is managed there.
+   */
+  resolveScope(workspaceId: string): { accountId: string; productSpaceId: string } | null
+  /** The CURRENTLY ACTIVE product space id (runtime fence), or null. */
+  getActiveProductSpaceId(): Promise<string | null>
+}
+
+/** Read one scope's row for a gateway platform (null when unconnected). */
+function readRow(
+  scope: { accountId: string; productSpaceId: string },
+  platform: PlatformType,
+): ConnectionInstance | null {
+  const connectorId = gatewayPlatformToConnectorId(platform)
+  if (!connectorId) return null
+  try {
+    return readConnectorInstances(scope.accountId, scope.productSpaceId)
+      .find(row => row.connectorId === connectorId) ?? null
+  } catch {
+    // Unreadable store — nothing is managed there.
+    return null
+  }
+}
+
+export function createConnectorChannelDeps(host: ConnectorChannelHost): ConnectorChannelDeps {
+  // POO-513 U8: the active-space check rides a FUNCTION VARIABLE so
+  // setConnectorChannelDeps callers (e.g. the e2e harness overriding the
+  // fence check) can replace it via setActiveSpaceResolver.
+  let getActiveSpaceId: () => Promise<string | null> = () => host.getActiveProductSpaceId()
+  const pushChanged = (scope: { accountId: string; productSpaceId: string }): void => {
+    try {
+      const instances = readConnectorInstances(scope.accountId, scope.productSpaceId)
+      pushTyped(host.server, RPC_CHANNELS.connectors.CHANGED, { to: 'all' }, {
+        accountId: scope.accountId,
+        productSpaceId: scope.productSpaceId,
+        instances,
+      })
+    } catch {
+      // The store vanished mid-push — the next GET re-syncs.
+    }
+  }
+
+  /** Merge-write owner/messaging onto the row (never a blind overwrite). */
+  const mergeRowFields = (
+    scope: { accountId: string; productSpaceId: string },
+    platform: PlatformType,
+    patch: { owner?: ConnectionInstance['owner']; messaging?: ConnectionInstance['messaging'] },
+  ): ConnectionInstance[] => {
+    const connectorId = gatewayPlatformToConnectorId(platform)
+    if (!connectorId) throw new Error('CONNECTORS_ID_INVALID')
+    const existing = readConnectorInstances(scope.accountId, scope.productSpaceId)
+      .find(row => row.connectorId === connectorId)
+    const next: ConnectionInstance = {
+      connectorId,
+      status: existing?.status ?? 'connected',
+      ...(existing?.connectedAt ? { connectedAt: existing.connectedAt } : {}),
+      ...(existing?.error ? { error: existing.error } : {}),
+      // 读旧合并（U8 收尾修复）：patch 不带 owner 时保留已有主人 —— 否则
+      // onOwnerMessageAccepted 的 messaging 标志会把认主结果整个抹掉
+      // （e2e C8 的主人消息落标志后，同通道立刻退化为陌生人）。
+      ...(patch.owner
+        ? { owner: patch.owner }
+        : existing?.owner
+          ? { owner: existing.owner }
+          : {}),
+      ...(patch.messaging ? { messaging: patch.messaging } : {}),
+    }
+    return upsertConnectorInstance(scope.accountId, scope.productSpaceId, next)
+  }
+
+  const depsObj: ConnectorChannelDeps = {
+    // §1.3 member 1 — managed = a connected row exists for this platform.
+    // SYNC (§1.3 signature): the gateway's inbound chain asks this per
+    // message; row reads are sync fs.
+    isManaged(workspaceId, platform) {
+      const scope = host.resolveScope(workspaceId)
+      if (!scope) return false
+      const row = readRow(scope, platform)
+      return row?.status === 'connected'
+    },
+
+    // §1.3 member 2 — the row's owner ids ([] = unclaimed).
+    async getOwnerIds(workspaceId, platform) {
+      const scope = host.resolveScope(workspaceId)
+      if (!scope) return []
+      return readRow(scope, platform)?.owner?.ids ?? []
+    },
+
+    // §1.3 member 3 — redeem the claim code; success promotes the sender to
+    // row owner (source 'claim_code') and pushes the new row.
+    async redeemClaimCode(workspaceId, platform, senderId, code) {
+      const scope = host.resolveScope(workspaceId)
+      if (!scope) return false
+      const connectorId = gatewayPlatformToConnectorId(platform)
+      if (!connectorId) return false
+      const row = readRow(scope, platform)
+      // A claimed row never re-redeems (the gateway already routes owner
+      // messages around the claim branch; defense in depth here too).
+      if (!row || row.status !== 'connected' || row.owner !== undefined) return false
+      const claimScope: ClaimCodeScope = {
+        accountId: scope.accountId,
+        productSpaceId: scope.productSpaceId,
+        connectorId,
+      }
+      if (!ownerClaimCodeStore.redeem(claimScope, senderId, code)) {
+        // N4（修复轮 2）: the wrong-attempt cap just VOIDED the live code —
+        // push connectors:changed so the card re-requests a fresh one (the
+        // counter reset with the void, so the next code starts clean).
+        if (ownerClaimCodeStore.consumeVoidedFlag(claimScope)) {
+          try {
+            pushChanged(scope)
+          } catch {
+            // The store vanished mid-push — the next GET re-syncs.
+          }
+        }
+        return false
+      }
+      mergeRowFields(scope, platform, {
+        owner: { ids: [senderId], source: 'claim_code', claimedAt: new Date().toISOString() },
+      })
+      pushChanged(scope)
+      return true
+    },
+
+    // §1.3 member 4 — the transitional unbound-target resolver.
+    async resolveUnboundTarget(workspaceId, platform, _msg) {
+      const scope = host.resolveScope(workspaceId)
+      if (!scope) return null
+      // 空间不是当前活动空间：no transitional session may be born into a
+      // background space — the gateway answers targetUnavailable (the
+      // scopeInactive distinction deliberately does NOT exist at this seam).
+      const active = await getActiveSpaceId()
+      if (!active || active !== scope.productSpaceId) return null
+
+      const connectorId = gatewayPlatformToConnectorId(platform)
+      if (!connectorId) return null
+      const contextKey = createProductSpaceContextKey(
+        scope.accountId as never,
+        scope.productSpaceId as never,
+      )
+
+      // ① the device-local default-project marker (no trusted token needed).
+      const marker = getDefaultProjectEntry(contextKey)
+      const markerProjectId = marker?.defaultProjectId ?? null
+
+      // ② no marker → the most recent session of this space carries the
+      //    project the user actually works in.
+      let projectId = markerProjectId
+      if (!projectId) {
+        try {
+          // "最近会话的项目": the NEWEST lastMessageAt wins (getSessions
+          // order is not contractual — sort defensively here).
+          const sessions = [...host.sessionManager.getSessions(workspaceId)]
+            .sort((a, b) => (b.lastMessageAt ?? 0) - (a.lastMessageAt ?? 0))
+          for (const sessionRow of sessions) {
+            const candidate = (sessionRow as { projectId?: string }).projectId
+            if (candidate) {
+              projectId = candidate
+              break
+            }
+          }
+        } catch {
+          // Listing failed → fall through to null (targetUnavailable).
+        }
+      }
+      if (!projectId) return null
+
+      // ③ create the transitional session (ONLY the projectId rides in).
+      try {
+        const created = await host.sessionManager.createSession(workspaceId, { projectId })
+        return created?.id ?? null
+      } catch {
+        // Creation refused (guard rails, personal-space projectId, …) → the
+        // honest targetUnavailable, never a fabricated session.
+        return null
+      }
+    },
+
+    // §1.3 member 5 — PAGE-03 首条标志: the FIRST accepted owner message
+    // stamps messaging.firstInboundAt (read-old-merge write; the field only
+    // ever disappears together with the whole row). Idempotent per row: the
+    // stamp is written once and never overwritten.
+    onOwnerMessageAccepted(workspaceId, platform, _msg) {
+      void (async () => {
+      const scope = host.resolveScope(workspaceId)
+      if (!scope) return
+      const row = readRow(scope, platform)
+      if (!row || row.status !== 'connected') return
+      if (row.messaging?.firstInboundAt) return
+      try {
+        const instances = mergeRowFields(scope, platform, {
+          messaging: { state: 'ready', firstInboundAt: new Date().toISOString() },
+        })
+        pushChanged(scope)
+        void instances
+      } catch {
+        // The store vanished — the next accepted message re-tries.
+      }
+      })()
+    },
+
+    // §1.3-additive — the package-declared fixed replies (U4's recommended
+    // source: read straight from CONNECTOR_PACKAGES; 'lark' ↔ 'feishu').
+    getMessagingCopy(_workspaceId, platform) {
+      const packageId = platform === 'lark' ? 'feishu' : platform
+      const pkg = CONNECTOR_PACKAGES.find(candidate => candidate.id === packageId)
+      return pkg?.components.messaging?.copy ?? null
+    },
+  }
+
+  // POO-513 U8: attach the setter so callers can replace the active-space
+  // check (the e2e harness overrides the fence with its own space).
+  ;(depsObj as ConnectorChannelDeps & { setActiveSpaceResolver(resolver: () => Promise<string | null>): void })
+    .setActiveSpaceResolver = (resolver: () => Promise<string | null>) => {
+      getActiveSpaceId = resolver
+    }
+
+  return depsObj as ConnectorChannelDeps & {
+    setActiveSpaceResolver(resolver: () => Promise<string | null>): void
+  }
+}

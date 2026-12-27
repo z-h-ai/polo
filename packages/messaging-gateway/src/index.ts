@@ -16,13 +16,29 @@ export {
   type WeChatConfig,
   type WeChatEvent,
 } from './adapters/wechat/index'
+export { BridgedAdapter, type BridgedAdapterOptions } from './adapters/bridged/index'
 export { BindingStore } from './binding-store'
 export { ConfigStore } from './config-store'
 export { PairingCodeManager, PAIRING_TTL_MS, PAIRING_RATE_LIMIT_PER_MINUTE } from './pairing'
 export type { PairingEntry, GeneratedPairing } from './pairing'
-export { Router } from './router'
+export { Router, resolveIncomingAttachments } from './router'
 export { Commands, type PairingCodeConsumer } from './commands'
-export { Renderer } from './renderer'
+export { Renderer, type OutboundMessageRecorder } from './renderer'
+export {
+  OwnerGate,
+  StrangerReplyCooldown,
+  STRANGER_REPLY_COOLDOWN_MS,
+  parseClaimCodeText,
+  senderIdMatches,
+  stripImSuffix,
+  type OwnerGateDeps,
+  type OwnerGateVerdict,
+} from './owner-gate'
+export {
+  OutboundLog,
+  OUTBOUND_LOG_MAX_PER_PLATFORM,
+  type OutboundLogEntry,
+} from './outbound-log'
 
 export type {
   PlatformType,
@@ -41,6 +57,8 @@ export type {
   MessagingLogMeta,
   MessagingPlatformRuntimeInfo,
   MessagingPlatformRuntimeState,
+  ConnectorChannelDeps,
+  ConnectorMessagingCopy,
 } from './types'
 
 export {

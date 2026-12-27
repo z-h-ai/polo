@@ -1,0 +1,371 @@
+import { afterEach, beforeEach, describe, expect, it, jest, mock } from 'bun:test'
+import { GlobalRegistrator } from '@happy-dom/global-registrator'
+import { createElement, type ReactElement } from 'react'
+import { I18nextProvider } from 'react-i18next'
+import { useSetAtom } from 'jotai'
+import { i18n, setupI18n } from '@polo-ai/shared/i18n'
+import type { ConnectionInstance } from '@polo-ai/shared/connectors'
+import { createProductSpaceContextKey } from '@/lib/product-space-storage'
+import { ProductSpaceProvider } from '@/context/ProductSpaceContext'
+
+/**
+ * POO-512 U2 — the connector card states & the confirmed disconnect ask,
+ * isolated from the other renderer suites (mount recipe mirrors
+ * HomePage.c11-layout.interaction.isolated.ts):
+ *
+ * - The connected card stacks a NON-interactive「✓ 已连接」pill over the
+ *   destructive disconnect button in ONE grid cell: hover (group-hover) or
+ *   keyboard focus (focus-visible) fades the pill out and the button in.
+ * - The button only ASKS: cancel keeps the row and never calls the RPC;
+ *   confirm disconnects and the row disappears; the body sentence follows
+ *   the PACKAGE's declared capabilities (飞书 = both harms, 微信 = chat only).
+ * - 企微/微信 first-message hint by package declaration + firstInboundAt;
+ *   feishu/dingtalk never show it. No administrator small-print anywhere.
+ * - auto-rows-fr rows keep the four cards equal-height.
+ * - The claim-code seat: unclaimed + messaging package shows the one-time
+ *   code; an unavailable (null) answer or expiry hides it (never fabricates).
+ */
+
+// Bun does not execute Vite import.meta.glob in the theme loader.
+mock.module('@/context/ThemeContext', () => ({ useOptionalTheme: () => undefined }))
+
+// The connect modals read the committed workspace from the app shell (a real
+// provider is app-level) — mock it like HomePage.c11-layout does.
+mock.module('@/context/AppShellContext', () => ({
+  useOptionalAppShellContext: () => ({ activeWorkspaceId: 'ws-u2', workspaces: [{ id: 'ws-u2' }] }),
+  useActiveWorkspace: () => ({ id: 'ws-u2' }),
+}))
+
+// Register only when no window exists yet (shared bun test process): another
+// test file may have registered Happy DOM first.
+if (typeof window === 'undefined') {
+  GlobalRegistrator.register()
+}
+HTMLElement.prototype.scrollIntoView ??= () => {}
+setupI18n()
+
+const ACCOUNT_ID = 'account-u2'
+const SPACE_ID = 'space-u2'
+
+let store: ConnectionInstance[] = []
+let changedListener: ((update: { accountId: string; productSpaceId: string; instances: ConnectionInstance[] }) => void) | null = null
+const connectorsGet = jest.fn(async () => [...store])
+const connectorsConnect = jest.fn(async () => null)
+const connectorsDisconnect = jest.fn(async (connectorId: string) => {
+  store = store.filter(row => row.connectorId !== connectorId)
+  pushChanged()
+})
+const connectorsClaimCode = jest.fn(async (_connectorId: string): Promise<{ code: string; expiresAt: string } | null> => null)
+
+function pushChanged(): void {
+  changedListener?.({ accountId: ACCOUNT_ID, productSpaceId: SPACE_ID, instances: [...store] })
+}
+
+mock.module('sonner', () => ({
+  toast: { error: jest.fn(), success: jest.fn(), info: jest.fn() },
+}))
+
+const { act, cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react')
+const { ConnectorMarketView } = await import('../ConnectorMarketView')
+const { requestConnectorFocusAtom } = await import('@/atoms/tab-browser')
+
+function row(connectorId: string, status: 'connecting' | 'connected', extra: Partial<ConnectionInstance> = {}): ConnectionInstance {
+  return { connectorId: connectorId as ConnectionInstance['connectorId'], status, ...extra }
+}
+
+function spaceValue() {
+  return {
+    accountId: ACCOUNT_ID,
+    activeProductSpaceId: SPACE_ID,
+    activeProductSpace: {
+      id: SPACE_ID,
+      kind: 'personal',
+      name: 'U2 空间',
+      accessMode: 'active',
+      payer: { kind: 'account' },
+    },
+    productSpaces: [],
+    allProductSpaces: [],
+    personalProductSpaceId: SPACE_ID,
+    productSpaceContextKey: createProductSpaceContextKey(ACCOUNT_ID, SPACE_ID),
+    contextVersion: 1,
+    pendingSwitch: null,
+    onSelectProductSpace: () => {},
+    onRequestSwitch: async () => {},
+    onOpenCreateProject: () => {},
+    onConfirmStopAndSwitch: () => {},
+    onRetryFailedStops: () => {},
+    onRetryTargetLoad: () => {},
+    onCancelSwitch: () => {},
+    onDismissTargetAccessLost: () => {},
+    onStopSwitchExecution: () => {},
+  }
+}
+
+function marketTree(): ReactElement {
+  return createElement(ProductSpaceProvider, {
+    value: spaceValue() as never,
+    children: createElement(I18nextProvider, { i18n }, createElement(ConnectorMarketView)),
+  }) as ReactElement
+}
+
+/** One-shot probe button that raises a connectorFocusAtom request. */
+function FocusProbe({ connectorId }: { connectorId: string }) {
+  const focus = useSetAtom(requestConnectorFocusAtom)
+  return (
+    <button type="button" data-testid="focus-probe" onClick={() => focus(connectorId)}>
+      focus
+    </button>
+  )
+}
+
+async function renderMarket(rows: ConnectionInstance[]): Promise<void> {
+  store = rows
+  render(marketTree())
+  await waitFor(() => {
+    expect(screen.getByTestId('connector-market-view')).toBeTruthy()
+    expect(connectorsGet).toHaveBeenCalled()
+  })
+}
+
+beforeEach(async () => {
+  store = []
+  changedListener = null
+  connectorsGet.mockClear()
+  connectorsConnect.mockClear()
+  connectorsDisconnect.mockClear()
+  connectorsClaimCode.mockReset()
+  connectorsClaimCode.mockImplementation(async () => null)
+  Object.defineProperty(window, 'electronAPI', {
+    configurable: true,
+    value: {
+      connectorsGet: (...args: unknown[]) => connectorsGet(...(args as [])),
+      connectorsConnect: (...args: unknown[]) => connectorsConnect(...(args as [])),
+      connectorsDisconnect: (...args: unknown[]) => connectorsDisconnect(...(args as [string])),
+      connectorsClaimCode: (...args: unknown[]) => connectorsClaimCode(...(args as [string])),
+      onConnectorsChanged: (callback: typeof changedListener) => {
+        changedListener = callback
+        return () => { changedListener = null }
+      },
+    },
+  })
+  await i18n.changeLanguage('en')
+})
+
+afterEach(cleanup)
+
+const HINT_EN = i18n.t('connector.card.firstMessageHint')
+const DISCONNECT_EN = i18n.t('connector.card.disconnect')
+const WECHAT_TAGLINE_EN = i18n.t('connector.bundle.wechat.tagline')
+const FEISHU_TAGLINE_EN = i18n.t('connector.bundle.feishu.tagline')
+
+describe('POO-512 U2 已连接卡：胶囊与断开按钮两层叠放', () => {
+  it('默认只有不可点胶囊：按钮 opacity-0 + pointer-events-none，胶囊 pointer-events-none', async () => {
+    await renderMarket([row('wechat', 'connected')])
+    const badge = screen.getByTestId('connector-status-badge-wechat')
+    expect(badge.textContent).toContain(i18n.t('connector.status.connected'))
+    expect(badge.className).toContain('pointer-events-none')
+    // The pill is VISIBLE by default: its own opacity-0 token is absent (the
+    // group-hover/group-focus-within variants are the fade-out triggers).
+    expect(badge.className.split(' ')).not.toContain('opacity-0')
+    const button = screen.getByTestId('connector-card-disconnect-wechat')
+    expect(button.textContent).toContain(DISCONNECT_EN)
+    expect(button.className).toContain('opacity-0')
+    expect(button.className).toContain('pointer-events-none')
+  })
+
+  it('悬停露出可点断开（group-hover），键盘聚焦露出（focus-visible），胶囊随 group-focus-within 淡出', async () => {
+    await renderMarket([row('wechat', 'connected')])
+    const button = screen.getByTestId('connector-card-disconnect-wechat')
+    expect(button.className).toContain('group-hover:pointer-events-auto')
+    expect(button.className).toContain('group-hover:opacity-100')
+    expect(button.className).toContain('focus-visible:pointer-events-auto')
+    expect(button.className).toContain('focus-visible:opacity-100')
+    expect(button.className).toContain('duration-[450ms]')
+    const badge = screen.getByTestId('connector-status-badge-wechat')
+    expect(badge.className).toContain('group-hover:opacity-0')
+    expect(badge.className).toContain('group-focus-within:opacity-0')
+  })
+
+  it('先不断：取消后行仍在、零 RPC；断开：确认后按钮回调、行消失回「+」', async () => {
+    await renderMarket([row('wechat', 'connected')])
+    fireEvent.click(screen.getByTestId('connector-card-disconnect-wechat'))
+    const dialog = await screen.findByTestId('connector-disconnect-confirm')
+    expect(dialog).toBeTruthy()
+    fireEvent.click(screen.getByTestId('confirm-dialog-cancel'))
+    await waitFor(() => expect(screen.queryByTestId('connector-disconnect-confirm')).toBeNull())
+    // 先不断: the row survives, the RPC was never called.
+    expect(connectorsDisconnect).not.toHaveBeenCalled()
+    expect(screen.getByTestId('connector-status-badge-wechat')).toBeTruthy()
+
+    // 断开: confirm → the ONE disconnect RPC for this id → row gone.
+    fireEvent.click(screen.getByTestId('connector-card-disconnect-wechat'))
+    await screen.findByTestId('connector-disconnect-confirm')
+    fireEvent.click(screen.getByTestId('confirm-dialog-action'))
+    await waitFor(() => expect(screen.queryByTestId('connector-status-badge-wechat')).toBeNull())
+    expect(connectorsDisconnect).toHaveBeenCalledTimes(1)
+    expect(connectorsDisconnect.mock.calls[0]).toEqual(['wechat'])
+    const card = screen.getByTestId('connector-card-wechat')
+    expect(card.getAttribute('data-status')).toBe('idle')
+    expect(card.querySelector(`button[aria-label="${i18n.t('common.connect')}"]`)).toBeTruthy()
+  })
+
+  it('确认框正文按包声明：微信（只 messaging）=对话会停；飞书（data+messaging）=对话停+不再读', async () => {
+    await renderMarket([row('feishu', 'connected'), row('wechat', 'connected')])
+    const bodyChatOnly = i18n.t('connector.disconnect.bodyChatOnly', { name: i18n.t('connector.bundle.wechat.name') })
+    fireEvent.click(screen.getByTestId('connector-card-disconnect-wechat'))
+    const dialog = await screen.findByTestId('connector-disconnect-confirm')
+    expect(dialog.textContent).toContain(bodyChatOnly)
+    expect(dialog.textContent).not.toContain('stop reading')
+    fireEvent.click(screen.getByTestId('confirm-dialog-cancel'))
+    await waitFor(() => expect(screen.queryByTestId('connector-disconnect-confirm')).toBeNull())
+
+    const bodyBoth = i18n.t('connector.disconnect.bodyDataAndChat', { name: i18n.t('connector.bundle.feishu.name') })
+    fireEvent.click(screen.getByTestId('connector-card-disconnect-feishu'))
+    const dialog2 = await screen.findByTestId('connector-disconnect-confirm')
+    expect(dialog2.textContent).toContain(bodyBoth)
+    expect(dialog2.textContent).toContain('conversations in Feishu will stop')
+    expect(dialog2.textContent).toContain('stop reading')
+    fireEvent.click(screen.getByTestId('confirm-dialog-cancel'))
+    await waitFor(() => expect(screen.queryByTestId('connector-disconnect-confirm')).toBeNull())
+    expect(connectorsDisconnect).not.toHaveBeenCalled()
+  })
+})
+
+describe('POO-512 U2 首条提示与管理员小字', () => {
+  it('firstInboundAt 缺省显示提示句，存在时恢复说明句；飞书/钉钉从不显示', async () => {
+    await renderMarket([
+      row('feishu', 'connected'),
+      row('wechat', 'connected'),
+      row('wecom', 'connected'),
+    ])
+    // wechat: hint until the first accepted owner message.
+    expect(screen.getByTestId('connector-card-wechat').textContent).toContain(HINT_EN)
+    expect(screen.getByTestId('connector-card-wechat').textContent).not.toContain(WECHAT_TAGLINE_EN)
+    // feishu (data+messaging, firstMessageHint=false) and wecom (no messaging
+    // component) NEVER show the hint — the one-liner stays the tagline.
+    expect(screen.getByTestId('connector-card-feishu').textContent).toContain(FEISHU_TAGLINE_EN)
+    expect(screen.getByTestId('connector-card-feishu').textContent).not.toContain(HINT_EN)
+    expect(screen.getByTestId('connector-card-wecom').textContent).not.toContain(HINT_EN)
+
+    // The first inbound message lands → the tagline is restored.
+    act(() => {
+      store = [
+        row('feishu', 'connected'),
+        row('wechat', 'connected', { messaging: { state: 'ready', firstInboundAt: '2026-12-25T00:00:00.000Z' } }),
+        row('wecom', 'connected'),
+      ]
+      pushChanged()
+    })
+    await waitFor(() => expect(screen.getByTestId('connector-card-wechat').textContent).toContain(WECHAT_TAGLINE_EN))
+    expect(screen.getByTestId('connector-card-wechat').textContent).not.toContain(HINT_EN)
+  })
+
+  it('未连接卡无管理员小字（POO-512 删除 adminNoteKey）', async () => {
+    await renderMarket([])
+    for (const id of ['feishu', 'wecom', 'wechat', 'dingtalk']) {
+      const card = screen.getByTestId(`connector-card-${id}`)
+      expect(card.getAttribute('data-status')).toBe('idle')
+      expect(card.textContent).not.toContain('admin')
+      expect(card.textContent).not.toContain('管理员')
+    }
+    expect(document.body.textContent).not.toContain('The first connection needs a one-click admin approval')
+    expect(document.body.textContent).not.toContain('管理员')
+  })
+
+  it('auto-rows-fr 网格 + 四卡 offsetHeight 相等', async () => {
+    await renderMarket([])
+    const grid = document.querySelector('[data-testid="connector-market-view"] .grid')
+    expect(grid?.className).toContain('auto-rows-fr')
+    const heights = ['feishu', 'wecom', 'wechat', 'dingtalk']
+      .map(id => screen.getByTestId(`connector-card-${id}`).offsetHeight)
+    expect(new Set(heights).size).toBe(1)
+  })
+})
+
+describe('POO-512 U2 认主码位', () => {
+  it('已连接 + 包有 messaging + owner 缺省 → 显示认主码块；IPC 返回 null → 整块隐藏', async () => {
+    connectorsClaimCode.mockImplementation(async () => ({
+      code: '246810',
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    }))
+    await renderMarket([row('wechat', 'connected')])
+    const block = await screen.findByTestId('connector-claim-code-wechat')
+    expect(block.textContent).toContain('246810')
+    expect(block.textContent).toContain(i18n.t('connector.claim.title'))
+    expect(block.textContent).toContain(i18n.t('connector.claim.note'))
+
+    // A claimed row (owner present) never seats the block.
+    act(() => {
+      store = [row('wechat', 'connected', {
+        owner: { ids: ['wxid-owner'], source: 'claim_code', claimedAt: '2026-12-25T00:00:00.000Z' },
+      })]
+      pushChanged()
+    })
+    await waitFor(() => expect(screen.queryByTestId('connector-claim-code-wechat')).toBeNull())
+
+    // Unavailable code (null IPC answer) → the block stays hidden entirely.
+    // Replace the mock BEFORE re-raising the seat (the refetch runs inside
+    // the same act flush — a later swap would race the fetch). The expiry
+    // refresh is the same re-fetch: one absolute-time setTimeout schedules
+    // it at expiresAt; its live scheduling is exercised by U6's real channel
+    // (RTL waitFor on real timers proved flaky under happy-dom here).
+    connectorsClaimCode.mockImplementation(async () => null)
+    act(() => {
+      store = [row('wechat', 'connected')]
+      pushChanged()
+    })
+    await waitFor(() => expect(screen.queryByTestId('connector-claim-code-wechat')).toBeNull())
+    await waitFor(() => expect(document.body.textContent).not.toContain('246810'))
+    // The seat raised twice → the code was re-fetched (not cached forever).
+    expect(connectorsClaimCode.mock.calls.length).toBeGreaterThanOrEqual(2)
+  })
+
+  it('N4: 行重写推送（内容相同的行也重推）→ 认主码重新拉取并渲染新码（作废码不死锁）', async () => {
+    // The wrong-attempt cap voids the live code and the deps push
+    // connectors:changed with an UNCHANGED row — the card must still
+    // re-request and surface the FRESH code.
+    let servedCode = '111111'
+    connectorsClaimCode.mockImplementation(async () => ({
+      code: servedCode,
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    }))
+    await renderMarket([row('wechat', 'connected')])
+    await waitFor(() => expect(screen.getByTestId('connector-claim-code-wechat').textContent).toContain('111111'))
+
+    // The void push: same row content, NEW array (the push path always
+    // replaces the array) → the seat re-fetches.
+    servedCode = '999999'
+    connectorsClaimCode.mockClear()
+    act(() => {
+      store = [row('wechat', 'connected')]
+      pushChanged()
+    })
+    await waitFor(() => expect(connectorsClaimCode.mock.calls.length).toBeGreaterThanOrEqual(1))
+    await waitFor(() => expect(screen.getByTestId('connector-claim-code-wechat').textContent).toContain('999999'))
+  })
+})
+
+describe('POO-512 U2 聚焦信号', () => {
+  it('connectorFocusAtom 序号变化 → 对应卡滚动入视并获得焦点', async () => {
+    store = []
+    render(createElement(ProductSpaceProvider, {
+      value: spaceValue() as never,
+      children: createElement(I18nextProvider, { i18n }, createElement(
+        'div',
+        null,
+        createElement(ConnectorMarketView),
+        createElement(FocusProbe, { connectorId: 'dingtalk' }),
+      )),
+    }) as ReactElement)
+    await waitFor(() => expect(screen.getByTestId('connector-market-view')).toBeTruthy())
+
+    fireEvent.click(screen.getByTestId('focus-probe'))
+    await waitFor(() => {
+      const card = screen.getByTestId('connector-card-dingtalk')
+      expect(document.activeElement).toBe(card)
+      expect(card.getAttribute('data-connector-id')).toBe('dingtalk')
+      expect(card.getAttribute('tabindex')).toBe('-1')
+    })
+  })
+})

@@ -1,0 +1,814 @@
+/**
+ * POO-513 U5 — the Feishu MESSAGE channel driver (Electron main only).
+ *
+ * The connect flow's DATA half (identity) lives in feishu-driver.ts; this
+ * module owns the MESSAGING half against the bundled lark-cli 1.0.101
+ * contract (Plan §1.4, pinned by U0-adjacent recon; every parser is TOLERANT
+ * — a field the real envelope names differently degrades to absent and only
+ * the string tables/fixtures need a U0 backfill, never a throw):
+ *
+ *   preflight  `event consume im.message.receive_v1 --as bot --dry-run`
+ *              ok → proceed; missing-permission shape (+ whitelisted link)
+ *              → the caller opens the grant page and re-checks; anything
+ *              else → the channel is messaging_unavailable.
+ *   consumer   `event consume im.message.receive_v1 --as bot` — a LONG-RUN
+ *              child whose STDIN STAYS OPEN for its whole life (the CLI
+ *              treats stdin EOF as the stop signal — ['ignore','pipe','pipe']
+ *              or an early end() would kill the consumer instantly). stdout
+ *              is incremental NDJSON; events map to inbound messages;
+ *              exits are classified revoked (auth-shaped) vs transient
+ *              (exponential backoff re-pull, 30s cap).
+ *   send       `im +messages-send --as bot --user-id <openId> --text - --json`
+ *              — the body rides STDIN; the reply's message_id is deep-found
+ *              tolerantly.
+ *   stop       close stdin → 3s grace → SIGKILL → `event stop` (retry once
+ *              with --force) so the event bus daemon never orphans.
+ *   health     every 10 minutes `auth status --json`: parsed successfully
+ *              AND not authorized → revoked (the user pulled the grant).
+ *
+ * Every CLI path comes from the driver's resolveCliPath() (the
+ * POLO_TEST_LARK_CLI guard semantics live there) and every spawn inherits
+ * the instance-isolated env (HOME/XDG_CONFIG_HOME → the instance home), so
+ * the message channel can never touch a user-installed CLI login.
+ */
+
+import { spawn, type ChildProcess } from 'node:child_process'
+import { isAllowedFeishuAuthUrl, parseAuthStatusAuthorized } from './feishu-driver'
+
+/** Structured log meta (MessagingLogger-compatible shape). */
+export type FeishuChannelLogMeta = Record<string, unknown>
+
+/** One message-channel CLI call context (driver.channelContext()). */
+export interface FeishuChannelContext {
+  /** Absolute CLI path (already through resolveCliPath's guard chain). */
+  cliPath: string
+  /** The instance-isolated home (HOME/XDG_CONFIG_HOME inside). */
+  home: string
+  /** The spawn env (instanceCliEnv(home)). */
+  env: NodeJS.ProcessEnv
+}
+
+/** Logger surface the channel needs (structurally MessagingLogger-compatible). */
+export interface FeishuChannelLogger {
+  info(message: string, meta?: FeishuChannelLogMeta): void
+  warn(message: string, meta?: FeishuChannelLogMeta): void
+  error(message: string, meta?: FeishuChannelLogMeta): void
+}
+
+const NOOP_LOGGER: FeishuChannelLogger = {
+  info: () => {},
+  warn: () => {},
+  error: () => {},
+}
+
+// ---------------------------------------------------------------------------
+// Preflight classifier
+// ---------------------------------------------------------------------------
+
+export type PreflightVerdict =
+  | { kind: 'ok' }
+  | { kind: 'missing_permission'; url: string | null }
+  | { kind: 'other'; message: string }
+
+/**
+ * Tolerant permission-shape markers for the dry-run output. The REAL
+ * envelope is pinned by U0; until then anything that smells like a grant
+ * problem (and carries an official-domain link) counts as
+ * missing_permission so the user gets the 补开页 instead of a dead end.
+ */
+const MISSING_PERMISSION_RE = /permission|denied|forbidden|scope|authoriz|grant|no sufficient|appid/i
+
+/**
+ * Classify one `--dry-run` preflight result. `ok` is the process verdict;
+ * the output decides the missing-permission branch (its whitelisted link is
+ * lifted tolerantly and gated by the same authorization-domain whitelist as
+ * the pairing pages — a foreign URL never drives the browser).
+ */
+export function classifyPreflight(ok: boolean, output: string): PreflightVerdict {
+  if (ok && !/"ok"\s*:\s*false/.test(output)) return { kind: 'ok' }
+  const url = extractChannelUrl(output)
+  if (MISSING_PERMISSION_RE.test(output)) {
+    return { kind: 'missing_permission', url }
+  }
+  return { kind: 'other', message: output.trim().slice(0, 400) || 'dry-run failed' }
+}
+
+/**
+ * Lift the first whitelisted official-domain URL from channel output.
+ * Non-official URLs are dropped here (defense in depth — the browser gate
+ * in the driver would refuse them anyway).
+ */
+export function extractChannelUrl(output: string): string | null {
+  // N7-①（修复轮 2）: the real CLI (Go encoding/json) HTML-escapes `&` in
+  // JSON string values — the hint carries `...a=1\u0026b=2` LITERALLY when
+  // the tail is read as text. Decode it before URL extraction, or the
+  // browser opens a broken one-parameter URL.
+  const decoded = output.replace(/\\u0026/gi, '&')
+  const matches = decoded.match(/https?:\/\/[^\s"'<>]+/g) ?? []
+  for (const candidate of matches) {
+    if (isAllowedFeishuAuthUrl(candidate)) return candidate
+  }
+  return null
+}
+
+// ---------------------------------------------------------------------------
+// Inbound event mapping
+// ---------------------------------------------------------------------------
+
+/** One inbound owner message, adapter-shaped (gateway IncomingMessage parity). */
+export interface FeishuInboundEvent {
+  /** The p2p peer id (sender_id) — the reply channelId. */
+  channelId: string
+  /** Platform message id (dedupe + quote-reply key). */
+  messageId: string
+  senderId: string
+  senderName?: string
+  text: string
+  /** Unix ms (create_time sec tolerated). */
+  timestamp: number
+  /** The quoted message id (reply_to, else root_id) when the user quoted. */
+  replyToMessageId?: string
+  /** Raw chat_type when the envelope carried one ('p2p' expected). */
+  chatType?: string
+}
+
+/**
+ * Map one consume NDJSON line to an inbound event, or null when the line is
+ * not a routable message (non-p2p chat, the bot's own traffic, duplicates,
+ * unparsable shapes). Tolerant by contract: an absent chat_type is treated
+ * as p2p (pass) — the U0 fixture work pins the real field names.
+ */
+export function mapConsumeLine(line: string, seen: Set<string>): FeishuInboundEvent | null {
+  const trimmed = line.trim()
+  if (!trimmed.startsWith('{')) return null
+  let parsed: Record<string, unknown>
+  try {
+    parsed = JSON.parse(trimmed) as Record<string, unknown>
+  } catch {
+    return null
+  }
+  // The CLI may wrap the event in an ok/data envelope — unwrap one level.
+  const envelope = parsed['data']
+  const event = (envelope && typeof envelope === 'object' && !Array.isArray(envelope)
+    ? envelope
+    : parsed) as Record<string, unknown>
+
+  const messageId = str(event['message_id'])
+  if (!messageId) return null
+  // Dedupe: the event bus can redeliver; a small LRU keeps the hot window.
+  if (seen.has(messageId)) return null
+  seen.add(messageId)
+  if (seen.size > 512) {
+    // Evict the OLDEST entries (Set iterates insertion order).
+    const excess = seen.size - 512
+    let dropped = 0
+    for (const key of seen) {
+      seen.delete(key)
+      dropped += 1
+      if (dropped >= excess) break
+    }
+  }
+
+  const chatType = str(event['chat_type']) ?? undefined
+  if (chatType !== undefined && chatType !== 'p2p') return null
+  const senderType = str(event['sender_type'])
+  if (senderType === 'bot') return null
+
+  const senderId = str(event['sender_id'])
+  if (!senderId) return null
+
+  const replyTo = str(event['reply_to']) ?? str(event['root_id']) ?? undefined
+  const senderName = str(event['sender_name']) ?? undefined
+
+  return {
+    channelId: senderId,
+    messageId,
+    senderId,
+    ...(senderName ? { senderName } : {}),
+    text: extractEventText(event),
+    timestamp: extractEventTimestamp(event),
+    ...(replyTo ? { replyToMessageId: replyTo } : {}),
+    ...(chatType ? { chatType } : {}),
+  }
+}
+
+function str(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  return trimmed ? trimmed : null
+}
+
+/** Text: `text` field, else a JSON-string `content` ({text}), else raw content. */
+function extractEventText(event: Record<string, unknown>): string {
+  const direct = str(event['text'])
+  if (direct !== null) return direct
+  const content = event['content']
+  if (typeof content === 'string') {
+    try {
+      const inner = JSON.parse(content) as Record<string, unknown>
+      const innerText = str(inner['text'])
+      if (innerText !== null) return innerText
+    } catch {
+      // Plain string content.
+    }
+    return content
+  }
+  if (content && typeof content === 'object') {
+    const innerText = str((content as Record<string, unknown>)['text'])
+    if (innerText !== null) return innerText
+  }
+  return ''
+}
+
+function extractEventTimestamp(event: Record<string, unknown>): number {
+  const sec = event['create_time']
+  if (typeof sec === 'number' && sec > 0) return Math.floor(sec * 1000)
+  const ms = event['timestamp']
+  if (typeof ms === 'number' && ms > 0) return Math.floor(ms)
+  return Date.now()
+}
+
+// ---------------------------------------------------------------------------
+// Consumer lifecycle
+// ---------------------------------------------------------------------------
+
+/** How the consumer's child exited (classified from its final output). */
+export type ConsumerExitKind = 'revoked' | 'transient'
+
+export interface FeishuMessageConsumerOptions {
+  ctx: FeishuChannelContext
+  /** Every routable inbound message. Exceptions inside are isolated. */
+  onEvent: (event: FeishuInboundEvent) => void
+  /** Channel health transitions (transient-exit backoff windows). */
+  onState?: (state: 'ready' | 'unavailable') => void
+  /** Terminal exit (revoked = auth-shaped: the grant was pulled). */
+  onExit?: (kind: ConsumerExitKind) => void
+  /**
+   * N2（修复轮 2）: the CLI's documented readiness line on stderr
+   * (`[event] ready event_key=…`). Fired at most once per process — the
+   * caller may treat the consumer as serving events the moment this fires,
+   * WITHOUT an `event status` roundtrip.
+   */
+  onReady?: () => void
+  logger?: FeishuChannelLogger
+  /** Restart backoff base (tests shrink this). Default 1s. */
+  backoffBaseMs?: number
+  /** Restart backoff cap (Plan §1.4: 30s). */
+  backoffCapMs?: number
+  now?: () => number
+}
+
+export class FeishuMessageConsumer {
+  private readonly opts: FeishuMessageConsumerOptions
+  private readonly log: FeishuChannelLogger
+  private readonly seen = new Set<string>()
+  private child: ChildProcess | null = null
+  private buffer = ''
+  /** Final output tail for exit classification. */
+  private outputTail = ''
+  private stopping = false
+  private exitKind: ConsumerExitKind | null = null
+  private restartTimer: ReturnType<typeof setTimeout> | null = null
+  private restartRound = 0
+
+  constructor(options: FeishuMessageConsumerOptions) {
+    this.opts = options
+    this.log = options.logger ?? NOOP_LOGGER
+  }
+
+  /** Whether the exit was classified revoked (the grant was pulled). */
+  get revoked(): boolean {
+    return this.exitKind === 'revoked'
+  }
+
+  /** Spawn the long-poll consumer. stdin STAYS OPEN for the whole life. */
+  start(): void {
+    if (this.child || this.stopping) return
+    let child: ChildProcess
+    try {
+      child = spawn(this.opts.ctx.cliPath, ['event', 'consume', 'im.message.receive_v1', '--as', 'bot'], {
+        env: this.opts.ctx.env,
+        // Plan §1.4 易错清单: ['ignore','pipe','pipe'] would EOF the CLI's
+        // stdin immediately and kill the consumer — stdin is a pipe and is
+        // NEVER ended until stop().
+        stdio: ['pipe', 'pipe', 'pipe'],
+      })
+    } catch (err) {
+      this.log.error('failed to spawn feishu message consumer', {
+        event: 'feishu_consumer_spawn_failed',
+        error: err,
+      })
+      this.scheduleRestart()
+      return
+    }
+    this.child = child
+    this.buffer = ''
+    // P1-2（审查修复轮）: every start() begins with a CLEAN classification
+    // tail — a tail carried over from a previous run would classify this
+    // run's exit by the LAST run's output.
+    this.outputTail = ''
+    this.log.info('feishu message consumer started', { event: 'feishu_consumer_started' })
+
+    const admitTail = (chunk: Buffer | string): void => {
+      this.outputTail = (this.outputTail + String(chunk)).slice(-4096)
+    }
+    // N2（修复轮 2）: the CLI documents its readiness on stderr as
+    // `[event] ready event_key=…` — surface it to the caller the moment it
+    // appears (once per process; a restarted consumer re-arms).
+    let readySignaled = false
+    child.stderr?.setEncoding('utf8')
+    child.stderr?.on('data', (chunk: string) => {
+      admitTail(chunk)
+      if (readySignaled) return
+      if (/\[event\]\s+ready\b/.test(chunk)) {
+        readySignaled = true
+        try {
+          this.opts.onReady?.()
+        } catch {
+          // A broken readiness callback must not kill the stream reader.
+        }
+      }
+    })
+    child.stdout?.setEncoding('utf8')
+    child.stdout?.on('data', (chunk: string) => {
+      this.buffer += chunk
+      let newlineAt = this.buffer.indexOf('\n')
+      while (newlineAt !== -1) {
+        const line = this.buffer.slice(0, newlineAt)
+        this.buffer = this.buffer.slice(newlineAt + 1)
+        this.dispatchLine(line)
+        // P1-2（审查修复轮）: a NORMAL stdout event line NEVER joins the
+        // exit-classification tail — its USER TEXT may legitimately contain
+        // auth words ('帮我看下这个 OAuth 报错'), and the old whole-chunk
+        // admission mis-killed live connections as revoked on a transient
+        // crash. Only a structured error envelope rides stdout into the tail.
+        if (/^\s*\{.*"ok"\s*:\s*false/.test(line)) admitTail(`${line}\n`)
+        newlineAt = this.buffer.indexOf('\n')
+      }
+      if (this.buffer.length > 1024 * 1024) this.buffer = this.buffer.slice(-512 * 1024)
+    })
+
+    // P1-2（审查修复轮）: STDERR is the only free-text stream the exit
+    // classifier trusts (its handler above); stdout contributes ONLY the
+    // structured error envelopes admitted in the data handler above.
+
+    child.on('error', (err) => {
+      this.log.error('feishu message consumer spawn error', {
+        event: 'feishu_consumer_error',
+        error: err,
+      })
+    })
+
+    child.on('close', (code) => {
+      this.child = null
+      if (this.stopping) return
+      // N3（修复轮 2）: the exit CODE rides the classification (3 = the
+      // CLI's auth contract).
+      const kind = classifyConsumerExit(this.outputTail, code)
+      this.log.warn('feishu message consumer exited', {
+        event: 'feishu_consumer_exited',
+        code,
+        kind,
+      })
+      if (kind === 'revoked') {
+        this.exitKind = 'revoked'
+        this.opts.onExit?.('revoked')
+        return
+      }
+      this.opts.onState?.('unavailable')
+      this.scheduleRestart()
+    })
+  }
+
+  /**
+   * Stop the consumer AND the event bus daemon: close stdin first (the
+   * CLI's documented stop signal), give it 3s, SIGKILL if it lingers, then
+   * `event stop` (retry once with --force). Never throws.
+   */
+  async stop(): Promise<void> {
+    this.stopping = true
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer)
+      this.restartTimer = null
+    }
+    const child = this.child
+    if (child && child.exitCode === null) {
+      // 1) stdin EOF is the CLI's stop signal — close it first.
+      try {
+        child.stdin?.end()
+      } catch {
+        // Already gone.
+      }
+      // 2) 3s grace, then SIGKILL.
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          try {
+            child.kill('SIGKILL')
+          } catch {
+            // Already gone.
+          }
+          resolve()
+        }, 3_000)
+        timer.unref?.()
+        child.once('exit', () => {
+          clearTimeout(timer)
+          resolve()
+        })
+      })
+    }
+    this.child = null
+    // 3) Stop the event bus daemon (orphan prevention). `event stop` first;
+    //    a failure retries once with --force.
+    const stoppedDaemon = await this.runOneShot(['event', 'stop'])
+    await this.runOneShot(['event', 'stop', '--force'], {
+      onlyIfPreviousFailed: true,
+      previousOk: stoppedDaemon,
+    })
+  }
+
+  private async runOneShot(
+    args: string[],
+    options: { onlyIfPreviousFailed?: boolean; previousOk?: boolean } = {},
+  ): Promise<boolean> {
+    if (options.onlyIfPreviousFailed && options.previousOk !== false) return true
+    return new Promise<boolean>((resolve) => {
+      let child: ChildProcess
+      try {
+        child = spawn(this.opts.ctx.cliPath, args, {
+          env: this.opts.ctx.env,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        })
+      } catch {
+        resolve(false)
+        return
+      }
+      let settled = false
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true
+          try { child.kill('SIGKILL') } catch { /* gone */ }
+          resolve(false)
+        }
+      }, 15_000)
+      timer.unref?.()
+      child.on('error', () => {
+        if (!settled) { settled = true; clearTimeout(timer); resolve(false) }
+      })
+      child.on('close', (code) => {
+        if (!settled) { settled = true; clearTimeout(timer); resolve(code === 0) }
+      })
+    })
+  }
+
+  private scheduleRestart(): void {
+    if (this.stopping) return
+    const base = this.opts.backoffBaseMs ?? 1_000
+    const cap = this.opts.backoffCapMs ?? 30_000
+    const delay = Math.min(cap, base * 2 ** this.restartRound)
+    this.restartRound += 1
+    this.log.info('feishu message consumer restart scheduled', {
+      event: 'feishu_consumer_restart_scheduled',
+      delayMs: delay,
+      round: this.restartRound,
+    })
+    this.restartTimer = setTimeout(() => {
+      this.restartTimer = null
+      this.start()
+    }, delay)
+    this.restartTimer.unref?.()
+  }
+
+  private dispatchLine(line: string): void {
+    const event = mapConsumeLine(line, this.seen)
+    if (!event) return
+    this.log.info('feishu inbound message', {
+      event: 'feishu_inbound',
+      channelId: event.channelId,
+      messageId: event.messageId,
+    })
+    try {
+      this.opts.onEvent(event)
+    } catch (err) {
+      this.log.error('feishu inbound handler failed', {
+        event: 'feishu_inbound_handler_failed',
+        error: err,
+      })
+    }
+  }
+}
+
+/**
+ * Exit classification (N3 修复轮 2). The REAL CLI contract:
+ *   - EXIT CODE 3 IS THE AUTH SIGNAL — revoked outright (the envelope may
+ *     even be unparseable);
+ *   - otherwise a structured error envelope (ok:false) revokes ONLY when
+ *     its error.type is authentication-shaped. The REAL CLI prints envelopes
+ *     PRETTY-PRINTED (multi-line) on stderr, so the tail is parsed as ONE
+ *     JSON document (whole tail, then the outermost {...} span) — the old
+ *     per-line scan never saw a pretty envelope. NO message/hint TEXT
+ *     matching: a network error whose message names `app_access_token`, or
+ *     whose hint mentions `auth status`, is TRANSIENT.
+ * Everything else is transient (network, crash, restart) → backoff re-pull.
+ */
+export function classifyConsumerExit(outputTail: string, exitCode: number | null = null): ConsumerExitKind {
+  if (exitCode === 3) return 'revoked'
+  const envelope = parseEnvelopeLoose(outputTail)
+  if (envelope?.ok === false) {
+    const type = typeof envelope.error?.type === 'string' ? envelope.error.type : ''
+    if (/auth|token|revok|unauthor|permission/i.test(type)) return 'revoked'
+  }
+  return 'transient'
+}
+
+/**
+ * N3: parse the tail as ONE (possibly pretty-printed) JSON document — the
+ * whole trimmed tail first, then the outermost {...} span when stderr noise
+ * surrounds the envelope. Per-line parsing never sees a pretty envelope
+ * (only its first line, `{`, which is not valid JSON on its own).
+ */
+function parseEnvelopeLoose(outputTail: string): { ok?: unknown; error?: { type?: unknown } } | null {
+  const attempt = (text: string): { ok?: unknown; error?: { type?: unknown } } | null => {
+    try {
+      const parsed = JSON.parse(text) as unknown
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as { ok?: unknown; error?: { type?: unknown } })
+        : null
+    } catch {
+      return null
+    }
+  }
+  const trimmed = outputTail.trim()
+  const whole = attempt(trimmed)
+  if (whole) return whole
+  const first = trimmed.indexOf('{')
+  const last = trimmed.lastIndexOf('}')
+  if (first === -1 || last <= first) return null
+  return attempt(trimmed.slice(first, last + 1))
+}
+
+// ---------------------------------------------------------------------------
+// Outbound send
+// ---------------------------------------------------------------------------
+
+export interface SendBotTextResult {
+  messageId?: string
+}
+
+/**
+ * `im +messages-send --as bot --user-id <openId> --text - --json` — the
+ * body rides STDIN. Resolves with the reply's message_id deep-found
+ * tolerantly (absent → undefined, never a throw); a non-zero process exit
+ * throws (the caller — welcome send — logs and continues).
+ */
+export async function sendBotText(
+  ctx: FeishuChannelContext,
+  openId: string,
+  text: string,
+): Promise<SendBotTextResult> {
+  return new Promise<SendBotTextResult>((resolve, reject) => {
+    let child: ChildProcess
+    try {
+      child = spawn(
+        ctx.cliPath,
+        ['im', '+messages-send', '--as', 'bot', '--user-id', openId, '--text', '-', '--json'],
+        { env: ctx.env, stdio: ['pipe', 'pipe', 'pipe'] },
+      )
+    } catch (err) {
+      reject(err instanceof Error ? err : new Error(String(err)))
+      return
+    }
+    let stdout = ''
+    let stderr = ''
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL') } catch { /* gone */ }
+    }, 30_000)
+    timer.unref?.()
+    child.stdout?.on('data', (chunk: Buffer) => { stdout += String(chunk) })
+    child.stderr?.on('data', (chunk: Buffer) => { stderr += String(chunk) })
+    child.stdin?.on('error', () => {})
+    child.on('error', (err) => {
+      clearTimeout(timer)
+      reject(err)
+    })
+    child.on('close', (code) => {
+      clearTimeout(timer)
+      if (code !== 0) {
+        reject(new Error(`sendBotText failed (${code ?? 'signal'}): ${stderr.trim().slice(0, 300) || stdout.trim().slice(0, 300)}`))
+        return
+      }
+      resolve({ messageId: deepFindString(safeJson(stdout), 'message_id') })
+    })
+    // The body rides stdin exactly as `--text -` promises.
+    child.stdin?.end(text)
+  })
+}
+
+function safeJson(text: string): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(text.trim()) as unknown
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null
+  } catch {
+    return null
+  }
+}
+
+/** Depth-first tolerant field finder (message_id may nest under data/...). */
+function deepFindString(value: unknown, field: string, depth = 0): string | undefined {
+  if (depth > 6 || !value || typeof value !== 'object') return undefined
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const hit = deepFindString(item, field, depth + 1)
+      if (hit !== undefined) return hit
+    }
+    return undefined
+  }
+  const record = value as Record<string, unknown>
+  const direct = record[field]
+  if (typeof direct === 'string' && direct.trim()) return direct.trim()
+  for (const nested of Object.values(record)) {
+    const hit = deepFindString(nested, field, depth + 1)
+    if (hit !== undefined) return hit
+  }
+  return undefined
+}
+
+// ---------------------------------------------------------------------------
+// Readiness + health probes
+// ---------------------------------------------------------------------------
+
+/**
+ * `event status --current --json` → the ACTIVE consumer count, tolerantly
+ * deep-found (`consumers` / `active_consumers` / `activeConsumers` /
+ * `consumer_count` — the real field name is pinned by U0). Returns null
+ * when the envelope is unparsable (the caller keeps polling).
+ */
+export function parseEventStatusConsumers(stdout: string): number | null {
+  const parsed = safeJson(stdout)
+  if (!parsed) return null
+  const count = deepFindNumber(parsed, ['consumers', 'active_consumers', 'activeConsumers', 'consumer_count'], 0)
+  return typeof count === 'number' ? count : null
+}
+
+function deepFindNumber(value: unknown, fields: string[], depth: number): number | null {
+  if (depth > 6 || !value || typeof value !== 'object') return null
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const hit = deepFindNumber(item, fields, depth + 1)
+      if (hit !== null) return hit
+    }
+    return null
+  }
+  const record = value as Record<string, unknown>
+  for (const field of fields) {
+    const direct = record[field]
+    // P2-2（审查修复轮）: tolerate the CLI's shape drift — a numeric string
+    // ('"consumers":"1"') and an array-valued count (the consumers LIST
+    // itself) both count; unreadable values stay null (never a fake ready).
+    if (typeof direct === 'number') return direct
+    if (typeof direct === 'string' && direct.trim() !== '' && Number.isFinite(Number(direct))) return Number(direct)
+    // N7-②（修复轮 2）: an EMPTY array answers nothing — keep scanning the
+    // other count fields (a shape like `{consumers:[], active_consumers:1}`
+    // must find the second one).
+    if (Array.isArray(direct) && direct.length > 0) return direct.length
+  }
+  for (const nested of Object.values(record)) {
+    const hit = deepFindNumber(nested, fields, depth + 1)
+    if (hit !== null) return hit
+  }
+  return null
+}
+
+/**
+ * One-shot `auth status --json` against the channel context. Resolves
+ * `'authorized' | 'unauthorized' | 'unknown'`:
+ *  - parsed AND not authorized → 'unauthorized' (the health probe's
+ *    revoked verdict — Plan §1.4: 解析成功且未授权 → 判撤销);
+ *  - parsed AND authorized → 'authorized';
+ *  - unparsable / process failure → 'unknown' (never a false revoke).
+ */
+export async function probeChannelAuthorization(
+  ctx: FeishuChannelContext,
+  timeoutMs = 30_000,
+): Promise<'authorized' | 'unauthorized' | 'unknown'> {
+  return new Promise((resolve) => {
+    let child: ChildProcess
+    try {
+      child = spawn(ctx.cliPath, ['auth', 'status', '--json'], {
+        env: ctx.env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+    } catch {
+      resolve('unknown')
+      return
+    }
+    let stdout = ''
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL') } catch { /* gone */ }
+    }, timeoutMs)
+    timer.unref?.()
+    child.stdout?.on('data', (chunk: Buffer) => { stdout += String(chunk) })
+    child.on('error', () => {
+      clearTimeout(timer)
+      resolve('unknown')
+    })
+    child.on('close', (code) => {
+      clearTimeout(timer)
+      if (code !== 0) {
+        resolve('unknown')
+        return
+      }
+      resolve(parseAuthStatusAuthorized(stdout) ? 'authorized' : 'unauthorized')
+    })
+  })
+}
+
+/**
+ * POO-513 U7: stop the event bus daemon WITHOUT a live consumer (orphan
+ * cleanup on boot-restore, disconnect with a dead channel). `event stop`
+ * first; a failure retries once with `--force`. Never throws.
+ */
+export async function stopFeishuEventDaemon(ctx: FeishuChannelContext): Promise<void> {
+  const runOneShot = (args: string[]): Promise<boolean> =>
+    new Promise<boolean>((resolve) => {
+      let child: ChildProcess
+      try {
+        child = spawn(ctx.cliPath, args, { env: ctx.env, stdio: ['ignore', 'pipe', 'pipe'] })
+      } catch {
+        resolve(false)
+        return
+      }
+      let settled = false
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true
+          try { child.kill('SIGKILL') } catch { /* gone */ }
+          resolve(false)
+        }
+      }, 15_000)
+      timer.unref?.()
+      child.on('error', () => { if (!settled) { settled = true; clearTimeout(timer); resolve(false) } })
+      child.on('close', (code) => { if (!settled) { settled = true; clearTimeout(timer); resolve(code === 0) } })
+    })
+  const stopped = await runOneShot(['event', 'stop'])
+  await runOneShot(['event', 'stop', '--force']) // harmless double-stop; the second only matters when the first failed
+}
+
+export interface HealthProbeHandle {
+  stop(): void
+}
+
+/**
+ * Periodic authorization health probe (Plan §1.4: every 10 minutes; the
+ * interval is injectable for tests). `auth status --json` parsed
+ * successfully AND not authorized → onRevoked() fires once and the probe
+ * stops itself. Unknown shapes never fire (no false revokes).
+ */
+export function startChannelHealthProbe(options: {
+  ctx: FeishuChannelContext
+  onRevoked: () => void
+  intervalMs?: number
+  logger?: FeishuChannelLogger
+}): HealthProbeHandle {
+  const intervalMs = options.intervalMs ?? 10 * 60 * 1_000
+  const log = options.logger ?? NOOP_LOGGER
+  let timer: ReturnType<typeof setTimeout> | null = null
+  let stopped = false
+  let inFlight = false
+
+  const tick = async (): Promise<void> => {
+    if (stopped || inFlight) return
+    inFlight = true
+    try {
+      const verdict = await probeChannelAuthorization(options.ctx)
+      if (verdict === 'unauthorized') {
+        log.warn('feishu channel health probe: authorization gone', {
+          event: 'feishu_channel_revoked_detected',
+        })
+        stopped = true
+        options.onRevoked()
+        return
+      }
+    } finally {
+      inFlight = false
+    }
+    if (!stopped) {
+      timer = setTimeout(() => { void tick() }, intervalMs)
+      timer.unref?.()
+    }
+  }
+
+  timer = setTimeout(() => { void tick() }, intervalMs)
+  timer.unref?.()
+
+  return {
+    stop() {
+      stopped = true
+      if (timer) {
+        clearTimeout(timer)
+        timer = null
+      }
+    },
+  }
+}

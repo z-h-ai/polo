@@ -38,11 +38,13 @@ import type { WechatCredentials } from '@polo-ai/messaging-wechat-worker'
 import type {
   BindingAccessMode,
   ChannelBinding,
+  ConnectorChannelDeps,
   MessagingConfig,
   MessagingLogger,
   MessagingPlatformRuntimeInfo,
   PendingSender,
   PlatformAccessMode,
+  PlatformAdapter,
   PlatformOwner,
   PlatformType,
 } from './types'
@@ -86,6 +88,21 @@ export interface MessagingGatewayRegistryOptions {
     /** Node binary override (defaults to process.execPath with ELECTRON_RUN_AS_NODE). */
     nodeBin?: string
   }
+  /**
+   * POO-512/513 U4 (§1.3): the connector-channel seam. Applied to every
+   * gateway this registry bootstraps, and fan-out-able to already-running
+   * ones via {@link setConnectorChannelDeps}.
+   */
+  connectorChannel?: ConnectorChannelDeps
+  /**
+   * POO-512/513 U4 (FCHAT-06): whether a platform's OWN channel has taken
+   * over for this workspace. initializeWorkspace SKIPS the built-in restore
+   * for superseded platforms — the manual hand-filled Lark channel must let
+   * the connector channel run instead of both fighting over the platform.
+   * U7's orchestrator calls {@link restorePlatform} when the connector
+   * channel disconnects (断开恢复手填).
+   */
+  isPlatformSuperseded?: (workspaceId: string, platform: PlatformType) => boolean
   /** Optional logger — shared with the gateway and adapters. */
   logger?: MessagingLogger
 }
@@ -110,9 +127,11 @@ export class MessagingGatewayRegistry implements IMessagingGatewayRegistry {
   private readonly pairing = new PairingCodeManager()
   private readonly wechatSubscribers = new Set<WechatEventSubscriber>()
   private readonly log: MessagingLogger
+  private connectorChannelDeps: ConnectorChannelDeps | undefined
 
   constructor(private readonly opts: MessagingGatewayRegistryOptions) {
     this.log = (opts.logger ?? consoleLogger).child({ component: 'registry' })
+    this.connectorChannelDeps = opts.connectorChannel
 
     // Install the automation→topic binder hook on the SessionManager so
     // executePromptAutomation can route topic-bound sessions without the
@@ -150,100 +169,128 @@ export class MessagingGatewayRegistry implements IMessagingGatewayRegistry {
       workspaceId,
     })
 
-    if (isPlatformConfigured(config, 'telegram')) {
-      this.setPlatformRuntime(workspaceId, state, 'telegram', {
-        configured: true,
-        connected: false,
-        state: 'connecting',
-        lastError: undefined,
-      })
-      void this.tryConnectTelegram(workspaceId, state).catch((err) => {
-        this.log.error('background Telegram connect failed', {
-          event: 'telegram_connect_failed',
+    // Same platform order as before the POO-512/513 extraction. Superseded
+    // platforms (FCHAT-06: the connector channel took over, e.g. manual
+    // hand-filled Lark yielding to the managed channel) skip their restore
+    // entirely — the built-in channel must not fight the external one.
+    for (const platform of ['telegram', 'lark', 'whatsapp', 'wechat'] as const) {
+      if (!isPlatformConfigured(config, platform)) continue
+      if (this.opts.isPlatformSuperseded?.(workspaceId, platform)) {
+        this.log.info('platform restore skipped — superseded by its connector channel', {
+          event: 'platform_restore_skipped_superseded',
           workspaceId,
+          platform,
+        })
+        continue
+      }
+      void this.restorePlatform(workspaceId, platform).catch((err) => {
+        this.log.error('background platform restore failed', {
+          event: 'platform_restore_failed',
+          workspaceId,
+          platform,
           error: err,
         })
       })
     }
+  }
 
-    if (isPlatformConfigured(config, 'lark')) {
-      this.setPlatformRuntime(workspaceId, state, 'lark', {
-        configured: true,
-        connected: false,
-        state: 'connecting',
-        lastError: undefined,
-      })
-      void this.tryConnectLark(workspaceId, state).catch((err) => {
-        this.log.error('background Lark connect failed', {
-          event: 'lark_connect_failed',
-          workspaceId,
-          error: err,
-        })
-      })
-    }
+  /**
+   * POO-512/513 U4: restore ONE platform's built-in channel, exactly as
+   * initializeWorkspace used to do inline. Public so the connector-channel
+   * orchestrator (U7) can re-start the manual channel when the managed
+   * channel disconnects (FCHAT-06 断开恢复手填), and so the skip logic
+   * above stays a one-liner.
+   */
+  async restorePlatform(workspaceId: string, platform: PlatformType): Promise<void> {
+    const state = this.workspaces.get(workspaceId) ?? this.bootstrapWorkspace(workspaceId)
+    const config = state.configStore.get()
+    if (!isPlatformConfigured(config, platform)) return
 
-    if (isPlatformConfigured(config, 'whatsapp')) {
-      if (this.hasWhatsAppAuthState(workspaceId)) {
-        this.setPlatformRuntime(workspaceId, state, 'whatsapp', {
+    switch (platform) {
+      case 'telegram': {
+        this.setPlatformRuntime(workspaceId, state, 'telegram', {
           configured: true,
           connected: false,
           state: 'connecting',
           lastError: undefined,
         })
-        void this.startWhatsAppAdapter(workspaceId, state, { persistConfig: false, reason: 'restore' }).catch((err) => {
-          this.log.error('background WhatsApp restore failed', {
-            event: 'whatsapp_restore_failed',
-            workspaceId,
-            error: err,
-          })
+        await this.tryConnectTelegram(workspaceId, state)
+        return
+      }
+      case 'lark': {
+        this.setPlatformRuntime(workspaceId, state, 'lark', {
+          configured: true,
+          connected: false,
+          state: 'connecting',
+          lastError: undefined,
+        })
+        await this.tryConnectLark(workspaceId, state)
+        return
+      }
+      case 'whatsapp': {
+        if (this.hasWhatsAppAuthState(workspaceId)) {
           this.setPlatformRuntime(workspaceId, state, 'whatsapp', {
             configured: true,
             connected: false,
-            state: 'error',
-            lastError: err instanceof Error ? err.message : String(err),
+            state: 'connecting',
+            lastError: undefined,
           })
-        })
-      } else {
+          await this.startWhatsAppAdapter(workspaceId, state, { persistConfig: false, reason: 'restore' }).catch((err) => {
+            this.log.error('background WhatsApp restore failed', {
+              event: 'whatsapp_restore_failed',
+              workspaceId,
+              error: err,
+            })
+            this.setPlatformRuntime(workspaceId, state, 'whatsapp', {
+              configured: true,
+              connected: false,
+              state: 'error',
+              lastError: err instanceof Error ? err.message : String(err),
+            })
+          })
+          return
+        }
         this.setPlatformRuntime(workspaceId, state, 'whatsapp', {
           configured: true,
           connected: false,
           state: 'reconnect_required',
           lastError: 'WhatsApp needs to be linked again.',
         })
+        return
       }
-    }
-
-    if (isPlatformConfigured(config, 'wechat')) {
-      // POO-486 U4: restore the ClawBot binding when the saved pairing grant
-      // exists; otherwise the card must ask for a fresh QR scan.
-      const cred = await this.loadWechatCredentials(workspaceId)
-      if (cred) {
-        this.setPlatformRuntime(workspaceId, state, 'wechat', {
-          configured: true,
-          connected: false,
-          state: 'connecting',
-          lastError: undefined,
-        })
-        void this.startWechatAdapter(workspaceId, state, { credentials: cred, persistConfig: false }).catch((err) => {
-          this.log.error('background WeChat restore failed', {
-            event: 'wechat_restore_failed',
-            workspaceId,
-            error: err,
-          })
+      case 'wechat': {
+        // POO-486 U4: restore the ClawBot binding when the saved pairing grant
+        // exists; otherwise the card must ask for a fresh QR scan.
+        const cred = await this.loadWechatCredentials(workspaceId)
+        if (cred) {
           this.setPlatformRuntime(workspaceId, state, 'wechat', {
             configured: true,
             connected: false,
-            state: 'error',
-            lastError: err instanceof Error ? err.message : String(err),
+            state: 'connecting',
+            lastError: undefined,
           })
-        })
-      } else {
+          await this.startWechatAdapter(workspaceId, state, { credentials: cred, persistConfig: false }).catch((err) => {
+            this.log.error('background WeChat restore failed', {
+              event: 'wechat_restore_failed',
+              workspaceId,
+              error: err,
+            })
+            this.setPlatformRuntime(workspaceId, state, 'wechat', {
+              configured: true,
+              connected: false,
+              state: 'error',
+              lastError: err instanceof Error ? err.message : String(err),
+            })
+          })
+          return
+        }
         this.setPlatformRuntime(workspaceId, state, 'wechat', {
           configured: true,
           connected: false,
           state: 'reconnect_required',
           lastError: 'WeChat needs to be linked again.',
         })
+        return
       }
     }
   }
@@ -254,6 +301,50 @@ export class MessagingGatewayRegistry implements IMessagingGatewayRegistry {
     await state.gateway.stop()
     this.pairing.clearWorkspace(workspaceId)
     this.workspaces.delete(workspaceId)
+  }
+
+  // -------------------------------------------------------------------------
+  // Connector channel seam (POO-512/513 U4, §1.3 注册表新增)
+  // -------------------------------------------------------------------------
+
+  /**
+   * Install (or replace) the connector-channel seam for ALL workspaces —
+   * already-bootstrapped gateways get it immediately; future ones inherit
+   * it at construction. The host (U6) calls this once its connector-channel
+   * deps implementation is ready.
+   */
+  setConnectorChannelDeps(deps: ConnectorChannelDeps): void {
+    this.connectorChannelDeps = deps
+    for (const state of this.workspaces.values()) {
+      state.gateway.setConnectorChannelDeps(deps)
+    }
+  }
+
+  /**
+   * Register an EXTERNAL adapter (the connector channel's BridgedAdapter)
+   * for a workspace. Separate door from the built-in register path so the
+   * takeover is observable, but the slot semantics still hold: the platform
+   * slot holds ONE adapter and any previous occupant is destroyed first —
+   * hosts hand off gracefully (stop their adapter) BEFORE calling this.
+   */
+  async registerExternalAdapter(workspaceId: string, adapter: PlatformAdapter): Promise<void> {
+    const state = this.workspaces.get(workspaceId) ?? this.bootstrapWorkspace(workspaceId)
+    // POO-513 审查修复轮 P1-1: the EXTERNAL adapter must ride the same
+    // lifecycle as the built-ins — an adapter registered WITHOUT
+    // initialize() reports isConnected()=false and the gateway's session
+    // fan-out silently drops every outbound reply (FCHAT-01: the owner's
+    // 会话回复 never reached Feishu). The bridged adapter's initialize is
+    // idempotent, so a host that pre-initialized is unaffected.
+    await adapter.initialize({})
+    state.gateway.registerExternalAdapter(adapter)
+    await state.gateway.start()
+  }
+
+  /** Remove the platform's EXTERNAL adapter (U7 断开: stop the bridged channel). */
+  async unregisterExternalAdapter(workspaceId: string, platform: PlatformType): Promise<void> {
+    const state = this.workspaces.get(workspaceId)
+    if (!state) return
+    await state.gateway.unregisterAdapter(platform)
   }
 
   async stopAll(): Promise<void> {
@@ -1260,6 +1351,7 @@ export class MessagingGatewayRegistry implements IMessagingGatewayRegistry {
       storageDir,
       legacyStorageDir,
       logger: baseLog,
+      ...(this.connectorChannelDeps ? { connectorChannel: this.connectorChannelDeps } : {}),
       pairingConsumer: {
         canConsume: (platform, senderId) =>
           this.pairing.canConsume(workspaceId, platform, senderId),

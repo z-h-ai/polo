@@ -3,7 +3,7 @@ import type { RpcServer } from '@polo-ai/server-core/transport'
 import { pushTyped } from '@polo-ai/server-core/transport'
 // Catalog guards come from the renderer-safe barrel; the node-only instance
 // storage rides its own subpath (never pulled into the renderer bundle).
-import { getConnectorCatalogEntry, isConnectorId, type ConnectionInstance, type ConnectorConnectFailureReason, type ConnectorId } from '@polo-ai/shared/connectors'
+import { CONNECTOR_PACKAGES, getConnectorCatalogEntry, isConnectorId, type ConnectionInstance, type ConnectorConnectFailureReason, type ConnectorId } from '@polo-ai/shared/connectors'
 import { readConnectorInstances, readConnectorSpaces, removeConnectorInstance, upsertConnectorInstance } from '@polo-ai/shared/connectors/storage'
 import { getCredentialManager } from '@polo-ai/shared/credentials'
 import { writeDiagEvent } from '@polo-ai/shared/diagnostics'
@@ -14,6 +14,10 @@ import { getFeishuConnectorDriver } from '../connectors/feishu-data-plane'
 import type { FeishuConnectSession } from '../connectors/feishu-driver'
 import { getWecomConnectorDriver } from '../connectors/wecom-data-plane'
 import { parseWecomCredentialValue, type WecomConnectSession, type WecomCredentials, type WecomQrPairingSession } from '../connectors/wecom-driver'
+import { createConnectorChannelDeps, gatewayPlatformToConnectorId } from '../connectors/connector-channel-deps'
+import { ownerClaimCodeStore } from '../connectors/owner-claim-codes'
+import { getFeishuChannelOrchestrator } from '../connectors/feishu-channel-orchestrator'
+import type { ConnectorAuthFlow } from '@polo-ai/shared/connectors'
 import type { HandlerDeps } from './handler-deps'
 import { deriveTrustedScopeTriple } from './tab-browser'
 
@@ -22,12 +26,21 @@ export const HANDLED_CHANNELS = [
   RPC_CHANNELS.connectors.CONNECT,
   RPC_CHANNELS.connectors.DISCONNECT,
   RPC_CHANNELS.connectors.TEST_WECOM,
+  RPC_CHANNELS.connectors.CLAIM_CODE,
 ] as const
 
 export interface ConnectorHandlerDeps {
   windowManager?: HandlerDeps['windowManager']
   /** POO-486 U4: the WeChat channel lives in the workspace messaging gateway. */
   messagingRegistry?: HandlerDeps['messagingRegistry']
+  /**
+   * POO-513 U6: the session manager — the gateway connector channel's
+   * transitional unbound-target resolver (过渡落会话) creates sessions
+   * through it; the CLAIM_CODE handler and the boot identity backfill ride
+   * the same deps. Optional (headless/test hosts without sessions degrade:
+   * the resolver answers null → targetUnavailable).
+   */
+  sessionManager?: HandlerDeps['sessionManager']
 }
 
 /**
@@ -108,6 +121,9 @@ function clearPendingConnect(key: string): void {
  * in the messaging gateway and is torn down by its own dispose chain.
  */
 export function cancelAllConnectorSessions(): void {
+  // POO-513 U7: the LIVE channels stop FIRST (consumer stdin → daemon →
+  // adapter unregister) — before any session cancel / burn logic runs.
+  void getFeishuChannelOrchestrator().stopAllChannels()
   for (const session of pendingFeishuSessions.values()) session.cancel()
   for (const session of pendingDingtalkSessions.values()) session.cancel()
   for (const session of pendingWecomSessions.values()) session.cancel()
@@ -145,6 +161,69 @@ export function sweepStaleConnectingRows(accountId: string): void {
 }
 
 /**
+ * POO-513 U6 (FCHAT-08): the boot identity backfill — connected rows that
+ * predate the owner field get their owner seeded from the platform identity:
+ *  - feishu → the instance's `auth status --json` (parseAuthStatusOwner);
+ *  - wechat → the saved pairing grant's ilinkUserId (the scanning user).
+ * Best-effort per row: an unreachable identity leaves the row UNTOUCHED —
+ * the claim-code flow stays the fallback (the card offers a code whenever
+ * the row is connected + messaging + unclaimed). Never blocks boot (the
+ * caller fires it without await). Pushes connectors:changed when a row
+ * gained its owner.
+ */
+export async function backfillConnectorOwners(accountId: string, server?: RpcServer): Promise<void> {
+  if (!accountId) return
+  let spaces: Record<string, ConnectionInstance[]> = {}
+  try {
+    spaces = readConnectorSpaces(accountId)
+  } catch {
+    return
+  }
+  for (const [spaceId, rows] of Object.entries(spaces)) {
+    for (const row of rows) {
+      if (row.status !== 'connected' || row.owner !== undefined) continue
+      try {
+        if (row.connectorId === 'feishu') {
+          const identity = await getFeishuConnectorDriver().readOwnerIdentity(accountId, spaceId)
+          const ids = [identity?.openId, identity?.userId].filter((id): id is string => Boolean(id))
+          if (ids.length === 0) continue
+          const instances = upsertConnectorInstance(accountId, spaceId, {
+            ...row,
+            owner: { ids, source: 'connect_identity', claimedAt: new Date().toISOString() },
+          })
+          if (server) pushInstancesChanged(server, accountId, spaceId, instances)
+          writeDiagEvent({ event: 'connector_owner_backfilled', connector: 'feishu' })
+        } else if (row.connectorId === 'wechat') {
+          for (const [workspaceId, scope] of wechatWorkspaceSpaces) {
+            if (scope.accountId !== accountId || scope.productSpaceId !== spaceId) continue
+            const cred = await getCredentialManager()
+              .get({ type: 'messaging_bearer', workspaceId, name: 'wechat' })
+              .catch(() => null)
+            if (!cred?.value) continue
+            let grantOwnerId: string | undefined
+            try {
+              grantOwnerId = (JSON.parse(cred.value) as { ilinkUserId?: string }).ilinkUserId
+            } catch {
+              continue
+            }
+            if (!grantOwnerId) continue
+            const instances = upsertConnectorInstance(accountId, spaceId, {
+              ...row,
+              owner: { ids: [grantOwnerId], source: 'connect_identity', claimedAt: new Date().toISOString() },
+            })
+            if (server) pushInstancesChanged(server, accountId, spaceId, instances)
+            writeDiagEvent({ event: 'connector_owner_backfilled', connector: 'wechat' })
+            break
+          }
+        }
+      } catch {
+        // One row's backfill must never block the others.
+      }
+    }
+  }
+}
+
+/**
  * P1-6: re-seed the workspace→space WeChat mapping from the connector store
  * at boot. The gateway restores a saved WeChat binding on ITS side (runtime
  * 'connecting'/'connected'), but the in-memory card mapping died with the
@@ -159,7 +238,9 @@ export function rebuildWechatWorkspaceMappings(
   if (!scope || workspaceIds.length === 0) return
   try {
     const rows = readConnectorInstances(scope.accountId, scope.productSpaceId)
-    if (!rows.some(row => row.connectorId === 'wechat')) return
+    // POO-513 U7 fix: feishu rows map too (the lark channel's restore path
+    // needs the workspace→space mapping the same way wechat does).
+    if (!rows.some(row => row.connectorId === 'wechat') && !rows.some(row => row.connectorId === 'feishu')) return
     for (const workspaceId of workspaceIds) {
       wechatWorkspaceSpaces.set(workspaceId, { accountId: scope.accountId, productSpaceId: scope.productSpaceId })
     }
@@ -221,11 +302,27 @@ function reconcileWechatInstanceFromEvent(
 ): void {
   if (event.type === 'connected') {
     try {
-      const instances = upsertConnectorInstance(accountId, productSpaceId, {
+      // POO-513 U6 (易错清单: 微信 connected 读旧行合并): this event fires on
+      // EVERY reconnect (resume-after-restart, silent re-pair) — a blind
+      // overwrite would WIPE the row's owner/messaging (FCHAT-08 微信主人
+      // 保留). Merge instead: keep whatever the row already knows, and seed
+      // the owner from the pairing grant's user id when the row has none
+      // (the scanning user IS the master for a fresh pairing).
+      const existing = readConnectorInstances(accountId, productSpaceId)
+        .find(row => row.connectorId === 'wechat')
+      const grantOwnerId = event.credentials?.ilinkUserId
+      const next: ConnectionInstance = {
         connectorId: 'wechat',
         status: 'connected',
-        connectedAt: new Date().toISOString(),
-      })
+        connectedAt: existing?.connectedAt ?? new Date().toISOString(),
+        ...(existing?.error ? { error: existing.error } : {}),
+        ...(existing?.owner ? { owner: existing.owner } : {}),
+        ...(existing?.messaging ? { messaging: existing.messaging } : {}),
+        ...(!existing?.owner && grantOwnerId
+          ? { owner: { ids: [grantOwnerId], source: 'connect_identity', claimedAt: new Date().toISOString() } }
+          : {}),
+      }
+      const instances = upsertConnectorInstance(accountId, productSpaceId, next)
       pushInstancesChanged(server, accountId, productSpaceId, instances)
     } catch {
       // The scope store vanished mid-connect (sandbox/tests) — the next
@@ -291,25 +388,71 @@ function reconcileWechatInstanceFromEvent(
  * the market CONNECT handler) on the SAME mapping (P1-6). Events for other
  * workspaces with no resolvable scope are ignored.
  */
+/**
+ * Memoized fence resolution (async trusted state) shared by the WeChat
+ * event subscriber AND the POO-513 U6 connector-channel deps (whose scope
+ * accessor rides the same cached promise).
+ */
+let fenceScopePromise: Promise<{ accountId: string; productSpaceId: string } | null> | null = null
+/**
+ * The last RESOLVED fence scope — a sync snapshot for the connector-channel
+ * deps' sync `isManaged` path (updated on every fence resolution; the map
+ * lookup stays authoritative).
+ */
+let lastKnownFenceScope: { accountId: string; productSpaceId: string } | null = null
+function resolveFenceScopeCached(): Promise<{ accountId: string; productSpaceId: string } | null> {
+  fenceScopePromise ??= (async () => {
+    try {
+      const { resolveTrustedProductSpaceAccountId } = await import('@polo-ai/server-core/handlers/rpc/trusted-product-space-account')
+      const { getRuntimeActiveProductSpace } = await import('@polo-ai/server-core/runtime/product-space-executions')
+      const accountId = await resolveTrustedProductSpaceAccountId()
+      const productSpaceId = getRuntimeActiveProductSpace()
+      if (!accountId || !productSpaceId) return null
+      lastKnownFenceScope = { accountId, productSpaceId }
+      return lastKnownFenceScope
+    } catch {
+      return null
+    }
+  })()
+  return fenceScopePromise
+}
+
+/**
+ * P2-6（审查修复轮）: a SPACE SWITCH resets the memoized fence resolution
+ * AND re-points the workspace→space mapping at the NEW fence — the same
+ * onRuntimeScopeChanged trigger the channel orchestrator's 停旧起新 uses.
+ * Without this, isManaged/owner kept judging by the PREVIOUS space after a
+ * switch (the gateway answered managed for rows the user is no longer
+ * looking at). An unresolvable fence clears the mapping entirely (nothing
+ * managed — honest), matching the empty-boot semantics.
+ */
+function resetConnectorFenceCache(): void {
+  fenceScopePromise = null
+  lastKnownFenceScope = null
+  void (async () => {
+    const fence = await resolveFenceScopeCached()
+    if (!fence) {
+      wechatWorkspaceSpaces.clear()
+      return
+    }
+    for (const workspaceId of wechatWorkspaceSpaces.keys()) {
+      wechatWorkspaceSpaces.set(workspaceId, { accountId: fence.accountId, productSpaceId: fence.productSpaceId })
+    }
+  })()
+}
+
+/** Installed once per process (registerConnectorHandlers may run per window host in tests). */
+let scopeListenerInstalled = false
+function installConnectorScopeListener(): void {
+  if (scopeListenerInstalled) return
+  scopeListenerInstalled = true
+  void (async () => {
+    const { onRuntimeScopeChanged } = await import('@polo-ai/server-core/runtime/product-space-executions')
+    onRuntimeScopeChanged(() => resetConnectorFenceCache())
+  })()
+}
+
 function makeWechatEventSubscriber(server: RpcServer): (workspaceId: string, event: WechatEventLike) => void {
-  // Memoized per-subscriber fence resolution (async trusted state; the
-  // subscriber signature is sync, so the lookup rides a cached promise).
-  let fenceScopePromise: Promise<{ accountId: string; productSpaceId: string } | null> | null = null
-  const resolveFenceScope = (): Promise<{ accountId: string; productSpaceId: string } | null> => {
-    fenceScopePromise ??= (async () => {
-      try {
-        const { resolveTrustedProductSpaceAccountId } = await import('@polo-ai/server-core/handlers/rpc/trusted-product-space-account')
-        const { getRuntimeActiveProductSpace } = await import('@polo-ai/server-core/runtime/product-space-executions')
-        const accountId = await resolveTrustedProductSpaceAccountId()
-        const productSpaceId = getRuntimeActiveProductSpace()
-        if (!accountId || !productSpaceId) return null
-        return { accountId, productSpaceId }
-      } catch {
-        return null
-      }
-    })()
-    return fenceScopePromise
-  }
   return (workspaceId, event) => {
     const scope = wechatWorkspaceSpaces.get(workspaceId)
     if (scope) {
@@ -320,7 +463,7 @@ function makeWechatEventSubscriber(server: RpcServer): (workspaceId: string, eve
     // there carries a wechat row, or the event will CREATE one — i.e. a
     // Settings-started flow), then reconcile.
     void (async () => {
-      const fence = await resolveFenceScope()
+      const fence = await resolveFenceScopeCached()
       if (!fence) return
       try {
         const rows = readConnectorInstances(fence.accountId, fence.productSpaceId)
@@ -347,6 +490,41 @@ export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHand
     | { subscribeWechatEvents?: (handler: WechatEventSubscriber) => () => void }
     | undefined
   registry?.subscribeWechatEvents?.(makeWechatEventSubscriber(server))
+  // P2-6（审查修复轮）: the fence cache + mapping follow space switches.
+  installConnectorScopeListener()
+
+  // POO-513 U6: install the MAIN-PROCESS ConnectorChannelDeps on the
+  // gateway registry (owner-gate knowledge + transitional resolver + the
+  // PAGE-03 flag). Requires BOTH the concrete registry (setConnectorChannelDeps
+  // is beyond the RPC interface — structural narrowing like subscribe above)
+  // and the session manager (the resolver's createSession leg); hosts without
+  // either skip the wiring — every managed check then answers false and the
+  // gateway keeps its legacy inbound chain.
+  if (deps.messagingRegistry && deps.sessionManager) {
+    const channelRegistry = deps.messagingRegistry as
+      | { setConnectorChannelDeps?: (channelDeps: import('@polo-ai/messaging-gateway').ConnectorChannelDeps) => void }
+      | undefined
+    channelRegistry?.setConnectorChannelDeps?.(createConnectorChannelDeps({
+      server,
+      sessionManager: deps.sessionManager,
+      // Unknown workspace: bind to the CURRENT fence scope (the same P1-6
+      // fallback the event subscriber uses — the Settings 直连 path never
+      // passes through the market CONNECT handler); the row checks inside
+      // the deps then decide managed-or-not.
+      resolveScope: (workspaceId) => {
+        const mapped = wechatWorkspaceSpaces.get(workspaceId)
+        if (mapped) return mapped
+        // Kick the async fence resolution for NEXT time; answer with the
+        // last known fence right now (sync contract).
+        void resolveFenceScopeCached()
+        return lastKnownFenceScope
+      },
+      getActiveProductSpaceId: async () => {
+        const fence = await resolveFenceScopeCached()
+        return fence?.productSpaceId ?? null
+      },
+    }))
+  }
 
   server.handle(RPC_CHANNELS.connectors.GET, async (ctx) => {
     const triple = await deriveTrustedScopeTriple(ctx.webContentsId, deps.windowManager)
@@ -394,6 +572,15 @@ export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHand
     // driver failure (CLI missing / session whitelist / missing credentials)
     // throws with the row untouched, so the RPC fails closed WITHOUT a stuck
     // 'connecting' card. Only a successfully started flow flips the row.
+    // POO-513 U7: the four connect bodies route by the PACKAGE's declared
+    // auth.flow (the packages own the per-bundle truth; the handler never
+    // per-id branches at the ROUTING layer). Bodies unchanged.
+    const flow: ConnectorAuthFlow | undefined = CONNECTOR_PACKAGES
+      .find(candidate => candidate.id === connectorId)?.auth.flow
+    // Exhaustiveness guard: every declared flow MUST have a body here — a
+    // new package without a handler body fails closed instead of falling
+    // into a wrong branch.
+    if (!flow) throw new Error('CONNECTORS_ID_INVALID')
     let instances: ConnectionInstance[]
     if (connectorId === 'wechat') {
       // POO-486 U4: the REAL ClawBot/iLink flow. The gateway spawns the
@@ -450,13 +637,26 @@ export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHand
         }
         return readConnectorInstances(triple.accountId, triple.productSpaceId).find(row => row.connectorId === 'feishu') ?? null
       }
-      const session = startFeishuSession(deps, triple.accountId, triple.productSpaceId)
+      const orchestrator = getFeishuChannelOrchestrator()
+      // POO-513 U6 交接 (U7 fix): the channel-deps resolveScope reads THIS
+      // map for BOTH lark and wechat — without the feishu entry the gateway's
+      // isManaged('lark') never engages and the owner gate silently no-ops.
+      wechatWorkspaceSpaces.set(triple.workspaceId, {
+        accountId: triple.accountId,
+        productSpaceId: triple.productSpaceId,
+      })
+      const session = startFeishuSession(deps, triple.accountId, triple.productSpaceId, orchestrator.wantsMessagingStage()
+        ? orchestrator.feishuConnectHooks(triple.workspaceId, {
+            accountId: triple.accountId,
+            productSpaceId: triple.productSpaceId,
+          })
+        : {})
       instances = upsertConnectorInstance(triple.accountId, triple.productSpaceId, {
         connectorId,
         status: 'connecting',
       })
       pushInstancesChanged(server, triple.accountId, triple.productSpaceId, instances)
-      wireFeishuOutcome(deps, server, triple.accountId, triple.productSpaceId, session)
+      wireFeishuOutcome(deps, server, triple.workspaceId, triple.accountId, triple.productSpaceId, session)
     } else if (connectorId === 'dingtalk') {
       // POO-486 U3: the REAL dws device-code flow (admin-approval aware).
       // The row flips FIRST (P1-5's sanctioned alternative: catch → remove +
@@ -533,6 +733,47 @@ export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHand
     return instances.find(row => row.connectorId === connectorId) ?? null
   })
 
+  // POO-513 U6 (FCHAT-04): the CLAIM CODE seat — a connected, messaging
+  // capable, UNCLAIMED instance gets a one-time 6-digit code the user sends
+  // to Polo from the platform chat. Already-claimed / not-connected /
+  // non-messaging → null (the card hides the block). Rate-limited creates
+  // answer with the STILL-LIVE code (peek) — the card's auto-refresh skips
+  // a beat instead of erroring.
+  server.handle(RPC_CHANNELS.connectors.CLAIM_CODE, async (ctx, rawConnectorId: unknown) => {
+    if (typeof rawConnectorId !== 'string' || !isConnectorId(rawConnectorId)) {
+      throw new Error('CONNECTORS_ID_INVALID')
+    }
+    const triple = await deriveTrustedScopeTriple(ctx.webContentsId, deps.windowManager)
+    if (!triple) throw new Error('CONNECTORS_SCOPE_REQUIRED')
+    const pkg = CONNECTOR_PACKAGES.find(candidate => candidate.id === rawConnectorId)
+    if (!pkg?.components.messaging) return null
+    const rows = readConnectorInstances(triple.accountId, triple.productSpaceId)
+    const row = rows.find(candidate => candidate.connectorId === rawConnectorId)
+    if (!row || row.status !== 'connected' || row.owner !== undefined) return null
+    const scope = {
+      accountId: triple.accountId,
+      productSpaceId: triple.productSpaceId,
+      connectorId: rawConnectorId,
+    }
+    let issued
+    try {
+      issued = ownerClaimCodeStore.createFor(scope)
+    } catch (error) {
+      if (error instanceof Error && error.message === 'CLAIM_CODE_RATE_LIMITED') {
+        issued = ownerClaimCodeStore.peekFor(scope)
+        if (!issued) return null
+      } else {
+        throw error
+      }
+    }
+    // The wire shape matches the renderer's seat (U2): expiresAt is an ISO
+    // string the card parses for its refresh timer.
+    return {
+      code: issued.code,
+      expiresAt: new Date(issued.expiresAt).toISOString(),
+    }
+  })
+
   server.handle(RPC_CHANNELS.connectors.DISCONNECT, async (ctx, rawConnectorId: unknown) => {
     if (typeof rawConnectorId !== 'string' || !isConnectorId(rawConnectorId)) {
       throw new Error('CONNECTORS_ID_INVALID')
@@ -541,6 +782,16 @@ export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHand
     if (!triple) throw new Error('CONNECTORS_SCOPE_REQUIRED')
     clearPendingConnect(`${triple.accountId}::${triple.productSpaceId}::${rawConnectorId}`)
     if (rawConnectorId === 'feishu') {
+      // POO-513 U7 (FCHAT-09 / 易错清单): the channel stop sequence runs
+      // FIRST and in the fixed order — consumer stdin → event stop daemon →
+      // adapter unregister → manual-channel restore — BEFORE the row/burn
+      // below. The disconnect RPC awaits it so the quit path can't race.
+      if (getFeishuChannelOrchestrator().wantsMessagingStage()) {
+        await getFeishuChannelOrchestrator().disconnectFeishuChannel(
+          triple.workspaceId,
+          { accountId: triple.accountId, productSpaceId: triple.productSpaceId },
+        )
+      }
       // 断开 = 取消活会话 + 烧掉实例 config 目录（token 只活在里面）
       // + 清掉该实例的凭据键（无键时为 no-op）。
       getFeishuConnectorDriver().removeInstanceHome(triple.accountId, triple.productSpaceId)
@@ -762,6 +1013,7 @@ function startFeishuSession(
   deps: ConnectorHandlerDeps,
   accountId: string,
   productSpaceId: string,
+  extraHooks: Record<string, unknown> = {},
 ): FeishuConnectSession {
   const session = getFeishuConnectorDriver().startConnect(accountId, productSpaceId, {
     onVerificationUrl: (url) => {
@@ -772,6 +1024,7 @@ function startFeishuSession(
       if (typeof wm?.openConnectorAuthWindow === 'function') wm.openConnectorAuthWindow(url, 'feishu')
       else wm?.openExternalUrl(url, 'connector-feishu')
     },
+    ...(extraHooks as Record<string, never>),
   })
   pendingFeishuSessions.set(`${accountId}::${productSpaceId}::feishu`, session)
   writeDiagEvent({ event: 'connector_connect_started', connector: 'feishu' })
@@ -781,23 +1034,35 @@ function startFeishuSession(
 function wireFeishuOutcome(
   deps: ConnectorHandlerDeps,
   server: RpcServer,
+  workspaceId: string,
   accountId: string,
   productSpaceId: string,
   session: FeishuConnectSession,
 ): void {
+  const orchestrator = getFeishuChannelOrchestrator()
   void session.done
-    .then((outcome) => {
+    .then(async (outcome) => {
       if (outcome.outcome === 'connected') {
-        try {
-          const instances = upsertConnectorInstance(accountId, productSpaceId, {
-            connectorId: 'feishu',
-            status: 'connected',
-            connectedAt: new Date().toISOString(),
-          })
-          pushInstancesChanged(server, accountId, productSpaceId, instances)
-        } catch {
-          // The scope store vanished mid-connect (sandbox/tests) — the next
-          // GET re-syncs the renderer to the real state.
+        if (orchestrator.wantsMessagingStage()) {
+          // POO-513 U7: the row merge + channel adoption + welcome + push
+          // are the orchestrator's (its onChannelState('ready') already
+          // stamped messaging during the session).
+          await orchestrator.handleFeishuConnected(workspaceId, {
+            accountId,
+            productSpaceId,
+          }, outcome)
+        } else {
+          try {
+            const instances = upsertConnectorInstance(accountId, productSpaceId, {
+              connectorId: 'feishu',
+              status: 'connected',
+              connectedAt: new Date().toISOString(),
+            })
+            pushInstancesChanged(server, accountId, productSpaceId, instances)
+          } catch {
+            // The scope store vanished mid-connect (sandbox/tests) — the next
+            // GET re-syncs the renderer to the real state.
+          }
         }
         writeDiagEvent({ event: 'connector_connect_finished', connector: 'feishu', ok: true, durationMs: outcome.durationMs })
         return
@@ -806,6 +1071,10 @@ function wireFeishuOutcome(
         // The disconnect owns the row/push AND the instance-home burn —
         // nothing to add here.
         return
+      }
+      // POO-513 U7 (易错清单): a started channel stops BEFORE the burn.
+      if (orchestrator.wantsMessagingStage()) {
+        await orchestrator.failFeishuChannel({ accountId, productSpaceId })
       }
       try {
         const instances = removeConnectorInstance(accountId, productSpaceId, 'feishu')
