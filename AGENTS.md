@@ -13,7 +13,7 @@ Polo AI 桌面客户端（Electron）的 monorepo。安装与启动见 `README.m
 | 定方案、落代码级计划 | 下方「按改动范围阅读」里对应目录的 `AGENTS.md` |
 | 拆活派工：子代理/实现工人、并行波次、接手中断 | `.agents/skills/polo-ai-client-orchestration/SKILL.md` |
 | 实现：改界面、加页面、动样式或组件 | `.agents/skills/polo-ai-client-design-system/SKILL.md`，并核对适用范围与来源绑定 |
-| 改跨仓契约、API 语义、工具描述、错误码 | `.agents/skills/polo-ai-client-contract/SKILL.md` |
+| 改跨仓契约、API 语义、工具描述与 skill 包文本、错误码 | `.agents/skills/polo-ai-client-contract/SKILL.md` |
 | 自检：跑测试、判断该跑多少 | `.agents/skills/polo-ai-client-test-gates/SKILL.md` |
 | 审查 diff、按审查意见修、裁决评审分歧、把关合并 | `.agents/skills/polo-ai-client-review/SKILL.md` |
 | 验收（发布前后）：起验收实例、取验收账号、跑 E2E | `.agents/skills/polo-ai-client-acceptance-facts/SKILL.md` |
