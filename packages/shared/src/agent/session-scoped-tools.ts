@@ -261,7 +261,7 @@ export function deriveSessionAllowProjectAutomations(
   return explicit ?? sessionAllowsProjectAutomations(sessionId);
 }
 
-  /** Everything the session tools cache key is built from. */
+/** Everything the session tools cache key is built from. */
 export interface SessionScopedToolsCacheKeyParts {
   sessionId: string;
   sessionPath: string;

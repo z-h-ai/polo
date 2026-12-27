@@ -1792,7 +1792,7 @@ export class PiAgent extends BaseAgent {
     if (!ruiDrifted && !guiDrifted && !gapDrifted && !goalDrifted && !pctxDrifted && !cntDrifted && !pfwDrifted && !fileEditDrifted && !includeLoadToolsDrifted && !includeUseToolDrifted && !paDrifted && !delegateDrifted && !chatFileDrifted && !planModeRequestDrifted) {
       return;
     }
-    this.debug(`session tool visibility changed (allowRequestUserInput=${this.allowRequestUserInput}, allowRenderUi=${this.allowRenderUi}, allowGenerateApp=${this.allowGenerateApp}, allowGoalUpdate=${this.allowGoalUpdate}, allowProjectContext=${this.allowProjectContext}, allowProjectAutomations=${sessionAllowsProjectAutomations(this.config.session?.id || '')}, includeLoadToolsDrifted=${includeLoadToolsDrifted}, includeUseToolDrifted=${includeUseToolDrifted}, delegateDrifted=${delegateDrifted}) — re-registering session tools`);
+    this.debug(`session tool visibility changed (allowRequestUserInput=${this.allowRequestUserInput}, allowRenderUi=${this.allowRenderUi}, allowGenerateApp=${this.allowGenerateApp}, allowGoalUpdate=${this.allowGoalUpdate}, allowProjectContext=${this.allowProjectContext}, allowProjectAutomations=${sessionAllowsProjectAutomations(this.config.session?.id || '')}, includeLoadToolsDrifted=${includeLoadToolsDrifted}, includeUseToolDrifted=${includeUseToolDrifted}, delegateDrifted=${delegateDrifted}, chatFileDrifted=${chatFileDrifted}, planModeRequestDrifted=${planModeRequestDrifted}) — re-registering session tools`);
     this.sendSessionToolRegistration();
   }
 

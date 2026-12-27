@@ -16446,7 +16446,11 @@ export class SessionManager implements ISessionManager {
         invocationSource,
         hidden: managed.hidden,
         isMini: managed.systemPromptPreset === 'mini',
-        planBackendSupported: planModeSupportedForSession(managed),
+        // POO-566 review P2: planModeSupportedForSession probes the workspace
+        // config synchronously — run it only for desktop turns, the only
+        // source the U8 matrix can pass. Any other source short-circuits to
+        // false without the read (the fold returns false for it either way).
+        planBackendSupported: invocationSource === 'desktop' ? planModeSupportedForSession(managed) : false,
       })
       if (agent.allowPlanModeRequest !== allowPlanModeRequestNow) {
         agent.allowPlanModeRequest = allowPlanModeRequestNow
@@ -19472,7 +19476,9 @@ export class SessionManager implements ISessionManager {
         invocationSource,
         hidden: managed.hidden,
         isMini: managed.systemPromptPreset === 'mini',
-        planBackendSupported: planModeSupportedForSession(managed),
+        // POO-566 review P2: same source guard as the new-generation site —
+        // the sync workspace-config probe runs for desktop turns only.
+        planBackendSupported: invocationSource === 'desktop' ? planModeSupportedForSession(managed) : false,
       })
       if (managed.agent.allowPlanModeRequest !== allowPlanModeRequest) {
         managed.agent.allowPlanModeRequest = allowPlanModeRequest
@@ -22779,15 +22785,18 @@ export class SessionManager implements ISessionManager {
     managed: ManagedSession,
     request: PlanModeRequestPayload,
   ): Promise<PlanModeRequestOutcome> {
-    // Review P2-2: NARROWED to the desktop-only matrix (desktop × not hidden
-    // × not mini — computeLocalFolderAskingEligibility's shape). The plan
-    // review eligibility is deliberately NOT reused: a review-capable
-    // Telegram/Lark turn can render the approval card, but it has NO capsule
-    // renderer, so a plan-mode request there could only sit out the wait
-    // window and end in the timeout interrupt — declined instead.
-    const eligible = managed.activeTurnSource === 'desktop'
-      && managed.hidden !== true
-      && managed.systemPromptPreset !== 'mini'
+    // Review P2-2 (POO-566): NARROWED to the desktop-only matrix, now via the
+    // same pure function the per-turn tool visibility uses so the host gate
+    // and the visibility verdict cannot drift. The plan review eligibility is
+    // deliberately NOT reused: a review-capable Telegram/Lark turn can render
+    // the approval card, but it has NO capsule renderer, so a plan-mode
+    // request there could only sit out the wait window and end in the timeout
+    // interrupt — declined instead.
+    const eligible = computePlanModeRequestEligibility(
+      managed.activeTurnSource,
+      managed.hidden,
+      managed.systemPromptPreset === 'mini',
+    )
     if (!eligible) {
       sessionLog.info(`Plan mode request declined for session ${managed.id}: the active turn is not desktop-eligible`)
       return { outcome: 'declined' }

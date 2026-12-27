@@ -108,6 +108,11 @@ describe('mode block reasons — zh-Hans localization', () => {
     expect(result.allowed).toBe(false);
     if (!result.allowed) {
       expect(result.reason).toContain('模式下无法修改文件');
+      // POO-566 review P2: the {{mode}} VALUE substitution renders the plan
+      // display name — zh-Hans reads 计划模式, never the mixed-script
+      // 「Plan 模式」.
+      expect(result.reason).toContain('计划模式');
+      expect(result.reason).not.toContain('Plan 模式');
       expect(result.reason).toContain(SAFE_MODE_CONFIG.shortcutHint);
       expect(result.reason).not.toContain('mode.blockReason.');
       expect(result.reason).not.toMatch(/File modifications are blocked/);
@@ -166,8 +171,10 @@ describe('mode block reasons — all templates resolve in every locale', () => {
       for (const key of keys) {
         const value = t(key, { mode: 'X', shortcut: 'S', tool: 'T', method: 'M', path: 'P' });
         expect(value).not.toBe(key);
-        // Every locale must keep the actionable "how to switch" element.
-        expect(value).toContain('S');
+        // Every locale must keep the actionable "how to switch" element: the
+        // shortcut renders inside its brackets (parens / full-width parens).
+        // A bare toContain('S') was vacuous — SubmitPlan already contains S.
+        expect(value).toMatch(/[(（]S[)）]/);
         // POO-566 D8: the rejection guides toward submitting the plan first
         // (交计划或请用户关计划开关) — the SubmitPlan pointer exists in every
         // locale.

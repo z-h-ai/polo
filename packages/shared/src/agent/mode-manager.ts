@@ -2302,31 +2302,31 @@ export function shouldAllowToolInMode(
       const input = toolInput as Record<string, unknown> | null;
       const method = (input?.method as string) || 'GET';
       const path = input?.path as string | undefined;
-    if (isApiCallAllowedWithConfig(method, path, config)) {
+      if (isApiCallAllowedWithConfig(method, path, config)) {
+        return { allowed: true };
+      }
+      return {
+        allowed: false,
+        reason: localizedBlockReason(
+          'mode.blockReason.apiCall',
+          'API {{method}} {{path}} is blocked in {{mode}} mode. Submit your plan via SubmitPlan for approval, or turn off {{mode}} mode ({{shortcut}}) to make changes.',
+          { method, path: path ?? '', mode: config.displayName, shortcut: config.shortcutHint },
+        )
+      };
+    }
+
+    if (isReadOnlyMcpToolWithConfig(toolName, config)) {
       return { allowed: true };
     }
     return {
       allowed: false,
       reason: localizedBlockReason(
-        'mode.blockReason.apiCall',
-        'API {{method}} {{path}} is blocked in {{mode}} mode. Submit your plan via SubmitPlan for approval, or turn off {{mode}} mode ({{shortcut}}) to make changes.',
-        { method, path: path ?? '', mode: config.displayName, shortcut: config.shortcutHint },
+        'mode.blockReason.mcpWrite',
+        'MCP write operations are blocked in {{mode}} mode. Submit your plan via SubmitPlan for approval, or turn off {{mode}} mode ({{shortcut}}) to make changes.',
+        { mode: config.displayName, shortcut: config.shortcutHint },
       )
     };
   }
-
-  if (isReadOnlyMcpToolWithConfig(toolName, config)) {
-    return { allowed: true };
-  }
-  return {
-    allowed: false,
-    reason: localizedBlockReason(
-      'mode.blockReason.mcpWrite',
-      'MCP write operations are blocked in {{mode}} mode. Submit your plan via SubmitPlan for approval, or turn off {{mode}} mode ({{shortcut}}) to make changes.',
-      { mode: config.displayName, shortcut: config.shortcutHint },
-    )
-  };
-}
 
   // Handle API tools - allow GET, block mutations unless endpoint is whitelisted
   if (toolName.startsWith('api_')) {
@@ -2373,7 +2373,11 @@ function localizedBlockReason(key: string, fallback: string, params: Record<stri
   let translated: unknown
   try {
     const localizedParams = { ...params }
-    if (typeof localizedParams.mode === 'string' && localizedParams.mode) {
+    // POO-566 review P2: the {{mode}} VALUE substitution is scoped to the plan
+    // overlay's display name (READ_ONLY_MODE_LABEL). Any other mode name must
+    // pass through untouched — mode.planDisplayName is not a generic mode-name
+    // dictionary.
+    if (localizedParams.mode === READ_ONLY_MODE_LABEL) {
       const localizedMode = i18n.t('mode.planDisplayName', { defaultValue: localizedParams.mode })
       if (typeof localizedMode === 'string' && localizedMode.trim() && localizedMode !== 'mode.planDisplayName') {
         localizedParams.mode = localizedMode

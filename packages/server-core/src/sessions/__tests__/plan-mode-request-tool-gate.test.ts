@@ -51,7 +51,7 @@ describe('request_plan_mode registration gate (POO-566 D4)', () => {
   })
 
   /** A managed session with a stub agent, then the private per-turn flag application. */
-  function applyTurn(sessionId: string, invocationSource: 'desktop' | 'automation' | 'messaging' | 'internal', llmConnection: string, overrides: Record<string, unknown> = {}): { agent: Record<string, unknown> } {
+  function applyTurn(sessionId: string, invocationSource: 'desktop' | 'automation' | 'messaging' | 'internal', llmConnection: string, overrides: Record<string, unknown> = {}, turnOptions?: { planReviewCapable?: boolean }): { agent: Record<string, unknown> } {
     const workspace = { id: 'ws_gate', name: 'Gate WS', rootPath: tmpRoot, createdAt: Date.now() }
     const agent: Record<string, unknown> = {
       setCurrentTurnInvocationSource: () => {},
@@ -72,7 +72,7 @@ describe('request_plan_mode registration gate (POO-566 D4)', () => {
     ;(sm as unknown as { sessions: Map<string, unknown> }).sessions.set(sessionId, managed)
     mkdirSync(join(tmpRoot, 'sessions', sessionId), { recursive: true })
     ;(sm as unknown as { applyTurnInvocationSource: (m: unknown, s: string, o?: { planReviewCapable?: boolean }) => void })
-      .applyTurnInvocationSource.call(sm, managed, invocationSource)
+      .applyTurnInvocationSource.call(sm, managed, invocationSource, turnOptions)
     return { agent }
   }
 
@@ -93,7 +93,11 @@ describe('request_plan_mode registration gate (POO-566 D4)', () => {
     const automation = applyTurn('gate-automation', 'automation', 'pi-conn')
     expect(automation.agent.allowPlanModeRequest).toBe(false)
 
-    const messaging = applyTurn('gate-messaging', 'messaging', 'pi-conn', { activeTurnPlanReviewCapable: true })
+    // POO-566 review P2: the review capability rides the turnOptions argument
+    // (applyTurnInvocationSource's third parameter) — the old overrides key
+    // activeTurnPlanReviewCapable was a dead setting createManagedSession
+    // never read.
+    const messaging = applyTurn('gate-messaging', 'messaging', 'pi-conn', {}, { planReviewCapable: true })
     expect(messaging.agent.allowPlanModeRequest).toBe(false)
 
     const internal = applyTurn('gate-internal', 'internal', 'pi-conn')

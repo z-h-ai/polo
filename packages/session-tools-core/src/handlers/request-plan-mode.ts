@@ -11,9 +11,10 @@
  * - `feedback`: the user replied with a message instead of clicking — that
  *   message rides the normal send path and IS the decision; the tool result
  *   only tells the model to follow it.
- * - `timeout`:  the wait window closed; the host already interrupted the
- *   turn for the handoff, so this result never reaches the model (kept for
- *   completeness / direct handler tests).
+ * - `timeout`:  the wait window closed; the host interrupts the turn for the
+ *   handoff, so this result cannot reach the model in the current turn. It
+ *   becomes visible at the head of the new turn after a restart/recovery,
+ *   followed by the continuation message.
  *
  * The VISIBILITY gate lives at registration (allowPlanModeRequest — desktop
  * attended sessions on a plan-capable backend only); a host without the U8
@@ -51,7 +52,7 @@ export const REQUEST_PLAN_MODE_DECLINED_RESULT =
   'The user chose to continue without plan mode. Proceed with the task under the current permission settings.';
 
 export const REQUEST_PLAN_MODE_FEEDBACK_RESULT =
-  'The user answered the plan-mode request with a message instead of a click: their message follows and IS the decision. Follow it — adjust the approach if it comments on the plan; otherwise continue under the current permission settings.';
+  'The user answered the plan-mode request with a message instead of a click: the user\'s message has been queued for the next turn or delivered mid-turn, and it IS the decision. Follow it — if the user agreed in text to enter plan mode, call request_plan_mode again to confirm (a text reply cannot switch the session into plan mode); otherwise continue under the current permission settings.';
 
 export const REQUEST_PLAN_MODE_TIMEOUT_RESULT =
   'Nobody responded to the plan-mode request within the wait window; the turn was interrupted so the user can decide later. Do not continue executing.';
