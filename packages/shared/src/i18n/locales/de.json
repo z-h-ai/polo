@@ -2361,6 +2361,8 @@
   "plan.approved": "Plan genehmigt, bitte ausführen.",
   "plan.executeImmediately": "Den Plan sofort ausführen",
   "plan.mode.unsupportedBackend": "Planmodus wird von dieser Verbindung noch nicht unterstützt.",
+  "plan.request.enteredContinuation": "Der Nutzer hat zugestimmt, zuerst einen Plan zu erstellen und dann auszuführen.",
+  "plan.request.executeContinuation": "Der Nutzer hat entschieden, nicht in den Planmodus zu wechseln und direkt mit den aktuellen Berechtigungen auszuführen.",
   "plan.review.readyNotice": "Plan ist bereit – bitte am Computer bestätigen.",
   "plan.worksForComplex": "Am besten für komplexe, umfangreichere Pläne geeignet",
   "poo205.create.goOrganization": "Zu „{{name}}“ wechseln",

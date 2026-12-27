@@ -2359,6 +2359,8 @@
   "plan.approved": "Plan approved, please execute.",
   "plan.executeImmediately": "Execute the plan immediately",
   "plan.mode.unsupportedBackend": "Plan mode is not supported by this connection yet.",
+  "plan.request.enteredContinuation": "The user agreed to produce a plan first, then execute.",
+  "plan.request.executeContinuation": "The user chose not to enter plan mode and to execute directly under the current permission settings.",
   "plan.review.readyNotice": "Plan is ready — please confirm it on your computer.",
   "plan.worksForComplex": "Works best for complex, longer plans",
   "poo205.create.goOrganization": "Go to “{{name}}”",

@@ -88,6 +88,32 @@ export type { ProjectContextFacade, ProjectContextSearchHit } from './project-co
 export type PlanSubmitToolOutcome = { kind: 'awaiting_review' } | { kind: 'unattended' };
 
 /**
+ * POO-565 U8 (Q22): the payload the (POO-566) request-plan-mode tool hands to
+ * the host callback, and the outcome it gets back. The host owns the ENTIRE
+ * confirmation state machine — persistence, the 60s wait window, the
+ * resolve/timeout branches; the tool only reports the outcome to the model:
+ * - `entered`: the user chose 「先出计划再执行」 — plan mode is ON, the turn
+ *   continues read-only.
+ * - `declined`: the user chose 「直接执行」 (or the entry point is not
+ *   desktop-eligible) — continue under the current permission settings.
+ * - `feedback`: the user replied with a message instead — it rides the normal
+ *   send path and the model must treat it as the user's feedback.
+ * - `timeout`: nobody responded within the window — the host already
+ *   interrupted the turn for the handoff; the result never reaches the model.
+ *
+ * Defined here (structurally stable, dependency-free) — shared re-exports.
+ */
+export interface PlanModeRequestPayload {
+  requestId: string;
+  reason: string;
+}
+export type PlanModeRequestOutcome =
+  | { outcome: 'entered' }
+  | { outcome: 'declined' }
+  | { outcome: 'feedback' }
+  | { outcome: 'timeout' };
+
+/**
  * Callbacks for session tool operations. Claude resolves them through the
  * in-process callback registry; Pi resolves them through its host-side
  * SessionToolContext.
@@ -101,6 +127,16 @@ export interface SessionToolCallbacks {
    * instead of the waiting text; void/absent = `awaiting_review`.
    */
   onPlanSubmitted(planPath: string): PlanSubmitToolOutcome | void | Promise<PlanSubmitToolOutcome | void>;
+
+  /**
+   * POO-565 U8 (Q22): called when the agent asks to enter plan mode
+   * (POO-566 registers the requesting tool; this card owns the host state
+   * machine behind the callback). The handler awaits the resolution — the
+   * 60s window, a user action, or a timeout — and the outcome decides the
+   * tool result. Optional — hosts without the confirmation state machine
+   * leave it undefined and the tool fails closed.
+   */
+  onPlanModeRequested?(request: PlanModeRequestPayload): PlanModeRequestOutcome | Promise<PlanModeRequestOutcome>;
 
   /**
    * Called when authentication is requested.

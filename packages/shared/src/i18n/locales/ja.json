@@ -2361,6 +2361,8 @@
   "plan.approved": "プランが承認されました。実行してください。",
   "plan.executeImmediately": "プランをすぐに実行",
   "plan.mode.unsupportedBackend": "この接続方式ではまだプランモードを利用できません。",
+  "plan.request.enteredContinuation": "ユーザーはまず計画を作成してから実行することに同意しました。",
+  "plan.request.executeContinuation": "ユーザーはプランモードに入らず、現在の権限設定のまま直接実行することを選びました。",
   "plan.review.readyNotice": "プランが準備できました。パソコンで確認してください。",
   "plan.worksForComplex": "複雑で長いプランに最適",
   "poo205.create.goOrganization": "「{{name}}」へ移動",

@@ -2361,6 +2361,8 @@
   "plan.approved": "Plan aprobado, por favor ejecútalo.",
   "plan.executeImmediately": "Ejecutar el plan de inmediato",
   "plan.mode.unsupportedBackend": "El modo de plan aún no es compatible con esta conexión.",
+  "plan.request.enteredContinuation": "El usuario aceptó primero elaborar un plan y luego ejecutar.",
+  "plan.request.executeContinuation": "El usuario eligió no entrar en el modo de plan y ejecutar directamente con la configuración de permisos actual.",
   "plan.review.readyNotice": "El plan está listo: confírmalo en tu computadora.",
   "plan.worksForComplex": "Ideal para planes complejos o largos",
   "poo205.create.goOrganization": "Ir a «{{name}}»",

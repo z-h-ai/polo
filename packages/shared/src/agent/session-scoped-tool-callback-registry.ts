@@ -44,6 +44,13 @@ export interface SessionScopedToolCallbacks {
   onPlanSubmitted?: (planPath: string) => import('@polo-ai/session-tools-core').PlanSubmitToolOutcome | void | Promise<import('@polo-ai/session-tools-core').PlanSubmitToolOutcome | void>;
 
   /**
+   * POO-565 U8 (Q22): the plan-mode confirmation callback — the POO-566
+   * request-plan-mode tool awaits the host's resolution (user action or the
+   * 60s window). Wired by SessionManager guard-wrapped like onPlanSubmitted.
+   */
+  onPlanModeRequested?: (request: import('@polo-ai/session-tools-core').PlanModeRequestPayload) => Promise<import('@polo-ai/session-tools-core').PlanModeRequestOutcome>;
+
+  /**
    * Called when authentication is requested via OAuth/credential tools.
    * The auth UI should be shown and execution paused.
    */

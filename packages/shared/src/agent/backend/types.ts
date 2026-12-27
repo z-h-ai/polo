@@ -135,6 +135,16 @@ export type PlanSubmitOutcome = { kind: 'awaiting_review' } | { kind: 'unattende
 export type PlanCallback = (planPath: string) => Promise<PlanSubmitOutcome | void> | PlanSubmitOutcome | void;
 
 /**
+ * POO-565 U8 (Q22): plan-mode confirmation state machine outcome — canonical
+ * definition lives in @polo-ai/session-tools-core (the POO-566 tool and the
+ * host callback both speak it); re-exported here for the agent surface.
+ */
+export type {
+  PlanModeRequestPayload,
+  PlanModeRequestOutcome,
+} from '@polo-ai/session-tools-core';
+
+/**
  * Auth request callback signature.
  * Called when a source requires authentication.
  */
@@ -867,6 +877,15 @@ export interface AgentBackend {
 
   /** Called when agent submits a plan */
   onPlanSubmitted: PlanCallback | null;
+
+  /**
+   * POO-565 U8 (Q22): the plan-mode confirmation state machine callback —
+   * set by the facade after construction; the POO-566 tool reaches it through
+   * the session callback registry forwarding.
+   */
+  onPlanModeRequested:
+    | ((request: import('@polo-ai/session-tools-core').PlanModeRequestPayload) => Promise<import('@polo-ai/session-tools-core').PlanModeRequestOutcome>)
+    | null;
 
   /** Called when a source requires authentication */
   onAuthRequest: AuthCallback | null;

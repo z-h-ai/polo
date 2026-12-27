@@ -302,6 +302,13 @@ export abstract class BaseAgent implements AgentBackend {
   // ============================================================
   onPermissionRequest: PermissionCallback | null = null;
   onPlanSubmitted: PlanCallback | null = null;
+  /**
+   * POO-565 U8 (Q22): the plan-mode confirmation state machine. The POO-566
+   * "request plan mode" tool awaits the host's resolution (user action or the
+   * 60s window) through this callback; the SessionManager wires it
+   * guard-wrapped like onPlanSubmitted.
+   */
+  onPlanModeRequested: ((request: import('@polo-ai/session-tools-core').PlanModeRequestPayload) => Promise<import('@polo-ai/session-tools-core').PlanModeRequestOutcome>) | null = null;
   onAuthRequest: AuthCallback | null = null;
   /**
    * Question request callback. `generationAtRequest` is the processing

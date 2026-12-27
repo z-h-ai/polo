@@ -47,6 +47,9 @@ const LOCAL_CALLBACKS = new Set([
   'agent.onPermissionModeChange', 'agent.onPlanSubmitted', 'agent.onAuthRequest',
   'agent.onQuestionRequested', 'agent.onAppDecisionRequested', 'getTurnGeneration', 'getProjectContext', 'queryFn',
   'onPlanSubmitted', 'onAuthRequest', 'onQuestionRequested', 'onAppDecisionRequested',
+  // POO-565 U8: the plan-mode confirmation state machine is host-owned and
+  // desktop-eligibility-gated (unattended entries decline without a record).
+  'agent.onPlanModeRequested', 'onPlanModeRequested',
 ])
 
 function freezeTree<T>(value: T): T {

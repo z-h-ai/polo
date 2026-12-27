@@ -3322,6 +3322,13 @@ export class PiAgent extends BaseAgent {
         // POO-565 U5: forward the outcome — the SubmitPlan handler awaits it.
         return this.onPlanSubmitted?.(planPath);
       },
+      // POO-565 U8 (Q22): forward the plan-mode confirmation to the host
+      // state machine (the POO-566 tool awaits its resolution through this).
+      onPlanModeRequested: async (request) => {
+        this.onDebug?.(`[PiAgent] onPlanModeRequested received: ${request.reason}`);
+        if (!this.onPlanModeRequested) return { outcome: 'declined' as const };
+        return await this.onPlanModeRequested(request);
+      },
       onAuthRequest: (request: unknown) => {
         this.onAuthRequest?.(request as any);
       },
@@ -4544,6 +4551,12 @@ export class PiAgent extends BaseAgent {
         sessionId,
         {
           onPlanSubmitted: (planPath) => this.onPlanSubmitted?.(planPath), // POO-565 U5: outcome forwarded
+          // POO-565 U8 (Q22): the per-turn merge forwards the confirmation
+          // callback into the registry so the POO-566 tool can reach it.
+          onPlanModeRequested: async (request) => {
+            if (!this.onPlanModeRequested) return { outcome: 'declined' as const };
+            return await this.onPlanModeRequested(request);
+          },
           onAuthRequest: (request) => this.onAuthRequest?.(request),
           onQuestionRequested: (questions) => this.onQuestionRequested?.(questions, generationAtRegistration),
           // POO-331 S3: the per-turn merge carries the SAME generation capture

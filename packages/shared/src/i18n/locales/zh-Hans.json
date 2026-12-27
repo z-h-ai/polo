@@ -2361,6 +2361,8 @@
   "plan.approved": "计划已批准，请执行。",
   "plan.executeImmediately": "立即执行计划",
   "plan.mode.unsupportedBackend": "当前连接方式暂不支持计划模式",
+  "plan.request.enteredContinuation": "用户已同意先出计划再执行。",
+  "plan.request.executeContinuation": "用户选择不进计划，按当前权限设置直接执行。",
   "plan.review.readyNotice": "计划已就绪，请在电脑确认",
   "plan.worksForComplex": "适用于复杂或较长的计划",
   "poo205.create.goOrganization": "前往「{{name}}」",

@@ -834,6 +834,7 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
     'setPermissionMode',
     'setPlanMode',
     'resolvePlanReview',
+    'resolvePlanModeRequest',
     'setThinkingLevel',
     'updateWorkingDirectory',
     'setSources',
@@ -995,6 +996,10 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
             ? { action: 'revise', planPath: command.planPath, feedback: typeof command.feedback === 'string' ? command.feedback : '' }
             : { action: command.action, planPath: command.planPath },
         )
+      case 'resolvePlanModeRequest':
+        // POO-565 U8 (Q22): the capsule click — window-open settles in place,
+        // window-closed (restart recovery) starts the continuation turn.
+        return sessionManager.resolvePlanModeRequest(sessionId, command.requestId, command.action)
       case 'setThinkingLevel':
         // Validate thinking level before passing to session manager
         if (!isValidThinkingLevel(command.level)) {

@@ -146,6 +146,8 @@ export interface ISessionManager {
   setSessionPlanMode(sessionId: string, value: boolean): void
   /** POO-565 U4: resolve the pending plan review (accept / revise / discard). */
   resolvePlanReview(sessionId: string, action: { action: 'accept'; planPath: string } | { action: 'revise'; planPath: string; feedback: string } | { action: 'discard'; planPath: string }): Promise<void>
+  /** POO-565 U8 (Q22): resolve the pending plan-mode confirmation (capsule click). */
+  resolvePlanModeRequest(sessionId: string, requestId: string, action: 'enter' | 'execute'): Promise<void>
   setSessionThinkingLevel(sessionId: string, level: ThinkingLevel): void
   /**
    * POO-435: re-resolve the effective thinking level of sessions without a

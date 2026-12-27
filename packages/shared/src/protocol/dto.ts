@@ -434,6 +434,10 @@ export type SessionEvent =
   | { type: 'plan_mode_changed'; sessionId: string; planMode: boolean; changedBy?: PermissionModeState['changedBy']; changedAt?: string; modeVersion?: number }
   /** POO-565 U7 (Q20): the plan overlay was refused because the session's backend cannot host it (this release limits the new chain to the Pi backend). */
   | { type: 'plan_mode_unsupported'; sessionId: string; reason: 'backend_unsupported' }
+  /** POO-565 U8 (Q22): the model asked to enter plan mode — the confirmation capsule should render. */
+  | { type: 'plan_mode_request'; sessionId: string; request: { requestId: string; reason: string } }
+  /** POO-565 U8 (Q22): the confirmation settled — `timeout` keeps the record (the capsule revives after a restart). */
+  | { type: 'plan_mode_request_resolved'; sessionId: string; requestId: string; action: 'enter' | 'execute' | 'feedback' | 'timeout' }
   /** POO-565 U4/U5: review = 'awaiting_review' (default) or 'unattended' (nobody can review). */
   | { type: 'plan_submitted'; sessionId: string; message: Message; review?: 'awaiting_review' | 'unattended' }
   /** POO-565 U4: the plan review reached one of the three exits. `supersededMessageId` (revise only) pins the OLD plan message so the renderer marks by id, not planPath. */
@@ -701,6 +705,8 @@ export type SessionCommand =
   | { type: 'setPlanMode'; value: boolean }
   /** POO-565 U4: resolve the pending plan review through one of the three exits. */
   | { type: 'resolvePlanReview'; action: 'accept' | 'revise' | 'discard'; planPath: string; feedback?: string }
+  /** POO-565 U8 (Q22): resolve the pending plan-mode confirmation (capsule click). `feedback` never rides this command — a user message IS the feedback and takes the normal send path. */
+  | { type: 'resolvePlanModeRequest'; requestId: string; action: 'enter' | 'execute' }
   | { type: 'setThinkingLevel'; level: ThinkingLevel }
   | { type: 'updateWorkingDirectory'; dir: string }
   | { type: 'setSources'; sourceSlugs: string[] }

@@ -73,7 +73,7 @@ export const SESSION_PERSISTENT_FIELDS = [
   // POO-467 notification center: latest fresh event + 等你处理 state
   'lastFresh', 'needsAttention', 'needsKind', 'needsSummary',
   // Config
-  'enabledSourceSlugs', 'permissionMode', 'previousPermissionMode', 'planMode', 'pendingPlanReview', 'workingDirectory',
+  'enabledSourceSlugs', 'permissionMode', 'previousPermissionMode', 'planMode', 'pendingPlanReview', 'pendingPlanModeRequest', 'workingDirectory',
   // Model/Connection
   'model', 'llmConnection', 'connectionLocked', 'thinkingLevel',
   // POO-435 (review M1): the thinking level's origin, persisted so a hydrated
@@ -260,6 +260,8 @@ export interface SessionConfig {
   previousPermissionMode?: PermissionMode;
   /** POO-565 U4: a submitted plan awaiting review (accept / revise / discard). */
   pendingPlanReview?: { planPath: string; planMessageId: string; submittedAt: number };
+  /** POO-565 U8 (Q22): a plan-mode confirmation request awaiting the user's capsule action. Persisted so the capsule revives after a restart (the timeout branch keeps it). */
+  pendingPlanModeRequest?: { requestId: string; reason: string; createdAt: number };
   /** User-controlled session status - determines inbox vs completed */
   sessionStatus?: SessionStatus;
   /** Labels applied to this session (bare IDs or "id::value" entries) */
@@ -475,6 +477,8 @@ export interface SessionHeader {
   previousPermissionMode?: PermissionMode;
   /** POO-565 U4: a submitted plan awaiting review (accept / revise / discard). */
   pendingPlanReview?: { planPath: string; planMessageId: string; submittedAt: number };
+  /** POO-565 U8 (Q22): a plan-mode confirmation request awaiting the user's capsule action. Persisted so the capsule revives after a restart (the timeout branch keeps it). */
+  pendingPlanModeRequest?: { requestId: string; reason: string; createdAt: number };
   /** User-controlled session status - determines inbox vs completed */
   sessionStatus?: SessionStatus;
   /** Labels applied to this session (bare IDs or "id::value" entries) */
@@ -637,6 +641,8 @@ export interface SessionMetadata {
   previousPermissionMode?: PermissionMode;
   /** POO-565 U4: a submitted plan awaiting review (accept / revise / discard). */
   pendingPlanReview?: { planPath: string; planMessageId: string; submittedAt: number };
+  /** POO-565 U8 (Q22): a plan-mode confirmation request awaiting the user's capsule action. Persisted so the capsule revives after a restart (the timeout branch keeps it). */
+  pendingPlanModeRequest?: { requestId: string; reason: string; createdAt: number };
   /** Number of plan files for this session */
   planCount?: number;
   /** Shared viewer URL (if shared via viewer) */

@@ -32,6 +32,9 @@ export enum AbortReason {
   /** Agent requested structured user input (request_user_input) */
   QuestionRequested = 'question_requested',
 
+  /** POO-565 U8: the plan-mode request timed out — turn hands off to the user */
+  PlanModeRequested = 'plan_mode_requested',
+
   /** New message sent while processing (silent redirect) */
   Redirect = 'redirect',
 

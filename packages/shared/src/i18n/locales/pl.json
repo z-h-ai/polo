@@ -2373,6 +2373,8 @@
   "plan.approved": "Plan zatwierdzony, wykonaj.",
   "plan.executeImmediately": "Wykonaj plan natychmiast",
   "plan.mode.unsupportedBackend": "Tryb planu nie jest jeszcze obsługiwany dla tego połączenia.",
+  "plan.request.enteredContinuation": "Użytkownik zgodził się najpierw przygotować plan, a potem wykonać.",
+  "plan.request.executeContinuation": "Użytkownik wybrał rezygnację z trybu planu i bezpośrednie wykonanie przy bieżących ustawieniach uprawnień.",
   "plan.review.readyNotice": "Plan jest gotowy — potwierdź go na komputerze.",
   "plan.worksForComplex": "Najlepiej sprawdza się przy złożonych, dłuższych planach",
   "poo205.create.goOrganization": "Przejdź do „{{name}}”",

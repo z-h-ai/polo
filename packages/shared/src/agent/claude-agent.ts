@@ -1055,6 +1055,12 @@ export class ClaudeAgent extends BaseAgent {
         // POO-565 U5: forward the outcome — the SubmitPlan handler awaits it.
         return this.onPlanSubmitted?.(planPath);
       },
+      // POO-565 U8 (Q22): forward the plan-mode confirmation to the host.
+      onPlanModeRequested: async (request) => {
+        this.onDebug?.(`[ClaudeAgent] onPlanModeRequested received: ${request.reason}`);
+        if (!this.onPlanModeRequested) return { outcome: 'declined' as const };
+        return await this.onPlanModeRequested(request);
+      },
       onAuthRequest: (request) => {
         this.onDebug?.(`[ClaudeAgent] onAuthRequest received: ${request.sourceSlug} (type: ${request.type})`);
         this.onAuthRequest?.(request);

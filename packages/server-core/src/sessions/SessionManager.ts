@@ -614,6 +614,7 @@ import { GOAL_UPDATE_TOOL_NAME, parseGoalUpdateReportPayload, type GoalUpdateRep
 // session-side callback answers in this vocabulary; the registry leg
 // forwards the same type through IMessagingGatewayRegistry).
 import type { ChatFileSendResult } from '@polo-ai/session-tools-core'
+import type { PlanModeRequestOutcome, PlanModeRequestPayload } from '@polo-ai/session-tools-core'
 import type { GoalProjection, GoalRecord } from '@polo-ai/shared/protocol'
 import { isGoalRunning, isGoalTerminal } from '@polo-ai/shared/protocol'
 
@@ -1397,6 +1398,8 @@ interface ManagedSession {
   planMode?: boolean
   /** POO-565 U4: a submitted plan awaiting review (persisted on the header). */
   pendingPlanReview?: { planPath: string; planMessageId: string; submittedAt: number }
+  /** POO-565 U8 (Q22): a plan-mode confirmation request awaiting the user's capsule action (persisted on the header; the timeout branch keeps it). */
+  pendingPlanModeRequest?: { requestId: string; reason: string; createdAt: number }
   /** Centralized MCP client pool for this session's source connections */
   mcpPool?: McpClientPool
   /** HTTP MCP server exposing pool tools to external SDK subprocesses */
@@ -2176,6 +2179,28 @@ export function applyClaudeLegacySafeAdjudication(managed: PlanBackendSessionSli
   sessionLog.info('[poo565-u7] adjudication A: a stored legacy "safe" on a Claude-backend session loads as ask + plan OFF (no half support)', {
     sessionId: managed.id,
   })
+}
+
+// ============================================================
+// POO-565 U8 (Q22): the plan-mode confirmation state machine (host side)
+// ============================================================
+
+/**
+ * The user-response wait window for a plan-mode request (Q22 branch ④):
+ * no action within the window interrupts the turn for the handoff and the
+ * persisted record revives the capsule after a restart.
+ */
+export const PLAN_MODE_REQUEST_WAIT_MS = 60_000
+
+/** The session slice the plan-mode request state machine touches. */
+export interface PlanModeRequestSessionSlice {
+  id: string
+  workspace: { id?: string }
+  activeTurnSource?: InvocationSource
+  hidden?: boolean
+  systemPromptPreset?: string
+  activeTurnPlanReviewCapable?: boolean
+  pendingPlanModeRequest?: { requestId: string; reason: string; createdAt: number }
 }
 
 /**
@@ -7075,6 +7100,20 @@ export class SessionManager implements ISessionManager {
     }, { changedBy: 'restore' })
 
     this.sessions.set(meta.id, managed)
+
+    // POO-565 U8 (Q22) branch ④: a persisted plan-mode request revives its
+    // capsule after a restart — re-broadcast so the renderer can render it
+    // clickable again (the record stays until the user acts).
+    if (managed.pendingPlanModeRequest) {
+      this.sendEvent({
+        type: 'plan_mode_request',
+        sessionId: managed.id,
+        request: {
+          requestId: managed.pendingPlanModeRequest.requestId,
+          reason: managed.pendingPlanModeRequest.reason,
+        },
+      }, managed.workspace.id)
+    }
 
     // POO-134 cold-start recovery: a Goal found running/verifying after a
     // restart becomes paused/restart_required — the crash-to-restart gap
@@ -12065,6 +12104,14 @@ export class SessionManager implements ISessionManager {
         return await handlePlanSubmitted(this.planReviewHost(), managed, planPath, { reviewEligible })
       })
 
+      // POO-565 U8 (Q22): the plan-mode confirmation state machine — the
+      // POO-566 request-plan-mode tool awaits the resolution through this.
+      // Registered for every backend; the host callback itself gates the
+      // desktop eligibility and the U7 backend support.
+      managed.agent.onPlanModeRequested = this.guardManagedCallback(managed, 'agent.onPlanModeRequested', async (request) => {
+        return await this.handlePlanModeRequested(managed, request)
+      })
+
       // Wire up onAuthRequest to add auth message to conversation and pause execution
       // R38-2: registered through the authoritative guard inventory.
       managed.agent.onAuthRequest = this.guardManagedCallback(managed, 'agent.onAuthRequest', (request) => {
@@ -15411,6 +15458,11 @@ export class SessionManager implements ISessionManager {
       sessionLog.info(`sendMessage: session ${sessionId} is being deleted — the send converges silently (nothing persisted)`)
       return
     }
+    // POO-565 U8 (Q22) branch ③: a new user message IS the feedback — a
+    // waiting plan-mode confirmation is released and the capsule collapses
+    // BEFORE the turn machinery; the message continues through the normal
+    // path below (steer/queue/new turn), never lost.
+    this.releasePlanModeRequestForFeedback(managed)
     this.setLastMessageClientId(sessionId, rpcContext?.callerClientId)
 
     // Every entry that can push a session into processing must have the
@@ -22548,6 +22600,211 @@ export class SessionManager implements ISessionManager {
     }, managed.workspace.id)
     this.persistSession(managed)
     return { ok: true }
+  }
+
+  // ============================================
+  // POO-565 U8 (Q22): the plan-mode confirmation state machine
+  // ============================================
+
+  /**
+   * The in-window waiters keyed by requestId. A capsule resolution (or a new
+   * user message = feedback) releases the awaiting tool callback; the timer
+   * branch (inside handlePlanModeRequested) owns the timeout.
+   */
+  private planModeRequestWaiters = new Map<string, { resolve: (outcome: PlanModeRequestOutcome) => void }>()
+
+  /**
+   * The live wait-window length. Defaults to PLAN_MODE_REQUEST_WAIT_MS; the
+   * unit tests shorten it to drive the timeout branch without real seconds.
+   */
+  private planModeRequestWaitMs: number = PLAN_MODE_REQUEST_WAIT_MS
+
+  /**
+   * POO-565 U8 (Q22): the HOST side of the plan-mode confirmation. The POO-566
+   * request-plan-mode tool awaits this through the agent callback. The state
+   * machine:
+   * 1. Non-desktop-eligible entries (and unsupported backends) decline
+   *    WITHOUT a record — the confirmation capsule is desktop-only.
+   * 2. Otherwise: persist the record, broadcast `plan_mode_request`, and wait
+   *    up to PLAN_MODE_REQUEST_WAIT_MS. A resolution returns the outcome with
+   *    the turn NEVER interrupted.
+   * 3. Timeout: the record STAYS persisted (the capsule revives after a
+   *    restart), the turn is interrupted for the handoff (complete event), and
+   *    the tool result — which would say "waiting" — never reaches the model
+   *    because the turn is dead.
+   */
+  private async handlePlanModeRequested(
+    managed: ManagedSession,
+    request: PlanModeRequestPayload,
+  ): Promise<PlanModeRequestOutcome> {
+    const eligible = computePlanReviewEligibility(
+      managed.activeTurnSource,
+      managed.hidden,
+      managed.systemPromptPreset === 'mini',
+      managed.activeTurnPlanReviewCapable,
+    )
+    if (!eligible) {
+      sessionLog.info(`Plan mode request declined for session ${managed.id}: the active turn is not desktop-eligible`)
+      return { outcome: 'declined' }
+    }
+    // U7 gate: a backend that cannot host the overlay declines with the
+    // unsupported notice (no record, no capsule).
+    if (sessionPlanModeBackendUnsupported(managed)) {
+      this.sendEvent({
+        type: 'plan_mode_unsupported',
+        sessionId: managed.id,
+        reason: 'backend_unsupported',
+      }, managed.workspace.id)
+      return { outcome: 'declined' }
+    }
+
+    managed.pendingPlanModeRequest = {
+      requestId: request.requestId,
+      reason: request.reason,
+      createdAt: this.monotonic(),
+    }
+    this.persistSession(managed)
+    this.sendEvent({
+      type: 'plan_mode_request',
+      sessionId: managed.id,
+      request: { requestId: request.requestId, reason: request.reason },
+    }, managed.workspace.id)
+
+    const outcome = await new Promise<PlanModeRequestOutcome>(resolve => {
+      const waiter = { resolve: (o: PlanModeRequestOutcome) => resolve(o) }
+      this.planModeRequestWaiters.set(request.requestId, waiter)
+      const timer = setTimeout(() => {
+        // Only the TIMEOUT owns the delete-on-fire: a resolver removes its own
+        // entry BEFORE the window closes.
+        if (this.planModeRequestWaiters.get(request.requestId) === waiter) {
+          this.planModeRequestWaiters.delete(request.requestId)
+          resolve({ outcome: 'timeout' })
+        }
+      }, this.planModeRequestWaitMs)
+      // Never hold the event loop open for the window.
+      timer.unref?.()
+    })
+
+    if (outcome.outcome === 'timeout') {
+      sessionLog.info(`Plan mode request timed out for session ${managed.id} — the record stays for restart recovery`)
+      // 记录保留已持久化 (branch ④): NO record clear here.
+      if (managed.isProcessing && managed.agent) {
+        managed.agent.interruptForHandoff(AbortReason.PlanModeRequested)
+        this.setProcessing(managed, false)
+        this.consumePendingTitleGeneration(managed)
+        this.sendEvent({ type: 'complete', sessionId: managed.id, tokenUsage: managed.tokenUsage }, managed.workspace.id)
+      }
+      this.sendEvent({
+        type: 'plan_mode_request_resolved',
+        sessionId: managed.id,
+        requestId: request.requestId,
+        action: 'timeout',
+      }, managed.workspace.id)
+    }
+    return outcome
+  }
+
+  /** Clear the pending request record and settle its surface with a resolved event. */
+  private settlePlanModeRequest(
+    managed: ManagedSession,
+    requestId: string,
+    action: 'enter' | 'execute' | 'feedback',
+  ): void {
+    managed.pendingPlanModeRequest = undefined
+    this.persistSession(managed)
+    this.sendEvent({
+      type: 'plan_mode_request_resolved',
+      sessionId: managed.id,
+      requestId,
+      action,
+    }, managed.workspace.id)
+  }
+
+  /**
+   * POO-565 U8 (Q22): the resolve API behind the `resolvePlanModeRequest`
+   * sessionCommand (the capsule clicks). Two regimes:
+   * - Window open (a callback is waiting): settle in place — enter flips the
+   *   overlay through the U7 gate, execute leaves state unchanged and records
+   *   the choice as a system-side info message — and release the callback
+   *   with the turn NEVER interrupted.
+   * - Window closed (the app restarted on a persisted record): the click
+   *   starts a NEW turn — enter also flips the overlay, then a user
+   *   continuation message carries the intent to the model; execute sends the
+   *   continuation message alone.
+   * Feedback is NOT a command: a new user message IS the feedback and takes
+   * the normal send path (see the sendMessage hook).
+   */
+  async resolvePlanModeRequest(
+    sessionId: string,
+    requestId: string,
+    action: 'enter' | 'execute',
+  ): Promise<void> {
+    const managed = this.sessions.get(sessionId)
+    if (!managed) return
+    const pending = managed.pendingPlanModeRequest
+    if (!pending || pending.requestId !== requestId) {
+      sessionLog.warn(`resolvePlanModeRequest: session ${sessionId} has no matching pending request (${requestId})`)
+      return
+    }
+    const waiter = this.planModeRequestWaiters.get(requestId)
+
+    if (action === 'enter') {
+      const gate = this.setSessionPlanMode(sessionId, true)
+      if (waiter) {
+        this.settlePlanModeRequest(managed, requestId, 'enter')
+        // An unsupported backend declines the model (plan_mode_unsupported
+        // already went out from the gate) — it continues as declined.
+        waiter.resolve({ outcome: gate.ok ? 'entered' : 'declined' })
+        return
+      }
+      // Restart path: a real new turn must carry the user's intent. If the
+      // U7 gate refused the overlay (backend changed), the intent degrades to
+      // the bare-execution continuation — plan_mode_unsupported explains why.
+      this.settlePlanModeRequest(managed, requestId, 'enter')
+      await this.sendMessage(
+        sessionId,
+        i18n.t(gate.ok ? 'plan.request.enteredContinuation' : 'plan.request.executeContinuation'),
+        undefined,
+        undefined,
+        { invocationSource: 'desktop' },
+      )
+      return
+    }
+
+    // action === 'execute'
+    if (waiter) {
+      // 系统侧记录消息 (branch ②): the transcript keeps the choice; the model
+      // learns it through the tool result.
+      managed.messages.push({
+        id: `plan-mode-execute-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        role: 'info',
+        content: i18n.t('plan.request.executeContinuation'),
+        timestamp: this.monotonic(),
+      } as never)
+      this.settlePlanModeRequest(managed, requestId, 'execute')
+      waiter.resolve({ outcome: 'declined' })
+      return
+    }
+    // Restart path: the continuation message starts the bare-execution turn.
+    this.settlePlanModeRequest(managed, requestId, 'execute')
+    await this.sendMessage(sessionId, i18n.t('plan.request.executeContinuation'), undefined, undefined, { invocationSource: 'desktop' })
+  }
+
+  /**
+   * POO-565 U8 (Q22) branch ③: a new user message IS the feedback. Any send
+   * for a session with a waiting plan-mode request releases the callback with
+   * `{outcome:'feedback'}` and collapses the capsule — the message itself
+   * continues through the NORMAL send path (steer/queue/new turn), never
+   * lost. Called early in sendMessage, before the turn machinery.
+   */
+  private releasePlanModeRequestForFeedback(managed: ManagedSession): void {
+    const pending = managed.pendingPlanModeRequest
+    if (!pending) return
+    const waiter = this.planModeRequestWaiters.get(pending.requestId)
+    if (!waiter) return
+    this.planModeRequestWaiters.delete(pending.requestId)
+    this.settlePlanModeRequest(managed, pending.requestId, 'feedback')
+    waiter.resolve({ outcome: 'feedback' })
   }
 
   /**
