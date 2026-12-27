@@ -56,6 +56,7 @@ polo 客户端（本仓库）发布前后验收的唯一入口：隔离启动、
 - 取法：启动/登录命令的 `--account <档案名>`。密码只在进程内使用，不进命令行、不进日志、不进证据文件。
 - staging 登录优先密码登录（免短信）；生产登录需种验证码——属红单前置（碰生产库），非必要不做。
 - 账号没建时用 `--fake-admin`（本地假服务 + 内置假账号，账号档案名 `fake`），**不拿日常账号顶替**。
+- staging 验收账号的在途名额可能被未结算 run 占用，表现为间歇 409（POLO_IN_FLIGHT_LIMIT）或 Service Error 假打断验收（POO-526/501 两次实证）；起跑前先查该账号的在途 run 与结算状态（配方见 `references/staging-admin-verification.md` §3）。
 
 ### 连接器身份夹具（连接器「已连接」状态免扫码）
 
@@ -81,6 +82,7 @@ polo 客户端（本仓库）发布前后验收的唯一入口：隔离启动、
 1. 验收实例的 `shell.openExternal` 一律由 launch wrapper 录制不真开——主进程与 preload 双进程 patch（preload 侧经 `run/guard-preload.cjs` 注入，CLIENT_OPEN_EXTERNAL 能力处理器跑在 preload 进程，只 patch 主进程够不着），openExternal 造成的浏览器新页为零（记录在 `<实例目录>/run/open-external.jsonl`，一行一条 `{ts,url}`；已知局限：`shell.openPath` 打开本地文件——如右键「默认应用打开」.html——可落到默认浏览器，不在本护栏内，当前无 journey 触发）。journey 断言录制记录（browser-login-real approve/deny 都在点「开始」后轮询等同 URL 记录、deny 收尾另断言本次新增恰 1 条）；`launch.ts stop` 结果 JSON 带 `open_external_count`。
 2. 浏览器腿一律走验收浏览器入口启动 Chrome for Testing（`apps/electron/e2e/live-admin/acceptance-browser.ts`：一次性 user-data-dir，用完由入口正常关闭并删目录，回执 browser.json 记录浏览器与版本）；不借用用户的 Chrome 程序（/Applications/Google Chrome.app），不把验收页开进用户日常浏览器。
 3. 用户 Chrome 里的存量遗留验收页（POO-544 之前真开进去的 `/desktop-login?flow=…`）用 `scripts/close-acceptance-chrome-tabs.ts` 清理：匹配器只认 staging.admin.z-h-ai.com 的确认页（只关 staging 验收遗留页，不动其他页），默认 dry-run 只列出，显式 `--close` 才关；首次运行 macOS 可能弹自动化授权框，授权后重跑。
+4. Chrome for Testing 实机三坑（POO-547 实证）：持久身份目录导航会挂起——入口已默认 `--incognito`；读用户钥匙串会弹系统密码框——入口已改假钥匙串；旅程收尾关闭浏览器时，地址以 `/json/version` 返回的端点为准，不硬编码端口。
 
 ## 5. 配置目录怎么解析（POO-551 后）
 
@@ -121,6 +123,7 @@ sandbox-exec -p '(version 1)(allow default)(deny file-read* file-write* (subpath
 - 用例元数据七个字段（同上游 Spec 第 7 节）：id、name、journeys、entrypoints、dimensions、evidence、owner。
 - 已发布内容用例册（48 条，2026-12-24）：`~/reports/2026-12-24-polo-summary-group-review/验收用例-已发布内容.md`，将按验收基线线并入仓内跨卡台账（落点由该线定）。
 - 证据位置：`--evidence-dir` 指定的目录（验收时是 `/Users/wow/project/z-h-ai/polo-dir/.task/acceptance/<卡号>/<运行编号>`），不在本仓库工作树内；回执格式见 `references/evidence-and-report.md`。
+- 用例基线固定后随需求迭代维护；Agent 自拟的用例在用户确认前不算数（2026-12-24 拍板）。
 
 ## 8. staging 与后台侧核验（入口）
 

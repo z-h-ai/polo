@@ -18,7 +18,7 @@ description: polo 客户端仓库「发版」这一步的规定——取号发�
 1. 过门禁：发布门禁的唯一入口是 `scripts/release-gate.sh`，无参数全量绿才算门禁过。
 2. 取号发车：`git-flow-release-finish "<发布说明>"`（热修用 `git-flow-hotfix-finish`）。
 3. 中途断了：重跑 `git-flow-release-finish --resume "<发布说明>"` 接着发。
-4. 上线并核验更新通道后：`git-flow-release-finish --done` 交还窗口（核验的自主/必问边界见验收技能 `../polo-ai-client-acceptance-facts/SKILL.md`）。
+4. 上线核验：三件套全过——CI success ＋ 更新通道版本翻转 ＋ 三平台更新包 206 可达——然后 `git-flow-release-finish --done` 交还窗口（核验的自主/必问边界见验收技能 `../polo-ai-client-acceptance-facts/SKILL.md`）。
 
 完成的标志：已上线、更新通道核验过、窗口已用 `--done` 交还。
 
@@ -40,6 +40,10 @@ description: polo 客户端仓库「发版」这一步的规定——取号发�
 ## 不得绕过
 
 - 不要自己挑版本号、不要手工打或推 `v*` tag；已发的 tag 不挪也不删（推送检查会拦）。
+
+## 已知坑
+
+- **清理门禁/发布相关进程禁用 pkill 模式（2026-12-25，POO-549）**：`pkill -f release-gate.sh` 一类按名字匹配的清理会误杀他线正在跑的门禁包装进程（实证报废过一次裁决）。清自己的进程按确切 PID 收；发现他线在途门禁只报告不杀。
 
 ## 回退整条发号机制
 
