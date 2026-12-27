@@ -209,7 +209,12 @@ export interface PoloMicrocompactCompactionEvent {
   tokensSaved: number;
 }
 
-export type PoloCompactionEventData = PoloEnvelopeCompactionEvent | PoloMicrocompactCompactionEvent;
+/** POO-569 B4 review P1-5: a manual /compact COMPLETED — resets the loop breaker's streak. */
+export interface PoloManualCompactionEvent {
+  kind: 'manual';
+}
+
+export type PoloCompactionEventData = PoloEnvelopeCompactionEvent | PoloMicrocompactCompactionEvent | PoloManualCompactionEvent;
 
 // ---------------------------------------------------------------------------
 // POO-569 B4 — the compaction-loop breaker's entry derivation
@@ -286,15 +291,29 @@ export function branchEntriesOf(session: { sessionManager?: { getBranch?: () => 
  *  - Real work since the last compaction → the pending refill is not rapid →
  *    0 (the streak is broken by real work).
  *  - A manual /compact writes a compaction entry like any other and is never
- *    BLOCKED by this count (only the auto paths consult it). After one, the
- *    next due judgment reads the work done SINCE it — real work zeroes the
- *    count by derivation, no special-casing (成功后计数自然归零); a context
- *    that refills rapidly even after the manual compact keeps the streak and
- *    still trips — that is the burn the breaker exists to stop.
+ *    BLOCKED by this count (only the auto paths consult it).
+ *  - Review P1-5 ruling: a COMPLETED manual /compact RESETS the streak. The
+ *    trip copy promises「可手动 /compact」as the way out — without the reset
+ *    a small-window model that refills rapidly even after the manual compact
+ *    would stay over the burned count and the promised exit would be a dead
+ *    end. handleCompact appends a kind:'manual' compaction event on success;
+ *    everything up to and including the LAST such event is ignored here, so
+ *    the first auto compaction after a manual one is free again and each
+ *    manual compaction buys a fresh bounded budget of three auto compactions.
  */
 export function consecutiveRapidRefills(entries: readonly DerivableSessionEntry[]): number {
-  const compactionIndexes: number[] = [];
+  // The manual-reset boundary (review P1-5): the LAST kind:'manual'
+  // compaction event. Everything before it is forgiven — only compaction
+  // entries AFTER it join the streak derivation.
+  let lastManual = -1;
   for (let index = 0; index < entries.length; index++) {
+    const entry = entries[index];
+    if (entry?.type === 'custom' && entry.customType === POLO_COMPACTION_EVENT_CUSTOM_TYPE) {
+      if ((entry.data as { kind?: unknown } | undefined)?.kind === 'manual') lastManual = index;
+    }
+  }
+  const compactionIndexes: number[] = [];
+  for (let index = lastManual + 1; index < entries.length; index++) {
     if (entries[index]?.type === 'compaction') compactionIndexes.push(index);
   }
   if (compactionIndexes.length === 0) return 0;
@@ -305,9 +324,10 @@ export function consecutiveRapidRefills(entries: readonly DerivableSessionEntry[
     return 0;
   }
   let count = 1;
-  // Recorded compaction-to-compaction intervals, newest first. The initial
-  // interval (session start → C1) is deliberately skipped: the first
-  // compaction of a session is the free one (初次压缩后再允许两次).
+  // Recorded compaction-to-compaction intervals, newest first. The FIRST
+  // interval in this window (the manual reset — or the session start — up to
+  // C1) is deliberately skipped: the first compaction after a reset is the
+  // free one (初次压缩后再允许两次).
   for (let c = compactionIndexes.length - 1; c >= 1; c--) {
     const from = compactionIndexes[c - 1]!;
     const to = compactionIndexes[c]!;

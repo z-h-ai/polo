@@ -14,7 +14,8 @@ import { createTurnRuntime } from './turn-runtime.ts';
  * Unit layer:
  *  - the ENTRY DERIVATION (consecutiveRapidRefills) on synthetic branch
  *    entries: the allow/block cadence (初次压缩后再允许两次，第三次快速回满后
- *    停止), the real-work break, and the manual-compaction natural reset;
+ *    停止), the real-work break, and the manual-compaction reset (review
+ *    P1-5: 连击清零, each manual buys a fresh bounded budget);
  *  - the RUNTIME verdicts: a tripped breaker at pre-send and at overflow
  *    recovery ends the turn `compaction_failed` with the
  *    compaction_loop_breaker reason WITHOUT running a compaction and without
@@ -32,6 +33,8 @@ const compactionEntry = (): DerivableSessionEntry => ({ type: 'compaction' });
 const toolAssistant = (): DerivableSessionEntry => ({ type: 'message', message: { role: 'assistant', content: [{ type: 'toolCall' }] } });
 const plainAssistant = (): DerivableSessionEntry => ({ type: 'message', message: { role: 'assistant', content: [{ type: 'text', text: 'x' }] } });
 const userEntry = (): DerivableSessionEntry => ({ type: 'message', message: { role: 'user', content: 'hi' } });
+/** Review P1-5: the entry handleCompact appends after a completed manual /compact. */
+const manualCompactionEvent = (): DerivableSessionEntry => ({ type: 'custom', customType: 'polo.compaction-event', data: { kind: 'manual' } });
 
 describe('POO-569 B4 consecutiveRapidRefills derivation', () => {
   it('no compaction entries → 0 (never trips)', () => {
@@ -63,18 +66,41 @@ describe('POO-569 B4 consecutiveRapidRefills derivation', () => {
     expect(consecutiveRapidRefills(entries)).toBe(1);
   });
 
-  it('a manual compaction followed by real work zeroes the count naturally', () => {
+  it('review P1-5: a manual compaction RESETS the streak (连击清零) and each manual buys a fresh bounded budget', () => {
+    const loop = [userEntry(), compactionEntry(), userEntry(), compactionEntry()];
+    expect(consecutiveRapidRefills(loop)).toBe(2); // the loop is hot
+    // The user runs /compact manually (SDK entry + the kind:'manual' event
+    // handleCompact appends) → the burned streak is forgiven.
+    const afterManual = [...loop, compactionEntry(), manualCompactionEvent(), plainAssistant()];
+    expect(consecutiveRapidRefills(afterManual)).toBe(0);
+    // A rapid refill AFTER the manual compact counts from zero again — the
+    // first auto after the reset is the free one, up to three autos.
+    const manualThenOneRapid = [...afterManual, userEntry(), compactionEntry(), plainAssistant()];
+    expect(consecutiveRapidRefills(manualThenOneRapid)).toBe(1);
+    expect(consecutiveRapidRefills(manualThenOneRapid)).toBeLessThan(COMPACTION_LOOP_BREAKER_THRESHOLD);
+    // Three rapid autos after the manual → the NEXT needed auto is refused.
+    const manualThenThreeRapid = [
+      ...afterManual,
+      compactionEntry(), userEntry(),
+      compactionEntry(), userEntry(),
+      compactionEntry(), plainAssistant(),
+    ];
+    expect(consecutiveRapidRefills(manualThenThreeRapid)).toBe(COMPACTION_LOOP_BREAKER_THRESHOLD);
+  });
+
+  it('review P1-5: a manual compact followed by real work stays at zero (real work breaks the streak too)', () => {
     const loop = [userEntry(), compactionEntry(), userEntry(), compactionEntry(), userEntry(), compactionEntry()];
     expect(consecutiveRapidRefills(loop)).toBe(3); // the loop is hot
     // The user runs /compact manually, then the model does real work.
-    const afterManualAndWork = [...loop, compactionEntry(), userEntry(), toolAssistant(), toolAssistant(), toolAssistant()];
+    const afterManualAndWork = [...loop, compactionEntry(), manualCompactionEvent(), userEntry(), toolAssistant(), toolAssistant(), toolAssistant()];
     expect(consecutiveRapidRefills(afterManualAndWork)).toBe(0);
   });
 
-  it('a context that rapid-refills even after a manual compaction keeps the streak (the burn the breaker stops)', () => {
-    const loop = [userEntry(), compactionEntry(), userEntry(), compactionEntry()];
-    const manualThenRapid = [...loop, compactionEntry(), plainAssistant()];
-    expect(consecutiveRapidRefills(manualThenRapid)).toBe(3);
+  it('review P1-5: compactions BEFORE the last manual event are forgiven entirely (only post-reset entries count)', () => {
+    const burned = [userEntry(), compactionEntry(), userEntry(), compactionEntry(), userEntry(), compactionEntry()];
+    // A manual compact with NO compaction after it → the derivation sees no
+    // post-reset compaction at all → 0.
+    expect(consecutiveRapidRefills([...burned, manualCompactionEvent(), plainAssistant()])).toBe(0);
   });
 
   it('text-only activity counts as rapid (only tool-bearing assistants count toward the 3)', () => {

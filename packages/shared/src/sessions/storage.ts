@@ -919,15 +919,22 @@ export async function clearApprovedPlan(
 
 /**
  * POO-569 B2: read the approved-plan marker for a session (null = none).
+ *
+ * Review P1-3: reads ONLY the header line (readSessionHeader) — the marker
+ * lives on the SessionHeader (SESSION_FIELDS), so the previous full
+ * readSessionJsonl per call parsed every message of the session on EVERY
+ * prompt assembly (SessionManager.getApprovedPlan rides the chat() path).
  */
 export function getApprovedPlan(
   workspaceRootPath: string,
   sessionId: string,
   storage: SessionStorage = defaultWorkspaceSessionStorage,
 ): { planPath: string; approvedAt: number } | null {
-  const session = loadSessionWithStorage(workspaceRootPath, sessionId, storage);
-  if (!session?.approvedPlan) return null;
-  return { ...session.approvedPlan };
+  const jsonlPath = getSessionFilePath(workspaceRootPath, sessionId, storage);
+  if (!existsSync(jsonlPath)) return null;
+  const header = readSessionHeader(jsonlPath);
+  if (!header?.approvedPlan) return null;
+  return { ...header.approvedPlan };
 }
 
 // ============================================================

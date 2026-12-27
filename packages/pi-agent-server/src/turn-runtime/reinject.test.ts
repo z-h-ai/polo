@@ -93,6 +93,34 @@ describe('POO-569 B1 buildReinjectMessage', () => {
     expect(built!.details.keyRequirements).toHaveLength(2);
   });
 
+  it('render order (review P1-6): primary FIRST, the rest NEWEST-first, until the budget is used up', () => {
+    const built = buildReinjectMessage({
+      keyRequirements: [{ text: '第一条（最老）' }, { text: '第二条' }, { text: '第三条（最新）' }],
+    }, 131_072)!;
+    const first = built.content.indexOf('- [primary requirement] 第一条（最老）');
+    const newest = built.content.indexOf('- 第三条（最新）');
+    const middle = built.content.indexOf('- 第二条');
+    expect(first).toBeGreaterThanOrEqual(0);
+    expect(first).toBeLessThan(newest); // primary leads
+    expect(newest).toBeLessThan(middle); // then newest before older
+
+    // "直到预算用尽": an oversize newer item is SKIPPED, but smaller older
+    // ones behind it still fill the remaining budget (1500 + 1500 > 2500 →
+    // the newest loses; the 100-char older one still rides).
+    const filled = buildReinjectMessage({
+      keyRequirements: [
+        { text: 'a'.repeat(1_500), primary: true },
+        { text: 'b'.repeat(1_500) },
+        { text: 'c'.repeat(100) },
+      ],
+    }, 131_072)!;
+    expect(filled.content).toContain('- [primary requirement] aaaa');
+    expect(filled.content).not.toContain('- bbb');
+    expect(filled.content).toContain('- ccc');
+    // The carried details stay FULL (存储不封顶 — caps apply at render only).
+    expect(filled.details.keyRequirements).toHaveLength(3);
+  });
+
   it('budgets: the plan section caps at its char cap; the oversize item drops, not truncates mid-requirements', () => {
     const longPlan = 'p'.repeat(REINJECT_LIMITS.planMaxChars + 5_000);
     const built = buildReinjectMessage({ planText: longPlan }, 131_072)!;
@@ -108,9 +136,26 @@ describe('POO-569 B1 buildReinjectMessage', () => {
     expect(built2.content).not.toContain('- b'); // the oversize item dropped whole
   });
 
-  it('over the total budget the LOWEST priority section is dropped first (files above saved-outputs above requirements above plan)', () => {
+  it('the RENDER order follows the Plan: approved-plan, key-requirements, recent-files, saved-outputs', () => {
+    const built = buildReinjectMessage({
+      planText: 'the plan',
+      keyRequirements: [{ text: 'stay in Chinese' }],
+      recentFileLines: ['<file path="/abs/a.ts" status="read" restored="true">\ncontent\n</file>'],
+      savedOutputLines: ['/abs/long_responses/a.txt (12.3KB)'],
+    }, 131_072)!;
+    const order = [
+      built.content.indexOf('<approved-plan>'),
+      built.content.indexOf('<key-requirements>'),
+      built.content.indexOf('<recent-files>'),
+      built.content.indexOf('<saved-outputs>'),
+    ];
+    expect(order.every(index => index >= 0)).toBe(true);
+    expect([...order].sort((a, b) => a - b)).toEqual(order);
+  });
+
+  it('over the total budget the LOWEST priority goes first: saved-outputs, then files ONE FILE at a time; plan and requirements stay', () => {
     // A tiny window: budget = max(2000, floor(25000×0.08)) = 2000 tokens.
-    const bigFiles = Array.from({ length: 40 }, (_, i) => `read /abs/file-${i}.ts: ${'x'.repeat(400)}`); // way over 2000 tokens
+    const bigFiles = Array.from({ length: 40 }, (_, i) => `read /abs/file-${i}.ts: ${'x'.repeat(400)}`); // ~4200 tokens over the 2000 budget
     const inputs: ReinjectionInputs = {
       planText: 'the plan',
       keyRequirements: [{ text: 'stay in Chinese' }],
@@ -120,9 +165,27 @@ describe('POO-569 B1 buildReinjectMessage', () => {
     const built = buildReinjectMessage(inputs, 25_000)!;
     expect(built.content).toContain('<approved-plan>'); // highest priority survives
     expect(built.content).toContain('<key-requirements>');
-    expect(built.content).toContain('<saved-outputs>');
-    expect(built.content).not.toContain('<recent-files>'); // the files tier is the lowest here — dropped whole
+    expect(built.content).not.toContain('<saved-outputs>'); // the lowest tier drops FIRST
+    expect(built.content).toContain('<recent-files>'); // the files section is trimmed, not dropped whole (review P2-6)
+    const keptFileLines = built.content.split('\n').filter(line => line.includes('/abs/file-')).length;
+    expect(keptFileLines).toBeGreaterThan(0);
+    expect(keptFileLines).toBeLessThan(40); // some file lines were trimmed away
     // estimateTokens is ceil(chars/4): the kept content must be within the 2000-token budget.
+    expect(Math.ceil(built.content.length / 4)).toBeLessThanOrEqual(REINJECT_LIMITS.totalTokens(25_000));
+  });
+
+  it('a section-budget squeeze degrades files individually: some survive whole, the tail drops file by file', () => {
+    // 10 files ≈ 195 tokens each (780 chars/4); budget 2000 with plan + a
+    // requirement riding: roughly half the files survive.
+    const files = Array.from({ length: 10 }, (_, i) => `<file path="/abs/f-${i}.ts" status="read" restored="true">\n${'y'.repeat(780)}\n</file>`);
+    const built = buildReinjectMessage({
+      planText: 'the plan',
+      keyRequirements: [{ text: 'stay in Chinese' }],
+      recentFileLines: files,
+    }, 25_000)!;
+    const restored = built.content.split('restored="true"').length - 1;
+    expect(restored).toBeGreaterThanOrEqual(3);
+    expect(restored).toBeLessThan(10);
     expect(Math.ceil(built.content.length / 4)).toBeLessThanOrEqual(REINJECT_LIMITS.totalTokens(25_000));
   });
 
@@ -136,6 +199,23 @@ describe('POO-569 B1 buildReinjectMessage', () => {
     expect(built.content).toContain('<key-requirements>');
     expect(built.content).toContain('<approved-plan>');
     expect(built.content).not.toContain('<saved-outputs>');
+  });
+
+  it('a tighter requirement budget: the NEWEST small item wins the remaining budget over an older big one', () => {
+    // Budget floor is 2000 tokens; the 2500-char requirement total is what
+    // squeezes here. Newest-first: the small newest item fits beside the
+    // primary; the older big one no longer does.
+    const built = buildReinjectMessage({
+      planText: 'the plan',
+      keyRequirements: [
+        { text: '全部用中文回复', primary: true },
+        { text: 'b'.repeat(2_400) }, // per-item cap → 1500 chars at render
+        { text: 'c'.repeat(1_200) },
+      ],
+    }, 25_000)!;
+    expect(built.content).toContain('- [primary requirement] 全部用中文回复');
+    expect(built.content).toContain('- ccc'); // the newest item rides
+    expect(built.content).not.toContain('- bbb'); // the older oversize one loses
   });
 
   it('the saved-outputs list caps at 20 entries', () => {
@@ -438,6 +518,50 @@ describe('POO-570 C1 keyRequirementsFromEntries', () => {
     ];
     const requirements = keyRequirementsFromEntries(entries);
     expect(requirements).toEqual([{ text: 'real requirement', primary: true }]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// POO-570 C1 review P1-7 — the requirements source is the user's OWN words
+// ---------------------------------------------------------------------------
+
+describe('review P1-7 keyRequirementsFromEntries source (raw text, no system frames)', () => {
+  const framedEntry = (text: string) => ({ type: 'message', message: { role: 'user', content: text } });
+
+  it('a message with a suffix system-reminder frame yields the RAW text verbatim (rawTextOf wins)', () => {
+    const raw = '请全部用中文回复，路径用绝对路径';
+    const framed = `${raw}\n\n<system-reminder>Current task list (1 of 3 done):\n- [ ] 1: x\n系统提醒正文</system-reminder>`;
+    const requirements = keyRequirementsFromEntries(
+      [framedEntry(framed)],
+      { rawTextOf: text => (text === framed ? raw : undefined) },
+    );
+    expect(requirements).toEqual([{ text: raw, primary: true }]); // 原始文本逐字进入
+    expect(requirements[0]!.text).not.toContain('system-reminder');
+  });
+
+  it('without rawTextOf the known suffix frames are stripped (fallback recovers the raw words)', () => {
+    const framed = '每步跑完测试再继续\n\n<system-reminder>PLAN_REMINDER body</system-reminder>\n\n<active_tools>already loaded</active_tools>';
+    const requirements = keyRequirementsFromEntries([framedEntry(framed)]);
+    expect(requirements).toEqual([{ text: '每步跑完测试再继续', primary: true }]);
+  });
+
+  it('pure frame messages and plan-approval boilerplate never become requirements', () => {
+    const entries = [
+      framedEntry('<system-reminder>plan reminder riding alone</system-reminder>'),
+      framedEntry('Plan approved, please execute.'), // the gateway's fixed approval message
+      framedEntry('计划已批准，请执行。\n\n---\n\n**额外的用户上下文**\n\n先跑测试'), // the desktop approval heading
+      framedEntry('真实要求：不要动锁文件'),
+    ];
+    const requirements = keyRequirementsFromEntries(entries);
+    expect(requirements.map(requirement => requirement.text)).toEqual(['真实要求：不要动锁文件']);
+  });
+
+  it('texts still alive in the model context are skipped (review P2-4: 已在保留尾部)', () => {
+    const alive = '仍在上下文里的消息';
+    const cut = '已被压缩裁掉的消息';
+    const entries = [framedEntry(alive), framedEntry(cut)];
+    const requirements = keyRequirementsFromEntries(entries, { liveUserTexts: new Set([alive]) });
+    expect(requirements).toEqual([{ text: cut, primary: true }]);
   });
 });
 

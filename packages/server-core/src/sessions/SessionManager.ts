@@ -16674,8 +16674,15 @@ export class SessionManager implements ISessionManager {
       // request assembly for sessions without an approved plan.
       const approvedPlanMarker = this.getApprovedPlan(managed.id)
       const contextPin = approvedPlanMarker ? { planPath: approvedPlanMarker.planPath } : undefined
+      // POO-570 C1 review P1-7: when hidden frames were appended to the
+      // effective message above (system reminders, plan reminders, transfer
+      // recaps, …), the user's ORIGINAL text rides as its own chat option —
+      // the worker records it as the key-requirements source (the persisted
+      // user message carries the framed form). No frames → no field → the
+      // wire shape stays byte-identical.
+      const rawUserText = effectiveMessage !== message && message.trim().length > 0 ? message : undefined
       const chatOptions =
-        hasSkillOptions || planTurnPrompt || turnSubAgentCatalog || contextPin
+        hasSkillOptions || planTurnPrompt || turnSubAgentCatalog || contextPin || rawUserText
           ? {
               ...(satisfiedSkillSlugs && satisfiedSkillSlugs.length > 0 ? { satisfiedSkillSlugs } : {}),
               ...(unavailableSkillSlugs && unavailableSkillSlugs.length > 0 ? { unavailableSkillSlugs } : {}),
@@ -16683,6 +16690,7 @@ export class SessionManager implements ISessionManager {
               ...(planTurnPrompt ? { planTurn: planTurnPrompt } : {}),
               ...(turnSubAgentCatalog ? { subAgentCatalog: turnSubAgentCatalog } : {}),
               ...(contextPin ? { contextPin } : {}),
+              ...(rawUserText ? { rawUserText } : {}),
             }
           : undefined
       const chatIterator = agent.chat(

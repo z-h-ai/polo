@@ -504,6 +504,15 @@ export interface ChatOptions {
    * other backends ignore it.
    */
   contextPin?: { planPath?: string };
+  /**
+   * POO-570 C1 review P1-7: the user's ORIGINAL text for this turn (before
+   * hidden frames were appended at send time — system reminders, plan
+   * reminders, …). The worker records it as the key-requirements source;
+   * the persisted user message carries the framed form. Absent when no
+   * frames rode (byte-identical request shape). Pi backend only — other
+   * backends ignore it.
+   */
+  rawUserText?: string;
 }
 
 /**

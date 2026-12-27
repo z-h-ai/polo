@@ -4896,6 +4896,11 @@ export class PiAgent extends BaseAgent {
         // file. Absent key = sessions without an approved plan send the exact
         // pre-B2 shape.
         ...(options?.contextPin !== undefined ? { contextPin: options.contextPin } : {}),
+        // POO-570 C1 review P1-7: the user's ORIGINAL text rides its own
+        // protocol field when hidden frames were appended to the effective
+        // message — the worker's key-requirements gatherer needs the user's
+        // own words, not the framed form. Absent key = no frames rode.
+        ...(options?.rawUserText !== undefined ? { rawUserText: options.rawUserText } : {}),
       });
       // POO-479 unit 4 (plan Q6): the no-motion watchdog in SessionManager
       // arms from HERE — after the prompt is written to the subprocess.

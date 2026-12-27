@@ -334,6 +334,14 @@ function capChars(text: string, maxChars: number): string {
  * The message builder: verbatim sections inside <context-restored>, budgets
  * and the priority trim applied. Null when NOTHING is injectable (plan B1:
  * 无可注入内容不追加空消息 — the caller must not append an empty message).
+ *
+ * Order (review P1-1, plan B1): the RENDER order follows the Plan —
+ * approved-plan, key-requirements, recent-files, saved-outputs — while the
+ * TRIM order starts at the LOWEST priority: saved-outputs (whole tier) →
+ * recent-files one FILE at a time (the section body orders modified before
+ * read, so tail-trimming drops read files first — 修改过的文件 > 读过的文件,
+ * two trim tiers from one ordered section) → key requirements one ITEM at a
+ * time → the plan (last, never trimmed: it always fits its own char cap).
  */
 export function buildReinjectMessage(
   inputs: ReinjectionInputs,
@@ -341,81 +349,98 @@ export function buildReinjectMessage(
 ): { content: string; details: ContextRestoredDetails } | null {
   const totalBudget = REINJECT_LIMITS.totalTokens(contextWindowTokens);
 
-  // --- per-section bodies, each already under its own cap ---
+  // --- plan body (highest trim priority: never trimmed) ---
   const planBody = inputs.planText ? capChars(inputs.planText.trim(), REINJECT_LIMITS.planMaxChars) : '';
+
+  // --- requirement lines (review P1-6): the PRIMARY requirement renders
+  // FIRST, the rest newest-first, until the budget is used up. The stored
+  // list is chronological (oldest first), so "newest-first" reverses the
+  // remainder; items that do not fit are skipped, smaller ones may still
+  // fill the remaining budget. The carried/stored list itself stays full.
   const requirementLines: string[] = [];
   {
     const items = (inputs.keyRequirements ?? []).filter(item => typeof item?.text === 'string' && item.text.trim().length > 0);
+    const primaryIndex = items.findIndex(item => item.primary);
+    const primary = primaryIndex >= 0 ? items[primaryIndex] : items[0];
     let total = 0;
-    for (const [index, item] of items.entries()) {
-      const capped = capChars(item.text.trim(), REINJECT_LIMITS.keyRequirementMaxChars);
-      const line = item.primary || index === 0 ? `- [primary requirement] ${capped}` : `- ${capped}`;
-      if (total + capped.length > REINJECT_LIMITS.keyRequirementsMaxTotalChars) break;
-      total += capped.length;
-      requirementLines.push(line);
+    if (primary) {
+      const rest = items.filter((_, index) => index !== primaryIndex);
+      for (const item of [primary, ...rest.reverse()]) {
+        const isPrimary = item === primary;
+        const capped = capChars(item.text.trim(), REINJECT_LIMITS.keyRequirementMaxChars);
+        if (total + capped.length > REINJECT_LIMITS.keyRequirementsMaxTotalChars) continue;
+        total += capped.length;
+        requirementLines.push(isPrimary ? `- [primary requirement] ${capped}` : `- ${capped}`);
+      }
     }
   }
+
+  // --- mutable section bodies; tokens are cached per line so a trim
+  // subtracts exactly the dropped unit ---
   const fileLines = (inputs.recentFileLines ?? []).filter(line => typeof line === 'string' && line.length > 0);
+  const fileTokens = fileLines.map(line => estimateSectionTokens(line));
   const savedOutputLines = (inputs.savedOutputLines ?? []).filter(line => typeof line === 'string' && line.length > 0)
     .slice(0, REINJECT_LIMITS.envelopeListMaxItems);
+  const savedOutputTokens = estimateSectionTokens(savedOutputLines.join('\n'));
 
-  // --- priority order: plan > requirements > files > saved-outputs ---
-  // Each tier carries its section renderer; trimming drops whole tiers from
-  // the tail (超预算从最低裁).
-  const tiers: Array<{ render: () => string; tokens: () => number }> = [];
-  if (fileLines.length > 0) {
-    tiers.push({
-      render: () => `<recent-files>\n${fileLines.join('\n')}\n</recent-files>`,
-      tokens: () => estimateSectionTokens(fileLines.join('\n')),
-    });
-  }
-  if (savedOutputLines.length > 0) {
-    tiers.push({
-      render: () => `<saved-outputs>\n${savedOutputLines.join('\n')}\n</saved-outputs>`,
-      tokens: () => estimateSectionTokens(savedOutputLines.join('\n')),
-    });
-  }
-  if (requirementLines.length > 0) {
-    tiers.push({
-      render: () => `<key-requirements>\n${requirementLines.join('\n')}\n</key-requirements>`,
-      tokens: () => estimateSectionTokens(requirementLines.join('\n')),
-    });
-  }
-  if (planBody) {
-    tiers.push({
-      render: () => `<approved-plan>\n${planBody}\n</approved-plan>`,
-      tokens: () => estimateSectionTokens(planBody),
-    });
+  const fileLinesTokens = (): number => fileTokens.reduce((sum, cost) => sum + cost, 0);
+
+  // --- sections in RENDER order (plan B1: approved-plan, key-requirements,
+  // recent-files, saved-outputs); each renders only while non-empty ---
+  const sections: Array<{ render: () => string }> = [
+    {
+      render: () => (planBody ? `<approved-plan>\n${planBody}\n</approved-plan>` : ''),
+    },
+    {
+      render: () => (requirementLines.length > 0 ? `<key-requirements>\n${requirementLines.join('\n')}\n</key-requirements>` : ''),
+    },
+    {
+      render: () => (fileLines.length > 0 ? `<recent-files>\n${fileLines.join('\n')}\n</recent-files>` : ''),
+    },
+    {
+      render: () => (savedOutputLines.length > 0 ? `<saved-outputs>\n${savedOutputLines.join('\n')}\n</saved-outputs>` : ''),
+    },
+  ];
+
+  // --- trim from the LOWEST priority while over budget (review P1-1) ---
+  let keptTokens =
+    estimateSectionTokens(planBody) +
+    estimateSectionTokens(requirementLines.join('\n')) +
+    fileLinesTokens() +
+    savedOutputTokens;
+  while (keptTokens > totalBudget) {
+    if (savedOutputLines.length > 0) {
+      savedOutputLines.length = 0; // lowest priority: the whole tier goes
+      keptTokens -= savedOutputTokens;
+    } else if (fileLines.length > 0) {
+      const dropped = fileLines.pop(); // one FILE at a time (review P2-6); the
+      // body's modified-before-read order makes this drop read files first
+      const droppedTokens = fileTokens.pop();
+      if (dropped) keptTokens -= droppedTokens ?? estimateSectionTokens(dropped);
+    } else if (requirementLines.length > 0) {
+      const dropped = requirementLines.pop(); // one requirement at a time —
+      // the newest-first order keeps the primary and the newest longest
+      keptTokens -= estimateSectionTokens(dropped ?? '');
+    } else {
+      break; // only the plan is left; it always fits its own cap
+    }
   }
 
-  // Assemble from the HIGHEST priority, dropping the lowest tiers while over
-  // budget. The plan tier always fits its own char cap, so at least one tier
-  // survives whenever any content existed.
-  let kept: Array<{ render: () => string; tokens: () => number }> = [];
-  let keptTokens = 0;
-  for (const tier of [...tiers].reverse()) {
-    // tiers[] is low→high; reverse() walks high→low (plan first) and unshift
-    // re-stores the assembly low→high: kept[0] is the LOWEST priority.
-    kept.unshift(tier);
-    keptTokens += tier.tokens();
-  }
-  while (keptTokens > totalBudget && kept.length > 1) {
-    const dropped = kept.shift(); // drop from the lowest priority
-    keptTokens -= dropped!.tokens();
-  }
-  if (kept.length === 0) return null;
+  const rendered = sections.map(section => section.render()).filter(body => body.length > 0);
+  if (rendered.length === 0) return null;
 
-  const sections = kept.map(tier => tier.render());
   const content = [
     '<context-restored>',
     'The conversation was compacted; the following context is restored verbatim (paths are exact).',
-    ...sections,
+    ...rendered,
     '</context-restored>',
   ].join('\n\n');
   return {
     content,
     details: {
       injectedAt: Date.now(),
+      // POO-570 C1: the carried list stays FULL (review P1-6 ruling: 存储
+      // 不封顶 — the caps apply at render time only).
       ...(requirementLines.length > 0 ? { keyRequirements: inputs.keyRequirements } : {}),
     },
   };
@@ -463,8 +488,8 @@ export function readPlanWithinPlansFolder(
 // POO-570 C1 — the key-requirements source (要求不蒸发, D13/D18)
 // ---------------------------------------------------------------------------
 
-/** Flat verbatim text of a user message entry (string or text blocks; images skipped). */
-function userEntryText(content: unknown): string {
+/** Flat verbatim text of a user message (string or text blocks; images skipped). */
+export function userMessageText(content: unknown): string {
   if (typeof content === 'string') return content;
   if (!Array.isArray(content)) return '';
   let text = '';
@@ -474,6 +499,84 @@ function userEntryText(content: unknown): string {
     }
   }
   return text;
+}
+
+// ---------------------------------------------------------------------------
+// Review P1-7 — the requirements source is the user's OWN words, not the
+// system frames the main process appends to the effective message
+// ---------------------------------------------------------------------------
+
+/**
+ * The suffix frames the main process appends at send time, each riding as
+ * `\n\n<tag>…</tag>` at the message tail (SessionManager's effectiveMessage
+ * assembly: system reminders, plan reminders, GenUI state, transfer recaps,
+ * project context, the write notice, the file-edit target; pi-agent's
+ * buildTurnUserMessage adds the on-demand tool blocks the same way).
+ */
+const KNOWN_FRAME_TAGS = ['system-reminder', 'file_edit_target', 'active_tools', 'preloaded_tool_schemas'] as const;
+
+/**
+ * Fallback only (review P1-7): strips KNOWN suffix frames from a persisted
+ * user message. When the raw text rode the prompt (rawTextOf) it is used
+ * verbatim instead — stripping cannot recover a frame that is NOT a suffix,
+ * and never invents content: it only removes tails.
+ */
+function stripKnownSuffixFrames(framedText: string): string {
+  let text = framedText;
+  for (;;) {
+    const tag = KNOWN_FRAME_TAGS.find(candidate => text.endsWith(`</${candidate}>`));
+    if (!tag) return text;
+    const opener = `\n\n<${tag}>`;
+    const index = text.lastIndexOf(opener);
+    if (index < 0) return text;
+    text = text.slice(0, index);
+  }
+}
+
+/** The gateway's fixed approval message (server-core SessionManager PLAN_APPROVAL_MESSAGE). */
+const PLAN_APPROVAL_GATEWAY = 'Plan approved, please execute.';
+/**
+ * The desktop approval heading — the i18n `plan.approved` string across the
+ * seven locales (plan-approval-message.ts renders it as the FIRST line).
+ */
+const PLAN_APPROVAL_HEADINGS: ReadonlySet<string> = new Set([
+  PLAN_APPROVAL_GATEWAY,
+  '计划已批准，请执行。',
+  'Plan genehmigt, bitte ausführen.',
+  'Terv jóváhagyva, kérlek hajtsd végre.',
+  'Plan aprobado, por favor ejecútalo.',
+  'プランが承認されました。実行してください。',
+  'Plan zatwierdzony, wykonaj.',
+]);
+
+/**
+ * Whether a (recovered) user text is KNOWN system boilerplate rather than
+ * the user's own words: pure frame messages (starting with
+ * `<system-reminder>`) and plan-approval messages whose first line is the
+ * approval heading. 精确排除已知系统样板 (review P1-7).
+ */
+function isSystemBoilerplate(text: string): boolean {
+  const trimmed = text.trim();
+  if (trimmed.length === 0) return true;
+  if (trimmed.startsWith('<system-reminder>')) return true;
+  const firstLine = (trimmed.split('\n', 1)[0] ?? '').trim();
+  return PLAN_APPROVAL_HEADINGS.has(firstLine);
+}
+
+/** Source options for the requirements gatherer (review P1-7). */
+export interface KeyRequirementsSourceOptions {
+  /**
+   * Recovers the RAW user text for a persisted (framed) message. The
+   * session-server wires this to its rawUserTextByFramedMessage registry
+   * (fed by the prompt's rawUserText field); undefined → fallback stripping.
+   */
+  rawTextOf?: (framedText: string) => string | undefined;
+  /**
+   * User texts still ALIVE in the model context (the retained tail after a
+   * cut). The model already sees them — re-injecting them would only burn
+   * budget (review P2-4: 本轮消息已在保留尾部), so alive texts are skipped.
+   */
+  liveUserTexts?: ReadonlySet<string>;
 }
 
 /**
@@ -491,8 +594,17 @@ function userEntryText(content: unknown): string {
  *
  * The 2500-char total / 1500-char per-item caps apply at RENDER time (the
  * builder), never to the carried list itself.
+ *
+ * Source (review P1-7): each user entry's text is the FRAMED message the
+ * main process assembled (hidden system frames ride as suffixes). The raw
+ * form comes from `source.rawTextOf` when available (the prompt's
+ * rawUserText field); otherwise the known suffix frames are stripped.
+ * Messages that are pure system boilerplate are excluded entirely.
  */
-export function keyRequirementsFromEntries(entries: readonly DerivableSessionEntry[]): KeyRequirementEntry[] {
+export function keyRequirementsFromEntries(
+  entries: readonly DerivableSessionEntry[],
+  source?: KeyRequirementsSourceOptions,
+): KeyRequirementEntry[] {
   let carried: KeyRequirementEntry[] = [];
   let carryIndex = -1;
   for (let index = 0; index < entries.length; index++) {
@@ -510,8 +622,14 @@ export function keyRequirementsFromEntries(entries: readonly DerivableSessionEnt
   for (let index = carryIndex + 1; index < entries.length; index++) {
     const entry = entries[index];
     if (entry?.type !== 'message' || entry.message?.role !== 'user') continue;
-    const text = userEntryText(entry.message.content);
-    if (text.trim().length > 0) fresh.push({ text });
+    const framedText = userMessageText(entry.message.content);
+    // Review P2-4: a text the model STILL SEES (the retained tail, this
+    // turn's message included once persisted) is already in context — skip.
+    if (source?.liveUserTexts?.has(framedText)) continue;
+    const raw = source?.rawTextOf?.(framedText);
+    const text = typeof raw === 'string' && raw.length > 0 ? raw : stripKnownSuffixFrames(framedText);
+    if (isSystemBoilerplate(text)) continue;
+    fresh.push({ text });
   }
   const merged = [...carried, ...fresh];
   const first = merged[0];

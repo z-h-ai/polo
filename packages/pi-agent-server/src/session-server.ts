@@ -28,7 +28,7 @@ import { PromptTurnContexts, createPiPromptEventDrain, type PromptTurnContext } 
 import { createPoloRetrySettingsManager } from './retry-policy.ts';
 import { createOutputLimitPolicy, installOutputLimitStream, installMicrocompactStream, type OutputLimitHooks, type OutputLimitPolicy } from './turn-runtime/output-limit.ts';
 import { DEFAULT_COMPACTION_RESERVE_TOKENS, createCompactionChain, runCompactionWithDeadline, appendCompactionEvent, branchEntriesOf, consecutiveRapidRefills } from './turn-runtime/compaction.ts';
-import { buildRecentFileLines, createReinjectExecutor, keyRequirementsFromEntries, readPlanWithinPlansFolder, recentFilesFromEntries, savedOutputLinesFromEntries, successfulRecentFiles } from './turn-runtime/reinject.ts';
+import { buildRecentFileLines, createReinjectExecutor, keyRequirementsFromEntries, readPlanWithinPlansFolder, recentFilesFromEntries, savedOutputLinesFromEntries, successfulRecentFiles, userMessageText } from './turn-runtime/reinject.ts';
 import { deriveCompactionParams, mergeSummaryInstructions, SUMMARY_FOCUS_INSTRUCTIONS, type CompactionModelShape } from './turn-runtime/compaction-policy.ts';
 import { clearedResultFileName } from './turn-runtime/microcompact.ts';
 import { CONTINUATION_LIMITS, zeroAutoCounters } from './turn-runtime/turn-state-machine.ts';
@@ -235,6 +235,14 @@ type InboundMessage =
        * reinjects it after a compaction. Absent = no plan section this turn.
        */
       contextPin?: { planPath?: string };
+      /**
+       * POO-570 C1 review P1-7: the user's ORIGINAL text for this turn,
+       * before the main process appended hidden frames (system reminders,
+       * plan reminders, …) to the effective message. The worker records it
+       * as the key-requirements source — the persisted user entry carries
+       * the framed form. Absent = no frames rode (byte-identical shape).
+       */
+      rawUserText?: string;
     }
   | { type: 'register_tools'; tools: ProxyToolDef[]; scope?: 'session' | 'pool' }
   | { type: 'tool_execute_response'; requestId: string; result: { content: string; isError: boolean }; activeSessionTools?: string[] }
@@ -531,6 +539,46 @@ let currentUserMessage = '';
  * no plan section (fail closed).
  */
 let currentTurnContextPin: { planPath?: string } | undefined;
+
+/**
+ * POO-570 C1 review P1-7: the RAW user text of recent prompts, keyed by the
+ * EXACT framed message the worker received (the jsonl user entry persists
+ * the framed form; this map recovers the user's original words for the
+ * key-requirements gatherer). Bounded memory; a worker restart loses it and
+ * the gatherer falls back to stripping the known suffix frames.
+ */
+const rawUserTextByFramedMessage = new Map<string, string>();
+const RAW_USER_TEXT_MEMORY = 100;
+
+function rememberRawUserText(framedMessage: string, rawUserText: string): void {
+  if (rawUserText === framedMessage) return;
+  rawUserTextByFramedMessage.set(framedMessage, rawUserText);
+  if (rawUserTextByFramedMessage.size > RAW_USER_TEXT_MEMORY) {
+    const oldest = rawUserTextByFramedMessage.keys().next().value;
+    if (oldest !== undefined) rawUserTextByFramedMessage.delete(oldest);
+  }
+}
+
+/**
+ * POO-570 C1 review P1-7/P2-4: the texts of the user messages STILL in the
+ * live model context — the gatherer skips them (they ride the retained tail;
+ * re-injecting would only burn budget). Best-effort: a failing read yields
+ * an empty set (nothing skipped).
+ */
+function liveUserTextsOf(session: { agent: { state: { messages: readonly unknown[] } } }): Set<string> {
+  const texts = new Set<string>();
+  try {
+    for (const message of session.agent.state.messages) {
+      const shaped = message as { role?: unknown; content?: unknown };
+      if (shaped?.role !== 'user') continue;
+      const text = userMessageText(shaped.content);
+      if (text.length > 0) texts.add(text);
+    }
+  } catch {
+    // best-effort — the gatherer must never break the turn
+  }
+  return texts;
+}
 
 /**
  * POO-569 B2: the approved-plan containment check + read lives in
@@ -2555,6 +2603,13 @@ async function handleAdmittedPrompt(msg: Extract<InboundMessage, { type: 'prompt
     runtimeCompactionAutomation = msg.compactionAutomation === true;
   }
   currentUserMessage = msg.message;
+  // POO-570 C1 review P1-7: adopt THIS turn's raw user text — the main
+  // process sends it when hidden frames rode the message (system reminders,
+  // plan reminders, …). Keyed by the exact framed message so the gatherer
+  // can look the raw form up later from the persisted entries.
+  if (typeof msg.rawUserText === 'string' && msg.rawUserText.length > 0) {
+    rememberRawUserText(msg.message, msg.rawUserText);
+  }
   // POO-569 B2: adopt THIS turn's approved-plan pin. The field rides every
   // prompt (only while the marker is set), so an absent key means the marker
   // was cleared — the previous turn's pin must not leak.
@@ -2639,7 +2694,14 @@ async function handleAdmittedPrompt(msg: Extract<InboundMessage, { type: 'prompt
               planText: readApprovedPlanForReinject(currentTurnContextPin?.planPath, initConfig?.plansFolderPath),
               // POO-570 C1: the user's key requirements, verbatim, carried
               // across compactions through the injected entry's details.
-              keyRequirements: keyRequirementsFromEntries(entries),
+              // Review P1-7: the RAW text source (the prompt's rawUserText
+              // field, keyed by the framed message) + the live-context skip
+              // — the model never re-reads texts it still sees, and hidden
+              // system frames never masquerade as user requirements.
+              keyRequirements: keyRequirementsFromEntries(entries, {
+                rawTextOf: framed => rawUserTextByFramedMessage.get(framed),
+                liveUserTexts: liveUserTextsOf(session),
+              }),
               // POO-569 B3: the recent files (D10) — the last compaction
               // entry's cumulative SDK lists, modified before read,
               // budget-capped (missing/binary/oversize → path-only lines).
@@ -3149,6 +3211,13 @@ async function handleCompact(msg: Extract<InboundMessage, { type: 'compact' }>):
       customInstructions: mergeSummaryInstructions(msg.customInstructions, baseCompactionInstructions()),
       deadlineMs: resolveTurnRuntimeParams().compactionDeadlineMs,
     }));
+    // POO-569 B4 review P1-5: a COMPLETED manual /compact RESETS the loop
+    // breaker's streak — the trip copy promises manual compaction as the way
+    // out, so the reset makes that exit real (each manual compaction buys a
+    // fresh bounded budget of three auto compactions). The SDK compaction
+    // entry landed inside compact(); this event rides after it and the
+    // derivation treats everything up to it as forgiven. Best-effort.
+    appendCompactionEvent(session, { kind: 'manual' });
     send({
       type: 'compact_result',
       id: msg.id,
