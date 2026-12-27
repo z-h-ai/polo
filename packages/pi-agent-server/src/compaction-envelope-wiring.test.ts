@@ -158,6 +158,8 @@ describe('microcompact request-time wiring (POO-568 A3)', () => {
 
   it('the pressure knobs are the SAME sources as the compaction threshold', () => {
     expect(body).toContain('contextWindow: () => piSession?.agent.state.model?.contextWindow ?? 0');
-    expect(body).toContain('reserveTokens: () => mainSettingsManager?.getCompactionSettings().reserveTokens ?? DEFAULT_COMPACTION_RESERVE_TOKENS');
+    // POO-569 B0: the threshold reserve reads the per-model policy (the
+    // settings manager's SUMMARY reserve is a different value on purpose).
+    expect(body).toContain('reserveTokens: () => activeThresholdReserveTokens()');
   });
 });

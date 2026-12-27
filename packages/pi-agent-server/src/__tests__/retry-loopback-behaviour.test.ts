@@ -86,13 +86,18 @@ async function createSession(
   const agentDir = join(root, 'agent')
   mkdirSync(cwd, { recursive: true })
   mkdirSync(agentDir, { recursive: true })
-  const settingsManager = createPoloRetrySettingsManager(cwd, agentDir)
+  // POO-569 B0: production shape — the manager reads the ACTIVE model through
+  // the closure, so the summary request cap derives from PROBE_MODEL
+  // (window 200000, maxTokens 8192 → summaryReserve 8192 → cap 6553).
+  let activeModel: typeof PROBE_MODEL | undefined
+  const settingsManager = createPoloRetrySettingsManager(cwd, agentDir, () => activeModel)
   const authStorage = AuthStorage.inMemory()
   const modelRegistry = ModelRegistry.create(authStorage, join(agentDir, 'models.json'))
   modelRegistry.registerProvider('probe', {
     baseUrl, api: 'openai-completions', apiKey, models: [{ ...PROBE_MODEL, ...modelOverride }],
   })
   const model = modelRegistry.find('probe', 'probe-model')!
+  activeModel = model
   const { session } = await createAgentSession({
     cwd, agentDir, authStorage, modelRegistry, tools: [], noTools: 'all',
     sessionManager: PiSessionManager.inMemory(cwd), settingsManager, model,
@@ -273,8 +278,10 @@ describe('POO-439 retry behaviour over a loopback upstream', () => {
   it('POO-479: manual /compact still works — the summary request goes out despite the pin', { timeout: 30000 }, async () => {
     // session.compact() is NOT affected by enabled:false (agent-session.js
     // manual path): it issues its own summary request whose cap comes from
-    // the REAL reserveTokens (floor(0.8 × 16384) = 13107) — proving the pin
-    // keeps the threshold values live for the manual flow.
+    // the reserveTokens the pinned manager carries. POO-569 B0: that reserve
+    // is the per-model DERIVED summary reserve (PROBE_MODEL: window 200000,
+    // maxTokens 8192 → summaryReserve 8192, cap floor(0.8 × 8192) = 6553) —
+    // proving the pin keeps the derived values live for the manual flow.
     const upstream = await startUpstreamServer(res => {
       res.writeHead(200, { 'content-type': 'text/event-stream' })
       res.end(SSE_STOP)
@@ -292,9 +299,9 @@ describe('POO-439 retry behaviour over a loopback upstream', () => {
       expect(upstream.requests).toHaveLength(2)
       expect(compactionEvents).toEqual(['compaction_start:manual', 'compaction_end:manual'])
       expect(result?.summary.length).toBeGreaterThan(0)
-      // The summary request cap = floor(0.8 × the REAL reserveTokens 16384).
+      // The summary request cap = floor(0.8 × the derived summaryReserve 8192).
       const summaryCap = upstream.bodies[1]!.maxTokens ?? upstream.bodies[1]!.maxCompletionTokens
-      expect(summaryCap).toBe(13_107)
+      expect(summaryCap).toBe(6_553)
     } finally {
       s.cleanup()
       await closeServer(upstream.server)

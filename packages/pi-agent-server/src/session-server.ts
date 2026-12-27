@@ -28,6 +28,7 @@ import { PromptTurnContexts, createPiPromptEventDrain, type PromptTurnContext } 
 import { createPoloRetrySettingsManager } from './retry-policy.ts';
 import { createOutputLimitPolicy, installOutputLimitStream, installMicrocompactStream, type OutputLimitHooks, type OutputLimitPolicy } from './turn-runtime/output-limit.ts';
 import { DEFAULT_COMPACTION_RESERVE_TOKENS, createCompactionChain, runCompactionWithDeadline, appendCompactionEvent } from './turn-runtime/compaction.ts';
+import { deriveCompactionParams, type CompactionModelShape } from './turn-runtime/compaction-policy.ts';
 import { clearedResultFileName } from './turn-runtime/microcompact.ts';
 import { CONTINUATION_LIMITS, zeroAutoCounters } from './turn-runtime/turn-state-machine.ts';
 import { createTurnRuntime, type TurnRuntime, type TurnRuntimePlanDeps, type TurnRuntimePreDeliverDeps } from './turn-runtime/turn-runtime.ts';
@@ -419,6 +420,34 @@ let unsubscribeEvents: (() => void) | null = null;
 let activeTurnRuntime: TurnRuntime | null = null;
 let mainSettingsManager: ReturnType<typeof createPoloRetrySettingsManager> | null = null;
 const compactionChain = createCompactionChain();
+
+/**
+ * POO-569 B0 — the ACTIVE compaction model facts, read LIVE at call time.
+ * The settings-manager pin (retry-policy.ts) receives this closure and
+ * re-evaluates it on EVERY getCompactionSettings read, so a mid-session
+ * model switch retunes the summary reserve from the very next request. The
+ * module-level `piSession` (not a session-creation snapshot) is the source —
+ * plan 最易做错 #3.
+ */
+function activeCompactionModel(): CompactionModelShape | undefined {
+  return piSession?.agent.state.model as CompactionModelShape | undefined;
+}
+
+/**
+ * POO-569 B0 — the compaction THRESHOLD reserve the turn runtime (and the
+ * microcompact pressure trigger) consumes: under the policy flag it is the
+ * per-model `min(outReserve, window) + 13000` (compaction-policy.ts), NOT
+ * the SDK-facing summary reserve the settings manager now carries — the two
+ * are different values on purpose (plan 最易做错 #2). Flag off / no usable
+ * model window → the pre-policy fixed value from the settings manager.
+ */
+function activeThresholdReserveTokens(): number {
+  if (TURN_RUNTIME_FLAGS.modelCompactionPolicy) {
+    const params = deriveCompactionParams(activeCompactionModel());
+    if (params) return params.thresholdReserveTokens;
+  }
+  return mainSettingsManager?.getCompactionSettings().reserveTokens ?? DEFAULT_COMPACTION_RESERVE_TOKENS;
+}
 
 /**
  * POO-502: id-bearing steers are acknowledged (`steer_ack`) instead of being
@@ -1240,9 +1269,10 @@ async function ensureSession(): Promise<AgentSession> {
   // own properties on the instance, so createAgentSession's internal
   // reload() and any later setter cannot lose them; nothing is written to
   // the settings files.
-  sessionOptions.settingsManager = createPoloRetrySettingsManager(cwd, sessionOptions.agentDir);
+  sessionOptions.settingsManager = createPoloRetrySettingsManager(cwd, sessionOptions.agentDir, activeCompactionModel);
   // POO-479 unit 3: the runtime reads the LIVE compaction threshold inputs
-  // (reserveTokens stays real on this manager; retry-policy.ts).
+  // (retry-policy.ts keeps the pin; POO-569 B0: the threshold value itself
+  // derives per model through activeThresholdReserveTokens below).
   mainSettingsManager = sessionOptions.settingsManager;
   if (initConfig.model) {
     try {
@@ -1313,7 +1343,7 @@ async function ensureSession(): Promise<AgentSession> {
   ) {
     installMicrocompactStream(session, {
       contextWindow: () => piSession?.agent.state.model?.contextWindow ?? 0,
-      reserveTokens: () => mainSettingsManager?.getCompactionSettings().reserveTokens ?? DEFAULT_COMPACTION_RESERVE_TOKENS,
+      reserveTokens: () => activeThresholdReserveTokens(),
       writeClearedResult: createClearedResultWriter(initConfig.sessionPath),
       enabled: () => runtimeCompactionAutomation,
       onCleared: info => {
@@ -2544,7 +2574,9 @@ async function handleAdmittedPrompt(msg: Extract<InboundMessage, { type: 'prompt
         send({ type: 'event', canonicalTurnId: msg.canonicalTurnId, event: event as unknown as OutboundAgentEvent });
       },
       emitError: (message, code) => send({ type: 'error', canonicalTurnId: msg.canonicalTurnId, message, code }),
-      reserveTokens: () => mainSettingsManager?.getCompactionSettings().reserveTokens ?? DEFAULT_COMPACTION_RESERVE_TOKENS,
+      // POO-569 B0: the THRESHOLD reserve (per model under the policy flag) —
+      // not the settings manager's SUMMARY reserve.
+      reserveTokens: () => activeThresholdReserveTokens(),
       compactionChain,
       compactionInstructions: initConfig?.compactionInstructions,
       // POO-480 unit 7: the raise surface + the truncated-tool gate.

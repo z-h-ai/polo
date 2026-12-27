@@ -6,8 +6,9 @@
  * upstream, compaction requests identified by pi's SUMMARIZATION_SYSTEM_PROMPT).
  *
  * Contracts pinned here (plan §4 unit 3 + POO-479 review round):
- *  - the compaction THRESHOLD at four usage points (130,978 / 131,100 /
- *    151,000 / 171,000 against window 147456 → threshold 131,072): below it
+ *  - the compaction THRESHOLD at four usage points (113,362 / 113,484 /
+ *    151,000 / 171,000 against window 147456 → POO-569 B0 threshold 113,456
+ *    = window − min(outReserve 21000, 65536) − 13000): below it
  *    the next turn sends directly; above it the turn runtime PRE-SENDS a
  *    compaction first (the engine is pinned OFF and fires nothing);
  *  - the review-B1 judgment-baseline invariant: a reply AFTER a compaction
@@ -350,9 +351,12 @@ const summaryOkResponse = () => new Response(
   { status: 200, headers: { 'content-type': 'application/json' } },
 )
 
-test('W1 compaction threshold at four usage points: 130,978 sends directly; 131,100 / 151,000 / 171,000 pre-compact first', async () => {
-  const WINDOW = 147_456 // threshold = window − reserveTokens(16384) = 131,072
-  const POINTS = [130_978, 131_100, 151_000, 171_000]
+test('W1 compaction threshold at four usage points: 113,362 sends directly; 113,484 / 151,000 / 171,000 pre-compact first', async () => {
+  // POO-569 B0: threshold = window − min(outReserve, window) − 13000 with the
+  // custom-endpoint deepseek-flash's registered 65536 output → outReserve
+  // 21000 → threshold 113,456 (was window − 16384 = 131,072 pre-policy).
+  const WINDOW = 147_456 // threshold = window − (outReserve 21000 + 13000) = 113,456
+  const POINTS = [113_362, 113_484, 151_000, 171_000]
   // Shape-driven upstream: summaries always succeed; STREAMING replies come
   // off a script — per scenario [turnA (usage=U), turnB (usage=small)].
   const streamingScript: number[] = []
@@ -369,7 +373,7 @@ test('W1 compaction threshold at four usage points: 130,978 sends directly; 131,
     },
   }, async io => {
     for (const [scenario, point] of POINTS.entries()) {
-      const shouldCompact = point > 131_072
+      const shouldCompact = point > 113_456
       // Turn A: reports usage=U; itself never compacts (fresh small usage at entry).
       const turnA = await io.promptTurn(`s${scenario}-a`)
       expectTurnContract(turnA.turnId, turnA.events, 'completed', { compactions: 0 })
@@ -560,7 +564,7 @@ test('W7 a long tool execution arms nothing: the turn completes despite a tool s
 // ---------------------------------------------------------------------------
 
 test('W8 (B1) long-session loop: pre-send compaction keeps judging THIS turn — the reply is judged completed and the request SHRINKS', async () => {
-  const WINDOW = 147_456 // threshold 131,072
+  const WINDOW = 147_456 // POO-569 B0 threshold 113,456 (window − 21000 − 13000)
   const FILLERS = 30 // ~1500 tokens of reply text per turn (chars/4)
   let streamingRequests = 0
   let lastFillerRequestMessages = 0
@@ -588,6 +592,7 @@ test('W8 (B1) long-session loop: pre-send compaction keeps judging THIS turn —
     }
     lastFillerRequestMessages = fillerCounts.at(-1)!
     // The compacted turn: pre-send compaction fires (usage 131,100 crossed the
+    // B0 threshold 113,456 — the point predates the policy and still crosses).
     // threshold). With the B1 re-anchor the NEW reply must still be judged.
     const before = io.captured().length
     const turn = await io.promptTurn('turn whose history gets compacted first')
@@ -749,7 +754,7 @@ test('W12 (I4) abort DURING the pre-send compaction: aborted once, the held summ
 test('W13 (I4) overflow word-list hit WITHOUT window proximity → plain error, NO compaction (the finalized rule, second half)', async () => {
   let streamingRequests = 0
   await withWireWorker({
-    contextWindow: 200_000, // threshold 183,616 — the tiny usage is far away
+    contextWindow: 200_000, // B0 threshold 166,000 — the tiny usage is far away
     upstream: (body) => {
       if (isCompactionRequest(body)) return summaryOkResponse()
       streamingRequests++

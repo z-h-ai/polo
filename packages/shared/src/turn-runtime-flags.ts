@@ -69,6 +69,17 @@ export const TURN_RUNTIME_FLAGS = {
    * 开，信封与瘦身才生效。
    */
   compactionAutomation: true,
+  /**
+   * POO-569 B0 (plan 回滚)：false = the compaction parameters fall back to
+   * the pre-policy fixed values — the settings-file/SDK-default
+   * reserveTokens (16384) for both the runtime threshold and the summary
+   * request cap, keepRecentTokens untouched. true = both knobs derive from
+   * the ACTIVE model's metadata per turn (turn-runtime/compaction-policy.ts;
+   * the settings-manager pin in retry-policy.ts evaluates the closure on
+   * every read, so a mid-session model switch retunes the very next
+   * request).
+   */
+  modelCompactionPolicy: true,
 }
 
 /**
