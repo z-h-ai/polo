@@ -336,7 +336,8 @@ export type DepositIneligibilityReason =
   | 'duplicate-key'  // 同键已有条目，不出新
   | 'reserved-name'  // 名字撞内置保留名（按名字归一键判定）
   | 'duplicate-name' // 同层已有同名条目，跳过
-  | 'empty-name';    // 落盘名清洗后为空（trim/剥 \p{C} 后无剩），不沉淀（store 在锁内直接跳过，不进 evaluateDepositEligibility）
+  | 'empty-name'     // 落盘名清洗后为空（trim/剥 \p{C} 后无剩），不沉淀（store 在锁内直接跳过，不进 evaluateDepositEligibility）
+  | 'unpublishable-name'; // 落盘名不可发布（isPublishableSubAgentName：含保留序列/清洗改写/超长），不沉淀（store 在锁内直接跳过，不进 evaluateDepositEligibility；沉淀了也进不了目录）
 
 export type DepositEligibility =
   | { eligible: true }

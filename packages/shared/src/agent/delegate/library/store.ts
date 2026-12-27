@@ -10,13 +10,14 @@
  * types.ts 的 SubAgentLibraryFile（v=1 投影形状：layer/scope 戳/revision/
  * agents/dismissed）。
  *
- * 读三态（卡 C 审查）：缺文件 = 不存在；JSON 解析失败 = 损坏；v≠1 /
- * layer 或 scope 戳不符 / 顶层容器形状无法解释 = 不可用。listAgents 对
- * 三态一律读作 []（不抛不删不落盘）；写路径（saveDeposit / deleteAgent）
- * 在锁内**直读磁盘**现值（绕过读缓存，先例 remembered-grants-store 的
- * transact）区别对待：不可用 → 抛错拒绝写入（绝不静默覆盖版本不符/戳
- * 不符的文件）；损坏 → 先改名保全 `<原名>.corrupt-<ts>` 再按空档重建
- * （同 remembered-grants-store 先例）；行级坏行 / 坏墓碑降级跳过，不整档
+ * 读三态（卡 C 审查）：缺文件 = 不存在；JSON 解析失败（含顶层非对象）=
+ * 损坏；v≠1 / layer 或 scope 戳不符 / 顶层容器形状无法解释 = 不可用。
+ * listAgents 对三态一律读作 []（不抛不删不落盘）；写路径（saveDeposit /
+ * deleteAgent）在锁内**直读磁盘**现值（绕过读缓存，先例
+ * remembered-grants-store 的 transact）区别对待：不可用 → 抛错拒绝写入
+ * （绝不静默覆盖版本不符/戳不符的文件）；损坏 → 按空档重建，原档在写前
+ * 一刻（校验全过后）改名保全 `<原名>.corrupt-<ts>`（同
+ * remembered-grants-store 先例）；行级坏行 / 坏墓碑降级跳过，不整档
  * 判死。
  *
  * 写 = withCrossProcessFileLockSync + atomicWriteFileSync(0o600)（同
@@ -59,7 +60,7 @@ import {
   type DepositEvidenceDraft,
   type DepositIneligibilityReason,
 } from './engine.ts';
-import { buildSubAgentBrief, sanitizeDepositName } from './normalize.ts';
+import { buildSubAgentBrief, isPublishableSubAgentName, sanitizeDepositName } from './normalize.ts';
 import {
   SUB_AGENT_DEPOSIT_ID_PREFIX,
   SUB_AGENT_EVIDENCE_SAMPLE_DELEGATE_IDS_MAX,
@@ -232,11 +233,11 @@ function parseAgentRow(raw: unknown, layer: BrainLibraryLayer): SubAgentDefiniti
 }
 
 /**
- * 磁盘读三态（卡 C 审查）：missing = 缺文件；corrupt = JSON 解析失败；
- * unusable = 可解析但 v≠1、layer/scope 戳不符或顶层容器形状无法解释。
- * 读侧三态都当不存在（listAgents 读作 []，不抛不删）；写侧区别对待：
- * unusable 拒绝覆盖（文件不属于这里，绝不能重建），corrupt 改名保全后
- * 重建。
+ * 磁盘读三态（卡 C 审查）：missing = 缺文件；corrupt = JSON 解析失败
+ * （含顶层非对象）；unusable = 可解析但 v≠1、layer/scope 戳不符或顶层
+ * 容器形状无法解释。读侧三态都当不存在（listAgents 读作 []，不抛不删）；
+ * 写侧区别对待：unusable 拒绝覆盖（文件不属于这里，绝不能重建），corrupt
+ * 在写前一刻（校验全过后）改名保全再按空档重建。
  */
 type LibraryDiskRead =
   | { state: 'missing' }
@@ -392,17 +393,24 @@ function preserveCorruptFileAside(filePath: string): void {
  * 层条目目录不应被同机其他用户枚举，connectors/storage.ts 先例）。只有
  * 写成功才换缓存；写失败（EACCES/ENOSPC/EBUSY…）删掉该缓存键并原样抛
  * 出——磁盘没变，下一读直读磁盘，决不能把没落盘的内存态当已写好。
+ * 写成功后的 stat 只服务于缓存新鲜度（同毫秒同长度写入防旧值命中）：它
+ * 失败不算写失败，只删缓存键（下一读直读磁盘取真相），不向上报错。
  */
 function persistLibraryFile(filePath: string, scope: SubAgentScopeStamp, next: SubAgentLibraryFile): void {
   const cacheKey = cacheKeyFor(filePath, scope);
   try {
     mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
     atomicWriteFileSync(filePath, `${JSON.stringify(next, null, 2)}\n`, 0o600);
-    const stats = statSync(filePath);
-    libraryFileCache.set(cacheKey, { mtimeMs: stats.mtimeMs, size: stats.size, file: next });
   } catch (error) {
     libraryFileCache.delete(cacheKey);
     throw error;
+  }
+  // 原子写已成功：stat 失败（如目录权限收紧）只影响缓存可用性，不是写失败。
+  try {
+    const stats = statSync(filePath);
+    libraryFileCache.set(cacheKey, { mtimeMs: stats.mtimeMs, size: stats.size, file: next });
+  } catch {
+    libraryFileCache.delete(cacheKey);
   }
 }
 
@@ -483,9 +491,11 @@ function assertValidEvidenceDraft(evidence: DepositEvidenceDraft, name: string):
  * 沉淀创建（两个写入时机之一）。锁内**直读磁盘**现值（绕过读缓存）并重
  * 跑资格判定（墓碑 → 同键 → 保留名 → 同层重名），通过才追加条目并
  * revision+1。不可用档（v≠1/戳不符）→ 抛错拒绝（不静默覆盖）；损坏档
- * → 先改名保全再按空档重建。写不进去的情形返回 skipped（数据态，不是
- * 错误）；scope/路径非法或写侧校验不过（title 超 60、证据形状/上限/枚
- * 举违规）是调用方 bug，抛错。
+ * → 按空档重建，改名保全挪到全部校验通过后的写前一刻（D 复查收口：调
+ * 用方 bug 抛错、数据态跳过的路径都不留磁盘副作用）。写不进去的情形返
+ * 回 skipped（数据态，不是错误；清洗后为空、不可发布名、资格裁决不过）；
+ * scope/路径非法或写侧校验不过（title 超 60、证据形状/上限/枚举违规）
+ * 是调用方 bug，抛错。
  */
 export function saveDeposit(input: SaveDepositInput): SaveDepositOutcome {
   const { filePath, lockDir } = resolveLibraryLocations(input.layer, input.scope, input.workspaceRoot);
@@ -499,16 +509,22 @@ export function saveDeposit(input: SaveDepositInput): SaveDepositOutcome {
     if (fresh.state === 'ok') {
       base = fresh.file;
     } else {
-      if (fresh.state === 'corrupt') preserveCorruptFileAside(filePath);
+      // 损坏/缺文件按空档重建；损坏档的改名保全在下方写前一刻做。
       base = emptyLibraryFile(input.layer, input.scope);
     }
-    // 落盘名 = 清洗后的标题（trim + 剥 \p{C}；卡 B 引用按
-    // def.name === agentRef.trim() 精确匹配）；剥后为空 → 跳过沉淀。
+    // 落盘名 = 清洗后的标题（空白折叠 + trim + 剥 \p{C}，幂等；卡 B 引用
+    // 按 def.name === agentRef.trim() 精确匹配）；剥后为空 → 跳过沉淀。
     const name = sanitizeDepositName(input.title);
     if (!name) return { status: 'skipped' as const, reason: 'empty-name' };
     if (name.length > SUB_AGENT_NAME_MAX_CHARS) {
       throw new Error(`Brain library deposit title exceeds ${SUB_AGENT_NAME_MAX_CHARS} chars: ${JSON.stringify(name)}`);
     }
+    // 不可发布名 → 数据态跳过（D 复查收口，判定单源 isPublishableSubAgentName，
+    // 与 catalog 下发同一把尺子）：含保留序列（尖括号、「 — 」分隔符）或
+    // 会被清洗改写的名字，沉淀了也进不了目录（catalog 按可发布名整条跳
+    // 过），白占条目与墓碑空间。标题含尖括号是数据态，不是调用方 bug，
+    // 不抛错。
+    if (!isPublishableSubAgentName(name)) return { status: 'skipped' as const, reason: 'unpublishable-name' };
     assertValidEvidenceDraft(input.evidence, name);
     const key = makeLibraryBucketKey(name, input.capability, input.tier);
     if (!key) throw new Error(`Brain library deposit title is not bucketable: ${JSON.stringify(name)}`);
@@ -538,6 +554,9 @@ export function saveDeposit(input: SaveDepositInput): SaveDepositOutcome {
       revision: base.revision + 1,
       updatedAt: now,
     };
+    // 损坏档写前改名保全（先例 remembered-grants-store）：放在全部校验
+    // 与资格裁决之后、原子写之前——上面任何抛错/跳过路径都不碰磁盘。
+    if (fresh.state === 'corrupt') preserveCorruptFileAside(filePath);
     persistLibraryFile(filePath, input.scope, next);
     return { status: 'created' as const, agent };
   });

@@ -3,7 +3,7 @@
  * 内置子智能体定义（LB-02 的类型面部分；协调器/存储/目录分别在卡 B/C/D）。
  */
 import { describe, expect, it } from 'bun:test';
-import { normalizeTitleKey, buildSubAgentBrief } from '../delegate/library/normalize.ts';
+import { normalizeTitleKey, buildSubAgentBrief, sanitizeDepositName } from '../delegate/library/normalize.ts';
 import {
   BUILTIN_SUB_AGENTS,
   BUILTIN_SUB_AGENT_SCOUT,
@@ -84,6 +84,22 @@ describe('buildSubAgentBrief — 沉淀 brief 固定模板（不存自由文本�
     const a = buildSubAgentBrief({ name: '整理会议纪要', capability: 'write', tier: 'runner' });
     const b = buildSubAgentBrief({ name: '整理会议纪要', capability: 'write', tier: 'runner' });
     expect(a).toBe(b);
+  });
+});
+
+describe('sanitizeDepositName — 沉淀名落盘清洗（D 复查收口：幂等）', () => {
+  it('剥 \\p{C} 后再折叠 trim 一次：`a \\u200B b` 一次清洗即 `a b`（不再要两次）', () => {
+    expect(sanitizeDepositName('a \u200B b')).toBe('a b');
+    // 首尾空白 + 控制字符：剥除暴露的首尾空白由第二轮 trim 收掉。
+    expect(sanitizeDepositName('  核对引用 \u200B ')).toBe('核对引用');
+    expect(sanitizeDepositName('坏\n名\u001B称')).toBe('坏 名称');
+  });
+
+  it('幂等：清洗两次结果 === 清洗一次（落盘名恒是清洗的不动点）', () => {
+    const samples = ['a \u200B b', '  核对引用 \u200B ', '坏\n名\u001B称 第二行', 'deploy-🚀 fast', 'a  b', '核对引用'];
+    for (const sample of samples) {
+      expect(sanitizeDepositName(sanitizeDepositName(sample))).toBe(sanitizeDepositName(sample));
+    }
   });
 });
 

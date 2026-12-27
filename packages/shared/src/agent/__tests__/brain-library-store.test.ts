@@ -499,6 +499,49 @@ describe('卡 C 审查回归（P2-c）：沉淀名清洗', () => {
   });
 });
 
+describe('D 复查收口：不可发布名跳过（unpublishable-name）与码元长度口径', () => {
+  it('保留序列标题 → skipped/unpublishable-name，且不落盘：HTML 尖括号与目录分隔符', () => {
+    const scope = { accountId: 'acc-unpub', productSpaceId: 'ps-unpub', workspaceId: 'ws-unpub' };
+    const filePath = personalLibraryFilePath(scope);
+    // 尖括号标题是数据态不是调用方 bug：跳过沉淀，不抛错（沉淀了也进不了
+    // 目录——catalog 按可发布名整条跳过，白占条目）。
+    expect(saveDeposit(depositInput({ scope, title: '修复 <div> 闭合', now: 1_000 })))
+      .toEqual({ status: 'skipped', reason: 'unpublishable-name' });
+    // 「 — 」是目录行「名 — 徽标」的分隔符，名字里出现即无法原样解析行。
+    expect(saveDeposit(depositInput({ scope, title: '对比 A — B', capability: 'bash', now: 2_000 })))
+      .toEqual({ status: 'skipped', reason: 'unpublishable-name' });
+    // 数据态跳过不落盘：该 scope 读作空、文件不存在。
+    expect(listAgents('personal', scope)).toEqual([]);
+    expect(existsSync(filePath)).toBe(false);
+  });
+
+  it('清洗改写类标题（ZWSP）：落盘名清洗一次即幂等干净名 `a b`，可发布正常沉淀', () => {
+    // 说明：本用例落在 sanitizeDepositName 幂等修复**之后**的口径——修复
+    // 前落盘名是 `a  b`（ZWSP 剥除暴露的双空格脏形，会被目录清洗改写 →
+    // 不可发布 → 跳过）；修复后清洗一次即 `a b`（清洗不动点、可发布）。
+    // 落盘名按清洗后的名字判可发布性（首尾空白类脏标题照常沉淀为干净名，
+    // 不因原始标题带脏字符而丢沉淀），故此处为 created 而非 skipped。
+    const scope = { accountId: 'acc-zwsp', productSpaceId: 'ps-zwsp', workspaceId: 'ws-zwsp' };
+    const outcome = saveDeposit(depositInput({ scope, title: 'a \u200B b', now: 1_000 }));
+    expect(outcome.status).toBe('created');
+    if (outcome.status !== 'created') return;
+    expect(outcome.agent.name).toBe('a b');
+    expect(listAgents('personal', scope).map(a => a.name)).toEqual(['a b']);
+  });
+
+  it('码元长度口径（与 contract 引用侧一致）：61 码元拒写（抛错不落盘）、60 码元正常 created', () => {
+    const scope = { accountId: 'acc-unit', productSpaceId: 'ps-unit', workspaceId: 'ws-unit' };
+    // 'a'.repeat(59) + '😀' = 61 码元（60 码点）：码元超限 → 写侧校验抛错
+    // （调用方 bug，同 title 超 60），不落盘（按码点口径会误放行成「目录
+    // 可下发、引用必拒」的条目）。
+    expect(() => saveDeposit(depositInput({ scope, title: 'a'.repeat(59) + '😀' }))).toThrow();
+    expect(listAgents('personal', scope)).toEqual([]);
+    // 'a'.repeat(58) + '😀' = 60 码元：恰好在上限内，正常创建。
+    expect(saveDeposit(depositInput({ scope, title: 'a'.repeat(58) + '😀', now: 1_000 })).status).toBe('created');
+    expect(listAgents('personal', scope).map(a => a.name)).toEqual(['a'.repeat(58) + '😀']);
+  });
+});
+
 describe('卡 C 审查回归（P3-4）：写侧严格校验', () => {
   it('title 超 60、证据枚举/形状/样例上限违规 → 抛错（调用方 bug），不落任何文件', () => {
     const scope = { accountId: 'acc-strict', productSpaceId: 'ps-strict', workspaceId: 'ws-strict' };

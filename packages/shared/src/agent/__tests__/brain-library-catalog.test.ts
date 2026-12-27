@@ -89,8 +89,9 @@ describe('isPublishableSubAgentName — 可发布名判定（POO-559 卡 D 跨�
     expect(isPublishableSubAgentName('deploy-🚀 fast')).toBe(true);
     // 目录行的名字不嵌在引号里：引号/反斜杠是合法名字字符，不剥。
     expect(isPublishableSubAgentName('说"hi"\\反斜杠')).toBe(true);
-    // 60 码点（astral 字符整只保留，不切出孤立代理项）恰好可发布。
-    expect(isPublishableSubAgentName('a'.repeat(59) + '😀')).toBe(true);
+    // 恰 60 码元（58 + 代理对 2，astral 字符整只保留）恰好可发布（D 复查
+    // 收口：长度按码元计，与 contract.ts 引用侧同一把尺）。
+    expect(isPublishableSubAgentName('a'.repeat(58) + '😀')).toBe(true);
     expect(isPublishableSubAgentName('文'.repeat(SUB_AGENT_NAME_MAX_CHARS))).toBe(true);
   });
 
@@ -108,8 +109,10 @@ describe('isPublishableSubAgentName — 可发布名判定（POO-559 卡 D 跨�
     expect(isPublishableSubAgentName('a \u200B b')).toBe(false);
     // 控制符剥完为空。
     expect(isPublishableSubAgentName('\u0008\u0008')).toBe(false);
-    // 超 60 码点：按码点截断后不等于自身。
+    // 超 60 码元：超长直接拒（码元口径，与 contract.ts 引用侧一致——
+    // 61 码元 = 60 码点的代理对收尾名，按码点看「恰好」但引用侧必拒）。
     expect(isPublishableSubAgentName('a'.repeat(61))).toBe(false);
+    expect(isPublishableSubAgentName('a'.repeat(59) + '😀')).toBe(false);
     expect(isPublishableSubAgentName('a'.repeat(60) + '😀')).toBe(false);
   });
 

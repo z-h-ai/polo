@@ -7,8 +7,9 @@
  *
  * POO-559 卡 D 在此追加目录印名侧的两个导出：sanitizeSubAgentCatalogName
  * （目录行名字的清洗，catalog.ts 同用一份）与 isPublishableSubAgentName
- * （可发布名判定，卡 C 的 store 写入侧将复用它拒绝不可发布名）——清洗
- * 逻辑单源在这里，防目录块与判定两处漂移。
+ * （可发布名判定；store 写入侧在 saveDeposit 用它把不可发布名数据态跳过，
+ * catalog 下发侧用它整条跳过不可发布条目）——清洗逻辑单源在这里，防目
+ * 录块与判定两处漂移。
  *
  * 沉淀 brief 用固定模板生成、不存自由文本：模板只嵌清洗后的条目名与
  * capability/tier，长度有界（≤600）。清洗（单行化、剥引号/反斜杠与控制/
@@ -53,13 +54,22 @@ function sanitizeTemplateText(text: string, maxChars: number): string {
 }
 
 /**
- * 沉淀条目名的落盘清洗（卡 C 审查）：空白折叠 → trim → 剥控制/格式字符
- * （\p{C}，与 brief 模板同姿态；剥除后再 trim 一次，防剥除暴露首尾空白）。
- * 引用侧按 def.name === agentRef.trim() 精确匹配（卡 B），落盘名必须
- * trim；剥后为空的名字不可沉淀（调用方跳过，不落盘）。
+ * 沉淀条目名的落盘清洗（卡 C 审查；D 复查收口补幂等）：空白折叠 → trim
+ * → 剥控制/格式字符（\p{C}，与 brief 模板同姿态）→ **剥除后再折叠 trim
+ * 一次**——ZWSP 这类不属 \s 的格式符剥掉后，原被它隔开的两个空格要靠
+ * 第二轮折叠合并（`a \u200B b` 一次清洗即 `a b`，不再要两次）。因此本
+ * 函数幂等：清洗两次结果恒等于清洗一次，落盘名必是清洗的不动点（不会
+ * 带着会被目录清洗再改写的脏形入库）。引用侧按 def.name ===
+ * agentRef.trim() 精确匹配（卡 B），落盘名必须 trim；剥后为空的名字不可
+ * 沉淀（调用方跳过，不落盘）。
  */
 export function sanitizeDepositName(name: string): string {
-  return name.replace(/\s+/g, ' ').trim().replace(/\p{C}+/gu, '').trim();
+  return name
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/\p{C}+/gu, '')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 /**
@@ -100,15 +110,21 @@ export function sanitizeSubAgentCatalogName(name: string): string {
 const UNPUBLISHABLE_NAME_SEQUENCES: readonly string[] = ['</sub_agents>', '<', '>', ' — '];
 
 /**
- * 可发布名判定（POO-559 卡 D，跨卡契约）：名字清洗后等于自身（含
- * \u00a0、ZWJ/ZWSP、超长等任何会被清洗改写的名字都不可发布——否则目录
- * 印的是清洗后的展示名，模型照抄，协调器按原名解析即 Unknown agent），
- * 且不含保留序列。目录下发（catalog.ts）对不可发布条目整条跳过、不破坏
- * 块结构；**卡 C 的 store 写入侧将用它拒绝不可发布名**（卡 D 只出判定
- * 与测试，不改卡 C 文件）。空名不可发布。
+ * 可发布名判定（POO-559 卡 D，跨卡契约；D 复查收口统一长度口径）：长度
+ * 按**码元**（String.length）计——与 contract.ts 引用侧的 agent 名上限
+ * 同口径（超限名在解析层就会被拒，目录若下发、模型照抄必被拒；60 码点
+ * 最长可占 120 码元，按码点放行会造成「目录有、引用拒」的缺口）；不含
+ * 保留序列；名字清洗后等于自身（含 \u00a0、ZWJ/ZWSP 等任何会被清洗改写
+ * 的名字都不可发布——否则目录印的是清洗后的展示名，模型照抄，协调器按
+ * 原名解析即 Unknown agent）。消费方两处口径一致：目录下发（catalog.ts）
+ * 对不可发布条目整条跳过、不破坏块结构；store 写入侧（saveDeposit）对
+ * 不可发布名数据态跳过、不沉淀（沉淀了也进不了目录，白占条目）。空名
+ * 不可发布。
  */
 export function isPublishableSubAgentName(name: string): boolean {
   if (name.length === 0) return false;
+  // 码元口径与 contract.ts 的 DELEGATE_AGENT_NAME_MAX_CHARS 校验一致。
+  if (name.length > SUB_AGENT_NAME_MAX_CHARS) return false;
   if (UNPUBLISHABLE_NAME_SEQUENCES.some(seq => name.includes(seq))) return false;
   return sanitizeSubAgentCatalogName(name) === name;
 }
