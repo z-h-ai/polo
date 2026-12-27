@@ -58,7 +58,10 @@ describe('session tool safe-mode classification', () => {
 });
 
 describe('delegate safe-mode classification (POO-533 H3/M9)', () => {
-  it('allows the delegate tool in safe mode (the brain is read-only, PM-01)', () => {
+  it('allows the delegate tool in safe mode (restricted modes pin the brain capability to read, PM-01 via P0-1 pinning)', () => {
+    // POO-553 审查修复（owner 裁决）：safe/ask 模式下协调器把 capability 钉
+    // 为 read——写/命令工具面对受限模式下的脑子不存在，注册旗标
+    // readOnly:true / safeMode:'allow' 的只读前提因此成立。
     const result = shouldAllowToolInMode('mcp__session__delegate', {}, 'safe');
     expect(result.allowed).toBe(true);
   });
@@ -66,8 +69,9 @@ describe('delegate safe-mode classification (POO-533 H3/M9)', () => {
   it('use_tool({name: delegate}) re-classifies through the SAME rule and is allowed (M9)', () => {
     // The dispatcher unwrap re-classifies the INNER tool — an Explore-mode
     // session dispatching use_tool({name:'delegate'}) must get the same
-    // verdict as the direct call (allowed — the brain is read-only), never a
-    // dispatcher-envelope blanket block or a blanket bypass.
+    // verdict as the direct call (allowed — restricted modes pin the brain's
+    // capability to 'read' at the coordinator), never a dispatcher-envelope
+    // blanket block or a blanket bypass.
     const result = shouldAllowToolInMode('mcp__session__use_tool', { name: 'delegate', arguments: {} }, 'safe');
     expect(result.allowed).toBe(true);
   });
@@ -88,11 +92,30 @@ describe('delegate three-mode verdict is channel-independent (POO-535, UC-04)', 
   for (const toolName of ['mcp__session__delegate', 'delegate']) {
     it(`classifies ${toolName} identically across safe / ask / allow-all`, () => {
       const safe = shouldAllowToolInMode(toolName, {}, 'safe');
-      expect(safe.allowed).toBe(true); // PM-01: the brain is read-only
+      expect(safe.allowed).toBe(true); // PM-01: restricted modes pin the brain capability to read
       const ask = shouldAllowToolInMode(toolName, {}, 'ask');
       expect(ask.allowed).toBe(true); // ask mode prompts, never blanket-blocks
       const allowAll = shouldAllowToolInMode(toolName, {}, 'allow-all');
       expect(allowAll.allowed).toBe(true);
     });
   }
+});
+
+describe('pinDelegateCapabilityToMode（P0-1：受限模式钉档，owner 裁决）', () => {
+  // safe / ask → read（write/bash 请求降为 read）；allow-all / 未知 / 缺省
+  // → 照请求。只紧不松。
+  it('safe 与 ask 一律钉 read；allow-all 与缺省照请求', async () => {
+    const { pinDelegateCapabilityToMode } = await import('../delegate/contract.ts');
+    for (const mode of ['safe', 'ask'] as const) {
+      expect(pinDelegateCapabilityToMode('read', mode)).toBe('read');
+      expect(pinDelegateCapabilityToMode('write', mode)).toBe('read');
+      expect(pinDelegateCapabilityToMode('bash', mode)).toBe('read');
+    }
+    expect(pinDelegateCapabilityToMode('read', 'allow-all')).toBe('read');
+    expect(pinDelegateCapabilityToMode('write', 'allow-all')).toBe('write');
+    expect(pinDelegateCapabilityToMode('bash', 'allow-all')).toBe('bash');
+    // 未知/缺省模式不钉（照请求——协调器侧 undefined 的历史调用方）。
+    expect(pinDelegateCapabilityToMode('bash', undefined)).toBe('bash');
+    expect(pinDelegateCapabilityToMode('write', 'some-future-mode')).toBe('write');
+  });
 });

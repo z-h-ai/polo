@@ -5,6 +5,7 @@ import { describe, expect, it } from 'bun:test';
 import {
   DELEGATE_EXPLICITLY_EXCLUDED_TOOLS,
   DELEGATE_TOOL_WHITELIST,
+  capabilityBuiltinTools,
   delegateLogicalToolName,
   delegateProxyToolName,
   isDelegateToolAllowed,
@@ -40,7 +41,7 @@ describe('delegate 工具白名单', () => {
     }
   });
 
-  it('写工具与宿主工具不在清单内（PM-03：首版只读）', () => {
+  it('写工具不在只读基线清单内；宿主工具任何档位都不在（PM-03 基线）', () => {
     for (const name of ['bash', 'edit', 'write', 'edit_file_at', 'browser_tool', 'polo_image_generate', 'polo_image_batch', 'polo_publish_airdrop', 'call_llm', 'render_ui', 'generate_app']) {
       expect(isDelegateToolAllowed(name)).toBe(false);
     }
@@ -49,6 +50,46 @@ describe('delegate 工具白名单', () => {
   it('白名单与显式排除名单无交集', () => {
     for (const name of DELEGATE_TOOL_WHITELIST) {
       expect(DELEGATE_EXPLICITLY_EXCLUDED_TOOLS.has(name)).toBe(false);
+    }
+    // POO-553 第二裁定：bash/edit/write 改随档位，不再在显式排除名单里
+    // 一刀切（防嵌套/宿主工具/网络面的排除保持不变）。
+    expect(DELEGATE_EXPLICITLY_EXCLUDED_TOOLS.has('bash')).toBe(false);
+    expect(DELEGATE_EXPLICITLY_EXCLUDED_TOOLS.has('edit')).toBe(false);
+    expect(DELEGATE_EXPLICITLY_EXCLUDED_TOOLS.has('write')).toBe(false);
+    expect(DELEGATE_EXPLICITLY_EXCLUDED_TOOLS.has('use_tool')).toBe(true);
+    expect(DELEGATE_EXPLICITLY_EXCLUDED_TOOLS.has('spawn_session')).toBe(true);
+  });
+});
+
+describe('POO-553 第二裁定 — 档位内建工具集与复判（capability）', () => {
+  it('capabilityBuiltinTools：read 只读；write 加 edit/write；bash 再加 bash', () => {
+    expect(capabilityBuiltinTools('read')).toEqual(['read', 'grep', 'find', 'ls']);
+    expect(capabilityBuiltinTools('write')).toEqual(['read', 'grep', 'find', 'ls', 'edit', 'write']);
+    expect(capabilityBuiltinTools('bash')).toEqual(['read', 'grep', 'find', 'ls', 'edit', 'write', 'bash']);
+  });
+
+  it('复判按档位：edit/write 对 write/bash 档放行、对 read 档拒；bash 只对 bash 档放行', () => {
+    // read（缺省）：写与命令一律不存在。
+    expect(judgeDelegateToolRequest('edit', 'read').allowed).toBe(false);
+    expect(judgeDelegateToolRequest('write', 'read').allowed).toBe(false);
+    expect(judgeDelegateToolRequest('bash', 'read').allowed).toBe(false);
+    expect(judgeDelegateToolRequest('bash').allowed).toBe(false); // 缺省 = read
+    // write：写放行、命令仍拒。
+    expect(judgeDelegateToolRequest('edit', 'write')).toEqual({ allowed: true, logicalName: 'edit' });
+    expect(judgeDelegateToolRequest('write', 'write')).toEqual({ allowed: true, logicalName: 'write' });
+    expect(judgeDelegateToolRequest('bash', 'write').allowed).toBe(false);
+    // bash：写＋命令都放行。
+    expect(judgeDelegateToolRequest('edit', 'bash').allowed).toBe(true);
+    expect(judgeDelegateToolRequest('write', 'bash').allowed).toBe(true);
+    expect(judgeDelegateToolRequest('bash', 'bash')).toEqual({ allowed: true, logicalName: 'bash' });
+  });
+
+  it('防嵌套与宿主工具的排除不随档位放开', () => {
+    for (const capability of ['read', 'write', 'bash'] as const) {
+      expect(judgeDelegateToolRequest('mcp__session__delegate', capability).allowed).toBe(false);
+      expect(judgeDelegateToolRequest('use_tool', capability).allowed).toBe(false);
+      expect(judgeDelegateToolRequest('spawn_session', capability).allowed).toBe(false);
+      expect(judgeDelegateToolRequest('call_llm', capability).allowed).toBe(false);
     }
   });
 });

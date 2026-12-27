@@ -11,7 +11,6 @@ mock.module('../../project-members/service', () => ({
 }))
 
 import {
-  MAX_CONCURRENT_RUNS,
   ProjectAutomationScheduler,
   type ProjectAutomationSchedulerDeps,
 } from '../scheduler'
@@ -24,13 +23,15 @@ import type {
 import { setRuntimeActiveProductSpace, setRuntimeActiveProductSpaceAccount } from '../../runtime/product-space-executions'
 
 /**
- * POO-503 (审查 V1): the local concurrency ceiling. Every dispatch holds a
- * slot; with the ceiling reached further dispatches PARK in a FIFO queue
- * (manual runs enter at the FRONT) and start automatically when a slot
- * frees — the caller is never blocked. Slots are released at: any settlement
- * (ok/failed/skipped), a pre-run failure, and a rejected claim. Every STARTED
- * run carries a watchdog so a turn that never reaches the settlement hook
- * cannot hold its slot forever.
+ * POO-503 (审查 V1) → POO-553（2026-12-26 用户裁定）：本地并发上限
+ * （原 MAX_CONCURRENT_RUNS=2 与 FIFO run queue）完全取消——到期任务全部
+ * 同时起跑，不设数值天花板，也不加替代性软限制。
+ *
+ * Pinned here (RML-04):
+ *  - 一次到期 >2 个任务全部同时起跑（原语义：第 3 个起在 FIFO 队列里等槽）；
+ *  - 每个已派发运行仍有一个 watchdog（wedged worker 不会永远挂着）；
+ *  - 崩溃/异常收尾结算回归不变（thrown claim 不 wedge 调度器、被拒 claim
+ *    照常应答调用方、pre-run failure 照常写记录）。
  */
 
 const ACCOUNT = 'account-1'
@@ -44,7 +45,7 @@ function makeAutomation(overrides: Partial<ProjectAutomationWithRecords> = {}): 
   return {
     id: AUTOMATION_ID,
     projectId: PROJECT_ID,
-    name: '并发受限的任务',
+    name: '并发任务',
     kind: 'triggered',
     schedule: { freq: 'daily', time: '09:00' },
     trigger: { event: 'labelAdd', labelId: 'lbl-conc' },
@@ -61,7 +62,7 @@ function makeAutomation(overrides: Partial<ProjectAutomationWithRecords> = {}): 
 }
 
 /** A record stamped at `now` — keeps the startup catch-up a no-op so the
- * test's explicit dispatches own the slots. */
+ * test's explicit dispatches own the run bookkeeping. */
 function handledAt(nowMs: number): ProjectAutomationRunRecord {
   return {
     id: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
@@ -92,8 +93,6 @@ interface Harness {
   claimClaimed: { value: boolean }
   /** When true, the claim call itself THROWS (network error / 5xx — A1). */
   claimThrows: { value: boolean }
-  /** The raw slot counter (white-box assertion on the semaphore). */
-  activeRuns(): number
   runIds(): string[]
   isRunPending(runId: string): boolean
   refreshWith(automation: ProjectAutomationWithRecords): Promise<void>
@@ -102,8 +101,8 @@ interface Harness {
 
 const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
 
-/** Poll until `cond` holds — queued starts ride releaseSlot's sync handoff
- * plus async claim chains, so poll instead of timing exact ticks. */
+/** Poll until `cond` holds — started runs ride async claim chains, so poll
+ * instead of timing exact ticks. */
 async function waitFor(cond: () => boolean, timeoutMs = 2_000): Promise<void> {
   const startedAt = Date.now()
   while (!cond()) {
@@ -112,7 +111,7 @@ async function waitFor(cond: () => boolean, timeoutMs = 2_000): Promise<void> {
   }
 }
 
-function makeHarness(options: { maxConcurrentRuns: number; runWatchdogMs?: number } ): Harness {
+function makeHarness(options: { runWatchdogMs?: number } = {}): Harness {
   const records: Harness['records'] = []
   const startedRunIds: string[] = []
   const startedAutomationIds: string[] = []
@@ -168,7 +167,6 @@ function makeHarness(options: { maxConcurrentRuns: number; runWatchdogMs?: numbe
     // The retry ladder must stay out of the way: a watchdog failure writes
     // its record but the retry timer must not fire inside the test window.
     retryDelaysMs: [60_000, 60_000],
-    maxConcurrentRuns: options.maxConcurrentRuns,
     ...(options.runWatchdogMs !== undefined ? { runWatchdogMs: options.runWatchdogMs } : {}),
     logger: { info: () => {}, warn: () => {}, error: () => {} },
   }
@@ -183,7 +181,6 @@ function makeHarness(options: { maxConcurrentRuns: number; runWatchdogMs?: numbe
     settle: (index, outcome) => scheduler.onRunSettled(runIds[index]!, outcome),
     claimClaimed,
     claimThrows,
-    activeRuns: () => (scheduler as unknown as { activeRuns: number }).activeRuns,
     runIds: () => runIds,
     isRunPending: (runId) => scheduler.isRunPending(runId),
     refreshWith: async (automation) => {
@@ -197,194 +194,122 @@ function makeHarness(options: { maxConcurrentRuns: number; runWatchdogMs?: numbe
   }
 }
 
-describe('POO-503 V1: local concurrency ceiling', () => {
-  it('exports a production ceiling of 2', () => {
-    expect(MAX_CONCURRENT_RUNS).toBe(2)
+describe('POO-553: 自动任务并发无上限（RML-04）', () => {
+  it('三个到期任务全部同时起跑（原上限 2：第三个会在队列里等槽）', async () => {
+    const now = Date.now()
+    const harness = makeHarness()
+    const { scheduler } = harness
+    try {
+      await harness.refreshAllWith([
+        makeAutomation({ recentRecords: [handledAt(now)] }),
+        makeAutomation({ id: '66666666-6666-4666-8666-666666666666', name: '任务 B', trigger: { event: 'labelAdd', labelId: 'lbl-b' } }),
+        makeAutomation({ id: '55555555-5555-4555-8555-555555555555', name: '任务 C', trigger: { event: 'labelAdd', labelId: 'lbl-c' } }),
+      ])
+      scheduler.start()
+      await wait(5)
+
+      // 三个任务同时派发（模拟同一分钟的到期触发）。
+      const first = await scheduler.runNow(AUTOMATION_ID)
+      const second = await scheduler.runNow('66666666-6666-4666-8666-666666666666')
+      const third = await scheduler.runNow('55555555-5555-4555-8555-555555555555')
+      // 全部立即起跑（无排队：accepted 且 sessionId 已就位）。
+      expect(first.accepted).toBe(true)
+      expect(second.accepted).toBe(true)
+      expect(third.accepted).toBe(true)
+      expect(first.sessionId).toBe('sess-1')
+      expect(second.sessionId).toBe('sess-2')
+      expect(third.sessionId).toBe('sess-3')
+      expect(harness.startedRunIds).toHaveLength(3)
+
+      // 三个都照常结算并写记录。
+      await harness.settle(0, { status: 'ok', summary: 'A done', sessionId: 'sess-1' })
+      await scheduler.onRunSettled(harness.runIds()[1]!, { status: 'ok', summary: 'B done', sessionId: 'sess-2' })
+      await scheduler.onRunSettled(harness.runIds()[2]!, { status: 'ok', summary: 'C done', sessionId: 'sess-3' })
+      expect(harness.records.map((r) => r.input.status)).toEqual(['ok', 'ok', 'ok'])
+    } finally {
+      scheduler.stop()
+    }
   })
 
-  it('maxConcurrentRuns: 1 — the second dispatch parks (accepted, not started) and auto-starts when the first settles', async () => {
+  it('onSessionMetadataTransition 触发的派发同样立即起跑（不再停泊）', async () => {
     const now = Date.now()
-    const harness = makeHarness({ maxConcurrentRuns: 1 })
+    const harness = makeHarness()
     const { scheduler } = harness
     try {
       await harness.refreshWith(makeAutomation({ recentRecords: [handledAt(now)] }))
       scheduler.start()
       await wait(5)
 
-      const first = await scheduler.runNow(AUTOMATION_ID)
-      expect(first.accepted).toBe(true)
-      expect(first.sessionId).toBe('sess-1')
-      expect(harness.startedRunIds).toHaveLength(1)
-      expect(harness.activeRuns()).toBe(1)
-
-      // The second manual run is ACCEPTED but parks: no session yet.
-      const second = await scheduler.runNow(AUTOMATION_ID)
-      expect(second.accepted).toBe(true)
-      expect(second.sessionId).toBeUndefined()
-      expect(second.settled).toBeDefined()
+      // 先占住一个「在途」运行——原语义：后续触发派发会在队列里等槽。
+      const holder = await scheduler.runNow(AUTOMATION_ID)
+      expect(holder.accepted).toBe(true)
       expect(harness.startedRunIds).toHaveLength(1)
 
-      // The first settles → the parked run starts on its own.
-      await harness.settle(0, { status: 'ok', summary: '第一个做完了', sessionId: 'sess-1' })
-      await waitFor(() => harness.startedRunIds.length >= 2)
-      expect(harness.activeRuns()).toBe(1)
+      // 触发派发：不再看任何上限——立即起第二个脑子。
+      await scheduler.onSessionMetadataTransition('sess-src', { addedLabelIds: ['lbl-conc'] })
+      expect(harness.startedRunIds).toHaveLength(2)
 
-      // The parked run's `settled` promise still carries the outcome.
-      const secondSettled = scheduler.onRunSettled(harness.runIds()[1]!, { status: 'ok', summary: '第二个也做完了', sessionId: 'sess-2' })
-      expect(await second.settled!).toMatchObject({ status: 'ok', summary: '第二个也做完了', sessionId: 'sess-2' })
-      await secondSettled
-      expect(harness.activeRuns()).toBe(0)
+      await harness.settle(0, { status: 'ok', sessionId: 'sess-1' })
+      await scheduler.onRunSettled(harness.runIds()[1]!, { status: 'ok', sessionId: 'sess-2' })
       expect(harness.records.map((r) => r.input.status)).toEqual(['ok', 'ok'])
     } finally {
       scheduler.stop()
     }
   })
+})
 
-  it('maxConcurrentRuns: 1 — a manual runNow of task B jumps the FIFO queue ahead of a parked trigger dispatch of task A (A9: two DISTINCT tasks, start order pinned)', async () => {
+describe('崩溃/异常收尾回归（POO-553 后语义收窄但不变）', () => {
+  it('A1: a THROWN claim does not wedge the scheduler — the caller learns the run never started', async () => {
     const now = Date.now()
-    const harness = makeHarness({ maxConcurrentRuns: 1 })
-    const { scheduler, startedAutomationIds } = harness
-    // Task B is a DIFFERENT automation — the start order must name tasks, not
-    // just count runs (the old same-task shape passed even with the manual
-    // dispatch demoted to the queue tail).
-    const MANUAL_TASK_ID = '77777777-7777-4777-8777-777777777777'
-    try {
-      await harness.refreshAllWith([
-        makeAutomation({ recentRecords: [handledAt(now)] }),
-        makeAutomation({
-          id: MANUAL_TASK_ID,
-          name: '手动那个',
-          trigger: { event: 'labelAdd', labelId: 'lbl-manual-b' },
-        }),
-      ])
-      scheduler.start()
-      await wait(5)
-
-      // Occupy the slot with a manual run of task A.
-      const first = await scheduler.runNow(AUTOMATION_ID)
-      expect(first.accepted).toBe(true)
-
-      // Task A's trigger dispatch parks at the TAIL.
-      await scheduler.onSessionMetadataTransition('sess-src', { addedLabelIds: ['lbl-conc'] })
-      expect(harness.startedRunIds).toHaveLength(1)
-
-      // A manual runNow of task B parks at the HEAD (插队).
-      const manual = await scheduler.runNow(MANUAL_TASK_ID)
-      expect(manual.accepted).toBe(true)
-      expect(harness.startedRunIds).toHaveLength(1)
-
-      // Free the slot: the MANUAL task B starts first…
-      await harness.settle(0, { status: 'ok', sessionId: 'sess-1' })
-      await waitFor(() => startedAutomationIds.length >= 2)
-      expect(startedAutomationIds[1]).toBe(MANUAL_TASK_ID)
-      // …task A's trigger dispatch is still parked.
-      expect(harness.activeRuns()).toBe(1)
-
-      // B settles → task A's trigger dispatch finally starts.
-      await scheduler.onRunSettled(harness.runIds()[1]!, { status: 'ok', sessionId: 'sess-2' })
-      await waitFor(() => startedAutomationIds.length >= 3)
-      expect(startedAutomationIds[2]).toBe(AUTOMATION_ID)
-      expect(harness.activeRuns()).toBe(1)
-      await scheduler.onRunSettled(harness.runIds()[2]!, { status: 'ok', sessionId: 'sess-3' })
-      expect(harness.activeRuns()).toBe(0)
-    } finally {
-      scheduler.stop()
-    }
-  })
-
-  it('A1: a THROWN claim releases the slot — repeated claim errors do not wedge the scheduler', async () => {
-    const now = Date.now()
-    const harness = makeHarness({ maxConcurrentRuns: 2 })
+    const harness = makeHarness()
     const { scheduler, claimThrows } = harness
     try {
       await harness.refreshWith(makeAutomation({ recentRecords: [handledAt(now)] }))
       scheduler.start()
       await wait(5)
 
-      // Two claim errors in a row (MAX_CONCURRENT_RUNS = 2): each must free
-      // its slot — two leaked slots used to park every later dispatch until
-      // restart.
       claimThrows.value = true
       const first = await scheduler.runNow(AUTOMATION_ID)
       expect(first.accepted).toBe(false)
       expect(first.reason).toContain('admin unreachable')
-      expect(harness.activeRuns()).toBe(0)
+      // Nothing stays pending (the thrown claim cleaned its bookkeeping).
+      expect(harness.isRunPending(harness.runIds()[0]!)).toBe(false)
+      expect(harness.records).toHaveLength(0)
 
-      const second = await scheduler.runNow(AUTOMATION_ID)
-      expect(second.accepted).toBe(false)
-      expect(harness.activeRuns()).toBe(0)
-
-      // The scheduler is alive: the third runNow claims and starts normally.
+      // The scheduler is alive: the next runNow claims and starts normally.
       claimThrows.value = false
-      const third = await scheduler.runNow(AUTOMATION_ID)
-      expect(third.accepted).toBe(true)
-      expect(third.sessionId).toBe('sess-1')
-      expect(harness.activeRuns()).toBe(1)
+      const second = await scheduler.runNow(AUTOMATION_ID)
+      expect(second.accepted).toBe(true)
+      expect(second.sessionId).toBe('sess-1')
       await harness.settle(0, { status: 'ok', sessionId: 'sess-1' })
-      expect(harness.activeRuns()).toBe(0)
+      // A thrown claim writes NO record (the failure rode the settled promise
+      // only); the recovered run writes its ok record.
+      expect(harness.records.map((r) => r.input.status)).toEqual(['ok'])
     } finally {
       scheduler.stop()
     }
   })
 
-  it('A1: a THROWN claim on a queued manual run still resolves the caller settled promise', async () => {
+  it('A1: a REJECTED claim answers the caller with the honest reason and leaves nothing pending', async () => {
     const now = Date.now()
-    const harness = makeHarness({ maxConcurrentRuns: 1 })
-    const { scheduler, claimThrows } = harness
+    const harness = makeHarness()
+    const { scheduler, claimClaimed } = harness
     try {
       await harness.refreshWith(makeAutomation({ recentRecords: [handledAt(now)] }))
       scheduler.start()
       await wait(5)
 
-      // Hold the only slot, park a manual run (accepted, not started)…
-      const holder = await scheduler.runNow(AUTOMATION_ID)
-      expect(holder.accepted).toBe(true)
-      claimThrows.value = true
-      const parked = await scheduler.runNow(AUTOMATION_ID)
-      expect(parked.accepted).toBe(true)
-      expect(parked.settled).toBeDefined()
+      claimClaimed.value = false
+      const rejected = await scheduler.runNow(AUTOMATION_ID)
+      expect(rejected.accepted).toBe(false)
+      expect(rejected.reason).toContain('另一台设备')
+      expect(harness.startedRunIds).toHaveLength(0)
+      expect(harness.isRunPending(harness.runIds()[0]!)).toBe(false)
 
-      // …then free the slot: the parked run's claim THROWS — the awaiting
-      // caller must learn the run never started (no hanging promise).
-      await harness.settle(0, { status: 'ok', sessionId: 'sess-1' })
-      const settled = await parked.settled!
-      expect(settled.status).toBe('failed')
-      expect(settled.reason).toContain('admin unreachable')
-      expect(harness.activeRuns()).toBe(0)
-    } finally {
-      scheduler.stop()
-    }
-  })
-
-  it('A5: a queued dispatch re-checks its definition AT START — paused while waiting is dropped', async () => {
-    const now = Date.now()
-    const harness = makeHarness({ maxConcurrentRuns: 1 })
-    const { scheduler, startedAutomationIds } = harness
-    try {
-      await harness.refreshWith(makeAutomation({ recentRecords: [handledAt(now)] }))
-      scheduler.start()
-      await wait(5)
-
-      // Hold the only slot.
-      const holder = await scheduler.runNow(AUTOMATION_ID)
-      expect(holder.accepted).toBe(true)
-
-      // A trigger dispatch parks with the definition captured at ENQUEUE time.
-      await scheduler.onSessionMetadataTransition('sess-src', { addedLabelIds: ['lbl-conc'] })
-      expect(harness.startedRunIds).toHaveLength(1)
-
-      // While parked, the task is paused.
-      await harness.refreshWith(makeAutomation({ recentRecords: [handledAt(now)], pausedReason: 'consecutiveFailures' }))
-
-      // The slot frees: the parked dispatch must NOT claim/start a paused task.
-      await harness.settle(0, { status: 'ok', sessionId: 'sess-1' })
-      await wait(30)
-      expect(startedAutomationIds).toEqual([AUTOMATION_ID])
-      expect(harness.activeRuns()).toBe(0)
-      // No claim left the machine for the dropped dispatch (two claims total:
-      // the holder's start + nothing else — the claim mock counts via records
-      // absence; startedRunIds is the observable).
-      expect(harness.startedRunIds).toHaveLength(1)
+      claimClaimed.value = true
+      const ok = await scheduler.runNow(AUTOMATION_ID)
+      expect(ok.accepted).toBe(true)
+      expect(ok.sessionId).toBe('sess-1')
     } finally {
       scheduler.stop()
     }
@@ -392,7 +317,7 @@ describe('POO-503 V1: local concurrency ceiling', () => {
 
   it('A6 L1: the watchdog timeout is FINAL — no retry, and the run session turn is cancelled for reclaim', async () => {
     const now = Date.now()
-    const harness = makeHarness({ maxConcurrentRuns: 2, runWatchdogMs: 40 })
+    const harness = makeHarness({ runWatchdogMs: 40 })
     const { scheduler, records, cancelledSessions } = harness
     // A SHORT ladder proves the timeout no longer walks it (the pre-L1 retry
     // fired twice within this window and left 3 concurrent run sessions).
@@ -419,44 +344,15 @@ describe('POO-503 V1: local concurrency ceiling', () => {
       // No retry fires (the 5 ms ladder would have fired twice here).
       await wait(40)
       expect(harness.startedRunIds).toHaveLength(1)
-      expect(harness.activeRuns()).toBe(0)
       expect(harness.isRunPending(harness.runIds()[0]!)).toBe(false)
     } finally {
       scheduler.stop()
     }
   })
 
-  it('maxConcurrentRuns: 1 — a rejected claim frees the slot (nothing leaks)', async () => {
+  it('the watchdog settles a run that never reports (injectable ms)', async () => {
     const now = Date.now()
-    const harness = makeHarness({ maxConcurrentRuns: 1 })
-    const { scheduler, claimClaimed } = harness
-    try {
-      await harness.refreshWith(makeAutomation({ recentRecords: [handledAt(now)] }))
-      scheduler.start()
-      await wait(5)
-
-      // The claim is held by another device → rejected → slot released.
-      claimClaimed.value = false
-      const rejected = await scheduler.runNow(AUTOMATION_ID)
-      expect(rejected.accepted).toBe(false)
-      expect(rejected.reason).toContain('另一台设备')
-      expect(harness.startedRunIds).toHaveLength(0)
-      expect(harness.activeRuns()).toBe(0)
-
-      // The freed slot is immediately usable again.
-      claimClaimed.value = true
-      const ok = await scheduler.runNow(AUTOMATION_ID)
-      expect(ok.accepted).toBe(true)
-      expect(ok.sessionId).toBe('sess-1')
-      expect(harness.activeRuns()).toBe(1)
-    } finally {
-      scheduler.stop()
-    }
-  })
-
-  it('the watchdog settles a run that never reports and frees its slot (injectable ms)', async () => {
-    const now = Date.now()
-    const harness = makeHarness({ maxConcurrentRuns: 2, runWatchdogMs: 40 })
+    const harness = makeHarness({ runWatchdogMs: 40 })
     const { scheduler, records } = harness
     try {
       await harness.refreshWith(makeAutomation({ recentRecords: [handledAt(now)] }))
@@ -465,7 +361,6 @@ describe('POO-503 V1: local concurrency ceiling', () => {
 
       const wedged = await scheduler.runNow(AUTOMATION_ID)
       expect(wedged.accepted).toBe(true)
-      expect(harness.activeRuns()).toBe(1)
       expect(harness.isRunPending(harness.runIds()[0]!)).toBe(true)
 
       // No settlement arrives — the watchdog does it at 40 ms.
@@ -475,10 +370,9 @@ describe('POO-503 V1: local concurrency ceiling', () => {
       await waitFor(() => records.length >= 1)
       expect(records[0]!.input.status).toBe('failed')
       expect(records[0]!.input.reason).toBe('运行超时未结束')
-      expect(harness.activeRuns()).toBe(0)
       expect(harness.isRunPending(harness.runIds()[0]!)).toBe(false)
 
-      // The freed slot is usable — the next run starts immediately.
+      // The scheduler keeps moving — the next run starts immediately.
       const next = await scheduler.runNow(AUTOMATION_ID)
       expect(next.accepted).toBe(true)
       expect(next.sessionId).toBe('sess-2')
@@ -487,54 +381,9 @@ describe('POO-503 V1: local concurrency ceiling', () => {
     }
   })
 
-  it('retryRun also takes a slot: with the ceiling held the retry parks and starts when a slot frees', async () => {
-    const now = Date.now()
-    const harness = makeHarness({ maxConcurrentRuns: 1 })
-    const { scheduler } = harness
-    try {
-      await harness.refreshWith(makeAutomation({ recentRecords: [handledAt(now)] }))
-      scheduler.start()
-      await wait(5)
-
-      // Run A occupies the single slot.
-      const first = await scheduler.runNow(AUTOMATION_ID)
-      expect(first.accepted).toBe(true)
-      expect(harness.startedRunIds).toHaveLength(1)
-
-      // The failed settlement arms the retry ladder — here we drive the
-      // retry attempt DIRECTLY (same private entry the 60 s timer calls) so
-      // the parking is deterministic instead of timer-raced.
-      await scheduler.onRunSettled(harness.runIds()[0]!, { status: 'failed', reason: '第一次失败', sessionId: 'sess-1' })
-      expect(harness.activeRuns()).toBe(0)
-      const retryHolder = await scheduler.runNow(AUTOMATION_ID)
-      expect(retryHolder.accepted).toBe(true)
-      expect(harness.activeRuns()).toBe(1)
-
-      const retryRun = (scheduler as unknown as {
-        retryRun(pending: { runId: string; automationId: string; projectId: string; occurrenceTs: string; makeupOf?: string; attempt: number }, delayMs: number): Promise<void>
-      }).retryRun
-      await retryRun.call(scheduler, {
-        runId: 'pa-run-retry-under-test',
-        automationId: AUTOMATION_ID,
-        projectId: PROJECT_ID,
-        occurrenceTs: harness.records[0]!.input.ts,
-        attempt: 0,
-      }, 0)
-      // The retry parked — no new session started while the slot is held.
-      expect(harness.startedRunIds).toHaveLength(2)
-
-      // The holder settles → the parked retry starts and holds the slot.
-      await scheduler.onRunSettled(harness.runIds()[1]!, { status: 'ok', sessionId: 'sess-2' })
-      await waitFor(() => harness.startedRunIds.length >= 3)
-      expect(harness.activeRuns()).toBe(1)
-    } finally {
-      scheduler.stop()
-    }
-  })
-
   it('POO-504 C3: a watchdog timeout on a run blocked by an unanswered authorization records THAT reason', async () => {
     const now = Date.now()
-    const harness = makeHarness({ maxConcurrentRuns: 2, runWatchdogMs: 40 })
+    const harness = makeHarness({ runWatchdogMs: 40 })
     const { scheduler, records } = harness
     // The SessionManager's seam: THIS run session is holding on a permission
     // card nobody answered.
@@ -560,7 +409,7 @@ describe('POO-503 V1: local concurrency ceiling', () => {
 
   it('POO-504 C3: the watchdog keeps 「运行超时未结束」 when the run is not blocked on the user', async () => {
     const now = Date.now()
-    const harness = makeHarness({ maxConcurrentRuns: 2, runWatchdogMs: 40 })
+    const harness = makeHarness({ runWatchdogMs: 40 })
     const { scheduler, records } = harness
     // The seam answers "not blocked" for every session (a wedged worker).
     ;(scheduler as unknown as { deps: ProjectAutomationSchedulerDeps }).deps.describeRunBlock =
@@ -584,10 +433,10 @@ describe('POO-503 V1: local concurrency ceiling', () => {
 
   // POO-504 C5-b: the RETRY path's pre-start re-check (startRetry re-reads the
   // definition by id and drops a task that is no longer runnable) — a task
-  // paused during the retry wait never starts.
-  it('POO-504 C5-b: a retry whose task got PAUSED during the wait never starts', async () => {
+  // paused before the retry fires never starts.
+  it('POO-504 C5-b: a retry whose task got PAUSED never starts', async () => {
     const now = Date.now()
-    const harness = makeHarness({ maxConcurrentRuns: 2 })
+    const harness = makeHarness()
     const { scheduler, records } = harness
     try {
       await harness.refreshWith(makeAutomation({ recentRecords: [handledAt(now)] }))
@@ -601,15 +450,14 @@ describe('POO-503 V1: local concurrency ceiling', () => {
       await scheduler.onRunSettled(harness.runIds()[0]!, { status: 'failed', reason: '第一次失败', sessionId: 'sess-1' })
       expect(records).toHaveLength(1)
 
-      // While the retry waits, the definition comes back PAUSED.
+      // Before the retry fires, the definition comes back PAUSED.
       await harness.refreshWith(makeAutomation({
         pausedReason: 'consecutiveFailures',
         recentRecords: [handledAt(now)],
       }))
 
-      // The retry timer fires (driven directly, like the parking test above —
-      // attempt 1 is still inside the ladder, so without the re-check this
-      // would START).
+      // The retry fires (driven directly, like the ladder would — attempt 1
+      // is still inside the ladder, so without the re-check this would START).
       const retryRun = (scheduler as unknown as {
         retryRun(pending: { runId: string; automationId: string; projectId: string; occurrenceTs: string; makeupOf?: string; attempt: number }, delayMs: number): Promise<void>
       }).retryRun
@@ -621,11 +469,9 @@ describe('POO-503 V1: local concurrency ceiling', () => {
         attempt: 1,
       }, 0)
 
-      // The retry was dropped: nothing started, nothing stays pending, and
-      // the slot it took is released.
+      // The retry was dropped: nothing started, nothing stays pending.
       expect(harness.startedRunIds).toHaveLength(1)
       expect(harness.isRunPending('pa-run-retry-paused-under-test')).toBe(false)
-      expect(harness.activeRuns()).toBe(0)
     } finally {
       scheduler.stop()
     }
@@ -633,7 +479,7 @@ describe('POO-503 V1: local concurrency ceiling', () => {
 
   it('POO-504 C5-b contrast: a retry of a STILL-RUNNABLE task does start (the pin bites)', async () => {
     const now = Date.now()
-    const harness = makeHarness({ maxConcurrentRuns: 2 })
+    const harness = makeHarness()
     const { scheduler } = harness
     try {
       await harness.refreshWith(makeAutomation({ recentRecords: [handledAt(now)] }))
@@ -658,7 +504,6 @@ describe('POO-503 V1: local concurrency ceiling', () => {
       // Still runnable → the retry STARTS (the second session). (retryRun
       // mints its own run id — the pin is the START, not the passed id.)
       expect(harness.startedRunIds).toHaveLength(2)
-      expect(harness.activeRuns()).toBe(1)
     } finally {
       scheduler.stop()
     }
