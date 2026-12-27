@@ -1,7 +1,12 @@
-import { describe, expect, it } from 'bun:test'
-import { clampChildPermissionGate } from '../SessionManager.ts'
+import './hermetic-config-root.ts'
+import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
+import { mkdtempSync, rmSync } from 'fs'
+import { tmpdir } from 'os'
+import { join } from 'path'
+import { clampChildPermissionGate, createManagedSession, SessionManager, SPAWN_PLAN_MODE_UNSUPPORTED_MESSAGE } from '../SessionManager.ts'
 import { shouldAllowToolInMode } from '@polo-ai/shared/agent/mode-manager'
 import { SESSION_TOOL_DEFS, getToolDefsAsJsonSchema } from '@polo-ai/session-tools-core'
+import { setInvocationLlmConnections, clearInvocationLlmConnections } from '@polo-ai/shared/config'
 
 // POO-565 U6 (D19): the spawn_session child clamp. A plan-ON parent forces
 // the child read-only (planMode true unconditionally) and rejects an
@@ -67,5 +72,111 @@ describe('spawn-plan clamp (POO-565 U6 / D19)', () => {
     const permissionMode = (wire?.inputSchema as { properties?: { permissionMode?: { type?: string; enum?: string[] } } })
       ?.properties?.permissionMode
     expect(permissionMode?.enum).toEqual(['ask', 'allow-all'])
+  })
+})
+
+// ---------------------------------------------------------------------------
+// POO-565 review P1-2: the dispatch-level clamp bypass. A plan-ON parent with
+// a model-specified (or inherited) Claude connection previously spawned the
+// child with 'prefer' — the overlay silently DEMOTED — leaving a writable
+// {allow-all, plan OFF} child exactly where the D19 threat model lives (the
+// model chose the connection itself). The dispatch now REQUIRES the overlay.
+// ---------------------------------------------------------------------------
+
+const selfAnthro = {
+  slug: 'self-anthro',
+  name: 'Anthropic (API Key)',
+  providerType: 'anthropic' as const,
+  authType: 'api_key' as const,
+  createdAt: 1,
+}
+const piConn = {
+  slug: 'pi-conn',
+  name: 'Pi managed',
+  providerType: 'pi' as const,
+  authType: 'api_key' as const,
+  createdAt: 2,
+}
+
+describe('spawn dispatch keeps the plan clamp (POO-565 review P1-2)', () => {
+  let tmpRoot: string
+  let sm: SessionManager
+  const events: Array<Record<string, unknown>> = []
+
+  beforeEach(() => {
+    tmpRoot = mkdtempSync(join(tmpdir(), 'sm-spawn-clamp-'))
+    sm = new SessionManager({ workspace: { id: 'ws_clamp', name: 'Clamp WS', rootPath: tmpRoot, createdAt: Date.now() } as never })
+    ;(sm as unknown as { initGate: { markReady(): void } }).initGate.markReady()
+    ;(sm as unknown as { sendEvent: (event: unknown, workspaceId?: string) => void }).sendEvent = (event) => {
+      events.push(event as Record<string, unknown>)
+    }
+    // The dispatch resolves the caller's trusted scope first; the fixture has
+    // no committed account fence, so stub the scope the way a real bound
+    // parent would present it.
+    ;(sm as unknown as { managedTrustedScope: () => unknown }).managedTrustedScope = () => ({
+      accountId: 'acc-1',
+      productSpaceId: 'space-1',
+      workspaceId: 'ws_clamp',
+    })
+    ;(sm as unknown as { sendMessage: () => Promise<void> }).sendMessage = async () => {}
+    setInvocationLlmConnections([selfAnthro, piConn], 'pi-conn')
+  })
+
+  afterEach(() => {
+    clearInvocationLlmConnections()
+    rmSync(tmpRoot, { recursive: true, force: true })
+  })
+
+  function seedParent(overrides: Record<string, unknown> = {}) {
+    const workspace = { id: 'ws_clamp', slug: 'clamp', name: 'Clamp WS', rootPath: tmpRoot, createdAt: Date.now() }
+    return createManagedSession(
+      {
+        id: 'parent-clamp',
+        permissionMode: 'allow-all',
+        planMode: true,
+        llmConnection: 'self-anthro',
+        workspace,
+        ...overrides,
+      },
+      workspace as never,
+      { messagesLoaded: true },
+    )
+  }
+
+  it('a plan-ON parent pointing at a Claude connection REJECTS the dispatch with a descriptive error', async () => {
+    const parent = seedParent()
+    let thrown: unknown
+    try {
+      await (sm as unknown as { spawnSessionFromManagedAgent: (m: unknown, r: unknown) => Promise<unknown> })
+        .spawnSessionFromManagedAgent.call(sm, parent, { name: 'child', prompt: 'do work' })
+    } catch (error) {
+      thrown = error
+    }
+    // The raw PLAN_MODE_BACKEND_UNSUPPORTED code is mapped to the descriptive
+    // protocol text — the model must learn WHY the dispatch was refused.
+    expect((thrown as Error | undefined)?.message).toBe(SPAWN_PLAN_MODE_UNSUPPORTED_MESSAGE)
+    expect(SPAWN_PLAN_MODE_UNSUPPORTED_MESSAGE).toContain('read-only')
+    // Nothing was spawned.
+    expect([...(sm as unknown as { sessions: Map<string, unknown> }).sessions.keys()]).not.toContain('parent-clamp')
+    expect(events.some(e => e.type === 'session_created')).toBe(false)
+  })
+
+  it('a plan-ON parent on a Pi connection still spawns the read-only child', async () => {
+    const parent = seedParent({ llmConnection: 'pi-conn' })
+    const result = await (sm as unknown as { spawnSessionFromManagedAgent: (m: unknown, r: unknown) => Promise<{ sessionId: string; status: string }> })
+      .spawnSessionFromManagedAgent.call(sm, parent, { name: 'child', prompt: 'do work' })
+    expect(result.status).toBe('started')
+    const spawned = (sm as unknown as { sessions: Map<string, { planMode?: boolean; permissionMode?: string }> }).sessions.get(result.sessionId)
+    expect(spawned?.planMode).toBe(true)
+    expect(spawned?.permissionMode).toBe('allow-all')
+  })
+
+  it('a plan-OFF parent is unaffected: the Claude connection spawns without the require gate', async () => {
+    const parent = seedParent({ planMode: false })
+    const result = await (sm as unknown as { spawnSessionFromManagedAgent: (m: unknown, r: unknown) => Promise<{ sessionId: string; status: string }> })
+      .spawnSessionFromManagedAgent.call(sm, parent, { name: 'child', prompt: 'do work' })
+    expect(result.status).toBe('started')
+    const spawned = (sm as unknown as { sessions: Map<string, { planMode?: boolean }> }).sessions.get(result.sessionId)
+    expect(spawned?.planMode).toBe(false)
   })
 })

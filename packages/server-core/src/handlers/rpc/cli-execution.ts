@@ -3,6 +3,7 @@ import { isAbsolute } from 'node:path'
 import { RPC_CHANNELS } from '@polo-ai/shared/protocol'
 import type { PermissionMode } from '@polo-ai/shared/agent/modes'
 import { decodePermissionState } from '@polo-ai/shared/sessions/permission-state-codec'
+import { PLAN_MODE_BACKEND_UNSUPPORTED } from '../../sessions/SessionManager'
 import type { RpcServer, RequestContext } from '../../transport'
 import type { HandlerDeps } from '../handler-deps'
 import type { CliExecutionAuthority } from '../../sessions/cli-execution-authority'
@@ -95,6 +96,19 @@ export function registerCliExecutionHandlers(server: RpcServer, deps: HandlerDep
       // with the plan overlay ON (storage codec table) — both set together.
       const decoded = decodePermissionState({ permissionMode: command.mode })
       if (!decoded) throw new Error('CLI_RPC_ARGUMENT_REJECTED')
+      // POO-565 review P1-4: the resume path lands here — the gate must be
+      // SERVER-side and LOUD, and it must refuse BEFORE any state changes (a
+      // half-applied mode switch would leave base=ask with the overlay off).
+      // A plan-ON target on a backend that cannot host the overlay (Claude)
+      // throws the coded error instead of silently degrading; the CLI client
+      // maps it to the localized UsageError with the bypass parameter (same
+      // mapping as sessions:create).
+      if (decoded.planMode === true) {
+        const planGate = sm.setSessionPlanMode(sessionId, true)
+        if (planGate.ok === false && planGate.reason === 'backend_unsupported') {
+          throw new Error(PLAN_MODE_BACKEND_UNSUPPORTED)
+        }
+      }
       sm.setSessionPermissionMode(sessionId, decoded.permissionMode)
       sm.setSessionPlanMode(sessionId, decoded.planMode)
       return undefined

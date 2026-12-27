@@ -42,7 +42,13 @@ describe('plan-mode request state machine (POO-565 U8)', () => {
         isProcessing: true,
         // The agent surface proves the timeout branch interrupted for the
         // handoff with the U8 abort reason.
-        agent: { interruptForHandoff: (reason: unknown) => interrupts.push(reason) } as never,
+        // The agent surface proves the timeout branch interrupted for the
+        // handoff with the U8 abort reason; `redirect: () => false` keeps the
+        // mid-stream send on the queue path (a steer the stub cannot accept).
+        agent: {
+          interruptForHandoff: (reason: unknown) => interrupts.push(reason),
+          redirect: (_text: string) => false,
+        } as never,
       },
     )
     ;(sm as unknown as { sessions: Map<string, unknown> }).sessions.set(sessionId, managed)
@@ -200,5 +206,88 @@ describe('plan-mode request state machine (POO-565 U8)', () => {
     expect(sent[0]!.message).toBeTruthy()
     const settled = (sm2 as unknown as { sessions: Map<string, { pendingPlanModeRequest?: unknown }> }).sessions.get(sessionId)
     expect(settled?.pendingPlanModeRequest).toBeUndefined()
+  })
+
+  // -------------------------------------------------------------------------
+  // POO-565 review P1-5: the feedback branch driven through the REAL
+  // sendMessage (the previous test called the private release hook directly).
+  // -------------------------------------------------------------------------
+
+  it('feedback via sendMessage: the queued user message releases the callback and collapses the capsule (P1-5①)', async () => {
+    const managed = seedManaged('req-send-feedback')
+    // A running turn → the send takes the steer/queue branch (no model).
+    const handle = (sm as unknown as { handlePlanModeRequested: (m: unknown, r: unknown) => Promise<{ outcome: string }> })
+      .handlePlanModeRequested.bind(sm)
+
+    const pending = handle(managed, { requestId: 'req-fb-1', reason: 'unsure about scope' })
+    expect(managed.pendingPlanModeRequest?.requestId).toBe('req-fb-1')
+
+    await sm.sendMessage('req-send-feedback', 'actually skip the refactor part')
+    const outcome = await pending
+    // The real send released the waiting callback as feedback…
+    expect(outcome).toEqual({ outcome: 'feedback' })
+    // …the capsule collapsed…
+    expect(managed.pendingPlanModeRequest).toBeUndefined()
+    expect(events.some(e => e.type === 'plan_mode_request_resolved' && e.action === 'feedback')).toBe(true)
+    // …and the message took the NORMAL path: queued for FIFO replay (the
+    // fixture session is mid-turn), never dropped.
+    expect(managed.messageQueue.some(q => q.message === 'actually skip the refactor part')).toBe(true)
+    const queued = events.find(e => e.type === 'user_message' && (e as { status?: string }).status === 'queued')
+    expect(queued).toBeTruthy()
+    // NO turn interruption anywhere in this path.
+    expect(interrupts).toHaveLength(0)
+  })
+
+  it('internal continuation does NOT release the waiting confirmation (P1-5②)', async () => {
+    const managed = seedManaged('req-internal', {
+      goal: { id: 'goal-1', status: 'active', runGeneration: 1 },
+    })
+    // A short window: the internal send must complete while the callback is
+    // still waiting, then the window closes on its own (the send must NOT be
+    // what released it).
+    ;(sm as unknown as { planModeRequestWaitMs: number }).planModeRequestWaitMs = 150
+    const handle = (sm as unknown as { handlePlanModeRequested: (m: unknown, r: unknown) => Promise<{ outcome: string }> })
+      .handlePlanModeRequested.bind(sm)
+
+    const pending = handle(managed, { requestId: 'req-int-1', reason: 'waiting' })
+    expect(managed.pendingPlanModeRequest?.requestId).toBe('req-int-1')
+
+    // The Goal host's sendInternalContinuation rides the trusted send path but
+    // is NOT user feedback: the capsule must survive it and the callback must
+    // keep waiting (a mid-turn goal supplement converges silently on this
+    // fixture — processing stays true).
+    await sm.sendMessage('req-internal', '[goal] automatic continuation', undefined, undefined, undefined, undefined, undefined, undefined, undefined, { source: 'automatic', goalId: 'goal-1', runGeneration: 1 })
+
+    expect(managed.pendingPlanModeRequest?.requestId).toBe('req-int-1')
+    expect(events.some(e => e.type === 'plan_mode_request_resolved')).toBe(false)
+
+    // The window closes on its own — proving the callback was never released
+    // by the internal send (a release would have settled it as 'feedback').
+    expect(await pending).toEqual({ outcome: 'timeout' })
+    expect(managed.pendingPlanModeRequest?.requestId).toBe('req-int-1')
+  })
+
+  it('a message after the timeout clears the stale record as feedback — no re-broadcast, no phantom turn (P1-3)', async () => {
+    // The post-timeout persisted state is exactly this: a record WITHOUT a
+    // live waiter (the timeout branch keeps the record and fires its waiter).
+    const managed = seedManaged('req-stale-record', { activeTurnSource: 'desktop' })
+    managed.pendingPlanModeRequest = { requestId: 'req-stale-1', reason: 'timed out earlier', createdAt: 1 }
+    // A turn is running (as after the handoff) — the user's message must take
+    // the steer/queue path, never start a phantom continuation turn.
+    ;(managed as unknown as { isProcessing: boolean }).isProcessing = true
+    events.length = 0
+
+    await sm.sendMessage('req-stale-record', 'just do X then')
+
+    // Q22 ③/④: the new message IS the feedback — the record clears…
+    expect(managed.pendingPlanModeRequest).toBeUndefined()
+    expect(events.some(e => e.type === 'plan_mode_request_resolved' && e.action === 'feedback')).toBe(true)
+    // …NO plan_mode_request re-broadcast (the capsule is gone for good)…
+    expect(events.some(e => e.type === 'plan_mode_request')).toBe(false)
+    // …no phantom turn (no complete/interruption from this send; the message
+    // rides the normal queue).
+    expect(events.some(e => e.type === 'complete')).toBe(false)
+    expect(managed.messageQueue.some(q => q.message === 'just do X then')).toBe(true)
+    expect(interrupts).toHaveLength(0)
   })
 })

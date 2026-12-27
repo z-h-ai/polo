@@ -2119,6 +2119,16 @@ export function clampChildPermissionGate(params: {
 export const PLAN_MODE_BACKEND_UNSUPPORTED = 'PLAN_MODE_BACKEND_UNSUPPORTED'
 
 /**
+ * POO-565 review P1-2: the model-facing spawn_session failure when the
+ * requested child connection cannot host the plan overlay — the forced
+ * read-only clamp would be silently lost, so the whole dispatch is refused.
+ * English protocol text (never i18n), same discipline as
+ * UNATTENDED_PLAN_RESULT.
+ */
+export const SPAWN_PLAN_MODE_UNSUPPORTED_MESSAGE =
+  'SPAWN_PLAN_MODE_UNSUPPORTED: the requested connection does not support plan mode, so the child session could not keep its forced read-only state — the spawn was rejected. Retry with a managed (Pi) connection, or ask the user to leave plan mode first.'
+
+/**
  * Minimal session slice the U7 backend gate needs (structural — also used by
  * {@link planModeSupportedForSession}).
  */
@@ -3246,31 +3256,49 @@ export class SessionManager implements ISessionManager {
       throw new Error('SPAWN_PERMISSION_LOOSENING_REJECTED')
     }
 
-    const session = await this.createSession(managed.workspace.id, {
-      name: request.name,
-      llmConnection: request.llmConnection ?? managed.llmConnection,
-      model: request.model ?? managed.model,
-      enabledSourceSlugs: request.enabledSourceSlugs ?? managed.enabledSourceSlugs,
-      permissionMode: childClamp.permissionMode,
-      planMode: childClamp.planMode,
-      // POO-435: the child's CALLER level is the explicit request level, or
-      // the parent's caller override — never the parent's effective level,
-      // which may be a policy-derived value the child must re-resolve itself.
-      thinkingLevel: request.thinkingLevel ?? managed.thinkingLevelOverride,
-      labels: request.labels ?? managed.labels,
-      workingDirectory: request.workingDirectory,
-      hidden: managed.hidden,
-      // POO-205 C6: a spawned child lives in its parent's project — same
-      // binding, same context, same project store (the shared creation gate
-      // then re-validates; an enterprise parent without a binding fails with
-      // the coded readable reason).
-      projectId: managed.projectId,
-      projectContext: managed.projectContext,
-      // Spawned sessions NEVER inherit the Edit Popover grant — the
-      // origin is scoped to the exact popover session that earned it
-      // (fail closed).
-      origin: managed.origin === 'edit-popover' ? undefined : managed.origin,
-    })
+    // POO-565 review P1-2: a plan-ON parent keeps its child read-only through
+    // the overlay — the child's create must REQUIRE the overlay instead of
+    // silently demoting it ('prefer'): a Claude-backend child would otherwise
+    // come up {allow-all, plan OFF} — writable, defeating the D19 clamp the
+    // model cannot be trusted around. The refusal surfaces as a descriptive
+    // dispatch failure to the model.
+    let session: import('@polo-ai/shared/protocol').Session
+    try {
+      session = await this.createSession(managed.workspace.id, {
+        name: request.name,
+        llmConnection: request.llmConnection ?? managed.llmConnection,
+        model: request.model ?? managed.model,
+        enabledSourceSlugs: request.enabledSourceSlugs ?? managed.enabledSourceSlugs,
+        permissionMode: childClamp.permissionMode,
+        planMode: childClamp.planMode,
+        ...(childClamp.planMode ? { planModePolicy: 'require' as const } : {}),
+        // POO-435: the child's CALLER level is the explicit request level, or
+        // the parent's caller override — never the parent's effective level,
+        // which may be a policy-derived value the child must re-resolve itself.
+        thinkingLevel: request.thinkingLevel ?? managed.thinkingLevelOverride,
+        labels: request.labels ?? managed.labels,
+        workingDirectory: request.workingDirectory,
+        hidden: managed.hidden,
+        // POO-205 C6: a spawned child lives in its parent's project — same
+        // binding, same context, same project store (the shared creation gate
+        // then re-validates; an enterprise parent without a binding fails with
+        // the coded readable reason).
+        projectId: managed.projectId,
+        projectContext: managed.projectContext,
+        // Spawned sessions NEVER inherit the Edit Popover grant — the
+        // origin is scoped to the exact popover session that earned it
+        // (fail closed).
+        origin: managed.origin === 'edit-popover' ? undefined : managed.origin,
+      })
+    } catch (error) {
+      // POO-565 review P1-2: the raw coded error explains nothing to the
+      // model — map it to a descriptive dispatch failure (English protocol
+      // text, never i18n).
+      if (error instanceof Error && error.message === PLAN_MODE_BACKEND_UNSUPPORTED) {
+        throw new Error(SPAWN_PLAN_MODE_UNSUPPORTED_MESSAGE)
+      }
+      throw error
+    }
 
     // POO-503 (审查 H1): a conversation spawned from an automation-initiated
     // conversation is ITSELF automation-initiated — the product decision.
@@ -12981,7 +13009,15 @@ export class SessionManager implements ISessionManager {
     // The caller still sends its own approval continuation message.
     await resolvePlanReviewTransition(this.planReviewHost(), managed, { action: 'accept', planPath: _planPath ?? managed.pendingPlanReview?.planPath ?? '' })
 
-    await this.sendMessage(sessionId, PLAN_APPROVAL_MESSAGE)
+    // POO-565 review P1-1: the ONLY acceptPlan callers are the connector's two
+    // accept paths (plan button press + post-compaction accept) — messaging
+    // turns. The continuation turn must carry the review-capable marker,
+    // otherwise a plan submitted DURING the approved turn degrades to
+    // unattended (D17/Q19 regression) instead of pausing for review.
+    await this.sendMessage(sessionId, PLAN_APPROVAL_MESSAGE, undefined, undefined, {
+      invocationSource: 'messaging',
+      planReviewCapable: true,
+    })
   }
 
   // ============================================
@@ -22795,19 +22831,25 @@ export class SessionManager implements ISessionManager {
 
   /**
    * POO-565 U8 (Q22) branch ③: a new user message IS the feedback. Any send
-   * for a session with a waiting plan-mode request releases the callback with
+   * for a session with a plan-mode request record releases the callback with
    * `{outcome:'feedback'}` and collapses the capsule — the message itself
    * continues through the NORMAL send path (steer/queue/new turn), never
    * lost. Called early in sendMessage, before the turn machinery.
+   *
+   * POO-565 review P1-3: this covers the record WITHOUT a live waiter too —
+   * after the wait window timed out (or on a restart-recovered record), a
+   * stale record that only a capsule click could clear would re-broadcast on
+   * every load and a misclick would start a phantom continuation turn. Q22
+   * ③/④: the new message IS the feedback; the record clears and the capsule
+   * collapses.
    */
   private releasePlanModeRequestForFeedback(managed: ManagedSession): void {
     const pending = managed.pendingPlanModeRequest
     if (!pending) return
     const waiter = this.planModeRequestWaiters.get(pending.requestId)
-    if (!waiter) return
-    this.planModeRequestWaiters.delete(pending.requestId)
+    if (waiter) this.planModeRequestWaiters.delete(pending.requestId)
     this.settlePlanModeRequest(managed, pending.requestId, 'feedback')
-    waiter.resolve({ outcome: 'feedback' })
+    waiter?.resolve({ outcome: 'feedback' })
   }
 
   /**

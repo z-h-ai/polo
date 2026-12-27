@@ -1,9 +1,10 @@
+import './hermetic-config-root.ts'
 import { afterEach, describe, expect, it } from 'bun:test'
 import { mkdtempSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { handlePlanSubmitted, resolvePlanReview, type PlanReviewHost, type ManagedSessionLike } from '../plan-review'
-import { computePlanReviewEligibility } from '../SessionManager'
+import { computePlanReviewEligibility, SessionManager } from '../SessionManager'
 import { readSessionJsonl } from '@polo-ai/shared/sessions/jsonl'
 
 // POO-565 U4 (PLAN-03 / PLAN-04): the three-exit plan review. The overlay is
@@ -423,5 +424,47 @@ describe('plan-review: persistence round trip', () => {
     const messages = (loaded as unknown as { messages: Array<Record<string, unknown>> }).messages
     expect(messages.find(m => m.id === 'p1')).toEqual(planMessage)
     expect(messages.find(m => m.id === 'p1')?.planReviewState).toBeUndefined()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// POO-565 review P1-1: the acceptPlan CONTINUATION turn. acceptPlan's only
+// callers are the connector's two accept paths (button press + post-compaction
+// accept) — messaging turns. The continuation send must carry
+// {invocationSource:'messaging', planReviewCapable:true}, otherwise a plan
+// submitted DURING the approved turn degrades to unattended (D17/Q19
+// regression).
+// ---------------------------------------------------------------------------
+
+describe('plan-review: acceptPlan continuation (connector path)', () => {
+  it('sends PLAN_APPROVAL_MESSAGE with {invocationSource:"messaging", planReviewCapable:true}', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'plan-review-accept-'))
+    tempDirs.push(dir)
+    const sm = new SessionManager({ workspace: { id: 'ws_accept', name: 'Accept WS', rootPath: dir, createdAt: Date.now() } as never })
+    ;(sm as unknown as { initGate: { markReady(): void } }).initGate.markReady()
+
+    // Seed a session with a pending review the same way a messaging turn left
+    // it: a plan message + pendingPlanReview + the overlay ON.
+    const session = await sm.createSession('ws_accept', { permissionMode: 'ask', planMode: true })
+    const managed = (sm as unknown as { sessions: Map<string, { planMode?: boolean; messages: Array<Record<string, unknown>>; pendingPlanReview?: unknown }> }).sessions.get(session.id)!
+    const planMessage = { id: 'p-accept-1', role: 'plan', content: '# Plan', timestamp: 1, planPath: '/tmp/p.md' }
+    managed.messages.push(planMessage)
+    managed.pendingPlanReview = { planPath: '/tmp/p.md', planMessageId: 'p-accept-1', submittedAt: 1 }
+
+    // Spy on the REAL sendMessage: acceptPlan must call it with the
+    // review-capable messaging options (the assertion target).
+    const sent: Array<{ message: string; options: Record<string, unknown> | undefined }> = []
+    ;(sm as unknown as { sendMessage: (...args: unknown[]) => Promise<void> }).sendMessage = async (_sid, message, _a, _b, options) => {
+      sent.push({ message: message as string, options: options as Record<string, unknown> })
+    }
+
+    await sm.acceptPlan(session.id, '/tmp/p.md')
+
+    expect(sent).toHaveLength(1)
+    expect(sent[0]!.message).toBeTruthy() // PLAN_APPROVAL_MESSAGE
+    expect(sent[0]!.options).toEqual({ invocationSource: 'messaging', planReviewCapable: true })
+    // The accept exit itself already closed the overlay and cleared the record.
+    expect(managed.planMode).toBe(false)
+    expect(managed.pendingPlanReview).toBeUndefined()
   })
 })
