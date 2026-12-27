@@ -172,6 +172,7 @@ const fixtureMethods = [
   'productSpaceList',
   'myAppsList',
   // Settings-tab pages the scenarios land on (appearance/tool icons).
+  'getToolIconConfigPath',
   'getToolIconMappings',
   // Project prompts view directory channels (PTB-06).
   'ppromptList', 'ppromptListProposals', 'ppromptCreate',

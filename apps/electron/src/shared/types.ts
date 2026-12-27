@@ -1940,6 +1940,8 @@ export interface ElectronAPI {
 
   // Tool icon mappings
   getToolIconMappings(): Promise<ToolIconMapping[]>
+  /** POO-551: real tool-icons.json path (follows the config dir; resolved backend-side). */
+  getToolIconConfigPath(): Promise<string>
 
   // Theme (app-level default)
   getAppTheme(): Promise<import('@config/theme').ThemeOverrides | null>

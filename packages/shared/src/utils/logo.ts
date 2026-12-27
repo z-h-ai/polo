@@ -6,14 +6,14 @@
  */
 
 import { debug } from './debug.ts';
-import { homedir } from 'os';
 import { join } from 'path';
 import { existsSync } from 'fs';
 import { readJsonFileSync } from './files.ts';
+import { CONFIG_DIR } from '../config/paths.ts';
 
 // Cache path for persisted provider domains
-const POLO_AI_AGENT_DIR = join(homedir(), '.polo-ai');
-const PROVIDER_DOMAINS_CACHE_PATH = join(POLO_AI_AGENT_DIR, 'provider-domains.json');
+// 跟随配置目录（POO-551），未设置时仍是 ~/.polo-ai
+const PROVIDER_DOMAINS_CACHE_PATH = join(CONFIG_DIR, 'provider-domains.json');
 
 // Google Favicon V2 API - free, reliable, no API key needed
 // Updated URL: Google migrated from /s2/favicons to faviconV2

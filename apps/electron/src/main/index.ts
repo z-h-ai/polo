@@ -101,6 +101,7 @@ import {
   getWorkspaceByNameOrId,
   initializeStoredConfigIfMissing,
 } from '@polo-ai/shared/config'
+import { CONFIG_DIR } from '@polo-ai/shared/config/paths'
 import { getDefaultWorkspacesDir } from '@polo-ai/shared/workspaces'
 import { initializeDocs } from '@polo-ai/shared/docs'
 import { initializeReleaseNotes } from '@polo-ai/shared/release-notes'
@@ -1201,13 +1202,15 @@ app.whenReady().then(async () => {
             sessionManager: sm,
             credentialManager: getCredentialManager(),
             getMessagingDir: (wsId: string) =>
-              join(homedir(), '.polo-ai', 'workspaces', wsId, 'messaging'),
+              // 跟随配置目录（POO-551），未设置时仍是 ~/.polo-ai
+              join(CONFIG_DIR, 'workspaces', wsId, 'messaging'),
             getLegacyMessagingDir: (wsId: string) => {
               const ws = getWorkspaces().find((w) => w.id === wsId)
               return ws ? join(ws.rootPath, 'messaging') : undefined
             },
             // Route messaging diagnostics through the dedicated messaging log
-            // at ~/.polo-ai/logs/messaging-gateway.log.
+            // under the config dir (<配置目录>/logs/messaging-gateway.log，
+            // 跟随 POLO_AI_CONFIG_DIR，POO-551).
             logger: messagingGatewayLog,
             // WhatsApp worker runs under Electron's embedded Node via
             // ELECTRON_RUN_AS_NODE (WhatsAppAdapter defaults nodeBin to

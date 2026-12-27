@@ -35,7 +35,9 @@ export async function handleConfigValidate(
   args: ConfigValidateArgs
 ): Promise<ToolResult> {
   const { target, sourceSlug } = args;
-  const poloAiRoot = join(homedir(), '.polo-ai');
+  // 跟随配置目录（POO-551），未设置时仍是 ~/.polo-ai；本包不依赖 @polo-ai/*，
+  // 与 config/paths.ts 保持一致地现场计算。
+  const poloAiRoot = process.env.POLO_AI_CONFIG_DIR || join(homedir(), '.polo-ai');
 
   // If full validators available (Claude), use them
   if (ctx.validators) {

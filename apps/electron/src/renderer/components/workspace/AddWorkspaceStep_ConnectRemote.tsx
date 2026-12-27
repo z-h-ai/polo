@@ -26,10 +26,17 @@ interface AddWorkspaceStep_ConnectRemoteProps {
 /**
  * Resolve a unique local workspace slug by appending suffixes if needed.
  * Tries: baseName → baseName-remote → baseName-2 → baseName-3 → ...
+ * The final path always comes from the backend (checkWorkspaceSlug) so it
+ * follows the config dir (POO-551). When the name slugifies to nothing we
+ * keep the fixed 'remote' slug — still no uniqueness loop — and ask the
+ * backend for its path too.
  */
 async function resolveUniqueSlug(baseName: string): Promise<{ slug: string; path: string }> {
   const baseSlug = slugify(baseName)
-  if (!baseSlug) return { slug: 'remote', path: '' }
+  if (!baseSlug) {
+    const { path } = await window.electronAPI.checkWorkspaceSlug('remote')
+    return { slug: 'remote', path }
+  }
 
   let slug = baseSlug
   let attempt = 0
@@ -69,7 +76,6 @@ export function AddWorkspaceStep_ConnectRemote({
   const isReconnectMode = !!reconnectWorkspace
   const [serverUrl, setServerUrl] = useState(initialUrl ?? '')
   const [token, setToken] = useState(initialToken ?? '')
-  const [homeDir, setHomeDir] = useState('')
   const [testState, setTestState] = useState<'idle' | 'testing' | 'ok' | 'error'>('idle')
   const [testError, setTestError] = useState<string | null>(null)
   const [remoteWorkspaces, setRemoteWorkspaces] = useState<Array<{ id: string; name: string }>>([])
@@ -77,10 +83,6 @@ export function AddWorkspaceStep_ConnectRemote({
   const [newWorkspaceName, setNewWorkspaceName] = useState('')
   const [serverVersion, setServerVersion] = useState<string | null>(null)
   const selectPortalRef = useRef<HTMLDivElement>(null)
-
-  useEffect(() => {
-    window.electronAPI.getHomeDir().then(setHomeDir)
-  }, [])
 
   const isCreateNew = selectedValue === CREATE_NEW_VALUE
   const selectedWorkspace = !isCreateNew ? remoteWorkspaces.find(w => w.id === selectedValue) : null
@@ -146,9 +148,6 @@ export function AddWorkspaceStep_ConnectRemote({
       }
     }
 
-    if (!homeDir) return
-    const defaultBasePath = `${homeDir}/.polo-ai/workspaces`
-
     if (isCreateNew || isFreshServer) {
       // Create new workspace on remote server via direct RPC, then connect locally
       const name = newWorkspaceName.trim()
@@ -159,9 +158,13 @@ export function AddWorkspaceStep_ConnectRemote({
           serverUrl, token, 'server:createWorkspace', name
         ) as { id: string; name: string }
 
-        const { slug, path } = await resolveUniqueSlug(name)
-        const finalPath = path || `${defaultBasePath}/${slug}`
-        await onCreate(finalPath, name, { url: serverUrl, token, remoteWorkspaceId: created.id })
+        const { path } = await resolveUniqueSlug(name)
+        if (!path) {
+          setTestState('error')
+          setTestError('Failed to resolve the workspace location')
+          return
+        }
+        await onCreate(path, name, { url: serverUrl, token, remoteWorkspaceId: created.id })
       } catch (err) {
         setTestState('error')
         setTestError(err instanceof Error ? err.message : 'Failed to create workspace on remote server')
@@ -169,11 +172,15 @@ export function AddWorkspaceStep_ConnectRemote({
       }
     } else if (selectedWorkspace) {
       // Connect to existing workspace — auto-resolve local slug
-      const { slug, path } = await resolveUniqueSlug(selectedWorkspace.name)
-      const finalPath = path || `${defaultBasePath}/${slug}`
-      await onCreate(finalPath, selectedWorkspace.name, { url: serverUrl, token, remoteWorkspaceId: selectedWorkspace.id })
+      const { path } = await resolveUniqueSlug(selectedWorkspace.name)
+      if (!path) {
+        setTestState('error')
+        setTestError('Failed to resolve the workspace location')
+        return
+      }
+      await onCreate(path, selectedWorkspace.name, { url: serverUrl, token, remoteWorkspaceId: selectedWorkspace.id })
     }
-  }, [serverUrl, token, homeDir, isCreateNew, isFreshServer, newWorkspaceName, selectedWorkspace, onCreate, isReconnectMode, onUpdate, reconnectWorkspace])
+  }, [serverUrl, token, isCreateNew, isFreshServer, newWorkspaceName, selectedWorkspace, onCreate, isReconnectMode, onUpdate, reconnectWorkspace])
 
   const canConnect = testState === 'ok' && !isCreating && (
     isReconnectMode ? true :

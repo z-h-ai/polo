@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { appendFile, mkdir } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { homedir } from 'node:os'
+import { CONFIG_DIR } from '@polo-ai/shared/config/paths'
 import type { Logger } from '../runtime/platform'
 
 export interface PrivilegedExecutionRequest {
@@ -22,7 +22,8 @@ interface PendingPrivilegedRequest extends PrivilegedExecutionRequest {
 }
 
 const DEFAULT_APPROVAL_TTL_SECONDS = 120
-const AUDIT_LOG_PATH = join(homedir(), '.polo-ai', 'logs', 'privileged-actions.jsonl')
+// 跟随配置目录（POO-551），未设置时仍是 ~/.polo-ai
+const AUDIT_LOG_PATH = join(CONFIG_DIR, 'logs', 'privileged-actions.jsonl')
 
 /**
  * PrivilegedExecutionBroker

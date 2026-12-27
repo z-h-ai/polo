@@ -611,6 +611,7 @@ const EXPECTED_CHANNELS: string[] = [
   "theme:setWorkspaceColorTheme",
   "theme:systemChanged",
   "theme:workspaceThemeChanged",
+  "toolIcons:getConfigPath",
   "toolIcons:getMappings",
   "tools:getBrowserToolEnabled",
   "tools:getCapabilityGates",

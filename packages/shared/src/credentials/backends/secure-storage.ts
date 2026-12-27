@@ -67,6 +67,11 @@ import {
   acquireNativeCredentialWriteLockSync,
 } from './native-write-lock.ts';
 
+// 迁移前的旧凭据位置默认值（见 legacyCredentialsDir）：有意不跟随配置目录——
+// 旧实例的 credentials.enc 固定在真实主目录 ~/.polo-ai 下，迁移只发生在
+// 显式受信任的主机迁移流程里，换配置目录（多实例）不能改变旧位置，否则旧
+// 实例永远找不到自己的存量凭据。
+// POO-551: intentional legacy location
 const DEFAULT_CREDENTIALS_DIR = join(homedir(), '.polo-ai');
 
 // File format constants

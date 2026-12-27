@@ -18,6 +18,13 @@ import { join } from 'node:path';
 // CONSTANTS
 // ============================================================================
 
+/**
+ * 配置目录（POO-551）：必须与 config/paths.ts 保持一致；不新增对其它模块的
+ * 运行时导入（既有的对 ./pi-context-registry.ts 的再导出除外）。本文件会被
+ * 整文件拷贝到运行时目录（scripts/build/common.ts），也打成 dist/interceptor.cjs。
+ */
+const CONFIG_DIR = process.env.POLO_AI_CONFIG_DIR || join(homedir(), '.polo-ai');
+
 /** Packaged apps run from inside an app.asar archive */
 export const IS_PACKAGED = process.argv.some(arg => arg.includes('app.asar'));
 
@@ -28,7 +35,7 @@ export const DEBUG = INTERCEPTOR_LOGGING_ENABLED &&
   (process.argv.includes('--debug') || process.env.POLO_AI_DEBUG === '1');
 
 /** Config file path for reading settings in the SDK subprocess */
-export const CONFIG_FILE = join(homedir(), '.polo-ai', 'config.json');
+export const CONFIG_FILE = join(CONFIG_DIR, 'config.json');
 
 /** Session directory — set by env var (subprocess) or setSessionDir() (main process) */
 let _sessionDir: string | null = process.env.POLO_AI_SESSION_DIR || null;
@@ -37,7 +44,7 @@ let _sessionDir: string | null = process.env.POLO_AI_SESSION_DIR || null;
 // LOGGING
 // ============================================================================
 
-export const LOG_DIR = join(homedir(), '.polo-ai', 'logs');
+export const LOG_DIR = join(CONFIG_DIR, 'logs');
 export const LOG_FILE = join(LOG_DIR, 'interceptor.log');
 
 // Ensure log directory exists at module load
@@ -172,7 +179,7 @@ function getErrorFilePath(): string {
   // Prefer session-scoped file to avoid cross-session error consumption.
   if (_sessionDir) return join(_sessionDir, 'api-error.json');
   // Fallback for legacy/non-session contexts.
-  return join(homedir(), '.polo-ai', 'api-error.json');
+  return join(CONFIG_DIR, 'api-error.json');
 }
 
 function getStoredError(sessionDir?: string): LastApiError | null {
