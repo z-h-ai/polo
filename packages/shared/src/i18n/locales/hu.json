@@ -861,6 +861,7 @@
   "chat.tokensUsed": "{{displayCount}} token felhasználva",
   "chat.turnDetails": "Kör részletei",
   "chat.turnStop.compactionFailed": "A korábbi beszélgetést nem sikerült rendbe tenni, ezért ez az üzenet még nem került elküldésre.",
+  "chat.turnStop.compactionLoop": "A beszélgetés a rendbetétel után egymás után többször azonnal megtelt, ezért leállítottam az automatikus rendbetételt a végtelen hurok elkerülése érdekében. Írd be a /compact parancsot a kézi rendbetételhez, vagy indíts új beszélgetést.",
   "chat.turnStop.incomplete": "Ez a rész nem készült el, ezért itt megállt. Válaszoljon bármiivel, és ott folytatja, ahol abbahagyta.",
   "chat.turnStop.noResponse": "Erre az üzenetre nem érkezett válasz.",
   "chat.turnStop.planNoProgress": "Két egymás utáni kör nem hozott haladást, ezért itt megálltam. Válaszolj bármit, és onnan folytatja, ahol abbahagyta.",

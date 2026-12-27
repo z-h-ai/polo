@@ -1750,6 +1750,20 @@ ${formattedMessages}
     const messageParts = [branchSeedContext, transferredSessionContext, discovery, directive, cleanMessage, invokedSkillsContext, skillHints || null, subAgentCatalog].filter(Boolean);
     const effectiveMessage = messageParts.join('\n\n');
 
+    // POO-570 C1 review round-3 R2: the RAW user text is computed at THIS
+    // common framing point — base-agent is the one place that knows both the
+    // final assembled message and the user's own words, so every backend's
+    // frames (branch seed, discovery, read directive, invoked skills, skill
+    // hints, sub-agent catalog) are covered by one field, no matter which
+    // backend ran. The main process' own rawUserText (sent when ITS frames
+    // rode the message) wins — it is the user's text before ALL framing.
+    // Otherwise the message THIS call received is the pre-frame form (the
+    // same semantics SessionManager uses: raw = the text before this layer
+    // appended frames). Nothing framed here and no upstream field → absent
+    // key, byte-identical request shape.
+    const rawUserText = options?.rawUserText
+      ?? (effectiveMessage !== message && message.trim().length > 0 ? message : undefined);
+
     // POO-349 U2b (review item 2): on-demand tool mention preloading may scan
     // ONLY the user's text and the explicitly triggered skill directive /
     // inlined skill bodies. effectiveMessage additionally carries
@@ -1769,7 +1783,7 @@ ${formattedMessages}
     // what we want to resend when an activation forces a turn restart.
     this.setCurrentTurnUserMessage(cleanMessage);
     try {
-      yield* this.chatImpl(effectiveMessage, attachments, { ...options, mentionScanTexts, onDemandSkills: effectiveSkills, onDemandLocalSkillsAllowed: allowLocal });
+      yield* this.chatImpl(effectiveMessage, attachments, { ...options, mentionScanTexts, onDemandSkills: effectiveSkills, onDemandLocalSkillsAllowed: allowLocal, rawUserText });
     } finally {
       this.setCurrentTurnUserMessage(null);
       this.currentTurnAttachmentPaths = [];

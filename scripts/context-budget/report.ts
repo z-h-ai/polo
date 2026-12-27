@@ -756,6 +756,200 @@ export function formatCapture(analysis: CaptureAnalysis): string {
   return lines.join('\n');
 }
 
+// ── --events: compaction events + the next request's usage (POO-568 A4) ───
+
+/** Usage of the FIRST assistant request after an event (file order). */
+export interface NextRequestUsage {
+  totalInput: number;
+  cacheRead: number;
+  miss: number;
+  output: number;
+}
+
+export interface CompactionEventRow {
+  kind: 'envelope' | 'microcompact' | 'compaction' | 'manual';
+  /** Entry timestamp (ISO string) when the entry carries one. */
+  at?: string;
+  /** Machine tokens + paths only — never conversation content.
+   *  TEXT-TABLE form: the path is truncated at 240 chars here. */
+  detail: string;
+  /**
+   * POO-568 review P2-7: the STRUCTURED event payload for --json — original
+   * values with FULL paths (the 240-char truncation stays only in the text
+   * `detail`). Present for every row.
+   */
+  data:
+    | { kind: 'envelope'; toolName: string; bytes: number | null; estTokens: number | null; path: string }
+    | { kind: 'microcompact'; clearedToolCallIds: string[]; files: string[]; tokensSaved: number | null }
+    | { kind: 'compaction'; tokensBefore: number | null }
+    | { kind: 'manual' };
+  /** The next assistant request after the event; null when none follows.
+   *  For a real compaction this is the FIRST REAL REQUEST AFTER the
+   *  compaction (its input reflects the COMPACTED context) — the summary
+   *  request runs BEFORE the compaction entry lands, so it is never the
+   *  pairing. Informative for reconciliation. */
+  nextRequest: NextRequestUsage | null;
+}
+
+interface PendingCompactionEvent {
+  kind: CompactionEventRow['kind'];
+  at?: string;
+  detail: string;
+  data: CompactionEventRow['data'];
+}
+
+const boundToken = (value: unknown, max: number): string =>
+  typeof value === 'string' && value.trim() ? value.slice(0, max) : '?';
+const boundNumber = (value: unknown): number | null =>
+  typeof value === 'number' && Number.isFinite(value) ? value : null;
+
+/**
+ * Parse the POO-568 compaction trail from one session jsonl body:
+ * `polo.compaction-event` custom entries (envelope saves, microcompact
+ * clears) and real `compaction` entries, each paired with the usage of the
+ * FIRST assistant request that follows it (CEV-06 对账: the token delta and
+ * cache behaviour of the request after the event). Order = file line order.
+ */
+export function parseCompactionEvents(content: string): CompactionEventRow[] {
+  const rows: CompactionEventRow[] = [];
+  let pending: PendingCompactionEvent[] = [];
+  const flushWith = (usage: NextRequestUsage | null): void => {
+    for (const p of pending) rows.push({ ...p, nextRequest: usage });
+    pending = [];
+  };
+
+  for (const line of content.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let entry: unknown;
+    try {
+      entry = JSON.parse(trimmed);
+    } catch {
+      continue; // tolerate torn/foreign lines
+    }
+    if (!entry || typeof entry !== 'object') continue;
+    const record = entry as {
+      type?: unknown;
+      timestamp?: unknown;
+      customType?: unknown;
+      data?: unknown;
+      tokensBefore?: unknown;
+      message?: { role?: unknown; usage?: Record<string, unknown> };
+    };
+    const at = typeof record.timestamp === 'string' ? record.timestamp : undefined;
+
+    if (record.type === 'custom' && record.customType === 'polo.compaction-event') {
+      const data = record.data as Record<string, unknown> | undefined;
+      const kind = data?.kind;
+      if (kind === 'envelope') {
+        const bytes = boundNumber(data?.bytes);
+        const estTokens = boundNumber(data?.estTokens);
+        pending.push({
+          kind: 'envelope',
+          at,
+          // P2-7: text-table detail keeps the 240-char path truncation; the
+          // structured payload carries the FULL original path for --json.
+          detail:
+            `envelope tool=${boundToken(data?.toolName, 40)}` +
+            ` bytes=${bytes ?? '?'} estTokens=${estTokens ?? '?'}` +
+            ` path=${boundToken(data?.path, 240)}`,
+          data: {
+            kind: 'envelope',
+            toolName: typeof data?.toolName === 'string' ? data.toolName : '',
+            bytes,
+            estTokens,
+            path: typeof data?.path === 'string' ? data.path : '',
+          },
+        });
+      } else if (kind === 'microcompact') {
+        const clearedToolCallIds = Array.isArray(data?.clearedToolCallIds)
+          ? (data!.clearedToolCallIds as unknown[]).map(String)
+          : [];
+        const files = Array.isArray(data?.files) ? (data!.files as unknown[]).map(String) : [];
+        const tokensSaved = boundNumber(data?.tokensSaved);
+        pending.push({
+          kind: 'microcompact',
+          at,
+          detail:
+            `microcompact cleared=${data && Array.isArray(data.clearedToolCallIds) ? data.clearedToolCallIds.length : '?'}` +
+            ` tokensSaved=${tokensSaved ?? '?'}` +
+            ` files=${data && Array.isArray(data.files) ? data.files.length : '?'}`,
+          data: { kind: 'microcompact', clearedToolCallIds, files, tokensSaved },
+        });
+      } else if (kind === 'manual') {
+        // POO-569 B4 review P1-5 shape (appendCompactionEvent { kind: 'manual'
+        // }): a manual /compact COMPLETED — the loop breaker's streak reset
+        // point. Round-3 P2-8: the reconciliation table shows it instead of
+        // dropping it, so a reset between rapid refills is visible when
+        // reading a trail.
+        pending.push({
+          kind: 'manual',
+          at,
+          detail: 'manual compact (loop-breaker streak reset)',
+          data: { kind: 'manual' },
+        });
+      }
+      continue;
+    }
+    if (record.type === 'compaction') {
+      pending.push({
+        kind: 'compaction',
+        at,
+        detail: `compaction tokensBefore=${boundNumber(record.tokensBefore) ?? '?'}`,
+        data: { kind: 'compaction', tokensBefore: boundNumber(record.tokensBefore) },
+      });
+      continue;
+    }
+    if (record.type === 'message' && record.message?.role === 'assistant') {
+      // P2-7: skip aborted/error assistant placeholders when pairing — the
+      // SAME口径 as the SDK's getAssistantUsage (compaction.js:85-93). Their
+      // all-zero-usage form is caught below, but a provider reporting usage
+      // on a failed/aborted request must not pair either.
+      const stopReason = (record.message as { stopReason?: unknown } | undefined)?.stopReason;
+      if (stopReason === 'aborted' || stopReason === 'error') continue;
+      const usage = record.message.usage;
+      if (!usage || typeof usage !== 'object' || typeof usage.input !== 'number') continue;
+      const input = usage.input;
+      const cacheRead = typeof usage.cacheRead === 'number' ? usage.cacheRead : 0;
+      const cacheWrite = typeof usage.cacheWrite === 'number' ? usage.cacheWrite : 0;
+      const output = typeof usage.output === 'number' ? usage.output : 0;
+      if (input + cacheRead + cacheWrite === 0 && output === 0) continue;
+      flushWith({ totalInput: input + cacheRead + cacheWrite, cacheRead, miss: input + cacheWrite, output });
+    }
+  }
+  flushWith(null);
+  return rows;
+}
+
+export interface SessionCompactionEvents {
+  file: string;
+  rows: CompactionEventRow[];
+}
+
+/** Format one session's event table (events + the paired next-request usage). */
+export function formatSessionCompactionEvents(events: SessionCompactionEvents): string {
+  const lines: string[] = [];
+  lines.push(`── ${basename(events.file)} ──`);
+  if (events.rows.length === 0) {
+    lines.push('  （无压缩事件）');
+    return lines.join('\n');
+  }
+  events.rows.forEach((row, i) => {
+    lines.push(`  ${String(i + 1).padStart(2)}${row.at ? ` [${row.at}]` : ''} ${row.detail}`);
+    lines.push(
+      row.nextRequest
+        ? `     下一请求: 总输入 ${row.nextRequest.totalInput}, 命中 ${row.nextRequest.cacheRead}, 未命中 ${row.nextRequest.miss}, 输出 ${row.nextRequest.output}`
+        : '     下一请求: 无（事件后无带用量的请求）',
+    );
+  });
+  return lines.join('\n');
+}
+
+/** Analyze the compaction trail of resolved session files (in file order). */
+export function analyzeCompactionEvents(files: string[]): SessionCompactionEvents[] {
+  return files.map((file) => ({ file, rows: parseCompactionEvents(readFileSync(file, 'utf-8')) }));
+}
+
 // ── CLI ───────────────────────────────────────────────────────────────────
 
 export interface CliArgs {
@@ -764,10 +958,12 @@ export interface CliArgs {
   /** Each occurrence of --compare contributes one (off, on) pair. */
   comparePairs: Array<{ off: string; on: string }>;
   capture?: string;
+  /** POO-568 A4: also print the compaction-event reconciliation table. */
+  events: boolean;
 }
 
 export function parseArgs(argv: string[]): CliArgs {
-  const args: CliArgs = { paths: [], json: false, comparePairs: [] };
+  const args: CliArgs = { paths: [], json: false, comparePairs: [], events: false };
   const requireValue = (flag: string, value: string | undefined): string => {
     // A missing value or one swallowed from the next flag (`-` prefix) is an
     // invocation error — fail loudly instead of silently mis-pairing paths.
@@ -782,6 +978,8 @@ export function parseArgs(argv: string[]): CliArgs {
       args.json = true;
     } else if (arg === '--capture') {
       args.capture = requireValue('--capture', argv[++i]);
+    } else if (arg === '--events') {
+      args.events = true;
     } else if (arg === '--compare') {
       const off = requireValue('--compare (关闭态路径)', argv[++i]);
       const on = requireValue('--compare (开启态路径)', argv[++i]);
@@ -795,8 +993,15 @@ export function parseArgs(argv: string[]): CliArgs {
     }
   }
   const positional = args.paths.filter((p) => p !== '');
-  if (args.comparePairs.length > 0 && (positional.length > 0 || args.capture)) {
-    throw new Error('--compare 不能与位置 <路径> 参数或 --capture 混用：对比模式只接受 --compare <关闭态路径> <开启态路径>（可重复多对）');
+  if (args.comparePairs.length > 0 && (positional.length > 0 || args.capture || args.events)) {
+    throw new Error('--compare 不能与位置 <路径> 参数、--capture 或 --events 混用：对比模式只接受 --compare <关闭态路径> <开启态路径>（可重复多对）');
+  }
+  // P2-7: --events pairs events with the FOLLOWING request's usage — that
+  // pairing reads session jsonl files. Capture-only mode (no <路径>) has no
+  // session files, so the events section would be silently dropped; fail
+  // loudly instead.
+  if (args.events && args.capture && positional.length === 0) {
+    throw new Error('--events 与 --capture 同用时需要至少一个位置 <路径> 参数：事件对账读取会话 .jsonl 文件，仅 --capture（无路径）时没有可配对的会话文件');
   }
   return args;
 }
@@ -806,6 +1011,7 @@ function printUsage(): string {
     '用法: bun scripts/context-budget/report.ts <路径...> [选项]',
     '  <路径>: 会话目录、工作区目录或 .jsonl 文件（目录递归找 .pi-sessions/*.jsonl）',
     '  --json                     输出机器可读 JSON',
+    '  --events                   压缩事件对账：信封/瘦身/压缩事件与其后第一个请求的用量并排输出（可与其他选项并用）',
     '  --compare <关闭态> <开启态> 两态对比（可重复给出多对路径，按关闭/开启两组汇总并排输出）',
     '  --capture <interceptor.log> 解析请求体，输出工具定义/系统提示词/技能目录/历史的字符占比（可单独使用或与 <路径> 并用）',
   ].join('\n');
@@ -870,13 +1076,23 @@ async function main(): Promise<number> {
 
   const report = analyzePathsIntoReport(args.paths);
   const capture = args.capture ? analyzeCaptureLog(readFileSync(args.capture, 'utf-8')) : undefined;
+  // POO-568 A4: the compaction-event reconciliation table rides on the same
+  // resolved files as the standard report (needs paths; --compare excludes it).
+  const events = args.events ? analyzeCompactionEvents(resolveSessionFiles(args.paths)) : undefined;
   if (args.json) {
-    console.log(JSON.stringify(capture ? { ...report, capture } : report, null, 2));
+    console.log(JSON.stringify(capture || events ? { ...report, ...(capture ? { capture } : {}), ...(events ? { events } : {}) } : report, null, 2));
   } else {
     console.log(formatReport(report));
     if (capture) {
       console.log('');
       console.log(formatCapture(capture));
+    }
+    if (events) {
+      console.log('');
+      console.log('压缩事件对账（事件 → 其后第一个请求的用量）');
+      for (const sessionEvents of events) {
+        console.log(formatSessionCompactionEvents(sessionEvents));
+      }
     }
   }
   return 0;

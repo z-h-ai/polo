@@ -1,5 +1,6 @@
 import { requireMemberCircleAppAdmission, MemberCircleAdmissionError } from '@polo-ai/shared/admin/member-circle-admission-guard'
 import { parseDelegatePolicy } from '@polo-ai/shared/admin/delegate-policy'
+import { parseCompactionAutomation } from '@polo-ai/shared/admin/compaction-automation'
 import {setBrowserPolicyReader} from '../../runtime/browser-policy'
 import { paymentHandoffUrl } from './payment-handoff'
 import {
@@ -99,6 +100,7 @@ import {
   getLlmConnection,
   getLlmConnections,
   setAdminConfigVersion,
+  setAdminCompactionAutomation,
   setAdminDelegatePolicy,
   setAdminThinkingPolicy,
   setBrowserFastDeciderEnabled,
@@ -5319,6 +5321,11 @@ async function syncAdminConnections(args: {
         // absent, malformed or wrong-versioned field stores "no policy" and
         // the delegate tool never registers (fail closed).
         setAdminDelegatePolicy(parseDelegatePolicy(response.delegatePolicy))
+        // POO-568: consume the optional compaction-automation switch (large-
+        // output envelope + pressure-triggered microcompact). Lenient parse —
+        // only the literal `true` stores the switch; anything else clears it
+        // and the feature stays off (fail closed, 运营不配即关).
+        setAdminCompactionAutomation(parseCompactionAutomation(response.compactionAutomation))
       }, { phase: 'compute-connection-commit', productSpaceId: requestedSpaceId }),
     )
     if (!applied.applied) throw new AdminSessionChangedError()

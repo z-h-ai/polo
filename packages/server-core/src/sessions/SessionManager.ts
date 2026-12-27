@@ -258,6 +258,9 @@ import {
   markPendingPlanExecutionDispatched as markStoredPendingPlanExecutionDispatched,
   clearPendingPlanExecution as clearStoredPendingPlanExecution,
   getPendingPlanExecution as getStoredPendingPlanExecution,
+  setApprovedPlan as setStoredApprovedPlan,
+  clearApprovedPlan as clearStoredApprovedPlan,
+  getApprovedPlan as getStoredApprovedPlan,
   getSessionAttachmentsPath,
   getSessionPath as getSessionStoragePath,
   generateSessionId,
@@ -280,6 +283,7 @@ import {
   invalidateSessionStoreProbeCache,
   listProjectSessionStoreRoots,
   readSessionMetadataFromRecord,
+  getMostRecentPlanFile,
   type SessionStorage,
   type SessionLastFresh,
   type SessionAttentionKind,
@@ -12755,11 +12759,76 @@ export class SessionManager implements ISessionManager {
   }
 
   /**
+   * POO-569 B2: record the approved-plan marker (D6). INDEPENDENT of
+   * pendingPlanExecution — that one is cleared when the execution message is
+   * dispatched, so it cannot cover a mid-execution AUTO compaction; this
+   * marker persists until an explicit clear (the 565 manual-off / 不做了
+   * exits wire in at integration) or the next accept overwrites it. While
+   * set, every turn carries the plan path as the contextPin and the worker
+   * reinjects the plan after every compaction.
+   */
+  async setApprovedPlan(sessionId: string, planPath: string): Promise<void> {
+    const managed = this.sessions.get(sessionId)
+    if (managed) {
+      await setStoredApprovedPlan(
+        managed.workspace.rootPath,
+        sessionId,
+        planPath,
+        this.sessionStorage,
+      )
+      sessionLog.info(`Session ${sessionId}: approved plan marker set for ${planPath}`)
+    }
+  }
+
+  /**
+   * POO-569 B2: clear the approved-plan marker (the injection lifecycle's
+   * manual-off exit; integration wiring with 565's exits).
+   */
+  async clearApprovedPlan(sessionId: string): Promise<void> {
+    const managed = this.sessions.get(sessionId)
+    if (managed) {
+      await clearStoredApprovedPlan(
+        managed.workspace.rootPath,
+        sessionId,
+        this.sessionStorage,
+      )
+      sessionLog.info(`Session ${sessionId}: approved plan marker cleared`)
+    }
+  }
+
+  /**
+   * POO-569 B2: read the approved-plan marker (null = none set).
+   */
+  getApprovedPlan(sessionId: string): { planPath: string; approvedAt: number } | null {
+    const managed = this.sessions.get(sessionId)
+    if (!managed) return null
+    return getStoredApprovedPlan(managed.workspace.rootPath, sessionId, this.sessionStorage)
+  }
+
+  /**
+   * POO-569 B2: the session's most recent plan file's absolute path (null
+   * when the session has no plan files) — the fallback for an accept that
+   * arrives without an explicit planPath.
+   */
+  private getMostRecentPlanFilePath(managed: ManagedSession): string | null {
+    try {
+      return getMostRecentPlanFile(managed.workspace.rootPath, managed.id)?.path ?? null
+    } catch {
+      return null
+    }
+  }
+
+  /**
    * Dispatch a plan approval for a session, equivalent to the desktop
    * "Accept plan" button. Switches the session out of Explore mode (safe)
    * into allow-all if needed so the plan can execute without per-tool
    * prompts, then sends the approval message through the normal sendMessage
    * path.
+   *
+   * POO-569 B2: the accept ALSO writes the approved-plan marker BEFORE the
+   * message goes out — the reinjection lifecycle keys off the marker, and a
+   * compaction racing this turn must already see the plan as approved
+   * (写入标记先于发消息).
    */
   async acceptPlan(sessionId: string, _planPath?: string): Promise<void> {
     const managed = this.sessions.get(sessionId)
@@ -12776,6 +12845,24 @@ export class SessionManager implements ISessionManager {
     // goal's non-complete turn-end hook must no longer treat the interrupt
     // as pending-plan.
     managed.goalPlanReviewPending = undefined
+
+    // POO-569 B2 (review P2-5, comment fix): acceptPlan is ONLY the
+    // messaging gateway's accept entry (packages/messaging-gateway
+    // gateway.ts) — the desktop accept rides FreeFormInput's
+    // craft:approve-plan handler + the normal sendMessage path and never
+    // reaches this method. The marker lands BEFORE the approval message
+    // (写入标记先于发消息); the most-recent-plan fallback covers gateway
+    // entries that arrive without an explicit planPath (the hit is logged).
+    const explicitPlanPath = _planPath?.trim()
+    const planPath = explicitPlanPath || this.getMostRecentPlanFilePath(managed)
+    if (planPath) {
+      if (!explicitPlanPath) {
+        sessionLog.info(`acceptPlan: session ${sessionId} accepted without an explicit planPath — fell back to the most recent plan file: ${planPath}`)
+      }
+      await this.setApprovedPlan(sessionId, planPath)
+    } else {
+      sessionLog.warn(`acceptPlan: session ${sessionId} has no plan file to mark — injection stays off`)
+    }
 
     await this.sendMessage(sessionId, PLAN_APPROVAL_MESSAGE)
   }
@@ -16622,14 +16709,29 @@ export class SessionManager implements ISessionManager {
       // POO-560 卡 E：脑库目录作为独立 chat 选项（base-agent 拼在消息尾部
       // 最后一个 part；空/缺省加零字节）。只在目录非空时进 options——键缺
       // 席与改前（无沉淀）字节相同。
+      // POO-569 B2: the approved-plan contextPin rides whenever the marker is
+      // set (D6) — the worker validates the path and reinjects the plan file
+      // after a compaction. Absent marker → absent key → byte-identical
+      // request assembly for sessions without an approved plan.
+      const approvedPlanMarker = this.getApprovedPlan(managed.id)
+      const contextPin = approvedPlanMarker ? { planPath: approvedPlanMarker.planPath } : undefined
+      // POO-570 C1 review P1-7: when hidden frames were appended to the
+      // effective message above (system reminders, plan reminders, transfer
+      // recaps, …), the user's ORIGINAL text rides as its own chat option —
+      // the worker records it as the key-requirements source (the persisted
+      // user message carries the framed form). No frames → no field → the
+      // wire shape stays byte-identical.
+      const rawUserText = effectiveMessage !== message && message.trim().length > 0 ? message : undefined
       const chatOptions =
-        hasSkillOptions || planTurnPrompt || turnSubAgentCatalog
+        hasSkillOptions || planTurnPrompt || turnSubAgentCatalog || contextPin || rawUserText
           ? {
               ...(satisfiedSkillSlugs && satisfiedSkillSlugs.length > 0 ? { satisfiedSkillSlugs } : {}),
               ...(unavailableSkillSlugs && unavailableSkillSlugs.length > 0 ? { unavailableSkillSlugs } : {}),
               ...(invokedSkillsContext ? { invokedSkillsContext } : {}),
               ...(planTurnPrompt ? { planTurn: planTurnPrompt } : {}),
               ...(turnSubAgentCatalog ? { subAgentCatalog: turnSubAgentCatalog } : {}),
+              ...(contextPin ? { contextPin } : {}),
+              ...(rawUserText ? { rawUserText } : {}),
             }
           : undefined
       const chatIterator = agent.chat(
@@ -17111,7 +17213,16 @@ export class SessionManager implements ISessionManager {
             turnTimingStopReason = turnOutcome
             if (turnOutcome === 'stalled') this.pushTurnStopNote(managed, 'turn_stalled', 'chat.turnStop.stalled', planRemainingForNotes)
             if (turnOutcome === 'no_response') this.pushTurnStopNote(managed, 'no_response', 'chat.turnStop.noResponse', planRemainingForNotes)
-            if (turnOutcome === 'compaction_failed') this.pushTurnStopNote(managed, 'compaction_failed', 'chat.turnStop.compactionFailed', planRemainingForNotes)
+            if (turnOutcome === 'compaction_failed') {
+              // POO-569 B4: the loop breaker's stop carries its OWN copy (说明可
+              // 手动 /compact 或新开会话) through its own statusType — the retry
+              // (重新发送) affordance stays, the explanation differs.
+              if (turnOutcomeEvent?.reasons.includes('compaction_loop_breaker')) {
+                this.pushTurnStopNote(managed, 'compaction_loop_breaker', 'chat.turnStop.compactionLoop', planRemainingForNotes)
+              } else {
+                this.pushTurnStopNote(managed, 'compaction_failed', 'chat.turnStop.compactionFailed', planRemainingForNotes)
+              }
+            }
           } else {
             turnTimingExit = 'complete'
             turnTimingExitAt = performance.now()
@@ -18299,7 +18410,7 @@ export class SessionManager implements ISessionManager {
    */
   private pushTurnStopNote(
     managed: ManagedSession,
-    statusType: 'no_response' | 'turn_incomplete' | 'turn_stalled' | 'compaction_failed' | 'plan_no_progress',
+    statusType: 'no_response' | 'turn_incomplete' | 'turn_stalled' | 'compaction_failed' | 'compaction_loop_breaker' | 'plan_no_progress',
     i18nKey: string,
     planRemaining?: number,
   ): void {

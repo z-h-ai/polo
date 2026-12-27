@@ -498,7 +498,7 @@ function headerToMetadata(
     // full payload in metadata so getSessions can restore the waiting-for-answer
     // badge and the renderer card without loading messages.
     const {
-      enabledSourceSlugs: _es, pendingPlanExecution: _pp,
+      enabledSourceSlugs: _es, pendingPlanExecution: _pp, approvedPlan: _ap,
       sessionStatus: _ss, workingDirectory: _wd, sdkCwd: _sc,
       workspaceRootPath: _wrp, ...headerFields
     } = header;
@@ -871,6 +871,70 @@ export function getPendingPlanExecution(
     ...session.pendingPlanExecution,
     executionDispatched: session.pendingPlanExecution.executionDispatched === true,
   };
+}
+
+// ============================================================
+// Approved Plan marker (POO-569 B2, D6)
+// ============================================================
+
+/**
+ * POO-569 B2: record the approved-plan marker. Written when the user accepts
+ * a plan — INDEPENDENT of pendingPlanExecution (that one is cleared when the
+ * execution message is dispatched and therefore cannot cover a
+ * mid-execution auto compaction). While set, the worker reinjects the plan
+ * file after every compaction. A later accept overwrites; only an explicit
+ * clearApprovedPlan removes it.
+ */
+export async function setApprovedPlan(
+  workspaceRootPath: string,
+  sessionId: string,
+  planPath: string,
+  storage: SessionStorage = defaultWorkspaceSessionStorage,
+): Promise<void> {
+  const session = loadSessionWithStorage(workspaceRootPath, sessionId, storage);
+  if (!session) return;
+
+  session.approvedPlan = {
+    planPath,
+    approvedAt: Date.now(),
+  };
+  await saveSessionWithStorage(session, storage);
+}
+
+/**
+ * POO-569 B2: clear the approved-plan marker. The plan-injection lifecycle's
+ * manual-off exit (the 565 手动关 / 不做了 outcomes wire in at integration).
+ */
+export async function clearApprovedPlan(
+  workspaceRootPath: string,
+  sessionId: string,
+  storage: SessionStorage = defaultWorkspaceSessionStorage,
+): Promise<void> {
+  const session = loadSessionWithStorage(workspaceRootPath, sessionId, storage);
+  if (!session) return;
+
+  delete session.approvedPlan;
+  await saveSessionWithStorage(session, storage);
+}
+
+/**
+ * POO-569 B2: read the approved-plan marker for a session (null = none).
+ *
+ * Review P1-3: reads ONLY the header line (readSessionHeader) — the marker
+ * lives on the SessionHeader (SESSION_FIELDS), so the previous full
+ * readSessionJsonl per call parsed every message of the session on EVERY
+ * prompt assembly (SessionManager.getApprovedPlan rides the chat() path).
+ */
+export function getApprovedPlan(
+  workspaceRootPath: string,
+  sessionId: string,
+  storage: SessionStorage = defaultWorkspaceSessionStorage,
+): { planPath: string; approvedAt: number } | null {
+  const jsonlPath = getSessionFilePath(workspaceRootPath, sessionId, storage);
+  if (!existsSync(jsonlPath)) return null;
+  const header = readSessionHeader(jsonlPath);
+  if (!header?.approvedPlan) return null;
+  return { ...header.approvedPlan };
 }
 
 // ============================================================

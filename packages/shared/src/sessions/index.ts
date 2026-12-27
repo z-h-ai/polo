@@ -86,6 +86,10 @@ export {
   markPendingPlanExecutionDispatched,
   clearPendingPlanExecution,
   getPendingPlanExecution,
+  // POO-569 B2: approved-plan marker (compaction reinjection, D6)
+  setApprovedPlan,
+  clearApprovedPlan,
+  getApprovedPlan,
   // Session filtering
   listFlaggedSessions,
   listCompletedSessions,

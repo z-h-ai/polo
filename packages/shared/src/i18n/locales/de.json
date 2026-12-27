@@ -861,6 +861,7 @@
   "chat.tokensUsed": "{{displayCount}} Token verwendet",
   "chat.turnDetails": "Rundendetails",
   "chat.turnStop.compactionFailed": "Die bisherige Unterhaltung konnte nicht aufbereitet werden, deshalb wurde diese Nachricht noch nicht gesendet.",
+  "chat.turnStop.compactionLoop": "Die Unterhaltung war direkt nach dem Aufräumen mehrfach in Folge sofort wieder voll, daher habe ich das automatische Aufräumen gestoppt, um eine Endlosschleife zu vermeiden. Sende /compact zum manuellen Aufräumen oder beginne eine neue Sitzung.",
   "chat.turnStop.incomplete": "Dieser Teil ist nicht fertig, deshalb habe ich hier aufgehört. Antworte mit irgendetwas, und es macht dort weiter.",
   "chat.turnStop.noResponse": "Diese Nachricht hat keine Antwort erhalten.",
   "chat.turnStop.planNoProgress": "Zwei Runden hintereinander gab es keinen Fortschritt, also habe ich hier angehalten. Antworte mit etwas Beliebigem, und es macht dort weiter.",

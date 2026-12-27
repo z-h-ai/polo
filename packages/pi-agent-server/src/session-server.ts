@@ -16,7 +16,7 @@
 
 import { createInterface } from 'node:readline';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { loadSandboxedBundledSkills, managedResources } from './managed-resources.ts';
 import {
@@ -26,13 +26,17 @@ import {
 } from '../../shared/src/agent/tool-execution-policy.ts';
 import { PromptTurnContexts, createPiPromptEventDrain, type PromptTurnContext } from './prompt-turn-context.ts';
 import { createPoloRetrySettingsManager } from './retry-policy.ts';
-import { createOutputLimitPolicy, installOutputLimitStream, type OutputLimitHooks, type OutputLimitPolicy } from './turn-runtime/output-limit.ts';
-import { DEFAULT_COMPACTION_RESERVE_TOKENS, createCompactionChain, runCompactionWithDeadline } from './turn-runtime/compaction.ts';
+import { createOutputLimitPolicy, installOutputLimitStream, installMicrocompactStream, type OutputLimitHooks, type OutputLimitPolicy } from './turn-runtime/output-limit.ts';
+import { DEFAULT_COMPACTION_RESERVE_TOKENS, createCompactionChain, runCompactionWithDeadline, appendCompactionEvent, branchEntriesOf, consecutiveRapidRefills } from './turn-runtime/compaction.ts';
+import { buildRecentFileLines, createReinjectExecutor, keyRequirementsFromEntries, liveKeyRequirementTexts, readPlanWithinPlansFolder, recentFilesFromEntries, savedOutputLinesFromEntries, successfulRecentFiles } from './turn-runtime/reinject.ts';
+import { deriveCompactionParams, mergeSummaryInstructions, SUMMARY_FOCUS_INSTRUCTIONS, type CompactionModelShape } from './turn-runtime/compaction-policy.ts';
+import { clearedResultFileName } from './turn-runtime/microcompact.ts';
 import { CONTINUATION_LIMITS, zeroAutoCounters } from './turn-runtime/turn-state-machine.ts';
 import { createTurnRuntime, type TurnRuntime, type TurnRuntimePlanDeps, type TurnRuntimePreDeliverDeps } from './turn-runtime/turn-runtime.ts';
 import { createToolTruncationGate, type ToolTruncationGate } from './turn-runtime/tool-truncation.ts';
 import { INCOMPLETE_TOOL_ARGS_RESULT } from './turn-runtime/reminders.ts';
 import { resolveTurnRuntimeParams } from './turn-runtime/params.ts';
+import { writeTurnRuntimeDiagEvent } from '../../shared/src/diagnostics/turn-runtime-diag.ts';
 import { createTodoToolDefinition } from './turn-runtime/todo-tool.ts';
 import { createPlanStore, type WorkerPlanStore } from './turn-runtime/plan-store.ts';
 import { TURN_RUNTIME_FLAGS } from '../../shared/src/turn-runtime-flags.ts';
@@ -94,7 +98,7 @@ import {
 } from './custom-endpoint-models.ts';
 
 // Direct source imports from shared (bundled by bun build)
-import { handleLargeResponse, estimateTokens, tokenLimitFor } from '../../shared/src/utils/large-response.ts';
+import { handleLargeResponse, estimateTokens, estimateTokensDensityAware, tokenLimitFor, LONG_RESPONSES_DIR } from '../../shared/src/utils/large-response.ts';
 import { withTimeout, LLM_QUERY_TIMEOUT_MS } from '../../shared/src/agent/llm-tool.ts';
 import type { LLMQueryRequest, LLMQueryResult } from '../../shared/src/agent/llm-tool.ts';
 import { PI_TOOL_NAME_MAP, THINKING_TO_PI } from '../../shared/src/agent/backend/pi/constants.ts';
@@ -174,6 +178,17 @@ interface InitMessage {
   enableFileSandboxTools?: boolean;
   bundledSkillsDir?: string;
   compactionInstructions?: string;
+  /**
+   * POO-568: the operational compaction-automation switch (large-output
+   * envelope + pressure-triggered microcompact), admin-synced in the main
+   * process and forwarded here at init. Review P1-3: this init value only
+   * SEEDS the runtime value — the same switch rides every prompt message,
+   * and the per-request judgment (envelope branch + microcompact transform)
+   * reads the refreshed value. Absent/false = the worker behaves exactly
+   * like before (fail closed, 运营不配即关); the engineering master switch
+   * TURN_RUNTIME_FLAGS.compactionAutomation gates it as well.
+   */
+  compactionAutomation?: boolean;
 }
 
 interface RuntimeConfigUpdateMessage {
@@ -199,6 +214,13 @@ type InboundMessage =
       images?: Array<{ type: 'image'; data: string; mimeType: string }>;
       activeSessionTools?: string[];
       /**
+       * POO-568 review P1-3: the operational compaction-automation switch,
+       * forwarded by the main process on EVERY prompt (admin-synced, read
+       * live there — the same channel as activeSessionTools). Absent =
+       * keep the current runtime value (the init value seeded it).
+       */
+      compactionAutomation?: boolean;
+      /**
        * POO-481 (plan §4): this turn's plan hand-off from the main process.
        * Absent = no plan turn — the worker keeps recording/reporting the list
        * but never auto-continues from it (plan §11: sessions without the
@@ -207,6 +229,20 @@ type InboundMessage =
        * state. `continuation` = the plan continuation loop may run this turn.
        */
       plan?: { record: PlanRecord | null; continuation: boolean };
+      /**
+       * POO-569 B2: the approved-plan context pin (D6). The worker validates
+       * the path (realpath inside plansFolderPath), reads the file and
+       * reinjects it after a compaction. Absent = no plan section this turn.
+       */
+      contextPin?: { planPath?: string };
+      /**
+       * POO-570 C1 review P1-7: the user's ORIGINAL text for this turn,
+       * before the main process appended hidden frames (system reminders,
+       * plan reminders, …) to the effective message. The worker records it
+       * as the key-requirements source — the persisted user entry carries
+       * the framed form. Absent = no frames rode (byte-identical shape).
+       */
+      rawUserText?: string;
     }
   | { type: 'register_tools'; tools: ProxyToolDef[]; scope?: 'session' | 'pool' }
   | { type: 'tool_execute_response'; requestId: string; result: { content: string; isError: boolean }; activeSessionTools?: string[] }
@@ -402,6 +438,45 @@ let mainSettingsManager: ReturnType<typeof createPoloRetrySettingsManager> | nul
 const compactionChain = createCompactionChain();
 
 /**
+ * POO-569 B0 — the ACTIVE compaction model facts, read LIVE at call time.
+ * The settings-manager pin (retry-policy.ts) receives this closure and
+ * re-evaluates it on EVERY getCompactionSettings read, so a mid-session
+ * model switch retunes the summary reserve from the very next request. The
+ * module-level `piSession` (not a session-creation snapshot) is the source —
+ * plan 最易做错 #3.
+ */
+function activeCompactionModel(): CompactionModelShape | undefined {
+  return piSession?.agent.state.model as CompactionModelShape | undefined;
+}
+
+/**
+ * POO-569 B0 — the compaction THRESHOLD reserve the turn runtime (and the
+ * microcompact pressure trigger) consumes: under the policy flag it is the
+ * per-model `min(outReserve, window) + 13000` (compaction-policy.ts), NOT
+ * the SDK-facing summary reserve the settings manager now carries — the two
+ * are different values on purpose (plan 最易做错 #2). Flag off / no usable
+ * model window → the pre-policy fixed value from the settings manager.
+ */
+function activeThresholdReserveTokens(): number {
+  if (TURN_RUNTIME_FLAGS.modelCompactionPolicy) {
+    const params = deriveCompactionParams(activeCompactionModel());
+    if (params) return params.thresholdReserveTokens;
+  }
+  return mainSettingsManager?.getCompactionSettings().reserveTokens ?? DEFAULT_COMPACTION_RESERVE_TOKENS;
+}
+
+/**
+ * POO-570 C2 — the session's BASE summary focus: the App SDK's own
+ * compaction.instructions AS-IS (原样使用不追加); a desktop session gets the
+ * default SUMMARY_FOCUS_INSTRUCTIONS. The `/compact <一句话>` one-shot merges
+ * with this base through mergeSummaryInstructions (handleCompact) — neither
+ * replaces the other (D14/CSU-03).
+ */
+function baseCompactionInstructions(): string | undefined {
+  return initConfig?.compactionInstructions ?? SUMMARY_FOCUS_INSTRUCTIONS;
+}
+
+/**
  * POO-502: id-bearing steers are acknowledged (`steer_ack`) instead of being
  * silently handed to the base queue. `beginTurn`/`closeTurn` bracket the turn
  * in handleAdmittedPrompt; the finalize-time close fires from the runtime's
@@ -441,8 +516,78 @@ let unsubscribeCompactionPin: (() => void) | null = null;
 // Init config (set on 'init' message)
 let initConfig: Extract<InboundMessage, { type: 'init' }> | null = null;
 
+/**
+ * POO-568 review P1-3: the operational compaction-automation switch as a
+ * RUNTIME value. The main process reads the admin-synced switch live and
+ * forwards it on EVERY prompt message (the same channel as
+ * activeSessionTools); the init value only seeds this variable. The
+ * install-time-only read left a window where the main process had flipped
+ * the switch but the worker still ran the session-creation value — the
+ * per-request judgment (envelope branch + microcompact transform) now uses
+ * this variable's latest value.
+ */
+let runtimeCompactionAutomation = false;
+
 // Mutable state
 let currentUserMessage = '';
+
+/**
+ * POO-569 B2: THIS turn's approved-plan context pin (D6). Set at prompt
+ * admission (handleAdmittedPrompt), read by the reinjection collector — the
+ * pin rides every prompt message while the approvedPlan marker is set, so a
+ * mid-execution AUTO compaction still sees the plan. Absent/invalid path →
+ * no plan section (fail closed).
+ */
+let currentTurnContextPin: { planPath?: string } | undefined;
+
+/**
+ * POO-570 C1 review P1-7: the RAW user text of recent prompts, keyed by the
+ * EXACT framed message the worker received (the jsonl user entry persists
+ * the framed form; this map recovers the user's original words for the
+ * key-requirements gatherer). Bounded memory; a worker restart loses it and
+ * the gatherer falls back to stripping the known suffix frames.
+ */
+const rawUserTextByFramedMessage = new Map<string, string>();
+const RAW_USER_TEXT_MEMORY = 100;
+
+function rememberRawUserText(framedMessage: string, rawUserText: string): void {
+  if (rawUserText === framedMessage) return;
+  rawUserTextByFramedMessage.set(framedMessage, rawUserText);
+  if (rawUserTextByFramedMessage.size > RAW_USER_TEXT_MEMORY) {
+    const oldest = rawUserTextByFramedMessage.keys().next().value;
+    if (oldest !== undefined) rawUserTextByFramedMessage.delete(oldest);
+  }
+}
+
+/**
+ * POO-570 C1 review round-3 R1: the normalized RAW texts of the user
+ * messages STILL in the live model context — the builder skips them at
+ * RENDER time (they ride the retained tail; re-injecting would only burn
+ * budget) while the gatherer keeps collecting them, so a later compaction
+ * that cuts an alive message still finds it in the injected entry's details.
+ * Computed with the SAME rawTextOf/strip pipeline as the gatherer
+ * (liveKeyRequirementTexts). Best-effort: a failing read yields an empty set
+ * (nothing skipped).
+ */
+function aliveRequirementTextsOf(session: { agent: { state: { messages: readonly unknown[] } } }): Set<string> {
+  try {
+    return liveKeyRequirementTexts(session.agent.state.messages, framed => rawUserTextByFramedMessage.get(framed));
+  } catch {
+    // best-effort — the gatherer must never break the turn
+    return new Set();
+  }
+}
+
+/**
+ * POO-569 B2: the approved-plan containment check + read lives in
+ * reinject.ts (readPlanWithinPlansFolder) so it stays unit-testable; this
+ * wrapper wires the skip notes to the `reinject_plan_skipped` diag event.
+ */
+function readApprovedPlanForReinject(planPath: string | undefined, plansFolderPath: string | undefined): string | undefined {
+  return readPlanWithinPlansFolder(planPath, plansFolderPath, reason => {
+    writeTurnRuntimeDiagEvent({ event: 'reinject_plan_skipped', reason });
+  });
+}
 
 // Pending promises for async handshakes
 const pendingPreToolUse = new Map<string, { resolve: (response: { action: string; input?: Record<string, unknown>; reason?: string }) => void }>();
@@ -801,6 +946,50 @@ function installPoloOutputLimit(session: AgentSession, extraHooks: OutputLimitHo
     },
   });
   return policy;
+}
+
+/**
+ * POO-568 A3: persists one microcompact-cleared result's FULL text to the
+ * session's long_responses/ envelope directory under its DETERMINISTIC name
+ * (cleared_<sanitized toolCallId>.txt) — the placeholder is byte-stable
+ * across requests, so the prompt cache keeps hitting. Returns the absolute
+ * path, or null when the write failed (the caller keeps that result
+ * uncleared: a placeholder must never point at a missing file).
+ */
+function createClearedResultWriter(sessionPath: string): (candidate: { toolCallId: string; toolName: string; text: string }) => string | null {
+  // P1-4: an empty sessionPath would join('' , 'long_responses') into a
+  // RELATIVE path — the file would land in the worker's cwd (the project
+  // directory) and the placeholder/event would carry a relative path.
+  // Fail closed: no write, the caller keeps the result uncleared.
+  if (!sessionPath) return () => null;
+  const clearedDir = join(sessionPath, LONG_RESPONSES_DIR);
+  let directoryReady = false;
+  return candidate => {
+    try {
+      if (!directoryReady) {
+        mkdirSync(clearedDir, { recursive: true, mode: 0o700 });
+        directoryReady = true;
+      }
+      const absolutePath = join(clearedDir, clearedResultFileName(candidate.toolCallId));
+      // P1-2: the deterministic name makes the content request-invariant —
+      // when the file already exists with the SAME size, the write is a
+      // no-op re-persist of identical bytes: skip it (pressure requests
+      // re-plan the same candidates while the session state stays fat).
+      try {
+        const existing = statSync(absolutePath);
+        if (existing.isFile() && existing.size === Buffer.byteLength(candidate.text, 'utf8')) {
+          return absolutePath;
+        }
+      } catch {
+        // ENOENT → the file does not exist yet: fall through to the write.
+      }
+      writeFileSync(absolutePath, candidate.text, { mode: 0o600 });
+      return absolutePath;
+    } catch (error) {
+      debugLog(`Microcompact cleared-result write failed: ${error instanceof Error ? error.message : String(error)}`);
+      return null;
+    }
+  };
 }
 
 /**
@@ -1165,9 +1354,10 @@ async function ensureSession(): Promise<AgentSession> {
   // own properties on the instance, so createAgentSession's internal
   // reload() and any later setter cannot lose them; nothing is written to
   // the settings files.
-  sessionOptions.settingsManager = createPoloRetrySettingsManager(cwd, sessionOptions.agentDir);
+  sessionOptions.settingsManager = createPoloRetrySettingsManager(cwd, sessionOptions.agentDir, activeCompactionModel);
   // POO-479 unit 3: the runtime reads the LIVE compaction threshold inputs
-  // (reserveTokens stays real on this manager; retry-policy.ts).
+  // (retry-policy.ts keeps the pin; POO-569 B0: the threshold value itself
+  // derives per model through activeThresholdReserveTokens below).
   mainSettingsManager = sessionOptions.settingsManager;
   if (initConfig.model) {
     try {
@@ -1217,6 +1407,40 @@ async function ensureSession(): Promise<AgentSession> {
   // POO-480 unit 7: the main session's policy is kept for the turn runtime's
   // thinking-only raise ladder (nextRaise / setNextRequestMaxTokens).
   mainSessionOutputLimitPolicy = installPoloOutputLimit(session, turnRuntimeBridgeHooks());
+
+  // POO-568 A3: pressure-triggered microcompact (自动瘦身). Installed AFTER
+  // the output-limit wrap so the transform runs UPSTREAM of it (a transparent
+  // ladder resend reuses the already-transformed request copy — the
+  // deterministic placeholders keep those bytes identical). The install gates
+  // are the engineering flag, an explicit app-sandbox exclusion (review P2-8:
+  // today's off state relies on app-sandbox not setting the switch — that
+  // must not depend on a missing field) and a NON-EMPTY sessionPath (review
+  // P1-4: join('', 'long_responses') is a relative path — files would land in
+  // the worker's cwd). The OPERATIONAL switch is judged PER REQUEST inside the
+  // transform (deps.enabled → runtimeCompactionAutomation, review P1-3), so a
+  // mid-run admin flip takes effect from the next TURN (the value refreshes
+  // when each prompt message arrives, review round 2 P2-2); off → the
+  // untouched context object goes out (byte-identical to before).
+  if (
+    TURN_RUNTIME_FLAGS.compactionAutomation
+    && initConfig?.toolExecutionPolicy !== 'app-sandbox'
+    && !!initConfig?.sessionPath
+  ) {
+    installMicrocompactStream(session, {
+      contextWindow: () => piSession?.agent.state.model?.contextWindow ?? 0,
+      reserveTokens: () => activeThresholdReserveTokens(),
+      writeClearedResult: createClearedResultWriter(initConfig.sessionPath),
+      enabled: () => runtimeCompactionAutomation,
+      onCleared: info => {
+        appendCompactionEvent(piSession, {
+          kind: 'microcompact',
+          clearedToolCallIds: info.clearedToolCallIds,
+          files: info.files,
+          tokensSaved: info.tokensSaved,
+        });
+      },
+    });
+  }
 
   // POO-435 (review R3): watch the session's PUBLIC event stream for
   // compaction lifecycle events and pin the compaction summary to thinking
@@ -1571,6 +1795,18 @@ function wrapSingleTool(tool: ToolDefinition<any, any>): ToolDefinition<any, any
       try {
         const sessionPath = initConfig.sessionPath;
 
+        // POO-568 A1 (envelope mode): with the automation switch on, the mini
+        // model is NOT billed for a summary (裁决 1) — no summarize callback
+        // means handleLargeResponse falls back to the existing preview+path
+        // formatting. The switch is the RUNTIME value (review P1-3: refreshed
+        // by every prompt — not the init snapshot), and a NON-EMPTY
+        // sessionPath is required (review P1-4: an empty one would save the
+        // envelope to a RELATIVE path in the worker's cwd). Switch off (or no
+        // session path) = byte-identical to the previous behaviour.
+        const envelopeMode = TURN_RUNTIME_FLAGS.compactionAutomation
+          && runtimeCompactionAutomation
+          && !!initConfig.sessionPath;
+
         const largeResult = await handleLargeResponse({
           text: resultText,
           sessionPath,
@@ -1580,11 +1816,34 @@ function wrapSingleTool(tool: ToolDefinition<any, any>): ToolDefinition<any, any
             intent,
             userRequest: currentUserMessage,
           },
-          summarize: runMiniCompletion,
+          ...(envelopeMode ? {} : { summarize: runMiniCompletion }),
           contextWindow: modelContextWindow,
         });
 
         if (largeResult) {
+          // POO-568 A1: envelope mode attaches a structured marker (details
+          // ride through to the toolResult unchanged) and records the save in
+          // the session jsonl (polo.compaction-event, CEV-04/06). Only when
+          // the file actually landed — a failed save leaves no path to point
+          // at, so no marker and no event.
+          if (envelopeMode && largeResult.filePath) {
+            const poloEnvelope = {
+              path: largeResult.filePath,
+              bytes: Buffer.byteLength(resultText, 'utf8'),
+              estTokens: estimateTokensDensityAware(resultText),
+              toolName: sdkToolName,
+            };
+            appendCompactionEvent(piSession, { kind: 'envelope', ...poloEnvelope });
+            const baseDetails = result.details
+              && typeof result.details === 'object'
+              && !Array.isArray(result.details)
+              ? result.details as Record<string, unknown>
+              : undefined;
+            return {
+              content: [{ type: 'text', text: largeResult.message }],
+              details: { ...baseDetails, poloEnvelope },
+            };
+          }
           return {
             content: [{ type: 'text', text: largeResult.message }],
             details: result.details,
@@ -2192,6 +2451,10 @@ async function handleInit(msg: Extract<InboundMessage, { type: 'init' }>): Promi
 
   initConfig = msg;
 
+  // POO-568 review P1-3: the init value only SEEDS the runtime switch —
+  // every subsequent prompt message refreshes it (see handleAdmittedPrompt).
+  runtimeCompactionAutomation = msg.compactionAutomation === true;
+
   // POO-438: an adopted warm subprocess started with a placeholder environment
   // (no POLO_AI_SESSION_DIR — a prewarmed child cannot know a session dir
   // yet) and the spawner's working directory. Re-bind BOTH to THIS session
@@ -2330,7 +2593,25 @@ async function handleAdmittedPrompt(msg: Extract<InboundMessage, { type: 'prompt
   // headers are filtered with this turn's resident set. Absent field →
   // "unset" (no filtering), the same state pre-U2a turns ran in.
   applyPromptActiveSessionTools(msg.activeSessionTools, proxyToolRegistry.sessionToolNames);
+  // POO-568 review P1-3: refresh the operational compaction-automation
+  // switch BEFORE any await — the envelope branch and the microcompact
+  // transform must judge THIS turn's requests with the main process' latest
+  // value, not the session-creation snapshot.
+  if (msg.compactionAutomation !== undefined) {
+    runtimeCompactionAutomation = msg.compactionAutomation === true;
+  }
   currentUserMessage = msg.message;
+  // POO-570 C1 review P1-7: adopt THIS turn's raw user text — the main
+  // process sends it when hidden frames rode the message (system reminders,
+  // plan reminders, …). Keyed by the exact framed message so the gatherer
+  // can look the raw form up later from the persisted entries.
+  if (typeof msg.rawUserText === 'string' && msg.rawUserText.length > 0) {
+    rememberRawUserText(msg.message, msg.rawUserText);
+  }
+  // POO-569 B2: adopt THIS turn's approved-plan pin. The field rides every
+  // prompt (only while the marker is set), so an absent key means the marker
+  // was cleared — the previous turn's pin must not leak.
+  currentTurnContextPin = msg.contextPin;
   // POO-534: a fresh turn starts with an empty output tracker (written paths,
   // read paths, delegate/generate_app marks, the once-per-turn nudge).
   resetTurnOutputTracking();
@@ -2389,9 +2670,63 @@ async function handleAdmittedPrompt(msg: Extract<InboundMessage, { type: 'prompt
         send({ type: 'event', canonicalTurnId: msg.canonicalTurnId, event: event as unknown as OutboundAgentEvent });
       },
       emitError: (message, code) => send({ type: 'error', canonicalTurnId: msg.canonicalTurnId, message, code }),
-      reserveTokens: () => mainSettingsManager?.getCompactionSettings().reserveTokens ?? DEFAULT_COMPACTION_RESERVE_TOKENS,
+      // POO-569 B0: the THRESHOLD reserve (per model under the policy flag) —
+      // not the settings manager's SUMMARY reserve.
+      reserveTokens: () => activeThresholdReserveTokens(),
+      // POO-569 B4: the compaction-loop breaker's entry derivation (restart
+      // proof — read fresh from the branch entries at every judgment).
+      consecutiveRapidRefills: () => consecutiveRapidRefills(branchEntriesOf(session)),
+      // POO-569 B1: the post-compaction reinjection (judgment + idempotence
+      // live inside the executor; the runtime calls it at its three points).
+      // Sources: the approved plan (B2), recent files + the envelope list
+      // (B3); key requirements join with C1.
+      ...(TURN_RUNTIME_FLAGS.postCompactionReinject ? {
+        reinject: createReinjectExecutor({
+          session,
+          contextWindowTokens: () => piSession?.agent.state.model?.contextWindow ?? 0,
+          collect: () => {
+            const entries = branchEntriesOf(session);
+            return {
+              // POO-569 B2: the approved plan (D6) — validated + read HERE so
+              // containment failures skip the section (one diag line each).
+              planText: readApprovedPlanForReinject(currentTurnContextPin?.planPath, initConfig?.plansFolderPath),
+              // POO-570 C1: the user's key requirements, verbatim, carried
+              // across compactions through the injected entry's details.
+              // Review P1-7: the RAW text source (the prompt's rawUserText
+              // field, keyed by the framed message). Round-3 R1: collection
+              // keeps EVERY user message — the live-context liveness moved
+              // to the builder as a render-time skip (aliveRequirementTexts),
+              // so a later compaction cutting a still-alive message finds it
+              // in the injected entry's details instead of losing it forever.
+              keyRequirements: keyRequirementsFromEntries(entries, {
+                rawTextOf: framed => rawUserTextByFramedMessage.get(framed),
+              }),
+              // Round-3 R1: the alive texts for the RENDER skip — normalized
+              // with the same rawTextOf pipeline as the gatherer.
+              aliveRequirementTexts: aliveRequirementTextsOf(session),
+              // POO-569 B3: the recent files (D10) — the last compaction
+              // entry's cumulative SDK lists, modified before read,
+              // budget-capped (missing/binary/oversize → path-only lines).
+              // Review P0-2: only paths whose LAST read/write/edit tool call
+              // SUCCEEDED become candidates (a user-denied read is never
+              // re-read), and every read is gated on realpath containment in
+              // the session working directory + a regular-file stat + the
+              // 64KB re-read cap BEFORE any content is read.
+              recentFileLines: buildRecentFileLines(
+                successfulRecentFiles(entries, recentFilesFromEntries(entries)),
+                resolvedCwd(),
+              ),
+              // POO-569 B3: the saved-outputs envelope list (D11), ≤20 rows.
+              savedOutputLines: savedOutputLinesFromEntries(entries),
+            };
+          },
+          debug: turnRuntimeDebugLog,
+        }),
+      } : {}),
       compactionChain,
-      compactionInstructions: initConfig?.compactionInstructions,
+      // POO-570 C2: the summary focus — App SDK instructions as-is, the
+      // desktop default otherwise (see baseCompactionInstructions).
+      compactionInstructions: baseCompactionInstructions(),
       // POO-480 unit 7: the raise surface + the truncated-tool gate.
       outputLimitPolicy: mainSessionOutputLimitPolicy ?? undefined,
       toolTruncation: toolTruncationGate,
@@ -2873,9 +3208,18 @@ async function handleCompact(msg: Extract<InboundMessage, { type: 'compact' }>):
     // compact() emits compaction_start/compaction_end around the summary
     // request. No pinning logic needed at this call site.
     const result = await compactionChain.run(() => runCompactionWithDeadline(session, {
-      customInstructions: msg.customInstructions ?? initConfig?.compactionInstructions,
+      // POO-570 C2: the /compact one-shot sentence MERGES with the base
+      // focus (App SDK as-is / desktop default) — 合并不互相覆盖.
+      customInstructions: mergeSummaryInstructions(msg.customInstructions, baseCompactionInstructions()),
       deadlineMs: resolveTurnRuntimeParams().compactionDeadlineMs,
     }));
+    // POO-569 B4 review P1-5: a COMPLETED manual /compact RESETS the loop
+    // breaker's streak — the trip copy promises manual compaction as the way
+    // out, so the reset makes that exit real (each manual compaction buys a
+    // fresh bounded budget of three auto compactions). The SDK compaction
+    // entry landed inside compact(); this event rides after it and the
+    // derivation treats everything up to it as forgiven. Best-effort.
+    appendCompactionEvent(session, { kind: 'manual' });
     send({
       type: 'compact_result',
       id: msg.id,

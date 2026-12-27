@@ -62,6 +62,46 @@ export const TURN_RUNTIME_FLAGS = {
    * 本开关管。本卡只定义开关本身，不接线。
    */
   preDeliverCheck: true,
+  /**
+   * POO-568（plan 回滚，工程总闸）：false = 信封落盘不跳过摘要、自动瘦身
+   * 不安装——行为与现状逐字节一致。运营开关是另一道闸（管理端下发、
+   * 不配即关，经 init 消息 `compactionAutomation` 到 worker）；两道闸都
+   * 开，信封与瘦身才生效。
+   */
+  compactionAutomation: true,
+  /**
+   * POO-569 B0 (plan 回滚)：false = the compaction parameters fall back to
+   * the pre-policy fixed values — the settings-file/SDK-default
+   * reserveTokens (16384) for both the runtime threshold and the summary
+   * request cap, keepRecentTokens untouched. true = both knobs derive from
+   * the ACTIVE model's metadata per turn (turn-runtime/compaction-policy.ts;
+   * the settings-manager pin in retry-policy.ts evaluates the closure on
+   * every read, so a mid-session model switch retunes the very next
+   * request).
+   */
+  modelCompactionPolicy: true,
+  /**
+   * POO-569 B4 (plan 回滚)：false = the auto compactions (pre-send AND
+   * overflow recovery) run unconditionally again, even when the session has
+   * been rapid-refilling through consecutive compactions without real work.
+   * true = at the third consecutive rapid refill (fewer than 3 tool-bearing
+   * assistant messages per interval, derived from the session entries —
+   * compaction.ts) the needed AUTO compaction is refused and the turn ends
+   * compaction_failed with reason compaction_loop_breaker. Manual /compact
+   * is never gated by this.
+   */
+  compactionLoopBreaker: true,
+  /**
+   * POO-569 B1 (plan 回滚)：false = no post-compaction reinjection — the
+   * worker never appends the polo.context-restored message at the turn start
+   * or after an in-turn compaction; transcript and requests stay
+   * byte-for-byte pre-B1. true = the executor (turn-runtime/reinject.ts)
+   * puts the approved plan / key requirements / recent files / saved-outputs
+   * back, budget-capped, when the session entries show a compaction since the
+   * last injection. Manual /compact is never an injection point (plan
+   * 最易做错 #1); it is covered by the NEXT turn's start judgment.
+   */
+  postCompactionReinject: true,
 }
 
 /**

@@ -216,6 +216,14 @@ const EVENT_FIELDS = {
   // summary. Coalesces like the failure families below so one poisoning hook
   // firing per stream delta cannot flood the diag tail.
   turn_runtime_hook_failed: ['hook', 'reason', 'suppressedCount'],
+  // POO-568 review P2-1: the microcompact pressure reading's estimate
+  // bookkeeping — the first fixed-overhead calibration (once per install)
+  // and the no-evidence fallback — is INFORMATIONAL, never a failure:
+  // routing it through `turn_runtime_hook_failed` wrote one fake failure
+  // line per new session's first request while the log was enabled. `kind`
+  // is the closed source token ('calibrated' | 'fallback'), `reason` the
+  // bounded machine summary (token numbers and fixed words only).
+  turn_runtime_estimate_note: ['kind', 'reason'],
   // POO-479 unit 4: the pi worker's ONE per-turn terminal (plan §3 worker→main).
   // `outcome` is the closed worker terminal token, `reasons` the machine
   // tokens from polo_turn_end.reasons, the auto-continuation tallies the
@@ -623,7 +631,28 @@ export function enableDiagLog(options: DiagLogOptions = {}): void {
   setAdminRequestObserver(recordAdminRequestFailure);
   // POO-479: route the turn runtime's leaf-bridge events into this log (see
   // turn-runtime-diag.ts for why the worker cannot import this module).
-  setTurnRuntimeDiagWriter(event => writeDiagEvent({ event: 'turn_runtime_hook_failed', hook: event.hook, reason: event.reason }));
+  // POO-568: the microcompact transform failure rides the same vocabulary
+  // with the fixed machine token hook='microcompact' — the diag event names
+  // stay a closed list; the dedicated name only exists on the worker's
+  // stderr branch. POO-568 review P2-1: the estimate calibration/fallback
+  // notes are informational records (turn_runtime_estimate_note), NOT
+  // hook failures — a first-request fallback must not land as a fake
+  // turn_runtime_hook_failed line.
+  setTurnRuntimeDiagWriter(event => {
+    if (event.event === 'turn_runtime_hook_failed') {
+      writeDiagEvent({ event: 'turn_runtime_hook_failed', hook: event.hook, reason: event.reason });
+      return;
+    }
+    if (event.event === 'microcompact_failed') {
+      writeDiagEvent({ event: 'turn_runtime_hook_failed', hook: 'microcompact', reason: event.reason });
+      return;
+    }
+    writeDiagEvent({
+      event: 'turn_runtime_estimate_note',
+      kind: event.event === 'microcompact_estimate_calibrated' ? 'calibrated' : 'fallback',
+      reason: event.reason,
+    });
+  });
 }
 
 /** Turn the writer off, uninstall the observer and forget the configuration. */

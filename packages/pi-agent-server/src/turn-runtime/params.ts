@@ -125,6 +125,37 @@ export const CONTINUATION_LIMITS = {
   overflowRecoveries: 1,
 } as const;
 
+/**
+ * POO-569 B1 — the post-compaction reinjection budgets (plan B1). The WHOLE
+ * message scales with the window so a small window is not pushed back over
+ * the compaction threshold by the cure itself; sections are capped
+ * individually and the trimmer drops whole sections from the LOWEST priority
+ * (saved-outputs → read files → modified files → key requirements → plan).
+ * Token counts use the repo-wide chars/4 density (SDK estimateTokens).
+ */
+export const REINJECT_LIMITS = {
+  /** The approved plan's section cap (chars). */
+  planMaxChars: 4_000,
+  /** Key requirements: total and per-item caps (chars). */
+  keyRequirementsMaxTotalChars: 2_500,
+  keyRequirementMaxChars: 1_500,
+  /** Recent files section: total and per-file caps (tokens). */
+  filesMaxTokens: 4_000,
+  fileMaxTokens: 1_500,
+  /** A file larger than this is NOT re-read — a path-only line goes back instead (bytes). */
+  fileRereadMaxBytes: 64 * 1024,
+  /** The saved-outputs (envelope) list shows at most this many entries. */
+  envelopeListMaxItems: 20,
+  /**
+   * The whole message's token budget: min(10000, max(2000, floor(window × 0.08)))
+   * — bounded at 2000 so even a tiny window gets a meaningful injection, and
+   * at 10000 so a 1M-window model does not carry a huge fixed tax.
+   */
+  totalTokens(contextWindowTokens: number): number {
+    return Math.min(10_000, Math.max(2_000, Math.floor(contextWindowTokens * 0.08)));
+  },
+} as const;
+
 /** POO-479 unit 1 — explicit per-request output limits and the fallback ladders. */
 export const OUTPUT_LIMITS = {
   /** Registered value for models without a positive model.maxTokens. */
