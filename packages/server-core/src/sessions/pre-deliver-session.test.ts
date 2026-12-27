@@ -150,12 +150,10 @@ describe('pre-delivery check at the SessionManager level (POO-534 二轮)', () =
         }
       },
       cancel: () => { },
-      checkBudgetGate: () => ({ allowed: true }),
       appendLogEntry: (entry: Record<string, unknown>) => { logEntries.push(entry) },
     }
     ;(sm as unknown as { delegateCheckRuntimes: Map<string, unknown> }).delegateCheckRuntimes.set(sessionId, {
       coordinator,
-      budget: { mainSpendSoFar: 0, delegateSpendSoFar: 0, delegateTokensSoFar: 0, inFlightCount: 0 },
       params: { ...DELEGATE_RUNTIME_DEFAULTS },
       policy: undefined,
     })

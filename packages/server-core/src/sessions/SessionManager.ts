@@ -12,7 +12,6 @@ import { computeAllowDelegateEligibility } from '../../../shared/src/agent/deleg
 import { resolveDelegateRuntimeParams } from '../../../shared/src/agent/delegate/runtime-params'
 import type { DelegateRuntimeParams } from '../../../shared/src/agent/delegate/runtime-params'
 import { DELEGATE_RETURN_SUMMARY_CHARS, DELEGATE_TASK_SUMMARY_CHARS, recordDelegateLogEntryForFeedback, registerDelegateLogPathForFeedback, summarizeForLog, type DelegateLogEntry } from '../../../shared/src/agent/delegate/log'
-import type { BudgetGateState } from '../../../shared/src/agent/delegate/budget'
 import type { ResolvedDelegatePolicy } from '../../../shared/src/admin/delegate-policy'
 import { getAdminDelegatePolicy } from '@polo-ai/shared/config'
 import { createDelegateCoordinator, type DelegateCoordinator } from './delegate-coordinator'
@@ -3713,7 +3712,7 @@ export class SessionManager implements ISessionManager {
     const waitMs = request.waitMs ?? 300_000
     const writtenPaths = Array.isArray(request.writtenPaths) ? request.writtenPaths : []
 
-    const respondSkipped = (reason: 'goal_active' | 'budget' | 'no_time' | 'unavailable', summary: string): void => {
+    const respondSkipped = (reason: 'goal_active' | 'no_time' | 'unavailable', summary: string): void => {
       // ok:true + overall:'passed' — a skipped check reads as a pass on the
       // worker side (FR-18：回复里不提). The marker rides the verdict for
       // the wire tests; 「这次没核」只进内部记录（由 runCheckBrainForSession
@@ -3804,8 +3803,8 @@ export class SessionManager implements ISessionManager {
         return
       }
       if (run.kind === 'skipped') {
-        // FR-18：核对被花费闸/时限跳过——内部记录已由编排落（
-        // skipped_budget / skipped_no_time），worker 侧读作放行。
+        // POO-553：核对被时限跳过（花费闸已撤）——内部记录已由编排落
+        // （skipped_no_time），worker 侧读作放行。
         respondSkipped(run.skip, `check skipped (${run.skip})`)
         writeDiagEvent({ event: 'pre_deliver_verify', ok: true, outcome: `skipped_${run.skip}`, durationMs })
         return
@@ -5322,20 +5321,20 @@ export class SessionManager implements ISessionManager {
 
   /**
    * POO-533: the delegate coordinator per session (created lazily on the
-   * first armed turn; the per-session budget state accumulates across
-   * brains within the process). A session without the flag simply never
+   * first armed turn). POO-553：花费闸与预算状态已撤——协调器只管派发、
+   * 代执行、记录与结算。A session without the flag simply never
    * gets one — no coordinator, no delegate execution path.
    */
   private delegateCoordinators = new Map<string, DelegateCoordinator>()
 
   /**
-   * POO-534：出场② 编排的每会话运行面——协调器连同它的花费闸状态、参数
-   * 与策略（ensureDelegateCoordinator 建协调器时一并登记；策略重同步会换
+   * POO-534：出场② 编排的每会话运行面——协调器连同它的参数与策略
+   * （ensureDelegateCoordinator 建协调器时一并登记；策略重同步会换
    * 协调器，这里跟着失效）。核对脑子经它派发（kind 'pre_deliver_check'）。
+   * POO-553：花费闸状态已随闸撤除。
    */
   private delegateCheckRuntimes = new Map<string, {
     coordinator: DelegateCoordinator
-    budget: BudgetGateState
     params: DelegateRuntimeParams
     policy: ResolvedDelegatePolicy | undefined
   }>()
@@ -5365,7 +5364,6 @@ export class SessionManager implements ISessionManager {
     }
     const params = resolveDelegateRuntimeParams()
     const sessionDir = this.sessionDirFor(managed)
-    const budgetState = { mainSpendSoFar: 0, delegateSpendSoFar: 0, delegateTokensSoFar: 0, inFlightCount: 0 }
     const delegateLogPath = `${sessionDir}/delegate-log.jsonl`
     // 审查高 11：把本会话的 delegate-log.jsonl 登记给反馈附件的磁盘读取
     // （进程内环重启即空；崩溃后重开本会话即恢复 RC-02 的数据源）。
@@ -5426,7 +5424,6 @@ export class SessionManager implements ISessionManager {
           })
         } catch { /* diag must never break the turn */ }
       },
-      budget: budgetState,
     })
     this.delegateCoordinators.set(managed.id, coordinator)
     // 审查高 10：主进程为每轮生成批次标识（X-Polo-Delegate-Batch 的键，
@@ -5443,7 +5440,7 @@ export class SessionManager implements ISessionManager {
     agent.onDelegateLateResult = (runId, result) => coordinator.recordLateResult(runId, result)
     // POO-534：出场② 编排的运行面（策略重同步换协调器时由
     // ensureDelegateCoordinator 的清理路径一并失效）。
-    this.delegateCheckRuntimes.set(managed.id, { coordinator, budget: budgetState, params, policy })
+    this.delegateCheckRuntimes.set(managed.id, { coordinator, params, policy })
     return coordinator
   }
 
@@ -5553,7 +5550,6 @@ export class SessionManager implements ISessionManager {
         parentToolUseId,
         dispatch: (raw, ctx) => runtime.coordinator.dispatch(raw, ctx),
         cancelRun: (runId, reason, code) => runtime.coordinator.cancel(runId, reason, code),
-        checkBudgetGate: () => runtime.coordinator.checkBudgetGate(),
         appendSkippedRecord: (e) => runtime.coordinator.appendLogEntry({
           v: 1,
           delegateId: e.runId,
@@ -5563,12 +5559,12 @@ export class SessionManager implements ISessionManager {
           kind: 'pre_deliver_check',
           title: input.title,
           status: 'cancelled',
-          preDeliverCheck: e.skip === 'budget' ? 'skipped_budget' : 'skipped_no_time',
+          preDeliverCheck: 'skipped_no_time',
           startedAt: e.startedAt,
           durationMs: 0,
           failure: {
-            code: e.skip === 'budget' ? 'budget_exceeded' : 'no_time',
-            message: e.skip === 'budget' ? 'delegate budget exhausted — check skipped' : 'check brain window not positive — check skipped',
+            code: 'no_time',
+            message: 'check brain window not positive — check skipped',
           },
         }),
       },
@@ -16121,9 +16117,8 @@ export class SessionManager implements ISessionManager {
       }
       if (allowDelegateNow) {
         const delegateCoordinator = this.ensureDelegateCoordinator(managed, agent)
-        // 审查中 4（r6 口径）：预算按回合并——每回合开始重置，并注入「主人
-        // 本轮 token 用量」活读（增量 × 策略单价＝积分；costUsd 对自定义
-        // 端点恒 0，不用）。
+        // POO-553：花费闸已撤——每回合开始只剩回合级状态复位（失效标记与
+        // 批次图景）；活读注入保留为签名兼容。
         delegateCoordinator.resetTurnBudget(() => managed.tokenUsage?.totalTokens ?? 0)
       }
       // POO-358 (POL-379 rule 17): the WRITE visibility gate rides the shared

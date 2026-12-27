@@ -2017,9 +2017,9 @@ describe('POO-534: goal verification executor swap (runCheckBrain)', () => {
     expect(managed.goal?.verification?.error).toContain('timed out')
   })
 
-  it('a SKIPPED check rejects too — FR-18 keeps no unverified completion', async () => {
+  it('a SKIPPED check rejects too — FR-18 keeps no unverified completion（POO-553 后 skip 只剩 no_time）', async () => {
     const { host, state, controller, managed, binding } = goalVerifyFixture()
-    host.runCheckBrain = async () => ({ kind: 'skipped', skip: 'budget', message: 'budget exhausted', durationMs: 0 })
+    host.runCheckBrain = async () => ({ kind: 'skipped', skip: 'no_time', message: 'check brain window is not positive', durationMs: 0 })
     state.queryResults.push({ ok: true, text: verdict('passed') }) // must stay unused
 
     await stageThenObserve(controller, managed, binding, 5, candidateReport([{ kind: 'file', path: '/tmp/report.md' }]))

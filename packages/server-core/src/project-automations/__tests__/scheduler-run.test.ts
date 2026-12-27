@@ -196,7 +196,7 @@ describe('POO-503 runNow settled contract', () => {
     }
   })
 
-  it('a pre-run executeRun failure records the failure, frees the slot, and rides `settled` back as NOT started (审查 M3 + A7/N3)', async () => {
+  it('a pre-run executeRun failure records the failure and rides `settled` back as NOT started (审查 M3 + A7/N3)', async () => {
     const harness = makeHarness({ executeRunError: new Error('没有可用的工作区，任务无法运行') })
     const { scheduler } = harness
     try {
@@ -215,8 +215,6 @@ describe('POO-503 runNow settled contract', () => {
       expect(harness.records).toHaveLength(1)
       expect(harness.records[0]!.input.status).toBe('failed')
       expect(pendingOf(scheduler).size).toBe(0)
-      // The pre-run failure freed the slot (审查 V1).
-      expect((scheduler as unknown as { activeRuns: number }).activeRuns).toBe(0)
     } finally {
       scheduler.stop()
     }

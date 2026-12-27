@@ -15,6 +15,13 @@ export const DELEGATE_LOG_VERSION = 1;
 /** 记录的种类：换脑 / 一次性模型调用 / 交付前核对。 */
 export type DelegateLogKind = 'delegate' | 'call_llm' | 'pre_deliver_check';
 
+/**
+ * 脑子工具面档位（POO-553 第二裁定）：本脑拿到的是哪一档工具
+ * （read/write/bash；核对脑子恒 read）。与 contract.ts 的
+ * DelegateCapability 同形——这里独立声明以保持 log 模块零依赖。
+ */
+export type DelegateLogCapability = 'read' | 'write' | 'bash';
+
 /** 花费分项（元）。 */
 export interface DelegateLogCost {
   input?: number;
@@ -49,6 +56,8 @@ export interface DelegateLogEntry {
   /** 解析侧。 */
   tierResolved?: string;
   upgrade?: boolean;
+  /** POO-553 第二裁定：本脑的工具面档位（核对脑子恒 'read'）。 */
+  capability?: DelegateLogCapability;
   /** 实际服务的型号（BD-17：与请求的可能不同，如实记录）。 */
   modelActual?: string;
 
@@ -144,6 +153,7 @@ export interface DelegateRecordAttachmentEntry {
   reason?: string;
   tierResolved?: string;
   upgrade?: boolean;
+  capability?: DelegateLogCapability;
   modelActual?: string;
   usage?: DelegateLogEntry['usage'];
   cost?: DelegateLogCost;
@@ -185,6 +195,7 @@ export function toAttachmentEntry(entry: DelegateLogEntry, redact: (text: string
   if (entry.reason !== undefined) out.reason = redact(entry.reason);
   if (entry.tierResolved !== undefined) out.tierResolved = entry.tierResolved;
   if (entry.upgrade !== undefined) out.upgrade = entry.upgrade;
+  if (entry.capability !== undefined) out.capability = entry.capability;
   if (entry.modelActual !== undefined) out.modelActual = entry.modelActual;
   if (entry.usage !== undefined) out.usage = entry.usage;
   if (entry.cost !== undefined) out.cost = entry.cost;

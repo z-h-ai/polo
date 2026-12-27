@@ -3,12 +3,21 @@
  *
  * 形态仿 `packages/pi-agent-server/src/turn-runtime/params.ts` 的
  * `TURN_RUNTIME` / `resolveTurnRuntimeParams()`。全部默认值是工程定
- * （BD-11：每个限额有默认值与出处，集中在这一张表并带注释），上线后按
+ * （BD-11：每个参数有默认值与出处，集中在这一张表并带注释），上线后按
  * 真实用量调。
+ *
+ * POO-553（2026-12-26 用户裁定）：完全取消换脑的四类硬限制——脑子单次
+ * 寿命与回合上限、每会话并发脑子数（原 maxConcurrent=4 排队）、一轮花费
+ * 闸（relativeBudgetK / absoluteBudgetTokens / perBrainReserveTokens /
+ * queueWaitMs / maxRunMs 一并撤除）、自动任务并发上限。能力优先，不设
+ * 数值天花板，也不加替代性软限制。本表保留的只剩批次/截断/核对时限类
+ * 参数（maxItemsPerBatch=500、preDeliverCheckRunMs=240s 与 worker 300s
+ * 核验期限的接口耦合等）。
  *
  * 临时覆盖：`POLO_DELEGATE_RUNTIME_PARAMS`（JSON，按键逐个校验类型）。
  * 与 `POLO_TURN_RUNTIME_PARAMS` 同样的限制：CLI 的 worker 只继承白名单
- * 环境变量（runtime-env.ts），覆盖在那里不生效。
+ * 环境变量（runtime-env.ts），覆盖在那里不生效。已撤除的键按未知键
+ * 忽略处理（回落默认值，不再有可覆盖的限额）。
  *
  * 时限大小关系的自检（Plan §3.6）：shared 不能反向依赖 worker 的参数文件，
  * 所以这里只对默认值做静态断言 `preDeliverCheckRunMs < 300_000`；运行期的
@@ -20,30 +29,10 @@ export const DELEGATE_RUNTIME_DEFAULTS = {
   batchThreshold: 3,
   /** 够分量门槛（成果）：本回合新建或修改的文件达到此字节数；或调用过 generate_app。 */
   substantialOutputMinBytes: 4096,
-  /** 并发数。依据是服务端在途上限（409 POLO_IN_FLIGHT_LIMIT）。 */
-  maxConcurrent: 4,
-  /** 单个脑子最长时长（出场① 与通用）。smoke-1 实证：600s 对「跑腿档＋
-   *  max 思考＋工具循环」不够（4 个先遣全 partial/run_timeout）——上调到
-   *  1200s（BD-11：数值工程定，按真实用量再调）。 */
-  maxRunMs: 1_200_000,
   /** 单个核对脑子最长时长（出场②）。必须小于 worker 等核验的 300 秒期限。 */
   preDeliverCheckRunMs: 240_000,
-  /** 排队等待上限。smoke-1 实证：180s < 单槽实际占用时长（241–600s），
-   *  批量 12 并发时后 8 个必然 queue_timeout——联动 maxRunMs（≥ 单槽
-   *  占用的保守下限），保证排队者等到槽位而不是整批缺料。 */
-  queueWaitMs: 1_200_000,
   /** 交回长度上限，超出截断并标记。 */
   resultMaxChars: 12_000,
-  /** 相对上限倍数：本轮脑子花费 ≤ K × max(主人本轮至今花费, 地板值)。 */
-  relativeBudgetK: 3,
-  /** 相对上限基数的地板值（按主型号计 token）。 */
-  relativeBudgetFloorTokens: 20_000,
-  /** 单价表缺失时的绝对上限（token）。 */
-  absoluteBudgetTokens: 1_500_000,
-  /** 单个脑子的在途预估（token）。终审后 smoke-final 实证校正：gatekeeper
-   *  档 max 思考规则卡脑子实际烧 80,541 total（38,095 输出）——34k 偏小
-   *  2.4 倍，按 81k 校准（覆盖实测值，BD-11：真机数据出处）。 */
-  perBrainReserveTokens: 81_000,
   /** 复核轮数（Q5 定案）。 */
   verifyRounds: 2,
   /** 一批的上限（BD-12）。 */
@@ -67,16 +56,6 @@ function assertDefaultSizeRelations(params: DelegateRuntimeParams): void {
   if (params.preDeliverCheckRunMs >= PRE_DELIVER_VERIFY_TIMEOUT_DEFAULT_MS) {
     throw new Error(
       `DELEGATE_RUNTIME default preDeliverCheckRunMs (${params.preDeliverCheckRunMs}) must be < worker preDeliverVerifyTimeoutMs (${PRE_DELIVER_VERIFY_TIMEOUT_DEFAULT_MS})`,
-    );
-  }
-  if (params.maxRunMs <= params.preDeliverCheckRunMs) {
-    throw new Error(
-      `DELEGATE_RUNTIME default maxRunMs (${params.maxRunMs}) must be > preDeliverCheckRunMs (${params.preDeliverCheckRunMs})`,
-    );
-  }
-  if (params.queueWaitMs > params.maxRunMs) {
-    throw new Error(
-      `DELEGATE_RUNTIME default queueWaitMs (${params.queueWaitMs}) must be <= maxRunMs (${params.maxRunMs})——排队者至少要能等到一个槽位的完整占用`,
     );
   }
 }

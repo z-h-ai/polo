@@ -15,6 +15,10 @@
  * 或空间 / 断网 → cancelled；额度耗尽（402）→ failed insufficient_credit；
  * 5xx → failed model_error；被安全策略拦 → failed policy_blocked。
  * 同一工作区内切换会话**不**取消（FR-09）。
+ *
+ * POO-553（2026-12-26 用户裁定）：并发上限与排队、单脑墙钟、花费闸已撤
+ * ——「占用释放」退化为平凡断言（下一个派发永远立即可用），矩阵出口与
+ * 结算恰好一次的语义不变。
  */
 import { describe, expect, it } from 'bun:test';
 import { createDelegateCoordinator, type DelegateCoordinatorDeps, type WorkerRunOutcome } from '../delegate-coordinator.ts';
@@ -76,7 +80,6 @@ function makeHarness(overrides?: Partial<DelegateCoordinatorDeps>): Harness {
     appendLog: (entry) => {
       logs.push(entry);
     },
-    budget: { mainSpendSoFar: 0, delegateSpendSoFar: 0, delegateTokensSoFar: 0, inFlightCount: 0 },
     ...overrides,
   };
 
