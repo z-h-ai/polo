@@ -1280,6 +1280,8 @@ interface ManagedSession {
    * like the other persistent fields; pickSessionFields persists it back.
    */
   approvedPlan?: { planPath: string; approvedAt: number }
+  /** D1b family: in-memory mirror of the pending-plan-execution marker (see approvedPlan). Shape mirrors StoredSession (executionDispatched optional). */
+  pendingPlanExecution?: { planPath: string; draftInputSnapshot?: string; awaitingCompaction: boolean; executionDispatched?: boolean }
   /** Host experience that owns this session (e.g. 'edit-popover' Edit Popover sessions). */
   origin?: import('@polo-ai/shared/protocol').SessionOrigin
   /**
@@ -7521,6 +7523,12 @@ export class SessionManager implements ISessionManager {
       if (managed.approvedPlan === undefined && stored.approvedPlan) {
         managed.approvedPlan = { ...stored.approvedPlan }
       }
+      if (managed.pendingPlanExecution === undefined && stored.pendingPlanExecution) {
+        managed.pendingPlanExecution = {
+          ...stored.pendingPlanExecution,
+          executionDispatched: stored.pendingPlanExecution.executionDispatched === true,
+        }
+      }
       if (managed.lastReadMessageId === undefined) managed.lastReadMessageId = stored.lastReadMessageId
       if (managed.hasUnread === undefined) managed.hasUnread = stored.hasUnread
       // POO-467: notification-center per-session state — only backfill fields
@@ -8276,6 +8284,9 @@ export class SessionManager implements ISessionManager {
       // D1b: approved-plan marker hydration (see the cold-persist twin above).
       managed.approvedPlan = storedSession.approvedPlan
         ? { ...storedSession.approvedPlan }
+        : undefined
+      managed.pendingPlanExecution = storedSession.pendingPlanExecution
+        ? { ...storedSession.pendingPlanExecution, executionDispatched: storedSession.pendingPlanExecution.executionDispatched === true }
         : undefined
       managed.sharedUrl = storedSession.sharedUrl
       managed.sharedId = storedSession.sharedId
@@ -12716,12 +12727,20 @@ export class SessionManager implements ISessionManager {
     const managed = this.sessions.get(sessionId)
     if (managed) {
       await setStoredPendingPlanExecution(
-        managed.workspace.rootPath,
+        this.storeRootForManaged(managed),
         sessionId,
         planPath,
         draftInputSnapshot,
         this.sessionStorage,
       )
+      // D1b family: mirror into memory (see approvedPlan) — persistSession
+      // serializes the in-memory snapshot.
+      managed.pendingPlanExecution = {
+        planPath,
+        draftInputSnapshot,
+        awaitingCompaction: true,
+        executionDispatched: false,
+      }
       sessionLog.info(`Session ${sessionId}: set pending plan execution for ${planPath}`)
     }
   }
@@ -12734,7 +12753,10 @@ export class SessionManager implements ISessionManager {
   async markCompactionComplete(sessionId: string): Promise<void> {
     const managed = this.sessions.get(sessionId)
     if (managed) {
-      await markStoredCompactionComplete(managed.workspace.rootPath, sessionId, this.sessionStorage)
+      await markStoredCompactionComplete(this.storeRootForManaged(managed), sessionId, this.sessionStorage)
+      if (managed.pendingPlanExecution) {
+        managed.pendingPlanExecution.awaitingCompaction = false
+      }
       sessionLog.info(`Session ${sessionId}: compaction marked complete for pending plan`)
     }
   }
@@ -12747,7 +12769,10 @@ export class SessionManager implements ISessionManager {
   async markPendingPlanExecutionDispatched(sessionId: string): Promise<void> {
     const managed = this.sessions.get(sessionId)
     if (managed) {
-      await markStoredPendingPlanExecutionDispatched(managed.workspace.rootPath, sessionId, this.sessionStorage)
+      await markStoredPendingPlanExecutionDispatched(this.storeRootForManaged(managed), sessionId, this.sessionStorage)
+      if (managed.pendingPlanExecution) {
+        managed.pendingPlanExecution.executionDispatched = true
+      }
       sessionLog.info(`Session ${sessionId}: marked pending plan execution as dispatched`)
     }
   }
@@ -12760,7 +12785,8 @@ export class SessionManager implements ISessionManager {
   async clearPendingPlanExecution(sessionId: string): Promise<void> {
     const managed = this.sessions.get(sessionId)
     if (managed) {
-      await clearStoredPendingPlanExecution(managed.workspace.rootPath, sessionId, this.sessionStorage)
+      await clearStoredPendingPlanExecution(this.storeRootForManaged(managed), sessionId, this.sessionStorage)
+      delete managed.pendingPlanExecution
       sessionLog.info(`Session ${sessionId}: cleared pending plan execution`)
     }
   }
