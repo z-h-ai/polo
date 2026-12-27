@@ -337,14 +337,20 @@ describe('deferred title generation timing (POO-439)', () => {
       // Those two callbacks live inside the agent wiring (onPlanSubmitted /
       // onAuthRequest) and cannot be driven from this harness; pin their
       // consume call structurally, right after the processing stop.
-      const source = readFileSync(join(import.meta.dir, 'SessionManager.ts'), 'utf-8')
-      for (const marker of ['AbortReason.PlanSubmitted', 'AbortReason.AuthRequest']) {
-        const at = source.indexOf(`interruptForHandoff(${marker})`)
-        expect(at).toBeGreaterThan(0)
-        const after = source.slice(at, at + 700)
-        expect(after).toContain('this.setProcessing(managed, false)')
-        expect(after).toContain('this.consumePendingTitleGeneration(managed)')
-      }
+      // POO-565 U4: the plan handoff body moved to plan-review.ts.
+      const smSource = readFileSync(join(import.meta.dir, 'SessionManager.ts'), 'utf-8')
+      const planReviewSource = readFileSync(join(import.meta.dir, 'plan-review.ts'), 'utf-8')
+      const authAt = smSource.indexOf('interruptForHandoff(AbortReason.AuthRequest)')
+      expect(authAt).toBeGreaterThan(0)
+      const authAfter = smSource.slice(authAt, authAt + 700)
+      expect(authAfter).toContain('this.setProcessing(managed, false)')
+      expect(authAfter).toContain('this.consumePendingTitleGeneration(managed)')
+
+      const planAt = planReviewSource.indexOf('interruptForHandoff(AbortReason.PlanSubmitted)')
+      expect(planAt).toBeGreaterThan(0)
+      const planAfter = planReviewSource.slice(planAt, planAt + 700)
+      expect(planAfter).toContain('host.setProcessing(managed, false)')
+      expect(planAfter).toContain('host.consumePendingTitleGeneration(managed)')
     })
   })
 })
