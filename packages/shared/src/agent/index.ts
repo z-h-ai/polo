@@ -73,9 +73,8 @@ export {
   type PermissionModeChangedBy,
 } from './mode-manager.ts';
 
-// Export plan types and permission mode messages
-export type { Plan, PlanStep, PlanState, PlanReviewRequest, PlanReviewResult } from './plan-types.ts';
-export { PERMISSION_MODE_MESSAGES, PERMISSION_MODE_PROMPTS } from './plan-types.ts';
+// Export plan types
+export type { Plan, PlanStep, PlanState } from './plan-types.ts';
 
 // Export thinking-levels - extended reasoning configuration
 export {
