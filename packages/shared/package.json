@@ -1,6 +1,6 @@
 {
   "name": "@polo-ai/shared",
-  "version": "0.108.0",
+  "version": "0.111.0",
   "license": "Apache-2.0",
   "description": "Shared business logic for Polo AI - agent, auth, config, credentials, MCP integration",
   "type": "module",
@@ -150,6 +150,8 @@
     "./runtime-discovery": "./src/runtime-discovery.ts",
     "./agent/host-llm-executor": "./src/agent/host-llm-executor.ts",
     "./agent/backend/host-executor-factory": "./src/agent/host-llm-executor.ts",
+    "./agent/delegate/contract": "./src/agent/delegate/contract.ts",
+    "./agent/delegate/library/*": "./src/agent/delegate/library/*",
     "./admin/failure-class": "./src/admin/failure-class.ts",
     "./utils/merge-three-way": "./src/utils/merge-three-way.ts"
   },

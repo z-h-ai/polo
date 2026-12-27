@@ -52,6 +52,10 @@ Sentry.setUser({ id: machineId })
 // Writes the app_start record and reports how the previous run ended; a stale
 // run marker means the last session crashed, was force-quit or lost power.
 const diagRun = initDiagEvents()
+// POO-573 (BOOT-04): arm the boot watchdog immediately — if the whenReady
+// chain never walks to its end, diag.log records boot_watchdog_fired instead
+// of leaving a silent dead boot indistinguishable from no boot at all.
+armBootWatchdog()
 // POO-413 (PERF-M1): the bootstrap entry enabled the V8 compile cache before
 // this bundle could load; with the log running, record its outcome (status
 // code and directory only — the handoff carries nothing else).
@@ -142,7 +146,7 @@ import { registerPiModelResolver } from '@polo-ai/shared/config'
 import { getPiModelsForAuthProvider, getAllPiModels } from '@polo-ai/shared/config'
 import { initNotificationService, initBadgeIcon, initInstanceBadge, updateBadgeCount } from './notifications'
 import { checkForUpdatesOnLaunch, setAutoUpdateEventSink, isUpdating, setBeforeUpdateQuitHook } from './auto-update'
-import { initAdminClientIdentity, initDiagEvents, recordCredentialCheck, recordStartupCompileCacheStatus, shutdownDiagEvents, withDiagUpdateEvents } from './diag-events'
+import { initAdminClientIdentity, armBootWatchdog, completeBootWatchdog, initDiagEvents, recordCredentialCheck, recordStartupCompileCacheStatus, shutdownDiagEvents, withDiagUpdateEvents } from './diag-events'
 import { startErrorReportingForwarding } from './error-reporting'
 import { WsRpcClient, type EventSink } from '@polo-ai/server-core/transport'
 import { validateGitBashPath, checkVCRedistInstalled } from '@polo-ai/server-core/services'
@@ -2066,6 +2070,10 @@ app.whenReady().then(async () => {
     mainLog.error('Failed to initialize app:', error instanceof Error ? error.message : error, (error as any)?.stack)
     // Continue anyway - the app will show errors in the UI
   }
+
+  // POO-573 (BOOT-04): the boot chain walked to its end (success or handled
+  // failure). Mark it so the watchdog never fires on a completing boot.
+  completeBootWatchdog()
 
   // macOS: Re-create window when dock icon is clicked
   app.on('activate', () => {
