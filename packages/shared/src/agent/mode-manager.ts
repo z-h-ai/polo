@@ -2280,11 +2280,13 @@ export function shouldAllowToolInMode(
       }
 
       // Write/auth/admin session tools - blocked while the plan overlay is on
+      // D8 (POO-566): the rejection guides the model to submit its plan for
+      // approval OR have the user turn the plan switch off.
       return {
         allowed: false,
         reason: localizedBlockReason(
           'mode.blockReason.sessionConfig',
-          'Session configuration changes are blocked in {{mode}} mode. Turn off {{mode}} mode ({{shortcut}}) to create, update, or delete sources and agents.',
+          'Session configuration changes are blocked in {{mode}} mode. Submit your plan via SubmitPlan for approval, or turn off {{mode}} mode ({{shortcut}}) to create, update, or delete sources and agents.',
           { mode: config.displayName, shortcut: config.shortcutHint },
         )
       };
@@ -2296,31 +2298,31 @@ export function shouldAllowToolInMode(
       const input = toolInput as Record<string, unknown> | null;
       const method = (input?.method as string) || 'GET';
       const path = input?.path as string | undefined;
-      if (isApiCallAllowedWithConfig(method, path, config)) {
-        return { allowed: true };
-      }
-      return {
-        allowed: false,
-        reason: localizedBlockReason(
-          'mode.blockReason.apiCall',
-          'API {{method}} {{path}} is blocked in {{mode}} mode. Turn off {{mode}} mode ({{shortcut}}) to make changes.',
-          { method, path: path ?? '', mode: config.displayName, shortcut: config.shortcutHint },
-        )
-      };
-    }
-
-    if (isReadOnlyMcpToolWithConfig(toolName, config)) {
+    if (isApiCallAllowedWithConfig(method, path, config)) {
       return { allowed: true };
     }
     return {
       allowed: false,
       reason: localizedBlockReason(
-        'mode.blockReason.mcpWrite',
-        'MCP write operations are blocked in {{mode}} mode. Turn off {{mode}} mode ({{shortcut}}) to make changes.',
-        { mode: config.displayName, shortcut: config.shortcutHint },
+        'mode.blockReason.apiCall',
+        'API {{method}} {{path}} is blocked in {{mode}} mode. Submit your plan via SubmitPlan for approval, or turn off {{mode}} mode ({{shortcut}}) to make changes.',
+        { method, path: path ?? '', mode: config.displayName, shortcut: config.shortcutHint },
       )
     };
   }
+
+  if (isReadOnlyMcpToolWithConfig(toolName, config)) {
+    return { allowed: true };
+  }
+  return {
+    allowed: false,
+    reason: localizedBlockReason(
+      'mode.blockReason.mcpWrite',
+      'MCP write operations are blocked in {{mode}} mode. Submit your plan via SubmitPlan for approval, or turn off {{mode}} mode ({{shortcut}}) to make changes.',
+      { mode: config.displayName, shortcut: config.shortcutHint },
+    )
+  };
+}
 
   // Handle API tools - allow GET, block mutations unless endpoint is whitelisted
   if (toolName.startsWith('api_')) {
@@ -2334,7 +2336,7 @@ export function shouldAllowToolInMode(
       allowed: false,
       reason: localizedBlockReason(
         'mode.blockReason.apiCall',
-        'API {{method}} {{path}} is blocked in {{mode}} mode. Turn off {{mode}} mode ({{shortcut}}) to make changes.',
+        'API {{method}} {{path}} is blocked in {{mode}} mode. Submit your plan via SubmitPlan for approval, or turn off {{mode}} mode ({{shortcut}}) to make changes.',
         { method, path: path ?? '', mode: config.displayName, shortcut: config.shortcutHint },
       )
     };
@@ -2354,11 +2356,26 @@ export function shouldAllowToolInMode(
  * template when i18n is unavailable (unit tests, CLI edge paths) so the
  * copy is never a bare i18n key. Interpolation params match the previous
  * inline templates: {{mode}} / {{shortcut}} / {{tool}} / {{method}} / {{path}}.
+ *
+ * POO-566 D8: the {{mode}} param in these reasons is ALWAYS the plan
+ * overlay's display name, and the locale-parity gate requires every pack to
+ * carry the {{mode}} placeholder — so the VALUE is localized per language
+ * through the `mode.planDisplayName` key (en/de/es/pl/hu: Plan, zh-Hans:
+ * 计划, ja: 計画) instead of rewriting the packs without the placeholder.
+ * zh-Hans therefore reads 计划模式下…关闭计划模式…, never the mixed-script
+ * 「关闭 Plan 模式」.
  */
 function localizedBlockReason(key: string, fallback: string, params: Record<string, unknown> = {}): string {
   let translated: unknown
   try {
-    translated = i18n.t(key, { defaultValue: fallback, ...params })
+    const localizedParams = { ...params }
+    if (typeof localizedParams.mode === 'string' && localizedParams.mode) {
+      const localizedMode = i18n.t('mode.planDisplayName', { defaultValue: localizedParams.mode })
+      if (typeof localizedMode === 'string' && localizedMode.trim() && localizedMode !== 'mode.planDisplayName') {
+        localizedParams.mode = localizedMode
+      }
+    }
+    translated = i18n.t(key, { defaultValue: fallback, ...localizedParams })
   } catch {
     // i18n not initialized in this process — use the English template.
     return interpolate(fallback, params)
@@ -2379,23 +2396,26 @@ function interpolate(template: string, params: Record<string, unknown>): string 
 
 /**
  * Get a user-friendly message explaining why a tool is blocked (using config)
+ *
+ * D8 (POO-566): every rejection guides the model to submit its plan via
+ * SubmitPlan for approval, or to have the user turn the Plan switch off.
  */
 function getBlockReasonWithConfig(toolName: string, config: ToolCheckConfig): string {
   const modeParams = { mode: config.displayName, shortcut: config.shortcutHint };
 
   if (toolName === 'Bash') {
-    return localizedBlockReason('mode.blockReason.bash', 'Bash commands are blocked in {{mode}} mode. Turn off {{mode}} mode ({{shortcut}}) to run commands.', modeParams);
+    return localizedBlockReason('mode.blockReason.bash', 'Bash commands are blocked in {{mode}} mode. Submit your plan via SubmitPlan for approval, or turn off {{mode}} mode ({{shortcut}}) to run commands.', modeParams);
   }
   if (toolName === 'Write' || toolName === 'Edit' || toolName === 'MultiEdit') {
-    return localizedBlockReason('mode.blockReason.fileEdit', 'File modifications are blocked in {{mode}} mode. Turn off {{mode}} mode ({{shortcut}}) to make changes.', modeParams);
+    return localizedBlockReason('mode.blockReason.fileEdit', 'File modifications are blocked in {{mode}} mode. Submit your plan via SubmitPlan for approval, or turn off {{mode}} mode ({{shortcut}}) to make changes.', modeParams);
   }
   if (toolName.startsWith('mcp__')) {
-    return localizedBlockReason('mode.blockReason.mcpWrite', 'MCP write operations are blocked in {{mode}} mode. Turn off {{mode}} mode ({{shortcut}}) to make changes.', modeParams);
+    return localizedBlockReason('mode.blockReason.mcpWrite', 'MCP write operations are blocked in {{mode}} mode. Submit your plan via SubmitPlan for approval, or turn off {{mode}} mode ({{shortcut}}) to make changes.', modeParams);
   }
   if (toolName.startsWith('api_')) {
-    return localizedBlockReason('mode.blockReason.apiMutation', 'API mutations are blocked in {{mode}} mode. Turn off {{mode}} mode ({{shortcut}}) to make changes.', modeParams);
+    return localizedBlockReason('mode.blockReason.apiMutation', 'API mutations are blocked in {{mode}} mode. Submit your plan via SubmitPlan for approval, or turn off {{mode}} mode ({{shortcut}}) to make changes.', modeParams);
   }
-  return localizedBlockReason('mode.blockReason.tool', '{{tool}} is blocked in {{mode}} mode. Turn off {{mode}} mode ({{shortcut}}) to use this tool.', { ...modeParams, tool: toolName });
+  return localizedBlockReason('mode.blockReason.tool', '{{tool}} is blocked in {{mode}} mode. Submit your plan via SubmitPlan for approval, or turn off {{mode}} mode ({{shortcut}}) to use this tool.', { ...modeParams, tool: toolName });
 }
 
 /**

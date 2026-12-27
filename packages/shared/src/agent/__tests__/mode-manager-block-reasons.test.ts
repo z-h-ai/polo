@@ -46,7 +46,10 @@ describe('mode block reasons — English (canonical shape)', () => {
     expect(result.allowed).toBe(false);
     if (!result.allowed) {
       expect(result.reason).toContain('API POST /things is blocked in');
-      expect(result.reason).toContain('Turn off Plan mode');
+      // POO-566 D8: the copy now guides "submit the plan first, or turn the
+      // Plan switch off" — the tail keeps the mode-switch instruction.
+      expect(result.reason).toContain('turn off Plan mode');
+      expect(result.reason).toContain('Submit your plan via SubmitPlan');
     }
   });
 
@@ -130,6 +133,10 @@ describe('mode block reasons — all templates resolve in every locale', () => {
         expect(value).not.toBe(key);
         // Every locale must keep the actionable "how to switch" element.
         expect(value).toContain('S');
+        // POO-566 D8: the rejection guides toward submitting the plan first
+        // (交计划或请用户关计划开关) — the SubmitPlan pointer exists in every
+        // locale.
+        expect(value).toContain('SubmitPlan');
       }
     });
   }
