@@ -112,6 +112,15 @@ Maintenance can create local Git changes but never authorizes commit, push, vers
 - POO-105微透材质只在data-client-material=light且非dark的作用域消费：POO-434 §13.15 起表面为不透明 color-mix（blur 令牌 0px，不再 24px blur），前景/placeholder实色，真禁用实色灰；确认摘录见references/poo105-confirmation.md，固定快照与绑定见assets/prototypes/poo105-materials/。
 - 生产组件盘点读references/component-inventory.md（2026-10-18 dev@e7c0e6bd只读登记）：modules之外的renderer面仅为登记不获得设计授权；skill组件与生产落点交叉映射在清单§4，token桥梁为apps/electron/src/renderer/lib/client-workbench-style.ts；配套展示docs/reports/2026-10-18-polo-design-component-library.html非权威。
 
+## 设计纪律（2026-12-27，POO-574 第二批沉淀；定案口径见产品原则技能第 8 条）
+
+- 现状基线必须真实生产渲染（真实组件工作台或与生产逐字节一致的现状图）；禁手画仿制品、禁把未定案新能力内容混进现状画面（以现状开关为闸逐项核对），出图逐张亲核；守卫用例被实现方删除时必须要求补回。候选方案可用 HTML mock（mock 不作现状基线）。
+- mock 交付用户前与锁定 Plan 前各跑一次「main/dev 界面代码 vs mock 基线」比对，有漂移即重建；出 UI 方案 mock 前做全区域盘点（漏区显式声明范围外）。
+- 改设计系统登记源（index.css/spec.md/fixtures.tsx 等）的卡在收口前跑 `build.py --check` 并当场消化漂移（本卡再生或当场立跟进卡），禁「既有漂移按 Plan 不在本卡修」跨发版累积；来源指纹只由脚本更新不手改。
+- admin UI 令牌化/外壳类重构中浅色是冻结基线：未被要求顺带改的视觉一律视为越权改动，恢复与基线逐像素一致并钉进测试；替换 Tailwind 工具类时显式承接其隐含副作用（如 text-sm 自带行高）；E2E 只「记录不断言」的截图差异，汇报前人工逐张对比。
+- 提示词范例与 AI 批量生成候选不在自动化覆盖内，必须真实浏览器逐个实玩验收；范例先逐条满足提示词自设规则（范例违规会被模型照学）；批量候选按「约半数含致命 bug」先验对待，实玩通过才进精选。
+- 「设计太丑」类整体差评先把定案画面当设计稿逐项挑自身交互细节（按钮分布/悬停/点击反馈）并验证归因假设，再动手返工。
+
 ## Checks
 
 - `python3 docs/mvp-complete-flow-hifi/tools/check_design_system.py`
