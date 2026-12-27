@@ -92,4 +92,41 @@ describe('D1 regression: approvedPlan marker honors the project-session store ro
       rmSync(workspaceRoot, { recursive: true, force: true })
     }
   })
+
+  it('D1b: persistSession does NOT erase the marker set moments earlier (in-memory mirror)', async () => {
+    // The accept-and-compact sequence is setApprovedPlan → /compact →
+    // persistSession within ~0.2s. Pre-D1b the persist rewrote the header
+    // from an in-memory snapshot that did not carry the marker, so the
+    // marker appeared on disk and then vanished.
+    const workspaceRoot = mkdtempSync(join(tmpdir(), 'd1-approved-plan-'))
+    const projectId = 'prj-d1-regression'
+    const projectRoot = projectSessionStoreRoot(workspaceRoot, projectId)
+    const sessionId = '261227-d1b-race'
+    try {
+      mkdirSync(join(workspaceRoot, 'sessions', sessionId), { recursive: true })
+      mkdirSync(join(projectRoot, 'sessions', sessionId), { recursive: true })
+      await saveSession(makeStoredSession(projectRoot, sessionId))
+
+      const workspace = { id: 'ws-d1', name: 'D1 workspace', rootPath: workspaceRoot, createdAt: 1000 }
+      const managed = createManagedSession(
+        { id: sessionId, projectId } as never,
+        workspace as never,
+      )
+      const sm = new SessionManager()
+      ;(sm as unknown as { sessions: Map<string, unknown> }).sessions.set(sessionId, managed)
+
+      await sm.setApprovedPlan(sessionId, PLAN_PATH)
+      expect((headerOf(projectRoot, sessionId).approvedPlan as { planPath: string } | undefined)?.planPath).toBe(PLAN_PATH)
+
+      // The persist that immediately follows (same as the /compact path)
+      // must carry the marker forward, not erase it.
+      ;(sm as unknown as { persistSession: (m: unknown) => void }).persistSession(managed)
+      await (sm as unknown as { flushSession: (id: string) => Promise<void> }).flushSession(sessionId)
+
+      expect((headerOf(projectRoot, sessionId).approvedPlan as { planPath: string } | undefined)?.planPath).toBe(PLAN_PATH)
+      expect(await sm.getApprovedPlan(sessionId)?.planPath).toBe(PLAN_PATH)
+    } finally {
+      rmSync(workspaceRoot, { recursive: true, force: true })
+    }
+  })
 })

@@ -1272,6 +1272,14 @@ interface PersonalHistoryMigrationRunSummary {
 
 interface ManagedSession {
   id: string
+  /**
+   * POO-569 B2 (car-1 acceptance D1b): in-memory mirror of the approved-plan
+   * marker. WITHOUT this mirror the marker written by setApprovedPlan is
+   * erased ~0.2s later by persistSession's full-header rewrite from the
+   * in-memory snapshot (which did not carry the field). hydrated from disk
+   * like the other persistent fields; pickSessionFields persists it back.
+   */
+  approvedPlan?: { planPath: string; approvedAt: number }
   /** Host experience that owns this session (e.g. 'edit-popover' Edit Popover sessions). */
   origin?: import('@polo-ai/shared/protocol').SessionOrigin
   /**
@@ -7508,6 +7516,11 @@ export class SessionManager implements ISessionManager {
       if (managed.enabledSourceSlugs === undefined && !isPersonalContextStrippedSessionRecord(managed)) {
         managed.enabledSourceSlugs = stored.enabledSourceSlugs
       }
+      // D1b: the approved-plan marker must survive a cold persist — hydrate
+      // it like the other persistent fields or the header rewrite drops it.
+      if (managed.approvedPlan === undefined && stored.approvedPlan) {
+        managed.approvedPlan = { ...stored.approvedPlan }
+      }
       if (managed.lastReadMessageId === undefined) managed.lastReadMessageId = stored.lastReadMessageId
       if (managed.hasUnread === undefined) managed.hasUnread = stored.hasUnread
       // POO-467: notification-center per-session state — only backfill fields
@@ -8260,6 +8273,10 @@ export class SessionManager implements ISessionManager {
       managed.enabledSourceSlugs = isPersonalContextStrippedSessionRecord(managed)
         ? undefined
         : storedSession.enabledSourceSlugs
+      // D1b: approved-plan marker hydration (see the cold-persist twin above).
+      managed.approvedPlan = storedSession.approvedPlan
+        ? { ...storedSession.approvedPlan }
+        : undefined
       managed.sharedUrl = storedSession.sharedUrl
       managed.sharedId = storedSession.sharedId
       managed.sharedWriteToken = storedSession.sharedWriteToken
@@ -12780,6 +12797,9 @@ export class SessionManager implements ISessionManager {
         planPath,
         this.sessionStorage,
       )
+      // D1b: mirror into memory — persistSession serializes the in-memory
+      // snapshot and would otherwise rewrite the header without the marker.
+      managed.approvedPlan = { planPath, approvedAt: Date.now() }
       sessionLog.info(`Session ${sessionId}: approved plan marker set for ${planPath}`)
     }
   }
@@ -12796,6 +12816,7 @@ export class SessionManager implements ISessionManager {
         sessionId,
         this.sessionStorage,
       )
+      delete managed.approvedPlan
       sessionLog.info(`Session ${sessionId}: approved plan marker cleared`)
     }
   }
@@ -12806,6 +12827,7 @@ export class SessionManager implements ISessionManager {
   getApprovedPlan(sessionId: string): { planPath: string; approvedAt: number } | null {
     const managed = this.sessions.get(sessionId)
     if (!managed) return null
+    if (managed.approvedPlan) return { ...managed.approvedPlan }
     return getStoredApprovedPlan(this.storeRootForManaged(managed), sessionId, this.sessionStorage)
   }
 
