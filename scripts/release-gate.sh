@@ -13,7 +13,8 @@
 #        doc 工具冒烟 + guards + i18n parity/sorted/coverage。
 #   2. test-lanes    bash scripts/run-test-lanes.sh
 #        全量三层泳道（POO-344）：journeys 串行 isolate → 重集成文件
-#        串行 60s 超时 → 其余分块快跑带重试。环境敏感集成族按 AGENTS.md
+#        串行 60s 超时 → 其余分块快跑带重试。环境敏感集成族按
+#        .agents/skills/polo-ai-client-test-gates/SKILL.md
 #        不进门禁（bun run test:integration 单独在安静机器跑）。
 #   3. isolated      bash scripts/run-isolated-tests.sh
 #        *.isolated.ts / *.isolated.tsx 逐文件单独进程（POO-417 看门狗）。

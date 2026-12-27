@@ -1,5 +1,5 @@
 ---
-name: polo-acceptance-facts
+name: polo-ai-client-acceptance-facts
 description: polo 客户端发布前后验收的唯一入口——隔离启动、验收账号、自主/必问边界、E2E 起跑前八项自检、staging 与后台核验入口。发布前后做验收、起隔离验收客户端、取验收账号、E2E 起跑前自检时先读本文。
 ---
 
