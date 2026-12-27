@@ -1348,7 +1348,10 @@ export class PiAgent extends BaseAgent {
       branchFromSessionPath: this.config.session?.branchFromSessionPath,
       branchFromSdkTurnId: this.config.session?.branchFromSdkTurnId,
       // POO-568: the operational compaction-automation switch (admin-synced,
-      // 运营不配即关). The worker consumes it together with the engineering
+      // 运营不配即关) — the worker's INITIAL seed. The same switch rides every
+      // prompt message below (review P1-3), so the worker judges each request
+      // with the main process' live value instead of this session-creation
+      // snapshot. The worker consumes it together with the engineering
       // master switch TURN_RUNTIME_FLAGS.compactionAutomation — both must be
       // on before the envelope / microcompact behaviours differ from today.
       compactionAutomation: getAdminCompactionAutomation(),
@@ -4878,6 +4881,11 @@ export class PiAgent extends BaseAgent {
         // POO-349 U2b: present only when the on-demand flow is active — the
         // absent key is what clears the subprocess registry back to unset.
         ...(promptActiveSessionTools ? { activeSessionTools: promptActiveSessionTools } : {}),
+        // POO-568 review P1-3: the operational compaction-automation switch
+        // rides EVERY prompt (read live from the admin-synced config here) —
+        // the init value is only the worker's seed, and a mid-run admin flip
+        // must take effect on the worker's next request.
+        compactionAutomation: getAdminCompactionAutomation(),
         // POO-481 (plan §4): the plan hand-off rides as its own protocol
         // field — it must never touch the user message bytes, so sessions
         // without `planTurn` (and no-plan conversations) send exactly the

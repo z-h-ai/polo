@@ -3,7 +3,13 @@ import type { AgentMessage } from '@mariozechner/pi-agent-core';
 import type { Context } from '@mariozechner/pi-ai';
 import type { StreamFn } from '@mariozechner/pi-agent-core';
 import { installMicrocompactStream, type MicrocompactClearedInfo, type MicrocompactStreamDeps } from './output-limit.ts';
-import { buildClearedPlaceholder, clearedResultFileName } from './microcompact.ts';
+import {
+  buildClearedPlaceholder,
+  clearedResultFileName,
+  estimateRequestTokens,
+  MICROCOMPACT_PLACEHOLDER_PREFIX,
+  planMicrocompact,
+} from './microcompact.ts';
 import { TURN_RUNTIME_FLAGS } from '../../../shared/src/turn-runtime-flags.ts';
 import { setTurnRuntimeDiagWriter } from '../../../shared/src/diagnostics/turn-runtime-diag.ts';
 
@@ -12,6 +18,8 @@ import { setTurnRuntimeDiagWriter } from '../../../shared/src/diagnostics/turn-r
  * the request-copy transform under pressure, the recent-five boundary, the
  * write-failure fallback, the deterministic stable prefix across requests,
  * event emission and the flag-off rollback (= no wrap at all).
+ * POO-568 review: P1-1 usage self-calibration, P1-2 bounded event/write
+ * amplification, P2-3 production request shape, P1-3 per-request switch.
  */
 
 const BIG_TEXT = 'a'.repeat(4800); // ~1200 tokens
@@ -82,6 +90,9 @@ let savedFlag: boolean | undefined;
 beforeEach(() => {
   savedFlag = TURN_RUNTIME_FLAGS.compactionAutomation;
   TURN_RUNTIME_FLAGS.compactionAutomation = true;
+  // The P1-1 fallback/calibration diag events fire per request; tests that
+  // assert them install their own capturing writer below.
+  setTurnRuntimeDiagWriter(() => {});
 });
 
 afterEach(() => {
@@ -150,26 +161,58 @@ describe('installMicrocompactStream — pressure transform', () => {
       writeClearedResult: () => null, // every write fails
     }));
     const messages = groups(7);
-    await session.agent.streamFn({} as never, { messages: messages as never[] }, {});
-    // Nothing cleared → the context goes out unchanged (same object).
-    expect(received[0]).toBe(received[0]);
+    const passed: Context = { systemPrompt: 'sys', messages: messages as never[] };
+    await session.agent.streamFn({} as never, passed, {});
+    // Nothing cleared → the SAME context object goes out (zero transform).
+    expect(received[0]).toBe(passed);
     expect((received[0]!.messages as unknown[])[2]).toBe(messages[2]);
   });
 
-  it('the placeholder prefix is byte-stable across the NEXT request (cache-stable)', async () => {
+  it('production shape: the history APPENDS one group per request — cleared slots are byte-stable and the cleared set only grows (P2-3)', async () => {
     const { session, received } = fakeSession();
-    installMicrocompactStream(session, deps());
+    const cleared: MicrocompactClearedInfo[] = [];
+    installMicrocompactStream(session, deps({ onCleared: info => cleared.push(info) }));
 
-    await session.agent.streamFn({} as never, { messages: groups(7) as never[] }, {});
-    const firstSent = received[0]!;
+    // Real production shape: the SESSION state is never slimmed — every
+    // request carries the fat history plus the newest group, and the transform
+    // re-applies the placeholders to the request copy each time.
+    const history: AgentMessage[] = [userMessage()];
+    const snapshots: string[][] = [];
+    for (let round = 1; round <= 8; round++) {
+      history.push(assistantMessage(), toolResult(`call_${round - 1}`));
+      await session.agent.streamFn({} as never, { messages: [...history] as never[] }, {});
+      const sent = received[round - 1]!.messages as unknown as AgentMessage[];
+      snapshots.push(sent.map(message => JSON.stringify(message)));
+    }
 
-    // The NEXT request carries exactly the transformed history (what the SDK
-    // state would hold): the plan must now be nothing_to_clear → identical
-    // bytes go out again.
-    await session.agent.streamFn({} as never, firstSent, {});
-    const secondSent = received[1]!;
-    expect(secondSent).toBe(firstSent);
-    expect(JSON.stringify(secondSent.messages)).toBe(JSON.stringify(firstSent.messages));
+    // Each slot changes at most ONCE (original → its placeholder) and then
+    // stays byte-identical: the common prefix monotonically extends to the
+    // newly cleared entries and never rewrites an already-cleared one.
+    const slotCount = snapshots[0]!.length;
+    for (let slot = 0; slot < slotCount; slot++) {
+      const versions = new Set(snapshots.map(snap => snap[slot] ?? null));
+      expect(versions.size).toBeLessThanOrEqual(2);
+    }
+    // A slot that became a placeholder keeps the SAME bytes in every later
+    // request (prompt-cache identity across the whole turn).
+    for (let round = 1; round < snapshots.length; round++) {
+      const previous = snapshots[round - 1]!;
+      const current = snapshots[round]!;
+      for (let slot = 0; slot < previous.length; slot++) {
+        if (previous[slot]!.includes(MICROCOMPACT_PLACEHOLDER_PREFIX)) {
+          expect(current[slot]).toBe(previous[slot]);
+        }
+      }
+    }
+    // The cleared set only ever GROWS: every event lists ids no earlier event
+    // listed, oldest first.
+    const listed: string[] = [];
+    for (const event of cleared) {
+      for (const id of event.clearedToolCallIds) expect(listed).not.toContain(id);
+      listed.push(...event.clearedToolCallIds);
+    }
+    expect(cleared.length).toBeGreaterThan(0);
+    expect(listed[0]).toBe('call_0');
   });
 
   it('onCleared fires once per applied clear with ids, files and the saving estimate', async () => {
@@ -218,5 +261,167 @@ describe('installMicrocompactStream — pressure transform', () => {
 
   it('the placeholder the wiring builds matches the pure module contract', () => {
     expect(buildClearedPlaceholder('/p/cleared_x.txt', 1200)).toContain('/p/cleared_x.txt');
+  });
+
+  // ── POO-568 review P1-1: usage self-calibration of the pressure reading ──
+
+  it('P1-1: a large fixed overhead is calibrated in — the message estimate misses the threshold, the calibrated reading crosses it', async () => {
+    const { session, received } = fakeSession();
+    const diagEvents: Array<{ event: string; reason: string }> = [];
+    setTurnRuntimeDiagWriter(event => {
+      if (event.event === 'microcompact_estimate_calibrated' || event.event === 'microcompact_estimate_fallback') {
+        diagEvents.push({ event: event.event, reason: event.reason });
+      }
+    });
+    installMicrocompactStream(session, deps({
+      // 131k window + 16k reserve — the plan's production shape: threshold
+      // 114688 tokens. The fixed overhead (system prompt, tool definitions,
+      // skill catalog) dominates it; the message copy alone never gets there.
+      contextWindow: () => 131_072,
+      reserveTokens: () => 16_384,
+      onCleared: () => {},
+    }));
+
+    // One earlier assistant turn CARRIES the usage evidence (a ~128k-token
+    // request); the message copy itself estimates to ~7k tokens.
+    const assistantWithUsage: AgentMessage = {
+      role: 'assistant',
+      content: [{ type: 'text', text: 'earlier turn' }],
+      stopReason: 'stop',
+      usage: { input: 120_000, output: 100, cacheRead: 8_000, cacheWrite: 0, totalTokens: 0 },
+      timestamp: 2,
+    } as unknown as AgentMessage;
+    const messages: AgentMessage[] = [userMessage(), assistantWithUsage];
+    for (let g = 0; g < 6; g++) messages.push(assistantMessage(), toolResult(`call_${g}`));
+
+    // The uncalibrated premise: the pure message estimate is BELOW threshold.
+    const messageEstimate = estimateRequestTokens(messages);
+    expect(messageEstimate).toBeLessThan(131_072 - 16_384);
+
+    await session.agent.streamFn({} as never, { messages: messages as never[] }, {});
+
+    // The calibrated reading (≈ usage 128100) crosses 114688 → the oldest
+    // group is cleared. Slots: user@0, assistant-with-usage@1, assistant@2,
+    // result call_0@3.
+    const sent = received[0]!.messages as unknown as AgentMessage[];
+    const clearedSlot = sent[3] as unknown as { content: Array<{ text: string }> };
+    expect(clearedSlot.content[0]!.text).toContain('/tmp/session/long_responses/cleared_call_0.txt');
+    // Exactly one first-calibration diag line, no fallback (usage existed).
+    const calibrated = diagEvents.filter(e => e.event === 'microcompact_estimate_calibrated');
+    expect(calibrated).toHaveLength(1);
+    expect(calibrated[0]!.reason).toContain('128100');
+    expect(diagEvents.some(e => e.event === 'microcompact_estimate_fallback')).toBe(false);
+  });
+
+  it('P1-1: no usage in the request copy → pure message-estimate fallback + one fallback diag line, no calibration line', async () => {
+    const { session, received } = fakeSession();
+    const diagEvents: Array<{ event: string }> = [];
+    setTurnRuntimeDiagWriter(event => {
+      if (event.event === 'microcompact_estimate_calibrated' || event.event === 'microcompact_estimate_fallback') {
+        diagEvents.push({ event: event.event });
+      }
+    });
+    installMicrocompactStream(session, deps());
+    // groups(7) estimate ≈ 8.6k > threshold 3616 — pressure WITHOUT any
+    // assistant usage: the transform still runs on the pure estimate.
+    const messages = groups(7);
+    await session.agent.streamFn({} as never, { messages: messages as never[] }, {});
+    expect((received[0]!.messages as unknown[])[2]).not.toBe(messages[2]);
+    expect(diagEvents.some(e => e.event === 'microcompact_estimate_fallback')).toBe(true);
+    expect(diagEvents.some(e => e.event === 'microcompact_estimate_calibrated')).toBe(false);
+  });
+
+  // ── POO-568 review P1-2: bounded event/write amplification ──
+
+  it('P1-2: a second identical pressure request re-plans the same candidates but writes NOTHING and emits NO event', async () => {
+    const { session, received } = fakeSession();
+    const cleared: MicrocompactClearedInfo[] = [];
+    const d = deps({ onCleared: info => cleared.push(info) });
+    installMicrocompactStream(session, d);
+
+    const messages = groups(7); // the FAT session state — never slimmed
+    await session.agent.streamFn({} as never, { messages: messages as never[] }, {});
+    expect(d.written).toHaveLength(2);
+    expect(cleared).toHaveLength(1);
+    const firstSentJson = JSON.stringify(received[0]!.messages);
+
+    // Same session state again (next request, nothing new happened): the
+    // transform still re-applies the placeholders (byte-identical), but the
+    // already-cleared ids reuse their recorded path — zero writes, zero events.
+    await session.agent.streamFn({} as never, { messages: messages as never[] }, {});
+    expect(d.written).toHaveLength(2); // no new files
+    expect(cleared).toHaveLength(1); // no new event
+    expect(JSON.stringify(received[1]!.messages)).toBe(firstSentJson);
+  });
+
+  it('P1-2: when the cleared set grows, the event lists only the NEW ids and only they hit the writer', async () => {
+    const { session, received } = fakeSession();
+    const cleared: MicrocompactClearedInfo[] = [];
+    const d = deps({ onCleared: info => cleared.push(info) });
+    installMicrocompactStream(session, d);
+
+    await session.agent.streamFn({} as never, { messages: groups(7) as never[] }, {});
+    expect(cleared[0]!.clearedToolCallIds).toEqual(['call_0', 'call_1']);
+
+    // Two more groups appended: the plan now clears call_0..call_3, but only
+    // call_2/call_3 are new — the event must list exactly those.
+    await session.agent.streamFn({} as never, { messages: groups(9) as never[] }, {});
+    expect(cleared).toHaveLength(2);
+    expect(cleared[1]!.clearedToolCallIds).toEqual(['call_2', 'call_3']);
+    expect(cleared[1]!.files).toEqual([
+      '/tmp/session/long_responses/cleared_call_2.txt',
+      '/tmp/session/long_responses/cleared_call_3.txt',
+    ]);
+    expect(d.written.map(w => w.toolCallId)).toEqual(['call_0', 'call_1', 'call_2', 'call_3']);
+    expect(cleared[1]!.tokensSaved).toBeGreaterThan(0);
+  });
+
+  // ── POO-568 review P2-6 / P2-3: partial write failure ──
+
+  it('P2-6: a PARTIAL write failure keeps the failed result uncleared and recomputes tokensSaved from the actually cleared candidates', async () => {
+    const { session, received } = fakeSession();
+    const cleared: MicrocompactClearedInfo[] = [];
+    installMicrocompactStream(session, deps({
+      writeClearedResult: candidate => {
+        if (candidate.toolCallId === 'call_1') return null; // the second write fails
+        return `/tmp/session/long_responses/${clearedResultFileName(candidate.toolCallId)}`;
+      },
+      onCleared: info => cleared.push(info),
+    }));
+    const messages = groups(7);
+    await session.agent.streamFn({} as never, { messages: messages as never[] }, {});
+
+    const sent = received[0]!.messages as unknown as AgentMessage[];
+    const clearedSlot = sent[2] as unknown as { content: Array<{ text: string }> };
+    expect(clearedSlot.content[0]!.text).toContain('cleared_call_0.txt');
+    expect(sent[4]).toBe(messages[4]); // call_1's result keeps object identity
+
+    expect(cleared).toHaveLength(1);
+    expect(cleared[0]!.clearedToolCallIds).toEqual(['call_0']);
+    expect(cleared[0]!.files).toEqual(['/tmp/session/long_responses/cleared_call_0.txt']);
+    // The event's saving covers ONLY the candidate that actually cleared —
+    // strictly less than the plan's all-candidates number, still positive.
+    const plan = planMicrocompact(messages, { contextTokens: 999_999, contextWindow: WINDOW, reserveTokens: RESERVE });
+    expect(plan.decision).toBe('applied');
+    expect(cleared[0]!.tokensSaved).toBeGreaterThan(0);
+    expect(cleared[0]!.tokensSaved).toBeLessThan(plan.tokensSaved!);
+  });
+
+  // ── POO-568 review P1-3: the operational switch is judged PER REQUEST ──
+
+  it('P1-3: flipping the operational switch off stops the transform on the NEXT request (prompt channel)', async () => {
+    const { session, received } = fakeSession();
+    let operationalSwitch = true; // the worker's runtimeCompactionAutomation
+    installMicrocompactStream(session, deps({ enabled: () => operationalSwitch }));
+
+    const messages = groups(7);
+    await session.agent.streamFn({} as never, { messages: messages as never[] }, {});
+    expect((received[0]!.messages as unknown[])[2]).not.toBe(messages[2]); // slimmed
+
+    // A prompt message carrying compactionAutomation=false updated the
+    // worker's runtime value: the next request goes out untouched.
+    operationalSwitch = false;
+    await session.agent.streamFn({} as never, { messages: messages as never[] }, {});
+    expect(received[1]!.messages).toBe(messages);
   });
 });

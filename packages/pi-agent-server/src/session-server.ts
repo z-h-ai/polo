@@ -178,9 +178,12 @@ interface InitMessage {
   /**
    * POO-568: the operational compaction-automation switch (large-output
    * envelope + pressure-triggered microcompact), admin-synced in the main
-   * process and forwarded here at init. Absent/false = the worker behaves
-   * exactly like before (fail closed, 运营不配即关); the engineering master
-   * switch TURN_RUNTIME_FLAGS.compactionAutomation gates it as well.
+   * process and forwarded here at init. Review P1-3: this init value only
+   * SEEDS the runtime value — the same switch rides every prompt message,
+   * and the per-request judgment (envelope branch + microcompact transform)
+   * reads the refreshed value. Absent/false = the worker behaves exactly
+   * like before (fail closed, 运营不配即关); the engineering master switch
+   * TURN_RUNTIME_FLAGS.compactionAutomation gates it as well.
    */
   compactionAutomation?: boolean;
 }
@@ -207,6 +210,13 @@ type InboundMessage =
       systemPrompt: string;
       images?: Array<{ type: 'image'; data: string; mimeType: string }>;
       activeSessionTools?: string[];
+      /**
+       * POO-568 review P1-3: the operational compaction-automation switch,
+       * forwarded by the main process on EVERY prompt (admin-synced, read
+       * live there — the same channel as activeSessionTools). Absent =
+       * keep the current runtime value (the init value seeded it).
+       */
+      compactionAutomation?: boolean;
       /**
        * POO-481 (plan §4): this turn's plan hand-off from the main process.
        * Absent = no plan turn — the worker keeps recording/reporting the list
@@ -449,6 +459,18 @@ let unsubscribeCompactionPin: (() => void) | null = null;
 
 // Init config (set on 'init' message)
 let initConfig: Extract<InboundMessage, { type: 'init' }> | null = null;
+
+/**
+ * POO-568 review P1-3: the operational compaction-automation switch as a
+ * RUNTIME value. The main process reads the admin-synced switch live and
+ * forwards it on EVERY prompt message (the same channel as
+ * activeSessionTools); the init value only seeds this variable. The
+ * install-time-only read left a window where the main process had flipped
+ * the switch but the worker still ran the session-creation value — the
+ * per-request judgment (envelope branch + microcompact transform) now uses
+ * this variable's latest value.
+ */
+let runtimeCompactionAutomation = false;
 
 // Mutable state
 let currentUserMessage = '';
@@ -821,11 +843,32 @@ function installPoloOutputLimit(session: AgentSession, extraHooks: OutputLimitHo
  * uncleared: a placeholder must never point at a missing file).
  */
 function createClearedResultWriter(sessionPath: string): (candidate: { toolCallId: string; toolName: string; text: string }) => string | null {
+  // P1-4: an empty sessionPath would join('' , 'long_responses') into a
+  // RELATIVE path — the file would land in the worker's cwd (the project
+  // directory) and the placeholder/event would carry a relative path.
+  // Fail closed: no write, the caller keeps the result uncleared.
+  if (!sessionPath) return () => null;
   const clearedDir = join(sessionPath, LONG_RESPONSES_DIR);
+  let directoryReady = false;
   return candidate => {
     try {
-      mkdirSync(clearedDir, { recursive: true, mode: 0o700 });
+      if (!directoryReady) {
+        mkdirSync(clearedDir, { recursive: true, mode: 0o700 });
+        directoryReady = true;
+      }
       const absolutePath = join(clearedDir, clearedResultFileName(candidate.toolCallId));
+      // P1-2: the deterministic name makes the content request-invariant —
+      // when the file already exists with the SAME size, the write is a
+      // no-op re-persist of identical bytes: skip it (pressure requests
+      // re-plan the same candidates while the session state stays fat).
+      try {
+        const existing = statSync(absolutePath);
+        if (existing.isFile() && existing.size === Buffer.byteLength(candidate.text, 'utf8')) {
+          return absolutePath;
+        }
+      } catch {
+        // ENOENT → the file does not exist yet: fall through to the write.
+      }
       writeFileSync(absolutePath, candidate.text, { mode: 0o600 });
       return absolutePath;
     } catch (error) {
@@ -1251,16 +1294,27 @@ async function ensureSession(): Promise<AgentSession> {
   mainSessionOutputLimitPolicy = installPoloOutputLimit(session, turnRuntimeBridgeHooks());
 
   // POO-568 A3: pressure-triggered microcompact (自动瘦身). Installed AFTER
-  // the output-limit wrap so the transform runs INSIDE it (a transparent
-  // ladder resend re-applies the same deterministic transform). Only when
-  // BOTH gates are on — the engineering flag (also re-checked inside the
-  // install) and the admin switch delivered at init. Switch off → never
-  // installed → request bytes identical to before.
-  if (TURN_RUNTIME_FLAGS.compactionAutomation && initConfig?.compactionAutomation === true) {
+  // the output-limit wrap so the transform runs UPSTREAM of it (a transparent
+  // ladder resend reuses the already-transformed request copy — the
+  // deterministic placeholders keep those bytes identical). The install gates
+  // are the engineering flag, an explicit app-sandbox exclusion (review P2-8:
+  // today's off state relies on app-sandbox not setting the switch — that
+  // must not depend on a missing field) and a NON-EMPTY sessionPath (review
+  // P1-4: join('', 'long_responses') is a relative path — files would land in
+  // the worker's cwd). The OPERATIONAL switch is judged PER REQUEST inside the
+  // transform (deps.enabled → runtimeCompactionAutomation, review P1-3), so a
+  // mid-run admin flip takes effect on the next request in BOTH directions;
+  // off → the untouched context object goes out (byte-identical to before).
+  if (
+    TURN_RUNTIME_FLAGS.compactionAutomation
+    && initConfig?.toolExecutionPolicy !== 'app-sandbox'
+    && !!initConfig?.sessionPath
+  ) {
     installMicrocompactStream(session, {
       contextWindow: () => piSession?.agent.state.model?.contextWindow ?? 0,
       reserveTokens: () => mainSettingsManager?.getCompactionSettings().reserveTokens ?? DEFAULT_COMPACTION_RESERVE_TOKENS,
       writeClearedResult: createClearedResultWriter(initConfig.sessionPath),
+      enabled: () => runtimeCompactionAutomation,
       onCleared: info => {
         appendCompactionEvent(piSession, {
           kind: 'microcompact',
@@ -1628,9 +1682,14 @@ function wrapSingleTool(tool: ToolDefinition<any, any>): ToolDefinition<any, any
         // POO-568 A1 (envelope mode): with the automation switch on, the mini
         // model is NOT billed for a summary (裁决 1) — no summarize callback
         // means handleLargeResponse falls back to the existing preview+path
-        // formatting. Switch off = byte-identical to the previous behaviour.
+        // formatting. The switch is the RUNTIME value (review P1-3: refreshed
+        // by every prompt — not the init snapshot), and a NON-EMPTY
+        // sessionPath is required (review P1-4: an empty one would save the
+        // envelope to a RELATIVE path in the worker's cwd). Switch off (or no
+        // session path) = byte-identical to the previous behaviour.
         const envelopeMode = TURN_RUNTIME_FLAGS.compactionAutomation
-          && initConfig.compactionAutomation === true;
+          && runtimeCompactionAutomation
+          && !!initConfig.sessionPath;
 
         const largeResult = await handleLargeResponse({
           text: resultText,
@@ -2276,6 +2335,10 @@ async function handleInit(msg: Extract<InboundMessage, { type: 'init' }>): Promi
 
   initConfig = msg;
 
+  // POO-568 review P1-3: the init value only SEEDS the runtime switch —
+  // every subsequent prompt message refreshes it (see handleAdmittedPrompt).
+  runtimeCompactionAutomation = msg.compactionAutomation === true;
+
   // POO-438: an adopted warm subprocess started with a placeholder environment
   // (no POLO_AI_SESSION_DIR — a prewarmed child cannot know a session dir
   // yet) and the spawner's working directory. Re-bind BOTH to THIS session
@@ -2414,6 +2477,13 @@ async function handleAdmittedPrompt(msg: Extract<InboundMessage, { type: 'prompt
   // headers are filtered with this turn's resident set. Absent field →
   // "unset" (no filtering), the same state pre-U2a turns ran in.
   applyPromptActiveSessionTools(msg.activeSessionTools, proxyToolRegistry.sessionToolNames);
+  // POO-568 review P1-3: refresh the operational compaction-automation
+  // switch BEFORE any await — the envelope branch and the microcompact
+  // transform must judge THIS turn's requests with the main process' latest
+  // value, not the session-creation snapshot.
+  if (msg.compactionAutomation !== undefined) {
+    runtimeCompactionAutomation = msg.compactionAutomation === true;
+  }
   currentUserMessage = msg.message;
   // POO-534: a fresh turn starts with an empty output tracker (written paths,
   // read paths, delegate/generate_app marks, the once-per-turn nudge).

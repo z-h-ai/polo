@@ -79,12 +79,14 @@ import type {
   SimpleStreamOptions,
 } from '@mariozechner/pi-ai';
 import type { AgentSession } from '@mariozechner/pi-coding-agent';
-import type { StreamFn } from '@mariozechner/pi-agent-core';
+import type { AgentMessage, StreamFn } from '@mariozechner/pi-agent-core';
 import { OUTPUT_LIMITS } from './params.ts';
 import { TURN_RUNTIME_FLAGS } from '../../../shared/src/turn-runtime-flags.ts';
 import { writeTurnRuntimeDiagEvent } from '../../../shared/src/diagnostics/turn-runtime-diag.ts';
+import { calculateContextTokens, estimateTokens } from '@mariozechner/pi-coding-agent';
 import {
   applyMicrocompact,
+  buildClearedPlaceholder,
   estimateRequestTokens,
   planMicrocompact,
   toolResultText,
@@ -451,15 +453,45 @@ export interface MicrocompactStreamDeps {
   reserveTokens(): number;
   writeClearedResult(candidate: { toolCallId: string; toolName: string; text: string }): string | null;
   onCleared?(info: MicrocompactClearedInfo): void;
+  /**
+   * POO-568 review P1-3: the operational compaction-automation switch, read
+   * PER REQUEST. The main process flips the switch at any moment while the
+   * worker only re-reads its init value at session creation — judging the
+   * switch here (instead of only at install time) closes that window: a
+   * mid-run flip takes effect on the NEXT request in both directions.
+   * Absent → enabled (the install-time engineering gate already ran).
+   */
+  enabled?: () => boolean;
+}
+
+/**
+ * Per-install request-transform state (POO-568 review P1-2/P1-1):
+ *  - emittedClearedIds: toolCallIds an event already listed. The SESSION state
+ *    never shrinks (only request copies are slimmed), so every pressure
+ *    request re-plans the same candidates — the event must fire only when the
+ *    cleared set GROWS, listing only the newly cleared ids (unchanged set =
+ *    zero events).
+ *  - clearedPaths: the absolute path each emitted id's full text lives at.
+ *    Reused on later requests so the placeholder stays byte-identical without
+ *    calling the writer again (unchanged set = zero disk writes).
+ *  - calibrationAnnounced: the P1-1 self-calibration records its first
+ *    effective value once, for acceptance reconciliation.
+ */
+interface MicrocompactRequestState {
+  emittedClearedIds: Set<string>;
+  clearedPaths: Map<string, string>;
+  calibrationAnnounced: boolean;
 }
 
 const MICROCOMPACT_INSTALLED = new WeakSet<object>();
 
 /**
  * Wrap `session.agent.streamFn` so EVERY model request flows through the
- * microcompact transform FIRST (install AFTER installOutputLimitStream — the
- * transform then runs inside the output-limit wrapper, so a transparent
- * ladder resend re-applies the same deterministic transform).
+ * microcompact transform FIRST (install AFTER installOutputLimitStream —
+ * the transform therefore runs UPSTREAM of / outside the output-limit
+ * wrapper: the wrapper's transparent ladder resend reuses the
+ * ALREADY-transformed request copy rather than re-applying the transform;
+ * deterministic placeholders keep those resent bytes identical).
  *
  * Invariants (plan 最易做错 #4):
  *  - Only the REQUEST COPY is reshaped: a fresh Context object with a fresh
@@ -468,6 +500,11 @@ const MICROCOMPACT_INSTALLED = new WeakSet<object>();
  *    (cleared_*.txt), so an applied clear yields byte-stable request
  *    prefixes → the prompt cache keeps hitting on the NEXT request.
  *  - Idempotent: already-cleared placeholders are never re-planned.
+ *  - Bounded amplification (review P1-2): the session state never shrinks,
+ *    so every pressure request re-plans the same candidates — disk writes
+ *    are skipped for already-cleared ids and the jsonl event fires only when
+ *    the cleared set grows (listing the new ids only). Unchanged set = zero
+ *    writes, zero events.
  *  - Failure isolation: an unexpected transform error is a one-line diag
  *    event (`microcompact_failed`) and the ORIGINAL context goes out.
  */
@@ -479,18 +516,85 @@ export function installMicrocompactStream(
   if (MICROCOMPACT_INSTALLED.has(session)) return;
   MICROCOMPACT_INSTALLED.add(session);
   const innerStreamFn: StreamFn = session.agent.streamFn;
+  const state: MicrocompactRequestState = {
+    emittedClearedIds: new Set(),
+    clearedPaths: new Map(),
+    calibrationAnnounced: false,
+  };
   session.agent.streamFn = (model, context, options) =>
-    innerStreamFn(model, microcompactContext(context, deps), options ?? {});
+    innerStreamFn(model, microcompactContext(context, deps, state), options ?? {});
+}
+
+/**
+ * The last assistant message's usage-based context total in the request copy
+ * (the SAME source the pre-send compaction threshold reads —
+ * compaction.ts's estimateContextTokensOfMessages / the SDK's
+ * getAssistantUsage口径: aborted/error placeholders and usage-less messages
+ * are skipped). Undefined when no valid usage exists (fresh session).
+ */
+function lastAssistantUsageContextTokens(messages: readonly AgentMessage[]): number | undefined {
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index] as unknown as
+      | { role?: string; stopReason?: string; usage?: { totalTokens?: number; input?: number; output?: number; cacheRead?: number; cacheWrite?: number } }
+      | undefined;
+    if (message?.role !== 'assistant') continue;
+    if (message.stopReason === 'aborted' || message.stopReason === 'error') continue;
+    if (!message.usage || typeof message.usage !== 'object') continue;
+    const usage = message.usage;
+    return calculateContextTokens({
+      totalTokens: usage.totalTokens ?? 0,
+      input: usage.input ?? 0,
+      output: usage.output ?? 0,
+      cacheRead: usage.cacheRead ?? 0,
+      cacheWrite: usage.cacheWrite ?? 0,
+    } as Parameters<typeof calculateContextTokens>[0]);
+  }
+  return undefined;
 }
 
 /** Transform one request's context copy, or return it unchanged. */
-function microcompactContext(context: Context, deps: MicrocompactStreamDeps): Context {
+function microcompactContext(context: Context, deps: MicrocompactStreamDeps, state: MicrocompactRequestState): Context {
+  // P1-3: the operational switch is judged PER REQUEST, before any dep read
+  // — off → the untouched context object goes out (byte-identical to the
+  // pre-feature path).
+  if (deps.enabled?.() === false) return context;
   try {
+    const messageEstimate = estimateRequestTokens(context.messages);
+    // P1-1 self-calibration: the message-copy estimate (chars/4 over the
+    // messages only) systematically lags the pre-send compaction check, which
+    // reads provider usage including the fixed per-request overhead (system
+    // prompt, tool definitions, skill catalog) — and Chinese text halves the
+    // chars/4 guess. The calibration is the DIFFERENCE between the last
+    // assistant's usage total and the current copy's estimate, clamped ≥ 0,
+    // added as the fixed-overhead term. The usage value itself is NEVER the
+    // reading: it reflects the previous (possibly slimmed) request, and using
+    // it directly would oscillate slim → low reading → fat again.
+    const usageTokens = lastAssistantUsageContextTokens(context.messages);
+    let contextTokens = messageEstimate;
+    if (usageTokens === undefined) {
+      // No occupancy evidence beyond the message estimate (first request /
+      // usage-less history): pure estimate fallback, one diag line for the
+      // acceptance ledger.
+      writeTurnRuntimeDiagEvent({
+        event: 'microcompact_estimate_fallback',
+        reason: `no assistant usage in request copy; messages-estimate ${messageEstimate} tokens`,
+      });
+    } else {
+      const calibration = Math.max(0, usageTokens - messageEstimate);
+      contextTokens = messageEstimate + calibration;
+      if (calibration > 0 && !state.calibrationAnnounced) {
+        state.calibrationAnnounced = true;
+        writeTurnRuntimeDiagEvent({
+          event: 'microcompact_estimate_calibrated',
+          reason: `fixed-overhead calibration ${calibration} tokens (usage ${usageTokens} − messages-estimate ${messageEstimate})`,
+        });
+      }
+    }
     const readings: MicrocompactPressureReadings = {
       // The occupancy reading is THIS request's message estimate — pure and
       // deterministic per request (no staleness), same estimator as the
-      // envelope threshold.
-      contextTokens: estimateRequestTokens(context.messages),
+      // envelope threshold — plus the P1-1 fixed-overhead calibration.
+      contextTokens,
       contextWindow: deps.contextWindow(),
       reserveTokens: deps.reserveTokens(),
     };
@@ -498,7 +602,7 @@ function microcompactContext(context: Context, deps: MicrocompactStreamDeps): Co
     if (plan.decision !== 'applied' || plan.candidates.length === 0) return context;
 
     const replacements: Array<{ index: number; path: string }> = [];
-    const files: string[] = [];
+    const newlyCleared: Array<{ toolCallId: string; path: string; estTokens: number }> = [];
     for (const candidate of plan.candidates) {
       const message = context.messages[candidate.index] as unknown as
         | { role?: string; content?: readonly unknown[] }
@@ -506,23 +610,53 @@ function microcompactContext(context: Context, deps: MicrocompactStreamDeps): Co
       if (!message || message.role !== 'toolResult') continue;
       const text = toolResultText(message.content ?? []);
       if (!text) continue;
-      const path = deps.writeClearedResult({
-        toolCallId: candidate.toolCallId,
-        toolName: candidate.toolName,
-        text,
-      });
-      // Write failed → the full text would be lost: keep the result as-is.
-      if (!path) continue;
+      // P1-2: an already-emitted id keeps its recorded path — the placeholder
+      // stays byte-identical WITHOUT another disk write.
+      let path: string | null | undefined = state.clearedPaths.get(candidate.toolCallId);
+      if (path === undefined) {
+        path = deps.writeClearedResult({
+          toolCallId: candidate.toolCallId,
+          toolName: candidate.toolName,
+          text,
+        });
+        // Write failed → the full text would be lost: keep the result as-is.
+        if (!path) continue;
+      }
       replacements.push({ index: candidate.index, path });
-      files.push(path);
+      if (!state.emittedClearedIds.has(candidate.toolCallId)) {
+        newlyCleared.push({ toolCallId: candidate.toolCallId, path, estTokens: candidate.estTokens });
+      }
     }
     if (replacements.length === 0) return context;
 
     const { messages: next, clearedToolCallIds } = applyMicrocompact(context.messages, replacements);
-    try {
-      deps.onCleared?.({ clearedToolCallIds, files, tokensSaved: plan.tokensSaved ?? 0 });
-    } catch {
-      // Observability must never break the request path.
+    // P1-2: the event fires only when the cleared set GREW, listing the new
+    // ids only — an unchanged set emits nothing (and wrote nothing above).
+    if (newlyCleared.length > 0) {
+      for (const cleared of newlyCleared) {
+        state.emittedClearedIds.add(cleared.toolCallId);
+        state.clearedPaths.set(cleared.toolCallId, cleared.path);
+      }
+      // P2-6: tokensSaved is recomputed from the candidates ACTUALLY cleared
+      // (writes succeeded) minus their placeholder cost — the plan's number
+      // assumes every planned candidate landed.
+      const tokensSaved = Math.max(0, newlyCleared.reduce((sum, cleared) => {
+        const placeholderCost = estimateTokens({
+          role: 'user',
+          content: buildClearedPlaceholder(cleared.path, cleared.estTokens),
+          timestamp: 0,
+        } as Parameters<typeof estimateTokens>[0]);
+        return sum + cleared.estTokens - placeholderCost;
+      }, 0));
+      try {
+        deps.onCleared?.({
+          clearedToolCallIds: newlyCleared.map(cleared => cleared.toolCallId),
+          files: newlyCleared.map(cleared => cleared.path),
+          tokensSaved,
+        });
+      } catch {
+        // Observability must never break the request path.
+      }
     }
     // Fresh Context object — the caller's context is never mutated.
     // (AgentMessage[] ⊇ Message[]: the narrowed toolResults stay Messages.)

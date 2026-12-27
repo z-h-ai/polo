@@ -41,7 +41,34 @@ export interface MicrocompactFailedDiagEvent {
   reason: string;
 }
 
-export type TurnRuntimeDiagEvent = TurnRuntimeHookFailedDiagEvent | MicrocompactFailedDiagEvent;
+/**
+ * POO-568 review P1-1: the pressure reading had NO assistant usage to
+ * calibrate against (first request / usage-less history) and fell back to
+ * the pure message-copy estimate. Bounded: only requests before the first
+ * valid usage can emit it.
+ */
+export interface MicrocompactEstimateFallbackDiagEvent {
+  event: 'microcompact_estimate_fallback';
+  /** Bounded machine summary: which fallback and the token numbers. */
+  reason: string;
+}
+
+/**
+ * POO-568 review P1-1: the self-calibration took effect for the FIRST time
+ * on this session (fixed overhead added to the message estimate) — one line
+ * per install for the acceptance ledger.
+ */
+export interface MicrocompactEstimateCalibratedDiagEvent {
+  event: 'microcompact_estimate_calibrated';
+  /** Bounded machine summary: the calibration value and its two inputs. */
+  reason: string;
+}
+
+export type TurnRuntimeDiagEvent =
+  | TurnRuntimeHookFailedDiagEvent
+  | MicrocompactFailedDiagEvent
+  | MicrocompactEstimateFallbackDiagEvent
+  | MicrocompactEstimateCalibratedDiagEvent;
 
 type TurnRuntimeDiagWriter = (event: TurnRuntimeDiagEvent) => void;
 

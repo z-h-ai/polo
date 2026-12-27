@@ -42,11 +42,15 @@ function stripComments(source: string): string {
 describe('session-server envelope branch (POO-568 A1)', () => {
   const body = stripComments(SESSION_SERVER_SOURCE);
 
-  it('the worker gates on BOTH the engineering flag and the init switch', () => {
+  it('the envelope mode gates on the engineering flag, the RUNTIME operational switch and a non-empty sessionPath', () => {
     expect(body).toContain(
       'TURN_RUNTIME_FLAGS.compactionAutomation',
     );
-    expect(body).toContain('initConfig.compactionAutomation === true');
+    // P1-3: the operational switch is the RUNTIME value (refreshed per
+    // prompt), not the init snapshot.
+    expect(body).toContain('runtimeCompactionAutomation');
+    // P1-4: an empty sessionPath would save the envelope to a relative path.
+    expect(body).toContain('!!initConfig.sessionPath');
   });
 
   it('switch ON: no summarize callback is passed (preview+path, no mini call)', () => {
@@ -113,14 +117,31 @@ describe('microcompact request-time wiring (POO-568 A3)', () => {
     expect(between).not.toContain('streamFn');
   });
 
-  it('the worker installs only when BOTH gates are on (off → never installed)', () => {
-    expect(body).toContain('if (TURN_RUNTIME_FLAGS.compactionAutomation && initConfig?.compactionAutomation === true) {');
+  it('the install gates: engineering flag, explicit app-sandbox exclusion (P2-8), non-empty sessionPath (P1-4)', () => {
+    // The operational switch is NOT an install gate anymore — it is judged
+    // per request (P1-3), so a mid-run flip works in BOTH directions.
+    expect(body).toContain(
+      'if (\n    TURN_RUNTIME_FLAGS.compactionAutomation\n    && initConfig?.toolExecutionPolicy !== \'app-sandbox\'\n    && !!initConfig?.sessionPath\n  ) {',
+    );
     expect(body).toContain('installMicrocompactStream(session, {');
+    // The per-request operational judgment rides the deps.
+    expect(body).toContain('enabled: () => runtimeCompactionAutomation');
   });
 
-  it('the cleared-result writer persists under long_responses/ with the deterministic name', () => {
+  it('P1-3: the operational switch is seeded at init and refreshed by EVERY prompt message', () => {
+    expect(body).toContain('runtimeCompactionAutomation = msg.compactionAutomation === true;');
+    expect(body).toContain('if (msg.compactionAutomation !== undefined) {');
+    // The prompt message type carries the optional switch field.
+    expect(body).toContain('compactionAutomation?: boolean;');
+  });
+
+  it('the cleared-result writer persists under long_responses/ with the deterministic name and refuses an empty sessionPath', () => {
     expect(body).toContain('const clearedDir = join(sessionPath, LONG_RESPONSES_DIR)');
     expect(body).toContain('clearedResultFileName(candidate.toolCallId)');
+    // P1-4: an empty sessionPath would join to a RELATIVE path — fail closed.
+    expect(body).toContain('if (!sessionPath) return () => null;');
+    // P1-2: an existing file with the same size is not rewritten.
+    expect(body).toContain('existing.size === Buffer.byteLength(candidate.text, \'utf8\')');
     // Write failure → null (the caller keeps the result uncleared).
     expect(body).toContain('createClearedResultWriter(initConfig.sessionPath)');
     expect(body).toMatch(/catch \(error\) \{\s*debugLog\(`Microcompact cleared-result write failed/);
