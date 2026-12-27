@@ -351,6 +351,42 @@ export async function resolveProjectContext(input: ResolveProjectContextInput): 
   }
 }
 
+/**
+ * POO-514 V6: the SCOPE-level r3 list for the messaging front desk's project
+ * cards — every project of the committed scope the caller can see (member
+ * visibility), re-derived from the same trusted sources as
+ * {@link resolveProjectContext} and cached under the same discipline. Never
+ * throws: every failure collapses to null (= unavailable).
+ */
+export async function listVisibleProjectsForScope(input: {
+  accountId: string
+  productSpaceId: string
+}): Promise<ResolvedProjectRow[] | null> {
+  try {
+    const scope = resolveCommittedScope({ accountId: input.accountId, productSpaceId: input.productSpaceId, projectId: '' })
+    if (!scope) return null
+    const admin = adminAdapter ?? getProjectMembersAdmin()
+    const key = scope.branch === 'enterprise'
+      ? cacheKey(input.accountId, scope.organizationEnterpriseId)
+      : cacheKey(input.accountId, `${PERSONAL_CACHE_KEY_PREFIX}${scope.productSpaceId}`)
+    const cached = cache.get(key)
+    let projects: ResolvedProjectRow[]
+    if (cached && clock() - cached.fetchedAt < CACHE_TTL_MS) {
+      projects = cached.projects
+    } else {
+      try {
+        projects = await fetchProjectsForScope(admin, key, scope)
+      } catch {
+        return null
+      }
+    }
+    if (!isScopeTokenCurrent(scope.token)) return null
+    return projects
+  } catch {
+    return null
+  }
+}
+
 /** Test helper: the cached ListProjectsResponse bookkeeping, exposed so tests
  * can assert TTL expiry/in-flight dedupe without touching internals. */
 export function __projectContextResolverStateForTests(): {

@@ -270,6 +270,10 @@ const electronApiExplicit: Record<string, unknown> = {
     isFullyConfigured: true, needsAdminLogin: false,
     needsCredentials: false, needsBillingConfig: false,
   }),
+  // POO-516: the home 交底卡/建议卡 read their stores on mount. Deterministic
+  // empty stores keep both cards hidden (the send-gate suite never opens them).
+  getUserNoteEntries: async () => [],
+  getFirstRunSuggestions: async () => [],
   adminGetStatus: async () => ({
     adminUrl: 'https://unit.example', loggedIn: authenticated,
     userId: authenticated ? FIXTURE_ACCOUNT_ID : undefined,
@@ -412,8 +416,8 @@ const electronApiExplicit: Record<string, unknown> = {
 
 const KNOWN_ON = new Set([
   'onAdminReauthRequired', 'onAppThemeChange', 'onAutomationsChanged', 'onBadgeDraw',
-  'onBadgeDrawWindows', 'onCloseRequested', 'onCopilotDeviceCode', 'onCreatorSkillProgress',
-  'onDeepLinkNavigate', 'onDefaultPermissionsChanged', 'onLabelsChanged', 'onLlmConnectionsChanged',
+  'onBadgeDrawWindows', 'onCloseRequested', 'onConnectorsChanged', 'onCopilotDeviceCode', 'onCreatorSkillProgress',
+  'onDeepLinkNavigate', 'onDefaultPermissionsChanged', 'onInsightProgress', 'onLabelsChanged', 'onLlmConnectionsChanged',
   'onMenuCloseTab', 'onMenuKeyboardShortcuts', 'onMenuNewChat', 'onMenuNewWindowFailed', 'onMenuOpenSettings',
   'onMenuToggleSessionList', 'onMenuToggleSidebar', 'onMessagingBindingChanged', 'onMessagingPendingChanged',
   'onMessagingPlatformStatus', 'onNotificationNavigate', 'onReconnected', 'onSessionEvent',

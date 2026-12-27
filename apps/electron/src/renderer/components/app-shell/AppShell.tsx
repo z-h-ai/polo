@@ -438,6 +438,16 @@ function FilterMenuRow({
  *   item, then separator, then children.
  * - **Pinned labels**: Shown with a check mark, non-interactive (no toggle/sub-menu).
  */
+/** POO-514 V4 (ROUTE-13): the four SOURCE presets display via label.source.*. */
+function resolveLabelDisplayName(
+  label: Pick<LabelConfig, 'name' | 'sourceTag'>,
+  t: (key: string, options?: Record<string, unknown>) => string,
+): string {
+  return label.sourceTag
+    ? t(`label.source.${label.sourceTag}`, { defaultValue: label.name })
+    : label.name
+}
+
 function FilterLabelItems({
   labels,
   labelFilter,
@@ -452,6 +462,9 @@ function FilterLabelItems({
   pinnedLabelId?: string | null
   altHeld?: boolean
 }) {
+  const { t } = useTranslation()
+  // POO-514 V4 (ROUTE-13): SOURCE presets show their localized label.source.* name.
+  const labelDisplayName = (label: LabelConfig): string => resolveLabelDisplayName(label, t)
   /** Toggle a label filter: if active → remove, if inactive → add as 'include' (or 'exclude' with Alt) */
   const toggleLabel = (id: string, altKey = false) => {
     setLabelFilter(prev => {
@@ -498,7 +511,7 @@ function FilterLabelItems({
               <StyledDropdownMenuSubTrigger>
                 <FilterMenuRow
                   icon={<LabelIcon label={label} size="lg" hasChildren />}
-                  label={label.name}
+                  label={resolveLabelDisplayName(label, t)}
                   accessory={
                     showIndicator ? <Check className="h-3 w-3 text-muted-foreground" /> : undefined
                   }
@@ -513,7 +526,7 @@ function FilterLabelItems({
                       <StyledDropdownMenuSubTrigger onClick={(e) => { e.preventDefault(); toggleLabel(label.id, e.altKey) }}>
                         <FilterMenuRow
                           icon={<LabelIcon label={label} size="lg" hasChildren />}
-                          label={label.name}
+                          label={labelDisplayName(label)}
                           accessory={<FilterModeBadge mode={mode} />}
                         />
                       </StyledDropdownMenuSubTrigger>
@@ -544,7 +557,7 @@ function FilterLabelItems({
                       >
                         <FilterMenuRow
                           icon={<LabelIcon label={label} size="lg" hasChildren />}
-                          label={label.name}
+                          label={labelDisplayName(label)}
                           accessory={isPinned ? <Check className="h-3 w-3 text-muted-foreground" /> : undefined}
                         />
                       </StyledDropdownMenuItem>
@@ -572,7 +585,7 @@ function FilterLabelItems({
               <StyledDropdownMenuSubTrigger onClick={(e) => { e.preventDefault(); toggleLabel(label.id, e.altKey) }}>
                 <FilterMenuRow
                   icon={<LabelIcon label={label} size="lg" />}
-                  label={label.name}
+                  label={labelDisplayName(label)}
                   accessory={<FilterModeBadge mode={mode} />}
                 />
               </StyledDropdownMenuSubTrigger>
@@ -596,7 +609,7 @@ function FilterLabelItems({
             >
               <FilterMenuRow
                 icon={<LabelIcon label={label} size="lg" />}
-                label={label.name}
+                label={labelDisplayName(label)}
                 accessory={isPinned ? <Check className="h-3 w-3 text-muted-foreground" /> : undefined}
               />
             </StyledDropdownMenuItem>
@@ -4680,7 +4693,12 @@ function AppShellContent({
 
       const item: any = {
         id: `nav:label:${node.fullId}`,
-        title: node.label?.name || node.segment.split('-').map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' '),
+        // POO-514 V4 (ROUTE-13): the four SOURCE presets render their
+        // localized display name (label.source.*) instead of the stored
+        // zh-Hans name; user labels keep their stored name.
+        title: node.label?.sourceTag
+          ? t(`label.source.${node.label.sourceTag}`, { defaultValue: node.label.name })
+          : (node.label?.name || node.segment.split('-').map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' ')),
         label: count > 0 ? String(count) : undefined,
         // Show label type icon (Hash/Calendar/Type) right-aligned before count, with tooltip explaining the type
         afterTitle: node.label?.valueType ? (
@@ -4707,6 +4725,7 @@ function AppShellContent({
         contextMenu: {
           type: 'labels' as const,
           labelId: node.fullId,
+          labelProtectedSource: !!node.label?.sourceTag,
           onConfigureLabels: openConfigureLabels,
           onAddLabel: handleAddLabel,
           onDeleteLabel: handleDeleteLabel,
@@ -5336,7 +5355,7 @@ function AppShellContent({
                                     <StyledDropdownMenuItem disabled key={`pinned-label-${label.id}`}>
                                       <FilterMenuRow
                                         icon={<LabelIcon label={label} size="lg" />}
-                                        label={label.name}
+                                        label={resolveLabelDisplayName(label, t)}
                                         accessory={<Check className="h-3 w-3 text-muted-foreground" />}
                                       />
                                     </StyledDropdownMenuItem>
@@ -5384,7 +5403,7 @@ function AppShellContent({
                                       <StyledDropdownMenuSubTrigger onClick={(e) => { e.preventDefault(); setLabelFilter(prev => { const next = new Map(prev); next.delete(labelId); return next }) }}>
                                         <FilterMenuRow
                                           icon={<LabelIcon label={label} size="lg" />}
-                                          label={label.name}
+                                          label={resolveLabelDisplayName(label, t)}
                                           accessory={<FilterModeBadge mode={mode} />}
                                         />
                                       </StyledDropdownMenuSubTrigger>

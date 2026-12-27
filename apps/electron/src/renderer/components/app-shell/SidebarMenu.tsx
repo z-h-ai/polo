@@ -24,6 +24,7 @@ import {
   Plus,
   Trash2,
   ExternalLink,
+  Lock,
 } from 'lucide-react'
 import { useMenuComponents } from '@/components/ui/menu-context'
 import { getDocUrl, type DocFeature } from '@polo-ai/shared/docs/doc-links'
@@ -37,6 +38,12 @@ export interface SidebarMenuProps {
   statusId?: string
   /** Label ID — when set, this is an individual label item (enables Delete Label) */
   labelId?: string
+  /**
+   * POO-514 V4 (ROUTE-13): the label is one of the four protected SOURCE
+   * presets (sourceTag set) — the context menu hides 删除/改名 and shows the
+   * protected hint instead.
+   */
+  labelProtectedSource?: boolean
   /** Handler for "Configure Statuses" action - only for allSessions/status/flagged types */
   onConfigureStatuses?: () => void
   /** Handler for "Mark All Read" action - only for allSessions type */
@@ -69,6 +76,7 @@ export function SidebarMenu({
   type,
   statusId,
   labelId,
+  labelProtectedSource,
   onConfigureStatuses,
   onMarkAllRead,
   onConfigureLabels,
@@ -138,12 +146,23 @@ export function SidebarMenu({
             <span className="flex-1">{t("sidebarMenu.editLabels")}</span>
           </MenuItem>
         )}
-        {labelId && onDeleteLabel && (
+        {labelId && onDeleteLabel && !labelProtectedSource && (
           <>
             <Separator />
             <MenuItem onClick={() => onDeleteLabel(labelId)}>
               <Trash2 className="h-3.5 w-3.5" />
               <span className="flex-1">{t("sidebarMenu.deleteLabel")}</span>
+            </MenuItem>
+          </>
+        )}
+        {/* POO-514 V4 (ROUTE-13): source presets can't be deleted or renamed —
+            the entry is replaced by the protected hint (no action). */}
+        {labelProtectedSource && (
+          <>
+            <Separator />
+            <MenuItem disabled>
+              <Lock className="h-3.5 w-3.5" />
+              <span className="flex-1">{t("label.source.protectedHint")}</span>
             </MenuItem>
           </>
         )}

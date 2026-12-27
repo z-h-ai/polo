@@ -40,7 +40,8 @@ export type ConnectorAuthFlow =
  * fixed platform-side replies of the owner gate (POO-513).
  */
 export interface ConnectorMessagingComponent {
-  platform: 'lark' | 'wechat'
+  /** POO-495: 'wecom' joins with POO-516 stage 2 (declaration lands with V11). */
+  platform: 'lark' | 'wechat' | 'wecom'
   /** Show the PAGE-03 hint on the connected card until the first owner message. */
   firstMessageHint: boolean
   /** feishu: the welcome message sent to the owner right after connecting. */
@@ -50,6 +51,12 @@ export interface ConnectorMessagingComponent {
     claimAccepted: string
     targetUnavailable: string
     scopeInactive: string
+    /**
+     * POO-516 修复轮（ROUTE-14）: the confirmation when a front-desk landing
+     * releases the channel's pinned binding. Optional — packages predating
+     * the field fall back to the gateway's zh-Hans literal.
+     */
+    unpinAck?: string
   }
 }
 
@@ -62,7 +69,17 @@ export interface ConnectorPackage {
   taglineKey: string
   /** Icon identifier; the UI maps it to the brand mark or a lucide glyph. */
   icon: ConnectorIconId
-  capabilities: { data: boolean; messaging: boolean }
+  capabilities: {
+    data: boolean
+    messaging: boolean
+    /**
+     * POO-516 V1: the read planes the package exposes, per POO-516「读的范围
+     * 由连接包的能力声明决定」— the first-insight engine may only query these
+     * (plane ids today are the data-carrying connector ids; WeChat declares
+     * none). Optional: every package predating the field declares nothing.
+     */
+    dataPlanes?: readonly string[]
+  }
   auth: { flow: ConnectorAuthFlow; requiresAdmin: boolean }
   components: {
     /** Registered session tool names this package brings (session-tools-core). */

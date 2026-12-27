@@ -24,7 +24,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
-import { Camera, Loader2 } from 'lucide-react'
+import { Camera, Check, Loader2, Pencil, Plus, Trash2 } from 'lucide-react'
 import { PanelHeader } from '@/components/app-shell/PanelHeader'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { Button } from '@/components/ui/button'
@@ -43,11 +43,162 @@ import { useOptionalProductSpaceContext } from '@/context/ProductSpaceContext'
 import { cn } from '@/lib/utils'
 import { getSystemTimezone, getTimezoneOptions, isValidTimezoneInput } from '@/lib/timezone'
 import { validateSelfDisplayName, resolveAvatarMimeType, AVATAR_MAX_BYTES, type MeProfileSpace } from '@polo-ai/shared/admin/me-profile'
+import type { UserNoteEntry } from '@polo-ai/shared/config/first-run'
 import type { DetailsPageMeta } from '@/lib/navigation-registry'
 
 export const meta: DetailsPageMeta = {
   navigator: 'settings',
   slug: 'profile',
+}
+
+/**
+ * POO-516 修复轮（P1-12）: 「对这个空间的了解」 — the space-scoped note list
+ * (the first-insight 交底卡 entries AND the user's own) as an editable view
+ * inside the 「让 AI 更懂你」 section. SETUP-08: the home card and this page
+ * share ONE store (notesByContext via the front desk RPC) — an edit or
+ * delete here syncs the card, and vice versa. The i18n keys existed since
+ * V14; the section itself was missing (the reviewer's P1-12).
+ */
+function SpaceNotesSection(): React.ReactNode {
+  const { t } = useTranslation()
+  const [entries, setEntries] = useState<UserNoteEntry[]>([])
+  const [editingId, setEditingId] = useState<string | null>(null)
+  const [draft, setDraft] = useState('')
+  const [adding, setAdding] = useState(false)
+
+  useEffect(() => {
+    void window.electronAPI?.getUserNoteEntries?.().then(setEntries).catch(() => {})
+  }, [])
+
+  const commitEdit = async (): Promise<void> => {
+    const text = draft.trim()
+    const existing = entries.find(entry => entry.id === editingId)
+    setEditingId(null)
+    setDraft('')
+    if (!existing || !text || text === existing.text) return
+    // An edit flips the entry to source 'user' — the insight original is
+    // superseded by the human's wording (same semantics as the home card).
+    const result = await window.electronAPI?.upsertUserNoteEntry?.({
+      id: existing.id,
+      text,
+      source: 'user',
+      updatedAt: Date.now(),
+    })
+    if (result) setEntries(result)
+  }
+
+  const removeEntry = async (id: string): Promise<void> => {
+    const result = await window.electronAPI?.deleteUserNoteEntry?.(id)
+    if (result) setEntries(result)
+  }
+
+  const commitAdd = async (): Promise<void> => {
+    const text = draft.trim()
+    setAdding(false)
+    setDraft('')
+    if (!text) return
+    const result = await window.electronAPI?.upsertUserNoteEntry?.({
+      id: typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `user-${Date.now()}`,
+      text,
+      source: 'user',
+      updatedAt: Date.now(),
+    })
+    if (result) setEntries(result)
+  }
+
+  return (
+    <SettingsCard divided={false}>
+      <div className="px-4 py-3.5" data-testid='profile-space-notes'>
+        <p className={cn(settingsUI.label)}>{t('settings.profile.spaceNotes.title')}</p>
+        <p className={cn(settingsUI.description, settingsUI.labelDescriptionGap)}>
+          {t('settings.profile.spaceNotes.hint')}
+        </p>
+        <ul className='mt-2 space-y-1'>
+          {entries.map(entry => (
+            <li key={entry.id} className='flex items-start gap-2 text-sm leading-relaxed'>
+              {editingId === entry.id ? (
+                <>
+                  <input
+                    className='min-w-0 flex-1 rounded-md border border-border bg-transparent px-2 py-1 text-sm text-foreground outline-none focus:border-accent'
+                    value={draft}
+                    onChange={(e) => { setDraft(e.target.value) }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') void commitEdit()
+                      if (e.key === 'Escape') { setEditingId(null); setDraft('') }
+                    }}
+                    autoFocus
+                  />
+                  <button
+                    type='button'
+                    className='shrink-0 text-accent'
+                    aria-label={t('common.save')}
+                    onClick={() => { void commitEdit() }}
+                  >
+                    <Check className='size-[14px]' />
+                  </button>
+                </>
+              ) : (
+                <>
+                  <span className='min-w-0 flex-1 break-words text-foreground'>{entry.text}</span>
+                  <button
+                    type='button'
+                    className='shrink-0 text-muted-foreground hover:text-accent'
+                    aria-label={t('home.insight.card.edit')}
+                    onClick={() => { setEditingId(entry.id); setDraft(entry.text) }}
+                  >
+                    <Pencil className='size-[13px]' />
+                  </button>
+                  <button
+                    type='button'
+                    className='shrink-0 text-muted-foreground hover:text-destructive'
+                    aria-label={t('home.insight.card.delete')}
+                    onClick={() => { void removeEntry(entry.id) }}
+                  >
+                    <Trash2 className='size-[13px]' />
+                  </button>
+                </>
+              )}
+            </li>
+          ))}
+        </ul>
+        {adding ? (
+          <div className='mt-2 flex items-start gap-2 text-sm leading-relaxed'>
+            <input
+              className='min-w-0 flex-1 rounded-md border border-border bg-transparent px-2 py-1 text-sm text-foreground outline-none focus:border-accent'
+              value={draft}
+              placeholder={t('settings.profile.spaceNotes.add')}
+              onChange={(e) => { setDraft(e.target.value) }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') void commitAdd()
+                if (e.key === 'Escape') { setAdding(false); setDraft('') }
+              }}
+              autoFocus
+            />
+            <button
+              type='button'
+              className='shrink-0 text-accent'
+              aria-label={t('common.save')}
+              onClick={() => { void commitAdd() }}
+            >
+              <Check className='size-[14px]' />
+            </button>
+          </div>
+        ) : (
+          <button
+            type='button'
+            className='mt-2 flex items-center gap-1 text-[13px] text-accent hover:underline'
+            data-testid='profile-space-notes-add'
+            onClick={() => { setAdding(true); setDraft('') }}
+          >
+            <Plus className='size-[13px]' />
+            {t('settings.profile.spaceNotes.add')}
+          </button>
+        )}
+      </div>
+    </SettingsCard>
+  )
 }
 
 interface ProfileFormState {
@@ -752,6 +903,9 @@ export default function ProfileSettingsPage() {
                   />
                 </div>
               </SettingsCard>
+              {/* POO-516 修复轮（P1-12）: the space-scoped list — the 交底卡's
+                  editable twin in settings (SETUP-08 同步). */}
+              <SpaceNotesSection />
             </SettingsSection>
 
             {/* POO-487: the note now annotates exactly the fields that stay

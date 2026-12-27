@@ -1,0 +1,354 @@
+import { RPC_CHANNELS } from '@polo-ai/shared/protocol'
+import type { RpcServer } from '@polo-ai/server-core/transport'
+import { createProductSpaceContextKey } from '@polo-ai/shared/product-spaces'
+import {
+  dismissFirstRunSetup,
+  dismissInsight,
+  dismissFirstRunSuggestion,
+  deleteUserNoteEntry,
+  removeUserNoteEntryNoLedger,
+  FIRST_INSIGHT_MAX_RUNS_PER_SPACE,
+  getFirstRunSuggestions,
+  getFrontDeskExcludedProjects,
+  getSetupEntry,
+  getUserNoteEntries,
+  getDismissedInsightIds,
+  setFirstRunSuggestions,
+  setFrontDeskExcludedProjects,
+  shouldShowFirstRunSetup,
+  updateSetupEntry,
+  upsertUserNoteEntry,
+} from '@polo-ai/shared/config'
+import { pushTyped } from '@polo-ai/server-core/transport'
+import { join } from 'node:path'
+import type { FirstInsightCancelResult, FirstInsightStartResult } from '@polo-ai/shared/protocol'
+import type { HandlerDeps } from './handler-deps'
+import { deriveTrustedScopeTriple, type TrustedScopeTriple } from './tab-browser'
+import { startFirstInsightRun, type FirstInsightRunHandle } from '../connectors/first-insight-engine'
+import { listVisibleProjectsForScope } from '@polo-ai/server-core/project-members/project-context-resolver'
+import { createFeishuConnectorDataPlane } from '../connectors/feishu-data-plane'
+import { createDingtalkConnectorDataPlane } from '../connectors/dingtalk-data-plane'
+import { createWecomConnectorDataPlane } from '../connectors/wecom-data-plane'
+
+export const HANDLED_CHANNELS = [
+  RPC_CHANNELS.preferences.SHOULD_SHOW_SETUP,
+  RPC_CHANNELS.preferences.DISMISS_SETUP,
+  RPC_CHANNELS.preferences.GET_USER_NOTE_ENTRIES,
+  RPC_CHANNELS.preferences.UPSERT_USER_NOTE_ENTRY,
+  RPC_CHANNELS.preferences.DELETE_USER_NOTE_ENTRY,
+  RPC_CHANNELS.preferences.GET_FIRST_RUN_SUGGESTIONS,
+  RPC_CHANNELS.preferences.DISMISS_FIRST_RUN_SUGGESTION,
+  // POO-516 V14 (删除 ledger) — the channel existed since V14; the V16 修复轮
+  // adds it to the profile list it was missing from (the handler was live).
+  RPC_CHANNELS.preferences.DISMISS_INSIGHT,
+  RPC_CHANNELS.preferences.GET_FRONT_DESK_EXCLUDED_PROJECTS,
+  RPC_CHANNELS.preferences.SET_FRONT_DESK_EXCLUDED_PROJECTS,
+  RPC_CHANNELS.insight.START,
+  RPC_CHANNELS.insight.CANCEL,
+] as const
+
+/** R2 B1: the module-level run registry shared by the RPC handler and the trigger. */
+const sharedInsightRuns = new Map<string, FirstInsightRunHandle>()
+
+export interface FirstRunHandlerDeps {
+  windowManager?: HandlerDeps['windowManager']
+  /** POO-516 V13: runHeadlessCompletion + the session/project lookups. */
+  sessionManager?: HandlerDeps['sessionManager']
+}
+
+const FIRST_RUN_SCOPE_REQUIRED = 'FIRST_RUN_SCOPE_REQUIRED'
+
+/**
+ * POO-516 V2 — first-run SETUP + 首次认识 handlers (LOCAL_ONLY, GUI group).
+ *
+ * Scope discipline mirrors the connectors family: the trusted
+ * account+ProductSpace pair is derived Main-side on EVERY call
+ * (deriveTrustedScopeTriple) and turned into the versioned context key — the
+ * renderer never names the scope. A signed-out local-account window has no
+ * first-run state: reads answer falsy/empty, writes fail closed
+ * (FIRST_RUN_SCOPE_REQUIRED).
+ *
+ * insight:start is a V2 PLACEHOLDER (the engine arrives with V13): it accepts
+ * and reports `{ started: false, unsupported: true }` so an early renderer
+ * call degrades honestly instead of hanging; insight:cancel answers
+ * `{ cancelled: false }` for the same reason. V13 keeps the channels and the
+ * scope discipline, replacing only the bodies.
+ */
+export function registerFirstRunHandlers(server: RpcServer, deps: FirstRunHandlerDeps = {}): void {
+  const contextKey = async (webContentsId: number | null | undefined): Promise<string | null> => {
+    const triple = await deriveTrustedScopeTriple(webContentsId, deps.windowManager)
+    if (!triple) return null
+    return createProductSpaceContextKey(triple.accountId, triple.productSpaceId)
+  }
+
+  server.handle(RPC_CHANNELS.preferences.SHOULD_SHOW_SETUP, async (ctx) => {
+    const key = await contextKey(ctx.webContentsId)
+    if (!key) return false
+    return shouldShowFirstRunSetup(key)
+  })
+
+  server.handle(RPC_CHANNELS.preferences.DISMISS_SETUP, async (ctx) => {
+    const key = await contextKey(ctx.webContentsId)
+    if (!key) throw new Error(FIRST_RUN_SCOPE_REQUIRED)
+    dismissFirstRunSetup(key)
+    return { success: true }
+  })
+
+  server.handle(RPC_CHANNELS.preferences.GET_USER_NOTE_ENTRIES, async (ctx) => {
+    const key = await contextKey(ctx.webContentsId)
+    if (!key) return []
+    return getUserNoteEntries(key)
+  })
+
+  server.handle(RPC_CHANNELS.preferences.UPSERT_USER_NOTE_ENTRY, async (ctx, rawEntry: unknown) => {
+    const key = await contextKey(ctx.webContentsId)
+    if (!key) throw new Error(FIRST_RUN_SCOPE_REQUIRED)
+    if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) {
+      throw new Error('FIRST_RUN_NOTE_INVALID')
+    }
+    const entry = rawEntry as {
+      id?: unknown
+      text?: unknown
+      source?: unknown
+      updatedAt?: unknown
+      origin?: unknown
+    }
+    if (typeof entry.id !== 'string' || typeof entry.text !== 'string'
+      || (entry.source !== 'insight' && entry.source !== 'user')
+      || typeof entry.updatedAt !== 'number' || !Number.isFinite(entry.updatedAt)) {
+      throw new Error('FIRST_RUN_NOTE_INVALID')
+    }
+    return upsertUserNoteEntry(key, {
+      id: entry.id,
+      text: entry.text,
+      source: entry.source,
+      updatedAt: entry.updatedAt,
+      ...(typeof entry.origin === 'string' ? { origin: entry.origin } : {}),
+    })
+  })
+
+  server.handle(RPC_CHANNELS.preferences.DELETE_USER_NOTE_ENTRY, async (ctx, rawId: unknown) => {
+    const key = await contextKey(ctx.webContentsId)
+    if (!key) throw new Error(FIRST_RUN_SCOPE_REQUIRED)
+    if (typeof rawId !== 'string' || rawId.length === 0) {
+      throw new Error('FIRST_RUN_NOTE_INVALID')
+    }
+    return deleteUserNoteEntry(key, rawId)
+  })
+
+  server.handle(RPC_CHANNELS.preferences.GET_FIRST_RUN_SUGGESTIONS, async (ctx) => {
+    const key = await contextKey(ctx.webContentsId)
+    if (!key) return []
+    return getFirstRunSuggestions(key)
+  })
+
+  server.handle(RPC_CHANNELS.preferences.DISMISS_FIRST_RUN_SUGGESTION, async (ctx, rawId: unknown) => {
+    const key = await contextKey(ctx.webContentsId)
+    if (!key) throw new Error(FIRST_RUN_SCOPE_REQUIRED)
+    if (typeof rawId !== 'string' || rawId.length === 0) {
+      throw new Error('FIRST_RUN_SUGGESTION_INVALID')
+    }
+    return dismissFirstRunSuggestion(key, rawId)
+  })
+
+  server.handle(RPC_CHANNELS.preferences.GET_FRONT_DESK_EXCLUDED_PROJECTS, async (ctx) => {
+    const key = await contextKey(ctx.webContentsId)
+    if (!key) return []
+    return getFrontDeskExcludedProjects(key)
+  })
+
+  server.handle(RPC_CHANNELS.preferences.SET_FRONT_DESK_EXCLUDED_PROJECTS, async (ctx, rawIds: unknown) => {
+    const key = await contextKey(ctx.webContentsId)
+    if (!key) throw new Error(FIRST_RUN_SCOPE_REQUIRED)
+    if (!Array.isArray(rawIds) || rawIds.some(id => typeof id !== 'string')) {
+      throw new Error('FIRST_RUN_EXCLUDED_PROJECTS_INVALID')
+    }
+    return setFrontDeskExcludedProjects(key, rawIds)
+  })
+
+  // POO-516 V13/R2 B1: the REAL insight engine. The scope proof arrives (the
+  // run is space-scoped); the run registry is module-level (shared with the
+  // connectors' connect-success trigger).
+  server.handle(RPC_CHANNELS.insight.START, async (ctx): Promise<FirstInsightStartResult> => {
+    const sm = deps.sessionManager
+    if (!sm) return { started: false, unsupported: true }
+    const triple = await deriveTrustedScopeTriple(ctx.webContentsId, deps.windowManager)
+    if (!triple) return { started: false }
+    const started = maybeStartFirstInsightRun({
+      server,
+      sessionManager: sm,
+      triple,
+      runs: sharedInsightRuns,
+    })
+    return { started }
+  })
+
+  server.handle(RPC_CHANNELS.preferences.DISMISS_INSIGHT, async (ctx, deletedIds: unknown) => {
+    const triple = await deriveTrustedScopeTriple(ctx.webContentsId, deps.windowManager)
+    if (!triple) throw new Error('FIRST_RUN_SCOPE_REQUIRED')
+    const key = createProductSpaceContextKey(triple.accountId, triple.productSpaceId)
+    const ids = Array.isArray(deletedIds) ? deletedIds.filter((id): id is string => typeof id === 'string') : []
+    dismissInsight(key, ids)
+    return { ok: true }
+  })
+
+  server.handle(RPC_CHANNELS.insight.CANCEL, async (ctx): Promise<FirstInsightCancelResult> => {
+    const triple = await deriveTrustedScopeTriple(ctx.webContentsId, deps.windowManager)
+    if (!triple) return { cancelled: false }
+    const key = createProductSpaceContextKey(triple.accountId, triple.productSpaceId)
+    const run = sharedInsightRuns.get(key)
+    if (!run) return { cancelled: false }
+    run.cancel()
+    return { cancelled: true }
+  })
+
+  // V13: the handler needs the server for progress pushes — expose it for
+  // the "以后连上再补" trigger in connectors.ts (same registration closure).
+  void (server as RpcServer & { __firstRunServerMarker?: boolean })
+}
+
+/**
+ * POO-516 R2 B1 — the "以后连上再补" trigger, shared by the insight:start RPC
+ * and the connectors' connect-success path. Starts the first-insight run for
+ * the scope when: not already running for this space AND the per-space run
+ * budget (每空间 2 次) has room. ALL other state (insightDoneAt / 删掉不补 /
+ * empty-run skipping) lives in the engine. Fire-and-forget safe: returns
+ * whether a run actually started; progress rides the same push channel.
+ */
+export function maybeStartFirstInsightRun(input: {
+  server: RpcServer
+  sessionManager: HandlerDeps['sessionManager']
+  triple: Omit<TrustedScopeTriple, 'workspaceId'> & { workspaceId?: string }
+  runs?: Map<string, FirstInsightRunHandle>
+}): boolean {
+  const sm = input.sessionManager
+  if (!sm) return false
+  const triple = input.triple
+  const key = createProductSpaceContextKey(triple.accountId, triple.productSpaceId)
+  const insightRuns = input.runs ?? sharedInsightRuns
+  // Already running for this space → dedupe (节流避免并发).
+  if (insightRuns.has(key)) return false
+  // 删掉不补 / 每空间 2 次 (the budget counter itself; see the engine's
+  // reserve-on-first-hit for what actually consumes it).
+  if ((getSetupEntry(key).insightRunCount ?? 0) >= FIRST_INSIGHT_MAX_RUNS_PER_SPACE) {
+    return false
+  }
+
+  // The data planes (only CONNECTED sources join the run).
+  const planes = {
+    ...createFeishuConnectorDataPlane(),
+    ...createDingtalkConnectorDataPlane(),
+    ...createWecomConnectorDataPlane(),
+  }
+  const scopeArg = { accountId: triple.accountId, productSpaceId: triple.productSpaceId }
+  const sources = [
+    { id: 'feishu', connected: planes.feishuConnected, search: planes.feishuSearch },
+    { id: 'dingtalk', connected: planes.dingtalkConnected, search: planes.dingtalkSearch },
+    { id: 'wecom', connected: planes.wecomConnected, search: planes.wecomSearch },
+  ]
+    .filter(source => {
+      try { return source.connected(scopeArg) } catch { return false }
+    })
+    .map(source => ({
+      id: source.id,
+      search: async (query: string) => {
+        const result = await source.search({ accountId: triple.accountId, productSpaceId: triple.productSpaceId, query })
+        if (!result.ok) return []
+        return (result.hits ?? []).map(hit => ({
+          title: hit.title ?? '',
+          ...(hit.snippet !== undefined ? { snippet: hit.snippet } : {}),
+        }))
+      },
+    }))
+  // R2 P2 (空跑不烧额度): with NOTHING connected there is nothing to learn —
+  // don't even start (the run would settle 'empty' without consuming the
+  // reserve, but skipping the spawn keeps the log honest too).
+  if (sources.length === 0) return false
+
+  // Representative queries: 最近 3 项目名 + 最近 2 会话标题, fallback 空间名.
+  const representativeQueries = async (): Promise<string[]> => {
+    try {
+      const projects = await listVisibleProjectsForScope(scopeArg)
+      const projectNames = (projects ?? []).slice(0, 3).map(p => p.name)
+      const recentSessions = triple.workspaceId
+        ? sm.getSessions(triple.workspaceId)
+            .filter(s => s.projectId !== null && s.name)
+            .slice(0, 2)
+            .map(s => s.name!)
+        : []
+      const queries = [...projectNames, ...recentSessions]
+      if (queries.length > 0) return queries
+    } catch {
+      // Listing failed → the space-name fallback below.
+    }
+    return [triple.productSpaceId]
+  }
+
+  const handle: FirstInsightRunHandle = startFirstInsightRun({
+    contextKey: key,
+    sources,
+    representativeQueries,
+    // POO-516 修复轮（P1-6）: the REAL candidate projects — the synthesis
+    // prompt lists these ids and the parse strips anything else.
+    candidateProjects: async () => {
+      try {
+        const rows = await listVisibleProjectsForScope(scopeArg)
+        return (rows ?? []).map(row => ({ projectId: row.id, name: row.name }))
+      } catch {
+        return []
+      }
+    },
+    runCompletion: async (prompt) => await sm.runHeadlessCompletion({
+      workspaceRootPath: (sm as unknown as { runtimeWorkspace?: { rootPath: string } }).runtimeWorkspace?.rootPath
+        ?? join(process.cwd(), '.polo-front-desk'),
+      prompt,
+      mini: true,
+      purpose: 'first-insight',
+      // POO-516 修复轮（P1-5b）: the insight calls ride the same scope
+      // billing hooks as the front desk (裁决 1 — admin-managed billed).
+      billingScope: scopeArg,
+    }),
+    getDismissedIds: () => getDismissedInsightIds(key),
+    getRunCount: () => getSetupEntry(key).insightRunCount ?? 0,
+    reserveRun: () => {
+      updateSetupEntry(key, { insightRunCount: (getSetupEntry(key).insightRunCount ?? 0) + 1 })
+    },
+    markInsightDone: () => {
+      updateSetupEntry(key, { insightDoneAt: Date.now() })
+    },
+    readNotes: () => getUserNoteEntries(key),
+    writeInsightNotes: (insightEntries) => {
+      // 修复轮（P2 replace 语义 + R2 repro c）: REPLACE the insight-sourced
+      // set — stale entries from an earlier run that this run did not
+      // re-produce are REMOVED via the LEDGER-FREE removal: an entry the
+      // ENGINE supersedes is not a USER deletion (ledgering it would make
+      // 删掉不补 permanent for the engine's own past output). The user's
+      // own notes and real deletions are untouched.
+      const newIds = new Set(insightEntries.map(entry => entry.id))
+      for (const entry of getUserNoteEntries(key)) {
+        if (entry.source === 'insight' && !newIds.has(entry.id)) {
+          removeUserNoteEntryNoLedger(key, entry.id)
+        }
+      }
+      for (const entry of insightEntries) {
+        upsertUserNoteEntry(key, entry)
+      }
+    },
+    writeSuggestions: (suggestions) => {
+      setFirstRunSuggestions(key, suggestions)
+    },
+    progress: (p) => {
+      try {
+        if (triple.workspaceId !== undefined) {
+          pushTyped(input.server, RPC_CHANNELS.insight.PROGRESS, { to: 'workspace', workspaceId: triple.workspaceId }, p)
+        }
+      } catch {
+        // The renderer may have closed; the run continues.
+      }
+    },
+  })
+  insightRuns.set(key, handle)
+  void handle.done.finally(() => { insightRuns.delete(key) })
+  return true
+}
+

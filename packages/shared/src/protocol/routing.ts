@@ -683,6 +683,25 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   RPC_CHANNELS.preferences.UPDATE_ORGANIZATION_CONTEXT_STORAGE,
   RPC_CHANNELS.preferences.GET_PRODUCT_SPACE_CONTEXT_STORAGE,
   RPC_CHANNELS.preferences.UPDATE_PRODUCT_SPACE_CONTEXT_STORAGE,
+  // POO-516 V2: first-run SETUP + 首次认识 state — every key lives in THIS
+  // device's preferences.json keyed by the account × space context key, and
+  // the insight engine runs in the local main process (V13), so the whole
+  // family stays LOCAL_ONLY like the rest of the preferences block.
+  RPC_CHANNELS.preferences.SHOULD_SHOW_SETUP,
+  RPC_CHANNELS.preferences.DISMISS_SETUP,
+  RPC_CHANNELS.preferences.DISMISS_INSIGHT,
+  RPC_CHANNELS.preferences.GET_USER_NOTE_ENTRIES,
+  RPC_CHANNELS.preferences.UPSERT_USER_NOTE_ENTRY,
+  RPC_CHANNELS.preferences.DELETE_USER_NOTE_ENTRY,
+  RPC_CHANNELS.preferences.GET_FIRST_RUN_SUGGESTIONS,
+  RPC_CHANNELS.preferences.DISMISS_FIRST_RUN_SUGGESTION,
+  RPC_CHANNELS.preferences.GET_FRONT_DESK_EXCLUDED_PROJECTS,
+  RPC_CHANNELS.preferences.SET_FRONT_DESK_EXCLUDED_PROJECTS,
+  // POO-516 V2: insight:start/cancel drive the LOCAL main-process engine and
+  // insight:progress is its main → renderer push; neither is workspace-routable.
+  RPC_CHANNELS.insight.START,
+  RPC_CHANNELS.insight.CANCEL,
+  RPC_CHANNELS.insight.PROGRESS,
 
   // productSpace — device-local space selection state and the local runtime
   // execution gate (active executions live on the local session runtime)
@@ -1025,6 +1044,11 @@ export const REMOTE_ELIGIBLE_CHANNELS = new Set<string>([
   RPC_CHANNELS.messaging.DISMISS_PENDING_SENDER,
   RPC_CHANNELS.messaging.ALLOW_PENDING_SENDER,
   RPC_CHANNELS.messaging.SET_BINDING_ACCESS,
+  // POO-514 V2: the session-menu pin trio — bindings live in the workspace's
+  // messaging dir on the server that owns it, same routing family as UNBIND.
+  RPC_CHANNELS.messaging.PIN_CONNECTOR_CHANNEL,
+  RPC_CHANNELS.messaging.UNPIN_CONNECTOR_CHANNEL,
+  RPC_CHANNELS.messaging.LIST_CONNECTOR_PINS,
 ])
 
 // ---------------------------------------------------------------------------

@@ -75,6 +75,9 @@ export type WecomConnectFailure =
   | 'timeout'
   | 'auth_failed'
   | 'network_error'
+  // POO-516 V11: the channel-level terminal states (分类常量 U0 可校准).
+  | 'permission_denied'
+  | 'kicked'
 
 export type WecomConnectOutcome =
   | { outcome: 'connected'; durationMs: number }
@@ -86,6 +89,17 @@ export interface WecomConnectHooks {
   onAuthenticated?: () => void
   /** Fired when a previously-authenticated connection drops for good. */
   onDisconnected?: (reason: string) => void
+  /**
+   * POO-516 V10: every deduped inbound callback (single-chat text/image/
+   * voice). The orchestrator wires the front desk here (V11); hook errors
+   * never kill the consumer loop.
+   */
+  onInbound?: (message: WecomInboundMessage) => void
+  /**
+   * POO-516 V10: the callback ACK. DEFAULT NO-OP (wecomAckNoop) — replaced
+   * by the orchestrator when the live channel needs a reply.
+   */
+  onAck?: (message: WecomInboundMessage) => void
 }
 
 // ---------------------------------------------------------------------------
@@ -138,6 +152,29 @@ export interface WecomConnectSession {
   done: Promise<WecomConnectOutcome>
   /** Idempotent; closes the socket and resolves with 'cancelled'. */
   cancel(): void
+  /**
+   * POO-516 V10: send ONE text reply over the SAME socket and wait for the
+   * req_id-matched answer. The response blob is the inbound callback's
+   * body.response echoed VERBATIM (回复帧初值). ok=false on timeout / send
+   * failure / a non-zero errcode — the orchestrator decides what to tell
+   * the user, the driver never fabricates delivery.
+   *
+   * NAME NOTE: this operation is the plan's respondText; the method is
+   * named `sendWecomResponse` because bun 1.3.14's JSC breaks DOT-CALLS on
+   * any member named `respondText` on class instances ('session.responseText
+   * is undefined' while the property read says function — reproduced in a
+   * minimal standalone file; the rename is the only safe spelling until the
+   * bun bug is fixed).
+   */
+  sendWecomResponse(text: string, response: unknown): Promise<WecomRespondResult>
+}
+
+export interface WecomRespondResult {
+  ok: boolean
+  /** 'timeout' | 'send_failed' | 'closed' when not ok. */
+  error?: 'timeout' | 'send_failed' | 'closed'
+  /** The platform's errmsg on a non-zero errcode answer. */
+  errmsg?: string
 }
 
 /** Official long-connection endpoint (docs path/101463). */
@@ -174,6 +211,8 @@ export interface WecomDriverOptions {
   heartbeatIntervalMs?: number
   /** Live-drop reconnect delay (production: WECOM_RECONNECT_DELAY_MS). */
   reconnectDelayMs?: number
+  /** respondText's req_id answer budget (production: WECOM_RESPOND_TIMEOUT_MS). */
+  respondTimeoutMs?: number
   /** Injectable HTTP fetch for the ai/qc pairing endpoints (tests). */
   fetchImpl?: WecomFetchLike
   now?: () => number
@@ -247,6 +286,220 @@ export function isWecomAuthRejected(frame: WecomFrame | null): boolean {
     && frame.reqId.startsWith(WECOM_SUBSCRIBE_CMD)
     && frame.errcode !== undefined
     && frame.errcode !== 0
+}
+
+// ---------------------------------------------------------------------------
+// POO-516 V10 — inbound callbacks (aibot_msg_callback), the respond frame,
+// the close/rejection classification and the msgid dedupe.
+//
+// 帧初值 (U0 钉定前): the respond frame follows the plan's U0-pinned initial
+// value VERBATIM ({cmd:'aibot_respond_msg', headers:{req_id},
+// body:{msg_type:'text', text, response:<原样回填回调 body.response>}}); the
+// inbound shape follows the official callback frame (body.msg_type /
+// body.text.content / body.from.userid / body.msgid / body.chattype /
+// body.response). The field-level calibration against live frames is the
+// acceptance-phase U0 task — every shape constant lives HERE so calibration
+// never touches call sites.
+// ---------------------------------------------------------------------------
+
+/** The reply command (official aibot_respond_msg; plan's U0-pinned 帧初值). */
+export const WECOM_RESPOND_CMD = 'aibot_respond_msg'
+/** The callback command carrying inbound messages. */
+export const WECOM_CALLBACK_CMD = 'aibot_msg_callback'
+/** How long respondText waits for the req_id-matched answer. */
+export const WECOM_RESPOND_TIMEOUT_MS = 10_000
+/** Bounded msgid dedupe window (in-memory; a restart resets it). */
+export const WECOM_MSGID_DEDUPE_MAX = 512
+
+/** Media frames map to plain-text placeholders (入站媒体转占位，不下载). */
+export const WECOM_MEDIA_PLACEHOLDERS = { image: '[图片]', voice: '[语音]' } as const
+
+export type WecomInboundKind = 'text' | 'image' | 'voice'
+
+export interface WecomInboundMessage {
+  /** The platform msgid (dedupe key). */
+  msgid: string
+  /** from.userid — the ENCRYPTED string the platform sends, verbatim. */
+  userId: string
+  /** Text content, or the [图片]/[语音] placeholder for media frames. */
+  text: string
+  kind: WecomInboundKind
+  /** 'single' (p2p) only — group frames are dropped upstream. */
+  chattype: string
+  /**
+   * POO-516 修复轮（P1-8）: the QUOTED message's text when the user replied
+   * by quoting one of the bot's messages — the gateway's quotedText prefix
+   * lookup resolves the quoted session from it. Lenient: absent whenever
+   * the frame carries no recognizable quote. NOTE (V0 真机钉定): the exact
+   * WeCom quote field is still awaiting the real-frame capture (plan
+   * 「企微帧全字段」); the parse probes the candidate shapes leniently and
+   * a real capture only ever narrows this.
+   */
+  quotedText?: string
+  /**
+   * The callback body's response blob, VERBATIM — the reply frame must echo
+   * it (回复帧 body.response=<原样回填回调 body.response>).
+   */
+  response: unknown
+  /** The whole callback body (never re-parsed downstream). */
+  raw: Record<string, unknown>
+}
+
+/**
+ * Map ONE aibot_msg_callback frame to an inbound message. Returns null for
+ * everything the channel must drop silently (POO-516 WCOM 边界):
+ *  - non-callback cmds / unparseable bodies;
+ *  - GROUP frames (chattype !== 'single') — 群聊丢;
+ *  - message types other than text/image/voice — 未知类型丢.
+ * Text passes verbatim; media becomes [图片]/[语音]; from.userid (the
+ * encrypted string) passes through EXACTLY as sent.
+ */
+export function parseWecomInbound(frame: WecomFrame | null): WecomInboundMessage | null {
+  if (!frame || frame.cmd !== WECOM_CALLBACK_CMD) return null
+  const body = frame.body
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return null
+  const raw = body as Record<string, unknown>
+  const msgid = typeof raw['msgid'] === 'string' ? raw['msgid'] : ''
+  if (!msgid) return null
+  const chattype = typeof raw['chattype'] === 'string' ? raw['chattype'] : ''
+  if (chattype !== 'single') return null
+  const from = raw['from'] && typeof raw['from'] === 'object' && !Array.isArray(raw['from'])
+    ? raw['from'] as Record<string, unknown>
+    : undefined
+  const userId = typeof from?.['userid'] === 'string' ? from['userid'] : ''
+  if (!userId) return null
+  const msgType = typeof raw['msg_type'] === 'string' ? raw['msg_type'] : ''
+  let text = ''
+  let kind: WecomInboundKind
+  if (msgType === 'text') {
+    const textBody = raw['text'] && typeof raw['text'] === 'object' && !Array.isArray(raw['text'])
+      ? raw['text'] as Record<string, unknown>
+      : undefined
+    text = typeof textBody?.['content'] === 'string' ? textBody['content'] : ''
+    if (!text.trim()) return null
+    kind = 'text'
+  } else if (msgType === 'image') {
+    text = WECOM_MEDIA_PLACEHOLDERS.image
+    kind = 'image'
+  } else if (msgType === 'voice') {
+    text = WECOM_MEDIA_PLACEHOLDERS.voice
+    kind = 'voice'
+  } else {
+    // 未知类型丢 (video/file/link/…).
+    return null
+  }
+  // POO-516 修复轮（P1-8）: the quote-replied message's text, leniently
+  // probed across the candidate WeCom quote shapes (V0 真机钉定 pending).
+  // Anything missing/mistyped yields undefined — no quote, never a fabricated
+  // string (the gateway's prefix lookup demands an exact head match anyway).
+  const quotedText = parseWecomQuotedText(raw)
+  return {
+    msgid,
+    userId,
+    text,
+    kind,
+    chattype,
+    ...(quotedText !== undefined ? { quotedText } : {}),
+    response: raw['response'],
+    raw,
+  }
+}
+
+/**
+ * Lenient WeCom quote-text extraction (P1-8): probes `text.quoted_content`,
+ * then a sibling `quote`/`quoted_msg` object's `content`/`text` string field.
+ * The first non-empty trimmed string wins; every probe is typed before use.
+ */
+function parseWecomQuotedText(raw: Record<string, unknown>): string | undefined {
+  const textBody = raw['text']
+  if (textBody && typeof textBody === 'object' && !Array.isArray(textBody)) {
+    const quoted = (textBody as Record<string, unknown>)['quoted_content']
+    if (typeof quoted === 'string' && quoted.trim()) return quoted.trim()
+  }
+  for (const key of ['quote', 'quoted_msg'] as const) {
+    const container = raw[key]
+    if (!container || typeof container !== 'object' || Array.isArray(container)) continue
+    const record = container as Record<string, unknown>
+    for (const field of ['content', 'text'] as const) {
+      const value = record[field]
+      if (typeof value === 'string' && value.trim()) return value.trim()
+    }
+  }
+  return undefined
+}
+
+/**
+ * Bounded in-memory msgid dedupe (按 msgid 去重): the first admission of an
+ * id wins; retransmissions of the same id (the platform's at-least-once
+ * delivery) drop. FIFO-bounded — a restart resets the window.
+ */
+export class WecomMsgidDeduper {
+  private readonly seen = new Set<string>()
+  admit(msgid: string): boolean {
+    if (!msgid) return false
+    if (this.seen.has(msgid)) return false
+    this.seen.add(msgid)
+    if (this.seen.size > WECOM_MSGID_DEDUPE_MAX) {
+      // FIFO eviction: drop the OLDEST id (the Set iterates insertion order).
+      const oldest = this.seen.values().next().value
+      if (oldest !== undefined) this.seen.delete(oldest)
+    }
+    return true
+  }
+  reset(): void {
+    this.seen.clear()
+  }
+}
+
+/**
+ * The reply frame (plan U0 帧初值 VERBATIM):
+ * {cmd:'aibot_respond_msg', headers:{req_id}, body:{msg_type:'text', text,
+ * response:<原样回填回调 body.response>}}.
+ */
+export function buildWecomRespondFrame(reqId: string, text: string, response: unknown): string {
+  return JSON.stringify({
+    cmd: WECOM_RESPOND_CMD,
+    headers: { req_id: reqId },
+    body: { msg_type: 'text', text, response },
+  })
+}
+
+/** The terminal channel-exit classes the rest of the stack understands. */
+export type WecomChannelExitClass = 'kicked' | 'permission_denied' | 'transient'
+
+/**
+ * Close-code classification (POO-495: 互踢 vs 瞬断). The robot allows ONE
+ * platform-wide connection; the calibration of the real kick close codes is
+ * the acceptance-phase U0 task — the code sets below are the U0-calibratable
+ * constants and nothing else keys on raw codes.
+ */
+export const WECOM_CLOSE_KICKED_CODES = new Set<number>([4000, 4001])
+
+export function classifyWecomChannelClose(code: number): WecomChannelExitClass {
+  if (WECOM_CLOSE_KICKED_CODES.has(code)) return 'kicked'
+  return 'transient'
+}
+
+/**
+ * Subscribe-rejection errcode classification. 48001 = WeCom's documented
+ * api-unauthorized (the admin never enabled the smart-robot permission);
+ * invalid/expired credentials are auth failures; everything else is treated
+ * as transient so a stale provisional code can never hard-fail a channel.
+ */
+export const WECOM_SUBSCRIBE_PERMISSION_DENIED_ERRCODES = new Set<number>([48001])
+
+export function classifyWecomSubscribeRejection(errcode: number): WecomChannelExitClass {
+  if (WECOM_SUBSCRIBE_PERMISSION_DENIED_ERRCODES.has(errcode)) return 'permission_denied'
+  return 'transient'
+}
+
+/**
+ * ACK — the platform's callback acknowledgment. DEFAULT NO-OP (空操作钩子):
+ * the orchestrator (V11) replaces it when the live channel needs a reply;
+ * until then acknowledging does nothing and MUST NOT throw.
+ */
+export function wecomAckNoop(): void {
+  // Intentionally empty — see the hook contract on WecomConnectHooks.
 }
 
 let wecomReqIdCounter = 0
@@ -472,6 +725,13 @@ class WecomConnectSessionImpl {
   private authTimer: ReturnType<typeof setTimeout> | null = null
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private finishListeners: Array<() => void> = []
+  // POO-516 V10: the bounded msgid dedupe and the respond waiters — the
+  // consumer loop routes callbacks through the dedupe and the hooks; every
+  // sent reply waits here for its req_id-matched answer.
+  private readonly inboundDedupe = new WecomMsgidDeduper()
+  private readonly respondWaiters = new Map<string, (result: WecomRespondResult) => void>()
+  /** The last transport close code — the kick classification's input (V11). */
+  private lastCloseCode = 0
   private readonly cleanup: () => void
   private readonly parent: WecomConnectorDriver
   readonly done: Promise<WecomConnectOutcome>
@@ -513,7 +773,7 @@ class WecomConnectSessionImpl {
    */
   private async openAndAuthenticate(reconnectAttempt: boolean): Promise<void> {
     const startedAt = this.parent.options.now?.() ?? Date.now()
-    const settleFailed = (reason: 'timeout' | 'network_error', message?: string): void => {
+    const settleFailed = (reason: 'timeout' | 'network_error' | 'kicked', message?: string): void => {
       if (reconnectAttempt && this.connectedOnce) {
         this.scheduleReconnect()
         return
@@ -563,7 +823,14 @@ class WecomConnectSessionImpl {
     })
 
     socket.onMessage((data) => {
-      if (this._finished || settledAuth) return
+      if (this._finished) return
+      if (settledAuth) {
+        // POO-516 V10: the connected-phase consumer loop — respond answers,
+        // inbound callbacks, everything else ignored. A broken hook must not
+        // kill the loop.
+        this.handleConnectedFrame(parseWecomFrame(data))
+        return
+      }
       const frame = parseWecomFrame(data)
       if (isWecomAuthAccepted(frame)) {
         settledAuth = true
@@ -582,9 +849,26 @@ class WecomConnectSessionImpl {
       if (isWecomAuthRejected(frame)) {
         settledAuth = true
         clearAuthTimer()
+        // POO-516 V11: the subscribe rejection is CLASSIFIED — the admin
+        // never enabling the smart-robot permission surfaces as
+        // permission_denied (卡回+人话提示), anything else stays auth_failed.
+        const classified = classifyWecomSubscribeRejection(frame?.errcode ?? -1)
+        const reason = classified === 'permission_denied' ? 'permission_denied' : 'auth_failed'
+        if (this.connectedOnce && reconnectAttempt) {
+          // A reconnect auth rejection is FINAL (互踢的重连被拒 half): the
+          // connected verdict already went out — the orchestrator learns via
+          // onDisconnected, the slot releases quietly.
+          try {
+            this.hooks.onDisconnected?.(reason)
+          } catch {
+            // A broken hook must not fail the teardown.
+          }
+          this.finishSessionQuietly()
+          return
+        }
         this.finish({
           outcome: 'failed',
-          reason: 'auth_failed',
+          reason,
           ...(frame?.errmsg ? { message: frame.errmsg } : {}),
           durationMs: (this.parent.options.now?.() ?? Date.now()) - startedAt,
         })
@@ -601,13 +885,30 @@ class WecomConnectSessionImpl {
       // Post-connect errors surface through onClose's reconnect path.
     })
 
-    socket.onClose(() => {
+    socket.onClose((code) => {
+      this.lastCloseCode = code
       clearAuthTimer()
       this.stopHeartbeat()
+      // POO-516 V10: outstanding respondText waiters must not hang until
+      // their timeout — the channel is gone, answer 'closed' now.
+      this.resolveRespondersClosed()
       if (this._finished) return
+      // POO-516 V11: a KICKED close (the robot connected elsewhere — 互踢)
+      // never reconnects: the orchestrator is told IMMEDIATELY (卡回+人话
+      // 提示), the first-connect verdict settles 'kicked'.
+      const closeClass = classifyWecomChannelClose(this.lastCloseCode)
       if (!settledAuth) {
         settledAuth = true
-        settleFailed('network_error')
+        settleFailed(closeClass === 'kicked' ? 'kicked' : 'network_error')
+        return
+      }
+      if (closeClass === 'kicked') {
+        try {
+          this.hooks.onDisconnected?.('kicked')
+        } catch {
+          // A broken hook must not fail the teardown.
+        }
+        this.finishSessionQuietly()
         return
       }
       // A LIVE connection dropped. The robot allows one connection platform
@@ -615,6 +916,83 @@ class WecomConnectSessionImpl {
       // telling the handler the session is gone for good.
       this.scheduleReconnect()
     })
+  }
+
+  /**
+   * POO-516 V10: the connected-phase frame router. Answer frames resolve
+   * their waiting respondText; aibot_msg_callback frames go through the
+   * msgid dedupe into hooks.onInbound + the ACK no-op; everything else
+   * (heartbeat echoes, unknown cmds) is ignored.
+   */
+  private handleConnectedFrame(frame: WecomFrame | null): void {
+    if (!frame) return
+    // 1) Respond answers: no cmd + a req_id we are waiting on.
+    if (!frame.cmd && frame.reqId !== undefined) {
+      const waiter = this.respondWaiters.get(frame.reqId)
+      if (waiter) {
+        this.respondWaiters.delete(frame.reqId)
+        waiter(frame.errcode === 0
+          ? { ok: true }
+          : { ok: false, error: 'send_failed', errmsg: frame.errmsg })
+        return
+      }
+    }
+    // 2) Inbound callbacks: dedupe → hooks (onInbound + ACK no-op).
+    if (frame.cmd === WECOM_CALLBACK_CMD) {
+      const message = parseWecomInbound(frame)
+      if (!message || !this.inboundDedupe.admit(message.msgid)) return
+      try {
+        this.hooks.onInbound?.(message)
+      } catch {
+        // A broken orchestrator must not kill the consumer loop.
+      }
+      try {
+        ;(this.hooks.onAck ?? wecomAckNoop)(message)
+      } catch {
+        // The ACK is best-effort by contract.
+      }
+    }
+  }
+
+  /** The channel died — every waiting reply resolves 'closed' immediately. */
+  private resolveRespondersClosed(): void {
+    const waiters = [...this.respondWaiters.values()]
+    this.respondWaiters.clear()
+    for (const waiter of waiters) {
+      try {
+        waiter({ ok: false, error: 'closed' })
+      } catch {
+        // Internal bookkeeping.
+      }
+    }
+  }
+
+  /** POO-516 V10: see {@link WecomConnectSession.sendWecomResponse}. */
+  async sendWecomResponse(text: string, response: unknown): Promise<WecomRespondResult> {
+    if (this._finished || !this.socket) return { ok: false, error: 'closed' }
+    const reqId = buildWecomReqId(WECOM_RESPOND_CMD)
+    const timeoutMs = this.parent.options.respondTimeoutMs ?? WECOM_RESPOND_TIMEOUT_MS
+    const result = await new Promise<WecomRespondResult>((resolve) => {
+      const timer = setTimeout(() => {
+        this.respondWaiters.delete(reqId)
+        resolve({ ok: false, error: 'timeout' })
+      }, timeoutMs)
+      timer.unref?.()
+      this.respondWaiters.set(reqId, (answer) => {
+        clearTimeout(timer)
+        resolve(answer)
+      })
+      try {
+        this.socket?.send(buildWecomRespondFrame(reqId, text, response))
+      } catch {
+        // The wait above resolves via the close path… but the close handler
+        // does not resolve responders — clean up directly here.
+        clearTimeout(timer)
+        this.respondWaiters.delete(reqId)
+        resolve({ ok: false, error: 'send_failed' })
+      }
+    })
+    return result
   }
 
   private scheduleReconnect(): void {
@@ -687,6 +1065,7 @@ class WecomConnectSessionImpl {
     if (this._finished) return
     this._finished = true
     this.stopHeartbeat()
+    this.resolveRespondersClosed()
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer)
       this.reconnectTimer = null

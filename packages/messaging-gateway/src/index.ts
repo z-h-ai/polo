@@ -59,6 +59,8 @@ export type {
   MessagingPlatformRuntimeState,
   ConnectorChannelDeps,
   ConnectorMessagingCopy,
+  FrontDeskRouteContext,
+  FrontDeskRouteDecision,
 } from './types'
 
 export {

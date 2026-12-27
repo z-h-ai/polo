@@ -111,9 +111,19 @@ export type DingtalkConnectFailureReason =
 /**
  * POO-486 U3: how the WeCom robot long-connection attempt can end without
  * 'connected'. `auth_failed` = the BotID/Secret handshake was refused,
- * `network_error` = the WebSocket channel never came up.
+ * `network_error` = the WebSocket channel never came up. POO-495 adds two
+ * channel-level terminal states: `permission_denied` = the org admin never
+ * enabled the 智能机器人 long-connection permission (the subscribe was
+ * rejected), `kicked` = the robot connected to ANOTHER Polo and this
+ * channel was kicked (互踢).
  */
-export type WecomConnectFailureReason = 'user_cancelled' | 'timeout' | 'auth_failed' | 'network_error'
+export type WecomConnectFailureReason =
+  | 'user_cancelled'
+  | 'timeout'
+  | 'auth_failed'
+  | 'network_error'
+  | 'permission_denied'
+  | 'kicked'
 
 /**
  * POO-512/513: how the MESSAGING channel riding a connection can fail the

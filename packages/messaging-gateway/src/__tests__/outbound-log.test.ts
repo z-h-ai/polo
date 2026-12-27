@@ -106,3 +106,53 @@ describe('OutboundLog', () => {
     expect(fresh.list('wechat')).toHaveLength(0)
   })
 })
+
+// ---------------------------------------------------------------------------
+// POO-495/514 V1 — findByTextPrefix (quote-by-text compat)
+// ---------------------------------------------------------------------------
+
+describe('OutboundLog — findByTextPrefix (POO-495/514 V1)', () => {
+  it('resolves a reply by quoted text prefix, newest match wins', () => {
+    const log = new OutboundLog(dir)
+    log.record({ ...entry('wechat', 'srv-1', 'sess-A'), textPrefix: '先看这份周报的结论' })
+    log.record({ ...entry('wechat', 'srv-2', 'sess-B'), textPrefix: '把部署清单发我' })
+
+    // The WeCom reply frame carries the quoted text verbatim (often longer
+    // than the archived prefix) → prefix match on the quoted text.
+    expect(log.findByTextPrefix('wechat', '先看这份周报的结论：本周上线两件事')?.sessionId).toBe('sess-A')
+    expect(log.findByTextPrefix('wechat', '把部署清单发我，谢谢')?.sessionId).toBe('sess-B')
+  })
+
+  it('returns the newest matching entry when several prefixes fit', () => {
+    const log = new OutboundLog(dir)
+    log.record({ ...entry('wechat', 'srv-old', 'sess-old'), textPrefix: '好' })
+    log.record({ ...entry('wechat', 'srv-new', 'sess-new'), textPrefix: '好的' })
+    expect(log.findByTextPrefix('wechat', '好的，收到')?.sessionId).toBe('sess-new')
+  })
+
+  it('old entries without textPrefix never match (pre-field compat)', () => {
+    const log = new OutboundLog(dir)
+    // A pre-V1 archive row: messageId+sessionId only.
+    log.record(entry('wechat', 'srv-old', 'sess-old'))
+    expect(log.findByTextPrefix('wechat', '先看这份周报的结论')).toBeNull()
+    // …and it keeps coexisting with new prefixed entries.
+    log.record({ ...entry('wechat', 'srv-new', 'sess-new'), textPrefix: '先看这份周报' })
+    expect(log.findByTextPrefix('wechat', '先看这份周报的结论')?.sessionId).toBe('sess-new')
+  })
+
+  it('is safe on empty queries, unknown platforms, and non-matching text', () => {
+    const log = new OutboundLog(dir)
+    log.record({ ...entry('lark', 'om-1', 'sess-L'), textPrefix: '飞书里的前缀' })
+    expect(log.findByTextPrefix('wechat', '飞书里的前缀')).toBeNull()
+    expect(log.findByTextPrefix('lark', '完全不相干的文本')).toBeNull()
+    expect(log.findByTextPrefix('lark', '')).toBeNull()
+  })
+
+  it('textPrefix round-trips through outbound-messages.json', () => {
+    const first = new OutboundLog(dir)
+    first.record({ ...entry('wechat', 'srv-1', 'sess-A'), textPrefix: '回看上次的结论' })
+
+    const second = new OutboundLog(dir)
+    expect(second.findByTextPrefix('wechat', '回看上次的结论和数字')?.sessionId).toBe('sess-A')
+  })
+})

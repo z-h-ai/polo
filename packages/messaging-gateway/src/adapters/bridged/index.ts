@@ -48,20 +48,20 @@ export interface BridgedAdapterOptions {
    * by the next event), mirroring every other adapter.
    */
   sendText: (channelId: string, text: string) => Promise<{ messageId: string }>
+  /**
+   * POO-495/514 V1: declare `capabilities.outboundLinks` — the host's bridge
+   * renders embedded links (the outbound source line stays clickable). Only
+   * `true` sets the flag; the default stays link-less (absent = false), so
+   * existing hosts keep their old capability surface.
+   */
+  outboundLinks?: boolean
   /** Optional logger. */
   logger?: MessagingLogger
 }
 
 export class BridgedAdapter implements PlatformAdapter {
   readonly platform: PlatformType
-  readonly capabilities: AdapterCapabilities = {
-    messageEditing: false,
-    inlineButtons: false,
-    maxButtons: 0,
-    maxMessageLength: 4000,
-    markdown: 'whatsapp',
-    webhookSupport: false,
-  }
+  readonly capabilities: AdapterCapabilities
 
   private readonly deliver: (channelId: string, text: string) => Promise<{ messageId: string }>
   private readonly log: MessagingLogger
@@ -80,6 +80,15 @@ export class BridgedAdapter implements PlatformAdapter {
     if (!options.platform) throw new Error('BridgedAdapter: platform is required')
     if (typeof options.sendText !== 'function') throw new Error('BridgedAdapter: sendText delegate is required')
     this.platform = options.platform
+    this.capabilities = {
+      messageEditing: false,
+      inlineButtons: false,
+      maxButtons: 0,
+      maxMessageLength: 4000,
+      markdown: 'whatsapp',
+      webhookSupport: false,
+      ...(options.outboundLinks === true ? { outboundLinks: true } : {}),
+    }
     this.deliver = options.sendText
     this.log = (options.logger ?? NOOP_LOGGER).child({
       component: 'bridged-adapter',

@@ -32,10 +32,19 @@ import type {
 } from '@polo-ai/shared/protocol'
 import type { SessionBundle, DispatchMode } from '@polo-ai/shared/sessions'
 import type { EventSink } from '../transport'
+import type { FrontDeskCoordinator } from '../messaging-front-desk/index.ts'
 
 export interface ISessionManager {
   /** Present only on the execution host; CLI RPC registration fails closed without it. */
   assertCliSessionOwned?(sessionId: string): void
+
+  /**
+   * POO-514 V6: the messaging front desk (the gateway seam's brain), wired
+   * to THIS manager. Optional — hosts without messaging traffic never build
+   * it; the electron gateway adapter (V7) consumes it via
+   * ConnectorChannelDeps.routeWithFrontDesk.
+   */
+  frontDesk?: FrontDeskCoordinator
 
   // ---------------------------------------------------------------------------
   // Lifecycle

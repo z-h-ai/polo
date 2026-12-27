@@ -59,6 +59,13 @@ export const SESSION_PERSISTENT_FIELDS = [
   'createdAt', 'lastUsedAt', 'lastMessageAt',
   // Display
   'name', 'isFlagged', 'sessionStatus', 'labels', 'hidden', 'origin',
+  // POO-514 V4: source tags (feishu/wechat/wecom/dingtalk) whose source
+  // label the user removed from this session — ensureSourceLabel never
+  // re-stamps them (ROUTE-13 手动摘掉后同一会话不再自动补上).
+  'sourceLabelSuppressed',
+  // POO-514 V5: the throttled topic summary (front desk 「接着聊」 copy).
+  // Written by updateTopicSummary (mini); absent on records before POO-514.
+  'topicSummary', 'topicSummaryAt',
   // Edit Popover ownership (scoped pending-question recovery)
   'popoverOwner',
   // Read tracking
@@ -267,6 +274,21 @@ export interface SessionConfig {
   needsKind?: SessionAttentionKind;
   /** POO-467: short summary of what is being waited on. */
   needsSummary?: string;
+  // POO-514 V2 — topic summary + source-label suppression. Declared in V2;
+  // SessionManager writes them with V5 (节流重算) / V4 (来源标签). Absent on
+  // every record written before POO-514 — old sessions keep falling back to
+  // name + preview.
+  /** Latest topic summary of the conversation (front desk 「接着聊」 copy). */
+  topicSummary?: string;
+  /** Epoch millis of the topicSummary above. */
+  topicSummaryAt?: number;
+  /**
+   * POO-514 V4: the SOURCE TAGS (feishu/wechat/wecom/dingtalk) whose source
+   * label the user removed from this session — the front desk never
+   * auto-restamps a suppressed source (ROUTE-13). Not label ids: the preset
+   * id can drift (存量同名升级 keeps a custom id), the tag cannot.
+   */
+  sourceLabelSuppressed?: string[];
   /** Per-session source selection (source slugs) */
   enabledSourceSlugs?: string[];
   /** Working directory for this session (used by agent for bash commands and context) */
@@ -461,6 +483,21 @@ export interface SessionHeader {
   needsKind?: SessionAttentionKind;
   /** POO-467: short summary of what is being waited on. */
   needsSummary?: string;
+  // POO-514 V2 — topic summary + source-label suppression. Declared in V2;
+  // SessionManager writes them with V5 (节流重算) / V4 (来源标签). Absent on
+  // every record written before POO-514 — old sessions keep falling back to
+  // name + preview.
+  /** Latest topic summary of the conversation (front desk 「接着聊」 copy). */
+  topicSummary?: string;
+  /** Epoch millis of the topicSummary above. */
+  topicSummaryAt?: number;
+  /**
+   * POO-514 V4: the SOURCE TAGS (feishu/wechat/wecom/dingtalk) whose source
+   * label the user removed from this session — the front desk never
+   * auto-restamps a suppressed source (ROUTE-13). Not label ids: the preset
+   * id can drift (存量同名升级 keeps a custom id), the tag cannot.
+   */
+  sourceLabelSuppressed?: string[];
   /** Per-session source selection (source slugs) */
   enabledSourceSlugs?: string[];
   /** Working directory for this session (used by agent for bash commands and context) */

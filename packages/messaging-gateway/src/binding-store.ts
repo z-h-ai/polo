@@ -95,6 +95,7 @@ export class BindingStore {
     channelName?: string,
     config?: Partial<ChannelBinding['config']>,
     threadId?: number,
+    pinned?: boolean,
   ): ChannelBinding {
     // One channel → one session: evict any existing binding for the
     // (platform, channelId, threadId) tuple. Different topics in the same
@@ -111,6 +112,11 @@ export class BindingStore {
       channelId,
       ...(threadId !== undefined ? { threadId } : {}),
       channelName,
+      // POO-495/514 V1: only persisted when the caller states it — rows
+      // written before the field existed (and plain rebinds) keep reading
+      // as unpinned (`pinned === undefined`). `false` is stored explicitly
+      // so an unpin is visible in bindings.json.
+      ...(pinned !== undefined ? { pinned } : {}),
       enabled: true,
       createdAt: Date.now(),
       config: normalizeBindingConfig(platform, config),

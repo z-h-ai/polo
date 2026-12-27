@@ -13,7 +13,7 @@
  */
 
 import { isLocalMcpEnabled } from '../../workspaces/storage.ts';
-import { formatPreferencesForPrompt, resolvePromptIdentityName } from '../../config/preferences.ts';
+import { formatPreferencesForPrompt, resolveNotesScopeKey, resolvePromptIdentityName } from '../../config/preferences.ts';
 import { formatSessionState } from '../mode-manager.ts';
 import { getDateTimeContext, getWorkingDirectoryContext } from '../../prompts/system.ts';
 import {
@@ -223,6 +223,9 @@ Please continue the conversation naturally from where we left off.
     // identity (server-core's reader) — never from prefs.name (retired).
     this.pinnedPreferencesPrompt = formatPreferencesForPrompt({
       identityName: resolvePromptIdentityName(this.config.session),
+      // POO-516 V15: the CURRENT space's 了解 entries ride the pinned prompt
+      // (拿不到 space → undefined → byte-identical output).
+      notesScopeKey: resolveNotesScopeKey(this.config.session),
     });
     return this.pinnedPreferencesPrompt;
   }

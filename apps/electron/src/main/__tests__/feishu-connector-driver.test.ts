@@ -998,6 +998,43 @@ exit 9
     }
   })
 
+  test('R2 B3: rich (markdown link in the text) → --markdown; plain text → --text', async () => {
+    const root = makeTempRoot()
+    try {
+      const argsFile = join(root, 'send-args.txt')
+      const cliPath = writeFakeCli(root, `#!/bin/sh
+if [ "$1" = "im" ]; then
+  echo "$*" >> "$FAKE_SEND_ARGS"
+  cat > /dev/null
+  echo '{"ok":true,"data":{"message_id":"om-rich"}}'
+  exit 0
+fi
+exit 9
+`)
+      process.env.FAKE_SEND_ARGS = argsFile
+      await sendBotText(
+        { cliPath, home: root, env: { ...process.env } },
+        'ou_owner',
+        '[部署上线 › 报价单运费](poloai://workspace/ws/project/p/session/s)\n\n正文',
+        { rich: true },
+      )
+      await sendBotText(
+        { cliPath, home: root, env: { ...process.env } },
+        'ou_owner',
+        '纯文本回复，没有任何链接标记。',
+      )
+      const args = readFileSync(argsFile, 'utf-8').trim().split('\n')
+      console.log('[sendBotText] args lines:', JSON.stringify(args))
+      expect(args[0]).toContain('--markdown')
+      expect(args[0]).not.toContain('--text')
+      expect(args[1]).toContain('--text')
+      expect(args[1]).not.toContain('--markdown')
+    } finally {
+      delete process.env.FAKE_SEND_ARGS
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   test('a non-zero exit throws (caller logs and continues)', async () => {
     const root = makeTempRoot()
     try {

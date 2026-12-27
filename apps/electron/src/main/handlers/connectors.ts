@@ -1,4 +1,15 @@
 import { RPC_CHANNELS } from '@polo-ai/shared/protocol'
+import {
+  FIRST_INSIGHT_MAX_RUNS_PER_SPACE,
+  getSetupEntry,
+  getUserNoteEntries,
+  getDismissedInsightIds,
+  setFirstRunSuggestions,
+  updateSetupEntry,
+  upsertUserNoteEntry,
+} from '@polo-ai/shared/config'
+import { listVisibleProjectsForScope } from '@polo-ai/server-core/project-members/project-context-resolver'
+import { join } from 'node:path'
 import type { RpcServer } from '@polo-ai/server-core/transport'
 import { pushTyped } from '@polo-ai/server-core/transport'
 // Catalog guards come from the renderer-safe barrel; the node-only instance
@@ -13,7 +24,10 @@ import type { DingtalkConnectSession } from '../connectors/dingtalk-driver'
 import { getFeishuConnectorDriver } from '../connectors/feishu-data-plane'
 import type { FeishuConnectSession } from '../connectors/feishu-driver'
 import { getWecomConnectorDriver } from '../connectors/wecom-data-plane'
+import { getWecomChannelOrchestrator } from '../connectors/wecom-channel-orchestrator'
+import type { PlatformType } from '@polo-ai/messaging-gateway'
 import { parseWecomCredentialValue, type WecomConnectSession, type WecomCredentials, type WecomQrPairingSession } from '../connectors/wecom-driver'
+import { createProductSpaceContextKey } from '@polo-ai/shared/product-spaces'
 import { createConnectorChannelDeps, gatewayPlatformToConnectorId } from '../connectors/connector-channel-deps'
 import { ownerClaimCodeStore } from '../connectors/owner-claim-codes'
 import { getFeishuChannelOrchestrator } from '../connectors/feishu-channel-orchestrator'
@@ -123,7 +137,8 @@ function clearPendingConnect(key: string): void {
 export function cancelAllConnectorSessions(): void {
   // POO-513 U7: the LIVE channels stop FIRST (consumer stdin → daemon →
   // adapter unregister) — before any session cancel / burn logic runs.
-  void getFeishuChannelOrchestrator().stopAllChannels()
+  // POO-516 V11: the wecom channels mirror it (cancel → unregister).
+  void getWecomChannelOrchestrator().stopAllChannels()
   for (const session of pendingFeishuSessions.values()) session.cancel()
   for (const session of pendingDingtalkSessions.values()) session.cancel()
   for (const session of pendingWecomSessions.values()) session.cancel()
@@ -452,6 +467,74 @@ function installConnectorScopeListener(): void {
   })()
 }
 
+/**
+ * POO-516 R2 B1: the connect-success auto-trigger's view of the handler deps
+ * (the wire*Outcome closures don't carry deps; set once per registration).
+ */
+let activeHandlerDeps: ConnectorHandlerDeps | null = null
+
+/**
+ * R2 B1 — 「以后连上再补」: a data-plane source (feishu/dingtalk/wecom) just
+ * reached 'connected' → start the first-insight run for this space when the
+ * first insight has not completed yet (insightDoneAt 缺失) and the per-space
+ * budget has room. Fire-and-forget — a failed start must never touch the
+ * green card. (wechat declares no data plane → never triggers.)
+ */
+async function maybeAutoStartInsightOnConnect(
+  server: RpcServer,
+  accountId: string,
+  productSpaceId: string,
+  workspaceId?: string,
+): Promise<void> {
+  try {
+    const { getSetupEntry } = await import('@polo-ai/shared/config')
+    const { maybeStartFirstInsightRun } = await import('./first-run')
+    const key = createProductSpaceContextKey(accountId as never, productSpaceId as never)
+    if (getSetupEntry(key).insightDoneAt !== undefined) return // 首次认识已完成 — 不再自动补
+    if (!activeHandlerDeps?.sessionManager) return
+    maybeStartFirstInsightRun({
+      server,
+      sessionManager: activeHandlerDeps.sessionManager,
+      triple: { accountId: accountId as never, productSpaceId: productSpaceId as never, workspaceId },
+    })
+  } catch {
+    // The trigger is best-effort; the SETUP exit / manual insight:start remain.
+  }
+}
+
+/**
+ * POO-516 R3.5 裁决 — 升级用户自动补跑一次认识: an upgraded user never sees
+ * the SETUP window (SETUP-12 backfill) and the boot restore does not run the
+ * insight engine, so their space would NEVER get the first insight. At boot
+ * (after the backfill) fire-and-forget maybeStartFirstInsightRun for the
+ * active scope — the helper's own gates apply (有已连数据来源 / runs<2 /
+ * 去重；insightDoneAt 缺失在此把门), bounded and never blocking boot. The
+ * user sees the 交底卡 appear = 如实交底.
+ */
+export async function autoStartInsightForUpgradedScope(input: {
+  server: RpcServer
+  sessionManager: unknown
+  accountId: string
+  productSpaceId: string
+  workspaceId?: string
+}): Promise<boolean> {
+  try {
+    const { getSetupEntry } = await import('@polo-ai/shared/config')
+    const { maybeStartFirstInsightRun } = await import('./first-run')
+    const key = createProductSpaceContextKey(input.accountId as never, input.productSpaceId as never)
+    // 首次认识已完成 → 不补（每空间 2 次预算留给用户主动重跑）。
+    if (getSetupEntry(key).insightDoneAt !== undefined) return false
+    return maybeStartFirstInsightRun({
+      server: input.server,
+      sessionManager: input.sessionManager as Parameters<typeof maybeStartFirstInsightRun>[0]['sessionManager'],
+      triple: { accountId: input.accountId as never, productSpaceId: input.productSpaceId as never, workspaceId: input.workspaceId },
+    })
+  } catch {
+    // Best-effort — a failed auto-run must never block boot.
+    return false
+  }
+}
+
 function makeWechatEventSubscriber(server: RpcServer): (workspaceId: string, event: WechatEventLike) => void {
   return (workspaceId, event) => {
     const scope = wechatWorkspaceSpaces.get(workspaceId)
@@ -479,6 +562,7 @@ function makeWechatEventSubscriber(server: RpcServer): (workspaceId: string, eve
 }
 
 export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHandlerDeps = {}): void {
+  activeHandlerDeps = deps
   // POO-486 U4: the workspace messaging gateway owns the WeChat channel.
   // This subscription translates its workspace-scoped adapter events back
   // onto the space-scoped market cards: `connected` flips the card green,
@@ -523,6 +607,28 @@ export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHand
         const fence = await resolveFenceScopeCached()
         return fence?.productSpaceId ?? null
       },
+      // POO-514 V7: the fence pair for the front desk's source-line lookups.
+      getActiveScope: async () => resolveFenceScopeCached(),
+      // POO-514 V9: the workspace id for deep-link URLs in the source line.
+      // The wechatWorkspaceSpaces map carries the workspace→space mapping
+      // registered at CONNECT; the first match wins (one workspace per fence).
+      getActiveWorkspaceId: async () => {
+        const fence = await resolveFenceScopeCached()
+        if (!fence) return null
+        for (const [wsId, mapped] of wechatWorkspaceSpaces) {
+          if (mapped.productSpaceId === fence.productSpaceId) return wsId
+        }
+        return null
+      },
+      // POO-514 V7: the adapter accessor — the front desk's 'replied'
+      // decisions are delivered BY THIS CONTROLLER through the platform's
+      // own adapter (易错六处 #3).
+      getAdapter: (workspaceId, platform) => {
+        const concrete = deps.messagingRegistry as
+          | { getAdapterFor?: (ws: string, p: PlatformType) => import('@polo-ai/messaging-gateway').PlatformAdapter | undefined }
+          | undefined
+        return concrete?.getAdapterFor?.(workspaceId, platform) ?? null
+      },
     }))
   }
 
@@ -530,7 +636,24 @@ export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHand
     const triple = await deriveTrustedScopeTriple(ctx.webContentsId, deps.windowManager)
     // Signed-out local-account window: no account → no store, all cards idle.
     if (!triple) return []
-    return readConnectorInstances(triple.accountId, triple.productSpaceId)
+    const instances = readConnectorInstances(triple.accountId, triple.productSpaceId)
+    // POO-516 V12 (SETUP-12): the lazy connected-once backfill — the first
+    // connectors:GET that observes a CONNECTED row for this space records
+    // connectedOnceAt (once; never rewrites an existing marker), so upgrade
+    // users who already connected never see the first-run SETUP window.
+    if (instances.some(row => row.status === 'connected')) {
+      try {
+        const key = createProductSpaceContextKey(triple.accountId, triple.productSpaceId)
+        if (getSetupEntry(key).connectedOnceAt === undefined) {
+          updateSetupEntry(key, { connectedOnceAt: Date.now() })
+        }
+      } catch (error) {
+        // The backfill is best-effort; a failed marker write never blocks
+        // the instances read (the next GET retries).
+        console.warn('[connectors] SETUP-12 connectedOnceAt backfill failed:', error)
+      }
+    }
+    return instances
   })
 
   server.handle(RPC_CHANNELS.connectors.CONNECT, async (ctx, rawConnectorId: unknown, rawOptions?: unknown) => {
@@ -707,7 +830,7 @@ export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHand
       }
       const saved = await readStoredWecomCredentials(triple.accountId, triple.productSpaceId)
       if (saved) {
-        instances = await beginWecomConnect(server, triple.accountId, triple.productSpaceId)
+        instances = await beginWecomConnect(server, triple.accountId, triple.productSpaceId, triple.workspaceId)
         return instances.find(row => row.connectorId === connectorId) ?? null
       }
       const qrSession = wecomDriver.startQrPairing(triple.accountId, triple.productSpaceId, {
@@ -717,7 +840,7 @@ export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHand
           else wm?.openExternalUrl(url, 'connector-wecom')
         },
       })
-      wireWecomQrOutcome(deps, server, triple.accountId, triple.productSpaceId, qrSession)
+      wireWecomQrOutcome(deps, server, triple.accountId, triple.productSpaceId, qrSession, triple.workspaceId)
       instances = upsertConnectorInstance(triple.accountId, triple.productSpaceId, {
         connectorId,
         status: 'connecting',
@@ -915,6 +1038,7 @@ function wireWecomQrOutcome(
   accountId: string,
   productSpaceId: string,
   session: WecomQrPairingSession,
+  workspaceId?: string,
 ): void {
   writeDiagEvent({ event: 'connector_connect_started', connector: 'wecom' })
   void session.done
@@ -946,7 +1070,7 @@ function wireWecomQrOutcome(
           return
         }
         try {
-          await beginWecomConnect(server, accountId, productSpaceId)
+          await beginWecomConnect(server, accountId, productSpaceId, workspaceId)
         } catch (error) {
           try {
             const rows = removeConnectorInstance(accountId, productSpaceId, 'wecom')
@@ -1065,6 +1189,8 @@ function wireFeishuOutcome(
           }
         }
         writeDiagEvent({ event: 'connector_connect_finished', connector: 'feishu', ok: true, durationMs: outcome.durationMs })
+        // R2 B1: 以后连上再补 — the first-insight auto-trigger.
+        maybeAutoStartInsightOnConnect(server, accountId, productSpaceId, workspaceId)
         return
       }
       if (outcome.outcome === 'cancelled') {
@@ -1176,6 +1302,9 @@ function wireDingtalkOutcome(
           // The scope store vanished mid-connect — the next GET re-syncs.
         }
         writeDiagEvent({ event: 'connector_connect_finished', connector: 'dingtalk', ok: true, durationMs: outcome.durationMs })
+        // R2 B1: 以后连上再补 — the first-insight auto-trigger (this flow has
+        // no workspace binding; representative queries fall back to projects).
+        void maybeAutoStartInsightOnConnect(server, accountId, productSpaceId)
         return
       }
       if (outcome.outcome === 'cancelled') {
@@ -1232,6 +1361,7 @@ async function beginWecomConnect(
   server: RpcServer,
   accountId: string,
   productSpaceId: string,
+  workspaceId?: string,
 ): Promise<ConnectionInstance[]> {
   const driver = getWecomConnectorDriver()
   let credentials: WecomCredentials | null = null
@@ -1250,21 +1380,19 @@ async function beginWecomConnect(
 
   let session: WecomConnectSession
   try {
+    // POO-516 V11: the wecom channel orchestrator owns the message stage —
+    // the connect hooks (inbound door / ACK / three-state disconnected)
+    // route through it; the credential read backs the boot restore's
+    // orphan check with the same seam.
+    const orchestrator = getWecomChannelOrchestrator()
+    const orchestratorHooks = workspaceId !== undefined
+      ? orchestrator.wecomConnectHooks(workspaceId, { accountId, productSpaceId })
+      : {}
     session = driver.startConnect(accountId, productSpaceId, credentials, {
-      onDisconnected: () => {
-        // The bounded reconnect gave up (another client took the robot's
-        // single connection slot, or the network died): back to 未连接.
-        try {
-          const instances = removeConnectorInstance(accountId, productSpaceId, 'wecom')
-          pushInstancesChanged(server, accountId, productSpaceId, instances, {
-            connectorId: 'wecom',
-            reason: 'network_error',
-          })
-        } catch {
-          // Same store-vanished tolerance as above.
-        }
-        writeDiagEvent({ event: 'connector_connect_finished', connector: 'wecom', ok: false, reason: 'network_error' })
-      },
+      ...orchestratorHooks,
+      // POO-514 V7 收敛: the onDisconnected closure is the ORCHESTRATOR's —
+      // its handleDisconnected is the single row-deletion + 人话 push point
+      // (the handlers-side duplicate copy was folded there in V7).
     })
   } catch (error) {
     if (error instanceof Error && error.message === 'CONNECT_SESSION_EXISTS') throw error
@@ -1278,7 +1406,7 @@ async function beginWecomConnect(
   pushInstancesChanged(server, accountId, productSpaceId, instances)
   pendingWecomSessions.set(`${accountId}::${productSpaceId}::wecom`, session)
   writeDiagEvent({ event: 'connector_connect_started', connector: 'wecom' })
-  wireWecomOutcome(server, accountId, productSpaceId, session)
+  wireWecomOutcome(server, accountId, productSpaceId, session, workspaceId)
   return instances
 }
 
@@ -1287,23 +1415,43 @@ function wireWecomOutcome(
   accountId: string,
   productSpaceId: string,
   session: WecomConnectSession,
+  workspaceId?: string,
 ): void {
   void session.done
-    .then((outcome) => {
+    .then(async (outcome) => {
       if (outcome.outcome === 'connected') {
-        try {
-          const instances = upsertConnectorInstance(accountId, productSpaceId, {
-            connectorId: 'wecom',
-            status: 'connected',
-            connectedAt: new Date().toISOString(),
-          })
-          pushInstancesChanged(server, accountId, productSpaceId, instances)
-        } catch {
-          // The scope store vanished mid-connect — the next GET re-syncs.
+        // POO-516 V11: the channel orchestrator owns the connected path —
+        // row merge (no owner until the claim flow) + the bridged adapter
+        // over the LIVE session + push (NO welcome: the owner speaks first).
+        if (workspaceId !== undefined) {
+          try {
+            await getWecomChannelOrchestrator().handleWecomConnected(
+              workspaceId,
+              { accountId, productSpaceId },
+              session,
+            )
+          } catch {
+            // The registry hiccup must not fail the green card.
+          }
+        } else {
+          try {
+            const instances = upsertConnectorInstance(accountId, productSpaceId, {
+              connectorId: 'wecom',
+              status: 'connected',
+              connectedAt: new Date().toISOString(),
+            })
+            pushInstancesChanged(server, accountId, productSpaceId, instances)
+          } catch {
+            // The scope store vanished mid-connect — the next GET re-syncs.
+          }
         }
         writeDiagEvent({ event: 'connector_connect_finished', connector: 'wecom', ok: true, durationMs: outcome.durationMs })
+        // R2 B1: 以后连上再补 — the first-insight auto-trigger.
+        maybeAutoStartInsightOnConnect(server, accountId, productSpaceId, workspaceId)
         return
       }
+      // POO-516 V11: 失败先停 — the started channel stops before the burn.
+      void getWecomChannelOrchestrator().handleChannelStopped({ accountId, productSpaceId }).catch(() => {})
       if (outcome.outcome === 'cancelled') {
         // The disconnect owns the row/push — nothing to add here.
         return

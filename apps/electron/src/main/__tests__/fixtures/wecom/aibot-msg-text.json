@@ -1,0 +1,12 @@
+{
+  "cmd": "aibot_msg_callback",
+  "headers": { "req_id": "cb-text-1" },
+  "body": {
+    "msgid": "msg-text-0001",
+    "msg_type": "text",
+    "chattype": "single",
+    "from": { "userid": "ENCRYPTED::aW1hZ2luZQ==" },
+    "text": { "content": "帮我看一下部署清单" },
+    "response": { "rsp_data": "keep-me", "seq": 7 }
+  }
+}

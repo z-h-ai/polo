@@ -175,6 +175,10 @@ const electronApiExplicit: Record<string, unknown> = {
     hasProvider: true,
     missingRequirements: [],
   }),
+  // POO-516: the home 交底卡/建议卡 read their stores on mount. Deterministic
+  // empty stores keep both cards hidden.
+  getUserNoteEntries: async () => [],
+  getFirstRunSuggestions: async () => [],
   adminGetStatus: async () => ({
     adminUrl: 'https://fixture.r33.example',
     loggedIn: true,
@@ -380,8 +384,8 @@ const electronApiExplicit: Record<string, unknown> = {
 // Known event subscriptions: each returns its unsubscribe function.
 const KNOWN_ON = new Set([
   'onAdminReauthRequired', 'onAppThemeChange', 'onAutomationsChanged', 'onBadgeDraw',
-  'onBadgeDrawWindows', 'onCloseRequested', 'onCopilotDeviceCode', 'onCreatorSkillProgress',
-  'onDeepLinkNavigate', 'onDefaultPermissionsChanged', 'onInputSettingsChange', 'onLabelsChanged', 'onLlmConnectionsChanged',
+  'onBadgeDrawWindows', 'onCloseRequested', 'onConnectorsChanged', 'onCopilotDeviceCode', 'onCreatorSkillProgress',
+  'onDeepLinkNavigate', 'onDefaultPermissionsChanged', 'onInsightProgress', 'onInputSettingsChange', 'onLabelsChanged', 'onLlmConnectionsChanged',
   'onMenuCloseTab', 'onMenuKeyboardShortcuts', 'onMenuNewChat', 'onMenuNewWindowFailed', 'onMenuOpenSettings',
   'onMenuToggleSessionList', 'onMenuToggleSidebar', 'onMessagingBindingChanged', 'onMessagingPendingChanged',
   'onMessagingPlatformStatus', 'onNotificationNavigate', 'onReconnected', 'onSessionEvent',

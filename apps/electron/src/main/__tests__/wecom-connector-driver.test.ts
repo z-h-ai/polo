@@ -11,19 +11,27 @@
 
 import { describe, expect, test } from 'bun:test'
 import {
+  WECOM_MSGID_DEDUPE_MAX,
   WECOM_RECONNECT_ATTEMPTS,
   WecomConnectorDriver,
+  WecomMsgidDeduper,
   buildWecomAuthFrame,
   buildWecomPingFrame,
   buildWecomReqId,
+  buildWecomRespondFrame,
+  classifyWecomChannelClose,
+  classifyWecomSubscribeRejection,
   isWecomAuthAccepted,
   isWecomAuthRejected,
   mcpToolsCall,
   mcpToolsList,
   parseWecomCredentialValue,
   parseWecomFrame,
+  parseWecomInbound,
   setMcpHttpFetchForTests,
   type WecomSocket,
+  wecomAckNoop,
+  type WecomInboundMessage,
 } from '../connectors/wecom-driver'
 
 const CREDENTIALS = { botId: 'bot-1', secret: 'sec-1' }
@@ -37,7 +45,7 @@ class FakeSocket implements WecomSocket {
   readonly sent: string[] = []
   closed = false
   private openCb: (() => void) | null = null
-  private messageCb: ((data: string) => void) | null = null
+  protected messageCb: ((data: string) => void) | null = null
   private errorCb: ((error: Error) => void) | null = null
   private closeCb: ((code: number, reason: string) => void) | null = null
 
@@ -485,5 +493,206 @@ describe('doc MCP client (fetch double)', () => {
     const driver = new WecomConnectorDriver({ socketFactory: () => new FakeSocket(), wsUrl: 'wss://openws.fake' })
     await expect(driver.listDocTools({ botId: 'b', secret: 's' })).rejects.toThrow('WECOM_DOC_MCP_NOT_CONFIGURED')
     await expect(driver.callDocTool({ botId: 'b', secret: 's' }, 'smartsheet_get_sheet', {})).rejects.toThrow('WECOM_DOC_MCP_NOT_CONFIGURED')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// POO-516 V10 — inbound callbacks, respond frame, classification, dedupe
+// ---------------------------------------------------------------------------
+
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+
+const FIXTURE_DIR = join(import.meta.dir, 'fixtures', 'wecom')
+function fixture(name: string): Record<string, unknown> {
+  return JSON.parse(readFileSync(join(FIXTURE_DIR, name), 'utf-8')) as Record<string, unknown>
+}
+function fixtureFrame(name: string) {
+  return parseWecomFrame(JSON.stringify(fixture(name)))
+}
+
+/** Extend FakeSocket: drive post-auth frames + answer/respond helpers. */
+class V10FakeSocket extends FakeSocket {
+  respondAnswer(reqId: string, errcode = 0, errmsg = 'ok'): void {
+    this.messageCb?.(JSON.stringify({ headers: { req_id: reqId }, errcode, errmsg }))
+  }
+
+  /** Test drives: push ONE post-auth server frame into the consumer loop. */
+  pushFrame(data: string): void {
+    this.messageCb?.(data)
+  }
+}
+
+describe('parseWecomInbound (POO-516 V10 fixtures)', () => {
+  test('text callback maps the full frame: content verbatim, encrypted userid verbatim, response blob kept', () => {
+    const msg = parseWecomInbound(fixtureFrame('aibot-msg-text.json'))
+    expect(msg).not.toBeNull()
+    expect(msg!.msgid).toBe('msg-text-0001')
+    expect(msg!.kind).toBe('text')
+    expect(msg!.chattype).toBe('single')
+    expect(msg!.userId).toBe('ENCRYPTED::aW1hZ2luZQ==')
+    expect(msg!.text).toBe('帮我看一下部署清单')
+    // 原样回填: the response blob travels untouched.
+    expect(msg!.response).toEqual({ rsp_data: 'keep-me', seq: 7 })
+    expect(msg!.raw['msg_type']).toBe('text')
+  })
+
+  test('image/voice become [图片]/[语音] placeholders', () => {
+    const image = parseWecomInbound(fixtureFrame('aibot-msg-image.json'))
+    expect(image).toMatchObject({ msgid: 'msg-image-0002', kind: 'image', text: '[图片]', userId: 'ENCRYPTED::aW1hZ2luZQ==' })
+    const voice = parseWecomInbound(fixtureFrame('aibot-msg-voice.json'))
+    expect(voice).toMatchObject({ msgid: 'msg-voice-0003', kind: 'voice', text: '[语音]' })
+  })
+
+  test('group frames and unknown message types drop (群聊丢/未知类型丢)', () => {
+    expect(parseWecomInbound(fixtureFrame('aibot-msg-group.json'))).toBeNull()
+    expect(parseWecomInbound(fixtureFrame('aibot-msg-unknown-type.json'))).toBeNull()
+  })
+
+  test('non-callback cmds, missing fields and non-objects drop', () => {
+    expect(parseWecomInbound(parseWecomFrame('{"headers":{"req_id":"aibot_subscribe_x"},"errcode":0}'))).toBeNull()
+    expect(parseWecomInbound(parseWecomFrame('not json'))).toBeNull()
+    expect(parseWecomInbound(null)).toBeNull()
+    expect(parseWecomInbound(parseWecomFrame(JSON.stringify({
+      cmd: 'aibot_msg_callback',
+      body: { msgid: 'x', msg_type: 'text', chattype: 'single', from: { userid: 'u' }, text: { content: '   ' } },
+    })))).toBeNull()
+    expect(parseWecomInbound(parseWecomFrame(JSON.stringify({
+      cmd: 'aibot_msg_callback',
+      body: { msgid: 'x', msg_type: 'text', chattype: 'single', from: {}, text: { content: 'hi' } },
+    })))).toBeNull()
+  })
+})
+
+describe('WecomMsgidDeduper (按 msgid 去重)', () => {
+  test('first admission wins; the retransmission drops', () => {
+    const deduper = new WecomMsgidDeduper()
+    expect(deduper.admit('m-1')).toBe(true)
+    expect(deduper.admit('m-1')).toBe(false)
+    expect(deduper.admit('m-2')).toBe(true)
+    expect(deduper.admit('')).toBe(false)
+  })
+
+  test('the window is bounded (FIFO): the oldest id becomes admissible again', () => {
+    const deduper = new WecomMsgidDeduper()
+    for (let i = 0; i < WECOM_MSGID_DEDUPE_MAX; i += 1) {
+      expect(deduper.admit(`m-${i}`)).toBe(true)
+    }
+    expect(deduper.admit('m-0')).toBe(false) // still inside the window
+    expect(deduper.admit('m-new')).toBe(true) // evicts m-0
+    expect(deduper.admit('m-0')).toBe(true) // now admissible again
+  })
+})
+
+describe('buildWecomRespondFrame (回复帧初值, U0 钉定)', () => {
+  test('cmd aibot_respond_msg + headers.req_id + body{msg_type:text,text,response 原样}', () => {
+    const frame = JSON.parse(buildWecomRespondFrame('aibot_respond_msg_1', '这是 Polo 的回复', { rsp_data: 'keep-me' })) as Record<string, unknown>
+    expect(frame['cmd']).toBe('aibot_respond_msg')
+    expect((frame['headers'] as Record<string, unknown>)['req_id']).toBe('aibot_respond_msg_1')
+    const body = frame['body'] as Record<string, unknown>
+    expect(body['msg_type']).toBe('text')
+    expect(body['text']).toBe('这是 Polo 的回复')
+    expect(body['response']).toEqual({ rsp_data: 'keep-me' })
+  })
+})
+
+describe('close/subscription classification (POO-495, U0 可校准常量)', () => {
+  test('close codes: kicked set → kicked, everything else transient', () => {
+    expect(classifyWecomChannelClose(4000)).toBe('kicked')
+    expect(classifyWecomChannelClose(4001)).toBe('kicked')
+    expect(classifyWecomChannelClose(1000)).toBe('transient')
+    expect(classifyWecomChannelClose(1006)).toBe('transient')
+    expect(classifyWecomChannelClose(9999)).toBe('transient')
+  })
+
+  test('subscribe rejections: 48001 → permission_denied, the rest transient', () => {
+    expect(classifyWecomSubscribeRejection(48001)).toBe('permission_denied')
+    expect(classifyWecomSubscribeRejection(40001)).toBe('transient')
+    expect(classifyWecomSubscribeRejection(42)).toBe('transient')
+  })
+
+  test('the ACK default is an honest no-op', () => {
+    expect(() => wecomAckNoop()).not.toThrow()
+  })
+})
+
+describe('sendWecomResponse + inbound wiring (fake socket doubles)', () => {
+  function connectWith(hooks: Parameters<WecomConnectorDriver['startConnect']>[3]): { driver: WecomConnectorDriver; socket: V10FakeSocket; session: ReturnType<WecomConnectorDriver['startConnect']> } {
+    const socket = new V10FakeSocket()
+    const driver = new WecomConnectorDriver({ socketFactory: () => socket, wsUrl: 'wss://openws.fake', authTimeoutMs: 2_000, respondTimeoutMs: 500 })
+    const session = driver.startConnect('acc-v10', 'space-v10', CREDENTIALS, hooks)
+    socket.open()
+    socket.acceptAuth()
+    return { driver, socket, session }
+  }
+
+  test('sendWecomResponse sends the respond frame and resolves ok on the errcode-0 answer', async () => {
+    const { socket, session } = connectWith({})
+    const pending = session.sendWecomResponse('这是 Polo 的回复', { rsp_data: 'echo-me' })
+    // The reply frame went out over the SAME socket with a fresh req_id.
+    const respondSent = socket.sent.filter(data => data.includes('aibot_respond_msg'))
+    expect(respondSent).toHaveLength(1)
+    const reqId = (JSON.parse(respondSent[0]!) as { headers: { req_id: string } }).headers.req_id
+    socket.respondAnswer(reqId, 0)
+    expect(await pending).toEqual({ ok: true })
+  })
+
+  test('a non-zero errcode answer answers ok:false with the errmsg', async () => {
+    const { socket, session } = connectWith({})
+    const pending = session.sendWecomResponse('回复', { rsp_data: 'echo' })
+    const reqId = (JSON.parse(socket.sent[socket.sent.length - 1]!) as { headers: { req_id: string } }).headers.req_id
+    socket.respondAnswer(reqId, 50001, 'respond refused')
+    const result = await pending
+    expect(result.ok).toBe(false)
+    expect(result.errmsg).toBe('respond refused')
+  })
+
+  test('no answer within the budget answers timeout', async () => {
+    const { session } = connectWith({})
+    const result = await session.sendWecomResponse('回复', { rsp_data: 'echo' })
+    expect(result).toEqual({ ok: false, error: 'timeout' })
+  })
+
+  test('a channel drop resolves the waiting reply as closed (never a fabricated ok)', async () => {
+    const { socket, session } = connectWith({})
+    const pending = session.sendWecomResponse('回复', { rsp_data: 'echo' })
+    socket.drop()
+    const result = await pending
+    expect(result).toEqual({ ok: false, error: 'closed' })
+  })
+
+  test('deduped inbound callbacks fire onInbound + the ACK hook; retransmissions drop', async () => {
+    const inbound: WecomInboundMessage[] = []
+    let acks = 0
+    const { socket } = connectWith({
+      onInbound: (message) => { inbound.push(message) },
+      onAck: () => { acks += 1 },
+    })
+    socket.pushFrame(JSON.stringify(fixture('aibot-msg-text.json')))
+    socket.pushFrame(JSON.stringify(fixture('aibot-msg-text.json'))) // retransmission
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(inbound).toHaveLength(1)
+    expect(inbound[0]!.text).toBe('帮我看一下部署清单')
+    expect(acks).toBe(1)
+  })
+
+  test('a broken onInbound hook does not kill the consumer loop', async () => {
+    const inbound: WecomInboundMessage[] = []
+    const { socket } = connectWith({
+      onInbound: () => { throw new Error('orchestrator down') },
+      onAck: (message) => { inbound.push(message) },
+    })
+    socket.pushFrame(JSON.stringify(fixture('aibot-msg-text.json')))
+    socket.pushFrame(JSON.stringify(fixture('aibot-msg-image.json')))
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(inbound).toHaveLength(2) // the ACK still ran for both
+  })
+
+  test('with no ACK hook the default no-op runs silently', async () => {
+    const inbound: WecomInboundMessage[] = []
+    const { socket } = connectWith({ onInbound: (message) => { inbound.push(message) } })
+    socket.pushFrame(JSON.stringify(fixture('aibot-msg-text.json')))
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(inbound).toHaveLength(1)
   })
 })

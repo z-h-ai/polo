@@ -161,6 +161,13 @@ export interface WechatIncomingEvent {
    * routing.
    */
   refMessageId?: string
+  /**
+   * POO-516 修复轮（P1-8）: the quoted message's TEXT (ref_msg's content) —
+   * the adapter maps it to `IncomingMessage.quotedText` for the gateway's
+   * quotedText prefix lookup (the id-only seam missed the WeCom-style
+   * prefix resolution).
+   */
+  refMessageText?: string
 }
 
 export interface WechatSendResultEvent {

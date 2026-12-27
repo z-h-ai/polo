@@ -15,6 +15,7 @@ import {
   executeRejection,
 } from './access-control'
 import { BindingStore } from './binding-store'
+import { normalizeBindingConfig } from './types'
 import { Router, resolveIncomingAttachments } from './router'
 import { Commands, type AccessControlDeps, type PairingCodeConsumer } from './commands'
 import { Renderer, type SessionEvent } from './renderer'
@@ -27,11 +28,13 @@ import type {
   PlatformType,
   IncomingMessage,
   ButtonPress,
+  ChannelBinding,
   MessagingConfig,
   MessagingLogger,
   PlatformOwner,
   ConnectorChannelDeps,
   ConnectorMessagingCopy,
+  FrontDeskRouteContext,
 } from './types'
 
 const consoleLogger: MessagingLogger = {
@@ -147,6 +150,31 @@ interface PendingCompactAccept {
 
 const COMPACT_ACCEPT_TTL_MS = 10 * 60 * 1000
 
+/**
+ * POO-516 修复轮（P1-8）: the recorded quote-prefix length. Short enough to
+ * survive client-side quote truncation (a quote carrying only the head of
+ * the message must still `startsWith` it), long enough to keep 200 archived
+ * sends distinguishable.
+ */
+const OUTBOUND_TEXT_PREFIX_CHARS = 16
+
+/**
+ * R2 B2 (ROUTE-16): a delivery route lives until its session's turn settles.
+ * A turn that never completes (crash, cancel-without-event) releases the
+ * route after this window — a lost reply is preferable to a permanently
+ * pinned phantom route.
+ */
+const DELIVERY_ROUTE_TTL_MS = 24 * 60 * 60 * 1000
+
+/** One in-flight reply-delivery route (R2 B2). */
+interface DeliveryRoute {
+  sessionId: string
+  platform: PlatformType
+  channelId: string
+  threadId?: number
+  at: number
+}
+
 export class MessagingGateway {
   private readonly sessionManager: ISessionManager
   private readonly workspaceId: string
@@ -160,6 +188,15 @@ export class MessagingGateway {
   /** Live permission prompts, keyed by `requestId`. See PermissionMessageRecord. */
   private readonly permissionMessages = new Map<string, PermissionMessageRecord>()
   private readonly pendingCompactAccepts = new Map<string, PendingCompactAccept>()
+  /** R2 B2 (ROUTE-16): the in-flight reply-delivery routes (see fanOutTargets). */
+  private readonly deliveryRoutes = new Map<string, DeliveryRoute>()
+  /**
+   * R3 P1: sessions whose last settlement was a PAUSE (计划送审/授权请求/
+   * 结构化提问 — SessionManager emits `complete` for these too). The next
+   * `complete` RESUMES the same turn, so it must not clear the delivery
+   * routes: the final answer after approval still has somewhere to go.
+   */
+  private readonly pausedTurnSessions = new Set<string>()
   private readonly adapters = new Map<PlatformType, PlatformAdapter>()
   private readonly log: MessagingLogger
   private started = false
@@ -240,6 +277,20 @@ export class MessagingGateway {
     this.planTokens = new PlanTokenRegistry()
     this.renderer = new Renderer({
       planTokens: this.planTokens,
+      // POO-514 V7: the 来源行 ({项目名} › {会话标题}) prepended to session
+      // replies on managed platforms (问句/固定回复不带 — they are not
+      // session replies). linkUrl rides only when the adapter declares
+      // outboundLinks (V9 deep link lands later).
+      sourceLine: async (binding) => {
+        const deps = this.connectorChannel
+        if (!deps?.getSessionSourceLine) return null
+        if (!deps.isManaged(this.workspaceId, binding.platform)) return null
+        try {
+          return await deps.getSessionSourceLine(binding.sessionId, binding.platform)
+        } catch {
+          return null
+        }
+      },
       // The renderer hands us the exact binding that sent the message.
       // We must not resolve it ourselves — `findBySession` returns every
       // binding and picking the first Telegram binding attributes the
@@ -263,12 +314,20 @@ export class MessagingGateway {
         })
       },
       // POO-513 U4: archive every chat-side send for quote-reply routing.
-      recordOutbound: (binding, sent) => {
+      // POO-516 修复轮（P1-8）: the record now carries a textPrefix (first
+      // 16 chars of what was sent) — the quotedText prefix lookup needs it;
+      // entries without a prefix can never match (read-tolerant by design),
+      // so without this the wecom/wechat quote-reply seam was dead code.
+      recordOutbound: (binding, sent, text) => {
+        const prefix = typeof text === 'string'
+          ? text.trim().slice(0, OUTBOUND_TEXT_PREFIX_CHARS)
+          : undefined
         this.outboundLog.record({
           platform: sent.platform,
           messageId: sent.messageId,
           sessionId: binding.sessionId,
           at: Date.now(),
+          ...(prefix ? { textPrefix: prefix } : {}),
         })
       },
     })
@@ -549,6 +608,100 @@ export class MessagingGateway {
       if (handled) return
     }
 
+    // POO-514 V7 — the FRONT DESK branch. ONLY when the host supplies
+    // routeWithFrontDesk; absent → the legacy chain below runs
+    // byte-identical (gateway-connector-channel.test.ts pins that).
+    if (deps.routeWithFrontDesk) {
+      const ctx: FrontDeskRouteContext = {}
+
+      // ② 引用命中（出站留档 message id 或 quotedText 前缀反查）→
+      //    ctx.quotedSessionId。引用命中不再改绑（易错 #2）— the quoted
+      //    conversation is handed to the front desk, the channel binding
+      //    stays untouched.
+      if (msg.replyToMessageId) {
+        const hit = this.outboundLog.findByMessage(platform, msg.replyToMessageId)
+        if (hit) ctx.quotedSessionId = hit.sessionId
+      }
+      if (!ctx.quotedSessionId && msg.quotedText) {
+        const prefixHit = this.outboundLog.findByTextPrefix(platform, msg.quotedText)
+        if (prefixHit) ctx.quotedSessionId = prefixHit.sessionId
+      }
+
+      // ③ 绑定只认 pinned===true（兼容规则）→ ctx.pinnedSessionId; a
+      //    non-pinned legacy binding on a managed platform UNBINDS on first
+      //    hit — the 迁移 moment (裁决 2: 存量过渡绑定失效下一条走前台).
+      //    修复轮（P1-1）: the front desk's own non-pinned DELIVERY binding
+      //    (config.routeSource==='front-desk') is NOT legacy — it carries the
+      //    reply fan-out only and stays (sweeping it would kill delivery
+      //    after the very next inbound).
+      const binding = this.bindingStore.findByChannel(platform, msg.channelId, msg.threadId)
+      if (binding) {
+        if (binding.pinned === true) {
+          ctx.pinnedSessionId = binding.sessionId
+        } else if (binding.config?.routeSource !== 'front-desk') {
+          this.bindingStore.unbind(platform, msg.channelId, msg.threadId)
+          this.log.info('legacy non-pinned binding migrated to the front desk', {
+            event: 'legacy_binding_unbound_for_front_desk',
+            platform,
+            channelId: msg.channelId,
+            sessionId: binding.sessionId,
+          })
+        }
+      }
+
+      try {
+        const decision = await deps.routeWithFrontDesk(this.workspaceId, platform, msg, ctx)
+        if (decision.kind === 'session') {
+          await this.sendToSession(adapter, msg, decision.sessionId)
+          // 易错 #1: the front desk owns routing — NO binding write unless
+          // the decision explicitly pins (否则第二条绕过前台).
+          if (decision.pin === true) {
+            this.bindingStore.bind(
+              this.workspaceId,
+              decision.sessionId,
+              platform,
+              msg.channelId,
+              undefined,
+              { responseMode: 'final_only' },
+              msg.threadId,
+              true,
+            )
+            this.log.info('front-desk decision pinned the channel', {
+              event: 'front_desk_pinned',
+              platform,
+              channelId: msg.channelId,
+              sessionId: decision.sessionId,
+            })
+          }
+          return
+        }
+        if (decision.kind === 'replied') {
+          // The controller already delivered the reply text (问句由前台层直
+          // 发 → 返回结构让网关发) — the gateway consumes the message.
+          // 修复轮（P1-1）: a landing decision names its session — keep the
+          // reply-delivery binding so the assistant's eventual final reply
+          // reaches the platform (the reviewer's delivery gap).
+          if (decision.landedSessionId) {
+            this.writeFrontDeskDeliveryBinding(adapter, platform, msg, decision.landedSessionId, copy)
+          }
+          return
+        }
+        if (decision.kind === 'unavailable') {
+          await adapter.sendText(msg.channelId, copy.targetUnavailable, replyOpts)
+          return
+        }
+        // 'passthrough' → the legacy chain below (defensive: the gateway
+        // already handled slash commands, so this rarely fires).
+      } catch (err) {
+        this.log.error('front-desk routing failed — falling back to the legacy chain', {
+          event: 'front_desk_route_failed',
+          platform,
+          channelId: msg.channelId,
+          error: err,
+        })
+      }
+    }
+
     // 1. Quote continuation (引用续聊): the owner replies quoting one of the
     //    bot's messages → route to the session that message belonged to.
     if (msg.replyToMessageId) {
@@ -631,6 +784,150 @@ export class MessagingGateway {
       sessionId: target,
     })
     await this.sendToSession(adapter, msg, target)
+  }
+
+  /**
+   * POO-516 修复轮（P1-1 + ROUTE-14）: keep a NON-pinned final_only binding
+   * for the session a front-desk message landed in — the reply-delivery
+   * route. Inbound routing is untouched (the owner-gate branch consults
+   * pinned bindings exclusively; the delivery binding survives via its
+   * routeSource marker). When the landing DIFFERS from the channel's pinned
+   * session, the pin is released first (ROUTE-14: 新开一个/换个话题 不被旧钉
+   * 绑定拖回) with the UNPIN_ACK confirmation.
+   */
+  private async writeFrontDeskDeliveryBinding(
+    adapter: PlatformAdapter,
+    platform: PlatformType,
+    msg: IncomingMessage,
+    sessionId: string,
+    copy: ConnectorMessagingCopy,
+  ): Promise<void> {
+    // R2 B2 (ROUTE-16): the landing registers an EPHEMERAL delivery route for
+    // THIS (channel, session) pair — one channel can carry several parallel
+    // tasks, each keeping its own reply route until its turn completes.
+    // Bindings (the BindingStore) stay purely USER-DECLARED: pinned stays
+    // authoritative for inbound, and the legacy fallback chain (front-desk
+    // error → legacy) can no longer route through a delivery route (易错 #1:
+    // 第二条绕不过前台 — the reviewer's scenario E).
+    const existing = this.bindingStore.findByChannel(platform, msg.channelId, msg.threadId)
+    if (existing?.pinned === true && existing.sessionId !== sessionId) {
+      this.bindingStore.unbind(platform, msg.channelId, msg.threadId)
+      this.log.info('front-desk landing released the pinned binding', {
+        event: 'front_desk_pin_released',
+        platform,
+        channelId: msg.channelId,
+        pinnedSessionId: existing.sessionId,
+        landedSessionId: sessionId,
+      })
+      try {
+        await adapter.sendText(
+          msg.channelId,
+          copy.unpinAck ?? '好，这个聊天软件不再固定在刚才那个会话上。',
+          msg.threadId !== undefined ? { threadId: msg.threadId } : {},
+        )
+      } catch {
+        // The confirmation is best-effort — the unpin itself already happened.
+      }
+    }
+    this.registerDeliveryRoute(sessionId, platform, msg.channelId, msg.threadId)
+  }
+
+  /**
+   * R2 B2 (ROUTE-16): the in-flight reply-delivery routes. Keyed by
+   * (session | platform | channel | thread) — one session → at most one route
+   * per channel; one channel → many sessions (parallel tasks). Cleared when
+   * the session's turn completes (the fan-out sweeps them after a `complete`
+   * event) and swept on TTL (a turn that never completes cannot pin the
+   * route forever).
+   */
+  private registerDeliveryRoute(
+    sessionId: string,
+    platform: PlatformType,
+    channelId: string,
+    threadId?: number,
+  ): void {
+    this.sweepDeliveryRoutes()
+    const key = `${sessionId}|${platform}|${channelId}|${threadId ?? ''}`
+    this.deliveryRoutes.set(key, {
+      sessionId,
+      platform,
+      channelId,
+      ...(threadId !== undefined ? { threadId } : {}),
+      at: Date.now(),
+    })
+    this.log.info('front-desk landing delivery route registered', {
+      event: 'front_desk_delivery_route',
+      platform,
+      channelId,
+      sessionId,
+    })
+  }
+
+  /** TTL sweep: routes older than the window are dropped (a turn that never
+   * completes must not pin its reply route forever). */
+  private sweepDeliveryRoutes(): void {
+    const cutoff = Date.now() - DELIVERY_ROUTE_TTL_MS
+    for (const [key, route] of this.deliveryRoutes) {
+      if (route.at < cutoff) {
+        this.deliveryRoutes.delete(key)
+        this.log.info('delivery route expired', { event: 'delivery_route_expired', key })
+      }
+    }
+  }
+
+  /** Clear every delivery route of a session (after its `complete` event). */
+  private clearDeliveryRoutesForSession(sessionId: string): void {
+    for (const key of this.deliveryRoutes.keys()) {
+      if (key.startsWith(`${sessionId}|`)) this.deliveryRoutes.delete(key)
+    }
+  }
+
+  /** Test/diagnostic accessor — the live delivery routes of one session. */
+  deliveryRoutesFor(sessionId: string): Array<{ platform: PlatformType; channelId: string; sessionId: string }> {
+    return [...this.deliveryRoutes.values()]
+      .filter(route => route.sessionId === sessionId)
+      .map(({ platform, channelId, sessionId }) => ({ platform, channelId, sessionId }))
+  }
+
+  /**
+   * R2 B2: the fan-out targets for a session event — the USER-DECLARED
+   * bindings (findBySession: pinned, legacy transitional) PLUS the ephemeral
+   * delivery routes. A channel that appears in both is rendered ONCE (the
+   * real binding wins — it carries the user's own config).
+   */
+  private fanOutTargets(event: SessionEvent): Array<{ binding: ChannelBinding; adapter: PlatformAdapter }> {
+    const targets: Array<{ binding: ChannelBinding; adapter: PlatformAdapter }> = []
+    const seenChannels = new Set<string>()
+    for (const binding of this.bindingStore.findBySession(event.sessionId)) {
+      const adapter = this.adapters.get(binding.platform)
+      if (!adapter) continue
+      seenChannels.add(`${binding.platform}|${binding.channelId}|${binding.threadId ?? ''}`)
+      targets.push({ binding, adapter })
+    }
+    this.sweepDeliveryRoutes()
+    for (const route of this.deliveryRoutes.values()) {
+      if (route.sessionId !== event.sessionId) continue
+      const channelKey = `${route.platform}|${route.channelId}|${route.threadId ?? ''}`
+      if (seenChannels.has(channelKey)) continue
+      const adapter = this.adapters.get(route.platform)
+      if (!adapter) continue
+      seenChannels.add(channelKey)
+      targets.push({
+        binding: {
+          id: `delivery|${route.sessionId}|${route.platform}|${route.channelId}|${route.threadId ?? ''}`,
+          workspaceId: this.workspaceId,
+          sessionId: route.sessionId,
+          platform: route.platform,
+          channelId: route.channelId,
+          ...(route.threadId !== undefined ? { threadId: route.threadId } : {}),
+          enabled: true,
+          createdAt: route.at,
+          config: normalizeBindingConfig(route.platform, { responseMode: 'final_only' }),
+        },
+        adapter,
+      })
+    }
+    return targets
   }
 
   /** Send one inbound message's text/attachments into a session (router parity, no access re-check). */
@@ -724,12 +1021,12 @@ export class MessagingGateway {
     // which is the visible side of #726.
     this.sweepStalePermissions(event)
 
-    const bindings = this.bindingStore.findBySession(event.sessionId)
-    if (bindings.length === 0) return
+    // R2 B2: user bindings + ephemeral delivery routes (parallel tasks).
+    const targets = this.fanOutTargets(event)
+    if (targets.length === 0) return
 
-    for (const binding of bindings) {
-      const adapter = this.adapters.get(binding.platform)
-      if (!adapter || !adapter.isConnected()) {
+    for (const { binding, adapter } of targets) {
+      if (!adapter.isConnected()) {
         this.log.warn('dropping session event — adapter not connected', {
           event: 'adapter_not_connected',
           sessionId: event.sessionId,
@@ -748,6 +1045,43 @@ export class MessagingGateway {
           error: err,
         })
       })
+    }
+
+    // R3 P1 (R4 收窄): track PAUSE settlements — 计划送审/凭证/登录交接 also
+    // emit `complete` while the turn is NOT done; consuming the marker on the
+    // resuming `complete` keeps the route alive until the REAL end. A PLAIN
+    // tool permission prompt is NOT a pause (SessionManager does NOT emit a
+    // pause-complete after it — the turn just continues), so marking it here
+    // would leak the marker past the REAL final complete and silently pin
+    // the route: the session's next DESKTOP replies would leak into the chat
+    // (the reviewer's repro 3). Only credential_request / auth_request /
+    // plan_submitted count.
+    if (event.type === 'credential_request' || event.type === 'auth_request'
+      || event.type === 'plan_submitted') {
+      this.pausedTurnSessions.add(event.sessionId)
+    }
+
+    // R3 顺手: an INTERRUPTED (cancelled) turn is over — its route must not
+    // linger and leak later DESKTOP replies of that session into the chat.
+    if (event.type === 'interrupted') {
+      this.clearDeliveryRoutesForSession(event.sessionId)
+      this.pausedTurnSessions.delete(event.sessionId)
+    }
+
+    // R2 B2 cleanup (R3 P1 refined): the turn SETTLED for real — routes
+    // delivered their final reply and are gone. A PAUSED settlement keeps
+    // them (the approval → resume → final answer must still arrive). The
+    // user's BindingStore rows are untouched (bindings are not turn-scoped).
+    if (event.type === 'complete') {
+      if (this.pausedTurnSessions.has(event.sessionId)) {
+        this.pausedTurnSessions.delete(event.sessionId)
+        this.log.info('paused turn resumed — delivery routes kept', {
+          event: 'delivery_routes_kept_paused_resume',
+          sessionId: event.sessionId,
+        })
+      } else {
+        this.clearDeliveryRoutesForSession(event.sessionId)
+      }
     }
   }
 

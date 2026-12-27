@@ -30,7 +30,7 @@ import type { EventSink, RpcServer } from '@polo-ai/server-core/transport'
 import { CLIENT_BROWSER_INVOKE } from '@polo-ai/server-core/transport'
 import type { ISessionManager, IBrowserPaneManager, ExecutePromptAutomationInput } from '@polo-ai/server-core/handlers'
 import { loadCallableCanonicalSkills, createCanonicalSkillTurnController, resolveCanonicalSkillContext, loadProductSpaceSkills } from '../runtime/canonical-skills'
-import { createAssistantBillingHooks, setAssistantBillingRecoverTickSubscriber, AssistantBillingSessionRunRegistry, type AssistantBillingFinishStatus } from '../runtime/assistant-billing'
+import { createAssistantBillingHooks, setAssistantBillingRecoverTickSubscriber, AssistantBillingSessionRunRegistry, type AssistantBillingFinishStatus, type AssistantBillingHooks } from '../runtime/assistant-billing'
 import type { AssistantBillingJournalScope } from '@polo-ai/shared/admin/billing-outbox'
 import { resolveProductSpaceConnection } from '../handlers/rpc/admin'
 import { createAssistantHostToolCallbacks, PublishConfirmationUnavailableError } from './assistant-host-tools'
@@ -168,8 +168,22 @@ import {
   type BackendHostRuntimeContext,
   type PostInitResult,
 } from '@polo-ai/shared/agent/backend'
-import { getAdminThinkingPolicy, getAdminUrl, getLlmConnection, getLlmConnections, getDefaultLlmConnection, getProductSpaceContextStorage, isGenerativeUiCanvasEnabled, isGenerativeUiInlineEnabled, isWebAppArtifactPolicyEnabled, perModelImageInputOverride, resetManagedAnthropicAuthEnvVars, resolveMidStreamBehavior } from '@polo-ai/shared/config'
+import { getAdminThinkingPolicy, getAdminUrl, getFrontDeskExcludedProjects, getLlmConnection, getLlmConnections, getDefaultLlmConnection, getProductSpaceContextStorage, isGenerativeUiCanvasEnabled, isGenerativeUiInlineEnabled, isWebAppArtifactPolicyEnabled, perModelImageInputOverride, resetManagedAnthropicAuthEnvVars, resolveMidStreamBehavior, type LlmConnection } from '@polo-ai/shared/config'
 import { PrivilegedExecutionBroker } from '@polo-ai/server-core/services'
+import {
+  createFrontDeskCoordinator,
+  createFrontDeskStateStore,
+  type FrontDeskCompletePort,
+  type FrontDeskCoordinator,
+  type FrontDeskDecisionLog,
+  type FrontDeskProjectCard,
+  type FrontDeskScope,
+  type FrontDeskSessionPort,
+  type FrontDeskSessionSummary,
+  FRONT_DESK_ESCALATED_THINKING_LEVEL,
+} from '../messaging-front-desk/index.ts'
+import { createProductSpaceContextKey } from '@polo-ai/shared/product-spaces'
+import { listVisibleProjectsForScope } from '../project-members/project-context-resolver'
 import { isValidWorkingDirectory } from '../utils/path-validation'
 import {
   getRuntimeActiveProductSpace,
@@ -306,7 +320,7 @@ import { type ThinkingLevel, type ThinkingPolicy, DEFAULT_THINKING_LEVEL, HELPER
 import type { ThinkingLevelOrigin } from '@polo-ai/shared/sessions'
 import { evaluateAutoLabels } from '@polo-ai/shared/labels/auto'
 import { listLabels, listLabelsFlat, loadLabelConfig } from '@polo-ai/shared/labels/storage'
-import { extractLabelId, parseLabelEntry, resolveSessionLabels, resolveTriggerLabel } from '@polo-ai/shared/labels'
+import { extractLabelId, findLabelBySourceTag, parseLabelEntry, resolveSessionLabels, resolveTriggerLabel, SOURCE_LABEL_PRESETS } from '@polo-ai/shared/labels'
 import { ensureLabelsExist } from '@polo-ai/shared/labels/crud'
 // POO-523: one-time repair of pre-POO-510 empty label ids (non-English names).
 import { repairLegacyLabelIds } from '@polo-ai/shared/labels/repair'
@@ -1411,6 +1425,18 @@ interface ManagedSession {
   enabledSourceSlugs?: string[]
   // Labels applied to this session (additive tags, many-per-session)
   labels?: string[]
+  // POO-514 V4: source tags whose protected source label the user removed
+  // from this session — ensureSourceLabel never re-stamps them (ROUTE-13).
+  sourceLabelSuppressed?: string[]
+  // POO-514 V5: throttled topic summary (front desk 「接着聊」 copy) and the
+  // epoch millis of the copy above. Written ONLY on a successful mini call —
+  // a failed summary keeps the old value.
+  topicSummary?: string
+  topicSummaryAt?: number
+  // V5 throttle baseline (IN-MEMORY ONLY): the countable-message count at
+  // the last successful summary. Absent after reload → 0, so a project
+  // session with ≥6 real messages is summary-eligible at its next turn end.
+  topicSummaryBaselineCount?: number
   // Working directory for this session (used by agent for bash commands)
   workingDirectory?: string
   // SDK cwd for session storage - set once at creation, never changes.
@@ -18285,6 +18311,10 @@ export class SessionManager implements ISessionManager {
     // trigger already consumed it — consumePendingTitleGeneration is
     // exactly-once per turn).
     this.consumePendingTitleGeneration(managed)
+    // POO-514 V5: throttled topic-summary refresh at the turn boundary
+    // (fire-and-forget — never blocks the turn settlement; the throttle and
+    // the failure-keeps-old-value rule live in refreshTopicSummaryThrottled).
+    this.scheduleTopicSummaryRefresh(managed)
     // POO-424: a turn that did not complete normally leaves its in-flight
     // billing runs interrupted — close them so they stop occupying the
     // in-flight admission limit. 'interrupted' is a user stop ('cancelled';
@@ -22218,31 +22248,85 @@ export class SessionManager implements ISessionManager {
   }
 
   /**
-   * Set labels for a session (additive tags, many-per-session).
+   * Set labels for a session (additive tags, many-per-session — REPLACE
+   * semantics for the caller-supplied list).
    * Labels are IDs referencing workspace labels/config.json.
+   * POO-514 V4 (ROUTE-13): removing a protected SOURCE label records its
+   * source tag in `sourceLabelSuppressed`, so ensureSourceLabel never
+   * re-stamps it; re-adding the label lifts the suppression.
    */
   async setSessionLabels(sessionId: string, labels: string[]): Promise<void> {
     const managed = this.sessions.get(sessionId)
     if (managed) {
-      const previous = { labels: managed.labels, sessionStatus: managed.sessionStatus }
-      managed.labels = labels
-      this.noteSessionMetadataTransition(managed, previous)
-      this.setMetadataWriteGuard(managed)
-
-      this.sendEvent({
-        type: 'labels_changed',
-        sessionId: managed.id,
-        labels: managed.labels,
-      }, managed.workspace.id)
-      // Persist in-memory state directly to avoid race with pending queue writes
-      this.persistSession(managed)
-      await this.flushSession(managed.id)
-      // Workaround: Bun's fs.watch({ recursive: true }) on Linux doesn't track
-      // directories created after the watcher started.
-      // https://github.com/oven-sh/bun/issues/15939
-      const watcher = this.configWatchers.get(managed.workspace.rootPath)
-      watcher?.notifyFileChange(`sessions/${sessionId}/session.jsonl`)
+      this.applySourceLabelSuppression(managed, labels)
+      await this.applyLabelsChange(managed, labels)
     }
+  }
+
+  /**
+   * POO-514 V4 (ROUTE-13): the messaging front desk's stamp entry — a message
+   * landing in this session via `platform` labels it with that source's
+   * preset label, UNLESS the user removed it before (suppressed) or it is
+   * already present. Idempotent; unknown source tags and sessions without a
+   * workspace no-op silently. The preset label itself is seeded/looked up in
+   * the workspace's labels/config.json (V3).
+   */
+  async ensureSourceLabel(sessionId: string, sourceTag: string): Promise<void> {
+    const managed = this.sessions.get(sessionId)
+    if (!managed) return
+    // 手动摘掉后同一会话不再自动补上 — a suppressed source is never re-stamped.
+    if ((managed.sourceLabelSuppressed ?? []).includes(sourceTag)) return
+    const label = findLabelBySourceTag(loadLabelConfig(managed.workspace.rootPath).labels, sourceTag)
+    if (!label) return
+    if ((managed.labels ?? []).includes(label.id)) return
+    await this.applyLabelsChange(managed, [...(managed.labels ?? []), label.id])
+  }
+
+  /**
+   * POO-514 V4: diff the outgoing/incoming label lists against the workspace
+   * source presets and maintain `sourceLabelSuppressed` accordingly. Pure
+   * in-memory mutation — the caller's persist ride serializes it.
+   */
+  private applySourceLabelSuppression(managed: ManagedSession, nextLabels: string[]): void {
+    const previous = managed.sourceLabelSuppressed ?? []
+    let suppressed = [...previous]
+    const config = loadLabelConfig(managed.workspace.rootPath)
+    for (const preset of SOURCE_LABEL_PRESETS) {
+      const label = findLabelBySourceTag(config.labels, preset.sourceTag)
+      if (!label) continue
+      const had = (managed.labels ?? []).includes(label.id)
+      const has = nextLabels.includes(label.id)
+      if (had && !has) {
+        // 手动摘掉 → suppress that source (auto-restamp off).
+        if (!suppressed.includes(preset.sourceTag)) suppressed.push(preset.sourceTag)
+      } else if (!had && has) {
+        // Explicitly re-added → the suppression is lifted.
+        suppressed = suppressed.filter(tag => tag !== preset.sourceTag)
+      }
+    }
+    managed.sourceLabelSuppressed = suppressed
+  }
+
+  /** The shared labels write path (user set + front-desk stamp alike). */
+  private async applyLabelsChange(managed: ManagedSession, labels: string[]): Promise<void> {
+    const previous = { labels: managed.labels, sessionStatus: managed.sessionStatus }
+    managed.labels = labels
+    this.noteSessionMetadataTransition(managed, previous)
+    this.setMetadataWriteGuard(managed)
+
+    this.sendEvent({
+      type: 'labels_changed',
+      sessionId: managed.id,
+      labels: managed.labels,
+    }, managed.workspace.id)
+    // Persist in-memory state directly to avoid race with pending queue writes
+    this.persistSession(managed)
+    await this.flushSession(managed.id)
+    // Workaround: Bun's fs.watch({ recursive: true }) on Linux doesn't track
+    // directories created after the watcher started.
+    // https://github.com/oven-sh/bun/issues/15939
+    const watcher = this.configWatchers.get(managed.workspace.rootPath)
+    watcher?.notifyFileChange(`sessions/${managed.id}/session.jsonl`)
   }
 
   /**
@@ -22402,6 +22486,256 @@ export class SessionManager implements ISessionManager {
     void this.generateTitle(managed, pending.userMessage, pending.initialTitle)
   }
 
+  // -------------------------------------------------------------------------
+  // POO-514 V5 — throttled topic summary (front desk 「接着聊」 copy)
+  // -------------------------------------------------------------------------
+
+  /** 新增 ≥6 条可计入消息（相对上次成功摘要）才重算。 */
+  private static readonly TOPIC_SUMMARY_MIN_NEW_MESSAGES = 6
+  /** 距上次成功摘要 ≥30 分钟才重算。 */
+  private static readonly TOPIC_SUMMARY_MIN_INTERVAL_MS = 30 * 60 * 1000
+
+  /**
+   * Turn-boundary entry (fire-and-forget). Only PROJECT-BOUND sessions are
+   * maintained (只维护带项目会话); one-shot CLI runtimes never start an
+   * auxiliary agent (same rule as generateTitle).
+   */
+  private scheduleTopicSummaryRefresh(managed: ManagedSession): void {
+    if (this.cliAuthority) return
+    if (!managed.projectId) return
+    void this.refreshTopicSummaryThrottled(managed).catch((error: unknown) => {
+      sessionLog.warn(`[topicSummary] Throttled refresh failed for session ${managed.id}:`, error)
+    })
+  }
+
+  /**
+   * The throttle: recompute only when ≥6 NEW countable messages arrived since
+   * the last successful summary, OR the last successful summary is ≥30 minutes
+   * old (or never ran). Runs against the in-memory copy — updateTopicSummary
+   * owns the model call and writes the result only on success.
+   */
+  private async refreshTopicSummaryThrottled(managed: ManagedSession): Promise<void> {
+    await this.ensureMessagesLoaded(managed)
+    const now = Date.now()
+    const newMessages = this.countableTopicMessages(managed).length - (managed.topicSummaryBaselineCount ?? 0)
+    if (managed.topicSummaryAt === undefined) {
+      // 从未算过：只按「新增 ≥6 条」准入（30 分钟分支需要「上次」才成立）。
+      if (newMessages < SessionManager.TOPIC_SUMMARY_MIN_NEW_MESSAGES) return
+    } else {
+      const elapsed = now - managed.topicSummaryAt
+      if (
+        elapsed < SessionManager.TOPIC_SUMMARY_MIN_INTERVAL_MS
+        && newMessages < SessionManager.TOPIC_SUMMARY_MIN_NEW_MESSAGES
+      ) {
+        return
+      }
+    }
+    const wrote = await this.updateTopicSummary(managed)
+    // The baseline advances ONLY on a successful write — a failed (or empty)
+    // summary keeps the old value AND the eligibility, so the next eligible
+    // turn end retries without waiting another 30 minutes.
+    if (wrote) {
+      managed.topicSummaryBaselineCount = this.countableTopicMessages(managed).length
+    }
+  }
+
+  /** User/assistant final turns only — tool noise never drives the throttle. */
+  private countableTopicMessages(managed: ManagedSession): Array<{ type: 'user' | 'assistant'; content: string }> {
+    return managed.messages
+      .filter(m => (m.role === 'user' || m.role === 'assistant') && !m.isIntermediate)
+      .map(m => ({ type: m.role as 'user' | 'assistant', content: m.content }))
+  }
+
+  /**
+   * POO-514 V5: one mini-model call that summarizes the conversation into
+   * `topicSummary` (front desk 「接着聊」 copy). Failure (throw / null / empty)
+   * keeps the old value untouched (失败保留旧值). Only PROJECT-BOUND sessions
+   * are maintained. The temporary-agent construction mirrors generateTitle's
+   * (helper call → HELPER_THINKING_LEVEL pin).
+   */
+  private async updateTopicSummary(managed: ManagedSession): Promise<boolean> {
+    if (!managed.projectId) return false
+    await this.ensureMessagesLoaded(managed)
+    const messages = this.countableTopicMessages(managed)
+    if (messages.length === 0) return false
+
+    let agent: AgentInstance | null = managed.agent
+    let isTemporary = false
+    if (!agent) {
+      if (!managed.llmConnection) {
+        sessionLog.info(`[topicSummary] No agent and no connection for session ${managed.id}; keeping old summary`)
+        return false
+      }
+      try {
+        const context = await this.resolveManagedAssistantBackendContext(managed)
+        const connection = context.connection
+        agent = createBackendFromConnection(context.connection?.slug ?? managed.llmConnection!, {
+          workspace: managed.workspace,
+          managedBilling: this.assistantBillingFor(managed, connection),
+          miniModel: connection ? (getMiniModel(connection) ?? connection.defaultModel) : undefined,
+          session: {
+            id: `topic-summary-${managed.id}`,
+            workspaceRootPath: managed.workspace.rootPath,
+            llmConnection: managed.llmConnection,
+            // POO-514 V5: the summary agent is a helper call — pinned to
+            // thinking off (without the pin it would inherit the 'max'
+            // built-in default; the pin is asserted in topic-summary.isolated).
+            thinkingLevel: HELPER_THINKING_LEVEL,
+            createdAt: Date.now(),
+            lastUsedAt: Date.now(),
+          },
+          sessionStorage: this.sessionStorage,
+          isHeadless: true,
+        }, buildBackendHostRuntimeContext()) as AgentInstance
+        await agent.postInit()
+        isTemporary = true
+      } catch (error) {
+        sessionLog.warn(`[topicSummary] Failed to create temporary agent for session ${managed.id}; keeping old summary:`, error)
+        return false
+      }
+    }
+
+    try {
+      const summary = await generateConversationSummary(messages, agent.runMiniCompletion.bind(agent))
+      const trimmed = summary?.trim()
+      if (!trimmed) {
+        sessionLog.info(`[topicSummary] Empty summary for session ${managed.id}; keeping old value`)
+        return false
+      }
+      managed.topicSummary = trimmed
+      managed.topicSummaryAt = Date.now()
+      this.persistSession(managed)
+      await this.flushSession(managed.id)
+      sessionLog.info(`[topicSummary] Updated topic summary for session ${managed.id}`)
+      return true
+    } catch (error) {
+      // 失败保留旧值 — the throttle's baseline does not advance either.
+      sessionLog.warn(`[topicSummary] Failed for session ${managed.id}; keeping old value:`, error)
+      return false
+    } finally {
+      if (isTemporary && agent) {
+        agent.destroy()
+      }
+    }
+  }
+
+  /**
+   * POO-516 V15: the SESSION-LESS completion entry for the messaging front
+   * desk (V6 rules/judge/escalation) and the first-insight engine (V13) —
+   * one model call that owns NO session, writes NO history and leaves NO
+   * agent behind (temporary agent, destroyed in `finally`).
+   *
+   * The thinking level is decided BY THE CALLER (按调用参数定级别): the deep
+   * judgment passes its own level and is deliberately NOT pinned off here.
+   * The mini path (quick judge / insight summaries) defaults to
+   * HELPER_THINKING_LEVEL (off) as its ARGUMENT DEFAULT — asserted in
+   * helper-agent-thinking-pin.isolated — while an explicit
+   * `thinkingLevel` always wins over the default.
+   *
+   * Billing rides the caller-provided `managedBilling` (裁决 1: helper calls
+   * on an admin-managed connection ARE billed, bounded by the front-desk
+   * budget constants; V6 wires the scope-extracted version).
+   */
+  async runHeadlessCompletion(input: {
+    workspaceRootPath: string
+    prompt: string
+    /**
+     * Pre-resolved connection (the front desk / insight engine usually
+     * holds one already). Wins over the slug.
+     */
+    connection?: LlmConnection
+    /** Connection slug; omitted → workspace default → global default. */
+    llmConnection?: string
+    /** Quick paths (mini model). */
+    mini?: boolean
+    /**
+     * Explicit caller level (e.g. the front desk's escalation tier).
+     * Wins over the mini default; absent + mini → HELPER_THINKING_LEVEL;
+     * absent + !mini → the backend's default level resolution.
+     */
+    thinkingLevel?: ThinkingLevel
+    /** Observability slug for the temporary session id. */
+    purpose?: string
+    /** 裁决 1: billing hooks for admin-managed connections (V6 wires). */
+    managedBilling?: Parameters<typeof createBackendFromConnection>[1]['managedBilling']
+    /**
+     * POO-516 修复轮（P1-5b）: scope-provided billing — when the caller names
+     * the account+space instead of building hooks itself, the SAME
+     * scope-hook resolution the front desk uses applies (admin-managed
+     * connections ARE billed). Unavailable scope → unbilled (never throws).
+     */
+    billingScope?: { accountId: string; productSpaceId: string }
+  }): Promise<string> {
+    const purpose = input.purpose ?? 'completion'
+    const connection = input.connection ?? resolveSessionConnection(input.llmConnection, undefined)
+    if (!connection) {
+      throw new Error(`HEADLESS_COMPLETION_NO_CONNECTION: no LLM connection available for ${purpose}`)
+    }
+    let managedBilling = input.managedBilling
+    if (managedBilling === undefined && input.billingScope) {
+      try {
+        managedBilling = this.assistantBillingHooksForScope(input.billingScope, connection)
+      } catch (billingError) {
+        // R2 P2 (计费 fail-closed 对齐 :3707): the scope exists but the
+        // billing hooks are unavailable (signed-out / offline read-only) —
+        // the call proceeds UNBILLED, but never silently: the skip is logged
+        // explicitly so an admin-audited connection cannot lose metered turns
+        // without a trace.
+        sessionLog.warn(
+          `[runHeadlessCompletion] billing scope unavailable for ${purpose} — proceeding WITHOUT billing hooks:`,
+          billingError instanceof Error ? billingError.message : String(billingError),
+        )
+      }
+    }
+
+    const thinkingLevel: ThinkingLevel | undefined = input.thinkingLevel
+      ?? (input.mini ? HELPER_THINKING_LEVEL : undefined)
+
+    // Session-less call: fall back to a minimal workspace descriptor rooted
+    // at the caller's path when this runtime has no bound workspace.
+    const workspace: Workspace = this.runtimeWorkspace ?? {
+      id: `headless-${purpose}`,
+      name: 'Headless',
+      rootPath: input.workspaceRootPath,
+      createdAt: Date.now(),
+    } as Workspace
+
+    const agent = createBackendFromConnection(connection.slug, {
+      workspace,
+      managedBilling,
+      miniModel: getMiniModel(connection) ?? connection.defaultModel,
+      session: {
+        id: `headless-${purpose}-${Date.now()}`,
+        workspaceRootPath: input.workspaceRootPath,
+        llmConnection: connection.slug,
+        ...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
+        createdAt: Date.now(),
+        lastUsedAt: Date.now(),
+      },
+      sessionStorage: this.sessionStorage,
+      isHeadless: true,
+    }, buildBackendHostRuntimeContext()) as AgentInstance
+
+    try {
+      await agent.postInit()
+      // POO-516 修复轮（P1-4）: the escalated tier (mini:false) passes its
+      // real thinking level — runMiniCompletion without it hardwires the mini
+      // model + thinking off, so BOTH judge tiers rode the mini model (the
+      // reviewer's repro). Quick keeps the legacy shape byte-identical.
+      const completion = await agent.runMiniCompletion(
+        input.prompt,
+        input.mini ? undefined : { thinkingLevel: thinkingLevel ?? DEFAULT_THINKING_LEVEL },
+      )
+      const trimmed = completion?.trim()
+      if (!trimmed) {
+        throw new Error(`HEADLESS_COMPLETION_EMPTY: the model returned no completion for ${purpose}`)
+      }
+      return trimmed
+    } finally {
+      agent.destroy()
+    }
+  }
+
   /**
    * Generate an AI title for a session from the user's first message.
    * Uses the agent's generateTitle() method which handles provider-specific SDK calls.
@@ -22527,6 +22861,236 @@ export class SessionManager implements ISessionManager {
    * clear the one-shot flag and persist the cleared header. Sessions without
    * the flag (enterprise, fresh personal, keep-class) never gain a message.
    */
+  /**
+   * POO-514 V6: append a NON-TURN info message to a session (前台「已转到
+   * B 项目 › 标题」通知). Never starts or interrupts a turn; the notice rides
+   * the same persist/flush/emit path as the lossy-resume notice.
+   */
+  async appendSessionNotice(sessionId: string, message: string): Promise<void> {
+    const managed = this.sessions.get(sessionId)
+    if (!managed) return
+    const notice: Message = {
+      id: generateMessageId(),
+      role: 'info',
+      content: message,
+      timestamp: this.monotonic(),
+    }
+    managed.messages.push(notice)
+    this.sendEvent({
+      type: 'info',
+      sessionId: managed.id,
+      message: notice.content,
+      timestamp: notice.timestamp,
+    }, managed.workspace.id)
+    this.persistSession(managed)
+    try {
+      await this.flushSession(managed.id)
+    } catch (error) {
+      sessionLog.warn(`Failed to flush the session notice for ${managed.id}:`, error)
+    }
+  }
+
+  /**
+   * POO-516 V6 (裁决 1): the SESSION-LESS scope billing hooks — the front
+   * desk's judgment calls and the topic summaries on an ADMIN-managed
+   * connection ARE billed (bounded by the front-desk budgets), through the
+   * SAME hooks/protocol as {@link assistantBillingFor} minus the session
+   * run registry (a headless completion has no session lifecycle to attach
+   * runs to).
+   */
+  assistantBillingHooksForScope(
+    input: { accountId: string; productSpaceId: string },
+    connection: { slug: string; managedBy?: 'admin' } | null | undefined,
+  ): AssistantBillingHooks | undefined {
+    if (this.cliAuthority?.desktopManaged) return undefined
+    if (connection?.managedBy !== 'admin') return undefined
+    const adminOrigin = getAdminUrl()
+    if (!adminOrigin || isRuntimeOfflineReadOnly()) {
+      throw new Error('Trusted assistant billing scope is unavailable')
+    }
+    const scope: AssistantBillingJournalScope = {
+      subjectKind: 'polo_assistant',
+      adminOrigin,
+      accountId: input.accountId,
+      productSpaceId: input.productSpaceId,
+    }
+    const fence = getRuntimeFenceGeneration()
+    const accountGeneration = getTrustedAccountGeneration()
+    return createAssistantBillingHooks(scope, () => {
+      const current = getRuntimeActiveProductSpaceScope()
+      return !!current
+        && current.accountId === scope.accountId
+        && current.productSpaceId === scope.productSpaceId
+        && getRuntimeFenceGeneration() === fence
+        && getTrustedAccountGeneration() === accountGeneration
+        && getAdminUrl() === scope.adminOrigin
+        && !isRuntimeOfflineReadOnly()
+        && getLlmConnection(connection.slug)?.managedBy === 'admin'
+    })
+  }
+
+  // -------------------------------------------------------------------------
+  // POO-514 V6 — the front desk port (the gateway seam's brain)
+  // -------------------------------------------------------------------------
+
+  private frontDeskCoordinator: FrontDeskCoordinator | null = null
+
+  /** POO-514 V6: the ISessionManager.frontDesk port (lazy composition). */
+  get frontDesk(): FrontDeskCoordinator {
+    return this.buildFrontDeskCoordinator()
+  }
+
+  /**
+   * The front desk coordinator, wired to THIS manager (the production
+   * composition of the messaging-front-desk ports). Lazy — a runtime that
+   * never receives messaging traffic never builds it.
+   */
+  protected buildFrontDeskCoordinator(): FrontDeskCoordinator {
+    if (this.frontDeskCoordinator) return this.frontDeskCoordinator
+    const workspace: Workspace = this.runtimeWorkspace ?? ({ id: 'front-desk', name: 'FrontDesk', rootPath: join(process.cwd(), '.polo-front-desk'), createdAt: Date.now() } as Workspace)
+    const messagingDir = join(workspace.rootPath, 'messaging')
+    const stateStore = createFrontDeskStateStore(messagingDir)
+
+    const scopeOf = (): FrontDeskScope | null => {
+      const scope = getRuntimeActiveProductSpaceScope()
+      return scope ? { accountId: scope.accountId, productSpaceId: scope.productSpaceId } : null
+    }
+    const summaryOf = (managed: ManagedSession): FrontDeskSessionSummary => ({
+      sessionId: managed.id,
+      projectId: managed.projectId ?? null,
+      title: managed.name ?? managed.id,
+      lastMessageAt: managed.lastMessageAt ?? managed.createdAt ?? 0,
+      ...(managed.topicSummary !== undefined ? { topicSummary: managed.topicSummary } : {}),
+      ...(managed.topicSummaryAt !== undefined ? { topicSummaryAt: managed.topicSummaryAt } : {}),
+      ...(managed.hidden === true ? { hidden: true } : {}),
+    })
+
+    const sessionPort: FrontDeskSessionPort = {
+      listSpaceSessions: () => {
+        const rows: FrontDeskSessionSummary[] = []
+        for (const managed of this.sessions.values()) {
+          if (managed.hidden) continue
+          rows.push(summaryOf(managed))
+        }
+        return rows.sort((a, b) => b.lastMessageAt - a.lastMessageAt)
+      },
+      getContext: (sessionId) => {
+        const managed = this.sessions.get(sessionId)
+        if (!managed) return null
+        return {
+          sessionId: managed.id,
+          projectId: managed.projectId ?? null,
+          title: managed.name ?? managed.id,
+          ...(managed.sourceLabelSuppressed !== undefined ? { sourceLabelSuppressed: managed.sourceLabelSuppressed } : {}),
+          ...(managed.topicSummary !== undefined ? { topicSummary: managed.topicSummary } : {}),
+          ...(managed.topicSummaryAt !== undefined ? { topicSummaryAt: managed.topicSummaryAt } : {}),
+        }
+      },
+      createSession: async ({ projectId, name }) => {
+        const created = await this.createSession(workspace.id, {
+          projectId,
+          ...(name !== undefined ? { name } : {}),
+        })
+        const managed = this.sessions.get(created.id)
+        return { sessionId: created.id, title: managed?.name ?? created.id }
+      },
+      sendMessage: async (sessionId, message) => {
+        await this.sendMessage(sessionId, message, undefined, undefined, { invocationSource: 'messaging' })
+      },
+      cancelIfProcessing: async (sessionId) => {
+        const managed = this.sessions.get(sessionId)
+        if (!managed || !managed.isProcessing) return false
+        await this.cancelProcessing(sessionId, true)
+        return true
+      },
+      appendSessionNotice: (sessionId, message) => this.appendSessionNotice(sessionId, message),
+      ensureSourceLabel: (sessionId, sourceTag) => this.ensureSourceLabel(sessionId, sourceTag),
+      defaultProjectId: () => {
+        const scope = scopeOf()
+        if (!scope) return null
+        const marker = loadPreferences().defaultProjectEntry?.[
+          createProductSpaceContextKey(scope.accountId as never, scope.productSpaceId as never)
+        ]
+        return marker?.defaultProjectId ?? null
+      },
+      recentDigest: (sessionId) => {
+        const managed = this.sessions.get(sessionId)
+        if (!managed) return null
+        const countable = managed.messages
+          .filter(m => (m.role === 'user' || m.role === 'assistant') && !m.isIntermediate)
+          .slice(-6)
+        if (countable.length === 0) return managed.topicSummary ?? null
+        const digest = countable.map(m => `${m.role === 'user' ? '用户' : '助手'}: ${String(m.content).slice(0, 120)}`).join('；')
+        return digest.slice(0, 600)
+      },
+    }
+
+    const projectsPort = {
+      listProjects: async (): Promise<FrontDeskProjectCard[] | null> => {
+        const scope = scopeOf()
+        if (!scope) return null
+        const rows = await listVisibleProjectsForScope({ accountId: scope.accountId, productSpaceId: scope.productSpaceId })
+        if (!rows) return null
+        return rows.map(row => ({
+          projectId: row.id,
+          name: row.name,
+          ...(row.purpose !== undefined ? { purpose: row.purpose } : {}),
+          ...(row.instructions !== undefined ? { instructions: row.instructions } : {}),
+        }))
+      },
+    }
+
+    const complete: FrontDeskCompletePort = {
+      complete: async ({ prompt, tier }) => {
+        const scope = scopeOf()
+        const connection = resolveSessionConnection(undefined, undefined)
+        const billing = scope
+          ? this.assistantBillingHooksForScope({ accountId: scope.accountId, productSpaceId: scope.productSpaceId }, connection)
+          : undefined
+        return await this.runHeadlessCompletion({
+          workspaceRootPath: workspace.rootPath,
+          prompt,
+          mini: tier === 'quick',
+          // POO-516 修复轮（P1-4）: the escalated tier names its level —
+          // paired with the 25s window ('high'; NOT 'max', which saturates
+          // past the budget). The level rides into runMiniCompletion's
+          // escalated option → DEFAULT model + real thinking.
+          ...(tier === 'quick'
+            ? { thinkingLevel: 'off' as ThinkingLevel }
+            : { thinkingLevel: FRONT_DESK_ESCALATED_THINKING_LEVEL }),
+          purpose: `front-desk-${tier}`,
+          ...(billing !== undefined ? { managedBilling: billing } : {}),
+        })
+      },
+    }
+
+    const log: FrontDeskDecisionLog = {
+      decision: (entry) => {
+        sessionLog.info(`[front_desk_decision] ${JSON.stringify(entry)}`)
+      },
+    }
+
+    this.frontDeskCoordinator = createFrontDeskCoordinator({
+      sessionPort,
+      projectsPort,
+      complete,
+      stateStore,
+      log,
+      getScope: scopeOf,
+      getExcludedProjectIds: (scope) => {
+        try {
+          return getFrontDeskExcludedProjects(
+            createProductSpaceContextKey(scope.accountId as never, scope.productSpaceId as never),
+          )
+        } catch {
+          return []
+        }
+      },
+      hasConnection: () => resolveSessionConnection(undefined, undefined) !== null,
+    })
+    return this.frontDeskCoordinator
+  }
+
   private async maybeAppendLossyResumeNotice(
     managed: ManagedSession,
     infoMessage: string,

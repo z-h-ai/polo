@@ -31,7 +31,7 @@ import {
   startInvocationCredentialProxy,
   type InvocationCredentialProxy,
 } from '../credentials/index.ts';
-import { loadPreferences, formatPreferencesForPrompt, resolvePromptIdentityName, getCoAuthorPreference } from '../config/preferences.ts';
+import { loadPreferences, formatPreferencesForPrompt, resolveNotesScopeKey, resolvePromptIdentityName, getCoAuthorPreference } from '../config/preferences.ts';
 import type { FileAttachment } from '../utils/files.ts';
 import { attachmentPromptLines } from './attachment-prompt-lines.ts';
 import type { LLMQueryRequest, LLMQueryOptions, LLMQueryResult } from './llm-tool.ts';
@@ -1600,6 +1600,9 @@ export class ClaudeAgent extends BaseAgent {
       // identity — never from prefs.name (retired).
       const currentPreferencesPrompt = formatPreferencesForPrompt({
         identityName: resolvePromptIdentityName(this.config.session),
+        // POO-516 V15: the CURRENT space's 了解 entries ride the pinned
+        // prompt (拿不到 space → undefined → byte-identical output).
+        notesScopeKey: resolveNotesScopeKey(this.config.session),
       });
       const currentCoAuthorPref = getCoAuthorPreference();
 
@@ -3860,19 +3863,49 @@ This is a branched conversation. All prior messages in this conversation are par
    * Run a simple text completion using Claude SDK.
    * No tools, empty system prompt - just text in → text out.
    * Uses the same auth infrastructure as the main agent.
+   *
+   * POO-516 修复轮（P1-4）: `opts.thinkingLevel` (a real level, not 'off')
+   * escalates the call onto the INVOCATION-DEFAULT model with that thinking
+   * level resolved through the same resolver as chat() — the front desk's
+   * escalated judge tier rides this. Without the option the legacy shape is
+   * byte-identical (mini model, thinking disabled) for every existing caller
+   * (title generation, summaries, queryLlm).
    */
-  async runMiniCompletion(prompt: string): Promise<string | null> {
+  async runMiniCompletion(prompt: string, opts?: { thinkingLevel?: ThinkingLevel }): Promise<string | null> {
     if (!this.config.miniModel) {
       throw new Error('ClaudeAgent.runMiniCompletion: config.miniModel is required');
     }
     const model = this.config.miniModel;
+    const escalated = opts?.thinkingLevel !== undefined && opts.thinkingLevel !== 'off';
+    const baseOptions = this.getInvocationDefaultOptions();
+    // R2 B5: the escalated tier runs on the AGENT'S OWN model (this._model =
+    // the connection's default model the factory resolved) — the invocation
+    // default options never carry a model (the SDK/CLI default would apply,
+    // a different model than the session's connection), and the thinking
+    // budget is resolved against THAT model too (the previous implementation
+    // resolved against the MINI identity, so a non-Claude mini meant the
+    // escalated call ran with thinking fully off).
+    const escalatedModel =
+      (typeof this._model === 'string' && this._model.length > 0 ? this._model : undefined)
+      ?? (typeof (this.config as { model?: string }).model === 'string' && (this.config as { model?: string }).model!.length > 0 ? (this.config as { model?: string }).model : undefined)
+      ?? (typeof baseOptions.model === 'string' && baseOptions.model.length > 0 ? baseOptions.model : undefined)
+      ?? model;
 
     const options = {
-      ...this.getInvocationDefaultOptions(),
-      model,
+      ...baseOptions,
+      // Escalated: EXPLICITLY pin the connection default model (a tier that
+      // means "the bigger model" must not depend on the CLI's own default).
+      ...(escalated ? { model: escalatedModel } : { model }),
       maxTurns: 1,
       systemPrompt: 'Reply with ONLY the requested text. No explanation.', // Minimal - no Claude Code preset
-      thinking: { type: 'disabled' as const },
+      ...(escalated
+        ? resolveClaudeThinkingOptions({
+            thinkingLevel: opts!.thinkingLevel!,
+            model: escalatedModel,
+            providerType: this.config.providerType,
+            minimizeThinking: false,
+          })
+        : { thinking: { type: 'disabled' as const } }),
     };
 
     let result = '';

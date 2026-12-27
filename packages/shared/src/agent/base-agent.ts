@@ -1910,7 +1910,7 @@ ${formattedMessages}
    * @param prompt - The prompt to send
    * @returns The model's response text, or null if completion fails
    */
-  abstract runMiniCompletion(prompt: string): Promise<string | null>;
+  abstract runMiniCompletion(prompt: string, opts?: { thinkingLevel?: ThinkingLevel }): Promise<string | null>;
 
   /**
    * Execute an LLM query using the agent's auth infrastructure.

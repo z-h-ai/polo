@@ -7,6 +7,8 @@ export * from './model-fetcher.ts';
 export * from './preferences.ts';
 export * from './home-recent.ts';
 export * from './home-quick-access.ts';
+export * from './first-run.ts';
+export * from './first-insight-limits.ts';
 export * from './default-project-entry.ts';
 export * from './organization-context.ts';
 export * from './storage.ts';

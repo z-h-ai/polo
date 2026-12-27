@@ -69,6 +69,7 @@ initAdminClientIdentity()
 import { join, delimiter } from 'path'
 import { existsSync, readFileSync } from 'fs'
 import { RPC_CHANNELS, LEGACY_OPEN_DEEP_LINK_SCHEME } from '@polo-ai/shared/protocol'
+import { createProductSpaceContextKey } from '@polo-ai/shared/product-spaces'
 import { SessionManager, setSessionPlatform, setSessionRuntimeHooks } from '@polo-ai/server-core/sessions'
 import { registerAllRpcHandlers } from './handlers/index'
 import {
@@ -161,7 +162,10 @@ import { createDingtalkConnectorDataPlane } from './connectors/dingtalk-data-pla
 import { backfillConnectorOwners, cancelAllConnectorSessions, rebuildWechatWorkspaceMappings, sweepStaleConnectingRows } from './handlers/connectors'
 import { configureFeishuChannelOrchestrator, getFeishuChannelOrchestrator, type OrchestratorLogger } from './connectors/feishu-channel-orchestrator'
 import { createFeishuConnectorDataPlane } from './connectors/feishu-data-plane'
+import { configureWecomChannelOrchestrator, getWecomChannelOrchestrator } from './connectors/wecom-channel-orchestrator'
+
 import { createWecomConnectorDataPlane } from './connectors/wecom-data-plane'
+import { parseWecomCredentialValue, type WecomCredentials } from './connectors/wecom-driver'
 import {
   removeElectronRuntimeDiscovery,
   writeElectronRuntimeDiscovery,
@@ -1569,6 +1573,32 @@ app.whenReady().then(async () => {
             enableMessaging: true,
             logger: channelLogger,
           })
+          // POO-516 修复轮（P1-2）: the WECOM orchestrator rides the same
+          // configure point — without it the singleton runs unconfigured
+          // (hooks EMPTY, handleWecomConnected a no-op) and a fresh connect
+          // never leaves the 连接中 card. resolveCredentials mirrors the
+          // handlers' credential key read (the boot restore's orphan check).
+          const readWecomCredentials: (scope: { accountId: string; productSpaceId: string }) => Promise<WecomCredentials | null> = async (wecomScope) => {
+            try {
+              const stored = await getCredentialManager().get({
+                type: 'connector',
+                accountId: wecomScope.accountId,
+                spaceId: wecomScope.productSpaceId,
+                connectorId: 'wecom',
+              })
+              return stored?.value ? parseWecomCredentialValue(stored.value) : null
+            } catch {
+              return null
+            }
+          }
+          configureWecomChannelOrchestrator({
+            server: instance.wsServer,
+            registry: messagingHandle.registry,
+            resolveCredentials: readWecomCredentials,
+            enableMessaging: true,
+            logger: channelLogger,
+          })
+
           if (sweepAccountId && sweepSpaceId) {
             // POO-513 U6 (FCHAT-08): fire-and-forget identity backfill for
             // connected-but-ownerless rows (pre-U5 rows). Never blocks boot.
@@ -1583,6 +1613,46 @@ app.whenReady().then(async () => {
                 .catch((restoreErr) => {
                   mainLog.warn('[connectors] feishu channel restore failed:', restoreErr)
                 })
+              // POO-516 修复轮（P1-2）: the wecom boot restore — same fire-
+              // and-forget discipline; credentials unreadable = the
+              // orchestrator's 孤儿清理 removes the dead row.
+              const wecomScope = { accountId: sweepAccountId, productSpaceId: sweepSpaceId }
+              void readWecomCredentials(wecomScope)
+                .then((credentials) =>
+                  getWecomChannelOrchestrator().restoreChannelsForActiveSpace(workspaceId, wecomScope, credentials))
+                .catch((restoreErr) => {
+                  mainLog.warn('[connectors] wecom channel restore failed:', restoreErr)
+                })
+            }
+            // POO-516 修复轮（P2 SETUP-12 at startup）: the connected-once
+            // backfill ALSO runs at boot — the lazy backfill rode only the
+            // first connectors:GET, so an upgrade user could see the SETUP
+            // window flash on the home mount before that read landed. Same
+            // one-shot semantics: never rewrites an existing marker.
+            try {
+              const { readConnectorInstances } = await import('@polo-ai/shared/connectors/storage')
+              const { getSetupEntry, updateSetupEntry } = await import('@polo-ai/shared/config')
+              const key = createProductSpaceContextKey(sweepAccountId as never, sweepSpaceId as never)
+              if (getSetupEntry(key).connectedOnceAt === undefined
+                && readConnectorInstances(sweepAccountId, sweepSpaceId).some(row => row.status === 'connected')) {
+                updateSetupEntry(key, { connectedOnceAt: Date.now() })
+              }
+              // POO-516 R3.5 裁决: 升级用户自动补跑一次认识（有已连数据来源
+              // && insightDoneAt 缺失 && runs<2 —— helper 内把门），fire-and-
+              // forget，绝不阻塞 boot；交底卡出现即如实交底。
+              const { autoStartInsightForUpgradedScope } = await import('./handlers/connectors')
+              void autoStartInsightForUpgradedScope({
+                server: instance.wsServer,
+                sessionManager: instance.sessionManager,
+                accountId: sweepAccountId,
+                productSpaceId: sweepSpaceId,
+                workspaceId: localWorkspaceIds[0],
+              }).catch((autoRunErr) => {
+                mainLog.warn('[connectors] upgraded-scope insight auto-run failed:', autoRunErr)
+              })
+            } catch (backfillErr) {
+              mainLog.warn('[connectors] SETUP-12 boot backfill failed:', backfillErr)
+
             }
           }
         } catch (err) {
