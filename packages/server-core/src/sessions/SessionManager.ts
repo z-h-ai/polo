@@ -15458,11 +15458,14 @@ export class SessionManager implements ISessionManager {
       sessionLog.info(`sendMessage: session ${sessionId} is being deleted — the send converges silently (nothing persisted)`)
       return
     }
-    // POO-565 U8 (Q22) branch ③: a new user message IS the feedback — a
+    // POO-565 U8 (Q22) branch ③: a new USER message IS the feedback — a
     // waiting plan-mode confirmation is released and the capsule collapses
     // BEFORE the turn machinery; the message continues through the normal
-    // path below (steer/queue/new turn), never lost.
-    this.releasePlanModeRequestForFeedback(managed)
+    // path below (steer/queue/new turn), never lost. Internal continuations
+    // (the Goal host) are not user feedback and leave the capsule alone.
+    if (!internalContinuation) {
+      this.releasePlanModeRequestForFeedback(managed)
+    }
     this.setLastMessageClientId(sessionId, rpcContext?.callerClientId)
 
     // Every entry that can push a session into processing must have the
