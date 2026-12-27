@@ -66,7 +66,7 @@ description: polo 客户端仓库「测试与门禁」这一步的规定——�
 
 ### 4. `scripts/` 不在门禁 typecheck 范围（2026-12，POO-549 发现 dev 既有 4 处类型错）
 
-scripts 下的类型错误不红门禁、会越积越多；写脚本时自跑 `bunx tsc --noEmit` 自检。是否把 scripts 扩进门禁范围另立卡裁决。
+scripts 下的类型错误不红门禁、会越积越多。根 tsconfig 的 include 只有 `src/**/*`，裸跑 `bunx tsc --noEmit` 查不到 scripts；逐文件 `bunx tsc --noEmit scripts/<文件>` 只能做无项目上下文的基本自检。是否把 scripts 扩进门禁范围另立卡裁决。
 
 ## 诊断开关（回合运行时，POO-479）
 

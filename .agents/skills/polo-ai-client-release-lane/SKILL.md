@@ -20,7 +20,7 @@ description: polo 客户端仓库「发版」这一步的规定——取号发�
 3. 中途断了：重跑 `git-flow-release-finish --resume "<发布说明>"` 接着发。
 4. 上线核验：三件套全过——CI success ＋ 更新通道版本翻转 ＋ 三平台更新包 206 可达——然后 `git-flow-release-finish --done` 交还窗口（核验的自主/必问边界见验收技能 `../polo-ai-client-acceptance-facts/SKILL.md`）。
 
-完成的标志：已上线、更新通道核验过、窗口已用 `--done` 交还。
+完成的标志：已上线、上线核验三件套全过、窗口已用 `--done` 交还。
 
 各步的规则与例外见下面各节。
 
@@ -34,7 +34,7 @@ description: polo 客户端仓库「发版」这一步的规定——取号发�
 - 号由发号器在收尾那一刻分配；发布分支名里预写的号只是预测。同一时间只有一个版本在发，别人在发时会直接告诉你等谁。
 - 收尾时如果分支上预写的号与发出的号不同，发号器会改写版本文件并停下：做完随版本号变化的收尾后，用 `git-flow-release-finish --resume "<发布说明>"` 接着发。推送后任何一步断掉，也是重跑 `--resume`。
 - CI 失败重跑 failed，不换号；要改内容用 `git-flow-release-finish --abandon` 作废后重来（号已经推出去就作跳号，没推出去不作跳号）。
-- 看谁在发：`git-flow-release-finish --status`。上线并核验更新通道后必须 `git-flow-release-finish --done` 交还。不交还的后果：已上线的版本，下一个版本取号时会自动交还；没上线的版本，下一个版本要等它超时（且没有 CI 在跑）才能接管。
+- 看谁在发：`git-flow-release-finish --status`。上线核验三件套（CI success ＋ 更新通道版本翻转 ＋ 三平台更新包 206 可达）全过后必须 `git-flow-release-finish --done` 交还。不交还的后果：已上线的版本，下一个版本取号时会自动交还；没上线的版本，下一个版本要等它超时（且没有 CI 在跑）才能接管。
 - 有发布运行在排队、进行中或等生产放行时不能接管别人的窗口；出口是拒绝或取消那条运行。
 
 ## 不得绕过
