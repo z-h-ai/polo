@@ -859,6 +859,7 @@
   "chat.tokensUsed": "{{displayCount}} tokens used",
   "chat.turnDetails": "Turn Details",
   "chat.turnStop.compactionFailed": "The earlier conversation couldn't be tidied up, so this message hasn't been sent yet.",
+  "chat.turnStop.compactionLoop": "The conversation filled up again right after tidying, several times in a row, so I stopped the automatic tidy-up to avoid looping. Send /compact to tidy manually, or start a new session.",
   "chat.turnStop.incomplete": "This part isn't finished, so I stopped here. Reply with anything and it will pick up where it left off.",
   "chat.turnStop.noResponse": "This message didn't get a response.",
   "chat.turnStop.planNoProgress": "Two rounds in a row made no progress, so I stopped here. Reply with anything and it will pick up where it left off.",

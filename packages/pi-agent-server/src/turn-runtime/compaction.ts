@@ -211,6 +211,112 @@ export interface PoloMicrocompactCompactionEvent {
 
 export type PoloCompactionEventData = PoloEnvelopeCompactionEvent | PoloMicrocompactCompactionEvent;
 
+// ---------------------------------------------------------------------------
+// POO-569 B4 — the compaction-loop breaker's entry derivation
+// ---------------------------------------------------------------------------
+
+/**
+ * Consecutive rapid refills that trip the breaker: at the THIRD the next
+ * needed AUTO compaction is refused and the turn ends `compaction_failed`
+ * (initial compaction + two more allowed — ZCode 同语义, spec CRE-04).
+ */
+export const COMPACTION_LOOP_BREAKER_THRESHOLD = 3;
+
+/**
+ * A "rapid refill": fewer than this many tool-bearing assistant messages
+ * between two compactions — the context came back without real work.
+ */
+export const RAPID_REFILL_TOOL_ASSISTANTS = 3;
+
+/** The one entry shape the derivation needs (structural — no SDK import). */
+export interface DerivableSessionEntry {
+  type?: unknown;
+  message?: { role?: unknown; content?: unknown };
+  customType?: unknown;
+}
+
+/** Whether one session entry is an assistant message carrying a tool call. */
+function isToolBearingAssistant(entry: DerivableSessionEntry): boolean {
+  if (entry?.type !== 'message') return false;
+  if (entry.message?.role !== 'assistant') return false;
+  const content = entry.message.content;
+  return Array.isArray(content) && content.some(block => (block as { type?: unknown } | null)?.type === 'toolCall');
+}
+
+/** Tool-bearing assistant count in entries[fromIndex + 1 .. toIndex] (both exclusive-inclusive as indexes). */
+function toolBearingAssistantsBetween(entries: readonly DerivableSessionEntry[], fromIndex: number, toIndex: number): number {
+  let count = 0;
+  for (let index = fromIndex + 1; index <= toIndex; index++) {
+    if (isToolBearingAssistant(entries[index]!)) count += 1;
+  }
+  return count;
+}
+
+/**
+ * The current branch's session entries for the entry derivations. Best-effort:
+ * a session without a store (ephemeral) or a failing read yields [] — the
+ * derivations degrade to "no history" (breaker never trips), never throw.
+ */
+export function branchEntriesOf(session: { sessionManager?: { getBranch?: () => unknown[] } } | null | undefined): DerivableSessionEntry[] {
+  try {
+    return (session?.sessionManager?.getBranch?.() ?? []) as DerivableSessionEntry[];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * POO-569 B4 — consecutive rapid refills derived from the session BRANCH
+ * entries (sessionManager.getBranch()): the append-only jsonl survives
+ * compactions (the cut only reshapes model context), so the count survives
+ * restarts and needs no counter state.
+ *
+ * Intervals, in order: session start → C1 (the INITIAL compaction — free,
+ * never counted), C1 → C2, …, and the TRAILING interval Cn → end of branch
+ * (the refill PENDING at judgment time — it counts, otherwise the third
+ * refill could never be derivable without a fourth compaction entry:
+ * 初次压缩后再允许两次，第三次快速回满后停止). Walking BACKWARD from the
+ * trailing interval, the count is the run of consecutive intervals with
+ * fewer than 3 tool-bearing assistants; the first real-work interval stops
+ * it. Consequences:
+ *  - A session with no compaction → 0 → never trips.
+ *  - Real work since the last compaction → the pending refill is not rapid →
+ *    0 (the streak is broken by real work).
+ *  - A manual /compact writes a compaction entry like any other and is never
+ *    BLOCKED by this count (only the auto paths consult it). After one, the
+ *    next due judgment reads the work done SINCE it — real work zeroes the
+ *    count by derivation, no special-casing (成功后计数自然归零); a context
+ *    that refills rapidly even after the manual compact keeps the streak and
+ *    still trips — that is the burn the breaker exists to stop.
+ */
+export function consecutiveRapidRefills(entries: readonly DerivableSessionEntry[]): number {
+  const compactionIndexes: number[] = [];
+  for (let index = 0; index < entries.length; index++) {
+    if (entries[index]?.type === 'compaction') compactionIndexes.push(index);
+  }
+  if (compactionIndexes.length === 0) return 0;
+  const lastCompaction = compactionIndexes[compactionIndexes.length - 1]!;
+  // The pending refill first: real work since the last compaction → not a
+  // rapid chain, stop at 0.
+  if (toolBearingAssistantsBetween(entries, lastCompaction, entries.length - 1) >= RAPID_REFILL_TOOL_ASSISTANTS) {
+    return 0;
+  }
+  let count = 1;
+  // Recorded compaction-to-compaction intervals, newest first. The initial
+  // interval (session start → C1) is deliberately skipped: the first
+  // compaction of a session is the free one (初次压缩后再允许两次).
+  for (let c = compactionIndexes.length - 1; c >= 1; c--) {
+    const from = compactionIndexes[c - 1]!;
+    const to = compactionIndexes[c]!;
+    if (toolBearingAssistantsBetween(entries, from, to) < RAPID_REFILL_TOOL_ASSISTANTS) {
+      count += 1;
+    } else {
+      break;
+    }
+  }
+  return count;
+}
+
 type CompactionEventSession = {
   sessionManager: { appendCustomEntry(customType: string, data?: unknown): string };
 };

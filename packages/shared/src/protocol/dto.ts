@@ -407,7 +407,7 @@ export type SessionEvent =
   // four turn-stop markers the renderer maps to chat.turnStop.* copy.
   // POO-481: status gains 'verifying' (正在核对是否都做到了 phase).
   | { type: 'status'; sessionId: string; message: string; statusType?: 'compacting' | 'continuing' | 'verifying' }
-  | { type: 'info'; sessionId: string; message: string; statusType?: 'compaction_complete' | 'no_response' | 'turn_incomplete' | 'turn_stalled' | 'compaction_failed' | 'plan_no_progress' | 'plan_paused' | 'plan_completed'; level?: 'info' | 'warning' | 'error' | 'success'; timestamp?: number; planRemaining?: number; planSummary?: import('@polo-ai/core/types').PlanMessageSummary }
+  | { type: 'info'; sessionId: string; message: string; statusType?: 'compaction_complete' | 'no_response' | 'turn_incomplete' | 'turn_stalled' | 'compaction_failed' | 'compaction_loop_breaker' | 'plan_no_progress' | 'plan_paused' | 'plan_completed'; level?: 'info' | 'warning' | 'error' | 'success'; timestamp?: number; planRemaining?: number; planSummary?: import('@polo-ai/core/types').PlanMessageSummary }
   | { type: 'title_generated'; sessionId: string; title: string }
   | { type: 'title_regenerating'; sessionId: string; isRegenerating: boolean }
   | { type: 'async_operation'; sessionId: string; isOngoing: boolean }

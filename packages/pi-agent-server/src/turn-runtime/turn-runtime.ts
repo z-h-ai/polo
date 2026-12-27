@@ -161,6 +161,7 @@ const RECOVERY_REMINDER: Record<'text' | 'thinking' | 'empty' | 'split', { kind:
   split: { kind: 'plan-split', content: PLAN_SPLIT_REMINDER_TEXT },
 };
 import {
+  COMPACTION_LOOP_BREAKER_THRESHOLD,
   dropTrailingErrorAssistant,
   estimateContextTokensOfMessages,
   overflowProximity,
@@ -347,6 +348,13 @@ export interface TurnRuntimeDeps {
   emitError(message: string, code: string): void;
   /** Real reserveTokens from Polo's pinned settings manager (16384 default). */
   reserveTokens(): number;
+  /**
+   * POO-569 B4: consecutive rapid refills derived from the session branch
+   * entries (compaction.ts) — consulted by the compaction-loop breaker
+   * before every needed AUTO compaction. Optional so the scripted-session
+   * unit tests can omit it; absent = the breaker never trips.
+   */
+  consecutiveRapidRefills?(): number;
   /** The session's compaction chain (serializes manual + runtime compactions). */
   compactionChain: SerializedCompactions;
   compactionInstructions?: string;
@@ -1904,6 +1912,18 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
         // --- pre-send compaction (flag + threshold; failure → send anyway) ---
         if (TURN_RUNTIME_FLAGS.preSendCompaction
           && preSendCompactionDue(deps.session, deps.reserveTokens())) {
+          // POO-569 B4: the compaction-loop breaker — a THIRD consecutive
+          // rapid refill refuses the compaction and ENDS THE TURN here (plan
+          // 最易做错 #6: not a skip-and-send; the message never leaves, the
+          // outcome is compaction_failed and the reason drives the
+          //「可手动 /compact 或新开会话」copy).
+          if (TURN_RUNTIME_FLAGS.compactionLoopBreaker
+            && (deps.consecutiveRapidRefills?.() ?? 0) >= COMPACTION_LOOP_BREAKER_THRESHOLD) {
+            reasons.add('compaction_loop_breaker');
+            debug('compaction loop breaker tripped at pre-send — ending the turn without compacting');
+            finalize('compaction_failed');
+            return;
+          }
           debug('context nearing the window — compacting before send');
           const ok = await runCompactionStep('pre-send');
           if (checkHalted()) return;
@@ -1963,6 +1983,17 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
             // word-list match (already established by the verdict) AND the
             // window proximity from the message state.
             && isTrueOverflow(overflowPatterns, RATE_LIMIT_ERROR_PATTERNS, snapshot.errorMessage, overflowProximity(deps.session, deps.reserveTokens(), compactedThisTurn))) {
+            // POO-569 B4: the breaker gates the RECOVERY compaction too — the
+            // held overflow error still releases verbatim through finalize
+            // (the red card lands) and the turn ends compaction_failed with
+            // the breaker reason. Budget NOT spent: no recovery was attempted.
+            if (TURN_RUNTIME_FLAGS.compactionLoopBreaker
+              && (deps.consecutiveRapidRefills?.() ?? 0) >= COMPACTION_LOOP_BREAKER_THRESHOLD) {
+              reasons.add('compaction_loop_breaker');
+              debug('compaction loop breaker tripped at overflow recovery — ending the turn without compacting');
+              finalize('compaction_failed');
+              return;
+            }
             // --- recovering: true overflow (word list AND near the window) ---
             counters.overflowResends += 1;
             const compacted = await runCompactionStep('overflow-recovery');

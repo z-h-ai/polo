@@ -27,7 +27,7 @@ import {
 import { PromptTurnContexts, createPiPromptEventDrain, type PromptTurnContext } from './prompt-turn-context.ts';
 import { createPoloRetrySettingsManager } from './retry-policy.ts';
 import { createOutputLimitPolicy, installOutputLimitStream, installMicrocompactStream, type OutputLimitHooks, type OutputLimitPolicy } from './turn-runtime/output-limit.ts';
-import { DEFAULT_COMPACTION_RESERVE_TOKENS, createCompactionChain, runCompactionWithDeadline, appendCompactionEvent } from './turn-runtime/compaction.ts';
+import { DEFAULT_COMPACTION_RESERVE_TOKENS, createCompactionChain, runCompactionWithDeadline, appendCompactionEvent, branchEntriesOf, consecutiveRapidRefills } from './turn-runtime/compaction.ts';
 import { deriveCompactionParams, type CompactionModelShape } from './turn-runtime/compaction-policy.ts';
 import { clearedResultFileName } from './turn-runtime/microcompact.ts';
 import { CONTINUATION_LIMITS, zeroAutoCounters } from './turn-runtime/turn-state-machine.ts';
@@ -2577,6 +2577,9 @@ async function handleAdmittedPrompt(msg: Extract<InboundMessage, { type: 'prompt
       // POO-569 B0: the THRESHOLD reserve (per model under the policy flag) —
       // not the settings manager's SUMMARY reserve.
       reserveTokens: () => activeThresholdReserveTokens(),
+      // POO-569 B4: the compaction-loop breaker's entry derivation (restart
+      // proof — read fresh from the branch entries at every judgment).
+      consecutiveRapidRefills: () => consecutiveRapidRefills(branchEntriesOf(session)),
       compactionChain,
       compactionInstructions: initConfig?.compactionInstructions,
       // POO-480 unit 7: the raise surface + the truncated-tool gate.

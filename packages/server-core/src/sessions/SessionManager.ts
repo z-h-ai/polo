@@ -17078,7 +17078,16 @@ export class SessionManager implements ISessionManager {
             turnTimingStopReason = turnOutcome
             if (turnOutcome === 'stalled') this.pushTurnStopNote(managed, 'turn_stalled', 'chat.turnStop.stalled', planRemainingForNotes)
             if (turnOutcome === 'no_response') this.pushTurnStopNote(managed, 'no_response', 'chat.turnStop.noResponse', planRemainingForNotes)
-            if (turnOutcome === 'compaction_failed') this.pushTurnStopNote(managed, 'compaction_failed', 'chat.turnStop.compactionFailed', planRemainingForNotes)
+            if (turnOutcome === 'compaction_failed') {
+              // POO-569 B4: the loop breaker's stop carries its OWN copy (说明可
+              // 手动 /compact 或新开会话) through its own statusType — the retry
+              // (重新发送) affordance stays, the explanation differs.
+              if (turnOutcomeEvent?.reasons.includes('compaction_loop_breaker')) {
+                this.pushTurnStopNote(managed, 'compaction_loop_breaker', 'chat.turnStop.compactionLoop', planRemainingForNotes)
+              } else {
+                this.pushTurnStopNote(managed, 'compaction_failed', 'chat.turnStop.compactionFailed', planRemainingForNotes)
+              }
+            }
           } else {
             turnTimingExit = 'complete'
             turnTimingExitAt = performance.now()
@@ -18266,7 +18275,7 @@ export class SessionManager implements ISessionManager {
    */
   private pushTurnStopNote(
     managed: ManagedSession,
-    statusType: 'no_response' | 'turn_incomplete' | 'turn_stalled' | 'compaction_failed' | 'plan_no_progress',
+    statusType: 'no_response' | 'turn_incomplete' | 'turn_stalled' | 'compaction_failed' | 'compaction_loop_breaker' | 'plan_no_progress',
     i18nKey: string,
     planRemaining?: number,
   ): void {

@@ -80,6 +80,17 @@ export const TURN_RUNTIME_FLAGS = {
    * request).
    */
   modelCompactionPolicy: true,
+  /**
+   * POO-569 B4 (plan 回滚)：false = the auto compactions (pre-send AND
+   * overflow recovery) run unconditionally again, even when the session has
+   * been rapid-refilling through consecutive compactions without real work.
+   * true = at the third consecutive rapid refill (fewer than 3 tool-bearing
+   * assistant messages per interval, derived from the session entries —
+   * compaction.ts) the needed AUTO compaction is refused and the turn ends
+   * compaction_failed with reason compaction_loop_breaker. Manual /compact
+   * is never gated by this.
+   */
+  compactionLoopBreaker: true,
 }
 
 /**
