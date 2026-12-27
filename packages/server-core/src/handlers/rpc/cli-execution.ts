@@ -53,7 +53,12 @@ export function registerCliExecutionHandlers(server: RpcServer, deps: HandlerDep
     if (!decodedMode) throw new Error('CLI_RPC_ARGUMENT_REJECTED')
     const session = await sm.createSession(workspaceId, {
       permissionMode: decodedMode.permissionMode, planMode: decodedMode.planMode,
-      planModePolicy: options.planModePolicy, enabledSourceSlugs: options.enabledSourceSlugs,
+      // Review round-2 P2: the require decision belongs on the server. An
+      // older client that does not send a policy would otherwise downgrade
+      // silently on a Claude backend when the decoded gate has the overlay
+      // on — the user explicitly asked for the plan default, so enforce it.
+      planModePolicy: decodedMode.planMode ? 'require' : options.planModePolicy,
+      enabledSourceSlugs: options.enabledSourceSlugs,
       workingDirectory, hidden: true, origin: authority.bootstrap.origin,
       model: options.model, llmConnection: options.llmConnection,
     })
