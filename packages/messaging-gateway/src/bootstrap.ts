@@ -16,9 +16,11 @@
  */
 
 import type { PushTarget } from '@polo-ai/shared/protocol'
+import { STATIC_LOCALE_MESSAGES } from '@polo-ai/shared/i18n'
 import type { CredentialManager } from '@polo-ai/shared/credentials'
 import type { ISessionManager } from '@polo-ai/server-core/handlers'
 
+import { setAttachmentCopyResolver, type AttachmentCopyParams } from './attachment-copy'
 import { MessagingGatewayRegistry } from './registry'
 import { createFanOutSink, type EventSinkFn } from './event-fanout'
 import type { ConnectorChannelDeps, MessagingLogger, PlatformType } from './types'
@@ -89,6 +91,8 @@ export interface MessagingBootstrapHandle {
 export function createMessagingBootstrap(opts: MessagingBootstrapOptions): MessagingBootstrapHandle {
   let publisher: PublishEventFn | null = null
 
+  installDefaultAttachmentCopyResolver()
+
   const registry = new MessagingGatewayRegistry({
     sessionManager: opts.sessionManager,
     credentialManager: opts.credentialManager,
@@ -141,4 +145,24 @@ export function createMessagingBootstrap(opts: MessagingBootstrapOptions): Messa
       await registry.stopAll().catch(() => {})
     },
   }
+}
+
+/**
+ * POO-552 (U5/U1): install the default copy resolver for chat media
+ * receipts — the shared zh-Hans locale table (Plan D3: 网关经注入解析器取
+ * 词默认 zh-Hans; a host may call setAttachmentCopyResolver again with a
+ * locale-aware resolver, but the shipped default must not depend on that).
+ * Reading the table (instead of trusting the module's zh-Hans literals
+ * alone) keeps translation edits effective without touching the fallback;
+ * unknown keys return null so the module falls back to its literals.
+ */
+function installDefaultAttachmentCopyResolver(): void {
+  setAttachmentCopyResolver((key: string, params?: AttachmentCopyParams) => {
+    const template = STATIC_LOCALE_MESSAGES['zh-Hans']?.[key]
+    if (typeof template !== 'string' || template.length === 0) return null
+    if (!params) return template
+    return template.replace(/\{\{(\w+)\}\}/g, (match: string, name: string) =>
+      Object.hasOwn(params, name) ? String(params[name]) : match,
+    )
+  })
 }

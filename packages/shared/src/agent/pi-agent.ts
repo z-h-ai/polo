@@ -992,6 +992,11 @@ export class PiAgent extends BaseAgent {
   // mid-process must re-register the toolset).
   private _lastRegisteredAllowDelegate: boolean = false;
 
+  // POO-552 (U6): last allowChatFileSend value sent to the subprocess —
+  // drift detection for send_chat_file (a messaging binding connecting or
+  // dropping mid-process must re-register the toolset).
+  private _lastRegisteredAllowChatFileSend: boolean = false;
+
   // POO-356 Plan A Step 3a: bare session tools whose schema has been delivered
   // INLINE (load_tools deliveryMode 'inline-schema'), canonical
   // `mcp__session__<name>` names, order-preserving. Inline schemas live in
@@ -1640,6 +1645,11 @@ export class PiAgent extends BaseAgent {
       // layer arms it when ≥1 tier is configured and the session is neither
       // hidden nor mini). Participates in the drift detection below.
       allowDelegate: this.allowDelegate,
+      // POO-552 (U6/D2): send_chat_file rides its own per-turn gate (the
+      // session layer arms it when the workspace runs a message channel and
+      // this session has a connected media-capable binding). Participates
+      // in the drift detection below.
+      allowChatFileSend: this.allowChatFileSend,
     });
 
     // Mirror Claude's gate: hide `browser_tool` when the user has disabled
@@ -1714,7 +1724,8 @@ export class PiAgent extends BaseAgent {
     this._lastRegisteredIncludeLoadTools = this.isOnDemandContextActive();
     this._lastRegisteredIncludeUseTool = this.isUseToolDispatcherActive();
     this._lastRegisteredAllowDelegate = this.allowDelegate;
-    this.debug(`Registered ${sessionToolDefs.length} session tools with subprocess (allowRequestUserInput=${this.allowRequestUserInput}, allowRenderUi=${this.allowRenderUi}, allowGenerateApp=${this.allowGenerateApp}, allowGoalUpdate=${this.allowGoalUpdate}, allowProjectContext=${this.allowProjectContext}, allowProjectAutomations=${this._lastRegisteredAllowProjectAutomations}, allowFileEditAt=${this.allowFileEditAt}, includeLoadTools=${this._lastRegisteredIncludeLoadTools}, includeUseTool=${this._lastRegisteredIncludeUseTool}, allowDelegate=${this.allowDelegate})`);
+    this._lastRegisteredAllowChatFileSend = this.allowChatFileSend;
+    this.debug(`Registered ${sessionToolDefs.length} session tools with subprocess (allowRequestUserInput=${this.allowRequestUserInput}, allowRenderUi=${this.allowRenderUi}, allowGenerateApp=${this.allowGenerateApp}, allowGoalUpdate=${this.allowGoalUpdate}, allowProjectContext=${this.allowProjectContext}, allowProjectAutomations=${this._lastRegisteredAllowProjectAutomations}, allowFileEditAt=${this.allowFileEditAt}, includeLoadTools=${this._lastRegisteredIncludeLoadTools}, includeUseTool=${this._lastRegisteredIncludeUseTool}, allowDelegate=${this.allowDelegate}, allowChatFileSend=${this.allowChatFileSend})`);
   }
 
   /**
@@ -1755,7 +1766,10 @@ export class PiAgent extends BaseAgent {
     // POO-533: the delegate tool's armed flag drifts when a policy lands or a
     // hidden/mini flip happens mid-process — either direction re-registers.
     const delegateDrifted = this._lastRegisteredAllowDelegate !== this.allowDelegate;
-    if (!ruiDrifted && !guiDrifted && !gapDrifted && !goalDrifted && !pctxDrifted && !cntDrifted && !pfwDrifted && !fileEditDrifted && !includeLoadToolsDrifted && !includeUseToolDrifted && !paDrifted && !delegateDrifted) {
+    // POO-552 (U6): the send_chat_file armed flag drifts when a messaging
+    // binding connects or drops mid-process — either direction re-registers.
+    const chatFileDrifted = this._lastRegisteredAllowChatFileSend !== this.allowChatFileSend;
+    if (!ruiDrifted && !guiDrifted && !gapDrifted && !goalDrifted && !pctxDrifted && !cntDrifted && !pfwDrifted && !fileEditDrifted && !includeLoadToolsDrifted && !includeUseToolDrifted && !paDrifted && !delegateDrifted && !chatFileDrifted) {
       return;
     }
     this.debug(`session tool visibility changed (allowRequestUserInput=${this.allowRequestUserInput}, allowRenderUi=${this.allowRenderUi}, allowGenerateApp=${this.allowGenerateApp}, allowGoalUpdate=${this.allowGoalUpdate}, allowProjectContext=${this.allowProjectContext}, allowProjectAutomations=${sessionAllowsProjectAutomations(this.config.session?.id || '')}, includeLoadToolsDrifted=${includeLoadToolsDrifted}, includeUseToolDrifted=${includeUseToolDrifted}, delegateDrifted=${delegateDrifted}) — re-registering session tools`);

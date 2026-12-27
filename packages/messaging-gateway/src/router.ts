@@ -2,9 +2,12 @@
  * Router — routes inbound messages from platform adapters to sessions.
  *
  * Looks up the ChannelBinding for (platform, channelId).
- * If found → access-control gate, then resolves any `IncomingAttachment.localPath`
- * entries to `FileAttachment`s via `readFileAttachment()` and forwards to
- * SessionManager.
+ * If found → access-control gate, then materializes any
+ * `IncomingAttachment.localPath` entries through the POO-552 U5 pipeline
+ * (`attachment-pipeline.ts`: ingest into the session store with the legacy
+ * inline read as fallback) and forwards to SessionManager — afterwards the
+ * project-archive leg runs detached and every exit deletes the adapter tmp
+ * files (`attachment-tmp.ts`).
  * If not found → delegates to Commands for /bind, /new, etc. (Commands
  * applies its own pre-binding access gate.)
  */
@@ -17,6 +20,12 @@ import {
   executeRejection,
   type AccessRejectReason,
 } from './access-control'
+import {
+  materializeIncomingAttachments,
+  startBackgroundArchive,
+  type AttachmentSendLine,
+} from './attachment-pipeline'
+import { cleanupInboundTmpFiles } from './attachment-tmp'
 import type { BindingStore } from './binding-store'
 import type { Commands } from './commands'
 import type { PendingSendersStore } from './pending-senders'
@@ -41,6 +50,24 @@ export interface RouterDeps {
   /** Optional pending-senders store; rejected attempts are recorded here so
    *  the Settings UI can surface them with one-click "Allow" buttons. */
   pendingStore?: PendingSendersStore
+  /**
+   * POO-552 (U5): send a one-line media notice (ingest fallback, archive
+   * receipts) the way the gateway's reply path does — through the adapter
+   * AND into the outbound log (易错清单 11: the receipt must be quotable /
+   * routeable like any other outbound). Absent → plain adapter.sendText.
+   */
+  sendNotice?: (input: {
+    adapter: PlatformAdapter
+    msg: IncomingMessage
+    sessionId: string
+    text: string
+  }) => Promise<void>
+  /**
+   * POO-552 (U6): called when a BOUND message routes to its session — the
+   * gateway records the inbound recency the send_chat_file target
+   * selection needs (多绑定发最近入站那条).
+   */
+  onRoutedInbound?: (input: { sessionId: string; msg: IncomingMessage }) => void
 }
 
 export class Router {
@@ -58,6 +85,17 @@ export class Router {
   }
 
   async route(adapter: PlatformAdapter, msg: IncomingMessage): Promise<void> {
+    // POO-552 (U5): every exit below (reject, unbound, route failure,
+    // success) must leave no adapter tmp file behind (易错清单 2) — the
+    // whole body rides one try/finally keyed off the message's localPaths.
+    try {
+      await this.routeInner(adapter, msg)
+    } finally {
+      await cleanupInboundTmpFiles(msg, this.log)
+    }
+  }
+
+  private async routeInner(adapter: PlatformAdapter, msg: IncomingMessage): Promise<void> {
     // Threads (Telegram supergroup forum topics) participate in the binding
     // lookup key, so two topics in the same supergroup route to different
     // sessions even though they share `chat.id`.
@@ -78,7 +116,30 @@ export class Router {
       }
 
       try {
-        const fileAttachments = this.resolveAttachments(msg)
+        // POO-552 (U6): the gateway keeps the per-session inbound recency
+        // send_chat_file's target selection reads.
+        this.deps.onRoutedInbound?.({ sessionId: binding.sessionId, msg })
+        const sendLine: AttachmentSendLine = async (text) => {
+          if (this.deps.sendNotice) {
+            await this.deps.sendNotice({ adapter, msg, sessionId: binding.sessionId, text })
+            return
+          }
+          await adapter.sendText(
+            msg.channelId,
+            text,
+            msg.threadId !== undefined ? { threadId: msg.threadId } : {},
+          )
+        }
+        // POO-552 (U5): ingest into the session store first (path-based
+        // flow); ingest failure falls back to the legacy inline read inside
+        // the pipeline.
+        const materialized = await materializeIncomingAttachments({
+          sessionManager: this.sessionManager,
+          sessionId: binding.sessionId,
+          msg,
+          log: this.log,
+          sendLine,
+        })
         this.log.info('routing inbound chat message to session', {
           event: 'message_routed',
           platform: msg.platform,
@@ -86,15 +147,28 @@ export class Router {
           threadId: msg.threadId,
           sessionId: binding.sessionId,
           bindingId: binding.id,
-          attachmentCount: fileAttachments?.length ?? 0,
+          attachmentCount: materialized.fileAttachments?.length ?? 0,
+          storedAttachmentCount: materialized.storedAttachments?.length ?? 0,
         })
         await this.sessionManager.sendMessage(
           binding.sessionId,
           msg.text,
-          fileAttachments,
-          undefined, // storedAttachments (handled by session layer)
+          materialized.fileAttachments,
+          materialized.storedAttachments, // storedAttachments (ingest successes)
           { invocationSource: 'messaging' }, // messaging turns never ask structured questions
         )
+        // POO-552 (U5/D1): the archive leg starts AFTER the reply path
+        // resolved (易错清单 8) and runs detached — never awaited here.
+        if (materialized.storedAttachments?.length) {
+          startBackgroundArchive({
+            sessionManager: this.sessionManager,
+            sessionId: binding.sessionId,
+            platform: msg.platform,
+            storedAttachments: materialized.storedAttachments,
+            log: this.log,
+            sendLine,
+          })
+        }
       } catch (err) {
         const errorMsg = err instanceof Error ? err.message : 'Unknown error'
         this.log.error('failed to route inbound chat message', {
@@ -150,25 +224,23 @@ export class Router {
   }
 
   /**
-   * Convert adapter-emitted `IncomingAttachment[]` into the session's
-   * `FileAttachment[]` shape. Adapters that download the blob to disk
-   * populate `localPath`; we wrap it with `readFileAttachment()` which
-   * handles image→base64 / pdf→base64 / text→utf-8 encoding.
-   *
-   * Attachments without a `localPath`, or whose file can't be read, are
-   * silently skipped — the upstream adapter already logged/notified on
-   * download failure, so re-surfacing here would double up.
+   * POO-552 (U5): attachment materialization moved to
+   * `attachment-pipeline.ts` (shared with the managed-platform path); the
+   * legacy inline shape below stays exported for callers that only need
+   * the pure FileAttachment projection (no ingest, no receipts).
    */
-  private resolveAttachments(msg: IncomingMessage): FileAttachment[] | undefined {
-    return resolveIncomingAttachments(msg)
-  }
 }
 
 /**
- * Shared with the gateway's managed-platform routing path (POO-513 U4),
- * which forwards owner messages to sessions WITHOUT the legacy
- * access-control re-check but still needs the exact same attachment
- * materialization.
+ * The LEGACY inline projection shared with the gateway's managed-platform
+ * routing path (POO-513 U4): adapter-emitted `IncomingAttachment[]` → the
+ * session's `FileAttachment[]` via `readFileAttachment()` (image→base64 /
+ * pdf→base64 / text→utf-8). Attachments without a `localPath`, or whose
+ * file can't be read, are silently skipped — the upstream adapter already
+ * logged/notified on download failure, so re-surfacing here would double up.
+ *
+ * The pipeline (`materializeIncomingAttachments`) uses this as its fallback
+ * and as the whole story when the host has no ingest seam.
  */
 export function resolveIncomingAttachments(msg: IncomingMessage): FileAttachment[] | undefined {
   if (!msg.attachments?.length) return undefined

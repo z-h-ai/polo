@@ -14,9 +14,14 @@ import {
   evaluatePreBindingAccess,
   executeRejection,
 } from './access-control'
+import {
+  materializeIncomingAttachments,
+  startBackgroundArchive,
+} from './attachment-pipeline'
+import { cleanupInboundTmpFiles, sweepStaleInboundTmp } from './attachment-tmp'
 import { BindingStore } from './binding-store'
 import { normalizeBindingConfig } from './types'
-import { Router, resolveIncomingAttachments } from './router'
+import { Router } from './router'
 import { Commands, type AccessControlDeps, type PairingCodeConsumer } from './commands'
 import { Renderer, type SessionEvent } from './renderer'
 import { PendingSendersStore } from './pending-senders'
@@ -197,6 +202,14 @@ export class MessagingGateway {
    * routes: the final answer after approval still has somewhere to go.
    */
   private readonly pausedTurnSessions = new Set<string>()
+  /**
+   * POO-552 (U6/D2): per-session inbound recency, one entry per session —
+   * the send_chat_file target selection reads it to pick "最近入站那条"
+   * when a session carries several enabled bindings. In-memory on purpose:
+   * it is a best-effort disambiguator, not state (a fresh process simply
+   * answers ambiguous until the next inbound message lands).
+   */
+  private readonly lastInboundBySession = new Map<string, { platform: PlatformType; channelId: string; threadId?: number; at: number }>()
   private readonly adapters = new Map<PlatformType, PlatformAdapter>()
   private readonly log: MessagingLogger
   private started = false
@@ -272,6 +285,15 @@ export class MessagingGateway {
       {
         getWorkspaceConfig: this.accessDeps.getWorkspaceConfig,
         pendingStore: this.pendingStore,
+        // POO-552 (U5): media receipts ride the same outbound record as the
+        // reply path (易错清单 11).
+        sendNotice: async (input) => {
+          await this.sendRecordedNotice(input.adapter, input.msg, input.sessionId, input.text)
+        },
+        // POO-552 (U6): inbound recency for send_chat_file target selection.
+        onRoutedInbound: (input) => {
+          this.recordInboundTarget(input.sessionId, input.msg)
+        },
       },
     )
     this.planTokens = new PlanTokenRegistry()
@@ -410,6 +432,11 @@ export class MessagingGateway {
   async start(): Promise<void> {
     if (this.started) return
     this.started = true
+    // POO-552 (U5): sweep adapter tmp leftovers older than 24h — a crash
+    // between download and route leaves files nobody owns (Plan §3 tmp
+    // 纪律). Idempotent, so per-gateway invocation is fine; detached so a
+    // slow tmpdir scan never delays startup.
+    void sweepStaleInboundTmp(this.log.child({ component: 'attachment-tmp' })).catch(() => {})
     for (const adapter of this.adapters.values()) {
       this.wireAdapter(adapter)
     }
@@ -665,6 +692,7 @@ export class MessagingGateway {
               { responseMode: 'final_only' },
               msg.threadId,
               true,
+              msg.chatType,
             )
             this.log.info('front-desk decision pinned the channel', {
               event: 'front_desk_pinned',
@@ -719,6 +747,8 @@ export class MessagingGateway {
             existing?.channelName,
             existing?.config,
             msg.threadId,
+            undefined,
+            msg.chatType,
           )
           this.log.info('quote-reply rebound channel to quoted session', {
             event: 'quote_reply_rebound',
@@ -776,6 +806,8 @@ export class MessagingGateway {
       undefined,
       { responseMode: 'final_only' },
       msg.threadId,
+      undefined,
+      msg.chatType,
     )
     this.log.info('unbound owner message resolved to session (final_only)', {
       event: 'owner_unbound_resolved',
@@ -890,6 +922,28 @@ export class MessagingGateway {
   }
 
   /**
+   * POO-552 (U6): record an inbound message's session target (called from
+   * BOTH routing paths — the Router dep and the managed sendToSession).
+   */
+  private recordInboundTarget(sessionId: string, msg: IncomingMessage): void {
+    this.lastInboundBySession.set(sessionId, {
+      platform: msg.platform,
+      channelId: msg.channelId,
+      ...(msg.threadId !== undefined ? { threadId: msg.threadId } : {}),
+      at: Date.now(),
+    })
+  }
+
+  /**
+   * POO-552 (U6): the channel this session last received a message from —
+   * the "最近入站那条" answer of send_chat_file's target selection.
+   * Undefined until this process has routed something for the session.
+   */
+  lastInboundTargetFor(sessionId: string): { platform: PlatformType; channelId: string; threadId?: number; at: number } | undefined {
+    return this.lastInboundBySession.get(sessionId)
+  }
+
+  /**
    * R2 B2: the fan-out targets for a session event — the USER-DECLARED
    * bindings (findBySession: pinned, legacy transitional) PLUS the ephemeral
    * delivery routes. A channel that appears in both is rendered ONCE (the
@@ -930,28 +984,59 @@ export class MessagingGateway {
     return targets
   }
 
-  /** Send one inbound message's text/attachments into a session (router parity, no access re-check). */
+  /**
+   * Send one inbound message's text/attachments into a session (router
+   * parity, no access re-check).
+   *
+   * POO-552 (U5): the SAME attachment pipeline as Router.route — ingest
+   * into the session store with the legacy inline fallback, the archive leg
+   * started only after sendMessage resolved, and every exit (including this
+   * catch) deletes the adapter tmp files.
+   */
   private async sendToSession(
     adapter: PlatformAdapter,
     msg: IncomingMessage,
     sessionId: string,
   ): Promise<void> {
-    const fileAttachments = resolveIncomingAttachments(msg)
-    this.log.info('routing managed-platform owner message to session', {
-      event: 'message_routed_managed',
-      platform: msg.platform,
-      channelId: msg.channelId,
-      sessionId,
-      attachmentCount: fileAttachments?.length ?? 0,
-    })
     try {
+      const sendLine = async (text: string) => {
+        await this.sendRecordedNotice(adapter, msg, sessionId, text)
+      }
+      // POO-552 (U6): the managed path records inbound recency too (the
+      // Router dep only covers the legacy bound path).
+      this.recordInboundTarget(sessionId, msg)
+      const materialized = await materializeIncomingAttachments({
+        sessionManager: this.sessionManager,
+        sessionId,
+        msg,
+        log: this.log,
+        sendLine,
+      })
+      this.log.info('routing managed-platform owner message to session', {
+        event: 'message_routed_managed',
+        platform: msg.platform,
+        channelId: msg.channelId,
+        sessionId,
+        attachmentCount: materialized.fileAttachments?.length ?? 0,
+        storedAttachmentCount: materialized.storedAttachments?.length ?? 0,
+      })
       await this.sessionManager.sendMessage(
         sessionId,
         msg.text,
-        fileAttachments,
-        undefined,
+        materialized.fileAttachments,
+        materialized.storedAttachments,
         { invocationSource: 'messaging' },
       )
+      if (materialized.storedAttachments?.length) {
+        startBackgroundArchive({
+          sessionManager: this.sessionManager,
+          sessionId,
+          platform: msg.platform,
+          storedAttachments: materialized.storedAttachments,
+          log: this.log,
+          sendLine,
+        })
+      }
     } catch (err) {
       const errorMsg = err instanceof Error ? err.message : 'Unknown error'
       this.log.error('failed to route managed-platform message', {
@@ -966,6 +1051,46 @@ export class MessagingGateway {
         `Failed to send message to session: ${errorMsg}`,
         { threadId: msg.threadId },
       )
+    } finally {
+      await cleanupInboundTmpFiles(msg, this.log)
+    }
+  }
+
+  /**
+   * POO-552 (U5): one-line media notice (ingest fallback / archive
+   * receipt) — sent through the adapter and recorded into the SAME outbound
+   * log the reply path uses (易错清单 11), so quoting a receipt routes back
+   * to its session. Best-effort: a failed notice is logged, never thrown —
+   * receipts must not break routing or the archive queue.
+   */
+  private async sendRecordedNotice(
+    adapter: PlatformAdapter,
+    msg: IncomingMessage,
+    sessionId: string,
+    text: string,
+  ): Promise<void> {
+    try {
+      const sent = await adapter.sendText(
+        msg.channelId,
+        text,
+        msg.threadId !== undefined ? { threadId: msg.threadId } : {},
+      )
+      if (!sent) return
+      this.outboundLog.record({
+        platform: sent.platform,
+        messageId: sent.messageId,
+        sessionId,
+        at: Date.now(),
+        ...(text.trim().length > 0 ? { textPrefix: text.trim().slice(0, OUTBOUND_TEXT_PREFIX_CHARS) } : {}),
+      })
+    } catch (err) {
+      this.log.warn('failed to send media notice', {
+        event: 'media_notice_send_failed',
+        platform: msg.platform,
+        channelId: msg.channelId,
+        sessionId,
+        error: err,
+      })
     }
   }
 

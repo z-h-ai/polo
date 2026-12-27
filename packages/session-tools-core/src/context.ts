@@ -630,6 +630,16 @@ export interface SessionToolContext {
   /** Unbind messaging channels from a session. Returns count of removed bindings. */
   unbindMessagingChannel?(sessionId: string, platform?: string): number;
 
+  /**
+   * POO-552 (U6/D2): the `send_chat_file` execution entry — ALWAYS bound to
+   * the CURRENT session's own messaging binding (no channel parameter
+   * exists on the tool). Injected by the backend from the callback
+   * registry; the session layer owns the path boundary, rate limit and
+   * managed-callback guard, then forwards to the messaging registry.
+   * Absent = the tool fails closed with plain words.
+   */
+  sendChatFile?(input: { path: string; caption?: string }): Promise<import('./chat-file-types.ts').ChatFileSendResult>;
+
   // ============================================================
   // Session Paths (for transform_data / render_template)
   // ============================================================

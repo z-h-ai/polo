@@ -464,6 +464,16 @@ export abstract class BaseAgent implements AgentBackend {
    */
   allowDelegate = false;
   /**
+   * POO-552 (U6/D2): per-turn capability flag — whether this turn exposes
+   * send_chat_file (send one local file to this session's bound chat). The
+   * SessionManager arms it per turn only when the workspace runs a message
+   * channel AND the session has a CONNECTED media-capable binding. Default
+   * false (fail closed) — an unarmed turn's toolset is byte-for-byte
+   * unchanged. Visibility only: the session layer re-judges path/rate per
+   * call and the messaging registry re-judges the binding per send.
+   */
+  allowChatFileSend = false;
+  /**
    * POO-533 (B1): the sub-activity event seam. The delegate coordinator
    * emits the brain's tool_start/tool_result events ONLY through this hook;
    * it MUST NOT call SessionManager.sendEvent directly (that pushes the

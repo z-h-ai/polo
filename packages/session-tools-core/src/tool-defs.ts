@@ -66,6 +66,8 @@ import {
 } from './handlers/project-automations.ts';
 import { handleSendAgentMessage } from './handlers/send-agent-message.ts';
 import { handleListMessagingChannels, handleUnbindMessagingChannel } from './handlers/messaging.ts';
+import { handleSendChatFile } from './handlers/chat-file.ts';
+import { SendChatFileArgsSchema, SEND_CHAT_FILE_TOOL_NAME, SEND_CHAT_FILE_TOOL_NAME_SET } from './chat-file-types.ts';
 import {
   handleSubscribeTask,
   handleUnsubscribeTask,
@@ -976,6 +978,13 @@ export const UnbindMessagingChannelSchema = z.object({
   platform: z.enum(['telegram', 'whatsapp']).optional().describe('Platform to unbind. If omitted, unbinds all.'),
 });
 
+// POO-552 (U6): the send_chat_file schema is canonical in the
+// dependency-free chat-file-types.ts (strict: unknown keys reject) and
+// re-exported here like the project-context schemas.
+export { SendChatFileArgsSchema } from './chat-file-types.ts';
+export { SEND_CHAT_FILE_TOOL_NAME, SEND_CHAT_FILE_TOOL_NAME_SET } from './chat-file-types.ts';
+export type { SendChatFileArgs, ChatFileSendResult, ChatFileSendErrorCode, ChatFileSendRequest, SendChatFileFn } from './chat-file-types.ts';
+
 // Project context (POO-196) — schemas canonicalized in project-context-types.ts
 // (same pattern as question-types.ts) and re-exported here so consumers can
 // import everything tool-related from this module.
@@ -1383,6 +1392,22 @@ Shows which external chat apps are connected and can send/receive messages.`,
   unbind_messaging_channel: `Disconnect a messaging channel from the current session.
 Messages will no longer be forwarded between the chat app and this session.`,
 
+  // POO-552 (U6/D2): the model-facing send_chat_file description. The tool
+  // is visible ONLY on a turn the session armed (allowChatFileSend: the
+  // workspace runs a message channel AND this session has a CONNECTED
+  // media-capable binding). It always sends to the session's own bound
+  // chat — there is no channel parameter and there never will be one.
+  [SEND_CHAT_FILE_TOOL_NAME]: `把本机的一个文件发到本会话绑定的聊天（飞书/Telegram/WhatsApp 私聊）。用户说「把 X 发给我 / 发到聊天」时使用。
+
+参数：
+- path：文件的绝对路径（本机已存在的文件；必须在你被允许访问的目录内）。
+- caption：可选的随文件说明（≤1000 字），作为文件下方的第二条消息发送。
+
+规则：
+- 只发本会话绑定的聊天；无法判断目标时工具会返回可选项，如实转述即可，不要猜测。
+- 文件必须真实存在且读取成功才算发送成功；工具会如实返回结果。
+- 成败都要如实转述：不要声称发送了其他文件，失败时不要自行换一个文件重试。`,
+
   project_context_search: `Search the shared project area of the enterprise project this session belongs to (POO-196). \`scope\` is REQUIRED: "files" searches every active project file (its current version); "facts" searches the project's fact entries plus the files currently marked as fact sources. Fact entries come back with their full body.
 
 Each hit is one line starting with a layer marker: ［事实｜条目］ for fact entries, ［事实｜文件 vN］ for fact-source files, ［资料｜文件 vN］ for material files. A \`degraded\` notice means the search index is temporarily unreachable — results were matched by name only, so treat them as incomplete and say so when you use them.
@@ -1707,6 +1732,24 @@ export const SESSION_TOOL_DEFS: SessionToolDef[] = [
   // Messaging gateway tools
   { name: 'list_messaging_channels', description: TOOL_DESCRIPTIONS.list_messaging_channels, inputSchema: ListMessagingChannelsSchema, executionMode: 'registry', safeMode: 'allow', readOnly: true, handler: handleListMessagingChannels },
   { name: 'unbind_messaging_channel', description: TOOL_DESCRIPTIONS.unbind_messaging_channel, inputSchema: UnbindMessagingChannelSchema, executionMode: 'registry', safeMode: 'block', handler: handleUnbindMessagingChannel },
+  // POO-552 (U6/D2): send ONE local file to the session's own bound chat.
+  // Registered ONLY when SessionToolFilterOptions.allowChatFileSend is true
+  // (the session layer arms it when the workspace runs a message channel
+  // AND this session has a CONNECTED media-capable binding) — the same
+  // fail-closed visibility discipline as the delegate tool. Every trust
+  // judgment lives behind the session layer's callback (path boundary,
+  // realpath + O_NOFOLLOW, rate limit, managed-callback guard) and the
+  // messaging registry (target selection, refusals, size pre-check);
+  // safeMode stays 'block' — restricted permission modes never send files
+  // to external chats.
+  {
+    name: SEND_CHAT_FILE_TOOL_NAME,
+    description: TOOL_DESCRIPTIONS[SEND_CHAT_FILE_TOOL_NAME],
+    inputSchema: SendChatFileArgsSchema,
+    executionMode: 'registry',
+    safeMode: 'block',
+    handler: handleSendChatFile,
+  },
   // POO-196 project context tools — registered ONLY for turns whose session is
   // bound to the currently committed enterprise project (see
   // SessionToolFilterOptions.allowProjectContext). Read-only lookups into the
@@ -1980,6 +2023,16 @@ export interface SessionToolFilterOptions {
    * before this flag existed.
    */
   allowDelegate?: boolean;
+  /**
+   * POO-552 (U6/D2): whether `send_chat_file` is visible this turn. The
+   * session layer arms it ONLY when the workspace runs a message channel
+   * AND this session has a CONNECTED media-capable (outbound file) binding.
+   * Fail closed — every consumer that does not know the flag keeps its
+   * exact previous tool set, and an unarmed turn never sees the tool.
+   * Visibility only: the session layer re-judges path/rate on every call,
+   * and the registry re-judges binding state per send.
+   */
+  allowChatFileSend?: boolean;
 }
 
 /**
@@ -2011,12 +2064,21 @@ export function getSessionToolDefs(options?: SessionToolFilterOptions): SessionT
   const allowProjectAutomations = options?.allowProjectAutomations ?? true;
   // POO-533: the delegate tool is fail-closed — no flag, no tool.
   const allowDelegate = options?.allowDelegate ?? false;
+  // POO-552 (U6): send_chat_file is fail-closed like the delegate tool —
+  // the session layer arms it only for messaging-enabled sessions with a
+  // connected media-capable binding.
+  const allowChatFileSend = options?.allowChatFileSend ?? false;
 
   return SESSION_TOOL_DEFS.filter(def => {
     // POO-533: delegate only registers on a turn the session layer armed
     // (≥1 tier configured AND not hidden AND not mini). No flag → not in the
     // tool set at all.
     if (!allowDelegate && def.name === DELEGATE_TOOL_NAME) {
+      return false;
+    }
+    // POO-552 (U6): send_chat_file only registers on an armed turn — no
+    // connected media binding → not in the tool set at all.
+    if (!allowChatFileSend && SEND_CHAT_FILE_TOOL_NAME_SET.has(def.name)) {
       return false;
     }
     if (!includeDeveloperFeedback && def.name === 'send_developer_feedback') {
@@ -2235,6 +2297,8 @@ export function getToolDefsAsJsonSchema(opts?: {
   allowProjectAutomations?: boolean;
   /** POO-533: the delegate tool's per-turn gate (default false, fail closed). */
   allowDelegate?: boolean;
+  /** POO-552 (U6): send_chat_file's per-turn gate (default false, fail closed). */
+  allowChatFileSend?: boolean;
   renderUiCatalog?: GenUiComponentDescriptor[];
 }): JsonSchemaToolDef[] {
   const prefix = opts?.prefix || '';
@@ -2255,6 +2319,7 @@ export function getToolDefsAsJsonSchema(opts?: {
     includeUseTool: opts?.includeUseTool,
     allowProjectAutomations: opts?.allowProjectAutomations,
     allowDelegate: opts?.allowDelegate,
+    allowChatFileSend: opts?.allowChatFileSend,
   });
   const renderUiCatalog = opts?.renderUiCatalog ?? GENUI_BUILTIN_COMPONENT_DESCRIPTORS;
 

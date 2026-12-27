@@ -273,7 +273,10 @@ export const DESCRIBE_FOLDER_STATS_LIMITS = {
  * still runs inside validateFilePath after containment, and the function
  * itself is untouched.
  */
-function attachmentFlowAllowedDirs(workspaceId: string | null | undefined): string[] {
+// POO-552 (U6/D2): exported for the send_chat_file session callback — D2's
+// source boundary is "与 upload_project_files 同边界", and reusing THIS list
+// is what makes the two verdicts structurally incapable of diverging.
+export function attachmentFlowAllowedDirs(workspaceId: string | null | undefined): string[] {
   return realpathDirs([homedir(), tmpdir(), ...getWorkspaceAllowedDirs(workspaceId)])
 }
 
@@ -701,6 +704,218 @@ async function validateFilePathWithBranchFallback(path: string, allowedDirs: str
   const fallback = resolveBranchSessionFileFallback(safePath, allowedDirs)
   if (!fallback) return safePath // keep the caller's original ENOENT behavior
   return validateFilePath(fallback, allowedDirs)
+}
+
+/**
+ * POO-552 (U3): the desktop path-flow attachment store, extracted VERBATIM
+ * from the `file:storeAttachmentByPath` handler so the chat-ingest path
+ * (`ingestInboundChatAttachment`) reuses the exact same pipeline — same
+ * session-dir defenses, same image pipeline, same Office conversion, same
+ * POO-255 diagnostic record. `workspaceId` may be null/undefined: the
+ * caller-resolved value the desktop handler used to derive mid-function; the
+ * 'Cannot determine workspace' rejection keeps its original position AFTER
+ * the source-path shape check.
+ */
+export async function storeAttachmentFromPath(
+  deps: HandlerDeps,
+  workspaceId: string | null | undefined,
+  sessionId: string,
+  input: StoreAttachmentByPathInput,
+  options?: { emitProgress?: (event: SessionEvent) => void },
+): Promise<StoredAttachment> {
+  // Track files we've written for cleanup on error — same pattern as STORE_ATTACHMENT
+  const filesToCleanup: string[] = []
+  let stage: AttachmentStoreStage = 'validate'
+  let isProjectSession = false
+
+  try {
+    if (!input || typeof input.sourcePath !== 'string' || !input.sourcePath) {
+      throw new Error('Cannot attach without a source path')
+    }
+
+    // Get workspace slug from the calling window (caller-resolved since U3)
+    if (!workspaceId) {
+      throw new Error('Cannot determine workspace for attachment storage')
+    }
+
+    // Path validation FIRST (allowed dirs + sensitive list), then the
+    // regular-file check — a directory or special file is never a source.
+    // POO-332: attachmentFlowAllowedDirs, the same realpathed wording as
+    // DESCRIBE_ATTACHMENT — the attach-time `allowed` verdict and the
+    // send-time store verdict must be incapable of disagreeing (a
+    // staged-by-position attachment the store rejects is unrecoverable for
+    // the renderer: it never received the bytes). Untouched:
+    // validateFilePath itself, its check order and the sensitive list.
+    stage = 'validate'
+    const sourcePath = await validateFilePath(input.sourcePath, attachmentFlowAllowedDirs(workspaceId))
+    const sourceInfo = await stat(sourcePath)
+    if (!sourceInfo.isFile()) {
+      throw new Error('Refusing non-file attachment source')
+    }
+    if (sourceInfo.size === 0) {
+      throw new Error('Cannot attach empty file')
+    }
+
+    stage = 'resolve_session'
+    const resolved = await resolveSessionAttachmentStore(
+      deps,
+      workspaceId,
+      sessionId,
+      s => { stage = s },
+      flag => { isProjectSession = flag },
+    )
+    const { storage, sessionsRoot, attachmentsDir } = resolved
+
+    // Generate unique ID for this attachment
+    const id = randomUUID()
+    const safeName = sanitizeFilename(input.name)
+    const storedPath = join(attachmentsDir, `${id}_${safeName}`)
+
+    let wasResized = false
+    let finalSize: number
+    let contentSha256: string | undefined
+    let originalPath: string | undefined
+
+    if (input.type === 'image') {
+      // Images only: the ORIGINAL bytes are read into memory for the current
+      // validation + resize pipeline (bounded by the same IMAGE_LIMITS the
+      // base64 flow always enforced); the sha256 of those bytes is the
+      // attachment's ground-truth content hash.
+      stage = 'image_process'
+      const original = await readFile(sourcePath)
+      contentSha256 = createHash('sha256').update(original).digest('hex')
+      const processed = await processImageForAttachment(original, input.mimeType, sourceInfo.size, deps.platform)
+      wasResized = processed.wasResized
+      finalSize = processed.buffer.length
+
+      stage = 'write_file'
+      await writePrivateSessionArtifact(storage, sessionsRoot, storedPath, processed.buffer)
+      filesToCleanup.push(storedPath)
+      if (wasResized) {
+        // The model-facing (resized) version occupies storedPath; keep the
+        // untouched original beside it and hand its path back.
+        originalPath = join(attachmentsDir, `${id}_original_${safeName}`)
+        await writePrivateSessionArtifact(storage, sessionsRoot, originalPath, original)
+        filesToCleanup.push(originalPath)
+      }
+    } else {
+      stage = 'write_file'
+      // POO-330 (A4): throttled per-block progress for the composer's
+      // storing chip — first block immediate, then ≥200 ms apart, one
+      // completion emission after the copy. Client-targeted (the invoking
+      // renderer is the one showing the chip); transient, never persisted.
+      // Images take the in-memory branch above and skip progress events —
+      // their copy is bounded by the same IMAGE_LIMITS the base64 flow
+      // always enforced.
+      const progressSink = createAttachmentStoreProgressSink(input.progressKey, (key, copiedBytes) => {
+        options?.emitProgress?.({
+          type: 'attachment_store_progress',
+          sessionId,
+          progressKey: key,
+          copiedBytes,
+          totalBytes: sourceInfo.size,
+        } satisfies SessionEvent)
+      })
+      const copied = await streamCopyIntoSessionArtifact(
+        storage,
+        sessionsRoot,
+        storedPath,
+        sourcePath,
+        progressSink ? bytes => progressSink.onBlock(bytes) : undefined,
+      )
+      progressSink?.onDone(copied.size)
+      filesToCleanup.push(storedPath)
+      finalSize = copied.size
+      contentSha256 = copied.sha256
+    }
+
+    // Thumbnail — IMAGES ONLY in the path flow (PDFs/Office get the icon fallback)
+    let thumbnailPath: string | undefined
+    let thumbnailBase64: string | undefined
+    if (input.type === 'image') {
+      const thumbPath = join(attachmentsDir, `${id}_thumb.png`)
+      try {
+        const pngBuffer = await deps.platform.imageProcessor.process(storedPath, {
+          resize: { width: 200, height: 200 },
+          format: 'png',
+        })
+        await writePrivateSessionArtifact(storage, sessionsRoot, thumbPath, pngBuffer)
+        thumbnailPath = thumbPath
+        thumbnailBase64 = pngBuffer.toString('base64')
+        filesToCleanup.push(thumbPath)
+      } catch (thumbError) {
+        // Thumbnail generation failed (corrupt image) — icon fallback
+        deps.platform.logger.info('Thumbnail generation failed (using fallback):', thumbError instanceof Error ? thumbError.message : thumbError)
+      }
+    }
+
+    // Convert Office files to markdown FROM THE STORED COPY (D1-3) —
+    // Claude can't read raw Office binary.
+    // POO-413 (PERF-M2): the conversion runs on the document-text worker now
+    // (convertOfficeAttachmentText); the mapping, the written markdown and
+    // every message here are unchanged.
+    let markdownPath: string | undefined
+    if (input.type === 'office') {
+      stage = 'office_convert'
+      const mdFileName = `${id}_${safeName}.md`
+      const mdPath = join(attachmentsDir, mdFileName)
+      try {
+        const markdown = await convertOfficeAttachmentText(storedPath, deps.platform.logger)
+        await writePrivateSessionArtifact(storage, sessionsRoot, mdPath, markdown)
+        markdownPath = mdPath
+        filesToCleanup.push(mdPath)
+        deps.platform.logger.info(`Converted Office file to markdown: ${mdPath}`)
+      } catch (convertError) {
+        // Conversion failed - throw so user knows the file can't be processed
+        const errorMsg = convertError instanceof Error ? convertError.message : String(convertError)
+        deps.platform.logger.error('Office to markdown conversion failed:', errorMsg)
+        throw new Error(`Failed to convert "${input.name}" to readable format: ${errorMsg}`)
+    }
+    }
+
+    // Return StoredAttachment metadata + the path-flow extras.
+    // NOTE (D1-3): NO resizedBase64 — resized bytes stay on the server side.
+    return {
+      id,
+      type: input.type,
+      name: input.name,
+      mimeType: input.mimeType,
+      size: finalSize,
+      originalSize: wasResized ? sourceInfo.size : undefined,
+      storedPath,
+      thumbnailPath,
+      thumbnailBase64,
+      markdownPath,
+      wasResized,
+      originalPath,
+      contentSha256,
+    }
+  } catch (error) {
+    // Clean up any files we've written before the error
+    if (filesToCleanup.length > 0) {
+      deps.platform.logger.info(`Cleaning up ${filesToCleanup.length} orphaned file(s) after storage error`)
+      await Promise.all(filesToCleanup.map(f => unlink(f).catch(() => {})))
+    }
+
+    const message = error instanceof Error ? error.message : 'Unknown error'
+    deps.platform.logger.error('storeAttachmentFromPath error:', message)
+    const pathless = pathlessDiagSummary(message, error)
+    let errorSummary = pathless
+    if (pathless === message) {
+      if (input?.name) errorSummary = errorSummary.split(input.name).join('[name]')
+      if (sessionId) errorSummary = errorSummary.split(sessionId).join('[session]')
+      if (workspaceId) errorSummary = errorSummary.split(workspaceId).join('[workspace]')
+    }
+    writeDiagEvent({
+      event: 'attachment_store_failed',
+      stage,
+      errorCode: classifyAttachmentStoreError(stage, error),
+      errorSummary,
+      isProjectSession,
+      attachmentType: input?.type,
+    })
+    throw new Error(`Failed to store attachment: ${message}`)
+  }
 }
 
 export function registerFilesHandlers(server: RpcServer, deps: HandlerDeps): void {
@@ -1312,202 +1527,19 @@ export function registerFilesHandlers(server: RpcServer, deps: HandlerDeps): voi
   // `storedPath` and the original is kept beside it as `originalPath`. The
   // return value intentionally carries NO resizedBase64 — bytes never travel
   // back to the renderer.
+  //
+  // POO-552 (U3): the whole flow lives in the exported
+  // {@link storeAttachmentFromPath} so the chat-ingest path
+  // (sessions/inbound-chat-attachment.ts) rides the IDENTICAL pipeline; this
+  // handler is now the thin RPC wrapper (workspace resolution + the
+  // client-targeted progress sink).
   server.handle(RPC_CHANNELS.file.STORE_ATTACHMENT_BY_PATH, async (ctx, sessionId: string, input: StoreAttachmentByPathInput): Promise<StoredAttachment> => {
-    // Track files we've written for cleanup on error — same pattern as STORE_ATTACHMENT
-    const filesToCleanup: string[] = []
-    let workspaceId: string | null | undefined
-    let stage: AttachmentStoreStage = 'validate'
-    let isProjectSession = false
-
-    try {
-      if (!input || typeof input.sourcePath !== 'string' || !input.sourcePath) {
-        throw new Error('Cannot attach without a source path')
-      }
-
-      // Get workspace slug from the calling window
-      workspaceId = ctx.workspaceId ?? deps.windowManager?.getWorkspaceForWindow(ctx.webContentsId!)
-      if (!workspaceId) {
-        throw new Error('Cannot determine workspace for attachment storage')
-      }
-
-      // Path validation FIRST (allowed dirs + sensitive list), then the
-      // regular-file check — a directory or special file is never a source.
-      // POO-332: attachmentFlowAllowedDirs, the same realpathed wording as
-      // DESCRIBE_ATTACHMENT above — the attach-time `allowed` verdict and the
-      // send-time store verdict must be incapable of disagreeing (a
-      // staged-by-position attachment the store rejects is unrecoverable for
-      // the renderer: it never received the bytes). Untouched:
-      // validateFilePath itself, its check order and the sensitive list.
-      stage = 'validate'
-      const sourcePath = await validateFilePath(input.sourcePath, attachmentFlowAllowedDirs(workspaceId))
-      const sourceInfo = await stat(sourcePath)
-      if (!sourceInfo.isFile()) {
-        throw new Error('Refusing non-file attachment source')
-      }
-      if (sourceInfo.size === 0) {
-        throw new Error('Cannot attach empty file')
-      }
-
-      stage = 'resolve_session'
-      const resolved = await resolveSessionAttachmentStore(
-        deps,
-        workspaceId,
-        sessionId,
-        s => { stage = s },
-        flag => { isProjectSession = flag },
-      )
-      const { storage, sessionsRoot, attachmentsDir } = resolved
-
-      // Generate unique ID for this attachment
-      const id = randomUUID()
-      const safeName = sanitizeFilename(input.name)
-      const storedPath = join(attachmentsDir, `${id}_${safeName}`)
-
-      let wasResized = false
-      let finalSize: number
-      let contentSha256: string | undefined
-      let originalPath: string | undefined
-
-      if (input.type === 'image') {
-        // Images only: the ORIGINAL bytes are read into memory for the current
-        // validation + resize pipeline (bounded by the same IMAGE_LIMITS the
-        // base64 flow always enforced); the sha256 of those bytes is the
-        // attachment's ground-truth content hash.
-        stage = 'image_process'
-        const original = await readFile(sourcePath)
-        contentSha256 = createHash('sha256').update(original).digest('hex')
-        const processed = await processImageForAttachment(original, input.mimeType, sourceInfo.size, deps.platform)
-        wasResized = processed.wasResized
-        finalSize = processed.buffer.length
-
-        stage = 'write_file'
-        await writePrivateSessionArtifact(storage, sessionsRoot, storedPath, processed.buffer)
-        filesToCleanup.push(storedPath)
-        if (wasResized) {
-          // The model-facing (resized) version occupies storedPath; keep the
-          // untouched original beside it and hand its path back.
-          originalPath = join(attachmentsDir, `${id}_original_${safeName}`)
-          await writePrivateSessionArtifact(storage, sessionsRoot, originalPath, original)
-          filesToCleanup.push(originalPath)
-        }
-      } else {
-        stage = 'write_file'
-        // POO-330 (A4): throttled per-block progress for the composer's
-        // storing chip — first block immediate, then ≥200 ms apart, one
-        // completion emission after the copy. Client-targeted (the invoking
-        // renderer is the one showing the chip); transient, never persisted.
-        // Images take the in-memory branch above and skip progress events —
-        // their copy is bounded by the same IMAGE_LIMITS the base64 flow
-        // always enforced.
-        const progressSink = createAttachmentStoreProgressSink(input.progressKey, (key, copiedBytes) => {
-          pushTyped(server, RPC_CHANNELS.sessions.EVENT, { to: 'client', clientId: ctx.clientId }, {
-            type: 'attachment_store_progress',
-            sessionId,
-            progressKey: key,
-            copiedBytes,
-            totalBytes: sourceInfo.size,
-          } satisfies SessionEvent)
-        })
-        const copied = await streamCopyIntoSessionArtifact(
-          storage,
-          sessionsRoot,
-          storedPath,
-          sourcePath,
-          progressSink ? bytes => progressSink.onBlock(bytes) : undefined,
-        )
-        progressSink?.onDone(copied.size)
-        filesToCleanup.push(storedPath)
-        finalSize = copied.size
-        contentSha256 = copied.sha256
-      }
-
-      // Thumbnail — IMAGES ONLY in the path flow (PDFs/Office get the icon fallback)
-      let thumbnailPath: string | undefined
-      let thumbnailBase64: string | undefined
-      if (input.type === 'image') {
-        const thumbPath = join(attachmentsDir, `${id}_thumb.png`)
-        try {
-          const pngBuffer = await deps.platform.imageProcessor.process(storedPath, {
-            resize: { width: 200, height: 200 },
-            format: 'png',
-          })
-          await writePrivateSessionArtifact(storage, sessionsRoot, thumbPath, pngBuffer)
-          thumbnailPath = thumbPath
-          thumbnailBase64 = pngBuffer.toString('base64')
-          filesToCleanup.push(thumbPath)
-        } catch (thumbError) {
-          // Thumbnail generation failed (corrupt image) — icon fallback
-          deps.platform.logger.info('Thumbnail generation failed (using fallback):', thumbError instanceof Error ? thumbError.message : thumbError)
-        }
-      }
-
-      // Convert Office files to markdown FROM THE STORED COPY (D1-3) —
-      // Claude can't read raw Office binary.
-      // POO-413 (PERF-M2): the conversion runs on the document-text worker now
-      // (convertOfficeAttachmentText); the mapping, the written markdown and
-      // every message here are unchanged.
-      let markdownPath: string | undefined
-      if (input.type === 'office') {
-        stage = 'office_convert'
-        const mdFileName = `${id}_${safeName}.md`
-        const mdPath = join(attachmentsDir, mdFileName)
-        try {
-          const markdown = await convertOfficeAttachmentText(storedPath, deps.platform.logger)
-          await writePrivateSessionArtifact(storage, sessionsRoot, mdPath, markdown)
-          markdownPath = mdPath
-          filesToCleanup.push(mdPath)
-          deps.platform.logger.info(`Converted Office file to markdown: ${mdPath}`)
-        } catch (convertError) {
-          // Conversion failed - throw so user knows the file can't be processed
-          const errorMsg = convertError instanceof Error ? convertError.message : String(convertError)
-          deps.platform.logger.error('Office to markdown conversion failed:', errorMsg)
-          throw new Error(`Failed to convert "${input.name}" to readable format: ${errorMsg}`)
-        }
-      }
-
-      // Return StoredAttachment metadata + the path-flow extras.
-      // NOTE (D1-3): NO resizedBase64 — resized bytes stay on the server side.
-      return {
-        id,
-        type: input.type,
-        name: input.name,
-        mimeType: input.mimeType,
-        size: finalSize,
-        originalSize: wasResized ? sourceInfo.size : undefined,
-        storedPath,
-        thumbnailPath,
-        thumbnailBase64,
-        markdownPath,
-        wasResized,
-        originalPath,
-        contentSha256,
-      }
-    } catch (error) {
-      // Clean up any files we've written before the error
-      if (filesToCleanup.length > 0) {
-        deps.platform.logger.info(`Cleaning up ${filesToCleanup.length} orphaned file(s) after storage error`)
-        await Promise.all(filesToCleanup.map(f => unlink(f).catch(() => {})))
-      }
-
-      const message = error instanceof Error ? error.message : 'Unknown error'
-      deps.platform.logger.error('storeAttachmentByPath error:', message)
-      const pathless = pathlessDiagSummary(message, error)
-      let errorSummary = pathless
-      if (pathless === message) {
-        if (input?.name) errorSummary = errorSummary.split(input.name).join('[name]')
-        if (sessionId) errorSummary = errorSummary.split(sessionId).join('[session]')
-        if (workspaceId) errorSummary = errorSummary.split(workspaceId).join('[workspace]')
-      }
-      writeDiagEvent({
-        event: 'attachment_store_failed',
-        stage,
-        errorCode: classifyAttachmentStoreError(stage, error),
-        errorSummary,
-        isProjectSession,
-        attachmentType: input?.type,
-      })
-      throw new Error(`Failed to store attachment: ${message}`)
-    }
+    const workspaceId = ctx.workspaceId ?? deps.windowManager?.getWorkspaceForWindow(ctx.webContentsId!)
+    return storeAttachmentFromPath(deps, workspaceId, sessionId, input, {
+      emitProgress: event => {
+        pushTyped(server, RPC_CHANNELS.sessions.EVENT, { to: 'client', clientId: ctx.clientId }, event)
+      },
+    })
   })
 
   // Filesystem search for @ mention file selection.

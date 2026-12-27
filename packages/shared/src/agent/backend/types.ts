@@ -934,6 +934,15 @@ export interface AgentBackend {
   allowDelegate?: boolean;
 
   /**
+   * POO-552 (U6/D2): per-turn capability flag — whether send_chat_file is
+   * visible. Set by the session layer before each turn ONLY when the
+   * workspace runs a message channel AND the session has a CONNECTED
+   * media-capable binding; every other turn fails closed. Both backends
+   * forward it into their toolset builder (drift-detected on Pi).
+   */
+  allowChatFileSend?: boolean;
+
+  /**
    * POO-533 (B1): the delegate sub-activity seam — brain tool events enter
    * the agent event queue (processEvent persists them). Null = not wired.
    */
