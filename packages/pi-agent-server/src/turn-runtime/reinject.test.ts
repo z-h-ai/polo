@@ -95,14 +95,13 @@ describe('POO-569 B1 buildReinjectMessage', () => {
     expect(built!.details.keyRequirements).toHaveLength(2);
   });
 
-  it('round-3 P2-2: no primary marker → the FIRST item renders ONCE as the primary (no duplicate)', () => {
+  it('round-3 P2-2: no primary marker → the FIRST item still leads but earns no [primary requirement] label (review round-4: label only by marker)', () => {
     const built = buildReinjectMessage({
       keyRequirements: [{ text: '第一条' }, { text: '第二条' }],
     }, 131_072)!;
-    expect(built.content).toContain('- [primary requirement] 第一条');
-    expect((built.content.match(/第一条/g) ?? []).length).toBe(1); // the first item rendered twice before the fix
-    expect(built.content).toContain('- 第二条');
-    expect(built.content.indexOf('- [primary requirement]')).toBeLessThan(built.content.indexOf('- 第二条'));
+    expect(built.content).not.toContain('[primary requirement]'); // slot position does not earn the label
+    expect(built.content.indexOf('- 第一条')).toBeLessThan(built.content.indexOf('- 第二条')); // first still leads
+    expect((built.content.match(/第一条/g) ?? []).length).toBe(1);
   });
 
   it('round-3 R1: alive texts are skipped at RENDER only — the carried list keeps them', () => {
@@ -126,11 +125,11 @@ describe('POO-569 B1 buildReinjectMessage', () => {
     const built = buildReinjectMessage({
       keyRequirements: [{ text: '第一条（最老）' }, { text: '第二条' }, { text: '第三条（最新）' }],
     }, 131_072)!;
-    const first = built.content.indexOf('- [primary requirement] 第一条（最老）');
+    const first = built.content.indexOf('- 第一条（最老）');
     const newest = built.content.indexOf('- 第三条（最新）');
     const middle = built.content.indexOf('- 第二条');
     expect(first).toBeGreaterThanOrEqual(0);
-    expect(first).toBeLessThan(newest); // primary leads
+    expect(first).toBeLessThan(newest); // first leads
     expect(newest).toBeLessThan(middle); // then newest before older
 
     // "直到预算用尽": an oversize newer item is SKIPPED, but smaller older
@@ -161,7 +160,7 @@ describe('POO-569 B1 buildReinjectMessage', () => {
     const built2 = buildReinjectMessage({
       keyRequirements: [{ text: 'a'.repeat(1_200) }, { text: 'b'.repeat(REINJECT_LIMITS.keyRequirementsMaxTotalChars) }],
     }, 131_072)!;
-    expect(built2.content).toContain('- [primary requirement] aaa');
+    expect(built2.content).toContain('- aaa');
     expect(built2.content).not.toContain('- b'); // the oversize item dropped whole
   });
 
