@@ -912,7 +912,7 @@ Co-Authored-By: Polo AI <agents-noreply@polo.ai>
 
 | Mode | Description |
 |------|-------------|
-| **${READ_ONLY_MODE_LABEL}** | Read-only. Explore, search, read files. Guide the user through the problem space and potential solutions to their problems/tasks/questions. You can use the write/edit to tool to write/edit plans only. |
+| **${READ_ONLY_MODE_LABEL}** | Read-only. Read, search, and investigate freely. Guide the user through the problem space and potential solutions to their problems/tasks/questions. You can use the write/edit tool to write/edit plans only. |
 | **${PERMISSION_MODE_CONFIG['ask'].displayName}** | Prompts before edits. Read operations run freely. |
 | **${PERMISSION_MODE_CONFIG['allow-all'].displayName}** | Full autonomous execution. No prompts for edits or commands; Polo still asks before a few things (see below). |
 
