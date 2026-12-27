@@ -27,22 +27,31 @@ export const SUB_AGENT_BRIEF_MAX_CHARS = 600;
 export const SUB_AGENT_DEPOSIT_ID_PREFIX = 'dep_';
 /** 证据快照冻结的样例标题上限（≤3）。 */
 export const SUB_AGENT_EVIDENCE_SAMPLE_TITLES_MAX = 3;
+/** 证据快照冻结的样例 delegateId 上限（≤5）。 */
+export const SUB_AGENT_EVIDENCE_SAMPLE_DELEGATE_IDS_MAX = 5;
 
 /**
- * 证据快照（Plan §2.2：冻结触发器 / 计数 / 窗口 / ≤3 样例标题）——
- * 管理面「为什么沉淀了它」的数据源；沉淀后不再变化。
+ * 证据快照（Plan §2.2/§3.2：冻结触发器 / 时刻 / 计数 / 窗口 / ≤3 样例
+ * 标题 / ≤5 样例 delegateId）——管理面「为什么沉淀了它」的数据源；沉淀
+ * 后不再变化。卡 C 引擎归约出快照内容（at 除外），saveDeposit 冻结 at。
  */
 export interface SubAgentEvidence {
   /** 命中的触发器：同回合同键批次 / 跨会话窗口累计。 */
   trigger: 'batch' | 'repeat';
+  /** 快照冻结时刻（epoch ms）——沉淀条目创建的写入时刻。 */
+  at: number;
   /** 窗口内（或本回合）计入的 completed 件数。 */
   completedCount: number;
   /** repeat 触发器：窗口内贡献 completed 的会话数。batch 触发时缺省。 */
   sessionCount?: number;
   /** 观察窗口（天）。batch 触发时为 0（同回合）。 */
   windowDays: number;
-  /** 最近的样例标题（自动命名的候选池），≤3 条。 */
+  /** batch 触发器：触发回合同桶 completed 总数。repeat 触发时缺省。 */
+  batchTotal?: number;
+  /** 最近的样例标题（自动命名的候选池），≤3 条，最近在前。 */
   sampleTitles: string[];
+  /** 参与证据的最近 delegateId，≤5 条，最近在前。 */
+  sampleDelegateIds?: string[];
 }
 
 /** 一个子智能体定义（内置与沉淀共用形状）。 */

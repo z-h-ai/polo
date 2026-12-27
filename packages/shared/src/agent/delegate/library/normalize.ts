@@ -53,6 +53,16 @@ function sanitizeTemplateText(text: string, maxChars: number): string {
 }
 
 /**
+ * 沉淀条目名的落盘清洗（卡 C 审查）：空白折叠 → trim → 剥控制/格式字符
+ * （\p{C}，与 brief 模板同姿态；剥除后再 trim 一次，防剥除暴露首尾空白）。
+ * 引用侧按 def.name === agentRef.trim() 精确匹配（卡 B），落盘名必须
+ * trim；剥后为空的名字不可沉淀（调用方跳过，不落盘）。
+ */
+export function sanitizeDepositName(name: string): string {
+  return name.replace(/\s+/g, ' ').trim().replace(/\p{C}+/gu, '').trim();
+}
+
+/**
  * 沉淀条目的固定模板 brief（Plan §2.2：不存自由文本）。嵌入的 name 过
  * 清洗（单行、去引号/反斜杠、剥控制/格式字符、截 60）；模板本身长度有
  * 界，结果恒 ≤600。brief 是英文（模型可见，同内置定义），追加在脑子
