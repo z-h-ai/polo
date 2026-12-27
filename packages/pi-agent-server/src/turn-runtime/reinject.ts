@@ -89,14 +89,21 @@ function savedOutputLine(event: { path?: unknown; bytes?: unknown; estTokens?: u
  * saved to long_responses/, oldest first, at most REINJECT_LIMITS.
  * envelopeListMaxItems entries — enough for the model to KNOW the full
  * outputs exist on disk and can be retrieved by path.
+ *
+ * Read shape (review P0-1): appendCompactionEvent writes through
+ * sessionManager.appendCustomEntry, which lands a `{ type: 'custom',
+ * customType, data }` entry (pi-coding-agent session-manager.js:633) — the
+ * same shape scripts/context-budget/report.ts reads. The custom_message
+ * shape is a DIFFERENT entry kind (appendCustomMessageEntry) and is never
+ * produced here.
  */
 export function savedOutputLinesFromEntries(entries: readonly DerivableSessionEntry[]): string[] {
   const lines: string[] = [];
   for (const entry of entries) {
-    if (entry?.type !== 'custom_message' || entry.customType !== POLO_COMPACTION_EVENT_CUSTOM_TYPE) continue;
-    const data = (entry as { details?: unknown }).details as { kind?: unknown } | undefined;
+    if (entry?.type !== 'custom' || entry.customType !== POLO_COMPACTION_EVENT_CUSTOM_TYPE) continue;
+    const data = entry.data as { kind?: unknown } | undefined;
     if (data?.kind !== 'envelope') continue;
-    const line = savedOutputLine((entry as { details?: unknown }).details as Record<string, unknown>);
+    const line = savedOutputLine(data as Record<string, unknown>);
     if (line) lines.push(line);
   }
   return lines.slice(0, REINJECT_LIMITS.envelopeListMaxItems);
@@ -112,18 +119,98 @@ function looksBinary(buffer: Buffer): boolean {
 }
 
 /**
+ * Paths whose LAST read/write/edit tool call SUCCEEDED (review P0-2, layer 1).
+ *
+ * The SDK compaction file lists record every path a tool call MENTIONED —
+ * regardless of how the call ended (pi-coding-agent compaction/utils.js
+ * extractFileOps reads toolCall.arguments.path only) — so a user-DENIED read
+ * would otherwise sit in the list like any other. Reinjecting such a path's
+ * full text hands prompt injection a way to pull a refused file into context.
+ * The pairing is derived HERE from the branch entries (toolCall id →
+ * toolResult isError, last call per path wins) and the collector drops every
+ * path without a successful result from the candidate lists entirely.
+ *
+ * No tool-NAME filter: any path-taking tool whose result succeeded is a fine
+ * candidate, and the SDK lists only ever contain read/write/edit paths.
+ */
+export function successfulToolPaths(entries: readonly DerivableSessionEntry[]): ReadonlySet<string> {
+  const lastCallIdByPath = new Map<string, string>();
+  const isErrorByCallId = new Map<string, boolean>();
+  for (const entry of entries) {
+    if (entry?.type !== 'message' || !entry.message) continue;
+    const { role, content } = entry.message;
+    if (role === 'assistant' && Array.isArray(content)) {
+      for (const block of content) {
+        if (!block || typeof block !== 'object') continue;
+        const shaped = block as { type?: unknown; id?: unknown; arguments?: { path?: unknown } };
+        if (shaped.type !== 'toolCall' || typeof shaped.id !== 'string') continue;
+        const path = shaped.arguments?.path;
+        if (typeof path !== 'string' || path.length === 0) continue;
+        lastCallIdByPath.set(path, shaped.id);
+      }
+    } else if (role === 'toolResult' && typeof entry.message.toolCallId === 'string') {
+      isErrorByCallId.set(entry.message.toolCallId, entry.message.isError === true);
+    }
+  }
+  const ok = new Set<string>();
+  for (const [path, callId] of lastCallIdByPath) {
+    if (isErrorByCallId.get(callId) === false) ok.add(path);
+  }
+  return ok;
+}
+
+/**
+ * Filter the SDK compaction file lists down to paths whose latest tool call
+ * succeeded (review P0-2, layer 1): a path without a successful result never
+ * becomes a reinjection candidate — not even as a path-only line.
+ */
+export function successfulRecentFiles(
+  entries: readonly DerivableSessionEntry[],
+  files: { read: readonly string[]; modified: readonly string[] },
+): { read: string[]; modified: string[] } {
+  const ok = successfulToolPaths(entries);
+  return {
+    read: files.read.filter(path => ok.has(path)),
+    modified: files.modified.filter(path => ok.has(path)),
+  };
+}
+
+/**
  * The `<recent-files>` section lines (D10): modified files before read files
  * (dedup, modified wins). Within REINJECT_LIMITS a file's FULL content goes
  * back; missing / binary / over the per-file token cap / over the section's
  * remaining budget → a path-only line the model can act on. Paths verbatim.
+ *
+ * Guards (review P0-2, layers 2+3) — every read is gated BEFORE any content
+ * is read:
+ *  - containment: the realpath must resolve inside `workingRoot` (the
+ *    session's working directory) — a list entry pointing outside (symlink
+ *    included) is denied, never read;
+ *  - regular file only: statSync().isFile() — devices/FIFOs/directories are
+ *    denied (a /dev/zero or FIFO read would hang or balloon memory);
+ *  - size: files over REINJECT_LIMITS.fileRereadMaxBytes (64KB) are never
+ *    re-read — a path-only line goes back instead (this is the early check
+ *    review P1-2 asked for: no unconditional full read before the verdict).
+ * Denied entries render as `<file … restored="false" reason="denied" />`.
  */
 export function buildRecentFileLines(
   files: { read: readonly string[]; modified: readonly string[] },
+  workingRoot?: string,
   io: { readFileSync: (path: string) => Buffer } = { readFileSync: path => readFileSync(path) },
 ): string[] {
   const lines: string[] = [];
   let usedTokens = 0;
   const seen = new Set<string>();
+  // The containment root resolves ONCE; an unresolvable root denies every
+  // read (fail closed — a broken cwd must not become a bypass).
+  let realRoot: string | null = null;
+  if (workingRoot !== undefined) {
+    try {
+      realRoot = realpathSync(workingRoot);
+    } catch {
+      realRoot = null;
+    }
+  }
   const ordered: Array<{ path: string; modified: boolean }> = [
     ...files.modified.map(path => ({ path, modified: true })),
     ...files.read.map(path => ({ path, modified: false })),
@@ -132,15 +219,37 @@ export function buildRecentFileLines(
     if (seen.has(path)) continue;
     seen.add(path);
     const label = modified ? 'modified' : 'read';
-    let content: Buffer | undefined;
+    let real: string | undefined;
     let skipReason: string | undefined;
     try {
-      content = io.readFileSync(path);
+      if (!existsSync(path)) {
+        skipReason = 'missing';
+      } else {
+        real = realpathSync(path);
+        if (workingRoot !== undefined && (realRoot === null || (real !== realRoot && !real.startsWith(realRoot + sep)))) {
+          skipReason = 'denied';
+        } else if (real !== undefined) {
+          const stat = statSync(real);
+          if (!stat.isFile()) {
+            skipReason = 'denied';
+          } else if (stat.size > REINJECT_LIMITS.fileRereadMaxBytes) {
+            skipReason = 'too-large';
+          }
+        }
+      }
     } catch {
-      skipReason = 'missing';
+      skipReason = skipReason ?? 'missing';
     }
-    if (content && looksBinary(content)) {
-      skipReason = 'binary';
+    let content: Buffer | undefined;
+    if (!skipReason && real !== undefined) {
+      try {
+        content = io.readFileSync(real);
+      } catch {
+        skipReason = 'missing';
+      }
+      if (content && looksBinary(content)) {
+        skipReason = 'binary';
+      }
     }
     const tokenCost = content && !skipReason ? estimateTokens({ role: 'user', content: content.toString('utf8'), timestamp: 0 } as Parameters<typeof estimateTokens>[0]) : 0;
     if (!skipReason) {

@@ -228,11 +228,14 @@ export const COMPACTION_LOOP_BREAKER_THRESHOLD = 3;
  */
 export const RAPID_REFILL_TOOL_ASSISTANTS = 3;
 
-/** The one entry shape the derivation needs (structural — no SDK import). */
+/** The one entry shape the derivations need (structural — no SDK import). */
 export interface DerivableSessionEntry {
   type?: unknown;
-  message?: { role?: unknown; content?: unknown };
+  /** Message entries: `message` carries the role + content; tool-result messages add toolCallId/isError. */
+  message?: { role?: unknown; content?: unknown; toolCallId?: unknown; isError?: unknown };
   customType?: unknown;
+  /** Custom entries (type:'custom') carry their payload under `data`. */
+  data?: unknown;
 }
 
 /** Whether one session entry is an assistant message carrying a tool call. */

@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { SessionManager } from '@mariozechner/pi-coding-agent';
 import type { AgentMessage } from '@mariozechner/pi-agent-core';
 import type { TurnClock } from './turn-state-machine.ts';
 import { createTurnRuntime } from './turn-runtime.ts';
@@ -15,6 +16,8 @@ import {
   reinjectionDue,
   keyRequirementsFromEntries,
   savedOutputLinesFromEntries,
+  successfulRecentFiles,
+  successfulToolPaths,
   type ReinjectionInputs,
 } from './reinject.ts';
 import { REINJECT_LIMITS } from './params.ts';
@@ -158,22 +161,28 @@ describe('POO-569 B3 recentFilesFromEntries / savedOutputLinesFromEntries', () =
     expect(recentFilesFromEntries([{ type: 'message', message: { role: 'user' } }])).toEqual({ read: [], modified: [] });
   });
 
-  it('the envelope list keeps only kind:envelope events, oldest first, capped at 20', () => {
-    const envelope = (path: string, i: number) => ({
-      type: 'custom_message', customType: 'polo.compaction-event',
-      details: { kind: 'envelope', path, bytes: 12_000 + i, estTokens: 3_000 + i },
-    });
-    const entries = [
-      ...Array.from({ length: 25 }, (_, i) => envelope(`/abs/long_responses/out-${i}.txt`, i)),
-      { type: 'custom_message', customType: 'polo.compaction-event', details: { kind: 'microcompact', clearedToolCallIds: [] } },
-    ];
+  it('the envelope list keeps only kind:envelope events, oldest first, capped at 20 — round-trip through the REAL SDK entry shape', () => {
+    // Review P0-1: the entries must be the shape production produces —
+    // appendCompactionEvent → sessionManager.appendCustomEntry lands
+    // `{ type: 'custom', customType, data }`, so this test writes through a
+    // real SessionManager and reads the branch back (no hand-built shapes).
+    const manager = SessionManager.inMemory();
+    for (let i = 0; i < 25; i++) {
+      manager.appendCustomEntry('polo.compaction-event', { kind: 'envelope', path: `/abs/long_responses/out-${i}.txt`, bytes: 12_000 + i, estTokens: 3_000 + i });
+    }
+    manager.appendCustomEntry('polo.compaction-event', { kind: 'microcompact', clearedToolCallIds: [], files: [], tokensSaved: 0 });
+    const entries = manager.getBranch();
+    // Sanity: the SDK really wrote the 'custom' shape (the P0-1 regression).
+    expect(entries.some(entry => entry.type === 'custom')).toBe(true);
+
     const lines = savedOutputLinesFromEntries(entries);
     expect(lines).toHaveLength(20);
     expect(lines[0]).toContain('/abs/long_responses/out-0.txt');
     expect(lines[19]).toContain('/abs/long_responses/out-19.txt');
     expect(lines.some(l => l.includes('out-20'))).toBe(false);
-    // No paths in malformed events → dropped, not crashed.
-    expect(savedOutputLinesFromEntries([{ type: 'custom_message', customType: 'polo.compaction-event', details: { kind: 'envelope' } }])).toEqual([]);
+    // No paths in malformed events → dropped, not crashed (also via the real writer).
+    manager.appendCustomEntry('polo.compaction-event', { kind: 'envelope' });
+    expect(savedOutputLinesFromEntries(manager.getBranch().slice(-1))).toEqual([]);
   });
 });
 
@@ -227,7 +236,7 @@ describe('POO-569 B3 buildRecentFileLines', () => {
         writeFileSync(p, body, 'utf8');
         return p;
       });
-      const lines = buildRecentFileLines({ read: paths, modified: [] });
+      const lines = buildRecentFileLines({ read: paths, modified: [] }, root);
       const restored = lines.filter(l => l.includes('restored="true"'));
       const degraded = lines.filter(l => l.includes('restored="false"'));
       expect(restored.length + degraded.length).toBe(12);
@@ -236,6 +245,123 @@ describe('POO-569 B3 buildRecentFileLines', () => {
       expect(degraded.every(l => l.includes('reason="budget"'))).toBe(true);
       // All paths are present either way — the model always knows the path.
       for (const p of paths) expect(lines.join('\n')).toContain(p);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// POO-569 B3 review P0-2 — the permission guard on file reinjection
+// ---------------------------------------------------------------------------
+
+describe('review P0-2 successfulToolPaths (toolCall → toolResult pairing)', () => {
+  const readCall = (id: string, path: string) => ({
+    type: 'message',
+    message: { role: 'assistant', content: [{ type: 'toolCall', id, name: 'read', arguments: { path } }] },
+  });
+  const toolResult = (id: string, isError: boolean) => ({
+    type: 'message',
+    message: { role: 'toolResult', toolCallId: id, toolName: 'read', content: [{ type: 'text', text: 'x' }], isError },
+  });
+
+  it('only paths whose LAST call succeeded are candidates (denied / never-executed / success-then-denied all drop out)', () => {
+    const denied = '/abs/refused.ts';
+    const granted = '/abs/granted.ts';
+    const flaky = '/abs/flaky.ts';
+    const revoked = '/abs/revoked.ts';
+    const ghost = '/abs/never-executed.ts';
+    const entries = [
+      readCall('c1', denied), toolResult('c1', true), // user denied this read
+      readCall('c2', flaky), toolResult('c2', true), readCall('c3', flaky), toolResult('c3', false), // failed once, then OK
+      readCall('c4', revoked), toolResult('c4', false), readCall('c5', revoked), toolResult('c5', true), // OK once, then denied — last call wins
+      readCall('c6', granted), toolResult('c6', false),
+      readCall('c7', ghost), // no result yet → not a candidate
+    ];
+    const ok = successfulToolPaths(entries);
+    expect(ok.has(granted)).toBe(true);
+    expect(ok.has(flaky)).toBe(true);
+    expect(ok.has(denied)).toBe(false);
+    expect(ok.has(revoked)).toBe(false);
+    expect(ok.has(ghost)).toBe(false);
+    // The collector-side filter drops the non-candidates from BOTH lists.
+    const filtered = successfulRecentFiles(entries, { read: [denied, flaky, ghost], modified: [granted, revoked] });
+    expect(filtered).toEqual({ read: [flaky], modified: [granted] });
+  });
+});
+
+describe('review P0-2 buildRecentFileLines guards (containment / regular file / 64KB cap)', () => {
+  it('outside-root, non-regular and over-64KB files become path lines WITHOUT any read', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo569-guard-'));
+    try {
+      const outsideDir = mkdtempSync(join(tmpdir(), 'poo569-guard-out-'));
+      const outside = join(outsideDir, 'secret.txt');
+      writeFileSync(outside, 'outside-secret', 'utf8');
+      const escapeLink = join(root, 'escape.md');
+      symlinkSync(outside, escapeLink); // inside the root, realpath OUTSIDE
+      const dir = join(root, 'subdir');
+      mkdirSync(dir);
+      const fifo = '/dev/zero'; // exists, but not a regular file and outside the root
+      const oversize = join(root, 'huge.ts');
+      writeFileSync(oversize, 'x'.repeat(REINJECT_LIMITS.fileRereadMaxBytes + 1), 'utf8'); // 64KB+1
+      const normal = join(root, 'ok.txt');
+      writeFileSync(normal, 'export const ok = 1;', 'utf8');
+
+      let reads = 0;
+      const countingIo = { readFileSync: (path: string) => { reads += 1; return readFileSync(path); } };
+      const lines = buildRecentFileLines(
+        { read: [outside, escapeLink, dir, fifo, oversize, normal, root], modified: [] },
+        root,
+        countingIo,
+      );
+      const reasonOf = (path: string) => lines.find(l => l.includes(`path="${path}"`)) ?? '';
+      expect(reasonOf(outside)).toContain('reason="denied"');
+      expect(reasonOf(escapeLink)).toContain('reason="denied"'); // the symlink escape is caught by realpath containment
+      expect(reasonOf(dir)).toContain('reason="denied"'); // a directory is not a regular file
+      expect(reasonOf(fifo)).toContain('reason="denied"');
+      expect(reasonOf(oversize)).toContain('reason="too-large"'); // 64KB cap fires BEFORE the read
+      expect(reasonOf(normal)).toContain('restored="true"');
+      expect(lines.join('\n')).not.toContain('outside-secret');
+      expect(lines.join('\n')).not.toContain('x'.repeat(1000)); // no oversize content leak
+      expect(reads).toBe(1); // ONLY the ordinary file was ever read
+      // The workspace root ITSELF (a directory) is denied too.
+      expect(reasonOf(root)).toContain('reason="denied"');
+      // An unresolvable working root denies EVERYTHING (fail closed).
+      const deniedAll = buildRecentFileLines({ read: [normal], modified: [] }, join(root, 'ghost-root'));
+      expect(deniedAll[0]).toContain('reason="denied"');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('a user-denied read path never reaches the builder — no content, no path line', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo569-guard2-'));
+    try {
+      const deniedPath = join(root, 'refused.ts');
+      const okPath = join(root, 'allowed.ts');
+      writeFileSync(deniedPath, 'DENIED-CONTENT', 'utf8');
+      writeFileSync(okPath, 'ALLOWED-CONTENT', 'utf8');
+      // The SDK compaction entry lists BOTH paths; the branch pairing says the
+      // first read was DENIED (isError) and the second succeeded.
+      const entries = [
+        {
+          type: 'message',
+          message: { role: 'assistant', content: [
+            { type: 'toolCall', id: 't1', name: 'read', arguments: { path: deniedPath } },
+            { type: 'toolCall', id: 't2', name: 'read', arguments: { path: okPath } },
+          ] },
+        },
+        { type: 'message', message: { role: 'toolResult', toolCallId: 't1', toolName: 'read', content: [], isError: true } },
+        { type: 'message', message: { role: 'toolResult', toolCallId: 't2', toolName: 'read', content: [], isError: false } },
+        { type: 'compaction', details: { readFiles: [deniedPath, okPath], modifiedFiles: [] } },
+      ];
+      const files = successfulRecentFiles(entries, recentFilesFromEntries(entries));
+      expect(files.read).toEqual([okPath]); // the denied path dropped entirely
+      const lines = buildRecentFileLines(files, root);
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain('ALLOWED-CONTENT');
+      expect(lines.join('\n')).not.toContain('DENIED-CONTENT');
+      expect(lines.join('\n')).not.toContain(deniedPath);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

@@ -28,7 +28,7 @@ import { PromptTurnContexts, createPiPromptEventDrain, type PromptTurnContext } 
 import { createPoloRetrySettingsManager } from './retry-policy.ts';
 import { createOutputLimitPolicy, installOutputLimitStream, installMicrocompactStream, type OutputLimitHooks, type OutputLimitPolicy } from './turn-runtime/output-limit.ts';
 import { DEFAULT_COMPACTION_RESERVE_TOKENS, createCompactionChain, runCompactionWithDeadline, appendCompactionEvent, branchEntriesOf, consecutiveRapidRefills } from './turn-runtime/compaction.ts';
-import { buildRecentFileLines, createReinjectExecutor, keyRequirementsFromEntries, readPlanWithinPlansFolder, recentFilesFromEntries, savedOutputLinesFromEntries } from './turn-runtime/reinject.ts';
+import { buildRecentFileLines, createReinjectExecutor, keyRequirementsFromEntries, readPlanWithinPlansFolder, recentFilesFromEntries, savedOutputLinesFromEntries, successfulRecentFiles } from './turn-runtime/reinject.ts';
 import { deriveCompactionParams, mergeSummaryInstructions, SUMMARY_FOCUS_INSTRUCTIONS, type CompactionModelShape } from './turn-runtime/compaction-policy.ts';
 import { clearedResultFileName } from './turn-runtime/microcompact.ts';
 import { CONTINUATION_LIMITS, zeroAutoCounters } from './turn-runtime/turn-state-machine.ts';
@@ -2643,7 +2643,15 @@ async function handleAdmittedPrompt(msg: Extract<InboundMessage, { type: 'prompt
               // POO-569 B3: the recent files (D10) — the last compaction
               // entry's cumulative SDK lists, modified before read,
               // budget-capped (missing/binary/oversize → path-only lines).
-              recentFileLines: buildRecentFileLines(recentFilesFromEntries(entries)),
+              // Review P0-2: only paths whose LAST read/write/edit tool call
+              // SUCCEEDED become candidates (a user-denied read is never
+              // re-read), and every read is gated on realpath containment in
+              // the session working directory + a regular-file stat + the
+              // 64KB re-read cap BEFORE any content is read.
+              recentFileLines: buildRecentFileLines(
+                successfulRecentFiles(entries, recentFilesFromEntries(entries)),
+                resolvedCwd(),
+              ),
               // POO-569 B3: the saved-outputs envelope list (D11), ≤20 rows.
               savedOutputLines: savedOutputLinesFromEntries(entries),
             };
