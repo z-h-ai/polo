@@ -12770,8 +12770,12 @@ export class SessionManager implements ISessionManager {
   async setApprovedPlan(sessionId: string, planPath: string): Promise<void> {
     const managed = this.sessions.get(sessionId)
     if (managed) {
+      // Car-1 acceptance defect (LIN-04): the marker lives in the session's
+      // ACTUAL store root (POO-205 C5), not the legacy workspace root —
+      // project sessions had no session.jsonl there and the write was a
+      // silent no-op.
       await setStoredApprovedPlan(
-        managed.workspace.rootPath,
+        this.storeRootForManaged(managed),
         sessionId,
         planPath,
         this.sessionStorage,
@@ -12788,7 +12792,7 @@ export class SessionManager implements ISessionManager {
     const managed = this.sessions.get(sessionId)
     if (managed) {
       await clearStoredApprovedPlan(
-        managed.workspace.rootPath,
+        this.storeRootForManaged(managed),
         sessionId,
         this.sessionStorage,
       )
@@ -12802,7 +12806,7 @@ export class SessionManager implements ISessionManager {
   getApprovedPlan(sessionId: string): { planPath: string; approvedAt: number } | null {
     const managed = this.sessions.get(sessionId)
     if (!managed) return null
-    return getStoredApprovedPlan(managed.workspace.rootPath, sessionId, this.sessionStorage)
+    return getStoredApprovedPlan(this.storeRootForManaged(managed), sessionId, this.sessionStorage)
   }
 
   /**
@@ -12812,7 +12816,7 @@ export class SessionManager implements ISessionManager {
    */
   private getMostRecentPlanFilePath(managed: ManagedSession): string | null {
     try {
-      return getMostRecentPlanFile(managed.workspace.rootPath, managed.id)?.path ?? null
+      return getMostRecentPlanFile(this.storeRootForManaged(managed), managed.id)?.path ?? null
     } catch {
       return null
     }
