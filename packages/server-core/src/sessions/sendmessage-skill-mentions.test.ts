@@ -86,7 +86,9 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
   let tmpRoot: string
   let sm: InstanceType<typeof SessionManager>
   let events: Array<Record<string, unknown>>
-  let chatCalls: Array<{ message: string; attachments: unknown; options: unknown }>
+  // options is a free-form ChatOptions bag in these pins; typed loosely so
+  // key existence assertions (options?.satisfiedSkillSlugs) typecheck.
+  let chatCalls: Array<{ message: string; attachments: unknown; options: Record<string, unknown> | undefined }>
   // Patch A3: the fake agent records every redirect() text; `redirectSteers`
   // flips the return value (default false = today's queue-after-failed-steer
   // behavior the earlier tests rely on).
@@ -185,7 +187,7 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
         return redirectSteers
       },
       chat: async function* (message: string, attachments: unknown, options: unknown) {
-        chatCalls.push({ message, attachments, options })
+        chatCalls.push({ message, attachments, options: options as Record<string, unknown> | undefined })
         for (const event of yields) yield event
       },
     }
@@ -854,7 +856,7 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     const gate = new Promise<void>(resolve => { releaseTurn = resolve })
     const fakeAgent = installAgent()
     ;(fakeAgent as unknown as { chat: unknown }).chat = async function* (message: string, attachments: unknown, options: unknown) {
-      chatCalls.push({ message, attachments, options })
+      chatCalls.push({ message, attachments, options: options as Record<string, unknown> | undefined })
       if (chatCalls.length === 1) await gate
       for (const event of [{ type: 'complete' as const }]) yield event
     }
@@ -1049,7 +1051,7 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     let releaseControl: () => void = () => {}
     const turnGate = new Promise<void>(resolve => { releaseControl = resolve })
     ;(fakeAgent as unknown as { chat: unknown }).chat = async function* (message: string, attachments: unknown, options: unknown) {
-      chatCalls.push({ message, attachments, options })
+      chatCalls.push({ message, attachments, options: options as Record<string, unknown> | undefined })
       if (chatCalls.length === 1) await turnGate
       if (pendingSteer !== null) {
         const text = pendingSteer
@@ -1139,7 +1141,7 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
       invocationSources.push(source as string | undefined)
     }
     ;(fakeAgent as unknown as { chat: unknown }).chat = async function* (message: string, attachments: unknown, options: unknown) {
-      chatCalls.push({ message, attachments, options })
+      chatCalls.push({ message, attachments, options: options as Record<string, unknown> | undefined })
       if (chatCalls.length === 1) await turnGate
       if (pendingSteer !== null) {
         const text = pendingSteer
@@ -1242,7 +1244,7 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     const turnGate2 = new Promise<void>(resolve => { releaseTurn2 = resolve })
     let pendingSteer2: string | null = null
     ;(fakeAgent as unknown as { chat: unknown }).chat = async function* (message: string, attachments: unknown, options: unknown) {
-      chatCalls.push({ message, attachments, options })
+      chatCalls.push({ message, attachments, options: options as Record<string, unknown> | undefined })
       if (chatCalls.length === 1) await turnGate1
       if (chatCalls.length === 2) {
         await turnGate2
@@ -1335,7 +1337,7 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     let releaseControl: () => void = () => {}
     const turnGate = new Promise<void>(resolve => { releaseControl = resolve })
     ;(fakeAgent as unknown as { chat: unknown }).chat = async function* (message: string, attachments: unknown, options: unknown) {
-      chatCalls.push({ message, attachments, options })
+      chatCalls.push({ message, attachments, options: options as Record<string, unknown> | undefined })
       if (chatCalls.length === 1) await turnGate
       for (const event of [{ type: 'complete' as const }]) yield event
     }
@@ -1399,7 +1401,7 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     let releaseControl: () => void = () => {}
     const turnGate = new Promise<void>(resolve => { releaseControl = resolve })
     ;(fakeAgent as unknown as { chat: unknown }).chat = async function* (message: string, attachments: unknown, options: unknown) {
-      chatCalls.push({ message, attachments, options })
+      chatCalls.push({ message, attachments, options: options as Record<string, unknown> | undefined })
       if (chatCalls.length === 1) await turnGate
       for (const event of [{ type: 'complete' as const }]) yield event
     }
@@ -1464,7 +1466,7 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     let releaseControl: () => void = () => {}
     const turnGate = new Promise<void>(resolve => { releaseControl = resolve })
     ;(fakeAgent as unknown as { chat: unknown }).chat = async function* (message: string, attachments: unknown, options: unknown) {
-      chatCalls.push({ message, attachments, options })
+      chatCalls.push({ message, attachments, options: options as Record<string, unknown> | undefined })
       if (chatCalls.length === 1) await turnGate
       for (const event of [{ type: 'complete' as const }]) yield event
     }
