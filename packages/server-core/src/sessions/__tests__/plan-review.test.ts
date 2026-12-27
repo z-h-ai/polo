@@ -168,6 +168,65 @@ describe('plan-review: the three exits (D3)', () => {
     expect(managed.pendingPlanReview).toBeUndefined()
   })
 
+  it('revise settles the OLD plan BEFORE the turn: an in-turn resubmission keeps its pending record, the event precedes the turn events, and the new plan stays acceptable (LIN-01)', async () => {
+    const managed = makeManaged({ planMode: true })
+    const { host, calls } = makeHost(managed)
+    managed.messages.push({ id: 'p1', role: 'plan', planPath: '/tmp/plan-1.md' })
+    managed.pendingPlanReview = { planPath: '/tmp/plan-1.md', planMessageId: 'p1', submittedAt: 1 }
+
+    const dir = mkdtempSync(join(tmpdir(), 'plan-review-revise-order-'))
+    tempDirs.push(dir)
+    const plan2Path = join(dir, 'plan-2.md')
+    writeFileSync(plan2Path, '# Plan 2', 'utf-8')
+
+    // Model the REAL sendMessage: it consumes the whole turn, and the model
+    // re-submits (handlePlanSubmitted → plan message + NEW pendingPlanReview)
+    // inside it. The exit must NOT await the turn — signal its completion so
+    // the assertions run after the in-turn resubmission landed.
+    let turnDone!: () => void
+    const turnCompleted = new Promise<void>(resolve => { turnDone = resolve })
+    host.sendMessage = async (_sessionId, message, _a, _b, options) => {
+      host.sentUserMessages.push({ message, planReview: options?.planReview })
+      calls.push({ kind: 'sendMessage', detail: { message } })
+      managed.isProcessing = true
+      await handlePlanSubmitted(host, managed, plan2Path)
+      turnDone()
+      return {}
+    }
+
+    await resolvePlanReview(host, managed, { action: 'revise', planPath: '/tmp/plan-1.md', feedback: 'step 2 first' })
+    // resolvePlanReview returned WITHOUT the revise turn (the state settled
+    // first) — wait for the turn's in-turn resubmission to land.
+    await turnCompleted
+
+    // The resubmission's pending record SURVIVED the revise exit.
+    expect(managed.pendingPlanReview).toEqual({
+      planPath: plan2Path,
+      planMessageId: managed.messages.find(m => m.planPath === plan2Path)!.id,
+      submittedAt: managed.messages.find(m => m.planPath === plan2Path)!.timestamp as number,
+    })
+    // Old plan superseded; the resubmitted plan is still awaiting review.
+    expect((managed.messages.find(m => m.id === 'p1') as { planReviewState?: string }).planReviewState).toBe('superseded')
+    expect((managed.messages.find(m => m.planPath === plan2Path) as { planReviewState?: string }).planReviewState).toBeUndefined()
+
+    // Event order: plan_review_resolved:revise landed BEFORE the in-turn
+    // plan_submitted / complete events.
+    const orderedTypes = events(calls).map(e => e.type)
+    expect(orderedTypes.indexOf('plan_review_resolved')).toBeGreaterThanOrEqual(0)
+    expect(orderedTypes.indexOf('plan_review_resolved')).toBeLessThan(orderedTypes.indexOf('plan_submitted'))
+    expect(orderedTypes.indexOf('plan_review_resolved')).toBeLessThan(orderedTypes.indexOf('complete'))
+    // The event pins the OLD plan message by id.
+    const reviseEvent = events(calls).find(e => e.type === 'plan_review_resolved' && e.action === 'revise')
+    expect(reviseEvent?.supersededMessageId).toBe('p1')
+
+    // The resubmitted plan 2 can be accepted (the overlay closes, p2 accepted).
+    events(calls).length = 0
+    await resolvePlanReview(host, managed, { action: 'accept', planPath: plan2Path })
+    expect(managed.planMode).toBe(false)
+    expect((managed.messages.find(m => m.planPath === plan2Path) as { planReviewState?: string }).planReviewState).toBe('accepted')
+    expect(managed.pendingPlanReview).toBeUndefined()
+  })
+
   it('discard closes the overlay, marks discarded, sends nothing, and starts no turn', async () => {
     const managed = makeManaged({ planMode: true })
     const { host, calls } = makeHost(managed)

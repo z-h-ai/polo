@@ -1059,6 +1059,12 @@ export function handlePlanSubmitted(
 /**
  * POO-565 U4: handle plan_review_resolved — stamp the plan message's review
  * state locally (the main process mutated its own copy in place).
+ *
+ * Review fix: a revise event carries `supersededMessageId` — the OLD plan
+ * message's id. Match by id there: the revise turn may resubmit the SAME
+ * planPath, and planPath matching would mislabel the NEW awaiting plan as
+ * superseded. accept/discard keep the planPath match (they close the overlay;
+ * only one awaiting-review plan exists at a time).
  */
 export function handlePlanReviewResolved(
   state: SessionState,
@@ -1069,11 +1075,17 @@ export function handlePlanReviewResolved(
     state: {
       session: {
         ...session,
-        messages: session.messages.map(m =>
-          m.role === 'plan' && m.planPath === event.planPath && (m as { planReviewState?: string }).planReviewState === undefined
-            ? ({ ...m, planReviewState: event.action === 'accept' ? 'accepted' : event.action === 'revise' ? 'superseded' : 'discarded' })
+        messages: session.messages.map(m => {
+          const awaiting = (m as { planReviewState?: string }).planReviewState === undefined
+          if (event.supersededMessageId !== undefined) {
+            return m.id === event.supersededMessageId && awaiting
+              ? { ...m, planReviewState: 'superseded' as const }
+              : m
+          }
+          return m.role === 'plan' && m.planPath === event.planPath && awaiting
+            ? { ...m, planReviewState: (event.action === 'accept' ? 'accepted' : event.action === 'revise' ? 'superseded' : 'discarded') as 'accepted' | 'superseded' | 'discarded' }
             : m
-        ),
+        }),
       },
       streaming,
     },

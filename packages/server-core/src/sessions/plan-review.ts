@@ -18,6 +18,12 @@
  * touches the base permission mode and NONE writes
  * `previousPermissionMode`-restore logic (the overlay is not a base-mode
  * transition — Plan §1.1).
+ *
+ * Ordering invariant (review fix, LIN-01): the revise exit settles ALL state
+ * for the old plan (marker → pending clear → persist → `plan_review_resolved`
+ * with `supersededMessageId`) BEFORE it starts the revise turn, and does not
+ * await `sendMessage` — the turn consumes the whole round and a resubmission
+ * inside it writes a NEW pending record that must survive.
  */
 
 import { readFile } from 'fs/promises'
@@ -204,12 +210,36 @@ export async function resolvePlanReview(
       // The overlay STAYS ON; the feedback becomes a user message through the
       // standard send path (starts the turn) carrying the revise marker.
       if (planMessage) planMessage.planReviewState = 'superseded'
-      const feedback = action.feedback
       sessionLog.info(`Plan revise in session ${managed.id}: feedback -> user message (overlay stays on)`)
-      await host.sendMessage(managed.id, feedback, undefined, undefined, {
+
+      // Review fix (LIN-01): sendMessage consumes the WHOLE revise turn — the
+      // model may resubmit inside it, and handlePlanSubmitted then writes a
+      // NEW pendingPlanReview. Land every state transition for the OLD plan
+      // BEFORE the turn starts (marker above → clear pending → persist →
+      // event), and start the turn WITHOUT awaiting it: nothing may touch the
+      // review state after sendMessage returns. The event carries
+      // supersededMessageId so the renderer marks the OLD plan message by id —
+      // a same-planPath resubmission inside the turn would otherwise be
+      // mislabelled by planPath matching.
+      managed.pendingPlanReview = undefined
+      host.persistSession(managed)
+      host.sendEvent({
+        type: 'plan_review_resolved',
+        sessionId: managed.id,
+        action: 'revise',
+        planPath,
+        feedback: action.feedback,
+        ...(planMessage ? { supersededMessageId: planMessage.id } : {}),
+      }, managed.workspace.id)
+      const reviseTurn = host.sendMessage(managed.id, action.feedback, undefined, undefined, {
         planReview: { action: 'revise', planPath },
       })
-      break
+      // The turn outlives this transition — a rejection must not surface as a
+      // failed resolvePlanReview after the state already settled. Log it.
+      void reviseTurn.catch((error: unknown) => {
+        sessionLog.error(`Plan revise turn failed in session ${managed.id}:`, error)
+      })
+      return
     }
     case 'discard': {
       // 不做了: the overlay closes, nothing is sent, no new turn starts.
@@ -222,14 +252,13 @@ export async function resolvePlanReview(
     }
   }
 
-  // POO-565: a Goal run's plan review is resolved — clear the goal marker on
-  // the accept/discard exits (the revise exit keeps the goal waiting for the
-  // resubmission, same as before).
-  if (action.action !== 'revise') {
-    managed.goalPlanReviewPending = undefined
-  }
+  // The revise exit returned above with its own settled-state-then-turn
+  // ordering (its goal marker stays — the Goal run keeps waiting for the
+  // resubmission). accept/discard share this tail:
+  // a Goal run's plan review is resolved — clear the goal marker.
+  managed.goalPlanReviewPending = undefined
 
-  // All three exits clear the pending record and persist.
+  // Both exits clear the pending record and persist.
   managed.pendingPlanReview = undefined
   host.persistSession(managed)
 
@@ -238,6 +267,5 @@ export async function resolvePlanReview(
     sessionId: managed.id,
     action: action.action,
     planPath,
-    ...(action.action === 'revise' ? { feedback: action.feedback } : {}),
   }, managed.workspace.id)
 }

@@ -349,6 +349,9 @@ export interface PermissionModeChangedEvent {
  */
 /**
  * POO-565 U4: the pending plan review reached one of the three exits.
+ * `supersededMessageId` (revise only) pins the OLD plan message by id — the
+ * revise turn may resubmit the same planPath, so planPath matching would
+ * mislabel the NEW awaiting plan as superseded.
  */
 export interface PlanReviewResolvedEvent {
   type: 'plan_review_resolved'
@@ -356,6 +359,7 @@ export interface PlanReviewResolvedEvent {
   action: 'accept' | 'revise' | 'discard'
   planPath: string
   feedback?: string
+  supersededMessageId?: string
 }
 
 export interface PlanModeChangedEvent {

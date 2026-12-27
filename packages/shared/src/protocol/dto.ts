@@ -425,8 +425,8 @@ export type SessionEvent =
   | { type: 'plan_mode_changed'; sessionId: string; planMode: boolean; changedBy?: PermissionModeState['changedBy']; changedAt?: string; modeVersion?: number }
   /** POO-565 U4/U5: review = 'awaiting_review' (default) or 'unattended' (nobody can review). */
   | { type: 'plan_submitted'; sessionId: string; message: Message; review?: 'awaiting_review' | 'unattended' }
-  /** POO-565 U4: the plan review reached one of the three exits. */
-  | { type: 'plan_review_resolved'; sessionId: string; action: 'accept' | 'revise' | 'discard'; planPath: string; feedback?: string }
+  /** POO-565 U4: the plan review reached one of the three exits. `supersededMessageId` (revise only) pins the OLD plan message so the renderer marks by id, not planPath. */
+  | { type: 'plan_review_resolved'; sessionId: string; action: 'accept' | 'revise' | 'discard'; planPath: string; feedback?: string; supersededMessageId?: string }
   | { type: 'sources_changed'; sessionId: string; enabledSourceSlugs: string[] }
   | { type: 'labels_changed'; sessionId: string; labels: string[] }
   | { type: 'connection_changed'; sessionId: string; connectionSlug: string; supportsBranching?: boolean }
