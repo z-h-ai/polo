@@ -78,6 +78,45 @@ describe('parseDelegatePolicy — 宽松解析', () => {
     expect(hasAnyTierConfigured(undefined)).toBe(false);
     expect(hasAnyTierConfigured(parseDelegatePolicy({ version: 1, tiers: { runner: { defaultModel: 'r', models: ['r'] } } }))).toBe(true);
   });
+
+  // POO-556 脑库：brainLibrary 沉淀开关（运营不配即关，产品裁决 1）。
+  describe('brainLibrary 开关 — 宽松解析', () => {
+    it('deposit: true 解析为开', () => {
+      const parsed = parseDelegatePolicy({ ...VALID, brainLibrary: { deposit: true } });
+      expect(parsed?.brainLibrary).toEqual({ deposit: true });
+    });
+
+    it('非 true 即关：false / 缺键 / 字符串 / 数字都不带开关字段', () => {
+      expect(parseDelegatePolicy({ ...VALID, brainLibrary: { deposit: false } })?.brainLibrary).toBeUndefined();
+      expect(parseDelegatePolicy(VALID)?.brainLibrary).toBeUndefined();
+      expect(parseDelegatePolicy({ ...VALID, brainLibrary: { deposit: 'yes' } })?.brainLibrary).toBeUndefined();
+      expect(parseDelegatePolicy({ ...VALID, brainLibrary: { deposit: 1 } })?.brainLibrary).toBeUndefined();
+      expect(parseDelegatePolicy({ ...VALID, brainLibrary: {} })?.brainLibrary).toBeUndefined();
+    });
+
+    it('非法形状当缺失：不拖垮策略其余部分（tiers/pricing/budget 照常解析）', () => {
+      for (const badBrainLibrary of ['x', 3, [], null]) {
+        const parsed = parseDelegatePolicy({ ...VALID, brainLibrary: badBrainLibrary });
+        expect(parsed).toBeDefined();
+        expect(parsed?.tiers.gatekeeper?.defaultModel).toBe('gk');
+        expect(parsed?.pricing?.gk).toEqual({ input: 10, output: 40 });
+        expect(parsed?.budget?.perTurnAbsolute).toBe(5);
+      }
+      // 对象形状 + deposit === true 才解析为开。
+      expect(parseDelegatePolicy({ ...VALID, brainLibrary: { deposit: true } })?.brainLibrary).toEqual({ deposit: true });
+    });
+
+    it('卡 B 审查补：对象带多余键时只取 deposit——多余键丢弃、开关照常开、其余策略不拖垮', () => {
+      const parsed = parseDelegatePolicy({ ...VALID, brainLibrary: { deposit: true, futureFlag: 'x', nested: { a: 1 } } });
+      // 取值断言：投影成精确的 { deposit: true }（多余键不进解析结果）。
+      expect(parsed?.brainLibrary).toEqual({ deposit: true });
+      expect(parsed?.tiers.gatekeeper?.defaultModel).toBe('gk');
+      expect(parsed?.pricing?.gk).toEqual({ input: 10, output: 40 });
+      expect(parsed?.budget?.perTurnAbsolute).toBe(5);
+      // 多余键 + deposit 非 true 仍是关。
+      expect(parseDelegatePolicy({ ...VALID, brainLibrary: { deposit: false, futureFlag: 'x' } })?.brainLibrary).toBeUndefined();
+    });
+  });
 });
 
 describe('个人空间自带连接的映射（不经网关）', () => {

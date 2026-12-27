@@ -37,6 +37,17 @@ export const DELEGATE_RUNTIME_DEFAULTS = {
   verifyRounds: 2,
   /** 一批的上限（BD-12）。 */
   maxItemsPerBatch: 500,
+  // POO-556 脑库（POO-554）——沉淀触发器与目录预算（Plan §2.2/§3）。
+  /** 沉淀触发器一：同回合同键 completed 件数门槛（批次信号）。 */
+  libraryBatchMinCompleted: 5,
+  /** 沉淀触发器二：窗口内最少会话数。 */
+  libraryRepeatMinSessions: 3,
+  /** 沉淀触发器二：窗口内累计 completed 件数门槛。 */
+  libraryRepeatMinCompleted: 6,
+  /** 沉淀触发器二：观察窗口（天）。 */
+  libraryWindowDays: 30,
+  /** 目录块字节预算（目录下发超限截断加「…and N more」；展示预算非能力上限）。 */
+  libraryCatalogMaxBytes: 2048,
 } as const;
 
 export type DelegateRuntimeParams = {

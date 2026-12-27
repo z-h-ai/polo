@@ -187,7 +187,7 @@ async function getExpectedCoreChannels(): Promise<Set<string>> {
 }
 
 async function getExpectedGuiChannels(): Promise<Set<string>> {
-  const [browser, system, workspace, settings, tabBrowser, localApps, genui, support, paymentCenter, connectors, firstRun, frontDesk] = await Promise.all([
+  const [browser, system, workspace, settings, tabBrowser, localApps, genui, support, paymentCenter, connectors, brainLibrary, firstRun, frontDesk] = await Promise.all([
     import('../browser'),
     import('../system'),
     import('../workspace'),
@@ -198,6 +198,7 @@ async function getExpectedGuiChannels(): Promise<Set<string>> {
     import('../support'),
     import('../payment-center'),
     import('../connectors'),
+    import('../brain-library'),
     import('../first-run'),
     import('../front-desk'),
   ])
@@ -217,6 +218,8 @@ async function getExpectedGuiChannels(): Promise<Set<string>> {
     ...paymentCenter.HANDLED_CHANNELS,
     // POO-486 U0 — connector market handlers register in the GUI group too.
     ...connectors.HANDLED_CHANNELS,
+    // POO-561 — brain library management handlers (GUI group).
+    ...brainLibrary.HANDLED_CHANNELS,
     // POO-516 V2 — first-run SETUP + 首次认识 handlers register in the GUI
     // group too (insight:start/cancel are the V2 placeholders).
     ...firstRun.HANDLED_CHANNELS,

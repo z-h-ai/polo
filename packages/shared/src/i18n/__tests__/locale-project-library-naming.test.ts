@@ -14,6 +14,17 @@ import { join } from "path";
 // as a substring, so a substring ban cannot be evaluated on those keys;
 // exempting the whole key and pinning it to the local-folder wording (see the
 // last test) is the simpler option and keeps the exemption tied to its reason.
+//
+// POO-562 (脑库卡 G): the brain library (POO-554) deliberately reuses 「沉淀」
+// as ITS OWN feature term (deposited sub-agents — the plan's authoritative
+// copy: 「自动沉淀当前未开启…」「还没有沉淀的子智能体…」). That is a different
+// feature from the retired POO-215 「沉淀到项目」 flow this gate guards.
+// S5 (POO-562 复查): the exemption is scoped to THAT TERM PAIR alone — inside
+// the brain-library namespaces only 「沉淀」/「distill」 are allowed; every
+// other retired name still gates those keys (they are ordinary UI strings).
+// The zh pin below keeps the exemption tied to its reason: if the feature
+// term is ever renamed away, the exemption loses its justification and this
+// file must revisit it.
 // ---------------------------------------------------------------------------
 const LOCALES_DIR = join(import.meta.dir, "../locales");
 
@@ -29,6 +40,12 @@ const LOCAL_FOLDER_KEYS = [
   "projectContext.toast.fetchedToLocal",
 ] as const;
 
+/** POO-562: the brain library's own namespaces (the feature term lives here). */
+const BRAIN_LIBRARY_KEY_PREFIXES = ["brainLibrary.", "home.apps.brainLibraryHint"] as const;
+
+/** S5: the ONLY terms the brain-library namespaces are exempt from. */
+const BRAIN_LIBRARY_EXEMPT_TERMS = new Set(["沉淀", "distill"]);
+
 const load = (file: string): Record<string, string> =>
   JSON.parse(readFileSync(join(LOCALES_DIR, file), "utf-8"));
 
@@ -39,8 +56,12 @@ function findBanned(
   const hits: string[] = [];
   for (const [key, value] of Object.entries(values)) {
     if ((LOCAL_FOLDER_KEYS as readonly string[]).includes(key)) continue;
+    const isBrainLibraryKey = BRAIN_LIBRARY_KEY_PREFIXES.some(
+      prefix => key === prefix || key.startsWith(prefix),
+    );
     const low = value.toLowerCase();
     for (const term of banned) {
+      if (isBrainLibraryKey && BRAIN_LIBRARY_EXEMPT_TERMS.has(term.toLowerCase())) continue;
       if (low.includes(term.toLowerCase())) {
         hits.push(`${key} still uses retired name "${term}"`);
       }
@@ -75,5 +96,27 @@ describe("POO-454: project library naming gate (zh-Hans + en)", () => {
         `en ${key} must keep project folder wording`,
       ).toContain("project folder");
     }
+  });
+
+  it("POO-562 S5: the brain-library exemption stays tied to its reason (钉因断言)", () => {
+    // The zh feature term itself must stay 「沉淀」 — the moment this drops,
+    // the exemption below loses its justification and must be revisited.
+    expect(zh["brainLibrary.group.deposit"]).toBeTruthy();
+    expect(zh["brainLibrary.group.deposit"]).toContain("沉淀");
+    // Mechanism pin (canaries, not real locale keys): inside the
+    // brain-library namespaces the exempt term passes while every other
+    // retired name still gates.
+    const exemptTerm = { "brainLibrary.canary": "这个分组收录沉淀条目" };
+    expect(findBanned(exemptTerm, ZH_BANNED)).toEqual([]);
+    const retiredName = { "brainLibrary.canary": "这个键提到了项目文件" };
+    expect(findBanned(retiredName, ZH_BANNED)).toEqual([
+      'brainLibrary.canary still uses retired name "项目文件"',
+    ]);
+    const enExempt = { "brainLibrary.canary": "distill wording allowed here" };
+    expect(findBanned(enExempt, EN_BANNED)).toEqual([]);
+    const enRetired = { "brainLibrary.canary": "refer to your project files" };
+    expect(findBanned(enRetired, EN_BANNED)).toEqual([
+      'brainLibrary.canary still uses retired name "project files"',
+    ]);
   });
 });

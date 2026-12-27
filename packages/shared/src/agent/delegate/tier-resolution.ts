@@ -16,7 +16,6 @@ import {
   DELEGATE_TIERS,
   type DelegateRejectCode,
   type DelegateTier,
-  type DelegateToolInput,
 } from './contract.ts';
 import {
   hasAnyTierConfigured,
@@ -64,7 +63,13 @@ export type SupportsToolCallsFn = (modelId: string) => boolean | undefined;
 
 export interface ResolveDelegateModelInput {
   policy: ResolvedDelegatePolicy | undefined;
-  input: Pick<DelegateToolInput, 'tier' | 'model' | 'reason'>;
+  /**
+   * POO-556：DelegateToolInput.tier 自脑库起可选（agent 引用时由定义
+   * 装配），但本解析器的入参契约不变——调用方保证 tier 已装配：无 agent
+   * 的输入由 parseDelegateToolInput 保证必带 tier；带 agent 的输入由
+   * 协调器（卡 B）先解析定义、把生效 tier 装配进来再调这里。
+   */
+  input: { tier: DelegateTier; model?: string; reason?: string };
   supportsToolCalls?: SupportsToolCallsFn;
 }
 

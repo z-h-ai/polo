@@ -6,6 +6,10 @@ import { closeTabAtom, openTabsAtom } from '@/atoms/tab-browser'
 import { i18n } from '@polo-ai/shared/i18n'
 import { toast } from 'sonner'
 import * as storage from '@/lib/local-storage'
+import {
+  clearLastActiveProjectIfLost,
+  getLastActiveProjectFor,
+} from '@/components/projects/projects-bus'
 
 /**
  * POO-205 C9 (R12): project-tab RECONCILIATION — the renderer-side closing
@@ -149,6 +153,16 @@ export function reconcileOpenProjectTabs(
      * reconcileProjectTabRemovals. The fresh partition's follow-up reconcile
      * (the archived read's settle) runs with this OFF and owns the close. */
     keepUnlistedProjectTabs?: boolean
+    /** POO-562 S1 (复查): the account + committed space the directory read
+     * ran under — the scope fence for the last-active memory check. When
+     * both are provided, the remembered project (getLastActiveProjectFor)
+     * that NEITHER list (visible ∪ archived) carries leaves the memory with
+     * it (clear-only — no `removed` event, the tab closes below/above already
+     * own that move and the TabShell bridge's removed branch must not re-run
+     * it). Absent scope = no memory check (test callers without a memory
+     * concern pass nothing). */
+    accountId?: string | null
+    organizationProductSpaceId?: string | null
   },
 ): ProjectTabRemoval[] {
   const removals = reconcileProjectTabRemovals({
@@ -167,6 +181,25 @@ export function reconcileOpenProjectTabs(
       storage.remove(storage.KEYS.lastSelectedSessionId, `${input.workspaceId}:project:${removal.projectId}`)
     }
     toast.error(i18n.t(removal.toast.key, { name: removal.toast.values.name }))
+  }
+  // POO-562 S1 (复查): the directory read is the authority for the
+  // last-active memory too — a remembered project (this account + space)
+  // that NEITHER list carries left the user's directory, so the memory
+  // clears with it (the brain library's 「当前项目」 group disappears through
+  // the notification). Clear-only: no `removed` event — the closes above own
+  // the tab/toast move and the bridge's removed branch stays out. The
+  // unproven-pair pass defers exactly like the tab closes: absence is not
+  // proven yet (the just-archived project's tab is kept), and the fresh
+  // partition's follow-up reconcile owns the real decision.
+  if (input.accountId && input.organizationProductSpaceId && input.keepUnlistedProjectTabs !== true) {
+    const remembered = getLastActiveProjectFor(input.accountId, input.organizationProductSpaceId)
+    if (remembered) {
+      const directoryIds = new Set<string>(input.visibleProjects.map(project => project.id))
+      for (const archived of input.archivedProjects ?? []) directoryIds.add(archived.id)
+      if (!directoryIds.has(remembered.projectId)) {
+        clearLastActiveProjectIfLost(remembered.projectId)
+      }
+    }
   }
   // The badge flips ride the SAME successful read (zero extra wire calls):
   // an archived row stamps the tab, a default-list row clears it.
@@ -193,8 +226,9 @@ export function reconcileOpenProjectTabs(
 /** The prj_not_found closing move (C9 adjudication 3): the server refused a
  * create/send because the caller is no longer a member of the bound project.
  * Closes THAT project's tab (when open) with the same copy and cleanup as the
- * list reconciliation. Answers whether the code was handled so callers keep
- * their own error faces for everything else. */
+ * list reconciliation, and drops the matching last-active memory (POO-562
+ * S1 复查 — clear-only, no `removed` event). Answers whether the code was
+ * handled so callers keep their own error faces for everything else. */
 export function closeProjectTabForLostProject(
   store: Store,
   input: {
@@ -203,6 +237,13 @@ export function closeProjectTabForLostProject(
   },
 ): boolean {
   if (!input.projectId) return false
+  // POO-562 S1 (复查): the lost project leaves the last-active memory with
+  // it — clear-only, no `removed` event (the TabShell bridge's removed branch
+  // must not re-run this closing move behind the event). The prj_not_found
+  // refusal and the lost-project entry path both mean the project is gone
+  // from this wire regardless of tab state, so the clear does not wait for
+  // an open tab; handleCodedProjectLoss rides the same move through here.
+  clearLastActiveProjectIfLost(input.projectId)
   const tabId = projectTabId(input.projectId)
   const tabs = store.get<ReadonlyArray<TabInstance>>(openTabsAtom)
   const tab = tabs.find(candidate => candidate.id === tabId)

@@ -21,6 +21,7 @@ import { DEFAULT_SETTINGS_SUBPAGE } from '../../shared/settings-registry'
 import { settingsLeaveGuardAtom } from '@/atoms/settings-navigation'
 import {
   BUILTIN_APP_IDS,
+  BRAIN_LIBRARY_TAB_ID,
   CONNECTOR_TAB_ID,
   HOME_TAB_ID,
   PAYMENT_CENTER_TAB_ID,
@@ -160,9 +161,12 @@ interface TabShellProviderProps {
  * POO-486 U0: the connector market tab is under the same rule —
  * `polo://connector` is a marker URL, never a real location, so the
  * ephemeral webapp fields are stripped on both boundaries too.
+ *
+ * POO-562 (脑库卡 G): the brain library tab rides the same rule —
+ * `polo://brain-library` is a marker URL, never a webview location.
  */
 function stripEmbeddedTabEphemeralState(tab: TabInstance): TabInstance {
-  if (tab.id !== PAYMENT_CENTER_TAB_ID && tab.id !== CONNECTOR_TAB_ID && !tab.adminConsole) return tab
+  if (tab.id !== PAYMENT_CENTER_TAB_ID && tab.id !== CONNECTOR_TAB_ID && tab.id !== BRAIN_LIBRARY_TAB_ID && !tab.adminConsole) return tab
   const { url: _url, isLoading: _isLoading, ...rest } = tab
   return rest
 }
@@ -210,6 +214,10 @@ export function restoreTabs(rawTabs: TabInstance[], apps: AppDefinition[]): TabI
     // POO-486 U0: the connector market tab is the same shape of built-in
     // singleton (constant id, marker URL) — it keeps across restarts too.
     if (tab.id === CONNECTOR_TAB_ID) return true
+    // POO-562 (脑库卡 G): the brain library tab is the same shape of
+    // built-in singleton (constant id, marker URL) — it keeps across
+    // restarts (LB-05: 单例/重启保留).
+    if (tab.id === BRAIN_LIBRARY_TAB_ID) return true
     // POO-326 U5 (rule 11): the two resident console tabs restore; the
     // create-enterprise tab never does.
     if (tab.adminConsole) return isRestorableTab(tab)

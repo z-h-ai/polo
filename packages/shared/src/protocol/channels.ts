@@ -243,6 +243,14 @@ export const RPC_CHANNELS = {
     GET_APPS: 'tab-browser:getApps',
     SAVE_APPS: 'tab-browser:saveApps',
   },
+  // POO-561 脑库（POO-554 线卡 F）：管理面 RPC——两层沉淀条目的只读列表与
+  // 受控删除（内置条目不可删）。scope 由 Main 从调用窗口的信任三元组现推
+  // （渲染进程永不指名 scope），数据都在本机（个人层 ~/.polo-ai、项目层
+  // 工作区的 project-sessions），所以整组 LOCAL_ONLY（见 routing.ts）。
+  brainLibrary: {
+    LIST: 'brain-library:list',
+    DELETE: 'brain-library:delete',
+  },
   // POO-259: 「积分与用量」embedded as a Polo tab. Entry resolution reads the
   // payment partition's `organization_session` cookie and the theme switch
   // writes the `polo_theme` cookie the page reads — both act on the local
