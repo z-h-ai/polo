@@ -20,7 +20,7 @@ import { join } from 'node:path'
 import { CONFIG_DIR } from '../config/paths'
 import { debug } from '../utils/debug'
 import { atomicWriteFileSync, readJsonFileSync, withCrossProcessFileLockSync } from '../utils/files'
-import type { ConnectionInstance, ConnectorId, ConnectorScope } from './types'
+import type { ConnectionInstance, ConnectorId, ConnectorMessagingState, ConnectorOwner, ConnectorScope } from './types'
 
 const CONNECTORS_DIR = join(CONFIG_DIR, 'connectors')
 const LOCKS_DIR = join(CONNECTORS_DIR, 'locks')
@@ -61,10 +61,41 @@ function emptyStore(): ConnectorStoreFile {
 }
 
 /**
+ * Validate the shape of the two POO-512/513 optional row fields and build
+ * their normalized copies (only known keys survive, same discipline as the
+ * four base fields). `undefined` = absent (legacy row) or WRONG-SHAPED —
+ * callers decide per path what a wrong shape means.
+ */
+function normalizeOwner(owner: unknown): ConnectorOwner | undefined {
+  if (owner === undefined || owner === null || typeof owner !== 'object') return undefined
+  const raw = owner as Record<string, unknown>
+  const ids = raw.ids
+  if (!Array.isArray(ids) || ids.length === 0 || ids.some(id => typeof id !== 'string')) return undefined
+  if (raw.source !== 'connect_identity' && raw.source !== 'claim_code') return undefined
+  if (typeof raw.claimedAt !== 'string') return undefined
+  return { ids: [...ids], source: raw.source, claimedAt: raw.claimedAt }
+}
+
+function normalizeMessagingState(state: unknown): ConnectorMessagingState | undefined {
+  if (state === undefined || state === null || typeof state !== 'object') return undefined
+  const raw = state as Record<string, unknown>
+  if (raw.state !== 'starting' && raw.state !== 'ready' && raw.state !== 'unavailable') return undefined
+  if (raw.firstInboundAt !== undefined && typeof raw.firstInboundAt !== 'string') return undefined
+  const normalized: ConnectorMessagingState = { state: raw.state }
+  if (typeof raw.firstInboundAt === 'string') normalized.firstInboundAt = raw.firstInboundAt
+  return normalized
+}
+
+/**
  * Validate ONE row. Write path (strict): a wrong-typed field is a caller bug
  * and throws — the corrupted row must never reach the file. Read path
  * (lenient): `normalizeInstance` maps any invalid row to null and the row is
  * dropped, so a corrupt file degrades instead of poisoning the store.
+ *
+ * POO-512/513 owner/messaging: the WRITE path stays strict (a wrong-shaped
+ * field throws), while the READ path is field-wise lenient — a wrong-shaped
+ * owner/messaging only loses THAT field and the row survives (a partially
+ * corrupt or hand-edited file must not disconnect the user).
  */
 function assertValidInstance(instance: ConnectionInstance): ConnectionInstance {
   if (!instance || typeof instance.connectorId !== 'string') throw new Error('CONNECTORS_INSTANCE_INVALID')
@@ -72,15 +103,27 @@ function assertValidInstance(instance: ConnectionInstance): ConnectionInstance {
   const badOptional = (instance.connectedAt !== undefined && typeof instance.connectedAt !== 'string')
     || (instance.error !== undefined && typeof instance.error !== 'string')
   if (badOptional) throw new Error('CONNECTORS_INSTANCE_INVALID')
+  const owner = normalizeOwner(instance.owner)
+  if (instance.owner !== undefined && owner === undefined) throw new Error('CONNECTORS_INSTANCE_INVALID')
+  const messaging = normalizeMessagingState(instance.messaging)
+  if (instance.messaging !== undefined && messaging === undefined) throw new Error('CONNECTORS_INSTANCE_INVALID')
   const normalized: ConnectionInstance = { connectorId: instance.connectorId as ConnectorId, status: instance.status }
   if (typeof instance.connectedAt === 'string') normalized.connectedAt = instance.connectedAt
   if (typeof instance.error === 'string') normalized.error = instance.error
+  if (owner !== undefined) normalized.owner = owner
+  if (messaging !== undefined) normalized.messaging = messaging
   return normalized
 }
 
 function normalizeInstance(instance: ConnectionInstance): ConnectionInstance | null {
   try {
-    return assertValidInstance(instance)
+    // POO-512/513 read leniency: strip a wrong-shaped owner/messaging FIRST
+    // (field-wise degrade), then run the strict validation for everything
+    // else — connectorId/status being wrong still kills the whole row.
+    const trimmed = { ...instance }
+    if (normalizeOwner(trimmed.owner) === undefined) delete trimmed.owner
+    if (normalizeMessagingState(trimmed.messaging) === undefined) delete trimmed.messaging
+    return assertValidInstance(trimmed)
   } catch {
     return null
   }

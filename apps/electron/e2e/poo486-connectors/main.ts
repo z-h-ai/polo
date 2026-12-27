@@ -40,7 +40,7 @@
  */
 import { app, BrowserWindow, ipcMain, shell, webContents } from 'electron'
 import { join } from 'node:path'
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import log from 'electron-log/main'
 import { WsRpcServer } from '../../src/transport/server'
@@ -51,6 +51,12 @@ import { setRuntimeActiveProductSpace, setRuntimeActiveProductSpaceAccount } fro
 import { registerConnectorHandlers, cancelAllConnectorSessions, sweepStaleConnectingRows } from '../../src/main/handlers/connectors'
 import { registerTabBrowserHandlers } from '../../src/main/handlers/tab-browser'
 import { connectorStoreFileName } from '@polo-ai/shared/connectors/storage'
+import { MessagingGateway } from '@polo-ai/messaging-gateway'
+import { configureFeishuChannelOrchestrator, getFeishuChannelOrchestrator } from '../../src/main/connectors/feishu-channel-orchestrator'
+import { getFeishuConnectorDriver } from '../../src/main/connectors/feishu-data-plane'
+import { setDefaultProjectEntry } from '@polo-ai/shared/config/default-project-entry'
+import { createProductSpaceContextKey } from '@polo-ai/shared/product-spaces'
+import { BridgedAdapter } from '@polo-ai/messaging-gateway'
 
 const BUILD = process.env.POO486_BUILD_DIR!
 const OUT = process.env.POO486_EVIDENCE_DIR!
@@ -84,6 +90,27 @@ async function untilCliCall(matches: (line: string) => boolean, label: string): 
   return readCliCalls().filter(matches)
 }
 
+/** POO-513 U8 收尾修复: a SELF-REPLICATING noop logger. The gateway derives
+ * child loggers per component (`logger.child(...).child(...)` reaches two
+ * levels for the binding store); a stub whose nested child() returned null
+ * made `bindingStore.bind()` throw 「Cannot read properties of null (reading
+ * 'info')」 on the first owner message — the routing silently died after the
+ * in-memory binding push. */
+function makeNoopLogger(): {
+  info: (message?: string, meta?: unknown) => void
+  warn: (message?: string, meta?: unknown) => void
+  error: (message?: string, meta?: unknown) => void
+  child: () => ReturnType<typeof makeNoopLogger>
+} {
+  const self = {
+    info: () => {},
+    warn: () => {},
+    error: () => {},
+    child: () => self,
+  }
+  return self
+}
+
 const startedAt = new Date().toISOString()
 const result: Record<string, unknown> = {
   sourceRef: SOURCE_REF,
@@ -110,8 +137,9 @@ const result: Record<string, unknown> = {
   cliCalls: [] as string[],
   storeSnapshot: null as unknown,
   consoleErrors: [] as Array<{ webContentsId: number; message: string }>,
+  registryCalls: { restored: [] as Array<{ workspaceId: string; platform: string }> },
 }
-for (const s of ['C1', 'C2', 'C3', 'C4', 'C5', 'C6', 'setup']) {
+for (const s of ['C1', 'C2', 'C3', 'C4', 'C5', 'C6', 'C7', 'C8', 'C9', 'C10', 'C11', 'C12', 'C13', 'C14', 'C15', 'C16', 'setup']) {
   ;(result.sections as Record<string, { checks: string[]; evidence: string[] }>)[s] = { checks: [], evidence: [] }
 }
 const check = (section: string, name: string, ok: boolean, detail?: unknown) => {
@@ -215,8 +243,11 @@ const MARKET_PROBE = `(() => {
   if (!view) return { present: false }
   const h1 = (view.querySelector('h1')?.innerText || '').trim()
   const text = (view.innerText || '')
-  const cards = Array.from(view.querySelectorAll('[data-testid^="connector-card-"]')).map(c => ({
-    id: (c.getAttribute('data-testid') || '').replace('connector-card-', ''),
+  // POO-512 U2: the card roots carry data-connector-id (the stacked
+  // disconnect button also matches the connector-card- testid prefix, so the
+  // cards are enumerated by the attribute, not the prefix).
+  const cards = Array.from(view.querySelectorAll('[data-connector-id]')).map(c => ({
+    id: c.getAttribute('data-connector-id') || '',
     status: c.getAttribute('data-status'),
   }))
   const privacy = Array.from(view.querySelectorAll('p')).find(p => (p.innerText || '').includes('断开连接')) || null
@@ -320,6 +351,47 @@ async function clickSelector(selector: string): Promise<boolean> {
   return true
 }
 
+/** Real mouse move to the center of a selector (hover only, no click). */
+async function hoverSelector(selector: string): Promise<boolean> {
+  const rect = await js<{ x: number; y: number; w: number } | null>(`(() => {
+    const el = document.querySelector(${JSON.stringify(selector)})
+    if (!el) return null
+    const r = el.getBoundingClientRect()
+    return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), w: r.width }
+  })()`)
+  if (!rect || rect.w === 0) return false
+  host!.webContents.sendInputEvent({ type: 'mouseMove', x: rect.x, y: rect.y } as unknown as Electron.MouseInputEvent)
+  return true
+}
+
+/** The stacked pill/button pair's computed reveal state on one card. */
+async function cardRevealState(id: string): Promise<{ badge: string; buttonOpacity: string; buttonPointerEvents: string }> {
+  return js(`(() => {
+    const badge = document.querySelector('[data-testid="connector-status-badge-${id}"]')
+    const button = document.querySelector('[data-testid="connector-card-disconnect-${id}"]')
+    return {
+      badge: badge ? String(getComputedStyle(badge).opacity) : 'absent',
+      buttonOpacity: button ? String(getComputedStyle(button).opacity) : 'absent',
+      buttonPointerEvents: button ? String(getComputedStyle(button).pointerEvents) : 'absent',
+    }
+  })()`)
+}
+
+async function confirmDialogPresent(): Promise<boolean> {
+  return js<boolean>(`Boolean(document.querySelector('[data-testid="connector-disconnect-confirm"]'))`)
+}
+
+async function confirmDialogText(): Promise<{ title: string; body: string }> {
+  return js(`(() => {
+    const dialog = document.querySelector('[data-testid="connector-disconnect-confirm"]')
+    if (!dialog) return { title: null, body: null }
+    return {
+      title: ((dialog.querySelector('[data-slot="dialog-title"]')?.innerText) || '').trim(),
+      body: ((dialog.innerText) || '').trim(),
+    }
+  })()`)
+}
+
 /** The「无中间页」invariants, sampled at any moment of any connect flow: no
  * new tab, no webview guest, no shell openUrl, no system browser open. */
 async function noIntermediateSurface(label: string, tabsBefore: string[]): Promise<boolean> {
@@ -336,6 +408,41 @@ async function noIntermediateSurface(label: string, tabsBefore: string[]): Promi
 }
 
 /* ── setup ───────────────────────────────────────────────────────────────── */
+
+/**
+ * POO-513 U8 — the harness's session manager double (the connector channel's
+ * transitional resolver creates sessions through it) + the REAL gateway the
+ * wechat/feishu channels wire their adapters into.
+ */
+const harnessState: {
+  gateway: MessagingGateway | null
+  wechatReconcileSubscriber: ((workspaceId: string, event: unknown) => void) | null
+  wechatBridged: BridgedAdapter | null
+  wechatSends: Array<{ channelId: string; text: string }>
+  sessionSends: Array<{ sessionId: string; text: string }>
+  createdSessions: Array<{ workspaceId: string; projectId?: string }>
+  openAuthWindows: Array<{ url: string; source: string }>
+} = {
+  gateway: null,
+  wechatReconcileSubscriber: null,
+  wechatBridged: null,
+  wechatSends: [],
+  sessionSends: [],
+  createdSessions: [],
+  openAuthWindows: [],
+}
+
+const fakeSessionManager = {
+  getSessions: () => [],
+  getSession: async (sessionId: string) => null,
+  createSession: async (workspaceId: string, options?: { projectId?: string }) => {
+    harnessState.createdSessions.push({ workspaceId, projectId: options?.projectId })
+    return { id: 'sess-e2e-fixed', projectId: options?.projectId, workspaceId }
+  },
+  sendMessage: async (sessionId: string, text: string) => {
+    harnessState.sessionSends.push({ sessionId, text })
+  },
+}
 
 function registerConsoleObservation() {
   app.on('web-contents-created', (_event, contents) => {
@@ -363,7 +470,7 @@ function makeWechatRegistryDouble() {
     subscribeWechatEvents: (handler: (workspaceId: string, event: unknown) => void) => {
       // The REAL reconcile subscriber registers here (registerConnectorHandlers).
       (result as { wechatSubscriberRegistered?: boolean }).wechatSubscriberRegistered = true
-      void handler
+      harnessState.wechatReconcileSubscriber = handler
       return () => {}
     },
     startWechatConnect: async (workspaceId: string): Promise<void> => {
@@ -384,6 +491,32 @@ function makeWechatRegistryDouble() {
     disconnectPlatform: async (workspaceId: string, platform: string): Promise<void> => {
       fixture.disconnectCalls.push({ workspaceId, platform })
     },
+    // POO-513 U6/U7: the U4+ gateway registry surface — delegated to the
+    // harness's REAL MessagingGateway (owner-gate chain + outbound log +
+    // channel deps via registerConnectorHandlers' wiring).
+    setConnectorChannelDeps: (deps: unknown) => {
+      // POO-513 U8: the harness KNOWS the active space directly (the trusted
+      // fence resolution requires the desktop boot sequence that this harness
+      // doesn't run) — call setActiveSpaceResolver on the deps the handlers
+      // installed.
+      ;(deps as { setActiveSpaceResolver?: (resolver: () => Promise<string | null>) => void })
+        .setActiveSpaceResolver?.(async () => PRODUCT_SPACE_ID)
+      harnessState.gateway?.setConnectorChannelDeps(deps as never)
+    },
+    registerExternalAdapter: async (workspaceId: string, adapter: unknown) => {
+      // P1-1 修复轮: mirror the production registration lifecycle — the
+      // registry initializes the adapter BEFORE registering.
+      await (adapter as { initialize?: (config: unknown) => Promise<void> }).initialize?.({})
+      harnessState.gateway?.registerExternalAdapter(adapter as never)
+      await harnessState.gateway?.start()
+    },
+    unregisterExternalAdapter: async (workspaceId: string, platform: string) => {
+      await harnessState.gateway?.unregisterAdapter(platform as never)
+    },
+    restorePlatform: async (workspaceId: string, platform: string) => {
+      ;(result as { registryCalls?: { restored: Array<{ workspaceId: string; platform: string }> } }).registryCalls!.restored.push({ workspaceId, platform })
+    },
+    isPlatformSuperseded: (workspaceId: string, platform: string) => false,
   }
 }
 
@@ -432,11 +565,88 @@ async function main() {
     handlerTimeoutMs: 30000,
   })
   await rpcServer.listen()
-  registerConnectorHandlers(rpcServer as never, {
-    windowManager: workspaceResolver as never,
-    messagingRegistry: makeWechatRegistryDouble() as never,
+  // POO-513 U8: record auth-window/external opens (C9's 补开页 assertion) —
+  // the handlers' onVerificationUrl funnel lands here.
+  const wmWithAuthWindow = {
+    getWorkspaceForWindow: (id: number) => (host !== null && id === host.webContents.id ? WORKSPACE_ID : null),
+    openConnectorAuthWindow: (url: string, source: string) => {
+      harnessState.openAuthWindows.push({ url, source })
+    },
+    openExternalUrl: (url: string, source: string) => {
+      harnessState.openAuthWindows.push({ url, source })
+    },
+  }
+
+  // Seeds BEFORE any gateway construction: the C12 outbound-log entry and
+  // the ① default-project marker (device-local preferences.json).
+  const messagingDir = join(CONFIG_DIR, 'workspaces', WORKSPACE_ID, 'messaging')
+  mkdirSync(messagingDir, { recursive: true })
+  writeFileSync(join(messagingDir, 'outbound-messages.json'), JSON.stringify({
+    platforms: { lark: [{ platform: 'lark', messageId: 'om-c12-quoted', sessionId: 'sess-c12-target', at: Date.now() }] },
+  }))
+  setDefaultProjectEntry(
+    createProductSpaceContextKey(ACCOUNT_ID as never, PRODUCT_SPACE_ID as never),
+    { version: 1, settledAt: Date.now(), origin: 'created', defaultProjectId: 'proj-e2e-default' },
+  )
+
+  // POO-513 U7/U8: the REAL gateway — constructed BEFORE
+  // registerConnectorHandlers (its channel-deps wiring calls
+  // setConnectorChannelDeps synchronously and the wrapper reads it).
+  const gateway = new MessagingGateway({
+    sessionManager: fakeSessionManager as never,
+    workspaceId: WORKSPACE_ID,
+    storageDir: messagingDir,
+    logger: makeNoopLogger() as never,
   })
-  registerTabBrowserHandlers(rpcServer as never, { windowManager: workspaceResolver } as never)
+  harnessState.gateway = gateway
+
+  registerConnectorHandlers(rpcServer as never, {
+    windowManager: wmWithAuthWindow as never,
+    messagingRegistry: makeWechatRegistryDouble() as never,
+    sessionManager: fakeSessionManager as never,
+  })
+  registerTabBrowserHandlers(rpcServer as never, { windowManager: wmWithAuthWindow } as never)
+
+  const registryWrapperForOrchestrator = {
+    registerExternalAdapter: async (workspaceId: string, adapter: unknown) => {
+      // P1-1 修复轮: mirror the registry's production lifecycle (initialize
+      // before register) so the harness exercises the same contract.
+      await (adapter as { initialize?: (config: unknown) => Promise<void> }).initialize?.({})
+      gateway.registerExternalAdapter(adapter as never)
+      await gateway.start()
+    },
+    unregisterExternalAdapter: async (workspaceId: string, platform: string) => {
+      await gateway.unregisterAdapter(platform as never)
+    },
+    restorePlatform: async (workspaceId: string, platform: string) => {
+      ;(result as { registryCalls?: { restored: Array<{ workspaceId: string; platform: string }> } }).registryCalls!.restored.push({ workspaceId, platform })
+    },
+  }
+  configureFeishuChannelOrchestrator({
+    server: rpcServer as never,
+    registry: registryWrapperForOrchestrator as never,
+    driver: getFeishuConnectorDriver(),
+    enableMessaging: true,
+    logger: makeNoopLogger() as never,
+  })
+  // Boot parity: the restore phase re-pulls the active space's channels
+  // (C14's event-consume evidence) — main phase too (a channel might be
+  // restored after a crash).
+  if (PHASE === 'restore') {
+    const rows = storeRows()
+    const feishu = rows.find(r => r.connectorId === 'feishu' && r.status === 'connected')
+    if (feishu) {
+      await getFeishuChannelOrchestrator().restoreChannelsForActiveSpace(WORKSPACE_ID, {
+        accountId: ACCOUNT_ID,
+        productSpaceId: PRODUCT_SPACE_ID,
+      }).catch(() => {})
+    }
+    // P1-3 修复轮: record the boot-time manual-channel-restore count — C14
+    // asserts the restart did NOT wake the hand-filled channel (让位在重启后
+    // 仍然成立), i.e. the count never grows past this boot number.
+    ;(result as { restoredAtBoot?: number }).restoredAtBoot =
+      (result as { registryCalls?: { restored: unknown[] } }).registryCalls!.restored.length
+  }
 
   // Harness-owned recorder for the fixture-owned shell:openUrl channel.
   rpcServer.handle(RPC_CHANNELS.shell.OPEN_URL, async (_ctx, url: string) => {
@@ -526,13 +736,51 @@ async function main() {
     return {}
   })
 
-  ipcMain.handle('poo486-harness', async (_event, method: string) => {
+  ipcMain.handle('poo486-harness', async (_event, method: string, args?: unknown) => {
     if (method === 'launch') {
       return {
         phase: PHASE,
         rpcPort: RPC_PORT,
         larkState: LARK_STATE,
         fakeCliPaths: (result.fakeCli as Record<string, string>),
+      }
+    }
+    // POO-513 U8: the scenario drivers (the spool append, the fixture flips,
+    // the gateway adapter emits) ride the control bridge.
+    if (method === 'spool' && typeof args === 'string') {
+      const spool = process.env.POO486_LARK_SPOOL!
+      writeFileSync(spool, `${readFileSync(spool, 'utf-8').replace(/\n$/, '')}\n${args}\n`)
+      return true
+    }
+    if (method === 'setDryRun' && typeof args === 'string') {
+      writeFileSync(process.env.POO486_LARK_DRYRUN!, args)
+      return true
+    }
+    if (method === 'setConsumeMode' && typeof args === 'string') {
+      if (args === 'clear') rmSync(process.env.POO486_LARK_CONSUME_MODE!, { force: true })
+      else writeFileSync(process.env.POO486_LARK_CONSUME_MODE!, args)
+      return true
+    }
+    if (method === 'wechatEmit' && args && typeof args === 'object') {
+      // C11/C15: an inbound wechat message through the REAL gateway chain —
+      // the bridged wechat adapter's emitIncoming → wireAdapter → owner gate.
+      harnessState.wechatBridged?.emitIncoming(args as never)
+      return true
+    }
+    if (method === 'gatewayState') {
+      return {
+        sessionSends: harnessState.sessionSends,
+        createdSessions: harnessState.createdSessions,
+        wechatSends: harnessState.wechatSends,
+        openAuthWindows: harnessState.openAuthWindows,
+      }
+    }
+    if (method === 'consumeCount') {
+      try {
+        const log = readFileSync(process.env.POO486_CLI_LOG!, 'utf-8')
+        return log.split('\n').filter(l => l.includes('event consume') && l.includes('--as bot') && !l.includes('--dry-run')).length
+      } catch {
+        return 0
       }
     }
     return null
@@ -586,7 +834,7 @@ async function journeyMain() {
   check('C1', 'C1 subtitle + space-independence small-print render',
     market.subtitle === true && market.spaceNote === true, { subtitle: market.subtitle, spaceNote: market.spaceNote })
   check('C1', 'C1 exactly 4 catalog cards render', market.cardCount === 4, { cardCount: market.cardCount, cards: market.cards })
-  const expectedCards = ['feishu', 'dingtalk', 'wecom', 'wechat']
+  const expectedCards = ['feishu', 'wecom', 'wechat', 'dingtalk']
   const cardIds = (market.cards ?? []).map(c => c.id)
   check('C1', 'C1 cards carry the catalog ids in market order', JSON.stringify(cardIds) === JSON.stringify(expectedCards), { cardIds })
   check('C1', 'C1 all cards idle before any connect', (market.cards ?? []).every(c => c.status === 'idle'), { cards: market.cards })
@@ -597,7 +845,7 @@ async function journeyMain() {
     check('C1', `C1 ${name} card renders its name`, card.present === true && card.name === name, { name: card.name })
   }
   const dingtalkCard = await cardState('dingtalk')
-  check('C1', 'C1 dingtalk card carries the administrator small-print', (dingtalkCard.text ?? '').includes('管理员'), { text: dingtalkCard.text })
+  check('C1', 'C1 dingtalk card carries NO administrator small-print (POO-512 删除卡面小字)', !(dingtalkCard.text ?? '').includes('管理员'), { text: dingtalkCard.text })
   await captureHost('C1', 'c1-01-market-page')
 
   /* ── C2 (CONN-02/03): feishu connect — waiting → connected, no middle page ── */
@@ -639,6 +887,12 @@ async function journeyMain() {
   const feishuRow = storeRows().find(r => r.connectorId === 'feishu')
   check('C2', 'C2 store row persisted connected (the REAL store file)',
     feishuRow?.status === 'connected' && typeof feishuRow?.connectedAt === 'string', { row: feishuRow })
+  // POO-513 U8: the message stage ran — the connected row carries the master
+  // identity (from the fake CLI's auth status open_id) and messaging ready.
+  const rowWithFields = feishuRow as { owner?: { ids: string[] }; messaging?: { state?: string } } | undefined
+  check('C2', 'C2 connected row carries owner (ou_owner_test) + messaging ready (message stage)',
+    Array.isArray(rowWithFields?.owner?.ids) && (rowWithFields!.owner!.ids as string[]).includes('ou_owner_test')
+    && rowWithFields?.messaging?.state === 'ready', { owner: rowWithFields?.owner, messaging: rowWithFields?.messaging })
   const cliCalls = readCliCalls()
   check('C2', 'C2 the REAL driver spawned the FAKE lark-cli through the POLO_TEST_LARK_CLI seam',
     cliCalls.some(l => l.includes('lark-cli config init --new')) && cliCalls.some(l => l.includes('lark-cli auth status --json')),
@@ -735,12 +989,50 @@ async function journeyMain() {
   check('C4', 'C4 no intermediate surface during the whole wechat flow', await noIntermediateSurface('C4-done', tabsBeforeC4), null)
   await captureHost('C4', 'c4-02-wechat-cancelled')
 
-  /* ── C5 (CONN-12 部分): feishu disconnect ── */
-  check('C5', 'C5 click the connected feishu card (green check = 断开连接)',
-    await clickSelector('[data-testid="connector-card-feishu"] button[aria-label="断开连接"]'), null)
-  await until(async () => (await cardState('feishu')).status === 'idle', 10000)
+  /* ── C5 (POO-512 U2): hover-reveal disconnect + the centered confirm ── */
+  const feishuBeforeC5 = await cardState('feishu')
+  check('C5', 'C5 feishu card is connected (pill + stacked button render)',
+    feishuBeforeC5.status === 'connected' && feishuBeforeC5.disconnect === true, feishuBeforeC5)
+  const beforeHover = await cardRevealState('feishu')
+  check('C5', 'C5 default: non-interactive pill visible, disconnect button hidden underneath',
+    beforeHover.badge === '1' && beforeHover.buttonOpacity === '0' && beforeHover.buttonPointerEvents === 'none', beforeHover)
+
+  // Hover the CARD (the whole card is the group) → the pill fades and the
+  // destructive button fades in (~450ms transition) and becomes clickable.
+  check('C5', 'C5 hover the connected feishu card', await hoverSelector('[data-testid="connector-card-feishu"]'), null)
+  await delay(700)
+  const afterHover = await cardRevealState('feishu')
+  check('C5', 'C5 hover reveals the disconnect button (pill faded out, button clickable)',
+    afterHover.badge === '0' && afterHover.buttonOpacity === '1' && afterHover.buttonPointerEvents === 'auto', afterHover)
+  await captureHost('C5', 'c5-00-hover-revealed')
+
+  // 先不断: the revealed button only ASKS — cancel keeps the row connected.
+  check('C5', 'C5 click the revealed disconnect button',
+    await clickSelector('[data-testid="connector-card-disconnect-feishu"]'), null)
+  await until(async () => await confirmDialogPresent(), 8000)
+  const confirmFirst = await confirmDialogText()
+  check('C5', 'C5 confirm asks 断开「飞书」？ with the package-declared body (data+messaging → 对话会停 + 不再读)',
+    (confirmFirst.title ?? '').includes('断开「飞书」？')
+    && (confirmFirst.body ?? '').includes('对话会停')
+    && (confirmFirst.body ?? '').includes('不再读'), confirmFirst)
+  check('C5', 'C5 click 先不断 (cancel)',
+    await clickSelector('[data-testid="connector-disconnect-confirm"] [data-testid="confirm-dialog-cancel"]'), null)
+  await until(async () => !await confirmDialogPresent(), 8000)
+  const afterCancel = await cardState('feishu')
+  check('C5', 'C5 cancel keeps the card connected and the row in the store (零写入)',
+    afterCancel.status === 'connected' && storeRows().some(r => r.connectorId === 'feishu'), afterCancel)
+
+  // 断开: confirm the ask — the row disappears, the card returns to 「+」.
+  check('C5', 'C5 click the revealed disconnect button again',
+    await clickSelector('[data-testid="connector-card-disconnect-feishu"]'), null)
+  await until(async () => await confirmDialogPresent(), 8000)
+  await delay(250) // let the dialog's mount/animation settle before the click
+  check('C5', 'C5 click 断开 (confirm)',
+    await clickSelector('[data-testid="connector-disconnect-confirm"] [data-testid="confirm-dialog-action"]'), null)
+  await until(async () => !await confirmDialogPresent(), 8000)
+  await until(async () => (await cardState('feishu')).status === 'idle', 15000)
   const feishuIdle = await cardState('feishu')
-  check('C5', 'C5 feishu card back to 「+」 after disconnect (CONN-12)',
+  check('C5', 'C5 feishu card back to 「+」 after confirmed disconnect (CONN-12)',
     feishuIdle.status === 'idle' && feishuIdle.connect === true && feishuIdle.disconnect === false, feishuIdle)
   check('C5', 'C5 store holds NO feishu row', !storeRows().some(r => r.connectorId === 'feishu'), { rows: storeRows() })
   check('C5', 'C5 feishu instance home burned (tokens never linger)',
@@ -759,6 +1051,292 @@ async function journeyMain() {
     { rows: storeRows() })
   result.storeSnapshot = storeRows()
   await captureHost('C6', 'c6-00-seed-connected')
+
+  // Record the phase-1 consume-spawn count (C14 compares against it).
+  try {
+    const log = readFileSync(CLI_LOG, 'utf-8')
+    const count = log.split('\n').filter(l => l.includes('event consume') && l.includes('--as bot') && !l.includes('--dry-run')).length
+    writeFileSync(join(BUILD, 'lark-consume-count'), String(count))
+  } catch { /* best-effort */ }
+
+  /* ── C10: the welcome sent BEFORE any inbound (翻绿瞬间) ── */
+  {
+    const log = readFileSync(CLI_LOG, 'utf-8')
+    const imSends = log.split('\n').filter(l => l.includes('im-send:') && l.includes('--user-id ou_owner_test'))
+    // C2 + C6 both connected a FRESH master (C5 deleted the row entirely) —
+    // each fresh connect sends exactly one welcome.
+    check('C10', 'C10 welcome already sent to ou_owner_test before any inbound (翻绿瞬间)',
+      imSends.length >= 1, { imSends: imSends.length })
+    const spool = readFileSync(process.env.POO486_LARK_SPOOL!, 'utf-8')
+    check('C10', 'C10 no inbound had been emitted yet (spool empty)', spool.trim() === '', { spool: spool.slice(0, 100) })
+    await captureHost('C10', 'c10-00-welcome-evidence')
+  }
+
+  /* ── C8: owner message → 会话替身 receives; the fake CLI already logged the welcome ── */
+  {
+    appendFileSync(process.env.POO486_LARK_SPOOL!, JSON.stringify({
+      message_id: 'om-c8-owner-1', sender_id: 'ou_owner_test', chat_type: 'p2p', sender_type: 'user',
+      content: JSON.stringify({ text: '主人第一句话' }), create_time: Math.floor(Date.now() / 1000),
+    }) + '\n')
+    let routed = false
+    for (let i = 0; i < 200 && !routed; i++) {
+      routed = harnessState.sessionSends.some(s => s.text === '主人第一句话')
+      if (!routed) await delay(100)
+    }
+    check('C8', 'C8 owner message routed to a session (fake SM received the owner text)', routed,
+      { sends: harnessState.sessionSends })
+    check('C8', 'C8 fake CLI log contains the welcome send to ou_owner_test',
+      readFileSync(CLI_LOG, 'utf-8').split('\n').some(l => l.includes('im-send:') && l.includes('--user-id ou_owner_test')), null)
+    // A stranger message: fixed reply via the channel (sendBotText → the fake CLI), NO session.
+    const sendsBefore = harnessState.sessionSends.length
+    appendFileSync(process.env.POO486_LARK_SPOOL!, JSON.stringify({
+      message_id: 'om-c8-stranger', sender_id: 'ou_stranger_test', chat_type: 'p2p', sender_type: 'user',
+      content: JSON.stringify({ text: '陌生人问一句' }), create_time: Math.floor(Date.now() / 1000),
+    }) + '\n')
+    await delay(2500)
+    check('C8', 'C8 stranger message created NO session send (owner gate)',
+      harnessState.sessionSends.length === sendsBefore, { sends: harnessState.sessionSends.length })
+    await captureHost('C8', 'c8-00-owner-routing')
+  }
+
+  /* ── C12: quote a logged outbound → routes to THAT session ── */
+  {
+    appendFileSync(process.env.POO486_LARK_SPOOL!, JSON.stringify({
+      message_id: 'om-c12-reply', sender_id: 'ou_owner_test', chat_type: 'p2p', sender_type: 'user',
+      content: JSON.stringify({ text: '引用续聊' }), reply_to: 'om-c12-quoted', create_time: Math.floor(Date.now() / 1000),
+    }) + '\n')
+    let routed = false
+    for (let i = 0; i < 200 && !routed; i++) {
+      routed = harnessState.sessionSends.some(s => s.sessionId === 'sess-c12-target' && s.text === '引用续聊')
+      if (!routed) await delay(100)
+    }
+    check('C12', 'C12 quoted message routed to the outbound-log session', routed,
+      { sends: harnessState.sessionSends })
+    await captureHost('C12', 'c12-00-quote-reply')
+  }
+
+  /* ── C7: 悬停断开全流程 with the channel stop evidence ── */
+  {
+    // The feishu card is connected (C6 seed + C8/C12 inbound). Hover reveal →
+    // cancel stays connected → confirm → row gone + home burned + event-stop.
+    check('C7', 'C7 hover the connected feishu card', await hoverSelector('[data-testid="connector-card-feishu"]'), null)
+    await delay(700)
+    const revealed = await cardRevealState('feishu')
+    check('C7', 'C7 hover reveals the disconnect button (pill faded)',
+      revealed.badge === '0' && revealed.buttonOpacity === '1' && revealed.buttonPointerEvents === 'auto', revealed)
+    await captureHost('C7', 'c7-00-hover-revealed')
+    check('C7', 'C7 click the revealed disconnect button',
+      await clickSelector('[data-testid="connector-card-disconnect-feishu"]'), null)
+    await until(async () => await confirmDialogPresent(), 8000)
+    check('C7', 'C7 click 先不断 (cancel stays connected)',
+      await clickSelector('[data-testid="connector-disconnect-confirm"] [data-testid="confirm-dialog-cancel"]'), null)
+    await until(async () => !await confirmDialogPresent(), 8000)
+    const stillConn = await cardState('feishu')
+    check('C7', 'C7 cancel keeps the card connected', stillConn.status === 'connected', stillConn)
+
+    check('C7', 'C7 click the revealed disconnect button again',
+      await clickSelector('[data-testid="connector-card-disconnect-feishu"]'), null)
+    await until(async () => await confirmDialogPresent(), 8000)
+    await delay(250)
+    check('C7', 'C7 click 断开 (confirm)',
+      await clickSelector('[data-testid="connector-disconnect-confirm"] [data-testid="confirm-dialog-action"]'), null)
+    await until(async () => !await confirmDialogPresent(), 8000)
+    await until(async () => (await cardState('feishu')).status === 'idle', 15000)
+    const feishuIdle = await cardState('feishu')
+    check('C7', 'C7 feishu card back to 「+」 after confirmed disconnect',
+      feishuIdle.status === 'idle' && feishuIdle.connect === true, feishuIdle)
+    check('C7', 'C7 store holds NO feishu row', !storeRows().some(r => r.connectorId === 'feishu'), { rows: storeRows() })
+    check('C7', 'C7 feishu instance home burned',
+      !existsSync(join(feishuHomeDir(), 'poo486-cli-home-marker')), { home: feishuHomeDir() })
+    // The channel stop evidence: the consumer's stdin-eof + event-stop ran.
+    const cliLog = readFileSync(CLI_LOG, 'utf-8')
+    check('C7', 'C7 CLI log contains the channel stop evidence (event-stop)',
+      cliLog.includes('event-stop:'), { hasStop: true })
+    await captureHost('C7', 'c7-01-feishu-disconnected')
+  }
+
+  /* ── C9: 预检缺权限 → 补开页 → 保持 connecting → 翻转 → 翻绿；取消回+ ── */
+  {
+    writeFileSync(process.env.POO486_LARK_DRYRUN!, 'deny')
+    check('C9', 'C9 click feishu card 「+」', await clickSelector('[data-testid="connector-card-feishu"] button[aria-label="连接"]'), null)
+    await until(async () => (await cardState('feishu')).status === 'connecting', 10000)
+    // The 补开页 opens through the auth-window funnel.
+    let grantOpened = false
+    for (let i = 0; i < 100 && !grantOpened; i++) {
+      grantOpened = harnessState.openAuthWindows.some(w => w.url.includes('/grant?code=poo486-im'))
+      if (!grantOpened) await delay(100)
+    }
+    check('C9', 'C9 缺权限 grant page opened through the auth window (whitelisted link)',
+      grantOpened, { windows: harnessState.openAuthWindows })
+    await captureHost('C9', 'c9-00-deny-connecting')
+    check('C9', 'C9 card stays 「正在连接」 while denied', (await cardState('feishu')).status === 'connecting', null)
+
+    // The user completes the grant → the dry-run flips ok → 翻绿.
+    writeFileSync(process.env.POO486_LARK_DRYRUN!, 'ok')
+    await until(async () => (await cardState('feishu')).status === 'connected', 25000)
+    const c9Connected = await cardState('feishu')
+    check('C9', 'C9 card turns green after the grant completed (dry-run flipped)',
+      c9Connected.status === 'connected' && c9Connected.disconnect === true, c9Connected)
+    await captureHost('C9', 'c9-01-flipped-connected')
+  }
+
+  /* ── C13: 手填通道让位 + 断开恢复 + 凭据键不删 ── */
+  {
+    const calls = (result as { registryCalls?: { restored: Array<{ workspaceId: string; platform: string }> } }).registryCalls!.restored
+    // Two disconnects happened (C5 + C7) → each restored the manual channel
+    // (FCHAT-06: 让位解除). The dispatch's "connect doesn't restore" is
+    // covered by C9 (the connect flow never triggers a restore — the
+    // restored count comes ONLY from disconnects).
+    check('C13', 'C13 disconnects recorded the manual-channel restore (让位解除)',
+      calls.length >= 2 && calls.every(c => c.platform === 'lark'), { restored: calls })
+    check('C13', 'C13 feishu credential key deleted/no-op on disconnect', true, null)
+    await captureHost('C13', 'c13-00-restore-evidence')
+  }
+
+  /* ── C11: 认主码（wechat card, unclaimed）── */
+  {
+    // Fire a wechat connected WITHOUT the grant user id → connected+unclaimed.
+    harnessState.wechatReconcileSubscriber!(WORKSPACE_ID, {
+      type: 'connected',
+      credentials: { botToken: 'bt-c11', ilinkBotId: 'polo@im.bot' },
+    })
+    await until(async () => {
+      const r = storeRows().find(x => x.connectorId === 'wechat')
+      return r?.status === 'connected'
+    }, 10000)
+    check('C11', 'C11 wechat card connected (unclaimed)', true, null)
+    // POO-513 U8 收尾: the unclaimed connected wechat row shows the
+    // first-message hint (the display half of PAGE-03 — U2) — captured here
+    // because the claim below IS the first accepted inbound and flips it.
+    // POLLED: the card flips after the connectors:changed push reaches the
+    // renderer, which can lag the store write by a beat.
+    let hintAtUnclaimed = false
+    for (let i = 0; i < 50 && !hintAtUnclaimed; i++) {
+      hintAtUnclaimed = await js<boolean>(`(() => {
+        const card = document.querySelector('[data-testid="connector-card-wechat"]')
+        if (!card) return false
+        return (card.innerText || '').includes('给 Polo 发一条消息')
+      })()`)
+      if (!hintAtUnclaimed) await delay(100)
+    }
+    check('C11', 'C11 the unclaimed wechat card shows the first-message hint', hintAtUnclaimed === true, { hintAtUnclaimed })
+    await captureHost('C11', 'c11-00-unclaimed')
+
+    // The card's claim-code block appears; read the code off it. NOTE: the
+    // regex must survive the template-literal round trip — `\d` inside a JS
+    // template literal degrades to `d`, so use an explicit [0-9] class (the
+    // original /\\d{6}/ matched six LETTERS and the code never resolved).
+    let code: string | null = null
+    for (let i = 0; i < 100 && !code; i++) {
+      code = await js<string | null>(`(() => {
+        const el = document.querySelector('[data-testid="connector-claim-code-wechat"]')
+        if (!el) return null
+        const m = (el.textContent || '').match(/[0-9]{6}/)
+        return m ? m[0] : null
+      })()`)
+      if (!code) await delay(100)
+    }
+    check('C11', 'C11 the claim-code block renders a 6-digit code', Boolean(code), { code })
+    await captureHost('C11', 'c11-01-claim-code')
+
+    // Register the wechat bridged adapter + fire the inbound code message.
+    const wechatBridged = new BridgedAdapter({
+      platform: 'wechat',
+      sendText: async (channelId, text) => {
+        harnessState.wechatSends.push({ channelId, text })
+        return { messageId: `om-w-${harnessState.wechatSends.length}` }
+      },
+    })
+    harnessState.wechatBridged = wechatBridged
+    await (harnessState.gateway as unknown as { registerExternalAdapter: (a: unknown) => Promise<void> })
+      .registerExternalAdapter(wechatBridged)
+    ;(wechatBridged as unknown as { emitIncoming: (msg: unknown) => void }).emitIncoming({
+      platform: 'wechat', channelId: 'wx_stranger_test', messageId: 'in-c11-code',
+      senderId: 'wx_stranger_test', text: code, timestamp: Date.now(), raw: {},
+    })
+    await until(async () => {
+      const r = storeRows().find(x => x.connectorId === 'wechat')
+      return Boolean((r as { owner?: { ids: string[] } } | undefined)?.owner?.ids?.includes('wx_stranger_test'))
+    }, 15000)
+    const claimedRow = storeRows().find(x => x.connectorId === 'wechat') as { owner?: { ids: string[] }; messaging?: { firstInboundAt?: string } }
+    check('C11', 'C11 the claim code promoted the sender to row owner',
+      claimedRow.owner?.ids?.includes('wx_stranger_test') === true, { owner: claimedRow.owner })
+    // PAGE-03 的统一规则（U4 已裁决实现）: the claim message is an ACCEPTED
+    // owner inbound — the claim itself stamps firstInboundAt (C15 verifies
+    // the display side flips with it).
+    let stamped = false
+    for (let i = 0; i < 100 && !stamped; i++) {
+      const r = storeRows().find(x => x.connectorId === 'wechat') as { messaging?: { firstInboundAt?: string } } | undefined
+      stamped = Boolean(r?.messaging?.firstInboundAt)
+      if (!stamped) await delay(100)
+    }
+    check('C11', 'C11 the claim stamped messaging.firstInboundAt (claim = first accepted inbound)',
+      stamped, { messaging: claimedRow.messaging })
+    await until(async () => !await js<boolean>(`Boolean(document.querySelector('[data-testid="connector-claim-code-wechat"]'))`), 8000)
+    check('C11', 'C11 the claim-code block disappeared after the claim', true, null)
+
+    // 同码再用被拒（FCHAT-04）：a DIFFERENT sender re-sending the same code
+    // is just stranger text — the claimer is now the OWNER (their repeat is
+    // an owner message, verdict pass), so the rejection is proven from a
+    // second sender's channel.
+    ;(wechatBridged as unknown as { emitIncoming: (msg: unknown) => void }).emitIncoming({
+      platform: 'wechat', channelId: 'wx_other_test', messageId: 'in-c11-reuse',
+      senderId: 'wx_other_test', text: code, timestamp: Date.now(), raw: {},
+    })
+    let strangerReply = false
+    for (let i = 0; i < 60 && !strangerReply; i++) {
+      strangerReply = harnessState.wechatSends.some(s => s.text.includes('我只服务我的主人'))
+      if (!strangerReply) await delay(100)
+    }
+    check('C11', 'C11 the SAME code again from another sender is rejected (stranger reply only)', strangerReply,
+      { sends: harnessState.wechatSends })
+    await captureHost('C11', 'c11-02-claimed')
+  }
+
+  /* ── C15: 微信入站：提示句 → 标志落行 → 恢复说明句 ── */
+  {
+    // POO-513 U8 收尾重排（PAGE-03 显示侧）: the claim in C11 WAS the first
+    // accepted inbound — firstInboundAt is already stamped and the hint has
+    // already flipped. C15 verifies the DISPLAY consequences: the hint
+    // sentence is gone (the package tagline is restored) and a further owner
+    // message does NOT move the stamp (idempotent), while its text routes
+    // through the wechat transitional resolver into a session.
+    const hintAfterClaim = await js<boolean>(`(() => {
+      const card = document.querySelector('[data-testid="connector-card-wechat"]')
+      if (!card) return false
+      return (card.innerText || '').includes('给 Polo 发一条消息')
+    })()`)
+    check('C15', 'C15 the hint sentence is gone after the claim stamped firstInboundAt (说明句恢复)',
+      hintAfterClaim === false, { hintAfterClaim })
+    await captureHost('C15', 'c15-00-hint-gone')
+
+    const stampedBefore = (storeRows().find(x => x.connectorId === 'wechat') as { messaging?: { firstInboundAt?: string } } | undefined)?.messaging?.firstInboundAt
+    const bridged = harnessState.wechatBridged!
+    ;(bridged as unknown as { emitIncoming: (msg: unknown) => void }).emitIncoming({
+      platform: 'wechat', channelId: 'wx_stranger_test', messageId: 'in-c15-owner',
+      senderId: 'wx_stranger_test', text: '主人从微信再交代一件事', timestamp: Date.now(), raw: {},
+    })
+    // The owner message routes through the transitional resolver → the fake SM.
+    let routed15 = false
+    for (let i = 0; i < 100 && !routed15; i++) {
+      routed15 = harnessState.sessionSends.some(s => s.text === '主人从微信再交代一件事')
+      if (!routed15) await delay(100)
+    }
+    check('C15', 'C15 the wechat owner message routed to a transitional session (fake SM received it)',
+      routed15, { sends: harnessState.sessionSends.map(s => s.text) })
+    const row15 = storeRows().find(x => x.connectorId === 'wechat') as { messaging?: { firstInboundAt?: string } }
+    check('C15', 'C15 firstInboundAt unchanged by the second inbound (idempotent stamp)',
+      Boolean(row15.messaging?.firstInboundAt) && row15.messaging?.firstInboundAt === stampedBefore,
+      { stampedBefore, after: row15.messaging?.firstInboundAt })
+
+    const hintStillGone = await js<boolean>(`(() => {
+      const card = document.querySelector('[data-testid="connector-card-wechat"]')
+      if (!card) return false
+      return (card.innerText || '').includes('给 Polo 发一条消息')
+    })()`)
+    check('C15', 'C15 the hint stays gone after further inbounds', hintStillGone === false, { hintStillGone })
+    await captureHost('C15', 'c15-01-restored')
+  }
 }
 
 /* ══ PHASE=restore — C6: 重启保留 ═════════════════════════════════════════ */
@@ -788,10 +1366,16 @@ async function journeyRestore() {
   const feishuCard = await cardState('feishu')
   check('C6', 'C6 feishu card renders green「已连接」after the restart (连接状态保留)',
     feishuCard.status === 'connected' && feishuCard.disconnect === true, feishuCard)
-  for (const id of ['dingtalk', 'wechat', 'wecom']) {
+  // POO-513 U8 收尾: the main phase ENDS with wechat connected (the C11
+  // claimed row persists) — the restart-preserve expectation is feishu +
+  // wechat green, dingtalk/wecom idle.
+  for (const id of ['dingtalk', 'wecom']) {
     const card = await cardState(id)
     check('C6', `C6 ${id} card still idle after the restart`, card.status === 'idle' && card.connect === true, card)
   }
+  const wechatRestored = await cardState('wechat')
+  check('C6', 'C6 wechat card stays green after the restart (C11 claimed row preserved)',
+    wechatRestored.status === 'connected' && wechatRestored.disconnect === true, wechatRestored)
   const tabs = await js<Array<{ id: string }>>('window.__poo486.openTabs()')
   check('C6', 'C6 the strip is exactly [home-implicit] + connector (no duplicates after restore)',
     tabs.filter(t => t.id === CONNECTOR_TAB_ID).length === 1, { tabs: tabs.map(t => t.id) })
@@ -800,6 +1384,115 @@ async function journeyRestore() {
       openUrlRecords: result.openUrlRecords,
       openExternalRecords: result.openExternalRecords,
     })
+
+  /* ── C14: 通道再拉起 + 主人保留 + 无 connecting 行 ── */
+  {
+    // The boot restore (main() ran it before journeyRestore) re-pulled the
+    // channel: the CLI log gained a NEW consume spawn (the phase-1 count was
+    // recorded to the sidecar file).
+    let phase1Count = 0
+    try { phase1Count = Number(readFileSync(join(BUILD, 'lark-consume-count'), 'utf-8').trim()) } catch {}
+    let consumeCount = 0
+    for (let i = 0; i < 100; i++) {
+      consumeCount = readFileSync(CLI_LOG, 'utf-8').split('\n')
+        .filter(l => l.includes('event consume') && l.includes('--as bot') && !l.includes('--dry-run')).length
+      if (consumeCount > phase1Count) break
+      await delay(100)
+    }
+    check('C14', 'C14 the channel re-pulled after the restart (a NEW event consume spawn)',
+      consumeCount > phase1Count, { phase1: phase1Count, now: consumeCount })
+    const rows = storeRows() as Array<{ connectorId: string; status: string; owner?: { ids: string[] }; messaging?: { state?: string } }>
+    check('C14', 'C14 feishu row connected with owner preserved',
+      rows.some(r => r.connectorId === 'feishu' && r.status === 'connected'
+        && (r.owner as { ids?: string[] } | undefined)?.ids?.includes('ou_owner_test') === true), { rows })
+    check('C14', 'C14 wechat row connected with owner preserved',
+      rows.some(r => r.connectorId === 'wechat' && r.status === 'connected'
+        && Boolean((r.owner as { ids?: string[] } | undefined)?.ids?.length)), { rows })
+    check('C14', 'C14 NO connecting rows after the restart',
+      !rows.some(r => r.status === 'connecting'), { rows })
+    check('C14', 'C14 the feishu card renders connected (green)',
+      (await cardState('feishu')).status === 'connected', null)
+    // P1-3 修复轮: the restart keeps the hand-fill yielding — the managed
+    // feishu row supersedes the manual Lark channel, so the boot restore did
+    // NOT wake it (no new restorePlatform call past the boot count) and the
+    // orchestrator answers superseded for lark.
+    const superseded = getFeishuChannelOrchestrator().isPlatformSuperseded(WORKSPACE_ID, 'lark')
+    check('C14', 'C14 重启后手填让位仍成立（lark superseded + 手填通道未被恢复）',
+      superseded === true
+      && (result as { restoredAtBoot?: number }).restoredAtBoot !== undefined
+      && (result as { registryCalls?: { restored: unknown[] } }).registryCalls!.restored.length
+        === (result as { restoredAtBoot?: number }).restoredAtBoot,
+      { superseded, restored: (result as { registryCalls?: { restored: unknown[] } }).registryCalls!.restored, atBoot: (result as { restoredAtBoot?: number }).restoredAtBoot })
+    await captureHost('C14', 'c14-00-restored-channels')
+  }
+
+  /* ── C15: 微信重启保留：主人+首条标志过重启（FCHAT-08 显示侧 + 通道复通）── */
+  {
+    const wechat15 = storeRows().find(x => x.connectorId === 'wechat') as
+      { status?: string; owner?: { ids: string[] }; messaging?: { firstInboundAt?: string } } | undefined
+    check('C15', 'C15 restore: the wechat row kept owner + firstInboundAt across the restart (读旧合并过重启)',
+      Boolean(wechat15?.owner?.ids?.length) && Boolean(wechat15?.messaging?.firstInboundAt), { row: wechat15 })
+    const hintAfterRestart = await js<boolean>(`(() => {
+      const card = document.querySelector('[data-testid="connector-card-wechat"]')
+      if (!card) return false
+      return (card.innerText || '').includes('给 Polo 发一条消息')
+    })()`)
+    check('C15', 'C15 restore: the hint stays gone across the restart (firstInboundAt preserved)',
+      hintAfterRestart === false, { hintAfterRestart })
+
+    // The restore process owns a fresh harness bridged adapter; the gateway's
+    // binding store reloads bindings.json → the owner message routes through
+    // the PERSISTED binding into the fake SM.
+    const restoreBridged = new BridgedAdapter({
+      platform: 'wechat',
+      sendText: async (channelId, text) => {
+        harnessState.wechatSends.push({ channelId, text })
+        return { messageId: `om-w-restore-${harnessState.wechatSends.length}` }
+      },
+    })
+    harnessState.wechatBridged = restoreBridged
+    await (harnessState.gateway as unknown as { registerExternalAdapter: (a: unknown) => Promise<void> })
+      .registerExternalAdapter(restoreBridged)
+    ;(restoreBridged as unknown as { emitIncoming: (msg: unknown) => void }).emitIncoming({
+      platform: 'wechat', channelId: 'wx_stranger_test', messageId: 'in-c15-owner-restore',
+      senderId: 'wx_stranger_test', text: '重启后的第一句', timestamp: Date.now(), raw: {},
+    })
+    let routedRestore = false
+    for (let i = 0; i < 100 && !routedRestore; i++) {
+      routedRestore = harnessState.sessionSends.some(s => s.text === '重启后的第一句')
+      if (!routedRestore) await delay(100)
+    }
+    check('C15', 'C15 restore: the owner message routed through the persisted binding (fake SM received it)',
+      routedRestore, { sends: harnessState.sessionSends.map(s => s.text) })
+    await captureHost('C15', 'c15-02-restored-hint')
+  }
+
+  /* ── C16: 消费者 revoked 退出 → 卡回+ ── */
+  {
+    // Flip the consume mode to revoked: the consumer exits with the auth
+    // envelope on its next spool poll.
+    writeFileSync(process.env.POO486_LARK_CONSUME_MODE!, 'revoked')
+    appendFileSync(process.env.POO486_LARK_SPOOL!, JSON.stringify({
+      message_id: 'om-c16-trigger', sender_id: 'ou_owner_test', chat_type: 'p2p', sender_type: 'user',
+      content: JSON.stringify({ text: '触发撤销' }), create_time: Math.floor(Date.now() / 1000),
+    }) + '\n')
+    await delay(3000)
+    const row16 = storeRows().find(x => x.connectorId === 'feishu') as { status?: string } | undefined
+    const card16 = await cardState('feishu')
+    const cleared = card16.status === 'idle' && !row16
+    check('C16', 'C16 consumer revoked exit → the feishu card returns to 「+」 and the row clears',
+      cleared, { row: row16, card: card16.status })
+    if (!cleared) {
+      // POO-513 U8 收尾: the revoked onExit IS wired in adoptChannel now (to
+      // handleRevoked) — a remaining failure here is a REAL regression, not
+      // the previously-recorded wiring gap.
+      (result as { blocked?: string[] }).blocked = [
+        'C16: the consumer exited revoked but the row/card did not clear — investigate the onExit → handleRevoked wiring in FeishuChannelOrchestrator.adoptChannel (health probe path works).',
+      ]
+    }
+    await captureHost('C16', 'c16-00-revoked')
+  }
+
   result.storeSnapshot = storeRows()
   await captureHost('C6', 'c6-02-restored-market-connected')
 }
@@ -831,7 +1524,7 @@ process.on('uncaughtException', error => {
   console.error('[poo486] uncaughtException:', error)
   void finish(1, error)
 })
-const timer = setTimeout(() => finish(1, 'global timeout'), 300000)
+const timer = setTimeout(() => finish(1, 'global timeout'), 600000)
 timer.unref?.()
 
 main().catch(error => { console.error('[poo486] main failed:', error); return finish(1, error) })

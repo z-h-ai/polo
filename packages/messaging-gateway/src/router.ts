@@ -160,15 +160,25 @@ export class Router {
    * download failure, so re-surfacing here would double up.
    */
   private resolveAttachments(msg: IncomingMessage): FileAttachment[] | undefined {
-    if (!msg.attachments?.length) return undefined
-    const built: FileAttachment[] = []
-    for (const a of msg.attachments) {
-      if (!a.localPath) continue
-      const att = readFileAttachment(a.localPath) as FileAttachment | null
-      if (!att) continue
-      if (a.fileName) att.name = a.fileName
-      built.push(att)
-    }
-    return built.length > 0 ? built : undefined
+    return resolveIncomingAttachments(msg)
   }
+}
+
+/**
+ * Shared with the gateway's managed-platform routing path (POO-513 U4),
+ * which forwards owner messages to sessions WITHOUT the legacy
+ * access-control re-check but still needs the exact same attachment
+ * materialization.
+ */
+export function resolveIncomingAttachments(msg: IncomingMessage): FileAttachment[] | undefined {
+  if (!msg.attachments?.length) return undefined
+  const built: FileAttachment[] = []
+  for (const a of msg.attachments) {
+    if (!a.localPath) continue
+    const att = readFileAttachment(a.localPath) as FileAttachment | null
+    if (!att) continue
+    if (a.fileName) att.name = a.fileName
+    built.push(att)
+  }
+  return built.length > 0 ? built : undefined
 }

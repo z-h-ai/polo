@@ -9,8 +9,8 @@
  *   - success path: creates topic, persists binding, returns reused=false
  *   - second success: reused=true, no second createForumTopic call
  */
-import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import type {
@@ -20,7 +20,7 @@ import type { ISessionManager } from '@polo-ai/server-core/handlers'
 
 import { MessagingGatewayRegistry } from '../registry'
 import type { TelegramChatInfo } from '../adapters/telegram/index'
-import type { PlatformAdapter, PlatformType } from '../types'
+import type { ConnectorChannelDeps, PlatformAdapter, PlatformType } from '../types'
 
 let dir: string
 
@@ -322,5 +322,144 @@ describe('MessagingGatewayRegistry.bindWorkspaceSupergroup — chat-type validat
       title: 'My Forum',
       capturedAt: expect.any(Number),
     })
+  })
+})
+
+// ---------------------------------------------------------------------------
+// POO-512/513 U4 — connector channel seam: external adapters + supersede
+// ---------------------------------------------------------------------------
+
+describe('MessagingGatewayRegistry connector-channel seam (POO-512/513 U4)', () => {
+  function makeSeamRegistry(opts: {
+    connectorChannel?: ConnectorChannelDeps
+    isPlatformSuperseded?: (workspaceId: string, platform: PlatformType) => boolean
+  } = {}) {
+    const registry = new MessagingGatewayRegistry({
+      sessionManager: makeStubSessionManager(),
+      credentialManager: makeStubCredentialManager(),
+      getMessagingDir: (workspaceId: string) => join(dir, 'workspaces', workspaceId, 'messaging'),
+      whatsapp: { workerEntry: '/dev/null' },
+      ...opts,
+    })
+    return { registry, workspaceId: 'ws-seam' }
+  }
+
+  function makeBridgedLikeAdapter(platform: PlatformType): PlatformAdapter {
+    const noop = async () => {
+      throw new Error('unused')
+    }
+    let connected = false
+    return {
+      platform,
+      capabilities: {
+        messageEditing: false,
+        inlineButtons: false,
+        maxButtons: 0,
+        maxMessageLength: 4000,
+        markdown: 'whatsapp',
+        webhookSupport: false,
+      },
+      initialize: async () => { connected = true },
+      destroy: mock(async () => { connected = false }),
+      isConnected: () => connected,
+      onMessage: () => {},
+      onButtonPress: () => {},
+      sendText: async () => ({ messageId: 'm' }),
+      editMessage: noop,
+      sendButtons: noop,
+      sendTyping: async () => {},
+      sendFile: noop,
+    } as unknown as PlatformAdapter
+  }
+
+  /**
+   * Pre-write the workspace config the way a real boot finds it (enabled
+   * lark, saved on disk) — updateConfig would bootstrap the workspace state
+   * and make initializeWorkspace a no-op early-return.
+   */
+  function seedLarkConfig(harness: { registry: MessagingGatewayRegistry; workspaceId: string }): void {
+    const messagingDir = join(dir, 'workspaces', harness.workspaceId, 'messaging')
+    mkdirSync(messagingDir, { recursive: true })
+    writeFileSync(
+      join(messagingDir, 'config.json'),
+      JSON.stringify({ enabled: true, platforms: { lark: { enabled: true } } }),
+      'utf-8',
+    )
+  }
+
+  it('registerExternalAdapter puts the adapter in the slot and replaces the previous one', async () => {
+    const harness = makeSeamRegistry()
+    const first = makeBridgedLikeAdapter('lark')
+    const second = makeBridgedLikeAdapter('lark')
+
+    await harness.registry.registerExternalAdapter(harness.workspaceId, first)
+    // Observable through the gateway's adapter slot via the public accessor.
+    const firstDestroy = (first as unknown as { destroy: ReturnType<typeof mock> }).destroy
+    await harness.registry.registerExternalAdapter(harness.workspaceId, second)
+    expect(firstDestroy).toHaveBeenCalledTimes(1)
+    await harness.registry.unregisterExternalAdapter(harness.workspaceId, 'lark')
+    const secondDestroy = (second as unknown as { destroy: ReturnType<typeof mock> }).destroy
+    expect(secondDestroy).toHaveBeenCalledTimes(1)
+  })
+
+  it('unregisterExternalAdapter on an unknown workspace is a no-op', async () => {
+    const harness = makeSeamRegistry()
+    await expect(harness.registry.unregisterExternalAdapter('no-such-ws', 'lark')).resolves.toBeUndefined()
+  })
+
+  it('被接管平台 initializeWorkspace 跳过自身恢复（手填 Lark 让位，FCHAT-06）', async () => {
+    const supersededPlatforms: string[] = []
+    const harness = makeSeamRegistry({
+      isPlatformSuperseded: (_ws, platform) => {
+        supersededPlatforms.push(platform)
+        return platform === 'lark'
+      },
+    })
+    seedLarkConfig(harness)
+    await harness.registry.initializeWorkspace(harness.workspaceId)
+
+    // Lark was superseded → its restore was skipped: the runtime never left
+    // the initial state (no 'connecting' → credentials-missing 'error' flip).
+    expect(supersededPlatforms).toContain('lark')
+    const runtime = harness.registry.getConfig(harness.workspaceId)?.runtime
+    expect(runtime?.lark?.state).toBe('disconnected')
+
+    // restorePlatform still works when called deliberately (U7 断开恢复).
+    await harness.registry.restorePlatform(harness.workspaceId, 'lark')
+    // Credentials are missing in this stub → the restore lands on the
+    // honest error state, proving the restore actually ran.
+    expect(harness.registry.getConfig(harness.workspaceId)?.runtime.lark?.state).toBe('error')
+  })
+
+  it('未被接管的平台 initializeWorkspace 照常恢复（现状行为不变）', async () => {
+    const harness = makeSeamRegistry()
+    seedLarkConfig(harness)
+    await harness.registry.initializeWorkspace(harness.workspaceId)
+    // No supersede → lark restored (fire-and-forget): wait for it to settle.
+    const runtimeState = (): string => harness.registry.getConfig(harness.workspaceId)?.runtime.lark?.state ?? ''
+    for (let i = 0; i < 100; i += 1) {
+      if (runtimeState() !== 'connecting') break
+      await Bun.sleep(10)
+    }
+    // Credentials missing → 'error' (the same terminal state the pre-U4 code
+    // produced for this stub setup).
+    expect(runtimeState()).toBe('error')
+  })
+
+  it('setConnectorChannelDeps fans out to already-bootstrapped gateways', async () => {
+    const harness = makeSeamRegistry()
+    seedLarkConfig(harness)
+    await harness.registry.initializeWorkspace(harness.workspaceId)
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const state = (harness.registry as any).workspaces.get(harness.workspaceId)
+    expect(state.gateway.getAdapter('lark')).toBeUndefined()
+
+    const deps: ConnectorChannelDeps = {
+      isManaged: () => true,
+      getOwnerIds: async () => [],
+      redeemClaimCode: async () => false,
+      resolveUnboundTarget: async () => null,
+    }
+    expect(() => harness.registry.setConnectorChannelDeps(deps)).not.toThrow()
   })
 })

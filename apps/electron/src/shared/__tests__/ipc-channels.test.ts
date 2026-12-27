@@ -186,6 +186,7 @@ const EXPECTED_CHANNELS: string[] = [
   "circleReturn:candidate",
   "circleReturn:getPending",
   "connectors:changed",
+  "connectors:claimCode",
   "connectors:connect",
   "connectors:disconnect",
   "connectors:get",

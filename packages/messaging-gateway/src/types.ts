@@ -12,6 +12,63 @@
 export type PlatformType = 'telegram' | 'whatsapp' | 'lark' | 'wechat'
 
 // ---------------------------------------------------------------------------
+// Connector channel seam (POO-512/513 U4 — Plan §1.3 verbatim + one additive
+// copy getter; the five §1.3 members keep their exact signatures)
+// ---------------------------------------------------------------------------
+
+/**
+ * The fixed platform-side replies of the owner gate, verbatim from the
+ * connector package declarations (`ConnectorMessagingComponent.copy`).
+ * zh-Hans literals — 裁决 4「服务端固定回复只做 zh-Hans」.
+ */
+export interface ConnectorMessagingCopy {
+  strangerReply: string
+  claimAccepted: string
+  targetUnavailable: string
+  scopeInactive: string
+}
+
+/**
+ * Host-supplied connector-channel knowledge. When present, the gateway runs
+ * the OWNER GATE in front of the legacy inbound chain for every platform
+ * this deps object reports as MANAGED (§1.3 裁决序):
+ *
+ *   unmanaged → legacy chain, byte-identical.
+ *   managed   → owner → pass; unclaimed + claim-code text → claim;
+ *               everything else → stranger (one fixed reply per sender per
+ *               hour; no pending record, no session, no commands).
+ *
+ * An owner message that passes the gate routes quote-first (outbound log
+ * hit → that message's session, rebinding the channel if needed), then via
+ * the channel binding; with no binding it may run slash commands, and free
+ * text goes through `resolveUnboundTarget` — a non-null session id binds the
+ * channel with `responseMode: 'final_only'` and routes there, null answers
+ * `targetUnavailable`. After EVERY accepted owner message the gateway fires
+ * `onOwnerMessageAccepted` (the PAGE-03 首条标志 source, all platforms).
+ */
+export interface ConnectorChannelDeps {
+  isManaged(workspaceId: string, platform: PlatformType): boolean
+  /** [] = the channel is not claimed by anyone yet. */
+  getOwnerIds(workspaceId: string, platform: PlatformType): Promise<string[]>
+  /** Redeems a claim code; false = wrong/expired/unknown (stranger treatment). */
+  redeemClaimCode(workspaceId: string, platform: PlatformType, senderId: string, code: string): Promise<boolean>
+  /**
+   * Resolve where an owner's UNBOUND free-text message should land.
+   * Returns a sessionId, or null (= reply targetUnavailable, create nothing).
+   */
+  resolveUnboundTarget(workspaceId: string, platform: PlatformType, msg: IncomingMessage): Promise<string | null>
+  /** Fires after an owner message passed the gate and is being routed (PAGE-03 flag source). */
+  onOwnerMessageAccepted?(workspaceId: string, platform: PlatformType, msg: IncomingMessage): void
+  /**
+   * U4-additive (NOT part of the §1.3 five): where the host exposes the
+   * package-declared fixed replies. The gateway falls back to the shared
+   * CONNECTOR_PACKAGES copy when this getter is absent or returns null, so
+   * tests without a host still speak the shipped words.
+   */
+  getMessagingCopy?(workspaceId: string, platform: PlatformType): ConnectorMessagingCopy | null
+}
+
+// ---------------------------------------------------------------------------
 // Logger
 // ---------------------------------------------------------------------------
 

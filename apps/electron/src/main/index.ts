@@ -158,7 +158,8 @@ import { resolveBundledBunPath } from './local-app-runtime/runtime-paths'
 import { createDingtalkConnectorDataPlane } from './connectors/dingtalk-data-plane'
 // POO-486 P1-5/P1-6/P2: the boot sweep, the WeChat card-mapping re-seed and
 // the before-quit session cancel live in the connectors handler module.
-import { cancelAllConnectorSessions, rebuildWechatWorkspaceMappings, sweepStaleConnectingRows } from './handlers/connectors'
+import { backfillConnectorOwners, cancelAllConnectorSessions, rebuildWechatWorkspaceMappings, sweepStaleConnectingRows } from './handlers/connectors'
+import { configureFeishuChannelOrchestrator, getFeishuChannelOrchestrator, type OrchestratorLogger } from './connectors/feishu-channel-orchestrator'
 import { createFeishuConnectorDataPlane } from './connectors/feishu-data-plane'
 import { createWecomConnectorDataPlane } from './connectors/wecom-data-plane'
 import {
@@ -1226,6 +1227,11 @@ app.whenReady().then(async () => {
                 ? join(process.resourcesPath, 'messaging-wechat-worker', 'worker.cjs')
                 : join(process.cwd(), 'packages', 'messaging-wechat-worker', 'dist', 'worker.cjs'),
             },
+            // POO-513 U7 (FCHAT-06): the connector channel SUPERSEDES the
+            // manual channel — a workspace whose space has a connected
+            // feishu row skips its built-in lark restore (hand-fill yields).
+            isPlatformSuperseded: (workspaceId: string, platform: string) =>
+              platform === 'lark' && getFeishuChannelOrchestrator().isPlatformSuperseded(workspaceId, 'lark'),
           })
           return (fileEditPublishDeps = {
             desktopManagedCli: true,
@@ -1497,15 +1503,40 @@ app.whenReady().then(async () => {
         // POO-486 P1-5: zero every 'connecting' connector row this account
         // carried across the restart — no session survives the process, so a
         // stale spinner can never settle on its own. Runs BEFORE the gateway
-        // init: a messaging hiccup must not skip the sweep. P1-6: the
-        // workspace→space WeChat mapping re-seed follows below (it needs the
-        // initialized gateway workspaces).
+        // init: a messaging hiccup must not skip the sweep.
         try {
           const { resolveTrustedProductSpaceAccountId } = await import('@polo-ai/server-core/handlers/rpc/trusted-product-space-account')
           const sweepAccountId = await resolveTrustedProductSpaceAccountId()
           if (sweepAccountId) sweepStaleConnectingRows(sweepAccountId)
         } catch (err) {
           mainLog.warn('[connectors] boot sweep failed:', err)
+        }
+
+        // POO-486 P1-6 + POO-513 审查修复轮（N1 二修）: the boot order is
+        // 「学映射（纯本地）→ initializeWorkspaces → 编排器 configure → 通道恢复」
+        //   ① learnWorkspaceScopes — PURE LOCAL (connector-store reads only,
+        //     registry untouched): initializeWorkspaces' restore loop consults
+        //     isPlatformSuperseded and must see the restart-carried mapping,
+        //     or the manual Lark channel wakes to fight the managed one
+        //     (FCHAT-06).
+        //   ② initializeWorkspaces — the built-in platforms (telegram/lark/
+        //     wechat) restore normally; an early registry bootstrap here (the
+        //     previous reorder's mistake) made this a no-op for every
+        //     already-bootstrapped workspace.
+        //   ③ configure + restoreChannelsForActiveSpace — the orchestrator's
+        //     channel restore, back in its original position AFTER
+        //     initializeWorkspaces.
+        try {
+          const { resolveTrustedProductSpaceAccountId } = await import('@polo-ai/server-core/handlers/rpc/trusted-product-space-account')
+          const { getRuntimeActiveProductSpace } = await import('@polo-ai/server-core/runtime/product-space-executions')
+          const sweepAccountId = await resolveTrustedProductSpaceAccountId()
+          const sweepSpaceId = getRuntimeActiveProductSpace()
+          if (sweepAccountId && sweepSpaceId) {
+            const scope = { accountId: sweepAccountId, productSpaceId: sweepSpaceId }
+            getFeishuChannelOrchestrator().learnWorkspaceScopes(localWorkspaceIds[0]!, scope)
+          }
+        } catch (err) {
+          mainLog.warn('[connectors] workspace scope learn failed:', err)
         }
 
         await messagingHandle.initializeWorkspaces(localWorkspaceIds)
@@ -1522,6 +1553,38 @@ app.whenReady().then(async () => {
             localWorkspaceIds,
             sweepAccountId && sweepSpaceId ? { accountId: sweepAccountId, productSpaceId: sweepSpaceId } : null,
           )
+          // POO-513 U7: configure the channel orchestrator (it needs the live
+          // wsServer) and restore the ACTIVE space's channels — fire-and-
+          // forget, never blocks boot.
+          const channelLogger: OrchestratorLogger = {
+            info: (message: string, meta?: Record<string, unknown>) => mainLog.info('[feishu-channel]', message, meta ?? ''),
+            warn: (message: string, meta?: Record<string, unknown>) => mainLog.warn('[feishu-channel]', message, meta ?? ''),
+            error: (message: string, meta?: Record<string, unknown>) => mainLog.error('[feishu-channel]', message, meta ?? ''),
+            child: () => channelLogger,
+          }
+          configureFeishuChannelOrchestrator({
+            server: instance.wsServer,
+            registry: messagingHandle.registry,
+            driver: (await import('./connectors/feishu-data-plane')).getFeishuConnectorDriver(),
+            enableMessaging: true,
+            logger: channelLogger,
+          })
+          if (sweepAccountId && sweepSpaceId) {
+            // POO-513 U6 (FCHAT-08): fire-and-forget identity backfill for
+            // connected-but-ownerless rows (pre-U5 rows). Never blocks boot.
+            void backfillConnectorOwners(sweepAccountId, instance.wsServer).catch((backfillErr) => {
+              mainLog.warn('[connectors] owner backfill failed:', backfillErr)
+            })
+            // N7-③（修复轮 2）: register EVERY local workspace, not just the
+            // first — multi-workspace hosts restore all their channels.
+            for (const workspaceId of localWorkspaceIds) {
+              void getFeishuChannelOrchestrator()
+                .restoreChannelsForActiveSpace(workspaceId, { accountId: sweepAccountId, productSpaceId: sweepSpaceId })
+                .catch((restoreErr) => {
+                  mainLog.warn('[connectors] feishu channel restore failed:', restoreErr)
+                })
+            }
+          }
         } catch (err) {
           mainLog.warn('[connectors] wechat mapping re-seed failed:', err)
         }

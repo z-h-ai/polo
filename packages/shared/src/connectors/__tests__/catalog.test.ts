@@ -2,6 +2,7 @@ import { describe, expect, it } from 'bun:test'
 import enLocale from '../../i18n/locales/en.json'
 import zhLocale from '../../i18n/locales/zh-Hans.json'
 import { CONNECTOR_CATALOG, getConnectorCatalogEntry, isConnectorId } from '../catalog'
+import { RECOMMENDED_CONNECTOR_IDS } from '../packages'
 import { connectorInstanceKey, type ConnectorId } from '../types'
 
 /** The imported locale JSON has a literal key type; the catalog keys are dynamic. */
@@ -12,12 +13,12 @@ const zh = zhLocale as Record<string, string>
 describe('connector catalog', () => {
   const EXPECTED_IDS: ConnectorId[] = [
     'feishu',
-    'dingtalk',
     'wecom',
     'wechat',
+    'dingtalk',
   ]
 
-  it('lists exactly the four built-in bundles in market-grid order', () => {
+  it('lists exactly the four built-in bundles in connectors-page order (定案页序)', () => {
     expect(CONNECTOR_CATALOG.map(entry => entry.id)).toEqual(EXPECTED_IDS)
   })
 
@@ -34,14 +35,15 @@ describe('connector catalog', () => {
     }
   })
 
-  it('carries the administrator small-print only where the picture has it', () => {
-    const withAdminNote = CONNECTOR_CATALOG.filter(entry => entry.adminNoteKey).map(entry => entry.id)
-    expect(withAdminNote).toEqual(['dingtalk', 'wecom'])
+  it('derives 1:1 from the packages and carries NO administrator small-print (POO-512)', () => {
     for (const entry of CONNECTOR_CATALOG) {
-      if (!entry.adminNoteKey) continue
-      expect(en[entry.adminNoteKey]).toBeTypeOf('string')
-      expect(zh[entry.adminNoteKey]).toBeTypeOf('string')
+      expect('adminNoteKey' in entry).toBe(false)
     }
+    // The card small-print keys are gone from every locale too.
+    expect(en['connector.bundle.dingtalk.adminNote']).toBeUndefined()
+    expect(en['connector.bundle.wecom.adminNote']).toBeUndefined()
+    expect(zh['connector.bundle.dingtalk.adminNote']).toBeUndefined()
+    expect(zh['connector.bundle.wecom.adminNote']).toBeUndefined()
   })
 
   it('guards foreign ids for the RPC boundary', () => {
@@ -49,6 +51,12 @@ describe('connector catalog', () => {
     expect(isConnectorId('not-a-connector')).toBe(false)
     expect(getConnectorCatalogEntry('feishu')?.id).toBe('feishu')
     expect(getConnectorCatalogEntry('nope')).toBeUndefined()
+  })
+
+  it('recommends exactly the four built-in bundles (POO-512 PAGE-07)', () => {
+    expect(RECOMMENDED_CONNECTOR_IDS).toEqual(['feishu', 'wecom', 'wechat', 'dingtalk'])
+    expect(new Set(RECOMMENDED_CONNECTOR_IDS).size).toBe(RECOMMENDED_CONNECTOR_IDS.length)
+    expect([...RECOMMENDED_CONNECTOR_IDS].sort()).toEqual([...EXPECTED_IDS].sort())
   })
 
   it('keeps the instance key shape stable', () => {

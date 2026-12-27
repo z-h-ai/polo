@@ -6,9 +6,11 @@
  *
  * Behavior:
  *  - If the target platform isn't connected yet, route the user to the right
- *    setup entry point (WhatsApp opens the connect dialog; Telegram defaults
- *    to navigating to messaging settings + toasting — callers can override
- *    that via `onTelegramNotConfigured`).
+ *    setup entry point (WhatsApp opens the connect dialog; Feishu/WeChat —
+ *    POO-512 U3 — toast with a「去连接」action that opens the connector tab
+ *    focused on that platform's card; Telegram defaults to navigating to
+ *    messaging settings + toasting — callers can override that via
+ *    `onTelegramNotConfigured`).
  *  - If the platform is connected, dispatch `messagingDialogAtom` with a
  *    pairing-code dialog and kick off `generateMessagingPairingCode`.
  *
@@ -26,6 +28,7 @@ import type { TFunction } from 'i18next'
 import { navigate, routes } from '@/lib/navigate'
 import { useMenuComponents } from '@/components/ui/menu-context'
 import { messagingDialogAtom } from '@/atoms/messaging'
+import { openConnectorTabAtom } from '@/atoms/tab-browser'
 
 export type MessagingPlatform = 'telegram' | 'whatsapp' | 'lark' | 'wechat'
 
@@ -57,6 +60,7 @@ export function useMessagingConnect({
 }: UseMessagingConnectOptions) {
   const { t } = useTranslation()
   const setMessagingDialog = useSetAtom(messagingDialogAtom)
+  const openConnectorTab = useSetAtom(openConnectorTabAtom)
 
   return React.useCallback(async (platform: MessagingPlatform) => {
     // First-run check — avoid hitting the server if the platform is not
@@ -69,15 +73,25 @@ export function useMessagingConnect({
       if (!isConnected) {
         if (platform === 'whatsapp') {
           setMessagingDialog({ kind: 'wa_connect', continueToPairingSessionId: sessionId })
-        } else if (platform === 'wechat') {
-          // POO-486: WeChat connects through the CONNECTOR market (the
-          // ClawBot QR pairing), not Settings — point the user there.
-          toast.info(t('toast.wechatNotConfiguredOpenConnector'))
+        } else if (platform === 'lark' || platform === 'wechat') {
+          // POO-512 U3: Feishu/WeChat live on the CONNECTOR market now — one
+          // toast with a「去连接」action that opens the connector tab focused
+          // on that platform's card (PAGE-06: 提示带「去连接」，点了停在对应卡).
+          const name = platform === 'lark'
+            ? t('connector.bundle.feishu.name')
+            : t('connector.bundle.wechat.name')
+          toast.info(t('toast.connectorNotConnected', { name }), {
+            action: {
+              label: t('connector.toast.goConnect'),
+              // The messaging platform id 'lark' is the connector id 'feishu'.
+              onClick: () => openConnectorTab({ focusConnectorId: platform === 'lark' ? 'feishu' : platform }),
+            },
+          })
         } else if (onTelegramNotConfigured) {
           onTelegramNotConfigured()
         } else {
-          // Telegram + Lark share the "open Settings" path — both use
-          // a Settings dialog rather than an inline connect flow.
+          // Telegram: the only platform that still pairs through a Settings
+          // dialog rather than an inline/connector flow.
           navigate(routes.view.settings('messaging'))
           toast.info(t('toast.telegramNotConfiguredOpenSettings'))
         }
@@ -114,7 +128,7 @@ export function useMessagingConnect({
         error: classifyError(err, t),
       })
     }
-  }, [sessionId, onTelegramNotConfigured, classifyError, setMessagingDialog, t])
+  }, [sessionId, onTelegramNotConfigured, classifyError, setMessagingDialog, openConnectorTab, t])
 }
 
 export interface MessagingSessionMenuItemProps extends UseMessagingConnectOptions {}
@@ -137,8 +151,16 @@ export function MessagingSessionMenuItem(props: MessagingSessionMenuItemProps) {
         <MenuItem onClick={() => handleConnectMessaging('whatsapp')}>
           <span>WhatsApp</span>
         </MenuItem>
+        {/* POO-512 U3: Feishu rides the connector market — the item says
+            where the conversation continues, not which dialog opens. */}
         <MenuItem onClick={() => handleConnectMessaging('lark')}>
-          <span>Lark / Feishu</span>
+          <span>{t('sessionMenu.continueInFeishu')}</span>
+        </MenuItem>
+        {/* POO-486: WeChat rides the connector market's ClawBot pairing —
+            pairing codes were already supported backend-side (registry +
+            /pair from WeChat); only this menu entry was missing. */}
+        <MenuItem onClick={() => handleConnectMessaging('wechat')}>
+          <span>WeChat / 微信</span>
         </MenuItem>
         {/* POO-486: WeChat rides the connector market's ClawBot pairing —
             pairing codes were already supported backend-side (registry +

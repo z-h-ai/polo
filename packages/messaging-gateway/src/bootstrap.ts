@@ -21,7 +21,7 @@ import type { ISessionManager } from '@polo-ai/server-core/handlers'
 
 import { MessagingGatewayRegistry } from './registry'
 import { createFanOutSink, type EventSinkFn } from './event-fanout'
-import type { MessagingLogger } from './types'
+import type { ConnectorChannelDeps, MessagingLogger, PlatformType } from './types'
 
 export type PublishEventFn = (channel: string, target: PushTarget, ...args: unknown[]) => void
 
@@ -56,6 +56,18 @@ export interface MessagingBootstrapOptions {
     /** Node binary override; defaults to process.execPath inside WeChatAdapter. */
     nodeBin?: string
   }
+  /**
+   * POO-512/513 U4 (§1.3): the connector-channel seam, applied to every
+   * gateway the registry bootstraps. Optional — hosts that build the deps
+   * later install them via `handle.registry.setConnectorChannelDeps`.
+   */
+  connectorChannel?: ConnectorChannelDeps
+  /**
+   * POO-512/513 U4 (FCHAT-06): when a platform's connector channel has
+   * taken over for a workspace, initializeWorkspace skips that platform's
+   * built-in restore (the hand-filled Lark channel yields).
+   */
+  isPlatformSuperseded?: (workspaceId: string, platform: PlatformType) => boolean
 }
 
 export interface MessagingBootstrapHandle {
@@ -83,6 +95,8 @@ export function createMessagingBootstrap(opts: MessagingBootstrapOptions): Messa
     getMessagingDir: opts.getMessagingDir,
     getLegacyMessagingDir: opts.getLegacyMessagingDir,
     logger: opts.logger,
+    ...(opts.connectorChannel ? { connectorChannel: opts.connectorChannel } : {}),
+    ...(opts.isPlatformSuperseded ? { isPlatformSuperseded: opts.isPlatformSuperseded } : {}),
     whatsapp: {
       workerEntry: opts.whatsapp.workerEntry,
       nodeBin: opts.whatsapp.nodeBin,

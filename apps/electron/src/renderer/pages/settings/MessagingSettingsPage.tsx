@@ -1,8 +1,11 @@
 /**
  * MessagingSettingsPage
  *
- * Configure messaging platform connections (Telegram, WhatsApp, Lark) and
- * view active session bindings.
+ * Configure messaging platform connections (Telegram, WhatsApp, WeChat) and
+ * view active session bindings. Feishu has no row here since POO-512 U3 — it
+ * connects on the connector market (the hand-filled credentials flow behind
+ * the former LarkConnectDialog stays reachable main-side for U7's restore
+ * path; only this UI entry was removed).
  *
  * Layout:
  *  - One SettingsCard per platform
@@ -12,7 +15,7 @@
  *    row, then a separator, then a collapsible Supergroup section that
  *    expands to show topic-bound bindings. Mirrors the chevron pattern
  *    used by workspace-level messaging controls.
- *  - WhatsApp / Lark: bindings render as a flat list under their bot row.
+ *  - WhatsApp: bindings render as a flat list under their bot row.
  */
 
 import * as React from 'react'
@@ -50,7 +53,6 @@ import {
 import { SettingsSection, SettingsCard } from '@/components/settings'
 import { MessagingPlatformIcon } from '@/components/messaging/MessagingPlatformIcon'
 import { TelegramConnectDialog } from '@/components/messaging/TelegramConnectDialog'
-import { LarkConnectDialog } from '@/components/messaging/LarkConnectDialog'
 import { TelegramSupergroupPairingDialog } from '@/components/messaging/TelegramSupergroupPairingDialog'
 import { WhatsAppConnectDialog } from '@/components/messaging/WhatsAppConnectDialog'
 import { WechatConnectModal } from '@/components/connectors/WechatConnectModal'
@@ -123,9 +125,6 @@ export default function MessagingSettingsPage() {
             <SettingsCard>
               <PlatformRow platform="whatsapp" workspaceId={activeWorkspace.id} />
             </SettingsCard>
-            <SettingsCard>
-              <PlatformRow platform="lark" workspaceId={activeWorkspace.id} />
-            </SettingsCard>
             {/* POO-486 U4: the WeChat (ClawBot/iLink) channel. */}
             <SettingsCard>
               <PlatformRow platform="wechat" workspaceId={activeWorkspace.id} />
@@ -141,12 +140,11 @@ export default function MessagingSettingsPage() {
 // Platform row
 // ---------------------------------------------------------------------------
 
-type Platform = 'telegram' | 'whatsapp' | 'lark' | 'wechat'
+type Platform = 'telegram' | 'whatsapp' | 'wechat'
 
 const PLATFORM_LABEL_KEYS: Record<Platform, string> = {
   telegram: 'settings.messaging.telegram.title',
   whatsapp: 'settings.messaging.whatsapp.title',
-  lark: 'settings.messaging.lark.title',
   wechat: 'settings.messaging.wechat.title',
 }
 
@@ -494,9 +492,6 @@ function PlatformRow({ platform, workspaceId }: { platform: Platform; workspaceI
       )}
       {platform === 'whatsapp' && (
         <WhatsAppConnectDialog open={connectOpen} onOpenChange={setConnectOpen} />
-      )}
-      {platform === 'lark' && (
-        <LarkConnectDialog open={connectOpen} onOpenChange={setConnectOpen} reconfigure={reconfigure} />
       )}
       {platform === 'wechat' && (
         // POO-486 U4: the same QR modal the connector market uses; here the
@@ -850,7 +845,7 @@ function FlatBindingRow({
   onOpen: () => void
   onUnbind: () => void
 }) {
-  // Used by WhatsApp + Lark (no supergroup/topic concept) — same compact
+  // Used by WhatsApp (no supergroup/topic concept) — same compact
   // row the page used to render for every platform before the Telegram split.
   const meta = sessionMetaMap.get(binding.sessionId)
   const sessionLabel = meta ? getSessionTitle(meta) : binding.channelName || binding.channelId

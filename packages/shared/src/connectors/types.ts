@@ -35,6 +35,45 @@ export interface ConnectionInstance {
   connectedAt?: string
   /** Non-secret failure note for a failed/stalled connect attempt (U2+). */
   error?: string
+  /**
+   * POO-512/513: who may talk to Polo through the connected channel.
+   * Absent = the owner is not known yet (every row written before POO-512/513,
+   * and every freshly connected row until an identity is established).
+   */
+  owner?: ConnectorOwner
+  /**
+   * POO-512/513: lifecycle of the messaging channel riding on the connection.
+   * Absent = channel state unknown (every row written before POO-512/513).
+   */
+  messaging?: ConnectorMessagingState
+}
+
+/**
+ * POO-512/513: the OWNER of a connected channel — the one platform-side
+ * conversation Polo serves through it. `ids` are platform-side sender
+ * identifiers (the FIRST item is the primary one used to route replies);
+ * `source` records how ownership was established: the account that ran the
+ * connect flow itself ('connect_identity') or a stranger redeeming a claim
+ * code ('claim_code').
+ */
+export interface ConnectorOwner {
+  /** Platform-side sender identifiers; the FIRST item is the primary one. */
+  ids: string[]
+  source: 'connect_identity' | 'claim_code'
+  /** ISO timestamp of the moment ownership was established. */
+  claimedAt: string
+}
+
+/**
+ * POO-512/513: lifecycle of the messaging channel riding on ONE connection.
+ * `firstInboundAt` is the moment the owner's FIRST message was accepted
+ * (the PAGE-03 "已开始" flag) — it only ever disappears together with the
+ * whole row (disconnect), never on its own.
+ */
+export interface ConnectorMessagingState {
+  state: 'starting' | 'ready' | 'unavailable'
+  /** ISO timestamp of the first accepted owner message (PAGE-03 flag). */
+  firstInboundAt?: string
 }
 
 /** Scope tuple every connector instance belongs to. */
@@ -77,13 +116,25 @@ export type DingtalkConnectFailureReason =
 export type WecomConnectFailureReason = 'user_cancelled' | 'timeout' | 'auth_failed' | 'network_error'
 
 /**
+ * POO-512/513: how the MESSAGING channel riding a connection can fail the
+ * connect flow or die after 'connected'. `messaging_unavailable` = the
+ * connection's data/auth half is fine but the messaging half never came up
+ * (e.g. Feishu message permissions were never granted, the event consumer
+ * never became ready); `revoked` = the platform-side authorization was
+ * revoked after the fact — Polo disconnects the row, the collected library
+ * data stays.
+ */
+export type ConnectorMessagingFailureReason = 'messaging_unavailable' | 'revoked'
+
+/**
  * Every terminal connect failure the CHANGED push can carry across the
- * bundles (U3/U4 dingtalk/wecom/wechat families). One union so the
- * renderer's single toast mapping stays exhaustive.
+ * bundles (U3/U4 dingtalk/wecom/wechat families + the POO-512/513 messaging
+ * channel). One union so the renderer's single toast mapping stays exhaustive.
  */
 export type ConnectorConnectFailureReason =
   | DingtalkConnectFailureReason
   | WecomConnectFailureReason
+  | ConnectorMessagingFailureReason
 
 /** Payload of the `connectors:changed` push (main → every renderer). */
 export interface ConnectorInstancesChanged {

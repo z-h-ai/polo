@@ -1,20 +1,30 @@
 /**
  * POO-486 U0 — the connector market (「连接器」tab body).
  *
- * Follows the user-confirmed picture (market.png): page heading
- * 「我需要了解你，才能帮助你」 + subtitle + space-independence small-print,
- * a two-column card grid of the 4 built-in bundles, and the privacy line
- * pinned to the page bottom. All copy is i18n (`connector.*`); layout keeps
- * the workbench container discipline (1260px canvas, 44px side padding).
+ * POO-512 U2: the grid renders from CONNECTOR_PACKAGES (the per-bundle
+ * declarations) in auto-rows-fr rows — every card in a row stretches to the
+ * tallest one, so the four cards keep equal heights whatever a card shows
+ * (hint line, claim-code block). Disconnecting is CONFIRMED: the card only
+ * raises onDisconnectRequest; this view owns the useConfirmDialog ask whose
+ * body sentence is picked by the package's declared capabilities
+ * (data+messaging → 对话会停+不再读资料; messaging only → 对话会停; data
+ * only → 不再读资料) and whose failure keeps the dialog open with one
+ * honest sentence. A focus request (connectorFocusAtom, U3 producers) scrolls
+ * the target card into view and moves keyboard focus to it.
  *
- * State comes from useConnectors (LOCAL_ONLY RPC + push); this view holds no
- * business logic — U0 connect = local instance state flip (main-side stub).
+ * Page chrome follows the confirmed picture: heading + subtitle + space
+ * small-print, two-column card grid, privacy line pinned to the bottom. All
+ * copy is i18n (`connector.*`); layout keeps the workbench container
+ * discipline (1260px canvas, 44px side padding).
  */
 
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
-import { CONNECTOR_CATALOG, type ConnectorId } from '@polo-ai/shared/connectors'
+import { useAtomValue } from 'jotai'
+import { CONNECTOR_PACKAGES, type ConnectorId, type ConnectorPackage } from '@polo-ai/shared/connectors'
+import { connectorFocusAtom } from '@/atoms/tab-browser'
+import { useConfirmDialog } from '@/components/ui/confirm-dialog'
 import { useConnectors } from '@/hooks/useConnectors'
 import { ConnectCard } from './ConnectCard'
 import { WechatConnectModal } from './WechatConnectModal'
@@ -23,11 +33,22 @@ import { WeComConnectModal } from './WeComConnectModal'
 export function ConnectorMarketView() {
   const { t } = useTranslation()
   const { instances, connect, disconnect } = useConnectors()
+  const { requestConfirm, confirmElement } = useConfirmDialog()
+  const focusSignal = useAtomValue(connectorFocusAtom)
   const [wechatModalOpen, setWechatModalOpen] = useState(false)
   const [wecomModalOpen, setWecomModalOpen] = useState(false)
 
   const instanceOf = (id: ConnectorId) =>
     instances.find(row => row.connectorId === id) ?? null
+
+  // POO-512 U2: a focus request (id + monotonic seq) scrolls the target card
+  // into view and moves keyboard focus to it (the card root is focusable).
+  useEffect(() => {
+    if (!focusSignal.connectorId || focusSignal.seq === 0) return
+    const card = document.querySelector<HTMLElement>(`[data-connector-id="${focusSignal.connectorId}"]`)
+    card?.scrollIntoView({ block: 'center' })
+    card?.focus({ preventScroll: true })
+  }, [focusSignal])
 
   const handleConnect = async (id: ConnectorId): Promise<void> => {
     try {
@@ -64,6 +85,36 @@ export function ConnectorMarketView() {
     }
   }
 
+  // POO-512 U2: the disconnect ask. The body sentence is the PACKAGE's
+  // declaration (never per-id branching): both capabilities → both harms,
+  // messaging only → the conversation stops, data only → the reading stops.
+  const handleDisconnectRequest = (pkg: ConnectorPackage): void => {
+    const bodyKey = pkg.capabilities.data && pkg.capabilities.messaging
+      ? 'connector.disconnect.bodyDataAndChat'
+      : pkg.capabilities.messaging
+        ? 'connector.disconnect.bodyChatOnly'
+        : 'connector.disconnect.bodyDataOnly'
+    void (async () => {
+      await requestConfirm({
+        testId: 'connector-disconnect-confirm',
+        title: t('connector.disconnect.title', { name: t(pkg.nameKey) }),
+        description: t(bodyKey, { name: t(pkg.nameKey) }),
+        confirmLabel: t('connector.disconnect.confirm'),
+        cancelLabel: t('connector.disconnect.cancel'),
+        destructive: true,
+        onConfirm: async () => {
+          try {
+            await disconnect(pkg.id)
+          } catch {
+            // A failed disconnect keeps the card connected and the dialog
+            // open (deliberate retry) — stated in one plain sentence.
+            throw new Error(t('connector.disconnect.failed'))
+          }
+        },
+      })
+    })()
+  }
+
   return (
     <div className="h-full min-h-0 overflow-y-auto" data-testid="connector-market-view">
       <div className="mx-auto flex min-h-full w-full max-w-[1260px] flex-col px-[44px] pb-[46px] pt-[40px]">
@@ -77,23 +128,25 @@ export function ConnectorMarketView() {
           {t('connector.market.spaceNote')}
         </p>
 
-        <div className="mt-[28px] grid grid-cols-1 gap-[16px] min-[761px]:grid-cols-2">
-          {CONNECTOR_CATALOG.map(entry => (
+        <div className="mt-[28px] grid auto-rows-fr grid-cols-1 gap-[16px] min-[761px]:grid-cols-2">
+          {CONNECTOR_PACKAGES.map(pkg => (
             <ConnectCard
-              key={entry.id}
-              entry={entry}
-              instance={instanceOf(entry.id)}
+              key={pkg.id}
+              pkg={pkg}
+              instance={instanceOf(pkg.id)}
+              instancesVersion={instances}
               onConnect={() => {
                 // WeChat rides its own modal (U0 stub flow); WeCom「+」now
                 // runs the QR pairing flow DIRECTLY (POO-486 真机重设计 —
                 // the official「扫码接入智能机器人」channel; the manual
                 // credentials modal stays reachable via the card's secondary
                 // entry); every other bundle connects straight away.
-                if (entry.id === 'wechat') setWechatModalOpen(true)
-                else void handleConnect(entry.id)
+                if (pkg.id === 'wechat') setWechatModalOpen(true)
+                else void handleConnect(pkg.id)
               }}
-              onOpenManualEntry={entry.id === 'wecom' ? () => setWecomModalOpen(true) : undefined}
-              onDisconnect={() => void handleDisconnect(entry.id, disconnect)}
+              onOpenManualEntry={pkg.id === 'wecom' ? () => setWecomModalOpen(true) : undefined}
+              onDisconnect={() => void handleDirectDisconnect(pkg.id, disconnect)}
+              onDisconnectRequest={() => handleDisconnectRequest(pkg)}
             />
           ))}
         </div>
@@ -102,6 +155,8 @@ export function ConnectorMarketView() {
           {t('connector.market.privacy')}
         </p>
       </div>
+
+      {confirmElement}
 
       <WechatConnectModal
         open={wechatModalOpen}
@@ -125,7 +180,8 @@ export function ConnectorMarketView() {
   )
 }
 
-async function handleDisconnect(
+/** Connecting-card cancel / any direct disconnect: no confirm, view re-syncs. */
+async function handleDirectDisconnect(
   id: ConnectorId,
   disconnect: (id: ConnectorId) => Promise<void>,
 ): Promise<void> {

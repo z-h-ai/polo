@@ -130,21 +130,36 @@ export type PermissionMessageRecorder = (
   messageId: string,
 ) => void
 
+/**
+ * POO-513 U4: fired after EVERY successful chat-side send (including each
+ * chunk of a split long message) so the gateway can archive the outbound in
+ * the per-platform outbound log — the lookup side of quote-reply routing
+ * (引用续聊). Receives the full binding so the record carries the exact
+ * session the send belonged to.
+ */
+export type OutboundMessageRecorder = (
+  binding: ChannelBinding,
+  sent: SentMessage,
+) => void
+
 export class Renderer {
   /** Per-binding render state. Keyed by binding.id */
   private states = new Map<string, RenderState>()
   private readonly planTokens: PlanTokenRegistry | undefined
   private readonly recordPlanMessage: PlanMessageRecorder | undefined
   private readonly recordPermissionMessage: PermissionMessageRecorder | undefined
+  private readonly recordOutbound: OutboundMessageRecorder | undefined
 
   constructor(deps?: {
     planTokens?: PlanTokenRegistry
     recordPlanMessage?: PlanMessageRecorder
     recordPermissionMessage?: PermissionMessageRecorder
+    recordOutbound?: OutboundMessageRecorder
   }) {
     this.planTokens = deps?.planTokens
     this.recordPlanMessage = deps?.recordPlanMessage
     this.recordPermissionMessage = deps?.recordPermissionMessage
+    this.recordOutbound = deps?.recordOutbound
   }
 
   private getState(bindingId: string): RenderState {
@@ -695,13 +710,26 @@ Approve in the desktop app to continue.`,
     const maxLen = adapter.capabilities.maxMessageLength
     const opts = bindingOpts(binding)
     if (text.length <= maxLen) {
-      return adapter.sendText(binding.channelId, text, opts)
+      const sent = await adapter.sendText(binding.channelId, text, opts)
+      // POO-513 U4: archive every outbound (quote-reply lookup side).
+      try {
+        this.recordOutbound?.(binding, sent)
+      } catch {
+        // Recording must never break a send.
+      }
+      return sent
     }
 
     const chunks = splitText(text, maxLen)
     let last: SentMessage | undefined
     for (const chunk of chunks) {
-      last = await adapter.sendText(binding.channelId, chunk, opts)
+      const sent = await adapter.sendText(binding.channelId, chunk, opts)
+      try {
+        this.recordOutbound?.(binding, sent)
+      } catch {
+        // Recording must never break a send.
+      }
+      last = sent
     }
     return last
   }
