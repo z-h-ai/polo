@@ -46,6 +46,53 @@ export function initDiagEvents(): DiagRunStart {
 }
 
 /**
+ * POO-573 (BOOT-04): no future version may boot into a silent dead chain
+ * again. The watchdog arms at `app_start` and, unless the boot chain walks to
+ * its end (`completeBootWatchdog`), records `boot_watchdog_fired` — a
+ * machine-readable "this run never finished starting" marker in diag.log,
+ * where POO-573 only showed a run stopping after `credential_check`.
+ * Best-effort by construction: writeDiagEvent never throws.
+ */
+const BOOT_WATCHDOG_TIMEOUT_MS = 60_000
+let bootWatchdogTimer: ReturnType<typeof setTimeout> | null = null
+let bootWatchdogFired = false
+let bootCompleted = false
+
+export function armBootWatchdog(timeoutMs = BOOT_WATCHDOG_TIMEOUT_MS): void {
+  if (bootWatchdogTimer) clearTimeout(bootWatchdogTimer)
+  bootWatchdogFired = false
+  bootWatchdogTimer = setTimeout(() => {
+    bootWatchdogTimer = null
+    bootWatchdogFired = true
+    writeDiagEvent({ event: 'boot_watchdog_fired', stage: 'whenready_pending' })
+  }, timeoutMs)
+  bootWatchdogTimer.unref?.()
+}
+
+/**
+ * The whenReady chain reached its end (success or handled failure — both are
+ * "the chain walked through", a hang is the only failure mode this guards).
+ * Late completions after a fired watchdog still record, with `late: true`.
+ */
+export function completeBootWatchdog(): void {
+  if (bootWatchdogTimer) {
+    clearTimeout(bootWatchdogTimer)
+    bootWatchdogTimer = null
+  }
+  if (bootCompleted) return
+  bootCompleted = true
+  writeDiagEvent({ event: 'boot_completed', late: bootWatchdogFired })
+}
+
+/** Test seam: reset the watchdog so an isolated test can arm it again. */
+export function resetBootWatchdogForTests(): void {
+  if (bootWatchdogTimer) clearTimeout(bootWatchdogTimer)
+  bootWatchdogTimer = null
+  bootWatchdogFired = false
+  bootCompleted = false
+}
+
+/**
  * POO-413 review (L10): the diagnostic log must not carry an absolute cache
  * directory (it contains the account name). A directory UNDER the user data
  * directory is recorded relative to it (`node-compile-cache/<v8-tag>`,
