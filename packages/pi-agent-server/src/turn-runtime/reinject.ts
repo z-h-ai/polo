@@ -40,7 +40,7 @@ import { estimateTokens } from '@mariozechner/pi-coding-agent';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { sep } from 'node:path';
 import { REINJECT_LIMITS } from './params.ts';
-import { branchEntriesOf, type DerivableSessionEntry } from './compaction.ts';
+import { branchEntriesOf, POLO_COMPACTION_EVENT_CUSTOM_TYPE, type DerivableSessionEntry } from './compaction.ts';
 
 /** The custom-message type carrying the restored context. */
 export const POLO_CONTEXT_RESTORED_CUSTOM_TYPE = 'polo.context-restored';
@@ -49,6 +49,115 @@ export const POLO_CONTEXT_RESTORED_CUSTOM_TYPE = 'polo.context-restored';
 export interface KeyRequirementEntry {
   text: string;
   primary?: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// POO-569 B3 — the recent-files and saved-outputs sources
+// ---------------------------------------------------------------------------
+
+/**
+ * The file lists of the LAST compaction entry (the SDK accumulates across
+ * compactions: each compaction folds the previous entry's details in and adds
+ * the tool calls since — pi-coding-agent compaction.js extractFileOperations).
+ * Sessions without a compaction → empty.
+ */
+export function recentFilesFromEntries(entries: readonly DerivableSessionEntry[]): { read: string[]; modified: string[] } {
+  let read: string[] = [];
+  let modified: string[] = [];
+  for (const entry of entries) {
+    if (entry?.type === 'compaction') {
+      const details = (entry as { details?: unknown }).details as { readFiles?: unknown; modifiedFiles?: unknown } | undefined;
+      read = Array.isArray(details?.readFiles) ? details.readFiles.filter((p): p is string => typeof p === 'string') : [];
+      modified = Array.isArray(details?.modifiedFiles) ? details.modifiedFiles.filter((p): p is string => typeof p === 'string') : [];
+    }
+  }
+  return { read, modified };
+}
+
+/** One envelope event's path line for the saved-outputs list. */
+function savedOutputLine(event: { path?: unknown; bytes?: unknown; estTokens?: unknown }): string | undefined {
+  if (typeof event.path !== 'string' || event.path.length === 0) return undefined;
+  const bytes = typeof event.bytes === 'number' ? event.bytes : undefined;
+  const estTokens = typeof event.estTokens === 'number' ? event.estTokens : undefined;
+  const size = bytes !== undefined ? `${(bytes / 1024).toFixed(1)}KB` : 'unknown size';
+  const tokens = estTokens !== undefined ? `~${Math.round(estTokens)} tokens` : 'size on disk';
+  return `- ${event.path} (${size}, ${tokens} — read the file if you need its full content)`;
+}
+
+/**
+ * The saved-outputs list (D11/D12): every large tool result the envelope
+ * saved to long_responses/, oldest first, at most REINJECT_LIMITS.
+ * envelopeListMaxItems entries — enough for the model to KNOW the full
+ * outputs exist on disk and can be retrieved by path.
+ */
+export function savedOutputLinesFromEntries(entries: readonly DerivableSessionEntry[]): string[] {
+  const lines: string[] = [];
+  for (const entry of entries) {
+    if (entry?.type !== 'custom_message' || entry.customType !== POLO_COMPACTION_EVENT_CUSTOM_TYPE) continue;
+    const data = (entry as { details?: unknown }).details as { kind?: unknown } | undefined;
+    if (data?.kind !== 'envelope') continue;
+    const line = savedOutputLine((entry as { details?: unknown }).details as Record<string, unknown>);
+    if (line) lines.push(line);
+  }
+  return lines.slice(0, REINJECT_LIMITS.envelopeListMaxItems);
+}
+
+/**
+ * Whether a buffer looks BINARY (a NUL byte in the sampled head) — such a
+ * file goes back as a path line, never as (garbled) content.
+ */
+function looksBinary(buffer: Buffer): boolean {
+  const sample = buffer.subarray(0, 8_192);
+  return sample.includes(0);
+}
+
+/**
+ * The `<recent-files>` section lines (D10): modified files before read files
+ * (dedup, modified wins). Within REINJECT_LIMITS a file's FULL content goes
+ * back; missing / binary / over the per-file token cap / over the section's
+ * remaining budget → a path-only line the model can act on. Paths verbatim.
+ */
+export function buildRecentFileLines(
+  files: { read: readonly string[]; modified: readonly string[] },
+  io: { readFileSync: (path: string) => Buffer } = { readFileSync: path => readFileSync(path) },
+): string[] {
+  const lines: string[] = [];
+  let usedTokens = 0;
+  const seen = new Set<string>();
+  const ordered: Array<{ path: string; modified: boolean }> = [
+    ...files.modified.map(path => ({ path, modified: true })),
+    ...files.read.map(path => ({ path, modified: false })),
+  ];
+  for (const { path, modified } of ordered) {
+    if (seen.has(path)) continue;
+    seen.add(path);
+    const label = modified ? 'modified' : 'read';
+    let content: Buffer | undefined;
+    let skipReason: string | undefined;
+    try {
+      content = io.readFileSync(path);
+    } catch {
+      skipReason = 'missing';
+    }
+    if (content && looksBinary(content)) {
+      skipReason = 'binary';
+    }
+    const tokenCost = content && !skipReason ? estimateTokens({ role: 'user', content: content.toString('utf8'), timestamp: 0 } as Parameters<typeof estimateTokens>[0]) : 0;
+    if (!skipReason) {
+      if (tokenCost > REINJECT_LIMITS.fileMaxTokens) {
+        skipReason = 'too-large';
+      } else if (usedTokens + tokenCost > REINJECT_LIMITS.filesMaxTokens) {
+        skipReason = 'budget';
+      }
+    }
+    if (skipReason) {
+      lines.push(`<file path="${path}" status="${label}" restored="false" reason="${skipReason}" />`);
+      continue;
+    }
+    usedTokens += tokenCost;
+    lines.push(`<file path="${path}" status="${label}" restored="true">\n${content!.toString('utf8')}\n</file>`);
+  }
+  return lines;
 }
 
 /** Section inputs — everything optional; empty inputs yield no message. */

@@ -6,11 +6,14 @@ import type { AgentMessage } from '@mariozechner/pi-agent-core';
 import type { TurnClock } from './turn-state-machine.ts';
 import { createTurnRuntime } from './turn-runtime.ts';
 import {
+  buildRecentFileLines,
   buildReinjectMessage,
   createReinjectExecutor,
   POLO_CONTEXT_RESTORED_CUSTOM_TYPE,
   readPlanWithinPlansFolder,
+  recentFilesFromEntries,
   reinjectionDue,
+  savedOutputLinesFromEntries,
   type ReinjectionInputs,
 } from './reinject.ts';
 import { REINJECT_LIMITS } from './params.ts';
@@ -136,6 +139,105 @@ describe('POO-569 B1 buildReinjectMessage', () => {
     const built = buildReinjectMessage({ savedOutputLines: lines }, 131_072)!;
     expect(built.content).toContain('/abs/out-19.txt');
     expect(built.content).not.toContain('/abs/out-20.txt');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// POO-569 B3 — the recent-files and saved-outputs sources
+// ---------------------------------------------------------------------------
+
+describe('POO-569 B3 recentFilesFromEntries / savedOutputLinesFromEntries', () => {
+  it('the LAST compaction entry wins (the SDK folds earlier lists into it)', () => {
+    const entries = [
+      { type: 'compaction', details: { readFiles: ['/old/a.ts'], modifiedFiles: ['/old/b.ts'] } },
+      { type: 'compaction', details: { readFiles: ['/new/a.ts', '/new/c.ts'], modifiedFiles: ['/new/b.ts'] } },
+    ];
+    expect(recentFilesFromEntries(entries)).toEqual({ read: ['/new/a.ts', '/new/c.ts'], modified: ['/new/b.ts'] });
+    expect(recentFilesFromEntries([])).toEqual({ read: [], modified: [] });
+    expect(recentFilesFromEntries([{ type: 'message', message: { role: 'user' } }])).toEqual({ read: [], modified: [] });
+  });
+
+  it('the envelope list keeps only kind:envelope events, oldest first, capped at 20', () => {
+    const envelope = (path: string, i: number) => ({
+      type: 'custom_message', customType: 'polo.compaction-event',
+      details: { kind: 'envelope', path, bytes: 12_000 + i, estTokens: 3_000 + i },
+    });
+    const entries = [
+      ...Array.from({ length: 25 }, (_, i) => envelope(`/abs/long_responses/out-${i}.txt`, i)),
+      { type: 'custom_message', customType: 'polo.compaction-event', details: { kind: 'microcompact', clearedToolCallIds: [] } },
+    ];
+    const lines = savedOutputLinesFromEntries(entries);
+    expect(lines).toHaveLength(20);
+    expect(lines[0]).toContain('/abs/long_responses/out-0.txt');
+    expect(lines[19]).toContain('/abs/long_responses/out-19.txt');
+    expect(lines.some(l => l.includes('out-20'))).toBe(false);
+    // No paths in malformed events → dropped, not crashed.
+    expect(savedOutputLinesFromEntries([{ type: 'custom_message', customType: 'polo.compaction-event', details: { kind: 'envelope' } }])).toEqual([]);
+  });
+});
+
+describe('POO-569 B3 buildRecentFileLines', () => {
+  it('within budget: modified files first, full text restored, dedup keeps the modified copy once', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo569-files-'));
+    try {
+      const modified = join(root, 'app.ts');
+      const read = join(root, 'lib.ts');
+      writeFileSync(modified, 'export const app = 1;', 'utf8');
+      writeFileSync(read, 'export const lib = 2;', 'utf8');
+      const lines = buildRecentFileLines({ read: [read, modified], modified: [modified] });
+      expect(lines).toHaveLength(2); // dedup: modified wins, the read copy drops
+      expect(lines[0]).toContain(`path="${modified}"`);
+      expect(lines[0]).toContain('status="modified"');
+      expect(lines[0]).toContain('export const app = 1;');
+      expect(lines[1]).toContain(`path="${read}"`);
+      expect(lines[1]).toContain('status="read"');
+      expect(lines[1]).toContain('export const lib = 2;');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('missing / binary / oversize files become path-only lines with a reason', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo569-files2-'));
+    try {
+      const binary = join(root, 'img.png');
+      writeFileSync(binary, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x00, 0x00]));
+      const oversize = join(root, 'huge.ts');
+      writeFileSync(oversize, 'x'.repeat(40_000), 'utf8'); // ~10k tokens > fileMaxTokens 1500
+      const lines = buildRecentFileLines({ read: [join(root, 'ghost.ts'), binary, oversize], modified: [] });
+      expect(lines).toHaveLength(3);
+      expect(lines[0]).toContain('restored="false"');
+      expect(lines[0]).toContain('reason="missing"');
+      expect(lines[1]).toContain('reason="binary"');
+      expect(lines[2]).toContain('reason="too-large"');
+      expect(lines.join('\n')).not.toContain('x'.repeat(1000)); // no content leaks
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('the section budget: later files degrade to path lines once 4000 tokens are spent', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo569-files3-'));
+    try {
+      // Each file ~1950 chars (~488 tokens): several fit, the tail degrades.
+      const body = 'y'.repeat(1_950);
+      const paths = Array.from({ length: 12 }, (_, i) => {
+        const p = join(root, `f${i}.txt`);
+        writeFileSync(p, body, 'utf8');
+        return p;
+      });
+      const lines = buildRecentFileLines({ read: paths, modified: [] });
+      const restored = lines.filter(l => l.includes('restored="true"'));
+      const degraded = lines.filter(l => l.includes('restored="false"'));
+      expect(restored.length + degraded.length).toBe(12);
+      expect(restored.length).toBeGreaterThanOrEqual(7);
+      expect(degraded.length).toBeGreaterThanOrEqual(1);
+      expect(degraded.every(l => l.includes('reason="budget"'))).toBe(true);
+      // All paths are present either way — the model always knows the path.
+      for (const p of paths) expect(lines.join('\n')).toContain(p);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 
