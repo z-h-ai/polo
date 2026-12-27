@@ -245,28 +245,21 @@ describe('release-lane-check CLI', () => {
 
 describe('readRemoteLane timeouts', () => {
   it('gives up on a hung ls-remote after the time limit and says so', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'polo-lane-hang-'))
-    const originalPath = process.env.PATH ?? ''
-    try {
-      // A "git" that never answers stands in for a black-holed connection.
-      writeFileSync(
-        join(dir, 'git'),
-        '#!/bin/sh\nexec sleep 20\n',
-      )
-      spawnSync('chmod', ['+x', join(dir, 'git')])
-      process.env.PATH = `${dir}${originalPath === '' ? '' : `:${originalPath}`}`
-      const started = Date.now()
-      const result = readRemoteLane('origin', RELEASE_LANE_REF, 1, 800)
-      expect(Date.now() - started).toBeLessThan(10_000)
-      expect(result.ok).toBe(false)
-      if (!result.ok) {
-        expect(result.message).toContain('读不到远端发号道')
-        expect(result.message).toContain('秒内没有返回')
-        expect(result.message).not.toContain('undefined')
-      }
-    } finally {
-      process.env.PATH = originalPath
-      rmSync(dir, { recursive: true, force: true })
+    // A truly unroutable address black-holes the TCP connection: git hangs
+    // on connect until our own spawnSync timeout kills it. (The previous
+    // approach — a fake `git` shadowed via a mutated process.env.PATH —
+    // was unreliable: under `bun test` the runtime does not honor runtime
+    // PATH mutations for executable resolution, so the REAL git ran and
+    // the test false-failed whenever the real lane ref happened to exist,
+    // e.g. while another release was in flight. 2026-12-26.)
+    const started = Date.now()
+    const result = readRemoteLane('https://10.255.255.1/polo-lane-blackhole.git', 'refs/heads/any', 1, 800)
+    expect(Date.now() - started).toBeLessThan(10_000)
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      expect(result.message).toContain('读不到远端发号道')
+      expect(result.message).toContain('秒内没有返回')
+      expect(result.message).not.toContain('undefined')
     }
   })
 })
