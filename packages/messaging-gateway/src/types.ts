@@ -9,7 +9,131 @@
 // Platform types
 // ---------------------------------------------------------------------------
 
-export type PlatformType = 'telegram' | 'whatsapp' | 'lark' | 'wechat'
+export type PlatformType = 'telegram' | 'whatsapp' | 'lark' | 'wechat' | 'wecom'
+
+// ---------------------------------------------------------------------------
+// Connector channel seam (POO-512/513 U4 — Plan §1.3 verbatim + one additive
+// copy getter; the five §1.3 members keep their exact signatures)
+// ---------------------------------------------------------------------------
+
+/**
+ * The fixed platform-side replies of the owner gate, verbatim from the
+ * connector package declarations (`ConnectorMessagingComponent.copy`).
+ * zh-Hans literals — 裁决 4「服务端固定回复只做 zh-Hans」.
+ */
+export interface ConnectorMessagingCopy {
+  strangerReply: string
+  claimAccepted: string
+  targetUnavailable: string
+  scopeInactive: string
+  /**
+   * POO-516 修复轮（ROUTE-14）: the confirmation sent when a front-desk
+   * landing releases the channel's pinned binding (pinned + 「新开一个」).
+   * Optional — absent falls back to the server-fixed zh-Hans literal.
+   */
+  unpinAck?: string
+}
+
+/**
+ * Host-supplied connector-channel knowledge. When present, the gateway runs
+ * the OWNER GATE in front of the legacy inbound chain for every platform
+ * this deps object reports as MANAGED (§1.3 裁决序):
+ *
+ *   unmanaged → legacy chain, byte-identical.
+ *   managed   → owner → pass; unclaimed + claim-code text → claim;
+ *               everything else → stranger (one fixed reply per sender per
+ *               hour; no pending record, no session, no commands).
+ *
+ * An owner message that passes the gate routes quote-first (outbound log
+ * hit → that message's session, rebinding the channel if needed), then via
+ * the channel binding; with no binding it may run slash commands, and free
+ * text goes through `resolveUnboundTarget` — a non-null session id binds the
+ * channel with `responseMode: 'final_only'` and routes there, null answers
+ * `targetUnavailable`. After EVERY accepted owner message the gateway fires
+ * `onOwnerMessageAccepted` (the PAGE-03 首条标志 source, all platforms).
+ */
+export interface ConnectorChannelDeps {
+  isManaged(workspaceId: string, platform: PlatformType): boolean
+  /** [] = the channel is not claimed by anyone yet. */
+  getOwnerIds(workspaceId: string, platform: PlatformType): Promise<string[]>
+  /** Redeems a claim code; false = wrong/expired/unknown (stranger treatment). */
+  redeemClaimCode(workspaceId: string, platform: PlatformType, senderId: string, code: string): Promise<boolean>
+  /**
+   * Resolve where an owner's UNBOUND free-text message should land.
+   * Returns a sessionId, or null (= reply targetUnavailable, create nothing).
+   */
+  resolveUnboundTarget(workspaceId: string, platform: PlatformType, msg: IncomingMessage): Promise<string | null>
+  /** Fires after an owner message passed the gate and is being routed (PAGE-03 flag source). */
+  onOwnerMessageAccepted?(workspaceId: string, platform: PlatformType, msg: IncomingMessage): void
+  /**
+   * U4-additive (NOT part of the §1.3 five): where the host exposes the
+   * package-declared fixed replies. The gateway falls back to the shared
+   * CONNECTOR_PACKAGES copy when this getter is absent or returns null, so
+   * tests without a host still speak the shipped words.
+   */
+  getMessagingCopy?(workspaceId: string, platform: PlatformType): ConnectorMessagingCopy | null
+  /**
+   * POO-495/514 V1 缝: the host's FRONT DESK. When present, the gateway may
+   * hand an owner message to the front desk BEFORE the legacy routing chain.
+   * The decision is authoritative:
+   *   - `{kind:'session'}`          — route into that session (`pin` also
+   *     writes/refreshes the binding; without `pin` no binding is written);
+   *   - `{kind:'replied'}`          — the front desk already answered on the
+   *     platform; the gateway drops the message;
+   *   - `{kind:'unavailable'}`      — the front desk declined; the gateway
+   *     answers `targetUnavailable` and creates nothing.
+   * Absent (or not installed) → the legacy chain runs byte-identical.
+   */
+  routeWithFrontDesk?(
+    workspaceId: string,
+    platform: PlatformType,
+    msg: IncomingMessage,
+    ctx: FrontDeskRouteContext,
+  ): Promise<FrontDeskRouteDecision>
+  /**
+   * POO-514 V1 缝: the source line for a session (`{项目名} › {会话标题}`,
+   * optional deep link). Used when the front desk or a host surface needs to
+   * name a session on the platform side. null = no source line available.
+   */
+  getSessionSourceLine?(
+    sessionId: string,
+    platform: PlatformType,
+  ): Promise<{ text: string; linkUrl?: string } | null>
+}
+
+/**
+ * POO-514 V1: what the gateway already knows about the sender when asking the
+ * front desk to route. Both fields are best-effort hints from the incoming
+ * message (the pinned binding of this channel, the session a quote resolves
+ * to); the front desk may ignore them.
+ */
+export interface FrontDeskRouteContext {
+  /** The channel's CURRENT binding targets this session (any pinned state). */
+  pinnedSessionId?: string
+  /** The quoted message resolved to this session via the outbound log. */
+  quotedSessionId?: string
+}
+
+/**
+ * POO-514 V1: the front desk's verdict for one inbound message. See
+ * {@link ConnectorChannelDeps.routeWithFrontDesk} for who acts on each kind.
+ */
+export type FrontDeskRouteDecision =
+  | { kind: 'session'; sessionId: string; pin?: boolean }
+  | {
+      kind: 'replied'
+      /**
+       * POO-516 修复轮（P1-1）: the session the message LANDED in. The
+       * gateway keeps a non-pinned final_only delivery binding for it —
+       * the reply-delivery route — without re-arming an inbound bypass
+       * (the front desk still sees every next message; 易错 #1 intact).
+       * When the landing differs from the channel's PINNED session the
+       * gateway releases the pin (ROUTE-14: 新开一个/换个话题 不再被钉死).
+       */
+      landedSessionId?: string
+    }
+  | { kind: 'unavailable' }
+  | { kind: 'passthrough' }
 
 // ---------------------------------------------------------------------------
 // Connector channel seam (POO-512/513 U4 — Plan §1.3 verbatim + one additive
@@ -129,6 +253,23 @@ export interface AdapterCapabilities {
   maxMessageLength: number
   markdown: 'v2' | 'whatsapp' | 'lark-post'
   webhookSupport: boolean
+  /**
+   * POO-495/514 V1: the adapter can carry a deep link inside outbound text
+   * (the source line's `linkUrl` stays clickable). Optional — every adapter
+   * that predates the field is link-less by default, so absent = false.
+   */
+  outboundLinks?: boolean
+  /**
+   * POO-552 (U2/D3): what the adapter can do with chat media. Adapters that
+   * don't declare `media` have no media surface — the gateway treats them as
+   * text-only (wechat today). `inbound` lists the attachment kinds the
+   * adapter may emit; `outboundImage`/`outboundFile` gate the send paths.
+   */
+  media?: {
+    inbound: Array<'photo' | 'document'>
+    outboundImage: boolean
+    outboundFile: boolean
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -138,6 +279,13 @@ export interface AdapterCapabilities {
 export interface IncomingMessage {
   platform: PlatformType
   channelId: string
+  /**
+   * POO-552 (U2): the platform chat kind the message arrived in — `'p2p'`
+   * (direct message) or `'group'`. Populated by adapters that know it (Lark
+   * `chat_type` today); undefined keeps the legacy "assume DM" reading.
+   * Read-side tolerant: a missing value must never change routing.
+   */
+  chatType?: 'p2p' | 'group'
   /**
    * Telegram supergroup forum topic id (`message_thread_id`). Undefined for
    * DMs, the General topic, and non-forum chats. Only Telegram populates this.
@@ -162,6 +310,14 @@ export interface IncomingMessage {
   text: string
   attachments?: IncomingAttachment[]
   replyToMessageId?: string
+  /**
+   * POO-495/514 V1: the visible text of the message being replied to, when
+   * the platform exposes it (WeCom/Feishu quote frames; Telegram/WhatsApp
+   * leave it undefined and reply via `replyToMessageId` + the outbound log).
+   * Adapters fill it best-effort — the front desk uses it to find the quoted
+   * conversation when the message id alone is not resolvable.
+   */
+  quotedText?: string
   timestamp: number
   raw: unknown
 }
@@ -343,6 +499,14 @@ export interface BindingConfig {
    * as a string).
    */
   allowedSenderIds: string[]
+  /**
+   * POO-516 修复轮（P1-1）: `'front-desk'` marks the non-pinned REPLY
+   * DELIVERY route the gateway keeps after a front-desk landing. It carries
+   * outbound fan-out only — inbound routing stays with the front desk (the
+   * owner-gate branch consults pinned bindings exclusively) and the legacy
+   * migration (存过渡绑定 unbind) must NOT sweep it.
+   */
+  routeSource?: 'front-desk'
 }
 
 export const DEFAULT_BINDING_CONFIG: BindingConfig = {
@@ -404,6 +568,21 @@ export interface ChannelBinding {
    */
   threadId?: number
   channelName?: string
+  /**
+   * POO-495/514 V1: the channel is deliberately pinned to this session from
+   * the app (menu 钉住). Read-tolerant: rows persisted before the field
+   * existed load with `pinned === undefined` (= not pinned), and only
+   * `pinned === true` counts as pinned. Absent/undefined never means pinned.
+   */
+  pinned?: boolean
+  /**
+   * POO-552 (U6/D2): the platform chat kind this binding was created in
+   * (`'p2p'` direct message or `'group'`), stamped from the inbound message
+   * that created it. Read-tolerant per Plan §6: rows persisted before the
+   * field existed (and bindings created without a message context) read as
+   * `'p2p'` — the outbound file gate refuses ONLY on an explicit 'group'.
+   */
+  chatType?: 'p2p' | 'group'
   enabled: boolean
   createdAt: number
   config: BindingConfig
@@ -567,6 +746,12 @@ export interface MessagingConfig {
       domain?: 'lark' | 'feishu'
     }
     wechat?: {
+      enabled: boolean
+    }
+    /** POO-516 V11: the wecom row exists for the runtime state table +
+     * disconnect writes; the CHANNEL itself is connector-owned (never in
+     * the built-in restore/inspection arrays). */
+    wecom?: {
       enabled: boolean
     }
   }

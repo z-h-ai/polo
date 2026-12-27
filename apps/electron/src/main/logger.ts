@@ -1,7 +1,6 @@
 import log from 'electron-log/main'
 import { appendFileSync, existsSync, mkdirSync, renameSync, rmSync, statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { homedir } from 'node:os'
 import type {
   MessagingLogContext,
   MessagingLogMeta,
@@ -9,6 +8,7 @@ import type {
 } from '@polo-ai/messaging-gateway'
 // POO-343: the production error-log mirror writes into the diagnostic log.
 import { writeDiagEvent } from '@polo-ai/shared/diagnostics'
+import { CONFIG_DIR } from '@polo-ai/shared/config/paths'
 import {
   isSensitiveKey,
   pathlessDiagSummary,
@@ -388,7 +388,8 @@ if (!isDebugMode) {
  * Kept outside the Electron-managed logs folder so messaging issues can be
  * inspected independently at a stable path across debug and production builds.
  */
-export const messagingGatewayLogPath = join(homedir(), '.polo-ai', 'logs', 'messaging-gateway.log')
+// 跟随配置目录（POO-551），未设置时仍是 ~/.polo-ai
+export const messagingGatewayLogPath = join(CONFIG_DIR, 'logs', 'messaging-gateway.log')
 const messagingGatewayBackupPath = `${messagingGatewayLogPath}.1`
 const MESSAGING_LOG_MAX_BYTES = 5 * 1024 * 1024 // 5MB
 

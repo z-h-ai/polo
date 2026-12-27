@@ -90,7 +90,7 @@ const neutralMethods = [
   'disconnectMessagingPlatform', 'dismissMessagingPendingSender', 'dismissUpdate',
   'duplicateAutomation', 'exchangeClaudeCode', 'exportResources', 'exportSessionToFile',
   'forgetMessagingPlatform', 'generateMessagingPairingCode', 'getPiProviderModels',
-  'getToolIconMappings', 'importResources', 'installUpdate', 'killShell',
+  'getToolIconConfigPath', 'getToolIconMappings', 'importResources', 'installUpdate', 'killShell',
   'listServerDirectory', 'localApps', 'markAllSessionsRead',
   'menuCopy', 'menuCut', 'menuNewWindow', 'menuPaste', 'menuRedo', 'menuSelectAll',
   'menuToggleDevTools', 'menuUndo',

@@ -1734,6 +1734,72 @@ export interface CanvasPaneApp {
   version?: number
 }
 
+// ---------------------------------------------------------------------------
+// POO-516 V2 — first-run SETUP + 首次认识 payloads (wire shapes for the
+// preferences.* / insight.* channels declared this stage). The trusted
+// account×space scope is derived MAIN-side per call (deriveTrustedScopeTriple,
+// same discipline as the connectors family) — no request names a scope.
+// ---------------------------------------------------------------------------
+
+/** insight:progress push payload (main → renderer). */
+export type FirstInsightProgressState = 'reading' | 'thinking' | 'done' | 'capped' | 'empty' | 'failed'
+
+export interface FirstInsightProgress {
+  state: FirstInsightProgressState
+  /**
+   * Which data source the progress describes (e.g. 'feishu') — present while
+   * reading/thinking, absent on terminal pushes without a single source.
+   */
+  source?: string
+}
+
+/**
+ * insight:start answer. V2 ships the channel as a PLACEHOLDER (the engine
+ * arrives with V13): it accepts and reports `started: false` with
+ * `unsupported: true` so an early renderer call degrades honestly instead of
+ * hanging.
+ */
+export interface FirstInsightStartResult {
+  started: boolean
+  unsupported?: boolean
+}
+
+export interface FirstInsightCancelResult {
+  cancelled: boolean
+}
+
+// ---------------------------------------------------------------------------
+// POO-514 V2 — messaging connector pin payloads (channels + routing land
+// this stage; the handlers arrive with V8)
+// ---------------------------------------------------------------------------
+
+/** One pinned channel row of messaging:listConnectorPins. */
+export interface MessagingConnectorPin {
+  sessionId: string
+  /** 'lark' | 'wechat' | 'wecom' — the managed platforms. */
+  platform: string
+  /** Platform-side channel display name, best-effort. */
+  channelName?: string
+  /** Epoch millis of the pin. */
+  pinnedAt: number
+}
+
+/** messaging:pinConnectorChannel request — pin the platform's channel to the session. */
+export interface MessagingPinConnectorChannelRequest {
+  sessionId: string
+  platform: string
+}
+
+/** messaging:unpinConnectorChannel request — lift the pin from this platform's channel. */
+export interface MessagingUnpinConnectorChannelRequest {
+  platform: string
+}
+
+/** messaging:listConnectorPins answer. */
+export interface MessagingConnectorPinsResult {
+  pins: MessagingConnectorPin[]
+}
+
 export interface DeepLinkNavigation {
   view?: string
   tabType?: string

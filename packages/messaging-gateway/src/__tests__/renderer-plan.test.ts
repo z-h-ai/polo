@@ -46,6 +46,7 @@ function makeAdapter(platform: PlatformType = 'telegram'): PlatformAdapter & { c
     lark: 'lark-post',
     whatsapp: 'whatsapp',
     wechat: 'whatsapp',
+    wecom: 'whatsapp',
   }
   const caps: AdapterCapabilities = {
     messageEditing: true,

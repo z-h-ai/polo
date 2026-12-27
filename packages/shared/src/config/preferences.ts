@@ -26,6 +26,35 @@ import {
   type VerifiedOrganizationContextPreference,
 } from './organization-context.ts';
 import type { DefaultProjectEntryByContext } from './default-project-entry.ts';
+import { createProductSpaceContextKey, type AccountId, type ProductSpaceId } from '../product-spaces/index.ts';
+import {
+  sanitizeFirstRunSuggestions,
+  sanitizeFrontDeskExcludedProjects,
+  sanitizeSetupEntry,
+  sanitizeUserNoteEntries,
+  shallowMergeByContext,
+  shallowMergeSetupEntry,
+  shouldShowFirstRunSetupFromEntry,
+  type FirstRunSuggestion,
+  type FirstRunSuggestionsByContext,
+  type FrontDeskExcludedProjectsByContext,
+  type InsightDismissedByContext,
+  type SetupEntryByContext,
+  type SetupEntryPreference,
+  type UserNoteEntry,
+  type UserNotesByContext,
+} from './first-run.ts';
+export type {
+  FirstRunSuggestion,
+  FirstRunSuggestionsByContext,
+  FrontDeskExcludedProjectsByContext,
+  InsightDismissedByContext,
+  SetupEntryByContext,
+  SetupEntryPreference,
+  UserNoteEntry,
+  UserNoteSource,
+  UserNotesByContext,
+} from './first-run.ts';
 import {
   AdminEntityIdSchema,
   ListOrganizationsResponseSchema,
@@ -104,6 +133,16 @@ export interface UserPreferences {
   // versioned account/product-space context key. Read/written ONLY by the
   // main process (config/default-project-entry.ts) — no renderer channel.
   defaultProjectEntry?: DefaultProjectEntryByContext;
+  // POO-516 V2: first-run SETUP + 首次认识 state, isolated by the versioned
+  // account/product-space context key (键=createProductSpaceContextKey).
+  // All five keys are OPTIONAL and shallow-merge in updatePreferences — a
+  // write carrying one key never disturbs the others, and pre-POO-516
+  // preferences files (no keys at all) keep reading unchanged.
+  notesByContext?: UserNotesByContext;
+  insightDismissed?: InsightDismissedByContext;
+  setupEntry?: SetupEntryByContext;
+  firstRunSuggestions?: FirstRunSuggestionsByContext;
+  frontDeskExcludedProjects?: FrontDeskExcludedProjectsByContext;
   // Whether to include Co-Authored-By trailer on git commits (default: true)
   includeCoAuthoredBy?: boolean;
   // When the preferences were last updated
@@ -161,6 +200,25 @@ export function updatePreferences(updates: Partial<UserPreferences>): UserPrefer
     diffViewer: updates.diffViewer
       ? { ...current.diffViewer, ...updates.diffViewer }
       : current.diffViewer,
+    // POO-516 V2: the first-run keys shallow-merge (per context key REPLACE,
+    // every untouched context key survives). Absent on the write = keep the
+    // stored value; `notes` above keeps its replace-whole-segment semantics
+    // (不变项).
+    notesByContext: updates.notesByContext
+      ? shallowMergeByContext(current.notesByContext, updates.notesByContext)
+      : current.notesByContext,
+    insightDismissed: updates.insightDismissed
+      ? shallowMergeByContext(current.insightDismissed, updates.insightDismissed)
+      : current.insightDismissed,
+    setupEntry: updates.setupEntry
+      ? shallowMergeByContext(current.setupEntry, updates.setupEntry)
+      : current.setupEntry,
+    firstRunSuggestions: updates.firstRunSuggestions
+      ? shallowMergeByContext(current.firstRunSuggestions, updates.firstRunSuggestions)
+      : current.firstRunSuggestions,
+    frontDeskExcludedProjects: updates.frontDeskExcludedProjects
+      ? shallowMergeByContext(current.frontDeskExcludedProjects, updates.frontDeskExcludedProjects)
+      : current.frontDeskExcludedProjects,
   };
   savePreferences(updated);
   return updated;
@@ -221,6 +279,190 @@ export function setHomeQuickAccess(
       ...(current.homeQuickAccess ?? {}),
       [contextKey]: sanitized,
     },
+  });
+  return sanitized;
+}
+
+// ---------------------------------------------------------------------------
+// POO-516 V2 — first-run SETUP + 首次认识 preference IO. Keys are the
+// versioned account/product-space context key; every write sanitizes and
+// only ever touches its own key (the rest of the file round-trips).
+// ---------------------------------------------------------------------------
+
+function assertFirstRunContextKey(contextKey: string): void {
+  if (!contextKey || contextKey.length === 0 || contextKey.length > 4096) {
+    throw new Error('First-run context is invalid');
+  }
+}
+
+export function getUserNoteEntries(contextKey: string): UserNoteEntry[] {
+  if (!contextKey) return [];
+  return sanitizeUserNoteEntries(loadPreferences().notesByContext?.[contextKey] ?? []);
+}
+
+/** Insert-or-update ONE note (upsert by id). Returns the sanitized list. */
+export function upsertUserNoteEntry(contextKey: string, entry: UserNoteEntry): UserNoteEntry[] {
+  assertFirstRunContextKey(contextKey);
+  const sanitized = sanitizeUserNoteEntryInput(entry);
+  const current = getUserNoteEntries(contextKey);
+  const others = current.filter(row => row.id !== sanitized.id);
+  const next = [...others, sanitized].sort((left, right) => right.updatedAt - left.updatedAt);
+  savePreferences({
+    ...loadPreferences(),
+    notesByContext: shallowMergeByContext(loadPreferences().notesByContext, {
+      [contextKey]: next,
+    }),
+  });
+  return next;
+}
+
+/**
+ * R2 (repro c) — remove ONE note by id WITHOUT the 删掉不补 ledger. This is
+ * the ENGINE's replacement primitive: a stale insight entry superseded by a
+ * new run is not a USER deletion — recording it would make the engine treat
+ * its own past output as「user-deleted, never re-add」forever. Only the RPC
+ * `deleteUserNoteEntry` (a human pressing delete) writes the ledger.
+ */
+export function removeUserNoteEntryNoLedger(contextKey: string, id: string): UserNoteEntry[] {
+  assertFirstRunContextKey(contextKey);
+  const next = getUserNoteEntries(contextKey).filter(row => row.id !== id);
+  savePreferences({
+    ...loadPreferences(),
+    notesByContext: shallowMergeByContext(loadPreferences().notesByContext, {
+      [contextKey]: next,
+    }),
+  });
+  return next;
+}
+
+/** Delete ONE note by id (SETUP-08 删掉不补). Returns the remaining list. */
+export function deleteUserNoteEntry(contextKey: string, id: string): UserNoteEntry[] {
+  assertFirstRunContextKey(contextKey);
+  const current = getUserNoteEntries(contextKey);
+  const deleted = current.find(row => row.id === id);
+  const next = current.filter(row => row.id !== id);
+  const updates: Partial<UserPreferences> = {
+    notesByContext: shallowMergeByContext(loadPreferences().notesByContext, {
+      [contextKey]: next,
+    }),
+  };
+  // POO-516 V14 (删除 ledger): insight-sourced deletions are recorded so
+  // the engine never re-adds them on a future run.
+  if (deleted?.source === 'insight') {
+    const ledger = loadPreferences().insightDismissed?.[contextKey] ?? [];
+    updates.insightDismissed = shallowMergeByContext(loadPreferences().insightDismissed, {
+      [contextKey]: [...new Set([...ledger, id])],
+    });
+  }
+  savePreferences({ ...loadPreferences(), ...updates });
+  return next;
+}
+
+function sanitizeUserNoteEntryInput(entry: UserNoteEntry): UserNoteEntry {
+  const sanitized = sanitizeUserNoteEntries([entry]);
+  if (sanitized.length === 0) {
+    throw new Error('User note entry is invalid');
+  }
+  return sanitized[0]!;
+}
+
+export function dismissInsight(contextKey: string, deletedIds?: string[]): void {
+  assertFirstRunContextKey(contextKey);
+  const current = loadPreferences().insightDismissed?.[contextKey] ?? [];
+  const merged = [...new Set([...current, ...(deletedIds ?? [])])];
+  savePreferences({
+    ...loadPreferences(),
+    insightDismissed: shallowMergeByContext(loadPreferences().insightDismissed, {
+      [contextKey]: merged,
+    }),
+  });
+}
+
+/** POO-516 V14 (删除 ledger): the deleted insight-sourced note ids. */
+export function getDismissedInsightIds(contextKey: string): string[] {
+  if (!contextKey) return [];
+  const value = loadPreferences().insightDismissed?.[contextKey];
+  return Array.isArray(value) ? value : [];
+}
+
+export function getSetupEntry(contextKey: string): SetupEntryPreference {
+  if (!contextKey) return {};
+  return sanitizeSetupEntry(loadPreferences().setupEntry?.[contextKey]);
+}
+
+/**
+ * Shallow-merge the SETUP entry markers for one space (SETUP-12 惰性回填:
+ * a `connectedOnceAt` backfill keeps an existing `dismissedAt`).
+ */
+export function updateSetupEntry(contextKey: string, patch: SetupEntryPreference): SetupEntryPreference {
+  assertFirstRunContextKey(contextKey);
+  const next = shallowMergeSetupEntry(getSetupEntry(contextKey), sanitizeSetupEntry(patch));
+  savePreferences({
+    ...loadPreferences(),
+    setupEntry: shallowMergeByContext(loadPreferences().setupEntry, {
+      [contextKey]: next,
+    }),
+  });
+  return next;
+}
+
+/** SETUP-01/05/06/12 — whether the SETUP 小窗 should open for this space. */
+export function shouldShowFirstRunSetup(contextKey: string): boolean {
+  if (!contextKey) return false;
+  return shouldShowFirstRunSetupFromEntry(getSetupEntry(contextKey));
+}
+
+/** SETUP-05: the skip/×/outside-click exit — never auto-open again. */
+export function dismissFirstRunSetup(contextKey: string): SetupEntryPreference {
+  return updateSetupEntry(contextKey, { dismissedAt: Date.now() });
+}
+
+export function getFirstRunSuggestions(contextKey: string): FirstRunSuggestion[] {
+  if (!contextKey) return [];
+  return sanitizeFirstRunSuggestions(loadPreferences().firstRunSuggestions?.[contextKey] ?? []);
+}
+
+export function setFirstRunSuggestions(
+  contextKey: string,
+  suggestions: readonly FirstRunSuggestion[],
+): FirstRunSuggestion[] {
+  assertFirstRunContextKey(contextKey);
+  const sanitized = sanitizeFirstRunSuggestions([...suggestions]);
+  savePreferences({
+    ...loadPreferences(),
+    firstRunSuggestions: shallowMergeByContext(loadPreferences().firstRunSuggestions, {
+      [contextKey]: sanitized,
+    }),
+  });
+  return sanitized;
+}
+
+/** One suggestion dismissed → it never comes back (it is removed, not flagged). */
+export function dismissFirstRunSuggestion(contextKey: string, id: string): FirstRunSuggestion[] {
+  assertFirstRunContextKey(contextKey);
+  const next = getFirstRunSuggestions(contextKey).filter(row => row.id !== id);
+  savePreferences({
+    ...loadPreferences(),
+    firstRunSuggestions: shallowMergeByContext(loadPreferences().firstRunSuggestions, {
+      [contextKey]: next,
+    }),
+  });
+  return next;
+}
+
+export function getFrontDeskExcludedProjects(contextKey: string): string[] {
+  if (!contextKey) return [];
+  return sanitizeFrontDeskExcludedProjects(loadPreferences().frontDeskExcludedProjects?.[contextKey] ?? []);
+}
+
+export function setFrontDeskExcludedProjects(contextKey: string, projectIds: readonly string[]): string[] {
+  assertFirstRunContextKey(contextKey);
+  const sanitized = sanitizeFrontDeskExcludedProjects([...projectIds]);
+  savePreferences({
+    ...loadPreferences(),
+    frontDeskExcludedProjects: shallowMergeByContext(loadPreferences().frontDeskExcludedProjects, {
+      [contextKey]: sanitized,
+    }),
   });
   return sanitized;
 }
@@ -605,12 +847,46 @@ export function resolvePromptIdentityName(
 }
 
 /**
+ * POO-516 V15: the versioned space-notes key for a session's scope, or
+ * undefined when the caller cannot name the current space (personal/no
+ * space/legacy context). The injection chain passes this so the prompt sees
+ * only the CURRENT space's entries — 拿不到 = 不传 = the output stays
+ * byte-identical to the pre-POO-516 shape.
+ */
+export function resolveNotesScopeKey(
+  session?: { accountId?: string; productSpaceId?: string } | null,
+): string | undefined {
+  if (!session?.accountId || !session?.productSpaceId) return undefined;
+  return createProductSpaceContextKey(session.accountId as AccountId, session.productSpaceId as ProductSpaceId);
+}
+
+/** The injected 对这个空间的了解 section — entries capped, newest first. */
+const MAX_NOTES_INJECTION_ENTRIES = 50;
+const MAX_NOTES_INJECTION_CHARS = 4000;
+
+function buildSpaceNotesSection(entries: UserNoteEntry[]): string | null {
+  if (entries.length === 0) return null;
+  const ordered = [...entries].sort((left, right) => right.updatedAt - left.updatedAt);
+  const texts: string[] = [];
+  let used = 0;
+  for (const entry of ordered) {
+    if (texts.length >= MAX_NOTES_INJECTION_ENTRIES || used + entry.text.length > MAX_NOTES_INJECTION_CHARS) break;
+    texts.push(`- ${entry.text}`);
+    used += entry.text.length;
+  }
+  if (texts.length === 0) return null;
+  return ['### Notes about this space', ...texts].join('\n');
+}
+
+/**
  * Format preferences for inclusion in system prompt. `identityName` is the
  * resolved current-space name (see the reader seam above); when absent the
  * Name line is omitted entirely — the model never addresses the user by a
- * name the account does not have.
+ * name the account does not have. POO-516 V15: `notesScopeKey` selects the
+ * CURRENT space's 了解 entries for injection; when absent (or no entries)
+ * the output is byte-identical to the pre-POO-516 shape (测试钉死字节对比).
  */
-export function formatPreferencesForPrompt(options?: { identityName?: string | null }): string {
+export function formatPreferencesForPrompt(options?: { identityName?: string | null; notesScopeKey?: string }): string {
   const prefs = loadPreferences();
 
   // Derive language from the app's i18n setting (Appearance > Language).
@@ -626,8 +902,11 @@ export function formatPreferencesForPrompt(options?: { identityName?: string | n
   // in the prompt for relative times ("tomorrow", "next Monday") to resolve.
   // An explicit timezone always wins; otherwise the system timezone is used;
   // only when there is neither is there any reason to emit the block at all.
+  const spaceNotesSection = options?.notesScopeKey
+    ? buildSpaceNotesSection((prefs.notesByContext?.[options.notesScopeKey] ?? []) as UserNoteEntry[])
+    : null;
   const hasExplicitPreferences = Boolean(
-    identityName || prefs.timezone || prefs.location || prefs.notes,
+    identityName || prefs.timezone || prefs.location || prefs.notes || spaceNotesSection,
   );
   const systemTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   if (!hasExplicitPreferences && !systemTimezone) {
@@ -660,6 +939,10 @@ export function formatPreferencesForPrompt(options?: { identityName?: string | n
 
   if (prefs.notes) {
     lines.push('', '### Notes about this user', prefs.notes);
+  }
+
+  if (spaceNotesSection) {
+    lines.push('', spaceNotesSection);
   }
 
   lines.push('');

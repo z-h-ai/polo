@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "repo": "polo",
-  "updated": "2026-12-24",
+  "updated": "2026-12-26",
   "environments": {
     "note": "客户端不直连固定地址：服务端地址来自隔离配置目录里 config.json 的 adminUrl，由启动命令的 --admin-url 写入",
     "staging_admin_url": "https://staging.admin.z-h-ai.com/"

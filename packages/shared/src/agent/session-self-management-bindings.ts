@@ -148,6 +148,18 @@ export function attachSessionSelfManagementBindings(
     enumerable: true,
   });
 
+  // POO-552 (U6): the send_chat_file entry — direct pass-through with NO
+  // sid-defaulting wrapper: the callback is ALREADY bound to this session
+  // (the SessionManager registered it per managed session and never
+  // accepts a session id), so the tool structurally cannot aim elsewhere.
+  Object.defineProperty(context, 'sendChatFile', {
+    get() {
+      return getSessionScopedToolCallbacks(sessionId)?.sendChatFileFn;
+    },
+    configurable: true,
+    enumerable: true,
+  });
+
   // getSessionInfo needs wrapping to default sid → sessionId
   Object.defineProperty(context, 'getSessionInfo', {
     get() {

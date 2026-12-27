@@ -29,6 +29,8 @@ export interface SidebarContextMenuConfig {
   statusId?: string
   /** Label ID — when set, this is an individual label (enables Delete Label) */
   labelId?: string
+  /** POO-514 V4 (ROUTE-13): protected SOURCE preset — menu hides 删除/改名. */
+  labelProtectedSource?: boolean
   /** Handler for "Configure Statuses" action - for allSessions/status/flagged types */
   onConfigureStatuses?: () => void
   /** Handler for "Mark All Read" action - for allSessions type */
@@ -263,6 +265,7 @@ export function LeftSidebar({ links, isCollapsed, userMenu, getItemProps, focuse
                         type={link.contextMenu.type}
                         statusId={link.contextMenu.statusId}
                         labelId={link.contextMenu.labelId}
+                        labelProtectedSource={link.contextMenu.labelProtectedSource}
                         onConfigureStatuses={link.contextMenu.onConfigureStatuses}
                         onMarkAllRead={link.contextMenu.onMarkAllRead}
                         onConfigureLabels={link.contextMenu.onConfigureLabels}
@@ -557,6 +560,7 @@ function SortableStatusList({ items, onReorder, getItemProps, focusedItemId, tra
                         type={item.contextMenu.type}
                         statusId={item.contextMenu.statusId}
                         labelId={item.contextMenu.labelId}
+                        labelProtectedSource={item.contextMenu.labelProtectedSource}
                         onConfigureStatuses={item.contextMenu.onConfigureStatuses}
                         onMarkAllRead={item.contextMenu.onMarkAllRead}
                         onConfigureLabels={item.contextMenu.onConfigureLabels}

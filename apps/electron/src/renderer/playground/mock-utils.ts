@@ -48,6 +48,7 @@ interface MessagingMockState {
   runtime: {
     telegram: MessagingPlatformRuntimeInfo
     whatsapp: MessagingPlatformRuntimeInfo
+    wecom: MessagingPlatformRuntimeInfo
   }
   bindings: MessagingBinding[]
   /** Workspace-level allow-list state per platform (Phase 1 mock surface). */
@@ -57,7 +58,7 @@ interface MessagingMockState {
   waEventListeners: Set<WhatsAppEventListener>
 }
 
-function defaultRuntime(platform: 'telegram' | 'whatsapp'): MessagingPlatformRuntimeInfo {
+function defaultRuntime(platform: 'telegram' | 'whatsapp' | 'wecom'): MessagingPlatformRuntimeInfo {
   return {
     platform,
     configured: false,
@@ -75,6 +76,7 @@ const messagingMockState: MessagingMockState = {
   runtime: {
     telegram: defaultRuntime('telegram'),
     whatsapp: defaultRuntime('whatsapp'),
+    wecom: defaultRuntime('wecom'),
   },
   bindings: [],
   allowList: {
@@ -414,6 +416,7 @@ export const mockElectronAPI = {
       runtime: {
         telegram: messagingMockState.runtime.telegram,
         whatsapp: messagingMockState.runtime.whatsapp,
+        wecom: messagingMockState.runtime.wecom,
       },
     }
   },

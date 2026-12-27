@@ -13,6 +13,7 @@
  */
 
 import { existsSync, readdirSync, rmSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { RPC_CHANNELS } from '@polo-ai/shared/protocol'
 import type { PushTarget } from '@polo-ai/shared/protocol'
@@ -23,6 +24,12 @@ import type {
   MessagingBindingInfo,
   MessagingConfigInfo,
 } from '@polo-ai/server-core/handlers'
+import type {
+  ChatFileSendErrorCode,
+  ChatFileSendRequest,
+  ChatFileSendResult,
+} from '@polo-ai/session-tools-core'
+import { getPlatformAttachmentLimits } from '@polo-ai/shared/utils'
 
 import { MessagingGateway } from './gateway'
 import { ConfigStore } from './config-store'
@@ -31,6 +38,7 @@ import { TelegramAdapter } from './adapters/telegram/index'
 import { WhatsAppAdapter, type WhatsAppEvent } from './adapters/whatsapp/index'
 import { WeChatAdapter, type WeChatEvent } from './adapters/wechat/index'
 import { LarkAdapter, parseLarkCredentials, type LarkCredentials } from './adapters/lark/index'
+import { PlatformAttachmentError } from './adapters/lark/attachment-errors'
 import { TopicRegistry } from './topic-registry'
 import type { SessionEvent } from './renderer'
 import type { EventSinkFn } from './event-fanout'
@@ -338,6 +346,30 @@ export class MessagingGatewayRegistry implements IMessagingGatewayRegistry {
     await adapter.initialize({})
     state.gateway.registerExternalAdapter(adapter)
     await state.gateway.start()
+    // POO-516 修复轮（P1-7）: the runtime STATE TABLE must reflect the
+    // external channel too — useMessagingConnect reads
+    // cfg.runtime[platform].connected for the card/menu; a register without
+    // this write leaves connected:false while the channel is live (the
+    // 「还没有连接…」 toast on a connected wecom/lark card, pin unreachable).
+    this.setPlatformRuntime(workspaceId, state, adapter.platform, {
+      connected: adapter.isConnected(),
+      state: adapter.isConnected() ? 'connected' : 'disconnected',
+      lastError: undefined,
+    })
+  }
+
+  /**
+   * POO-514 V7: the adapter accessor for the connector-channel host — the
+   * front desk's 'replied' decisions are delivered BY THE CONTROLLER (the
+   * host deps) through the platform's own adapter; the front desk never
+   * touches adapters itself (易错六处 #3).
+   */
+  getBindingStore(workspaceId: string): import('./binding-store').BindingStore | undefined {
+    return this.workspaces.get(workspaceId)?.gateway.getBindingStore()
+  }
+
+  getAdapterFor(workspaceId: string, platform: PlatformType): PlatformAdapter | undefined {
+    return this.workspaces.get(workspaceId)?.gateway.getAdapter(platform)
   }
 
   /** Remove the platform's EXTERNAL adapter (U7 断开: stop the bridged channel). */
@@ -345,6 +377,12 @@ export class MessagingGatewayRegistry implements IMessagingGatewayRegistry {
     const state = this.workspaces.get(workspaceId)
     if (!state) return
     await state.gateway.unregisterAdapter(platform)
+    // POO-516 修复轮（P1-7）: mirror the unregister into the runtime table —
+    // the card must read 断开 the moment the channel adapter is gone.
+    this.setPlatformRuntime(workspaceId, state, platform, {
+      connected: false,
+      state: 'disconnected',
+    })
   }
 
   async stopAll(): Promise<void> {
@@ -372,6 +410,7 @@ export class MessagingGatewayRegistry implements IMessagingGatewayRegistry {
         whatsapp: cloneRuntime(state.runtime.whatsapp),
         lark: cloneRuntime(state.runtime.lark),
         wechat: cloneRuntime(state.runtime.wechat),
+        wecom: cloneRuntime(state.runtime.wecom),
       },
     }
   }
@@ -1397,6 +1436,12 @@ export class MessagingGatewayRegistry implements IMessagingGatewayRegistry {
         whatsapp: createRuntime('whatsapp', isPlatformConfigured(cfg, 'whatsapp')),
         lark: createRuntime('lark', isPlatformConfigured(cfg, 'lark')),
         wechat: createRuntime('wechat', isPlatformConfigured(cfg, 'wechat')),
+        // POO-516 V11: the wecom runtime state row exists (the connected
+        // card + platform status read it), but wecom deliberately STAYS OUT
+        // of the built-in restore (:176) and inspection (:432) arrays — the
+        // bridged adapter is lifecycle-owned by the wecom channel
+        // orchestrator; the inspection would unregister it.
+        wecom: createRuntime('wecom', false),
       },
     }
     this.workspaces.set(workspaceId, state)
@@ -1863,6 +1908,183 @@ export class MessagingGatewayRegistry implements IMessagingGatewayRegistry {
     this.emitBindingChanged(workspaceId)
   }
 
+  /**
+   * POO-552 (U6/D2): send ONE file to the session's own messaging binding
+   * (the send_chat_file tool's outbound leg). The caller validated the path
+   * and hands the verified realpath + size — every CHANNEL judgment lives
+   * here: target selection (单绑定直发 / 多绑定发最近入站 / 无从判断返回
+   * 列表), the refusals (open 绑定 / 群聊 / 未连接 / 无媒体能力), the
+   * platform outbound size pre-check (a chat_file_too_large answer means
+   * the bytes were never read and the SDK never called), then the adapter
+   * send with SDK error mapping onto the closed chat_file_* vocabulary.
+   * Never throws — every outcome is a ChatFileSendResult.
+   */
+  async sendChatFileToSession(
+    workspaceId: string,
+    sessionId: string,
+    input: ChatFileSendRequest,
+  ): Promise<ChatFileSendResult> {
+    const state = this.workspaces.get(workspaceId)
+    if (!state) {
+      return { ok: false, code: 'chat_file_unavailable', detail: 'messaging not initialised' }
+    }
+    const gateway = state.gateway
+    const bindings = gateway.getBindingStore().findBySession(sessionId)
+    if (bindings.length === 0) {
+      return { ok: false, code: 'chat_file_unavailable', detail: 'no bound channel' }
+    }
+
+    const withAdapters = bindings.map((binding) => ({
+      binding,
+      adapter: gateway.getAdapter(binding.platform),
+    }))
+    const connected = withAdapters.filter(
+      (entry): entry is { binding: ChannelBinding; adapter: PlatformAdapter } =>
+        entry.adapter?.isConnected() === true,
+    )
+    if (connected.length === 0) {
+      return {
+        ok: false,
+        code: 'chat_file_adapter_offline',
+        detail: bindings.map((b) => b.platform).join(', '),
+      }
+    }
+    const media = connected.filter(
+      (entry): entry is { binding: ChannelBinding; adapter: PlatformAdapter } =>
+        entry.adapter.capabilities.media?.outboundFile === true,
+    )
+    if (media.length === 0) {
+      return { ok: false, code: 'chat_file_unavailable', detail: 'no outbound-file capability' }
+    }
+
+    // 公开频道拒发（裁决 3）: an open binding never carries outbound files.
+    const nonOpen = media.filter((entry) => entry.binding.config?.accessMode !== 'open')
+    if (nonOpen.length === 0) {
+      return { ok: false, code: 'chat_file_refused_open_channel' }
+    }
+    // 群聊拒发: read-tolerant chatType (absent → 'p2p' per Plan §6) — only
+    // an explicit 'group' refuses.
+    const dm = nonOpen.filter((entry) => (entry.binding.chatType ?? 'p2p') !== 'group')
+    if (dm.length === 0) {
+      return { ok: false, code: 'chat_file_refused_group' }
+    }
+
+    // Target selection: single candidate → it; several → the channel this
+    // session last received a message from; undecidable → the candidate
+    // list (the model relays it verbatim).
+    let target: { binding: ChannelBinding; adapter: PlatformAdapter }
+    if (dm.length === 1) {
+      target = dm[0]!
+    } else {
+      const last = gateway.lastInboundTargetFor(sessionId)
+      const matched = last
+        ? dm.find((entry) =>
+            entry.binding.platform === last.platform
+            && entry.binding.channelId === last.channelId
+            && (entry.binding.threadId ?? undefined) === (last.threadId ?? undefined))
+        : undefined
+      if (!matched) {
+        const list = dm
+          .map((entry) => {
+            const label = entry.binding.channelName || entry.binding.channelId
+            const channel = entry.binding.threadId !== undefined
+              ? `${label} › Topic #${entry.binding.threadId}`
+              : label
+            return `${entry.binding.platform}: ${channel}`
+          })
+          .join('; ')
+        return { ok: false, code: 'chat_file_ambiguous_channel', detail: list }
+      }
+      target = matched
+    }
+
+    // Outbound size pre-check (U0 table) — BEFORE reading any bytes.
+    const limits = getPlatformAttachmentLimits(target.binding.platform)
+    if (limits?.outboundFileBytes != null && input.size > limits.outboundFileBytes) {
+      return {
+        ok: false,
+        code: 'chat_file_too_large',
+        detail: `${target.binding.platform} limit ${limits.outboundFileBytes} bytes`,
+      }
+    }
+
+    // Read the VERIFIED realpath (the caller already ran the boundary +
+    // O_NOFOLLOW judgment) and send.
+    let bytes: Buffer
+    try {
+      bytes = await readFile(input.realPath)
+    } catch (err) {
+      this.log.warn('send_chat_file read failed after validation', {
+        event: 'chat_file_read_failed',
+        workspaceId,
+        sessionId,
+        error: err,
+      })
+      return { ok: false, code: 'chat_file_send_failed', detail: 'read failed' }
+    }
+
+    try {
+      const sent = await target.adapter.sendFile(
+        target.binding.channelId,
+        bytes,
+        input.name,
+        input.caption,
+        { ...(target.binding.threadId !== undefined ? { threadId: target.binding.threadId } : {}) },
+      )
+      this.log.info('chat file sent', {
+        event: 'chat_file_sent',
+        workspaceId,
+        sessionId,
+        platform: target.binding.platform,
+        channelId: target.binding.channelId,
+        name: input.name,
+        size: input.size,
+        messageId: sent.messageId,
+      })
+      return { ok: true, platform: target.binding.platform, name: input.name, messageId: sent.messageId }
+    } catch (err) {
+      const mapped = err instanceof PlatformAttachmentError
+        ? err
+        : mapOutboundSendError(err, target.binding.platform)
+      this.log.warn('chat file send rejected', {
+        event: 'chat_file_send_rejected',
+        workspaceId,
+        sessionId,
+        platform: target.binding.platform,
+        code: mapped.code,
+      })
+      const code: ChatFileSendErrorCode = mapped.code === 'too_large'
+        ? 'chat_file_too_large'
+        : mapped.code === 'unsupported_type'
+          ? 'chat_file_unsupported_type'
+          : mapped.code === 'not_connected'
+            ? 'chat_file_adapter_offline'
+            : 'chat_file_platform_rejected'
+      return { ok: false, code, detail: mapped.message }
+    }
+  }
+
+  /**
+   * POO-552 (U6/D2): the send_chat_file VISIBILITY probe — the workspace's
+   * gateway runs and the session carries an enabled binding whose adapter
+   * is connected with an outbound-file media capability. Drives the
+   * per-turn allowChatFileSend verdict (断开下回合消失).
+   */
+  hasMediaCapableBinding(workspaceId: string, sessionId: string): boolean {
+    const state = this.workspaces.get(workspaceId)
+    if (!state) return false
+    const gateway = state.gateway
+    for (const binding of gateway.getBindingStore().findBySession(sessionId)) {
+      const adapter = gateway.getAdapter(binding.platform)
+      if (!adapter) continue
+      if (!binding.enabled) continue
+      if (!adapter.isConnected()) continue
+      if (adapter.capabilities.media?.outboundFile !== true) continue
+      return true
+    }
+    return false
+  }
+
   private emitPlatformStatus(
     workspaceId: string,
     platform: PlatformType,
@@ -1900,6 +2122,24 @@ export class MessagingGatewayRegistry implements IMessagingGatewayRegistry {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/**
+ * POO-552 (U6): best-effort mapping of a raw adapter/SDK send error onto
+ * the closed PlatformAttachmentError vocabulary — same keyword judgement
+ * discipline as the Lark mapper (U2), but platform-neutral so a Telegram /
+ * WhatsApp failure never reports "Lark rejected...". Adapters that already
+ * throw PlatformAttachmentError (lark) bypass this entirely.
+ */
+function mapOutboundSendError(error: unknown, platform: string): PlatformAttachmentError {
+  const text = error instanceof Error ? `${error.message}` : String(error ?? '')
+  if (/(size|limit|too large|exceed|超限|大小|413)/i.test(text)) {
+    return new PlatformAttachmentError('too_large', platform, `${platform} rejected the upload as too large`)
+  }
+  if (/(format|type|ext|unsupported|格式|类型)/i.test(text)) {
+    return new PlatformAttachmentError('unsupported_type', platform, `${platform} rejected the upload format`)
+  }
+  return new PlatformAttachmentError('platform_rejected', platform, `${platform} rejected the media upload`)
+}
 
 function toBindingInfo(b: ChannelBinding): MessagingBindingInfo {
   return {
@@ -1954,8 +2194,10 @@ function toWechatUiEvent(event: WeChatEvent): WechatUiBroadcastEvent {
   }
 }
 
-function isKnownPlatform(p: string): p is PlatformType {
-  return p === 'telegram' || p === 'whatsapp' || p === 'lark' || p === 'wechat'
+/** POO-516 V11: exported — the wecom platform's knownness is pinned by tests
+ * and consumed by the orchestrator-facing surfaces. */
+export function isKnownPlatform(p: string): p is PlatformType {
+  return p === 'telegram' || p === 'whatsapp' || p === 'lark' || p === 'wechat' || p === 'wecom'
 }
 
 function capitalize(value: string): string {

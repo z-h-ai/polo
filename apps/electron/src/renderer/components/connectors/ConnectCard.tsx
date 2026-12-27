@@ -74,6 +74,13 @@ interface ConnectCardProps {
    * a robot can open the credentials modal through this instead.
    */
   onOpenManualEntry?: () => void
+  /**
+   * POO-516 V12 (SETUP-02): 'market' (default) = the market tab card,
+   * byte-identical to the pre-V12 render; 'setup' = the first-run window's
+   * card — 未连「连接」文字胶囊 / 连接中「正在连接」+取消 / 已连恒绿胶囊，
+   * and the claim-code seat, manual entry and first-message hint are hidden.
+   */
+  variant?: 'market' | 'setup'
 }
 
 /**
@@ -120,8 +127,9 @@ function useClaimCode(connectorId: ConnectorId, enabled: boolean, rowVersion: un
   return code
 }
 
-export function ConnectCard({ pkg, instance, instancesVersion, onConnect, onDisconnect, onDisconnectRequest, onOpenManualEntry }: ConnectCardProps) {
+export function ConnectCard({ pkg, instance, instancesVersion, onConnect, onDisconnect, onDisconnectRequest, onOpenManualEntry, variant = 'market' }: ConnectCardProps) {
   const { t } = useTranslation()
+  const isSetup = variant === 'setup'
   const status = instance?.status === 'connecting' || instance?.status === 'connected' ? instance.status : 'idle'
   const brand = BRAND_TILES[pkg.id]
   // POO-486 U3 审批卡住态: the DingTalk device-code flow is parked on the
@@ -135,13 +143,13 @@ export function ConnectCard({ pkg, instance, instancesVersion, onConnect, onDisc
   // POO-512 U2 (企微/微信首条提示): package-declared hint + no accepted
   // first inbound message yet → the one-liner temporarily becomes the hint.
   const messaging = pkg.components.messaging
-  const showFirstMessageHint = status === 'connected'
+  const showFirstMessageHint = !isSetup && status === 'connected'
     && messaging?.firstMessageHint === true
     && !instance?.messaging?.firstInboundAt
 
   // POO-512 U2 (认主码位): connected + messaging package + owner not yet
   // known → offer the claim code (hidden whenever the code is unavailable).
-  const showClaimCodeSeat = status === 'connected' && messaging !== undefined && instance?.owner === undefined
+  const showClaimCodeSeat = !isSetup && status === 'connected' && messaging !== undefined && instance?.owner === undefined
   const claimCode = useClaimCode(pkg.id, showClaimCodeSeat, instancesVersion)
 
   const handleCopyAdminPending = async (): Promise<void> => {
@@ -187,7 +195,17 @@ export function ConnectCard({ pkg, instance, instancesVersion, onConnect, onDisc
         )}
       </div>
 
-      {status === 'idle' && (
+      {status === 'idle' && isSetup && (
+        <button
+          type="button"
+          data-testid={`connector-setup-connect-${pkg.id}`}
+          className="flex flex-none items-center self-center rounded-full border border-border bg-transparent px-[12px] py-[4px] text-[12px] font-medium leading-[1.4] text-foreground outline-none transition-colors duration-150 hover:border-accent hover:text-accent focus-visible:outline-[3px] focus-visible:outline-[color-mix(in_srgb,var(--accent)_24%,transparent)] focus-visible:outline-offset-[2px]"
+          onClick={onConnect}
+        >
+          {t('home.setup.state.connect')}
+        </button>
+      )}
+      {status === 'idle' && !isSetup && (
         <span className="flex flex-none items-center gap-[8px] self-center">
           {onOpenManualEntry && (
             <button
@@ -211,14 +229,15 @@ export function ConnectCard({ pkg, instance, instancesVersion, onConnect, onDisc
       {status === 'connecting' && !adminPending && (
         <span className="flex flex-none items-center gap-[6px] self-center text-[12px] text-muted-foreground">
           <Spinner className="text-[14px]" />
-          {t('common.connecting')}
+          {isSetup ? t('home.setup.state.connecting') : t('common.connecting')}
           {/* POO-486 真机打磨（Today 的重开机制）: the auth window may be
               closed by accident mid-flow — for the auth-window connectors a
               second connect click re-opens the SAME authorization page (the
               handler detects the live session and navigates the window; no
               error, no new session). wecom/wechat use in-app modals instead,
-              so the affordance is only for the two window-based flows. */}
-          {(brand === 'feishu' || brand === 'dingtalk') && (
+              so the affordance is only for the two window-based flows.
+              POO-516 V12: the setup card hides the reopen affordance. */}
+          {!isSetup && (brand === 'feishu' || brand === 'dingtalk') && (
             <button
               type="button"
               className="grid size-[24px] place-items-center rounded-md border border-border bg-transparent text-muted-foreground outline-none transition-colors duration-150 hover:border-accent hover:text-accent focus-visible:outline-[3px] focus-visible:outline-[color-mix(in_srgb,var(--accent)_24%,transparent)] focus-visible:outline-offset-[2px]"
@@ -258,7 +277,16 @@ export function ConnectCard({ pkg, instance, instancesVersion, onConnect, onDisc
           </button>
         </span>
       )}
-      {status === 'connected' && (
+      {status === 'connected' && isSetup && (
+        <span
+          data-testid={`connector-status-badge-${pkg.id}`}
+          className="flex flex-none items-center gap-[4px] self-center rounded-full bg-success/10 px-[8px] py-[3px] text-[11px] font-medium leading-[1.4] text-success"
+        >
+          <Check className="size-[12px]" strokeWidth={2.5} />
+          {t('connector.status.connected')}
+        </span>
+      )}
+      {status === 'connected' && !isSetup && (
         <span className="grid flex-none self-center place-items-center">
           {/* The pill is non-interactive backdrop: it fades out (and stops
               catching the pointer) as soon as the card is hovered or holds

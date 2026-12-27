@@ -14,9 +14,19 @@ import { registerTabBrowserHandlers } from './tab-browser'
 import { registerPaymentCenterHandlers } from './payment-center'
 import { registerBrainLibraryHandlers } from './brain-library'
 import { registerConnectorHandlers } from './connectors'
+// POO-516 V2: first-run SETUP + 首次认识 handlers (LOCAL_ONLY; insight:start
+// is the V2 placeholder until V13 lands the engine).
+import { registerFirstRunHandlers, HANDLED_CHANNELS as FIRST_RUN_HANDLED_CHANNELS } from './first-run'
+// POO-514 V8: the session menu's pin/unpin/list handlers.
+import { registerFrontDeskHandlers } from './front-desk'
 import { registerGenUiHandlers } from './genui'
 import { registerLocalAppHandlers } from './local-apps'
 import { registerSupportGuiHandlers } from './support'
+
+// POO-516 V2: re-export for the registration coverage tests — importing the
+// module directly from the tests hangs bun's module graph in the
+// registration.test.ts context (the ../index path is proven fine there).
+export { FIRST_RUN_HANDLED_CHANNELS }
 
 export function registerGuiRpcHandlers(server: RpcServer, deps: HandlerDeps): void {
   registerSystemGuiHandlers(server, deps)
@@ -33,6 +43,10 @@ export function registerGuiRpcHandlers(server: RpcServer, deps: HandlerDeps): vo
   registerBrainLibraryHandlers(server, deps)
   // POO-486 U0: connector market instance handlers (LOCAL_ONLY).
   registerConnectorHandlers(server, deps)
+  // POO-516 V2: first-run SETUP + 首次认识 handlers (LOCAL_ONLY).
+  registerFirstRunHandlers(server, deps)
+  // POO-514 V8: 钉住/解除钉住 handlers.
+  registerFrontDeskHandlers(server, deps)
   registerGenUiHandlers(server, deps)
   registerLocalAppHandlers(server, deps)
   registerSupportGuiHandlers(server, deps)

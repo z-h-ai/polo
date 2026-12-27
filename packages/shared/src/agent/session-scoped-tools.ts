@@ -279,13 +279,15 @@ export interface SessionScopedToolsCacheKeyParts {
   allowHostTools: boolean;
   /** POO-533: the delegate tool's per-turn gate (a flip must rebuild). */
   allowDelegate: boolean;
+  /** POO-552 (U6): the send_chat_file per-turn gate (a flip must rebuild). */
+  allowChatFileSend: boolean;
   /** Catalog signature — a catalog change must rebuild the toolset. */
   renderUiCatalogKey: string;
 }
 
 /** The session tools cache key (pure; byte-identical to the inline template). */
 export function sessionScopedToolsCacheKey(parts: SessionScopedToolsCacheKeyParts): string {
-  return `${parts.sessionId}::${parts.sessionPath}::rui-${parts.allowRequestUserInput ? '1' : '0'}::gui-${parts.allowRenderUi ? '1' : '0'}::gap-${parts.allowGenerateApp ? '1' : '0'}::goal-${parts.allowGoalUpdate ? '1' : '0'}::pctx-${parts.allowProjectContext ? '1' : '0'}::cntf-${parts.allowFeishuConnectorTools ? '1' : '0'}::cntdk-${parts.allowDingtalkConnectorTools ? '1' : '0'}::cntw-${parts.allowWecomConnectorTools ? '1' : '0'}::pfw-${parts.projectFilesWritable ? '1' : '0'}::fea-${parts.allowFileEditAt ? '1' : '0'}::pa-${parts.allowProjectAutomations ? '1' : '0'}::host-${parts.allowHostTools ? '1' : '0'}::dlg-${parts.allowDelegate ? '1' : '0'}::cat-${parts.renderUiCatalogKey}`;
+  return `${parts.sessionId}::${parts.sessionPath}::rui-${parts.allowRequestUserInput ? '1' : '0'}::gui-${parts.allowRenderUi ? '1' : '0'}::gap-${parts.allowGenerateApp ? '1' : '0'}::goal-${parts.allowGoalUpdate ? '1' : '0'}::pctx-${parts.allowProjectContext ? '1' : '0'}::cntf-${parts.allowFeishuConnectorTools ? '1' : '0'}::cntdk-${parts.allowDingtalkConnectorTools ? '1' : '0'}::cntw-${parts.allowWecomConnectorTools ? '1' : '0'}::pfw-${parts.projectFilesWritable ? '1' : '0'}::fea-${parts.allowFileEditAt ? '1' : '0'}::pa-${parts.allowProjectAutomations ? '1' : '0'}::host-${parts.allowHostTools ? '1' : '0'}::dlg-${parts.allowDelegate ? '1' : '0'}::cfs-${parts.allowChatFileSend ? '1' : '0'}::cat-${parts.renderUiCatalogKey}`;
 }
 
 // ============================================================
@@ -480,6 +482,13 @@ export interface SessionScopedToolsOptions {
    */
   allowDelegate?: boolean;
   /**
+   * POO-552 (U6/D2): register send_chat_file (send one local file to this
+   * session's bound chat). Fail-closed — the session layer arms it per turn
+   * only when the workspace runs a message channel AND this session has a
+   * CONNECTED media-capable binding. Participates in the cache key.
+   */
+  allowChatFileSend?: boolean;
+  /**
    * POO-205 C5-fix (§5 X7): the session's ACTUAL store directory (a project
    * session's `project-sessions/<projectId>/sessions/<id>`). Forwarded to the
    * tool context verbatim so generate_app artifacts land beside the session's
@@ -528,6 +537,8 @@ export function getSessionScopedTools(
   const allowProjectAutomations = deriveSessionAllowProjectAutomations(options?.allowProjectAutomations, sessionId);
   // POO-533: the delegate tool's per-turn gate (cache key part; fail closed).
   const allowDelegate = options?.allowDelegate ?? false;
+  // POO-552 (U6): the send_chat_file per-turn gate (cache key part; fail closed).
+  const allowChatFileSend = options?.allowChatFileSend ?? false;
   // POO-286: main-assistant host tools (polo_image_generate / polo_image_batch
   // / polo_publish_airdrop) are visible only when the desktop host installed
   // the executor. Process-level static (plan D1/D16) — NOT a per-turn option,
@@ -553,6 +564,7 @@ export function getSessionScopedTools(
     allowProjectAutomations,
     allowHostTools,
     allowDelegate,
+    allowChatFileSend,
     renderUiCatalogKey,
   });
 
@@ -619,6 +631,7 @@ export function getSessionScopedTools(
       allowProjectAutomations,
       allowHostTools,
       allowDelegate,
+      allowChatFileSend,
     })
       .filter(def => def.handler !== null) // Skip backend-specific tools (call_llm)
       .map(def => registryTool(def.name, def.inputSchema.shape));

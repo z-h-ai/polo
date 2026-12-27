@@ -49,6 +49,12 @@ for (const svgSpec of [
   '@/assets/messaging-icons/telegram.svg',
   '@/assets/messaging-icons/whatsapp.svg',
   '@/assets/messaging-icons/lark.svg',
+  // POO-486 merge: ConnectorBrandIcon (home 首启对话框 → ConnectCard) adds
+  // these three; the same unstable-loader race as the jpg stub below hit
+  // dingtalk.svg once ("Legacy HTML comments not implemented yet").
+  '@/assets/messaging-icons/dingtalk.svg',
+  '@/assets/messaging-icons/wecom.svg',
+  '@/assets/messaging-icons/wechat.svg',
   '@/assets/provider-icons/aws.svg',
   '@/assets/provider-icons/azure.svg',
   '@/assets/provider-icons/claude.svg',
@@ -71,6 +77,13 @@ for (const svgSpec of [
 // same absolute file both importers mean (POO-333 组B).
 mock.module('../../../resources/icon.png', () => ({
   default: 'data:image/png;base64,',
+}))
+// POO-486 merge: ConnectorBrandIcon imports the feishu app icon as a .jpg
+// asset; under bun test the loader pick is unstable (sometimes the file
+// loader, sometimes transpile-as-JS → "Expected \";\""). Pin it like the
+// svg/png stubs above.
+mock.module('@/assets/messaging-icons/feishu-app-icon.jpg', () => ({
+  default: 'data:image/jpeg;base64,',
 }))
 
 const themeContextStub = {
@@ -255,6 +268,10 @@ const electronApiExplicit: Record<string, unknown> = {
     isFullyConfigured: authenticated, needsAdminLogin: !authenticated,
     needsCredentials: false, needsBillingConfig: false,
   }),
+  // POO-516: the home 交底卡/建议卡 read their stores on mount. Deterministic
+  // empty stores keep both cards hidden.
+  getUserNoteEntries: async () => [],
+  getFirstRunSuggestions: async () => [],
   adminGetStatus: async () => ({
     adminUrl: 'https://unit.example', loggedIn: authenticated,
     userId: authenticated ? FIXTURE_ACCOUNT_ID : undefined,
@@ -406,8 +423,8 @@ const electronApiExplicit: Record<string, unknown> = {
 
 const KNOWN_ON = new Set([
   'onAdminReauthRequired', 'onAppThemeChange', 'onAutomationsChanged', 'onBadgeDraw',
-  'onBadgeDrawWindows', 'onCloseRequested', 'onCopilotDeviceCode', 'onCreatorSkillProgress',
-  'onDeepLinkNavigate', 'onDefaultPermissionsChanged', 'onInputSettingsChange', 'onLabelsChanged', 'onLlmConnectionsChanged',
+  'onBadgeDrawWindows', 'onCloseRequested', 'onConnectorsChanged', 'onCopilotDeviceCode', 'onCreatorSkillProgress',
+  'onDeepLinkNavigate', 'onDefaultPermissionsChanged', 'onInsightProgress', 'onInputSettingsChange', 'onLabelsChanged', 'onLlmConnectionsChanged',
   'onMenuCloseTab', 'onMenuKeyboardShortcuts', 'onMenuNewChat', 'onMenuNewWindowFailed', 'onMenuOpenSettings',
   'onMenuToggleSessionList', 'onMenuToggleSidebar', 'onMessagingBindingChanged', 'onMessagingPendingChanged',
   'onMessagingPlatformStatus', 'onNotificationNavigate', 'onReconnected', 'onSessionEvent',

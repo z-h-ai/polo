@@ -438,6 +438,9 @@ export class WeChatAdapter implements PlatformAdapter {
             // replied quoting one of the bot's messages — the gateway's
             // owner routing resolves it against the outbound log.
             ...(ev.refMessageId ? { replyToMessageId: ev.refMessageId } : {}),
+            // POO-516 修复轮（P1-8）: the quoted message's text — the
+            // gateway's quotedText prefix lookup (WeCom parity).
+            ...(ev.refMessageText ? { quotedText: ev.refMessageText } : {}),
             raw: ev,
           }
           void this.messageHandler(msg)

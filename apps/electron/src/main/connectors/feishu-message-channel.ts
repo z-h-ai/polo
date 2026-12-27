@@ -564,13 +564,21 @@ export async function sendBotText(
   ctx: FeishuChannelContext,
   openId: string,
   text: string,
+  opts?: { rich?: boolean },
 ): Promise<SendBotTextResult> {
   return new Promise<SendBotTextResult>((resolve, reject) => {
     let child: ChildProcess
     try {
+      // R2 B3: the rich branch — a text carrying the renderer's markdown link
+      // form (来源行 + poloai:// deep link, gated on the adapter's
+      // outboundLinks) rides `--markdown` (the CLI wraps it into a post
+      // message the Feishu client renders as a CLICKABLE link); plain text
+      // stays on `--text` (ROUTE-17: nothing clickable ever leaves the app
+      // unless the platform renders it).
+      const bodyFlag = opts?.rich === true ? '--markdown' : '--text'
       child = spawn(
         ctx.cliPath,
-        ['im', '+messages-send', '--as', 'bot', '--user-id', openId, '--text', '-', '--json'],
+        ['im', '+messages-send', '--as', 'bot', '--user-id', openId, bodyFlag, '-', '--json'],
         { env: ctx.env, stdio: ['pipe', 'pipe', 'pipe'] },
       )
     } catch (err) {

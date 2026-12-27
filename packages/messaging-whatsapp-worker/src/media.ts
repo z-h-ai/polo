@@ -14,7 +14,13 @@ import type { Buffer as BufferType } from 'node:buffer'
 import type { BaileysModule } from './worker'
 import type { WorkerIncomingAttachment } from './protocol'
 
-/** Mirrors Telegram's adapter cap so behavior is consistent across platforms. */
+/**
+ * Inbound attachment cap. POO-552 (U7): the value 20MB is pinned by the
+ * shared PLATFORM_ATTACHMENT_LIMITS table (U0, whatsapp.inbound*Bytes).
+ * This package has no @polo-ai/shared dependency (worker bundle boundary),
+ * so the constant stays local BY VALUE — update the table first, then
+ * mirror here; `attachment-limits.test.ts` pins the table value.
+ */
 export const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
 
 const EXT_BY_MIME: Record<string, string> = {

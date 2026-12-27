@@ -167,7 +167,7 @@ async function getExpectedChannels(): Promise<Set<string>> {
   ])
 
   // GUI handler channels (remain in electron)
-  const [browser, guiSystem, guiWorkspace, guiSettings, tabBrowser, paymentCenter, brainLibrary, localApps, genui, support, connectors] = await Promise.all([
+  const [browser, guiSystem, guiWorkspace, guiSettings, tabBrowser, paymentCenter, brainLibrary, localApps, genui, support, connectors, frontDesk, handlersIndex] = await Promise.all([
     import('../browser'),
     import('../system'),
     import('../workspace'),
@@ -179,6 +179,8 @@ async function getExpectedChannels(): Promise<Set<string>> {
     import('../genui'),
     import('../support'),
     import('../connectors'),
+    import('../front-desk'),
+    import('../index'),
   ])
 
   return new Set([
@@ -218,6 +220,12 @@ async function getExpectedChannels(): Promise<Set<string>> {
     ...brainLibrary.HANDLED_CHANNELS,
     // POO-486 U0 — connector market handlers (GUI group).
     ...connectors.HANDLED_CHANNELS,
+    // POO-516 V2 — first-run SETUP + 首次认识 handlers (GUI group); the list
+    // rides the ../index re-export because a standalone import('../first-run')
+    // here hangs bun's module graph (see handlers/index.ts).
+    ...handlersIndex.FIRST_RUN_HANDLED_CHANNELS,
+    // POO-514 V8 — session-menu 钉住/解除钉住/list (front-desk).
+    ...frontDesk.HANDLED_CHANNELS,
     ...localApps.HANDLED_CHANNELS,
     ...genui.HANDLED_CHANNELS,
     ...support.GUI_HANDLED_CHANNELS,

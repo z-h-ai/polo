@@ -1,4 +1,8 @@
 import { Checkbox } from '@polo-ai/ui/ui/checkbox'
+import { FirstRunSetupDialog } from '@/components/home/FirstRunSetupDialog'
+import { FirstInsightCard } from '@/components/home/FirstInsightCard'
+import { FirstSuggestionsCard } from '@/components/home/FirstSuggestionsCard'
+import { FirstInsightPill } from '@/components/home/FirstInsightPill'
 import { WorkbenchSelect } from '@/components/ui/workbench-controls'
 import { clientWorkbenchFocusClassName, useClientWorkbenchStyle, clientWorkbenchDialogClassName, clientWorkbenchOverlayClassName, clientWorkbenchPrimaryClassName, clientWorkbenchButtonClassName, clientWorkbenchDestructiveClassName } from '@/components/ui/client-workbench'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
@@ -1621,6 +1625,34 @@ export function HomePage({ onEnterProject }: {
     })
   }, [handleEnterProject])
 
+  // ── POO-516 V16 (SETUP-04) — suggestion card 「开始」 handler ──────────
+  const handleSuggestionStart = useCallback(async (suggestion: { id: string; text: string; projectId?: string }): Promise<boolean> => {
+    const workspaceId = appShellForReconcile?.activeWorkspaceId
+    if (!workspaceId) return false
+    try {
+      // POO-516 V16 fix: committed space requires a projectId (the hard gate
+      // assertSessionProjectBinding rejects projectless sessions). The
+      // suggestion carries its target project from the engine's synthesis.
+      const session = await window.electronAPI?.createSession?.(workspaceId, {
+        ...(suggestion.projectId !== undefined ? { projectId: suggestion.projectId } : {}),
+      })
+      // POO-516 修复轮（P2 建议失败可感知）: a refused createSession (guard
+      // rails / PROJECT_CONTEXT_REQUIRED) is a user-visible failure — the
+      // silent `return` used to leave a dead click.
+      if (!session) {
+        toast.error(t('home.insight.suggest.startFailed'))
+        return false
+      }
+      await window.electronAPI?.sendMessage?.(session.id, suggestion.text)
+      // R2 P2: TRUE = the card may dismiss the entry (点过的不再出 applies to
+      // SUCCESSFUL starts only — a failed one stays actionable).
+      return true
+    } catch (err) {
+      console.error('[HomePage] suggestion start failed:', err)
+      toast.error(t('home.insight.suggest.startFailed'))
+      return false
+    }
+  }, [appShellForReconcile, t])
 
   // One write at a time (a double click must not fire two RPCs — the same
   // presentation-only guard the entry path uses). No optimistic local
@@ -2911,6 +2943,16 @@ export function HomePage({ onEnterProject }: {
         </article>
       )}
 
+      {/* POO-516 V12 — the first-run SETUP window ( Radix modal={false}).
+          Mounted at the continue-card strip so a first-run user lands with it
+          open; it never blocks the page (transparent overlay) and its every
+          exit records the dismissal main-side (SETUP-05). */}
+      <FirstRunSetupDialog />
+
+      {/* POO-516 V14 — the insight strip: 交底卡 → 建议卡 (条带顺序). */}
+      <FirstInsightPill />
+      <FirstInsightCard />
+      <FirstSuggestionsCard onStart={handleSuggestionStart} />
       {/* POO-430 U5 (HOME2-07) — the three-step onboarding guide card.
       Position: after the continue card, BEFORE the 项目 section (when no
       continue card exists it sits directly under the hero). One horizontal

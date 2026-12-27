@@ -101,6 +101,19 @@ describe('isolate-config-dir test entry', () => {
     },
   )
 
+  it('packages/shared/bunfig.toml 的 [test] preload 静态接线到公共入口（从这个目录起跑也经过隔离）', () => {
+    // POO-551：validate:dev / test:shared:* 等从 packages/shared 起跑的测试也要
+    // 经过仓库根同款测试入口，否则会读本机真实的 ~/.polo-ai。静态断言接线存在。
+    const sharedBunfigPath = join(repoRoot, 'packages', 'shared', 'bunfig.toml')
+    expect(existsSync(sharedBunfigPath), 'packages/shared/bunfig.toml 不存在').toBe(true)
+    const bunfig = readFileSync(sharedBunfigPath, 'utf8')
+    expect(bunfig).toContain('[test]')
+    expect(
+      bunfig.includes('preload = ["../../scripts/test-support/isolate-config-dir.ts"]'),
+      'packages/shared/bunfig.toml 的 [test] preload 没有指向 ../../scripts/test-support/isolate-config-dir.ts',
+    ).toBe(true)
+  })
+
   it('env.POLO_AI_CONFIG_DIR 已有非空值时不干预：值不变，私有沙箱 parentDir 里不新建任何目录', () => {
     // 用私有沙箱作 parentDir，避免发版泳道并行起多个 bun test 进程时
     // 扫真实 tmpdir 误把别的进程的一次性目录算到自己头上（并发假红）。

@@ -1,5 +1,5 @@
 ---
-name: polo-acceptance-facts
+name: polo-ai-client-acceptance-facts
 description: polo 客户端发布前后验收的唯一入口——隔离启动、验收账号、自主/必问边界、E2E 起跑前八项自检、staging 与后台核验入口。发布前后做验收、起隔离验收客户端、取验收账号、E2E 起跑前自检时先读本文。
 ---
 
@@ -42,6 +42,8 @@ polo 客户端（本仓库）发布前后验收的唯一入口：隔离启动、
 7. 连接器身份夹具保活（POO-546）：夹具在时预检自动刷新（autofixed），失效或没有 `lark-cli` 只提示不阻塞；本项永远 PASS/AUTO-FIXED，只影响需要连接器「已连接」状态的旅程。
 8. 验收浏览器入口（POO-547）：`scripts/e2e-preflight.ts` 第 8 项解析 Chrome for Testing（缺则自动装进 `~/Library/Caches/polo-acceptance/chrome-for-testing/`；失败且无缓存 → blocked 并给手动安装命令）、跑一次 sweep 清会话掐断遗留（清掉几条写进报告）、list-unmanaged 以非阻断提醒列出非入口启动的正式版 Chrome（带调试端口，只提醒不关）。浏览器腿一律走入口 `apps/electron/e2e/live-admin/acceptance-browser.ts` 起停，任何情况下不用 `/Applications/Google Chrome.app`。
 
+另（建议项、不阻断起跑）：staging 验收账号先查在途 run 与结算状态，防间歇 409 假打断验收——查法与解锁见 §3 与 `references/staging-admin-verification.md` §3。
+
 ## 2. 服务端地址怎么配
 
 - 客户端没有环境变量或启动参数能改地址；地址来自配置目录里 `config.json` 的 `adminUrl`（`packages/shared/src/config/storage.ts` 的 `getAdminUrl()`），没有才回落到 `apps/electron/resources/config-defaults.json` 的生产地址。
@@ -56,6 +58,7 @@ polo 客户端（本仓库）发布前后验收的唯一入口：隔离启动、
 - 取法：启动/登录命令的 `--account <档案名>`。密码只在进程内使用，不进命令行、不进日志、不进证据文件。
 - staging 登录优先密码登录（免短信）；生产登录需种验证码——属红单前置（碰生产库），非必要不做。
 - 账号没建时用 `--fake-admin`（本地假服务 + 内置假账号，账号档案名 `fake`），**不拿日常账号顶替**。
+- staging 验收账号的在途名额可能被未结算 run 占用，表现为间歇 409（POLO_IN_FLIGHT_LIMIT）或 Service Error 假打断验收（POO-526/501 两次实证）；起跑前先查该账号的在途 run 与结算状态（配方见 `references/staging-admin-verification.md` §3）。
 
 ### 连接器身份夹具（连接器「已连接」状态免扫码）
 
@@ -81,23 +84,33 @@ polo 客户端（本仓库）发布前后验收的唯一入口：隔离启动、
 1. 验收实例的 `shell.openExternal` 一律由 launch wrapper 录制不真开——主进程与 preload 双进程 patch（preload 侧经 `run/guard-preload.cjs` 注入，CLIENT_OPEN_EXTERNAL 能力处理器跑在 preload 进程，只 patch 主进程够不着），openExternal 造成的浏览器新页为零（记录在 `<实例目录>/run/open-external.jsonl`，一行一条 `{ts,url}`；已知局限：`shell.openPath` 打开本地文件——如右键「默认应用打开」.html——可落到默认浏览器，不在本护栏内，当前无 journey 触发）。journey 断言录制记录（browser-login-real approve/deny 都在点「开始」后轮询等同 URL 记录、deny 收尾另断言本次新增恰 1 条）；`launch.ts stop` 结果 JSON 带 `open_external_count`。
 2. 浏览器腿一律走验收浏览器入口启动 Chrome for Testing（`apps/electron/e2e/live-admin/acceptance-browser.ts`：一次性 user-data-dir，用完由入口正常关闭并删目录，回执 browser.json 记录浏览器与版本）；不借用用户的 Chrome 程序（/Applications/Google Chrome.app），不把验收页开进用户日常浏览器。
 3. 用户 Chrome 里的存量遗留验收页（POO-544 之前真开进去的 `/desktop-login?flow=…`）用 `scripts/close-acceptance-chrome-tabs.ts` 清理：匹配器只认 staging.admin.z-h-ai.com 的确认页（只关 staging 验收遗留页，不动其他页），默认 dry-run 只列出，显式 `--close` 才关；首次运行 macOS 可能弹自动化授权框，授权后重跑。
+4. Chrome for Testing 实机三坑（POO-547 实证）：持久身份目录导航会挂起——入口已默认 `--incognito`；读用户钥匙串会弹系统密码框——入口已改假钥匙串；旅程收尾关闭浏览器时，地址以 `/json/version` 返回的端点为准，不硬编码端口。
 
-## 5. 仍会碰到的两处
+## 5. 配置目录怎么解析（POO-551 后）
 
-产品代码里仍有按主目录（`homedir()`）写死、不看配置目录的路径。验收实例设了 `HOME=<实例目录>/home`，下面两类都被它接住；不设 HOME 就会写进（或删掉）真实的主目录。
+产品代码里原先按主目录写死的那批位置——消息网关日志、登出/「重置」删 `config.json`、消息目录、审计日志、`interceptor.log`、运行时发现文件 `runtime/electron.json`——已统一跟随配置目录 `POLO_AI_CONFIG_DIR`（POO-551；仅凭据迁移前的旧位置有意保留）。没设该变量时回落到 `homedir()` 下的 `.polo-ai`，仍被启动命令设的 `HOME=<实例目录>/home` 接住：隔离语义不变，只是解析入口统一了。`POLO_AI_RUNTIME_DISCOVERY_FILE` 继续由启动命令指到实例目录。
 
-1. **按主目录写死的一类**：消息网关日志 `~/.polo-ai/logs/messaging-gateway.log`（`apps/electron/src/main/logger.ts:84`）是代表。同类还有（全部由 HOME 接住）：
-   - 登出/「重置」会删除 `~/.polo-ai/config.json`（`packages/server-core/src/handlers/rpc/auth.ts:67`；界面的重置经 `apps/electron/src/renderer/App.tsx` 调到）——**破坏性最高的一条**；
-   - 消息目录（`apps/electron/src/main/index.ts:1085`）；
-   - 审计日志 `~/.polo-ai/logs/privileged-actions.jsonl`（`packages/server-core/src/services/privileged-execution-broker.ts:25`）；
-   - `interceptor.log`（`packages/shared/src/interceptor-common.ts:40`，模块一加载就建目录、转存旧日志）。
-2. **运行时发现文件**：`~/.polo-ai/runtime/electron.json`（`packages/shared/src/runtime-discovery.ts:65-78`）。不带 `POLO_AI_RUNTIME_DISCOVERY_FILE` 时客户端会读/覆盖真实文件；启动命令已把它指到实例目录。
+跑测试不用手动指：根 `bunfig.toml` 与 `packages/shared/bunfig.toml` 的测试入口（`scripts/test-support/isolate-config-dir.ts`，POO-549）给每个测试进程建一次性配置目录，已设 `POLO_AI_CONFIG_DIR` 时不干预。
 
 ### 环境变量接不住的
 
 - **进程内的 app home**：macOS 上 `app.getPath('home')` 底层是 NSHomeDirectory，不跟随 `HOME` 环境变量——2026-12-08 假服务探针实测。按它解析的路径会落到实例外，涉及 auto-update 的更新缓存路径（`apps/electron/src/main/auto-update.ts:44`）。验收实例跑的是非打包产物，产品只在 `app.isPackaged` 时做启动更新检查，这条路径在验收实例上走不到；候选安装包上才是真实风险。
 - **钥匙串**：macOS 钥匙串里的 Electron Safe Storage 条目，环境变量接不住；首次运行可能弹钥匙串授权框。启动命令设了 `POLO_AI_APP_NAME=Polo AI Acceptance <N>`，但条目是否按应用名隔离没有核实过，不作为隔离依据。
 - **系统对 Electron.app 路径的登记**：LaunchServices 会登记运行过的应用路径；包装入口已拦掉协议注册，但 dev Electron 路径仍可能被系统记录。协议处理器变了的恢复办法：重启一次日常客户端。
+- **测试里手写环境的子进程**：测试入口只作用于测试进程本身，子进程整体继承环境时才带得过去。测试自己给子进程手写环境（例如只带 `PATH` 和真实 `HOME` 的密封环境）时隔离变量传不过去，子进程按主目录回落到开发者的真实档案——2026-12-26 实测 `packages/pi-agent-server/src/__tests__/host-completion.test.ts` 的 worker 把报错写进真实 `~/.polo-ai/api-error.json`，测试照样全过。规矩：手写环境时 `HOME` 用一次性目录。
+
+### 怎么证明一批测试没碰真实档案
+
+监视目录事件和前后快照只能证明「没有被写」，读看不见，多会话机器上还混得进别人的写入。结论性的办法是把测试放进禁读禁写的沙箱跑，再看沙箱拒绝日志：
+
+```
+sandbox-exec -p '(version 1)(allow default)(deny file-read* file-write* (subpath "/Users/wow/.polo-ai"))(allow process-exec (with no-sandbox) (literal "/bin/ps"))' bun test --isolate <文件…>
+/usr/bin/log show --start "<起跑时间>" --style compact --predicate 'eventMessage CONTAINS "Sandbox:"' | grep 'deny('
+```
+
+- 放行 `/bin/ps`：跨进程文件锁靠它取进程启动指纹，不放行会出「Cannot determine process start fingerprint」的假失败。
+- 拒绝日志带进程名、进程号、操作和路径，被代码吞掉的读写尝试也会留痕（上一条就是这样抓到的：测试全过，日志里有两条写 `api-error.json`）。日志里出现 `.polo-ai` 就算碰过，零条才算没碰。
+- zsh 里 `log` 是内建命令，要写全路径 `/usr/bin/log`；系统自己的沙箱也会往这份日志里写报告，按进程名筛掉再看。
 
 ## 6. 入口通道名
 
@@ -112,6 +125,7 @@ polo 客户端（本仓库）发布前后验收的唯一入口：隔离启动、
 - 用例元数据七个字段（同上游 Spec 第 7 节）：id、name、journeys、entrypoints、dimensions、evidence、owner。
 - 已发布内容用例册（48 条，2026-12-24）：`~/reports/2026-12-24-polo-summary-group-review/验收用例-已发布内容.md`，将按验收基线线并入仓内跨卡台账（落点由该线定）。
 - 证据位置：`--evidence-dir` 指定的目录（验收时是 `/Users/wow/project/z-h-ai/polo-dir/.task/acceptance/<卡号>/<运行编号>`），不在本仓库工作树内；回执格式见 `references/evidence-and-report.md`。
+- 用例基线固定后随需求迭代维护；Agent 自拟的用例在用户确认前不算数（2026-12-24 拍板）。
 
 ## 8. staging 与后台侧核验（入口）
 

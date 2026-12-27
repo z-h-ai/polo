@@ -324,6 +324,22 @@ export type {
   AppDecisionRequest,
 } from './chat-transfer-types.ts';
 
+// POO-552 (U6/D2): the send_chat_file contract — dependency-free leaf
+// (argument schema, closed result vocabulary, host-side callback shape).
+export {
+  SEND_CHAT_FILE_TOOL_NAME,
+  SEND_CHAT_FILE_TOOL_NAME_SET,
+  SendChatFileArgsSchema,
+  CHAT_FILE_SEND_FAILURE_COPY,
+} from './chat-file-types.ts';
+export type {
+  SendChatFileArgs,
+  ChatFileSendErrorCode,
+  ChatFileSendRequest,
+  ChatFileSendResult,
+  SendChatFileFn,
+} from './chat-file-types.ts';
+
 // Session MCP server spawn spec (dependency-free leaf — see spawn-spec.ts)
 export { buildSessionMcpServerArgs } from './spawn-spec.ts';
 export type { SessionMcpSpawnOptions } from './spawn-spec.ts';

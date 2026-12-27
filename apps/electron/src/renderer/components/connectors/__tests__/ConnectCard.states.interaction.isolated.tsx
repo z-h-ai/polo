@@ -67,6 +67,8 @@ mock.module('sonner', () => ({
 
 const { act, cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react')
 const { ConnectorMarketView } = await import('../ConnectorMarketView')
+const { ConnectCard } = await import('../ConnectCard')
+import { CONNECTOR_PACKAGES } from '@polo-ai/shared/connectors'
 const { requestConnectorFocusAtom } = await import('@/atoms/tab-browser')
 
 function row(connectorId: string, status: 'connecting' | 'connected', extra: Partial<ConnectionInstance> = {}): ConnectionInstance {
@@ -242,11 +244,14 @@ describe('POO-512 U2 首条提示与管理员小字', () => {
     // wechat: hint until the first accepted owner message.
     expect(screen.getByTestId('connector-card-wechat').textContent).toContain(HINT_EN)
     expect(screen.getByTestId('connector-card-wechat').textContent).not.toContain(WECHAT_TAGLINE_EN)
-    // feishu (data+messaging, firstMessageHint=false) and wecom (no messaging
-    // component) NEVER show the hint — the one-liner stays the tagline.
+    // feishu (data+messaging, firstMessageHint=false) NEVER shows the hint —
+    // the one-liner stays the tagline.
     expect(screen.getByTestId('connector-card-feishu').textContent).toContain(FEISHU_TAGLINE_EN)
     expect(screen.getByTestId('connector-card-feishu').textContent).not.toContain(HINT_EN)
-    expect(screen.getByTestId('connector-card-wecom').textContent).not.toContain(HINT_EN)
+    // POO-516 V11: wecom's messaging component is declared now
+    // (firstMessageHint=true — the platform forbids Polo speaking first), so
+    // its connected row shows the hint exactly like wechat's.
+    expect(screen.getByTestId('connector-card-wecom').textContent).toContain(HINT_EN)
 
     // The first inbound message lands → the tagline is restored.
     act(() => {
@@ -367,5 +372,60 @@ describe('POO-512 U2 聚焦信号', () => {
       expect(card.getAttribute('data-connector-id')).toBe('dingtalk')
       expect(card.getAttribute('tabindex')).toBe('-1')
     })
+  })
+})
+
+// ---------------------------------------------------------------------------
+// POO-516 V12 — the ConnectCard 'setup' variant (SETUP-02)
+// ---------------------------------------------------------------------------
+
+describe('POO-516 V12 ConnectCard setup 态', () => {
+  function setupTree(pkgId: string, status: 'idle' | 'connecting' | 'connected'): ReactElement {
+    const pkg = CONNECTOR_PACKAGES.find(p => p.id === pkgId)!
+    return createElement(I18nextProvider, { i18n }, createElement(ConnectCard, {
+      pkg,
+      variant: 'setup',
+      instance: status === 'idle' ? null : row(pkgId, status),
+      onConnect: () => {},
+      onDisconnect: () => {},
+      onDisconnectRequest: () => {},
+    }))
+  }
+
+  it('未连显示「连接」文字胶囊（home.setup.state.connect），无「+」/手动填写', () => {
+    render(setupTree('feishu', 'idle'))
+    const pill = screen.getByTestId('connector-setup-connect-feishu')
+    expect(pill.textContent).toBe(i18n.t('home.setup.state.connect'))
+    expect(screen.queryByLabelText(i18n.t('common.connect'))).toBeNull()
+    expect(screen.queryByText(i18n.t('connector.card.manualEntry'))).toBeNull()
+  })
+
+  it('连接中显示「正在连接」（setup 文案）+取消，且不出现重开授权按钮', () => {
+    render(setupTree('feishu', 'connecting'))
+    expect(screen.getByText(i18n.t('home.setup.state.connecting'))).toBeTruthy()
+    expect(screen.queryByLabelText(i18n.t('connector.card.reopenAuth'))).toBeNull()
+    expect(screen.getByLabelText(i18n.t('connector.card.cancel'))).toBeTruthy()
+  })
+
+  it('已连恒绿胶囊：始终可见（无 group-hover 淡出），无断开按钮、无认主码位、无首条提示', () => {
+    render(setupTree('feishu', 'connected'))
+    const badge = screen.getByTestId('connector-status-badge-feishu')
+    expect(badge.className.split(' ')).not.toContain('group-hover:opacity-0')
+    expect(screen.queryByTestId('connector-card-disconnect-feishu')).toBeNull()
+    expect(screen.queryByTestId('connector-claim-code-feishu')).toBeNull()
+    expect(screen.queryByText(HINT_EN)).toBeNull()
+  })
+
+  it('market 态（默认值）不变：已连卡仍有可浮现的断开按钮', () => {
+    render(createElement(I18nextProvider, { i18n }, createElement(ConnectCard, {
+      pkg: CONNECTOR_PACKAGES.find(p => p.id === 'feishu')!,
+      instance: row('feishu', 'connected'),
+      onConnect: () => {},
+      onDisconnect: () => {},
+      onDisconnectRequest: () => {},
+    })))
+    const badge = screen.getByTestId('connector-status-badge-feishu')
+    expect(badge.className.split(' ')).toContain('group-hover:opacity-0')
+    expect(screen.getByTestId('connector-card-disconnect-feishu')).toBeTruthy()
   })
 })

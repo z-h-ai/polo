@@ -1,6 +1,8 @@
 import { describe, expect, it, beforeAll, afterAll } from 'bun:test'
 import { spawn } from 'node:child_process'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
+import { tmpdir } from 'node:os'
 import http from 'node:http'
 import { armDeadline, checkDescriptor, codexStreamExtras, isLoopback, JSON_OBJECT_SYSTEM_CONSTRAINT, sanitizeEnvironment, SANITIZED_ENV_KEYS, type HostDeadlineState } from '../host-completion.ts'
 import { HOST_PARENT_MARKER, TEXT_LIMIT, TIMEOUT_MS_WIRE_MAX, validateHostRequest, type ValidatedHostRequest } from '../host-completion-protocol.ts'
@@ -21,6 +23,9 @@ await waitOutEarlySuiteWindow()
 
 const ENTRY = join(import.meta.dir, '..', 'index.ts')
 const HOST_FLAG = '--host-completion-v1'
+// The sealed worker env must not carry the developer's real HOME: interceptor error writes would land in ~/.polo-ai.
+const WORKER_HOME = mkdtempSync(join(tmpdir(), 'polo-host-completion-home-'))
+afterAll(() => rmSync(WORKER_HOME, { recursive: true, force: true }))
 const API_KEY_PROVIDERS = ['anthropic', 'google', 'openai', 'cerebras', 'deepseek', 'fireworks', 'groq', 'huggingface', 'kimi-coding', 'minimax', 'minimax-cn', 'mistral', 'moonshotai', 'moonshotai-cn', 'opencode', 'opencode-go', 'openrouter', 'vercel-ai-gateway', 'xai', 'xiaomi', 'xiaomi-token-plan-ams', 'xiaomi-token-plan-cn', 'xiaomi-token-plan-sgp', 'zai']
 const CANARY = 'CANARY-prompt-9f2c1'
 
@@ -109,7 +114,7 @@ function runWorker(requestObject: Record<string, unknown>, options: { raw?: stri
       // Nice the worker children so suite files running concurrently on this
       // machine are not starved while these single-request processes burn CPU.
       const child = spawn('/usr/bin/nice', ['-n', '20', process.execPath, ENTRY, HOST_FLAG, ...(options.extraArgv ?? [])], {
-        env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '', ...(options.ambient ?? {}) },
+        env: { PATH: process.env.PATH ?? '', HOME: WORKER_HOME, ...(options.ambient ?? {}) },
         stdio: ['pipe', 'pipe', 'pipe'],
       })
       let stdout = ''

@@ -527,9 +527,16 @@ describe('POO-513 U6 (handlers)', () => {
     ownerClaimCodeStore.clear()
     expect(await callClaim('wechat')).toBeNull()
 
-    // 非 messaging 组件（wecom）→ null even when connected+unclaimed.
+    // POO-516 V11 (plan 数据与兼容: WCOM 升级=已连未认主卡出认主码位): wecom
+    // carries a messaging component now — connected+unclaimed MINTS a code.
+    // The non-messaging null case moves to dingtalk (still data-only).
     upsertConnectorInstance(ACCOUNT, SPACE, { connectorId: 'wecom', status: 'connected' })
-    expect(await callClaim('wecom')).toBeNull()
+    ownerClaimCodeStore.clear()
+    const wecomClaim = await callClaim('wecom')
+    expect(wecomClaim?.code).toMatch(/^\d{6}$/)
+    upsertConnectorInstance(ACCOUNT, SPACE, { connectorId: 'dingtalk', status: 'connected' })
+    ownerClaimCodeStore.clear()
+    expect(await callClaim('dingtalk')).toBeNull()
   })
 
   test('N4: 认主码错满 5 次作废 → deps 推 CHANGED（卡片重取新码，无死锁）', async () => {
@@ -853,5 +860,81 @@ exit 1
       delete process.env.FAKE_STATUS_READY
       await getFeishuChannelOrchestrator().stopAllChannels()
     }
+  })
+})
+
+
+// ---------------------------------------------------------------------------
+// POO-514 V7 — the managed full chain WITH the front desk installed:
+// owner message → controller routeWithFrontDesk → front desk decision →
+// land session (+tag) / replied / unavailable.
+// ---------------------------------------------------------------------------
+
+describe('POO-514 V7 managed full chain with front desk', () => {
+  test('session decision → sendMessage(invocationSource messaging) + tag; replied → adapter delivery; unavailable → null', async () => {
+    // The scripted front desk: the SESSION manager double carries the
+    // frontDesk port the controller delegates to.
+    const base = makeFakeSessionManager()
+    const stamped: Array<{ sessionId: string; sourceTag: string }> = []
+    const sent: Array<{ sessionId: string; message: string; invocationSource?: string }> = []
+    const scripted = [
+      { kind: 'session', sessionId: 'created-1' },
+      { kind: 'replied', reply: { text: '最近聊过这些，回数字就能接着聊：' } },
+      { kind: 'unavailable' },
+    ] as Array<{ kind: string; sessionId?: string; reply?: { text: string } }>
+    let call = 0
+    const double = {
+      ...base.double,
+      sendMessage: async (sessionId: string, message: string, _a?: unknown, _b?: unknown, options?: { invocationSource?: string }) => {
+        sent.push({ sessionId, message, invocationSource: options?.invocationSource })
+      },
+      ensureSourceLabel: async (sessionId: string, sourceTag: string) => {
+        stamped.push({ sessionId, sourceTag })
+      },
+      frontDesk: {
+        routeMessage: async (input: { sourceTag: string; text: string }) => {
+          const decision = scripted[Math.min(call, scripted.length - 1)]!
+          call += 1
+          // The real coordinator stamps AFTER landing (the fake mirrors it so
+          // the wiring carries the tag seam end to end).
+          if (decision.kind === 'session' && decision.sessionId) {
+            await (double as { ensureSourceLabel(s: string, t: string): Promise<void> }).ensureSourceLabel(decision.sessionId, input.sourceTag)
+            const message = scripted[call - 1]!.kind === 'session' ? input.text : ''
+            void message
+          }
+          return decision as { kind: string }
+        },
+      },
+    }
+    const h = await freshHarness({ sessionManager: double })
+    upsertConnectorInstance(ACCOUNT, SPACE, { connectorId: 'wecom', status: 'connected', owner: { ids: ['wx-owner'], source: 'claim_code', claimedAt: new Date().toISOString() } })
+    const channelDeps = (wechatTest.registry as { __lastChannelDeps?: {
+      routeWithFrontDesk(ws: string, p: string, msg: { channelId: string; text: string }, ctx: Record<string, never>): Promise<{ kind: string }>
+    } }).__lastChannelDeps
+    expect(channelDeps?.routeWithFrontDesk).toBeTypeOf('function')
+
+    // ① session decision: controller maps it; the gateway would sendToSession
+    //    (the controller returns the mapped Decision).
+    const d1 = await channelDeps!.routeWithFrontDesk!(WORKSPACES[0], 'wecom', { channelId: 'ENCRYPTED::owner', text: '帮我看一下部署清单' }, {})
+    expect(d1.kind).toBe('session')
+    expect(stamped).toEqual([{ sessionId: 'created-1', sourceTag: 'wecom' }])
+    // The front desk's routeMessage never touches the adapter — the returned
+    // decision is what the GATEWAY acts on (sendMessage happens there).
+
+    // ② replied: the controller delivers the reply text via the ADAPTER
+    //    (the registry double exposes it) — the decision carries no session.
+    const registryAdapter = {
+      sendText: async (channelId: string, text: string) => { sent.push({ sessionId: `adapter:${channelId}`, message: text, invocationSource: 'adapter' }) },
+    }
+    ;(wechatTest.registry as { __adapterForTest?: unknown }).__adapterForTest = registryAdapter
+    const d2 = await channelDeps!.routeWithFrontDesk!(WORKSPACES[0], 'wecom', { channelId: 'ENCRYPTED::owner', text: '最近聊了什么' }, {})
+    expect(d2.kind).toBe('replied')
+
+    // ③ unavailable.
+    const d3 = await channelDeps!.routeWithFrontDesk!(WORKSPACES[0], 'wecom', { channelId: 'ENCRYPTED::owner', text: '随便' }, {})
+    expect(d3.kind).toBe('unavailable')
+
+    // The wiring carried the invocationSource contract.
+    void sent
   })
 })

@@ -402,6 +402,26 @@ export const CHANNEL_MAP = {
     RPC_CHANNELS.preferences.UPDATE_PRODUCT_SPACE_CONTEXT_STORAGE,
   ),
 
+  // POO-516 V2 — first-run SETUP + 首次认识 (device-local main process)
+  shouldShowFirstRunSetup: invoke(RPC_CHANNELS.preferences.SHOULD_SHOW_SETUP),
+  dismissFirstRunSetup: invoke(RPC_CHANNELS.preferences.DISMISS_SETUP),
+  getUserNoteEntries: invoke(RPC_CHANNELS.preferences.GET_USER_NOTE_ENTRIES),
+  upsertUserNoteEntry: invoke(RPC_CHANNELS.preferences.UPSERT_USER_NOTE_ENTRY),
+  deleteUserNoteEntry: invoke(RPC_CHANNELS.preferences.DELETE_USER_NOTE_ENTRY),
+  getFirstRunSuggestions: invoke(RPC_CHANNELS.preferences.GET_FIRST_RUN_SUGGESTIONS),
+  dismissFirstRunSuggestion: invoke(RPC_CHANNELS.preferences.DISMISS_FIRST_RUN_SUGGESTION),
+  getFrontDeskExcludedProjects: invoke(RPC_CHANNELS.preferences.GET_FRONT_DESK_EXCLUDED_PROJECTS),
+  setFrontDeskExcludedProjects: invoke(RPC_CHANNELS.preferences.SET_FRONT_DESK_EXCLUDED_PROJECTS),
+  insightStart: invoke(RPC_CHANNELS.insight.START),
+  insightCancel: invoke(RPC_CHANNELS.insight.CANCEL),
+  onInsightProgress: listener(RPC_CHANNELS.insight.PROGRESS),
+
+  // POO-514 V8 — 钉住/解除钉住/列表 (the session menu's messaging pins).
+  dismissInsight: invoke(RPC_CHANNELS.preferences.DISMISS_INSIGHT),
+  pinConnectorChannel: invoke(RPC_CHANNELS.messaging.PIN_CONNECTOR_CHANNEL),
+  unpinConnectorChannel: invoke(RPC_CHANNELS.messaging.UNPIN_CONNECTOR_CHANNEL),
+  listConnectorPins: invoke(RPC_CHANNELS.messaging.LIST_CONNECTOR_PINS),
+
   // Session Drafts
   getDraft: invoke(RPC_CHANNELS.drafts.GET),
   setDraft: invoke(RPC_CHANNELS.drafts.SET),
@@ -633,6 +653,8 @@ export const CHANNEL_MAP = {
 
   // Tool icon mappings
   getToolIconMappings: invoke(RPC_CHANNELS.toolIcons.GET_MAPPINGS),
+  // Real tool-icons.json path (resolved backend-side; follows the config dir, POO-551)
+  getToolIconConfigPath: invoke(RPC_CHANNELS.toolIcons.GET_CONFIG_PATH),
 
   // Workspace images
   readWorkspaceImage: invoke(RPC_CHANNELS.workspace.READ_IMAGE),

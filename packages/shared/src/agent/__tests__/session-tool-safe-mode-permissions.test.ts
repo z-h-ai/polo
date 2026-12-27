@@ -45,6 +45,10 @@ describe('session tool safe-mode classification', () => {
       // POO-331 S2: local skill installation is a WRITE into the project —
       // blocked in safe mode exactly like the other user-disposition tools.
       'mcp__session__install_project_skill',
+      // POO-552 (U6/D2): send_chat_file ships a file OUT of the machine to
+      // an external chat — blocked in safe mode exactly like the other
+      // outbound write tools (safeMode 'block' in the canonical metadata).
+      'mcp__session__send_chat_file',
     ] as const;
 
     for (const toolName of blockedTools) {

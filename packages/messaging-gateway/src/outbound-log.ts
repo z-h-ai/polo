@@ -41,6 +41,15 @@ export interface OutboundLogEntry {
   sessionId: string
   /** Unix-ms of the send. */
   at: number
+  /**
+   * POO-495/514 V1: the first characters of the sent text. Platforms whose
+   * reply frames carry the QUOTED TEXT instead of a message id (WeCom) match
+   * here by prefix: the quoted text starts with this prefix → same message.
+   * Absent on every entry written before the field existed — those entries
+   * are simply skipped by {@link OutboundLog.findByTextPrefix} (read-tolerant
+   * compat, never matched).
+   */
+  textPrefix?: string
 }
 
 export class OutboundLog {
@@ -79,6 +88,26 @@ export class OutboundLog {
     if (!list) return null
     for (let i = list.length - 1; i >= 0; i -= 1) {
       if (list[i]!.messageId === messageId) return list[i]!
+    }
+    return null
+  }
+
+  /**
+   * POO-495/514 V1: resolve a REPLY BY QUOTED TEXT (WeCom replies carry the
+   * quoted message's text, not its id). Newest-first; the first entry whose
+   * `textPrefix` is a non-empty prefix of `quotedText` wins. Entries without
+   * a `textPrefix` (pre-field data) can never match — quoting against an old
+   * log falls back to the current binding instead of a wrong hit.
+   */
+  findByTextPrefix(platform: PlatformType, quotedText: string): OutboundLogEntry | null {
+    if (!quotedText) return null
+    const list = this.entries.get(platform)
+    if (!list) return null
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      const prefix = list[i]!.textPrefix
+      if (typeof prefix === 'string' && prefix.length > 0 && quotedText.startsWith(prefix)) {
+        return list[i]!
+      }
     }
     return null
   }

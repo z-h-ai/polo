@@ -86,6 +86,7 @@ const VIEW_ROUTE_CASES: ViewRouteCase[] = [
   // Settings navigator
   { builder: 'settings', args: 'no args', route: routes.view.settings() },
   { builder: 'settings', args: 'shortcuts', route: routes.view.settings('shortcuts') },
+  { builder: 'project', args: "'proj-1', 'sess-1'", route: routes.view.project('proj-1', 'sess-1') },
 ]
 
 describe('deep-link / routes.view parity', () => {
@@ -115,4 +116,29 @@ describe('deep-link / routes.view parity', () => {
       })
     })
   }
+})
+
+describe('POO-514 V9 — project/session deep-link round trip', () => {
+  it('routes.view.project(projectId) round-trips', () => {
+    const route = routes.view.project('proj-1')
+    expect(route).toBe('project/proj-1')
+    expect(parseRoute(route)).not.toBeNull()
+    const link = parseDeepLink(`poloai://${route}`)
+    expect(link?.view).toBe(route)
+  })
+
+  it('routes.view.project(projectId, sessionId) round-trips', () => {
+    const route = routes.view.project('proj-1', 'sess-1')
+    expect(route).toBe('project/proj-1/session/sess-1')
+    expect(parseRoute(route)).not.toBeNull()
+    const link = parseDeepLink(`poloai://${route}`)
+    expect(link?.view).toBe(route)
+  })
+
+  it('workspace-targeted project/session round-trips with the wsId', () => {
+    const route = routes.view.project('proj-1', 'sess-1')
+    const link = parseDeepLink(`poloai://workspace/ws-9/${route}`)
+    expect(link?.workspaceId).toBe('ws-9')
+    expect(link?.view).toBe(route)
+  })
 })

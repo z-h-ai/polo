@@ -10,10 +10,12 @@ import { fileURLToPath } from 'url'
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
 
-const TOOL_ICONS_DIR = path.join(process.env.HOME!, '.polo-ai/tool-icons')
+// 跟随配置目录（POO-551）：设了 POLO_AI_CONFIG_DIR 就用它，未设时仍是 ~/.polo-ai
+const POLO_AI_ROOT = process.env.POLO_AI_CONFIG_DIR || path.join(process.env.HOME!, '.polo-ai')
+const TOOL_ICONS_DIR = path.join(POLO_AI_ROOT, 'tool-icons')
 const SOURCES_DIR = path.join(
-  process.env.HOME!,
-  '.polo-ai/workspaces/046a02d0-6521-98eb-8756-95ec4bb8c41f/sources'
+  POLO_AI_ROOT,
+  'workspaces/046a02d0-6521-98eb-8756-95ec4bb8c41f/sources'
 )
 const OUTPUT_FILE = path.join(__dirname, 'sample-icons.ts')
 

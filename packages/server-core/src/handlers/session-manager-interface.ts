@@ -32,10 +32,19 @@ import type {
 } from '@polo-ai/shared/protocol'
 import type { SessionBundle, DispatchMode } from '@polo-ai/shared/sessions'
 import type { EventSink } from '../transport'
+import type { FrontDeskCoordinator } from '../messaging-front-desk/index.ts'
 
 export interface ISessionManager {
   /** Present only on the execution host; CLI RPC registration fails closed without it. */
   assertCliSessionOwned?(sessionId: string): void
+
+  /**
+   * POO-514 V6: the messaging front desk (the gateway seam's brain), wired
+   * to THIS manager. Optional — hosts without messaging traffic never build
+   * it; the electron gateway adapter (V7) consumes it via
+   * ConnectorChannelDeps.routeWithFrontDesk.
+   */
+  frontDesk?: FrontDeskCoordinator
 
   // ---------------------------------------------------------------------------
   // Lifecycle
@@ -403,6 +412,69 @@ export interface ISessionManager {
   setAutomationBinder?(
     fn: (input: { workspaceId: string; sessionId: string; topicName: string }) => Promise<void>,
   ): void
+
+  // ---------------------------------------------------------------------------
+  // POO-552 (U3/D1): inbound chat media
+  // ---------------------------------------------------------------------------
+
+  /**
+   * POO-552 (U3): turn ONE downloaded chat attachment (the adapter's tmp
+   * file) into the session's durable attachment pair and hand back the
+   * sendMessage shapes — `FileAttachment` (with `storedPath`, no base64) for
+   * the 3rd arg and `StoredAttachment` for the 4th, byte-identical to the
+   * desktop path-flow store. The source must be a non-empty regular file
+   * realpath-contained inside the OS tmpdir; anything else (and any storage
+   * failure) lands the closed failure vocabulary. Optional: hosts that don't
+   * implement it make the gateway fall back to the legacy inline read.
+   */
+  ingestInboundChatAttachment?(input: {
+    sessionId: string
+    localPath: string
+    name: string
+    mimeType?: string
+    platform: string
+  }): Promise<
+    | { ok: true; fileAttachment: FileAttachment; storedAttachment: StoredAttachment }
+    | { ok: false; reason: 'source_rejected' | 'source_unreadable' | 'empty' | 'store_failed' }
+  >
+
+  /**
+   * POO-552 (U4): archive one already-ingested chat attachment into the
+   * session's bound project library, in the background, best-effort — this
+   * NEVER throws and NEVER retries (Plan §6). Outcomes: `archived` (with the
+   * admin-side asset id/version/final name), `skipped` (no_project for a
+   * session without a project binding; not_authorized when the live
+   * authorization gate fails; too_large beyond the library's per-file cap,
+   * carrying `maxBytes` when known), or `failed` with a short reason.
+   * `storedPath` is the bytes to archive — the caller passes
+   * `originalPath ?? storedPath` so the unresized original lands in the
+   * library. Optional: hosts that don't implement it make the gateway skip
+   * the archive leg entirely.
+   */
+  archiveSessionAttachment?(input: {
+    sessionId: string
+    storedPath: string
+    name: string
+    platform: string
+  }): Promise<
+    | {
+        status: 'archived'
+        assetId: string
+        version: number
+        name: string
+        /**
+         * POO-552 (U5): the bound project's display name for the chat
+         * receipt (messagingMedia.archived{,Renamed} 的 {project} 词槽).
+         * The production implementation resolves it on the archived path
+         * only (skipped paths stay zero-admin-call) and falls back to the
+         * project id when the name lookup fails — the receipt always has a
+         * word to put between the brackets.
+         */
+        projectName?: string
+      }
+    | { status: 'skipped'; reason: 'no_project' | 'not_authorized' | 'too_large'; maxBytes?: number }
+    | { status: 'failed'; reason: string }
+  >
 }
 
 /**

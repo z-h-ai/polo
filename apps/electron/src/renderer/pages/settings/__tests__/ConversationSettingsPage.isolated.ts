@@ -56,8 +56,11 @@ mock.module('@/components/ui/scroll-area', () => ({
 }))
 // Tool-icon table machinery the contract doesn't exercise — the table is a
 // plain counter so the「高级」presence/absence assertion stays honest.
+// EditPopover records its props instead of rendering: the POO-551 review
+// assertions need to see which config path the edit entry received.
+const editPopoverProps: Array<Record<string, unknown>> = []
 mock.module('@/components/ui/EditPopover', () => ({
-  EditPopover: () => null,
+  EditPopover: (props: Record<string, unknown>) => { editPopoverProps.push(props); return null },
   EditButton: () => null,
   getEditConfig: () => ({}),
 }))
@@ -100,7 +103,7 @@ interface HarnessCalls {
   getCapabilityGates: number
 }
 
-function makeApi(options: { gates?: { inline: boolean; canvas: boolean } } = {}): { state: HarnessState; calls: HarnessCalls } {
+function makeApi(options: { gates?: { inline: boolean; canvas: boolean }; failToolIconConfigPath?: boolean } = {}): { state: HarnessState; calls: HarnessCalls } {
   const state: HarnessState = {
     autoCapitalisation: false,
     spellCheck: false,
@@ -173,7 +176,10 @@ function makeApi(options: { gates?: { inline: boolean; canvas: boolean } } = {})
         return state.gates
       },
       getToolIconMappings: async () => [{ iconDataUrl: 'data:image/png;base64,x', displayName: 'read', commands: ['read'] }],
-      getHomeDir: async () => '/tmp/home',
+      getToolIconConfigPath: async () => {
+        if (options.failToolIconConfigPath) throw new Error('CHANNEL_NOT_FOUND')
+        return '/tmp/polo-config/tool-icons/tool-icons.json'
+      },
     },
   })
   return { state, calls }
@@ -200,6 +206,7 @@ const store = getDefaultStore()
 beforeEach(async () => {
   await i18n.changeLanguage('en')
   toasts.length = 0
+  editPopoverProps.length = 0
   store.set(inputSettingsAtom, { autoCapitalisation: false, sendMessageKey: 'enter', spellCheck: false })
   store.set(committedSpaceKindAtom, null)
 })
@@ -285,6 +292,31 @@ describe('ConversationSettingsPage (POO-391 U3)', () => {
     fireEvent.click(screen.getByTestId('conversation-advanced-toggle')) // collapse
     fireEvent.click(screen.getByTestId('conversation-advanced-toggle')) // expand again
     await waitFor(() => expect(screen.queryByTestId('tool-icons-table')).not.toBeNull())
+  })
+
+  it('a failed config-path channel keeps the tool-icon table and only hides the edit entry (POO-551 review)', async () => {
+    // The path channel is remote-eligible: a legacy server rejects it with
+    // CHANNEL_NOT_FOUND. The mappings (local channel) must still land.
+    makeApi({ failToolIconConfigPath: true })
+    act(() => { store.set(committedSpaceKindAtom, 'enterprise') })
+    renderPage()
+    await screen.findByTestId('conversation-advanced-toggle')
+    fireEvent.click(screen.getByTestId('conversation-advanced-toggle'))
+
+    await waitFor(() => expect(screen.getByTestId('tool-icons-table').getAttribute('data-count')).toBe('1'))
+    expect(editPopoverProps).toEqual([])
+  })
+
+  it('the edit entry receives the backend-returned config path (POO-551 review)', async () => {
+    makeApi()
+    act(() => { store.set(committedSpaceKindAtom, 'enterprise') })
+    renderPage()
+    await screen.findByTestId('conversation-advanced-toggle')
+    fireEvent.click(screen.getByTestId('conversation-advanced-toggle'))
+
+    await waitFor(() => expect(editPopoverProps.length).toBeGreaterThan(0))
+    const secondaryAction = editPopoverProps[0]!.secondaryAction as { filePath: string }
+    expect(secondaryAction.filePath).toBe('/tmp/polo-config/tool-icons/tool-icons.json')
   })
 })
 

@@ -1543,6 +1543,33 @@ export interface ElectronAPI {
     | null
   >
 
+  // POO-516 V2 — first-run SETUP + 首次认识 (all device-local; the trusted
+  // account×space scope is derived MAIN-side per call, exactly like the
+  // connectors family — the renderer never names the scope).
+  shouldShowFirstRunSetup(): Promise<boolean>
+  dismissFirstRunSetup(): Promise<void>
+  getUserNoteEntries(): Promise<import('@polo-ai/shared/config/first-run').UserNoteEntry[]>
+  upsertUserNoteEntry(entry: import('@polo-ai/shared/config/first-run').UserNoteEntry): Promise<import('@polo-ai/shared/config/first-run').UserNoteEntry[]>
+  deleteUserNoteEntry(id: string): Promise<import('@polo-ai/shared/config/first-run').UserNoteEntry[]>
+  getFirstRunSuggestions(): Promise<import('@polo-ai/shared/config/first-run').FirstRunSuggestion[]>
+  dismissFirstRunSuggestion(id: string): Promise<import('@polo-ai/shared/config/first-run').FirstRunSuggestion[]>
+  getFrontDeskExcludedProjects(): Promise<string[]>
+  setFrontDeskExcludedProjects(projectIds: string[]): Promise<string[]>
+  /** POO-516 V2: insight:start placeholder until V13 — { started: false, unsupported: true }. */
+  insightStart(): Promise<import('@polo-ai/shared/protocol').FirstInsightStartResult>
+  insightCancel(): Promise<import('@polo-ai/shared/protocol').FirstInsightCancelResult>
+  /** POO-516 V2: 认识 progress push ({ state, source? }) from the local main process. */
+  onInsightProgress(callback: (progress: import('@polo-ai/shared/protocol').FirstInsightProgress) => void): () => void
+
+  // POO-514 V8 — 钉住/解除钉住/列表 (the session menu's messaging pins).
+  /** POO-516 V14: dismiss the insight card (删除 ledger for the insight-sourced notes). */
+  dismissInsight(deletedIds: string[]): Promise<void>
+  dismissInsight(deletedIds: string[]): Promise<void>
+  dismissFirstRunSuggestion(id: string): Promise<import('@polo-ai/shared/config/first-run').FirstRunSuggestion[]>
+  pinConnectorChannel(sessionId: string, platform: string): Promise<{ ok: boolean; channelId: string }>
+  unpinConnectorChannel(platform: string): Promise<{ ok: boolean }>
+  listConnectorPins(): Promise<{ pins: Array<{ sessionId: string; platform: string; channelName?: string; pinnedAt: number }> }>
+
   // ProductSpace consumption (member spaces and the local runtime gate)
   productSpaceList(): Promise<
     | { success: true; contractVersion: number; personalProductSpaceId: string; productSpaces: import('@polo-ai/shared/product-spaces').ProductSpaceSummary[] }
@@ -1963,6 +1990,8 @@ export interface ElectronAPI {
 
   // Tool icon mappings
   getToolIconMappings(): Promise<ToolIconMapping[]>
+  /** POO-551: real tool-icons.json path (follows the config dir; resolved backend-side). */
+  getToolIconConfigPath(): Promise<string>
 
   // Theme (app-level default)
   getAppTheme(): Promise<import('@config/theme').ThemeOverrides | null>

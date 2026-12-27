@@ -10,11 +10,14 @@
  * interactive cards, attachments, and Markdown→post rich-text formatting.
  */
 
-import { writeFileSync } from 'node:fs'
+import { createWriteStream } from 'node:fs'
+import { open, rename, stat, unlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { extname, join } from 'node:path'
+import { basename, extname, join } from 'node:path'
 import { randomBytes } from 'node:crypto'
 import * as lark from '@larksuiteoapi/node-sdk'
+import { getMimeType, getPlatformAttachmentLimits } from '@polo-ai/shared/utils'
+import { attachmentCopy } from '../../attachment-copy'
 import type {
   PlatformAdapter,
   PlatformConfig,
@@ -38,13 +41,28 @@ import {
   isLarkEditExpiredError,
   LARK_MAX_BUTTONS,
 } from './card'
+import {
+  mapLarkOutboundError,
+  PlatformAttachmentError,
+} from './attachment-errors'
 
 /**
- * Hard cap for downloaded attachment size. Matches Telegram's MAX_ATTACHMENT_BYTES
- * — files larger than this would be rejected by `readFileAttachment` anyway, so
- * we fail fast in the adapter with a user-visible reply.
+ * POO-552 (U2): inbound image/file size caps come from the shared platform
+ * limits table (lark: images 10MB / files 30MB, verified against the Feishu
+ * docs — see `packages/shared/src/utils/attachment-limits.ts`). The download
+ * counts bytes as they stream and aborts the moment the cap is exceeded,
+ * deleting the half-written tmp file — there is no whole-file buffer cap to
+ * keep in sync anymore.
  */
-const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
+const LARK_LIMITS = getPlatformAttachmentLimits('lark')
+
+/** Display name used in the shared media copy (`platform` param). */
+const LARK_PLATFORM_NAME = '飞书'
+
+/** Human-rendered byte cap for the user-visible copy (`limit` param). */
+function humanizeLimit(bytes: number): string {
+  return `${Math.round(bytes / 1024 / 1024)}MB`
+}
 
 const NOOP_LOGGER: MessagingLogger = {
   info: () => {},
@@ -117,6 +135,207 @@ function stripMentionPrefix(text: string): string {
 }
 
 /**
+ * POO-552 (U2): normalize Lark's `chat_type` onto the gateway's closed
+ * `'p2p' | 'group'` union. Unknown values stay undefined — the read side is
+ * tolerant and a missing value must never change behaviour (defaults to the
+ * legacy DM reading).
+ */
+export function normalizeLarkChatType(raw: string | undefined): 'p2p' | 'group' | undefined {
+  if (raw === 'p2p' || raw === 'group') return raw
+  return undefined
+}
+
+/**
+ * POO-552 (U2): `image-<yyyyMMdd>-<HHmmss>-<4hex>.<ext>` — the deterministic
+ * image attachment name (Plan §5 U2). `timestampMs` is the message's
+ * `create_time`; `hex` is 4 hex chars.
+ */
+export function larkImageAttachmentName(timestampMs: number, hex: string, ext: string): string {
+  const d = new Date(timestampMs)
+  const pad = (n: number, width: number): string => String(n).padStart(width, '0')
+  const date = `${d.getFullYear()}${pad(d.getMonth() + 1, 2)}${pad(d.getDate(), 2)}`
+  const time = `${pad(d.getHours(), 2)}${pad(d.getMinutes(), 2)}${pad(d.getSeconds(), 2)}`
+  const cleanExt = ext.replace(/^\./, '').toLowerCase()
+  return `image-${date}-${time}-${hex}.${cleanExt || 'jpg'}`
+}
+
+/**
+ * POO-552 (U2): sniff the image extension from the leading magic bytes.
+ * Lark image messages carry no filename/mime — the format is only knowable
+ * from the bytes. Unrecognized payloads default to `jpg` (Lark serves most
+ * images as JPEG).
+ */
+export function sniffImageExtension(header: Buffer): string {
+  if (header.length >= 8 && header[0] === 0x89 && header[1] === 0x50 && header[2] === 0x4e && header[3] === 0x47) return 'png'
+  if (header.length >= 4 && header[0] === 0x47 && header[1] === 0x49 && header[2] === 0x46 && header[3] === 0x38) return 'gif'
+  if (header.length >= 12 && header.subarray(0, 4).toString('ascii') === 'RIFF' && header.subarray(8, 12).toString('ascii') === 'WEBP') return 'webp'
+  if (header.length >= 2 && header[0] === 0x42 && header[1] === 0x4d) return 'bmp'
+  return 'jpg'
+}
+
+/** One settled inbound media download. */
+export type LarkMediaDownloadResult =
+  | { outcome: 'ok'; localPath: string; size: number; extension: string }
+  | { outcome: 'too_large'; limitBytes: number }
+  | { outcome: 'download_failed' }
+
+/** Resolve when the stream emits `event` (or reject when it errors first). */
+function awaitEvent(emitter: NodeJS.EventEmitter, event: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const onEvent = () => {
+      emitter.off('error', onError)
+      resolve()
+    }
+    const onError = (err: unknown) => {
+      emitter.off(event, onEvent)
+      reject(err instanceof Error ? err : new Error(String(err)))
+    }
+    emitter.once(event, onEvent)
+    emitter.once('error', onError)
+  })
+}
+
+/**
+ * Pick the final file extension: images are sniffed from the leading magic
+ * bytes (Lark image messages carry no format metadata); everything else uses
+ * the sender-supplied filename's extension, falling back to `bin`.
+ */
+async function resolveFinalExtension(
+  filePath: string,
+  options: { sniffImage: boolean; fallbackName: string },
+): Promise<string> {
+  if (options.sniffImage) {
+    try {
+      const handle = await open(filePath, 'r')
+      try {
+        const header = Buffer.alloc(16)
+        const { bytesRead } = await handle.read(header, 0, header.length, 0)
+        return sniffImageExtension(header.subarray(0, bytesRead))
+      } finally {
+        await handle.close()
+      }
+    } catch {
+      return 'jpg'
+    }
+  }
+  const fromName = extname(options.fallbackName).replace(/^\./, '').toLowerCase()
+  return fromName || 'bin'
+}
+
+/**
+ * POO-552 (U2/D3) — stream-counted Lark resource download.
+ *
+ * The bytes flow to a tmp file through `getReadableStream()` while a counter
+ * accumulates; the moment the running total exceeds `limitBytes` BOTH streams
+ * are destroyed, the half-written file is deleted and the outcome is
+ * `too_large` (never `ok` with a truncated file). When the SDK build exposes
+ * no stream (older shapes), the fallback writes the whole file and stats it
+ * afterwards — over-limit copies are still deleted (Plan §8: 无流退化为
+ * writeFile 后 stat). Any SDK/read/write failure deletes the partial file and
+ * lands `download_failed`. This function never leaves a temp file behind on
+ * a non-ok outcome.
+ */
+export async function downloadLarkResourceCounted(args: {
+  fetchResource: () => Promise<LarkResourceDownload | null>
+  limitBytes: number | null
+  /** True for image messages — the extension is sniffed from the bytes. */
+  sniffImage: boolean
+  /** Sender-supplied filename (or image default); extension source for non-sniffed files. */
+  fallbackName: string
+  /** Directory for the temp file (defaults to the OS tmpdir). */
+  tmpDir?: string
+}): Promise<LarkMediaDownloadResult> {
+  const dir = args.tmpDir ?? tmpdir()
+  const token = randomBytes(8).toString('hex')
+  const tempPath = join(dir, `lark-${token}.part`)
+  let resource: LarkResourceDownload | null
+  try {
+    resource = await args.fetchResource()
+  } catch {
+    return { outcome: 'download_failed' }
+  }
+  if (!resource) return { outcome: 'download_failed' }
+
+  try {
+    const streamFactory = resource.getReadableStream
+    if (typeof streamFactory === 'function') {
+      // Counted streaming path — abort the moment the cap is exceeded.
+      const source = streamFactory.call(resource)
+      const writeStream = createWriteStream(tempPath)
+      let size = 0
+      let overLimit = false
+      await new Promise<void>((resolve, reject) => {
+        source.on('data', (chunk: Buffer) => {
+          if (overLimit) return
+          size += chunk.length
+          if (args.limitBytes !== null && size > args.limitBytes) {
+            overLimit = true
+            source.destroy()
+            writeStream.destroy()
+            resolve()
+            return
+          }
+          writeStream.write(chunk)
+        })
+        source.on('error', err => {
+          writeStream.destroy()
+          reject(err instanceof Error ? err : new Error(String(err)))
+        })
+        source.on('end', () => {
+          writeStream.end(() => resolve())
+        })
+        writeStream.on('error', err => {
+          source.destroy()
+          reject(err instanceof Error ? err : new Error(String(err)))
+        })
+      })
+      if (overLimit) {
+        await awaitEvent(writeStream, 'close').catch(() => {})
+        await unlink(tempPath).catch(() => {})
+        return { outcome: 'too_large', limitBytes: args.limitBytes ?? 0 }
+      }
+      // Normal end: the write side finished (end-callback resolved above).
+      return await finalizeDownloadedResource(tempPath, size, dir, token, args)
+    }
+
+    // Fallback: whole-file write, then stat — the cap is enforced on the
+    // settled file (易错清单 7: no uncounted whole-file branch).
+    await resource.writeFile(tempPath)
+    const info = await stat(tempPath)
+    if (args.limitBytes !== null && info.size > args.limitBytes) {
+      await unlink(tempPath).catch(() => {})
+      return { outcome: 'too_large', limitBytes: args.limitBytes }
+    }
+    return await finalizeDownloadedResource(tempPath, info.size, dir, token, args)
+  } catch {
+    await unlink(tempPath).catch(() => {})
+    return { outcome: 'download_failed' }
+  }
+}
+
+/** Rename the settled `.part` file onto its final extensioned `lark-` name. */
+async function finalizeDownloadedResource(
+  tempPath: string,
+  size: number,
+  dir: string,
+  token: string,
+  args: { sniffImage: boolean; fallbackName: string },
+): Promise<LarkMediaDownloadResult> {
+  const extension = await resolveFinalExtension(tempPath, {
+    sniffImage: args.sniffImage,
+    fallbackName: args.fallbackName,
+  })
+  const localPath = join(dir, `lark-${token}.${extension}`)
+  try {
+    await rename(tempPath, localPath)
+  } catch {
+    // Rename failure keeps the .part path — the download itself is intact.
+    return { outcome: 'ok', localPath: tempPath, size, extension }
+  }
+  return { outcome: 'ok', localPath, size, extension }
+}
+
+/**
  * Narrow projection over the SDK's `Client` for the methods we actually call.
  * The SDK's full type union is enormous (~250k lines) and changes shape between
  * minor versions; pinning a hand-rolled interface keeps our adapter loosely
@@ -137,6 +356,20 @@ interface LarkClient {
         path: { message_id: string }
         data: { content: string }
       }) => Promise<unknown>
+      /**
+       * POO-552 (U2): the resource download call. The SDK returns a stream
+       * wrapper — `{ writeFile(path), getReadableStream(), headers }` — where
+       * the stream is a Node Readable (axios `responseType: 'stream'`). We
+       * consume `getReadableStream()` to COUNT bytes while writing; when a
+       * given SDK build only exposes `writeFile`, the fallback writes whole
+       * and stats afterwards (Plan §8).
+       */
+      resource: {
+        get: (args: {
+          path: { message_id: string; file_key: string }
+          params: { type: 'image' | 'file' }
+        }) => Promise<LarkResourceDownload | null>
+      }
     }
     file: {
       create: (args: {
@@ -152,12 +385,26 @@ interface LarkClient {
 }
 
 /**
+ * The stream wrapper shape `im.message.resource.get` resolves to (verified
+ * against node_modules/@larksuiteoapi/node-sdk/lib: each endpoint's `get`
+ * returns `{ writeFile, getReadableStream, headers }` over an axios stream
+ * response). `writeFile` throws "The stream has already been consumed" if
+ * the stream was taken first — the two accessors are mutually exclusive.
+ */
+export interface LarkResourceDownload {
+  writeFile: (path: string) => Promise<string>
+  getReadableStream?: () => import('node:stream').Readable
+  headers?: Record<string, unknown>
+}
+
+/**
  * Flat shape after the SDK's `EventDispatcher.parse()` unwraps the v2 envelope.
  * The dispatcher merges `{schema, header, event}` into a single object before
  * invoking handlers, so payload fields land at the top level — there is no
- * outer `.event` accessor.
+ * outer `.event` accessor. Exported so the media tests can drive the inbound
+ * path with exact SDK payloads.
  */
-interface LarkMessageEvent {
+export interface LarkMessageEvent {
   sender: {
     sender_id?: { user_id?: string; open_id?: string; union_id?: string }
   }
@@ -202,6 +449,11 @@ export class LarkAdapter implements PlatformAdapter {
     maxMessageLength: 30000,
     markdown: 'lark-post',
     webhookSupport: false,
+    media: {
+      inbound: ['photo', 'document'],
+      outboundImage: true,
+      outboundFile: true,
+    },
   }
 
   private client: LarkClient | null = null
@@ -545,35 +797,60 @@ export class LarkAdapter implements PlatformAdapter {
     caption?: string,
     _opts?: SendOptions,
   ): Promise<SentMessage> {
-    if (!this.client) throw new Error('Lark adapter is not connected')
+    if (!this.client) {
+      throw new PlatformAttachmentError('not_connected', this.platform, 'Lark adapter is not connected')
+    }
 
     const isImage = /\.(jpe?g|png|gif|webp|bmp)$/i.test(filename)
 
-    let content: string
-    let msgType: 'image' | 'file'
-    if (isImage) {
-      const upload = await this.client.im.image.create({
-        data: { image_type: 'message', image: file },
-      })
-      const imageKey = upload?.image_key
-      if (!imageKey) throw new Error('Lark image upload returned no image_key')
-      content = JSON.stringify({ image_key: imageKey })
-      msgType = 'image'
-    } else {
-      const upload = await this.client.im.file.create({
-        data: { file_type: 'stream', file_name: filename, file: file },
-      })
-      const fileKey = upload?.file_key
-      if (!fileKey) throw new Error('Lark file upload returned no file_key')
-      content = JSON.stringify({ file_key: fileKey, file_name: filename })
-      msgType = 'file'
+    // POO-552 (U2/D3) — outbound size pre-check BEFORE any SDK call. The
+    // bytes are already in memory, so the buffer length IS the stat: an
+    // over-limit payload is refused here, mapped onto the closed vocabulary,
+    // and never reaches the upload endpoints.
+    const outboundLimit = isImage
+      ? (LARK_LIMITS?.outboundImageBytes ?? null)
+      : (LARK_LIMITS?.outboundFileBytes ?? null)
+    if (outboundLimit !== null && file.byteLength > outboundLimit) {
+      throw new PlatformAttachmentError(
+        'too_large',
+        this.platform,
+        `Lark outbound ${isImage ? 'image' : 'file'} exceeds ${humanizeLimit(outboundLimit)} (${file.byteLength} bytes)`,
+      )
     }
 
-    const result = await this.client.im.message.create({
-      params: { receive_id_type: 'chat_id' },
-      data: { receive_id: channelId, msg_type: msgType, content },
-    })
-    const messageId = result?.data?.message_id ?? ''
+    let content: string
+    let msgType: 'image' | 'file'
+    let messageId = ''
+    try {
+      if (isImage) {
+        const upload = await this.client.im.image.create({
+          data: { image_type: 'message', image: file },
+        })
+        const imageKey = upload?.image_key
+        if (!imageKey) throw new Error('Lark image upload returned no image_key')
+        content = JSON.stringify({ image_key: imageKey })
+        msgType = 'image'
+      } else {
+        const upload = await this.client.im.file.create({
+          data: { file_type: 'stream', file_name: filename, file: file },
+        })
+        const fileKey = upload?.file_key
+        if (!fileKey) throw new Error('Lark file upload returned no file_key')
+        content = JSON.stringify({ file_key: fileKey, file_name: filename })
+        msgType = 'file'
+      }
+
+      const result = await this.client.im.message.create({
+        params: { receive_id_type: 'chat_id' },
+        data: { receive_id: channelId, msg_type: msgType, content },
+      })
+      messageId = result?.data?.message_id ?? ''
+    } catch (err: unknown) {
+      throw mapLarkOutboundError(err, this.platform)
+    }
+
+    // Image/file messages never land in the edit-type map (same as before
+    // the media rework) — only text/post sends are editable.
 
     // Lark can't combine caption + file in one message. If the caller wants a
     // caption, send it as a follow-up text message (best-effort).
@@ -632,6 +909,7 @@ export class LarkAdapter implements PlatformAdapter {
         text: cleaned,
         timestamp: parseInt(message.create_time, 10) || Date.now(),
         raw: message,
+        ...(normalizeLarkChatType(message.chat_type) ? { chatType: normalizeLarkChatType(message.chat_type) } : {}),
       }
       await this.messageHandler(msg)
       return
@@ -652,10 +930,24 @@ export class LarkAdapter implements PlatformAdapter {
   }
 
   private async handleAttachmentMessage(data: LarkMessageEvent): Promise<void> {
-    if (!this.client || !this.messageHandler) return
+    if (!this.client) return
     const { sender, message } = data
     const senderId =
       sender.sender_id?.user_id ?? sender.sender_id?.open_id ?? sender.sender_id?.union_id ?? ''
+    const chatType = normalizeLarkChatType(message.chat_type)
+
+    // POO-552 (U2): group-chat images/files are silently dropped — W1 ships
+    // DM media only. No download, no reply, no handler call; a missing
+    // chat_type keeps the legacy (process it) reading.
+    if (chatType === 'group') {
+      this.log.info('[lark] dropped group media message', {
+        event: 'lark_group_media_dropped',
+        messageType: message.message_type,
+        chatId: message.chat_id,
+        messageId: message.message_id,
+      })
+      return
+    }
 
     let parsedContent: { image_key?: string; file_key?: string; file_name?: string }
     try {
@@ -677,23 +969,70 @@ export class LarkAdapter implements PlatformAdapter {
       })
       return
     }
-    const fallbackName = isImage
-      ? `image-${randomBytes(4).toString('hex')}.jpg`
-      : parsedContent.file_name ?? `file-${randomBytes(4).toString('hex')}.bin`
+    const kindCopy = isImage ? '图片' : '文件'
+    // One 4-hex token per attachment: names the pre-download placeholder AND
+    // the final attachment name, so both spellings stay consistent.
+    const imageHex = randomBytes(2).toString('hex')
+    const messageTimeMs = parseInt(message.create_time, 10) || Date.now()
+    const fileName = isImage
+      ? larkImageAttachmentName(messageTimeMs, imageHex, 'jpg')
+      : basename(parsedContent.file_name ?? '') || `file-${randomBytes(2).toString('hex')}.bin`
 
-    const localPath = await this.downloadResource({
-      messageId: message.message_id,
-      fileKey,
-      filename: fallbackName,
-      isImage,
+    // POO-552 (U2/D3): stream-counted download against the platform's own
+    // inbound cap (lark: 10MB images / 30MB files). Over the cap → abort
+    // mid-stream, delete the half-written file, tell the user in chat, and
+    // never invoke the handler. SDK/IO failure → same "not received" reply
+    // with the download-failed wording.
+    const limitBytes = isImage
+      ? (LARK_LIMITS?.inboundImageBytes ?? null)
+      : (LARK_LIMITS?.inboundFileBytes ?? null)
+    const result = await downloadLarkResourceCounted({
+      fetchResource: () => this.client!.im.message.resource.get({
+        path: { message_id: message.message_id, file_key: fileKey },
+        params: { type: isImage ? 'image' : 'file' },
+      }),
+      limitBytes,
+      sniffImage: isImage,
+      fallbackName: fileName,
     })
-    if (!localPath) return
 
+    if (result.outcome === 'too_large') {
+      this.log.warn('[lark] inbound attachment over platform limit', {
+        event: 'lark_inbound_too_large',
+        messageId: message.message_id,
+        fileKey,
+        limitBytes: result.limitBytes,
+      })
+      await this.replyMediaCopy(message.chat_id, 'messagingMedia.inboundTooLarge', {
+        platform: LARK_PLATFORM_NAME,
+        limit: humanizeLimit(result.limitBytes),
+        kind: kindCopy,
+      })
+      return
+    }
+    if (result.outcome === 'download_failed') {
+      this.log.warn('[lark] resource download failed', {
+        event: 'lark_resource_download_failed',
+        messageId: message.message_id,
+        fileKey,
+      })
+      await this.replyMediaCopy(message.chat_id, 'messagingMedia.inboundDownloadFailed', {
+        platform: LARK_PLATFORM_NAME,
+        kind: kindCopy,
+      })
+      return
+    }
+
+    if (!this.messageHandler) return
     const incomingAttachment: IncomingAttachment = {
       type: isImage ? 'photo' : 'document',
       fileId: fileKey,
-      fileName: fallbackName,
-      localPath,
+      fileName: isImage
+        ? larkImageAttachmentName(messageTimeMs, imageHex, result.extension)
+        : fileName,
+      mimeType: getMimeType(`file.${result.extension}`),
+      fileSize: result.size,
+      localPath: result.localPath,
     }
     const msg: IncomingMessage = {
       platform: 'lark',
@@ -704,69 +1043,29 @@ export class LarkAdapter implements PlatformAdapter {
       attachments: [incomingAttachment],
       timestamp: parseInt(message.create_time, 10) || Date.now(),
       raw: message,
+      ...(chatType ? { chatType } : {}),
     }
     await this.messageHandler(msg)
   }
 
   /**
-   * Download a Lark resource (image or file) to a local temp path.
-   *
-   * Lark resource URLs require bearer-token auth; we can't hand a URL to the
-   * router. Instead we stream the binary to a temp file and emit `localPath`,
-   * matching the Telegram pattern.
+   * Best-effort user-visible media reply via the shared gateway copy
+   * resolver (Plan 附录 B keys — never hard-coded strings here). A reply
+   * failure must not crash the event handler; it lands in the log.
    */
-  private async downloadResource(args: {
-    messageId: string
-    fileKey: string
-    filename: string
-    isImage: boolean
-  }): Promise<string | null> {
-    if (!this.client) return null
+  private async replyMediaCopy(
+    channelId: string,
+    key: string,
+    params: Record<string, string | number>,
+  ): Promise<void> {
     try {
-      // The SDK's `im.message.resource.get` returns a Node stream-like object
-      // with a `writeFile` helper for the common case. We use that for size+brevity.
-      const sdkResource = await (
-        (this.client as unknown as {
-          im: {
-            message: {
-              resource: {
-                get: (args: {
-                  path: { message_id: string; file_key: string }
-                  params: { type: 'image' | 'file' }
-                }) => Promise<{ writeFile: (path: string) => Promise<void> } & Record<string, unknown>>
-              }
-            }
-          }
-        }).im.message.resource.get
-      )({
-        path: { message_id: args.messageId, file_key: args.fileKey },
-        params: { type: args.isImage ? 'image' : 'file' },
-      })
-
-      const ext = extname(args.filename) || (args.isImage ? '.jpg' : '.bin')
-      const localPath = join(tmpdir(), `lark-${randomBytes(8).toString('hex')}${ext}`)
-      // Different SDK versions expose either `writeFile`, `file` (Buffer), or
-      // a plain Node Readable. Handle the common shapes.
-      if (typeof sdkResource.writeFile === 'function') {
-        await sdkResource.writeFile(localPath)
-      } else if (sdkResource.file instanceof Buffer) {
-        const buf = sdkResource.file
-        if (buf.length > MAX_ATTACHMENT_BYTES) {
-          throw new Error(`attachment exceeds ${MAX_ATTACHMENT_BYTES} bytes`)
-        }
-        writeFileSync(localPath, buf)
-      } else {
-        throw new Error('Lark resource SDK returned an unsupported shape')
-      }
-      return localPath
+      await this.sendText(channelId, attachmentCopy(key, params))
     } catch (err: unknown) {
-      this.log.warn('[lark] resource download failed', {
-        event: 'lark_resource_download_failed',
-        messageId: args.messageId,
-        fileKey: args.fileKey,
+      this.log.warn('[lark] media reply failed', {
+        event: 'lark_media_reply_failed',
+        copyKey: key,
         error: err instanceof Error ? err.message : String(err),
       })
-      return null
     }
   }
 

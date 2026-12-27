@@ -288,6 +288,8 @@ export class Commands {
         msg.senderName,
         undefined,
         msg.threadId,
+        undefined,
+        msg.chatType,
       )
 
       const displayName = session.name || session.id
@@ -343,6 +345,8 @@ export class Commands {
         msg.senderName,
         undefined,
         msg.threadId,
+        undefined,
+        msg.chatType,
       )
 
       this.log.info('chat bound to existing session', {
@@ -512,6 +516,8 @@ export class Commands {
       msg.senderName,
       undefined,
       msg.threadId,
+      undefined,
+      msg.chatType,
     )
 
     this.log.info('pairing code redeemed', {

@@ -27,7 +27,6 @@ import { attachDesktopManagedRuntime } from '@polo-ai/server-core/runtime/cli-ma
  */
 
 import { join } from 'node:path'
-import { homedir } from 'node:os'
 import { readFileSync, existsSync } from 'node:fs'
 import { version as packageVersion } from '../package.json'
 import { enableDebug } from '@polo-ai/shared/utils/debug'
@@ -43,6 +42,7 @@ import {
   getWorkspaces,
   setInvocationLlmConnections,
 } from '@polo-ai/shared/config'
+import { CONFIG_DIR } from '@polo-ai/shared/config/paths'
 import { RootedSessionStorage } from '@polo-ai/shared/sessions'
 import { processIdentityMatches } from '@polo-ai/shared/utils'
 import { createMessagingBootstrap, type MessagingBootstrapHandle } from '@polo-ai/messaging-gateway'
@@ -338,7 +338,8 @@ const instance = await (async () => {
             sessionManager,
             credentialManager: getCredentialManager(),
             getMessagingDir: (wsId: string) =>
-              join(homedir(), '.polo-ai', 'workspaces', wsId, 'messaging'),
+              // 跟随配置目录（POO-551），未设置时仍是 ~/.polo-ai
+              join(CONFIG_DIR, 'workspaces', wsId, 'messaging'),
             // Headless has no legacy messaging dir — workspaces start clean.
             whatsapp: {
               workerEntry: waWorkerEntry,

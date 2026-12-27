@@ -13,6 +13,20 @@ import { generateLabelId } from './id.ts';
 import type { LabelConfig, CreateLabelInput, UpdateLabelInput } from './types.ts';
 
 /**
+ * POO-514 V3: thrown when a protected label (the four source presets) is
+ * renamed or deleted. The exact string is the wire contract — the renderer
+ * surfaces label.source.protectedHint on it (server-core rpc passes the
+ * message through unchanged).
+ */
+export const LABEL_PROTECTED_ERROR = 'LABEL_PROTECTED';
+
+function assertNotProtected(label: LabelConfig): void {
+  if (label.protected === true) {
+    throw new Error(LABEL_PROTECTED_ERROR);
+  }
+}
+
+/**
  * Create a new label.
  * Inserts into the specified parent's children array, or at root level.
  * Generates a globally unique id from the name (legacy slug for English-ish
@@ -86,7 +100,11 @@ export function ensureLabelsExist(
 /**
  * Update an existing label (name, color, valueType).
  * Cannot change the ID or hierarchy position.
+ * Renaming a PROTECTED label (source preset) throws LABEL_PROTECTED — the
+ * presets' names ARE their meaning (label.source.protectedHint); color edits
+ * stay allowed.
  * @throws Error if label not found
+ * @throws Error LABEL_PROTECTED when renaming a protected label
  */
 export function updateLabel(
   workspaceRootPath: string,
@@ -100,6 +118,9 @@ export function updateLabel(
     throw new Error(`Label '${labelId}' not found`);
   }
 
+  // POO-514 V3: source presets cannot be renamed (改名 = 改 their meaning).
+  if (updates.name !== undefined) assertNotProtected(label);
+
   if (updates.name !== undefined) label.name = updates.name;
   if (updates.color !== undefined) label.color = updates.color;
   // valueType: set to new value, or delete to revert to boolean label
@@ -112,13 +133,25 @@ export function updateLabel(
 /**
  * Delete a label and all its descendants.
  * Strips removed labels from all sessions that reference them.
+ * Deleting a PROTECTED label (source preset) throws LABEL_PROTECTED before
+ * anything is removed.
  * @returns Number of sessions that had labels stripped
+ * @throws Error if label not found
+ * @throws Error LABEL_PROTECTED when the label is protected
  */
 export function deleteLabel(
   workspaceRootPath: string,
   labelId: string
 ): { stripped: number } {
   const config = loadLabelConfig(workspaceRootPath);
+
+  const target = findLabelById(config.labels, labelId);
+  if (!target) {
+    throw new Error(`Label '${labelId}' not found`);
+  }
+  // POO-514 V3: fail BEFORE stripping sessions — a rejected delete must
+  // leave config.json and every session untouched.
+  assertNotProtected(target);
 
   // Collect all IDs that will be removed (the label + all descendants)
   const descendantIds = getDescendantIds(config.labels, labelId);
