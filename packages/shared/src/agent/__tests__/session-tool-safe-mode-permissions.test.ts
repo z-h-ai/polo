@@ -106,20 +106,26 @@ describe('delegate three-mode verdict is channel-independent (POO-535, UC-04)', 
 });
 
 describe('pinDelegateCapabilityToMode（P0-1：受限模式钉档，owner 裁决）', () => {
-  // safe / ask → read（write/bash 请求降为 read）；allow-all / 未知 / 缺省
-  // → 照请求。只紧不松。
-  it('safe 与 ask 一律钉 read；allow-all 与缺省照请求', async () => {
+  // planMode 开 / ask → read（write/bash 请求降为 read）；allow-all 与缺省
+  // gate → 照请求。只紧不松。（POO-565 审查 P2-2：裸字符串兼容重载已删——
+  // 唯一生产调用方传完整 PermissionGate 对象，用例随之改为 gate 对象。）
+  it('planMode 开与 ask 一律钉 read；allow-all 与缺省照请求', async () => {
     const { pinDelegateCapabilityToMode } = await import('../delegate/contract.ts');
-    for (const mode of [READ_ONLY_PROBE, 'ask'] as const) {
-      expect(pinDelegateCapabilityToMode('read', mode)).toBe('read');
-      expect(pinDelegateCapabilityToMode('write', mode)).toBe('read');
-      expect(pinDelegateCapabilityToMode('bash', mode)).toBe('read');
+    const pinnedGates = [
+      READ_ONLY_PROBE,
+      { permissionMode: 'ask' as const, planMode: false },
+      { permissionMode: 'ask' as const, planMode: true },
+    ];
+    for (const gate of pinnedGates) {
+      expect(pinDelegateCapabilityToMode('read', gate)).toBe('read');
+      expect(pinDelegateCapabilityToMode('write', gate)).toBe('read');
+      expect(pinDelegateCapabilityToMode('bash', gate)).toBe('read');
     }
-    expect(pinDelegateCapabilityToMode('read', 'allow-all')).toBe('read');
-    expect(pinDelegateCapabilityToMode('write', 'allow-all')).toBe('write');
-    expect(pinDelegateCapabilityToMode('bash', 'allow-all')).toBe('bash');
-    // 未知/缺省模式不钉（照请求——协调器侧 undefined 的历史调用方）。
+    const allowAllOff = { permissionMode: 'allow-all' as const, planMode: false };
+    expect(pinDelegateCapabilityToMode('read', allowAllOff)).toBe('read');
+    expect(pinDelegateCapabilityToMode('write', allowAllOff)).toBe('write');
+    expect(pinDelegateCapabilityToMode('bash', allowAllOff)).toBe('bash');
+    // 缺省 gate 不钉（照请求——协调器侧 undefined 的调用方）。
     expect(pinDelegateCapabilityToMode('bash', undefined)).toBe('bash');
-    expect(pinDelegateCapabilityToMode('write', 'some-future-mode')).toBe('write');
   });
 });

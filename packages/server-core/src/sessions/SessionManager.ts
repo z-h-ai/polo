@@ -22288,17 +22288,23 @@ export class SessionManager implements ISessionManager {
     if (!managed) return
 
     const diagnosticsBefore = getPermissionModeDiagnostics(sessionId)
-    if (managed.planMode === true && diagnosticsBefore.planMode === value) {
-      return
-    }
+    // Review fix (P1-1): the ONLY no-op guard is "mirror and authority BOTH
+    // already match the requested value". (The deleted first guard —
+    // `mirror === true && authority === value` — silently returned on the
+    // value=false drift case (mirror ON, authority OFF), leaving the mirror
+    // stuck ON with no event and no persistence; the reload then resurrected
+    // the overlay.)
     if (managed.planMode === value && diagnosticsBefore.planMode === value) {
       return
     }
 
     // In-memory mirror first, then reconcile the authoritative mode-manager state.
+    // Review fix (P1-1): when the mirror does NOT change, the setPlanMode call
+    // below is pure drift self-heal — changedBy is 'restore', not 'user'.
+    const mirrorChanges = managed.planMode !== value
     managed.planMode = value
     if (diagnosticsBefore.planMode !== value) {
-      setPlanMode(sessionId, value, { changedBy: 'user' })
+      setPlanMode(sessionId, value, { changedBy: mirrorChanges ? 'user' : 'restore' })
     }
 
     const diagnostics = getPermissionModeDiagnostics(sessionId)

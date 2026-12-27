@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it } from 'bun:test';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { loadWorkspaceConfig } from '../storage.ts';
+import { loadWorkspaceConfig, saveWorkspaceConfig } from '../storage.ts';
 
 const tempDirs: string[] = [];
 
@@ -90,5 +90,45 @@ describe('workspace storage: config normalization', () => {
     const loaded = loadWorkspaceConfig(workspaceRoot);
     expect(loaded).not.toBeNull();
     expect(loaded?.defaults?.thinkingLevel).toBe('medium');
+  });
+
+  it('a save round trip keeps the decoded legacy safe default as plan ON (review P1-2)', () => {
+    // The review's ws-roundtrip2 scenario: a stored 'safe' decodes to
+    // {ask, plan ON} on load; saving the loaded config after touching an
+    // UNRELATED key must re-encode the gate ('safe' on disk), or the next
+    // load silently loses the plan overlay.
+    const workspaceRoot = mkdtempSync(join(tmpdir(), 'ws-safe-roundtrip-'));
+    tempDirs.push(workspaceRoot);
+
+    writeFileSync(
+      join(workspaceRoot, 'config.json'),
+      JSON.stringify({
+        id: 'ws_1',
+        name: 'w',
+        slug: 'w',
+        defaults: { permissionMode: 'safe', cyclablePermissionModes: ['safe', 'allow-all'] },
+      }, null, 2),
+      'utf-8',
+    );
+
+    const load1 = loadWorkspaceConfig(workspaceRoot);
+    expect(load1?.defaults?.permissionMode).toBe('ask');
+    expect(load1?.defaults?.planMode).toBe(true);
+
+    // A settings save that only touches a non-permission key.
+    if (load1) {
+      load1.defaults!.cyclablePermissionModes = ['ask', 'allow-all'];
+      saveWorkspaceConfig(workspaceRoot, load1);
+
+      // The disk encoding is the legacy 'safe' again (ask + plan ON).
+      const onDisk = JSON.parse(readFileSync(join(workspaceRoot, 'config.json'), 'utf-8')) as { defaults?: Record<string, unknown> };
+      expect(onDisk.defaults?.permissionMode).toBe('safe');
+      expect(onDisk.defaults).not.toHaveProperty('planMode');
+
+      // And the NEXT load still sees the plan overlay ON.
+      const load2 = loadWorkspaceConfig(workspaceRoot);
+      expect(load2?.defaults?.permissionMode).toBe('ask');
+      expect(load2?.defaults?.planMode).toBe(true);
+    }
   });
 });

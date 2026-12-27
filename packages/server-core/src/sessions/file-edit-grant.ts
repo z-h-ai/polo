@@ -246,9 +246,11 @@ export async function runDeferredFileEditRetry(input: RunDeferredFileEditRetryIn
   const { entry } = input
 
   // ② the per-turn policy verdicts, re-checked NOW (review P1-6).
-  // POO-565: the plan overlay (or the legacy 'safe' spelling) blocks the
-  // queued edit — a session that switched to plan mode must not land it.
-  if (input.pipelineContext.sessionPermissionMode === 'safe' || input.pipelineContext.sessionPlanMode === true) {
+  // POO-565: the plan overlay blocks the queued edit — a session that
+  // switched to plan mode must not land it. (The legacy 'safe' spelling never
+  // reaches this layer: both producers hand over the runtime PermissionMode,
+  // review P2-1 — the dead `=== 'safe'` arm is gone.)
+  if (input.pipelineContext.sessionPlanMode === true) {
     return { status: 'blocked', reason: 'policy_forbidden', detail: 'the session switched to plan mode before the queued edit could land' }
   }
   if (input.projectFilesWritable === false) {

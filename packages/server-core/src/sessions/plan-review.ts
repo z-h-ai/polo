@@ -183,10 +183,27 @@ export async function resolvePlanReview(
   managed: ManagedSessionLike,
   action: PlanReviewAction,
 ): Promise<void> {
-  const pending = managed.pendingPlanReview
+  let pending = managed.pendingPlanReview
   if (!pending) {
-    sessionLog.warn(`resolvePlanReview: session ${managed.id} has no pendingPlanReview (action=${action.action})`)
-    return
+    // Review fix (P1-3): sessions persisted by pre-U4 builds carry awaiting
+    // plan messages but NO pendingPlanReview header — the early return made
+    // the accept exit a no-op while the renderer still sent its approval
+    // message (the turn ran read-only). Derive the record from the awaiting
+    // plan message for the action's planPath; keep the early return only when
+    // there is genuinely nothing awaiting.
+    const awaiting = action.planPath
+      ? managed.messages.find(m => m.role === 'plan' && m.planPath === action.planPath && m.planReviewState === undefined)
+      : managed.messages.find(m => m.role === 'plan' && m.planReviewState === undefined)
+    if (!awaiting?.planPath) {
+      sessionLog.warn(`resolvePlanReview: session ${managed.id} has no pendingPlanReview (action=${action.action})`)
+      return
+    }
+    pending = {
+      planPath: awaiting.planPath,
+      planMessageId: awaiting.id,
+      submittedAt: typeof awaiting.timestamp === 'number' ? awaiting.timestamp : host.monotonic(),
+    }
+    managed.pendingPlanReview = pending
   }
   const planPath = action.planPath || pending.planPath
 

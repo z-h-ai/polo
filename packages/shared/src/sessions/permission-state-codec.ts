@@ -64,7 +64,10 @@ export function decodePermissionState(
   const planModeField = planModeRaw === true;
 
   if (normalized === 'safe' || normalized === 'explore') {
-    // Adjudication A: Claude-backend sessions treat stored 'safe' as plan OFF.
+    // Adjudication A (裁决 A): Claude-backend sessions treat stored 'safe' as
+    // plan OFF. TODO(POO-565-U7): 由 U7 在头部解码调用点（jsonl.ts 的
+    // normalizeHeaderPermissionModes）按 connectionUsesClaudeBackend 传入，
+    // 见 POO-565 U7 — 本批没有任何调用点传该 flag，分支保持死置。
     if (options?.claudeLegacySafeMeansPlanOff) {
       return { permissionMode: 'ask', planMode: false };
     }

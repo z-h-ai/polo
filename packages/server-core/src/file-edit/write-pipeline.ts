@@ -25,6 +25,7 @@ import { basename, dirname, join } from 'path'
 import { randomBytes } from 'crypto'
 import { homedir, tmpdir } from 'os'
 import { CONFIG_DIR } from '@polo-ai/shared/config'
+import type { PermissionMode } from '@polo-ai/shared/agent/mode-types'
 import { SENSITIVE_PATH_PATTERNS, validateFilePath, getWorkspaceAllowedDirs } from '../handlers/utils'
 import {
   FILE_HISTORY_LIMITS,
@@ -144,8 +145,8 @@ export interface WritePipelineContext {
   workspaceDir?: string
   projectLocalDir?: string
   workingDirectory?: string
-  /** The session's permission mode (assistant writes in `ask` need grants). */
-  sessionPermissionMode?: 'safe' | 'ask' | 'allow-all'
+  /** The session's permission mode (assistant writes in `ask` need grants). POO-565: the runtime base mode — the legacy 'safe' spelling never reaches this layer. */
+  sessionPermissionMode?: PermissionMode
   /** POO-565: the plan overlay — a queued edit must not land while it is on. */
   sessionPlanMode?: boolean
   sessionId?: string

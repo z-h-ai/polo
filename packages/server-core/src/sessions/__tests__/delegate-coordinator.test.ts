@@ -105,6 +105,8 @@ const input = (overrides?: Record<string, unknown>) => ({
 // 缺省 CTX 走 allow-all（不受钉档影响）；受限模式（safe/ask）的钉档语义
 // 由九格矩阵与 pinDelegateCapabilityToMode 的用例显式覆盖。
 const CTX = { sessionId: 'sess', turnId: 'turn', parentToolUseId: 'parent', permissionMode: 'allow-all' as const };
+// POO-565 review P2-3: ctx 完全不带权限态——合同层缺省语义「照请求」。
+const CTX_NO_MODE = { sessionId: 'sess', turnId: 'turn', parentToolUseId: 'parent' };
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 
 describe('并发无上限（POO-553：RML-02）', () => {
@@ -566,6 +568,34 @@ describe('capability：请求装配、复判档位与内部记录（POO-553 第�
     h.completeRun('pre-deliver-check-force-read', { status: 'completed', text: '{"conclusion":"passed"}' });
     await p;
     expect(h.logs[0]!.capability).toBe('read');
+  });
+
+  // POO-565 review P2-3：计划叠加开关也钉档，且 ctx 缺权限态时恢复 contract
+  // 文档语义「缺省照请求」（原先 `?? 'ask'` 把缺省格错钉成 read）。
+  it('ctx.planMode=true 钉 read：allow-all 基础档也被计划开关钳住；ask 基础档同样钉 read', async () => {
+    for (const ctx of [
+      { ...CTX, planMode: true },
+      { sessionId: 'sess', turnId: 'turn', parentToolUseId: 'parent', permissionMode: 'ask' as const },
+    ]) {
+      const h = makeHarness();
+      const coordinator = createDelegateCoordinator(h.deps);
+      const p = coordinator.dispatch(input({ capability: 'write' }), ctx);
+      await sleep(10);
+      expect(h.requests[0]!.capability).toBe('read');
+      h.completeRun(h.runIds[0]!, { status: 'completed', text: '{"conclusion":"done"}' });
+      await p;
+    }
+  });
+
+  it('ctx 不带权限态（permissionMode/planMode 都缺）→ 照请求不钉档（contract 缺省语义）', async () => {
+    const h = makeHarness();
+    const coordinator = createDelegateCoordinator(h.deps);
+    const p = coordinator.dispatch(input({ capability: 'write' }), CTX_NO_MODE);
+    await sleep(10);
+    expect(h.requests[0]!.capability).toBe('write');
+    h.completeRun(h.runIds[0]!, { status: 'completed', text: '{"conclusion":"done"}' });
+    await p;
+    expect(h.logs[0]!.capability).toBe('write');
   });
 
   it('复判按档位：read 档的 write 请求被拒；write/bash 档放行对应裸名——但放行≠代执行（P3-11：裸内建名应报 unknown tool）', async () => {

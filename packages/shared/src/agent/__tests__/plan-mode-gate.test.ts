@@ -5,7 +5,10 @@
  * {allow-all, plan on} — the overlay, not the base mode, decides — and
  * {allow-all, plan off} allows everything.
  */
-import { describe, expect, it } from 'bun:test';
+import { describe, expect, it, afterAll } from 'bun:test';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { shouldAllowToolInMode, READ_ONLY_PROBE } from '../mode-manager.ts';
 import { isReadOnlyEnforced } from '../mode-types.ts';
 
@@ -62,5 +65,48 @@ describe('POO-565 plan overlay equivalence', () => {
     const bare = shouldAllowToolInMode('Write', { file_path: '/tmp/outside.txt' }, 'allow-all');
     const gate = shouldAllowToolInMode('Write', { file_path: '/tmp/outside.txt' }, PLAN_OFF_ALLOW_ALL);
     expect(bare).toEqual(gate);
+  });
+
+  // POO-565 review P2-9 (PLAN-02 gap): the plans/ and data/ folder exceptions
+  // must hold under the plan overlay — writing the plan file / data output is
+  // the ONLY sanctioned write path while the overlay is on, for BOTH base
+  // modes. The path check resolves realpaths, so the fixture uses REAL dirs.
+  describe('plans/ and data/ exceptions (PLAN-02)', () => {
+    const sessionRoot = mkdtempSync(join(tmpdir(), 'plan-mode-gate-'));
+    const PLANS_DIR = join(sessionRoot, 'plans');
+    const DATA_DIR = join(sessionRoot, 'data');
+    mkdirSync(PLANS_DIR, { recursive: true });
+    mkdirSync(DATA_DIR, { recursive: true });
+    afterAll(() => {
+      try { rmSync(sessionRoot, { recursive: true, force: true }); } catch { /* ignore */ }
+    });
+    const options = { plansFolderPath: PLANS_DIR, dataFolderPath: DATA_DIR };
+
+    it('Write into plansFolderPath is allowed while the overlay is on, for both base modes', () => {
+      for (const gate of [PLAN_ON_ASK, PLAN_ON_ALLOW_ALL, READ_ONLY_PROBE]) {
+        const result = shouldAllowToolInMode('Write', { file_path: join(PLANS_DIR, 'plan.md') }, gate, options);
+        expect(result.allowed).toBe(true);
+      }
+    });
+
+    it('Write into dataFolderPath is allowed while the overlay is on, for both base modes', () => {
+      for (const gate of [PLAN_ON_ASK, PLAN_ON_ALLOW_ALL]) {
+        const result = shouldAllowToolInMode('Write', { file_path: join(DATA_DIR, 'transform_out.json') }, gate, options);
+        expect(result.allowed).toBe(true);
+      }
+    });
+
+    it('Edit into the plans folder is allowed too; a write outside both folders stays blocked', () => {
+      expect(shouldAllowToolInMode('Edit', { file_path: join(PLANS_DIR, 'plan.md') }, PLAN_ON_ASK, options).allowed).toBe(true);
+      const outside = shouldAllowToolInMode('Write', { file_path: join(sessionRoot, 'notes.md') }, PLAN_ON_ASK, options);
+      expect(outside.allowed).toBe(false);
+      if (!outside.allowed) {
+        expect(outside.reason).toContain('Plan');
+      }
+    });
+
+    it('with the overlay OFF the folder options do not restrict anything', () => {
+      expect(shouldAllowToolInMode('Write', { file_path: '/tmp/outside.txt' }, PLAN_OFF_ALLOW_ALL, options).allowed).toBe(true);
+    });
   });
 });

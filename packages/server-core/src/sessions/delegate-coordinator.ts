@@ -748,7 +748,13 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
         : pinDelegateCapabilityToMode(
             agentDefinition ? agentDefinition.capability : normalizeDelegateCapability(input.capability),
             // POO-565: full gate — planMode on pins the brain to 'read'.
-            { permissionMode: ctx.permissionMode ?? 'ask', planMode: ctx.planMode === true },
+            // POO-565 review P2-3: contract 文档语义——缺省照请求。ctx 未带
+            // 权限态（permissionMode 与 planMode 都缺）时传 undefined，由
+            // pinDelegateCapabilityToMode 照请求放行；只在任一存在时构造
+            // gate（permissionMode 缺而 planMode 真仍钉 read）。
+            ctx.permissionMode === undefined && ctx.planMode !== true
+              ? undefined
+              : { permissionMode: ctx.permissionMode ?? 'ask', planMode: ctx.planMode === true },
           );
       // POO-556 卡 B：生效 tier——具名引用取定义的 tier（显式不一致已在
       // 上面拒绝），否则取输入的 tier。档位解析收到的恒是生效 tier。

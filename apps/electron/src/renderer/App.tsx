@@ -1156,13 +1156,16 @@ export default function App() {
         ...defaultSessionOptions,
         ...current,
         permissionMode: session.permissionMode ?? defaultSessionOptions.permissionMode,
+        // POO-565 review P2-5: the DTO's plan overlay seeds the option too.
+        planMode: session.planMode === true ? true : undefined,
         thinkingLevel: session.thinkingLevel ?? DEFAULT_THINKING_LEVEL,
       }
 
       const hasNonDefaultMode = merged.permissionMode !== defaultSessionOptions.permissionMode
+      const hasNonDefaultPlanMode = merged.planMode === true
       const hasNonDefaultThinking = merged.thinkingLevel !== DEFAULT_THINKING_LEVEL
 
-      if (!hasNonDefaultMode && !hasNonDefaultThinking && merged.permissionModeVersion == null) {
+      if (!hasNonDefaultMode && !hasNonDefaultPlanMode && !hasNonDefaultThinking && merged.permissionModeVersion == null) {
         next.delete(session.id)
       } else {
         next.set(session.id, merged)
@@ -1303,11 +1306,15 @@ export default function App() {
       for (const s of loadedSessions) {
         // POO-363 规则 01: "deviation from default" is judged against the
         // shared default constant, not a hardcoded mode.
+        // POO-565 review P2-5: the DTO's plan overlay counts as a deviation
+        // too — a session created with the overlay ON keeps it after reload.
         const hasNonDefaultMode = s.permissionMode && s.permissionMode !== DEFAULT_PERMISSION_MODE
+        const hasNonDefaultPlanMode = s.planMode === true
         const hasNonDefaultThinking = s.thinkingLevel && s.thinkingLevel !== DEFAULT_THINKING_LEVEL
-        if (hasNonDefaultMode || hasNonDefaultThinking) {
+        if (hasNonDefaultMode || hasNonDefaultPlanMode || hasNonDefaultThinking) {
           optionsMap.set(s.id, {
             permissionMode: s.permissionMode ?? DEFAULT_PERMISSION_MODE,
+            ...(s.planMode === true ? { planMode: true } : {}),
             thinkingLevel: s.thinkingLevel ?? DEFAULT_THINKING_LEVEL,
           })
         }

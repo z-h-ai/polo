@@ -916,7 +916,7 @@ export function FreeFormInput({
   // This disables safe mode AND submits the message in one action
   // Only process events for this session (sessionId must match)
   React.useEffect(() => {
-    const handleApprovePlan = (e: CustomEvent<PlanApprovalEventDetail>) => {
+    const handleApprovePlan = async (e: CustomEvent<PlanApprovalEventDetail>) => {
       // Only handle if this event is for our session
       if (e.detail?.sessionId && e.detail.sessionId !== sessionId) {
         return
@@ -932,8 +932,10 @@ export function FreeFormInput({
       // POO-565 U4 (D2/D3): the accept exit runs FIRST — overlay OFF, base
       // mode untouched, plan message marked accepted, event + persistence via
       // the main process. The approval continuation message follows.
+      // Review P2-4: awaited like the approve-plan-with-compact handler below,
+      // so the resolution lands before the continuation message is sent.
       if (sessionId && e.detail?.planPath) {
-        void window.electronAPI.sessionCommand(sessionId, {
+        await window.electronAPI.sessionCommand(sessionId, {
           type: 'resolvePlanReview',
           action: 'accept',
           planPath: e.detail.planPath,
@@ -943,9 +945,12 @@ export function FreeFormInput({
       onSubmit(text, undefined)
     }
 
-    window.addEventListener('craft:approve-plan', handleApprovePlan as EventListener)
-    return () => window.removeEventListener('craft:approve-plan', handleApprovePlan as EventListener)
-  }, [sessionId, permissionMode, onPermissionModeChange, onSubmit, consumeInputDraftSnapshot])
+    window.addEventListener('craft:approve-plan', handleApprovePlan as unknown as EventListener)
+    return () => window.removeEventListener('craft:approve-plan', handleApprovePlan as unknown as EventListener)
+    // Review P2-5: permissionMode/onPermissionModeChange are no longer read in
+    // this handler (the accept exit no longer touches the base mode) — dropped
+    // from the deps.
+  }, [sessionId, onSubmit, consumeInputDraftSnapshot])
 
   // Listen for craft:approve-plan-with-compact events (Accept & Compact option)
   // This compacts the conversation first, then executes the plan.

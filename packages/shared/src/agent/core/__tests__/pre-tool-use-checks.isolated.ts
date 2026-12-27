@@ -1099,8 +1099,12 @@ describe('POO-425 local access guard (step 1.5)', () => {
     }));
     expect(allowAll.type).toBe('allow');
 
+    // POO-565 review P2-7: the original 'safe'-mode half of this case — the
+    // plan overlay (ask + plan ON) restores that read-only coverage: read-only
+    // Glob still flows through without a card.
     mockEffectivePermissionMode = 'ask';
-    const safe = runPreToolUseChecks(createInput({
+    mockPlanMode = true;
+    const planOn = runPreToolUseChecks(createInput({
       toolName: 'Glob',
       input: { pattern: '*', path: '/Volumes/Backup' },
       permissionMode: 'ask',
@@ -1108,7 +1112,7 @@ describe('POO-425 local access guard (step 1.5)', () => {
     }));
     // Deterministic: the absolute volume path needs no ~ expansion, so the
     // call falls through to the plain allow result.
-    expect(safe.type).toBe('allow');
+    expect(planOn.type).toBe('allow');
   });
 
   it('no localAccess input: the catastrophic check still runs (L3), the scope guard does not', () => {

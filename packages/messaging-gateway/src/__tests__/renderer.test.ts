@@ -163,6 +163,24 @@ describe('Renderer — progress mode (default)', () => {
     renderer = new Renderer()
   })
 
+  // POO-565 review P2-8 (Plan §6 事件兼容): a NEWER main process may emit
+  // plan_* event types this gateway build does not know (U7/U8 additions).
+  // They must fall through every switch without throwing and without sending
+  // anything to the channel.
+  it('unknown plan_* events are swallowed: no throw, no sends, no state churn', async () => {
+    const adapter = makeAdapter()
+    const binding = makeBinding() // default = progress
+    const unknownEvents = [
+      { type: 'plan_mode_unsupported', sessionId: 'sess-1', reason: 'backend_unsupported' },
+      { type: 'plan_mode_request', sessionId: 'sess-1', request: { requestId: 'r1', reason: 'multi-step change' } },
+      { type: 'plan_mode_request_resolved', sessionId: 'sess-1', requestId: 'r1', action: 'enter' },
+    ]
+    for (const unknown of unknownEvents) {
+      await renderer.handle(unknown as unknown as SessionEvent, binding, adapter)
+    }
+    expect(adapter.calls).toHaveLength(0)
+  })
+
   it('happy path: tool run → evolving bubble → final text edit', async () => {
     const adapter = makeAdapter()
     const binding = makeBinding() // default = progress

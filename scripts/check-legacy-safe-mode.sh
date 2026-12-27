@@ -16,19 +16,18 @@
 #
 # Allowlist (file-level, one grep-rooted reason each):
 #   permission-state-codec.ts          — the codec itself
-#   contract.ts                        — pinDelegateCapabilityToMode keeps the
-#                                        legacy-string compat branch
 #   execution-parser.ts, cli-execution.ts, tool-defs.ts, spawn-session-tool.ts,
 #   schemas.ts, runtime-authority.ts   — legacy protocol enums (kept for old
 #                                        clients/stored records, decoded on read)
-#   file-edit-grant.ts, file-edit/grants.ts, write-pipeline.ts — the deferred
-#                                        file-edit pipeline keeps the legacy
-#                                        local union on its context (decoded at
-#                                        the retry check via sessionPlanMode)
 #   word-lists.ts                      — unrelated English word
 #   __tests__/, *.test.ts, *.isolated.ts, e2e/ — fixtures pinning legacy values
 #   config-defaults-schema.ts          — doc comment only
 #   mode-types.ts                      — parsePermissionMode's legacy-alias branch
+#  (review P2-1: file-edit-grant.ts, file-edit/grants.ts, write-pipeline.ts
+#   are REMOVED — their local 'safe' unions and the dead `=== 'safe'` arm are
+#   gone; the contexts carry the runtime PermissionMode now. review P2-2:
+#   contract.ts is REMOVED — the string-compat branch of
+#   pinDelegateCapabilityToMode had no callers and is deleted.)
 
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -42,7 +41,6 @@ violations=$(grep -rn --include='*.ts' --include='*.tsx' -E "=== ?'safe'|!== ?'s
   | grep -v '\.test\.ts' \
   | grep -v '\.isolated\.ts' \
   | grep -v 'permission-state-codec\.ts' \
-  | grep -v '/agent/delegate/contract\.ts' \
   | grep -v 'execution-parser\.ts' \
   | grep -v 'cli-execution\.ts' \
   | grep -v 'tool-defs\.ts' \
@@ -52,9 +50,6 @@ violations=$(grep -rn --include='*.ts' --include='*.tsx' -E "=== ?'safe'|!== ?'s
   | grep -v 'word-lists\.ts' \
   | grep -v 'mode-types\.ts' \
   | grep -v 'config-defaults-schema\.ts' \
-  | grep -v 'sessions/file-edit-grant\.ts' \
-  | grep -v 'file-edit/grants\.ts' \
-  | grep -v 'file-edit/write-pipeline\.ts' \
   || true)
 
 if [ -n "$violations" ]; then
@@ -81,9 +76,6 @@ union_violations=$(grep -rn --include='*.ts' --include='*.tsx' -E "'safe' ?\||\|
   | grep -v 'mode-types\.ts' \
   | grep -v '/sessions/types\.ts' \
   | grep -v 'word-lists\.ts' \
-  | grep -v 'sessions/file-edit-grant\.ts' \
-  | grep -v 'file-edit/grants\.ts' \
-  | grep -v 'file-edit/write-pipeline\.ts' \
   | grep -vE "^[^:]+:[0-9]+:\s*//"   || true)
 
 if [ -n "$union_violations" ]; then

@@ -250,6 +250,24 @@ describe('plan-review: the three exits (D3)', () => {
     expect(calls.some(c => c.kind === 'persist')).toBe(false)
     expect(managed.planMode).toBe(true)
   })
+
+  it('a pre-U4 session (awaiting plan message, NO pendingPlanReview header) still accepts (review P1-3)', async () => {
+    const managed = makeManaged({ planMode: true })
+    const { host, calls } = makeHost(managed)
+    // Old-version jsonl: the awaiting plan message exists, but the session
+    // header has no pendingPlanReview record.
+    managed.messages.push({ id: 'p-old', role: 'plan', planPath: '/tmp/old.md', timestamp: 7 })
+
+    await resolvePlanReview(host, managed, { action: 'accept', planPath: '/tmp/old.md' })
+
+    // The record was derived from the transcript, then the exit ran normally.
+    expect(managed.pendingPlanReview).toBeUndefined()
+    expect(managed.planMode).toBe(false)
+    expect(calls.some(c => c.kind === 'setPlanMode' && c.detail?.value === false)).toBe(true)
+    expect((managed.messages.find(m => m.id === 'p-old') as { planReviewState?: string }).planReviewState).toBe('accepted')
+    expect(events(calls).some(e => e.type === 'plan_review_resolved' && e.action === 'accept')).toBe(true)
+    expect(calls.some(c => c.kind === 'persist')).toBe(true)
+  })
 })
 
 describe('plan-review: persistence round trip', () => {
