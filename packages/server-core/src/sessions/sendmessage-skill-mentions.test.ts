@@ -422,7 +422,12 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     await sm.sendMessage('sm-mention-queued', 'follow-up without mentions')
     expect(chatCalls).toHaveLength(1)
     expect(chatCalls[0]!.message).not.toContain('<invoked_skills>')
-    expect(chatCalls[0]!.options).toBeUndefined()
+    // POO-570 review P1-7: options may now legitimately carry rawUserText
+    // (hidden frames rode this send — the interruption reminder); the pin
+    // here is NO SKILL STAGING, so the skill keys are what's asserted.
+    expect(chatCalls[0]!.options?.satisfiedSkillSlugs).toBeUndefined()
+    expect(chatCalls[0]!.options?.unavailableSkillSlugs).toBeUndefined()
+    expect(chatCalls[0]!.options?.invokedSkillsContext).toBeUndefined()
     // The follow-up turn's completion drained the FIFO: the queued message
     // replays asynchronously through sendMessage(existingMessageId), and
     // since patch A3 that replay DOES assemble from the snapshot (covered by
@@ -638,7 +643,11 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
       await new Promise(resolve => setTimeout(resolve, 10))
     }
     expect(chatCalls).toHaveLength(1)
-    expect(chatCalls[0]!.options).toBeUndefined()
+    // POO-570 review P1-7: rawUserText may ride (frames on the replay);
+    // the pin is NO SKILL STAGING — assert the skill keys.
+    expect(chatCalls[0]!.options?.satisfiedSkillSlugs).toBeUndefined()
+    expect(chatCalls[0]!.options?.unavailableSkillSlugs).toBeUndefined()
+    expect(chatCalls[0]!.options?.invokedSkillsContext).toBeUndefined()
     expect(chatCalls[0]!.message).not.toContain('<invoked_skills>')
   }, 20_000)
 
@@ -1017,7 +1026,11 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     // Exactly one replay — the fallback must NOT have double-started a turn.
     expect(chatCalls).toHaveLength(2)
     expect(chatCalls[1]!.message).toContain('follow-up without mentions')
-    expect(chatCalls[1]!.options).toBeUndefined()
+    // POO-570 review P1-7: rawUserText may ride (frames on this send); the
+    // pin is NO SKILL STAGING — assert the skill keys.
+    expect(chatCalls[1]!.options?.satisfiedSkillSlugs).toBeUndefined()
+    expect(chatCalls[1]!.options?.unavailableSkillSlugs).toBeUndefined()
+    expect(chatCalls[1]!.options?.invokedSkillsContext).toBeUndefined()
     expect(managed.messageQueue).toHaveLength(0)
   }, 20_000)
 
