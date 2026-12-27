@@ -24,6 +24,7 @@ import type { SdkMcpServerConfig } from '../agent/backend/types.ts';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { isLocalMcpEnabled } from '../workspaces/storage.ts';
+import { isCompactionAutomationActive } from '../config/storage.ts';
 import { guardLargeResult } from '../utils/large-response.ts';
 import {
   saveBinaryResponse,
@@ -451,7 +452,11 @@ export class McpClientPool {
           sessionPath: this.sessionPath,
           toolName: proxyName,
           input: args,
-          summarize: this.summarizeCallback,
+          // POO-568 A1 (envelope mode): with compaction automation active the
+          // mini-model summary is skipped (裁决 1) — guardLargeResult falls
+          // back to the existing preview+path formatting. Switch off =
+          // unchanged behaviour.
+          summarize: isCompactionAutomationActive() ? undefined : this.summarizeCallback,
         });
         if (guarded) {
           return { content: guarded, isError: false };

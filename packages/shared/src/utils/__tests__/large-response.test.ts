@@ -186,6 +186,44 @@ describe('handleLargeResponse contextWindow handling', () => {
 });
 
 // ============================================================
+// POO-568 A1 — envelope mode: NO summarize callback → preview + path
+// (the exact message contract the worker's envelope branch relies on;
+// no mini-model call happens, wasSummarized stays false)
+// ============================================================
+
+describe('handleLargeResponse envelope mode (no summarize callback)', () => {
+  let sessionPath: string;
+  const eightKTokenText = ('lorem ipsum dolor sit amet ').repeat(1185).slice(0, 32_000);
+
+  beforeEach(() => {
+    sessionPath = mkdtempSync(join(tmpdir(), 'handle-large-response-envelope-'));
+  });
+
+  afterEach(() => {
+    rmSync(sessionPath, { recursive: true, force: true });
+  });
+
+  test('preview + absolute path, no summary requested (64k window)', async () => {
+    const result = await handleLargeResponse({
+      text: eightKTokenText,
+      sessionPath,
+      context: { toolName: 'envelope_tool' },
+      // Envelope mode: the caller omits the callback entirely.
+      contextWindow: 64_000,
+    });
+    expect(result).not.toBeNull();
+    expect(result?.wasSummarized).toBe(false);
+    expect(result?.message).toContain('Full data saved to: ');
+    expect(result?.message).toContain(result!.filePath);
+    expect(result?.message).toContain('Preview:');
+    expect(result?.message).toContain(eightKTokenText.slice(0, 50));
+    // The envelope file holds the FULL text — the model can read it back.
+    expect(existsSync(result!.filePath)).toBe(true);
+    expect(readFileSync(result!.filePath, 'utf-8')).toBe(eightKTokenText);
+  });
+});
+
+// ============================================================
 // estimateTokensDensityAware — base64-density correction
 // ============================================================
 

@@ -1,0 +1,99 @@
+/**
+ * POO-568 A1 — compaction-envelope wiring (structural, source-level).
+ *
+ * The worker's envelope branch lives inside session-server.ts, which runs
+ * main() at module load and cannot be imported by a test (same constraint as
+ * system-permission-hint-wiring.test.ts — the repo's established pattern).
+ * The behavioural pieces are covered where they ARE importable:
+ *  - handleLargeResponse without a summarize callback → preview+path message
+ *    (shared/src/utils/__tests__/large-response.test.ts);
+ *  - appendCompactionEvent entry writing (turn-runtime/compaction.test.ts).
+ * This file asserts the wiring decisions structurally.
+ */
+import { describe, expect, it } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+const ROOT = join(import.meta.dir, '..', '..', '..');
+const SESSION_SERVER_SOURCE = readFileSync(
+  join(ROOT, 'packages', 'pi-agent-server', 'src', 'session-server.ts'),
+  'utf-8',
+);
+const MCP_POOL_SOURCE = readFileSync(
+  join(ROOT, 'packages', 'shared', 'src', 'mcp', 'mcp-pool.ts'),
+  'utf-8',
+);
+const API_TOOLS_SOURCE = readFileSync(
+  join(ROOT, 'packages', 'shared', 'src', 'sources', 'api-tools.ts'),
+  'utf-8',
+);
+
+/** Strip line comments so comment prose can't be mistaken for code tokens. */
+function stripComments(source: string): string {
+  return source
+    .split('\n')
+    .map(line => {
+      const index = line.indexOf('//');
+      return index >= 0 ? line.slice(0, index) : line;
+    })
+    .join('\n');
+}
+
+describe('session-server envelope branch (POO-568 A1)', () => {
+  const body = stripComments(SESSION_SERVER_SOURCE);
+
+  it('the worker gates on BOTH the engineering flag and the init switch', () => {
+    expect(body).toContain(
+      'TURN_RUNTIME_FLAGS.compactionAutomation',
+    );
+    expect(body).toContain('initConfig.compactionAutomation === true');
+  });
+
+  it('switch ON: no summarize callback is passed (preview+path, no mini call)', () => {
+    // The conditional spread omits summarize in envelope mode; the ONLY
+    // unconditional summarize wiring would fail the off-path assertion below.
+    expect(body).toContain('...(envelopeMode ? {} : { summarize: runMiniCompletion })');
+  });
+
+  it('switch ON: the poloEnvelope marker carries path/bytes/estTokens/toolName', () => {
+    expect(body).toContain('path: largeResult.filePath');
+    expect(body).toContain('bytes: Buffer.byteLength(resultText');
+    expect(body).toContain('estTokens: estimateTokensDensityAware(resultText)');
+    expect(body).toContain('toolName: sdkToolName');
+    // The marker rides on the RETURNED details (protocol data, unchanged).
+    expect(body).toContain('details: { ...baseDetails, poloEnvelope }');
+  });
+
+  it('switch ON: the envelope save lands in the session jsonl', () => {
+    expect(body).toContain("appendCompactionEvent(piSession, { kind: 'envelope', ...poloEnvelope })");
+    // Marker + event only when the file actually landed.
+    expect(body).toContain('if (envelopeMode && largeResult.filePath)');
+  });
+
+  it('switch OFF: byte-identical legacy path (summarize + untouched details)', () => {
+    const envelopeReturn = body.indexOf('details: { ...baseDetails, poloEnvelope }');
+    expect(envelopeReturn).toBeGreaterThanOrEqual(0);
+    const legacyReturn = body.indexOf(
+      'content: [{ type: \'text\', text: largeResult.message }],\n            details: result.details,',
+    );
+    expect(legacyReturn).toBeGreaterThanOrEqual(0);
+  });
+
+  it('the worker does NOT import config/storage (single-file bundle contract)', () => {
+    expect(body).not.toContain("from '../../shared/src/config/storage.ts'");
+  });
+});
+
+describe('main-process envelope summary skip (POO-568 A1)', () => {
+  it('mcp-pool skips the summarize callback when automation is active', () => {
+    const source = stripComments(MCP_POOL_SOURCE);
+    expect(source).toContain('summarize: isCompactionAutomationActive() ? undefined : this.summarizeCallback');
+    expect(source).toContain("import { isCompactionAutomationActive } from '../config/storage.ts'");
+  });
+
+  it('api-tools skips the summarize callback when automation is active', () => {
+    const source = stripComments(API_TOOLS_SOURCE);
+    expect(source).toContain('summarize: isCompactionAutomationActive() ? undefined : summarize');
+    expect(source).toContain("import { isCompactionAutomationActive } from '../config/storage.ts'");
+  });
+});

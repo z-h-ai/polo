@@ -170,6 +170,49 @@ export function dropTrailingErrorAssistant(session: { agent: { state: { messages
 }
 
 // ---------------------------------------------------------------------------
+// POO-568 — polo.compaction-event session entries (jsonl trace, CEV-04/06)
+// ---------------------------------------------------------------------------
+
+/** Custom-entry type under which envelope / microcompact events are recorded. */
+export const POLO_COMPACTION_EVENT_CUSTOM_TYPE = 'polo.compaction-event';
+
+/** POO-568 A1: one large tool result saved to the long_responses/ envelope. */
+export interface PoloEnvelopeCompactionEvent {
+  kind: 'envelope';
+  /** Tool that produced the result (SDK tool name). */
+  toolName: string;
+  /** Absolute path of the envelope file (原始绝对路径，协议数据不改写). */
+  path: string;
+  /** UTF-8 byte size of the saved text. */
+  bytes: number;
+  /** Density-aware token estimate of the saved text. */
+  estTokens: number;
+}
+
+export type PoloCompactionEventData = PoloEnvelopeCompactionEvent;
+
+type CompactionEventSession = {
+  sessionManager: { appendCustomEntry(customType: string, data?: unknown): string };
+};
+
+/**
+ * Append one compaction-event custom entry to the session jsonl. Best-effort
+ * observability: a missing session (ephemeral session without a store) or a
+ * failing write must never break the tool path — swallowed silently.
+ */
+export function appendCompactionEvent(
+  session: CompactionEventSession | null | undefined,
+  event: PoloCompactionEventData,
+): void {
+  if (!session) return;
+  try {
+    session.sessionManager.appendCustomEntry(POLO_COMPACTION_EVENT_CUSTOM_TYPE, event);
+  } catch {
+    // Observability must never break the tool path or the request.
+  }
+}
+
+// ---------------------------------------------------------------------------
 // The compaction chain + deadline runner
 // ---------------------------------------------------------------------------
 

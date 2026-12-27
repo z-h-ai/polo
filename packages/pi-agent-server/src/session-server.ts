@@ -27,7 +27,7 @@ import {
 import { PromptTurnContexts, createPiPromptEventDrain, type PromptTurnContext } from './prompt-turn-context.ts';
 import { createPoloRetrySettingsManager } from './retry-policy.ts';
 import { createOutputLimitPolicy, installOutputLimitStream, type OutputLimitHooks, type OutputLimitPolicy } from './turn-runtime/output-limit.ts';
-import { DEFAULT_COMPACTION_RESERVE_TOKENS, createCompactionChain, runCompactionWithDeadline } from './turn-runtime/compaction.ts';
+import { DEFAULT_COMPACTION_RESERVE_TOKENS, createCompactionChain, runCompactionWithDeadline, appendCompactionEvent } from './turn-runtime/compaction.ts';
 import { CONTINUATION_LIMITS, zeroAutoCounters } from './turn-runtime/turn-state-machine.ts';
 import { createTurnRuntime, type TurnRuntime, type TurnRuntimePlanDeps, type TurnRuntimePreDeliverDeps } from './turn-runtime/turn-runtime.ts';
 import { createToolTruncationGate, type ToolTruncationGate } from './turn-runtime/tool-truncation.ts';
@@ -94,7 +94,7 @@ import {
 } from './custom-endpoint-models.ts';
 
 // Direct source imports from shared (bundled by bun build)
-import { handleLargeResponse, estimateTokens, tokenLimitFor } from '../../shared/src/utils/large-response.ts';
+import { handleLargeResponse, estimateTokens, estimateTokensDensityAware, tokenLimitFor } from '../../shared/src/utils/large-response.ts';
 import { withTimeout, LLM_QUERY_TIMEOUT_MS } from '../../shared/src/agent/llm-tool.ts';
 import type { LLMQueryRequest, LLMQueryResult } from '../../shared/src/agent/llm-tool.ts';
 import { PI_TOOL_NAME_MAP, THINKING_TO_PI } from '../../shared/src/agent/backend/pi/constants.ts';
@@ -1579,6 +1579,13 @@ function wrapSingleTool(tool: ToolDefinition<any, any>): ToolDefinition<any, any
       try {
         const sessionPath = initConfig.sessionPath;
 
+        // POO-568 A1 (envelope mode): with the automation switch on, the mini
+        // model is NOT billed for a summary (裁决 1) — no summarize callback
+        // means handleLargeResponse falls back to the existing preview+path
+        // formatting. Switch off = byte-identical to the previous behaviour.
+        const envelopeMode = TURN_RUNTIME_FLAGS.compactionAutomation
+          && initConfig.compactionAutomation === true;
+
         const largeResult = await handleLargeResponse({
           text: resultText,
           sessionPath,
@@ -1588,11 +1595,34 @@ function wrapSingleTool(tool: ToolDefinition<any, any>): ToolDefinition<any, any
             intent,
             userRequest: currentUserMessage,
           },
-          summarize: runMiniCompletion,
+          ...(envelopeMode ? {} : { summarize: runMiniCompletion }),
           contextWindow: modelContextWindow,
         });
 
         if (largeResult) {
+          // POO-568 A1: envelope mode attaches a structured marker (details
+          // ride through to the toolResult unchanged) and records the save in
+          // the session jsonl (polo.compaction-event, CEV-04/06). Only when
+          // the file actually landed — a failed save leaves no path to point
+          // at, so no marker and no event.
+          if (envelopeMode && largeResult.filePath) {
+            const poloEnvelope = {
+              path: largeResult.filePath,
+              bytes: Buffer.byteLength(resultText, 'utf8'),
+              estTokens: estimateTokensDensityAware(resultText),
+              toolName: sdkToolName,
+            };
+            appendCompactionEvent(piSession, { kind: 'envelope', ...poloEnvelope });
+            const baseDetails = result.details
+              && typeof result.details === 'object'
+              && !Array.isArray(result.details)
+              ? result.details as Record<string, unknown>
+              : undefined;
+            return {
+              content: [{ type: 'text', text: largeResult.message }],
+              details: { ...baseDetails, poloEnvelope },
+            };
+          }
           return {
             content: [{ type: 'text', text: largeResult.message }],
             details: result.details,

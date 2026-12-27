@@ -9,6 +9,7 @@ import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
 import type { ApiConfig } from './types.ts';
 import { debug } from '../utils/debug.ts';
+import { isCompactionAutomationActive } from '../config/storage.ts';
 import { guardLargeResult } from '../utils/large-response.ts';
 import { MAX_DOWNLOAD_SIZE, formatBytes } from '../utils/binary-detection.ts';
 import type { ApiCredential, BasicAuthCredential } from './credential-manager.ts';
@@ -323,7 +324,11 @@ export function createApiTool(
             toolName: `api_${config.name}`,
             input: params,
             intent: _intent,
-            summarize,
+            // POO-568 A1 (envelope mode): with compaction automation active
+            // the mini-model summary is skipped (裁决 1) — guardLargeResult
+            // falls back to the existing preview+path formatting. Switch off
+            // = unchanged behaviour.
+            summarize: isCompactionAutomationActive() ? undefined : summarize,
           });
           if (guarded) {
             return { content: [{ type: 'text' as const, text: guarded }] };
