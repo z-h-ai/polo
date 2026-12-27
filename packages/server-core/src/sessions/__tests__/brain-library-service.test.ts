@@ -18,15 +18,17 @@
  *   回合 prep 不失败（目录 undefined）、结算照常沉淀个人层、不再每候选落
  *   save_failed diag；目录整体 try/catch（坏 workspaceRoot 形状 →
  *   undefined 不抛）。
- * - E 审查收口（P2-2/P3）：diag 脱路径（含路径的 store 抛错 → '[omitted]'）、
- *   观察者自身异常落 observe_failed 一条（不抛进结算路径）。
+ * - E 审查收口（P2-2/P3）+ F 审查收口（P3）：diag 脱路径（save_failed 的
+ *   errorSummary 是固定机器词，message 一概不透传——store 写侧校验消息内
+ *   嵌条目名；delete/observe 走 pathless，含路径 → '[omitted]'）、观察者
+ *   自身异常落 observe_failed 一条（不抛进结算路径）。
  *
  * 「钩子位置与真实日志行投影」（SessionManager appendLog 钩子喂
  * observeDelegateSettlement、真实 completeRun(completed) 触发沉淀 → 下一次
  * dispatch 命中）在 delegate-coordinator-agent.test.ts 的端到端用例覆盖
  * （真协调器 + 夹具 appendLog 接钩子）。管理面 RPC 在卡 F。
  */
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'bun:test';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, setSystemTime } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -384,6 +386,57 @@ describe('observeDelegateRun 幂等（结算观察喂引擎）', () => {
 });
 
 // ============================================================
+// F 审查收口（P2-5）：引擎状态闲置淘汰线 31 天（大于 30 天观察窗）——
+// 旧值 24h 会把「隔天用一次」用户的 repeat 触发器掐灭（每次喂入间隔
+// ~24h，状态刚攒下跨会话累计就在下次喂入前被淘汰清零）。
+// ============================================================
+
+describe('引擎状态闲置淘汰（F 审查收口 P2-5）', () => {
+  /**
+   * 行为观测（不摸内部 Map）：feed1 用 overrides { batchMinCompleted: 2 }
+   * 建状态（计 1 件、不到门槛、不沉淀）；跳时钟后 feed2 **不带** overrides
+   * ——状态还在 → 沿用门槛 2，第 2 件即 batch 沉淀；状态被淘汰 → 按默认
+   * 参数（batchMinCompleted=5）新建，2 < 5 不沉淀。沉淀与否即淘汰与否的
+   * 判据。同一用例体只换跳钟幅度，结果相反。
+   */
+  function feedTwiceAcrossIdleGap(idleGapMs: number): number {
+    const input = sessionInput();
+    const personalScope = { accountId: ACCOUNT, productSpaceId: SPACE, workspaceId: input.workspaceId };
+    observeDelegateSettlement({
+      ...input,
+      entry: completedEntry({ delegateId: `ev-${idleGapMs}-1` }),
+      depositEnabled: DEPOSIT_ON,
+      engineParamsOverrides: { batchMinCompleted: 2 },
+    });
+    expect(listAgents('personal', personalScope)).toHaveLength(0);
+    const realNow = Date.now();
+    try {
+      setSystemTime(realNow + idleGapMs);
+      observeDelegateSettlement({
+        ...input,
+        entry: completedEntry({ delegateId: `ev-${idleGapMs}-2` }),
+        depositEnabled: DEPOSIT_ON, // 不带 overrides：沿用已存在的状态参数
+      });
+      return listAgents('personal', personalScope).length;
+    } finally {
+      setSystemTime(); // 恢复真实时钟，不串味同进程的其他用例
+    }
+  }
+
+  it('闲置 25h 不淘汰（< 31 天淘汰线）：状态沿用，batch 门槛 2 照常命中', () => {
+    // 修复前（24h 线）：25h 闲置即淘汰 → feed2 按默认门槛 5 新建 → 0 条，
+    // 本用例红。
+    expect(feedTwiceAcrossIdleGap(25 * 60 * 60 * 1000)).toBe(1);
+  });
+
+  it('闲置 32 天淘汰（≥ 31 天淘汰线）：默认参数新建，不到门槛不沉淀', () => {
+    // 32 天 > 30 天观察窗：淘汰只丢窗口内已全部出窗的陈旧累计（内存保护
+    // 且不丢窗口内证据）。
+    expect(feedTwiceAcrossIdleGap(32 * 24 * 60 * 60 * 1000)).toBe(0);
+  });
+});
+
+// ============================================================
 // E 审查收口（P2-1 / P2-2 / P3）：projectId 形状校验、目录兜异常、
 // diag 脱路径与 observe_failed、Set 只记可计数行
 // ============================================================
@@ -461,7 +514,7 @@ describe('E 审查收口：projectId 形状校验与 diag 姿态', () => {
     expect(brainWrites()).toEqual([]); // 展示面降级不是写失败
   });
 
-  it('P2-2：diag 脱路径——store 抛错（message 含文件路径）→ errorSummary = [omitted]', () => {
+  it('P2-2/P3：diag 脱路径——save_failed 的 errorSummary 是固定机器词，message（含路径与条目名）一概不透传', () => {
     const input = sessionInput();
     const personalScope = { accountId: ACCOUNT, productSpaceId: SPACE, workspaceId: input.workspaceId };
     // 预置一个不可用档（v=2）：saveDeposit 锁内抛错，message 带完整文件
@@ -479,7 +532,11 @@ describe('E 审查收口：projectId 形状校验与 diag 姿态', () => {
     });
     const failures = brainWrites().filter(record => record.outcome === 'save_failed');
     expect(failures).toHaveLength(1);
-    expect(failures[0]!.errorSummary).toBe('[omitted]');
+    // F 审查收口（P3）：save_failed 的 message 一概不透传（旧值 '[omitted]'
+    // 只挡含路径分隔符的 message——store 写侧校验消息内嵌条目名，无分隔符
+    // 时会被原样放过），改用固定机器词 + errno/syscall（普通 Error 无
+    // errno/syscall → 纯机器词）。
+    expect(failures[0]!.errorSummary).toBe('save_failed');
   });
 
   it('P3：观察者自身异常落 observe_failed 一条 diag，不抛进结算路径', () => {

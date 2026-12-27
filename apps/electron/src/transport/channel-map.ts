@@ -180,6 +180,13 @@ export const CHANNEL_MAP = {
   getTabBrowserApps: invoke(RPC_CHANNELS.tabBrowser.GET_APPS),
   saveTabBrowserApps: invoke(RPC_CHANNELS.tabBrowser.SAVE_APPS),
 
+  // Brain library management (POO-561): the device-local two-layer store is
+  // read/deleted through Main-derived trusted scope — codedErrors keeps the
+  // BRAIN_LIBRARY_* codes classable on the renderer (scope gate / read-only
+  // / builtin undeletable / not-found / delete-failed).
+  brainLibraryList: invokeCoded(RPC_CHANNELS.brainLibrary.LIST),
+  brainLibraryDelete: invokeCoded(RPC_CHANNELS.brainLibrary.DELETE),
+
   // Payment center embedded tab (POO-259): entry resolution and the
   // page-theme cookie write — both LOCAL_ONLY (see routing.ts).
   paymentCenterResolveEntry: invoke(RPC_CHANNELS.paymentCenter.RESOLVE_ENTRY),

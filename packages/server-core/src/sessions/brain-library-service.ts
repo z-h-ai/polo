@@ -37,9 +37,16 @@
  *   重跑同一判定作最终裁决；墓碑列表只有锁内现值可见，预判放行的墓碑命
  *   中由 saveDeposit 跳过，正确性不受影响）。saveDeposit/deleteAgent 调
  *   用整段 try/catch：失败只写一条 diag（条数与原因，机器字段），绝不抛
- *   进回合。离线只读（isRuntimeOfflineReadOnly）不写盘。
+ *   进回合。离线只读（isRuntimeOfflineReadOnly）不写盘。已知形态备案
+ *   （换账号，与 handlers/brain-library.ts 管理面同口径）：同工作区同项
+ *   目的库文件戳含 accountId——第二个账号**写侧**（saveDeposit 锁内直读
+ *   磁盘）见戳不符档抛错 → save_failed diag + 条目不落；**读侧**当不存
+ *   在（resolver/目录空）。这是 store「绝不静默覆盖戳不符文件」铁律的
+ *   数据面，不是故障；条目归还前账号即可恢复可见。
  * - 三态静默：开关关 / 无可信 scope / 离线只读都**不写 diag**（数据态，
- *   不是故障）；只有写入抛错才落 diag。
+ *   不是故障）；只有写入抛错与观察者自身的意外才落 diag。
+ * - 三态静默：开关关 / 无可信 scope / 离线只读都**不写 diag**（数据态，
+ *   不是故障）；只有写入抛错与观察者自身的意外才落 diag。
  * - 每回合目录（Plan §3）：开关开 + scope 可信 + 沉淀列表非空时，
  *   ChatOptions.subAgentCatalog = formatSubAgentCatalog(条目,
  *   resolveDelegateRuntimeParams().libraryCatalogMaxBytes)——第二参**显
@@ -47,12 +54,14 @@
  *   POLO_DELEGATE_RUNTIME_PARAMS 覆盖）必须由调用方传入。空列表/关/不可
  *   信 → undefined（零字节，回合消息与从前完全相同）。
  *
- * 管理面 RPC（brainLibrary:list / :delete 的错误码映射）不在本卡（卡 F）；
- * 本模块只提供 store.deleteAgent 的整段 try/catch 包装（失败 diag、结果
- * 枚举返回）供卡 F 复用，scope 推导与错误码归卡 F。
+ * 管理面 RPC（brainLibrary:list / :delete）卡 F 已落地：错误码映射与窗口
+ * scope 推导在 apps/electron/src/main/handlers/brain-library.ts（复用本模
+ * 块的 {@link listBrainLibraryEntriesForManagement} 读与
+ * {@link deleteLibraryAgent} 受控删除包装）；后续项（渲染端库管理界面、
+ * 错误码的用户文案）在卡 G。
  */
 
-import { pathlessDiagSummary, writeDiagEvent } from '@polo-ai/shared/diagnostics';
+import { machineWordDiagSummary, pathlessDiagSummary, writeDiagEvent } from '@polo-ai/shared/diagnostics';
 import type { DelegateLogEntry } from '@polo-ai/shared/agent/delegate/log';
 import { resolveDelegateRuntimeParams } from '@polo-ai/shared/agent/delegate/runtime-params';
 import {
@@ -146,13 +155,20 @@ export function deriveTrustedBrainLibraryScope(input: BrainLibrarySessionScopeIn
  * 者」）。进程内保存，不做 jsonl 重建。E 审查收口（P3）：闲置淘汰——长
  * 生命周期主进程里每个访问过的 (账号, 空间, 工作区[, 项目]) 组合都会留一
  * 份状态，按最后活跃时间超 {@link ENGINE_STATE_IDLE_EVICT_MS} 淘汰（内存
- * 保护，非产品行为：丢的是 30 天观察窗口的累计，效果同跨重启从零——触发
- * 变慢，不会误触发）。
+ * 保护：再也不会被访问的组合不留状态；淘汰线大于 30 天观察窗——窗口内
+ * 的证据永不因淘汰丢失，弃掉的只是窗口内已全部出窗的陈旧累计）。
  */
 const engineStates = new Map<string, BrainLibraryEngineState>();
 const engineStateLastActiveAt = new Map<string, number>();
-/** 引擎状态闲置淘汰线：24h 无喂入即弃（窗口 30 天 > 淘汰线，弃掉即窗口从头累计）。 */
-const ENGINE_STATE_IDLE_EVICT_MS = 24 * 60 * 60 * 1000;
+/**
+ * 引擎状态闲置淘汰线：31 天无喂入即弃（F 审查收口 P2-5：行为修复，不是
+ * 内存微调——旧值 24h 会掐灭「隔天用一次」用户的 repeat 触发器：每次喂
+ * 入间隔 ~24h，状态刚攒下跨会话累计就在下次喂入前被淘汰清零，30 天观察
+ * 窗内「≥3 会话」永远凑不齐；淘汰线必须**大于**观察窗）。31 天闲置意味
+ * 着窗口内证据已全部出窗，弃掉不丢任何还能命中触发器的累计——内存保护
+ * 且不丢窗口内证据。
+ */
+const ENGINE_STATE_IDLE_EVICT_MS = 31 * 24 * 60 * 60 * 1000;
 
 function libraryStateKey(trusted: TrustedBrainLibraryScope): string {
   return [
@@ -324,7 +340,11 @@ function toRunObservation(entry: DelegateLogEntry): DelegateRunObservation {
  * 过 {@link pathlessDiagSummary}（先例 handlers/rpc/files.ts 的
  * attachment_store_failed）——store 的抛错消息带完整文件路径（个人层是
  * 哈希名，项目层路径含**用户自取的工作区/文件夹名**），反馈包不得携带；
- * 含路径分隔符的 message 整体省略，只留 errno/syscall 机器词。
+ * 含路径分隔符的 message 整体省略，只留 errno/syscall 机器词。F 审查收口
+ * （P3）：save_failed 再进一步——**message 一概不透传**（store 写侧校验
+ * 消息内嵌条目名——任务标题派生物，如 "deposit evidence for "<标题>""，
+ * 无分隔符的 message 会被 pathless 原样放过），固定机器词
+ * {@link machineWordDiagSummary} + errno/syscall。
  */
 function writeBrainLibraryDiag(
   outcome: 'save_failed' | 'delete_failed' | 'observe_failed',
@@ -332,8 +352,10 @@ function writeBrainLibraryDiag(
   count = 1,
 ): void {
   try {
-    const message = error instanceof Error ? error.message : String(error);
-    writeDiagEvent({ event: 'brain_library_write', outcome, count, errorSummary: pathlessDiagSummary(message, error) });
+    const errorSummary = outcome === 'save_failed'
+      ? machineWordDiagSummary('save_failed', error)
+      : pathlessDiagSummary(error instanceof Error ? error.message : String(error), error);
+    writeDiagEvent({ event: 'brain_library_write', outcome, count, errorSummary });
   } catch {
     // diag 绝不反噬调用方（同 SessionManager 的 emitDiagEvent 姿态）。
   }
@@ -420,6 +442,34 @@ export function observeDelegateSettlement(input: ObserveDelegateSettlementInput)
     // 不能被脑库打断——吞掉异常，只留一条 observe_failed diag 供事后排查。
     writeBrainLibraryDiag('observe_failed', error);
   }
+}
+
+// ============================================================
+// 管理面读（卡 F 的 brain-library:list）
+// ============================================================
+
+/**
+ * 管理面的两层可见条目读（卡 F）：可见性与 resolver / 每回合目录**同一把
+ * 尺**——reserved-name 过滤、项目层在前/个人层在后、跨层同名只留首个（项
+ * 目层遮个人层）；在此之上补管理面的**层内顺序**：createdAt 降序（新在前）
+ * 、同刻 id 升序兜底（稳定确定序——createdAt 同毫秒的沉淀不依赖文件行序）。
+ * 调用方（RPC handler）拿到后按 layer 拆分出参；拆分不破坏「同名遮蔽」的
+ * 可见性语义（被遮蔽的个人层条目本就不可引用，管理面也不展示）。F 审查
+ * 收口（P2-1）：排序在本函数实现（文档三处 service:431 / handlers/
+ * brain-library.ts / shared/brain-library-types.ts 同口径），resolver 与
+ * 目录不改序（协调器取首个命中的遮蔽语义与层内序无关）。
+ */
+export function listBrainLibraryEntriesForManagement(
+  trusted: TrustedBrainLibraryScope,
+  workspaceRoot: string | undefined,
+): SubAgentDefinition[] {
+  const entries = listReferenceableAgents(trusted, workspaceRoot);
+  // listReferenceableAgents 返回新数组（filter），就地排序不影响缓存。
+  return entries.sort((a, b) => {
+    if (a.layer !== b.layer) return a.layer === 'project' ? -1 : 1; // 项目层前、个人层后
+    if (b.createdAt !== a.createdAt) return b.createdAt - a.createdAt; // 层内 createdAt 降序
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0; // 同刻兜底：id 升序
+  });
 }
 
 // ============================================================
