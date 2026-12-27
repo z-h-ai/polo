@@ -623,7 +623,15 @@ export function enableDiagLog(options: DiagLogOptions = {}): void {
   setAdminRequestObserver(recordAdminRequestFailure);
   // POO-479: route the turn runtime's leaf-bridge events into this log (see
   // turn-runtime-diag.ts for why the worker cannot import this module).
-  setTurnRuntimeDiagWriter(event => writeDiagEvent({ event: 'turn_runtime_hook_failed', hook: event.hook, reason: event.reason }));
+  // POO-568: the microcompact transform failure rides the same vocabulary
+  // with the fixed machine token hook='microcompact' — the diag event names
+  // stay a closed list; the dedicated name only exists on the worker's
+  // stderr branch.
+  setTurnRuntimeDiagWriter(event => writeDiagEvent(
+    event.event === 'turn_runtime_hook_failed'
+      ? { event: 'turn_runtime_hook_failed', hook: event.hook, reason: event.reason }
+      : { event: 'turn_runtime_hook_failed', hook: 'microcompact', reason: event.reason },
+  ));
 }
 
 /** Turn the writer off, uninstall the observer and forget the configuration. */

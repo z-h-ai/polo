@@ -21,13 +21,27 @@
  *  - Never throws; a missing sink or a failing write is swallowed.
  */
 
-export interface TurnRuntimeDiagEvent {
+/** POO-479: a poisoning observer hook is a bug worth one line. */
+export interface TurnRuntimeHookFailedDiagEvent {
   event: 'turn_runtime_hook_failed';
   /** Fixed machine token: the hook name (e.g. `onProviderEvent`). */
   hook: string;
   /** Bounded scrubbed error summary — machine categories, never payloads. */
   reason: string;
 }
+
+/**
+ * POO-568 A3: the request-time microcompact transform failed unexpectedly.
+ * It falls back to the untouched request context (never breaks the request),
+ * but the failure is a bug worth one line — same policy as hook failures.
+ */
+export interface MicrocompactFailedDiagEvent {
+  event: 'microcompact_failed';
+  /** Bounded scrubbed error summary — machine categories, never payloads. */
+  reason: string;
+}
+
+export type TurnRuntimeDiagEvent = TurnRuntimeHookFailedDiagEvent | MicrocompactFailedDiagEvent;
 
 type TurnRuntimeDiagWriter = (event: TurnRuntimeDiagEvent) => void;
 
@@ -78,7 +92,9 @@ function installExitFlush(): void {
 
 function writeStderrHookFailure(event: TurnRuntimeDiagEvent): void {
   installExitFlush();
-  const line = `[turn-runtime] hook failed: ${event.hook}: ${event.reason}\n`;
+  const line = event.event === 'turn_runtime_hook_failed'
+    ? `[turn-runtime] hook failed: ${event.hook}: ${event.reason}\n`
+    : `[turn-runtime] ${event.event}: ${event.reason}\n`;
   if (pendingLine === line) {
     pendingDuplicates += 1;
     if (pendingDuplicates >= STDERR_MERGE_CAP) flushTurnRuntimeDiagStderr();

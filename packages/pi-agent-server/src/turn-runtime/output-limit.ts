@@ -83,6 +83,13 @@ import type { StreamFn } from '@mariozechner/pi-agent-core';
 import { OUTPUT_LIMITS } from './params.ts';
 import { TURN_RUNTIME_FLAGS } from '../../../shared/src/turn-runtime-flags.ts';
 import { writeTurnRuntimeDiagEvent } from '../../../shared/src/diagnostics/turn-runtime-diag.ts';
+import {
+  applyMicrocompact,
+  estimateRequestTokens,
+  planMicrocompact,
+  toolResultText,
+  type MicrocompactPressureReadings,
+} from './microcompact.ts';
 
 /** The registered per-request output limit for a model (plan Q1). */
 export function registeredOutputLimit(model: Model<Api>): number {
@@ -416,4 +423,116 @@ function errorEventFor(error: unknown, model: Model<Api>): AssistantMessageEvent
     timestamp: Date.now(),
   };
   return { type: 'error', reason: 'error', error: message };
+}
+
+// ---------------------------------------------------------------------------
+// POO-568 A3 — pressure-triggered microcompact, INSIDE the output-limit wrap
+// ---------------------------------------------------------------------------
+
+export interface MicrocompactClearedInfo {
+  clearedToolCallIds: string[];
+  /** Absolute paths the full texts were persisted to (原始绝对路径). */
+  files: string[];
+  tokensSaved: number;
+}
+
+/**
+ * The I/O and seam surface the wrapper needs, supplied by the session-server
+ * wiring (this module stays free of session/config imports):
+ *  - contextWindow / reserveTokens: the SAME two knobs as the pre-send
+ *    compaction threshold;
+ *  - writeClearedResult: persists one cleared result's FULL text before it
+ *    leaves the request; returning null (write failed) keeps that result
+ *    uncleared — a placeholder must never point at a missing file;
+ *  - onCleared: one fires per applied clear (jsonl event emission).
+ */
+export interface MicrocompactStreamDeps {
+  contextWindow(): number;
+  reserveTokens(): number;
+  writeClearedResult(candidate: { toolCallId: string; toolName: string; text: string }): string | null;
+  onCleared?(info: MicrocompactClearedInfo): void;
+}
+
+const MICROCOMPACT_INSTALLED = new WeakSet<object>();
+
+/**
+ * Wrap `session.agent.streamFn` so EVERY model request flows through the
+ * microcompact transform FIRST (install AFTER installOutputLimitStream — the
+ * transform then runs inside the output-limit wrapper, so a transparent
+ * ladder resend re-applies the same deterministic transform).
+ *
+ * Invariants (plan 最易做错 #4):
+ *  - Only the REQUEST COPY is reshaped: a fresh Context object with a fresh
+ *    messages array; session state and the caller's Context are untouched.
+ *  - Deterministic: the cleared-file name derives from the toolCallId
+ *    (cleared_*.txt), so an applied clear yields byte-stable request
+ *    prefixes → the prompt cache keeps hitting on the NEXT request.
+ *  - Idempotent: already-cleared placeholders are never re-planned.
+ *  - Failure isolation: an unexpected transform error is a one-line diag
+ *    event (`microcompact_failed`) and the ORIGINAL context goes out.
+ */
+export function installMicrocompactStream(
+  session: { agent: { streamFn: StreamFn } },
+  deps: MicrocompactStreamDeps,
+): void {
+  if (!TURN_RUNTIME_FLAGS.compactionAutomation) return;
+  if (MICROCOMPACT_INSTALLED.has(session)) return;
+  MICROCOMPACT_INSTALLED.add(session);
+  const innerStreamFn: StreamFn = session.agent.streamFn;
+  session.agent.streamFn = (model, context, options) =>
+    innerStreamFn(model, microcompactContext(context, deps), options ?? {});
+}
+
+/** Transform one request's context copy, or return it unchanged. */
+function microcompactContext(context: Context, deps: MicrocompactStreamDeps): Context {
+  try {
+    const readings: MicrocompactPressureReadings = {
+      // The occupancy reading is THIS request's message estimate — pure and
+      // deterministic per request (no staleness), same estimator as the
+      // envelope threshold.
+      contextTokens: estimateRequestTokens(context.messages),
+      contextWindow: deps.contextWindow(),
+      reserveTokens: deps.reserveTokens(),
+    };
+    const plan = planMicrocompact(context.messages, readings);
+    if (plan.decision !== 'applied' || plan.candidates.length === 0) return context;
+
+    const replacements: Array<{ index: number; path: string }> = [];
+    const files: string[] = [];
+    for (const candidate of plan.candidates) {
+      const message = context.messages[candidate.index] as unknown as
+        | { role?: string; content?: readonly unknown[] }
+        | undefined;
+      if (!message || message.role !== 'toolResult') continue;
+      const text = toolResultText(message.content ?? []);
+      if (!text) continue;
+      const path = deps.writeClearedResult({
+        toolCallId: candidate.toolCallId,
+        toolName: candidate.toolName,
+        text,
+      });
+      // Write failed → the full text would be lost: keep the result as-is.
+      if (!path) continue;
+      replacements.push({ index: candidate.index, path });
+      files.push(path);
+    }
+    if (replacements.length === 0) return context;
+
+    const { messages: next, clearedToolCallIds } = applyMicrocompact(context.messages, replacements);
+    try {
+      deps.onCleared?.({ clearedToolCallIds, files, tokensSaved: plan.tokensSaved ?? 0 });
+    } catch {
+      // Observability must never break the request path.
+    }
+    // Fresh Context object — the caller's context is never mutated.
+    // (AgentMessage[] ⊇ Message[]: the narrowed toolResults stay Messages.)
+    return { ...context, messages: next as unknown as Context['messages'] };
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    writeTurnRuntimeDiagEvent({
+      event: 'microcompact_failed',
+      reason: reason.length > 200 ? reason.slice(0, 197) + '…' : reason,
+    });
+    return context;
+  }
 }

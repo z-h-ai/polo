@@ -189,7 +189,18 @@ export interface PoloEnvelopeCompactionEvent {
   estTokens: number;
 }
 
-export type PoloCompactionEventData = PoloEnvelopeCompactionEvent;
+/** POO-568 A3: one pressure-triggered microcompact applied to a request. */
+export interface PoloMicrocompactCompactionEvent {
+  kind: 'microcompact';
+  /** toolCallIds whose results were replaced by placeholders. */
+  clearedToolCallIds: string[];
+  /** long_responses/cleared_*.txt absolute paths (原始绝对路径). */
+  files: string[];
+  /** Estimated tokens saved (the planner's number). */
+  tokensSaved: number;
+}
+
+export type PoloCompactionEventData = PoloEnvelopeCompactionEvent | PoloMicrocompactCompactionEvent;
 
 type CompactionEventSession = {
   sessionManager: { appendCustomEntry(customType: string, data?: unknown): string };

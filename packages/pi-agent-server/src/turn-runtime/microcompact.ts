@@ -102,7 +102,7 @@ export function toolResultText(content: readonly unknown[]): string {
 }
 
 /** The SDK estimateTokens takes ONE message — sum over the request copy. */
-function estimateMessagesTokens(messages: readonly AgentMessage[]): number {
+export function estimateRequestTokens(messages: readonly AgentMessage[]): number {
   let total = 0;
   for (const message of messages) {
     total += estimateTokens(message);
@@ -254,7 +254,7 @@ export function planMicrocompact(
   const minCandidateTokens = config.minCandidateTokens ?? MICROCOMPACT_MIN_CANDIDATE_TOKENS;
   const minSavingsTokens = config.minSavingsTokens ?? MICROCOMPACT_MIN_SAVINGS_TOKENS;
 
-  const tokensBefore = estimateMessagesTokens(messages);
+  const tokensBefore = estimateRequestTokens(messages);
   const groups = collectCandidateGroups(messages, minCandidateTokens);
   if (groups.length === 0) {
     return { decision: 'no_candidates', candidates: [], tokensBefore };

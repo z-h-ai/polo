@@ -16,7 +16,7 @@
 
 import { createInterface } from 'node:readline';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { loadSandboxedBundledSkills, managedResources } from './managed-resources.ts';
 import {
@@ -26,8 +26,9 @@ import {
 } from '../../shared/src/agent/tool-execution-policy.ts';
 import { PromptTurnContexts, createPiPromptEventDrain, type PromptTurnContext } from './prompt-turn-context.ts';
 import { createPoloRetrySettingsManager } from './retry-policy.ts';
-import { createOutputLimitPolicy, installOutputLimitStream, type OutputLimitHooks, type OutputLimitPolicy } from './turn-runtime/output-limit.ts';
+import { createOutputLimitPolicy, installOutputLimitStream, installMicrocompactStream, type OutputLimitHooks, type OutputLimitPolicy } from './turn-runtime/output-limit.ts';
 import { DEFAULT_COMPACTION_RESERVE_TOKENS, createCompactionChain, runCompactionWithDeadline, appendCompactionEvent } from './turn-runtime/compaction.ts';
+import { clearedResultFileName } from './turn-runtime/microcompact.ts';
 import { CONTINUATION_LIMITS, zeroAutoCounters } from './turn-runtime/turn-state-machine.ts';
 import { createTurnRuntime, type TurnRuntime, type TurnRuntimePlanDeps, type TurnRuntimePreDeliverDeps } from './turn-runtime/turn-runtime.ts';
 import { createToolTruncationGate, type ToolTruncationGate } from './turn-runtime/tool-truncation.ts';
@@ -94,7 +95,7 @@ import {
 } from './custom-endpoint-models.ts';
 
 // Direct source imports from shared (bundled by bun build)
-import { handleLargeResponse, estimateTokens, estimateTokensDensityAware, tokenLimitFor } from '../../shared/src/utils/large-response.ts';
+import { handleLargeResponse, estimateTokens, estimateTokensDensityAware, tokenLimitFor, LONG_RESPONSES_DIR } from '../../shared/src/utils/large-response.ts';
 import { withTimeout, LLM_QUERY_TIMEOUT_MS } from '../../shared/src/agent/llm-tool.ts';
 import type { LLMQueryRequest, LLMQueryResult } from '../../shared/src/agent/llm-tool.ts';
 import { PI_TOOL_NAME_MAP, THINKING_TO_PI } from '../../shared/src/agent/backend/pi/constants.ts';
@@ -812,6 +813,29 @@ function installPoloOutputLimit(session: AgentSession, extraHooks: OutputLimitHo
 }
 
 /**
+ * POO-568 A3: persists one microcompact-cleared result's FULL text to the
+ * session's long_responses/ envelope directory under its DETERMINISTIC name
+ * (cleared_<sanitized toolCallId>.txt) — the placeholder is byte-stable
+ * across requests, so the prompt cache keeps hitting. Returns the absolute
+ * path, or null when the write failed (the caller keeps that result
+ * uncleared: a placeholder must never point at a missing file).
+ */
+function createClearedResultWriter(sessionPath: string): (candidate: { toolCallId: string; toolName: string; text: string }) => string | null {
+  const clearedDir = join(sessionPath, LONG_RESPONSES_DIR);
+  return candidate => {
+    try {
+      mkdirSync(clearedDir, { recursive: true, mode: 0o700 });
+      const absolutePath = join(clearedDir, clearedResultFileName(candidate.toolCallId));
+      writeFileSync(absolutePath, candidate.text, { mode: 0o600 });
+      return absolutePath;
+    } catch (error) {
+      debugLog(`Microcompact cleared-result write failed: ${error instanceof Error ? error.message : String(error)}`);
+      return null;
+    }
+  };
+}
+
+/**
  * POO-479 unit 3: hooks that forward to the ACTIVE turn runtime. Installed on
  * the main session only; a no-op whenever no turn is running (e.g. requests
  * from a manual mini completion outside a turn).
@@ -1225,6 +1249,28 @@ async function ensureSession(): Promise<AgentSession> {
   // POO-480 unit 7: the main session's policy is kept for the turn runtime's
   // thinking-only raise ladder (nextRaise / setNextRequestMaxTokens).
   mainSessionOutputLimitPolicy = installPoloOutputLimit(session, turnRuntimeBridgeHooks());
+
+  // POO-568 A3: pressure-triggered microcompact (自动瘦身). Installed AFTER
+  // the output-limit wrap so the transform runs INSIDE it (a transparent
+  // ladder resend re-applies the same deterministic transform). Only when
+  // BOTH gates are on — the engineering flag (also re-checked inside the
+  // install) and the admin switch delivered at init. Switch off → never
+  // installed → request bytes identical to before.
+  if (TURN_RUNTIME_FLAGS.compactionAutomation && initConfig?.compactionAutomation === true) {
+    installMicrocompactStream(session, {
+      contextWindow: () => piSession?.agent.state.model?.contextWindow ?? 0,
+      reserveTokens: () => mainSettingsManager?.getCompactionSettings().reserveTokens ?? DEFAULT_COMPACTION_RESERVE_TOKENS,
+      writeClearedResult: createClearedResultWriter(initConfig.sessionPath),
+      onCleared: info => {
+        appendCompactionEvent(piSession, {
+          kind: 'microcompact',
+          clearedToolCallIds: info.clearedToolCallIds,
+          files: info.files,
+          tokensSaved: info.tokensSaved,
+        });
+      },
+    });
+  }
 
   // POO-435 (review R3): watch the session's PUBLIC event stream for
   // compaction lifecycle events and pin the compaction summary to thinking

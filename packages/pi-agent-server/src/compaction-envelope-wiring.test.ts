@@ -97,3 +97,42 @@ describe('main-process envelope summary skip (POO-568 A1)', () => {
     expect(source).toContain("import { isCompactionAutomationActive } from '../config/storage.ts'");
   });
 });
+
+describe('microcompact request-time wiring (POO-568 A3)', () => {
+  const body = stripComments(SESSION_SERVER_SOURCE);
+
+  it('the install point sits directly after installPoloOutputLimit (INSIDE the output-limit wrap)', () => {
+    const installIndex = body.indexOf('mainSessionOutputLimitPolicy = installPoloOutputLimit(session, turnRuntimeBridgeHooks());');
+    expect(installIndex).toBeGreaterThanOrEqual(0);
+    const microIndex = body.indexOf('installMicrocompactStream(session, {');
+    expect(microIndex).toBeGreaterThan(installIndex);
+    // The two installs are adjacent wiring in the same session-create block —
+    // nothing may run between them that could issue a request.
+    const between = body.slice(installIndex, microIndex);
+    expect(between).not.toContain('session.prompt');
+    expect(between).not.toContain('streamFn');
+  });
+
+  it('the worker installs only when BOTH gates are on (off → never installed)', () => {
+    expect(body).toContain('if (TURN_RUNTIME_FLAGS.compactionAutomation && initConfig?.compactionAutomation === true) {');
+    expect(body).toContain('installMicrocompactStream(session, {');
+  });
+
+  it('the cleared-result writer persists under long_responses/ with the deterministic name', () => {
+    expect(body).toContain('const clearedDir = join(sessionPath, LONG_RESPONSES_DIR)');
+    expect(body).toContain('clearedResultFileName(candidate.toolCallId)');
+    // Write failure → null (the caller keeps the result uncleared).
+    expect(body).toContain('createClearedResultWriter(initConfig.sessionPath)');
+    expect(body).toMatch(/catch \(error\) \{\s*debugLog\(`Microcompact cleared-result write failed/);
+  });
+
+  it('an applied clear lands in the session jsonl as a polo.compaction-event', () => {
+    expect(body).toContain("kind: 'microcompact'");
+    expect(body).toContain('appendCompactionEvent(piSession, {');
+  });
+
+  it('the pressure knobs are the SAME sources as the compaction threshold', () => {
+    expect(body).toContain('contextWindow: () => piSession?.agent.state.model?.contextWindow ?? 0');
+    expect(body).toContain('reserveTokens: () => mainSettingsManager?.getCompactionSettings().reserveTokens ?? DEFAULT_COMPACTION_RESERVE_TOKENS');
+  });
+});
