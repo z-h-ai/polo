@@ -146,6 +146,8 @@ export interface WritePipelineContext {
   workingDirectory?: string
   /** The session's permission mode (assistant writes in `ask` need grants). */
   sessionPermissionMode?: 'safe' | 'ask' | 'allow-all'
+  /** POO-565: the plan overlay — a queued edit must not land while it is on. */
+  sessionPlanMode?: boolean
   sessionId?: string
   logger?: { warn?: (...args: unknown[]) => void; error?: (...args: unknown[]) => void }
 }

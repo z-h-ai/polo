@@ -491,7 +491,7 @@ export abstract class BaseAgent implements AgentBackend {
    * session-tool execution branch stays in shared. Null = delegate not
    * available on this backend (tool should not be visible either).
    */
-  runDelegate: ((input: Record<string, unknown>, ctx: { sessionId: string; turnId: string; parentToolUseId: string; permissionMode?: string }) => Promise<import('./delegate/contract.ts').DelegateToolResult>) | null = null;
+  runDelegate: ((input: Record<string, unknown>, ctx: { sessionId: string; turnId: string; parentToolUseId: string; permissionMode?: PermissionMode; planMode?: boolean }) => Promise<import('./delegate/contract.ts').DelegateToolResult>) | null = null;
   /**
    * POO-533: the brain's tool-execution route — the session layer stamps the
    * coordinator's handleToolRequest here so a worker's
@@ -973,19 +973,6 @@ export abstract class BaseAgent implements AgentBackend {
   setPermissionMode(mode: PermissionMode): void {
     this.permissionManager.setPermissionMode(mode);
     this.onPermissionModeChange?.(mode);
-  }
-
-  cyclePermissionMode(): PermissionMode {
-    const newMode = this.permissionManager.cyclePermissionMode();
-    this.onPermissionModeChange?.(newMode);
-    return newMode;
-  }
-
-  /**
-   * Check if currently in safe mode (read-only exploration).
-   */
-  isInSafeMode(): boolean {
-    return this.permissionManager.getPermissionMode() === 'safe';
   }
 
   // ============================================================

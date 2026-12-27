@@ -27,16 +27,15 @@ import { workspacePermissionDefaultsRefresherAtom } from '@/atoms/app-settings'
 import { useOptionalAppShellContext } from '@/context/AppShellContext'
 
 /** Display order + per-mode copy keys (internal identifiers, lowercase). */
-const MODE_ORDER: PermissionMode[] = ['safe', 'ask', 'allow-all']
+// POO-565: two base modes; the plan overlay is not a selector entry (裁决 B: the selector itself is retired by the UI card).
+const MODE_ORDER: PermissionMode[] = ['ask', 'allow-all']
 
 const MODE_LABEL_KEYS: Record<PermissionMode, string> = {
-  safe: 'mode.safe',
   ask: 'mode.ask',
   'allow-all': 'mode.allow-all',
 }
 
 const MODE_DESCRIPTION_KEYS: Record<PermissionMode, string> = {
-  safe: 'settings.permissions.mode.exploreDesc',
   ask: 'settings.permissions.mode.askDesc',
   'allow-all': 'settings.permissions.mode.executeDesc',
 }

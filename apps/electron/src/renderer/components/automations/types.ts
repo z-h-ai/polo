@@ -352,14 +352,15 @@ export function getEventDisplayName(event: AutomationTrigger): string {
 
 /** Maps permission mode values to user-friendly labels */
 export const PERMISSION_DISPLAY_NAMES: Record<PermissionMode, string> = {
-  'safe':      'Explore',
   'ask':       'Ask',
   'allow-all': 'Execute',
 }
 
-export function getPermissionDisplayName(mode?: PermissionMode): string {
+// POO-565: stored automation records keep the legacy 'safe' spelling (the
+// schema retains it for存量), so the display accepts the raw stored string.
+export function getPermissionDisplayName(mode?: PermissionMode | string): string {
   if (!mode) return i18n.t('mode.safe')
-  return i18n.t(`mode.${mode}`, { defaultValue: PERMISSION_DISPLAY_NAMES[mode] ?? mode })
+  return i18n.t(`mode.${mode}`, { defaultValue: PERMISSION_DISPLAY_NAMES[mode as PermissionMode] ?? mode })
 }
 
 // ============================================================================

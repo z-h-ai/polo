@@ -117,10 +117,22 @@ export type PermissionCallback = (request: {
 }) => void;
 
 /**
- * Plan submission callback signature.
- * Called when agent submits a plan for user review.
+ * Outcome of a plan submission (POO-565). The host tells the SubmitPlan tool
+ * handler whether anyone can review the plan:
+ * - `awaiting_review`: the plan was surfaced to a reviewer; the turn stops and
+ *   waits for the accept/revise/discard decision.
+ * - `unattended`: nobody on this session can review or approve plans — the
+ *   handler returns the unattended notice as the tool result and the turn
+ *   CONTINUES within the current permission settings.
  */
-export type PlanCallback = (planPath: string) => void;
+export type PlanSubmitOutcome = { kind: 'awaiting_review' } | { kind: 'unattended' };
+
+/**
+ * Plan submission callback signature.
+ * Called when agent submits a plan for user review. May return a
+ * {@link PlanSubmitOutcome} (sync or async); `void` = `awaiting_review`.
+ */
+export type PlanCallback = (planPath: string) => Promise<PlanSubmitOutcome | void> | PlanSubmitOutcome | void;
 
 /**
  * Auth request callback signature.
@@ -730,9 +742,6 @@ export interface AgentBackend {
    */
   setSessionTurnGeneration(generation: number): void;
 
-  /** Cycle to next permission mode */
-  cyclePermissionMode(): PermissionMode;
-
   // ============================================================
   // State
   // ============================================================
@@ -964,7 +973,7 @@ export interface AgentBackend {
    * coordinator's dispatch here when the turn arms the tool. Null = delegate
    * not available on this backend.
    */
-  runDelegate?: ((input: Record<string, unknown>, ctx: { sessionId: string; turnId: string; parentToolUseId: string; permissionMode?: string }) => Promise<import('../delegate/contract').DelegateToolResult>) | null;
+  runDelegate?: ((input: Record<string, unknown>, ctx: { sessionId: string; turnId: string; parentToolUseId: string; permissionMode?: PermissionMode; planMode?: boolean }) => Promise<import('../delegate/contract').DelegateToolResult>) | null;
 
   /**
    * POO-533: the brain's tool-execution route — the session layer stamps the

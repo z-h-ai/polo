@@ -585,7 +585,7 @@ export function PermissionModeDropdown({
 
   // Handle command selection from dropdown
   const handleSelect = React.useCallback((commandId: SlashCommandId) => {
-    if (commandId === 'safe' || commandId === 'ask' || commandId === 'allow-all') {
+    if (commandId === 'ask' || commandId === 'allow-all') {
       setOptimisticMode(commandId)
       onPermissionModeChange?.(commandId)
     } else if (commandId === 'goal') {
@@ -617,11 +617,6 @@ export function PermissionModeDropdown({
   // textClassName is the explicit text-color-only field the toolbar trigger
   // uses (no background) — kept separate instead of re-parsing `className`.
   const modeStyles: Record<PermissionMode, { className: string; textClassName: string; shadowVar: string }> = {
-    'safe': {
-      className: 'bg-foreground/5 text-foreground/60',
-      textClassName: 'text-foreground/60',
-      shadowVar: 'var(--foreground-rgb)',
-    },
     'ask': {
       // D3 复审小尾巴：className 里的 text-info 留给 pill 内图标（色块/图标
       // 保留裸色），文字走 textClassName = text-info-text（非 toolbar 变体

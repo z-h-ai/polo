@@ -77,9 +77,9 @@ import type { SessionScopedToolCallbackLease } from './session-scoped-tool-callb
 import { type AutomationSystem, type SdkAutomationCallbackMatcher } from '../automations/index.ts';
 import {
   getPermissionMode,
+  getPlanMode,
   getPermissionModeDiagnostics,
   setPermissionMode,
-  cyclePermissionMode,
   initializeModeState,
   blockWithReason,
   type PermissionMode,
@@ -145,10 +145,8 @@ export {
   // Permission mode API
   getPermissionMode,
   setPermissionMode,
-  cyclePermissionMode,
   subscribeModeChanges,
   type PermissionMode,
-  PERMISSION_MODE_ORDER,
   PERMISSION_MODE_CONFIG,
 } from './mode-manager.ts';
 // Documentation is served via local files at ~/.polo-ai/docs/
@@ -693,8 +691,8 @@ export class ClaudeAgent extends BaseAgent {
   // Source state tracking is now managed by this.sourceManager (inherited from BaseAgent)
   // Source MCP connections are managed by this.config.mcpPool (centralized in main process)
   // Both MCP sources and API sources are routed through the pool.
-  // Safe mode state - user-controlled read-only exploration mode
-  private safeMode: boolean = false;
+  // POO-565: the ClaudeAgent-level safeMode mirror field is gone — read-only
+  // state lives in the modeManager session state (base mode + plan overlay).
   // Event adapter for SDK message → AgentEvent conversion (testable, pluggable)
   private eventAdapter!: ClaudeEventAdapter;
   // Thinking level is managed by BaseAgent
@@ -1036,8 +1034,6 @@ export class ClaudeAgent extends BaseAgent {
 
     initializeModeState(sessionId, initialMode, {
       onStateChange: (state) => {
-        // Sync permission mode state with agent
-        this.safeMode = state.permissionMode === 'safe';
         // Notify UI of permission mode changes
         this.onPermissionModeChange?.(state.permissionMode);
       },
@@ -3823,13 +3819,6 @@ This is a branched conversation. All prior messages in this conversation are par
     setPermissionMode(this.modeSessionId, mode);
   }
 
-  /**
-   * Cycle to next permission mode.
-   */
-  cyclePermissionMode(): PermissionMode {
-    return cyclePermissionMode(this.modeSessionId);
-  }
-
   // getActiveSourceSlugs() is now inherited from BaseAgent
 
   // ============================================================
@@ -4142,6 +4131,8 @@ This is a branched conversation. All prior messages in this conversation are par
       // order, before the batch executes).
       parentToolUseId: this.pendingDelegateToolUseIds.shift() ?? '',
       permissionMode: this.permissionManager.getPermissionMode(),
+      // POO-565: the plan overlay pins delegate capability to 'read'.
+      planMode: getPlanMode(this.modeSessionId),
     });
   }
 

@@ -37,8 +37,10 @@ describe('workspace storage: config normalization', () => {
 
     const loaded = loadWorkspaceConfig(workspaceRoot);
     expect(loaded).not.toBeNull();
-    expect(loaded?.defaults?.permissionMode).toBe('safe');
-    expect(loaded?.defaults?.cyclablePermissionModes).toEqual(['safe', 'ask', 'allow-all']);
+    // POO-565: the legacy explore/safe spellings decode to the 'ask' base mode.
+    expect(loaded?.defaults?.permissionMode).toBe('ask');
+    // legacy ['explore','ask','execute'] decodes+dedupes to the two base modes
+    expect(loaded?.defaults?.cyclablePermissionModes).toEqual(['ask', 'allow-all']);
   });
 
   it('falls back to full cycle if persisted cyclablePermissionModes are invalid', () => {
@@ -63,8 +65,9 @@ describe('workspace storage: config normalization', () => {
     expect(loaded).not.toBeNull();
     expect(loaded?.defaults?.permissionMode).toBe('allow-all');
     // POO-363 规则 01: an unusable (<2 valid) cycle falls back to the shared
-    // two-mode default, not the full three-mode order.
-    expect(loaded?.defaults?.cyclablePermissionModes).toEqual(['safe', 'allow-all']);
+    // two-mode default, not the full three-mode order. (POO-565: the base-mode
+    // pair; SHIFT+TAB no longer cycles this list.)
+    expect(loaded?.defaults?.cyclablePermissionModes).toEqual(['ask', 'allow-all']);
   });
 
   it('normalizes legacy defaults.thinkingLevel=think on read', () => {

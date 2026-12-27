@@ -61,14 +61,22 @@ export function normalizeDelegateCapability(value: unknown): DelegateCapability 
 }
 
 /**
- * POO-553 审查修复（owner 裁决）：受限权限模式钉档——协调器按
- * ctx.permissionMode 钉 capability：safe → 'read'、ask → 'read'、
- * allow-all（与未知/缺省）→ 照请求。只紧不松：write/bash 请求在受限模式
- * 下降为 read，read 请求不受影响。delegate 工具注册面的 readOnly:true /
- * safeMode:'allow' 旗标保持不动——受限模式的语义由本钉档承担。
+ * POO-553 审查修复（owner 裁决）：受限权限模式钉档——协调器按会话权限门
+ * （POO-565: 基础档 + 计划叠加开关）钉 capability：planMode 开或 ask →
+ * 'read'、allow-all（与未知/缺省）→ 照请求。只紧不松：write/bash 请求在
+ * 受限模式下降为 read，read 请求不受影响。delegate 工具注册面的
+ * readOnly:true / safeMode:'allow' 旗标保持不动——受限模式的语义由本钉档
+ * 承担。入参兼容旧的裸档位字符串（'ask'/'safe' 钉 read；未知串照请求）。
  */
-export function pinDelegateCapabilityToMode(capability: DelegateCapability, permissionMode: string | undefined): DelegateCapability {
-  if (permissionMode === 'safe' || permissionMode === 'ask') return 'read';
+export function pinDelegateCapabilityToMode(
+  capability: DelegateCapability,
+  gate: import('../mode-types.ts').PermissionGate | string | undefined,
+): DelegateCapability {
+  if (gate === undefined) return capability;
+  if (typeof gate === 'string') {
+    return gate === 'ask' || gate === 'safe' ? 'read' : capability;
+  }
+  if (gate.planMode === true || gate.permissionMode === 'ask') return 'read';
   return capability;
 }
 

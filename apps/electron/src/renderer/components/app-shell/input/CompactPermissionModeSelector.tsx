@@ -12,7 +12,6 @@ import {
 import { cn } from '@/lib/utils'
 import {
   PERMISSION_MODE_CONFIG,
-  PERMISSION_MODE_ORDER,
   type PermissionMode,
 } from '@polo-ai/shared/agent/modes'
 
@@ -42,13 +41,6 @@ function ModeIcon({ mode, className }: { mode: PermissionMode; className?: strin
 // ============================================================================
 
 const MODE_STYLES: Record<PermissionMode, { className: string; textClassName: string; shadowVar: string }> = {
-  safe: {
-    className: 'bg-foreground/5 text-foreground/60',
-    // D3 复审小尾巴：文字色显式化（与原继承值一致，行为不变）；ask 的文字
-    // 走 text-info-text，className 里的裸色留给 pill 内图标。
-    textClassName: 'text-foreground/60',
-    shadowVar: 'var(--foreground-rgb)',
-  },
   ask: {
     className: 'bg-info/10 text-info',
     textClassName: 'text-info-text',
@@ -71,7 +63,6 @@ const MODE_STYLES: Record<PermissionMode, { className: string; textClassName: st
  * this drawer renders is localized.
  */
 const MODE_I18N_KEYS: Record<PermissionMode, { name: string; short: string; fullDesc: string }> = {
-  'safe': { name: 'mode.explore', short: 'mode.exploreShort', fullDesc: 'mode.exploreFullDesc' },
   'ask': { name: 'mode.askToEdit', short: 'mode.askToEditShort', fullDesc: 'mode.askFullDesc' },
   'allow-all': { name: 'mode.execute', short: 'mode.executeShort', fullDesc: 'mode.executeFullDesc' },
 }
@@ -127,7 +118,7 @@ export function CompactPermissionModeSelector({
         </DrawerHeader>
 
         <div className="px-4 pb-6 flex flex-col gap-1">
-          {PERMISSION_MODE_ORDER.map((mode) => {
+          {(Object.keys(PERMISSION_MODE_CONFIG) as PermissionMode[]).map((mode) => {
             const modeConfig = PERMISSION_MODE_CONFIG[mode]
             const modeKeys = MODE_I18N_KEYS[mode]
             const isSelected = mode === optimisticMode

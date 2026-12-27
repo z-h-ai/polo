@@ -11,6 +11,11 @@
  *
  * If any of these drifts, fresh installs and fallback paths would disagree on
  * what "no settings at all" means. This test pins them together.
+ *
+ * POO-565: 'safe' retired as a permission mode — the bundled cycle list is the
+ * two base modes ('ask' | 'allow-all'); SHIFT+TAB toggles the plan overlay
+ * instead of cycling (DEFAULT_CYCLABLE_PERMISSION_MODES is deprecated and only
+ * kept for the legacy settings selector).
  */
 import { describe, expect, it } from 'bun:test';
 import { readFileSync } from 'node:fs';
@@ -34,13 +39,13 @@ describe('POO-363 default permission mode (three sources agree)', () => {
 
   it('the bundled config-defaults.json defaults to allow-all with the two-mode cycle', () => {
     expect(bundled.workspaceDefaults.permissionMode).toBe('allow-all');
-    expect(bundled.workspaceDefaults.cyclablePermissionModes).toEqual(['safe', 'allow-all'] as PermissionMode[]);
+    expect(bundled.workspaceDefaults.cyclablePermissionModes).toEqual(['ask', 'allow-all'] as PermissionMode[]);
   });
 
   it('the shared fallback constants match the bundled file', () => {
     expect(DEFAULT_PERMISSION_MODE).toBe('allow-all');
     expect(DEFAULT_PERMISSION_MODE).toBe(bundled.workspaceDefaults.permissionMode);
-    expect(DEFAULT_CYCLABLE_PERMISSION_MODES).toEqual(['safe', 'allow-all'] as PermissionMode[]);
+    expect(DEFAULT_CYCLABLE_PERMISSION_MODES).toEqual(['ask', 'allow-all'] as PermissionMode[]);
     expect(DEFAULT_CYCLABLE_PERMISSION_MODES).toEqual(bundled.workspaceDefaults.cyclablePermissionModes);
   });
 

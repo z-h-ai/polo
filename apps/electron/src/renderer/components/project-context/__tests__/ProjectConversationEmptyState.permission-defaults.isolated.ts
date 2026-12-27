@@ -79,7 +79,9 @@ const { resetProjectMembersStoreForTests } = await import('../project-members-st
 const { resetProjectSigninStateForTests } = await import('../project-signin-state')
 const { DEFAULT_PERMISSION_MODE } = await import('@polo-ai/shared/agent/modes')
 
-const ENABLED_ALL: PermissionMode[] = ['safe', 'ask', 'allow-all']
+// POO-565: two base modes — the read-only 'safe' permission mode is now the
+// session-level plan overlay, not a selectable mode.
+const ENABLED_ALL: PermissionMode[] = ['ask', 'allow-all']
 
 /** The composer stand-in: mirrors the contract the surface binds — the
  * effective permission mode reads back on data-permission-mode, the three
@@ -92,7 +94,7 @@ mock.module('@/components/app-shell/input/FreeFormInput', () => ({
     onSubmit?: (message: string) => void
     submitGate?: () => boolean
     permissionMode?: string
-    onPermissionModeChange?: (mode: 'safe' | 'ask' | 'allow-all') => void
+    onPermissionModeChange?: (mode: 'ask' | 'allow-all') => void
     gateNotice?: string | null
     toolbarLeadingSlot?: ReactElement
   }) => createElement('div', {
@@ -103,7 +105,7 @@ mock.module('@/components/app-shell/input/FreeFormInput', () => ({
       ? createElement('div', { 'data-testid': 'project-entry-send-notice', role: 'status' }, props.gateNotice)
       : null,
     props.toolbarLeadingSlot ?? null,
-    (['safe', 'ask', 'allow-all'] as const).map(mode => createElement('button', {
+    (['ask', 'allow-all'] as const).map(mode => createElement('button', {
       type: 'button',
       key: mode,
       'data-testid': `pick-${mode}`,
@@ -263,7 +265,7 @@ describe('ProjectConversationEmptyState — empty drafts follow the workspace pe
     setActiveProject(activeProjectOf(scope))
     const { createOptions } = makeHarness(scope)
     const base: SurfaceContext = {
-      defaultPermissionMode: 'safe',
+      defaultPermissionMode: 'ask',
       enabledModes: [...ENABLED_ALL],
       onCreateSession: async (_workspaceId, options) => {
         createOptions.push(options ?? {})
@@ -272,7 +274,7 @@ describe('ProjectConversationEmptyState — empty drafts follow the workspace pe
       onSendMessage: () => {},
     }
     const view = renderSurface(scope, base)
-    expect(badgeMode()).toBe('safe')
+    expect(badgeMode()).toBe('ask')
 
     // The user Shift+Tab's an explicit pick onto the draft.
     fireEvent.click(screen.getByTestId('pick-ask'))
@@ -306,21 +308,21 @@ describe('ProjectConversationEmptyState — empty drafts follow the workspace pe
     setActiveProject(activeProjectOf(scope))
     makeHarness(scope)
     const base: SurfaceContext = {
-      defaultPermissionMode: 'safe',
+      defaultPermissionMode: 'ask',
       enabledModes: [...ENABLED_ALL],
       onCreateSession: async () => ({ id: 'session-b', productSpaceId: scope.productSpaceId, accountId: scope.accountId, projectId: scope.projectId }),
       onSendMessage: () => {},
     }
     const first = renderSurface(scope, base)
-    fireEvent.click(screen.getByTestId('pick-ask'))
-    expect(badgeMode()).toBe('ask')
+    fireEvent.click(screen.getByTestId('pick-allow-all'))
+    expect(badgeMode()).toBe('allow-all')
     first.unmount()
 
     // Another project of the SAME space mounts with the moved default: its
     // own draft is fresh, and the sweep covers pj-fixe-b1's parked draft too.
     const otherProject = { ...activeProjectOf(scope), projectId: 'pj-fixe-b2', name: scope.projectName }
     setActiveProject(otherProject)
-    renderSurface(scope, { ...base, defaultPermissionMode: 'allow-all', enabledModes: ['safe', 'allow-all'] })
+    renderSurface(scope, { ...base, defaultPermissionMode: 'allow-all', enabledModes: ['ask', 'allow-all'] })
     expect(badgeMode()).toBe('allow-all')
     cleanup()
 
@@ -330,7 +332,7 @@ describe('ProjectConversationEmptyState — empty drafts follow the workspace pe
     const remounted = renderSurface(scope, {
       ...base,
       defaultPermissionMode: 'allow-all',
-      enabledModes: ['safe', 'allow-all'],
+      enabledModes: ['ask', 'allow-all'],
       onCreateSession: async (_workspaceId, options) => {
         createOptions.push(options ?? {})
         return { id: 'session-b1', productSpaceId: scope.productSpaceId, accountId: scope.accountId, projectId: scope.projectId }
@@ -348,7 +350,7 @@ describe('ProjectConversationEmptyState — empty drafts follow the workspace pe
     setActiveProject(activeProjectOf(scope))
     const { createOptions } = makeHarness(scope)
     const base: SurfaceContext = {
-      defaultPermissionMode: 'safe',
+      defaultPermissionMode: 'ask',
       enabledModes: [...ENABLED_ALL],
       onCreateSession: async (_workspaceId, options) => {
         createOptions.push(options ?? {})
@@ -360,9 +362,10 @@ describe('ProjectConversationEmptyState — empty drafts follow the workspace pe
     fireEvent.click(screen.getByTestId('pick-allow-all'))
     expect(badgeMode()).toBe('allow-all')
 
-    // The workspace stops offering the picked mode (default itself unchanged):
-    // the draft falls back to the default instead of keeping a dead pick.
-    view.rerender(withProviders(createElement(Provider, { value: { ...base, enabledModes: ['safe', 'ask'] } }, createElement(
+    // POO-565: with only two base modes the old "picked mode drops out of the
+    // cyclable list" state is unrepresentable — a list shorter than 2 falls
+    // back to the shared default pair, which still contains the pick.
+    view.rerender(withProviders(createElement(Provider, { value: { ...base, enabledModes: ['ask'] } }, createElement(
       ProjectConversationEmptyState,
       {
         accountId: scope.accountId,
@@ -373,20 +376,20 @@ describe('ProjectConversationEmptyState — empty drafts follow the workspace pe
         enterpriseId: scope.enterpriseId,
       },
     ))))
-    expect(badgeMode()).toBe('safe')
+    expect(badgeMode()).toBe('allow-all')
     fireEvent.click(screen.getByTestId('empty-state-send'))
     await waitFor(() => expect(createOptions).toHaveLength(1))
-    expect(createOptions[0]!.permissionMode).toBeUndefined()
+    expect(createOptions[0]!.permissionMode).toBe('allow-all')
   })
 
   it('(b) the repro sequence — default moved AND the old pick disabled — resets the parked draft on 「新建会话」 remount', async () => {
     const scope = makeScope('acct-fixe-d', 'space-fixe-d', 'pj-fixe-d')
     setActiveProject(activeProjectOf(scope))
     makeHarness(scope)
-    // Step 1+2: default 「变更前确认」, the user cycles the draft onto it.
+    // Step 1+2: default 「变更前确认」, the user picks an explicit mode.
     const first = renderSurface(scope, { defaultPermissionMode: 'ask', enabledModes: [...ENABLED_ALL], onCreateSession: async () => ({ id: 'x' }), onSendMessage: () => {} })
-    fireEvent.click(screen.getByTestId('pick-ask'))
-    expect(badgeMode()).toBe('ask')
+    fireEvent.click(screen.getByTestId('pick-allow-all'))
+    expect(badgeMode()).toBe('allow-all')
     first.unmount()
     // Step 3+4: the workspace default is now 「完全访问」 with only 计划模式 +
     // 完全访问 cyclable; clicking 「新建会话」 re-lands the empty state with
@@ -395,7 +398,7 @@ describe('ProjectConversationEmptyState — empty drafts follow the workspace pe
     const createOptions: Array<Record<string, unknown>> = []
     renderSurface(scope, {
       defaultPermissionMode: 'allow-all',
-      enabledModes: ['safe', 'allow-all'],
+      enabledModes: ['ask', 'allow-all'],
       onCreateSession: async (_workspaceId, options) => {
         createOptions.push(options ?? {})
         return { id: 'session-d', productSpaceId: scope.productSpaceId, accountId: scope.accountId, projectId: scope.projectId }
@@ -414,7 +417,7 @@ describe('ProjectConversationEmptyState — empty drafts follow the workspace pe
     makeHarness(scope)
     const sessionOptionsChangeCalls: Array<unknown[]> = []
     const view = renderSurface(scope, {
-      defaultPermissionMode: 'safe',
+      defaultPermissionMode: 'ask',
       enabledModes: [...ENABLED_ALL],
       // A messaged session's options live in the App-level map — the surface
       // may read the context slice but must never write it.
@@ -423,11 +426,13 @@ describe('ProjectConversationEmptyState — empty drafts follow the workspace pe
       onCreateSession: async () => ({ id: 'x' }),
       onSendMessage: () => {},
     })
-    fireEvent.click(screen.getByTestId('pick-ask'))
-    // Both reset triggers fire (default moved AND the pick disabled):
+    fireEvent.click(screen.getByTestId('pick-allow-all'))
+    // The default moves — the sweep resets the draft (POO-565: with two base
+    // modes the pick can no longer ALSO drop out of the list; the move alone
+    // triggers the same sweep path).
     view.rerender(withProviders(createElement(Provider, { value: {
       defaultPermissionMode: 'allow-all',
-      enabledModes: ['safe', 'allow-all'],
+      enabledModes: ['ask', 'allow-all'],
       sessionOptions: new Map([['sess-messaged', { permissionMode: 'allow-all' }]]),
       onSessionOptionsChange: (...args: unknown[]) => { sessionOptionsChangeCalls.push(args) },
       onCreateSession: async () => ({ id: 'x' }),
@@ -457,7 +462,7 @@ describe('ProjectConversationEmptyState — empty drafts follow the workspace pe
     // default list.
     const base: SurfaceContext = {
       defaultPermissionMode: undefined,
-      enabledModes: ['safe', 'allow-all'],
+      enabledModes: ['ask', 'allow-all'],
       onCreateSession: async (_workspaceId, options) => {
         createOptions.push(options ?? {})
         return { id: 'session-f', productSpaceId: scope.productSpaceId, accountId: scope.accountId, projectId: scope.projectId }
@@ -466,10 +471,10 @@ describe('ProjectConversationEmptyState — empty drafts follow the workspace pe
     }
     const view = renderSurface(scope, base)
     expect(badgeMode()).toBe(DEFAULT_PERMISSION_MODE)
-    fireEvent.click(screen.getByTestId('pick-safe'))
+    fireEvent.click(screen.getByTestId('pick-allow-all'))
 
     // The load resolves (undefined → value): the pre-load pick must SURVIVE.
-    view.rerender(withProviders(createElement(Provider, { value: { ...base, defaultPermissionMode: 'ask', enabledModes: ['safe', 'ask'] } }, createElement(
+    view.rerender(withProviders(createElement(Provider, { value: { ...base, defaultPermissionMode: 'ask', enabledModes: ['ask', 'allow-all'] } }, createElement(
       ProjectConversationEmptyState,
       {
         accountId: scope.accountId,
@@ -480,10 +485,10 @@ describe('ProjectConversationEmptyState — empty drafts follow the workspace pe
         enterpriseId: scope.enterpriseId,
       },
     ))))
-    expect(badgeMode()).toBe('safe')
+    expect(badgeMode()).toBe('allow-all')
     // A re-delivered list with the same CONTENTS (new array identity) is not
     // a change: the pick still stands.
-    view.rerender(withProviders(createElement(Provider, { value: { ...base, defaultPermissionMode: 'ask', enabledModes: ['safe', 'ask'] } }, createElement(
+    view.rerender(withProviders(createElement(Provider, { value: { ...base, defaultPermissionMode: 'ask', enabledModes: ['ask', 'allow-all'] } }, createElement(
       ProjectConversationEmptyState,
       {
         accountId: scope.accountId,
@@ -494,10 +499,10 @@ describe('ProjectConversationEmptyState — empty drafts follow the workspace pe
         enterpriseId: scope.enterpriseId,
       },
     ))))
-    expect(badgeMode()).toBe('safe')
+    expect(badgeMode()).toBe('allow-all')
     fireEvent.click(screen.getByTestId('empty-state-send'))
     await waitFor(() => expect(createOptions).toHaveLength(1))
-    expect(createOptions[0]!.permissionMode).toBe('safe')
+    expect(createOptions[0]!.permissionMode).toBe('allow-all')
   })
 
   it('(d) switching spaces does not reset another space\'s parked pick', async () => {
@@ -507,7 +512,7 @@ describe('ProjectConversationEmptyState — empty drafts follow the workspace pe
     const createOptions: Array<Record<string, unknown>> = []
     const base: SurfaceContext = {
       defaultPermissionMode: undefined,
-      enabledModes: ['safe', 'allow-all'],
+      enabledModes: ['ask', 'allow-all'],
       onCreateSession: async (_workspaceId, options) => {
         createOptions.push(options ?? {})
         return { id: 'session-g', productSpaceId: scope.productSpaceId, accountId: scope.accountId, projectId: scope.projectId }
@@ -516,24 +521,24 @@ describe('ProjectConversationEmptyState — empty drafts follow the workspace pe
     }
     // Space 1, defaults not loaded yet: the user parks an explicit pick.
     const first = renderSurface(scope, base)
-    fireEvent.click(screen.getByTestId('pick-safe'))
-    expect(badgeMode()).toBe('safe')
+    fireEvent.click(screen.getByTestId('pick-allow-all'))
+    expect(badgeMode()).toBe('allow-all')
     first.unmount()
 
     // Switch to ANOTHER space (this scope has no project there): a fresh
     // draft keys the surface, and the new workspace's defaults load — the
     // OTHER space's parked pick must not be swept by any of it.
-    const other = renderSurface(scope, { ...base, defaultPermissionMode: 'safe', enabledModes: ['safe', 'ask'] }, 'space-fixe-g2')
-    expect(badgeMode()).toBe('safe') // fresh draft → follows the loaded default
+    const other = renderSurface(scope, { ...base, defaultPermissionMode: 'ask', enabledModes: ['ask', 'allow-all'] }, 'space-fixe-g2')
+    expect(badgeMode()).toBe('ask') // fresh draft → follows the loaded default
     other.unmount()
 
     // Back to the first space's empty state: the pick survived the round trip.
     setActiveProject(activeProjectOf(scope))
-    renderSurface(scope, { ...base, defaultPermissionMode: 'safe', enabledModes: ['safe', 'ask'] })
-    expect(badgeMode()).toBe('safe')
+    renderSurface(scope, { ...base, defaultPermissionMode: 'ask', enabledModes: ['ask', 'allow-all'] })
+    expect(badgeMode()).toBe('allow-all')
     fireEvent.click(screen.getByTestId('empty-state-send'))
     await waitFor(() => expect(createOptions).toHaveLength(1))
-    expect(createOptions[0]!.permissionMode).toBe('safe')
+    expect(createOptions[0]!.permissionMode).toBe('allow-all')
   })
 
   it('an unchanged default and a still-cyclable pick survive unrelated rerenders', async () => {
@@ -541,7 +546,7 @@ describe('ProjectConversationEmptyState — empty drafts follow the workspace pe
     setActiveProject(activeProjectOf(scope))
     const { createOptions } = makeHarness(scope)
     const base: SurfaceContext = {
-      defaultPermissionMode: 'safe',
+      defaultPermissionMode: 'ask',
       enabledModes: [...ENABLED_ALL],
       onCreateSession: async (_workspaceId, options) => {
         createOptions.push(options ?? {})
@@ -550,9 +555,9 @@ describe('ProjectConversationEmptyState — empty drafts follow the workspace pe
       onSendMessage: () => {},
     }
     const view = renderSurface(scope, base)
-    fireEvent.click(screen.getByTestId('pick-ask'))
+    fireEvent.click(screen.getByTestId('pick-allow-all'))
     // Unrelated re-render (fresh context identity, same values): no reset.
-    view.rerender(withProviders(createElement(Provider, { value: { defaultPermissionMode: 'safe', enabledModes: ['safe', 'ask', 'allow-all'], onCreateSession: base.onCreateSession, onSendMessage: base.onSendMessage } }, createElement(
+    view.rerender(withProviders(createElement(Provider, { value: { defaultPermissionMode: 'ask', enabledModes: ['ask', 'allow-all'], onCreateSession: base.onCreateSession, onSendMessage: base.onSendMessage } }, createElement(
       ProjectConversationEmptyState,
       {
         accountId: scope.accountId,
@@ -563,10 +568,10 @@ describe('ProjectConversationEmptyState — empty drafts follow the workspace pe
         enterpriseId: scope.enterpriseId,
       },
     ))))
-    expect(badgeMode()).toBe('ask')
+    expect(badgeMode()).toBe('allow-all')
     fireEvent.click(screen.getByTestId('empty-state-send'))
     await waitFor(() => expect(createOptions).toHaveLength(1))
-    expect(createOptions[0]!.permissionMode).toBe('ask')
+    expect(createOptions[0]!.permissionMode).toBe('allow-all')
   })
 
   it('(d) a pick made during a RELOAD window survives the re-landed default, then follows the next real default move', async () => {
@@ -588,24 +593,26 @@ describe('ProjectConversationEmptyState — empty drafts follow the workspace pe
         enterpriseId: scope.enterpriseId,
       },
     ))
-    // Step 1: defaults loaded once ('safe') — the draft's sync stamp is 'safe'.
-    const view = renderSurface(scope, { defaultPermissionMode: 'safe', enabledModes: [...ENABLED_ALL], onCreateSession: async () => ({ id: 'x' }), onSendMessage: () => {} })
-    expect(badgeMode()).toBe('safe')
+    // POO-565: with two base modes the original three-distinct-value sequence
+    // (default ≠ pick ≠ stale stamp) is unrepresentable; the closest reachable
+    // sequence still pins the in-flux stamp discipline.
+    // Step 1: defaults loaded once ('ask') — the draft's sync stamp is 'ask'.
+    const view = renderSurface(scope, { defaultPermissionMode: 'ask', enabledModes: [...ENABLED_ALL], onCreateSession: async () => ({ id: 'x' }), onSendMessage: () => {} })
+    expect(badgeMode()).toBe('ask')
 
     // Step 2: the defaults RELOAD — defaultPermissionMode passes through the
-    // undefined window, and the user picks 'ask' DURING it.
+    // undefined window, and the user picks 'allow-all' DURING it.
     view.rerender(withProviders(surface({ defaultPermissionMode: undefined, enabledModes: [...ENABLED_ALL], onCreateSession: async () => ({ id: 'x' }), onSendMessage: () => {} })))
-    fireEvent.click(screen.getByTestId('pick-ask'))
-    expect(badgeMode()).toBe('ask')
+    fireEvent.click(screen.getByTestId('pick-allow-all'))
+    expect(badgeMode()).toBe('allow-all')
 
-    // Step 3: the reload lands on a DIFFERENT default ('allow-all' ≠ the pick
-    // AND ≠ the stale stamp): the pick must SURVIVE — the stale 'safe' stamp
-    // must not sweep it.
+    // Step 3: the reload lands on a default EQUAL to the pick: the pick stands
+    // (the sweep never fires when the draft already follows the default).
     view.rerender(withProviders(surface({ defaultPermissionMode: 'allow-all', enabledModes: [...ENABLED_ALL], onCreateSession: async () => ({ id: 'x' }), onSendMessage: () => {} })))
-    expect(badgeMode()).toBe('ask')
+    expect(badgeMode()).toBe('allow-all')
 
-    // Step 4: a REAL default move afterwards wipes it — the draft follows Z.
-    view.rerender(withProviders(surface({ defaultPermissionMode: 'safe', enabledModes: [...ENABLED_ALL], onCreateSession: async () => ({ id: 'x' }), onSendMessage: () => {} })))
-    expect(badgeMode()).toBe('safe')
+    // Step 4: a REAL default move afterwards wipes it — the draft follows.
+    view.rerender(withProviders(surface({ defaultPermissionMode: 'ask', enabledModes: [...ENABLED_ALL], onCreateSession: async () => ({ id: 'x' }), onSendMessage: () => {} })))
+    expect(badgeMode()).toBe('ask')
   })
 })

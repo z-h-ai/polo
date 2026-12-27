@@ -642,7 +642,8 @@ describe('capability：请求装配、复判档位与内部记录（POO-553 第�
 
   it('受限权限模式钉档（P0-1，owner 裁决）：permissionMode × capability 九格', async () => {
     // safe → read、ask → read（只紧不松）；allow-all 与缺省 → 照请求。
-    for (const mode of ['safe', 'ask'] as const) {
+    // POO-565: the legacy 'safe' restricted mode behaves like 'ask' here.
+    for (const mode of ['ask'] as const) {
       for (const requested of ['read', 'write', 'bash'] as const) {
         const h = makeHarness();
         const coordinator = createDelegateCoordinator(h.deps);

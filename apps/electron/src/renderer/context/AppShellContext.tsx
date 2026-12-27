@@ -526,9 +526,12 @@ export function useSessionOptionsFor(sessionId: string): {
     setOption('permissionMode', mode)
   }, [setOption])
 
+  // POO-565 (transitional, U3 renames to isPlanModeActive): the read-only
+  // 'safe' permission mode is gone; the overlay state joins SessionOptions
+  // with the storage codec work.
   const isSafeModeActive = useCallback(() => {
-    return options.permissionMode === 'safe'
-  }, [options.permissionMode])
+    return false
+  }, [])
 
   return {
     options,

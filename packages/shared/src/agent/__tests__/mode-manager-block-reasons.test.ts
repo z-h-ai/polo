@@ -6,10 +6,14 @@
  * ({{mode}} / {{shortcut}} / {{tool}} / {{method}} / {{path}}), localize for
  * zh-Hans, and keep the exact English shape that downstream consumers/tests
  * rely on.
+ *
+ * POO-565: the read-only gate is the plan-mode overlay — checks run through
+ * the constant READ_ONLY_PROBE (pure classification gate), and the copy tells
+ * the agent to turn OFF the Plan mode switch instead of switching base modes.
  */
 import { beforeEach, describe, expect, it } from 'bun:test';
 import { i18n, setupI18n } from '../../i18n/index.ts';
-import { SAFE_MODE_CONFIG, shouldAllowToolInMode } from '../../agent/mode-manager.ts';
+import { SAFE_MODE_CONFIG, shouldAllowToolInMode, READ_ONLY_PROBE } from '../../agent/mode-manager.ts';
 
 setupI18n();
 
@@ -19,17 +23,17 @@ beforeEach(async () => {
 
 describe('mode block reasons — English (canonical shape)', () => {
   it('blocked file tools explain mode + how to switch', () => {
-    const result = shouldAllowToolInMode('Write', {}, 'safe');
+    const result = shouldAllowToolInMode('Write', {}, READ_ONLY_PROBE);
     expect(result.allowed).toBe(false);
     if (!result.allowed) {
       expect(result.reason).toContain('File modifications are blocked in');
-      expect(result.reason).toContain('Explore mode');
+      expect(result.reason).toContain('Plan mode');
       expect(result.reason).toContain(SAFE_MODE_CONFIG.shortcutHint);
     }
   });
 
   it('mutating session tools keep the established prefix', () => {
-    const result = shouldAllowToolInMode('mcp__session__update_user_preferences', {}, 'safe');
+    const result = shouldAllowToolInMode('mcp__session__update_user_preferences', {}, READ_ONLY_PROBE);
     expect(result.allowed).toBe(false);
     if (!result.allowed) {
       expect(result.reason).toContain('Session configuration changes are blocked in');
@@ -38,16 +42,16 @@ describe('mode block reasons — English (canonical shape)', () => {
   });
 
   it('api calls interpolate method and path', () => {
-    const result = shouldAllowToolInMode('mcp__acme__api_create_thing', { method: 'POST', path: '/things' }, 'safe');
+    const result = shouldAllowToolInMode('mcp__acme__api_create_thing', { method: 'POST', path: '/things' }, READ_ONLY_PROBE);
     expect(result.allowed).toBe(false);
     if (!result.allowed) {
       expect(result.reason).toContain('API POST /things is blocked in');
-      expect(result.reason).toContain('Switch to Ask or Allow All mode');
+      expect(result.reason).toContain('Turn off Plan mode');
     }
   });
 
   it('api calls without a path collapse the empty interpolation (no double spaces)', () => {
-    const result = shouldAllowToolInMode('mcp__acme__api_create_thing', { method: 'POST' }, 'safe');
+    const result = shouldAllowToolInMode('mcp__acme__api_create_thing', { method: 'POST' }, READ_ONLY_PROBE);
     expect(result.allowed).toBe(false);
     if (!result.allowed) {
       expect(result.reason).not.toContain('  ');
@@ -62,7 +66,7 @@ describe('mode block reasons — zh-Hans localization', () => {
   });
 
   it('file tool block renders the Chinese copy with mode + shortcut', () => {
-    const result = shouldAllowToolInMode('Edit', {}, 'safe');
+    const result = shouldAllowToolInMode('Edit', {}, READ_ONLY_PROBE);
     expect(result.allowed).toBe(false);
     if (!result.allowed) {
       expect(result.reason).toContain('模式下无法修改文件');
@@ -73,7 +77,7 @@ describe('mode block reasons — zh-Hans localization', () => {
   });
 
   it('blocked NotebookEdit falls to the generic tool template, localized', () => {
-    const result = shouldAllowToolInMode('NotebookEdit', {}, 'safe');
+    const result = shouldAllowToolInMode('NotebookEdit', {}, READ_ONLY_PROBE);
     expect(result.allowed).toBe(false);
     if (!result.allowed) {
       expect(result.reason).toContain('NotebookEdit');
@@ -82,7 +86,7 @@ describe('mode block reasons — zh-Hans localization', () => {
   });
 
   it('session config block renders the Chinese copy', () => {
-    const result = shouldAllowToolInMode('mcp__session__update_user_preferences', {}, 'safe');
+    const result = shouldAllowToolInMode('mcp__session__update_user_preferences', {}, READ_ONLY_PROBE);
     expect(result.allowed).toBe(false);
     if (!result.allowed) {
       expect(result.reason).toContain('模式下无法修改会话配置');
@@ -91,7 +95,7 @@ describe('mode block reasons — zh-Hans localization', () => {
   });
 
   it('MCP write block renders the Chinese copy', () => {
-    const result = shouldAllowToolInMode('mcp__acme__write_thing', {}, 'safe');
+    const result = shouldAllowToolInMode('mcp__acme__write_thing', {}, READ_ONLY_PROBE);
     expect(result.allowed).toBe(false);
     if (!result.allowed) {
       expect(result.reason).toContain('MCP 写操作');
@@ -99,7 +103,7 @@ describe('mode block reasons — zh-Hans localization', () => {
   });
 
   it('api call block renders the Chinese copy with method/path', () => {
-    const result = shouldAllowToolInMode('api_create_thing', { method: 'POST', path: '/things' }, 'safe');
+    const result = shouldAllowToolInMode('api_create_thing', { method: 'POST', path: '/things' }, READ_ONLY_PROBE);
     expect(result.allowed).toBe(false);
     if (!result.allowed) {
       expect(result.reason).toContain('无法调用 API（POST /things）');

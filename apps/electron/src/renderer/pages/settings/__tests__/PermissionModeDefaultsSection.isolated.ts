@@ -75,12 +75,12 @@ async function checkbox(mode: string) {
   return button as HTMLElement
 }
 
-/** Radio cards render in MODE_ORDER: safe (Explore) / ask (Ask) / allow-all (Execute). */
-function radio(mode: 'safe' | 'ask' | 'allow-all') {
+/** Radio cards render in MODE_ORDER (POO-565): ask (Ask) / allow-all (Execute). */
+function radio(mode: 'ask' | 'allow-all') {
   const root = screen.getByTestId('permission-mode-default')
   const radios = Array.from(root.querySelectorAll('button[role="radio"]')) as HTMLElement[]
-  expect(radios).toHaveLength(3)
-  return radios[mode === 'safe' ? 0 : mode === 'ask' ? 1 : 2]!
+  expect(radios).toHaveLength(2)
+  return radios[mode === 'ask' ? 0 : 1]!
 }
 
 beforeEach(async () => {
@@ -114,7 +114,7 @@ describe('PermissionModeDefaultsSection (POO-391 U7)', () => {
   it('echoes the saved default mode and cyclable modes for the active workspace', async () => {
     getSettingsMock.mockImplementation(async () => ({
       permissionMode: 'ask',
-      cyclablePermissionModes: ['safe', 'ask', 'allow-all'],
+      cyclablePermissionModes: ['ask', 'allow-all'],
     }))
     renderSection('ws-1')
 
@@ -123,11 +123,10 @@ describe('PermissionModeDefaultsSection (POO-391 U7)', () => {
 
     // Saved default「变更前确认」is the checked radio card.
     await waitFor(() => expect(radio('ask').getAttribute('aria-checked')).toBe('true'))
-    expect(radio('safe').getAttribute('aria-checked')).toBe('false')
     expect(radio('allow-all').getAttribute('aria-checked')).toBe('false')
 
-    // All three Shift+Tab checkboxes checked, scope note under the title.
-    for (const mode of ['safe', 'ask', 'allow-all']) {
+    // All Shift+Tab checkboxes checked, scope note under the title.
+    for (const mode of ['ask', 'allow-all']) {
       expect((await checkbox(mode)).getAttribute('aria-checked')).toBe('true')
     }
     expect(screen.getByText('Applies to all projects on this computer.')).toBeTruthy()
@@ -139,19 +138,17 @@ describe('PermissionModeDefaultsSection (POO-391 U7)', () => {
 
     await screen.findByTestId('permission-mode-default')
 
-    // Default mode = 完全访问 (Execute); cyclable = Explore + Execute.
+    // Default mode = 完全访问 (Execute); cyclable = Ask + Execute (POO-565).
     await waitFor(() => expect(radio('allow-all').getAttribute('aria-checked')).toBe('true'))
-    expect(radio('safe').getAttribute('aria-checked')).toBe('false')
     expect(radio('ask').getAttribute('aria-checked')).toBe('false')
-    expect((await checkbox('safe')).getAttribute('aria-checked')).toBe('true')
+    expect((await checkbox('ask')).getAttribute('aria-checked')).toBe('true')
     expect((await checkbox('allow-all')).getAttribute('aria-checked')).toBe('true')
-    expect((await checkbox('ask')).getAttribute('aria-checked')).toBe('false')
   })
 
   it('saving a new default writes the workspace and triggers the refresh channel', async () => {
     getSettingsMock.mockImplementation(async () => ({
       permissionMode: 'allow-all',
-      cyclablePermissionModes: ['safe', 'allow-all'],
+      cyclablePermissionModes: ['ask', 'allow-all'],
     }))
     renderSection('ws-1')
     await screen.findByTestId('permission-mode-default')
@@ -173,27 +170,27 @@ describe('PermissionModeDefaultsSection (POO-391 U7)', () => {
   it('blocks unchecking below 2 cyclable modes, keeps the value, and says why', async () => {
     getSettingsMock.mockImplementation(async () => ({
       permissionMode: 'allow-all',
-      cyclablePermissionModes: ['safe', 'allow-all'],
+      cyclablePermissionModes: ['ask', 'allow-all'],
     }))
     renderSection('ws-1')
     await screen.findByTestId('permission-mode-default')
-    expect((await checkbox('safe')).getAttribute('aria-checked')).toBe('true')
+    expect((await checkbox('ask')).getAttribute('aria-checked')).toBe('true')
 
     const user = userEvent.setup()
-    await user.click(await checkbox('safe'))
+    await user.click(await checkbox('ask'))
 
     expect(await screen.findByTestId('permission-mode-min-error')).toBeTruthy()
     expect(screen.getByText('Keep at least 2 modes')).toBeTruthy()
     // No write, no revert — the checkbox stays checked.
     expect(updateSettingMock).not.toHaveBeenCalledWith('ws-1', 'cyclablePermissionModes', expect.anything())
-    expect((await checkbox('safe')).getAttribute('aria-checked')).toBe('true')
+    expect((await checkbox('ask')).getAttribute('aria-checked')).toBe('true')
     expect((await checkbox('allow-all')).getAttribute('aria-checked')).toBe('true')
   })
 
   it('reverts the optimistic change and shows the error when the save fails', async () => {
     getSettingsMock.mockImplementation(async () => ({
       permissionMode: 'allow-all',
-      cyclablePermissionModes: ['safe', 'allow-all'],
+      cyclablePermissionModes: ['ask', 'allow-all'],
     }))
     updateSettingMock.mockImplementation(async (_workspaceId, key) => {
       if (key === 'permissionMode') throw new Error('disk full')

@@ -188,7 +188,7 @@ const mockAutomations: AutomationListItem[] = [
     timezone: 'Europe/Budapest',
     actions: [{ type: 'prompt', prompt: 'Run the @weather skill and give me today\'s forecast for Budapest' }],
     labels: ['Scheduled', 'weather'],
-    permissionMode: 'safe',
+    permissionMode: 'ask',
     lastExecutedAt: now - 120_000, // 2 minutes ago
   },
   {
@@ -212,7 +212,7 @@ const mockAutomations: AutomationListItem[] = [
     enabled: false,
     matcher: 'Bash',
     actions: [{ type: 'prompt', prompt: 'Run git diff --cached --check and report any issues' }],
-    permissionMode: 'safe',
+    permissionMode: 'ask',
   },
   {
     id: 'automation-4',

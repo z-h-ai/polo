@@ -44,12 +44,12 @@ const { ActiveOptionBadges } = await import('../ActiveOptionBadges')
 const { ModalProvider } = await import('@/context/ModalContext')
 
 interface GoalMenuProps {
-  permissionMode?: 'safe' | 'ask' | 'allow-all'
+  permissionMode?: 'ask' | 'allow-all'
   goalModeActive?: boolean
   goalRunning?: boolean
   onGoalModeToggle?: () => void
   onGoalEnd?: () => void
-  onPermissionModeChange?: (mode: 'safe' | 'ask' | 'allow-all') => void
+  onPermissionModeChange?: (mode: 'ask' | 'allow-all') => void
 }
 
 function tree(props: GoalMenuProps) {
@@ -78,7 +78,8 @@ async function openMenu(props: GoalMenuProps) {
   render(tree(props))
   await userEvent.setup().click(findTrigger())
   // Radix mounts the cmdk list asynchronously on open.
-  await waitFor(() => expect(menuItem('safe')).not.toBeNull())
+  // POO-565: the dropdown offers the two base modes.
+  await waitFor(() => expect(menuItem('ask')).not.toBeNull())
 }
 
 beforeEach(() => {
@@ -160,8 +161,8 @@ describe('模式菜单目标模式（POO-134）', () => {
   it('回归：权限模式切换仍走原回调', async () => {
     const onPermissionModeChange = mock(() => {})
     await openMenu({ onPermissionModeChange })
-    fireEvent.click(menuItem('safe')!)
-    expect(onPermissionModeChange).toHaveBeenCalledWith('safe')
+    fireEvent.click(menuItem('ask')!)
+    expect(onPermissionModeChange).toHaveBeenCalledWith('ask')
   })
 
   it('回归：未接入 Goal 时隐藏目标模式分组，仅保留 3 个权限模式选项且可正常切换', async () => {
@@ -169,7 +170,6 @@ describe('模式菜单目标模式（POO-134）', () => {
     await openMenu({ onPermissionModeChange })
     expect(menuItem('goal')).toBeNull()
     expect(menuItem('goal-end')).toBeNull()
-    expect(menuItem('safe')).not.toBeNull()
     expect(menuItem('ask')).not.toBeNull()
     expect(menuItem('allow-all')).not.toBeNull()
     fireEvent.click(menuItem('allow-all')!)

@@ -9,7 +9,7 @@
  * intended end-state contract regardless of NODE_ENV.
  */
 import { afterAll, beforeAll, describe, it, expect } from 'bun:test';
-import { shouldAllowToolInMode } from '../../agent/mode-manager.ts';
+import { shouldAllowToolInMode, READ_ONLY_PROBE } from '../../agent/mode-manager.ts';
 
 const FLAG_ENV = 'POLO_AI_FEATURE_DEVELOPER_FEEDBACK';
 
@@ -30,7 +30,7 @@ describe('send_developer_feedback permission mode handling', () => {
   });
 
   it('is allowed in safe (Explore) mode', () => {
-    const result = shouldAllowToolInMode(toolName, input, 'safe');
+    const result = shouldAllowToolInMode(toolName, input, READ_ONLY_PROBE);
     expect(result.allowed).toBe(true);
   });
 

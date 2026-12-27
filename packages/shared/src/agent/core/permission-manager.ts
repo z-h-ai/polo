@@ -15,9 +15,10 @@
 import { homedir } from 'os';
 import {
   getPermissionMode,
+  getPlanMode,
   setPermissionMode,
-  cyclePermissionMode,
   shouldAllowToolInMode,
+  isReadOnlyEnforced,
   isApiEndpointAllowed,
   getBashRejectionReason,
   formatBashRejectionMessage,
@@ -152,11 +153,13 @@ export class PermissionManager {
   }
 
   /**
-   * Cycle to the next permission mode (explore → ask → execute → explore).
-   * Returns the new mode.
+   * POO-565: the session's current permission gate (base mode + plan overlay).
    */
-  cyclePermissionMode(enabledModes?: PermissionMode[]): PermissionMode {
-    return cyclePermissionMode(this.config.sessionId, enabledModes);
+  private getGate(): { permissionMode: PermissionMode; planMode: boolean } {
+    return {
+      permissionMode: this.getPermissionMode(),
+      planMode: getPlanMode(this.config.sessionId),
+    };
   }
 
   // ============================================================
@@ -181,9 +184,10 @@ export class PermissionManager {
     toolInput: Record<string, unknown>
   ): ToolPermissionResult {
     const mode = this.getPermissionMode();
+    const gate = this.getGate();
 
     // Use shouldAllowToolInMode which handles all the complex logic
-    const result = shouldAllowToolInMode(toolName, toolInput, mode, {
+    const result = shouldAllowToolInMode(toolName, toolInput, gate, {
       plansFolderPath: this.config.plansFolderPath,
       dataFolderPath: this.config.dataFolderPath,
       permissionsContext: this.permissionsContext,
@@ -235,18 +239,19 @@ export class PermissionManager {
    */
   checkBashCommand(command: string): string | null {
     const mode = this.getPermissionMode();
+    const readOnly = isReadOnlyEnforced(this.getGate());
 
-    // In execute mode, all commands are allowed
-    if (mode === 'allow-all') {
+    // In execute mode (plan overlay off), all commands are allowed
+    if (!readOnly && mode === 'allow-all') {
       return null;
     }
 
-    // In ask mode, commands are allowed but may require confirmation
-    if (mode === 'ask') {
+    // In ask mode (plan overlay off), commands are allowed but may require confirmation
+    if (!readOnly && mode === 'ask') {
       return null;
     }
 
-    // In explore mode, check against read-only patterns
+    // Plan overlay on: check against read-only patterns
     const config = permissionsConfigCache.getMergedConfig(this.permissionsContext);
     const rejection = getBashRejectionReason(command, config);
 
@@ -272,8 +277,8 @@ export class PermissionManager {
       return false;
     }
 
-    // Explore mode blocks commands, doesn't ask
-    if (mode === 'safe') {
+    // Plan overlay blocks commands outright, doesn't ask
+    if (isReadOnlyEnforced(this.getGate())) {
       return false;
     }
 

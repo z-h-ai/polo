@@ -43,7 +43,10 @@ describe('session jsonl: permission mode normalization', () => {
 
     const loadedHeader = readSessionHeader(sessionFile);
     expect(loadedHeader?.permissionMode).toBe('allow-all');
-    expect(loadedHeader?.previousPermissionMode).toBe('safe');
+    // POO-565: the legacy explore/safe spellings decode to the 'ask' base mode
+    // here; the plan-overlay half of the legacy state is restored by the
+    // permission-state codec at the storage boundary.
+    expect(loadedHeader?.previousPermissionMode).toBe('ask');
   });
 
   it('normalizes canonical mode values when loading full session', () => {
@@ -78,7 +81,8 @@ describe('session jsonl: permission mode normalization', () => {
     writeFileSync(sessionFile, `${JSON.stringify(header)}\n${JSON.stringify(message)}\n`, 'utf-8');
 
     const loaded = readSessionJsonl(sessionFile);
-    expect(loaded?.permissionMode).toBe('safe');
+    // POO-565: legacy explore/safe reads back as the 'ask' base mode.
+    expect(loaded?.permissionMode).toBe('ask');
     expect(loaded?.previousPermissionMode).toBe('allow-all');
   });
 });

@@ -42,7 +42,7 @@ import { RemoteBrowserPaneManager } from './RemoteBrowserPaneManager'
 import { createBrowserWindowLifecycleFns } from './browser-window-lifecycle'
 // POO-378 U6: session-scoped "always allow" grants + the pure wiring helpers
 // (settled-reason notice, unattended guard, permission-mode resolution).
-import { BrowserAuthorizationGrants, BrowserLocalSessionGrants, createLocalSiteForeverGrantHost, createWebsiteGrantHints, requiresInteractiveConfirmation, resolveBrowserPermissionMode, settleReasonNoticeKey } from './browser-local-grants'
+import { BrowserAuthorizationGrants, BrowserLocalSessionGrants, createLocalSiteForeverGrantHost, createWebsiteGrantHints, requiresInteractiveConfirmation, resolveBrowserPermissionMode, resolveBrowserPlanMode, settleReasonNoticeKey } from './browser-local-grants'
 // POO-472: the persistent FOREVER level of the remembered website grants
 // (「始终允许」) — the same store the project/workspace settings use.
 import { rememberedGrantsStore } from '@polo-ai/shared/agent/core/remembered-grants-store'
@@ -155,7 +155,7 @@ import { existsSync, realpathSync, unlinkSync } from 'fs'
 import { appendFile, chmod, mkdir, open, readFile, realpath, rename, stat as fsStat, unlink, writeFile } from 'fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { type AgentEvent, setPermissionMode, hydratePreviousPermissionMode, getPermissionModeDiagnostics, cleanupModeState, type PermissionMode, unregisterSessionScopedToolCallbacks, registerSessionScopedToolCallbacks, installSessionScopedToolCallbackGuard, mergeSessionScopedToolCallbacks, type SessionScopedToolCallbacks, AbortReason, type AuthRequest, type AuthResult, type CredentialAuthRequest, createBrowserFastDecider, type BrowserPaneFns, generateConversationSummary, type SpawnSessionRequest, type SpawnSessionResult, BILLING_ERROR_HTTP_STATUS } from '@polo-ai/shared/agent'
-import { getPermissionMode } from '@polo-ai/shared/agent/mode-manager'
+import { getPermissionMode, getPlanMode } from '@polo-ai/shared/agent/mode-manager'
 // POO-438: warm assistant subprocess pool — the prewarm spec builder mirrors
 // PiAgent.spawnSubprocess's env construction; the pool itself is in shared.
 import { buildPiSubprocessEnvironment } from '@polo-ai/shared/agent/pi-agent'
@@ -1390,6 +1390,8 @@ interface ManagedSession {
   permissionMode?: PermissionMode
   /** Previous permission mode (preserved across restarts for session_state modeTransition context) */
   previousPermissionMode?: PermissionMode
+  /** POO-565: session-level plan-mode overlay (read-only enforced when true) */
+  planMode?: boolean
   /** Centralized MCP client pool for this session's source connections */
   mcpPool?: McpClientPool
   /** HTTP MCP server exposing pool tools to external SDK subprocesses */
@@ -2170,13 +2172,15 @@ export function computeFileEditAtEligibility(params: {
   isMini: boolean | undefined
   origin: import('@polo-ai/shared/protocol').SessionOrigin | undefined
   permissionMode: PermissionMode
+  /** POO-565: the session plan overlay — read-only enforced turns skip the file-edit machinery. */
+  planMode: boolean
   /** The send carries `SendMessageOptions.fileEdit` (the named file). */
   turnCarriesFileEditTarget: boolean
   /** THIS turn's project write-probe verdict (probe failure reads writable). */
   projectFilesWritable: boolean
 }): boolean {
   if (!computeRequestUserInputEligibility(params.invocationSource, params.hidden, params.isMini, params.origin)) return false
-  if (params.permissionMode === 'safe') return false
+  if (params.planMode) return false
   if (params.permissionMode === 'ask' && !params.turnCarriesFileEditTarget) return false
   if (!params.projectFilesWritable) return false
   return true
@@ -5786,6 +5790,7 @@ export class SessionManager implements ISessionManager {
             sessionDir: this.sessionDirFor(managed),
             ...(managed.workingDirectory ? { workingDirectory: managed.workingDirectory } : {}),
             sessionPermissionMode: managed.permissionMode ?? 'allow-all',
+            sessionPlanMode: managed.planMode === true,
             sessionId: managed.id,
             ...(projectLocalDir !== undefined ? { projectLocalDir } : {}),
           },
@@ -11507,6 +11512,10 @@ export class SessionManager implements ISessionManager {
           // perform() entry — the managed in-memory mirror first, the shared
           // mode store as fallback; undefined (fail-safe) keeps asking.
           permissionMode: () => resolveBrowserPermissionMode(managed.permissionMode, sid, getPermissionMode),
+          // POO-565: the plan overlay, read fresh on every perform() entry —
+          // while on, the authorization layer never treats the session as
+          // allow-all (external actions follow 'ask'; local frees suspended).
+          planMode: () => resolveBrowserPlanMode(managed.planMode, sid, getPlanMode),
           // POO-378 rule 10: session-scoped 「始终允许」 grants, hosted outside
           // the per-turn authorization instance and written only by the
           // authorization layer after an alwaysAllow approval.
@@ -12735,9 +12744,8 @@ export class SessionManager implements ISessionManager {
       return
     }
 
-    if (managed.permissionMode === 'safe') {
-      this.setSessionPermissionMode(sessionId, 'allow-all')
-    }
+    // POO-565 (D2): accepting a plan no longer switches the permission mode —
+    // approving only closes the plan overlay; the base mode is untouched.
 
     // POO-134 F2: the plan is approved — the review wait is over, so the
     // goal's non-complete turn-end hook must no longer treat the interrupt
@@ -16244,6 +16252,7 @@ export class SessionManager implements ISessionManager {
         isMini: managed.systemPromptPreset === 'mini',
         origin: managed.origin,
         permissionMode: managed.permissionMode ?? 'allow-all',
+        planMode: managed.planMode === true,
         turnCarriesFileEditTarget: fileEditSend !== undefined,
         projectFilesWritable: projectFilesWritableNow,
       })
@@ -16493,9 +16502,10 @@ export class SessionManager implements ISessionManager {
           ...(fileEditSendOptions.forkOnWrite ? { forkOnWrite: true } : {}),
           ...(options?.fileSelectionReferences ? { fileSelectionReferences: options.fileSelectionReferences } : {}),
           permissionMode: permissionModeNow,
+          planMode: managed.planMode === true,
         })
         effectiveMessage = `${effectiveMessage}\n\n${fileEditReminder}`
-        sessionLog.info(`FILE_EDIT_TARGET_INJECT bytes=${Buffer.byteLength(fileEditReminder, 'utf-8')} planMode=${permissionModeNow === 'safe'}`)
+        sessionLog.info(`FILE_EDIT_TARGET_INJECT bytes=${Buffer.byteLength(fileEditReminder, 'utf-8')} planMode=${managed.planMode === true}`)
       }
 
       const messageBackendContext = resolveBackendContext({
@@ -24357,7 +24367,9 @@ export class SessionManager implements ISessionManager {
     const session = await this.createSession(workspaceId, {
       name: sessionName,
       labels: resolvedLabels,
-      permissionMode: permissionMode || 'safe',
+      // POO-565: legacy 'safe' fallback becomes the ask base mode (the
+      // storage codec restores the plan overlay half in U2's decode).
+      permissionMode: permissionMode ?? 'ask',
       enabledSourceSlugs: resolved?.sourceSlugs,
       llmConnection,
       model,

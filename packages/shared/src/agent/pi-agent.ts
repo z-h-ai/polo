@@ -184,7 +184,7 @@ import { reportSessionToolArgsRejected } from './session-tool-arg-diagnostics.ts
 // final arbitration, a fixed `reason` token for every refusal/fallback.
 import { writeDiagEvent } from '../diagnostics/diag-log.ts';
 import { acquirePiSubprocess, hasMismatchedWarmPiSubprocess, WARM_PI_PROFILE_MANAGED_DESKTOP } from './pi-warm-process.ts';
-import { getPermissionModeDiagnostics } from './mode-manager.ts';
+import { getPermissionModeDiagnostics, getPlanMode } from './mode-manager.ts';
 
 // POO-349 U2b: context-on-demand gating. The interceptor-support predicate
 // comes STRICTLY from the side-effect-free registry module — never from
@@ -3522,6 +3522,8 @@ export class PiAgent extends BaseAgent {
             turnId: options?.canonicalTurnId ?? this.getCanonicalTurnId() ?? '',
             parentToolUseId: options?.toolCallId ?? '',
             permissionMode: this.permissionManager.getPermissionMode(),
+            // POO-565: the plan overlay pins delegate capability to 'read'.
+            planMode: getPlanMode(this._sessionId),
           });
           // The structured return is the tool content (JSON) — the main agent
           // reads status/progress/conclusion/evidence from it. RC-04/RC-05:
