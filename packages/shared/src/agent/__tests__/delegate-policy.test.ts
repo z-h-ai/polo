@@ -78,6 +78,34 @@ describe('parseDelegatePolicy — 宽松解析', () => {
     expect(hasAnyTierConfigured(undefined)).toBe(false);
     expect(hasAnyTierConfigured(parseDelegatePolicy({ version: 1, tiers: { runner: { defaultModel: 'r', models: ['r'] } } }))).toBe(true);
   });
+
+  // POO-556 脑库：brainLibrary 沉淀开关（运营不配即关，产品裁决 1）。
+  describe('brainLibrary 开关 — 宽松解析', () => {
+    it('deposit: true 解析为开', () => {
+      const parsed = parseDelegatePolicy({ ...VALID, brainLibrary: { deposit: true } });
+      expect(parsed?.brainLibrary).toEqual({ deposit: true });
+    });
+
+    it('非 true 即关：false / 缺键 / 字符串 / 数字都不带开关字段', () => {
+      expect(parseDelegatePolicy({ ...VALID, brainLibrary: { deposit: false } })?.brainLibrary).toBeUndefined();
+      expect(parseDelegatePolicy(VALID)?.brainLibrary).toBeUndefined();
+      expect(parseDelegatePolicy({ ...VALID, brainLibrary: { deposit: 'yes' } })?.brainLibrary).toBeUndefined();
+      expect(parseDelegatePolicy({ ...VALID, brainLibrary: { deposit: 1 } })?.brainLibrary).toBeUndefined();
+      expect(parseDelegatePolicy({ ...VALID, brainLibrary: {} })?.brainLibrary).toBeUndefined();
+    });
+
+    it('非法形状当缺失：不拖垮策略其余部分（tiers/pricing/budget 照常解析）', () => {
+      for (const badBrainLibrary of ['x', 3, [], null, { deposit: true, extra: 'ok' }]) {
+        const parsed = parseDelegatePolicy({ ...VALID, brainLibrary: badBrainLibrary });
+        expect(parsed).toBeDefined();
+        expect(parsed?.tiers.gatekeeper?.defaultModel).toBe('gk');
+        expect(parsed?.pricing?.gk).toEqual({ input: 10, output: 40 });
+        expect(parsed?.budget?.perTurnAbsolute).toBe(5);
+      }
+      // 对象形状 + deposit === true 才解析为开（多余字段不拖垮也不丢弃语义）。
+      expect(parseDelegatePolicy({ ...VALID, brainLibrary: { deposit: true } })?.brainLibrary).toEqual({ deposit: true });
+    });
+  });
 });
 
 describe('个人空间自带连接的映射（不经网关）', () => {

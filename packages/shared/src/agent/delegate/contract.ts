@@ -75,6 +75,9 @@ export function pinDelegateCapabilityToMode(capability: DelegateCapability, perm
 /** 短标签（条目名），专供步骤行显示；界面不截长描述。 */
 export const DELEGATE_TITLE_MAX_CHARS = 60;
 
+/** 具名引用的子智能体名（POO-556 脑库）：trim 后非空，上限与 title 同 60。 */
+export const DELEGATE_AGENT_NAME_MAX_CHARS = 60;
+
 /** 批次标识：出场① 的数量核对靠它。 */
 export interface DelegateItem {
   batchId: string;
@@ -87,9 +90,15 @@ export interface DelegateItem {
 export interface DelegateToolInput {
   title: string;
   task: string;
-  tier: DelegateTier;
+  /**
+   * 模型档位（POO-556 脑库起可选）：不带 `agent` 时必填；带 `agent` 时
+   * 可省——tier/capability 由该子智能体的定义装配（卡 B，Plan §2.3）。
+   */
+  tier?: DelegateTier;
   /** 工具面档位（POO-553 第二裁定）：解析层归一化，缺省 'read'。 */
   capability: DelegateCapability;
+  /** 具名引用的子智能体（POO-556 脑库）：内置「探查」「通用」+ 沉淀条目。 */
+  agent?: string;
   item?: DelegateItem;
   model?: string;
   reason?: string;
@@ -125,7 +134,10 @@ function parseItem(raw: unknown): { ok: true; item: DelegateItem } | { ok: false
 }
 
 /**
- * `delegate` 工具输入校验。`title`/`task`/`tier` 必填；`model` 存在时
+ * `delegate` 工具输入校验。`title`/`task` 必填；`tier` 在不带 `agent` 时
+ * 必填、带合法 `agent` 时可省（POO-556 脑库，跨字段规则沿用 reason_required
+ * 的先例只在解析层表达——本手写校验器（协调器用的唯一运行时校验路径）
+ * 拒绝无 agent 无 tier 的输入，zod 注册面只表达 optional）；`model` 存在时
  * `reason` 必填（reason_required 的判定在解析层做，校验器不跨字段表达）。
  */
 export function parseDelegateToolInput(raw: unknown): DelegateToolInputParse {
@@ -138,9 +150,20 @@ export function parseDelegateToolInput(raw: unknown): DelegateToolInputParse {
   else if (title.length > DELEGATE_TITLE_MAX_CHARS) issues.push({ path: 'title', message: `expected at most ${DELEGATE_TITLE_MAX_CHARS} chars` });
   const task = raw.task;
   if (typeof task !== 'string' || !task.trim()) issues.push({ path: 'task', message: 'expected a non-empty string' });
+  let agent: string | undefined;
+  if (raw.agent !== undefined) {
+    if (typeof raw.agent !== 'string' || !raw.agent.trim()) issues.push({ path: 'agent', message: 'expected a non-empty string' });
+    else if (raw.agent.length > DELEGATE_AGENT_NAME_MAX_CHARS) issues.push({ path: 'agent', message: `expected at most ${DELEGATE_AGENT_NAME_MAX_CHARS} chars` });
+    else agent = raw.agent;
+  }
   const tier = raw.tier;
-  if (typeof tier !== 'string' || !(DELEGATE_TIERS as readonly string[]).includes(tier)) {
-    issues.push({ path: 'tier', message: `expected one of ${DELEGATE_TIERS.join(' | ')}` });
+  if (tier !== undefined) {
+    if (typeof tier !== 'string' || !(DELEGATE_TIERS as readonly string[]).includes(tier)) {
+      issues.push({ path: 'tier', message: `expected one of ${DELEGATE_TIERS.join(' | ')}` });
+    }
+  } else if (agent === undefined) {
+    // POO-556：无 agent 引用时 tier 必填（有合法 agent 时由定义装配，可省）。
+    issues.push({ path: 'tier', message: `expected one of ${DELEGATE_TIERS.join(' | ')} (required unless agent is provided)` });
   }
   // POO-553 第二裁定：capability 可选，缺省归一化为 'read'；显式传值时
   // 必须在枚举内（错值在解析层报 issue，而不是静默回落）。
@@ -177,8 +200,9 @@ export function parseDelegateToolInput(raw: unknown): DelegateToolInputParse {
     input: {
       title: title as string,
       task: task as string,
-      tier: tier as DelegateTier,
+      ...(tier !== undefined ? { tier: tier as DelegateTier } : {}),
       capability,
+      ...(agent !== undefined ? { agent } : {}),
       ...(item ? { item } : {}),
       ...(model !== undefined ? { model } : {}),
       ...(reason !== undefined ? { reason } : {}),

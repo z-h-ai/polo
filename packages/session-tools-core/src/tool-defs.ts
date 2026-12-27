@@ -243,7 +243,15 @@ export const DELEGATE_TOOL_NAME = 'delegate';
 export const DelegateSchema = z.object({
   title: z.string().min(1).max(60).describe('Short item label for the step list. Keep it brief — an item name, not a description.'),
   task: z.string().min(1).describe('The full requirement for this item. The sub-brain only sees THIS text — it must be self-contained.'),
-  tier: z.enum(['runner', 'gatekeeper']).describe("Which model tier to use. 'runner' for per-item reading/extraction; 'gatekeeper' for judgment/verification/rule-setting."),
+  // POO-556 brain library: 'tier' is optional when 'agent' names a stored
+  // sub-agent — its definition supplies tier and capability. Without 'agent'
+  // the tier is required (cross-field rule enforced by the shared validator
+  // and mirrored here only as optionality; see the description's Rules).
+  tier: z.enum(['runner', 'gatekeeper']).optional().describe("Which model tier to use. 'runner' for per-item reading/extraction; 'gatekeeper' for judgment/verification/rule-setting. Required unless 'agent' is given."),
+  // POO-556 brain library: named reference to a sub-agent (exact name match
+  // against built-ins and deposited entries). MUST stay consistent with
+  // DelegateToolInput.agent in the shared hand-rolled validator.
+  agent: z.string().min(1).max(60).optional().describe("Name a stored sub-agent to run this item (exact match). When given, omit 'tier' — the sub-agent's definition supplies tier and capability. Without it, dispatch is plain tier-based."),
   // POO-553 第二裁定: the PARENT picks the brain's tool surface by task type.
   // Optional; the coordinator normalizes the default to 'read'. POO-553 审查
   // 修复: the FILE fence binds the FILE tools only — the bash tier's commands
@@ -1137,7 +1145,8 @@ Rules:
 - The result returns status (completed / partial / no_output / timed_out / failed), progress (what is done), conclusion, evidence (sources + quotes) and uncertain items. If status is 'partial', re-dispatch exactly what is missing or do it yourself; never assume unread material was read. If status is 'timed_out' or 'failed', treat that item as NOT done: either re-dispatch it (one fresh call per item) or do it yourself before assembling the deliverable — a batch is complete only when every item returned a usable result. EXCEPTION: failure code 'in_flight_limit' means the model gateway's in-flight ceiling refused to start the brain — do NOT re-dispatch immediately; finish or collect the results already in flight first, then re-dispatch.
 - The sub-brain cannot reach you: it never asks the user anything, and anything it could not do comes back in the result. Do not mention the delegation machinery in replies unless a result was affected.
 - A 'bash' brain runs commands WITHOUT a default timeout: a long-lived command (a dev server, tail -f) occupies the brain until it is stopped — prefer finite commands for delegated items, or stop the delegation yourself.
-- Do NOT use this for trivial one-line lookups. When a 'write'/'bash' item produces files, the sub-brain works inside the working directory — you still assemble the FINAL deliverable yourself. When the user asks for a deliverable file, resolve its path against the PROJECT WORKING DIRECTORY (the workspace root the task is about), not the session's internal directory.`,
+- Do NOT use this for trivial one-line lookups. When a 'write'/'bash' item produces files, the sub-brain works inside the working directory — you still assemble the FINAL deliverable yourself. When the user asks for a deliverable file, resolve its path against the PROJECT WORKING DIRECTORY (the workspace root the task is about), not the session's internal directory.
+- 'agent' names a stored sub-agent by EXACT name: built-ins '探查' (scout — read tools for verification/research items) and '通用' (general — bash tools for items that must run commands), plus sub-agents your past delegations distilled into the brain library. When you pass 'agent', omit 'tier' — the sub-agent's definition supplies tier and capability, and an explicitly conflicting 'tier'/'capability' is rejected rather than silently replaced. 'title' and 'task' remain required. Omitting 'agent' changes nothing: dispatch stays plain tier-based.`,
 
 
   goal_update: `Report structured progress on the ACTIVE GOAL of this session (progress / clarification / candidate). This is the ONLY channel the goal system reads — a plain-text summary never updates the goal's state.

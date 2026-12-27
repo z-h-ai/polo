@@ -180,6 +180,23 @@ describe('派发被拒（Q14 两形态）', () => {
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.error.code).toBe('invalid_request');
   });
+
+  it('POO-556 卡 A：agent 具名引用在协调器无目录阶段一律按未知名拒（fail-closed，不静默降级）', async () => {
+    const h = makeHarness();
+    const coordinator = createDelegateCoordinator(h.deps);
+    // 带合法 agent 形状（内置名也一样）——解析装配是卡 B 的事，本卡阶段全拒。
+    for (const agent of ['探查', '通用', '不存在的名字']) {
+      const result = await coordinator.dispatch(input({ agent }), CTX);
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.error.code).toBe('invalid_request');
+        expect(result.error.message).toContain(agent);
+      }
+    }
+    // 带引用的派发不启动脑子、不落记录。
+    expect(h.runIds.length).toBe(0);
+    expect(h.logs.length).toBe(0);
+  });
 });
 
 describe('交回处理（FR-15、FR-16、截断）', () => {

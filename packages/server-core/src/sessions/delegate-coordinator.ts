@@ -561,6 +561,17 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
         };
       }
       const input = parsed.input as DelegateToolInput;
+      // POO-556 卡 A：agent 具名引用的解析与装配在卡 B 落地（内置→项目层
+      // →个人层、定义装配 tier/capability、brief 追加）。本卡契约层放行
+      // 合法形状后，协调器在没有目录解析的阶段一律按「未知名」拒绝——
+      // fail-closed，绝不静默降级为无引用跑。卡 B 把这一段替换为真解析。
+      if (input.agent !== undefined) {
+        deps.emitDiagEvent?.({ status: 'rejected', code: 'invalid_request' });
+        return {
+          ok: false,
+          error: { code: 'invalid_request', message: `Sub-agent "${input.agent}" is not available.` },
+        };
+      }
       // POO-534：编排派发的核对脑子带 logKind 'pre_deliver_check'（内部
       // 记录的 kind 靠它区分）。
       const logKind = ctx.logKind ?? 'delegate';
@@ -583,10 +594,12 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
         };
       }
 
-      // 3. 档位解析（不静默替换，BD-15/16/19、Q14）。
+      // 3. 档位解析（不静默替换，BD-15/16/19、Q14）。校验器保证：无 agent
+      // 的输入必带 tier（带 agent 的输入已在上面守卫拒绝）——这里的断言
+      // 只是类型面收紧，不是行为选择。
       const resolution = resolveDelegateModel({
         policy: deps.policy,
-        input: { tier: input.tier, ...(input.model !== undefined ? { model: input.model } : {}), ...(input.reason !== undefined ? { reason: input.reason } : {}) },
+        input: { tier: input.tier as DelegateTier, ...(input.model !== undefined ? { model: input.model } : {}), ...(input.reason !== undefined ? { reason: input.reason } : {}) },
         supportsToolCalls: deps.supportsToolCalls,
       });
       if (!resolution.ok) {

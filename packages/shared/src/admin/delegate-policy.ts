@@ -43,6 +43,13 @@ export interface ResolvedDelegatePolicy {
   pricing?: Record<string, DelegateModelPricing>;
   /** 每轮脑子花费的绝对上限（钱）；只能比工程默认更低。 */
   budget?: { perTurnAbsolute: number };
+  /**
+   * POO-556 脑库（POO-554）：沉淀开关（运营不配即关，产品裁决 1）。
+   * 宽松解析：只有 `brainLibrary.deposit === true` 才视为开；形状非法
+   * 当缺失处理，不拖垮整个策略（与 pricing/budget 的「非法→整体
+   * undefined」不同——开关只是附加能力，解析失败只能降级为关）。
+   */
+  brainLibrary?: { deposit: boolean };
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -128,11 +135,19 @@ export function parseDelegatePolicy(raw: unknown): ResolvedDelegatePolicy | unde
     budget = parseBudget(raw.budget);
     if (!budget) return undefined;
   }
+  // POO-556 脑库：只有 deposit === true 才带开关；其余（false / 缺键 /
+  // 非对象 / 类型错）一律当「未配置」= 关，不拖垮策略其余部分。
+  let brainLibrary: ResolvedDelegatePolicy['brainLibrary'] | undefined;
+  const brainLibraryRaw = raw.brainLibrary;
+  if (isPlainObject(brainLibraryRaw) && brainLibraryRaw.deposit === true) {
+    brainLibrary = { deposit: true };
+  }
   return {
     version: 1,
     tiers,
     ...(pricing ? { pricing } : {}),
     ...(budget ? { budget } : {}),
+    ...(brainLibrary ? { brainLibrary } : {}),
   };
 }
 
