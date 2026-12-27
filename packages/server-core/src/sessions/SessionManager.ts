@@ -2064,6 +2064,49 @@ export function computePlanReviewEligibility(
   return false
 }
 
+// ============================================================
+// POO-565 U6 (D19): the child-session permission clamp
+// ============================================================
+
+/** Verdict of {@link clampChildPermissionGate}. */
+export type ClampedChildPermissionGate =
+  | { verdict: 'ok'; permissionMode: PermissionMode; planMode: boolean }
+  | { verdict: 'rejected-loosening' }
+
+/**
+ * POO-565 U6 (D19): clamp a spawn_session child's permission gate against its
+ * parent. ONLY a plan-ON parent clamps — a plan-off parent spawns exactly like
+ * before (explicit request, else inherit the parent's base mode, no overlay).
+ *
+ * With the parent plan ON the child is forced read-only:
+ * - `planMode: true` unconditionally (the overlay cannot be escaped by
+ *   spawning — grandchildren re-clamp against their own gate, layer by layer);
+ * - an explicitly LOOSER mode than the parent's (parent `ask`, child asked for
+ *   `allow-all`) rejects the WHOLE dispatch — the agent may not lift its own
+ *   permissions through a child;
+ * - equal or tighter → adopted;
+ * - unspecified → inherit the parent's base mode.
+ */
+export function clampChildPermissionGate(params: {
+  requested?: PermissionMode
+  parentPlanMode: boolean
+  parentPermissionMode: PermissionMode
+}): ClampedChildPermissionGate {
+  const { requested, parentPlanMode, parentPermissionMode } = params
+  if (!parentPlanMode) {
+    // Plan OFF: today's behavior verbatim — explicit request wins, else the
+    // parent's mode; no overlay.
+    return { verdict: 'ok', permissionMode: requested ?? parentPermissionMode, planMode: false }
+  }
+  // Plan ON: the child can never be looser than the parent. With the runtime
+  // modes narrowed to ask | allow-all, the only loosening direction is
+  // parent ask → requested allow-all.
+  if (requested === 'allow-all' && parentPermissionMode === 'ask') {
+    return { verdict: 'rejected-loosening' }
+  }
+  return { verdict: 'ok', permissionMode: requested ?? parentPermissionMode, planMode: true }
+}
+
 /**
  * POO-365 (rule 11): per-turn eligibility for the local folder confirm card.
  * The same desktop/hidden/mini matrix as request_user_input MINUS the
@@ -3094,12 +3137,26 @@ export class SessionManager implements ISessionManager {
     if (!this.managedTrustedScope(managed)) throw new Error('SESSION_OUT_OF_TRUSTED_SCOPE')
     sessionLog.info(`Spawn session request from session ${managed.id}:`, request.name || '(unnamed)')
 
+    // POO-565 U6 (D19): clamp the child's permission gate against the parent.
+    // A plan-ON parent forces the child read-only and rejects an explicitly
+    // looser mode; a plan-off parent spawns exactly like before.
+    const childClamp = clampChildPermissionGate({
+      requested: request.permissionMode,
+      parentPlanMode: managed.planMode === true,
+      parentPermissionMode: managed.permissionMode ?? 'ask',
+    })
+    if (childClamp.verdict === 'rejected-loosening') {
+      sessionLog.warn(`Spawn session rejected for session ${managed.id}: the requested permission mode loosens a plan-readonly parent`)
+      throw new Error('SPAWN_PERMISSION_LOOSENING_REJECTED')
+    }
+
     const session = await this.createSession(managed.workspace.id, {
       name: request.name,
       llmConnection: request.llmConnection ?? managed.llmConnection,
       model: request.model ?? managed.model,
       enabledSourceSlugs: request.enabledSourceSlugs ?? managed.enabledSourceSlugs,
-      permissionMode: request.permissionMode ?? managed.permissionMode,
+      permissionMode: childClamp.permissionMode,
+      planMode: childClamp.planMode,
       // POO-435: the child's CALLER level is the explicit request level, or
       // the parent's caller override — never the parent's effective level,
       // which may be a policy-derived value the child must re-resolve itself.

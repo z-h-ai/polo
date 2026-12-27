@@ -40,7 +40,8 @@ describe('session tool safe-mode classification', () => {
     const blockedTools = [
       'mcp__session__source_oauth_trigger',
       'mcp__session__source_credential_prompt',
-      'mcp__session__spawn_session',
+      // POO-565 U6 (D19): spawn_session left the blocked set — plan mode
+      // allows spawning children (the read-only clamp is dispatch-time now).
       'mcp__session__update_user_preferences',
       // POO-331 S2: local skill installation is a WRITE into the project —
       // blocked in safe mode exactly like the other user-disposition tools.
@@ -80,9 +81,16 @@ describe('delegate safe-mode classification (POO-533 H3/M9)', () => {
     expect(result.allowed).toBe(true);
   });
 
-  it('use_tool({name: spawn_session}) re-classification stays BLOCKED (M9 regression)', () => {
-    const result = shouldAllowToolInMode('mcp__session__use_tool', { name: 'spawn_session', arguments: {} }, READ_ONLY_PROBE);
-    expect(result.allowed).toBe(false);
+  it('use_tool({name: spawn_session}) re-classifies to the SAME verdict as the direct call (M9; POO-565 U6 allowed it)', () => {
+    // POO-565 U6 (D19): the spawn_session metadata moved to safeMode 'allow'
+    // (plan mode allows spawning children — dispatch-time clamp). The M9
+    // invariant is channel-consistency: the dispatcher unwrap must classify
+    // the inner tool exactly like the direct call, never blanket-bypassing or
+    // blanket-blocking it.
+    const direct = shouldAllowToolInMode('mcp__session__spawn_session', {}, READ_ONLY_PROBE);
+    const viaDispatcher = shouldAllowToolInMode('mcp__session__use_tool', { name: 'spawn_session', arguments: {} }, READ_ONLY_PROBE);
+    expect(viaDispatcher.allowed).toBe(direct.allowed);
+    expect(viaDispatcher.allowed).toBe(true);
   });
 });
 
