@@ -30,6 +30,8 @@ import {
   type StoredCredential,
 } from '@polo-ai/shared/credentials'
 import { RootedSessionStorage, type SessionHeader } from '@polo-ai/shared/sessions'
+// POO-565 U7 (Q21): the plan-mode refusal on a Claude backend surfaces as a localized UsageError.
+import { i18n } from '@polo-ai/shared/i18n'
 import { CliRpcClient } from './client.ts'
 import {
   acquireCliThreadLease,
@@ -1207,7 +1209,12 @@ export async function executeTurn(
     let sessionId = record.metadata.mainSessionId
     currentSessionId = sessionId
     if (!sessionId) {
-      const created = await client.invoke('sessions:create', workspace.id, {
+      // POO-565 U7 (Q21): exec's default 'safe' decodes to {ask, plan ON} —
+      // the plan state is the COMMAND'S default, so a backend that cannot
+      // host the overlay must fail LOUDLY (planModePolicy 'require'), with
+      // the bypass parameter in the message, instead of silently degrading.
+      // 'run' keeps its bare allow-all default (unchanged).
+      let createOptions: Record<string, unknown> = {
         permissionMode: args.permissionMode,
         enabledSourceSlugs: args.sources.length > 0 ? args.sources : undefined,
         workingDirectory,
@@ -1215,7 +1222,17 @@ export async function executeTurn(
         origin: args.kind === 'run' ? 'cli-run' : 'cli-exec',
         model: resolvedConnection.model,
         llmConnection: resolvedConnection.connection?.slug,
-      }) as { id: string }
+      }
+      if (args.kind === 'exec') createOptions = { ...createOptions, planModePolicy: 'require' }
+      let created: { id: string }
+      try {
+        created = await client.invoke('sessions:create', workspace.id, createOptions) as { id: string }
+      } catch (error) {
+        if (error instanceof Error && error.message.includes('PLAN_MODE_BACKEND_UNSUPPORTED')) {
+          throw new UsageError(i18n.t('cli.planMode.unsupportedBackend'))
+        }
+        throw error
+      }
       sessionId = created.id
       currentSessionId = sessionId
       await updateCliThread(record, { mainSessionId: sessionId })

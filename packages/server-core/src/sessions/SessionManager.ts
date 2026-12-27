@@ -176,6 +176,7 @@ import {
   createBackendFromResolvedContext,
   cleanupSourceRuntimeArtifacts,
   providerTypeToAgentProvider,
+  connectionUsesClaudeBackend,
   resolveBackendRuntimePaths,
   type AgentBackend,
   type BackendHostRuntimeContext,
@@ -2105,6 +2106,76 @@ export function clampChildPermissionGate(params: {
     return { verdict: 'rejected-loosening' }
   }
   return { verdict: 'ok', permissionMode: requested ?? parentPermissionMode, planMode: true }
+}
+
+// ============================================================
+// POO-565 U7 (Q20): the Claude-backend plan-mode gate
+// ============================================================
+
+/** Coded error thrown by createSession under `planModePolicy: 'require'`. */
+export const PLAN_MODE_BACKEND_UNSUPPORTED = 'PLAN_MODE_BACKEND_UNSUPPORTED'
+
+/**
+ * Minimal session slice the U7 backend gate needs (structural — also used by
+ * {@link planModeSupportedForSession}).
+ */
+interface PlanBackendSessionSlice {
+  llmConnection?: string
+  workspace: { rootPath: string }
+}
+
+/**
+ * Resolve the connection a session's agent will actually run on (session
+ * connection → workspace default → global default), mirroring the backend
+ * resolution chain.
+ */
+function resolveSessionPlanBackendConnection(managed: PlanBackendSessionSlice): LlmConnection | null {
+  const wsDefault = loadWorkspaceConfig(managed.workspace.rootPath)?.defaults?.defaultLlmConnection
+  return resolveSessionConnection(managed.llmConnection, wsDefault)
+}
+
+/**
+ * POO-565 U7 (Q20): whether the session's backend cannot host the plan-mode
+ * overlay this release (the new chain is Pi-only; the Claude backend —
+ * user-owned Anthropic key — gets the explicit "unsupported" notice, never a
+ * half-supported overlay).
+ */
+function sessionPlanModeBackendUnsupported(managed: PlanBackendSessionSlice): boolean {
+  return connectionUsesClaudeBackend(resolveSessionPlanBackendConnection(managed) ?? undefined)
+}
+
+/**
+ * POO-565 U7: the POO-566 seam — whether THIS session may host the plan
+ * overlay. POO-566 uses it to decide whether to register the
+ * "request plan mode" tool; this card registers nothing.
+ */
+export function planModeSupportedForSession(managed: PlanBackendSessionSlice): boolean {
+  return !sessionPlanModeBackendUnsupported(managed)
+}
+
+/**
+ * POO-565 U7 — ADJUDICATION A, activated at the SessionManager restore seam.
+ *
+ * The jsonl header decode (normalizeHeaderPermissionModes) runs BEFORE any
+ * connection resolution — the header only carries the connection SLUG and the
+ * shared jsonl layer must not load the config store — so decode cannot pass
+ * `claudeLegacySafeMeansPlanOff` itself. This is the decode-later correction
+ * path instead: a decoded in-memory gate of `{ask, plan ON}` can ONLY have
+ * come from a stored legacy `'safe'`/`'explore'` (encode never writes ask+ON;
+ * decode maps a stored `'ask'` to `{ask, OFF}` and `'allow-all'` carries the
+ * overlay explicitly), so demoting that exact shape on a Claude-backend
+ * session reproduces the codec's adjudication-A branch faithfully.
+ *
+ * The disk header is NOT rewritten (D8) — the demoted in-memory state is
+ * re-encoded on the session's next natural persist.
+ */
+export function applyClaudeLegacySafeAdjudication(managed: PlanBackendSessionSlice & { permissionMode?: PermissionMode; planMode?: boolean; id: string }): void {
+  if (managed.permissionMode !== 'ask' || managed.planMode !== true) return
+  if (!connectionUsesClaudeBackend(resolveSessionPlanBackendConnection(managed) ?? undefined)) return
+  managed.planMode = false
+  sessionLog.info('[poo565-u7] adjudication A: a stored legacy "safe" on a Claude-backend session loads as ask + plan OFF (no half support)', {
+    sessionId: managed.id,
+  })
 }
 
 /**
@@ -6994,6 +7065,9 @@ export class SessionManager implements ISessionManager {
     // global default) instead of a hardcoded mode.
     // POO-565: one restorePermissionState call restores base mode + plan
     // overlay + transition context together.
+    // POO-565 U7: adjudication A first — a stored legacy 'safe' on a
+    // Claude-backend session loads as ask + plan OFF.
+    applyClaudeLegacySafeAdjudication(managed)
     restorePermissionState(meta.id, {
       permissionMode: managed.permissionMode ?? this.resolveRestorePermissionMode(workspace.rootPath),
       planMode: managed.planMode === true,
@@ -8634,9 +8708,25 @@ export class SessionManager implements ISessionManager {
       ?? wsConfig?.defaults?.permissionMode
       ?? globalDefaults.workspaceDefaults.permissionMode
     // POO-565: the plan overlay follows the same chain; an explicit option wins.
-    // (Claude-backend gating of this default lands with the U7 work.)
-    const defaultPlanMode = options?.planMode
+    let defaultPlanMode = options?.planMode
       ?? (options?.permissionMode !== undefined ? false : (wsConfig?.defaults?.planMode ?? globalDefaults.workspaceDefaults.planMode ?? false))
+
+    // POO-565 U7 (Q20): the new plan chain is Pi-only this release. When the
+    // resolved backend cannot host the overlay:
+    // - 'prefer' (default) demotes it to OFF with a warning — automated
+    //   callers (automation runs, spawn_session children) must not fail;
+    // - 'require' throws the coded error — callers whose DEFAULT is the plan
+    //   state (CLI exec) must not silently degrade into a different mode.
+    if (defaultPlanMode === true) {
+      const planBackendConnection = resolveSessionConnection(options?.llmConnection, wsConfig?.defaults?.defaultLlmConnection)
+      if (connectionUsesClaudeBackend(planBackendConnection ?? undefined)) {
+        if ((options?.planModePolicy ?? 'prefer') === 'require') {
+          throw new Error(PLAN_MODE_BACKEND_UNSUPPORTED)
+        }
+        sessionLog.warn(`Plan overlay demoted to OFF for the new session in workspace ${workspaceId}: the resolved backend does not support the plan mode`)
+        defaultPlanMode = false
+      }
+    }
 
     const userDefaultWorkingDir = wsConfig?.defaults?.workingDirectory || undefined
     // POO-435: the caller's explicit level is carried as an override; the
@@ -12691,6 +12781,19 @@ export class SessionManager implements ISessionManager {
     }
 
     managed.llmConnection = connectionSlug
+
+    // POO-565 U7 (Q20): switching onto a backend that cannot host the plan
+    // overlay while it is ON closes the switch (with its plan_mode_changed
+    // event) and tells the renderer why via plan_mode_unsupported.
+    if (managed.planMode === true && sessionPlanModeBackendUnsupported(managed)) {
+      this.setSessionPlanMode(sessionId, false)
+      this.sendEvent({
+        type: 'plan_mode_unsupported',
+        sessionId,
+        reason: 'backend_unsupported',
+      }, managed.workspace.id)
+    }
+
     // Persist in-memory state directly to avoid race with pending queue writes
     this.persistSession(managed)
     await this.flushSession(managed.id)
@@ -22385,10 +22488,26 @@ export class SessionManager implements ISessionManager {
    * Mirrors setSessionPermissionMode: managed mirror + mode-manager state +
    * event + persistence. Does NOT touch the base mode or
    * previousPermissionMode (the overlay is not a base-mode transition).
+   *
+   * POO-565 U7 (Q20): turning the overlay ON on a session whose backend cannot
+   * host it (Claude / user-owned Anthropic key) is REFUSED: no state change,
+   * a `plan_mode_unsupported {reason:'backend_unsupported'}` event for the
+   * renderer's notice, and `{ok:false}` back to the caller. Turning it OFF is
+   * always allowed (a demoted session must be able to settle).
    */
-  setSessionPlanMode(sessionId: string, value: boolean): void {
+  setSessionPlanMode(sessionId: string, value: boolean): { ok: boolean; reason?: 'backend_unsupported' } {
     const managed = this.sessions.get(sessionId)
-    if (!managed) return
+    if (!managed) return { ok: false }
+
+    if (value === true && sessionPlanModeBackendUnsupported(managed)) {
+      sessionLog.warn(`Plan mode refused for session ${sessionId}: the session's backend does not support the plan overlay`)
+      this.sendEvent({
+        type: 'plan_mode_unsupported',
+        sessionId: managed.id,
+        reason: 'backend_unsupported',
+      }, managed.workspace.id)
+      return { ok: false, reason: 'backend_unsupported' }
+    }
 
     const diagnosticsBefore = getPermissionModeDiagnostics(sessionId)
     // Review fix (P1-1): the ONLY no-op guard is "mirror and authority BOTH
@@ -22398,7 +22517,7 @@ export class SessionManager implements ISessionManager {
     // stuck ON with no event and no persistence; the reload then resurrected
     // the overlay.)
     if (managed.planMode === value && diagnosticsBefore.planMode === value) {
-      return
+      return { ok: true }
     }
 
     // In-memory mirror first, then reconcile the authoritative mode-manager state.
@@ -22428,6 +22547,7 @@ export class SessionManager implements ISessionManager {
       modeVersion: diagnostics.modeVersion,
     }, managed.workspace.id)
     this.persistSession(managed)
+    return { ok: true }
   }
 
   /**
@@ -25135,6 +25255,9 @@ export class SessionManager implements ISessionManager {
       // global default) instead of a hardcoded mode.
       // POO-565: one restorePermissionState call restores base mode + plan
       // overlay + transition context together.
+      // POO-565 U7: adjudication A first — an imported legacy 'safe' on a
+      // Claude-backend session loads as ask + plan OFF.
+      applyClaudeLegacySafeAdjudication(managed)
       restorePermissionState(sessionId, {
         permissionMode: managed.permissionMode ?? this.resolveRestorePermissionMode(workspaceRootPath),
         planMode: managed.planMode === true,

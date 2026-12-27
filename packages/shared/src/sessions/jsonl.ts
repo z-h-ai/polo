@@ -88,9 +88,12 @@ function normalizeHeaderPermissionModes<T extends SessionHeader>(header: T): T {
   // new-format allow-all + planMode:true pair) decodes into the runtime gate
   // via sessions/permission-state-codec.ts — the header fields the rest of
   // the app sees are always the runtime values ('ask' | 'allow-all' + planMode).
-  // TODO(POO-565-U7): 裁决 A 在这里接线 — 按 connectionUsesClaudeBackend 给
-  // decodePermissionState 传 claudeLegacySafeMeansPlanOff（见 codec 的裁决 A
-  // 注释）；U7 一次做完 Claude 后端门，本批不传、行为不变。
+  // POO-565 U7 (adjudication A): this decode runs BEFORE any connection
+  // resolution (the header carries only the connection slug), so the
+  // Claude-backend demotion of a stored 'safe' happens AFTER decode at the
+  // SessionManager restore seam (applyClaudeLegacySafeAdjudication) — a
+  // decoded {ask, plan ON} can only have come from 'safe'/'explore', which is
+  // exactly the shape that adjudication demotes there.
   const decoded = decodePermissionState({
     permissionMode: header.permissionMode,
     planMode: (header as { planMode?: unknown }).planMode,

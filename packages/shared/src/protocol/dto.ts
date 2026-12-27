@@ -185,6 +185,15 @@ export interface CreateSessionOptions {
   /** POO-565: initial plan-mode overlay for the new session (default: the workspace/global plan default). */
   planMode?: boolean
   /**
+   * POO-565 U7 (Q20): what to do when the resolved backend cannot host the
+   * plan overlay (this release limits the new chain to the Pi backend).
+   * - 'prefer' (default): demote the overlay to OFF with a warning — automated
+   *   callers (automation runs, spawn_session children) must not fail.
+   * - 'require': throw PLAN_MODE_BACKEND_UNSUPPORTED — for callers whose
+   *   default IS the plan state (CLI exec) and must not silently degrade.
+   */
+  planModePolicy?: 'prefer' | 'require'
+  /**
    * Reasoning/thinking level override. When set, takes precedence over workspace
    * and global defaults. Silently ignored by the underlying SDK on non-reasoning
    * models (e.g. gpt-4o) — provider drivers don't attach the reasoning param to
@@ -423,6 +432,8 @@ export type SessionEvent =
   | { type: 'permission_mode_changed'; sessionId: string; permissionMode: PermissionMode; previousPermissionMode?: PermissionMode; transitionDisplay?: string; modeVersion?: number; changedAt?: string; changedBy?: PermissionModeState['changedBy'] }
   /** POO-565: the plan-mode overlay toggled (SHIFT+TAB / accept / discard / manual off). */
   | { type: 'plan_mode_changed'; sessionId: string; planMode: boolean; changedBy?: PermissionModeState['changedBy']; changedAt?: string; modeVersion?: number }
+  /** POO-565 U7 (Q20): the plan overlay was refused because the session's backend cannot host it (this release limits the new chain to the Pi backend). */
+  | { type: 'plan_mode_unsupported'; sessionId: string; reason: 'backend_unsupported' }
   /** POO-565 U4/U5: review = 'awaiting_review' (default) or 'unattended' (nobody can review). */
   | { type: 'plan_submitted'; sessionId: string; message: Message; review?: 'awaiting_review' | 'unattended' }
   /** POO-565 U4: the plan review reached one of the three exits. `supersededMessageId` (revise only) pins the OLD plan message so the renderer marks by id, not planPath. */

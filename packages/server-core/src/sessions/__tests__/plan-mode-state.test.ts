@@ -7,6 +7,7 @@ import { createSessionWithStorage } from '@polo-ai/shared/sessions/storage'
 import { defaultWorkspaceSessionStorage } from '@polo-ai/shared/sessions/session-storage'
 import { readSessionHeader, readSessionJsonl } from '@polo-ai/shared/sessions/jsonl'
 import { cleanupModeState, getPermissionModeDiagnostics } from '@polo-ai/shared/agent/mode-manager'
+import { setInvocationLlmConnections, clearInvocationLlmConnections } from '@polo-ai/shared/config'
 
 // POO-565 U2 integration: the plan-mode overlay survives the storage round
 // trip (create → header on disk → reload) and SessionManager.setSessionPlanMode
@@ -19,9 +20,17 @@ describe('plan-mode state persistence (POO-565 U2)', () => {
   beforeEach(() => {
     tmpRoot = mkdtempSync(join(tmpdir(), 'sm-plan-mode-'))
     sm = new SessionManager()
+    // POO-565 U7: the fixtures are Pi-backend sessions (a deterministic
+    // invocation-scope connection, no machine config leak). The U7 backend
+    // gate refuses the overlay on a Claude (or unresolvable) backend — these
+    // tests exercise the overlay mechanics, not the gate.
+    setInvocationLlmConnections([
+      { slug: 'pi-conn', name: 'Pi fixture', providerType: 'pi', authType: 'api_key', createdAt: 1 },
+    ], 'pi-conn')
   })
 
   afterEach(() => {
+    clearInvocationLlmConnections()
     rmSync(tmpRoot, { recursive: true, force: true })
   })
 

@@ -65,9 +65,11 @@ export function decodePermissionState(
 
   if (normalized === 'safe' || normalized === 'explore') {
     // Adjudication A (裁决 A): Claude-backend sessions treat stored 'safe' as
-    // plan OFF. TODO(POO-565-U7): 由 U7 在头部解码调用点（jsonl.ts 的
-    // normalizeHeaderPermissionModes）按 connectionUsesClaudeBackend 传入，
-    // 见 POO-565 U7 — 本批没有任何调用点传该 flag，分支保持死置。
+    // plan OFF. POO-565 U7: the header decode runs before connection
+    // resolution, so SessionManager applies the demotion at its restore seam
+    // (applyClaudeLegacySafeAdjudication — a decoded {ask, plan ON} can only
+    // have come from this branch). The flag stays available for callers that
+    // DO know the backend at decode time.
     if (options?.claudeLegacySafeMeansPlanOff) {
       return { permissionMode: 'ask', planMode: false };
     }

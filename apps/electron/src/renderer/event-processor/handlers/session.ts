@@ -46,6 +46,7 @@ import type {
   ThinkingActivityEvent,
   Effect,
   PlanModeChangedEvent,
+  PlanModeUnsupportedEvent,
   PlanReviewResolvedEvent,
 } from '../types'
 import type { Message } from '../../../shared/types'
@@ -581,6 +582,25 @@ export function handlePlanModeChanged(
       modeVersion: event.modeVersion,
       changedAt: event.changedAt,
       changedBy: event.changedBy,
+    }],
+  }
+}
+
+/**
+ * POO-565 U7 (Q20): the plan overlay was refused — the session's backend
+ * cannot host it. No state change; a toast effect carries the localized
+ * notice (the server already settled the state by refusing).
+ */
+export function handlePlanModeUnsupported(
+  state: SessionState,
+  event: PlanModeUnsupportedEvent
+): ProcessResult {
+  return {
+    state,
+    effects: [{
+      type: 'plan_mode_unsupported',
+      sessionId: event.sessionId,
+      reason: event.reason,
     }],
   }
 }

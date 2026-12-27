@@ -2430,6 +2430,19 @@ export default function App() {
             void reconcilePermissionModeState(effect.sessionId, () => accountSessionEpochRef.current === reconcileEpoch)
             break
           }
+          case 'plan_mode_unsupported': {
+            // POO-565 U7 (Q20): the server REFUSED the overlay (this
+            // connection's backend cannot host it) — revert the optimistic
+            // flip and explain.
+            setSessionOptions(prevOpts => {
+              const next = new Map(prevOpts)
+              const current = next.get(effect.sessionId) ?? defaultSessionOptions
+              next.set(effect.sessionId, { ...current, planMode: false })
+              return next
+            })
+            toast.error(i18n.t('plan.mode.unsupportedBackend'), { duration: 5000 })
+            break
+          }
           case 'credential_request': {
             setPendingCredentials(prevCreds => {
               const next = new Map(prevCreds)

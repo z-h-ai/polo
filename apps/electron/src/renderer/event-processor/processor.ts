@@ -39,6 +39,7 @@ import {
   handleWorkingDirectoryChanged,
   handlePermissionModeChanged,
   handlePlanModeChanged,
+  handlePlanModeUnsupported,
   handlePlanReviewResolved,
   handleSessionModelChanged,
   handleConnectionChanged,
@@ -154,6 +155,10 @@ export function processEvent(
     case 'plan_mode_changed':
       // POO-565: the plan overlay toggled.
       return handlePlanModeChanged(state, event)
+
+    case 'plan_mode_unsupported':
+      // POO-565 U7 (Q20): the overlay was refused — backend unsupported.
+      return handlePlanModeUnsupported(state, event)
 
     case 'plan_review_resolved':
       // POO-565 U4: the review reached one of the three exits.

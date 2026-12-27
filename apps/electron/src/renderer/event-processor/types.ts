@@ -371,6 +371,13 @@ export interface PlanModeChangedEvent {
   changedBy?: 'user' | 'system' | 'restore' | 'automation' | 'unknown'
 }
 
+/** POO-565 U7 (Q20): the plan overlay was refused — the backend cannot host it. */
+export interface PlanModeUnsupportedEvent {
+  type: 'plan_mode_unsupported'
+  sessionId: string
+  reason: 'backend_unsupported'
+}
+
 /**
  * Session model changed event
  */
@@ -615,6 +622,7 @@ export type AgentEvent =
   | WorkingDirectoryErrorEvent
   | PermissionModeChangedEvent
   | PlanModeChangedEvent
+  | PlanModeUnsupportedEvent
   | PlanReviewResolvedEvent
   | SessionModelChangedEvent
   | LLMConnectionChangedEvent
@@ -648,6 +656,7 @@ export type Effect =
   | { type: 'permission_mode_changed'; sessionId: string; permissionMode: PermissionMode; previousPermissionMode?: PermissionMode; transitionDisplay?: string; modeVersion?: number; changedAt?: string; changedBy?: 'user' | 'system' | 'restore' | 'automation' | 'unknown' }
   | { type: 'plan_mode_changed'; sessionId: string; planMode: boolean; modeVersion?: number; changedAt?: string; changedBy?: 'user' | 'system' | 'restore' | 'automation' | 'unknown' }
   | { type: 'plan_review_resolved'; sessionId: string; action: 'accept' | 'revise' | 'discard'; planPath: string; feedback?: string }
+  | { type: 'plan_mode_unsupported'; sessionId: string; reason: 'backend_unsupported' }
   | { type: 'restore_input'; text: string }
   | { type: 'toast_error'; message: string }
   | { type: 'goal_projection'; sessionId: string; projection: GoalProjection }
