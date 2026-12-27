@@ -560,6 +560,15 @@ export async function guardLargeResult(
     input?: Record<string, unknown>;
     intent?: string;
     summarize?: (prompt: string) => Promise<string | null>;
+    /**
+     * POO-568 review P2-1: the compaction-automation envelope mode, resolved
+     * LAZILY — only AFTER the size check fires. Resolving it eagerly (the
+     * pre-review call sites read the admin-synced config synchronously to
+     * build the `summarize` option) paid a config-disk read on EVERY tool
+     * call; here only genuinely large results pay it. True → the summarize
+     * callback is dropped (preview + path, 裁决 1).
+     */
+    envelopeMode?: () => boolean;
     /** Active model's context window — when provided, the per-result
      *  summarization threshold scales via {@link tokenLimitFor}. Omit at
      *  call sites without model knowledge to retain the fixed default. */
@@ -610,11 +619,15 @@ export async function guardLargeResult(
   // Use density-aware estimate so base64-heavy text (MIME, JSON-embedded binary)
   // can't slip past the 4-chars/token heuristic and poison conversation context.
   if (estimateTokensDensityAware(text) <= tokenLimitFor(opts.contextWindow)) return null;
+  // P2-1: the envelope-mode switch is resolved only HERE, in the large-result
+  // branch — small results never pay the (synchronous) switch read.
+  const envelopeMode = opts.envelopeMode?.() === true;
   const result = await handleLargeResponse({
     text,
     sessionPath: opts.sessionPath,
     context: { toolName: opts.toolName, input: opts.input, intent: opts.intent },
-    summarize: opts.summarize,
+    // Envelope mode: no summarize callback → preview + path (裁决 1).
+    ...(envelopeMode ? {} : { summarize: opts.summarize }),
     contextWindow: opts.contextWindow,
   });
   return result?.message ?? null;

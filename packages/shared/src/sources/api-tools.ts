@@ -324,11 +324,13 @@ export function createApiTool(
             toolName: `api_${config.name}`,
             input: params,
             intent: _intent,
-            // POO-568 A1 (envelope mode): with compaction automation active
-            // the mini-model summary is skipped (裁决 1) — guardLargeResult
-            // falls back to the existing preview+path formatting. Switch off
-            // = unchanged behaviour.
-            summarize: isCompactionAutomationActive() ? undefined : summarize,
+            // POO-568 review P2-1: the summarize callback is passed as-is and
+            // the automation switch is resolved LAZILY inside guardLargeResult's
+            // large-result branch (envelopeMode) — small results must not pay
+            // a synchronous config read per call. Envelope mode drops the
+            // callback there: preview + path, no mini-model call (裁决 1).
+            summarize,
+            envelopeMode: () => isCompactionAutomationActive(),
           });
           if (guarded) {
             return { content: [{ type: 'text' as const, text: guarded }] };

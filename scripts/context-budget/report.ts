@@ -770,11 +770,23 @@ export interface CompactionEventRow {
   kind: 'envelope' | 'microcompact' | 'compaction';
   /** Entry timestamp (ISO string) when the entry carries one. */
   at?: string;
-  /** Machine tokens + paths only — never conversation content. */
+  /** Machine tokens + paths only — never conversation content.
+   *  TEXT-TABLE form: the path is truncated at 240 chars here. */
   detail: string;
+  /**
+   * POO-568 review P2-7: the STRUCTURED event payload for --json — original
+   * values with FULL paths (the 240-char truncation stays only in the text
+   * `detail`). Present for every row.
+   */
+  data:
+    | { kind: 'envelope'; toolName: string; bytes: number | null; estTokens: number | null; path: string }
+    | { kind: 'microcompact'; clearedToolCallIds: string[]; files: string[]; tokensSaved: number | null }
+    | { kind: 'compaction'; tokensBefore: number | null };
   /** The next assistant request after the event; null when none follows.
-   *  For a real compaction this is the summary request itself (its input is
-   *  the pre-compaction context) — informative for reconciliation. */
+   *  For a real compaction this is the FIRST REAL REQUEST AFTER the
+   *  compaction (its input reflects the COMPACTED context) — the summary
+   *  request runs BEFORE the compaction entry lands, so it is never the
+   *  pairing. Informative for reconciliation. */
   nextRequest: NextRequestUsage | null;
 }
 
@@ -782,6 +794,7 @@ interface PendingCompactionEvent {
   kind: CompactionEventRow['kind'];
   at?: string;
   detail: string;
+  data: CompactionEventRow['data'];
 }
 
 const boundToken = (value: unknown, max: number): string =>
@@ -833,21 +846,34 @@ export function parseCompactionEvents(content: string): CompactionEventRow[] {
         pending.push({
           kind: 'envelope',
           at,
+          // P2-7: text-table detail keeps the 240-char path truncation; the
+          // structured payload carries the FULL original path for --json.
           detail:
             `envelope tool=${boundToken(data?.toolName, 40)}` +
             ` bytes=${bytes ?? '?'} estTokens=${estTokens ?? '?'}` +
             ` path=${boundToken(data?.path, 240)}`,
+          data: {
+            kind: 'envelope',
+            toolName: typeof data?.toolName === 'string' ? data.toolName : '',
+            bytes,
+            estTokens,
+            path: typeof data?.path === 'string' ? data.path : '',
+          },
         });
       } else if (kind === 'microcompact') {
-        const cleared = Array.isArray(data?.clearedToolCallIds) ? (data!.clearedToolCallIds as unknown[]).length : null;
-        const files = Array.isArray(data?.files) ? (data!.files as unknown[]).length : null;
+        const clearedToolCallIds = Array.isArray(data?.clearedToolCallIds)
+          ? (data!.clearedToolCallIds as unknown[]).map(String)
+          : [];
+        const files = Array.isArray(data?.files) ? (data!.files as unknown[]).map(String) : [];
+        const tokensSaved = boundNumber(data?.tokensSaved);
         pending.push({
           kind: 'microcompact',
           at,
           detail:
-            `microcompact cleared=${cleared ?? '?'}` +
-            ` tokensSaved=${boundNumber(data?.tokensSaved) ?? '?'}` +
-            ` files=${files ?? '?'}`,
+            `microcompact cleared=${data && Array.isArray(data.clearedToolCallIds) ? data.clearedToolCallIds.length : '?'}` +
+            ` tokensSaved=${tokensSaved ?? '?'}` +
+            ` files=${data && Array.isArray(data.files) ? data.files.length : '?'}`,
+          data: { kind: 'microcompact', clearedToolCallIds, files, tokensSaved },
         });
       }
       continue;
@@ -857,10 +883,17 @@ export function parseCompactionEvents(content: string): CompactionEventRow[] {
         kind: 'compaction',
         at,
         detail: `compaction tokensBefore=${boundNumber(record.tokensBefore) ?? '?'}`,
+        data: { kind: 'compaction', tokensBefore: boundNumber(record.tokensBefore) },
       });
       continue;
     }
     if (record.type === 'message' && record.message?.role === 'assistant') {
+      // P2-7: skip aborted/error assistant placeholders when pairing — the
+      // SAME口径 as the SDK's getAssistantUsage (compaction.js:85-93). Their
+      // all-zero-usage form is caught below, but a provider reporting usage
+      // on a failed/aborted request must not pair either.
+      const stopReason = (record.message as { stopReason?: unknown } | undefined)?.stopReason;
+      if (stopReason === 'aborted' || stopReason === 'error') continue;
       const usage = record.message.usage;
       if (!usage || typeof usage !== 'object' || typeof usage.input !== 'number') continue;
       const input = usage.input;
@@ -949,6 +982,13 @@ export function parseArgs(argv: string[]): CliArgs {
   const positional = args.paths.filter((p) => p !== '');
   if (args.comparePairs.length > 0 && (positional.length > 0 || args.capture || args.events)) {
     throw new Error('--compare 不能与位置 <路径> 参数、--capture 或 --events 混用：对比模式只接受 --compare <关闭态路径> <开启态路径>（可重复多对）');
+  }
+  // P2-7: --events pairs events with the FOLLOWING request's usage — that
+  // pairing reads session jsonl files. Capture-only mode (no <路径>) has no
+  // session files, so the events section would be silently dropped; fail
+  // loudly instead.
+  if (args.events && args.capture && positional.length === 0) {
+    throw new Error('--events 与 --capture 同用时需要至少一个位置 <路径> 参数：事件对账读取会话 .jsonl 文件，仅 --capture（无路径）时没有可配对的会话文件');
   }
   return args;
 }

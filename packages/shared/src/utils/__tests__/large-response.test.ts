@@ -130,6 +130,66 @@ describe('guardLargeResult contextWindow handling', () => {
 });
 
 // ============================================================
+// POO-568 review P2-1 — envelopeMode resolved LAZILY, only in the
+// large-result branch (small results never pay the switch read)
+// ============================================================
+
+describe('guardLargeResult envelopeMode (lazy, large-branch only)', () => {
+  let sessionPath: string;
+  const eightKTokenText = ('lorem ipsum dolor sit amet ').repeat(1185).slice(0, 32_000);
+  const fakeSummarize = async (_prompt: string) => 'mocked summary';
+
+  beforeEach(() => {
+    sessionPath = mkdtempSync(join(tmpdir(), 'large-response-envelope-'));
+  });
+
+  afterEach(() => {
+    rmSync(sessionPath, { recursive: true, force: true });
+  });
+
+  test('envelope mode true → no summarize call, preview + path (裁决 1)', async () => {
+    const result = await guardLargeResult(eightKTokenText, {
+      sessionPath,
+      toolName: 'test_tool',
+      summarize: fakeSummarize,
+      envelopeMode: () => true,
+      contextWindow: 64_000,
+    });
+    expect(result).not.toBeNull();
+    expect(result).not.toContain('mocked summary');
+    expect(result).toContain('Full data saved to: ');
+    expect(existsSync(join(sessionPath, 'long_responses'))).toBe(true);
+  });
+
+  test('envelope mode false → the summarize callback is used (unchanged behaviour)', async () => {
+    const result = await guardLargeResult(eightKTokenText, {
+      sessionPath,
+      toolName: 'test_tool',
+      summarize: fakeSummarize,
+      envelopeMode: () => false,
+      contextWindow: 64_000,
+    });
+    expect(result).toContain('mocked summary');
+  });
+
+  test('a small result NEVER invokes the envelopeMode reader (no config read per tool call)', async () => {
+    let reads = 0;
+    const result = await guardLargeResult('tiny', {
+      sessionPath,
+      toolName: 'test_tool',
+      summarize: fakeSummarize,
+      envelopeMode: () => {
+        reads += 1;
+        return true;
+      },
+      contextWindow: 64_000,
+    });
+    expect(result).toBeNull(); // passed through as-is
+    expect(reads).toBe(0);
+  });
+});
+
+// ============================================================
 // handleLargeResponse — same threshold semantics, lower-level entry
 // ============================================================
 

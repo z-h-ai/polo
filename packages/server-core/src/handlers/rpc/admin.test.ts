@@ -2272,6 +2272,42 @@ describe('registerAdminHandlers', () => {
     expect(configState.thinkingPolicy).toBeUndefined()
   })
 
+  it('persists a literal-true compactionAutomation from the sync response and clears on anything else (POO-568)', async () => {
+    managerState.tokens = {
+      accessToken: 'access-token',
+      refreshToken: 'refresh-token',
+      expiresAt: Date.now() + 3600_000,
+      userId: 'user-1',
+      username: 'admin',
+      displayName: 'Admin User',
+    }
+    adminClientBehavior.getLlmConnections = async () => ({
+      configVersion: 'config-v1',
+      connections: [adminConnection()],
+      defaultConnection: 'admin-anthropic',
+      compactionAutomation: true,
+    })
+    const { syncConnections } = createHarness()
+
+    const result = await syncConnections({ clientId: 'client-1', workspaceId: null, webContentsId: null })
+
+    expect(result).toMatchObject({ success: true })
+    // P2-4: the setter runs — the literal true lands in stored config.
+    expect(configState.compactionAutomation).toBe(true)
+
+    // Lenient parse: anything but the literal true clears the switch
+    // (fail closed, 运营不配即关).
+    adminClientBehavior.getLlmConnections = async () => ({
+      configVersion: 'config-v2',
+      connections: [adminConnection()],
+      defaultConnection: 'admin-anthropic',
+      compactionAutomation: 'yes',
+    })
+    await syncConnections({ clientId: 'client-1', workspaceId: null, webContentsId: null })
+
+    expect(configState.compactionAutomation).toBe(false)
+  })
+
   it('fires the session manager thinking-policy re-resolution only when the policy changed (POO-435)', async () => {
     managerState.tokens = {
       accessToken: 'access-token',

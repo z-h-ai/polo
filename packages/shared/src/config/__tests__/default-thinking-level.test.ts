@@ -6,6 +6,7 @@ import { pathToFileURL } from 'url'
 import { THINKING_LEVEL_IDS } from '../../agent/thinking-levels.ts'
 
 const STORAGE_MODULE_PATH = pathToFileURL(join(import.meta.dir, '..', 'storage.ts')).href
+const FLAGS_MODULE_PATH = pathToFileURL(join(import.meta.dir, '..', '..', 'turn-runtime-flags.ts')).href
 
 function setupWorkspaceConfigDir(options: { omitWorkspaceThinkingLevel?: boolean } = {}) {
   const configDir = mkdtempSync(join(tmpdir(), 'polo-ai-config-thinking-'))
@@ -71,7 +72,7 @@ function runEval(configDir: string, code: string): string {
   const run = Bun.spawnSync([
     process.execPath,
     '--eval',
-    `import { getDefaultThinkingLevel, setDefaultThinkingLevel, getAdminThinkingPolicy, setAdminThinkingPolicy } from '${STORAGE_MODULE_PATH}'; ${code}`,
+    `import { getDefaultThinkingLevel, setDefaultThinkingLevel, getAdminThinkingPolicy, setAdminThinkingPolicy, getAdminCompactionAutomation, setAdminCompactionAutomation, isCompactionAutomationActive } from '${STORAGE_MODULE_PATH}'; import { TURN_RUNTIME_FLAGS } from '${FLAGS_MODULE_PATH}'; ${code}`,
   ], {
     env: { ...process.env, POLO_AI_CONFIG_DIR: configDir },
     stdout: 'pipe',
@@ -157,5 +158,33 @@ describe('admin thinking policy storage (POO-435)', () => {
     // The cleared value must not linger in the stored config file.
     const config = JSON.parse(readFileSync(configPath, 'utf-8'))
     expect(config.adminThinkingPolicy).toBeUndefined()
+  })
+})
+
+describe('admin compaction automation storage (POO-568)', () => {
+  it('reads as off when nothing was synced (fail closed, 运营不配即关)', () => {
+    const { configDir } = setupWorkspaceConfigDir()
+    const output = runEval(configDir, "console.log(String(getAdminCompactionAutomation()) + '|' + String(isCompactionAutomationActive()))")
+    expect(output).toBe('false|false')
+  })
+
+  it('round-trips the literal true and clears on false; the engineering flag gates the effective switch', () => {
+    const { configDir, configPath } = setupWorkspaceConfigDir()
+    const output = runEval(configDir, [
+      'setAdminCompactionAutomation(true)',
+      "const a = String(getAdminCompactionAutomation()) + ',' + String(isCompactionAutomationActive())",
+      'TURN_RUNTIME_FLAGS.compactionAutomation = false',
+      'const b = String(isCompactionAutomationActive())',
+      'TURN_RUNTIME_FLAGS.compactionAutomation = true',
+      'setAdminCompactionAutomation(false)',
+      'const c = String(getAdminCompactionAutomation())',
+      "console.log(a + '|' + b + '|' + c)",
+    ].join('; '))
+    // Operational on → effective on; engineering flag off → effective off
+    // even with the operational switch stored; false clears the stored value.
+    expect(output).toBe('true,true|false|false')
+    // The cleared value must not linger in the stored config file.
+    const config = JSON.parse(readFileSync(configPath, 'utf-8'))
+    expect(config.adminCompactionAutomation).toBeUndefined()
   })
 })

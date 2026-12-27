@@ -45,6 +45,7 @@ function toolResult(opts: {
   text?: string;
   isError?: boolean;
   image?: boolean;
+  envelope?: boolean;
 }): AgentMessage {
   const content: Array<Record<string, unknown>> = [];
   if (opts.image) content.push({ type: 'image', data: 'x', mimeType: 'image/png' });
@@ -55,6 +56,9 @@ function toolResult(opts: {
     toolName: opts.toolName ?? 'bash',
     content,
     isError: opts.isError ?? false,
+    ...(opts.envelope
+      ? { details: { poloEnvelope: { path: '/p/long_responses/x.txt', bytes: 1, estTokens: 1, toolName: 'bash' } } }
+      : {}),
     timestamp: 3,
   } as unknown as AgentMessage;
 }
@@ -160,6 +164,15 @@ describe('planMicrocompact — boundaries', () => {
       assistantMessage(),
       toolResult({ toolCallId: `call_${g}`, image: g === 0, text: BIG_TEXT }),
     ]);
+    expect(planMicrocompact(messages, PRESSURE).decision).toBe('nothing_to_clear');
+  });
+
+  it('envelope-marked results (details.poloEnvelope) are never cleared — explicit exclusion, not just the token floor (P2-5)', () => {
+    const messages = groupScenario(MICROCOMPACT_KEEP_RECENT_GROUPS + 1, g => [
+      assistantMessage(),
+      toolResult({ toolCallId: `call_${g}`, envelope: g === 0 }),
+    ]);
+    // The envelope group is excluded → only 5 clearable groups remain.
     expect(planMicrocompact(messages, PRESSURE).decision).toBe('nothing_to_clear');
   });
 

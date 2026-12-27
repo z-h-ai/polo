@@ -964,8 +964,9 @@ describe('parseCompactionEvents — 压缩事件与下一请求配对', () => {
     expect(rows[0]!.nextRequest).toEqual({ totalInput: 25500, cacheRead: 25000, miss: 500, output: 200 })
     expect(rows[1]!.detail).toContain('microcompact cleared=2 tokensSaved=2400 files=2')
     expect(rows[1]!.nextRequest).toEqual({ totalInput: 24400, cacheRead: 24000, miss: 400, output: 150 })
-    // The request right after a compaction IS the summary request — its
-    // (pre-compaction-sized) input is the informative pairing.
+    // The request right after a compaction is the FIRST REAL REQUEST AFTER
+    // it — its input reflects the COMPACTED context. The summary request
+    // runs BEFORE the compaction entry lands, so it is never the pairing.
     expect(rows[2]!.detail).toContain('compaction tokensBefore=110000')
     expect(rows[2]!.nextRequest).toEqual({ totalInput: 12000, cacheRead: 3000, miss: 9000, output: 400 })
   })
@@ -982,6 +983,19 @@ describe('parseCompactionEvents — 压缩事件与下一请求配对', () => {
 
     const noRequest = JSON.stringify(envelopeEntry)
     expect(parseCompactionEvents(noRequest)[0]!.nextRequest).toBeNull()
+  })
+
+  it('stopReason 异常的 assistant 占位（aborted/error）不作为下一请求（P2-7，SDK getAssistantUsage 口径）', () => {
+    const content = [
+      envelopeEntry,
+      assistantEntry({ input: 500, output: 200, cacheRead: 25000, cacheWrite: 0 }, { stopReason: 'error' }),
+      assistantEntry({ input: 700, output: 300, cacheRead: 0, cacheWrite: 0 }, { stopReason: 'aborted' }),
+      assistantEntry({ input: 900, output: 400, cacheRead: 1000, cacheWrite: 0 }),
+    ].map((e) => JSON.stringify(e)).join('\n')
+    const rows = parseCompactionEvents(content)
+    expect(rows).toHaveLength(1)
+    // The pairing lands on the first HEALTHY request after the event.
+    expect(rows[0]!.nextRequest).toEqual({ totalInput: 1900, cacheRead: 1000, miss: 900, output: 400 })
   })
 
   it('无关 custom 条目与坏行被忽略', () => {
@@ -1061,5 +1075,88 @@ describe('CLI --events（端到端，synthetic 会话文件）', () => {
     )
     expect(mixed.exitCode).toBe(1)
     expect(mixed.stderr.toString()).toContain('混用')
+  })
+
+  it('--json 输出结构化 data（完整路径，不截断）；文本表保持 240 字符截断（P2-7）', () => {
+    const dir = join(tmpRoot, 'ws-events2', 'sessions', 'sess-ev2', '.pi-sessions')
+    mkdirSync(dir, { recursive: true })
+    const longPath = '/tmp/sess/long_responses/' + 'x'.repeat(300) + '.txt'
+    const longEnvelopeEntry = {
+      type: 'custom',
+      customType: 'polo.compaction-event',
+      id: 'e1',
+      parentId: null,
+      timestamp: '2026-12-27T00:00:01.000Z',
+      data: {
+        kind: 'envelope',
+        toolName: 'bash',
+        path: longPath,
+        bytes: 48000,
+        estTokens: 12000,
+      },
+    }
+    const microcompactEntry = {
+      type: 'custom',
+      customType: 'polo.compaction-event',
+      id: 'e2',
+      parentId: null,
+      timestamp: '2026-12-27T00:00:02.000Z',
+      data: {
+        kind: 'microcompact',
+        clearedToolCallIds: ['call_a', 'call_b'],
+        files: ['/tmp/sess/long_responses/cleared_call_a.txt'],
+        tokensSaved: 2400,
+      },
+    }
+    writeFileSync(
+      join(dir, 'ev2.jsonl'),
+      [
+        longEnvelopeEntry,
+        microcompactEntry,
+        assistantEntry({ input: 500, output: 200, cacheRead: 25000, cacheWrite: 0 }),
+      ].map((e) => JSON.stringify(e)).join('\n') + '\n',
+      'utf-8',
+    )
+
+    const text = Bun.spawnSync([process.execPath, scriptPath, join(tmpRoot, 'ws-events2'), '--events'], {
+      cwd: join(import.meta.dir, '..', '..'),
+      stdout: 'pipe',
+      stderr: 'pipe',
+    })
+    expect(text.exitCode).toBe(0)
+    const textOut = text.stdout.toString()
+    // The TEXT table keeps the 240-char truncation...
+    expect(textOut).toContain(longPath.slice(0, 240))
+    // ...and must not leak the full 300+ char path.
+    expect(textOut).not.toContain(longPath)
+
+    const json = Bun.spawnSync([process.execPath, scriptPath, join(tmpRoot, 'ws-events2'), '--events', '--json'], {
+      cwd: join(import.meta.dir, '..', '..'),
+      stdout: 'pipe',
+      stderr: 'pipe',
+    })
+    expect(json.exitCode).toBe(0)
+    const parsed = JSON.parse(json.stdout.toString()) as {
+      events: Array<{ rows: Array<{ kind: string; data: Record<string, unknown> }> }>
+    }
+    expect(parsed.events).toHaveLength(1)
+    // Structured payload: FULL original path + typed fields.
+    expect(parsed.events[0]!.rows[0]!.kind).toBe('envelope')
+    expect(parsed.events[0]!.rows[0]!.data.path).toBe(longPath)
+    expect(parsed.events[0]!.rows[0]!.data).toMatchObject({ toolName: 'bash', bytes: 48000, estTokens: 12000 })
+    expect(parsed.events[0]!.rows[1]!.data).toMatchObject({
+      clearedToolCallIds: ['call_a', 'call_b'],
+      files: ['/tmp/sess/long_responses/cleared_call_a.txt'],
+      tokensSaved: 2400,
+    })
+  })
+
+  it('--events 配 --capture 而无 <路径> → 报错而非静默丢弃（P2-7）', () => {
+    const mixed = Bun.spawnSync(
+      [process.execPath, scriptPath, '--events', '--capture', '/tmp/does-not-matter.log'],
+      { cwd: join(import.meta.dir, '..', '..'), stdout: 'pipe', stderr: 'pipe' }
+    )
+    expect(mixed.exitCode).toBe(1)
+    expect(mixed.stderr.toString()).toContain('至少一个位置')
   })
 })

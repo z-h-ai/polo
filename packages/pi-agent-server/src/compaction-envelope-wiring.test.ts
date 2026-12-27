@@ -89,16 +89,20 @@ describe('session-server envelope branch (POO-568 A1)', () => {
 });
 
 describe('main-process envelope summary skip (POO-568 A1)', () => {
-  it('mcp-pool skips the summarize callback when automation is active', () => {
+  it('mcp-pool passes the callback as-is and resolves the switch lazily in the large branch (P2-1)', () => {
     const source = stripComments(MCP_POOL_SOURCE);
-    expect(source).toContain('summarize: isCompactionAutomationActive() ? undefined : this.summarizeCallback');
+    expect(source).toContain('summarize: this.summarizeCallback');
+    expect(source).toContain('envelopeMode: () => isCompactionAutomationActive()');
     expect(source).toContain("import { isCompactionAutomationActive } from '../config/storage.ts'");
+    // No eager per-call switch read left in the call options.
+    expect(source).not.toContain('summarize: isCompactionAutomationActive()');
   });
 
-  it('api-tools skips the summarize callback when automation is active', () => {
+  it('api-tools passes the callback as-is and resolves the switch lazily in the large branch (P2-1)', () => {
     const source = stripComments(API_TOOLS_SOURCE);
-    expect(source).toContain('summarize: isCompactionAutomationActive() ? undefined : summarize');
+    expect(source).toContain('envelopeMode: () => isCompactionAutomationActive()');
     expect(source).toContain("import { isCompactionAutomationActive } from '../config/storage.ts'");
+    expect(source).not.toContain('summarize: isCompactionAutomationActive()');
   });
 });
 

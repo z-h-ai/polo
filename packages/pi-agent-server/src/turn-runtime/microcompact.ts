@@ -179,7 +179,8 @@ export interface MicrocompactPlan {
  * Collect the clearable toolResult candidates as GROUPS (one group per
  * preceding assistant message; toolResults before any assistant form
  * standalone groups). Never candidates: keep-list tools, error results,
- * image content, already-cleared placeholders, below-floor sizes.
+ * image content, envelope-marked results (details.poloEnvelope), already-
+ * cleared placeholders, below-floor sizes.
  */
 function collectCandidateGroups(
   messages: readonly AgentMessage[],
@@ -208,11 +209,18 @@ function collectCandidateGroups(
       toolCallId?: string;
       toolName?: string;
       isError?: boolean;
+      details?: unknown;
       content?: readonly unknown[];
     };
     if (!toolResult.toolCallId || !toolResult.toolName) continue;
     if (MICROCOMPACT_KEEP_TOOL_NAMES.has(toolResult.toolName)) continue;
     if (toolResult.isError === true) continue;
+    // POO-568 review P2-5: an envelope-marked result's full text already
+    // lives in long_responses/ behind details.poloEnvelope — clearing it
+    // again would stack a placeholder on an envelope and double-book its id.
+    // Explicit exclusion, not just the token floor.
+    const details = toolResult.details as { poloEnvelope?: unknown } | null | undefined;
+    if (details && typeof details === 'object' && details.poloEnvelope !== undefined) continue;
     const content = toolResult.content ?? [];
     const hasImage = content.some(
       block => block && typeof block === 'object' && (block as { type?: unknown }).type === 'image',
