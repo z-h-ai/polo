@@ -481,6 +481,18 @@ export abstract class BaseAgent implements AgentBackend {
    */
   allowChatFileSend = false;
   /**
+   * POO-566 D4: per-turn capability flag — whether this turn exposes the
+   * request_plan_mode tool. The SessionManager arms it per turn ONLY for
+   * desktop attended turns (not hidden, not mini) on a backend that can host
+   * the plan overlay (planModeSupportedForSession) — the Claude backend and
+   * every unattended entry keep the tool invisible (not registered, not
+   * registered-then-refusing). Default false (fail closed) — every consumer
+   * that does not know the flag keeps its exact previous tool set.
+   * Visibility only: the host's U8 state machine re-judges desktop
+   * eligibility and backend support per call.
+   */
+  allowPlanModeRequest = false;
+  /**
    * POO-533 (B1): the sub-activity event seam. The delegate coordinator
    * emits the brain's tool_start/tool_result events ONLY through this hook;
    * it MUST NOT call SessionManager.sendEvent directly (that pushes the

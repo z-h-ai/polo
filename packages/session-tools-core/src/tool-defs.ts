@@ -22,6 +22,9 @@ import { GENUI_BUILTIN_COMPONENT_DESCRIPTORS, buildRenderUiToolDescription, type
 
 // Handlers
 import { handleSubmitPlan } from './handlers/submit-plan.ts';
+// POO-566 D4: the model's proactive "enter plan mode" request — the handler
+// transports the request through the host's U8 confirmation callback.
+import { handleRequestPlanMode, REQUEST_PLAN_MODE_TOOL_NAME, RequestPlanModeArgsSchema } from './handlers/request-plan-mode.ts';
 import { handleConfigValidate } from './handlers/config-validate.ts';
 import { handleSkillValidate } from './handlers/skill-validate.ts';
 import { handleMermaidValidate } from './handlers/mermaid-validate.ts';
@@ -1015,6 +1018,37 @@ The plan will be displayed to the user in a special formatted view.
 - The conversation will resume when the user responds (accept, modify, or reject the plan)
 - Do NOT include any text or tool calls after SubmitPlan - they will not be executed`,
 
+  // POO-566 D4: the proactive plan-mode request. Trigger scenarios follow the
+  // ZCode EnterPlanMode surface (new feature, multiple approaches, behavior
+  // changes, architecture choices, multi-file work, unclear requirements,
+  // user-preference-dependent output), adapted to Polo's approve-capsule flow.
+  request_plan_mode: `Ask the user for permission to enter plan mode before starting non-trivial work. The user sees a small confirmation capsule with your reason: approving switches the session to plan mode (read-only exploration, then a structured plan submitted via SubmitPlan); declining continues the task under the current permission settings; replying with a message delivers their feedback to you. Calling this tool never executes anything by itself.
+
+## When to request plan mode
+
+Prefer requesting it for implementation tasks unless they are simple. Request when ANY of these apply:
+
+1. **New feature**: adding meaningful new functionality (e.g. "add a logout button" — placement, behavior, error states all undecided).
+2. **Multiple valid approaches**: the task can be solved in several ways (e.g. caching with Redis vs in-memory; many optimization strategies).
+3. **Changes to existing behavior or structure**: the work affects how something behaves today (e.g. reworking the login flow, a component refactor).
+4. **Architectural choices**: picking between patterns or technologies (e.g. WebSockets vs SSE; which state management).
+5. **Multi-file changes**: the task will likely touch more than 2-3 files (e.g. a new API endpoint with tests).
+6. **Unclear requirements**: you would need to explore first to understand the full scope (e.g. "make the app faster", "fix the checkout bug").
+7. **User preferences matter**: the result could reasonably go several ways depending on taste — planning lets you explore first, then present options with context.
+
+## When NOT to request plan mode
+
+- Trivial fixes: typos, obvious one-line bugs, small tweaks.
+- Single functions with clear requirements, or tasks where the user gave very specific, detailed instructions.
+- Pure research/exploration or question-answering — just answer.
+- The session is ALREADY in plan mode (planMode: true in <session_state>) — do the planning work instead.
+
+## Notes
+
+- This tool REQUIRES user approval; it never switches modes by itself.
+- If unsure whether to use it, err on the side of planning — it is cheaper to align upfront than to redo work.
+- Pass 'reason' as ONE sentence the user will see on the capsule (e.g. "this touches many files; I'd like to propose an approach first").`,
+
   config_validate: `Validate Polo AI configuration files.
 
 Use this after editing configuration files to check for errors before they take effect.
@@ -1651,6 +1685,12 @@ export type SessionToolDef = RegistrySessionToolDef | BackendSessionToolDef;
 
 export const SESSION_TOOL_DEFS: SessionToolDef[] = [
   { name: 'SubmitPlan', description: TOOL_DESCRIPTIONS.SubmitPlan, inputSchema: SubmitPlanSchema, executionMode: 'registry', safeMode: 'allow', handler: handleSubmitPlan },
+  // POO-566 D4: the proactive plan-mode request — registered ONLY on desktop
+  // attended turns of sessions whose backend can host the plan overlay (see
+  // SessionToolFilterOptions.allowPlanModeRequest; the Claude backend and the
+  // unattended entries never see the tool — not registered, not
+  // registered-but-refusing). Safe in all permission modes: it only asks.
+  { name: REQUEST_PLAN_MODE_TOOL_NAME, description: TOOL_DESCRIPTIONS[REQUEST_PLAN_MODE_TOOL_NAME], inputSchema: RequestPlanModeArgsSchema, executionMode: 'registry', safeMode: 'allow', readOnly: true, handler: handleRequestPlanMode },
   { name: 'config_validate', description: TOOL_DESCRIPTIONS.config_validate, inputSchema: ConfigValidateSchema, executionMode: 'registry', safeMode: 'allow', readOnly: true, handler: handleConfigValidate },
   { name: 'skill_validate', description: TOOL_DESCRIPTIONS.skill_validate, inputSchema: SkillValidateSchema, executionMode: 'registry', safeMode: 'allow', readOnly: true, handler: handleSkillValidate },
   { name: 'mermaid_validate', description: TOOL_DESCRIPTIONS.mermaid_validate, inputSchema: MermaidValidateSchema, executionMode: 'registry', safeMode: 'allow', readOnly: true, handler: handleMermaidValidate },
@@ -2049,6 +2089,17 @@ export interface SessionToolFilterOptions {
    * and the registry re-judges binding state per send.
    */
   allowChatFileSend?: boolean;
+  /**
+   * POO-566 D4: whether `request_plan_mode` is visible this turn. The
+   * session layer arms it ONLY for desktop attended turns (not hidden, not
+   * mini) on a backend that can host the plan overlay — the Claude backend
+   * (user-owned Anthropic key) and every unattended entry (messaging,
+   * automation, headless/CLI, internal/child sessions) never see the tool:
+   * NOT registered, rather than registered-then-refusing. Fail closed.
+   * Visibility only: the host's U8 state machine re-judges desktop
+   * eligibility and backend support per call.
+   */
+  allowPlanModeRequest?: boolean;
 }
 
 /**
@@ -2084,8 +2135,17 @@ export function getSessionToolDefs(options?: SessionToolFilterOptions): SessionT
   // the session layer arms it only for messaging-enabled sessions with a
   // connected media-capable binding.
   const allowChatFileSend = options?.allowChatFileSend ?? false;
+  // POO-566 D4: request_plan_mode is fail-closed — the session layer arms it
+  // only for desktop attended turns on a plan-capable backend.
+  const allowPlanModeRequest = options?.allowPlanModeRequest ?? false;
 
   return SESSION_TOOL_DEFS.filter(def => {
+    // POO-566 D4: the plan-mode request only registers on an armed turn —
+    // no flag (unattended entry / plan-incapable backend) → not in the tool
+    // set at all.
+    if (!allowPlanModeRequest && def.name === REQUEST_PLAN_MODE_TOOL_NAME) {
+      return false;
+    }
     // POO-533: delegate only registers on a turn the session layer armed
     // (≥1 tier configured AND not hidden AND not mini). No flag → not in the
     // tool set at all.
@@ -2315,6 +2375,8 @@ export function getToolDefsAsJsonSchema(opts?: {
   allowDelegate?: boolean;
   /** POO-552 (U6): send_chat_file's per-turn gate (default false, fail closed). */
   allowChatFileSend?: boolean;
+  /** POO-566 D4: request_plan_mode's per-turn gate (default false, fail closed). */
+  allowPlanModeRequest?: boolean;
   renderUiCatalog?: GenUiComponentDescriptor[];
 }): JsonSchemaToolDef[] {
   const prefix = opts?.prefix || '';
@@ -2336,6 +2398,7 @@ export function getToolDefsAsJsonSchema(opts?: {
     allowProjectAutomations: opts?.allowProjectAutomations,
     allowDelegate: opts?.allowDelegate,
     allowChatFileSend: opts?.allowChatFileSend,
+    allowPlanModeRequest: opts?.allowPlanModeRequest,
   });
   const renderUiCatalog = opts?.renderUiCatalog ?? GENUI_BUILTIN_COMPONENT_DESCRIPTORS;
 

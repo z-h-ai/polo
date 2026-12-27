@@ -2268,6 +2268,11 @@ export function shouldAllowToolInMode(
         // this declaration Explore mode would refuse an invoked delegate as
         // a session "configuration change", the exact opposite of PM-01.
         allowDelegate: true,
+        // POO-566 D4: request_plan_mode is safeMode 'allow' (it only asks) —
+        // classification is PERMISSION, not visibility. The tool must stay
+        // invocable under the plan overlay itself (a model asking to ENTER
+        // plan mode can never be a session "configuration change").
+        allowPlanModeRequest: true,
       });
 
       if (safeAllowedSessionTools.has(toolName)) {

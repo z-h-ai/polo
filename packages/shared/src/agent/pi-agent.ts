@@ -174,6 +174,8 @@ import {
   handleAutomationsSetEnabled,
   // POO-533 换脑底座: the delegate tool (one-shot sub-brain).
   DELEGATE_TOOL_NAME,
+  // POO-566 D4: the proactive plan-mode request tool.
+  REQUEST_PLAN_MODE_TOOL_NAME,
 } from '@polo-ai/session-tools-core';
 import { formatStableSkillCatalog } from './canonical-skill-discovery.ts';
 import { createClaudeContext, type SessionToolContext } from './claude-context.ts';
@@ -1001,6 +1003,11 @@ export class PiAgent extends BaseAgent {
   // dropping mid-process must re-register the toolset).
   private _lastRegisteredAllowChatFileSend: boolean = false;
 
+  // POO-566 D4: last allowPlanModeRequest value sent to the subprocess —
+  // drift detection for request_plan_mode (a desktop↔automation turn flip
+  // mid-process must re-register the toolset).
+  private _lastRegisteredAllowPlanModeRequest: boolean = false;
+
   // POO-356 Plan A Step 3a: bare session tools whose schema has been delivered
   // INLINE (load_tools deliveryMode 'inline-schema'), canonical
   // `mcp__session__<name>` names, order-preserving. Inline schemas live in
@@ -1654,6 +1661,10 @@ export class PiAgent extends BaseAgent {
       // this session has a connected media-capable binding). Participates
       // in the drift detection below.
       allowChatFileSend: this.allowChatFileSend,
+      // POO-566 D4: request_plan_mode rides its own per-turn gate (the
+      // session layer arms it for desktop attended turns on a plan-capable
+      // backend). Participates in the drift detection below.
+      allowPlanModeRequest: this.allowPlanModeRequest,
     });
 
     // Mirror Claude's gate: hide `browser_tool` when the user has disabled
@@ -1729,7 +1740,8 @@ export class PiAgent extends BaseAgent {
     this._lastRegisteredIncludeUseTool = this.isUseToolDispatcherActive();
     this._lastRegisteredAllowDelegate = this.allowDelegate;
     this._lastRegisteredAllowChatFileSend = this.allowChatFileSend;
-    this.debug(`Registered ${sessionToolDefs.length} session tools with subprocess (allowRequestUserInput=${this.allowRequestUserInput}, allowRenderUi=${this.allowRenderUi}, allowGenerateApp=${this.allowGenerateApp}, allowGoalUpdate=${this.allowGoalUpdate}, allowProjectContext=${this.allowProjectContext}, allowProjectAutomations=${this._lastRegisteredAllowProjectAutomations}, allowFileEditAt=${this.allowFileEditAt}, includeLoadTools=${this._lastRegisteredIncludeLoadTools}, includeUseTool=${this._lastRegisteredIncludeUseTool}, allowDelegate=${this.allowDelegate}, allowChatFileSend=${this.allowChatFileSend})`);
+    this._lastRegisteredAllowPlanModeRequest = this.allowPlanModeRequest;
+    this.debug(`Registered ${sessionToolDefs.length} session tools with subprocess (allowRequestUserInput=${this.allowRequestUserInput}, allowRenderUi=${this.allowRenderUi}, allowGenerateApp=${this.allowGenerateApp}, allowGoalUpdate=${this.allowGoalUpdate}, allowProjectContext=${this.allowProjectContext}, allowProjectAutomations=${this._lastRegisteredAllowProjectAutomations}, allowFileEditAt=${this.allowFileEditAt}, includeLoadTools=${this._lastRegisteredIncludeLoadTools}, includeUseTool=${this._lastRegisteredIncludeUseTool}, allowDelegate=${this.allowDelegate}, allowChatFileSend=${this.allowChatFileSend}, allowPlanModeRequest=${this.allowPlanModeRequest})`);
   }
 
   /**
@@ -1773,7 +1785,11 @@ export class PiAgent extends BaseAgent {
     // POO-552 (U6): the send_chat_file armed flag drifts when a messaging
     // binding connects or drops mid-process — either direction re-registers.
     const chatFileDrifted = this._lastRegisteredAllowChatFileSend !== this.allowChatFileSend;
-    if (!ruiDrifted && !guiDrifted && !gapDrifted && !goalDrifted && !pctxDrifted && !cntDrifted && !pfwDrifted && !fileEditDrifted && !includeLoadToolsDrifted && !includeUseToolDrifted && !paDrifted && !delegateDrifted && !chatFileDrifted) {
+    // POO-566 D4: the plan-mode request's armed flag drifts between a
+    // desktop attended turn and an unattended entry — either direction
+    // re-registers so the toolset follows.
+    const planModeRequestDrifted = this._lastRegisteredAllowPlanModeRequest !== this.allowPlanModeRequest;
+    if (!ruiDrifted && !guiDrifted && !gapDrifted && !goalDrifted && !pctxDrifted && !cntDrifted && !pfwDrifted && !fileEditDrifted && !includeLoadToolsDrifted && !includeUseToolDrifted && !paDrifted && !delegateDrifted && !chatFileDrifted && !planModeRequestDrifted) {
       return;
     }
     this.debug(`session tool visibility changed (allowRequestUserInput=${this.allowRequestUserInput}, allowRenderUi=${this.allowRenderUi}, allowGenerateApp=${this.allowGenerateApp}, allowGoalUpdate=${this.allowGoalUpdate}, allowProjectContext=${this.allowProjectContext}, allowProjectAutomations=${sessionAllowsProjectAutomations(this.config.session?.id || '')}, includeLoadToolsDrifted=${includeLoadToolsDrifted}, includeUseToolDrifted=${includeUseToolDrifted}, delegateDrifted=${delegateDrifted}) — re-registering session tools`);
@@ -3378,6 +3394,16 @@ export class PiAgent extends BaseAgent {
       if (toolName === 'request_user_input' && !this.allowRequestUserInput) {
         return {
           content: 'request_user_input is not available in this session. Ask the user your question as plain text instead.',
+          isError: true,
+        };
+      }
+      // POO-566 D4: request_plan_mode exists only on desktop attended turns
+      // of plan-capable sessions — a stale subprocess registration (or a
+      // use_tool dispatch) must never reach the host's confirmation state
+      // machine from an unattended entry or an unsupported backend.
+      if (toolName === REQUEST_PLAN_MODE_TOOL_NAME && !this.allowPlanModeRequest) {
+        return {
+          content: 'request_plan_mode is not available in this session. Continue with the task under the current permission settings.',
           isError: true,
         };
       }

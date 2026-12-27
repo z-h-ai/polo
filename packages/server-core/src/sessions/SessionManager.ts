@@ -2068,6 +2068,43 @@ export function computePlanReviewEligibility(
   return false
 }
 
+/**
+ * POO-566 D4: per-turn eligibility for the request_plan_mode tool — the
+ * desktop-only matrix of the U8 confirmation host (review P2-2: desktop ×
+ * not hidden × not mini). Deliberately NOT computePlanReviewEligibility: a
+ * review-capable Telegram/Lark turn can render the plan APPROVAL card but
+ * has NO plan-mode capsule renderer, so a request there could only sit out
+ * the wait window and end in the timeout interrupt — the tool is not
+ * registered on those turns at all (not registered, not
+ * registered-then-refusing). MUST stay aligned with the U8 host gate inside
+ * {@link SessionManager.handlePlanModeRequested} — that callback re-judges
+ * the same matrix (plus the U7 backend gate) as the per-call authority; this
+ * function is only tool VISIBILITY.
+ */
+export function computePlanModeRequestEligibility(
+  invocationSource: InvocationSource | undefined,
+  hidden: boolean | undefined,
+  isMini: boolean | undefined,
+): boolean {
+  if (invocationSource !== 'desktop') return false
+  return !hidden && !isMini
+}
+
+/**
+ * POO-566 D4: the per-turn request_plan_mode visibility verdict — the U7
+ * backend gate (a Claude-backend session never sees the tool) AND the U8
+ * desktop-only matrix.
+ */
+export function computeAllowPlanModeRequestEligibility(params: {
+  invocationSource: InvocationSource | undefined
+  hidden: boolean | undefined
+  isMini: boolean | undefined
+  planBackendSupported: boolean
+}): boolean {
+  if (!params.planBackendSupported) return false
+  return computePlanModeRequestEligibility(params.invocationSource, params.hidden, params.isMini)
+}
+
 // ============================================================
 // POO-565 U6 (D19): the child-session permission clamp
 // ============================================================
@@ -16403,6 +16440,17 @@ export class SessionManager implements ISessionManager {
       if (agent.allowRequestUserInput !== allowRequestUserInputNow) {
         agent.allowRequestUserInput = allowRequestUserInputNow
       }
+      // POO-566 D4: the request_plan_mode per-turn verdict — desktop attended
+      // turns on a backend that can host the plan overlay (U7 × U8 matrix).
+      const allowPlanModeRequestNow = computeAllowPlanModeRequestEligibility({
+        invocationSource,
+        hidden: managed.hidden,
+        isMini: managed.systemPromptPreset === 'mini',
+        planBackendSupported: planModeSupportedForSession(managed),
+      })
+      if (agent.allowPlanModeRequest !== allowPlanModeRequestNow) {
+        agent.allowPlanModeRequest = allowPlanModeRequestNow
+      }
       // POO-365 (rule 11): folder-card capability bit + turn-source binding
       // for the freshly created agent (defaults are false/null = fail closed).
       const allowLocalFolderAskingNow = computeLocalFolderAskingEligibility(
@@ -19416,6 +19464,19 @@ export class SessionManager implements ISessionManager {
     )
     if (managed.agent && managed.agent.allowRequestUserInput !== allowRequestUserInput) {
       managed.agent.allowRequestUserInput = allowRequestUserInput
+    }
+    // POO-566 D4: the request_plan_mode per-turn verdict — desktop attended
+    // turns on a backend that can host the plan overlay (U7 × U8 matrix).
+    if (managed.agent) {
+      const allowPlanModeRequest = computeAllowPlanModeRequestEligibility({
+        invocationSource,
+        hidden: managed.hidden,
+        isMini: managed.systemPromptPreset === 'mini',
+        planBackendSupported: planModeSupportedForSession(managed),
+      })
+      if (managed.agent.allowPlanModeRequest !== allowPlanModeRequest) {
+        managed.agent.allowPlanModeRequest = allowPlanModeRequest
+      }
     }
     // POO-365 (rule 11): the folder-card capability bit — desktop only, no
     // edit-popover exception — plus the turn-source binding the agent needs

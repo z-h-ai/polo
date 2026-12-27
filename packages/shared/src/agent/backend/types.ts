@@ -982,6 +982,16 @@ export interface AgentBackend {
   allowChatFileSend?: boolean;
 
   /**
+   * POO-566 D4: per-turn capability flag — whether request_plan_mode is
+   * visible. Set by the session layer before each turn ONLY for desktop
+   * attended turns (not hidden, not mini) on a backend that can host the
+   * plan overlay (planModeSupportedForSession) — the Claude backend and
+   * every unattended entry keep the tool invisible. Both backends forward
+   * it into their toolset builder (drift-detected on Pi).
+   */
+  allowPlanModeRequest?: boolean;
+
+  /**
    * POO-533 (B1): the delegate sub-activity seam — brain tool events enter
    * the agent event queue (processEvent persists them). Null = not wired.
    */

@@ -423,6 +423,11 @@ export {
 export {
   // SubmitPlan
   handleSubmitPlan,
+  // POO-566 D4: the proactive plan-mode request (name + schema ride the
+  // handler module; re-exported here from the handlers barrel)
+  handleRequestPlanMode,
+  REQUEST_PLAN_MODE_TOOL_NAME,
+  RequestPlanModeArgsSchema,
   // Config Validate
   handleConfigValidate,
   // Skill Validate
@@ -479,6 +484,8 @@ export {
 
 export type {
   SubmitPlanArgs,
+  // POO-566 D4: the proactive plan-mode request args
+  RequestPlanModeArgs,
   ConfigValidateArgs,
   SkillValidateArgs,
   MermaidValidateArgs,
