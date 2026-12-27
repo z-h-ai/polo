@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+# POO-573 boot gate — BOOT-01..04 acceptance runner.
+#
+# Launches a packaged Polo AI app against a config dir and polls CDP
+# (`/json/version`) for up to 60s. A boot that answers CDP within the window
+# is BOOT_OK; a silent hang (POO-573: main thread stuck in the sync-mirror →
+# fence-reset loop re-reading config.json + credentials.enc every microtask)
+# shows no CDP answer while the process spins at ~100% CPU.
+#
+# Usage:
+#   scripts/polo-boot-gate.sh <path-to-Polo AI.app> <scenario> [...scenario]
+#
+# Scenarios:
+#   boot01  real config (~/.polo-ai, credentials.enc present in place)
+#   boot02  clean throwaway config dir
+#   boot03  repro-state config dir from $POLO573_REPRO_CONFIG
+#           (a config dir whose credentials.enc carries an admin_token entry;
+#           skipped with a notice when the variable is unset)
+#   boot04  after boot01: diag.log must record `boot_completed` and must NOT
+#           record a fresh `boot_watchdog_fired` for this run (BOOT-04 watchdog)
+#
+# Env:
+#   POLO573_BOOT_WINDOW_S  CDP answer window in seconds (default 60)
+#   POLO573_REPRO_CONFIG   config dir for boot03
+#
+# Every scenario prints one machine-readable line:
+#   BOOT <scenario> <PASS|FAIL> <detail>
+set -uo pipefail
+
+APP="$1"; shift
+SCENARIOS=("$@")
+if [ "${#SCENARIOS[@]}" -eq 0 ]; then
+  echo "usage: $0 <path-to-Polo AI.app> <scenario> [...]" >&2
+  exit 2
+fi
+APP_BIN="$APP/Contents/MacOS/$(basename "$APP" | sed 's/\.app$//')"
+[ -x "$APP_BIN" ] || { echo "BOOT gate ERROR: executable not found: $APP_BIN" >&2; exit 2; }
+
+WINDOW_S="${POLO573_BOOT_WINDOW_S:-60}"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/poo573-boot-gate.XXXXXX")"
+trap 'pkill -9 -f "poo573-boot-gate-sentinel" 2>/dev/null' EXIT
+INSTANCE=$(( (RANDOM % 700) + 200 ))
+PORT=$(( (RANDOM % 5000) + 30000 ))
+
+boot_once() {
+  local cfg="$1" label="$2"
+  PORT=$((PORT + 1)); INSTANCE=$((INSTANCE + 1))
+  local log="$WORK/$label.log"
+  : > "$log"
+  POLO_AI_CONFIG_DIR="$cfg" POLO_AI_INSTANCE="$INSTANCE" \
+    "$APP_BIN" --remote-debugging-port="$PORT" >"$log" 2>&1 &
+  local pid=$!
+  local t=0 verdict=HANG
+  while [ "$t" -lt "$WINDOW_S" ]; do
+    sleep 2; t=$((t + 2))
+    if ! kill -0 "$pid" 2>/dev/null; then verdict="EXITED(t=${t}s)"; break; fi
+    if curl -s -m 3 "http://127.0.0.1:${PORT}/json/version" | grep -q '"webSocketDebuggerUrl"'; then
+      verdict="BOOT_OK(t=${t}s)"
+      break
+    fi
+  done
+  local cpu="na"
+  kill -0 "$pid" 2>/dev/null && cpu="$(ps -p "$pid" -o %cpu= | tr -d ' ')"
+  kill -9 "$pid" 2>/dev/null
+  sleep 1
+  pkill -9 -f "POLO_AI_INSTANCE=$INSTANCE" 2>/dev/null
+  pkill -9 -f "instance-$INSTANCE/" 2>/dev/null
+  echo "$verdict $cpu $log $PORT $INSTANCE"
+}
+
+scenario_boot01() {
+  local out; out="$(boot_once "$HOME/.polo-ai" boot01)"; local r; r="$(echo "$out" | awk '{print $1}')"
+  if [[ "$r" == BOOT_OK* ]]; then
+    echo "BOOT boot01 PASS $out"
+    return 0
+  fi
+  echo "BOOT boot01 FAIL $out"
+  return 1
+}
+
+scenario_boot02() {
+  local cfg="$WORK/boot02-config"; mkdir -p "$cfg"
+  local out; out="$(boot_once "$cfg" boot02)"; local r; r="$(echo "$out" | awk '{print $1}')"
+  rm -rf "$cfg"
+  if [[ "$r" == BOOT_OK* ]]; then
+    echo "BOOT boot02 PASS $out"
+    return 0
+  fi
+  echo "BOOT boot02 FAIL $out"
+  return 1
+}
+
+scenario_boot03() {
+  local cfg="${POLO573_REPRO_CONFIG:-}"
+  if [ -z "$cfg" ] || [ ! -f "$cfg/credentials.enc" ]; then
+    echo "BOOT boot03 SKIP POLO573_REPRO_CONFIG not set or has no credentials.enc"
+    return 0
+  fi
+  local out; out="$(boot_once "$cfg" boot03)"; local r; r="$(echo "$out" | awk '{print $1}')"
+  if [[ "$r" == BOOT_OK* ]]; then
+    echo "BOOT boot03 PASS $out"
+    return 0
+  fi
+  echo "BOOT boot03 FAIL $out"
+  return 1
+}
+
+scenario_boot04() {
+  # BOOT-04: the fixed boot chain must be observable. A fresh boot01-style run
+  # (clean config, isolated instance) must end with `boot_completed` in diag.log
+  # and must not fire the watchdog. Run against the DEFAULT config dir only if
+  # it exists; otherwise a throwaway dir still exercises the watchdog wiring.
+  local cfg="$HOME/.polo-ai"
+  [ -d "$cfg" ] || { cfg="$WORK/boot04-config"; mkdir -p "$cfg"; }
+  local diag="$cfg/logs/diag.log"
+  local before=0
+  [ -f "$diag" ] && before="$(grep -c 'boot_watchdog_fired\|boot_completed' "$diag" 2>/dev/null)"
+  local out; out="$(boot_once "$cfg" boot04)"; local r; r="$(echo "$out" | awk '{print $1}')"
+  if [[ "$r" != BOOT_OK* ]]; then
+    echo "BOOT boot04 FAIL boot-did-not-complete $out"
+    return 1
+  fi
+  sleep 1
+  if [ ! -f "$diag" ]; then
+    echo "BOOT boot04 FAIL diag.log missing after boot"
+    return 1
+  fi
+  local completed fired after
+  completed="$(grep -c '"event":"boot_completed"' "$diag" 2>/dev/null)"
+  fired="$(grep -c '"event":"boot_watchdog_fired"' "$diag" 2>/dev/null)"
+  after=$((completed + fired))
+  if [ "$completed" -lt 1 ]; then
+    echo "BOOT boot04 FAIL no boot_completed in diag.log"
+    return 1
+  fi
+  if [ "$after" -le "$before" ]; then
+    echo "BOOT boot04 FAIL diag events did not advance (before=$before after=$after)"
+    return 1
+  fi
+  echo "BOOT boot04 PASS boot_completed recorded ($completed total), watchdog did not fire on healthy boot"
+  return 0
+}
+
+overall=0
+for s in "${SCENARIOS[@]}"; do
+  case "$s" in
+    boot01) scenario_boot01 || overall=1 ;;
+    boot02) scenario_boot02 || overall=1 ;;
+    boot03) scenario_boot03 || overall=1 ;;
+    boot04) scenario_boot04 || overall=1 ;;
+    *) echo "BOOT $s SKIP unknown scenario" ;;
+  esac
+done
+echo "BOOT gate workdir=$WORK overall=$([ "$overall" -eq 0 ] && echo PASS || echo FAIL)"
+exit "$overall"

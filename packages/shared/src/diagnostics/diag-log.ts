@@ -70,6 +70,13 @@ const EVENT_FIELDS = {
   // POO-226 OBS-FB-05: the diagnostics page probes the public auth config.
   support_connectivity_check: ['ok', 'status', 'errorCode', 'requestId', 'durationMs'],
   credential_check: ['healthy', 'issueTypes'],
+  // POO-573 (BOOT-04): the boot watchdog. `boot_completed` records that the
+  // whenReady chain walked to its end; `late` says the watchdog had already
+  // fired (slow but eventually-completing boot). `boot_watchdog_fired` is the
+  // "this run never finished starting" marker; `stage` is the fixed milestone
+  // code that never completed.
+  boot_completed: ['late'],
+  boot_watchdog_fired: ['stage'],
   // POO-222 K4 (OBS-RPT-05): one line at startup recording whether the
   // reporting endpoint is configured and whether the user's toggle is on —
   // answers "why is nothing being reported" without opening a debugger.

@@ -104,6 +104,16 @@ let syncAccountState: SyncTrustedProductSpaceAccountState = { status: 'unknown' 
 export function setSyncTrustedProductSpaceAccountState(
   state: SyncTrustedProductSpaceAccountState,
 ): void {
+  // POO-573: a mirror refresh that commits the SAME state must not notify.
+  // Every snapshot capture lands here (AdminSessionCoordinator.createSnapshot),
+  // and an unconditional notify re-entered the scope-invalidation listeners —
+  // one of which resets the connector fence cache, whose re-resolution captures
+  // a session snapshot again. With persisted admin credentials that closed a
+  // microtask-only loop (config.json + credentials.enc re-read every turn,
+  // event loop starved → packaged app booted into a silent 100% CPU hang).
+  // Equal-value writes are semantically a no-op invalidation for every
+  // consumer; only real transitions may notify.
+  if (sameSyncTrustedAccountState(syncAccountState, state)) return
   bumpTrustedAccountGenerationOnTransition(
     state.status === 'authenticated' ? state.accountId : null,
   )
@@ -119,14 +129,29 @@ export function setSyncTrustedProductSpaceAccountState(
  * explicitly confirmed `signed_out` (never `unknown`).
  */
 export function setSyncTrustedProductSpaceAccountId(accountId: string | null): void {
+  const nextState: SyncTrustedProductSpaceAccountState = accountId
+    ? { status: 'authenticated', accountId }
+    : { status: 'signed_out' }
+  // POO-573: see setSyncTrustedProductSpaceAccountState — same-value mirror
+  // refreshes must stay silent or the snapshot → notify → fence-reset →
+  // snapshot cycle never terminates.
+  if (sameSyncTrustedAccountState(syncAccountState, nextState)) return
   bumpTrustedAccountGenerationOnTransition(accountId)
   // R38-1: a mirror refresh does NOT settle a transition — only the owner
   // epoch may settle (see settleAccountTransition). Unrelated snapshots
   // must never clear an older cleanup's boundary early.
-  syncAccountState = accountId
-    ? { status: 'authenticated', accountId }
-    : { status: 'signed_out' }
+  syncAccountState = nextState
   notifyRuntimeScopeChanged()
+}
+
+/** Structural equality of two sync-mirror states (status + account id). */
+function sameSyncTrustedAccountState(
+  left: SyncTrustedProductSpaceAccountState,
+  right: SyncTrustedProductSpaceAccountState,
+): boolean {
+  if (left.status !== right.status) return false
+  if (left.status !== 'authenticated' || right.status !== 'authenticated') return true
+  return left.accountId === right.accountId
 }
 
 /**
