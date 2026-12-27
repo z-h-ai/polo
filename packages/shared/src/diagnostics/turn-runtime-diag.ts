@@ -64,11 +64,24 @@ export interface MicrocompactEstimateCalibratedDiagEvent {
   reason: string;
 }
 
+/**
+ * POO-569 B2: the approved-plan reinjection SKIPPED this turn's plan section
+ * — the contextPin path failed containment (realpath outside plans/) or the
+ * file went missing. One line per skip; the injection lifecycle must stay
+ * observable (越界或缺失跳过记事件, plan B2).
+ */
+export interface ReinjectPlanSkippedDiagEvent {
+  event: 'reinject_plan_skipped';
+  /** Bounded machine summary: which check failed and with which path. */
+  reason: string;
+}
+
 export type TurnRuntimeDiagEvent =
   | TurnRuntimeHookFailedDiagEvent
   | MicrocompactFailedDiagEvent
   | MicrocompactEstimateFallbackDiagEvent
-  | MicrocompactEstimateCalibratedDiagEvent;
+  | MicrocompactEstimateCalibratedDiagEvent
+  | ReinjectPlanSkippedDiagEvent;
 
 type TurnRuntimeDiagWriter = (event: TurnRuntimeDiagEvent) => void;
 

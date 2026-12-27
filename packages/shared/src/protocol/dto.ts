@@ -677,6 +677,10 @@ export type SessionCommand =
   | { type: 'markCompactionComplete' }
   | { type: 'markPendingPlanExecutionDispatched' }
   | { type: 'clearPendingPlanExecution' }
+  // POO-569 B2: the approved-plan marker (compaction reinjection, D6) —
+  // independent of pendingPlanExecution; see StoredSession.approvedPlan.
+  | { type: 'setApprovedPlan'; planPath: string }
+  | { type: 'clearApprovedPlan' }
   | { type: 'addAnnotation'; messageId: string; annotation: AnnotationV1 }
   | { type: 'removeAnnotation'; messageId: string; annotationId: string }
   | { type: 'updateAnnotation'; messageId: string; annotationId: string; patch: Partial<AnnotationV1> }

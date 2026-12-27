@@ -935,6 +935,16 @@ export function FreeFormInput({
         onPermissionModeChange?.('allow-all')
       }
 
+      // POO-569 B2: the approved-plan marker lands BEFORE the message goes out
+      // (写入标记先于发消息) — the reinjection lifecycle keys off this marker.
+      // No planPath in the event → skip (未批准的计划不注入).
+      if (sessionId && e.detail?.planPath) {
+        void window.electronAPI.sessionCommand(sessionId, {
+          type: 'setApprovedPlan',
+          planPath: e.detail.planPath,
+        })
+      }
+
       onSubmit(text, undefined)
     }
 
@@ -969,6 +979,16 @@ export function FreeFormInput({
           planPath: planPath ?? '',
           draftInputSnapshot,
         })
+        // POO-569 B2: the approved-plan marker ALSO lands before the /compact
+        // (写入标记先于发消息) — the compaction this button triggers is a
+        // manual one and injects nothing itself; the NEXT turn's reinjection
+        // reads this marker. No planPath → skip (未批准的计划不注入).
+        if (planPath) {
+          await window.electronAPI.sessionCommand(sessionId, {
+            type: 'setApprovedPlan',
+            planPath,
+          })
+        }
       }
 
       // Send /compact to trigger compaction

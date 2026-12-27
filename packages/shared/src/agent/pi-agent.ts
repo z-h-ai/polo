@@ -4891,6 +4891,11 @@ export class PiAgent extends BaseAgent {
         // without `planTurn` (and no-plan conversations) send exactly the
         // v0.91.0 request shape. Forwarded verbatim (plan: 原样转发).
         ...(options?.planTurn !== undefined ? { plan: options.planTurn } : {}),
+        // POO-569 B2: the approved-plan contextPin (D6) — its own protocol
+        // field, same discipline; the worker validates the path and reads the
+        // file. Absent key = sessions without an approved plan send the exact
+        // pre-B2 shape.
+        ...(options?.contextPin !== undefined ? { contextPin: options.contextPin } : {}),
       });
       // POO-479 unit 4 (plan Q6): the no-motion watchdog in SessionManager
       // arms from HERE — after the prompt is written to the subprocess.

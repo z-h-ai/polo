@@ -37,6 +37,8 @@
  * the injection is one more entry in the transcript.
  */
 import { estimateTokens } from '@mariozechner/pi-coding-agent';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { sep } from 'node:path';
 import { REINJECT_LIMITS } from './params.ts';
 import { branchEntriesOf, type DerivableSessionEntry } from './compaction.ts';
 
@@ -199,6 +201,44 @@ export function buildReinjectMessage(
       ...(requirementLines.length > 0 ? { keyRequirements: inputs.keyRequirements } : {}),
     },
   };
+}
+
+/**
+ * POO-569 B2: validate and read the approved plan for reinjection. The path
+ * must resolve (realpath — symlinks included) INSIDE the session's plans/
+ * folder; a marker pointing anywhere else is a containment failure and is
+ * skipped, never a read. Missing file → skip. Every skip reports through
+ * `note` (the worker wires the `reinject_plan_skipped` diag event) and the
+ * function returns undefined — it never throws and never reads outside.
+ */
+export function readPlanWithinPlansFolder(
+  planPath: string | undefined,
+  plansFolderPath: string | undefined,
+  note?: (reason: string) => void,
+): string | undefined {
+  if (!planPath || !plansFolderPath) return undefined;
+  // The existence probe comes FIRST so a plain missing file reports
+  // "missing" instead of a bare realpath ENOENT.
+  if (!existsSync(planPath)) {
+    note?.(`plan file missing: ${planPath}`);
+    return undefined;
+  }
+  try {
+    const real = realpathSync(planPath);
+    const realRoot = realpathSync(plansFolderPath);
+    if (real !== realRoot && !real.startsWith(realRoot + sep)) {
+      note?.(`plan path escapes plans/ folder: ${planPath}`);
+      return undefined;
+    }
+    if (!statSync(real).isFile()) {
+      note?.(`plan file not a regular file: ${planPath}`);
+      return undefined;
+    }
+    return readFileSync(real, 'utf8');
+  } catch (error) {
+    note?.(`plan read failed: ${error instanceof Error ? error.message : String(error)}`);
+    return undefined;
+  }
 }
 
 /** The minimal session surface the executor needs (structural — no SDK import). */

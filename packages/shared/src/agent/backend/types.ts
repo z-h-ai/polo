@@ -495,6 +495,15 @@ export interface ChatOptions {
    * Wiring (who fills it per turn) lands with the SessionManager card.
    */
   subAgentCatalog?: string;
+  /**
+   * POO-569 B2: the approved-plan context pin (D6). The worker validates the
+   * path (realpath inside the session's plans/ folder), reads the file and
+   * reinjects its full text after a compaction (the `<approved-plan>` section
+   * of the context-restored message). Absent = no plan section; the path
+   * itself never touches the user-visible message bytes. Pi backend only —
+   * other backends ignore it.
+   */
+  contextPin?: { planPath?: string };
 }
 
 /**

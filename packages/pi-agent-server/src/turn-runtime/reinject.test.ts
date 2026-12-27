@@ -1,4 +1,7 @@
 import { describe, expect, it } from 'bun:test';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { AgentMessage } from '@mariozechner/pi-agent-core';
 import type { TurnClock } from './turn-state-machine.ts';
 import { createTurnRuntime } from './turn-runtime.ts';
@@ -6,6 +9,7 @@ import {
   buildReinjectMessage,
   createReinjectExecutor,
   POLO_CONTEXT_RESTORED_CUSTOM_TYPE,
+  readPlanWithinPlansFolder,
   reinjectionDue,
   type ReinjectionInputs,
 } from './reinject.ts';
@@ -132,6 +136,98 @@ describe('POO-569 B1 buildReinjectMessage', () => {
     const built = buildReinjectMessage({ savedOutputLines: lines }, 131_072)!;
     expect(built.content).toContain('/abs/out-19.txt');
     expect(built.content).not.toContain('/abs/out-20.txt');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// POO-569 B2 — the plans/ containment + the marker-driven plan injection
+// ---------------------------------------------------------------------------
+
+describe('POO-569 B2 readPlanWithinPlansFolder (worker containment)', () => {
+  it('inside reads; outside path / symlink escape / missing file / the folder itself all skip with a note', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo569-containment-'));
+    try {
+      const plans = join(root, 'plans');
+      mkdirSync(plans, { recursive: true });
+      const planFile = join(plans, 'plan.md');
+      writeFileSync(planFile, '# The Plan\n1. do things', 'utf8');
+
+      const notes: string[] = [];
+      const note = (reason: string) => notes.push(reason);
+
+      // Inside → the full text, untouched (原始绝对路径原样).
+      expect(readPlanWithinPlansFolder(planFile, plans, note)).toBe('# The Plan\n1. do things');
+
+      // Absent pin / absent folder → no section, no note.
+      expect(readPlanWithinPlansFolder(undefined, plans, note)).toBeUndefined();
+      expect(readPlanWithinPlansFolder(planFile, undefined, note)).toBeUndefined();
+
+      // Outside the folder → skipped with a note.
+      const outside = join(root, 'secret.md');
+      writeFileSync(outside, 'secret', 'utf8');
+      expect(readPlanWithinPlansFolder(outside, plans, note)).toBeUndefined();
+      expect(notes.some(n => n.includes('escapes plans/ folder'))).toBe(true);
+
+      // Symlink INSIDE the folder pointing OUT → the realpath escape is caught.
+      const escapeLink = join(plans, 'escape.md');
+      symlinkSync(outside, escapeLink);
+      expect(readPlanWithinPlansFolder(escapeLink, plans, note)).toBeUndefined();
+
+      // Missing file → skipped with a note.
+      expect(readPlanWithinPlansFolder(join(plans, 'ghost.md'), plans, note)).toBeUndefined();
+      expect(notes.some(n => n.includes('missing'))).toBe(true);
+
+      // The plans folder ITSELF (a directory) → skipped.
+      expect(readPlanWithinPlansFolder(plans, plans, note)).toBeUndefined();
+      expect(notes.some(n => n.includes('not a regular file'))).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('the marker-driven flow end to end: a valid pin injects the plan after a compaction; a bad pin injects nothing', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo569-pinflow-'));
+    try {
+      const plans = join(root, 'plans');
+      mkdirSync(plans, { recursive: true });
+      const planFile = join(plans, 'plan.md');
+      writeFileSync(planFile, '# Approved plan body', 'utf8');
+
+      const fixture: { sent: Array<{ content?: string }>; entries: unknown[]; context: unknown[] } = {
+        sent: [], entries: [{ type: 'compaction' }], context: [],
+      };
+      const session = {
+        sendCustomMessage: async (message: { customType: string; content: string }) => {
+          fixture.sent.push(message);
+          fixture.context.push({ role: 'custom', customType: message.customType });
+        },
+        agent: { state: { messages: fixture.context } },
+        sessionManager: { getBranch: () => fixture.entries },
+      } as unknown as Parameters<typeof createReinjectExecutor>[0]['session'];
+      const executor = createReinjectExecutor({
+        session,
+        contextWindowTokens: () => 131_072,
+        collect: () => ({ planText: readPlanWithinPlansFolder(planFile, plans) }),
+        debug: () => { },
+      });
+      expect(await executor.maybeReinject()).toBe(true);
+      expect(fixture.sent[0]!.content).toContain('<approved-plan>\n# Approved plan body\n</approved-plan>');
+
+      // A pin that fails containment → no plan section → nothing injectable
+      // → no message at all (越界跳过).
+      fixture.sent.length = 0;
+      fixture.context.length = 0;
+      const escapingExecutor = createReinjectExecutor({
+        session,
+        contextWindowTokens: () => 131_072,
+        collect: () => ({ planText: readPlanWithinPlansFolder(join(root, 'secret.md'), plans) }),
+        debug: () => { },
+      });
+      expect(await escapingExecutor.maybeReinject()).toBe(false);
+      expect(fixture.sent).toHaveLength(0);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 

@@ -258,6 +258,9 @@ import {
   markPendingPlanExecutionDispatched as markStoredPendingPlanExecutionDispatched,
   clearPendingPlanExecution as clearStoredPendingPlanExecution,
   getPendingPlanExecution as getStoredPendingPlanExecution,
+  setApprovedPlan as setStoredApprovedPlan,
+  clearApprovedPlan as clearStoredApprovedPlan,
+  getApprovedPlan as getStoredApprovedPlan,
   getSessionAttachmentsPath,
   getSessionPath as getSessionStoragePath,
   generateSessionId,
@@ -280,6 +283,7 @@ import {
   invalidateSessionStoreProbeCache,
   listProjectSessionStoreRoots,
   readSessionMetadataFromRecord,
+  getMostRecentPlanFile,
   type SessionStorage,
   type SessionLastFresh,
   type SessionAttentionKind,
@@ -12722,11 +12726,76 @@ export class SessionManager implements ISessionManager {
   }
 
   /**
+   * POO-569 B2: record the approved-plan marker (D6). INDEPENDENT of
+   * pendingPlanExecution — that one is cleared when the execution message is
+   * dispatched, so it cannot cover a mid-execution AUTO compaction; this
+   * marker persists until an explicit clear (the 565 manual-off / 不做了
+   * exits wire in at integration) or the next accept overwrites it. While
+   * set, every turn carries the plan path as the contextPin and the worker
+   * reinjects the plan after every compaction.
+   */
+  async setApprovedPlan(sessionId: string, planPath: string): Promise<void> {
+    const managed = this.sessions.get(sessionId)
+    if (managed) {
+      await setStoredApprovedPlan(
+        managed.workspace.rootPath,
+        sessionId,
+        planPath,
+        this.sessionStorage,
+      )
+      sessionLog.info(`Session ${sessionId}: approved plan marker set for ${planPath}`)
+    }
+  }
+
+  /**
+   * POO-569 B2: clear the approved-plan marker (the injection lifecycle's
+   * manual-off exit; integration wiring with 565's exits).
+   */
+  async clearApprovedPlan(sessionId: string): Promise<void> {
+    const managed = this.sessions.get(sessionId)
+    if (managed) {
+      await clearStoredApprovedPlan(
+        managed.workspace.rootPath,
+        sessionId,
+        this.sessionStorage,
+      )
+      sessionLog.info(`Session ${sessionId}: approved plan marker cleared`)
+    }
+  }
+
+  /**
+   * POO-569 B2: read the approved-plan marker (null = none set).
+   */
+  getApprovedPlan(sessionId: string): { planPath: string; approvedAt: number } | null {
+    const managed = this.sessions.get(sessionId)
+    if (!managed) return null
+    return getStoredApprovedPlan(managed.workspace.rootPath, sessionId, this.sessionStorage)
+  }
+
+  /**
+   * POO-569 B2: the session's most recent plan file's absolute path (null
+   * when the session has no plan files) — the fallback for an accept that
+   * arrives without an explicit planPath.
+   */
+  private getMostRecentPlanFilePath(managed: ManagedSession): string | null {
+    try {
+      return getMostRecentPlanFile(managed.workspace.rootPath, managed.id)?.path ?? null
+    } catch {
+      return null
+    }
+  }
+
+  /**
    * Dispatch a plan approval for a session, equivalent to the desktop
    * "Accept plan" button. Switches the session out of Explore mode (safe)
    * into allow-all if needed so the plan can execute without per-tool
    * prompts, then sends the approval message through the normal sendMessage
    * path.
+   *
+   * POO-569 B2: the accept ALSO writes the approved-plan marker BEFORE the
+   * message goes out — the reinjection lifecycle keys off the marker, and a
+   * compaction racing this turn must already see the plan as approved
+   * (写入标记先于发消息).
    */
   async acceptPlan(sessionId: string, _planPath?: string): Promise<void> {
     const managed = this.sessions.get(sessionId)
@@ -12743,6 +12812,16 @@ export class SessionManager implements ISessionManager {
     // goal's non-complete turn-end hook must no longer treat the interrupt
     // as pending-plan.
     managed.goalPlanReviewPending = undefined
+
+    // POO-569 B2: the marker lands BEFORE the approval message (写入标记先于
+    // 发消息). The messaging accept passes entry.planPath; the desktop RPC
+    // accept resolves the session's most recent plan file when absent.
+    const planPath = _planPath?.trim() || this.getMostRecentPlanFilePath(managed)
+    if (planPath) {
+      await this.setApprovedPlan(sessionId, planPath)
+    } else {
+      sessionLog.warn(`acceptPlan: session ${sessionId} has no plan file to mark — injection stays off`)
+    }
 
     await this.sendMessage(sessionId, PLAN_APPROVAL_MESSAGE)
   }
@@ -16589,14 +16668,21 @@ export class SessionManager implements ISessionManager {
       // POO-560 卡 E：脑库目录作为独立 chat 选项（base-agent 拼在消息尾部
       // 最后一个 part；空/缺省加零字节）。只在目录非空时进 options——键缺
       // 席与改前（无沉淀）字节相同。
+      // POO-569 B2: the approved-plan contextPin rides whenever the marker is
+      // set (D6) — the worker validates the path and reinjects the plan file
+      // after a compaction. Absent marker → absent key → byte-identical
+      // request assembly for sessions without an approved plan.
+      const approvedPlanMarker = this.getApprovedPlan(managed.id)
+      const contextPin = approvedPlanMarker ? { planPath: approvedPlanMarker.planPath } : undefined
       const chatOptions =
-        hasSkillOptions || planTurnPrompt || turnSubAgentCatalog
+        hasSkillOptions || planTurnPrompt || turnSubAgentCatalog || contextPin
           ? {
               ...(satisfiedSkillSlugs && satisfiedSkillSlugs.length > 0 ? { satisfiedSkillSlugs } : {}),
               ...(unavailableSkillSlugs && unavailableSkillSlugs.length > 0 ? { unavailableSkillSlugs } : {}),
               ...(invokedSkillsContext ? { invokedSkillsContext } : {}),
               ...(planTurnPrompt ? { planTurn: planTurnPrompt } : {}),
               ...(turnSubAgentCatalog ? { subAgentCatalog: turnSubAgentCatalog } : {}),
+              ...(contextPin ? { contextPin } : {}),
             }
           : undefined
       const chatIterator = agent.chat(

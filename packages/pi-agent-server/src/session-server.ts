@@ -16,7 +16,7 @@
 
 import { createInterface } from 'node:readline';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { loadSandboxedBundledSkills, managedResources } from './managed-resources.ts';
 import {
@@ -28,7 +28,7 @@ import { PromptTurnContexts, createPiPromptEventDrain, type PromptTurnContext } 
 import { createPoloRetrySettingsManager } from './retry-policy.ts';
 import { createOutputLimitPolicy, installOutputLimitStream, installMicrocompactStream, type OutputLimitHooks, type OutputLimitPolicy } from './turn-runtime/output-limit.ts';
 import { DEFAULT_COMPACTION_RESERVE_TOKENS, createCompactionChain, runCompactionWithDeadline, appendCompactionEvent, branchEntriesOf, consecutiveRapidRefills } from './turn-runtime/compaction.ts';
-import { createReinjectExecutor } from './turn-runtime/reinject.ts';
+import { createReinjectExecutor, readPlanWithinPlansFolder } from './turn-runtime/reinject.ts';
 import { deriveCompactionParams, type CompactionModelShape } from './turn-runtime/compaction-policy.ts';
 import { clearedResultFileName } from './turn-runtime/microcompact.ts';
 import { CONTINUATION_LIMITS, zeroAutoCounters } from './turn-runtime/turn-state-machine.ts';
@@ -36,6 +36,7 @@ import { createTurnRuntime, type TurnRuntime, type TurnRuntimePlanDeps, type Tur
 import { createToolTruncationGate, type ToolTruncationGate } from './turn-runtime/tool-truncation.ts';
 import { INCOMPLETE_TOOL_ARGS_RESULT } from './turn-runtime/reminders.ts';
 import { resolveTurnRuntimeParams } from './turn-runtime/params.ts';
+import { writeTurnRuntimeDiagEvent } from '../../shared/src/diagnostics/turn-runtime-diag.ts';
 import { createTodoToolDefinition } from './turn-runtime/todo-tool.ts';
 import { createPlanStore, type WorkerPlanStore } from './turn-runtime/plan-store.ts';
 import { TURN_RUNTIME_FLAGS } from '../../shared/src/turn-runtime-flags.ts';
@@ -228,6 +229,12 @@ type InboundMessage =
        * state. `continuation` = the plan continuation loop may run this turn.
        */
       plan?: { record: PlanRecord | null; continuation: boolean };
+      /**
+       * POO-569 B2: the approved-plan context pin (D6). The worker validates
+       * the path (realpath inside plansFolderPath), reads the file and
+       * reinjects it after a compaction. Absent = no plan section this turn.
+       */
+      contextPin?: { planPath?: string };
     }
   | { type: 'register_tools'; tools: ProxyToolDef[]; scope?: 'session' | 'pool' }
   | { type: 'tool_execute_response'; requestId: string; result: { content: string; isError: boolean }; activeSessionTools?: string[] }
@@ -504,6 +511,26 @@ let runtimeCompactionAutomation = false;
 
 // Mutable state
 let currentUserMessage = '';
+
+/**
+ * POO-569 B2: THIS turn's approved-plan context pin (D6). Set at prompt
+ * admission (handleAdmittedPrompt), read by the reinjection collector — the
+ * pin rides every prompt message while the approvedPlan marker is set, so a
+ * mid-execution AUTO compaction still sees the plan. Absent/invalid path →
+ * no plan section (fail closed).
+ */
+let currentTurnContextPin: { planPath?: string } | undefined;
+
+/**
+ * POO-569 B2: the approved-plan containment check + read lives in
+ * reinject.ts (readPlanWithinPlansFolder) so it stays unit-testable; this
+ * wrapper wires the skip notes to the `reinject_plan_skipped` diag event.
+ */
+function readApprovedPlanForReinject(planPath: string | undefined, plansFolderPath: string | undefined): string | undefined {
+  return readPlanWithinPlansFolder(planPath, plansFolderPath, reason => {
+    writeTurnRuntimeDiagEvent({ event: 'reinject_plan_skipped', reason });
+  });
+}
 
 // Pending promises for async handshakes
 const pendingPreToolUse = new Map<string, { resolve: (response: { action: string; input?: Record<string, unknown>; reason?: string }) => void }>();
@@ -2517,6 +2544,10 @@ async function handleAdmittedPrompt(msg: Extract<InboundMessage, { type: 'prompt
     runtimeCompactionAutomation = msg.compactionAutomation === true;
   }
   currentUserMessage = msg.message;
+  // POO-569 B2: adopt THIS turn's approved-plan pin. The field rides every
+  // prompt (only while the marker is set), so an absent key means the marker
+  // was cleared — the previous turn's pin must not leak.
+  currentTurnContextPin = msg.contextPin;
   // POO-534: a fresh turn starts with an empty output tracker (written paths,
   // read paths, delegate/generate_app marks, the once-per-turn nudge).
   resetTurnOutputTracking();
@@ -2591,7 +2622,11 @@ async function handleAdmittedPrompt(msg: Extract<InboundMessage, { type: 'prompt
         reinject: createReinjectExecutor({
           session,
           contextWindowTokens: () => piSession?.agent.state.model?.contextWindow ?? 0,
-          collect: () => ({}),
+          collect: () => ({
+            // POO-569 B2: the approved plan (D6) — validated + read HERE so
+            // containment failures skip the section (one diag line each).
+            planText: readApprovedPlanForReinject(currentTurnContextPin?.planPath, initConfig?.plansFolderPath),
+          }),
           debug: turnRuntimeDebugLog,
         }),
       } : {}),
