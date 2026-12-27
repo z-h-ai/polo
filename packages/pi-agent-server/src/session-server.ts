@@ -28,7 +28,7 @@ import { PromptTurnContexts, createPiPromptEventDrain, type PromptTurnContext } 
 import { createPoloRetrySettingsManager } from './retry-policy.ts';
 import { createOutputLimitPolicy, installOutputLimitStream, installMicrocompactStream, type OutputLimitHooks, type OutputLimitPolicy } from './turn-runtime/output-limit.ts';
 import { DEFAULT_COMPACTION_RESERVE_TOKENS, createCompactionChain, runCompactionWithDeadline, appendCompactionEvent, branchEntriesOf, consecutiveRapidRefills } from './turn-runtime/compaction.ts';
-import { buildRecentFileLines, createReinjectExecutor, readPlanWithinPlansFolder, recentFilesFromEntries, savedOutputLinesFromEntries } from './turn-runtime/reinject.ts';
+import { buildRecentFileLines, createReinjectExecutor, keyRequirementsFromEntries, readPlanWithinPlansFolder, recentFilesFromEntries, savedOutputLinesFromEntries } from './turn-runtime/reinject.ts';
 import { deriveCompactionParams, type CompactionModelShape } from './turn-runtime/compaction-policy.ts';
 import { clearedResultFileName } from './turn-runtime/microcompact.ts';
 import { CONTINUATION_LIMITS, zeroAutoCounters } from './turn-runtime/turn-state-machine.ts';
@@ -2626,6 +2626,9 @@ async function handleAdmittedPrompt(msg: Extract<InboundMessage, { type: 'prompt
               // POO-569 B2: the approved plan (D6) — validated + read HERE so
               // containment failures skip the section (one diag line each).
               planText: readApprovedPlanForReinject(currentTurnContextPin?.planPath, initConfig?.plansFolderPath),
+              // POO-570 C1: the user's key requirements, verbatim, carried
+              // across compactions through the injected entry's details.
+              keyRequirements: keyRequirementsFromEntries(entries),
               // POO-569 B3: the recent files (D10) — the last compaction
               // entry's cumulative SDK lists, modified before read,
               // budget-capped (missing/binary/oversize → path-only lines).

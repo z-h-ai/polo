@@ -13,6 +13,7 @@ import {
   readPlanWithinPlansFolder,
   recentFilesFromEntries,
   reinjectionDue,
+  keyRequirementsFromEntries,
   savedOutputLinesFromEntries,
   type ReinjectionInputs,
 } from './reinject.ts';
@@ -238,6 +239,79 @@ describe('POO-569 B3 buildRecentFileLines', () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// POO-570 C1 — the key-requirements source (要求不蒸发)
+// ---------------------------------------------------------------------------
+
+describe('POO-570 C1 keyRequirementsFromEntries', () => {
+  const userEntry = (text: string) => ({ type: 'message', message: { role: 'user', content: text } });
+  const assistantEntry = () => ({ type: 'message', message: { role: 'assistant', content: [{ type: 'text', text: 'working' }] } });
+  const restoredWith = (requirements: Array<{ text: string; primary?: boolean }>) => ({
+    type: 'custom_message', customType: POLO_CONTEXT_RESTORED_CUSTOM_TYPE,
+    details: { injectedAt: 1, keyRequirements: requirements },
+  });
+
+  it('fresh session: user messages verbatim, the FIRST marked primary', () => {
+    const entries = [
+      userEntry('全部用中文回复，不要动锁文件'),
+      assistantEntry(),
+      userEntry('每步跑完测试再继续'),
+    ];
+    const requirements = keyRequirementsFromEntries(entries);
+    expect(requirements).toHaveLength(2);
+    expect(requirements[0]).toEqual({ text: '全部用中文回复，不要动锁文件', primary: true }); // 原话逐字
+    expect(requirements[1]).toEqual({ text: '每步跑完测试再继续' });
+  });
+
+  it('with a carried injection entry: carried list first, only messages AFTER it join, primary preserved', () => {
+    const carried = [{ text: '全部用中文回复，不要动锁文件', primary: true }, { text: '每步跑完测试再继续' }];
+    const entries = [
+      userEntry('pre-injection message (compacted away, already carried)'),
+      restoredWith(carried),
+      assistantEntry(),
+      userEntry('新增要求：路径一律用绝对路径'),
+    ];
+    const requirements = keyRequirementsFromEntries(entries);
+    expect(requirements).toHaveLength(3);
+    expect(requirements[0]).toEqual({ text: '全部用中文回复，不要动锁文件', primary: true });
+    expect(requirements[2]).toEqual({ text: '新增要求：路径一律用绝对路径' });
+    // The pre-injection message is NOT re-collected (already carried).
+    expect(requirements.some(r => r.text.includes('pre-injection'))).toBe(false);
+  });
+
+  it('cross-compaction survival: the second injection re-persists the merged list in its details (CSU-01 shape)', () => {
+    const carried = [{ text: '全部用中文回复，不要动锁文件', primary: true }];
+    const entries = [
+      userEntry('第一条要求'),
+      { type: 'compaction' },
+      restoredWith(carried),
+      userEntry('第二次压缩前的新要求'),
+      { type: 'compaction' },
+    ];
+    const requirements = keyRequirementsFromEntries(entries);
+    // Two compactions: the carried list survives the cut (it rides the
+    // injected entry's details), the new message joins — nothing evaporated.
+    expect(requirements.map(r => r.text)).toEqual(['全部用中文回复，不要动锁文件', '第二次压缩前的新要求']);
+    expect(requirements[0]!.primary).toBe(true);
+
+    // And the builder renders them verbatim under <key-requirements>.
+    const built = buildReinjectMessage({ keyRequirements: requirements }, 131_072)!;
+    expect(built.content).toContain('全部用中文回复，不要动锁文件');
+    expect(built.content).toContain('第二次压缩前的新要求');
+    expect(built.details.keyRequirements).toHaveLength(2);
+  });
+
+  it('empty texts and image-only messages are skipped', () => {
+    const entries = [
+      { type: 'message', message: { role: 'user', content: [{ type: 'image', data: 'x' }] } },
+      userEntry('   '),
+      userEntry('real requirement'),
+    ];
+    const requirements = keyRequirementsFromEntries(entries);
+    expect(requirements).toEqual([{ text: 'real requirement', primary: true }]);
   });
 });
 

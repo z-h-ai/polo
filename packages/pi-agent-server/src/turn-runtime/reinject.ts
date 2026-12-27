@@ -350,6 +350,65 @@ export function readPlanWithinPlansFolder(
   }
 }
 
+// ---------------------------------------------------------------------------
+// POO-570 C1 — the key-requirements source (要求不蒸发, D13/D18)
+// ---------------------------------------------------------------------------
+
+/** Flat verbatim text of a user message entry (string or text blocks; images skipped). */
+function userEntryText(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  let text = '';
+  for (const block of content) {
+    if (block && typeof block === 'object' && (block as { type?: unknown }).type === 'text') {
+      text += (block as { text?: unknown }).text ?? '';
+    }
+  }
+  return text;
+}
+
+/**
+ * The key-requirements list (POO-570 C1): the user's OWN words, verbatim.
+ *
+ * Gathering is incremental so the list stays bounded and the PRIMARY
+ * requirement never moves:
+ *  - the last context-restored entry's details carry the list gathered so
+ *    far (跨压缩携带 — the compaction cut removed those user messages from
+ *    the MODEL context, not from the jsonl; the carried list is what the
+ *    builder persists, uncapped, so nothing evaporates between compactions);
+ *  - user messages written AFTER that entry join verbatim at the tail;
+ *  - the first requirement overall is marked `primary` (首条标记为主要求
+ *    优先保留) and the builder's budget can never push it out.
+ *
+ * The 2500-char total / 1500-char per-item caps apply at RENDER time (the
+ * builder), never to the carried list itself.
+ */
+export function keyRequirementsFromEntries(entries: readonly DerivableSessionEntry[]): KeyRequirementEntry[] {
+  let carried: KeyRequirementEntry[] = [];
+  let carryIndex = -1;
+  for (let index = 0; index < entries.length; index++) {
+    const entry = entries[index];
+    if (entry?.type !== 'custom_message' || entry.customType !== POLO_CONTEXT_RESTORED_CUSTOM_TYPE) continue;
+    const details = (entry as { details?: unknown }).details as { keyRequirements?: unknown } | undefined;
+    if (Array.isArray(details?.keyRequirements)) {
+      carried = (details.keyRequirements as unknown[]).filter((item): item is KeyRequirementEntry =>
+        !!item && typeof item === 'object' && typeof (item as { text?: unknown }).text === 'string',
+      );
+      carryIndex = index;
+    }
+  }
+  const fresh: KeyRequirementEntry[] = [];
+  for (let index = carryIndex + 1; index < entries.length; index++) {
+    const entry = entries[index];
+    if (entry?.type !== 'message' || entry.message?.role !== 'user') continue;
+    const text = userEntryText(entry.message.content);
+    if (text.trim().length > 0) fresh.push({ text });
+  }
+  const merged = [...carried, ...fresh];
+  if (merged.length > 0) merged[0] = { ...merged[0], primary: true };
+  return merged;
+}
+
 /** The minimal session surface the executor needs (structural — no SDK import). */
 interface ReinjectionSession {
   sendCustomMessage(message: { customType: string; content: string; display: boolean; details: unknown }, options?: { triggerTurn?: boolean }): Promise<unknown>;
