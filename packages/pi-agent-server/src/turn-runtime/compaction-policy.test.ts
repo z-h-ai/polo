@@ -8,7 +8,9 @@ import {
   COMPACTION_THRESHOLD_BUFFER_TOKENS,
   COMPACTION_MODEL_OVERRIDES,
   deriveCompactionParams,
+  mergeSummaryInstructions,
   resolveCompactionModelOverride,
+  SUMMARY_FOCUS_INSTRUCTIONS,
   type CompactionModelShape,
 } from './compaction-policy.ts'
 import { createPoloRetrySettingsManager } from '../retry-policy.ts'
@@ -227,4 +229,41 @@ describe('POO-569 B0 retry-policy pin integration', () => {
     expect(plain.getCompactionSettings().keepRecentTokens).toBe(20_000)
     rmSync(root, { recursive: true, force: true })
   })
+})
+
+describe('POO-570 C2 summary focus instructions', () => {
+  it('the default focus carries the three clauses (verbatim quote / exact paths / plan + saved paths)', () => {
+    const text = SUMMARY_FOCUS_INSTRUCTIONS;
+    expect(text).toContain('verbatim');
+    expect(text).toContain('exactly as written');
+    expect(text).toContain('approved plan');
+    expect(text).toContain('saved on disk');
+    // Three sentences — nothing else rides along.
+    expect(text.split(/(?<=\.)\s+/)).toHaveLength(3);
+  });
+
+  it('mergeSummaryInstructions: both empty → undefined (the pre-C2 request shape)', () => {
+    expect(mergeSummaryInstructions(undefined, undefined)).toBeUndefined();
+    expect(mergeSummaryInstructions('', '   ')).toBeUndefined();
+  });
+
+  it('one-shot only / base only pass through verbatim', () => {
+    expect(mergeSummaryInstructions('特别保留 XX', undefined)).toBe('特别保留 XX');
+    expect(mergeSummaryInstructions(undefined, SUMMARY_FOCUS_INSTRUCTIONS)).toBe(SUMMARY_FOCUS_INSTRUCTIONS);
+  });
+
+  it('/compact 一句话与默认提示合并不互相覆盖 (CSU-03)', () => {
+    const merged = mergeSummaryInstructions('特别保留 XX', SUMMARY_FOCUS_INSTRUCTIONS)!;
+    expect(merged).toContain('特别保留 XX');
+    expect(merged).toContain('verbatim');
+    // The one-shot comes first (the user's sentence leads), joined by a blank line.
+    expect(merged.startsWith('特别保留 XX\n\n')).toBe(true);
+  });
+
+  it('App SDK instructions ride AS-IS — the merge never appends the default to them', () => {
+    const sdk = 'Follow the app compaction policy: keep tool schemas.';
+    expect(mergeSummaryInstructions(undefined, sdk)).toBe(sdk);
+    expect(mergeSummaryInstructions('whisper mode', sdk)).toBe(`whisper mode\n\n${sdk}`);
+    expect(mergeSummaryInstructions(undefined, sdk)).not.toContain('verbatim');
+  });
 })

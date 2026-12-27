@@ -29,7 +29,7 @@ import { createPoloRetrySettingsManager } from './retry-policy.ts';
 import { createOutputLimitPolicy, installOutputLimitStream, installMicrocompactStream, type OutputLimitHooks, type OutputLimitPolicy } from './turn-runtime/output-limit.ts';
 import { DEFAULT_COMPACTION_RESERVE_TOKENS, createCompactionChain, runCompactionWithDeadline, appendCompactionEvent, branchEntriesOf, consecutiveRapidRefills } from './turn-runtime/compaction.ts';
 import { buildRecentFileLines, createReinjectExecutor, keyRequirementsFromEntries, readPlanWithinPlansFolder, recentFilesFromEntries, savedOutputLinesFromEntries } from './turn-runtime/reinject.ts';
-import { deriveCompactionParams, type CompactionModelShape } from './turn-runtime/compaction-policy.ts';
+import { deriveCompactionParams, mergeSummaryInstructions, SUMMARY_FOCUS_INSTRUCTIONS, type CompactionModelShape } from './turn-runtime/compaction-policy.ts';
 import { clearedResultFileName } from './turn-runtime/microcompact.ts';
 import { CONTINUATION_LIMITS, zeroAutoCounters } from './turn-runtime/turn-state-machine.ts';
 import { createTurnRuntime, type TurnRuntime, type TurnRuntimePlanDeps, type TurnRuntimePreDeliverDeps } from './turn-runtime/turn-runtime.ts';
@@ -455,6 +455,17 @@ function activeThresholdReserveTokens(): number {
     if (params) return params.thresholdReserveTokens;
   }
   return mainSettingsManager?.getCompactionSettings().reserveTokens ?? DEFAULT_COMPACTION_RESERVE_TOKENS;
+}
+
+/**
+ * POO-570 C2 — the session's BASE summary focus: the App SDK's own
+ * compaction.instructions AS-IS (原样使用不追加); a desktop session gets the
+ * default SUMMARY_FOCUS_INSTRUCTIONS. The `/compact <一句话>` one-shot merges
+ * with this base through mergeSummaryInstructions (handleCompact) — neither
+ * replaces the other (D14/CSU-03).
+ */
+function baseCompactionInstructions(): string | undefined {
+  return initConfig?.compactionInstructions ?? SUMMARY_FOCUS_INSTRUCTIONS;
 }
 
 /**
@@ -2641,7 +2652,9 @@ async function handleAdmittedPrompt(msg: Extract<InboundMessage, { type: 'prompt
         }),
       } : {}),
       compactionChain,
-      compactionInstructions: initConfig?.compactionInstructions,
+      // POO-570 C2: the summary focus — App SDK instructions as-is, the
+      // desktop default otherwise (see baseCompactionInstructions).
+      compactionInstructions: baseCompactionInstructions(),
       // POO-480 unit 7: the raise surface + the truncated-tool gate.
       outputLimitPolicy: mainSessionOutputLimitPolicy ?? undefined,
       toolTruncation: toolTruncationGate,
@@ -3123,7 +3136,9 @@ async function handleCompact(msg: Extract<InboundMessage, { type: 'compact' }>):
     // compact() emits compaction_start/compaction_end around the summary
     // request. No pinning logic needed at this call site.
     const result = await compactionChain.run(() => runCompactionWithDeadline(session, {
-      customInstructions: msg.customInstructions ?? initConfig?.compactionInstructions,
+      // POO-570 C2: the /compact one-shot sentence MERGES with the base
+      // focus (App SDK as-is / desktop default) — 合并不互相覆盖.
+      customInstructions: mergeSummaryInstructions(msg.customInstructions, baseCompactionInstructions()),
       deadlineMs: resolveTurnRuntimeParams().compactionDeadlineMs,
     }));
     send({

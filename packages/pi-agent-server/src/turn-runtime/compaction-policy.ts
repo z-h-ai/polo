@@ -83,6 +83,44 @@ export interface DerivedCompactionParams {
   summaryReserveTokens: number;
 }
 
+// ---------------------------------------------------------------------------
+// POO-570 C2 — the summary focus instructions (总结尽力保留, D13/D14)
+// ---------------------------------------------------------------------------
+
+/**
+ * POO-570 C2: the desktop's DEFAULT summary focus, appended by the SDK after
+ * its summarization template ("Additional focus: …", compaction.js:437) on
+ * every Pi compaction — three sentences, no template rewrite (不动总结模板):
+ * the user's requirements quoted VERBATIM, every path/identifier kept exactly
+ * as written, and the approved plan + saved-output paths preserved (they ride
+ * the B1/B3 reinjection, and a summary that keeps their paths makes the
+ * restore legible). The App SDK sessions carry their OWN
+ * compaction.instructions — those are used AS-IS, never appended to.
+ */
+export const SUMMARY_FOCUS_INSTRUCTIONS = [
+  'Quote the user\u2019s key requirements verbatim.',
+  'Keep every file path, command and identifier exactly as written.',
+  'Preserve the approved plan and the paths of files saved on disk.',
+].join(' ');
+
+/**
+ * Merge the ONE-SHOT focus (the `/compact <一句话>` channel, D14) with the
+ * session's base focus (App SDK instructions, else the desktop default).
+ * Both non-empty parts survive, joined by a blank line — 合并不互相覆盖:
+ * neither the user's one-shot sentence nor the base ever replaces the other.
+ * Empty/whitespace parts drop out; nothing at all → undefined (the SDK sends
+ * no "Additional focus" line, the pre-C2 shape).
+ */
+export function mergeSummaryInstructions(
+  oneShot: string | undefined,
+  base: string | undefined,
+): string | undefined {
+  const parts = [oneShot, base]
+    .filter((part): part is string => typeof part === 'string' && part.trim().length > 0);
+  if (parts.length === 0) return undefined;
+  return parts.join('\n\n');
+}
+
 /** Exact match first, then the longest `base-` prefix. */
 export function resolveCompactionModelOverride(
   modelId: string | undefined,
