@@ -174,6 +174,14 @@ interface InitMessage {
   enableFileSandboxTools?: boolean;
   bundledSkillsDir?: string;
   compactionInstructions?: string;
+  /**
+   * POO-568: the operational compaction-automation switch (large-output
+   * envelope + pressure-triggered microcompact), admin-synced in the main
+   * process and forwarded here at init. Absent/false = the worker behaves
+   * exactly like before (fail closed, 运营不配即关); the engineering master
+   * switch TURN_RUNTIME_FLAGS.compactionAutomation gates it as well.
+   */
+  compactionAutomation?: boolean;
 }
 
 interface RuntimeConfigUpdateMessage {

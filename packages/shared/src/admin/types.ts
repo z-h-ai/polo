@@ -239,6 +239,13 @@ export interface AdminLlmConnectionsResponse {
    * counts as "no policy" and the delegate tool never registers.
    */
   delegatePolicy?: import("./delegate-policy").ResolvedDelegatePolicy;
+  /**
+   * POO-568: optional compaction-automation switch (large-output envelope +
+   * pressure-triggered microcompact). Leniently parsed by the consumer
+   * (`parseCompactionAutomation`) — only the literal `true` enables it; an
+   * absent or malformed field stays off (fail closed, 运营不配即关).
+   */
+  compactionAutomation?: boolean;
   /** Server-authorized space owning these dedicated compute credentials. */
   productSpaceId?: string;
   configVersion: string;

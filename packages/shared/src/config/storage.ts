@@ -95,6 +95,12 @@ export interface StoredConfig {
   // parseDelegatePolicy() output only; an absent/invalid policy means the
   // delegate tool never registers (fail closed).
   adminDelegatePolicy?: ResolvedDelegatePolicy;
+  // POO-568: compaction-automation switch synced from Admin (the
+  // /api/llm-connections `compactionAutomation` field). Only the literal
+  // `true` is ever stored here (parseCompactionAutomation output); an
+  // absent/invalid field means envelope + microcompact stay off (fail
+  // closed, 运营不配即关).
+  adminCompactionAutomation?: boolean;
 
   workspaces: Workspace[];
   activeWorkspaceId: string | null;
@@ -3355,6 +3361,29 @@ export function setAdminDelegatePolicy(policy: ResolvedDelegatePolicy | undefine
       config.adminDelegatePolicy = policy;
     } else {
       delete config.adminDelegatePolicy;
+    }
+  });
+}
+
+/**
+ * POO-568: the compaction-automation switch (large-output envelope +
+ * pressure-triggered microcompact) consumed by the worker init path. Written
+ * by the admin connection sync; only the literal `true` is ever stored, so an
+ * absent/invalid field reads as off (fail closed, 运营不配即关).
+ */
+export function getAdminCompactionAutomation(): boolean {
+  // Read-only: this getter runs on the session-spawn path and must never
+  // trigger the startup repair behavior of loadStoredConfig().
+  const config = loadStoredConfigReadonly();
+  return config?.adminCompactionAutomation === true;
+}
+
+export function setAdminCompactionAutomation(enabled: boolean): void {
+  updateStoredConfig(config => {
+    if (enabled === true) {
+      config.adminCompactionAutomation = true;
+    } else {
+      delete config.adminCompactionAutomation;
     }
   });
 }

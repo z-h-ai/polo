@@ -62,6 +62,13 @@ export const TURN_RUNTIME_FLAGS = {
    * 本开关管。本卡只定义开关本身，不接线。
    */
   preDeliverCheck: true,
+  /**
+   * POO-568（plan 回滚，工程总闸）：false = 信封落盘不跳过摘要、自动瘦身
+   * 不安装——行为与现状逐字节一致。运营开关是另一道闸（管理端下发、
+   * 不配即关，经 init 消息 `compactionAutomation` 到 worker）；两道闸都
+   * 开，信封与瘦身才生效。
+   */
+  compactionAutomation: true,
 }
 
 /**
