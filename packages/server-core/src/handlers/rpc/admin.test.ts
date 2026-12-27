@@ -446,6 +446,7 @@ const configState: {
   browserFastDeciderEnabled?: boolean
   thinkingPolicy?: unknown
   delegatePolicy?: unknown
+  compactionAutomation?: boolean
 } = {
   adminUrl: 'https://admin.example.com',
   adminConfigVersion: undefined,
@@ -456,6 +457,7 @@ const configState: {
   browserFastDeciderEnabled: undefined,
   delegatePolicy: undefined,
   thinkingPolicy: undefined,
+  compactionAutomation: undefined,
 }
 
 // POO-435: exposed so tests can observe the thinking-policy re-resolution
@@ -653,6 +655,12 @@ mock.module('@polo-ai/shared/config', () => ({
   getAdminThinkingPolicy: () => configState.thinkingPolicy,
   setAdminThinkingPolicy: (policy: unknown) => {
     configState.thinkingPolicy = policy
+  },
+  // POO-568 compaction automation: admin.ts now imports the setter through
+  // the barrel — the mock must provide it (captured like its siblings; the
+  // parser is exercised by the compaction-automation suite).
+  setAdminCompactionAutomation: (enabled: unknown) => {
+    configState.compactionAutomation = enabled === true
   },
 }))
 
