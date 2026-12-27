@@ -155,7 +155,8 @@ import { existsSync, realpathSync, unlinkSync } from 'fs'
 import { appendFile, chmod, mkdir, open, readFile, realpath, rename, stat as fsStat, unlink, writeFile } from 'fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { type AgentEvent, setPermissionMode, hydratePreviousPermissionMode, getPermissionModeDiagnostics, cleanupModeState, type PermissionMode, unregisterSessionScopedToolCallbacks, registerSessionScopedToolCallbacks, installSessionScopedToolCallbackGuard, mergeSessionScopedToolCallbacks, type SessionScopedToolCallbacks, AbortReason, type AuthRequest, type AuthResult, type CredentialAuthRequest, createBrowserFastDecider, type BrowserPaneFns, generateConversationSummary, type SpawnSessionRequest, type SpawnSessionResult, BILLING_ERROR_HTTP_STATUS } from '@polo-ai/shared/agent'
-import { getPermissionMode, getPlanMode } from '@polo-ai/shared/agent/mode-manager'
+import { getPermissionMode, getPlanMode, setPlanMode, restorePermissionState } from '@polo-ai/shared/agent/mode-manager'
+import { decodePermissionState } from '@polo-ai/shared/sessions/permission-state-codec'
 // POO-438: warm assistant subprocess pool — the prewarm spec builder mirrors
 // PiAgent.spawnSubprocess's env construction; the pool itself is in shared.
 import { buildPiSubprocessEnvironment } from '@polo-ai/shared/agent/pi-agent'
@@ -6902,10 +6903,13 @@ export class SessionManager implements ISessionManager {
     // This keeps diagnostics/effective mode aligned with persisted session metadata.
     // POO-363 规则 05: no stored mode → restore chain (workspace default →
     // global default) instead of a hardcoded mode.
-    setPermissionMode(meta.id, managed.permissionMode ?? this.resolveRestorePermissionMode(workspace.rootPath), { changedBy: 'restore' })
-    if (managed.previousPermissionMode) {
-      hydratePreviousPermissionMode(meta.id, managed.previousPermissionMode)
-    }
+    // POO-565: one restorePermissionState call restores base mode + plan
+    // overlay + transition context together.
+    restorePermissionState(meta.id, {
+      permissionMode: managed.permissionMode ?? this.resolveRestorePermissionMode(workspace.rootPath),
+      planMode: managed.planMode === true,
+      previousPermissionMode: managed.previousPermissionMode,
+    }, { changedBy: 'restore' })
 
     this.sessions.set(meta.id, managed)
 
@@ -8540,6 +8544,10 @@ export class SessionManager implements ISessionManager {
     const defaultPermissionMode = options?.permissionMode
       ?? wsConfig?.defaults?.permissionMode
       ?? globalDefaults.workspaceDefaults.permissionMode
+    // POO-565: the plan overlay follows the same chain; an explicit option wins.
+    // (Claude-backend gating of this default lands with the U7 work.)
+    const defaultPlanMode = options?.planMode
+      ?? (options?.permissionMode !== undefined ? false : (wsConfig?.defaults?.planMode ?? globalDefaults.workspaceDefaults.planMode ?? false))
 
     const userDefaultWorkingDir = wsConfig?.defaults?.workingDirectory || undefined
     // POO-435: the caller's explicit level is carried as an override; the
@@ -8948,6 +8956,7 @@ export class SessionManager implements ISessionManager {
     const storedSession = await this.sessionStorage.create(createStoreRoot, {
       name: options?.name,
       permissionMode: defaultPermissionMode,
+      planMode: defaultPlanMode,
       workingDirectory: resolvedWorkingDir,
       hidden: options?.hidden,
       origin: options?.origin,
@@ -9098,6 +9107,7 @@ export class SessionManager implements ISessionManager {
 
     const managed = createManagedSession(storedSession, workspace, {
       permissionMode: defaultPermissionMode,
+      planMode: defaultPlanMode,
       workingDirectory: resolvedWorkingDir,
       model: resolvedModel,
       llmConnection: targetBackendContext.connection?.managedBy === 'admin' ? targetBackendContext.connection.slug : options?.llmConnection,
@@ -9234,10 +9244,13 @@ export class SessionManager implements ISessionManager {
     // before the agent instance is lazily created.
     // POO-363 规则 05: no stored mode → restore chain (workspace default →
     // global default) instead of a hardcoded mode.
-    setPermissionMode(storedSession.id, managed.permissionMode ?? this.resolveRestorePermissionMode(workspaceRootPath), { changedBy: 'restore' })
-    if (managed.previousPermissionMode) {
-      hydratePreviousPermissionMode(storedSession.id, managed.previousPermissionMode)
-    }
+    // POO-565: one restorePermissionState call restores base mode + plan
+    // overlay + transition context together.
+    restorePermissionState(storedSession.id, {
+      permissionMode: managed.permissionMode ?? this.resolveRestorePermissionMode(workspaceRootPath),
+      planMode: managed.planMode === true,
+      previousPermissionMode: managed.previousPermissionMode,
+    }, { changedBy: 'restore' })
 
     this.sessions.set(storedSession.id, managed)
     // R39-2: the registration guard is installed BEFORE the session (and
@@ -12175,10 +12188,12 @@ export class SessionManager implements ISessionManager {
       // Apply session-scoped permission mode to the newly created agent
       // This ensures the UI toggle state is reflected in the agent before first message
       if (managed.permissionMode) {
-        setPermissionMode(managed.id, managed.permissionMode, { changedBy: 'restore' })
-        if (managed.previousPermissionMode) {
-          hydratePreviousPermissionMode(managed.id, managed.previousPermissionMode)
-        }
+        // POO-565: restore base mode + plan overlay in one call.
+        restorePermissionState(managed.id, {
+          permissionMode: managed.permissionMode,
+          planMode: managed.planMode === true,
+          previousPermissionMode: managed.previousPermissionMode,
+        }, { changedBy: 'restore' })
         managed.agent!.setPermissionMode(managed.permissionMode)
         const diagnostics = getPermissionModeDiagnostics(managed.id)
         sessionLog.info('Applied permission mode to agent', {
@@ -22290,11 +22305,56 @@ export class SessionManager implements ISessionManager {
   }
 
   /**
+   * POO-565: set the session-level plan-mode overlay (the SHIFT+TAB toggle).
+   * Mirrors setSessionPermissionMode: managed mirror + mode-manager state +
+   * event + persistence. Does NOT touch the base mode or
+   * previousPermissionMode (the overlay is not a base-mode transition).
+   */
+  setSessionPlanMode(sessionId: string, value: boolean): void {
+    const managed = this.sessions.get(sessionId)
+    if (!managed) return
+
+    const diagnosticsBefore = getPermissionModeDiagnostics(sessionId)
+    if (managed.planMode === true && diagnosticsBefore.planMode === value) {
+      return
+    }
+    if (managed.planMode === value && diagnosticsBefore.planMode === value) {
+      return
+    }
+
+    // In-memory mirror first, then reconcile the authoritative mode-manager state.
+    managed.planMode = value
+    if (diagnosticsBefore.planMode !== value) {
+      setPlanMode(sessionId, value, { changedBy: 'user' })
+    }
+
+    const diagnostics = getPermissionModeDiagnostics(sessionId)
+    sessionLog.info('Plan mode changed', {
+      sessionId,
+      planMode: value,
+      modeVersion: diagnostics.modeVersion,
+      changedBy: diagnostics.lastChangedBy,
+      changedAt: diagnostics.lastChangedAt,
+    })
+
+    this.sendEvent({
+      type: 'plan_mode_changed',
+      sessionId: managed.id,
+      planMode: value,
+      changedBy: diagnostics.lastChangedBy,
+      changedAt: diagnostics.lastChangedAt,
+      modeVersion: diagnostics.modeVersion,
+    }, managed.workspace.id)
+    this.persistSession(managed)
+  }
+
+  /**
    * Get authoritative permission mode diagnostics for a session.
    * Used by renderer to reconcile optimistic/stale mode state.
    */
   getSessionPermissionModeState(sessionId: string): {
     permissionMode: PermissionMode
+    planMode: boolean
     previousPermissionMode?: PermissionMode
     transitionDisplay?: string
     modeVersion: number
@@ -22329,10 +22389,17 @@ export class SessionManager implements ISessionManager {
       diagnostics = getPermissionModeDiagnostics(sessionId)
     }
 
+    // POO-565: heal plan-overlay drift the same way.
+    if ((managed.planMode === true) !== diagnostics.planMode) {
+      setPlanMode(sessionId, managed.planMode === true, { changedBy: 'restore' })
+      diagnostics = getPermissionModeDiagnostics(sessionId)
+    }
+
     managed.previousPermissionMode = diagnostics.previousPermissionMode
 
     return {
       permissionMode: diagnostics.permissionMode,
+      planMode: diagnostics.planMode,
       previousPermissionMode: diagnostics.previousPermissionMode,
       transitionDisplay: diagnostics.transitionDisplay,
       modeVersion: diagnostics.modeVersion,
@@ -24367,9 +24434,10 @@ export class SessionManager implements ISessionManager {
     const session = await this.createSession(workspaceId, {
       name: sessionName,
       labels: resolvedLabels,
-      // POO-565: legacy 'safe' fallback becomes the ask base mode (the
-      // storage codec restores the plan overlay half in U2's decode).
-      permissionMode: permissionMode ?? 'ask',
+      // POO-565: the stored automation value decodes through the codec table —
+      // undefined or legacy 'safe' → {ask, plan ON} (the old workspace
+      // fallback read 'safe'); 'ask' → plan OFF; 'allow-all' → plan OFF.
+      ...(decodePermissionState({ permissionMode: permissionMode ?? 'safe' }) ?? { permissionMode: 'ask' as const, planMode: false }),
       enabledSourceSlugs: resolved?.sourceSlugs,
       llmConnection,
       model,
@@ -24983,10 +25051,13 @@ export class SessionManager implements ISessionManager {
 
       // POO-363 规则 05: no stored mode → restore chain (workspace default →
       // global default) instead of a hardcoded mode.
-      setPermissionMode(sessionId, managed.permissionMode ?? this.resolveRestorePermissionMode(workspaceRootPath), { changedBy: 'restore' })
-      if (managed.previousPermissionMode) {
-        hydratePreviousPermissionMode(sessionId, managed.previousPermissionMode)
-      }
+      // POO-565: one restorePermissionState call restores base mode + plan
+      // overlay + transition context together.
+      restorePermissionState(sessionId, {
+        permissionMode: managed.permissionMode ?? this.resolveRestorePermissionMode(workspaceRootPath),
+        planMode: managed.planMode === true,
+        previousPermissionMode: managed.previousPermissionMode,
+      }, { changedBy: 'restore' })
 
       this.sessions.set(sessionId, managed)
       // R39-2: the registration guard is installed atomically with the

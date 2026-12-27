@@ -11,6 +11,7 @@ import { dirname } from 'path';
 import type { SessionHeader, StoredSession, StoredMessage, SessionTokenUsage } from './types.ts';
 import type { PermissionMode } from '../agent/mode-types.ts';
 import { parsePermissionMode } from '../agent/mode-types.ts';
+import { decodePermissionState, encodePermissionState } from './permission-state-codec.ts';
 import { toPortablePath, expandPath, normalizePath } from '../utils/paths.ts';
 import { debug } from '../utils/debug.ts';
 import { safeJsonParse } from '../utils/files.ts';
@@ -83,15 +84,24 @@ function normalizePermissionMode(value: unknown): PermissionMode | undefined {
 }
 
 function normalizeHeaderPermissionModes<T extends SessionHeader>(header: T): T {
-  const permissionMode = normalizePermissionMode(header.permissionMode);
-  const previousPermissionMode = normalizePermissionMode(header.previousPermissionMode);
+  // POO-565: the ONLY read-boundary decode. A stored legacy 'safe' (or the
+  // new-format allow-all + planMode:true pair) decodes into the runtime gate
+  // via sessions/permission-state-codec.ts — the header fields the rest of
+  // the app sees are always the runtime values ('ask' | 'allow-all' + planMode).
+  const decoded = decodePermissionState({
+    permissionMode: header.permissionMode,
+    planMode: (header as { planMode?: unknown }).planMode,
+  });
 
-  if (permissionMode) {
-    header.permissionMode = permissionMode;
+  if (decoded) {
+    header.permissionMode = decoded.permissionMode;
+    (header as { planMode?: boolean }).planMode = decoded.planMode;
   } else {
     delete (header as Partial<SessionHeader>).permissionMode;
+    delete (header as { planMode?: boolean }).planMode;
   }
 
+  const previousPermissionMode = normalizePermissionMode(header.previousPermissionMode);
   if (previousPermissionMode) {
     header.previousPermissionMode = previousPermissionMode;
   } else {
@@ -254,8 +264,22 @@ export function writeSessionJsonl(sessionFile: string, session: StoredSession): 
  * Uses pickSessionFields() to ensure all persistent fields are included.
  */
 export function createSessionHeader(session: StoredSession): SessionHeader {
+  const picked = pickSessionFields(session) as { permissionMode?: PermissionMode; planMode?: boolean };
+  // POO-565: the ONLY write-boundary encode. The runtime gate ('ask' |
+  // 'allow-all' + planMode) becomes the on-disk shape — ask+plan writes the
+  // legacy 'safe' spelling (no planMode field), allow-all+plan writes
+  // planMode: true — so old app versions read every new file correctly and
+  // no data migration is ever needed.
+  const encodedPermission = picked.permissionMode !== undefined
+    ? encodePermissionState({
+      permissionMode: picked.permissionMode,
+      planMode: picked.planMode === true,
+    })
+    : undefined;
+  delete picked.planMode;
   return {
-    ...pickSessionFields(session),
+    ...picked,
+    ...(encodedPermission ?? {}),
     // Path conversion for portability
     workspaceRootPath: toPortablePath(session.workspaceRootPath),
     // Override lastUsedAt with current timestamp (save time, not original)

@@ -832,6 +832,7 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
     'rename',
     'setSessionStatus',
     'setPermissionMode',
+    'setPlanMode',
     'setThinkingLevel',
     'updateWorkingDirectory',
     'setSources',
@@ -974,6 +975,9 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
         }
       case 'setPermissionMode':
         return sessionManager.setSessionPermissionMode(sessionId, command.mode)
+      case 'setPlanMode':
+        // POO-565: the SHIFT+TAB plan-overlay toggle.
+        return sessionManager.setSessionPlanMode(sessionId, command.value)
       case 'setThinkingLevel':
         // Validate thinking level before passing to session manager
         if (!isValidThinkingLevel(command.level)) {

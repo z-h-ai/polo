@@ -24,6 +24,7 @@ import { getDefaultStatusConfig, saveStatusConfig, ensureDefaultIconFiles } from
 import { getDefaultLabelConfig, saveLabelConfig } from '../labels/storage.ts';
 import { loadConfigDefaults, loadStoredConfigReadonly, recordMigrationApplied } from '../config/storage.ts';
 import { parsePermissionMode, DEFAULT_PERMISSION_MODE, DEFAULT_CYCLABLE_PERMISSION_MODES } from '../agent/mode-types.ts';
+import { decodePermissionState } from '../sessions/permission-state-codec.ts';
 import { debug } from '../utils/debug.ts';
 import { normalizeThinkingLevel } from '../agent/thinking-levels.ts';
 import type {
@@ -110,10 +111,17 @@ export function loadWorkspaceConfig(rootPath: string): WorkspaceConfig | null {
       config.defaults.workingDirectory = expandPath(config.defaults.workingDirectory);
     }
 
-    // Compatibility: accept canonical or legacy permission mode names on read
-    if (config.defaults?.permissionMode && typeof config.defaults.permissionMode === 'string') {
-      const parsed = parsePermissionMode(config.defaults.permissionMode);
-      config.defaults.permissionMode = parsed ?? undefined;
+    // Compatibility: accept canonical or legacy permission mode names on read.
+    // POO-565: a stored 'safe' decodes to the {ask, plan ON} gate.
+    if (config.defaults && 'permissionMode' in config.defaults) {
+      const decoded = decodePermissionState({ permissionMode: config.defaults.permissionMode });
+      if (decoded) {
+        config.defaults.permissionMode = decoded.permissionMode;
+        config.defaults.planMode = decoded.planMode;
+      } else {
+        delete config.defaults.permissionMode;
+        delete config.defaults.planMode;
+      }
     }
 
     if (Array.isArray(config.defaults?.cyclablePermissionModes)) {

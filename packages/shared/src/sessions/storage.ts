@@ -188,6 +188,8 @@ export interface CreateSessionOptions {
     name?: string;
     workingDirectory?: string;
     permissionMode?: SessionConfig['permissionMode'];
+    /** POO-565: initial plan-mode overlay for the new session. */
+    planMode?: SessionConfig['planMode'];
     enabledSourceSlugs?: string[];
     model?: string;
     llmConnection?: string;
@@ -247,6 +249,7 @@ export async function createSessionWithStorage(
     workingDirectory: options?.workingDirectory,
     sdkCwd,
     permissionMode: options?.permissionMode,
+    planMode: options?.planMode,
     enabledSourceSlugs: options?.enabledSourceSlugs,
     model: options?.model,
     llmConnection: options?.llmConnection,

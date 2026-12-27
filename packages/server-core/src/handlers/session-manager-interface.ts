@@ -142,6 +142,8 @@ export interface ISessionManager {
   // ---------------------------------------------------------------------------
 
   setSessionPermissionMode(sessionId: string, mode: PermissionMode): void
+  /** POO-565: toggle the session-level plan-mode overlay. */
+  setSessionPlanMode(sessionId: string, value: boolean): void
   setSessionThinkingLevel(sessionId: string, level: ThinkingLevel): void
   /**
    * POO-435: re-resolve the effective thinking level of sessions without a

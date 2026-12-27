@@ -343,6 +343,20 @@ export interface PermissionModeChangedEvent {
 }
 
 /**
+ * POO-565: the session-level plan-mode overlay toggled (SHIFT+TAB / accept /
+ * discard / manual off). Mirrors PermissionModeChangedEvent's shape minus the
+ * base-mode fields.
+ */
+export interface PlanModeChangedEvent {
+  type: 'plan_mode_changed'
+  sessionId: string
+  planMode: boolean
+  modeVersion?: number
+  changedAt?: string
+  changedBy?: 'user' | 'system' | 'restore' | 'automation' | 'unknown'
+}
+
+/**
  * Session model changed event
  */
 export interface SessionModelChangedEvent {
@@ -585,6 +599,7 @@ export type AgentEvent =
   | WorkingDirectoryChangedEvent
   | WorkingDirectoryErrorEvent
   | PermissionModeChangedEvent
+  | PlanModeChangedEvent
   | SessionModelChangedEvent
   | LLMConnectionChangedEvent
   | TaskBackgroundedEvent
@@ -615,6 +630,7 @@ export type Effect =
   | { type: 'question_resolved'; requestId: string; action: 'answer' | 'cancel' }
   | { type: 'generate_title'; sessionId: string; userMessage: string }
   | { type: 'permission_mode_changed'; sessionId: string; permissionMode: PermissionMode; previousPermissionMode?: PermissionMode; transitionDisplay?: string; modeVersion?: number; changedAt?: string; changedBy?: 'user' | 'system' | 'restore' | 'automation' | 'unknown' }
+  | { type: 'plan_mode_changed'; sessionId: string; planMode: boolean; modeVersion?: number; changedAt?: string; changedBy?: 'user' | 'system' | 'restore' | 'automation' | 'unknown' }
   | { type: 'restore_input'; text: string }
   | { type: 'toast_error'; message: string }
   | { type: 'goal_projection'; sessionId: string; projection: GoalProjection }

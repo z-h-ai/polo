@@ -45,6 +45,7 @@ import type {
   PlanProjectionEvent,
   ThinkingActivityEvent,
   Effect,
+  PlanModeChangedEvent,
 } from '../types'
 import type { Message } from '../../../shared/types'
 import { i18n } from '@polo-ai/shared/i18n'
@@ -555,6 +556,27 @@ export function handlePermissionModeChanged(
       permissionMode: event.permissionMode,
       previousPermissionMode: event.previousPermissionMode,
       transitionDisplay: event.transitionDisplay,
+      modeVersion: event.modeVersion,
+      changedAt: event.changedAt,
+      changedBy: event.changedBy,
+    }],
+  }
+}
+
+/**
+ * POO-565: handle plan_mode_changed — forward the overlay value to the App
+ * layer as an effect (mirrors handlePermissionModeChanged).
+ */
+export function handlePlanModeChanged(
+  state: SessionState,
+  event: PlanModeChangedEvent
+): ProcessResult {
+  return {
+    state,
+    effects: [{
+      type: 'plan_mode_changed',
+      sessionId: event.sessionId,
+      planMode: event.planMode,
       modeVersion: event.modeVersion,
       changedAt: event.changedAt,
       changedBy: event.changedBy,

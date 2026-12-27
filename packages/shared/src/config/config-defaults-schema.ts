@@ -87,6 +87,10 @@ export interface ConfigDefaults {
   workspaceDefaults: {
     thinkingLevel: ThinkingLevel;
     permissionMode: PermissionMode;
+    /** POO-565: default plan-mode overlay for new sessions. A stored
+     *  defaults.permissionMode === 'safe' decodes to { ask, plan ON } on load
+     *  (permission-state-codec), which sets this flag. */
+    planMode?: boolean;
     cyclablePermissionModes: PermissionMode[];
     localMcpServers: {
       enabled: boolean;

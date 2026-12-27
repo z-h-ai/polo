@@ -85,6 +85,8 @@ export interface Session {
   isFlagged?: boolean
   /** Permission mode for this session ('safe', 'ask', 'allow-all') */
   permissionMode?: PermissionMode
+  /** POO-565: the session-level plan-mode overlay (read-only enforced when true). */
+  planMode?: boolean
   sessionStatus?: SessionStatus
   /** Labels (additive tags, many-per-session — bare IDs or "id::value" entries) */
   labels?: string[]
@@ -180,6 +182,8 @@ export type CreatableSessionOrigin = Exclude<SessionOrigin, 'edit-popover'>
 export interface CreateSessionOptions {
   name?: string
   permissionMode?: PermissionMode
+  /** POO-565: initial plan-mode overlay for the new session (default: the workspace/global plan default). */
+  planMode?: boolean
   /**
    * Reasoning/thinking level override. When set, takes precedence over workspace
    * and global defaults. Silently ignored by the underlying SDK on non-reasoning
@@ -258,6 +262,8 @@ export interface ImportRemoteSessionTransferResult {
 
 export interface PermissionModeState {
   permissionMode: PermissionMode
+  /** POO-565: the session-level plan-mode overlay (absent on pre-U2 callers). */
+  planMode?: boolean
   previousPermissionMode?: PermissionMode
   transitionDisplay?: string
   modeVersion: number
@@ -415,6 +421,8 @@ export type SessionEvent =
   | { type: 'permission_request'; sessionId: string; request: PermissionRequest }
   | { type: 'credential_request'; sessionId: string; request: CredentialRequest }
   | { type: 'permission_mode_changed'; sessionId: string; permissionMode: PermissionMode; previousPermissionMode?: PermissionMode; transitionDisplay?: string; modeVersion?: number; changedAt?: string; changedBy?: PermissionModeState['changedBy'] }
+  /** POO-565: the plan-mode overlay toggled (SHIFT+TAB / accept / discard / manual off). */
+  | { type: 'plan_mode_changed'; sessionId: string; planMode: boolean; changedBy?: PermissionModeState['changedBy']; changedAt?: string; modeVersion?: number }
   | { type: 'plan_submitted'; sessionId: string; message: Message }
   | { type: 'sources_changed'; sessionId: string; enabledSourceSlugs: string[] }
   | { type: 'labels_changed'; sessionId: string; labels: string[] }
@@ -662,6 +670,8 @@ export type SessionCommand =
    */
   | { type: 'clearActiveViewing'; sessionId: string; token: string; workspaceId: string }
   | { type: 'setPermissionMode'; mode: PermissionMode }
+  /** POO-565: toggle the session plan-mode overlay (SHIFT+TAB). */
+  | { type: 'setPlanMode'; value: boolean }
   | { type: 'setThinkingLevel'; level: ThinkingLevel }
   | { type: 'updateWorkingDirectory'; dir: string }
   | { type: 'setSources'; sourceSlugs: string[] }
@@ -1161,6 +1171,8 @@ export interface WorkspaceSettings {
   name?: string
   model?: string
   permissionMode?: PermissionMode
+  /** POO-565: default plan-mode overlay for new sessions of this workspace. */
+  planMode?: boolean
   cyclablePermissionModes?: PermissionMode[]
   thinkingLevel?: ThinkingLevel
   workingDirectory?: string

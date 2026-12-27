@@ -94,6 +94,7 @@ export function useViews(workspaceId: string | null): UseViewsResult {
       preview: meta.preview,
       sessionStatus: meta.sessionStatus,
       permissionMode: meta.permissionMode,
+      planMode: meta.planMode,
       model: meta.model,
       lastMessageRole: meta.lastMessageRole,
       lastMessageAt: meta.lastMessageAt,

@@ -27,6 +27,7 @@ import type { ThinkingLevel, ThinkingPolicy } from '../agent/thinking-levels.ts'
 import type { ResolvedDelegatePolicy } from '../admin/delegate-policy.ts';
 import { DEFAULT_THINKING_LEVEL, isValidThinkingLevel, normalizeThinkingLevel } from '../agent/thinking-levels.ts';
 import { parsePermissionMode, DEFAULT_PERMISSION_MODE, DEFAULT_CYCLABLE_PERMISSION_MODES } from '../agent/mode-types.ts';
+import { decodePermissionState } from '../sessions/permission-state-codec.ts';
 import { type ConfigDefaults, type ContextOnDemandSetting } from './config-defaults-schema.ts';
 import { isValidThemeFile } from './validators.ts';
 
@@ -268,6 +269,8 @@ export const FALLBACK_CONFIG_DEFAULTS: ConfigDefaults = {
     // POO-363 规则 01: fallback mirrors the bundled config-defaults.json via
     // the shared constants (single fallback source).
     permissionMode: DEFAULT_PERMISSION_MODE,
+    // POO-565: the fallback default carries no plan overlay.
+    planMode: false,
     cyclablePermissionModes: [...DEFAULT_CYCLABLE_PERMISSION_MODES],
     localMcpServers: { enabled: true },
   },
@@ -313,11 +316,15 @@ export function loadConfigDefaults(): ConfigDefaults {
 
   const defaults = readJsonFileSync<ConfigDefaults>(CONFIG_DEFAULTS_FILE);
 
-  const parsedPermissionMode =
-    typeof defaults.workspaceDefaults?.permissionMode === 'string'
-      ? parsePermissionMode(defaults.workspaceDefaults.permissionMode)
-      : null;
-  defaults.workspaceDefaults.permissionMode = parsedPermissionMode ?? DEFAULT_PERMISSION_MODE;
+  // POO-565: a stored 'safe' default decodes to the {ask, plan ON} gate.
+  const decodedDefault = decodePermissionState({ permissionMode: defaults.workspaceDefaults?.permissionMode });
+  if (decodedDefault) {
+    defaults.workspaceDefaults.permissionMode = decodedDefault.permissionMode;
+    defaults.workspaceDefaults.planMode = decodedDefault.planMode;
+  } else {
+    defaults.workspaceDefaults.permissionMode = DEFAULT_PERMISSION_MODE;
+    defaults.workspaceDefaults.planMode = false;
+  }
 
   const rawCyclable = Array.isArray(defaults.workspaceDefaults?.cyclablePermissionModes)
     ? defaults.workspaceDefaults.cyclablePermissionModes

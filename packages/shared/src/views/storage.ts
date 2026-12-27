@@ -53,6 +53,20 @@ export function loadViewsConfig(workspaceRootPath: string): ViewsConfig {
 
   try {
     const config = readJsonFileSync<ViewsConfig>(configPath);
+    // POO-565: user-built views keyed on the retired `permissionMode == "safe"`
+    // spelling rewrite to the equivalent overlay predicate on load (read-time
+    // normalization only — the file is rewritten on the next save, no data
+    // migration pass).
+    let rewritten = false;
+    for (const view of config.views ?? []) {
+      if (typeof view.expression === 'string' && view.expression.includes('permissionMode == "safe"')) {
+        view.expression = view.expression.replaceAll('permissionMode == "safe"', 'planMode == true');
+        rewritten = true;
+      }
+    }
+    if (rewritten) {
+      debug('[loadViewsConfig] Rewrote legacy permissionMode == "safe" view expressions to planMode == true');
+    }
     return config;
   } catch (error) {
     debug('[loadViewsConfig] Failed to parse config:', error);

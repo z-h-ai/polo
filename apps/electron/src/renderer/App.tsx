@@ -1057,6 +1057,9 @@ export default function App() {
       next.set(sessionId, {
         ...current,
         permissionMode: state.permissionMode,
+        // POO-565: the authoritative state carries the plan overlay too
+        // (absent on legacy payloads → keep the current value).
+        ...(state.planMode !== undefined ? { planMode: state.planMode } : {}),
         permissionModeVersion: state.modeVersion,
       })
       return next
@@ -2405,6 +2408,19 @@ export default function App() {
               const reconcileEpoch = accountSessionEpochRef.current
               void reconcilePermissionModeState(effect.sessionId, () => accountSessionEpochRef.current === reconcileEpoch)
             }
+            break
+          }
+          case 'plan_mode_changed': {
+            // POO-565: the plan overlay follows the same optimistic-apply +
+            // authoritative-reconcile pattern as the base mode.
+            setSessionOptions(prevOpts => {
+              const next = new Map(prevOpts)
+              const current = next.get(effect.sessionId) ?? defaultSessionOptions
+              next.set(effect.sessionId, { ...current, planMode: effect.planMode })
+              return next
+            })
+            const reconcileEpoch = accountSessionEpochRef.current
+            void reconcilePermissionModeState(effect.sessionId, () => accountSessionEpochRef.current === reconcileEpoch)
             break
           }
           case 'credential_request': {
@@ -3769,6 +3785,10 @@ export default function App() {
     if (updates.permissionMode !== undefined) {
       // Sync permission mode change with backend
       window.electronAPI.sessionCommand(sessionId, { type: 'setPermissionMode', mode: updates.permissionMode })
+    }
+    if (updates.planMode !== undefined) {
+      // POO-565: sync the plan overlay toggle with the backend
+      window.electronAPI.sessionCommand(sessionId, { type: 'setPlanMode', value: updates.planMode })
     }
     if (updates.thinkingLevel !== undefined) {
       // Sync thinking level change with backend (session-level, persisted)

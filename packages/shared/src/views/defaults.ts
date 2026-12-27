@@ -29,10 +29,11 @@ export function getDefaultViews(): ViewConfig[] {
     },
     {
       id: 'view-explore',
-      name: 'Explore',
-      description: 'Sessions in Explore (read-only) mode',
+      name: 'Plan',
+      description: 'Sessions with the plan-mode overlay on (read-only enforced)',
       color: 'foreground/50',
-      expression: 'permissionMode == "safe"',
+      // POO-565: the read-only gate is the overlay, not a permission mode.
+      expression: 'planMode == true',
     },
     {
       id: 'view-processing',

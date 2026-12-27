@@ -38,6 +38,7 @@ import {
   handleAsyncOperation,
   handleWorkingDirectoryChanged,
   handlePermissionModeChanged,
+  handlePlanModeChanged,
   handleSessionModelChanged,
   handleConnectionChanged,
   handleUserMessage,
@@ -148,6 +149,10 @@ export function processEvent(
 
     case 'permission_mode_changed':
       return handlePermissionModeChanged(state, event)
+
+    case 'plan_mode_changed':
+      // POO-565: the plan overlay toggled.
+      return handlePlanModeChanged(state, event)
 
     case 'session_model_changed':
       return handleSessionModelChanged(state, event)
