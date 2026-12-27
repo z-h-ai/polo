@@ -767,7 +767,7 @@ export interface NextRequestUsage {
 }
 
 export interface CompactionEventRow {
-  kind: 'envelope' | 'microcompact' | 'compaction';
+  kind: 'envelope' | 'microcompact' | 'compaction' | 'manual';
   /** Entry timestamp (ISO string) when the entry carries one. */
   at?: string;
   /** Machine tokens + paths only — never conversation content.
@@ -781,7 +781,8 @@ export interface CompactionEventRow {
   data:
     | { kind: 'envelope'; toolName: string; bytes: number | null; estTokens: number | null; path: string }
     | { kind: 'microcompact'; clearedToolCallIds: string[]; files: string[]; tokensSaved: number | null }
-    | { kind: 'compaction'; tokensBefore: number | null };
+    | { kind: 'compaction'; tokensBefore: number | null }
+    | { kind: 'manual' };
   /** The next assistant request after the event; null when none follows.
    *  For a real compaction this is the FIRST REAL REQUEST AFTER the
    *  compaction (its input reflects the COMPACTED context) — the summary
@@ -874,6 +875,18 @@ export function parseCompactionEvents(content: string): CompactionEventRow[] {
             ` tokensSaved=${tokensSaved ?? '?'}` +
             ` files=${data && Array.isArray(data.files) ? data.files.length : '?'}`,
           data: { kind: 'microcompact', clearedToolCallIds, files, tokensSaved },
+        });
+      } else if (kind === 'manual') {
+        // POO-569 B4 review P1-5 shape (appendCompactionEvent { kind: 'manual'
+        // }): a manual /compact COMPLETED — the loop breaker's streak reset
+        // point. Round-3 P2-8: the reconciliation table shows it instead of
+        // dropping it, so a reset between rapid refills is visible when
+        // reading a trail.
+        pending.push({
+          kind: 'manual',
+          at,
+          detail: 'manual compact (loop-breaker streak reset)',
+          data: { kind: 'manual' },
         });
       }
       continue;

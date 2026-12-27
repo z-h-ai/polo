@@ -120,22 +120,32 @@ function looksBinary(buffer: Buffer): boolean {
 }
 
 /**
- * Paths whose LAST read/write/edit tool call SUCCEEDED (review P0-2, layer 1).
+ * The tool names whose result CAN vouch for a path (review round-3 R3) — the
+ * exact switch list of pi-coding-agent compaction/utils.js
+ * extractFileOpsFromMessage, the source of the SDK compaction file lists.
+ * SDK built-ins grep/find/ls also take `arguments.path`; their success must
+ * never vouch for a REFUSED read on the same path (a denied read + a
+ * successful grep would otherwise pull the refused file's full text back in).
+ */
+const PAIRED_TOOL_NAMES: ReadonlySet<string> = new Set(['read', 'write', 'edit']);
+
+/**
+ * Paths whose LAST COMPLETED read/write/edit tool call SUCCEEDED (review
+ * P0-2, layer 1; round-3 R3 + P2-5).
  *
  * The SDK compaction file lists record every path a tool call MENTIONED —
  * regardless of how the call ended (pi-coding-agent compaction/utils.js
  * extractFileOps reads toolCall.arguments.path only) — so a user-DENIED read
  * would otherwise sit in the list like any other. Reinjecting such a path's
  * full text hands prompt injection a way to pull a refused file into context.
- * The pairing is derived HERE from the branch entries (toolCall id →
- * toolResult isError, last call per path wins) and the collector drops every
- * path without a successful result from the candidate lists entirely.
- *
- * No tool-NAME filter: any path-taking tool whose result succeeded is a fine
- * candidate, and the SDK lists only ever contain read/write/edit paths.
+ * The pairing is derived HERE from the branch entries: only read/write/edit
+ * toolCalls pair (R3), and per path the LAST call WITH a toolResult wins
+ * (P2-5 — a turn aborted before the final result landed keeps the verdict of
+ * the last completed call). The collector drops every path without a
+ * successful result from the candidate lists entirely.
  */
 export function successfulToolPaths(entries: readonly DerivableSessionEntry[]): ReadonlySet<string> {
-  const lastCallIdByPath = new Map<string, string>();
+  const callIdsByPath = new Map<string, string[]>();
   const isErrorByCallId = new Map<string, boolean>();
   for (const entry of entries) {
     if (entry?.type !== 'message' || !entry.message) continue;
@@ -143,19 +153,34 @@ export function successfulToolPaths(entries: readonly DerivableSessionEntry[]): 
     if (role === 'assistant' && Array.isArray(content)) {
       for (const block of content) {
         if (!block || typeof block !== 'object') continue;
-        const shaped = block as { type?: unknown; id?: unknown; arguments?: { path?: unknown } };
+        const shaped = block as { type?: unknown; id?: unknown; name?: unknown; arguments?: { path?: unknown } };
         if (shaped.type !== 'toolCall' || typeof shaped.id !== 'string') continue;
+        // R3: the pairing trusts only the tools whose file lists the SDK
+        // compaction actually fills — not any path-taking tool.
+        if (typeof shaped.name !== 'string' || !PAIRED_TOOL_NAMES.has(shaped.name)) continue;
         const path = shaped.arguments?.path;
         if (typeof path !== 'string' || path.length === 0) continue;
-        lastCallIdByPath.set(path, shaped.id);
+        const callIds = callIdsByPath.get(path) ?? [];
+        callIds.push(shaped.id);
+        callIdsByPath.set(path, callIds);
       }
     } else if (role === 'toolResult' && typeof entry.message.toolCallId === 'string') {
       isErrorByCallId.set(entry.message.toolCallId, entry.message.isError === true);
     }
   }
   const ok = new Set<string>();
-  for (const [path, callId] of lastCallIdByPath) {
-    if (isErrorByCallId.get(callId) === false) ok.add(path);
+  for (const [path, callIds] of callIdsByPath) {
+    // P2-5: walk BACK to the last call that actually produced a result —
+    // a trailing result-less call (aborted turn) must not erase the verdict
+    // of the completed call before it.
+    for (let index = callIds.length - 1; index >= 0; index--) {
+      const callId = callIds[index];
+      if (callId === undefined) continue;
+      const isError = isErrorByCallId.get(callId);
+      if (isError === undefined) continue; // no result yet → look further back
+      if (isError === false) ok.add(path);
+      break;
+    }
   }
   return ok;
 }
@@ -192,11 +217,14 @@ export function successfulRecentFiles(
  *  - size: files over REINJECT_LIMITS.fileRereadMaxBytes (64KB) are never
  *    re-read — a path-only line goes back instead (this is the early check
  *    review P1-2 asked for: no unconditional full read before the verdict).
- * Denied entries render as `<file … restored="false" reason="denied" />`.
+ * Denied entries render as `<file … restored="false" reason="…" />` — the
+ * containment failure (realpath outside `workingRoot`, round-3 P2-6) reports
+ * the neutral `out_of_workspace`, so the model cannot misread it as the user
+ * revoking a permission; a non-regular file stays `denied`.
  */
 export function buildRecentFileLines(
   files: { read: readonly string[]; modified: readonly string[] },
-  workingRoot?: string,
+  workingRoot: string,
   io: { readFileSync: (path: string) => Buffer } = { readFileSync: path => readFileSync(path) },
 ): string[] {
   const lines: string[] = [];
@@ -205,12 +233,10 @@ export function buildRecentFileLines(
   // The containment root resolves ONCE; an unresolvable root denies every
   // read (fail closed — a broken cwd must not become a bypass).
   let realRoot: string | null = null;
-  if (workingRoot !== undefined) {
-    try {
-      realRoot = realpathSync(workingRoot);
-    } catch {
-      realRoot = null;
-    }
+  try {
+    realRoot = realpathSync(workingRoot);
+  } catch {
+    realRoot = null;
   }
   const ordered: Array<{ path: string; modified: boolean }> = [
     ...files.modified.map(path => ({ path, modified: true })),
@@ -227,8 +253,11 @@ export function buildRecentFileLines(
         skipReason = 'missing';
       } else {
         real = realpathSync(path);
-        if (workingRoot !== undefined && (realRoot === null || (real !== realRoot && !real.startsWith(realRoot + sep)))) {
-          skipReason = 'denied';
+        // P2-1: the containment check is no longer bypassable by omitting
+        // the root (the parameter is required); P2-6: the not-provably-inside
+        // cases report the neutral `out_of_workspace`.
+        if (realRoot === null || (real !== realRoot && !real.startsWith(realRoot + sep))) {
+          skipReason = 'out_of_workspace';
         } else if (real !== undefined) {
           const stat = statSync(real);
           if (!stat.isFile()) {
@@ -261,13 +290,23 @@ export function buildRecentFileLines(
       }
     }
     if (skipReason) {
-      lines.push(`<file path="${path}" status="${label}" restored="false" reason="${skipReason}" />`);
+      lines.push(`<file path="${escapePathAttribute(path)}" status="${label}" restored="false" reason="${skipReason}" />`);
       continue;
     }
     usedTokens += tokenCost;
-    lines.push(`<file path="${path}" status="${label}" restored="true">\n${escapeClosingTags(content!.toString('utf8'))}\n</file>`);
+    lines.push(`<file path="${escapePathAttribute(path)}" status="${label}" restored="true">\n${escapeClosingTags(content!.toString('utf8'))}\n</file>`);
   }
   return lines;
+}
+
+/**
+ * Round-3 P2-9: a `"` inside a path would CLOSE the path attribute early and
+ * forge the rest of the wrapper line — the attribute value escapes quotes so
+ * the boundary stays intact (paths render verbatim otherwise; the escaping
+ * lives only in the attribute syntax).
+ */
+function escapePathAttribute(path: string): string {
+  return path.replaceAll('"', '&quot;');
 }
 
 /** Section inputs — everything optional; empty inputs yield no message. */
@@ -284,6 +323,16 @@ export interface ReinjectionInputs {
   recentFileLines?: readonly string[];
   /** The saved-outputs list lines (envelope entries; B3 provides the source). */
   savedOutputLines?: readonly string[];
+  /**
+   * R1 (review round-3): the normalized RAW texts of the user messages STILL
+   * ALIVE in the model context (`liveKeyRequirementTexts` — same rawTextOf /
+   * frame-stripping / approval normalization as the gatherer). RENDER-TIME
+   * SKIP ONLY: the carried list itself never loses an alive message, so a
+   * later compaction that cuts it finds it in the previous injection's
+   * details and restores it (C1 后 U2 在尾部 → 首次注入不渲染；C2 裁掉 U2 →
+   * U2 渲染出现).
+   */
+  aliveRequirementTexts?: ReadonlySet<string>;
 }
 
 /** The details payload persisted with the injected entry. */
@@ -371,14 +420,24 @@ export function buildReinjectMessage(
   // list is chronological (oldest first), so "newest-first" reverses the
   // remainder; items that do not fit are skipped, smaller ones may still
   // fill the remaining budget. The carried/stored list itself stays full.
+  // R1: items whose text is still ALIVE in the model context are skipped at
+  // RENDER only — the carried list keeps them (the next compaction may cut
+  // them, and then they must ride the next injection).
   const requirementLines: string[] = [];
   {
-    const items = (inputs.keyRequirements ?? []).filter(item => typeof item?.text === 'string' && item.text.trim().length > 0);
+    const items = (inputs.keyRequirements ?? []).filter(item =>
+      typeof item?.text === 'string'
+      && item.text.trim().length > 0
+      && !inputs.aliveRequirementTexts?.has(item.text));
     const primaryIndex = items.findIndex(item => item.primary);
     const primary = primaryIndex >= 0 ? items[primaryIndex] : items[0];
     let total = 0;
     if (primary) {
-      const rest = items.filter((_, index) => index !== primaryIndex);
+      // P2-2: with no primary marker the FIRST item is the primary — the
+      // remainder filter must drop THAT index, or the first item renders
+      // twice (once as the primary, once in the reversed remainder).
+      const primaryRenderIndex = primaryIndex >= 0 ? primaryIndex : 0;
+      const rest = items.filter((_, index) => index !== primaryRenderIndex);
       for (const item of [primary, ...rest.reverse()]) {
         const isPrimary = item === primary;
         const capped = escapeClosingTags(capChars(item.text.trim(), REINJECT_LIMITS.keyRequirementMaxChars));
@@ -447,6 +506,13 @@ export function buildReinjectMessage(
   const rendered = sections.map(section => section.render()).filter(body => body.length > 0);
   if (rendered.length === 0) return null;
 
+  // R1: the details carry the FULL gathered list whenever one was gathered —
+  // even when every item is still alive and none rendered (an alive-only
+  // list that never persisted would evaporate at the NEXT compaction: the
+  // gatherer scans only entries AFTER the last injection).
+  const gatheredRequirements = (inputs.keyRequirements ?? []).filter(item =>
+    typeof item?.text === 'string' && item.text.trim().length > 0);
+
   const content = [
     '<context-restored>',
     'The conversation was compacted; the following context is restored verbatim (paths are exact).',
@@ -458,8 +524,8 @@ export function buildReinjectMessage(
     details: {
       injectedAt: Date.now(),
       // POO-570 C1: the carried list stays FULL (review P1-6 ruling: 存储
-      // 不封顶 — the caps apply at render time only).
-      ...(requirementLines.length > 0 ? { keyRequirements: inputs.keyRequirements } : {}),
+      // 不封顶 — the caps apply at render time only; R1: alive items ride too).
+      ...(gatheredRequirements.length > 0 ? { keyRequirements: inputs.keyRequirements } : {}),
     },
   };
 }
@@ -525,30 +591,47 @@ export function userMessageText(content: unknown): string {
 // ---------------------------------------------------------------------------
 
 /**
- * The suffix frames the main process appends at send time, each riding as
- * `\n\n<tag>…</tag>` at the message tail (SessionManager's effectiveMessage
- * assembly: system reminders, plan reminders, GenUI state, transfer recaps,
- * project context, the write notice, the file-edit target; pi-agent's
- * buildTurnUserMessage adds the on-demand tool blocks the same way).
+ * The fallback frame table (review P1-7; round-3 R2): the suffix frames the
+ * MAIN PROCESS appends at send time (system reminders, the file-edit target)
+ * plus the FULL authoritative block list of pi-agent.ts
+ * extractPreloadScannableText — the frames BASE-AGENT appends around/inside
+ * the message (branch seed, transfer/recovery summaries, skill discovery and
+ * hints, the sub-agent catalog, tool preload schemas). The base-agent frames
+ * are the ones rawUserText missed before round-3 (R2): the fallback strip is
+ * what recovers the raw words when the registry is cold (worker restart).
  */
-const KNOWN_FRAME_TAGS = ['system-reminder', 'file_edit_target', 'active_tools', 'preloaded_tool_schemas'] as const;
+const KNOWN_FRAME_TAGS = [
+  // The main process' own suffix frames (SessionManager's effectiveMessage
+  // assembly — not part of the preload-scan list, but still system frames):
+  'system-reminder',
+  'file_edit_target',
+  // The authoritative pi-agent.ts extractPreloadScannableText list:
+  'native_skill_discovery',
+  'skill_catalog',
+  'skill_hints',
+  'sub_agents',
+  'active_tools',
+  'preloaded_tool_schemas',
+  'branch_seed_context',
+  'session_transfer_summary',
+  'conversation_recovery',
+  'session_recovery_context',
+] as const;
 
 /**
- * Fallback only (review P1-7): strips KNOWN suffix frames from a persisted
- * user message. When the raw text rode the prompt (rawTextOf) it is used
- * verbatim instead — stripping cannot recover a frame that is NOT a suffix,
- * and never invents content: it only removes tails.
+ * Fallback only (review P1-7; round-3 R2): strips the KNOWN frame blocks
+ * from a persisted user message — ANYWHERE in the text, not just the tail
+ * (branch seed / transfer summaries PREPEND; skill hints and catalogs can
+ * sit between parts). When the raw text rode the prompt (rawTextOf) it is
+ * used verbatim instead. Never invents content: it only removes whole
+ * `<tag>…</tag>` blocks the system assembled.
  */
-function stripKnownSuffixFrames(framedText: string): string {
+function stripKnownFrameBlocks(framedText: string): string {
   let text = framedText;
-  for (;;) {
-    const tag = KNOWN_FRAME_TAGS.find(candidate => text.endsWith(`</${candidate}>`));
-    if (!tag) return text;
-    const opener = `\n\n<${tag}>`;
-    const index = text.lastIndexOf(opener);
-    if (index < 0) return text;
-    text = text.slice(0, index);
+  for (const tag of KNOWN_FRAME_TAGS) {
+    text = text.replace(new RegExp(`<${tag}>[\\s\\S]*?<\\/${tag}>`, 'g'), '');
   }
+  return text;
 }
 
 /** The gateway's fixed approval message (server-core SessionManager PLAN_APPROVAL_MESSAGE). */
@@ -556,8 +639,10 @@ const PLAN_APPROVAL_GATEWAY = 'Plan approved, please execute.';
 /**
  * The desktop approval heading — the i18n `plan.approved` string across the
  * seven locales (plan-approval-message.ts renders it as the FIRST line).
+ * Exported for the locale-parity test (round-3 P2-4: a copy change in any
+ * locale file goes red here).
  */
-const PLAN_APPROVAL_HEADINGS: ReadonlySet<string> = new Set([
+export const PLAN_APPROVAL_HEADINGS: ReadonlySet<string> = new Set([
   PLAN_APPROVAL_GATEWAY,
   '计划已批准，请执行。',
   'Plan genehmigt, bitte ausführen.',
@@ -568,17 +653,97 @@ const PLAN_APPROVAL_HEADINGS: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * The bolded label the desktop renders between the approval heading and the
+ * user's attached draft (the i18n `plan.additionalUserContext` string across
+ * the seven locales).
+ */
+const PLAN_APPROVAL_CONTEXT_LABELS: ReadonlySet<string> = new Set([
+  'Additional user context',
+  'Zusätzlicher Benutzerkontext',
+  'Contexto adicional del usuario',
+  'További felhasználói kontextus',
+  '追加のユーザーコンテキスト',
+  'Dodatkowy kontekst użytkownika',
+  '额外的用户上下文',
+]);
+
+/**
+ * Round-3 P2-3: an approval message is heading + separator + label + the
+ * user's OWN attached draft context (plan-approval-message.ts:
+ * `{heading}\n\n---\n\n**{label}**\n\n{draft}`). Only the boilerplate lines
+ * are stripped — the draft IS the user's words and stays. Returns undefined
+ * when the text is not an approval message; '' when the approval carried no
+ * draft.
+ */
+function stripApprovalBoilerplate(text: string): string | undefined {
+  const lines = text.trim().split('\n');
+  if (!PLAN_APPROVAL_HEADINGS.has((lines[0] ?? '').trim())) return undefined;
+  let rest = lines.slice(1).join('\n').trim();
+  for (;;) {
+    if (rest.length === 0) return '';
+    const head = rest.split('\n', 1)[0]?.trim() ?? '';
+    const label = /^\*\*(.*)\*\*$/.exec(head)?.[1];
+    if (head === '---' || (label !== undefined && PLAN_APPROVAL_CONTEXT_LABELS.has(label))) {
+      rest = rest.split('\n').slice(1).join('\n').trim();
+      continue;
+    }
+    return rest;
+  }
+}
+
+/**
  * Whether a (recovered) user text is KNOWN system boilerplate rather than
  * the user's own words: pure frame messages (starting with
- * `<system-reminder>`) and plan-approval messages whose first line is the
- * approval heading. 精确排除已知系统样板 (review P1-7).
+ * `<system-reminder>`) and empty text. The plan-approval message is no
+ * longer blanket-excluded here — round-3 P2-3 strips its boilerplate and
+ * keeps the attached draft (an approval WITHOUT a draft strips to '' and
+ * fails the empty check below).
  */
 function isSystemBoilerplate(text: string): boolean {
   const trimmed = text.trim();
   if (trimmed.length === 0) return true;
   if (trimmed.startsWith('<system-reminder>')) return true;
-  const firstLine = (trimmed.split('\n', 1)[0] ?? '').trim();
-  return PLAN_APPROVAL_HEADINGS.has(firstLine);
+  return false;
+}
+
+/**
+ * The requirement text ONE user message contributes, normalized EXACTLY the
+ * same way for gathering (R1: collection) and for the alive set (R1: render
+ * skip) — rawTextOf wins, then the frame-block strip, then the approval
+ * draft. undefined = the message contributes nothing (system boilerplate).
+ */
+function requirementTextOf(framedText: string, rawTextOf?: (framedText: string) => string | undefined): string | undefined {
+  const raw = rawTextOf?.(framedText);
+  const candidate = typeof raw === 'string' && raw.length > 0 ? raw : stripKnownFrameBlocks(framedText);
+  // Round-3 P2-3: an approval message contributes only its attached draft.
+  const approvalDraft = stripApprovalBoilerplate(candidate);
+  const text = (approvalDraft !== undefined ? approvalDraft : candidate).trim();
+  if (isSystemBoilerplate(text)) return undefined;
+  return text;
+}
+
+/**
+ * R1 (review round-3): the normalized raw texts of the user messages STILL
+ * ALIVE in the live model context — computed with the SAME normalization
+ * pipeline as the gatherer (`requirementTextOf`), so the builder's render
+ * skip compares like with like. The gatherer itself no longer filters by
+ * liveness: collection keeps every user message, liveness only decides what
+ * RENDERS.
+ */
+export function liveKeyRequirementTexts(
+  messages: readonly unknown[],
+  rawTextOf?: (framedText: string) => string | undefined,
+): Set<string> {
+  const texts = new Set<string>();
+  for (const message of messages) {
+    const shaped = message as { role?: unknown; content?: unknown };
+    if (shaped?.role !== 'user') continue;
+    const framed = userMessageText(shaped.content);
+    if (framed.length === 0) continue;
+    const text = requirementTextOf(framed, rawTextOf);
+    if (text !== undefined) texts.add(text);
+  }
+  return texts;
 }
 
 /** Source options for the requirements gatherer (review P1-7). */
@@ -586,15 +751,12 @@ export interface KeyRequirementsSourceOptions {
   /**
    * Recovers the RAW user text for a persisted (framed) message. The
    * session-server wires this to its rawUserTextByFramedMessage registry
-   * (fed by the prompt's rawUserText field); undefined → fallback stripping.
+   * (fed by the prompt's rawUserText field — computed in base-agent since
+   * round-3 R2); undefined → fallback frame stripping. R1: the gatherer no
+   * longer takes a live-context set — liveness filters at RENDER time
+   * (`ReinjectionInputs.aliveRequirementTexts`), never during collection.
    */
   rawTextOf?: (framedText: string) => string | undefined;
-  /**
-   * User texts still ALIVE in the model context (the retained tail after a
-   * cut). The model already sees them — re-injecting them would only burn
-   * budget (review P2-4: 本轮消息已在保留尾部), so alive texts are skipped.
-   */
-  liveUserTexts?: ReadonlySet<string>;
 }
 
 /**
@@ -610,13 +772,20 @@ export interface KeyRequirementsSourceOptions {
  *  - the first requirement overall is marked `primary` (首条标记为主要求
  *    优先保留) and the builder's budget can never push it out.
  *
+ * Round-3 R1: collection DROPS NOTHING for being alive — a message still in
+ * the retained tail joins the carried list too, so the next compaction that
+ * cuts it finds it in the injected entry's details (before this fix the
+ * gatherer skipped alive messages entirely and they evaporated forever once
+ * a later compaction cut them). What the model still sees is skipped at
+ * RENDER time instead (`buildReinjectMessage` + `aliveRequirementTexts`).
+ *
  * The 2500-char total / 1500-char per-item caps apply at RENDER time (the
  * builder), never to the carried list itself.
  *
  * Source (review P1-7): each user entry's text is the FRAMED message the
- * main process assembled (hidden system frames ride as suffixes). The raw
+ * main process assembled (hidden system frames ride anywhere in it). The raw
  * form comes from `source.rawTextOf` when available (the prompt's
- * rawUserText field); otherwise the known suffix frames are stripped.
+ * rawUserText field); otherwise the known frame blocks are stripped.
  * Messages that are pure system boilerplate are excluded entirely.
  */
 export function keyRequirementsFromEntries(
@@ -641,12 +810,8 @@ export function keyRequirementsFromEntries(
     const entry = entries[index];
     if (entry?.type !== 'message' || entry.message?.role !== 'user') continue;
     const framedText = userMessageText(entry.message.content);
-    // Review P2-4: a text the model STILL SEES (the retained tail, this
-    // turn's message included once persisted) is already in context — skip.
-    if (source?.liveUserTexts?.has(framedText)) continue;
-    const raw = source?.rawTextOf?.(framedText);
-    const text = typeof raw === 'string' && raw.length > 0 ? raw : stripKnownSuffixFrames(framedText);
-    if (isSystemBoilerplate(text)) continue;
+    const text = requirementTextOf(framedText, source?.rawTextOf);
+    if (text === undefined) continue;
     fresh.push({ text });
   }
   const merged = [...carried, ...fresh];

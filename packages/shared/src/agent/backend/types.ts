@@ -505,12 +505,15 @@ export interface ChatOptions {
    */
   contextPin?: { planPath?: string };
   /**
-   * POO-570 C1 review P1-7: the user's ORIGINAL text for this turn (before
-   * hidden frames were appended at send time — system reminders, plan
-   * reminders, …). The worker records it as the key-requirements source;
-   * the persisted user message carries the framed form. Absent when no
-   * frames rode (byte-identical request shape). Pi backend only — other
-   * backends ignore it.
+   * POO-570 C1 review P1-7; round-3 R2: the user's ORIGINAL text for this
+   * turn (before hidden frames were appended — the main process' suffix
+   * frames AND base-agent's own assembly frames). BaseAgent.chat computes it
+   * at the common framing point (upstream rawUserText wins when the main
+   * process framed; otherwise the pre-frame message rides), so every
+   * backend's frames are covered. The worker records it as the
+   * key-requirements source; the persisted user message carries the framed
+   * form. Absent when no frames rode anywhere (byte-identical request
+   * shape). Pi backend only — other backends ignore it.
    */
   rawUserText?: string;
 }

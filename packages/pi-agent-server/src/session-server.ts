@@ -28,7 +28,7 @@ import { PromptTurnContexts, createPiPromptEventDrain, type PromptTurnContext } 
 import { createPoloRetrySettingsManager } from './retry-policy.ts';
 import { createOutputLimitPolicy, installOutputLimitStream, installMicrocompactStream, type OutputLimitHooks, type OutputLimitPolicy } from './turn-runtime/output-limit.ts';
 import { DEFAULT_COMPACTION_RESERVE_TOKENS, createCompactionChain, runCompactionWithDeadline, appendCompactionEvent, branchEntriesOf, consecutiveRapidRefills } from './turn-runtime/compaction.ts';
-import { buildRecentFileLines, createReinjectExecutor, keyRequirementsFromEntries, readPlanWithinPlansFolder, recentFilesFromEntries, savedOutputLinesFromEntries, successfulRecentFiles, userMessageText } from './turn-runtime/reinject.ts';
+import { buildRecentFileLines, createReinjectExecutor, keyRequirementsFromEntries, liveKeyRequirementTexts, readPlanWithinPlansFolder, recentFilesFromEntries, savedOutputLinesFromEntries, successfulRecentFiles } from './turn-runtime/reinject.ts';
 import { deriveCompactionParams, mergeSummaryInstructions, SUMMARY_FOCUS_INSTRUCTIONS, type CompactionModelShape } from './turn-runtime/compaction-policy.ts';
 import { clearedResultFileName } from './turn-runtime/microcompact.ts';
 import { CONTINUATION_LIMITS, zeroAutoCounters } from './turn-runtime/turn-state-machine.ts';
@@ -560,24 +560,22 @@ function rememberRawUserText(framedMessage: string, rawUserText: string): void {
 }
 
 /**
- * POO-570 C1 review P1-7/P2-4: the texts of the user messages STILL in the
- * live model context — the gatherer skips them (they ride the retained tail;
- * re-injecting would only burn budget). Best-effort: a failing read yields
- * an empty set (nothing skipped).
+ * POO-570 C1 review round-3 R1: the normalized RAW texts of the user
+ * messages STILL in the live model context — the builder skips them at
+ * RENDER time (they ride the retained tail; re-injecting would only burn
+ * budget) while the gatherer keeps collecting them, so a later compaction
+ * that cuts an alive message still finds it in the injected entry's details.
+ * Computed with the SAME rawTextOf/strip pipeline as the gatherer
+ * (liveKeyRequirementTexts). Best-effort: a failing read yields an empty set
+ * (nothing skipped).
  */
-function liveUserTextsOf(session: { agent: { state: { messages: readonly unknown[] } } }): Set<string> {
-  const texts = new Set<string>();
+function aliveRequirementTextsOf(session: { agent: { state: { messages: readonly unknown[] } } }): Set<string> {
   try {
-    for (const message of session.agent.state.messages) {
-      const shaped = message as { role?: unknown; content?: unknown };
-      if (shaped?.role !== 'user') continue;
-      const text = userMessageText(shaped.content);
-      if (text.length > 0) texts.add(text);
-    }
+    return liveKeyRequirementTexts(session.agent.state.messages, framed => rawUserTextByFramedMessage.get(framed));
   } catch {
     // best-effort — the gatherer must never break the turn
+    return new Set();
   }
-  return texts;
 }
 
 /**
@@ -2695,13 +2693,17 @@ async function handleAdmittedPrompt(msg: Extract<InboundMessage, { type: 'prompt
               // POO-570 C1: the user's key requirements, verbatim, carried
               // across compactions through the injected entry's details.
               // Review P1-7: the RAW text source (the prompt's rawUserText
-              // field, keyed by the framed message) + the live-context skip
-              // — the model never re-reads texts it still sees, and hidden
-              // system frames never masquerade as user requirements.
+              // field, keyed by the framed message). Round-3 R1: collection
+              // keeps EVERY user message — the live-context liveness moved
+              // to the builder as a render-time skip (aliveRequirementTexts),
+              // so a later compaction cutting a still-alive message finds it
+              // in the injected entry's details instead of losing it forever.
               keyRequirements: keyRequirementsFromEntries(entries, {
                 rawTextOf: framed => rawUserTextByFramedMessage.get(framed),
-                liveUserTexts: liveUserTextsOf(session),
               }),
+              // Round-3 R1: the alive texts for the RENDER skip — normalized
+              // with the same rawTextOf pipeline as the gatherer.
+              aliveRequirementTexts: aliveRequirementTextsOf(session),
               // POO-569 B3: the recent files (D10) — the last compaction
               // entry's cumulative SDK lists, modified before read,
               // budget-capped (missing/binary/oversize → path-only lines).

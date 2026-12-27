@@ -1009,6 +1009,34 @@ describe('parseCompactionEvents — 压缩事件与下一请求配对', () => {
     expect(rows[0]!.kind).toBe('envelope')
   })
 
+  it('kind:manual 手动压缩事件显示为熔断重置点（round-3 P2-8）', () => {
+    const manualEntry = {
+      type: 'custom',
+      customType: 'polo.compaction-event',
+      id: 'em',
+      parentId: null,
+      timestamp: '2026-12-27T00:00:04.000Z',
+      data: { kind: 'manual' },
+    }
+    const content = [
+      envelopeEntry,
+      assistantEntry({ input: 500, output: 200, cacheRead: 25000, cacheWrite: 0 }),
+      manualEntry,
+      assistantEntry({ input: 700, output: 300, cacheRead: 24000, cacheWrite: 0 }),
+    ].map((e) => JSON.stringify(e)).join('\n')
+    const rows = parseCompactionEvents(content)
+    // The reset point is a row of its own — not dropped between envelope rows.
+    expect(rows.map((r) => r.kind)).toEqual(['envelope', 'manual'])
+    expect(rows[1]!.detail).toContain('manual compact')
+    expect(rows[1]!.detail).toContain('reset')
+    expect(rows[1]!.at).toBe('2026-12-27T00:00:04.000Z')
+    expect(rows[1]!.data).toEqual({ kind: 'manual' })
+    expect(rows[1]!.nextRequest).toEqual({ totalInput: 24700, cacheRead: 24000, miss: 700, output: 300 })
+    // And the text table renders it (对账可见).
+    const text = formatSessionCompactionEvents({ file: 'm.jsonl', rows })
+    expect(text).toContain('manual compact (loop-breaker streak reset)')
+  })
+
   it('格式化输出：事件行与下一请求行并排；无事件会话有占位行', () => {
     const rows = parseCompactionEvents([envelopeEntry, assistantEntry({ input: 500, output: 200, cacheRead: 25000, cacheWrite: 0 })].map((e) => JSON.stringify(e)).join('\n'))
     const text = formatSessionCompactionEvents({ file: '/tmp/sess/.pi-sessions/a.jsonl', rows })

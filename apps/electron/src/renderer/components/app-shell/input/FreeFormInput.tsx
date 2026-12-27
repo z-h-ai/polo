@@ -941,11 +941,18 @@ export function FreeFormInput({
       // Review P1-4: AWAITED — fire-and-forget could let the approval message
       // reach the worker before the marker was persisted, so a compaction
       // racing this accept would miss the plan.
+      // Review round-3 P2: a FAILED marker write must not swallow the accept
+      // click — log it and keep sending (a silent no-op accept is worse than
+      // an approval without the reinjection pin).
       if (sessionId && e.detail?.planPath) {
-        await window.electronAPI.sessionCommand(sessionId, {
-          type: 'setApprovedPlan',
-          planPath: e.detail.planPath,
-        })
+        try {
+          await window.electronAPI.sessionCommand(sessionId, {
+            type: 'setApprovedPlan',
+            planPath: e.detail.planPath,
+          })
+        } catch (error) {
+          console.error('[FreeFormInput] Failed to set approved plan marker before approval send:', error)
+        }
       }
 
       onSubmit(text, undefined)

@@ -10,11 +10,13 @@ import {
   buildRecentFileLines,
   buildReinjectMessage,
   createReinjectExecutor,
+  keyRequirementsFromEntries,
+  liveKeyRequirementTexts,
+  PLAN_APPROVAL_HEADINGS,
   POLO_CONTEXT_RESTORED_CUSTOM_TYPE,
   readPlanWithinPlansFolder,
   recentFilesFromEntries,
   reinjectionDue,
-  keyRequirementsFromEntries,
   savedOutputLinesFromEntries,
   successfulRecentFiles,
   successfulToolPaths,
@@ -91,6 +93,33 @@ describe('POO-569 B1 buildReinjectMessage', () => {
     expect(built!.content).toContain('- [primary requirement] 全部用中文回复');
     expect(built!.content).toContain('- 不要动锁文件');
     expect(built!.details.keyRequirements).toHaveLength(2);
+  });
+
+  it('round-3 P2-2: no primary marker → the FIRST item renders ONCE as the primary (no duplicate)', () => {
+    const built = buildReinjectMessage({
+      keyRequirements: [{ text: '第一条' }, { text: '第二条' }],
+    }, 131_072)!;
+    expect(built.content).toContain('- [primary requirement] 第一条');
+    expect((built.content.match(/第一条/g) ?? []).length).toBe(1); // the first item rendered twice before the fix
+    expect(built.content).toContain('- 第二条');
+    expect(built.content.indexOf('- [primary requirement]')).toBeLessThan(built.content.indexOf('- 第二条'));
+  });
+
+  it('round-3 R1: alive texts are skipped at RENDER only — the carried list keeps them', () => {
+    const alive = '仍在上下文里的消息';
+    const cut = '已被压缩裁掉的消息';
+    const requirements = keyRequirementsFromEntries([alive, cut].map(text => ({ type: 'message', message: { role: 'user', content: text } })));
+    // Collection keeps BOTH (nothing is dropped for being alive).
+    expect(requirements.map(r => r.text)).toEqual([alive, cut]);
+    const built = buildReinjectMessage(
+      { keyRequirements: requirements, aliveRequirementTexts: new Set([alive]) },
+      131_072,
+    )!;
+    // Render skips the alive one only.
+    expect(built.content).toContain(cut);
+    expect(built.content).not.toContain(alive);
+    // The details persist the FULL list — the alive one rides across the compaction.
+    expect(built.details.keyRequirements).toHaveLength(2);
   });
 
   it('render order (review P1-6): primary FIRST, the rest NEWEST-first, until the budget is used up', () => {
@@ -282,7 +311,8 @@ describe('POO-569 B3 buildRecentFileLines', () => {
       const read = join(root, 'lib.ts');
       writeFileSync(modified, 'export const app = 1;', 'utf8');
       writeFileSync(read, 'export const lib = 2;', 'utf8');
-      const lines = buildRecentFileLines({ read: [read, modified], modified: [modified] });
+      // Round-3 P2-1: workingRoot is REQUIRED — no containment bypass by omission.
+      const lines = buildRecentFileLines({ read: [read, modified], modified: [modified] }, root);
       expect(lines).toHaveLength(2); // dedup: modified wins, the read copy drops
       expect(lines[0]).toContain(`path="${modified}"`);
       expect(lines[0]).toContain('status="modified"');
@@ -302,7 +332,7 @@ describe('POO-569 B3 buildRecentFileLines', () => {
       writeFileSync(binary, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x00, 0x00]));
       const oversize = join(root, 'huge.ts');
       writeFileSync(oversize, 'x'.repeat(40_000), 'utf8'); // ~10k tokens > fileMaxTokens 1500
-      const lines = buildRecentFileLines({ read: [join(root, 'ghost.ts'), binary, oversize], modified: [] });
+      const lines = buildRecentFileLines({ read: [join(root, 'ghost.ts'), binary, oversize], modified: [] }, root);
       expect(lines).toHaveLength(3);
       expect(lines[0]).toContain('restored="false"');
       expect(lines[0]).toContain('reason="missing"');
@@ -326,6 +356,32 @@ describe('POO-569 B3 buildRecentFileLines', () => {
       expect(lines[0]).toContain('<\\/saved-outputs>');
       // Exactly ONE real closing tag — the wrapper's own.
       expect((lines[0]!.match(/<\/file>/g) ?? []).length).toBe(1);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('a quote inside a path cannot break the attribute boundary (review round-3 P2-9)', () => {
+    const root = mkdtempSync(join(tmpdir(), 'poo569-quote-'));
+    try {
+      const quoted = join(root, 'we"ird.ts');
+      writeFileSync(quoted, 'quoted content', 'utf8');
+      const missingQuoted = join(root, 'gone"file.ts');
+      const lines = buildRecentFileLines({ read: [quoted, missingQuoted], modified: [] }, root);
+      expect(lines).toHaveLength(2);
+      // Both renders escape the quote, so the path attribute stays ONE
+      // attribute and the wrapper's boundaries stay intact.
+      for (const line of lines) {
+        expect(line).toContain('&quot;');
+        expect(line).not.toContain('"ird');
+        expect(line).not.toContain('"file.ts');
+        const pathAttribute = /path="([^"]*)"/.exec(line)?.[1] ?? '';
+        expect(pathAttribute).not.toContain('"');
+        expect(pathAttribute).toContain('&quot;');
+      }
+      expect(lines[0]).toContain('restored="true"');
+      expect(lines[0]).toContain('quoted content');
+      expect(lines[1]).toContain('reason="missing"');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -393,6 +449,40 @@ describe('review P0-2 successfulToolPaths (toolCall → toolResult pairing)', ()
     const filtered = successfulRecentFiles(entries, { read: [denied, flaky, ghost], modified: [granted, revoked] });
     expect(filtered).toEqual({ read: [flaky], modified: [granted] });
   });
+
+  it('round-3 R3: the pairing trusts ONLY read/write/edit — a grep success never vouches for a refused read', () => {
+    const refused = '/abs/denied.env';
+    const grepCall = (id: string, path: string) => ({
+      type: 'message',
+      message: { role: 'assistant', content: [{ type: 'toolCall', id, name: 'grep', arguments: { path } }] },
+    });
+    const entries = [
+      { type: 'message', message: { role: 'assistant', content: [{ type: 'toolCall', id: 'g1', name: 'read', arguments: { path: refused } }] } },
+      { type: 'message', message: { role: 'toolResult', toolCallId: 'g1', toolName: 'read', content: [], isError: true } }, // the user DENIED the read
+      grepCall('g2', refused),
+      { type: 'message', message: { role: 'toolResult', toolCallId: 'g2', toolName: 'grep', content: [{ type: 'text', text: 'match' }], isError: false } }, // the built-in grep succeeded
+    ];
+    const ok = successfulToolPaths(entries);
+    expect(ok.has(refused)).toBe(false); // grep's success must not rehabilitate the denied path
+    // …and the collector drops it from BOTH lists — no full text, no path line.
+    const files = successfulRecentFiles(entries, { read: [refused], modified: [] });
+    expect(files.read).toEqual([]);
+  });
+
+  it('round-3 P2-5: an aborted last call falls back to the LAST call WITH a result', () => {
+    const resumed = '/abs/resumed.ts';
+    const deniedAfter = '/abs/denied-after.ts';
+    const entries = [
+      readCall('r1', resumed), toolResult('r1', false), // succeeded once
+      readCall('r2', resumed), // the turn aborted before r2's result landed
+      readCall('d1', deniedAfter), toolResult('d1', false),
+      readCall('d2', deniedAfter), toolResult('d2', true), // denied on retry
+      readCall('d3', deniedAfter), // aborted before d3's result
+    ];
+    const ok = successfulToolPaths(entries);
+    expect(ok.has(resumed)).toBe(true); // the completed read still vouches for the path
+    expect(ok.has(deniedAfter)).toBe(false); // the last COMPLETED call was the denial
+  });
 });
 
 describe('review P0-2 buildRecentFileLines guards (containment / regular file / 64KB cap)', () => {
@@ -420,10 +510,13 @@ describe('review P0-2 buildRecentFileLines guards (containment / regular file / 
         countingIo,
       );
       const reasonOf = (path: string) => lines.find(l => l.includes(`path="${path}"`)) ?? '';
-      expect(reasonOf(outside)).toContain('reason="denied"');
-      expect(reasonOf(escapeLink)).toContain('reason="denied"'); // the symlink escape is caught by realpath containment
+      // Round-3 P2-6: the not-provably-inside cases report the NEUTRAL
+      // `out_of_workspace` — never `denied`, which the model could misread
+      // as the user revoking a permission.
+      expect(reasonOf(outside)).toContain('reason="out_of_workspace"');
+      expect(reasonOf(escapeLink)).toContain('reason="out_of_workspace"'); // the symlink escape is caught by realpath containment
       expect(reasonOf(dir)).toContain('reason="denied"'); // a directory is not a regular file
-      expect(reasonOf(fifo)).toContain('reason="denied"');
+      expect(reasonOf(fifo)).toContain('reason="out_of_workspace"');
       expect(reasonOf(oversize)).toContain('reason="too-large"'); // 64KB cap fires BEFORE the read
       expect(reasonOf(normal)).toContain('restored="true"');
       expect(lines.join('\n')).not.toContain('outside-secret');
@@ -431,9 +524,10 @@ describe('review P0-2 buildRecentFileLines guards (containment / regular file / 
       expect(reads).toBe(1); // ONLY the ordinary file was ever read
       // The workspace root ITSELF (a directory) is denied too.
       expect(reasonOf(root)).toContain('reason="denied"');
-      // An unresolvable working root denies EVERYTHING (fail closed).
+      // An unresolvable working root denies EVERYTHING (fail closed), with
+      // the same neutral workspace reason.
       const deniedAll = buildRecentFileLines({ read: [normal], modified: [] }, join(root, 'ghost-root'));
-      expect(deniedAll[0]).toContain('reason="denied"');
+      expect(deniedAll[0]).toContain('reason="out_of_workspace"');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -570,23 +664,114 @@ describe('review P1-7 keyRequirementsFromEntries source (raw text, no system fra
     expect(requirements).toEqual([{ text: '每步跑完测试再继续', primary: true }]);
   });
 
-  it('pure frame messages and plan-approval boilerplate never become requirements', () => {
+  it('pure frame messages never become requirements; an approval message keeps only its draft (round-3 P2-3)', () => {
     const entries = [
       framedEntry('<system-reminder>plan reminder riding alone</system-reminder>'),
-      framedEntry('Plan approved, please execute.'), // the gateway's fixed approval message
-      framedEntry('计划已批准，请执行。\n\n---\n\n**额外的用户上下文**\n\n先跑测试'), // the desktop approval heading
+      framedEntry('Plan approved, please execute.'), // heading-only approval → nothing of the user's own to carry
+      framedEntry('计划已批准，请执行。\n\n---\n\n**额外的用户上下文**\n\n先跑测试'), // P2-3: the draft IS the user's words
       framedEntry('真实要求：不要动锁文件'),
     ];
     const requirements = keyRequirementsFromEntries(entries);
-    expect(requirements.map(requirement => requirement.text)).toEqual(['真实要求：不要动锁文件']);
+    expect(requirements.map(requirement => requirement.text)).toEqual(['先跑测试', '真实要求：不要动锁文件']);
+    // The boilerplate lines themselves are gone — only the draft survived.
+    for (const requirement of requirements) {
+      expect(requirement.text).not.toContain('计划已批准');
+      expect(requirement.text).not.toContain('---');
+      expect(requirement.text).not.toContain('额外的用户上下文');
+    }
   });
 
-  it('texts still alive in the model context are skipped (review P2-4: 已在保留尾部)', () => {
+  it('round-3 R2: base-agent frames anywhere in the message are stripped by the fallback (sub_agents, prepended branch seed)', () => {
+    const raw = '把编译修好，不要动锁文件';
+    const framed = [
+      '<branch_seed_context>earlier transcript replay</branch_seed_context>',
+      raw,
+      '<sub_agents>[{"slug": "scout", "label": "探查"}]</sub_agents>',
+      '<skill_hints>- scout hints</skill_hints>',
+    ].join('\n\n');
+    const requirements = keyRequirementsFromEntries([framedEntry(framed)]);
+    expect(requirements).toEqual([{ text: raw, primary: true }]); // 只有原文
+    expect(requirements[0]!.text).not.toContain('sub_agents');
+    expect(requirements[0]!.text).not.toContain('branch_seed_context');
+  });
+
+  it('round-3 P2-4: the approval headings match the seven locale files (a copy change goes red)', () => {
+    const localesDir = join(import.meta.dir, '../../../shared/src/i18n/locales');
+    const covered = new Set<string>();
+    for (const locale of ['de', 'en', 'es', 'hu', 'ja', 'pl', 'zh-Hans']) {
+      const json = JSON.parse(readFileSync(join(localesDir, `${locale}.json`), 'utf8')) as Record<string, string>;
+      const heading = json['plan.approved'];
+      expect(typeof heading).toBe('string');
+      expect(PLAN_APPROVAL_HEADINGS.has(heading)).toBe(true); // 文案改动会红
+      covered.add(heading);
+    }
+    // And the set carries nothing stale: every entry is a live locale value.
+    expect(covered.size).toBe(PLAN_APPROVAL_HEADINGS.size);
+  });
+
+  it('texts still alive in the model context are skipped at RENDER, never at collection (round-3 R1)', () => {
     const alive = '仍在上下文里的消息';
     const cut = '已被压缩裁掉的消息';
     const entries = [framedEntry(alive), framedEntry(cut)];
-    const requirements = keyRequirementsFromEntries(entries, { liveUserTexts: new Set([alive]) });
-    expect(requirements).toEqual([{ text: cut, primary: true }]);
+    // BEFORE (the old liveUserTexts skip) the alive message vanished from the
+    // list entirely. Now collection keeps it; liveness is a builder input.
+    const requirements = keyRequirementsFromEntries(entries);
+    expect(requirements.map(requirement => requirement.text)).toEqual([alive, cut]);
+  });
+
+  it('round-3 R1 across TWO compactions: alive at C1 (not rendered) → cut at C2 (rendered) — never evaporates', () => {
+    const u1 = '第一次压缩就裁掉的要求';
+    const u2 = '压缩时仍在尾部的要求';
+    // --- C1: U1 is cut, U2 still rides the retained tail (alive) ---
+    const entriesC1: unknown[] = [
+      { type: 'message', message: { role: 'user', content: u1 } },
+      { type: 'message', message: { role: 'user', content: u2 } },
+      { type: 'compaction' },
+    ];
+    const requirementsC1 = keyRequirementsFromEntries(entriesC1);
+    expect(requirementsC1.map(r => r.text)).toEqual([u1, u2]); // collected BOTH
+    const liveContextC1 = [{ role: 'user', content: u2 }]; // only U2 survived the cut in the model context
+    const builtC1 = buildReinjectMessage(
+      { keyRequirements: requirementsC1, aliveRequirementTexts: liveKeyRequirementTexts(liveContextC1) },
+      131_072,
+    )!;
+    expect(builtC1.content).toContain(u1); // U1 restored
+    expect(builtC1.content).not.toContain(u2); // U2 alive → render-skipped
+    expect(builtC1.details.keyRequirements).toHaveLength(2); // but U2 RIDES the details
+    // The injection lands in the jsonl with its details.
+    const injectedEntry = { type: 'custom_message', customType: POLO_CONTEXT_RESTORED_CUSTOM_TYPE, details: builtC1.details };
+    // --- C2: the cut removes U2 from the model context ---
+    const entriesC2 = [...entriesC1, injectedEntry, { type: 'compaction' }];
+    const requirementsC2 = keyRequirementsFromEntries(entriesC2);
+    // THE REGRESSION: before the fix the gatherer had skipped U2 at C1
+    // collection, so the C2 scan (which starts AFTER the injected entry)
+    // never saw it again — it evaporated. Now it is carried and restored.
+    expect(requirementsC2.map(r => r.text)).toEqual([u1, u2]);
+    const builtC2 = buildReinjectMessage(
+      { keyRequirements: requirementsC2, aliveRequirementTexts: liveKeyRequirementTexts([]) },
+      131_072,
+    )!;
+    expect(builtC2.content).toContain(u2); // now cut → rendered
+    expect(builtC2.details.keyRequirements).toHaveLength(2);
+  });
+
+  it('the rawTextOf pipeline and the alive set normalize IDENTICALLY (the alive skip cannot miss)', () => {
+    const raw = '要求原文';
+    const framed = `${raw}\n\n<system-reminder>尾巴帧</system-reminder>`;
+    // The same framed text alive in context (the registry may already be cold —
+    // the fallback strip must land on the same text either way).
+    const aliveMessages = [{ role: 'user', content: framed }];
+    const fromRegistry = liveKeyRequirementTexts(aliveMessages, framedText => (framedText === framed ? raw : undefined));
+    const fromFallback = liveKeyRequirementTexts(aliveMessages);
+    expect(fromRegistry).toEqual(new Set([raw]));
+    expect(fromFallback).toEqual(new Set([raw]));
+    // And a carried item built from the registry path is skipped by the fallback set too:
+    // with EVERY requirement alive there is nothing to restore — no message at all.
+    const built = buildReinjectMessage(
+      { keyRequirements: [{ text: raw }], aliveRequirementTexts: fromFallback },
+      131_072,
+    );
+    expect(built).toBeNull();
   });
 });
 
