@@ -1,8 +1,9 @@
 /**
  * POO-558 脑库（POO-554 线卡 C）— 沉淀引擎：证据归约与触发判定
  *
- * 纯函数、零 I/O（Plan §2.2/§3.2）。协调器（卡 E 接线）把每次 delegate
- * 运行完成投影成 {@link DelegateRunObservation} 喂进来；引擎按分桶键
+ * 纯函数、零 I/O（Plan §2.2/§3.2）。SessionManager 的 appendLog 钩子（卡 E
+ * 已接线）把每次 delegate 运行的那条终态记录投影成
+ * {@link DelegateRunObservation} 喂进来；引擎按分桶键
  * （normalizeTitleKey(title)+capability+tier，与卡 B 的
  * BUILTIN_SUB_AGENT_NAME_KEYS 名字归一键是两个空间，勿混用）累计证据，
  * 命中触发器时产出 {@link BrainLibraryDepositCandidate}——是否真正落盘
@@ -27,8 +28,8 @@
  * - {@link observeDelegateRun} 对 delegateId **不幂等**（同一 id 喂两次
  *   会计两次）。实时接线直接喂即可；若后续从 delegate-log.jsonl 重建历
  *   史状态，每个 delegateId 只喂一次，且跳过 correction 修正行。
- * - 30 天观察窗口只在内存里：跨重启是否从日志重建窗口内历史由卡 E 决定
- *   （不重建则重启后窗口从头累计——触发变慢，不会误触发）。
+ * - 30 天观察窗口只在内存里：卡 E 已裁决不做日志重建——跨重启（或服务端
+ *   闲置淘汰）后窗口从头累计——触发变慢，不会误触发。
  */
 
 import {

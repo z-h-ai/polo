@@ -52,12 +52,13 @@
  * 枚举返回）供卡 F 复用，scope 推导与错误码归卡 F。
  */
 
-import { writeDiagEvent } from '@polo-ai/shared/diagnostics';
+import { pathlessDiagSummary, writeDiagEvent } from '@polo-ai/shared/diagnostics';
 import type { DelegateLogEntry } from '@polo-ai/shared/agent/delegate/log';
 import { resolveDelegateRuntimeParams } from '@polo-ai/shared/agent/delegate/runtime-params';
 import {
   evaluateDepositEligibility,
   createBrainLibraryEngineState,
+  isCountableDelegateRun,
   observeDelegateRun,
   type BrainLibraryDepositCandidate,
   type BrainLibraryEngineState,
@@ -65,8 +66,10 @@ import {
   type LibraryEngineParams,
 } from '@polo-ai/shared/agent/delegate/library/engine';
 import { isReservedSubAgentName } from '@polo-ai/shared/agent/delegate/library/builtin-agents';
+import { isPublishableSubAgentName } from '@polo-ai/shared/agent/delegate/library/normalize';
 import { formatSubAgentCatalog } from '@polo-ai/shared/agent/delegate/library/catalog';
 import {
+  BRAIN_LIBRARY_PROJECT_ID_PATTERN,
   deleteAgent,
   listAgents,
   saveDeposit,
@@ -100,13 +103,18 @@ export interface TrustedBrainLibraryScope {
  * 从会话不可变戳推导可信 scope（fail-closed）：accountId 与 productSpaceId
  * 都是非空字符串才可信（缺一 → null，调用方退化为只有内置）；workspaceId
  * 必须非空（两层读写都要）；有非空 projectId → 项目层（戳带 projectId），
- * 否则个人层（戳不带 projectId——两层戳口径不同）。
+ * 否则个人层（戳不带 projectId——两层戳口径不同）。E 审查收口（P2-1）：
+ * projectId 还要过 {@link BRAIN_LIBRARY_PROJECT_ID_PATTERN} 形状校验——
+ * 非法形状（会话戳被污染/旧数据）的项目会话视为**无项目层**（回落个人
+ * 层），不带 projectId 进 store：store 的路径守卫对非法 id 抛错，那会把
+ * 结算路径的每个沉淀候选都打成 save_failed diag、把回合 prep 打断，全是
+ * 调用方数据态不该有的噪声。
  */
 export function deriveTrustedBrainLibraryScope(input: BrainLibrarySessionScopeInput): TrustedBrainLibraryScope | null {
   if (typeof input.accountId !== 'string' || !input.accountId) return null;
   if (typeof input.productSpaceId !== 'string' || !input.productSpaceId) return null;
   if (typeof input.workspaceId !== 'string' || !input.workspaceId) return null;
-  if (typeof input.projectId === 'string' && input.projectId) {
+  if (typeof input.projectId === 'string' && input.projectId && BRAIN_LIBRARY_PROJECT_ID_PATTERN.test(input.projectId)) {
     return {
       layer: 'project',
       scope: {
@@ -135,9 +143,16 @@ export function deriveTrustedBrainLibraryScope(input: BrainLibrarySessionScopeIn
  * 引擎状态注册表：键 = 层 + (accountId, productSpaceId, workspaceId[,
  * projectId])。跨会话共享（触发器二的「窗口内 ≥3 会话」要靠同键不同会话
  * 的喂入累计），项目会话与非项目会话不共用一份（引擎文件头「给卡 E 接线
- * 者」）。进程内保存，不做 jsonl 重建。
+ * 者」）。进程内保存，不做 jsonl 重建。E 审查收口（P3）：闲置淘汰——长
+ * 生命周期主进程里每个访问过的 (账号, 空间, 工作区[, 项目]) 组合都会留一
+ * 份状态，按最后活跃时间超 {@link ENGINE_STATE_IDLE_EVICT_MS} 淘汰（内存
+ * 保护，非产品行为：丢的是 30 天观察窗口的累计，效果同跨重启从零——触发
+ * 变慢，不会误触发）。
  */
 const engineStates = new Map<string, BrainLibraryEngineState>();
+const engineStateLastActiveAt = new Map<string, number>();
+/** 引擎状态闲置淘汰线：24h 无喂入即弃（窗口 30 天 > 淘汰线，弃掉即窗口从头累计）。 */
+const ENGINE_STATE_IDLE_EVICT_MS = 24 * 60 * 60 * 1000;
 
 function libraryStateKey(trusted: TrustedBrainLibraryScope): string {
   return [
@@ -147,6 +162,16 @@ function libraryStateKey(trusted: TrustedBrainLibraryScope): string {
     trusted.scope.workspaceId,
     trusted.scope.projectId ?? '',
   ].join('\u0000');
+}
+
+/** 淘汰超时未活跃的引擎状态（每次取状态时顺手扫一遍；键数量 = 已见组合数，量小）。 */
+function evictIdleEngineStates(now: number): void {
+  for (const [key, lastActiveAt] of engineStateLastActiveAt) {
+    if (now - lastActiveAt >= ENGINE_STATE_IDLE_EVICT_MS) {
+      engineStates.delete(key);
+      engineStateLastActiveAt.delete(key);
+    }
+  }
 }
 
 /**
@@ -159,6 +184,8 @@ function engineStateFor(
   overrides?: Partial<LibraryEngineParams>,
 ): BrainLibraryEngineState {
   const key = libraryStateKey(trusted);
+  const now = Date.now();
+  evictIdleEngineStates(now);
   let state = engineStates.get(key);
   if (!state) {
     const params = resolveDelegateRuntimeParams();
@@ -171,6 +198,7 @@ function engineStateFor(
     });
     engineStates.set(key, state);
   }
+  engineStateLastActiveAt.set(key, now);
   return state;
 }
 
@@ -248,17 +276,24 @@ export function createBrainLibraryAgentsResolver(input: BrainLibrarySessionScope
  * 可信 + 沉淀列表非空才返回（其余 undefined——零字节，回合消息与从前完全
  * 相同）。字节预算显式传 resolveDelegateRuntimeParams().libraryCatalogMaxBytes
  * （生效值含环境覆盖；formatSubAgentCatalog 的缺省值是参数表默认，不吃覆盖）。
+ * E 审查收口（P2-1）：整体 try/catch——目录是展示性附加面，任何意外（坏
+ * 输入形状、盘错误）都只降级为 undefined（字节与无库时相同），绝不打断
+ * 回合 prep。
  */
 export function buildSubAgentCatalogForTurn(input: BrainLibrarySessionScopeInput & {
   depositEnabled: () => boolean;
 }): string | undefined {
-  if (!input.depositEnabled()) return undefined;
-  const trusted = deriveTrustedBrainLibraryScope(input);
-  if (!trusted) return undefined;
-  const agents = listReferenceableAgents(trusted, input.workspaceRoot ?? undefined);
-  if (agents.length === 0) return undefined;
-  const maxBytes = resolveDelegateRuntimeParams().libraryCatalogMaxBytes;
-  return formatSubAgentCatalog(agents, maxBytes) || undefined;
+  try {
+    if (!input.depositEnabled()) return undefined;
+    const trusted = deriveTrustedBrainLibraryScope(input);
+    if (!trusted) return undefined;
+    const agents = listReferenceableAgents(trusted, input.workspaceRoot ?? undefined);
+    if (agents.length === 0) return undefined;
+    const maxBytes = resolveDelegateRuntimeParams().libraryCatalogMaxBytes;
+    return formatSubAgentCatalog(agents, maxBytes) || undefined;
+  } catch {
+    return undefined; // 展示面降级：不抛进回合 prep
+  }
 }
 
 // ============================================================
@@ -285,11 +320,20 @@ function toRunObservation(entry: DelegateLogEntry): DelegateRunObservation {
 /**
  * 一条 diag 落脑库写失败（只有抛错才落；三态静默）。字段走
  * diag-log 的 EVENT_FIELDS 白名单（brain_library_write：count = 受影响
- * 条目数，errorSummary = 机器可读原因，字符串过 scrub）。
+ * 条目数，errorSummary = 机器可读原因）。E 审查收口（P2-2）：errorSummary
+ * 过 {@link pathlessDiagSummary}（先例 handlers/rpc/files.ts 的
+ * attachment_store_failed）——store 的抛错消息带完整文件路径（个人层是
+ * 哈希名，项目层路径含**用户自取的工作区/文件夹名**），反馈包不得携带；
+ * 含路径分隔符的 message 整体省略，只留 errno/syscall 机器词。
  */
-function writeBrainLibraryDiag(outcome: 'save_failed' | 'delete_failed', errorSummary: string, count = 1): void {
+function writeBrainLibraryDiag(
+  outcome: 'save_failed' | 'delete_failed' | 'observe_failed',
+  error: unknown,
+  count = 1,
+): void {
   try {
-    writeDiagEvent({ event: 'brain_library_write', outcome, count, errorSummary });
+    const message = error instanceof Error ? error.message : String(error);
+    writeDiagEvent({ event: 'brain_library_write', outcome, count, errorSummary: pathlessDiagSummary(message, error) });
   } catch {
     // diag 绝不反噬调用方（同 SessionManager 的 emitDiagEvent 姿态）。
   }
@@ -297,10 +341,13 @@ function writeBrainLibraryDiag(outcome: 'save_failed' | 'delete_failed', errorSu
 
 /**
  * 沉淀写（主线程省锁）：listAgents + evaluateDepositEligibility 先判——
- * 常见数据态（同键去重 / 同层重名 / 内置保留名）不进锁；墓碑列表只有
- * saveDeposit 锁内现值可见，预判放行的墓碑命中由锁内重判跳过（多一次锁
- * 读，正确性不受影响）。整段 try/catch：抛错只写 diag（条数/原因），绝
- * 不抛进回合；saveDeposit 返回 skipped 是数据态（含锁内墓碑/重判），静默。
+ * 常见数据态（同键去重 / 同层重名 / 内置保留名 / 不可发布名）不进锁；
+ * 墓碑列表只有 saveDeposit 锁内现值可见，预判放行的墓碑命中由锁内重判跳
+ * 过（多一次锁读，正确性不受影响）。E 审查收口（P3）：不可发布名预判
+ * （isPublishableSubAgentName，与 catalog 下发同一把尺）——saveDeposit 锁
+ * 内也会以 unpublishable-name 跳过，预判省掉这次锁读。整段 try/catch：抛
+ * 错只写 diag（条数/原因），绝不抛进回合；saveDeposit 返回 skipped 是数
+ * 据态（含锁内墓碑/重判），静默。
  */
 function writeDepositCandidate(
   candidate: BrainLibraryDepositCandidate,
@@ -314,6 +361,7 @@ function writeDepositCandidate(
       { agents: existing, dismissed: [] },
     );
     if (!eligibility.eligible) return; // 数据态：静默
+    if (!isPublishableSubAgentName(candidate.name)) return; // 数据态：锁内也会跳，预判省锁
     const outcome = saveDeposit({
       layer: trusted.layer,
       scope: trusted.scope,
@@ -325,7 +373,7 @@ function writeDepositCandidate(
     });
     if (outcome.status === 'skipped') return; // 锁内重判不过：数据态，静默
   } catch (error) {
-    writeBrainLibraryDiag('save_failed', error instanceof Error ? error.message : String(error));
+    writeBrainLibraryDiag('save_failed', error);
   }
 }
 
@@ -343,26 +391,34 @@ export interface ObserveDelegateSettlementInput extends BrainLibrarySessionScope
 
 /**
  * 结算观察入口（SessionManager appendLog 钩子调用）：开关关 / 无可信
- * scope 静默返回；已喂过的 delegateId 直接返回（observeDelegateRun 对 id
- * 不幂等）；引擎产出候选后离线只读静默（不写盘）、否则走沉淀写（try/catch
- * + diag）。绝不抛错——本函数在回合的结算路径上。
+ * scope 静默返回；不计数行（kind/status/correction/带 agent——引擎也会
+ * 拒，这里先挡）不进 Set 不喂引擎；已喂过的 delegateId 直接返回
+ * （observeDelegateRun 对 id 不幂等）。E 审查收口（P3）：Set 只记**可计
+ * 数**行——failed/cancelled 等行本来就计不进证据，记进 Set 只会让集合随
+ * 进程寿命无界增长（内存保护）；迟到 correction 关联行不可计数，天然被
+ * 挡在 Set 之前。引擎产出候选后离线只读静默（不写盘）、否则走沉淀写
+ * （try/catch + diag）。绝不抛错——本函数在回合的结算路径上；观察者自身
+ * 的意外落一条 observe_failed diag（先例 turn_runtime_hook_failed：毒化
+ * 的观察者是值得留痕的 bug，但绝不反噬被观察的路径）。
  */
 export function observeDelegateSettlement(input: ObserveDelegateSettlementInput): void {
   try {
     if (!input.depositEnabled()) return; // 开关关：静默（不喂不写不 diag）
     const trusted = deriveTrustedBrainLibraryScope(input);
     if (!trusted) return; // 无可信 scope：静默
-    if (observedDelegateIds.has(input.entry.delegateId)) return; // 每 id 只喂一次
-    observedDelegateIds.add(input.entry.delegateId);
+    const observation = toRunObservation(input.entry);
+    if (!isCountableDelegateRun(observation)) return; // 不计数行：不进 Set 不喂引擎
+    if (observedDelegateIds.has(observation.delegateId)) return; // 每 id 只喂一次
+    observedDelegateIds.add(observation.delegateId);
     const state = engineStateFor(trusted, input.engineParamsOverrides);
-    const candidate = observeDelegateRun(state, toRunObservation(input.entry));
+    const candidate = observeDelegateRun(state, observation);
     if (!candidate) return;
     if (isRuntimeOfflineReadOnly()) return; // 离线只读：静默（窗口内证据留在内存，不落盘）
     writeDepositCandidate(candidate, trusted, input.workspaceRoot ?? undefined);
   } catch (error) {
     // 兜底（引擎纯函数不抛，能到这里的是投影/注册表的意外）：结算路径绝
-    // 不能被脑库打断，也不算写失败（没到写路径）——静默。
-    void error;
+    // 不能被脑库打断——吞掉异常，只留一条 observe_failed diag 供事后排查。
+    writeBrainLibraryDiag('observe_failed', error);
   }
 }
 
@@ -393,7 +449,7 @@ export function deleteLibraryAgent(input: {
     const outcome = deleteAgent({ layer: input.layer, scope: input.scope, workspaceRoot: input.workspaceRoot, id: input.id });
     return outcome.status === 'deleted' ? { status: 'deleted' } : { status: 'not-found' };
   } catch (error) {
-    writeBrainLibraryDiag('delete_failed', error instanceof Error ? error.message : String(error));
+    writeBrainLibraryDiag('delete_failed', error);
     return { status: 'failed' };
   }
 }
@@ -408,5 +464,6 @@ export function deleteLibraryAgent(input: {
  */
 export function resetBrainLibraryServiceForTests(): void {
   engineStates.clear();
+  engineStateLastActiveAt.clear();
   observedDelegateIds.clear();
 }

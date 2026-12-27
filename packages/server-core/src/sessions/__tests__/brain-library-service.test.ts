@@ -14,16 +14,29 @@
  * - resolver 活读的排序/去重面：项目层在前、个人层在后、按名去重。
  * - observeDelegateRun 幂等：同一 delegateId 喂两次只计一次（含迟到
  *   correction 关联行同 id 被挡）；不同 id 正常累计到触发。
+ * - E 审查收口（P2-1）：projectId 非法形状视为无项目层（回落个人层）——
+ *   回合 prep 不失败（目录 undefined）、结算照常沉淀个人层、不再每候选落
+ *   save_failed diag；目录整体 try/catch（坏 workspaceRoot 形状 →
+ *   undefined 不抛）。
+ * - E 审查收口（P2-2/P3）：diag 脱路径（含路径的 store 抛错 → '[omitted]'）、
+ *   观察者自身异常落 observe_failed 一条（不抛进结算路径）。
  *
- * 结算观察喂引擎的接线本身（SessionManager appendLog 钩子 → observe）在
- * delegate-coordinator-agent.test.ts 的端到端用例覆盖（真协调器引用沉淀
- * 条目）。管理面 RPC 不在本卡（卡 F）。
+ * 「钩子位置与真实日志行投影」（SessionManager appendLog 钩子喂
+ * observeDelegateSettlement、真实 completeRun(completed) 触发沉淀 → 下一次
+ * dispatch 命中）在 delegate-coordinator-agent.test.ts 的端到端用例覆盖
+ * （真协调器 + 夹具 appendLog 接钩子）。管理面 RPC 在卡 F。
  */
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'bun:test';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { DelegateLogEntry } from '@polo-ai/shared/agent/delegate/log';
+import {
+  disableDiagLog,
+  enableDiagLog,
+  onDiagEvent,
+  resetDiagCoalesceStateForTests,
+} from '@polo-ai/shared/diagnostics/diag-log';
 
 /**
  * 环境闭包（同 brain-library-store.test.ts 纪律）：store 按**调用时**的
@@ -367,5 +380,130 @@ describe('observeDelegateRun 幂等（结算观察喂引擎）', () => {
     expect(stored).toHaveLength(1);
     expect(stored[0]!.evidence!.trigger).toBe('repeat');
     expect(stored[0]!.evidence!.sessionCount).toBe(2);
+  });
+});
+
+// ============================================================
+// E 审查收口（P2-1 / P2-2 / P3）：projectId 形状校验、目录兜异常、
+// diag 脱路径与 observe_failed、Set 只记可计数行
+// ============================================================
+
+describe('E 审查收口：projectId 形状校验与 diag 姿态', () => {
+  let diagRecords: Array<Record<string, unknown>>;
+  let offDiag: (() => void) | undefined;
+
+  beforeAll(() => {
+    // diag 写入器默认 inert；这里在沙箱目录开启并用 onDiagEvent 捕获
+    // （afterAll 关掉，同进程的其他文件回到默认关态）。
+    enableDiagLog({ filePath: join(sandboxConfigDir, 'logs', 'diag.log') });
+  });
+
+  afterAll(() => {
+    disableDiagLog();
+  });
+
+  beforeEach(() => {
+    resetDiagCoalesceStateForTests();
+    diagRecords = [];
+    offDiag = onDiagEvent(record => diagRecords.push(record as unknown as Record<string, unknown>));
+  });
+
+  function brainWrites(): Array<Record<string, unknown>> {
+    return diagRecords.filter(record => record.event === 'brain_library_write');
+  }
+
+  afterEach(() => {
+    offDiag?.();
+  });
+
+  it('P2-1：projectId 非法形状视为无项目层（回落个人层）——prep 不失败、结算不落 save_failed', () => {
+    const badProjectId = '../../etc/passwd';
+    const input = sessionInput({ projectId: badProjectId });
+    const personalScope = { accountId: ACCOUNT, productSpaceId: SPACE, workspaceId: input.workspaceId };
+    // 可信 scope：项目层不成立，回落个人层（戳不带 projectId）。
+    const trusted = deriveTrustedBrainLibraryScope(input);
+    expect(trusted?.layer).toBe('personal');
+    expect(trusted?.scope).toEqual({ accountId: ACCOUNT, productSpaceId: SPACE, workspaceId: input.workspaceId });
+    // 回合 prep 不失败（无沉淀 → undefined，不抛 store 的路径守卫错）。
+    expect(buildSubAgentCatalogForTurn({ ...input, depositEnabled: DEPOSIT_ON })).toBeUndefined();
+    // 结算照常沉淀个人层；项目层文件不存在；diag 无 save_failed（修复前
+    // store 路径守卫会对每个候选抛错 → 每候选一条 save_failed）。
+    observeDelegateSettlement({
+      ...input,
+      entry: completedEntry(),
+      depositEnabled: DEPOSIT_ON,
+      engineParamsOverrides: TRIGGER_NOW,
+    });
+    expect(listAgents('personal', personalScope)).toHaveLength(1);
+    // 沉淀后回合 prep 照常经个人层出目录（非法 projectId 不挡读路径）。
+    expect(buildSubAgentCatalogForTurn({ ...input, depositEnabled: DEPOSIT_ON })).toContain('核对引用');
+    expect(brainWrites()).toEqual([]);
+  });
+
+  it('P2-1：目录整体 try/catch——坏 workspaceRoot 形状降级 undefined，不抛进回合 prep', () => {
+    const projectId = freshProjectId();
+    const input = sessionInput({ projectId });
+    observeDelegateSettlement({
+      ...input,
+      entry: completedEntry(),
+      depositEnabled: DEPOSIT_ON,
+      engineParamsOverrides: TRIGGER_NOW,
+    });
+    // 合法 root：目录正常产出。
+    const catalog = buildSubAgentCatalogForTurn({ ...input, depositEnabled: DEPOSIT_ON });
+    expect(catalog).toContain('<sub_agents>');
+    // 坏形状 root：项目层读在 store 抛错 → 目录降级 undefined（不抛）。
+    expect(buildSubAgentCatalogForTurn({
+      ...input,
+      workspaceRoot: 123 as unknown as string,
+      depositEnabled: DEPOSIT_ON,
+    })).toBeUndefined();
+    expect(brainWrites()).toEqual([]); // 展示面降级不是写失败
+  });
+
+  it('P2-2：diag 脱路径——store 抛错（message 含文件路径）→ errorSummary = [omitted]', () => {
+    const input = sessionInput();
+    const personalScope = { accountId: ACCOUNT, productSpaceId: SPACE, workspaceId: input.workspaceId };
+    // 预置一个不可用档（v=2）：saveDeposit 锁内抛错，message 带完整文件
+    // 路径（个人层是哈希名，项目层会带用户自取的文件夹名——都不得上传）。
+    const filePath = personalLibraryFilePath(personalScope);
+    mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
+    writeFileSync(filePath, JSON.stringify({
+      v: 2, layer: 'personal', scope: personalScope, revision: 0, updatedAt: 0, agents: [], dismissed: [],
+    }));
+    observeDelegateSettlement({
+      ...input,
+      entry: completedEntry(),
+      depositEnabled: DEPOSIT_ON,
+      engineParamsOverrides: TRIGGER_NOW,
+    });
+    const failures = brainWrites().filter(record => record.outcome === 'save_failed');
+    expect(failures).toHaveLength(1);
+    expect(failures[0]!.errorSummary).toBe('[omitted]');
+  });
+
+  it('P3：观察者自身异常落 observe_failed 一条 diag，不抛进结算路径', () => {
+    const input = sessionInput();
+    expect(() => observeDelegateSettlement({
+      ...input,
+      entry: null as unknown as DelegateLogEntry,
+      depositEnabled: DEPOSIT_ON,
+    })).not.toThrow();
+    const observeFailures = brainWrites().filter(record => record.outcome === 'observe_failed');
+    expect(observeFailures).toHaveLength(1);
+    // 没到写路径：无 save_failed。
+    expect(brainWrites().some(record => record.outcome === 'save_failed')).toBe(false);
+  });
+
+  it('P3：不计数行不占 Set——同 id 的后续可计数行照常喂引擎', () => {
+    const input = sessionInput();
+    const personalScope = { accountId: ACCOUNT, productSpaceId: SPACE, workspaceId: input.workspaceId };
+    const base = { ...input, depositEnabled: DEPOSIT_ON, engineParamsOverrides: TRIGGER_NOW };
+    observeDelegateSettlement({ ...base, entry: completedEntry({ delegateId: 'p3-set-1', status: 'failed' }) });
+    expect(listAgents('personal', personalScope)).toHaveLength(0);
+    // 同 id 的 completed 行照常计数沉淀（failed 行本来计不进证据，不该占
+    // Set——内存保护：Set 只随可计数行增长）。
+    observeDelegateSettlement({ ...base, entry: completedEntry({ delegateId: 'p3-set-1' }) });
+    expect(listAgents('personal', personalScope)).toHaveLength(1);
   });
 });

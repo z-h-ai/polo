@@ -241,13 +241,14 @@ interface BatchTracking {
 
 /**
  * POO-556 卡 B 审查收尾（P2-2）：resolver 返回条目的逐条形状校验。
- * resolver 是注入依赖（卡 E 接真库后是磁盘 IO 的产物），返回值不可信：
- * 只有完整定义形状（id/name/capability/tier/brief 为 string、capability
- * ∈ read/write/bash、layer ∈ 三层）的条目才可进解析与可用名清单，坏条目
- * 一律丢弃——宁可少一条，不可让坏形状进 dispatch（reviewer 实测：
- * [null] 在取名处抛错、capability:'exec' 照常起跑、brief undefined 字面
- * 量进提示词，都必须在这里挡住）。capability 仍过一遍
- * normalizeDelegateCapability（定义路径缺失的归一化在装配处补上）。
+ * resolver 是注入依赖（卡 E 起是 brain-library-service 对两层库文件的
+ * 活读闭包，磁盘 IO 产物），返回值不可信：只有完整定义形状
+ * （id/name/capability/tier/brief 为 string、capability ∈ read/write/bash、
+ * layer ∈ 三层）的条目才可进解析与可用名清单，坏条目一律丢弃——宁可少一
+ * 条，不可让坏形状进 dispatch（reviewer 实测：[null] 在取名处抛错、
+ * capability:'exec' 照常起跑、brief undefined 字面量进提示词，都必须在
+ * 这里挡住）。capability 仍过一遍 normalizeDelegateCapability（定义路径
+ * 缺失的归一化在装配处补上）。
  */
 function isShapedLibraryAgent(def: unknown): def is SubAgentDefinition {
   if (def === null || typeof def !== 'object' || Array.isArray(def)) return false;

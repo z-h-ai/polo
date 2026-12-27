@@ -624,10 +624,12 @@ describe('不引用时字节相同（卡 B：完全兼容）', () => {
 
 /**
  * 卡 E 的端到端最小闭环：listLibraryAgents 不再是测试桩，而是
- * brain-library-service 的活的读 resolver（背后是真两层文件 store），
- * 沉淀走 SessionManager appendLog 钩子的同款入口 observeDelegateSettlement。
+ * brain-library-service 的活的读 resolver（背后是真两层文件 store）。
  * 覆盖：沉淀前未知名拒（清单只内置）→ 沉淀落盘 → **同一个协调器实例**
- * （不重建）下一次 dispatch 命中新条目（活读契约）。
+ * （不重建）下一次 dispatch 命中新条目（活读契约）。沉淀的两条来路都有：
+ * 首个用例直呼 observeDelegateSettlement（入口语义），收口用例把夹具
+ * appendLog 接成 SessionManager 的真实钩子（completeRun(completed) 的真实
+ * 日志行投影触发沉淀）。
  *
  * 环境闭包（同 brain-library-store.test.ts 纪律）：store 按调用时的
  * POLO_AI_CONFIG_DIR 解析个人层目录；泳道 sweep 以 --isolate 逐文件进程
@@ -735,5 +737,56 @@ describe('resolver 活读接线（卡 E：SessionManager 注入真库）', () =>
     }
     expect(h.runIds.length).toBe(0);
     expect(h.logs.length).toBe(0);
+  });
+
+  // E 审查收口：上面的用例把入口当测试桩手工调；这里把**夹具 appendLog**
+  // 接到 observeDelegateSettlement——沉淀由真实 completeRun(completed) 的
+  // 结算钩子触发，喂进引擎的是协调器落盘的真实 DelegateLogEntry（投影：
+  // tierResolved/capability/无 agent），补上「钩子位置 + 真实日志行投影」
+  // 两层覆盖。
+  it('真实结算钩子触发沉淀：completeRun(completed) → appendLog 钩子 → 下一次 dispatch 命中', async () => {
+    const h = makeHarness();
+    h.deps.listLibraryAgents = createBrainLibraryAgentsResolver({
+      ...SESSION_SCOPE,
+      depositEnabled: () => true,
+    });
+    // SessionManager appendLog 钩子的同款接线：落盘后喂结算观察（引擎门槛
+    // 收紧到 1——第一件 completed 即触发；个人层——非项目会话）。
+    const wiredAppendLog = h.deps.appendLog;
+    h.deps.appendLog = (entry) => {
+      wiredAppendLog(entry);
+      observeDelegateSettlement({
+        ...SESSION_SCOPE,
+        entry,
+        depositEnabled: () => true,
+        engineParamsOverrides: { batchMinCompleted: 1 },
+      });
+    };
+    const coordinator = createDelegateCoordinator(h.deps);
+
+    // 1) 无具名引用的普通 delegate（tier 显式给，契约要求）：completed 结
+    //    算 → 钩子喂引擎（真实日志行：kind/status/tierResolved/capability/
+    //    无 agent）→ batch 触发 → 沉淀落盘。全程无手工 observe 调用。
+    const run = coordinator.dispatch({ title: '核对引用', task: 'check citations', tier: 'runner' }, CTX);
+    await waitRunIds(h);
+    expect(h.runIds.length).toBe(1);
+    h.completeRun(h.runIds[0]!, { status: 'completed', text: '{"conclusion":"ok"}' });
+    expect((await run).ok).toBe(true);
+    expect(h.logs[0]!.status).toBe('completed');
+    expect(h.logs[0]!.agent).toBeUndefined();
+    expect(h.logs[0]!.tierResolved).toBe('runner');
+    expect(h.logs[0]!.capability).toBe('read');
+
+    // 2) 不重建协调器：下一次具名引用直接命中钩子沉淀出的条目（活的读）。
+    const p = coordinator.dispatch({ ...baseInput, agent: '核对引用' }, CTX);
+    await waitRunIds(h);
+    expect(h.runIds.length).toBe(2);
+    expect(h.requests[1]!.tier).toBe('runner');
+    expect(h.requests[1]!.capability).toBe('read');
+    h.completeRun(h.runIds[1]!, { status: 'completed', text: '{"conclusion":"ok"}' });
+    const result = await p;
+    expect(result.ok).toBe(true);
+    expect(h.logs[1]!.agent).toBe('核对引用');
+    expect(h.logs[1]!.agentLayer).toBe('personal');
   });
 });

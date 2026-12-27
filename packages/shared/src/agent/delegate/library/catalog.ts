@@ -10,10 +10,11 @@
  * normalize.ts）才入目录：清洗会改写或含保留序列的名字整条跳过；排序
  * 后跨层同名只保留首个（与协调器按名解析的优先级一致）。
  *
- * 本模块只管格式化与确定性；谁在什么时候把哪份定义数组传进来（Session
- * Manager 接线）是卡 E 的事。capability→徽标文案映射是导出纯函数，
- * 管理面界面（卡 G）复用同一映射——但徽标只到工具面粒度，任何 tier /
- * 型号 / 费用文案都不得出现在脑库相关界面上（Plan §3 管理面约束）。
+ * 本模块只管格式化与确定性；调用方是卡 E 的接线（SessionManager 每回合经
+ * buildSubAgentCatalogForTurn 现读两层库文件后传入）。capability→徽标文
+ * 案映射是导出纯函数，管理面界面（卡 G）复用同一映射——但徽标只到工具
+ * 面粒度，任何 tier / 型号 / 费用文案都不得出现在脑库相关界面上（Plan §3
+ * 管理面约束）。
  */
 
 import { type DelegateCapability } from '../contract.ts';
