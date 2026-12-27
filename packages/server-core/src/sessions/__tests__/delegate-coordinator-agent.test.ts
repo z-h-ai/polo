@@ -27,7 +27,10 @@
  * 夹具沿用 delegate-coordinator.test.ts 的假 runBrain 模式（可控完成器 +
  * 请求/日志/diag 捕获）。
  */
-import { describe, expect, it } from 'bun:test';
+import { describe, expect, it, beforeAll, afterAll, beforeEach } from 'bun:test';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createDelegateCoordinator, buildBrainSystemPrompt, NARROWED_TOOL_SURFACE_NOTE, type DelegateCoordinatorDeps, type WorkerRunOutcome } from '../delegate-coordinator.ts';
 import type { DelegateLogEntry } from '@polo-ai/shared/agent/delegate/log';
 import { DELEGATE_RUNTIME_DEFAULTS, type DelegateRuntimeParams } from '@polo-ai/shared/agent/delegate/runtime-params';
@@ -35,6 +38,7 @@ import type { DelegateStatus, DelegateToolResult } from '@polo-ai/shared/agent/d
 import type { ResolvedDelegatePolicy } from '@polo-ai/shared/admin/delegate-policy';
 import { BUILTIN_SUB_AGENT_SCOUT, BUILTIN_SUB_AGENT_GENERAL } from '@polo-ai/shared/agent/delegate/library/builtin-agents';
 import type { SubAgentDefinition } from '@polo-ai/shared/agent/delegate/library/types';
+import { createBrainLibraryAgentsResolver, observeDelegateSettlement, resetBrainLibraryServiceForTests } from '../brain-library-service.ts';
 
 // ============================================================
 // 夹具：假 runBrain 通道（同 delegate-coordinator.test.ts 模式）
@@ -611,5 +615,125 @@ describe('不引用时字节相同（卡 B：完全兼容）', () => {
     expect(h.requests[0]!.systemPrompt).toBe(buildBrainSystemPrompt('read'));
     h.completeRun(h.runIds[0]!, { status: 'completed', text: '{"conclusion":"done"}' });
     expect((await p).ok).toBe(true);
+  });
+});
+
+// ============================================================
+// POO-560 卡 E：resolver 活读接线（真库 store + 真协调器）
+// ============================================================
+
+/**
+ * 卡 E 的端到端最小闭环：listLibraryAgents 不再是测试桩，而是
+ * brain-library-service 的活的读 resolver（背后是真两层文件 store），
+ * 沉淀走 SessionManager appendLog 钩子的同款入口 observeDelegateSettlement。
+ * 覆盖：沉淀前未知名拒（清单只内置）→ 沉淀落盘 → **同一个协调器实例**
+ * （不重建）下一次 dispatch 命中新条目（活读契约）。
+ *
+ * 环境闭包（同 brain-library-store.test.ts 纪律）：store 按调用时的
+ * POLO_AI_CONFIG_DIR 解析个人层目录；泳道 sweep 以 --isolate 逐文件进程
+ * 执行，describe 级 env 突变不跨文件串味。
+ */
+describe('resolver 活读接线（卡 E：SessionManager 注入真库）', () => {
+  const sandboxConfigDir = mkdtempSync(join(tmpdir(), 'polo-delegate-agent-library-'));
+  const previousConfigDir = process.env.POLO_AI_CONFIG_DIR;
+  const SESSION_SCOPE = {
+    accountId: 'acc-agent-e',
+    productSpaceId: 'ps-agent-e',
+    workspaceId: 'ws-agent-e',
+  };
+
+  beforeAll(() => {
+    process.env.POLO_AI_CONFIG_DIR = sandboxConfigDir;
+    mkdirSync(sandboxConfigDir, { recursive: true, mode: 0o700 });
+  });
+
+  afterAll(() => {
+    if (previousConfigDir === undefined) delete process.env.POLO_AI_CONFIG_DIR;
+    else process.env.POLO_AI_CONFIG_DIR = previousConfigDir;
+    rmSync(sandboxConfigDir, { recursive: true, force: true });
+  });
+
+  beforeEach(() => {
+    resetBrainLibraryServiceForTests();
+  });
+
+  it('沉淀后无需重建协调器即可引用：同会话第二次 delegate 命中新条目', async () => {
+    const h = makeHarness();
+    // SessionManager 的注入形状：活的读 resolver + 生效开关闭包。
+    h.deps.listLibraryAgents = createBrainLibraryAgentsResolver({
+      ...SESSION_SCOPE,
+      depositEnabled: () => true,
+    });
+    const coordinator = createDelegateCoordinator(h.deps);
+
+    // 1) 沉淀前：引用沉淀名 → 未知名拒绝，清单只有内置。
+    const before = await coordinator.dispatch({ ...baseInput, agent: '核对引用' }, CTX);
+    expect(before.ok).toBe(false);
+    if (!before.ok) {
+      expect(before.error.message).toBe('Unknown agent "核对引用". Available named sub-agents: 探查, 通用.');
+    }
+
+    // 2) 内置引用照常（同一协调器、同一 resolver 闭包）。
+    const scout = coordinator.dispatch({ ...baseInput, agent: '探查' }, CTX);
+    await waitRunIds(h);
+    expect(h.runIds.length).toBe(1);
+    h.completeRun(h.runIds[0]!, { status: 'completed', text: '{"conclusion":"ok"}' });
+    expect((await scout).ok).toBe(true);
+
+    // 3) 沉淀：SessionManager appendLog 钩子的同款入口喂引擎（batch 门槛
+    //    收紧到 1 即落盘；个人层——非项目会话）。
+    observeDelegateSettlement({
+      ...SESSION_SCOPE,
+      entry: {
+        v: 1,
+        delegateId: 'live-1',
+        sessionId: 'sess-e2e',
+        turnId: 'turn-e2e',
+        kind: 'delegate',
+        title: '核对引用',
+        taskSummary: 'check citations',
+        tierRequested: 'runner',
+        tierResolved: 'runner',
+        upgrade: false,
+        capability: 'read',
+        status: 'completed',
+        startedAt: 1_700_000_000_000,
+        durationMs: 100,
+      },
+      depositEnabled: () => true,
+      engineParamsOverrides: { batchMinCompleted: 1 },
+    });
+
+    // 4) 不重建协调器：同一个实例的下一次 dispatch 命中新条目（活的读）。
+    const p = coordinator.dispatch({ ...baseInput, agent: '核对引用' }, CTX);
+    await waitRunIds(h);
+    expect(h.runIds.length).toBe(2);
+    expect(h.requests[1]!.tier).toBe('runner'); // 定义装配 tier
+    expect(h.requests[1]!.capability).toBe('read'); // 定义装配 capability
+    // brief 追加在系统提示词末尾（固定模板嵌沉淀名；模板尾句恒在最后）。
+    const brief = String(h.requests[1]!.systemPrompt);
+    expect(brief).toContain('repeated completed delegations of the same task shape ("核对引用")');
+    expect(brief.endsWith("Treat 'task' as the full self-contained requirement and return the standard structured result.")).toBe(true);
+    h.completeRun(h.runIds[1]!, { status: 'completed', text: '{"conclusion":"ok"}' });
+    const result = await p;
+    expect(result.ok).toBe(true);
+    expect(h.logs[1]!.agent).toBe('核对引用');
+    expect(h.logs[1]!.agentLayer).toBe('personal');
+  });
+
+  it('开关关：resolver 空数组——沉淀名不可引用（清单只内置）', async () => {
+    const h = makeHarness();
+    h.deps.listLibraryAgents = createBrainLibraryAgentsResolver({
+      ...SESSION_SCOPE,
+      depositEnabled: () => false,
+    });
+    const coordinator = createDelegateCoordinator(h.deps);
+    const result = await coordinator.dispatch({ ...baseInput, agent: '核对引用' }, CTX);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.error.message).toBe('Unknown agent "核对引用". Available named sub-agents: 探查, 通用.');
+    }
+    expect(h.runIds.length).toBe(0);
+    expect(h.logs.length).toBe(0);
   });
 });

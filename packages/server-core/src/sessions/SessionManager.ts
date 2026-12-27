@@ -15,6 +15,8 @@ import { DELEGATE_RETURN_SUMMARY_CHARS, DELEGATE_TASK_SUMMARY_CHARS, recordDeleg
 import type { ResolvedDelegatePolicy } from '../../../shared/src/admin/delegate-policy'
 import { getAdminDelegatePolicy } from '@polo-ai/shared/config'
 import { createDelegateCoordinator, type DelegateCoordinator } from './delegate-coordinator'
+// POO-560 脑库卡 E：主进程接线（活的读 resolver / 结算观察 / 每回合目录）。
+import { buildSubAgentCatalogForTurn, createBrainLibraryAgentsResolver, observeDelegateSettlement } from './brain-library-service'
 // POO-534 出场② 的编排（pre-deliver-check.ts）。
 import {
   buildPreDeliverCheckPrompt,
@@ -5411,6 +5413,20 @@ export class SessionManager implements ISessionManager {
         // RC-02: feed the in-process feedback ring (the support package's
         // delegate-records attachment reads it without scanning session dirs).
         recordDelegateLogEntryForFeedback(entry)
+        // POO-560 卡 E：每个 delegate 出口恰好一次的这条终态记录喂脑库沉淀
+        // 引擎（按写入目标的引擎状态累计证据；触发后写前预判 + saveDeposit
+        // 整段 try/catch——三态静默、失败只 diag，绝不抛进结算路径）。observe
+        // 对 delegateId 幂等（进程内 Set），迟到的 correction 关联行同 id
+        // 天然被挡。
+        observeDelegateSettlement({
+          entry,
+          accountId: managed.accountId,
+          productSpaceId: managed.productSpaceId,
+          projectId: managed.projectId,
+          workspaceId: managed.workspace.id,
+          workspaceRoot: managed.workspace.rootPath,
+          depositEnabled: () => getAdminDelegatePolicy()?.brainLibrary?.deposit === true,
+        })
       },
       emitDiagEvent: (fields) => {
         // delegate_run diag event: counts and machine codes only (never task
@@ -5424,6 +5440,19 @@ export class SessionManager implements ISessionManager {
           })
         } catch { /* diag must never break the turn */ }
       },
+      // POO-560 卡 E：脑库具名引用的活的读 resolver（缺省依赖恒空数组＝只
+      // 有内置可引用——卡 B 的缺省行为保留给不接库的调用方）。闭包每次调
+      // 用现读两层库文件（store 有 (路径,mtime,size) 读缓存）并现查生效开
+      // 关：沉淀落盘/开关翻转后无需重建协调器。开关门控、可信 scope 推导
+      // 与保留名/同名去重自过滤都在 resolver 内（见 brain-library-service）。
+      listLibraryAgents: createBrainLibraryAgentsResolver({
+        accountId: managed.accountId,
+        productSpaceId: managed.productSpaceId,
+        projectId: managed.projectId,
+        workspaceId: managed.workspace.id,
+        workspaceRoot: managed.workspace.rootPath,
+        depositEnabled: () => getAdminDelegatePolicy()?.brainLibrary?.deposit === true,
+      }),
     })
     this.delegateCoordinators.set(managed.id, coordinator)
     // 审查高 10：主进程为每轮生成批次标识（X-Polo-Delegate-Batch 的键，
@@ -15913,6 +15942,11 @@ export class SessionManager implements ISessionManager {
     // releases its owned execution instead of leaving isProcessing=true
     // with a live registry record. (Chat-loop errors keep their historical
     // handling in the inner handler below.)
+    // POO-560 卡 E：本回合的脑库目录（per-turn 块在下方 prep try 内赋值，
+    // chat try 内的 chatOptions 组装消费——声明必须在外层函数作用域，横跨
+    // 两个 try 块）。开关开+可信 scope+沉淀非空才有值；其余 undefined——
+    // 零字节，消息与从前完全相同。
+    let turnSubAgentCatalog: string | undefined
     try {
 
     const workspaceRootPath = managed.workspace.rootPath
@@ -16115,11 +16149,22 @@ export class SessionManager implements ISessionManager {
       if (agent.allowDelegate !== allowDelegateNow) {
         agent.allowDelegate = allowDelegateNow
       }
+      // POO-560 卡 E：本回合的脑库目录（声明在外层函数作用域，见 prep try
+      // 之前的注释）。挂在 delegate 已装甲的本回合：没装甲的回合没有
+      // delegate 工具，目录无从引用。
       if (allowDelegateNow) {
         const delegateCoordinator = this.ensureDelegateCoordinator(managed, agent)
         // POO-553：花费闸已撤——每回合开始只剩回合级状态复位（失效标记与
         // 批次图景）；活读注入保留为签名兼容。
         delegateCoordinator.resetTurnBudget(() => managed.tokenUsage?.totalTokens ?? 0)
+        turnSubAgentCatalog = buildSubAgentCatalogForTurn({
+          accountId: managed.accountId,
+          productSpaceId: managed.productSpaceId,
+          projectId: managed.projectId,
+          workspaceId: managed.workspace.id,
+          workspaceRoot: managed.workspace.rootPath,
+          depositEnabled: () => getAdminDelegatePolicy()?.brainLibrary?.deposit === true,
+        })
       }
       // POO-358 (POL-379 rule 17): the WRITE visibility gate rides the shared
       // per-project capability probe (60s cache; failure answers WRITABLE —
@@ -16480,13 +16525,17 @@ export class SessionManager implements ISessionManager {
       const hasSkillOptions = (satisfiedSkillSlugs && satisfiedSkillSlugs.length > 0)
         || (unavailableSkillSlugs && unavailableSkillSlugs.length > 0)
         || Boolean(invokedSkillsContext)
+      // POO-560 卡 E：脑库目录作为独立 chat 选项（base-agent 拼在消息尾部
+      // 最后一个 part；空/缺省加零字节）。只在目录非空时进 options——键缺
+      // 席与改前（无沉淀）字节相同。
       const chatOptions =
-        hasSkillOptions || planTurnPrompt
+        hasSkillOptions || planTurnPrompt || turnSubAgentCatalog
           ? {
               ...(satisfiedSkillSlugs && satisfiedSkillSlugs.length > 0 ? { satisfiedSkillSlugs } : {}),
               ...(unavailableSkillSlugs && unavailableSkillSlugs.length > 0 ? { unavailableSkillSlugs } : {}),
               ...(invokedSkillsContext ? { invokedSkillsContext } : {}),
               ...(planTurnPrompt ? { planTurn: planTurnPrompt } : {}),
+              ...(turnSubAgentCatalog ? { subAgentCatalog: turnSubAgentCatalog } : {}),
             }
           : undefined
       const chatIterator = agent.chat(

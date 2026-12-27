@@ -245,6 +245,12 @@ const EVENT_FIELDS = {
   // 'unparseable' | 'timeout' | 'cancelled' | 'no_agent' | 'error' — counts
   // and machine codes only (details live in delegate-log.jsonl).
   pre_deliver_verify: ['ok', 'outcome', 'durationMs', 'errorSummary'],
+  // POO-560 脑库卡 E：沉淀/删除写失败（只有 store 写抛错才落一条；开关关
+  // /无可信 scope/离线只读三态静默不落）。`outcome` 是闭合词表：
+  // 'save_failed' | 'delete_failed'；count = 受影响条目数（当前恒 1——一次
+  // 包装调用至多一条），errorSummary = 机器可读原因（过 scrub）。任务文本
+  // 与条目内容不落（细节在会话/工作区的库文件）。
+  brain_library_write: ['outcome', 'count', 'errorSummary'],
 } as const;
 
 /**

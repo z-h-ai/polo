@@ -1,0 +1,371 @@
+/**
+ * POO-560 脑库卡 E — 主进程接线（brain-library-service）测试
+ *
+ * 覆盖派发卡测试清单：
+ * - scope fail-closed 写：缺 accountId / productSpaceId 不写（目录只含
+ *   内置——resolver 返回空、目录 undefined）；开关关不写；项目会话写项目
+ *   层、非项目写个人层（POLO_AI_CONFIG_DIR 临时目录 + 临时工作区根）。
+ * - 往返同源：会话写入（workspaceId = managed.workspace.id 口径）后用同
+ *   一 scope 三元组经 store / resolver 读到（卡 E 头号风险「scope 键两头
+ *   不同源」的闭合测试）。
+ * - 目录：沉淀后 buildSubAgentCatalogForTurn 带 <sub_agents> 且含沉淀名
+ *   （可解析名——catalog 印名与协调器解析同名的跨卡契约由卡 D 测试钉）；
+ *   无沉淀时 undefined（chatOptions 不带键，字节与改前相同）。
+ * - resolver 活读的排序/去重面：项目层在前、个人层在后、按名去重。
+ * - observeDelegateRun 幂等：同一 delegateId 喂两次只计一次（含迟到
+ *   correction 关联行同 id 被挡）；不同 id 正常累计到触发。
+ *
+ * 结算观察喂引擎的接线本身（SessionManager appendLog 钩子 → observe）在
+ * delegate-coordinator-agent.test.ts 的端到端用例覆盖（真协调器引用沉淀
+ * 条目）。管理面 RPC 不在本卡（卡 F）。
+ */
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'bun:test';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { DelegateLogEntry } from '@polo-ai/shared/agent/delegate/log';
+
+/**
+ * 环境闭包（同 brain-library-store.test.ts 纪律）：store 按**调用时**的
+ * POLO_AI_CONFIG_DIR 解析个人层目录；泳道 sweep 以 --isolate 逐文件进程
+ * 执行，模块顶部的 env 突变不跨文件串味。
+ */
+const sandboxConfigDir = mkdtempSync(join(tmpdir(), 'polo-brain-library-service-'));
+const sandboxWorkspaceRoot = mkdtempSync(join(tmpdir(), 'polo-brain-library-service-ws-'));
+const previousConfigDir = process.env.POLO_AI_CONFIG_DIR;
+process.env.POLO_AI_CONFIG_DIR = sandboxConfigDir;
+
+const {
+  buildSubAgentCatalogForTurn,
+  createBrainLibraryAgentsResolver,
+  deriveTrustedBrainLibraryScope,
+  observeDelegateSettlement,
+  resetBrainLibraryServiceForTests,
+} = await import('../brain-library-service.ts');
+const { listAgents, personalLibraryFilePath, projectLibraryFilePath } = await import('@polo-ai/shared/agent/delegate/library/store.ts');
+
+const ACCOUNT = 'acc-e-1';
+const SPACE = 'ps-e-1';
+const PRJ_ID = 'prj_223e4567-e89b-12d3-a456-426614174000';
+
+beforeAll(() => {
+  mkdirSync(sandboxConfigDir, { recursive: true, mode: 0o700 });
+});
+
+afterAll(() => {
+  if (previousConfigDir === undefined) delete process.env.POLO_AI_CONFIG_DIR;
+  else process.env.POLO_AI_CONFIG_DIR = previousConfigDir;
+  rmSync(sandboxConfigDir, { recursive: true, force: true });
+  rmSync(sandboxWorkspaceRoot, { recursive: true, force: true });
+});
+
+beforeEach(() => {
+  resetBrainLibraryServiceForTests();
+});
+
+/**
+ * 每用例独立的 scope：沙箱目录在文件级只建一次，而 store 文件按 scope 三
+ * 元组哈希落盘、跨用例持久（服务注册表 reset 不清盘上数据）——每用例拿
+ * 新 workspaceId / projectId，读写互不串味。
+ */
+let scopeSeq = 0;
+function freshWorkspaceId(): string {
+  return `ws-e-${++scopeSeq}`;
+}
+function freshProjectId(): string {
+  const hex = (++scopeSeq).toString(16).padStart(8, '0');
+  return `prj_${hex}-e89b-12d3-a456-426614174000`;
+}
+
+/** 会话 scope 输入（个人层；项目会话补 projectId + workspaceRoot）。 */
+function sessionInput(overrides: Record<string, unknown> = {}) {
+  return {
+    accountId: ACCOUNT,
+    productSpaceId: SPACE,
+    workspaceId: freshWorkspaceId(),
+    workspaceRoot: sandboxWorkspaceRoot,
+    ...overrides,
+  };
+}
+
+const DEPOSIT_ON = () => true;
+const DEPOSIT_OFF = () => false;
+
+/** 一条可计数的 delegate 终态记录（completed、无 agent、带 turnId）。 */
+function completedEntry(overrides: Record<string, unknown> = {}): DelegateLogEntry {
+  return {
+    v: 1,
+    delegateId: 'd-1',
+    sessionId: 'sess-e-1',
+    turnId: 'turn-e-1',
+    kind: 'delegate',
+    title: '核对引用',
+    taskSummary: 'check citations',
+    tierRequested: 'runner',
+    tierResolved: 'runner',
+    upgrade: false,
+    capability: 'read',
+    status: 'completed',
+    startedAt: 1_700_000_000_000,
+    durationMs: 100,
+    ...overrides,
+  } as DelegateLogEntry;
+}
+
+/** batchMinCompleted=1：第一件 completed 即触发 batch 沉淀（其余门槛取默认）。 */
+const TRIGGER_NOW = { batchMinCompleted: 1 };
+
+describe('可信 scope 推导（fail-closed）', () => {
+  it('缺 accountId / productSpaceId → null；缺 workspaceId → null', () => {
+    expect(deriveTrustedBrainLibraryScope(sessionInput({ accountId: undefined }))).toBeNull();
+    expect(deriveTrustedBrainLibraryScope(sessionInput({ accountId: '' }))).toBeNull();
+    expect(deriveTrustedBrainLibraryScope(sessionInput({ productSpaceId: null }))).toBeNull();
+    expect(deriveTrustedBrainLibraryScope(sessionInput({ workspaceId: '' }))).toBeNull();
+    // 非项目会话 → 个人层戳（不带 projectId）。
+    const input = sessionInput();
+    const personal = deriveTrustedBrainLibraryScope(input);
+    expect(personal?.layer).toBe('personal');
+    expect(personal?.scope).toEqual({ accountId: ACCOUNT, productSpaceId: SPACE, workspaceId: input.workspaceId });
+    // 项目会话 → 项目层戳（带 projectId）。
+    const project = deriveTrustedBrainLibraryScope(sessionInput({ projectId: PRJ_ID }));
+    expect(project?.layer).toBe('project');
+    expect(project?.scope.projectId).toBe(PRJ_ID);
+  });
+});
+
+describe('scope fail-closed 写', () => {
+  it('缺 accountId 不写（个人层与项目层文件都不存在）', () => {
+    const input = sessionInput();
+    const personalScope = { accountId: ACCOUNT, productSpaceId: SPACE, workspaceId: input.workspaceId };
+    observeDelegateSettlement({
+      ...input,
+      accountId: undefined,
+      projectId: PRJ_ID,
+      entry: completedEntry(),
+      depositEnabled: DEPOSIT_ON,
+      engineParamsOverrides: TRIGGER_NOW,
+    });
+    expect(existsSync(personalLibraryFilePath(personalScope))).toBe(false);
+    expect(listAgents('personal', personalScope)).toEqual([]);
+    expect(existsSync(projectLibraryFilePath(sandboxWorkspaceRoot, PRJ_ID))).toBe(false);
+  });
+
+  it('缺 productSpaceId 不写', () => {
+    const input = sessionInput();
+    const personalScope = { accountId: ACCOUNT, productSpaceId: SPACE, workspaceId: input.workspaceId };
+    observeDelegateSettlement({
+      ...input,
+      productSpaceId: '',
+      entry: completedEntry(),
+      depositEnabled: DEPOSIT_ON,
+      engineParamsOverrides: TRIGGER_NOW,
+    });
+    expect(existsSync(personalLibraryFilePath(personalScope))).toBe(false);
+  });
+
+  it('开关关不写（deposit !== true：静默，连引擎都不喂）', () => {
+    const input = sessionInput();
+    const personalScope = { accountId: ACCOUNT, productSpaceId: SPACE, workspaceId: input.workspaceId };
+    observeDelegateSettlement({
+      ...input,
+      entry: completedEntry(),
+      depositEnabled: DEPOSIT_OFF,
+      engineParamsOverrides: TRIGGER_NOW,
+    });
+    expect(existsSync(personalLibraryFilePath(personalScope))).toBe(false);
+    expect(existsSync(projectLibraryFilePath(sandboxWorkspaceRoot, freshProjectId()))).toBe(false);
+  });
+
+  it('项目会话（projectId）写项目层文件', () => {
+    const input = sessionInput();
+    const personalScope = { accountId: ACCOUNT, productSpaceId: SPACE, workspaceId: input.workspaceId };
+    const projectId = freshProjectId();
+    observeDelegateSettlement({
+      ...input,
+      projectId,
+      entry: completedEntry(),
+      depositEnabled: DEPOSIT_ON,
+      engineParamsOverrides: TRIGGER_NOW,
+    });
+    expect(existsSync(projectLibraryFilePath(sandboxWorkspaceRoot, projectId))).toBe(true);
+    // 非项目会话的个人层文件不因项目会话而创建。
+    expect(existsSync(personalLibraryFilePath(personalScope))).toBe(false);
+    const raw = JSON.parse(readFileSync(projectLibraryFilePath(sandboxWorkspaceRoot, projectId), 'utf8')) as { layer: string; scope: Record<string, unknown> };
+    expect(raw.layer).toBe('project');
+    expect(raw.scope.projectId).toBe(projectId);
+  });
+
+  it('非项目会话写个人层文件（戳不带 projectId）', () => {
+    const input = sessionInput();
+    const personalScope = { accountId: ACCOUNT, productSpaceId: SPACE, workspaceId: input.workspaceId };
+    const projectId = freshProjectId();
+    observeDelegateSettlement({
+      ...input,
+      entry: completedEntry(),
+      depositEnabled: DEPOSIT_ON,
+      engineParamsOverrides: TRIGGER_NOW,
+    });
+    expect(existsSync(personalLibraryFilePath(personalScope))).toBe(true);
+    expect(existsSync(projectLibraryFilePath(sandboxWorkspaceRoot, projectId))).toBe(false);
+    const raw = JSON.parse(readFileSync(personalLibraryFilePath(personalScope), 'utf8')) as { layer: string; scope: Record<string, unknown> };
+    expect(raw.layer).toBe('personal');
+    expect(raw.scope.projectId).toBeUndefined();
+  });
+});
+
+describe('往返同源（会话写 → 同 scopeKey 读）', () => {
+  it('observe 写入后 store/resolver 用同一三元组读到同一沉淀条目', () => {
+    const input = sessionInput();
+    const personalScope = { accountId: ACCOUNT, productSpaceId: SPACE, workspaceId: input.workspaceId };
+    observeDelegateSettlement({
+      ...input,
+      entry: completedEntry(),
+      depositEnabled: DEPOSIT_ON,
+      engineParamsOverrides: TRIGGER_NOW,
+    });
+    // store 侧：同一 (accountId, productSpaceId, workspaceId) 读到。
+    const stored = listAgents('personal', personalScope);
+    expect(stored).toHaveLength(1);
+    expect(stored[0]!.name).toBe('核对引用');
+    expect(stored[0]!.capability).toBe('read');
+    expect(stored[0]!.tier).toBe('runner');
+    expect(stored[0]!.layer).toBe('personal');
+    // resolver 侧（活的读闭包，同会话 scope）读到同一条。
+    const resolver = createBrainLibraryAgentsResolver({ ...input, depositEnabled: DEPOSIT_ON });
+    const listed = resolver();
+    expect(listed).toHaveLength(1);
+    expect(listed[0]!.id).toBe(stored[0]!.id);
+  });
+
+  it('resolver 排序与去重：项目层在前、个人层在后、同名只留首个', () => {
+    const projectId = freshProjectId();
+    const projectInput = sessionInput({ projectId });
+    const personalWs = freshWorkspaceId();
+    const personalInput = sessionInput({ workspaceId: personalWs });
+    // 项目层与非项目会话各沉淀一条同名条目（分属两层文件）。
+    observeDelegateSettlement({
+      ...projectInput,
+      entry: completedEntry({ title: '整理纪要' }),
+      depositEnabled: DEPOSIT_ON,
+      engineParamsOverrides: TRIGGER_NOW,
+    });
+    observeDelegateSettlement({
+      ...personalInput,
+      entry: completedEntry({ title: '整理纪要', delegateId: 'd-2', turnId: 'turn-e-2', sessionId: 'sess-e-2' }),
+      depositEnabled: DEPOSIT_ON,
+      engineParamsOverrides: TRIGGER_NOW,
+    });
+    const resolver = createBrainLibraryAgentsResolver({ ...projectInput, depositEnabled: DEPOSIT_ON });
+    const listed = resolver();
+    expect(listed).toHaveLength(1); // 同名去重：项目层遮个人层
+    expect(listed[0]!.layer).toBe('project');
+    // 个人层条目仍在自己的文件里（去重只影响 resolver 视图，不删数据）。
+    expect(listAgents('personal', { accountId: ACCOUNT, productSpaceId: SPACE, workspaceId: personalWs })).toHaveLength(1);
+  });
+});
+
+describe('每回合目录（ChatOptions.subAgentCatalog）', () => {
+  it('沉淀后目录带 <sub_agents> 且含沉淀名与能力徽标', () => {
+    const input = sessionInput();
+    observeDelegateSettlement({
+      ...input,
+      entry: completedEntry(),
+      depositEnabled: DEPOSIT_ON,
+      engineParamsOverrides: TRIGGER_NOW,
+    });
+    const catalog = buildSubAgentCatalogForTurn({ ...input, depositEnabled: DEPOSIT_ON });
+    expect(catalog).toBeDefined();
+    expect(catalog!).toContain('<sub_agents>');
+    expect(catalog!).toContain('</sub_agents>');
+    expect(catalog!).toContain('核对引用');
+    expect(catalog!).toContain('read-only');
+  });
+
+  it('无沉淀时目录 undefined（chatOptions 不带键，字节与改前相同）', () => {
+    const input = sessionInput();
+    expect(buildSubAgentCatalogForTurn({ ...input, depositEnabled: DEPOSIT_ON })).toBeUndefined();
+  });
+
+  it('开关关 / 无可信 scope：目录 undefined（resolver 空数组）', () => {
+    const input = sessionInput();
+    observeDelegateSettlement({
+      ...input,
+      entry: completedEntry(),
+      depositEnabled: DEPOSIT_ON,
+      engineParamsOverrides: TRIGGER_NOW,
+    });
+    expect(buildSubAgentCatalogForTurn({ ...input, depositEnabled: DEPOSIT_OFF })).toBeUndefined();
+    expect(buildSubAgentCatalogForTurn({ ...input, accountId: undefined, depositEnabled: DEPOSIT_ON })).toBeUndefined();
+    expect(createBrainLibraryAgentsResolver({ ...input, accountId: undefined, depositEnabled: DEPOSIT_ON })()).toEqual([]);
+    expect(createBrainLibraryAgentsResolver({ ...input, depositEnabled: DEPOSIT_OFF })()).toEqual([]);
+  });
+});
+
+describe('observeDelegateRun 幂等（结算观察喂引擎）', () => {
+  it('同一 delegateId 喂两次只计一次：不到门槛不沉淀；第二个不同 id 达到门槛', () => {
+    const input = sessionInput();
+    const personalScope = { accountId: ACCOUNT, productSpaceId: SPACE, workspaceId: input.workspaceId };
+    const base = { ...input, depositEnabled: DEPOSIT_ON, engineParamsOverrides: { batchMinCompleted: 2 } };
+    observeDelegateSettlement({ ...base, entry: completedEntry({ delegateId: 'dup-1' }) });
+    observeDelegateSettlement({ ...base, entry: completedEntry({ delegateId: 'dup-1' }) }); // 同 id 重喂
+    expect(listAgents('personal', personalScope)).toHaveLength(0);
+    observeDelegateSettlement({ ...base, entry: completedEntry({ delegateId: 'dup-2' }) });
+    const stored = listAgents('personal', personalScope);
+    expect(stored).toHaveLength(1); // 只沉淀一条
+    const evidence = stored[0]!.evidence!;
+    expect(evidence.trigger).toBe('batch');
+    expect(evidence.completedCount).toBe(2); // dup-1 只计一次
+    expect(evidence.sampleDelegateIds).toEqual(['dup-2', 'dup-1']);
+  });
+
+  it('迟到 correction 关联行（同 id）不计数也不重喂', () => {
+    const input = sessionInput();
+    const personalScope = { accountId: ACCOUNT, productSpaceId: SPACE, workspaceId: input.workspaceId };
+    const base = { ...input, depositEnabled: DEPOSIT_ON, engineParamsOverrides: TRIGGER_NOW };
+    observeDelegateSettlement({ ...base, entry: completedEntry({ delegateId: 'corr-1' }) });
+    const before = listAgents('personal', personalScope);
+    expect(before).toHaveLength(1);
+    // 同 id 的 correction 行（终审 4 的迟到用量修正记录）——Set 挡住，不重喂。
+    observeDelegateSettlement({
+      ...base,
+      entry: completedEntry({ delegateId: 'corr-1', correction: true, usage: { totalTokens: 99 } }),
+    });
+    const after = listAgents('personal', personalScope);
+    expect(after).toHaveLength(1);
+    expect(after[0]!.id).toBe(before[0]!.id);
+  });
+
+  it('不可计数态不沉淀不落盘：kind 非 delegate / status 非 completed / 带 agent 引用', () => {
+    const input = sessionInput();
+    const personalScope = { accountId: ACCOUNT, productSpaceId: SPACE, workspaceId: input.workspaceId };
+    const base = { ...input, depositEnabled: DEPOSIT_ON, engineParamsOverrides: TRIGGER_NOW };
+    observeDelegateSettlement({ ...base, entry: completedEntry({ delegateId: 'nc-1', kind: 'pre_deliver_check' }) });
+    observeDelegateSettlement({ ...base, entry: completedEntry({ delegateId: 'nc-2', status: 'failed' }) });
+    observeDelegateSettlement({ ...base, entry: completedEntry({ delegateId: 'nc-3', status: 'cancelled' }) });
+    observeDelegateSettlement({ ...base, entry: completedEntry({ delegateId: 'nc-4', agent: '探查' }) }); // 引用 run 不计
+    observeDelegateSettlement({ ...base, entry: completedEntry({ delegateId: 'nc-5', title: '12345' }) }); // 全数字不可分桶
+    expect(listAgents('personal', personalScope)).toHaveLength(0);
+  });
+
+  it('跨会话触发：不同 sessionId 的 completed 累计（同键状态跨会话共享）', () => {
+    const input = sessionInput();
+    const personalScope = { accountId: ACCOUNT, productSpaceId: SPACE, workspaceId: input.workspaceId };
+    observeDelegateSettlement({
+      ...input,
+      entry: completedEntry({ delegateId: 'r-1', turnId: undefined, sessionId: 'sess-a' }),
+      depositEnabled: DEPOSIT_ON,
+      engineParamsOverrides: { batchMinCompleted: 99, repeatMinSessions: 2, repeatMinCompleted: 2, windowDays: 30 },
+    });
+    expect(listAgents('personal', personalScope)).toHaveLength(0);
+    // 第二个会话（同 scope 三元组）的第二件 completed → repeat 触发。
+    observeDelegateSettlement({
+      ...input,
+      entry: completedEntry({ delegateId: 'r-2', turnId: undefined, sessionId: 'sess-b' }),
+      depositEnabled: DEPOSIT_ON,
+    }); // 状态已存在：overrides 只在首次创建生效——沿用上面的收紧参数
+    const stored = listAgents('personal', personalScope);
+    expect(stored).toHaveLength(1);
+    expect(stored[0]!.evidence!.trigger).toBe('repeat');
+    expect(stored[0]!.evidence!.sessionCount).toBe(2);
+  });
+});

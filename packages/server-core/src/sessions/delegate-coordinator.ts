@@ -155,8 +155,10 @@ export interface DelegateCoordinatorDeps {
    * - 未知名清单由协调器按 libraryCatalogMaxBytes 预算截断（「…and N
    *   more」；展示预算非能力上限）。
    * 内置名不经本依赖（协调器先查 BUILTIN_SUB_AGENTS，未命中才调用——
-   * P3-1：内置命中省一次目录调用）。卡 B 阶段存储未接：调用方不注入
-   * （缺省恒空数组＝只有内置可引用），卡 E 接真库。返回值不信任：resolver
+   * P3-1：内置命中省一次目录调用）。POO-560 卡 E 起 SessionManager 注入
+   * 真库的活的读 resolver（每次调用现读两层库文件；开关门控、可信 scope
+   * 推导与条目自过滤归 resolver——见 brain-library-service.ts）；缺省不
+   * 注入仍＝只有内置可引用。返回值不信任：resolver
    * 抛错或返回坏形状按「无目录/坏条目丢弃」处理（P2-2：try 罩整个解析块
    * + 逐条形状校验，坏条目不进解析也不进可用名清单），绝不打断派发。
    */
@@ -645,8 +647,9 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
 
       // POO-556 卡 B：agent 具名引用的解析与装配（Plan §3.1 的 dispatch
       // 顺序）。解析顺序 = 内置（BUILTIN_SUB_AGENTS，恒可引用）→ 项目层
-      // → 个人层（后两层经注入的 resolver，卡 B 阶段恒空数组，卡 E 接
-      // 真库）。名字按 trim 后的值匹配（contract 侧判空用 trim、存原值）；
+      // → 个人层（后两层经注入的 resolver；POO-560 卡 E 起 SessionManager
+      // 注入活的读真库，缺省不注入仍只有内置）。名字按 trim 后的值匹配
+      // （contract 侧判空用 trim、存原值）；
       // 内置名是中文标识符「探查」「通用」，精确匹配不建别名。
       let agentDefinition: SubAgentDefinition | undefined;
       if (input.agent !== undefined) {
