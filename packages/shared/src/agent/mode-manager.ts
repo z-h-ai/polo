@@ -1509,7 +1509,9 @@ function isKnownBashParserTokenizerBug(error: string): boolean {
  * Includes actionable guidance on how to customize permissions.
  */
 export function formatBashRejectionMessage(reason: BashRejectionReason, config: ToolCheckConfig): string {
-  const modeSwitchHint = `Turn off ${READ_ONLY_MODE_LABEL} mode (${config.shortcutHint}) to run it.`;
+  // D8 (POO-566): the production Bash rejection tail guides to SubmitPlan
+  // first, with the mode switch as the alternative.
+  const modeSwitchHint = `Submit your plan via SubmitPlan for approval, or turn off ${READ_ONLY_MODE_LABEL} mode (${config.shortcutHint}) to run it.`;
   const permissionGuidance = formatPermissionGuidance(config);
 
   switch (reason.type) {
@@ -2093,6 +2095,7 @@ export function shouldAllowToolInMode(
             ``,
             `Allowed paths in ${READ_ONLY_MODE_LABEL} mode:`,
             ...[plansHint, dataHint].filter(Boolean).map(p => `• ${p}`),
+            `• Or write the changes into a plan and submit it via SubmitPlan for approval`,
             `• Or ask the user to turn off ${READ_ONLY_MODE_LABEL} mode (${config.shortcutHint}) to enable writes anywhere`
           );
           return {
@@ -2111,7 +2114,7 @@ export function shouldAllowToolInMode(
     // No command provided - block with generic message
     return {
       allowed: false,
-      reason: `Bash command is missing or invalid. Turn off ${READ_ONLY_MODE_LABEL} mode (${config.shortcutHint}) to run it.`,
+      reason: `Bash command is missing or invalid. Submit your plan via SubmitPlan for approval, or turn off ${READ_ONLY_MODE_LABEL} mode (${config.shortcutHint}) to run it.`,
     };
   }
 
@@ -2168,6 +2171,7 @@ export function shouldAllowToolInMode(
           ``,
           `Allowed paths in ${READ_ONLY_MODE_LABEL} mode:`,
           ...[plansHint, dataHint].filter(Boolean).map(p => `• ${p}`),
+          `• Or write the changes into a plan and submit it via SubmitPlan for approval`,
           `• Or ask the user to turn off ${READ_ONLY_MODE_LABEL} mode (${config.shortcutHint}) to enable writes anywhere`
         );
         return {
@@ -2397,7 +2401,8 @@ function interpolate(template: string, params: Record<string, unknown>): string 
 /**
  * Get a user-friendly message explaining why a tool is blocked (using config)
  *
- * D8 (POO-566): every rejection guides the model to submit its plan via
+ * D8 (POO-566): these blocked-tool rejections — like the detailed Bash/Write
+ * plans/data write rejections above — guide the model to submit its plan via
  * SubmitPlan for approval, or to have the user turn the Plan switch off.
  */
 function getBlockReasonWithConfig(toolName: string, config: ToolCheckConfig): string {

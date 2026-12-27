@@ -61,6 +61,41 @@ describe('mode block reasons — English (canonical shape)', () => {
       expect(result.reason).toContain('API POST is blocked in');
     }
   });
+
+  // POO-566 review P1-1: the DETAILED rejection builders are the copy the
+  // production paths actually hit (permission-manager / pre-tool-use pass the
+  // plans/data paths), so they must carry the same SubmitPlan-or-switch-off
+  // guidance as the localizedBlockReason family.
+  it('Write outside plans/data (detailed main path) guides to SubmitPlan and the switch', () => {
+    const result = shouldAllowToolInMode(
+      'Write',
+      { file_path: '/tmp/elsewhere/notes.md' },
+      READ_ONLY_PROBE,
+      { plansFolderPath: '/tmp/session/plans', dataFolderPath: '/tmp/session/data' }
+    );
+    expect(result.allowed).toBe(false);
+    if (!result.allowed) {
+      expect(result.reason).toContain('Write blocked');
+      expect(result.reason).toContain('submit it via SubmitPlan for approval');
+      expect(result.reason).toContain('turn off Plan mode');
+      expect(result.reason).toContain(SAFE_MODE_CONFIG.shortcutHint);
+    }
+  });
+
+  it('Bash rejection on the main path guides to SubmitPlan and the switch', () => {
+    const result = shouldAllowToolInMode(
+      'Bash',
+      { command: 'npm install left-pad' },
+      READ_ONLY_PROBE,
+      { plansFolderPath: '/tmp/session/plans', dataFolderPath: '/tmp/session/data' }
+    );
+    expect(result.allowed).toBe(false);
+    if (!result.allowed) {
+      expect(result.reason).toContain('SubmitPlan');
+      expect(result.reason).toContain('turn off Plan mode');
+      expect(result.reason).toContain(SAFE_MODE_CONFIG.shortcutHint);
+    }
+  });
 });
 
 describe('mode block reasons — zh-Hans localization', () => {

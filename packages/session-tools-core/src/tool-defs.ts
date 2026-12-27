@@ -1279,7 +1279,7 @@ If this tool returns a validation error, fix the arguments and retry once.`,
 
   script_sandbox: `Run quick inline diagnostics in a sandboxed subprocess with network isolation.
 
-Use this for short Python/Node/Bun snippets when strict Explore-mode Bash parsing blocks inline diagnostics.
+Use this for short Python/Node/Bun snippets when strict Plan-mode Bash parsing blocks inline diagnostics.
 
 **Behavior:**
 - Executes script source from \`script\` in a temporary file
