@@ -4,17 +4,22 @@
  * Covers:
  *   - text-only messages forward to sessionManager.sendMessage unchanged
  *     (regression guard for the Phase-3 rewrite).
- *   - attachments with `localPath` are materialized to FileAttachment[]
- *     and forwarded.
+ *   - POO-552 (U5): attachments with `localPath` go through the pipeline —
+ *     with an ingest seam the pair (storedPath FileAttachment, arg 3 +
+ *     StoredAttachment, arg 4) is forwarded; without one the LEGACY inline
+ *     FileAttachment[] (base64) is forwarded unchanged.
+ *   - ingest failure falls back to the legacy inline read + one receipt.
  *   - attachments missing `localPath` are silently dropped.
  *   - caption-less attachments still produce a send with empty text.
  *   - unbound channels fall through to Commands.handle.
+ *   - every exit (route success, reject) deletes the adapter tmp file.
  */
 
 import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
+import { realpathSync } from 'node:fs'
 import { Router } from '../router'
 import { BindingStore } from '../binding-store'
 import type { Commands } from '../commands'
@@ -96,14 +101,22 @@ function makeFakeCommands(): { handle: ReturnType<typeof mock> } {
   return { handle: mock(async () => {}) }
 }
 
-function makeRouter() {
+function makeRouter(sessionManagerOverride?: unknown, deps?: ConstructorParameters<typeof Router>[4]) {
   const store = new BindingStore(storeDir)
   store.bind('ws1', 'sess-A', 'telegram', 'chat-1')
-  const sessionManager = makeFakeSessionManager()
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const sessionManager: any = sessionManagerOverride ?? makeFakeSessionManager()
   const commands = makeFakeCommands()
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const router = new Router(sessionManager as any, store, commands as unknown as Commands)
+  const router = new Router(sessionManager as any, store, commands as unknown as Commands, undefined, deps)
   return { router, store, sessionManager, commands }
+}
+
+/** A tmp file with the lark adapter prefix, sitting directly in the tmpdir. */
+function writeAdapterTmpPng(): string {
+  const path = join(realpathSync(tmpdir()), `lark-router-test-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.png`)
+  writeFileSync(path, Buffer.from(TINY_PNG_B64, 'base64'))
+  return path
 }
 
 // ---------------------------------------------------------------------------
@@ -165,6 +178,119 @@ describe('Router', () => {
     expect(sessionManager.sendMessage).toHaveBeenCalledTimes(1)
     const args = sessionManager.sendMessage.mock.calls[0]!
     expect(args[2]).toBeUndefined()
+    expect(args[3]).toBeUndefined()
+  })
+
+  // -----------------------------------------------------------------------
+  // POO-552 (U5): the pipeline — ingest pair / fallback / tmp discipline.
+  // -----------------------------------------------------------------------
+
+  it('ingest success → storedPath FileAttachment (arg 3) + StoredAttachment (arg 4)', async () => {
+    const pngPath = writeTinyPng()
+    const storedAttachment = {
+      id: 'att-1', type: 'image', name: 'my-photo.png', mimeType: 'image/png',
+      size: 70, storedPath: '/store/sess-A/uuid_my-photo.png',
+    }
+    const sessionManager = {
+      sendMessage: mock(async (..._args: unknown[]) => {}),
+      ingestInboundChatAttachment: mock(async (..._args: unknown[]) => ({
+        ok: true as const,
+        fileAttachment: {
+          type: 'image', path: storedAttachment.storedPath, name: 'my-photo.png',
+          mimeType: 'image/png', size: 70, storedPath: storedAttachment.storedPath,
+        },
+        storedAttachment,
+      })),
+    }
+    const { router } = makeRouter(sessionManager)
+    await router.route(
+      makeFakeAdapter(),
+      baseMsg({
+        text: 'what is this?',
+        attachments: [
+          { type: 'photo', fileId: 'abc', fileName: 'my-photo.png', mimeType: 'image/png', localPath: pngPath },
+        ],
+      }),
+    )
+    expect(sessionManager.ingestInboundChatAttachment).toHaveBeenCalledTimes(1)
+    expect(sessionManager.sendMessage).toHaveBeenCalledTimes(1)
+    const args = sessionManager.sendMessage.mock.calls[0]!
+    const fileAttachments = args[2] as Array<{ storedPath?: string; base64?: string }>
+    expect(fileAttachments[0]!.storedPath).toBe(storedAttachment.storedPath)
+    expect(fileAttachments[0]!.base64).toBeUndefined() // path-based flow: no base64
+    expect(args[3]).toEqual([storedAttachment])
+  })
+
+  it('ingest failure → legacy inline fallback + one adapter receipt line', async () => {
+    const pngPath = writeTinyPng()
+    const sessionManager = {
+      sendMessage: mock(async (..._args: unknown[]) => {}),
+      ingestInboundChatAttachment: async () => ({ ok: false as const, reason: 'store_failed' }),
+    }
+    const adapter = makeFakeAdapter()
+    const sendTextMock = adapter.sendText as unknown as ReturnType<typeof mock>
+    const { router } = makeRouter(sessionManager)
+    await router.route(
+      adapter,
+      baseMsg({
+        text: 'x',
+        attachments: [{ type: 'photo', fileId: 'abc', fileName: 'my-photo.png', localPath: pngPath }],
+      }),
+    )
+    const args = sessionManager.sendMessage.mock.calls[0]!
+    const fileAttachments = args[2] as Array<{ base64?: string }>
+    expect(fileAttachments[0]!.base64?.length).toBeGreaterThan(0)
+    expect(args[3]).toBeUndefined()
+    // One receipt line went back to the chat.
+    expect(sendTextMock).toHaveBeenCalledTimes(1)
+    expect((sendTextMock.mock.calls[0]![1] as string)).toContain('my-photo.png')
+  })
+
+  it('deletes the adapter tmp file on the route-success exit', async () => {
+    const tmpPath = writeAdapterTmpPng()
+    expect(existsSync(tmpPath)).toBe(true)
+    const { router } = makeRouter()
+    await router.route(
+      makeFakeAdapter(),
+      baseMsg({
+        text: 'x',
+        attachments: [{ type: 'photo', fileId: 'abc', localPath: tmpPath }],
+      }),
+    )
+    expect(existsSync(tmpPath)).toBe(false)
+  })
+
+  it('deletes the adapter tmp file on the reject exit', async () => {
+    // owner-only workspace + inherit binding → a stranger is rejected.
+    const store = new BindingStore(storeDir)
+    store.bind('ws1', 'sess-A', 'telegram', 'chat-locked')
+    const sessionManager = makeFakeSessionManager()
+    const commands = makeFakeCommands()
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const router = new Router(sessionManager as any, store, commands as unknown as Commands, undefined, {
+      getWorkspaceConfig: () => ({
+        enabled: true,
+        platforms: {
+          telegram: {
+            enabled: true,
+            accessMode: 'owner-only',
+            owners: [{ userId: 'owner-1', addedAt: 0 }],
+          },
+        },
+      }),
+    })
+    const tmpPath = writeAdapterTmpPng()
+    expect(existsSync(tmpPath)).toBe(true)
+    await router.route(
+      makeFakeAdapter(),
+      baseMsg({
+        channelId: 'chat-locked',
+        senderId: 'stranger-1',
+        attachments: [{ type: 'photo', fileId: 'abc', localPath: tmpPath }],
+      }),
+    )
+    expect(sessionManager.sendMessage).not.toHaveBeenCalled()
+    expect(existsSync(tmpPath)).toBe(false)
   })
 
   it('forwards caption-less attachments with empty text', async () => {

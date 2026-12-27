@@ -96,6 +96,7 @@ export class BindingStore {
     config?: Partial<ChannelBinding['config']>,
     threadId?: number,
     pinned?: boolean,
+    chatType?: 'p2p' | 'group',
   ): ChannelBinding {
     // One channel → one session: evict any existing binding for the
     // (platform, channelId, threadId) tuple. Different topics in the same
@@ -117,6 +118,9 @@ export class BindingStore {
       // as unpinned (`pinned === undefined`). `false` is stored explicitly
       // so an unpin is visible in bindings.json.
       ...(pinned !== undefined ? { pinned } : {}),
+      // POO-552 (U6): the chat kind the binding was created in (outbound
+      // file gate). Absent keeps the read-tolerant p2p default.
+      ...(chatType !== undefined ? { chatType } : {}),
       enabled: true,
       createdAt: Date.now(),
       config: normalizeBindingConfig(platform, config),

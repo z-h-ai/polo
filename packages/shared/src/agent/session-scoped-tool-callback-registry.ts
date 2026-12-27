@@ -213,6 +213,16 @@ export interface SessionScopedToolCallbacks {
   /** Unbind messaging channels from a session. Returns count of removed bindings. */
   unbindMessagingChannelFn?: (sessionId: string, platform?: string) => number;
   /**
+   * POO-552 (U6/D2): the `send_chat_file` execution entry — bound to THIS
+   * session only (the callback carries no session id, so it can never aim
+   * another session's channels). Wired by SessionManager through
+   * guardManagedCallback (属主变更失效): path boundary + realpath +
+   * O_NOFOLLOW + rate limit are judged HERE, then the verified request
+   * forwards to the messaging registry's sendChatFileToSession. Absent =
+   * the handler fails closed with plain words.
+   */
+  sendChatFileFn?: (input: { path: string; caption?: string }) => Promise<import('@polo-ai/session-tools-core').ChatFileSendResult>;
+  /**
    * P1-3 canvas app data channel: push a freshly written app data file to the
    * app's mounted card(s) as a ui_state message. Wired by SessionManager to
    * the Electron-installed push hook; absent outside the desktop surface, in

@@ -65,6 +65,10 @@ export function getSessionToolProxyDefs(options?: SessionToolFilterOptions): Ses
     // (default false, fail closed — with no deployed policy the toolset is
     // byte-for-byte unchanged).
     allowDelegate: options?.allowDelegate,
+    // POO-552 (U6/D2): send_chat_file rides its own per-turn gate (default
+    // false, fail closed — an unarmed turn's toolset is byte-for-byte
+    // unchanged).
+    allowChatFileSend: options?.allowChatFileSend,
     // POO-104 model-side component index: default to the host runtime
     // registry (builtin catalog until third-party installs exist); an explicit
     // renderUiCatalog option wins.

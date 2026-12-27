@@ -51,6 +51,10 @@ import {
 } from '../domain/browser-control'
 import type { AgentBrowserControlMode } from '@polo-ai/shared/agent/browser-tools'
 import { validateFilePath, getWorkspaceAllowedDirs } from '@polo-ai/server-core/handlers'
+// POO-552 (U6/D2): send_chat_file's source boundary reuses the attachment
+// flow's allowed-dirs list verbatim — the same verdict words as
+// upload_project_files (Plan D2 「来源与 upload_project_files 同边界」).
+import { executeChatFileSendFromSession, makeChatFileSendFn } from './chat-file-send'
 import type { HandlerDeps } from '../handlers/handler-deps'
 import { createProjectContextToolFacade } from '../project-context/tool-facade'
 import { createConnectorToolsFacade } from '../project-context/connector-tools'
@@ -106,6 +110,11 @@ import {
   watchAssetsOfRows,
 } from '../project-context/chat-transfer-watch'
 import { chatTransferUploadOneFile, pcGetAsset, probeProjectFilesWritable } from '../project-context/service'
+// POO-552 (U3): the shared chat-ingest pipeline (aliased — the class method
+// below shares the name).
+import { ingestInboundChatAttachment as runInboundChatIngest } from './inbound-chat-attachment'
+// POO-552 (U4): the shared background archive pipeline.
+import { archiveSessionAttachment as runInboundChatArchive } from '../project-context/inbound-archive'
 // POO-331 S3: transfer marker builders/parser + the data-only decision payload.
 import {
   AppDecisionRequestSchema,
@@ -596,6 +605,10 @@ const PLAN_APPROVAL_MESSAGE = 'Plan approved, please execute.'
 // ============================================================================
 import { GOAL_VERIFICATION_MAX_FILE_CHARS, buildGoalProjection, GoalController, resolveEvidenceBase, resolveEvidenceInputPath, sha256Hex, summarizeGoalFactInput, summarizeGoalFactResult, type GoalControllerHost, type GoalRuntimeState, type GoalTurnBinding, type LastSystemStop } from './goal-controller'
 import { GOAL_UPDATE_TOOL_NAME, parseGoalUpdateReportPayload, type GoalUpdateReport } from '@polo-ai/session-tools-core'
+// POO-552 (U6/D2): the send_chat_file closed result vocabulary (the
+// session-side callback answers in this vocabulary; the registry leg
+// forwards the same type through IMessagingGatewayRegistry).
+import type { ChatFileSendResult } from '@polo-ai/session-tools-core'
 import type { GoalProjection, GoalRecord } from '@polo-ai/shared/protocol'
 import { isGoalRunning, isGoalTerminal } from '@polo-ai/shared/protocol'
 
@@ -2851,6 +2864,16 @@ export class SessionManager implements ISessionManager {
         : this.guardManagedCallback(managed, 'self.getProjectAutomationsFn', () => {
           return this.buildProjectAutomationsFacade(managed)
         }),
+      // POO-552 (U6/D2): the send_chat_file execution entry — guard-wrapped
+      // so a scope/owner change invalidates it mid-turn (附录 C 回调守卫).
+      // Bound to THIS managed session (no session parameter exists on the
+      // contract), so the tool structurally cannot aim another session's
+      // channels.
+      sendChatFileFn: this.guardManagedCallback(managed, 'chat.sendChatFileFn', makeChatFileSendFn({
+        sessionId: managed.id,
+        workspaceId: managed.workspace.id,
+        registry: this.projectContextFacadeDeps?.messagingRegistry ?? null,
+      })),
       resolveLabelsFn: this.guardManagedCallback(managed, 'self.resolveLabelsFn', (labels: string[]) => {
         const labelConfig = loadLabelConfig(managed.workspace.rootPath)
         return resolveSessionLabels(labels, labelConfig.labels)
@@ -16182,6 +16205,18 @@ export class SessionManager implements ISessionManager {
       if (agent.allowFileEditAt !== allowFileEditAtNow) {
         agent.allowFileEditAt = allowFileEditAtNow
       }
+      // POO-552 (U6/D2): the send_chat_file per-turn verdict — armed only
+      // when the workspace runs a message channel AND this session has a
+      // CONNECTED media-capable (outbound file) binding. Visibility only:
+      // the callback re-judges path/rate per call and the registry
+      // re-judges binding state per send. Drift-detected on both backends
+      // (a binding connecting or dropping mid-process re-registers the
+      // toolset next turn).
+      const allowChatFileSendNow = !managed.hidden
+        && this.hasMediaCapableChatBinding(managed)
+      if (agent.allowChatFileSend !== allowChatFileSendNow) {
+        agent.allowChatFileSend = allowChatFileSendNow
+      }
       managed.turnAllowFileEditAt = allowFileEditAtNow
       if (fileEditSend) {
         if (allowFileEditAtNow) {
@@ -25080,5 +25115,132 @@ export class SessionManager implements ISessionManager {
     if (remaining > 0) {
       sessionLog.warn(`Quit finish: closed ${total - remaining}/${total} live billing run(s) as '${status}'; ${remaining} left for the startup sweep`)
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // POO-552 (U3/D1): inbound chat media
+  // ---------------------------------------------------------------------------
+
+  /**
+   * POO-552 (U3): ISessionManager.ingestInboundChatAttachment — resolve the
+   * session's owning workspace, then ride the shared ingest pipeline
+   * (sessions/inbound-chat-attachment.ts, which lands the bytes through the
+   * SAME storeAttachmentFromPath pipeline as the desktop path flow). Unknown
+   * sessions / hosts without handler deps fail closed; never throws.
+   */
+  async ingestInboundChatAttachment(input: {
+    sessionId: string
+    localPath: string
+    name: string
+    mimeType?: string
+    platform: string
+  }): Promise<
+    | { ok: true; fileAttachment: FileAttachment; storedAttachment: StoredAttachment }
+    | { ok: false; reason: 'source_rejected' | 'source_unreadable' | 'empty' | 'store_failed' }
+  > {
+    const deps = this.projectContextFacadeDeps
+    const managed = this.sessions.get(input.sessionId)
+    if (!deps || !managed) {
+      sessionLog.warn(`ingestInboundChatAttachment: no host handler deps or unknown session (${input.sessionId})`)
+      return { ok: false, reason: 'store_failed' }
+    }
+    return runInboundChatIngest(deps as HandlerDeps, {
+      sessionId: input.sessionId,
+      workspaceId: managed.workspace.id,
+      localPath: input.localPath,
+      name: input.name,
+      ...(input.mimeType !== undefined ? { mimeType: input.mimeType } : {}),
+      platform: input.platform,
+    })
+  }
+
+  /**
+   * POO-552 (U4): ISessionManager.archiveSessionAttachment — background
+   * archive of one already-ingested chat attachment into the session's bound
+   * project library. Decides no_project from the binding (zero admin calls),
+   * then rides the shared inbound-archive pipeline (same live authorization
+   * gate + library cap + same-name rename + create-mode upload). NEVER
+   * throws and NEVER retries — every outcome is a closed status.
+   */
+  async archiveSessionAttachment(input: {
+    sessionId: string
+    storedPath: string
+    name: string
+    platform: string
+  }): Promise<
+    | { status: 'archived'; assetId: string; version: number; name: string; projectName?: string }
+    | { status: 'skipped'; reason: 'no_project' | 'not_authorized' | 'too_large'; maxBytes?: number }
+    | { status: 'failed'; reason: string }
+  > {
+    try {
+      const managed = this.sessions.get(input.sessionId)
+      if (!managed) return { status: 'failed', reason: 'session_not_found' }
+      // 无项目 = 零 admin 调用（U4 验收）。The binding is immutable per
+      // session, so this judgment never needs a live admin round-trip.
+      if (!managed.projectId || managed.projectId.trim().length === 0 || !managed.productSpaceId) {
+        return { status: 'skipped', reason: 'no_project' }
+      }
+      const deps = this.projectContextFacadeDeps
+      if (!deps) return { status: 'failed', reason: 'host_deps_unavailable' }
+      const result = await runInboundChatArchive(deps as HandlerDeps, {
+        workspaceId: managed.workspace.id,
+        productSpaceId: managed.productSpaceId,
+        projectId: managed.projectId,
+        sessionTitle: managed.name ?? '',
+        storedPath: input.storedPath,
+        name: input.name,
+        platform: input.platform,
+      })
+      if (result.status !== 'archived') return result
+      // POO-552 (U5): resolve the project display name for the chat receipt,
+      // mirroring the front desk's projectsPort (same resolver, same cost —
+      // one scoped list call, ARCHIVED path only; skipped paths above stay
+      // zero-admin-call per U4). Name lookup failure falls back to the
+      // project id so the receipt's 「」 brackets always carry a word.
+      const projectName = await this.resolveProjectDisplayName(managed.projectId)
+      return { ...result, projectName }
+    } catch (error) {
+      sessionLog.warn(
+        `archiveSessionAttachment: unexpected failure (session=${input.sessionId}): ${error instanceof Error ? error.message : String(error)}`,
+      )
+      return { status: 'failed', reason: 'unexpected_error' }
+    }
+  }
+
+  /**
+   * POO-552 (U5): the bound project's display name for the archive chat
+   * receipt. Best-effort — any failure (no active scope, admin unreachable,
+   * project deleted) lands the project id so the receipt's 「」 brackets
+   * carry a word. Never throws.
+   */
+  private async resolveProjectDisplayName(projectId: string): Promise<string> {
+    try {
+      const scope = getRuntimeActiveProductSpaceScope()
+      if (!scope) return projectId
+      const rows = await listVisibleProjectsForScope({
+        accountId: scope.accountId,
+        productSpaceId: scope.productSpaceId,
+      })
+      const name = rows?.find((row) => row.id === projectId)?.name
+      return name && name.trim().length > 0 ? name : projectId
+    } catch {
+      return projectId
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // POO-552 (U6/D2): send_chat_file — the session-side callback.
+  // ---------------------------------------------------------------------------
+
+  /**
+   * The send_chat_file VISIBILITY probe used by the per-turn verdict —
+   * true only when the workspace's message channel runs AND this session
+   * has a connected media-capable (outbound file) binding. No registry
+   * wired → false (fail closed).
+   */
+  private hasMediaCapableChatBinding(managed: ManagedSession): boolean {
+    const registry = this.projectContextFacadeDeps?.messagingRegistry
+    if (!registry) return false
+    return registry.hasMediaCapableBinding?.(managed.workspace.id, managed.id) ?? false
   }
 }

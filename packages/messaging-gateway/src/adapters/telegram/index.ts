@@ -22,6 +22,7 @@ import type {
   MessagingLogger,
 } from '../../types'
 import { formatForTelegram } from './format'
+import { getPlatformAttachmentLimits } from '@polo-ai/shared/utils'
 
 /**
  * Discriminated chat metadata returned by `getChatInfo`. Phase A's supergroup
@@ -33,12 +34,15 @@ export type TelegramChatInfo =
   | { type: 'group' | 'channel' | 'private'; title?: string }
 
 /**
- * Hard cap for downloaded attachment size. Matches `MAX_FILE_SIZE` in
- * `@polo-ai/shared/utils/files` — files larger than this would be
- * rejected by `readFileAttachment` anyway, so we fail fast in the adapter
- * with a user-visible reply instead of silently dropping.
+ * Hard cap for downloaded attachment size. POO-552 (U7): migrated onto the
+ * shared PLATFORM_ATTACHMENT_LIMITS table (U0) — the value stays the
+ * historical 20MB (Telegram Bot API `MAX_FILE_SIZE`), now with one table
+ * as the single source of truth. Files larger than this would be rejected
+ * by `readFileAttachment` anyway, so we fail fast in the adapter with a
+ * user-visible reply instead of silently dropping.
  */
-const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
+const MAX_ATTACHMENT_BYTES = getPlatformAttachmentLimits('telegram')?.inboundImageBytes
+  ?? 20 * 1024 * 1024
 
 /**
  * Minimal mime → extension fallback used when Telegram's `file_path` is

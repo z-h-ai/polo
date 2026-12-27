@@ -127,3 +127,7 @@ export {
   isProjectAutomationsToolName,
 } from './project-automations.ts';
 export type { AutomationsCreateArgs, AutomationsUpdateArgs, AutomationsSetEnabledArgs } from './project-automations.ts';
+
+// POO-552 (U6): send_chat_file
+export { handleSendChatFile } from './chat-file.ts';
+export type { SendChatFileArgs } from '../chat-file-types.ts';

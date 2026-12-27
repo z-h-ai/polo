@@ -1,4 +1,7 @@
 export * from './debug.ts';
+// POO-552 (U0→U2): named re-export — the per-platform attachment size caps
+// the media wave's adapters pre-check against (`getPlatformAttachmentLimits`).
+export { PLATFORM_ATTACHMENT_LIMITS, getPlatformAttachmentLimits, type PlatformAttachmentLimits } from './attachment-limits.ts';
 export * from './files.ts';
 // POO-330 (D2): named re-export so the folder chip's「N 个文件 · X MB」line
 // uses the SAME byte formatter as the rest of the app (binary-detection

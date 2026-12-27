@@ -259,6 +259,17 @@ export interface AdapterCapabilities {
    * that predates the field is link-less by default, so absent = false.
    */
   outboundLinks?: boolean
+  /**
+   * POO-552 (U2/D3): what the adapter can do with chat media. Adapters that
+   * don't declare `media` have no media surface — the gateway treats them as
+   * text-only (wechat today). `inbound` lists the attachment kinds the
+   * adapter may emit; `outboundImage`/`outboundFile` gate the send paths.
+   */
+  media?: {
+    inbound: Array<'photo' | 'document'>
+    outboundImage: boolean
+    outboundFile: boolean
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -268,6 +279,13 @@ export interface AdapterCapabilities {
 export interface IncomingMessage {
   platform: PlatformType
   channelId: string
+  /**
+   * POO-552 (U2): the platform chat kind the message arrived in — `'p2p'`
+   * (direct message) or `'group'`. Populated by adapters that know it (Lark
+   * `chat_type` today); undefined keeps the legacy "assume DM" reading.
+   * Read-side tolerant: a missing value must never change routing.
+   */
+  chatType?: 'p2p' | 'group'
   /**
    * Telegram supergroup forum topic id (`message_thread_id`). Undefined for
    * DMs, the General topic, and non-forum chats. Only Telegram populates this.
@@ -557,6 +575,14 @@ export interface ChannelBinding {
    * `pinned === true` counts as pinned. Absent/undefined never means pinned.
    */
   pinned?: boolean
+  /**
+   * POO-552 (U6/D2): the platform chat kind this binding was created in
+   * (`'p2p'` direct message or `'group'`), stamped from the inbound message
+   * that created it. Read-tolerant per Plan §6: rows persisted before the
+   * field existed (and bindings created without a message context) read as
+   * `'p2p'` — the outbound file gate refuses ONLY on an explicit 'group'.
+   */
+  chatType?: 'p2p' | 'group'
   enabled: boolean
   createdAt: number
   config: BindingConfig

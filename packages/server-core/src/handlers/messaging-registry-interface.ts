@@ -274,4 +274,41 @@ export interface IMessagingGatewayRegistry {
     bindingId: string,
     access: { mode: MessagingBindingAccessMode; allowedSenderIds?: string[] },
   ): void
+
+  // -------------------------------------------------------------------------
+  // POO-552 (U6/D2): outbound chat media (send_chat_file)
+  // -------------------------------------------------------------------------
+
+  /**
+   * Send ONE file to the session's own messaging binding. The caller (the
+   * SessionManager's send_chat_file callback) has ALREADY validated the
+   * path boundary and hands the verified realpath + fstat size — the bytes
+   * are read HERE only after every channel judgment passes, so a refusal
+   * never reads the file, and an oversized file never reads it either.
+   *
+   * Channel judgments owned by this method: target selection (single
+   * enabled binding → it; multiple → the channel with the most recent
+   * INBOUND message for this session; undecidable →
+   * chat_file_ambiguous_channel with the candidate list), the refusals
+   * (open binding, group chat, disconnected adapter, no media capability),
+   * the platform outbound size pre-check (U0 limits table — a
+   * chat_file_too_large answer means the SDK was never called), and the
+   * adapter send with SDK error mapping (PlatformAttachmentError → the
+   * closed chat_file_* vocabulary).
+   */
+  sendChatFileToSession(
+    workspaceId: string,
+    sessionId: string,
+    input: import('@polo-ai/session-tools-core').ChatFileSendRequest,
+  ): Promise<import('@polo-ai/session-tools-core').ChatFileSendResult>
+
+  /**
+   * POO-552 (U6/D2): visibility probe for the send_chat_file tool — true
+   * only when the workspace's message channel is running AND the session
+   * has an ENABLED binding whose platform adapter is CONNECTED with an
+   * outbound-file media capability. Optional (hosts/tests without the
+   * probe answer "not armed" — fail closed); the concrete registry
+   * implements it from live adapter state.
+   */
+  hasMediaCapableBinding?(workspaceId: string, sessionId: string): boolean
 }
