@@ -46,6 +46,7 @@ import type {
   ThinkingActivityEvent,
   Effect,
   PlanModeChangedEvent,
+  PlanReviewResolvedEvent,
 } from '../types'
 import type { Message } from '../../../shared/types'
 import { i18n } from '@polo-ai/shared/i18n'
@@ -1049,6 +1050,31 @@ export function handlePlanSubmitted(
   return {
     state: {
       session: appendMessage(session, event.message),
+      streaming,
+    },
+    effects: [],
+  }
+}
+
+/**
+ * POO-565 U4: handle plan_review_resolved — stamp the plan message's review
+ * state locally (the main process mutated its own copy in place).
+ */
+export function handlePlanReviewResolved(
+  state: SessionState,
+  event: PlanReviewResolvedEvent
+): ProcessResult {
+  const { session, streaming } = state
+  return {
+    state: {
+      session: {
+        ...session,
+        messages: session.messages.map(m =>
+          m.role === 'plan' && m.planPath === event.planPath && (m as { planReviewState?: string }).planReviewState === undefined
+            ? ({ ...m, planReviewState: event.action === 'accept' ? 'accepted' : event.action === 'revise' ? 'superseded' : 'discarded' })
+            : m
+        ),
+      },
       streaming,
     },
     effects: [],

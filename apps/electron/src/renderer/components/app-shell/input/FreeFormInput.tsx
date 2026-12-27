@@ -929,7 +929,17 @@ export function FreeFormInput({
         draftInput,
       })
 
-      // POO-565 (D2): approving a plan no longer switches the permission mode.
+      // POO-565 U4 (D2/D3): the accept exit runs FIRST — overlay OFF, base
+      // mode untouched, plan message marked accepted, event + persistence via
+      // the main process. The approval continuation message follows.
+      if (sessionId && e.detail?.planPath) {
+        void window.electronAPI.sessionCommand(sessionId, {
+          type: 'resolvePlanReview',
+          action: 'accept',
+          planPath: e.detail.planPath,
+        })
+      }
+
       onSubmit(text, undefined)
     }
 
@@ -951,7 +961,16 @@ export function FreeFormInput({
       const shouldIncludeDraft = e.detail?.includeDraftInput !== false
       const draftInputSnapshot = shouldIncludeDraft ? consumeInputDraftSnapshot() : ''
 
-      // POO-565 (D2): approving a plan no longer switches the permission mode.
+      // POO-565 U4 (D2/D3): the accept exit closes the overlay AT CLICK TIME
+      // (and marks the plan accepted) — then the pending execution state and
+      // the compaction flow proceed in the existing order.
+      if (sessionId && planPath) {
+        await window.electronAPI.sessionCommand(sessionId, {
+          type: 'resolvePlanReview',
+          action: 'accept',
+          planPath,
+        })
+      }
 
       // Persist the pending plan execution state BEFORE sending /compact.
       // This allows reload recovery if CMD+R happens during compaction.

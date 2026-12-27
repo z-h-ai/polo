@@ -144,6 +144,8 @@ export interface ISessionManager {
   setSessionPermissionMode(sessionId: string, mode: PermissionMode): void
   /** POO-565: toggle the session-level plan-mode overlay. */
   setSessionPlanMode(sessionId: string, value: boolean): void
+  /** POO-565 U4: resolve the pending plan review (accept / revise / discard). */
+  resolvePlanReview(sessionId: string, action: { action: 'accept'; planPath: string } | { action: 'revise'; planPath: string; feedback: string } | { action: 'discard'; planPath: string }): Promise<void>
   setSessionThinkingLevel(sessionId: string, level: ThinkingLevel): void
   /**
    * POO-435: re-resolve the effective thinking level of sessions without a

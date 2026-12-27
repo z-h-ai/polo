@@ -2,6 +2,7 @@ import { stat } from 'node:fs/promises'
 import { isAbsolute } from 'node:path'
 import { RPC_CHANNELS } from '@polo-ai/shared/protocol'
 import type { PermissionMode } from '@polo-ai/shared/agent/modes'
+import { decodePermissionState } from '@polo-ai/shared/sessions/permission-state-codec'
 import type { RpcServer, RequestContext } from '../../transport'
 import type { HandlerDeps } from '../handler-deps'
 import type { CliExecutionAuthority } from '../../sessions/cli-execution-authority'
@@ -78,7 +79,13 @@ export function registerCliExecutionHandlers(server: RpcServer, deps: HandlerDep
     if (command.type === 'setPermissionMode') {
       exactKeys(command, ['type', 'mode'])
       if (!modes.has(command.mode)) throw new Error('CLI_RPC_ARGUMENT_REJECTED')
-      return sm.setSessionPermissionMode(sessionId, command.mode as PermissionMode)
+      // POO-565: legacy 'safe' from an old client decodes to the ask base mode
+      // with the plan overlay ON (storage codec table) — both set together.
+      const decoded = decodePermissionState({ permissionMode: command.mode })
+      if (!decoded) throw new Error('CLI_RPC_ARGUMENT_REJECTED')
+      sm.setSessionPermissionMode(sessionId, decoded.permissionMode)
+      sm.setSessionPlanMode(sessionId, decoded.planMode)
+      return undefined
     }
     if (command.type === 'updateWorkingDirectory') {
       exactKeys(command, ['type', 'dir'])

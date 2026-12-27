@@ -423,7 +423,10 @@ export type SessionEvent =
   | { type: 'permission_mode_changed'; sessionId: string; permissionMode: PermissionMode; previousPermissionMode?: PermissionMode; transitionDisplay?: string; modeVersion?: number; changedAt?: string; changedBy?: PermissionModeState['changedBy'] }
   /** POO-565: the plan-mode overlay toggled (SHIFT+TAB / accept / discard / manual off). */
   | { type: 'plan_mode_changed'; sessionId: string; planMode: boolean; changedBy?: PermissionModeState['changedBy']; changedAt?: string; modeVersion?: number }
-  | { type: 'plan_submitted'; sessionId: string; message: Message }
+  /** POO-565 U4/U5: review = 'awaiting_review' (default) or 'unattended' (nobody can review). */
+  | { type: 'plan_submitted'; sessionId: string; message: Message; review?: 'awaiting_review' | 'unattended' }
+  /** POO-565 U4: the plan review reached one of the three exits. */
+  | { type: 'plan_review_resolved'; sessionId: string; action: 'accept' | 'revise' | 'discard'; planPath: string; feedback?: string }
   | { type: 'sources_changed'; sessionId: string; enabledSourceSlugs: string[] }
   | { type: 'labels_changed'; sessionId: string; labels: string[] }
   | { type: 'connection_changed'; sessionId: string; connectionSlug: string; supportsBranching?: boolean }
@@ -584,6 +587,10 @@ export type { FileSelectionAnchor, FileSelectionReference } from '@polo-ai/core/
 export interface SendMessageOptions {
   skillSlugs?: string[]
   badges?: ContentBadge[]
+  /** POO-565 U4: marker stamped on the REVISE feedback user message linking
+   *  it to the superseded plan it revises. Internal — resolved by
+   *  resolvePlanReview, never sent by clients (DTO field is host-consumed). */
+  planReview?: { action: 'revise'; planPath: string }
   optimisticMessageId?: string
   /**
    * Where this turn was invoked from. Only `desktop` turns register the
@@ -672,6 +679,8 @@ export type SessionCommand =
   | { type: 'setPermissionMode'; mode: PermissionMode }
   /** POO-565: toggle the session plan-mode overlay (SHIFT+TAB). */
   | { type: 'setPlanMode'; value: boolean }
+  /** POO-565 U4: resolve the pending plan review through one of the three exits. */
+  | { type: 'resolvePlanReview'; action: 'accept' | 'revise' | 'discard'; planPath: string; feedback?: string }
   | { type: 'setThinkingLevel'; level: ThinkingLevel }
   | { type: 'updateWorkingDirectory'; dir: string }
   | { type: 'setSources'; sourceSlugs: string[] }

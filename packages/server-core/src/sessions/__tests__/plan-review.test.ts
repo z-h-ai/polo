@@ -1,0 +1,224 @@
+import { afterEach, describe, expect, it } from 'bun:test'
+import { mkdtempSync, rmSync, writeFileSync } from 'fs'
+import { tmpdir } from 'os'
+import { join } from 'path'
+import { handlePlanSubmitted, resolvePlanReview, type PlanReviewHost, type ManagedSessionLike } from '../plan-review'
+import { readSessionJsonl } from '@polo-ai/shared/sessions/jsonl'
+
+// POO-565 U4 (PLAN-03 / PLAN-04): the three-exit plan review. The overlay is
+// the only thing accept/discard close — the base mode is NEVER touched and NO
+// permission_mode_changed ever fires; revise keeps the overlay on and turns
+// the feedback into a user message through the standard send path.
+
+function makeManaged(overrides: Partial<ManagedSessionLike> = {}): ManagedSessionLike {
+  return {
+    id: 's-plan-review',
+    workspace: { id: 'ws-1' },
+    messages: [],
+    planMode: true,
+    pendingPlanReview: undefined,
+    goalPlanReviewPending: true,
+    isProcessing: true,
+    agent: { interruptForHandoff: (_reason: unknown) => {} },
+    ...overrides,
+  }
+}
+
+function makeHost(managed?: ManagedSessionLike) {
+  const calls: Array<{ kind: string; detail?: Record<string, unknown> }> = []
+  let messageId = 0
+  const host: PlanReviewHost & { sentUserMessages: Array<{ message: string; planReview?: unknown }> } = {
+    sentUserMessages: [],
+    sendEvent: (event) => calls.push({ kind: 'event', detail: event as Record<string, unknown> }),
+    monotonic: () => 1000 + (messageId += 1),
+    setProcessing: () => calls.push({ kind: 'setProcessing' }),
+    consumePendingTitleGeneration: () => calls.push({ kind: 'consumeTitle' }),
+    getBrowserPaneManagerForSession: () => null,
+    persistSession: () => calls.push({ kind: 'persist' }),
+    // Mirrors the real SessionManager.setSessionPlanMode: the overlay flips on
+    // the managed session.
+    setSessionPlanMode: (_sessionId, value) => {
+      if (managed) managed.planMode = value
+      calls.push({ kind: 'setPlanMode', detail: { value } })
+    },
+    sendMessage: (_sessionId, message, _a, _b, options) => {
+      host.sentUserMessages.push({ message, planReview: options?.planReview })
+      calls.push({ kind: 'sendMessage', detail: { message } })
+      return Promise.resolve()
+    },
+    releaseBrowserOwnershipOnForcedStop: ((_getManager: unknown, sessionId: string) => {
+      calls.push({ kind: 'releaseBrowser', detail: { sessionId } })
+      return Promise.resolve()
+    }) as unknown as PlanReviewHost['releaseBrowserOwnershipOnForcedStop'],
+  }
+  return { host, calls }
+}
+
+const events = (calls: Array<{ kind: string; detail?: Record<string, unknown> }>) =>
+  calls.filter(c => c.kind === 'event').map(c => c.detail!)
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) {
+    try { rmSync(dir, { recursive: true, force: true }) } catch { /* ignore */ }
+  }
+})
+const tempDirs: string[] = []
+
+describe('plan-review: handlePlanSubmitted (extracted body)', () => {
+  it('writes the plan message, stamps pendingPlanReview, and interrupts with review=awaiting_review', async () => {
+    const { host, calls } = makeHost()
+    const managed = makeManaged({ planMode: true })
+    managed.messages.push({ id: 't1', role: 'tool', toolName: 'mcp__session__SubmitPlan', toolStatus: 'executing' })
+
+    const dir = mkdtempSync(join(tmpdir(), 'plan-review-'))
+    tempDirs.push(dir)
+    const planPath = join(dir, 'plan.md')
+    writeFileSync(planPath, '# The Plan', 'utf-8')
+
+    await handlePlanSubmitted(host, managed, planPath)
+
+    const planMessage = managed.messages.find(m => m.role === 'plan')
+    expect(planMessage?.planPath).toBe(planPath)
+    expect((planMessage as { planReviewState?: string }).planReviewState).toBeUndefined()
+    expect(managed.pendingPlanReview).toEqual({
+      planPath,
+      planMessageId: planMessage!.id,
+      submittedAt: planMessage!.timestamp as number,
+    })
+    // The SubmitPlan tool message got its completion stamp.
+    expect((managed.messages[0] as { toolStatus?: string }).toolStatus).toBe('completed')
+
+    const submitted = events(calls).find(e => e.type === 'plan_submitted') as { review?: string } | undefined
+    expect(submitted?.review).toBe('awaiting_review')
+    // Turn interrupted for the handoff.
+    expect(calls.some(c => c.kind === 'setProcessing')).toBe(true)
+    expect(managed.goalPlanReviewPending).toBe(true)
+    expect(calls.some(c => c.kind === 'persist')).toBe(true)
+  })
+
+  it('a resubmission supersedes the earlier awaiting-review plan', async () => {
+    const { host } = makeHost()
+    const managed = makeManaged()
+    managed.messages.push({ id: 'p-old', role: 'plan', planPath: '/tmp/old-plan.md' })
+
+    const dir = mkdtempSync(join(tmpdir(), 'plan-review-resub-'))
+    tempDirs.push(dir)
+    const planPath = join(dir, 'plan-2.md')
+    writeFileSync(planPath, '# Plan 2', 'utf-8')
+
+    await handlePlanSubmitted(host, managed, planPath)
+    expect((managed.messages.find(m => m.id === 'p-old') as { planReviewState?: string }).planReviewState).toBe('superseded')
+  })
+})
+
+describe('plan-review: the three exits (D3)', () => {
+  it('accept closes the overlay, keeps the base mode, marks accepted, and NEVER emits permission_mode_changed', async () => {
+    const managed = makeManaged({ planMode: true })
+    const { host, calls } = makeHost(managed)
+    managed.messages.push({ id: 'p1', role: 'plan', planPath: '/tmp/p.md' })
+    managed.pendingPlanReview = { planPath: '/tmp/p.md', planMessageId: 'p1', submittedAt: 1 }
+
+    await resolvePlanReview(host, managed, { action: 'accept', planPath: '/tmp/p.md' })
+
+    expect(managed.planMode).toBe(false)
+    expect(calls.some(c => c.kind === 'setPlanMode' && c.detail?.value === false)).toBe(true)
+    expect((managed.messages.find(m => m.id === 'p1') as { planReviewState?: string }).planReviewState).toBe('accepted')
+    // No message sent by the exit itself (the caller sends the approval text).
+    expect(host.sentUserMessages).toHaveLength(0)
+    // PLAN-03: NO permission_mode_changed anywhere in the transition.
+    expect(events(calls).some(e => e.type === 'permission_mode_changed')).toBe(false)
+    expect(events(calls).some(e => e.type === 'plan_review_resolved' && e.action === 'accept')).toBe(true)
+    expect(managed.pendingPlanReview).toBeUndefined()
+    expect(managed.goalPlanReviewPending).toBeUndefined()
+    expect(calls.some(c => c.kind === 'persist')).toBe(true)
+  })
+
+  it('accept on a plan-off session is a no-op for the overlay (no setPlanMode call)', async () => {
+    const { host, calls } = makeHost()
+    const managed = makeManaged({ planMode: false })
+    managed.messages.push({ id: 'p1', role: 'plan', planPath: '/tmp/p.md' })
+    managed.pendingPlanReview = { planPath: '/tmp/p.md', planMessageId: 'p1', submittedAt: 1 }
+
+    await resolvePlanReview(host, managed, { action: 'accept', planPath: '/tmp/p.md' })
+    expect(calls.some(c => c.kind === 'setPlanMode')).toBe(false)
+    expect(managed.planMode).toBe(false)
+  })
+
+  it('revise keeps the overlay ON, sends the feedback VERBATIM as a user message with the revise marker, and supersedes the plan', async () => {
+    const { host, calls } = makeHost()
+    const managed = makeManaged({ planMode: true })
+    managed.messages.push({ id: 'p1', role: 'plan', planPath: '/tmp/p.md' })
+    managed.pendingPlanReview = { planPath: '/tmp/p.md', planMessageId: 'p1', submittedAt: 1 }
+    const feedback = '  第二步改成先跑测试再改代码 '
+    const trimmed = feedback.trim()
+
+    await resolvePlanReview(host, managed, { action: 'revise', planPath: '/tmp/p.md', feedback })
+
+    // Overlay untouched.
+    expect(managed.planMode).toBe(true)
+    expect(calls.some(c => c.kind === 'setPlanMode')).toBe(false)
+    // The feedback went through the standard send path VERBATIM with the marker.
+    expect(host.sentUserMessages).toHaveLength(1)
+    expect(host.sentUserMessages[0]!.message).toBe(feedback)
+    expect(host.sentUserMessages[0]!.planReview).toEqual({ action: 'revise', planPath: '/tmp/p.md' })
+    // Old plan superseded.
+    expect((managed.messages.find(m => m.id === 'p1') as { planReviewState?: string }).planReviewState).toBe('superseded')
+    expect(events(calls).some(e => e.type === 'permission_mode_changed')).toBe(false)
+    expect(events(calls).some(e => e.type === 'plan_review_resolved' && e.action === 'revise')).toBe(true)
+    expect(managed.pendingPlanReview).toBeUndefined()
+  })
+
+  it('discard closes the overlay, marks discarded, sends nothing, and starts no turn', async () => {
+    const managed = makeManaged({ planMode: true })
+    const { host, calls } = makeHost(managed)
+    managed.messages.push({ id: 'p1', role: 'plan', planPath: '/tmp/p.md' })
+    managed.pendingPlanReview = { planPath: '/tmp/p.md', planMessageId: 'p1', submittedAt: 1 }
+
+    await resolvePlanReview(host, managed, { action: 'discard', planPath: '/tmp/p.md' })
+
+    expect(managed.planMode).toBe(false)
+    expect((managed.messages.find(m => m.id === 'p1') as { planReviewState?: string }).planReviewState).toBe('discarded')
+    expect(host.sentUserMessages).toHaveLength(0)
+    expect(calls.some(c => c.kind === 'sendMessage')).toBe(false)
+    expect(events(calls).some(e => e.type === 'plan_review_resolved' && e.action === 'discard')).toBe(true)
+    expect(managed.pendingPlanReview).toBeUndefined()
+  })
+
+  it('a resolution without a pending record is a logged no-op', async () => {
+    const { host, calls } = makeHost()
+    const managed = makeManaged({ planMode: true })
+    await resolvePlanReview(host, managed, { action: 'accept', planPath: '/tmp/p.md' })
+    expect(calls.some(c => c.kind === 'persist')).toBe(false)
+    expect(managed.planMode).toBe(true)
+  })
+})
+
+describe('plan-review: persistence round trip', () => {
+  it('a header with pendingPlanReview and a superseded plan message reads back unchanged (restart restores the review surface)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'plan-review-reload-'))
+    tempDirs.push(dir)
+    const sessionFile = join(dir, 'session.jsonl')
+    const header = {
+      id: 's-reload',
+      workspaceRootPath: '/tmp/ws',
+      createdAt: 1,
+      lastUsedAt: 2,
+      messageCount: 1,
+      tokenUsage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0 },
+      permissionMode: 'safe',
+      planMode: undefined,
+      pendingPlanReview: { planPath: '/tmp/p.md', planMessageId: 'p1', submittedAt: 5 },
+    }
+    const planMessage = { id: 'p1', role: 'plan', content: '# Plan', timestamp: 5, planPath: '/tmp/p.md' }
+    writeFileSync(sessionFile, `${JSON.stringify(header)}\n${JSON.stringify(planMessage)}\n`, 'utf-8')
+
+    const loaded = readSessionJsonl(sessionFile)
+    // The old jsonl plan message reads back unchanged (absent state = awaiting).
+    expect(loaded?.permissionMode).toBe('ask')
+    expect(loaded?.planMode).toBe(true)
+    expect(loaded?.pendingPlanReview).toEqual({ planPath: '/tmp/p.md', planMessageId: 'p1', submittedAt: 5 })
+    const messages = (loaded as unknown as { messages: Array<Record<string, unknown>> }).messages
+    expect(messages.find(m => m.id === 'p1')).toEqual(planMessage)
+    expect(messages.find(m => m.id === 'p1')?.planReviewState).toBeUndefined()
+  })
+})

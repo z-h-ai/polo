@@ -15,6 +15,7 @@ import { DELEGATE_RETURN_SUMMARY_CHARS, DELEGATE_TASK_SUMMARY_CHARS, recordDeleg
 import type { ResolvedDelegatePolicy } from '../../../shared/src/admin/delegate-policy'
 import { getAdminDelegatePolicy } from '@polo-ai/shared/config'
 import { createDelegateCoordinator, type DelegateCoordinator } from './delegate-coordinator'
+import { handlePlanSubmitted, resolvePlanReview as resolvePlanReviewTransition, type PlanReviewAction } from './plan-review'
 // POO-560 脑库卡 E：主进程接线（活的读 resolver / 结算观察 / 每回合目录）。
 import { buildSubAgentCatalogForTurn, createBrainLibraryAgentsResolver, observeDelegateSettlement } from './brain-library-service'
 // POO-534 出场② 的编排（pre-deliver-check.ts）。
@@ -1393,6 +1394,8 @@ interface ManagedSession {
   previousPermissionMode?: PermissionMode
   /** POO-565: session-level plan-mode overlay (read-only enforced when true) */
   planMode?: boolean
+  /** POO-565 U4: a submitted plan awaiting review (persisted on the header). */
+  pendingPlanReview?: { planPath: string; planMessageId: string; submittedAt: number }
   /** Centralized MCP client pool for this session's source connections */
   mcpPool?: McpClientPool
   /** HTTP MCP server exposing pool tools to external SDK subprocesses */
@@ -11870,77 +11873,11 @@ export class SessionManager implements ISessionManager {
 
       // Wire up onPlanSubmitted to add plan message to conversation
       // R38-2: registered through the authoritative guard inventory.
+      // POO-565 U4: the body lives in plan-review.ts (handlePlanSubmitted) —
+      // SessionManager only wires the host surface.
       managed.agent.onPlanSubmitted = this.guardManagedCallback(managed, 'agent.onPlanSubmitted', async (planPath) => {
         if (this.isOwnedCliSession(managed)) throw new Error('CLI_INTERACTIVE_REQUEST_UNSUPPORTED')
-        sessionLog.info(`Plan submitted for session ${managed.id}:`, planPath)
-        try {
-          // Read the plan file content
-          const planContent = await readFile(planPath, 'utf-8')
-
-          // Mark the SubmitPlan tool message as completed (it won't get a tool_result due to forceAbort)
-          const submitPlanMsg = managed.messages.find(
-            m => m.toolName?.includes('SubmitPlan') && m.toolStatus === 'executing'
-          )
-          if (submitPlanMsg) {
-            submitPlanMsg.toolStatus = 'completed'
-            submitPlanMsg.content = 'Plan submitted for review'
-            submitPlanMsg.toolResult = 'Plan submitted for review'
-          }
-
-          // Create a plan message
-          const planMessage = {
-            id: `plan-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-            role: 'plan' as const,
-            content: planContent,
-            timestamp: this.monotonic(),
-            planPath,
-          }
-
-          // Add to session messages
-          managed.messages.push(planMessage)
-
-          // Update lastMessageRole for badge display
-          managed.lastMessageRole = 'plan'
-
-          // Send event to renderer
-          this.sendEvent({
-            type: 'plan_submitted',
-            sessionId: managed.id,
-            message: planMessage,
-          }, managed.workspace.id)
-
-          // Interrupt execution - plan presentation is a stopping point
-          // The user needs to review and respond before continuing
-          if (managed.isProcessing && managed.agent) {
-            sessionLog.info(`Interrupting for plan submission in session ${managed.id}`)
-            managed.agent.interruptForHandoff(AbortReason.PlanSubmitted)
-            this.setProcessing(managed, false)
-            // POO-439: a first turn that ends in a plan handoff ends the turn
-            // without onProcessingStopped — consume the pending title here
-            // (exactly once; no-op when the turn already streamed text).
-            this.consumePendingTitleGeneration(managed)
-            // POO-134 F2: a plan review is part of the Goal run, not a
-            // failure — the goal stays running and the plan approval resumes
-            // the turn. Mark it so the goal's non-complete turn-end hook does
-            // not mis-attribute this interrupt as an error.
-            managed.goalPlanReviewPending = true
-
-            // Release browser overlay + session binding because the agent is no longer running.
-            // Plan submission pauses execution until user review, so browser ownership should not remain locked.
-            await releaseBrowserOwnershipOnForcedStop(
-              (sid) => this.getBrowserPaneManagerForSession(sid),
-              managed.id,
-            )
-
-            // Send complete event so renderer knows processing stopped (include tokenUsage for real-time updates)
-            this.sendEvent({ type: 'complete', sessionId: managed.id, tokenUsage: managed.tokenUsage }, managed.workspace.id)
-
-            // Persist session state
-            this.persistSession(managed)
-          }
-        } catch (error) {
-          sessionLog.error(`Failed to read plan file:`, error)
-        }
+        await handlePlanSubmitted(this.planReviewHost(), managed, planPath)
       })
 
       // Wire up onAuthRequest to add auth message to conversation and pause execution
@@ -12752,6 +12689,41 @@ export class SessionManager implements ISessionManager {
    * prompts, then sends the approval message through the normal sendMessage
    * path.
    */
+  /**
+   * POO-565 U4: the PlanReviewHost surface for plan-review.ts, wired to this
+   * manager's own machinery.
+   */
+  private planReviewHost() {
+    return {
+      sendEvent: (event: unknown, workspaceId?: string) => this.sendEvent(event as never, workspaceId),
+      monotonic: () => this.monotonic(),
+      setProcessing: (managed: never, value: boolean) => this.setProcessing(managed, value),
+      consumePendingTitleGeneration: (managed: never) => this.consumePendingTitleGeneration(managed),
+      getBrowserPaneManagerForSession: (sessionId: string) => this.getBrowserPaneManagerForSession(sessionId),
+      persistSession: (managed: never) => this.persistSession(managed),
+      setSessionPlanMode: (sessionId: string, value: boolean) => this.setSessionPlanMode(sessionId, value),
+      sendMessage: (sessionId: string, message: string, attachments?: unknown, storedAttachments?: unknown, options?: { planReview?: { action: 'revise'; planPath: string } }) =>
+        this.sendMessage(sessionId, message, attachments as never, storedAttachments as never, options as never),
+      releaseBrowserOwnershipOnForcedStop: (getManager: unknown, sessionId: string) =>
+        releaseBrowserOwnershipOnForcedStop(getManager as never, sessionId),
+    }
+  }
+
+  /**
+   * POO-565 U4 (D3): the single owner of plan-review transitions — accept /
+   * revise / discard. Desktop (sessionCommand) and the connector both land
+   * here; the plan message marker, overlay, pending record, persistence and
+   * the plan_review_resolved event are handled in plan-review.ts.
+   */
+  async resolvePlanReview(sessionId: string, action: PlanReviewAction): Promise<void> {
+    const managed = this.sessions.get(sessionId)
+    if (!managed) {
+      sessionLog.warn(`resolvePlanReview: session ${sessionId} not found`)
+      return
+    }
+    await resolvePlanReviewTransition(this.planReviewHost(), managed, action)
+  }
+
   async acceptPlan(sessionId: string, _planPath?: string): Promise<void> {
     const managed = this.sessions.get(sessionId)
     if (!managed) {
@@ -12759,13 +12731,10 @@ export class SessionManager implements ISessionManager {
       return
     }
 
-    // POO-565 (D2): accepting a plan no longer switches the permission mode —
-    // approving only closes the plan overlay; the base mode is untouched.
-
-    // POO-134 F2: the plan is approved — the review wait is over, so the
-    // goal's non-complete turn-end hook must no longer treat the interrupt
-    // as pending-plan.
-    managed.goalPlanReviewPending = undefined
+    // POO-565 U4 (D2/D3): the accept exit — overlay OFF, base mode untouched,
+    // plan message marked accepted, pendingPlanReview cleared, event sent.
+    // The caller still sends its own approval continuation message.
+    await resolvePlanReviewTransition(this.planReviewHost(), managed, { action: 'accept', planPath: _planPath ?? managed.pendingPlanReview?.planPath ?? '' })
 
     await this.sendMessage(sessionId, PLAN_APPROVAL_MESSAGE)
   }
@@ -14869,6 +14838,8 @@ export class SessionManager implements ISessionManager {
         // POO-450 (U6): file-selection reference snapshots, persisted verbatim
         // (point-in-time; the file-edit target reminder is NOT persisted).
         fileSelectionReferences: options?.fileSelectionReferences,
+        // POO-565 U4: the revise-feedback marker rides the standard send.
+        planReview: options?.planReview,
         ...(skillMentionResolution ? { skillMentions: skillMentionResolution.mentions } : {}),
       }
       managed.messages.push(userMessage)
@@ -15665,6 +15636,8 @@ export class SessionManager implements ISessionManager {
             // POO-450 (U6): file-selection reference snapshots, persisted
             // verbatim (point-in-time; the reminder block never persists).
             fileSelectionReferences: options?.fileSelectionReferences,
+            // POO-565 U4: the revise-feedback marker rides the standard send.
+            planReview: options?.planReview,
             ...(skillMentionResolution ? { skillMentions: skillMentionResolution.mentions } : {}),
           }
           turnUserMessageId = userMessage.id

@@ -456,6 +456,12 @@ export interface Message {
   }>;
   // Plan-specific fields (for role='plan')
   planPath?: string;  // Path to the plan markdown file
+  /** POO-565 U4: review state of a submitted plan. Absent = awaiting review.
+   *  The REVISE feedback is a separate USER message carrying planReview. */
+  planReviewState?: 'superseded' | 'accepted' | 'discarded';
+  /** POO-565 U4: marker on the REVISE feedback user message linking it to the
+   *  superseded plan it revises. */
+  planReview?: { action: 'revise'; planPath: string };
   // Auth-request-specific fields (for role='auth-request')
   authRequestId?: string;         // Unique ID for the auth request
   authRequestType?: AuthRequestType;
@@ -583,6 +589,8 @@ export interface StoredMessage {
   }>;
   // Plan-specific fields (for role='plan')
   planPath?: string;
+  /** POO-565 U4: review state of a submitted plan. Absent = awaiting review. */
+  planReviewState?: 'superseded' | 'accepted' | 'discarded';
   // Auth-request-specific fields (for role='auth-request')
   authRequestId?: string;
   authRequestType?: AuthRequestType;

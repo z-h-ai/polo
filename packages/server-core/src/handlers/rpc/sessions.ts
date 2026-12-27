@@ -833,6 +833,7 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
     'setSessionStatus',
     'setPermissionMode',
     'setPlanMode',
+    'resolvePlanReview',
     'setThinkingLevel',
     'updateWorkingDirectory',
     'setSources',
@@ -978,6 +979,15 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
       case 'setPlanMode':
         // POO-565: the SHIFT+TAB plan-overlay toggle.
         return sessionManager.setSessionPlanMode(sessionId, command.value)
+      case 'resolvePlanReview':
+        // POO-565 U4: accept / revise / discard — the single transition owner
+        // (plan-review.ts via SessionManager.resolvePlanReview).
+        return sessionManager.resolvePlanReview(
+          sessionId,
+          command.action === 'revise'
+            ? { action: 'revise', planPath: command.planPath, feedback: typeof command.feedback === 'string' ? command.feedback : '' }
+            : { action: command.action, planPath: command.planPath },
+        )
       case 'setThinkingLevel':
         // Validate thinking level before passing to session manager
         if (!isValidThinkingLevel(command.level)) {

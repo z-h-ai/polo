@@ -347,6 +347,17 @@ export interface PermissionModeChangedEvent {
  * discard / manual off). Mirrors PermissionModeChangedEvent's shape minus the
  * base-mode fields.
  */
+/**
+ * POO-565 U4: the pending plan review reached one of the three exits.
+ */
+export interface PlanReviewResolvedEvent {
+  type: 'plan_review_resolved'
+  sessionId: string
+  action: 'accept' | 'revise' | 'discard'
+  planPath: string
+  feedback?: string
+}
+
 export interface PlanModeChangedEvent {
   type: 'plan_mode_changed'
   sessionId: string
@@ -600,6 +611,7 @@ export type AgentEvent =
   | WorkingDirectoryErrorEvent
   | PermissionModeChangedEvent
   | PlanModeChangedEvent
+  | PlanReviewResolvedEvent
   | SessionModelChangedEvent
   | LLMConnectionChangedEvent
   | TaskBackgroundedEvent
@@ -631,6 +643,7 @@ export type Effect =
   | { type: 'generate_title'; sessionId: string; userMessage: string }
   | { type: 'permission_mode_changed'; sessionId: string; permissionMode: PermissionMode; previousPermissionMode?: PermissionMode; transitionDisplay?: string; modeVersion?: number; changedAt?: string; changedBy?: 'user' | 'system' | 'restore' | 'automation' | 'unknown' }
   | { type: 'plan_mode_changed'; sessionId: string; planMode: boolean; modeVersion?: number; changedAt?: string; changedBy?: 'user' | 'system' | 'restore' | 'automation' | 'unknown' }
+  | { type: 'plan_review_resolved'; sessionId: string; action: 'accept' | 'revise' | 'discard'; planPath: string; feedback?: string }
   | { type: 'restore_input'; text: string }
   | { type: 'toast_error'; message: string }
   | { type: 'goal_projection'; sessionId: string; projection: GoalProjection }
