@@ -1513,7 +1513,8 @@ export class ClaudeAgent extends BaseAgent {
     }
   }
 
-  // isInSafeMode() is now inherited from BaseAgent
+  // POO-565: isInSafeMode/cyclePermissionMode removed — the read-only gate is
+  // the session plan overlay in the mode manager.
 
   /**
    * Check if a tool requires permission and handle it
