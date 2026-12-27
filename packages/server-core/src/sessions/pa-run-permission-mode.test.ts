@@ -16,7 +16,23 @@ copyFileSync(
   join(import.meta.dir, '..', '..', '..', '..', 'apps', 'electron', 'resources', 'config-defaults.json'),
   join(configRoot, 'config-defaults.json'),
 )
-writeFileSync(join(configRoot, 'config.json'), JSON.stringify({ workspaces: [] }))
+// POO-565 U7: the plan-overlay-on default needs a Pi connection — with no
+// configured connection the backend gate resolves Claude and (correctly)
+// downgrades the plan overlay, so this fixture must pin one.
+writeFileSync(
+  join(configRoot, 'config.json'),
+  JSON.stringify({
+    workspaces: [],
+    llmConnections: [{
+      slug: 'pi-fixture',
+      name: 'Pi fixture',
+      providerType: 'pi',
+      authType: 'api_key',
+      defaultModel: 'claude-sonnet-4-5',
+    }],
+    defaultLlmConnection: 'pi-fixture',
+  }),
+)
 process.env.POLO_AI_CONFIG_DIR = configRoot
 
 const { SessionManager } = await import('./SessionManager.ts')
