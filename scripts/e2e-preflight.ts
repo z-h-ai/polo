@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * POO-494 — E2E 起跑环境预检（polo-acceptance-facts SKILL.md §1 八项自检的脚本化）。
+ * POO-494 — E2E 起跑环境预检（polo-ai-client-acceptance-facts SKILL.md §1 八项自检的脚本化）。
  *
  * 用法：
  *   bun scripts/e2e-preflight.ts --instance-root <路径> --worktree <路径> \

@@ -18,7 +18,7 @@
  * 缓存目录 `<worktree>/.gate-cache/<指纹>/` 存每泳道结果 JSON（lane-<name>.json）
  * 与完整日志（lane-<name>.log）。
  *
- * 行为约定（AGENTS.md「门禁分层与结果复用」）：
+ * 行为约定（.agents/skills/polo-ai-client-test-gates/SKILL.md「同一候选只补红」）：
  *   - 新指纹：三个泳道各跑一次（与 POO-344 现状语义完全一致，一次全量）；
  *   - 同指纹重跑：绿泳道跳过（含缓存绿），红泳道重跑——只补红；
  *   - 指纹变化：全重跑。
