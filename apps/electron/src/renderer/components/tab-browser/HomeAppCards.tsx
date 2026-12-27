@@ -3,6 +3,7 @@ import {
   BarChart3,
   BookOpen,
   Boxes,
+  Brain,
   Calculator,
   CalendarCheck,
   ClipboardCheck,
@@ -99,6 +100,16 @@ export function ConnectorAppIconTile() {
   )
 }
 
+/** The brain library's fixed tile (POO-562): the Brain glyph on the
+ * accent-soft ground — the same face as its TopBar tab icon. */
+export function BrainLibraryAppIconTile() {
+  return (
+    <span className="grid size-[42px] flex-none place-items-center rounded-[13px] bg-[var(--accent-soft)] text-accent"> {/* uio3-exempt: Q14-A 应用图标 tile */}
+      <Brain className="size-[18px]" aria-hidden="true" />
+    </span>
+  )
+}
+
 /** The 42px icon tile shared by the strip and the mid cards. Priority:
  * iconUrl image (an admin-set picture) → fixed-library glyph on its pastel
  * ground (Q13-A) → the letter tile every home surface has always painted. */
@@ -148,11 +159,17 @@ export interface HomeAppCardModel {
 
 export type HomeAppCardSortMode = 'recent' | 'frequent' | 'name'
 
+/** The RESIDENT rows (POO-486 connector + POO-562 brain library) — the
+ * always-present entries pin ahead of every usage-ordered row, in CALLER
+ * order among themselves. M3 (复查): usage records must never bury a
+ * resident door (「入口恒可达」— eight opened apps stay behind it). */
+const RESIDENT_HOME_APP_KEYS: ReadonlySet<string> = new Set(['connector', 'brain-library'])
+
 /**
- * The D4 order over generic rows: connector rows first (in caller order),
- * then most-recently-used first, unused rows by name (the toolbar's
- * recent/frequent/name modes share the same comparator; a new device with no
- * records degrades to name order — HOME5-S-11). Pure.
+ * The D4 order over generic rows: resident rows first (connector + brain
+ * library, in caller order), then most-recently-used first, unused rows by
+ * name (the toolbar's recent/frequent/name modes share the same comparator;
+ * a new device with no records degrades to name order — HOME5-S-11). Pure.
  */
 export function sortHomeAppCards<T extends HomeAppCardModel>(
   rows: readonly T[],
@@ -161,10 +178,11 @@ export function sortHomeAppCards<T extends HomeAppCardModel>(
 ): T[] {
   const decorated = rows.map((row, index) => ({ row, index }))
   decorated.sort((left, right) => {
-    if (left.row.key === 'connector') {
-      if (right.row.key !== 'connector') return -1
-    } else if (right.row.key === 'connector') {
-      return 1
+    const leftResident = RESIDENT_HOME_APP_KEYS.has(left.row.key)
+    const rightResident = RESIDENT_HOME_APP_KEYS.has(right.row.key)
+    if (leftResident || rightResident) {
+      if (leftResident && rightResident) return left.index - right.index
+      return leftResident ? -1 : 1
     }
     if (mode === 'name') {
       const byName = left.row.name.localeCompare(right.row.name)
@@ -245,7 +263,9 @@ export function HomeAppMidCard({ model, testId, identityKey, onOpen, disabledTit
     >
       {model.key === 'connector'
         ? <ConnectorAppIconTile />
-        : <HomeAppIconTile name={model.name} iconUrl={model.iconUrl} iconSpec={model.iconSpec} />}
+        : model.key === 'brain-library'
+          ? <BrainLibraryAppIconTile />
+          : <HomeAppIconTile name={model.name} iconUrl={model.iconUrl} iconSpec={model.iconSpec} />}
       <div className="flex min-w-0 flex-1 flex-col gap-[4px]">
         <div className="flex min-w-0 items-baseline gap-[8px]">
           <h3 className="m-0 min-w-0 truncate text-[16px] font-bold leading-[1.35]">{model.name}</h3>

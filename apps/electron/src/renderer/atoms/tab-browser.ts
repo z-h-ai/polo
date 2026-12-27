@@ -1,6 +1,9 @@
 import { atom } from 'jotai'
 import {
   adminConsoleTabId,
+  BRAIN_LIBRARY_APP_ID,
+  BRAIN_LIBRARY_TAB,
+  BRAIN_LIBRARY_TAB_ID,
   CONNECTOR_APP_ID,
   CONNECTOR_TAB,
   CONNECTOR_TAB_ID,
@@ -200,6 +203,27 @@ export const requestConnectorFocusAtom = atom(
   },
 )
 
+/**
+ * POO-562 (脑库卡 G): open-or-focus the singleton brain library tab (「脑库」).
+ * Same singleton pattern as the connector market tab — the constant id
+ * (`BRAIN_LIBRARY_TAB_ID`) plus the scope-keyed TabShellProvider make the tab
+ * a per-scope singleton: re-opening focuses the existing tab instead of
+ * stacking a duplicate. The tab persists across restarts (restore keeps it);
+ * its whole content state lives in the brain-library RPC responses, so the
+ * tab model carries nothing else.
+ */
+export const openBrainLibraryTabAtom = atom(
+  null,
+  (get, set) => {
+    if (!get(openTabsAtom).some((tab) => tab.id === BRAIN_LIBRARY_TAB_ID)) {
+      // Append like every other tab (POO-205 C4 R6: the ⌘-digit mapping is
+      // [Home, ...visible tabs] and must not renumber mid-session).
+      set(openTabsAtom, [...get(openTabsAtom), BRAIN_LIBRARY_TAB])
+    }
+    set(activeTabIdAtom, BRAIN_LIBRARY_TAB_ID)
+  },
+)
+
 export const openAppTabAtom = atom(
   null,
   (get, set, app: AppDefinition) => {
@@ -217,6 +241,13 @@ export const openAppTabAtom = atom(
     // location. Delegate to the singleton connector tab.
     if (app.id === CONNECTOR_APP_ID) {
       set(openConnectorTabAtom)
+      return
+    }
+
+    // POO-562 (脑库卡 G): the brain library builtin rides the same marker-URL
+    // discipline — `polo://brain-library` is never a webview location.
+    if (app.id === BRAIN_LIBRARY_APP_ID) {
+      set(openBrainLibraryTabAtom)
       return
     }
 

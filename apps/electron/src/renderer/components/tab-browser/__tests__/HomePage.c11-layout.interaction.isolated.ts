@@ -708,10 +708,13 @@ describe('C11 R16 管理技能入口', () => {
     await waitFor(() => expect(screen.getByTestId('home-app-hub')).toBeTruthy())
     expect(screen.getByTestId('home-apps-title')).toBeTruthy()
     expect(screen.queryByTestId('home-apps-manage-skills')).toBeNull()
-    // The row renders with ONLY the connector tile (strip head, POO-486).
+    // The row renders with ONLY the two 常驻 builtin tiles (POO-486 connector
+    // at the strip head + POO-562 brain library; no space apps without a
+    // committed space).
     const stripItems = screen.queryAllByTestId(/^home-apps-strip-item-/)
-    expect(stripItems).toHaveLength(1)
+    expect(stripItems).toHaveLength(2)
     expect(stripItems[0].getAttribute('data-testid')).toBe('home-apps-strip-item-connector')
+    expect(stripItems[1].getAttribute('data-testid')).toBe('home-apps-strip-item-brain-library')
   })
 })
 
