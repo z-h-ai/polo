@@ -994,10 +994,17 @@ export function FreeFormInput({
         // manual one and injects nothing itself; the NEXT turn's reinjection
         // reads this marker. No planPath → skip (未批准的计划不注入).
         if (planPath) {
-          await window.electronAPI.sessionCommand(sessionId, {
-            type: 'setApprovedPlan',
-            planPath,
-          })
+          // Review round-3 P2-5: aligned with the first handler — a marker
+          // write failure must not silently swallow the accept-and-compact
+          // click (the plan file is still on disk; reinjection is best-effort).
+          try {
+            await window.electronAPI.sessionCommand(sessionId, {
+              type: 'setApprovedPlan',
+              planPath,
+            })
+          } catch (error) {
+            console.error('[FreeFormInput] setApprovedPlan failed before accept-and-compact', error)
+          }
         }
       }
 

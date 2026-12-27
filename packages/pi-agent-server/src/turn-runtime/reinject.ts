@@ -439,7 +439,10 @@ export function buildReinjectMessage(
       const primaryRenderIndex = primaryIndex >= 0 ? primaryIndex : 0;
       const rest = items.filter((_, index) => index !== primaryRenderIndex);
       for (const item of [primary, ...rest.reverse()]) {
-        const isPrimary = item === primary;
+        // Review round-3 P2-2: the label is earned by an actual `primary`
+        // marker, not by slot position — a marked item still alive in the
+        // context must not promote the next item to "[primary requirement]".
+        const isPrimary = item.primary === true;
         const capped = escapeClosingTags(capChars(item.text.trim(), REINJECT_LIMITS.keyRequirementMaxChars));
         if (total + capped.length > REINJECT_LIMITS.keyRequirementsMaxTotalChars) continue;
         total += capped.length;
@@ -717,9 +720,20 @@ function requirementTextOf(framedText: string, rawTextOf?: (framedText: string) 
   const candidate = typeof raw === 'string' && raw.length > 0 ? raw : stripKnownFrameBlocks(framedText);
   // Round-3 P2-3: an approval message contributes only its attached draft.
   const approvalDraft = stripApprovalBoilerplate(candidate);
-  const text = (approvalDraft !== undefined ? approvalDraft : candidate).trim();
+  let text = (approvalDraft !== undefined ? approvalDraft : candidate).trim();
+  // Review round-3 P2-1: goal continuation prompts are system-generated user
+  // messages ("This is not a new user message") — only the supplements the
+  // user actually typed count as requirements; the objective/todo/criteria
+  // sections are already carried by the goal machinery.
+  if (text.includes('<goal_continuation')) {
+    const supplementsStart = text.indexOf('User supplements:');
+    if (supplementsStart < 0) return undefined;
+    const supplements = text.slice(supplementsStart + 'User supplements:'.length);
+    const nextSection = supplements.search(/\n(?!- )\S/);
+    text = (nextSection >= 0 ? supplements.slice(0, nextSection) : supplements).trim();
+  }
   if (isSystemBoilerplate(text)) return undefined;
-  return text;
+  return text || undefined;
 }
 
 /**
