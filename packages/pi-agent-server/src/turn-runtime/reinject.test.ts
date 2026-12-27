@@ -1,0 +1,374 @@
+import { describe, expect, it } from 'bun:test';
+import type { AgentMessage } from '@mariozechner/pi-agent-core';
+import type { TurnClock } from './turn-state-machine.ts';
+import { createTurnRuntime } from './turn-runtime.ts';
+import {
+  buildReinjectMessage,
+  createReinjectExecutor,
+  POLO_CONTEXT_RESTORED_CUSTOM_TYPE,
+  reinjectionDue,
+  type ReinjectionInputs,
+} from './reinject.ts';
+import { REINJECT_LIMITS } from './params.ts';
+
+/**
+ * POO-569 B1 — the post-compaction reinjection core (plan 测试映射 B1:
+ * 压缩后恰好注入一次；重复回合起点不重复).
+ *
+ * Pure layer: the judgment (compaction since the last injection + the
+ * survival guard) and the builder (verbatim sections, budgets, priority
+ * trim, no empty message). Executor layer: judge → collect → send exactly
+ * once. Runtime layer: the three call points fire the executor; a
+ * not-due judgment stays silent.
+ */
+
+// ---------------------------------------------------------------------------
+// The judgment
+// ---------------------------------------------------------------------------
+
+describe('POO-569 B1 reinjectionDue', () => {
+  const compaction = (): Record<string, unknown> => ({ type: 'compaction' });
+  const restored = (): Record<string, unknown> => ({ type: 'custom_message', customType: POLO_CONTEXT_RESTORED_CUSTOM_TYPE });
+  const other = (): Record<string, unknown> => ({ type: 'custom_message', customType: 'polo.compaction-event' });
+  const inContext = (): Record<string, unknown> => ({ role: 'custom', customType: POLO_CONTEXT_RESTORED_CUSTOM_TYPE });
+
+  it('no compaction → never due', () => {
+    expect(reinjectionDue([], [])).toBe(false);
+    expect(reinjectionDue([other(), restored()], [])).toBe(false);
+  });
+
+  it('compaction since the last injection (or none) → due', () => {
+    expect(reinjectionDue([compaction()], [])).toBe(true);
+    expect(reinjectionDue([compaction(), other()], [])).toBe(true);
+    expect(reinjectionDue([compaction(), restored()], [])).toBe(false); // injected after
+    expect(reinjectionDue([restored(), compaction()], [])).toBe(true); // the injection was cut by the compaction
+  });
+
+  it('the survival guard: an injection that survived a later cut is not duplicated', () => {
+    // Entry order says due (compaction appended after the injection), but the
+    // injected message is the newest entry — it survived the cut and is live.
+    expect(reinjectionDue([restored(), compaction()], [inContext()])).toBe(false);
+    // Once the context actually lost it, the same entries are due again.
+    expect(reinjectionDue([restored(), compaction()], [])).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The builder
+// ---------------------------------------------------------------------------
+
+describe('POO-569 B1 buildReinjectMessage', () => {
+  it('empty inputs → null (无可注入内容不追加空消息)', () => {
+    expect(buildReinjectMessage({}, 131_072)).toBeNull();
+    expect(buildReinjectMessage({ planText: '   ', keyRequirements: [] }, 131_072)).toBeNull();
+  });
+
+  it('verbatim sections with raw paths; the plan keeps its text byte-for-byte', () => {
+    const plan = '# Plan\n1. Edit /Users/wow/project/绝对路径/app.ts\n2. Run tests';
+    const built = buildReinjectMessage({ planText: plan }, 131_072);
+    expect(built).not.toBeNull();
+    expect(built!.content).toContain(`<approved-plan>\n${plan}\n</approved-plan>`);
+    expect(built!.content).toContain('<context-restored>');
+    expect(built!.content).toContain('/Users/wow/project/绝对路径/app.ts'); // 原始绝对路径，不改写
+  });
+
+  it('requirements carry the primary marker on the first entry', () => {
+    const built = buildReinjectMessage({
+      keyRequirements: [{ text: '全部用中文回复', primary: true }, { text: '不要动锁文件' }],
+    }, 131_072);
+    expect(built!.content).toContain('<key-requirements>');
+    expect(built!.content).toContain('- [primary requirement] 全部用中文回复');
+    expect(built!.content).toContain('- 不要动锁文件');
+    expect(built!.details.keyRequirements).toHaveLength(2);
+  });
+
+  it('budgets: the plan section caps at its char cap; the oversize item drops, not truncates mid-requirements', () => {
+    const longPlan = 'p'.repeat(REINJECT_LIMITS.planMaxChars + 5_000);
+    const built = buildReinjectMessage({ planText: longPlan }, 131_072)!;
+    const planStart = built.content.indexOf('<approved-plan>\n') + '<approved-plan>\n'.length;
+    const planEnd = built.content.indexOf('\n</approved-plan>');
+    expect(planEnd - planStart).toBe(REINJECT_LIMITS.planMaxChars);
+
+    // A requirement over the TOTAL cap leaves the earlier ones intact.
+    const built2 = buildReinjectMessage({
+      keyRequirements: [{ text: 'a'.repeat(1_200) }, { text: 'b'.repeat(REINJECT_LIMITS.keyRequirementsMaxTotalChars) }],
+    }, 131_072)!;
+    expect(built2.content).toContain('- [primary requirement] aaa');
+    expect(built2.content).not.toContain('- b'); // the oversize item dropped whole
+  });
+
+  it('over the total budget the LOWEST priority section is dropped first (files above saved-outputs above requirements above plan)', () => {
+    // A tiny window: budget = max(2000, floor(25000×0.08)) = 2000 tokens.
+    const bigFiles = Array.from({ length: 40 }, (_, i) => `read /abs/file-${i}.ts: ${'x'.repeat(400)}`); // way over 2000 tokens
+    const inputs: ReinjectionInputs = {
+      planText: 'the plan',
+      keyRequirements: [{ text: 'stay in Chinese' }],
+      recentFileLines: bigFiles,
+      savedOutputLines: ['/abs/long_responses/a.txt (12.3KB)'],
+    };
+    const built = buildReinjectMessage(inputs, 25_000)!;
+    expect(built.content).toContain('<approved-plan>'); // highest priority survives
+    expect(built.content).toContain('<key-requirements>');
+    expect(built.content).toContain('<saved-outputs>');
+    expect(built.content).not.toContain('<recent-files>'); // the files tier is the lowest here — dropped whole
+    // estimateTokens is ceil(chars/4): the kept content must be within the 2000-token budget.
+    expect(Math.ceil(built.content.length / 4)).toBeLessThanOrEqual(REINJECT_LIMITS.totalTokens(25_000));
+  });
+
+  it('when even the files tier is cheap, an oversize saved-outputs list drops before the requirements', () => {
+    const longSaved = Array.from({ length: 20 }, (_, i) => `/abs/very/long/path-${i}/output-${'y'.repeat(600)}.txt`);
+    const built = buildReinjectMessage({
+      planText: 'the plan',
+      keyRequirements: [{ text: 'stay in Chinese' }],
+      savedOutputLines: longSaved,
+    }, 25_000)!;
+    expect(built.content).toContain('<key-requirements>');
+    expect(built.content).toContain('<approved-plan>');
+    expect(built.content).not.toContain('<saved-outputs>');
+  });
+
+  it('the saved-outputs list caps at 20 entries', () => {
+    const lines = Array.from({ length: 30 }, (_, i) => `/abs/out-${i}.txt`);
+    const built = buildReinjectMessage({ savedOutputLines: lines }, 131_072)!;
+    expect(built.content).toContain('/abs/out-19.txt');
+    expect(built.content).not.toContain('/abs/out-20.txt');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The executor + the runtime call points
+// ---------------------------------------------------------------------------
+
+function fakeClock(): TurnClock {
+  let nextId = 1;
+  const timers = new Map<number, () => void>();
+  return {
+    setTimeout(callback) { timers.set(nextId++, callback); return nextId - 1; },
+    clearTimeout(handle) { timers.delete(handle as number); },
+    now: () => 0,
+  };
+}
+
+interface ExecutorFixture {
+  sent: Array<{ customType: string; content: string; display: boolean }>;
+  entries: Record<string, unknown>[];
+  context: Record<string, unknown>[];
+}
+
+function makeSessionWith(fixture: ExecutorFixture) {
+  return {
+    sendCustomMessage: async (message: { customType: string; content: string; display: boolean }) => {
+      fixture.sent.push(message);
+      fixture.context.push({ role: 'custom', customType: message.customType });
+    },
+    agent: { state: { messages: fixture.context } },
+    sessionManager: { getBranch: () => fixture.entries },
+  } as unknown as Parameters<typeof createReinjectExecutor>[0]['session'];
+}
+
+describe('POO-569 B1 createReinjectExecutor', () => {
+  it('compaction since the last injection → sends exactly once, display:false, no triggerTurn', async () => {
+    const fixture: ExecutorFixture = { sent: [], entries: [{ type: 'compaction' }], context: [] };
+    const executor = createReinjectExecutor({
+      session: makeSessionWith(fixture),
+      contextWindowTokens: () => 131_072,
+      collect: () => ({ planText: 'plan body' }),
+      debug: () => { },
+    });
+    expect(await executor.maybeReinject()).toBe(true);
+    expect(fixture.sent).toHaveLength(1);
+    expect(fixture.sent[0]!.customType).toBe(POLO_CONTEXT_RESTORED_CUSTOM_TYPE);
+    expect(fixture.sent[0]!.display).toBe(false);
+    // The second judgment sees the live injected message → no double send.
+    expect(await executor.maybeReinject()).toBe(false);
+    expect(fixture.sent).toHaveLength(1);
+  });
+
+  it('nothing injectable → judged due but NO empty message is appended', async () => {
+    const fixture: ExecutorFixture = { sent: [], entries: [{ type: 'compaction' }], context: [] };
+    const executor = createReinjectExecutor({
+      session: makeSessionWith(fixture),
+      contextWindowTokens: () => 131_072,
+      collect: () => ({}),
+      debug: () => { },
+    });
+    expect(await executor.maybeReinject()).toBe(false);
+    expect(fixture.sent).toHaveLength(0);
+    expect(fixture.context).toHaveLength(0);
+  });
+
+  it('a throwing collector degrades to no injection (never breaks the turn)', async () => {
+    const fixture: ExecutorFixture = { sent: [], entries: [{ type: 'compaction' }], context: [] };
+    const executor = createReinjectExecutor({
+      session: makeSessionWith(fixture),
+      contextWindowTokens: () => 131_072,
+      collect: () => { throw new Error('source exploded'); },
+      debug: () => { },
+    });
+    expect(await executor.maybeReinject()).toBe(false);
+    expect(fixture.sent).toHaveLength(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The runtime call points (scripted harness, the loop-breaker file's shape)
+// ---------------------------------------------------------------------------
+
+const OVERFLOW_MESSAGE = 'input token count (999999) exceeds the maximum number of tokens allowed (3000)';
+const usageAssistant = (): AgentMessage => ({
+  role: 'assistant', content: [{ type: 'text', text: 'busy' }], stopReason: 'stop',
+  usage: { totalTokens: 2500, input: 2500, output: 0, cacheRead: 0, cacheWrite: 0 },
+} as unknown as AgentMessage);
+
+function runtimeFakeSession(options: {
+  state: { messages: AgentMessage[] };
+  entries: unknown[];
+  contextWindow?: number;
+  prompt?: () => Promise<void>;
+  compact?: () => Promise<void>;
+}) {
+  const session = {
+    model: { contextWindow: options.contextWindow ?? 3000 },
+    agent: { state: options.state, continue: async () => { }, waitForIdle: async () => { } },
+    prompt: options.prompt ?? (async () => { }),
+    abort: async () => { },
+    compact: options.compact ?? (async () => ({ message: 'summary' })),
+    abortCompaction() { },
+    clearQueue() { },
+    subscribe: () => () => { },
+    _agentEventQueue: Promise.resolve(),
+    sessionManager: { getBranch: () => options.entries },
+  };
+  return session as unknown as Parameters<typeof createTurnRuntime>[0]['session'];
+}
+
+/**
+ * A judging executor stub: due when a compaction entry exists and the live
+ * context holds no restored message — the same shape as the real judgment,
+ * so the call-point tests exercise the runtime's interaction with it.
+ */
+function judgingExecutorStub(fixture: { entries: unknown[]; context: unknown[] }) {
+  return {
+    maybeReinject: async (): Promise<boolean> => {
+      const hasCompaction = fixture.entries.some(entry => (entry as { type?: string }).type === 'compaction');
+      if (!hasCompaction) return false;
+      if (fixture.context.some(message => (message as { customType?: string }).customType === POLO_CONTEXT_RESTORED_CUSTOM_TYPE)) return false;
+      fixture.context.push({ role: 'custom', customType: POLO_CONTEXT_RESTORED_CUSTOM_TYPE });
+      return true;
+    },
+  };
+}
+
+describe('POO-569 B1 the runtime call points', () => {
+  it('turn start with a compaction in the entries → injected once, then the reply still completes', async () => {
+    const state = { messages: [usageAssistant()] };
+    const fixture: { entries: unknown[]; context: unknown[] } = { entries: [{ type: 'compaction' }], context: [] };
+    let injections = 0;
+    const session = runtimeFakeSession({
+      state,
+      entries: fixture.entries,
+      prompt: async () => {
+        state.messages.push({ role: 'user', content: 'hi' } as unknown as AgentMessage);
+        state.messages.push({ role: 'assistant', content: [{ type: 'text', text: 'done' }], stopReason: 'stop' } as unknown as AgentMessage);
+      },
+    });
+    const events: Array<Record<string, unknown>> = [];
+    const runtime = createTurnRuntime({
+      session,
+      turnId: 'test-turn',
+      userMessage: 'hello',
+      emitEvent: event => events.push(event),
+      forwardEvent: event => events.push(event as unknown as Record<string, unknown>),
+      emitError: () => { },
+      reserveTokens: () => 16_384,
+      compactionChain: { run: async operation => operation() },
+      params: { firstEventTimeoutMs: 30_000, streamIdleTimeoutMs: 600_000, compactResendStartTimeoutMs: 10_000, drainDeadlineMs: 10_000, compactionDeadlineMs: 300_000 },
+      clock: fakeClock(),
+      debug: () => { },
+      reinject: {
+        maybeReinject: async () => {
+          const sent = await judgingExecutorStub(fixture).maybeReinject();
+          if (sent) injections += 1;
+          return sent;
+        },
+      },
+    });
+    await runtime.run();
+    expect(injections).toBe(1); // 恰好注入一次 — the second call point (pre-send
+    // compaction success) finds the restored message already live and stays
+    // silent (重复回合起点不重复).
+    const end = events.find(event => event.type === 'polo_turn_end') as { outcome?: string };
+    expect(end?.outcome).toBe('completed');
+  });
+
+  it('turn start with the restored message already live → the executor stays silent', async () => {
+    const state = { messages: [{ role: 'custom', customType: POLO_CONTEXT_RESTORED_CUSTOM_TYPE } as unknown as AgentMessage] };
+    const fixture: { entries: unknown[]; context: unknown[] } = { entries: [{ type: 'compaction' }], context: [{ role: 'custom', customType: POLO_CONTEXT_RESTORED_CUSTOM_TYPE }] };
+    let consulted = 0;
+    const session = runtimeFakeSession({
+      state,
+      entries: fixture.entries,
+    });
+    const events: Array<Record<string, unknown>> = [];
+    const runtime = createTurnRuntime({
+      session,
+      turnId: 'test-turn',
+      userMessage: 'hello',
+      emitEvent: event => events.push(event),
+      forwardEvent: event => events.push(event as unknown as Record<string, unknown>),
+      emitError: () => { },
+      reserveTokens: () => 16_384,
+      compactionChain: { run: async operation => operation() },
+      params: { firstEventTimeoutMs: 30_000, streamIdleTimeoutMs: 600_000, compactResendStartTimeoutMs: 10_000, drainDeadlineMs: 10_000, compactionDeadlineMs: 300_000 },
+      clock: fakeClock(),
+      debug: () => { },
+      reinject: {
+        maybeReinject: async () => { consulted += 1; return judgingExecutorStub(fixture).maybeReinject(); },
+      },
+    });
+    await runtime.run();
+    // The runtime calls unconditionally; the EXECUTOR's judgment keeps it
+    // silent (the restored message is already live — 重复回合起点不重复).
+    expect(consulted).toBe(1);
+    const end = events.find(event => event.type === 'polo_turn_end') as { outcome?: string };
+    expect(end?.outcome).toBe('no_response'); // no reply scripted; the judgment changed nothing
+  });
+
+  it('after an in-turn pre-send compaction success → injected BEFORE the model request', async () => {
+    const state = { messages: [usageAssistant()] };
+    const order: string[] = [];
+    const fixture: { entries: unknown[]; context: unknown[] } = { entries: [], context: [] };
+    const session = runtimeFakeSession({
+      state,
+      entries: fixture.entries,
+      prompt: async () => { order.push('prompt'); },
+      compact: async () => {
+        order.push('compact');
+        state.messages.length = 0;
+        state.messages.push({ role: 'compactionSummary', summary: 's' } as unknown as AgentMessage);
+        fixture.entries.push({ type: 'compaction' }); // the SDK appends the entry
+      },
+    });
+    const events: Array<Record<string, unknown>> = [];
+    const runtime = createTurnRuntime({
+      session,
+      turnId: 'test-turn',
+      userMessage: 'hello',
+      emitEvent: event => events.push(event),
+      forwardEvent: event => events.push(event as unknown as Record<string, unknown>),
+      emitError: () => { },
+      reserveTokens: () => 16_384,
+      compactionChain: { run: async operation => operation() },
+      params: { firstEventTimeoutMs: 30_000, streamIdleTimeoutMs: 600_000, compactResendStartTimeoutMs: 10_000, drainDeadlineMs: 10_000, compactionDeadlineMs: 300_000 },
+      clock: fakeClock(),
+      debug: () => { },
+      reinject: {
+        maybeReinject: async () => { const sent = await judgingExecutorStub(fixture).maybeReinject(); if (sent) order.push('reinject'); return sent; },
+      },
+    });
+    await runtime.run();
+    // Turn start: no compaction entry yet → silent; after the compaction
+    // success: due → inject; then the turn's own request.
+    expect(order).toEqual(['compact', 'reinject', 'prompt']);
+  });
+});

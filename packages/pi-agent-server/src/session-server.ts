@@ -28,6 +28,7 @@ import { PromptTurnContexts, createPiPromptEventDrain, type PromptTurnContext } 
 import { createPoloRetrySettingsManager } from './retry-policy.ts';
 import { createOutputLimitPolicy, installOutputLimitStream, installMicrocompactStream, type OutputLimitHooks, type OutputLimitPolicy } from './turn-runtime/output-limit.ts';
 import { DEFAULT_COMPACTION_RESERVE_TOKENS, createCompactionChain, runCompactionWithDeadline, appendCompactionEvent, branchEntriesOf, consecutiveRapidRefills } from './turn-runtime/compaction.ts';
+import { createReinjectExecutor } from './turn-runtime/reinject.ts';
 import { deriveCompactionParams, type CompactionModelShape } from './turn-runtime/compaction-policy.ts';
 import { clearedResultFileName } from './turn-runtime/microcompact.ts';
 import { CONTINUATION_LIMITS, zeroAutoCounters } from './turn-runtime/turn-state-machine.ts';
@@ -2580,6 +2581,20 @@ async function handleAdmittedPrompt(msg: Extract<InboundMessage, { type: 'prompt
       // POO-569 B4: the compaction-loop breaker's entry derivation (restart
       // proof — read fresh from the branch entries at every judgment).
       consecutiveRapidRefills: () => consecutiveRapidRefills(branchEntriesOf(session)),
+      // POO-569 B1: the post-compaction reinjection (judgment + idempotence
+      // live inside the executor; the runtime calls it at its three points).
+      // The collect() sources are filled by the following units: the plan
+      // path (B2), recent files + the envelope list (B3), key requirements
+      // (C1). Until then there is nothing injectable and the executor is a
+      // no-op (无可注入内容不追加空消息).
+      ...(TURN_RUNTIME_FLAGS.postCompactionReinject ? {
+        reinject: createReinjectExecutor({
+          session,
+          contextWindowTokens: () => piSession?.agent.state.model?.contextWindow ?? 0,
+          collect: () => ({}),
+          debug: turnRuntimeDebugLog,
+        }),
+      } : {}),
       compactionChain,
       compactionInstructions: initConfig?.compactionInstructions,
       // POO-480 unit 7: the raise surface + the truncated-tool gate.

@@ -91,6 +91,17 @@ export const TURN_RUNTIME_FLAGS = {
    * is never gated by this.
    */
   compactionLoopBreaker: true,
+  /**
+   * POO-569 B1 (plan 回滚)：false = no post-compaction reinjection — the
+   * worker never appends the polo.context-restored message at the turn start
+   * or after an in-turn compaction; transcript and requests stay
+   * byte-for-byte pre-B1. true = the executor (turn-runtime/reinject.ts)
+   * puts the approved plan / key requirements / recent files / saved-outputs
+   * back, budget-capped, when the session entries show a compaction since the
+   * last injection. Manual /compact is never an injection point (plan
+   * 最易做错 #1); it is covered by the NEXT turn's start judgment.
+   */
+  postCompactionReinject: true,
 }
 
 /**
