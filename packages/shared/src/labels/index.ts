@@ -21,5 +21,9 @@ export * from './values.ts';
 // Session label resolution (validate user input against configured labels)
 export * from './resolve.ts';
 
+// POO-514 V3: source label presets + idempotent seeding (pure tree
+// transforms — renderer-safe; the filesystem hookup lives in storage.ts).
+export * from './source-labels.ts';
+
 // Auto-labels: import directly from '@polo-ai/shared/labels/auto' to keep
 // regex evaluation code out of the renderer bundle (backend-only concern).

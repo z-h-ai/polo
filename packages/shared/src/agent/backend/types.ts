@@ -612,8 +612,11 @@ export interface AgentBackend {
   /**
    * Run a simple text completion using the backend's auth infrastructure.
    * Used for connection testing, title generation, and summarization.
+   * The optional options escalate the call onto the invocation-default model
+   * with a real thinking level (POO-516 修复轮 P1-4 — the front desk's
+   * escalated judge tier); without them the legacy mini shape applies.
    */
-  runMiniCompletion(prompt: string): Promise<string | null>;
+  runMiniCompletion(prompt: string, opts?: { thinkingLevel?: string }): Promise<string | null>;
 
   /**
    * Clean up resources (MCP connections, watchers, etc.)

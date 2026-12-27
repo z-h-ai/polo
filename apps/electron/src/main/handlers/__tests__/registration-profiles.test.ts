@@ -187,7 +187,7 @@ async function getExpectedCoreChannels(): Promise<Set<string>> {
 }
 
 async function getExpectedGuiChannels(): Promise<Set<string>> {
-  const [browser, system, workspace, settings, tabBrowser, localApps, genui, support, paymentCenter, connectors] = await Promise.all([
+  const [browser, system, workspace, settings, tabBrowser, localApps, genui, support, paymentCenter, connectors, firstRun, frontDesk] = await Promise.all([
     import('../browser'),
     import('../system'),
     import('../workspace'),
@@ -198,6 +198,8 @@ async function getExpectedGuiChannels(): Promise<Set<string>> {
     import('../support'),
     import('../payment-center'),
     import('../connectors'),
+    import('../first-run'),
+    import('../front-desk'),
   ])
 
   return new Set([
@@ -215,6 +217,14 @@ async function getExpectedGuiChannels(): Promise<Set<string>> {
     ...paymentCenter.HANDLED_CHANNELS,
     // POO-486 U0 — connector market handlers register in the GUI group too.
     ...connectors.HANDLED_CHANNELS,
+    // POO-516 V2 — first-run SETUP + 首次认识 handlers register in the GUI
+    // group too (insight:start/cancel are the V2 placeholders).
+    ...firstRun.HANDLED_CHANNELS,
+    // POO-516 修复轮（P1-11 同类缺口）: the V8 pin/unpin/listPins module was
+    // never listed here — the pin went stale exactly like the ipc-channels
+    // snapshot did, and the profile test could only keep passing because it
+    // compared against the stale pin itself.
+    ...frontDesk.HANDLED_CHANNELS,
   ])
 }
 

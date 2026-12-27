@@ -1,0 +1,12 @@
+{
+  "cmd": "aibot_msg_callback",
+  "headers": { "req_id": "cb-group-1" },
+  "body": {
+    "msgid": "msg-group-0004",
+    "msg_type": "text",
+    "chattype": "group",
+    "from": { "userid": "ENCRYPTED::aW1hZ2luZQ==" },
+    "text": { "content": "群里说话" },
+    "response": { "rsp_data": "group-echo" }
+  }
+}

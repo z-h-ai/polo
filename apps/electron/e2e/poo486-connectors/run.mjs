@@ -152,7 +152,9 @@ writeFileSync(join(evidence, 'results.json'), JSON.stringify(merged, null, 2))
 
 const failed = merged.checks.filter(c => !c.ok)
 console.log(`[poo486-connectors] total: ${merged.checks.length - failed.length} passed, ${failed.length} failed (main=${mainResult.code}, restore=${restoreCode}) → ${join(evidence, 'results.json')}`)
-process.exit(mainResult.code === 0 && restoreCode === 0 ? 0 : 1)
+// P1-11 修复轮: the exit code must reflect the CHECK results — a green
+// electron exit with red checks used to answer exit 0 (the false-✅ hole).
+process.exit(failed.length === 0 && mainResult.code === 0 && restoreCode === 0 ? 0 : 1)
 
 function readPhaseResults(name) {
   const file = join(evidence, `results-${name}.json`)

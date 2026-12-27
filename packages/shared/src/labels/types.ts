@@ -71,6 +71,22 @@ export interface LabelConfig {
    * Multiple rules = multiple ways to trigger (evaluated in order, all matches collected).
    */
   autoRules?: AutoLabelRule[];
+
+  /**
+   * POO-514 V3: which connector source this label represents (e.g.
+   * 'feishu' | 'wechat' | 'wecom' | 'dingtalk'). Set by the idempotent seed
+   * in source-labels.ts; the front desk uses it to tag sessions with the
+   * channel they came in on. Absent on every user-created label.
+   */
+  sourceTag?: string;
+
+  /**
+   * POO-514 V3: protected labels cannot be renamed or deleted (the sidebar
+   * disables both, the CRUD layer throws LABEL_PROTECTED). Only the source
+   * presets carry it; user labels are never protected. Read-tolerant: rows
+   * persisted before the field load as unprotected.
+   */
+  protected?: boolean;
 }
 
 /**

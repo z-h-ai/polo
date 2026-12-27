@@ -203,6 +203,7 @@ function handleBotMessage(
     text: string
     contextToken?: string
     refMessageId?: string
+    refMessageText?: string
     timestamp: number
     raw: unknown
   },
@@ -224,6 +225,7 @@ function handleBotMessage(
     text: msg.text,
     timestamp: msg.timestamp,
     ...(msg.refMessageId ? { refMessageId: msg.refMessageId } : {}),
+    ...(msg.refMessageText ? { refMessageText: msg.refMessageText } : {}),
   })
 }
 

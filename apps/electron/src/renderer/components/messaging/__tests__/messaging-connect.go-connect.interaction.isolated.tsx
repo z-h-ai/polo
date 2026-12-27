@@ -194,10 +194,18 @@ describe('POO-512 U3 去连接引导（PAGE-06）', () => {
 
     // 去连接 → the connector tab opens and the FEISHU card takes focus.
     toast?.fire()
+    const card = screen.getByTestId('connector-card-feishu')
+    // Poll focus by cheap IDENTITY checks. A failing expect().toBe() on two
+    // happy-dom elements eagerly builds a giant multi-second diff that
+    // BLOCKS the event loop (bun constructs the message at throw time) — the
+    // un-act React flush that lands the focus can't run, waitFor's budget
+    // starves, and the t=0 snapshot (activeElement = the unflushed element)
+    // becomes the reported failure under load. The real assertion runs once,
+    // after the poll succeeds.
     await waitFor(() => {
-      const card = screen.getByTestId('connector-card-feishu')
-      expect(document.activeElement).toBe(card)
-    })
+      if (document.activeElement !== card) throw new Error('connector card not focused yet')
+    }, { timeout: 5000 })
+    expect(document.activeElement).toBe(card)
   }, 15000)
 
   it('微信未连接：同样的「去连接」动作，点击后聚焦微信卡', async () => {
@@ -214,10 +222,13 @@ describe('POO-512 U3 去连接引导（PAGE-06）', () => {
     expect(toast?.actionLabel).toBe(GO_CONNECT_EN)
 
     toast?.fire()
+    const card = screen.getByTestId('connector-card-wechat')
+    // Same cheap-identity polling as the Feishu case: expect().toBe() on
+    // happy-dom elements builds its giant diff eagerly at throw time.
     await waitFor(() => {
-      const card = screen.getByTestId('connector-card-wechat')
-      expect(document.activeElement).toBe(card)
-    })
+      if (document.activeElement !== card) throw new Error('connector card not focused yet')
+    }, { timeout: 5000 })
+    expect(document.activeElement).toBe(card)
   }, 15000)
 
   it('Telegram 未连接：保持既有「去设置」分支不变', async () => {

@@ -32,6 +32,7 @@ export const FEISHU_CONNECTOR_PACKAGE: ConnectorPackage = {
         claimAccepted: '认主成功，以后这里就是我们的对话。',
         targetUnavailable: '收到了，但现在暂时没法开工，稍后再试。',
         scopeInactive: '这个空间现在不是 Polo 正在看的空间，先在 Polo 里切过去再聊。',
+        unpinAck: '好，这个聊天软件不再固定在刚才那个会话上。',
       },
     },
   },

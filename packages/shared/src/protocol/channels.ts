@@ -504,6 +504,25 @@ export const RPC_CHANNELS = {
     UPDATE_ORGANIZATION_CONTEXT_STORAGE: 'preferences:updateOrganizationContextStorage',
     GET_PRODUCT_SPACE_CONTEXT_STORAGE: 'preferences:getProductSpaceContextStorage',
     UPDATE_PRODUCT_SPACE_CONTEXT_STORAGE: 'preferences:updateProductSpaceContextStorage',
+    // POO-516 V2 — first-run SETUP + 首次认识 (all device-local; see routing.ts)
+    SHOULD_SHOW_SETUP: 'preferences:shouldShowSetup',
+    DISMISS_SETUP: 'preferences:dismissSetup',
+    DISMISS_INSIGHT: 'preferences:dismissInsight',
+    GET_USER_NOTE_ENTRIES: 'preferences:getUserNoteEntries',
+    UPSERT_USER_NOTE_ENTRY: 'preferences:upsertUserNoteEntry',
+    DELETE_USER_NOTE_ENTRY: 'preferences:deleteUserNoteEntry',
+    GET_FIRST_RUN_SUGGESTIONS: 'preferences:getFirstRunSuggestions',
+    DISMISS_FIRST_RUN_SUGGESTION: 'preferences:dismissFirstRunSuggestion',
+    GET_FRONT_DESK_EXCLUDED_PROJECTS: 'preferences:getFrontDeskExcludedProjects',
+    SET_FRONT_DESK_EXCLUDED_PROJECTS: 'preferences:setFrontDeskExcludedProjects',
+  },
+  // POO-516 V2 — the first-insight engine (认识): V2 declares the channels and
+  // the progress push; START is a placeholder until V13 lands the engine.
+  insight: {
+    START: 'insight:start',
+    CANCEL: 'insight:cancel',
+    /** Main → renderer push: { state: reading|thinking|done|capped|empty|failed, source? }. */
+    PROGRESS: 'insight:progress',
   },
   productSpace: {
     LIST: 'product-space:list',
@@ -1088,6 +1107,13 @@ export const RPC_CHANNELS = {
     DISMISS_PENDING_SENDER: 'messaging:access:dismissPending',
     ALLOW_PENDING_SENDER: 'messaging:access:allowPending',
     SET_BINDING_ACCESS: 'messaging:access:setBindingAccess',
+    // POO-514 V2: the session-menu 钉住/解除钉住 entry and its list read.
+    // The pinned binding survives and routes every platform message into the
+    // pinned session; not connected → CONNECTOR_NOT_CONNECTED (renderer
+    // turns it into 「去连接」). Handlers arrive with V8 (handlers/front-desk.ts).
+    PIN_CONNECTOR_CHANNEL: 'messaging:pinConnectorChannel',
+    UNPIN_CONNECTOR_CHANNEL: 'messaging:unpinConnectorChannel',
+    LIST_CONNECTOR_PINS: 'messaging:listConnectorPins',
   },
 } as const
 

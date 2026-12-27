@@ -1,0 +1,12 @@
+{
+  "cmd": "aibot_msg_callback",
+  "headers": { "req_id": "cb-image-1" },
+  "body": {
+    "msgid": "msg-image-0002",
+    "msg_type": "image",
+    "chattype": "single",
+    "from": { "userid": "ENCRYPTED::aW1hZ2luZQ==" },
+    "image": { "aeskey": "k", "url": "https://media.example/img" },
+    "response": { "rsp_data": "img-echo" }
+  }
+}

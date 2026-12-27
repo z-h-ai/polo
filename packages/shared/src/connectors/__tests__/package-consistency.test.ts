@@ -71,8 +71,9 @@ describe('connector package consistency', () => {
       capabilities: { data: true, messaging: true },
       auth: { flow: 'lark-cli-device', requiresAdmin: false },
     })
+    // POO-516 V11: wecom carries the messaging channel now (data + messaging).
     expect(BY_ID.get('wecom')).toMatchObject({
-      capabilities: { data: true, messaging: false },
+      capabilities: { data: true, messaging: true },
       auth: { flow: 'wecom-qr-or-credentials', requiresAdmin: false },
     })
     expect(BY_ID.get('wechat')).toMatchObject({
@@ -91,8 +92,9 @@ describe('connector package consistency', () => {
     expect(BY_ID.get('wechat')?.components.messaging?.firstMessageHint).toBe(true)
     expect(BY_ID.get('wechat')?.components.messaging?.welcome).toBeUndefined()
     expect(BY_ID.get('wechat')?.components.messaging?.platform).toBe('wechat')
-    // wecom / dingtalk: no messaging channel at all.
-    expect(BY_ID.get('wecom')?.components.messaging).toBeUndefined()
+    // POO-516 V11: wecom's messaging channel is declared (owner speaks first).
+    expect(BY_ID.get('wecom')?.components.messaging).toMatchObject({ platform: 'wecom', firstMessageHint: true })
+    // dingtalk: still no messaging channel at all.
     expect(BY_ID.get('dingtalk')?.components.messaging).toBeUndefined()
   })
 

@@ -28,6 +28,7 @@ import type {
   CanvasPanePopoutState,
   DeepLinkNavigation,
   NewWindowFailureReason,
+  FirstInsightProgress,
 } from './dto'
 import type { ProjectSkillDraftProposedEvent } from './project-skills'
 import type { ProjectPromptDraftProposedEvent } from './project-prompts'
@@ -77,6 +78,10 @@ export interface BroadcastEventMap {
   // payload carries the scope so renderer windows of OTHER account+space
   // combinations can ignore it).
   [RPC_CHANNELS.connectors.CHANGED]: [update: ConnectorInstancesChanged]
+
+  // POO-516 V2: first-insight progress (per-window push from the local main
+  // process while the 认识 engine of V13 reads sources and synthesizes).
+  [RPC_CHANNELS.insight.PROGRESS]: [progress: FirstInsightProgress]
 
   // Badge broadcasts (global). POO-467: `accent` marks WHY the badge shows —
   // 'needs' (waiting on the user, red) vs 'neutral' (new activity, quiet).

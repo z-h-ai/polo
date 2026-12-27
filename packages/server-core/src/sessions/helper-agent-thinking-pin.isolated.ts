@@ -142,3 +142,42 @@ test('the migration summary agent is created with the helper thinking pin (off)'
   expect(hit, 'migration summary agent created').toBeDefined()
   expect(hit!.session.thinkingLevel).toBe('off')
 })
+
+// POO-516 V15: the SESSION-LESS entry (runHeadlessCompletion) for the front
+// desk / insight engine. THE RULE (易错六处 #6): the level is decided BY THE
+// CALLER — the deep judgment passes its own tier and is NOT pinned off here
+// (these assertions are deliberately NOT folded into the session-bound
+// helper pins above); the MINI path's ARGUMENT DEFAULT is off, and the new
+// no-session mini call must stay pinned off.
+const connectionFixture = {
+  slug: 'conn-x', name: 'X', providerType: 'openai', authType: 'api_key',
+  models: ['deepseek-flash'], defaultModel: 'deepseek-flash', createdAt: 1,
+}
+
+test('POO-516 V15: the headless mini call defaults to the helper pin (off)', async () => {
+  const completion = await (sm as unknown as {
+    runHeadlessCompletion(input: Record<string, unknown>): Promise<string>
+  }).runHeadlessCompletion({ workspaceRootPath: workspaceRoot, prompt: 'judge', mini: true, connection: connectionFixture })
+  expect(completion).toBe('mocked summary')
+  const hit = captured.find(c => String(c.session.id).startsWith('headless-'))
+  expect(hit, 'headless agent created').toBeDefined()
+  expect(hit!.session.thinkingLevel).toBe('off')
+})
+
+test('POO-516 V15: an explicit caller level wins — the deep judgment is NOT pinned off here', async () => {
+  await (sm as unknown as {
+    runHeadlessCompletion(input: Record<string, unknown>): Promise<string>
+  }).runHeadlessCompletion({ workspaceRootPath: workspaceRoot, prompt: 'escalated judge', thinkingLevel: 'think', connection: connectionFixture })
+  const hit = captured.find(c => String(c.session.id).startsWith('headless-'))
+  expect(hit, 'headless agent created').toBeDefined()
+  expect(hit!.session.thinkingLevel).toBe('think')
+})
+
+test('POO-516 V15: absent level on the non-mini path stays un-pinned (backend default resolution)', async () => {
+  await (sm as unknown as {
+    runHeadlessCompletion(input: Record<string, unknown>): Promise<string>
+  }).runHeadlessCompletion({ workspaceRootPath: workspaceRoot, prompt: 'default tier', connection: connectionFixture })
+  const hit = captured.find(c => String(c.session.id).startsWith('headless-'))
+  expect(hit, 'headless agent created').toBeDefined()
+  expect(hit!.session.thinkingLevel).toBeUndefined()
+})

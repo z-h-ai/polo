@@ -338,6 +338,30 @@ export class MessagingGatewayRegistry implements IMessagingGatewayRegistry {
     await adapter.initialize({})
     state.gateway.registerExternalAdapter(adapter)
     await state.gateway.start()
+    // POO-516 修复轮（P1-7）: the runtime STATE TABLE must reflect the
+    // external channel too — useMessagingConnect reads
+    // cfg.runtime[platform].connected for the card/menu; a register without
+    // this write leaves connected:false while the channel is live (the
+    // 「还没有连接…」 toast on a connected wecom/lark card, pin unreachable).
+    this.setPlatformRuntime(workspaceId, state, adapter.platform, {
+      connected: adapter.isConnected(),
+      state: adapter.isConnected() ? 'connected' : 'disconnected',
+      lastError: undefined,
+    })
+  }
+
+  /**
+   * POO-514 V7: the adapter accessor for the connector-channel host — the
+   * front desk's 'replied' decisions are delivered BY THE CONTROLLER (the
+   * host deps) through the platform's own adapter; the front desk never
+   * touches adapters itself (易错六处 #3).
+   */
+  getBindingStore(workspaceId: string): import('./binding-store').BindingStore | undefined {
+    return this.workspaces.get(workspaceId)?.gateway.getBindingStore()
+  }
+
+  getAdapterFor(workspaceId: string, platform: PlatformType): PlatformAdapter | undefined {
+    return this.workspaces.get(workspaceId)?.gateway.getAdapter(platform)
   }
 
   /** Remove the platform's EXTERNAL adapter (U7 断开: stop the bridged channel). */
@@ -345,6 +369,12 @@ export class MessagingGatewayRegistry implements IMessagingGatewayRegistry {
     const state = this.workspaces.get(workspaceId)
     if (!state) return
     await state.gateway.unregisterAdapter(platform)
+    // POO-516 修复轮（P1-7）: mirror the unregister into the runtime table —
+    // the card must read 断开 the moment the channel adapter is gone.
+    this.setPlatformRuntime(workspaceId, state, platform, {
+      connected: false,
+      state: 'disconnected',
+    })
   }
 
   async stopAll(): Promise<void> {
@@ -372,6 +402,7 @@ export class MessagingGatewayRegistry implements IMessagingGatewayRegistry {
         whatsapp: cloneRuntime(state.runtime.whatsapp),
         lark: cloneRuntime(state.runtime.lark),
         wechat: cloneRuntime(state.runtime.wechat),
+        wecom: cloneRuntime(state.runtime.wecom),
       },
     }
   }
@@ -1397,6 +1428,12 @@ export class MessagingGatewayRegistry implements IMessagingGatewayRegistry {
         whatsapp: createRuntime('whatsapp', isPlatformConfigured(cfg, 'whatsapp')),
         lark: createRuntime('lark', isPlatformConfigured(cfg, 'lark')),
         wechat: createRuntime('wechat', isPlatformConfigured(cfg, 'wechat')),
+        // POO-516 V11: the wecom runtime state row exists (the connected
+        // card + platform status read it), but wecom deliberately STAYS OUT
+        // of the built-in restore (:176) and inspection (:432) arrays — the
+        // bridged adapter is lifecycle-owned by the wecom channel
+        // orchestrator; the inspection would unregister it.
+        wecom: createRuntime('wecom', false),
       },
     }
     this.workspaces.set(workspaceId, state)
@@ -1954,8 +1991,10 @@ function toWechatUiEvent(event: WeChatEvent): WechatUiBroadcastEvent {
   }
 }
 
-function isKnownPlatform(p: string): p is PlatformType {
-  return p === 'telegram' || p === 'whatsapp' || p === 'lark' || p === 'wechat'
+/** POO-516 V11: exported — the wecom platform's knownness is pinned by tests
+ * and consumed by the orchestrator-facing surfaces. */
+export function isKnownPlatform(p: string): p is PlatformType {
+  return p === 'telegram' || p === 'whatsapp' || p === 'lark' || p === 'wechat' || p === 'wecom'
 }
 
 function capitalize(value: string): string {

@@ -43,6 +43,10 @@ const FAILURE_TOAST_KEYS: Record<string, string> = {
   // POO-512/513: the messaging channel's failure families (feishu channel).
   messaging_unavailable: 'connector.feishu.fail.messagingUnavailable',
   revoked: 'connector.feishu.fail.revoked',
+  // POO-516 V11: the wecom channel's terminal states (人话提示).
+  permission_denied: 'connector.card.wecomPermissionDenied',
+  kicked: 'connector.card.wecomKicked',
+
 }
 
 /**

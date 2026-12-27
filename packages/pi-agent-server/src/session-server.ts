@@ -212,7 +212,13 @@ type InboundMessage =
   | { type: 'tool_execute_response'; requestId: string; result: { content: string; isError: boolean }; activeSessionTools?: string[] }
   | { type: 'pre_tool_use_response'; requestId: string; action: 'allow' | 'block' | 'modify'; input?: Record<string, unknown>; reason?: string }
   | { type: 'abort'; canonicalTurnId?: string }
-  | { type: 'mini_completion'; id: string; prompt: string }
+  | {
+      type: 'mini_completion'; id: string; prompt: string
+      /** R2 B5 (escalated tier): ride the connection DEFAULT model instead of the mini model. */
+      model?: string
+      /** R2 B5 (escalated tier): a REAL thinking level (polo ids) instead of the pinned off. */
+      thinkingLevel?: 'off' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+    }
   | {
       type: 'llm_query';
       id: string;
@@ -1736,6 +1742,8 @@ async function queryLlm(
      * built-in tools, no extensions, no global/project settings discovery.
      */
     isolation?: 'no-tools';
+    /** R2 B5 (escalated tier): override the pinned-off helper thinking for THIS query. */
+    thinkingLevelOverride?: 'off' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
     /**
      * POO-533 信封字段（LLMQueryRequest 形状不变）：思考档位与严格型号。
      * strictModel 为真时模型不兼容/解析不到直接失败（不回退）——型号是
@@ -1816,8 +1824,10 @@ async function queryLlm(
       // POO-435 (review M4): helper calls (mini completions for titles /
       // summaries, call_llm queries) stay pinned to thinking off — without
       // this the pi default ('medium') leaks into every auxiliary call.
-      // POO-533: 信封带 thinkingLevel 时用它（换脑的思考按策略解析，BD-07）。
-      thinkingLevel: THINKING_TO_PI[(hooks?.thinkingLevel ?? HELPER_THINKING_LEVEL) as keyof typeof THINKING_TO_PI] ?? THINKING_TO_PI[HELPER_THINKING_LEVEL],
+      // R2 B5: the escalated judge tier overrides the pin for its own call;
+      // otherwise the POO-533 envelope thinking applies (换脑的思考按策略解析，BD-07);
+      // else the pinned-off helper default.
+      thinkingLevel: THINKING_TO_PI[(hooks?.thinkingLevelOverride ?? hooks?.thinkingLevel ?? HELPER_THINKING_LEVEL) as keyof typeof THINKING_TO_PI] ?? THINKING_TO_PI[HELPER_THINKING_LEVEL],
     };
 
     // POO-134 verification isolation: `tools: []` alone is only an allowlist —
@@ -2592,7 +2602,13 @@ async function handleMiniCompletion(msg: Extract<InboundMessage, { type: 'mini_c
   // as 'error' messages instead of being swallowed and returned as null.
   // runMiniCompletion is kept for the summarize callback where null is acceptable.
   try {
-    const result = await queryLlm({ prompt: msg.prompt });
+    // R2 B5: the escalated tier's model + thinking level ride through — the
+    // ephemeral session runs the CONNECTION DEFAULT model at a real thinking
+    // level instead of the pinned-off mini shape.
+    const result = await queryLlm(
+      { prompt: msg.prompt, ...(msg.model !== undefined ? { model: msg.model } : {}) },
+      msg.thinkingLevel !== undefined ? { thinkingLevelOverride: msg.thinkingLevel } : undefined,
+    );
     send({ type: 'mini_completion_result', id: msg.id, text: result.text || null });
   } catch (error) {
     const errorMsg = error instanceof Error ? error.message : String(error);

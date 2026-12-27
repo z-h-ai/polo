@@ -489,9 +489,24 @@ export class FeishuChannelOrchestrator {
     const adapter = new BridgedAdapter({
       platform: 'lark',
       sendText: async (channelId, text) => {
-        const sent = await sendBotText(this.channelContext(scope), channelId, text)
+        // R2 B3: a text carrying the renderer's markdown link form (来源行 +
+        // poloai:// deep link — only emitted when this adapter declares
+        // outboundLinks) rides the CLI's `--markdown` post form so the link
+        // is actually clickable in the Feishu client; plain text stays
+        // `--text`.
+        // R3 顺手: the label may carry ESCAPED brackets (the renderer escapes
+        // [ ] in session titles — 「修复 P0] 登录问题」 ships as 修复 P0\]
+        // 登录问题); the old [^\]] scan stopped at the escape and misrouted
+        // the reply to plain --text (raw backslashes on screen).
+        const rich = /\[(?:[^\]\\]|\\.)+\]\([^)\\]+\)/.test(text)
+        const sent = await sendBotText(this.channelContext(scope), channelId, text, { rich })
         return { messageId: sent.messageId ?? `local-${Date.now()}` }
       },
+      // POO-516 修复轮（P1-9）: the feishu bot text renders the poloai://
+      // deep link as a clickable URL — declare the capability so the 来源行
+      // ships its linkUrl (the renderer gates the markdown form on it; a
+      // link-less adapter would silently drop the V9 deep link forever).
+      outboundLinks: true,
       logger: config.logger as never,
     })
     const channel: LiveChannel = {

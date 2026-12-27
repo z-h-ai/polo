@@ -19,6 +19,23 @@ import { ProductSpaceProvider } from '@/context/ProductSpaceContext'
 // Bun does not execute Vite import.meta.glob in the theme loader.
 mock.module('@/context/ThemeContext', () => ({ useOptionalTheme: () => undefined }))
 
+// POO-486 merge: HomePage → FirstRunSetupDialog → ConnectCard imports
+// ConnectorBrandIcon, which imports brand image assets directly. Under bun
+// test the loader pick for them is unstable (sometimes the file loader,
+// sometimes transpile-as-JS — the jpg fails with "Expected \";\"", the svgs
+// with "Legacy HTML comments not implemented yet"). Pin every asset the
+// component imports before the component graph is imported.
+mock.module('@/assets/messaging-icons/feishu-app-icon.jpg', () => ({
+  default: 'data:image/jpeg;base64,',
+}))
+for (const svgSpec of [
+  '@/assets/messaging-icons/dingtalk.svg',
+  '@/assets/messaging-icons/wecom.svg',
+  '@/assets/messaging-icons/wechat.svg',
+]) {
+  mock.module(svgSpec, () => ({ default: 'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22/%3E' }))
+}
+
 
 // Register only when no window exists yet (shared bun test process): another
 // test file may have registered Happy DOM first — see
@@ -108,6 +125,9 @@ mock.module('@/context/AppShellContext', () => ({
   AppShellProvider: ({ children }: { children?: unknown }) => children ?? null,
   useOptionalAppShellContext: () => ({ activeWorkspaceId: 'workspace-round2' }),
   useAppShellContext: () => ({ activeWorkspaceId: 'workspace-round2' }),
+  // POO-486 merge: EditPopover (in HomePage's graph) imports this named
+  // export now; null = uncommitted space, the popover stays enabled.
+  useActiveWorkspace: () => null,
 }))
 
 // Per-tree hook override: lets one test mount HomePages on DIFFERENT

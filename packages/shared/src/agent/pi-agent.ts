@@ -5379,7 +5379,7 @@ export class PiAgent extends BaseAgent {
    * Run a simple text completion via the subprocess.
    * Sends a mini_completion request and waits for the result.
    */
-  async runMiniCompletion(prompt: string): Promise<string | null> {
+  async runMiniCompletion(prompt: string, opts?: { thinkingLevel?: ThinkingLevel }): Promise<string | null> {
     // If subprocess isn't running, spawn it
     await this.ensureSubprocess();
 
@@ -5388,7 +5388,21 @@ export class PiAgent extends BaseAgent {
       this.pendingMiniCompletions.set(id, { resolve, reject });
     });
 
-    this.send({ type: 'mini_completion', id, prompt });
+    // R2 B5: the escalated tier rides the CONNECTION DEFAULT model (this
+    // session's runtime model — NOT the mini model) at a REAL thinking
+    // level; without the option the wire request stays exactly as before
+    // (subprocess picks the mini model, thinking pinned off).
+    const escalated = opts?.thinkingLevel !== undefined && opts.thinkingLevel !== 'off';
+    const escalatedModel = escalated
+      ? (this._model || this.config.model || undefined)
+      : undefined;
+    this.send({
+      type: 'mini_completion',
+      id,
+      prompt,
+      ...(escalatedModel !== undefined ? { model: escalatedModel } : {}),
+      ...(escalated ? { thinkingLevel: opts!.thinkingLevel! } : {}),
+    });
 
     // Keep this aligned with the subprocess-side queryLlm timeout.
     const timeout = new Promise<string | null>((resolve) => {

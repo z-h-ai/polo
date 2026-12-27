@@ -288,3 +288,60 @@ describe('BindingStore — threadId (Telegram supergroup topics)', () => {
     expect(store.findByChannel('telegram', 'dm-chat', 5)).toBeUndefined()
   })
 })
+
+// ---------------------------------------------------------------------------
+// POO-495/514 V1 — binding `pinned` (optional, read-tolerant)
+// ---------------------------------------------------------------------------
+
+describe('BindingStore — pinned (POO-495/514 V1)', () => {
+  it('persists pinned=true and reads it back across instances', () => {
+    const a = new BindingStore(dir)
+    a.bind('ws1', 'sess-P', 'lark', 'ou_owner', undefined, undefined, undefined, true)
+
+    const b = new BindingStore(dir)
+    const hit = b.findByChannel('lark', 'ou_owner')
+    expect(hit?.sessionId).toBe('sess-P')
+    expect(hit?.pinned).toBe(true)
+  })
+
+  it('binds without pinned stay unpinned (no field, reads undefined)', () => {
+    const store = new BindingStore(dir)
+    const binding = store.bind('ws1', 'sess', 'lark', 'ou_owner')
+    expect('pinned' in binding).toBe(false)
+    expect(binding.pinned).toBeUndefined()
+    expect(binding.pinned === true).toBe(false)
+  })
+
+  it('rebinding with pinned=false lands an explicit false (the unpin)', () => {
+    const store = new BindingStore(dir)
+    store.bind('ws1', 'sess-A', 'lark', 'ou_owner', undefined, undefined, undefined, true)
+    store.bind('ws1', 'sess-B', 'lark', 'ou_owner', undefined, undefined, undefined, false)
+    const hit = store.findByChannel('lark', 'ou_owner')
+    expect(hit?.sessionId).toBe('sess-B')
+    expect(hit?.pinned).toBe(false)
+  })
+
+  it('legacy rows on disk without pinned load as unpinned (read-tolerant)', () => {
+    // Pre-front-desk data: no pinned field at all.
+    writeFileSync(
+      join(dir, 'bindings.json'),
+      JSON.stringify([
+        {
+          id: 'legacy-pin-1',
+          workspaceId: 'ws1',
+          sessionId: 'sess-old',
+          platform: 'lark',
+          channelId: 'ou_old',
+          enabled: true,
+          createdAt: 1,
+          config: {},
+        },
+      ]),
+    )
+    const store = new BindingStore(dir)
+    const hit = store.findByChannel('lark', 'ou_old')
+    expect(hit?.sessionId).toBe('sess-old')
+    expect(hit?.pinned).toBeUndefined()
+    expect(hit?.pinned === true).toBe(false)
+  })
+})

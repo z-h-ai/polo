@@ -87,6 +87,15 @@ export interface WechatBotMessage {
    * Undefined without a quote.
    */
   refMessageId?: string
+  /**
+   * POO-516 修复轮（P1-8）: the QUOTED message's text (`ref_msg` carries the
+   * quote's content next to the id) — the adapter maps it to
+   * `IncomingMessage.quotedText` for the gateway's quotedText prefix lookup
+   * (WeCom replies have no message ids at all; WeChat quotes give BOTH, and
+   * the text is the fallback when the id is stale). Undefined without a
+   * quote or an unreadable quote body.
+   */
+  refMessageText?: string
   /** Unix ms (server create_time when present, else receipt time). */
   timestamp: number
   raw: unknown
@@ -457,12 +466,16 @@ function parseBotMessage(raw: Record<string, unknown>): WechatBotMessage {
   // tolerant so a missing ref_msg degrades to plain routing (current
   // behavior).
   const refMessageId = parseRefMessageId(itemList)
+  // POO-516 修复轮（P1-8）: the quote's text rides ref_msg next to the id —
+  // leniently extracted, absent (key omitted) without a readable quote.
+  const refMessageText = parseRefMessageText(itemList)
   return {
     messageId,
     senderId: typeof raw.from_user_id === 'string' ? raw.from_user_id : '',
     text: textFromItemList(itemList),
     contextToken: typeof raw.context_token === 'string' ? raw.context_token : undefined,
     ...(refMessageId ? { refMessageId } : {}),
+    ...(refMessageText ? { refMessageText } : {}),
     timestamp: createTime && createTime > 0 ? createTime * 1000 : Date.now(),
     raw,
   }
@@ -474,6 +487,39 @@ function parseBotMessage(raw: Record<string, unknown>): WechatBotMessage {
  * use; anything missing/mistyped yields undefined (no quote) instead of a
  * fabricated id.
  */
+/**
+ * POO-516 修复轮（P1-8）: lenient quoted-message TEXT extraction. The quote
+ * body (`item_list[].ref_msg`) carries the quoted content next to the id —
+ * probed as `message_item.title` / `message_item.content` / `ref_msg.title`
+ * / `ref_msg.content`; the first non-empty trimmed string wins, anything
+ * missing/mistyped yields undefined (no quote text).
+ */
+function parseRefMessageText(
+  itemList: Array<Record<string, unknown>> | undefined,
+): string | undefined {
+  if (!itemList) return undefined
+  for (const item of itemList) {
+    const refMsg = item.ref_msg
+    if (!refMsg || typeof refMsg !== 'object') continue
+    const refRecord = refMsg as Record<string, unknown>
+    const messageItem = refRecord.message_item
+    const candidates: Array<Record<string, unknown> | undefined> = [
+      messageItem && typeof messageItem === 'object' && !Array.isArray(messageItem)
+        ? messageItem as Record<string, unknown>
+        : undefined,
+      refRecord,
+    ]
+    for (const candidate of candidates) {
+      if (!candidate) continue
+      for (const field of ['title', 'content'] as const) {
+        const value = candidate[field]
+        if (typeof value === 'string' && value.trim()) return value.trim()
+      }
+    }
+  }
+  return undefined
+}
+
 function parseRefMessageId(
   itemList: Array<Record<string, unknown>> | undefined,
 ): string | undefined {

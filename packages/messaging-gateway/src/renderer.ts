@@ -140,6 +140,12 @@ export type PermissionMessageRecorder = (
 export type OutboundMessageRecorder = (
   binding: ChannelBinding,
   sent: SentMessage,
+  /**
+   * POO-516 修复轮（P1-8）: the text that was sent — the outbound log's
+   * quote-prefix lookup needs the prefix of WHAT THE USER WILL QUOTE.
+   * Optional for compat with existing recorders.
+   */
+  text?: string,
 ) => void
 
 export class Renderer {
@@ -150,16 +156,23 @@ export class Renderer {
   private readonly recordPermissionMessage: PermissionMessageRecorder | undefined
   private readonly recordOutbound: OutboundMessageRecorder | undefined
 
+  /** POO-514 V7: the 来源行 resolver ({项目名} › {会话标题}); null = none. */
+  private readonly sourceLine:
+    | ((binding: ChannelBinding) => Promise<{ text: string; linkUrl?: string } | null>)
+    | undefined
+
   constructor(deps?: {
     planTokens?: PlanTokenRegistry
     recordPlanMessage?: PlanMessageRecorder
     recordPermissionMessage?: PermissionMessageRecorder
     recordOutbound?: OutboundMessageRecorder
+    sourceLine?: (binding: ChannelBinding) => Promise<{ text: string; linkUrl?: string } | null>
   }) {
     this.planTokens = deps?.planTokens
     this.recordPlanMessage = deps?.recordPlanMessage
     this.recordPermissionMessage = deps?.recordPermissionMessage
     this.recordOutbound = deps?.recordOutbound
+    this.sourceLine = deps?.sourceLine
   }
 
   private getState(bindingId: string): RenderState {
@@ -251,7 +264,7 @@ export class Renderer {
             await this.tryEditMessage(adapter, binding, state.streamingMessageId, text.trim(), state)
           }
         } else if (text.trim()) {
-          await this.sendText(adapter, binding, text.trim())
+          await this.sendReplyText(adapter, binding, text.trim())
         }
 
         state.textBuffer = ''
@@ -263,7 +276,7 @@ export class Renderer {
       case 'complete': {
         this.cancelEditTimer(state)
         if (state.textBuffer.trim() && !state.streamingMessageId) {
-          await this.sendText(adapter, binding, state.textBuffer.trim())
+          await this.sendReplyText(adapter, binding, state.textBuffer.trim())
         }
         this.resetRun(state)
         break
@@ -413,7 +426,7 @@ export class Renderer {
           // Telegram "message is not modified" errors and keeps a trace.
         } else if (finalText) {
           // Adapter can't edit (WhatsApp) — send one message at the end.
-          await this.sendText(adapter, binding, finalText)
+          await this.sendReplyText(adapter, binding, finalText)
         }
         this.resetRun(state)
         return
@@ -482,7 +495,7 @@ export class Renderer {
         // staying silent when the run ends on a tool call.
         const finalText = (state.finalBuffer.trim() || state.lastAssistantText.trim())
         if (finalText) {
-          await this.sendText(adapter, binding, finalText)
+          await this.sendReplyText(adapter, binding, finalText)
         }
         this.resetRun(state)
         return
@@ -702,6 +715,41 @@ Approve in the desktop app to continue.`,
   }
 
   /** Send text, splitting if it exceeds platform limits. */
+  /**
+   * POO-514 V7 (V8/M 收敛): the ASSISTANT FINAL-REPLY exit — the ONLY send
+   * path that carries the 来源行 ({项目名} › {会话标题} + blank line).
+   * tool-activity/status/permission messages go through plain sendText and
+   * never carry it. Markdown link only when the adapter declares
+   * outboundLinks AND the line carries a linkUrl (V9 lands the deep link);
+   * a source-line failure never breaks the send.
+   */
+  private async sendReplyText(
+    adapter: PlatformAdapter,
+    binding: ChannelBinding,
+    text: string,
+  ): Promise<SentMessage | undefined> {
+    let body = text
+    if (this.sourceLine) {
+      try {
+        const line = await this.sourceLine(binding)
+        if (line?.text) {
+          // 修复轮（P1-9 复现 2b）: the markdown link LABEL cannot carry raw
+          // brackets — CommonMark closes the label at the first `]`, so a
+          // session title like 「修复 P0] 登录问题」 would render the tail as
+          // literal text. Escape the brackets in the label ONLY (the plain
+          // fallback below stays verbatim).
+          const lineText = line.linkUrl && adapter.capabilities.outboundLinks === true
+            ? `[${line.text.replaceAll('[', '\\[').replaceAll(']', '\\]')}](${line.linkUrl})`
+            : line.text
+          body = `${lineText}\n\n${text}`
+        }
+      } catch {
+        // Source-line resolution is best-effort decoration.
+      }
+    }
+    return this.sendText(adapter, binding, body)
+  }
+
   private async sendText(
     adapter: PlatformAdapter,
     binding: ChannelBinding,
@@ -712,8 +760,11 @@ Approve in the desktop app to continue.`,
     if (text.length <= maxLen) {
       const sent = await adapter.sendText(binding.channelId, text, opts)
       // POO-513 U4: archive every outbound (quote-reply lookup side).
+      // P1-8: the sent text rides the record — the quotedText prefix lookup
+      // was dead on arrival without it (findByTextPrefix can never match an
+      // entry without textPrefix).
       try {
-        this.recordOutbound?.(binding, sent)
+        this.recordOutbound?.(binding, sent, text)
       } catch {
         // Recording must never break a send.
       }

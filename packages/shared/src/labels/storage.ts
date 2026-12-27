@@ -13,6 +13,7 @@ import { existsSync, mkdirSync } from 'fs';
 import { join } from 'path';
 import type { WorkspaceLabelConfig, LabelConfig } from './types.ts';
 import { flattenLabels, findLabelById } from './tree.ts';
+import { seedSourceLabels } from './source-labels.ts';
 import { readJsonFileSync, atomicWriteFileSync } from '../utils/files.ts';
 import { migrateLabelColors } from '../colors/migrate.ts';
 import { debug } from '../utils/debug.ts';
@@ -118,6 +119,11 @@ export function loadLabelConfigReadOnly(workspaceRootPath: string): WorkspaceLab
  * Load workspace label configuration.
  * Returns empty config if no file exists or parsing fails.
  * Auto-migrates old Tailwind color format to EntityColor on first load.
+ * POO-514 V3: idempotently seeds the four protected source labels
+ * (飞书/微信/企业微信/钉钉) — see source-labels.ts. Because the seed runs on
+ * EVERY load, existing workspaces are covered once and later loads are
+ * write-free; a user label sharing a preset's name is upgraded in place
+ * (keeps id/position/color) instead of duplicated.
  */
 export function loadLabelConfig(workspaceRootPath: string): WorkspaceLabelConfig {
   const configPath = join(workspaceRootPath, LABEL_CONFIG_FILE);
@@ -127,6 +133,7 @@ export function loadLabelConfig(workspaceRootPath: string): WorkspaceLabelConfig
   if (!existsSync(configPath)) {
     const defaults = getDefaultLabelConfig();
     debug('[loadLabelConfig] No config found, seeding with default labels');
+    seedSourceLabels(defaults);
     saveLabelConfig(workspaceRootPath, defaults);
     return defaults;
   }
@@ -137,7 +144,10 @@ export function loadLabelConfig(workspaceRootPath: string): WorkspaceLabelConfig
     // Auto-migrate old Tailwind class colors (e.g., "text-accent") to new EntityColor format.
     // If migration occurs, write the updated config back to disk.
     const migrated = migrateLabelColors(config);
-    if (migrated) {
+    // POO-514 V3: the source-label seed rides the same load. Idempotent —
+    // `changed` is false on every load after the first, so no extra write.
+    const { changed: seeded } = seedSourceLabels(config);
+    if (migrated || seeded) {
       debug('[loadLabelConfig] Migrated old color format, writing back');
       saveLabelConfig(workspaceRootPath, config);
     }
@@ -145,7 +155,9 @@ export function loadLabelConfig(workspaceRootPath: string): WorkspaceLabelConfig
     return config;
   } catch (error) {
     debug('[loadLabelConfig] Failed to parse config:', error);
-    return getDefaultLabelConfig();
+    const defaults = getDefaultLabelConfig();
+    seedSourceLabels(defaults);
+    return defaults;
   }
 }
 

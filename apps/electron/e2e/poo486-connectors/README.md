@@ -102,3 +102,42 @@ bun apps/electron/e2e/poo486-connectors/run.mjs
   `src/main/__tests__/feishu-connector-driver.test.ts` 的守卫单测）。
 - 真机扫码（微信 ClawBot/iLink）、真实 lark-cli/dws 信封核对、macOS TCC 真
   框留独立验收。
+
+
+## POO-516 V16 scenario table
+
+| 场景 | 覆盖 | 取舍 |
+|------|------|------|
+| S1 首启 Setup 窗 (SETUP-01/11) | `first-run-setup.isolated.tsx` | 居中/遮罩/四卡/文案全矩阵在 real DOM + real React 测试（component-level e2e），e2e harness 挂 HomePage 需大幅改 host.tsx → 留单测 |
+| S2 关后不弹/连后不弹/存量不弹 (SETUP-05/06/12) | `first-run-setup.isolated.tsx` + `connectors-handler.isolated.ts` SETUP-12 backfill | 标记走 preferences 文件（real），e2e 增量=真实 IPC 调用 → 留单测 |
+| S3 窗内连接+继续+药丸 (SETUP-02) | 部分：`wecom-connector-driver.test.ts` 假 socket 连接 + `first-insight-engine.isolated.ts` 假数据面 | 窗内连接需真实 Electron renderer + 连接器页交互 → 留单测（连接+药丸各自覆盖） |
+| S4 交底卡改删同步 (SETUP-03/08) | `first-insight-engine.isolated.ts` + `first-run-preferences.test.ts` | 3–5 条产出/建议/设置页同步在 real preferences 文件 → 留单测 |
+| S5 零连接+达上限 (SETUP-07/10) | `first-insight-engine.isolated.ts` | 零连接 empty/达上限 capped/120s 截止/2 次限额全覆盖 → 留单测 |
+| R1 归属与新开续聊 (ROUTE-01/02/04/05) | `gateway-front-desk.test.ts` + `front-desk.test.ts` | 前台 session/replied/unavailable 决策全矩阵在 REAL gateway → 留单测（e2e 仅验 routeWithFrontDesk 在场） |
+| R2 列表与问句 (ROUTE-07/09) | `front-desk.test.ts` | 列表回编号/问句原文挂起/数字回答路由 → 留单测（规则层零模型） |
+| R3 标签与钉住 (ROUTE-13/14) | `source-label-suppression.isolated.ts` + `front-desk-handlers.isolated.ts` + gateway-wecom | 标签播种/抑制/补标/钉住 channelId 来源 → 留单测（e2e 验四预设在场） |
+| R4 并行与来源行 (ROUTE-16/17) | `gateway-front-desk.test.ts` | 来源行 text/linkUrl 组装在 connector-channel-deps → 留单测（e2e 加 sourceLine 回调在场检查） |
+| W1 企微全链 (WCOM-01/02) | `wecom-channel-orchestrator.isolated.ts` + `wecom-connector-driver.test.ts` + `gateway-wecom-channel.test.ts` | 假 socket 企微事件→主人门→回复经 sendWecomResponse → 留单测（e2e 验编排器配置在场） |
+| W2 陌生人/被拒/互踢 (WCOM-04/05/06) | `wecom-connector-driver.test.ts` | 陌生人回复/权限拒绝分类/互踢 close code → 留单测 |
+| W3 重启恢复 (WCOM-07) | `wecom-channel-orchestrator.isolated.ts` 启动恢复+孤儿清理 | 凭据读取/删行/恢复连接 → 留单测 |
+
+**e2e harness adds** (RPC-level integration checks in the real Electron process):
+- V16-R1: channel deps carry `routeWithFrontDesk` (front desk wired)
+- V16-R2: wecom is a known messaging platform
+- V16-W1: wecom channel orchestrator is configured
+- V16-R3: source labels seeded (four presets in workspace)
+
+**POO-516 V16 收紧 — W 链 + R 规则层场景** (real driver + real coordinator in the harness process):
+- V16-W1: 假 wecom socket → 主人入站 → sendWecomResponse 回复 + response blob 回响
+- V16-W2a: 陌生人消息解析（owner gate 输入侧）
+- V16-W2b: 订阅拒绝 48001 → permission_denied
+- V16-W2c: close 4000/4001 → kicked; 1006 → transient
+- V16-R-rule-1: 「新开一个」→ 新建会话 in default project
+- V16-R-rule-2: 「最近聊了什么」→ 编号列表 reply
+- V16-R-rule-3: 列表后回数字 → sendMessage 到选中会话
+
+The S1–S5 SETUP/insight scenarios require **HomePage mounting in the harness
+host page** — a significant host.tsx rework that the V16 dispatch permits
+deferring (「取舍并报告」). The isolated component tests serve as
+component-level e2e (real React + real DOM + real preferences file + real
+wire format assertions).

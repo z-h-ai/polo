@@ -1,0 +1,12 @@
+{
+  "cmd": "aibot_msg_callback",
+  "headers": { "req_id": "cb-file-1" },
+  "body": {
+    "msgid": "msg-file-0005",
+    "msg_type": "file",
+    "chattype": "single",
+    "from": { "userid": "ENCRYPTED::aW1hZ2luZQ==" },
+    "file": { "url": "https://media.example/file" },
+    "response": { "rsp_data": "file-echo" }
+  }
+}

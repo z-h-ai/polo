@@ -30,7 +30,7 @@ import { useMenuComponents } from '@/components/ui/menu-context'
 import { messagingDialogAtom } from '@/atoms/messaging'
 import { openConnectorTabAtom } from '@/atoms/tab-browser'
 
-export type MessagingPlatform = 'telegram' | 'whatsapp' | 'lark' | 'wechat'
+export type MessagingPlatform = 'telegram' | 'whatsapp' | 'lark' | 'wechat' | 'wecom'
 
 export interface UseMessagingConnectOptions {
   /** Session to bind the pairing code to. */
@@ -68,19 +68,24 @@ export function useMessagingConnect({
     // through to attempting pairing so the server surfaces a real error.
     try {
       const cfg = await window.electronAPI.getMessagingConfig()
-      const runtime = cfg?.runtime?.[platform]
+      const runtime = cfg?.runtime?.[platform as keyof typeof cfg.runtime]
       const isConnected = Boolean(runtime?.connected)
       if (!isConnected) {
         if (platform === 'whatsapp') {
           setMessagingDialog({ kind: 'wa_connect', continueToPairingSessionId: sessionId })
-        } else if (platform === 'lark' || platform === 'wechat') {
+        } else if (platform === 'lark' || platform === 'wechat' || platform === 'wecom') {
           // POO-512 U3: Feishu/WeChat live on the CONNECTOR market now — one
           // toast with a「去连接」action that opens the connector tab focused
           // on that platform's card (PAGE-06: 提示带「去连接」，点了停在对应卡).
           const name = platform === 'lark'
             ? t('connector.bundle.feishu.name')
-            : t('connector.bundle.wechat.name')
-          toast.info(t('toast.connectorNotConnected', { name }), {
+            : platform === 'wecom'
+              ? t('connector.bundle.wecom.name')
+              : t('connector.bundle.wechat.name')
+          const notConnectedKey = platform === 'wecom'
+            ? t('sessionMenu.weComNotConnected')
+            : t('toast.connectorNotConnected', { name })
+          toast.info(notConnectedKey, {
             action: {
               label: t('connector.toast.goConnect'),
               // The messaging platform id 'lark' is the connector id 'feishu'.
@@ -99,6 +104,38 @@ export function useMessagingConnect({
       }
     } catch {
       // Fall through to attempting pairing code generation.
+    }
+
+    // POO-516 V8: lark/wechat/wecom connected → PIN the session (钉住=以后
+    // 这个聊天软件发的消息都进这个会话). The pairing dialog remains only
+    // for telegram/whatsapp. The pin RPC carries sessionId+platform; the
+    // main-side handler resolves channelId from the connector row's owner.
+    if (platform === 'lark' || platform === 'wechat' || platform === 'wecom') {
+      try {
+        await window.electronAPI.pinConnectorChannel(sessionId, platform)
+        toast.success(t('sessionMenu.pinDone'))
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        if (/CONNECTOR_NOT_CONNECTED/i.test(msg)) {
+          const name = platform === 'lark'
+            ? t('connector.bundle.feishu.name')
+            : platform === 'wecom'
+              ? t('connector.bundle.wecom.name')
+              : t('connector.bundle.wechat.name')
+          const notConnectedKey = platform === 'wecom'
+            ? t('sessionMenu.weComNotConnected')
+            : t('toast.connectorNotConnected', { name })
+          toast.info(notConnectedKey, {
+            action: {
+              label: t('connector.toast.goConnect'),
+              onClick: () => openConnectorTab({ focusConnectorId: platform === 'lark' ? 'feishu' : platform }),
+            },
+          })
+        } else {
+          toast.error(t('sessionMenu.pinFailed'))
+        }
+      }
+      return
     }
 
     setMessagingDialog({
@@ -162,11 +199,10 @@ export function MessagingSessionMenuItem(props: MessagingSessionMenuItemProps) {
         <MenuItem onClick={() => handleConnectMessaging('wechat')}>
           <span>WeChat / 微信</span>
         </MenuItem>
-        {/* POO-486: WeChat rides the connector market's ClawBot pairing —
-            pairing codes were already supported backend-side (registry +
-            /pair from WeChat); only this menu entry was missing. */}
-        <MenuItem onClick={() => handleConnectMessaging('wechat')}>
-          <span>WeChat / 微信</span>
+        {/* POO-516 V8: WeCom rides the connector market (the robot's long
+            connection); the item says where the conversation continues. */}
+        <MenuItem onClick={() => handleConnectMessaging('wecom')}>
+          <span>{t('sessionMenu.continueInWeCom')}</span>
         </MenuItem>
       </SubContent>
     </Sub>

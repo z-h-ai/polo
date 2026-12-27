@@ -38,8 +38,9 @@ import type { RpcServer } from '@polo-ai/server-core/transport'
 import { pushTyped } from '@polo-ai/server-core/transport'
 import { RPC_CHANNELS } from '@polo-ai/shared/protocol'
 import type { ISessionManager } from '@polo-ai/server-core/handlers'
-import type { ConnectorChannelDeps, PlatformType } from '@polo-ai/messaging-gateway'
+import type { ConnectorChannelDeps, FrontDeskRouteContext, PlatformAdapter, PlatformType } from '@polo-ai/messaging-gateway'
 import { ownerClaimCodeStore, type ClaimCodeScope } from './owner-claim-codes'
+import { listVisibleProjectsForScope } from '@polo-ai/server-core/project-members/project-context-resolver'
 
 /** Gateway platform id → connector store catalog id ('lark' ↔ 'feishu'). */
 export function gatewayPlatformToConnectorId(platform: PlatformType): ConnectorId | null {
@@ -63,6 +64,16 @@ export interface ConnectorChannelHost {
   resolveScope(workspaceId: string): { accountId: string; productSpaceId: string } | null
   /** The CURRENTLY ACTIVE product space id (runtime fence), or null. */
   getActiveProductSpaceId(): Promise<string | null>
+  /** The CURRENTLY ACTIVE account+space pair (runtime fence), or null. */
+  getActiveScope(): Promise<{ accountId: string; productSpaceId: string } | null>
+  /** POO-514 V9: the workspace id for deep-link URLs (null when unknown). */
+  getActiveWorkspaceId?: () => Promise<string | null>
+  /**
+   * POO-514 V7: the platform adapter accessor — the front desk's 'replied'
+   * decisions are delivered BY THIS CONTROLLER through the platform's own
+   * adapter (易错六处 #3: the front desk never touches adapters).
+   */
+  getAdapter(workspaceId: string, platform: PlatformType): PlatformAdapter | null
 }
 
 /** Read one scope's row for a gateway platform (null when unconnected). */
@@ -86,6 +97,7 @@ export function createConnectorChannelDeps(host: ConnectorChannelHost): Connecto
   // setConnectorChannelDeps callers (e.g. the e2e harness overriding the
   // fence check) can replace it via setActiveSpaceResolver.
   let getActiveSpaceId: () => Promise<string | null> = () => host.getActiveProductSpaceId()
+  let getActiveScope: () => Promise<{ accountId: string; productSpaceId: string } | null> = () => host.getActiveScope()
   const pushChanged = (scope: { accountId: string; productSpaceId: string }): void => {
     try {
       const instances = readConnectorInstances(scope.accountId, scope.productSpaceId)
@@ -265,13 +277,83 @@ export function createConnectorChannelDeps(host: ConnectorChannelHost): Connecto
       const pkg = CONNECTOR_PACKAGES.find(candidate => candidate.id === packageId)
       return pkg?.components.messaging?.copy ?? null
     },
+
+    // POO-514 V7 — the FRONT DESK delegation. The controller sends the
+    // decision's reply text through the platform adapter (问句由前台层直发 →
+    // 返回结构让网关发) and maps the FrontDeskDecision onto the gateway's
+    // locked V1 Decision surface; 'passthrough' passes through unchanged so
+    // the gateway falls back to its legacy chain.
+    async routeWithFrontDesk(workspaceId, platform, msg, ctx: FrontDeskRouteContext) {
+      const frontDesk = host.sessionManager.frontDesk
+      if (!frontDesk) return { kind: 'passthrough' }
+      const scope = host.resolveScope(workspaceId)
+      const sourceTag = gatewayPlatformToConnectorId(platform) ?? platform
+      const decision = await frontDesk.routeMessage({
+        sourceTag,
+        channelKey: `${platform}:${msg.channelId}`,
+        text: msg.text,
+        ...(msg.quotedText !== undefined ? { quotedText: msg.quotedText } : {}),
+        ctx,
+      })
+      if (decision.kind === 'replied') {
+        // The controller delivers the reply text through the platform adapter
+        // (问句由前台层直发 → 返回结构让网关发). No adapter (registry gap) →
+        // the reply is honestly dropped — never a fabricated delivery.
+        if (decision.reply) {
+          const adapter = host.getAdapter(workspaceId, platform)
+          await adapter?.sendText(msg.channelId, decision.reply.text, {
+            ...(msg.threadId !== undefined ? { threadId: msg.threadId } : {}),
+          })
+        }
+        // 修复轮（P1-1）: the landing rides the mapped decision — the gateway
+        // keeps the reply-delivery binding (and releases a stale pin, ROUTE-14).
+        return {
+          kind: 'replied',
+          ...(decision.landedSessionId !== undefined ? { landedSessionId: decision.landedSessionId } : {}),
+        }
+      }
+      if (decision.kind === 'passthrough') return { kind: 'passthrough' }
+      if (decision.kind === 'unavailable') return { kind: 'unavailable' }
+      return {
+        kind: 'session',
+        sessionId: decision.sessionId,
+        ...(decision.pin !== undefined ? { pin: decision.pin } : {}),
+      }
+    },
+
+    // POO-514 V7 — the 来源行 ({项目名} › {会话标题}). The deep link lands
+    // with V9; this seam returns text only for now.
+    async getSessionSourceLine(sessionId, _platform) {
+      const session = await host.sessionManager.getSession(sessionId)
+      const projectId = (session as { projectId?: string } | null)?.projectId
+      if (!session?.name || !projectId) return null
+      const scope = await getActiveScope()
+      if (!scope) return null
+      const projects = await listVisibleProjectsForScope({ accountId: scope.accountId, productSpaceId: scope.productSpaceId })
+      const project = projects?.find(candidate => candidate.id === projectId)
+      if (!project) return null
+      // POO-514 V9: the deep link URL — the renderer switches to the project
+      // AND opens the session in one navigation. Requires the workspace id.
+      const workspaceId = await host.getActiveWorkspaceId?.() ?? null
+      const linkUrl = workspaceId
+        ? `poloai://workspace/${encodeURIComponent(workspaceId)}/project/${encodeURIComponent(projectId)}/session/${encodeURIComponent(sessionId)}`
+        : undefined
+      return { text: `${project.name} › ${session.name}`, ...(linkUrl !== undefined ? { linkUrl } : {}) }
+    },
   }
 
   // POO-513 U8: attach the setter so callers can replace the active-space
   // check (the e2e harness overrides the fence with its own space).
-  ;(depsObj as ConnectorChannelDeps & { setActiveSpaceResolver(resolver: () => Promise<string | null>): void })
+  ;(depsObj as ConnectorChannelDeps & {
+    setActiveSpaceResolver(resolver: () => Promise<string | null>): void
+    setActiveScopeResolver(resolver: () => Promise<{ accountId: string; productSpaceId: string } | null>): void
+  })
     .setActiveSpaceResolver = (resolver: () => Promise<string | null>) => {
       getActiveSpaceId = resolver
+    }
+  ;(depsObj as unknown as { setActiveScopeResolver(resolver: () => Promise<{ accountId: string; productSpaceId: string } | null>): void })
+    .setActiveScopeResolver = (resolver: () => Promise<{ accountId: string; productSpaceId: string } | null>) => {
+      getActiveScope = resolver
     }
 
   return depsObj as ConnectorChannelDeps & {

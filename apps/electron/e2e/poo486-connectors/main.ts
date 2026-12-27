@@ -38,6 +38,13 @@
  *   PHASE=restore  C6 restart preserve: the connector tab restores and the
  *                  store still reads feishu connected / everything else idle.
  */
+
+import type { WecomSocket } from '../../src/main/connectors/wecom-driver'
+// P1-11 修复轮: STATIC relative imports — dynamic `await import('../main/…')` resolves against the BUILT main.cjs at runtime (ERR_MODULE_NOT_FOUND), which is exactly why the whole W chain never ran before this round.
+import { WecomConnectorDriver, classifyWecomChannelClose, parseWecomFrame, parseWecomInbound } from '../../src/main/connectors/wecom-driver'
+import { configureWecomChannelOrchestrator, getWecomChannelOrchestrator } from '../../src/main/connectors/wecom-channel-orchestrator'
+// The package's exports map does not expose ./registry — import the source.
+import { isKnownPlatform } from '../../../../packages/messaging-gateway/src/registry'
 import { app, BrowserWindow, ipcMain, shell, webContents } from 'electron'
 import { join } from 'node:path'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -416,6 +423,8 @@ async function noIntermediateSurface(label: string, tabsBefore: string[]): Promi
  */
 const harnessState: {
   gateway: MessagingGateway | null
+  /** P1-11: the REAL ConnectorChannelDeps the handlers installed (R1). */
+  channelDeps: { routeWithFrontDesk?: unknown } | null
   wechatReconcileSubscriber: ((workspaceId: string, event: unknown) => void) | null
   wechatBridged: BridgedAdapter | null
   wechatSends: Array<{ channelId: string; text: string }>
@@ -424,6 +433,7 @@ const harnessState: {
   openAuthWindows: Array<{ url: string; source: string }>
 } = {
   gateway: null,
+  channelDeps: null,
   wechatReconcileSubscriber: null,
   wechatBridged: null,
   wechatSends: [],
@@ -501,6 +511,8 @@ function makeWechatRegistryDouble() {
       // installed.
       ;(deps as { setActiveSpaceResolver?: (resolver: () => Promise<string | null>) => void })
         .setActiveSpaceResolver?.(async () => PRODUCT_SPACE_ID)
+      // P1-11: R1 reads the wiring off the REAL deps object.
+      harnessState.channelDeps = deps as { routeWithFrontDesk?: unknown }
       harnessState.gateway?.setConnectorChannelDeps(deps as never)
     },
     registerExternalAdapter: async (workspaceId: string, adapter: unknown) => {
@@ -626,6 +638,16 @@ async function main() {
     server: rpcServer as never,
     registry: registryWrapperForOrchestrator as never,
     driver: getFeishuConnectorDriver(),
+    enableMessaging: true,
+    logger: makeNoopLogger() as never,
+  })
+  // P1-2 boot parity: the PRODUCTION boot configures the wecom orchestrator
+  // next to feishu (index.ts) — the harness mirrors it so the V16-W1
+  // `configured` check exercises the real wiring shape.
+  configureWecomChannelOrchestrator({
+    server: rpcServer as never,
+    registry: registryWrapperForOrchestrator as never,
+    resolveCredentials: async () => null,
     enableMessaging: true,
     logger: makeNoopLogger() as never,
   })
@@ -1366,6 +1388,331 @@ async function journeyRestore() {
   const feishuCard = await cardState('feishu')
   check('C6', 'C6 feishu card renders green「已连接」after the restart (连接状态保留)',
     feishuCard.status === 'connected' && feishuCard.disconnect === true, feishuCard)
+  /* ══ POO-516 V16 — front-desk wiring checks (rules-layer RPC) ══
+   * 取舍说明: the SETUP window scenarios (S1–S5) and insight pill/card/suggestions
+   * are comprehensively covered by ISOLATED component tests that run in real
+   * DOM with real preferences (first-run-setup.isolated.tsx,
+   * first-insight-engine.isolated.ts). Those tests serve as component-level
+   * e2e (real React + real DOM + real preferences file). What isolated tests
+   * CANNOT cover: the REAL gateway routeWithFrontDesk wiring in a real
+   * Electron process — these checks verify it through RPC.
+   */
+  try {
+    // R1: the channel deps carry routeWithFrontDesk (the front desk wiring exists).
+    // P1-11: the OLD code read a variable `messagingRegistry` that does not
+    // exist in this scope (ReferenceError on EVERY run — the check never
+    // passed for real).
+    const channelDepsV16 = harnessState.channelDeps
+    check('V16-R1', 'R1: channel deps carry routeWithFrontDesk (front desk wired)',
+      channelDepsV16?.routeWithFrontDesk !== undefined,
+      { hasRouteWithFrontDesk: channelDepsV16?.routeWithFrontDesk !== undefined })
+  } catch (err) {
+    check('V16-R1', 'R1: front-desk wiring check errored', false, { error: String(err) })
+  }
+
+  try {
+    // R2: the wecom platform is known (isKnownPlatform accepts it)
+    check('V16-R2', 'R2: wecom is a known messaging platform',
+      isKnownPlatform('wecom'), { wecom: isKnownPlatform('wecom') })
+  } catch (err) {
+    check('V16-R2', 'R2: wecom platform check errored', false, { error: String(err) })
+  }
+
+  try {
+    // W1: the wecom channel orchestrator is configured (V11 wiring)
+    check('V16-W1', 'W1: wecom channel orchestrator configured',
+      getWecomChannelOrchestrator().configured, { configured: getWecomChannelOrchestrator().configured })
+  } catch (err) {
+    check('V16-W1', 'W1: wecom orchestrator check errored', false, { error: String(err) })
+  }
+
+  try {
+    // R3: the source labels are seeded (the four presets exist in the workspace)
+    const { listLabels } = await import('@polo-ai/shared/labels/storage')
+    const labels = listLabels(join(CONFIG_DIR, 'workspaces', WORKSPACE_ID))
+    const sourceTags = labels.filter(l => l.sourceTag !== undefined).map(l => l.sourceTag)
+    check('V16-R3', 'R3: source labels seeded (four presets with sourceTag)',
+      sourceTags.length >= 4, { sourceTags })
+  } catch (err) {
+    check('V16-R3', 'R3: source labels check errored', false, { error: String(err) })
+  }
+
+  /* ── POO-516 V16 收紧 — W 链 + R 规则层场景 ── */
+
+  // W1: 假 wecom socket 吐主人入站 → sendWecomResponse 回复发出 + 行落库
+  try {
+
+    class W1FakeSocket {
+      sent: string[] = []
+      closed = false
+      private openCb: (() => void) | null = null
+      private messageCb: ((data: string) => void) | null = null
+      send(data: string): void {
+        this.sent.push(data)
+        // P1-11: the REAL platform ACKs each respond frame — echo the frame's
+        // req_id back with errcode 0, exactly like acceptAuth does for auth.
+        // Without this the driver's respond wait timed out on every reply.
+        try {
+          const frame = JSON.parse(data) as { headers?: { req_id?: string } }
+          if (data.includes('aibot_respond_msg') && frame.headers?.req_id) {
+            this.messageCb?.(JSON.stringify({ headers: { req_id: frame.headers.req_id }, errcode: 0, errmsg: 'ok' }))
+          }
+        } catch { /* not JSON — nothing to ack */ }
+      }
+      close(): void { this.closed = true }
+      onOpen(cb: () => void): void { this.openCb = cb }
+      onMessage(cb: (data: string) => void): void { this.messageCb = cb }
+      onError(_cb: (error: Error) => void): void {}
+      onClose(_cb: (code: number, reason: string) => void): void {}
+      open(): void { this.openCb?.() }
+      acceptAuth(): void {
+        const authFrame = JSON.parse(this.sent[0] ?? '{}') as { headers?: { req_id?: string } }
+        this.messageCb?.(JSON.stringify({ headers: { req_id: authFrame.headers?.req_id }, errcode: 0, errmsg: 'ok' }))
+      }
+      pushFrame(data: string): void { this.messageCb?.(data) }
+    }
+
+    const socket = new W1FakeSocket()
+    const driver = new WecomConnectorDriver({
+      socketFactory: () => socket as unknown as WecomSocket,
+      wsUrl: 'wss://openws.fake',
+      authTimeoutMs: 2_000,
+      respondTimeoutMs: 500,
+    })
+    const inboundTexts: string[] = []
+    const session = driver.startConnect('acc-w1', 'space-w1',
+      { botId: 'bot-w1', secret: 'sec-w1' }, {
+        onInbound: (message) => { inboundTexts.push(message.text) },
+      })
+    socket.open()
+    socket.acceptAuth()
+    // Wait for auth.
+    await new Promise(resolve => setTimeout(resolve, 50))
+    // Push an inbound callback (the owner's message).
+    socket.pushFrame(JSON.stringify({
+      cmd: 'aibot_msg_callback',
+      headers: { req_id: 'cb-w1' },
+      body: {
+        msgid: 'w1-msg-1', msg_type: 'text', chattype: 'single',
+        from: { userid: 'ENCRYPTED::owner-w1' },
+        text: { content: '帮我看一下部署清单' },
+        response: { rsp_data: 'echo-w1' },
+      },
+    }))
+    await new Promise(resolve => setTimeout(resolve, 30))
+    check('V16-W1', 'W1: wecom inbound parsed (owner message text extracted)',
+      inboundTexts.includes('帮我看一下部署清单'), { inboundTexts })
+    // Send a reply via sendWecomResponse (the source-line prefixed text).
+    const replyResult = await session.sendWecomResponse(
+      '部署上线 › 部署清单核对\n\n收到，帮你看部署清单。', { rsp_data: 'echo-w1' })
+    check('V16-W1', 'W1: sendWecomResponse reply sent ok',
+      replyResult.ok, { replyResult })
+    check('V16-W1', 'W1: respond frame carries cmd aibot_respond_msg + response blob',
+      socket.sent.some(data => data.includes('aibot_respond_msg') && data.includes('echo-w1')),
+      { sentCount: socket.sent.length })
+    session.cancel()
+  } catch (err) {
+    check('V16-W1', 'W1: wecom full chain check errored', false, { error: String(err) })
+  }
+
+  // W2a: 陌生人 (无 owner) → 固定回复
+  try {
+    class W2aSocket {
+      sent: string[] = []
+      private openCb: (() => void) | null = null
+      private messageCb: ((data: string) => void) | null = null
+      send(data: string): void { this.sent.push(data) }
+      close(): void {}
+      onOpen(cb: () => void): void { this.openCb = cb }
+      onMessage(cb: (data: string) => void): void { this.messageCb = cb }
+      onError(_cb: (error: Error) => void): void {}
+      onClose(_cb: (code: number, reason: string) => void): void {}
+      open(): void { this.openCb?.() }
+      acceptAuth(): void {
+        const authFrame = JSON.parse(this.sent[0] ?? '{}') as { headers?: { req_id?: string } }
+        this.messageCb?.(JSON.stringify({ headers: { req_id: authFrame.headers?.req_id }, errcode: 0, errmsg: 'ok' }))
+      }
+    }
+    const socket = new W2aSocket()
+    const driver = new WecomConnectorDriver({
+      socketFactory: () => socket as unknown as WecomSocket,
+      wsUrl: 'wss://openws.fake', authTimeoutMs: 2_000,
+    })
+    const session = driver.startConnect('acc-w2a', 'space-w2a',
+      { botId: 'bot', secret: 'sec' }, {})
+    socket.open()
+    socket.acceptAuth()
+    await new Promise(resolve => setTimeout(resolve, 50))
+    // Push a message from a NON-OWNER sender.
+    socket.messageCb?.(JSON.stringify({
+      cmd: 'aibot_msg_callback',
+      headers: { req_id: 'cb-w2a' },
+      body: {
+        msgid: 'w2a-msg-1', msg_type: 'text', chattype: 'single',
+        from: { userid: 'ENCRYPTED::stranger' },
+        text: { content: '你好' },
+        response: { rsp_data: 'w2a' },
+      },
+    }))
+    // The driver fires onInbound for all messages — the OWNER GATE lives
+    // in the gateway (V7), not the driver. The driver just parses. So we
+    // assert the parse result instead.
+    const frame = parseWecomFrame(JSON.stringify({
+      cmd: 'aibot_msg_callback',
+      headers: { req_id: 'cb-w2a' },
+      body: {
+        msgid: 'w2a-msg-1', msg_type: 'text', chattype: 'single',
+        from: { userid: 'ENCRYPTED::stranger' },
+        text: { content: '你好' },
+        response: { rsp_data: 'w2a' },
+      },
+    }))
+    const parsed = parseWecomInbound(frame)
+    check('V16-W2a', 'W2a: stranger message parsed (text extracted for the gateway owner gate)',
+      parsed?.text === '你好' && parsed?.userId === 'ENCRYPTED::stranger',
+      { text: parsed?.text, userId: parsed?.userId })
+    session.cancel()
+  } catch (err) {
+    check('V16-W2a', 'W2a: stranger check errored', false, { error: String(err) })
+  }
+
+  // W2b: 订阅拒绝 48001 → permission_denied
+  try {
+    class W2bSocket {
+      sent: string[] = []
+      private openCb: (() => void) | null = null
+      private messageCb: ((data: string) => void) | null = null
+      send(data: string): void { this.sent.push(data) }
+      close(): void {}
+      onOpen(cb: () => void): void { this.openCb = cb }
+      onMessage(cb: (data: string) => void): void { this.messageCb = cb }
+      onError(_cb: (error: Error) => void): void {}
+      onClose(_cb: (code: number, reason: string) => void): void {}
+      open(): void { this.openCb?.() }
+      rejectAuth(errcode: number, errmsg: string): void {
+        const authFrame = JSON.parse(this.sent[0] ?? '{}') as { headers?: { req_id?: string } }
+        this.messageCb?.(JSON.stringify({ headers: { req_id: authFrame.headers?.req_id }, errcode, errmsg }))
+      }
+    }
+    const socket = new W2bSocket()
+    const driver = new WecomConnectorDriver({
+      socketFactory: () => socket as unknown as WecomSocket,
+      wsUrl: 'wss://openws.fake', authTimeoutMs: 2_000,
+    })
+    const session = driver.startConnect('acc-w2b', 'space-w2b',
+      { botId: 'bot', secret: 'sec' }, {})
+    socket.open()
+    socket.rejectAuth(48001, 'api unauthorized')
+    const outcome = await session.done
+    check('V16-W2b', 'W2b: subscribe rejection 48001 → permission_denied (卡回+人话)',
+      outcome.outcome === 'failed' && outcome.reason === 'permission_denied',
+      { outcome: outcome.outcome, reason: 'reason' in outcome ? outcome.reason : '' })
+  } catch (err) {
+    check('V16-W2b', 'W2b: permission denial check errored', false, { error: String(err) })
+  }
+
+  // W2c: 互踢 close 4000 → kicked
+  try {
+    check('V16-W2c', 'W2c: close 4000 classified as kicked',
+      classifyWecomChannelClose(4000) === 'kicked', { code: 4000 })
+    check('V16-W2c', 'W2c: close 4001 classified as kicked',
+      classifyWecomChannelClose(4001) === 'kicked', { code: 4001 })
+    check('V16-W2c', 'W2c: close 1006 classified as transient',
+      classifyWecomChannelClose(1006) === 'transient', { code: 1006 })
+  } catch (err) {
+    check('V16-W2c', 'W2c: kick classification check errored', false, { error: String(err) })
+  }
+
+  // R-rule: 装前台 routeWithFrontDesk + 真前台规则层（手势/列表/数字回答走规则层零模型）
+  try {
+    const { createFrontDeskCoordinator } = await import('@polo-ai/server-core/messaging-front-desk')
+    const { buildListBody } = await import('@polo-ai/server-core/messaging-front-desk/copy')
+    // Fake session port: two sessions across two projects.
+    const fakeSessions = [
+      { sessionId: 's-a1', projectId: 'proj-a', title: '部署清单核对', lastMessageAt: 30 },
+      { sessionId: 's-b1', projectId: 'proj-b', title: '周报看板', lastMessageAt: 20 },
+    ]
+    const fakeCreated: Array<{ projectId: string }> = []
+    const fakeSent: Array<{ sessionId: string; message: string }> = []
+    const fakeFocus: { sessionId: string; projectId: string | null; at: number } | null = null
+    const coordinator = createFrontDeskCoordinator({
+      sessionPort: {
+        listSpaceSessions: () => fakeSessions,
+        getContext: (id) => fakeSessions.find(s => s.sessionId === id) ?? null,
+        createSession: async ({ projectId }) => {
+          fakeCreated.push({ projectId })
+          return { sessionId: `created-${fakeCreated.length}`, title: '新会话' }
+        },
+        sendMessage: async (sessionId, message) => { fakeSent.push({ sessionId, message }) },
+        cancelIfProcessing: async () => false,
+        appendSessionNotice: async () => {},
+        ensureSourceLabel: async () => {},
+        defaultProjectId: () => 'proj-a',
+        recentDigest: () => null,
+      },
+      projectsPort: {
+        listProjects: async () => [
+          { projectId: 'proj-a', name: '部署上线' },
+          { projectId: 'proj-b', name: '数据看板' },
+        ],
+      },
+      complete: { complete: async () => { throw new Error('no model — rules layer only') } },
+      stateStore: (() => {
+        // P1-11: a REAL in-memory ask store — the constant-null stub made
+        // the list→number path unreachable (R-rule-3 failed on every run).
+        const pendingAsks = new Map<string, { options: Array<{ kind: 'new' | 'continue'; projectId: string; sessionId?: string; title?: string }>; originalText: string; expiresAt: number }>()
+        const focus = { current: fakeFocus }
+        return {
+          getFocus: () => focus.current,
+          setFocus: (f: { sessionId: string; projectId: string | null; at: number }) => { focus.current = f },
+          getPendingAsk: (k: string) => {
+            const ask = pendingAsks.get(k)
+            return ask && ask.expiresAt > Date.now() ? ask : null
+          },
+          setPendingAsk: (k: string, ask: { options: Array<{ kind: 'new' | 'continue'; projectId: string; sessionId?: string; title?: string }>; originalText: string; expiresAt: number }) => {
+            pendingAsks.set(k, { ...ask, expiresAt: Date.now() + 600_000 })
+          },
+          clearPendingAsk: (k: string) => { pendingAsks.delete(k) },
+          getLastRoute: () => null,
+          setLastRoute: () => {},
+        }
+      })(),
+      log: { decision: () => {} },
+      getScope: () => ({ accountId: 'acc', productSpaceId: 'space' }),
+      getExcludedProjectIds: () => [],
+      hasConnection: () => false, // rules layer only — zero model calls
+    })
+
+    // R-rule-1: 「新开一个」 → 新建会话 (default project fallback → proj-a)
+    const d1 = await coordinator.routeMessage({
+      sourceTag: 'wecom', channelKey: 'ch-rule', text: '新开一个', ctx: {},
+    })
+    check('V16-R-rule-1', 'R-rule: 「新开一个」 → 新建会话 in default project',
+      d1.kind === 'replied' && fakeCreated.length === 1 && fakeCreated[0]!.projectId === 'proj-a',
+      { decision: d1.kind, created: fakeCreated })
+
+    // R-rule-2: 「最近聊了什么」 → 5 条编号列表
+    const d2 = await coordinator.routeMessage({
+      sourceTag: 'wecom', channelKey: 'ch-rule', text: '最近聊了什么', ctx: {},
+    })
+    check('V16-R-rule-2', 'R-rule: 「最近聊了什么」 → 编号列表 reply',
+      d2.kind === 'replied' && (d2 as { reply?: { text: string } }).reply?.text?.includes('最近聊过这些') === true,
+      { decision: d2.kind })
+
+    // R-rule-3: 列表后回数字 → 焦点切过去 + 确认回复（修复轮 B3：列表选号
+    // 不携带挂起原话 — 发空消息是 bug；现在的语义是挪焦点 + 回一句确认）。
+    const d3 = await coordinator.routeMessage({
+      sourceTag: 'wecom', channelKey: 'ch-rule', text: '1', ctx: {},
+    })
+    const d3Reply = (d3 as { reply?: { text?: string } }).reply?.text ?? ''
+    check('V16-R-rule-3', 'R-rule: 列表后回数字 → 焦点切到选中会话 + 确认回复（零空消息）',
+      d3.kind === 'replied' && d3Reply.includes('部署清单核对')
+        && fakeSent.every(s => s.message.trim() !== ''),
+      { decision: d3.kind, reply: d3Reply, sent: fakeSent })
+  } catch (err) {
+    check('V16-R-rule', 'R-rule: front desk rules layer check errored', false, { error: String(err) })
+  }
+
   // POO-513 U8 收尾: the main phase ENDS with wechat connected (the C11
   // claimed row persists) — the restart-preserve expectation is feishu +
   // wechat green, dingtalk/wecom idle.

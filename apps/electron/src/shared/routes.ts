@@ -187,6 +187,8 @@ export const routes = {
       automationId ? `automations/agentic/automation/${automationId}` as const : 'automations/agentic' as const,
 
     /** Settings view (settings navigator) - uses SettingsSubpage from registry */
+    project: (projectId: string, sessionId?: string) =>
+      `project/${projectId}${sessionId ? `/session/${sessionId}` : ''}` as const,
     settings: (subpage?: SettingsSubpage) =>
       subpage
         ? `settings/${subpage}` as const

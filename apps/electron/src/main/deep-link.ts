@@ -50,6 +50,7 @@
  *   poloai://action/new-chat                        (uses active window)
  *   poloai://action/resume-sdk-session/{sdkId}      (resume Claude Code session)
  *   poloai://workspace/ws123/allSessions/session/abc123   (targets specific workspace)
+ *   poloai://workspace/ws123/project/{projectId}/session/{sessionId}  (POO-514 V9 来源行深链: switch to project + open session)
  */
 
 import type { BrowserWindow } from 'electron'
@@ -280,7 +281,9 @@ function parseDeepLinkFromUrl(parsed: URL): DeepLinkTarget | null {
   // the routes.view builders in src/shared/routes.ts. Parity is enforced by
   // __tests__/deep-link-route-parity.test.ts.
   const COMPOUND_ROUTE_PREFIXES = [
-    'allSessions', 'flagged', 'archived', 'state', 'label', 'view', 'sources', 'skills', 'automations', 'settings'
+    'allSessions', 'flagged', 'archived', 'state', 'label', 'view', 'sources', 'skills', 'automations', 'settings',
+    // POO-514 V9: poloai://workspace/{wsId}/project/{projectId}/session/{sessionId}
+    'project',
   ]
 
   // poloai://allSessions/..., poloai://settings/..., etc. (compound routes)
@@ -308,6 +311,12 @@ function parseDeepLinkFromUrl(parsed: URL): DeepLinkTarget | null {
     // Parse compound routes: /workspace/{id}/{compoundRoute}
     // e.g., /workspace/ws123/allSessions/session/abc123
     if (routeType && COMPOUND_ROUTE_PREFIXES.includes(routeType)) {
+      // POO-514 V9: project/{projectId}/session/{sessionId} — switch to the
+      // project AND open the session in one deep link (来源行 deep link).
+      if (routeType === 'project' && pathParts[3] === 'session' && pathParts[4]) {
+        result.view = `project/${pathParts[2]}/session/${pathParts[4]}`
+        return result
+      }
       const viewRoute = pathParts.slice(1).join('/')
       result.view = viewRoute
       return result

@@ -61,7 +61,8 @@ export interface ParsedCompoundRoute {
  * Known prefixes that indicate a compound route
  */
 const COMPOUND_ROUTE_PREFIXES = [
-  'allSessions', 'flagged', 'archived', 'state', 'label', 'view', 'sources', 'skills', 'automations', 'settings'
+  'allSessions', 'flagged', 'archived', 'state', 'label', 'view', 'sources', 'skills', 'automations', 'settings',
+  'project',
 ]
 
 /**
@@ -111,6 +112,20 @@ export function parseCompoundRoute(route: string): ParsedCompoundRoute | null {
       navigator: 'settings',
       details: { type: subpage, id: subpage },
     }
+  }
+
+  // POO-514 V9: project/{projectId}/session/{sessionId} — the 来源行 deep
+  // link's project-scoped navigation (switch to project + open session).
+  if (first === 'project') {
+    const projectId = segments[1]
+    if (!projectId) return null
+    if (segments[2] === 'session' && segments[3]) {
+      return {
+        navigator: 'sessions',
+        details: { type: 'project', id: projectId, sessionId: segments[3] },
+      } as never
+    }
+    return { navigator: 'sessions', details: null } as never
   }
 
   // Sources navigator - supports type filters (api, mcp, local)

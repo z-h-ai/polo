@@ -315,6 +315,11 @@ export function ProjectSettingsView({ project, canManage, onSaved, onDirtyChange
           </span>
         </label>
 
+        {/* POO-514 V8: 「不让前台看」 — the messaging front desk excludes
+            this project when the toggle is on (ROUTE-15). Reads/writes
+            frontDeskExcludedProjects via the device preferences. */}
+        <FrontDeskExcludeToggle projectId={project.id} />
+
         {/* POL-379 (POO-358): 「文件权限」 — two radio options, committed with
             the same 保存 (rule 13). Hidden for a personal project and when
             the backend never spoke r3 (wirePolicy null). */}
@@ -459,5 +464,50 @@ function ReadOnlyField({ label, value, testId, multiline = false, emptyText }: {
         </p>
       )}
     </div>
+  )
+}
+
+
+/** POO-514 V8 (ROUTE-15): 「不让前台看」 toggle — reads/writes the device
+ * preferences' frontDeskExcludedProjects for the current scope. */
+function FrontDeskExcludeToggle({ projectId }: { projectId: string }) {
+  const { t } = useTranslation()
+  const [excluded, setExcluded] = useState(false)
+  useEffect(() => {
+    void window.electronAPI?.getFrontDeskExcludedProjects?.().then(ids => {
+      setExcluded(ids.includes(projectId))
+    }).catch(() => {})
+  }, [projectId])
+  return (
+    <label className='block shrink-0' data-testid='project-settings-front-desk-exclude'>
+      <span className='mb-[5px] block text-[12px] font-medium text-foreground'>
+        {t('project.settings.frontDesk.title')}
+      </span>
+      <label className='flex cursor-pointer items-center gap-[8px]'>
+        <input
+          type='checkbox'
+          checked={excluded}
+          onChange={event => {
+            const next = event.target.checked
+            setExcluded(next)
+            void window.electronAPI?.getFrontDeskExcludedProjects?.().then(ids => {
+              const updated = next
+                ? [...new Set([...ids, projectId])]
+                : ids.filter(id => id !== projectId)
+              return window.electronAPI?.setFrontDeskExcludedProjects?.(updated)
+            }).catch(() => {
+              // Rollback on failure.
+              setExcluded(!next)
+            })
+          }}
+        />
+        <span className='text-[12px] leading-[1.5] text-foreground'>
+          {t('project.settings.frontDesk.exclude')}
+        </span>
+      </label>
+      <span className='mt-[4px] block text-[11px] leading-[1.45] text-foreground-50'>
+        {t('project.settings.frontDesk.excludeHint')}
+      </span>
+    </label>
   )
 }

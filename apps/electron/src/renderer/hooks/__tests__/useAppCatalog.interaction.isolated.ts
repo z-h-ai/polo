@@ -27,6 +27,22 @@ import type { CatalogApp } from '@polo-ai/shared/admin'
 // Bun does not execute Vite import.meta.glob in the theme loader.
 mock.module('@/context/ThemeContext', () => ({ useOptionalTheme: () => undefined }))
 
+// POO-486 merge: the hook's component graph pulls ConnectorBrandIcon, which
+// imports brand image assets directly. Under bun test the loader pick for
+// them is unstable (sometimes the file loader, sometimes transpile-as-JS —
+// the jpg fails with "Expected \";\"", the svgs with "Legacy HTML comments
+// not implemented yet"). Pin every asset before the graph is imported.
+mock.module('@/assets/messaging-icons/feishu-app-icon.jpg', () => ({
+  default: 'data:image/jpeg;base64,',
+}))
+for (const svgSpec of [
+  '@/assets/messaging-icons/dingtalk.svg',
+  '@/assets/messaging-icons/wecom.svg',
+  '@/assets/messaging-icons/wechat.svg',
+]) {
+  mock.module(svgSpec, () => ({ default: 'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22/%3E' }))
+}
+
 GlobalRegistrator.register()
 setupI18n()
 
@@ -213,6 +229,9 @@ mock.module('@/context/TabShellContext', () => ({
 // off (POO-205 C12) and its testid can never serve as the mount marker.
 mock.module('@/context/AppShellContext', () => ({
   useOptionalAppShellContext: () => ({ activeWorkspaceId: 'unit-workspace' }),
+  // POO-486 merge: EditPopover (in HomePage's graph) imports this named
+  // export; null = uncommitted space, the popover stays enabled.
+  useActiveWorkspace: () => null,
 }))
 
 const {

@@ -1,0 +1,12 @@
+{
+  "cmd": "aibot_msg_callback",
+  "headers": { "req_id": "cb-voice-1" },
+  "body": {
+    "msgid": "msg-voice-0003",
+    "msg_type": "voice",
+    "chattype": "single",
+    "from": { "userid": "ENCRYPTED::aW1hZ2luZQ==" },
+    "voice": { "aeskey": "k", "url": "https://media.example/voice" },
+    "response": { "rsp_data": "voice-echo" }
+  }
+}

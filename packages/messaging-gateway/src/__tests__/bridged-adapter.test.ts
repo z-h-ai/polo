@@ -32,6 +32,19 @@ describe('BridgedAdapter', () => {
     expect(adapter.platform).toBe('wechat')
   })
 
+  it('POO-495/514 V1: outboundLinks is opt-in — absent by default, true when configured', () => {
+    const plain = new BridgedAdapter({ platform: 'lark', sendText: async () => ({ messageId: 'm' }) })
+    expect(plain.capabilities.outboundLinks).toBeUndefined()
+    expect(plain.capabilities.outboundLinks === true).toBe(false)
+
+    const linked = new BridgedAdapter({
+      platform: 'lark',
+      sendText: async () => ({ messageId: 'm' }),
+      outboundLinks: true,
+    })
+    expect(linked.capabilities.outboundLinks).toBe(true)
+  })
+
   it('sendText delegates to the injected function and returns its message id', async () => {
     const delivered: Array<{ channelId: string; text: string }> = []
     const adapter = new BridgedAdapter({
