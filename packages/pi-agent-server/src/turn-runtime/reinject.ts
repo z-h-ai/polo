@@ -405,7 +405,8 @@ export function keyRequirementsFromEntries(entries: readonly DerivableSessionEnt
     if (text.trim().length > 0) fresh.push({ text });
   }
   const merged = [...carried, ...fresh];
-  if (merged.length > 0) merged[0] = { ...merged[0], primary: true };
+  const first = merged[0];
+  if (first) merged[0] = { text: first.text, primary: true };
   return merged;
 }
 
