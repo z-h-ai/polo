@@ -3360,6 +3360,23 @@ export function setAdminDelegatePolicy(policy: ResolvedDelegatePolicy | undefine
 }
 
 /**
+ * POO-563 复查 P1：两份 delegate 策略是否**同值**。getAdminDelegatePolicy()
+ * 每次调用都从磁盘重解析 config（readJsonFileSync → 新对象）——任何身份比较
+ * （`===`）对它必然失配：SessionManager 的交付前核对可用性判定因此恒 false，
+ * 配置了策略时核对脑子从不运行（真机缺陷，pre-deliver-session 正向钉钉住）。
+ * 「协调器创建时存下的策略 vs 现读策略」的对齐判断必须按值比较。
+ *
+ * 语义与 F2'' 的既有按值实现（SessionManager 协调器复用分支）一致：
+ * JSON.stringify 比较——两侧同为 undefined（都没配置）算同值（stringify(undefined)
+ * === undefined），一侧 undefined 一侧有值必然失配。policy 是小对象，字符串化
+ * 开销可忽略。两侧都来自同一解析路径（parseDelegatePolicy 构造 / config.json
+ * 原样回读），键序确定性成立；键序不同的同值对象按失配处理（语义保守，不松）。
+ */
+export function delegatePolicyMatches(current: ResolvedDelegatePolicy | undefined, stored: ResolvedDelegatePolicy | undefined): boolean {
+  return JSON.stringify(current) === JSON.stringify(stored);
+}
+
+/**
  * Set the app-level default thinking level for new sessions.
  * @returns true if persisted, false if config could not be loaded
  */

@@ -13,7 +13,7 @@ import { resolveDelegateRuntimeParams } from '../../../shared/src/agent/delegate
 import type { DelegateRuntimeParams } from '../../../shared/src/agent/delegate/runtime-params'
 import { DELEGATE_RETURN_SUMMARY_CHARS, DELEGATE_TASK_SUMMARY_CHARS, recordDelegateLogEntryForFeedback, registerDelegateLogPathForFeedback, summarizeForLog, type DelegateLogEntry } from '../../../shared/src/agent/delegate/log'
 import type { ResolvedDelegatePolicy } from '../../../shared/src/admin/delegate-policy'
-import { getAdminDelegatePolicy } from '@polo-ai/shared/config'
+import { delegatePolicyMatches, getAdminDelegatePolicy } from '@polo-ai/shared/config'
 import { createDelegateCoordinator, type DelegateCoordinator } from './delegate-coordinator'
 // POO-560 脑库卡 E：主进程接线（活的读 resolver / 结算观察 / 每回合目录）。
 import { buildSubAgentCatalogForTurn, createBrainLibraryAgentsResolver, observeDelegateSettlement } from './brain-library-service'
@@ -5399,6 +5399,11 @@ export class SessionManager implements ISessionManager {
    * event queue → processEvent) — the coordinator NEVER calls sendEvent.
    */
   private ensureDelegateCoordinator(managed: ManagedSession, agent: import('@polo-ai/shared/agent/backend/types').AgentBackend): DelegateCoordinator {
+    // POO-563 P1（脑库真机首验缺陷 #2）：回合间后端重建（runtime refresh /
+    // turn-failure recovery / viewing hand-back 换实例）后协调器 map 项与
+    // 策略都还活着，走的是复用分支——脑子通道闭包必须按**调用时**的
+    // managed.agent 解析，钉死创建时实例会把派发打进已处置的旧后端。
+    const liveAgent = () => managed.agent ?? agent
     const policy = getAdminDelegatePolicy()
     const existing = this.delegateCoordinators.get(managed.id)
     if (existing) {
@@ -5406,10 +5411,14 @@ export class SessionManager implements ISessionManager {
       // 策略引用必须跟着更新——旧策略的档位清单不再被复判使用。
       // F2''（真机实锤）：getAdminDelegatePolicy 每次从重解析的 config 返回
       // 新对象——身份比较在任意 config 重写后必然失配，协调器被无谓销毁
-      // 重建。按值比较（policy 小，开销可忽略）。
-      if (JSON.stringify(existing.policy()) !== JSON.stringify(policy)) {
+      // 重建。按值比较（POO-563 复查：抽共用 helper，三处同源）。
+      if (!delegatePolicyMatches(policy, existing.policy())) {
         this.delegateCoordinators.delete(managed.id)
       } else {
+        // POO-563 P1：复用分支同样重新盖章——新 agent 实例缺 runDelegate
+        // 时 pi-agent 的未武装门（`!this.allowDelegate || !this.runDelegate）
+        // 会拒绝一切 delegate 调用（同会话第 2 回合整体失能的根因）。
+        this.stampDelegateExecutionHooks(managed, agent, existing)
         return existing
       }
     }
@@ -5427,30 +5436,32 @@ export class SessionManager implements ISessionManager {
         // B1: through the agent event queue ONLY. agent.emitDelegateSubactivity
         // enqueues into processEvent's queue (persist + forward); sendEvent
         // would leave the jsonl without the sub-steps.
-        agent.emitDelegateSubactivity?.(event)
+        liveAgent().emitDelegateSubactivity?.(event)
       },
       runBrain: (input) => {
-        const runner = (agent as unknown as {
+        const current = liveAgent()
+        const runner = (current as unknown as {
           sendDelegateRun?: typeof import('@polo-ai/shared/agent/pi-agent').PiAgent.prototype.sendDelegateRun
         }).sendDelegateRun
         if (!runner) {
           return Promise.reject(new Error('delegate transport is not available on this backend'))
         }
-        return runner.call(agent, input)
+        return runner.call(current, input)
       },
       executeBrainTool: async (logicalName, args, ctx) => {
         // PM-02/BD-05: the brain's tool requests run on the NON-interactive
         // path — executeDelegateProxyTool answers instead of popping any
         // permission card; a denied read comes back as an isError result the
         // brain reports in `notes`.
-        const executor = (agent as unknown as {
+        const current = liveAgent()
+        const executor = (current as unknown as {
           executeDelegateProxyTool?: (logicalName: string, args: Record<string, unknown>) => Promise<{ content: string; isError: boolean }>
         }).executeDelegateProxyTool
         if (!executor) {
           return { content: `Delegate tool ${logicalName} is not available on this backend.`, isError: true }
         }
         void ctx
-        return executor.call(agent, logicalName, args)
+        return executor.call(current, logicalName, args)
       },
       appendLog: (entry) => {
         // RC-01: every delegate run lands ONE line in the session's
@@ -5504,6 +5515,28 @@ export class SessionManager implements ISessionManager {
       }),
     })
     this.delegateCoordinators.set(managed.id, coordinator)
+    this.stampDelegateExecutionHooks(managed, agent, coordinator)
+    // POO-534：出场② 编排的运行面（策略重同步换协调器时由
+    // ensureDelegateCoordinator 的清理路径一并失效）。
+    this.delegateCheckRuntimes.set(managed.id, { coordinator, params, policy })
+    return coordinator
+  }
+
+  /**
+   * POO-563 P1（脑库真机首验缺陷 #2）：把协调器的三个执行钩子盖章到
+   * **当前** agent 实例上。每个装甲回合都调用——创建分支与复用分支共用：
+   * 回合间后端重建（runtime refresh / turn-failure recovery / viewing
+   * hand-back 换实例）会换掉 managed.agent 而协调器 map 项存活，只在创建时
+   * 盖章的后继实例拿不到 runDelegate，pi-agent 的未武装门
+   * （`!this.allowDelegate || !this.runDelegate）就在 runDelegate 一侧拒绝
+   * 一切 delegate 调用（同会话第 2 回合整体失能的根因）。盖章本身廉价
+   * （三个闭包赋值），按回合重打无副作用。
+   */
+  private stampDelegateExecutionHooks(
+    managed: ManagedSession,
+    agent: import('@polo-ai/shared/agent/backend/types').AgentBackend,
+    coordinator: DelegateCoordinator,
+  ): void {
     // 审查高 10：主进程为每轮生成批次标识（X-Polo-Delegate-Batch 的键，
     // RC-03 网关按轮汇总）；同一回合内的一批 delegate 共享一个标识。
     agent.runDelegate = (input, ctx) =>
@@ -5516,10 +5549,6 @@ export class SessionManager implements ISessionManager {
     })
     // 审查阻塞 8：迟到的 delegate_result 补记账（用量进回合预算）。
     agent.onDelegateLateResult = (runId, result) => coordinator.recordLateResult(runId, result)
-    // POO-534：出场② 编排的运行面（策略重同步换协调器时由
-    // ensureDelegateCoordinator 的清理路径一并失效）。
-    this.delegateCheckRuntimes.set(managed.id, { coordinator, params, policy })
-    return coordinator
   }
 
   /**
@@ -5539,7 +5568,11 @@ export class SessionManager implements ISessionManager {
     if (!TURN_RUNTIME_FLAGS.delegate) return false
     const runtime = this.delegateCheckRuntimes.get(managed.id)
     if (!runtime) return false
-    return runtime.coordinator.policy() === getAdminDelegatePolicy()
+    // POO-563 复查 P1（同型 F2''）：getAdminDelegatePolicy 每次现读返回新
+    // 对象——恒等比较必然失配，配置了策略时本判定恒 false → 交付前核对
+    // （出场②）恒 respondSkipped('unavailable')、计划核验恒走 queryLlm 兜底，
+    // 核对脑子从不运行。与 :5415 / :5607 同源，按值比较。
+    return delegatePolicyMatches(getAdminDelegatePolicy(), runtime.coordinator.policy())
   }
 
   private runCheckBrainForSession(
@@ -5573,9 +5606,9 @@ export class SessionManager implements ISessionManager {
     // F2'' 字段/身份双修（真机 vivid-bronze 实锤）：config 在 gate 与
     // dispatch 之间被 touchLlmConnection 等重写后，getAdminDelegatePolicy
     // 返回新对象——身份比较必然失配 → return undefined → respondSkipped
-    // （无 diag 无合成条目，「核对」行消失）。按值比较（policy 小，字符串化
-    // 开销可忽略）。
-    if (JSON.stringify(runtime.coordinator.policy()) !== JSON.stringify(policy)) return undefined
+    // （无 diag 无合成条目，「核对」行消失）。按值比较（POO-563 复查：
+    // 抽共用 helper，三处同源）。
+    if (!delegatePolicyMatches(policy, runtime.coordinator.policy())) return undefined
     const agent = managed.agent
     const parentToolUseId = `pre-deliver-check-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
     agent?.emitDelegateSubactivity?.({

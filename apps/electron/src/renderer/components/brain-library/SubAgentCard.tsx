@@ -58,8 +58,12 @@ export function SubAgentCard({ entry, onDeleteRequest }: {
   // read——渲染端不为目录外的形状造新文案）。
   const capability = normalizeDelegateCapability(entry.capability)
   const title = builtin ? t(builtin.labelKey) : deposit!.name
+  // POO-563 P2（脑库真机首验缺陷 #1）：内置说明的 i18n 键必须过 t()——
+  // 直接渲染键字面量会在所有语言显示 `brainLibrary.builtin.*' 原文。
+  // 键面查不到时保持 null（不渲染说明行，不造文案）。
+  const builtinDescKey = builtin ? BUILTIN_DESC_KEYS.get(builtin.id) : undefined
   const description = builtin
-    ? (BUILTIN_DESC_KEYS.get(builtin.id) ?? null)
+    ? (builtinDescKey ? t(builtinDescKey) : null)
     : evidenceLine(deposit!, t)
   const sampleTitles = deposit?.evidence?.sampleTitles?.slice(0, 3) ?? []
 
