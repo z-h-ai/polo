@@ -646,12 +646,17 @@ test('W9 (B1) true overflow on a long session: recovery resend completes the tur
     const replies = captured.filter(c => isStreamingRequest(c.body) && !isCompactionRequest(c.body))
     expect(replies).toHaveLength(2) // errored + recovery resend
     expect(captured.filter(c => isCompactionRequest(c.body))).toHaveLength(1)
-    // The user message is NOT re-sent/duplicated by the recovery.
+    // The user message is NOT re-sent/duplicated by the recovery. POO-569 C1:
+    // the context-restored injection rides as its own user-role message and
+    // may QUOTE user text (≤1500 chars per requirement) — the invariant here
+    // is about the ORIGINAL message, so the probes exclude the injected
+    // carrier (its content sits inside the <context-restored> wrapper).
     const resend = replies[1]!.body.messages
-    const userMsgs = resend.filter((m: any) => m.role === 'user')
+    const isInjectedCarrier = (m: any) => JSON.stringify(m.content).includes('<context-restored>')
+    const userMsgs = resend.filter((m: any) => m.role === 'user' && !isInjectedCarrier(m))
     expect(userMsgs.filter((m: any) => JSON.stringify(m.content).includes('OVERFLOW TURN'))).toHaveLength(1)
     expect(userMsgs.filter((m: any) => JSON.stringify(m.content).includes('OVERFLOW TURN')).length).toBe(
-      resend.filter((m: any) => m.role === 'user' && JSON.stringify(m.content).includes('OVERFLOW TURN')).length,
+      resend.filter((m: any) => m.role === 'user' && !isInjectedCarrier(m) && JSON.stringify(m.content).includes('OVERFLOW TURN')).length,
     )
     // The held overflow error message_end is NEVER forwarded (unit 4 review):
     // recovery success is invisible to the user — no error red card reaches
