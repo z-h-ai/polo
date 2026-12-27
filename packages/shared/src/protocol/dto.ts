@@ -163,6 +163,13 @@ export interface Session {
    * without a dedicated RPC.
    */
   pendingQuestion?: QuestionRequest
+  /**
+   * POO-565 U8 (review P2-9): the persisted plan-mode confirmation record
+   * (the capsule revives after a refresh/restart). Same seam discipline as
+   * `pendingQuestion` above — POO-567's session pull renders it without a
+   * dedicated RPC.
+   */
+  pendingPlanModeRequest?: { requestId: string; reason: string; createdAt: number }
 }
 
 /**

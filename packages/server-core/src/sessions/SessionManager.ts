@@ -2173,21 +2173,27 @@ export function planModeSupportedForSession(managed: PlanBackendSessionSlice): b
  * connection resolution — the header only carries the connection SLUG and the
  * shared jsonl layer must not load the config store — so decode cannot pass
  * `claudeLegacySafeMeansPlanOff` itself. This is the decode-later correction
- * path instead: a decoded in-memory gate of `{ask, plan ON}` can ONLY have
- * come from a stored legacy `'safe'`/`'explore'` (encode never writes ask+ON;
- * decode maps a stored `'ask'` to `{ask, OFF}` and `'allow-all'` carries the
- * overlay explicitly), so demoting that exact shape on a Claude-backend
- * session reproduces the codec's adjudication-A branch faithfully.
+ * path instead. Review P2-4 (completeness of adjudication A / Plan §6「Claude
+ * 会话开关恒 false」): ANY plan-ON in-memory gate on a Claude-backend session
+ * demotes to plan OFF —
+ * - `{ask, ON}` can only have come from a stored legacy `'safe'`/`'explore'`
+ *   (encode never writes ask+ON; decode maps a stored `'ask'` to `{ask, OFF}`);
+ * - `{allow-all, ON}` is the new-format spelling, but a Claude session can
+ *   never legitimately hold it (the U7 gate refuses the overlay at
+ *   setSessionPlanMode/createSession/setSessionConnection) — a header that
+ *   carries it anyway is exactly the state adjudication A exists to catch,
+ *   and it demotes the same way (base mode preserved).
  *
  * The disk header is NOT rewritten (D8) — the demoted in-memory state is
  * re-encoded on the session's next natural persist.
  */
 export function applyClaudeLegacySafeAdjudication(managed: PlanBackendSessionSlice & { permissionMode?: PermissionMode; planMode?: boolean; id: string }): void {
-  if (managed.permissionMode !== 'ask' || managed.planMode !== true) return
+  if (managed.planMode !== true) return
   if (!connectionUsesClaudeBackend(resolveSessionPlanBackendConnection(managed) ?? undefined)) return
   managed.planMode = false
-  sessionLog.info('[poo565-u7] adjudication A: a stored legacy "safe" on a Claude-backend session loads as ask + plan OFF (no half support)', {
+  sessionLog.info('[poo565-u7] adjudication A: a plan-ON state on a Claude-backend session loads as plan OFF (no half support; base mode untouched)', {
     sessionId: managed.id,
+    permissionMode: managed.permissionMode,
   })
 }
 
@@ -2202,14 +2208,17 @@ export function applyClaudeLegacySafeAdjudication(managed: PlanBackendSessionSli
  */
 export const PLAN_MODE_REQUEST_WAIT_MS = 60_000
 
-/** The session slice the plan-mode request state machine touches. */
+/**
+ * The session slice the plan-mode request state machine touches. (Review
+ * P2-2: deliberately NO `activeTurnPlanReviewCapable` — the machine is
+ * desktop-only, the messaging capability marker plays no part in it.)
+ */
 export interface PlanModeRequestSessionSlice {
   id: string
   workspace: { id?: string }
   activeTurnSource?: InvocationSource
   hidden?: boolean
   systemPromptPreset?: string
-  activeTurnPlanReviewCapable?: boolean
   pendingPlanModeRequest?: { requestId: string; reason: string; createdAt: number }
 }
 
@@ -14394,6 +14403,19 @@ export class SessionManager implements ISessionManager {
       // Also update connection if provided and not already locked
       if (connection && !managed.connectionLocked) {
         managed.llmConnection = connection
+        // POO-565 review P2-10: this is the THIRD connection write entry (next
+        // to setSessionConnection and createSession) — same semantics: the
+        // switch onto a backend that cannot host the plan overlay closes the
+        // live overlay (with its plan_mode_changed event) and tells the
+        // renderer why.
+        if (managed.planMode === true && sessionPlanModeBackendUnsupported(managed)) {
+          this.setSessionPlanMode(sessionId, false)
+          this.sendEvent({
+            type: 'plan_mode_unsupported',
+            sessionId,
+            reason: 'backend_unsupported',
+          }, managed.workspace.id)
+        }
       }
       // Persist to disk (include connection if it was updated)
       const updates: { model?: string; llmConnection?: string } = { model: model ?? undefined }
@@ -15494,14 +15516,6 @@ export class SessionManager implements ISessionManager {
       sessionLog.info(`sendMessage: session ${sessionId} is being deleted — the send converges silently (nothing persisted)`)
       return
     }
-    // POO-565 U8 (Q22) branch ③: a new USER message IS the feedback — a
-    // waiting plan-mode confirmation is released and the capsule collapses
-    // BEFORE the turn machinery; the message continues through the normal
-    // path below (steer/queue/new turn), never lost. Internal continuations
-    // (the Goal host) are not user feedback and leave the capsule alone.
-    if (!internalContinuation) {
-      this.releasePlanModeRequestForFeedback(managed)
-    }
     this.setLastMessageClientId(sessionId, rpcContext?.callerClientId)
 
     // Every entry that can push a session into processing must have the
@@ -15676,6 +15690,19 @@ export class SessionManager implements ISessionManager {
         // plan on the server's own scheduling.
         if (!internalContinuation) {
           await clearStoredPendingPlanExecution(managed.workspace.rootPath, sessionId, this.sessionStorage)
+        }
+
+        // POO-565 U8 (Q22) branch ③ (review P2-1): a new USER message IS the
+        // feedback — the plan-mode confirmation is released and the capsule
+        // collapses here, INSIDE the lock and AFTER the identity / migration /
+        // tombstone / duplicate-drop gates, following the「替换消息落盘后才
+        // 做」precedent: a send that converges silently must not collapse a
+        // capsule it never really competed with. Internal continuations (the
+        // Goal host) are not user feedback and leave the capsule alone. The
+        // message continues through the normal path below
+        // (steer/queue/new turn), never lost.
+        if (!internalContinuation) {
+          this.releasePlanModeRequestForFeedback(managed)
         }
 
         // Ensure messages are loaded before we try to add new ones
@@ -22646,11 +22673,26 @@ export class SessionManager implements ISessionManager {
   // ============================================
 
   /**
-   * The in-window waiters keyed by requestId. A capsule resolution (or a new
-   * user message = feedback) releases the awaiting tool callback; the timer
-   * branch (inside handlePlanModeRequested) owns the timeout.
+   * The in-window waiters keyed by `${sessionId}:${requestId}` (review P2-3:
+   * the session scope — requestIds are minted per tool call and could collide
+   * across sessions). A capsule resolution (or a new user message = feedback)
+   * releases the awaiting tool callback; the timer branch (inside
+   * handlePlanModeRequested) owns the timeout.
    */
   private planModeRequestWaiters = new Map<string, { resolve: (outcome: PlanModeRequestOutcome) => void }>()
+
+  /** Review P2-3: the waiters map is session-scoped — composite key. */
+  private planModeRequestWaiterKey(sessionId: string, requestId: string): string {
+    return `${sessionId}:${requestId}`
+  }
+
+  private getPlanModeRequestWaiter(sessionId: string, requestId: string): { resolve: (outcome: PlanModeRequestOutcome) => void } | undefined {
+    return this.planModeRequestWaiters.get(this.planModeRequestWaiterKey(sessionId, requestId))
+  }
+
+  private deletePlanModeRequestWaiter(sessionId: string, requestId: string): void {
+    this.planModeRequestWaiters.delete(this.planModeRequestWaiterKey(sessionId, requestId))
+  }
 
   /**
    * The live wait-window length. Defaults to PLAN_MODE_REQUEST_WAIT_MS; the
@@ -22676,12 +22718,15 @@ export class SessionManager implements ISessionManager {
     managed: ManagedSession,
     request: PlanModeRequestPayload,
   ): Promise<PlanModeRequestOutcome> {
-    const eligible = computePlanReviewEligibility(
-      managed.activeTurnSource,
-      managed.hidden,
-      managed.systemPromptPreset === 'mini',
-      managed.activeTurnPlanReviewCapable,
-    )
+    // Review P2-2: NARROWED to the desktop-only matrix (desktop × not hidden
+    // × not mini — computeLocalFolderAskingEligibility's shape). The plan
+    // review eligibility is deliberately NOT reused: a review-capable
+    // Telegram/Lark turn can render the approval card, but it has NO capsule
+    // renderer, so a plan-mode request there could only sit out the wait
+    // window and end in the timeout interrupt — declined instead.
+    const eligible = managed.activeTurnSource === 'desktop'
+      && managed.hidden !== true
+      && managed.systemPromptPreset !== 'mini'
     if (!eligible) {
       sessionLog.info(`Plan mode request declined for session ${managed.id}: the active turn is not desktop-eligible`)
       return { outcome: 'declined' }
@@ -22711,12 +22756,13 @@ export class SessionManager implements ISessionManager {
 
     const outcome = await new Promise<PlanModeRequestOutcome>(resolve => {
       const waiter = { resolve: (o: PlanModeRequestOutcome) => resolve(o) }
-      this.planModeRequestWaiters.set(request.requestId, waiter)
+      const waiterKey = this.planModeRequestWaiterKey(managed.id, request.requestId)
+      this.planModeRequestWaiters.set(waiterKey, waiter)
       const timer = setTimeout(() => {
         // Only the TIMEOUT owns the delete-on-fire: a resolver removes its own
         // entry BEFORE the window closes.
-        if (this.planModeRequestWaiters.get(request.requestId) === waiter) {
-          this.planModeRequestWaiters.delete(request.requestId)
+        if (this.planModeRequestWaiters.get(waiterKey) === waiter) {
+          this.planModeRequestWaiters.delete(waiterKey)
           resolve({ outcome: 'timeout' })
         }
       }, this.planModeRequestWaitMs)
@@ -22785,11 +22831,15 @@ export class SessionManager implements ISessionManager {
       sessionLog.warn(`resolvePlanModeRequest: session ${sessionId} has no matching pending request (${requestId})`)
       return
     }
-    const waiter = this.planModeRequestWaiters.get(requestId)
+    // Review P2-3: the waiter lookup is session-scoped, and a resolver REMOVES
+    // its entry before releasing — the map never keeps a settled waiter (the
+    // timeout branch then finds nothing to re-fire on).
+    const waiter = this.getPlanModeRequestWaiter(sessionId, requestId)
 
     if (action === 'enter') {
       const gate = this.setSessionPlanMode(sessionId, true)
       if (waiter) {
+        this.deletePlanModeRequestWaiter(sessionId, requestId)
         this.settlePlanModeRequest(managed, requestId, 'enter')
         // An unsupported backend declines the model (plan_mode_unsupported
         // already went out from the gate) — it continues as declined.
@@ -22820,6 +22870,7 @@ export class SessionManager implements ISessionManager {
         content: i18n.t('plan.request.executeContinuation'),
         timestamp: this.monotonic(),
       } as never)
+      this.deletePlanModeRequestWaiter(sessionId, requestId)
       this.settlePlanModeRequest(managed, requestId, 'execute')
       waiter.resolve({ outcome: 'declined' })
       return
@@ -22834,20 +22885,20 @@ export class SessionManager implements ISessionManager {
    * for a session with a plan-mode request record releases the callback with
    * `{outcome:'feedback'}` and collapses the capsule — the message itself
    * continues through the NORMAL send path (steer/queue/new turn), never
-   * lost. Called early in sendMessage, before the turn machinery.
+   * lost. Called inside sendMessage's locked section, after the pre-start
+   * gates (review P2-1).
    *
-   * POO-565 review P1-3: this covers the record WITHOUT a live waiter too —
-   * after the wait window timed out (or on a restart-recovered record), a
-   * stale record that only a capsule click could clear would re-broadcast on
-   * every load and a misclick would start a phantom continuation turn. Q22
-   * ③/④: the new message IS the feedback; the record clears and the capsule
-   * collapses.
+   * Review P1-3: this covers the record WITHOUT a live waiter too — after the
+   * wait window timed out (or on a restart-recovered record), a stale record
+   * that only a capsule click could clear would re-broadcast on every load
+   * and a misclick would start a phantom continuation turn. Q22 ③/④: the new
+   * message IS the feedback; the record clears and the capsule collapses.
    */
   private releasePlanModeRequestForFeedback(managed: ManagedSession): void {
     const pending = managed.pendingPlanModeRequest
     if (!pending) return
-    const waiter = this.planModeRequestWaiters.get(pending.requestId)
-    if (waiter) this.planModeRequestWaiters.delete(pending.requestId)
+    const waiter = this.getPlanModeRequestWaiter(managed.id, pending.requestId)
+    if (waiter) this.deletePlanModeRequestWaiter(managed.id, pending.requestId)
     this.settlePlanModeRequest(managed, pending.requestId, 'feedback')
     waiter?.resolve({ outcome: 'feedback' })
   }

@@ -1230,6 +1230,11 @@ export async function executeTurn(
       // host the overlay must fail LOUDLY (planModePolicy 'require'), with
       // the bypass parameter in the message, instead of silently degrading.
       // 'run' keeps its bare allow-all default (unchanged).
+      //
+      // POO-565 review P1-4: 'require' keys on the DECODED plan state — the
+      // user's intent — not on the subcommand: `run --mode safe` is an
+      // explicit plan-state request and errors the same way as exec, while
+      // run's default allow-all stays plan-OFF and never gates.
       let createOptions: Record<string, unknown> = {
         permissionMode: args.permissionMode,
         enabledSourceSlugs: args.sources.length > 0 ? args.sources : undefined,
@@ -1239,10 +1244,6 @@ export async function executeTurn(
         model: resolvedConnection.model,
         llmConnection: resolvedConnection.connection?.slug,
       }
-      // POO-565 review P1-4: 'require' keys on the DECODED plan state — the
-      // user's intent — not on the subcommand: `run --mode safe` is an
-      // explicit plan-state request and errors the same way as exec, while
-      // run's default allow-all stays plan-OFF and never gates.
       if (decodePermissionState({ permissionMode: args.permissionMode })?.planMode === true) {
         createOptions = { ...createOptions, planModePolicy: 'require' }
       }
@@ -1398,6 +1399,8 @@ Options:
   --last                  Select the most recently used matching Thread
   --workspace <id>        Override the configuration workspace
   -C, --cd <dir>          Override the execution directory
+  --mode <mode>           safe/explore, ask, or allow-all (default: safe; a
+                          plan-on target on an unsupported backend errors)
   --yolo                  Use Polo allow-all permission mode
   --dangerously-bypass-approvals-and-sandbox
   --json                  Emit stable JSONL events
@@ -1454,6 +1457,8 @@ Options:
   --workspace <id>       Configuration workspace
   -C, --cd <dir>         Execution directory
   --yolo                  Use Polo allow-all permission mode
+  --mode <mode>           safe/explore, ask, or allow-all (default: safe; a
+                          plan-on target on an unsupported backend errors)
   --dangerously-bypass-approvals-and-sandbox
   --json                  Emit stable JSONL events
   -m, --model <id>        Invocation-only model

@@ -131,6 +131,37 @@ describe('plan-review: U5 unattended branch (D17)', () => {
     expect(computePlanReviewEligibility(undefined, false, false, true)).toBe(false)
   })
 
+  // POO-565 review P2-5: the plan-file read failure falls back to the SAME
+  // eligibility as the happy path — an unattended failure must NOT report
+  // 'awaiting_review' (the tool result would tell the model to wait for an
+  // approval that can never come while the turn keeps running).
+  it('a plan-file read failure on an unattended turn reports unattended (P2-5)', async () => {
+    const { host, calls } = makeHost()
+    const managed = makeManaged({ goalPlanReviewPending: undefined })
+    const missingPath = join(tmpdir(), `plan-review-missing-${Date.now()}`, 'nope.md')
+
+    const outcome = await handlePlanSubmitted(host, managed, missingPath, { reviewEligible: false })
+
+    expect(outcome).toEqual({ kind: 'unattended' })
+    // Nothing landed — no plan message, no review surface, no interruption.
+    expect(managed.messages.find(m => m.role === 'plan')).toBeUndefined()
+    expect(managed.pendingPlanReview).toBeUndefined()
+    expect(calls.some(c => c.kind === 'setProcessing')).toBe(false)
+    expect(events(calls).some(e => e.type === 'plan_submitted')).toBe(false)
+  })
+
+  it('a plan-file read failure with review keeps the desktop awaiting_review fallback (unchanged)', async () => {
+    const { host, calls } = makeHost()
+    const managed = makeManaged()
+    const missingPath = join(tmpdir(), `plan-review-missing-${Date.now()}`, 'nope.md')
+
+    const outcome = await handlePlanSubmitted(host, managed, missingPath)
+
+    expect(outcome).toEqual({ kind: 'awaiting_review' })
+    expect(managed.messages.find(m => m.role === 'plan')).toBeUndefined()
+    expect(events(calls).some(e => e.type === 'plan_submitted')).toBe(false)
+  })
+
   it('an unattended submission writes + persists the plan but does NOT interrupt, complete, or set the goal marker', async () => {
     const { host, calls } = makeHost()
     const managed = makeManaged({ planMode: true, goalPlanReviewPending: undefined })

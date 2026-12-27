@@ -318,4 +318,71 @@ describe('Renderer — plan_submitted', () => {
     expect(sendButtons?.text).toContain('Open the desktop app to see the plan')
     expect(adapter.calls.some((c) => c.kind === 'sendFile')).toBe(false)
   })
+
+  // 多绑定裁定 (POO-565 review): an UNATTENDED submission renders NO approval
+  // card on ANY platform — Telegram/Lark included. The turn keeps running
+  // (nobody is pausing to review), so the buttons would hang there forever
+  // while the plan is already superseded; `awaiting_review` keeps the card.
+  it('Telegram unattended: plain ready notice, NO buttons (multi-binding narrowing)', async () => {
+    setupI18n()
+    const tokens = new PlanTokenRegistry()
+    const renderer = new Renderer({ planTokens: tokens })
+    const adapter = makeAdapter('telegram')
+    const binding = makeBinding('telegram')
+    const event = planEvent('# Plan\n\nStep 1') as SessionEvent & { review?: string }
+    event.review = 'unattended'
+
+    await renderer.handle(event, binding, adapter)
+
+    expect(adapter.calls).toHaveLength(1)
+    expect(adapter.calls[0]?.kind).toBe('sendText')
+    expect(adapter.calls[0]?.text).toContain(i18n.t('plan.review.readyNotice'))
+    expect(adapter.calls.some((c) => c.kind === 'sendButtons')).toBe(false)
+    expect(adapter.calls.some((c) => c.kind === 'sendFile')).toBe(false)
+  })
+
+  it('Lark unattended: plain ready notice, NO buttons (multi-binding narrowing)', async () => {
+    setupI18n()
+    const tokens = new PlanTokenRegistry()
+    const renderer = new Renderer({ planTokens: tokens })
+    const adapter = makeAdapter('lark')
+    const binding = makeBinding('lark')
+    const event = planEvent('# Plan') as SessionEvent & { review?: string }
+    event.review = 'unattended'
+
+    await renderer.handle(event, binding, adapter)
+
+    expect(adapter.calls).toHaveLength(1)
+    expect(adapter.calls[0]?.kind).toBe('sendText')
+    expect(adapter.calls[0]?.text).toContain(i18n.t('plan.review.readyNotice'))
+    expect(adapter.calls.some((c) => c.kind === 'sendButtons')).toBe(false)
+  })
+
+  it('Telegram awaiting_review keeps the rich approval card (narrowing only touches unattended)', async () => {
+    const tokens = new PlanTokenRegistry()
+    const renderer = new Renderer({ planTokens: tokens })
+    const adapter = makeAdapter('telegram')
+    const binding = makeBinding('telegram')
+    const event = planEvent('# Plan\n\nStep 1') as SessionEvent & { review?: string }
+    event.review = 'awaiting_review'
+
+    await renderer.handle(event, binding, adapter)
+
+    const sendButtons = adapter.calls.find((c) => c.kind === 'sendButtons')
+    expect(sendButtons).toBeTruthy()
+    expect(sendButtons?.buttons).toHaveLength(2)
+  })
+
+  it('a plan_submitted event WITHOUT the review field (old server) keeps the rich card (back-compat)', async () => {
+    const tokens = new PlanTokenRegistry()
+    const renderer = new Renderer({ planTokens: tokens })
+    const adapter = makeAdapter('telegram')
+    const binding = makeBinding('telegram')
+
+    // The event as the old U4 server emitted it: no `review` discriminator.
+    await renderer.handle(planEvent('# Plan\n\nStep 1'), binding, adapter)
+
+    const sendButtons = adapter.calls.find((c) => c.kind === 'sendButtons')
+    expect(sendButtons).toBeTruthy()
+  })
 })

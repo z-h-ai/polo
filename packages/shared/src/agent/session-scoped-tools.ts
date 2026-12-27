@@ -353,6 +353,15 @@ export function createClaudeSessionToolContext(
       // the SubmitPlan handler awaits it and picks the tool result off it.
       return callbacks?.onPlanSubmitted?.(planPath);
     },
+    // POO-565 review P2-11: forward the U8 plan-mode confirmation callback the
+    // same way — without this the Claude-SDK context never sees the host's
+    // callback and the (POO-566) request-plan-mode tool has no seam on this
+    // path. No registered host callback fails CLOSED (declined), like every
+    // other unattended entry.
+    onPlanModeRequested: async (request: import('@polo-ai/session-tools-core').PlanModeRequestPayload) => {
+      const callbacks = getSessionScopedToolCallbacks(sessionId);
+      return await callbacks?.onPlanModeRequested?.(request) ?? { outcome: 'declined' as const };
+    },
     onAuthRequest: (request: unknown) => {
       const callbacks = getSessionScopedToolCallbacks(sessionId);
       callbacks?.onAuthRequest?.(request as AuthRequest);

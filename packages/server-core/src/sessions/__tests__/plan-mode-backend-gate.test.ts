@@ -108,11 +108,11 @@ describe('plan-mode backend gate (POO-565 U7)', () => {
     expect(events.some(e => e.type === 'plan_mode_unsupported' && e.reason === 'backend_unsupported')).toBe(true)
   })
 
-  it('adjudication A: a decoded {ask, plan ON} (stored legacy safe) demotes on Claude, survives on Pi and for the new-format pair', () => {
-    const mkManaged = (llmConnection: string) => {
+  it('adjudication A: ANY plan-ON state demotes on Claude ({ask,ON} legacy safe AND {allow-all,ON}), survives on Pi', () => {
+    const mkManaged = (llmConnection: string, permissionMode: 'ask' | 'allow-all') => {
       const workspace = { id: 'ws_gate', name: 'Gate WS', rootPath: tmpRoot, createdAt: Date.now() }
       return createManagedSession(
-        { id: `adj-${llmConnection}-${Math.random().toString(36).slice(2, 6)}`, permissionMode: 'ask', planMode: true, llmConnection },
+        { id: `adj-${llmConnection}-${permissionMode}-${Math.random().toString(36).slice(2, 6)}`, permissionMode, planMode: true, llmConnection },
         workspace as never,
         { messagesLoaded: true },
       )
@@ -120,27 +120,29 @@ describe('plan-mode backend gate (POO-565 U7)', () => {
 
     // Stored legacy 'safe' ({ask, ON} can only come from that spelling) on a
     // Claude backend → plan OFF (no half support).
-    const claude = mkManaged('self-anthro')
+    const claude = mkManaged('self-anthro', 'ask')
     applyClaudeLegacySafeAdjudication(claude)
     expect(claude.permissionMode).toBe('ask')
     expect(claude.planMode).toBe(false)
 
-    // Same stored state on a Pi backend keeps the overlay.
-    const pi = mkManaged('pi-conn')
-    applyClaudeLegacySafeAdjudication(pi)
-    expect(pi.planMode).toBe(true)
-
-    // The NEW-format pair {allow-all, ON} is unambiguous data — never demoted
-    // by adjudication A (a Claude switch closes it via setSessionConnection).
-    const workspace = { id: 'ws_gate', name: 'Gate WS', rootPath: tmpRoot, createdAt: Date.now() }
-    const allowOn = createManagedSession(
-      { id: 'adj-allow-on', permissionMode: 'allow-all', planMode: true, llmConnection: 'self-anthro' },
-      workspace as never,
-      { messagesLoaded: true },
-    )
+    // Review P2-4 (Plan §6「Claude 会话开关恒 false」): the {allow-all, ON}
+    // spelling demotes the SAME way — a Claude session can never legitimately
+    // hold the overlay (the U7 gate refuses it everywhere), so a header that
+    // carries it is exactly the state adjudication A exists to catch. The
+    // BASE mode is preserved (not the old setSessionConnection demotion to a
+    // narrower mode).
+    const allowOn = mkManaged('self-anthro', 'allow-all')
     applyClaudeLegacySafeAdjudication(allowOn)
     expect(allowOn.permissionMode).toBe('allow-all')
-    expect(allowOn.planMode).toBe(true)
+    expect(allowOn.planMode).toBe(false)
+
+    // Same stored states on a Pi backend keep the overlay.
+    const pi = mkManaged('pi-conn', 'ask')
+    applyClaudeLegacySafeAdjudication(pi)
+    expect(pi.planMode).toBe(true)
+    const piAllowOn = mkManaged('pi-conn', 'allow-all')
+    applyClaudeLegacySafeAdjudication(piAllowOn)
+    expect(piAllowOn.planMode).toBe(true)
   })
 
   it('planModeSupportedForSession mirrors the gate (POO-566 seam)', async () => {

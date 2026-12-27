@@ -583,7 +583,15 @@ Approve in the desktop app to continue.`,
     // POO-565 U5 (D17): the no-button platforms (WhatsApp / WeChat / WeCom)
     // get the plain ready notice for BOTH review states — attended or
     // unattended, the plan is ready and the desktop is where it is confirmed.
-    if (binding.platform === 'whatsapp' || binding.platform === 'wechat' || binding.platform === 'wecom') {
+    //
+    // 多绑定裁定 (POO-565 review): an UNATTENDED submission gets the same
+    // plain notice on EVERY platform — Telegram/Lark included. The approval
+    // buttons would hang on the chat forever while the turn keeps running and
+    // nobody on the desktop side has been asked (the capsule only renders
+    // there); tapping them would accept a plan the turn already moved past.
+    // `awaiting_review` keeps the rich card unchanged.
+    const unattended = event.type === 'plan_submitted' && event.review === 'unattended'
+    if (unattended || binding.platform === 'whatsapp' || binding.platform === 'wechat' || binding.platform === 'wecom') {
       await adapter.sendText(
         binding.channelId,
         `📝 ${i18n.t('plan.review.readyNotice')}`,

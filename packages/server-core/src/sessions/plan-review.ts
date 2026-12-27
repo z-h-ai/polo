@@ -211,7 +211,11 @@ export async function handlePlanSubmitted(
     sessionLog.error(`Failed to read plan file:`, error)
     // The plan message never landed — nothing is awaiting review. The handler
     // falls back to the waiting text (the historical failure behavior).
-    return { kind: 'awaiting_review' }
+    // POO-565 review P2-5: the fallback must follow the SAME eligibility as
+    // the happy path — returning 'awaiting_review' for an UNATTENDED turn
+    // would make the SubmitPlan handler report the waiting text while the
+    // caller keeps the turn running and nobody can ever approve it.
+    return reviewEligible ? { kind: 'awaiting_review' } : { kind: 'unattended' }
   }
 }
 

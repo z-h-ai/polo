@@ -999,6 +999,12 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
       case 'resolvePlanModeRequest':
         // POO-565 U8 (Q22): the capsule click — window-open settles in place,
         // window-closed (restart recovery) starts the continuation turn.
+        // Review P2-6: the action is validated, not defaulted — an unknown
+        // action must be REJECTED, never silently treated as 'execute'
+        // (which would start a bare-execution turn from garbage input).
+        if (command.action !== 'enter' && command.action !== 'execute') {
+          throw new Error(`Invalid plan mode request action: ${String(command.action)}. Valid values: enter, execute`)
+        }
         return sessionManager.resolvePlanModeRequest(sessionId, command.requestId, command.action)
       case 'setThinkingLevel':
         // Validate thinking level before passing to session manager

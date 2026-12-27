@@ -41,8 +41,6 @@ describe('plan-mode request state machine (POO-565 U8)', () => {
         // the SOURCE fields — these go through the overrides layer to stick.
         isProcessing: true,
         // The agent surface proves the timeout branch interrupted for the
-        // handoff with the U8 abort reason.
-        // The agent surface proves the timeout branch interrupted for the
         // handoff with the U8 abort reason; `redirect: () => false` keeps the
         // mid-stream send on the queue path (a steer the stub cannot accept).
         agent: {
@@ -289,5 +287,41 @@ describe('plan-mode request state machine (POO-565 U8)', () => {
     expect(events.some(e => e.type === 'complete')).toBe(false)
     expect(managed.messageQueue.some(q => q.message === 'just do X then')).toBe(true)
     expect(interrupts).toHaveLength(0)
+  })
+
+  it('a review-capable MESSAGING turn declines WITHOUT a record — no capsule renderer outside the desktop (P2-2)', async () => {
+    // The pre-narrowing wiring reused computePlanReviewEligibility: a
+    // Telegram/Lark turn (planReviewCapable=true) ENTERED the wait window and
+    // could only end in the timeout interrupt (no capsule renders there).
+    const managed = seedManaged('req-messaging', { activeTurnSource: 'messaging', activeTurnPlanReviewCapable: true })
+    const handle = (sm as unknown as { handlePlanModeRequested: (m: unknown, r: unknown) => Promise<{ outcome: string }> })
+      .handlePlanModeRequested.bind(sm)
+
+    const outcome = await handle(managed, { requestId: 'req-tg-1', reason: 'would hang 60s' })
+    expect(outcome).toEqual({ outcome: 'declined' })
+    expect(managed.pendingPlanModeRequest).toBeUndefined()
+    expect(events.some(e => e.type === 'plan_mode_request')).toBe(false)
+    expect(interrupts).toHaveLength(0)
+  })
+
+  it('waiters are session-scoped: the same requestId in two sessions resolves independently (P2-3)', async () => {
+    const first = seedManaged('req-dup-a')
+    const second = seedManaged('req-dup-b')
+    const handle = (sm as unknown as { handlePlanModeRequested: (m: unknown, r: unknown) => Promise<{ outcome: string }> })
+      .handlePlanModeRequested.bind(sm)
+
+    const pendingA = handle(first, { requestId: 'dup-req', reason: 'session A' })
+    const pendingB = handle(second, { requestId: 'dup-req', reason: 'session B' })
+
+    // Resolving A (same requestId!) must NOT release B's callback.
+    await sm.resolvePlanModeRequest('req-dup-a', 'dup-req', 'enter')
+    expect(await pendingA).toEqual({ outcome: 'entered' })
+    expect(first.pendingPlanModeRequest).toBeUndefined()
+    expect(second.pendingPlanModeRequest?.requestId).toBe('dup-req')
+
+    // B is still waiting and settles on its own click.
+    await sm.resolvePlanModeRequest('req-dup-b', 'dup-req', 'execute')
+    expect(await pendingB).toEqual({ outcome: 'declined' })
+    expect(second.pendingPlanModeRequest).toBeUndefined()
   })
 })
