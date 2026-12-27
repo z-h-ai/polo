@@ -434,6 +434,10 @@ export class WeChatAdapter implements PlatformAdapter {
             senderName: ev.senderName,
             text: ev.text,
             timestamp: ev.timestamp,
+            // POO-513 U4 (FCHAT-07): the quoted message id, when the user
+            // replied quoting one of the bot's messages — the gateway's
+            // owner routing resolves it against the outbound log.
+            ...(ev.refMessageId ? { replyToMessageId: ev.refMessageId } : {}),
             raw: ev,
           }
           void this.messageHandler(msg)

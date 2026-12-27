@@ -153,6 +153,14 @@ export interface WechatIncomingEvent {
   text: string
   /** Unix ms. Server create_time (sec) when present, else receipt time. */
   timestamp: number
+  /**
+   * POO-513 U4 (FCHAT-07): the quoted message id when the user replied by
+   * quoting one of the bot's messages (`item_list[].ref_msg.message_item
+   * .msg_id`). Absent when the message carries no quote — the adapter maps
+   * it to `IncomingMessage.replyToMessageId` for the gateway's quote-reply
+   * routing.
+   */
+  refMessageId?: string
 }
 
 export interface WechatSendResultEvent {

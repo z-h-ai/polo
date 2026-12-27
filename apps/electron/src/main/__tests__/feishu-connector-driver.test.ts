@@ -766,3 +766,973 @@ describe('feishuHomeDirName', () => {
     expect(feishuHomeDirName('a::b::feishu')).not.toBe(feishuHomeDirName('a::c::feishu'))
   })
 })
+
+// ===========================================================================
+// POO-513 U5 — the message channel (preflight / consumer / owner parse /
+// health / sendBotText / the connect flow's message stage)
+// ===========================================================================
+
+import {
+  FeishuMessageConsumer,
+  classifyConsumerExit,
+  classifyPreflight,
+  mapConsumeLine,
+  parseEventStatusConsumers,
+  sendBotText,
+  startChannelHealthProbe,
+} from '../connectors/feishu-message-channel'
+import {
+  parseAuthStatusOwner,
+} from '../connectors/feishu-driver'
+
+/**
+ * Poll until `check()` passes (POO-513 U5 tests run on a LOADED machine —
+ * fixed sleeps flake; every child-process observation is polled instead).
+ */
+async function eventuallyU5(check: () => boolean, timeoutMs = 8_000, stepMs = 25): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    // A throwing check (file not created yet, etc.) counts as "not yet".
+    let ok = false
+    try { ok = check() } catch { ok = false }
+    if (ok) return
+    if (Date.now() > deadline) throw new Error('eventuallyU5: condition not met in time')
+    await Bun.sleep(stepMs)
+  }
+}
+
+describe('parseAuthStatusOwner (POO-513 U5 主人身份解析)', () => {
+  test('reads open_id and user_id from identities.user', () => {
+    expect(parseAuthStatusOwner('{"identities":{"bot":{"status":"ready"},"user":{"status":"ready","open_id":"ou_1","user_id":"uid_9"}}}'))
+      .toEqual({ openId: 'ou_1', userId: 'uid_9' })
+  })
+
+  test('open_id only', () => {
+    expect(parseAuthStatusOwner('{"identities":{"user":{"open_id":"ou_2"}}}')).toEqual({ openId: 'ou_2' })
+  })
+
+  test('missing user block / empty fields → null (never throws)', () => {
+    expect(parseAuthStatusOwner('{"identities":{"bot":{"status":"ready"}}}')).toBeNull()
+    expect(parseAuthStatusOwner('{"identities":{"user":{}}}')).toBeNull()
+    expect(parseAuthStatusOwner('garbage')).toBeNull()
+  })
+})
+
+describe('classifyPreflight (dry-run 三态分类)', () => {
+  test('ok → proceed', () => {
+    expect(classifyPreflight(true, '{"ok":true}')).toEqual({ kind: 'ok' })
+    expect(classifyPreflight(true, 'log noise\n{"ok":true,"data":{}}')).toEqual({ kind: 'ok' })
+  })
+
+  test('explicit ok:false envelope fails even with exit 0', () => {
+    const verdict = classifyPreflight(true, '{"ok":false,"error":{"message":"denied"}}')
+    expect(verdict.kind).not.toBe('ok')
+  })
+
+  test('missing permission + whitelisted link → missing_permission with the URL', () => {
+    const verdict = classifyPreflight(false, '{"ok":false,"error":{"message":"permission denied; open https://open.feishu.cn/grant?code=1"}}')
+    expect(verdict).toEqual({ kind: 'missing_permission', url: 'https://open.feishu.cn/grant?code=1' })
+  })
+
+  test('missing permission without a link → missing_permission with null url', () => {
+    expect(classifyPreflight(false, 'im:message:receive permission denied')).toEqual({
+      kind: 'missing_permission',
+      url: null,
+    })
+  })
+
+  test('a foreign-domain link is NOT lifted (授权域白名单)', () => {
+    const verdict = classifyPreflight(false, 'permission denied; open https://evil.example.com/grant')
+    expect(verdict).toEqual({ kind: 'missing_permission', url: null })
+  })
+
+  test('N7-①: Go 转义的 \\u0026 还原为 & 再取链接（真实 CLI 的 JSON 转义）', () => {
+    // The real CLI (Go encoding/json) HTML-escapes '&' inside JSON strings.
+    const pretty = [
+      '{', '  "ok": false,', '  "error": {', '    "type": "permission",', '    "subtype": "missing_scope",',
+      '    "message": "missing scopes: [im:message.p2p_msg:readonly]",',
+      '    "hint": "open https://open.feishu.cn/page/launcher?clientID=cli_a1b2c3\\u0026addons=W10%3D to add the scopes"',
+      '  }', '}',
+    ].join('\n')
+    const verdict = classifyPreflight(false, pretty)
+    expect(verdict.kind).toBe('missing_permission')
+    if (verdict.kind === 'missing_permission') {
+      expect(verdict.url).toBe('https://open.feishu.cn/page/launcher?clientID=cli_a1b2c3&addons=W10%3D')
+    }
+  })
+
+  test('other failures → other with a trimmed message', () => {
+    const verdict = classifyPreflight(false, 'segmentation fault (core dumped)')
+    expect(verdict.kind).toBe('other')
+    if (verdict.kind === 'other') expect(verdict.message).toContain('segmentation fault')
+  })
+})
+
+describe('mapConsumeLine (入站映射：reply_to/root_id、非单聊丢、自发丢、去重)', () => {
+  const seen = new Set<string>()
+
+  test('maps a p2p text event: channelId=sender_id, text from JSON content', () => {
+    const event = mapConsumeLine(JSON.stringify({
+      data: {
+        message_id: 'om-1',
+        sender_id: 'ou_owner',
+        chat_type: 'p2p',
+        sender_type: 'user',
+        content: JSON.stringify({ text: '你好 Polo' }),
+        create_time: 1_700_000_000,
+      },
+    }), seen)
+    expect(event).toMatchObject({ channelId: 'ou_owner', messageId: 'om-1', senderId: 'ou_owner', text: '你好 Polo', timestamp: 1_700_000_000_000 })
+    expect('replyToMessageId' in event!).toBe(false)
+  })
+
+  test('reply_to wins; root_id is the fallback', () => {
+    expect(mapConsumeLine(JSON.stringify({ message_id: 'a', sender_id: 'u', chat_type: 'p2p', reply_to: 'om-9', root_id: 'om-1' }), new Set())?.replyToMessageId).toBe('om-9')
+    expect(mapConsumeLine(JSON.stringify({ message_id: 'a', sender_id: 'u', chat_type: 'p2p', root_id: 'om-1' }), new Set())?.replyToMessageId).toBe('om-1')
+  })
+
+  test('non-p2p chats are dropped; a MISSING chat_type passes (tolerant until U0 pins)', () => {
+    expect(mapConsumeLine(JSON.stringify({ message_id: 'g1', sender_id: 'u', chat_type: 'group' }), new Set())).toBeNull()
+    expect(mapConsumeLine(JSON.stringify({ message_id: 'd1', sender_id: 'u' }), new Set())).not.toBeNull()
+  })
+
+  test('the bot\'s own traffic is dropped', () => {
+    expect(mapConsumeLine(JSON.stringify({ message_id: 'b1', sender_id: 'ou_bot', sender_type: 'bot', chat_type: 'p2p' }), new Set())).toBeNull()
+  })
+
+  test('duplicate message_id is dropped (内存去重)', () => {
+    const local = new Set<string>()
+    expect(mapConsumeLine(JSON.stringify({ message_id: 'dup', sender_id: 'u', chat_type: 'p2p' }), local)).not.toBeNull()
+    expect(mapConsumeLine(JSON.stringify({ message_id: 'dup', sender_id: 'u', chat_type: 'p2p' }), local)).toBeNull()
+  })
+
+  test('non-JSON lines and id-less events are dropped', () => {
+    expect(mapConsumeLine('chatty log line', new Set())).toBeNull()
+    expect(mapConsumeLine(JSON.stringify({ sender_id: 'u', chat_type: 'p2p' }), new Set())).toBeNull()
+  })
+})
+
+describe('parseEventStatusConsumers / classifyConsumerExit', () => {
+  test('deep-finds the active consumer count; unparsable → null', () => {
+    expect(parseEventStatusConsumers('{"ok":true,"data":{"consumers":1}}')).toBe(1)
+    expect(parseEventStatusConsumers('{"active_consumers":2}')).toBe(2)
+    expect(parseEventStatusConsumers('not json')).toBeNull()
+  })
+
+  test('P2-2: status 解析兼容字符串数字与数组形态（读不出的形态仍 null）', () => {
+    expect(parseEventStatusConsumers('{"ok":true,"data":{"consumers":"1"}}')).toBe(1)
+    expect(parseEventStatusConsumers('{"ok":true,"data":{"consumers":[{"id":"c-1"},{"id":"c-2"}]}}')).toBe(2)
+    expect(parseEventStatusConsumers('{"ok":true,"data":{"consumer_count":"0"}}')).toBe(0)
+    // Unreadable shapes stay null — never a fake readiness.
+    expect(parseEventStatusConsumers('{"ok":true,"data":{"consumers":"many"}}')).toBeNull()
+    // N7-②: an EMPTY consumers array keeps scanning the other fields.
+    expect(parseEventStatusConsumers('{"ok":true,"data":{"consumers":[],"active_consumers":1}}')).toBe(1)
+  })
+
+  test('exit classification: exit 3 → revoked；error.type 认证类 → revoked；其余 → transient', () => {
+    // N3: the exit CODE is the contract signal — even with no readable tail.
+    expect(classifyConsumerExit('', 3)).toBe('revoked')
+    expect(classifyConsumerExit('garbage noise', 3)).toBe('revoked')
+    // error.TYPE authentication-shaped (message text is irrelevant now).
+    expect(classifyConsumerExit('{"ok":false,"error":{"type":"auth","message":"token expired"}}')).toBe('revoked')
+    expect(classifyConsumerExit('segmentation fault (core dumped)')).toBe('transient')
+    expect(classifyConsumerExit('')).toBe('transient')
+    // N3: free-text wording alone NO LONGER revokes — only structured
+    // evidence (exit 3 / error.type) does (message/hint 正则已删).
+    expect(classifyConsumerExit('...revoked...')).toBe('transient')
+    expect(classifyConsumerExit('unauthorized request')).toBe('transient')
+  })
+
+  test('N3: 多行美化信封整段解析（真实 CLI 的 stderr 格式）+ message/hint 不参与判定', () => {
+    // The REAL lark-cli prints envelopes PRETTY-PRINTED (multi-line) — the
+    // old per-line scan never parsed it. error.type is the ONLY text signal.
+    const pretty = (o: unknown): string => JSON.stringify(o, null, 2)
+    expect(classifyConsumerExit(pretty({ ok: false, error: { type: 'auth', subtype: 'missing_token', message: 'no app credentials' } }))).toBe('revoked')
+    // Network/internal whose MESSAGE names the token endpoint → transient.
+    expect(classifyConsumerExit(pretty({ ok: false, error: { type: 'internal', message: 'bus handshake failed: fetch app_access_token: dial tcp: i/o timeout' } }))).toBe('transient')
+    // HINT mentions the auth command → transient (hint never matches).
+    expect(classifyConsumerExit(pretty({ ok: false, error: { type: 'network', message: 'bus dial: connection refused', hint: 'check the network, then `lark-cli auth status`' } }))).toBe('transient')
+    // not_configured (type=config) → transient.
+    expect(classifyConsumerExit('{\n  "ok": false,\n  "error": {\n    "type": "config",\n    "subtype": "not_configured",\n    "message": "not configured"\n  }\n}')).toBe('transient')
+    // The envelope may ride with stderr noise around it (outermost span).
+    expect(classifyConsumerExit('some cli chatter\n{"ok":false,"error":{"type":"auth","message":"x"}}\nmore chatter')).toBe('revoked')
+    // Normal lifecycle markers → transient.
+    expect(classifyConsumerExit('[event] ready event_key=im.message.receive_v1\n[event] exited — received 12 event(s) in 3600s (reason: signal)')).toBe('transient')
+  })
+
+  test('P1-2: 退出判定只认 stderr 自由文本 + 结构化认证信封', () => {
+    // A structured envelope whose error family is NOT auth-shaped stays
+    // transient — a bare ok:false no longer kills the connection (P2-2 同根).
+    expect(classifyConsumerExit('{"ok":false,"error":{"type":"internal","message":"internal dry-run error"}}')).toBe('transient')
+    // The consumer's tail never contains normal stdout event lines, so a
+    // user text mentioning auth words cannot classify.
+    expect(classifyConsumerExit('consume: connection reset by peer')).toBe('transient')
+  })
+})
+
+describe('sendBotText (按 open_id 回发，正文走 stdin)', () => {
+  test('writes the body to stdin and deep-finds message_id', async () => {
+    const root = makeTempRoot()
+    try {
+      const stdinFile = join(root, 'send-stdin.txt')
+      const cliPath = writeFakeCli(root, `#!/bin/sh
+if [ "$1" = "im" ]; then
+  cat > "$FAKE_SEND_STDIN"
+  echo '{"ok":true,"data":{"message_id":"om-42"}}'
+  exit 0
+fi
+echo "unexpected: $*" >&2
+exit 9
+`)
+      process.env.FAKE_SEND_STDIN = stdinFile
+      const result = await sendBotText(
+        { cliPath, home: root, env: { ...process.env } },
+        'ou_owner',
+        '你好，我是 Polo。以后可以直接在这里交代事情。',
+      )
+      expect(result.messageId).toBe('om-42')
+      expect(readFileSync(stdinFile, 'utf-8')).toBe('你好，我是 Polo。以后可以直接在这里交代事情。')
+    } finally {
+      delete process.env.FAKE_SEND_STDIN
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test('a non-zero exit throws (caller logs and continues)', async () => {
+    const root = makeTempRoot()
+    try {
+      const cliPath = writeFakeCli(root, `#!/bin/sh
+if [ "$1" = "im" ]; then
+  cat > /dev/null
+  echo '{"ok":false,"error":{"message":"send rejected"}}' >&2
+  exit 4
+fi
+exit 9
+`)
+      expect(sendBotText({ cliPath, home: root, env: { ...process.env } }, 'ou_x', 'hi')).rejects.toThrow('sendBotText failed')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('startChannelHealthProbe (解析成功且未授权 → 判撤销)', () => {
+  test('unauthorized fires onRevoked once and stops itself; unknown never fires', async () => {
+    const root = makeTempRoot()
+    let revoked = 0
+    try {
+      const cliPath = writeFakeCli(root, `#!/bin/sh
+if [ "$1 $2" = "auth status" ]; then
+  if [ -f "$FAKE_AUTH_UNKNOWN" ]; then
+    echo '{"weird":"shape"}'
+  else
+    echo '{"identities":{"bot":{"status":"missing","available":false},"user":{"status":"missing","available":false}}}'
+  fi
+  exit 0
+fi
+exit 9
+`)
+      const handle = startChannelHealthProbe({
+        ctx: { cliPath, home: root, env: { ...process.env } },
+        onRevoked: () => { revoked += 1 },
+        intervalMs: 40,
+      })
+      await eventuallyU5(() => revoked === 1)
+      handle.stop()
+      expect(revoked).toBe(1)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('FeishuMessageConsumer (NDJSON / 退出分类 / 退避重拉 / 停机顺序)', () => {
+  test('incremental NDJSON: events map; the stdin pipe stays open until stop() closes it, then event stop runs (and --force after a failed first stop)', async () => {
+    const root = makeTempRoot()
+    try {
+      const callLog = join(root, 'calls.log')
+      const cliPath = writeFakeCli(root, `#!/bin/sh
+echo "args: $*" >> "$FAKE_CALL_LOG"
+case "$1 $2" in
+  "event consume")
+    echo '{"data":{"message_id":"ok-1","sender_id":"ou_owner","chat_type":"p2p","content":"{\\\"text\\\":\\\"first\\\"}"}}'
+    echo 'not json at all'
+    echo '{"data":{"message_id":"ok-1","sender_id":"ou_owner","chat_type":"p2p"}}'
+    echo '{"data":{"message_id":"grp-1","sender_id":"ou_x","chat_type":"group"}}'
+    echo '{"data":{"message_id":"bot-1","sender_id":"ou_bot","sender_type":"bot","chat_type":"p2p"}}'
+    # Block on stdin — the consumer's stdin must stay OPEN until stop().
+    if read _; then :; fi
+    echo "stdin-eof" >> "$FAKE_CALL_LOG"
+    exit 0
+    ;;
+  "event status")
+    echo '{"ok":true,"data":{"consumers":1}}'
+    exit 0
+    ;;
+  "event stop")
+    echo "event-stop args: $*" >> "$FAKE_CALL_LOG"
+    if [ -f "$FAKE_STOP_FAIL" ]; then exit 4; fi
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+`)
+      process.env.FAKE_CALL_LOG = callLog
+      // The ctx env is snapshotted at construction — stop-failure marker
+      // must exist (as a FILE, the fake checks -f) BEFORE that.
+      writeFileSync(join(root, 'stop-fail'), '')
+      process.env.FAKE_STOP_FAIL = join(root, 'stop-fail')
+      const events: Array<{ messageId: string }> = []
+      const exits: string[] = []
+      const states: string[] = []
+      const consumer = new FeishuMessageConsumer({
+        ctx: { cliPath, home: root, env: { ...process.env } },
+        onEvent: (event) => { events.push({ messageId: event.messageId }) },
+        onState: (state) => { states.push(state) },
+        onExit: (kind) => { exits.push(kind) },
+        backoffBaseMs: 20,
+      })
+      consumer.start()
+      // Only the ONE routable event arrived (duplicate/group/bot/garbage dropped).
+      await eventuallyU5(() => events.length === 1)
+      expect(events).toEqual([{ messageId: 'ok-1' }])
+      expect(exits).toHaveLength(0)
+      expect(consumer.revoked).toBe(false)
+
+      // Stop: stdin closes first (the fake logs 'stdin-eof'), then event stop;
+      // with FAKE_STOP_FAIL the first event stop fails and --force follows.
+      process.env.FAKE_STOP_FAIL = '1'
+      await consumer.stop()
+      const lines = readFileSync(callLog, 'utf-8').trim().split('\n')
+      expect(lines.some((l) => l.startsWith('args: event consume im.message.receive_v1 --as bot'))).toBe(true)
+      const eofAt = lines.findIndex((l) => l === 'stdin-eof')
+      const stopAt = lines.findIndex((l) => l.startsWith('event-stop args: event stop'))
+      const forceAt = lines.findIndex((l) => l.startsWith('event-stop args: event stop --force'))
+      expect(eofAt).toBeGreaterThan(-1)
+      expect(stopAt).toBeGreaterThan(eofAt)
+      expect(forceAt).toBeGreaterThan(stopAt)
+      // The transient exit during stopping never reported unavailable.
+      expect(states).toHaveLength(0)
+    } finally {
+      delete process.env.FAKE_CALL_LOG
+      delete process.env.FAKE_STOP_FAIL
+      rmSync(root, { recursive: true, force: true })
+    }
+  }, 20_000)
+
+  test('a transient exit backs off and re-pulls; a revoked exit does not restart', async () => {
+    const root = makeTempRoot()
+    try {
+      const callLog = join(root, 'calls.log')
+      const cliPath = writeFakeCli(root, `#!/bin/sh
+echo "args: $*" >> "$FAKE_CALL_LOG"
+case "$1 $2" in
+  "event consume")
+    if [ ! -f "$FAKE_CONSUME_AUTH" ]; then
+      exit 1   # plain crash → transient → re-pull after the backoff
+    fi
+    echo '{"ok":false,"error":{"type":"auth","message":"token expired"}}'
+    exit 3   # auth-shaped → revoked, no restart
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+`)
+      process.env.FAKE_CALL_LOG = callLog
+      // The auth-crash marker is a FILE (the fake checks -f) — flipping
+      // mid-test writes the file, visible to any future spawn regardless of
+      // the consumer's construction-time env snapshot.
+      const authMarker = join(root, 'consume-auth')
+      rmSync(authMarker, { force: true })
+      // The PATH rides the (snapshotted) env; presence is the FILE — flips
+      // write/remove the file, visible to every spawn.
+      process.env.FAKE_CONSUME_AUTH = authMarker
+      const exits: string[] = []
+      const states: string[] = []
+      const consumer = new FeishuMessageConsumer({
+        ctx: { cliPath, home: root, env: { ...process.env } },
+        onEvent: () => {},
+        onState: (state) => { states.push(state) },
+        onExit: (kind) => { exits.push(kind) },
+        backoffBaseMs: 20,
+      })
+      consumer.start()
+      // Transient re-pull happened (two consume spawns) and the state dipped.
+      const consumeCallCount = (): number =>
+        readFileSync(callLog, 'utf-8').split('\n').filter((l) => l.startsWith('args: event consume')).length
+      await eventuallyU5(() => consumeCallCount() >= 2)
+      expect(states).toContain('unavailable')
+      expect(exits).toHaveLength(0)
+
+      // Now flip the fake to the auth-shaped exit → revoked, no more restarts.
+      writeFileSync(authMarker, '')
+      await eventuallyU5(() => exits.length === 1)
+      expect(exits).toEqual(['revoked'])
+      expect(consumer.revoked).toBe(true)
+      const callsAfterRevoked = consumeCallCount()
+      await Bun.sleep(200)
+      expect(consumeCallCount()).toBe(callsAfterRevoked)
+      await consumer.stop()
+    } finally {
+      delete process.env.FAKE_CALL_LOG
+      delete process.env.FAKE_CONSUME_AUTH
+      rmSync(root, { recursive: true, force: true })
+    }
+  }, 20_000)
+
+  test('P1-2: 正文含 auth 词汇的事件行不毒化退出分类（瞬断仍 transient）；stderr 认证信封仍 revoked', async () => {
+    const root = makeTempRoot()
+    try {
+      const callLog = join(root, 'calls.log')
+      const cliPath = writeFakeCli(root, `#!/bin/sh
+echo "args: $*" >> "$FAKE_CALL_LOG"
+case "$1 $2" in
+  "event consume")
+    if [ ! -f "$FAKE_CONSUME_AUTH" ]; then
+      # The reviewer's repro: the OWNER's text mentions auth words — a
+      # NORMAL event line on stdout — then the process dies the way a
+      # transient network drop does (stderr complaint, exit 1, NO envelope).
+      echo '{"message_id":"om_1","chat_id":"oc_1","chat_type":"p2p","sender_id":"ou_owner","sender_type":"user","content":"{\\\"text\\\":\\\"帮我看下这个 OAuth token 报错\\\"}","create_time":"1712345678901"}'
+      echo 'consume: connection reset by peer' >&2
+      exit 1
+    fi
+    # stderr structured auth envelope → revoked.
+    echo '{"ok":false,"error":{"type":"auth","message":"token expired"}}' >&2
+    exit 3
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+`)
+      process.env.FAKE_CALL_LOG = callLog
+      const authMarker = join(root, 'consume-auth')
+      rmSync(authMarker, { force: true })
+      process.env.FAKE_CONSUME_AUTH = authMarker
+      const events: string[] = []
+      const exits: string[] = []
+      const states: string[] = []
+      const consumer = new FeishuMessageConsumer({
+        ctx: { cliPath, home: root, env: { ...process.env } },
+        onEvent: (event) => { events.push(`${event.senderId}:${event.text}`) },
+        onState: (state) => { states.push(state) },
+        onExit: (kind) => { exits.push(kind) },
+        backoffBaseMs: 20,
+      })
+      consumer.start()
+      // The event DELIVERED despite its auth-flavored user text…
+      await eventuallyU5(() => events.length === 1)
+      expect(events[0]).toBe('ou_owner:帮我看下这个 OAuth token 报错')
+      // …and the exit is TRANSIENT (re-pull), not a revoked mis-kill.
+      const consumeCallCount = (): number =>
+        readFileSync(callLog, 'utf-8').split('\n').filter((l) => l.startsWith('args: event consume')).length
+      await eventuallyU5(() => consumeCallCount() >= 2)
+      expect(exits).toHaveLength(0)
+      expect(states).toContain('unavailable')
+
+      // Now the structured auth envelope on stderr → revoked, no restart.
+      writeFileSync(authMarker, '')
+      await eventuallyU5(() => exits.length === 1)
+      expect(exits).toEqual(['revoked'])
+      expect(consumer.revoked).toBe(true)
+      const callsAfterRevoked = consumeCallCount()
+      await Bun.sleep(150)
+      expect(consumeCallCount()).toBe(callsAfterRevoked)
+      await consumer.stop()
+    } finally {
+      delete process.env.FAKE_CALL_LOG
+      delete process.env.FAKE_CONSUME_AUTH
+      rmSync(root, { recursive: true, force: true })
+    }
+  }, 20_000)
+})
+
+describe('连接流程消息阶段 (identity ready → message stage)', () => {
+  /**
+   * The shared fake CLI for the message-stage flow tests: the legacy
+   * three-stage identity flow (marker files) PLUS the U5 subcommands
+   * (dry-run preflight, long consume, event status, event stop). The dry-run
+   * verdict is scriptable via marker files.
+   */
+  function writeMessageStageCli(root: string): string {
+    return writeFakeCli(root, `#!/bin/sh
+echo "args: $*" >> "$FAKE_CALL_LOG"
+if [ "$1 $2 $3" = "auth status --json" ]; then
+  if [ ! -f "$FAKE_INIT_FILE" ]; then
+    echo '{"error":{"type":"config","subtype":"not_configured"}}'
+  elif [ ! -f "$FAKE_LOGIN_FILE" ]; then
+    echo '{"identities":{"bot":{"status":"missing","available":false},"user":{"status":"missing","available":false}}}'
+  else
+    echo '{"identities":{"bot":{"status":"ready"},"user":{"status":"ready","available":true,"open_id":"ou_owner","user_id":"uid_1"}},"identity":"user"}'
+  fi
+  exit 0
+fi
+case "$1 $2 $3" in
+  "config init --new")
+    echo '{"verification_url":"https://open.feishu.cn/verify?code=fake-create"}'
+    touch "$FAKE_INIT_FILE"
+    exit 0
+    ;;
+  "auth login --domain")
+    echo '{"verification_url":"https://accounts.feishu.cn/verify?code=fake-auth","device_code":"fake-dc"}'
+    exit 0
+    ;;
+  "auth login --device-code")
+    touch "$FAKE_LOGIN_FILE"
+    exit 0
+    ;;
+esac
+if [ "$1" = "event" ] && [ "$2" = "consume" ]; then
+  echo "consume-args: $*" >> "$FAKE_CALL_LOG"
+  if [ "$6" = "--dry-run" ]; then
+    if [ -f "$FAKE_DRYRUN_OK" ]; then
+      echo '{"ok":true}'
+      exit 0
+    elif [ -f "$FAKE_DRYRUN_DENY" ]; then
+      echo '{"ok":false,"error":{"message":"permission denied; open https://open.feishu.cn/grant?code=im-1 to continue"}}'
+      exit 5
+    elif [ -f "$FAKE_DRYRUN_DENY_NOLINK" ]; then
+      echo '{"ok":false,"error":{"message":"permission denied"}}'
+      exit 5
+    fi
+    echo '{"ok":false,"error":{"message":"internal dry-run error"}}'
+    exit 7
+  fi
+  # Long consume: an auth-crash mode exits IMMEDIATELY (revoked during
+  # startup); otherwise it blocks on stdin — the consumer's stdin must stay
+  # OPEN until stop() — and exits cleanly on EOF.
+  if [ "$FAKE_CONSUME_MODE" = "auth-crash" ]; then
+    echo '{"ok":false,"error":{"type":"auth","message":"token expired"}}'
+    exit 3
+  fi
+  # N2（修复轮 2）: the CLI's documented readiness line on stderr — when the
+  # marker is set, announce readiness BEFORE blocking on stdin.
+  if [ -f "$FAKE_CONSUME_READY" ]; then
+    echo '[event] ready event_key=im.message.receive_v1' >&2
+  fi
+  if read _; then :; fi
+  echo "stdin-eof" >> "$FAKE_CALL_LOG"
+  exit 0
+fi
+if [ "$1 $2" = "event status" ]; then
+  if [ -f "$FAKE_STATUS_READY" ]; then
+    echo '{"ok":true,"data":{"consumers":1}}'
+  else
+    echo '{"ok":true,"data":{"consumers":0}}'
+  fi
+  exit 0
+fi
+if [ "$1 $2" = "event stop" ]; then
+  echo "event-stop" >> "$FAKE_CALL_LOG"
+  exit 0
+fi
+echo "unknown: $*" >&2
+exit 1
+`)
+  }
+
+  test('身份就绪进消息阶段：预检过才落 connected 且带主人与 channel；消费者以 stdin 打开拉起', async () => {
+    const root = makeTempRoot()
+    let session: ReturnType<FeishuConnectorDriver['startConnect']> | null = null
+    try {
+      const cliPath = writeMessageStageCli(root)
+      process.env.FAKE_CALL_LOG = join(root, 'calls.log')
+      process.env.FAKE_INIT_FILE = join(root, 'init-done')
+      process.env.FAKE_LOGIN_FILE = join(root, 'login-done')
+      // The fake checks these with -f — the FILES must exist.
+      writeFileSync(join(root, 'dryrun-ok'), '')
+      writeFileSync(join(root, 'status-ready'), '')
+      process.env.FAKE_DRYRUN_OK = join(root, 'dryrun-ok')
+      process.env.FAKE_STATUS_READY = join(root, 'status-ready')
+
+      const driver = new FeishuConnectorDriver({ resourcesBase: root, cliPathOverride: cliPath, authPollIntervalMs: 60 })
+      const urls: string[] = []
+      const channelStates: string[] = []
+      session = driver.startConnect('acc-u5', 'space-u5', {
+        onVerificationUrl: (url) => urls.push(url),
+        onChannelState: (state) => channelStates.push(state),
+      })
+      const outcome = await session.done
+      expect(outcome.outcome).toBe('connected')
+      if (outcome.outcome === 'connected') {
+        // Owner identity rides the connected outcome (轻量形状).
+        expect(outcome.owner).toEqual({ ids: ['ou_owner', 'uid_1'], source: 'connect_identity' })
+        expect(outcome.channel).toEqual({ state: 'ready' })
+      }
+      expect(channelStates).toEqual(['starting', 'ready'])
+      // The pairing pages opened exactly as in the legacy flow.
+      expect(urls).toEqual([
+        'https://open.feishu.cn/verify?code=fake-create',
+        'https://accounts.feishu.cn/verify?code=fake-auth',
+      ])
+      const calls = readFileSync(process.env.FAKE_CALL_LOG, 'utf-8')
+      // The dry-run ran BEFORE the long consume, with the exact args.
+      const dryRunAt = calls.indexOf('args: event consume im.message.receive_v1 --as bot --dry-run')
+      const consumeAt = calls.indexOf('consume-args: event consume im.message.receive_v1 --as bot\n') !== -1
+        ? calls.indexOf('consume-args: event consume im.message.receive_v1 --as bot')
+        : calls.indexOf('args: event consume im.message.receive_v1 --as bot\n')
+      expect(dryRunAt).toBeGreaterThan(-1)
+      expect(consumeAt).toBeGreaterThan(dryRunAt)
+      // event status readiness was consulted before connected.
+      expect(calls).toContain('args: event status --current --json\n'.trim())
+      expect(calls.includes('args: event status --current --json')).toBe(true)
+
+      // Stop the session: the consumer's stdin closes (EOF marker), then
+      // event stop — polled, the stop is asynchronous to the outcome.
+      session.cancel()
+      await session.done
+      await eventuallyU5(() => {
+        const lines = readFileSync(process.env.FAKE_CALL_LOG!, 'utf-8').trim().split('\n')
+        return lines.includes('stdin-eof') && lines.includes('event-stop')
+          && lines.indexOf('stdin-eof') < lines.indexOf('event-stop')
+      })
+      const lines = readFileSync(process.env.FAKE_CALL_LOG!, 'utf-8').trim().split('\n')
+      expect(lines).toContain('stdin-eof')
+      expect(lines.indexOf('stdin-eof')).toBeLessThan(lines.findIndex((l) => l === 'event-stop'))
+    } finally {
+      session?.cancel()
+      delete process.env.FAKE_CALL_LOG
+      delete process.env.FAKE_INIT_FILE
+      delete process.env.FAKE_LOGIN_FILE
+      delete process.env.FAKE_DRYRUN_OK
+      delete process.env.FAKE_STATUS_READY
+      rmSync(root, { recursive: true, force: true })
+    }
+  }, 30_000)
+
+  test('缺权限 → onVerificationUrl 收白名单链接、卡保持 connecting、翻转后落 connected', async () => {
+    const root = makeTempRoot()
+    let session: ReturnType<FeishuConnectorDriver['startConnect']> | null = null
+    try {
+      const cliPath = writeMessageStageCli(root)
+      process.env.FAKE_CALL_LOG = join(root, 'calls.log')
+      process.env.FAKE_INIT_FILE = join(root, 'init-done')
+      process.env.FAKE_LOGIN_FILE = join(root, 'login-done')
+      writeFileSync(join(root, 'dryrun-deny'), '')
+      process.env.FAKE_DRYRUN_DENY = join(root, 'dryrun-deny')
+
+      const driver = new FeishuConnectorDriver({ resourcesBase: root, cliPathOverride: cliPath, authPollIntervalMs: 60 })
+      const grantUrls: string[] = []
+      session = driver.startConnect('acc-u5-deny', 'space-u5', {
+        onVerificationUrl: (url) => grantUrls.push(url),
+        onChannelState: () => {},
+      })
+      // The grant page URL arrives through the same hook (polled — the
+      // stage's re-check cadence is 2.5s-ish under load).
+      await eventuallyU5(() => grantUrls.includes('https://open.feishu.cn/grant?code=im-1'), 15_000)
+      // While denied, the connect is NOT finished yet (卡保持 connecting).
+      const settled = await Promise.race([
+        session!.done.then(() => true),
+        Bun.sleep(150).then(() => false),
+      ])
+      expect(settled).toBe(false)
+
+      // The user finishes the grant → the dry-run flips ok → connected.
+      // The fake reads the MARKER PATHS FROM THE ENV (spawn env is rebuilt
+      // per call) — the vars must be set together with the files.
+      writeFileSync(join(root, 'dryrun-ok'), '')
+      writeFileSync(join(root, 'status-ready'), '')
+      process.env.FAKE_DRYRUN_OK = join(root, 'dryrun-ok')
+      process.env.FAKE_STATUS_READY = join(root, 'status-ready')
+      rmSync(join(root, 'dryrun-deny'), { force: true })
+      const outcome = await session!.done
+      if (outcome.outcome !== 'connected') console.error('[deny-test] outcome:', JSON.stringify(outcome))
+      expect(outcome.outcome).toBe('connected')
+      if (outcome.outcome === 'connected') {
+        expect(outcome.owner?.ids).toContain('ou_owner')
+        expect(outcome.channel).toEqual({ state: 'ready' })
+      }
+    } finally {
+      session?.cancel()
+      delete process.env.FAKE_CALL_LOG
+      delete process.env.FAKE_INIT_FILE
+      delete process.env.FAKE_LOGIN_FILE
+      delete process.env.FAKE_DRYRUN_DENY
+      delete process.env.FAKE_DRYRUN_OK
+      delete process.env.FAKE_STATUS_READY
+      rmSync(root, { recursive: true, force: true })
+    }
+  }, 30_000)
+
+  test('取消（缺权限等待中）→ user_cancelled', async () => {
+    const root = makeTempRoot()
+    let session: ReturnType<FeishuConnectorDriver['startConnect']> | null = null
+    try {
+      const cliPath = writeMessageStageCli(root)
+      process.env.FAKE_CALL_LOG = join(root, 'calls.log')
+      process.env.FAKE_INIT_FILE = join(root, 'init-done')
+      process.env.FAKE_LOGIN_FILE = join(root, 'login-done')
+      writeFileSync(join(root, 'dryrun-deny'), '')
+      process.env.FAKE_DRYRUN_DENY = join(root, 'dryrun-deny')
+
+      const driver = new FeishuConnectorDriver({ resourcesBase: root, cliPathOverride: cliPath, authPollIntervalMs: 60 })
+      session = driver.startConnect('acc-u5-cancel', 'space-u5', {
+        onVerificationUrl: () => {},
+        onChannelState: () => {},
+      })
+      await eventuallyU5(() => {
+        const log = readFileSync(process.env.FAKE_CALL_LOG!, 'utf-8')
+        return log.includes('--dry-run')
+      }, 15_000)
+      session.cancel()
+      const outcome = await session.done
+      expect(outcome).toMatchObject({ outcome: 'cancelled', reason: 'user_cancelled' })
+      // Cancel killed the preflight children and stopped the consumer.
+      await eventuallyU5(() => {
+        const log = readFileSync(process.env.FAKE_CALL_LOG!, 'utf-8')
+        return log.includes('stdin-eof') || log.includes('event-stop')
+      })
+    } finally {
+      session?.cancel()
+      delete process.env.FAKE_CALL_LOG
+      delete process.env.FAKE_INIT_FILE
+      delete process.env.FAKE_LOGIN_FILE
+      delete process.env.FAKE_DRYRUN_DENY
+      rmSync(root, { recursive: true, force: true })
+    }
+  }, 30_000)
+
+  test('其他失败 → messaging_unavailable', async () => {
+    const root = makeTempRoot()
+    let session: ReturnType<FeishuConnectorDriver['startConnect']> | null = null
+    try {
+      const cliPath = writeMessageStageCli(root)
+      process.env.FAKE_CALL_LOG = join(root, 'calls.log')
+      process.env.FAKE_INIT_FILE = join(root, 'init-done')
+      process.env.FAKE_LOGIN_FILE = join(root, 'login-done')
+      // No DRYRUN_OK / DRYRUN_DENY markers → the third branch (internal error).
+
+      const driver = new FeishuConnectorDriver({ resourcesBase: root, cliPathOverride: cliPath, authPollIntervalMs: 60 })
+      session = driver.startConnect('acc-u5-err', 'space-u5', {
+        onVerificationUrl: () => {},
+        onChannelState: () => {},
+      })
+      const outcome = await session.done
+      expect(outcome).toMatchObject({ outcome: 'failed', reason: 'messaging_unavailable' })
+    } finally {
+      session?.cancel()
+      delete process.env.FAKE_CALL_LOG
+      delete process.env.FAKE_INIT_FILE
+      delete process.env.FAKE_LOGIN_FILE
+      rmSync(root, { recursive: true, force: true })
+    }
+  }, 30_000)
+
+  test('P2-2: 缺权限但无白名单链接 → 快速 messaging_unavailable（不空转到 45 分钟）', async () => {
+    const root = makeTempRoot()
+    let session: ReturnType<FeishuConnectorDriver['startConnect']> | null = null
+    try {
+      const cliPath = writeMessageStageCli(root)
+      process.env.FAKE_CALL_LOG = join(root, 'calls.log')
+      process.env.FAKE_INIT_FILE = join(root, 'init-done')
+      process.env.FAKE_LOGIN_FILE = join(root, 'login-done')
+      writeFileSync(join(root, 'dryrun-deny-nolink'), '')
+      process.env.FAKE_DRYRUN_DENY_NOLINK = join(root, 'dryrun-deny-nolink')
+
+      const driver = new FeishuConnectorDriver({ resourcesBase: root, cliPathOverride: cliPath, authPollIntervalMs: 60 })
+      const grantUrls: string[] = []
+      session = driver.startConnect('acc-u5-nolink', 'space-u5', {
+        onVerificationUrl: (url) => grantUrls.push(url),
+        onChannelState: () => {},
+      })
+      const startedAt = Date.now()
+      const outcome = await session.done
+      // Fail FAST (well under any deadline) with the honest reason, and no
+      // 补开页 was ever opened (there was no link to open). The legacy
+      // pairing pages (create + login) still ride the same hook.
+      expect(outcome).toMatchObject({ outcome: 'failed', reason: 'messaging_unavailable' })
+      expect(Date.now() - startedAt).toBeLessThan(15_000)
+      expect(grantUrls.some((url) => url.includes('/grant'))).toBe(false)
+    } finally {
+      session?.cancel()
+      delete process.env.FAKE_CALL_LOG
+      delete process.env.FAKE_INIT_FILE
+      delete process.env.FAKE_LOGIN_FILE
+      delete process.env.FAKE_DRYRUN_DENY_NOLINK
+      rmSync(root, { recursive: true, force: true })
+    }
+  }, 30_000)
+
+  test('P2-1+P2-2: 就绪等待短超时（可注入）且失败结算先停完消费者（event-stop 已落日志）', async () => {
+    const root = makeTempRoot()
+    let session: ReturnType<FeishuConnectorDriver['startConnect']> | null = null
+    try {
+      const cliPath = writeMessageStageCli(root)
+      process.env.FAKE_CALL_LOG = join(root, 'calls.log')
+      process.env.FAKE_INIT_FILE = join(root, 'init-done')
+      process.env.FAKE_LOGIN_FILE = join(root, 'login-done')
+      process.env.FAKE_DRYRUN_OK = join(root, 'dryrun-ok')
+      // Status NEVER reports a consumer → the readiness loop spins until the
+      // (injected, SHORT) readiness deadline.
+      writeFileSync(join(root, 'dryrun-ok'), '')
+
+      const driver = new FeishuConnectorDriver({
+        resourcesBase: root,
+        cliPathOverride: cliPath,
+        authPollIntervalMs: 60,
+        messageReadinessTimeoutMs: 400,
+      })
+      session = driver.startConnect('acc-u5-ready-timeout', 'space-u5', {
+        onVerificationUrl: () => {},
+        onChannelState: () => {},
+      })
+      const startedAt = Date.now()
+      const outcome = await session.done
+      expect(outcome).toMatchObject({ outcome: 'failed', reason: 'messaging_unavailable' })
+      // The readiness wait died on ITS OWN deadline (seconds), not the
+      // 45-minute session deadline.
+      expect(Date.now() - startedAt).toBeLessThan(15_000)
+      // P2-1: the settlement happened AFTER the live consumer's stop
+      // completed — stdin EOF then the daemon one-shot, both already in the
+      // log when the outcome resolved (the handler's home burn can never
+      // race the stop again).
+      const lines = readFileSync(process.env.FAKE_CALL_LOG!, 'utf-8').trim().split('\n')
+      expect(lines).toContain('stdin-eof')
+      expect(lines).toContain('event-stop')
+      expect(lines.indexOf('stdin-eof')).toBeLessThan(lines.length - 1)
+    } finally {
+      session?.cancel()
+      delete process.env.FAKE_CALL_LOG
+      delete process.env.FAKE_INIT_FILE
+      delete process.env.FAKE_LOGIN_FILE
+      delete process.env.FAKE_DRYRUN_OK
+      rmSync(root, { recursive: true, force: true })
+    }
+  }, 30_000)
+
+  test('N2: 补开耗时超过就绪预算 → 仍能 connected（就绪窗口锚在 consumer.start 之后，探测≥1 次）', async () => {
+    const root = makeTempRoot()
+    let session: ReturnType<FeishuConnectorDriver['startConnect']> | null = null
+    try {
+      const cliPath = writeMessageStageCli(root)
+      process.env.FAKE_CALL_LOG = join(root, 'calls.log')
+      process.env.FAKE_INIT_FILE = join(root, 'init-done')
+      process.env.FAKE_LOGIN_FILE = join(root, 'login-done')
+      writeFileSync(join(root, 'dryrun-deny'), '')
+      process.env.FAKE_DRYRUN_DENY = join(root, 'dryrun-deny')
+
+      // The injected clock: the grant callback jumps it +90s (a human grant
+      // that took longer than the 60s readiness budget). The OLD anchor
+      // (message-stage start) failed on the FIRST readiness iteration with
+      // ZERO probes; the new anchor (consumer.start) reads the clock AFTER
+      // the grant and gives the loop a full window.
+      let fakeNow = 1_700_000_000_000
+      const driver = new FeishuConnectorDriver({
+        resourcesBase: root,
+        cliPathOverride: cliPath,
+        authPollIntervalMs: 60,
+        now: () => fakeNow,
+      })
+      session = driver.startConnect('acc-u5-grant-90s', 'space-u5', {
+        onVerificationUrl: (url) => {
+          if (!url.includes('/grant')) return
+          fakeNow += 90_000
+          writeFileSync(join(root, 'dryrun-ok'), '')
+          writeFileSync(join(root, 'status-ready'), '')
+          process.env.FAKE_DRYRUN_OK = join(root, 'dryrun-ok')
+          process.env.FAKE_STATUS_READY = join(root, 'status-ready')
+          rmSync(join(root, 'dryrun-deny'), { force: true })
+        },
+        onChannelState: () => {},
+      })
+      const outcome = await session.done
+      expect(outcome.outcome).toBe('connected')
+      // The readiness loop ACTUALLY probed (≥1 `event status` roundtrip) —
+      // it did not die on a pre-consumed window.
+      const probes = readFileSync(process.env.FAKE_CALL_LOG!, 'utf-8')
+        .split('\n').filter((l) => l.includes('event status')).length
+      expect(probes).toBeGreaterThanOrEqual(1)
+    } finally {
+      session?.cancel()
+      delete process.env.FAKE_CALL_LOG
+      delete process.env.FAKE_INIT_FILE
+      delete process.env.FAKE_LOGIN_FILE
+      delete process.env.FAKE_DRYRUN_DENY
+      delete process.env.FAKE_DRYRUN_OK
+      delete process.env.FAKE_STATUS_READY
+      rmSync(root, { recursive: true, force: true })
+    }
+  }, 30_000)
+
+  test('N2: stderr [event] ready 行 → 秒级就绪（event status 恒 0 也能 connected）', async () => {
+    const root = makeTempRoot()
+    let session: ReturnType<FeishuConnectorDriver['startConnect']> | null = null
+    try {
+      const cliPath = writeMessageStageCli(root)
+      process.env.FAKE_CALL_LOG = join(root, 'calls.log')
+      process.env.FAKE_INIT_FILE = join(root, 'init-done')
+      process.env.FAKE_LOGIN_FILE = join(root, 'login-done')
+      process.env.FAKE_DRYRUN_OK = join(root, 'dryrun-ok')
+      writeFileSync(join(root, 'dryrun-ok'), '')
+      // The fake announces readiness on stderr; `event status` ALWAYS
+      // answers 0 consumers — the connected outcome can ONLY come from the
+      // primary ready-line signal.
+      writeFileSync(join(root, 'consume-ready'), '')
+      process.env.FAKE_CONSUME_READY = join(root, 'consume-ready')
+
+      const driver = new FeishuConnectorDriver({
+        resourcesBase: root,
+        cliPathOverride: cliPath,
+        authPollIntervalMs: 60,
+        messageReadinessTimeoutMs: 8_000,
+      })
+      const states: string[] = []
+      session = driver.startConnect('acc-u5-ready-line', 'space-u5', {
+        onVerificationUrl: () => {},
+        onChannelState: (state) => { states.push(state) },
+      })
+      const outcome = await session.done
+      expect(outcome.outcome).toBe('connected')
+      // A readiness window bounded by the injected timeout, and the status
+      // fallback (0 consumers forever) was never the deciding signal.
+      const probes = readFileSync(process.env.FAKE_CALL_LOG!, 'utf-8')
+        .split('\n').filter((l) => l.includes('event status')).length
+      expect(probes).toBeLessThan(5)
+      expect(states).toContain('ready')
+    } finally {
+      session?.cancel()
+      delete process.env.FAKE_CALL_LOG
+      delete process.env.FAKE_INIT_FILE
+      delete process.env.FAKE_LOGIN_FILE
+      delete process.env.FAKE_DRYRUN_OK
+      delete process.env.FAKE_CONSUME_READY
+      rmSync(root, { recursive: true, force: true })
+    }
+  }, 30_000)
+
+  test('消费者启动期撤销 → messaging_unavailable', async () => {
+    const root = makeTempRoot()
+    let session: ReturnType<FeishuConnectorDriver['startConnect']> | null = null
+    try {
+      const cliPath = writeMessageStageCli(root)
+      process.env.FAKE_CALL_LOG = join(root, 'calls.log')
+      process.env.FAKE_INIT_FILE = join(root, 'init-done')
+      process.env.FAKE_LOGIN_FILE = join(root, 'login-done')
+      process.env.FAKE_DRYRUN_OK = join(root, 'dryrun-ok')
+      // The consumer crashes with an auth-shaped envelope IMMEDIATELY; the
+      // status probe answers 0 consumers until then, so the readiness loop
+      // observes the revoked classification deterministically.
+      process.env.FAKE_CONSUME_MODE = 'auth-crash'
+
+      const driver = new FeishuConnectorDriver({ resourcesBase: root, cliPathOverride: cliPath, authPollIntervalMs: 60 })
+      session = driver.startConnect('acc-u5-revoked', 'space-u5', {
+        onVerificationUrl: () => {},
+        onChannelState: () => {},
+      })
+      const outcome = await session.done
+      // The consumer's auth-shaped exit during startup is a revoked outcome.
+      expect(outcome).toMatchObject({ outcome: 'failed', reason: 'messaging_unavailable' })
+    } finally {
+      session?.cancel()
+      delete process.env.FAKE_CALL_LOG
+      delete process.env.FAKE_INIT_FILE
+      delete process.env.FAKE_LOGIN_FILE
+      delete process.env.FAKE_DRYRUN_OK
+      delete process.env.FAKE_CONSUME_MODE
+      rmSync(root, { recursive: true, force: true })
+    }
+  }, 30_000)
+})

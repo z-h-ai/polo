@@ -92,6 +92,9 @@ const EVENT_FIELDS = {
   // POO-486 P1-5: the boot sweep zeroed a stale 'connecting' row (a process
   // died mid-flow; no session could ever have settled it). Counts only.
   connector_connecting_sweep: ['connector'],
+  // POO-513 U6: the boot backfill seeded a connected row's owner from the
+  // platform identity. Counts only.
+  connector_owner_backfilled: ['connector'],
   // POO-255: high-frequency failure families. The closure record of a
   // coalescing window is the latest representative plus `suppressedCount`.
   attachment_store_failed: ['stage', 'errorCode', 'errorSummary', 'isProjectSession', 'attachmentType', 'suppressedCount'],

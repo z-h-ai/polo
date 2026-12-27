@@ -232,6 +232,53 @@ describe('WeChatAdapter × worker (fake gateway)', () => {
     expect(fetchQrReq).toBeDefined()
   }, 20_000)
 
+
+  it('maps the quoted ref_msg id to IncomingMessage.replyToMessageId (POO-513 U4)', () => {
+    // Unit-level mapping check: feed the adapter the worker wire events
+    // directly (onWorkerEvent) instead of spawning the worker — the full
+    // pairing fixture in this file predates the iLink endpoint migration
+    // (75a4ce240) and is a recorded pre-existing red; the MAPPING under
+    // test here is pure translation, no transport involved.
+    const adapter = new WeChatAdapter()
+    const incoming: IncomingMessage[] = []
+    adapter.onMessage(async (msg) => { incoming.push(msg) })
+
+    const emitWorkerEvent = (adapter: WeChatAdapter, ev: unknown): void => {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (adapter as any).onWorkerEvent(ev)
+    }
+
+    emitWorkerEvent(adapter, {
+      type: 'incoming',
+      channelId: 'user-1@im.wechat',
+      messageId: 'in-q',
+      senderId: 'user-1@im.wechat',
+      senderName: 'User',
+      text: '这条再展开下',
+      timestamp: 1_700_000_100,
+      refMessageId: 'srv-quoted-9',
+    })
+    emitWorkerEvent(adapter, {
+      type: 'incoming',
+      channelId: 'user-1@im.wechat',
+      messageId: 'in-plain',
+      senderId: 'user-1@im.wechat',
+      text: '不带引用',
+      timestamp: 1_700_000_200,
+    })
+
+    expect(incoming).toHaveLength(2)
+    expect(incoming[0]).toMatchObject({
+      platform: 'wechat',
+      channelId: 'user-1@im.wechat',
+      messageId: 'in-q',
+      replyToMessageId: 'srv-quoted-9',
+    })
+    // No quote → no replyToMessageId (key absent, not null/empty).
+    expect(incoming[1]).toMatchObject({ messageId: 'in-plain' })
+    expect('replyToMessageId' in incoming[1]!).toBe(false)
+  })
+
   it('fails a reply honestly when no reply context exists yet', async () => {
     const adapter = new WeChatAdapter()
     gateway.statusScript.push({

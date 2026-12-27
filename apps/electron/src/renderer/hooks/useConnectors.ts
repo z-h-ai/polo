@@ -40,6 +40,9 @@ const FAILURE_TOAST_KEYS: Record<string, string> = {
   spawn_failed: 'connector.fail.spawnFailed',
   auth_failed: 'connector.wecom.fail.authFailed',
   network_error: 'connector.wecom.fail.networkError',
+  // POO-512/513: the messaging channel's failure families (feishu channel).
+  messaging_unavailable: 'connector.feishu.fail.messagingUnavailable',
+  revoked: 'connector.feishu.fail.revoked',
 }
 
 /**

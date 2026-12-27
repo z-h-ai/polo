@@ -1,12 +1,21 @@
 /**
  * POO-486 U0 — the built-in connector bundle catalog.
  *
- * The catalog is DATA ONLY (renderer-safe): ids, icon identifiers and i18n
- * key references. Copy lives in the locale files under `connector.*` and is
- * resolved at render time (never call i18n.t at module level). The zh-Hans
- * wording is the user-confirmed market picture (定案画面 market.png).
+ * POO-512 (U2): the catalog is DERIVED from the connector packages
+ * (packages.ts) — the packages own the per-bundle truth (card copy keys,
+ * capabilities, auth flow, components); the catalog keeps only the card
+ * name-plate fields the renderer market grid and the RPC id guard need.
+ * Data-only (renderer-safe): no copy strings, only i18n key references
+ * resolved at render time (never call i18n.t at module level). The
+ * administrator small-print (adminNoteKey) is GONE — POO-512 removes the
+ * card small-print entirely (the DingTalk admin note now lives inside the
+ * connect flow only).
+ *
+ * The array order IS the connectors-page order (定案页序): feishu / wecom /
+ * wechat / dingtalk — inherited from CONNECTOR_PACKAGES' declaration order.
  */
 
+import { CONNECTOR_PACKAGES } from './packages'
 import type { ConnectorId } from './types'
 
 /** Icon identifier rendered by the market UI (brand marks / lucide glyphs). */
@@ -18,44 +27,21 @@ export interface ConnectorCatalogEntry {
   nameKey: string
   /** i18n key of the one-line value proposition. */
   taglineKey: string
-  /** Optional administrator small-print (dingtalk/wecom), i18n key. */
-  adminNoteKey?: string
   /** Icon identifier; the UI maps it to the brand mark or a lucide glyph. */
   icon: ConnectorIconId
 }
 
 /**
- * The four built-in cloud bundles, in market-grid order (two columns,
- * row-major, exactly the confirmed picture): 飞书 / 钉钉 · 企业微信 / 微信.
+ * The four built-in cloud bundles in connectors-page order (定案页序):
+ * 飞书 / 企业微信 / 微信 / 钉钉. Derived 1:1 from CONNECTOR_PACKAGES so the
+ * page and the packages can never disagree.
  */
-export const CONNECTOR_CATALOG: readonly ConnectorCatalogEntry[] = [
-  {
-    id: 'feishu',
-    nameKey: 'connector.bundle.feishu.name',
-    taglineKey: 'connector.bundle.feishu.tagline',
-    icon: 'feishu',
-  },
-  {
-    id: 'dingtalk',
-    nameKey: 'connector.bundle.dingtalk.name',
-    taglineKey: 'connector.bundle.dingtalk.tagline',
-    adminNoteKey: 'connector.bundle.dingtalk.adminNote',
-    icon: 'dingtalk',
-  },
-  {
-    id: 'wecom',
-    nameKey: 'connector.bundle.wecom.name',
-    taglineKey: 'connector.bundle.wecom.tagline',
-    adminNoteKey: 'connector.bundle.wecom.adminNote',
-    icon: 'wecom',
-  },
-  {
-    id: 'wechat',
-    nameKey: 'connector.bundle.wechat.name',
-    taglineKey: 'connector.bundle.wechat.tagline',
-    icon: 'wechat',
-  },
-] as const
+export const CONNECTOR_CATALOG: readonly ConnectorCatalogEntry[] = CONNECTOR_PACKAGES.map(pkg => ({
+  id: pkg.id,
+  nameKey: pkg.nameKey,
+  taglineKey: pkg.taglineKey,
+  icon: pkg.icon,
+}))
 
 const CATALOG_BY_ID = new Map<string, ConnectorCatalogEntry>(
   CONNECTOR_CATALOG.map(entry => [entry.id, entry]),

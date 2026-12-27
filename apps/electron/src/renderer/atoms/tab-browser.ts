@@ -20,6 +20,7 @@ import {
 } from '../../shared/tab-browser-types'
 import { DEFAULT_SETTINGS_SUBPAGE, type SettingsSubpage } from '../../shared/settings-registry'
 import { resolveRenderableSettingsSubpage } from '../../shared/menu-schema'
+import type { ConnectorId } from '@polo-ai/shared/connectors'
 import { settingsRevealAtom } from './settings-navigation'
 
 export const installedAppsAtom = atom<AppDefinition[]>(normalizeInstalledApps([]))
@@ -162,13 +163,40 @@ export const updateProjectTabSnapshotAtom = atom(
  */
 export const openConnectorTabAtom = atom(
   null,
-  (get, set) => {
+  (get, set, options?: { focusConnectorId?: ConnectorId }) => {
     if (!get(openTabsAtom).some((tab) => tab.id === CONNECTOR_TAB_ID)) {
       // Append like every other tab (POO-205 C4 R6: the ⌘-digit mapping is
       // [Home, ...visible tabs] and must not renumber mid-session).
       set(openTabsAtom, [...get(openTabsAtom), CONNECTOR_TAB])
     }
     set(activeTabIdAtom, CONNECTOR_TAB_ID)
+    // POO-512 U3 (PAGE-06 「去连接」): optionally steer the market view to
+    // ONE connector card — it scrolls that card into view and moves keyboard
+    // focus to it. No options → behavior is byte-identical to before.
+    if (options?.focusConnectorId) {
+      set(requestConnectorFocusAtom, options.focusConnectorId)
+    }
+  },
+)
+
+/**
+ * POO-512 U2: focus ONE connector card on the connectors page. The signal
+ * carries the target id plus a monotonic seq so re-focusing the SAME
+ * connector still fires the view's scroll+focus effect (id alone would
+ * compare equal and skip). Producers set it after opening the tab (U3 adds
+ * the openConnectorTabAtom parameter); the market view reacts by scrolling
+ * the card into view and moving keyboard focus to it.
+ */
+export interface ConnectorFocusSignal {
+  connectorId: string
+  seq: number
+}
+export const connectorFocusAtom = atom<ConnectorFocusSignal>({ connectorId: '', seq: 0 })
+export const requestConnectorFocusAtom = atom(
+  null,
+  (get, set, connectorId: string) => {
+    const current = get(connectorFocusAtom)
+    set(connectorFocusAtom, { connectorId, seq: current.seq + 1 })
   },
 )
 

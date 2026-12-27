@@ -81,6 +81,12 @@ export interface WechatBotMessage {
   text: string
   /** Reply context — REQUIRED on sendmessage replies to this user. */
   contextToken?: string
+  /**
+   * POO-513 U4: the quoted bot message id (`item_list[].ref_msg.message_item
+   * .msg_id`), when the user replied by quoting one of the bot's messages.
+   * Undefined without a quote.
+   */
+  refMessageId?: string
   /** Unix ms (server create_time when present, else receipt time). */
   timestamp: number
   raw: unknown
@@ -443,12 +449,42 @@ function parseBotMessage(raw: Record<string, unknown>): WechatBotMessage {
     }
   }
   const createTime = typeof raw.create_time === 'number' ? raw.create_time : undefined
+  // POO-513 U4 (FCHAT-07): the quoted bot message id, leniently parsed from
+  // item_list[].ref_msg.message_item.msg_id — the KEY is omitted (not just
+  // undefined) when the message carries no quote or the shape drifts, so
+  // the worker wire event and the adapter's replyToMessageId stay absent.
+  // Real-world presence is pinned by the U0 fixture work; parsing stays
+  // tolerant so a missing ref_msg degrades to plain routing (current
+  // behavior).
+  const refMessageId = parseRefMessageId(itemList)
   return {
     messageId,
     senderId: typeof raw.from_user_id === 'string' ? raw.from_user_id : '',
     text: textFromItemList(itemList),
     contextToken: typeof raw.context_token === 'string' ? raw.context_token : undefined,
+    ...(refMessageId ? { refMessageId } : {}),
     timestamp: createTime && createTime > 0 ? createTime * 1000 : Date.now(),
     raw,
   }
+}
+
+/**
+ * Lenient `ref_msg` quote-id extraction: the quote rides
+ * `item_list[].ref_msg.message_item.msg_id`. Every level is probed before
+ * use; anything missing/mistyped yields undefined (no quote) instead of a
+ * fabricated id.
+ */
+function parseRefMessageId(
+  itemList: Array<Record<string, unknown>> | undefined,
+): string | undefined {
+  if (!itemList) return undefined
+  for (const item of itemList) {
+    const refMsg = item.ref_msg
+    if (!refMsg || typeof refMsg !== 'object') continue
+    const messageItem = (refMsg as Record<string, unknown>).message_item
+    if (!messageItem || typeof messageItem !== 'object') continue
+    const msgId = (messageItem as Record<string, unknown>).msg_id
+    if (typeof msgId === 'string' && msgId.trim()) return msgId.trim()
+  }
+  return undefined
 }

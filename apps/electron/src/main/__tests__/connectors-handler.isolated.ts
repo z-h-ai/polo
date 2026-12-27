@@ -29,7 +29,10 @@ mock.module('electron', () => ({
   app: { getPath: (name: string) => join(TEMP_CONFIG_DIR, `mock-${name}`) },
 }))
 
-const { registerConnectorHandlers, rebuildWechatWorkspaceMappings, sweepStaleConnectingRows } = await import('../handlers/connectors')
+const { backfillConnectorOwners, registerConnectorHandlers, rebuildWechatWorkspaceMappings, sweepStaleConnectingRows } = await import('../handlers/connectors')
+const { ownerClaimCodeStore } = await import('../connectors/owner-claim-codes')
+const { getDefaultProjectEntry, setDefaultProjectEntry } = await import('@polo-ai/shared/config/default-project-entry')
+const { createProductSpaceContextKey } = await import('@polo-ai/shared/product-spaces')
 const { RPC_CHANNELS } = await import('@polo-ai/shared/protocol')
 const { connectorInstanceKey } = await import('@polo-ai/shared/connectors')
 const { feishuHomeDirName, feishuHomeRootForTests } = await import('../connectors/feishu-driver')
@@ -45,6 +48,8 @@ const {
 } = await import('@polo-ai/server-core/runtime/product-space-executions')
 const { setTrustedProductSpaceAccountProvider } = await import('@polo-ai/server-core/handlers/rpc/trusted-product-space-account')
 const { resetFeishuConnectorDriverForTests } = await import('../connectors/feishu-data-plane')
+const { configureFeishuChannelOrchestrator, getFeishuChannelOrchestrator, resetFeishuChannelOrchestratorForTests } = await import('../connectors/feishu-channel-orchestrator')
+const { getFeishuConnectorDriver } = await import('../connectors/feishu-data-plane')
 const { resetDingtalkConnectorDriverForTests: resetDingtalkDriver } = await import('../connectors/dingtalk-data-plane')
 
 const ACCOUNT = 'acc-handler-test'
@@ -131,6 +136,11 @@ function makeMessagingRegistry() {
       wechatTest.startCalls.push(workspaceId)
     },
     disconnectPlatform: async () => {},
+    // POO-513 U6: the handler installs the main-process ConnectorChannelDeps
+    // here — tests read the captured deps off the double.
+    setConnectorChannelDeps: (channelDeps: unknown) => {
+      (wechatTest.registry as { __lastChannelDeps?: unknown }).__lastChannelDeps = channelDeps
+    },
   }
   return wechatTest.registry
 }
@@ -141,7 +151,31 @@ function makeMessagingRegistry() {
 
 const WORKSPACES = ['ws-main']
 
-async function freshHarness() {
+/**
+ * The SessionManager double for the POO-513 U6 tests: createSession stamps
+ * and returns the requested projectId; getSessions answers a scripted list.
+ */
+function makeFakeSessionManager() {
+  const state = {
+    createdSessions: [] as Array<{ workspaceId: string; projectId: string }>,
+    nextSessionId: 'created-1',
+    sessions: [] as Array<{ id: string; projectId?: string; lastMessageAt: number }>,
+  }
+  const double = {
+    getSessions: (workspaceId?: string) => state.sessions,
+    getSession: async (sessionId: string) => state.sessions.find(sess => sess.id === sessionId) ?? null,
+    createSession: async (workspaceId: string, options?: { projectId?: string }) => {
+      const id = `sess-${state.nextSessionId}`
+      state.nextSessionId = state.nextSessionId.replace(/\d+$/, (digits) => String(Number(digits) + 1))
+      state.createdSessions.push({ workspaceId, projectId: options?.projectId ?? '' })
+      state.sessions.push({ id, projectId: options?.projectId, lastMessageAt: Date.now() })
+      return { id, projectId: options?.projectId }
+    },
+  }
+  return { double, state }
+}
+
+async function freshHarness(options: { sessionManager?: unknown } = {}) {
   // Fresh driver singletons per harness; temp driver homes so tests never
   // observe each other's staged state.
   resetFeishuConnectorDriverForTests()
@@ -159,6 +193,7 @@ async function freshHarness() {
       },
     } as never,
     messagingRegistry: makeMessagingRegistry() as never,
+    ...(options.sessionManager ? { sessionManager: options.sessionManager as never } : {}),
   })
   return h
 }
@@ -376,5 +411,447 @@ exit 1
     const rows = await h.call(RPC_CHANNELS.connectors.GET) as Array<{ connectorId: string }>
     expect(rows.some(row => row.connectorId === 'wechat')).toBe(false)
     expect(h.failurePushes()).toHaveLength(0)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// POO-513 U6 — owner / claim codes / channel deps / first-inbound / backfill
+// ---------------------------------------------------------------------------
+
+describe('POO-513 U6 (handlers)', () => {
+  test('微信 connected 合并写行：不抹主人；无主人时从 grant 写入；断开删行清主人', async () => {
+    const h = await freshHarness()
+    upsertConnectorInstance(ACCOUNT, SPACE, {
+      connectorId: 'wechat',
+      status: 'connected',
+      connectedAt: new Date().toISOString(),
+      owner: { ids: ['wx-original-owner'], source: 'claim_code', claimedAt: '2026-01-01T00:00:00.000Z' },
+      messaging: { state: 'ready', firstInboundAt: '2026-01-02T00:00:00.000Z' },
+    })
+    wechatTest.subscriber!(WORKSPACES[0], {
+      type: 'connected',
+      credentials: { botToken: 'bt', ilinkBotId: 'polo@im.bot', ilinkUserId: 'wx-scanner' },
+    })
+    const row = readConnectorInstances(ACCOUNT, SPACE).find(r => r.connectorId === 'wechat')
+    // The ORIGINAL owner survives the reconnect (易错清单: 不抹主人).
+    expect(row?.owner?.ids).toEqual(['wx-original-owner'])
+    expect(row?.owner?.source).toBe('claim_code')
+    expect(row?.messaging?.firstInboundAt).toBe('2026-01-02T00:00:00.000Z')
+
+    // Ownerless row + grant → the scanning user becomes the owner.
+    upsertConnectorInstance(ACCOUNT, SPACE, { connectorId: 'wechat', status: 'connected' })
+    wechatTest.subscriber!(WORKSPACES[0], {
+      type: 'connected',
+      credentials: { botToken: 'bt', ilinkBotId: 'polo@im.bot', ilinkUserId: 'wx-scanner' },
+    })
+    const seeded = readConnectorInstances(ACCOUNT, SPACE).find(r => r.connectorId === 'wechat')
+    expect(seeded?.owner?.ids).toEqual(['wx-scanner'])
+    expect(seeded?.owner?.source).toBe('connect_identity')
+
+    // 断开删行清主人: the row (and with it the owner) is gone after DISCONNECT.
+    await h.call(RPC_CHANNELS.connectors.DISCONNECT, 'wechat')
+    expect(readConnectorInstances(ACCOUNT, SPACE).find(r => r.connectorId === 'wechat')).toBeUndefined()
+  })
+
+  test('首条主人消息 → messaging.firstInboundAt 落行 + CHANGED push（幂等）', async () => {
+    const h = await freshHarness({ sessionManager: makeFakeSessionManager().double })
+    upsertConnectorInstance(ACCOUNT, SPACE, { connectorId: 'wechat', status: 'connected' })
+    wechatTest.subscriber!(WORKSPACES[0], {
+      type: 'connected',
+      credentials: { botToken: 'bt', ilinkUserId: 'wx-owner' },
+    })
+    h.pushes.length = 0
+
+    // The gateway's owner gate accepted an owner message → PAGE-03 flag.
+    const channelDeps = (wechatTest.registry as { __lastChannelDeps?: { onOwnerMessageAccepted?: (ws: string, p: string, msg: unknown) => void } }).__lastChannelDeps
+    expect(channelDeps?.onOwnerMessageAccepted).toBeTypeOf('function')
+    channelDeps!.onOwnerMessageAccepted!(WORKSPACES[0], 'wechat', { messageId: 'in-1' })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    const row = readConnectorInstances(ACCOUNT, SPACE).find(r => r.connectorId === 'wechat')
+    expect(row?.messaging?.firstInboundAt).toBeTypeOf('string')
+    const changed = h.pushes.filter(p => p.channel === RPC_CHANNELS.connectors.CHANGED)
+    expect(changed.length).toBeGreaterThanOrEqual(1)
+
+    // Idempotent: a second accepted message does NOT move the timestamp.
+    const first = row!.messaging!.firstInboundAt!
+    channelDeps!.onOwnerMessageAccepted!(WORKSPACES[0], 'wechat', { messageId: 'in-2' })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(readConnectorInstances(ACCOUNT, SPACE).find(r => r.connectorId === 'wechat')?.messaging?.firstInboundAt).toBe(first)
+  })
+
+  test('首条标志落行不得抹掉已有主人（读旧合并 — e2e C8 回归）', async () => {
+    // The regression: mergeRowFields built the row ONLY from the patch — an
+    // onOwnerMessageAccepted (messaging-only patch) WIPED the claimed owner,
+    // demoting the master to a stranger on the very next message.
+    await freshHarness({ sessionManager: makeFakeSessionManager().double })
+    upsertConnectorInstance(ACCOUNT, SPACE, {
+      connectorId: 'wechat',
+      status: 'connected',
+      connectedAt: new Date().toISOString(),
+      owner: { ids: ['wx-claimed-owner'], source: 'claim_code', claimedAt: '2026-01-01T00:00:00.000Z' },
+    })
+    const channelDeps = (wechatTest.registry as { __lastChannelDeps?: { onOwnerMessageAccepted?: (ws: string, p: string, msg: unknown) => void } }).__lastChannelDeps
+    expect(channelDeps?.onOwnerMessageAccepted).toBeTypeOf('function')
+    channelDeps!.onOwnerMessageAccepted!(WORKSPACES[0], 'wechat', { messageId: 'in-1' })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    const row = readConnectorInstances(ACCOUNT, SPACE).find(r => r.connectorId === 'wechat')
+    // The owner SURVIVES the messaging stamp; the flag still lands.
+    expect(row?.owner?.ids).toEqual(['wx-claimed-owner'])
+    expect(row?.owner?.source).toBe('claim_code')
+    expect(row?.messaging?.firstInboundAt).toBeTypeOf('string')
+  })
+
+  test('CLAIM_CODE：已连接未认主给码；已认主 null；未连接 null；限速回 peek；非 messaging null', async () => {
+    const h = await freshHarness()
+    const callClaim = async (connectorId: string) =>
+      await h.call(RPC_CHANNELS.connectors.CLAIM_CODE, connectorId) as { code: string; expiresAt: string } | null
+
+    // 未连接 → null.
+    expect(await callClaim('wechat')).toBeNull()
+
+    // 已连接未认主 + messaging 组件 → 码.
+    upsertConnectorInstance(ACCOUNT, SPACE, { connectorId: 'wechat', status: 'connected' })
+    const issued = await callClaim('wechat')
+    expect(issued?.code).toMatch(/^\d{6}$/)
+    expect(new Date(issued!.expiresAt).getTime()).toBeGreaterThan(Date.now())
+
+    // 限速 → the handler answers the STILL-LIVE code (peek fallback).
+    const again = await callClaim('wechat')
+    expect(again?.code).toBe(issued!.code)
+
+    // 认主（模拟 gateway redeem 的行写入）→ null.
+    upsertConnectorInstance(ACCOUNT, SPACE, {
+      ...readConnectorInstances(ACCOUNT, SPACE).find(r => r.connectorId === 'wechat')!,
+      owner: { ids: ['wx-owner'], source: 'claim_code', claimedAt: new Date().toISOString() },
+    })
+    ownerClaimCodeStore.clear()
+    expect(await callClaim('wechat')).toBeNull()
+
+    // 非 messaging 组件（wecom）→ null even when connected+unclaimed.
+    upsertConnectorInstance(ACCOUNT, SPACE, { connectorId: 'wecom', status: 'connected' })
+    expect(await callClaim('wecom')).toBeNull()
+  })
+
+  test('N4: 认主码错满 5 次作废 → deps 推 CHANGED（卡片重取新码，无死锁）', async () => {
+    const h = await freshHarness({ sessionManager: makeFakeSessionManager().double })
+    upsertConnectorInstance(ACCOUNT, SPACE, { connectorId: 'wechat', status: 'connected' })
+    const issued = ownerClaimCodeStore.createFor({ accountId: ACCOUNT, productSpaceId: SPACE, connectorId: 'wechat' })
+    h.pushes.length = 0
+    const channelDeps = (wechatTest.registry as { __lastChannelDeps?: { redeemClaimCode(ws: string, p: string, sender: string, code: string): Promise<boolean> } }).__lastChannelDeps!
+
+    // Five wrong presents from ONE sender (guessing a 6-digit code).
+    for (let i = 0; i < 4; i += 1) {
+      expect(await channelDeps.redeemClaimCode(WORKSPACES[0], 'wechat', 'wx_guesser', '000000')).toBe(false)
+    }
+    expect(h.pushes.filter((p) => p.channel === RPC_CHANNELS.connectors.CHANGED)).toHaveLength(0)
+    // The 5th voids the live code → the deps PUSH connectors:changed.
+    expect(await channelDeps.redeemClaimCode(WORKSPACES[0], 'wechat', 'wx_guesser', '000000')).toBe(false)
+    const voidPush = h.pushes.find((p) => p.channel === RPC_CHANNELS.connectors.CHANGED)
+    expect(voidPush).toBeDefined()
+    // The voided code no longer redeems — the correct code included.
+    expect(await channelDeps.redeemClaimCode(WORKSPACES[0], 'wechat', 'wx_guesser', issued.code)).toBe(false)
+    // A re-issue (after the rate window) hands out a fresh, working code.
+    ownerClaimCodeStore.clear()
+    const fresh = ownerClaimCodeStore.createFor({ accountId: ACCOUNT, productSpaceId: SPACE, connectorId: 'wechat' })
+    expect(await channelDeps.redeemClaimCode(WORKSPACES[0], 'wechat', 'wx_guesser', fresh.code)).toBe(true)
+    const row = readConnectorInstances(ACCOUNT, SPACE).find(r => r.connectorId === 'wechat')
+    expect(row?.owner?.ids).toEqual(['wx_guesser'])
+  })
+
+  test('P2-6: 切空间重置 fence 缓存并重指向映射（isManaged/owner 按新空间判定）', async () => {
+    await freshHarness({ sessionManager: makeFakeSessionManager().double })
+    const deps = (wechatTest.registry as { __lastChannelDeps?: { isManaged(ws: string, p: string): boolean; getOwnerIds(ws: string, p: string): Promise<string[]> } }).__lastChannelDeps!
+    expect(deps).toBeDefined()
+
+    // The reconcile event (unknown workspace → fence fallback) creates the
+    // row at the CURRENT fence space and maps the workspace there. Earlier
+    // tests in this file share the temp store — clear their wechat rows
+    // first so the owner assertion is deterministic.
+    for (const spaceId of [SPACE, `${SPACE}-p26`]) {
+      try { removeConnectorInstance(ACCOUNT, spaceId, 'wechat') } catch { /* no row */ }
+    }
+    wechatTest.subscriber!(WORKSPACES[0], {
+      type: 'connected',
+      credentials: { botToken: 'bt', ilinkUserId: 'wx-space-a' },
+    })
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    expect(await deps.isManaged(WORKSPACES[0], 'wechat')).toBe(true)
+    expect(await deps.getOwnerIds(WORKSPACES[0], 'wechat')).toEqual(['wx-space-a'])
+
+    // SWITCH the fence (fires onRuntimeScopeChanged → the P2-6 reset). The
+    // new space has NO wechat row → nothing is managed there.
+    const otherSpace = `${SPACE}-p26`
+    setRuntimeActiveProductSpace(otherSpace, 'enterprise')
+    try {
+      let flipped = false
+      for (let i = 0; i < 60 && !flipped; i++) {
+        flipped = !(await deps.isManaged(WORKSPACES[0], 'wechat'))
+        if (!flipped) await new Promise((resolve) => setTimeout(resolve, 50))
+      }
+      expect(flipped).toBe(true)
+
+      // A row appears at the NEW space → managed again, with ITS owner.
+      upsertConnectorInstance(ACCOUNT, otherSpace, {
+        connectorId: 'wechat',
+        status: 'connected',
+        owner: { ids: ['wx-space-b'], source: 'connect_identity', claimedAt: new Date().toISOString() },
+      })
+      expect(await deps.isManaged(WORKSPACES[0], 'wechat')).toBe(true)
+      expect(await deps.getOwnerIds(WORKSPACES[0], 'wechat')).toEqual(['wx-space-b'])
+    } finally {
+      // Restore the fence the other tests rely on.
+      setRuntimeActiveProductSpace(SPACE, 'enterprise')
+      await new Promise((resolve) => setTimeout(resolve, 80))
+    }
+  })
+
+  test('启动回填：飞书假 CLI 带身份 → 行 owner 落库 + push（幂等不重写）', async () => {
+    writeFakeCli('lark-cli', `#!/bin/sh
+if [ "$1 $2" = "auth status" ]; then
+  echo '{"identities":{"bot":{"status":"ready"},"user":{"status":"ready","available":true,"open_id":"ou_backfill","user_id":"uid_backfill"}}}'
+  exit 0
+fi
+exit 1
+`)
+    const h = makeFakeServer()
+    registerConnectorHandlers(h.server as never, { messagingRegistry: makeMessagingRegistry() as never })
+    upsertConnectorInstance(ACCOUNT, SPACE, {
+      connectorId: 'feishu',
+      status: 'connected',
+      connectedAt: new Date().toISOString(),
+    })
+    await backfillConnectorOwners(ACCOUNT, h.server as never)
+    const row = readConnectorInstances(ACCOUNT, SPACE).find(r => r.connectorId === 'feishu')
+    expect(row?.owner?.ids).toEqual(['ou_backfill', 'uid_backfill'])
+    expect(row?.owner?.source).toBe('connect_identity')
+    expect(h.pushes.filter(p => p.channel === RPC_CHANNELS.connectors.CHANGED).length).toBeGreaterThanOrEqual(1)
+
+    // Idempotent: a row WITH an owner is never touched.
+    h.pushes.length = 0
+    await backfillConnectorOwners(ACCOUNT, h.server as never)
+    expect(h.pushes.filter(p => p.channel === RPC_CHANNELS.connectors.CHANGED)).toHaveLength(0)
+  })
+
+  test('启动回填：微信行从 grant 的 ilinkUserId 写入', async () => {
+    const h = makeFakeServer()
+    registerConnectorHandlers(h.server as never, { messagingRegistry: makeMessagingRegistry() as never })
+    upsertConnectorInstance(ACCOUNT, SPACE, { connectorId: 'wechat', status: 'connected' })
+    rebuildWechatWorkspaceMappings(WORKSPACES, { accountId: ACCOUNT, productSpaceId: SPACE })
+    const credentials = await import('@polo-ai/shared/credentials')
+    const cm = credentials.getCredentialManager() as { get: (q: never) => Promise<{ value: string } | null> }
+    const originalGet = cm.get.bind(cm)
+    cm.get = async (query: never) => {
+      const q = query as { type?: string; name?: string }
+      if (q?.type === 'messaging_bearer' && q?.name === 'wechat') {
+        return { value: JSON.stringify({ botToken: 'bt', ilinkUserId: 'wx-grant-owner' }) }
+      }
+      return originalGet(query)
+    }
+    try {
+      await backfillConnectorOwners(ACCOUNT, h.server as never)
+      const row = readConnectorInstances(ACCOUNT, SPACE).find(r => r.connectorId === 'wechat')
+      expect(row?.owner?.ids).toEqual(['wx-grant-owner'])
+    } finally {
+      cm.get = originalGet
+    }
+  })
+
+  test('过渡落会话三级解析：默认项目标记 → 建会话；无标记 → 最近会话项目；都无 → null；非活动空间 → null', async () => {
+    const fake = makeFakeSessionManager()
+    const h = await freshHarness({ sessionManager: fake.double })
+    upsertConnectorInstance(ACCOUNT, SPACE, { connectorId: 'wechat', status: 'connected' })
+    wechatTest.subscriber!(WORKSPACES[0], {
+      type: 'connected',
+      credentials: { botToken: 'bt', ilinkUserId: 'wx-owner' },
+    })
+    const channelDeps = (wechatTest.registry as { __lastChannelDeps?: { resolveUnboundTarget?: (ws: string, p: string, msg: unknown) => Promise<string | null> } }).__lastChannelDeps
+    expect(channelDeps?.resolveUnboundTarget).toBeTypeOf('function')
+    const resolve = (ws = WORKSPACES[0], platform = 'wechat'): Promise<string | null> =>
+      channelDeps!.resolveUnboundTarget!(ws, platform, { messageId: 'm' })
+
+    // ① 默认项目标记（device-local preferences.json marker）→ 建会话只传 projectId。
+    const contextKey = createProductSpaceContextKey(ACCOUNT as never, SPACE as never)
+    setDefaultProjectEntry(contextKey, {
+      version: 1,
+      settledAt: Date.now(),
+      origin: 'created',
+      defaultProjectId: 'proj-marker',
+    })
+    const fromMarker = await resolve()
+    expect(fromMarker).toBe('sess-created-1')
+    expect(fake.state.createdSessions[0]).toEqual({ workspaceId: WORKSPACES[0], projectId: 'proj-marker' })
+
+    // ② 无标记 → 最近会话的项目（updatedAt 最新者优先）。
+    rmSync(join(TEMP_CONFIG_DIR, 'preferences.json'), { force: true })
+    expect(getDefaultProjectEntry(contextKey)).toBeNull()
+    fake.state.sessions = [
+      { id: 'old', projectId: 'proj-old', lastMessageAt: 1 },
+      { id: 'recent', projectId: 'proj-recent', lastMessageAt: 2 },
+    ]
+    const fromRecent = await resolve()
+    expect(fromRecent).toBe('sess-created-2')
+    expect(fake.state.createdSessions[1]?.projectId).toBe('proj-recent')
+
+    // ③ 都无 → null.
+    fake.state.sessions = [{ id: 'no-project', lastMessageAt: 3 }]
+    expect(await resolve()).toBeNull()
+
+    // ④ 非活动空间 → null（scopeInactive ≡ targetUnavailable at this seam）。
+    setRuntimeActiveProductSpace(`${SPACE}-elsewhere`, 'enterprise')
+    expect(await resolve()).toBeNull()
+    setRuntimeActiveProductSpace(SPACE, 'enterprise')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// POO-513 U7 — auth.flow dispatch + the orchestrator-path connected row
+// ---------------------------------------------------------------------------
+
+describe('POO-513 U7 (handlers)', () => {
+  test('auth.flow 分发：四家包声明的 flow 与分支体对应（回归：四家结果与改写前一致）', async () => {
+    // feishu (lark-cli-device): the driver body — CLI missing fails closed
+    // BEFORE the row flips (unchanged behavior). The reopen test earlier in
+    // this file leaves a LIVE feishu session on this scope — cancel it first
+    // so the CLI-missing path is reachable.
+    const h = await freshHarness()
+    await h.call(RPC_CHANNELS.connectors.DISCONNECT, 'feishu')
+    // Remove every fake lark-cli left by earlier tests — the CLI-missing
+    // path is the thing under test here.
+    rmSync(join(RESOURCES_BASE, 'resources', 'bin', `${process.platform}-${process.arch}`, 'lark-cli'), { force: true })
+    let thrown: unknown = null
+    try {
+      await h.call(RPC_CHANNELS.connectors.CONNECT, 'feishu')
+    } catch (error) {
+      thrown = error
+    }
+    expect(thrown instanceof Error && thrown.message).toBe('CONNECT_CLI_MISSING')
+
+    // dingtalk (dws-device-admin): same CLI-missing throw as feishu — the
+    // leftover fake dws from the P1-3 test must go first.
+    const h2 = await freshHarness()
+    rmSync(join(RESOURCES_BASE, 'resources', 'bin', `${process.platform}-${process.arch}`, 'dws'), { force: true })
+    let thrown2: unknown = null
+    try {
+      await h2.call(RPC_CHANNELS.connectors.CONNECT, 'dingtalk')
+    } catch (error) {
+      thrown2 = error
+    }
+    expect(thrown2 instanceof Error && thrown2.message).toBe('CONNECT_CLI_MISSING')
+
+    // wechat (wechat-qr-gateway): the gateway double path — row flips, the
+    // start call lands on the registry.
+    const h3 = await freshHarness()
+    const row = await h3.call(RPC_CHANNELS.connectors.CONNECT, 'wechat') as { status: string }
+    expect(row.status).toBe('connecting')
+    expect(wechatTest.startCalls).toEqual([WORKSPACES[0]])
+
+    // wecom (wecom-qr-or-credentials): the QR pairing session path — without
+    // a driver the connect fails closed (CONNECTORS_WECOM_* family), which
+    // is the pre-U7 behavior for this bare harness.
+    const h4 = await freshHarness()
+    let thrown4: unknown = null
+    try {
+      await h4.call(RPC_CHANNELS.connectors.CONNECT, 'wecom')
+    } catch (error) {
+      thrown4 = error
+    }
+    // The wecom path: without saved credentials the QR pairing session
+    // starts (the official channel — an HTTP flow, no CLI) and the row
+    // flips 'connecting' — exactly the pre-U7 behavior. The card returns
+    // to 「未连接」 when the pairing window settles.
+    const row4 = await h4.call(RPC_CHANNELS.connectors.CONNECT, 'wecom') as { status: string } | null
+    expect(row4?.status === 'connecting' || thrown4 !== null).toBe(true)
+    await h4.call(RPC_CHANNELS.connectors.DISCONNECT, 'wecom')
+  })
+
+  test('编排器路径：connected 带 owner/messaging 落行（消息阶段 CLI 全绿）', async () => {
+    // Configure the orchestrator (U7's wiring) + a message-stage CLI.
+    resetFeishuChannelOrchestratorForTests()
+    const localRegistered: Array<{ workspaceId: string; platform: string }> = []
+    configureFeishuChannelOrchestrator({
+      server: makeFakeServer().server as never,
+      registry: {
+        registerExternalAdapter: async (workspaceId: string, adapter: unknown) => {
+          localRegistered.push({ workspaceId, platform: 'lark' })
+          void adapter
+        },
+        unregisterExternalAdapter: async () => {},
+        restorePlatform: async () => {},
+      } as never,
+      driver: getFeishuConnectorDriver(),
+      enableMessaging: true,
+    })
+    const fakeSession = makeFakeSessionManager()
+    const h = await freshHarness({ sessionManager: fakeSession.double })
+    writeFakeCli('lark-cli', `#!/bin/sh
+echo "args: $*" >> "$FAKE_CALL_LOG"
+if [ "$1 $2 $3" = "auth status --json" ]; then
+  if [ ! -f "$FAKE_INIT_FILE" ]; then
+    echo '{"error":{"type":"config","subtype":"not_configured"}}'
+  elif [ ! -f "$FAKE_LOGIN_FILE" ]; then
+    echo '{"identities":{"bot":{"status":"missing"},"user":{"status":"missing","available":false}}}'
+  else
+    echo '{"identities":{"bot":{"status":"ready"},"user":{"status":"ready","available":true,"open_id":"ou_u7","user_id":"uid_u7"}},"identity":"user"}'
+  fi
+  exit 0
+fi
+case "$1 $2 $3" in
+  "config init --new")
+    echo '{"verification_url":"https://open.feishu.cn/verify?code=fake-create"}'
+    touch "$FAKE_INIT_FILE"
+    exit 0
+    ;;
+  "auth login --domain")
+    echo '{"verification_url":"https://accounts.feishu.cn/verify?code=fake-auth","device_code":"fake-dc"}'
+    exit 0
+    ;;
+  "auth login --device-code")
+    touch "$FAKE_LOGIN_FILE"
+    exit 0
+    ;;
+esac
+if [ "$1" = "event" ] && [ "$2" = "consume" ]; then
+  if [ "$6" = "--dry-run" ]; then echo '{"ok":true}'; exit 0; fi
+  if read _; then :; fi
+  exit 0
+fi
+if [ "$1 $2" = "event status" ]; then echo '{"ok":true,"data":{"consumers":1}}'; exit 0; fi
+if [ "$1" = "im" ]; then cat > /dev/null; echo '{"ok":true,"data":{"message_id":"om-w"}}'; exit 0; fi
+exit 1
+`)
+    process.env.FAKE_CALL_LOG = join(TEMP_CONFIG_DIR, 'u7-handler-calls.log')
+    process.env.FAKE_INIT_FILE = join(TEMP_CONFIG_DIR, 'u7-init')
+    process.env.FAKE_LOGIN_FILE = join(TEMP_CONFIG_DIR, 'u7-login')
+    // The dry-run + status markers must exist (the fake checks -f).
+    writeFileSync(join(TEMP_CONFIG_DIR, 'u7-dryrun-ok'), '')
+    process.env.FAKE_DRYRUN_OK = join(TEMP_CONFIG_DIR, 'u7-dryrun-ok')
+    writeFileSync(join(TEMP_CONFIG_DIR, 'u7-status-ready'), '')
+    process.env.FAKE_STATUS_READY = join(TEMP_CONFIG_DIR, 'u7-status-ready')
+
+    try {
+      const row = await h.call(RPC_CHANNELS.connectors.CONNECT, 'feishu') as { status: string }
+      expect(row.status).toBe('connecting')
+      // The outcome lands through wireFeishuOutcome → handleFeishuConnected:
+      // poll for connected + owner + messaging.
+      let settled: { owner?: { ids: string[] }; messaging?: { state?: string } } | undefined
+      for (let i = 0; i < 200 && !settled; i++) {
+        const rows = await h.call(RPC_CHANNELS.connectors.GET) as Array<{ connectorId: string; status: string; owner?: { ids: string[] }; messaging?: { state?: string } }>
+        const feishu = rows.find(r => r.connectorId === 'feishu')
+        if (feishu?.status === 'connected' && feishu.owner && feishu.messaging?.state) settled = feishu
+        else await new Promise((resolve) => setTimeout(resolve, 50))
+      }
+      expect(settled).toBeDefined()
+      expect(settled!.owner?.ids).toContain('ou_u7')
+      expect(['ready', 'starting'].includes(settled!.messaging?.state ?? '')).toBe(true)
+      // The channel registered on the registry double.
+      expect(localRegistered.some(r => r.platform === 'lark')).toBe(true)
+    } finally {
+      delete process.env.FAKE_CALL_LOG
+      delete process.env.FAKE_INIT_FILE
+      delete process.env.FAKE_LOGIN_FILE
+      delete process.env.FAKE_DRYRUN_OK
+      delete process.env.FAKE_STATUS_READY
+      await getFeishuChannelOrchestrator().stopAllChannels()
+    }
   })
 })

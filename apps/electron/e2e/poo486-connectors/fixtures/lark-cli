@@ -1,22 +1,39 @@
 #!/bin/sh
-# POO-486 journey fixture — the FAKE lark-cli the harness injects through the
-# driver's POLO_TEST_LARK_CLI seam. Zero real network, zero real authorization.
-# Three-stage contract per the ACCEPTANCE-FIXED driver (config init exit 0 →
-# auto-chained auth login; the auth status probe decides the stage):
+# POO-486/513 journey fixture — the FAKE lark-cli the harness injects through
+# the driver's POLO_TEST_LARK_CLI seam. Zero real network, zero real authorization.
+#
+# Three-stage identity contract (config init exit 0 → auto-chained auth login;
+# the auth status probe decides the stage) + the POO-513 MESSAGE channel:
 #   auth status --json → pre-init:  error.not_configured envelope;
 #                        init done, no user id: real envelope, user missing;
-#                        STATE=connected: real envelope, user ready.
+#                        STATE=connected: real envelope, user ready + open_id
+#                        (the U6 owner backfill / outcome owner reads it).
 #   config init --new  → non-whitelisted verification URL (example.invalid —
-#                        the whitelist must refuse it; openUrl stays empty),
-#                        then exit 0 (app created → driver auto-chains).
-#   auth login --domain→ non-whitelisted URL-2 (refused as well), exit 0;
-#                        the envelope carries a device_code so the driver's
-#                        REAL two-command contract fires L2 below.
-#   auth login --device-code → the L2 exchange — touches the state file the
-#                        orchestrator flips to "connected", exit 0.
+#                        the whitelist must refuse it), then exit 0.
+#   auth login --domain→ non-whitelisted URL-2 + device_code (L2 fires).
+#   auth login --device-code → L2 exchange, touches the evidence marker.
+#
+# POO-513 U8 message channel:
+#   event consume --dry-run → mode file POO486_LARK_DRYRUN: absent/'ok' →
+#                        {"ok":true}; 'deny' → missing-permission envelope
+#                        with an OFFICIAL whitelisted grant link; 'error' →
+#                        internal error envelope.
+#   event consume       → LONG-RUN: stdin open = alive (read -t poll; stdin
+#                        EOF = exit 0); emits NDJSON lines appended to
+#                        POO486_LARK_SPOOL (cursor-tracked); mode file
+#                        POO486_LARK_CONSUME_MODE: 'revoked' → auth error
+#                        envelope + exit 3; 'transient' → exit 1.
+#   event status --current --json → {"ok":true,"data":{"consumers":1}}.
+#   event stop [--force] → "event-stop:" line in POO486_CLI_LOG.
+#   im +messages-send --as bot --user-id <id> --text - --json → reads the
+#                        STDIN body, logs user-id + body, returns a success
+#                        envelope with message_id.
 # docs +search / +fetch → fixed envelopes.
 
 STATE_FILE="${POO486_LARK_STATE:-}"
+SPOOL_FILE="${POO486_LARK_SPOOL:-}"
+DRYRUN_FILE="${POO486_LARK_DRYRUN:-}"
+CONSUME_MODE_FILE="${POO486_LARK_CONSUME_MODE:-}"
 INIT_MARKER="${HOME}/poo486-cli-init-done"
 if [ -n "${POO486_CLI_LOG:-}" ]; then
   echo "lark-cli $* home=${HOME}" >> "$POO486_CLI_LOG" 2>/dev/null
@@ -34,10 +51,6 @@ case "$1 $2 $3" in
     exit 0
     ;;
   "auth login --device-code")
-    # L2 exchange ran — record the evidence but do NOT flip the verdict:
-    # authorization stays orchestrator-controlled via STATE_FILE (the real
-    # L2 blocks until the user grants; the fake completes at once, and the
-    # user identity follows the orchestrator's timing like before).
     touch "$HOME/poo486-cli-exchange-done" 2>/dev/null
     exit 0
     ;;
@@ -45,7 +58,7 @@ case "$1 $2 $3" in
     if [ ! -f "$INIT_MARKER" ]; then
       echo '{"ok":false,"error":{"type":"config","subtype":"not_configured","message":"not configured"}}'
     elif [ -n "$STATE_FILE" ] && [ -f "$STATE_FILE" ] && grep -q connected "$STATE_FILE" 2>/dev/null; then
-      echo '{"ok":true,"appId":"cli_poo486fixture","identities":{"bot":{"status":"ready","available":true},"user":{"status":"ready","available":true}},"identity":"user"}'
+      echo '{"ok":true,"appId":"cli_poo486fixture","identities":{"bot":{"status":"ready","available":true},"user":{"status":"ready","available":true,"open_id":"ou_owner_test","user_id":"uid_owner_test"}},"identity":"user"}'
     else
       echo '{"ok":true,"appId":"cli_poo486fixture","identities":{"bot":{"status":"ready","available":true},"user":{"status":"missing","available":false}},"identity":"bot"}'
     fi
@@ -60,6 +73,87 @@ case "$1 $2" in
     ;;
   "docs +fetch")
     echo '{"ok":true,"title":"POO-486 夹具文档","url":"https://example.invalid/docs/poo486","content":"# POO-486 夹具文档\n\n这是假 lark-cli 输出的固定 markdown 正文。"}'
+    exit 0
+    ;;
+esac
+
+# POO-513 U8 — the message channel.
+case "$1 $2" in
+  "event consume")
+    if [ "$6" = "--dry-run" ]; then
+      mode="ok"
+      if [ -n "$DRYRUN_FILE" ] && [ -f "$DRYRUN_FILE" ]; then
+        mode=$(cat "$DRYRUN_FILE" 2>/dev/null)
+      fi
+      case "$mode" in
+        deny)
+          echo '{"ok":false,"error":{"message":"permission denied; open https://open.feishu.cn/grant?code=poo486-im to continue"}}'
+          exit 5
+          ;;
+        error)
+          echo '{"ok":false,"error":{"message":"internal dry-run error"}}'
+          exit 7
+          ;;
+        *)
+          echo '{"ok":true}'
+          exit 0
+          ;;
+      esac
+    fi
+    # Long run: the loop only exits on a MODE flip (revoked/transient) —
+    # POSIX sh cannot reliably detect stdin EOF (read -t returns 1 on BOTH
+    # timeout and EOF on macOS), so the consumer's stop() closes stdin and
+    # SIGKILLs after the 3-second grace (the fake CLI never self-exits on
+    # stdin; the mode flips handle the C16 revoked path).
+    if [ -n "${POO486_CLI_LOG:-}" ]; then
+      echo "lark-cli consume-start" >> "$POO486_CLI_LOG" 2>/dev/null
+    fi
+    cursor_file="${HOME}/poo486-spool-cursor"
+    : > "$cursor_file" 2>/dev/null
+    while :; do
+      if [ -n "$CONSUME_MODE_FILE" ] && [ -f "$CONSUME_MODE_FILE" ]; then
+        cmode=$(cat "$CONSUME_MODE_FILE" 2>/dev/null)
+        if [ "$cmode" = "revoked" ]; then
+          echo '{"ok":false,"error":{"type":"auth","message":"token expired"}}'
+          exit 3
+        fi
+        if [ "$cmode" = "transient" ]; then
+          exit 1
+        fi
+      fi
+      if [ -n "$SPOOL_FILE" ] && [ -f "$SPOOL_FILE" ]; then
+        total=$(wc -l < "$SPOOL_FILE" 2>/dev/null | tr -d ' ')
+        [ -z "$total" ] && total=0
+        emitted=$(cat "$cursor_file" 2>/dev/null)
+        [ -z "$emitted" ] && emitted=0
+        while [ "$emitted" -lt "$total" ]; do
+          emitted=$((emitted + 1))
+          sed -n "${emitted}p" "$SPOOL_FILE"
+        done
+        echo "$emitted" > "$cursor_file" 2>/dev/null
+      fi
+      sleep 1
+    done
+    ;;
+  "event status")
+    echo '{"ok":true,"data":{"consumers":1}}'
+    exit 0
+    ;;
+  "event stop")
+    if [ -n "${POO486_CLI_LOG:-}" ]; then
+      echo "lark-cli event-stop: $*" >> "$POO486_CLI_LOG" 2>/dev/null
+    fi
+    exit 0
+    ;;
+esac
+
+case "$1" in
+  "im")
+    body=$(cat)
+    if [ -n "${POO486_CLI_LOG:-}" ]; then
+      echo "lark-cli im-send: $* body=${body}" >> "$POO486_CLI_LOG" 2>/dev/null
+    fi
+    echo '{"ok":true,"data":{"message_id":"om-fixture-1"}}'
     exit 0
     ;;
 esac

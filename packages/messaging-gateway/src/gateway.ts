@@ -8,17 +8,20 @@
 import type { ISessionManager } from '@polo-ai/server-core/handlers'
 import type { PushTarget } from '@polo-ai/shared/protocol'
 import { RPC_CHANNELS } from '@polo-ai/shared/protocol'
+import { CONNECTOR_PACKAGES } from '@polo-ai/shared/connectors'
 import {
   evaluateBindingAccess,
   evaluatePreBindingAccess,
   executeRejection,
 } from './access-control'
 import { BindingStore } from './binding-store'
-import { Router } from './router'
+import { Router, resolveIncomingAttachments } from './router'
 import { Commands, type AccessControlDeps, type PairingCodeConsumer } from './commands'
 import { Renderer, type SessionEvent } from './renderer'
 import { PendingSendersStore } from './pending-senders'
 import { PlanTokenRegistry } from './plan-tokens'
+import { OwnerGate } from './owner-gate'
+import { OutboundLog } from './outbound-log'
 import type {
   PlatformAdapter,
   PlatformType,
@@ -27,6 +30,8 @@ import type {
   MessagingConfig,
   MessagingLogger,
   PlatformOwner,
+  ConnectorChannelDeps,
+  ConnectorMessagingCopy,
 } from './types'
 
 const consoleLogger: MessagingLogger = {
@@ -75,6 +80,22 @@ export interface GatewayOptions {
    * an event to the renderer. Mirrors `onBindingChanged`.
    */
   onPendingChanged?: () => void
+  /**
+   * POO-512/513 U4 (§1.3): the connector-channel seam. When present, every
+   * platform the deps report as MANAGED runs the OWNER GATE in front of the
+   * legacy inbound chain (§1.3 裁决序); unmanaged platforms keep the legacy
+   * chain byte-identical. Mutable at runtime via
+   * {@link MessagingGateway.setConnectorChannelDeps}.
+   */
+  connectorChannel?: ConnectorChannelDeps
+  /**
+   * POO-512/513 U4: fired after an owner message passed the gate and is
+   * being routed — the alias landing spot for
+   * `ConnectorChannelDeps.onOwnerMessageAccepted` (the PAGE-03 首条标志
+   * source; all managed platforms, uniformly). Optional; hosts wire either
+   * this or the deps member.
+   */
+  onInbound?: (workspaceId: string, platform: PlatformType, msg: IncomingMessage) => void
   /** Optional logger — defaults to console. Pass a structured host logger in Electron. */
   logger?: MessagingLogger
 }
@@ -152,6 +173,13 @@ export class MessagingGateway {
    */
   private readonly accessDeps: AccessControlDeps
   private readonly buttonRecentRejectReplies = new Map<string, number>()
+  /** POO-513 U4: owner-gate verdicts + the per-sender stranger-reply cooldown. */
+  private readonly ownerGate = new OwnerGate()
+  /** POO-513 U4: the quote-reply lookup side (`<messaging dir>/outbound-messages.json`). */
+  private readonly outboundLog: OutboundLog
+  /** POO-512/513 U4: the connector-channel seam (§1.3), settable at runtime. */
+  private connectorChannel: ConnectorChannelDeps | undefined
+  private readonly onInbound: GatewayOptions['onInbound']
 
   constructor(opts: GatewayOptions) {
     this.sessionManager = opts.sessionManager
@@ -160,6 +188,8 @@ export class MessagingGateway {
       component: 'gateway',
       workspaceId: opts.workspaceId,
     })
+    this.connectorChannel = opts.connectorChannel
+    this.onInbound = opts.onInbound
     this.bindingStore = new BindingStore(
       opts.storageDir,
       opts.legacyStorageDir,
@@ -176,6 +206,10 @@ export class MessagingGateway {
     if (opts.onPendingChanged) {
       this.pendingStore.onChange(opts.onPendingChanged)
     }
+
+    // POO-513 U4: the outbound archive lives beside bindings.json in the
+    // workspace's messaging dir; quote-reply routing reads it back.
+    this.outboundLog = new OutboundLog(opts.storageDir, this.log)
 
     this.accessDeps = {
       getWorkspaceConfig:
@@ -228,6 +262,15 @@ export class MessagingGateway {
           ...(binding.threadId !== undefined ? { threadId: binding.threadId } : {}),
         })
       },
+      // POO-513 U4: archive every chat-side send for quote-reply routing.
+      recordOutbound: (binding, sent) => {
+        this.outboundLog.record({
+          platform: sent.platform,
+          messageId: sent.messageId,
+          sessionId: binding.sessionId,
+          at: Date.now(),
+        })
+      },
     })
   }
 
@@ -250,6 +293,28 @@ export class MessagingGateway {
     if (this.started) {
       this.wireAdapter(adapter)
     }
+  }
+
+  /**
+   * POO-513 U4: registration entry for EXTERNAL adapters (the connector
+   * channel's BridgedAdapter). Deliberately a separate door from
+   * {@link registerAdapter} so host orchestration (U7) is auditable in the
+   * logs — but the slot semantics are the same: one adapter per platform,
+   * and an occupant is destroyed first because two wired adapters on one
+   * platform would double-handle every event. Hosts that need a graceful
+   * hand-off stop their own adapter BEFORE calling this.
+   */
+  registerExternalAdapter(adapter: PlatformAdapter): void {
+    this.log.info('registering external connector adapter', {
+      event: 'external_adapter_registering',
+      platform: adapter.platform,
+    })
+    this.registerAdapter(adapter)
+  }
+
+  /** POO-512/513 U4: swap the connector-channel seam at runtime (registry fan-out). */
+  setConnectorChannelDeps(deps: ConnectorChannelDeps): void {
+    this.connectorChannel = deps
   }
 
   async unregisterAdapter(platform: PlatformType): Promise<void> {
@@ -316,6 +381,14 @@ export class MessagingGateway {
 
   private wireAdapter(adapter: PlatformAdapter): void {
     adapter.onMessage(async (msg: IncomingMessage) => {
+      // POO-512/513 U4 (§1.3 裁决序): the owner gate runs BEFORE the slash
+      // commands for managed platforms — a stranger must never reach /pair.
+      // Unmanaged platforms keep the legacy chain byte-identical.
+      const deps = this.connectorChannel
+      if (deps && deps.isManaged(this.workspaceId, adapter.platform)) {
+        await this.handleManagedInbound(adapter, msg, deps)
+        return
+      }
       const isCommand = msg.text.trim().startsWith('/')
       if (isCommand) {
         const handled = await this.commands.handleCommand(adapter, msg)
@@ -333,6 +406,294 @@ export class MessagingGateway {
       platform: adapter.platform,
       capabilities: adapter.capabilities,
     })
+  }
+
+  // -------------------------------------------------------------------------
+  // Connector channel — managed-platform inbound (POO-512/513 U4, §1.3)
+  // -------------------------------------------------------------------------
+
+  /**
+   * The managed-platform inbound chain: owner gate → verdict-specific
+   * action → routing. Strangers never touch sessions, bindings, the
+   * pending store, or commands. Owners route quote-first, then via the
+   * channel binding, then through the unbound-target resolver.
+   */
+  private async handleManagedInbound(
+    adapter: PlatformAdapter,
+    msg: IncomingMessage,
+    deps: ConnectorChannelDeps,
+  ): Promise<void> {
+    const platform = adapter.platform
+    const replyOpts = msg.threadId !== undefined ? { threadId: msg.threadId } : {}
+    const copy = this.messagingCopy(deps, platform)
+
+    let verdict
+    try {
+      verdict = await this.ownerGate.verdict(this.workspaceId, platform, msg, deps)
+    } catch (err) {
+      // Fail CLOSED: owner knowledge unavailable → treat as stranger text.
+      this.log.error('owner gate failed; treating message as stranger', {
+        event: 'owner_gate_failed',
+        platform,
+        channelId: msg.channelId,
+        error: err,
+      })
+      verdict = { action: 'stranger' as const }
+    }
+
+    if (verdict.action === 'stranger') {
+      // One fixed reply per sender per hour; no pending record, no session,
+      // no command execution.
+      if (this.ownerGate.strangerCooldown.shouldReply(platform, msg.senderId)) {
+        await adapter.sendText(msg.channelId, copy.strangerReply, replyOpts)
+      }
+      this.log.info('stranger message ignored on managed platform', {
+        event: 'owner_gate_stranger_ignored',
+        platform,
+        channelId: msg.channelId,
+        senderId: msg.senderId,
+      })
+      return
+    }
+
+    if (verdict.action === 'claim') {
+      const redeemed = await deps.redeemClaimCode(this.workspaceId, platform, msg.senderId, verdict.code)
+      if (!redeemed) {
+        // A wrong / already-consumed code is INDISTINGUISHABLE from any
+        // other stranger text (same sentence, same cooldown).
+        if (this.ownerGate.strangerCooldown.shouldReply(platform, msg.senderId)) {
+          await adapter.sendText(msg.channelId, copy.strangerReply, replyOpts)
+        }
+        this.log.info('claim code rejected', {
+          event: 'owner_gate_claim_rejected',
+          platform,
+          channelId: msg.channelId,
+        })
+        return
+      }
+      await adapter.sendText(msg.channelId, copy.claimAccepted, replyOpts)
+      this.log.info('claim code redeemed — sender promoted to owner', {
+        event: 'owner_gate_claim_accepted',
+        platform,
+        channelId: msg.channelId,
+      })
+      // P2-4（审查修复轮）: the claim message itself is a CONTROL message —
+      // it must NOT route into a session (a bare 6-digit code landing in a
+      // transitional session is noise, and `/claim 123456` must not fall
+      // through to the help prompt). PAGE-03 timing is preserved: the
+      // first-inbound stamp below still runs BEFORE the return (认主即首条,
+      // the C11/C15 e2e contract).
+      deps.onOwnerMessageAccepted?.(this.workspaceId, platform, msg)
+      try {
+        this.onInbound?.(this.workspaceId, platform, msg)
+      } catch (err) {
+        this.log.warn('onInbound callback failed', {
+          event: 'gateway_on_inbound_failed',
+          platform,
+          error: err,
+        })
+      }
+      return
+    }
+
+    // The owner message (freshly claimed or already owner) is ACCEPTED.
+    // PAGE-03 首条标志唯一来源 — every managed platform, uniformly.
+    try {
+      deps.onOwnerMessageAccepted?.(this.workspaceId, platform, msg)
+    } catch (err) {
+      this.log.warn('onOwnerMessageAccepted callback failed', {
+        event: 'owner_message_accepted_callback_failed',
+        platform,
+        error: err,
+      })
+    }
+    try {
+      this.onInbound?.(this.workspaceId, platform, msg)
+    } catch (err) {
+      this.log.warn('onInbound callback failed', {
+        event: 'gateway_on_inbound_failed',
+        platform,
+        error: err,
+      })
+    }
+
+    await this.routeOwnerMessage(adapter, msg, deps, copy)
+  }
+
+  /**
+   * Routing for an accepted owner message (§1.3):
+   *   1. replyToMessageId hitting the outbound log → THAT message's session
+   *      (rebinding the channel when it points elsewhere);
+   *   2. the channel's binding;
+   *   3. slash commands (owner-gated, pre-binding);
+   *   4. free text → resolveUnboundTarget → final_only binding + route,
+   *      or targetUnavailable when the resolver answers null.
+   */
+  private async routeOwnerMessage(
+    adapter: PlatformAdapter,
+    msg: IncomingMessage,
+    deps: ConnectorChannelDeps,
+    copy: ConnectorMessagingCopy,
+  ): Promise<void> {
+    const platform = adapter.platform
+    const replyOpts = msg.threadId !== undefined ? { threadId: msg.threadId } : {}
+
+    // P2-5（审查修复轮）+ N5（修复轮 2）: slash commands escape FIRST —
+    // before any quote or binding consult — via handleCommand, whose
+    // boolean verdict lets UNKNOWN slash-prefixed text fall through to the
+    // normal routing (与旧链路一致: `/api/v1/users 这个接口怎么设计` is a
+    // session message, not a command; `/new`/`/unbind` stay usable as the
+    // dead-binding escape hatch).
+    if (msg.text.trim().startsWith('/')) {
+      const handled = await this.commands.handleCommand(adapter, msg)
+      if (handled) return
+    }
+
+    // 1. Quote continuation (引用续聊): the owner replies quoting one of the
+    //    bot's messages → route to the session that message belonged to.
+    if (msg.replyToMessageId) {
+      const hit = this.outboundLog.findByMessage(platform, msg.replyToMessageId)
+      if (hit) {
+        const existing = this.bindingStore.findByChannel(platform, msg.channelId, msg.threadId)
+        if (!existing || existing.sessionId !== hit.sessionId) {
+          // 必要时改绑 — preserve the previous binding's config when there
+          // was one (a fresh managed binding is final_only anyway).
+          this.bindingStore.bind(
+            this.workspaceId,
+            hit.sessionId,
+            platform,
+            msg.channelId,
+            existing?.channelName,
+            existing?.config,
+            msg.threadId,
+          )
+          this.log.info('quote-reply rebound channel to quoted session', {
+            event: 'quote_reply_rebound',
+            platform,
+            channelId: msg.channelId,
+            quotedSessionId: hit.sessionId,
+            previousSessionId: existing?.sessionId,
+          })
+        }
+        await this.sendToSession(adapter, msg, hit.sessionId)
+        return
+      }
+    }
+
+    // 2. The channel binding — but a binding whose session NO LONGER EXISTS
+    //    (deleted from the desktop) must not swallow the message forever:
+    //    unbind and fall through to the unbound path (P2-5 死绑定恢复).
+    const binding = this.bindingStore.findByChannel(platform, msg.channelId, msg.threadId)
+    if (binding) {
+      let sessionExists: boolean
+      try {
+        sessionExists = Boolean(await this.sessionManager.getSession(binding.sessionId))
+      } catch {
+        // Probe failed (SM unavailable) — keep the binding and let
+        // sendToSession surface the delivery error honestly.
+        sessionExists = true
+      }
+      if (!sessionExists) {
+        this.bindingStore.unbind(platform, msg.channelId, msg.threadId)
+        this.log.info('dead binding unbound — session no longer exists', {
+          event: 'dead_binding_unbound',
+          platform,
+          channelId: msg.channelId,
+          sessionId: binding.sessionId,
+        })
+      } else {
+        await this.sendToSession(adapter, msg, binding.sessionId)
+        return
+      }
+    }
+
+    // 3. Free text → the host's transitional session resolver (过渡落会话).
+    const target = await deps.resolveUnboundTarget(this.workspaceId, platform, msg)
+    if (!target) {
+      await adapter.sendText(msg.channelId, copy.targetUnavailable, replyOpts)
+      return
+    }
+    // A fresh transitional binding is silent-until-complete (final_only) —
+    // the whole point of the 过渡落会话 seam.
+    this.bindingStore.bind(
+      this.workspaceId,
+      target,
+      platform,
+      msg.channelId,
+      undefined,
+      { responseMode: 'final_only' },
+      msg.threadId,
+    )
+    this.log.info('unbound owner message resolved to session (final_only)', {
+      event: 'owner_unbound_resolved',
+      platform,
+      channelId: msg.channelId,
+      sessionId: target,
+    })
+    await this.sendToSession(adapter, msg, target)
+  }
+
+  /** Send one inbound message's text/attachments into a session (router parity, no access re-check). */
+  private async sendToSession(
+    adapter: PlatformAdapter,
+    msg: IncomingMessage,
+    sessionId: string,
+  ): Promise<void> {
+    const fileAttachments = resolveIncomingAttachments(msg)
+    this.log.info('routing managed-platform owner message to session', {
+      event: 'message_routed_managed',
+      platform: msg.platform,
+      channelId: msg.channelId,
+      sessionId,
+      attachmentCount: fileAttachments?.length ?? 0,
+    })
+    try {
+      await this.sessionManager.sendMessage(
+        sessionId,
+        msg.text,
+        fileAttachments,
+        undefined,
+        { invocationSource: 'messaging' },
+      )
+    } catch (err) {
+      const errorMsg = err instanceof Error ? err.message : 'Unknown error'
+      this.log.error('failed to route managed-platform message', {
+        event: 'message_route_managed_failed',
+        platform: msg.platform,
+        channelId: msg.channelId,
+        sessionId,
+        error: err,
+      })
+      await adapter.sendText(
+        msg.channelId,
+        `Failed to send message to session: ${errorMsg}`,
+        { threadId: msg.threadId },
+      )
+    }
+  }
+
+  /**
+   * The owner gate's fixed replies. The §1.3 five members keep their
+   * signatures — copy rides an ADDITIVE getter on the deps; when the host
+   * doesn't supply it, fall back to the shipped package declarations
+   * (`PlatformType 'lark'` ↔ package id `'feishu'`) so the gateway always
+   * speaks the words the connector page promised.
+   */
+  private messagingCopy(deps: ConnectorChannelDeps, platform: PlatformType): ConnectorMessagingCopy {
+    const supplied = deps.getMessagingCopy?.(this.workspaceId, platform)
+    if (supplied) return supplied
+    const packageId = platform === 'lark' ? 'feishu' : platform
+    const pkg = CONNECTOR_PACKAGES.find((candidate) => candidate.id === packageId)
+    if (pkg?.components.messaging) return pkg.components.messaging.copy
+    // Unreachable for the managed set ('lark'/'wechat' both carry a
+    // messaging component); a defensive zh-Hans fallback keeps the gate
+    // speaking even if a future platform joins without declared copy.
+    return {
+      strangerReply: '你好，我只服务我的主人。这条通道连不通其他会话。',
+      claimAccepted: '认主成功，以后这里就是我们的对话。',
+      targetUnavailable: '收到了，但现在暂时没法开工，稍后再试。',
+      scopeInactive: '这个空间现在不是 Polo 正在看的空间，先在 Polo 里切过去再聊。',
+    }
   }
 
   // -------------------------------------------------------------------------

@@ -66,7 +66,6 @@ mock.module('@/components/messaging/MessagingPlatformIcon', () => ({
 }))
 const dialogStub = () => null
 mock.module('@/components/messaging/TelegramConnectDialog', () => ({ TelegramConnectDialog: dialogStub }))
-mock.module('@/components/messaging/LarkConnectDialog', () => ({ LarkConnectDialog: dialogStub }))
 mock.module('@/components/messaging/TelegramSupergroupPairingDialog', () => ({ TelegramSupergroupPairingDialog: dialogStub }))
 mock.module('@/components/messaging/WhatsAppConnectDialog', () => ({ WhatsAppConnectDialog: dialogStub }))
 mock.module('@/components/messaging/access', () => ({

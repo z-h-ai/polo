@@ -68,8 +68,16 @@ writeFileSync(join(configDir, 'config.json'), JSON.stringify({ workspaces: [] },
 const profileDir = join(build, 'profile')
 rmSync(profileDir, { recursive: true, force: true })
 rmSync(join(configDir, 'connectors'), { recursive: true, force: true })
+rmSync(join(configDir, 'workspaces'), { recursive: true, force: true })
 rmSync(join(build, 'lark-auth-state'), { force: true })
 rmSync(join(build, 'cli-calls.log'), { force: true })
+// POO-513 U8: the message-channel fixture files (dry-run mode, consume mode,
+// event spool) — fresh per journey run.
+rmSync(join(build, 'lark-dryrun'), { force: true })
+rmSync(join(build, 'lark-consume-mode'), { force: true })
+rmSync(join(build, 'lark-spool.ndjson'), { force: true })
+rmSync(join(build, 'lark-consume-count'), { force: true })
+writeFileSync(join(build, 'lark-spool.ndjson'), '')
 
 let sourceRef = process.env.POO486_SOURCE_REF || 'unknown'
 try {
@@ -99,6 +107,11 @@ function runPhase(phase) {
         POLO_AI_RESOURCES_BASE: build,
         POO486_LARK_STATE: join(build, 'lark-auth-state'),
         POO486_CLI_LOG: join(build, 'cli-calls.log'),
+        // POO-513 U8: the message-channel fixture seams (the fake lark-cli's
+        // dry-run mode / consume mode / event spool).
+        POO486_LARK_SPOOL: join(build, 'lark-spool.ndjson'),
+        POO486_LARK_DRYRUN: join(build, 'lark-dryrun'),
+        POO486_LARK_CONSUME_MODE: join(build, 'lark-consume-mode'),
         POLO_AI_CONFIG_DIR: configDir,
         POLO_AI_SHARED_CREDENTIALS_DIR: join(build, 'credentials'),
         ELECTRON_ENABLE_LOGGING: '1',
