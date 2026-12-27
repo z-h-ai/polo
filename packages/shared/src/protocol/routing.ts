@@ -343,6 +343,13 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   RPC_CHANNELS.tabBrowser.GET_APPS,
   RPC_CHANNELS.tabBrowser.SAVE_APPS,
 
+  // brain library — POO-561 管理面 RPC：两层沉淀条目存在本机文件（个人层
+  // ~/.polo-ai、项目层工作区的 project-sessions），scope 由 Main 从调用窗
+  // 口的信任三元组现推（渲染进程永不指名 scope）——没有远程消费者，永不
+  // 代理到工作区服务器。
+  RPC_CHANNELS.brainLibrary.LIST,
+  RPC_CHANNELS.brainLibrary.DELETE,
+
   // payment center — POO-259 「积分与用量」embedded tab: entry resolution reads
   // the payment partition's `organization_session` cookie and the theme switch
   // writes the `polo_theme` cookie, both against this device's Electron
@@ -968,6 +975,7 @@ export const REMOTE_ELIGIBLE_CHANNELS = new Set<string>([
 
   // toolIcons — workspace config
   RPC_CHANNELS.toolIcons.GET_MAPPINGS,
+  RPC_CHANNELS.toolIcons.GET_CONFIG_PATH,
 
   // logo — workspace config
   RPC_CHANNELS.logo.GET_URL,

@@ -1,8 +1,8 @@
 import { existsSync } from 'node:fs'
 import { join } from 'path'
-import { homedir } from 'os'
 import { RPC_CHANNELS } from '@polo-ai/shared/protocol'
 import { getWorkspaceByNameOrId, addWorkspace, setActiveWorkspace, updateWorkspaceRemoteServer } from '@polo-ai/shared/config'
+import { CONFIG_DIR } from '@polo-ai/shared/config/paths'
 import { perf } from '@polo-ai/shared/utils'
 import { pushTyped, type RpcServer } from '@polo-ai/server-core/transport'
 import type { HandlerDeps } from '../handler-deps'
@@ -31,6 +31,7 @@ export const CORE_HANDLED_CHANNELS = [
   RPC_CHANNELS.views.LIST,
   RPC_CHANNELS.views.SAVE,
   RPC_CHANNELS.toolIcons.GET_MAPPINGS,
+  RPC_CHANNELS.toolIcons.GET_CONFIG_PATH,
   RPC_CHANNELS.logo.GET_URL,
 ] as const
 
@@ -60,7 +61,8 @@ export function registerWorkspaceCoreHandlers(server: RpcServer, deps: HandlerDe
 
   // Check if a workspace slug already exists (for validation before creation)
   server.handle(RPC_CHANNELS.workspaces.CHECK_SLUG, async (_ctx, slug: string) => {
-    const defaultWorkspacesDir = join(homedir(), '.polo-ai', 'workspaces')
+    // 跟随配置目录（POO-551），未设置时仍是 ~/.polo-ai
+    const defaultWorkspacesDir = join(CONFIG_DIR, 'workspaces')
     const workspacePath = join(defaultWorkspacesDir, slug)
     const exists = existsSync(workspacePath)
     return { exists, path: workspacePath }
@@ -373,6 +375,13 @@ export function registerWorkspaceCoreHandlers(server: RpcServer, deps: HandlerDe
 
   // Tool icon mappings — loads tool-icons.json and resolves each entry's icon to a data URL
   // for display in the Appearance settings page
+  // 跟随配置目录（POO-551）：tool-icons.json 的真实路径由后端给出，渲染层不再按
+  // 主目录拼（设置页只把它交给编辑会话展示/编辑）。
+  server.handle(RPC_CHANNELS.toolIcons.GET_CONFIG_PATH, async () => {
+    const { getToolIconsDir } = await import('@polo-ai/shared/config/storage')
+    return join(getToolIconsDir(), 'tool-icons.json')
+  })
+
   server.handle(RPC_CHANNELS.toolIcons.GET_MAPPINGS, async () => {
     const { getToolIconsDir } = await import('@polo-ai/shared/config/storage')
     const { loadToolIconConfig } = await import('@polo-ai/shared/utils/cli-icon-resolver')

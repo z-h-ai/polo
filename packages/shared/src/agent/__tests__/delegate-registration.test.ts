@@ -73,4 +73,59 @@ describe('delegate 注册契约（zod schema ↔ 手写校验器）', () => {
     expect(DelegateSchema.safeParse({ ...VALID, capability: 'admin' }).success).toBe(false);
     expect(parseDelegateToolInput({ ...VALID, capability: 'admin' }).ok).toBe(false);
   });
+
+  // POO-556 脑库：agent 具名引用（tier 可选化）的注册契约同钉。
+  describe('POO-556 脑库：agent 引用与 tier 可选化', () => {
+    it('合法 agent 省 tier 两边都通过；解析输出带 agent 不带 tier', () => {
+      const withAgent = { title: 'x', task: 'y', agent: '探查' };
+      expect(DelegateSchema.safeParse(withAgent).success).toBe(true);
+      const parsed = parseDelegateToolInput(withAgent);
+      expect(parsed.ok).toBe(true);
+      if (parsed.ok) {
+        expect(parsed.input.agent).toBe('探查');
+        expect(parsed.input.tier).toBeUndefined();
+      }
+      // 带 agent 同时显式给 tier 也合法（冲突判定在协调器，卡 B）。
+      const withBoth = { title: 'x', task: 'y', tier: 'gatekeeper', agent: '通用' };
+      expect(DelegateSchema.safeParse(withBoth).success).toBe(true);
+      expect(parseDelegateToolInput(withBoth).ok).toBe(true);
+    });
+
+    it('空 agent / 超长 agent（61 字）两边都拒；空白-only 只由手写校验器拒（trim 语义，同 title 先例）', () => {
+      for (const bad of [
+        { title: 'x', task: 'y', agent: '' },
+        { title: 'x', task: 'y', agent: 'a'.repeat(61) },
+        { ...VALID, agent: 'a'.repeat(61) },
+      ]) {
+        expect(DelegateSchema.safeParse(bad).success).toBe(false);
+        expect(parseDelegateToolInput(bad).ok).toBe(false);
+      }
+      // zod 的 min(1) 不 trim（同 title 的注册面形状）；空白-only 在协调器
+      // 用的手写校验器处被拒——运行时路径没有放行口子。
+      const whitespaceOnly = { title: 'x', task: 'y', tier: 'runner', agent: '   ' };
+      expect(DelegateSchema.safeParse(whitespaceOnly).success).toBe(true);
+      expect(parseDelegateToolInput(whitespaceOnly).ok).toBe(false);
+    });
+
+    it('无 agent 又无 tier：手写校验器拒（协调器路径）；zod 注册面不做跨字段（reason_required 先例）', () => {
+      // 运行时唯一校验路径是手写校验器——它拒无 agent 无 tier 的输入。
+      expect(parseDelegateToolInput({ title: 'x', task: 'y' }).ok).toBe(false);
+      expect(parseDelegateToolInput({ ...VALID, tier: undefined }).ok).toBe(false);
+      // zod 注册面只做形状校验：跨字段规则沿用 reason_required 先例不进
+      // zod（model 存在 reason 必填同样只在解析层表达）。真值由协调器侧
+      // 的 invalid_request 兜底（delegate-coordinator 测试钉住）。
+      expect(DelegateSchema.safeParse({ title: 'x', task: 'y' }).success).toBe(true);
+    });
+
+    it('agent 非法但 tier 缺省 → 拒（agent 合法才豁免 tier）；60 字 agent 两边都过', () => {
+      // agent 超长且无 tier：只报 agent 也算拒（两边都拒即可）。
+      const badAgentNoTier = { title: 'x', task: 'y', agent: 'a'.repeat(61) };
+      expect(DelegateSchema.safeParse(badAgentNoTier).success).toBe(false);
+      expect(parseDelegateToolInput(badAgentNoTier).ok).toBe(false);
+      // 60 字恰好在界内。
+      const edge = { title: 'x', task: 'y', agent: 'a'.repeat(60) };
+      expect(DelegateSchema.safeParse(edge).success).toBe(true);
+      expect(parseDelegateToolInput(edge).ok).toBe(true);
+    });
+  });
 });

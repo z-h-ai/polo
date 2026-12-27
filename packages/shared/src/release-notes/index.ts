@@ -8,12 +8,12 @@
  */
 
 import { join } from 'path';
-import { homedir } from 'os';
 import { existsSync, mkdirSync, writeFileSync, readdirSync, readFileSync } from 'fs';
 import { getBundledAssetsDir } from '../utils/paths.ts';
 import { debug } from '../utils/debug.ts';
+// 跟随配置目录（POO-551），未设置时仍是 ~/.polo-ai
+import { CONFIG_DIR } from '../config/paths.ts';
 
-const CONFIG_DIR = join(homedir(), '.polo-ai');
 const RELEASE_NOTES_DIR = join(CONFIG_DIR, 'release-notes');
 
 let releaseNotesInitialized = false;

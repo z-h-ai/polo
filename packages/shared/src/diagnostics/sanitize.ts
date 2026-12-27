@@ -317,6 +317,23 @@ export function pathlessDiagSummary(message: string, error: unknown): string {
   return kept.length > 0 ? `[omitted ${kept.join(' ')}]` : '[omitted]';
 }
 
+/**
+ * POO-561 (brain-library card F review): a summary built from a FIXED machine
+ * word plus the error's errno/syscall tokens — the message is never passed
+ * through at all. For write failures whose store-side validation messages
+ * embed the deposit name (a task-derived string), even a separator-free
+ * message would leak user content into the support packet, which
+ * `pathlessDiagSummary` lets through (it only drops separator-bearing
+ * messages).
+ */
+export function machineWordDiagSummary(label: string, error: unknown): string {
+  const system = error as { code?: unknown; syscall?: unknown } | null;
+  const kept: string[] = [];
+  if (typeof system?.code === 'string' && ERRNO_TOKEN_PATTERN.test(system.code)) kept.push(`errno=${system.code}`);
+  if (typeof system?.syscall === 'string' && SYSCALL_TOKEN_PATTERN.test(system.syscall)) kept.push(`syscall=${system.syscall}`);
+  return kept.length > 0 ? `${label} ${kept.join(' ')}` : label;
+}
+
 export type DiagFieldValue = string | number | boolean | null | undefined | readonly string[];
 
 /**

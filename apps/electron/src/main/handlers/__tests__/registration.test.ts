@@ -167,13 +167,14 @@ async function getExpectedChannels(): Promise<Set<string>> {
   ])
 
   // GUI handler channels (remain in electron)
-  const [browser, guiSystem, guiWorkspace, guiSettings, tabBrowser, paymentCenter, localApps, genui, support, connectors, frontDesk, handlersIndex] = await Promise.all([
+  const [browser, guiSystem, guiWorkspace, guiSettings, tabBrowser, paymentCenter, brainLibrary, localApps, genui, support, connectors, frontDesk, handlersIndex] = await Promise.all([
     import('../browser'),
     import('../system'),
     import('../workspace'),
     import('../settings'),
     import('../tab-browser'),
     import('../payment-center'),
+    import('../brain-library'),
     import('../local-apps'),
     import('../genui'),
     import('../support'),
@@ -215,6 +216,8 @@ async function getExpectedChannels(): Promise<Set<string>> {
     ...guiSettings.GUI_HANDLED_CHANNELS,
     ...tabBrowser.HANDLED_CHANNELS,
     ...paymentCenter.HANDLED_CHANNELS,
+    // POO-561 — brain library management handlers (GUI group).
+    ...brainLibrary.HANDLED_CHANNELS,
     // POO-486 U0 — connector market handlers (GUI group).
     ...connectors.HANDLED_CHANNELS,
     // POO-516 V2 — first-run SETUP + 首次认识 handlers (GUI group); the list

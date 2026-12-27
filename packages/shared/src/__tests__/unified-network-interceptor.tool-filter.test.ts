@@ -1,7 +1,9 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'bun:test';
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
+// POO-551: interceptor-common 现在跟随 POLO_AI_CONFIG_DIR 解析 CONFIG_FILE，
+// fixture 必须写同一条路径，不再读写本机真实的 ~/.polo-ai。
+import { CONFIG_DIR } from '../config/paths.ts';
 
 // POO-348 U2a — session-tool request-header filter, tri-state registry,
 // cache-breakpoint migration, empty-array protection and adapter plumbing.
@@ -20,7 +22,7 @@ let _resetConfigCacheForTesting: typeof import('../interceptor-common.ts')._rese
 // Config handling (same pattern as the schema test: save once, restore once)
 // ---------------------------------------------------------------------------
 
-const configDir = join(homedir(), '.polo-ai');
+const configDir = CONFIG_DIR;
 const configFile = join(configDir, 'config.json');
 let savedConfig: string | null = null;
 

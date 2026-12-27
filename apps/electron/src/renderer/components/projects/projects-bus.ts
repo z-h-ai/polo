@@ -113,8 +113,49 @@ export function getActiveProjectRaw(): ActiveProjectRef | null {
   return activeProject
 }
 
+/**
+ * POO-562 (脑库卡 G): the LAST project the user was in, kept across tab
+ * switches. The live binding above is DRIVEN BY THE ACTIVE TAB — activating
+ * any non-project tab (including the brain library tab itself) clears it,
+ * so a management surface mounted on a non-project tab can never see it.
+ * This memory records every non-null write and survives the clearing, so
+ *「当前项目」(the project the user was last working in) stays available.
+ * Memory only — never persisted, reset by nothing except an app restart.
+ * Consumers MUST scope-check against the current account + committed space
+ * before use (getLastActiveProjectFor) — the memory can outlive the scope.
+ */
+let lastActiveProject: ActiveProjectRef | null = null
+
+export function getLastActiveProject(): ActiveProjectRef | null {
+  return lastActiveProject
+}
+
+/** The last-active project, fenced to this exact account + committed org
+ * space (same fencing posture as getActiveProjectFor): a mismatch (space or
+ * account switched after the memory was written) answers null. */
+export function getLastActiveProjectFor(accountId: string, organizationProductSpaceId: string): ActiveProjectRef | null {
+  if (!lastActiveProject) return null
+  if (lastActiveProject.accountId !== accountId) return null
+  if (lastActiveProject.organizationProductSpaceId !== organizationProductSpaceId) return null
+  return lastActiveProject
+}
+
+/** Test-only: clear the memory (the production lifecycle never resets it —
+ * it survives tab switches by design; isolated tests reset it between tests
+ * like the other module-level renderer stores). */
+export function __resetLastActiveProjectForTests(): void {
+  lastActiveProject = null
+}
+
 export function setActiveProject(ref: ActiveProjectRef | null): void {
   activeProject = ref
+  // The memory records every REAL project write; the clearing writes (null)
+  // leave it untouched — that is the whole point (see getLastActiveProject).
+  if (ref) lastActiveProject = ref
+  for (const listener of activeProjectListeners) listener()
+}
+
+function notifyActiveProjectListeners(): void {
   for (const listener of activeProjectListeners) listener()
 }
 
@@ -143,17 +184,53 @@ export function subscribeProjectDirectory(listener: (event: ProjectDirectoryEven
 }
 
 /** A settings save (or any directory refresh) landed a newer snapshot of a
- * project that may already be open in a tab. Failure paths never publish. */
+ * project that may already be open in a tab. Failure paths never publish.
+ *
+ * POO-562 S1 (复查): the last-active memory rides the same directory facts —
+ * when the event names the remembered project, the memory swaps to the fresh
+ * ref (the brain library's 「当前项目」 group title follows the rename) and
+ * the listeners fire so a mounted consumer re-reads immediately. Guarded by
+ * id AND space stamp: an event for a same-id project of another space never
+ * touches this scope's memory. */
 export function publishProjectUpdated(project: LightweightProjectInput): void {
+  if (
+    lastActiveProject
+    && lastActiveProject.projectId === project.id
+    && lastActiveProject.organizationProductSpaceId === project.organizationProductSpaceId
+  ) {
+    lastActiveProject = activeProjectRefOf(lastActiveProject.accountId, project)
+    notifyActiveProjectListeners()
+  }
   const event: ProjectDirectoryEvent = { type: 'updated', project }
   for (const listener of projectDirectoryListeners) listener(event)
 }
 
 /** A project left the visible directory (removed, or the user is no longer
- * a member — reconciliation does not distinguish). */
+ * a member — reconciliation does not distinguish). POO-562 S1: the matching
+ * last-active memory is cleared with it — a remembered project that no
+ * longer exists must not keep feeding a 「当前项目」 group. */
 export function publishProjectRemoved(projectId: string): void {
+  if (lastActiveProject?.projectId === projectId) {
+    lastActiveProject = null
+    notifyActiveProjectListeners()
+  }
   const event: ProjectDirectoryEvent = { type: 'removed', projectId }
   for (const listener of projectDirectoryListeners) listener(event)
+}
+
+/** POO-562 S1 (复查): the production loss paths — reconcileOpenProjectTabs
+ * (the directory read is the authority) and closeProjectTabForLostProject
+ * (the prj_not_found closing move) — already own their tab closes and
+ * toasts, so this clears the matching last-active memory WITHOUT publishing
+ * a `removed` directory event: the TabShell bridge's removed branch must not
+ * re-run the closing move behind them (clear-only, 关页签逻辑保持现状).
+ * A remembered project that left the directory must not keep feeding a
+ * 「当前项目」 group; the listeners fire so a mounted consumer re-reads. */
+export function clearLastActiveProjectIfLost(projectId: string): void {
+  if (lastActiveProject?.projectId === projectId) {
+    lastActiveProject = null
+    notifyActiveProjectListeners()
+  }
 }
 
 /** Host-effect hygiene: drop the active project the moment its scope stamp

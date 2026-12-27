@@ -22,6 +22,12 @@ export type DelegateLogKind = 'delegate' | 'call_llm' | 'pre_deliver_check';
  */
 export type DelegateLogCapability = 'read' | 'write' | 'bash';
 
+/**
+ * POO-556 脑库：具名引用解析到的层。与 log 模块其余字段一样在此独立
+ * 声明以保持零依赖（与 library/types.ts 的 SubAgentLayer 同形）。
+ */
+export type DelegateLogAgentLayer = 'builtin' | 'project' | 'personal';
+
 /** 花费分项（元）。 */
 export interface DelegateLogCost {
   input?: number;
@@ -52,12 +58,16 @@ export interface DelegateLogEntry {
   tierRequested?: string;
   modelRequested?: string;
   reason?: string;
+  /** POO-556 脑库：请求具名引用的子智能体（原值，未解析）。 */
+  agent?: string;
 
   /** 解析侧。 */
   tierResolved?: string;
   upgrade?: boolean;
   /** POO-553 第二裁定：本脑的工具面档位（核对脑子恒 'read'）。 */
   capability?: DelegateLogCapability;
+  /** POO-556 脑库：具名引用解析到的层（内置 / 项目层 / 个人层）。 */
+  agentLayer?: DelegateLogAgentLayer;
   /** 实际服务的型号（BD-17：与请求的可能不同，如实记录）。 */
   modelActual?: string;
 

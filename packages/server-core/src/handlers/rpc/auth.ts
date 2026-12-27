@@ -1,7 +1,7 @@
 import { unlink } from 'fs/promises'
 import { join } from 'path'
-import { homedir } from 'os'
 import { RPC_CHANNELS } from '@polo-ai/shared/protocol'
+import { CONFIG_DIR } from '@polo-ai/shared/config/paths'
 import { getCredentialManager } from '@polo-ai/shared/credentials'
 import type { RpcServer } from '@polo-ai/server-core/transport'
 import type { HandlerDeps } from '../handler-deps'
@@ -64,7 +64,8 @@ export function registerAuthHandlers(
           await manager.delete(credId)
         }
 
-        const configPath = join(homedir(), '.polo-ai', 'config.json')
+        // 跟随配置目录（POO-551），未设置时仍是 ~/.polo-ai
+        const configPath = join(CONFIG_DIR, 'config.json')
         await unlink(configPath).catch(() => {
           // Ignore if file doesn't exist
         })

@@ -12,10 +12,10 @@ linker = "hoisted"
 # [test] preload：bun test 公共入口。每个测试单元——`--isolate` 下是每个测试
 # 文件、否则是每个进程——在导入任何业务模块之前，先通过
 # scripts/test-support/isolate-config-dir.ts 拿到一个一次性的配置目录（预置
-# config-defaults.json）：经由 POLO_AI_CONFIG_DIR 解析配置目录的读取不再落到
-# 本机真实的 ~/.polo-ai；产品代码里直接拼 homedir() 的路径不受本入口影响。
+# config-defaults.json）：产品代码统一跟随 POLO_AI_CONFIG_DIR 解析配置目录，
+# 读取不再落到本机真实的 ~/.polo-ai（POO-551；仅凭据迁移的旧位置有意保留）。
 # 只对从仓库根目录起的 `bun test` 生效（从子目录起跑的 `bun test`——比如
-# `cd packages/shared && bun test …` 这样的脚本——不经过本入口）；测试或跑
-# 测试的人自己设了 POLO_AI_CONFIG_DIR 时不干预。
+# `cd packages/shared && bun test …` 这样的脚本——走各自目录的 bunfig.toml 接线）；
+# 测试或跑测试的人自己设了 POLO_AI_CONFIG_DIR 时不干预。
 [test]
 preload = ["./scripts/test-support/isolate-config-dir.ts"]

@@ -1,6 +1,6 @@
 # live-admin：连预发的隔离验收客户端
 
-一条命令起一个隔离的、服务端地址指向预发的 polo 客户端，并能用验收账号登录。隔离约定、账号格式与已知副作用见 `.agents/skills/polo-acceptance-facts/SKILL.md`（仓库根 `AGENTS.md` 有入口行）。
+一条命令起一个隔离的、服务端地址指向预发的 polo 客户端，并能用验收账号登录。隔离约定、账号格式与已知副作用见 `.agents/skills/polo-ai-client-acceptance-facts/SKILL.md`（仓库根 `AGENTS.md` 有入口行）。
 
 ## 用法
 

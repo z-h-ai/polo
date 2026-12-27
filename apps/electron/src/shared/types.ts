@@ -438,6 +438,22 @@ export type {
 } from '@polo-ai/shared/admin/types'
 import type { AppDefinition } from './tab-browser-types'
 export type { AdminConsoleTabKind } from './tab-browser-types'
+// POO-561: brain library management RPC wire types (type-only leaf — no zod
+// chain reaches the preload through this file).
+import type {
+  BrainLibraryDeleteRequest,
+  BrainLibraryListRequest,
+  BrainLibraryListResult,
+} from './brain-library-types'
+export type {
+  BrainLibraryAgentSummary,
+  BrainLibraryBuiltinSummary,
+  BrainLibraryDeleteRequest,
+  BrainLibraryDepositSummary,
+  BrainLibraryLayer,
+  BrainLibraryListRequest,
+  BrainLibraryListResult,
+} from './brain-library-types'
 
 /**
  * Audit record for pinning a generate_app canvas app into the tab browser
@@ -1017,6 +1033,13 @@ export interface ElectronAPI {
   // Tab browser app launcher configuration
   getTabBrowserApps(): Promise<AppDefinition[]>
   saveTabBrowserApps(apps: AppDefinition[]): Promise<void>
+
+  // Brain library management (POO-561): the scope is derived Main-side from
+  // the calling window's trusted triple (the renderer never names it); the
+  // summaries carry NO tier/model fields (Plan §3 management-plane rule).
+  // Coded errors: see BrainLibraryDeleteRequest's doc in brain-library-types.
+  brainLibraryList(request?: BrainLibraryListRequest): Promise<BrainLibraryListResult>
+  brainLibraryDelete(request: BrainLibraryDeleteRequest): Promise<void>
 
   // Payment center embedded tab (POO-259): Main resolves the entry from the
   // account+space-scoped payment partition's session cookie (see
@@ -1967,6 +1990,8 @@ export interface ElectronAPI {
 
   // Tool icon mappings
   getToolIconMappings(): Promise<ToolIconMapping[]>
+  /** POO-551: real tool-icons.json path (follows the config dir; resolved backend-side). */
+  getToolIconConfigPath(): Promise<string>
 
   // Theme (app-level default)
   getAppTheme(): Promise<import('@config/theme').ThemeOverrides | null>

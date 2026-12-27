@@ -1,0 +1,5 @@
+# [test] preload：从这个目录起跑的 `bun test`（如 validate:dev 的 test:shared:* 脚本）也要经过
+# 仓库根的测试公共入口，否则会读本机真实的 ~/.polo-ai（POO-549 / POO-551）。
+# 语义与根 bunfig.toml 的 [test] preload 相同；已设 POLO_AI_CONFIG_DIR 时不干预。
+[test]
+preload = ["../../scripts/test-support/isolate-config-dir.ts"]

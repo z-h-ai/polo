@@ -1742,7 +1742,12 @@ ${formattedMessages}
     // rewritten, never treated as the turn's user message, and never diluting
     // the discovery window (which reads only the user's message).
     const invokedSkillsContext = options?.invokedSkillsContext?.trim() || null;
-    const messageParts = [branchSeedContext, transferredSessionContext, discovery, directive, cleanMessage, invokedSkillsContext, skillHints || null].filter(Boolean);
+    // POO-559 卡 D: the brain-library catalog rides as its own TRAILING part
+    // (after the skills context) — never scanned for mentions, never the
+    // turn user message, and empty/absent adds zero bytes so turns without
+    // library entries stay byte-identical.
+    const subAgentCatalog = options?.subAgentCatalog || null;
+    const messageParts = [branchSeedContext, transferredSessionContext, discovery, directive, cleanMessage, invokedSkillsContext, skillHints || null, subAgentCatalog].filter(Boolean);
     const effectiveMessage = messageParts.join('\n\n');
 
     // POO-349 U2b (review item 2): on-demand tool mention preloading may scan

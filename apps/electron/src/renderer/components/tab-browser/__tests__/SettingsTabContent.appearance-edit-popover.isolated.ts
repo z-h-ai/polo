@@ -10,13 +10,16 @@ await i18n.changeLanguage('en')
 
 // electronAPI must exist BEFORE the renderer module graph loads (some modules
 // read it at module scope). Shape-faithful for the slice the appearance page
-// touches; `getHomeDir` resolves so the tool-icons section mounts EditPopover.
+// touches; `getToolIconConfigPath` resolves so the tool-icons section mounts
+// EditPopover (POO-551: the path comes from the backend channel, not
+// getHomeDir — the page no longer asks for the home dir).
 const electronApiCalls: string[] = []
 ;(window as unknown as { electronAPI: Record<string, unknown> }).electronAPI = new Proxy({
   getRuntimeEnvironment: () => 'electron',
   loadPresetThemes: async () => [],
   getAllWorkspaceThemes: async () => ({}) as Record<string, string | undefined>,
   getToolIconMappings: async () => [],
+  getToolIconConfigPath: async () => '/tmp/polo-test-config/tool-icons/tool-icons.json',
   getHomeDir: async () => '/Users/tester',
   readWorkspaceImage: async () => null,
 } as Record<string, unknown>, {
@@ -135,7 +138,8 @@ afterEach(() => {
  * POO-258 (kept for the POO-392 settings tab): the settings tab body mounts
  * its OWN EscapeInterruptProvider — the TabContent subtree does not inherit
  * AppShell's. The appearance page's tool-icons section mounts a real
- * EditPopover once the tool-icons.json path resolves, and EditPopover calls
+ * EditPopover once the tool-icons.json path resolves (POO-551: via the
+ * `getToolIconConfigPath` channel), and EditPopover calls
  * useEscapeInterrupt() during render. Without the self-provided provider that
  * throws straight to the root Sentry boundary — "出了点问题 / 请重启应用" on
  * every open of 外观.
@@ -149,10 +153,11 @@ describe('SettingsTabContent appearance page (POO-258)', () => {
       expect(document.body.textContent).toContain('Tool Icons')
     })
 
-    // …then getHomeDir resolves and the EditPopover trigger mounts. This is
-    // where the unguarded useEscapeInterrupt() threw to the root boundary.
+    // …then getToolIconConfigPath resolves and the EditPopover trigger mounts.
+    // This is where the unguarded useEscapeInterrupt() threw to the root
+    // boundary.
     await waitFor(() => {
-      expect(electronApiCalls).toContain('getHomeDir')
+      expect(electronApiCalls).toContain('getToolIconConfigPath')
     })
     await waitFor(() => {
       const buttons = Array.from(document.querySelectorAll('button'))

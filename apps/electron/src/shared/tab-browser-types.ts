@@ -126,6 +126,18 @@ export const CONNECTOR_APP_ID = 'connector'
 export const CONNECTOR_TAB_ID = CONNECTOR_APP_ID
 
 /**
+ * POO-562 (脑库卡 G): stable singleton id of the brain library tab (「脑库」),
+ * the management plane for the named sub-agent library (built-ins + deposited
+ * entries). Like the connector market, the tab `type` stays `'webapp'`, the
+ * `url` (`polo://brain-library`) is a marker — never a webview location — and
+ * the constant id plus the scope-keyed TabShellProvider make it a per-scope
+ * singleton: re-opening focuses the existing tab. A pure React view (no
+ * guest, no partition); its state lives in the brain-library RPC responses.
+ */
+export const BRAIN_LIBRARY_APP_ID = 'brain-library'
+export const BRAIN_LIBRARY_TAB_ID = BRAIN_LIBRARY_APP_ID
+
+/**
  * POO-259: stable singleton id of the embedded payment center tab
  * (「积分与用量」). The tab `type` stays `'webapp'`; combined with the
  * scope-keyed provider this constant makes the tab a per-scope singleton —
@@ -181,9 +193,25 @@ export const CONNECTOR_APP_DEFINITION: AppDefinition = {
   order: 1,
 }
 
+// POO-562 (脑库卡 G): the third built-in — the sub-agent brain library
+// management plane. Third position after the connector (Plan §3); the same
+// marker-URL discipline as the connector (the url is never a webview
+// location). The persisted zh-Hans name is only a persistence-debugging
+// fallback — localizedTabTitle/localizedAppName resolve `brainLibrary.tabTitle`
+// at render time.
+export const BRAIN_LIBRARY_APP_DEFINITION: AppDefinition = {
+  id: BRAIN_LIBRARY_APP_ID,
+  name: '脑库',
+  url: 'polo://brain-library',
+  type: 'builtin',
+  createdAt: 0,
+  order: 2,
+}
+
 export const BUILTIN_APP_DEFINITIONS: AppDefinition[] = [
   POLO_APP_DEFINITION,
   CONNECTOR_APP_DEFINITION,
+  BRAIN_LIBRARY_APP_DEFINITION,
 ]
 
 export const BUILTIN_APP_IDS = new Set(BUILTIN_APP_DEFINITIONS.map((a) => a.id))
@@ -230,6 +258,20 @@ export const CONNECTOR_TAB: TabInstance = {
   appId: CONNECTOR_APP_ID,
   type: 'webapp',
   title: '连接器',
+}
+
+/**
+ * POO-562 (脑库卡 G): the singleton brain library tab (「脑库」). Like the
+ * connector tab, the stored zh-Hans title is only a persistence-debugging
+ * fallback — localizedTabTitle resolves the title at render time
+ * (`brainLibrary.tabTitle`), so a restored tab displays in the CURRENT
+ * language. It persists (restore keeps it, 随 connector).
+ */
+export const BRAIN_LIBRARY_TAB: TabInstance = {
+  id: BRAIN_LIBRARY_TAB_ID,
+  appId: BRAIN_LIBRARY_APP_ID,
+  type: 'webapp',
+  title: '脑库',
 }
 
 /** Stable tab id for a project tab — re-entering the same project focuses

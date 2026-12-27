@@ -1001,8 +1001,14 @@ export function NavigationProvider({
           personalProjectsUnsupported = false
           // POO-205 C9 (R12): this successful read is a directory authority
           // too — the same reconciliation the home load runs (a failed read
-          // returns [] below and never reconciles).
-          reconcileOpenProjectTabs(store, { visibleProjects: response.projects, workspaceId })
+          // returns [] below and never reconciles). POO-562 S1 (复查): the
+          // read's scope fences the last-active memory check as well.
+          reconcileOpenProjectTabs(store, {
+            visibleProjects: response.projects,
+            workspaceId,
+            accountId,
+            organizationProductSpaceId: activeProductSpaceId,
+          })
           // POO-269 D11/U7a: the wire rows of either contract normalize here —
           // a personal row enters the entry path without an enterprise id and
           // stamped with the committed personal space.
