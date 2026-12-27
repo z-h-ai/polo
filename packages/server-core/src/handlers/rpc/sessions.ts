@@ -981,7 +981,14 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
         return sessionManager.setSessionPlanMode(sessionId, command.value)
       case 'resolvePlanReview':
         // POO-565 U4: accept / revise / discard — the single transition owner
-        // (plan-review.ts via SessionManager.resolvePlanReview).
+        // (plan-review.ts via SessionManager.resolvePlanReview). An empty or
+        // missing revise feedback is rejected BEFORE any state changes: the
+        // revise exit already marks the old plan superseded and starts a turn,
+        // and an empty instruction turn after that would be a half-completed
+        // transition with no user-visible content.
+        if (command.action === 'revise' && !(typeof command.feedback === 'string' && command.feedback.trim())) {
+          throw new Error('Revise feedback must be a non-empty string')
+        }
         return sessionManager.resolvePlanReview(
           sessionId,
           command.action === 'revise'

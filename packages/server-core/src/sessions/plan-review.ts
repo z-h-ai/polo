@@ -191,9 +191,11 @@ export async function resolvePlanReview(
     // message (the turn ran read-only). Derive the record from the awaiting
     // plan message for the action's planPath; keep the early return only when
     // there is genuinely nothing awaiting.
+    // findLast: legacy sessions carry every historical plan message without
+    // planReviewState; the user can only be acting on the LATEST one.
     const awaiting = action.planPath
-      ? managed.messages.find(m => m.role === 'plan' && m.planPath === action.planPath && m.planReviewState === undefined)
-      : managed.messages.find(m => m.role === 'plan' && m.planReviewState === undefined)
+      ? managed.messages.findLast(m => m.role === 'plan' && m.planPath === action.planPath && m.planReviewState === undefined)
+      : managed.messages.findLast(m => m.role === 'plan' && m.planReviewState === undefined)
     if (!awaiting?.planPath) {
       sessionLog.warn(`resolvePlanReview: session ${managed.id} has no pendingPlanReview (action=${action.action})`)
       return
@@ -209,7 +211,7 @@ export async function resolvePlanReview(
 
   // The plan message this resolution targets — the awaiting-review one for
   // the planPath (falls back to the recorded pending entry's message id).
-  const planMessage = managed.messages.find(
+  const planMessage = managed.messages.findLast(
     m => m.role === 'plan' && m.planPath === planPath && m.planReviewState === undefined
   ) ?? managed.messages.find(m => m.id === pending.planMessageId)
 
