@@ -588,6 +588,60 @@ describe('dingtalkHomeDirName', () => {
   })
 })
 
+// ---------------------------------------------------------------------------
+// POO-577 U4-B — the session's OWN authorization signal (the close guard's
+// verdict input). 按 2B：等待逻辑不动，只补信号。钉钉的确认与结算同拍（轮询
+// 确认 → 立即 settle connected），所以外部能观察到的窗口是「等待中一直
+// false、结算后会话已撤」——authorized 真正起作用的路径在处理端关窗判定的
+// 结算兜底（connectors-handler.isolated.ts）。
+// ---------------------------------------------------------------------------
+
+describe('POO-577 U4-B isSessionAuthorized (关窗判定信号)', () => {
+  test('无会话 false；等待中（活会话未授权）false；connected 结算后 false', async () => {
+    const root = makeTempRoot()
+    let session: ReturnType<DingtalkConnectorDriver['startConnect']> | null = null
+    try {
+      const stagedRoot = join(root, 'dws-bin')
+      const cliPath = writeFakeCli(root, `#!/bin/sh
+case "$1 $2" in
+  "auth login")
+    echo '{"verification_url":"https://login.dingtalk.com/device?code=fake"}'
+    exec sleep 30
+    ;;
+  "auth status")
+    if [ -f "$FAKE_AUTH_FILE" ]; then
+      echo '{"authenticated":true}'
+    else
+      echo '{"authenticated":false}'
+    fi
+    ;;
+esac
+`)
+      // The grant lands ~300ms in — the status poll confirms and settles.
+      const flagFile = join(root, 'auth-flag')
+      setTimeout(() => writeFileSync(flagFile, '1'), 300)
+      process.env.FAKE_AUTH_FILE = flagFile
+
+      const driver = new DingtalkConnectorDriver({ resourcesBase: root, cliPathOverride: cliPath, runRootDir: stagedRoot, authPollIntervalMs: 100 })
+      expect(driver.isSessionAuthorized('acc-u4-signal', 'space-u4')).toBe(false)
+      session = driver.startConnect('acc-u4-signal', 'space-u4')
+      // While the session is live and un-authorized, the signal stays false.
+      await new Promise((resolve) => setTimeout(resolve, 150))
+      expect(driver.hasActiveSession('acc-u4-signal', 'space-u4')).toBe(true)
+      expect(driver.isSessionAuthorized('acc-u4-signal', 'space-u4')).toBe(false)
+      // The poll confirms → connected settle (信号与结算同拍).
+      const outcome = await session.done
+      expect(outcome.outcome).toBe('connected')
+      expect(driver.hasActiveSession('acc-u4-signal', 'space-u4')).toBe(false)
+      expect(driver.isSessionAuthorized('acc-u4-signal', 'space-u4')).toBe(false)
+    } finally {
+      session?.cancel()
+      delete process.env.FAKE_AUTH_FILE
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
 // Silence the unused-constant lint: the poll cadence export is part of the
 // driver's public contract; assert it stays at the documented 2.5s.
 describe('poll cadence contract', () => {

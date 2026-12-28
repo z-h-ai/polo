@@ -7,16 +7,19 @@
  * `~/.polo-ai/connectors/feishu-home/<instanceKey>/`, so a Polo connection can never
  * read or overwrite a user-installed CLI's login (and two spaces never share tokens).
  *
- * Connect flow (spec §5.1/§5.2):
+ * Connect flow (spec §5.1/§5.2, POO-577 U4-E):
  *   1. `config init --new` runs in the background; the verification URL is lifted
  *      off its stdout and handed to the caller (the system browser opens it).
  *   2. `auth status --json` is polled every 2.5s until it reports authorized —
  *      the browser window closing does NOT affect the polling.
  *   3. Outcomes are enumerated: 'connected' | 'cancelled' (user) | 'failed'
- *      (cli_exit / cli_error / spawn_failed / timeout). Cancellation and the
- *      45-minute hard deadline both end with the CLI child killed and the
- *      instance back to「未连接」— the handler owns the row/push updates and
- *      the diag analytics (start/finish/duration).
+ *      (cli_exit / cli_error / spawn_failed / messaging_unavailable). There is
+ *      NO session deadline: the wait lives as long as the auth window is open;
+ *      system steps classify per the 错误分类表 (immediate fail / unlimited
+ *      backoff retry / 5-consecutive cap) and a lapsed official flow re-issues
+ *      its login page automatically. Cancellation ends with the CLI child
+ *      killed and the instance back to「未连接」— the handler owns the row/push
+ *      updates and the diag analytics (start/finish/duration).
  *
  * The CLI subprocess is the ONLY state carrier: there is no daemon to leak.
  * Every entry point kills its child on exit, and disconnect removes the whole
@@ -39,6 +42,7 @@ import {
   FeishuMessageConsumer,
   NETWORK_EXIT_TAIL_RE,
   classifyPreflight,
+  parseEnvelopeLoose,
   parseEventStatusConsumers,
   probeChannelAuthorization,
   type FeishuChannelContext,
@@ -50,8 +54,20 @@ import {
 const CLI_RUN_TIMEOUT_MS = 60_000
 /** Spec §5.2: poll authorization status every 2–3 seconds. */
 export const AUTH_POLL_INTERVAL_MS = 2_500
-/** Spec §5.1: the authorization session dies 45 minutes after it started. */
-export const CONNECT_HARD_DEADLINE_MS = 45 * 60 * 1_000
+/**
+ * POO-577 U4-E: the 45-minute hard deadline is GONE — the connect waits as
+ * long as the auth window is open (the only exit is the user's cancel, the
+ * close-guard verdict, or a classified permanent failure). What remains of
+ * the old deadline discipline is the ERROR CLASSIFICATION backoff:
+ */
+/** System-step retry backoff: 1s after the first failure, doubling, 30s cap. */
+export const CONNECT_RETRY_BACKOFF_INITIAL_MS = 1_000
+export const CONNECT_RETRY_BACKOFF_MAX_MS = 30_000
+/**
+ * Unclassifiable / resource-starved step failures fail the connect after
+ * this many CONSECUTIVE rounds (错误分类表: 本机资源临时不足 / 无法判定).
+ */
+export const CONNECT_STEP_MAX_CONSECUTIVE_FAILURES = 5
 /**
  * POO-576 U3 (FROOT-07): the readiness wait declares the tool BROKEN after
  * this many CONSECUTIVE rounds whose exit was non-revoked and non-network —
@@ -146,6 +162,12 @@ export interface FeishuConnectSession {
   done: Promise<FeishuConnectOutcome>
   /** Idempotent; resolves the done promise with 'cancelled'. */
   cancel(): void
+  /**
+   * POO-577 U4-E: true once the terminal outcome is settled. Read-only view
+   * of the impl's state — the wait-strategy tests (and any future watcher)
+   * check "still waiting" without awaiting the done promise.
+   */
+  readonly finished: boolean
 }
 
 export interface FeishuSearchHit {
@@ -177,9 +199,9 @@ export interface FeishuDriverOptions {
   authPollIntervalMs?: number
   /**
    * P2-2（审查修复轮）: the message stage's READINESS wait deadline
-   * (`event status` active consumers ≥ 1), separate from the 45-minute
-   * session deadline so a never-ready consumer fails in minutes, not
-   * three quarters of an hour. Default 60s.
+   * (`event status` active consumers ≥ 1) — a never-ready consumer fails in
+   * minutes, not three quarters of an hour. Default 60s. (The session-level
+   * 45-minute deadline is gone since POO-577 U4-E.)
    */
   messageReadinessTimeoutMs?: number
   /**
@@ -191,6 +213,12 @@ export interface FeishuDriverOptions {
    */
   larkCliHomeCheck?: boolean
   now?: () => number
+  /**
+   * POO-577 U4-E: the login-round retry backoff's initial delay (production
+   * 1s, doubling, 30s cap). Tests shrink it so multi-round failure paths
+   * stay fast; the cap math itself is unchanged.
+   */
+  retryBackoffInitialMs?: number
 }
 
 const PLATFORM_KEY = `${process.platform}-${process.arch}`
@@ -227,6 +255,90 @@ export function feishuHomeDirName(instanceKey: string): string {
   const encoded = encodeURIComponent(instanceKey)
   if (encoded.length <= 200 && !encoded.includes('/')) return encoded
   return `h-${Buffer.from(instanceKey, 'utf-8').toString('base64url').slice(0, 43)}`
+}
+
+// ---------------------------------------------------------------------------
+// POO-577 U4-E — the system-step error classification (错误分类表)
+// ---------------------------------------------------------------------------
+
+/**
+ * The class of ONE failed system step (a spawn, a CLI exit) inside the
+ * connect flow. Drives the verdict: immediate failure vs backoff-retry vs
+ * bounded retry.
+ * - `tool_broken`  工具缺失或损坏 (spawn ENOENT/ENOEXEC, 版本自检失败) → fail now.
+ * - `access`       权限与磁盘 (EACCES/EPERM/ENOSPC/EROFS) → fail now.
+ * - `auth_invalid` 身份或授权无效 (the tool's explicit receipt) → fail now.
+ * - `network`      网络与服务 → backoff retry, unlimited, until cancel.
+ * - `transient_resource` 本机资源临时不足 (EAGAIN/EMFILE/ENFILE) → retry ≤5.
+ * - `indeterminate` 无法判定 (non-zero exit, no recognizable receipt) → retry ≤5.
+ */
+export type FeishuStepErrorClass =
+  | 'tool_broken'
+  | 'access'
+  | 'auth_invalid'
+  | 'network'
+  | 'transient_resource'
+  | 'indeterminate'
+
+/** Detail bucket per class (U4-D mapping): broken tool/资源不足/无法判定 → tool_error; explicit invalid-auth receipt → not_confirmed. */
+export function feishuStepClassToDetail(stepClass: FeishuStepErrorClass): ConnectorFailureDetail {
+  return stepClass === 'auth_invalid' ? 'not_confirmed' : 'tool_error'
+}
+
+/** The spawn errno families, classified (错误分类表 rows 1/2/5). */
+const STEP_ERRNO_CLASSES: Record<string, FeishuStepErrorClass> = {
+  ENOENT: 'tool_broken',
+  ENOEXEC: 'tool_broken',
+  EACCES: 'access',
+  EPERM: 'access',
+  ENOSPC: 'access',
+  EROFS: 'access',
+  EAGAIN: 'transient_resource',
+  EMFILE: 'transient_resource',
+  ENFILE: 'transient_resource',
+}
+
+/**
+ * The tool's explicit "identity or authorization invalid" receipt (错误分类表
+ * row 3): an `ok:false` envelope whose error.type names auth/token/permission
+ * — the same vocabulary the message channel's exit classifier pins, parsed by
+ * the SAME loose envelope reader (复审 10: 一处事实一个识别器). The bare
+ * exit-3 shortcut is deliberately NOT used here: the real CLI exits 3 for
+ * config-state answers (not_configured) too, so only an explicit receipt
+ * counts as 身份或授权无效.
+ */
+function isExplicitAuthInvalidReceipt(output: string): boolean {
+  const envelope = parseEnvelopeLoose(output)
+  if (!envelope || envelope.ok !== false) return false
+  const type = typeof envelope.error?.type === 'string' ? envelope.error.type : ''
+  return /auth|token|revok|unauthor|permission/i.test(type)
+}
+
+/**
+ * Local-resource-exhaustion signatures a CLI may print (the EAGAIN family —
+ * fork/file-table limits surface as these strings in tool output).
+ */
+const RESOURCE_OUTPUT_RE = /\bEAGAIN\b|\bEMFILE\b|\bENFILE\b|resource temporarily unavailable|too many open files/i
+
+/**
+ * Classify one failed system step. Spawn errnos win (they are the machine's
+ * own words), then the network tail signature (the shared NETWORK_EXIT_TAIL_RE
+ * — one recognizer for every network class verdict), then the printed
+ * resource-exhaustion signatures, then the explicit auth-invalid receipt,
+ * and everything else is `indeterminate`.
+ */
+export function classifyFeishuStepError(input: {
+  spawnErrorCode?: string | null
+  exitCode?: number | null
+  output?: string
+}): FeishuStepErrorClass {
+  const errnoClass = input.spawnErrorCode ? STEP_ERRNO_CLASSES[input.spawnErrorCode] : undefined
+  if (errnoClass) return errnoClass
+  const output = input.output ?? ''
+  if (NETWORK_EXIT_TAIL_RE.test(output)) return 'network'
+  if (RESOURCE_OUTPUT_RE.test(output)) return 'transient_resource'
+  if (isExplicitAuthInvalidReceipt(output)) return 'auth_invalid'
+  return 'indeterminate'
 }
 
 export class FeishuConnectorDriver {
@@ -320,6 +432,25 @@ export class FeishuConnectorDriver {
   hasActiveSession(accountId: string, productSpaceId: string): boolean {
     const key = connectorInstanceKey(accountId, productSpaceId, 'feishu')
     return this.activeSessions.has(key)
+  }
+
+  /**
+   * POO-577 U4-B: the flow's OWN authorization signal for the close-guard
+   * verdict — the poll loop (or the L2 exchange's clean exit, or the flow's
+   * already-authorized start probe) set it the moment identity became ready.
+   * The Plan's U4 前置实测 forbids an independent `auth status` probe here
+   * (the CLI's config lock starves it during a live flow): this reads ONLY
+   * state the flow itself observed. POO-577 复审 2: gated by the session's
+   * auth-window-needed flag — while the message stage's 补开页 re-check is
+   * still waiting for a grant the signal answers FALSE (identity ready alone
+   * must not end the close-guard verdict; the window is the only thing that
+   * can complete the flow). False when no session is live.
+   */
+  isSessionAuthorized(accountId: string, productSpaceId: string): boolean {
+    const key = connectorInstanceKey(accountId, productSpaceId, 'feishu')
+    const session = this.activeSessions.get(key)
+    if (!session) return false
+    return session.authorized && !session.authWindowNeeded
   }
 
   /**
@@ -564,6 +695,9 @@ export class FeishuConnectorDriver {
       return
     }
     if (userReadyAlready) {
+      // POO-577 U4-B: identity is already ready — the close-guard verdict can
+      // trust it the moment it asks.
+      session.noteAuthorized()
       // POO-513 U5: with the message stage enabled the flow does NOT stop at
       // identity — the messaging half still has to come up before the row
       // may flip green.
@@ -575,16 +709,9 @@ export class FeishuConnectorDriver {
       return
     }
 
-    // 45-minute hard deadline (spec §5.1): kill the CLI, report timeout.
-    const deadline = setTimeout(() => {
-      session.finish({
-        outcome: 'failed',
-        reason: 'timeout',
-        durationMs: (this.options.now?.() ?? Date.now()) - startedAt,
-      })
-    }, CONNECT_HARD_DEADLINE_MS)
-    deadline.unref?.()
-    session.onFinish(() => clearTimeout(deadline))
+    // POO-577 U4-E: the 45-minute hard deadline is gone — the flow waits as
+    // long as the auth window is open; the exits are the user's cancel, the
+    // close-guard verdict (handler-side), or a classified permanent failure.
 
     // verification_url comes off the CLI output (tolerant parser — the
     // acceptance run pins the real envelope; the fake-double tests pin this
@@ -639,24 +766,73 @@ export class FeishuConnectorDriver {
     // user authorizes (or the code expires, ~10 min). The driver therefore
     // runs login rounds: L1 opens the page, L2 waits for the user, and a
     // nonzero L2 (expired/denied) re-issues a FRESH page in the same window
-    // until the deadline. `auth status` flips ready only after L2 stored the
+    // (no cap — the 45-minute deadline is gone, POO-577 U4-E). `auth status`
+    // flips ready only after L2 stored the
     // tokens — which is why a poll-only driver never saw green.
     // ------------------------------------------------------------------
     let loginRounds = 0
-    const runLoginRound = (): void => {
-      if (session.finished || loginRounds >= 4) {
-        // The CLI kept failing before a grant — fail honestly instead of
-        // spinning against a broken binary until the deadline.
-        if (!session.finished) {
-          session.finish({
-            outcome: 'failed',
-            reason: 'cli_exit',
-            message: 'auth login rounds kept failing',
-            durationMs: (this.options.now?.() ?? Date.now()) - startedAt,
-          })
-        }
+    let loginBackoffMs = this.options.retryBackoffInitialMs ?? CONNECT_RETRY_BACKOFF_INITIAL_MS
+    let consecutiveStepFailures = 0
+    // POO-577 复审 10: one scheduled re-issue at a time — the L1 'error' and
+    // 'close' events can both fire for one failed spawn; without this flag
+    // they would chain TWO concurrent round chains.
+    let loginRoundScheduled = false
+    /**
+     * POO-577 U4-E: the next login round after a lapsed page — backoff 1s →
+     * 30s cap (doubling). The session's cancel (or any settle) wakes the
+     * sleep early and the `finished` guard stops the chain.
+     */
+    const scheduleLoginRound = (message: string): void => {
+      console.error(`[feishu-driver] ${message}`)
+      if (session.finished || loginRoundScheduled) return
+      loginRoundScheduled = true
+      const delay = loginBackoffMs
+      loginBackoffMs = Math.min(loginBackoffMs * 2, CONNECT_RETRY_BACKOFF_MAX_MS)
+      console.error(`[feishu-driver] re-issuing the login page in ${delay}ms`)
+      void sleep(session, delay).then(() => {
+        loginRoundScheduled = false
+        if (!session.finished) runLoginRound()
+      })
+    }
+    /**
+     * POO-577 U4-E: ONE classified failed system step (错误分类表). Broken
+     * tool / access / explicit invalid-auth receipt fail the connect NOW
+     * (detail tool_error / tool_error / not_confirmed); network-shaped
+     * failures retry forever (backoff, until the user cancels);
+     * transient-resource and indeterminate failures retry but fail after 5
+     * consecutive rounds.
+     */
+    const stepFailure = (stepClass: FeishuStepErrorClass, message: string): void => {
+      console.error(`[feishu-driver] ${message} (step class: ${stepClass})`)
+      if (session.finished) return
+      const failNow = (): void => {
+        session.finish({
+          outcome: 'failed',
+          reason: 'cli_error',
+          detail: feishuStepClassToDetail(stepClass),
+          message,
+          durationMs: (this.options.now?.() ?? Date.now()) - startedAt,
+        })
+      }
+      if (stepClass === 'tool_broken' || stepClass === 'access' || stepClass === 'auth_invalid') {
+        failNow()
         return
       }
+      if (stepClass === 'transient_resource' || stepClass === 'indeterminate') {
+        consecutiveStepFailures += 1
+        if (consecutiveStepFailures >= CONNECT_STEP_MAX_CONSECUTIVE_FAILURES) {
+          failNow()
+          return
+        }
+      } else {
+        // Network-shaped: retry without a cap; it also breaks the
+        // consecutive-failure streak (FROOT-07 discipline).
+        consecutiveStepFailures = 0
+      }
+      scheduleLoginRound(`${message} — retrying`)
+    }
+    const runLoginRound = (): void => {
+      if (session.finished) return
       loginRounds += 1
       // Each round opens ITS OWN page (create → authorize walks page 1 then
       // page 2; an expired/denied round re-issues a fresh page). This is
@@ -691,10 +867,6 @@ export class FeishuConnectorDriver {
         session.noteVerificationUrl(found)
         fire(found)
       }
-      const failOrRetry = (message: string): void => {
-        console.error(`[feishu-driver] ${message}`)
-        runLoginRound()
-      }
       let roundOut = ''
       let deviceCode: string | null = null
       let exchangeStarted = false
@@ -713,11 +885,31 @@ export class FeishuConnectorDriver {
         // The exchange is THE long-running child of the login stage — it
         // must die with the session (cancel / deadline / quit).
         session.attachStageChild(l2)
-        l2.on('error', () => {})
+        l2.on('error', (error) => {
+          // POO-577 U4-E: a spawn-level failure (ENOENT/EACCES/…) is a
+          // classified system step, not an official-flow lapse.
+          if (session.finished) return
+          stepFailure(
+            classifyFeishuStepError({ spawnErrorCode: (error as NodeJS.ErrnoException).code ?? null }),
+            `device-code exchange spawn error: ${error.message}`,
+          )
+        })
         l2.on('close', (code) => {
           if (session.finished) return
-          if (code === 0) return // tokens stored — the poll flips green
-          failOrRetry(`device-code exchange exited ${code ?? 'signal ' + String(l2.signalCode)} — re-issuing a fresh login page`)
+          if (code === 0) {
+            // Tokens stored — the flow's OWN authorization signal for the
+            // close-guard verdict; the poll confirms right after.
+            // POO-577 复审 10: a SUCCESSFUL round resets the backoff ladder
+            // (the next lapse starts at 1s again, not wherever it drifted).
+            loginBackoffMs = this.options.retryBackoffInitialMs ?? CONNECT_RETRY_BACKOFF_INITIAL_MS
+            consecutiveStepFailures = 0
+            session.noteAuthorized()
+            return
+          }
+          // POO-577 U4-E-3: official-flow lapse — the exchange WAITS for the
+          // user's grant and ends nonzero when the code expires. Re-issue a
+          // fresh page automatically (backoff), no failure toast, no cap.
+          scheduleLoginRound(`device-code exchange exited ${code ?? 'signal ' + String(l2.signalCode)} — re-issuing a fresh login page`)
         })
       }
       let l1: ChildProcess
@@ -730,7 +922,14 @@ export class FeishuConnectorDriver {
         return
       }
       session.attachTransientChild(l1)
-      l1.on('error', () => {})
+      l1.on('error', (error) => {
+        // POO-577 U4-E: a spawn-level failure is a classified system step.
+        if (session.finished) return
+        stepFailure(
+          classifyFeishuStepError({ spawnErrorCode: (error as NodeJS.ErrnoException).code ?? null }),
+          `auth login spawn error: ${error.message}`,
+        )
+      })
       const admitRoundChunk = (raw: string): void => {
         if (session.finished) return
         roundOut += raw
@@ -751,7 +950,33 @@ export class FeishuConnectorDriver {
       l1.on('close', (code) => {
         if (session.finished) return
         if (code !== 0) {
-          failOrRetry(`auth login --no-wait exited ${code ?? 'unknown'} — re-issuing a fresh login page`)
+          // POO-577 U4-E: classify the failed system step (错误分类表) —
+          // network lapses retry without a cap (backoff), an explicit
+          // invalid-auth receipt fails now (not_confirmed), tool/permission
+          // problems fail now, and anything unrecognizable retries up to 5
+          // consecutive rounds before failing with the tool bucket.
+          const stepClass = classifyFeishuStepError({ exitCode: code, output: roundOut })
+          // POO-577 二轮 4②: the network signature wins FIRST (the exit
+          // classifier's own order — an offline machine's exit 3 is an
+          // offline spell, not a revoked identity; same shape as
+          // classifyConsumerExit).
+          if (stepClass === 'network') {
+            stepFailure(stepClass, `auth login --no-wait exited ${code ?? 'unknown'} (network)`)
+            return
+          }
+          // POO-577 复审 7: exit 3 from `auth login --no-wait` is the tool's
+          // explicit refusal (the login stage never answers not_configured —
+          // that shape belongs to `auth status`) — 身份或授权无效, fail NOW
+          // with not_confirmed instead of burning 5 re-issue rounds on an
+          // unparseable receipt. The exit code rides the message.
+          if (code === 3) {
+            stepFailure('auth_invalid', 'auth login --no-wait exited 3 (the tool refused the login — identity or authorization invalid)')
+            return
+          }
+          stepFailure(
+            stepClass,
+            `auth login --no-wait exited ${code ?? 'unknown'}`,
+          )
           return
         }
         // L1 printed and exited; run the exchange for the user's grant.
@@ -764,6 +989,12 @@ export class FeishuConnectorDriver {
       // lifecycle (L1 exits at once, L2 blocks for the user's grant).
       runLoginRound()
     } else {
+      // POO-577 二轮 1（撤回复审 6 的建应用重试）: a network-shaped init exit
+      // fails IMMEDIATELY with the network bucket — the retry variant read
+      // the ever-growing stage buffers (one network word ⇒ retry forever),
+      // re-ran the create stage without a state probe (duplicate apps), and
+      // dropped the fresh page URL (the user stayed on a dead page). The
+      // toast says 网络不稳定 with 再试一次 — the user retries instead.
       let child: ChildProcess
       try {
         child = spawn(cliPath, ['config', 'init', '--new'], {
@@ -786,9 +1017,15 @@ export class FeishuConnectorDriver {
 
       child.on('error', (error) => {
         if (session.finished) return
+        // POO-577 U4-E: the create-stage spawn failure is a classified
+        // system step (工具缺失/权限/…) — the detail bucket follows it.
+        const stepClass = classifyFeishuStepError({
+          spawnErrorCode: (error as NodeJS.ErrnoException).code ?? null,
+        })
         session.finish({
           outcome: 'failed',
           reason: 'spawn_failed',
+          detail: feishuStepClassToDetail(stepClass),
           message: error instanceof Error ? error.message : String(error),
           durationMs: (this.options.now?.() ?? Date.now()) - startedAt,
         })
@@ -797,6 +1034,19 @@ export class FeishuConnectorDriver {
       child.on('close', (code) => {
         if (session.finished) return
         if (code !== 0) {
+          // POO-577 二轮 1: a network-shaped init exit fails NOW with the
+          // network bucket (no create-stage retry — the exit code stays in
+          // the message for the diag).
+          if (NETWORK_EXIT_TAIL_RE.test(`${stdoutBuffer}\n${stderrBuffer}`)) {
+            session.finish({
+              outcome: 'failed',
+              reason: 'cli_exit',
+              detail: 'network',
+              message: `config init exited ${code ?? 'unknown'} (network)`,
+              durationMs: (this.options.now?.() ?? Date.now()) - startedAt,
+            })
+            return
+          }
           // 看状态不看退出码: the real CLI may end the init stage WITHOUT a
           // clean exit 0 after the app was actually created (a nonzero
           // completion code, or the process getting SIGTERM'd by an app
@@ -845,7 +1095,8 @@ export class FeishuConnectorDriver {
       })
     }
 
-    // Poll authorization status until connected / cancelled / deadline.
+    // Poll authorization status until connected / cancelled (no deadline —
+    // POO-577 U4-E: the wait lives as long as the auth window is open).
     while (!session.finished) {
       // Ordering-proof URL pickup: if the poll result landed before the
       // stdout 'data' event, the buffered stream still yields the URL.
@@ -853,6 +1104,9 @@ export class FeishuConnectorDriver {
       const authorized = await this.pollAuthorizedSafe(session, accountId, productSpaceId, home)
       if (session.finished) break
       if (authorized) {
+        // POO-577 U4-B: the flow's own authorization signal — sticky for the
+        // close-guard verdict.
+        session.noteAuthorized()
         // POO-513 U5: identity ready. With the message stage enabled the
         // flow continues into the messaging half; without it, byte-identical
         // legacy behavior.
@@ -876,11 +1130,14 @@ export class FeishuConnectorDriver {
    * caller opted in via hooks.onChannelState:
    *   1. dry-run preflight — ok → proceed; missing permission (+ official
    *      link) → open the 补开页 via onVerificationUrl and re-check every
-   *      2.5s until it flips (bounded by the connect hard deadline);
+   *      2.5s until it flips (NO deadline — POO-577 U4-E: the user may
+   *      confirm any time while the window is open; the session's cancel is
+   *      the exit);
    *      anything else → messaging_unavailable (the home burns handler-side
    *      like any other failure);
    *   2. spawn the event consumer (stdin stays open) and wait for readiness
-   *      (`event status` active consumers ≥ 1);
+   *      (`event status` active consumers ≥ 1, bounded by its own short
+   *      readiness deadline — P2-2);
    *   3. resolve the owner identity from `auth status` and finish connected
    *      with owner + channel.
    * Cancel-safe throughout: session.finish kills the transient CLI children
@@ -894,8 +1151,6 @@ export class FeishuConnectorDriver {
     hooks: FeishuConnectHooks,
     flowStartedAt: number,
   ): Promise<void> {
-    const startedAt = this.options.now?.() ?? Date.now()
-    const deadlineAt = startedAt + CONNECT_HARD_DEADLINE_MS
     const onChannelState = hooks.onChannelState
     if (!onChannelState) return
     onChannelState('starting')
@@ -984,29 +1239,49 @@ export class FeishuConnectorDriver {
     // start) — a human 补开 grant that takes longer than the readiness
     // budget must not consume the readiness window before it even opens.
     const readinessTimeoutMs = this.options.messageReadinessTimeoutMs ?? 60_000
+    // POO-577 复审 6: network-shaped step failures inside the message stage
+    // ride the same error-classification backoff as the login rounds.
+    let preflightBackoffMs = this.options.retryBackoffInitialMs ?? CONNECT_RETRY_BACKOFF_INITIAL_MS
 
     // ---- 1. dry-run preflight (with the 补开页 re-check loop) ----
     for (;;) {
       if (session.finished) return
-      if ((this.options.now?.() ?? Date.now()) > deadlineAt) {
-        await failMessaging('messaging preflight never came back within the deadline')
-        return
-      }
       const probe = await this.runCliIn(home, ['event', 'consume', 'im.message.receive_v1', '--as', 'bot', '--dry-run'], session)
       if (session.finished) return
-      const verdict: PreflightVerdict = classifyPreflight(probe.ok, `${probe.stdout}\n${probe.stderr}`)
-      if (verdict.kind === 'ok') break
+      const probeOutput = `${probe.stdout}\n${probe.stderr}`
+      const verdict: PreflightVerdict = classifyPreflight(probe.ok, probeOutput)
+      if (verdict.kind === 'ok') {
+        // POO-577 复审 2: identity + permission are local now — the window
+        // no longer matters to THIS flow (the close-guard may trust the
+        // authorization signal again).
+        session.noteAuthWindowNotNeeded()
+        break
+      }
       if (verdict.kind === 'missing_permission') {
-        // P2-2（审查修复轮）: 缺权限且带有白名单链接 → open the 补开页 and
-        // keep re-checking. WITHOUT an official link there is nothing the
-        // user can complete — fail fast instead of re-dry-running until the
-        // 45-minute deadline.
+        // POO-577 U4-E: 缺权限且带有白名单链接 → open the 补开页 and keep
+        // re-checking with NO deadline — the user may confirm any time while
+        // the window is open; the session's cancel is the exit. POO-577
+        // 二轮 3: ONLY this branch gates the authorization signal off — a
+        // close while the 补开页 waits IS a user cancel; a close during the
+        // preflight's own network backoff (below) still reads as authorized.
+        session.noteAuthWindowNeeded()
+        // WITHOUT an official link there is nothing the user can complete —
+        // fail fast.
         if (!verdict.url) {
           await failMessaging('messaging preflight needs a grant but no official link was offered')
           return
         }
         openGrantPage(verdict.url)
         await sleep(session, this.options.authPollIntervalMs ?? AUTH_POLL_INTERVAL_MS)
+        continue
+      }
+      // POO-577 复审 6: a network-shaped preflight failure is NOT a dead
+      // preflight — back off and re-run (错误分类表 网络与服务: 不限次数，直到取消).
+      if (NETWORK_EXIT_TAIL_RE.test(probeOutput)) {
+        const delay = preflightBackoffMs
+        preflightBackoffMs = Math.min(preflightBackoffMs * 2, CONNECT_RETRY_BACKOFF_MAX_MS)
+        console.error(`[feishu-driver] messaging preflight failed with a network signature (${verdict.message ?? 'network'}); retrying in ${delay}ms`)
+        await sleep(session, delay)
         continue
       }
       await failMessaging(`messaging preflight failed: ${verdict.message}`)
@@ -1016,7 +1291,9 @@ export class FeishuConnectorDriver {
 
     // ---- 2. consumer + readiness ----
     const readinessStartedAt = this.options.now?.() ?? Date.now()
-    const readinessDeadlineAt = readinessStartedAt + readinessTimeoutMs
+    // POO-577 复审 6: re-armable — a network-shaped exit at the deadline
+    // extends the window instead of failing (see the loop below).
+    let readinessDeadlineAt = readinessStartedAt + readinessTimeoutMs
     consumer.start()
 
     // ---- 3. owner identity ----
@@ -1036,6 +1313,25 @@ export class FeishuConnectorDriver {
     for (;;) {
       if (session.finished) return
       if ((this.options.now?.() ?? Date.now()) > readinessDeadlineAt) {
+        // POO-577 复审 6: a deadline reached while the consumer just died a
+        // NETWORK-shaped death is an offline spell, not a broken tool — back
+        // off and re-arm the window (错误分类表: 网络类不限次数，直到取消).
+        // POO-577 二轮 2: the re-arm requires the consumer to be DOWN with a
+        // PENDING restart right now — `lastExit` survives restarts, so a
+        // merely alive-but-not-ready consumer (one old network exit in its
+        // history) must NOT re-arm forever; it fails on the deadline like
+        // any other never-ready case (same guard shape as the
+        // notReadyExitRounds counter below).
+        const deadlineExit = consumer.lastExit
+        if (!consumer.running && !consumer.restartPending && deadlineExit && NETWORK_EXIT_TAIL_RE.test(deadlineExit.tail)) {
+          const delay = Math.min(preflightBackoffMs, CONNECT_RETRY_BACKOFF_MAX_MS)
+          preflightBackoffMs = Math.min(preflightBackoffMs * 2, CONNECT_RETRY_BACKOFF_MAX_MS)
+          console.error(`[feishu-driver] readiness deadline hit on a network-shaped exit; re-arming the readiness window in ${delay}ms`)
+          await sleep(session, delay)
+          if (session.finished) return
+          readinessDeadlineAt = (this.options.now?.() ?? Date.now()) + readinessTimeoutMs
+          continue
+        }
         await failMessaging('messaging consumer never reached readiness within the deadline')
         return
       }
@@ -1252,6 +1548,43 @@ class FeishuConnectSessionImpl {
 
   get lastVerificationUrl(): string | null {
     return this._lastVerificationUrl
+  }
+
+  /**
+   * POO-577 U4-B: the flow's own authorization observation (see
+   * FeishuConnectorDriver.isSessionAuthorized). Sticky — once the flow has
+   * seen an authorized state it can only be undone by the session ending.
+   */
+  private _authorized = false
+
+  get authorized(): boolean {
+    return this._authorized
+  }
+
+  noteAuthorized(): void {
+    this._authorized = true
+  }
+
+  /**
+   * POO-577 复审 2, narrowed by 二轮 3: whether the auth window is still
+   * needed to complete THIS flow. Defaults FALSE — the identity wait's own
+   * signal (poll / L2 exit) is trustworthy, and so is a close during the
+   * preflight's own network backoff (the grant already happened). Only the
+   * 补开页 re-check (missing_permission) flips it TRUE — a close there is a
+   * real user cancel; the preflight's `ok` clears it again.
+   */
+  private _authWindowNeeded = false
+
+  get authWindowNeeded(): boolean {
+    return this._authWindowNeeded
+  }
+
+  noteAuthWindowNeeded(): void {
+    this._authWindowNeeded = true
+  }
+
+  noteAuthWindowNotNeeded(): void {
+    this._authWindowNeeded = false
   }
 
   /** Register the connect-flow child (the one that MUST die with the session). */

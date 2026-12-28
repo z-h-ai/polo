@@ -1034,7 +1034,6 @@
   "connector.fail.generic": "Die Verbindung wurde nicht abgeschlossen. Bitte später erneut versuchen.",
   "connector.fail.retry": "Erneut versuchen",
   "connector.fail.spawnFailed": "Das Verbindungsprogramm ließ sich nicht starten. Bitte später erneut versuchen.",
-  "connector.fail.userCancelled": "Verbindung abgebrochen.",
   "connector.feishu.authorizeOpening": "Die Feishu-Autorisierungsseite wird geöffnet — im Polo-Fenster scannen und bestätigen.",
   "connector.feishu.connectFailed": "Die Verbindung zu Feishu wurde nicht abgeschlossen. Bitte versuche es später erneut.",
   "connector.feishu.fail.messagingUnavailable": "Die Messaging-Berechtigung für Feishu konnte nicht erteilt werden, deshalb wurde die Verbindung nicht abgeschlossen. Du kannst die Verbindung erneut herstellen.",

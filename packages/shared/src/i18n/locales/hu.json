@@ -1034,7 +1034,6 @@
   "connector.fail.generic": "A csatlakozás nem fejeződött be. Próbálja újra később.",
   "connector.fail.retry": "Próbálja újra",
   "connector.fail.spawnFailed": "A csatlakozási programot nem lehetett elindítani. Próbálja újra később.",
-  "connector.fail.userCancelled": "A csatlakozás megszakítva.",
   "connector.feishu.authorizeOpening": "Megnyílik a Feishu hitelesítési oldal — szkennelj és erősítsd meg a Polo ablakában.",
   "connector.feishu.connectFailed": "A Feishu-kapcsolat nem fejeződött be. Kérjük, próbálja újra később.",
   "connector.feishu.fail.messagingUnavailable": "A Feishu üzenetengedélyét nem sikerült engedélyezni, ezért a kapcsolat nem fejeződött be. Újra csatlakozhatsz.",

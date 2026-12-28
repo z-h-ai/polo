@@ -1046,7 +1046,6 @@
   "connector.fail.generic": "Połączenie nie zostało ukończone. Spróbuj ponownie później.",
   "connector.fail.retry": "Spróbuj ponownie",
   "connector.fail.spawnFailed": "Nie udało się uruchomić programu łączącego. Spróbuj ponownie później.",
-  "connector.fail.userCancelled": "Połączenie anulowane.",
   "connector.feishu.authorizeOpening": "Otwieram stronę autoryzacji Feishu — zeskanuj i potwierdź w oknie Polo.",
   "connector.feishu.connectFailed": "Połączenie z Feishu nie zostało ukończone. Spróbuj ponownie później.",
   "connector.feishu.fail.messagingUnavailable": "Nie udało się włączyć uprawnienia do wiadomości w Feishu, więc połączenie nie zostało ukończone. Możesz połączyć ponownie.",

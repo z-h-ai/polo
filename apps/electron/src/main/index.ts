@@ -2270,12 +2270,20 @@ app.on('before-quit', (event) => {
   disposeWarmPiSubprocess()
   // POO-486 P2: cancel every live connector connect session (Feishu/DingTalk
   // device-code children, folder probes, WeCom sockets) on EVERY quit path —
-  // synchronous and best-effort; a quit mid-flow must not leave a CLI child
-  // or a probe running behind the dying app. Stale 'connecting' rows are
-  // zeroed by the boot sweep on the next launch.
-  cancelAllConnectorSessions()
+  // the sessions cancel synchronously; the returned promise covers the
+  // channel stops (bounded at 3s) and is awaited in the quit cleanup chain
+  // below (POO-577 复审 9). Stale 'connecting' rows are zeroed by the boot
+  // sweep on the next launch.
+  const connectorCancelWork = cancelAllConnectorSessions()
+  // POO-577 U4-F: quit must never leave an auth window behind — destroy
+  // every connector auth window (guarded ones included; destroy bypasses
+  // the close guard by design).
+  windowManager?.closeAllConnectorAuthWindows()
   const mustStopLocalApps = hasLocalAppRuntimeManager()
   if (!sessionManager && !mustStopLocalApps) {
+    // No cleanup chain runs on this path — fire-and-forget (best-effort,
+    // same posture as before the async turn).
+    void connectorCancelWork
     windowManager?.setAppQuitting(true)
     return
   }
@@ -2283,6 +2291,13 @@ app.on('before-quit', (event) => {
   const attempt = beforeQuitCleanup.begin(event, async () => {
     // Ensure Cmd+Q/app quit bypasses layered window close interception (Cmd+W behavior).
     windowManager?.setAppQuitting(true)
+
+    // POO-577 复审 9: the quit-path connector stop is AWAITED — the fast
+    // stop (stdin → SIGTERM → 1s → SIGKILL, no `event stop` one-shots) and
+    // the temp-entry disposal finish (bounded at 3s inside) before the quit
+    // proceeds, instead of racing a dying process. 二轮 4⑤: a rejection
+    // here must never break the quit chain.
+    await connectorCancelWork.catch(() => {})
 
     // POO-469: snapshot the sessions still processing at quit time — at the
     // VERY TOP of the chain, BEFORE any runtime teardown runs. Acceptance fix

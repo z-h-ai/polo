@@ -130,6 +130,30 @@ export class WindowManager {
    * behavior), and the user's own browser profile is never touched.
    */
   private connectorAuthWindows = new Map<string, BrowserWindow>()
+  /**
+   * POO-577 U4: the optional close interceptor per connector auth window
+   * (feishu/dingtalk/wecom). When set, a user/page `close` request on the
+   * window is first ASKED: a guard answering `true | 'blocked'` takes the
+   * close over (preventDefault + hide — the window vanishes at once, the
+   * connect verdict stays with the connect flow), a guard answering `false`
+   * (or a throwing guard — fail-open, the user wins) lets the window close
+   * exactly as before. Guards never fire on destroy() (the settle/quit
+   * paths) — only on genuine close requests.
+   *
+   * POO-577 复审 3: each registration carries a TOKEN — disarming and the
+   * settle-path cleanup only take effect when the registered guard is STILL
+   * the caller's own. A residual session whose settle runs late must never
+   * tear down a NEW session's guard/window.
+   */
+  private connectorAuthCloseGuards = new Map<string, { guard: () => boolean | 'blocked'; token: object }>()
+  /**
+   * POO-577 二轮 4⑥: connectors whose window was hidden BY THE CLOSE GUARD
+   * while the page was still loading — the pending `ready-to-show` must not
+   * resurrect the window the flow just hid (the verdict owns the visibility
+   * until the settle, or the user/focus asks for it back). Cleared by any
+   * deliberate show (focus / re-open) and by every teardown.
+   */
+  private connectorAuthGuardHidden = new Set<string>()
   private windows: Map<number, ManagedWindow> = new Map()  // webContents.id → ManagedWindow
   private focusedModeWindows: Set<number> = new Set()  // webContents.id of windows in focused mode
   private pendingCloseTimeouts: Map<number, NodeJS.Timeout> = new Map()  // Fallback timeouts for window close
@@ -386,6 +410,7 @@ export class WindowManager {
     if (existing && !existing.isDestroyed()) {
       void existing.loadURL(url)
       if (existing.isMinimized()) existing.restore()
+      this.connectorAuthGuardHidden.delete(connectorId)
       existing.show()
       existing.focus()
       return
@@ -432,19 +457,151 @@ export class WindowManager {
     win.on('closed', () => {
       if (this.connectorAuthWindows.get(connectorId) === win) this.connectorAuthWindows.delete(connectorId)
     })
-    win.once('ready-to-show', () => win.show())
+    // POO-577 U4: a close REQUEST may be taken over by the connect flow's
+    // guard (close-guard verdict: hide now, decide within the flow's own
+    // window). destroy() bypasses this handler by design — the settle and
+    // quit paths always win.
+    win.on('close', (event) => {
+      const registration = this.connectorAuthCloseGuards.get(connectorId)
+      if (!registration) return
+      let verdict: boolean | 'blocked' = false
+      try {
+        verdict = registration.guard()
+      } catch {
+        // A broken guard must never trap the user's window — fail open.
+        verdict = false
+      }
+      if (verdict === true || verdict === 'blocked') {
+        event.preventDefault()
+        // 二轮 4⑥: remember the guard hide — the page's pending
+        // ready-to-show must not resurrect the window (the verdict loop's
+        // visibility check decides from here).
+        this.connectorAuthGuardHidden.add(connectorId)
+        win.hide()
+      }
+    })
+    // POO-577 U4 (CFLOW-01): the FIRST show fronts the window — show +
+    // focus + moveTop, once. No always-on-top residency (interface decision
+    // 2026-12-28): later windows the user raises keep their natural stacking.
+    win.once('ready-to-show', () => {
+      // 二轮 4⑥: a window the guard just hid (the page self-closed before
+      // its first paint) stays hidden — the verdict loop owns the visibility.
+      if (this.connectorAuthGuardHidden.has(connectorId)) return
+      win.show()
+      win.focus()
+      win.moveTop()
+    })
     this.connectorAuthWindows.set(connectorId, win)
     void win.loadURL(url)
   }
 
   /**
+   * POO-577 U4 (CFLOW-08): bring the connector's auth window to the front
+   * WITHOUT reloading it — the「重新打开授权页」click while a connect flow is
+   * live must never navigate the page (a mid-flow reload can drop a half
+   * shown QR / device code). Also un-hides a window hidden by the close
+   * guard's verdict wait. False when no live window exists (the caller may
+   * then re-open one from the known URL).
+   */
+  focusConnectorAuthWindow(connectorId: 'feishu' | 'dingtalk' | 'wecom' | 'guide'): boolean {
+    const win = this.connectorAuthWindows.get(connectorId)
+    if (!win || win.isDestroyed()) return false
+    if (win.isMinimized()) win.restore()
+    this.connectorAuthGuardHidden.delete(connectorId)
+    win.show()
+    win.focus()
+    win.moveTop()
+    return true
+  }
+
+  /**
+   * POO-577 U4: register the close interceptor for the connector's auth
+   * window; returns the ownership TOKEN — pass it to
+   * `removeConnectorAuthCloseGuard` to disarm (only this registration).
+   * See the field doc on `connectorAuthCloseGuards` for the exact contract.
+   */
+  setConnectorAuthCloseGuard(connectorId: 'feishu' | 'dingtalk' | 'wecom', guard: () => boolean | 'blocked'): object {
+    const token: object = { connectorId }
+    this.connectorAuthCloseGuards.set(connectorId, { guard, token })
+    return token
+  }
+
+  /**
+   * POO-577 复审 3: disarm ONLY when the registered guard is still the
+   * caller's own (token match). Answers true when this call removed it —
+   * the settle path uses that to decide whether the window is still ITS
+   * window (a residual restart may have re-armed a newer session's).
+   */
+  removeConnectorAuthCloseGuard(connectorId: 'feishu' | 'dingtalk' | 'wecom', token: object): boolean {
+    const registration = this.connectorAuthCloseGuards.get(connectorId)
+    if (!registration || registration.token !== token) return false
+    this.connectorAuthCloseGuards.delete(connectorId)
+    return true
+  }
+
+  /**
+   * POO-577 复审 3: whether THIS token's guard is the one currently
+   * registered for the connector (the ownership probe behind the settle
+   * path's "is this still my window" decision).
+   */
+  hasConnectorAuthCloseGuard(connectorId: 'feishu' | 'dingtalk' | 'wecom', token: object): boolean {
+    const registration = this.connectorAuthCloseGuards.get(connectorId)
+    return Boolean(registration && registration.token === token)
+  }
+
+  /**
+   * POO-577 U4: whether the connector's auth window exists and is on screen.
+   * The close-guard verdict loop polls it — a window the user (or the
+   * driver's automatic page re-issue) brought BACK aborts the pending
+   * verdict; only a hidden window counts as "the user closed it".
+   */
+  isConnectorAuthWindowVisible(connectorId: 'feishu' | 'dingtalk' | 'wecom' | 'guide'): boolean {
+    const win = this.connectorAuthWindows.get(connectorId)
+    if (!win || win.isDestroyed()) return false
+    return win.isVisible()
+  }
+
+  /**
+   * POO-577 复审 2: destroy the connector's auth window but KEEP its guard
+   * registration — the close-guard verdicts (已授权 / 到上限取消) use this;
+   * the flow's own settle path still owns the guard and disarms it through
+   * the token in its `.finally`.
+   */
+  destroyConnectorAuthWindow(connectorId: 'feishu' | 'dingtalk' | 'wecom'): void {
+    const win = this.connectorAuthWindows.get(connectorId)
+    this.connectorAuthWindows.delete(connectorId)
+    // The window is gone — a fresh open (e.g. the 补开页) starts clean; a
+    // stale guard-hidden mark must not suppress its first show.
+    this.connectorAuthGuardHidden.delete(connectorId)
+    if (win && !win.isDestroyed()) win.destroy()
+  }
+
+  /**
    * Close the connector's auth window — called when the connect session
    * settles (connected / cancelled / failed). No-op when nothing is open.
+   * Clears the guard registration too (the settle-path semantics); the
+   * ownership-aware cleanup rides `removeConnectorAuthCloseGuard`.
    */
   closeConnectorAuthWindow(connectorId: 'feishu' | 'dingtalk' | 'wecom'): void {
     const win = this.connectorAuthWindows.get(connectorId)
     this.connectorAuthWindows.delete(connectorId)
+    this.connectorAuthCloseGuards.delete(connectorId)
+    this.connectorAuthGuardHidden.delete(connectorId)
     if (win && !win.isDestroyed()) win.destroy()
+  }
+
+  /**
+   * POO-577 U4-F: destroy EVERY connector auth window at once (the quit
+   * path). destroy() skips the close event, so even guarded windows go down
+   * immediately — quitting must never leave an auth window behind.
+   */
+  closeAllConnectorAuthWindows(): void {
+    for (const [connectorId, win] of this.connectorAuthWindows) {
+      this.connectorAuthWindows.delete(connectorId)
+      this.connectorAuthCloseGuards.delete(connectorId)
+      this.connectorAuthGuardHidden.delete(connectorId)
+      if (!win.isDestroyed()) win.destroy()
+    }
   }
 
   private setupWebviewSecurity(): void {

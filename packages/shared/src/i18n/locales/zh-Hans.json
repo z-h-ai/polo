@@ -1034,7 +1034,6 @@
   "connector.fail.generic": "连接没有完成，请稍后再试。",
   "connector.fail.retry": "再试一次",
   "connector.fail.spawnFailed": "无法启动连接程序，请稍后再试。",
-  "connector.fail.userCancelled": "连接已取消。",
   "connector.feishu.authorizeOpening": "正在打开飞书授权页，请在 Polo 窗口里扫码并确认授权。",
   "connector.feishu.connectFailed": "飞书连接没有完成，请稍后再试。",
   "connector.feishu.fail.messagingUnavailable": "飞书的消息权限没能开通，这次连接没有完成。可以再连一次。",

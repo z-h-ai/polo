@@ -1032,7 +1032,6 @@
   "connector.fail.generic": "The connection didn't finish. Please try again later.",
   "connector.fail.retry": "Try again",
   "connector.fail.spawnFailed": "Couldn't start the connector program. Please try again later.",
-  "connector.fail.userCancelled": "Connection cancelled.",
   "connector.feishu.authorizeOpening": "Opening the Feishu authorization page — scan and confirm in the Polo window.",
   "connector.feishu.connectFailed": "The Feishu connection did not complete. Please try again later.",
   "connector.feishu.fail.messagingUnavailable": "Feishu's messaging permission couldn't be granted, so this connection didn't finish. You can connect again.",
