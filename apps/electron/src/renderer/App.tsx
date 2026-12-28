@@ -975,6 +975,10 @@ export default function App() {
     setPendingPermissions(new Map())
     setPendingCredentials(new Map())
     applyPendingQuestions(() => new Map())
+    // POO-567 review P2-5: the plan-mode capsule follows the same logout
+    // discipline as pendingQuestions — the leaving account's pending ask
+    // never leaks into the next one.
+    setPendingPlanModeRequests(new Map())
     setSessionOptions(new Map())
     sessionDraftsRef.current.clear()
     setSession({ selected: null })

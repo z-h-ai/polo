@@ -1862,13 +1862,20 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
     const current = composerSessionRef.current
     if (!current) return
     // Resolve the target against the live transcript — the awaiting plan
-    // this card's button belonged to.
-    const planMessage = current.messages.find(m =>
+    // this card's button belonged to. POO-567 review P2-3 gap ①: when the
+    // click carries a messageId (a real plan card), THAT card must still be
+    // awaiting — a resolved card never arms (and never silently re-targets
+    // another awaiting plan); only the bare-planPath legacy path may fall
+    // back to the latest awaiting plan.
+    const clickedAwaiting = current.messages.find(m =>
       m.role === 'plan'
       && (messageId ? m.id === messageId : true)
       && m.planReviewState === undefined
       && (!planPath || m.planPath === planPath)
-    ) ?? current.messages.findLast(m => m.role === 'plan' && m.planReviewState === undefined)
+    )
+    if (messageId && !clickedAwaiting) return
+    const planMessage = clickedAwaiting
+      ?? (messageId ? undefined : current.messages.findLast(m => m.role === 'plan' && m.planReviewState === undefined))
     if (!planMessage?.planPath) return
     planReviseTargetRef.current = { planPath: planMessage.planPath, messageId: planMessage.id }
     // POO-567 review P1-4: the prefill rides mode 'if-empty' — a draft that
@@ -1934,20 +1941,33 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
     // revise exit — the text becomes the feedback message (server-side send
     // path), the old plan is marked superseded immediately. Guards: the
     // plan must STILL be awaiting (validated live — another window may have
-    // resolved it), and the draft must be text-only (the revise command
-    // carries no attachments; with attachments the normal send acts as the
-    // feedback instead). The arm clears on every send either way.
+    // resolved it), the draft must be text-only (the revise command carries
+    // no attachments; with attachments the normal send acts as the feedback
+    // instead), and skill mentions must be absent (the revise command
+    // carries none — a $skill send keeps the normal path, review P2-3 ③).
+    // The arm clears on every send either way — EXCEPT the lead-in-only
+    // guard below, which keeps it armed for the real feedback send.
     const reviseTarget = planReviseTargetRef.current
     planReviseTargetRef.current = null
     if (session && reviseTarget && hasBaseMessage
       && !attachments?.length && !elementReferences?.length
-      && !projectAssetRefs?.length && !fileSelectionReferences?.length) {
+      && !projectAssetRefs?.length && !fileSelectionReferences?.length
+      && !skillSlugs?.length) {
       const stillAwaiting = session.messages.some(m =>
         m.role === 'plan'
         && m.id === reviseTarget.messageId
         && m.planPath === reviseTarget.planPath
         && m.planReviewState === undefined
       )
+      // POO-567 review P2-3 gap ②: a draft that is ONLY the revise lead-in
+      // is not feedback — do not send it; focus the composer so the user
+      // completes their feedback. The arm stays alive for that send while
+      // the plan is still awaiting (a stale arm would die silently).
+      if (message.trim() === t('plan.revisePrefill').trim()) {
+        if (stillAwaiting) planReviseTargetRef.current = reviseTarget
+        window.dispatchEvent(new CustomEvent('craft:focus-input', { detail: { sessionId: session.id } }))
+        return
+      }
       if (stillAwaiting) {
         void window.electronAPI.sessionCommand(session.id, {
           type: 'resolvePlanReview',

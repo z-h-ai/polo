@@ -439,6 +439,9 @@ export interface Message {
   planRemaining?: number;
   /** POO-481 U4: the final list snapshot a plan_completed row can expand to. */
   planSummary?: PlanMessageSummary;
+  /** POO-567 review P2-1: the base permission mode AT ACCEPT TIME (see the
+   *  StoredMessage leaf below). */
+  planApprovedBaseMode?: 'ask' | 'allow-all';
   // POO-469: why this turn was interrupted. 'app-quit' marks a turn killed by
   // quitting the app (marker pushed on the next launch) — the transcript
   // renders a 「让它接着做」 affordance for it instead of the plain resend one.
@@ -598,6 +601,10 @@ export interface StoredMessage {
   planPath?: string;
   /** POO-565 U4: review state of a submitted plan. Absent = awaiting review. */
   planReviewState?: 'superseded' | 'accepted' | 'discarded';
+  /** POO-567 review P2-1: the base permission mode AT ACCEPT TIME, stamped on
+   *  the plan message so the approved card header never drifts when the user
+   *  later switches the workspace/session base mode. */
+  planApprovedBaseMode?: 'ask' | 'allow-all';
   // Auth-request-specific fields (for role='auth-request')
   authRequestId?: string;
   authRequestType?: AuthRequestType;

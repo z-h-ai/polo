@@ -341,36 +341,54 @@ export function ChatInputZoneBase({
         </div>
       )}
 
-      {/* POO-567 (Q7-C): the model's plan-mode confirmation capsule floats
-          ABOVE the composer — non-modal, dismissible by either button or by
-          sending a message (the server treats the message as feedback). */}
-      {pendingPlanModeRequest && (
-        <PlanModeRequestPill
-          request={pendingPlanModeRequest}
-          onResolve={(action) => onResolvePlanModeRequest?.(action)}
-        />
-      )}
-
-      <InputErrorBoundary
-        sessionId={sessionId}
-        resetKey={inputResetKey}
-        onClearDraft={handleClearDraft}
-      >
-        <InputContainer
-          {...inputProps}
-          compactMode={compactMode}
-          permissionMode={permissionMode}
-          onPermissionModeChange={onPermissionModeChange}
-          labels={labels}
-          sessionLabels={sessionLabels}
-          onLabelAdd={handleLabelAdd}
-          sessionFolderPath={sessionFolderPath}
-          sessionId={sessionId}
-          currentSessionStatus={currentSessionStatus}
-          toolbarLeadingSlot={toolbarLeadingSlot}
-          toolbarTrailingSlot={toolbarTrailingSlot}
-        />
-      </InputErrorBoundary>
+      {/* POO-567 (Q7-C → review P2-2): the model's plan-mode confirmation
+          capsule floats ABOVE the composer — non-modal, dismissible by either
+          button or by sending a message (the server treats the message as
+          feedback). Absolute over the composer (the composer-card float
+          language: bottom-full + z-20), so it no longer shifts the layout;
+          role="status" makes screen readers announce the pending ask. The
+          relative anchor exists ONLY while a capsule is up — a plain session's
+          DOM stays byte-identical (PLAN-UI-09 golden). */}
+      {(() => {
+        const composer = (
+          <InputErrorBoundary
+            sessionId={sessionId}
+            resetKey={inputResetKey}
+            onClearDraft={handleClearDraft}
+          >
+            <InputContainer
+              {...inputProps}
+              compactMode={compactMode}
+              permissionMode={permissionMode}
+              onPermissionModeChange={onPermissionModeChange}
+              labels={labels}
+              sessionLabels={sessionLabels}
+              onLabelAdd={handleLabelAdd}
+              sessionFolderPath={sessionFolderPath}
+              sessionId={sessionId}
+              currentSessionStatus={currentSessionStatus}
+              toolbarLeadingSlot={toolbarLeadingSlot}
+              toolbarTrailingSlot={toolbarTrailingSlot}
+            />
+          </InputErrorBoundary>
+        )
+        if (!pendingPlanModeRequest) return composer
+        return (
+          <div className="relative">
+            <div
+              role="status"
+              data-testid="plan-mode-request-float"
+              className="absolute bottom-full left-0 right-0 z-20"
+            >
+              <PlanModeRequestPill
+                request={pendingPlanModeRequest}
+                onResolve={(action) => onResolvePlanModeRequest?.(action)}
+              />
+            </div>
+            {composer}
+          </div>
+        )
+      })()}
     </div>
   )
 }
