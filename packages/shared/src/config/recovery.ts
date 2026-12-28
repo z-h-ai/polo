@@ -55,7 +55,7 @@ import { readJsonFileSync } from '../utils/files.ts';
 import { extractWorkspaceSlugFromPath } from '../utils/workspace-slug.ts';
 import { debug } from '../utils/debug.ts';
 import type { Workspace } from '@polo-ai/core/types';
-import type { StoredConfig } from './storage.ts';
+import type { StoredConfig, StoredConfigInitOutcome } from './storage.ts';
 // POO-579 review 8: the closed source vocabulary is OWNED by the protocol
 // (single wire-format source of truth); this module derives its type from it.
 // Type-only import — erased at runtime, so no config → protocol module cycle.
@@ -137,9 +137,11 @@ export function getWorkspaceIdentityPath(workspaceId: string): string {
 
 /**
  * Whether this machine holds ANY prior workspace data (data directories or a
- * last-good copy). The desktop startup chain consults this BEFORE calling
- * initializeStoredConfigIfMissing to distinguish a genuine first install
- * (no notice) from「有数据痕迹却走到 created」(push the reset notice).
+ * last-good copy). Consulted INSIDE initializeStoredConfigIfMissing's
+ * transaction, BEFORE anything can mutate the evidence: it drives the
+ * WSID-02 emptied-config self-heal and the desktop「工作区已重置」notice
+ * (delivered via the renderer's `workspaces:recoveryTake` pull — the main
+ * process parks the notice, the decision no longer probes here).
  */
 export function workspaceDataTracesExist(): boolean {
   try {
@@ -153,38 +155,31 @@ export function workspaceDataTracesExist(): boolean {
 }
 
 /**
- * True when a deliberate reset marker guards all the evidence this module
- * could recover from: every existing last-good copy / identity anchor is not
- * newer than the marker. No evidence at all also counts as guarded (the
- * reset deleted it). An unreadable marker is treated as absent — it cannot
- * prove a reset, and recovery failing open here only risks restoring data
- * the user still sees on disk.
+ * Timestamp of a readable deliberate-reset marker, or null when there is
+ * none / it cannot prove a reset. Evidence is compared PER ITEM against this
+ * timestamp (all-or-nothing guarding would let one newer anchor drag older
+ * accounts' anchors back into the next account's workspace list on a shared
+ * machine).
  */
-function resetMarkerGuardsAllEvidence(): boolean {
+function resetMarkerMs(): number | null {
   try {
-    if (!existsSync(CONFIG_RESET_MARKER_FILE)) return false;
+    if (!existsSync(CONFIG_RESET_MARKER_FILE)) return null;
     const markerMs = Date.parse(readFileSync(CONFIG_RESET_MARKER_FILE, 'utf-8').trim());
-    if (!Number.isFinite(markerMs)) return false;
-
-    const evidenceTimes: number[] = [];
-    if (existsSync(CONFIG_LAST_GOOD_FILE)) {
-      evidenceTimes.push(statSync(CONFIG_LAST_GOOD_FILE).mtimeMs);
-    }
-    if (existsSync(WORKSPACES_DATA_DIR)) {
-      for (const dirent of readdirSync(WORKSPACES_DATA_DIR, { withFileTypes: true })) {
-        if (!dirent.isDirectory() || !WORKSPACE_ID_SHAPE.test(dirent.name)) continue;
-        const identityPath = getWorkspaceIdentityPath(dirent.name);
-        if (existsSync(identityPath)) {
-          evidenceTimes.push(statSync(identityPath).mtimeMs);
-        }
-      }
-    }
-    if (evidenceTimes.length === 0) return true;
-    return evidenceTimes.every(time => time <= markerMs);
+    return Number.isFinite(markerMs) ? markerMs : null;
   } catch (error) {
     debug('[config-recovery] reset marker check failed:', error instanceof Error ? error.message : error);
-    return false;
+    return null;
   }
+}
+
+/**
+ * Whether this piece of reset evidence predates the deliberate-reset marker
+ * (and is therefore skipped by recovery). `mtime <= markerMs` — the marker
+ * is stamped BEFORE the remnants go away, so evidence written during the
+ * reset itself counts as pre-reset. A null marker guards nothing.
+ */
+function predatesResetMarker(evidenceMs: number, markerMs: number | null): boolean {
+  return markerMs !== null && evidenceMs <= markerMs;
 }
 
 /** Same read hygiene loadStoredConfigFromDisk applies (paths, active fallback). */
@@ -211,10 +206,19 @@ function hydrateRecoveredConfig(config: StoredConfig): StoredConfig {
  * — a corrupt copy must not block anchor claiming forever. Transient read
  * errors (EACCES / EBUSY / …) KEEP the copy: the next boot's self-rescue
  * should get another chance at it instead of losing the evidence.
+ *
+ * POO-579 review round 2 (per-evidence reset guard): a copy that predates
+ * the deliberate-reset marker is SKIPPED (never used, never deleted) even
+ * when newer evidence exists elsewhere — one newer anchor must not drag a
+ * pre-reset account's copy back into the next account's workspace list.
  */
-function recoverFromLastGoodCopy(): StoredConfig | null {
+function recoverFromLastGoodCopy(resetMarker: number | null): StoredConfig | null {
   if (!existsSync(CONFIG_LAST_GOOD_FILE)) return null;
   try {
+    if (predatesResetMarker(statSync(CONFIG_LAST_GOOD_FILE).mtimeMs, resetMarker)) {
+      debug('[config-recovery] last-good copy predates the reset marker; skipping it');
+      return null;
+    }
     const backup = readJsonFileSync<StoredConfig>(CONFIG_LAST_GOOD_FILE);
     if (!backup || typeof backup !== 'object' || !Array.isArray(backup.workspaces)) {
       debug('[config-recovery] last-good copy has no workspaces array; ignoring it');
@@ -292,7 +296,7 @@ function identityToWorkspace(identity: WorkspaceIdentity): Workspace {
  * identity each belonged to — a guess would silently merge two users'
  * histories into one workspace).
  */
-function claimFromWorkspaceDataDirs(): StoredConfigRecovery {
+function claimFromWorkspaceDataDirs(resetMarker: number | null): StoredConfigRecovery {
   let dirents: Dirent[];
   try {
     if (!existsSync(WORKSPACES_DATA_DIR)) return { config: null, source: 'created' };
@@ -304,6 +308,7 @@ function claimFromWorkspaceDataDirs(): StoredConfigRecovery {
 
   const anchored: Workspace[] = [];
   const unanchoredDirNames: string[] = [];
+  let skippedByResetMarker = 0;
   for (const dirent of dirents) {
     if (!dirent.isDirectory()) continue;
     // Review 5: only directories named after a generateWorkspaceId-shaped id
@@ -316,6 +321,21 @@ function claimFromWorkspaceDataDirs(): StoredConfigRecovery {
     // at <rootPath>/config.json), not an identity data directory — skip it.
     if (existsSync(join(WORKSPACES_DATA_DIR, dirent.name, 'config.json'))) {
       debug(`[config-recovery] skipping ${dirent.name}: carries its own config.json (workspace folder, not a data dir)`);
+      continue;
+    }
+    // Review round 2 (per-evidence reset guard): each candidate is judged
+    // against the reset marker ON ITS OWN timestamp — a newer anchor does not
+    // drag pre-reset anchors along. Anchored candidates are judged by their
+    // identity.json mtime; an un-anchored candidate by the directory's own
+    // mtime (the same protection the previous all-or-nothing guard gave
+    // anchor-less legacy directories after a logout).
+    const identityPath = getWorkspaceIdentityPath(dirent.name);
+    const evidenceMs = existsSync(identityPath)
+      ? statSync(identityPath).mtimeMs
+      : statSync(join(WORKSPACES_DATA_DIR, dirent.name)).mtimeMs;
+    if (predatesResetMarker(evidenceMs, resetMarker)) {
+      debug(`[config-recovery] skipping ${dirent.name}: predates the deliberate-reset marker`);
+      skippedByResetMarker++;
       continue;
     }
     const identity = readIdentityAnchor(dirent.name);
@@ -367,7 +387,18 @@ function claimFromWorkspaceDataDirs(): StoredConfigRecovery {
     };
   }
 
-  return { config: null, source: 'created', notes: unanchoredDirNames.length > 1 ? 'ambiguous-unanchored-dirs' : undefined };
+  // Review round 2: when every piece of evidence was skipped because of the
+  // deliberate-reset marker, keep the machine-readable reset diagnostic code
+  // even though the outcome is still `created`.
+  return {
+    config: null,
+    source: 'created',
+    notes: skippedByResetMarker > 0
+      ? 'reset-marker'
+      : unanchoredDirNames.length > 1
+        ? 'ambiguous-unanchored-dirs'
+        : undefined,
+  };
 }
 
 /**
@@ -375,17 +406,65 @@ function claimFromWorkspaceDataDirs(): StoredConfigRecovery {
  * deliberate deletion: a last-good copy that fails to PARSE is removed (a
  * corrupt copy must not block anchor claiming forever). Never writes a new
  * config — see the StoredConfigRecovery doc.
+ *
+ * POO-579 review round 2: the deliberate-reset marker no longer gates
+ * recovery all-or-nothing. EACH piece of evidence (the copy, each anchor) is
+ * compared against the marker individually, so evidence written after the
+ * reset recovers while pre-reset remnants stay unrevived — no matter what
+ * mix of old and new exists on a shared machine.
  */
 export function recoverStoredConfig(): StoredConfigRecovery {
-  if (resetMarkerGuardsAllEvidence()) {
-    debug('[config-recovery] deliberate reset marker guards all evidence; skipping recovery');
-    return { config: null, source: 'created', notes: 'reset-marker' };
-  }
+  const markerMs = resetMarkerMs();
 
-  const fromBackup = recoverFromLastGoodCopy();
+  const fromBackup = recoverFromLastGoodCopy(markerMs);
   if (fromBackup) {
     return { config: fromBackup, source: 'recovered_backup' };
   }
 
-  return claimFromWorkspaceDataDirs();
+  return claimFromWorkspaceDataDirs(markerMs);
+}
+
+// ---------------------------------------------------------------------------
+// POO-579 review 10 → review round 2: the desktop createInitialWindows
+// recovery branch, extracted as a pure decision. Lives here (not in the
+// Electron main) so the server-core auth-logout suite can compose it with
+// the real init outcome in the same assertion.
+//
+// Input: how many workspaces the config now holds (AFTER the bootstrap's
+// self-healing initialization) and that initialization's outcome
+// (`instance.configInit`). Output: whether the default workspace is skipped
+// and whether the「工作区已重置」notice must be parked for the renderer to
+// pull via `workspaces:recoveryTake`.
+//
+// Rules (review 7 + review round 2):
+// - The default workspace is skipped whenever entries exist — restored
+//   identities land here regardless of whether an init action happened.
+// - `initialized` gates only the TELLING: a brand-new identity created
+//   DESPITE prior data traces on disk notifies (WSID-05/11); a genuine first
+//   install (no traces) and an existing-but-empty config (user deleted all
+//   workspaces) stay silent.
+// - A DELIBERATE reset (logout / reset-app stamped the marker) NEVER
+//   notifies: the user asked for the reset — a「nothing was deleted」toast
+//   would contradict the logout confirmation's「all conversations will be
+//   deleted」. `deliberateReset` is a typed outcome field, never derived
+//   from the diagnostics-only `notes` string at the product-decision site.
+// ---------------------------------------------------------------------------
+
+export type WorkspaceStartupAction =
+  | { kind: 'use-recovered' }
+  | { kind: 'create-default'; notice: WorkspacesRecoveryNotice | null }
+
+export function decideWorkspaceStartupAction(
+  workspacesCount: number,
+  configInit: StoredConfigInitOutcome,
+): WorkspaceStartupAction {
+  if (workspacesCount > 0) return { kind: 'use-recovered' }
+  const notice: WorkspacesRecoveryNotice | null =
+    configInit.initialized
+    && !configInit.deliberateReset
+    && configInit.source === 'created'
+    && configInit.hadPriorData
+      ? { source: 'created' }
+      : null
+  return { kind: 'create-default', notice }
 }

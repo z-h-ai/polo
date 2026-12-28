@@ -32,9 +32,16 @@ const unlinkedPaths: string[] = []
 /** 被删除的凭据 id 清单（本测试的凭证管理器 list() 为空，应始终为空）。 */
 const deletedCredentialIds: string[] = []
 
+/** 复审 round 2（顺序断言用）：unlink 触发时 marker 必须已在磁盘上。 */
+let unlinkSawResetMarker = false
+
 mock.module('fs/promises', () => ({
   ...fsPromises,
   unlink: async (path: string) => {
+    // POO-579 review 3 的顺序契约：先盖重置标记，后 unlink config.json。
+    if (path === join(testConfigDir, 'config.json')) {
+      unlinkSawResetMarker = existsSync(join(testConfigDir, '.config-reset-at'))
+    }
     unlinkedPaths.push(path)
   },
 }))
@@ -43,7 +50,7 @@ const { registerAuthHandlers } = await import('../auth')
 const { RPC_CHANNELS } = await import('@polo-ai/shared/protocol')
 const { CONFIG_DIR } = await import('@polo-ai/shared/config/paths')
 // POO-579 review 3: 登出路径的配套断言需要配置层的写入/初始化/自救入口。
-const { ensureConfigDir, initializeStoredConfigIfMissing, saveConfig, loadStoredConfigReadonly } = await import('@polo-ai/shared/config')
+const { ensureConfigDir, initializeStoredConfigIfMissing, saveConfig, loadStoredConfigReadonly, decideWorkspaceStartupAction } = await import('@polo-ai/shared/config')
 
 // 本测试目录不是 preload 预置的隔离目录（自建 mkdtemp），先补一次
 // ensureConfigDir 让 config-defaults.json 就位，saveConfig 才可写。
@@ -112,6 +119,7 @@ describe('logout deletes only the configured instance config.json (POO-551 HCP-0
     // POO-579 review 3: the deliberate-reset marker was stamped and the
     // last-good copy dropped BEFORE the unlink.
     expect(existsSync(join(CONFIG_DIR, '.config-reset-at'))).toBe(true)
+    expect(unlinkSawResetMarker).toBe(true)
     expect(existsSync(join(CONFIG_DIR, 'config.last-good.json'))).toBe(false)
   })
 
@@ -159,5 +167,11 @@ describe('logout deletes only the configured instance config.json (POO-551 HCP-0
     const stored = loadStoredConfigReadonly()
     expect(stored?.workspaces).toEqual([])
     expect(stored?.activeWorkspaceId).toBeNull()
+
+    // Review round 2 (composed): that exact outcome must render as「create
+    // the default workspace, tell nobody」— a deliberate reset NEVER shows
+    // the「工作区已重置」toast, contradicting the logout confirmation.
+    expect(outcome.deliberateReset).toBe(true)
+    expect(decideWorkspaceStartupAction(0, outcome)).toEqual({ kind: 'create-default', notice: null })
   })
 })

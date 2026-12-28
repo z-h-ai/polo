@@ -30,6 +30,7 @@ import {
   recoverStoredConfig,
   workspaceDataTracesExist,
   getWorkspaceIdentityPath,
+  WORKSPACES_DATA_DIR,
   type WorkspaceIdentity,
   type WorkspacesRecoverySource,
 } from './recovery.ts';
@@ -62,8 +63,20 @@ export { CONFIG_DIR } from './paths.ts';
 export { recoverStoredConfig, workspaceDataTracesExist } from './recovery.ts';
 // POO-579 review 8: the default workspace folder/name literals are shared
 // between the recovery claim scan and the desktop first-run creation.
-export { DEFAULT_WORKSPACE_FOLDER_NAME, DEFAULT_WORKSPACE_NAME } from './recovery.ts';
-export type { StoredConfigRecovery, WorkspacesRecoverySource, WorkspaceIdentity } from './recovery.ts';
+// POO-579 review round 2: the startup-branch decision lives next to the
+// recovery semantics it decides on (shared, so the server-core auth-logout
+// suite can compose it with a real init outcome).
+export {
+  DEFAULT_WORKSPACE_FOLDER_NAME,
+  DEFAULT_WORKSPACE_NAME,
+  decideWorkspaceStartupAction,
+} from './recovery.ts';
+export type {
+  StoredConfigRecovery,
+  WorkspacesRecoverySource,
+  WorkspaceIdentity,
+  WorkspaceStartupAction,
+} from './recovery.ts';
 
 // Re-export base types from core (single source of truth)
 export type {
@@ -567,10 +580,23 @@ export function recordMigrationApplied(marker: string): boolean {
 export interface StoredConfigInitOutcome {
   /** True when an initialization action happened (config was missing, unreadable, or self-healed). */
   initialized: boolean
-  /** The recovery source that now backs the config, or 'created' for a fresh start. */
-  source: WorkspacesRecoverySource
+  /**
+   * The recovery source that now backs the config, or 'created' for a fresh
+   * start. Null when no initialization action happened (there is no source
+   * to report — the config was already there and stays untouched).
+   */
+  source: WorkspacesRecoverySource | null
   /** Whether this machine held prior workspace data traces BEFORE the call. */
   hadPriorData: boolean
+  /**
+   * True when this init landed BECAUSE of a deliberate reset (logout /
+   * reset-app stamped the reset marker and recovery honored it). Typed
+   * product-decision input — the「工作区已重置」notice must NEVER fire for a
+   * reset the user asked for (review round 2: the logout confirmation
+   * promises「all conversations deleted」; a「nothing was deleted」toast
+   * would contradict it). Not derived from the diagnostics-only `notes`.
+   */
+  deliberateReset: boolean
   /** Optional machine note from recovery (diagnostics only). */
   notes?: string
 }
@@ -606,16 +632,38 @@ export function initializeStoredConfigIfMissing(initial: StoredConfig): StoredCo
       // all workspaces) is unaffected: the claim scan only considers
       // id-shaped data dirs (review 5), so no traces remain and recovery
       // returns nothing to write.
+      //
+      // Review round 2: the healed identity OVERLAYS the loaded config
+      // ({ ...loaded, ...healed }) — the incident only destroyed the identity
+      // fields; llmConnections, preferences and every other stored setting
+      // on the emptied file must survive the self-heal. The recovery result
+      // wins on activeWorkspaceId (it points at the restored identity).
       if (loaded.workspaces.length === 0 && hadPriorData) {
         const healed = recoverStoredConfig();
         if (healed.config) {
-          writeConfigUnlocked(healed.config);
+          writeConfigUnlocked({ ...loaded, ...healed.config });
           debug(`[config] self-healed emptied stored config from recovery (source: ${healed.source})`);
           reportConfigRecovered(healed.source, healed.notes);
-          return { initialized: true, source: healed.source, hadPriorData, notes: healed.notes };
+          return {
+            initialized: true,
+            source: healed.source,
+            hadPriorData,
+            deliberateReset: healed.notes === 'reset-marker',
+            notes: healed.notes,
+          };
         }
+        // Nothing recoverable: the config stays as-is (no init action), but
+        // the outcome still reports WHY — e.g. a deliberate-reset marker
+        // guarding every trace (the shared-machine post-logout state).
+        return {
+          initialized: false,
+          source: null,
+          hadPriorData,
+          deliberateReset: healed.notes === 'reset-marker',
+          notes: healed.notes,
+        };
       }
-      return { initialized: false, source: 'created', hadPriorData };
+      return { initialized: false, source: null, hadPriorData, deliberateReset: false };
     }
 
     // POO-579 U2: a missing/unreadable config no longer means "new identity".
@@ -629,13 +677,25 @@ export function initializeStoredConfigIfMissing(initial: StoredConfig): StoredCo
       writeConfigUnlocked(recovery.config);
       debug(`[config] initialized stored config from recovery (source: ${recovery.source})`);
       reportConfigRecovered(recovery.source, recovery.notes);
-      return { initialized: true, source: recovery.source, hadPriorData, notes: recovery.notes };
+      return {
+        initialized: true,
+        source: recovery.source,
+        hadPriorData,
+        deliberateReset: recovery.notes === 'reset-marker',
+        notes: recovery.notes,
+      };
     }
 
     writeConfigUnlocked(initial);
     debug(`[config] initialized stored config fresh (source: created${recovery.notes ? `, ${recovery.notes}` : ''})`);
     reportConfigRecovered('created', recovery.notes);
-    return { initialized: true, source: 'created', hadPriorData, notes: recovery.notes };
+    return {
+      initialized: true,
+      source: 'created',
+      hadPriorData,
+      deliberateReset: recovery.notes === 'reset-marker',
+      notes: recovery.notes,
+    };
   });
 }
 
@@ -1507,8 +1567,20 @@ export async function removeWorkspace(workspaceId: string): Promise<RemoveWorksp
   const manager = getCredentialManager();
   await manager.deleteWorkspaceCredentials(workspaceId);
 
+  // POO-579 review round 2: remove the identity anchor FIRST, on its own —
+  // if the directory rm below fails partway, a surviving anchor must never
+  // let the removed identity be claimed back on the next startup.
+  const identityPath = getWorkspaceIdentityPath(workspaceId);
+  if (existsSync(identityPath)) {
+    try {
+      rmSync(identityPath, { force: true });
+    } catch (error) {
+      debug('[storage] failed to remove workspace identity anchor before data cleanup:', error instanceof Error ? error.message : error);
+    }
+  }
+
   // Delete workspace data directory (sessions, plans, etc.)
-  const workspaceDataDir = join(WORKSPACES_DIR, workspaceId);
+  const workspaceDataDir = join(WORKSPACES_DATA_DIR, workspaceId);
   if (existsSync(workspaceDataDir)) {
     try {
       rmSync(workspaceDataDir, { recursive: true });
@@ -1536,7 +1608,9 @@ export async function removeWorkspace(workspaceId: string): Promise<RemoveWorksp
 // Workspace Conversation Persistence
 // ============================================
 
-const WORKSPACES_DIR = join(CONFIG_DIR, 'workspaces');
+// POO-579 review round 2: ONE definition of the workspaces-data-dir value
+// (recovery.ts owns it; workspaces/storage.ts aliases it too).
+const WORKSPACES_DIR = WORKSPACES_DATA_DIR;
 
 function ensureWorkspaceDir(workspaceId: string): string {
   const dir = join(WORKSPACES_DIR, workspaceId);

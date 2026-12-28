@@ -110,6 +110,9 @@ import {
   // shared with the recovery claim scan — one constant, one meaning.
   DEFAULT_WORKSPACE_FOLDER_NAME,
   DEFAULT_WORKSPACE_NAME,
+  // POO-579 U2 (review 10, review round 2): the createInitialWindows
+  // recovery-branch decision — shared, next to the semantics it decides on.
+  decideWorkspaceStartupAction,
 } from '@polo-ai/shared/config'
 import type { StoredConfigInitOutcome } from '@polo-ai/shared/config'
 import { CONFIG_DIR } from '@polo-ai/shared/config/paths'
@@ -140,8 +143,6 @@ import { createCanvasTabsPersister } from './browser-area-canvas-persistence'
 import { createBrowserControlInvoker, setLocalServerEndpoint } from './browser-overlay-control'
 import { CanvasPopupManager } from './canvas-popup-manager'
 import { registerShellBridge } from './shell-bridge'
-// POO-579 U2 (review 10): the createInitialWindows recovery branch decision.
-import { decideWorkspaceStartupAction } from './workspace-startup-decision'
 import { OAuthFlowStore } from '@polo-ai/shared/auth'
 import { registerThumbnailScheme, registerThumbnailHandler } from './thumbnail-protocol'
 import { registerPoloFileScheme } from './browser-file-protocol'

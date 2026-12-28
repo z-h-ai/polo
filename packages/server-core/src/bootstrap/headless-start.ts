@@ -281,7 +281,12 @@ function ensureGlobalConfigExists(platform: PlatformServices): StoredConfigInitO
     platform.logger.info('[bootstrap] Global config found')
     return outcome
   }
-  platform.logger.info(`[bootstrap] Initialized missing global config (source: ${outcome.source})`)
+  // WSID-02 semantics: the init covers missing AND unreadable AND emptied
+  // (workspaces:[] with on-disk traces) configs; the source names what the
+  // new config was built from, `deliberate-reset` marks an honored reset.
+  platform.logger.info(
+    `[bootstrap] Initialized global config (source: ${outcome.source ?? 'none'}${outcome.deliberateReset ? ', deliberate-reset' : ''})`,
+  )
   return outcome
 }
 

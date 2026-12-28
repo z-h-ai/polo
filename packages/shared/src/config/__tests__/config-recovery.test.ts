@@ -92,24 +92,25 @@ function saveIdentityConfig(configDir: string, workspaceId: string, workspaceRoo
 
 interface InitOutcome {
   initialized: boolean
-  source?: string
+  source?: string | null
   hadPriorData?: boolean
+  deliberateReset?: boolean
   notes?: string | null
   probeSource?: string
-  config: { workspaces: Array<{ id: string; name: string; rootPath: string }>; activeWorkspaceId: string | null; activeSessionId: string | null; defaultLlmConnection?: string } | null
+  config: { workspaces: Array<{ id: string; name: string; rootPath: string }>; activeWorkspaceId: string | null; activeSessionId: string | null; defaultLlmConnection?: string; llmConnections?: unknown[] } | null
 }
 
 /**
  * Probe the recovery source, then run the startup init, and report both —
  * POO-579 review round: `initializeStoredConfigIfMissing` now returns the
- * full outcome (initialized / source / hadPriorData / notes); the probe
- * source is kept alongside for the corrupt-copy cases.
+ * full outcome (initialized / source / hadPriorData / deliberateReset /
+ * notes); the probe source is kept alongside for the corrupt-copy cases.
  */
 function runInit(configDir: string): RunResult<InitOutcome> {
   return runStorage(configDir, `(async () => {
   const probe = recoverStoredConfig();
   const outcome = initializeStoredConfigIfMissing(initial);
-  return { initialized: outcome.initialized, source: outcome.source, hadPriorData: outcome.hadPriorData, notes: outcome.notes ?? null, probeSource: probe.source, config: loadStoredConfigReadonly() };
+  return { initialized: outcome.initialized, source: outcome.source, hadPriorData: outcome.hadPriorData, deliberateReset: outcome.deliberateReset, notes: outcome.notes ?? null, probeSource: probe.source, config: loadStoredConfigReadonly() };
 })()`)
 }
 
@@ -308,6 +309,7 @@ describe('config recovery (POO-579 U2)', () => {
     const stale = runInit(configDir)
     expect(stale.result.source).toBe('created')
     expect(stale.result.initialized).toBe(true)
+    expect(stale.result.deliberateReset).toBe(true)
     expect(stale.result.config?.workspaces).toEqual([])
     expect(stale.result.config?.activeWorkspaceId).toBeNull()
 
@@ -320,11 +322,76 @@ describe('config recovery (POO-579 U2)', () => {
     expect(newer.result.config?.workspaces.map(w => w.id)).toEqual([workspaceId])
   })
 
+  // POO-579 review round 2 (shared-machine scenario): account A logged out
+  // (marker stamped), account B logged in and deleted every workspace in the
+  // UI (which leaves an EMPTY last-good copy behind), then the app restarts.
+  // The per-evidence reset guard must keep A's pre-reset anchor unclaimed —
+  // and the whole outcome must carry `deliberateReset` so the desktop never
+  // shows the「工作区已重置」notice for a reset the user asked for.
+  it('review round 2: B deleting every workspace does not resurrect A\'s pre-reset anchor (per-evidence guard)', () => {
+    const { configDir } = makeConfigDir()
+    const workspaceRoot = makeWorkspaceRoot(configDir, 'account-a')
+    const workspaceId = 'aaaaaa20-0000-4000-8000-000000000020'
+    const dataDir = makeDataDir(configDir, workspaceId)
+    const identityPath = join(dataDir, 'identity.json')
+    writeFileSync(identityPath, JSON.stringify({
+      id: workspaceId, name: 'Account A', rootPath: workspaceRoot, slug: 'account-a', createdAt: 123,
+    }), 'utf-8')
+
+    saveIdentityConfig(configDir, workspaceId, workspaceRoot)
+
+    // A logs out: marker stamped, last-good dropped, config.json unlinked.
+    const loggedOut = runStorage<{ backupGone: boolean }>(configDir, `(async () => {
+  await clearAllConfig();
+  return { backupGone: !existsSync(join(process.env.POLO_AI_CONFIG_DIR!, 'config.last-good.json')) };
+})()`)
+    expect(loggedOut.result.backupGone).toBe(true)
+    const markerPath = join(configDir, '.config-reset-at')
+    const markerMs = statSync(markerPath).mtimeMs
+
+    // B logs in, deletes every workspace in the UI: removeWorkspace deletes
+    // each id-shaped data dir, and the emptied config write leaves an EMPTY
+    // last-good copy — matching the real deleted-everything state.
+    mkdirSync(dataDir, { recursive: true })
+    writeFileSync(identityPath, JSON.stringify({
+      id: workspaceId, name: 'Account A', rootPath: workspaceRoot, slug: 'account-a', createdAt: 123,
+    }), 'utf-8')
+    utimesSync(identityPath, new Date(markerMs - 60_000), new Date(markerMs - 60_000))
+    writeFileSync(join(configDir, 'config.json'), JSON.stringify({
+      workspaces: [],
+      activeWorkspaceId: null,
+      activeSessionId: null,
+    }), 'utf-8')
+    writeFileSync(join(configDir, 'config.last-good.json'), JSON.stringify({
+      workspaces: [],
+      activeWorkspaceId: null,
+      activeSessionId: null,
+    }), 'utf-8')
+    utimesSync(join(configDir, 'config.last-good.json'), new Date(markerMs + 120_000), new Date(markerMs + 120_000))
+
+    // Next startup: the empty copy (newer than the marker) is not a
+    // recoverable identity (review 7), and A's pre-reset anchor is skipped
+    // by the per-evidence guard. B's readable empty config stays as-is (no
+    // init action) — but the outcome still reports the deliberate reset.
+    const restart = runInit(configDir)
+    expect(restart.result.initialized).toBe(false)
+    expect(restart.result.source).toBeNull()
+    expect(restart.result.notes).toBe('reset-marker')
+    expect(restart.result.deliberateReset).toBe(true)
+    expect(restart.result.config?.workspaces).toEqual([])
+    expect(restart.result.config?.activeWorkspaceId).toBeNull()
+    // A's identity never came back.
+    expect(readJson(join(configDir, 'config.json')).workspaces).toEqual([])
+  })
+
   // POO-579 review 6 (WSID-02, adjudicated): the REAL incident shape — the
   // main file was overwritten with a ~126-byte empty config while the
   // identity data stayed on disk. A readable-but-empty config self-heals via
-  // the anchor claim instead of trusting the emptied file.
-  it('WSID-02: a readable config emptied to workspaces:[] self-heals from the anchored data dir', () => {
+  // the anchor claim instead of trusting the emptied file. Review round 2:
+  // the self-heal must OVERLAY the loaded config — settings that survived on
+  // the emptied file (llmConnections, preferences) are kept; only the
+  // identity fields come from the recovery result.
+  it('WSID-02: a readable config emptied to workspaces:[] self-heals from the anchored data dir, keeping surviving settings', () => {
     const { configDir } = makeConfigDir()
     const workspaceRoot = makeWorkspaceRoot(configDir, 'main')
     const workspaceId = 'aaaaaaa9-0000-4000-8000-000000000009'
@@ -332,23 +399,34 @@ describe('config recovery (POO-579 U2)', () => {
       id: workspaceId, name: 'Main', rootPath: workspaceRoot, slug: 'main', createdAt: 123,
     }), 'utf-8')
 
-    // The incident's exact main-file shape (empty workspaces, null actives).
+    // The incident's exact main-file shape (empty workspaces, null actives)
+    // plus the settings that were NOT destroyed by the overwrite.
     writeFileSync(join(configDir, 'config.json'), JSON.stringify({
       workspaces: [],
       activeWorkspaceId: null,
       activeSessionId: null,
       adminUrl: 'https://polo-admin.example/',
+      defaultLlmConnection: 'conn-a',
+      llmConnections: [{ slug: 'conn-a', name: 'A' }],
+      colorTheme: 'dracula',
     }), 'utf-8')
 
     const { result } = runInit(configDir)
     expect(result.initialized).toBe(true)
     expect(result.source).toBe('claimed_anchors')
     expect(result.hadPriorData).toBe(true)
+    expect(result.deliberateReset).toBe(false)
     expect(result.config?.workspaces.map(w => w.id)).toEqual([workspaceId])
     expect(result.config?.workspaces[0]?.rootPath).toBe(workspaceRoot)
     expect(result.config?.activeWorkspaceId).toBe(workspaceId)
-    // The healed config landed on disk with the identity.
-    expect(readJson(join(configDir, 'config.json')).workspaces[0]?.id).toBe(workspaceId)
+    // Surviving settings ride through the self-heal untouched.
+    expect(result.config?.defaultLlmConnection).toBe('conn-a')
+    expect(result.config?.llmConnections).toEqual([{ slug: 'conn-a', name: 'A' }])
+    expect((result.config as unknown as { colorTheme?: string }).colorTheme).toBe('dracula')
+    // The healed config landed on disk with the identity AND the settings.
+    const stored = readJson(join(configDir, 'config.json'))
+    expect(stored.workspaces[0]?.id).toBe(workspaceId)
+    expect(stored.defaultLlmConnection).toBe('conn-a')
   })
 
   it('WSID-02: a deliberately emptied config with no claimable traces stays empty', () => {
