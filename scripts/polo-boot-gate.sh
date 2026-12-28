@@ -11,13 +11,15 @@
 #   scripts/polo-boot-gate.sh <path-to-Polo AI.app> <scenario> [...scenario]
 #
 # Scenarios:
-#   boot01  real config (~/.polo-ai, credentials.enc present in place)
+#   boot01  copy of the real config (~/.polo-ai) when it exists, else a clean
+#           throwaway dir — the real dir itself is never booted (POO-579 U1)
 #   boot02  clean throwaway config dir
 #   boot03  repro-state config dir from $POLO573_REPRO_CONFIG
 #           (a config dir whose credentials.enc carries an admin_token entry;
 #           skipped with a notice when the variable is unset)
 #   boot04  after boot01: diag.log must record `boot_completed` and must NOT
-#           record a fresh `boot_watchdog_fired` for this run (BOOT-04 watchdog)
+#           record a fresh `boot_watchdog_fired` for this run (BOOT-04 watchdog);
+#           also runs against a copy of the real config dir, never the real one
 #
 # Env:
 #   POLO573_BOOT_WINDOW_S  CDP answer window in seconds (default 60)
@@ -68,8 +70,22 @@ boot_once() {
   echo "$verdict $cpu $log $PORT $INSTANCE"
 }
 
+# POO-579 U1: 测试与验收绝不直接对真实配置目录启动。真实目录存在时先整份
+# 拷贝到一次性工作目录再对副本启动；不存在则直接建一次性目录。
+copy_or_create_config_workdir() {
+  local dst="$1"
+  if [ -d "$HOME/.polo-ai" ]; then
+    cp -R "$HOME/.polo-ai" "$dst" || { echo "BOOT gate ERROR: copy real config failed: $HOME/.polo-ai -> $dst" >&2; return 1; }
+  else
+    mkdir -p "$dst" || { echo "BOOT gate ERROR: mkdir failed: $dst" >&2; return 1; }
+  fi
+}
+
 scenario_boot01() {
-  local out; out="$(boot_once "$HOME/.polo-ai" boot01)"; local r; r="$(echo "$out" | awk '{print $1}')"
+  local cfg="$WORK/boot01-config"
+  copy_or_create_config_workdir "$cfg" || return 1
+  local out; out="$(boot_once "$cfg" boot01)"; local r; r="$(echo "$out" | awk '{print $1}')"
+  rm -rf "$cfg"
   if [[ "$r" == BOOT_OK* ]]; then
     echo "BOOT boot01 PASS $out"
     return 0
@@ -108,21 +124,25 @@ scenario_boot03() {
 scenario_boot04() {
   # BOOT-04: the fixed boot chain must be observable. A fresh boot01-style run
   # (clean config, isolated instance) must end with `boot_completed` in diag.log
-  # and must not fire the watchdog. Run against the DEFAULT config dir only if
-  # it exists; otherwise a throwaway dir still exercises the watchdog wiring.
-  local cfg="$HOME/.polo-ai"
-  [ -d "$cfg" ] || { cfg="$WORK/boot04-config"; mkdir -p "$cfg"; }
+  # and must not fire the watchdog. POO-579 U1: run against a COPY of the real
+  # config dir (never the real one) when it exists; otherwise a throwaway dir
+  # still exercises the watchdog wiring. The copied diag.log keeps the real
+  # history so the before/after verdict is unchanged.
+  local cfg="$WORK/boot04-config"
+  copy_or_create_config_workdir "$cfg" || return 1
   local diag="$cfg/logs/diag.log"
   local before=0
   [ -f "$diag" ] && before="$(grep -c 'boot_watchdog_fired\|boot_completed' "$diag" 2>/dev/null)"
   local out; out="$(boot_once "$cfg" boot04)"; local r; r="$(echo "$out" | awk '{print $1}')"
   if [[ "$r" != BOOT_OK* ]]; then
     echo "BOOT boot04 FAIL boot-did-not-complete $out"
+    rm -rf "$cfg"
     return 1
   fi
   sleep 1
   if [ ! -f "$diag" ]; then
     echo "BOOT boot04 FAIL diag.log missing after boot"
+    rm -rf "$cfg"
     return 1
   fi
   local completed fired after
@@ -131,12 +151,15 @@ scenario_boot04() {
   after=$((completed + fired))
   if [ "$completed" -lt 1 ]; then
     echo "BOOT boot04 FAIL no boot_completed in diag.log"
+    rm -rf "$cfg"
     return 1
   fi
   if [ "$after" -le "$before" ]; then
     echo "BOOT boot04 FAIL diag events did not advance (before=$before after=$after)"
+    rm -rf "$cfg"
     return 1
   fi
+  rm -rf "$cfg"
   echo "BOOT boot04 PASS boot_completed recorded ($completed total), watchdog did not fire on healthy boot"
   return 0
 }
