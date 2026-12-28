@@ -51,7 +51,9 @@ export function PlanModeRequestPill({ request, onResolve }: PlanModeRequestPillP
       <div
         className={cn(
           'inline-flex max-w-full flex-wrap items-center gap-2 rounded-full border border-border bg-surface',
-          'py-1 pl-3 pr-1.5 shadow-[0_4px_14px_rgba(0,0,0,0.10)]',
+          // craft-styles rule: only approved shadow tiers — the float uses the
+          // composer-card tier (workbench pg-pill 的 4px/14px 归到 middle 档).
+          'py-1 pl-3 pr-1.5 shadow-middle',
         )}
       >
         <Sparkles className="h-3.5 w-3.5 shrink-0 text-info" aria-hidden="true" />
@@ -80,7 +82,7 @@ export function PlanModeRequestPill({ request, onResolve }: PlanModeRequestPillP
           className={cn(
             'inline-flex h-[22px] shrink-0 items-center rounded-full px-2.5',
             'text-[11.5px] font-medium text-muted-foreground',
-            'shadow-[inset_0_0_0_1px_rgba(0,0,0,0.10)] transition-colors hover:text-foreground',
+            'border border-border transition-colors hover:text-foreground',
             'focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent',
           )}
         >
