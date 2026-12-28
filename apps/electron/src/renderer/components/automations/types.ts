@@ -15,6 +15,7 @@ import type { PermissionMode } from '../../../shared/types'
 import type { ThinkingLevel } from '@polo-ai/shared/agent/thinking-levels'
 import { DEFAULT_WEBHOOK_METHOD } from './constants'
 import i18n from 'i18next'
+import { decodePermissionState } from '@polo-ai/shared/sessions/permission-state-codec'
 
 // ============================================================================
 // Automation System Types (mirrored from packages/shared/src/automations/types.ts)
@@ -349,7 +350,6 @@ export function getEventDisplayName(event: AutomationTrigger): string {
   // ladder before the raw event name. The stored event value is never rewritten.
   return i18n.t(`automations.event.${event}`, { defaultValue: EVENT_DISPLAY_NAMES[event] ?? event })
 }
-
 /** Maps permission mode values to user-friendly labels */
 export const PERMISSION_DISPLAY_NAMES: Record<PermissionMode, string> = {
   'ask':       'Ask',
@@ -358,13 +358,16 @@ export const PERMISSION_DISPLAY_NAMES: Record<PermissionMode, string> = {
 
 // POO-565: stored automation records keep the legacy 'safe' spelling (the
 // schema retains it for存量), so the display accepts the raw stored string.
-// POO-567 (Explore 清单清理): the retired read-only spellings ('safe'/
-// 'explore') and a missing mode all display under the overlay's single name
-// — Plan (D8); the mode.safe label key is gone.
+// POO-567 (Explore 清单清理): the retired read-only spellings decode through
+// the storage-boundary codec (lint:legacy-safe-mode), and — like a missing
+// mode — display under the overlay's single name, Plan (D8); the mode.safe
+// label key is gone.
 export function getPermissionDisplayName(mode?: PermissionMode | string): string {
   if (!mode) return i18n.t('mode.planDisplayName')
-  if (mode === 'safe' || mode === 'explore') return i18n.t('mode.planDisplayName')
-  return i18n.t(`mode.${mode}`, { defaultValue: PERMISSION_DISPLAY_NAMES[mode as PermissionMode] ?? mode })
+  const decoded = decodePermissionState({ permissionMode: mode })
+  if (decoded?.planMode) return i18n.t('mode.planDisplayName')
+  const runtime = decoded?.permissionMode ?? mode
+  return i18n.t(`mode.${runtime}`, { defaultValue: PERMISSION_DISPLAY_NAMES[runtime as PermissionMode] ?? runtime })
 }
 
 // ============================================================================
