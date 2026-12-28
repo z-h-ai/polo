@@ -1166,6 +1166,23 @@ export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHand
   })
 }
 
+async function readStoredWecomCredentials(
+  accountId: string,
+  productSpaceId: string,
+): Promise<WecomCredentials | null> {
+  try {
+    const stored = await getCredentialManager().get({
+      type: 'connector',
+      accountId,
+      spaceId: productSpaceId,
+      connectorId: 'wecom',
+    })
+    return stored?.value ? parseWecomCredentialValue(stored.value) : null
+  } catch {
+    return null
+  }
+}
+
 /**
  * POO-486 U3 (真机重设计) — the WeCom QR pairing outcome wiring. The session
  * is created BEFORE the row flips (P1-5); outcomes drive the rows:
