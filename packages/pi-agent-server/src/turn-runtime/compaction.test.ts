@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'bun:test';
 import type { AgentMessage } from '@mariozechner/pi-agent-core';
 import {
+  appendCompactionEvent,
   createCompactionChain,
   dropTrailingErrorAssistant,
   hasCompactionAfterLastUsage,
@@ -216,5 +217,56 @@ describe('POO-479 unit 3 — runCompactionWithDeadline (timeout)', () => {
     expect(events).toEqual(['deadline', 'abortCompaction']);
     expect(aborts).toBe(1);
     expect(clock.pending()).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// POO-568 A1 — appendCompactionEvent (polo.compaction-event jsonl entries)
+// ---------------------------------------------------------------------------
+
+describe('appendCompactionEvent', () => {
+  const ENVELOPE_EVENT = {
+    kind: 'envelope' as const,
+    toolName: 'bash',
+    path: '/tmp/session/long_responses/envelope.txt',
+    bytes: 48_000,
+    estTokens: 12_000,
+  };
+
+  function fakeSession() {
+    const entries: Array<{ customType: string; data: unknown }> = [];
+    return {
+      entries,
+      sessionManager: {
+        appendCustomEntry(customType: string, data?: unknown) {
+          entries.push({ customType, data });
+          return `entry-${entries.length}`;
+        },
+      },
+    };
+  }
+
+  it('writes a polo.compaction-event custom entry carrying the event data', () => {
+    const session = fakeSession();
+    appendCompactionEvent(session, ENVELOPE_EVENT);
+    expect(session.entries).toEqual([
+      { customType: 'polo.compaction-event', data: ENVELOPE_EVENT },
+    ]);
+  });
+
+  it('no session (ephemeral / not yet created) is a silent no-op', () => {
+    expect(() => appendCompactionEvent(null, ENVELOPE_EVENT)).not.toThrow();
+    expect(() => appendCompactionEvent(undefined, ENVELOPE_EVENT)).not.toThrow();
+  });
+
+  it('a failing append (closed store) never breaks the tool path', () => {
+    const throwingSession = {
+      sessionManager: {
+        appendCustomEntry() {
+          throw new Error('session store closed');
+        },
+      },
+    };
+    expect(() => appendCompactionEvent(throwingSession, ENVELOPE_EVENT)).not.toThrow();
   });
 });

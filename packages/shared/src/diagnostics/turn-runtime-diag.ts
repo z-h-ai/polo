@@ -21,13 +21,67 @@
  *  - Never throws; a missing sink or a failing write is swallowed.
  */
 
-export interface TurnRuntimeDiagEvent {
+/** POO-479: a poisoning observer hook is a bug worth one line. */
+export interface TurnRuntimeHookFailedDiagEvent {
   event: 'turn_runtime_hook_failed';
   /** Fixed machine token: the hook name (e.g. `onProviderEvent`). */
   hook: string;
   /** Bounded scrubbed error summary — machine categories, never payloads. */
   reason: string;
 }
+
+/**
+ * POO-568 A3: the request-time microcompact transform failed unexpectedly.
+ * It falls back to the untouched request context (never breaks the request),
+ * but the failure is a bug worth one line — same policy as hook failures.
+ */
+export interface MicrocompactFailedDiagEvent {
+  event: 'microcompact_failed';
+  /** Bounded scrubbed error summary — machine categories, never payloads. */
+  reason: string;
+}
+
+/**
+ * POO-568 review P1-1: the pressure reading had NO assistant usage to
+ * calibrate against (first request / usage-less history) and fell back to
+ * the pure message-copy estimate. Bounded: only requests before the first
+ * valid usage can emit it.
+ */
+export interface MicrocompactEstimateFallbackDiagEvent {
+  event: 'microcompact_estimate_fallback';
+  /** Bounded machine summary: which fallback and the token numbers. */
+  reason: string;
+}
+
+/**
+ * POO-568 review P1-1: the self-calibration took effect for the FIRST time
+ * on this session (fixed overhead added to the message estimate) — one line
+ * per install for the acceptance ledger.
+ */
+export interface MicrocompactEstimateCalibratedDiagEvent {
+  event: 'microcompact_estimate_calibrated';
+  /** Bounded machine summary: the calibration value and its two inputs. */
+  reason: string;
+}
+
+/**
+ * POO-569 B2: the approved-plan reinjection SKIPPED this turn's plan section
+ * — the contextPin path failed containment (realpath outside plans/) or the
+ * file went missing. One line per skip; the injection lifecycle must stay
+ * observable (越界或缺失跳过记事件, plan B2).
+ */
+export interface ReinjectPlanSkippedDiagEvent {
+  event: 'reinject_plan_skipped';
+  /** Bounded machine summary: which check failed and with which path. */
+  reason: string;
+}
+
+export type TurnRuntimeDiagEvent =
+  | TurnRuntimeHookFailedDiagEvent
+  | MicrocompactFailedDiagEvent
+  | MicrocompactEstimateFallbackDiagEvent
+  | MicrocompactEstimateCalibratedDiagEvent
+  | ReinjectPlanSkippedDiagEvent;
 
 type TurnRuntimeDiagWriter = (event: TurnRuntimeDiagEvent) => void;
 
@@ -78,7 +132,9 @@ function installExitFlush(): void {
 
 function writeStderrHookFailure(event: TurnRuntimeDiagEvent): void {
   installExitFlush();
-  const line = `[turn-runtime] hook failed: ${event.hook}: ${event.reason}\n`;
+  const line = event.event === 'turn_runtime_hook_failed'
+    ? `[turn-runtime] hook failed: ${event.hook}: ${event.reason}\n`
+    : `[turn-runtime] ${event.event}: ${event.reason}\n`;
   if (pendingLine === line) {
     pendingDuplicates += 1;
     if (pendingDuplicates >= STDERR_MERGE_CAP) flushTurnRuntimeDiagStderr();

@@ -446,6 +446,7 @@ const configState: {
   browserFastDeciderEnabled?: boolean
   thinkingPolicy?: unknown
   delegatePolicy?: unknown
+  compactionAutomation?: boolean
 } = {
   adminUrl: 'https://admin.example.com',
   adminConfigVersion: undefined,
@@ -456,6 +457,7 @@ const configState: {
   browserFastDeciderEnabled: undefined,
   delegatePolicy: undefined,
   thinkingPolicy: undefined,
+  compactionAutomation: undefined,
 }
 
 // POO-435: exposed so tests can observe the thinking-policy re-resolution
@@ -653,6 +655,12 @@ mock.module('@polo-ai/shared/config', () => ({
   getAdminThinkingPolicy: () => configState.thinkingPolicy,
   setAdminThinkingPolicy: (policy: unknown) => {
     configState.thinkingPolicy = policy
+  },
+  // POO-568 compaction automation: admin.ts now imports the setter through
+  // the barrel — the mock must provide it (captured like its siblings; the
+  // parser is exercised by the compaction-automation suite).
+  setAdminCompactionAutomation: (enabled: unknown) => {
+    configState.compactionAutomation = enabled === true
   },
 }))
 
@@ -2262,6 +2270,42 @@ describe('registerAdminHandlers', () => {
 
     expect(result).toMatchObject({ success: true })
     expect(configState.thinkingPolicy).toBeUndefined()
+  })
+
+  it('persists a literal-true compactionAutomation from the sync response and clears on anything else (POO-568)', async () => {
+    managerState.tokens = {
+      accessToken: 'access-token',
+      refreshToken: 'refresh-token',
+      expiresAt: Date.now() + 3600_000,
+      userId: 'user-1',
+      username: 'admin',
+      displayName: 'Admin User',
+    }
+    adminClientBehavior.getLlmConnections = async () => ({
+      configVersion: 'config-v1',
+      connections: [adminConnection()],
+      defaultConnection: 'admin-anthropic',
+      compactionAutomation: true,
+    })
+    const { syncConnections } = createHarness()
+
+    const result = await syncConnections({ clientId: 'client-1', workspaceId: null, webContentsId: null })
+
+    expect(result).toMatchObject({ success: true })
+    // P2-4: the setter runs — the literal true lands in stored config.
+    expect(configState.compactionAutomation).toBe(true)
+
+    // Lenient parse: anything but the literal true clears the switch
+    // (fail closed, 运营不配即关).
+    adminClientBehavior.getLlmConnections = async () => ({
+      configVersion: 'config-v2',
+      connections: [adminConnection()],
+      defaultConnection: 'admin-anthropic',
+      compactionAutomation: 'yes',
+    })
+    await syncConnections({ clientId: 'client-1', workspaceId: null, webContentsId: null })
+
+    expect(configState.compactionAutomation).toBe(false)
   })
 
   it('fires the session manager thinking-policy re-resolution only when the policy changed (POO-435)', async () => {

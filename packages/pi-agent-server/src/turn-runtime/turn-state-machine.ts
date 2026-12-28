@@ -63,7 +63,9 @@ export type TurnReason =
   /** POO-534 (plan §3.6): the pre-delivery check wait timed out — the reply released, FR-24 的自查兜底端（diag only）. */
   | 'pre_deliver_verify_timeout'
   /** POO-534 (FR-17): the SECOND pre-delivery check still failed — the reply released with the trace (the unfixed issues go back to the master). */
-  | 'pre_deliver_check_failed';
+  | 'pre_deliver_check_failed'
+  /** POO-569 B4: the compaction-loop breaker refused a NEEDED auto compaction (third consecutive rapid refill) — the turn ends `compaction_failed` without one. */
+  | 'compaction_loop_breaker';
 
 /**
  * The auto counters reported on every `polo_turn_end` (plan §3). Unit 3 only

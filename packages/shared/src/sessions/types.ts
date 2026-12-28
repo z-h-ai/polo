@@ -92,6 +92,8 @@ export const SESSION_PERSISTENT_FIELDS = [
   'sharedUrl', 'sharedId', 'sharedWriteToken',
   // Plan execution
   'pendingPlanExecution',
+  // POO-569 B2: the approved-plan marker (compaction reinjection, D6)
+  'approvedPlan',
   // Pending agent question (request_user_input)
   'pendingQuestion',
   // Recoverable "answer committed, waiting for agent resume" state
@@ -335,6 +337,22 @@ export interface SessionConfig {
     executionDispatched?: boolean;
   };
   /**
+   * POO-569 B2: the approved-plan marker — written when the user accepts a
+   * plan (accept / accept-and-compact / messaging accept), INDEPENDENT of
+   * pendingPlanExecution (which the execution dispatch clears and which
+   * therefore cannot cover a mid-execution AUTO compaction). While set, the
+   * worker reinjects the plan file's full text after every compaction (D6);
+   * cleared only by an explicit clearApprovedPlan (the 565 manual-off /
+   * 「不做了」exits wire in at integration) or overwritten by the next
+   * accept.
+   */
+  approvedPlan?: {
+    /** Absolute path of the approved plan file (原始绝对路径). */
+    planPath: string;
+    /** Epoch ms of the accept. */
+    approvedAt: number;
+  };
+  /**
    * Authoritative pending agent question (request_user_input). While set,
    * the desktop input area is taken over by the question UI and the agent
    * turn is paused via a QuestionRequested handoff.
@@ -555,6 +573,13 @@ export interface SessionHeader {
     awaitingCompaction: boolean;
     /** Whether execution has already been dispatched from the UI. */
     executionDispatched?: boolean;
+  };
+  /** POO-569 B2: the approved-plan marker (compaction reinjection, D6). */
+  approvedPlan?: {
+    /** Absolute path of the approved plan file (原始绝对路径). */
+    planPath: string;
+    /** Epoch ms of the accept. */
+    approvedAt: number;
   };
   /**
    * Authoritative pending agent question (request_user_input) — included in

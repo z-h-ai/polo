@@ -1457,6 +1457,10 @@ export class MessagingGateway {
     })
 
     try {
+      // POO-569 B2: the approved-plan marker lands BEFORE /compact (写入标记
+      // 先于发消息) — the manual compaction injects nothing itself; the next
+      // turn's reinjection reads this marker (D6, the messaging accept path).
+      await this.sessionManager.setApprovedPlan(entry.sessionId, entry.planPath)
       await this.sessionManager.setPendingPlanExecution(entry.sessionId, entry.planPath)
       await this.sessionManager.sendMessage(entry.sessionId, '/compact')
       await adapter.sendText(

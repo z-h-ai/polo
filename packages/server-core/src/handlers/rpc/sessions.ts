@@ -845,6 +845,8 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
     'markCompactionComplete',
     'markPendingPlanExecutionDispatched',
     'clearPendingPlanExecution',
+    'setApprovedPlan',
+    'clearApprovedPlan',
     'addAnnotation',
     'removeAnnotation',
     // POO-134: Goal lifecycle commands mutate the session's authoritative Goal
@@ -1020,6 +1022,11 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
         return sessionManager.markPendingPlanExecutionDispatched(sessionId)
       case 'clearPendingPlanExecution':
         return sessionManager.clearPendingPlanExecution(sessionId)
+      // POO-569 B2: the approved-plan marker (compaction reinjection, D6).
+      case 'setApprovedPlan':
+        return sessionManager.setApprovedPlan(sessionId, command.planPath)
+      case 'clearApprovedPlan':
+        return sessionManager.clearApprovedPlan(sessionId)
       case 'addAnnotation':
         return sessionManager.addMessageAnnotation(sessionId, command.messageId, command.annotation)
       case 'removeAnnotation':

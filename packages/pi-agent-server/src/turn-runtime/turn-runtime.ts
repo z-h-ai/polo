@@ -161,6 +161,7 @@ const RECOVERY_REMINDER: Record<'text' | 'thinking' | 'empty' | 'split', { kind:
   split: { kind: 'plan-split', content: PLAN_SPLIT_REMINDER_TEXT },
 };
 import {
+  COMPACTION_LOOP_BREAKER_THRESHOLD,
   dropTrailingErrorAssistant,
   estimateContextTokensOfMessages,
   overflowProximity,
@@ -169,6 +170,7 @@ import {
   type SerializedCompactions,
 } from './compaction.ts';
 import { createPiPromptEventDrain } from '../prompt-turn-context.ts';
+import type { ReinjectExecutor } from './reinject.ts';
 
 // ---------------------------------------------------------------------------
 // mergeUsage (plan §3, restored by POO-480 unit 6 per §7 ruling ④ — unit 3
@@ -347,6 +349,21 @@ export interface TurnRuntimeDeps {
   emitError(message: string, code: string): void;
   /** Real reserveTokens from Polo's pinned settings manager (16384 default). */
   reserveTokens(): number;
+  /**
+   * POO-569 B4: consecutive rapid refills derived from the session branch
+   * entries (compaction.ts) — consulted by the compaction-loop breaker
+   * before every needed AUTO compaction. Optional so the scripted-session
+   * unit tests can omit it; absent = the breaker never trips.
+   */
+  consecutiveRapidRefills?(): number;
+  /**
+   * POO-569 B1: the post-compaction reinjection executor (reinject.ts). The
+   * judgment and idempotence live inside it; the runtime calls it at exactly
+   * three points (turn start, pre-send compaction success, overflow-recovery
+   * success) — never in the manual /compact path. Optional — absent = the
+   * pre-B1 behaviour byte-for-byte (plus TURN_RUNTIME_FLAGS.postCompactionReinject).
+   */
+  reinject?: ReinjectExecutor;
   /** The session's compaction chain (serializes manual + runtime compactions). */
   compactionChain: SerializedCompactions;
   compactionInstructions?: string;
@@ -1901,9 +1918,31 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
         // record's already-credited items must NOT count as this round's
         // progress; only credits earned during the round do.
         captureRoundStartCredited();
+        // POO-569 B1: the turn-start reinjection — a compaction since the last
+        // injection (a manual /compact included) puts the restored context
+        // back BEFORE the pre-send judgment reads the occupancy (the injected
+        // bytes are part of what it must judge). Never a manual-compact
+        // completion path — this runs inside THIS turn's loop, serialized.
+        if (TURN_RUNTIME_FLAGS.postCompactionReinject && deps.reinject) {
+          const injected = await deps.reinject.maybeReinject();
+          if (checkHalted()) return;
+          if (injected) debug('context restored at turn start');
+        }
         // --- pre-send compaction (flag + threshold; failure → send anyway) ---
         if (TURN_RUNTIME_FLAGS.preSendCompaction
           && preSendCompactionDue(deps.session, deps.reserveTokens())) {
+          // POO-569 B4: the compaction-loop breaker — a THIRD consecutive
+          // rapid refill refuses the compaction and ENDS THE TURN here (plan
+          // 最易做错 #6: not a skip-and-send; the message never leaves, the
+          // outcome is compaction_failed and the reason drives the
+          //「可手动 /compact 或新开会话」copy).
+          if (TURN_RUNTIME_FLAGS.compactionLoopBreaker
+            && (deps.consecutiveRapidRefills?.() ?? 0) >= COMPACTION_LOOP_BREAKER_THRESHOLD) {
+            reasons.add('compaction_loop_breaker');
+            debug('compaction loop breaker tripped at pre-send — ending the turn without compacting');
+            finalize('compaction_failed');
+            return;
+          }
           debug('context nearing the window — compacting before send');
           const ok = await runCompactionStep('pre-send');
           if (checkHalted()) return;
@@ -1920,6 +1959,14 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
             // the session entries — the old index no longer points past this
             // turn's user message. Everything from HERE on is this turn's.
             reanchorJudgmentBaseline();
+            // POO-569 B1: the compaction is the newest entry → due; put the
+            // restored context back before the model request goes out.
+            if (TURN_RUNTIME_FLAGS.postCompactionReinject && deps.reinject) {
+              const injected = await deps.reinject.maybeReinject();
+              if (checkHalted()) return;
+              if (checkAborted()) return;
+              if (injected) debug('context restored after the pre-send compaction');
+            }
           }
         }
 
@@ -1963,6 +2010,17 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
             // word-list match (already established by the verdict) AND the
             // window proximity from the message state.
             && isTrueOverflow(overflowPatterns, RATE_LIMIT_ERROR_PATTERNS, snapshot.errorMessage, overflowProximity(deps.session, deps.reserveTokens(), compactedThisTurn))) {
+            // POO-569 B4: the breaker gates the RECOVERY compaction too — the
+            // held overflow error still releases verbatim through finalize
+            // (the red card lands) and the turn ends compaction_failed with
+            // the breaker reason. Budget NOT spent: no recovery was attempted.
+            if (TURN_RUNTIME_FLAGS.compactionLoopBreaker
+              && (deps.consecutiveRapidRefills?.() ?? 0) >= COMPACTION_LOOP_BREAKER_THRESHOLD) {
+              reasons.add('compaction_loop_breaker');
+              debug('compaction loop breaker tripped at overflow recovery — ending the turn without compacting');
+              finalize('compaction_failed');
+              return;
+            }
             // --- recovering: true overflow (word list AND near the window) ---
             counters.overflowResends += 1;
             const compacted = await runCompactionStep('overflow-recovery');
@@ -1983,6 +2041,13 @@ export function createTurnRuntime(deps: TurnRuntimeDeps): TurnRuntime {
             // the resent reply must be scanned from HERE (the old anchor would
             // sit above it and the recovery's outcome would be misjudged).
             reanchorJudgmentBaseline();
+            // POO-569 B1: restore the context BEFORE the recovery resend.
+            if (TURN_RUNTIME_FLAGS.postCompactionReinject && deps.reinject) {
+              const injected = await deps.reinject.maybeReinject();
+              if (checkHalted()) return;
+              if (checkAborted()) return;
+              if (injected) debug('context restored after the recovery compaction');
+            }
             // The recovery resend is COMMITTED: the ORIGINAL overflow error
             // never surfaces now — a successful recovery is invisible to the
             // user (TC-BASE-03). Discard it HERE (not after the await): an

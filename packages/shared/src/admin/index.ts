@@ -48,3 +48,4 @@ export * from './project-skills-contract.ts';
 export * from './project-automations-contract.ts';
 export * from './me-profile.ts';
 export * from './delegate-policy.ts';
+export * from './compaction-automation.ts';

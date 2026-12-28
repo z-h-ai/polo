@@ -79,15 +79,36 @@ import type {
   SimpleStreamOptions,
 } from '@mariozechner/pi-ai';
 import type { AgentSession } from '@mariozechner/pi-coding-agent';
-import type { StreamFn } from '@mariozechner/pi-agent-core';
+import type { AgentMessage, StreamFn } from '@mariozechner/pi-agent-core';
 import { OUTPUT_LIMITS } from './params.ts';
 import { TURN_RUNTIME_FLAGS } from '../../../shared/src/turn-runtime-flags.ts';
 import { writeTurnRuntimeDiagEvent } from '../../../shared/src/diagnostics/turn-runtime-diag.ts';
+import { calculateContextTokens, estimateTokens } from '@mariozechner/pi-coding-agent';
+import {
+  applyMicrocompact,
+  buildClearedPlaceholder,
+  estimateRequestTokens,
+  planMicrocompact,
+  toolResultText,
+  type MicrocompactPressureReadings,
+} from './microcompact.ts';
 
 /** The registered per-request output limit for a model (plan Q1). */
 export function registeredOutputLimit(model: Model<Api>): number {
   return model.maxTokens > 0 ? model.maxTokens : OUTPUT_LIMITS.unregisteredDefault;
 }
+
+/**
+ * The text the SDK's convertToLlm prefixes onto a compactionSummary message
+ * when shaping the request copy (pi-coding-agent core/messages.ts's
+ * COMPACTION_SUMMARY_PREFIX — the package root does not re-export the
+ * constant and its exports map forbids the deep import, so the value is
+ * pinned here). output-limit.microcompact.test.ts derives the prefix from
+ * the SDK's own convertToLlm output and asserts this copy byte-for-byte, so
+ * an upstream wording change cannot silently disable the staleness guard.
+ */
+export const SDK_COMPACTION_SUMMARY_PREFIX =
+  'The conversation history before this point was compacted into the following summary:\n\n<summary>\n';
 
 /**
  * The downgrade/raise decision surface. Kept as an injectable object so the
@@ -416,4 +437,386 @@ function errorEventFor(error: unknown, model: Model<Api>): AssistantMessageEvent
     timestamp: Date.now(),
   };
   return { type: 'error', reason: 'error', error: message };
+}
+
+// ---------------------------------------------------------------------------
+// POO-568 A3 — pressure-triggered microcompact (wraps OUTSIDE/UPSTREAM of the
+// output-limit wrapper; see installMicrocompactStream)
+// ---------------------------------------------------------------------------
+
+export interface MicrocompactClearedInfo {
+  clearedToolCallIds: string[];
+  /** Absolute paths the full texts were persisted to (原始绝对路径). */
+  files: string[];
+  tokensSaved: number;
+}
+
+/**
+ * The I/O and seam surface the wrapper needs, supplied by the session-server
+ * wiring (this module stays free of session/config imports):
+ *  - contextWindow / reserveTokens: the SAME two knobs as the pre-send
+ *    compaction threshold;
+ *  - writeClearedResult: persists one cleared result's FULL text before it
+ *    leaves the request; returning null (write failed) keeps that result
+ *    uncleared — a placeholder must never point at a missing file;
+ *  - onCleared: one fires per applied clear (jsonl event emission).
+ */
+export interface MicrocompactStreamDeps {
+  contextWindow(): number;
+  reserveTokens(): number;
+  writeClearedResult(candidate: { toolCallId: string; toolName: string; text: string }): string | null;
+  onCleared?(info: MicrocompactClearedInfo): void;
+  /**
+   * POO-568 review P1-3: the operational compaction-automation switch, read
+   * PER REQUEST. The main process flips the switch at any moment while the
+   * worker only re-reads its init value at session creation — judging the
+   * switch here (instead of only at install time) closes that window: a
+   * mid-run flip takes effect on the NEXT request in both directions.
+   * Absent → enabled (the install-time engineering gate already ran).
+   */
+  enabled?: () => boolean;
+}
+
+/**
+ * Per-install request-transform state (POO-568 review P1-2/P1-1):
+ *  - emittedClearedIds: toolCallIds an event already listed. The SESSION state
+ *    never shrinks (only request copies are slimmed), so every pressure
+ *    request re-plans the same candidates — the event must fire only when the
+ *    cleared set GROWS, listing only the newly cleared ids (unchanged set =
+ *    zero events).
+ *  - clearedPaths: the absolute path each emitted id's full text lives at.
+ *    Reused on later requests so the placeholder stays byte-identical without
+ *    calling the writer again (unchanged set = zero disk writes).
+ *  - calibrationAnnounced: the P1-1 self-calibration records its first
+ *    effective value once, for acceptance reconciliation.
+ *  - lastEmittedEstimate / lastEmittedMessageCount (review round 2, defect 1):
+ *    the message estimate of the request this install LAST let through —
+ *    cleared slots counted at their placeholder size — and its message count.
+ *    The calibration overhead is usage − THIS value (the estimate of the
+ *    request the provider's usage actually describes), never the current
+ *    copy's raw estimate: after a slim request the raw copy is already back
+ *    above the trigger, so max(0, usage − rawEstimate) would clamp to 0,
+ *    drop the reading below the threshold, let the next request go out FAT
+ *    and re-cross the window (the slim/fat oscillation the review measured).
+ */
+interface MicrocompactRequestState {
+  emittedClearedIds: Set<string>;
+  clearedPaths: Map<string, string>;
+  calibrationAnnounced: boolean;
+  lastEmittedEstimate: number | undefined;
+  lastEmittedMessageCount: number | undefined;
+}
+
+const MICROCOMPACT_INSTALLED = new WeakSet<object>();
+
+/**
+ * Wrap `session.agent.streamFn` so EVERY model request flows through the
+ * microcompact transform FIRST (install AFTER installOutputLimitStream —
+ * the transform therefore runs UPSTREAM of / outside the output-limit
+ * wrapper: the wrapper's transparent ladder resend reuses the
+ * ALREADY-transformed request copy rather than re-applying the transform;
+ * deterministic placeholders keep those resent bytes identical).
+ *
+ * Invariants (plan 最易做错 #4):
+ *  - Only the REQUEST COPY is reshaped: a fresh Context object with a fresh
+ *    messages array; session state and the caller's Context are untouched.
+ *  - Deterministic: the cleared-file name derives from the toolCallId
+ *    (cleared_*.txt), so an applied clear yields byte-stable request
+ *    prefixes → the prompt cache keeps hitting on the NEXT request.
+ *  - Idempotent: already-cleared placeholders are never re-planned.
+ *  - Bounded amplification (review P1-2): the session state never shrinks,
+ *    so every pressure request re-plans the same candidates — disk writes
+ *    are skipped for already-cleared ids and the jsonl event fires only when
+ *    the cleared set grows (listing the new ids only). Unchanged set = zero
+ *    writes, zero events.
+ *  - Failure isolation: an unexpected transform error is a one-line diag
+ *    event (`microcompact_failed`) and the ORIGINAL context goes out.
+ */
+export function installMicrocompactStream(
+  session: { agent: { streamFn: StreamFn } },
+  deps: MicrocompactStreamDeps,
+): void {
+  if (!TURN_RUNTIME_FLAGS.compactionAutomation) return;
+  if (MICROCOMPACT_INSTALLED.has(session)) return;
+  MICROCOMPACT_INSTALLED.add(session);
+  const innerStreamFn: StreamFn = session.agent.streamFn;
+  const state: MicrocompactRequestState = {
+    emittedClearedIds: new Set(),
+    clearedPaths: new Map(),
+    calibrationAnnounced: false,
+    lastEmittedEstimate: undefined,
+    lastEmittedMessageCount: undefined,
+  };
+  session.agent.streamFn = (model, context, options) =>
+    innerStreamFn(model, microcompactContext(context, deps, state), options ?? {});
+}
+
+/**
+ * The last valid assistant usage in the request copy — its context total via
+ * SDK calculateContextTokens plus the message INDEX it sits at (the
+ * staleness guard needs the position, not just the value). The SAME source
+ * the pre-send compaction threshold reads — compaction.ts's
+ * estimateContextTokensOfMessages 口径: aborted/error placeholders and
+ * usage-less messages are skipped. Undefined when no valid usage exists
+ * (fresh session).
+ */
+function lastAssistantUsageContextTokens(
+  messages: readonly AgentMessage[],
+): { tokens: number; index: number } | undefined {
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index] as unknown as
+      | { role?: string; stopReason?: string; usage?: { totalTokens?: number; input?: number; output?: number; cacheRead?: number; cacheWrite?: number } }
+      | undefined;
+    if (message?.role !== 'assistant') continue;
+    if (message.stopReason === 'aborted' || message.stopReason === 'error') continue;
+    if (!message.usage || typeof message.usage !== 'object') continue;
+    const usage = message.usage;
+    return {
+      tokens: calculateContextTokens({
+        totalTokens: usage.totalTokens ?? 0,
+        input: usage.input ?? 0,
+        output: usage.output ?? 0,
+        cacheRead: usage.cacheRead ?? 0,
+        cacheWrite: usage.cacheWrite ?? 0,
+      } as Parameters<typeof calculateContextTokens>[0]),
+      index,
+    };
+  }
+  return undefined;
+}
+
+/** Flat text of a user-message content (string or text blocks; others ignored). */
+function messageTextOf(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  let text = '';
+  for (const block of content) {
+    if (block && typeof block === 'object' && (block as { type?: unknown }).type === 'text') {
+      text += (block as { text?: unknown }).text ?? '';
+    }
+  }
+  return text;
+}
+
+/**
+ * P1-1 review round 2, defect 2 — guard ①: whether the copy's last valid
+ * usage is STALE — a compaction summary with a timestamp at or after it.
+ * The copy sees the SDK's convertToLlm shape — a compactionSummary message
+ * arrives as a USER message whose text starts with
+ * SDK_COMPACTION_SUMMARY_PREFIX — and the judgment mirrors compaction.ts's
+ * hasCompactionAfterLastUsage (the SDK's own staleness check:
+ * `assistantMessage.timestamp <= compaction timestamp`): the kept tail
+ * still carries PRE-compaction usage, and calibrating against it would read
+ * the huge pre-compaction request as today's occupancy (clearing results in
+ * a ~43k-token context, as the review's probe measured).
+ */
+function hasCompactionAfterLastUsageInCopy(
+  messages: readonly AgentMessage[],
+  lastUsage: { tokens: number; index: number },
+): boolean {
+  const usageMessage = messages[lastUsage.index] as unknown as { timestamp?: number } | undefined;
+  const lastUsageAt = usageMessage?.timestamp ?? -1;
+  let lastCompactionAt: number | undefined;
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index] as unknown as
+      | { role?: string; timestamp?: number; content?: unknown }
+      | undefined;
+    if (message?.role !== 'user') continue;
+    if (!messageTextOf(message.content).startsWith(SDK_COMPACTION_SUMMARY_PREFIX)) continue;
+    lastCompactionAt = message.timestamp ?? -1;
+    break;
+  }
+  if (lastCompactionAt === undefined) return false;
+  return lastUsageAt <= lastCompactionAt;
+}
+
+/** Transform one request's context copy, or return it unchanged. */
+function microcompactContext(context: Context, deps: MicrocompactStreamDeps, state: MicrocompactRequestState): Context {
+  try {
+    // P1-3: the operational switch is judged PER REQUEST, before any dep read
+    // — off → the untouched context object goes out (byte-identical to the
+    // pre-feature path). Inside the try (review round 2 P2-2): a throwing
+    // enabled() is an observer bug, isolated like every other dep read.
+    if (deps.enabled?.() === false) {
+      // A bypassed request still shapes the provider's next usage — the
+      // recorded emission goes stale, so drop it (the next enabled request
+      // falls back to the pure estimate for one round rather than calibrate
+      // against an unrelated emission).
+      state.lastEmittedEstimate = undefined;
+      state.lastEmittedMessageCount = undefined;
+      return context;
+    }
+    const messageEstimate = estimateRequestTokens(context.messages);
+    // P1-1 self-calibration (review round 2 rework): the message-copy
+    // estimate (chars/4 over the messages only) systematically lags the
+    // pre-send compaction check, which reads provider usage including the
+    // fixed per-request overhead (system prompt, tool definitions, skill
+    // catalog) — and Chinese text halves the chars/4 guess. The fixed-
+    // overhead term is usage − the estimate of the request this install
+    // LAST EMITTED (cleared slots at placeholder size) — the request the
+    // usage value actually describes. The usage value itself is NEVER the
+    // reading and the subtrahend is NEVER the current copy's raw estimate:
+    // after a slim request the raw copy is back above the trigger, so
+    // max(0, usage − rawEstimate) would clamp to 0 and swing the reading
+    // between slim and fat (review round 2, defect 1).
+    const usage = lastAssistantUsageContextTokens(context.messages);
+    const recordedEstimate = state.lastEmittedEstimate;
+    const recordedCount = state.lastEmittedMessageCount;
+    const emissionRecorded = recordedEstimate !== undefined && recordedCount !== undefined;
+    let contextTokens = messageEstimate;
+    if (usage === undefined) {
+      // No occupancy evidence beyond the message estimate (first request /
+      // usage-less history): pure estimate fallback, one diag line per such
+      // request for the acceptance ledger.
+      writeTurnRuntimeDiagEvent({
+        event: 'microcompact_estimate_fallback',
+        reason: `no assistant usage in request copy; messages-estimate ${messageEstimate} tokens`,
+      });
+    } else if (!emissionRecorded) {
+      // Usage exists but this install never recorded an emitted-request
+      // estimate (first request through a fresh install / just re-enabled):
+      // no honest subtrahend — pure estimate.
+      writeTurnRuntimeDiagEvent({
+        event: 'microcompact_estimate_fallback',
+        reason: `no last-emitted estimate recorded yet; messages-estimate ${messageEstimate} tokens`,
+      });
+    } else if (hasCompactionAfterLastUsageInCopy(context.messages, usage)) {
+      // P1-1 review round 2, defect 2 — guard ①: a compaction summary at or
+      // after the last usage → that usage is PRE-compaction kept-tail
+      // staleness (same judgment as compaction.ts's
+      // hasCompactionAfterLastUsage); reading it as current occupancy would
+      // clear results in a small post-compaction context and record a bogus
+      // calibration.
+      writeTurnRuntimeDiagEvent({
+        event: 'microcompact_estimate_fallback',
+        reason: `compaction after the last usage (stale pre-compaction usage); messages-estimate ${messageEstimate} tokens`,
+      });
+    } else if (context.messages.length < recordedCount) {
+      // P1-1 review round 2, defect 2 — guard ②: fewer messages than the
+      // last emitted request → a compaction or truncation happened upstream;
+      // neither the recorded emission nor the usage describes this copy.
+      writeTurnRuntimeDiagEvent({
+        event: 'microcompact_estimate_fallback',
+        reason: `request copy holds fewer messages than the last emitted request (${context.messages.length} < ${recordedCount}); messages-estimate ${messageEstimate} tokens`,
+      });
+    } else {
+      const overhead = Math.max(0, usage.tokens - recordedEstimate);
+      contextTokens = messageEstimate + overhead;
+      if (overhead > 0 && !state.calibrationAnnounced) {
+        state.calibrationAnnounced = true;
+        writeTurnRuntimeDiagEvent({
+          event: 'microcompact_estimate_calibrated',
+          reason: `fixed-overhead calibration ${overhead} tokens (usage ${usage.tokens} − last-emitted estimate ${recordedEstimate})`,
+        });
+      }
+    }
+    const readings: MicrocompactPressureReadings = {
+      // The occupancy reading is THIS request's raw message estimate — pure
+      // and deterministic per request (no staleness), same estimator as the
+      // envelope threshold — plus the fixed-overhead calibration above.
+      contextTokens,
+      contextWindow: deps.contextWindow(),
+      reserveTokens: deps.reserveTokens(),
+    };
+    const plan = planMicrocompact(context.messages, readings);
+    // Record what THIS request leaves as its emitted message estimate —
+    // cleared slots at their placeholder size — and its message count: the
+    // calibration subtrahend of the NEXT request (review round 2, defect 1).
+    const recordEmittedEstimate = (emittedEstimate: number): void => {
+      state.lastEmittedEstimate = Math.max(0, emittedEstimate);
+      state.lastEmittedMessageCount = context.messages.length;
+    };
+    if (plan.decision !== 'applied' || plan.candidates.length === 0) {
+      recordEmittedEstimate(messageEstimate);
+      return context;
+    }
+
+    const replacements: Array<{ index: number; path: string; estTokens: number }> = [];
+    const newlyCleared: Array<{ toolCallId: string; path: string; estTokens: number }> = [];
+    for (const candidate of plan.candidates) {
+      const message = context.messages[candidate.index] as unknown as
+        | { role?: string; content?: readonly unknown[] }
+        | undefined;
+      if (!message || message.role !== 'toolResult') continue;
+      const text = toolResultText(message.content ?? []);
+      if (!text) continue;
+      // P1-2: an already-emitted id keeps its recorded path — the placeholder
+      // stays byte-identical WITHOUT another disk write.
+      let path: string | null | undefined = state.clearedPaths.get(candidate.toolCallId);
+      if (path === undefined) {
+        path = deps.writeClearedResult({
+          toolCallId: candidate.toolCallId,
+          toolName: candidate.toolName,
+          text,
+        });
+        // Write failed → the full text would be lost: keep the result as-is.
+        if (!path) continue;
+      }
+      replacements.push({ index: candidate.index, path, estTokens: candidate.estTokens });
+      if (!state.emittedClearedIds.has(candidate.toolCallId)) {
+        newlyCleared.push({ toolCallId: candidate.toolCallId, path, estTokens: candidate.estTokens });
+      }
+    }
+    if (replacements.length === 0) {
+      recordEmittedEstimate(messageEstimate);
+      return context;
+    }
+
+    // P2-3 (review round 2): clearedToolCallIds is deliberately NOT
+    // destructured — the jsonl event lists newlyCleared only (P1-2), while
+    // applyMicrocompact's own list would re-count every already-cleared
+    // re-application.
+    const { messages: next } = applyMicrocompact(context.messages, replacements);
+    // P1-2: the event fires only when the cleared set GREW, listing the new
+    // ids only — an unchanged set emits nothing (and wrote nothing above).
+    if (newlyCleared.length > 0) {
+      for (const cleared of newlyCleared) {
+        state.emittedClearedIds.add(cleared.toolCallId);
+        state.clearedPaths.set(cleared.toolCallId, cleared.path);
+      }
+      // P2-6: tokensSaved is recomputed from the candidates ACTUALLY cleared
+      // (writes succeeded) minus their placeholder cost — the plan's number
+      // assumes every planned candidate landed.
+      const tokensSaved = Math.max(0, newlyCleared.reduce((sum, cleared) => {
+        const placeholderCost = estimateTokens({
+          role: 'user',
+          content: buildClearedPlaceholder(cleared.path, cleared.estTokens),
+          timestamp: 0,
+        } as Parameters<typeof estimateTokens>[0]);
+        return sum + cleared.estTokens - placeholderCost;
+      }, 0));
+      try {
+        deps.onCleared?.({
+          clearedToolCallIds: newlyCleared.map(cleared => cleared.toolCallId),
+          files: newlyCleared.map(cleared => cleared.path),
+          tokensSaved,
+        });
+      } catch {
+        // Observability must never break the request path.
+      }
+    }
+    recordEmittedEstimate(messageEstimate - replacements.reduce((sum, replacement) => {
+      const placeholderCost = estimateTokens({
+        role: 'user',
+        content: buildClearedPlaceholder(replacement.path, replacement.estTokens),
+        timestamp: 0,
+      } as Parameters<typeof estimateTokens>[0]);
+      return sum + replacement.estTokens - placeholderCost;
+    }, 0));
+    // Fresh Context object — the caller's context is never mutated.
+    // (AgentMessage[] ⊇ Message[]: the narrowed toolResults stay Messages.)
+    return { ...context, messages: next as unknown as Context['messages'] };
+  } catch (error) {
+    // The emitted estimate could not be established — drop the recorded
+    // values (the next request falls back to the pure estimate instead of
+    // calibrating against an unknown emission).
+    state.lastEmittedEstimate = undefined;
+    state.lastEmittedMessageCount = undefined;
+    const reason = error instanceof Error ? error.message : String(error);
+    writeTurnRuntimeDiagEvent({
+      event: 'microcompact_failed',
+      reason: reason.length > 200 ? reason.slice(0, 197) + '…' : reason,
+    });
+    return context;
+  }
 }

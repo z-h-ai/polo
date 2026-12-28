@@ -86,7 +86,9 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
   let tmpRoot: string
   let sm: InstanceType<typeof SessionManager>
   let events: Array<Record<string, unknown>>
-  let chatCalls: Array<{ message: string; attachments: unknown; options: unknown }>
+  // options is a free-form ChatOptions bag in these pins; typed loosely so
+  // key existence assertions (options?.satisfiedSkillSlugs) typecheck.
+  let chatCalls: Array<{ message: string; attachments: unknown; options: Record<string, unknown> | undefined }>
   // Patch A3: the fake agent records every redirect() text; `redirectSteers`
   // flips the return value (default false = today's queue-after-failed-steer
   // behavior the earlier tests rely on).
@@ -185,7 +187,7 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
         return redirectSteers
       },
       chat: async function* (message: string, attachments: unknown, options: unknown) {
-        chatCalls.push({ message, attachments, options })
+        chatCalls.push({ message, attachments, options: options as Record<string, unknown> | undefined })
         for (const event of yields) yield event
       },
     }
@@ -422,7 +424,12 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     await sm.sendMessage('sm-mention-queued', 'follow-up without mentions')
     expect(chatCalls).toHaveLength(1)
     expect(chatCalls[0]!.message).not.toContain('<invoked_skills>')
-    expect(chatCalls[0]!.options).toBeUndefined()
+    // POO-570 review P1-7: options may now legitimately carry rawUserText
+    // (hidden frames rode this send — the interruption reminder); the pin
+    // here is NO SKILL STAGING, so the skill keys are what's asserted.
+    expect(chatCalls[0]!.options?.satisfiedSkillSlugs).toBeUndefined()
+    expect(chatCalls[0]!.options?.unavailableSkillSlugs).toBeUndefined()
+    expect(chatCalls[0]!.options?.invokedSkillsContext).toBeUndefined()
     // The follow-up turn's completion drained the FIFO: the queued message
     // replays asynchronously through sendMessage(existingMessageId), and
     // since patch A3 that replay DOES assemble from the snapshot (covered by
@@ -638,7 +645,11 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
       await new Promise(resolve => setTimeout(resolve, 10))
     }
     expect(chatCalls).toHaveLength(1)
-    expect(chatCalls[0]!.options).toBeUndefined()
+    // POO-570 review P1-7: rawUserText may ride (frames on the replay);
+    // the pin is NO SKILL STAGING — assert the skill keys.
+    expect(chatCalls[0]!.options?.satisfiedSkillSlugs).toBeUndefined()
+    expect(chatCalls[0]!.options?.unavailableSkillSlugs).toBeUndefined()
+    expect(chatCalls[0]!.options?.invokedSkillsContext).toBeUndefined()
     expect(chatCalls[0]!.message).not.toContain('<invoked_skills>')
   }, 20_000)
 
@@ -845,7 +856,7 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     const gate = new Promise<void>(resolve => { releaseTurn = resolve })
     const fakeAgent = installAgent()
     ;(fakeAgent as unknown as { chat: unknown }).chat = async function* (message: string, attachments: unknown, options: unknown) {
-      chatCalls.push({ message, attachments, options })
+      chatCalls.push({ message, attachments, options: options as Record<string, unknown> | undefined })
       if (chatCalls.length === 1) await gate
       for (const event of [{ type: 'complete' as const }]) yield event
     }
@@ -1017,7 +1028,11 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     // Exactly one replay — the fallback must NOT have double-started a turn.
     expect(chatCalls).toHaveLength(2)
     expect(chatCalls[1]!.message).toContain('follow-up without mentions')
-    expect(chatCalls[1]!.options).toBeUndefined()
+    // POO-570 review P1-7: rawUserText may ride (frames on this send); the
+    // pin is NO SKILL STAGING — assert the skill keys.
+    expect(chatCalls[1]!.options?.satisfiedSkillSlugs).toBeUndefined()
+    expect(chatCalls[1]!.options?.unavailableSkillSlugs).toBeUndefined()
+    expect(chatCalls[1]!.options?.invokedSkillsContext).toBeUndefined()
     expect(managed.messageQueue).toHaveLength(0)
   }, 20_000)
 
@@ -1036,7 +1051,7 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     let releaseControl: () => void = () => {}
     const turnGate = new Promise<void>(resolve => { releaseControl = resolve })
     ;(fakeAgent as unknown as { chat: unknown }).chat = async function* (message: string, attachments: unknown, options: unknown) {
-      chatCalls.push({ message, attachments, options })
+      chatCalls.push({ message, attachments, options: options as Record<string, unknown> | undefined })
       if (chatCalls.length === 1) await turnGate
       if (pendingSteer !== null) {
         const text = pendingSteer
@@ -1126,7 +1141,7 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
       invocationSources.push(source as string | undefined)
     }
     ;(fakeAgent as unknown as { chat: unknown }).chat = async function* (message: string, attachments: unknown, options: unknown) {
-      chatCalls.push({ message, attachments, options })
+      chatCalls.push({ message, attachments, options: options as Record<string, unknown> | undefined })
       if (chatCalls.length === 1) await turnGate
       if (pendingSteer !== null) {
         const text = pendingSteer
@@ -1229,7 +1244,7 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     const turnGate2 = new Promise<void>(resolve => { releaseTurn2 = resolve })
     let pendingSteer2: string | null = null
     ;(fakeAgent as unknown as { chat: unknown }).chat = async function* (message: string, attachments: unknown, options: unknown) {
-      chatCalls.push({ message, attachments, options })
+      chatCalls.push({ message, attachments, options: options as Record<string, unknown> | undefined })
       if (chatCalls.length === 1) await turnGate1
       if (chatCalls.length === 2) {
         await turnGate2
@@ -1322,7 +1337,7 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     let releaseControl: () => void = () => {}
     const turnGate = new Promise<void>(resolve => { releaseControl = resolve })
     ;(fakeAgent as unknown as { chat: unknown }).chat = async function* (message: string, attachments: unknown, options: unknown) {
-      chatCalls.push({ message, attachments, options })
+      chatCalls.push({ message, attachments, options: options as Record<string, unknown> | undefined })
       if (chatCalls.length === 1) await turnGate
       for (const event of [{ type: 'complete' as const }]) yield event
     }
@@ -1386,7 +1401,7 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     let releaseControl: () => void = () => {}
     const turnGate = new Promise<void>(resolve => { releaseControl = resolve })
     ;(fakeAgent as unknown as { chat: unknown }).chat = async function* (message: string, attachments: unknown, options: unknown) {
-      chatCalls.push({ message, attachments, options })
+      chatCalls.push({ message, attachments, options: options as Record<string, unknown> | undefined })
       if (chatCalls.length === 1) await turnGate
       for (const event of [{ type: 'complete' as const }]) yield event
     }
@@ -1451,7 +1466,7 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     let releaseControl: () => void = () => {}
     const turnGate = new Promise<void>(resolve => { releaseControl = resolve })
     ;(fakeAgent as unknown as { chat: unknown }).chat = async function* (message: string, attachments: unknown, options: unknown) {
-      chatCalls.push({ message, attachments, options })
+      chatCalls.push({ message, attachments, options: options as Record<string, unknown> | undefined })
       if (chatCalls.length === 1) await turnGate
       for (const event of [{ type: 'complete' as const }]) yield event
     }

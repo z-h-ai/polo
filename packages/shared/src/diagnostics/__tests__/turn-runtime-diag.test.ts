@@ -89,9 +89,24 @@ describe('turn-runtime-diag stderr sink (review P3)', () => {
 
   it('the installed writer path never touches stderr', () => {
     const seen: string[] = [];
-    setTurnRuntimeDiagWriter(event => { seen.push(`${event.hook}:${event.reason}`); });
+    // POO-568: the event union widened (microcompact_failed joined); the
+    // writer narrows by discriminator — the assertion intent is unchanged.
+    setTurnRuntimeDiagWriter(event => {
+      if (event.event !== 'turn_runtime_hook_failed') return;
+      seen.push(`${event.hook}:${event.reason}`);
+    });
     writeTurnRuntimeDiagEvent({ event: 'turn_runtime_hook_failed', hook: 'onProviderEvent', reason: 'boom' });
     expect(seen).toEqual(['onProviderEvent:boom']);
+    expect(stderr!.mock.calls).toHaveLength(0);
+  });
+
+  it('POO-568: a microcompact_failed event reaches the installed writer and stays off stderr', () => {
+    const seen: Array<{ event: string; reason: string }> = [];
+    setTurnRuntimeDiagWriter(event => {
+      if (event.event === 'microcompact_failed') seen.push({ event: event.event, reason: event.reason });
+    });
+    writeTurnRuntimeDiagEvent({ event: 'microcompact_failed', reason: 'transform blew up' });
+    expect(seen).toEqual([{ event: 'microcompact_failed', reason: 'transform blew up' }]);
     expect(stderr!.mock.calls).toHaveLength(0);
   });
 });

@@ -428,8 +428,12 @@ export interface Message {
   // U4 gains the three plan info markers: plan_no_progress (the two-rounds
   // stop note), plan_paused (the Stop-button / app-quit paused marker) and
   // plan_completed (the done-fold summary row).
+  // POO-569 B4: gains 'compaction_loop_breaker' — the compaction-loop
+  // breaker's stop note (same 重新发送 affordance family as
+  // compaction_failed, but its own copy explaining manual /compact or a new
+  // session).
   statusType?: 'compacting' | 'compaction_complete' | 'response_interrupted' | 'continuing' | 'verifying'
-    | 'no_response' | 'turn_incomplete' | 'turn_stalled' | 'compaction_failed'
+    | 'no_response' | 'turn_incomplete' | 'turn_stalled' | 'compaction_failed' | 'compaction_loop_breaker'
     | 'plan_no_progress' | 'plan_paused' | 'plan_completed';
   /** POO-481 U4: remaining (non-completed) step count at note time — the note's second line renders it. */
   planRemaining?: number;
@@ -560,7 +564,7 @@ export interface StoredMessage {
   // same localized rows it streamed (writeSessionJsonl serializes the whole
   // message; this union documents what reload consumers may switch on).
   statusType?: 'compacting' | 'compaction_complete' | 'response_interrupted' | 'continuing' | 'verifying'
-    | 'no_response' | 'turn_incomplete' | 'turn_stalled' | 'compaction_failed'
+    | 'no_response' | 'turn_incomplete' | 'turn_stalled' | 'compaction_failed' | 'compaction_loop_breaker'
     | 'plan_no_progress' | 'plan_paused' | 'plan_completed';
   /** POO-481 U4: remaining (non-completed) step count at note time (persisted for reload). */
   planRemaining?: number;

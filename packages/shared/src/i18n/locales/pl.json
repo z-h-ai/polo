@@ -873,6 +873,7 @@
   "chat.tokensUsed": "Użyto {{displayCount}} tokenów",
   "chat.turnDetails": "Szczegóły tury",
   "chat.turnStop.compactionFailed": "Nie udało się uporządkować wcześniejszej rozmowy, więc ta wiadomość nie została jeszcze wysłana.",
+  "chat.turnStop.compactionLoop": "Rozmowa zaraz po porządkowaniu kilka razy z rzędu natychmiast się zapełniła, więc zatrzymałem automatyczne porządkowanie, aby uniknąć pętli. Wyślij /compact, aby uporządkować ręcznie, lub rozpocznij nową sesję.",
   "chat.turnStop.incomplete": "Ta część nie została ukończona, więc praca została wstrzymana. Odpowiedz czymkolwiek, a praca będzie kontynuowana od tego miejsca.",
   "chat.turnStop.noResponse": "Ta wiadomość nie otrzymała odpowiedzi.",
   "chat.turnStop.planNoProgress": "Dwie rundy z rzędu bez postępu, więc zatrzymałem się tutaj. Odpowiedz cokolwiek, a będzie kontynuować od miejsca, w którym skończył.",

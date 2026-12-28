@@ -24,6 +24,7 @@ import type { SdkMcpServerConfig } from '../agent/backend/types.ts';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { isLocalMcpEnabled } from '../workspaces/storage.ts';
+import { isCompactionAutomationActive } from '../config/storage.ts';
 import { guardLargeResult } from '../utils/large-response.ts';
 import {
   saveBinaryResponse,
@@ -451,7 +452,13 @@ export class McpClientPool {
           sessionPath: this.sessionPath,
           toolName: proxyName,
           input: args,
+          // POO-568 review P2-1: the summarize callback is passed as-is and
+          // the automation switch is resolved LAZILY inside guardLargeResult's
+          // large-result branch (envelopeMode) — small results must not pay a
+          // synchronous config read per tool call. Envelope mode drops the
+          // callback there: preview + path, no mini-model call (裁决 1).
           summarize: this.summarizeCallback,
+          envelopeMode: () => isCompactionAutomationActive(),
         });
         if (guarded) {
           return { content: guarded, isError: false };

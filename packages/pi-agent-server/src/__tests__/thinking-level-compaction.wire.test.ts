@@ -46,11 +46,12 @@ const thinkingShape = (body: any) => ({
 
 interface CompactionScenarioOptions {
   modelId: string
-  /** Per-model contextWindow override; a tiny window makes pi's threshold
-   *  auto-compaction fire after the first turn (shouldCompact is
-   *  `contextTokens > contextWindow - reserveTokens` with reserveTokens
-   *  defaulting to 16384, so contextWindow < reserveTokens always compacts
-   *  once a turn reports usage). */
+  /** Per-model contextWindow override; a tiny window makes the turn
+   *  runtime's pre-send compaction fire after the first turn (shouldCompact
+   *  is `contextTokens > contextWindow - reserveTokens`; POO-569 B0 makes
+   *  reserveTokens the per-model min(outReserve, window) + 13000, so
+   *  contextWindow < that reserve always compacts once a turn reports
+   *  usage). */
   contextWindow?: number
   /** Length of the fake assistant reply, in chars (big replies give
    *  prepareCompaction enough tokens to cut against keepRecentTokens). */
@@ -220,10 +221,10 @@ test('manual compact: deepseek summarization request is disabled, the next promp
 
 test('POO-479 unit 3: the second turn past the threshold PRE-SENDS compaction through the thinking pin, then replies at the session level', async () => {
   // The turn runtime (not the engine — autonomy is pinned OFF since unit 2)
-  // owns "when to compact". With a tiny declared window (2000 < reserve
-  // 16384) the threshold formula `contextTokens > contextWindow -
-  // reserveTokens` fires for ANY usage, so the SECOND prompt pre-sends a
-  // compaction first. The summary request must carry the pinned OFF shape
+  // owns "when to compact". With a tiny declared window (2000 < the B0
+  // reserve min(outReserve, window) + 13000) the threshold formula
+  // `contextTokens > contextWindow - reserveTokens` fires for ANY usage, so
+  // the SECOND prompt pre-sends a compaction first. The summary request must carry the pinned OFF shape
   // and arrive BEFORE the turn's own reply request; the reply itself goes
   // out at the session level (pin restored on compaction_end).
   const captured = await runCompactionScenario({ modelId: 'deepseek-flash', contextWindow: 2000, replyChars: 120_000 }, async io => {
