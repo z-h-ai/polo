@@ -358,10 +358,12 @@ export const PERMISSION_DISPLAY_NAMES: Record<PermissionMode, string> = {
 
 // POO-565: stored automation records keep the legacy 'safe' spelling (the
 // schema retains it for存量), so the display accepts the raw stored string.
-// POO-567 (Explore 清单清理): the fallback label for a missing mode is the
-// plan overlay's display name — 'safe' is retired and its label key is gone.
+// POO-567 (Explore 清单清理): the retired read-only spellings ('safe'/
+// 'explore') and a missing mode all display under the overlay's single name
+// — Plan (D8); the mode.safe label key is gone.
 export function getPermissionDisplayName(mode?: PermissionMode | string): string {
   if (!mode) return i18n.t('mode.planDisplayName')
+  if (mode === 'safe' || mode === 'explore') return i18n.t('mode.planDisplayName')
   return i18n.t(`mode.${mode}`, { defaultValue: PERMISSION_DISPLAY_NAMES[mode as PermissionMode] ?? mode })
 }
 
