@@ -682,8 +682,6 @@ const EXPECTED_CHANNELS: string[] = [
   "workspaces:get",
   "workspaces:recoveryNotice",
   "workspaces:updateRemote"
-]
-]
 ];
 
 const EXPECTED_COUNT = EXPECTED_CHANNELS.length
