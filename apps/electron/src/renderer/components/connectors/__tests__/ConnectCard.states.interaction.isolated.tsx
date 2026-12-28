@@ -623,3 +623,155 @@ describe('POO-577 U5 失败提示', () => {
     expect(new Set(heights).size).toBe(1)
   })
 })
+
+// ---------------------------------------------------------------------------
+// POO-577 U5 — the failure toast: a「再试一次」action that re-issues the same
+// connect, an 8s stay, the detail bucket's sentence when the reason family
+// has none, a 3s same-cause dedupe — and a CANCEL surfaces nothing.
+// ---------------------------------------------------------------------------
+
+describe('POO-577 U5 失败提示', () => {
+  const toastError = (): jest.Mock => toast.error as unknown as jest.Mock
+
+  beforeEach(() => {
+    toastError().mockClear()
+  })
+
+  it('失败推送 → toast.error 带「再试一次」action；detail 文案优先；点击即重新发起同连接；停留 8 秒', async () => {
+    await renderMarket([])
+    expect(screen.getByTestId('connector-market-view')).toBeTruthy()
+    act(() => {
+      pushFailure({ connectorId: 'feishu', reason: 'cli_error', detail: 'tool_error' })
+    })
+    expect(toast.error).toHaveBeenCalledTimes(1)
+    const [message, options] = toastError().mock.calls[0] as [string, { action: { label: string; onClick: () => void }; duration: number }]
+    // POO-577 复审 4: the detail bucket speaks FIRST —「官方组件出了问题」
+    // must surface even when the reason family has its own sentence.
+    expect(message).toBe(i18n.t('connector.fail.detail.toolError', { name: i18n.t('connector.bundle.feishu.name') }))
+    expect(options.duration).toBe(8000)
+    expect(options.action.label).toBe(i18n.t('connector.fail.retry'))
+    expect(connectorsConnect).not.toHaveBeenCalled()
+    options.action.onClick()
+    // No credentials option — the retry rides the saved flow.
+    await waitFor(() => expect(connectorsConnect).toHaveBeenCalledWith('feishu', undefined))
+  })
+
+  it('复审 8：已连接时「再试一次」不发 RPC；RPC 拒绝弹出诚实文案而非静默', async () => {
+    await renderMarket([])
+    // A DIFFERENT cause than the sibling test — the module-level dedupe map
+    // persists across tests and would swallow a repeated feishu+cli_error.
+    act(() => {
+      pushFailure({ connectorId: 'feishu', reason: 'network_error', detail: 'network' })
+    })
+    const [, options] = toastError().mock.calls[0] as [string, { action: { label: string; onClick: () => void } }]
+    // The card is ALREADY connected → the retry is a no-op.
+    act(() => {
+      store = [row('feishu', 'connected')]
+      pushChanged()
+    })
+    connectorsConnect.mockClear()
+    options.action.onClick()
+    expect(connectorsConnect).not.toHaveBeenCalled()
+    // Not connected anymore → the retry fires; a rejected RPC surfaces the
+    // SAME honest copy the manual click path uses (never unhandled).
+    act(() => {
+      store = []
+      pushChanged()
+    })
+    connectorsConnect.mockImplementationOnce(async () => {
+      throw new Error('CONNECT_CLI_MISSING')
+    })
+    options.action.onClick()
+    await waitFor(() => expect(toastError()).toHaveBeenLastCalledWith(i18n.t('connector.feishu.connectFailed')))
+    expect(connectorsConnect).toHaveBeenCalledWith('feishu', undefined)
+  })
+
+  it('复审 11：去重窗口过后同因可再弹（接缝缩窗验证）', async () => {
+    const { setFailureToastDedupeMsForTests } = await import('@/hooks/useConnectors')
+    try {
+      setFailureToastDedupeMsForTests(0)
+      await renderMarket([])
+      const before = toastError().mock.calls.length
+      act(() => {
+        pushFailure({ connectorId: 'wecom', reason: 'network_error', detail: 'network' })
+        pushFailure({ connectorId: 'wecom', reason: 'network_error', detail: 'network' })
+      })
+      // Window 0 → both pushes surface (the production 3s window keeps one).
+      expect(toastError().mock.calls.length).toBe(before + 2)
+    } finally {
+      setFailureToastDedupeMsForTests(null)
+    }
+  })
+
+  it('原因族没有文案时按 detail 选人话：wecom timeout + qr_expired → 二维码过期句', async () => {
+    await renderMarket([])
+    act(() => {
+      pushFailure({ connectorId: 'wecom', reason: 'timeout', detail: 'qr_expired' })
+    })
+    expect(toast.error).toHaveBeenCalledTimes(1)
+    const [message, options] = toastError().mock.calls[0] as [string, { action: { label: string; onClick: () => void } }]
+    expect(message).toBe(i18n.t('connector.fail.detail.qrExpired'))
+    expect(options.action.label).toBe(i18n.t('connector.fail.retry'))
+  })
+
+  it('取消（user_cancelled）不弹任何提示', async () => {
+    await renderMarket([])
+    act(() => {
+      pushFailure({ connectorId: 'dingtalk', reason: 'user_cancelled' })
+    })
+    expect(toast.error).not.toHaveBeenCalled()
+  })
+
+  it('同因去重：同一 connector+reason(+detail) 3 秒内只弹一次', async () => {
+    await renderMarket([])
+    const before = toastError().mock.calls.length
+    act(() => {
+      pushFailure({ connectorId: 'dingtalk', reason: 'cli_error', detail: 'tool_error' })
+      pushFailure({ connectorId: 'dingtalk', reason: 'cli_error', detail: 'tool_error' })
+    })
+    expect(toastError().mock.calls.length).toBe(before + 1)
+    // A DIFFERENT cause still surfaces its own toast.
+    act(() => {
+      pushFailure({ connectorId: 'dingtalk', reason: 'spawn_failed' })
+    })
+    expect(toastError().mock.calls.length).toBe(before + 2)
+  })
+
+  it('二轮 4⑧：非零去重窗口内只弹一次，窗口过后同因可再弹', async () => {
+    const { setFailureToastDedupeMsForTests } = await import('@/hooks/useConnectors')
+    try {
+      setFailureToastDedupeMsForTests(80)
+      await renderMarket([])
+      const before = toastError().mock.calls.length
+      act(() => {
+        pushFailure({ connectorId: 'dingtalk', reason: 'timeout', detail: 'qr_expired' })
+        pushFailure({ connectorId: 'dingtalk', reason: 'timeout', detail: 'qr_expired' })
+      })
+      // Inside the (shortened, non-zero) window: ONE toast.
+      expect(toastError().mock.calls.length).toBe(before + 1)
+      await new Promise((resolve) => setTimeout(resolve, 140))
+      act(() => {
+        pushFailure({ connectorId: 'dingtalk', reason: 'timeout', detail: 'qr_expired' })
+      })
+      // The window lapsed → the same cause surfaces again.
+      expect(toastError().mock.calls.length).toBe(before + 2)
+    } finally {
+      setFailureToastDedupeMsForTests(null)
+    }
+  })
+
+  it('卡片高度不变（既有用例回归）：失败推送后四卡 offsetHeight 仍相等', async () => {
+    await renderMarket([row('dingtalk', 'connecting')])
+    act(() => {
+      pushFailure({ connectorId: 'dingtalk', reason: 'cli_error' })
+      store = []
+      pushChanged()
+    })
+    await waitFor(() => expect(screen.getByTestId('connector-card-dingtalk').getAttribute('data-status')).toBe('idle'))
+    const grid = document.querySelector('[data-testid="connector-market-view"] .grid')
+    expect(grid?.className).toContain('auto-rows-fr')
+    const heights = ['feishu', 'wecom', 'wechat', 'dingtalk']
+      .map(id => screen.getByTestId(`connector-card-${id}`).offsetHeight)
+    expect(new Set(heights).size).toBe(1)
+  })
+})

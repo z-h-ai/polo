@@ -389,6 +389,7 @@ function failFastElectronApi(): unknown {
       }
       if (prop in target) return target[prop]
       if (KNOWN_ON.has(prop)) return () => UNSUBSCRIBE
+      if (prop === 'takeWorkspacesRecoveryNotice') return async () => null // POO-576 fixture debt: recovery-notice pull (deterministic null)
       throw new Error(`electronAPI fixture: unknown property "${prop}" — add it with a deterministic result or fix the production access`)
     },
     has(_target, prop: string | symbol) {

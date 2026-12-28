@@ -2,9 +2,12 @@
  * POO-484 — DMG 双击自动安装：zh/en 双语文案表（纯函数）。
  *
  * Polo 主进程没有自己的 i18n 机制（渲染层用 react-i18next），安装交接发生在
- * 渲染层起来之前，所以文案自带双表，按 app.getLocale() 以 zh 开头选 zh，
- * 其余走 en。键集合必须完全一致 —— 单测（locale 文案键完整性）保证。
- * 语义对齐 facts.md §7（Today 行为参照），文字全部自写。
+ * 渲染层起来之前，所以文案自带双表。POO-580：语言判定改读系统偏好语言
+ * （app.getPreferredSystemLanguages()[0]，调用方传入），zh 开头选 zh，其余走 en
+ * —— 应用只声明英文本地化时 app.getLocale() 在中文系统也返回 en，不能再用。
+ * POO-580：只读兜底确认框移除，buttonMove/buttonContinue/readonlyTitle/
+ * readonlyDetail 四键随之删除。键集合必须完全一致 —— 单测（locale 文案键
+ * 完整性）保证。语义对齐 facts.md §7（Today 行为参照），文字全部自写。
  */
 
 export type InstallLocale = 'zh' | 'en'
@@ -24,10 +27,6 @@ export interface InstallCopy {
   failureHintInstalled: string
   buttonStillOpen: string
   buttonQuit: string
-  buttonMove: string
-  buttonContinue: string
-  readonlyTitle: string
-  readonlyDetail: string
   menuAbout: string
   menuHide: string
   menuQuit: string
@@ -53,12 +52,9 @@ const zh: InstallCopy = {
   failureTitle: '无法自动安装 Polo AI',
   failureHint: '你可以从当前位置继续使用 Polo AI，之后也可以手动把它拖入“应用程序”。',
   failureHintInstalled: 'Polo AI 已装进“应用程序”，你可以稍后从那里打开，或继续从当前位置使用。',
-  buttonStillOpen: '仍打开',
+  // POO-580：失败框默认按钮文案从「仍打开」改为「先这样用」（按钮含义更直白）。
+  buttonStillOpen: '先这样用',
   buttonQuit: '退出',
-  buttonMove: '移动',
-  buttonContinue: '继续',
-  readonlyTitle: '要将 Polo AI 移到“应用程序”吗？',
-  readonlyDetail: '当前位置无法自动更新。移到“应用程序”后可以正常接收更新，你的数据会保留。',
   menuAbout: '关于 Polo AI',
   menuHide: '隐藏 Polo AI',
   menuQuit: '退出 Polo AI',
@@ -84,12 +80,8 @@ const en: InstallCopy = {
   failureTitle: 'Polo AI could not be installed automatically',
   failureHint: 'You can keep using Polo AI from its current location, or drag it into Applications manually later.',
   failureHintInstalled: 'Polo AI has been installed to Applications; you can open it from there later, or keep using the current copy.',
-  buttonStillOpen: 'Open Anyway',
+  buttonStillOpen: 'Keep Using',
   buttonQuit: 'Quit',
-  buttonMove: 'Move',
-  buttonContinue: 'Continue',
-  readonlyTitle: 'Move Polo AI to Applications?',
-  readonlyDetail: 'Polo AI cannot update itself from this location. Moving it to Applications keeps your data and enables automatic updates.',
   menuAbout: 'About Polo AI',
   menuHide: 'Hide Polo AI',
   menuQuit: 'Quit Polo AI',
@@ -107,7 +99,7 @@ const en: InstallCopy = {
 
 const TABLES: Record<InstallLocale, InstallCopy> = { zh, en }
 
-/** zh 开头（zh-CN / zh-TW…）选 zh，其余 en。 */
+/** zh 开头（zh-CN / zh-TW / zh-Hans-CN…）选 zh，其余 en。 */
 export function resolveLocale(osLocale: string | undefined): InstallLocale {
   return (osLocale ?? '').toLowerCase().startsWith('zh') ? 'zh' : 'en'
 }

@@ -1010,6 +1010,11 @@ export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHand
         // POO-577 U4-C-2: residual QR pairing behind a non-connecting card.
         settleResidualConnect(deps, `${triple.accountId}::${triple.productSpaceId}::wecom`, 'wecom')
       }
+      const saved = await readStoredWecomCredentials(triple.accountId, triple.productSpaceId)
+      if (saved) {
+        instances = await beginWecomConnect(server, triple.accountId, triple.productSpaceId, triple.workspaceId)
+        return instances.find(row => row.connectorId === connectorId) ?? null
+      }
       const qrSession = wecomDriver.startQrPairing(triple.accountId, triple.productSpaceId, {
         onVerificationUrl: (url) => {
           const wm = deps.windowManager
@@ -1159,6 +1164,23 @@ export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHand
     const instances = removeConnectorInstance(triple.accountId, triple.productSpaceId, rawConnectorId)
     pushInstancesChanged(server, triple.accountId, triple.productSpaceId, instances)
   })
+}
+
+async function readStoredWecomCredentials(
+  accountId: string,
+  productSpaceId: string,
+): Promise<WecomCredentials | null> {
+  try {
+    const stored = await getCredentialManager().get({
+      type: 'connector',
+      accountId,
+      spaceId: productSpaceId,
+      connectorId: 'wecom',
+    })
+    return stored?.value ? parseWecomCredentialValue(stored.value) : null
+  } catch {
+    return null
+  }
 }
 
 /**
