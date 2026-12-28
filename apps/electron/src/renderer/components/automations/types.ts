@@ -361,12 +361,11 @@ export const PERMISSION_DISPLAY_NAMES: Record<PermissionMode, string> = {
 // POO-567 (Explore 清单清理): the retired read-only spellings decode through
 // the storage-boundary codec (lint:legacy-safe-mode), and the mode.safe
 // label key is gone.
-// POO-567 review P2-4: a MISSING mode is not the plan overlay — the default
-// equals the workspace default (DEFAULT_PERMISSION_MODE = allow-all, 完全
-// 访问), so it displays the allow-all name; only an explicit overlay record
-// shows Plan (D8).
+// POO-567 review round-2 P1-B: a MISSING mode IS the plan overlay —
+// executePromptAutomation (SessionManager) decodes a missing/legacy 'safe'
+// as {ask, plan ON}, so the default display name is Plan (D8).
 export function getPermissionDisplayName(mode?: PermissionMode | string): string {
-  if (!mode) return i18n.t('mode.allow-all')
+  if (!mode) return i18n.t('mode.planDisplayName')
   const decoded = decodePermissionState({ permissionMode: mode })
   if (decoded?.planMode) return i18n.t('mode.planDisplayName')
   const runtime = decoded?.permissionMode ?? mode

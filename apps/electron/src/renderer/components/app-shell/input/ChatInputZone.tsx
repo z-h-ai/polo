@@ -378,7 +378,7 @@ export function ChatInputZoneBase({
             <div
               role="status"
               data-testid="plan-mode-request-float"
-              className="absolute bottom-full left-0 right-0 z-20"
+              className="pointer-events-none absolute bottom-full left-0 right-0 z-20"
             >
               <PlanModeRequestPill
                 request={pendingPlanModeRequest}

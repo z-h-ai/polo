@@ -1148,12 +1148,12 @@ export function handlePlanReviewResolved(
             ? {
               ...m,
               planReviewState: (event.action === 'accept' ? 'accepted' : event.action === 'revise' ? 'superseded' : 'discarded') as 'accepted' | 'superseded' | 'discarded',
-              // POO-567 review P2-1: the live session's mode IS the base mode
-              // at accept (the accept exit never touches it) — the same value
-              // the base records on the persisted plan message.
-              ...(event.action === 'accept' && (session.permissionMode === 'ask' || session.permissionMode === 'allow-all')
-                ? { planApprovedBaseMode: session.permissionMode }
-                : {}),
+              // POO-567 review round-2 P1-A: NO live planApprovedBaseMode
+              // stamping here — session.permissionMode on this object is the
+              // load-time value (never updated live; only sessionOptions are),
+              // so stamping it made the card head show a stale mode until
+              // reload. The head resolves via the options map live and the
+              // persisted planApprovedBaseMode after reload.
             }
             : m
         }),

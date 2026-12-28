@@ -48,7 +48,7 @@ export function PlanModeRequestPill({ request, onResolve }: PlanModeRequestPillP
   return (
     <div
       data-testid="plan-mode-request-pill"
-      className="mb-1.5 flex justify-start animate-[chat-status-slide-up_250ms_ease-out] motion-reduce:animate-none"
+      className="pointer-events-auto mb-1.5 flex justify-start animate-[chat-status-slide-up_250ms_ease-out] motion-reduce:animate-none"
     >
       <div
         className={cn(
