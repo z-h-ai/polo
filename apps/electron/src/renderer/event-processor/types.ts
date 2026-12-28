@@ -379,6 +379,29 @@ export interface PlanModeUnsupportedEvent {
 }
 
 /**
+ * POO-567 (D4/Q7-C): the model proactively requested plan mode — the
+ * confirmation capsule data. At most one live request per session; the
+ * persisted record rides Session.pendingPlanModeRequest for restart recovery.
+ */
+export interface PlanModeRequestEvent {
+  type: 'plan_mode_request'
+  sessionId: string
+  request: { requestId: string; reason: string }
+}
+
+/**
+ * POO-567 (Q22): a plan-mode request reached an outcome. `enter`/`execute`
+ * are the capsule clicks; `feedback` = the user sent a message instead;
+ * `timeout` = the wait window closed (the record persists for restart).
+ */
+export interface PlanModeRequestResolvedEvent {
+  type: 'plan_mode_request_resolved'
+  sessionId: string
+  requestId: string
+  action: 'enter' | 'execute' | 'feedback' | 'timeout'
+}
+
+/**
  * Session model changed event
  */
 export interface SessionModelChangedEvent {
@@ -623,6 +646,8 @@ export type AgentEvent =
   | PermissionModeChangedEvent
   | PlanModeChangedEvent
   | PlanModeUnsupportedEvent
+  | PlanModeRequestEvent
+  | PlanModeRequestResolvedEvent
   | PlanReviewResolvedEvent
   | SessionModelChangedEvent
   | LLMConnectionChangedEvent
@@ -657,6 +682,8 @@ export type Effect =
   | { type: 'plan_mode_changed'; sessionId: string; planMode: boolean; modeVersion?: number; changedAt?: string; changedBy?: 'user' | 'system' | 'restore' | 'automation' | 'unknown' }
   | { type: 'plan_review_resolved'; sessionId: string; action: 'accept' | 'revise' | 'discard'; planPath: string; feedback?: string }
   | { type: 'plan_mode_unsupported'; sessionId: string; reason: 'backend_unsupported' }
+  | { type: 'plan_mode_request'; sessionId: string; request: { requestId: string; reason: string } }
+  | { type: 'plan_mode_request_resolved'; sessionId: string; requestId: string; action: 'enter' | 'execute' | 'feedback' | 'timeout' }
   | { type: 'restore_input'; text: string }
   | { type: 'toast_error'; message: string }
   | { type: 'goal_projection'; sessionId: string; projection: GoalProjection }

@@ -47,6 +47,8 @@ import type {
   Effect,
   PlanModeChangedEvent,
   PlanModeUnsupportedEvent,
+  PlanModeRequestEvent,
+  PlanModeRequestResolvedEvent,
   PlanReviewResolvedEvent,
 } from '../types'
 import type { Message } from '../../../shared/types'
@@ -601,6 +603,46 @@ export function handlePlanModeUnsupported(
       type: 'plan_mode_unsupported',
       sessionId: event.sessionId,
       reason: event.reason,
+    }],
+  }
+}
+
+/**
+ * POO-567 (D4/Q7-C): handle plan_mode_request — forward the model's
+ * plan-mode confirmation request to the App layer as an effect. The capsule
+ * state itself is per-session App state (mirrors handlePlanModeChanged); the
+ * persisted record rides Session.pendingPlanModeRequest for restart recovery.
+ */
+export function handlePlanModeRequest(
+  state: SessionState,
+  event: PlanModeRequestEvent
+): ProcessResult {
+  return {
+    state,
+    effects: [{
+      type: 'plan_mode_request',
+      sessionId: event.sessionId,
+      request: event.request,
+    }],
+  }
+}
+
+/**
+ * POO-567 (Q22): handle plan_mode_request_resolved — forward the outcome so
+ * the App layer can collapse the capsule (requestId-conditional on the App
+ * side, mirroring question_resolved).
+ */
+export function handlePlanModeRequestResolved(
+  state: SessionState,
+  event: PlanModeRequestResolvedEvent
+): ProcessResult {
+  return {
+    state,
+    effects: [{
+      type: 'plan_mode_request_resolved',
+      sessionId: event.sessionId,
+      requestId: event.requestId,
+      action: event.action,
     }],
   }
 }
