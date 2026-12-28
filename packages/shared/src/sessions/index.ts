@@ -27,6 +27,11 @@ export type {
 
 // Field constants
 export { SESSION_PERSISTENT_FIELDS } from './types.ts';
+// NOTE(POO-565 U2): the permission-state codec is NOT re-exported here on
+// purpose — the sessions index pulls node-only modules (validation.ts etc.)
+// into any browser bundle that imports it. The codec is exposed through the
+// dedicated '@polo-ai/shared/sessions/permission-state-codec' exports entry
+// in package.json instead (browser-safe pure functions).
 
 export type { SessionStorage, SessionStorageOwner } from './session-storage.ts';
 export {

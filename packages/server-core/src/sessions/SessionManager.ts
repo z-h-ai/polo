@@ -157,7 +157,6 @@ import { appendFile, chmod, mkdir, open, readFile, realpath, rename, stat as fsS
 import { createHash, randomUUID } from 'node:crypto'
 import { type AgentEvent, setPermissionMode, hydratePreviousPermissionMode, getPermissionModeDiagnostics, cleanupModeState, type PermissionMode, unregisterSessionScopedToolCallbacks, registerSessionScopedToolCallbacks, installSessionScopedToolCallbackGuard, mergeSessionScopedToolCallbacks, type SessionScopedToolCallbacks, AbortReason, type AuthRequest, type AuthResult, type CredentialAuthRequest, createBrowserFastDecider, type BrowserPaneFns, generateConversationSummary, type SpawnSessionRequest, type SpawnSessionResult, BILLING_ERROR_HTTP_STATUS } from '@polo-ai/shared/agent'
 import { getPermissionMode, getPlanMode, setPlanMode, restorePermissionState } from '@polo-ai/shared/agent/mode-manager'
-import { decodePermissionState } from '@polo-ai/shared/sessions/permission-state-codec'
 // POO-438: warm assistant subprocess pool — the prewarm spec builder mirrors
 // PiAgent.spawnSubprocess's env construction; the pool itself is in shared.
 import { buildPiSubprocessEnvironment } from '@polo-ai/shared/agent/pi-agent'
@@ -252,45 +251,9 @@ import {
 } from '@polo-ai/shared/config'
 import type { ActiveSessionInfo, PermissionGrantOptions, SessionProcessingStatus } from '@polo-ai/core/types'
 import { loadWorkspaceConfig, migrateWorkspacePermissionModeDefaults } from '@polo-ai/shared/workspaces'
-import {
-  // Session persistence functions
-  updateSessionMetadata,
-  canUpdateSdkCwd,
-  setPendingPlanExecution as setStoredPendingPlanExecution,
-  markCompactionComplete as markStoredCompactionComplete,
-  markPendingPlanExecutionDispatched as markStoredPendingPlanExecutionDispatched,
-  clearPendingPlanExecution as clearStoredPendingPlanExecution,
-  getPendingPlanExecution as getStoredPendingPlanExecution,
-  setApprovedPlan as setStoredApprovedPlan,
-  clearApprovedPlan as clearStoredApprovedPlan,
-  getApprovedPlan as getStoredApprovedPlan,
-  getSessionAttachmentsPath,
-  getSessionPath as getSessionStoragePath,
-  generateSessionId,
-  getHeaderMetadataSignature,
-  serializeSession,
-  validateBundle,
-  type SessionBundle,
-  type DispatchMode,
-  type StoredSession,
-  type StoredMessage,
-  type SessionMetadata,
-  type SessionStatus,
-  type SessionHeader,
-  type PendingAgentResume,
-  type SessionHistoryMigration,
-  pickSessionFields,
-  WorkspaceSessionStorage,
-  projectSessionStoreRoot,
-  probeSessionStoreRoot,
-  invalidateSessionStoreProbeCache,
-  listProjectSessionStoreRoots,
-  readSessionMetadataFromRecord,
-  getMostRecentPlanFile,
-  type SessionStorage,
-  type SessionLastFresh,
-  type SessionAttentionKind,
-} from '@polo-ai/shared/sessions'
+import { // Session persistence functions
+  updateSessionMetadata, canUpdateSdkCwd, setPendingPlanExecution as setStoredPendingPlanExecution, markCompactionComplete as markStoredCompactionComplete, markPendingPlanExecutionDispatched as markStoredPendingPlanExecutionDispatched, clearPendingPlanExecution as clearStoredPendingPlanExecution, getPendingPlanExecution as getStoredPendingPlanExecution, setApprovedPlan as setStoredApprovedPlan, clearApprovedPlan as clearStoredApprovedPlan, getApprovedPlan as getStoredApprovedPlan, getSessionAttachmentsPath, getSessionPath as getSessionStoragePath, generateSessionId, getHeaderMetadataSignature, serializeSession, validateBundle, type SessionBundle, type DispatchMode, type StoredSession, type StoredMessage, type SessionMetadata, type SessionStatus, type SessionHeader, type PendingAgentResume, type SessionHistoryMigration, pickSessionFields, WorkspaceSessionStorage, projectSessionStoreRoot, probeSessionStoreRoot, invalidateSessionStoreProbeCache, listProjectSessionStoreRoots, readSessionMetadataFromRecord, getMostRecentPlanFile, type SessionStorage, type SessionLastFresh, type SessionAttentionKind } from '@polo-ai/shared/sessions'
+import { decodePermissionState } from '@polo-ai/shared/sessions/permission-state-codec'
 import { relocateProjectSessionArtifacts } from './session-store-relocation'
 import { PendingShareRevokeQueue } from './pending-share-revokes'
 import {
