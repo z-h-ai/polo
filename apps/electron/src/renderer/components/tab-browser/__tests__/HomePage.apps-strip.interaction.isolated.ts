@@ -16,15 +16,15 @@ import { ProductSpaceProvider } from '@/context/ProductSpaceContext'
  * POO-538 — the home apps area's DEFAULT view (the icon strip) and the
  * in-home EXPANDED directory, isolated from the other HomePage suites:
  *
- * - Default view (D4): the strip caps at 9 rows TOTAL (the 常驻 residents —
- *   connector + POO-562 brain library — pinned FIRST in caller order, then
+ * - Default view (D4): the strip caps at 9 rows TOTAL (the 常驻 resident —
+ *   the connector (POO-582 retired the second resident) — pinned FIRST, then
  *   the recently-used-first / name order; published own apps rank in the
  *   same run), no horizontal scroll, names clamped to two lines.
  *   Unpublished rows (device-local + space-saved) NEVER enter — they live
  *   in the 我做的应用 section below (D6). Unavailable rows are counted by
  *   the 「N 个应用已不可用 ›」 line instead (M11).
  * - Strip clicks reuse the established open actions (shared rows through
- *   the resolve-launch flow, the connector / brain library through TabShell
+ *   the resolve-launch flow, the connector through TabShell
  *   openApp, own published rows through the member-app id resolve-launch
  *   RPC).
  * - 「全部应用」 expands the complete directory in place (S-07); the
@@ -617,20 +617,19 @@ describe('POO-538 默认视图：应用图标行（D4）', () => {
     render(homeTree(enterpriseSpace()))
     await waitFor(() => expect(screen.getByTestId('home-apps-strip-item-alpha')).toBeTruthy())
 
-    // No usage records yet (S-11): unused rows sort by NAME — the two
-    // 常驻 residents pin first (caller order: connector, brain library),
-    // then Alpha/Beta/Gamma.
+    // No usage records yet (S-11): unused rows sort by NAME — the 常驻
+    // resident (the connector; POO-582 retired the second resident) pins
+    // first, then Alpha/Beta/Gamma.
     expectOrdered(testidOrder([
       'home-apps-strip-item-connector',
-      'home-apps-strip-item-brain-library',
       'home-apps-strip-item-alpha',
       'home-apps-strip-item-beta',
       'home-apps-strip-item-gamma',
     ]))
 
     // Open Beta: the successful open records usage; a REMOUNT re-sorts with
-    // Beta right after the residents (最近用过的在前) — but never ahead of
-    // them (M3: 常驻行恒在前).
+    // Beta right after the resident (最近用过的在前) — but never ahead of
+    // it (M3: 常驻行恒在前).
     fireEvent.click(screen.getByTestId('home-apps-strip-item-beta'))
     await waitFor(() => expect(resolveLaunchSpy).toHaveBeenCalled())
     cleanup()
@@ -638,28 +637,26 @@ describe('POO-538 默认视图：应用图标行（D4）', () => {
     await waitFor(() => expect(screen.getByTestId('home-apps-strip-item-beta')).toBeTruthy())
     expectOrdered(testidOrder([
       'home-apps-strip-item-connector',
-      'home-apps-strip-item-brain-library',
       'home-apps-strip-item-beta',
       'home-apps-strip-item-alpha',
       'home-apps-strip-item-gamma',
     ]))
   })
 
-  it('strip 上限 9：9 行=两常驻内置+7 应用，第 8 个应用不进图标行（不横向滚动），从「全部应用」进（S-01/M3）', async () => {
+  it('strip 上限 9：9 行=1 常驻内置+8 应用，第 9 个应用不进图标行（不横向滚动），从「全部应用」进（S-01/M3）', async () => {
     const apps = Array.from({ length: 11 }, (_, i) => workApp(`app-${i}`, `App ${String(i).padStart(2, '0')}`, i))
     appCatalogHook = hookWithCatalog(enterpriseCatalogWith(apps))
     render(homeTree(enterpriseSpace()))
     await waitFor(() => expect(screen.getByTestId('home-apps-strip-item-connector')).toBeTruthy())
 
-    // 9 total = the two resident builtins + 7 catalog apps (M3: 常驻恒在,
+    // 9 total = the one resident builtin + 8 catalog apps (M3: 常驻恒在,
     // the cap eats the USAGE rows first).
     expect(document.querySelectorAll('[data-testid="home-apps-strip"] [data-testid^="home-apps-strip-item-"]').length).toBe(9)
     expect(screen.getByTestId('home-apps-strip-item-connector')).toBeTruthy()
-    expect(screen.getByTestId('home-apps-strip-item-brain-library')).toBeTruthy()
-    for (let i = 0; i < 7; i += 1) {
+    for (let i = 0; i < 8; i += 1) {
       expect(screen.getByTestId(`home-apps-strip-item-app-${i}`)).toBeTruthy()
     }
-    expect(screen.queryByTestId('home-apps-strip-item-app-7')).toBeNull()
+    expect(screen.queryByTestId('home-apps-strip-item-app-8')).toBeNull()
     // The row never scrolls horizontally (D4) — no overflow container.
     const row = document.querySelector('[data-testid="home-apps-strip"] div')
     expect(row?.className).not.toContain('overflow-x-auto')
@@ -745,15 +742,15 @@ describe('POO-538 默认视图：应用图标行（D4）', () => {
     expect(screen.getByTestId('home-directory-sort')).toBeTruthy()
   })
 
-  it('stripEmpty：两类应用都空时显示（企业空间文案），两常驻内置 tile 照常在、无「全部应用」链接（S-09/M4 契约变更）', async () => {
+  it('stripEmpty：两类应用都空时显示（企业空间文案），常驻内置 tile 照常在、无「全部应用」链接（S-09/M4 契约变更）', async () => {
     appCatalogHook = hookWithCatalog(enterpriseCatalogWith([]))
     render(homeTree(enterpriseSpace()))
     const empty = await screen.findByTestId('home-apps-strip-empty')
     expect(empty.textContent).toBe(i18n.t('home.apps.stripEmpty'))
     // M4 (POO-562 卡内备案): the empty claim speaks for the space/own
-    // partitions only — the two resident builtin tiles stay open below it.
+    // partitions only — the resident builtin tile stays open below it.
     expect(screen.getByTestId('home-apps-strip-item-connector')).toBeTruthy()
-    expect(screen.getByTestId('home-apps-strip-item-brain-library')).toBeTruthy()
+    expect(screen.queryByTestId('home-apps-strip-item-brain-library')).toBeNull()
     expect(screen.queryByTestId('home-apps-strip-item-shared-1')).toBeNull()
     // No openAll while the directory holds nothing to expand into.
     expect(screen.queryByTestId('home-apps-open-all')).toBeNull()
@@ -761,24 +758,22 @@ describe('POO-538 默认视图：应用图标行（D4）', () => {
     expect(screen.queryByTestId('home-my-apps')).toBeNull()
   })
 
-  it('空态下两常驻 tile 可点击：连接器/脑库各走 openApp 内置定义（M4 入口恒可达）', async () => {
+  it('空态下常驻 tile 可点击：连接器走 openApp 内置定义（M4 入口恒可达）', async () => {
     appCatalogHook = hookWithCatalog(enterpriseCatalogWith([]))
     render(homeTree(enterpriseSpace()))
     await screen.findByTestId('home-apps-strip-empty')
 
-    fireEvent.click(screen.getByTestId('home-apps-strip-item-brain-library'))
-    await waitFor(() => expect(openApp).toHaveBeenCalledWith(expect.objectContaining({ id: 'brain-library' })))
     fireEvent.click(screen.getByTestId('home-apps-strip-item-connector'))
     await waitFor(() => expect(openApp).toHaveBeenCalledWith(expect.objectContaining({ id: 'connector' })))
   })
 
-  it('stripEmpty：个人空间同 face（两常驻 tile 照常在）', async () => {
+  it('stripEmpty：个人空间同 face（常驻 tile 照常在）', async () => {
     appCatalogHook = hookWithCatalog(enterpriseCatalogWith([], { organizationId: PERSONAL_ID }))
     render(homeTree(personalSpace()))
     const empty = await screen.findByTestId('home-apps-strip-empty')
     expect(empty.textContent).toBe(i18n.t('home.apps.stripEmpty'))
     expect(screen.getByTestId('home-apps-strip-item-connector')).toBeTruthy()
-    expect(screen.getByTestId('home-apps-strip-item-brain-library')).toBeTruthy()
+    expect(screen.queryByTestId('home-apps-strip-item-brain-library')).toBeNull()
     expect(screen.queryByTestId('home-apps-open-all')).toBeNull()
   })
 

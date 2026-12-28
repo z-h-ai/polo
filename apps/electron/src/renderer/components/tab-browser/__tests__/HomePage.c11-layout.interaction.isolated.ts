@@ -668,7 +668,7 @@ describe('C11 R16 管理技能入口', () => {
     expect(screen.queryByTestId('home-apps-manage-skills')).toBeNull()
   })
 
-  it('无已提交空间时 strip 行渲染两内置 tile（连接器+脑库）（POO-486/POO-562 常驻入口）', async () => {
+  it('无已提交空间时 strip 行渲染常驻内置 tile（连接器；POO-582 后仅剩一个常驻入口）', async () => {
     // Signed-out MemberCatalog hook (productSpace null): the page still needs
     // the ProductSpaceProvider mount (the launch-handoff hook requires it).
     // POO-486: the connector tile lives at the strip's head UNCONDITIONALLY —
@@ -708,13 +708,12 @@ describe('C11 R16 管理技能入口', () => {
     await waitFor(() => expect(screen.getByTestId('home-app-hub')).toBeTruthy())
     expect(screen.getByTestId('home-apps-title')).toBeTruthy()
     expect(screen.queryByTestId('home-apps-manage-skills')).toBeNull()
-    // The row renders with ONLY the two 常驻 builtin tiles (POO-486 connector
-    // at the strip head + POO-562 brain library; no space apps without a
-    // committed space).
+    // The row renders with ONLY the 常驻 builtin tile (POO-486 connector at
+    // the strip head; POO-582 retired the second resident; no space apps
+    // without a committed space).
     const stripItems = screen.queryAllByTestId(/^home-apps-strip-item-/)
-    expect(stripItems).toHaveLength(2)
+    expect(stripItems).toHaveLength(1)
     expect(stripItems[0].getAttribute('data-testid')).toBe('home-apps-strip-item-connector')
-    expect(stripItems[1].getAttribute('data-testid')).toBe('home-apps-strip-item-brain-library')
   })
 })
 

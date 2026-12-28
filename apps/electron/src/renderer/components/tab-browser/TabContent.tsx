@@ -12,7 +12,7 @@ import { PaymentCenterView } from './PaymentCenterView'
 import { EmbeddedAdminTabView } from './EmbeddedAdminTabView'
 import { SurfaceLeaveDismiss } from './SurfaceLeaveDismiss'
 import { useTabShell } from '@/context/TabShellContext'
-import { BRAIN_LIBRARY_TAB_ID, CONNECTOR_TAB_ID, type TabInstance } from '../../../shared/tab-browser-types'
+import { CONNECTOR_TAB_ID, type TabInstance } from '../../../shared/tab-browser-types'
 
 /**
  * POO-486 U0: the connector market rides a DYNAMIC import (same discipline
@@ -22,14 +22,6 @@ import { BRAIN_LIBRARY_TAB_ID, CONNECTOR_TAB_ID, type TabInstance } from '../../
  */
 const ConnectorMarketView = lazy(() =>
   import('@/components/connectors/ConnectorMarketView').then(m => ({ default: m.ConnectorMarketView })),
-)
-
-/**
- * POO-562 (脑库卡 G): the brain library view rides the SAME dynamic-import
- * discipline — the management plane only loads when its singleton tab exists.
- */
-const BrainLibraryView = lazy(() =>
-  import('@/components/brain-library/BrainLibraryView').then(m => ({ default: m.BrainLibraryView })),
 )
 
 interface TabContentProps {
@@ -89,15 +81,7 @@ function WebTabLayer({ tab, active }: { tab: TabInstance; active: boolean }) {
               <ConnectorMarketView />
             </Suspense>
           )
-          : tab.id === BRAIN_LIBRARY_TAB_ID
-            ? (
-              <Suspense fallback={null}>
-                {/* S3 (POO-562 复查): the view keeps mounted while hidden —
-                `active` is its re-list signal for the return visit. */}
-                <BrainLibraryView active={active} />
-              </Suspense>
-            )
-            : isPaymentCenterTab ? <PaymentCenterView tab={tab} active={active} /> : <WebAppView tab={tab} />}
+          : isPaymentCenterTab ? <PaymentCenterView tab={tab} active={active} /> : <WebAppView tab={tab} />}
     </div>
   )
 }
