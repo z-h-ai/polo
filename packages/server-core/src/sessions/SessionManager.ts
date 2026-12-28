@@ -15180,6 +15180,9 @@ export class SessionManager implements ISessionManager {
         fileSelectionReferences: options?.fileSelectionReferences,
         // POO-565 U4: the revise-feedback marker rides the standard send.
         planReview: options?.planReview,
+        // POO-567 review P1-3: the restart plan-mode continuation rides the
+        // declined-trail statusType (host-consumed option, resolvePlanModeRequest).
+        ...(options?.planModeDeclined ? { statusType: 'plan_mode_declined' as const } : {}),
         ...(skillMentionResolution ? { skillMentions: skillMentionResolution.mentions } : {}),
       }
       managed.messages.push(userMessage)
@@ -22919,13 +22922,16 @@ export class SessionManager implements ISessionManager {
       // Restart path: a real new turn must carry the user's intent. If the
       // U7 gate refused the overlay (backend changed), the intent degrades to
       // the bare-execution continuation — plan_mode_unsupported explains why.
+      // POO-567 review P1-3: that degraded continuation rides the declined
+      // trail statusType too (the gate.ok enteredContinuation stays a plain
+      // user bubble — it is the user's real intent, not a declined outcome).
       this.settlePlanModeRequest(managed, requestId, 'enter')
       await this.sendMessage(
         sessionId,
         i18n.t(gate.ok ? 'plan.request.enteredContinuation' : 'plan.request.executeContinuation'),
         undefined,
         undefined,
-        { invocationSource: 'desktop' },
+        { invocationSource: 'desktop', ...(gate.ok ? {} : { planModeDeclined: true }) },
       )
       return
     }
@@ -22933,21 +22939,37 @@ export class SessionManager implements ISessionManager {
     // action === 'execute'
     if (waiter) {
       // 系统侧记录消息 (branch ②): the transcript keeps the choice; the model
-      // learns it through the tool result.
-      managed.messages.push({
-        id: `plan-mode-execute-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      // learns it through the tool result. POO-567 review P1-3: the trail
+      // carries the machine-readable statusType (the pushTurnStopNote
+      // precedent) and goes out as a realtime info event — the renderer
+      // classifies by statusType, so a live session sees the remnant line
+      // immediately instead of only after a reload.
+      const executeNote: Message = {
+        id: generateMessageId(),
         role: 'info',
-        content: i18n.t('plan.request.executeContinuation'),
+        content: i18n.t('plan.request.executeContinuation') ?? '',
         timestamp: this.monotonic(),
-      } as never)
+        statusType: 'plan_mode_declined',
+      }
+      managed.messages.push(executeNote)
+      this.sendEvent({
+        type: 'info',
+        sessionId: managed.id,
+        message: executeNote.content,
+        statusType: 'plan_mode_declined',
+        level: 'info',
+        timestamp: executeNote.timestamp,
+      }, managed.workspace.id)
       this.deletePlanModeRequestWaiter(sessionId, requestId)
       this.settlePlanModeRequest(managed, requestId, 'execute')
       waiter.resolve({ outcome: 'declined' })
       return
     }
     // Restart path: the continuation message starts the bare-execution turn.
+    // POO-567 review P1-3: the continuation user message carries the SAME
+    // statusType so the transcript renders the trail line, not a bubble.
     this.settlePlanModeRequest(managed, requestId, 'execute')
-    await this.sendMessage(sessionId, i18n.t('plan.request.executeContinuation'), undefined, undefined, { invocationSource: 'desktop' })
+    await this.sendMessage(sessionId, i18n.t('plan.request.executeContinuation'), undefined, undefined, { invocationSource: 'desktop', planModeDeclined: true })
   }
 
   /**

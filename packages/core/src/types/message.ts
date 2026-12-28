@@ -428,9 +428,13 @@ export interface Message {
   // U4 gains the three plan info markers: plan_no_progress (the two-rounds
   // stop note), plan_paused (the Stop-button / app-quit paused marker) and
   // plan_completed (the done-fold summary row).
+  // POO-567 review P1-3: 'plan_mode_declined' — the machine-readable trail
+  // marker for a declined plan-mode request (the realtime info record and the
+  // restart-path continuation user message alike); the transcript renders it
+  // as the remnant divider, never a chat bubble.
   statusType?: 'compacting' | 'compaction_complete' | 'response_interrupted' | 'continuing' | 'verifying'
     | 'no_response' | 'turn_incomplete' | 'turn_stalled' | 'compaction_failed'
-    | 'plan_no_progress' | 'plan_paused' | 'plan_completed';
+    | 'plan_no_progress' | 'plan_paused' | 'plan_completed' | 'plan_mode_declined';
   /** POO-481 U4: remaining (non-completed) step count at note time — the note's second line renders it. */
   planRemaining?: number;
   /** POO-481 U4: the final list snapshot a plan_completed row can expand to. */
@@ -565,9 +569,12 @@ export interface StoredMessage {
   // info markers + POO-481 'verifying' so a reloaded transcript renders the
   // same localized rows it streamed (writeSessionJsonl serializes the whole
   // message; this union documents what reload consumers may switch on).
+  // POO-567 review P1-3: 'plan_mode_declined' joins — the declined
+  // plan-mode-request trail rides reload the same way (see the streaming
+  // union above).
   statusType?: 'compacting' | 'compaction_complete' | 'response_interrupted' | 'continuing' | 'verifying'
     | 'no_response' | 'turn_incomplete' | 'turn_stalled' | 'compaction_failed'
-    | 'plan_no_progress' | 'plan_paused' | 'plan_completed';
+    | 'plan_no_progress' | 'plan_paused' | 'plan_completed' | 'plan_mode_declined';
   /** POO-481 U4: remaining (non-completed) step count at note time (persisted for reload). */
   planRemaining?: number;
   /** POO-481 U4: the final list snapshot a plan_completed row can expand to (persisted for reload). */

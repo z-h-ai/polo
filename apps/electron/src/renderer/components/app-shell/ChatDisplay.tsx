@@ -1871,9 +1871,13 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
     ) ?? current.messages.findLast(m => m.role === 'plan' && m.planReviewState === undefined)
     if (!planMessage?.planPath) return
     planReviseTargetRef.current = { planPath: planMessage.planPath, messageId: planMessage.id }
-    // The established full-replace prefill channel: focus + set draft.
+    // POO-567 review P1-4: the prefill rides mode 'if-empty' — a draft that
+    // already has content means the user is writing their feedback, so the
+    // insert only FOCUSES (never overwrites); an empty draft gets the
+    // lead-in (the full-replace default stays reserved for the file-editor
+    // handoff).
     window.dispatchEvent(new CustomEvent('craft:insert-text', {
-      detail: { text: t('plan.revisePrefill'), sessionId: current.id },
+      detail: { text: t('plan.revisePrefill'), sessionId: current.id, mode: 'if-empty' },
     }))
   }, [t])
 
@@ -2892,6 +2896,29 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
                     // User turns - render with MemoizedMessageBubble
                     // Extra padding creates visual separation from AI responses
                     if (turn.type === 'user') {
+                      // POO-567 review P1-3: the RESTART-path declined
+                      // continuation is a USER message carrying the trail
+                      // statusType — render the same remnant divider as the
+                      // info-role record (thin rule + muted line), never a
+                      // chat bubble.
+                      if (isPlanModeExecuteRemnantMessage(turn.message)) {
+                        return (
+                          <div
+                            key={turnKey}
+                            ref={el => { if (el) turnRefs.current.set(turnKey, el); else turnRefs.current.delete(turnKey) }}
+                            tabIndex={-1}
+                            data-testid="plan-mode-request-remnant"
+                            className="my-2 flex items-center gap-3 select-none"
+                            aria-label={turn.message.content}
+                          >
+                            <div className="h-px flex-1 bg-border/60" />
+                            <span className="shrink-0 text-[12px] text-muted-foreground">
+                              {t('plan.request.executeRemnant')}
+                            </span>
+                            <div className="h-px flex-1 bg-border/60" />
+                          </div>
+                        )
+                      }
                       return (
                         <div
                           key={turnKey}
@@ -2926,12 +2953,15 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
 
                     // System turns (error, status, info, warning) - render with MemoizedMessageBubble
                     if (turn.type === 'system') {
-                      // POO-567 (Q8-A 更轻量留痕): the server records the
-                      // 「直接执行」 choice as an info message whose id is
-                      // prefixed plan-mode-execute- — render it as the
-                      // compaction-separator language instead of a bubble:
-                      // thin rule + centered ~12px muted text, no fill, no
-                      // border, no card.
+                      // POO-567 (Q8-A 更轻量留痕 → review P1-3): the server
+                      // records the 「直接执行」 choice as an info message
+                      // carrying statusType plan_mode_declined — classified
+                      // by the statusType (the realtime info event and the
+                      // reload both match; the old id-prefix rule could not
+                      // see live events). Rendered as the compaction-
+                      // separator language instead of a bubble: thin rule +
+                      // centered ~12px muted text, no fill, no border, no
+                      // card.
                       if (isPlanModeExecuteRemnantMessage(turn.message)) {
                         return (
                           <div

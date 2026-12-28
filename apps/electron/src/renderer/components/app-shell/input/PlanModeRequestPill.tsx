@@ -27,17 +27,19 @@ export interface PlanModeRequestPillProps {
 }
 
 /**
- * POO-567 (Q8-A): whether an info message is the SERVER's record of a
- * declined plan-mode request (SessionManager pushes an info message with a
- * `plan-mode-execute-` id when the user picks 直接执行). The transcript
+ * POO-567 (Q8-A) → review P1-3: whether a message is the SERVER's trail of a
+ * declined plan-mode request — the realtime info record (SessionManager's
+ * 直接执行 branch) OR the restart-path continuation user message; both carry
+ * the machine-readable `plan_mode_declined` statusType. The transcript
  * renders it as the lightweight remnant divider, not a bubble. Match by the
- * server-generated id prefix — content is localized copy, never a match key.
+ * statusType (works for live info events AND reload) — content is localized
+ * copy and ids are generated, never a match key.
  */
 export function isPlanModeExecuteRemnantMessage(message: {
-  id: string
   role: string
+  statusType?: string
 }): boolean {
-  return message.role === 'info' && message.id.startsWith('plan-mode-execute-')
+  return message.statusType === 'plan_mode_declined'
 }
 
 export function PlanModeRequestPill({ request, onResolve }: PlanModeRequestPillProps) {

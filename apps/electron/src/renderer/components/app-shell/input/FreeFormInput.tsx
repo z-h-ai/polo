@@ -882,11 +882,24 @@ export function FreeFormInput({
   const lastCaretPositionRef = React.useRef<number | null>(null)
 
   // Listen for craft:insert-text events (generic mechanism for inserting text into input)
-  // Used by components that want to pre-fill the input with text
+  // Used by components that want to pre-fill the input with text.
+  // POO-567 review P1-4: `mode: 'if-empty'` — the plan card's revise prefill.
+  // A draft that already has content means the user is WRITING their
+  // feedback, so the insert only FOCUSES (never overwrites); an empty draft
+  // gets the lead-in. The default stays full-replace (the file-editor
+  // handoff channel depends on it).
   React.useEffect(() => {
-    const handleInsertText = (e: CustomEvent<{ text: string; sessionId?: string }>) => {
+    const handleInsertText = (e: CustomEvent<{ text: string; sessionId?: string; mode?: 'replace' | 'if-empty' }>) => {
       const targetSessionId = e.detail?.sessionId
       if (!shouldHandleScopedInputEvent({ sessionId, isFocusedPanel, targetSessionId })) return
+
+      if (e.detail?.mode === 'if-empty' && inputRef.current.trim().length > 0) {
+        // Focus only — the user's in-progress feedback stays untouched.
+        setTimeout(() => {
+          richInputRef.current?.focus()
+        }, 0)
+        return
+      }
 
       const text = coerceInputText(e.detail?.text)
       setInput(text)

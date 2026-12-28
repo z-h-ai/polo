@@ -429,7 +429,7 @@ export type SessionEvent =
   // four turn-stop markers the renderer maps to chat.turnStop.* copy.
   // POO-481: status gains 'verifying' (正在核对是否都做到了 phase).
   | { type: 'status'; sessionId: string; message: string; statusType?: 'compacting' | 'continuing' | 'verifying' }
-  | { type: 'info'; sessionId: string; message: string; statusType?: 'compaction_complete' | 'no_response' | 'turn_incomplete' | 'turn_stalled' | 'compaction_failed' | 'plan_no_progress' | 'plan_paused' | 'plan_completed'; level?: 'info' | 'warning' | 'error' | 'success'; timestamp?: number; planRemaining?: number; planSummary?: import('@polo-ai/core/types').PlanMessageSummary }
+  | { type: 'info'; sessionId: string; message: string; statusType?: 'compaction_complete' | 'no_response' | 'turn_incomplete' | 'turn_stalled' | 'compaction_failed' | 'plan_no_progress' | 'plan_paused' | 'plan_completed' | 'plan_mode_declined'; level?: 'info' | 'warning' | 'error' | 'success'; timestamp?: number; planRemaining?: number; planSummary?: import('@polo-ai/core/types').PlanMessageSummary }
   | { type: 'title_generated'; sessionId: string; title: string }
   | { type: 'title_regenerating'; sessionId: string; isRegenerating: boolean }
   | { type: 'async_operation'; sessionId: string; isOngoing: boolean }
@@ -613,6 +613,11 @@ export interface SendMessageOptions {
    *  it to the superseded plan it revises. Internal — resolved by
    *  resolvePlanReview, never sent by clients (DTO field is host-consumed). */
   planReview?: { action: 'revise'; planPath: string }
+  /** POO-567 review P1-3: stamps the RESTART plan-mode continuation user
+   *  message with statusType 'plan_mode_declined' so the transcript renders
+   *  the declined trail line instead of a chat bubble. Internal — set only by
+   *  resolvePlanModeRequest, never sent by clients (host-consumed). */
+  planModeDeclined?: boolean
   /**
    * POO-565 U5 (D17): messaging turns only — whether the platform can render
    * the plan approval card (Telegram/Lark true; WeChat/WhatsApp default

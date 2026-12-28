@@ -217,6 +217,7 @@ mock.module('@/context/AppShellContext', () => ({
   usePendingPermission: () => undefined,
   usePendingCredential: () => undefined,
   usePendingQuestion: () => undefined,
+  usePendingPlanModeRequest: () => undefined,
 }))
 
 window.electronAPI = {

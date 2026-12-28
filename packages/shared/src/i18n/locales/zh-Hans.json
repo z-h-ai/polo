@@ -4429,8 +4429,6 @@
   "skillInfo.enabledStateOn": "已启用",
   "skillInfo.enablementManagedHint": "由圈子管理 — 可用性在圈子内控制",
   "skillInfo.enablementState": "可用性",
-  "skillInfo.explore": "探索",
-  "skillInfo.exploreDesc": "已阻止——写入工具始终被阻止",
   "skillInfo.failedToDelete": "无法删除技能",
   "skillInfo.failedToLoad": "无法加载技能",
   "skillInfo.instructions": "说明",

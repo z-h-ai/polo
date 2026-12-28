@@ -9,6 +9,10 @@
  * sequence submits exactly once with the inserted text and clears the
  * composer; the synchronous pair never submits and the text stays.
  *
+ * POO-567 review P1-4 adds the plan-card revise prefill contract on the same
+ * channel: mode 'if-empty' never overwrites a non-empty draft (the user is
+ * already writing their feedback) and prefills an empty one.
+ *
  * Same harness as FreeFormInput.submit-gate.isolated.ts (copied stubs; that
  * file is untouched). Run per-file:
  * `bun test --isolate ./apps/electron/src/renderer/components/app-shell/input/__tests__/FreeFormInput.gen-ui-send.isolated.ts`
@@ -192,6 +196,41 @@ describe('FreeFormInput ← GenUICard insert+send pipeline (POO-339)', () => {
     expect(submissions).toEqual([])
     expect(inputChanges).toEqual(['写周报'])
     expect(document.querySelector('[data-testid="rich-input-stub"]')!.textContent).toBe('写周报')
+    unmount()
+  })
+})
+
+// POO-567 review P1-4: the plan card's 要改 prefill rides mode 'if-empty' on
+// the same channel — a non-empty draft (the user is already writing their
+// feedback) is NEVER overwritten; an empty draft gets the lead-in.
+describe('FreeFormInput ← plan-card revise prefill, if-empty mode (POO-567 review P1-4)', () => {
+  const prefill = (text: string) => {
+    window.dispatchEvent(new CustomEvent('craft:insert-text', { detail: { text, sessionId: SESSION, mode: 'if-empty' } }))
+  }
+
+  it('a NON-EMPTY draft is only focused — the lead-in never lands, the feedback stays', async () => {
+    const { inputChanges, unmount } = harness()
+
+    // The user is mid-feedback: seed the draft through the plain channel.
+    await act(async () => { insertText('请不要把导出函数改名，') })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 350)) })
+    expect(inputChanges).toEqual(['请不要把导出函数改名，'])
+
+    // The 要改 click fires the if-empty prefill — it must NOT replace.
+    await act(async () => { prefill('plan.revisePrefill') })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 350)) })
+    expect(inputChanges).toEqual(['请不要把导出函数改名，'])
+    expect(document.querySelector('[data-testid="rich-input-stub"]')!.textContent).toBe('请不要把导出函数改名，')
+    unmount()
+  })
+
+  it('an EMPTY draft receives the revise lead-in', async () => {
+    const { inputChanges, unmount } = harness()
+
+    await act(async () => { prefill('plan.revisePrefill') })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 350)) })
+    expect(inputChanges).toEqual(['plan.revisePrefill'])
+    expect(document.querySelector('[data-testid="rich-input-stub"]')!.textContent).toBe('plan.revisePrefill')
     unmount()
   })
 })

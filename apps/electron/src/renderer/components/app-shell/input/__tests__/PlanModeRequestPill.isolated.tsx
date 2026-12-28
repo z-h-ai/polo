@@ -45,10 +45,22 @@ describe('PlanModeRequestPill (POO-567 Q7-C)', () => {
   })
 })
 
-describe('isPlanModeExecuteRemnantMessage (POO-567 Q8-A)', () => {
-  it('matches the server execute record by role + id prefix', () => {
-    expect(isPlanModeExecuteRemnantMessage({ id: 'plan-mode-execute-171-abc', role: 'info' })).toBe(true)
-    expect(isPlanModeExecuteRemnantMessage({ id: 'msg-123', role: 'info' })).toBe(false)
-    expect(isPlanModeExecuteRemnantMessage({ id: 'plan-mode-execute-171-abc', role: 'user' })).toBe(false)
+describe('isPlanModeExecuteRemnantMessage (POO-567 Q8-A → review P1-3)', () => {
+  it('matches the declined trail by statusType — the info record AND the restart continuation user message', () => {
+    // The realtime info record (SessionManager 直接执行 branch).
+    expect(isPlanModeExecuteRemnantMessage({ role: 'info', statusType: 'plan_mode_declined' })).toBe(true)
+    // The restart-path continuation user message.
+    expect(isPlanModeExecuteRemnantMessage({ role: 'user', statusType: 'plan_mode_declined' })).toBe(true)
+    // Any other statusType / a message without one is ordinary content.
+    expect(isPlanModeExecuteRemnantMessage({ role: 'info', statusType: 'compaction_complete' })).toBe(false)
+    expect(isPlanModeExecuteRemnantMessage({ role: 'info' })).toBe(false)
+    expect(isPlanModeExecuteRemnantMessage({ role: 'user' })).toBe(false)
+  })
+
+  it('classification no longer depends on the id or localized content (live events carry generated ids)', () => {
+    // The old id-prefix rule missed live info events (renderer-generated
+    // ids); the statusType rule must classify them the same as reloaded rows.
+    expect(isPlanModeExecuteRemnantMessage({ role: 'info', statusType: 'plan_mode_declined', id: 'msg-live-1' } as never)).toBe(true)
+    expect(isPlanModeExecuteRemnantMessage({ role: 'info', statusType: undefined, id: 'plan-mode-execute-171-abc' } as never)).toBe(false)
   })
 })

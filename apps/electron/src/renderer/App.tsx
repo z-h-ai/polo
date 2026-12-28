@@ -2496,8 +2496,10 @@ export default function App() {
           case 'plan_mode_request_resolved': {
             // POO-567 (Q22): requestId-conditional — never delete a newer
             // capsule that replaced the one this resolution is about.
+            // POO-567 review P1-2: a timeout resolution keeps the capsule —
+            // the server record persists for restart recovery and late clicks.
             setPendingPlanModeRequests(prev => removePendingPlanModeRequestForSession(
-              prev, effect.sessionId, effect.requestId, pendingPlanModeRequestGuardRef.current,
+              prev, effect.sessionId, effect.requestId, pendingPlanModeRequestGuardRef.current, effect.action,
             ))
             break
           }

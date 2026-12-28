@@ -83,13 +83,20 @@ export function setPendingPlanModeRequestForSession(
  * requestId matches resolvedRequestId — a stale resolution must not delete a
  * newer capsule. The resolved requestId is marked terminal REGARDLESS of the
  * match (same rule as question_resolved).
+ *
+ * POO-567 review P1-2: a `timeout` resolution is NOT a settlement — the
+ * server-side record persists for restart recovery and late clicks (branch ④),
+ * so the capsule stays and the requestId is NOT marked terminal (the live
+ * record must keep being fillable/refreshable from snapshots).
  */
 export function removePendingPlanModeRequestForSession(
   map: Map<string, PendingPlanModeRequest>,
   sessionId: string,
   resolvedRequestId: string,
   guard?: PendingPlanModeRequestTerminalGuard,
+  action?: 'enter' | 'execute' | 'feedback' | 'timeout',
 ): Map<string, PendingPlanModeRequest> {
+  if (action === 'timeout') return map
   guard?.markResolved(sessionId, resolvedRequestId)
   const current = map.get(sessionId)
   if (!current || current.requestId !== resolvedRequestId) return map

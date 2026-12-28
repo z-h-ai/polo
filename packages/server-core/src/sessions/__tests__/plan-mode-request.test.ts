@@ -113,6 +113,25 @@ describe('plan-mode request state machine (POO-565 U8)', () => {
     expect(interrupts).toHaveLength(0)
   })
 
+  // POO-567 review P1-3: the realtime execute trail carries the
+  // machine-readable statusType and goes out as a live info event (the old
+  // id-prefix rule left live sessions without the remnant line until reload).
+  it('execute trail: the info record carries statusType plan_mode_declined and a realtime info event (P1-3)', async () => {
+    const managed = seedManaged('req-execute-trail')
+    const handle = (sm as unknown as { handlePlanModeRequested: (m: unknown, r: unknown) => Promise<{ outcome: string }> })
+      .handlePlanModeRequested.bind(sm)
+
+    const pending = handle(managed, { requestId: 'req-trail-1', reason: 'trail check' })
+    await sm.resolvePlanModeRequest('req-execute-trail', 'req-trail-1', 'execute')
+    await pending
+
+    const info = managed.messages.find(m => m.role === 'info') as { statusType?: string; id?: string } | undefined
+    expect(info?.statusType).toBe('plan_mode_declined')
+    const infoEvent = events.find(e => e.type === 'info') as { statusType?: string; message?: string } | undefined
+    expect(infoEvent?.statusType).toBe('plan_mode_declined')
+    expect(infoEvent?.message).toBeTruthy()
+  })
+
   it('feedback: a new user message releases the callback and collapses the capsule (the message takes the normal path)', async () => {
     const managed = seedManaged('req-feedback')
     const handle = (sm as unknown as { handlePlanModeRequested: (m: unknown, r: unknown) => Promise<{ outcome: string }> })
@@ -194,16 +213,43 @@ describe('plan-mode request state machine (POO-565 U8)', () => {
     // through the continuation message; the record settles on disk.
     const sm2Managed = (sm2 as unknown as { sessions: Map<string, { pendingPlanModeRequest?: { requestId?: string } }> }).sessions.get(sessionId)
     expect(sm2Managed?.pendingPlanModeRequest?.requestId).toBe('req-9')
-    const sent: Array<{ sessionId: string; message: string }> = []
-    ;(sm2 as unknown as { sendMessage: (...args: unknown[]) => Promise<unknown> }).sendMessage = async (sid, message) => {
-      sent.push({ sessionId: sid as string, message: message as string })
+    const sent: Array<{ sessionId: string; message: string; options?: { planModeDeclined?: boolean } }> = []
+    ;(sm2 as unknown as { sendMessage: (...args: unknown[]) => Promise<unknown> }).sendMessage = async (...args: unknown[]) => {
+      sent.push({
+        sessionId: args[0] as string,
+        message: args[1] as string,
+        options: args[4] as { planModeDeclined?: boolean } | undefined,
+      })
       return {}
     }
     await sm2.resolvePlanModeRequest(sessionId, 'req-9', 'execute')
     expect(sent).toHaveLength(1)
     expect(sent[0]!.message).toBeTruthy()
+    // POO-567 review P1-3: the restart continuation rides the declined-trail
+    // marker so the transcript renders the trail line, not a chat bubble.
+    expect(sent[0]!.options?.planModeDeclined).toBe(true)
     const settled = (sm2 as unknown as { sessions: Map<string, { pendingPlanModeRequest?: unknown }> }).sessions.get(sessionId)
     expect(settled?.pendingPlanModeRequest).toBeUndefined()
+  })
+
+  // POO-567 review P1-3: the host-consumed option stamps the persisted user
+  // message with the trail statusType on the REAL send path.
+  it('planModeDeclined send option stamps statusType plan_mode_declined on the user message (P1-3)', async () => {
+    const managed = seedManaged('req-trail-stamp')
+    // Running turn → the send takes the steer/queue branch, still creating
+    // and persisting the real user message.
+    await sm.sendMessage('req-trail-stamp', 'carry on without the plan', undefined, undefined, { invocationSource: 'desktop', planModeDeclined: true })
+    const userMessage = managed.messages.find(m => m.role === 'user' && m.content === 'carry on without the plan') as { statusType?: string } | undefined
+    expect(userMessage).toBeTruthy()
+    expect(userMessage?.statusType).toBe('plan_mode_declined')
+  })
+
+  it('a plain desktop send does NOT stamp the declined trail statusType (P1-3)', async () => {
+    const managed = seedManaged('req-trail-plain')
+    await sm.sendMessage('req-trail-plain', 'ordinary user message', undefined, undefined, { invocationSource: 'desktop' })
+    const userMessage = managed.messages.find(m => m.role === 'user' && m.content === 'ordinary user message') as { statusType?: string } | undefined
+    expect(userMessage).toBeTruthy()
+    expect(userMessage?.statusType).toBeUndefined()
   })
 
   // -------------------------------------------------------------------------

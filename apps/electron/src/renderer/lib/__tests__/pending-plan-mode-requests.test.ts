@@ -62,6 +62,27 @@ describe('pendingPlanModeRequests map helpers', () => {
     expect(guard.canFill('s-1', 'r1')).toBe(false)
   })
 
+  // POO-567 review P1-2: a timeout is NOT a settlement — the server record
+  // persists for restart recovery and late clicks, so the capsule stays and
+  // the requestId stays fillable (no terminal mark).
+  it('timeout resolution keeps the capsule', () => {
+    const guard = new PendingPlanModeRequestTerminalGuard()
+    let map = new Map<string, { requestId: string; reason: string; createdAt: number }>()
+    map = setPendingPlanModeRequestForSession(map, 's-1', makeRequest('r1'), guard)
+    map = removePendingPlanModeRequestForSession(map, 's-1', 'r1', guard, 'timeout')
+    expect(map.get('s-1')?.requestId).toBe('r1')
+    expect(guard.canFill('s-1', 'r1')).toBe(true)
+  })
+
+  it('enter resolution still removes the capsule', () => {
+    const guard = new PendingPlanModeRequestTerminalGuard()
+    let map = new Map<string, { requestId: string; reason: string; createdAt: number }>()
+    map = setPendingPlanModeRequestForSession(map, 's-1', makeRequest('r1'), guard)
+    map = removePendingPlanModeRequestForSession(map, 's-1', 'r1', guard, 'enter')
+    expect(map.has('s-1')).toBe(false)
+    expect(guard.canFill('s-1', 'r1')).toBe(false)
+  })
+
   it('clear for a deleted session drops the entry and is idempotent', () => {
     let map = new Map<string, { requestId: string; reason: string; createdAt: number }>()
     map = setPendingPlanModeRequestForSession(map, 's-1', makeRequest('r1'))

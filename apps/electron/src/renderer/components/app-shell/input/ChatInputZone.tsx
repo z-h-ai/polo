@@ -243,6 +243,8 @@ export function ChatInputZoneBase({
           showModeAndState={compactMode || isStructuredInput ? undefined : false}
           permissionMode={permissionMode}
           onPermissionModeChange={onPermissionModeChange}
+          planMode={planMode}
+          onPlanModeChange={onPlanModeChange}
           goalModeActive={goalModeArmed || (!!goal && !goalTerminal)}
           goalRunning={!!goal && !goalTerminal}
           onGoalModeToggle={() => setGoalModeActive(v => !v)}

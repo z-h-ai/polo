@@ -136,10 +136,13 @@ afterEach(() => {
   return settle()
 })
 
-function renderTab(options: { sessionId?: string; permissionMode?: string } = {}) {
+function renderTab(options: { sessionId?: string; permissionMode?: string; planMode?: boolean } = {}) {
   const store = createStore()
-  if (options.permissionMode) {
-    store.set(sessionMetaMapAtom, new Map([[options.sessionId ?? 'sess-1', { permissionMode: options.permissionMode } as never]]))
+  if (options.permissionMode || options.planMode !== undefined) {
+    store.set(sessionMetaMapAtom, new Map([[options.sessionId ?? 'sess-1', {
+      ...(options.permissionMode ? { permissionMode: options.permissionMode } : {}),
+      ...(options.planMode !== undefined ? { planMode: options.planMode } : {}),
+    } as never]]))
   }
   return render(createElement(
     Provider as unknown as (props: Record<string, unknown>) => React.ReactElement,
@@ -201,14 +204,16 @@ describe('POO-450 U12 project tab read-only notice: wired verdicts on a bound ta
     expect(managerView.queryByTestId('browser-area-file-project-readonly-notice')).toBeNull()
   })
 
-  it('plan mode (safe session) shows the 指着说可发不写 line; a normal session shows none', async () => {
+  it('plan mode (planMode overlay on) shows the 指着说可发不写 line; a normal session shows none', async () => {
     assetAnswer = { status: 'active', trashedAt: null }
     capabilitiesAnswer = { role: 'member', canShare: true }
-    const view = renderTab({ sessionId: 'sess-plan', permissionMode: 'safe' })
+    // PUI-05: the read-only gate is the session's planMode OVERLAY, not a
+    // permission mode — seed the map field the verdict actually reads.
+    const view = renderTab({ sessionId: 'sess-plan', planMode: true })
     await expectNotice(view, 'fileEditor.readOnly.planMode')
 
     cleanup()
-    const normalView = renderTab({ sessionId: 'sess-plan', permissionMode: 'allow-all' })
+    const normalView = renderTab({ sessionId: 'sess-plan' })
     await settle()
     expect(normalView.queryByTestId('browser-area-file-project-readonly-notice')).toBeNull()
   })
