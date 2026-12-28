@@ -21,7 +21,7 @@ import { toast } from 'sonner'
 import { PanelHeaderCenterButton } from '@/components/ui/PanelHeaderCenterButton'
 import { DropdownMenu, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { StyledDropdownMenuContent, StyledDropdownMenuItem, StyledDropdownMenuSeparator } from '@/components/ui/styled-dropdown'
-import { useAppShellContext, usePendingPermission, usePendingCredential, usePendingQuestion, useSessionOptionsFor, useSession as useSessionData } from '@/context/AppShellContext'
+import { useAppShellContext, usePendingPermission, usePendingCredential, usePendingQuestion, usePendingPlanModeRequest, useSessionOptionsFor, useSession as useSessionData } from '@/context/AppShellContext'
 import { rendererPerf } from '@/lib/perf'
 import { routes } from '@/lib/navigate'
 import { cn } from '@/lib/utils'
@@ -161,10 +161,14 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
   } = useSessionOptionsFor(sessionId)
 
   // POO-567: the plan overlay rides the session options — the chip's gray
-  // face, the Q3-B placeholder and (later) the file tabs' read-only notice.
+  // face and the Q3-B placeholder.
   const handlePlanModeChange = useCallback((value: boolean) => {
     setOption('planMode', value)
   }, [setOption])
+
+  // POO-567 (Q7-C): the model's plan-mode confirmation capsule (restart
+  // recovery rides the Session DTO fill — the capsule revives clickable).
+  const pendingPlanModeRequest = usePendingPlanModeRequest(sessionId)
 
   // Use per-session atom for isolated updates
   const session = useSessionData(sessionId)
@@ -1687,6 +1691,7 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
                   onPermissionModeChange={setPermissionMode}
                   planMode={sessionOpts.planMode}
                   onPlanModeChange={handlePlanModeChange}
+                  pendingPlanModeRequest={pendingPlanModeRequest}
                   enabledModes={enabledModes}
                   inputValue={inputValue}
                   onInputChange={handleInputChange}
@@ -1808,6 +1813,7 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
               onPermissionModeChange={setPermissionMode}
               planMode={sessionOpts.planMode}
               onPlanModeChange={handlePlanModeChange}
+              pendingPlanModeRequest={pendingPlanModeRequest}
               enabledModes={enabledModes}
               inputValue={inputValue}
               onInputChange={handleInputChange}

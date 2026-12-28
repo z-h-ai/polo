@@ -9,6 +9,7 @@ import type { SessionStatus } from '@/config/session-status-config'
 import type { BackgroundTask } from '../ActiveTasksBar'
 import { ActiveOptionBadges, SessionInfoButton, StateBadge, resolveSessionStateBadge } from '../ActiveOptionBadges'
 import { PlanModeChip } from './PlanModeChip'
+import { PlanModeRequestPill } from './PlanModeRequestPill'
 import { GoalStrip } from '../GoalStrip'
 import { PlanStrip } from '../PlanStrip'
 import { InputContainer } from './InputContainer'
@@ -47,6 +48,12 @@ interface ChatInputZoneProps {
   /** POO-565/POO-567: the session plan overlay — the chip's gray 计划 face. */
   planMode?: boolean
   onPlanModeChange?: (value: boolean) => void
+  /**
+   * POO-567 (Q7-C): the model's pending plan-mode confirmation record —
+   * renders the non-modal capsule above the input; absent = no capsule.
+   */
+  pendingPlanModeRequest?: { requestId: string; reason: string; createdAt: number }
+  onResolvePlanModeRequest?: (action: 'enter' | 'execute') => void
   tasks?: BackgroundTask[]
   sessionId: string
   sessionFolderPath?: string
@@ -77,6 +84,8 @@ export function ChatInputZoneBase({
   onPermissionModeChange,
   planMode = false,
   onPlanModeChange,
+  pendingPlanModeRequest,
+  onResolvePlanModeRequest,
   tasks = [],
   sessionId,
   sessionFolderPath,
@@ -328,6 +337,16 @@ export function ChatInputZoneBase({
             </button>
           )}
         </div>
+      )}
+
+      {/* POO-567 (Q7-C): the model's plan-mode confirmation capsule floats
+          ABOVE the composer — non-modal, dismissible by either button or by
+          sending a message (the server treats the message as feedback). */}
+      {pendingPlanModeRequest && (
+        <PlanModeRequestPill
+          request={pendingPlanModeRequest}
+          onResolve={(action) => onResolvePlanModeRequest?.(action)}
+        />
       )}
 
       <InputErrorBoundary

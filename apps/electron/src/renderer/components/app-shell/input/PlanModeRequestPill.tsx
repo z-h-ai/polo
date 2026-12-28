@@ -1,0 +1,92 @@
+import * as React from 'react'
+import { useTranslation } from 'react-i18next'
+import { Sparkles } from 'lucide-react'
+import { cn } from '@/lib/utils'
+
+// ============================================================================
+// POO-567 (Q7-C 输入框上浮胶囊) — the model's plan-mode confirmation.
+//
+// A non-modal pill floating ABOVE the composer (rendered in ChatInputZone's
+// slot above InputContainer): info icon + one-line copy + two small buttons
+// — the DARK primary 「先出计划再执行」 and the outlined 「直接执行」
+// (拍板文案定案). Data sources: the plan_mode_request realtime event and the
+// Session.pendingPlanModeRequest DTO record (restart recovery — the capsule
+// revives and stays clickable). Clicks ride the resolvePlanModeRequest
+// session command; a new user message collapses the capsule server-side
+// (Q22 ③: the message IS the feedback).
+//
+// Visual language: the workbench pg-pill — white surface, 1px border,
+// full rounding, floating shadow; the icon takes the info (amber) tone and
+// the primary button is the foreground-dark pill. No new colors.
+// ============================================================================
+
+export interface PlanModeRequestPillProps {
+  request: { requestId: string; reason: string; createdAt: number }
+  /** resolvePlanModeRequest session command — 'enter' | 'execute'. */
+  onResolve: (action: 'enter' | 'execute') => void
+}
+
+/**
+ * POO-567 (Q8-A): whether an info message is the SERVER's record of a
+ * declined plan-mode request (SessionManager pushes an info message with a
+ * `plan-mode-execute-` id when the user picks 直接执行). The transcript
+ * renders it as the lightweight remnant divider, not a bubble. Match by the
+ * server-generated id prefix — content is localized copy, never a match key.
+ */
+export function isPlanModeExecuteRemnantMessage(message: {
+  id: string
+  role: string
+}): boolean {
+  return message.role === 'info' && message.id.startsWith('plan-mode-execute-')
+}
+
+export function PlanModeRequestPill({ request, onResolve }: PlanModeRequestPillProps) {
+  const { t } = useTranslation()
+
+  return (
+    <div
+      data-testid="plan-mode-request-pill"
+      className="mb-1.5 flex justify-start animate-[chat-status-slide-up_250ms_ease-out] motion-reduce:animate-none"
+    >
+      <div
+        className={cn(
+          'inline-flex max-w-full flex-wrap items-center gap-2 rounded-full border border-border bg-surface',
+          'py-1 pl-3 pr-1.5 shadow-[0_4px_14px_rgba(0,0,0,0.10)]',
+        )}
+      >
+        <Sparkles className="h-3.5 w-3.5 shrink-0 text-info" aria-hidden="true" />
+        <span
+          data-testid="plan-mode-request-pill-copy"
+          className="min-w-0 whitespace-nowrap text-[12px] font-medium text-foreground/90"
+        >
+          {t('plan.request.pillTitle')}
+        </span>
+        <button
+          type="button"
+          data-testid="plan-mode-request-pill-enter"
+          onClick={() => onResolve('enter')}
+          className={cn(
+            'inline-flex h-[22px] shrink-0 items-center rounded-full bg-foreground px-2.5',
+            'text-[11.5px] font-medium text-background',
+            'transition-colors hover:bg-foreground/85 focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent',
+          )}
+        >
+          {t('plan.request.pillEnter')}
+        </button>
+        <button
+          type="button"
+          data-testid="plan-mode-request-pill-execute"
+          onClick={() => onResolve('execute')}
+          className={cn(
+            'inline-flex h-[22px] shrink-0 items-center rounded-full px-2.5',
+            'text-[11.5px] font-medium text-muted-foreground',
+            'shadow-[inset_0_0_0_1px_rgba(0,0,0,0.10)] transition-colors hover:text-foreground',
+            'focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent',
+          )}
+        >
+          {t('plan.request.pillExecute')}
+        </button>
+      </div>
+    </div>
+  )
+}

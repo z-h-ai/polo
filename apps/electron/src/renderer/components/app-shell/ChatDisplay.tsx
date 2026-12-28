@@ -89,6 +89,7 @@ import type { ProjectAssetReference } from "@polo-ai/shared/protocol"
 import type { FileSelectionReference } from "@polo-ai/shared/protocol"
 import { useOptionalProductSpaceContext } from "@/context/ProductSpaceContext"
 import { ChatInputZone, type ChatInputStatusBanner, type StructuredInputState, type StructuredResponse, type PermissionResponse, type AdminApprovalResponse } from "./input"
+import { isPlanModeExecuteRemnantMessage } from './input/PlanModeRequestPill'
 import type { RichTextInputHandle } from "@/components/ui/rich-text-input"
 import { useBackgroundTasks } from "@/hooks/useBackgroundTasks"
 import { useTurnCardExpansion } from "@/hooks/useTurnCardExpansion"
@@ -275,6 +276,8 @@ interface ChatDisplayProps {
   /** POO-565/POO-567: the session plan overlay — chip face + Q3-B placeholder. */
   planMode?: boolean
   onPlanModeChange?: (value: boolean) => void
+  /** POO-567 (Q7-C): the model's pending plan-mode confirmation capsule. */
+  pendingPlanModeRequest?: { requestId: string; reason: string; createdAt: number }
   /** Enabled permission modes for Shift+Tab cycling */
   enabledModes?: PermissionMode[]
   // Input value preservation (controlled from parent)
@@ -680,6 +683,7 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
   onPermissionModeChange,
   planMode = false,
   onPlanModeChange,
+  pendingPlanModeRequest,
   enabledModes,
   // Input value preservation
   inputValue,
@@ -1873,6 +1877,29 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
     }))
   }, [t])
 
+  // POO-567 (Q7-C): the capsule's two buttons ride the resolvePlanModeRequest
+  // session command — 'enter' flips the overlay (turn continues either way);
+  // 'execute' declines and keeps the record's remnant line server-side.
+  const handleResolvePlanModeRequest = useCallback((action: 'enter' | 'execute') => {
+    const current = composerSessionRef.current
+    const request = pendingPlanModeRequestRef.current
+    if (!current || !request) return
+    void window.electronAPI.sessionCommand(current.id, {
+      type: 'resolvePlanModeRequest',
+      requestId: request.requestId,
+      action,
+    }).catch((error) => {
+      toast.error(t('chat.unknownError'), {
+        description: error instanceof Error ? error.message : String(error),
+      })
+    })
+  }, [t])
+
+  // The prop mirror for the callback above (composerSessionRef covers the
+  // session; the request itself rides a ref so the callback stays stable).
+  const pendingPlanModeRequestRef = React.useRef(pendingPlanModeRequest)
+  pendingPlanModeRequestRef.current = pendingPlanModeRequest
+
   const handleDiscardPlan = useCallback((planPath: string | undefined, messageId?: string) => {
     const current = composerSessionRef.current
     if (!current) return
@@ -2899,6 +2926,30 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
 
                     // System turns (error, status, info, warning) - render with MemoizedMessageBubble
                     if (turn.type === 'system') {
+                      // POO-567 (Q8-A 更轻量留痕): the server records the
+                      // 「直接执行」 choice as an info message whose id is
+                      // prefixed plan-mode-execute- — render it as the
+                      // compaction-separator language instead of a bubble:
+                      // thin rule + centered ~12px muted text, no fill, no
+                      // border, no card.
+                      if (isPlanModeExecuteRemnantMessage(turn.message)) {
+                        return (
+                          <div
+                            key={turnKey}
+                            ref={el => { if (el) turnRefs.current.set(turnKey, el); else turnRefs.current.delete(turnKey) }}
+                            tabIndex={-1}
+                            data-testid="plan-mode-request-remnant"
+                            className="my-2 flex items-center gap-3 select-none"
+                            aria-label={turn.message.content}
+                          >
+                            <div className="h-px flex-1 bg-border/60" />
+                            <span className="shrink-0 text-[12px] text-muted-foreground">
+                              {t('plan.request.executeRemnant')}
+                            </span>
+                            <div className="h-px flex-1 bg-border/60" />
+                          </div>
+                        )
+                      }
                       return (
                         <div
                           key={turnKey}
@@ -3260,6 +3311,8 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
             onPermissionModeChange={onPermissionModeChange}
             planMode={planMode}
             onPlanModeChange={onPlanModeChange}
+            pendingPlanModeRequest={pendingPlanModeRequest}
+            onResolvePlanModeRequest={handleResolvePlanModeRequest}
             tasks={backgroundTasks}
             sessionId={session.id}
             sessionFolderPath={sessionFolderPath}
