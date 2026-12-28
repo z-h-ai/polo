@@ -35,8 +35,10 @@ export interface BrainLibraryHandlerDeps {
 }
 
 /**
- * 内置条目的 i18n 标签键（卡 G 的渲染端映射消费；键面是契约，文案在渲染
- * 端的 i18n 资源里）。沉淀条目没有键——名字即展示名。
+ * 内置条目的 i18n 标签键。渲染端映射与七份 locale 的 brainLibrary.* 文案
+ * 已随 POO-582（脑库页下线）删除——labelKey 目前不可解析，仅为保持管理
+ * RPC 出参形状稳定而保留；若日后有界面消费需重新补键。沉淀条目没有键
+ * ——名字即展示名。
  */
 const BUILTIN_LABEL_KEYS: ReadonlyMap<string, string> = new Map([
   ['builtin:scout', 'brainLibrary.builtin.scout'],

@@ -221,9 +221,12 @@ export const openAppTabAtom = atom(
     }
 
     // POO-582 (HB-03): the retired brain library built-in's old id/URL is an
-    // upgrade no-op — a stale open request (legacy deep link, hand-edited
-    // storage) must never ride the generic webapp path and point a webview
-    // at the `polo://brain-library` marker. Silently ignore; no tab, no error.
+    // upgrade no-op — a stale open request (a stale persisted app record
+    // replayed through HomePage's openApp(localApp), or hand-edited storage;
+    // the system-level `polo://brain-library` deep link fails closed in the
+    // main process and never reaches this atom) must never ride the generic
+    // webapp path and point a webview at the `polo://brain-library` marker.
+    // Silently ignore; no tab, no error.
     if (app.id === 'brain-library' || app.url === 'polo://brain-library') return
 
     const existing = get(openTabsAtom).find((tab) => tab.appId === app.id)

@@ -1,7 +1,16 @@
 import { describe, expect, it } from 'bun:test'
 import { createStore } from 'jotai'
 import { openAppTabAtom, openTabsAtom, activeTabIdAtom } from '../tab-browser'
-import { BUILTIN_APP_DEFINITIONS, BUILTIN_APP_IDS, POLO_APP_ID, CONNECTOR_APP_ID } from '../../../shared/tab-browser-types'
+import {
+  BUILTIN_APP_DEFINITIONS,
+  BUILTIN_APP_IDS,
+  CONNECTOR_APP_ID,
+  CONNECTOR_TAB_ID,
+  PAYMENT_CENTER_TAB_ID,
+  POLO_APP_ID,
+  POLO_TAB_ID,
+  projectTabId,
+} from '../../../shared/tab-browser-types'
 import { restoreTabs } from '../../context/TabShellContext'
 
 /**
@@ -38,13 +47,53 @@ describe('POO-582 脑库入口下线：接线断言（HB-01/02/03）', () => {
         url: 'polo://brain-library',
         isLoading: false,
       },
+      // Review follow-up (HB-02 fixture breadth): a pre-POO-582 snapshot also
+      // carries the resident builtins and a project tab — connector id
+      // matches CONNECTOR_TAB (no url/isLoading: restore strips them), the
+      // project tab rides the POO-205 §10 shape.
+      { id: CONNECTOR_TAB_ID, appId: CONNECTOR_APP_ID, type: 'webapp' as const, title: '连接器' },
+      {
+        id: projectTabId('proj-1'),
+        appId: projectTabId('proj-1'),
+        type: 'project' as const,
+        title: 'Alpha project',
+        project: {
+          projectId: 'proj-1',
+          name: 'Alpha project',
+          organizationProductSpaceId: 'space-1',
+          myRole: 'owner' as const,
+        },
+      },
       { id: 'tab-keep', appId: 'acme', type: 'webapp' as const, title: 'Acme', url: 'https://acme.example' },
+      {
+        id: PAYMENT_CENTER_TAB_ID,
+        appId: PAYMENT_CENTER_TAB_ID,
+        type: 'webapp' as const,
+        title: '积分与用量',
+        paymentCenter: { accountId: 'acc-1', productSpaceId: 'space-1' },
+      },
     ]
     const restored = restoreTabs(persisted, [{ id: 'acme', name: 'Acme', url: 'https://acme.example', type: 'webapp', createdAt: 0, order: 0 }])
     expect(restored.some(tab => tab.id === 'brain-library' || tab.appId === 'brain-library')).toBe(false)
     const kept = restored.find(tab => tab.id === 'tab-keep')
     expect(kept).toBeDefined()
     expect(kept?.url).toBe('https://acme.example')
+    const connector = restored.find(tab => tab.id === CONNECTOR_TAB_ID)
+    expect(connector?.type).toBe('webapp')
+    expect(connector?.appId).toBe(CONNECTOR_APP_ID)
+    const projectTab = restored.find(tab => tab.type === 'project')
+    expect(projectTab?.project?.projectId).toBe('proj-1')
+    const payment = restored.find(tab => tab.id === PAYMENT_CENTER_TAB_ID)
+    expect(payment?.paymentCenter?.accountId).toBe('acc-1')
+    // Order preserved verbatim (POLO_TAB is restore's no-polo prepend; only
+    // the brain-library slot disappears).
+    expect(restored.map(tab => tab.id)).toEqual([
+      POLO_TAB_ID,
+      CONNECTOR_TAB_ID,
+      projectTabId('proj-1'),
+      'tab-keep',
+      PAYMENT_CENTER_TAB_ID,
+    ])
     // Either id shape from an old snapshot drops (appId-only variants too).
     const byAppId = restoreTabs([{ id: 'tab-legacy', appId: 'brain-library', type: 'webapp' as const, title: '脑库' }], [])
     expect(byAppId.some(tab => tab.appId === 'brain-library')).toBe(false)

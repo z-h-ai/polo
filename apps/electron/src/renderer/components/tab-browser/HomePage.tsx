@@ -2386,8 +2386,9 @@ export function HomePage({ onEnterProject }: {
   // the same verified-empty contract (an honest claim only, never over a
   // loading/failed/rejected partition), with the merged component itself
   // kept for the expanded view. POO-562 M4 (S-09 契约变更): the face claims
-  // the space/own partitions only — the two 常驻 builtin tiles keep their
-  // doors open beneath it (「入口恒可达」), so empty ≠ 无图标行.
+  // the space/own partitions only — the 常驻 builtin tile (the connector;
+  // POO-582 retired the second resident) keeps its door open beneath it
+  // (「入口恒可达」), so empty ≠ 无图标行.
   const hasAnyAppsForStrip = matchableEntries.length > 0
     || localApps.length > 0
     || myApps.state.apps.length > 0

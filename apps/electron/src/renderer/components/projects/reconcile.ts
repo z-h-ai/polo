@@ -185,8 +185,10 @@ export function reconcileOpenProjectTabs(
   // POO-562 S1 (复查): the directory read is the authority for the
   // last-active memory too — a remembered project (this account + space)
   // that NEITHER list carries left the user's directory, so the memory
-  // clears with it (the brain library's 「当前项目」 group disappears through
-  // the notification). Clear-only: no `removed` event — the closes above own
+  // clears with it. POO-582: the brain library view (the「当前项目」group
+  // this clear used to surface through) is retired — the clear currently has
+  // no observer, kept until the mechanism's retirement card. Clear-only: no
+  // `removed` event — the closes above own
   // the tab/toast move and the bridge's removed branch stays out. The
   // unproven-pair pass defers exactly like the tab closes: absence is not
   // proven yet (the just-archived project's tab is kept), and the fresh
