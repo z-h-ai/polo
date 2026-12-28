@@ -23,7 +23,7 @@ process.env.POLO_AI_RESOURCES_BASE = RESOURCES_BASE
 /** POO-576 审查轮: the fake lark-cli path the driver singleton is pinned to. */
 const FEISHU_CLI_PATH = join(RESOURCES_BASE, 'resources', 'bin', `${process.platform}-${process.arch}`, 'lark-cli')
 
-import { afterAll, describe, expect, mock, test } from 'bun:test'
+import { afterAll, beforeEach, describe, expect, mock, test } from 'bun:test'
 
 // The connectors handler tree pulls the connector drivers → `electron` —
 // stub the module (no handler test below runs inside a real Electron app).
@@ -31,7 +31,7 @@ mock.module('electron', () => ({
   app: { getPath: (name: string) => join(TEMP_CONFIG_DIR, `mock-${name}`) },
 }))
 
-const { backfillConnectorOwners, registerConnectorHandlers, rebuildWechatWorkspaceMappings, sweepStaleConnectingRows } = await import('../handlers/connectors')
+const { backfillConnectorOwners, cancelAllConnectorSessions, registerConnectorHandlers, rebuildWechatWorkspaceMappings, setConnectCloseVerdictForTests, sweepStaleConnectingRows } = await import('../handlers/connectors')
 const { ownerClaimCodeStore } = await import('../connectors/owner-claim-codes')
 const { getDefaultProjectEntry, setDefaultProjectEntry } = await import('@polo-ai/shared/config/default-project-entry')
 const { createProductSpaceContextKey } = await import('@polo-ai/shared/product-spaces')
@@ -53,7 +53,9 @@ const { resetFeishuConnectorDriverForTests } = await import('../connectors/feish
 const { configureFeishuChannelOrchestrator, getFeishuChannelOrchestrator, resetFeishuChannelOrchestratorForTests } = await import('../connectors/feishu-channel-orchestrator')
 const { getFeishuConnectorDriver } = await import('../connectors/feishu-data-plane')
 const { resetDingtalkConnectorDriverForTests: resetDingtalkDriver } = await import('../connectors/dingtalk-data-plane')
+const { resetWecomConnectorDriverForTests } = await import('../connectors/wecom-data-plane')
 const { setLarkCliTmpRootForTests } = await import('../connectors/lark-cli-home')
+const { enableDiagLog, onDiagEvent } = await import('@polo-ai/shared/diagnostics')
 
 const ACCOUNT = 'acc-handler-test'
 const SPACE = 'space-handler-test'
@@ -149,6 +151,88 @@ function makeMessagingRegistry() {
 }
 
 // ---------------------------------------------------------------------------
+// POO-577 U4: the auth-window double. Mirrors the WindowManager contract the
+// close-guard verdict relies on: the guard registration, the close
+// interception (guard true/blocked → the window hides at once), destroy
+// bypassing the guard, and focus-without-reload.
+// ---------------------------------------------------------------------------
+
+interface AuthWindowDouble {
+  windowManager: {
+    openConnectorAuthWindow: (url: string, connectorId: string) => void
+    focusConnectorAuthWindow: (connectorId: string) => boolean
+    closeConnectorAuthWindow: (connectorId: string) => void
+    setConnectorAuthCloseGuard: (connectorId: string, guard: (() => boolean | 'blocked') | null) => void
+    closeAllConnectorAuthWindows: () => void
+  }
+  /** Recordings the tests assert on. */
+  state: {
+    opened: Array<{ url: string; connectorId: string }>
+    focusCalls: string[]
+    closes: string[]
+    /** Windows currently "open" per connector (set by open, cleared by close). */
+    openConnectors: Set<string>
+  }
+  /** Simulate the user closing the connector's window (the close event). */
+  simulateUserClose: (connectorId: string) => 'closed' | 'hidden'
+}
+
+function makeAuthWindowDouble(): AuthWindowDouble {
+  const state = {
+    opened: [] as Array<{ url: string; connectorId: string }>,
+    focusCalls: [] as string[],
+    closes: [] as string[],
+    openConnectors: new Set<string>(),
+  }
+  const guards = new Map<string, () => boolean | 'blocked'>()
+  const windowManager = {
+    openConnectorAuthWindow: (url: string, connectorId: string) => {
+      state.opened.push({ url, connectorId })
+      state.openConnectors.add(connectorId)
+    },
+    focusConnectorAuthWindow: (connectorId: string) => {
+      // No window → false (the caller then re-opens from the known URL).
+      if (!state.openConnectors.has(connectorId)) return false
+      state.focusCalls.push(connectorId)
+      return true
+    },
+    closeConnectorAuthWindow: (connectorId: string) => {
+      guards.delete(connectorId)
+      state.openConnectors.delete(connectorId)
+      state.closes.push(connectorId)
+    },
+    setConnectorAuthCloseGuard: (connectorId: string, guard: (() => boolean | 'blocked') | null) => {
+      if (guard) guards.set(connectorId, guard)
+      else guards.delete(connectorId)
+    },
+    closeAllConnectorAuthWindows: () => {
+      for (const connectorId of [...state.openConnectors]) {
+        guards.delete(connectorId)
+        state.openConnectors.delete(connectorId)
+        state.closes.push(connectorId)
+      }
+    },
+  }
+  return {
+    windowManager,
+    state,
+    simulateUserClose: (connectorId) => {
+      const guard = guards.get(connectorId)
+      if (!guard) return 'closed'
+      let verdict: boolean | 'blocked' = false
+      try {
+        verdict = guard()
+      } catch {
+        verdict = false
+      }
+      if (verdict === true || verdict === 'blocked') return 'hidden' // 立即 hide
+      state.openConnectors.delete(connectorId)
+      return 'closed'
+    },
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Harness
 // ---------------------------------------------------------------------------
 
@@ -184,19 +268,27 @@ async function freshHarness(options: { sessionManager?: unknown } = {}) {
   // EXPLICITLY on the singleton (cliPathOverride) — the injection guard on
   // the lark-cli home entry then applies consistently to BOTH the handlers'
   // connect sessions and the orchestrator the harness configures.
-  resetFeishuConnectorDriverForTests({ cliPathOverride: FEISHU_CLI_PATH })
+  // POO-577 U4-E: the login-round retry backoff shrinks to 5ms so the
+  // classification ladder (5 consecutive rounds) stays fast in-process; the
+  // production default (1s → 30s cap) is covered by the driver unit tests.
+  resetFeishuConnectorDriverForTests({ cliPathOverride: FEISHU_CLI_PATH, retryBackoffInitialMs: 5 })
   resetDingtalkDriver()
   rmSync(join(TEMP_CONFIG_DIR, 'connectors', 'feishu-home'), { recursive: true, force: true })
   rmSync(join(TEMP_CONFIG_DIR, 'connectors', 'dingtalk-home'), { recursive: true, force: true })
   const h = makeFakeServer()
   const openExternalCalls: Array<{ url: string; source: string }> = []
   ;(h as Record<string, unknown>).openExternalCalls = openExternalCalls
+  const authWindows = makeAuthWindowDouble()
+  ;(h as Record<string, unknown>).authWindows = authWindows
   registerConnectorHandlers(h.server as never, {
     windowManager: {
       getWorkspaceForWindow: (id: number) => (id === WEB_CONTENTS_ID ? WORKSPACES[0] : null),
       openExternalUrl: (url: string, source: string) => {
         openExternalCalls.push({ url, source })
       },
+      // POO-577 U4: the REAL open/focus/guard branch — the doubles mirror the
+      // WindowManager contract the close-guard verdict relies on.
+      ...authWindows.windowManager,
     } as never,
     messagingRegistry: makeMessagingRegistry() as never,
     ...(options.sessionManager ? { sessionManager: options.sessionManager as never } : {}),
@@ -243,7 +335,7 @@ describe('connectors handler (POO-486 P1-4c / P1-5 / P1-6 review round)', () => 
     expect(rows.some(row => row.connectorId === 'dingtalk')).toBe(false)
   })
 
-  test('reopen (Today pattern): a second connect on a LIVE feishu session re-opens the same page, no error, one row', async () => {
+  test('reopen (POO-577 U4-C): a second connect on a LIVE feishu session FOCUSES the window (no reload), no error, one row', async () => {
     // A live login round whose page URL was admitted — the window the user
     // may have closed by accident.
     writeFakeCli('lark-cli', `#!/bin/sh
@@ -261,23 +353,27 @@ case "$1 $2 $3" in
 esac
 `)
     const h = await freshHarness()
+    const authWindows = (h as Record<string, unknown>).authWindows as AuthWindowDouble
     const row = await h.call(RPC_CHANNELS.connectors.CONNECT, 'feishu') as { status: string }
     expect(row.status).toBe('connecting')
     // The page admission is async (probe → login round) — wait for it.
-    const openExternalCalls = ((h as Record<string, unknown>).openExternalCalls ?? []) as Array<{ url: string; source: string }>
     let admitted = false
     for (let i = 0; i < 60 && !admitted; i++) {
-      admitted = openExternalCalls.some(c => c.source === 'connector-feishu')
+      admitted = authWindows.state.opened.some(c => c.connectorId === 'feishu')
       if (!admitted) await new Promise((resolve) => setTimeout(resolve, 50))
     }
     expect(admitted).toBe(true)
+    const openCount = authWindows.state.opened.length
     // The second connect rides the LIVE session: same row, no error, and the
-    // page re-opens through the funnel.
+    // window is brought to front WITHOUT a reload (no second open).
     const row2 = await h.call(RPC_CHANNELS.connectors.CONNECT, 'feishu') as { status: string }
     expect(row2.status).toBe('connecting')
     const rows = await h.call(RPC_CHANNELS.connectors.GET) as Array<{ connectorId: string; status: string }>
     expect(rows.filter(r => r.connectorId === 'feishu')).toHaveLength(1)
-    expect(openExternalCalls.filter(c => c.source === 'connector-feishu').length).toBeGreaterThanOrEqual(2)
+    expect(authWindows.state.focusCalls).toEqual(['feishu'])
+    expect(authWindows.state.opened.length).toBe(openCount)
+    // Hygiene: settle the session (the poll loop keeps running otherwise).
+    await h.call(RPC_CHANNELS.connectors.DISCONNECT, 'feishu')
   })
 
   test('P1-5: the row flips only AFTER the driver session exists, then connected lands', async () => {
@@ -1047,6 +1143,285 @@ exit 1
     } finally {
       resetFeishuConnectorDriverForTests({ cliPathOverride: FEISHU_CLI_PATH })
       await getFeishuChannelOrchestrator().stopAllChannels()
+    }
+  }, 30_000)
+})
+// ---------------------------------------------------------------------------
+// POO-577 U4 — the auth-window close guard end to end: a user close HIDES the
+// window, the verdict waits for the flow's OWN authorization signal (≤20s,
+// shortened here); authorized → destroy + connected; nothing → a USER cancel
+// (row back to「+」, NO failure push, a user_cancelled diag). Plus the
+//「重新打开授权页」focus-only discipline, the residual-session cleanup, the
+// quit budget, and the wecom QR window's qr_expired detail.
+// ---------------------------------------------------------------------------
+
+describe('POO-577 U4 (handlers): 关窗判定与取消语义', () => {
+  // The diag capture: writeDiagEvent is silent until enabled — enable it once
+  // for this describe (the file lands in the temp CONFIG_DIR) and collect the
+  // records through the listener seam.
+  const diagRecords: Array<Record<string, unknown>> = []
+  onDiagEvent((record) => diagRecords.push(record as Record<string, unknown>))
+  enableDiagLog({ filePath: join(TEMP_CONFIG_DIR, 'logs', 'diag-u4close.log') })
+
+  // Earlier describes configure the orchestrator with enableMessaging — that
+  // module config outlives them and would route THIS describe's connects into
+  // the message stage. These tests exercise the IDENTITY flow: reset first.
+  beforeEach(() => {
+    resetFeishuChannelOrchestratorForTests()
+  })
+
+  const CLOSE_GUARD_CLI = `#!/bin/sh
+case "$1 $2 $3" in
+  "config init --new")
+    echo '{"verification_url":"https://open.feishu.cn/verify?code=cg"}'
+    touch "$FAKE_INIT_FILE"
+    exec sleep 30
+    ;;
+  "auth status --json")
+    if [ ! -f "$FAKE_INIT_FILE" ]; then
+      echo '{"error":{"type":"config","subtype":"not_configured"}}'
+    elif [ ! -f "$FAKE_LOGIN_FILE" ]; then
+      echo '{"appId":"c","identities":{"bot":{"status":"ready","available":true},"user":{"status":"missing","available":false}}}'
+    else
+      echo '{"appId":"c","identities":{"bot":{"status":"ready","available":true},"user":{"status":"ready","available":true}}}'
+    fi
+    ;;
+esac
+`
+
+  function authWindowsOf(h: Record<string, unknown>): AuthWindowDouble {
+    return h.authWindows as AuthWindowDouble
+  }
+
+  test('关窗判定·已授权：拦截 → hide → 授权信号到达 → 窗口销毁、行翻绿、无失败推送', async () => {
+    writeFakeCli('lark-cli', CLOSE_GUARD_CLI)
+    process.env.FAKE_INIT_FILE = join(TEMP_CONFIG_DIR, 'cg-init')
+    process.env.FAKE_LOGIN_FILE = join(TEMP_CONFIG_DIR, 'cg-login')
+    rmSync(process.env.FAKE_LOGIN_FILE, { force: true })
+    const h = await freshHarness()
+    const authWindows = authWindowsOf(h as unknown as Record<string, unknown>)
+    // The driver singleton polls auth status on the production 2.5s cadence —
+    // the verdict budget must comfortably cover one poll.
+    setConnectCloseVerdictForTests(8_000, 100)
+    try {
+      const row = await h.call(RPC_CHANNELS.connectors.CONNECT, 'feishu') as { status: string }
+      expect(row.status).toBe('connecting')
+      let opened = false
+      for (let i = 0; i < 60 && !opened; i++) {
+        opened = authWindows.state.openConnectors.has('feishu')
+        if (!opened) await new Promise((resolve) => setTimeout(resolve, 50))
+      }
+      expect(opened).toBe(true)
+      // The user closes the window: intercepted, hidden at once, no destroy.
+      expect(authWindows.simulateUserClose('feishu')).toBe('hidden')
+      // The grant lands — the flow's own poll confirms it.
+      writeFileSync(process.env.FAKE_LOGIN_FILE!, '1')
+      let destroyed = false
+      for (let i = 0; i < 200 && !destroyed; i++) {
+        destroyed = authWindows.state.closes.includes('feishu')
+        if (!destroyed) await new Promise((resolve) => setTimeout(resolve, 50))
+      }
+      expect(destroyed).toBe(true)
+      // The flow continues to green.
+      let connected = false
+      for (let i = 0; i < 100 && !connected; i++) {
+        const rows = await h.call(RPC_CHANNELS.connectors.GET) as Array<{ connectorId: string; status: string }>
+        connected = rows.some(r => r.connectorId === 'feishu' && r.status === 'connected')
+        if (!connected) await new Promise((resolve) => setTimeout(resolve, 100))
+      }
+      expect(connected).toBe(true)
+      expect(h.failurePushes()).toHaveLength(0)
+    } finally {
+      setConnectCloseVerdictForTests(null)
+      delete process.env.FAKE_INIT_FILE
+      delete process.env.FAKE_LOGIN_FILE
+      // Hygiene: settle the session even on a failed assertion — a leftover
+      // live session would leak into the next test's hasActiveSession check.
+      await h.call(RPC_CHANNELS.connectors.DISCONNECT, 'feishu')
+    }
+  }, 30_000)
+
+  test('关窗判定·到上限：hidden → 20s 预算（缩短）到期 → 取消，行回「+」，无失败推送，诊断 user_cancelled', async () => {
+    writeFakeCli('lark-cli', CLOSE_GUARD_CLI)
+    process.env.FAKE_INIT_FILE = join(TEMP_CONFIG_DIR, 'cg2-init')
+    process.env.FAKE_LOGIN_FILE = join(TEMP_CONFIG_DIR, 'cg2-login')
+    rmSync(process.env.FAKE_LOGIN_FILE, { force: true })
+    const h = await freshHarness()
+    const authWindows = authWindowsOf(h as unknown as Record<string, unknown>)
+    const diagBefore = diagRecords.length
+    setConnectCloseVerdictForTests(500, 50)
+    try {
+      const row = await h.call(RPC_CHANNELS.connectors.CONNECT, 'feishu') as { status: string }
+      expect(row.status).toBe('connecting')
+      let opened = false
+      for (let i = 0; i < 60 && !opened; i++) {
+        opened = authWindows.state.openConnectors.has('feishu')
+        if (!opened) await new Promise((resolve) => setTimeout(resolve, 50))
+      }
+      expect(opened).toBe(true)
+      expect(authWindows.simulateUserClose('feishu')).toBe('hidden')
+      // The verdict budget lapses without an authorization signal → cancel.
+      let rowGone = false
+      for (let i = 0; i < 100 && !rowGone; i++) {
+        const rows = await h.call(RPC_CHANNELS.connectors.GET) as Array<{ connectorId: string; status: string }>
+        rowGone = !rows.some(r => r.connectorId === 'feishu')
+        if (!rowGone) await new Promise((resolve) => setTimeout(resolve, 50))
+      }
+      expect(rowGone).toBe(true)
+      // U4-D-2: NO lastConnectFailure push anywhere for this cancel.
+      expect(h.failurePushes().filter(p => (p.payload.lastConnectFailure as { connectorId: string }).connectorId === 'feishu')).toHaveLength(0)
+      // U4-D-1: the close-guard cancel writes the distinguishable,
+      // non-failing user_cancelled diag event.
+      const cancelDiag = diagRecords.slice(diagBefore).find(r =>
+        r.event === 'connector_connect_finished' && r.connector === 'feishu' && r.ok === true && r.reason === 'user_cancelled')
+      expect(cancelDiag).toBeDefined()
+      // The verdict wait destroyed the (hidden) window.
+      expect(authWindows.state.closes.includes('feishu')).toBe(true)
+    } finally {
+      setConnectCloseVerdictForTests(null)
+      delete process.env.FAKE_INIT_FILE
+      delete process.env.FAKE_LOGIN_FILE
+      await h.call(RPC_CHANNELS.connectors.DISCONNECT, 'feishu')
+    }
+  }, 20_000)
+
+  test('重新打开授权页：窗口在 → 只置前不重载（无第二次开窗）；窗口没了 → 用已知 URL 重开；URL 未出 → 忽略点击', async () => {
+    writeFakeCli('lark-cli', CLOSE_GUARD_CLI)
+    process.env.FAKE_INIT_FILE = join(TEMP_CONFIG_DIR, 'cg3-init')
+    const h = await freshHarness()
+    const authWindows = authWindowsOf(h as unknown as Record<string, unknown>)
+    let h2: Awaited<ReturnType<typeof freshHarness>> | null = null
+    try {
+      const row = await h.call(RPC_CHANNELS.connectors.CONNECT, 'feishu') as { status: string }
+      expect(row.status).toBe('connecting')
+      let opened = false
+      for (let i = 0; i < 60 && !opened; i++) {
+        opened = authWindows.state.openConnectors.has('feishu')
+        if (!opened) await new Promise((resolve) => setTimeout(resolve, 50))
+      }
+      expect(opened).toBe(true)
+      const openCount = authWindows.state.opened.length
+
+      // ① Window alive → focus ONLY (no re-open, no navigation).
+      const row2 = await h.call(RPC_CHANNELS.connectors.CONNECT, 'feishu') as { status: string }
+      expect(row2.status).toBe('connecting')
+      expect(authWindows.state.focusCalls).toEqual(['feishu'])
+      expect(authWindows.state.opened.length).toBe(openCount)
+
+      // ② Window gone → re-open from the LAST KNOWN URL (a fresh window).
+      authWindows.windowManager.closeConnectorAuthWindow('feishu')
+      const row3 = await h.call(RPC_CHANNELS.connectors.CONNECT, 'feishu') as { status: string }
+      expect(row3.status).toBe('connecting')
+      expect(authWindows.state.opened.length).toBe(openCount + 1)
+      expect(authWindows.state.opened[authWindows.state.opened.length - 1]).toEqual({
+        url: 'https://open.feishu.cn/verify?code=cg',
+        connectorId: 'feishu',
+      })
+
+      // ③ No URL yet (the flow is still preparing) → the click is IGNORED.
+      h2 = await freshHarness()
+      const authWindows2 = authWindowsOf(h2 as unknown as Record<string, unknown>)
+      writeFakeCli('lark-cli', '#!/bin/sh\nexec sleep 30\n')
+      const idleRow = await h2.call(RPC_CHANNELS.connectors.CONNECT, 'feishu') as { status: string }
+      expect(idleRow.status).toBe('connecting')
+      const quietRow = await h2.call(RPC_CHANNELS.connectors.CONNECT, 'feishu') as { status: string }
+      expect(quietRow.status).toBe('connecting')
+      expect(authWindows2.state.opened).toHaveLength(0)
+      expect(authWindows2.state.focusCalls).toHaveLength(0)
+    } finally {
+      delete process.env.FAKE_INIT_FILE
+      await h.call(RPC_CHANNELS.connectors.DISCONNECT, 'feishu')
+      if (h2) await h2.call(RPC_CHANNELS.connectors.DISCONNECT, 'feishu')
+    }
+  }, 30_000)
+
+  test('再点「+」：活会话 + 卡片不在连接中（残留）→ 先清残留再从头走（新会话、新窗口）', async () => {
+    writeFakeCli('lark-cli', CLOSE_GUARD_CLI)
+    process.env.FAKE_INIT_FILE = join(TEMP_CONFIG_DIR, 'cg4-init')
+    const h = await freshHarness()
+    const authWindows = authWindowsOf(h as unknown as Record<string, unknown>)
+    try {
+      const row = await h.call(RPC_CHANNELS.connectors.CONNECT, 'feishu') as { status: string }
+      expect(row.status).toBe('connecting')
+      let opened = false
+      for (let i = 0; i < 60 && !opened; i++) {
+        opened = authWindows.state.openConnectors.has('feishu')
+        if (!opened) await new Promise((resolve) => setTimeout(resolve, 50))
+      }
+      expect(opened).toBe(true)
+
+      // The residual shape: a LIVE session behind a NON-connecting card (the
+      // boot sweep zeroes rows but cannot see sessions).
+      upsertConnectorInstance(ACCOUNT, SPACE, { connectorId: 'feishu', status: 'connected' })
+      const row2 = await h.call(RPC_CHANNELS.connectors.CONNECT, 'feishu') as { status: string }
+      // The flow restarted from step one: the row is CONNECTING again (not
+      // the stale 'connected' we planted), the residual window was closed and
+      // a fresh page opened.
+      expect(row2.status).toBe('connecting')
+      expect(authWindows.state.closes.includes('feishu')).toBe(true)
+    } finally {
+      delete process.env.FAKE_INIT_FILE
+      await h.call(RPC_CHANNELS.connectors.DISCONNECT, 'feishu')
+    }
+  }, 20_000)
+
+  test('退出路径：cancelAllConnectorSessions（快速停止 + 全部取消）3 秒内返回', async () => {
+    writeFakeCli('lark-cli', CLOSE_GUARD_CLI)
+    process.env.FAKE_INIT_FILE = join(TEMP_CONFIG_DIR, 'cg5-init')
+    const h = await freshHarness()
+    try {
+      const row = await h.call(RPC_CHANNELS.connectors.CONNECT, 'feishu') as { status: string }
+      expect(row.status).toBe('connecting')
+      const startedAt = Date.now()
+      cancelAllConnectorSessions()
+      const elapsed = Date.now() - startedAt
+      // U4-F: the quit-path cancel is bounded — no 15s `event stop` one-shots.
+      expect(elapsed).toBeLessThan(3_000)
+      // The pending sessions are gone (the children die with the process).
+      await h.call(RPC_CHANNELS.connectors.DISCONNECT, 'feishu')
+    } finally {
+      delete process.env.FAKE_INIT_FILE
+    }
+  }, 20_000)
+
+  test('wecom 扫码窗到点失败：推送带 detail qr_expired（reason timeout 保留），行回「+」', async () => {
+    // The QR driver singleton with a waiting-forever wizard poll and an
+    // accelerated clock: the 5-minute window lapses in ~0.3 virtual seconds
+    // (the first 3s poll tick does the waiting).
+    resetWecomConnectorDriverForTests({
+      fetchImpl: async (input) => {
+        if (input.includes('/ai/qc/generate')) {
+          return new Response(JSON.stringify({ data: { scode: 'SC-CG', auth_url: 'https://work.weixin.qq.com/ai/qc/c?x' } }), { status: 200 })
+        }
+        return new Response(JSON.stringify({ data: { status: 'waiting' } }), { status: 200 })
+      },
+      now: (() => {
+        const t0 = Date.now()
+        return () => t0 + (Date.now() - t0) * 1000
+      })(),
+    })
+    const h = await freshHarness()
+    const authWindows = authWindowsOf(h as unknown as Record<string, unknown>)
+    try {
+      const row = await h.call(RPC_CHANNELS.connectors.CONNECT, 'wecom') as { status: string }
+      expect(row.status).toBe('connecting')
+      let failure: { reason?: string; detail?: string } | undefined
+      for (let i = 0; i < 150 && !failure; i++) {
+        const candidates = h.failurePushes().map(p => p.payload.lastConnectFailure as { connectorId: string; reason: string; detail?: string })
+        failure = candidates.find(f => f.connectorId === 'wecom')
+        if (!failure) await new Promise((resolve) => setTimeout(resolve, 100))
+      }
+      expect(failure).toBeDefined()
+      expect(failure!.reason).toBe('timeout')
+      // POO-577 U4-E-5: the lapse says WHY (the renderer's toast explains
+      // and offers「再试一次」).
+      expect(failure!.detail).toBe('qr_expired')
+      const rows = await h.call(RPC_CHANNELS.connectors.GET) as Array<{ connectorId: string; status: string }>
+      expect(rows.some(r => r.connectorId === 'wecom')).toBe(false)
+      // The wizard window closed on the settle path.
+      expect(authWindows.state.closes.includes('wecom')).toBe(true)
+    } finally {
+      resetWecomConnectorDriverForTests()
     }
   }, 30_000)
 })

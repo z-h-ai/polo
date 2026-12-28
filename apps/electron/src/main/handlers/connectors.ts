@@ -128,6 +128,133 @@ function clearPendingConnect(key: string): void {
   }
 }
 
+// ---------------------------------------------------------------------------
+// POO-577 U4-B — the connector auth-window close guard
+// ---------------------------------------------------------------------------
+
+/**
+ * POO-577 U4-B: the close-guard verdict budget. When the user (or the page)
+ * closes the auth window mid-flow, the window hides at once and the flow has
+ * THIS long to produce its own verdict (已授权 → destroy + continue; nothing
+ * → cancel). Plan 附录实测: the page self-closes ~0.44s after「授权」and the
+ * flow's own authorization signal lands ≤8s later — 20s is ~2.5x headroom.
+ */
+export const CONNECT_CLOSE_VERDICT_MS = 20_000
+/** The verdict poll cadence (≤1s per the unit brief). */
+const CONNECT_CLOSE_POLL_MS = 1_000
+
+/**
+ * POO-577 U4-B testability seam: the isolated lane shortens the verdict
+ * budget (and its poll cadence) through these setters. Module state is safe
+ * here — every *.isolated.ts file runs in its own process, and production
+ * never calls the setters.
+ */
+let connectCloseVerdictMs = CONNECT_CLOSE_VERDICT_MS
+let connectClosePollMs = CONNECT_CLOSE_POLL_MS
+export function setConnectCloseVerdictForTests(verdictMs: number | null, pollMs?: number): void {
+  connectCloseVerdictMs = verdictMs ?? CONNECT_CLOSE_VERDICT_MS
+  if (pollMs !== undefined) connectClosePollMs = pollMs
+}
+
+interface ConnectorCloseGuardOptions {
+  deps: ConnectorHandlerDeps
+  connectorId: 'feishu' | 'dingtalk' | 'wecom'
+  /** True while the connect flow's own session is still live. */
+  stillLive: () => boolean
+  /**
+   * The flow's OWN authorization signal (Plan 附录实测红线: NO independent
+   * auth-status probe — the CLI's config lock starves it mid-flow).
+   */
+  isAuthorized: () => boolean
+  /**
+   * The timeout verdict (上限仍无授权信号 → 取消): cancel clearPendingConnect-style,
+   * put the row back to「+」, never a lastConnectFailure push (U4-D-2). The
+   * per-connector cancel diag rides the connector's own funnel (U4-D-1).
+   */
+  onTimeout: () => void
+}
+
+/**
+ * Arm the auth window's close guard for one connect flow. The guard runs in
+ * the WindowManager's `close` event: while the flow's session is live a
+ * close request is taken over (window hides immediately) and the verdict
+ * wait starts; once the flow settled (or no guard was armed) closes pass
+ * through untouched. The returned handle disarms the guard — the wire
+ * functions call it in their settle `.finally` (流程自己结算时注销 guard).
+ */
+function armConnectorCloseGuard(options: ConnectorCloseGuardOptions): () => void {
+  const { deps, connectorId, stillLive, isAuthorized, onTimeout } = options
+  const wm = deps.windowManager
+  if (typeof wm?.setConnectorAuthCloseGuard !== 'function') return () => {}
+  let verdictWaitStarted = false
+  let settled = false
+  const runVerdictWait = async (): Promise<void> => {
+    const deadline = Date.now() + connectCloseVerdictMs
+    while (!settled && Date.now() < deadline) {
+      // The flow settled on its own — the wire's finally owns the window.
+      if (!stillLive()) return
+      if (isAuthorized()) {
+        settled = true
+        // 已授权 → destroy the (hidden) window; the flow continues to green.
+        if (typeof wm.closeConnectorAuthWindow === 'function') wm.closeConnectorAuthWindow(connectorId)
+        return
+      }
+      await new Promise((resolve) => setTimeout(resolve, connectClosePollMs))
+    }
+    if (settled || !stillLive()) return
+    settled = true
+    // Timeout verdict: destroy (bypasses the guard) then cancel — the row
+    // goes back to「+」with NO failure push, the diag records a user cancel.
+    if (typeof wm.closeConnectorAuthWindow === 'function') wm.closeConnectorAuthWindow(connectorId)
+    onTimeout()
+  }
+  wm.setConnectorAuthCloseGuard(connectorId, () => {
+    if (settled || !stillLive()) return false
+    if (!verdictWaitStarted) {
+      verdictWaitStarted = true
+      void runVerdictWait()
+    }
+    return true
+  })
+  return () => {
+    settled = true
+    if (typeof wm.setConnectorAuthCloseGuard === 'function') wm.setConnectorAuthCloseGuard(connectorId, null)
+  }
+}
+
+/**
+ * POO-577 U4-C: the「重新打开授权页」click on a LIVE connect session —
+ * focus the existing window WITHOUT reloading it (a mid-flow navigation can
+ * drop a half-shown QR / device code); open a fresh window from the known
+ * URL when the window is gone; ignore the click entirely while the URL has
+ * not surfaced yet (the flow is still preparing) — the live row returns, no
+ * error, no new session.
+ */
+function reopenConnectorAuthWindow(
+  deps: ConnectorHandlerDeps,
+  connectorId: 'feishu' | 'dingtalk' | 'wecom',
+  url: string | null,
+): void {
+  const wm = deps.windowManager
+  if (typeof wm?.focusConnectorAuthWindow === 'function' && wm.focusConnectorAuthWindow(connectorId)) return
+  if (!url) return
+  if (typeof wm?.openConnectorAuthWindow === 'function') wm.openConnectorAuthWindow(url, connectorId)
+  else wm?.openExternalUrl(url, `connector-${connectorId}`)
+}
+
+/**
+ * POO-577 U4-C-2: a live session WITHOUT a connecting card is residual (the
+ * boot sweep zeroes rows but cannot see sessions) — settle the session
+ * (clearPendingConnect 同款), close the auth window, and let the caller
+ * start over from the first step.
+ */
+function settleResidualConnect(deps: ConnectorHandlerDeps, key: string, connectorId: 'feishu' | 'dingtalk' | 'wecom'): void {
+  clearPendingConnect(key)
+  if (typeof deps.windowManager?.closeConnectorAuthWindow === 'function') {
+    deps.windowManager.closeConnectorAuthWindow(connectorId)
+  }
+}
+
 /**
  * P1-5/P2: cancel EVERY live connect session (before-quit). The app dying
  * mid-flow must not leave a CLI child or a probe running against a store
@@ -138,10 +265,11 @@ export function cancelAllConnectorSessions(): void {
   // POO-513 U7: the LIVE channels stop FIRST (consumer stdin → daemon →
   // adapter unregister) — before any session cancel / burn logic runs.
   // POO-516 V11: the wecom channels mirror it (cancel → unregister).
-  // POO-576 review (P2): the feishu channels too — their consumer stdin →
-  // `event stop` chain must run before quit, under the temp entry that is
-  // still alive (stopAllChannels disposes entries strictly after each stop).
-  void getFeishuChannelOrchestrator().stopAllChannels()
+  // POO-577 U4-F: the feishu stop is the QUIT-path FAST stop now — stdin →
+  // SIGTERM → 1s → SIGKILL, no `event stop` daemon one-shots (each can burn
+  // up to 15s; the official daemon self-exits ~30s after its last consumer,
+  // residue is swept at the next boot). Bounded at 3s overall.
+  void getFeishuChannelOrchestrator().stopAllChannelsFast()
   void getWecomChannelOrchestrator().stopAllChannels()
   for (const session of pendingFeishuSessions.values()) session.cancel()
   for (const session of pendingDingtalkSessions.values()) session.cancel()
@@ -754,19 +882,17 @@ export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHand
       // card while one is running fails closed BEFORE the row flips.
       const feishuDriver = getFeishuConnectorDriver()
       if (feishuDriver.hasActiveSession(triple.accountId, triple.productSpaceId)) {
-        // Today-pattern re-open (POO-486 真机打磨): the auth window may have
-        // been closed by accident mid-flow — a second connect click on a
-        // LIVE session re-opens the SAME authorization page instead of
-        // erroring; the session, its CLI and the row all stay untouched.
-        const url = feishuDriver.lastVerificationUrl(triple.accountId, triple.productSpaceId)
-        // No URL yet (the flow is still probing/starting) — nothing to
-        // re-open; return the live row gracefully instead of an error.
-        if (url) {
-          const wm = deps.windowManager
-          if (typeof wm?.openConnectorAuthWindow === 'function') wm.openConnectorAuthWindow(url, 'feishu')
-          else wm?.openExternalUrl(url, 'connector-feishu')
+        const liveRow = readConnectorInstances(triple.accountId, triple.productSpaceId).find(row => row.connectorId === 'feishu')
+        if (liveRow?.status === 'connecting') {
+          // POO-577 U4-C-1: the「重新打开授权页」click — focus the window
+          // without reloading; the session, its CLI and the row stay
+          // untouched. No URL yet (still preparing) → the click is ignored.
+          reopenConnectorAuthWindow(deps, 'feishu', feishuDriver.lastVerificationUrl(triple.accountId, triple.productSpaceId))
+          return liveRow
         }
-        return readConnectorInstances(triple.accountId, triple.productSpaceId).find(row => row.connectorId === 'feishu') ?? null
+        // POO-577 U4-C-2: a live session behind a NON-connecting card is
+        // residual — settle it, close the window, start over from step one.
+        settleResidualConnect(deps, `${triple.accountId}::${triple.productSpaceId}::feishu`, 'feishu')
       }
       const orchestrator = getFeishuChannelOrchestrator()
       // POO-513 U6 交接 (U7 fix): the channel-deps resolveScope reads THIS
@@ -797,15 +923,15 @@ export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHand
       // failure removes the row again; no stuck spinner either way.
       const dingtalkDriver = getDingtalkConnectorDriver()
       if (dingtalkDriver.hasActiveSession(triple.accountId, triple.productSpaceId)) {
-        // Today-pattern re-open (same discipline as the Feishu branch).
-        const url = dingtalkDriver.lastVerificationUrl(triple.accountId, triple.productSpaceId)
-        // Same graceful path as the Feishu branch above.
-        if (url) {
-          const wm = deps.windowManager
-          if (typeof wm?.openConnectorAuthWindow === 'function') wm.openConnectorAuthWindow(url, 'dingtalk')
-          else wm?.openExternalUrl(url, 'connector-dingtalk')
+        const liveRow = readConnectorInstances(triple.accountId, triple.productSpaceId).find(row => row.connectorId === 'dingtalk')
+        if (liveRow?.status === 'connecting') {
+          // POO-577 U4-C-1: same discipline as the Feishu branch — focus
+          // without reload; ignore the click while no URL has surfaced.
+          reopenConnectorAuthWindow(deps, 'dingtalk', dingtalkDriver.lastVerificationUrl(triple.accountId, triple.productSpaceId))
+          return liveRow
         }
-        return readConnectorInstances(triple.accountId, triple.productSpaceId).find(row => row.connectorId === 'dingtalk') ?? null
+        // POO-577 U4-C-2: residual session cleanup (same as Feishu).
+        settleResidualConnect(deps, `${triple.accountId}::${triple.productSpaceId}::dingtalk`, 'dingtalk')
       }
       instances = upsertConnectorInstance(triple.accountId, triple.productSpaceId, {
         connectorId,
@@ -832,9 +958,17 @@ export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHand
       // secondary entry (已有机器人的用户).
       const wecomDriver = getWecomConnectorDriver()
       if (wecomDriver.hasActiveQrPairing(triple.accountId, triple.productSpaceId)) {
-        // Second click while the wizard is live — the window is already
-        // open; return the live row gracefully.
-        return readConnectorInstances(triple.accountId, triple.productSpaceId).find(row => row.connectorId === 'wecom') ?? null
+        const liveRow = readConnectorInstances(triple.accountId, triple.productSpaceId).find(row => row.connectorId === 'wecom')
+        if (liveRow?.status === 'connecting') {
+          // POO-577 U4-C-3: the QR wizard is live — focus the window without
+          // reloading; open a fresh window from the known wizard URL when
+          // the window is gone; ignore the click while the URL is still
+          // minting.
+          reopenConnectorAuthWindow(deps, 'wecom', wecomDriver.lastQrVerificationUrl(triple.accountId, triple.productSpaceId))
+          return liveRow
+        }
+        // POO-577 U4-C-2: residual QR pairing behind a non-connecting card.
+        settleResidualConnect(deps, `${triple.accountId}::${triple.productSpaceId}::wecom`, 'wecom')
       }
       const saved = await readStoredWecomCredentials(triple.accountId, triple.productSpaceId)
       if (saved) {
@@ -1048,6 +1182,27 @@ function wireWecomQrOutcome(
   session: WecomQrPairingSession,
   workspaceId?: string,
 ): void {
+  const wecomDriver = getWecomConnectorDriver()
+  const scopeKey = `${accountId}::${productSpaceId}::wecom`
+  // POO-577 U4-B: the QR wizard's close guard. The flow's own authorization
+  // signal = the pairing session got its credentials (the poll's success
+  // verdict). Timeout → a USER cancel; the cancelled outcome below carries
+  // the U4-D-1 diag.
+  const disarmCloseGuard = armConnectorCloseGuard({
+    deps,
+    connectorId: 'wecom',
+    stillLive: () => wecomDriver.hasActiveQrPairing(accountId, productSpaceId),
+    isAuthorized: () => wecomDriver.isQrPairingAuthorized(accountId, productSpaceId),
+    onTimeout: () => {
+      clearPendingConnect(scopeKey)
+      try {
+        const rows = removeConnectorInstance(accountId, productSpaceId, 'wecom')
+        pushInstancesChanged(server, accountId, productSpaceId, rows)
+      } catch {
+        // Same store-vanished tolerance as every other path.
+      }
+    },
+  })
   writeDiagEvent({ event: 'connector_connect_started', connector: 'wecom' })
   void session.done
     .then(async (outcome) => {
@@ -1099,14 +1254,20 @@ function wireWecomQrOutcome(
         return
       }
       if (outcome.outcome === 'cancelled') {
-        // The disconnect owns the row/push — nothing to add here.
+        // POO-577 U4-D-1: a user cancel (×按钮 / close-guard timeout) is a
+        // distinguishable, non-failing diag event — and (U4-D-2) NO
+        // lastConnectFailure push. The disconnect owns the row/push.
+        writeDiagEvent({ event: 'connector_connect_finished', connector: 'wecom', ok: true, reason: 'user_cancelled', durationMs: outcome.durationMs })
         return
       }
       try {
         const rows = removeConnectorInstance(accountId, productSpaceId, 'wecom')
+        // POO-577 U4-E-5: the 5-minute window's lapse says WHY (qr_expired)
+        // — the renderer's toast explains and offers「再试一次」.
         pushInstancesChanged(server, accountId, productSpaceId, rows, {
           connectorId: 'wecom',
           reason: outcome.reason,
+          ...(outcome.reason === 'timeout' ? { detail: 'qr_expired' as const } : {}),
         })
       } catch {
         // Same store-vanished tolerance as above.
@@ -1116,10 +1277,13 @@ function wireWecomQrOutcome(
         connector: 'wecom',
         ok: false,
         reason: outcome.reason,
+        ...(outcome.reason === 'timeout' ? { detail: 'qr_expired' as const } : {}),
         durationMs: outcome.durationMs,
       })
     })
     .finally(() => {
+      // POO-577 U4-B: the flow settled — disarm the close guard first.
+      disarmCloseGuard()
       // The wizard window's job is done (green / cancelled / failed) —
       // close it (the Today auto-close behavior).
       if (typeof deps.windowManager?.closeConnectorAuthWindow === 'function') {
@@ -1172,6 +1336,32 @@ function wireFeishuOutcome(
   session: FeishuConnectSession,
 ): void {
   const orchestrator = getFeishuChannelOrchestrator()
+  const scopeKey = `${accountId}::${productSpaceId}::feishu`
+  const feishuDriver = getFeishuConnectorDriver()
+  // POO-577 U4-B: arm the close guard — a user close on the auth window
+  // hides it and waits for the flow's OWN authorization signal (the session
+  // poll's authorized note / the L2 exchange's clean exit; 实测红线: no
+  // independent probe). Timeout → a USER cancel (diag below, row back to
+  // 「+」, no failure push).
+  const disarmCloseGuard = armConnectorCloseGuard({
+    deps,
+    connectorId: 'feishu',
+    stillLive: () => feishuDriver.hasActiveSession(accountId, productSpaceId),
+    isAuthorized: () => feishuDriver.isSessionAuthorized(accountId, productSpaceId),
+    onTimeout: () => {
+      // U4-D-1: the close-guard cancel writes its own user_cancelled diag
+      // (the driver's cancelled outcome deliberately stays silent — the
+      // ×按钮/DISCONNECT funnel is the orchestrator's disconnect event).
+      writeDiagEvent({ event: 'connector_connect_finished', connector: 'feishu', ok: true, reason: 'user_cancelled' })
+      clearPendingConnect(scopeKey)
+      try {
+        const rows = removeConnectorInstance(accountId, productSpaceId, 'feishu')
+        pushInstancesChanged(server, accountId, productSpaceId, rows)
+      } catch {
+        // Same store-vanished tolerance as every other path.
+      }
+    },
+  })
   void session.done
     .then(async (outcome) => {
       if (outcome.outcome === 'connected') {
@@ -1238,6 +1428,9 @@ function wireFeishuOutcome(
     })
     .finally(() => {
       pendingFeishuSessions.delete(`${accountId}::${productSpaceId}::feishu`)
+      // POO-577 U4-B: the flow settled on its own — the close guard is
+      // disarmed first (a late close request must pass through).
+      disarmCloseGuard()
       // The connect session settled (green / cancelled / failed) — the auth
       // window's job is done, close it (Today's auto-close behavior).
       if (typeof deps.windowManager?.closeConnectorAuthWindow === 'function') {
@@ -1304,6 +1497,26 @@ function wireDingtalkOutcome(
   productSpaceId: string,
   session: DingtalkConnectSession,
 ): void {
+  const dingtalkDriver = getDingtalkConnectorDriver()
+  const scopeKey = `${accountId}::${productSpaceId}::dingtalk`
+  // POO-577 U4-B: the close guard (same discipline as the Feishu wire) —
+  // the session poll's authorized note is the flow's own signal. Timeout →
+  // a USER cancel; the cancelled outcome below carries the U4-D-1 diag.
+  const disarmCloseGuard = armConnectorCloseGuard({
+    deps,
+    connectorId: 'dingtalk',
+    stillLive: () => dingtalkDriver.hasActiveSession(accountId, productSpaceId),
+    isAuthorized: () => dingtalkDriver.isSessionAuthorized(accountId, productSpaceId),
+    onTimeout: () => {
+      clearPendingConnect(scopeKey)
+      try {
+        const rows = removeConnectorInstance(accountId, productSpaceId, 'dingtalk')
+        pushInstancesChanged(server, accountId, productSpaceId, rows)
+      } catch {
+        // Same store-vanished tolerance as every other path.
+      }
+    },
+  })
   void session.done
     .then((outcome) => {
       if (outcome.outcome === 'connected') {
@@ -1324,6 +1537,10 @@ function wireDingtalkOutcome(
         return
       }
       if (outcome.outcome === 'cancelled') {
+        // POO-577 U4-D-1: a user cancel (×按钮 / close-guard timeout) is a
+        // distinguishable, non-failing diag event — and (U4-D-2) NO
+        // lastConnectFailure push.
+        writeDiagEvent({ event: 'connector_connect_finished', connector: 'dingtalk', ok: true, reason: 'user_cancelled', durationMs: outcome.durationMs })
         // The disconnect owns the row/push AND the logout+burn — nothing to
         // add here.
         return
@@ -1355,6 +1572,8 @@ function wireDingtalkOutcome(
     })
     .finally(() => {
       pendingDingtalkSessions.delete(`${accountId}::${productSpaceId}::dingtalk`)
+      // POO-577 U4-B: the flow settled — disarm the close guard first.
+      disarmCloseGuard()
       // Session settled (green / cancelled / admin-stall death) — close the
       // auth window. The admin-pending stall keeps the SESSION alive (and
       // the window open) until it resolves or the deadline hits.

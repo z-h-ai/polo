@@ -629,6 +629,24 @@ export class WecomConnectorDriver {
     return this.qrSessions.has(connectorInstanceKey(accountId, productSpaceId, 'wecom'))
   }
 
+  /**
+   * POO-577 U4-C-3: the wizard page URL the live QR pairing last opened
+   * (null when no pairing is live or the page has not been minted yet) —
+   * the「重新打开授权页」click re-opens it instead of failing.
+   */
+  lastQrVerificationUrl(accountId: string, productSpaceId: string): string | null {
+    return this.qrSessions.get(connectorInstanceKey(accountId, productSpaceId, 'wecom'))?.lastVerificationUrl ?? null
+  }
+
+  /**
+   * POO-577 U4-B: the pairing flow's OWN authorization signal for the
+   * close-guard verdict — the poll handed back the BotID+Secret. False when
+   * no pairing is live or the grant has not landed yet.
+   */
+  isQrPairingAuthorized(accountId: string, productSpaceId: string): boolean {
+    return this.qrSessions.get(connectorInstanceKey(accountId, productSpaceId, 'wecom'))?.gotCredentials ?? false
+  }
+
   /** Internal — QR sessions keyed like the connect sessions they precede. */
   private readonly qrSessions = new Map<string, WecomQrPairingSessionImpl>()
 
@@ -1124,6 +1142,14 @@ class WecomQrPairingSessionImpl {
   /** Abort handle for the in-flight HTTP call (poll tick or generate). */
   private aborter: AbortController | null = null
 
+  /**
+   * POO-577 U4-C/B: the wizard page URL this pairing opened (re-open
+   * affordance) and whether the poll already handed back the credentials
+   * (the close-guard's authorized signal).
+   */
+  private _lastVerificationUrl: string | null = null
+  private _gotCredentials = false
+
   constructor(
     private readonly options: WecomDriverOptions,
     private readonly hooks: WecomQrPairingHooks,
@@ -1136,6 +1162,14 @@ class WecomQrPairingSessionImpl {
 
   get finished(): boolean {
     return this._finished
+  }
+
+  get lastVerificationUrl(): string | null {
+    return this._lastVerificationUrl
+  }
+
+  get gotCredentials(): boolean {
+    return this._gotCredentials
   }
 
   begin(): void {
@@ -1185,7 +1219,9 @@ class WecomQrPairingSessionImpl {
     // Step 2 — open the wizard page in the caller's auth window. The page
     // renders its own QR card (the same surface Today shows).
     try {
-      this.hooks.onVerificationUrl?.(wecomQrWizardPageUrl(scode))
+      const wizardUrl = wecomQrWizardPageUrl(scode)
+      this._lastVerificationUrl = wizardUrl
+      this.hooks.onVerificationUrl?.(wizardUrl)
     } catch {
       // A broken window hook must not fail the pairing itself.
     }
@@ -1206,6 +1242,9 @@ class WecomQrPairingSessionImpl {
       }
       if (this._finished) return
       if (credentials) {
+        // POO-577 U4-B: the pairing's own authorization signal lands BEFORE
+        // the settle — a close request racing the grant still sees it.
+        this._gotCredentials = true
         this.finish({ outcome: 'connected', credentials, durationMs: this.duration(startedAt) })
         return
       }

@@ -2201,6 +2201,10 @@ app.on('before-quit', (event) => {
   // or a probe running behind the dying app. Stale 'connecting' rows are
   // zeroed by the boot sweep on the next launch.
   cancelAllConnectorSessions()
+  // POO-577 U4-F: quit must never leave an auth window behind — destroy
+  // every connector auth window (guarded ones included; destroy bypasses
+  // the close guard by design).
+  windowManager?.closeAllConnectorAuthWindows()
   const mustStopLocalApps = hasLocalAppRuntimeManager()
   if (!sessionManager && !mustStopLocalApps) {
     windowManager?.setAppQuitting(true)

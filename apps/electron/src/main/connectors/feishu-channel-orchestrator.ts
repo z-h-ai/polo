@@ -375,7 +375,9 @@ export class FeishuChannelOrchestrator {
     // READS its own saved credential; the connector credential key is never
     // touched here).
     await config?.registry.restorePlatform(workspaceId, 'lark').catch(() => {})
-    writeDiagEvent({ event: 'connector_connect_finished', connector: 'feishu', ok: false, reason: 'channel_disconnected' })
+    // POO-577 U4-D-1: a feishu cancel/disconnect is a USER cancel — a
+    // distinguishable, non-failing diag event (系统失败 keeps ok:false).
+    writeDiagEvent({ event: 'connector_connect_finished', connector: 'feishu', ok: true, reason: 'user_cancelled' })
   }
 
   /**
@@ -409,6 +411,36 @@ export class FeishuChannelOrchestrator {
       })())
     }
     await Promise.all(stops)
+  }
+
+  /**
+   * POO-577 U4-F: the QUIT-path fast stop — every consumer stops with the
+   * fast recipe (stdin end → SIGTERM → 1s → SIGKILL, NO `event stop`
+   * one-shots; the official daemon self-exits ~30s after its last consumer
+   * leaves and anything lingering is handled by the existing boot sweep),
+   * then the adapter unregisters and the temp entries are disposed (both
+   * local, no CLI). Total budget: 3 seconds — whatever has not finished by
+   * then is abandoned; the process is quitting anyway.
+   */
+  async stopAllChannelsFast(): Promise<void> {
+    const stops: Array<Promise<void>> = []
+    for (const [key, channel] of this.channels) {
+      this.channels.delete(key)
+      channel.health.stop()
+      stops.push((async () => {
+        await channel.consumer.stop({ fast: true })
+        await this.config?.registry.unregisterExternalAdapter(channel.workspaceId, 'lark').catch(() => {})
+        disposeLarkCliHome(channel.homePlan)
+      })())
+    }
+    const work = Promise.all(stops)
+    await Promise.race([
+      work,
+      new Promise<void>((resolve) => {
+        const budget = setTimeout(resolve, 3_000)
+        budget.unref?.()
+      }),
+    ])
   }
 
   /**

@@ -465,8 +465,13 @@ export class FeishuMessageConsumer {
    * Stop the consumer AND the event bus daemon: close stdin first (the
    * CLI's documented stop signal), give it 3s, SIGKILL if it lingers, then
    * `event stop` (retry once with --force). Never throws.
+   *
+   * POO-577 U4-F: `fast` is the QUIT-path stop — stdin end, SIGTERM, 1s,
+   * SIGKILL, and the `event stop` daemon one-shots are SKIPPED (each can
+   * burn up to 15s; the official daemon self-exits ~30s after its last
+   * consumer leaves, and whatever lingers is handled by the boot sweep).
    */
-  async stop(): Promise<void> {
+  async stop(options: { fast?: boolean } = {}): Promise<void> {
     this.stopping = true
     if (this.restartTimer) {
       clearTimeout(this.restartTimer)
@@ -480,7 +485,14 @@ export class FeishuMessageConsumer {
       } catch {
         // Already gone.
       }
-      // 2) 3s grace, then SIGKILL.
+      if (options.fast) {
+        try {
+          child.kill('SIGTERM')
+        } catch {
+          // Already gone.
+        }
+      }
+      // 2) grace (fast path: 1s), then SIGKILL.
       await new Promise<void>((resolve) => {
         const timer = setTimeout(() => {
           try {
@@ -489,7 +501,7 @@ export class FeishuMessageConsumer {
             // Already gone.
           }
           resolve()
-        }, 3_000)
+        }, options.fast ? 1_000 : 3_000)
         timer.unref?.()
         child.once('exit', () => {
           clearTimeout(timer)
@@ -498,6 +510,7 @@ export class FeishuMessageConsumer {
       })
     }
     this.child = null
+    if (options.fast) return
     // 3) Stop the event bus daemon (orphan prevention). `event stop` first;
     //    a failure retries once with --force.
     const stoppedDaemon = await this.runOneShot(['event', 'stop'])

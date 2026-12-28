@@ -32,9 +32,15 @@ export function getWecomConnectorDriver(): WecomConnectorDriver {
   return driverInstance
 }
 
-/** Test seam: drop the shared instance so a test can inject a fake driver. */
-export function resetWecomConnectorDriverForTests(): void {
+/**
+ * Test seam: drop the shared instance so a test can inject a fake driver.
+ * POO-577 U4: the options form builds the replacement WITH driver options
+ * (fetch/now doubles for the QR pairing window tests); the bare form keeps
+ * the default constructor.
+ */
+export function resetWecomConnectorDriverForTests(options: ConstructorParameters<typeof WecomConnectorDriver>[0] = {}): void {
   driverInstance = null
+  if (Object.keys(options).length > 0) driverInstance = new WecomConnectorDriver(options)
 }
 
 /**
