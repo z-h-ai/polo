@@ -50,12 +50,15 @@ const FIXTURE_PATCH_LF = FIXTURE_PATCH_LINES.join('\n')
 const FIXTURE_PRISTINE = 'const external = target; window.open(external)\n'
 const FIXTURE_PATCHED = 'const external = target; HOST_CALLBACK(external) // patched-marker\n'
 
-/** The spike-archived checksums (REPORT.md Q5) — the vendored patches must not drift. */
+/** Checksums pinning every vendored patch against drift (the three spike-archived
+ * ones from REPORT.md Q5, plus the POO-581 DMG patch). */
 const ARCHIVED_PATCH_SHA256: Record<string, string> = {
   'patches/@aiden0z__pptx-renderer@1.2.4.patch': 'e1a90a724324c45a2cc90cf84d1ae1f35755b8fc9438a208d610960bd0d5f65a',
   'patches/@extend-ai__react-xlsx@0.16.0.patch': 'b2fc5fcfa1aab1271d20fd539d2a367f06aac08a191425885cf8f1125b7c6bc8',
   'patches/@mariozechner__pi-coding-agent@0.73.1.patch':
     '8bfea7fd367aab48a342cee0c6e36c82087defee89d706a9817d53a8ee63c7cd',
+  // POO-581: DMG packer no longer writes the pBBk background-bookmark record.
+  'patches/dmg-builder@26.4.0.patch': 'fd797a92b09a9cec7f34d1d7ce2ee4314ac2fd66de80e6f801ba444271ff2f0d',
 }
 
 describe('apply-dependency-patches', () => {
@@ -93,6 +96,32 @@ describe('apply-dependency-patches', () => {
     expect(packageDir).not.toBeNull()
     // The installed files carry the patched state; reversing the patch must
     // succeed against exactly that state — drift on either side breaks it.
+    const directory = `--directory=${packageDir!.slice(REPO_ROOT.length + 1).replaceAll('\\', '/')}`
+    execFileSync('git', [
+      'apply',
+      '--check',
+      '--reverse',
+      directory,
+      join(REPO_ROOT, target!.patchFile),
+    ], { cwd: REPO_ROOT, stdio: 'pipe' })
+  })
+
+  it('POO-581 patch touches exactly the vendored dmgbuild core, in one file', () => {
+    const patch = readFileSync(join(REPO_ROOT, 'patches/dmg-builder@26.4.0.patch'), 'utf8')
+    const paths = [...patch.matchAll(/^diff --git a\/(.+) b\/\1$/gm)].map((match) => match[1])
+    expect(paths).toEqual(['vendor/dmgbuild/core.py'])
+    // Patch files must keep their LF bytes (.gitattributes: `patches/*.patch -text`).
+    expect(patch).not.toContain('\r')
+  })
+
+  it('POO-581 patch reverse-applies onto the installed package (patch ⇄ files in sync)', () => {
+    const target = PATCH_TARGETS.find((entry) => entry.packageName === 'dmg-builder')
+    expect(target).toBeDefined()
+    const packageDir = findPackageDir(REPO_ROOT, target!.packageName)
+    expect(packageDir).not.toBeNull()
+    // The installed vendored source carries the patched state; reversing the
+    // patch must succeed against exactly that state — drift on either side
+    // (a regenerated patch, a re-installed pristine package) breaks it.
     const directory = `--directory=${packageDir!.slice(REPO_ROOT.length + 1).replaceAll('\\', '/')}`
     execFileSync('git', [
       'apply',

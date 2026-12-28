@@ -31,6 +31,17 @@
  * `image-resize.js`, which both other files depend on (the probe export and
  * the honest-message import).
  *
+ * POO-581 adds a fourth, behavior patch for the pinned DMG packer
+ * `dmg-builder@26.4.0` (macOS 26.2+ Finder no longer renders the pBBk
+ * background-bookmark record in `.DS_Store`, leaving the window blank; the
+ * background shows via `icvp` alone — dmgbuild #273 / electron-builder #9072):
+ *
+ * - `vendor/dmgbuild/core.py` — guard the `d["."]["pBBk"] = background_bmk`
+ *   write behind `if False and background_bmk:` so the record is never
+ *   written, restoring the background and on-image guidance text on macOS 26
+ *   while keeping 15.x behavior. The marker lives in the same file (the
+ *   `POO-581_PBBK_DISABLED` comment the patch introduces).
+ *
  * Why this shape (Plan D8 / Alternatives rejected): the repo has no
  * `patchedDependencies` precedent and the CI-pinned bun 1.3.10 does not
  * guarantee `bun patch`; `git apply` is tool-agnostic. Idempotent by
@@ -95,6 +106,15 @@ export const PATCH_TARGETS: readonly PatchTarget[] = [
     packageName: '@mariozechner/pi-coding-agent',
     markerFile: 'dist/utils/image-resize.js',
     marker: 'isImageProcessorAvailable',
+  },
+  // POO-581: DMG packer stops writing the pBBk background-bookmark record
+  // (macOS 26.2+ Finder regression — blank window). Marker is the disabling
+  // comment the patch introduces in the vendored Python source.
+  {
+    patchFile: 'patches/dmg-builder@26.4.0.patch',
+    packageName: 'dmg-builder',
+    markerFile: 'vendor/dmgbuild/core.py',
+    marker: 'POO-581_PBBK_DISABLED',
   },
 ]
 

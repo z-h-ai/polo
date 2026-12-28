@@ -1,17 +1,22 @@
 /**
- * POO-484 — DMG 双击自动安装：主进程交接编排器（模块公开入口）。
+ * POO-484/POO-580 — DMG 双击自动安装：主进程交接编排器（模块公开入口）。
  *
- * spec.md / plan.md 的行为规格：
+ * spec.md / plan.md 的行为规格（POO-580 收窄：双击免确认）：
  * - needsStartupHandoff()：同步快速路径（existsSync 级，几十微秒），主入口
  *   在 `app.requestSingleInstanceLock()` **之前**调用（已装旧版持锁在跑时，
- *   DMG 副本抢锁会被当第二实例 quit —— 判定必须更早）。
+ *   DMG 副本抢锁会被当第二实例 quit —— 判定必须更早）。POO-580 矩阵：有标记
+ *   或 translocated → 静默安装；其余（含只读卷无标记的老拖拽式 DMG，以及无
+ *   隔离属性或经 Finder 移动的普通目录副本；带隔离属性、未经 Finder 移动就
+ *   启动的副本如 zip 解压后直接双击，会被 translocation → 按矩阵静默安装）
+ *   一律正常启动，不弹框。
  * - runStartupHandoff()：等 app ready → tmp 并发锁去重（快速双击只装一次，
- *   第二实例聚焦已装副本退出）→ 目标降级链安装 → 启动新副本 → 延时弹卷 →
- *   exit(0)。任何失败给警告对话框 [仍打开（默认）/ 退出]；「仍打开」返回
- *   'continue'，由主入口照常启动（从 DMG 原地运行）。
- * - promptReadOnlyMoveIfNeeded()：只读卷兜底（无标记 + 卷只读/Translocation，
- *   DMG-A07）→ 确认框 [移动（默认）/ 继续]，移动走同一安装器；不适用返回
- *   null（零开销直通正常启动）。
+ *   第二实例聚焦已装副本退出）→ 进度窗（preparing）→ 安装源三级优先（env
+ *   真包 → 卷扫描（候选须与被双击的影子副本版本一致）→ 影子副本）→ 目标
+ *   降级链安装 → 启动新副本 → 延时弹卷 → exit(0)。任何失败给
+ *   警告对话框 [先这样用（默认）/ 退出]；「先这样用」返回 'continue'，由主
+ *   入口照常启动（从当前位置运行）。
+ * - 安装界面语言读系统偏好语言（app.getPreferredSystemLanguages()[0]，
+ *   POO-580）：应用只声明英文本地化时 app.getLocale() 在中文系统也返回 en。
  *
  * 交接结束一律 `app.exit(0)`：先关进度窗、写诊断日志干净退出标、给 Sentry
  * 打交接标（崩溃统计可过滤），再退出 —— 'handed_off' 语义 = 「本进程到此为
@@ -36,8 +41,9 @@ import {
 import {
   inspectLaunchContext,
   needsStartupHandoff as contextNeedsStartupHandoff,
+  recoverOriginalBundleFromVolumes,
+  resolveInstallSource,
   resolveInstalledCopyPath,
-  shouldPromptReadOnlyMove,
   type LaunchContextInput,
   type ResolvedLaunchContext,
 } from './context'
@@ -59,7 +65,6 @@ import {
 import { createInstallProgressUi, type ProgressUiHandle } from './progress-window'
 import {
   showInstallFailureDialog,
-  showReadOnlyMoveDialog,
   type MessageBoxLike,
 } from './dialogs'
 
@@ -79,9 +84,12 @@ function launchContextInput(): LaunchContextInput {
 }
 
 /**
- * 同步快速路径：macOS + isPackaged + 不在 Applications + bundle 旁有
- * `.polo-dmg-auto-install` 标记（三条件同时；非交互 argv 一票否决）。
- * 对正常启动（无标记/已在 Applications）只有几次 existsSync 的开销。
+ * 同步快速路径：macOS + isPackaged + 不在 Applications + （bundle 旁有
+ * `.polo-dmg-auto-install` 标记 或 处于 App Translocation）（POO-580 矩阵；
+ * 非交互 argv 一票否决）。对正常启动（无标记/已在 Applications/无隔离属性
+ * 或经 Finder 移动的普通副本）只有几次 existsSync 的开销；带隔离属性、未经
+ * Finder 移动就启动的副本（zip 解压后直接双击）会被 translocation → 静默
+ * 安装，不属于这一类。
  */
 export function needsStartupHandoff(): boolean {
   try {
@@ -95,23 +103,6 @@ export function needsStartupHandoff(): boolean {
   }
 }
 
-/**
- * 只读卷兜底入口。不适用（绝大多数启动）返回 null，主入口直接走正常启动；
- * 适用时返回与 runStartupHandoff 同型的交接 promise（先确认框再安装）。
- */
-export function promptReadOnlyMoveIfNeeded(): Promise<StartupHandoffOutcome> | null {
-  try {
-    if (!shouldPromptReadOnlyMove(launchContextInput())) return null
-  } catch (error) {
-    mainLog.warn('[dmg-install] read-only check failed, skipping guard', {
-      error: error instanceof Error ? error.message : String(error),
-    })
-    return null
-  }
-  mainLog.info('[dmg-install] read-only volume detected, prompting move dialog')
-  return runStartupHandoff('readonly_guard')
-}
-
 /** 安装目标目录（测试注入口，plan §安装器算法 7 —— 仅测试设置，默认不设）。 */
 function installTargetDirs(): { systemAppsDir: string; userAppsDir: string } {
   return {
@@ -121,7 +112,19 @@ function installTargetDirs(): { systemAppsDir: string; userAppsDir: string } {
   }
 }
 
+/**
+ * 安装界面语言判定（POO-580）：Electron 应用只声明英文本地化时，macOS 按
+ * 应用声明回话 —— app.getLocale() 在中文系统也返回 en，中文表永远选不上。
+ * 改读系统偏好语言列表首位（Electron 39 的 API 名为
+ * app.getPreferredSystemLanguages()，返回从最偏好到最不偏好的语言表，
+ * zh-Hans-CN 等，resolveLocale 按 zh 开头选 zh 表）；取不到/异常再退
+ * app.getLocale()，再退 'en'。
+ */
 function safeAppLocale(): string {
+  try {
+    const preferred = app.getPreferredSystemLanguages()?.[0]
+    if (preferred) return preferred
+  } catch { /* 尽力而为，往下退 */ }
   try {
     return app.getLocale()
   } catch {
@@ -228,7 +231,7 @@ export function focusInstalledCopyIfKnown(knownPath?: string): void {
 /**
  * 交接期间禁止退出（审查 P2-14）：交接进行中（handoffInProgress）时
  * before-quit 一律 preventDefault，交接收尾自身走 app.exit(0)（绕过
- * before-quit，不受影响）；用户在失败对话框选「仍打开」等 continue 路径
+ * before-quit，不受影响）；用户在失败对话框选「先这样用」等 continue 路径
  * 结束交接时移除守卫，正常启动与正常退出不受影响。
  *
  * 系统关停的取舍（复审修复）：Electron 没有可靠手段区分「用户 Cmd+Q」与
@@ -276,13 +279,11 @@ function setHandoffInProgress(active: boolean): void {
 }
 
 /**
- * 交接主体。mode：'marker' = 标记触发的自动安装；'readonly_guard' = 只读卷
- * 兜底（先确认框）。返回 'handed_off'（已 exit(0)，调用方不得继续启动）或
- * 'continue'（用户选了仍打开/继续；或兜底异常 —— 调用方照常启动）。
+ * 交接主体（POO-580：双击即静默安装，无确认框）。返回 'handed_off'（已
+ * exit(0)，调用方不得继续启动）或 'continue'（用户选了「先这样用」；或交接
+ * 自身异常 —— 调用方照常启动）。
  */
-export async function runStartupHandoff(
-  mode: 'marker' | 'readonly_guard' = 'marker',
-): Promise<StartupHandoffOutcome> {
+export async function runStartupHandoff(): Promise<StartupHandoffOutcome> {
   const context = inspectLaunchContext(launchContextInput())
   const locale: InstallLocale = resolveLocale(safeAppLocale())
   const copy = installCopyFor(locale)
@@ -333,17 +334,10 @@ export async function runStartupHandoff(
     return 'handed_off'
   }
 
+  // 源解析阶段意外崩溃时兜底要先关掉可能已建出的进度窗 —— 窗柄提升到 try 外
+  // （审查修复：进度窗先建、卷扫描后做，窗的存在范围随之前移到源解析阶段）。
+  let earlyProgress: ProgressUiHandle | null = null
   try {
-    // 只读卷兜底确认框（DMG-A07）：继续 → 原地运行（正常启动继续）。
-    if (mode === 'readonly_guard') {
-      const choice = await showReadOnlyMoveDialog({ showMessageBox: messageBoxShim(), locale })
-      if (choice === 'continue') {
-        mainLog.info('[dmg-install] user chose to continue from the current location')
-        releaseLock()
-        return 'continue'
-      }
-    }
-
     const bundlePath = context.bundlePath
     if (!bundlePath) {
       // 理论不可达（触发条件保证 bundlePath 非空）；防御性直通正常启动。
@@ -351,20 +345,42 @@ export async function runStartupHandoff(
       return 'continue'
     }
 
+    // 进度窗先建（preparing 阶段，审查修复）：源解析里的同步卷扫描是
+    // existsSync 级，慢网络卷可能阻塞数秒，先建窗再解析，不再无窗死等。
     const progress: ProgressUiHandle = createInstallProgressUi(copy)
+    earlyProgress = progress
+
+    // 安装源三级优先（POO-580，translocated 语境）：env 真包 → 卷扫描 →
+    // 影子副本；弹卷卷根取扫描命中卷，取不到静默跳过（不报错）。卷扫描收到
+    // 被双击的影子路径（context.bundlePath），命中候选与影子副本版本一致才
+    // 采用（防挂着的旧版安装卷把升级静默打回降级）。
+    const source = resolveInstallSource({
+      context,
+      volumeScan: shadowBundlePath => recoverOriginalBundleFromVolumes({
+        bundleName: basename(bundlePath),
+        shadowBundlePath,
+      }),
+    })
+    if (context.translocated) {
+      mainLog.info('[dmg-install] translocated; install source resolved', {
+        sourceAppPath: source.sourceAppPath,
+        volumeRootToEject: source.volumeRootToEject,
+      })
+    }
+
     // 交接主体开始：挂 before-quit 守卫（审查 P2-14），交接结束解除。
     installHandoffQuitGuard()
     setHandoffInProgress(true)
     try {
       const { systemAppsDir, userAppsDir } = installTargetDirs()
       const request: InstallRequest = {
-        sourceAppPath: bundlePath,
+        sourceAppPath: source.sourceAppPath,
         systemAppsDir,
         userAppsDir,
         selfPid: process.pid,
         adminPrompt: copy.adminPrompt,
         baseEnv: process.env,
-        volumeRootToEject: context.volumeRoot,
+        volumeRootToEject: source.volumeRootToEject,
         // POLO_DMG_SKIP_EJECT=1：E2E 观察挂载状态用（plan §安装器算法 7）。
         skipEject: process.env.POLO_DMG_SKIP_EJECT === '1',
       }
@@ -415,12 +431,16 @@ export async function runStartupHandoff(
         finalizeHandoffExit('install_failed')
         return 'handed_off'
       }
-      // 「仍打开」：从 DMG 原地继续正常启动（DMG-A05）。
+      // 「先这样用」：从当前位置继续正常启动（DMG-A05）。
       releaseLock()
       return 'continue'
     }
   } catch (error) {
-    // 交接自身意外崩溃 → 保底继续正常启动。
+    // 交接自身意外崩溃 → 保底继续正常启动。进度窗若已建（源解析阶段崩溃），
+    // 先关窗再放行；安装主体阶段的窗由内层 catch 关闭，这里只兜早段。
+    try {
+      earlyProgress?.close()
+    } catch { /* 尽力而为 */ }
     mainLog.error('[dmg-install] handoff crashed unexpectedly, continuing normal startup', {
       error: error instanceof Error ? error.message : String(error),
     })
