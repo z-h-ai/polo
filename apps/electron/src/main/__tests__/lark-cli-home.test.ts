@@ -1,0 +1,270 @@
+/**
+ * POO-576 U3 — the lark-cli home SHORT ENTRY unit tests.
+ *
+ * Everything here is pure filesystem work against temp dirs — no CLI, no
+ * network. The tmp-root seam points the resolver at per-test directories so
+ * the alias entries are observable and disposable.
+ */
+
+import { afterEach, describe, expect, test } from 'bun:test'
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readlinkSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+  utimesSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import {
+  LARK_CLI_SOCKET_SUFFIX_BYTES,
+  LarkCliHomeError,
+  disposeLarkCliHome,
+  ensureLarkCliHome,
+  platformSocketPathLimit,
+  resolveLarkCliHome,
+  setLarkCliTmpRootForTests,
+  type LarkCliHomePlan,
+} from '../connectors/lark-cli-home'
+
+function makeTestRoot(): string {
+  return mkdtempSync(join(tmpdir(), 'poo576-lark-home-test-'))
+}
+
+afterEach(() => {
+  setLarkCliTmpRootForTests(null)
+})
+
+describe('platformSocketPathLimit (POO-576 U3)', () => {
+  test('darwin 104 / linux 107 / 其余视为无限制', () => {
+    expect(platformSocketPathLimit('darwin')).toBe(104)
+    expect(platformSocketPathLimit('linux')).toBe(107)
+    expect(platformSocketPathLimit('win32')).toBe(Number.POSITIVE_INFINITY)
+    expect(platformSocketPathLimit('freebsd')).toBe(Number.POSITIVE_INFINITY)
+  })
+
+  test('the socket suffix length is pinned (the CLI appends a fixed 47-byte path)', () => {
+    expect(LARK_CLI_SOCKET_SUFFIX_BYTES).toBe(47)
+  })
+})
+
+describe('resolveLarkCliHome', () => {
+  test('路径放得下 → 直接用真实目录，不建入口', () => {
+    const realHome = '/Users/someone/.polo-ai/connectors/feishu-home/x'
+    expect(Buffer.byteLength(realHome) + LARK_CLI_SOCKET_SUFFIX_BYTES).toBeLessThanOrEqual(104)
+    const plan = resolveLarkCliHome(realHome)
+    expect(plan).toEqual({ home: realHome, usedAlias: false, realHome })
+  })
+
+  test('路径放不下 → 建入口：链接指向真实目录、目录属主是当前用户、0700 私有', () => {
+    const root = makeTestRoot()
+    try {
+      setLarkCliTmpRootForTests(root)
+      // 60-byte real home: 60 + 47 = 107 > 104 → the alias branch.
+      const realHome = join(root, 'a'.repeat(60))
+      mkdirSync(realHome, { recursive: true })
+      expect(Buffer.byteLength(realHome) + LARK_CLI_SOCKET_SUFFIX_BYTES).toBeGreaterThan(104)
+      const plan = resolveLarkCliHome(realHome)
+      expect(plan.usedAlias).toBe(true)
+      expect(plan.aliasDir).toBeTruthy()
+      expect(plan.realHome).toBe(realHome)
+      const aliasDir = plan.aliasDir!
+      expect(aliasDir.startsWith(join(root, 'polo-lark-'))).toBe(true)
+      expect(plan.home).toBe(join(aliasDir, 'h'))
+      // The link points at the REAL directory.
+      expect(lstatSync(plan.home).isSymbolicLink()).toBe(true)
+      expect(readlinkSync(plan.home)).toBe(realHome)
+      // Ownership + private mode.
+      const stat = lstatSync(aliasDir)
+      expect(stat.isDirectory()).toBe(true)
+      if (typeof process.getuid === 'function') expect(stat.uid).toBe(process.getuid())
+      expect(stat.mode & 0o777).toBe(0o700)
+      // The link resolves INTO the real home (the CLI's files land there).
+      expect(existsSync(join(plan.home, 'probe-file'))).toBe(false)
+      const marker = join(realHome, 'probe-file')
+      const { writeFileSync } = require('node:fs') as typeof import('node:fs')
+      writeFileSync(marker, 'x')
+      expect(existsSync(join(plan.home, 'probe-file'))).toBe(true)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test('字节长度判定：多字节字符按字节算（字符串短也可能放不下）', () => {
+    const root = makeTestRoot()
+    try {
+      setLarkCliTmpRootForTests(root)
+      // 20 CJK chars = 60 BYTES for the segment — the BYTE length decides
+      // (20 chars look "short", their bytes push the path over the cap).
+      const realHome = join(root, '深'.repeat(20))
+      expect(realHome.length).toBeLessThan(Buffer.byteLength(realHome))
+      expect(Buffer.byteLength(realHome) + LARK_CLI_SOCKET_SUFFIX_BYTES).toBeGreaterThan(104)
+      const plan = resolveLarkCliHome(realHome, { limitBytes: 104 })
+      expect(plan.usedAlias).toBe(true)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test('limitBytes Infinity（win32 语义）→ 深目录也不建入口', () => {
+    const realHome = join('/', 'deep', 'p'.repeat(200))
+    const plan = resolveLarkCliHome(realHome, { limitBytes: Number.POSITIVE_INFINITY })
+    expect(plan).toEqual({ home: realHome, usedAlias: false, realHome })
+  })
+
+  test('临时根不可写 → LarkCliHomeError（code alias_unavailable）且不留半成品', () => {
+    const root = makeTestRoot()
+    const readOnly = join(root, 'read-only')
+    mkdirSync(readOnly)
+    chmodSync(readOnly, 0o500)
+    setLarkCliTmpRootForTests(readOnly)
+    try {
+      const realHome = join(root, 'a'.repeat(60))
+      let thrown: unknown = null
+      try {
+        resolveLarkCliHome(realHome)
+      } catch (error) {
+        thrown = error
+      }
+      expect(thrown instanceof LarkCliHomeError).toBe(true)
+      expect((thrown as LarkCliHomeError).code).toBe('alias_unavailable')
+      // Nothing was half-built inside the read-only root.
+      expect(readdirSync(readOnly)).toEqual([])
+    } finally {
+      chmodSync(readOnly, 0o700)
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('ensureLarkCliHome', () => {
+  test('入口目录被删后 ensure 重建（同一路径、同一指向）', () => {
+    const root = makeTestRoot()
+    try {
+      setLarkCliTmpRootForTests(root)
+      const realHome = join(root, 'a'.repeat(60))
+      mkdirSync(realHome, { recursive: true })
+      const plan = resolveLarkCliHome(realHome)
+      const aliasDir = plan.aliasDir!
+      expect(plan.home).toBe(join(aliasDir, 'h'))
+      rmSync(aliasDir, { recursive: true, force: true })
+      expect(existsSync(aliasDir)).toBe(false)
+
+      ensureLarkCliHome(plan)
+      // Same path, same link target — plan.home stays valid.
+      expect(existsSync(aliasDir)).toBe(true)
+      expect(readlinkSync(join(aliasDir, 'h'))).toBe(realHome)
+      expect(plan.home).toBe(join(aliasDir, 'h'))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test('链接被改指/删除后 ensure 按同指向重建', () => {
+    const root = makeTestRoot()
+    try {
+      setLarkCliTmpRootForTests(root)
+      const realHome = join(root, 'a'.repeat(60))
+      mkdirSync(realHome, { recursive: true })
+      const other = join(root, 'other-target')
+      mkdirSync(other, { recursive: true })
+      const plan = resolveLarkCliHome(realHome)
+      const link = join(plan.aliasDir!, 'h')
+      // A tampered link pointing somewhere else.
+      unlinkSync(link)
+      symlinkSync(other, link)
+      ensureLarkCliHome(plan)
+      expect(readlinkSync(link)).toBe(realHome)
+
+      // A missing link is rebuilt too.
+      unlinkSync(link)
+      ensureLarkCliHome(plan)
+      expect(readlinkSync(link)).toBe(realHome)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test('ensure 刷新入口目录与链接的访问时间（防 3 天清理）', () => {
+    const root = makeTestRoot()
+    try {
+      setLarkCliTmpRootForTests(root)
+      const realHome = join(root, 'a'.repeat(60))
+      mkdirSync(realHome, { recursive: true })
+      const plan = resolveLarkCliHome(realHome)
+      const aliasDir = plan.aliasDir!
+      const link = join(aliasDir, 'h')
+      // Age both entries to a fixed old date, then let ensure refresh.
+      const old = new Date(Date.now() - 4 * 24 * 60 * 60 * 1_000)
+      utimesSync(aliasDir, old, old)
+      utimesSync(link, old, old)
+      ensureLarkCliHome(plan)
+      expect(lstatSync(aliasDir).atimeMs).toBeGreaterThan(old.getTime() + 24 * 60 * 60 * 1_000)
+      expect(lstatSync(link).atimeMs).toBeGreaterThan(old.getTime() + 24 * 60 * 60 * 1_000)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test('普通文件占住入口路径 → LarkCliHomeError（不悄悄回收）', () => {
+    const root = makeTestRoot()
+    try {
+      setLarkCliTmpRootForTests(root)
+      const realHome = join(root, 'a'.repeat(60))
+      mkdirSync(realHome, { recursive: true })
+      const plan = resolveLarkCliHome(realHome)
+      const aliasDir = plan.aliasDir!
+      // Replace the alias DIR with a plain FILE.
+      rmSync(aliasDir, { recursive: true, force: true })
+      const { writeFileSync } = require('node:fs') as typeof import('node:fs')
+      writeFileSync(aliasDir, 'not a directory')
+      let thrown: unknown = null
+      try {
+        ensureLarkCliHome(plan)
+      } catch (error) {
+        thrown = error
+      }
+      expect(thrown instanceof LarkCliHomeError).toBe(true)
+      expect((thrown as LarkCliHomeError).code).toBe('alias_unavailable')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test('非入口 plan（usedAlias false）→ ensure/dispose 都是空操作', () => {
+    const plan: LarkCliHomePlan = { home: '/real/home', usedAlias: false, realHome: '/real/home' }
+    expect(() => ensureLarkCliHome(plan)).not.toThrow()
+    expect(() => disposeLarkCliHome(plan)).not.toThrow()
+  })
+})
+
+describe('disposeLarkCliHome', () => {
+  test('只删入口，绝不动真实目录', () => {
+    const root = makeTestRoot()
+    try {
+      setLarkCliTmpRootForTests(root)
+      const realHome = join(root, 'a'.repeat(60))
+      mkdirSync(realHome, { recursive: true })
+      const { writeFileSync } = require('node:fs') as typeof import('node:fs')
+      writeFileSync(join(realHome, 'login-state'), 'keep')
+      const plan = resolveLarkCliHome(realHome)
+      expect(existsSync(plan.aliasDir!)).toBe(true)
+
+      disposeLarkCliHome(plan)
+      expect(existsSync(plan.aliasDir!)).toBe(false)
+      // The real home (login state) is untouched.
+      expect(existsSync(realHome)).toBe(true)
+      expect(existsSync(join(realHome, 'login-state'))).toBe(true)
+      // Idempotent.
+      expect(() => disposeLarkCliHome(plan)).not.toThrow()
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
