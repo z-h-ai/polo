@@ -94,14 +94,22 @@ const EVENT_FIELDS = {
   // POO-486 U2: connector connect lifecycle (spec §5.1 开始/完成/时长埋点).
   // Counts and codes only — never the account, space or verification URL.
   // `reason` distinguishes user_cancelled (用户取消) from the failure family.
+  // POO-576/579: `detail` is the coarse failure bucket (ConnectorFailureDetail)
+  // behind the raw `reason` — a fixed machine token, never free text.
   connector_connect_started: ['connector'],
-  connector_connect_finished: ['connector', 'ok', 'reason', 'durationMs'],
+  connector_connect_finished: ['connector', 'ok', 'reason', 'durationMs', 'detail'],
   // POO-486 P1-5: the boot sweep zeroed a stale 'connecting' row (a process
   // died mid-flow; no session could ever have settled it). Counts only.
   connector_connecting_sweep: ['connector'],
   // POO-513 U6: the boot backfill seeded a connected row's owner from the
   // platform identity. Counts only.
   connector_owner_backfilled: ['connector'],
+  // POO-576/579：只记计数与代码，不记账号/空间。`connector_boot_reset` = 启动
+  // 清扫把残留的 connecting 行复位（`reason` 为固定机器码）；
+  // `config_recovered` = 工作区配置恢复的来源（`source` 为闭合词表：
+  // recovered_backup | claimed_anchors | claimed_unique | created）。
+  connector_boot_reset: ['connector', 'reason'],
+  config_recovered: ['source'],
   // POO-255: high-frequency failure families. The closure record of a
   // coalescing window is the latest representative plus `suppressedCount`.
   attachment_store_failed: ['stage', 'errorCode', 'errorSummary', 'isProjectSession', 'attachmentType', 'suppressedCount'],

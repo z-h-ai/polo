@@ -12,6 +12,7 @@ export {
   connectorInstanceKey,
   type ConnectionInstance,
   type ConnectorConnectFailureReason,
+  type ConnectorFailureDetail,
   type ConnectorId,
   type ConnectorInstancesChanged,
   type ConnectorMessagingFailureReason,
