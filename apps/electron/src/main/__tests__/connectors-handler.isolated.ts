@@ -33,6 +33,7 @@ mock.module('electron', () => ({
 
 const { backfillConnectorOwners, cancelAllConnectorSessions, registerConnectorHandlers, rebuildWechatWorkspaceMappings, setConnectCloseVerdictForTests, sweepStaleConnectingRows } = await import('../handlers/connectors')
 const { ownerClaimCodeStore } = await import('../connectors/owner-claim-codes')
+const { getCredentialManager } = await import('@polo-ai/shared/credentials')
 const { getDefaultProjectEntry, setDefaultProjectEntry } = await import('@polo-ai/shared/config/default-project-entry')
 const { createProductSpaceContextKey } = await import('@polo-ai/shared/product-spaces')
 const { RPC_CHANNELS } = await import('@polo-ai/shared/protocol')
@@ -906,22 +907,13 @@ describe('POO-513 U7 (handlers)', () => {
     expect(row.status).toBe('connecting')
     expect(wechatTest.startCalls).toEqual([WORKSPACES[0]])
 
-    // wecom (wecom-qr-or-credentials): the QR pairing session path — without
-    // a driver the connect fails closed (CONNECTORS_WECOM_* family), which
-    // is the pre-U7 behavior for this bare harness.
+    // wecom (POO-578 U6: the ONLY path): the QR pairing session — the
+    // official「扫码接入智能机器人」channel, an HTTP flow, no CLI. The row
+    // flips 'connecting' synchronously (the session's poll failure settles
+    // later); the card returns to「未连接」when the pairing window settles.
     const h4 = await freshHarness()
-    let thrown4: unknown = null
-    try {
-      await h4.call(RPC_CHANNELS.connectors.CONNECT, 'wecom')
-    } catch (error) {
-      thrown4 = error
-    }
-    // The wecom path: without saved credentials the QR pairing session
-    // starts (the official channel — an HTTP flow, no CLI) and the row
-    // flips 'connecting' — exactly the pre-U7 behavior. The card returns
-    // to 「未连接」 when the pairing window settles.
     const row4 = await h4.call(RPC_CHANNELS.connectors.CONNECT, 'wecom') as { status: string } | null
-    expect(row4?.status === 'connecting' || thrown4 !== null).toBe(true)
+    expect(row4?.status).toBe('connecting')
     await h4.call(RPC_CHANNELS.connectors.DISCONNECT, 'wecom')
   })
 
@@ -1014,6 +1006,43 @@ exit 1
       delete process.env.FAKE_STATUS_READY
       await getFeishuChannelOrchestrator().stopAllChannels()
     }
+  })
+})
+
+
+// ---------------------------------------------------------------------------
+// POO-578 U6 — the manual credentials path is GONE from the wire: no
+// TEST_WECOM channel, no options.wecomCredentials branch. A legacy client's
+// extra CONNECT payload is naturally ignored; wecom connects ALWAYS ride the
+// QR pairing session.
+// ---------------------------------------------------------------------------
+
+describe('POO-578 U6 (handlers): 手填凭据通道删除', () => {
+  test('TEST_WECOM 通道已删：不在 HANDLED_CHANNELS、未注册 handler', async () => {
+    const { HANDLED_CHANNELS } = await import('../handlers/connectors')
+    expect(HANDLED_CHANNELS.some(ch => String(ch) === 'connectors:testWecom')).toBe(false)
+    const h = await freshHarness()
+    expect(h.handlers.has('connectors:testWecom')).toBe(false)
+  })
+
+  test('带 wecomCredentials 载荷的 CONNECT 与不带载荷同走 QR 分支（未知 options 自然忽略，不报错）', async () => {
+    const h = await freshHarness()
+    const row = await h.call(RPC_CHANNELS.connectors.CONNECT, 'wecom', {
+      wecomCredentials: { botId: 'legacy-bot', secret: 'legacy-secret' },
+    }) as { status: string } | null
+    // The QR pairing session starts (an HTTP flow, no CLI) → the row flips.
+    expect(row?.status).toBe('connecting')
+    // No stored credential was written behind the scenes (the payload was ignored).
+    const stored = await getCredentialManager().get({
+      type: 'connector',
+      accountId: ACCOUNT,
+      spaceId: SPACE,
+      connectorId: 'wecom',
+    }).catch(() => null)
+    expect(stored).toBeNull()
+    await h.call(RPC_CHANNELS.connectors.DISCONNECT, 'wecom')
+    const rows = await h.call(RPC_CHANNELS.connectors.GET) as Array<{ connectorId: string; status: string }>
+    expect(rows.some(r => r.connectorId === 'wecom')).toBe(false)
   })
 })
 

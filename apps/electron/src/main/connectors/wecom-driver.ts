@@ -508,12 +508,6 @@ export function buildWecomReqId(prefix: string): string {
   return `${prefix}_${Date.now()}_${wecomReqIdCounter.toString(36)}${Math.floor(Math.random() * 1e6).toString(36)}`
 }
 
-export interface WecomVerifyResult {
-  ok: boolean
-  reason?: WecomConnectFailure
-  message?: string
-}
-
 export class WecomConnectorDriver {
   /** Internal — shared with the session impl (socket/heartbeat options). */
   readonly options: WecomDriverOptions
@@ -538,15 +532,6 @@ export class WecomConnectorDriver {
         onClose: (cb) => ws.on('close', (code, reason) => cb(code, String(reason ?? ''))),
       }
     }
-  }
-
-  /**
-   * ONE-shot credential check for the modal's Test→Save gate: opens a
-   * short-lived socket, completes the subscribe handshake, closes. No state
-   * is stored and no session is registered.
-   */
-  verifyCredentials(credentials: WecomCredentials): Promise<WecomVerifyResult> {
-    return this.runHandshake(credentials, this.options.authTimeoutMs ?? WECOM_AUTH_TIMEOUT_MS)
   }
 
   /**
@@ -673,60 +658,6 @@ export class WecomConnectorDriver {
     const result = await mcpToolsCall(credentials.docMcpUrl, toolName, args, this.options.now ?? Date.now)
     if (result.isError) throw new Error('WECOM_DOC_TOOL_FAILED')
     return result.content
-  }
-
-  // ------------------------------------------------------------------
-  // Shared handshake core
-  // ------------------------------------------------------------------
-
-  private async runHandshake(credentials: WecomCredentials, authTimeoutMs: number): Promise<WecomVerifyResult> {
-    let socket: WecomSocket | null = null
-    try {
-      socket = this.socketFactory()(this.options.wsUrl ?? WECOM_WS_URL)
-    } catch (error) {
-      return { ok: false, reason: 'network_error', message: error instanceof Error ? error.message : String(error) }
-    }
-    return await new Promise<WecomVerifyResult>((resolve) => {
-      let settled = false
-      let authReqId: string | null = null
-      const finish = (result: WecomVerifyResult) => {
-        if (settled) return
-        settled = true
-        clearTimeout(timer)
-        try {
-          socket?.close()
-        } catch {
-          // Already gone.
-        }
-        resolve(result)
-      }
-      const timer = setTimeout(() => finish({ ok: false, reason: 'timeout' }), authTimeoutMs)
-      timer.unref?.()
-      socket.onOpen(() => {
-        authReqId = buildWecomReqId(WECOM_SUBSCRIBE_CMD)
-        try {
-          socket?.send(buildWecomAuthFrame(authReqId, credentials))
-        } catch (error) {
-          finish({ ok: false, reason: 'network_error', message: error instanceof Error ? error.message : String(error) })
-        }
-      })
-      socket.onMessage((data) => {
-        const frame = parseWecomFrame(data)
-        if (isWecomAuthAccepted(frame)) {
-          finish({ ok: true })
-          return
-        }
-        if (isWecomAuthRejected(frame)) {
-          finish({ ok: false, reason: 'auth_failed', message: frame?.errmsg })
-        }
-      })
-      socket.onError((error) => {
-        finish({ ok: false, reason: 'network_error', message: error.message })
-      })
-      socket.onClose(() => {
-        finish({ ok: false, reason: authReqId ? 'auth_failed' : 'network_error' })
-      })
-    })
   }
 }
 
