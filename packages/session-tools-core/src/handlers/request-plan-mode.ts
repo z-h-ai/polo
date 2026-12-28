@@ -52,7 +52,7 @@ export const REQUEST_PLAN_MODE_DECLINED_RESULT =
   'The user chose to continue without plan mode. Proceed with the task under the current permission settings.';
 
 export const REQUEST_PLAN_MODE_FEEDBACK_RESULT =
-  'The user answered the plan-mode request with a message instead of a click: the user\'s message has been queued for the next turn or delivered mid-turn, and it IS the decision. Follow it — if the user agreed in text to enter plan mode, call request_plan_mode again to confirm (a text reply cannot switch the session into plan mode); otherwise continue under the current permission settings.';
+  'The user answered the plan-mode request with a message instead of a click: the user\'s message has been queued for the next turn or delivered mid-turn, and it IS the decision. Follow it — if the user agreed in text to enter plan mode, call request_plan_mode again to confirm (a text reply cannot switch the session into plan mode); otherwise continue under the current permission settings. If you cannot see the new user message in the conversation, it was queued: end this turn immediately without calling more tools — it will open the next turn.';
 
 export const REQUEST_PLAN_MODE_TIMEOUT_RESULT =
   'Nobody responded to the plan-mode request within the wait window; the turn was interrupted so the user can decide later. Do not continue executing.';

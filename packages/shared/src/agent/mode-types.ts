@@ -343,7 +343,7 @@ export const SAFE_MODE_CONFIG: ModeConfig = {
   allowedApiEndpoints: [],
   // POO-565 D8: the internal config key stays SAFE_MODE_CONFIG (storage keys
   // are not migrated) but the read-only overlay is user-facing "Plan".
-  displayName: 'Plan',
+  displayName: READ_ONLY_MODE_LABEL,
   shortcutHint: 'SHIFT+TAB',
 };
 

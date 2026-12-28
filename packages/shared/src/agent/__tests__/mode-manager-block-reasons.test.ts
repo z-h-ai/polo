@@ -112,7 +112,7 @@ describe('mode block reasons — zh-Hans localization', () => {
       // display name — zh-Hans reads 计划模式, never the mixed-script
       // 「Plan 模式」.
       expect(result.reason).toContain('计划模式');
-      expect(result.reason).not.toContain('Plan 模式');
+      expect(result.reason).not.toMatch(/Plan\s*模式/);
       expect(result.reason).toContain(SAFE_MODE_CONFIG.shortcutHint);
       expect(result.reason).not.toContain('mode.blockReason.');
       expect(result.reason).not.toMatch(/File modifications are blocked/);
