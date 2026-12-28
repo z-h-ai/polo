@@ -13,7 +13,9 @@ function runGate(args: string[]): { status: number; stdout: string; stderr: stri
   const result = spawnSync("bash", [scriptPath, ...args], {
     encoding: "utf8",
     cwd: join(import.meta.dir, ".."),
-    env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "" },
+    // POO-579 U1：密封 env 也要把隔离变量传下去（本测试在 bun test preload 下
+    // 跑时 POLO_AI_CONFIG_DIR 已是一次性目录，透传即可）。
+    env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", POLO_AI_CONFIG_DIR: process.env.POLO_AI_CONFIG_DIR ?? "" },
   });
   return { status: result.status ?? -1, stdout: result.stdout, stderr: result.stderr };
 }

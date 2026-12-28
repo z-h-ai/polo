@@ -115,6 +115,7 @@ function runWorker(requestObject: Record<string, unknown>, options: { raw?: stri
       // machine are not starved while these single-request processes burn CPU.
       const child = spawn('/usr/bin/nice', ['-n', '20', process.execPath, ENTRY, HOST_FLAG, ...(options.extraArgv ?? [])], {
         env: { PATH: process.env.PATH ?? '', HOME: WORKER_HOME, ...(options.ambient ?? {}) },
+        // real-config-exempt: 密封 env 测试——HOME 指向临时 WORKER_HOME 正是「不许带真实 HOME」的用例本体
         stdio: ['pipe', 'pipe', 'pipe'],
       })
       let stdout = ''

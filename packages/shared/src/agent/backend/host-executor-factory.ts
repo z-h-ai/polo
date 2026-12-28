@@ -114,7 +114,7 @@ export function createHostDescriptor(c: LlmConnection, policy: ExecutablePolicy,
   if (policy.isCopilot && credential.type === 'oauth_access') { const derived = copilotTransportHref(credential.value); if (!derived) return null; transportHref = derived }
   else if (policy.isBedrock && credential.type === 'iam') transportHref = bedrockTransportHref(credential.region)
   const privateHome = mkdtempSync(join(tmpdir(), 'polo-host-llm-'))
-  const env = createSafeRuntimeEnvironment(process.env, { HOME: privateHome })
+  const env = createSafeRuntimeEnvironment(process.env, { HOME: privateHome }) // real-config-exempt: HOME 指向 mkdtemp 私有 home，子进程 homedir() 随之隔离
   if (policy.isBedrock && credential.type === 'iam') {
     env['AWS_ACCESS_KEY_ID'] = credential.accessKeyId; env['AWS_SECRET_ACCESS_KEY'] = credential.secretAccessKey
     if (credential.sessionToken) env['AWS_SESSION_TOKEN'] = credential.sessionToken

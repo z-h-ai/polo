@@ -483,3 +483,320 @@ describe('config dir hardcoded paths (POO-551)', () => {
     }
   })
 })
+
+// ─────────────────────────────────────────────────────────────────────────────
+// POO-579 U1：子进程手写 env 带 HOME 键的静态扫描。
+//
+// 抓什么：给子进程手写 env 字面量（对象里出现 `HOME:` / `'HOME':` / `"HOME":`
+// 键），而同一语句窗口里既没有 `...process.env`/`...<名字含 env 的变量>` 展开
+// （展开会把父进程的隔离变量 `POLO_AI_CONFIG_DIR` 带下去）、也没有显式
+// `POLO_AI_CONFIG_DIR` 键——测试子进程就会丢掉隔离变量、落到真实配置目录
+// （POO-579 漏洞 ②）。`env.HOME = x`、`env['HOME'] = x` 这类逐键赋值不在
+// 匹配面里（避免把非 env 组装的散写全卷进来；要写子进程 env 就用对象字面量）。
+//
+// 扫描面：scripts/、packages/*/src、apps/electron/src 下的 *.ts/*.mjs/*.sh
+// （git ls-files 含未跟踪新文件；剔除 node_modules、dist 与本测试自身）。
+// 测试文件也在扫描面里——漏洞 ② 本来就最容易在测试里手写出来。
+//
+// .sh 的对应形态：命令前缀赋值 `HOME=…`（`$HOME` 引用不算）；同一行带
+// `POLO_AI_CONFIG_DIR` 的不算。
+//
+// 豁免约定（本用例实现）：违规行行尾或紧随其后的下一行写注释
+//   `real-config-exempt: <原因>`（.ts/.mjs 用 //，.sh 用 #）
+// 该处即放行；原因必须写清为什么不会碰到真实配置目录。当前现仓的合法命中
+// （HOME 都指向临时/私有目录，不是真实 HOME）已就地标注。
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** 本测试文件在扫描结果里的路径（相对仓库根）；扫描时剔除自身。 */
+const GUARD_SCAN_SELF_PATH = 'scripts/__tests__/config-dir-hardcoded-paths.test.ts'
+
+/** 豁免注释的标记（同行或下一行）。 */
+const EXEMPT_MARKER = 'real-config-exempt:'
+
+// 扫描面路径筛选：scripts/ 任意层级、packages 某包的 src/、apps/electron/src，
+// 扩展名 .ts/.mjs/.sh（块注释里不能写 `星-斜杠`，这段说明用行注释承载）。
+const GUARD_SCAN_PATH_PATTERN = /^(?:scripts\/|packages\/[^/]+\/src\/|apps\/electron\/src\/).+\.(ts|mjs|sh)$/
+
+/** env 字面量里的 HOME 键形态（代码位置，剥注释后匹配）。 */
+const HOME_KEY_PATTERN = /(?<![\w$])(?:HOME|['"]HOME['"])\s*:/
+
+/** 展开名含 env 的展开（...process.env、...env、...baseEnv、...envOverrides…）。 */
+const ENV_SPREAD_PATTERN = /\.\.\.\s*[\w$.]*env[\w$.]*/i
+
+/** shell 命令前缀赋值形态（`$HOME` 引用不算）。 */
+const SHELL_HOME_ASSIGN_PATTERN = /(?<!\$)\bHOME=/
+
+interface GuardViolation {
+  path: string
+  line: number
+  reason: string
+  text: string
+}
+
+/**
+ * 剥注释后的源码逐行「代码态」文本与括号净值：
+ * - 字符串/模板串的文本内容替换成空格（保长度、保换行），字符串里的
+ *   `HOME:` 之类字样不再参与匹配；闭合引号后紧跟 `:` 的字符串是对象键
+ *   （如 `'HOME': …`），内容原样保留——带引号的键形态靠它；
+ * - 模板串 `${…}` 插值按代码处理（`${` 的花括号不数、闭合 `}` 不数，插值
+ *   内容里的括号正常配对计数）；
+ * - deltas 给「同一语句窗口」定位用——手写 env 的对象字面量跨多行，展开或
+ *   POLO_AI_CONFIG_DIR 键往往在窗口里的另一行。
+ */
+function codeStateLines(cleaned: string): { lines: string[]; deltas: number[] } {
+  const lines: string[] = ['']
+  const deltas: number[] = [0]
+  let current = 0
+  const frames: Array<{ mode: ScanFrameMode; depthAtEntry?: number; braceDepth: number }> = [{ mode: 'code', braceDepth: 0 }]
+  let i = 0
+  const push = (text: string): void => { lines[lines.length - 1] += text }
+  const pushBlanked = (text: string): void => {
+    for (const c of text) push(c === '\n' ? '\n' : ' ')
+  }
+  while (i < cleaned.length) {
+    const ch = cleaned[i]!
+    const top = frames[frames.length - 1]!
+    if (top.mode === 'code') {
+      if (ch === '\n') { lines.push(''); deltas.push(current); i++; continue }
+      if (ch === "'" || ch === '"') {
+        // 单/双引号字符串：剥注释后的 cleaned 里不会有裸换行（那是语法错误），
+        // 整段一次消费。内容置空格；是对象键（闭合引号后紧跟冒号）则原样保留。
+        const quote = ch
+        let j = i + 1
+        while (j < cleaned.length) {
+          if (cleaned[j] === '\\') { j += 2; continue }
+          if (cleaned[j] === quote) break
+          j++
+        }
+        let k = j + 1
+        while (k < cleaned.length && (cleaned[k] === ' ' || cleaned[k] === '\t' || cleaned[k] === '\n' || cleaned[k] === '\r')) k++
+        if (cleaned[k] === ':') {
+          push(cleaned.slice(i, j + 1))
+        } else {
+          push(quote)
+          pushBlanked(cleaned.slice(i + 1, j))
+          push(quote)
+        }
+        i = j + 1
+        continue
+      }
+      if (ch === '`') { frames.push({ mode: 'template', braceDepth: 0 }); i++; continue }
+      if (ch === '$' && cleaned[i + 1] === '{') { frames.push({ mode: 'code', depthAtEntry: current, braceDepth: 0 }); push('${'); i += 2; continue }
+      if (ch === '(' || ch === '[' || ch === '{') { current++; push(ch); i++; continue }
+      if (ch === ')' || ch === ']') { current = Math.max(0, current - 1); push(ch); i++; continue }
+      if (ch === '}') {
+        if (top.depthAtEntry !== undefined) {
+          if (top.braceDepth > 0) { top.braceDepth--; current = Math.max(0, current - 1); push(ch) }
+          else { frames.pop(); push(ch) }
+        } else {
+          current = Math.max(0, current - 1)
+          push(ch)
+        }
+        i++
+        continue
+      }
+      push(ch)
+      i++
+      continue
+    }
+    if (top.mode === 'template') {
+      if (ch === '\n') { lines.push(''); deltas.push(current); i++; continue }
+      if (ch === '$' && cleaned[i + 1] === '{') {
+        frames.push({ mode: 'code', depthAtEntry: current, braceDepth: 0 })
+        push('${')
+        i += 2
+        continue
+      }
+      if (ch === '`') { frames.pop(); i++; continue }
+      pushBlanked(ch)
+      i++
+      continue
+    }
+    // single / double：代码态里出现的引号帧只在消费字符串时建立，走不到这里；
+    // 防御性跳过。
+    i++
+  }
+  return { lines, deltas }
+}
+
+/** 从命中行向外扩出「同一语句窗口」：向上扩到打开当前块的那一行，向下扩到关闭它的那一行。 */
+function enclosingWindowRange(deltas: number[], matchIdx: number, maxSpan = 200): { start: number; end: number } {
+  let start = matchIdx
+  let running = 0
+  for (let k = matchIdx - 1; k >= 0 && matchIdx - k <= maxSpan; k--) {
+    running += deltas[k]!
+    start = k
+    if (running > 0) break
+  }
+  let end = matchIdx
+  running = 0
+  for (let k = matchIdx + 1; k < deltas.length && k - matchIdx <= maxSpan; k++) {
+    running += deltas[k]!
+    end = k
+    if (running < 0) break
+  }
+  return { start, end }
+}
+
+/** 豁免判定：违规行的原始文本或下一行原始文本带 real-config-exempt: 即放行。 */
+function hasExemption(rawLines: string[], lineIdx: number): boolean {
+  return (rawLines[lineIdx]?.includes(EXEMPT_MARKER) ?? false)
+    || (rawLines[lineIdx + 1]?.includes(EXEMPT_MARKER) ?? false)
+}
+
+/** 单个 .ts/.mjs 内容的扫描（供全仓扫描与自检样例共用；path 只用于报告）。 */
+function scanTsEnvHome(path: string, content: string): GuardViolation[] {
+  const cleaned = stripLineComments(stripBlockComments(content))
+  const rawLines = content.split('\n')
+  const { lines: codeLines, deltas } = codeStateLines(cleaned)
+  const violations: GuardViolation[] = []
+  for (let i = 0; i < codeLines.length; i++) {
+    if (!HOME_KEY_PATTERN.test(codeLines[i]!)) continue
+    const { start, end } = enclosingWindowRange(deltas, i)
+    const windowText = codeLines.slice(start, end + 1).join('\n')
+    if (windowText.includes('POLO_AI_CONFIG_DIR')) continue
+    if (ENV_SPREAD_PATTERN.test(windowText)) continue
+    if (hasExemption(rawLines, i)) continue
+    violations.push({
+      path,
+      line: i + 1,
+      reason: '手写 env 字面量含 HOME 键，同语句窗口无 env 展开、无 POLO_AI_CONFIG_DIR',
+      text: rawLines[i]?.trim().slice(0, 200) ?? '',
+    })
+  }
+  return violations
+}
+
+/** 单个 .sh 内容的扫描（命令前缀 `HOME=` 赋值；$HOME 引用不算）。 */
+function scanShellEnvHome(path: string, content: string): GuardViolation[] {
+  const rawLines = content.split('\n')
+  const violations: GuardViolation[] = []
+  for (let i = 0; i < rawLines.length; i++) {
+    const raw = rawLines[i]!
+    // 全行注释跳过；行尾注释（前面带空白的 #）剪掉再匹配。
+    if (/^\s*#/.test(raw)) continue
+    const code = raw.replace(/\s#.*$/, '')
+    if (!SHELL_HOME_ASSIGN_PATTERN.test(code)) continue
+    if (code.includes('POLO_AI_CONFIG_DIR')) continue
+    if (hasExemption(rawLines, i)) continue
+    violations.push({
+      path,
+      line: i + 1,
+      reason: 'shell 命令前缀给子进程手写 HOME=，同一行没有 POLO_AI_CONFIG_DIR',
+      text: code.trim().slice(0, 200),
+    })
+  }
+  return violations
+}
+
+function scanGuardFile(path: string, content: string): GuardViolation[] {
+  return path.endsWith('.sh') ? scanShellEnvHome(path, content) : scanTsEnvHome(path, content)
+}
+
+function listGuardScanFiles(): string[] {
+  const run = Bun.spawnSync(
+    ['git', 'ls-files', '--cached', '--others', '--exclude-standard', 'scripts', 'packages', 'apps/electron/src'],
+    { cwd: REPO_ROOT, stdout: 'pipe', stderr: 'pipe' },
+  )
+  if (run.exitCode !== 0) {
+    throw new Error(`git ls-files failed: ${run.stderr.toString()}`)
+  }
+  return run
+    .stdout
+    .toString()
+    .split('\n')
+    .map(line => line.trim())
+    .filter(line => line.length > 0)
+    .filter(path => GUARD_SCAN_PATH_PATTERN.test(path))
+    .filter(path => !path.includes('/node_modules/') && !path.includes('/dist/'))
+    .filter(path => path !== GUARD_SCAN_SELF_PATH)
+}
+
+describe('subprocess env HOME guard (POO-579 U1)', () => {
+  it('语句窗口定位：手写 env（HOME 键、无展开、无 POLO_AI_CONFIG_DIR）被抓到，合法写法不误报', () => {
+    // 应被抓到：手写 env 只带 PATH 和真实 HOME（POO-579 漏洞 ② 的典型形态）。
+    for (const sample of [
+      `spawn(cmd, { env: { PATH: process.env.PATH ?? '', HOME: realHome } })`,
+      ['const env = {', '  PATH: \'/usr/bin:/bin\',', '  HOME: realHome,', '}', 'child(child, { env })'].join('\n'),
+      [`spawn(cmd, {`, `  env: {`, `    HOME: someHome,`, `    TMPDIR: someTmp,`, `  },`, `})`].join('\n'),
+      // 带引号的键形态（'HOME': / "HOME":）同样要抓到。
+      `spawn(cmd, { env: { 'HOME': realHome } })`,
+      `spawn(cmd, { env: { "HOME": realHome } })`,
+    ]) {
+      expect(scanTsEnvHome('sample.ts', sample), `守卫没有抓到示例：${sample}`).toHaveLength(1)
+    }
+
+    // 不应被抓到的形式：展开带隔离变量、显式 POLO_AI_CONFIG_DIR、行尾豁免、下一行豁免。
+    for (const sample of [
+      `spawn(cmd, { env: { ...process.env, HOME: home } })`,
+      ['const env = {', '  ...process.env,', '  HOME: home,', '}'].join('\n'),
+      ['const env = {', '  ...baseEnv,', '  HOME: home,', '}'].join('\n'),
+      ['const env = {', '  HOME: home,', '  POLO_AI_CONFIG_DIR: cfg,', '}'].join('\n'),
+      `spawn(cmd, { env: { HOME: home } }) // real-config-exempt: HOME 指向临时目录`,
+      ['spawn(cmd, { env: { HOME: home } })', '// real-config-exempt: HOME 指向临时目录'].join('\n'),
+    ]) {
+      expect(scanTsEnvHome('sample.ts', sample), `守卫误报了示例：${sample}`).toEqual([])
+    }
+
+    // shell 形态：命令前缀 HOME= 被抓到；$HOME 引用、带 POLO_AI_CONFIG_DIR 的前缀、注释不算。
+    expect(scanShellEnvHome('sample.sh', 'HOME=/real/home some-cmd\n')).toHaveLength(1)
+    for (const sample of [
+      'cp -R "$HOME/.polo-ai" "$dst"\n',
+      'POLO_AI_CONFIG_DIR="$cfg" HOME="$alt" run-app\n',
+      '# HOME=/real/home some-cmd (comment)\n',
+      'HOME=/real/home some-cmd # real-config-exempt: 一次性副本\n',
+    ]) {
+      expect(scanShellEnvHome('sample.sh', sample), `守卫误报了示例：${sample}`).toEqual([])
+    }
+
+    // 窗口跨行验证：HOME 在内层对象、展开在外层语句——同一条语句窗口里要能看到展开。
+    const nested = [
+      'const result = Bun.spawnSync(cmd, {',
+      '  env: {',
+      '    HOME: home,',
+      '    TMPDIR: home,',
+      '  },',
+      '})',
+    ].join('\n')
+    expect(scanTsEnvHome('sample.ts', nested)).toHaveLength(1)
+    const nestedSafe = [
+      'const result = Bun.spawnSync(cmd, {',
+      '  env: {',
+      '    ...process.env,',
+      '    HOME: home,',
+      '  },',
+      '})',
+    ].join('\n')
+    expect(scanTsEnvHome('sample.ts', nestedSafe)).toEqual([])
+
+    // 字符串与注释里的 `HOME:` 形态不参与匹配。
+    const noise = [
+      `const hint = 'set HOME: to isolate'`,
+      `// HOME: comment mention`,
+      `const shell = 'PATH="$HOME/.local/bin:$PATH"'`,
+    ].join('\n')
+    expect(scanTsEnvHome('sample.ts', noise)).toEqual([])
+  })
+
+  it('全仓扫描：scripts/、packages/*/src、apps/electron/src 下手写 env 带 HOME 的写法必须带隔离变量或豁免', async () => {
+    const files = listGuardScanFiles()
+    expect(files.length, 'git ls-files 扫描清单为空——守卫没有扫描任何东西').toBeGreaterThan(0)
+
+    const violations: GuardViolation[] = []
+    for (const path of files) {
+      const content = await Bun.file(join(REPO_ROOT, path)).text()
+      violations.push(...scanGuardFile(path, content))
+    }
+
+    expect(
+      violations,
+      [
+        `扫描 ${files.length} 个文件，发现以下手写子进程 env 带 HOME 键、且同语句窗口既无 env 展开也无 POLO_AI_CONFIG_DIR 的写法：`,
+        ...violations.map(v => `${v.path}:${v.line}: [${v.reason}] ${v.text}`),
+        '修法：env 字面量带 `...process.env` 展开（隔离变量 POLO_AI_CONFIG_DIR 才传得下去），',
+        '或显式设置 POLO_AI_CONFIG_DIR；确属合法（HOME 指向临时/私有目录，碰不到真实配置目录）的，',
+        '在违规行行尾或下一行加注释 `real-config-exempt: <原因>` 放行。',
+      ].join('\n'),
+    ).toEqual([])
+  })
+})

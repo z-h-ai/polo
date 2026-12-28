@@ -87,7 +87,8 @@ function runReplayCli(inRepo: string, extraArgs: string[] = []): { status: numbe
   const result = spawnSync('bun', [script, 'replay', ...extraArgs], {
     cwd: inRepo,
     encoding: 'utf8',
-    env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '' },
+    // POO-579 U1：密封 env 也透传隔离变量（preload 已设的一次性配置目录）。
+    env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '', POLO_AI_CONFIG_DIR: process.env.POLO_AI_CONFIG_DIR ?? '' },
   })
   return { status: result.status ?? -1, stdout: result.stdout, stderr: result.stderr }
 }

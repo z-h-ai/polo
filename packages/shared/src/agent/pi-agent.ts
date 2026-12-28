@@ -50,7 +50,7 @@ export function buildPiSubprocessEnvironment(input: {
     mkdirSync(input.privateHome, { recursive: true, mode: 0o700 });
     if (process.platform !== 'win32') chmodSync(input.privateHome, 0o700);
     return createSafeRuntimeEnvironment(process.env, {
-      HOME: input.privateHome,
+      HOME: input.privateHome, // real-config-exempt: HOME 指向 invocation 私有 home（mkdtemp），子进程 homedir() 随之隔离
       USERPROFILE: input.privateHome,
       ...(input.sessionDir ? { POLO_AI_SESSION_DIR: input.sessionDir } : {}),
       POLO_AI_DEBUG: input.debug ? '1' : '0',

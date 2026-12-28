@@ -210,7 +210,7 @@ export function buildClaudeSubprocessEnv(
             ),
         );
         return createSafeRuntimeEnvironment(process.env, {
-            HOME: options.privateHome,
+            HOME: options.privateHome, // real-config-exempt: HOME 指向 invocation 私有 home（mkdtemp），子进程 homedir() 随之隔离
             USERPROFILE: options.privateHome,
             ...allowedOverrides,
             POLO_AI_DEBUG:
