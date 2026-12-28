@@ -87,12 +87,22 @@ const MISSING_PERMISSION_RE = /permission|denied|forbidden|scope|authoriz|grant|
 
 /**
  * Classify one `--dry-run` preflight result. `ok` is the process verdict;
- * the output decides the missing-permission branch (its whitelisted link is
- * lifted tolerantly and gated by the same authorization-domain whitelist as
- * the pairing pages — a foreign URL never drives the browser).
+ * POO-576 复审 (P1): NETWORK signatures win BEFORE the permission shapes —
+ * MISSING_PERMISSION_RE matches whole-output text, so an offline machine's
+ * dry run ("check permission failed: i/o timeout") would misclassify as
+ * missing_permission, and the boot-restore path would IRREVERSIBLY delete a
+ * row for what is a transient network failure. Network-flavored output →
+ * 'other' (the restore path treats 'other' as "start the channel" — the
+ * keep-row rules take over). The output then decides the missing-permission
+ * branch (its whitelisted link is lifted tolerantly and gated by the same
+ * authorization-domain whitelist as the pairing pages — a foreign URL never
+ * drives the browser).
  */
 export function classifyPreflight(ok: boolean, output: string): PreflightVerdict {
   if (ok && !/"ok"\s*:\s*false/.test(output)) return { kind: 'ok' }
+  if (NETWORK_EXIT_TAIL_RE.test(output)) {
+    return { kind: 'other', message: output.trim().slice(0, 400) || 'network-flavored dry-run failure' }
+  }
   const url = extractChannelUrl(output)
   if (MISSING_PERMISSION_RE.test(output)) {
     return { kind: 'missing_permission', url }

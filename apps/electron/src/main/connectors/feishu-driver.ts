@@ -29,6 +29,7 @@ import { join } from 'node:path'
 import { CONFIG_DIR } from '@polo-ai/shared/config/paths'
 import { connectorInstanceKey, type ConnectorFailureDetail } from '@polo-ai/shared/connectors'
 import {
+  LarkCliHomeError,
   disposeLarkCliHome,
   ensureLarkCliHome,
   resolveLarkCliHome,
@@ -44,7 +45,6 @@ import {
   type FeishuInboundEvent,
   type PreflightVerdict,
 } from './feishu-message-channel'
-import { LarkCliHomeError } from './lark-cli-home'
 
 /** One-shot CLI invocations (auth status / docs search / fetch) get this long. */
 const CLI_RUN_TIMEOUT_MS = 60_000
@@ -58,12 +58,9 @@ export const CONNECT_HARD_DEADLINE_MS = 45 * 60 * 1_000
  * a crash-looping binary never reaches readiness by retrying.
  */
 const CONSECUTIVE_NOT_READY_EXIT_ROUNDS = 8
-/**
- * POO-576 U3: exit signatures that mean the NETWORK, not the tool — they
- * reset (and never feed) the consecutive-not-ready counter. POO-576 review:
- * the constant itself lives in feishu-message-channel (the exit classifier
- * checks it FIRST — one shared vocabulary, no drift between the two sides).
- */
+// The network exit signature (NETWORK_EXIT_TAIL_RE) is imported from
+// feishu-message-channel — ONE shared constant: it feeds the consecutive-
+// not-ready counter's reset here AND wins the exit classifier's first check.
 
 /** Every way a connect attempt can end without 'connected'. */
 export type FeishuConnectFailureReason =
@@ -388,14 +385,18 @@ export class FeishuConnectorDriver {
     try {
       return this.resolveLarkCliHomeEntry(accountId, productSpaceId)
     } catch (error) {
-      const message = error instanceof LarkCliHomeError
-        ? error.message
-        : error instanceof Error ? error.message : String(error)
+      const message = error instanceof Error ? error.message : String(error)
+      // POO-576 复审: the detail bucket follows the failure KIND — ONLY the
+      // entry-length self-check is path_too_long (the too-long-temp-root
+      // family); an unwritable root or a foreign/tampered pre-existing entry
+      // is the tool bucket.
+      const detail: ConnectorFailureDetail =
+        error instanceof LarkCliHomeError && error.kind === 'path_too_long' ? 'path_too_long' : 'tool_error'
       console.error(`[feishu-driver] lark-cli home entry unavailable: ${message}`)
       session.finish({
         outcome: 'failed',
         reason: 'messaging_unavailable',
-        detail: 'path_too_long',
+        detail,
         message,
         durationMs: 0,
       })
@@ -947,9 +948,18 @@ export class FeishuConnectorDriver {
     // (the CLI's `event stop` one-shots must never run against a deleted
     // entry). The orchestrator-owned (transferred) case skips both.
     session.disposeHomeOnFinish = false
+    // POO-576 复审 (P2): stop EXACTLY once — a stop racing the session
+    // finish used to run the `event stop` daemon one-shots TWICE (4 extra
+    // CLI processes, and the second pair races the handler's home burn).
+    let consumerStopped = false
+    const stopConsumerOnce = (): Promise<void> => {
+      if (consumerStopped) return Promise.resolve()
+      consumerStopped = true
+      return consumer.stop()
+    }
     const stopListener = session.onFinish(() => {
       if (!consumerTransferred) {
-        void consumer.stop().finally(() => disposeLarkCliHome(plan))
+        void stopConsumerOnce().finally(() => disposeLarkCliHome(plan))
       }
     })
 
@@ -959,7 +969,7 @@ export class FeishuConnectorDriver {
     // failed outcome, and a fire-and-forget stop used to race the burn
     // (the daemon stop then ran against a deleted home → orphan bus).
     const failMessaging = async (message: string, detail?: ConnectorFailureDetail): Promise<void> => {
-      await consumer.stop()
+      await stopConsumerOnce()
       session.finish({
         outcome: 'failed',
         reason: 'messaging_unavailable',

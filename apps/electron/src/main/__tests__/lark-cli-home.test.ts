@@ -11,6 +11,7 @@ import {
   chmodSync,
   existsSync,
   lstatSync,
+  lutimesSync,
   mkdirSync,
   mkdtempSync,
   readlinkSync,
@@ -20,7 +21,6 @@ import {
   unlinkSync,
   utimesSync,
 } from 'node:fs'
-import { lutimesSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -169,11 +169,76 @@ describe('resolveLarkCliHome', () => {
       }
       expect(thrown instanceof LarkCliHomeError).toBe(true)
       expect((thrown as LarkCliHomeError).code).toBe('alias_unavailable')
+      // Length problems are THE path_too_long bucket (kind-mapped to the
+      // connect failure's detail).
+      expect((thrown as LarkCliHomeError).kind).toBe('path_too_long')
       // No half-built entry left behind.
       expect(readdirSync(root)).toEqual([])
     } finally {
       setLarkCliTmpRootForTests(null)
       rmSync(base, { recursive: true, force: true })
+    }
+  })
+
+  test('POO-576 复审: 默认临时根（不注入 seam）在 darwin/linux 生效——deep realHome 落到 /tmp 且入口长度合规', () => {
+    // NO setLarkCliTmpRootForTests — the PRODUCTION root selection runs.
+    // darwin's /tmp is a SYMLINK to /private/tmp; the old lstat check
+    // misclassified it as "not a directory" and fell back to the deep
+    // os.tmpdir() (48-byte TMPDIR → 119-byte entry → self-check throw →
+    // EVERY darwin connect failed). This case pins the discriminator the
+    // last round missed.
+    if (process.platform !== 'darwin' && process.platform !== 'linux') return
+    // A deep FICTIONAL real home forces the alias branch (resolve never
+    // requires the real home to exist — it only builds a symlink to it).
+    const realHome = `/${'d'.repeat(120)}`
+    const plan = resolveLarkCliHome(realHome)
+    try {
+      expect(plan.usedAlias).toBe(true)
+      expect(plan.aliasDir).toBeDefined()
+      // The default root won: /tmp (short), NOT the deep os.tmpdir().
+      expect(plan.aliasDir!.startsWith('/tmp/polo-lark-')).toBe(true)
+      // And the entry leaves room for the socket suffix on THIS platform.
+      expect(Buffer.byteLength(plan.home) + LARK_CLI_SOCKET_SUFFIX_BYTES)
+        .toBeLessThanOrEqual(platformSocketPathLimit())
+      expect(readlinkSync(plan.home)).toBe(realHome)
+    } finally {
+      disposeLarkCliHome(plan)
+    }
+  })
+
+  test('POO-576 复审: 预置目录属主不符（stub getuid）→ fail-closed 抛错且不动别人的目录', () => {
+    const root = makeTestRoot()
+    const realGetuid = process.getuid
+    try {
+      setLarkCliTmpRootForTests(root)
+      const realHome = join(root, 'a'.repeat(60))
+      mkdirSync(realHome, { recursive: true })
+      // A pre-existing dir at the stable path owned by "someone else" —
+      // stubbed: the dir was created by the CURRENT user, the CHECK runs as
+      // a different uid.
+      const planted = join(root, larkCliAliasDirName(realHome))
+      mkdirSync(planted, { mode: 0o700 })
+      symlinkSync(realHome, join(planted, 'h'), 'dir')
+      const foreignMarker = join(planted, 'theirs')
+      const { writeFileSync } = require('node:fs') as typeof import('node:fs')
+      writeFileSync(foreignMarker, 'theirs')
+      ;(process as { getuid?: () => number }).getuid = () => (realGetuid ? realGetuid() + 4242 : 4242)
+
+      let thrown: unknown = null
+      try {
+        resolveLarkCliHome(realHome)
+      } catch (error) {
+        thrown = error
+      }
+      expect(thrown instanceof LarkCliHomeError).toBe(true)
+      // Owner mismatch is the tool bucket, NOT a length problem.
+      expect((thrown as LarkCliHomeError).kind).toBe('tool_error')
+      // The planted directory was NOT taken over nor deleted.
+      expect(existsSync(planted)).toBe(true)
+      expect(existsSync(foreignMarker)).toBe(true)
+    } finally {
+      ;(process as { getuid?: () => number }).getuid = realGetuid
+      rmSync(root, { recursive: true, force: true })
     }
   })
 

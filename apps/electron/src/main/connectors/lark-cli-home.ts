@@ -13,20 +13,25 @@
  * temp root holding one symlink `h` → real home, and use the LINK path as
  * HOME — the CLI does not resolve HOME symlinks, so every path it builds
  * under the link stays short while the files land in the real directory
- * (193-byte home: boot failed → via the 72-byte entry `[event] ready` within
- * seconds; a NEW entry still sees and stops an old background daemon).
+ * (a 193-byte home that never boots the daemon goes `[event] ready` within
+ * seconds through the entry; a NEW entry still sees and stops an old
+ * background daemon). The entry path itself is SELF-CHECKED to leave room
+ * for the socket suffix (see below) — an entry that cannot fit is refused,
+ * never half-working.
  *
  * POO-576 review round:
  *  - The entry lives at a STABLE per-instance path
  *    `<tmpRoot>/polo-lark-<sha256(realHome) first 12 hex>` — os.tmpdir() on
  *    macOS is itself deep (/var/folders/...), so the default root prefers
- *    `/tmp` (writability-probed) and the entry path is SELF-CHECKED after
- *    creation (`link + socket suffix ≤ limit`, FROOT-06's "the temp root
- *    itself is too long" → LarkCliHomeError, never a half-built entry).
+ *    `/tmp` (writability-probed; statSync FOLLOWS the symlink — lstat would
+ *    misread darwin's /tmp → private/tmp symlink as "not a directory") and
+ *    the entry path is SELF-CHECKED after creation (`link + socket suffix ≤
+ *    limit`; FROOT-06's "the temp root itself is too long" → LarkCliHomeError
+ *    with kind 'path_too_long', never a half-built entry).
  *  - A pre-existing entry is verified (owner + symlink + target) and a
- *    mismatch FAILS CLOSED (LarkCliHomeError) — a foreign directory is never
- *    silently taken over (FROOT-11: the same instance must resolve to the
- *    SAME entry across launches).
+ *    mismatch FAILS CLOSED (LarkCliHomeError, kind 'tool_error') — a foreign
+ *    directory is never silently taken over (FROOT-11: the same instance must
+ *    resolve to the SAME entry across launches).
  *
  * Discipline:
  *  - win32 limit is unknown → treated as unlimited (no entry, no self-check).
@@ -39,8 +44,7 @@
  */
 
 import { createHash } from 'node:crypto'
-import { accessSync, constants, lstatSync, mkdirSync, readlinkSync, rmSync, symlinkSync, utimesSync } from 'node:fs'
-import { lutimesSync } from 'node:fs'
+import { accessSync, constants, lstatSync, lutimesSync, mkdirSync, readlinkSync, rmSync, statSync, symlinkSync, utimesSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -65,13 +69,21 @@ export function platformSocketPathLimit(platform: NodeJS.Platform = process.plat
   return Number.POSITIVE_INFINITY
 }
 
-/** The alias entry could not be provided (created / verified / rebuilt). */
+/**
+ * The alias entry could not be provided (created / verified / rebuilt).
+ * `kind` feeds the connect failure's coarse detail bucket: 'path_too_long'
+ * ONLY for the entry-path length self-check (the too-long-temp-root family);
+ * every other unavailability (unwritable root, foreign/tampered entry, …)
+ * is 'tool_error'.
+ */
 export class LarkCliHomeError extends Error {
   readonly code = 'alias_unavailable'
+  readonly kind: 'path_too_long' | 'tool_error'
 
-  constructor(message: string) {
+  constructor(message: string, kind: 'path_too_long' | 'tool_error' = 'tool_error') {
     super(message)
     this.name = 'LarkCliHomeError'
+    this.kind = kind
   }
 }
 
@@ -101,12 +113,15 @@ export function setLarkCliTmpRootForTests(dir: string | null): void {
 /**
  * The DEFAULT alias root prefers `/tmp` (a SHORT path — os.tmpdir() on macOS
  * is a deep /var/folders/... tree that can itself overflow the entry budget),
- * falling back to os.tmpdir() when /tmp is not a writable directory.
+ * falling back to os.tmpdir() when /tmp is not a writable directory. The
+ * directory check uses statSync (FOLLOWS symlinks): on darwin /tmp IS a
+ * symlink to /private/tmp, and an lstat check would misclassify it as
+ * "not a directory" — silently disabling the whole short-entry mechanism.
  */
 function defaultAliasTmpRoot(): string {
   try {
     accessSync('/tmp', constants.W_OK)
-    if (lstatSync('/tmp').isDirectory()) return '/tmp'
+    if (statSync('/tmp').isDirectory()) return '/tmp'
   } catch {
     // Fall through to os.tmpdir().
   }
@@ -194,11 +209,14 @@ export function resolveLarkCliHome(realHome: string, opts?: { limitBytes?: numbe
     }
     // POO-576 review (FROOT-06): the entry path itself must leave room for
     // the CLI's fixed 47-byte socket suffix. os.tmpdir() on macOS is deep —
-    // an overflowing entry is useless; clean it up and fail honestly.
+    // an overflowing entry is useless; clean it up and fail honestly with
+    // the path_too_long detail kind (length problems are THE path_too_long
+    // bucket; every other unavailability is tool_error).
     const linkPath = aliasLinkPath(aliasDir)
     if (Buffer.byteLength(linkPath, 'utf8') + LARK_CLI_SOCKET_SUFFIX_BYTES > limit) {
-      throw new Error(
+      throw new LarkCliHomeError(
         `alias entry path too long (${Buffer.byteLength(linkPath, 'utf8') + LARK_CLI_SOCKET_SUFFIX_BYTES} > ${limit} bytes): ${linkPath}`,
+        'path_too_long',
       )
     }
   } catch (error) {
@@ -211,8 +229,11 @@ export function resolveLarkCliHome(realHome: string, opts?: { limitBytes?: numbe
         // Cleanup is best-effort; the throw below carries the real cause.
       }
     }
+    // The rewrap PRESERVES the detail kind: the length self-check's
+    // path_too_long must survive the "alias unavailable" wording.
+    const kind = error instanceof LarkCliHomeError ? error.kind : 'tool_error'
     const message = error instanceof Error ? error.message : String(error)
-    throw new LarkCliHomeError(`lark-cli home alias unavailable: ${message}`)
+    throw new LarkCliHomeError(`lark-cli home alias unavailable: ${message}`, kind)
   }
   return { home: aliasLinkPath(aliasDir), aliasDir, usedAlias: true, realHome }
 }

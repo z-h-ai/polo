@@ -1213,8 +1213,9 @@ function wireFeishuOutcome(
       try {
         const instances = removeConnectorInstance(accountId, productSpaceId, 'feishu')
         // POO-576 review (P1): the failure push carries the coarse detail
-        // bucket (path_too_long / tool_error / …) the driver classified —
-        // the renderer's toast explains WHY, not just THAT it failed.
+        // bucket (path_too_long / tool_error / …) the driver classified.
+        // detail 透传到此为止；人话文案由连接流程体验卡的渲染层单元落地
+        // （U5，单独单元）。
         pushInstancesChanged(server, accountId, productSpaceId, instances, {
           connectorId: 'feishu',
           reason: outcome.reason,

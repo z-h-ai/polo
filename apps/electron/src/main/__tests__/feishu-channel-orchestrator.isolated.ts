@@ -175,6 +175,7 @@ function writeChannelCli(): void {
   process.env.U7_CALL_LOG = log
   process.env.U7_DRYRUN_OK = join(TEMP_CONFIG_DIR, 'dryrun-ok')
   process.env.U7_DRYRUN_DENY = join(TEMP_CONFIG_DIR, 'dryrun-deny')
+  process.env.U7_DRYRUN_NETPERM = join(TEMP_CONFIG_DIR, 'dryrun-netperm')
   process.env.U7_PERMANENT_SEEN = join(TEMP_CONFIG_DIR, 'permanent-seen')
   process.env.U7_STATUS_READY = join(TEMP_CONFIG_DIR, 'status-ready')
   writeFileSync(join(dir, 'lark-cli'), `#!/bin/sh
@@ -191,6 +192,14 @@ if [ "$1" = "im" ]; then
 fi
 if [ "$1" = "event" ] && [ "$2" = "consume" ]; then
   if [ "$6" = "--dry-run" ]; then
+    # POO-576 复审: an injectable dry-run DELAY opens a deterministic window
+    # for the preflight race cases.
+    if [ -n "$U7_DRYRUN_DELAY" ]; then sleep "$U7_DRYRUN_DELAY"; fi
+    if [ -f "$U7_DRYRUN_NETPERM" ]; then
+      # 网络特征 + permission 词同段——网络优先，恢复路径必须保留行。
+      echo '{"ok":false,"error":{"message":"check permission failed: dial tcp: i/o timeout"}}'
+      exit 5
+    fi
     if [ -f "$U7_DRYRUN_DENY" ]; then
       echo '{"ok":false,"error":{"message":"permission denied: missing scope im:message:receive"}}'
       exit 5
@@ -268,7 +277,9 @@ beforeEach(() => {
   rmSync(join(TEMP_CONFIG_DIR, 'preferences.json'), { force: true })
   rmSync(join(TEMP_CONFIG_DIR, 'cli-calls.log'), { force: true })
   rmSync(join(TEMP_CONFIG_DIR, 'dryrun-deny'), { force: true })
+  rmSync(join(TEMP_CONFIG_DIR, 'dryrun-netperm'), { force: true })
   rmSync(join(TEMP_CONFIG_DIR, 'permanent-seen'), { force: true })
+  delete process.env.U7_DRYRUN_DELAY
   diagRecords.length = 0
   currentPushes = []
 })
@@ -562,6 +573,11 @@ describe('feishu channel orchestrator (POO-513 U7)', () => {
       expect(row?.status).toBe('connected')
       expect(bootResetReasons()).toEqual([])
       expect(currentPushes.filter(p => p.payload.lastConnectFailure)).toHaveLength(0)
+      // POO-576 复审: the unavailable stamp actually rode a CHANGED push
+      // (the renderer learns the channel is down without losing the card).
+      expect(currentPushes.some(p =>
+        (p.payload.instances as Array<{ connectorId: string; messaging?: { state?: string } }>)
+          .some(i => i.connectorId === 'feishu' && i.messaging?.state === 'unavailable'))).toBe(true)
       expect(orchestrator.getLiveChannel({ accountId: ACCOUNT, productSpaceId: SPACE })).toBeUndefined()
     } finally {
       delete process.env.FAKE_CONSUME_MODE
@@ -591,6 +607,76 @@ describe('feishu channel orchestrator (POO-513 U7)', () => {
       expect(orchestrator.getLiveChannel({ accountId: ACCOUNT, productSpaceId: SPACE })).toBeUndefined()
     } finally {
       rmSync(join(TEMP_CONFIG_DIR, 'dryrun-deny'), { force: true })
+    }
+  }, 30_000)
+
+  test('复审: 同实例并发恢复（两个 workspace 同一 scope）→ in-flight 去重，只起一个消费者', async () => {
+    configure()
+    writeChannelCli()
+    const orchestrator = getFeishuChannelOrchestrator()
+    connectedRow()
+    mkdirSync(join(feishuHomeRootForTests(), feishuHomeDirName(connectorInstanceKey(ACCOUNT, SPACE, 'feishu'))), { recursive: true })
+    // Two workspaces of the SAME space restore concurrently: the preflight
+    // await is a long window — without the in-flight dedup both would start
+    // a consumer and `channels` would keep only the last (orphan consumer).
+    await Promise.all([
+      orchestrator.restoreChannelsForActiveSpace('ws-race-a', { accountId: ACCOUNT, productSpaceId: SPACE }),
+      orchestrator.restoreChannelsForActiveSpace('ws-race-b', { accountId: ACCOUNT, productSpaceId: SPACE }),
+    ])
+    await eventuallyU7(() => readLog().split('\n').some(l => l.startsWith('args: event consume') && !l.includes('--dry-run')))
+    // Exactly ONE real consumer spawn (the dry-run preflight lines excluded).
+    expect(readLog().split('\n').filter(l => l.startsWith('args: event consume') && !l.includes('--dry-run'))).toHaveLength(1)
+    expect(bootResetReasons()).toEqual([])
+    const channel = orchestrator.getLiveChannel({ accountId: ACCOUNT, productSpaceId: SPACE })
+    expect(channel).toBeDefined()
+    await orchestrator.disconnectFeishuChannel('ws-race-a', { accountId: ACCOUNT, productSpaceId: SPACE })
+  }, 30_000)
+
+  test('复审: 预检期间用户断开（行删+目录烧）→ 复查兜住，不起无主消费者', async () => {
+    configure()
+    writeChannelCli()
+    const orchestrator = getFeishuChannelOrchestrator()
+    connectedRow()
+    const home = join(feishuHomeRootForTests(), feishuHomeDirName(connectorInstanceKey(ACCOUNT, SPACE, 'feishu')))
+    mkdirSync(home, { recursive: true })
+    // The dry-run BLOCKS 3s — a deterministic preflight window.
+    process.env.U7_DRYRUN_DELAY = '3'
+    const restoreDone = orchestrator.restoreChannelsForActiveSpace(WORKSPACE_ID, { accountId: ACCOUNT, productSpaceId: SPACE })
+    // The user disconnects WHILE the preflight is in flight: the row goes
+    // and the instance home burns (the DISCONNECT handler's burn).
+    await eventuallyU7(() => readLog().includes('--dry-run'))
+    removeConnectorInstance(ACCOUNT, SPACE, 'feishu')
+    rmSync(home, { recursive: true, force: true })
+    await restoreDone
+    // The recheck caught it: NO consumer was ever started.
+    expect(readLog().split('\n').filter(l => l.startsWith('args: event consume') && !l.includes('--dry-run'))).toHaveLength(0)
+    expect(readConnectorInstances(ACCOUNT, SPACE).find(r => r.connectorId === 'feishu')).toBeUndefined()
+    expect(bootResetReasons()).toEqual([])
+    expect(orchestrator.getLiveChannel({ accountId: ACCOUNT, productSpaceId: SPACE })).toBeUndefined()
+    delete process.env.U7_DRYRUN_DELAY
+  }, 30_000)
+
+  test('复审: 预检输出网络特征+permission 词 → 按保留行规则照常起通道（不删行）', async () => {
+    configure({ restoreReadinessWaitMs: 8_000 })
+    writeChannelCli()
+    const orchestrator = getFeishuChannelOrchestrator()
+    connectedRow()
+    mkdirSync(join(feishuHomeRootForTests(), feishuHomeDirName(connectorInstanceKey(ACCOUNT, SPACE, 'feishu'))), { recursive: true })
+    // Offline-boot dry run: the output names a permission check AND a
+    // network failure — the network signature wins, so this is NOT a
+    // permission reset; the channel starts and the keep-row rules apply.
+    writeFileSync(join(TEMP_CONFIG_DIR, 'dryrun-netperm'), '')
+    try {
+      await orchestrator.restoreChannelsForActiveSpace(WORKSPACE_ID, { accountId: ACCOUNT, productSpaceId: SPACE })
+      await eventuallyU7(() => readLog().split('\n').some(l => l.startsWith('args: event consume') && !l.includes('--dry-run')))
+      const row = readConnectorInstances(ACCOUNT, SPACE).find(r => r.connectorId === 'feishu')
+      expect(row?.status).toBe('connected')
+      expect(bootResetReasons()).toEqual([])
+      expect(currentPushes.filter(p => p.payload.lastConnectFailure)).toHaveLength(0)
+      expect(orchestrator.getLiveChannel({ accountId: ACCOUNT, productSpaceId: SPACE })).toBeDefined()
+    } finally {
+      rmSync(join(TEMP_CONFIG_DIR, 'dryrun-netperm'), { force: true })
+      await orchestrator.disconnectFeishuChannel(WORKSPACE_ID, { accountId: ACCOUNT, productSpaceId: SPACE })
     }
   }, 30_000)
 

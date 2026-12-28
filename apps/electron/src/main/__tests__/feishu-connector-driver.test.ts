@@ -882,6 +882,20 @@ describe('classifyPreflight (dry-run 三态分类)', () => {
     expect(verdict.kind).toBe('other')
     if (verdict.kind === 'other') expect(verdict.message).toContain('segmentation fault')
   })
+
+  test('POO-576 复审: 网络特征优先——输出含网络词+permission 词 → other（不再误判 missing_permission 删行）', () => {
+    // The offline-boot repro: the dry run names a permission check but the
+    // real cause is the network. A missing_permission verdict here would
+    // make the boot-restore path IRREVERSIBLY delete a connected row.
+    const netPerm = 'check permission failed: dial tcp: i/o timeout'
+    expect(classifyPreflight(false, netPerm)).toEqual({
+      kind: 'other',
+      message: netPerm,
+    })
+    expect(classifyPreflight(false, 'permission denied while fetching app token: ECONNRESET').kind).toBe('other')
+    // Without a network marker the permission branch still wins.
+    expect(classifyPreflight(false, 'check permission failed').kind).toBe('missing_permission')
+  })
 })
 
 describe('mapConsumeLine (入站映射：reply_to/root_id、非单聊丢、自发丢、去重)', () => {
@@ -1112,6 +1126,47 @@ exit 9
       rmSync(root, { recursive: true, force: true })
     }
   })
+
+  test('POO-576 复审: ensureCtx 返回 null → 该拍探测跳过（零 CLI 调用）；恢复提供 ctx 后探测照常触发', async () => {
+    const root = makeTempRoot()
+    let revoked = 0
+    try {
+      const probeLog = join(root, 'probe-calls.log')
+      process.env.FAKE_PROBE_LOG = probeLog
+      const cliPath = writeFakeCli(root, `#!/bin/sh
+if [ "$1 $2" = "auth status" ]; then
+  echo probe >> "$FAKE_PROBE_LOG"
+  echo '{"identities":{"user":{"status":"missing","available":false}}}'
+  exit 0
+fi
+exit 1
+`)
+      const ctx = { cliPath, home: root, env: { ...process.env } }
+      let provideCtx = false
+      const probeCalls = (): number =>
+        existsSync(probeLog) ? readFileSync(probeLog, 'utf-8').trim().split('\n').filter(Boolean).length : 0
+      const handle = startChannelHealthProbe({
+        ctx,
+        onRevoked: () => { revoked += 1 },
+        ensureCtx: () => (provideCtx ? ctx : null),
+        intervalMs: 40,
+      })
+      // Several ticks with ensureCtx → null: the probe NEVER runs (no CLI
+      // process against the ctx), no revoke, and the cadence survives.
+      await Bun.sleep(300)
+      expect(probeCalls()).toBe(0)
+      expect(revoked).toBe(0)
+      // Providing the ctx resumes probing — the unauthorized answer fires
+      // onRevoked exactly once and the probe stops itself.
+      provideCtx = true
+      await eventuallyU5(() => revoked === 1, 8_000)
+      handle.stop()
+      expect(probeCalls()).toBeGreaterThanOrEqual(1)
+    } finally {
+      delete process.env.FAKE_PROBE_LOG
+      rmSync(root, { recursive: true, force: true })
+    }
+  }, 15_000)
 })
 
 describe('FeishuMessageConsumer (NDJSON / 退出分类 / 退避重拉 / 停机顺序)', () => {
@@ -1298,7 +1353,10 @@ exit 0
           },
         },
         onEvent: () => {},
-        backoffBaseMs: 20,
+        // POO-576 复审: 300ms backoff — at 20ms the restart could fire
+        // between the home-log poll ticks (25ms) and the deletion below,
+        // racing the very ordering this case pins.
+        backoffBaseMs: 300,
       })
       consumer.start()
       // Wait for the FIRST spawn's home line, then delete the whole entry
@@ -1520,13 +1578,13 @@ exit 1
       const calls = readFileSync(process.env.FAKE_CALL_LOG, 'utf-8')
       // The dry-run ran BEFORE the long consume, with the exact args.
       const dryRunAt = calls.indexOf('args: event consume im.message.receive_v1 --as bot --dry-run')
-      const consumeAt = calls.indexOf('consume-args: event consume im.message.receive_v1 --as bot\n') !== -1
-        ? calls.indexOf('consume-args: event consume im.message.receive_v1 --as bot')
+      const consumeArgsAt = calls.indexOf('consume-args: event consume im.message.receive_v1 --as bot\n')
+      const consumeAt = consumeArgsAt !== -1
+        ? consumeArgsAt
         : calls.indexOf('args: event consume im.message.receive_v1 --as bot\n')
       expect(dryRunAt).toBeGreaterThan(-1)
       expect(consumeAt).toBeGreaterThan(dryRunAt)
       // event status readiness was consulted before connected.
-      expect(calls).toContain('args: event status --current --json\n'.trim())
       expect(calls.includes('args: event status --current --json')).toBe(true)
 
       // Stop the session: the consumer's stdin closes (EOF marker), then
@@ -1932,14 +1990,18 @@ if [ "$1" = "event" ] && [ "$2" = "consume" ]; then
   if read _; then :; fi
   exit 0
 fi
-if [ "$1 $2" = "event status" ]; then
-  echo '{"ok":true,"data":{"consumers":0}}'
+  if [ "$1 $2" = "event status" ]; then
+    echo '{"ok":true,"data":{"consumers":0}}'
+    exit 0
+  fi
+  if [ "$1 $2" = "event stop" ]; then
+    # POO-576 复审: record whether $HOME (the entry) was ALIVE when the
+    # daemon stop ran — alive=yes pins that dispose happens AFTER the stop
+    # (the old ordering deleted the entry first).
+    echo "event-stop home-alive=$([ -d "$HOME" ] && echo yes || echo no)" >> "$FAKE_CALL_LOG"
+    exit 0
+  fi
   exit 0
-fi
-if [ "$1 $2" = "event stop" ]; then
-  exit 0
-fi
-exit 0
 `)
   }
 
@@ -1981,10 +2043,15 @@ exit 0
       }
       // The entry is disposed AFTER the consumer stop completed (POO-576
       // review: dispose must follow consumer.stop() so `event stop` runs
-      // against a live entry) — poll for it, then nothing is left inside
-      // the seeded tmp root.
+      // against a live entry) — the fake CLI records whether $HOME was a
+      // live directory AT STOP TIME (`home-alive=yes`), the discriminating
+      // evidence for the ordering. Then nothing is left in the seeded root.
       await eventuallyU5(() => readdirSync(entryRoot).length === 0, 10_000)
       expect(readdirSync(entryRoot)).toEqual([])
+      const stopLines = readFileSync(process.env.FAKE_CALL_LOG!, 'utf-8')
+        .split('\n').filter((l) => l.startsWith('event-stop home-alive='))
+      expect(stopLines.length).toBeGreaterThan(0)
+      expect(stopLines.every((l) => l.endsWith('alive=yes'))).toBe(true)
     } finally {
       session?.cancel()
       setLarkCliTmpRootForTests(null)
@@ -2036,7 +2103,7 @@ exit 0
     }
   }, 30_000)
 
-  test('FROOT-06: larkCliHomeCheck + 只读临时根 → 立即 failed messaging_unavailable detail path_too_long（不空等 60s）', async () => {
+  test('FROOT-06: larkCliHomeCheck + 只读临时根 → 立即 failed messaging_unavailable detail tool_error（不可写≠长度问题；不空等 60s）', async () => {
     const root = makeTempRoot()
     const readOnly = mkdtempSync(join('/tmp', 'poo576-readonly-'))
     chmodSync(readOnly, 0o500)
@@ -2051,13 +2118,43 @@ exit 0
       expect(outcome).toMatchObject({
         outcome: 'failed',
         reason: 'messaging_unavailable',
-        detail: 'path_too_long',
+        detail: 'tool_error',
       })
     } finally {
       chmodSync(readOnly, 0o700)
       setLarkCliTmpRootForTests(null)
       rmSync(root, { recursive: true, force: true })
       rmSync(readOnly, { recursive: true, force: true })
+    }
+  }, 15_000)
+
+  test('FROOT-06: larkCliHomeCheck + 超长临时根 → detail path_too_long（长度问题才是 path_too_long）', async () => {
+    const root = makeTempRoot()
+    // A writable but OVERLONG tmp root: 48-byte padded root (same shape as
+    // the resolver unit test) — the entry is created then REFUSED by the
+    // length self-check → detail path_too_long (kind-mapped).
+    const base = mkdtempSync(join('/tmp', 'poo576-longroot-'))
+    const pad = 'y'.repeat(48 - Buffer.byteLength(base) - 1)
+    const longRoot = join(base, pad)
+    expect(Buffer.byteLength(longRoot)).toBe(48)
+    mkdirSync(longRoot)
+    setLarkCliTmpRootForTests(longRoot)
+    try {
+      const cliPath = writeFakeCli(root, '#!/bin/sh\nexit 0\n')
+      const driver = new FeishuConnectorDriver({ resourcesBase: root, cliPathOverride: cliPath, larkCliHomeCheck: true })
+      const session = driver.startConnect('acc-froot-long', 'space-froot-long')
+      const outcome = await session.done
+      expect(outcome).toMatchObject({
+        outcome: 'failed',
+        reason: 'messaging_unavailable',
+        detail: 'path_too_long',
+      })
+      // No half-built entry left in the long root.
+      expect(readdirSync(longRoot)).toEqual([])
+    } finally {
+      setLarkCliTmpRootForTests(null)
+      rmSync(root, { recursive: true, force: true })
+      rmSync(base, { recursive: true, force: true })
     }
   }, 15_000)
 

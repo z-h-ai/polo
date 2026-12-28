@@ -954,16 +954,20 @@ describe('POO-514 V7 managed full chain with front desk', () => {
 // ---------------------------------------------------------------------------
 
 describe('POO-576 审查轮 (handlers): 失败推送带 detail', () => {
-  test('path_too_long: 入口不可提供 → 失败推送 lastConnectFailure.detail=path_too_long', async () => {
+  test('path_too_long: 入口路径超长 → 失败推送 lastConnectFailure.detail=path_too_long（长度问题才是该桶）', async () => {
     const h = await freshHarness()
     // The connect must get PAST the CLI-exists gate, so a fake CLI exists —
-    // then the lark-cli home entry resolution fails against a read-only tmp
-    // root (larkCliHomeCheck opts the fake-CLI driver INTO the entry path).
+    // then the entry is created but REFUSED by the length self-check against
+    // a (writable) overlong tmp root: the ONLY path_too_long kind. (An
+    // unwritable/foreign root is the tool bucket — see the FROOT-06 driver
+    // cases.)
     writeFakeCli('lark-cli', '#!/bin/sh\nexit 0\n')
     resetFeishuConnectorDriverForTests({ cliPathOverride: FEISHU_CLI_PATH, larkCliHomeCheck: true })
-    const readOnlyRoot = mkdtempSync(join(tmpdir(), 'poo576-handler-readonly-'))
-    chmodSync(readOnlyRoot, 0o500)
-    setLarkCliTmpRootForTests(readOnlyRoot)
+    const base = mkdtempSync(join(tmpdir(), 'poo576-handler-longroot-'))
+    const pad = 'z'.repeat(Math.max(1, 48 - Buffer.byteLength(base) - 1))
+    const longRoot = join(base, pad)
+    mkdirSync(longRoot)
+    setLarkCliTmpRootForTests(longRoot)
     try {
       await h.call(RPC_CHANNELS.connectors.CONNECT, 'feishu')
       // The failed outcome rides the wired session → the push carries the
@@ -981,10 +985,9 @@ describe('POO-576 审查轮 (handlers): 失败推送带 detail', () => {
       const rows = await h.call(RPC_CHANNELS.connectors.GET) as Array<{ connectorId: string; status: string }>
       expect(rows.some(row => row.connectorId === 'feishu')).toBe(false)
     } finally {
-      chmodSync(readOnlyRoot, 0o700)
       setLarkCliTmpRootForTests(null)
       resetFeishuConnectorDriverForTests({ cliPathOverride: FEISHU_CLI_PATH })
-      rmSync(readOnlyRoot, { recursive: true, force: true })
+      rmSync(base, { recursive: true, force: true })
     }
   }, 30_000)
 
