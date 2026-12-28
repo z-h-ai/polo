@@ -916,7 +916,7 @@ export function FreeFormInput({
   // This disables safe mode AND submits the message in one action
   // Only process events for this session (sessionId must match)
   React.useEffect(() => {
-    const handleApprovePlan = (e: CustomEvent<PlanApprovalEventDetail>) => {
+    const handleApprovePlan = async (e: CustomEvent<PlanApprovalEventDetail>) => {
       // Only handle if this event is for our session
       if (e.detail?.sessionId && e.detail.sessionId !== sessionId) {
         return
@@ -935,11 +935,31 @@ export function FreeFormInput({
         onPermissionModeChange?.('allow-all')
       }
 
+      // POO-569 B2: the approved-plan marker lands BEFORE the message goes out
+      // (写入标记先于发消息) — the reinjection lifecycle keys off this marker.
+      // No planPath in the event → skip (未批准的计划不注入).
+      // Review P1-4: AWAITED — fire-and-forget could let the approval message
+      // reach the worker before the marker was persisted, so a compaction
+      // racing this accept would miss the plan.
+      // Review round-3 P2: a FAILED marker write must not swallow the accept
+      // click — log it and keep sending (a silent no-op accept is worse than
+      // an approval without the reinjection pin).
+      if (sessionId && e.detail?.planPath) {
+        try {
+          await window.electronAPI.sessionCommand(sessionId, {
+            type: 'setApprovedPlan',
+            planPath: e.detail.planPath,
+          })
+        } catch (error) {
+          console.error('[FreeFormInput] Failed to set approved plan marker before approval send:', error)
+        }
+      }
+
       onSubmit(text, undefined)
     }
 
-    window.addEventListener('craft:approve-plan', handleApprovePlan as EventListener)
-    return () => window.removeEventListener('craft:approve-plan', handleApprovePlan as EventListener)
+    window.addEventListener('craft:approve-plan', handleApprovePlan as unknown as EventListener)
+    return () => window.removeEventListener('craft:approve-plan', handleApprovePlan as unknown as EventListener)
   }, [sessionId, permissionMode, onPermissionModeChange, onSubmit, consumeInputDraftSnapshot])
 
   // Listen for craft:approve-plan-with-compact events (Accept & Compact option)
@@ -969,6 +989,23 @@ export function FreeFormInput({
           planPath: planPath ?? '',
           draftInputSnapshot,
         })
+        // POO-569 B2: the approved-plan marker ALSO lands before the /compact
+        // (写入标记先于发消息) — the compaction this button triggers is a
+        // manual one and injects nothing itself; the NEXT turn's reinjection
+        // reads this marker. No planPath → skip (未批准的计划不注入).
+        if (planPath) {
+          // Review round-3 P2-5: aligned with the first handler — a marker
+          // write failure must not silently swallow the accept-and-compact
+          // click (the plan file is still on disk; reinjection is best-effort).
+          try {
+            await window.electronAPI.sessionCommand(sessionId, {
+              type: 'setApprovedPlan',
+              planPath,
+            })
+          } catch (error) {
+            console.error('[FreeFormInput] setApprovedPlan failed before accept-and-compact', error)
+          }
+        }
       }
 
       // Send /compact to trigger compaction

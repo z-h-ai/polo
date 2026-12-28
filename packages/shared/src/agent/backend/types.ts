@@ -495,6 +495,27 @@ export interface ChatOptions {
    * Wiring (who fills it per turn) lands with the SessionManager card.
    */
   subAgentCatalog?: string;
+  /**
+   * POO-569 B2: the approved-plan context pin (D6). The worker validates the
+   * path (realpath inside the session's plans/ folder), reads the file and
+   * reinjects its full text after a compaction (the `<approved-plan>` section
+   * of the context-restored message). Absent = no plan section; the path
+   * itself never touches the user-visible message bytes. Pi backend only —
+   * other backends ignore it.
+   */
+  contextPin?: { planPath?: string };
+  /**
+   * POO-570 C1 review P1-7; round-3 R2: the user's ORIGINAL text for this
+   * turn (before hidden frames were appended — the main process' suffix
+   * frames AND base-agent's own assembly frames). BaseAgent.chat computes it
+   * at the common framing point (upstream rawUserText wins when the main
+   * process framed; otherwise the pre-frame message rides), so every
+   * backend's frames are covered. The worker records it as the
+   * key-requirements source; the persisted user message carries the framed
+   * form. Absent when no frames rode anywhere (byte-identical request
+   * shape). Pi backend only — other backends ignore it.
+   */
+  rawUserText?: string;
 }
 
 /**

@@ -245,7 +245,7 @@ export interface InfoEvent {
   // POO-481 U7: the three plan info markers join — the appended info message
   // carries planRemaining (the note's second line) / planSummary (the
   // plan_completed fold) verbatim onto the stored Message.
-  statusType?: 'compaction_complete' | 'no_response' | 'turn_incomplete' | 'turn_stalled' | 'compaction_failed'
+  statusType?: 'compaction_complete' | 'no_response' | 'turn_incomplete' | 'turn_stalled' | 'compaction_failed' | 'compaction_loop_breaker'
     | 'plan_no_progress' | 'plan_paused' | 'plan_completed'
   level?: 'info' | 'warning' | 'error' | 'success'
   /** POO-481 U7: remaining (non-completed) step count at note time. */

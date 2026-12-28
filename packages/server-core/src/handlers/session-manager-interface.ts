@@ -266,6 +266,10 @@ export interface ISessionManager {
   clearPendingPlanExecution(sessionId: string): Promise<void>
   getPendingPlanExecution(sessionId: string): { planPath: string; draftInputSnapshot?: string; awaitingCompaction: boolean; executionDispatched: boolean } | null
   markCompactionComplete(sessionId: string): Promise<void>
+  // POO-569 B2: the approved-plan marker (compaction reinjection, D6).
+  setApprovedPlan(sessionId: string, planPath: string): Promise<void>
+  clearApprovedPlan(sessionId: string): Promise<void>
+  getApprovedPlan(sessionId: string): { planPath: string; approvedAt: number } | null
 
   /**
    * Send the plan-approval "I approve this plan, please execute it" message

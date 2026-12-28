@@ -252,10 +252,19 @@ describe('extractMentionedSessionTools', () => {
     // POO-350 U3: the same spread now also carries the on-demand skill
     // snapshot (onDemandSkills / onDemandLocalSkillsAllowed) — the scan texts
     // still ride explicitly, and the skill hints never join this list.
-    expect(BASE_AGENT_SOURCE).toContain('{ ...options, mentionScanTexts, onDemandSkills: effectiveSkills, onDemandLocalSkillsAllowed: allowLocal }');
+    // POO-570 review round-3 R2: the spread also carries the rawUserText
+    // computed at the framing point (see the rawUserText pin below).
+    expect(BASE_AGENT_SOURCE).toContain('{ ...options, mentionScanTexts, onDemandSkills: effectiveSkills, onDemandLocalSkillsAllowed: allowLocal, rawUserText }');
     // The system-injected blocks stay OUT of the scan list.
     expect(BASE_AGENT_SOURCE).not.toContain('mentionScanTexts = [branchSeedContext');
     expect(BASE_AGENT_SOURCE).not.toContain('mentionScanTexts = [discovery');
+  });
+
+  it('round-3 R2: rawUserText is computed at THE common framing point — upstream wins, else the pre-frame message', () => {
+    // The upstream field wins; otherwise the pre-frame message rides when
+    // THIS layer framed (or rewrote mentions), never when nothing framed.
+    expect(BASE_AGENT_SOURCE).toContain('const rawUserText = options?.rawUserText');
+    expect(BASE_AGENT_SOURCE).toContain('?? (effectiveMessage !== message && message.trim().length > 0 ? message : undefined)');
   });
 });
 

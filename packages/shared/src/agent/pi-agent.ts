@@ -96,7 +96,8 @@ import type { ThinkingLevel } from './thinking-levels.ts';
 // Import models from centralized registry
 import { getModelById } from '../config/models.ts';
 // POO-533 换脑底座：call_llm 并入的档位解析（审查高 9）。
-import { getAdminDelegatePolicy } from '../config/storage.ts';
+// POO-568：压缩自动化运营开关（信封落盘+自动瘦身），经 init 消息下发 worker。
+import { getAdminDelegatePolicy, getAdminCompactionAutomation } from '../config/storage.ts';
 // POO-534 阻塞 3：call_llm 补充说明的 delegate 指针与换脑指引段同一分支。
 import { hasAnyTierConfigured } from '../admin/delegate-policy.ts';
 import { TURN_RUNTIME_FLAGS } from '../turn-runtime-flags.ts';
@@ -1346,6 +1347,14 @@ export class PiAgent extends BaseAgent {
       branchFromSdkSessionId: this.config.session?.branchFromSdkSessionId,
       branchFromSessionPath: this.config.session?.branchFromSessionPath,
       branchFromSdkTurnId: this.config.session?.branchFromSdkTurnId,
+      // POO-568: the operational compaction-automation switch (admin-synced,
+      // 运营不配即关) — the worker's INITIAL seed. The same switch rides every
+      // prompt message below (review P1-3), so the worker judges each request
+      // with the main process' live value instead of this session-creation
+      // snapshot. The worker consumes it together with the engineering
+      // master switch TURN_RUNTIME_FLAGS.compactionAutomation — both must be
+      // on before the envelope / microcompact behaviours differ from today.
+      compactionAutomation: getAdminCompactionAutomation(),
     };
 
     // Wire a child, send init and await the (finitely bounded) handshake.
@@ -4872,11 +4881,26 @@ export class PiAgent extends BaseAgent {
         // POO-349 U2b: present only when the on-demand flow is active — the
         // absent key is what clears the subprocess registry back to unset.
         ...(promptActiveSessionTools ? { activeSessionTools: promptActiveSessionTools } : {}),
+        // POO-568 review P1-3: the operational compaction-automation switch
+        // rides EVERY prompt (read live from the admin-synced config here) —
+        // the init value is only the worker's seed, and a mid-run admin flip
+        // must take effect on the worker's next request.
+        compactionAutomation: getAdminCompactionAutomation(),
         // POO-481 (plan §4): the plan hand-off rides as its own protocol
         // field — it must never touch the user message bytes, so sessions
         // without `planTurn` (and no-plan conversations) send exactly the
         // v0.91.0 request shape. Forwarded verbatim (plan: 原样转发).
         ...(options?.planTurn !== undefined ? { plan: options.planTurn } : {}),
+        // POO-569 B2: the approved-plan contextPin (D6) — its own protocol
+        // field, same discipline; the worker validates the path and reads the
+        // file. Absent key = sessions without an approved plan send the exact
+        // pre-B2 shape.
+        ...(options?.contextPin !== undefined ? { contextPin: options.contextPin } : {}),
+        // POO-570 C1 review P1-7: the user's ORIGINAL text rides its own
+        // protocol field when hidden frames were appended to the effective
+        // message — the worker's key-requirements gatherer needs the user's
+        // own words, not the framed form. Absent key = no frames rode.
+        ...(options?.rawUserText !== undefined ? { rawUserText: options.rawUserText } : {}),
       });
       // POO-479 unit 4 (plan Q6): the no-motion watchdog in SessionManager
       // arms from HERE — after the prompt is written to the subprocess.

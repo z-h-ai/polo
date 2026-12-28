@@ -19,6 +19,9 @@ const NEW_KEYS = [
   "chat.processing.continuing",
   "chat.processing.verifying",
   "chat.turnStop.compactionFailed",
+  // POO-569 B4: the compaction-loop breaker's stop note — the sixth
+  // turn-stop marker, rendered in ChatDisplay alongside the other five.
+  "chat.turnStop.compactionLoop",
   "chat.turnStop.incomplete",
   "chat.turnStop.noResponse",
   "chat.turnStop.planNoProgress",
@@ -33,6 +36,8 @@ const PLAN_TABLE_ZH: Record<(typeof NEW_KEYS)[number], string> = {
   // ChatDisplay alongside the original four).
   "chat.processing.verifying": "正在核对是否都做到了…",
   "chat.turnStop.compactionFailed": "之前的对话没能整理完，这条消息还没发出去。",
+  // POO-569 B4: the breaker note — 说明可手动 /compact 或新开会话.
+  "chat.turnStop.compactionLoop": "对话在整理后很快又满了，连续多次都是这样，所以我停止了自动整理以免无限循环。可以发送 /compact 手动整理，或者新开一个会话。",
   "chat.turnStop.incomplete": "这部分没写完，先停了。你回一句，它就接着做。",
   "chat.turnStop.noResponse": "这条消息没有得到回应。",
   "chat.turnStop.planNoProgress": "连续两轮没有进展，先停了。你回一句，它就接着做。",
@@ -44,6 +49,7 @@ const PLAN_TABLE_EN: Record<(typeof NEW_KEYS)[number], string> = {
   "chat.processing.continuing": "Continuing where it left off…",
   "chat.processing.verifying": "Verifying that everything was done…",
   "chat.turnStop.compactionFailed": "The earlier conversation couldn't be tidied up, so this message hasn't been sent yet.",
+  "chat.turnStop.compactionLoop": "The conversation filled up again right after tidying, several times in a row, so I stopped the automatic tidy-up to avoid looping. Send /compact to tidy manually, or start a new session.",
   "chat.turnStop.incomplete": "This part isn't finished, so I stopped here. Reply with anything and it will pick up where it left off.",
   "chat.turnStop.noResponse": "This message didn't get a response.",
   "chat.turnStop.planNoProgress": "Two rounds in a row made no progress, so I stopped here. Reply with anything and it will pick up where it left off.",

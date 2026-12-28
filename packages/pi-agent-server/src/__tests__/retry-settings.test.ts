@@ -40,7 +40,7 @@ async function createRealSession(after: 'none' | 'compaction' | 'setModel') {
   const agentDir = join(root, 'agent')
   mkdirSync(cwd, { recursive: true })
   mkdirSync(agentDir, { recursive: true })
-  const settingsManager = createPoloRetrySettingsManager(cwd, agentDir)
+  const settingsManager = createPoloRetrySettingsManager(cwd, agentDir, () => model)
   const authStorage = AuthStorage.inMemory()
   const modelRegistry = ModelRegistry.create(authStorage, join(agentDir, 'models.json'))
   modelRegistry.registerProvider('probe', {
@@ -200,7 +200,7 @@ describe('POO-439 model-call retry convergence', () => {
     // (same constraint as active-session-tools.test.ts) — the wiring is
     // asserted structurally, the helper behaviorally above.
     const mainWiring = SESSION_SERVER_SOURCE.includes(
-      'sessionOptions.settingsManager = createPoloRetrySettingsManager(cwd, sessionOptions.agentDir)',
+      'sessionOptions.settingsManager = createPoloRetrySettingsManager(cwd, sessionOptions.agentDir, activeCompactionModel)',
     )
     const ephemeralWiring = SESSION_SERVER_SOURCE.includes(
       'ephemeralOptions.settingsManager = createPoloRetrySettingsManager(resolvedCwd(), ephemeralOptions.agentDir)',
@@ -259,14 +259,18 @@ describe('POO-439 model-call retry convergence', () => {
   it('POO-479: a REAL createAgentSession reports autoCompactionEnabled false even after the adversarial setAutoCompactionEnabled(true)', async () => {
     // createRealSession('compaction') mirrors the old production spawn
     // sequence INCLUDING session.setAutoCompactionEnabled(true) — the worker
-    // must stay pinned regardless.
+    // must stay pinned regardless. POO-569 B0: the helper's manager now
+    // carries the production-shaped model closure, so the reserve is the
+    // policy's DERIVED summary reserve for PROBE_MODEL (window 200000,
+    // maxTokens 8192 → outReserve 8192 → summaryReserve min(16384, 8192,
+    // 32768) = 8192), not the SDK default.
     const f = await createRealSession('compaction')
     try {
       expect(f.session.autoCompactionEnabled).toBe(false)
       expect(f.session.settingsManager.getCompactionSettings()).toEqual({
         enabled: false,
-        reserveTokens: 16384,
-        keepRecentTokens: 20000,
+        reserveTokens: 8_192,
+        keepRecentTokens: 20_000,
       })
     } finally { await f.cleanup() }
   })

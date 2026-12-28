@@ -861,6 +861,7 @@
   "chat.tokensUsed": "{{displayCount}} tokens utilizados",
   "chat.turnDetails": "Detalles del turno",
   "chat.turnStop.compactionFailed": "La conversación anterior no se pudo ordenar, así que este mensaje aún no se ha enviado.",
+  "chat.turnStop.compactionLoop": "La conversación se volvió a llenar justo después de ordenarse varias veces seguidas, así que detuve la ordenación automática para evitar un bucle. Envía /compact para ordenar manualmente o inicia una sesión nueva.",
   "chat.turnStop.incomplete": "Esta parte no se terminó, así que se detuvo aquí. Responde con cualquier cosa y continuará donde lo dejó.",
   "chat.turnStop.noResponse": "Este mensaje no recibió respuesta.",
   "chat.turnStop.planNoProgress": "Dos rondas seguidas sin avances, así que me detuve aquí. Responde con cualquier cosa y seguirá donde lo dejó.",

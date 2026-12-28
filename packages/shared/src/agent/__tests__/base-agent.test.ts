@@ -304,4 +304,35 @@ describe('BaseAgent', () => {
       headlessAgent.destroy();
     });
   });
+
+  describe('rawUserText at the framing point (POO-570 review round-3 R2)', () => {
+    it('a turn whose only frame is the sub-agent catalog sends the ORIGINAL user text as rawUserText', async () => {
+      const framingAgent = new TestAgent(createMockBackendConfig());
+      const catalog = '<sub_agents>[{"slug": "scout", "label": "探查"}]</sub_agents>';
+      const events = await collectEvents(framingAgent.chat('把编译修好，不要动锁文件', undefined, { subAgentCatalog: catalog }));
+      expect(events.some(event => event.type === 'error')).toBe(false);
+      const call = framingAgent.chatCalls[0]!;
+      expect(call.message).toContain('<sub_agents>'); // the frame rides the model message…
+      expect(call.options?.rawUserText).toBe('把编译修好，不要动锁文件'); // …but the requirement source keeps ONLY the original
+      expect(call.options?.rawUserText).not.toContain('sub_agents');
+      framingAgent.destroy();
+    });
+
+    it('the upstream rawUserText (main process framed first) wins over the local fallback', async () => {
+      const framingAgent = new TestAgent(createMockBackendConfig());
+      await collectEvents(framingAgent.chat('main-process framed text', undefined, {
+        rawUserText: 'user typed this',
+        subAgentCatalog: '<sub_agents>catalog</sub_agents>',
+      }));
+      expect(framingAgent.chatCalls[0]!.options?.rawUserText).toBe('user typed this');
+      framingAgent.destroy();
+    });
+
+    it('nothing framed anywhere → NO rawUserText key (byte-identical request shape)', async () => {
+      const plainAgent = new TestAgent(createMockBackendConfig());
+      await collectEvents(plainAgent.chat('plain message'));
+      expect(plainAgent.chatCalls[0]!.options?.rawUserText).toBeUndefined();
+      plainAgent.destroy();
+    });
+  });
 });

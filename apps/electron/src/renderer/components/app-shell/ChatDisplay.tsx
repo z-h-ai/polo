@@ -2827,7 +2827,8 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
                               const isInterrupted = turn.message.role === 'info'
                                 && (turn.message.statusType === 'response_interrupted'
                                   || turn.message.statusType === 'no_response'
-                                  || turn.message.statusType === 'compaction_failed')
+                                  || turn.message.statusType === 'compaction_failed'
+                                  || turn.message.statusType === 'compaction_loop_breaker')
                               if (!isError && !isInterrupted) return undefined
                               if (isInterrupted && turns.slice(index + 1).some(t => t.type === 'user')) return undefined
                               return () => {
@@ -3734,11 +3735,13 @@ function MessageBubble({
           ? t('chat.turnStop.stalled')
           : message.statusType === 'compaction_failed'
             ? t('chat.turnStop.compactionFailed')
-            : message.statusType === 'plan_no_progress'
-              ? t('chat.turnStop.planNoProgress')
-              : undefined
+            : message.statusType === 'compaction_loop_breaker'
+              ? t('chat.turnStop.compactionLoop')
+              : message.statusType === 'plan_no_progress'
+                ? t('chat.turnStop.planNoProgress')
+                : undefined
     if (turnStopCopy) {
-      const canResend = (message.statusType === 'no_response' || message.statusType === 'compaction_failed') && onRetry
+      const canResend = (message.statusType === 'no_response' || message.statusType === 'compaction_failed' || message.statusType === 'compaction_loop_breaker') && onRetry
       const planRemaining = message.planRemaining
       if (typeof planRemaining === 'number' && planRemaining > 0) {
         return (

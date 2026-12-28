@@ -29,6 +29,7 @@ import { DEFAULT_THINKING_LEVEL, isValidThinkingLevel, normalizeThinkingLevel } 
 import { parsePermissionMode, DEFAULT_PERMISSION_MODE, DEFAULT_CYCLABLE_PERMISSION_MODES } from '../agent/mode-types.ts';
 import { type ConfigDefaults, type ContextOnDemandSetting } from './config-defaults-schema.ts';
 import { isValidThemeFile } from './validators.ts';
+import { TURN_RUNTIME_FLAGS } from '../turn-runtime-flags.ts';
 
 // POO-363 规则 01: re-export the single fallback source so consumers of this
 // module resolve permission-mode defaults through the shared constants.
@@ -95,6 +96,12 @@ export interface StoredConfig {
   // parseDelegatePolicy() output only; an absent/invalid policy means the
   // delegate tool never registers (fail closed).
   adminDelegatePolicy?: ResolvedDelegatePolicy;
+  // POO-568: compaction-automation switch synced from Admin (the
+  // /api/llm-connections `compactionAutomation` field). Only the literal
+  // `true` is ever stored here (parseCompactionAutomation output); an
+  // absent/invalid field means envelope + microcompact stay off (fail
+  // closed, 运营不配即关).
+  adminCompactionAutomation?: boolean;
 
   workspaces: Workspace[];
   activeWorkspaceId: string | null;
@@ -3374,6 +3381,41 @@ export function setAdminDelegatePolicy(policy: ResolvedDelegatePolicy | undefine
  */
 export function delegatePolicyMatches(current: ResolvedDelegatePolicy | undefined, stored: ResolvedDelegatePolicy | undefined): boolean {
   return JSON.stringify(current) === JSON.stringify(stored);
+}
+
+/**
+ * POO-568: the compaction-automation switch (large-output envelope +
+ * pressure-triggered microcompact) consumed by the worker init path. Written
+ * by the admin connection sync; only the literal `true` is ever stored, so an
+ * absent/invalid field reads as off (fail closed, 运营不配即关).
+ */
+export function getAdminCompactionAutomation(): boolean {
+  // Read-only: this getter runs on the session-spawn path and must never
+  // trigger the startup repair behavior of loadStoredConfig().
+  const config = loadStoredConfigReadonly();
+  return config?.adminCompactionAutomation === true;
+}
+
+export function setAdminCompactionAutomation(enabled: boolean): void {
+  updateStoredConfig(config => {
+    if (enabled === true) {
+      config.adminCompactionAutomation = true;
+    } else {
+      delete config.adminCompactionAutomation;
+    }
+  });
+}
+
+/**
+ * POO-568: the EFFECTIVE compaction-automation switch for main-process call
+ * sites (envelope summary skip). Both gates must be on: the engineering
+ * rollback flag `TURN_RUNTIME_FLAGS.compactionAutomation` AND the
+ * admin-synced operational switch (运营不配即关). The worker gates on the
+ * same pair via its init message (`initConfig.compactionAutomation`) — it
+ * must not import this module (single-file bundle contract).
+ */
+export function isCompactionAutomationActive(): boolean {
+  return TURN_RUNTIME_FLAGS.compactionAutomation && getAdminCompactionAutomation();
 }
 
 /**

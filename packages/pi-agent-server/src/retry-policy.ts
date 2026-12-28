@@ -58,6 +58,8 @@
  * for thinking-level resolution (deliberately untouched by POO-435).
  */
 import { SettingsManager } from '@mariozechner/pi-coding-agent';
+import { TURN_RUNTIME_FLAGS } from '../../shared/src/turn-runtime-flags.ts';
+import { deriveCompactionParams, type CompactionModelShape } from './turn-runtime/compaction-policy.ts';
 
 /**
  * Polo's model-call layer policy: at most 2 provider-SDK retries. The retry
@@ -90,8 +92,23 @@ export const POLO_CONVERSATION_RETRY_SETTINGS: {
  * sessions receive, with the retry methods AND the engine-autonomy methods
  * pinned on the instance. With no `agentDir` the SDK default agent directory
  * is used — byte-for-byte what createAgentSession's implicit default does.
+ *
+ * POO-569 B0: `currentModel` (optional, MAIN session only) makes the pinned
+ * compaction settings derive from the ACTIVE model per read — the closure
+ * reads the module-level live session in session-server.ts, so a mid-session
+ * model switch retunes the very next summary request. The SDK-facing
+ * reserveTokens becomes the policy's SUMMARY reserve (its request cap is
+ * floor(0.8 × reserve), compaction.js:432-433) and keepRecentTokens stays at
+ * the SDK default; the turn runtime's THRESHOLD reserve is the policy's other
+ * value, read separately (session-server.ts). Flag off / closure absent / no
+ * usable model window → the file's real values flow through unchanged (the
+ * pre-policy behaviour; the settings-manager pin itself is memory-only).
  */
-export function createPoloRetrySettingsManager(cwd: string, agentDir?: string): SettingsManager {
+export function createPoloRetrySettingsManager(
+  cwd: string,
+  agentDir?: string,
+  currentModel?: () => CompactionModelShape | undefined,
+): SettingsManager {
   const settingsManager = SettingsManager.create(cwd, agentDir);
   // Pin the CONVERSATION layer: OFF (main + ephemeral), see above. Read
   // again on every `agent_end` by the SDK, so the own property always wins.
@@ -110,10 +127,16 @@ export function createPoloRetrySettingsManager(cwd: string, agentDir?: string): 
   // Reads are bound BEFORE the own property is installed so the pin never
   // recurses into itself.
   const readCompactionSettings = settingsManager.getCompactionSettings.bind(settingsManager);
-  settingsManager.getCompactionSettings = () => ({
-    ...readCompactionSettings(),
-    enabled: false,
-  });
+  settingsManager.getCompactionSettings = () => {
+    const base = { ...readCompactionSettings(), enabled: false as const };
+    if (TURN_RUNTIME_FLAGS.modelCompactionPolicy && currentModel) {
+      const params = deriveCompactionParams(currentModel());
+      if (params) {
+        return { ...base, reserveTokens: params.summaryReserveTokens, keepRecentTokens: params.keepRecentTokens };
+      }
+    }
+    return base;
+  };
   settingsManager.getCompactionEnabled = () => false;
   return settingsManager;
 }

@@ -25,6 +25,8 @@ import {
   formatCapture,
   analyzeCaptureLog,
   parseArgs,
+  parseCompactionEvents,
+  formatSessionCompactionEvents,
 } from '../context-budget/report.ts'
 
 // ── Synthetic fixtures ─────────────────────────────────────────────────────
@@ -900,5 +902,289 @@ describe('CLI end-to-end', () => {
     })
     expect(dashCapture.exitCode).toBe(1)
     expect(dashCapture.stderr.toString()).toContain('--capture')
+  })
+})
+
+// ── POO-568 A4: --events 压缩事件对账 ──────────────────────────────────────
+
+describe('parseCompactionEvents — 压缩事件与下一请求配对', () => {
+  const envelopeEntry = {
+    type: 'custom',
+    customType: 'polo.compaction-event',
+    id: 'e1',
+    parentId: null,
+    timestamp: '2026-12-27T00:00:01.000Z',
+    data: {
+      kind: 'envelope',
+      toolName: 'bash',
+      path: '/tmp/sess/long_responses/2026-12-27_bash_.txt',
+      bytes: 48000,
+      estTokens: 12000,
+    },
+  }
+  const microcompactEntry = {
+    type: 'custom',
+    customType: 'polo.compaction-event',
+    id: 'e2',
+    parentId: null,
+    timestamp: '2026-12-27T00:00:02.000Z',
+    data: {
+      kind: 'microcompact',
+      clearedToolCallIds: ['call_a', 'call_b'],
+      files: ['/tmp/sess/long_responses/cleared_call_a.txt', '/tmp/sess/long_responses/cleared_call_b.txt'],
+      tokensSaved: 2400,
+    },
+  }
+  const compactionEntry = {
+    type: 'compaction',
+    id: 'e3',
+    parentId: null,
+    timestamp: '2026-12-27T00:00:03.000Z',
+    summary: 'synthetic summary',
+    firstKeptEntryId: 'x',
+    tokensBefore: 110000,
+  }
+
+  it('envelope / microcompact / compaction 各自配上其后第一个请求的用量', () => {
+    const content = [
+      userEntry(),
+      assistantEntry({ input: 20000, output: 100, cacheRead: 5000, cacheWrite: 0 }),
+      envelopeEntry,
+      assistantEntry({ input: 500, output: 200, cacheRead: 25000, cacheWrite: 0 }),
+      microcompactEntry,
+      assistantEntry({ input: 300, output: 150, cacheRead: 24000, cacheWrite: 100 }),
+      compactionEntry,
+      assistantEntry({ input: 9000, output: 400, cacheRead: 3000, cacheWrite: 0 }),
+    ].map((e) => JSON.stringify(e)).join('\n')
+
+    const rows = parseCompactionEvents(content)
+    expect(rows.map((r) => r.kind)).toEqual(['envelope', 'microcompact', 'compaction'])
+    expect(rows[0]!.detail).toContain('envelope tool=bash bytes=48000 estTokens=12000')
+    expect(rows[0]!.detail).toContain('/tmp/sess/long_responses/2026-12-27_bash_.txt')
+    expect(rows[0]!.nextRequest).toEqual({ totalInput: 25500, cacheRead: 25000, miss: 500, output: 200 })
+    expect(rows[1]!.detail).toContain('microcompact cleared=2 tokensSaved=2400 files=2')
+    expect(rows[1]!.nextRequest).toEqual({ totalInput: 24400, cacheRead: 24000, miss: 400, output: 150 })
+    // The request right after a compaction is the FIRST REAL REQUEST AFTER
+    // it — its input reflects the COMPACTED context. The summary request
+    // runs BEFORE the compaction entry lands, so it is never the pairing.
+    expect(rows[2]!.detail).toContain('compaction tokensBefore=110000')
+    expect(rows[2]!.nextRequest).toEqual({ totalInput: 12000, cacheRead: 3000, miss: 9000, output: 400 })
+  })
+
+  it('事件后无请求 → nextRequest null；零用量占位请求不作为下一请求', () => {
+    const content = [
+      envelopeEntry,
+      assistantEntry({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }),
+      assistantEntry({ input: 42, output: 1, cacheRead: 0, cacheWrite: 0 }),
+    ].map((e) => JSON.stringify(e)).join('\n')
+    const rows = parseCompactionEvents(content)
+    expect(rows).toHaveLength(1)
+    expect(rows[0]!.nextRequest).toEqual({ totalInput: 42, cacheRead: 0, miss: 42, output: 1 })
+
+    const noRequest = JSON.stringify(envelopeEntry)
+    expect(parseCompactionEvents(noRequest)[0]!.nextRequest).toBeNull()
+  })
+
+  it('stopReason 异常的 assistant 占位（aborted/error）不作为下一请求（P2-7，SDK getAssistantUsage 口径）', () => {
+    const content = [
+      envelopeEntry,
+      assistantEntry({ input: 500, output: 200, cacheRead: 25000, cacheWrite: 0 }, { stopReason: 'error' }),
+      assistantEntry({ input: 700, output: 300, cacheRead: 0, cacheWrite: 0 }, { stopReason: 'aborted' }),
+      assistantEntry({ input: 900, output: 400, cacheRead: 1000, cacheWrite: 0 }),
+    ].map((e) => JSON.stringify(e)).join('\n')
+    const rows = parseCompactionEvents(content)
+    expect(rows).toHaveLength(1)
+    // The pairing lands on the first HEALTHY request after the event.
+    expect(rows[0]!.nextRequest).toEqual({ totalInput: 1900, cacheRead: 1000, miss: 900, output: 400 })
+  })
+
+  it('无关 custom 条目与坏行被忽略', () => {
+    const content = [
+      JSON.stringify({ type: 'custom', customType: 'polo.other', data: { kind: 'envelope' } }),
+      'not json at all',
+      JSON.stringify(envelopeEntry),
+    ].join('\n')
+    const rows = parseCompactionEvents(content)
+    expect(rows).toHaveLength(1)
+    expect(rows[0]!.kind).toBe('envelope')
+  })
+
+  it('kind:manual 手动压缩事件显示为熔断重置点（round-3 P2-8）', () => {
+    const manualEntry = {
+      type: 'custom',
+      customType: 'polo.compaction-event',
+      id: 'em',
+      parentId: null,
+      timestamp: '2026-12-27T00:00:04.000Z',
+      data: { kind: 'manual' },
+    }
+    const content = [
+      envelopeEntry,
+      assistantEntry({ input: 500, output: 200, cacheRead: 25000, cacheWrite: 0 }),
+      manualEntry,
+      assistantEntry({ input: 700, output: 300, cacheRead: 24000, cacheWrite: 0 }),
+    ].map((e) => JSON.stringify(e)).join('\n')
+    const rows = parseCompactionEvents(content)
+    // The reset point is a row of its own — not dropped between envelope rows.
+    expect(rows.map((r) => r.kind)).toEqual(['envelope', 'manual'])
+    expect(rows[1]!.detail).toContain('manual compact')
+    expect(rows[1]!.detail).toContain('reset')
+    expect(rows[1]!.at).toBe('2026-12-27T00:00:04.000Z')
+    expect(rows[1]!.data).toEqual({ kind: 'manual' })
+    expect(rows[1]!.nextRequest).toEqual({ totalInput: 24700, cacheRead: 24000, miss: 700, output: 300 })
+    // And the text table renders it (对账可见).
+    const text = formatSessionCompactionEvents({ file: 'm.jsonl', rows })
+    expect(text).toContain('manual compact (loop-breaker streak reset)')
+  })
+
+  it('格式化输出：事件行与下一请求行并排；无事件会话有占位行', () => {
+    const rows = parseCompactionEvents([envelopeEntry, assistantEntry({ input: 500, output: 200, cacheRead: 25000, cacheWrite: 0 })].map((e) => JSON.stringify(e)).join('\n'))
+    const text = formatSessionCompactionEvents({ file: '/tmp/sess/.pi-sessions/a.jsonl', rows })
+    expect(text).toContain('a.jsonl')
+    expect(text).toContain('envelope tool=bash')
+    expect(text).toContain('下一请求: 总输入 25500, 命中 25000, 未命中 500, 输出 200')
+    expect(formatSessionCompactionEvents({ file: 'b.jsonl', rows: [] })).toContain('（无压缩事件）')
+  })
+})
+
+describe('CLI --events（端到端，synthetic 会话文件）', () => {
+  const scriptPath = join(import.meta.dir, '..', 'context-budget', 'report.ts')
+
+  it('文本输出带压缩事件对账段；--json 输出 events 数组', () => {
+    const dir = join(tmpRoot, 'ws-events', 'sessions', 'sess-ev', '.pi-sessions')
+    mkdirSync(dir, { recursive: true })
+    const cliEnvelopeEntry = {
+      type: 'custom',
+      customType: 'polo.compaction-event',
+      id: 'e1',
+      parentId: null,
+      timestamp: '2026-12-27T00:00:01.000Z',
+      data: {
+        kind: 'envelope',
+        toolName: 'bash',
+        path: '/tmp/sess/long_responses/2026-12-27_bash_.txt',
+        bytes: 48000,
+        estTokens: 12000,
+      },
+    }
+    writeFileSync(
+      join(dir, 'ev.jsonl'),
+      [
+        cliEnvelopeEntry,
+        assistantEntry({ input: 500, output: 200, cacheRead: 25000, cacheWrite: 0 }),
+      ].map((e) => JSON.stringify(e)).join('\n') + '\n',
+      'utf-8',
+    )
+
+    const text = Bun.spawnSync([process.execPath, scriptPath, join(tmpRoot, 'ws-events'), '--events'], {
+      cwd: join(import.meta.dir, '..', '..'),
+      stdout: 'pipe',
+      stderr: 'pipe',
+    })
+    expect(text.exitCode).toBe(0)
+    expect(text.stdout.toString()).toContain('压缩事件对账')
+    expect(text.stdout.toString()).toContain('envelope tool=bash')
+
+    const json = Bun.spawnSync([process.execPath, scriptPath, join(tmpRoot, 'ws-events'), '--events', '--json'], {
+      cwd: join(import.meta.dir, '..', '..'),
+      stdout: 'pipe',
+      stderr: 'pipe',
+    })
+    expect(json.exitCode).toBe(0)
+    const parsed = JSON.parse(json.stdout.toString()) as { events: Array<{ rows: Array<{ kind: string }> }> }
+    expect(parsed.events).toHaveLength(1)
+    expect(parsed.events[0]!.rows[0]!.kind).toBe('envelope')
+  })
+
+  it('--events 与 --compare 混用报错', () => {
+    const mixed = Bun.spawnSync(
+      [process.execPath, scriptPath, '--events', '--compare', 'a', 'b'],
+      { cwd: join(import.meta.dir, '..', '..'), stdout: 'pipe', stderr: 'pipe' }
+    )
+    expect(mixed.exitCode).toBe(1)
+    expect(mixed.stderr.toString()).toContain('混用')
+  })
+
+  it('--json 输出结构化 data（完整路径，不截断）；文本表保持 240 字符截断（P2-7）', () => {
+    const dir = join(tmpRoot, 'ws-events2', 'sessions', 'sess-ev2', '.pi-sessions')
+    mkdirSync(dir, { recursive: true })
+    const longPath = '/tmp/sess/long_responses/' + 'x'.repeat(300) + '.txt'
+    const longEnvelopeEntry = {
+      type: 'custom',
+      customType: 'polo.compaction-event',
+      id: 'e1',
+      parentId: null,
+      timestamp: '2026-12-27T00:00:01.000Z',
+      data: {
+        kind: 'envelope',
+        toolName: 'bash',
+        path: longPath,
+        bytes: 48000,
+        estTokens: 12000,
+      },
+    }
+    const microcompactEntry = {
+      type: 'custom',
+      customType: 'polo.compaction-event',
+      id: 'e2',
+      parentId: null,
+      timestamp: '2026-12-27T00:00:02.000Z',
+      data: {
+        kind: 'microcompact',
+        clearedToolCallIds: ['call_a', 'call_b'],
+        files: ['/tmp/sess/long_responses/cleared_call_a.txt'],
+        tokensSaved: 2400,
+      },
+    }
+    writeFileSync(
+      join(dir, 'ev2.jsonl'),
+      [
+        longEnvelopeEntry,
+        microcompactEntry,
+        assistantEntry({ input: 500, output: 200, cacheRead: 25000, cacheWrite: 0 }),
+      ].map((e) => JSON.stringify(e)).join('\n') + '\n',
+      'utf-8',
+    )
+
+    const text = Bun.spawnSync([process.execPath, scriptPath, join(tmpRoot, 'ws-events2'), '--events'], {
+      cwd: join(import.meta.dir, '..', '..'),
+      stdout: 'pipe',
+      stderr: 'pipe',
+    })
+    expect(text.exitCode).toBe(0)
+    const textOut = text.stdout.toString()
+    // The TEXT table keeps the 240-char truncation...
+    expect(textOut).toContain(longPath.slice(0, 240))
+    // ...and must not leak the full 300+ char path.
+    expect(textOut).not.toContain(longPath)
+
+    const json = Bun.spawnSync([process.execPath, scriptPath, join(tmpRoot, 'ws-events2'), '--events', '--json'], {
+      cwd: join(import.meta.dir, '..', '..'),
+      stdout: 'pipe',
+      stderr: 'pipe',
+    })
+    expect(json.exitCode).toBe(0)
+    const parsed = JSON.parse(json.stdout.toString()) as {
+      events: Array<{ rows: Array<{ kind: string; data: Record<string, unknown> }> }>
+    }
+    expect(parsed.events).toHaveLength(1)
+    // Structured payload: FULL original path + typed fields.
+    expect(parsed.events[0]!.rows[0]!.kind).toBe('envelope')
+    expect(parsed.events[0]!.rows[0]!.data.path).toBe(longPath)
+    expect(parsed.events[0]!.rows[0]!.data).toMatchObject({ toolName: 'bash', bytes: 48000, estTokens: 12000 })
+    expect(parsed.events[0]!.rows[1]!.data).toMatchObject({
+      clearedToolCallIds: ['call_a', 'call_b'],
+      files: ['/tmp/sess/long_responses/cleared_call_a.txt'],
+      tokensSaved: 2400,
+    })
+  })
+
+  it('--events 配 --capture 而无 <路径> → 报错而非静默丢弃（P2-7）', () => {
+    const mixed = Bun.spawnSync(
+      [process.execPath, scriptPath, '--events', '--capture', '/tmp/does-not-matter.log'],
+      { cwd: join(import.meta.dir, '..', '..'), stdout: 'pipe', stderr: 'pipe' }
+    )
+    expect(mixed.exitCode).toBe(1)
+    expect(mixed.stderr.toString()).toContain('至少一个位置')
   })
 })

@@ -9,6 +9,7 @@ import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
 import type { ApiConfig } from './types.ts';
 import { debug } from '../utils/debug.ts';
+import { isCompactionAutomationActive } from '../config/storage.ts';
 import { guardLargeResult } from '../utils/large-response.ts';
 import { MAX_DOWNLOAD_SIZE, formatBytes } from '../utils/binary-detection.ts';
 import type { ApiCredential, BasicAuthCredential } from './credential-manager.ts';
@@ -323,7 +324,13 @@ export function createApiTool(
             toolName: `api_${config.name}`,
             input: params,
             intent: _intent,
+            // POO-568 review P2-1: the summarize callback is passed as-is and
+            // the automation switch is resolved LAZILY inside guardLargeResult's
+            // large-result branch (envelopeMode) — small results must not pay
+            // a synchronous config read per call. Envelope mode drops the
+            // callback there: preview + path, no mini-model call (裁决 1).
             summarize,
+            envelopeMode: () => isCompactionAutomationActive(),
           });
           if (guarded) {
             return { content: [{ type: 'text' as const, text: guarded }] };
