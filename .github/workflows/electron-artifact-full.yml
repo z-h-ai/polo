@@ -59,14 +59,22 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # 2026-12-28 (v0.115.0, user decision): the Intel runner pool kept
+          # cancelling this job at queue time, so the x64 mac build
+          # cross-compiles on an Apple Silicon runner this version. The
+          # upgrade-chain check runs a real x64 predecessor and is
+          # architecture-unsafe there — deferred to the next Intel-capable
+          # release (the 0.113.0->0.114.0 chain was verified on Intel).
           - platform: macos
             arch: x64
-            runner: macos-15-intel
+            runner: macos-15
             updater: true
             manifest: latest-mac.yml
             artifact: Polo-AI-x64.zip
             manual_installer: Polo-AI-x64.dmg
-            upgrade_chain_check: true
+            upgrade_chain_check: false
+            # The full/predecessor fixture runs the real x64 app — arm-unsafe.
+            validation_mode: smoke
           # POL-268: the native Apple Silicon build participates in the
           # automatic-update contract. Its manifest is uploaded under a
           # distinct name so the draft job can merge both architectures into
@@ -106,7 +114,7 @@ jobs:
       # installation does not relax Developer ID/notarization/stapling gates.
       # `signing` runs the complete macOS identity audit without requiring an
       # architecture-unsafe x64 predecessor upgrade fixture.
-      POLO_AI_ARTIFACT_VALIDATION_MODE: ${{ matrix.platform == 'macos' && matrix.arch == 'arm64' && 'signing' || matrix.updater && (inputs.bootstrap && 'bootstrap' || 'full') || 'smoke' }}
+      POLO_AI_ARTIFACT_VALIDATION_MODE: ${{ matrix.validation_mode || ((matrix.platform == 'macos' && matrix.arch == 'arm64' && 'signing') || (matrix.updater && (inputs.bootstrap && 'bootstrap' || 'full')) || 'smoke') }}
       POLO_AI_PREVIOUS_ARTIFACT: ${{ github.workspace }}/previous/${{ (matrix.platform == 'macos' && inputs.previous_macos_name) || inputs.previous_linux_name }}
       POLO_AI_PREVIOUS_INSTALL_SCRIPT: ${{ github.workspace }}/previous/install-app.sh
       POLO_AI_RELEASE_MACOS_TEAM_ID: ${{ vars.POLO_AI_RELEASE_MACOS_TEAM_ID }}
