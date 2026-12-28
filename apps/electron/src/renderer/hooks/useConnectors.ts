@@ -160,7 +160,7 @@ export function useConnectors(): ConnectorsApi {
     }
   }, [accountId, productSpaceId, refresh])
 
-  const connect = useCallback(async (connectorId: ConnectorId, options?: { wecomCredentials?: { botId: string; secret: string; docMcpUrl?: string } }): Promise<void> => {
+  const connect = useCallback(async (connectorId: ConnectorId): Promise<void> => {
     if (!scopeRef.current) return
     // The transition itself arrives via connectors:changed (and the direct
     // return value is only a same-tick backstop for a dropped push).
@@ -220,8 +220,8 @@ export function useConnectors(): ConnectorsApi {
       const detailKey = detailSuffix ? `connector.fail.detail.${detailSuffix}` : null
       const key = detailKey ?? keys[failure.reason] ?? 'connector.fail.generic'
       const name = t(`connector.bundle.${failure.connectorId}.name`)
-      // POO-577 U5-1: the「再试一次」action re-issues the SAME connect (no
-      // credentials option — the saved flow), and the toast stays 8s.
+      // POO-577 U5-1: the「再试一次」action re-issues the SAME connect, and
+      // the toast stays 8s.
       toast.error(t(key, { name }), {
         action: {
           label: t('connector.fail.retry'),
