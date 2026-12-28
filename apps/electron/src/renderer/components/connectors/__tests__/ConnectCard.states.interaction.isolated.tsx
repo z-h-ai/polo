@@ -22,8 +22,10 @@ import { ProductSpaceProvider } from '@/context/ProductSpaceContext'
  * - 企微/微信 first-message hint by package declaration + firstInboundAt;
  *   feishu/dingtalk never show it. No administrator small-print anywhere.
  * - auto-rows-fr rows keep the four cards equal-height.
- * - The claim-code seat: unclaimed + messaging package shows the one-time
- *   code; an unavailable (null) answer or expiry hides it (never fabricates).
+ * - POO-578 U7: the claim-code seat is GONE from the card — an unclaimed
+ *   messaging row shows the constant amber「还差一步，发送配对码」button
+ *   (hover reveals the stacked disconnect to its left, PAIR-14); the pairing
+ *   dialog itself is exercised by ConnectorPairingDialog.interaction.isolated.tsx.
  */
 
 // Bun does not execute Vite import.meta.glob in the theme loader.
@@ -170,9 +172,19 @@ const DISCONNECT_EN = i18n.t('connector.card.disconnect')
 const WECHAT_TAGLINE_EN = i18n.t('connector.bundle.wechat.tagline')
 const FEISHU_TAGLINE_EN = i18n.t('connector.bundle.feishu.tagline')
 
+/** POO-578 U7: the pill+disconnect structure is the CLAIMED connected card —
+ * an unclaimed messaging row shows the amber pair button instead (own
+ * describe below). These rows carry an owner to pin the original structure. */
+function claimed(connectorId: string, extra: Partial<ConnectionInstance> = {}): ConnectionInstance {
+  return row(connectorId, 'connected', {
+    owner: { ids: [`${connectorId}-owner`], source: 'claim_code', claimedAt: '2026-12-25T00:00:00.000Z' },
+    ...extra,
+  })
+}
+
 describe('POO-512 U2 已连接卡：胶囊与断开按钮两层叠放', () => {
   it('默认只有不可点胶囊：按钮 opacity-0 + pointer-events-none，胶囊 pointer-events-none', async () => {
-    await renderMarket([row('wechat', 'connected')])
+    await renderMarket([claimed('wechat')])
     const badge = screen.getByTestId('connector-status-badge-wechat')
     expect(badge.textContent).toContain(i18n.t('connector.status.connected'))
     expect(badge.className).toContain('pointer-events-none')
@@ -186,7 +198,7 @@ describe('POO-512 U2 已连接卡：胶囊与断开按钮两层叠放', () => {
   })
 
   it('悬停露出可点断开（group-hover），键盘聚焦露出（focus-visible），胶囊随 group-focus-within 淡出', async () => {
-    await renderMarket([row('wechat', 'connected')])
+    await renderMarket([claimed('wechat')])
     const button = screen.getByTestId('connector-card-disconnect-wechat')
     expect(button.className).toContain('group-hover:pointer-events-auto')
     expect(button.className).toContain('group-hover:opacity-100')
@@ -199,7 +211,7 @@ describe('POO-512 U2 已连接卡：胶囊与断开按钮两层叠放', () => {
   })
 
   it('先不断：取消后行仍在、零 RPC；断开：确认后按钮回调、行消失回「+」', async () => {
-    await renderMarket([row('wechat', 'connected')])
+    await renderMarket([claimed('wechat')])
     fireEvent.click(screen.getByTestId('connector-card-disconnect-wechat'))
     const dialog = await screen.findByTestId('connector-disconnect-confirm')
     expect(dialog).toBeTruthy()
@@ -222,7 +234,7 @@ describe('POO-512 U2 已连接卡：胶囊与断开按钮两层叠放', () => {
   })
 
   it('确认框正文按包声明：微信（只 messaging）=对话会停；飞书（data+messaging）=对话停+不再读', async () => {
-    await renderMarket([row('feishu', 'connected'), row('wechat', 'connected')])
+    await renderMarket([claimed('feishu'), claimed('wechat')])
     const bodyChatOnly = i18n.t('connector.disconnect.bodyChatOnly', { name: i18n.t('connector.bundle.wechat.name') })
     fireEvent.click(screen.getByTestId('connector-card-disconnect-wechat'))
     const dialog = await screen.findByTestId('connector-disconnect-confirm')
@@ -297,66 +309,75 @@ describe('POO-512 U2 首条提示与管理员小字', () => {
   })
 })
 
-describe('POO-512 U2 认主码位', () => {
-  it('已连接 + 包有 messaging + owner 缺省 → 显示认主码块；IPC 返回 null → 整块隐藏', async () => {
-    connectorsClaimCode.mockImplementation(async () => ({
-      code: '246810',
-      expiresAt: new Date(Date.now() + 60_000).toISOString(),
-    }))
+describe('POO-578 U7 未认主卡：琥珀按钮（卡面无数字）', () => {
+  it('已连接 + 包有 messaging + 无 owner → 常驻琥珀按钮 connector-card-pair-*；无数字块、无 claim 拉取', async () => {
     await renderMarket([row('wechat', 'connected')])
-    const block = await screen.findByTestId('connector-claim-code-wechat')
-    expect(block.textContent).toContain('246810')
-    expect(block.textContent).toContain(i18n.t('connector.claim.title'))
-    expect(block.textContent).toContain(i18n.t('connector.claim.note'))
+    const button = screen.getByTestId('connector-card-pair-wechat')
+    expect(button.textContent).toContain(i18n.t('connector.card.pairPending'))
+    expect(button.className).toContain('border-info/30')
+    expect(button.className).toContain('bg-info/10')
+    expect(button.className).toContain('text-info-text')
+    // 卡片任何状态不出现数字：数字块删除（手动填写入口已随 U6 从协议面移除）。
+    expect(screen.queryByTestId('connector-claim-code-wechat')).toBeNull()
+    // 无弹窗未开 → 取码通道零调用（取码只属于弹窗，U7 迁移）。
+    expect(connectorsClaimCode).not.toHaveBeenCalled()
+    // 说明句不因未认主而改变。
+    expect(screen.getByTestId('connector-card-wechat').textContent).toContain(HINT_EN)
+  })
 
-    // A claimed row (owner present) never seats the block.
+  it('owner 出现 → 回到已连接药丸 + 可浮现断开（琥珀按钮消失）', async () => {
+    await renderMarket([row('wechat', 'connected')])
+    expect(screen.getByTestId('connector-card-pair-wechat')).toBeTruthy()
     act(() => {
       store = [row('wechat', 'connected', {
         owner: { ids: ['wxid-owner'], source: 'claim_code', claimedAt: '2026-12-25T00:00:00.000Z' },
       })]
       pushChanged()
     })
-    await waitFor(() => expect(screen.queryByTestId('connector-claim-code-wechat')).toBeNull())
-
-    // Unavailable code (null IPC answer) → the block stays hidden entirely.
-    // Replace the mock BEFORE re-raising the seat (the refetch runs inside
-    // the same act flush — a later swap would race the fetch). The expiry
-    // refresh is the same re-fetch: one absolute-time setTimeout schedules
-    // it at expiresAt; its live scheduling is exercised by U6's real channel
-    // (RTL waitFor on real timers proved flaky under happy-dom here).
-    connectorsClaimCode.mockImplementation(async () => null)
-    act(() => {
-      store = [row('wechat', 'connected')]
-      pushChanged()
-    })
-    await waitFor(() => expect(screen.queryByTestId('connector-claim-code-wechat')).toBeNull())
-    await waitFor(() => expect(document.body.textContent).not.toContain('246810'))
-    // The seat raised twice → the code was re-fetched (not cached forever).
-    expect(connectorsClaimCode.mock.calls.length).toBeGreaterThanOrEqual(2)
+    await waitFor(() => expect(screen.queryByTestId('connector-card-pair-wechat')).toBeNull())
+    const badge = screen.getByTestId('connector-status-badge-wechat')
+    expect(badge.textContent).toContain(i18n.t('connector.status.connected'))
+    expect(screen.getByTestId('connector-card-disconnect-wechat').className).toContain('opacity-0')
   })
 
-  it('N4: 行重写推送（内容相同的行也重推）→ 认主码重新拉取并渲染新码（作废码不死锁）', async () => {
-    // The wrong-attempt cap voids the live code and the deps push
-    // connectors:changed with an UNCHANGED row — the card must still
-    // re-request and surface the FRESH code.
-    let servedCode = '111111'
-    connectorsClaimCode.mockImplementation(async () => ({
-      code: servedCode,
-      expiresAt: new Date(Date.now() + 60_000).toISOString(),
-    }))
-    await renderMarket([row('wechat', 'connected')])
-    await waitFor(() => expect(screen.getByTestId('connector-claim-code-wechat').textContent).toContain('111111'))
+  it('PAIR-14: 未认主卡悬停露出「断开连接」（琥珀按钮左侧，同一叠格）', async () => {
+    await renderMarket([row('wecom', 'connected')])
+    const disconnect = screen.getByTestId('connector-card-disconnect-wecom')
+    // 默认隐藏（opacity-0 + pointer-events-none），悬停/聚焦浮现。
+    expect(disconnect.className).toContain('opacity-0')
+    expect(disconnect.className).toContain('pointer-events-none')
+    expect(disconnect.className).toContain('group-hover:pointer-events-auto')
+    expect(disconnect.className).toContain('group-hover:opacity-100')
+    expect(disconnect.className).toContain('focus-visible:opacity-100')
+    expect(disconnect.textContent).toContain(DISCONNECT_EN)
+    // 断开在琥珀按钮左侧（col-start-1 / col-start-2，同格堆叠模式）。
+    expect(disconnect.className).toContain('col-start-1')
+    expect(screen.getByTestId('connector-card-pair-wecom').className).toContain('col-start-2')
+    // 非消息包或已认主时不出现琥珀按钮（钉钉数据包 = 普通已连接结构）。
+    // （wecom/微信/飞书为 messaging 包；此断言由上一用例与既有已连接用例共同覆盖。）
+  })
 
-    // The void push: same row content, NEW array (the push path always
-    // replaces the array) → the seat re-fetches.
-    servedCode = '999999'
-    connectorsClaimCode.mockClear()
-    act(() => {
-      store = [row('wechat', 'connected')]
-      pushChanged()
-    })
-    await waitFor(() => expect(connectorsClaimCode.mock.calls.length).toBeGreaterThanOrEqual(1))
-    await waitFor(() => expect(screen.getByTestId('connector-claim-code-wechat').textContent).toContain('999999'))
+  it('点击琥珀按钮触发 onRequestPairing（卡片只问不弹）', () => {
+    const onRequestPairing = jest.fn()
+    render(createElement(I18nextProvider, { i18n }, createElement(ConnectCard, {
+      pkg: CONNECTOR_PACKAGES.find(p => p.id === 'wecom')!,
+      instance: row('wecom', 'connected'),
+      onConnect: () => {},
+      onDisconnect: () => {},
+      onDisconnectRequest: () => {},
+      onRequestPairing,
+    })))
+    fireEvent.click(screen.getByTestId('connector-card-pair-wecom'))
+    expect(onRequestPairing).toHaveBeenCalledTimes(1)
+    expect(connectorsClaimCode).not.toHaveBeenCalled()
+  })
+
+  it('非 messaging 包（钉钉 data-only）已连接 → 无琥珀按钮，普通已连接药丸', async () => {
+    const dingtalk = CONNECTOR_PACKAGES.find(p => p.id === 'dingtalk')
+    if (dingtalk?.components.messaging) return // 包清单变化时本用例让位（消息包走琥珀按钮）
+    await renderMarket([row('dingtalk', 'connected')])
+    expect(screen.queryByTestId('connector-card-pair-dingtalk')).toBeNull()
+    expect(screen.getByTestId('connector-status-badge-dingtalk')).toBeTruthy()
   })
 })
 
@@ -401,12 +422,11 @@ describe('POO-516 V12 ConnectCard setup 态', () => {
     }))
   }
 
-  it('未连显示「连接」文字胶囊（home.setup.state.connect），无「+」/手动填写', () => {
+  it('未连显示「连接」文字胶囊（home.setup.state.connect），无「+」', () => {
     render(setupTree('feishu', 'idle'))
     const pill = screen.getByTestId('connector-setup-connect-feishu')
     expect(pill.textContent).toBe(i18n.t('home.setup.state.connect'))
     expect(screen.queryByLabelText(i18n.t('common.connect'))).toBeNull()
-    expect(screen.queryByText(i18n.t('connector.card.manualEntry'))).toBeNull()
   })
 
   it('连接中显示「正在连接」（setup 文案）+取消，且不出现重开授权按钮', () => {
@@ -416,19 +436,21 @@ describe('POO-516 V12 ConnectCard setup 态', () => {
     expect(screen.getByLabelText(i18n.t('connector.card.cancel'))).toBeTruthy()
   })
 
-  it('已连恒绿胶囊：始终可见（无 group-hover 淡出），无断开按钮、无认主码位、无首条提示', () => {
+  it('已连恒绿胶囊：始终可见（无 group-hover 淡出），无断开按钮、无琥珀配对按钮、无首条提示', () => {
     render(setupTree('feishu', 'connected'))
     const badge = screen.getByTestId('connector-status-badge-feishu')
     expect(badge.className.split(' ')).not.toContain('group-hover:opacity-0')
     expect(screen.queryByTestId('connector-card-disconnect-feishu')).toBeNull()
-    expect(screen.queryByTestId('connector-claim-code-feishu')).toBeNull()
+    expect(screen.queryByTestId('connector-card-pair-feishu')).toBeNull()
     expect(screen.queryByText(HINT_EN)).toBeNull()
   })
 
-  it('market 态（默认值）不变：已连卡仍有可浮现的断开按钮', () => {
+  it('market 态（默认值）不变：已认主卡仍有可浮现的断开按钮（U7 起未认主消息卡走琥珀按钮）', () => {
     render(createElement(I18nextProvider, { i18n }, createElement(ConnectCard, {
       pkg: CONNECTOR_PACKAGES.find(p => p.id === 'feishu')!,
-      instance: row('feishu', 'connected'),
+      instance: row('feishu', 'connected', {
+        owner: { ids: ['ou-owner'], source: 'claim_code', claimedAt: '2026-12-25T00:00:00.000Z' },
+      }),
       onConnect: () => {},
       onDisconnect: () => {},
       onDisconnectRequest: () => {},
@@ -436,6 +458,7 @@ describe('POO-516 V12 ConnectCard setup 态', () => {
     const badge = screen.getByTestId('connector-status-badge-feishu')
     expect(badge.className.split(' ')).toContain('group-hover:opacity-0')
     expect(screen.getByTestId('connector-card-disconnect-feishu')).toBeTruthy()
+    expect(screen.queryByTestId('connector-card-pair-feishu')).toBeNull()
   })
 })
 
@@ -468,7 +491,7 @@ describe('POO-577 U5 失败提示', () => {
     expect(connectorsConnect).not.toHaveBeenCalled()
     options.action.onClick()
     // No credentials option — the retry rides the saved flow.
-    await waitFor(() => expect(connectorsConnect).toHaveBeenCalledWith('feishu', undefined))
+    await waitFor(() => expect(connectorsConnect).toHaveBeenCalledWith('feishu'))
   })
 
   it('复审 8：已连接时「再试一次」不发 RPC；RPC 拒绝弹出诚实文案而非静默', async () => {
@@ -498,7 +521,7 @@ describe('POO-577 U5 失败提示', () => {
     })
     options.action.onClick()
     await waitFor(() => expect(toastError()).toHaveBeenLastCalledWith(i18n.t('connector.feishu.connectFailed')))
-    expect(connectorsConnect).toHaveBeenCalledWith('feishu', undefined)
+    expect(connectorsConnect).toHaveBeenCalledWith('feishu')
   })
 
   it('复审 11：去重窗口过后同因可再弹（接缝缩窗验证）', async () => {

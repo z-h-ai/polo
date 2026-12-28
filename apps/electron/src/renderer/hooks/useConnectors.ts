@@ -29,8 +29,8 @@ export interface ConnectorsApi {
   /** Non-idle instances of the CURRENT scope ('connecting'/'connected'). */
   instances: ConnectionInstance[]
   loading: boolean
-  /** U3: wecom passes the modal's Test→Save credentials via options.wecomCredentials. */
-  connect: (connectorId: ConnectorId, options?: { wecomCredentials?: { botId: string; secret: string; docMcpUrl?: string } }) => Promise<void>
+  /** POO-578 U6: credential-free — wecom ALWAYS rides the QR pairing flow. */
+  connect: (connectorId: ConnectorId) => Promise<void>
   disconnect: (connectorId: ConnectorId) => Promise<void>
 }
 
@@ -160,11 +160,11 @@ export function useConnectors(): ConnectorsApi {
     }
   }, [accountId, productSpaceId, refresh])
 
-  const connect = useCallback(async (connectorId: ConnectorId, options?: { wecomCredentials?: { botId: string; secret: string; docMcpUrl?: string } }): Promise<void> => {
+  const connect = useCallback(async (connectorId: ConnectorId): Promise<void> => {
     if (!scopeRef.current) return
     // The transition itself arrives via connectors:changed (and the direct
     // return value is only a same-tick backstop for a dropped push).
-    const instance = await window.electronAPI.connectorsConnect(connectorId, options)
+    const instance = await window.electronAPI.connectorsConnect(connectorId)
     const scope = scopeRef.current
     if (instance && scope) {
       setInstances(current => {
@@ -220,8 +220,8 @@ export function useConnectors(): ConnectorsApi {
       const detailKey = detailSuffix ? `connector.fail.detail.${detailSuffix}` : null
       const key = detailKey ?? keys[failure.reason] ?? 'connector.fail.generic'
       const name = t(`connector.bundle.${failure.connectorId}.name`)
-      // POO-577 U5-1: the「再试一次」action re-issues the SAME connect (no
-      // credentials option — the saved flow), and the toast stays 8s.
+      // POO-577 U5-1: the「再试一次」action re-issues the SAME connect, and
+      // the toast stays 8s.
       toast.error(t(key, { name }), {
         action: {
           label: t('connector.fail.retry'),
