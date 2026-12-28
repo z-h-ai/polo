@@ -181,10 +181,12 @@ describe('PermissionGrantsSettingsPage (POO-425)', () => {
     const defaultsSection = await screen.findByTestId('permission-mode-default')
     expect(getSettingsMock).toHaveBeenCalledWith('ws-1')
 
-    // Saved default「Ask」echoed by the radio cards (Explore / Ask / Execute).
+    // POO-567 PUI-04: the retired Explore tier is gone — the saved default
+    //「Ask」echoes by the remaining radio cards (Ask first, MODE_ORDER).
     const radios = Array.from(defaultsSection.querySelectorAll('button[role="radio"]'))
-    expect(radios).toHaveLength(3)
-    expect(radios[1]!.getAttribute('aria-checked')).toBe('true')
+    expect(radios).toHaveLength(2)
+    expect(radios[0]!.getAttribute('aria-checked')).toBe('true')
+    expect(radios[1]!.getAttribute('aria-checked')).toBe('false')
 
     // Document order: the defaults section comes before「已记住的授权」.
     const grantsTitle = screen.getByText('Remembered grants')

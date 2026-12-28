@@ -64,6 +64,10 @@ describe('config dir derivation (POO-551 HCP-04)', () => {
   it('未设置 POLO_AI_CONFIG_DIR 时 config/paths.ts 的默认值仍是 ~/.polo-ai（纯字符串比较）', () => {
     const env = { ...process.env }
     delete env.POLO_AI_CONFIG_DIR
+    // POO-579 U1：这个探针断言的是产品进程的默认值公式。摘掉测试链路标记——
+    // 带标记的进程解析到真实默认目录会按机器闸拒绝（这正是 U1 的行为），不该
+    // 由纯字符串比较的探针来扛。
+    delete env.POLO_AI_REAL_CONFIG_GUARD
     const run = Bun.spawnSync(
       [
         process.execPath,

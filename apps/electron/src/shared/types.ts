@@ -1069,9 +1069,10 @@ export interface ElectronAPI {
   connectorsTestWecom(creds: { botId: string; secret: string; docMcpUrl?: string }): Promise<{ success: boolean; error?: string; reason?: 'auth_failed' | 'network_error' | 'timeout' }>
   onConnectorsChanged(callback: (update: import('@polo-ai/shared/connectors').ConnectorInstancesChanged) => void): () => void
 
-  // POO-576/579: a broken workspace config was recovered — one read-only
-  // notice push from the local main process (payload = the recovery source).
-  onWorkspacesRecoveryNotice(callback: (notice: import('@polo-ai/shared/protocol').WorkspacesRecoveryNotice) => void): () => void
+  // POO-576/579 (review 2): a broken workspace config was recovered — the
+  // renderer PULLS the parked notice once per window mount. One-shot: the
+  // first taker gets it, later ones get null.
+  takeWorkspacesRecoveryNotice(): Promise<import('@polo-ai/shared/protocol').WorkspacesRecoveryNotice | null>
 
   // Generative UI canvas apps — append a pin record to the session's audit log.
   // Main derives the session directory itself and validates the bundle path.

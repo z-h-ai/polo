@@ -50,7 +50,8 @@ function git(inRepo: string, args: string[], extraEnv: Record<string, string> = 
   const result = spawnSync('git', ['-c', 'core.quotepath=false', ...args], {
     cwd: inRepo,
     encoding: 'utf8',
-    env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '', ...extraEnv },
+    // POO-579 U1 复审条目 10：密封 env 成对透传隔离变量与守卫标记。
+    env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '', POLO_AI_CONFIG_DIR: process.env.POLO_AI_CONFIG_DIR ?? '', POLO_AI_REAL_CONFIG_GUARD: process.env.POLO_AI_REAL_CONFIG_GUARD ?? '', ...extraEnv },
   })
   if (result.status !== 0) throw new Error(`git ${args.join(' ')} failed: ${result.stderr}`)
   return result.stdout
@@ -78,7 +79,8 @@ function runCli(
   const result = spawnSync('bun', [script, 'check', ...args], {
     cwd: inRepo,
     encoding: 'utf8',
-    env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '', ...env },
+    // POO-579 U1 复审条目 10：密封 env 成对透传隔离变量与守卫标记。
+    env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '', POLO_AI_CONFIG_DIR: process.env.POLO_AI_CONFIG_DIR ?? '', POLO_AI_REAL_CONFIG_GUARD: process.env.POLO_AI_REAL_CONFIG_GUARD ?? '', ...env },
   })
   return { status: result.status ?? -1, stdout: result.stdout, stderr: result.stderr }
 }
@@ -87,7 +89,8 @@ function runReplayCli(inRepo: string, extraArgs: string[] = []): { status: numbe
   const result = spawnSync('bun', [script, 'replay', ...extraArgs], {
     cwd: inRepo,
     encoding: 'utf8',
-    env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '' },
+    // POO-579 U1：密封 env 也透传隔离变量（preload 已设的一次性配置目录）与守卫标记（复审条目 10）。
+    env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '', POLO_AI_CONFIG_DIR: process.env.POLO_AI_CONFIG_DIR ?? '', POLO_AI_REAL_CONFIG_GUARD: process.env.POLO_AI_REAL_CONFIG_GUARD ?? '' },
   })
   return { status: result.status ?? -1, stdout: result.stdout, stderr: result.stderr }
 }

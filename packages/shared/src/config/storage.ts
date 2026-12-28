@@ -20,6 +20,20 @@ import {
   withCrossProcessFileLockSync,
 } from '../utils/files.ts';
 import { CONFIG_DIR } from './paths.ts';
+import {
+  // POO-579 U2: workspace identity self-healing. recovery.ts is read-only
+  // against the user's data and never mints a new identity; this module stays
+  // the only writer of the config (and the last-good copy / reset marker /
+  // identity anchors it maintains).
+  CONFIG_LAST_GOOD_FILE,
+  CONFIG_RESET_MARKER_FILE,
+  recoverStoredConfig,
+  workspaceDataTracesExist,
+  getWorkspaceIdentityPath,
+  WORKSPACES_DATA_DIR,
+  type WorkspaceIdentity,
+  type WorkspacesRecoverySource,
+} from './recovery.ts';
 import type { StoredAttachment, StoredMessage } from '@polo-ai/core/types';
 import type { Plan } from '../agent/plan-types.ts';
 import type { PermissionMode } from '../agent/mode-manager.ts';
@@ -42,6 +56,27 @@ export type { ContextOnDemandSetting };
 
 // Re-export CONFIG_DIR for convenience (centralized in paths.ts)
 export { CONFIG_DIR } from './paths.ts';
+
+// POO-579 U2: re-export the recovery seam so consumers of this module (and the
+// `@polo-ai/shared/config` barrel) can probe prior-data traces without a deep
+// import; recovery.ts itself stays import-free of this module at runtime.
+export { recoverStoredConfig, workspaceDataTracesExist } from './recovery.ts';
+// POO-579 review 8: the default workspace folder/name literals are shared
+// between the recovery claim scan and the desktop first-run creation.
+// POO-579 review round 2: the startup-branch decision lives next to the
+// recovery semantics it decides on (shared, so the server-core auth-logout
+// suite can compose it with a real init outcome).
+export {
+  DEFAULT_WORKSPACE_FOLDER_NAME,
+  DEFAULT_WORKSPACE_NAME,
+  decideWorkspaceStartupAction,
+} from './recovery.ts';
+export type {
+  StoredConfigRecovery,
+  WorkspacesRecoverySource,
+  WorkspaceIdentity,
+  WorkspaceStartupAction,
+} from './recovery.ts';
 
 // Re-export base types from core (single source of truth)
 export type {
@@ -471,6 +506,22 @@ function writeConfigUnlocked(config: StoredConfig): void {
     JSON.stringify(storageConfig, null, 2),
     0o600,
   );
+
+  // POO-579 U2: keep a last-known-good copy (same content, same atomic
+  // write). The main file is renamed into place BEFORE the copy is
+  // refreshed, so the copy is always the previous-or-current GOOD config —
+  // the two files can never be corrupted by the same partial write. A copy
+  // write failure must not fail the config write itself; recovery then
+  // falls through to the identity anchors (recovery.ts step 2).
+  try {
+    atomicWriteFileSync(
+      CONFIG_LAST_GOOD_FILE,
+      JSON.stringify(storageConfig, null, 2),
+      0o600,
+    );
+  } catch (error) {
+    debug('[config] failed to refresh last-good config copy:', error instanceof Error ? error.message : error);
+  }
 }
 
 /**
@@ -519,12 +570,132 @@ export function recordMigrationApplied(marker: string): boolean {
   return result ?? false;
 }
 
-export function initializeStoredConfigIfMissing(initial: StoredConfig): boolean {
+/**
+ * POO-579 U2: what the startup init actually did, so the desktop bootstrap
+ * (ensureGlobalConfigExists → instance.configInit) can decide the「工作区已
+ * 重置」notice WITHOUT a second, racy init probe (review 1: the old second
+ * call in createInitialWindows could never observe `true` because bootstrap
+ * had already initialized).
+ */
+export interface StoredConfigInitOutcome {
+  /** True when an initialization action happened (config was missing, unreadable, or self-healed). */
+  initialized: boolean
+  /**
+   * The recovery source that now backs the config, or 'created' for a fresh
+   * start. Null when no initialization action happened (there is no source
+   * to report — the config was already there and stays untouched).
+   */
+  source: WorkspacesRecoverySource | null
+  /** Whether this machine held prior workspace data traces BEFORE the call. */
+  hadPriorData: boolean
+  /**
+   * True when this init landed BECAUSE of a deliberate reset (logout /
+   * reset-app stamped the reset marker and recovery honored it). Typed
+   * product-decision input — the「工作区已重置」notice must NEVER fire for a
+   * reset the user asked for (review round 2: the logout confirmation
+   * promises「all conversations deleted」; a「nothing was deleted」toast
+   * would contradict it). Not derived from the diagnostics-only `notes`.
+   */
+  deliberateReset: boolean
+  /** Optional machine note from recovery (diagnostics only). */
+  notes?: string
+}
+
+/**
+ * One diagnostic line per init action. The diag writer is reached through
+ * the same lazy-import seam as before: a static import here would open the
+ * storage → diag-log → admin client → generative-ui → storage cycle.
+ * Review 8: `reason` carries the recovery notes (a closed machine token).
+ */
+function reportConfigRecovered(source: WorkspacesRecoverySource, notes?: string): void {
+  void import('../diagnostics/diag-log.ts').then(m =>
+    m.writeDiagEvent({ event: 'config_recovered', source, ...(notes ? { reason: notes } : {}) }),
+  ).catch(() => {});
+}
+
+export function initializeStoredConfigIfMissing(initial: StoredConfig): StoredConfigInitOutcome {
   ensureConfigDir();
   return withCrossProcessFileLockSync(CONFIG_TRANSACTION_LOCK, () => {
-    if (loadStoredConfigFromDisk()) return false;
+    // POO-579 U2 review 1: probe the prior-data traces BEFORE anything can
+    // delete them (a corrupt last-good copy is dropped during recovery) —
+    // this is what separates a genuine first install from「有数据痕迹却走到
+    // 新建」at the desktop layer (WSID-05/11).
+    const hadPriorData = workspaceDataTracesExist();
+    const loaded = loadStoredConfigFromDisk();
+
+    if (loaded) {
+      // POO-579 U2 review 6 (WSID-02, adjudicated): a READABLE config with an
+      // empty workspaces list is exactly the real incident shape (config.json
+      // overwritten with a ~126-byte empty config) when the machine still
+      // holds identity data. Self-heal here too — claim the anchors instead
+      // of trusting the emptied file. A deliberate empty config (user deleted
+      // all workspaces) is unaffected: the claim scan only considers
+      // id-shaped data dirs (review 5), so no traces remain and recovery
+      // returns nothing to write.
+      //
+      // Review round 2: the healed identity OVERLAYS the loaded config
+      // ({ ...loaded, ...healed }) — the incident only destroyed the identity
+      // fields; llmConnections, preferences and every other stored setting
+      // on the emptied file must survive the self-heal. The recovery result
+      // wins on activeWorkspaceId (it points at the restored identity).
+      if (loaded.workspaces.length === 0 && hadPriorData) {
+        const healed = recoverStoredConfig();
+        if (healed.config) {
+          writeConfigUnlocked({ ...loaded, ...healed.config });
+          debug(`[config] self-healed emptied stored config from recovery (source: ${healed.source})`);
+          reportConfigRecovered(healed.source, healed.notes);
+          return {
+            initialized: true,
+            source: healed.source,
+            hadPriorData,
+            deliberateReset: healed.notes === 'reset-marker',
+            notes: healed.notes,
+          };
+        }
+        // Nothing recoverable: the config stays as-is (no init action), but
+        // the outcome still reports WHY — e.g. a deliberate-reset marker
+        // guarding every trace (the shared-machine post-logout state).
+        return {
+          initialized: false,
+          source: null,
+          hadPriorData,
+          deliberateReset: healed.notes === 'reset-marker',
+          notes: healed.notes,
+        };
+      }
+      return { initialized: false, source: null, hadPriorData, deliberateReset: false };
+    }
+
+    // POO-579 U2: a missing/unreadable config no longer means "new identity".
+    // Try the self-healing order first (last-good copy → claimed anchors →
+    // lone un-anchored data dir); only when nothing is recoverable does the
+    // caller's `initial` config land. `initialized` keeps its meaning ("an
+    // initialization action happened"), and every outcome lands as a
+    // `config_recovered { source }` diagnostic record.
+    const recovery = recoverStoredConfig();
+    if (recovery.config) {
+      writeConfigUnlocked(recovery.config);
+      debug(`[config] initialized stored config from recovery (source: ${recovery.source})`);
+      reportConfigRecovered(recovery.source, recovery.notes);
+      return {
+        initialized: true,
+        source: recovery.source,
+        hadPriorData,
+        deliberateReset: recovery.notes === 'reset-marker',
+        notes: recovery.notes,
+      };
+    }
+
     writeConfigUnlocked(initial);
-    return true;
+    debug(`[config] initialized stored config fresh (source: created${recovery.notes ? `, ${recovery.notes}` : ''})`);
+    reportConfigRecovered('created', recovery.notes);
+    return {
+      initialized: true,
+      source: 'created',
+      hadPriorData,
+      deliberateReset: recovery.notes === 'reset-marker',
+      notes: recovery.notes,
+    };
   });
 }
 
@@ -1096,10 +1267,39 @@ export function setAdminConfigVersion(adminConfigVersion: string | undefined): v
 }
 
 /**
+ * POO-579 U2 review 3: stamp a DELIBERATE reset under the same config
+ * transaction lock every other config mutation uses. Writes the
+ * `.config-reset-at` marker and drops the last-good copy, so the next
+ * startup's recovery pass cannot "revive" an identity the user just logged
+ * out / reset — evidence older than the marker is skipped by
+ * recoverStoredConfig. This is the seam the REAL logout path (auth:logout
+ * RPC) calls before unlinking config.json; `clearAllConfig` composes it too.
+ */
+export function markExplicitConfigReset(): void {
+  withCrossProcessFileLockSync(CONFIG_TRANSACTION_LOCK, () => {
+    try {
+      atomicWriteFileSync(CONFIG_RESET_MARKER_FILE, `${new Date().toISOString()}\n`, 0o600);
+    } catch (error) {
+      debug('[config] failed to write the config reset marker:', error instanceof Error ? error.message : error);
+    }
+    try {
+      rmSync(CONFIG_LAST_GOOD_FILE, { force: true });
+    } catch (error) {
+      debug('[config] failed to remove the last-good config copy:', error instanceof Error ? error.message : error);
+    }
+  });
+}
+
+/**
  * Clear all configuration and credentials (for logout).
  * Deletes config file and credentials file.
  */
 export async function clearAllConfig(): Promise<void> {
+  // POO-579 U2: stamp the deliberate reset BEFORE the remnants go away (the
+  // marker write and the last-good drop share one implementation with the
+  // auth:logout path — see markExplicitConfigReset).
+  markExplicitConfigReset();
+
   withCrossProcessFileLockSync(CONFIG_TRANSACTION_LOCK, () => {
     if (existsSync(CONFIG_FILE)) rmSync(CONFIG_FILE);
   });
@@ -1282,6 +1482,31 @@ export function addWorkspace(workspace: Omit<Workspace, 'id' | 'createdAt' | 'sl
     return newWorkspace;
   });
   if (!result) throw new Error('No config found');
+
+  // POO-579 U2 review 7: anchor the freshly minted identity AFTER the config
+  // write has committed (updateStoredConfig persists before returning), not
+  // inside the callback — an anchor written before a failed config write
+  // would prove an identity the config never recorded. The anchor lives next
+  // to the workspace's data directory
+  // (<CONFIG_DIR>/workspaces/<UUID>/identity.json); if config.json is ever
+  // lost, this file proves which identity the data directory (and its
+  // messaging bindings) belonged to. createWorkspaceAtPath creates the
+  // workspace FOLDER at rootPath and must stay anchor-free — the anchor
+  // belongs to the global-UUID data dir, not the folder. Best-effort: an
+  // anchor write failure must not fail adding the workspace.
+  try {
+    const identity: WorkspaceIdentity = {
+      id: result.id,
+      name: result.name,
+      rootPath: toPortablePath(result.rootPath),
+      slug: result.slug,
+      createdAt: result.createdAt,
+    };
+    atomicWriteFileSync(getWorkspaceIdentityPath(result.id), JSON.stringify(identity, null, 2), 0o600);
+  } catch (error) {
+    debug('[config] failed to write workspace identity anchor:', error instanceof Error ? error.message : error);
+  }
+
   return result;
 }
 
@@ -1342,8 +1567,20 @@ export async function removeWorkspace(workspaceId: string): Promise<RemoveWorksp
   const manager = getCredentialManager();
   await manager.deleteWorkspaceCredentials(workspaceId);
 
+  // POO-579 review round 2: remove the identity anchor FIRST, on its own —
+  // if the directory rm below fails partway, a surviving anchor must never
+  // let the removed identity be claimed back on the next startup.
+  const identityPath = getWorkspaceIdentityPath(workspaceId);
+  if (existsSync(identityPath)) {
+    try {
+      rmSync(identityPath, { force: true });
+    } catch (error) {
+      debug('[storage] failed to remove workspace identity anchor before data cleanup:', error instanceof Error ? error.message : error);
+    }
+  }
+
   // Delete workspace data directory (sessions, plans, etc.)
-  const workspaceDataDir = join(WORKSPACES_DIR, workspaceId);
+  const workspaceDataDir = join(WORKSPACES_DATA_DIR, workspaceId);
   if (existsSync(workspaceDataDir)) {
     try {
       rmSync(workspaceDataDir, { recursive: true });
@@ -1371,7 +1608,9 @@ export async function removeWorkspace(workspaceId: string): Promise<RemoveWorksp
 // Workspace Conversation Persistence
 // ============================================
 
-const WORKSPACES_DIR = join(CONFIG_DIR, 'workspaces');
+// POO-579 review round 2: ONE definition of the workspaces-data-dir value
+// (recovery.ts owns it; workspaces/storage.ts aliases it too).
+const WORKSPACES_DIR = WORKSPACES_DATA_DIR;
 
 function ensureWorkspaceDir(workspaceId: string): string {
   const dir = join(WORKSPACES_DIR, workspaceId);

@@ -18,6 +18,7 @@ import {
 import { join } from 'path';
 import { randomUUID } from 'crypto';
 import { CONFIG_DIR } from '../config/paths.ts';
+import { WORKSPACES_DATA_DIR } from '../config/recovery.ts';
 import { expandPath, toPortablePath } from '../utils/paths.ts';
 import { atomicWriteFileSync, readJsonFileSync } from '../utils/files.ts';
 import { getDefaultStatusConfig, saveStatusConfig, ensureDefaultIconFiles } from '../statuses/storage.ts';
@@ -36,7 +37,11 @@ import type {
 
 // Follows the config root (POLO_AI_CONFIG_DIR for multi-instance dev) so an
 // isolated instance never creates or scans workspaces under the real ~/.polo-ai.
-const DEFAULT_WORKSPACES_DIR = join(CONFIG_DIR, 'workspaces');
+// POO-579 review round 2: ONE definition of the value — recovery.ts owns it
+// (this module already sits above config/storage, so importing the
+// config/recovery leaf adds no cycle); kept re-exported under the historic
+// name for existing consumers.
+const DEFAULT_WORKSPACES_DIR = WORKSPACES_DATA_DIR;
 
 // ============================================================
 // Path Utilities
@@ -715,4 +720,4 @@ export function ensurePluginManifest(rootPath: string, workspaceName: string): v
   writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
 }
 
-export { CONFIG_DIR, DEFAULT_WORKSPACES_DIR };
+export { CONFIG_DIR, DEFAULT_WORKSPACES_DIR, WORKSPACES_DATA_DIR };

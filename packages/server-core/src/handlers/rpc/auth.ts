@@ -1,6 +1,7 @@
 import { unlink } from 'fs/promises'
 import { join } from 'path'
 import { RPC_CHANNELS } from '@polo-ai/shared/protocol'
+import { markExplicitConfigReset } from '@polo-ai/shared/config'
 import { CONFIG_DIR } from '@polo-ai/shared/config/paths'
 import { getCredentialManager } from '@polo-ai/shared/credentials'
 import type { RpcServer } from '@polo-ai/server-core/transport'
@@ -63,6 +64,14 @@ export function registerAuthHandlers(
         for (const credId of allCredentials) {
           await manager.delete(credId)
         }
+
+        // POO-579 U2 review 3: stamp the deliberate reset (`.config-reset-at`
+        // marker + last-good copy drop, under the config transaction lock)
+        // BEFORE the config file goes away — otherwise the next startup's
+        // recovery pass would "revive" the pre-logout identity (the previous
+        // account's workspaces reappearing after login). Evidence older than
+        // the marker stays unrevived by recoverStoredConfig.
+        markExplicitConfigReset()
 
         // 跟随配置目录（POO-551），未设置时仍是 ~/.polo-ai
         const configPath = join(CONFIG_DIR, 'config.json')

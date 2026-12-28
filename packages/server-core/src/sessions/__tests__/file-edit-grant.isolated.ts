@@ -467,10 +467,12 @@ describe('deferred retry re-checks (POO-450 review P1-6)', () => {
     })
   }
 
+  // POO-565: the retry gate reads sessionPlanMode (the overlay), not the
+  // legacy 'safe' spelling — 'safe' here means {ask, plan ON} per the codec.
   function retryCtx(mode: 'safe' | 'ask' | 'allow-all' = 'allow-all'): Parameters<typeof runDeferredFileEditRetry>[0] extends infer T ? T : never {
     return {
       deps,
-      pipelineContext: { workspaceId: 'w1', sessionDir: '/tmp/x', sessionPermissionMode: mode, sessionId: 's-retry' },
+      pipelineContext: { workspaceId: 'w1', sessionDir: '/tmp/x', sessionPermissionMode: mode === 'safe' ? 'ask' : mode, sessionPlanMode: mode === 'safe' ? true : undefined, sessionId: 's-retry' },
       requestContext: { clientId: 'test', workspaceId: 'w1', webContentsId: null },
       projectFilesWritable: true,
       logger: { warn: () => {}, error: () => {} },

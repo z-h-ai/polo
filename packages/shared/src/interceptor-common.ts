@@ -47,31 +47,41 @@ let _sessionDir: string | null = process.env.POLO_AI_SESSION_DIR || null;
 export const LOG_DIR = join(CONFIG_DIR, 'logs');
 export const LOG_FILE = join(LOG_DIR, 'interceptor.log');
 
-// Ensure log directory exists at module load
-try {
-  if (!existsSync(LOG_DIR)) {
-    mkdirSync(LOG_DIR, { recursive: true });
-  }
-} catch {
-  // Ignore - logging will silently fail if dir can't be created
-}
-
 // Rotate log file if older than 1 day
 const MAX_LOG_AGE_MS = 24 * 60 * 60 * 1000;
-try {
-  if (existsSync(LOG_FILE)) {
-    const stat = statSync(LOG_FILE);
-    if (Date.now() - stat.mtimeMs > MAX_LOG_AGE_MS) {
-      const prevLog = LOG_FILE + '.prev';
-      renameSync(LOG_FILE, prevLog);
+
+// POO-579 U1 复审条目 2：本文件是仓库根 bunfig.toml 顶层 preload——`bun run`
+// 类入口（validate:ci 的 guards、构建脚本等）加载它时 POLO_AI_CONFIG_DIR 往往
+// 未设，模块求值期的 mkdir/轮转会直接触碰真实 `~/.polo-ai`。建目录与轮转改为
+// 惰性：首次真正要写 debugLog 时才做（且 DEBUG 关闭时根本不执行），仓库根的
+// bun run 不再在求值期触碰任何配置目录。
+let logDirReady = false;
+function ensureLogDirAndRotate(): void {
+  if (logDirReady) return;
+  logDirReady = true;
+  try {
+    if (!existsSync(LOG_DIR)) {
+      mkdirSync(LOG_DIR, { recursive: true });
     }
+  } catch {
+    // Ignore - logging will silently fail if dir can't be created
   }
-} catch {
-  // Ignore — rotation is best-effort
+  try {
+    if (existsSync(LOG_FILE)) {
+      const stat = statSync(LOG_FILE);
+      if (Date.now() - stat.mtimeMs > MAX_LOG_AGE_MS) {
+        const prevLog = LOG_FILE + '.prev';
+        renameSync(LOG_FILE, prevLog);
+      }
+    }
+  } catch {
+    // Ignore — rotation is best-effort
+  }
 }
 
 export function debugLog(...args: unknown[]) {
   if (!DEBUG) return;
+  ensureLogDirAndRotate();
   const timestamp = new Date().toISOString();
   const message = `${timestamp} [interceptor] ${args.map((a) => {
     if (typeof a === 'object') {

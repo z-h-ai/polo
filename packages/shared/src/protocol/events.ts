@@ -35,11 +35,13 @@ import type { ProjectPromptDraftProposedEvent } from './project-prompts'
 import type { PcUploadProgressEvent } from './project-context'
 
 /**
- * POO-576/579: payload of the `workspaces:recoveryNotice` push — WHY the
- * workspace config needed recovering. `recovered_backup` = restored from the
- * config backup, `claimed_anchors` = rebuilt from the claimed workspace
- * anchors, `claimed_unique` = rebuilt from the single unambiguous claim,
- * `created` = nothing recoverable, a fresh workspace was created.
+ * POO-576/579 (review 2): payload of the `workspaces:recoveryTake` PULL —
+ * WHY the workspace config needed recovering. `recovered_backup` = restored
+ * from the config backup, `claimed_anchors` = rebuilt from the claimed
+ * workspace anchors, `claimed_unique` = rebuilt from the single unambiguous
+ * claim, `created` = nothing recoverable, a fresh workspace was created.
+ * The main process parks this until a renderer takes it (one-shot); a
+ * renderer that finds nothing pending receives null.
  */
 export interface WorkspacesRecoveryNotice {
   source: 'recovered_backup' | 'claimed_anchors' | 'claimed_unique' | 'created'
@@ -93,10 +95,6 @@ export interface BroadcastEventMap {
   // POO-516 V2: first-insight progress (per-window push from the local main
   // process while the 认识 engine of V13 reads sources and synthesizes).
   [RPC_CHANNELS.insight.PROGRESS]: [progress: FirstInsightProgress]
-
-  // POO-576/579: a broken workspace config was recovered (read-only push from
-  // the local main process; the renderer surfaces one notice per window).
-  [RPC_CHANNELS.workspaces.RECOVERY_NOTICE]: [notice: WorkspacesRecoveryNotice]
 
   // Badge broadcasts (global). POO-467: `accent` marks WHY the badge shows —
   // 'needs' (waiting on the user, red) vs 'neutral' (new activity, quiet).

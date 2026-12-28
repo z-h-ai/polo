@@ -259,6 +259,34 @@ describe('diagnostic log writer (OBS-LOG-01)', () => {
     expect(scanForSecrets(readFileSync(filePath, 'utf8'))).toEqual([]);
   });
 
+  it('persists one config_recovered per recovery outcome with the correct source (POO-579 WSID-11, review 10)', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    // The three recovery outcomes, each landing exactly one record:
+    // backup restore and anchor claims are silent to the user but diagnosed;
+    // `created` (nothing recoverable, e.g. a deliberate reset marker guarding
+    // the remnants) carries the fixed reason token.
+    writeDiagEvent({ event: 'config_recovered', source: 'recovered_backup' });
+    writeDiagEvent({ event: 'config_recovered', source: 'claimed_anchors' });
+    writeDiagEvent({ event: 'config_recovered', source: 'created', reason: 'reset-marker' });
+    // Not whitelisted: any path or identity detail a caller might slip in.
+    writeDiagEvent({
+      event: 'config_recovered',
+      source: 'claimed_unique',
+      reason: 'lone-unanchored-data-dir',
+      workspaceId: `secret-${knownSecrets.phone}`,
+      configPath: `/Users/x/.polo-ai/config.json`,
+    } as never);
+
+    const lines = readAllLines(filePath);
+    expect(lines).toHaveLength(4);
+    expect(lines[0]).toEqual({ ts: expect.any(String), event: 'config_recovered', source: 'recovered_backup' });
+    expect(lines[1]).toEqual({ ts: expect.any(String), event: 'config_recovered', source: 'claimed_anchors' });
+    expect(lines[2]).toEqual({ ts: expect.any(String), event: 'config_recovered', source: 'created', reason: 'reset-marker' });
+    expect(lines[3]).toEqual({ ts: expect.any(String), event: 'config_recovered', source: 'claimed_unique', reason: 'lone-unanchored-data-dir' });
+    expect(scanForSecrets(readFileSync(filePath, 'utf8'))).toEqual([]);
+  });
+
   it('persists default_project_ensure with outcome fields only, never the project name or id (POO-240 P7)', () => {
     const filePath = tempLogPath();
     enableDiagLog({ filePath });

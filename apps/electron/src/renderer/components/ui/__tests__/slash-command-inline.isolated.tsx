@@ -151,8 +151,8 @@ describe('/ 面板 — 提示词行单行式（POO-402 替换 POO-397 两行式�
 
   it('keyboard still selects the prompt row and Enter fires onSelectPrompt (behavior unchanged)', () => {
     const handlers = renderPanel({ withCard: true, composerWidth: 600 })
-    // Flat order: modes(3) + commands(1) + prompt(1) — ↓×4 lands on the prompt row.
-    for (let i = 0; i < 4; i++) fireEvent.keyDown(document, { key: 'ArrowDown' })
+    // Flat order: modes(2 — POO-567 PUI-04 retired the Explore tier) + commands(1) + prompt(1) — ↓×3 lands on the prompt row.
+    for (let i = 0; i < 3; i++) fireEvent.keyDown(document, { key: 'ArrowDown' })
     expect((document.querySelector('[data-selected="true"]') as HTMLElement).getAttribute('data-testid')).toBe('prompt-picker-row')
     fireEvent.keyDown(document, { key: 'Enter' })
     expect(handlers.prompts).toEqual(['整理本周周报'])

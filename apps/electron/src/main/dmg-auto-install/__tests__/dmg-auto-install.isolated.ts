@@ -1669,9 +1669,9 @@ describe('launchInstalledBundle：lsregister → open -n → open → spawn 降�
 
   it('cleanedLaunchEnvironment：拷贝底表、只剥清单键', () => {
     const cleaned = cleanedLaunchEnvironment({
-      PATH: '/bin', HOME: '/u', POLO_AI_INSTANCE_NUMBER: '2', POLO_AI_APP_NAME: 'dev',
+      PATH: '/bin', HOME: '/u', POLO_AI_INSTANCE_NUMBER: '2', POLO_AI_APP_NAME: 'dev', // real-config-exempt: 断言用的字面量 fixture，不会 spawn 任何子进程
     })
-    expect(cleaned).toEqual({ PATH: '/bin', HOME: '/u' })
+    expect(cleaned).toEqual({ PATH: '/bin', HOME: '/u' }) // real-config-exempt: 断言期望值字面量，不 spawn 子进程
   })
 
   it(`waitForLaunchedProcess：目标 bundle 进程出现即 true（排除自身，窗口 ${LAUNCH_VERIFY_WINDOW_MS}ms，审查 P2-13）`, async () => {
