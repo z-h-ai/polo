@@ -258,7 +258,9 @@ export const actions = {
   'chat.cyclePermissionMode': {
     id: 'chat.cyclePermissionMode',
     label: 'Cycle Permission Mode',
-    description: 'Switch between Explore, Ask, and Execute modes',
+    // POO-567 (Explore 清单清理): Shift+Tab toggles the session plan overlay
+    // between the two states (off ↔ on); the base mode is untouched.
+    description: 'Toggle plan mode (plan first ↔ direct execution)',
     defaultHotkey: 'shift+tab',
     category: 'Chat',
   },
