@@ -201,6 +201,11 @@ export const CHANNEL_MAP = {
   connectorsClaimCode: invoke(RPC_CHANNELS.connectors.CLAIM_CODE),
   onConnectorsChanged: listener(RPC_CHANNELS.connectors.CHANGED),
 
+  // POO-576/579 (review 2): workspace-config recovery notice — the renderer
+  // PULLS the parked notice once per window mount (one-shot; null when
+  // nothing is pending; payload WorkspacesRecoveryNotice | null).
+  takeWorkspacesRecoveryNotice: invoke(RPC_CHANNELS.workspaces.RECOVERY_TAKE),
+
   // Generative UI canvas apps
   appendGenUiAudit: invoke(RPC_CHANNELS.genui.AUDIT_APP_PIN),
   registerGenUiCard: invoke(RPC_CHANNELS.genui.REGISTER_UI_CARD),

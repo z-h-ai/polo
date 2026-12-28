@@ -230,12 +230,17 @@ export function ConnectCard({ pkg, instance, instancesVersion, onConnect, onDisc
         <span className="flex flex-none items-center gap-[6px] self-center text-[12px] text-muted-foreground">
           <Spinner className="text-[14px]" />
           {isSetup ? t('home.setup.state.connecting') : t('common.connecting')}
-          {/* POO-486 真机打磨（Today 的重开机制）: the auth window may be
-              closed by accident mid-flow — for the auth-window connectors a
-              second connect click re-opens the SAME authorization page (the
-              handler detects the live session and navigates the window; no
+          {/* POO-486 真机打磨（Today 的重开机制），POO-577 U4 收紧: the auth
+              window may be closed by accident mid-flow — closing it HIDES the
+              window while the connect flow settles its verdict (≤20s: 已授权
+              → the flow continues; nothing → the connect cancels). For the
+              auth-window connectors a second connect click on a live session
+              only BRINGS THE WINDOW BACK TO FRONT (focus/moveTop — never a
+              reload, which would drop a half-shown QR/device code); a fresh
+              window opens from the known page URL when the window is gone,
+              and a click while the page is still preparing is ignored (no
               error, no new session). wecom/wechat use in-app modals instead,
-              so the affordance is only for the two window-based flows.
+              so the affordance is only for the window-based flows.
               POO-516 V12: the setup card hides the reopen affordance. */}
           {!isSetup && (brand === 'feishu' || brand === 'dingtalk') && (
             <button

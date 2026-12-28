@@ -97,6 +97,11 @@ export const RPC_CHANNELS = {
     CREATE: 'workspaces:create',
     CHECK_SLUG: 'workspaces:checkSlug',
     UPDATE_REMOTE: 'workspaces:updateRemote',
+    /** POO-576/579 (review 2): the renderer PULLS the parked workspace-config
+     * recovery notice once per window mount — Main returns it and clears it
+     * (one-shot, pull beats the old push+retimer that lost notices on slow
+     * renderer boots). Payload: WorkspacesRecoveryNotice | null. */
+    RECOVERY_TAKE: 'workspaces:recoveryTake',
   },
   window: {
     GET_WORKSPACE: 'window:getWorkspace',

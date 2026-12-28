@@ -199,6 +199,7 @@ const electronApiExplicit: Record<string, unknown> = {
   getTheme: async () => 'light',
   // Workspaces
   getWorkspaces: async () => [],
+  takeWorkspacesRecoveryNotice: async () => null,
   // Home surface: real useAppCatalog mounts with an EMPTY but SUCCESSFUL
   // unified Catalog (the same channel the switch staging gate re-validates
   // the target space against before committing).

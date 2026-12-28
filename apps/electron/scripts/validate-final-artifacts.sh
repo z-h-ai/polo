@@ -773,6 +773,7 @@ command() {
 }
 EOF
 
+# real-config-exempt: HOME 指向一次性测试家目录（TEMP_ROOT 下），碰不到真实配置目录
   HOME="$test_home" \
     BASH_ENV="$bash_env" \
     PATH="$shim_dir:/usr/bin:/bin:/usr/sbin:/sbin" \
@@ -812,6 +813,7 @@ run_fresh_shell() {
   local test_home="$2"
   local command="$3"
   env -i \
+# real-config-exempt: HOME 指向一次性测试家目录（TEMP_ROOT 下），碰不到真实配置目录
     HOME="$test_home" \
     SHELL="$shell_path" \
     PATH="/usr/bin:/bin:/usr/sbin:/sbin" \
@@ -935,6 +937,7 @@ test_macos_command_conflict() {
   chmod +x "$conflict_launcher"
 
   local output
+# real-config-exempt: HOME 指向一次性测试家目录（TEMP_ROOT 下），碰不到真实配置目录
   output=$(HOME="$conflict_home" \
     SHELL=/bin/zsh \
     POLO_AI_TERMINAL_HOME="$conflict_home" \
@@ -957,6 +960,7 @@ test_macos_installer_symlink_adoption() {
 
   local executable="$installed_app/Contents/MacOS/Polo AI"
   local output
+# real-config-exempt: HOME 指向一次性测试家目录（TEMP_ROOT 下），碰不到真实配置目录
   output=$(HOME="$adoption_home" \
     SHELL=/bin/zsh \
     PATH="/usr/bin:/bin:/usr/sbin:/sbin" \
@@ -968,6 +972,7 @@ test_macos_installer_symlink_adoption() {
     return 1
   fi
 
+# real-config-exempt: HOME 指向一次性测试家目录（TEMP_ROOT 下），碰不到真实配置目录
   output=$(HOME="$adoption_home" \
     SHELL=/bin/zsh \
     PATH="/usr/bin:/bin:/usr/sbin:/sbin" \
@@ -976,6 +981,7 @@ test_macos_installer_symlink_adoption() {
   printf '%s' "$output" | grep -F '"statusCode":"ready"' >/dev/null
   test "$(readlink "$adoption_launcher")" = "$packaged_launcher"
 
+# real-config-exempt: HOME 指向一次性测试家目录（TEMP_ROOT 下），碰不到真实配置目录
   output=$(HOME="$adoption_home" \
     SHELL=/bin/zsh \
     POLO_AI_TERMINAL_HOME="$adoption_home" \
@@ -993,6 +999,7 @@ test_macos_settings_integration() {
   local integration_output
   mkdir -p "$integration_home"
 
+# real-config-exempt: HOME 指向一次性测试家目录（TEMP_ROOT 下），碰不到真实配置目录
   integration_output=$(HOME="$integration_home" SHELL=/bin/zsh \
     PATH="/usr/bin:/bin:/usr/sbin:/sbin" \
     POLO_AI_TERMINAL_HOME="$integration_home" \
@@ -1005,6 +1012,7 @@ test_macos_settings_integration() {
   test "$(readlink "$launcher")" = \
     "$installed_app/Contents/Resources/app/resources/bin/polo"
 
+# real-config-exempt: HOME 指向一次性测试家目录（TEMP_ROOT 下），碰不到真实配置目录
   integration_output=$(HOME="$integration_home" SHELL=/bin/zsh \
     PATH="/usr/bin:/bin:/usr/sbin:/sbin" \
     POLO_AI_TERMINAL_HOME="$integration_home" \
@@ -1078,6 +1086,7 @@ run_macos_full_e2e() {
     # unexpected user state.
     test -L "$launcher"
   fi
+# real-config-exempt: HOME 指向一次性测试家目录（TEMP_ROOT 下），碰不到真实配置目录
   HOME="$test_home" SHELL=/bin/zsh \
     POLO_AI_INSTALL_ARTIFACT="$current_install" \
     POLO_AI_INSTALL_DIR="$install_root" \
@@ -1149,6 +1158,7 @@ test_linux_command_conflict() {
   printf '#!/bin/sh\necho user-owned\n' > "$conflict_launcher"
   chmod +x "$conflict_launcher"
 
+# real-config-exempt: HOME 指向一次性测试家目录（TEMP_ROOT 下），碰不到真实配置目录
   if HOME="$conflict_home" SHELL=/bin/bash \
     PATH="$installer_shim:$conflict_home/.local/bin:/usr/bin:/bin" \
     POLO_AI_INSTALL_ARTIFACT="$conflict_artifact" \
@@ -1193,12 +1203,13 @@ run_linux_full_e2e() {
     test -L "$launcher"
     test -x "$test_home/.local/bin/polo-ai"
   fi
+# real-config-exempt: HOME 指向一次性测试家目录（TEMP_ROOT 下），碰不到真实配置目录
   HOME="$test_home" SHELL=/bin/bash \
     PATH="$installer_shim:/usr/bin:/bin:/usr/sbin:/sbin" \
     POLO_AI_INSTALL_ARTIFACT="$current_install" \
     bash "$INSTALL_SCRIPT"
   local current_version
-  current_version=$(HOME="$test_home" "$launcher" --version)
+  current_version=$(HOME="$test_home" "$launcher" --version)  # real-config-exempt: HOME 指向一次性测试家目录（TEMP_ROOT 下），碰不到真实配置目录
   if [ "$MODE" = "full" ]; then
     assert_versions_differ "$previous_version" "$current_version"
   fi
@@ -1215,7 +1226,7 @@ run_linux_full_e2e() {
     "POLO_AI_RUNTIME_DISCOVERY_FILE='$runtime_file' polo sessions >/dev/null"
   stop_discovered_app "$runtime_file"
 
-  HOME="$test_home" SHELL=/bin/bash bash "$UNINSTALL_SCRIPT"
+  HOME="$test_home" SHELL=/bin/bash bash "$UNINSTALL_SCRIPT"  # real-config-exempt: HOME 指向一次性测试家目录（TEMP_ROOT 下），碰不到真实配置目录
   if [ -e "$launcher" ] || [ -e "$installed_app" ] \
     || [ -e "$test_home/.polo-ai/terminal-integration-linux.state" ] \
     || grep -R -F '# >>> Polo CLI >>>' \

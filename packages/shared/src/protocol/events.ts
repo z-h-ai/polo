@@ -34,6 +34,19 @@ import type { ProjectSkillDraftProposedEvent } from './project-skills'
 import type { ProjectPromptDraftProposedEvent } from './project-prompts'
 import type { PcUploadProgressEvent } from './project-context'
 
+/**
+ * POO-576/579 (review 2): payload of the `workspaces:recoveryTake` PULL —
+ * WHY the workspace config needed recovering. `recovered_backup` = restored
+ * from the config backup, `claimed_anchors` = rebuilt from the claimed
+ * workspace anchors, `claimed_unique` = rebuilt from the single unambiguous
+ * claim, `created` = nothing recoverable, a fresh workspace was created.
+ * The main process parks this until a renderer takes it (one-shot); a
+ * renderer that finds nothing pending receives null.
+ */
+export interface WorkspacesRecoveryNotice {
+  source: 'recovered_backup' | 'claimed_anchors' | 'claimed_unique' | 'created'
+}
+
 export interface BroadcastEventMap {
   // Session events (workspace-scoped via broadcastToWorkspace)
   [RPC_CHANNELS.sessions.EVENT]: [event: SessionEvent]

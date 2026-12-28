@@ -29,6 +29,14 @@ class FakeWindow extends EventEmitter {
   visible = false
   focused = false
   loading = false
+  minimized = false
+  moveTopCalls = 0
+  /** Every instance ever created (tests grab the connector auth windows). */
+  static readonly created: FakeWindow[] = []
+  constructor() {
+    super()
+    FakeWindow.created.push(this)
+  }
   setTitle() {}
   loadFile() { return Promise.resolve() }
   loadURL() { return Promise.resolve() }
@@ -36,7 +44,11 @@ class FakeWindow extends EventEmitter {
   isVisible() { return this.visible }
   isFocused() { return this.focused }
   show() { this.visible = true }
+  hide() { this.visible = false }
   focus() { this.focused = true }
+  isMinimized() { return this.minimized }
+  restore() { this.minimized = false }
+  moveTop() { this.moveTopCalls += 1 }
   getBounds() { return { x: 0, y: 0, width: 1200, height: 800 } }
   destroy() { this.destroyed = true; this.emit('closed') }
 }
@@ -143,5 +155,164 @@ describe('POO-265 U6: aux windows are not main windows (decision G)', () => {
     expect(states[0]!.workspaceId).toBe('ws-a')
     // And it is the main window's bounds, not the carrier's.
     expect(states[0]!.bounds).toEqual(main.getBounds())
+  })
+})
+
+// ---------------------------------------------------------------------------
+// POO-577 U4 — the connector authorization windows: first-show fronting, the
+// close guard (hide now, the connect flow owns the verdict), focus-without-
+// reload, and the quit-path close-all.
+// ---------------------------------------------------------------------------
+
+describe('POO-577 U4-A: connector auth windows', () => {
+  function openAuthWindow(connectorId: 'feishu' | 'dingtalk' | 'wecom' = 'feishu'): { manager: InstanceType<typeof WindowManager>; win: FakeWindow } {
+    const manager = new WindowManager()
+    manager.openConnectorAuthWindow('https://open.feishu.cn/verify?code=x', connectorId)
+    const win = FakeWindow.created[FakeWindow.created.length - 1]!
+    return { manager, win }
+  }
+
+  it('首次显示即最前：ready-to-show → show+focus+moveTop，且只此一次（无常驻置顶）', () => {
+    const { win } = openAuthWindow()
+    expect(win.visible).toBe(false)
+    win.emit('ready-to-show')
+    expect(win.visible).toBe(true)
+    expect(win.focused).toBe(true)
+    expect(win.moveTopCalls).toBe(1)
+    // `once` — a later ready-to-show does not re-front (the user's stacking wins).
+    win.emit('ready-to-show')
+    expect(win.moveTopCalls).toBe(1)
+  })
+
+  it('close guard 接管：guard 拦截 → preventDefault + 立即 hide（窗口消失、不销毁）', () => {
+    const { manager, win } = openAuthWindow()
+    let guardCalls = 0
+    manager.setConnectorAuthCloseGuard('feishu', () => {
+      guardCalls += 1
+      return true
+    })
+    let prevented = 0
+    win.emit('close', { preventDefault: () => { prevented += 1 } })
+    expect(prevented).toBe(1)
+    expect(win.visible).toBe(false)
+    expect(win.destroyed).toBe(false)
+    expect(guardCalls).toBe(1)
+    // 'blocked' 语义与 true 相同.
+    manager.setConnectorAuthCloseGuard('feishu', () => 'blocked')
+    win.emit('close', { preventDefault: () => { prevented += 1 } })
+    expect(prevented).toBe(2)
+    expect(win.destroyed).toBe(false)
+  })
+
+  it('guard 放行或不存在 → 现状行为（不拦截）；guard 抛错按放行处理', () => {
+    const { manager, win } = openAuthWindow()
+    let prevented = 0
+    const event = { preventDefault: () => { prevented += 1 } }
+    // No guard at all.
+    win.emit('close', event)
+    expect(prevented).toBe(0)
+    // Guard says pass.
+    manager.setConnectorAuthCloseGuard('feishu', () => false)
+    win.emit('close', event)
+    expect(prevented).toBe(0)
+    // A throwing guard must never trap the user's window — fail open.
+    manager.setConnectorAuthCloseGuard('feishu', () => {
+      throw new Error('guard exploded')
+    })
+    win.emit('close', event)
+    expect(prevented).toBe(0)
+  })
+
+  it('focusConnectorAuthWindow：窗口在 → restore/show/focus/moveTop + true（含被隐藏的窗）；不在 → false', () => {
+    const { manager, win } = openAuthWindow()
+    win.emit('ready-to-show')
+    win.hide()
+    expect(manager.focusConnectorAuthWindow('feishu')).toBe(true)
+    expect(win.visible).toBe(true)
+    expect(win.focused).toBe(true)
+    expect(win.moveTopCalls).toBeGreaterThanOrEqual(2)
+    // A missing (never opened) connector answers false.
+    expect(manager.focusConnectorAuthWindow('dingtalk')).toBe(false)
+    // A destroyed window answers false.
+    win.destroy()
+    expect(manager.focusConnectorAuthWindow('feishu')).toBe(false)
+  })
+
+  it('closeConnectorAuthWindow：destroy + 注销 guard（之后 close 直接放行）', () => {
+    const { manager, win } = openAuthWindow()
+    manager.setConnectorAuthCloseGuard('feishu', () => true)
+    manager.closeConnectorAuthWindow('feishu')
+    expect(win.destroyed).toBe(true)
+    // The guard died with the window — a new window closes without interception.
+    manager.openConnectorAuthWindow('https://open.feishu.cn/verify?code=y', 'feishu')
+    const win2 = FakeWindow.created[FakeWindow.created.length - 1]!
+    let prevented = 0
+    win2.emit('close', { preventDefault: () => { prevented += 1 } })
+    expect(prevented).toBe(0)
+  })
+
+  it('复审 1 可见性：open+ready-to-show → visible；hide → 不可见；无窗 → false', () => {
+    const { manager, win } = openAuthWindow()
+    expect(manager.isConnectorAuthWindowVisible('feishu')).toBe(false)
+    win.emit('ready-to-show')
+    expect(manager.isConnectorAuthWindowVisible('feishu')).toBe(true)
+    win.hide()
+    expect(manager.isConnectorAuthWindowVisible('feishu')).toBe(false)
+    expect(manager.isConnectorAuthWindowVisible('dingtalk')).toBe(false)
+    win.destroy()
+    expect(manager.isConnectorAuthWindowVisible('feishu')).toBe(false)
+  })
+
+  it('复审 2/3 token：destroy 保 guard；remove 按 token 归属；token 不匹配不清除', () => {
+    const { manager, win } = openAuthWindow()
+    const token = manager.setConnectorAuthCloseGuard('feishu', () => true)
+    manager.destroyConnectorAuthWindow('feishu')
+    expect(win.destroyed).toBe(true)
+    // The verdict teardown keeps the registration (the flow's settle path
+    // still owns the guard and disarms through the token).
+    expect(manager.hasConnectorAuthCloseGuard('feishu', token)).toBe(true)
+    // A foreign token (a residual session's late disarm) clears nothing.
+    expect(manager.removeConnectorAuthCloseGuard('feishu', { other: true })).toBe(false)
+    expect(manager.hasConnectorAuthCloseGuard('feishu', token)).toBe(true)
+    // The owner's disarm works.
+    expect(manager.removeConnectorAuthCloseGuard('feishu', token)).toBe(true)
+    expect(manager.hasConnectorAuthCloseGuard('feishu', token)).toBe(false)
+    // A stale double-disarm is a no-op.
+    expect(manager.removeConnectorAuthCloseGuard('feishu', token)).toBe(false)
+  })
+
+  it('二轮 4⑥：guard 隐藏后的 ready-to-show 不复活窗口；显式 focus/重开才显示', () => {
+    const { manager, win } = openAuthWindow()
+    // The page self-closed BEFORE its first paint — the guard intercepts.
+    manager.setConnectorAuthCloseGuard('feishu', () => true)
+    win.emit('close', { preventDefault: () => {} })
+    expect(manager.isConnectorAuthWindowVisible('feishu')).toBe(false)
+    // The page finishes loading now: the pending ready-to-show must NOT
+    // resurrect the hidden window (the verdict owns the visibility).
+    win.emit('ready-to-show')
+    expect(win.visible).toBe(false)
+    // A deliberate show (the reopen click / the driver's page re-issue)
+    // clears the mark and brings it back.
+    manager.openConnectorAuthWindow('https://open.feishu.cn/verify?code=reissue', 'feishu')
+    expect(win.visible).toBe(true)
+    // And focus works the same way after another guard hide.
+    manager.setConnectorAuthCloseGuard('feishu', () => true)
+    win.emit('close', { preventDefault: () => {} })
+    win.emit('ready-to-show')
+    expect(win.visible).toBe(false)
+    expect(manager.focusConnectorAuthWindow('feishu')).toBe(true)
+    expect(win.visible).toBe(true)
+  })
+
+  it('closeAllConnectorAuthWindows：遍历 destroy，被 guard 接管的窗口也直接关（退出路径）', () => {
+    const { manager, win } = openAuthWindow('feishu')
+    manager.openConnectorAuthWindow('https://login.dingtalk.com/device?code=x', 'dingtalk')
+    const dingtalkWin = FakeWindow.created[FakeWindow.created.length - 1]!
+    manager.setConnectorAuthCloseGuard('dingtalk', () => true)
+    manager.closeAllConnectorAuthWindows()
+    expect(win.destroyed).toBe(true)
+    expect(dingtalkWin.destroyed).toBe(true)
+    expect(manager.focusConnectorAuthWindow('feishu')).toBe(false)
+    expect(manager.focusConnectorAuthWindow('dingtalk')).toBe(false)
   })
 })

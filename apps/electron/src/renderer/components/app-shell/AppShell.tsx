@@ -185,6 +185,9 @@ import { requestNewMainWindow } from "@/lib/new-window-request"
 import { useAssistantViewActions } from '@/hooks/useAssistantViewActions'
 import { useDefaultProjectEntry } from '@/hooks/useDefaultProjectEntry'
 import { useProjectTabSidebarCollapse } from '@/hooks/useProjectTabSidebarCollapse'
+// POO-579 U2 (WSID-05): one「工作区已重置」toast per window when startup
+// recovery had to create a fresh identity despite recoverable data.
+import { useWorkspaceRecoveryNotice } from '@/hooks/useWorkspaceRecoveryNotice'
 import {
   useNavigation,
   useNavigationState,
@@ -764,6 +767,8 @@ function AppShellContent({
   // `setAppState('ready')` (shell-internal switches never pass it) and never
   // inside the switch transaction (Plan P5).
   useDefaultProjectEntry()
+  // POO-579 U2 (WSID-05): surface the workspace-reset notice once per window.
+  useWorkspaceRecoveryNotice()
   const committedSpaceKind = useAtomValue(committedSpaceKindAtom)
   const isProjectTab = isProjectTabLayout(committedSpaceKind, shellActiveTab)
   const activeProjectTabId = shellActiveTab.project?.projectId ?? null

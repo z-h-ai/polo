@@ -249,6 +249,16 @@ export class DingtalkConnectorDriver {
   }
 
   /**
+   * POO-577 U4-B: the session's OWN authorization signal for the close-guard
+   * verdict — set by the status poll the moment it confirmed the grant.
+   * False when no session is live.
+   */
+  isSessionAuthorized(accountId: string, productSpaceId: string): boolean {
+    const key = connectorInstanceKey(accountId, productSpaceId, 'dingtalk')
+    return this.activeSessions.get(key)?.authorized ?? false
+  }
+
+  /**
    * The authorization page URL the live session last opened (null when no
    * live session or nothing admitted yet) — re-opened on a second connect
    * click instead of CONNECT_SESSION_EXISTS (the Feishu-driver discipline).
@@ -471,6 +481,9 @@ export class DingtalkConnectorDriver {
       const authorized = await this.pollAuthorizedSafe(session, accountId, productSpaceId)
       if (session.finished) break
       if (authorized) {
+        // POO-577 U4-B: the flow's own authorization signal for the
+        // close-guard verdict (sticky; also fine to set this late).
+        session.noteAuthorized()
         session.finish({ outcome: 'connected', durationMs: (this.options.now?.() ?? Date.now()) - startedAt })
         break
       }
@@ -598,6 +611,20 @@ class DingtalkConnectSessionImpl {
   /** True once the「待管理员审批」state has been seen on the CLI stream. */
   get adminPendingSeen(): boolean {
     return this._adminPendingSeen
+  }
+
+  /**
+   * POO-577 U4-B: the flow's OWN authorization signal for the close-guard
+   * verdict (sticky — set by the status poll; NO independent probe).
+   */
+  private _authorized = false
+
+  get authorized(): boolean {
+    return this._authorized
+  }
+
+  noteAuthorized(): void {
+    this._authorized = true
   }
 
   markAdminPending(hooks: DingtalkConnectHooks): void {

@@ -367,8 +367,15 @@ describe("Electron release workflow boundaries", () => {
   });
 
   it("builds and verifies both native macOS manual installers", () => {
-    expect(reusable).toContain("runner: macos-15-intel");
+    // 2026-12-28 (v0.115.0): x64 mac cross-builds on the arm runner — the
+    // Intel runner pool kept cancelling the job at queue time. Both DMG
+    // installers still build; the upgrade-chain check and the full
+    // (predecessor-fixture) validation are deferred until the Intel pool
+    // recovers (see the matrix comment in the workflow).
+    expect(reusable).not.toContain("runner: macos-15-intel");
     expect(reusable).toContain("runner: macos-15");
+    expect(reusable).toContain("upgrade_chain_check: false");
+    expect(reusable).toContain("validation_mode: smoke");
     expect(reusable).toContain("arch: x64");
     expect(reusable).toContain("arch: arm64");
     expect(reusable).toContain("manual_installer: Polo-AI-x64.dmg");

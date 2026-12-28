@@ -30,11 +30,11 @@ import {
   type StoredCredential,
 } from '@polo-ai/shared/credentials'
 import { RootedSessionStorage, type SessionHeader } from '@polo-ai/shared/sessions'
-import { decodePermissionState } from '@polo-ai/shared/sessions/permission-state-codec'
 // POO-565 U7 (Q21): the plan-mode refusal on a Claude backend surfaces as a localized UsageError.
 import { i18n } from '@polo-ai/shared/i18n'
 // POO-565 review P1-4: the create gate keys on the DECODED plan state (the
 // user's intent), not on the subcommand — run --mode safe errors like exec.
+import { decodePermissionState } from '@polo-ai/shared/sessions/permission-state-codec'
 import { CliRpcClient } from './client.ts'
 import {
   acquireCliThreadLease,

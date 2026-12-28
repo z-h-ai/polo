@@ -303,6 +303,7 @@ const electronApiExplicit: Record<string, unknown> = {
   onNotificationNudge: (_cb: unknown) => () => {},
   getTheme: async () => 'light',
   getWorkspaces: async () => [{ id: 'ws-auth-unit', name: 'Unit workspace', rootPath: '/unit-read-only' }],
+  takeWorkspacesRecoveryNotice: async () => null,
   productSpaceGetCatalog: async () => ({
     success: false as const,
     errorCode: 'request_failed',

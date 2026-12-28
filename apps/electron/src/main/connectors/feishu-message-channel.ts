@@ -46,6 +46,13 @@ export interface FeishuChannelContext {
   home: string
   /** The spawn env (instanceCliEnv(home)). */
   env: NodeJS.ProcessEnv
+  /**
+   * POO-576 review: lazily (RE)resolved spawn env — called immediately before
+   * EVERY consumer spawn (event consume, restart, event stop) so a deleted
+   * temp entry is rebuilt (ensureLarkCliHome) instead of spawning against a
+   * dangling HOME. Absent → `env` is used as-is (legacy contexts).
+   */
+  ensureEnv?: () => NodeJS.ProcessEnv
 }
 
 /** Logger surface the channel needs (structurally MessagingLogger-compatible). */
@@ -80,12 +87,22 @@ const MISSING_PERMISSION_RE = /permission|denied|forbidden|scope|authoriz|grant|
 
 /**
  * Classify one `--dry-run` preflight result. `ok` is the process verdict;
- * the output decides the missing-permission branch (its whitelisted link is
- * lifted tolerantly and gated by the same authorization-domain whitelist as
- * the pairing pages — a foreign URL never drives the browser).
+ * POO-576 复审 (P1): NETWORK signatures win BEFORE the permission shapes —
+ * MISSING_PERMISSION_RE matches whole-output text, so an offline machine's
+ * dry run ("check permission failed: i/o timeout") would misclassify as
+ * missing_permission, and the boot-restore path would IRREVERSIBLY delete a
+ * row for what is a transient network failure. Network-flavored output →
+ * 'other' (the restore path treats 'other' as "start the channel" — the
+ * keep-row rules take over). The output then decides the missing-permission
+ * branch (its whitelisted link is lifted tolerantly and gated by the same
+ * authorization-domain whitelist as the pairing pages — a foreign URL never
+ * drives the browser).
  */
 export function classifyPreflight(ok: boolean, output: string): PreflightVerdict {
   if (ok && !/"ok"\s*:\s*false/.test(output)) return { kind: 'ok' }
+  if (NETWORK_EXIT_TAIL_RE.test(output)) {
+    return { kind: 'other', message: output.trim().slice(0, 400) || 'network-flavored dry-run failure' }
+  }
   const url = extractChannelUrl(output)
   if (MISSING_PERMISSION_RE.test(output)) {
     return { kind: 'missing_permission', url }
@@ -232,8 +249,14 @@ function extractEventTimestamp(event: Record<string, unknown>): number {
 // Consumer lifecycle
 // ---------------------------------------------------------------------------
 
-/** How the consumer's child exited (classified from its final output). */
-export type ConsumerExitKind = 'revoked' | 'transient'
+/**
+ * How the consumer's child exited (classified from its final output).
+ * POO-576 U3 adds 'permanent': the official tool itself is broken on this
+ * machine (the event bus daemon could not start — the too-long HOME socket
+ * family) — retrying with backoff can never succeed, so a permanent exit
+ * does NOT schedule a restart.
+ */
+export type ConsumerExitKind = 'revoked' | 'transient' | 'permanent'
 
 export interface FeishuMessageConsumerOptions {
   ctx: FeishuChannelContext
@@ -241,7 +264,7 @@ export interface FeishuMessageConsumerOptions {
   onEvent: (event: FeishuInboundEvent) => void
   /** Channel health transitions (transient-exit backoff windows). */
   onState?: (state: 'ready' | 'unavailable') => void
-  /** Terminal exit (revoked = auth-shaped: the grant was pulled). */
+  /** Terminal exit (revoked = auth-shaped; permanent = the tool cannot start). */
   onExit?: (kind: ConsumerExitKind) => void
   /**
    * N2（修复轮 2）: the CLI's documented readiness line on stderr
@@ -268,8 +291,12 @@ export class FeishuMessageConsumer {
   private outputTail = ''
   private stopping = false
   private exitKind: ConsumerExitKind | null = null
+  /** The most recent classified exit (POO-576 U3: the driver/watch read it). */
+  private lastExitInfo: { kind: ConsumerExitKind; exitCode: number | null; tail: string } | null = null
   private restartTimer: ReturnType<typeof setTimeout> | null = null
   private restartRound = 0
+  /** POO-576 review: monotonic exit counter — lets a watcher tell WHICH exit it already handled. */
+  private exitSeqCounter = 0
 
   constructor(options: FeishuMessageConsumerOptions) {
     this.opts = options
@@ -281,13 +308,58 @@ export class FeishuMessageConsumer {
     return this.exitKind === 'revoked'
   }
 
+  /**
+   * POO-576 U3: the most recent classified exit (kind + code + the output
+   * tail it was classified from). Null while the current process has never
+   * exited. The driver's readiness loop and the orchestrator's boot-restore
+   * watch use it for the permanent / consecutive-exit verdicts.
+   */
+  get lastExit(): { kind: ConsumerExitKind; exitCode: number | null; tail: string } | null {
+    return this.lastExitInfo
+  }
+
+  /**
+   * POO-576 review: the sequence number of `lastExit` — bumped on every
+   * classified exit. A watcher that acted on exit N compares against this to
+   * recognize a NEW exit (the restore watch's restart-once-per-permanent rule).
+   */
+  get lastExitSeq(): number {
+    return this.exitSeqCounter
+  }
+
+  /**
+   * POO-576 review (P1): whether a restart is already SCHEDULED (backoff
+   * window). The boot-restore watch's deadline verdict must NOT reset a row
+   * whose consumer is dead-but-about-to-restart — a backoff window at the
+   * 30s mark is normal operation, not a broken channel.
+   */
+  get restartPending(): boolean {
+    return this.restartTimer !== null
+  }
+
+  /**
+   * POO-576 U3: whether a consumer process is currently alive (false during
+   * restart backoff windows — the restore watch's「进程已死」verdict).
+   */
+  get running(): boolean {
+    return this.child !== null
+  }
+
+  /**
+   * POO-576 review: the spawn env for THIS spawn — ensureEnv (rebuild a
+   * cleaned entry) wins over the construction-time snapshot.
+   */
+  private spawnEnv(): NodeJS.ProcessEnv {
+    return this.opts.ctx.ensureEnv?.() ?? this.opts.ctx.env
+  }
+
   /** Spawn the long-poll consumer. stdin STAYS OPEN for the whole life. */
   start(): void {
     if (this.child || this.stopping) return
     let child: ChildProcess
     try {
       child = spawn(this.opts.ctx.cliPath, ['event', 'consume', 'im.message.receive_v1', '--as', 'bot'], {
-        env: this.opts.ctx.env,
+        env: this.spawnEnv(),
         // Plan §1.4 易错清单: ['ignore','pipe','pipe'] would EOF the CLI's
         // stdin immediately and kill the consumer — stdin is a pipe and is
         // NEVER ended until stop().
@@ -363,8 +435,11 @@ export class FeishuMessageConsumer {
       this.child = null
       if (this.stopping) return
       // N3（修复轮 2）: the exit CODE rides the classification (3 = the
-      // CLI's auth contract).
+      // CLI's auth contract); POO-576 U3 adds the permanent shape (the
+      // event bus daemon cannot start on this machine).
       const kind = classifyConsumerExit(this.outputTail, code)
+      this.exitSeqCounter += 1
+      this.lastExitInfo = { kind, exitCode: code ?? null, tail: this.outputTail }
       this.log.warn('feishu message consumer exited', {
         event: 'feishu_consumer_exited',
         code,
@@ -373,6 +448,12 @@ export class FeishuMessageConsumer {
       if (kind === 'revoked') {
         this.exitKind = 'revoked'
         this.opts.onExit?.('revoked')
+        return
+      }
+      if (kind === 'permanent') {
+        // POO-576 U3: a broken tool never becomes ready by retrying — no
+        // restart, the caller decides (fast connect failure / boot reset).
+        this.opts.onExit?.('permanent')
         return
       }
       this.opts.onState?.('unavailable')
@@ -384,8 +465,13 @@ export class FeishuMessageConsumer {
    * Stop the consumer AND the event bus daemon: close stdin first (the
    * CLI's documented stop signal), give it 3s, SIGKILL if it lingers, then
    * `event stop` (retry once with --force). Never throws.
+   *
+   * POO-577 U4-F: `fast` is the QUIT-path stop — stdin end, SIGTERM, 1s,
+   * SIGKILL, and the `event stop` daemon one-shots are SKIPPED (each can
+   * burn up to 15s; the official daemon self-exits ~30s after its last
+   * consumer leaves, and whatever lingers is handled by the boot sweep).
    */
-  async stop(): Promise<void> {
+  async stop(options: { fast?: boolean } = {}): Promise<void> {
     this.stopping = true
     if (this.restartTimer) {
       clearTimeout(this.restartTimer)
@@ -399,7 +485,14 @@ export class FeishuMessageConsumer {
       } catch {
         // Already gone.
       }
-      // 2) 3s grace, then SIGKILL.
+      if (options.fast) {
+        try {
+          child.kill('SIGTERM')
+        } catch {
+          // Already gone.
+        }
+      }
+      // 2) grace (fast path: 1s), then SIGKILL.
       await new Promise<void>((resolve) => {
         const timer = setTimeout(() => {
           try {
@@ -408,7 +501,7 @@ export class FeishuMessageConsumer {
             // Already gone.
           }
           resolve()
-        }, 3_000)
+        }, options.fast ? 1_000 : 3_000)
         timer.unref?.()
         child.once('exit', () => {
           clearTimeout(timer)
@@ -417,6 +510,7 @@ export class FeishuMessageConsumer {
       })
     }
     this.child = null
+    if (options.fast) return
     // 3) Stop the event bus daemon (orphan prevention). `event stop` first;
     //    a failure retries once with --force.
     const stoppedDaemon = await this.runOneShot(['event', 'stop'])
@@ -435,7 +529,7 @@ export class FeishuMessageConsumer {
       let child: ChildProcess
       try {
         child = spawn(this.opts.ctx.cliPath, args, {
-          env: this.opts.ctx.env,
+          env: this.spawnEnv(),
           stdio: ['ignore', 'pipe', 'pipe'],
         })
       } catch {
@@ -498,7 +592,27 @@ export class FeishuMessageConsumer {
 }
 
 /**
- * Exit classification (N3 修复轮 2). The REAL CLI contract:
+ * POO-576 U3: the official tool's own broken-on-this-machine signature — the
+ * event bus daemon cannot create its socket (the too-long-HOME family).
+ * Retrying with backoff cannot fix it, so it is PERMANENT.
+ */
+const PERMANENT_EXIT_TAIL_RE = /failed to start event bus daemon|bus did not become ready/i
+
+/**
+ * POO-576 review (P1): exit signatures that mean the NETWORK, not the tool —
+ * the ONE constant shared by this classifier AND the driver's readiness loop
+ * (a network-shaped exit must never feed a permanent/revoked verdict on
+ * either side).
+ */
+export const NETWORK_EXIT_TAIL_RE = /ECONNRESET|ENOTFOUND|ETIMEDOUT|EAI_AGAIN|socket hang up|fetch failed|timeout/i
+
+/**
+ * Exit classification (N3 修复轮 2 + POO-576 U3 + POO-576 review). The REAL
+ * CLI contract:
+ *   - POO-576 review: NETWORK SIGNATURES WIN — checked FIRST, before the
+ *     auth and permanent shapes. A tail that names a network failure is a
+ *     transient drop even when other markers coexist in the output; one
+ *     mis-kill used to be unrecoverable (a permanent verdict deletes rows).
  *   - EXIT CODE 3 IS THE AUTH SIGNAL — revoked outright (the envelope may
  *     even be unparseable);
  *   - otherwise a structured error envelope (ok:false) revokes ONLY when
@@ -508,15 +622,20 @@ export class FeishuMessageConsumer {
  *     per-line scan never saw a pretty envelope. NO message/hint TEXT
  *     matching: a network error whose message names `app_access_token`, or
  *     whose hint mentions `auth status`, is TRANSIENT.
+ *   - POO-576 U3: an output that names the event-bus daemon startup failure
+ *     (`failed to start event bus daemon` / `bus did not become ready`) is
+ *     PERMANENT — no restart.
  * Everything else is transient (network, crash, restart) → backoff re-pull.
  */
 export function classifyConsumerExit(outputTail: string, exitCode: number | null = null): ConsumerExitKind {
+  if (NETWORK_EXIT_TAIL_RE.test(outputTail)) return 'transient'
   if (exitCode === 3) return 'revoked'
   const envelope = parseEnvelopeLoose(outputTail)
   if (envelope?.ok === false) {
     const type = typeof envelope.error?.type === 'string' ? envelope.error.type : ''
     if (/auth|token|revok|unauthor|permission/i.test(type)) return 'revoked'
   }
+  if (PERMANENT_EXIT_TAIL_RE.test(outputTail)) return 'permanent'
   return 'transient'
 }
 
@@ -525,8 +644,10 @@ export function classifyConsumerExit(outputTail: string, exitCode: number | null
  * whole trimmed tail first, then the outermost {...} span when stderr noise
  * surrounds the envelope. Per-line parsing never sees a pretty envelope
  * (only its first line, `{`, which is not valid JSON on its own).
+ * POO-577 复审 10: exported — the driver's step-error receipt recognizer
+ * reuses it (一处事实一个识别器).
  */
-function parseEnvelopeLoose(outputTail: string): { ok?: unknown; error?: { type?: unknown } } | null {
+export function parseEnvelopeLoose(outputTail: string): { ok?: unknown; error?: { type?: unknown } } | null {
   const attempt = (text: string): { ok?: unknown; error?: { type?: unknown } } | null => {
     try {
       const parsed = JSON.parse(text) as unknown
@@ -772,10 +893,18 @@ export interface HealthProbeHandle {
  * interval is injectable for tests). `auth status --json` parsed
  * successfully AND not authorized → onRevoked() fires once and the probe
  * stops itself. Unknown shapes never fire (no false revokes).
+ * POO-576 U3: `onTick` fires on EVERY tick — the orchestrator refreshes the
+ * lark-cli home alias entry's access times with it (3-day temp cleaner).
+ * POO-576 review: `ensureCtx` runs before THIS round's probe and returns the
+ * (possibly rebuilt) ctx; `null` (or a throw) means the lark-cli home entry
+ * could not be provided — the probe SKIPS the round (never runs against a
+ * stale env) and the cadence continues.
  */
 export function startChannelHealthProbe(options: {
   ctx: FeishuChannelContext
   onRevoked: () => void
+  onTick?: () => void
+  ensureCtx?: () => FeishuChannelContext | null
   intervalMs?: number
   logger?: FeishuChannelLogger
 }): HealthProbeHandle {
@@ -786,10 +915,35 @@ export function startChannelHealthProbe(options: {
   let inFlight = false
 
   const tick = async (): Promise<void> => {
-    if (stopped || inFlight) return
+    if (stopped) return
+    // POO-576 U3: fired even when the previous probe is still in flight —
+    // the refresh is idempotent and must ride every cadence beat.
+    try {
+      options.onTick?.()
+    } catch {
+      // A broken tick callback must not kill the probe.
+    }
+    // POO-576 review: resolve THIS round's ctx — an unprovidable home entry
+    // (ensureCtx → null / threw) skips the probe; the old env never runs.
+    let probeCtx: FeishuChannelContext | null = options.ctx
+    if (options.ensureCtx) {
+      try {
+        probeCtx = options.ensureCtx()
+      } catch {
+        probeCtx = null
+      }
+    }
+    if (probeCtx === null) {
+      if (!stopped) {
+        timer = setTimeout(() => { void tick() }, intervalMs)
+        timer.unref?.()
+      }
+      return
+    }
+    if (inFlight) return
     inFlight = true
     try {
-      const verdict = await probeChannelAuthorization(options.ctx)
+      const verdict = await probeChannelAuthorization(probeCtx)
       if (verdict === 'unauthorized') {
         log.warn('feishu channel health probe: authorization gone', {
           event: 'feishu_channel_revoked_detected',

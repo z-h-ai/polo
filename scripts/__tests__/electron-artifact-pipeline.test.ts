@@ -543,8 +543,16 @@ describe('Electron final artifact validation pipeline', () => {
     expect(workflow).toContain("inputs.bootstrap && 'bootstrap' || 'full'")
     expect(workflow).toContain('POLO_AI_PREVIOUS_ARTIFACT:')
     expect(workflow).toContain('POLO_AI_PREVIOUS_INSTALL_SCRIPT:')
-    expect(workflow).toContain('runner: macos-15-intel')
+    // 2026-12-28 (v0.115.0, user decision): the Intel runner pool kept
+    // cancelling the x64 mac job at queue time, so x64 cross-builds on the
+    // arm runner this version — the upgrade-chain check and the full
+    // (predecessor-fixture) validation are deferred with it. When the Intel
+    // pool recovers, restore `runner: macos-15-intel` + `upgrade_chain_check:
+    // true` on the x64 entry and drop its `validation_mode: smoke` override.
+    expect(workflow).not.toContain('runner: macos-15-intel')
     expect(workflow).toContain('runner: macos-15')
+    expect(workflow).toContain('upgrade_chain_check: false')
+    expect(workflow).toContain('validation_mode: smoke')
     expect(workflow).toContain('runner: windows-latest')
     expect(workflow).toContain('runner: ubuntu-latest')
     const unixPreviousPreflight = read('scripts/preflight-previous-release.sh')
@@ -586,7 +594,7 @@ describe('Electron final artifact validation pipeline', () => {
     expect(workflow).toContain('manual_installer: Polo-AI-x64.exe')
     expect(workflow).toContain('updater: false')
     expect(workflow).toContain("matrix.platform == 'macos' && matrix.arch == 'arm64' && 'signing'")
-    expect(workflow).toContain("matrix.updater && (inputs.bootstrap && 'bootstrap' || 'full') || 'smoke'")
+    expect(workflow).toContain("matrix.validation_mode || ((matrix.platform == 'macos' && matrix.arch == 'arm64' && 'signing') || (matrix.updater && (inputs.bootstrap && 'bootstrap' || 'full')) || 'smoke')")
     expect(workflow).toContain('Require macOS Developer ID signing audit')
     expect(workflow).toContain('release-signing-audit-macos-${{ matrix.arch }}.jsonl')
     expect(workflow).toContain('"label":"DMG"')

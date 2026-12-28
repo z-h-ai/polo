@@ -23,6 +23,11 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   RPC_CHANNELS.workspaces.CREATE,
   RPC_CHANNELS.workspaces.CHECK_SLUG,
   RPC_CHANNELS.workspaces.UPDATE_REMOTE,
+  // POO-576/579 (review 2): the recovery-notice PULL is served by THIS
+  // device's main process (the parked notice of the local workspace config
+  // recovery) — there is no remote consumer, so it stays LOCAL_ONLY like the
+  // rest of the workspaces group.
+  RPC_CHANNELS.workspaces.RECOVERY_TAKE,
 
   // window — Electron window management
   RPC_CHANNELS.window.GET_WORKSPACE,

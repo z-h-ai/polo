@@ -10,21 +10,42 @@
  */
 
 import { describe, expect, test } from 'bun:test'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import {
+
+// ---------------------------------------------------------------------------
+// POO-576 U3: pin a DEEP config dir BEFORE the driver module initializes its
+// FEISHU_HOME_ROOT const (the imports below are dynamic on purpose). The
+// FROOT tests need an instance home that cannot fit a 104-byte socket path —
+// the same discipline as the *.isolated.ts lane (env pinned before import),
+// applied inside this file. This also keeps every driver test off the real
+// ~/.polo-ai.
+// ---------------------------------------------------------------------------
+const DEEP_CONFIG_DIR = mkdtempSync(join(tmpdir(), 'poo576-deep-config-'))
+process.env.POLO_AI_CONFIG_DIR = join(DEEP_CONFIG_DIR, 'f'.repeat(60))
+
+const {
   AUTH_POLL_INTERVAL_MS,
   FeishuConnectorDriver,
+  classifyFeishuStepError,
   extractVerificationUrl,
   feishuHomeDirName,
+  feishuStepClassToDetail,
   isAllowedFeishuAuthUrl,
   isFeishuEnvelopeOk,
   parseAuthStatusAuthorized,
+  parseAuthStatusOwner,
   parseFetchEnvelope,
   parseSearchEnvelope,
   testInjectedLarkCliPath,
-} from '../connectors/feishu-driver'
+} = await import('../connectors/feishu-driver')
+const { setLarkCliTmpRootForTests } = await import('../connectors/lark-cli-home')
+
+// The dynamic import binds the class VALUE — type positions go through this
+// alias (the ~20 `FeishuSessionHandle` below).
+type FeishuDriverInstance = InstanceType<typeof FeishuConnectorDriver>
+type FeishuSessionHandle = ReturnType<FeishuDriverInstance['startConnect']>
 
 function makeTempRoot(): string {
   return mkdtempSync(join(tmpdir(), 'poo486-feishu-driver-test-'))
@@ -179,7 +200,7 @@ describe('FeishuConnectorDriver flows (fake CLI doubles)', () => {
     const root = makeTempRoot()
     // Insurance against a hung flow: a timed-out test must not leave its
     // poll loop orphaned (it would slow every later test in this file).
-    let session: ReturnType<FeishuConnectorDriver['startConnect']> | null = null
+    let session: FeishuSessionHandle | null = null
     try {
       // POO-486 three-stage semantics: the probe sees not_configured → the
       // driver runs `config init --new` (page-1 URL, exit 0 = app created) →
@@ -271,7 +292,7 @@ fi
   // poll only flips connected on the REAL envelope shape (identities.user).
   test('两段式自动链接: init exit 0 后自动发起 auth login，两个 URL 都经钩子打开，真实信封 user ready 判连接', async () => {
     const root = makeTempRoot()
-    let session: ReturnType<FeishuConnectorDriver['startConnect']> | null = null
+    let session: FeishuSessionHandle | null = null
     try {
       const cliPath = writeFakeCli(root, `#!/bin/sh
 echo "called: $1 $2 $3" >> "$CALL_LOG"
@@ -343,7 +364,7 @@ esac
   // tolerance, and the connected verdict from the real envelope.
   test('真实 CLI 形状: URL 在 stderr（两段都是）、probe exit 3 not_configured、stderr 尾巴不进白名单不开浏览器', async () => {
     const root = makeTempRoot()
-    let session: ReturnType<FeishuConnectorDriver['startConnect']> | null = null
+    let session: FeishuSessionHandle | null = null
     try {
       const cliPath = writeFakeCli(root, `#!/bin/sh
 case "$1 $2 $3" in
@@ -402,7 +423,7 @@ esac
   // auth login chains anyway; only a still-unconfigured home is a failure.
   test('init 非零退出但应用已建成：按状态链接 auth login 而不是失败', async () => {
     const root = makeTempRoot()
-    let session: ReturnType<FeishuConnectorDriver['startConnect']> | null = null
+    let session: FeishuSessionHandle | null = null
     try {
       const cliPath = writeFakeCli(root, `#!/bin/sh
 case "$1 $2 $3" in
@@ -461,7 +482,7 @@ esac
   // poll-only driver never flips green. This test pins the full contract.
   test('真实两段式: L1 出码即退 → L2 --device-code 换取身份 → 轮询判连接', async () => {
     const root = makeTempRoot()
-    let session: ReturnType<FeishuConnectorDriver['startConnect']> | null = null
+    let session: FeishuSessionHandle | null = null
     try {
       const cliPath = writeFakeCli(root, `#!/bin/sh
 echo "called: $1 $2 $3 $4 $5" >> "$CALL_LOG"
@@ -547,17 +568,91 @@ sleep 30
     }
   })
 
-  test('CLI exiting before authorization reports cli_exit failure', async () => {
+  // POO-577 U4-E（错误分类表·无法判定）: a non-zero exit with NO recognizable
+  // receipt no longer fails on the spot (the old 4-round cap is gone) — it
+  // retries with backoff and fails after 5 CONSECUTIVE unclassified rounds
+  // with the tool bucket.
+  test('无法判定（非零退出无可识别回执）：退避重试，连续 5 轮后 failed cli_error detail tool_error', async () => {
     const root = makeTempRoot()
+    let session: FeishuSessionHandle | null = null
+    try {
+      // 复审 7: exit 3 is the tool's explicit login refusal (not_confirmed,
+      // see the dedicated case below) — this unclassifiable case uses exit 7.
+      const cliPath = writeFakeCli(root, `#!/bin/sh
+echo '{"verification_url":"https://open.feishu.cn/verify?code=retry-x"}'
+exit 7
+`)
+      const driver = new FeishuConnectorDriver({ resourcesBase: root, cliPathOverride: cliPath, retryBackoffInitialMs: 10 })
+      const urls: string[] = []
+      session = driver.startConnect('acc-4', 'space-4', { onVerificationUrl: (url) => urls.push(url) })
+      const outcome = await session.done
+      expect(outcome).toMatchObject({ outcome: 'failed', reason: 'cli_error', detail: 'tool_error' })
+      // Each round re-issued its own page before giving up (1 + 4 retries).
+      expect(urls.length).toBeGreaterThanOrEqual(5)
+    } finally {
+      session?.cancel()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test('复审 7：L1 exit 3 = 工具明确拒绝 → 立即 failed cli_error detail not_confirmed（不重发）', async () => {
+    const root = makeTempRoot()
+    let session: FeishuSessionHandle | null = null
     try {
       const cliPath = writeFakeCli(root, `#!/bin/sh
-echo '{"verification_url":"https://x/v"}'
+echo '{"verification_url":"https://open.feishu.cn/verify?code=refused"}'
 exit 3
 `)
-      const driver = new FeishuConnectorDriver({ resourcesBase: root, cliPathOverride: cliPath })
-      const outcome = await driver.startConnect('acc-4', 'space-4').done
-      expect(outcome).toMatchObject({ outcome: 'failed', reason: 'cli_exit' })
+      const driver = new FeishuConnectorDriver({ resourcesBase: root, cliPathOverride: cliPath, retryBackoffInitialMs: 10 })
+      const startedAt = Date.now()
+      session = driver.startConnect('acc-u4-exit3', 'space-u4')
+      const outcome = await session.done
+      expect(outcome).toMatchObject({ outcome: 'failed', reason: 'cli_error', detail: 'not_confirmed' })
+      if (outcome.outcome === 'failed') expect(outcome.message).toContain('exited 3')
+      // 立即失败: no re-issue ladder before the verdict.
+      expect(Date.now() - startedAt).toBeLessThan(5_000)
     } finally {
+      session?.cancel()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test('二轮 1：建应用阶段网络退出 → 立即 failed cli_exit detail network（撤回重试，建应用只跑一次）', async () => {
+    const root = makeTempRoot()
+    let session: FeishuSessionHandle | null = null
+    try {
+      const callLog = join(root, 'init-calls.log')
+      process.env.FAKE_CALL_LOG = callLog
+      const cliPath = writeFakeCli(root, `#!/bin/sh
+echo "called: $1 $2 $3" >> "$FAKE_CALL_LOG"
+case "$1 $2 $3" in
+  "config init --new")
+    echo '{"verification_url":"https://open.feishu.cn/verify?code=net-init"}'
+    touch "$FAKE_INIT_FILE"
+    echo 'fetch app_access_token failed: dial tcp: i/o timeout' >&2
+    exit 2
+    ;;
+  "auth status --json")
+    if [ ! -f "$FAKE_INIT_FILE" ]; then
+      echo '{"error":{"type":"config","subtype":"not_configured"}}'
+    else
+      echo '{"identities":{"user":{"status":"missing","available":false}}}'
+    fi
+    ;;
+esac
+`)
+      process.env.FAKE_INIT_FILE = join(root, 'init-done')
+      const driver = new FeishuConnectorDriver({ resourcesBase: root, cliPathOverride: cliPath })
+      session = driver.startConnect('acc-u4-netinit', 'space-u4')
+      const outcome = await session.done
+      expect(outcome).toMatchObject({ outcome: 'failed', reason: 'cli_exit', detail: 'network' })
+      // The retry variant is WITHDRAWN: the create stage ran exactly once.
+      const initCalls = readFileSync(callLog, 'utf-8').split('\n').filter(l => l.includes('config init')).length
+      expect(initCalls).toBe(1)
+    } finally {
+      session?.cancel()
+      delete process.env.FAKE_CALL_LOG
+      delete process.env.FAKE_INIT_FILE
       rmSync(root, { recursive: true, force: true })
     }
   })
@@ -660,7 +755,7 @@ exit 1
 
   test('removeInstanceHome clears the isolated config directory', async () => {
     const root = makeTempRoot()
-    let session: ReturnType<FeishuConnectorDriver['startConnect']> | null = null
+    let session: FeishuSessionHandle | null = null
     try {
       // The probe must answer not_configured so the flow enters the init
       // stage; the long-blocking `config init --new` mirrors the real CLI's
@@ -772,7 +867,7 @@ describe('feishuHomeDirName', () => {
 // health / sendBotText / the connect flow's message stage)
 // ===========================================================================
 
-import {
+const {
   FeishuMessageConsumer,
   classifyConsumerExit,
   classifyPreflight,
@@ -780,10 +875,7 @@ import {
   parseEventStatusConsumers,
   sendBotText,
   startChannelHealthProbe,
-} from '../connectors/feishu-message-channel'
-import {
-  parseAuthStatusOwner,
-} from '../connectors/feishu-driver'
+} = await import('../connectors/feishu-message-channel')
 
 /**
  * Poll until `check()` passes (POO-513 U5 tests run on a LOADED machine —
@@ -865,6 +957,20 @@ describe('classifyPreflight (dry-run 三态分类)', () => {
     const verdict = classifyPreflight(false, 'segmentation fault (core dumped)')
     expect(verdict.kind).toBe('other')
     if (verdict.kind === 'other') expect(verdict.message).toContain('segmentation fault')
+  })
+
+  test('POO-576 复审: 网络特征优先——输出含网络词+permission 词 → other（不再误判 missing_permission 删行）', () => {
+    // The offline-boot repro: the dry run names a permission check but the
+    // real cause is the network. A missing_permission verdict here would
+    // make the boot-restore path IRREVERSIBLY delete a connected row.
+    const netPerm = 'check permission failed: dial tcp: i/o timeout'
+    expect(classifyPreflight(false, netPerm)).toEqual({
+      kind: 'other',
+      message: netPerm,
+    })
+    expect(classifyPreflight(false, 'permission denied while fetching app token: ECONNRESET').kind).toBe('other')
+    // Without a network marker the permission branch still wins.
+    expect(classifyPreflight(false, 'check permission failed').kind).toBe('missing_permission')
   })
 })
 
@@ -967,6 +1073,21 @@ describe('parseEventStatusConsumers / classifyConsumerExit', () => {
     // The consumer's tail never contains normal stdout event lines, so a
     // user text mentioning auth words cannot classify.
     expect(classifyConsumerExit('consume: connection reset by peer')).toBe('transient')
+  })
+
+  test('POO-576 审查: 网络特征优先——tail 同时含网络特征与 bus daemon 报错 → transient（不误判 permanent）', () => {
+    // The reviewer's ordering case: the tool's bus-daemon signature AND a
+    // network failure marker in the SAME tail. The network signature wins —
+    // a permanent verdict used to be unrecoverable (row deletion), so one
+    // flaky network drop must never classify as permanent.
+    const combined = 'failed to start event bus daemon: bus did not become ready within 3s (dial tcp: read ECONNRESET)'
+    expect(classifyConsumerExit(combined, 5)).toBe('transient')
+    // The same ordering for the auth shapes: network wording beats exit 3
+    // and the auth envelope too.
+    expect(classifyConsumerExit('{"ok":false,"error":{"type":"auth","message":"token expired"}}\nfetch failed: ETIMEDOUT', 3)).toBe('transient')
+    // WITHOUT a network marker the classifications are unchanged.
+    expect(classifyConsumerExit('failed to start event bus daemon: bus did not become ready within 3s', 5)).toBe('permanent')
+    expect(classifyConsumerExit('{"ok":false,"error":{"type":"auth","message":"token expired"}}', 3)).toBe('revoked')
   })
 })
 
@@ -1081,6 +1202,47 @@ exit 9
       rmSync(root, { recursive: true, force: true })
     }
   })
+
+  test('POO-576 复审: ensureCtx 返回 null → 该拍探测跳过（零 CLI 调用）；恢复提供 ctx 后探测照常触发', async () => {
+    const root = makeTempRoot()
+    let revoked = 0
+    try {
+      const probeLog = join(root, 'probe-calls.log')
+      process.env.FAKE_PROBE_LOG = probeLog
+      const cliPath = writeFakeCli(root, `#!/bin/sh
+if [ "$1 $2" = "auth status" ]; then
+  echo probe >> "$FAKE_PROBE_LOG"
+  echo '{"identities":{"user":{"status":"missing","available":false}}}'
+  exit 0
+fi
+exit 1
+`)
+      const ctx = { cliPath, home: root, env: { ...process.env } }
+      let provideCtx = false
+      const probeCalls = (): number =>
+        existsSync(probeLog) ? readFileSync(probeLog, 'utf-8').trim().split('\n').filter(Boolean).length : 0
+      const handle = startChannelHealthProbe({
+        ctx,
+        onRevoked: () => { revoked += 1 },
+        ensureCtx: () => (provideCtx ? ctx : null),
+        intervalMs: 40,
+      })
+      // Several ticks with ensureCtx → null: the probe NEVER runs (no CLI
+      // process against the ctx), no revoke, and the cadence survives.
+      await Bun.sleep(300)
+      expect(probeCalls()).toBe(0)
+      expect(revoked).toBe(0)
+      // Providing the ctx resumes probing — the unauthorized answer fires
+      // onRevoked exactly once and the probe stops itself.
+      provideCtx = true
+      await eventuallyU5(() => revoked === 1, 8_000)
+      handle.stop()
+      expect(probeCalls()).toBeGreaterThanOrEqual(1)
+    } finally {
+      delete process.env.FAKE_PROBE_LOG
+      rmSync(root, { recursive: true, force: true })
+    }
+  }, 15_000)
 })
 
 describe('FeishuMessageConsumer (NDJSON / 退出分类 / 退避重拉 / 停机顺序)', () => {
@@ -1220,6 +1382,90 @@ esac
     }
   }, 20_000)
 
+  test('POO-576 审查: 入口被删后消费者重启仍能拿有效 HOME——ensureEnv 在每次 spawn 前重建入口', async () => {
+    const root = makeTempRoot()
+    const entryRoot = mkdtempSync(join('/tmp', 'poo576-entry-root-'))
+    let consumer: InstanceType<typeof FeishuMessageConsumer> | null = null
+    try {
+      setLarkCliTmpRootForTests(entryRoot)
+      const { ensureLarkCliHome, resolveLarkCliHome, disposeLarkCliHome } = await import('../connectors/lark-cli-home')
+      const { instanceCliEnv } = await import('../connectors/feishu-driver')
+      // Deep real home + seeded tmp root → the alias branch.
+      const realHome = join(root, 'a'.repeat(60))
+      mkdirSync(realHome, { recursive: true })
+      const plan = resolveLarkCliHome(realHome)
+      const aliasDir = plan.aliasDir!
+
+      // First consume spawn exits transiently (schedules the restart);
+      // every later spawn announces readiness and blocks on stdin.
+      const cliPath = writeFakeCli(root, `#!/bin/sh
+echo "home: $HOME" >> "$FAKE_HOME_LOG"
+if [ "$1 $2" = "event consume" ]; then
+  if [ ! -f "$FAKE_FIRST_DONE" ]; then
+    touch "$FAKE_FIRST_DONE"
+    exit 1
+  fi
+  echo '[event] ready event_key=im.message.receive_v1' >&2
+  if read _; then :; fi
+  exit 0
+fi
+exit 0
+`)
+      const homeLog = join(root, 'homes.log')
+      process.env.FAKE_HOME_LOG = homeLog
+      const firstDone = join(root, 'first-done')
+      rmSync(firstDone, { force: true })
+      process.env.FAKE_FIRST_DONE = firstDone
+
+      consumer = new FeishuMessageConsumer({
+        ctx: {
+          cliPath,
+          home: plan.home,
+          env: instanceCliEnv(plan.home),
+          ensureEnv: () => {
+            // The orchestrator's wiring: rebuild the entry before every spawn.
+            ensureLarkCliHome(plan)
+            return instanceCliEnv(plan.home)
+          },
+        },
+        onEvent: () => {},
+        // POO-576 复审: 300ms backoff — at 20ms the restart could fire
+        // between the home-log poll ticks (25ms) and the deletion below,
+        // racing the very ordering this case pins.
+        backoffBaseMs: 300,
+      })
+      consumer.start()
+      // Wait for the FIRST spawn's home line, then delete the whole entry
+      // (the temp cleaner's heaviest sweep).
+      await eventuallyU5(() => existsSync(homeLog) && readFileSync(homeLog, 'utf-8').trim().split('\n').length >= 1)
+      rmSync(aliasDir, { recursive: true, force: true })
+      expect(existsSync(aliasDir)).toBe(false)
+
+      // The restart backoff fires → start() → ensureEnv REBUILDS the entry
+      // at the same stable path → the second spawn still runs under a LIVE
+      // entry HOME (not a dangling symlink).
+      await eventuallyU5(() => readFileSync(homeLog, 'utf-8').trim().split('\n').length >= 2)
+      expect(existsSync(aliasDir)).toBe(true)
+      const homes = readFileSync(homeLog, 'utf-8').trim().split('\n')
+      expect(homes[0]).toBe(`home: ${plan.home}`)
+      expect(homes[1]).toBe(`home: ${plan.home}`)
+      // The rebuilt entry still resolves INTO the real home.
+      expect(existsSync(join(plan.home, 'probe'))).toBe(false)
+      writeFileSync(join(realHome, 'probe'), 'x')
+      expect(existsSync(join(plan.home, 'probe'))).toBe(true)
+
+      await consumer.stop()
+      disposeLarkCliHome(plan)
+    } finally {
+      consumer?.stop().catch(() => {})
+      setLarkCliTmpRootForTests(null)
+      delete process.env.FAKE_HOME_LOG
+      delete process.env.FAKE_FIRST_DONE
+      rmSync(root, { recursive: true, force: true })
+      rmSync(entryRoot, { recursive: true, force: true })
+    }
+  }, 20_000)
+
   test('P1-2: 正文含 auth 词汇的事件行不毒化退出分类（瞬断仍 transient）；stderr 认证信封仍 revoked', async () => {
     const root = makeTempRoot()
     try {
@@ -1325,6 +1571,10 @@ esac
 if [ "$1" = "event" ] && [ "$2" = "consume" ]; then
   echo "consume-args: $*" >> "$FAKE_CALL_LOG"
   if [ "$6" = "--dry-run" ]; then
+    if [ -f "$FAKE_DRYRUN_NETWORK" ]; then
+      echo 'fetch app_access_token failed: dial tcp: i/o timeout' >&2
+      exit 9
+    fi
     if [ -f "$FAKE_DRYRUN_OK" ]; then
       echo '{"ok":true}'
       exit 0
@@ -1344,6 +1594,12 @@ if [ "$1" = "event" ] && [ "$2" = "consume" ]; then
   if [ "$FAKE_CONSUME_MODE" = "auth-crash" ]; then
     echo '{"ok":false,"error":{"type":"auth","message":"token expired"}}'
     exit 3
+  fi
+  # 二轮 2: every consume invocation dies a NETWORK death — the re-arm guard
+  # (dead + restartPending + network tail) must NOT keep re-arming forever.
+  if [ "$FAKE_CONSUME_MODE" = "net-crash" ]; then
+    echo 'fetch app_access_token: dial tcp: i/o timeout' >&2
+    exit 1
   fi
   # N2（修复轮 2）: the CLI's documented readiness line on stderr — when the
   # marker is set, announce readiness BEFORE blocking on stdin.
@@ -1373,7 +1629,7 @@ exit 1
 
   test('身份就绪进消息阶段：预检过才落 connected 且带主人与 channel；消费者以 stdin 打开拉起', async () => {
     const root = makeTempRoot()
-    let session: ReturnType<FeishuConnectorDriver['startConnect']> | null = null
+    let session: FeishuSessionHandle | null = null
     try {
       const cliPath = writeMessageStageCli(root)
       process.env.FAKE_CALL_LOG = join(root, 'calls.log')
@@ -1408,13 +1664,13 @@ exit 1
       const calls = readFileSync(process.env.FAKE_CALL_LOG, 'utf-8')
       // The dry-run ran BEFORE the long consume, with the exact args.
       const dryRunAt = calls.indexOf('args: event consume im.message.receive_v1 --as bot --dry-run')
-      const consumeAt = calls.indexOf('consume-args: event consume im.message.receive_v1 --as bot\n') !== -1
-        ? calls.indexOf('consume-args: event consume im.message.receive_v1 --as bot')
+      const consumeArgsAt = calls.indexOf('consume-args: event consume im.message.receive_v1 --as bot\n')
+      const consumeAt = consumeArgsAt !== -1
+        ? consumeArgsAt
         : calls.indexOf('args: event consume im.message.receive_v1 --as bot\n')
       expect(dryRunAt).toBeGreaterThan(-1)
       expect(consumeAt).toBeGreaterThan(dryRunAt)
       // event status readiness was consulted before connected.
-      expect(calls).toContain('args: event status --current --json\n'.trim())
       expect(calls.includes('args: event status --current --json')).toBe(true)
 
       // Stop the session: the consumer's stdin closes (EOF marker), then
@@ -1442,7 +1698,7 @@ exit 1
 
   test('缺权限 → onVerificationUrl 收白名单链接、卡保持 connecting、翻转后落 connected', async () => {
     const root = makeTempRoot()
-    let session: ReturnType<FeishuConnectorDriver['startConnect']> | null = null
+    let session: FeishuSessionHandle | null = null
     try {
       const cliPath = writeMessageStageCli(root)
       process.env.FAKE_CALL_LOG = join(root, 'calls.log')
@@ -1496,7 +1752,7 @@ exit 1
 
   test('取消（缺权限等待中）→ user_cancelled', async () => {
     const root = makeTempRoot()
-    let session: ReturnType<FeishuConnectorDriver['startConnect']> | null = null
+    let session: FeishuSessionHandle | null = null
     try {
       const cliPath = writeMessageStageCli(root)
       process.env.FAKE_CALL_LOG = join(root, 'calls.log')
@@ -1534,7 +1790,7 @@ exit 1
 
   test('其他失败 → messaging_unavailable', async () => {
     const root = makeTempRoot()
-    let session: ReturnType<FeishuConnectorDriver['startConnect']> | null = null
+    let session: FeishuSessionHandle | null = null
     try {
       const cliPath = writeMessageStageCli(root)
       process.env.FAKE_CALL_LOG = join(root, 'calls.log')
@@ -1560,7 +1816,7 @@ exit 1
 
   test('P2-2: 缺权限但无白名单链接 → 快速 messaging_unavailable（不空转到 45 分钟）', async () => {
     const root = makeTempRoot()
-    let session: ReturnType<FeishuConnectorDriver['startConnect']> | null = null
+    let session: FeishuSessionHandle | null = null
     try {
       const cliPath = writeMessageStageCli(root)
       process.env.FAKE_CALL_LOG = join(root, 'calls.log')
@@ -1595,7 +1851,7 @@ exit 1
 
   test('P2-1+P2-2: 就绪等待短超时（可注入）且失败结算先停完消费者（event-stop 已落日志）', async () => {
     const root = makeTempRoot()
-    let session: ReturnType<FeishuConnectorDriver['startConnect']> | null = null
+    let session: FeishuSessionHandle | null = null
     try {
       const cliPath = writeMessageStageCli(root)
       process.env.FAKE_CALL_LOG = join(root, 'calls.log')
@@ -1640,9 +1896,50 @@ exit 1
     }
   }, 30_000)
 
+  test('二轮 2：就绪到点时消费者死亡且重启挂起（网络尾）→ 不无限重臂，按就绪超时失败', async () => {
+    const root = makeTempRoot()
+    let session: FeishuSessionHandle | null = null
+    try {
+      const cliPath = writeMessageStageCli(root)
+      process.env.FAKE_CALL_LOG = join(root, 'calls.log')
+      process.env.FAKE_INIT_FILE = join(root, 'init-done')
+      process.env.FAKE_LOGIN_FILE = join(root, 'login-done')
+      writeFileSync(join(root, 'dryrun-ok'), '')
+      process.env.FAKE_DRYRUN_OK = join(root, 'dryrun-ok')
+      // Every consume dies a NETWORK death → the restart keeps it dead with
+      // a pending restart at each deadline tick. The old re-arm (network
+      // tail alone) would NEVER settle; the guard (dead + restartPending)
+      // fails on the injected short deadline.
+      process.env.FAKE_CONSUME_MODE = 'net-crash'
+
+      const driver = new FeishuConnectorDriver({
+        resourcesBase: root,
+        cliPathOverride: cliPath,
+        authPollIntervalMs: 60,
+        messageReadinessTimeoutMs: 400,
+      })
+      session = driver.startConnect('acc-u4-rearm', 'space-u4', {
+        onVerificationUrl: () => {},
+        onChannelState: () => {},
+      })
+      const startedAt = Date.now()
+      const outcome = await session.done
+      expect(outcome).toMatchObject({ outcome: 'failed', reason: 'messaging_unavailable' })
+      expect(Date.now() - startedAt).toBeLessThan(15_000)
+    } finally {
+      session?.cancel()
+      delete process.env.FAKE_CALL_LOG
+      delete process.env.FAKE_INIT_FILE
+      delete process.env.FAKE_LOGIN_FILE
+      delete process.env.FAKE_DRYRUN_OK
+      delete process.env.FAKE_CONSUME_MODE
+      rmSync(root, { recursive: true, force: true })
+    }
+  }, 30_000)
+
   test('N2: 补开耗时超过就绪预算 → 仍能 connected（就绪窗口锚在 consumer.start 之后，探测≥1 次）', async () => {
     const root = makeTempRoot()
-    let session: ReturnType<FeishuConnectorDriver['startConnect']> | null = null
+    let session: FeishuSessionHandle | null = null
     try {
       const cliPath = writeMessageStageCli(root)
       process.env.FAKE_CALL_LOG = join(root, 'calls.log')
@@ -1696,7 +1993,7 @@ exit 1
 
   test('N2: stderr [event] ready 行 → 秒级就绪（event status 恒 0 也能 connected）', async () => {
     const root = makeTempRoot()
-    let session: ReturnType<FeishuConnectorDriver['startConnect']> | null = null
+    let session: FeishuSessionHandle | null = null
     try {
       const cliPath = writeMessageStageCli(root)
       process.env.FAKE_CALL_LOG = join(root, 'calls.log')
@@ -1742,7 +2039,7 @@ exit 1
 
   test('消费者启动期撤销 → messaging_unavailable', async () => {
     const root = makeTempRoot()
-    let session: ReturnType<FeishuConnectorDriver['startConnect']> | null = null
+    let session: FeishuSessionHandle | null = null
     try {
       const cliPath = writeMessageStageCli(root)
       process.env.FAKE_CALL_LOG = join(root, 'calls.log')
@@ -1772,4 +2069,774 @@ exit 1
       rmSync(root, { recursive: true, force: true })
     }
   }, 30_000)
+})
+
+// ===========================================================================
+// POO-576 U3 — lark-cli 短入口（FROOT-04～08 的驱动侧机制）。
+// 本文件进程已 pin 深配置目录（文件头部）——真实实例目录必然放不下 104 字节
+// socket 路径，larkCliHomeCheck 打开后入口分支必然生效。全部假 CLI，零真实网络。
+// ===========================================================================
+
+describe('POO-576 U3 — lark-cli 短入口（FROOT 驱动侧）', () => {
+  /**
+   * The fake CLI: identity ready from the FIRST probe (no init/login stages
+   * — the flow enters the message stage directly) + the message-stage
+   * subcommands. Consume behavior rides FAKE_CONSUME_MODE:
+   *   (unset)    → ready line + block on stdin
+   *   permanent  → the REAL too-long-HOME bus signature (exit 5)
+   *   crash      → a plain non-network crash (exit 1)
+   *   network    → an ECONNRESET-shaped transient exit (exit 1)
+   * Every spawn logs its $HOME (the FROOT-04 assertion reads it).
+   */
+  function writeFrootMessageStageCli(root: string): string {
+    return writeFakeCli(root, `#!/bin/sh
+echo "args: $*" >> "$FAKE_CALL_LOG"
+echo "home: $HOME" >> "$FAKE_HOME_LOG"
+if [ "$1 $2 $3" = "auth status --json" ]; then
+  echo '{"identities":{"bot":{"status":"ready"},"user":{"status":"ready","available":true,"open_id":"ou_owner","user_id":"uid_1"}},"identity":"user"}'
+  exit 0
+fi
+if [ "$1" = "event" ] && [ "$2" = "consume" ]; then
+  if [ "$6" = "--dry-run" ]; then
+    echo '{"ok":true}'
+    exit 0
+  fi
+  if [ "$FAKE_CONSUME_MODE" = "permanent" ]; then
+    echo 'failed to start event bus daemon: bus did not become ready within 3s' >&2
+    exit 5
+  fi
+  if [ "$FAKE_CONSUME_MODE" = "crash" ]; then
+    echo 'boom: segmentation' >&2
+    exit 1
+  fi
+  if [ "$FAKE_CONSUME_MODE" = "network" ]; then
+    echo 'consume: read ECONNRESET' >&2
+    exit 1
+  fi
+  echo '[event] ready event_key=im.message.receive_v1' >&2
+  if read _; then :; fi
+  exit 0
+fi
+  if [ "$1 $2" = "event status" ]; then
+    echo '{"ok":true,"data":{"consumers":0}}'
+    exit 0
+  fi
+  if [ "$1 $2" = "event stop" ]; then
+    # POO-576 复审: record whether $HOME (the entry) was ALIVE when the
+    # daemon stop ran — alive=yes pins that dispose happens AFTER the stop
+    # (the old ordering deleted the entry first).
+    echo "event-stop home-alive=$([ -d "$HOME" ] && echo yes || echo no)" >> "$FAKE_CALL_LOG"
+    exit 0
+  fi
+  exit 0
+`)
+  }
+
+  test('短入口（会话内）: larkCliHomeCheck + 深目录 → 连接走到消息阶段且假 CLI 收到的 HOME 是入口路径；入口在消费者停完后清理', async () => {
+    // 用例名修正（审查轮）: 原名误标 FROOT-04（那是启动恢复盖 ready 的问题）；
+    // 这里钉的是短入口的会话内机制本身。
+    const root = makeTempRoot()
+    const entryRoot = mkdtempSync(join('/tmp', 'poo576-entry-root-'))
+    let session: FeishuSessionHandle | null = null
+    try {
+      const cliPath = writeFrootMessageStageCli(root)
+      process.env.FAKE_CALL_LOG = join(root, 'calls.log')
+      const homeLog = join(root, 'homes.log')
+      process.env.FAKE_HOME_LOG = homeLog
+      setLarkCliTmpRootForTests(entryRoot)
+
+      const driver = new FeishuConnectorDriver({
+        resourcesBase: root,
+        cliPathOverride: cliPath,
+        authPollIntervalMs: 60,
+        larkCliHomeCheck: true,
+      })
+      const realHome = driver.instanceHomeDir('acc-froot1', 'space-froot1')
+      // Premise: the deep config dir really cannot fit a bus socket path.
+      expect(Buffer.byteLength(realHome) + 47).toBeGreaterThan(104)
+
+      session = driver.startConnect('acc-froot1', 'space-froot1', {
+        onChannelState: () => {},
+      })
+      const outcome = await session.done
+      expect(outcome.outcome).toBe('connected')
+
+      // EVERY spawn ran under a SHORT alias entry — never the real home.
+      const homes = readFileSync(homeLog, 'utf-8').trim().split('\n')
+      expect(homes.length).toBeGreaterThan(0)
+      for (const line of homes) {
+        expect(line).toMatch(/^home: .*\/polo-lark-[^/]+\/h$/)
+        expect(line.endsWith(realHome)).toBe(false)
+      }
+      // The entry is disposed AFTER the consumer stop completed (POO-576
+      // review: dispose must follow consumer.stop() so `event stop` runs
+      // against a live entry) — the fake CLI records whether $HOME was a
+      // live directory AT STOP TIME (`home-alive=yes`), the discriminating
+      // evidence for the ordering. Then nothing is left in the seeded root.
+      await eventuallyU5(() => readdirSync(entryRoot).length === 0, 10_000)
+      expect(readdirSync(entryRoot)).toEqual([])
+      const stopLines = readFileSync(process.env.FAKE_CALL_LOG!, 'utf-8')
+        .split('\n').filter((l) => l.startsWith('event-stop home-alive='))
+      expect(stopLines.length).toBeGreaterThan(0)
+      expect(stopLines.every((l) => l.endsWith('alive=yes'))).toBe(true)
+    } finally {
+      session?.cancel()
+      setLarkCliTmpRootForTests(null)
+      delete process.env.FAKE_CALL_LOG
+      delete process.env.FAKE_HOME_LOG
+      rmSync(root, { recursive: true, force: true })
+      rmSync(entryRoot, { recursive: true, force: true })
+    }
+  }, 30_000)
+
+  test('注入假 CLI 且不带 larkCliHomeCheck → 不建入口，假 CLI 仍用真实目录', async () => {
+    const root = makeTempRoot()
+    const entryRoot = mkdtempSync(join('/tmp', 'poo576-entry-root-'))
+    let session: FeishuSessionHandle | null = null
+    try {
+      const cliPath = writeFakeCli(root, `#!/bin/sh
+echo "home: $HOME" >> "$FAKE_HOME_LOG"
+if [ "$1 $2 $3" = "auth status --json" ]; then
+  echo '{"error":{"type":"config","subtype":"not_configured","message":"not configured"}}'
+  exit 0
+fi
+if [ "$1 $2" = "config init" ]; then
+  exec sleep 30
+fi
+exit 0
+`)
+      const homeLog = join(root, 'homes.log')
+      process.env.FAKE_HOME_LOG = homeLog
+      setLarkCliTmpRootForTests(entryRoot)
+
+      const driver = new FeishuConnectorDriver({ resourcesBase: root, cliPathOverride: cliPath, authPollIntervalMs: 200 })
+      const realHome = driver.instanceHomeDir('acc-froot2', 'space-froot2')
+      session = driver.startConnect('acc-froot2', 'space-froot2')
+      // Poll for the first spawn (a fixed sleep flaked on a loaded machine).
+      await eventuallyU5(() => existsSync(homeLog) && readFileSync(homeLog, 'utf-8').trim().length > 0)
+      // Legacy fake-CLI runs NEVER build an entry: every spawn used the
+      // real instance home, and the seeded tmp root stayed empty.
+      const homes = readFileSync(homeLog, 'utf-8').trim().split('\n')
+      expect(homes.length).toBeGreaterThan(0)
+      for (const line of homes) expect(line).toBe(`home: ${realHome}`)
+      expect(readdirSync(entryRoot)).toEqual([])
+    } finally {
+      session?.cancel()
+      await session?.done
+      setLarkCliTmpRootForTests(null)
+      delete process.env.FAKE_HOME_LOG
+      rmSync(root, { recursive: true, force: true })
+      rmSync(entryRoot, { recursive: true, force: true })
+    }
+  }, 30_000)
+
+  test('FROOT-06: larkCliHomeCheck + 只读临时根 → 立即 failed messaging_unavailable detail tool_error（不可写≠长度问题；不空等 60s）', async () => {
+    const root = makeTempRoot()
+    const readOnly = mkdtempSync(join('/tmp', 'poo576-readonly-'))
+    chmodSync(readOnly, 0o500)
+    try {
+      const cliPath = writeFakeCli(root, '#!/bin/sh\nexit 0\n')
+      setLarkCliTmpRootForTests(readOnly)
+      const driver = new FeishuConnectorDriver({ resourcesBase: root, cliPathOverride: cliPath, larkCliHomeCheck: true })
+      const startedAt = Date.now()
+      const session = driver.startConnect('acc-froot3', 'space-froot3')
+      const outcome = await session.done
+      expect(Date.now() - startedAt).toBeLessThan(5_000)
+      expect(outcome).toMatchObject({
+        outcome: 'failed',
+        reason: 'messaging_unavailable',
+        detail: 'tool_error',
+      })
+    } finally {
+      chmodSync(readOnly, 0o700)
+      setLarkCliTmpRootForTests(null)
+      rmSync(root, { recursive: true, force: true })
+      rmSync(readOnly, { recursive: true, force: true })
+    }
+  }, 15_000)
+
+  test('FROOT-06: larkCliHomeCheck + 超长临时根 → detail path_too_long（长度问题才是 path_too_long）', async () => {
+    const root = makeTempRoot()
+    // A writable but OVERLONG tmp root: 48-byte padded root (same shape as
+    // the resolver unit test) — the entry is created then REFUSED by the
+    // length self-check → detail path_too_long (kind-mapped).
+    const base = mkdtempSync(join('/tmp', 'poo576-longroot-'))
+    const pad = 'y'.repeat(48 - Buffer.byteLength(base) - 1)
+    const longRoot = join(base, pad)
+    expect(Buffer.byteLength(longRoot)).toBe(48)
+    mkdirSync(longRoot)
+    setLarkCliTmpRootForTests(longRoot)
+    try {
+      const cliPath = writeFakeCli(root, '#!/bin/sh\nexit 0\n')
+      const driver = new FeishuConnectorDriver({ resourcesBase: root, cliPathOverride: cliPath, larkCliHomeCheck: true })
+      const session = driver.startConnect('acc-froot-long', 'space-froot-long')
+      const outcome = await session.done
+      expect(outcome).toMatchObject({
+        outcome: 'failed',
+        reason: 'messaging_unavailable',
+        detail: 'path_too_long',
+      })
+      // No half-built entry left in the long root.
+      expect(readdirSync(longRoot)).toEqual([])
+    } finally {
+      setLarkCliTmpRootForTests(null)
+      rmSync(root, { recursive: true, force: true })
+      rmSync(base, { recursive: true, force: true })
+    }
+  }, 15_000)
+
+  test('FROOT-06 机制: event bus daemon 启动失败 → permanent → 快速 failed detail tool_error，不重启不空等', async () => {
+    const root = makeTempRoot()
+    let session: FeishuSessionHandle | null = null
+    try {
+      const cliPath = writeFrootMessageStageCli(root)
+      process.env.FAKE_CALL_LOG = join(root, 'calls.log')
+      process.env.FAKE_HOME_LOG = join(root, 'homes.log')
+      process.env.FAKE_CONSUME_MODE = 'permanent'
+
+      const driver = new FeishuConnectorDriver({ resourcesBase: root, cliPathOverride: cliPath, authPollIntervalMs: 60 })
+      const startedAt = Date.now()
+      session = driver.startConnect('acc-froot4', 'space-froot4', {
+        onChannelState: () => {},
+      })
+      const outcome = await session.done
+      expect(Date.now() - startedAt).toBeLessThan(15_000)
+      expect(outcome).toMatchObject({
+        outcome: 'failed',
+        reason: 'messaging_unavailable',
+        detail: 'tool_error',
+      })
+      // Exactly ONE consumer spawn — a permanent exit never schedules a
+      // restart (the preflight dry-run line carries --dry-run and is not
+      // counted).
+      const consumeSpawns = readFileSync(process.env.FAKE_CALL_LOG!, 'utf-8')
+        .split('\n')
+        .filter((l) => l === 'args: event consume im.message.receive_v1 --as bot')
+      expect(consumeSpawns).toHaveLength(1)
+    } finally {
+      session?.cancel()
+      setLarkCliTmpRootForTests(null)
+      delete process.env.FAKE_CALL_LOG
+      delete process.env.FAKE_HOME_LOG
+      delete process.env.FAKE_CONSUME_MODE
+      rmSync(root, { recursive: true, force: true })
+    }
+  }, 30_000)
+
+  test('FROOT-07: 每轮非网络类退出 → 连续第 8 轮 failed detail tool_error', async () => {
+    const root = makeTempRoot()
+    let session: FeishuSessionHandle | null = null
+    try {
+      const cliPath = writeFrootMessageStageCli(root)
+      process.env.FAKE_CALL_LOG = join(root, 'calls.log')
+      process.env.FAKE_HOME_LOG = join(root, 'homes.log')
+      process.env.FAKE_CONSUME_MODE = 'crash'
+
+      const driver = new FeishuConnectorDriver({ resourcesBase: root, cliPathOverride: cliPath, authPollIntervalMs: 60 })
+      const startedAt = Date.now()
+      session = driver.startConnect('acc-froot5', 'space-froot5', {
+        onChannelState: () => {},
+      })
+      const outcome = await session.done
+      expect(Date.now() - startedAt).toBeLessThan(15_000)
+      expect(outcome).toMatchObject({
+        outcome: 'failed',
+        reason: 'messaging_unavailable',
+        detail: 'tool_error',
+      })
+      if (outcome.outcome === 'failed') expect(outcome.message).toContain('keeps exiting')
+    } finally {
+      session?.cancel()
+      setLarkCliTmpRootForTests(null)
+      delete process.env.FAKE_CALL_LOG
+      delete process.env.FAKE_HOME_LOG
+      delete process.env.FAKE_CONSUME_MODE
+      rmSync(root, { recursive: true, force: true })
+    }
+  }, 30_000)
+
+  test('FROOT-07 机制: 网络类特征退出不计入——8 轮以上仍不失败（退避继续），取消收尾', async () => {
+    const root = makeTempRoot()
+    let session: FeishuSessionHandle | null = null
+    try {
+      const cliPath = writeFrootMessageStageCli(root)
+      process.env.FAKE_CALL_LOG = join(root, 'calls.log')
+      process.env.FAKE_HOME_LOG = join(root, 'homes.log')
+      process.env.FAKE_CONSUME_MODE = 'network'
+
+      const driver = new FeishuConnectorDriver({ resourcesBase: root, cliPathOverride: cliPath, authPollIntervalMs: 60 })
+      session = driver.startConnect('acc-froot6', 'space-froot6', {
+        onChannelState: () => {},
+      })
+      // Well past 8 readiness rounds (each round probes `event status`)…
+      await eventuallyU5(() => {
+        const probes = readFileSync(process.env.FAKE_CALL_LOG!, 'utf-8')
+          .split('\n')
+          .filter((l) => l.includes('event status'))
+        return probes.length >= 12
+      }, 15_000)
+      // …the session is STILL live: network-shaped exits reset the counter.
+      const settled = await Promise.race([
+        session.done.then(() => true),
+        Bun.sleep(300).then(() => false),
+      ])
+      expect(settled).toBe(false)
+      session.cancel()
+      const outcome = await session.done
+      expect(outcome.outcome).toBe('cancelled')
+    } finally {
+      session?.cancel()
+      setLarkCliTmpRootForTests(null)
+      delete process.env.FAKE_CALL_LOG
+      delete process.env.FAKE_HOME_LOG
+      delete process.env.FAKE_CONSUME_MODE
+      rmSync(root, { recursive: true, force: true })
+    }
+  }, 30_000)
+
+  test('审查轮: 交接后入口随会话保留（orchestrator 负责 dispose）——会话结束不删入口，交接方停完消费者后才消失', async () => {
+    const root = makeTempRoot()
+    const entryRoot = mkdtempSync(join('/tmp', 'poo576-entry-root-'))
+    let session: FeishuSessionHandle | null = null
+    try {
+      const cliPath = writeFrootMessageStageCli(root)
+      process.env.FAKE_CALL_LOG = join(root, 'calls.log')
+      process.env.FAKE_HOME_LOG = join(root, 'homes.log')
+      setLarkCliTmpRootForTests(entryRoot)
+
+      const driver = new FeishuConnectorDriver({
+        resourcesBase: root,
+        cliPathOverride: cliPath,
+        authPollIntervalMs: 60,
+        larkCliHomeCheck: true,
+      })
+      let handedOff: { consumer: InstanceType<typeof FeishuMessageConsumer>; homePlan: { aliasDir?: string } } | null = null
+      session = driver.startConnect('acc-froot-handoff', 'space-froot-handoff', {
+        onChannelState: () => {},
+        onChannelConsumer: (consumer, homePlan) => { handedOff = { consumer, homePlan: homePlan as { aliasDir?: string } } },
+      })
+      const outcome = await session.done
+      expect(outcome.outcome).toBe('connected')
+      expect(handedOff).not.toBeNull()
+
+      // The entry SURVIVES the session finish — ownership moved to the
+      // receiver (the orchestrator), so the session must not dispose it.
+      const handedOffPlan = handedOff!.homePlan
+      const handedOffConsumer = handedOff!.consumer
+      expect(handedOffPlan.aliasDir).toBeTruthy()
+      const aliasDir = handedOffPlan.aliasDir!
+      expect(readdirSync(entryRoot)).not.toEqual([])
+      expect(existsSync(aliasDir)).toBe(true)
+      await Bun.sleep(150)
+      expect(existsSync(aliasDir)).toBe(true)
+
+      // The receiver's own teardown: consumer stop FIRST, dispose after —
+      // only then does the entry disappear.
+      await handedOffConsumer.stop()
+      const { disposeLarkCliHome } = await import('../connectors/lark-cli-home')
+      disposeLarkCliHome(handedOffPlan as never)
+      expect(existsSync(aliasDir)).toBe(false)
+    } finally {
+      session?.cancel()
+      setLarkCliTmpRootForTests(null)
+      delete process.env.FAKE_CALL_LOG
+      delete process.env.FAKE_HOME_LOG
+      rmSync(root, { recursive: true, force: true })
+      rmSync(entryRoot, { recursive: true, force: true })
+    }
+  }, 30_000)
+
+  test('审查轮: onTick 刷入口 atime——健康探测每个 tick 都能续命（防 3 天清理）', async () => {
+    const root = makeTempRoot()
+    const entryRoot = mkdtempSync(join('/tmp', 'poo576-entry-root-'))
+    try {
+      setLarkCliTmpRootForTests(entryRoot)
+      const { ensureLarkCliHome, resolveLarkCliHome, disposeLarkCliHome } = await import('../connectors/lark-cli-home')
+      // A deep real home + seeded tmp root → the alias branch (the wiring the
+      // orchestrator's probe uses: onTick → ensureLarkCliHome).
+      const realHome = join(root, 'a'.repeat(60))
+      mkdirSync(realHome, { recursive: true })
+      const plan = resolveLarkCliHome(realHome)
+      const aliasDir = plan.aliasDir!
+      const link = join(aliasDir, 'h')
+      // Age the entry past the 3-day cleaner's threshold.
+      const old = new Date(Date.now() - 4 * 24 * 60 * 60 * 1_000)
+      utimesSync(aliasDir, old, old)
+      lutimesSync(link, old, old)
+
+      // The fake CLI answers auth status authorized → the probe never revokes;
+      // the test observes the TICKS via the access times.
+      const cliPath = writeFakeCli(root, `#!/bin/sh
+if [ "$1 $2" = "auth status" ]; then
+  echo '{"identities":{"user":{"status":"ready","available":true}}}'
+  exit 0
+fi
+exit 1
+`)
+      let ticks = 0
+      const handle = startChannelHealthProbe({
+        ctx: { cliPath, home: plan.home, env: { ...process.env } },
+        onRevoked: () => {},
+        onTick: () => {
+          ticks += 1
+          try {
+            ensureLarkCliHome(plan)
+          } catch {
+            // Best-effort — same as the orchestrator's wiring.
+          }
+        },
+        intervalMs: 60,
+      })
+      await eventuallyU5(() => ticks >= 2, 8_000)
+      handle.stop()
+      expect(lstatSync(aliasDir).atimeMs).toBeGreaterThan(old.getTime() + 24 * 60 * 60 * 1_000)
+      expect(lstatSync(link).atimeMs).toBeGreaterThan(old.getTime() + 24 * 60 * 60 * 1_000)
+      disposeLarkCliHome(plan)
+    } finally {
+      setLarkCliTmpRootForTests(null)
+      rmSync(root, { recursive: true, force: true })
+      rmSync(entryRoot, { recursive: true, force: true })
+    }
+  }, 20_000)
+})
+
+// ---------------------------------------------------------------------------
+// POO-577 U4-E — the wait strategy: no 45-minute deadline, the error
+// classification table, the official-flow lapse re-issue, and the session's
+// OWN authorization signal (the close guard's verdict input).
+// ---------------------------------------------------------------------------
+
+describe('classifyFeishuStepError (错误分类表逐行)', () => {
+  test('spawn errno：ENOENT/ENOEXEC → tool_broken；EACCES/EPERM/ENOSPC/EROFS → access；EAGAIN/EMFILE/ENFILE → transient_resource', () => {
+    expect(classifyFeishuStepError({ spawnErrorCode: 'ENOENT' })).toBe('tool_broken')
+    expect(classifyFeishuStepError({ spawnErrorCode: 'ENOEXEC' })).toBe('tool_broken')
+    expect(classifyFeishuStepError({ spawnErrorCode: 'EACCES' })).toBe('access')
+    expect(classifyFeishuStepError({ spawnErrorCode: 'EPERM' })).toBe('access')
+    expect(classifyFeishuStepError({ spawnErrorCode: 'ENOSPC' })).toBe('access')
+    expect(classifyFeishuStepError({ spawnErrorCode: 'EROFS' })).toBe('access')
+    expect(classifyFeishuStepError({ spawnErrorCode: 'EAGAIN' })).toBe('transient_resource')
+    expect(classifyFeishuStepError({ spawnErrorCode: 'EMFILE' })).toBe('transient_resource')
+    expect(classifyFeishuStepError({ spawnErrorCode: 'ENFILE' })).toBe('transient_resource')
+    // detail 映射：立即失败的三类 → tool_error / tool_error / not_confirmed。
+    expect(feishuStepClassToDetail('tool_broken')).toBe('tool_error')
+    expect(feishuStepClassToDetail('access')).toBe('tool_error')
+    expect(feishuStepClassToDetail('auth_invalid')).toBe('not_confirmed')
+  })
+
+  test('output：网络特征 → network（共享 NETWORK_EXIT_TAIL_RE 一处识别）', () => {
+    expect(classifyFeishuStepError({ exitCode: 9, output: 'fetch failed: dial tcp: i/o timeout' })).toBe('network')
+    expect(classifyFeishuStepError({ exitCode: 1, output: 'read ECONNRESET' })).toBe('network')
+    expect(classifyFeishuStepError({ exitCode: 1, output: 'lookup open.feishu.cn: no such host ENOTFOUND' })).toBe('network')
+  })
+
+  test('output：EAGAIN 族（工具打印的系统调用失败）→ transient_resource', () => {
+    expect(classifyFeishuStepError({ exitCode: 1, output: 'fork: resource temporarily unavailable' })).toBe('transient_resource')
+    expect(classifyFeishuStepError({ exitCode: 1, output: 'open: too many open files' })).toBe('transient_resource')
+  })
+
+  test('output：工具明确回执（ok:false + auth 类 error.type）→ auth_invalid；裸 exit 3 不算', () => {
+    expect(classifyFeishuStepError({
+      exitCode: 3,
+      output: '{"ok":false,"error":{"type":"auth_revoked","message":"the app authorization was revoked"}}',
+    })).toBe('auth_invalid')
+    expect(classifyFeishuStepError({
+      exitCode: 3,
+      output: '{"error":{"type":"config","subtype":"not_configured"}}',
+    })).toBe('indeterminate')
+    expect(classifyFeishuStepError({ exitCode: 3, output: '' })).toBe('indeterminate')
+  })
+
+  test('其余一律 indeterminate', () => {
+    expect(classifyFeishuStepError({ exitCode: 2, output: 'some chatty log line' })).toBe('indeterminate')
+    expect(classifyFeishuStepError({ exitCode: null, output: '' })).toBe('indeterminate')
+  })
+})
+
+describe('POO-577 U4-E 流程行为 (fake CLI doubles)', () => {
+  test('登录轮无 4 轮上限：L2 等待到期连退 6 轮后成功（官方流程失效自动重发，不弹失败）', async () => {
+    const root = makeTempRoot()
+    let session: FeishuSessionHandle | null = null
+    try {
+      const cliPath = writeFakeCli(root, `#!/bin/sh
+case "$1 $2 $3" in
+  "config init --new")
+    echo '{"verification_url":"https://open.feishu.cn/verify?code=create"}'
+    touch "$FAKE_INIT_FILE"
+    exit 0
+    ;;
+  "auth login --domain")
+    echo '{"verification_url":"https://accounts.feishu.cn/verify?code=login","device_code":"dc-1","expires_in":600}'
+    exit 0
+    ;;
+  "auth login --device-code")
+    n=$(cat "$FAKE_ROUND_FILE" 2>/dev/null || echo 0)
+    n=$((n+1))
+    echo "$n" > "$FAKE_ROUND_FILE"
+    if [ "$n" -ge 6 ]; then
+      touch "$FAKE_LOGIN_FILE"
+      exit 0
+    fi
+    exit 7
+    ;;
+  "auth status --json")
+    if [ ! -f "$FAKE_INIT_FILE" ]; then
+      echo '{"error":{"type":"config","subtype":"not_configured"}}'
+    elif [ ! -f "$FAKE_LOGIN_FILE" ]; then
+      echo '{"identities":{"bot":{"status":"ready"},"user":{"status":"missing","available":false}}}'
+    else
+      echo '{"identities":{"bot":{"status":"ready"},"user":{"status":"ready","available":true}}}'
+    fi
+    ;;
+esac
+`)
+      process.env.FAKE_INIT_FILE = join(root, 'init-done')
+      process.env.FAKE_LOGIN_FILE = join(root, 'login-done')
+      process.env.FAKE_ROUND_FILE = join(root, 'round-count')
+
+      const driver = new FeishuConnectorDriver({
+        resourcesBase: root,
+        cliPathOverride: cliPath,
+        authPollIntervalMs: 25,
+        retryBackoffInitialMs: 20,
+      })
+      const urls: string[] = []
+      session = driver.startConnect('acc-u4-rounds', 'space-u4', { onVerificationUrl: (url) => urls.push(url) })
+      const outcome = await session.done
+      // The outcome assertion FIRST: a failed outcome here is a driver bug —
+      // the official-flow lapse must re-issue, never fail.
+      expect(outcome.outcome).toBe('connected')
+      // The create page once, then a FRESH login page per round (6 rounds).
+      expect(urls[0]).toContain('code=create')
+      expect(urls.filter(url => url.includes('code=login'))).toHaveLength(6)
+      expect(driver.hasActiveSession('acc-u4-rounds', 'space-u4')).toBe(false)
+    } finally {
+      session?.cancel()
+      delete process.env.FAKE_INIT_FILE
+      delete process.env.FAKE_LOGIN_FILE
+      delete process.env.FAKE_ROUND_FILE
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test('45 分钟总上限不存在：巨大的 now() 注入不触发 timeout，等待继续直到取消', async () => {
+    const root = makeTempRoot()
+    let session: FeishuSessionHandle | null = null
+    try {
+      const cliPath = writeFakeCli(root, `#!/bin/sh
+case "$1 $2 $3" in
+  "config init --new")
+    echo '{"verification_url":"https://open.feishu.cn/verify?code=create"}'
+    touch "$FAKE_INIT_FILE"
+    exec sleep 5
+    ;;
+  "auth status --json")
+    if [ ! -f "$FAKE_INIT_FILE" ]; then
+      echo '{"error":{"type":"config","subtype":"not_configured"}}'
+    else
+      echo '{"identities":{"user":{"status":"missing","available":false}}}'
+    fi
+    ;;
+esac
+`)
+      process.env.FAKE_INIT_FILE = join(root, 'init-done')
+      // now() rides far into the future from the start — the old hard
+      // deadline fired `timeout` purely from elapsed time; nothing may.
+      const driver = new FeishuConnectorDriver({
+        resourcesBase: root,
+        cliPathOverride: cliPath,
+        authPollIntervalMs: 50,
+        now: (() => {
+          const offset = 3_000_000_000_000 - Date.now()
+          return () => Date.now() + offset
+        })(),
+      })
+      session = driver.startConnect('acc-u4-nodeadline', 'space-u4')
+      await new Promise((resolve) => setTimeout(resolve, 700))
+      expect(session.finished).toBe(false)
+      session.cancel()
+      const outcome = await session.done
+      expect(outcome.outcome).toBe('cancelled')
+      if (outcome.outcome === 'cancelled') expect(outcome.reason).toBe('user_cancelled')
+    } finally {
+      session?.cancel()
+      delete process.env.FAKE_INIT_FILE
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test('工具缺失（spawn ENOENT，CLI 中途消失）→ 立即 failed spawn_failed detail tool_error', async () => {
+    const root = makeTempRoot()
+    let session: FeishuSessionHandle | null = null
+    try {
+      // The `auth status` probe DELETES the CLI on its way out — the next
+      // spawn (config init, the create stage) fails with ENOENT: the tool
+      // vanished mid-flow. (The keychain-downgrade best-effort call runs
+      // first and exits 0 untouched.)
+      const cliPath = writeFakeCli(root, `#!/bin/sh
+if [ "$1 $2" = "auth status" ]; then
+  rm -f "$0"
+  echo '{"error":{"type":"config","subtype":"not_configured"}}'
+  exit 3
+fi
+exit 0
+`)
+      const driver = new FeishuConnectorDriver({ resourcesBase: root, cliPathOverride: cliPath })
+      session = driver.startConnect('acc-u4-enoent', 'space-u4')
+      const outcome = await session.done
+      expect(outcome).toMatchObject({ outcome: 'failed', reason: 'spawn_failed', detail: 'tool_error' })
+    } finally {
+      session?.cancel()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test('权限类（EACCES，CLI 不可执行）→ 立即 failed cli_error detail tool_error', async () => {
+    const root = makeTempRoot()
+    let session: FeishuSessionHandle | null = null
+    try {
+      const cliPath = writeFakeCli(root, `#!/bin/sh
+echo '{"verification_url":"https://open.feishu.cn/verify?code=eacces"}'
+exit 0
+`)
+      chmodSync(cliPath, 0o644) // exists (startConnect passes) but NOT executable
+      const driver = new FeishuConnectorDriver({ resourcesBase: root, cliPathOverride: cliPath })
+      const startedAt = Date.now()
+      session = driver.startConnect('acc-u4-eacces', 'space-u4')
+      const outcome = await session.done
+      expect(outcome).toMatchObject({ outcome: 'failed', reason: 'cli_error', detail: 'tool_error' })
+      // 立即失败: no retry ladder before the verdict.
+      expect(Date.now() - startedAt).toBeLessThan(5_000)
+    } finally {
+      session?.cancel()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test('网络类退出：退避重试不失败直到用户取消', async () => {
+    const root = makeTempRoot()
+    let session: FeishuSessionHandle | null = null
+    try {
+      const cliPath = writeFakeCli(root, `#!/bin/sh
+echo "called: $1 $2 $3" >> "$FAKE_CALL_LOG"
+case "$1 $2 $3" in
+  "config init --new")
+    echo '{"verification_url":"https://open.feishu.cn/verify?code=net"}'
+    touch "$FAKE_INIT_FILE"
+    exit 0
+    ;;
+  "auth status --json")
+    if [ ! -f "$FAKE_INIT_FILE" ]; then
+      echo '{"error":{"type":"config","subtype":"not_configured"}}'
+    else
+      echo '{"identities":{"user":{"status":"missing","available":false}}}'
+    fi
+    ;;
+  *)
+    echo 'fetch app_access_token failed: dial tcp: i/o timeout' >&2
+    exit 9
+    ;;
+esac
+`)
+      process.env.FAKE_INIT_FILE = join(root, 'init-done')
+      const callLog = join(root, 'calls.log')
+      process.env.FAKE_CALL_LOG = callLog
+      const driver = new FeishuConnectorDriver({
+        resourcesBase: root,
+        cliPathOverride: cliPath,
+        authPollIntervalMs: 25,
+        retryBackoffInitialMs: 20,
+      })
+      session = driver.startConnect('acc-u4-net', 'space-u4')
+      // Far past the old failure points (4-round cap / 5-cap): network lapses
+      // keep retrying without failing — the L1 round re-issues repeatedly.
+      await new Promise((resolve) => setTimeout(resolve, 1_200))
+      expect(session.finished).toBe(false)
+      const loginCalls = readFileSync(callLog, 'utf-8').split('\n').filter(line => line.includes('auth login --domain')).length
+      expect(loginCalls).toBeGreaterThanOrEqual(3)
+      session.cancel()
+      const outcome = await session.done
+      expect(outcome.outcome).toBe('cancelled')
+    } finally {
+      session?.cancel()
+      delete process.env.FAKE_INIT_FILE
+      delete process.env.FAKE_CALL_LOG
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test('本机资源临时不足（EAGAIN 特征输出）：退避重试，连续 5 轮后 failed detail tool_error', async () => {
+    const root = makeTempRoot()
+    let session: FeishuSessionHandle | null = null
+    try {
+      const cliPath = writeFakeCli(root, `#!/bin/sh
+echo '{"verification_url":"https://open.feishu.cn/verify?code=eagain"}'
+echo 'fork: resource temporarily unavailable' >&2
+exit 1
+`)
+      const driver = new FeishuConnectorDriver({ resourcesBase: root, cliPathOverride: cliPath, retryBackoffInitialMs: 10 })
+      session = driver.startConnect('acc-u4-eagain', 'space-u4')
+      const outcome = await session.done
+      expect(outcome).toMatchObject({ outcome: 'failed', reason: 'cli_error', detail: 'tool_error' })
+    } finally {
+      session?.cancel()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test('isSessionAuthorized：无会话 false；L2 干净退出（tokens 落库）即为 true；会话结束后 false', async () => {
+    const root = makeTempRoot()
+    let session: FeishuSessionHandle | null = null
+    try {
+      const cliPath = writeFakeCli(root, `#!/bin/sh
+case "$1 $2 $3" in
+  "config init --new")
+    touch "$FAKE_INIT_FILE"
+    exit 0
+    ;;
+  "auth login --domain")
+    echo '{"verification_url":"https://accounts.feishu.cn/verify?code=login","device_code":"dc-9"}'
+    exit 0
+    ;;
+  "auth login --device-code")
+    touch "$FAKE_LOGIN_FILE"
+    exit 0
+    ;;
+  "auth status --json")
+    if [ ! -f "$FAKE_INIT_FILE" ]; then
+      echo '{"error":{"type":"config","subtype":"not_configured"}}'
+    elif [ ! -f "$FAKE_LOGIN_FILE" ]; then
+      echo '{"identities":{"user":{"status":"missing","available":false}}}'
+    else
+      echo '{"identities":{"user":{"status":"ready","available":true}}}'
+    fi
+    ;;
+esac
+`)
+      process.env.FAKE_INIT_FILE = join(root, 'init-done')
+      process.env.FAKE_LOGIN_FILE = join(root, 'login-done')
+      // The status poll is deliberately SLOW: the L2 clean exit (tokens
+      // stored) must surface the authorization signal BEFORE any poll.
+      const driver = new FeishuConnectorDriver({ resourcesBase: root, cliPathOverride: cliPath, authPollIntervalMs: 10_000 })
+      expect(driver.isSessionAuthorized('acc-u4-signal', 'space-u4')).toBe(false)
+      session = driver.startConnect('acc-u4-signal', 'space-u4')
+      const loginMarker = join(root, 'login-done')
+      let exchanged = false
+      for (let i = 0; i < 200 && !exchanged; i++) {
+        exchanged = existsSync(loginMarker)
+        if (!exchanged) await new Promise((resolve) => setTimeout(resolve, 25))
+      }
+      expect(exchanged).toBe(true)
+      // The L2 exit-0 note — the close guard's verdict input, no poll needed.
+      expect(driver.isSessionAuthorized('acc-u4-signal', 'space-u4')).toBe(true)
+      expect(driver.hasActiveSession('acc-u4-signal', 'space-u4')).toBe(true)
+      session.cancel()
+      await session.done
+      expect(driver.isSessionAuthorized('acc-u4-signal', 'space-u4')).toBe(false)
+    } finally {
+      session?.cancel()
+      delete process.env.FAKE_INIT_FILE
+      delete process.env.FAKE_LOGIN_FILE
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
 })

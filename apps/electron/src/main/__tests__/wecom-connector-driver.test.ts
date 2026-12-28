@@ -388,6 +388,43 @@ describe('WecomConnectorDriver QR pairing (fetch double)', () => {
     const outcome = await session.done
     expect(outcome.outcome).toBe('cancelled')
   })
+
+  // POO-577 U4-B/C-3 — the QR pairing's OWN signals for the close guard and
+  // the「重新打开授权页」click: the wizard URL is exposed as soon as the page
+  // opened, and the authorized signal stays false until the poll hands back
+  // the credentials (it lands in the same instant as the settle, so from the
+  // outside a live pairing reads "not yet" and a settled one is gone).
+  test('关窗判定信号：向导页 URL 可读、等待期间未授权；凭据到手即结算', async () => {
+    let releaseSuccess: (() => void) | null = null
+    const successGate = new Promise<void>((resolve) => { releaseSuccess = resolve })
+    let queryCalls = 0
+    const fetchImpl = async (input: string) => {
+      if (input.includes('/ai/qc/generate')) {
+        return new Response(JSON.stringify({ data: { scode: 'SC-SIG', auth_url: 'https://work.weixin.qq.com/ai/qc/c?x' } }), { status: 200 })
+      }
+      queryCalls += 1
+      if (queryCalls === 1) {
+        await successGate
+        return new Response(JSON.stringify({ data: { status: 'success', bot_info: { botid: 'bot-sig', secret: 'sec-sig' } } }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ data: { status: 'waiting' } }), { status: 200 })
+    }
+    const driver = new WecomConnectorDriver({ fetchImpl, now: () => Date.now() })
+    const session = driver.startQrPairing('acc-qr-sig', 'space-qr-sig')
+    // Wait for the wizard URL to surface (step 2 runs after the scode mint).
+    let urlSeen = false
+    for (let i = 0; i < 100 && !urlSeen; i++) {
+      urlSeen = driver.lastQrVerificationUrl('acc-qr-sig', 'space-qr-sig') !== null
+      if (!urlSeen) await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+    expect(driver.lastQrVerificationUrl('acc-qr-sig', 'space-qr-sig')).toContain('scode=SC-SIG')
+    // Still waiting on the phone-side grant: no credentials yet.
+    expect(driver.isQrPairingAuthorized('acc-qr-sig', 'space-qr-sig')).toBe(false)
+    releaseSuccess!()
+    const outcome = await session.done
+    expect(outcome.outcome).toBe('connected')
+    if (outcome.outcome === 'connected') expect(outcome.credentials).toEqual({ botId: 'bot-sig', secret: 'sec-sig' })
+  })
 })
 
 // ---------------------------------------------------------------------------

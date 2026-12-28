@@ -155,13 +155,14 @@ describe('computeShellEnvCacheKey (content hashes, never mtimes)', () => {
   const file = (hash: string) => ({ path: '/home/.zshrc', hash })
 
   it('is stable for the same inputs and changes with every input group', () => {
-    const base = { shellPath: '/bin/zsh', shellEnv: { HOME: '/h', TERM: 'xterm' }, startupFiles: [file('a')] }
+    // 以下都是喂给纯哈希函数的字面量 fixture（/h、/other），不会 spawn 子进程。
+    const base = { shellPath: '/bin/zsh', shellEnv: { HOME: '/h', TERM: 'xterm' }, startupFiles: [file('a')] } // real-config-exempt: 纯哈希 fixture，不 spawn
     const key = computeShellEnvCacheKey(base)
     expect(computeShellEnvCacheKey(base)).toBe(key)
     // Shell path.
     expect(computeShellEnvCacheKey({ ...base, shellPath: '/bin/bash' })).not.toBe(key)
     // A child-env value changed (HOME / SHELL / TMPDIR changes must miss).
-    expect(computeShellEnvCacheKey({ ...base, shellEnv: { HOME: '/other', TERM: 'xterm' } })).not.toBe(key)
+    expect(computeShellEnvCacheKey({ ...base, shellEnv: { HOME: '/other', TERM: 'xterm' } })).not.toBe(key) // real-config-exempt: 同上，纯哈希 fixture
     // A startup file's CONTENT changed.
     expect(computeShellEnvCacheKey({ ...base, startupFiles: [file('b')] })).not.toBe(key)
     // A startup file appears or disappears.
@@ -169,13 +170,14 @@ describe('computeShellEnvCacheKey (content hashes, never mtimes)', () => {
   })
 
   it('does not depend on the env object’s key order', () => {
+    // real-config-exempt: 两个输入都是喂给纯哈希函数的字面量 fixture，不会 spawn 子进程
     expect(computeShellEnvCacheKey({
       shellPath: '/bin/zsh',
-      shellEnv: { HOME: '/h', TERM: 'xterm' },
+      shellEnv: { HOME: '/h', TERM: 'xterm' }, // real-config-exempt: 纯哈希 fixture，不 spawn
       startupFiles: [],
     })).toBe(computeShellEnvCacheKey({
       shellPath: '/bin/zsh',
-      shellEnv: { TERM: 'xterm', HOME: '/h' },
+      shellEnv: { TERM: 'xterm', HOME: '/h' }, // real-config-exempt: 纯哈希 fixture，不 spawn
       startupFiles: [],
     }))
   })
