@@ -4,13 +4,19 @@
  * POO-512 U2: the grid renders from CONNECTOR_PACKAGES (the per-bundle
  * declarations) in auto-rows-fr rows — every card in a row stretches to the
  * tallest one, so the four cards keep equal heights whatever a card shows
- * (hint line, claim-code block). Disconnecting is CONFIRMED: the card only
+ * (hint line, amber pair button). Disconnecting is CONFIRMED: the card only
  * raises onDisconnectRequest; this view owns the useConfirmDialog ask whose
  * body sentence is picked by the package's declared capabilities
  * (data+messaging → 对话会停+不再读资料; messaging only → 对话会停; data
  * only → 不再读资料) and whose failure keeps the dialog open with one
  * honest sentence. A focus request (connectorFocusAtom, U3 producers) scrolls
  * the target card into view and moves keyboard focus to it.
+ *
+ * POO-578 U7: the pairing-code dialog (ConnectorPairingDialog) is hosted HERE
+ * — its auto-raise/refresh/settle state machine lives in
+ * useConnectorPairingPrompt, and an unclaimed connected card's amber button
+ * re-opens it through openPairing. The WeCom manual credentials modal is gone
+ * (U6): wecom「+」runs the QR pairing flow directly.
  *
  * Page chrome follows the confirmed picture: heading + subtitle + space
  * small-print, two-column card grid, privacy line pinned to the bottom. All
@@ -26,17 +32,18 @@ import { CONNECTOR_PACKAGES, type ConnectorId, type ConnectorPackage } from '@po
 import { connectorFocusAtom } from '@/atoms/tab-browser'
 import { useConfirmDialog } from '@/components/ui/confirm-dialog'
 import { useConnectors } from '@/hooks/useConnectors'
+import { useConnectorPairingPrompt } from '@/hooks/useConnectorPairingPrompt'
 import { ConnectCard } from './ConnectCard'
+import { ConnectorPairingDialog } from './ConnectorPairingDialog'
 import { WechatConnectModal } from './WechatConnectModal'
-import { WeComConnectModal } from './WeComConnectModal'
 
 export function ConnectorMarketView() {
   const { t } = useTranslation()
   const { instances, connect, disconnect } = useConnectors()
+  const pairing = useConnectorPairingPrompt(instances)
   const { requestConfirm, confirmElement } = useConfirmDialog()
   const focusSignal = useAtomValue(connectorFocusAtom)
   const [wechatModalOpen, setWechatModalOpen] = useState(false)
-  const [wecomModalOpen, setWecomModalOpen] = useState(false)
 
   const instanceOf = (id: ConnectorId) =>
     instances.find(row => row.connectorId === id) ?? null
@@ -65,20 +72,14 @@ export function ConnectorMarketView() {
       // window as well — the user scans, taps 一键创建 on their phone, and
       // the card flips green with zero manual credentials.
       if (id === 'wecom') toast.info(t('connector.wecom.authorizeOpening'))
-    } catch (error) {
+    } catch {
       // The card keeps/returns its previous state; surface the failure
       // honestly (never a fabricated green). The next push or refresh
-      // re-syncs the view.
+      // re-syncs the view. POO-578 U6: the manual-credential copy is gone
+      // with the path — a synchronous wecom failure states the plain family.
       if (id === 'feishu') toast.error(t('connector.feishu.connectFailed'))
       else if (id === 'dingtalk') toast.error(t('connector.dingtalk.connectFailed'))
-      else if (id === 'wecom') {
-        // U3: a connect without saved credentials fails closed before the
-        // card spins — point back at the modal (说人话).
-        const message = error instanceof Error ? error.message : ''
-        toast.error(message.includes('CREDENTIALS')
-          ? t('connector.wecom.credentialsRequired')
-          : t('connector.wecom.connectFailed'))
-      }
+      else if (id === 'wecom') toast.error(t('connector.wecom.connectFailed'))
       // POO-486 U4 wechat: no toast here — the modal owns the error box
       // (the connect only starts from inside the modal), and later failures
       // ride the CHANGED push's lastConnectFailure (useConnectors toasts).
@@ -134,20 +135,19 @@ export function ConnectorMarketView() {
               key={pkg.id}
               pkg={pkg}
               instance={instanceOf(pkg.id)}
-              instancesVersion={instances}
               onConnect={() => {
-                // WeChat rides its own modal (U0 stub flow); WeCom「+」now
-                // runs the QR pairing flow DIRECTLY (POO-486 真机重设计 —
-                // the official「扫码接入智能机器人」channel; the manual
-                // credentials modal stays reachable via the card's secondary
-                // entry); every other bundle connects straight away.
+                // WeChat rides its own modal (U0 stub flow); WeCom「+」runs
+                // the QR pairing flow DIRECTLY (POO-486 真机重设计 — the
+                // official「扫码接入智能机器人」channel); every other bundle
+                // connects straight away.
                 if (pkg.id === 'wechat') setWechatModalOpen(true)
                 else void handleConnect(pkg.id)
               }}
-              onOpenManualEntry={pkg.id === 'wecom' ? () => setWecomModalOpen(true) : undefined}
+              onRequestPairing={() => pairing.openPairing(pkg.id)}
               onDisconnect={() => void handleDirectDisconnect(pkg.id, disconnect)}
               onDisconnectRequest={() => handleDisconnectRequest(pkg)}
             />
+
           ))}
         </div>
 
@@ -165,16 +165,13 @@ export function ConnectorMarketView() {
         onConnect={() => handleConnect('wechat')}
       />
 
-      <WeComConnectModal
-        open={wecomModalOpen}
-        onOpenChange={setWecomModalOpen}
-        instance={instanceOf('wecom')}
-        onConnect={async (credentials) => {
-          // 保存即测即存: the handshake already passed in the modal; Save
-          // persists the credentials main-side AND starts the connection.
-          await connect('wecom', { wecomCredentials: credentials })
-          toast.info(t('connector.modal.wecom.waiting'))
-        }}
+      <ConnectorPairingDialog
+        open={pairing.activeConnectorId !== null}
+        onOpenChange={(next) => { if (!next) pairing.closePairing() }}
+        connectorName={pairing.activeConnectorId
+          ? t(CONNECTOR_PACKAGES.find(pkg => pkg.id === pairing.activeConnectorId)?.nameKey ?? '')
+          : ''}
+        code={pairing.code}
       />
     </div>
   )

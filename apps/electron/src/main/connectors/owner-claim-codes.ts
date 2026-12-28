@@ -2,7 +2,7 @@
  * POO-513 U6 — the owner CLAIM CODE store (main process, pure memory).
  *
  * The one-time bridge for a connected-but-unclaimed messaging connector:
- * the card shows a 6-digit code, the user sends it to Polo from the platform
+ * the pairing dialog shows a 6-digit code, the user sends it to Polo from the platform
  * chat, the gateway's owner gate redeems it and the sender becomes the row's
  * owner (POO-513 FCHAT-04).
  *
@@ -13,7 +13,7 @@
  *   - rate-limited — at most ONE create per scope per 5 seconds (the card's
  *     auto-refresh cannot hammer a spammable surface);
  *   - memory only — a restart clears everything, which is fine: the code is
- *     a short-lived fallback and the card re-requests one via CLAIM_CODE.
+ *     a short-lived fallback and the pairing dialog re-requests one via CLAIM_CODE.
  *
  * The code comparison happens GATEWAY-side; this store only judges equality
  * of the STORED code against the presented one. Sender-id normalization
@@ -79,7 +79,8 @@ export class OwnerClaimCodeStore {
   /**
    * Issue a code for the scope. Throws CLAIM_CODE_RATE_LIMITED when the
    * previous create for this scope is younger than 5 seconds — the caller
-   * (the CLAIM_CODE RPC) surfaces it; the card's auto-refresh simply skips
+   * (the CLAIM_CODE RPC peeks FIRST, so this only fires when the previous
+   * code died within the interval); the dialog's null-retry simply skips
    * a beat.
    */
   createFor(scope: ClaimCodeScope): IssuedClaimCode {
