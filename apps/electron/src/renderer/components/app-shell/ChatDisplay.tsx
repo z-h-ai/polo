@@ -1839,9 +1839,103 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
   // (it only contributes the id here, which does not change during streaming),
   // and the remaining deps are individually stable across text deltas, so the
   // inputProps memo below holds through a pure streaming storm.
+  // ==========================================================================
+  // POO-567 (Q5-B/Q4-A): the plan card's 要改 / 不做了 exits.
+  //
+  // 要改 (Q5-B): the click ONLY focuses the main composer and prefills the
+  // revise lead-in (via the existing craft:insert-text channel). NO server
+  // call — the plan card stays awaiting and the prefill stays a draft
+  // (PUI-02 semantics). When the user actually SENDS, handleSubmit routes
+  // the text through `resolvePlanReview {action:'revise'}` (the revise exit
+  // marks the old plan superseded and the base's revise turn carries the
+  // marker). The routing is armed per click and validated at send time
+  // against the live transcript — if the plan was resolved in the meantime,
+  // the send falls through the NORMAL path so text is never lost.
+  // ==========================================================================
+  const planReviseTargetRef = React.useRef<{ planPath: string; messageId: string } | null>(null)
+
+  const handleRevisePlan = useCallback((planPath: string | undefined, messageId?: string) => {
+    const current = composerSessionRef.current
+    if (!current) return
+    // Resolve the target against the live transcript — the awaiting plan
+    // this card's button belonged to.
+    const planMessage = current.messages.find(m =>
+      m.role === 'plan'
+      && (messageId ? m.id === messageId : true)
+      && m.planReviewState === undefined
+      && (!planPath || m.planPath === planPath)
+    ) ?? current.messages.findLast(m => m.role === 'plan' && m.planReviewState === undefined)
+    if (!planMessage?.planPath) return
+    planReviseTargetRef.current = { planPath: planMessage.planPath, messageId: planMessage.id }
+    // The established full-replace prefill channel: focus + set draft.
+    window.dispatchEvent(new CustomEvent('craft:insert-text', {
+      detail: { text: t('plan.revisePrefill'), sessionId: current.id },
+    }))
+  }, [t])
+
+  const handleDiscardPlan = useCallback((planPath: string | undefined, messageId?: string) => {
+    const current = composerSessionRef.current
+    if (!current) return
+    const planMessage = current.messages.findLast(m =>
+      m.role === 'plan'
+      && m.planReviewState === undefined
+      && (messageId ? m.id === messageId : true)
+      && (!planPath || m.planPath === planPath)
+    )
+    const targetPath = planMessage?.planPath ?? planPath
+    if (!targetPath) return
+    void window.electronAPI.sessionCommand(current.id, {
+      type: 'resolvePlanReview',
+      action: 'discard',
+      planPath: targetPath,
+    }).catch((error) => {
+      toast.error(t('chat.unknownError'), {
+        description: error instanceof Error ? error.message : String(error),
+      })
+    })
+  }, [t])
+
   const handleSubmit = useCallback((message: string, attachments?: FileAttachment[], skillSlugs?: string[], elementReferences?: WebElementReference[], projectAssetRefs?: ProjectAssetMentionDraft[], fileSelectionReferences?: FileSelectionReference[]) => {
     const session = composerSessionRef.current
     const hasBaseMessage = message.trim().length > 0
+
+    // POO-567 (Q5-B): an armed revise target routes the send through the
+    // revise exit — the text becomes the feedback message (server-side send
+    // path), the old plan is marked superseded immediately. Guards: the
+    // plan must STILL be awaiting (validated live — another window may have
+    // resolved it), and the draft must be text-only (the revise command
+    // carries no attachments; with attachments the normal send acts as the
+    // feedback instead). The arm clears on every send either way.
+    const reviseTarget = planReviseTargetRef.current
+    planReviseTargetRef.current = null
+    if (session && reviseTarget && hasBaseMessage
+      && !attachments?.length && !elementReferences?.length
+      && !projectAssetRefs?.length && !fileSelectionReferences?.length) {
+      const stillAwaiting = session.messages.some(m =>
+        m.role === 'plan'
+        && m.id === reviseTarget.messageId
+        && m.planPath === reviseTarget.planPath
+        && m.planReviewState === undefined
+      )
+      if (stillAwaiting) {
+        void window.electronAPI.sessionCommand(session.id, {
+          type: 'resolvePlanReview',
+          action: 'revise',
+          planPath: reviseTarget.planPath,
+          feedback: message.trim(),
+        }).catch((error) => {
+          toast.error(t('chat.unknownError'), {
+            description: error instanceof Error ? error.message : String(error),
+          })
+        })
+        isStickToBottomRef.current = true
+        requestAnimationFrame(() => {
+          if (!isStickToBottomRef.current) return
+          messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
+        })
+        return
+      }
+    }
     const followUpSection = formatFollowUpSection(pendingFollowUpAnnotations, {
       includeTopSeparator: hasBaseMessage,
     })
@@ -1900,7 +1994,7 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
       if (!isStickToBottomRef.current) return
       messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
     })
-  }, [onSendMessage, isProjectSession, projectPromptTemplates, pendingFollowUpAnnotations])
+  }, [onSendMessage, isProjectSession, projectPromptTemplates, pendingFollowUpAnnotations, t])
 
   // POO-416 review fix 2 (props audit): same frozen-closure hazard as the
   // branch handler — a completed card's follow-up「保存并发送」kept the send
@@ -3032,6 +3126,12 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
                             },
                           }))
                         }}
+                        onRevisePlan={handleRevisePlan}
+                        onDiscardPlan={handleDiscardPlan}
+                        // POO-567 (Q6-A): approval returns to the pre-plan
+                        // base mode; the accept exit never touches the base
+                        // mode, so the session's CURRENT mode IS the original.
+                        planApprovedBaseMode={permissionMode}
                         onPopOut={(text) => {
                           // Open raw markdown source in code viewer
                           setOverlayState({

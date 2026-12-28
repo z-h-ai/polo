@@ -925,6 +925,11 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
         content: message.content,
         messageId: message.id,
         annotations: message.annotations,
+        // POO-565 U4 / POO-567: the review resolution stamped on the plan
+        // message — absent = awaiting review (the exits show), accepted =
+        // approved head, superseded/discarded = historical card.
+        planReviewState: message.planReviewState,
+        planPath: message.planPath,
         displayName: 'Plan',
         timestamp: message.timestamp,
       })
