@@ -73,6 +73,7 @@ initAdminClientIdentity()
 import { join, delimiter } from 'path'
 import { existsSync, readFileSync } from 'fs'
 import { RPC_CHANNELS, LEGACY_OPEN_DEEP_LINK_SCHEME } from '@polo-ai/shared/protocol'
+import type { WorkspacesRecoveryNotice } from '@polo-ai/shared/protocol'
 import { createProductSpaceContextKey } from '@polo-ai/shared/product-spaces'
 import { SessionManager, setSessionPlatform, setSessionRuntimeHooks } from '@polo-ai/server-core/sessions'
 import { registerAllRpcHandlers } from './handlers/index'
@@ -105,6 +106,7 @@ import {
   getWorkspaces,
   getWorkspaceByNameOrId,
   initializeStoredConfigIfMissing,
+  workspaceDataTracesExist,
 } from '@polo-ai/shared/config'
 import { CONFIG_DIR } from '@polo-ai/shared/config/paths'
 import { getDefaultWorkspacesDir } from '@polo-ai/shared/workspaces'
@@ -358,6 +360,44 @@ const electronRuntimeInstance = {
 let publishedElectronRuntime: ElectronRuntimeDiscoveryWriteResult | null = null
 
 const ADMIN_REAUTH_REQUIRED_CHANNEL = 'admin:reauthRequired'
+
+// ---------------------------------------------------------------------------
+// POO-579 U2: workspace recovery notice (main → renderer push).
+//
+// createInitialWindows decides the recovery outcome before any window exists,
+// so a `workspaces:recoveryNotice` push fired right there would reach zero
+// clients (the renderer connects its WS during window load and subscribes in
+// the AppShell hook AFTER React mounts — both later than this moment). The
+// notice therefore parks in `pendingWorkspacesRecoveryNotice` and flushes
+// when (a) a client connects — with short bounded retries so the renderer's
+// React tree has time to mount and subscribe, and (b) opportunistically on
+// later connects while still pending. A push that finds `moduleSink` null
+// (bootstrap failed) stays parked; without a server there is no renderer to
+// tell anyway.
+// ---------------------------------------------------------------------------
+let pendingWorkspacesRecoveryNotice: WorkspacesRecoveryNotice | null = null
+/** Post-connect retry delays (ms): first try + a late safety net for slow mounts. */
+const RECOVERY_NOTICE_FLUSH_DELAYS_MS = [1_500, 5_000]
+const recoveryNoticeFlushTimers: NodeJS.Timeout[] = []
+
+function flushPendingWorkspacesRecoveryNotice(): void {
+  if (!pendingWorkspacesRecoveryNotice || !moduleSink) return
+  try {
+    moduleSink(RPC_CHANNELS.workspaces.RECOVERY_NOTICE, { to: 'all' }, pendingWorkspacesRecoveryNotice)
+    mainLog.info('[workspace-recovery] pushed recovery notice:', pendingWorkspacesRecoveryNotice.source)
+    pendingWorkspacesRecoveryNotice = null
+    for (const timer of recoveryNoticeFlushTimers.splice(0)) clearTimeout(timer)
+  } catch (error) {
+    mainLog.warn('[workspace-recovery] failed to push recovery notice:', error instanceof Error ? error.message : error)
+  }
+}
+
+function queueWorkspacesRecoveryNotice(notice: WorkspacesRecoveryNotice): void {
+  pendingWorkspacesRecoveryNotice = notice
+  // A WebUI / already-connected client can receive it right away; window
+  // clients flush via the onClientConnected hook below.
+  flushPendingWorkspacesRecoveryNotice()
+}
 
 // Messaging gateway: the bootstrap handle is created once sessionManager is
 // available (inside createHandlerDeps) and populated with the WS publisher
@@ -640,16 +680,37 @@ async function createInitialWindows(): Promise<void> {
 
   // If no workspaces exist, create default "My Workspace" on first run
   if (workspaces.length === 0) {
-    // Ensure config file exists (addWorkspace requires it)
-    initializeStoredConfigIfMissing({
+    // POO-579 U2: probe for prior workspace data BEFORE the init below can
+    // create anything — this is what separates a genuine first install
+    // (silent) from「有数据痕迹却走到新建」(reset notice, WSID-05/11).
+    const hadWorkspaceData = workspaceDataTracesExist()
+
+    // Ensure config file exists (addWorkspace requires it). The init now
+    // self-heals first: a successful recovery restores the previous
+    // identities (and their messaging bindings ride the unchanged UUIDs).
+    const initialized = initializeStoredConfigIfMissing({
       workspaces: [],
       activeWorkspaceId: null,
       activeSessionId: null,
     })
-    const defaultPath = join(getDefaultWorkspacesDir(), 'my-workspace')
-    addWorkspace({ rootPath: defaultPath, name: 'My Workspace' })
-    workspaces = getWorkspaces() // Refresh after creation
-    mainLog.info('Created default workspace on first run')
+    workspaces = getWorkspaces() // Refresh — recovery may have restored entries
+
+    if (initialized && workspaces.length > 0) {
+      mainLog.info(`Recovered workspace configuration during startup (${workspaces.length} workspace(s)); no notice shown`)
+    } else {
+      const defaultPath = join(getDefaultWorkspacesDir(), 'my-workspace')
+      addWorkspace({ rootPath: defaultPath, name: 'My Workspace' })
+      workspaces = getWorkspaces() // Refresh after creation
+      // POO-579 U2: a brand-new identity was created DESPITE prior data on
+      // disk — tell the user the workspace was reset (WSID-05). Only this
+      // `created` case pushes; backup/anchor recoveries stay silent.
+      // Gated on `initialized` so an existing-but-empty config (user deleted
+      // all workspaces) keeps the old silent behavior.
+      if (initialized && hadWorkspaceData) {
+        queueWorkspacesRecoveryNotice({ source: 'created' })
+      }
+      mainLog.info('Created default workspace on first run')
+    }
   }
 
   const validWorkspaceIds = workspaces.map(ws => ws.id)
@@ -1420,6 +1481,15 @@ app.whenReady().then(async () => {
         }),
         onClientConnected: ({ clientId, webContentsId }) => {
           if (webContentsId != null) clientMap.set(webContentsId, clientId)
+          // POO-579 U2: a renderer just connected — give its React tree a
+          // moment to mount and subscribe, then flush the parked recovery
+          // notice (bounded retries; the first successful push clears the
+          // pending state and the later timers become no-ops).
+          if (pendingWorkspacesRecoveryNotice) {
+            for (const delayMs of RECOVERY_NOTICE_FLUSH_DELAYS_MS) {
+              recoveryNoticeFlushTimers.push(setTimeout(flushPendingWorkspacesRecoveryNotice, delayMs))
+            }
+          }
         },
         cleanupClientResources: (clientId) => {
           disconnectCliManagedClient(clientId)
