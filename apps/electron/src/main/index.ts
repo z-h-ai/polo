@@ -73,6 +73,7 @@ initAdminClientIdentity()
 import { join, delimiter } from 'path'
 import { existsSync, readFileSync } from 'fs'
 import { RPC_CHANNELS, LEGACY_OPEN_DEEP_LINK_SCHEME } from '@polo-ai/shared/protocol'
+import type { WorkspacesRecoveryNotice } from '@polo-ai/shared/protocol'
 import { createProductSpaceContextKey } from '@polo-ai/shared/product-spaces'
 import { SessionManager, setSessionPlatform, setSessionRuntimeHooks } from '@polo-ai/server-core/sessions'
 import { registerAllRpcHandlers } from './handlers/index'
@@ -105,7 +106,15 @@ import {
   getWorkspaces,
   getWorkspaceByNameOrId,
   initializeStoredConfigIfMissing,
+  // POO-579 U2 (review 8): the default workspace folder/name literals are
+  // shared with the recovery claim scan — one constant, one meaning.
+  DEFAULT_WORKSPACE_FOLDER_NAME,
+  DEFAULT_WORKSPACE_NAME,
+  // POO-579 U2 (review 10, review round 2): the createInitialWindows
+  // recovery-branch decision — shared, next to the semantics it decides on.
+  decideWorkspaceStartupAction,
 } from '@polo-ai/shared/config'
+import type { StoredConfigInitOutcome } from '@polo-ai/shared/config'
 import { CONFIG_DIR } from '@polo-ai/shared/config/paths'
 import { getDefaultWorkspacesDir } from '@polo-ai/shared/workspaces'
 import { initializeDocs } from '@polo-ai/shared/docs'
@@ -358,6 +367,41 @@ const electronRuntimeInstance = {
 let publishedElectronRuntime: ElectronRuntimeDiscoveryWriteResult | null = null
 
 const ADMIN_REAUTH_REQUIRED_CHANNEL = 'admin:reauthRequired'
+
+// ---------------------------------------------------------------------------
+// POO-579 U2 (review 2): workspace recovery notice — PULL, not push.
+//
+// createInitialWindows decides the recovery outcome before any window exists,
+// and a renderer may take longer than any fixed retry schedule to mount —
+// the old push + 1.5s/5s retimer mechanism dropped the notice whenever the
+// renderer booted slower than the last retry. The notice now parks in
+// `pendingWorkspacesRecoveryNotice` and is handed to whichever renderer
+// invokes `workspaces:recoveryTake` first (handler registered beside the
+// settings trio below, once bootstrapServer resolved); the take returns it
+// and clears it, so exactly one window tells the user 「工作区已重置」.
+// A renderer that finds nothing pending gets null. The diag event
+// `config_recovered` is unrelated and unaffected.
+// ---------------------------------------------------------------------------
+let pendingWorkspacesRecoveryNotice: WorkspacesRecoveryNotice | null = null
+
+function parkWorkspacesRecoveryNotice(notice: WorkspacesRecoveryNotice): void {
+  pendingWorkspacesRecoveryNotice = notice
+  mainLog.info('[workspace-recovery] parked recovery notice:', notice.source)
+}
+
+/** One-shot take: return the parked notice and clear it (null when none). */
+function takeWorkspacesRecoveryNotice(): WorkspacesRecoveryNotice | null {
+  const notice = pendingWorkspacesRecoveryNotice
+  pendingWorkspacesRecoveryNotice = null
+  if (notice) mainLog.info('[workspace-recovery] renderer took recovery notice:', notice.source)
+  return notice
+}
+
+// POO-579 U2 (review 1): the config-init outcome captured by the bootstrap
+// (single authoritative initialization) and consumed by createInitialWindows.
+// Null until bootstrapServer resolves; the startup path falls back to running
+// the initialization itself when bootstrap never got there.
+let bootstrapConfigInit: StoredConfigInitOutcome | null = null
 
 // Messaging gateway: the bootstrap handle is created once sessionManager is
 // available (inside createHandlerDeps) and populated with the WS publisher
@@ -640,16 +684,36 @@ async function createInitialWindows(): Promise<void> {
 
   // If no workspaces exist, create default "My Workspace" on first run
   if (workspaces.length === 0) {
-    // Ensure config file exists (addWorkspace requires it)
-    initializeStoredConfigIfMissing({
+    // POO-579 U2 (review 1): consume the bootstrap's config-init outcome —
+    // the single authoritative initialization that already ran before any
+    // window existed. A second initializeStoredConfigIfMissing here could
+    // never observe the init action, so the outcome travels on the
+    // bootstrapServer instance instead. Fall back to running the
+    // initialization only when bootstrap never got there.
+    const configInit: StoredConfigInitOutcome = bootstrapConfigInit ?? initializeStoredConfigIfMissing({
       workspaces: [],
       activeWorkspaceId: null,
       activeSessionId: null,
     })
-    const defaultPath = join(getDefaultWorkspacesDir(), 'my-workspace')
-    addWorkspace({ rootPath: defaultPath, name: 'My Workspace' })
-    workspaces = getWorkspaces() // Refresh after creation
-    mainLog.info('Created default workspace on first run')
+    workspaces = getWorkspaces() // Refresh — recovery may have restored entries
+
+    // POO-579 U2 (review 10): the branch decision is a pure, unit-tested
+    // function — entries win over the default workspace (review 7), and the
+    // notice fires only for a fresh identity created despite prior data.
+    const action = decideWorkspaceStartupAction(workspaces.length, configInit)
+    if (action.kind === 'use-recovered') {
+      mainLog.info(`Recovered workspace configuration during startup (${workspaces.length} workspace(s)); no notice shown`)
+    } else {
+      const defaultPath = join(getDefaultWorkspacesDir(), DEFAULT_WORKSPACE_FOLDER_NAME)
+      addWorkspace({ rootPath: defaultPath, name: DEFAULT_WORKSPACE_NAME })
+      workspaces = getWorkspaces() // Refresh after creation
+      // The renderer pulls the parked notice via workspaces:recoveryTake
+      // (review 2); only this `created`-despite-traces case ever parks one.
+      if (action.notice) {
+        parkWorkspacesRecoveryNotice(action.notice)
+      }
+      mainLog.info('Created default workspace on first run')
+    }
   }
 
   const validWorkspaceIds = workspaces.map(ws => ws.id)
@@ -1456,6 +1520,15 @@ app.whenReady().then(async () => {
       oauthFlowStore = instance.oauthFlowStore
       moduleSink = instance.wsServer.push.bind(instance.wsServer)
       moduleClientResolver = resolveClientId
+      // POO-579 U2 (review 1): the bootstrap's config-init outcome feeds the
+      // createInitialWindows decision below (recovery source + prior-data
+      // probe taken BEFORE the config was initialized).
+      bootstrapConfigInit = instance.configInit
+
+      // POO-579 U2 (review 2): the recovery notice is PULLED by the renderer.
+      // Registered beside the settings trio above (the take closure reads
+      // this module's parked notice; one-shot — return and clear).
+      instance.wsServer.handle(RPC_CHANNELS.workspaces.RECOVERY_TAKE, async () => takeWorkspacesRecoveryNotice())
 
       // POO-467 整合修复 (失焦＝不看了): window focus/blur/closed drive the
       // session layer's attention set — the bell answers 「token 活 且 所属

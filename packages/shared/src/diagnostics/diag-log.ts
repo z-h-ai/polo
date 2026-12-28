@@ -107,9 +107,11 @@ const EVENT_FIELDS = {
   // POO-576/579：只记计数与代码，不记账号/空间。`connector_boot_reset` = 启动
   // 清扫把残留的 connecting 行复位（`reason` 为固定机器码）；
   // `config_recovered` = 工作区配置恢复的来源（`source` 为闭合词表：
-  // recovered_backup | claimed_anchors | claimed_unique | created）。
+  // recovered_backup | claimed_anchors | claimed_unique | created；review 8:
+  // `reason` 为 recovery notes 的固定机器码 —— reset-marker |
+  // lone-unanchored-data-dir | ambiguous-unanchored-dirs）。
   connector_boot_reset: ['connector', 'reason'],
-  config_recovered: ['source'],
+  config_recovered: ['source', 'reason'],
   // POO-255: high-frequency failure families. The closure record of a
   // coalescing window is the latest representative plus `suppressedCount`.
   attachment_store_failed: ['stage', 'errorCode', 'errorSummary', 'isProjectSession', 'attachmentType', 'suppressedCount'],

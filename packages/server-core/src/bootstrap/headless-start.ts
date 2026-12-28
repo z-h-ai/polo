@@ -3,6 +3,7 @@ import { uptime as osUptime } from 'node:os'
 import { join } from 'node:path'
 import { OAuthFlowStore } from '@polo-ai/shared/auth'
 import { ensureConfigDir, initializeStoredConfigIfMissing } from '@polo-ai/shared/config'
+import type { StoredConfigInitOutcome } from '@polo-ai/shared/config'
 import { CONFIG_DIR } from '@polo-ai/shared/config/paths'
 import { setBundledAssetsRoot } from '@polo-ai/shared/utils'
 import { WsRpcServer, type WsRpcTlsOptions } from '../transport/server'
@@ -80,6 +81,15 @@ export interface ServerInstance<TSessionManager> {
   token: string
   /** Context for server-level RPC handlers (status, health, active sessions). */
   serverHandlerContext: ServerHandlerContext
+  /**
+   * POO-579 U2 (review 1): outcome of the startup config initialization —
+   * the recovery source and the prior-data probe the bootstrap made BEFORE
+   * initializing. The desktop startup chain consumes this instead of calling
+   * initializeStoredConfigIfMissing a second time (whose boolean could never
+   * be `true` after bootstrap already initialized). Null when this runtime
+   * did not bootstrap the shared config (`bootstrapSharedConfig: false`).
+   */
+  configInit: StoredConfigInitOutcome | null
   stop: () => Promise<void>
 }
 
@@ -261,17 +271,23 @@ function bootstrapConfigArtifacts(platform: PlatformServices): void {
   platform.logger.info('[bootstrap] Config artifacts initialized')
 }
 
-function ensureGlobalConfigExists(platform: PlatformServices): void {
-  const created = initializeStoredConfigIfMissing({
+function ensureGlobalConfigExists(platform: PlatformServices): StoredConfigInitOutcome {
+  const outcome = initializeStoredConfigIfMissing({
     workspaces: [],
     activeWorkspaceId: null,
     activeSessionId: null,
   })
-  if (!created) {
+  if (!outcome.initialized) {
     platform.logger.info('[bootstrap] Global config found')
-    return
+    return outcome
   }
-  platform.logger.info('[bootstrap] Initialized missing global config')
+  // WSID-02 semantics: the init covers missing AND unreadable AND emptied
+  // (workspaces:[] with on-disk traces) configs; the source names what the
+  // new config was built from, `deliberate-reset` marks an honored reset.
+  platform.logger.info(
+    `[bootstrap] Initialized global config (source: ${outcome.source ?? 'none'}${outcome.deliberateReset ? ', deliberate-reset' : ''})`,
+  )
+  return outcome
 }
 
 export async function bootstrapServer<TSessionManager, THandlerDeps>(
@@ -300,9 +316,14 @@ export async function bootstrapServer<TSessionManager, THandlerDeps>(
 
   options.applyPlatformToSubsystems?.(platform)
 
+  // POO-579 U2 (review 1): the config-init outcome (recovery source +
+  // prior-data probe) is captured HERE — before any window exists — and
+  // attached to the instance below, so the desktop startup chain can decide
+  // the「工作区已重置」notice from a single authoritative initialization.
+  let configInit: StoredConfigInitOutcome | null = null
   if (options.bootstrapSharedConfig !== false) {
     bootstrapConfigArtifacts(platform)
-    ensureGlobalConfigExists(platform)
+    configInit = ensureGlobalConfigExists(platform)
   }
   if (options.useServerLock !== false) {
     acquireServerLock(platform.logger)
@@ -449,6 +470,7 @@ export async function bootstrapServer<TSessionManager, THandlerDeps>(
     protocol: wsServer.protocol,
     token: serverToken,
     serverHandlerContext,
+    configInit,
     stop,
   }
 }
