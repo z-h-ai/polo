@@ -271,7 +271,7 @@ describe('plan-review: U5 unattended branch (D17)', () => {
 
 describe('plan-review: the three exits (D3)', () => {
   it('accept closes the overlay, keeps the base mode, marks accepted, and NEVER emits permission_mode_changed', async () => {
-    const managed = makeManaged({ planMode: true })
+    const managed = makeManaged({ planMode: true, permissionMode: 'ask' })
     const { host, calls } = makeHost(managed)
     managed.messages.push({ id: 'p1', role: 'plan', planPath: '/tmp/p.md' })
     managed.pendingPlanReview = { planPath: '/tmp/p.md', planMessageId: 'p1', submittedAt: 1 }
@@ -281,6 +281,9 @@ describe('plan-review: the three exits (D3)', () => {
     expect(managed.planMode).toBe(false)
     expect(calls.some(c => c.kind === 'setPlanMode' && c.detail?.value === false)).toBe(true)
     expect((managed.messages.find(m => m.id === 'p1') as { planReviewState?: string }).planReviewState).toBe('accepted')
+    // POO-567 review P2-1: the accept-time base mode rides the plan message —
+    // the approved card header never drifts after a later base-mode switch.
+    expect((managed.messages.find(m => m.id === 'p1') as { planApprovedBaseMode?: string }).planApprovedBaseMode).toBe('ask')
     // No message sent by the exit itself (the caller sends the approval text).
     expect(host.sentUserMessages).toHaveLength(0)
     // PLAN-03: NO permission_mode_changed anywhere in the transition.
@@ -289,6 +292,16 @@ describe('plan-review: the three exits (D3)', () => {
     expect(managed.pendingPlanReview).toBeUndefined()
     expect(managed.goalPlanReviewPending).toBeUndefined()
     expect(calls.some(c => c.kind === 'persist')).toBe(true)
+  })
+
+  it('accept records the approval-time base mode even when it is allow-all (P2-1)', async () => {
+    const managed = makeManaged({ planMode: true, permissionMode: 'allow-all' })
+    const { host } = makeHost(managed)
+    managed.messages.push({ id: 'p2', role: 'plan', planPath: '/tmp/q.md' })
+    managed.pendingPlanReview = { planPath: '/tmp/q.md', planMessageId: 'p2', submittedAt: 2 }
+
+    await resolvePlanReview(host, managed, { action: 'accept', planPath: '/tmp/q.md' })
+    expect((managed.messages.find(m => m.id === 'p2') as { planApprovedBaseMode?: string }).planApprovedBaseMode).toBe('allow-all')
   })
 
   it('accept on a plan-off session is a no-op for the overlay (no setPlanMode call)', async () => {

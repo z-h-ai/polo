@@ -929,6 +929,10 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
         // message — absent = awaiting review (the exits show), accepted =
         // approved head, superseded/discarded = historical card.
         planReviewState: message.planReviewState,
+        // POO-567 review P2-1: the base mode recorded at accept time — the
+        // approved header reads it so a later base-mode switch never rewrites
+        // history (undefined on pre-stamp records → the caller's fallback).
+        planApprovedBaseMode: message.planApprovedBaseMode,
         planPath: message.planPath,
         displayName: 'Plan',
         timestamp: message.timestamp,

@@ -45,6 +45,8 @@ export interface ManagedSessionLike {
   workspace: { id?: string }
   messages: Array<Partial<Message> & { id: string; role: string; planPath?: string; planReviewState?: 'superseded' | 'accepted' | 'discarded'; planReview?: { action: 'revise'; planPath: string }; toolName?: string; toolStatus?: string }>
   lastMessageRole?: string
+  /** The base permission mode (POO-567 review P2-1: recorded at accept time). */
+  permissionMode?: 'ask' | 'allow-all'
   /** The plan overlay (POO-565). */
   planMode?: boolean
   /** POO-565 U4: pending plan review record (persisted on the session header). */
@@ -263,8 +265,16 @@ export async function resolvePlanReview(
       if (managed.planMode === true) {
         host.setSessionPlanMode(managed.id, false)
       }
-      if (planMessage) planMessage.planReviewState = 'accepted'
-      sessionLog.info(`Plan accepted in session ${managed.id} (planMode off, base mode untouched)`)
+      if (planMessage) {
+        planMessage.planReviewState = 'accepted'
+        // POO-567 review P2-1: record the base mode AT ACCEPT TIME on the
+        // plan message — the approved card header reads the recorded value
+        // so a later base-mode switch never rewrites history.
+        if (managed.permissionMode === 'ask' || managed.permissionMode === 'allow-all') {
+          ;(planMessage as { planApprovedBaseMode?: 'ask' | 'allow-all' }).planApprovedBaseMode = managed.permissionMode
+        }
+      }
+      sessionLog.info(`Plan accepted in session ${managed.id} (planMode off, base mode untouched, approvedBaseMode=${managed.permissionMode})`)
       break
     }
     case 'revise': {

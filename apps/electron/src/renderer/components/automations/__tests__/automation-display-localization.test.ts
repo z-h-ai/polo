@@ -39,14 +39,17 @@ describe('getPermissionDisplayName', () => {
   it('maps stored mode values to localized labels and never rewrites them', () => {
     // POO-567: the retired 'safe' spellings display as Plan (D8) — the
     // stored value itself is never rewritten.
+    // POO-567 review P2-4: a MISSING mode is the workspace default
+    // (allow-all, 完全访问) — not the plan overlay.
     i18n.changeLanguage('en')
     expect(getPermissionDisplayName('safe')).toBe('Plan')
     expect(getPermissionDisplayName('ask')).toBe('Ask')
     expect(getPermissionDisplayName('allow-all')).toBe('Execute')
-    expect(getPermissionDisplayName(undefined)).toBe('Plan')
+    expect(getPermissionDisplayName(undefined)).toBe('Execute')
 
     i18n.changeLanguage('zh-Hans')
     expect(getPermissionDisplayName('safe')).toBe('计划')
+    expect(getPermissionDisplayName(undefined)).toBe('完全访问')
     expect(getPermissionDisplayName('allow-all')).toBe('完全访问')
     i18n.changeLanguage('en')
   })

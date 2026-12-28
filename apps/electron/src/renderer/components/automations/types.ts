@@ -359,11 +359,14 @@ export const PERMISSION_DISPLAY_NAMES: Record<PermissionMode, string> = {
 // POO-565: stored automation records keep the legacy 'safe' spelling (the
 // schema retains it for存量), so the display accepts the raw stored string.
 // POO-567 (Explore 清单清理): the retired read-only spellings decode through
-// the storage-boundary codec (lint:legacy-safe-mode), and — like a missing
-// mode — display under the overlay's single name, Plan (D8); the mode.safe
+// the storage-boundary codec (lint:legacy-safe-mode), and the mode.safe
 // label key is gone.
+// POO-567 review P2-4: a MISSING mode is not the plan overlay — the default
+// equals the workspace default (DEFAULT_PERMISSION_MODE = allow-all, 完全
+// 访问), so it displays the allow-all name; only an explicit overlay record
+// shows Plan (D8).
 export function getPermissionDisplayName(mode?: PermissionMode | string): string {
-  if (!mode) return i18n.t('mode.planDisplayName')
+  if (!mode) return i18n.t('mode.allow-all')
   const decoded = decodePermissionState({ permissionMode: mode })
   if (decoded?.planMode) return i18n.t('mode.planDisplayName')
   const runtime = decoded?.permissionMode ?? mode

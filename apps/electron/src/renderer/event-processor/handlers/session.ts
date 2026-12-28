@@ -1145,7 +1145,16 @@ export function handlePlanReviewResolved(
               : m
           }
           return m.role === 'plan' && m.planPath === event.planPath && awaiting
-            ? { ...m, planReviewState: (event.action === 'accept' ? 'accepted' : event.action === 'revise' ? 'superseded' : 'discarded') as 'accepted' | 'superseded' | 'discarded' }
+            ? {
+              ...m,
+              planReviewState: (event.action === 'accept' ? 'accepted' : event.action === 'revise' ? 'superseded' : 'discarded') as 'accepted' | 'superseded' | 'discarded',
+              // POO-567 review P2-1: the live session's mode IS the base mode
+              // at accept (the accept exit never touches it) — the same value
+              // the base records on the persisted plan message.
+              ...(event.action === 'accept' && (session.permissionMode === 'ask' || session.permissionMode === 'allow-all')
+                ? { planApprovedBaseMode: session.permissionMode }
+                : {}),
+            }
             : m
         }),
       },
