@@ -83,6 +83,12 @@ describe("release-gate.sh step list", () => {
     // 变量名（$X，→ 查找 X\xef），审计路径此前从未真正执行过，这里钉住。
     expect(script).toContain('sandbox-exec -p "$SANDBOX_PROFILE" /bin/ls "$REAL_CONFIG_DIR"');
     expect(script).toContain("── sandbox audit → FAILED（金丝雀 deny 条目在 log show 里找不到：拦截与审计脱节，fail-closed；日志见 ${CANARY_AUDIT_LOG}）");
+    // WSID-08 裁决：审计分三类——写触碰失败；legacy 凭据位置读触碰豁免并计数；
+    // 其余读触碰（尤其 config.json 本体）失败。
+    expect(script).toContain('*" file-write"*)');
+    expect(script).toContain('*" ${REAL_CONFIG_DIR}/credentials.enc"*|*".credentials.enc."*|*" ${REAL_CONFIG_DIR}")');
+    expect(script).toContain("legacy credentials 读触碰 ${legacy_count} 条（有意保留）");
+    expect(script).toContain("写触碰 ${write_count} 条、非 legacy 读触碰 ${read_count} 条");
     // 复审条目 8：非 macOS 结论行标注沙箱证明仅 macOS。
     expect(script).toContain("（沙箱证明仅 macOS）");
   });

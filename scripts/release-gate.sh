@@ -37,7 +37,14 @@
 #
 # POO-579 U1 机器闸（macOS）：三步门禁整体跑在 sandbox-exec 沙箱里——拒绝
 # 读写真实配置目录（`$HOME/.polo-ai` 的 realpath），门禁跑完后用 `log show`
-# 审计沙箱 deny 条目，出现涉真实配置目录的访问即门禁失败（fail-closed）。
+# 审计沙箱 deny 条目。审计按卡 WSID-08 的原意「真实配置目录零写入」分三类：
+#   1. 写触碰：deny 为 file-write* 且路径在真实配置目录内 → 门禁失败；
+#   2. legacy 读触碰：deny 为 file-read* 且路径属于 POO-551 有意保留的旧凭据
+#      位置（secure-storage 的 DEFAULT_CREDENTIALS_DIR 本身，与其下的
+#      credentials.enc*）→ 豁免，结论里列出条目数；
+#   3. 其余读触碰：除 2 之外的 file-read*（尤其 config.json 本体）→ 门禁失败。
+# log show 本身失败也按失败处理（fail-closed：机器闸不允许「无法核对」静默
+# 变绿）。
 # 沙箱起跑前先用同一 profile 故意 deny 读一次真实目录（金丝雀）：读被拦才算
 # 沙箱真的在工作；审计时要求金丝雀的 deny 条目能在 log show 里找到，找不到
 # 即门禁失败——防「成功但看不见」的 fail-open。
@@ -209,10 +216,13 @@ done
 # POO-579 U1：门禁跑完后审计沙箱 deny 日志——两段核对，都 fail-closed：
 # 1. 金丝雀可见性：起跑前那个「预期被拒」的读取必须能在 log show 里找到
 #    （deny 且涉 .polo-ai）。找不到说明「沙箱在拦」与「日志看得见」脱节，
-#    后面的零条目审计就没有证明力，按失败处理（复审条目 7）。
-# 2. 门禁窗口零条目：三步起跑之后的窗口内，涉真实配置目录的 deny 条目出现
-#    即门禁失败。log show 本身失败也按失败处理（机器闸不允许「无法核对」
-#    静默变绿）。非 macOS 无沙箱，跳过两段审计。
+#    后面的分类审计就没有证明力，按失败处理（复审条目 7）。
+# 2. 门禁窗口分类核对（WSID-08 原意「真实配置目录零写入」）：把涉 .polo-ai
+#    的 deny 条目分三类——写触碰（file-write*）失败；legacy 凭据位置读触碰
+#    （DEFAULT_CREDENTIALS_DIR 本身与其下 credentials.enc*，POO-551 有意
+#    保留）豁免并计数；其余读触碰（尤其 config.json 本体）失败。
+#    log show 本身失败也按失败处理（机器闸不允许「无法核对」静默变绿）。
+#    非 macOS 无沙箱，跳过两段审计。
 if [ "$IS_MACOS" -eq 1 ]; then
   CANARY_AUDIT_LOG="${TMPDIR:-/tmp}/release-gate-sandbox-canary.$$.log"
   SANDBOX_AUDIT_LOG="${TMPDIR:-/tmp}/release-gate-sandbox-deny.$$.log"
@@ -230,13 +240,30 @@ if [ "$IS_MACOS" -eq 1 ]; then
     fail=1
   fi
 
-  echo "── sandbox audit: log show（门禁窗口内 deny 且路径含 .polo-ai 的条目）"
+  echo "── sandbox audit: log show 分类核对（写触碰 / legacy 读 / 其余读）"
   if /usr/bin/log show --start "$GATE_START_TIME" --style compact --predicate 'eventMessage CONTAINS "Sandbox:"' >"$SANDBOX_AUDIT_LOG" 2>&1; then
-    if grep -F 'deny(' "$SANDBOX_AUDIT_LOG" | grep -F '.polo-ai' >/dev/null; then
-      echo "── sandbox audit → FAILED（沙箱内发生了对真实配置目录的访问，deny 日志见 ${SANDBOX_AUDIT_LOG}）"
+    write_count=0
+    legacy_count=0
+    read_count=0
+    read_sample=''
+    while IFS= read -r deny_line; do
+      case "$deny_line" in
+        *" file-write"*)
+          write_count=$((write_count + 1)) ;;
+        *" ${REAL_CONFIG_DIR}/credentials.enc"*|*".credentials.enc."*|*" ${REAL_CONFIG_DIR}")
+          legacy_count=$((legacy_count + 1)) ;;
+        *deny*)
+          read_count=$((read_count + 1))
+          if [ -z "$read_sample" ]; then
+            read_sample="$deny_line"
+          fi ;;
+      esac
+    done < <(grep -F 'deny(' "$SANDBOX_AUDIT_LOG" | grep -F '.polo-ai')
+    if [ "$write_count" -gt 0 ] || [ "$read_count" -gt 0 ]; then
+      echo "── sandbox audit → FAILED（写触碰 ${write_count} 条、非 legacy 读触碰 ${read_count} 条，样例：${read_sample}；deny 日志见 ${SANDBOX_AUDIT_LOG}）"
       fail=1
     else
-      echo "── sandbox audit → ok（无涉真实配置目录的 deny 条目）"
+      echo "── sandbox audit → ok（写触碰 0 条、其余读触碰 0 条；legacy credentials 读触碰 ${legacy_count} 条（有意保留））"
       rm -f "$SANDBOX_AUDIT_LOG"
     fi
   else
