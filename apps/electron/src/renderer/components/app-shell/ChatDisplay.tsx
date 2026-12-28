@@ -272,6 +272,9 @@ interface ChatDisplayProps {
   /** Current permission mode */
   permissionMode?: PermissionMode
   onPermissionModeChange?: (mode: PermissionMode) => void
+  /** POO-565/POO-567: the session plan overlay — chip face + Q3-B placeholder. */
+  planMode?: boolean
+  onPlanModeChange?: (value: boolean) => void
   /** Enabled permission modes for Shift+Tab cycling */
   enabledModes?: PermissionMode[]
   // Input value preservation (controlled from parent)
@@ -675,6 +678,8 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
   // POO-363 规则 01: default to the shared default mode, not a hardcoded one.
   permissionMode = DEFAULT_PERMISSION_MODE,
   onPermissionModeChange,
+  planMode = false,
+  onPlanModeChange,
   enabledModes,
   // Input value preservation
   inputValue,
@@ -2471,6 +2476,10 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
     textareaRef,
     currentModel,
     enabledModes,
+    // POO-567: the plan overlay rides the composer too — the compact chip
+    // face and the Q3-B placeholder.
+    planMode,
+    onPlanModeChange,
     structuredInput,
     onStructuredResponse: handleStructuredResponse,
     inputValue,
@@ -2546,6 +2555,8 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
     textareaRef,
     currentModel,
     enabledModes,
+    planMode,
+    onPlanModeChange,
     structuredInput,
     handleStructuredResponse,
     inputValue,
@@ -3147,6 +3158,8 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
             compactMode={compactMode}
             permissionMode={permissionMode}
             onPermissionModeChange={onPermissionModeChange}
+            planMode={planMode}
+            onPlanModeChange={onPlanModeChange}
             tasks={backgroundTasks}
             sessionId={session.id}
             sessionFolderPath={sessionFolderPath}

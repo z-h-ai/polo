@@ -143,6 +143,12 @@ export interface AppShellContextType {
   pendingCredentials: Map<string, CredentialRequest[]>
   /** Pending agent questions per session (request_user_input) — at most one per session */
   pendingQuestions: Map<string, QuestionRequest>
+  /**
+   * POO-567 (D4/Q7-C): the model's pending plan-mode confirmation capsule
+   * per session — at most one per session. Rendered as the non-modal pill
+   * above the composer; revives after refresh/restart via the Session DTO.
+   */
+  pendingPlanModeRequests: Map<string, { requestId: string; reason: string; createdAt: number }>
   /** Get draft input text for a session - reads from ref without triggering re-renders */
   getDraft: (sessionId: string) => string
   /** Get persisted attachment refs (path + name) for a session's draft - no file IO */
@@ -490,6 +496,15 @@ export function usePendingCredential(sessionId: string): CredentialRequest | und
 export function usePendingQuestion(sessionId: string): QuestionRequest | undefined {
   const { pendingQuestions } = useAppShellContext()
   return pendingQuestions.get(sessionId)
+}
+
+/**
+ * POO-567 (D4/Q7-C): the pending plan-mode confirmation capsule for a
+ * session (at most one per session).
+ */
+export function usePendingPlanModeRequest(sessionId: string): { requestId: string; reason: string; createdAt: number } | undefined {
+  const { pendingPlanModeRequests } = useAppShellContext()
+  return pendingPlanModeRequests.get(sessionId)
 }
 
 /**

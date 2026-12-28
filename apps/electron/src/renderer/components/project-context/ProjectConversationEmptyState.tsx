@@ -6,7 +6,7 @@ import { toast } from 'sonner'
 import { PanelLeft } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { PanelHeader } from '@/components/app-shell/PanelHeader'
-import { PermissionModeDropdown } from '@/components/app-shell/ActiveOptionBadges'
+import { PlanModeChip } from '@/components/app-shell/input/PlanModeChip'
 import { PanelHeaderCenterButton } from '@/components/ui/PanelHeaderCenterButton'
 import { ProjectContextTabs, ProjectContextViewButtons, type ProjectContextTab } from '@/components/project-context/ProjectContextTabs'
 import { ProjectViewBackButton } from '@/components/project-context/ProjectViewBackButton'
@@ -175,6 +175,14 @@ export function ProjectConversationEmptyState({
   const activePermissionMode: PermissionMode = (
     modeState.key === draftKey ? modeState.mode : draft.permissionMode
   ) ?? defaultPermissionMode ?? DEFAULT_PERMISSION_MODE
+  // POO-567: the plan-overlay half of the draft mirrors into state the same
+  // way — the mutable draft object alone never re-renders, so the chip face
+  // (and the Q3-B placeholder) must read this mirror.
+  const [planState, setPlanState] = useState<{ key: string; value: boolean }>({
+    key: draftKey,
+    value: draft.planMode === true,
+  })
+  const activePlanMode = planState.key === draftKey ? planState.value : draft.planMode === true
 
   const handlePermissionModeChange = useCallback((mode: PermissionMode) => {
     draft.permissionMode = mode
@@ -187,6 +195,13 @@ export function ProjectConversationEmptyState({
     draft.syncedDefaultPermissionMode = defaultPermissionMode
     setModeState({ key: draftKey, mode })
   }, [draft, draftKey, defaultPermissionMode])
+
+  // POO-567: the landing draft's plan-overlay toggle — the PlanModeChip's
+  // plan row and the FreeFormInput placeholder/compact chip face.
+  const handlePlanModeChange = useCallback((value: boolean) => {
+    draft.planMode = value
+    setPlanState({ key: draftKey, value })
+  }, [draft, draftKey])
 
   // POO-391 缺陷② (fix-E): a NEVER-MESSAGED empty draft follows the workspace
   // permission defaults. 「新建会话」 in a committed space re-lands THIS surface
@@ -639,6 +654,9 @@ export function ProjectConversationEmptyState({
   // permission mode is untouched.
   useAction('chat.cyclePermissionMode', () => {
     draft.planMode = !(draft.planMode === true)
+    // POO-567: mirror into state so the chip face re-renders (the mutable
+    // draft alone never triggers a render).
+    setPlanState({ key: draftKey, value: draft.planMode === true })
   }, {
     enabled: () => !projectPaneVisible && !hasOpenOverlay(),
   })
@@ -784,12 +802,16 @@ export function ProjectConversationEmptyState({
               currentModel=""
               permissionMode={activePermissionMode}
               onPermissionModeChange={handlePermissionModeChange}
+              planMode={activePlanMode}
+              onPlanModeChange={handlePlanModeChange}
               enabledModes={enabledModes}
               toolbarLeadingSlot={!isCompactMode ? (
-                <PermissionModeDropdown
+                <PlanModeChip
                   variant="toolbar"
                   permissionMode={activePermissionMode}
+                  planMode={activePlanMode}
                   onPermissionModeChange={handlePermissionModeChange}
+                  onPlanModeChange={handlePlanModeChange}
                 />
               ) : undefined}
               inputValue={composerInputValue}

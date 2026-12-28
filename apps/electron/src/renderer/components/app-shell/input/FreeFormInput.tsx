@@ -280,6 +280,12 @@ export interface FreeFormInputProps {
   onPermissionModeChange?: (mode: PermissionMode) => void
   /** Enabled permission modes for Shift+Tab cycling (min 2 modes) */
   enabledModes?: PermissionMode[]
+  /**
+   * POO-565/POO-567: the session plan overlay. Drives the composer's gray
+   * 计划 chip face (compact) and the Q3-B plan placeholder.
+   */
+  planMode?: boolean
+  onPlanModeChange?: (value: boolean) => void
   // Controlled input value (for persisting across mode switches and conversation changes)
   /** Current input value - if provided, component becomes controlled */
   inputValue?: string
@@ -462,6 +468,8 @@ export function FreeFormInput({
   permissionMode = DEFAULT_PERMISSION_MODE,
   onPermissionModeChange,
   enabledModes = DEFAULT_CYCLABLE_PERMISSION_MODES,
+  planMode = false,
+  onPlanModeChange,
   inputValue,
   onInputChange,
   attachmentsValue,
@@ -584,7 +592,12 @@ export function FreeFormInput({
     return rows
   }, [compactMode, enabledModes.length, sendMessageKey, t])
 
-  const effectivePlaceholderProp = projectComposer
+  // POO-567 (Q3-B): with the plan overlay on, the placeholder switches to
+  // the plan-aware line — the single composer-level cue that the next send
+  // produces a plan first (workbench拍板：覆盖默认提示语).
+  const effectivePlaceholderProp = planMode
+    ? t('plan.composerPlaceholder')
+    : projectComposer
     // U13: the project composer never rotates the shortcut/# hints. The
     // single stable line follows the REAL sendMessageKey preference: Enter
     // senders see「输入问题，按回车发送」， ⌘/Ctrl+Enter senders see
@@ -2692,6 +2705,8 @@ export function FreeFormInput({
             <CompactPermissionModeSelector
               permissionMode={permissionMode}
               onPermissionModeChange={onPermissionModeChange}
+              planMode={planMode}
+              onPlanModeChange={onPlanModeChange}
             />
           )}
           {/* POO-306 D1/D8: the compact toolbar's 「+」 entry — same menu in

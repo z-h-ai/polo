@@ -7,7 +7,8 @@ import { DEFAULT_PERMISSION_MODE, type PermissionMode } from '@polo-ai/shared/ag
 import { isGoalTerminal } from '@polo-ai/shared/protocol'
 import type { SessionStatus } from '@/config/session-status-config'
 import type { BackgroundTask } from '../ActiveTasksBar'
-import { ActiveOptionBadges, PermissionModeDropdown, SessionInfoButton, StateBadge, resolveSessionStateBadge } from '../ActiveOptionBadges'
+import { ActiveOptionBadges, SessionInfoButton, StateBadge, resolveSessionStateBadge } from '../ActiveOptionBadges'
+import { PlanModeChip } from './PlanModeChip'
 import { GoalStrip } from '../GoalStrip'
 import { PlanStrip } from '../PlanStrip'
 import { InputContainer } from './InputContainer'
@@ -43,6 +44,9 @@ interface ChatInputZoneProps {
   showOptionBadges?: boolean
   permissionMode?: PermissionMode
   onPermissionModeChange?: (mode: PermissionMode) => void
+  /** POO-565/POO-567: the session plan overlay — the chip's gray 计划 face. */
+  planMode?: boolean
+  onPlanModeChange?: (value: boolean) => void
   tasks?: BackgroundTask[]
   sessionId: string
   sessionFolderPath?: string
@@ -71,6 +75,8 @@ export function ChatInputZoneBase({
   // POO-363 规则 01: default to the shared default mode, not a hardcoded one.
   permissionMode = DEFAULT_PERMISSION_MODE,
   onPermissionModeChange,
+  planMode = false,
+  onPlanModeChange,
   tasks = [],
   sessionId,
   sessionFolderPath,
@@ -135,10 +141,17 @@ export function ChatInputZoneBase({
   const toolbarState = resolveSessionStateBadge(currentSessionStatus, sessionStatuses)
   const toolbarLeadingSlot = showToolbarSlots ? (
     <>
-      <PermissionModeDropdown
+      {/* POO-567 (Q1-A): the single three-state chip — 完全访问（紫）/
+          计划（灰）/ 变更前确认（琥珀）— replaces the mode-only dropdown
+          in the desktop composer toolbar. Shift+Tab keeps its own two-state
+          overlay round trip (AppShell); clicking here opens the detail
+          rows. */}
+      <PlanModeChip
         variant="toolbar"
         permissionMode={permissionMode}
+        planMode={planMode}
         onPermissionModeChange={onPermissionModeChange}
+        onPlanModeChange={onPlanModeChange}
         goalModeActive={goalModeArmed || (!!goal && !goalTerminal)}
         goalRunning={!!goal && !goalTerminal}
         onGoalModeToggle={() => setGoalModeActive(v => !v)}

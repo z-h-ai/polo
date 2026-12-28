@@ -1,9 +1,13 @@
-/** POO-134: the permission-mode dropdown grows the Goal entries — a FIRST
- * group ("Goal mode") above the permission modes, and, while a Goal runs,
- * a disabled entry plus a trailing "End goal" action. Goal stays orthogonal
- * to PermissionMode: selecting it never touches onPermissionModeChange, and
- * the armed button reads "Goal mode · <mode>". Real SlashCommandMenu + Radix
- * popover; only the theme hook is stubbed (import.meta.glob breaks under bun). */
+/** POO-134 → POO-567: the composer chip grows the Goal entries — a FIRST
+ * row ("Goal mode") above the plan row and the two base modes, and, while a
+ * Goal runs, a disabled entry plus a trailing "End goal" action. Goal stays
+ * orthogonal to the permission callbacks: selecting it never touches
+ * onPermissionModeChange/onPlanModeChange, and the armed chip reads
+ * "Goal mode · <mode>". Q1-A single-chip contract: the popover carries the
+ * plan overlay row (planMode toggle, orthogonal to the base modes) plus the
+ * two base modes; 'safe' is retired (POO-565) and has no row.
+ * Real Radix popover; only the theme hook is stubbed (import.meta.glob
+ * breaks under bun). */
 import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
 import { createElement } from 'react'
@@ -15,7 +19,7 @@ if (typeof window === 'undefined') {
     settings: {
       navigator: {
         userAgent:
-          'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+          'Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:126.0) Gecko/20100101 Firefox/126.0',
       },
     },
   })
@@ -30,7 +34,7 @@ mock.module('@/components/app-shell/SessionInfoPopover', () => ({
 }))
 
 // Edge stubs (shared-process pattern): the import graph pulls pdfjs and
-// Sentry transitively; neither participates in the dropdown contract.
+// Sentry transitively; neither participates in the chip contract.
 mock.module('pdfjs-dist/build/pdf.worker.min.mjs?url', () => ({
   default: 'data:application/javascript,',
 }))
@@ -45,11 +49,13 @@ const { ModalProvider } = await import('@/context/ModalContext')
 
 interface GoalMenuProps {
   permissionMode?: 'ask' | 'allow-all'
+  planMode?: boolean
   goalModeActive?: boolean
   goalRunning?: boolean
   onGoalModeToggle?: () => void
   onGoalEnd?: () => void
   onPermissionModeChange?: (mode: 'ask' | 'allow-all') => void
+  onPlanModeChange?: (value: boolean) => void
 }
 
 function tree(props: GoalMenuProps) {
@@ -57,6 +63,8 @@ function tree(props: GoalMenuProps) {
     createElement(ActiveOptionBadges, {
       permissionMode: props.permissionMode ?? 'ask',
       onPermissionModeChange: props.onPermissionModeChange,
+      planMode: props.planMode,
+      onPlanModeChange: props.onPlanModeChange,
       goalModeActive: props.goalModeActive,
       goalRunning: props.goalRunning,
       onGoalModeToggle: props.onGoalModeToggle,
@@ -77,8 +85,8 @@ function menuItem(id: string): HTMLElement | null {
 async function openMenu(props: GoalMenuProps) {
   render(tree(props))
   await userEvent.setup().click(findTrigger())
-  // Radix mounts the cmdk list asynchronously on open.
-  // POO-565: the dropdown offers the two base modes.
+  // Radix mounts the popover rows asynchronously on open.
+  // POO-567: the chip offers the plan overlay row + the two base modes.
   await waitFor(() => expect(menuItem('ask')).not.toBeNull())
 }
 
@@ -90,23 +98,27 @@ afterEach(() => {
   cleanup()
 })
 
-describe('模式菜单目标模式（POO-134）', () => {
-  it('目标模式是菜单第一项，位于权限模式（Explore）之上', async () => {
+describe('模式芯片目标模式（POO-134 → POO-567 Q1-A）', () => {
+  it('目标模式是第一行，位于计划行与两档权限模式之上', async () => {
     await openMenu({ onGoalModeToggle: mock(() => {}) })
     const items = Array.from(document.querySelectorAll('[data-tutorial^="permission-mode-"]:not([data-tutorial="permission-mode-dropdown"])'))
     expect(items[0].getAttribute('data-tutorial')).toBe('permission-mode-goal')
     const goalIndex = items.findIndex(el => el.getAttribute('data-tutorial') === 'permission-mode-goal')
-    const safeIndex = items.findIndex(el => el.getAttribute('data-tutorial') === 'permission-mode-safe')
-    expect(goalIndex).toBeLessThan(safeIndex)
+    const planIndex = items.findIndex(el => el.getAttribute('data-tutorial') === 'permission-mode-plan')
+    const askIndex = items.findIndex(el => el.getAttribute('data-tutorial') === 'permission-mode-ask')
+    expect(goalIndex).toBeLessThan(planIndex)
+    expect(planIndex).toBeLessThan(askIndex)
   })
 
-  it('点击目标模式触发 onGoalModeToggle，不触碰权限回调（正交）', async () => {
+  it('点击目标模式触发 onGoalModeToggle，不触碰权限/计划回调（正交）', async () => {
     const onGoalModeToggle = mock(() => {})
     const onPermissionModeChange = mock(() => {})
-    await openMenu({ onGoalModeToggle, onPermissionModeChange })
+    const onPlanModeChange = mock(() => {})
+    await openMenu({ onGoalModeToggle, onPermissionModeChange, onPlanModeChange })
     fireEvent.click(menuItem('goal')!)
     expect(onGoalModeToggle).toHaveBeenCalledTimes(1)
     expect(onPermissionModeChange).not.toHaveBeenCalled()
+    expect(onPlanModeChange).not.toHaveBeenCalled()
   })
 
   it('未运行时没有「结束目标」入口', async () => {
@@ -119,8 +131,8 @@ describe('模式菜单目标模式（POO-134）', () => {
     const onGoalModeToggle = mock(() => {})
     const onGoalEnd = mock(() => {})
     await openMenu({ goalRunning: true, onGoalModeToggle, onGoalEnd })
-    const goalItem = menuItem('goal')!
-    expect(goalItem.getAttribute('data-disabled')).toBe('true')
+    const goalItem = menuItem('goal') as HTMLButtonElement
+    expect(goalItem.disabled).toBe(true)
     fireEvent.click(goalItem)
     expect(onGoalModeToggle).not.toHaveBeenCalled()
     expect(menuItem('goal-end')).not.toBeNull()
@@ -151,28 +163,41 @@ describe('模式菜单目标模式（POO-134）', () => {
     expect(onGoalEnd).toHaveBeenCalledTimes(1)
   })
 
-  it('armed 时按钮显示「目标模式 · <当前权限名>」', async () => {
+  it('armed 时芯片显示「目标模式 · <当前权限名>」', async () => {
     render(tree({ goalModeActive: true, permissionMode: 'ask' }))
     const trigger = findTrigger()
     expect(trigger.textContent).toContain('Goal mode')
     expect(trigger.textContent).toContain('Ask')
   })
 
-  it('回归：权限模式切换仍走原回调', async () => {
+  it('回归：权限模式切换仍走原回调；计划行走计划回调（正交）', async () => {
     const onPermissionModeChange = mock(() => {})
-    await openMenu({ onPermissionModeChange })
-    fireEvent.click(menuItem('ask')!)
-    expect(onPermissionModeChange).toHaveBeenCalledWith('ask')
-  })
-
-  it('回归：未接入 Goal 时隐藏目标模式分组，仅保留 3 个权限模式选项且可正常切换', async () => {
-    const onPermissionModeChange = mock(() => {})
-    await openMenu({ onPermissionModeChange })
+    const onPlanModeChange = mock(() => {})
+    await openMenu({ onPermissionModeChange, onPlanModeChange })
     expect(menuItem('goal')).toBeNull()
     expect(menuItem('goal-end')).toBeNull()
     expect(menuItem('ask')).not.toBeNull()
     expect(menuItem('allow-all')).not.toBeNull()
+    expect(menuItem('safe')).toBeNull()
     fireEvent.click(menuItem('allow-all')!)
     expect(onPermissionModeChange).toHaveBeenCalledWith('allow-all')
+    expect(onPlanModeChange).not.toHaveBeenCalled()
+  })
+
+  it('计划行切换 planMode，不触碰权限回调；计划亮起时芯片读「计划」', async () => {
+    const onPermissionModeChange = mock(() => {})
+    const onPlanModeChange = mock(() => {})
+    await openMenu({ onPermissionModeChange, onPlanModeChange })
+    fireEvent.click(menuItem('plan')!)
+    expect(onPlanModeChange).toHaveBeenCalledWith(true)
+    expect(onPermissionModeChange).not.toHaveBeenCalled()
+  })
+
+  it('计划态芯片是安静灰：开关亮起显示计划名（Q2-B 无绿无色点）', async () => {
+    render(tree({ planMode: true, permissionMode: 'ask' }))
+    const trigger = findTrigger()
+    expect(trigger.textContent).toContain('Plan')
+    expect(trigger.className).toContain('text-foreground/60')
+    expect(trigger.className).not.toContain('text-success')
   })
 })

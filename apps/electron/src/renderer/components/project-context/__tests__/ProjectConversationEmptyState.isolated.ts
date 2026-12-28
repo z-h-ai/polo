@@ -1482,15 +1482,18 @@ describe('ProjectConversationEmptyState 极简落地页 + 一次性拉人 (PROJ-
     expect(trigger.textContent).toContain(i18n.t('mode.allow-all'))
 
     // Dispatch Shift+Tab: the landing page toggles the plan overlay (the base
-    // mode badge is untouched — POO-565) and the competing AppShell handler is
-    // NOT invoked (0 calls).
+    // mode is untouched — POO-565) and the competing AppShell handler is
+    // NOT invoked (0 calls). POO-567 (Q1-A): the single chip displays the
+    // overlay — after the first toggle it reads 计划 (gray face), and the
+    // second toggle lands back on the base mode's label.
     fireEvent.keyDown(document.body, { key: 'Tab', code: 'Tab', shiftKey: true })
     expect(composer.getAttribute('data-permission-mode')).toBe('allow-all')
-    expect(trigger.textContent).toContain(i18n.t('mode.allow-all'))
+    expect(trigger.textContent).toContain(i18n.t('mode.planDisplayName'))
     expect(appShellCycleCalls).toHaveLength(0)
 
     fireEvent.keyDown(document.body, { key: 'Tab', code: 'Tab', shiftKey: true })
     expect(composer.getAttribute('data-permission-mode')).toBe('allow-all')
+    expect(trigger.textContent).toContain(i18n.t('mode.allow-all'))
     expect(appShellCycleCalls).toHaveLength(0)
   })
 })

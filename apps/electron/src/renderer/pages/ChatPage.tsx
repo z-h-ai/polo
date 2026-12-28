@@ -6,6 +6,7 @@
  */
 
 import * as React from 'react'
+import { useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
 import { i18n } from '@polo-ai/shared/i18n'
 import { useAtomValue, useSetAtom, useStore } from 'jotai'
@@ -156,7 +157,14 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
   const {
     options: sessionOpts,
     setPermissionMode,
+    setOption,
   } = useSessionOptionsFor(sessionId)
+
+  // POO-567: the plan overlay rides the session options — the chip's gray
+  // face, the Q3-B placeholder and (later) the file tabs' read-only notice.
+  const handlePlanModeChange = useCallback((value: boolean) => {
+    setOption('planMode', value)
+  }, [setOption])
 
   // Use per-session atom for isolated updates
   const session = useSessionData(sessionId)
@@ -1677,6 +1685,8 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
                   onRespondToQuestion={onRespondToQuestion}
                   permissionMode={sessionOpts.permissionMode}
                   onPermissionModeChange={setPermissionMode}
+                  planMode={sessionOpts.planMode}
+                  onPlanModeChange={handlePlanModeChange}
                   enabledModes={enabledModes}
                   inputValue={inputValue}
                   onInputChange={handleInputChange}
@@ -1796,6 +1806,8 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
               onRespondToQuestion={onRespondToQuestion}
               permissionMode={sessionOpts.permissionMode}
               onPermissionModeChange={setPermissionMode}
+              planMode={sessionOpts.planMode}
+              onPlanModeChange={handlePlanModeChange}
               enabledModes={enabledModes}
               inputValue={inputValue}
               onInputChange={handleInputChange}

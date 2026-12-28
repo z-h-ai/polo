@@ -20,6 +20,7 @@ import { getState, getStatusLabel } from '@/config/session-status-config'
 import { SessionStatusMenu } from '@/components/ui/session-status-menu'
 import { MetadataBadge } from '@/components/ui/metadata-badge'
 import { SessionInfoPopover } from './SessionInfoPopover'
+import { PlanModeChip } from './input/PlanModeChip'
 
 // ============================================================================
 // Permission Mode Icon Component
@@ -47,6 +48,9 @@ export interface ActiveOptionBadgesProps {
   permissionMode?: PermissionMode
   /** Callback when permission mode changes */
   onPermissionModeChange?: (mode: PermissionMode) => void
+  /** POO-565/POO-567: the session plan overlay — the chip's gray 计划 face. */
+  planMode?: boolean
+  onPlanModeChange?: (value: boolean) => void
   /** POO-134: Goal mode armed, or a Goal owns the session — button reads "目标模式 · <mode>" */
   goalModeActive?: boolean
   /** POO-134: a non-terminal Goal currently owns the session */
@@ -121,6 +125,8 @@ export function ActiveOptionBadges({
   // POO-363 规则 01: default to the shared default mode, not a hardcoded one.
   permissionMode = DEFAULT_PERMISSION_MODE,
   onPermissionModeChange,
+  planMode = false,
+  onPlanModeChange,
   goalModeActive = false,
   goalRunning = false,
   onGoalModeToggle,
@@ -192,12 +198,17 @@ export function ActiveOptionBadges({
     <div className={cn("flex items-start gap-2 mb-2 px-px pt-px pb-0.5", className)}>
       {/* Left side: mode → state → labels stack */}
       <div className="flex items-start gap-2 min-w-0 flex-1">
-        {/* Permission Mode Badge */}
+        {/* Permission Mode Badge — POO-567 (Q1-A): the single three-state
+            chip (完全访问紫 / 计划灰 / 变更前确认琥珀). The Goal rows ride
+            the same popover as before. */}
         {showModeAndState && permissionMode && (
           <div className="shrink-0">
-            <PermissionModeDropdown
+            <PlanModeChip
+              variant="badge"
               permissionMode={permissionMode}
+              planMode={planMode}
               onPermissionModeChange={onPermissionModeChange}
+              onPlanModeChange={onPlanModeChange}
               goalModeActive={goalModeActive}
               goalRunning={goalRunning}
               onGoalModeToggle={onGoalModeToggle}
