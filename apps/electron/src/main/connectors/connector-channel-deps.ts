@@ -175,7 +175,8 @@ export function createConnectorChannelDeps(host: ConnectorChannelHost): Connecto
       }
       if (!ownerClaimCodeStore.redeem(claimScope, senderId, code)) {
         // N4（修复轮 2）: the wrong-attempt cap just VOIDED the live code —
-        // push connectors:changed so the card re-requests a fresh one (the
+        // push connectors:changed so the pairing dialog re-requests a fresh
+        // one (the
         // counter reset with the void, so the next code starts clean).
         if (ownerClaimCodeStore.consumeVoidedFlag(claimScope)) {
           try {

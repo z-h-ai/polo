@@ -274,10 +274,6 @@ export const RPC_CHANNELS = {
     GET: 'connectors:get',
     CONNECT: 'connectors:connect',
     DISCONNECT: 'connectors:disconnect',
-    /** POO-486 U3: one-shot WeCom credential check (the modal's Test→Save
-     * gate) — the subscribe handshake against the official long-connection
-     * endpoint; no state is stored on a bare test. */
-    TEST_WECOM: 'connectors:testWecom',
     /** POO-513 U6 (FCHAT-04): the connected-but-unclaimed card's one-time
      * claim code — issued for the CALLING scope, 10-minute TTL, one-shot,
      * rate-limited; null when the row is claimed/not connected/non-messaging. */

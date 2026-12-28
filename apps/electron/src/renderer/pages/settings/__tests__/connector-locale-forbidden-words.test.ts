@@ -9,10 +9,10 @@ import { join } from 'node:path'
  * Forbidden words (black-jargon / schema leaks in Chinese copy):
  *   「配置」「凭据」「参数」
  *
- * Scope: EVERY `connector.*` key in all seven locales, MINUS the allow list —
- * the WeCom modal's form labels/placeholders/hints and its help link are the
- * ONE place where the user literally pastes their Bot ID / Secret / doc URL,
- * so naming the fields there is the paste guide, not jargon.
+ * Scope: EVERY `connector.*` key in all seven locales. POO-578 U6 removed
+ * the hand-filled WeCom modal (whose paste-guide form labels used to be the
+ * allow-listed exception) — the allow list is EMPTY again: no connector key
+ * may name credentials/fields anywhere.
  *
  * Additional field-name rule: 「Bot ID」/「Secret」 must never appear in the
  * fail/toast/boundary-kind keys (key segment matches fail|toast|boundary) —
@@ -26,21 +26,10 @@ const LANGUAGES = ['zh-Hans', 'en', 'es', 'ja', 'de', 'pl', 'hu'] as const
 
 const FORBIDDEN_WORDS = ['配置', '凭据', '参数']
 
-/** The WeCom modal's paste-guide surface: form labels/placeholders/hint + help link + its two buttons. */
-const ALLOWED_KEYS = new Set([
-  'connector.modal.wecom.botIdLabel',
-  'connector.modal.wecom.botIdPlaceholder',
-  'connector.modal.wecom.secretLabel',
-  'connector.modal.wecom.secretPlaceholder',
-  'connector.modal.wecom.docUrlLabel',
-  'connector.modal.wecom.docUrlPlaceholder',
-  'connector.modal.wecom.docUrlHint',
-  'connector.modal.wecom.guideLink',
-  'connector.modal.wecom.testConnection',
-  'connector.modal.wecom.saveAndConnect',
-])
+/** POO-578 U6: the paste-guide surface is GONE with the manual modal — no exemptions. */
+const ALLOWED_KEYS = new Set<string>()
 
-/** 「Bot ID」/「Secret」 only ever allowed inside the allow-listed paste-guide keys. */
+/** 「Bot ID」/「Secret」 have no allowed surface at all anymore. */
 const FIELD_NAME_KIND_SEGMENT = /fail|toast|boundary/i
 const FIELD_NAME_PATTERN = /bot\s*id|secret/i
 

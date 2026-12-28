@@ -33,6 +33,7 @@ mock.module('electron', () => ({
 
 const { backfillConnectorOwners, cancelAllConnectorSessions, registerConnectorHandlers, rebuildWechatWorkspaceMappings, setConnectCloseVerdictForTests, sweepStaleConnectingRows } = await import('../handlers/connectors')
 const { ownerClaimCodeStore } = await import('../connectors/owner-claim-codes')
+const { getCredentialManager } = await import('@polo-ai/shared/credentials')
 const { getDefaultProjectEntry, setDefaultProjectEntry } = await import('@polo-ai/shared/config/default-project-entry')
 const { createProductSpaceContextKey } = await import('@polo-ai/shared/product-spaces')
 const { RPC_CHANNELS } = await import('@polo-ai/shared/protocol')
@@ -693,6 +694,48 @@ describe('POO-513 U6 (handlers)', () => {
     expect(await callClaim('dingtalk')).toBeNull()
   })
 
+  test('POO-578 复审 P2：CLAIM_CODE 先 peek 再 create——重取幂等；已用/作废后才换新', async () => {
+    const h = await freshHarness()
+    const callClaim = async (connectorId: string) =>
+      await h.call(RPC_CHANNELS.connectors.CLAIM_CODE, connectorId) as { code: string; expiresAt: string } | null
+
+    upsertConnectorInstance(ACCOUNT, SPACE, { connectorId: 'wecom', status: 'connected' })
+    ownerClaimCodeStore.clear()
+    const first = await callClaim('wecom')
+    expect(first?.code).toMatch(/^\d{6}$/)
+    // 同 TTL 内的重取（instances 推送 / 到点刷新驱动的再次请求）= 同码同过期，
+    // 幂等——重取绝不作废用户正要发出的码。
+    const second = await callClaim('wecom')
+    expect(second?.code).toBe(first!.code)
+    expect(second?.expiresAt).toBe(first!.expiresAt)
+
+    // 换新场景（已用 / 作废）的真实节奏都发生在 5 秒创建间隔之后——把商店
+    // 时钟拨到间隔之外，让 create 可达（单例无 now 接缝，走私有字段替换；
+    // 每个换新段之间再前推一次，跳过上一段 create 刚记下的间隔起点）。
+    const storeInternals = ownerClaimCodeStore as unknown as { now: () => number }
+    const realNow = storeInternals.now
+    let shiftedMs = 6_000
+    storeInternals.now = () => realNow() + shiftedMs
+    try {
+      // 已用（redeem 消耗，一次性）→ peek 落空 → 才 create 新码。
+      expect(ownerClaimCodeStore.redeem({ accountId: ACCOUNT, productSpaceId: SPACE, connectorId: 'wecom' }, 'wx-sender', first!.code)).toBe(true)
+      const third = await callClaim('wecom')
+      expect(third?.code).toMatch(/^\d{6}$/)
+      expect(third?.code).not.toBe(first!.code)
+
+      // 作废（同 sender 错满 5 次）→ 同样 peek 落空换新（N4 的 void 走同一条路）。
+      shiftedMs += 6_000
+      for (let i = 0; i < 5; i++) {
+        ownerClaimCodeStore.redeem({ accountId: ACCOUNT, productSpaceId: SPACE, connectorId: 'wecom' }, 'wx-brute', '000000')
+      }
+      const fourth = await callClaim('wecom')
+      expect(fourth?.code).toMatch(/^\d{6}$/)
+      expect(fourth?.code).not.toBe(third!.code)
+    } finally {
+      storeInternals.now = realNow
+    }
+  })
+
   test('N4: 认主码错满 5 次作废 → deps 推 CHANGED（卡片重取新码，无死锁）', async () => {
     const h = await freshHarness({ sessionManager: makeFakeSessionManager().double })
     upsertConnectorInstance(ACCOUNT, SPACE, { connectorId: 'wechat', status: 'connected' })
@@ -906,22 +949,13 @@ describe('POO-513 U7 (handlers)', () => {
     expect(row.status).toBe('connecting')
     expect(wechatTest.startCalls).toEqual([WORKSPACES[0]])
 
-    // wecom (wecom-qr-or-credentials): the QR pairing session path — without
-    // a driver the connect fails closed (CONNECTORS_WECOM_* family), which
-    // is the pre-U7 behavior for this bare harness.
+    // wecom (POO-578 U6: the ONLY path): the QR pairing session — the
+    // official「扫码接入智能机器人」channel, an HTTP flow, no CLI. The row
+    // flips 'connecting' synchronously (the session's poll failure settles
+    // later); the card returns to「未连接」when the pairing window settles.
     const h4 = await freshHarness()
-    let thrown4: unknown = null
-    try {
-      await h4.call(RPC_CHANNELS.connectors.CONNECT, 'wecom')
-    } catch (error) {
-      thrown4 = error
-    }
-    // The wecom path: without saved credentials the QR pairing session
-    // starts (the official channel — an HTTP flow, no CLI) and the row
-    // flips 'connecting' — exactly the pre-U7 behavior. The card returns
-    // to 「未连接」 when the pairing window settles.
     const row4 = await h4.call(RPC_CHANNELS.connectors.CONNECT, 'wecom') as { status: string } | null
-    expect(row4?.status === 'connecting' || thrown4 !== null).toBe(true)
+    expect(row4?.status).toBe('connecting')
     await h4.call(RPC_CHANNELS.connectors.DISCONNECT, 'wecom')
   })
 
@@ -1014,6 +1048,43 @@ exit 1
       delete process.env.FAKE_STATUS_READY
       await getFeishuChannelOrchestrator().stopAllChannels()
     }
+  })
+})
+
+
+// ---------------------------------------------------------------------------
+// POO-578 U6 — the manual credentials path is GONE from the wire: no
+// TEST_WECOM channel, no options.wecomCredentials branch. A legacy client's
+// extra CONNECT payload is naturally ignored; wecom connects ALWAYS ride the
+// QR pairing session.
+// ---------------------------------------------------------------------------
+
+describe('POO-578 U6 (handlers): 手填凭据通道删除', () => {
+  test('TEST_WECOM 通道已删：不在 HANDLED_CHANNELS、未注册 handler', async () => {
+    const { HANDLED_CHANNELS } = await import('../handlers/connectors')
+    expect(HANDLED_CHANNELS.some(ch => String(ch) === 'connectors:testWecom')).toBe(false)
+    const h = await freshHarness()
+    expect(h.handlers.has('connectors:testWecom')).toBe(false)
+  })
+
+  test('带 wecomCredentials 载荷的 CONNECT 与不带载荷同走 QR 分支（未知 options 自然忽略，不报错）', async () => {
+    const h = await freshHarness()
+    const row = await h.call(RPC_CHANNELS.connectors.CONNECT, 'wecom', {
+      wecomCredentials: { botId: 'legacy-bot', secret: 'legacy-secret' },
+    }) as { status: string } | null
+    // The QR pairing session starts (an HTTP flow, no CLI) → the row flips.
+    expect(row?.status).toBe('connecting')
+    // No stored credential was written behind the scenes (the payload was ignored).
+    const stored = await getCredentialManager().get({
+      type: 'connector',
+      accountId: ACCOUNT,
+      spaceId: SPACE,
+      connectorId: 'wecom',
+    }).catch(() => null)
+    expect(stored).toBeNull()
+    await h.call(RPC_CHANNELS.connectors.DISCONNECT, 'wecom')
+    const rows = await h.call(RPC_CHANNELS.connectors.GET) as Array<{ connectorId: string; status: string }>
+    expect(rows.some(r => r.connectorId === 'wecom')).toBe(false)
   })
 })
 

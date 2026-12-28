@@ -39,7 +39,6 @@ export const HANDLED_CHANNELS = [
   RPC_CHANNELS.connectors.GET,
   RPC_CHANNELS.connectors.CONNECT,
   RPC_CHANNELS.connectors.DISCONNECT,
-  RPC_CHANNELS.connectors.TEST_WECOM,
   RPC_CHANNELS.connectors.CLAIM_CODE,
 ] as const
 
@@ -55,16 +54,6 @@ export interface ConnectorHandlerDeps {
    * the resolver answers null → targetUnavailable).
    */
   sessionManager?: HandlerDeps['sessionManager']
-}
-
-/**
- * Optional CONNECT payload (POO-486 U3): the WeCom robot credentials the
- * modal's Test→Save gate hands over (saved main-side into the credential
- * store; never logged).
- */
-export interface ConnectorConnectOptions {
-  /** wecom only: the robot credentials to save before connecting. */
-  wecomCredentials?: { botId: string; secret: string; docMcpUrl?: string }
 }
 
 /**
@@ -861,7 +850,7 @@ export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHand
     return instances
   })
 
-  server.handle(RPC_CHANNELS.connectors.CONNECT, async (ctx, rawConnectorId: unknown, rawOptions?: unknown) => {
+  server.handle(RPC_CHANNELS.connectors.CONNECT, async (ctx, rawConnectorId: unknown) => {
     if (typeof rawConnectorId !== 'string' || !isConnectorId(rawConnectorId)) {
       throw new Error('CONNECTORS_ID_INVALID')
     }
@@ -870,36 +859,19 @@ export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHand
     const connectorId = rawConnectorId
     // Catalog proof (defense in depth — isConnectorId already implies this).
     if (!getConnectorCatalogEntry(connectorId)) throw new Error('CONNECTORS_ID_INVALID')
-    const options = (rawOptions && typeof rawOptions === 'object' ? rawOptions : {}) as ConnectorConnectOptions
-    // POO-486 U3 (真机重设计): the manual modal's Test→Save gate hands the
-    // credentials over on the connect call (即测即存) — persisted BEFORE the
-    // row flips, so a failed save can never leave a stuck 'connecting' card.
-    // A connect WITHOUT credentials no longer fails closed: the QR pairing
-    // session (the official「扫码接入智能机器人」channel) runs instead.
-    if (connectorId === 'wecom' && options.wecomCredentials) {
-      const credentials = parseWecomTestCredentials(options.wecomCredentials)
-      if (!credentials) throw new Error('CONNECTORS_WECOM_CREDENTIALS_INVALID')
-      try {
-        await getCredentialManager().set({
-          type: 'connector',
-          accountId: triple.accountId,
-          spaceId: triple.productSpaceId,
-          connectorId: 'wecom',
-        }, { value: JSON.stringify(credentials) })
-      } catch (error) {
-        throw new Error(error instanceof Error ? error.message : 'CONNECTORS_WECOM_CREDENTIALS_SAVE_FAILED')
-      }
-    }
+    // POO-578 U6: the manual-credential connect path is GONE from the wire —
+    // every connect is credential-free. A legacy client's extra payload is
+    // simply ignored (no dedicated error branch).
     // POO-486 U4: the WeChat channel runs in the workspace messaging
     // gateway — without it (headless/test hosts) the connect fails closed
-    // BEFORE the row flips, exactly like the WeCom credential gate.
+    // BEFORE the row flips.
     if (connectorId === 'wechat' && !deps.messagingRegistry) {
       throw new Error('CONNECTORS_WECHAT_UNAVAILABLE')
     }
     // P1-5: each branch creates its driver session FIRST — a synchronous
-    // driver failure (CLI missing / session whitelist / missing credentials)
-    // throws with the row untouched, so the RPC fails closed WITHOUT a stuck
-    // 'connecting' card. Only a successfully started flow flips the row.
+    // driver failure (CLI missing / session whitelist) throws with the row
+    // untouched, so the RPC fails closed WITHOUT a stuck 'connecting' card.
+    // Only a successfully started flow flips the row.
     // POO-513 U7: the four connect bodies route by the PACKAGE's declared
     // auth.flow (the packages own the per-bundle truth; the handler never
     // per-id branches at the ROUTING layer). Bodies unchanged.
@@ -1017,14 +989,13 @@ export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHand
       }
       wireDingtalkOutcome(deps, server, triple.accountId, triple.productSpaceId, session)
     } else if (connectorId === 'wecom') {
-      // POO-486 U3 (真机重设计 — the Today pattern): saved credentials mean
-      // RECONNECT — the long connection starts directly, no scan. No
-      // credentials means the QR pairing session (the official「扫码接入
-      // 智能机器人」open channel): the wizard page opens in Polo's window,
-      // the user scans → 一键创建 → whole-capability grant on their phone,
-      // and the poll hands back the BotID+Secret which get stored and feed
-      // the same long connection. The manual modal stays as the card's
-      // secondary entry (已有机器人的用户).
+      // POO-578 U6 (定案): wecom connects ONLY through the QR pairing session
+      // (the official「扫码接入智能机器人」open channel): the wizard page
+      // opens in Polo's window, the user scans → 一键创建 → whole-capability
+      // grant on their phone, and the poll hands back the BotID+Secret which
+      // get stored and feed the same long connection. Saved credentials no
+      // longer short-circuit the scan — the pairing wizard is the single
+      // entry (the manual credentials modal is removed from the wire, U6-2).
       const wecomDriver = getWecomConnectorDriver()
       if (wecomDriver.hasActiveQrPairing(triple.accountId, triple.productSpaceId)) {
         const liveRow = readConnectorInstances(triple.accountId, triple.productSpaceId).find(row => row.connectorId === 'wecom')
@@ -1067,12 +1038,17 @@ export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHand
     return instances.find(row => row.connectorId === connectorId) ?? null
   })
 
-  // POO-513 U6 (FCHAT-04): the CLAIM CODE seat — a connected, messaging
-  // capable, UNCLAIMED instance gets a one-time 6-digit code the user sends
-  // to Polo from the platform chat. Already-claimed / not-connected /
-  // non-messaging → null (the card hides the block). Rate-limited creates
-  // answer with the STILL-LIVE code (peek) — the card's auto-refresh skips
-  // a beat instead of erroring.
+  // POO-513 U6 / POO-578 U7 (FCHAT-04): the pairing prompt's code — a
+  // connected, messaging capable, UNCLAIMED instance gets a one-time 6-digit
+  // code the user sends to Polo from the platform chat. Already-claimed /
+  // not-connected / non-messaging → null (the dialog states it plainly).
+  // POO-578 复审 P2: PEEK FIRST — an already-live code is returned VERBATIM,
+  // so the dialog's re-fetches (every instances push, the expiry refresh, the
+  // null-retry) are idempotent and never invalidate the code the user is
+  // about to send. A create only happens when nothing is live (never issued /
+  // expired / redeemed / voided by the wrong-attempt cap); the rate-limited
+  // create then falls back to the peek, answering null only when truly
+  // nothing is live.
   server.handle(RPC_CHANNELS.connectors.CLAIM_CODE, async (ctx, rawConnectorId: unknown) => {
     if (typeof rawConnectorId !== 'string' || !isConnectorId(rawConnectorId)) {
       throw new Error('CONNECTORS_ID_INVALID')
@@ -1089,19 +1065,21 @@ export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHand
       productSpaceId: triple.productSpaceId,
       connectorId: rawConnectorId,
     }
-    let issued
-    try {
-      issued = ownerClaimCodeStore.createFor(scope)
-    } catch (error) {
-      if (error instanceof Error && error.message === 'CLAIM_CODE_RATE_LIMITED') {
-        issued = ownerClaimCodeStore.peekFor(scope)
-        if (!issued) return null
-      } else {
-        throw error
+    let issued = ownerClaimCodeStore.peekFor(scope)
+    if (!issued) {
+      try {
+        issued = ownerClaimCodeStore.createFor(scope)
+      } catch (error) {
+        if (error instanceof Error && error.message === 'CLAIM_CODE_RATE_LIMITED') {
+          issued = ownerClaimCodeStore.peekFor(scope)
+          if (!issued) return null
+        } else {
+          throw error
+        }
       }
     }
-    // The wire shape matches the renderer's seat (U2): expiresAt is an ISO
-    // string the card parses for its refresh timer.
+    // The wire shape matches the pairing dialog's host hook: expiresAt is an
+    // ISO string the hook parses for its refresh timer.
     return {
       code: issued.code,
       expiresAt: new Date(issued.expiresAt).toISOString(),
@@ -1186,49 +1164,6 @@ export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHand
     const instances = removeConnectorInstance(triple.accountId, triple.productSpaceId, rawConnectorId)
     pushInstancesChanged(server, triple.accountId, triple.productSpaceId, instances)
   })
-
-  // POO-486 U3: the WeCom modal's Test→Save gate (对齐 LarkConnectDialog).
-  // One-shot subscribe handshake against the official long-connection
-  // endpoint — NOTHING is stored and no session is registered on a bare
-  // test. The trusted triple is derived per call like every other channel.
-  server.handle(RPC_CHANNELS.connectors.TEST_WECOM, async (ctx, rawCredentials: unknown) => {
-    const triple = await deriveTrustedScopeTriple(ctx.webContentsId, deps.windowManager)
-    if (!triple) throw new Error('CONNECTORS_SCOPE_REQUIRED')
-    const credentials = parseWecomTestCredentials(rawCredentials)
-    if (!credentials) throw new Error('CONNECTORS_WECOM_CREDENTIALS_INVALID')
-    const result = await getWecomConnectorDriver().verifyCredentials(credentials)
-    return result.ok
-      ? { success: true }
-      : { success: false, ...(result.message ? { error: result.message } : {}), ...(result.reason ? { reason: result.reason } : {}) }
-  })
-}
-
-/** The TEST_WECOM payload shape (strict: no fields, no connection). */
-function parseWecomTestCredentials(raw: unknown): WecomCredentials | null {
-  if (!raw || typeof raw !== 'object') return null
-  return parseWecomCredentialValue(JSON.stringify(raw))
-}
-
-/** Fail the CONNECT before the row flips when no valid credential is saved. */
-/**
- * The stored WeCom credentials (null when none / unreadable / shapeless).
- * Used to decide reconnect-without-scan vs the QR pairing session.
- */
-async function readStoredWecomCredentials(
-  accountId: string,
-  productSpaceId: string,
-): Promise<WecomCredentials | null> {
-  try {
-    const stored = await getCredentialManager().get({
-      type: 'connector',
-      accountId,
-      spaceId: productSpaceId,
-      connectorId: 'wecom',
-    })
-    return stored?.value ? parseWecomCredentialValue(stored.value) : null
-  } catch {
-    return null
-  }
 }
 
 /**
@@ -1695,13 +1630,16 @@ function wireDingtalkOutcome(
 }
 
 /**
- * POO-486 U3 — the WeCom robot long-connection flow, reordered for P1-5:
- * the SAVED credentials are read and the driver session is started BEFORE
- * the row flips — a missing credential (CONNECTORS_WECOM_CREDENTIALS_REQUIRED)
- * or a refused session start (CONNECT_SESSION_EXISTS / driver failure) throws
- * with the row untouched. The auth verdict flips the row green and later
- * drops (after the bounded reconnect) return it to 未连接 with the
- * network_error family. Returns the scope's fresh row list (the flip).
+ * POO-486 U3 / POO-578 U6 — the WeCom robot long-connection flow. Called
+ * ONLY from the QR pairing settlement (wireWecomQrOutcome), where the grant
+ * handed back BotID+Secret and they were JUST persisted — the driver session
+ * starts BEFORE the row flips (P1-5), so a refused session start
+ * (CONNECT_SESSION_EXISTS / driver failure) throws with the row untouched
+ * and the caller's catch returns the card to 未连接. The stored-credential
+ * read itself cannot realistically miss (just-written); if it ever does, the
+ * generic CONNECTORS_WECOM_CONNECT_FAILED throw rides the SAME caller catch
+ * (row removed + network_error push) — the dedicated CREDENTIALS_REQUIRED
+ * code is gone with the manual path (POO-578 U6-2).
  */
 async function beginWecomConnect(
   server: RpcServer,
@@ -1722,7 +1660,10 @@ async function beginWecomConnect(
   } catch {
     credentials = null
   }
-  if (!credentials) throw new Error('CONNECTORS_WECOM_CREDENTIALS_REQUIRED')
+  // POO-578 U6: unreachable from the QR settlement (credentials were just
+  // stored there) — kept fail-closed on the generic family, whose caller
+  // catch is the existing failure path (row removal + honest push).
+  if (!credentials) throw new Error('CONNECTORS_WECOM_CONNECT_FAILED')
 
   let session: WecomConnectSession
   try {

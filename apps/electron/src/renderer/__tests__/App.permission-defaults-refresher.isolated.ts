@@ -162,6 +162,7 @@ const UNSUBSCRIBE = () => {}
 const settingsReads: string[] = []
 
 const electronApiExplicit: Record<string, unknown> = {
+    takeWorkspacesRecoveryNotice: async () => null,
   // POO-537 archive slice: the home mount probes the archived-list
   // channel (C-02) — a frozen r1 body keeps every archive entry
   // hidden; these journeys never archive, so the writes stay

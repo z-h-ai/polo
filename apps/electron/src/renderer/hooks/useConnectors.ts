@@ -29,8 +29,8 @@ export interface ConnectorsApi {
   /** Non-idle instances of the CURRENT scope ('connecting'/'connected'). */
   instances: ConnectionInstance[]
   loading: boolean
-  /** U3: wecom passes the modal's Test→Save credentials via options.wecomCredentials. */
-  connect: (connectorId: ConnectorId, options?: { wecomCredentials?: { botId: string; secret: string; docMcpUrl?: string } }) => Promise<void>
+  /** POO-578 U6: credential-free — wecom ALWAYS rides the QR pairing flow. */
+  connect: (connectorId: ConnectorId) => Promise<void>
   disconnect: (connectorId: ConnectorId) => Promise<void>
 }
 
@@ -164,7 +164,7 @@ export function useConnectors(): ConnectorsApi {
     if (!scopeRef.current) return
     // The transition itself arrives via connectors:changed (and the direct
     // return value is only a same-tick backstop for a dropped push).
-    const instance = await window.electronAPI.connectorsConnect(connectorId, options)
+    const instance = await window.electronAPI.connectorsConnect(connectorId)
     const scope = scopeRef.current
     if (instance && scope) {
       setInstances(current => {

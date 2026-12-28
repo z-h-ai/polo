@@ -15,11 +15,17 @@
  * WeChat modal and the WeCom QR pairing), followed by the privacy line
  * (reusing connector.market.privacy).
  *
- * R2 B4/B7 — the inner connect modals (WeChat/WeCom) portal OUTSIDE this
- * content; while one is open the outer window must NOT react to focus
- * movement, outside interaction, or Esc (they belong to the inner modal):
- * onFocusOutside/onInteractOutside/onOpenChange are suppressed while an
- * inner dialog is up, Radix's own Escape dismissal is prevented
+ * POO-578 U7 (PAIR-11): the pairing-code dialog is hosted here TOO — the same
+ * useConnectorPairingPrompt state machine as the market. It renders OUTSIDE
+ * the setup window's early return: a connect whose green flip lands after the
+ * user dismissed the window still surfaces its「最后一步」prompt exactly once.
+ *
+ * R2 B4/B7 — the inner modals (WeChat connect / the pairing dialog) portal
+ * OUTSIDE this content; while one is open the outer window must NOT react to
+ * focus movement, outside interaction, or Esc (they belong to the inner
+ * modal): onFocusOutside/onInteractOutside/onOpenChange are suppressed while
+ * an inner dialog is up (the pairing dialog is caught by the document-level
+ * [role="dialog"] scan), Radix's own Escape dismissal is prevented
  * (onEscapeKeyDown), and the single document-level Esc listener ignores Esc
  * while an inner dialog is open — exactly one dismiss source per exit.
  */
@@ -29,9 +35,10 @@ import { toast } from 'sonner'
 import { CONNECTOR_PACKAGES, type ConnectorId, type ConnectorPackage } from '@polo-ai/shared/connectors'
 import { Dialog, DialogContent, DialogPortal } from '@/components/ui/dialog'
 import { useConnectors } from '@/hooks/useConnectors'
+import { useConnectorPairingPrompt } from '@/hooks/useConnectorPairingPrompt'
 import { ConnectCard } from '@/components/connectors/ConnectCard'
+import { ConnectorPairingDialog } from '@/components/connectors/ConnectorPairingDialog'
 import { WechatConnectModal } from '@/components/connectors/WechatConnectModal'
-import { WeComConnectModal } from '@/components/connectors/WeComConnectModal'
 import { useFirstRunSetup } from './useFirstRunSetup'
 
 async function handleDirectDisconnect(
@@ -49,21 +56,21 @@ export function FirstRunSetupDialog(): React.ReactNode {
   const { t } = useTranslation()
   const { open, dismiss } = useFirstRunSetup()
   const { instances, connect, disconnect } = useConnectors()
+  const pairing = useConnectorPairingPrompt(instances)
   const [wechatModalOpen, setWechatModalOpen] = useState(false)
-  const [wecomModalOpen, setWecomModalOpen] = useState(false)
 
   const instanceOf = (id: ConnectorId) =>
     instances.find(row => row.connectorId === id) ?? null
 
   /**
-   * R2 B4: whether an INNER dialog (WeChat/WeCom connect modal — they portal
-   * outside this content) is currently open. While true, Esc / focus-outside /
-   * outside interaction belong to the INNER modal and must not touch this
-   * window (a dismissal here would be the permanent 跳过 — the reviewer's
-   * chain-close bug).
+   * R2 B4: whether an INNER dialog (the WeChat connect modal — it portals
+   * outside this content, or the POO-578 pairing dialog) is currently open.
+   * While true, Esc / focus-outside / outside interaction belong to the INNER
+   * modal and must not touch this window (a dismissal here would be the
+   * permanent 跳过 — the reviewer's chain-close bug).
    */
   const innerDialogOpen = (): boolean => {
-    if (wechatModalOpen || wecomModalOpen) return true
+    if (wechatModalOpen || pairing.activeConnectorId !== null) return true
     return Array.from(document.querySelectorAll('[role="dialog"]'))
       .some(el => el.getAttribute('data-testid') !== 'first-run-setup-dialog')
   }
@@ -99,19 +106,29 @@ export function FirstRunSetupDialog(): React.ReactNode {
       if (id === 'feishu') toast.info(t('connector.feishu.authorizeOpening'))
       if (id === 'dingtalk') toast.info(t('connector.dingtalk.authorizeOpening'))
       if (id === 'wecom') toast.info(t('connector.wecom.authorizeOpening'))
-    } catch (error) {
+    } catch {
       if (id === 'feishu') toast.error(t('connector.feishu.connectFailed'))
       else if (id === 'dingtalk') toast.error(t('connector.dingtalk.connectFailed'))
-      else if (id === 'wecom') {
-        const message = error instanceof Error ? error.message : ''
-        toast.error(message.includes('CREDENTIALS')
-          ? t('connector.wecom.credentialsRequired')
-          : t('connector.wecom.connectFailed'))
-      }
+      else if (id === 'wecom') toast.error(t('connector.wecom.connectFailed'))
     }
   }
 
-  if (open === null || open === false) return null
+  const pairingDialog = (
+    <ConnectorPairingDialog
+      open={pairing.activeConnectorId !== null}
+      onOpenChange={(next) => { if (!next) pairing.closePairing() }}
+      connectorName={pairing.activeConnectorId
+        ? t(CONNECTOR_PACKAGES.find(pkg => pkg.id === pairing.activeConnectorId)?.nameKey ?? '')
+        : ''}
+      code={pairing.code}
+    />
+  )
+
+  if (open === null || open === false) {
+    // PAIR-11: the auto-prompt survives the window's dismissal — the pairing
+    // dialog keeps its own portal and renders alone.
+    return pairingDialog
+  }
 
   return (
     <Dialog
@@ -158,11 +175,11 @@ export function FirstRunSetupDialog(): React.ReactNode {
                 pkg={pkg}
                 variant="setup"
                 instance={instanceOf(pkg.id)}
-                instancesVersion={instances}
                 onConnect={() => {
                   if (pkg.id === 'wechat') setWechatModalOpen(true)
                   else void handleConnect(pkg.id)
                 }}
+                onRequestPairing={() => pairing.openPairing(pkg.id)}
                 onDisconnect={() => void handleDirectDisconnect(pkg.id, disconnect)}
                 onDisconnectRequest={() => {
                   // The setup variant never reveals the disconnect button;
@@ -195,15 +212,7 @@ export function FirstRunSetupDialog(): React.ReactNode {
         onConnect={() => handleConnect('wechat')}
       />
 
-      <WeComConnectModal
-        open={wecomModalOpen}
-        onOpenChange={setWecomModalOpen}
-        instance={instanceOf('wecom')}
-        onConnect={async (credentials) => {
-          await connect('wecom', { wecomCredentials: credentials })
-          toast.info(t('connector.modal.wecom.waiting'))
-        }}
-      />
+      {pairingDialog}
     </Dialog>
   )
 }

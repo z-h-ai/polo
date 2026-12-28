@@ -17,7 +17,7 @@ export const WECOM_CONNECTOR_PACKAGE: ConnectorPackage = {
   taglineKey: 'connector.bundle.wecom.tagline',
   icon: 'wecom',
   capabilities: { data: true, messaging: true },
-  auth: { flow: 'wecom-qr-or-credentials', requiresAdmin: false },
+  auth: { flow: 'wecom-qr', requiresAdmin: false },
   components: {
     tools: [
       'connector_wecom_search',

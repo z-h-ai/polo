@@ -171,63 +171,9 @@ describe('parseWecomCredentialValue', () => {
   })
 })
 
-// ---------------------------------------------------------------------------
-// One-shot credential handshake (the modal's Test gate)
-// ---------------------------------------------------------------------------
-
-describe('verifyCredentials (fake socket doubles)', () => {
-  test('accepted handshake answers ok and closes the socket', async () => {
-    const socket = new FakeSocket()
-    const driver = new WecomConnectorDriver({ socketFactory: () => socket, wsUrl: 'wss://openws.fake', authTimeoutMs: 2_000 })
-    const promise = driver.verifyCredentials(CREDENTIALS)
-    // The driver registered its callbacks synchronously; drive the handshake.
-    socket.open()
-    expect(socket.sent.filter(data => data.includes('aibot_subscribe'))).toHaveLength(1)
-    socket.acceptAuth()
-    const result = await promise
-    expect(result.ok).toBe(true)
-    expect(socket.closed).toBe(true)
-  })
-
-  test('rejected handshake (errcode != 0) answers auth_failed with the message', async () => {
-    const socket = new FakeSocket()
-    const driver = new WecomConnectorDriver({ socketFactory: () => socket, wsUrl: 'wss://openws.fake', authTimeoutMs: 2_000 })
-    const promise = driver.verifyCredentials(CREDENTIALS)
-    socket.open()
-    socket.rejectAuth(40001, 'bad secret')
-    const result = await promise
-    expect(result).toMatchObject({ ok: false, reason: 'auth_failed', message: 'bad secret' })
-  })
-
-  test('no answer within the window answers timeout', async () => {
-    const socket = new FakeSocket()
-    const driver = new WecomConnectorDriver({ socketFactory: () => socket, wsUrl: 'wss://openws.fake', authTimeoutMs: 80 })
-    const promise = driver.verifyCredentials(CREDENTIALS)
-    socket.open()
-    const result = await promise
-    expect(result).toMatchObject({ ok: false, reason: 'timeout' })
-    expect(socket.closed).toBe(true)
-  })
-
-  test('a transport error before the verdict answers network_error', async () => {
-    const socket = new FakeSocket()
-    const driver = new WecomConnectorDriver({ socketFactory: () => socket, wsUrl: 'wss://openws.fake', authTimeoutMs: 2_000 })
-    const promise = driver.verifyCredentials(CREDENTIALS)
-    socket.open()
-    socket.fail(new Error('ECONNREFUSED'))
-    const result = await promise
-    expect(result).toMatchObject({ ok: false, reason: 'network_error' })
-  })
-
-  test('a close before the verdict answers network_error (channel never came up)', async () => {
-    const socket = new FakeSocket()
-    const driver = new WecomConnectorDriver({ socketFactory: () => socket, wsUrl: 'wss://openws.fake', authTimeoutMs: 2_000 })
-    const promise = driver.verifyCredentials(CREDENTIALS)
-    socket.drop()
-    const result = await promise
-    expect(result).toMatchObject({ ok: false, reason: 'network_error' })
-  })
-})
+// POO-578 U6: the one-shot credential handshake (verifyCredentials / the
+// modal's Test gate) is GONE with the manual credentials path — only the
+// persistent session and the QR pairing flow remain.
 
 // ---------------------------------------------------------------------------
 // Persistent session (发起白名单 / reconnect / heartbeat)

@@ -1244,21 +1244,23 @@ async function journeyMain() {
     check('C11', 'C11 the unclaimed wechat card shows the first-message hint', hintAtUnclaimed === true, { hintAtUnclaimed })
     await captureHost('C11', 'c11-00-unclaimed')
 
-    // The card's claim-code block appears; read the code off it. NOTE: the
-    // regex must survive the template-literal round trip — `\d` inside a JS
-    // template literal degrades to `d`, so use an explicit [0-9] class (the
-    // original /\\d{6}/ matched six LETTERS and the code never resolved).
+    // The pairing dialog's code element (POO-578 U7: the card no longer shows
+    // digits — the auto-raised dialog does). The digits render in three-digit
+    // groups, so strip whitespace before matching. NOTE: the regex must
+    // survive the template-literal round trip — `\d` inside a JS template
+    // literal degrades to `d`, so use an explicit [0-9] class (the original
+    // /\\d{6}/ matched six LETTERS and the code never resolved).
     let code: string | null = null
     for (let i = 0; i < 100 && !code; i++) {
       code = await js<string | null>(`(() => {
-        const el = document.querySelector('[data-testid="connector-claim-code-wechat"]')
+        const el = document.querySelector('[data-testid="connector-pairing-code"]')
         if (!el) return null
-        const m = (el.textContent || '').match(/[0-9]{6}/)
+        const m = (el.textContent || '').replace(/\\s+/g, '').match(/[0-9]{6}/)
         return m ? m[0] : null
       })()`)
       if (!code) await delay(100)
     }
-    check('C11', 'C11 the claim-code block renders a 6-digit code', Boolean(code), { code })
+    check('C11', 'C11 the pairing dialog renders a 6-digit code', Boolean(code), { code })
     await captureHost('C11', 'c11-01-claim-code')
 
     // Register the wechat bridged adapter + fire the inbound code message.
@@ -1294,8 +1296,10 @@ async function journeyMain() {
     }
     check('C11', 'C11 the claim stamped messaging.firstInboundAt (claim = first accepted inbound)',
       stamped, { messaging: claimedRow.messaging })
-    await until(async () => !await js<boolean>(`Boolean(document.querySelector('[data-testid="connector-claim-code-wechat"]'))`), 8000)
-    check('C11', 'C11 the claim-code block disappeared after the claim', true, null)
+    // POO-578 U7: the claim promotes the sender → the dialog auto-closes (the
+    // code element and the dialog both leave the DOM).
+    await until(async () => !await js<boolean>(`Boolean(document.querySelector('[data-testid="connector-pairing-code"]') || document.querySelector('[data-testid="connector-pairing-dialog"]'))`), 8000)
+    check('C11', 'C11 the pairing dialog disappeared after the claim', true, null)
 
     // 同码再用被拒（FCHAT-04）：a DIFFERENT sender re-sending the same code
     // is just stranger text — the claimer is now the OWNER (their repeat is
