@@ -251,6 +251,36 @@ describe('POO-577 U4-A: connector auth windows', () => {
     expect(prevented).toBe(0)
   })
 
+  it('复审 1 可见性：open+ready-to-show → visible；hide → 不可见；无窗 → false', () => {
+    const { manager, win } = openAuthWindow()
+    expect(manager.isConnectorAuthWindowVisible('feishu')).toBe(false)
+    win.emit('ready-to-show')
+    expect(manager.isConnectorAuthWindowVisible('feishu')).toBe(true)
+    win.hide()
+    expect(manager.isConnectorAuthWindowVisible('feishu')).toBe(false)
+    expect(manager.isConnectorAuthWindowVisible('dingtalk')).toBe(false)
+    win.destroy()
+    expect(manager.isConnectorAuthWindowVisible('feishu')).toBe(false)
+  })
+
+  it('复审 2/3 token：destroy 保 guard；remove 按 token 归属；token 不匹配不清除', () => {
+    const { manager, win } = openAuthWindow()
+    const token = manager.setConnectorAuthCloseGuard('feishu', () => true)
+    manager.destroyConnectorAuthWindow('feishu')
+    expect(win.destroyed).toBe(true)
+    // The verdict teardown keeps the registration (the flow's settle path
+    // still owns the guard and disarms through the token).
+    expect(manager.hasConnectorAuthCloseGuard('feishu', token)).toBe(true)
+    // A foreign token (a residual session's late disarm) clears nothing.
+    expect(manager.removeConnectorAuthCloseGuard('feishu', { other: true })).toBe(false)
+    expect(manager.hasConnectorAuthCloseGuard('feishu', token)).toBe(true)
+    // The owner's disarm works.
+    expect(manager.removeConnectorAuthCloseGuard('feishu', token)).toBe(true)
+    expect(manager.hasConnectorAuthCloseGuard('feishu', token)).toBe(false)
+    // A stale double-disarm is a no-op.
+    expect(manager.removeConnectorAuthCloseGuard('feishu', token)).toBe(false)
+  })
+
   it('closeAllConnectorAuthWindows：遍历 destroy，被 guard 接管的窗口也直接关（退出路径）', () => {
     const { manager, win } = openAuthWindow('feishu')
     manager.openConnectorAuthWindow('https://login.dingtalk.com/device?code=x', 'dingtalk')

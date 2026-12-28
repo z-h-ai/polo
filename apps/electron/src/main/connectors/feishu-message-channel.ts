@@ -644,8 +644,10 @@ export function classifyConsumerExit(outputTail: string, exitCode: number | null
  * whole trimmed tail first, then the outermost {...} span when stderr noise
  * surrounds the envelope. Per-line parsing never sees a pretty envelope
  * (only its first line, `{`, which is not valid JSON on its own).
+ * POO-577 复审 10: exported — the driver's step-error receipt recognizer
+ * reuses it (一处事实一个识别器).
  */
-function parseEnvelopeLoose(outputTail: string): { ok?: unknown; error?: { type?: unknown } } | null {
+export function parseEnvelopeLoose(outputTail: string): { ok?: unknown; error?: { type?: unknown } } | null {
   const attempt = (text: string): { ok?: unknown; error?: { type?: unknown } } | null => {
     try {
       const parsed = JSON.parse(text) as unknown

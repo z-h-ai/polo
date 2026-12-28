@@ -163,7 +163,9 @@ interface ConnectorCloseGuardOptions {
   stillLive: () => boolean
   /**
    * The flow's OWN authorization signal (Plan 附录实测红线: NO independent
-   * auth-status probe — the CLI's config lock starves it mid-flow).
+   * auth-status probe — the CLI's config lock starves it mid-flow). The
+   * feishu gate additionally reads the session's auth-window-needed flag
+   * (复审 2: a 补开页 still waiting for a grant answers FALSE).
    */
   isAuthorized: () => boolean
   /**
@@ -179,24 +181,53 @@ interface ConnectorCloseGuardOptions {
  * the WindowManager's `close` event: while the flow's session is live a
  * close request is taken over (window hides immediately) and the verdict
  * wait starts; once the flow settled (or no guard was armed) closes pass
- * through untouched. The returned handle disarms the guard — the wire
- * functions call it in their settle `.finally` (流程自己结算时注销 guard).
+ * through untouched.
+ *
+ * Returns the ownership handles the wire's settle `.finally` uses:
+ * - `disarm()` — remove the guard ONLY if this flow's registration is still
+ *   the current one (复审 3: a residual session's late settle must never tear
+ *   down a newer session's guard/window);
+ * - `ownsGuard()` — whether this flow's guard is (still) registered.
  */
-function armConnectorCloseGuard(options: ConnectorCloseGuardOptions): () => void {
+function armConnectorCloseGuard(options: ConnectorCloseGuardOptions): { disarm: () => void; ownsGuard: () => boolean } {
   const { deps, connectorId, stillLive, isAuthorized, onTimeout } = options
   const wm = deps.windowManager
-  if (typeof wm?.setConnectorAuthCloseGuard !== 'function') return () => {}
+  if (typeof wm?.setConnectorAuthCloseGuard !== 'function') return { disarm: () => {}, ownsGuard: () => false }
   let verdictWaitStarted = false
   let settled = false
+  const windowVisible = (): boolean => {
+    try {
+      return typeof wm.isConnectorAuthWindowVisible === 'function' && wm.isConnectorAuthWindowVisible(connectorId)
+    } catch {
+      return false
+    }
+  }
   const runVerdictWait = async (): Promise<void> => {
+    // The window was JUST hidden by the interception (win.hide() runs after
+    // the guard returns, in both the real WindowManager and any faithful
+    // double) — visibility only counts from the SECOND tick on, so the first
+    // tick waits one poll cadence before the loop (复审 1's abort must not
+    // fire on the hide itself).
+    await new Promise((resolve) => setTimeout(resolve, connectClosePollMs))
     const deadline = Date.now() + connectCloseVerdictMs
     while (!settled && Date.now() < deadline) {
       // The flow settled on its own — the wire's finally owns the window.
       if (!stillLive()) return
+      // POO-577 复审 1: the window is BACK on screen (the user re-opened it
+      // via「重新打开授权页」, or the driver's automatic page re-issue called
+      // openConnectorAuthWindow on the hidden window) — the verdict is off;
+      // abort this wait and re-arm for the NEXT genuine close.
+      if (windowVisible()) {
+        verdictWaitStarted = false
+        return
+      }
       if (isAuthorized()) {
         settled = true
         // 已授权 → destroy the (hidden) window; the flow continues to green.
-        if (typeof wm.closeConnectorAuthWindow === 'function') wm.closeConnectorAuthWindow(connectorId)
+        // 复审 2: the guard registration SURVIVES (destroy-without-disarm) —
+        // the flow's own settle path disarms it through the token in the
+        // wire's `.finally`.
+        if (typeof wm.destroyConnectorAuthWindow === 'function') wm.destroyConnectorAuthWindow(connectorId)
         return
       }
       await new Promise((resolve) => setTimeout(resolve, connectClosePollMs))
@@ -205,10 +236,10 @@ function armConnectorCloseGuard(options: ConnectorCloseGuardOptions): () => void
     settled = true
     // Timeout verdict: destroy (bypasses the guard) then cancel — the row
     // goes back to「+」with NO failure push, the diag records a user cancel.
-    if (typeof wm.closeConnectorAuthWindow === 'function') wm.closeConnectorAuthWindow(connectorId)
+    if (typeof wm.destroyConnectorAuthWindow === 'function') wm.destroyConnectorAuthWindow(connectorId)
     onTimeout()
   }
-  wm.setConnectorAuthCloseGuard(connectorId, () => {
+  const guardToken = wm.setConnectorAuthCloseGuard(connectorId, () => {
     if (settled || !stillLive()) return false
     if (!verdictWaitStarted) {
       verdictWaitStarted = true
@@ -216,9 +247,23 @@ function armConnectorCloseGuard(options: ConnectorCloseGuardOptions): () => void
     }
     return true
   })
-  return () => {
-    settled = true
-    if (typeof wm.setConnectorAuthCloseGuard === 'function') wm.setConnectorAuthCloseGuard(connectorId, null)
+  const ownsGuard = (): boolean => {
+    try {
+      return typeof wm.hasConnectorAuthCloseGuard === 'function' && wm.hasConnectorAuthCloseGuard(connectorId, guardToken)
+    } catch {
+      return false
+    }
+  }
+  return {
+    ownsGuard,
+    disarm: () => {
+      settled = true
+      try {
+        if (typeof wm.removeConnectorAuthCloseGuard === 'function') wm.removeConnectorAuthCloseGuard(connectorId, guardToken)
+      } catch {
+        // Tolerance matches every other windowManager seam here.
+      }
+    },
   }
 }
 
@@ -260,17 +305,22 @@ function settleResidualConnect(deps: ConnectorHandlerDeps, key: string, connecto
  * mid-flow must not leave a CLI child or a probe running against a store
  * that will be swept to「未连接」on the next boot. The WeChat channel lives
  * in the messaging gateway and is torn down by its own dispose chain.
+ *
+ * POO-577 复审 9: ASYNC now — the sessions cancel synchronously, but the
+ * returned promise covers the channel stops (the feishu QUIT-path FAST stop
+ * + the wecom stop), bounded at 3 seconds overall. The quit chain awaits it
+ * so the fast stop and the temp-entry disposal actually finish before the
+ * process dies.
  */
-export function cancelAllConnectorSessions(): void {
-  // POO-513 U7: the LIVE channels stop FIRST (consumer stdin → daemon →
-  // adapter unregister) — before any session cancel / burn logic runs.
-  // POO-516 V11: the wecom channels mirror it (cancel → unregister).
-  // POO-577 U4-F: the feishu stop is the QUIT-path FAST stop now — stdin →
-  // SIGTERM → 1s → SIGKILL, no `event stop` daemon one-shots (each can burn
-  // up to 15s; the official daemon self-exits ~30s after its last consumer,
-  // residue is swept at the next boot). Bounded at 3s overall.
-  void getFeishuChannelOrchestrator().stopAllChannelsFast()
-  void getWecomChannelOrchestrator().stopAllChannels()
+export async function cancelAllConnectorSessions(): Promise<void> {
+  const channelStops = (async () => {
+    // POO-577 U4-F: the feishu stop is the QUIT-path FAST stop — stdin →
+    // SIGTERM → 1s → SIGKILL, no `event stop` daemon one-shots (each can burn
+    // up to 15s; the official daemon self-exits ~30s after its last consumer,
+    // residue is swept at the next boot).
+    await getFeishuChannelOrchestrator().stopAllChannelsFast()
+    await getWecomChannelOrchestrator().stopAllChannels()
+  })()
   for (const session of pendingFeishuSessions.values()) session.cancel()
   for (const session of pendingDingtalkSessions.values()) session.cancel()
   for (const session of pendingWecomSessions.values()) session.cancel()
@@ -278,6 +328,14 @@ export function cancelAllConnectorSessions(): void {
   pendingDingtalkSessions.clear()
   pendingWecomSessions.clear()
   getWecomConnectorDriver().cancelAllQrPairings()
+  // 复审 9: bounded — the quit path must not hang on a wedged channel stop.
+  await Promise.race([
+    channelStops,
+    new Promise<void>((resolve) => {
+      const budget = setTimeout(resolve, 3_000)
+      budget.unref?.()
+    }),
+  ])
 }
 
 /**
@@ -1188,7 +1246,7 @@ function wireWecomQrOutcome(
   // signal = the pairing session got its credentials (the poll's success
   // verdict). Timeout → a USER cancel; the cancelled outcome below carries
   // the U4-D-1 diag.
-  const disarmCloseGuard = armConnectorCloseGuard({
+  const closeGuard = armConnectorCloseGuard({
     deps,
     connectorId: 'wecom',
     stillLive: () => wecomDriver.hasActiveQrPairing(accountId, productSpaceId),
@@ -1282,11 +1340,12 @@ function wireWecomQrOutcome(
       })
     })
     .finally(() => {
-      // POO-577 U4-B: the flow settled — disarm the close guard first.
-      disarmCloseGuard()
+      // POO-577 复审 3: ownership-checked settle (see the Feishu wire).
+      const wasOurGuard = closeGuard.ownsGuard()
+      closeGuard.disarm()
       // The wizard window's job is done (green / cancelled / failed) —
-      // close it (the Today auto-close behavior).
-      if (typeof deps.windowManager?.closeConnectorAuthWindow === 'function') {
+      // close it (the Today auto-close behavior), only while it is OURS.
+      if (wasOurGuard && typeof deps.windowManager?.closeConnectorAuthWindow === 'function') {
         deps.windowManager.closeConnectorAuthWindow('wecom')
       }
     })
@@ -1343,7 +1402,7 @@ function wireFeishuOutcome(
   // poll's authorized note / the L2 exchange's clean exit; 实测红线: no
   // independent probe). Timeout → a USER cancel (diag below, row back to
   // 「+」, no failure push).
-  const disarmCloseGuard = armConnectorCloseGuard({
+  const closeGuard = armConnectorCloseGuard({
     deps,
     connectorId: 'feishu',
     stillLive: () => feishuDriver.hasActiveSession(accountId, productSpaceId),
@@ -1360,6 +1419,17 @@ function wireFeishuOutcome(
       } catch {
         // Same store-vanished tolerance as every other path.
       }
+      // POO-577 复审 5: the timeout cancel reuses the DISCONNECT cleanup —
+      // the instance home burns AFTER the session settles (children dead; no
+      // consumer-stop race on a deleted home). A half-finished grant must
+      // never quietly survive as「续接」state for the next「+」click.
+      void session.done.then(() => {
+        try {
+          feishuDriver.removeInstanceHome(accountId, productSpaceId)
+        } catch {
+          // Best-effort burn — matches the DISCONNECT tolerance.
+        }
+      })
     },
   })
   void session.done
@@ -1427,13 +1497,21 @@ function wireFeishuOutcome(
       })
     })
     .finally(() => {
-      pendingFeishuSessions.delete(`${accountId}::${productSpaceId}::feishu`)
-      // POO-577 U4-B: the flow settled on its own — the close guard is
-      // disarmed first (a late close request must pass through).
-      disarmCloseGuard()
+      // POO-577 复审 3: everything below is OWNERSHIP-checked — a residual
+      // session's late settle must not delete a NEW session's pending
+      // registration, guard, or window.
+      if (pendingFeishuSessions.get(`${accountId}::${productSpaceId}::feishu`) === session) {
+        pendingFeishuSessions.delete(`${accountId}::${productSpaceId}::feishu`)
+      }
+      // The close guard is disarmed first (a late close request must pass
+      // through) — token-checked, only OUR registration.
+      const wasOurGuard = closeGuard.ownsGuard()
+      closeGuard.disarm()
       // The connect session settled (green / cancelled / failed) — the auth
-      // window's job is done, close it (Today's auto-close behavior).
-      if (typeof deps.windowManager?.closeConnectorAuthWindow === 'function') {
+      // window's job is done, close it (Today's auto-close behavior). Only
+      // when OUR guard was still the registered one: a residual restart has
+      // already re-armed a newer session's guard and window.
+      if (wasOurGuard && typeof deps.windowManager?.closeConnectorAuthWindow === 'function') {
         deps.windowManager.closeConnectorAuthWindow('feishu')
       }
     })
@@ -1502,7 +1580,7 @@ function wireDingtalkOutcome(
   // POO-577 U4-B: the close guard (same discipline as the Feishu wire) —
   // the session poll's authorized note is the flow's own signal. Timeout →
   // a USER cancel; the cancelled outcome below carries the U4-D-1 diag.
-  const disarmCloseGuard = armConnectorCloseGuard({
+  const closeGuard = armConnectorCloseGuard({
     deps,
     connectorId: 'dingtalk',
     stillLive: () => dingtalkDriver.hasActiveSession(accountId, productSpaceId),
@@ -1515,6 +1593,21 @@ function wireDingtalkOutcome(
       } catch {
         // Same store-vanished tolerance as every other path.
       }
+      // POO-577 复审 5: the timeout cancel reuses the DISCONNECT cleanup —
+      // keychain logout first, then the scorched-earth home removal, both
+      // after the session settled (children dead).
+      void session.done.then(async () => {
+        try {
+          await dingtalkDriver.logoutInstance(accountId, productSpaceId)
+        } catch {
+          // Best-effort logout — matches the DISCONNECT tolerance.
+        }
+        try {
+          dingtalkDriver.removeInstanceHome(accountId, productSpaceId)
+        } catch {
+          // Best-effort burn.
+        }
+      })
     },
   })
   void session.done
@@ -1571,13 +1664,17 @@ function wireDingtalkOutcome(
       })
     })
     .finally(() => {
-      pendingDingtalkSessions.delete(`${accountId}::${productSpaceId}::dingtalk`)
-      // POO-577 U4-B: the flow settled — disarm the close guard first.
-      disarmCloseGuard()
+      // POO-577 复审 3: ownership-checked settle (see the Feishu wire).
+      if (pendingDingtalkSessions.get(`${accountId}::${productSpaceId}::dingtalk`) === session) {
+        pendingDingtalkSessions.delete(`${accountId}::${productSpaceId}::dingtalk`)
+      }
+      const wasOurGuard = closeGuard.ownsGuard()
+      closeGuard.disarm()
       // Session settled (green / cancelled / admin-stall death) — close the
-      // auth window. The admin-pending stall keeps the SESSION alive (and
-      // the window open) until it resolves or the deadline hits.
-      if (typeof deps.windowManager?.closeConnectorAuthWindow === 'function') {
+      // auth window (only while it is still OUR window). The admin-pending
+      // stall keeps the SESSION alive (and the window open) until it
+      // resolves or the deadline hits.
+      if (wasOurGuard && typeof deps.windowManager?.closeConnectorAuthWindow === 'function') {
         deps.windowManager.closeConnectorAuthWindow('dingtalk')
       }
     })

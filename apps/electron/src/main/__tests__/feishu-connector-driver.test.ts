@@ -576,9 +576,11 @@ sleep 30
     const root = makeTempRoot()
     let session: FeishuSessionHandle | null = null
     try {
+      // 复审 7: exit 3 is the tool's explicit login refusal (not_confirmed,
+      // see the dedicated case below) — this unclassifiable case uses exit 7.
       const cliPath = writeFakeCli(root, `#!/bin/sh
 echo '{"verification_url":"https://open.feishu.cn/verify?code=retry-x"}'
-exit 3
+exit 7
 `)
       const driver = new FeishuConnectorDriver({ resourcesBase: root, cliPathOverride: cliPath, retryBackoffInitialMs: 10 })
       const urls: string[] = []
@@ -587,6 +589,28 @@ exit 3
       expect(outcome).toMatchObject({ outcome: 'failed', reason: 'cli_error', detail: 'tool_error' })
       // Each round re-issued its own page before giving up (1 + 4 retries).
       expect(urls.length).toBeGreaterThanOrEqual(5)
+    } finally {
+      session?.cancel()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test('复审 7：L1 exit 3 = 工具明确拒绝 → 立即 failed cli_error detail not_confirmed（不重发）', async () => {
+    const root = makeTempRoot()
+    let session: FeishuSessionHandle | null = null
+    try {
+      const cliPath = writeFakeCli(root, `#!/bin/sh
+echo '{"verification_url":"https://open.feishu.cn/verify?code=refused"}'
+exit 3
+`)
+      const driver = new FeishuConnectorDriver({ resourcesBase: root, cliPathOverride: cliPath, retryBackoffInitialMs: 10 })
+      const startedAt = Date.now()
+      session = driver.startConnect('acc-u4-exit3', 'space-u4')
+      const outcome = await session.done
+      expect(outcome).toMatchObject({ outcome: 'failed', reason: 'cli_error', detail: 'not_confirmed' })
+      if (outcome.outcome === 'failed') expect(outcome.message).toContain('exited 3')
+      // 立即失败: no re-issue ladder before the verdict.
+      expect(Date.now() - startedAt).toBeLessThan(5_000)
     } finally {
       session?.cancel()
       rmSync(root, { recursive: true, force: true })

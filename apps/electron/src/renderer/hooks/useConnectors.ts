@@ -75,6 +75,17 @@ const FAILURE_TOAST_DURATION_MS = 8_000
 const FAILURE_TOAST_DEDUPE_MS = 3_000
 
 /**
+ * POO-577 复审 11 testability seam: the dedupe window (production 3s). The
+ * renderer lane runs many suites in one process — the "3s 后同因可再弹" case
+ * shrinks the window instead of waiting on real timers; production never
+ * calls the setter.
+ */
+let failureToastDedupeMs = FAILURE_TOAST_DEDUPE_MS
+export function setFailureToastDedupeMsForTests(ms: number | null): void {
+  failureToastDedupeMs = ms ?? FAILURE_TOAST_DEDUPE_MS
+}
+
+/**
  * POO-577 U5: module-level dedupe map (key → last toast timestamp). Module
  * state on purpose: the hook re-mounts per view, the dedupe must not reset
  * with it. Pruned on every push so it never grows unbounded.
@@ -105,6 +116,11 @@ export function useConnectors(): ConnectorsApi {
   const scopeRef = useRef<{ accountId: string; productSpaceId: string } | null>(null)
   scopeRef.current = accountId && productSpaceId ? { accountId, productSpaceId } : null
   const generationRef = useRef(0)
+  // POO-577 复审 8: the latest row list for the retry action's
+  // already-connected guard (the toast's onClick closure would otherwise
+  // read a stale render's rows).
+  const instancesRef = useRef<ConnectionInstance[]>([])
+  instancesRef.current = instances
 
   const refresh = useCallback(async (): Promise<void> => {
     const generation = ++generationRef.current
@@ -158,6 +174,20 @@ export function useConnectors(): ConnectorsApi {
     }
   }, [])
 
+  // POO-577 复审 8: the「再试一次」click — a mirror of the manual click path
+  // (ConnectorMarketView.handleConnect): no RPC when the card is already
+  // connected, and a rejected connect surfaces the SAME honest per-connector
+  // copy instead of dying as an unhandled rejection.
+  const retryFromToast = useCallback((connectorId: ConnectorId): void => {
+    if (instancesRef.current.some(row => row.connectorId === connectorId && row.status === 'connected')) return
+    void connect(connectorId).catch(() => {
+      if (connectorId === 'feishu') toast.error(t('connector.feishu.connectFailed'))
+      else if (connectorId === 'dingtalk') toast.error(t('connector.dingtalk.connectFailed'))
+      else if (connectorId === 'wecom') toast.error(t('connector.wecom.connectFailed'))
+      else toast.error(t('connector.fail.generic'))
+    })
+  }, [connect, t])
+
   // Live sync: only THIS scope's transitions are applied. A connect that
   // failed surfaces one honest toast with a「再试一次」action — declared
   // AFTER `connect`, which the toast's action re-issues.
@@ -176,32 +206,32 @@ export function useConnectors(): ConnectorsApi {
       // only once within 3s (double pushes of the same death stay one toast).
       const now = Date.now()
       for (const [key, at] of recentFailureToasts) {
-        if (now - at >= FAILURE_TOAST_DEDUPE_MS) recentFailureToasts.delete(key)
+        if (now - at >= failureToastDedupeMs) recentFailureToasts.delete(key)
       }
       const dedupeKey = `${failure.connectorId}::${failure.reason}::${failure.detail ?? ''}`
       const lastShownAt = recentFailureToasts.get(dedupeKey) ?? 0
-      if (now - lastShownAt < FAILURE_TOAST_DEDUPE_MS) return
+      if (now - lastShownAt < failureToastDedupeMs) return
       recentFailureToasts.set(dedupeKey, now)
-      // Copy selection: the reason family's sentence first, then the detail
-      // bucket's, then the generic one. WeChat gets its own copy of the
-      // shared families (see WECHAT_FAILURE_TOAST_KEYS).
+      // POO-577 复审 4: copy selection — the detail bucket's sentence FIRST
+      // (FROOT-06's path_too_long and the classification table's tool_error
+      // must speak; the reason family is the FALLBACK), then the generic one.
       const keys = failure.connectorId === 'wechat' ? WECHAT_FAILURE_TOAST_KEYS : FAILURE_TOAST_KEYS
       const detailSuffix = failure.detail ? DETAIL_TOAST_KEY_SUFFIX[failure.detail] : undefined
       const detailKey = detailSuffix ? `connector.fail.detail.${detailSuffix}` : null
-      const key = keys[failure.reason] ?? detailKey ?? 'connector.fail.generic'
+      const key = detailKey ?? keys[failure.reason] ?? 'connector.fail.generic'
       const name = t(`connector.bundle.${failure.connectorId}.name`)
       // POO-577 U5-1: the「再试一次」action re-issues the SAME connect (no
       // credentials option — the saved flow), and the toast stays 8s.
       toast.error(t(key, { name }), {
         action: {
           label: t('connector.fail.retry'),
-          onClick: () => void connect(failure.connectorId),
+          onClick: () => retryFromToast(failure.connectorId),
         },
         duration: FAILURE_TOAST_DURATION_MS,
       })
     })
     return off
-  }, [connect, t])
+  }, [retryFromToast, t])
 
   const disconnect = useCallback(async (connectorId: ConnectorId): Promise<void> => {
     if (!scopeRef.current) return

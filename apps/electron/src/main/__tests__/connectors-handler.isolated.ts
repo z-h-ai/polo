@@ -12,7 +12,7 @@
  */
 
 // ---- Environment pin: MUST run before any repo import (CONFIG_DIR const). ----
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -151,30 +151,49 @@ function makeMessagingRegistry() {
 }
 
 // ---------------------------------------------------------------------------
-// POO-577 U4: the auth-window double. Mirrors the WindowManager contract the
-// close-guard verdict relies on: the guard registration, the close
-// interception (guard true/blocked → the window hides at once), destroy
-// bypassing the guard, and focus-without-reload.
+// POO-577 U4 + 复审 1/3/11: the auth-window double. Mirrors the WindowManager
+// contract the close-guard verdict relies on: TOKEN-guard registration, the
+// close interception (guard true/blocked → the window hides at once),
+// destroy-with-guard (the verdict paths), close-without-guard (the settle
+// path), visibility, and focus-without-reload. The close record only lands
+// when a REAL window went down (判别力: the「到上限」case must not pass on a
+// phantom close).
 // ---------------------------------------------------------------------------
+
+interface GuardRegistrationDouble {
+  guard: () => boolean | 'blocked'
+  token: object
+}
 
 interface AuthWindowDouble {
   windowManager: {
     openConnectorAuthWindow: (url: string, connectorId: string) => void
     focusConnectorAuthWindow: (connectorId: string) => boolean
     closeConnectorAuthWindow: (connectorId: string) => void
-    setConnectorAuthCloseGuard: (connectorId: string, guard: (() => boolean | 'blocked') | null) => void
+    destroyConnectorAuthWindow: (connectorId: string) => void
+    setConnectorAuthCloseGuard: (connectorId: string, guard: () => boolean | 'blocked') => object
+    removeConnectorAuthCloseGuard: (connectorId: string, token: object) => boolean
+    hasConnectorAuthCloseGuard: (connectorId: string, token: object) => boolean
+    isConnectorAuthWindowVisible: (connectorId: string) => boolean
     closeAllConnectorAuthWindows: () => void
   }
   /** Recordings the tests assert on. */
   state: {
     opened: Array<{ url: string; connectorId: string }>
     focusCalls: string[]
+    /** Real settle-path teardowns (a close with nothing open is NOT recorded). */
     closes: string[]
+    /** Verdict-path teardowns (destroy keeping the guard). */
+    destroys: string[]
     /** Windows currently "open" per connector (set by open, cleared by close). */
     openConnectors: Set<string>
+    /** Open but off-screen (the guard's hide, or anything hiding it). */
+    hiddenConnectors: Set<string>
   }
   /** Simulate the user closing the connector's window (the close event). */
   simulateUserClose: (connectorId: string) => 'closed' | 'hidden'
+  /** Simulate the window coming back (「重新打开授权页」/ the page re-issue). */
+  reopenWindow: (connectorId: string) => void
 }
 
 function makeAuthWindowDouble(): AuthWindowDouble {
@@ -182,33 +201,59 @@ function makeAuthWindowDouble(): AuthWindowDouble {
     opened: [] as Array<{ url: string; connectorId: string }>,
     focusCalls: [] as string[],
     closes: [] as string[],
+    destroys: [] as string[],
     openConnectors: new Set<string>(),
+    hiddenConnectors: new Set<string>(),
   }
-  const guards = new Map<string, () => boolean | 'blocked'>()
+  const guards = new Map<string, GuardRegistrationDouble>()
   const windowManager = {
     openConnectorAuthWindow: (url: string, connectorId: string) => {
       state.opened.push({ url, connectorId })
       state.openConnectors.add(connectorId)
+      state.hiddenConnectors.delete(connectorId)
     },
     focusConnectorAuthWindow: (connectorId: string) => {
       // No window → false (the caller then re-opens from the known URL).
       if (!state.openConnectors.has(connectorId)) return false
       state.focusCalls.push(connectorId)
+      state.hiddenConnectors.delete(connectorId)
       return true
     },
     closeConnectorAuthWindow: (connectorId: string) => {
       guards.delete(connectorId)
-      state.openConnectors.delete(connectorId)
-      state.closes.push(connectorId)
+      const wasOpen = state.openConnectors.delete(connectorId)
+      state.hiddenConnectors.delete(connectorId)
+      // 复审 11: only a REAL teardown is recorded.
+      if (wasOpen) state.closes.push(connectorId)
     },
-    setConnectorAuthCloseGuard: (connectorId: string, guard: (() => boolean | 'blocked') | null) => {
-      if (guard) guards.set(connectorId, guard)
-      else guards.delete(connectorId)
+    destroyConnectorAuthWindow: (connectorId: string) => {
+      // Verdict teardown: the window goes down, the guard registration stays.
+      const wasOpen = state.openConnectors.delete(connectorId)
+      state.hiddenConnectors.delete(connectorId)
+      if (wasOpen) state.destroys.push(connectorId)
     },
+    setConnectorAuthCloseGuard: (connectorId: string, guard: () => boolean | 'blocked') => {
+      const token: object = { connectorId }
+      guards.set(connectorId, { guard, token })
+      return token
+    },
+    removeConnectorAuthCloseGuard: (connectorId: string, token: object) => {
+      const registration = guards.get(connectorId)
+      if (!registration || registration.token !== token) return false
+      guards.delete(connectorId)
+      return true
+    },
+    hasConnectorAuthCloseGuard: (connectorId: string, token: object) => {
+      const registration = guards.get(connectorId)
+      return Boolean(registration && registration.token === token)
+    },
+    isConnectorAuthWindowVisible: (connectorId: string) =>
+      state.openConnectors.has(connectorId) && !state.hiddenConnectors.has(connectorId),
     closeAllConnectorAuthWindows: () => {
       for (const connectorId of [...state.openConnectors]) {
         guards.delete(connectorId)
         state.openConnectors.delete(connectorId)
+        state.hiddenConnectors.delete(connectorId)
         state.closes.push(connectorId)
       }
     },
@@ -217,17 +262,24 @@ function makeAuthWindowDouble(): AuthWindowDouble {
     windowManager,
     state,
     simulateUserClose: (connectorId) => {
-      const guard = guards.get(connectorId)
-      if (!guard) return 'closed'
+      const registration = guards.get(connectorId)
+      if (!registration) return 'closed'
       let verdict: boolean | 'blocked' = false
       try {
-        verdict = guard()
+        verdict = registration.guard()
       } catch {
         verdict = false
       }
-      if (verdict === true || verdict === 'blocked') return 'hidden' // 立即 hide
+      if (verdict === true || verdict === 'blocked') {
+        // 立即 hide — the window stays open (off-screen).
+        state.hiddenConnectors.add(connectorId)
+        return 'hidden'
+      }
       state.openConnectors.delete(connectorId)
       return 'closed'
+    },
+    reopenWindow: (connectorId) => {
+      state.hiddenConnectors.delete(connectorId)
     },
   }
 }
@@ -1155,22 +1207,11 @@ exit 1
 // quit budget, and the wecom QR window's qr_expired detail.
 // ---------------------------------------------------------------------------
 
-describe('POO-577 U4 (handlers): 关窗判定与取消语义', () => {
-  // The diag capture: writeDiagEvent is silent until enabled — enable it once
-  // for this describe (the file lands in the temp CONFIG_DIR) and collect the
-  // records through the listener seam.
-  const diagRecords: Array<Record<string, unknown>> = []
-  onDiagEvent((record) => diagRecords.push(record as Record<string, unknown>))
-  enableDiagLog({ filePath: join(TEMP_CONFIG_DIR, 'logs', 'diag-u4close.log') })
-
-  // Earlier describes configure the orchestrator with enableMessaging — that
-  // module config outlives them and would route THIS describe's connects into
-  // the message stage. These tests exercise the IDENTITY flow: reset first.
-  beforeEach(() => {
-    resetFeishuChannelOrchestratorForTests()
-  })
-
-  const CLOSE_GUARD_CLI = `#!/bin/sh
+/**
+ * The close-guard workhorse CLI (module scope — both POO-577 describes use it):
+ * init prints the page then idles; auth status answers off marker files.
+ */
+const CLOSE_GUARD_CLI = `#!/bin/sh
 case "$1 $2 $3" in
   "config init --new")
     echo '{"verification_url":"https://open.feishu.cn/verify?code=cg"}'
@@ -1188,6 +1229,21 @@ case "$1 $2 $3" in
     ;;
 esac
 `
+
+describe('POO-577 U4 (handlers): 关窗判定与取消语义', () => {
+  // The diag capture: writeDiagEvent is silent until enabled — enable it once
+  // for this describe (the file lands in the temp CONFIG_DIR) and collect the
+  // records through the listener seam.
+  const diagRecords: Array<Record<string, unknown>> = []
+  onDiagEvent((record) => diagRecords.push(record as Record<string, unknown>))
+  enableDiagLog({ filePath: join(TEMP_CONFIG_DIR, 'logs', 'diag-u4close.log') })
+
+  // Earlier describes configure the orchestrator with enableMessaging — that
+  // module config outlives them and would route THIS describe's connects into
+  // the message stage. These tests exercise the IDENTITY flow: reset first.
+  beforeEach(() => {
+    resetFeishuChannelOrchestratorForTests()
+  })
 
   function authWindowsOf(h: Record<string, unknown>): AuthWindowDouble {
     return h.authWindows as AuthWindowDouble
@@ -1218,7 +1274,10 @@ esac
       writeFileSync(process.env.FAKE_LOGIN_FILE!, '1')
       let destroyed = false
       for (let i = 0; i < 200 && !destroyed; i++) {
-        destroyed = authWindows.state.closes.includes('feishu')
+        // 复审 2: the authorized VERDICT tears the window down (destroy,
+        // guard kept); the wire's settle close then finds nothing open —
+        // either recording proves the window went down.
+        destroyed = authWindows.state.destroys.includes('feishu') || authWindows.state.closes.includes('feishu')
         if (!destroyed) await new Promise((resolve) => setTimeout(resolve, 50))
       }
       expect(destroyed).toBe(true)
@@ -1275,8 +1334,10 @@ esac
       const cancelDiag = diagRecords.slice(diagBefore).find(r =>
         r.event === 'connector_connect_finished' && r.connector === 'feishu' && r.ok === true && r.reason === 'user_cancelled')
       expect(cancelDiag).toBeDefined()
-      // The verdict wait destroyed the (hidden) window.
-      expect(authWindows.state.closes.includes('feishu')).toBe(true)
+      // The verdict wait destroyed the (hidden) window — the destroy record
+      // (verdict path), not a phantom close.
+      expect(authWindows.state.destroys.includes('feishu')).toBe(true)
+      expect(authWindows.state.closes.includes('feishu')).toBe(false)
     } finally {
       setConnectCloseVerdictForTests(null)
       delete process.env.FAKE_INIT_FILE
@@ -1424,4 +1485,191 @@ esac
       resetWecomConnectorDriverForTests()
     }
   }, 30_000)
+})
+
+// ---------------------------------------------------------------------------
+// POO-577 复审 1/2/3/5/11 — the verdict loop's reopen abort, the 补开页 close
+// that must still be a user cancel, the residual restart's guard ownership,
+// and the timeout burn.
+// ---------------------------------------------------------------------------
+
+describe('POO-577 复审 (handlers): 关窗判定回归', () => {
+  const diagRecords2: Array<Record<string, unknown>> = []
+  onDiagEvent((record) => diagRecords2.push(record as Record<string, unknown>))
+
+  // Same discipline as the first U4 describe: earlier describes leave the
+  // orchestrator configured with enableMessaging — reset before each test
+  // so the identity-flow cases stay identity-flow.
+  beforeEach(() => {
+    resetFeishuChannelOrchestratorForTests()
+  })
+
+  function authWindowsOf2(h: Record<string, unknown>): AuthWindowDouble {
+    return h.authWindows as AuthWindowDouble
+  }
+
+  test('复审 1 判定等待·重开窗口：窗口重新可见 → 判定中止复位；到上限不销毁不取消；再次关窗重新判定', async () => {
+    writeFakeCli('lark-cli', CLOSE_GUARD_CLI)
+    process.env.FAKE_INIT_FILE = join(TEMP_CONFIG_DIR, 'fr1-init')
+    process.env.FAKE_LOGIN_FILE = join(TEMP_CONFIG_DIR, 'fr1-login')
+    rmSync(process.env.FAKE_LOGIN_FILE, { force: true })
+    const h = await freshHarness()
+    const authWindows = authWindowsOf2(h as unknown as Record<string, unknown>)
+    setConnectCloseVerdictForTests(600, 50)
+    try {
+      const row = await h.call(RPC_CHANNELS.connectors.CONNECT, 'feishu') as { status: string }
+      expect(row.status).toBe('connecting')
+      let opened = false
+      for (let i = 0; i < 60 && !opened; i++) {
+        opened = authWindows.state.openConnectors.has('feishu')
+        if (!opened) await new Promise((resolve) => setTimeout(resolve, 50))
+      }
+      expect(opened).toBe(true)
+      expect(authWindows.simulateUserClose('feishu')).toBe('hidden')
+      // 用户点「重新打开授权页」→ the window is BACK on screen mid-verdict.
+      authWindows.reopenWindow('feishu')
+      // Well past the shortened verdict budget: the pending verdict aborted
+      // on the visibility tick — no destroy, no cancel.
+      await new Promise((resolve) => setTimeout(resolve, 1_000))
+      const rows = await h.call(RPC_CHANNELS.connectors.GET) as Array<{ connectorId: string; status: string }>
+      expect(rows.some(r => r.connectorId === 'feishu' && r.status === 'connecting')).toBe(true)
+      expect(authWindows.state.destroys.includes('feishu')).toBe(false)
+      expect(authWindows.state.closes.includes('feishu')).toBe(false)
+      expect(h.failurePushes().filter(p => (p.payload.lastConnectFailure as { connectorId: string }).connectorId === 'feishu')).toHaveLength(0)
+      // The verdict must be RE-ARMED: close the window again → hidden →
+      // this time no reopen → the budget lapses → the user cancel lands.
+      expect(authWindows.simulateUserClose('feishu')).toBe('hidden')
+      let rowGone = false
+      for (let i = 0; i < 100 && !rowGone; i++) {
+        const after = await h.call(RPC_CHANNELS.connectors.GET) as Array<{ connectorId: string; status: string }>
+        rowGone = !after.some(r => r.connectorId === 'feishu')
+        if (!rowGone) await new Promise((resolve) => setTimeout(resolve, 50))
+      }
+      expect(rowGone).toBe(true)
+      expect(authWindows.state.destroys.includes('feishu')).toBe(true)
+    } finally {
+      setConnectCloseVerdictForTests(null)
+      delete process.env.FAKE_INIT_FILE
+      delete process.env.FAKE_LOGIN_FILE
+      await h.call(RPC_CHANNELS.connectors.DISCONNECT, 'feishu')
+    }
+  }, 20_000)
+
+  test('复审 2 补开页关窗：消息阶段缺权限等待期间关窗 → 到上限取消结算、行回「+」、无消费者残留', async () => {
+    const callLog = join(TEMP_CONFIG_DIR, 'fr2-calls.log')
+    rmSync(callLog, { force: true })
+    process.env.FAKE_CALL_LOG = callLog
+    writeFakeCli('lark-cli', `#!/bin/sh
+echo "called: $1 $2 $3 $4 $5 $6" >> "$FAKE_CALL_LOG"
+if [ "$1 $2 $3" = "auth status --json" ]; then
+  echo '{"identities":{"bot":{"status":"ready"},"user":{"status":"ready","available":true}}}'
+  exit 0
+fi
+if [ "$1" = "event" ] && [ "$2" = "consume" ]; then
+  echo '{"ok":false,"error":{"message":"im.message.receive_v1 permission denied"}}'
+  echo 'open https://open.feishu.cn/grant?code=extra to continue'
+  exit 1
+fi
+exit 1
+`)
+    const h = await freshHarness()
+    // The message stage only activates with the orchestrator configured —
+    // identity ALREADY ready, the preflight asks for the 补开 grant. The
+    // driver singleton is the harness's fresh one (configure AFTER the
+    // harness, so the orchestrator does not capture a stale driver).
+    configureFeishuChannelOrchestrator({
+      server: makeFakeServer().server as never,
+      registry: {
+        registerExternalAdapter: async () => {},
+        unregisterExternalAdapter: async () => {},
+        restorePlatform: async () => {},
+      } as never,
+      driver: getFeishuConnectorDriver(),
+      enableMessaging: true,
+    })
+    const authWindows = authWindowsOf2(h as unknown as Record<string, unknown>)
+    const diagBefore = diagRecords2.length
+    setConnectCloseVerdictForTests(500, 50)
+    try {
+      const row = await h.call(RPC_CHANNELS.connectors.CONNECT, 'feishu') as { status: string }
+      expect(row.status).toBe('connecting')
+      // The 补开页 window opened through the preflight loop.
+      let opened = false
+      for (let i = 0; i < 60 && !opened; i++) {
+        opened = authWindows.state.openConnectors.has('feishu')
+        if (!opened) await new Promise((resolve) => setTimeout(resolve, 50))
+      }
+      expect(opened).toBe(true)
+      // The user closes the 补开页: hidden → the verdict must NOT be ended
+      // by the (sticky) identity-ready signal — the auth-window-needed flag
+      // gates it — so the budget lapses into a USER cancel.
+      expect(authWindows.simulateUserClose('feishu')).toBe('hidden')
+      let rowGone = false
+      for (let i = 0; i < 100 && !rowGone; i++) {
+        const rows = await h.call(RPC_CHANNELS.connectors.GET) as Array<{ connectorId: string; status: string }>
+        rowGone = !rows.some(r => r.connectorId === 'feishu')
+        if (!rowGone) await new Promise((resolve) => setTimeout(resolve, 50))
+      }
+      expect(rowGone).toBe(true)
+      expect(h.failurePushes().filter(p => (p.payload.lastConnectFailure as { connectorId: string }).connectorId === 'feishu')).toHaveLength(0)
+      const cancelDiag = diagRecords2.slice(diagBefore).find(r =>
+        r.event === 'connector_connect_finished' && r.connector === 'feishu' && r.ok === true && r.reason === 'user_cancelled')
+      expect(cancelDiag).toBeDefined()
+      // The timeout verdict tore the window down.
+      expect(authWindows.state.destroys.includes('feishu')).toBe(true)
+      // 复审 5: the timeout cancel burns the instance home (DISCONNECT 收尾).
+      const home = join(feishuHomeRootForTests(), feishuHomeDirName(connectorInstanceKey(ACCOUNT, SPACE, 'feishu')))
+      let homeGone = false
+      for (let i = 0; i < 60 && !homeGone; i++) {
+        homeGone = !existsSync(home)
+        if (!homeGone) await new Promise((resolve) => setTimeout(resolve, 50))
+      }
+      expect(homeGone).toBe(true)
+      // No consumer ever started — the preflight loop only dry-ran.
+      const consumeLines = existsSync(callLog)
+        ? readFileSync(callLog, 'utf-8').split('\n').filter(l => l.includes('event consume'))
+        : []
+      expect(consumeLines.length).toBeGreaterThanOrEqual(1)
+      expect(consumeLines.every(l => l.includes('--dry-run'))).toBe(true)
+    } finally {
+      setConnectCloseVerdictForTests(null)
+      delete process.env.FAKE_CALL_LOG
+      delete process.env.FAKE_INIT_FILE
+      delete process.env.FAKE_LOGIN_FILE
+      await h.call(RPC_CHANNELS.connectors.DISCONNECT, 'feishu')
+    }
+  }, 20_000)
+
+  test('复审 3 残留重启：旧结算不清新会话的 guard/登记/窗口', async () => {
+    writeFakeCli('lark-cli', CLOSE_GUARD_CLI)
+    process.env.FAKE_INIT_FILE = join(TEMP_CONFIG_DIR, 'fr3-init')
+    const h = await freshHarness()
+    const authWindows = authWindowsOf2(h as unknown as Record<string, unknown>)
+    try {
+      // Session A goes live (its wire functions registered guard + pending).
+      const rowA = await h.call(RPC_CHANNELS.connectors.CONNECT, 'feishu') as { status: string }
+      expect(rowA.status).toBe('connecting')
+      // The residual shape: a live session behind a NON-connecting card.
+      upsertConnectorInstance(ACCOUNT, SPACE, { connectorId: 'feishu', status: 'connected' })
+      // The restart: settle the residual (cancel A — its done.then/finally
+      // settle as MICROTASKS) and start session B, whose guard arms in the
+      // SAME synchronous block — i.e. BEFORE A's settle runs.
+      const rowB = await h.call(RPC_CHANNELS.connectors.CONNECT, 'feishu') as { status: string }
+      expect(rowB.status).toBe('connecting')
+      // Let A's late settle flush.
+      await new Promise((resolve) => setTimeout(resolve, 150))
+      // B's guard must have SURVIVED A's settle: a close is still intercepted.
+      expect(authWindows.state.openConnectors.has('feishu')).toBe(true)
+      expect(authWindows.simulateUserClose('feishu')).toBe('hidden')
+      // And B's window was not destroyed by A's settle (the reopen click
+      // brings it back — proving the window object is still alive).
+      expect(authWindows.state.destroys.includes('feishu')).toBe(false)
+      expect(authWindows.state.closes.includes('feishu')).toBe(false)
+      expect(authWindows.reopenWindow('feishu')).toBeUndefined()
+      expect(authWindows.state.focusCalls.includes('feishu') || authWindows.state.openConnectors.has('feishu')).toBe(true)
+    } finally {
+      delete process.env.FAKE_INIT_FILE
+      await h.call(RPC_CHANNELS.connectors.DISCONNECT, 'feishu')
+    }
+  }, 20_000)
 })

@@ -452,7 +452,7 @@ describe('POO-577 U5 失败提示', () => {
     toastError().mockClear()
   })
 
-  it('失败推送 → toast.error 带「再试一次」action；点击即重新发起同连接；停留 8 秒', async () => {
+  it('失败推送 → toast.error 带「再试一次」action；detail 文案优先；点击即重新发起同连接；停留 8 秒', async () => {
     await renderMarket([])
     expect(screen.getByTestId('connector-market-view')).toBeTruthy()
     act(() => {
@@ -460,13 +460,62 @@ describe('POO-577 U5 失败提示', () => {
     })
     expect(toast.error).toHaveBeenCalledTimes(1)
     const [message, options] = toastError().mock.calls[0] as [string, { action: { label: string; onClick: () => void }; duration: number }]
-    expect(message).toBe(i18n.t('connector.fail.cliError'))
+    // POO-577 复审 4: the detail bucket speaks FIRST —「官方组件出了问题」
+    // must surface even when the reason family has its own sentence.
+    expect(message).toBe(i18n.t('connector.fail.detail.toolError', { name: i18n.t('connector.bundle.feishu.name') }))
     expect(options.duration).toBe(8000)
     expect(options.action.label).toBe(i18n.t('connector.fail.retry'))
     expect(connectorsConnect).not.toHaveBeenCalled()
     options.action.onClick()
     // No credentials option — the retry rides the saved flow.
     await waitFor(() => expect(connectorsConnect).toHaveBeenCalledWith('feishu', undefined))
+  })
+
+  it('复审 8：已连接时「再试一次」不发 RPC；RPC 拒绝弹出诚实文案而非静默', async () => {
+    await renderMarket([])
+    // A DIFFERENT cause than the sibling test — the module-level dedupe map
+    // persists across tests and would swallow a repeated feishu+cli_error.
+    act(() => {
+      pushFailure({ connectorId: 'feishu', reason: 'network_error', detail: 'network' })
+    })
+    const [, options] = toastError().mock.calls[0] as [string, { action: { label: string; onClick: () => void } }]
+    // The card is ALREADY connected → the retry is a no-op.
+    act(() => {
+      store = [row('feishu', 'connected')]
+      pushChanged()
+    })
+    connectorsConnect.mockClear()
+    options.action.onClick()
+    expect(connectorsConnect).not.toHaveBeenCalled()
+    // Not connected anymore → the retry fires; a rejected RPC surfaces the
+    // SAME honest copy the manual click path uses (never unhandled).
+    act(() => {
+      store = []
+      pushChanged()
+    })
+    connectorsConnect.mockImplementationOnce(async () => {
+      throw new Error('CONNECT_CLI_MISSING')
+    })
+    options.action.onClick()
+    await waitFor(() => expect(toastError()).toHaveBeenLastCalledWith(i18n.t('connector.feishu.connectFailed')))
+    expect(connectorsConnect).toHaveBeenCalledWith('feishu', undefined)
+  })
+
+  it('复审 11：去重窗口过后同因可再弹（接缝缩窗验证）', async () => {
+    const { setFailureToastDedupeMsForTests } = await import('@/hooks/useConnectors')
+    try {
+      setFailureToastDedupeMsForTests(0)
+      await renderMarket([])
+      const before = toastError().mock.calls.length
+      act(() => {
+        pushFailure({ connectorId: 'wecom', reason: 'network_error', detail: 'network' })
+        pushFailure({ connectorId: 'wecom', reason: 'network_error', detail: 'network' })
+      })
+      // Window 0 → both pushes surface (the production 3s window keeps one).
+      expect(toastError().mock.calls.length).toBe(before + 2)
+    } finally {
+      setFailureToastDedupeMsForTests(null)
+    }
   })
 
   it('原因族没有文案时按 detail 选人话：wecom timeout + qr_expired → 二维码过期句', async () => {
