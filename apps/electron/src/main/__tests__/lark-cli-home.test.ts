@@ -20,6 +20,7 @@ import {
   unlinkSync,
   utimesSync,
 } from 'node:fs'
+import { lutimesSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -27,6 +28,7 @@ import {
   LarkCliHomeError,
   disposeLarkCliHome,
   ensureLarkCliHome,
+  larkCliAliasDirName,
   platformSocketPathLimit,
   resolveLarkCliHome,
   setLarkCliTmpRootForTests,
@@ -34,17 +36,21 @@ import {
 } from '../connectors/lark-cli-home'
 
 function makeTestRoot(): string {
-  return mkdtempSync(join(tmpdir(), 'poo576-lark-home-test-'))
+  // POO-576 审查轮: seeded roots live under the SHORT /tmp root (the
+  // production default) and stay SHORT themselves — an entry under a deep
+  // root would fail the resolver's length self-check (same verdict the
+  // 48-byte-root case below pins).
+  return mkdtempSync(join('/tmp', 'poo576-lh-'))
 }
 
 afterEach(() => {
   setLarkCliTmpRootForTests(null)
 })
 
-describe('platformSocketPathLimit (POO-576 U3)', () => {
-  test('darwin 104 / linux 107 / 其余视为无限制', () => {
-    expect(platformSocketPathLimit('darwin')).toBe(104)
-    expect(platformSocketPathLimit('linux')).toBe(107)
+describe('platformSocketPathLimit (POO-576 U3 + 审查轮：上限-1 保守取值)', () => {
+  test('darwin 103 / linux 106（sun_path 预留 NUL）/ 其余视为无限制', () => {
+    expect(platformSocketPathLimit('darwin')).toBe(103)
+    expect(platformSocketPathLimit('linux')).toBe(106)
     expect(platformSocketPathLimit('win32')).toBe(Number.POSITIVE_INFINITY)
     expect(platformSocketPathLimit('freebsd')).toBe(Number.POSITIVE_INFINITY)
   })
@@ -141,6 +147,89 @@ describe('resolveLarkCliHome', () => {
       rmSync(root, { recursive: true, force: true })
     }
   })
+
+  test('POO-576 审查（FROOT-06）: 48 字节临时根 → 入口路径套接字超限，抛 LarkCliHomeError 且不留残渣', () => {
+    const base = mkdtempSync(join('/tmp', 'poo576-short-root-'))
+    // Pad the ROOT itself to exactly 48 bytes: entry = root + '/polo-lark-<12hex>'
+    // (22) + '/h' → link 73 bytes; 73 + 47 = 120 > 103 (darwin budget) — the
+    // entry path SELF-CHECK must fail it.
+    const pad = 'x'.repeat(48 - Buffer.byteLength(base) - 1)
+    const root = join(base, pad)
+    expect(Buffer.byteLength(root)).toBe(48)
+    mkdirSync(root)
+    setLarkCliTmpRootForTests(root)
+    try {
+      const realHome = join(base, 'h'.repeat(60))
+      mkdirSync(realHome, { recursive: true })
+      let thrown: unknown = null
+      try {
+        resolveLarkCliHome(realHome)
+      } catch (error) {
+        thrown = error
+      }
+      expect(thrown instanceof LarkCliHomeError).toBe(true)
+      expect((thrown as LarkCliHomeError).code).toBe('alias_unavailable')
+      // No half-built entry left behind.
+      expect(readdirSync(root)).toEqual([])
+    } finally {
+      setLarkCliTmpRootForTests(null)
+      rmSync(base, { recursive: true, force: true })
+    }
+  })
+
+  test('POO-576 审查（FROOT-11）: 同一 realHome 两次解析 → 同一入口路径（稳定名）', () => {
+    const root = makeTestRoot()
+    try {
+      setLarkCliTmpRootForTests(root)
+      const realHome = join(root, 'a'.repeat(60))
+      mkdirSync(realHome, { recursive: true })
+      const plan1 = resolveLarkCliHome(realHome)
+      const plan2 = resolveLarkCliHome(realHome)
+      expect(plan2.aliasDir).toBe(plan1.aliasDir)
+      expect(plan2.home).toBe(plan1.home)
+      expect(plan2.aliasDir).toBe(join(root, larkCliAliasDirName(realHome)))
+      // The first plan's disposal does not break the second resolution —
+      // the entry is recreated at the SAME stable path.
+      disposeLarkCliHome(plan1)
+      const plan3 = resolveLarkCliHome(realHome)
+      expect(plan3.aliasDir).toBe(plan1.aliasDir)
+      expect(readlinkSync(join(plan3.aliasDir!, 'h'))).toBe(realHome)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test('POO-576 审查（FROOT-11）: 预置他人目录/链接指向不符 → fail-closed 抛错且不动别人的目录', () => {
+    const root = makeTestRoot()
+    try {
+      setLarkCliTmpRootForTests(root)
+      const realHome = join(root, 'a'.repeat(60))
+      mkdirSync(realHome, { recursive: true })
+      const otherTarget = join(root, 'other-target')
+      mkdirSync(otherTarget, { recursive: true })
+      // A pre-planted dir at the stable path with a BOGUS link target.
+      const planted = join(root, larkCliAliasDirName(realHome))
+      mkdirSync(planted, { mode: 0o700 })
+      symlinkSync(otherTarget, join(planted, 'h'), 'dir')
+      const foreignMarker = join(planted, 'foreign-file')
+      const { writeFileSync } = require('node:fs') as typeof import('node:fs')
+      writeFileSync(foreignMarker, 'not ours')
+
+      let thrown: unknown = null
+      try {
+        resolveLarkCliHome(realHome)
+      } catch (error) {
+        thrown = error
+      }
+      expect(thrown instanceof LarkCliHomeError).toBe(true)
+      // The planted directory was NOT taken over nor deleted.
+      expect(existsSync(planted)).toBe(true)
+      expect(existsSync(foreignMarker)).toBe(true)
+      expect(readlinkSync(join(planted, 'h'))).toBe(otherTarget)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
 })
 
 describe('ensureLarkCliHome', () => {
@@ -191,7 +280,7 @@ describe('ensureLarkCliHome', () => {
     }
   })
 
-  test('ensure 刷新入口目录与链接的访问时间（防 3 天清理）', () => {
+  test('ensure 刷新入口目录与链接的访问时间（防 3 天清理；链接用 lutimes 准备——utimes 会跟随链接）', () => {
     const root = makeTestRoot()
     try {
       setLarkCliTmpRootForTests(root)
@@ -200,10 +289,14 @@ describe('ensureLarkCliHome', () => {
       const plan = resolveLarkCliHome(realHome)
       const aliasDir = plan.aliasDir!
       const link = join(aliasDir, 'h')
-      // Age both entries to a fixed old date, then let ensure refresh.
+      // Age both entries to a fixed old date, then let ensure refresh. The
+      // LINK must be aged with lutimesSync — utimesSync FOLLOWS the symlink
+      // (it would stamp the real home and leave the link's own atime fresh,
+      // making the assertion below vacuous).
       const old = new Date(Date.now() - 4 * 24 * 60 * 60 * 1_000)
       utimesSync(aliasDir, old, old)
-      utimesSync(link, old, old)
+      lutimesSync(link, old, old)
+      expect(lstatSync(link).atimeMs).toBeLessThan(old.getTime() + 24 * 60 * 60 * 1_000)
       ensureLarkCliHome(plan)
       expect(lstatSync(aliasDir).atimeMs).toBeGreaterThan(old.getTime() + 24 * 60 * 60 * 1_000)
       expect(lstatSync(link).atimeMs).toBeGreaterThan(old.getTime() + 24 * 60 * 60 * 1_000)

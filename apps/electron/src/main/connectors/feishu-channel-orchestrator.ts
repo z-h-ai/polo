@@ -69,7 +69,7 @@ import {
   type FeishuInboundEvent,
   type HealthProbeHandle,
 } from './feishu-message-channel'
-import { disposeLarkCliHome, ensureLarkCliHome, resolveLarkCliHome, type LarkCliHomePlan } from './lark-cli-home'
+import { disposeLarkCliHome, ensureLarkCliHome, type LarkCliHomePlan } from './lark-cli-home'
 import { instanceCliEnv } from './feishu-driver'
 import type { FeishuConnectorDriver, FeishuConnectOutcome } from './feishu-driver'
 
@@ -109,6 +109,12 @@ export interface FeishuChannelOrchestratorConfig {
   enableMessaging: boolean
   /** Health probe cadence (tests inject a fast tick; default 10 min). */
   healthProbeIntervalMs?: number
+  /**
+   * POO-576 review (P1): the boot-restore readiness wait budget (onReady or
+   * this deadline). Injectable so the restore watch's verdicts are testable
+   * in seconds. Default 30s.
+   */
+  restoreReadinessWaitMs?: number
   logger?: OrchestratorLogger
 }
 
@@ -388,9 +394,14 @@ export class FeishuChannelOrchestrator {
     for (const [key, channel] of this.channels) {
       this.channels.delete(key)
       channel.health.stop()
-      stops.push(channel.consumer.stop())
-      stops.push(this.config?.registry.unregisterExternalAdapter(channel.workspaceId, 'lark').catch(() => {}) ?? Promise.resolve())
-      stops.push((async () => disposeLarkCliHome(channel.homePlan))())
+      // POO-576 review (P2): the entry's dispose is strictly AFTER the
+      // consumer stop completed — the CLI's `event stop` one-shots must
+      // never run against a deleted temp entry.
+      stops.push((async () => {
+        await channel.consumer.stop()
+        await this.config?.registry.unregisterExternalAdapter(channel.workspaceId, 'lark').catch(() => {})
+        disposeLarkCliHome(channel.homePlan)
+      })())
     }
     await Promise.all(stops)
   }
@@ -460,11 +471,55 @@ export class FeishuChannelOrchestrator {
       return
     }
     if (this.channels.has(instKey(scope))) return
+    // POO-576 review (P2): the restore PREFLIGHT — one `--dry-run` consume
+    // BEFORE any consumer spawn. A row whose messaging permission was never
+    // granted can never become ready; it resets HERE with the
+    // `permission_missing` boot-reset reason (NO 'revoked' push — the
+    // authorization itself is fine). Network-flavored / other failures
+    // start the channel as usual (the readiness watch + backoff own them).
+    const config = this.config!
+    let homePlan: LarkCliHomePlan
+    let channelCtx: FeishuChannelContext
+    try {
+      const resolved = this.larkCliHomeFor(scope)
+      homePlan = resolved.homePlan
+      channelCtx = resolved.ctx
+    } catch {
+      return // not configured — nothing to restore here.
+    }
+    try {
+      ensureLarkCliHome(homePlan)
+    } catch {
+      // Degrade: the preflight still runs (against the plan's ctx); the CLI
+      // reports its own (classified) failure if the entry is truly unusable.
+    }
+    try {
+      const verdict = await config.driver.runChannelPreflight(channelCtx)
+      if (verdict.kind === 'missing_permission') {
+        try {
+          const rows = readConnectorInstances(scope.accountId, scope.productSpaceId)
+          if (rows.some(row => row.connectorId === 'feishu')) {
+            const instances = removeConnectorInstance(scope.accountId, scope.productSpaceId, 'feishu')
+            this.pushChanged(scope, instances)
+          }
+        } catch {
+          // Same store tolerance as every reset path.
+        }
+        disposeLarkCliHome(homePlan)
+        writeDiagEvent({ event: 'connector_boot_reset', connector: 'feishu', reason: 'permission_missing' })
+        return
+      }
+    } catch {
+      // Preflight infrastructure failure — start the channel as usual (the
+      // readiness watch keeps its old authority).
+    }
     // POO-576 U3: the restored channel starts under its resolved entry; the
     // optimistic 'starting' stamp replaces the old blind 'ready', and the
     // detached watch upgrades/resets it (启动不阻塞).
     let readySignaled = false
     const channel = await this.startChannel(workspaceId, scope, {
+      homePlan,
+      ctx: channelCtx,
       onReady: () => { readySignaled = true },
       manageExits: false,
     })
@@ -478,10 +533,18 @@ export class FeishuChannelOrchestrator {
   }
 
   /**
-   * POO-576 U3 (FROOT-05): the detached restore readiness watch. Exits are
-   * NOT wired to the standard handlers while the watch owns the channel
-   * (`manageExits: false`) — the watch's verdicts win; a successful
-   * readiness hands the exit wiring over (revoked/permanent mid-run paths).
+   * POO-576 U3 (FROOT-05) + review round: the detached restore readiness
+   * watch. Exits are NOT wired to the standard handlers while the watch owns
+   * the channel (`manageExits: false`) — the watch's verdicts win; a
+   * successful readiness hands the exit wiring over (revoked/permanent
+   * mid-run paths).
+   *
+   * Review-round verdicts:
+   *  - the FIRST permanent exit restarts the consumer ONCE (one permanent
+   *    exit is not proof the tool is broken forever — the second one is);
+   *  - the deadline resets the row ONLY when the consumer is dead AND no
+   *    restart is pending — a backoff window at the deadline is normal
+   *    transient operation, not a broken channel.
    */
   private runRestoreWatch(
     workspaceId: string,
@@ -489,8 +552,10 @@ export class FeishuChannelOrchestrator {
     channel: LiveChannel,
     isReady: () => boolean,
   ): void {
-    const deadline = Date.now() + RESTORE_READINESS_WAIT_MS
+    const deadline = Date.now() + (this.config?.restoreReadinessWaitMs ?? RESTORE_READINESS_WAIT_MS)
     let timer: ReturnType<typeof setTimeout> | null = null
+    /** The exit-seq of the permanent exit the watch already restarted once. */
+    let restartedPermanentSeq: number | null = null
     const stop = (): void => {
       if (timer) {
         clearTimeout(timer)
@@ -518,20 +583,33 @@ export class FeishuChannelOrchestrator {
         return
       }
       if (lastExit?.kind === 'permanent') {
-        stop()
-        void this.resetRestoredRow(scope, channel, 'permanent_exit')
-        return
+        // POO-576 review (P1): the FIRST permanent exit gets ONE restart —
+        // the seq check keeps the STALE verdict from re-triggering the same
+        // branch every tick; a NEW permanent exit (second spawn) deletes.
+        if (restartedPermanentSeq === null) {
+          restartedPermanentSeq = channel.consumer.lastExitSeq
+          channel.consumer.start()
+          timer = setTimeout(tick, RESTORE_WATCH_POLL_MS)
+          timer.unref?.()
+          return
+        }
+        if (channel.consumer.lastExitSeq !== restartedPermanentSeq) {
+          stop()
+          void this.resetRestoredRow(scope, channel, 'permanent_exit')
+          return
+        }
       }
       if (Date.now() >= deadline) {
         stop()
-        if (!channel.consumer.running) {
-          // Dead at the deadline and never ready — the row describes a
-          // channel that does not exist.
+        if (!channel.consumer.running && !channel.consumer.restartPending) {
+          // Dead at the deadline, no restart scheduled, never ready — the
+          // row describes a channel that does not exist.
           void this.resetRestoredRow(scope, channel, 'not_ready')
           return
         }
-        // Alive but still not ready — keep the row on 'starting'; the health
-        // probe + restart backoff carry it from here.
+        // Alive (or a restart/backoff already scheduled) but still not ready
+        // — keep the row on 'starting'; the health probe + restart backoff
+        // carry it from here.
         this.wireConsumerExitHandler(channel)
         return
       }
@@ -614,23 +692,26 @@ export class FeishuChannelOrchestrator {
 
   /**
    * POO-576 U3: resolve the channel's home entry (alias only when the real
-   * home cannot fit a bus socket path). A failed resolution degrades to the
-   * real home — the consumer then dies with its own (classified) permanent
-   * exit instead of the orchestrator inventing a verdict.
+   * home cannot fit a bus socket path). POO-576 review (P2): the resolution
+   * goes through the DRIVER's public entry method (its test-injection guard
+   * included) — the orchestrator never re-implements it. A failed resolution
+   * degrades to the real home — the consumer then dies with its own
+   * (classified) permanent exit instead of the orchestrator inventing a
+   * verdict.
    */
   private larkCliHomeFor(scope: FeishuChannelScope): { homePlan: LarkCliHomePlan; ctx: FeishuChannelContext } {
     const driver = this.config?.driver
     if (!driver) throw new Error('FEISHU_ORCHESTRATOR_NOT_CONFIGURED')
-    const realHome = driver.instanceHomeDir(scope.accountId, scope.productSpaceId)
     let homePlan: LarkCliHomePlan
     try {
-      homePlan = resolveLarkCliHome(realHome)
+      homePlan = driver.resolveLarkCliHomeEntry(scope.accountId, scope.productSpaceId)
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       this.config?.logger?.warn('feishu channel home entry unavailable; using the real home', {
         event: 'feishu_channel_home_entry_unavailable',
         error: message,
       })
+      const realHome = driver.instanceHomeDir(scope.accountId, scope.productSpaceId)
       homePlan = { home: realHome, usedAlias: false, realHome }
     }
     return { homePlan, ctx: this.ctxFromPlan(homePlan) }
@@ -675,8 +756,23 @@ export class FeishuChannelOrchestrator {
     const resolved = opts.homePlan
       ? { homePlan: opts.homePlan, ctx: opts.ctx ?? this.ctxFromPlan(opts.homePlan) }
       : this.larkCliHomeFor(scope)
+    // POO-576 review (P2): every consumer spawn re-resolves its env — a
+    // temp entry the temp cleaner ate is rebuilt (ensureLarkCliHome) before
+    // the CLI runs; an unprovidable entry degrades to the REAL home (the
+    // CLI then fails with its own classified error, never a dangling HOME).
+    const ctxWithEnsure: FeishuChannelContext = {
+      ...resolved.ctx,
+      ensureEnv: () => {
+        try {
+          ensureLarkCliHome(resolved.homePlan)
+          return instanceCliEnv(resolved.homePlan.home)
+        } catch {
+          return instanceCliEnv(resolved.homePlan.realHome)
+        }
+      },
+    }
     const consumer = new FeishuMessageConsumer({
-      ctx: resolved.ctx,
+      ctx: ctxWithEnsure,
       onEvent: () => {}, // replaced at adopt time (the adapter door)
       ...(opts.onReady ? { onReady: opts.onReady } : {}),
       logger: {
@@ -686,7 +782,7 @@ export class FeishuChannelOrchestrator {
       },
     })
     consumer.start()
-    return this.adoptChannel(workspaceId, scope, consumer, resolved.homePlan, resolved.ctx, {
+    return this.adoptChannel(workspaceId, scope, consumer, resolved.homePlan, ctxWithEnsure, {
       manageExits: opts.manageExits ?? true,
     })
   }
@@ -740,6 +836,17 @@ export class FeishuChannelOrchestrator {
             // Best-effort: the next official-tool call rebuilds the entry.
           }
         },
+        // POO-576 review (P2): an entry that cannot be provided SKIPS this
+        // round's probe — the authorization check never runs on a stale env
+        // (a null return keeps the cadence alive for the next tick).
+        ensureCtx: () => {
+          try {
+            ensureLarkCliHome(homePlan)
+            return channelCtx
+          } catch {
+            return null
+          }
+        },
         intervalMs: config.healthProbeIntervalMs,
       }),
       workspaceId,
@@ -784,11 +891,13 @@ export class FeishuChannelOrchestrator {
   }
 
   /**
-   * POO-576 U3: the official tool died a PERMANENT death mid-run (event bus
-   * daemon cannot start). Same teardown discipline as a revocation — stop
-   * consumer + daemon, unregister the adapter, dispose the entry — but the
-   * connected row is KEPT (1A): the next boot restore retries with a fresh
-   * entry and its own readiness watch.
+   * POO-576 U3 + review round: the official tool died a PERMANENT death
+   * mid-run (event bus daemon cannot start). Same teardown discipline as a
+   * revocation — stop consumer + daemon, unregister the adapter, dispose the
+   * entry — but the connected row is KEPT (1A) and now carries the honest
+   * messaging state 'unavailable' (pushed): the channel is down, the
+   * connection is not. The next boot restore retries with a fresh entry and
+   * its own readiness watch.
    */
   private async handlePermanentExit(channel: LiveChannel): Promise<void> {
     const key = instKey(channel.scope)
@@ -799,7 +908,12 @@ export class FeishuChannelOrchestrator {
     await stopFeishuEventDaemon(channel.ctx)
     await this.config?.registry.unregisterExternalAdapter(channel.workspaceId, 'lark').catch(() => {})
     disposeLarkCliHome(channel.homePlan)
-    this.config?.logger?.warn('feishu channel exited permanently; the row stays for the next boot restore', {
+    try {
+      this.writeChannelState(channel.scope, 'unavailable')
+    } catch {
+      // A store hiccup must not turn a teardown into an error.
+    }
+    this.config?.logger?.warn('feishu channel exited permanently; the row stays (messaging unavailable)', {
       event: 'feishu_channel_permanent_exit',
       workspaceId: channel.workspaceId,
     })

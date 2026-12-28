@@ -9,12 +9,24 @@
  * exit 5) and the connect can never turn green.
  *
  * The fix (experiment-verified): keep the login directory where it is. Only
- * when the REAL home cannot fit, create a private random directory in the
- * system temp root holding one symlink `h` → real home, and use the LINK path
- * as HOME — the CLI does not resolve HOME symlinks, so every path it builds
+ * when the REAL home cannot fit, create a private directory in the system
+ * temp root holding one symlink `h` → real home, and use the LINK path as
+ * HOME — the CLI does not resolve HOME symlinks, so every path it builds
  * under the link stays short while the files land in the real directory
  * (193-byte home: boot failed → via the 72-byte entry `[event] ready` within
  * seconds; a NEW entry still sees and stops an old background daemon).
+ *
+ * POO-576 review round:
+ *  - The entry lives at a STABLE per-instance path
+ *    `<tmpRoot>/polo-lark-<sha256(realHome) first 12 hex>` — os.tmpdir() on
+ *    macOS is itself deep (/var/folders/...), so the default root prefers
+ *    `/tmp` (writability-probed) and the entry path is SELF-CHECKED after
+ *    creation (`link + socket suffix ≤ limit`, FROOT-06's "the temp root
+ *    itself is too long" → LarkCliHomeError, never a half-built entry).
+ *  - A pre-existing entry is verified (owner + symlink + target) and a
+ *    mismatch FAILS CLOSED (LarkCliHomeError) — a foreign directory is never
+ *    silently taken over (FROOT-11: the same instance must resolve to the
+ *    SAME entry across launches).
  *
  * Discipline:
  *  - win32 limit is unknown → treated as unlimited (no entry, no self-check).
@@ -26,7 +38,8 @@
  *    touched here (the scorched-earth burn lives in the driver).
  */
 
-import { lstatSync, mkdirSync, mkdtempSync, readlinkSync, rmSync, symlinkSync, utimesSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { accessSync, constants, lstatSync, mkdirSync, readlinkSync, rmSync, symlinkSync, utimesSync } from 'node:fs'
 import { lutimesSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -41,13 +54,14 @@ export const LARK_CLI_SOCKET_SUFFIX_BYTES = 47
 const ALIAS_LINK_NAME = 'h'
 
 /**
- * The unix-socket path length cap per platform. darwin: sun_path[104];
- * linux: sun_path[108] minus the NUL terminator → 107. Other platforms have
- * no verified cap → unlimited (never alias, never self-check).
+ * The unix-socket path length cap per platform, MINUS ONE (the NUL terminator
+ * sun_path reserves — POO-576 review: conservative on both darwin and linux).
+ * darwin: sun_path[104] → 103; linux: sun_path[108] → 107-1 = 106. Other
+ * platforms have no verified cap → unlimited (never alias, never self-check).
  */
 export function platformSocketPathLimit(platform: NodeJS.Platform = process.platform): number {
-  if (platform === 'darwin') return 104
-  if (platform === 'linux') return 107
+  if (platform === 'darwin') return 103
+  if (platform === 'linux') return 106
   return Number.POSITIVE_INFINITY
 }
 
@@ -73,9 +87,10 @@ export interface LarkCliHomePlan {
 }
 
 /**
- * Test seam: redirect the alias temp root (default: os.tmpdir()). `null`
- * restores the default. The driver tests use this to observe entries and to
- * point the resolver at an unwritable directory (FROOT-06).
+ * Test seam: redirect the alias temp root (default: `/tmp` when writable,
+ * else os.tmpdir()). `null` restores the default. The driver tests use this
+ * to observe entries and to point the resolver at an unwritable directory
+ * (FROOT-06).
  */
 let testTmpRoot: string | null = null
 
@@ -83,8 +98,32 @@ export function setLarkCliTmpRootForTests(dir: string | null): void {
   testTmpRoot = dir
 }
 
+/**
+ * The DEFAULT alias root prefers `/tmp` (a SHORT path — os.tmpdir() on macOS
+ * is a deep /var/folders/... tree that can itself overflow the entry budget),
+ * falling back to os.tmpdir() when /tmp is not a writable directory.
+ */
+function defaultAliasTmpRoot(): string {
+  try {
+    accessSync('/tmp', constants.W_OK)
+    if (lstatSync('/tmp').isDirectory()) return '/tmp'
+  } catch {
+    // Fall through to os.tmpdir().
+  }
+  return tmpdir()
+}
+
 function aliasTmpRoot(): string {
-  return testTmpRoot ?? tmpdir()
+  return testTmpRoot ?? defaultAliasTmpRoot()
+}
+
+/**
+ * The STABLE entry name for one real home (POO-576 review, FROOT-11): the
+ * same instance resolves to the SAME entry path across launches, restarts
+ * and machines — a new entry can see and stop an old background daemon.
+ */
+export function larkCliAliasDirName(realHome: string): string {
+  return `polo-lark-${createHash('sha256').update(realHome, 'utf8').digest('hex').slice(0, 12)}`
 }
 
 function aliasLinkPath(aliasDir: string): string {
@@ -104,9 +143,12 @@ function verifyAliasDirOwnership(aliasDir: string): void {
 
 /**
  * Resolve the HOME for one official-tool session. Fits → the real home as-is;
- * too long → a fresh private alias dir with a `h` symlink to the real home.
- * Every created artifact is verified (dir, ownership, link target) — a failed
- * check cleans up and throws `LarkCliHomeError`.
+ * too long → the STABLE private alias dir (`polo-lark-<sha256(realHome)…>`)
+ * with a `h` symlink to the real home. A pre-existing dir is VERIFIED (owner,
+ * symlink, target) — a mismatch fails closed (`LarkCliHomeError`), never a
+ * silent takeover. After creation the entry path is self-checked against the
+ * socket budget: `link + suffix ≤ limit`, else the entry is cleaned up and
+ * `LarkCliHomeError` throws (the temp root itself is too long — FROOT-06).
  */
 export function resolveLarkCliHome(realHome: string, opts?: { limitBytes?: number }): LarkCliHomePlan {
   const limit = opts?.limitBytes ?? platformSocketPathLimit()
@@ -116,17 +158,53 @@ export function resolveLarkCliHome(realHome: string, opts?: { limitBytes?: numbe
   }
 
   let aliasDir = ''
+  let createdHere = false
   try {
-    // mkdtemp creates the dir with 0o700 — private by construction.
-    aliasDir = mkdtempSync(join(aliasTmpRoot(), 'polo-lark-'))
-    symlinkSync(realHome, aliasLinkPath(aliasDir), 'dir')
-    verifyAliasDirOwnership(aliasDir)
+    aliasDir = join(aliasTmpRoot(), larkCliAliasDirName(realHome))
+    let stat: ReturnType<typeof lstatSync> | null = null
+    try {
+      stat = lstatSync(aliasDir)
+    } catch {
+      stat = null
+    }
+    if (!stat) {
+      // Fresh creation (0o700 — private by construction). The parent root
+      // must already exist: a missing root is an LarkCliHomeError, not a
+      // surprise mkdir outside the sanctioned temp roots.
+      mkdirSync(aliasDir, { mode: 0o700 })
+      createdHere = true
+      verifyAliasDirOwnership(aliasDir)
+      symlinkSync(realHome, aliasLinkPath(aliasDir), 'dir')
+    } else {
+      // Fail-closed verification of the pre-existing entry — a foreign or
+      // tampered directory is NEVER taken over.
+      verifyAliasDirOwnership(aliasDir)
+      let link: ReturnType<typeof lstatSync>
+      try {
+        link = lstatSync(aliasLinkPath(aliasDir))
+      } catch {
+        throw new Error('alias entry exists but its link is missing')
+      }
+      if (!link.isSymbolicLink()) {
+        throw new Error('alias entry link is not a symlink')
+      }
+    }
     if (readlinkSync(aliasLinkPath(aliasDir)) !== realHome) {
       throw new Error('alias link does not point at the real home')
     }
+    // POO-576 review (FROOT-06): the entry path itself must leave room for
+    // the CLI's fixed 47-byte socket suffix. os.tmpdir() on macOS is deep —
+    // an overflowing entry is useless; clean it up and fail honestly.
+    const linkPath = aliasLinkPath(aliasDir)
+    if (Buffer.byteLength(linkPath, 'utf8') + LARK_CLI_SOCKET_SUFFIX_BYTES > limit) {
+      throw new Error(
+        `alias entry path too long (${Buffer.byteLength(linkPath, 'utf8') + LARK_CLI_SOCKET_SUFFIX_BYTES} > ${limit} bytes): ${linkPath}`,
+      )
+    }
   } catch (error) {
     // Never leave a half-built entry behind (the real home is not touched).
-    if (aliasDir) {
+    // A pre-existing foreign dir is left alone — only OUR creation is reaped.
+    if (createdHere && aliasDir) {
       try {
         rmSync(aliasDir, { recursive: true, force: true })
       } catch {

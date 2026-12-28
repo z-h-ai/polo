@@ -14,7 +14,7 @@ import type { RpcServer } from '@polo-ai/server-core/transport'
 import { pushTyped } from '@polo-ai/server-core/transport'
 // Catalog guards come from the renderer-safe barrel; the node-only instance
 // storage rides its own subpath (never pulled into the renderer bundle).
-import { CONNECTOR_PACKAGES, getConnectorCatalogEntry, isConnectorId, type ConnectionInstance, type ConnectorConnectFailureReason, type ConnectorId } from '@polo-ai/shared/connectors'
+import { CONNECTOR_PACKAGES, getConnectorCatalogEntry, isConnectorId, type ConnectionInstance, type ConnectorConnectFailureReason, type ConnectorFailureDetail, type ConnectorId } from '@polo-ai/shared/connectors'
 import { readConnectorInstances, readConnectorSpaces, removeConnectorInstance, upsertConnectorInstance } from '@polo-ai/shared/connectors/storage'
 import { getCredentialManager } from '@polo-ai/shared/credentials'
 import { writeDiagEvent } from '@polo-ai/shared/diagnostics'
@@ -138,6 +138,10 @@ export function cancelAllConnectorSessions(): void {
   // POO-513 U7: the LIVE channels stop FIRST (consumer stdin → daemon →
   // adapter unregister) — before any session cancel / burn logic runs.
   // POO-516 V11: the wecom channels mirror it (cancel → unregister).
+  // POO-576 review (P2): the feishu channels too — their consumer stdin →
+  // `event stop` chain must run before quit, under the temp entry that is
+  // still alive (stopAllChannels disposes entries strictly after each stop).
+  void getFeishuChannelOrchestrator().stopAllChannels()
   void getWecomChannelOrchestrator().stopAllChannels()
   for (const session of pendingFeishuSessions.values()) session.cancel()
   for (const session of pendingDingtalkSessions.values()) session.cancel()
@@ -269,7 +273,11 @@ function pushInstancesChanged(
   accountId: string,
   productSpaceId: string,
   instances: ConnectionInstance[],
-  lastConnectFailure?: { connectorId: ConnectorId; reason: ConnectorConnectFailureReason },
+  lastConnectFailure?: {
+    connectorId: ConnectorId
+    reason: ConnectorConnectFailureReason
+    detail?: ConnectorFailureDetail
+  },
 ): void {
   pushTyped(server, RPC_CHANNELS.connectors.CHANGED, { to: 'all' }, {
     accountId,
@@ -1204,7 +1212,14 @@ function wireFeishuOutcome(
       }
       try {
         const instances = removeConnectorInstance(accountId, productSpaceId, 'feishu')
-        pushInstancesChanged(server, accountId, productSpaceId, instances)
+        // POO-576 review (P1): the failure push carries the coarse detail
+        // bucket (path_too_long / tool_error / …) the driver classified —
+        // the renderer's toast explains WHY, not just THAT it failed.
+        pushInstancesChanged(server, accountId, productSpaceId, instances, {
+          connectorId: 'feishu',
+          reason: outcome.reason,
+          ...(outcome.detail ? { detail: outcome.detail } : {}),
+        })
       } catch {
         // Same store-vanished tolerance as above.
       }

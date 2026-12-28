@@ -140,11 +140,15 @@ export type ConnectorMessagingFailureReason = 'messaging_unavailable' | 'revoked
  * Every terminal connect failure the CHANGED push can carry across the
  * bundles (U3/U4 dingtalk/wecom/wechat families + the POO-512/513 messaging
  * channel). One union so the renderer's single toast mapping stays exhaustive.
+ * POO-576/579: `cli_exit` joins for the Feishu device-code flow (the bundled
+ * lark-cli exited before a grant — POO-576 review: the failed push now also
+ * carries the flow's `reason`).
  */
 export type ConnectorConnectFailureReason =
   | DingtalkConnectFailureReason
   | WecomConnectFailureReason
   | ConnectorMessagingFailureReason
+  | 'cli_exit'
 
 /**
  * POO-576/579: WHY a connect attempt ended without 'connected', in the

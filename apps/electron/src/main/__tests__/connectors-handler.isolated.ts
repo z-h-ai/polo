@@ -20,6 +20,8 @@ const TEMP_CONFIG_DIR = mkdtempSync(join(tmpdir(), 'poo486-connectors-handler-')
 process.env.POLO_AI_CONFIG_DIR = TEMP_CONFIG_DIR
 const RESOURCES_BASE = join(TEMP_CONFIG_DIR, 'resources-base')
 process.env.POLO_AI_RESOURCES_BASE = RESOURCES_BASE
+/** POO-576 审查轮: the fake lark-cli path the driver singleton is pinned to. */
+const FEISHU_CLI_PATH = join(RESOURCES_BASE, 'resources', 'bin', `${process.platform}-${process.arch}`, 'lark-cli')
 
 import { afterAll, describe, expect, mock, test } from 'bun:test'
 
@@ -51,6 +53,7 @@ const { resetFeishuConnectorDriverForTests } = await import('../connectors/feish
 const { configureFeishuChannelOrchestrator, getFeishuChannelOrchestrator, resetFeishuChannelOrchestratorForTests } = await import('../connectors/feishu-channel-orchestrator')
 const { getFeishuConnectorDriver } = await import('../connectors/feishu-data-plane')
 const { resetDingtalkConnectorDriverForTests: resetDingtalkDriver } = await import('../connectors/dingtalk-data-plane')
+const { setLarkCliTmpRootForTests } = await import('../connectors/lark-cli-home')
 
 const ACCOUNT = 'acc-handler-test'
 const SPACE = 'space-handler-test'
@@ -177,8 +180,11 @@ function makeFakeSessionManager() {
 
 async function freshHarness(options: { sessionManager?: unknown } = {}) {
   // Fresh driver singletons per harness; temp driver homes so tests never
-  // observe each other's staged state.
-  resetFeishuConnectorDriverForTests()
+  // observe each other's staged state. POO-576 审查轮: the fake CLI is pinned
+  // EXPLICITLY on the singleton (cliPathOverride) — the injection guard on
+  // the lark-cli home entry then applies consistently to BOTH the handlers'
+  // connect sessions and the orchestrator the harness configures.
+  resetFeishuConnectorDriverForTests({ cliPathOverride: FEISHU_CLI_PATH })
   resetDingtalkDriver()
   rmSync(join(TEMP_CONFIG_DIR, 'connectors', 'feishu-home'), { recursive: true, force: true })
   rmSync(join(TEMP_CONFIG_DIR, 'connectors', 'dingtalk-home'), { recursive: true, force: true })
@@ -937,4 +943,107 @@ describe('POO-514 V7 managed full chain with front desk', () => {
     // The wiring carried the invocationSource contract.
     void sent
   })
+})
+
+// ---------------------------------------------------------------------------
+// POO-576 审查轮 — the FAILED connect push carries the driver's coarse
+// `detail` bucket (lastConnectFailure.detail): the renderer's toast explains
+// WHY. Pinned here for the two driver-side shapes: `path_too_long` (the
+// lark-cli home entry cannot be provided) and `tool_error` (the message
+// channel's consumer died the permanent bus death).
+// ---------------------------------------------------------------------------
+
+describe('POO-576 审查轮 (handlers): 失败推送带 detail', () => {
+  test('path_too_long: 入口不可提供 → 失败推送 lastConnectFailure.detail=path_too_long', async () => {
+    const h = await freshHarness()
+    // The connect must get PAST the CLI-exists gate, so a fake CLI exists —
+    // then the lark-cli home entry resolution fails against a read-only tmp
+    // root (larkCliHomeCheck opts the fake-CLI driver INTO the entry path).
+    writeFakeCli('lark-cli', '#!/bin/sh\nexit 0\n')
+    resetFeishuConnectorDriverForTests({ cliPathOverride: FEISHU_CLI_PATH, larkCliHomeCheck: true })
+    const readOnlyRoot = mkdtempSync(join(tmpdir(), 'poo576-handler-readonly-'))
+    chmodSync(readOnlyRoot, 0o500)
+    setLarkCliTmpRootForTests(readOnlyRoot)
+    try {
+      await h.call(RPC_CHANNELS.connectors.CONNECT, 'feishu')
+      // The failed outcome rides the wired session → the push carries the
+      // detail bucket. Poll: the session settles asynchronously.
+      let failure: { connectorId: string; reason: string; detail?: string } | undefined
+      for (let i = 0; i < 100 && !failure; i++) {
+        const candidates = h.failurePushes().map(p => p.payload.lastConnectFailure as { connectorId: string; reason: string; detail?: string })
+        failure = candidates.find(f => f.connectorId === 'feishu')
+        if (!failure) await new Promise((resolve) => setTimeout(resolve, 100))
+      }
+      expect(failure).toBeDefined()
+      expect(failure!.reason).toBe('messaging_unavailable')
+      expect(failure!.detail).toBe('path_too_long')
+      // The card went back to 未连接.
+      const rows = await h.call(RPC_CHANNELS.connectors.GET) as Array<{ connectorId: string; status: string }>
+      expect(rows.some(row => row.connectorId === 'feishu')).toBe(false)
+    } finally {
+      chmodSync(readOnlyRoot, 0o700)
+      setLarkCliTmpRootForTests(null)
+      resetFeishuConnectorDriverForTests({ cliPathOverride: FEISHU_CLI_PATH })
+      rmSync(readOnlyRoot, { recursive: true, force: true })
+    }
+  }, 30_000)
+
+  test('tool_error: 消息阶段消费者永久退出 → 失败推送 lastConnectFailure.detail=tool_error', async () => {
+    const h = await freshHarness()
+    // The message-stage fake CLI: identity ready from the FIRST probe (the
+    // flow enters the message stage directly), dry-run ok, then the LONG
+    // consume dies the REAL bus-daemon death (permanent → tool_error).
+    writeFakeCli('lark-cli', `#!/bin/sh
+echo "args: $*" >> "$FAKE_CALL_LOG"
+if [ "$1 $2 $3" = "auth status --json" ]; then
+  echo '{"identities":{"bot":{"status":"ready"},"user":{"status":"ready","available":true,"open_id":"ou_u7","user_id":"uid_u7"}},"identity":"user"}'
+  exit 0
+fi
+if [ "$1" = "event" ] && [ "$2" = "consume" ]; then
+  if [ "$6" = "--dry-run" ]; then
+    echo '{"ok":true}'
+    exit 0
+  fi
+  echo 'failed to start event bus daemon: bus did not become ready within 3s' >&2
+  exit 5
+fi
+if [ "$1 $2" = "event status" ]; then
+  echo '{"ok":true,"data":{"consumers":0}}'
+  exit 0
+fi
+if [ "$1 $2" = "event stop" ]; then
+  exit 0
+fi
+exit 1
+`)
+    // The message stage only activates with the orchestrator configured.
+    resetFeishuChannelOrchestratorForTests()
+    configureFeishuChannelOrchestrator({
+      server: makeFakeServer().server as never,
+      registry: {
+        registerExternalAdapter: async () => {},
+        unregisterExternalAdapter: async () => {},
+        restorePlatform: async () => {},
+      } as never,
+      driver: getFeishuConnectorDriver(),
+      enableMessaging: true,
+    })
+    try {
+      await h.call(RPC_CHANNELS.connectors.CONNECT, 'feishu')
+      let failure: { reason?: string; detail?: string } | undefined
+      for (let i = 0; i < 200 && !failure; i++) {
+        const candidates = h.failurePushes().map(p => p.payload.lastConnectFailure as { connectorId: string; reason: string; detail?: string })
+        failure = candidates.find(f => f.connectorId === 'feishu')
+        if (!failure) await new Promise((resolve) => setTimeout(resolve, 100))
+      }
+      expect(failure).toBeDefined()
+      expect(failure!.reason).toBe('messaging_unavailable')
+      expect(failure!.detail).toBe('tool_error')
+      const rows = await h.call(RPC_CHANNELS.connectors.GET) as Array<{ connectorId: string; status: string }>
+      expect(rows.some(row => row.connectorId === 'feishu')).toBe(false)
+    } finally {
+      resetFeishuConnectorDriverForTests({ cliPathOverride: FEISHU_CLI_PATH })
+      await getFeishuChannelOrchestrator().stopAllChannels()
+    }
+  }, 30_000)
 })

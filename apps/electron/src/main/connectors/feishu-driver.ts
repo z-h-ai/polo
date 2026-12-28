@@ -36,6 +36,7 @@ import {
 } from './lark-cli-home'
 import {
   FeishuMessageConsumer,
+  NETWORK_EXIT_TAIL_RE,
   classifyPreflight,
   parseEventStatusConsumers,
   probeChannelAuthorization,
@@ -43,6 +44,7 @@ import {
   type FeishuInboundEvent,
   type PreflightVerdict,
 } from './feishu-message-channel'
+import { LarkCliHomeError } from './lark-cli-home'
 
 /** One-shot CLI invocations (auth status / docs search / fetch) get this long. */
 const CLI_RUN_TIMEOUT_MS = 60_000
@@ -58,9 +60,10 @@ export const CONNECT_HARD_DEADLINE_MS = 45 * 60 * 1_000
 const CONSECUTIVE_NOT_READY_EXIT_ROUNDS = 8
 /**
  * POO-576 U3: exit signatures that mean the NETWORK, not the tool — they
- * reset (and never feed) the consecutive-not-ready counter.
+ * reset (and never feed) the consecutive-not-ready counter. POO-576 review:
+ * the constant itself lives in feishu-message-channel (the exit classifier
+ * checks it FIRST — one shared vocabulary, no drift between the two sides).
  */
-const NETWORK_EXIT_TAIL_RE = /ECONNRESET|ENOTFOUND|ETIMEDOUT|EAI_AGAIN|socket hang up|fetch failed|timeout/i
 
 /** Every way a connect attempt can end without 'connected'. */
 export type FeishuConnectFailureReason =
@@ -303,10 +306,14 @@ export class FeishuConnectorDriver {
     // an already-failed session and the flow body never runs.
     session.larkCliHomePlan = this.larkCliHomePlanFor(session, accountId, productSpaceId)
     session.onFinish(() => {
-      // The entry is disposed with the session — UNLESS the consumer (and
-      // the plan's ownership) was transferred to the orchestrator, which
-      // disposes it when its channel stops.
-      if (!session.consumerTransferred) disposeLarkCliHome(session.larkCliHomePlan)
+      // The entry is disposed with the session — UNLESS a message-stage
+      // consumer owns the ordering (POO-576 review: its stop listener runs
+      // consumer.stop() FIRST and disposes only after, so `event stop` never
+      // executes against a deleted entry) or the consumer (and the plan's
+      // ownership) was transferred to the orchestrator.
+      if (!session.consumerTransferred && session.disposeHomeOnFinish) {
+        disposeLarkCliHome(session.larkCliHomePlan)
+      }
     })
     if (!session.finished) void this.runConnectFlow(session, cliPath, accountId, productSpaceId, hooks)
     return session
@@ -334,11 +341,40 @@ export class FeishuConnectorDriver {
   }
 
   /**
+   * POO-576 review (P2): the ONE lark-cli home entry resolver (the
+   * orchestrator calls this instead of re-implementing it). Test-injected
+   * tools (fake CLIs) skip the whole mechanism unless the caller opts in
+   * with `larkCliHomeCheck` — a fake CLI never builds bus sockets. Throws
+   * `LarkCliHomeError` when the entry cannot be provided (fail-closed; the
+   * callers decide how to degrade).
+   */
+  resolveLarkCliHomeEntry(accountId: string, productSpaceId: string): LarkCliHomePlan {
+    const realHome = this.instanceHomeDir(accountId, productSpaceId)
+    const cliInjected = Boolean(this.options.cliPathOverride) || testInjectedLarkCliPath() !== null
+    if (cliInjected && !this.options.larkCliHomeCheck) {
+      return { home: realHome, usedAlias: false, realHome }
+    }
+    return resolveLarkCliHome(realHome)
+  }
+
+  /**
+   * POO-576 review (P2): the boot-restore PREFLIGHT — one `--dry-run`
+   * consume against the channel ctx, classified. Lets the restore path
+   * reset a permission-less row BEFORE spawning a consumer that can never
+   * become ready.
+   */
+  async runChannelPreflight(ctx: FeishuChannelContext): Promise<PreflightVerdict> {
+    const result = await this.runCliWithEnv(
+      ctx.ensureEnv?.() ?? ctx.env,
+      ['event', 'consume', 'im.message.receive_v1', '--as', 'bot', '--dry-run'],
+    )
+    return classifyPreflight(result.ok, `${result.stdout}\n${result.stderr}`)
+  }
+
+  /**
    * POO-576 U3: the lark-cli home plan for one session. The real instance
    * home stays in place; only when it cannot fit a socket path does the
-   * resolver build the temp short entry. Test-injected tools (fake CLIs)
-   * skip the whole mechanism unless the caller opts in with
-   * `larkCliHomeCheck` — a fake CLI never builds bus sockets.
+   * resolver build the temp short entry.
    * An unavailable entry (FROOT-06) settles the session immediately with
    * `messaging_unavailable` + detail `path_too_long` — never a dead wait
    * for a bus that cannot start.
@@ -349,14 +385,12 @@ export class FeishuConnectorDriver {
     productSpaceId: string,
   ): LarkCliHomePlan {
     const realHome = this.instanceHomeDir(accountId, productSpaceId)
-    const cliInjected = Boolean(this.options.cliPathOverride) || testInjectedLarkCliPath() !== null
-    if (cliInjected && !this.options.larkCliHomeCheck) {
-      return { home: realHome, usedAlias: false, realHome }
-    }
     try {
-      return resolveLarkCliHome(realHome)
+      return this.resolveLarkCliHomeEntry(accountId, productSpaceId)
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
+      const message = error instanceof LarkCliHomeError
+        ? error.message
+        : error instanceof Error ? error.message : String(error)
       console.error(`[feishu-driver] lark-cli home entry unavailable: ${message}`)
       session.finish({
         outcome: 'failed',
@@ -890,7 +924,10 @@ export class FeishuConnectorDriver {
     // fallback for CLIs that never print it.
     let consumerReadySignaled = false
     const consumer = new FeishuMessageConsumer({
-      ctx: { cliPath, home, env: this.cliEnv(session) },
+      // POO-576 review (P2): every consumer spawn re-resolves the env through
+      // the session's cliEnv — a temp entry the temp cleaner ate is rebuilt
+      // (ensureLarkCliHome) instead of spawning against a dangling HOME.
+      ctx: { cliPath, home, env: this.cliEnv(session), ensureEnv: () => this.cliEnv(session) },
       onEvent: (event) => {
         try {
           hooks.onChannelEvent?.(event)
@@ -905,8 +942,15 @@ export class FeishuConnectorDriver {
         error: (message, meta) => console.error('[feishu-driver]', message, meta ?? ''),
       },
     })
+    // POO-576 review (P2): the session's own finish-time disposal is handed
+    // over to THIS listener — dispose runs strictly AFTER consumer.stop()
+    // (the CLI's `event stop` one-shots must never run against a deleted
+    // entry). The orchestrator-owned (transferred) case skips both.
+    session.disposeHomeOnFinish = false
     const stopListener = session.onFinish(() => {
-      if (!consumerTransferred) void consumer.stop()
+      if (!consumerTransferred) {
+        void consumer.stop().finally(() => disposeLarkCliHome(plan))
+      }
     })
 
     // P2-1（审查修复轮）: the failure settlement WAITS for the consumer's
@@ -1090,13 +1134,22 @@ export class FeishuConnectorDriver {
     args: string[],
     session?: FeishuConnectSessionImpl,
   ): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+    // POO-576 U3: session runs ride the (refreshed) home plan — the
+    // alias link path when the real home is too deep for a bus socket.
+    const env = session ? this.cliEnv(session) : instanceCliEnv(home)
+    return this.runCliWithEnv(env, args, session)
+  }
+
+  /** POO-576 review: the spawn body of runCliIn with an EXPLICIT env. */
+  private runCliWithEnv(
+    env: NodeJS.ProcessEnv,
+    args: string[],
+    session?: FeishuConnectSessionImpl,
+  ): Promise<{ ok: boolean; stdout: string; stderr: string }> {
     const cliPath = this.resolveCliPath()
     return new Promise((resolve) => {
       let child: ChildProcess
       try {
-        // POO-576 U3: session runs ride the (refreshed) home plan — the
-        // alias link path when the real home is too deep for a bus socket.
-        const env = session ? this.cliEnv(session) : instanceCliEnv(home)
         child = spawn(cliPath, args, { env, stdio: ['ignore', 'pipe', 'pipe'] })
       } catch {
         resolve({ ok: false, stdout: '', stderr: '' })
@@ -1144,6 +1197,13 @@ class FeishuConnectSessionImpl {
    * the alias entry alive (the orchestrator disposes it at channel stop).
    */
   consumerTransferred = false
+  /**
+   * POO-576 review (P2): cleared by the message stage when it takes over the
+   * entry's teardown — its own finish listener runs `consumer.stop()` and
+   * disposes the entry ONLY after the stop completed (the CLI's `event stop`
+   * one-shots must never run against a deleted entry).
+   */
+  disposeHomeOnFinish = true
   /** The long-running `config init --new` process — killed on every exit path. */
   private initChild: ChildProcess | null = null
   /** The latest one-shot poll child (short-lived; killing it is best-effort). */
