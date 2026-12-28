@@ -129,11 +129,10 @@ import { disposeWarmPiSubprocess } from '@polo-ai/shared/agent/pi-warm-process'
 import { handleDeepLink } from './deep-link'
 import { describeDeepLinkForLog, describeUrlForLog } from './deep-link-log'
 import { findDeepLinkArgument } from './deep-link-argv'
-// POO-484: DMG 双击自动安装（判定在单实例锁之前，见 :requestSingleInstanceLock 前的接入块）
+// POO-484/POO-580: DMG 双击自动安装（判定在单实例锁之前，见 :requestSingleInstanceLock 前的接入块）
 import {
   focusInstalledCopyIfKnown,
   needsStartupHandoff,
-  promptReadOnlyMoveIfNeeded,
   runStartupHandoff,
 } from './dmg-auto-install'
 import { getDeepLinkCallbackBridge } from './deep-link-callback-bridge'
@@ -600,16 +599,20 @@ if (devInstanceNum && /^\d+$/.test(devInstanceNum)) {
   app.setPath('userData', join(app.getPath('userData'), `instance-${devInstanceNum}`))
 }
 
-// POO-484: DMG 双击自动安装 —— 判定必须在 requestSingleInstanceLock() 之前：
-// 已装旧版在跑时持着 Electron 单实例锁，DMG 副本此刻抢锁会被当成第二实例
-// 直接 quit（表现为「双击没反应，只是旧窗口被聚焦」）。needsStartupHandoff
+// POO-484/POO-580: DMG 双击自动安装 —— 判定必须在 requestSingleInstanceLock()
+// 之前：已装旧版在跑时持着 Electron 单实例锁，DMG 副本此刻抢锁会被当成第二
+// 实例直接 quit（表现为「双击没反应，只是旧窗口被聚焦」）。needsStartupHandoff
 // 是同步 existsSync 级快速路径，正常启动零打扰；交接本身异步进行。主进程
 // 打包产物是 CJS（entry.cjs → main.cjs），顶层不能 await，所以交接结论经
 // promise 分发：handed_off 已 exit(0)，continue 才走 startNormalMain()。
-// 只读卷兜底（无标记 + 卷只读/Translocation）返回确认框交接，不适用为 null。
+// POO-580：只读卷兜底确认框移除，双击免确认 —— 判定矩阵收敛为「有标记或
+// translocated → 静默安装；其余（含 /Volumes 只读无标记的老拖拽式 DMG，以及
+// 无隔离属性或经 Finder 移动的普通目录副本；带隔离属性、未经 Finder 移动就
+// 启动的副本如 zip 解压后直接双击，会被 translocation → 按矩阵静默安装）
+// → 正常启动，不弹框不安装」，不适用的语境为 null（直通正常启动）。
 const dmgStartupHandoff: Promise<'handed_off' | 'continue'> | null = needsStartupHandoff()
   ? runStartupHandoff()
-  : promptReadOnlyMoveIfNeeded()
+  : null
 
 /**
  * POO-484: 「锁之后」的启动体（单实例锁 + second-instance 处理）。无交接时
@@ -618,7 +621,7 @@ const dmgStartupHandoff: Promise<'handed_off' | 'continue'> | null = needsStartu
 function startNormalMain(): void {
   const gotTheLock = app.requestSingleInstanceLock()
   if (!gotTheLock) {
-    // 交接/只读卷兜底场景下抢不到锁 = 已装实例在跑：聚焦已装副本再按现状退出。
+    // 交接场景下抢不到锁 = 已装实例在跑：聚焦已装副本再按现状退出。
     if (dmgStartupHandoff) focusInstalledCopyIfKnown()
     app.quit()
     return
@@ -659,9 +662,9 @@ function startNormalMain(): void {
   })
 }
 
-// POO-484: 交接结论分发。handed_off = 交接已完成并 exit(0)，不再往下走；
-// continue（仍打开/只读卷继续/兜底异常）→ 正常启动。.catch 先于 whenReady
-// 的 await 注册，保证兜底时锁的获取仍先于 whenReady 主体。
+// POO-484/POO-580: 交接结论分发。handed_off = 交接已完成并 exit(0)，不再往下
+// 走；continue（用户选「先这样用」/交接异常）→ 正常启动。.catch 先于
+// whenReady 的 await 注册，保证兜底时锁的获取仍先于 whenReady 主体。
 if (dmgStartupHandoff) {
   void dmgStartupHandoff.then((outcome) => {
     if (outcome === 'handed_off') return

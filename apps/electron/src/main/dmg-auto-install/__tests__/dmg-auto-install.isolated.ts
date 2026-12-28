@@ -1,13 +1,20 @@
 /**
- * POO-484 — dmg-auto-install 模块单测（isolated：不 import electron，外部
- * 进程全部走注入的 InstallRuntime fake；fs 用 tmpdir 真目录断言真实状态）。
+ * POO-484/POO-580 — dmg-auto-install 模块单测（isolated：不 import electron，
+ * 外部进程全部走注入的 InstallRuntime fake；fs 用 tmpdir 真目录断言真实状态）。
  *
- * 覆盖（plan.md「测试」节 + POO-484 独立审查修复）：
+ * 覆盖（plan.md「测试」节 + POO-484 审查修复 + POO-580 判定矩阵）：
  * - classify 全矩阵（每个 reasonCode 至少一例）；
  * - bundle 路径反推 / App Translocation（env 兜底路径必须真实存在）/ /Volumes
  *   解析 / 已在 Applications；
- * - 只读兜底收窄矩阵（translocated→弹、/Volumes 只读无标记→不弹、有标记→自安装、
- *   EROFS 非 /Volumes→弹、可写→不弹）；
+ * - POO-580 六类启动语境矩阵（在 Applications／非交互 argv／有标记／
+ *   translocated／/Volumes 只读无标记／普通目录副本 → 只有两类触发静默安装，
+ *   其余正常启动不弹框不安装；只读确认框链路已整体移除）；
+ * - POO-580 translocated 安装源三级优先（env 真包→卷扫描→影子副本）+
+ *   卷扫描 recoverOriginalBundleFromVolumes（fs 注入）+ 审查修复：命中候选
+ *   与被双击影子副本的 Info.plist 版本比对（防静默降级）、影子路径接线；
+ * - 审查缺口：inspectLaunchContext（env 真包判据真检测）→ resolveInstallSource
+ *   组合用例；
+ * - 失败框按钮（zh「先这样用」/en「Keep Using」）与对话框降级；
  * - POSIX 单引号 + AppleScript 字符串转义、osascript 命令拼装、提权脚本内容
  *   与脚本本体在 /bin/sh 下的真实执行（darwin）；
  * - argv 豁免集合（--type/--version/--help/--polo-cli/--polo-terminal-integration/deeplink）；
@@ -17,7 +24,7 @@
  *   markHandedOff / 只删自己的锁；
  * - 停旧 PID 解析（精确前缀，`X.app copy.app` 不误杀；排除自身）、ps 失败
  *   fail-closed、SIGTERM 40×200ms 宽限轮询→SIGKILL 链；
- * - locale zh/en 键集合一致 + 覆盖全部 reasonCode 的文案；
+ * - locale zh/en 键集合一致 + 覆盖全部 reasonCode 的文案（只读框键已删）；
  * - 目标降级链三条路径（fake runtime）+ 失败路径暂存清理 + 外部命令超时
  *   （ditto 15min/xattr 60s/ps 10s）+ backup leftoverBackupPath；
  * - 启动降级链（CFBundleExecutable 解析、spawn 带清洗 env）、launch 后
@@ -42,7 +49,7 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { execFile as execFileCallback } from 'node:child_process'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 
 import { DmgInstallError, classifyNodeError, classifyInstallError, isOsascriptUserCancel } from '../classify'
 import {
@@ -53,14 +60,16 @@ import {
   isPathReadOnly,
   markerPathForBundle,
   needsStartupHandoff,
-  readOnlyMoveDecision,
+  readBundleVersionPair,
+  recoverOriginalBundleFromVolumes,
+  resolveInstallSource,
   resolveInstalledCopyPath,
   resolveVolumeRoot,
-  shouldPromptReadOnlyMove,
   MARKER_FILE_NAME,
   ORIGINAL_EXECUTABLE_ENV,
   type ResolvedLaunchContext,
 } from '../context'
+import { showInstallFailureDialog } from '../dialogs'
 import {
   acquireInstallLock,
   claimStaleInstallLock,
@@ -131,6 +140,22 @@ function makeSourceBundle(volumeDir: string): string {
   writeFileSync(join(appPath, 'Contents', 'Info.plist'), '<?xml version="1.0"?><plist><dict/></plist>')
   writeFileSync(join(appPath, 'Contents', 'MacOS', 'Polo AI'), '#!/bin/sh\nexit 0\n')
   return appPath
+}
+
+/** 带两个版本键的 Info.plist XML（版本比对用例的真实形态）。 */
+function plistWithVersions(shortVersion: string, version: string): string {
+  return [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+    '<plist version="1.0">',
+    '<dict>',
+    '  <key>CFBundleShortVersionString</key>',
+    `  <string>${shortVersion}</string>`,
+    '  <key>CFBundleVersion</key>',
+    `  <string>${version}</string>`,
+    '</dict>',
+    '</plist>',
+  ].join('\n')
 }
 
 interface ExecCall {
@@ -506,28 +531,79 @@ describe('context：bundle 路径反推与解析', () => {
   })
 })
 
-describe('context：触发判定（needsStartupHandoff 三条件）', () => {
-  it('带标记的 DMG bundle → true（标记文件在 bundle 旁 = 卷根）', () => {
-    const volume = join(root, 'DMG')
-    const src = makeSourceBundle(volume)
-    writeFileSync(markerPathForBundle(src), 'polo-dmg-auto-install-v1\n')
-    const context = inspectTestContext({ execPath: join(src, 'Contents/MacOS/Polo AI'), env: {} })
-    expect(context.markerPresent).toBe(true)
-    expect(context.inApplications).toBe(false)
-    expect(handoffCheck({ execPath: join(src, 'Contents/MacOS/Polo AI'), env: {} })).toBe(true)
-    expect(existsSync(join(volume, MARKER_FILE_NAME))).toBe(true)
-  })
-
-  it('无标记 → false；已在 Applications → false（旁边有标记也不触发）', () => {
-    const src = makeSourceBundle(join(root, 'DMG'))
-    const execPath = join(src, 'Contents/MacOS/Polo AI')
-    expect(handoffCheck({ execPath, env: {} })).toBe(false)
-
+describe('context：POO-580 判定矩阵（needsStartupHandoff 六类启动语境）', () => {
+  it('① 在 Applications → 正常启动（旁边有标记也不触发）', () => {
     const appsBundle = join(root, 'Apps', 'Polo AI.app')
     mkdirSync(join(appsBundle, 'Contents/MacOS'), { recursive: true })
     writeFileSync(join(appsBundle, 'Contents/Info.plist'), '<plist/>')
     writeFileSync(markerPathForBundle(appsBundle), 'x')
-    expect(handoffCheck({ execPath: join(appsBundle, 'Contents/MacOS/Polo AI'), env: {} })).toBe(false)
+    const execPath = join(appsBundle, 'Contents/MacOS/Polo AI')
+    expect(handoffCheck({ execPath, env: {} })).toBe(false)
+    const context = inspectTestContext({ execPath, env: {} })
+    expect(context.inApplications).toBe(true)
+    expect(context.markerPresent).toBe(false)
+  })
+
+  it('② 非交互 argv → 正常启动（一票否决，有标记也不触发）', () => {
+    const volume = join(root, 'DMG')
+    const src = makeSourceBundle(volume)
+    writeFileSync(markerPathForBundle(src), 'x')
+    const execPath = join(src, 'Contents/MacOS/Polo AI')
+    expect(needsStartupHandoff({
+      platform: 'darwin',
+      isPackaged: true,
+      homeDir: root,
+      systemAppsDir: join(root, 'Apps'),
+      userAppsDir: join(root, 'UserApps'),
+      argv: ['Polo AI', '--type=renderer'],
+      execPath,
+      env: {},
+    })).toBe(false)
+  })
+
+  it('③ 有标记的 DMG bundle → 静默安装（标记文件在 bundle 旁 = 卷根）', () => {
+    const volume = join(root, 'DMG')
+    const src = makeSourceBundle(volume)
+    writeFileSync(markerPathForBundle(src), 'polo-dmg-auto-install-v1\n')
+    const execPath = join(src, 'Contents/MacOS/Polo AI')
+    const context = inspectTestContext({ execPath, env: {} })
+    expect(context.markerPresent).toBe(true)
+    expect(context.inApplications).toBe(false)
+    expect(handoffCheck({ execPath, env: {} })).toBe(true)
+    expect(existsSync(join(volume, MARKER_FILE_NAME))).toBe(true)
+  })
+
+  it('④ translocated（env 找回失败退影子路径）→ 静默安装，不再弹只读确认框', () => {
+    const translocatedExec = '/private/var/folders/x/C/AppTranslocation/d/Polo AI.app/Contents/MacOS/Polo AI'
+    const context = inspectTestContext({ execPath: translocatedExec, env: {} })
+    expect(context.translocated).toBe(true)
+    expect(context.markerPresent).toBe(false)
+    expect(handoffCheck({ execPath: translocatedExec, env: {} })).toBe(true)
+    // env 找回成功的形态（bundlePath 已是真包）同样触发 —— 已在「路径反推与
+    // 解析」的 Translocation 用例覆盖找回语义，这里补触发位。
+    const real = makeSourceBundle(join(root, 'DMG'))
+    expect(handoffCheck({
+      execPath: translocatedExec,
+      env: { [ORIGINAL_EXECUTABLE_ENV]: join(real, 'Contents/MacOS/Polo AI') },
+    })).toBe(true)
+  })
+
+  it('⑤ /Volumes 只读无标记的老拖拽式 DMG → 正常启动不弹框不安装', () => {
+    // tmpdir 里造不出 EROFS（isPathReadOnly 另有覆盖）；新矩阵不读只读标志，
+    // 判定只看「有标记或 translocated」——无标记且非 translocated 一律放行。
+    // 用 /Volumes 形态路径还原真实语境（卷不存在 → 无标记、非 translocated）。
+    const execPath = '/Volumes/POO580-readonly-dmg-fixture/Polo AI.app/Contents/MacOS/Polo AI'
+    expect(handoffCheck({ execPath, env: {} })).toBe(false)
+    const context = inspectTestContext({ execPath, env: {} })
+    expect(context.volumeRoot).toBe('/Volumes/POO580-readonly-dmg-fixture')
+    expect(context.markerPresent).toBe(false)
+    expect(context.translocated).toBe(false)
+  })
+
+  it('⑥ 普通目录副本无标记 → 正常启动', () => {
+    const src = makeSourceBundle(join(root, 'Desktop'))
+    const execPath = join(src, 'Contents/MacOS/Polo AI')
+    expect(handoffCheck({ execPath, env: {} })).toBe(false)
   })
 
   it('非 darwin / 非 packaged → false', () => {
@@ -538,105 +614,332 @@ describe('context：触发判定（needsStartupHandoff 三条件）', () => {
     expect(handoffCheck({ execPath, env: {}, isPackaged: false })).toBe(false)
   })
 
-  it('只读卷兜底判定：Translocation + 无标记 + 不在 Applications → true；带标记 DMG → false', () => {
-    const translocatedExec = '/private/var/folders/x/C/AppTranslocation/d/Polo AI.app/Contents/MacOS/Polo AI'
-    expect(shouldPromptReadOnlyMove({
-      platform: 'darwin',
-      isPackaged: true,
-      execPath: translocatedExec,
-      argv: ['Polo AI'],
-      env: {},
-      homeDir: root,
-      systemAppsDir: join(root, 'Apps'),
-      userAppsDir: join(root, 'UserApps'),
-    })).toBe(true)
-
-    const src = makeSourceBundle(join(root, 'DMG'))
-    writeFileSync(markerPathForBundle(src), 'x')
-    expect(shouldPromptReadOnlyMove({
-      platform: 'darwin',
-      isPackaged: true,
-      execPath: join(src, 'Contents/MacOS/Polo AI'),
-      argv: ['Polo AI'],
-      env: {},
-      homeDir: root,
-      systemAppsDir: join(root, 'Apps'),
-      userAppsDir: join(root, 'UserApps'),
-    })).toBe(false)
-  })
-
   // Translocation env 兜底（原始路径必须真实存在，审查 P2-12）已在
   // 「bundle 路径反推与解析」的 Translocation 用例中覆盖。
 })
 
-describe('context：只读兜底收窄矩阵（审查 P1-4，readOnlyMoveDecision 纯函数）', () => {
+describe('context：卷扫描恢复安装源 recoverOriginalBundleFromVolumes（POO-580）', () => {
+  /** tmpdir 造「卷」目录 + 带标记的 bundle，形态与真实 /Volumes 挂载一致。 */
+  function makeMarkedVolume(
+    volumesDir: string,
+    volumeName: string,
+    versions?: { shortVersion: string; version: string },
+  ): string {
+    const volumeRoot = join(volumesDir, volumeName)
+    const bundle = join(volumeRoot, 'Polo AI.app')
+    mkdirSync(join(bundle, 'Contents', 'MacOS'), { recursive: true })
+    writeFileSync(join(bundle, 'Contents', 'Info.plist'), versions ? plistWithVersions(versions.shortVersion, versions.version) : '<plist/>')
+    writeFileSync(join(volumeRoot, MARKER_FILE_NAME), 'x')
+    return bundle
+  }
+
+  /** 造「影子副本」bundle（tmpdir 下，带版本 Info.plist）。 */
+  function makeShadowBundle(shortVersion: string, version: string): string {
+    const bundle = join(mkdtempSync(join(root, 'shadow-')), 'Polo AI.app')
+    mkdirSync(join(bundle, 'Contents', 'MacOS'), { recursive: true })
+    writeFileSync(join(bundle, 'Contents', 'Info.plist'), plistWithVersions(shortVersion, version))
+    return bundle
+  }
+
+  it('命中：bundle 存在且旁有标记 → 返回 bundle 与卷根（真实 fs）', () => {
+    const volumesDir = join(root, 'Volumes')
+    const bundle = makeMarkedVolume(volumesDir, 'Polo 安装盘')
+    expect(recoverOriginalBundleFromVolumes({
+      bundleName: 'Polo AI.app',
+      volumesDir,
+    })).toEqual({ bundlePath: bundle, volumeRoot: join(volumesDir, 'Polo 安装盘') })
+  })
+
+  it('bundle 存在但旁无标记 → 跳过；全卷无候选 → null（真实 fs）', () => {
+    const volumesDir = join(root, 'Volumes')
+    // 有 bundle 无标记的卷。
+    const bare = join(volumesDir, 'BareDisk', 'Polo AI.app')
+    mkdirSync(bare, { recursive: true })
+    // 有标记但 bundle 名不符的卷。
+    const other = join(volumesDir, 'OtherDisk')
+    mkdirSync(join(other, 'Other.app'), { recursive: true })
+    writeFileSync(join(other, MARKER_FILE_NAME), 'x')
+    expect(recoverOriginalBundleFromVolumes({ bundleName: 'Polo AI.app', volumesDir })).toBeNull()
+    // 再放一个带标记卷 → 命中它。
+    const marked = makeMarkedVolume(volumesDir, 'MarkedDisk')
+    expect(recoverOriginalBundleFromVolumes({ bundleName: 'Polo AI.app', volumesDir }))
+      .toEqual({ bundlePath: marked, volumeRoot: join(volumesDir, 'MarkedDisk') })
+  })
+
+  it('/Volumes 枚举失败（readDir 抛）→ null 不抛；目录缺失同理', () => {
+    expect(recoverOriginalBundleFromVolumes({
+      bundleName: 'Polo AI.app',
+      volumesDir: join(root, 'Gone'),
+    })).toBeNull()
+    expect(recoverOriginalBundleFromVolumes({
+      bundleName: 'Polo AI.app',
+      volumesDir: '/Volumes',
+      readDir: () => { throw Object.assign(new Error('EIO'), { code: 'EIO' }) },
+    })).toBeNull()
+  })
+
+  it('fs 注入：bundle 缺失与标记缺失各自短路，注入序即扫描序', () => {
+    const seen: string[] = []
+    const result = recoverOriginalBundleFromVolumes({
+      bundleName: 'Polo AI.app',
+      volumesDir: '/Volumes',
+      readDir: () => ['A', 'B'],
+      pathExists: path => {
+        seen.push(path)
+        // 卷 A：bundle 存在但标记不存在；卷 B：bundle 不存在。
+        return path === '/Volumes/A/Polo AI.app'
+      },
+    })
+    expect(result).toBeNull()
+    expect(seen).toEqual([
+      '/Volumes/A/Polo AI.app',
+      join('/Volumes/A', MARKER_FILE_NAME),
+      '/Volumes/B/Polo AI.app',
+    ])
+  })
+
+  it('版本比对（审查修复）：两张带标记卷一新一旧 → 只选与影子副本版本一致的那张，枚举序无关', () => {
+    const volumesDir = join(root, 'Volumes')
+    const oldBundle = makeMarkedVolume(volumesDir, 'OldDisk', { shortVersion: '0.9.0', version: '101' })
+    const newBundle = makeMarkedVolume(volumesDir, 'NewDisk', { shortVersion: '1.2.0', version: '200' })
+    const shadow = makeShadowBundle('1.2.0', '200')
+    const scan = (order: string[]) => recoverOriginalBundleFromVolumes({
+      bundleName: 'Polo AI.app',
+      volumesDir,
+      shadowBundlePath: shadow,
+      readDir: () => order,
+    })
+    // 旧卷排前面也不许被它抢先（防静默降级的原场景）；排后面同样选新卷。
+    expect(scan(['OldDisk', 'NewDisk']))
+      .toEqual({ bundlePath: newBundle, volumeRoot: join(volumesDir, 'NewDisk') })
+    expect(scan(['NewDisk', 'OldDisk']))
+      .toEqual({ bundlePath: newBundle, volumeRoot: join(volumesDir, 'NewDisk') })
+    // 反向：影子是旧版（陈旧 DMG 还挂着）→ 选旧卷，绝不拿新版顶替。
+    const staleShadow = makeShadowBundle('0.9.0', '101')
+    expect(recoverOriginalBundleFromVolumes({
+      bundleName: 'Polo AI.app',
+      volumesDir,
+      shadowBundlePath: staleShadow,
+      readDir: () => ['NewDisk', 'OldDisk'],
+    })).toEqual({ bundlePath: oldBundle, volumeRoot: join(volumesDir, 'OldDisk') })
+    // 两键必须同时一致：CFBundleShortVersionString 同、CFBundleVersion 异 → 未命中。
+    expect(recoverOriginalBundleFromVolumes({
+      bundleName: 'Polo AI.app',
+      volumesDir,
+      shadowBundlePath: makeShadowBundle('1.2.0', '201'),
+      readDir: () => ['OldDisk', 'NewDisk'],
+    })).toBeNull()
+  })
+
+  it('版本比对：候选版本读不出（缺键/Info.plist 缺失）→ 视为未命中继续扫，全卷读不出 → null', () => {
+    const volumesDir = join(root, 'Volumes')
+    const keyless = makeMarkedVolume(volumesDir, 'KeylessDisk')
+    const versioned = makeMarkedVolume(volumesDir, 'VersionedDisk', { shortVersion: '1.2.0', version: '200' })
+    const shadow = makeShadowBundle('1.2.0', '200')
+    // 无键卷排前面：跳过它继续扫，命中带版本的一致卷。
+    expect(recoverOriginalBundleFromVolumes({
+      bundleName: 'Polo AI.app',
+      volumesDir,
+      shadowBundlePath: shadow,
+      readDir: () => ['KeylessDisk', 'VersionedDisk'],
+    })).toEqual({ bundlePath: versioned, volumeRoot: join(volumesDir, 'VersionedDisk') })
+    // 剩下的候选 Info.plist 整个缺失 → 未命中 → null（落回影子副本）。
+    rmSync(join(keyless, 'Contents', 'Info.plist'))
+    expect(recoverOriginalBundleFromVolumes({
+      bundleName: 'Polo AI.app',
+      volumesDir,
+      shadowBundlePath: shadow,
+      readDir: () => ['KeylessDisk'],
+    })).toBeNull()
+  })
+
+  it('版本比对：影子副本版本读不出 → 保守拒绝所有候选（宁可落回影子副本也不盲装）', () => {
+    const volumesDir = join(root, 'Volumes')
+    makeMarkedVolume(volumesDir, 'VersionedDisk', { shortVersion: '1.2.0', version: '200' })
+    const unreadableShadow = makeShadowBundle('1.2.0', '200')
+    rmSync(join(unreadableShadow, 'Contents', 'Info.plist'))
+    expect(recoverOriginalBundleFromVolumes({
+      bundleName: 'Polo AI.app',
+      volumesDir,
+      shadowBundlePath: unreadableShadow,
+      readDir: () => ['VersionedDisk'],
+    })).toBeNull()
+  })
+
+  it('未传 shadowBundlePath（仅单测直调形态）→ 退化为不比对，命中即用（既有行为）', () => {
+    const volumesDir = join(root, 'Volumes')
+    const bundle = makeMarkedVolume(volumesDir, 'AnyDisk', { shortVersion: '9.9.9', version: '999' })
+    expect(recoverOriginalBundleFromVolumes({ bundleName: 'Polo AI.app', volumesDir }))
+      .toEqual({ bundlePath: bundle, volumeRoot: join(volumesDir, 'AnyDisk') })
+  })
+})
+
+describe('context：readBundleVersionPair（审查修复 P1 的版本对读取）', () => {
+  it('两键各恰好一次 → 读出 {shortVersion, version}；键值同行压缩形态也认', () => {
+    const bundle = join(root, 'App.app')
+    mkdirSync(join(bundle, 'Contents'), { recursive: true })
+    const plistPath = join(bundle, 'Contents', 'Info.plist')
+    writeFileSync(plistPath, plistWithVersions('1.2.0', '200'))
+    expect(readBundleVersionPair(bundle)).toEqual({ shortVersion: '1.2.0', version: '200' })
+    writeFileSync(
+      plistPath,
+      '<plist><dict><key>CFBundleShortVersionString</key><string>2.0.0</string>'
+        + '<key>CFBundleVersion</key><string>300</string></dict></plist>',
+    )
+    expect(readBundleVersionPair(bundle)).toEqual({ shortVersion: '2.0.0', version: '300' })
+  })
+
+  it('缺任一键 / 键重复出现 / 空值 / 文件缺失 → null（读不出保守处理）', () => {
+    const bundle = join(root, 'App.app')
+    mkdirSync(join(bundle, 'Contents'), { recursive: true })
+    const plistPath = join(bundle, 'Contents', 'Info.plist')
+    writeFileSync(plistPath, '<plist><dict><key>CFBundleShortVersionString</key><string>1.0</string></dict></plist>')
+    expect(readBundleVersionPair(bundle)).toBeNull() // 缺 CFBundleVersion
+    writeFileSync(plistPath, plistWithVersions('1.0', '1') + plistWithVersions('2.0', '2'))
+    expect(readBundleVersionPair(bundle)).toBeNull() // 两键各出现两次
+    writeFileSync(
+      plistPath,
+      '<plist><dict><key>CFBundleShortVersionString</key><string></string>'
+        + '<key>CFBundleVersion</key><string>1</string></dict></plist>',
+    )
+    expect(readBundleVersionPair(bundle)).toBeNull() // 空值
+    rmSync(plistPath)
+    expect(readBundleVersionPair(bundle)).toBeNull() // 文件缺失
+  })
+
+  it('readFile 注入：抛错 → null；注入实现生效（单次出现提取）', () => {
+    expect(readBundleVersionPair('/any/bundle.app', () => { throw new Error('EIO') })).toBeNull()
+    expect(readBundleVersionPair('/any/bundle.app', () => plistWithVersions('3.1.4', '159'))).toEqual({
+      shortVersion: '3.1.4',
+      version: '159',
+    })
+  })
+})
+
+describe('context：translocated 安装源三级优先 resolveInstallSource（POO-580）', () => {
+  const SHADOW_BUNDLE = '/private/var/folders/x/C/AppTranslocation/d/com.apple.installer/Polo AI.app'
+  const VOLUME_BUNDLE = '/Volumes/DMG/Polo AI.app'
+
   /** 构造 ResolvedLaunchContext，只填判定相关的字段。 */
   function makeContext(overrides: Partial<ResolvedLaunchContext>): ResolvedLaunchContext {
     return {
-      bundlePath: '/somewhere/Polo AI.app',
-      bundleDir: '/somewhere',
-      translocated: false,
+      bundlePath: SHADOW_BUNDLE,
+      bundleDir: '/private/var/folders/x/C/AppTranslocation/d/com.apple.installer',
+      translocated: true,
       volumeRoot: null,
       inApplications: false,
       markerPresent: false,
-      readOnlyVolume: false,
       ...overrides,
     }
   }
 
-  it('translocated（无标记、不在 Applications）→ 弹', () => {
-    expect(readOnlyMoveDecision(makeContext({ translocated: true }))).toBe(true)
-    // Translocation 且路径还能解析出 /Volumes（env 兜底找回原卷路径）→ 仍弹。
-    expect(readOnlyMoveDecision(makeContext({ translocated: true, volumeRoot: '/Volumes/DMG' }))).toBe(true)
+  it('一级：env 找回真包（bundlePath 已不在 AppTranslocation 下）→ 源=真包、弹卷=其卷根，卷扫描不调用', () => {
+    let scanCalls = 0
+    const result = resolveInstallSource({
+      context: makeContext({ bundlePath: VOLUME_BUNDLE, volumeRoot: '/Volumes/DMG' }),
+      volumeScan: () => {
+        scanCalls += 1
+        throw new Error('一级命中不应触发卷扫描')
+      },
+    })
+    expect(result).toEqual({ sourceAppPath: VOLUME_BUNDLE, volumeRootToEject: '/Volumes/DMG' })
+    expect(scanCalls).toBe(0)
   })
 
-  it('/Volumes 只读无标记 → 不弹（回退 DMG = 老拖拽版行为，PKG-D-03/A06）', () => {
-    expect(readOnlyMoveDecision(makeContext({
-      bundlePath: '/Volumes/DMG/Polo AI.app',
-      volumeRoot: '/Volumes/DMG',
-      readOnlyVolume: true,
-    }))).toBe(false)
+  it('二级：仍处影子路径 + 卷扫描命中 → 源=命中 bundle、弹卷=命中卷根；扫描入参是被双击的影子路径', () => {
+    const scanned = { bundlePath: '/Volumes/Polo 安装盘/Polo AI.app', volumeRoot: '/Volumes/Polo 安装盘' }
+    const receivedShadowPaths: string[] = []
+    const result = resolveInstallSource({
+      context: makeContext({}),
+      volumeScan: shadowBundlePath => {
+        receivedShadowPaths.push(shadowBundlePath)
+        return scanned
+      },
+    })
+    expect(result).toEqual({ sourceAppPath: scanned.bundlePath, volumeRootToEject: scanned.volumeRoot })
+    // 审查修复：resolveInstallSource 负责把 context.bundlePath（影子）传给扫描
+    // 侧供版本比对 —— 接线遗漏就等于比对形同虚设，这里钉住契约。
+    expect(receivedShadowPaths).toEqual([SHADOW_BUNDLE])
   })
 
-  it('/Volumes 只读有标记 → 走自安装不弹（markerPresent 让 needsStartupHandoff 通过、兜底不触发）', () => {
-    // 纯判定层：有标记时兜底一票否决。
-    expect(readOnlyMoveDecision(makeContext({
-      bundlePath: '/Volumes/DMG/Polo AI.app',
-      volumeRoot: '/Volumes/DMG',
-      readOnlyVolume: true,
-      markerPresent: true,
-    }))).toBe(false)
-    // 集成层：tmpdir 真标记（/Volumes 造不出来，EROFS 分支已由纯函数覆盖；
-    // markerPresent 分支在只读之前，语义等价）→ 自安装触发且不弹兜底框。
-    const src = makeSourceBundle(join(root, 'DMG'))
-    writeFileSync(markerPathForBundle(src), 'x')
-    const execPath = join(src, 'Contents/MacOS/Polo AI')
-    expect(handoffCheck({ execPath, env: {} })).toBe(true)
-    expect(shouldPromptReadOnlyMove({
-      platform: 'darwin',
-      isPackaged: true,
-      homeDir: root,
-      systemAppsDir: join(root, 'Apps'),
-      userAppsDir: join(root, 'UserApps'),
-      argv: ['Polo AI'],
-      execPath,
-      env: {},
-    })).toBe(false)
+  it('三级：仍处影子路径 + 扫描未命中 → 源=影子副本、弹卷=null（静默跳过不报错）', () => {
+    let scanCalls = 0
+    const result = resolveInstallSource({
+      context: makeContext({}),
+      volumeScan: () => {
+        scanCalls += 1
+        return null
+      },
+    })
+    expect(result).toEqual({ sourceAppPath: SHADOW_BUNDLE, volumeRootToEject: null })
+    expect(scanCalls).toBe(1)
   })
 
-  it('EROFS 非 /Volumes（volumeRoot 解析不出）→ 弹', () => {
-    expect(readOnlyMoveDecision(makeContext({
-      bundlePath: '/usr/local/Polo AI.app',
-      bundleDir: '/usr/local',
-      readOnlyVolume: true,
-    }))).toBe(true)
+  it('非 translocated 语境 → 源=bundlePath、弹卷=context.volumeRoot（既有行为不变）', () => {
+    const result = resolveInstallSource({
+      context: makeContext({
+        translocated: false,
+        bundlePath: '/Users/u/Downloads/Polo AI.app',
+        volumeRoot: null,
+        markerPresent: true,
+      }),
+      volumeScan: () => null,
+    })
+    expect(result).toEqual({ sourceAppPath: '/Users/u/Downloads/Polo AI.app', volumeRootToEject: null })
   })
 
-  it('可写 → 不弹；已在 Applications / 带标记 → 不弹', () => {
-    expect(readOnlyMoveDecision(makeContext({}))).toBe(false)
-    expect(readOnlyMoveDecision(makeContext({ readOnlyVolume: true, translocated: true, inApplications: true }))).toBe(false)
-    expect(readOnlyMoveDecision(makeContext({ readOnlyVolume: true, translocated: true, markerPresent: true }))).toBe(false)
-    expect(readOnlyMoveDecision(makeContext({ bundlePath: null }))).toBe(false)
+  it('与卷扫描的生产接线形态：volumeScan 注入 recoverOriginalBundleFromVolumes 并传影子路径（真实 fs 端到端）', () => {
+    const volumesDir = join(root, 'Volumes')
+    const volumeRoot = join(volumesDir, 'Polo 安装盘')
+    const bundle = join(volumeRoot, 'Polo AI.app')
+    mkdirSync(join(bundle, 'Contents', 'MacOS'), { recursive: true })
+    writeFileSync(join(bundle, 'Contents', 'Info.plist'), plistWithVersions('1.2.0', '200'))
+    writeFileSync(join(volumeRoot, MARKER_FILE_NAME), 'x')
+    // 影子副本本体也落真盘（translocated 判据是路径含 /AppTranslocation/ 子串，
+    // tmpdir 里仿真该形态），版本与命中卷一致 —— 端到端两侧都是真实 Info.plist
+    // 读取：影子读不出时本接线会保守落回三级，此处影子可读才走二级命中。
+    const shadow = join(mkdtempSync(join(root, 'sim-apptranslocation-')), 'AppTranslocation', 'd', 'Polo AI.app')
+    mkdirSync(join(shadow, 'Contents', 'MacOS'), { recursive: true })
+    writeFileSync(join(shadow, 'Contents', 'Info.plist'), plistWithVersions('1.2.0', '200'))
+    const result = resolveInstallSource({
+      context: makeContext({ bundlePath: shadow, bundleDir: dirname(shadow) }),
+      volumeScan: shadowBundlePath => recoverOriginalBundleFromVolumes({
+        bundleName: 'Polo AI.app',
+        volumesDir,
+        shadowBundlePath,
+      }),
+    })
+    expect(result).toEqual({ sourceAppPath: bundle, volumeRootToEject: volumeRoot })
+  })
+
+  it('组合用例（审查缺口）：inspectLaunchContext 一级 env 判据走真检测 → resolveInstallSource 直接用真包，扫描不触发', () => {
+    // 真 fs：带标记带版本的「安装卷」目录（tmpdir 形态，非 /Volumes）+ 影子 execPath。
+    const volumeRoot = join(root, 'Volumes', 'Polo 安装盘')
+    const bundle = join(volumeRoot, 'Polo AI.app')
+    mkdirSync(join(bundle, 'Contents', 'MacOS'), { recursive: true })
+    writeFileSync(join(bundle, 'Contents', 'Info.plist'), plistWithVersions('1.2.0', '200'))
+    writeFileSync(join(volumeRoot, MARKER_FILE_NAME), 'x')
+
+    const context = inspectTestContext({
+      execPath: '/private/var/folders/x/C/AppTranslocation/d/com.apple.installer/Polo AI.app/Contents/MacOS/Polo AI',
+      env: { [ORIGINAL_EXECUTABLE_ENV]: join(bundle, 'Contents/MacOS/Polo AI') },
+    })
+    // 一级判据由 inspectLaunchContext 真实检测得出（env 指向的存在真包），
+    // 不手搭 context：translocated 仍为真（启动形态），bundlePath 已换到真包。
+    expect(context.translocated).toBe(true)
+    expect(context.bundlePath).toBe(bundle)
+    expect(context.markerPresent).toBe(true)
+
+    let scanCalls = 0
+    const result = resolveInstallSource({
+      context,
+      volumeScan: () => {
+        scanCalls += 1
+        throw new Error('一级命中不应触发卷扫描')
+      },
+    })
+    expect(result).toEqual({ sourceAppPath: bundle, volumeRootToEject: null })
+    expect(scanCalls).toBe(0)
   })
 })
 
@@ -1267,12 +1570,26 @@ describe('locale：zh/en 键集合一致与全 reasonCode 文案', () => {
     expect(Object.keys(installCopyFor('zh')).sort()).toEqual(Object.keys(installCopyFor('en')).sort())
   })
 
-  it('resolveLocale：zh 开头选 zh，其余 en', () => {
+  it('resolveLocale：zh 开头选 zh（含系统偏好语言形态 zh-Hans-CN），其余 en', () => {
     expect(resolveLocale('zh-CN')).toBe('zh')
     expect(resolveLocale('zh_TW')).toBe('zh')
+    expect(resolveLocale('zh-Hans-CN')).toBe('zh')
+    expect(resolveLocale('zh-Hant-TW')).toBe('zh')
     expect(resolveLocale('en-US')).toBe('en')
     expect(resolveLocale('fr')).toBe('en')
     expect(resolveLocale(undefined)).toBe('en')
+  })
+
+  it('POO-580：失败框中文按钮「先这样用」/en「Keep Using」；只读兜底框键已移除', () => {
+    for (const locale of ['zh', 'en'] as const) {
+      const copy = installCopyFor(locale)
+      expect('readonlyTitle' in copy).toBe(false)
+      expect('readonlyDetail' in copy).toBe(false)
+      expect('buttonMove' in copy).toBe(false)
+      expect('buttonContinue' in copy).toBe(false)
+    }
+    expect(installCopyFor('zh').buttonStillOpen).toBe('先这样用')
+    expect(installCopyFor('en').buttonStillOpen).toBe('Keep Using')
   })
 
   it('全部十个 reasonCode 都有非空原因文案；launch_failed 用装好专属提示', () => {
@@ -1298,6 +1615,56 @@ describe('locale：zh/en 键集合一致与全 reasonCode 文案', () => {
     expect(stageLabel(copy, 'copying')).toBe(copy.phaseCopying)
     expect(stageLabel(copy, 'verifying')).toBe(copy.phaseVerifying)
     expect(stageLabel(copy, 'launching')).toBe(copy.phaseLaunching)
+  })
+})
+
+// ── 失败对话框（POO-580：只读确认框已移除，失败框是唯一弹窗） ────────────────
+
+describe('dialogs：失败框按钮与降级（POO-580）', () => {
+  /** 捕获 showMessageBox 选项的 fake（dialogs.ts 只 type-import electron，可直测）。 */
+  function capturingMessageBox(
+    respond: (buttons: readonly string[]) => number,
+    capture: Array<{ buttons: readonly string[]; defaultId?: number; cancelId?: number }>,
+  ) {
+    // MessageBoxOptions 的 buttons 可选（string[] | undefined），fake 侧放宽并归一。
+    return async (options: { buttons?: readonly string[]; defaultId?: number; cancelId?: number }) => {
+      const buttons = options.buttons ?? []
+      capture.push({ buttons, defaultId: options.defaultId, cancelId: options.cancelId })
+      return { response: respond(buttons) }
+    }
+  }
+
+  it('中文失败框按钮 [先这样用（默认）/ 退出]；选默认 → still_open', async () => {
+    const capture: Array<{ buttons: readonly string[]; defaultId?: number; cancelId?: number }> = []
+    const choice = await showInstallFailureDialog({
+      showMessageBox: capturingMessageBox(() => 0, capture),
+      locale: 'zh',
+      reasonCode: 'copy_failed',
+    })
+    expect(choice).toBe('still_open')
+    expect(capture).toHaveLength(1)
+    expect(capture[0].buttons[0]).toBe('先这样用')
+    expect(capture[0].buttons[1]).toBe('退出')
+    expect(capture[0].defaultId).toBe(0)
+    expect(capture[0].cancelId).toBe(1)
+  })
+
+  it('en 失败框按钮 [Keep Using / Quit]；选退出 → quit；对话框异常 → 降级 still_open', async () => {
+    const capture: Array<{ buttons: readonly string[]; defaultId?: number; cancelId?: number }> = []
+    const quit = await showInstallFailureDialog({
+      showMessageBox: capturingMessageBox(() => 1, capture),
+      locale: 'en',
+      reasonCode: 'disk_full',
+    })
+    expect(quit).toBe('quit')
+    expect(capture[0].buttons[0]).toBe('Keep Using')
+    expect(capture[0].buttons[1]).toBe('Quit')
+    const degraded = await showInstallFailureDialog({
+      showMessageBox: async () => { throw new Error('dialog unavailable') },
+      locale: 'zh',
+      reasonCode: 'copy_failed',
+    })
+    expect(degraded).toBe('still_open')
   })
 })
 

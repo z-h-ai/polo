@@ -1,0 +1,15 @@
+diff --git a/vendor/dmgbuild/core.py b/vendor/dmgbuild/core.py
+index 47dfd9dfd025dbc67a1a8a3da6bea803d2f149c5..e933a3d550c458702d4796e8a02586fd67ea59cb 100644
+--- a/vendor/dmgbuild/core.py
++++ b/vendor/dmgbuild/core.py
+@@ -785,7 +785,9 @@ def build_dmg(  # noqa; C901
+             d["."]["bwsp"] = bwsp
+             if include_icon_view_settings:
+                 d["."]["icvp"] = icvp
+-                if background_bmk:
++                # POO-581_PBBK_DISABLED: macOS 26.2+ Finder 不渲染含 pBBk 背景书签的 DMG（社区验证：
++                # 去掉该记录后 26.2 与 15.x 都正常显示背景，显示机制走 icvp）。POO-581。
++                if False and background_bmk:
+                     d["."]["pBBk"] = background_bmk
+             if include_list_view_settings:
+                 d["."]["lsvp"] = lsvp
