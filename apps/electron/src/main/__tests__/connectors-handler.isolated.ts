@@ -1426,24 +1426,60 @@ describe('POO-577 U4 (handlers): 关窗判定与取消语义', () => {
     }
   }, 20_000)
 
-  test('退出路径：cancelAllConnectorSessions（快速停止 + 全部取消）3 秒内返回', async () => {
-    writeFakeCli('lark-cli', CLOSE_GUARD_CLI)
-    process.env.FAKE_INIT_FILE = join(TEMP_CONFIG_DIR, 'cg5-init')
+  test('退出路径（二轮 4⑦）：await cancelAllConnectorSessions——活通道下 3 秒内返回且通道已停', async () => {
+    // A LIVE channel (message stage + all-green CLI) makes the budget real:
+    // the fast stop must tear the consumer down within the 3s race.
     const h = await freshHarness()
+    configureFeishuChannelOrchestrator({
+      server: makeFakeServer().server as never,
+      registry: {
+        registerExternalAdapter: async () => {},
+        unregisterExternalAdapter: async () => {},
+        restorePlatform: async () => {},
+      } as never,
+      driver: getFeishuConnectorDriver(),
+      enableMessaging: true,
+    })
+    writeFakeCli('lark-cli', `#!/bin/sh
+if [ "$1 $2 $3" = "auth status --json" ]; then
+  echo '{"identities":{"bot":{"status":"ready"},"user":{"status":"ready","available":true,"open_id":"ou_exit","user_id":"uid_exit"}},"identity":"user"}'
+  exit 0
+fi
+if [ "$1" = "event" ] && [ "$2" = "consume" ]; then
+  if [ "$6" = "--dry-run" ]; then echo '{"ok":true}'; exit 0; fi
+  echo '[event] ready event_key=exit-case' >&2
+  if read _; then :; fi
+  exit 0
+fi
+if [ "$1 $2" = "event status" ]; then echo '{"ok":true,"data":{"consumers":1}}'; exit 0; fi
+if [ "$1" = "im" ]; then cat > /dev/null; echo '{"ok":true,"data":{"message_id":"om-w"}}'; exit 0; fi
+exit 1
+`)
     try {
       const row = await h.call(RPC_CHANNELS.connectors.CONNECT, 'feishu') as { status: string }
       expect(row.status).toBe('connecting')
+      let connected = false
+      for (let i = 0; i < 200 && !connected; i++) {
+        const rows = await h.call(RPC_CHANNELS.connectors.GET) as Array<{ connectorId: string; status: string }>
+        connected = rows.some(r => r.connectorId === 'feishu' && r.status === 'connected')
+        if (!connected) await new Promise((resolve) => setTimeout(resolve, 50))
+      }
+      expect(connected).toBe(true)
+      expect(getFeishuChannelOrchestrator().getLiveChannel({ accountId: ACCOUNT, productSpaceId: SPACE })).toBeDefined()
       const startedAt = Date.now()
-      cancelAllConnectorSessions()
+      await cancelAllConnectorSessions()
       const elapsed = Date.now() - startedAt
-      // U4-F: the quit-path cancel is bounded — no 15s `event stop` one-shots.
+      // U4-F + 复审 9: the quit path AWAITS this — bounded at 3 seconds, no
+      // 15s `event stop` one-shots.
       expect(elapsed).toBeLessThan(3_000)
+      expect(getFeishuChannelOrchestrator().getLiveChannel({ accountId: ACCOUNT, productSpaceId: SPACE })).toBeUndefined()
       // The pending sessions are gone (the children die with the process).
-      await h.call(RPC_CHANNELS.connectors.DISCONNECT, 'feishu')
+      expect(getFeishuConnectorDriver().hasActiveSession(ACCOUNT, SPACE)).toBe(false)
     } finally {
-      delete process.env.FAKE_INIT_FILE
+      await getFeishuChannelOrchestrator().stopAllChannels()
+      await h.call(RPC_CHANNELS.connectors.DISCONNECT, 'feishu')
     }
-  }, 20_000)
+  }, 30_000)
 
   test('wecom 扫码窗到点失败：推送带 detail qr_expired（reason timeout 保留），行回「+」', async () => {
     // The QR driver singleton with a waiting-forever wizard poll and an
@@ -1667,9 +1703,146 @@ exit 1
       expect(authWindows.state.closes.includes('feishu')).toBe(false)
       expect(authWindows.reopenWindow('feishu')).toBeUndefined()
       expect(authWindows.state.focusCalls.includes('feishu') || authWindows.state.openConnectors.has('feishu')).toBe(true)
+      // 复审二轮 4⑦: the NEW session's pending registration SURVIVED A's
+      // late settle — cancelAll still reaches B (the old bug deleted B's
+      // entry, leaving B's CLI children uncancelled at quit).
+      await cancelAllConnectorSessions()
+      expect(getFeishuConnectorDriver().hasActiveSession(ACCOUNT, SPACE)).toBe(false)
     } finally {
       delete process.env.FAKE_INIT_FILE
       await h.call(RPC_CHANNELS.connectors.DISCONNECT, 'feishu')
     }
   }, 20_000)
+})
+
+// ---------------------------------------------------------------------------
+// POO-577 二轮 1/2/3 — the withdrawn create-stage retry, the readiness
+// re-arm guard, and the narrowed auth-window-needed flag (handler side).
+// ---------------------------------------------------------------------------
+
+describe('POO-577 二轮 (handlers): 窄化授权门控与撤回重试', () => {
+  const diagRecords3: Array<Record<string, unknown>> = []
+  onDiagEvent((record) => diagRecords3.push(record as Record<string, unknown>))
+
+  beforeEach(() => {
+    resetFeishuChannelOrchestratorForTests()
+  })
+
+  function authWindowsOf3(h: Record<string, unknown>): AuthWindowDouble {
+    return h.authWindows as AuthWindowDouble
+  }
+
+  test('二轮 3：预检网络退避期间关窗 → 授权判定销毁窗口，不当用户取消', async () => {
+    const callLog = join(TEMP_CONFIG_DIR, 'r2-calls.log')
+    rmSync(callLog, { force: true })
+    process.env.FAKE_CALL_LOG = callLog
+    process.env.FAKE_INIT_FILE = join(TEMP_CONFIG_DIR, 'r2-init')
+    process.env.FAKE_LOGIN_FILE = join(TEMP_CONFIG_DIR, 'r2-login')
+    process.env.FAKE_GRANT_FILE = join(TEMP_CONFIG_DIR, 'r2-grant')
+    rmSync(process.env.FAKE_LOGIN_FILE, { force: true })
+    writeFakeCli('lark-cli', `#!/bin/sh
+echo "called: $* @ $(date +%s)" >> "$FAKE_CALL_LOG"
+case "$1 $2 $3" in
+  "config init --new")
+    echo '{"verification_url":"https://open.feishu.cn/verify?code=create"}'
+    touch "$FAKE_INIT_FILE"
+    exit 0
+    ;;
+  "auth login --domain")
+    echo '{"verification_url":"https://accounts.feishu.cn/verify?code=login","device_code":"dc-9"}'
+    exit 0
+    ;;
+  "auth login --device-code")
+    # The exchange polls for the grant (a sleeping L2 would never see a
+    # marker touched after its spawn).
+    until [ -f "$FAKE_GRANT_FILE" ]; do
+      sleep 0.2
+    done
+    touch "$FAKE_LOGIN_FILE"
+    exit 0
+    ;;
+  "auth status --json")
+    if [ ! -f "$FAKE_INIT_FILE" ]; then
+      echo '{"error":{"type":"config","subtype":"not_configured"}}'
+      exit 0
+    elif [ ! -f "$FAKE_LOGIN_FILE" ]; then
+      echo '{"identities":{"bot":{"status":"ready"},"user":{"status":"missing","available":false}}}'
+      exit 0
+    else
+      echo '{"identities":{"bot":{"status":"ready"},"user":{"status":"ready","available":true}}}'
+      exit 0
+    fi
+    ;;
+esac
+if [ "$1" = "event" ] && [ "$2" = "consume" ]; then
+  echo 'fetch app_access_token failed: dial tcp: i/o timeout' >&2
+  exit 9
+fi
+exit 1
+`)
+    const h = await freshHarness()
+    configureFeishuChannelOrchestrator({
+      server: makeFakeServer().server as never,
+      registry: {
+        registerExternalAdapter: async () => {},
+        unregisterExternalAdapter: async () => {},
+        restorePlatform: async () => {},
+      } as never,
+      driver: getFeishuConnectorDriver(),
+      enableMessaging: true,
+    })
+    const authWindows = authWindowsOf3(h as unknown as Record<string, unknown>)
+    const diagBefore = diagRecords3.length
+    setConnectCloseVerdictForTests(3_000, 50)
+    try {
+      // The grant is granted IMMEDIATELY (the file exists before the L2
+      // exchange even spawns) — identity + message stage come up fast and
+      // the preflight spins in its NETWORK backoff while the page stays open.
+      writeFileSync(process.env.FAKE_GRANT_FILE!, '1')
+      const row = await h.call(RPC_CHANNELS.connectors.CONNECT, 'feishu') as { status: string }
+      expect(row.status).toBe('connecting')
+      // The identity page opened (and stays open — nothing closed it).
+      let opened = false
+      for (let i = 0; i < 60 && !opened; i++) {
+        opened = authWindows.state.openConnectors.has('feishu')
+        if (!opened) await new Promise((resolve) => setTimeout(resolve, 50))
+      }
+      expect(opened).toBe(true)
+      // The message stage is live and its preflight is in the network retry
+      // loop (first probe + at least one backoff retry; the singleton polls
+      // identity on the production 2.5s cadence).
+      let dryRuns = 0
+      for (let i = 0; i < 160 && dryRuns < 2; i++) {
+        dryRuns = readFileSync(callLog, 'utf-8').split('\n').filter(l => l.includes('event consume') && l.includes('--dry-run')).length
+        if (dryRuns < 2) await new Promise((resolve) => setTimeout(resolve, 50))
+      }
+      expect(dryRuns).toBeGreaterThanOrEqual(2)
+      // NOW the user closes the page mid-backoff: the narrowed flag keeps
+      // the authorization signal TRUE (a grant already happened) — the
+      // verdict destroys the window instead of cancelling.
+      expect(authWindows.simulateUserClose('feishu')).toBe('hidden')
+      let destroyed = false
+      for (let i = 0; i < 120 && !destroyed; i++) {
+        destroyed = authWindows.state.destroys.includes('feishu')
+        if (!destroyed) await new Promise((resolve) => setTimeout(resolve, 50))
+      }
+      expect(destroyed).toBe(true)
+      // WELL past the shortened verdict budget: still NO user cancel — the
+      // just-authorized user is not silently reset to「+」.
+      await new Promise((resolve) => setTimeout(resolve, 1_500))
+      const rows = await h.call(RPC_CHANNELS.connectors.GET) as Array<{ connectorId: string; status: string }>
+      expect(rows.some(r => r.connectorId === 'feishu' && r.status === 'connecting')).toBe(true)
+      const cancelDiag = diagRecords3.slice(diagBefore).find(r =>
+        r.event === 'connector_connect_finished' && r.connector === 'feishu' && r.ok === true && r.reason === 'user_cancelled')
+      expect(cancelDiag).toBeUndefined()
+      expect(h.failurePushes().filter(p => (p.payload.lastConnectFailure as { connectorId: string }).connectorId === 'feishu')).toHaveLength(0)
+    } finally {
+      setConnectCloseVerdictForTests(null)
+      delete process.env.FAKE_CALL_LOG
+      delete process.env.FAKE_INIT_FILE
+      delete process.env.FAKE_LOGIN_FILE
+      delete process.env.FAKE_GRANT_FILE
+      await h.call(RPC_CHANNELS.connectors.DISCONNECT, 'feishu')
+    }
+  }, 30_000)
 })

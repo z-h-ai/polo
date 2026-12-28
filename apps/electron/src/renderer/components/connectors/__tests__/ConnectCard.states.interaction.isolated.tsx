@@ -552,6 +552,29 @@ describe('POO-577 U5 失败提示', () => {
     expect(toastError().mock.calls.length).toBe(before + 2)
   })
 
+  it('二轮 4⑧：非零去重窗口内只弹一次，窗口过后同因可再弹', async () => {
+    const { setFailureToastDedupeMsForTests } = await import('@/hooks/useConnectors')
+    try {
+      setFailureToastDedupeMsForTests(80)
+      await renderMarket([])
+      const before = toastError().mock.calls.length
+      act(() => {
+        pushFailure({ connectorId: 'dingtalk', reason: 'timeout', detail: 'qr_expired' })
+        pushFailure({ connectorId: 'dingtalk', reason: 'timeout', detail: 'qr_expired' })
+      })
+      // Inside the (shortened, non-zero) window: ONE toast.
+      expect(toastError().mock.calls.length).toBe(before + 1)
+      await new Promise((resolve) => setTimeout(resolve, 140))
+      act(() => {
+        pushFailure({ connectorId: 'dingtalk', reason: 'timeout', detail: 'qr_expired' })
+      })
+      // The window lapsed → the same cause surfaces again.
+      expect(toastError().mock.calls.length).toBe(before + 2)
+    } finally {
+      setFailureToastDedupeMsForTests(null)
+    }
+  })
+
   it('卡片高度不变（既有用例回归）：失败推送后四卡 offsetHeight 仍相等', async () => {
     await renderMarket([row('dingtalk', 'connecting')])
     act(() => {

@@ -146,6 +146,14 @@ export class WindowManager {
    * tear down a NEW session's guard/window.
    */
   private connectorAuthCloseGuards = new Map<string, { guard: () => boolean | 'blocked'; token: object }>()
+  /**
+   * POO-577 二轮 4⑥: connectors whose window was hidden BY THE CLOSE GUARD
+   * while the page was still loading — the pending `ready-to-show` must not
+   * resurrect the window the flow just hid (the verdict owns the visibility
+   * until the settle, or the user/focus asks for it back). Cleared by any
+   * deliberate show (focus / re-open) and by every teardown.
+   */
+  private connectorAuthGuardHidden = new Set<string>()
   private windows: Map<number, ManagedWindow> = new Map()  // webContents.id → ManagedWindow
   private focusedModeWindows: Set<number> = new Set()  // webContents.id of windows in focused mode
   private pendingCloseTimeouts: Map<number, NodeJS.Timeout> = new Map()  // Fallback timeouts for window close
@@ -402,6 +410,7 @@ export class WindowManager {
     if (existing && !existing.isDestroyed()) {
       void existing.loadURL(url)
       if (existing.isMinimized()) existing.restore()
+      this.connectorAuthGuardHidden.delete(connectorId)
       existing.show()
       existing.focus()
       return
@@ -464,6 +473,10 @@ export class WindowManager {
       }
       if (verdict === true || verdict === 'blocked') {
         event.preventDefault()
+        // 二轮 4⑥: remember the guard hide — the page's pending
+        // ready-to-show must not resurrect the window (the verdict loop's
+        // visibility check decides from here).
+        this.connectorAuthGuardHidden.add(connectorId)
         win.hide()
       }
     })
@@ -471,6 +484,9 @@ export class WindowManager {
     // focus + moveTop, once. No always-on-top residency (interface decision
     // 2026-12-28): later windows the user raises keep their natural stacking.
     win.once('ready-to-show', () => {
+      // 二轮 4⑥: a window the guard just hid (the page self-closed before
+      // its first paint) stays hidden — the verdict loop owns the visibility.
+      if (this.connectorAuthGuardHidden.has(connectorId)) return
       win.show()
       win.focus()
       win.moveTop()
@@ -491,6 +507,7 @@ export class WindowManager {
     const win = this.connectorAuthWindows.get(connectorId)
     if (!win || win.isDestroyed()) return false
     if (win.isMinimized()) win.restore()
+    this.connectorAuthGuardHidden.delete(connectorId)
     win.show()
     win.focus()
     win.moveTop()
@@ -553,6 +570,9 @@ export class WindowManager {
   destroyConnectorAuthWindow(connectorId: 'feishu' | 'dingtalk' | 'wecom'): void {
     const win = this.connectorAuthWindows.get(connectorId)
     this.connectorAuthWindows.delete(connectorId)
+    // The window is gone — a fresh open (e.g. the 补开页) starts clean; a
+    // stale guard-hidden mark must not suppress its first show.
+    this.connectorAuthGuardHidden.delete(connectorId)
     if (win && !win.isDestroyed()) win.destroy()
   }
 
@@ -566,6 +586,7 @@ export class WindowManager {
     const win = this.connectorAuthWindows.get(connectorId)
     this.connectorAuthWindows.delete(connectorId)
     this.connectorAuthCloseGuards.delete(connectorId)
+    this.connectorAuthGuardHidden.delete(connectorId)
     if (win && !win.isDestroyed()) win.destroy()
   }
 
@@ -578,6 +599,7 @@ export class WindowManager {
     for (const [connectorId, win] of this.connectorAuthWindows) {
       this.connectorAuthWindows.delete(connectorId)
       this.connectorAuthCloseGuards.delete(connectorId)
+      this.connectorAuthGuardHidden.delete(connectorId)
       if (!win.isDestroyed()) win.destroy()
     }
   }

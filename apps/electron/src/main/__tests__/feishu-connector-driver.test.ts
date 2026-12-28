@@ -617,6 +617,46 @@ exit 3
     }
   })
 
+  test('二轮 1：建应用阶段网络退出 → 立即 failed cli_exit detail network（撤回重试，建应用只跑一次）', async () => {
+    const root = makeTempRoot()
+    let session: FeishuSessionHandle | null = null
+    try {
+      const callLog = join(root, 'init-calls.log')
+      process.env.FAKE_CALL_LOG = callLog
+      const cliPath = writeFakeCli(root, `#!/bin/sh
+echo "called: $1 $2 $3" >> "$FAKE_CALL_LOG"
+case "$1 $2 $3" in
+  "config init --new")
+    echo '{"verification_url":"https://open.feishu.cn/verify?code=net-init"}'
+    touch "$FAKE_INIT_FILE"
+    echo 'fetch app_access_token failed: dial tcp: i/o timeout' >&2
+    exit 2
+    ;;
+  "auth status --json")
+    if [ ! -f "$FAKE_INIT_FILE" ]; then
+      echo '{"error":{"type":"config","subtype":"not_configured"}}'
+    else
+      echo '{"identities":{"user":{"status":"missing","available":false}}}'
+    fi
+    ;;
+esac
+`)
+      process.env.FAKE_INIT_FILE = join(root, 'init-done')
+      const driver = new FeishuConnectorDriver({ resourcesBase: root, cliPathOverride: cliPath })
+      session = driver.startConnect('acc-u4-netinit', 'space-u4')
+      const outcome = await session.done
+      expect(outcome).toMatchObject({ outcome: 'failed', reason: 'cli_exit', detail: 'network' })
+      // The retry variant is WITHDRAWN: the create stage ran exactly once.
+      const initCalls = readFileSync(callLog, 'utf-8').split('\n').filter(l => l.includes('config init')).length
+      expect(initCalls).toBe(1)
+    } finally {
+      session?.cancel()
+      delete process.env.FAKE_CALL_LOG
+      delete process.env.FAKE_INIT_FILE
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   test('missing bundled CLI fails closed before spawning', () => {
     const root = makeTempRoot()
     try {
@@ -1531,6 +1571,10 @@ esac
 if [ "$1" = "event" ] && [ "$2" = "consume" ]; then
   echo "consume-args: $*" >> "$FAKE_CALL_LOG"
   if [ "$6" = "--dry-run" ]; then
+    if [ -f "$FAKE_DRYRUN_NETWORK" ]; then
+      echo 'fetch app_access_token failed: dial tcp: i/o timeout' >&2
+      exit 9
+    fi
     if [ -f "$FAKE_DRYRUN_OK" ]; then
       echo '{"ok":true}'
       exit 0
@@ -1550,6 +1594,12 @@ if [ "$1" = "event" ] && [ "$2" = "consume" ]; then
   if [ "$FAKE_CONSUME_MODE" = "auth-crash" ]; then
     echo '{"ok":false,"error":{"type":"auth","message":"token expired"}}'
     exit 3
+  fi
+  # 二轮 2: every consume invocation dies a NETWORK death — the re-arm guard
+  # (dead + restartPending + network tail) must NOT keep re-arming forever.
+  if [ "$FAKE_CONSUME_MODE" = "net-crash" ]; then
+    echo 'fetch app_access_token: dial tcp: i/o timeout' >&2
+    exit 1
   fi
   # N2（修复轮 2）: the CLI's documented readiness line on stderr — when the
   # marker is set, announce readiness BEFORE blocking on stdin.
@@ -1842,6 +1892,47 @@ exit 1
       delete process.env.FAKE_INIT_FILE
       delete process.env.FAKE_LOGIN_FILE
       delete process.env.FAKE_DRYRUN_OK
+      rmSync(root, { recursive: true, force: true })
+    }
+  }, 30_000)
+
+  test('二轮 2：就绪到点时消费者死亡且重启挂起（网络尾）→ 不无限重臂，按就绪超时失败', async () => {
+    const root = makeTempRoot()
+    let session: FeishuSessionHandle | null = null
+    try {
+      const cliPath = writeMessageStageCli(root)
+      process.env.FAKE_CALL_LOG = join(root, 'calls.log')
+      process.env.FAKE_INIT_FILE = join(root, 'init-done')
+      process.env.FAKE_LOGIN_FILE = join(root, 'login-done')
+      writeFileSync(join(root, 'dryrun-ok'), '')
+      process.env.FAKE_DRYRUN_OK = join(root, 'dryrun-ok')
+      // Every consume dies a NETWORK death → the restart keeps it dead with
+      // a pending restart at each deadline tick. The old re-arm (network
+      // tail alone) would NEVER settle; the guard (dead + restartPending)
+      // fails on the injected short deadline.
+      process.env.FAKE_CONSUME_MODE = 'net-crash'
+
+      const driver = new FeishuConnectorDriver({
+        resourcesBase: root,
+        cliPathOverride: cliPath,
+        authPollIntervalMs: 60,
+        messageReadinessTimeoutMs: 400,
+      })
+      session = driver.startConnect('acc-u4-rearm', 'space-u4', {
+        onVerificationUrl: () => {},
+        onChannelState: () => {},
+      })
+      const startedAt = Date.now()
+      const outcome = await session.done
+      expect(outcome).toMatchObject({ outcome: 'failed', reason: 'messaging_unavailable' })
+      expect(Date.now() - startedAt).toBeLessThan(15_000)
+    } finally {
+      session?.cancel()
+      delete process.env.FAKE_CALL_LOG
+      delete process.env.FAKE_INIT_FILE
+      delete process.env.FAKE_LOGIN_FILE
+      delete process.env.FAKE_DRYRUN_OK
+      delete process.env.FAKE_CONSUME_MODE
       rmSync(root, { recursive: true, force: true })
     }
   }, 30_000)

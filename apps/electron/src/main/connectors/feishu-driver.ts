@@ -950,23 +950,31 @@ export class FeishuConnectorDriver {
       l1.on('close', (code) => {
         if (session.finished) return
         if (code !== 0) {
-          // POO-577 复审 7: exit 3 from `auth login --no-wait` is the tool's
-          // explicit refusal (the login stage never answers not_configured —
-          // that shape belongs to `auth status`) — 身份或授权无效, fail NOW
-          // with not_confirmed instead of burning 5 re-issue rounds on an
-          // unparseable receipt. The exit code rides the message (and the
-          // diag reason context).
-          if (code === 3) {
-            stepFailure('auth_invalid', 'auth login --no-wait exited 3 (the tool refused the login — identity or authorization invalid)')
-            return
-          }
           // POO-577 U4-E: classify the failed system step (错误分类表) —
           // network lapses retry without a cap (backoff), an explicit
           // invalid-auth receipt fails now (not_confirmed), tool/permission
           // problems fail now, and anything unrecognizable retries up to 5
           // consecutive rounds before failing with the tool bucket.
+          const stepClass = classifyFeishuStepError({ exitCode: code, output: roundOut })
+          // POO-577 二轮 4②: the network signature wins FIRST (the exit
+          // classifier's own order — an offline machine's exit 3 is an
+          // offline spell, not a revoked identity; same shape as
+          // classifyConsumerExit).
+          if (stepClass === 'network') {
+            stepFailure(stepClass, `auth login --no-wait exited ${code ?? 'unknown'} (network)`)
+            return
+          }
+          // POO-577 复审 7: exit 3 from `auth login --no-wait` is the tool's
+          // explicit refusal (the login stage never answers not_configured —
+          // that shape belongs to `auth status`) — 身份或授权无效, fail NOW
+          // with not_confirmed instead of burning 5 re-issue rounds on an
+          // unparseable receipt. The exit code rides the message.
+          if (code === 3) {
+            stepFailure('auth_invalid', 'auth login --no-wait exited 3 (the tool refused the login — identity or authorization invalid)')
+            return
+          }
           stepFailure(
-            classifyFeishuStepError({ exitCode: code, output: roundOut }),
+            stepClass,
             `auth login --no-wait exited ${code ?? 'unknown'}`,
           )
           return
@@ -981,116 +989,110 @@ export class FeishuConnectorDriver {
       // lifecycle (L1 exits at once, L2 blocks for the user's grant).
       runLoginRound()
     } else {
-      // POO-577 复审 6: the create stage re-runs through the same error
-      // classification — a network-shaped nonzero exit retries with backoff
-      // (错误分类表: 网络与服务)，anything else keeps the state-probe verdict.
-      let initBackoffMs = this.options.retryBackoffInitialMs ?? CONNECT_RETRY_BACKOFF_INITIAL_MS
-      let initStageRunning = false
-      const startInitStage = (): void => {
-        if (session.finished || initStageRunning) return
-        initStageRunning = true
-        let child: ChildProcess
-        try {
-          child = spawn(cliPath, ['config', 'init', '--new'], {
-            env: this.cliEnv(session),
-            stdio: ['ignore', 'pipe', 'pipe'],
-          })
-        } catch (error) {
-          initStageRunning = false
-          session.finish({
-            outcome: 'failed',
-            reason: 'spawn_failed',
-            message: error instanceof Error ? error.message : String(error),
-            durationMs: 0,
-          })
-          return
-        }
-        session.attachStageChild(child)
-
-        child.stdout?.on('data', (chunk: Buffer) => admitStreamChunk(chunk, 'stdout'))
-        child.stderr?.on('data', (chunk: Buffer) => admitStreamChunk(chunk, 'stderr'))
-
-        child.on('error', (error) => {
-          initStageRunning = false
-          if (session.finished) return
-          // POO-577 U4-E: the create-stage spawn failure is a classified
-          // system step (工具缺失/权限/…) — the detail bucket follows it.
-          const stepClass = classifyFeishuStepError({
-            spawnErrorCode: (error as NodeJS.ErrnoException).code ?? null,
-          })
-          session.finish({
-            outcome: 'failed',
-            reason: 'spawn_failed',
-            detail: feishuStepClassToDetail(stepClass),
-            message: error instanceof Error ? error.message : String(error),
-            durationMs: (this.options.now?.() ?? Date.now()) - startedAt,
-          })
+      // POO-577 二轮 1（撤回复审 6 的建应用重试）: a network-shaped init exit
+      // fails IMMEDIATELY with the network bucket — the retry variant read
+      // the ever-growing stage buffers (one network word ⇒ retry forever),
+      // re-ran the create stage without a state probe (duplicate apps), and
+      // dropped the fresh page URL (the user stayed on a dead page). The
+      // toast says 网络不稳定 with 再试一次 — the user retries instead.
+      let child: ChildProcess
+      try {
+        child = spawn(cliPath, ['config', 'init', '--new'], {
+          env: this.cliEnv(session),
+          stdio: ['ignore', 'pipe', 'pipe'],
         })
+      } catch (error) {
+        session.finish({
+          outcome: 'failed',
+          reason: 'spawn_failed',
+          message: error instanceof Error ? error.message : String(error),
+          durationMs: 0,
+        })
+        return
+      }
+      session.attachStageChild(child)
 
-        child.on('close', (code) => {
-          initStageRunning = false
-          if (session.finished) return
-          if (code !== 0) {
-            // POO-577 复审 6: a network-shaped init exit retries the stage
-            // (backoff, until the user cancels) instead of failing a flow
-            // that is merely offline.
-            if (NETWORK_EXIT_TAIL_RE.test(`${stdoutBuffer}\n${stderrBuffer}`)) {
-              const delay = initBackoffMs
-              initBackoffMs = Math.min(initBackoffMs * 2, CONNECT_RETRY_BACKOFF_MAX_MS)
-              console.error(`[feishu-driver] config init exited ${code ?? 'unknown'} with a network signature; re-running the create stage in ${delay}ms`)
-              void sleep(session, delay).then(() => {
-                if (!session.finished) startInitStage()
-              })
-              return
-            }
-            // 看状态不看退出码: the real CLI may end the init stage WITHOUT a
-            // clean exit 0 after the app was actually created (a nonzero
-            // completion code, or the process getting SIGTERM'd by an app
-            // restart / external cleanup moments after the user clicked 创建).
-            // Trust the STATE: if the home now has a configured app (auth status
-            // is no longer not_configured), the create stage IS done — chain the
-            // user-scope login instead of failing a flow the user just half
-            // finished. Only a still-unconfigured home is a real failure.
-            console.error(
-              `[feishu-driver] config init exited ${code ?? 'signal ' + String(child.signalCode)} after ${Math.round(((this.options.now?.() ?? Date.now()) - startedAt))}ms; stderr tail: ${stderrBuffer.trim().slice(-400) || '(empty)'}`,
-            )
-            void (async () => {
-              try {
-                const probe = await this.runCliIn(home, ['auth', 'status', '--json'], session)
-                if (session.finished) return
-                const stillUnconfigured = /not_configured/.test(`${probe.stdout}\n${probe.stderr}`)
-                if (stillUnconfigured) {
-                  session.finish({
-                    outcome: 'failed',
-                    reason: 'cli_exit',
-                    message: `config init exited ${code ?? 'unknown'}`,
-                    durationMs: (this.options.now?.() ?? Date.now()) - startedAt,
-                  })
-                  return
-                }
-                console.error('[feishu-driver] init closed without exit 0 but the app is configured — chaining auth login')
-                runLoginRound()
-              } catch {
-                // Probe infrastructure failure — fall back to the honest failure.
-                if (!session.finished) {
-                  session.finish({
-                    outcome: 'failed',
-                    reason: 'cli_exit',
-                    message: `config init exited ${code ?? 'unknown'}`,
-                    durationMs: (this.options.now?.() ?? Date.now()) - startedAt,
-                  })
-                }
-              }
-            })()
+      child.stdout?.on('data', (chunk: Buffer) => admitStreamChunk(chunk, 'stdout'))
+      child.stderr?.on('data', (chunk: Buffer) => admitStreamChunk(chunk, 'stderr'))
+
+      child.on('error', (error) => {
+        if (session.finished) return
+        // POO-577 U4-E: the create-stage spawn failure is a classified
+        // system step (工具缺失/权限/…) — the detail bucket follows it.
+        const stepClass = classifyFeishuStepError({
+          spawnErrorCode: (error as NodeJS.ErrnoException).code ?? null,
+        })
+        session.finish({
+          outcome: 'failed',
+          reason: 'spawn_failed',
+          detail: feishuStepClassToDetail(stepClass),
+          message: error instanceof Error ? error.message : String(error),
+          durationMs: (this.options.now?.() ?? Date.now()) - startedAt,
+        })
+      })
+
+      child.on('close', (code) => {
+        if (session.finished) return
+        if (code !== 0) {
+          // POO-577 二轮 1: a network-shaped init exit fails NOW with the
+          // network bucket (no create-stage retry — the exit code stays in
+          // the message for the diag).
+          if (NETWORK_EXIT_TAIL_RE.test(`${stdoutBuffer}\n${stderrBuffer}`)) {
+            session.finish({
+              outcome: 'failed',
+              reason: 'cli_exit',
+              detail: 'network',
+              message: `config init exited ${code ?? 'unknown'} (network)`,
+              durationMs: (this.options.now?.() ?? Date.now()) - startedAt,
+            })
             return
           }
-          // POO-486 smoothness chain: app creation settled — fire the user-scope
-          // auth login page immediately (page 2 opens; the user never returns to
-          // Polo between the two steps).
-          runLoginRound()
-        })
-      }
-      startInitStage()
+          // 看状态不看退出码: the real CLI may end the init stage WITHOUT a
+          // clean exit 0 after the app was actually created (a nonzero
+          // completion code, or the process getting SIGTERM'd by an app
+          // restart / external cleanup moments after the user clicked 创建).
+          // Trust the STATE: if the home now has a configured app (auth status
+          // is no longer not_configured), the create stage IS done — chain the
+          // user-scope login instead of failing a flow the user just half
+          // finished. Only a still-unconfigured home is a real failure.
+          console.error(
+            `[feishu-driver] config init exited ${code ?? 'signal ' + String(child.signalCode)} after ${Math.round(((this.options.now?.() ?? Date.now()) - startedAt))}ms; stderr tail: ${stderrBuffer.trim().slice(-400) || '(empty)'}`,
+          )
+          void (async () => {
+            try {
+              const probe = await this.runCliIn(home, ['auth', 'status', '--json'], session)
+              if (session.finished) return
+              const stillUnconfigured = /not_configured/.test(`${probe.stdout}\n${probe.stderr}`)
+              if (stillUnconfigured) {
+                session.finish({
+                  outcome: 'failed',
+                  reason: 'cli_exit',
+                  message: `config init exited ${code ?? 'unknown'}`,
+                  durationMs: (this.options.now?.() ?? Date.now()) - startedAt,
+                })
+                return
+              }
+              console.error('[feishu-driver] init closed without exit 0 but the app is configured — chaining auth login')
+              runLoginRound()
+            } catch {
+              // Probe infrastructure failure — fall back to the honest failure.
+              if (!session.finished) {
+                session.finish({
+                  outcome: 'failed',
+                  reason: 'cli_exit',
+                  message: `config init exited ${code ?? 'unknown'}`,
+                  durationMs: (this.options.now?.() ?? Date.now()) - startedAt,
+                })
+              }
+            }
+          })()
+          return
+        }
+        // POO-486 smoothness chain: app creation settled — fire the user-scope
+        // auth login page immediately (page 2 opens; the user never returns to
+        // Polo between the two steps).
+        runLoginRound()
+      })
     }
 
     // Poll authorization status until connected / cancelled (no deadline —
@@ -1152,10 +1154,6 @@ export class FeishuConnectorDriver {
     const onChannelState = hooks.onChannelState
     if (!onChannelState) return
     onChannelState('starting')
-    // POO-577 复审 2: the message stage may still need the window (the 补开页
-    // re-check) — the identity-ready signal alone must NOT end a close-guard
-    // verdict here. The flag flips back when the preflight passes.
-    session.noteAuthWindowNeeded()
     // POO-576 U3: the consumer runs under the session's home plan (the alias
     // link path when the real home is too deep) — same env every spawn uses.
     const plan = session.larkCliHomePlan
@@ -1262,8 +1260,13 @@ export class FeishuConnectorDriver {
       if (verdict.kind === 'missing_permission') {
         // POO-577 U4-E: 缺权限且带有白名单链接 → open the 补开页 and keep
         // re-checking with NO deadline — the user may confirm any time while
-        // the window is open; the session's cancel is the exit. WITHOUT an
-        // official link there is nothing the user can complete — fail fast.
+        // the window is open; the session's cancel is the exit. POO-577
+        // 二轮 3: ONLY this branch gates the authorization signal off — a
+        // close while the 补开页 waits IS a user cancel; a close during the
+        // preflight's own network backoff (below) still reads as authorized.
+        session.noteAuthWindowNeeded()
+        // WITHOUT an official link there is nothing the user can complete —
+        // fail fast.
         if (!verdict.url) {
           await failMessaging('messaging preflight needs a grant but no official link was offered')
           return
@@ -1310,11 +1313,17 @@ export class FeishuConnectorDriver {
     for (;;) {
       if (session.finished) return
       if ((this.options.now?.() ?? Date.now()) > readinessDeadlineAt) {
-        // POO-577 复审 6: a deadline reached while the consumer's last exit
-        // was NETWORK-shaped is an offline spell, not a broken tool — back
+        // POO-577 复审 6: a deadline reached while the consumer just died a
+        // NETWORK-shaped death is an offline spell, not a broken tool — back
         // off and re-arm the window (错误分类表: 网络类不限次数，直到取消).
+        // POO-577 二轮 2: the re-arm requires the consumer to be DOWN with a
+        // PENDING restart right now — `lastExit` survives restarts, so a
+        // merely alive-but-not-ready consumer (one old network exit in its
+        // history) must NOT re-arm forever; it fails on the deadline like
+        // any other never-ready case (same guard shape as the
+        // notReadyExitRounds counter below).
         const deadlineExit = consumer.lastExit
-        if (deadlineExit && NETWORK_EXIT_TAIL_RE.test(deadlineExit.tail)) {
+        if (!consumer.running && !consumer.restartPending && deadlineExit && NETWORK_EXIT_TAIL_RE.test(deadlineExit.tail)) {
           const delay = Math.min(preflightBackoffMs, CONNECT_RETRY_BACKOFF_MAX_MS)
           preflightBackoffMs = Math.min(preflightBackoffMs * 2, CONNECT_RETRY_BACKOFF_MAX_MS)
           console.error(`[feishu-driver] readiness deadline hit on a network-shaped exit; re-arming the readiness window in ${delay}ms`)
@@ -1557,12 +1566,12 @@ class FeishuConnectSessionImpl {
   }
 
   /**
-   * POO-577 复审 2: whether the auth window is still needed to complete
-   * THIS flow. Defaults FALSE — the identity wait's own signal (poll / L2
-   * exit) is trustworthy. The message stage flips it TRUE at entry (its 补开页
-   * re-check may still need a grant; a close there is a real user cancel)
-   * and back to FALSE once the preflight passes (identity + permission are
-   * local, the window no longer matters).
+   * POO-577 复审 2, narrowed by 二轮 3: whether the auth window is still
+   * needed to complete THIS flow. Defaults FALSE — the identity wait's own
+   * signal (poll / L2 exit) is trustworthy, and so is a close during the
+   * preflight's own network backoff (the grant already happened). Only the
+   * 补开页 re-check (missing_permission) flips it TRUE — a close there is a
+   * real user cancel; the preflight's `ok` clears it again.
    */
   private _authWindowNeeded = false
 

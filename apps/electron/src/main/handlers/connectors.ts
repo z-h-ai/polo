@@ -203,13 +203,15 @@ function armConnectorCloseGuard(options: ConnectorCloseGuardOptions): { disarm: 
     }
   }
   const runVerdictWait = async (): Promise<void> => {
+    // The budget anchors at the CLOSE (卡文: 至多 20 秒内停止) — the first
+    // poll's lead time eats into it, not on top of it (二轮 4③).
+    const deadline = Date.now() + connectCloseVerdictMs
     // The window was JUST hidden by the interception (win.hide() runs after
     // the guard returns, in both the real WindowManager and any faithful
     // double) — visibility only counts from the SECOND tick on, so the first
     // tick waits one poll cadence before the loop (复审 1's abort must not
     // fire on the hide itself).
     await new Promise((resolve) => setTimeout(resolve, connectClosePollMs))
-    const deadline = Date.now() + connectCloseVerdictMs
     while (!settled && Date.now() < deadline) {
       // The flow settled on its own — the wire's finally owns the window.
       if (!stillLive()) return
@@ -222,12 +224,16 @@ function armConnectorCloseGuard(options: ConnectorCloseGuardOptions): { disarm: 
         return
       }
       if (isAuthorized()) {
-        settled = true
         // 已授权 → destroy the (hidden) window; the flow continues to green.
         // 复审 2: the guard registration SURVIVES (destroy-without-disarm) —
         // the flow's own settle path disarms it through the token in the
         // wire's `.finally`.
+        // POO-577 二轮 3: NOT settled — only the wait is disarmed. The
+        // authorization signal is gated by the driver's auth-window-needed
+        // flag, so if the 补开页 opens later and the user closes it again, a
+        // FRESH verdict arms here and cancels on its budget.
         if (typeof wm.destroyConnectorAuthWindow === 'function') wm.destroyConnectorAuthWindow(connectorId)
+        verdictWaitStarted = false
         return
       }
       await new Promise((resolve) => setTimeout(resolve, connectClosePollMs))
@@ -248,8 +254,13 @@ function armConnectorCloseGuard(options: ConnectorCloseGuardOptions): { disarm: 
     return true
   })
   const ownsGuard = (): boolean => {
+    // POO-577 二轮 4①: a windowManager without the token interface (older
+    // test doubles) has exactly ONE registrar — us. Treating that as OWNING
+    // keeps the settle-path close behavior correct there; production always
+    // has the interface and answers by token.
+    if (typeof wm.hasConnectorAuthCloseGuard !== 'function') return true
     try {
-      return typeof wm.hasConnectorAuthCloseGuard === 'function' && wm.hasConnectorAuthCloseGuard(connectorId, guardToken)
+      return wm.hasConnectorAuthCloseGuard(connectorId, guardToken)
     } catch {
       return false
     }
@@ -1420,9 +1431,12 @@ function wireFeishuOutcome(
         // Same store-vanished tolerance as every other path.
       }
       // POO-577 复审 5: the timeout cancel reuses the DISCONNECT cleanup —
-      // the instance home burns AFTER the session settles (children dead; no
-      // consumer-stop race on a deleted home). A half-finished grant must
-      // never quietly survive as「续接」state for the next「+」click.
+      // the instance home burns only after the session settled: the settle
+      // itself runs the connect flow's finish sequence (the message stage's
+      // own consumer stop, then the entry dispose), so the removal never
+      // pulls the temp entry out from under a consumer that is still
+      // stopping. A half-finished grant must never quietly survive as
+      //「续接」state for the next「+」click.
       void session.done.then(() => {
         try {
           feishuDriver.removeInstanceHome(accountId, productSpaceId)

@@ -281,6 +281,29 @@ describe('POO-577 U4-A: connector auth windows', () => {
     expect(manager.removeConnectorAuthCloseGuard('feishu', token)).toBe(false)
   })
 
+  it('二轮 4⑥：guard 隐藏后的 ready-to-show 不复活窗口；显式 focus/重开才显示', () => {
+    const { manager, win } = openAuthWindow()
+    // The page self-closed BEFORE its first paint — the guard intercepts.
+    manager.setConnectorAuthCloseGuard('feishu', () => true)
+    win.emit('close', { preventDefault: () => {} })
+    expect(manager.isConnectorAuthWindowVisible('feishu')).toBe(false)
+    // The page finishes loading now: the pending ready-to-show must NOT
+    // resurrect the hidden window (the verdict owns the visibility).
+    win.emit('ready-to-show')
+    expect(win.visible).toBe(false)
+    // A deliberate show (the reopen click / the driver's page re-issue)
+    // clears the mark and brings it back.
+    manager.openConnectorAuthWindow('https://open.feishu.cn/verify?code=reissue', 'feishu')
+    expect(win.visible).toBe(true)
+    // And focus works the same way after another guard hide.
+    manager.setConnectorAuthCloseGuard('feishu', () => true)
+    win.emit('close', { preventDefault: () => {} })
+    win.emit('ready-to-show')
+    expect(win.visible).toBe(false)
+    expect(manager.focusConnectorAuthWindow('feishu')).toBe(true)
+    expect(win.visible).toBe(true)
+  })
+
   it('closeAllConnectorAuthWindows：遍历 destroy，被 guard 接管的窗口也直接关（退出路径）', () => {
     const { manager, win } = openAuthWindow('feishu')
     manager.openConnectorAuthWindow('https://login.dingtalk.com/device?code=x', 'dingtalk')

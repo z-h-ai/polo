@@ -2295,8 +2295,9 @@ app.on('before-quit', (event) => {
     // POO-577 复审 9: the quit-path connector stop is AWAITED — the fast
     // stop (stdin → SIGTERM → 1s → SIGKILL, no `event stop` one-shots) and
     // the temp-entry disposal finish (bounded at 3s inside) before the quit
-    // proceeds, instead of racing a dying process.
-    await connectorCancelWork
+    // proceeds, instead of racing a dying process. 二轮 4⑤: a rejection
+    // here must never break the quit chain.
+    await connectorCancelWork.catch(() => {})
 
     // POO-469: snapshot the sessions still processing at quit time — at the
     // VERY TOP of the chain, BEFORE any runtime teardown runs. Acceptance fix
