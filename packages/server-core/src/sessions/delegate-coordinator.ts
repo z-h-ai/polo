@@ -51,6 +51,7 @@ import {
   type DelegateToolResult,
   type DelegateUsage,
 } from '@polo-ai/shared/agent/delegate/contract';
+import type { PermissionMode } from '@polo-ai/shared/agent/mode-manager'
 import { resolveDelegateModel } from '@polo-ai/shared/agent/delegate/tier-resolution';
 import {
   estimateCost,
@@ -93,7 +94,9 @@ export interface DelegateDispatchContext {
   turnId: string;
   parentToolUseId: string;
   /** 套用的权限模式（只紧不松；只读白名单下仅用于代执行判定）。 */
-  permissionMode?: string;
+  permissionMode?: PermissionMode;
+  /** POO-565：会话级计划叠加开关。为真时钉档 'read'（裁判无笔）。 */
+  planMode?: boolean;
   /**
    * 审查高 10：主进程为每轮生成的批次标识（X-Polo-Delegate-Batch 的键，
    * RC-03 网关按轮汇总）。同一回合内的一批 delegate 共享一个标识；缺省
@@ -744,7 +747,14 @@ export function createDelegateCoordinator(deps: DelegateCoordinatorDeps): Delega
         ? 'read'
         : pinDelegateCapabilityToMode(
             agentDefinition ? agentDefinition.capability : normalizeDelegateCapability(input.capability),
-            ctx.permissionMode,
+            // POO-565: full gate — planMode on pins the brain to 'read'.
+            // POO-565 review P2-3: contract 文档语义——缺省照请求。ctx 未带
+            // 权限态（permissionMode 与 planMode 都缺）时传 undefined，由
+            // pinDelegateCapabilityToMode 照请求放行；只在任一存在时构造
+            // gate（permissionMode 缺而 planMode 真仍钉 read）。
+            ctx.permissionMode === undefined && ctx.planMode !== true
+              ? undefined
+              : { permissionMode: ctx.permissionMode ?? 'ask', planMode: ctx.planMode === true },
           );
       // POO-556 卡 B：生效 tier——具名引用取定义的 tier（显式不一致已在
       // 上面拒绝），否则取输入的 tier。档位解析收到的恒是生效 tier。

@@ -52,7 +52,8 @@ import {
   getSessionToolNames,
   ON_DEMAND_RESIDENT_TOOL_NAMES,
 } from '@polo-ai/session-tools-core';
-import { shouldAllowToolInMode } from '../mode-manager.ts';
+import { shouldAllowToolInMode, READ_ONLY_PROBE,
+} from '../mode-manager.ts';
 import { shouldPromptInAskMode } from '../core/pre-tool-use.ts';
 import { PermissionManager } from '../core/permission-manager.ts';
 import { getModels } from '@mariozechner/pi-ai';
@@ -948,7 +949,7 @@ describe('request-local onDemandTools + CTX-05', () => {
 describe('permission modes for mcp__session__load_tools', () => {
   it('Explore (safe) mode allows load_tools via the canonical safe-allow set', () => {
     expect(getSessionSafeAllowedIncludeLoadTools().has(LOAD_TOOLS)).toBe(true);
-    const result = shouldAllowToolInMode(LOAD_TOOLS, {}, 'safe');
+    const result = shouldAllowToolInMode(LOAD_TOOLS, {}, READ_ONLY_PROBE);
     expect(result.allowed).toBe(true);
   });
 

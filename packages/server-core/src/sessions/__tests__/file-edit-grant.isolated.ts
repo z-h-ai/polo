@@ -110,7 +110,7 @@ interface FacadeHarnessEvents {
   sidebar: Array<Record<string, unknown>>
 }
 
-function makeFacade(file: string, overrides: { projectFilesWritable?: boolean; permissionMode?: 'safe' | 'ask' | 'allow-all'; turnGeneration?: number } = {}) {
+function makeFacade(file: string, overrides: { projectFilesWritable?: boolean; permissionMode?: 'ask' | 'allow-all'; turnGeneration?: number } = {}) {
   const events: FacadeHarnessEvents = { fileEdit: [], sidebar: [] }
   // The session layer registers the grant from the send-time REALPATH — same
   // here (macOS /tmp → /private/tmp makes the resolved form the only one the
@@ -705,7 +705,7 @@ describe('<file_edit_target> reminder builder (POO-450 U6 interface C)', () => {
   });
 
   it('the plan-mode variant replaces rule 1 with the do-not-write instruction', () => {
-    const block = buildFileEditTargetReminder({ target, permissionMode: 'safe' })
+    const block = buildFileEditTargetReminder({ target, permissionMode: 'ask', planMode: true })
     expect(block).toContain('must NOT write files')
     expect(block).toContain('Do not call edit_file_at')
     expect(block).toContain('write it as text in your reply')

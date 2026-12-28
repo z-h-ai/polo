@@ -331,6 +331,26 @@ describe('gateway front-desk seam (POO-514 V7)', () => {
     expect(gateway.deliveryRoutesFor('sess-a')).toHaveLength(0)
   })
 
+  test('POO-565 U5: an UNATTENDED plan_submitted (review:"unattended") does NOT pause — the continuing turn settles its own route', async () => {
+    const deps = makeManagedDeps({
+      frontDesk: async () => ({ kind: 'replied', landedSessionId: 'sess-a' }),
+    })
+    const { gateway, adapter, handle } = await makeGateway(deps)
+    await handle(makeMsg({ messageId: 'in-1', text: '继续部署清单核对' }))
+    expect(gateway.deliveryRoutesFor('sess-a')).toHaveLength(1)
+
+    // The WeChat turn's plan submission is UNATTENDED: nobody can review, the
+    // turn is NOT paused and no approval resumes it — the model keeps going.
+    gateway.onSessionEvent(RPC_CHANNELS.sessions.EVENT, { to: 'workspace', workspaceId: WS }, { type: 'plan_submitted', sessionId: 'sess-a', review: 'unattended', message: { id: 'p1', role: 'plan', content: '# plan' } } as never)
+    // The continuing turn settles with a normal complete — the route must
+    // clear (a phantom pause would have kept it pinned past the real end).
+    gateway.onSessionEvent(RPC_CHANNELS.sessions.EVENT, { to: 'workspace', workspaceId: WS }, { type: 'text_complete', sessionId: 'sess-a', text: '没人审批，我按当前权限直接干完了。', isIntermediate: false } as never)
+    gateway.onSessionEvent(RPC_CHANNELS.sessions.EVENT, { to: 'workspace', workspaceId: WS }, { type: 'complete', sessionId: 'sess-a' } as never)
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(adapter.sends.some(s => s.text.includes('直接干完了'))).toBe(true)
+    expect(gateway.deliveryRoutesFor('sess-a')).toHaveLength(0)
+  })
+
   test('R3 顺手: an INTERRUPTED (cancelled) chat turn clears its route — later DESKTOP replies do not leak to the chat', async () => {
     const deps = makeManagedDeps({
       frontDesk: async () => ({ kind: 'replied', landedSessionId: 'sess-a' }),

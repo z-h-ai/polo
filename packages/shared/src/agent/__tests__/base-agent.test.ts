@@ -71,12 +71,12 @@ describe('BaseAgent', () => {
   describe('Permission Mode', () => {
     it('should have a permission mode', () => {
       const mode = agent.getPermissionMode();
-      expect(['safe', 'ask', 'allow-all']).toContain(mode);
+      expect(['ask', 'allow-all']).toContain(mode);
     });
 
     it('should allow setting permission mode', () => {
-      agent.setPermissionMode('safe');
-      expect(agent.getPermissionMode()).toBe('safe');
+      agent.setPermissionMode('ask');
+      expect(agent.getPermissionMode()).toBe('ask');
     });
 
     it('should notify on permission mode change', () => {
@@ -87,19 +87,9 @@ describe('BaseAgent', () => {
       expect(notifiedMode).toBe('allow-all');
     });
 
-    it('should cycle permission modes', () => {
-      const initialMode = agent.getPermissionMode();
-      const newMode = agent.cyclePermissionMode();
-      expect(newMode).not.toBe(initialMode);
-    });
-
-    it('should report safe mode correctly', () => {
-      agent.setPermissionMode('safe');
-      expect(agent.isInSafeMode()).toBe(true);
-
-      agent.setPermissionMode('ask');
-      expect(agent.isInSafeMode()).toBe(false);
-    });
+    // POO-565: cyclePermissionMode/isInSafeMode are gone — the read-only gate
+    // is the session plan-mode overlay (mode-manager level, see
+    // mode-session-state.test.ts and plan-mode-gate.test.ts).
   });
 
   describe('Workspace & Session', () => {

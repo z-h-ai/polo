@@ -199,7 +199,8 @@ describe('workspace permission-mode default migration (POO-363 规则 04, subpro
       for (const fixture of [registered, discovered, external]) {
         const migrated = readWorkspaceConfig(fixture.configPath)
         expect(migrated.defaults.permissionMode).toBe('allow-all')
-        expect(migrated.defaults.cyclablePermissionModes).toEqual(['safe', 'allow-all'])
+        // POO-565: the cycle list converges on the two base modes.
+        expect(migrated.defaults.cyclablePermissionModes).toEqual(['ask', 'allow-all'])
         // PMD-15: only the two defaults fields change — timestamps and
         // thinkingLevel stay byte-identical.
         expect(migrated.updatedAt).toBe(FIXED_UPDATED_AT)
@@ -242,7 +243,7 @@ describe('workspace permission-mode default migration (POO-363 规则 04, subpro
       // Values stay migrated, updatedAt untouched.
       const config = readWorkspaceConfig(workspace.configPath)
       expect(config.defaults.permissionMode).toBe('allow-all')
-      expect(config.defaults.cyclablePermissionModes).toEqual(['safe', 'allow-all'])
+      expect(config.defaults.cyclablePermissionModes).toEqual(['ask', 'allow-all'])
       expect(config.updatedAt).toBe(FIXED_UPDATED_AT)
 
       // Marker list does not grow on the second run.
@@ -355,7 +356,7 @@ describe('workspace permission-mode default migration (POO-363 规则 04, subpro
       // The user's 'ask' and their updatedAt survive untouched.
       const after = readWorkspaceConfig(workspace.configPath)
       expect(after.defaults.permissionMode).toBe('ask')
-      expect(after.defaults.cyclablePermissionModes).toEqual(['safe', 'allow-all'])
+      expect(after.defaults.cyclablePermissionModes).toEqual(['ask', 'allow-all'])
       expect(after.updatedAt).toBe(USER_UPDATED_AT)
     } finally {
       rmSync(configDir, { recursive: true, force: true })

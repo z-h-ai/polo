@@ -302,6 +302,13 @@ export abstract class BaseAgent implements AgentBackend {
   // ============================================================
   onPermissionRequest: PermissionCallback | null = null;
   onPlanSubmitted: PlanCallback | null = null;
+  /**
+   * POO-565 U8 (Q22): the plan-mode confirmation state machine. The POO-566
+   * "request plan mode" tool awaits the host's resolution (user action or the
+   * 60s window) through this callback; the SessionManager wires it
+   * guard-wrapped like onPlanSubmitted.
+   */
+  onPlanModeRequested: ((request: import('@polo-ai/session-tools-core').PlanModeRequestPayload) => Promise<import('@polo-ai/session-tools-core').PlanModeRequestOutcome>) | null = null;
   onAuthRequest: AuthCallback | null = null;
   /**
    * Question request callback. `generationAtRequest` is the processing
@@ -474,6 +481,18 @@ export abstract class BaseAgent implements AgentBackend {
    */
   allowChatFileSend = false;
   /**
+   * POO-566 D4: per-turn capability flag — whether this turn exposes the
+   * request_plan_mode tool. The SessionManager arms it per turn ONLY for
+   * desktop attended turns (not hidden, not mini) on a backend that can host
+   * the plan overlay (planModeSupportedForSession) — the Claude backend and
+   * every unattended entry keep the tool invisible (not registered, not
+   * registered-then-refusing). Default false (fail closed) — every consumer
+   * that does not know the flag keeps its exact previous tool set.
+   * Visibility only: the host's U8 state machine re-judges desktop
+   * eligibility and backend support per call.
+   */
+  allowPlanModeRequest = false;
+  /**
    * POO-533 (B1): the sub-activity event seam. The delegate coordinator
    * emits the brain's tool_start/tool_result events ONLY through this hook;
    * it MUST NOT call SessionManager.sendEvent directly (that pushes the
@@ -491,7 +510,7 @@ export abstract class BaseAgent implements AgentBackend {
    * session-tool execution branch stays in shared. Null = delegate not
    * available on this backend (tool should not be visible either).
    */
-  runDelegate: ((input: Record<string, unknown>, ctx: { sessionId: string; turnId: string; parentToolUseId: string; permissionMode?: string }) => Promise<import('./delegate/contract.ts').DelegateToolResult>) | null = null;
+  runDelegate: ((input: Record<string, unknown>, ctx: { sessionId: string; turnId: string; parentToolUseId: string; permissionMode?: PermissionMode; planMode?: boolean }) => Promise<import('./delegate/contract.ts').DelegateToolResult>) | null = null;
   /**
    * POO-533: the brain's tool-execution route — the session layer stamps the
    * coordinator's handleToolRequest here so a worker's
@@ -973,19 +992,6 @@ export abstract class BaseAgent implements AgentBackend {
   setPermissionMode(mode: PermissionMode): void {
     this.permissionManager.setPermissionMode(mode);
     this.onPermissionModeChange?.(mode);
-  }
-
-  cyclePermissionMode(): PermissionMode {
-    const newMode = this.permissionManager.cyclePermissionMode();
-    this.onPermissionModeChange?.(newMode);
-    return newMode;
-  }
-
-  /**
-   * Check if currently in safe mode (read-only exploration).
-   */
-  isInSafeMode(): boolean {
-    return this.permissionManager.getPermissionMode() === 'safe';
   }
 
   // ============================================================

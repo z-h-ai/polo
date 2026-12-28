@@ -13,7 +13,7 @@ import { describe, it, expect, beforeEach, beforeAll, afterAll } from 'bun:test'
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { initializeModeState, cleanupModeState } from '../../mode-manager.ts';
+import { initializeModeState, cleanupModeState, setPlanMode, } from '../../mode-manager.ts';
 import { permissionsConfigCache } from '../../permissions-config.ts';
 import { runPreToolUseChecks, type PreToolUseInput, type PermissionManagerLike, type PrerequisiteManagerLike } from '../pre-tool-use.ts';
 
@@ -42,7 +42,7 @@ function createInput(overrides?: Partial<PreToolUseInput>): PreToolUseInput {
     toolName: 'Read',
     input: { file_path: '/test/file.ts' },
     sessionId: SESSION_ID,
-    permissionMode: 'safe',
+    permissionMode: 'ask',
     workspaceRootPath: '/test/workspace',
     workspaceId: 'test-ws',
     activeSourceSlugs: [],
@@ -95,12 +95,13 @@ describe('POO-425 personal folders never card, against the real permission-mode 
   });
 
   it('safe mode + attended: a read-only Bash command on a personal folder passes the mode check and is not prompted', () => {
-    initializeModeState(SESSION_ID, 'safe');
+    initializeModeState(SESSION_ID, 'ask');
+    setPlanMode(SESSION_ID, true); // POO-565: Explore -> plan overlay
     try {
       const result = runPreToolUseChecks(createInput({
         toolName: 'Bash',
         input: { command: 'ls ~/Downloads' },
-        permissionMode: 'safe',
+        permissionMode: 'ask',
         localAccess: { allowAskingUser: true },
       }));
 
@@ -170,12 +171,13 @@ describe('POO-425 personal folders never card, against the real permission-mode 
   });
 
   it('safe mode: rm -rf of a personal folder is blocked by the MODE check, not by the guard', () => {
-    initializeModeState(SESSION_ID, 'safe');
+    initializeModeState(SESSION_ID, 'ask');
+    setPlanMode(SESSION_ID, true); // POO-565: Explore -> plan overlay
     try {
       const result = runPreToolUseChecks(createInput({
         toolName: 'Bash',
         input: { command: 'rm -rf ~/Downloads' },
-        permissionMode: 'safe',
+        permissionMode: 'ask',
         localAccess: { allowAskingUser: true },
       }));
 
@@ -186,7 +188,9 @@ describe('POO-425 personal folders never card, against the real permission-mode 
         // guard — and the catastrophic card does not appear in plan mode
         // (the mode check runs first).
         expect(result.reason).toContain('not in the read-only allowlist');
-        expect(result.reason).toContain('Effective mode: Explore');
+        // POO-565: the base mode shows in the diagnostics line; the overlay
+        // surfaces through the Plan-mode rejection copy above.
+        expect(result.reason).toContain('Effective mode: Ask to Edit');
       }
     } finally {
       cleanupModeState(SESSION_ID);

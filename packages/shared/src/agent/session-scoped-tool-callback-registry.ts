@@ -37,8 +37,18 @@ export interface SessionScopedToolCallbacks {
   /**
    * Called when a plan is submitted via SubmitPlan tool.
    * Receives the path to the plan markdown file.
+   * POO-565 U5: may return the submission outcome (sync or async) —
+   * `{kind:'unattended'}` means nobody can review plans on this session and
+   * the tool handler answers with the unattended notice (turn continues).
    */
-  onPlanSubmitted?: (planPath: string) => void;
+  onPlanSubmitted?: (planPath: string) => import('@polo-ai/session-tools-core').PlanSubmitToolOutcome | void | Promise<import('@polo-ai/session-tools-core').PlanSubmitToolOutcome | void>;
+
+  /**
+   * POO-565 U8 (Q22): the plan-mode confirmation callback — the POO-566
+   * request-plan-mode tool awaits the host's resolution (user action or the
+   * 60s window). Wired by SessionManager guard-wrapped like onPlanSubmitted.
+   */
+  onPlanModeRequested?: (request: import('@polo-ai/session-tools-core').PlanModeRequestPayload) => Promise<import('@polo-ai/session-tools-core').PlanModeRequestOutcome>;
 
   /**
    * Called when authentication is requested via OAuth/credential tools.

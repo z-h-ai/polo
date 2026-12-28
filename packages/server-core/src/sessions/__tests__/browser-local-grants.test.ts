@@ -65,9 +65,9 @@ test('unattended turn sources are refused without a pending card; desktop turns 
 
 test('the mode resolves to the managed mirror and falls back to the mode store', () => {
   // Managed mirror wins even when the store disagrees.
-  expect(resolveBrowserPermissionMode('allow-all', 's', () => 'safe')).toBe('allow-all')
+  expect(resolveBrowserPermissionMode('allow-all', 's', () => 'ask')).toBe('allow-all')
   // No mirror → mode store.
-  expect(resolveBrowserPermissionMode(undefined, 's', () => 'safe')).toBe('safe')
+  expect(resolveBrowserPermissionMode(undefined, 's', () => 'ask')).toBe('ask')
   // Store failure → undefined (fail-safe: the authorization keeps asking).
   expect(resolveBrowserPermissionMode(undefined, 's', () => { throw new Error('store unavailable') })).toBeUndefined()
 })

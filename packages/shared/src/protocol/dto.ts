@@ -85,6 +85,8 @@ export interface Session {
   isFlagged?: boolean
   /** Permission mode for this session ('safe', 'ask', 'allow-all') */
   permissionMode?: PermissionMode
+  /** POO-565: the session-level plan-mode overlay (read-only enforced when true). */
+  planMode?: boolean
   sessionStatus?: SessionStatus
   /** Labels (additive tags, many-per-session — bare IDs or "id::value" entries) */
   labels?: string[]
@@ -161,6 +163,13 @@ export interface Session {
    * without a dedicated RPC.
    */
   pendingQuestion?: QuestionRequest
+  /**
+   * POO-565 U8 (review P2-9): the persisted plan-mode confirmation record
+   * (the capsule revives after a refresh/restart). Same seam discipline as
+   * `pendingQuestion` above — POO-567's session pull renders it without a
+   * dedicated RPC.
+   */
+  pendingPlanModeRequest?: { requestId: string; reason: string; createdAt: number }
 }
 
 /**
@@ -180,6 +189,17 @@ export type CreatableSessionOrigin = Exclude<SessionOrigin, 'edit-popover'>
 export interface CreateSessionOptions {
   name?: string
   permissionMode?: PermissionMode
+  /** POO-565: initial plan-mode overlay for the new session (default: the workspace/global plan default). */
+  planMode?: boolean
+  /**
+   * POO-565 U7 (Q20): what to do when the resolved backend cannot host the
+   * plan overlay (this release limits the new chain to the Pi backend).
+   * - 'prefer' (default): demote the overlay to OFF with a warning — automated
+   *   callers (automation runs, spawn_session children) must not fail.
+   * - 'require': throw PLAN_MODE_BACKEND_UNSUPPORTED — for callers whose
+   *   default IS the plan state (CLI exec) and must not silently degrade.
+   */
+  planModePolicy?: 'prefer' | 'require'
   /**
    * Reasoning/thinking level override. When set, takes precedence over workspace
    * and global defaults. Silently ignored by the underlying SDK on non-reasoning
@@ -258,6 +278,8 @@ export interface ImportRemoteSessionTransferResult {
 
 export interface PermissionModeState {
   permissionMode: PermissionMode
+  /** POO-565: the session-level plan-mode overlay (absent on pre-U2 callers). */
+  planMode?: boolean
   previousPermissionMode?: PermissionMode
   transitionDisplay?: string
   modeVersion: number
@@ -407,7 +429,7 @@ export type SessionEvent =
   // four turn-stop markers the renderer maps to chat.turnStop.* copy.
   // POO-481: status gains 'verifying' (正在核对是否都做到了 phase).
   | { type: 'status'; sessionId: string; message: string; statusType?: 'compacting' | 'continuing' | 'verifying' }
-  | { type: 'info'; sessionId: string; message: string; statusType?: 'compaction_complete' | 'no_response' | 'turn_incomplete' | 'turn_stalled' | 'compaction_failed' | 'compaction_loop_breaker' | 'plan_no_progress' | 'plan_paused' | 'plan_completed'; level?: 'info' | 'warning' | 'error' | 'success'; timestamp?: number; planRemaining?: number; planSummary?: import('@polo-ai/core/types').PlanMessageSummary }
+  | { type: 'info'; sessionId: string; message: string; statusType?: 'compaction_complete' | 'no_response' | 'turn_incomplete' | 'turn_stalled' | 'compaction_failed' | 'compaction_loop_breaker' | 'plan_no_progress' | 'plan_paused' | 'plan_completed' | 'plan_mode_declined'; level?: 'info' | 'warning' | 'error' | 'success'; timestamp?: number; planRemaining?: number; planSummary?: import('@polo-ai/core/types').PlanMessageSummary }
   | { type: 'title_generated'; sessionId: string; title: string }
   | { type: 'title_regenerating'; sessionId: string; isRegenerating: boolean }
   | { type: 'async_operation'; sessionId: string; isOngoing: boolean }
@@ -415,7 +437,18 @@ export type SessionEvent =
   | { type: 'permission_request'; sessionId: string; request: PermissionRequest }
   | { type: 'credential_request'; sessionId: string; request: CredentialRequest }
   | { type: 'permission_mode_changed'; sessionId: string; permissionMode: PermissionMode; previousPermissionMode?: PermissionMode; transitionDisplay?: string; modeVersion?: number; changedAt?: string; changedBy?: PermissionModeState['changedBy'] }
-  | { type: 'plan_submitted'; sessionId: string; message: Message }
+  /** POO-565: the plan-mode overlay toggled (SHIFT+TAB / accept / discard / manual off). */
+  | { type: 'plan_mode_changed'; sessionId: string; planMode: boolean; changedBy?: PermissionModeState['changedBy']; changedAt?: string; modeVersion?: number }
+  /** POO-565 U7 (Q20): the plan overlay was refused because the session's backend cannot host it (this release limits the new chain to the Pi backend). */
+  | { type: 'plan_mode_unsupported'; sessionId: string; reason: 'backend_unsupported' }
+  /** POO-565 U8 (Q22): the model asked to enter plan mode — the confirmation capsule should render. */
+  | { type: 'plan_mode_request'; sessionId: string; request: { requestId: string; reason: string } }
+  /** POO-565 U8 (Q22): the confirmation settled — `timeout` keeps the record (the capsule revives after a restart). */
+  | { type: 'plan_mode_request_resolved'; sessionId: string; requestId: string; action: 'enter' | 'execute' | 'feedback' | 'timeout' }
+  /** POO-565 U4/U5: review = 'awaiting_review' (default) or 'unattended' (nobody can review). */
+  | { type: 'plan_submitted'; sessionId: string; message: Message; review?: 'awaiting_review' | 'unattended' }
+  /** POO-565 U4: the plan review reached one of the three exits. `supersededMessageId` (revise only) pins the OLD plan message so the renderer marks by id, not planPath. */
+  | { type: 'plan_review_resolved'; sessionId: string; action: 'accept' | 'revise' | 'discard'; planPath: string; feedback?: string; supersededMessageId?: string }
   | { type: 'sources_changed'; sessionId: string; enabledSourceSlugs: string[] }
   | { type: 'labels_changed'; sessionId: string; labels: string[] }
   | { type: 'connection_changed'; sessionId: string; connectionSlug: string; supportsBranching?: boolean }
@@ -576,6 +609,24 @@ export type { FileSelectionAnchor, FileSelectionReference } from '@polo-ai/core/
 export interface SendMessageOptions {
   skillSlugs?: string[]
   badges?: ContentBadge[]
+  /** POO-565 U4: marker stamped on the REVISE feedback user message linking
+   *  it to the superseded plan it revises. Internal — resolved by
+   *  resolvePlanReview, never sent by clients (DTO field is host-consumed). */
+  planReview?: { action: 'revise'; planPath: string }
+  /** POO-567 review P1-3: stamps the RESTART plan-mode continuation user
+   *  message with statusType 'plan_mode_declined' so the transcript renders
+   *  the declined trail line instead of a chat bubble. Internal — set only by
+   *  resolvePlanModeRequest, never sent by clients (host-consumed). */
+  planModeDeclined?: boolean
+  /**
+   * POO-565 U5 (D17): messaging turns only — whether the platform can render
+   * the plan approval card (Telegram/Lark true; WeChat/WhatsApp default
+   * false). Bound to the turn's processing generation; a plan submitted on a
+   * non-capable messaging turn is UNATTENDED (the turn continues and the
+   * channel gets the plain ready notice). Non-messaging sources ignore it.
+   * Host-consumed: set by the messaging gateway, not by RPC clients.
+   */
+  planReviewCapable?: boolean
   optimisticMessageId?: string
   /**
    * Where this turn was invoked from. Only `desktop` turns register the
@@ -662,6 +713,12 @@ export type SessionCommand =
    */
   | { type: 'clearActiveViewing'; sessionId: string; token: string; workspaceId: string }
   | { type: 'setPermissionMode'; mode: PermissionMode }
+  /** POO-565: toggle the session plan-mode overlay (SHIFT+TAB). */
+  | { type: 'setPlanMode'; value: boolean }
+  /** POO-565 U4: resolve the pending plan review through one of the three exits. */
+  | { type: 'resolvePlanReview'; action: 'accept' | 'revise' | 'discard'; planPath: string; feedback?: string }
+  /** POO-565 U8 (Q22): resolve the pending plan-mode confirmation (capsule click). `feedback` never rides this command — a user message IS the feedback and takes the normal send path. */
+  | { type: 'resolvePlanModeRequest'; requestId: string; action: 'enter' | 'execute' }
   | { type: 'setThinkingLevel'; level: ThinkingLevel }
   | { type: 'updateWorkingDirectory'; dir: string }
   | { type: 'setSources'; sourceSlugs: string[] }
@@ -1165,6 +1222,8 @@ export interface WorkspaceSettings {
   name?: string
   model?: string
   permissionMode?: PermissionMode
+  /** POO-565: default plan-mode overlay for new sessions of this workspace. */
+  planMode?: boolean
   cyclablePermissionModes?: PermissionMode[]
   thinkingLevel?: ThinkingLevel
   workingDirectory?: string

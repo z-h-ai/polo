@@ -17,6 +17,7 @@
 import { rememberedGrantsStore } from '@polo-ai/shared/agent/core/remembered-grants-store'
 import type { RememberedGrantScope } from '@polo-ai/shared/agent/core/remembered-grants'
 import type { FileEditOrigin } from '@polo-ai/shared/protocol'
+import type { PermissionMode } from '@polo-ai/shared/agent/mode-types'
 
 const onceGrants = new Set<string>()
 const sessionGrants = new Map<string, Set<string>>()
@@ -33,7 +34,7 @@ export interface WriteGrantQuery {
   writeScope: 'own' | 'external' | 'blocked'
   origin?: FileEditOrigin
   /** `ask` → assistant writes need a grant; other modes exempt them. */
-  sessionPermissionMode?: 'safe' | 'ask' | 'allow-all'
+  sessionPermissionMode?: PermissionMode
   sessionId?: string
   workspaceId?: string
 }

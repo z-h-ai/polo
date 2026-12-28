@@ -102,6 +102,8 @@ export function buildViewContext(meta: {
   preview?: string;
   sessionStatus?: string;
   permissionMode?: string;
+  /** POO-565: the plan-mode overlay participates in view expressions. */
+  planMode?: boolean;
   model?: string;
   lastMessageRole?: string;
   lastMessageAt?: number;
@@ -126,6 +128,7 @@ export function buildViewContext(meta: {
     sessionStatus: meta.sessionStatus ?? '',
     todoState: meta.sessionStatus ?? '',  // Deprecated alias — existing expressions using todoState still work
     permissionMode: meta.permissionMode ?? '',
+    planMode: meta.planMode === true,
     model: meta.model ?? '',
     lastMessageRole: meta.lastMessageRole ?? '',
 

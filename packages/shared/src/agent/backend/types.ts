@@ -117,10 +117,32 @@ export type PermissionCallback = (request: {
 }) => void;
 
 /**
- * Plan submission callback signature.
- * Called when agent submits a plan for user review.
+ * Outcome of a plan submission (POO-565). The host tells the SubmitPlan tool
+ * handler whether anyone can review the plan:
+ * - `awaiting_review`: the plan was surfaced to a reviewer; the turn stops and
+ *   waits for the accept/revise/discard decision.
+ * - `unattended`: nobody on this session can review or approve plans — the
+ *   handler returns the unattended notice as the tool result and the turn
+ *   CONTINUES within the current permission settings.
  */
-export type PlanCallback = (planPath: string) => void;
+export type PlanSubmitOutcome = { kind: 'awaiting_review' } | { kind: 'unattended' };
+
+/**
+ * Plan submission callback signature.
+ * Called when agent submits a plan for user review. May return a
+ * {@link PlanSubmitOutcome} (sync or async); `void` = `awaiting_review`.
+ */
+export type PlanCallback = (planPath: string) => Promise<PlanSubmitOutcome | void> | PlanSubmitOutcome | void;
+
+/**
+ * POO-565 U8 (Q22): plan-mode confirmation state machine outcome — canonical
+ * definition lives in @polo-ai/session-tools-core (the POO-566 tool and the
+ * host callback both speak it); re-exported here for the agent surface.
+ */
+export type {
+  PlanModeRequestPayload,
+  PlanModeRequestOutcome,
+} from '@polo-ai/session-tools-core';
 
 /**
  * Auth request callback signature.
@@ -751,9 +773,6 @@ export interface AgentBackend {
    */
   setSessionTurnGeneration(generation: number): void;
 
-  /** Cycle to next permission mode */
-  cyclePermissionMode(): PermissionMode;
-
   // ============================================================
   // State
   // ============================================================
@@ -880,6 +899,15 @@ export interface AgentBackend {
   /** Called when agent submits a plan */
   onPlanSubmitted: PlanCallback | null;
 
+  /**
+   * POO-565 U8 (Q22): the plan-mode confirmation state machine callback —
+   * set by the facade after construction; the POO-566 tool reaches it through
+   * the session callback registry forwarding.
+   */
+  onPlanModeRequested:
+    | ((request: import('@polo-ai/session-tools-core').PlanModeRequestPayload) => Promise<import('@polo-ai/session-tools-core').PlanModeRequestOutcome>)
+    | null;
+
   /** Called when a source requires authentication */
   onAuthRequest: AuthCallback | null;
 
@@ -975,6 +1003,16 @@ export interface AgentBackend {
   allowChatFileSend?: boolean;
 
   /**
+   * POO-566 D4: per-turn capability flag — whether request_plan_mode is
+   * visible. Set by the session layer before each turn ONLY for desktop
+   * attended turns (not hidden, not mini) on a backend that can host the
+   * plan overlay (planModeSupportedForSession) — the Claude backend and
+   * every unattended entry keep the tool invisible. Both backends forward
+   * it into their toolset builder (drift-detected on Pi).
+   */
+  allowPlanModeRequest?: boolean;
+
+  /**
    * POO-533 (B1): the delegate sub-activity seam — brain tool events enter
    * the agent event queue (processEvent persists them). Null = not wired.
    */
@@ -985,7 +1023,7 @@ export interface AgentBackend {
    * coordinator's dispatch here when the turn arms the tool. Null = delegate
    * not available on this backend.
    */
-  runDelegate?: ((input: Record<string, unknown>, ctx: { sessionId: string; turnId: string; parentToolUseId: string; permissionMode?: string }) => Promise<import('../delegate/contract').DelegateToolResult>) | null;
+  runDelegate?: ((input: Record<string, unknown>, ctx: { sessionId: string; turnId: string; parentToolUseId: string; permissionMode?: PermissionMode; planMode?: boolean }) => Promise<import('../delegate/contract').DelegateToolResult>) | null;
 
   /**
    * POO-533: the brain's tool-execution route — the session layer stamps the

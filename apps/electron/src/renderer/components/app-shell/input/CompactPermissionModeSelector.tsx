@@ -12,9 +12,9 @@ import {
 import { cn } from '@/lib/utils'
 import {
   PERMISSION_MODE_CONFIG,
-  PERMISSION_MODE_ORDER,
   type PermissionMode,
 } from '@polo-ai/shared/agent/modes'
+import { ListTodo } from 'lucide-react'
 
 // ============================================================================
 // Mode Icon (same SVG pattern as ActiveOptionBadges.PermissionModeIcon)
@@ -41,11 +41,10 @@ function ModeIcon({ mode, className }: { mode: PermissionMode; className?: strin
 // Trigger chip styling per mode (matches desktop PermissionModeDropdown)
 // ============================================================================
 
-const MODE_STYLES: Record<PermissionMode, { className: string; textClassName: string; shadowVar: string }> = {
-  safe: {
+const MODE_STYLES: Record<'plan' | PermissionMode, { className: string; textClassName: string; shadowVar: string }> = {
+  plan: {
+    // POO-567 (Q2-B): the plan face is the quiet gray — no green, no dot.
     className: 'bg-foreground/5 text-foreground/60',
-    // D3 复审小尾巴：文字色显式化（与原继承值一致，行为不变）；ask 的文字
-    // 走 text-info-text，className 里的裸色留给 pill 内图标。
     textClassName: 'text-foreground/60',
     shadowVar: 'var(--foreground-rgb)',
   },
@@ -71,7 +70,6 @@ const MODE_STYLES: Record<PermissionMode, { className: string; textClassName: st
  * this drawer renders is localized.
  */
 const MODE_I18N_KEYS: Record<PermissionMode, { name: string; short: string; fullDesc: string }> = {
-  'safe': { name: 'mode.explore', short: 'mode.exploreShort', fullDesc: 'mode.exploreFullDesc' },
   'ask': { name: 'mode.askToEdit', short: 'mode.askToEditShort', fullDesc: 'mode.askFullDesc' },
   'allow-all': { name: 'mode.execute', short: 'mode.executeShort', fullDesc: 'mode.executeFullDesc' },
 }
@@ -79,29 +77,53 @@ const MODE_I18N_KEYS: Record<PermissionMode, { name: string; short: string; full
 interface CompactPermissionModeSelectorProps {
   permissionMode: PermissionMode
   onPermissionModeChange?: (mode: PermissionMode) => void
+  /** POO-565/POO-567: the session plan overlay — the chip's gray 计划 face. */
+  planMode?: boolean
+  onPlanModeChange?: (value: boolean) => void
 }
 
 export function CompactPermissionModeSelector({
   permissionMode,
   onPermissionModeChange,
+  planMode = false,
+  onPlanModeChange,
 }: CompactPermissionModeSelectorProps) {
   const [open, setOpen] = React.useState(false)
   // Optimistic local state — updates immediately, syncs with prop
   const [optimisticMode, setOptimisticMode] = React.useState(permissionMode)
+  const [optimisticPlan, setOptimisticPlan] = React.useState(planMode)
 
   React.useEffect(() => {
     setOptimisticMode(permissionMode)
   }, [permissionMode])
+  React.useEffect(() => {
+    setOptimisticPlan(planMode === true)
+  }, [planMode])
 
   const handleSelect = React.useCallback((mode: PermissionMode) => {
     setOptimisticMode(mode)
+    // Single-chip semantics (PlanModeChip): a base-mode pick closes the
+    // overlay — the chip shows ONE state.
+    if (optimisticPlan) {
+      setOptimisticPlan(false)
+      onPlanModeChange?.(false)
+    }
     onPermissionModeChange?.(mode)
     setOpen(false)
-  }, [onPermissionModeChange])
+  }, [onPermissionModeChange, onPlanModeChange, optimisticPlan])
 
-  const config = PERMISSION_MODE_CONFIG[optimisticMode]
-  const style = MODE_STYLES[optimisticMode]
-  const modeKeys = MODE_I18N_KEYS[optimisticMode]
+  const handlePlanToggle = React.useCallback(() => {
+    setOptimisticPlan(current => !current)
+    onPlanModeChange?.(!optimisticPlan)
+    setOpen(false)
+  }, [onPlanModeChange, optimisticPlan])
+
+  const state = optimisticPlan ? 'plan' as const : optimisticMode
+  const config = optimisticPlan ? undefined : PERMISSION_MODE_CONFIG[optimisticMode]
+  const style = MODE_STYLES[state]
+  const modeKeys = optimisticPlan
+    ? undefined
+    : MODE_I18N_KEYS[optimisticMode]
   const { t } = useTranslation()
 
   return (
@@ -109,15 +131,21 @@ export function CompactPermissionModeSelector({
       <DrawerTrigger asChild>
         <button
           type="button"
-          aria-label={`${t('editPopover.label.permissionSettings')}: ${t(modeKeys.name, config.displayName)}`}
+          aria-label={`${t('editPopover.label.permissionSettings')}: ${optimisticPlan ? t('mode.planDisplayName') : t(modeKeys!.name, config!.displayName)}`}
           className={cn(
             "h-7 pl-2 pr-2.5 text-xs font-medium rounded-md flex items-center gap-1.5 shadow-tinted outline-none select-none shrink-0",
             style.className,
           )}
           style={{ '--shadow-color': style.shadowVar } as React.CSSProperties}
         >
-          <ModeIcon mode={optimisticMode} className="h-3.5 w-3.5" />
-          <span className={style.textClassName}>{t(modeKeys.short, config.shortName)}</span>
+          {optimisticPlan ? (
+            <ListTodo className="h-3.5 w-3.5" />
+          ) : (
+            <ModeIcon mode={optimisticMode} className="h-3.5 w-3.5" />
+          )}
+          <span className={style.textClassName}>
+            {optimisticPlan ? t('mode.planDisplayName') : t(modeKeys!.short, config!.shortName)}
+          </span>
         </button>
       </DrawerTrigger>
 
@@ -127,10 +155,36 @@ export function CompactPermissionModeSelector({
         </DrawerHeader>
 
         <div className="px-4 pb-6 flex flex-col gap-1">
-          {PERMISSION_MODE_ORDER.map((mode) => {
+          {/* POO-567 (Q1-A): the plan overlay row leads the drawer — the
+              toggle with its explanation, then the two base modes. */}
+          <DrawerClose asChild>
+            <button
+              type="button"
+              className={cn(
+                "flex items-center gap-3 w-full px-3 py-3 rounded-lg text-left transition-colors",
+                optimisticPlan ? "bg-foreground/5" : "hover:bg-foreground/5",
+              )}
+              onClick={handlePlanToggle}
+            >
+              <span className={cn("shrink-0", optimisticPlan ? "text-foreground/60" : "text-muted-foreground")}>
+                <ListTodo className="h-5 w-5" />
+              </span>
+              <div className="flex-1 min-w-0">
+                <div className="text-sm font-medium">{t('mode.planDisplayName')}</div>
+                <div className="text-xs text-muted-foreground">{t('settings.workspace.planModeRowDesc')}</div>
+              </div>
+              {optimisticPlan && (
+                <Check className="h-4 w-4 shrink-0 text-foreground/60" />
+              )}
+            </button>
+          </DrawerClose>
+
+          <div className="mx-2 my-0.5 border-t border-border/50" role="separator" />
+
+          {(Object.keys(PERMISSION_MODE_CONFIG) as PermissionMode[]).map((mode) => {
             const modeConfig = PERMISSION_MODE_CONFIG[mode]
             const modeKeys = MODE_I18N_KEYS[mode]
-            const isSelected = mode === optimisticMode
+            const isSelected = !optimisticPlan && mode === optimisticMode
             return (
               <DrawerClose asChild key={mode}>
                 <button

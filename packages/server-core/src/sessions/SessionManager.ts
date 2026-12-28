@@ -15,6 +15,7 @@ import { DELEGATE_RETURN_SUMMARY_CHARS, DELEGATE_TASK_SUMMARY_CHARS, recordDeleg
 import type { ResolvedDelegatePolicy } from '../../../shared/src/admin/delegate-policy'
 import { delegatePolicyMatches, getAdminDelegatePolicy } from '@polo-ai/shared/config'
 import { createDelegateCoordinator, type DelegateCoordinator } from './delegate-coordinator'
+import { handlePlanSubmitted, resolvePlanReview as resolvePlanReviewTransition, type PlanReviewAction } from './plan-review'
 // POO-560 脑库卡 E：主进程接线（活的读 resolver / 结算观察 / 每回合目录）。
 import { buildSubAgentCatalogForTurn, createBrainLibraryAgentsResolver, observeDelegateSettlement } from './brain-library-service'
 // POO-534 出场② 的编排（pre-deliver-check.ts）。
@@ -42,7 +43,7 @@ import { RemoteBrowserPaneManager } from './RemoteBrowserPaneManager'
 import { createBrowserWindowLifecycleFns } from './browser-window-lifecycle'
 // POO-378 U6: session-scoped "always allow" grants + the pure wiring helpers
 // (settled-reason notice, unattended guard, permission-mode resolution).
-import { BrowserAuthorizationGrants, BrowserLocalSessionGrants, createLocalSiteForeverGrantHost, createWebsiteGrantHints, requiresInteractiveConfirmation, resolveBrowserPermissionMode, settleReasonNoticeKey } from './browser-local-grants'
+import { BrowserAuthorizationGrants, BrowserLocalSessionGrants, createLocalSiteForeverGrantHost, createWebsiteGrantHints, requiresInteractiveConfirmation, resolveBrowserPermissionMode, resolveBrowserPlanMode, settleReasonNoticeKey } from './browser-local-grants'
 // POO-472: the persistent FOREVER level of the remembered website grants
 // (「始终允许」) — the same store the project/workspace settings use.
 import { rememberedGrantsStore } from '@polo-ai/shared/agent/core/remembered-grants-store'
@@ -155,7 +156,8 @@ import { existsSync, realpathSync, unlinkSync } from 'fs'
 import { appendFile, chmod, mkdir, open, readFile, realpath, rename, stat as fsStat, unlink, writeFile } from 'fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { type AgentEvent, setPermissionMode, hydratePreviousPermissionMode, getPermissionModeDiagnostics, cleanupModeState, type PermissionMode, unregisterSessionScopedToolCallbacks, registerSessionScopedToolCallbacks, installSessionScopedToolCallbackGuard, mergeSessionScopedToolCallbacks, type SessionScopedToolCallbacks, AbortReason, type AuthRequest, type AuthResult, type CredentialAuthRequest, createBrowserFastDecider, type BrowserPaneFns, generateConversationSummary, type SpawnSessionRequest, type SpawnSessionResult, BILLING_ERROR_HTTP_STATUS } from '@polo-ai/shared/agent'
-import { getPermissionMode } from '@polo-ai/shared/agent/mode-manager'
+import { getPermissionMode, getPlanMode, setPlanMode, restorePermissionState } from '@polo-ai/shared/agent/mode-manager'
+import { decodePermissionState } from '@polo-ai/shared/sessions/permission-state-codec'
 // POO-438: warm assistant subprocess pool — the prewarm spec builder mirrors
 // PiAgent.spawnSubprocess's env construction; the pool itself is in shared.
 import { buildPiSubprocessEnvironment } from '@polo-ai/shared/agent/pi-agent'
@@ -174,6 +176,7 @@ import {
   createBackendFromResolvedContext,
   cleanupSourceRuntimeArtifacts,
   providerTypeToAgentProvider,
+  connectionUsesClaudeBackend,
   resolveBackendRuntimePaths,
   type AgentBackend,
   type BackendHostRuntimeContext,
@@ -615,6 +618,7 @@ import { GOAL_UPDATE_TOOL_NAME, parseGoalUpdateReportPayload, type GoalUpdateRep
 // session-side callback answers in this vocabulary; the registry leg
 // forwards the same type through IMessagingGatewayRegistry).
 import type { ChatFileSendResult } from '@polo-ai/session-tools-core'
+import type { PlanModeRequestOutcome, PlanModeRequestPayload } from '@polo-ai/session-tools-core'
 import type { GoalProjection, GoalRecord } from '@polo-ai/shared/protocol'
 import { isGoalRunning, isGoalTerminal } from '@polo-ai/shared/protocol'
 
@@ -1404,6 +1408,12 @@ interface ManagedSession {
   permissionMode?: PermissionMode
   /** Previous permission mode (preserved across restarts for session_state modeTransition context) */
   previousPermissionMode?: PermissionMode
+  /** POO-565: session-level plan-mode overlay (read-only enforced when true) */
+  planMode?: boolean
+  /** POO-565 U4: a submitted plan awaiting review (persisted on the header). */
+  pendingPlanReview?: { planPath: string; planMessageId: string; submittedAt: number }
+  /** POO-565 U8 (Q22): a plan-mode confirmation request awaiting the user's capsule action (persisted on the header; the timeout branch keeps it). */
+  pendingPlanModeRequest?: { requestId: string; reason: string; createdAt: number }
   /** Centralized MCP client pool for this session's source connections */
   mcpPool?: McpClientPool
   /** HTTP MCP server exposing pool tools to external SDK subprocesses */
@@ -1620,6 +1630,13 @@ interface ManagedSession {
    * last-send session field.
    */
    activeTurnSource?: InvocationSource
+  /**
+   * POO-565 U5 (D17): the CURRENT turn's messaging plan-review capability —
+   * SendMessageOptions.planReviewCapable bound to the same processing
+   * generation as activeTurnSource (Telegram/Lark true, WeChat etc. false).
+   * Only consulted when the active turn's source is 'messaging'.
+   */
+   activeTurnPlanReviewCapable?: boolean
   /**
    * Question-lifecycle TOMBSTONE. Set AFTER a
    * durable stop/archive clear of the pending question; cleared when a NEW
@@ -2044,6 +2061,219 @@ export function computeRequestUserInputEligibility(
 }
 
 /**
+ * POO-565 U5 (D17): per-turn eligibility for the plan review handoff — can
+ * anyone on THIS turn review and approve a submitted plan?
+ * - Desktop interactive turns (not hidden, not mini): yes.
+ * - Messaging turns: only when the platform can render the approval card
+ *   (SendMessageOptions.planReviewCapable — Telegram/Lark true). WeChat and
+ *   friends stay unattended: they still get the plain ready notice (D17),
+ *   but no turn pause and no Goal review marker.
+ * - automation / headless / internal (spawn_session children ride
+ *   'internal'): no — fail closed like the other eligibility matrices.
+ */
+export function computePlanReviewEligibility(
+  invocationSource: InvocationSource | undefined,
+  hidden: boolean | undefined,
+  isMini: boolean | undefined,
+  messagingReviewCapable: boolean | undefined,
+): boolean {
+  if (invocationSource === 'desktop') return !hidden && !isMini
+  if (invocationSource === 'messaging') return messagingReviewCapable === true
+  return false
+}
+
+/**
+ * POO-566 D4: per-turn eligibility for the request_plan_mode tool — the
+ * desktop-only matrix of the U8 confirmation host (review P2-2: desktop ×
+ * not hidden × not mini). Deliberately NOT computePlanReviewEligibility: a
+ * review-capable Telegram/Lark turn can render the plan APPROVAL card but
+ * has NO plan-mode capsule renderer, so a request there could only sit out
+ * the wait window and end in the timeout interrupt — the tool is not
+ * registered on those turns at all (not registered, not
+ * registered-then-refusing). MUST stay aligned with the U8 host gate inside
+ * {@link SessionManager.handlePlanModeRequested} — that callback re-judges
+ * the same matrix (plus the U7 backend gate) as the per-call authority; this
+ * function is only tool VISIBILITY.
+ */
+export function computePlanModeRequestEligibility(
+  invocationSource: InvocationSource | undefined,
+  hidden: boolean | undefined,
+  isMini: boolean | undefined,
+): boolean {
+  if (invocationSource !== 'desktop') return false
+  return !hidden && !isMini
+}
+
+/**
+ * POO-566 D4: the per-turn request_plan_mode visibility verdict — the U7
+ * backend gate (a Claude-backend session never sees the tool) AND the U8
+ * desktop-only matrix.
+ */
+export function computeAllowPlanModeRequestEligibility(params: {
+  invocationSource: InvocationSource | undefined
+  hidden: boolean | undefined
+  isMini: boolean | undefined
+  planBackendSupported: boolean
+}): boolean {
+  if (!params.planBackendSupported) return false
+  return computePlanModeRequestEligibility(params.invocationSource, params.hidden, params.isMini)
+}
+
+// ============================================================
+// POO-565 U6 (D19): the child-session permission clamp
+// ============================================================
+
+/** Verdict of {@link clampChildPermissionGate}. */
+export type ClampedChildPermissionGate =
+  | { verdict: 'ok'; permissionMode: PermissionMode; planMode: boolean }
+  | { verdict: 'rejected-loosening' }
+
+/**
+ * POO-565 U6 (D19): clamp a spawn_session child's permission gate against its
+ * parent. ONLY a plan-ON parent clamps — a plan-off parent spawns exactly like
+ * before (explicit request, else inherit the parent's base mode, no overlay).
+ *
+ * With the parent plan ON the child is forced read-only:
+ * - `planMode: true` unconditionally (the overlay cannot be escaped by
+ *   spawning — grandchildren re-clamp against their own gate, layer by layer);
+ * - an explicitly LOOSER mode than the parent's (parent `ask`, child asked for
+ *   `allow-all`) rejects the WHOLE dispatch — the agent may not lift its own
+ *   permissions through a child;
+ * - equal or tighter → adopted;
+ * - unspecified → inherit the parent's base mode.
+ */
+export function clampChildPermissionGate(params: {
+  requested?: PermissionMode
+  parentPlanMode: boolean
+  parentPermissionMode: PermissionMode
+}): ClampedChildPermissionGate {
+  const { requested, parentPlanMode, parentPermissionMode } = params
+  if (!parentPlanMode) {
+    // Plan OFF: today's behavior verbatim — explicit request wins, else the
+    // parent's mode; no overlay.
+    return { verdict: 'ok', permissionMode: requested ?? parentPermissionMode, planMode: false }
+  }
+  // Plan ON: the child can never be looser than the parent. With the runtime
+  // modes narrowed to ask | allow-all, the only loosening direction is
+  // parent ask → requested allow-all.
+  if (requested === 'allow-all' && parentPermissionMode === 'ask') {
+    return { verdict: 'rejected-loosening' }
+  }
+  return { verdict: 'ok', permissionMode: requested ?? parentPermissionMode, planMode: true }
+}
+
+// ============================================================
+// POO-565 U7 (Q20): the Claude-backend plan-mode gate
+// ============================================================
+
+/** Coded error thrown by createSession under `planModePolicy: 'require'`. */
+export const PLAN_MODE_BACKEND_UNSUPPORTED = 'PLAN_MODE_BACKEND_UNSUPPORTED'
+
+/**
+ * POO-565 review P1-2: the model-facing spawn_session failure when the
+ * requested child connection cannot host the plan overlay — the forced
+ * read-only clamp would be silently lost, so the whole dispatch is refused.
+ * English protocol text (never i18n), same discipline as
+ * UNATTENDED_PLAN_RESULT.
+ */
+export const SPAWN_PLAN_MODE_UNSUPPORTED_MESSAGE =
+  'SPAWN_PLAN_MODE_UNSUPPORTED: the requested connection does not support plan mode, so the child session could not keep its forced read-only state — the spawn was rejected. Retry with a managed (Pi) connection, or ask the user to leave plan mode first.'
+
+/**
+ * Minimal session slice the U7 backend gate needs (structural — also used by
+ * {@link planModeSupportedForSession}).
+ */
+interface PlanBackendSessionSlice {
+  llmConnection?: string
+  workspace: { rootPath: string }
+}
+
+/**
+ * Resolve the connection a session's agent will actually run on (session
+ * connection → workspace default → global default), mirroring the backend
+ * resolution chain.
+ */
+function resolveSessionPlanBackendConnection(managed: PlanBackendSessionSlice): LlmConnection | null {
+  const wsDefault = loadWorkspaceConfig(managed.workspace.rootPath)?.defaults?.defaultLlmConnection
+  return resolveSessionConnection(managed.llmConnection, wsDefault)
+}
+
+/**
+ * POO-565 U7 (Q20): whether the session's backend cannot host the plan-mode
+ * overlay this release (the new chain is Pi-only; the Claude backend —
+ * user-owned Anthropic key — gets the explicit "unsupported" notice, never a
+ * half-supported overlay).
+ */
+function sessionPlanModeBackendUnsupported(managed: PlanBackendSessionSlice): boolean {
+  return connectionUsesClaudeBackend(resolveSessionPlanBackendConnection(managed) ?? undefined)
+}
+
+/**
+ * POO-565 U7: the POO-566 seam — whether THIS session may host the plan
+ * overlay. POO-566 uses it to decide whether to register the
+ * "request plan mode" tool; this card registers nothing.
+ */
+export function planModeSupportedForSession(managed: PlanBackendSessionSlice): boolean {
+  return !sessionPlanModeBackendUnsupported(managed)
+}
+
+/**
+ * POO-565 U7 — ADJUDICATION A, activated at the SessionManager restore seam.
+ *
+ * The jsonl header decode (normalizeHeaderPermissionModes) runs BEFORE any
+ * connection resolution — the header only carries the connection SLUG and the
+ * shared jsonl layer must not load the config store — so decode cannot pass
+ * `claudeLegacySafeMeansPlanOff` itself. This is the decode-later correction
+ * path instead. Review P2-4 (completeness of adjudication A / Plan §6「Claude
+ * 会话开关恒 false」): ANY plan-ON in-memory gate on a Claude-backend session
+ * demotes to plan OFF —
+ * - `{ask, ON}` can only have come from a stored legacy `'safe'`/`'explore'`
+ *   (encode never writes ask+ON; decode maps a stored `'ask'` to `{ask, OFF}`);
+ * - `{allow-all, ON}` is the new-format spelling, but a Claude session can
+ *   never legitimately hold it (the U7 gate refuses the overlay at
+ *   setSessionPlanMode/createSession/setSessionConnection) — a header that
+ *   carries it anyway is exactly the state adjudication A exists to catch,
+ *   and it demotes the same way (base mode preserved).
+ *
+ * The disk header is NOT rewritten (D8) — the demoted in-memory state is
+ * re-encoded on the session's next natural persist.
+ */
+export function applyClaudeLegacySafeAdjudication(managed: PlanBackendSessionSlice & { permissionMode?: PermissionMode; planMode?: boolean; id: string }): void {
+  if (managed.planMode !== true) return
+  if (!connectionUsesClaudeBackend(resolveSessionPlanBackendConnection(managed) ?? undefined)) return
+  managed.planMode = false
+  sessionLog.info('[poo565-u7] adjudication A: a plan-ON state on a Claude-backend session loads as plan OFF (no half support; base mode untouched)', {
+    sessionId: managed.id,
+    permissionMode: managed.permissionMode,
+  })
+}
+
+// ============================================================
+// POO-565 U8 (Q22): the plan-mode confirmation state machine (host side)
+// ============================================================
+
+/**
+ * The user-response wait window for a plan-mode request (Q22 branch ④):
+ * no action within the window interrupts the turn for the handoff and the
+ * persisted record revives the capsule after a restart.
+ */
+export const PLAN_MODE_REQUEST_WAIT_MS = 60_000
+
+/**
+ * The session slice the plan-mode request state machine touches. (Review
+ * P2-2: deliberately NO `activeTurnPlanReviewCapable` — the machine is
+ * desktop-only, the messaging capability marker plays no part in it.)
+ */
+export interface PlanModeRequestSessionSlice {
+  id: string
+  workspace: { id?: string }
+  activeTurnSource?: InvocationSource
+  hidden?: boolean
+  systemPromptPreset?: string
+  pendingPlanModeRequest?: { requestId: string; reason: string; createdAt: number }
+}
+
+/**
  * POO-365 (rule 11): per-turn eligibility for the local folder confirm card.
  * The same desktop/hidden/mini matrix as request_user_input MINUS the
  * edit-popover exception — an edit-popover mini session is unattended (the
@@ -2184,13 +2414,15 @@ export function computeFileEditAtEligibility(params: {
   isMini: boolean | undefined
   origin: import('@polo-ai/shared/protocol').SessionOrigin | undefined
   permissionMode: PermissionMode
+  /** POO-565: the session plan overlay — read-only enforced turns skip the file-edit machinery. */
+  planMode: boolean
   /** The send carries `SendMessageOptions.fileEdit` (the named file). */
   turnCarriesFileEditTarget: boolean
   /** THIS turn's project write-probe verdict (probe failure reads writable). */
   projectFilesWritable: boolean
 }): boolean {
   if (!computeRequestUserInputEligibility(params.invocationSource, params.hidden, params.isMini, params.origin)) return false
-  if (params.permissionMode === 'safe') return false
+  if (params.planMode) return false
   if (params.permissionMode === 'ask' && !params.turnCarriesFileEditTarget) return false
   if (!params.projectFilesWritable) return false
   return true
@@ -3071,30 +3303,62 @@ export class SessionManager implements ISessionManager {
     if (!this.managedTrustedScope(managed)) throw new Error('SESSION_OUT_OF_TRUSTED_SCOPE')
     sessionLog.info(`Spawn session request from session ${managed.id}:`, request.name || '(unnamed)')
 
-    const session = await this.createSession(managed.workspace.id, {
-      name: request.name,
-      llmConnection: request.llmConnection ?? managed.llmConnection,
-      model: request.model ?? managed.model,
-      enabledSourceSlugs: request.enabledSourceSlugs ?? managed.enabledSourceSlugs,
-      permissionMode: request.permissionMode ?? managed.permissionMode,
-      // POO-435: the child's CALLER level is the explicit request level, or
-      // the parent's caller override — never the parent's effective level,
-      // which may be a policy-derived value the child must re-resolve itself.
-      thinkingLevel: request.thinkingLevel ?? managed.thinkingLevelOverride,
-      labels: request.labels ?? managed.labels,
-      workingDirectory: request.workingDirectory,
-      hidden: managed.hidden,
-      // POO-205 C6: a spawned child lives in its parent's project — same
-      // binding, same context, same project store (the shared creation gate
-      // then re-validates; an enterprise parent without a binding fails with
-      // the coded readable reason).
-      projectId: managed.projectId,
-      projectContext: managed.projectContext,
-      // Spawned sessions NEVER inherit the Edit Popover grant — the
-      // origin is scoped to the exact popover session that earned it
-      // (fail closed).
-      origin: managed.origin === 'edit-popover' ? undefined : managed.origin,
+    // POO-565 U6 (D19): clamp the child's permission gate against the parent.
+    // A plan-ON parent forces the child read-only and rejects an explicitly
+    // looser mode; a plan-off parent spawns exactly like before.
+    const childClamp = clampChildPermissionGate({
+      requested: request.permissionMode,
+      parentPlanMode: managed.planMode === true,
+      parentPermissionMode: managed.permissionMode ?? 'ask',
     })
+    if (childClamp.verdict === 'rejected-loosening') {
+      sessionLog.warn(`Spawn session rejected for session ${managed.id}: the requested permission mode loosens a plan-readonly parent`)
+      throw new Error('SPAWN_PERMISSION_LOOSENING_REJECTED')
+    }
+
+    // POO-565 review P1-2: a plan-ON parent keeps its child read-only through
+    // the overlay — the child's create must REQUIRE the overlay instead of
+    // silently demoting it ('prefer'): a Claude-backend child would otherwise
+    // come up {allow-all, plan OFF} — writable, defeating the D19 clamp the
+    // model cannot be trusted around. The refusal surfaces as a descriptive
+    // dispatch failure to the model.
+    let session: import('@polo-ai/shared/protocol').Session
+    try {
+      session = await this.createSession(managed.workspace.id, {
+        name: request.name,
+        llmConnection: request.llmConnection ?? managed.llmConnection,
+        model: request.model ?? managed.model,
+        enabledSourceSlugs: request.enabledSourceSlugs ?? managed.enabledSourceSlugs,
+        permissionMode: childClamp.permissionMode,
+        planMode: childClamp.planMode,
+        ...(childClamp.planMode ? { planModePolicy: 'require' as const } : {}),
+        // POO-435: the child's CALLER level is the explicit request level, or
+        // the parent's caller override — never the parent's effective level,
+        // which may be a policy-derived value the child must re-resolve itself.
+        thinkingLevel: request.thinkingLevel ?? managed.thinkingLevelOverride,
+        labels: request.labels ?? managed.labels,
+        workingDirectory: request.workingDirectory,
+        hidden: managed.hidden,
+        // POO-205 C6: a spawned child lives in its parent's project — same
+        // binding, same context, same project store (the shared creation gate
+        // then re-validates; an enterprise parent without a binding fails with
+        // the coded readable reason).
+        projectId: managed.projectId,
+        projectContext: managed.projectContext,
+        // Spawned sessions NEVER inherit the Edit Popover grant — the
+        // origin is scoped to the exact popover session that earned it
+        // (fail closed).
+        origin: managed.origin === 'edit-popover' ? undefined : managed.origin,
+      })
+    } catch (error) {
+      // POO-565 review P1-2: the raw coded error explains nothing to the
+      // model — map it to a descriptive dispatch failure (English protocol
+      // text, never i18n).
+      if (error instanceof Error && error.message === PLAN_MODE_BACKEND_UNSUPPORTED) {
+        throw new Error(SPAWN_PLAN_MODE_UNSUPPORTED_MESSAGE)
+      }
+      throw error
+    }
 
     // POO-503 (审查 H1): a conversation spawned from an automation-initiated
     // conversation is ITSELF automation-initiated — the product decision.
@@ -5833,6 +6097,7 @@ export class SessionManager implements ISessionManager {
             sessionDir: this.sessionDirFor(managed),
             ...(managed.workingDirectory ? { workingDirectory: managed.workingDirectory } : {}),
             sessionPermissionMode: managed.permissionMode ?? 'allow-all',
+            sessionPlanMode: managed.planMode === true,
             sessionId: managed.id,
             ...(projectLocalDir !== undefined ? { projectLocalDir } : {}),
           },
@@ -6944,12 +7209,32 @@ export class SessionManager implements ISessionManager {
     // This keeps diagnostics/effective mode aligned with persisted session metadata.
     // POO-363 规则 05: no stored mode → restore chain (workspace default →
     // global default) instead of a hardcoded mode.
-    setPermissionMode(meta.id, managed.permissionMode ?? this.resolveRestorePermissionMode(workspace.rootPath), { changedBy: 'restore' })
-    if (managed.previousPermissionMode) {
-      hydratePreviousPermissionMode(meta.id, managed.previousPermissionMode)
-    }
+    // POO-565: one restorePermissionState call restores base mode + plan
+    // overlay + transition context together.
+    // POO-565 U7: adjudication A first — a stored legacy 'safe' on a
+    // Claude-backend session loads as ask + plan OFF.
+    applyClaudeLegacySafeAdjudication(managed)
+    restorePermissionState(meta.id, {
+      permissionMode: managed.permissionMode ?? this.resolveRestorePermissionMode(workspace.rootPath),
+      planMode: managed.planMode === true,
+      previousPermissionMode: managed.previousPermissionMode,
+    }, { changedBy: 'restore' })
 
     this.sessions.set(meta.id, managed)
+
+    // POO-565 U8 (Q22) branch ④: a persisted plan-mode request revives its
+    // capsule after a restart — re-broadcast so the renderer can render it
+    // clickable again (the record stays until the user acts).
+    if (managed.pendingPlanModeRequest) {
+      this.sendEvent({
+        type: 'plan_mode_request',
+        sessionId: managed.id,
+        request: {
+          requestId: managed.pendingPlanModeRequest.requestId,
+          reason: managed.pendingPlanModeRequest.reason,
+        },
+      }, managed.workspace.id)
+    }
 
     // POO-134 cold-start recovery: a Goal found running/verifying after a
     // restart becomes paused/restart_required — the crash-to-restart gap
@@ -8600,6 +8885,26 @@ export class SessionManager implements ISessionManager {
     const defaultPermissionMode = options?.permissionMode
       ?? wsConfig?.defaults?.permissionMode
       ?? globalDefaults.workspaceDefaults.permissionMode
+    // POO-565: the plan overlay follows the same chain; an explicit option wins.
+    let defaultPlanMode = options?.planMode
+      ?? (options?.permissionMode !== undefined ? false : (wsConfig?.defaults?.planMode ?? globalDefaults.workspaceDefaults.planMode ?? false))
+
+    // POO-565 U7 (Q20): the new plan chain is Pi-only this release. When the
+    // resolved backend cannot host the overlay:
+    // - 'prefer' (default) demotes it to OFF with a warning — automated
+    //   callers (automation runs, spawn_session children) must not fail;
+    // - 'require' throws the coded error — callers whose DEFAULT is the plan
+    //   state (CLI exec) must not silently degrade into a different mode.
+    if (defaultPlanMode === true) {
+      const planBackendConnection = resolveSessionConnection(options?.llmConnection, wsConfig?.defaults?.defaultLlmConnection)
+      if (connectionUsesClaudeBackend(planBackendConnection ?? undefined)) {
+        if ((options?.planModePolicy ?? 'prefer') === 'require') {
+          throw new Error(PLAN_MODE_BACKEND_UNSUPPORTED)
+        }
+        sessionLog.warn(`Plan overlay demoted to OFF for the new session in workspace ${workspaceId}: the resolved backend does not support the plan mode`)
+        defaultPlanMode = false
+      }
+    }
 
     const userDefaultWorkingDir = wsConfig?.defaults?.workingDirectory || undefined
     // POO-435: the caller's explicit level is carried as an override; the
@@ -9008,6 +9313,7 @@ export class SessionManager implements ISessionManager {
     const storedSession = await this.sessionStorage.create(createStoreRoot, {
       name: options?.name,
       permissionMode: defaultPermissionMode,
+      planMode: defaultPlanMode,
       workingDirectory: resolvedWorkingDir,
       hidden: options?.hidden,
       origin: options?.origin,
@@ -9158,6 +9464,7 @@ export class SessionManager implements ISessionManager {
 
     const managed = createManagedSession(storedSession, workspace, {
       permissionMode: defaultPermissionMode,
+      planMode: defaultPlanMode,
       workingDirectory: resolvedWorkingDir,
       model: resolvedModel,
       llmConnection: targetBackendContext.connection?.managedBy === 'admin' ? targetBackendContext.connection.slug : options?.llmConnection,
@@ -9294,10 +9601,13 @@ export class SessionManager implements ISessionManager {
     // before the agent instance is lazily created.
     // POO-363 规则 05: no stored mode → restore chain (workspace default →
     // global default) instead of a hardcoded mode.
-    setPermissionMode(storedSession.id, managed.permissionMode ?? this.resolveRestorePermissionMode(workspaceRootPath), { changedBy: 'restore' })
-    if (managed.previousPermissionMode) {
-      hydratePreviousPermissionMode(storedSession.id, managed.previousPermissionMode)
-    }
+    // POO-565: one restorePermissionState call restores base mode + plan
+    // overlay + transition context together.
+    restorePermissionState(storedSession.id, {
+      permissionMode: managed.permissionMode ?? this.resolveRestorePermissionMode(workspaceRootPath),
+      planMode: managed.planMode === true,
+      previousPermissionMode: managed.previousPermissionMode,
+    }, { changedBy: 'restore' })
 
     this.sessions.set(storedSession.id, managed)
     // R39-2: the registration guard is installed BEFORE the session (and
@@ -11572,6 +11882,10 @@ export class SessionManager implements ISessionManager {
           // perform() entry — the managed in-memory mirror first, the shared
           // mode store as fallback; undefined (fail-safe) keeps asking.
           permissionMode: () => resolveBrowserPermissionMode(managed.permissionMode, sid, getPermissionMode),
+          // POO-565: the plan overlay, read fresh on every perform() entry —
+          // while on, the authorization layer never treats the session as
+          // allow-all (external actions follow 'ask'; local frees suspended).
+          planMode: () => resolveBrowserPlanMode(managed.planMode, sid, getPlanMode),
           // POO-378 rule 10: session-scoped 「始终允许」 grants, hosted outside
           // the per-turn authorization instance and written only by the
           // authorization layer after an alwaysAllow approval.
@@ -11913,77 +12227,28 @@ export class SessionManager implements ISessionManager {
 
       // Wire up onPlanSubmitted to add plan message to conversation
       // R38-2: registered through the authoritative guard inventory.
+      // POO-565 U4: the body lives in plan-review.ts (handlePlanSubmitted) —
+      // SessionManager only wires the host surface.
+      // POO-565 U5 (D17): the eligibility verdict rides the ACTIVE turn
+      // (source + messaging capability), and the outcome flows back to the
+      // SubmitPlan handler. CLI sessions no longer throw here — they run the
+      // unattended branch like any other unreviewable entry point.
       managed.agent.onPlanSubmitted = this.guardManagedCallback(managed, 'agent.onPlanSubmitted', async (planPath) => {
-        if (this.isOwnedCliSession(managed)) throw new Error('CLI_INTERACTIVE_REQUEST_UNSUPPORTED')
-        sessionLog.info(`Plan submitted for session ${managed.id}:`, planPath)
-        try {
-          // Read the plan file content
-          const planContent = await readFile(planPath, 'utf-8')
+        const reviewEligible = computePlanReviewEligibility(
+          managed.activeTurnSource,
+          managed.hidden,
+          managed.systemPromptPreset === 'mini',
+          managed.activeTurnPlanReviewCapable,
+        )
+        return await handlePlanSubmitted(this.planReviewHost(), managed, planPath, { reviewEligible })
+      })
 
-          // Mark the SubmitPlan tool message as completed (it won't get a tool_result due to forceAbort)
-          const submitPlanMsg = managed.messages.find(
-            m => m.toolName?.includes('SubmitPlan') && m.toolStatus === 'executing'
-          )
-          if (submitPlanMsg) {
-            submitPlanMsg.toolStatus = 'completed'
-            submitPlanMsg.content = 'Plan submitted for review'
-            submitPlanMsg.toolResult = 'Plan submitted for review'
-          }
-
-          // Create a plan message
-          const planMessage = {
-            id: `plan-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-            role: 'plan' as const,
-            content: planContent,
-            timestamp: this.monotonic(),
-            planPath,
-          }
-
-          // Add to session messages
-          managed.messages.push(planMessage)
-
-          // Update lastMessageRole for badge display
-          managed.lastMessageRole = 'plan'
-
-          // Send event to renderer
-          this.sendEvent({
-            type: 'plan_submitted',
-            sessionId: managed.id,
-            message: planMessage,
-          }, managed.workspace.id)
-
-          // Interrupt execution - plan presentation is a stopping point
-          // The user needs to review and respond before continuing
-          if (managed.isProcessing && managed.agent) {
-            sessionLog.info(`Interrupting for plan submission in session ${managed.id}`)
-            managed.agent.interruptForHandoff(AbortReason.PlanSubmitted)
-            this.setProcessing(managed, false)
-            // POO-439: a first turn that ends in a plan handoff ends the turn
-            // without onProcessingStopped — consume the pending title here
-            // (exactly once; no-op when the turn already streamed text).
-            this.consumePendingTitleGeneration(managed)
-            // POO-134 F2: a plan review is part of the Goal run, not a
-            // failure — the goal stays running and the plan approval resumes
-            // the turn. Mark it so the goal's non-complete turn-end hook does
-            // not mis-attribute this interrupt as an error.
-            managed.goalPlanReviewPending = true
-
-            // Release browser overlay + session binding because the agent is no longer running.
-            // Plan submission pauses execution until user review, so browser ownership should not remain locked.
-            await releaseBrowserOwnershipOnForcedStop(
-              (sid) => this.getBrowserPaneManagerForSession(sid),
-              managed.id,
-            )
-
-            // Send complete event so renderer knows processing stopped (include tokenUsage for real-time updates)
-            this.sendEvent({ type: 'complete', sessionId: managed.id, tokenUsage: managed.tokenUsage }, managed.workspace.id)
-
-            // Persist session state
-            this.persistSession(managed)
-          }
-        } catch (error) {
-          sessionLog.error(`Failed to read plan file:`, error)
-        }
+      // POO-565 U8 (Q22): the plan-mode confirmation state machine — the
+      // POO-566 request-plan-mode tool awaits the resolution through this.
+      // Registered for every backend; the host callback itself gates the
+      // desktop eligibility and the U7 backend support.
+      managed.agent.onPlanModeRequested = this.guardManagedCallback(managed, 'agent.onPlanModeRequested', async (request) => {
+        return await this.handlePlanModeRequested(managed, request)
       })
 
       // Wire up onAuthRequest to add auth message to conversation and pause execution
@@ -12231,10 +12496,12 @@ export class SessionManager implements ISessionManager {
       // Apply session-scoped permission mode to the newly created agent
       // This ensures the UI toggle state is reflected in the agent before first message
       if (managed.permissionMode) {
-        setPermissionMode(managed.id, managed.permissionMode, { changedBy: 'restore' })
-        if (managed.previousPermissionMode) {
-          hydratePreviousPermissionMode(managed.id, managed.previousPermissionMode)
-        }
+        // POO-565: restore base mode + plan overlay in one call.
+        restorePermissionState(managed.id, {
+          permissionMode: managed.permissionMode,
+          planMode: managed.planMode === true,
+          previousPermissionMode: managed.previousPermissionMode,
+        }, { changedBy: 'restore' })
         managed.agent!.setPermissionMode(managed.permissionMode)
         const diagnostics = getPermissionModeDiagnostics(managed.id)
         sessionLog.info('Applied permission mode to agent', {
@@ -12700,6 +12967,19 @@ export class SessionManager implements ISessionManager {
     }
 
     managed.llmConnection = connectionSlug
+
+    // POO-565 U7 (Q20): switching onto a backend that cannot host the plan
+    // overlay while it is ON closes the switch (with its plan_mode_changed
+    // event) and tells the renderer why via plan_mode_unsupported.
+    if (managed.planMode === true && sessionPlanModeBackendUnsupported(managed)) {
+      this.setSessionPlanMode(sessionId, false)
+      this.sendEvent({
+        type: 'plan_mode_unsupported',
+        sessionId,
+        reason: 'backend_unsupported',
+      }, managed.workspace.id)
+    }
+
     // Persist in-memory state directly to avoid race with pending queue writes
     this.persistSession(managed)
     await this.flushSession(managed.id)
@@ -12882,6 +13162,41 @@ export class SessionManager implements ISessionManager {
    * compaction racing this turn must already see the plan as approved
    * (写入标记先于发消息).
    */
+  /**
+   * POO-565 U4: the PlanReviewHost surface for plan-review.ts, wired to this
+   * manager's own machinery.
+   */
+  private planReviewHost() {
+    return {
+      sendEvent: (event: unknown, workspaceId?: string) => this.sendEvent(event as never, workspaceId),
+      monotonic: () => this.monotonic(),
+      setProcessing: (managed: never, value: boolean) => this.setProcessing(managed, value),
+      consumePendingTitleGeneration: (managed: never) => this.consumePendingTitleGeneration(managed),
+      getBrowserPaneManagerForSession: (sessionId: string) => this.getBrowserPaneManagerForSession(sessionId),
+      persistSession: (managed: never) => this.persistSession(managed),
+      setSessionPlanMode: (sessionId: string, value: boolean) => this.setSessionPlanMode(sessionId, value),
+      sendMessage: (sessionId: string, message: string, attachments?: unknown, storedAttachments?: unknown, options?: { planReview?: { action: 'revise'; planPath: string } }) =>
+        this.sendMessage(sessionId, message, attachments as never, storedAttachments as never, options as never),
+      releaseBrowserOwnershipOnForcedStop: (getManager: unknown, sessionId: string) =>
+        releaseBrowserOwnershipOnForcedStop(getManager as never, sessionId),
+    }
+  }
+
+  /**
+   * POO-565 U4 (D3): the single owner of plan-review transitions — accept /
+   * revise / discard. Desktop (sessionCommand) and the connector both land
+   * here; the plan message marker, overlay, pending record, persistence and
+   * the plan_review_resolved event are handled in plan-review.ts.
+   */
+  async resolvePlanReview(sessionId: string, action: PlanReviewAction): Promise<void> {
+    const managed = this.sessions.get(sessionId)
+    if (!managed) {
+      sessionLog.warn(`resolvePlanReview: session ${sessionId} not found`)
+      return
+    }
+    await resolvePlanReviewTransition(this.planReviewHost(), managed, action)
+  }
+
   async acceptPlan(sessionId: string, _planPath?: string): Promise<void> {
     const managed = this.sessions.get(sessionId)
     if (!managed) {
@@ -12889,22 +13204,22 @@ export class SessionManager implements ISessionManager {
       return
     }
 
-    if (managed.permissionMode === 'safe') {
-      this.setSessionPermissionMode(sessionId, 'allow-all')
-    }
+    // POO-565 U4 (D2/D3): the accept exit — overlay OFF, base mode untouched,
+    // plan message marked accepted, pendingPlanReview cleared, event sent.
+    // The caller still sends its own approval continuation message.
+    await resolvePlanReviewTransition(this.planReviewHost(), managed, { action: 'accept', planPath: _planPath ?? managed.pendingPlanReview?.planPath ?? '' })
 
     // POO-134 F2: the plan is approved — the review wait is over, so the
     // goal's non-complete turn-end hook must no longer treat the interrupt
     // as pending-plan.
     managed.goalPlanReviewPending = undefined
 
-    // POO-569 B2 (review P2-5, comment fix): acceptPlan is ONLY the
-    // messaging gateway's accept entry (packages/messaging-gateway
-    // gateway.ts) — the desktop accept rides FreeFormInput's
-    // craft:approve-plan handler + the normal sendMessage path and never
-    // reaches this method. The marker lands BEFORE the approval message
-    // (写入标记先于发消息); the most-recent-plan fallback covers gateway
-    // entries that arrive without an explicit planPath (the hit is logged).
+    // POO-569 B2 (car-1): acceptPlan is ONLY the messaging gateway's accept
+    // entry — the desktop accept rides FreeFormInput's craft:approve-plan
+    // handler + the normal sendMessage path and never reaches this method.
+    // The marker lands BEFORE the approval message (写入标记先于发消息); the
+    // most-recent-plan fallback covers gateway entries that arrive without
+    // an explicit planPath (the hit is logged).
     const explicitPlanPath = _planPath?.trim()
     const planPath = explicitPlanPath || this.getMostRecentPlanFilePath(managed)
     if (planPath) {
@@ -12916,7 +13231,15 @@ export class SessionManager implements ISessionManager {
       sessionLog.warn(`acceptPlan: session ${sessionId} has no plan file to mark — injection stays off`)
     }
 
-    await this.sendMessage(sessionId, PLAN_APPROVAL_MESSAGE)
+    // POO-565 review P1-1: the ONLY acceptPlan callers are the connector's two
+    // accept paths (plan button press + post-compaction accept) — messaging
+    // turns. The continuation turn must carry the review-capable marker,
+    // otherwise a plan submitted DURING the approved turn degrades to
+    // unattended (D17/Q19 regression) instead of pausing for review.
+    await this.sendMessage(sessionId, PLAN_APPROVAL_MESSAGE, undefined, undefined, {
+      invocationSource: 'messaging',
+      planReviewCapable: true,
+    })
   }
 
   // ============================================
@@ -14293,6 +14616,19 @@ export class SessionManager implements ISessionManager {
       // Also update connection if provided and not already locked
       if (connection && !managed.connectionLocked) {
         managed.llmConnection = connection
+        // POO-565 review P2-10: this is the THIRD connection write entry (next
+        // to setSessionConnection and createSession) — same semantics: the
+        // switch onto a backend that cannot host the plan overlay closes the
+        // live overlay (with its plan_mode_changed event) and tells the
+        // renderer why.
+        if (managed.planMode === true && sessionPlanModeBackendUnsupported(managed)) {
+          this.setSessionPlanMode(sessionId, false)
+          this.sendEvent({
+            type: 'plan_mode_unsupported',
+            sessionId,
+            reason: 'backend_unsupported',
+          }, managed.workspace.id)
+        }
       }
       // Persist to disk (include connection if it was updated)
       const updates: { model?: string; llmConnection?: string } = { model: model ?? undefined }
@@ -15018,6 +15354,11 @@ export class SessionManager implements ISessionManager {
         // POO-450 (U6): file-selection reference snapshots, persisted verbatim
         // (point-in-time; the file-edit target reminder is NOT persisted).
         fileSelectionReferences: options?.fileSelectionReferences,
+        // POO-565 U4: the revise-feedback marker rides the standard send.
+        planReview: options?.planReview,
+        // POO-567 review P1-3: the restart plan-mode continuation rides the
+        // declined-trail statusType (host-consumed option, resolvePlanModeRequest).
+        ...(options?.planModeDeclined ? { statusType: 'plan_mode_declined' as const } : {}),
         ...(skillMentionResolution ? { skillMentions: skillMentionResolution.mentions } : {}),
       }
       managed.messages.push(userMessage)
@@ -15485,7 +15826,7 @@ export class SessionManager implements ISessionManager {
     let planTurnResolution: ResolvedPlanTurn | undefined
     if (claimedAtEntry) {
       managed.turnStartReserved = true
-      this.applyTurnInvocationSource(managed, invocationSource)
+      this.applyTurnInvocationSource(managed, invocationSource, options)
       // NOTE: the owner's execution registration runs INSIDE the locked
       // section (see the owner path below), not here: awaiting it between
       // the claim and the lock would open a window where an answer/another
@@ -15565,6 +15906,19 @@ export class SessionManager implements ISessionManager {
         // plan on the server's own scheduling.
         if (!internalContinuation) {
           await clearStoredPendingPlanExecution(managed.workspace.rootPath, sessionId, this.sessionStorage)
+        }
+
+        // POO-565 U8 (Q22) branch ③ (review P2-1): a new USER message IS the
+        // feedback — the plan-mode confirmation is released and the capsule
+        // collapses here, INSIDE the lock and AFTER the identity / migration /
+        // tombstone / duplicate-drop gates, following the「替换消息落盘后才
+        // 做」precedent: a send that converges silently must not collapse a
+        // capsule it never really competed with. Internal continuations (the
+        // Goal host) are not user feedback and leave the capsule alone. The
+        // message continues through the normal path below
+        // (steer/queue/new turn), never lost.
+        if (!internalContinuation) {
+          this.releasePlanModeRequestForFeedback(managed)
         }
 
         // Ensure messages are loaded before we try to add new ones
@@ -15709,7 +16063,7 @@ export class SessionManager implements ISessionManager {
         // requests from this turn stamp THIS source — messages that arrive
         // mid-turn and get queued keep their own options for their own future
         // turn.
-        this.applyTurnInvocationSource(managed, invocationSource)
+        this.applyTurnInvocationSource(managed, invocationSource, options)
 
         // ProductSpace execution registration (R33-1/R37-4): the owner
         // registers its immutable execution scope HERE — inside the lock,
@@ -15814,6 +16168,8 @@ export class SessionManager implements ISessionManager {
             // POO-450 (U6): file-selection reference snapshots, persisted
             // verbatim (point-in-time; the reminder block never persists).
             fileSelectionReferences: options?.fileSelectionReferences,
+            // POO-565 U4: the revise-feedback marker rides the standard send.
+            planReview: options?.planReview,
             ...(skillMentionResolution ? { skillMentions: skillMentionResolution.mentions } : {}),
           }
           turnUserMessageId = userMessage.id
@@ -16263,6 +16619,21 @@ export class SessionManager implements ISessionManager {
       if (agent.allowRequestUserInput !== allowRequestUserInputNow) {
         agent.allowRequestUserInput = allowRequestUserInputNow
       }
+      // POO-566 D4: the request_plan_mode per-turn verdict — desktop attended
+      // turns on a backend that can host the plan overlay (U7 × U8 matrix).
+      const allowPlanModeRequestNow = computeAllowPlanModeRequestEligibility({
+        invocationSource,
+        hidden: managed.hidden,
+        isMini: managed.systemPromptPreset === 'mini',
+        // POO-566 review P2: planModeSupportedForSession probes the workspace
+        // config synchronously — run it only for desktop turns, the only
+        // source the U8 matrix can pass. Any other source short-circuits to
+        // false without the read (the fold returns false for it either way).
+        planBackendSupported: invocationSource === 'desktop' ? planModeSupportedForSession(managed) : false,
+      })
+      if (agent.allowPlanModeRequest !== allowPlanModeRequestNow) {
+        agent.allowPlanModeRequest = allowPlanModeRequestNow
+      }
       // POO-365 (rule 11): folder-card capability bit + turn-source binding
       // for the freshly created agent (defaults are false/null = fail closed).
       const allowLocalFolderAskingNow = computeLocalFolderAskingEligibility(
@@ -16416,6 +16787,7 @@ export class SessionManager implements ISessionManager {
         isMini: managed.systemPromptPreset === 'mini',
         origin: managed.origin,
         permissionMode: managed.permissionMode ?? 'allow-all',
+        planMode: managed.planMode === true,
         turnCarriesFileEditTarget: fileEditSend !== undefined,
         projectFilesWritable: projectFilesWritableNow,
       })
@@ -16665,9 +17037,10 @@ export class SessionManager implements ISessionManager {
           ...(fileEditSendOptions.forkOnWrite ? { forkOnWrite: true } : {}),
           ...(options?.fileSelectionReferences ? { fileSelectionReferences: options.fileSelectionReferences } : {}),
           permissionMode: permissionModeNow,
+          planMode: managed.planMode === true,
         })
         effectiveMessage = `${effectiveMessage}\n\n${fileEditReminder}`
-        sessionLog.info(`FILE_EDIT_TARGET_INJECT bytes=${Buffer.byteLength(fileEditReminder, 'utf-8')} planMode=${permissionModeNow === 'safe'}`)
+        sessionLog.info(`FILE_EDIT_TARGET_INJECT bytes=${Buffer.byteLength(fileEditReminder, 'utf-8')} planMode=${managed.planMode === true}`)
       }
 
       const messageBackendContext = resolveBackendContext({
@@ -19279,9 +19652,17 @@ export class SessionManager implements ISessionManager {
    * queued/steered messages keep their own options for their own future turn
    * and never overwrite an in-flight turn's source.
    */
-  private applyTurnInvocationSource(managed: ManagedSession, invocationSource: InvocationSource): void {
+  private applyTurnInvocationSource(
+    managed: ManagedSession,
+    invocationSource: InvocationSource,
+    turnOptions?: { planReviewCapable?: boolean },
+  ): void {
     managed.invocationSource = invocationSource
     managed.activeTurnSource = invocationSource
+    // POO-565 U5 (D17): bind the messaging review capability to the SAME
+    // processing generation as the source — queued/steered messages keep
+    // their own options for their own future turn.
+    managed.activeTurnPlanReviewCapable = turnOptions?.planReviewCapable === true
     const allowRequestUserInput = computeRequestUserInputEligibility(
       invocationSource,
       managed.hidden,
@@ -19290,6 +19671,21 @@ export class SessionManager implements ISessionManager {
     )
     if (managed.agent && managed.agent.allowRequestUserInput !== allowRequestUserInput) {
       managed.agent.allowRequestUserInput = allowRequestUserInput
+    }
+    // POO-566 D4: the request_plan_mode per-turn verdict — desktop attended
+    // turns on a backend that can host the plan overlay (U7 × U8 matrix).
+    if (managed.agent) {
+      const allowPlanModeRequest = computeAllowPlanModeRequestEligibility({
+        invocationSource,
+        hidden: managed.hidden,
+        isMini: managed.systemPromptPreset === 'mini',
+        // POO-566 review P2: same source guard as the new-generation site —
+        // the sync workspace-config probe runs for desktop turns only.
+        planBackendSupported: invocationSource === 'desktop' ? planModeSupportedForSession(managed) : false,
+      })
+      if (managed.agent.allowPlanModeRequest !== allowPlanModeRequest) {
+        managed.agent.allowPlanModeRequest = allowPlanModeRequest
+      }
     }
     // POO-365 (rule 11): the folder-card capability bit — desktop only, no
     // edit-popover exception — plus the turn-source binding the agent needs
@@ -22476,11 +22872,336 @@ export class SessionManager implements ISessionManager {
   }
 
   /**
+   * POO-565: set the session-level plan-mode overlay (the SHIFT+TAB toggle).
+   * Mirrors setSessionPermissionMode: managed mirror + mode-manager state +
+   * event + persistence. Does NOT touch the base mode or
+   * previousPermissionMode (the overlay is not a base-mode transition).
+   *
+   * POO-565 U7 (Q20): turning the overlay ON on a session whose backend cannot
+   * host it (Claude / user-owned Anthropic key) is REFUSED: no state change,
+   * a `plan_mode_unsupported {reason:'backend_unsupported'}` event for the
+   * renderer's notice, and `{ok:false}` back to the caller. Turning it OFF is
+   * always allowed (a demoted session must be able to settle).
+   */
+  setSessionPlanMode(sessionId: string, value: boolean): { ok: boolean; reason?: 'backend_unsupported' } {
+    const managed = this.sessions.get(sessionId)
+    if (!managed) return { ok: false }
+
+    if (value === true && sessionPlanModeBackendUnsupported(managed)) {
+      sessionLog.warn(`Plan mode refused for session ${sessionId}: the session's backend does not support the plan overlay`)
+      this.sendEvent({
+        type: 'plan_mode_unsupported',
+        sessionId: managed.id,
+        reason: 'backend_unsupported',
+      }, managed.workspace.id)
+      return { ok: false, reason: 'backend_unsupported' }
+    }
+
+    const diagnosticsBefore = getPermissionModeDiagnostics(sessionId)
+    // Review fix (P1-1): the ONLY no-op guard is "mirror and authority BOTH
+    // already match the requested value". (The deleted first guard —
+    // `mirror === true && authority === value` — silently returned on the
+    // value=false drift case (mirror ON, authority OFF), leaving the mirror
+    // stuck ON with no event and no persistence; the reload then resurrected
+    // the overlay.)
+    if (managed.planMode === value && diagnosticsBefore.planMode === value) {
+      return { ok: true }
+    }
+
+    // In-memory mirror first, then reconcile the authoritative mode-manager state.
+    // Review fix (P1-1): when the mirror does NOT change, the setPlanMode call
+    // below is pure drift self-heal — changedBy is 'restore', not 'user'.
+    const mirrorChanges = managed.planMode !== value
+    managed.planMode = value
+    if (diagnosticsBefore.planMode !== value) {
+      setPlanMode(sessionId, value, { changedBy: mirrorChanges ? 'user' : 'restore' })
+    }
+
+    const diagnostics = getPermissionModeDiagnostics(sessionId)
+    sessionLog.info('Plan mode changed', {
+      sessionId,
+      planMode: value,
+      modeVersion: diagnostics.modeVersion,
+      changedBy: diagnostics.lastChangedBy,
+      changedAt: diagnostics.lastChangedAt,
+    })
+
+    this.sendEvent({
+      type: 'plan_mode_changed',
+      sessionId: managed.id,
+      planMode: value,
+      changedBy: diagnostics.lastChangedBy,
+      changedAt: diagnostics.lastChangedAt,
+      modeVersion: diagnostics.modeVersion,
+    }, managed.workspace.id)
+    this.persistSession(managed)
+    return { ok: true }
+  }
+
+  // ============================================
+  // POO-565 U8 (Q22): the plan-mode confirmation state machine
+  // ============================================
+
+  /**
+   * The in-window waiters keyed by `${sessionId}:${requestId}` (review P2-3:
+   * the session scope — requestIds are minted per tool call and could collide
+   * across sessions). A capsule resolution (or a new user message = feedback)
+   * releases the awaiting tool callback; the timer branch (inside
+   * handlePlanModeRequested) owns the timeout.
+   */
+  private planModeRequestWaiters = new Map<string, { resolve: (outcome: PlanModeRequestOutcome) => void }>()
+
+  /** Review P2-3: the waiters map is session-scoped — composite key. */
+  private planModeRequestWaiterKey(sessionId: string, requestId: string): string {
+    return `${sessionId}:${requestId}`
+  }
+
+  private getPlanModeRequestWaiter(sessionId: string, requestId: string): { resolve: (outcome: PlanModeRequestOutcome) => void } | undefined {
+    return this.planModeRequestWaiters.get(this.planModeRequestWaiterKey(sessionId, requestId))
+  }
+
+  private deletePlanModeRequestWaiter(sessionId: string, requestId: string): void {
+    this.planModeRequestWaiters.delete(this.planModeRequestWaiterKey(sessionId, requestId))
+  }
+
+  /**
+   * The live wait-window length. Defaults to PLAN_MODE_REQUEST_WAIT_MS; the
+   * unit tests shorten it to drive the timeout branch without real seconds.
+   */
+  private planModeRequestWaitMs: number = PLAN_MODE_REQUEST_WAIT_MS
+
+  /**
+   * POO-565 U8 (Q22): the HOST side of the plan-mode confirmation. The POO-566
+   * request-plan-mode tool awaits this through the agent callback. The state
+   * machine:
+   * 1. Non-desktop-eligible entries (and unsupported backends) decline
+   *    WITHOUT a record — the confirmation capsule is desktop-only.
+   * 2. Otherwise: persist the record, broadcast `plan_mode_request`, and wait
+   *    up to PLAN_MODE_REQUEST_WAIT_MS. A resolution returns the outcome with
+   *    the turn NEVER interrupted.
+   * 3. Timeout: the record STAYS persisted (the capsule revives after a
+   *    restart), the turn is interrupted for the handoff (complete event), and
+   *    the tool result — which would say "waiting" — never reaches the model
+   *    because the turn is dead.
+   */
+  private async handlePlanModeRequested(
+    managed: ManagedSession,
+    request: PlanModeRequestPayload,
+  ): Promise<PlanModeRequestOutcome> {
+    // Review P2-2 (POO-566): NARROWED to the desktop-only matrix, now via the
+    // same pure function the per-turn tool visibility uses so the host gate
+    // and the visibility verdict cannot drift. The plan review eligibility is
+    // deliberately NOT reused: a review-capable Telegram/Lark turn can render
+    // the approval card, but it has NO capsule renderer, so a plan-mode
+    // request there could only sit out the wait window and end in the timeout
+    // interrupt — declined instead.
+    const eligible = computePlanModeRequestEligibility(
+      managed.activeTurnSource,
+      managed.hidden,
+      managed.systemPromptPreset === 'mini',
+    )
+    if (!eligible) {
+      sessionLog.info(`Plan mode request declined for session ${managed.id}: the active turn is not desktop-eligible`)
+      return { outcome: 'declined' }
+    }
+    // U7 gate: a backend that cannot host the overlay declines with the
+    // unsupported notice (no record, no capsule).
+    if (sessionPlanModeBackendUnsupported(managed)) {
+      this.sendEvent({
+        type: 'plan_mode_unsupported',
+        sessionId: managed.id,
+        reason: 'backend_unsupported',
+      }, managed.workspace.id)
+      return { outcome: 'declined' }
+    }
+
+    managed.pendingPlanModeRequest = {
+      requestId: request.requestId,
+      reason: request.reason,
+      createdAt: this.monotonic(),
+    }
+    this.persistSession(managed)
+    this.sendEvent({
+      type: 'plan_mode_request',
+      sessionId: managed.id,
+      request: { requestId: request.requestId, reason: request.reason },
+    }, managed.workspace.id)
+
+    const outcome = await new Promise<PlanModeRequestOutcome>(resolve => {
+      const waiter = { resolve: (o: PlanModeRequestOutcome) => resolve(o) }
+      const waiterKey = this.planModeRequestWaiterKey(managed.id, request.requestId)
+      this.planModeRequestWaiters.set(waiterKey, waiter)
+      const timer = setTimeout(() => {
+        // Only the TIMEOUT owns the delete-on-fire: a resolver removes its own
+        // entry BEFORE the window closes.
+        if (this.planModeRequestWaiters.get(waiterKey) === waiter) {
+          this.planModeRequestWaiters.delete(waiterKey)
+          resolve({ outcome: 'timeout' })
+        }
+      }, this.planModeRequestWaitMs)
+      // Never hold the event loop open for the window.
+      timer.unref?.()
+    })
+
+    if (outcome.outcome === 'timeout') {
+      sessionLog.info(`Plan mode request timed out for session ${managed.id} — the record stays for restart recovery`)
+      // 记录保留已持久化 (branch ④): NO record clear here.
+      if (managed.isProcessing && managed.agent) {
+        managed.agent.interruptForHandoff(AbortReason.PlanModeRequested)
+        this.setProcessing(managed, false)
+        this.consumePendingTitleGeneration(managed)
+        this.sendEvent({ type: 'complete', sessionId: managed.id, tokenUsage: managed.tokenUsage }, managed.workspace.id)
+      }
+      this.sendEvent({
+        type: 'plan_mode_request_resolved',
+        sessionId: managed.id,
+        requestId: request.requestId,
+        action: 'timeout',
+      }, managed.workspace.id)
+    }
+    return outcome
+  }
+
+  /** Clear the pending request record and settle its surface with a resolved event. */
+  private settlePlanModeRequest(
+    managed: ManagedSession,
+    requestId: string,
+    action: 'enter' | 'execute' | 'feedback',
+  ): void {
+    managed.pendingPlanModeRequest = undefined
+    this.persistSession(managed)
+    this.sendEvent({
+      type: 'plan_mode_request_resolved',
+      sessionId: managed.id,
+      requestId,
+      action,
+    }, managed.workspace.id)
+  }
+
+  /**
+   * POO-565 U8 (Q22): the resolve API behind the `resolvePlanModeRequest`
+   * sessionCommand (the capsule clicks). Two regimes:
+   * - Window open (a callback is waiting): settle in place — enter flips the
+   *   overlay through the U7 gate, execute leaves state unchanged and records
+   *   the choice as a system-side info message — and release the callback
+   *   with the turn NEVER interrupted.
+   * - Window closed (the app restarted on a persisted record): the click
+   *   starts a NEW turn — enter also flips the overlay, then a user
+   *   continuation message carries the intent to the model; execute sends the
+   *   continuation message alone.
+   * Feedback is NOT a command: a new user message IS the feedback and takes
+   * the normal send path (see the sendMessage hook).
+   */
+  async resolvePlanModeRequest(
+    sessionId: string,
+    requestId: string,
+    action: 'enter' | 'execute',
+  ): Promise<void> {
+    const managed = this.sessions.get(sessionId)
+    if (!managed) return
+    const pending = managed.pendingPlanModeRequest
+    if (!pending || pending.requestId !== requestId) {
+      sessionLog.warn(`resolvePlanModeRequest: session ${sessionId} has no matching pending request (${requestId})`)
+      return
+    }
+    // Review P2-3: the waiter lookup is session-scoped, and a resolver REMOVES
+    // its entry before releasing — the map never keeps a settled waiter (the
+    // timeout branch then finds nothing to re-fire on).
+    const waiter = this.getPlanModeRequestWaiter(sessionId, requestId)
+
+    if (action === 'enter') {
+      const gate = this.setSessionPlanMode(sessionId, true)
+      if (waiter) {
+        this.deletePlanModeRequestWaiter(sessionId, requestId)
+        this.settlePlanModeRequest(managed, requestId, 'enter')
+        // An unsupported backend declines the model (plan_mode_unsupported
+        // already went out from the gate) — it continues as declined.
+        waiter.resolve({ outcome: gate.ok ? 'entered' : 'declined' })
+        return
+      }
+      // Restart path: a real new turn must carry the user's intent. If the
+      // U7 gate refused the overlay (backend changed), the intent degrades to
+      // the bare-execution continuation — plan_mode_unsupported explains why.
+      // POO-567 review P1-3: that degraded continuation rides the declined
+      // trail statusType too (the gate.ok enteredContinuation stays a plain
+      // user bubble — it is the user's real intent, not a declined outcome).
+      this.settlePlanModeRequest(managed, requestId, 'enter')
+      await this.sendMessage(
+        sessionId,
+        i18n.t(gate.ok ? 'plan.request.enteredContinuation' : 'plan.request.executeContinuation'),
+        undefined,
+        undefined,
+        { invocationSource: 'desktop', ...(gate.ok ? {} : { planModeDeclined: true }) },
+      )
+      return
+    }
+
+    // action === 'execute'
+    if (waiter) {
+      // 系统侧记录消息 (branch ②): the transcript keeps the choice; the model
+      // learns it through the tool result. POO-567 review P1-3: the trail
+      // carries the machine-readable statusType (the pushTurnStopNote
+      // precedent) and goes out as a realtime info event — the renderer
+      // classifies by statusType, so a live session sees the remnant line
+      // immediately instead of only after a reload.
+      const executeNote: Message = {
+        id: generateMessageId(),
+        role: 'info',
+        content: i18n.t('plan.request.executeContinuation') ?? '',
+        timestamp: this.monotonic(),
+        statusType: 'plan_mode_declined',
+      }
+      managed.messages.push(executeNote)
+      this.sendEvent({
+        type: 'info',
+        sessionId: managed.id,
+        message: executeNote.content,
+        statusType: 'plan_mode_declined',
+        level: 'info',
+        timestamp: executeNote.timestamp,
+      }, managed.workspace.id)
+      this.deletePlanModeRequestWaiter(sessionId, requestId)
+      this.settlePlanModeRequest(managed, requestId, 'execute')
+      waiter.resolve({ outcome: 'declined' })
+      return
+    }
+    // Restart path: the continuation message starts the bare-execution turn.
+    // POO-567 review P1-3: the continuation user message carries the SAME
+    // statusType so the transcript renders the trail line, not a bubble.
+    this.settlePlanModeRequest(managed, requestId, 'execute')
+    await this.sendMessage(sessionId, i18n.t('plan.request.executeContinuation'), undefined, undefined, { invocationSource: 'desktop', planModeDeclined: true })
+  }
+
+  /**
+   * POO-565 U8 (Q22) branch ③: a new user message IS the feedback. Any send
+   * for a session with a plan-mode request record releases the callback with
+   * `{outcome:'feedback'}` and collapses the capsule — the message itself
+   * continues through the NORMAL send path (steer/queue/new turn), never
+   * lost. Called inside sendMessage's locked section, after the pre-start
+   * gates (review P2-1).
+   *
+   * Review P1-3: this covers the record WITHOUT a live waiter too — after the
+   * wait window timed out (or on a restart-recovered record), a stale record
+   * that only a capsule click could clear would re-broadcast on every load
+   * and a misclick would start a phantom continuation turn. Q22 ③/④: the new
+   * message IS the feedback; the record clears and the capsule collapses.
+   */
+  private releasePlanModeRequestForFeedback(managed: ManagedSession): void {
+    const pending = managed.pendingPlanModeRequest
+    if (!pending) return
+    const waiter = this.getPlanModeRequestWaiter(managed.id, pending.requestId)
+    if (waiter) this.deletePlanModeRequestWaiter(managed.id, pending.requestId)
+    this.settlePlanModeRequest(managed, pending.requestId, 'feedback')
+    waiter?.resolve({ outcome: 'feedback' })
+  }
+
+  /**
    * Get authoritative permission mode diagnostics for a session.
    * Used by renderer to reconcile optimistic/stale mode state.
    */
   getSessionPermissionModeState(sessionId: string): {
     permissionMode: PermissionMode
+    planMode: boolean
     previousPermissionMode?: PermissionMode
     transitionDisplay?: string
     modeVersion: number
@@ -22515,10 +23236,17 @@ export class SessionManager implements ISessionManager {
       diagnostics = getPermissionModeDiagnostics(sessionId)
     }
 
+    // POO-565: heal plan-overlay drift the same way.
+    if ((managed.planMode === true) !== diagnostics.planMode) {
+      setPlanMode(sessionId, managed.planMode === true, { changedBy: 'restore' })
+      diagnostics = getPermissionModeDiagnostics(sessionId)
+    }
+
     managed.previousPermissionMode = diagnostics.previousPermissionMode
 
     return {
       permissionMode: diagnostics.permissionMode,
+      planMode: diagnostics.planMode,
       previousPermissionMode: diagnostics.previousPermissionMode,
       transitionDisplay: diagnostics.transitionDisplay,
       modeVersion: diagnostics.modeVersion,
@@ -24553,7 +25281,10 @@ export class SessionManager implements ISessionManager {
     const session = await this.createSession(workspaceId, {
       name: sessionName,
       labels: resolvedLabels,
-      permissionMode: permissionMode || 'safe',
+      // POO-565: the stored automation value decodes through the codec table —
+      // undefined or legacy 'safe' → {ask, plan ON} (the old workspace
+      // fallback read 'safe'); 'ask' → plan OFF; 'allow-all' → plan OFF.
+      ...(decodePermissionState({ permissionMode: permissionMode ?? 'safe' }) ?? { permissionMode: 'ask' as const, planMode: false }),
       enabledSourceSlugs: resolved?.sourceSlugs,
       llmConnection,
       model,
@@ -25167,10 +25898,16 @@ export class SessionManager implements ISessionManager {
 
       // POO-363 规则 05: no stored mode → restore chain (workspace default →
       // global default) instead of a hardcoded mode.
-      setPermissionMode(sessionId, managed.permissionMode ?? this.resolveRestorePermissionMode(workspaceRootPath), { changedBy: 'restore' })
-      if (managed.previousPermissionMode) {
-        hydratePreviousPermissionMode(sessionId, managed.previousPermissionMode)
-      }
+      // POO-565: one restorePermissionState call restores base mode + plan
+      // overlay + transition context together.
+      // POO-565 U7: adjudication A first — an imported legacy 'safe' on a
+      // Claude-backend session loads as ask + plan OFF.
+      applyClaudeLegacySafeAdjudication(managed)
+      restorePermissionState(sessionId, {
+        permissionMode: managed.permissionMode ?? this.resolveRestorePermissionMode(workspaceRootPath),
+        planMode: managed.planMode === true,
+        previousPermissionMode: managed.previousPermissionMode,
+      }, { changedBy: 'restore' })
 
       this.sessions.set(sessionId, managed)
       // R39-2: the registration guard is installed atomically with the

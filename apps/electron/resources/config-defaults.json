@@ -25,7 +25,7 @@
     "thinkingLevel": "max",
     "permissionMode": "allow-all",
     "cyclablePermissionModes": [
-      "safe",
+      "ask",
       "allow-all"
     ],
     "localMcpServers": {

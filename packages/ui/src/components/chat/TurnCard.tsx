@@ -283,6 +283,14 @@ export interface ActivityItem {
   messageId?: string
   /** Optional persisted annotations (used by plan activities) */
   annotations?: AnnotationV1[]
+  /** POO-565 U4 / POO-567: plan activities only — the review resolution
+   *  stamped on the backing plan message. Absent = awaiting review. */
+  planReviewState?: 'superseded' | 'accepted' | 'discarded'
+  /** POO-567 review P2-1: plan activities only — the base mode recorded at
+   *  accept time (the approved header reads it before the caller's fallback). */
+  planApprovedBaseMode?: 'ask' | 'allow-all'
+  /** Plan activities only — the plan file path (resolvePlanReview target). */
+  planPath?: string
   displayName?: string  // LLM-generated human-friendly tool name (for MCP tools)
   toolDisplayMeta?: ToolDisplayMeta  // Embedded metadata with base64 icon (for viewer compatibility)
   timestamp: number
@@ -305,6 +313,10 @@ export interface ResponseContent {
   streamStartTime?: number
   /** Whether this response is a plan (renders with plan variant) */
   isPlan?: boolean
+  /** POO-567: the plan review resolution (absent = awaiting review). */
+  planReviewState?: 'superseded' | 'accepted' | 'discarded'
+  /** POO-567 (Q6-A): the base mode execution returns to after approval. */
+  planApprovedBaseMode?: 'ask' | 'allow-all'
   /** ID of the underlying message (for branching + annotations) */
   messageId?: string
   /** Persisted annotations attached to the response message */
@@ -378,6 +390,16 @@ export interface TurnCardProps {
   onAcceptPlan?: () => void
   /** Callback when user accepts the plan with compaction (compact conversation first, then execute) */
   onAcceptPlanWithCompact?: () => void
+  /** POO-567 (Q5-B): click 「要改」 — the HOST focuses the main composer and
+   *  prefills the revise lead-in. The plan card stays awaiting until the
+   *  user actually sends. */
+  onRevisePlan?: (planPath: string | undefined, messageId?: string) => void
+  /** POO-567 (Q4-A): click 「不做了」 — resolvePlanReview discard. */
+  onDiscardPlan?: (planPath: string | undefined, messageId?: string) => void
+  /** POO-567 (Q6-A): the base mode execution returns to after approval —
+   *  read at render time; the accept exit never touches the base mode, so
+   *  the session's CURRENT base mode IS the original one. */
+  planApprovedBaseMode?: 'ask' | 'allow-all'
   /** Whether this is the last response in the session (shows Accept Plan button only for last response) */
   isLastResponse?: boolean
   /** Session folder path for stripping from file paths in tool display */
@@ -1632,6 +1654,15 @@ export interface ResponseCardProps {
   onAccept?: () => void
   /** Callback when user accepts the plan with compaction (compact first, then execute) */
   onAcceptWithCompact?: () => void
+  /** POO-567 (Q5-B): 「要改」 — the host focuses the main composer with the
+   *  revise lead-in; the card stays awaiting until the user sends. */
+  onRevise?: () => void
+  /** POO-567 (Q4-A): 「不做了」 — resolvePlanReview discard. */
+  onDiscard?: () => void
+  /** POO-567: the plan review resolution (absent = awaiting review). */
+  planReviewState?: 'superseded' | 'accepted' | 'discarded'
+  /** POO-567 (Q6-A): the base mode execution returns to after approval. */
+  planApprovedBaseMode?: 'ask' | 'allow-all'
   /** Whether this is the last response in the session (shows Accept Plan button only for last response) */
   isLastResponse?: boolean
   /** Whether to show the Accept Plan button (default: true) */
@@ -1892,6 +1923,10 @@ export function ResponseCard({
   annotations,
   onAccept,
   onAcceptWithCompact,
+  onRevise,
+  onDiscard,
+  planReviewState,
+  planApprovedBaseMode,
   isLastResponse = true,
   showAcceptPlan = true,
   saveToProjectFiles,
@@ -2736,16 +2771,33 @@ export function ResponseCard({
           </button>
           )}
 
-          {/* Plan header - only shown for plan variant */}
+          {/* Plan header - only shown for plan variant. POO-567 (Q6-A):
+              after approval the head flips to the 「已批准 · 按<原档>执行」
+              status line (check icon); the exits disappear and the body
+              stays readable. */}
           {isPlan && (
             <div
               className={cn(
-                "px-4 py-2 border-b border-border/30 flex items-center gap-2 bg-success/5 select-none",
+                "px-4 py-2 border-b border-border/30 flex items-center gap-2 select-none",
+                planReviewState === 'accepted'
+                  ? "bg-success/[0.04] text-success"
+                  : "bg-success/5",
                 SIZE_CONFIG.fontSize
               )}
             >
-              <ListTodo className={cn(SIZE_CONFIG.iconSize, "text-success")} />
-              <span className="font-medium text-success">{t('overlay.plan')}</span>
+              {planReviewState === 'accepted' ? (
+                <>
+                  <Check className={cn(SIZE_CONFIG.iconSize, "text-success")} />
+                  <span className="font-medium text-success">
+                    {t('plan.approvedHeader', { mode: t(`mode.${planApprovedBaseMode ?? 'allow-all'}`) })}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <ListTodo className={cn(SIZE_CONFIG.iconSize, "text-success")} />
+                  <span className="font-medium text-success">{t('overlay.plan')}</span>
+                </>
+              )}
             </div>
           )}
 
@@ -2825,11 +2877,16 @@ export function ResponseCard({
 
               {/* Right side */}
               <div className="flex items-center gap-3">
-                {/* Accept Plan dropdown (plan variant only, last response) */}
-                {isPlan && showAcceptPlan && onAccept && onAcceptWithCompact && (
+                {/* POO-567 (Q4-A 主次三出口): footer right = green primary
+                    「接受计划」(with the 接受并压缩 dropdown, Q9-A) + outlined
+                    「要改」 (Q5-B) + text 「不做了」. Rendered only while the
+                    plan is AWAITING review on the last response — a resolved
+                    card keeps no exits (Q6-A: the approved card's buttons
+                    disappear; superseded/discarded are historical). */}
+                {isPlan && showAcceptPlan && onAccept && onAcceptWithCompact && !planReviewState && (
                   <div
                     className={cn(
-                      "flex items-center gap-3 transition-all duration-200",
+                      "flex items-center gap-2 transition-all duration-200",
                       isLastResponse
                         ? "opacity-100 translate-x-0"
                         : "opacity-0 translate-x-2 pointer-events-none"
@@ -2841,6 +2898,34 @@ export function ResponseCard({
                       acceptLabel={hasActiveFollowUpAnnotations ? t('plan.acceptAndSendFollowups') : t('plan.acceptPlan')}
                       acceptOptionLabel={hasActiveFollowUpAnnotations ? t('plan.acceptAndSendFollowups') : t('plan.accept')}
                     />
+                    {onRevise && (
+                      <button
+                        type="button"
+                        data-testid="plan-card-revise"
+                        onClick={onRevise}
+                        className={cn(
+                          'h-[28px] px-2.5 text-xs font-medium rounded-md flex items-center transition-all select-none',
+                          'border border-foreground/15 text-foreground/80 hover:bg-foreground/5 hover:text-foreground',
+                          'focus:outline-none focus-visible:ring-1 focus-visible:ring-ring',
+                        )}
+                      >
+                        {t('plan.revise')}
+                      </button>
+                    )}
+                    {onDiscard && (
+                      <button
+                        type="button"
+                        data-testid="plan-card-discard"
+                        onClick={onDiscard}
+                        className={cn(
+                          'h-[28px] px-1.5 text-xs font-medium rounded-md flex items-center transition-all select-none',
+                          'text-muted-foreground hover:text-foreground',
+                          'focus:outline-none focus-visible:ring-1 focus-visible:ring-ring',
+                        )}
+                      >
+                        {t('plan.discard')}
+                      </button>
+                    )}
                   </div>
                 )}
                 {onBranch && <BranchDropdown onBranch={onBranch} />}
@@ -2848,17 +2933,48 @@ export function ResponseCard({
             </div>
           )}
 
-          {/* Compact footer — Accept Plan only (mobile / auto-compact / popover).
-              Uses a bottom-sheet drawer to match the CompactPermissionModeSelector
-              / compact drawer selector pattern. Guarded by isLastResponse so older
-              plans don't render an empty strip with a hidden-but-focusable button. */}
-          {compactMode && isPlan && showAcceptPlan && isLastResponse && onAccept && onAcceptWithCompact && (
+          {/* Compact footer — Accept Plan + the 要改 / 不做了 exits (mobile /
+              auto-compact / popover). Uses a bottom-sheet drawer to match the
+              CompactPermissionModeSelector / compact drawer selector pattern.
+              Guarded by isLastResponse so older plans don't render an empty
+              strip with a hidden-but-focusable button. POO-567 review P2-6:
+              the two extra exits ride the same callbacks + testids as the
+              desktop card — three compact controls still fit the row. */}
+          {compactMode && isPlan && showAcceptPlan && isLastResponse && !planReviewState && onAccept && onAcceptWithCompact && (
             <div
               className={cn(
-                "pl-3 pr-2 py-1.5 border-t border-border/30 flex items-center justify-end bg-muted/20",
+                "pl-3 pr-2 py-1.5 border-t border-border/30 flex items-center justify-end gap-1.5 bg-muted/20",
                 SIZE_CONFIG.fontSize
               )}
             >
+              {onRevise && (
+                <button
+                  type="button"
+                  data-testid="plan-card-revise"
+                  onClick={onRevise}
+                  className={cn(
+                    'h-[26px] px-2 text-xs font-medium rounded-md flex items-center transition-all select-none',
+                    'border border-foreground/15 text-foreground/80 hover:bg-foreground/5 hover:text-foreground',
+                    'focus:outline-none focus-visible:ring-1 focus-visible:ring-ring',
+                  )}
+                >
+                  {t('plan.revise')}
+                </button>
+              )}
+              {onDiscard && (
+                <button
+                  type="button"
+                  data-testid="plan-card-discard"
+                  onClick={onDiscard}
+                  className={cn(
+                    'h-[26px] px-1.5 text-xs font-medium rounded-md flex items-center transition-all select-none',
+                    'text-muted-foreground hover:text-foreground',
+                    'focus:outline-none focus-visible:ring-1 focus-visible:ring-ring',
+                  )}
+                >
+                  {t('plan.discard')}
+                </button>
+              )}
               <CompactAcceptPlanDrawer
                 onAccept={onAccept}
                 onAcceptWithCompact={onAcceptWithCompact}
@@ -3082,6 +3198,9 @@ export const TurnCard = React.memo(function TurnCard({
   onOpenProjectEntry,
   onAcceptPlan,
   onAcceptPlanWithCompact,
+  onRevisePlan,
+  onDiscardPlan,
+  planApprovedBaseMode,
   isLastResponse,
   sessionFolderPath,
   displayMode = 'detailed',
@@ -3632,6 +3751,12 @@ export const TurnCard = React.memo(function TurnCard({
             onSaveAndSendFollowUp={onSaveAndSendFollowUp}
             onAccept={onAcceptPlan}
             onAcceptWithCompact={onAcceptPlanWithCompact}
+            onRevise={onRevisePlan ? () => onRevisePlan(planActivity.planPath, planActivity.messageId) : undefined}
+            onDiscard={onDiscardPlan ? () => onDiscardPlan(planActivity.planPath, planActivity.messageId) : undefined}
+            planReviewState={planActivity.planReviewState}
+            // POO-567 review P2-1: the recorded accept-time base mode wins —
+            // the caller's current-mode prop is only the pre-stamp fallback.
+            planApprovedBaseMode={planActivity.planApprovedBaseMode ?? planApprovedBaseMode}
             isLastResponse={isLastResponse && index === planActivities.length - 1}
             compactMode={compactMode}
             onBranch={onBranch ? (options?: { newPanel?: boolean }) => onBranch(planActivity.messageId ?? planActivity.id, options) : undefined}
@@ -3674,6 +3799,10 @@ export const TurnCard = React.memo(function TurnCard({
                 onSaveAndSendFollowUp={onSaveAndSendFollowUp}
                 onAccept={onAcceptPlan}
                 onAcceptWithCompact={onAcceptPlanWithCompact}
+                onRevise={onRevisePlan && response.isPlan ? () => onRevisePlan(undefined, response.messageId) : undefined}
+                onDiscard={onDiscardPlan && response.isPlan ? () => onDiscardPlan(undefined, response.messageId) : undefined}
+                planReviewState={response.isPlan ? response.planReviewState : undefined}
+                planApprovedBaseMode={response.planApprovedBaseMode ?? planApprovedBaseMode}
                 isLastResponse={isLastResponse}
                 compactMode={compactMode}
                 onBranch={onBranch && response.messageId ? (options?: { newPanel?: boolean }) => onBranch(response.messageId!, options) : undefined}
@@ -3709,6 +3838,10 @@ export const TurnCard = React.memo(function TurnCard({
             onSaveAndSendFollowUp={onSaveAndSendFollowUp}
             onAccept={onAcceptPlan}
             onAcceptWithCompact={onAcceptPlanWithCompact}
+            onRevise={onRevisePlan && response.isPlan ? () => onRevisePlan(undefined, response.messageId) : undefined}
+            onDiscard={onDiscardPlan && response.isPlan ? () => onDiscardPlan(undefined, response.messageId) : undefined}
+            planReviewState={response.isPlan ? response.planReviewState : undefined}
+            planApprovedBaseMode={planApprovedBaseMode}
             isLastResponse={isLastResponse}
             saveToProjectFiles={saveToProjectFiles}
             compactMode={compactMode}

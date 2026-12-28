@@ -207,7 +207,6 @@ export function parseExecutionArgs(argv: string[]): ExecutionArgs {
   let positionalsBeforeSeparator: number | undefined
   let yolo = false
   let dangerousAlias = false
-  let modeProvided = false
   let legacyWorkspaceDirProvided = false
   const providedOptions = new Set<string>()
 
@@ -328,11 +327,12 @@ export function parseExecutionArgs(argv: string[]): ExecutionArgs {
       }
       case '--mode': {
         const [value, next] = takeValue(tokens, i, inline, name)
-        if (value !== 'safe' && value !== 'ask' && value !== 'allow-all') {
+        // POO-565 U7 (Q21): 'explore' — a retired read-only alias — is still
+        // accepted and decodes exactly like 'safe' (ask + plan overlay).
+        if (value !== 'safe' && value !== 'explore' && value !== 'ask' && value !== 'allow-all') {
           throw new UsageError(`invalid --mode value: ${value}`)
         }
-        args.permissionMode = value
-        modeProvided = true
+        args.permissionMode = value === 'explore' ? 'safe' : value
         i = next
         continue
       }
@@ -411,7 +411,9 @@ export function parseExecutionArgs(argv: string[]): ExecutionArgs {
     throw new UsageError('unsupported option for exec: --output-format')
   }
   if (command === 'exec' && args.sources.length > 0) throw new UsageError('unsupported option for exec: --source')
-  if (command === 'exec' && modeProvided) throw new UsageError('unsupported option for exec: --mode')
+  // POO-565 U7 (Q21): exec now ACCEPTS --mode — the plan-on default needs the
+  // explicit bypass parameter on backends that do not support the overlay.
+  // 'safe'/'explore' map to the plan-on default; 'ask'/'allow-all' run bare.
   if (command === 'exec' && args.forceStdin) throw new UsageError('unsupported option for exec: --stdin')
   if (command === 'exec' && args.sendTimeout) {
     throw new UsageError('unsupported option for exec: --send-timeout (exec has no total execution timeout)')

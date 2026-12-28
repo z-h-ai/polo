@@ -16,7 +16,23 @@ copyFileSync(
   join(import.meta.dir, '..', '..', '..', '..', 'apps', 'electron', 'resources', 'config-defaults.json'),
   join(configRoot, 'config-defaults.json'),
 )
-writeFileSync(join(configRoot, 'config.json'), JSON.stringify({ workspaces: [] }))
+// POO-565 U7: the plan-overlay-on default needs a Pi connection — with no
+// configured connection the backend gate resolves Claude and (correctly)
+// downgrades the plan overlay, so this fixture must pin one.
+writeFileSync(
+  join(configRoot, 'config.json'),
+  JSON.stringify({
+    workspaces: [],
+    llmConnections: [{
+      slug: 'pi-fixture',
+      name: 'Pi fixture',
+      providerType: 'pi',
+      authType: 'api_key',
+      defaultModel: 'claude-sonnet-4-5',
+    }],
+    defaultLlmConnection: 'pi-fixture',
+  }),
+)
 process.env.POLO_AI_CONFIG_DIR = configRoot
 
 const { SessionManager } = await import('./SessionManager.ts')
@@ -202,7 +218,10 @@ describe('POO-504 C1: the project automation run session rides the default permi
       prompt: 'legacy workspace automation',
       automationName: '旧版任务',
     })
-    expect(harness.managedOf(sessionId)?.permissionMode).toBe('safe')
+    // POO-565: the legacy 'safe' fallback decodes to the ask base mode with
+    // the plan overlay ON (D16).
+    expect(harness.managedOf(sessionId)?.permissionMode).toBe('ask')
+    expect(harness.managedOf(sessionId)?.planMode).toBe(true)
   })
 
   it('the workspace config round-trips through loadWorkspaceConfig (sanity of the fixture)', () => {

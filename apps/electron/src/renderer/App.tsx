@@ -65,6 +65,7 @@ import { applyAttachmentStoreProgress, beginAttachmentStoreProgress, endAttachme
 import { applyChatTransferProgress, clearChatTransferProgress } from './atoms/chat-transfer-progress'
 import type { EditPopoverRestoreOutcome } from './components/ui/useEditPopoverSessionRestore'
 import { applySnapshotUnderGuard, clearPendingQuestionForDeletedSession, PendingQuestionTerminalGuard, questionResolutionRequestId, removePendingQuestionForSession, setPendingQuestionForSession, syncPendingQuestionFromSession } from './lib/pending-questions'
+import { clearPendingPlanModeRequestForDeletedSession, PendingPlanModeRequestTerminalGuard, removePendingPlanModeRequestForSession, setPendingPlanModeRequestForSession, syncPendingPlanModeRequestFromSession, type PendingPlanModeRequest } from './lib/pending-plan-mode-requests'
 // POO-468: reminder consumers — in-app nudge toast + display-name registry.
 // The nudge SUBSCRIPTION is this light hook; the toast itself (sonner call +
 // component) loads behind a dynamic import on the first nudge (first-screen
@@ -86,6 +87,7 @@ import {
   addSessionAtom,
   removeSessionAtom,
   updateSessionAtom,
+  updateSessionMetaAtom,
   replaceLoadedSessionAtom,
   refreshSessionsMetadataAtom,
   sessionAtomFamily,
@@ -832,6 +834,13 @@ export default function App() {
     setPendingQuestions(next)
     return next
   }, [])
+  // POO-567 (D4/Q7-C): the model's plan-mode confirmation capsules per
+  // session. At most one per session — a new requestId replaces the previous
+  // entry. Survives refresh/restart via Session.pendingPlanModeRequest
+  // hydration (same snapshot discipline as pendingQuestions above, minus the
+  // answer payload — so the terminal guard is a plain requestId set).
+  const [pendingPlanModeRequests, setPendingPlanModeRequests] = useState<Map<string, PendingPlanModeRequest>>(new Map())
+  const pendingPlanModeRequestGuardRef = useRef(new PendingPlanModeRequestTerminalGuard())
   // Draft composer state per session (text + attachment refs), preserved across mode
   // switches, conversation changes, and app restarts. Using a ref avoids re-renders
   // during typing; attachments are stored as lightweight refs (path + name) and
@@ -966,6 +975,10 @@ export default function App() {
     setPendingPermissions(new Map())
     setPendingCredentials(new Map())
     applyPendingQuestions(() => new Map())
+    // POO-567 review P2-5: the plan-mode capsule follows the same logout
+    // discipline as pendingQuestions — the leaving account's pending ask
+    // never leaks into the next one.
+    setPendingPlanModeRequests(new Map())
     setSessionOptions(new Map())
     sessionDraftsRef.current.clear()
     setSession({ selected: null })
@@ -1057,6 +1070,9 @@ export default function App() {
       next.set(sessionId, {
         ...current,
         permissionMode: state.permissionMode,
+        // POO-565: the authoritative state carries the plan overlay too
+        // (absent on legacy payloads → keep the current value).
+        ...(state.planMode !== undefined ? { planMode: state.planMode } : {}),
         permissionModeVersion: state.modeVersion,
       })
       return next
@@ -1153,13 +1169,16 @@ export default function App() {
         ...defaultSessionOptions,
         ...current,
         permissionMode: session.permissionMode ?? defaultSessionOptions.permissionMode,
+        // POO-565 review P2-5: the DTO's plan overlay seeds the option too.
+        planMode: session.planMode === true ? true : undefined,
         thinkingLevel: session.thinkingLevel ?? DEFAULT_THINKING_LEVEL,
       }
 
       const hasNonDefaultMode = merged.permissionMode !== defaultSessionOptions.permissionMode
+      const hasNonDefaultPlanMode = merged.planMode === true
       const hasNonDefaultThinking = merged.thinkingLevel !== DEFAULT_THINKING_LEVEL
 
-      if (!hasNonDefaultMode && !hasNonDefaultThinking && merged.permissionModeVersion == null) {
+      if (!hasNonDefaultMode && !hasNonDefaultPlanMode && !hasNonDefaultThinking && merged.permissionModeVersion == null) {
         next.delete(session.id)
       } else {
         next.set(session.id, merged)
@@ -1205,6 +1224,9 @@ export default function App() {
           // the snapshot — an existing entry (fresher realtime state) is never
           // downgraded by the fetch.
           applyPendingQuestions(prev => syncPendingQuestionFromSession(prev, nextSession, pendingQuestionGuardRef.current))
+          // POO-567: the plan-mode capsule hydrates the same way — fill a
+          // MISSING entry only; a fresher realtime state is never downgraded.
+          setPendingPlanModeRequests(prev => syncPendingPlanModeRequestFromSession(prev, nextSession, pendingPlanModeRequestGuardRef.current))
           void reconcilePermissionModeState(sessionId, () => accountSessionEpochRef.current === capturedEpoch)
           // POO-134: hydrate the Goal projection for late joiners (open/refresh).
           void reconcileGoalProjection(sessionId, () => accountSessionEpochRef.current === capturedEpoch)
@@ -1290,6 +1312,14 @@ export default function App() {
             }
             return next
           })
+          // POO-567: hydrate the plan-mode capsules from the same snapshot.
+          setPendingPlanModeRequests(prev => {
+            let next = prev
+            for (const session of loadedSessions) {
+              next = syncPendingPlanModeRequestFromSession(next, session, pendingPlanModeRequestGuardRef.current)
+            }
+            return next
+          })
         },
       )
 
@@ -1300,11 +1330,15 @@ export default function App() {
       for (const s of loadedSessions) {
         // POO-363 规则 01: "deviation from default" is judged against the
         // shared default constant, not a hardcoded mode.
+        // POO-565 review P2-5: the DTO's plan overlay counts as a deviation
+        // too — a session created with the overlay ON keeps it after reload.
         const hasNonDefaultMode = s.permissionMode && s.permissionMode !== DEFAULT_PERMISSION_MODE
+        const hasNonDefaultPlanMode = s.planMode === true
         const hasNonDefaultThinking = s.thinkingLevel && s.thinkingLevel !== DEFAULT_THINKING_LEVEL
-        if (hasNonDefaultMode || hasNonDefaultThinking) {
+        if (hasNonDefaultMode || hasNonDefaultPlanMode || hasNonDefaultThinking) {
           optionsMap.set(s.id, {
             permissionMode: s.permissionMode ?? DEFAULT_PERMISSION_MODE,
+            ...(s.planMode === true ? { planMode: true } : {}),
             thinkingLevel: s.thinkingLevel ?? DEFAULT_THINKING_LEVEL,
           })
         }
@@ -1497,6 +1531,14 @@ export default function App() {
             let next = prev
             for (const session of sessions) {
               next = syncPendingQuestionFromSession(next, session, pendingQuestionGuardRef.current)
+            }
+            return next
+          })
+          // POO-567: same fill-holes hydration for the plan-mode capsules.
+          setPendingPlanModeRequests(prev => {
+            let next = prev
+            for (const session of sessions) {
+              next = syncPendingPlanModeRequestFromSession(next, session, pendingPlanModeRequestGuardRef.current)
             }
             return next
           })
@@ -2407,6 +2449,64 @@ export default function App() {
             }
             break
           }
+          case 'plan_mode_changed': {
+            // POO-565: the plan overlay follows the same optimistic-apply +
+            // authoritative-reconcile pattern as the base mode.
+            setSessionOptions(prevOpts => {
+              const next = new Map(prevOpts)
+              const current = next.get(effect.sessionId) ?? defaultSessionOptions
+              next.set(effect.sessionId, { ...current, planMode: effect.planMode })
+              return next
+            })
+            // POO-567 (PUI-05): the file-editor read-only notice reads the
+            // session META map, not the options — mirror the flip there so
+            // project file tabs go read-only live, not on the next session
+            // write (updateSessionMetaAtom is value-compacted and a no-op
+            // for sessions with no meta entry).
+            store.set(updateSessionMetaAtom, effect.sessionId, { planMode: effect.planMode })
+            const reconcileEpoch = accountSessionEpochRef.current
+            void reconcilePermissionModeState(effect.sessionId, () => accountSessionEpochRef.current === reconcileEpoch)
+            break
+          }
+          case 'plan_mode_unsupported': {
+            // POO-565 U7 (Q20): the server REFUSED the overlay (this
+            // connection's backend cannot host it) — revert the optimistic
+            // flip and explain.
+            setSessionOptions(prevOpts => {
+              const next = new Map(prevOpts)
+              const current = next.get(effect.sessionId) ?? defaultSessionOptions
+              next.set(effect.sessionId, { ...current, planMode: false })
+              return next
+            })
+            store.set(updateSessionMetaAtom, effect.sessionId, { planMode: false })
+            toast.error(i18n.t('plan.mode.unsupportedBackend'), { duration: 5000 })
+            break
+          }
+          case 'plan_mode_request': {
+            // POO-567 (D4/Q7-C): the model requested plan mode — a NEW
+            // requestId replaces any previous capsule (same discipline as
+            // question_request; the replaced requestId is marked terminal).
+            // The wire event carries no createdAt — the arrival moment is
+            // the capsule's display timestamp until the DTO record (with
+            // the server's monotonic stamp) fills it on the next snapshot.
+            setPendingPlanModeRequests(prev => setPendingPlanModeRequestForSession(
+              prev,
+              effect.sessionId,
+              { ...effect.request, createdAt: Date.now() },
+              pendingPlanModeRequestGuardRef.current,
+            ))
+            break
+          }
+          case 'plan_mode_request_resolved': {
+            // POO-567 (Q22): requestId-conditional — never delete a newer
+            // capsule that replaced the one this resolution is about.
+            // POO-567 review P1-2: a timeout resolution keeps the capsule —
+            // the server record persists for restart recovery and late clicks.
+            setPendingPlanModeRequests(prev => removePendingPlanModeRequestForSession(
+              prev, effect.sessionId, effect.requestId, pendingPlanModeRequestGuardRef.current, effect.action,
+            ))
+            break
+          }
           case 'credential_request': {
             setPendingCredentials(prevCreds => {
               const next = new Map(prevCreds)
@@ -2617,6 +2717,7 @@ export default function App() {
               }
               syncSessionOptionsFromSession(createdSession)
               applyPendingQuestions(prev => syncPendingQuestionFromSession(prev, createdSession, pendingQuestionGuardRef.current))
+              setPendingPlanModeRequests(prev => syncPendingPlanModeRequestFromSession(prev, createdSession, pendingPlanModeRequestGuardRef.current))
               return
             }
             return window.electronAPI.getSessions().then((sessions) => {
@@ -2658,6 +2759,7 @@ export default function App() {
         // clear unconditionally so no stale card survives in any window
         // (repeated events are idempotent).
         applyPendingQuestions(prev => clearPendingQuestionForDeletedSession(prev, sessionId, pendingQuestionGuardRef.current))
+        setPendingPlanModeRequests(prev => clearPendingPlanModeRequestForDeletedSession(prev, sessionId))
         clearChatTransferProgress(store, sessionId)
         removeSession(sessionId)
         return
@@ -3770,6 +3872,10 @@ export default function App() {
       // Sync permission mode change with backend
       window.electronAPI.sessionCommand(sessionId, { type: 'setPermissionMode', mode: updates.permissionMode })
     }
+    if (updates.planMode !== undefined) {
+      // POO-565: sync the plan overlay toggle with the backend
+      window.electronAPI.sessionCommand(sessionId, { type: 'setPlanMode', value: updates.planMode })
+    }
     if (updates.thinkingLevel !== undefined) {
       // Sync thinking level change with backend (session-level, persisted)
       window.electronAPI.sessionCommand(sessionId, { type: 'setThinkingLevel', level: updates.thinkingLevel })
@@ -4530,6 +4636,7 @@ export default function App() {
     pendingPermissions,
     pendingCredentials,
     pendingQuestions,
+    pendingPlanModeRequests,
     getDraft,
     getDraftAttachmentRefs,
     hydrateDraftAttachments,
@@ -4605,6 +4712,7 @@ export default function App() {
     pendingPermissions,
     pendingCredentials,
     pendingQuestions,
+    pendingPlanModeRequests,
     getDraft,
     getDraftAttachmentRefs,
     hydrateDraftAttachments,

@@ -6,6 +6,7 @@
  */
 import { describe, it, expect, beforeEach } from 'bun:test';
 import { PermissionManager } from '../permission-manager.ts';
+import { setPlanMode } from '../../mode-manager.ts';
 import { initializeModeState, cleanupModeState } from '../../mode-manager.ts';
 
 // Test session ID
@@ -37,27 +38,14 @@ describe('PermissionManager', () => {
     });
 
     it('should set the permission mode', () => {
-      permissionManager.setPermissionMode('safe');
-      expect(permissionManager.getPermissionMode()).toBe('safe');
+      permissionManager.setPermissionMode('ask');
+      expect(permissionManager.getPermissionMode()).toBe('ask');
 
       permissionManager.setPermissionMode('allow-all');
       expect(permissionManager.getPermissionMode()).toBe('allow-all');
     });
-
-    it('should cycle through permission modes', () => {
-      // Starting from 'ask' — not in the POO-363 two-mode default cycle
-      // (['safe', 'allow-all']), so cycling jumps to the first enabled mode.
-      permissionManager.setPermissionMode('ask');
-
-      const nextMode = permissionManager.cyclePermissionMode();
-      expect(nextMode).toBe('safe');
-
-      const nextMode2 = permissionManager.cyclePermissionMode();
-      expect(nextMode2).toBe('allow-all');
-
-      const nextMode3 = permissionManager.cyclePermissionMode();
-      expect(nextMode3).toBe('safe');
-    });
+    // POO-565: cyclePermissionMode is gone — SHIFT+TAB toggles the plan
+    // overlay (covered by mode-session-state.test.ts / plan-mode-gate.test.ts).
   });
 
   describe('Command Analysis', () => {
@@ -174,9 +162,11 @@ describe('PermissionManager', () => {
       expect(permissionManager.requiresBashPermission('rm -rf /')).toBe(false);
     });
 
-    it('should not require permission in explore mode (blocks instead)', () => {
-      permissionManager.setPermissionMode('safe');
+    it('should not require permission with the plan overlay on (blocks instead)', () => {
+      permissionManager.setPermissionMode('ask');
+      setPlanMode(TEST_SESSION_ID, true);
       expect(permissionManager.requiresBashPermission('rm -rf /')).toBe(false);
+      setPlanMode(TEST_SESSION_ID, false);
     });
 
     it('should require permission for dangerous commands in ask mode', () => {

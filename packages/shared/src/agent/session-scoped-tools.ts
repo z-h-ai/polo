@@ -281,13 +281,15 @@ export interface SessionScopedToolsCacheKeyParts {
   allowDelegate: boolean;
   /** POO-552 (U6): the send_chat_file per-turn gate (a flip must rebuild). */
   allowChatFileSend: boolean;
+  /** POO-566 D4: the request_plan_mode per-turn gate (a flip must rebuild). */
+  allowPlanModeRequest: boolean;
   /** Catalog signature — a catalog change must rebuild the toolset. */
   renderUiCatalogKey: string;
 }
 
 /** The session tools cache key (pure; byte-identical to the inline template). */
 export function sessionScopedToolsCacheKey(parts: SessionScopedToolsCacheKeyParts): string {
-  return `${parts.sessionId}::${parts.sessionPath}::rui-${parts.allowRequestUserInput ? '1' : '0'}::gui-${parts.allowRenderUi ? '1' : '0'}::gap-${parts.allowGenerateApp ? '1' : '0'}::goal-${parts.allowGoalUpdate ? '1' : '0'}::pctx-${parts.allowProjectContext ? '1' : '0'}::cntf-${parts.allowFeishuConnectorTools ? '1' : '0'}::cntdk-${parts.allowDingtalkConnectorTools ? '1' : '0'}::cntw-${parts.allowWecomConnectorTools ? '1' : '0'}::pfw-${parts.projectFilesWritable ? '1' : '0'}::fea-${parts.allowFileEditAt ? '1' : '0'}::pa-${parts.allowProjectAutomations ? '1' : '0'}::host-${parts.allowHostTools ? '1' : '0'}::dlg-${parts.allowDelegate ? '1' : '0'}::cfs-${parts.allowChatFileSend ? '1' : '0'}::cat-${parts.renderUiCatalogKey}`;
+  return `${parts.sessionId}::${parts.sessionPath}::rui-${parts.allowRequestUserInput ? '1' : '0'}::gui-${parts.allowRenderUi ? '1' : '0'}::gap-${parts.allowGenerateApp ? '1' : '0'}::goal-${parts.allowGoalUpdate ? '1' : '0'}::pctx-${parts.allowProjectContext ? '1' : '0'}::cntf-${parts.allowFeishuConnectorTools ? '1' : '0'}::cntdk-${parts.allowDingtalkConnectorTools ? '1' : '0'}::cntw-${parts.allowWecomConnectorTools ? '1' : '0'}::pfw-${parts.projectFilesWritable ? '1' : '0'}::fea-${parts.allowFileEditAt ? '1' : '0'}::pa-${parts.allowProjectAutomations ? '1' : '0'}::host-${parts.allowHostTools ? '1' : '0'}::dlg-${parts.allowDelegate ? '1' : '0'}::cfs-${parts.allowChatFileSend ? '1' : '0'}::pmr-${parts.allowPlanModeRequest ? '1' : '0'}::cat-${parts.renderUiCatalogKey}`;
 }
 
 // ============================================================
@@ -349,7 +351,18 @@ export function createClaudeSessionToolContext(
     onPlanSubmitted: (planPath: string) => {
       setLastPlanFilePath(sessionId, planPath);
       const callbacks = getSessionScopedToolCallbacks(sessionId);
-      callbacks?.onPlanSubmitted?.(planPath);
+      // POO-565 U5: propagate the outcome (unattended vs awaiting review) —
+      // the SubmitPlan handler awaits it and picks the tool result off it.
+      return callbacks?.onPlanSubmitted?.(planPath);
+    },
+    // POO-565 review P2-11: forward the U8 plan-mode confirmation callback the
+    // same way — without this the Claude-SDK context never sees the host's
+    // callback and the (POO-566) request-plan-mode tool has no seam on this
+    // path. No registered host callback fails CLOSED (declined), like every
+    // other unattended entry.
+    onPlanModeRequested: async (request: import('@polo-ai/session-tools-core').PlanModeRequestPayload) => {
+      const callbacks = getSessionScopedToolCallbacks(sessionId);
+      return await callbacks?.onPlanModeRequested?.(request) ?? { outcome: 'declined' as const };
     },
     onAuthRequest: (request: unknown) => {
       const callbacks = getSessionScopedToolCallbacks(sessionId);
@@ -489,6 +502,14 @@ export interface SessionScopedToolsOptions {
    */
   allowChatFileSend?: boolean;
   /**
+   * POO-566 D4: register request_plan_mode (the proactive plan-mode
+   * request). Fail-closed — the session layer arms it per turn ONLY for
+   * desktop attended turns on a backend that can host the plan overlay; the
+   * Claude backend and every unattended entry keep the tool invisible.
+   * Participates in the cache key.
+   */
+  allowPlanModeRequest?: boolean;
+  /**
    * POO-205 C5-fix (§5 X7): the session's ACTUAL store directory (a project
    * session's `project-sessions/<projectId>/sessions/<id>`). Forwarded to the
    * tool context verbatim so generate_app artifacts land beside the session's
@@ -539,6 +560,9 @@ export function getSessionScopedTools(
   const allowDelegate = options?.allowDelegate ?? false;
   // POO-552 (U6): the send_chat_file per-turn gate (cache key part; fail closed).
   const allowChatFileSend = options?.allowChatFileSend ?? false;
+  // POO-566 D4: the request_plan_mode per-turn gate (cache key part; fail
+  // closed — desktop attended turns on a plan-capable backend only).
+  const allowPlanModeRequest = options?.allowPlanModeRequest ?? false;
   // POO-286: main-assistant host tools (polo_image_generate / polo_image_batch
   // / polo_publish_airdrop) are visible only when the desktop host installed
   // the executor. Process-level static (plan D1/D16) — NOT a per-turn option,
@@ -565,6 +589,7 @@ export function getSessionScopedTools(
     allowHostTools,
     allowDelegate,
     allowChatFileSend,
+    allowPlanModeRequest,
     renderUiCatalogKey,
   });
 
@@ -632,6 +657,9 @@ export function getSessionScopedTools(
       allowHostTools,
       allowDelegate,
       allowChatFileSend,
+      // POO-566 D4: the plan-mode request rides its own per-turn gate —
+      // fail closed, and the cache-key part makes a flip rebuild the toolset.
+      allowPlanModeRequest,
     })
       .filter(def => def.handler !== null) // Skip backend-specific tools (call_llm)
       .map(def => registryTool(def.name, def.inputSchema.shape));

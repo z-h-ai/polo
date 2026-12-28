@@ -143,6 +143,8 @@ export const AutomationMatcherSchema = z.object({
   matcher: z.string().optional(),
   cron: z.string().optional(),
   timezone: z.string().optional(),
+  // POO-565: 'safe' stays accepted for STORED records (decode table turns it
+  // into {ask, plan on}); new records should use the two base modes.
   permissionMode: z.enum(['safe', 'ask', 'allow-all']).optional(),
   labels: z.array(z.string()).optional(),
   enabled: z.boolean().optional(),

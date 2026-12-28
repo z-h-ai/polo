@@ -4,6 +4,7 @@
  * browser_tool should be allowed in safe/Explore mode because it is
  * an interactive browsing operation and does not mutate local files/system state.
  */
+import { READ_ONLY_PROBE } from '../../agent/mode-manager.ts';
 import { describe, it, expect } from 'bun:test';
 import { shouldAllowToolInMode } from '../../agent/mode-manager.ts';
 
@@ -20,7 +21,7 @@ const browserToolNames = [
 describe('browser tools permission mode handling', () => {
   it('allows browser_tool in safe mode', () => {
     for (const toolName of browserToolNames) {
-      const result = shouldAllowToolInMode(toolName, {}, 'safe');
+      const result = shouldAllowToolInMode(toolName, {}, READ_ONLY_PROBE);
       expect(result.allowed).toBe(true);
     }
   });

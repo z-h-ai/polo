@@ -375,6 +375,11 @@ export type {
 export type {
   SessionToolContext,
   SessionToolCallbacks,
+  // POO-565 U5: plan submission outcome (unattended vs awaiting review)
+  PlanSubmitToolOutcome,
+  // POO-565 U8: plan-mode confirmation state machine payload/outcome
+  PlanModeRequestPayload,
+  PlanModeRequestOutcome,
   // POO-361: one session-tool argument rejection (observability payload for
   // the hosts' diagnostic wiring, carried by SessionToolContext.onArgsRejected).
   SessionToolArgsRejectedInfo,
@@ -418,6 +423,11 @@ export {
 export {
   // SubmitPlan
   handleSubmitPlan,
+  // POO-566 D4: the proactive plan-mode request (name + schema ride the
+  // handler module; re-exported here from the handlers barrel)
+  handleRequestPlanMode,
+  REQUEST_PLAN_MODE_TOOL_NAME,
+  RequestPlanModeArgsSchema,
   // Config Validate
   handleConfigValidate,
   // Skill Validate
@@ -474,6 +484,8 @@ export {
 
 export type {
   SubmitPlanArgs,
+  // POO-566 D4: the proactive plan-mode request args
+  RequestPlanModeArgs,
   ConfigValidateArgs,
   SkillValidateArgs,
   MermaidValidateArgs,

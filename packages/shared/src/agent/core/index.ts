@@ -63,7 +63,6 @@ export type {
 
 // Constants
 export {
-  PERMISSION_MODE_ORDER,
   PERMISSION_MODE_CONFIG,
   SAFE_MODE_CONFIG,
 } from './types.ts';

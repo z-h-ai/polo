@@ -68,7 +68,7 @@ describe('session persistence header conflict helpers', () => {
       labels: ['disk'],
       isFlagged: true,
       sessionStatus: 'needs-review',
-      permissionMode: 'safe',
+      permissionMode: 'ask',
       hasUnread: false,
       lastReadMessageId: 'm-disk',
       messageCount: 1,
@@ -81,7 +81,7 @@ describe('session persistence header conflict helpers', () => {
     expect(merged.labels).toEqual(['disk'])
     expect(merged.isFlagged).toBe(true)
     expect(merged.sessionStatus).toBe('needs-review')
-    expect(merged.permissionMode).toBe('safe')
+    expect(merged.permissionMode).toBe('ask')
     expect(merged.hasUnread).toBe(false)
     expect(merged.lastReadMessageId).toBe('m-disk')
 

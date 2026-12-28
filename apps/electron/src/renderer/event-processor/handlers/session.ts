@@ -45,6 +45,11 @@ import type {
   PlanProjectionEvent,
   ThinkingActivityEvent,
   Effect,
+  PlanModeChangedEvent,
+  PlanModeUnsupportedEvent,
+  PlanModeRequestEvent,
+  PlanModeRequestResolvedEvent,
+  PlanReviewResolvedEvent,
 } from '../types'
 import type { Message } from '../../../shared/types'
 import { i18n } from '@polo-ai/shared/i18n'
@@ -563,6 +568,86 @@ export function handlePermissionModeChanged(
 }
 
 /**
+ * POO-565: handle plan_mode_changed — forward the overlay value to the App
+ * layer as an effect (mirrors handlePermissionModeChanged).
+ */
+export function handlePlanModeChanged(
+  state: SessionState,
+  event: PlanModeChangedEvent
+): ProcessResult {
+  return {
+    state,
+    effects: [{
+      type: 'plan_mode_changed',
+      sessionId: event.sessionId,
+      planMode: event.planMode,
+      modeVersion: event.modeVersion,
+      changedAt: event.changedAt,
+      changedBy: event.changedBy,
+    }],
+  }
+}
+
+/**
+ * POO-565 U7 (Q20): the plan overlay was refused — the session's backend
+ * cannot host it. No state change; a toast effect carries the localized
+ * notice (the server already settled the state by refusing).
+ */
+export function handlePlanModeUnsupported(
+  state: SessionState,
+  event: PlanModeUnsupportedEvent
+): ProcessResult {
+  return {
+    state,
+    effects: [{
+      type: 'plan_mode_unsupported',
+      sessionId: event.sessionId,
+      reason: event.reason,
+    }],
+  }
+}
+
+/**
+ * POO-567 (D4/Q7-C): handle plan_mode_request — forward the model's
+ * plan-mode confirmation request to the App layer as an effect. The capsule
+ * state itself is per-session App state (mirrors handlePlanModeChanged); the
+ * persisted record rides Session.pendingPlanModeRequest for restart recovery.
+ */
+export function handlePlanModeRequest(
+  state: SessionState,
+  event: PlanModeRequestEvent
+): ProcessResult {
+  return {
+    state,
+    effects: [{
+      type: 'plan_mode_request',
+      sessionId: event.sessionId,
+      request: event.request,
+    }],
+  }
+}
+
+/**
+ * POO-567 (Q22): handle plan_mode_request_resolved — forward the outcome so
+ * the App layer can collapse the capsule (requestId-conditional on the App
+ * side, mirroring question_resolved).
+ */
+export function handlePlanModeRequestResolved(
+  state: SessionState,
+  event: PlanModeRequestResolvedEvent
+): ProcessResult {
+  return {
+    state,
+    effects: [{
+      type: 'plan_mode_request_resolved',
+      sessionId: event.sessionId,
+      requestId: event.requestId,
+      action: event.action,
+    }],
+  }
+}
+
+/**
  * Handle goal_projection (POO-134) — forward the server's authoritative Goal
  * projection to the App layer as an effect. Mirrors handlePermissionModeChanged:
  * the projection is per-session App state (not message state), so the session
@@ -1027,6 +1112,52 @@ export function handlePlanSubmitted(
   return {
     state: {
       session: appendMessage(session, event.message),
+      streaming,
+    },
+    effects: [],
+  }
+}
+
+/**
+ * POO-565 U4: handle plan_review_resolved — stamp the plan message's review
+ * state locally (the main process mutated its own copy in place).
+ *
+ * Review fix: a revise event carries `supersededMessageId` — the OLD plan
+ * message's id. Match by id there: the revise turn may resubmit the SAME
+ * planPath, and planPath matching would mislabel the NEW awaiting plan as
+ * superseded. accept/discard keep the planPath match (they close the overlay;
+ * only one awaiting-review plan exists at a time).
+ */
+export function handlePlanReviewResolved(
+  state: SessionState,
+  event: PlanReviewResolvedEvent
+): ProcessResult {
+  const { session, streaming } = state
+  return {
+    state: {
+      session: {
+        ...session,
+        messages: session.messages.map(m => {
+          const awaiting = (m as { planReviewState?: string }).planReviewState === undefined
+          if (event.supersededMessageId !== undefined) {
+            return m.id === event.supersededMessageId && awaiting
+              ? { ...m, planReviewState: 'superseded' as const }
+              : m
+          }
+          return m.role === 'plan' && m.planPath === event.planPath && awaiting
+            ? {
+              ...m,
+              planReviewState: (event.action === 'accept' ? 'accepted' : event.action === 'revise' ? 'superseded' : 'discarded') as 'accepted' | 'superseded' | 'discarded',
+              // POO-567 review round-2 P1-A: NO live planApprovedBaseMode
+              // stamping here — session.permissionMode on this object is the
+              // load-time value (never updated live; only sessionOptions are),
+              // so stamping it made the card head show a stale mode until
+              // reload. The head resolves via the options map live and the
+              // persisted planApprovedBaseMode after reload.
+            }
+            : m
+        }),
+      },
       streaming,
     },
     effects: [],

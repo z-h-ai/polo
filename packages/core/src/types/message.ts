@@ -428,17 +428,23 @@ export interface Message {
   // U4 gains the three plan info markers: plan_no_progress (the two-rounds
   // stop note), plan_paused (the Stop-button / app-quit paused marker) and
   // plan_completed (the done-fold summary row).
-  // POO-569 B4: gains 'compaction_loop_breaker' — the compaction-loop
-  // breaker's stop note (same 重新发送 affordance family as
-  // compaction_failed, but its own copy explaining manual /compact or a new
-  // session).
+  // POO-569 B4: 'compaction_loop_breaker' — the compaction-loop breaker's
+  // stop note (same 重新发送 affordance family as compaction_failed, but its
+  // own copy explaining manual /compact or a new session).
+  // POO-567 review P1-3: 'plan_mode_declined' — the machine-readable trail
+  // marker for a declined plan-mode request (the realtime info record and the
+  // restart-path continuation user message alike); the transcript renders it
+  // as the remnant divider, never a chat bubble.
   statusType?: 'compacting' | 'compaction_complete' | 'response_interrupted' | 'continuing' | 'verifying'
     | 'no_response' | 'turn_incomplete' | 'turn_stalled' | 'compaction_failed' | 'compaction_loop_breaker'
-    | 'plan_no_progress' | 'plan_paused' | 'plan_completed';
+    | 'plan_no_progress' | 'plan_paused' | 'plan_completed' | 'plan_mode_declined';
   /** POO-481 U4: remaining (non-completed) step count at note time — the note's second line renders it. */
   planRemaining?: number;
   /** POO-481 U4: the final list snapshot a plan_completed row can expand to. */
   planSummary?: PlanMessageSummary;
+  /** POO-567 review P2-1: the base permission mode AT ACCEPT TIME (see the
+   *  StoredMessage leaf below). */
+  planApprovedBaseMode?: 'ask' | 'allow-all';
   // POO-469: why this turn was interrupted. 'app-quit' marks a turn killed by
   // quitting the app (marker pushed on the next launch) — the transcript
   // renders a 「让它接着做」 affordance for it instead of the plain resend one.
@@ -460,6 +466,12 @@ export interface Message {
   }>;
   // Plan-specific fields (for role='plan')
   planPath?: string;  // Path to the plan markdown file
+  /** POO-565 U4: review state of a submitted plan. Absent = awaiting review.
+   *  The REVISE feedback is a separate USER message carrying planReview. */
+  planReviewState?: 'superseded' | 'accepted' | 'discarded';
+  /** POO-565 U4: marker on the REVISE feedback user message linking it to the
+   *  superseded plan it revises. */
+  planReview?: { action: 'revise'; planPath: string };
   // Auth-request-specific fields (for role='auth-request')
   authRequestId?: string;         // Unique ID for the auth request
   authRequestType?: AuthRequestType;
@@ -563,9 +575,12 @@ export interface StoredMessage {
   // info markers + POO-481 'verifying' so a reloaded transcript renders the
   // same localized rows it streamed (writeSessionJsonl serializes the whole
   // message; this union documents what reload consumers may switch on).
+  // POO-567 review P1-3: 'plan_mode_declined' joins — the declined
+  // plan-mode-request trail rides reload the same way (see the streaming
+  // union above).
   statusType?: 'compacting' | 'compaction_complete' | 'response_interrupted' | 'continuing' | 'verifying'
     | 'no_response' | 'turn_incomplete' | 'turn_stalled' | 'compaction_failed' | 'compaction_loop_breaker'
-    | 'plan_no_progress' | 'plan_paused' | 'plan_completed';
+    | 'plan_no_progress' | 'plan_paused' | 'plan_completed' | 'plan_mode_declined';
   /** POO-481 U4: remaining (non-completed) step count at note time (persisted for reload). */
   planRemaining?: number;
   /** POO-481 U4: the final list snapshot a plan_completed row can expand to (persisted for reload). */
@@ -587,6 +602,12 @@ export interface StoredMessage {
   }>;
   // Plan-specific fields (for role='plan')
   planPath?: string;
+  /** POO-565 U4: review state of a submitted plan. Absent = awaiting review. */
+  planReviewState?: 'superseded' | 'accepted' | 'discarded';
+  /** POO-567 review P2-1: the base permission mode AT ACCEPT TIME, stamped on
+   *  the plan message so the approved card header never drifts when the user
+   *  later switches the workspace/session base mode. */
+  planApprovedBaseMode?: 'ask' | 'allow-all';
   // Auth-request-specific fields (for role='auth-request')
   authRequestId?: string;
   authRequestType?: AuthRequestType;

@@ -31,6 +31,30 @@ describe('execution parser', () => {
     expect(parseExecutionArgs(argv('exec', 'hello')).permissionMode).toBe('safe')
   })
 
+  it('POO-565 U7: exec accepts --mode as the plan-state bypass parameter (ask / allow-all run bare)', () => {
+    expect(parseExecutionArgs(argv('exec', '--mode', 'ask', 'hello')).permissionMode).toBe('ask')
+    expect(parseExecutionArgs(argv('exec', '--mode', 'allow-all', 'hello')).permissionMode).toBe('allow-all')
+    // The default and the retired read-only spellings both map to 'safe' —
+    // the plan-on default that decodes to {ask, plan ON} server-side.
+    expect(parseExecutionArgs(argv('exec', '--mode', 'safe', 'hello')).permissionMode).toBe('safe')
+    expect(parseExecutionArgs(argv('exec', '--mode', 'explore', 'hello')).permissionMode).toBe('safe')
+  })
+
+  it('POO-565 U7: run keeps --mode and its bare allow-all default unchanged', () => {
+    expect(parseExecutionArgs(argv('run', 'hello')).permissionMode).toBe('allow-all')
+    expect(parseExecutionArgs(argv('run', '--mode', 'ask', 'hello')).permissionMode).toBe('ask')
+  })
+
+  it('POO-565 U7: an unknown --mode value is a usage error (exit 2) for both commands', () => {
+    let execError: unknown
+    try { parseExecutionArgs(argv('exec', '--mode', 'yolo', 'hello')) } catch (e) { execError = e }
+    expect((execError as Error & { exitCode?: number })?.exitCode).toBe(2)
+    expect((execError as Error)?.message).toContain('invalid --mode value: yolo')
+    let runError: unknown
+    try { parseExecutionArgs(argv('run', '--mode', 'yolo', 'hello')) } catch (e) { runError = e }
+    expect((runError as Error & { exitCode?: number })?.exitCode).toBe(2)
+  })
+
   it('keeps run multi-word positional behavior', () => {
     const result = parseExecutionArgs(argv('run', 'hello', 'from', 'polo'))
     expect(result.kind).toBe('run')

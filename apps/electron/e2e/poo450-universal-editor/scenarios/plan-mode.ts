@@ -1,11 +1,12 @@
 /**
- * UEE-28 — the plan-mode card. The project session seeded with
- * `permissionMode: 'safe'` opens its project file reference tab (the pc
- * fixture world): production reads the mode off the session metadata
- * (ProjectFileTabContent → planMode), shows the read-only plan notice, and
- * the editor mount learns planMode through the same path. A real point-and-
- * say send then swaps the pending card for the 「当前是计划模式」 card with
- * the 「去对话里看方案」 entry — and NO write ever reaches the pipeline.
+ * UEE-28 — the plan-mode card. The project session seeded with the
+ * `planMode: true` overlay (PUI-05 — no retired 'safe' base mode) opens its
+ * project file reference tab (the pc fixture world): production reads the
+ * gate off the session metadata (ProjectFileTabContent → planMode), shows the
+ * read-only plan notice, and the editor mount learns planMode through the
+ * same path. A real point-and-say send then swaps the pending card for the
+ * 「当前是计划模式」 card with the 「去对话里看方案」 entry — and NO write ever
+ * reaches the pipeline.
  */
 import { join } from 'node:path'
 import type { Scenario } from './types'
@@ -32,11 +33,11 @@ const PROJECT_ID = 'prj-apollo-main'
 
 export const PLAN_MODE_CARD: Scenario = {
   id: 'UEE-28',
-  title: '计划模式卡：safe 会话项目文件页签只读提示、指着说发出后换方案卡、文件零写入',
+  title: '计划模式卡：planMode 覆盖会话项目文件页签只读提示、指着说发出后换方案卡、文件零写入',
   unit: 'U14',
   status: 'implemented',
   async run(ctx) {
-    // Land on the SAFE session (production reads the mode off the session).
+    // Land on the plan-overlay session (production reads the gate off the session).
     await gotoSession(ctx, SESSION_PLAN_MODE)
     await settle(ctx, 600)
 

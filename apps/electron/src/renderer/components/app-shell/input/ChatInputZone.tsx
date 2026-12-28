@@ -7,7 +7,9 @@ import { DEFAULT_PERMISSION_MODE, type PermissionMode } from '@polo-ai/shared/ag
 import { isGoalTerminal } from '@polo-ai/shared/protocol'
 import type { SessionStatus } from '@/config/session-status-config'
 import type { BackgroundTask } from '../ActiveTasksBar'
-import { ActiveOptionBadges, PermissionModeDropdown, SessionInfoButton, StateBadge, resolveSessionStateBadge } from '../ActiveOptionBadges'
+import { ActiveOptionBadges, SessionInfoButton, StateBadge, resolveSessionStateBadge } from '../ActiveOptionBadges'
+import { PlanModeChip } from './PlanModeChip'
+import { PlanModeRequestPill } from './PlanModeRequestPill'
 import { GoalStrip } from '../GoalStrip'
 import { PlanStrip } from '../PlanStrip'
 import { InputContainer } from './InputContainer'
@@ -43,6 +45,15 @@ interface ChatInputZoneProps {
   showOptionBadges?: boolean
   permissionMode?: PermissionMode
   onPermissionModeChange?: (mode: PermissionMode) => void
+  /** POO-565/POO-567: the session plan overlay — the chip's gray 计划 face. */
+  planMode?: boolean
+  onPlanModeChange?: (value: boolean) => void
+  /**
+   * POO-567 (Q7-C): the model's pending plan-mode confirmation record —
+   * renders the non-modal capsule above the input; absent = no capsule.
+   */
+  pendingPlanModeRequest?: { requestId: string; reason: string; createdAt: number }
+  onResolvePlanModeRequest?: (action: 'enter' | 'execute') => void
   tasks?: BackgroundTask[]
   sessionId: string
   sessionFolderPath?: string
@@ -71,6 +82,10 @@ export function ChatInputZoneBase({
   // POO-363 规则 01: default to the shared default mode, not a hardcoded one.
   permissionMode = DEFAULT_PERMISSION_MODE,
   onPermissionModeChange,
+  planMode = false,
+  onPlanModeChange,
+  pendingPlanModeRequest,
+  onResolvePlanModeRequest,
   tasks = [],
   sessionId,
   sessionFolderPath,
@@ -135,10 +150,17 @@ export function ChatInputZoneBase({
   const toolbarState = resolveSessionStateBadge(currentSessionStatus, sessionStatuses)
   const toolbarLeadingSlot = showToolbarSlots ? (
     <>
-      <PermissionModeDropdown
+      {/* POO-567 (Q1-A): the single three-state chip — 完全访问（紫）/
+          计划（灰）/ 变更前确认（琥珀）— replaces the mode-only dropdown
+          in the desktop composer toolbar. Shift+Tab keeps its own two-state
+          overlay round trip (AppShell); clicking here opens the detail
+          rows. */}
+      <PlanModeChip
         variant="toolbar"
         permissionMode={permissionMode}
+        planMode={planMode}
         onPermissionModeChange={onPermissionModeChange}
+        onPlanModeChange={onPlanModeChange}
         goalModeActive={goalModeArmed || (!!goal && !goalTerminal)}
         goalRunning={!!goal && !goalTerminal}
         onGoalModeToggle={() => setGoalModeActive(v => !v)}
@@ -221,6 +243,8 @@ export function ChatInputZoneBase({
           showModeAndState={compactMode || isStructuredInput ? undefined : false}
           permissionMode={permissionMode}
           onPermissionModeChange={onPermissionModeChange}
+          planMode={planMode}
+          onPlanModeChange={onPlanModeChange}
           goalModeActive={goalModeArmed || (!!goal && !goalTerminal)}
           goalRunning={!!goal && !goalTerminal}
           onGoalModeToggle={() => setGoalModeActive(v => !v)}
@@ -317,26 +341,54 @@ export function ChatInputZoneBase({
         </div>
       )}
 
-      <InputErrorBoundary
-        sessionId={sessionId}
-        resetKey={inputResetKey}
-        onClearDraft={handleClearDraft}
-      >
-        <InputContainer
-          {...inputProps}
-          compactMode={compactMode}
-          permissionMode={permissionMode}
-          onPermissionModeChange={onPermissionModeChange}
-          labels={labels}
-          sessionLabels={sessionLabels}
-          onLabelAdd={handleLabelAdd}
-          sessionFolderPath={sessionFolderPath}
-          sessionId={sessionId}
-          currentSessionStatus={currentSessionStatus}
-          toolbarLeadingSlot={toolbarLeadingSlot}
-          toolbarTrailingSlot={toolbarTrailingSlot}
-        />
-      </InputErrorBoundary>
+      {/* POO-567 (Q7-C → review P2-2): the model's plan-mode confirmation
+          capsule floats ABOVE the composer — non-modal, dismissible by either
+          button or by sending a message (the server treats the message as
+          feedback). Absolute over the composer (the composer-card float
+          language: bottom-full + z-20), so it no longer shifts the layout;
+          role="status" makes screen readers announce the pending ask. The
+          relative anchor exists ONLY while a capsule is up — a plain session's
+          DOM stays byte-identical (PLAN-UI-09 golden). */}
+      {(() => {
+        const composer = (
+          <InputErrorBoundary
+            sessionId={sessionId}
+            resetKey={inputResetKey}
+            onClearDraft={handleClearDraft}
+          >
+            <InputContainer
+              {...inputProps}
+              compactMode={compactMode}
+              permissionMode={permissionMode}
+              onPermissionModeChange={onPermissionModeChange}
+              labels={labels}
+              sessionLabels={sessionLabels}
+              onLabelAdd={handleLabelAdd}
+              sessionFolderPath={sessionFolderPath}
+              sessionId={sessionId}
+              currentSessionStatus={currentSessionStatus}
+              toolbarLeadingSlot={toolbarLeadingSlot}
+              toolbarTrailingSlot={toolbarTrailingSlot}
+            />
+          </InputErrorBoundary>
+        )
+        if (!pendingPlanModeRequest) return composer
+        return (
+          <div className="relative">
+            <div
+              role="status"
+              data-testid="plan-mode-request-float"
+              className="pointer-events-none absolute bottom-full left-0 right-0 z-20"
+            >
+              <PlanModeRequestPill
+                request={pendingPlanModeRequest}
+                onResolve={(action) => onResolvePlanModeRequest?.(action)}
+              />
+            </div>
+            {composer}
+          </div>
+        )
+      })()}
     </div>
   )
 }

@@ -311,7 +311,7 @@ describe('钉档与核对路径（卡 B：只紧不松照常叠加）', () => {
   it('safe 钉 read：引用通用（bash）在受限模式实际 read（read 档提示词 + brief 后收窄说明）', async () => {
     const h = makeHarness();
     const coordinator = createDelegateCoordinator(h.deps);
-    const p = coordinator.dispatch({ ...baseInput, agent: '通用' }, { ...CTX, permissionMode: 'safe' });
+    const p = coordinator.dispatch({ ...baseInput, agent: '通用' }, { ...CTX, permissionMode: 'ask' });
     await waitRunIds(h);
     expect(h.requests[0]!.capability).toBe('read');
     expect(String(h.requests[0]!.systemPrompt)).toContain('ONLY use the read-only tools');
@@ -330,7 +330,7 @@ describe('钉档与核对路径（卡 B：只紧不松照常叠加）', () => {
   it('safe + 定义已是 read（探查）：无收窄 → 不追加说明（brief 照常收尾）', async () => {
     const h = makeHarness();
     const coordinator = createDelegateCoordinator(h.deps);
-    const p = coordinator.dispatch({ ...baseInput, agent: '探查' }, { ...CTX, permissionMode: 'safe' });
+    const p = coordinator.dispatch({ ...baseInput, agent: '探查' }, { ...CTX, permissionMode: 'ask' });
     await waitRunIds(h);
     expect(h.requests[0]!.capability).toBe('read');
     const prompt = String(h.requests[0]!.systemPrompt);

@@ -6,7 +6,7 @@ import { toast } from 'sonner'
 import { PanelLeft } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { PanelHeader } from '@/components/app-shell/PanelHeader'
-import { PermissionModeDropdown } from '@/components/app-shell/ActiveOptionBadges'
+import { PlanModeChip } from '@/components/app-shell/input/PlanModeChip'
 import { PanelHeaderCenterButton } from '@/components/ui/PanelHeaderCenterButton'
 import { ProjectContextTabs, ProjectContextViewButtons, type ProjectContextTab } from '@/components/project-context/ProjectContextTabs'
 import { ProjectViewBackButton } from '@/components/project-context/ProjectViewBackButton'
@@ -72,6 +72,8 @@ interface ScopeDraft {
   elementReferences: WebElementReference[]
   projectAssetRefs: ProjectAssetMentionDraft[]
   permissionMode?: PermissionMode
+  /** POO-565: the landing draft's plan-overlay toggle (SHIFT+TAB). */
+  planMode?: boolean
   /** POO-391 缺陷② (fix-E): the workspace default permission mode this
    * draft's picked mode was last validated against — `undefined` means the
    * draft has never been synced under a loaded default (first-load window:
@@ -173,6 +175,14 @@ export function ProjectConversationEmptyState({
   const activePermissionMode: PermissionMode = (
     modeState.key === draftKey ? modeState.mode : draft.permissionMode
   ) ?? defaultPermissionMode ?? DEFAULT_PERMISSION_MODE
+  // POO-567: the plan-overlay half of the draft mirrors into state the same
+  // way — the mutable draft object alone never re-renders, so the chip face
+  // (and the Q3-B placeholder) must read this mirror.
+  const [planState, setPlanState] = useState<{ key: string; value: boolean }>({
+    key: draftKey,
+    value: draft.planMode === true,
+  })
+  const activePlanMode = planState.key === draftKey ? planState.value : draft.planMode === true
 
   const handlePermissionModeChange = useCallback((mode: PermissionMode) => {
     draft.permissionMode = mode
@@ -185,6 +195,13 @@ export function ProjectConversationEmptyState({
     draft.syncedDefaultPermissionMode = defaultPermissionMode
     setModeState({ key: draftKey, mode })
   }, [draft, draftKey, defaultPermissionMode])
+
+  // POO-567: the landing draft's plan-overlay toggle — the PlanModeChip's
+  // plan row and the FreeFormInput placeholder/compact chip face.
+  const handlePlanModeChange = useCallback((value: boolean) => {
+    draft.planMode = value
+    setPlanState({ key: draftKey, value })
+  }, [draft, draftKey])
 
   // POO-391 缺陷② (fix-E): a NEVER-MESSAGED empty draft follows the workspace
   // permission defaults. 「新建会话」 in a committed space re-lands THIS surface
@@ -508,9 +525,11 @@ export function ProjectConversationEmptyState({
         // instructions) the entry published. Without an entered project the
         // creation stays unbound (the trusted side owns the default binding).
         const entered = getActiveProjectFor(accountId, productSpaceId)
-        const permissionModeOption = draft.permissionMode
-          ? { permissionMode: draft.permissionMode }
-          : {}
+        const permissionModeOption = {
+          ...(draft.permissionMode ? { permissionMode: draft.permissionMode } : {}),
+          // POO-565: the overlay toggle rides into the created session.
+          ...(draft.planMode !== undefined ? { planMode: draft.planMode } : {}),
+        }
         const session = await onCreateSession(workspaceId, entered
           ? {
             ...permissionModeOption,
@@ -630,15 +649,14 @@ export function ProjectConversationEmptyState({
   const projectPaneVisible = projectScope !== null && projectTab !== 'messages'
   const projectPaneKey = `${accountId}:${productSpaceId}:${projectId ?? ''}`
 
-  // POO-249: Shift+Tab cycles permission mode on the landing page when no
-  // project sub-pane (文件/事实) or modal overlay is open.
+  // POO-249 (POO-565): Shift+Tab toggles the landing draft's plan overlay when
+  // no project sub-pane (文件/事实) or modal overlay is open — the base
+  // permission mode is untouched.
   useAction('chat.cyclePermissionMode', () => {
-    const modes = enabledModes && enabledModes.length >= 2
-      ? enabledModes
-      : DEFAULT_CYCLABLE_PERMISSION_MODES
-    const currentIndex = modes.indexOf(activePermissionMode)
-    const nextIndex = currentIndex === -1 ? 0 : (currentIndex + 1) % modes.length
-    handlePermissionModeChange(modes[nextIndex])
+    draft.planMode = !(draft.planMode === true)
+    // POO-567: mirror into state so the chip face re-renders (the mutable
+    // draft alone never triggers a render).
+    setPlanState({ key: draftKey, value: draft.planMode === true })
   }, {
     enabled: () => !projectPaneVisible && !hasOpenOverlay(),
   })
@@ -784,12 +802,16 @@ export function ProjectConversationEmptyState({
               currentModel=""
               permissionMode={activePermissionMode}
               onPermissionModeChange={handlePermissionModeChange}
+              planMode={activePlanMode}
+              onPlanModeChange={handlePlanModeChange}
               enabledModes={enabledModes}
               toolbarLeadingSlot={!isCompactMode ? (
-                <PermissionModeDropdown
+                <PlanModeChip
                   variant="toolbar"
                   permissionMode={activePermissionMode}
+                  planMode={activePlanMode}
                   onPermissionModeChange={handlePermissionModeChange}
+                  onPlanModeChange={handlePlanModeChange}
                 />
               ) : undefined}
               inputValue={composerInputValue}

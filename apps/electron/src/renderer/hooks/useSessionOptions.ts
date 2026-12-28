@@ -23,6 +23,8 @@ export interface SessionOptions {
   permissionMode: PermissionMode
   /** Monotonic version from backend permission mode state (used to ignore stale events) */
   permissionModeVersion?: number
+  /** POO-565: the session-level plan-mode overlay (read-only enforced when true). */
+  planMode?: boolean
   /** Session-level thinking level — sticky, persisted. See {@link ThinkingLevel}. */
   thinkingLevel: ThinkingLevel
 }

@@ -30,6 +30,11 @@ import {
   type StoredCredential,
 } from '@polo-ai/shared/credentials'
 import { RootedSessionStorage, type SessionHeader } from '@polo-ai/shared/sessions'
+// POO-565 U7 (Q21): the plan-mode refusal on a Claude backend surfaces as a localized UsageError.
+import { i18n } from '@polo-ai/shared/i18n'
+// POO-565 review P1-4: the create gate keys on the DECODED plan state (the
+// user's intent), not on the subcommand — run --mode safe errors like exec.
+import { decodePermissionState } from '@polo-ai/shared/sessions/permission-state-codec'
 import { CliRpcClient } from './client.ts'
 import {
   acquireCliThreadLease,
@@ -55,6 +60,19 @@ import {
 import { PROVIDER_ENV_KEYS } from './provider-env.ts'
 import { spawnServer, type SpawnedServer } from './server-spawner.ts'
 import { stderrErrorLine, stderrLabel, stripAnsi } from './terminal-output.ts'
+
+/**
+ * POO-565 review P1-4: the ONE shared mapping from the server's plan-mode
+ * refusal to the localized UsageError (create + resume both land here).
+ * Declared `never` so the control flow after a caught invoke is provably
+ * unreachable (the callers' result variables are definitely assigned).
+ */
+function throwPlanModeUsageError(error: unknown): never {
+  if (error instanceof Error && error.message.includes('PLAN_MODE_BACKEND_UNSUPPORTED')) {
+    throw new UsageError(i18n.t('cli.planMode.unsupportedBackend'))
+  }
+  throw error
+}
 
 export interface ConfigurationScope {
   id: string
@@ -1207,7 +1225,17 @@ export async function executeTurn(
     let sessionId = record.metadata.mainSessionId
     currentSessionId = sessionId
     if (!sessionId) {
-      const created = await client.invoke('sessions:create', workspace.id, {
+      // POO-565 U7 (Q21): exec's default 'safe' decodes to {ask, plan ON} —
+      // the plan state is the COMMAND'S default, so a backend that cannot
+      // host the overlay must fail LOUDLY (planModePolicy 'require'), with
+      // the bypass parameter in the message, instead of silently degrading.
+      // 'run' keeps its bare allow-all default (unchanged).
+      //
+      // POO-565 review P1-4: 'require' keys on the DECODED plan state — the
+      // user's intent — not on the subcommand: `run --mode safe` is an
+      // explicit plan-state request and errors the same way as exec, while
+      // run's default allow-all stays plan-OFF and never gates.
+      let createOptions: Record<string, unknown> = {
         permissionMode: args.permissionMode,
         enabledSourceSlugs: args.sources.length > 0 ? args.sources : undefined,
         workingDirectory,
@@ -1215,7 +1243,16 @@ export async function executeTurn(
         origin: args.kind === 'run' ? 'cli-run' : 'cli-exec',
         model: resolvedConnection.model,
         llmConnection: resolvedConnection.connection?.slug,
-      }) as { id: string }
+      }
+      if (decodePermissionState({ permissionMode: args.permissionMode })?.planMode === true) {
+        createOptions = { ...createOptions, planModePolicy: 'require' }
+      }
+      let created: { id: string }
+      try {
+        created = await client.invoke('sessions:create', workspace.id, createOptions) as { id: string }
+      } catch (error) {
+        throwPlanModeUsageError(error)
+      }
       sessionId = created.id
       currentSessionId = sessionId
       await updateCliThread(record, { mainSessionId: sessionId })
@@ -1225,10 +1262,20 @@ export async function executeTurn(
         type: 'updateWorkingDirectory',
         dir: workingDirectory,
       })
-      await client.invoke('sessions:command', sessionId, {
-        type: 'setPermissionMode',
-        mode: args.permissionMode,
-      })
+      // POO-565 review P1-4: resume re-asserts the exec default ('safe' → plan
+      // ON) through the same server gate as create — a Claude-backend session
+      // throws PLAN_MODE_BACKEND_UNSUPPORTED and surfaces the SAME localized
+      // UsageError (the adjudicated contract: resume errors too, the criterion
+      // is user intent). An explicit resume --mode ask/allow-all decodes plan
+      // OFF and never gates.
+      try {
+        await client.invoke('sessions:command', sessionId, {
+          type: 'setPermissionMode',
+          mode: args.permissionMode,
+        })
+      } catch (error) {
+        throwPlanModeUsageError(error)
+      }
       if (resolvedConnection.model || resolvedConnection.connection) {
         await client.invoke(
           'session:setModel',
@@ -1352,6 +1399,8 @@ Options:
   --last                  Select the most recently used matching Thread
   --workspace <id>        Override the configuration workspace
   -C, --cd <dir>          Override the execution directory
+  --mode <mode>           safe/explore, ask, or allow-all (default: safe; a
+                          plan-on target on an unsupported backend errors)
   --yolo                  Use Polo allow-all permission mode
   --dangerously-bypass-approvals-and-sandbox
   --json                  Emit stable JSONL events
@@ -1408,6 +1457,8 @@ Options:
   --workspace <id>       Configuration workspace
   -C, --cd <dir>         Execution directory
   --yolo                  Use Polo allow-all permission mode
+  --mode <mode>           safe/explore, ask, or allow-all (default: safe; a
+                          plan-on target on an unsupported backend errors)
   --dangerously-bypass-approvals-and-sandbox
   --json                  Emit stable JSONL events
   -m, --model <id>        Invocation-only model

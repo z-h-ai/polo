@@ -7,9 +7,9 @@
  * POO-450 U14 additions vs poo449:
  * - the file pool mirrors THIS harness's fixtures (markdown × 3 / text / the
  *   reused poo449 office+pdf binaries) so file tabs read REAL files;
- * - a PLAN-MODE project session (`permissionMode: 'safe'`) — UEE-28 reads the
- *   mode exactly like production (sessionMetaMap → planMode → the editor's
- *   plan-mode card).
+ * - a PLAN-MODE project session (`planMode: true` overlay, PUI-05) — UEE-28
+ *   reads the gate exactly like production (sessionMetaMap → planMode → the
+ *   editor's plan-mode card).
  */
 import type { Message, Session } from '../../src/shared/types'
 import type {
@@ -381,16 +381,18 @@ const secondProjectSessionFixture: FixtureSession & { messages: FixtureMessage[]
   isFlagged: false,
 }
 
-/** UEE-28: the plan (safe) mode session — production reads the mode off the
- * session metadata (`permissionMode === 'safe'` → planMode). */
-const planModeSessionFixture: FixtureSession & { messages: FixtureMessage[]; permissionMode: string } = {
+/** UEE-28: the plan-mode session — production reads the read-only gate off
+ * the session's planMode OVERLAY (PUI-05: no longer a permission-mode
+ * spelling; the retired 'safe' base mode is gone). */
+const planModeSessionFixture: FixtureSession & { messages: FixtureMessage[]; permissionMode: string; planMode: boolean } = {
   id: SESSION_PLAN_MODE,
   workspaceId: WORKSPACE_ID,
   workspaceName: PROJECT_NAME,
   productSpaceId: PRODUCT_SPACE_ID,
   projectId: PROJECT_ID,
   accountId: ACCOUNT_ID,
-  permissionMode: 'safe',
+  permissionMode: 'ask',
+  planMode: true,
   name: 'Apollo 计划模式会话',
   preview: '计划模式：助手只给方案。',
   createdAt: Date.parse('2026-12-17T21:00:00+08:00'),
