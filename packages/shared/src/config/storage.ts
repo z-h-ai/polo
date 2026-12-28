@@ -20,6 +20,17 @@ import {
   withCrossProcessFileLockSync,
 } from '../utils/files.ts';
 import { CONFIG_DIR } from './paths.ts';
+import {
+  // POO-579 U2: workspace identity self-healing. recovery.ts is read-only
+  // against the user's data and never mints a new identity; this module stays
+  // the only writer of the config (and the last-good copy / reset marker /
+  // identity anchors it maintains).
+  CONFIG_LAST_GOOD_FILE,
+  CONFIG_RESET_MARKER_FILE,
+  recoverStoredConfig,
+  getWorkspaceIdentityPath,
+  type WorkspaceIdentity,
+} from './recovery.ts';
 import type { StoredAttachment, StoredMessage } from '@polo-ai/core/types';
 import type { Plan } from '../agent/plan-types.ts';
 import type { PermissionMode } from '../agent/mode-manager.ts';
@@ -42,6 +53,12 @@ export type { ContextOnDemandSetting };
 
 // Re-export CONFIG_DIR for convenience (centralized in paths.ts)
 export { CONFIG_DIR } from './paths.ts';
+
+// POO-579 U2: re-export the recovery seam so consumers of this module (and the
+// `@polo-ai/shared/config` barrel) can probe prior-data traces without a deep
+// import; recovery.ts itself stays import-free of this module at runtime.
+export { recoverStoredConfig, workspaceDataTracesExist } from './recovery.ts';
+export type { StoredConfigRecovery, WorkspacesRecoverySource, WorkspaceIdentity } from './recovery.ts';
 
 // Re-export base types from core (single source of truth)
 export type {
@@ -471,6 +488,22 @@ function writeConfigUnlocked(config: StoredConfig): void {
     JSON.stringify(storageConfig, null, 2),
     0o600,
   );
+
+  // POO-579 U2: keep a last-known-good copy (same content, same atomic
+  // write). The main file is renamed into place BEFORE the copy is
+  // refreshed, so the copy is always the previous-or-current GOOD config —
+  // the two files can never be corrupted by the same partial write. A copy
+  // write failure must not fail the config write itself; recovery then
+  // falls through to the identity anchors (recovery.ts step 2).
+  try {
+    atomicWriteFileSync(
+      CONFIG_LAST_GOOD_FILE,
+      JSON.stringify(storageConfig, null, 2),
+      0o600,
+    );
+  } catch (error) {
+    debug('[config] failed to refresh last-good config copy:', error instanceof Error ? error.message : error);
+  }
 }
 
 /**
@@ -523,7 +556,31 @@ export function initializeStoredConfigIfMissing(initial: StoredConfig): boolean 
   ensureConfigDir();
   return withCrossProcessFileLockSync(CONFIG_TRANSACTION_LOCK, () => {
     if (loadStoredConfigFromDisk()) return false;
+
+    // POO-579 U2: a missing/unreadable config no longer means "new identity".
+    // Try the self-healing order first (last-good copy → claimed anchors →
+    // lone un-anchored data dir); only when nothing is recoverable does the
+    // caller's `initial` config land. The boolean keeps its meaning ("an
+    // initialization action happened"), and every outcome lands as a
+    // `config_recovered { source }` diagnostic record. The diag writer is
+    // reached through the same lazy-import seam as session-scoped-tools
+    // above: a static import here would open the
+    // storage → diag-log → admin client → generative-ui → storage cycle.
+    const recovery = recoverStoredConfig();
+    if (recovery.config) {
+      writeConfigUnlocked(recovery.config);
+      debug(`[config] initialized stored config from recovery (source: ${recovery.source})`);
+      void import('../diagnostics/diag-log.ts').then(m =>
+        m.writeDiagEvent({ event: 'config_recovered', source: recovery.source }),
+      ).catch(() => {});
+      return true;
+    }
+
     writeConfigUnlocked(initial);
+    debug(`[config] initialized stored config fresh (source: created${recovery.notes ? `, ${recovery.notes}` : ''})`);
+    void import('../diagnostics/diag-log.ts').then(m =>
+      m.writeDiagEvent({ event: 'config_recovered', source: 'created' }),
+    ).catch(() => {});
     return true;
   });
 }
@@ -1102,6 +1159,21 @@ export function setAdminConfigVersion(adminConfigVersion: string | undefined): v
 export async function clearAllConfig(): Promise<void> {
   withCrossProcessFileLockSync(CONFIG_TRANSACTION_LOCK, () => {
     if (existsSync(CONFIG_FILE)) rmSync(CONFIG_FILE);
+
+    // POO-579 U2: stamp the deliberate reset BEFORE the remnants go away and
+    // drop the last-good copy, so the next startup's recovery pass cannot
+    // "revive" an identity the user just logged out / reset. Evidence older
+    // than this marker is skipped by recoverStoredConfig.
+    try {
+      atomicWriteFileSync(CONFIG_RESET_MARKER_FILE, `${new Date().toISOString()}\n`, 0o600);
+    } catch (error) {
+      debug('[config] failed to write the config reset marker:', error instanceof Error ? error.message : error);
+    }
+    try {
+      rmSync(CONFIG_LAST_GOOD_FILE, { force: true });
+    } catch (error) {
+      debug('[config] failed to remove the last-good config copy:', error instanceof Error ? error.message : error);
+    }
   });
 
   const credentialsFile = join(CONFIG_DIR, 'credentials.enc');
@@ -1273,6 +1345,26 @@ export function addWorkspace(workspace: Omit<Workspace, 'id' | 'createdAt' | 'sl
 
     if (!isValidWorkspace(newWorkspace.rootPath)) {
       createWorkspaceAtPath(newWorkspace.rootPath, newWorkspace.name);
+    }
+
+    // POO-579 U2: anchor the freshly minted identity next to the workspace's
+    // data directory (<CONFIG_DIR>/workspaces/<UUID>/identity.json). If
+    // config.json is ever lost, this file proves which identity the data
+    // directory (and its messaging bindings) belonged to. createWorkspaceAtPath
+    // creates the workspace FOLDER at rootPath and must stay anchor-free —
+    // the anchor belongs to the global-UUID data dir, not the folder.
+    // Best-effort: an anchor write failure must not fail adding the workspace.
+    try {
+      const identity: WorkspaceIdentity = {
+        id: newWorkspace.id,
+        name: newWorkspace.name,
+        rootPath: toPortablePath(newWorkspace.rootPath),
+        slug: newWorkspace.slug,
+        createdAt: newWorkspace.createdAt,
+      };
+      atomicWriteFileSync(getWorkspaceIdentityPath(newWorkspace.id), JSON.stringify(identity, null, 2), 0o600);
+    } catch (error) {
+      debug('[config] failed to write workspace identity anchor:', error instanceof Error ? error.message : error);
     }
 
     config.workspaces.push(newWorkspace);
