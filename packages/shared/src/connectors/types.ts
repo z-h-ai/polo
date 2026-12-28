@@ -146,6 +146,24 @@ export type ConnectorConnectFailureReason =
   | WecomConnectFailureReason
   | ConnectorMessagingFailureReason
 
+/**
+ * POO-576/579: WHY a connect attempt ended without 'connected', in the
+ * renderer's five explanatory-bucket vocabulary (the raw per-family
+ * `reason` above stays the machine truth). `not_confirmed` = the user never
+ * confirmed inside the connector app, `network` = unstable connectivity,
+ * `permission_missing` = the chat/messaging permission was never granted,
+ * `tool_error` = the connector's official component failed, `path_too_long`
+ * = the local storage location exceeds an OS limit, `qr_expired` = the QR
+ * code timed out without a scan.
+ */
+export type ConnectorFailureDetail =
+  | 'not_confirmed'
+  | 'network'
+  | 'permission_missing'
+  | 'tool_error'
+  | 'path_too_long'
+  | 'qr_expired'
+
 /** Payload of the `connectors:changed` push (main → every renderer). */
 export interface ConnectorInstancesChanged {
   accountId: string
@@ -156,6 +174,12 @@ export interface ConnectorInstancesChanged {
    * POO-486: the terminal failure of the connect flow that CAUSED this
    * push (the row already went back to idle in `instances`). Absent for
    * plain connect/disconnect pushes — the renderer turns it into one toast.
+   * POO-576/579: `detail` optionally carries the coarse failure bucket above
+   * so the toast can explain WHY (absent = the generic copy).
    */
-  lastConnectFailure?: { connectorId: ConnectorId; reason: ConnectorConnectFailureReason }
+  lastConnectFailure?: {
+    connectorId: ConnectorId
+    reason: ConnectorConnectFailureReason
+    detail?: ConnectorFailureDetail
+  }
 }

@@ -97,6 +97,10 @@ export const RPC_CHANNELS = {
     CREATE: 'workspaces:create',
     CHECK_SLUG: 'workspaces:checkSlug',
     UPDATE_REMOTE: 'workspaces:updateRemote',
+    /** POO-576/579: Main → renderer push when a broken workspace config was
+     * recovered (backup / anchors / unique / created). Read-only, no handler;
+     * payload: WorkspacesRecoveryNotice. */
+    RECOVERY_NOTICE: 'workspaces:recoveryNotice',
   },
   window: {
     GET_WORKSPACE: 'window:getWorkspace',
