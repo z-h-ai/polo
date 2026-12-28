@@ -76,7 +76,7 @@ const { act, cleanup, fireEvent, render, screen, waitFor } = await import('@test
 const { toast } = await import('sonner')
 const { ConnectorMarketView } = await import('../ConnectorMarketView')
 const { FirstRunSetupDialog } = await import('@/components/home/FirstRunSetupDialog')
-const { __resetPairingPromptStateForTests, setPairingCodeRetryMsForTests } = await import('@/hooks/useConnectorPairingPrompt')
+const { __resetPairingPromptStateForTests, setPairingCodeRetryMsForTests, setPairingPromptNowForTests } = await import('@/hooks/useConnectorPairingPrompt')
 
 function row(connectorId: string, status: 'connecting' | 'connected', extra: Partial<ConnectionInstance> = {}): ConnectionInstance {
   return { connectorId: connectorId as ConnectionInstance['connectorId'], status, ...extra }
@@ -197,6 +197,7 @@ beforeEach(async () => {
 afterEach(() => {
   cleanup()
   setPairingCodeRetryMsForTests(null)
+  setPairingPromptNowForTests(null)
 })
 
 const PAIRED_EN = i18n.t('connector.pair.paired')
@@ -387,6 +388,48 @@ describe('POO-578 U7 配对码弹窗', () => {
     await waitFor(() => expect(screen.getByTestId('connector-market-view')).toBeTruthy())
     await waitFor(() => expect(screen.getByTestId('connector-card-pair-wecom')).toBeTruthy())
     // 给钩子一个空转周期：无过渡就不弹。
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(screen.queryByTestId('connector-pairing-dialog')).toBeNull()
+    expect(connectorsClaimCode).not.toHaveBeenCalled()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// PAIR-01 微信修正（真机 e2e C11）: WeChat's row is written ONLY on the
+// gateway's 'connected' event — there is no observable connecting phase, so
+// the transition trigger never fires for a fresh WeChat connect. A FIRST-SEEN
+// connected row whose connectedAt is fresh (< 60s) IS the completed connect
+// and auto-raises; a stale or missing connectedAt (restart restore, PAIR-09)
+// stays quiet behind the amber button. (Form ③ — the observable
+// connecting→connected transition — stays pinned by the「自动触发一次」case
+// above, which carries no connectedAt.)
+// ---------------------------------------------------------------------------
+
+describe('PAIR-01 首见「刚连上」判据（微信一次写入行）', () => {
+  it('①首见 connected + connectedAt 在 60 秒内 → 视为刚连上，自动弹', async () => {
+    const FIXED_T0 = Date.now()
+    setPairingPromptNowForTests(() => FIXED_T0)
+    connectorsClaimCode.mockImplementation(async () => ({
+      code: '135790',
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    }))
+    store = [row('wecom', 'connected', { connectedAt: new Date(FIXED_T0 - 5_000).toISOString() })]
+    render(tree(createElement(ConnectorMarketView)))
+    await waitFor(() => expect(screen.getByTestId('connector-market-view')).toBeTruthy())
+    // 首见（无过渡可观察）也弹，取码随之而来。
+    const dialog = await screen.findByTestId('connector-pairing-dialog')
+    expect(dialog.textContent).toContain(DESC_EN)
+    await waitFor(() => expect(screen.getByTestId('connector-pairing-code').textContent).toBe('135 790'))
+    expect(connectorsClaimCode.mock.calls[0]).toEqual(['wecom'])
+  })
+
+  it('②首见 connected 但 connectedAt 超过 60 秒（重启恢复旧行）→ 不弹，琥珀兜底', async () => {
+    const FIXED_T0 = Date.now()
+    setPairingPromptNowForTests(() => FIXED_T0)
+    store = [row('wecom', 'connected', { connectedAt: new Date(FIXED_T0 - 90_000).toISOString() })]
+    render(tree(createElement(ConnectorMarketView)))
+    await waitFor(() => expect(screen.getByTestId('connector-market-view')).toBeTruthy())
+    await waitFor(() => expect(screen.getByTestId('connector-card-pair-wecom')).toBeTruthy())
     await new Promise((resolve) => setTimeout(resolve, 50))
     expect(screen.queryByTestId('connector-pairing-dialog')).toBeNull()
     expect(connectorsClaimCode).not.toHaveBeenCalled()
