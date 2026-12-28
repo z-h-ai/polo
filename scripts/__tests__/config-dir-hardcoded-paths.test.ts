@@ -36,6 +36,10 @@ const WHITELIST: Record<string, string> = {
   // 迁移前的旧凭据位置默认值，有意不跟随配置目录；靠这个标记注释说明理由。
   'packages/shared/src/credentials/backends/secure-storage.ts':
     'POO-551: intentional legacy location',
+  // POO-579 U1：真实配置目录守卫自身要与 paths.ts 同规则算出「真实默认目录」
+  // （realpath 归一化比对与放行留痕都用它）；判定与留痕函数集中在这一处。
+  'packages/shared/src/config/real-config-guard.ts':
+    'join(homedir(), \'.polo-ai\')',
 }
 
 /** 整文件拷贝后单独运行的模块，运行时导入只允许 node: 内置。 */

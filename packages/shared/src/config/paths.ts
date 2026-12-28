@@ -13,6 +13,16 @@
 
 import { homedir } from 'os';
 import { join } from 'path';
+import { assertTestProcessConfigDir } from './real-config-guard.ts';
+
+// POO-579 U1：测试预载链路（bun test preload 会在测试进程 env 里设置
+// POLO_AI_REAL_CONFIG_GUARD=1）上的机器闸——测试进程解析到真实默认配置目录
+// （POLO_AI_CONFIG_DIR 未设，或被外部显式指过去）时立即抛错；放行开关
+// POLO_AI_ALLOW_REAL_CONFIG_DIR=1 时改为留痕放行。只在标记存在时判定：
+// 产品进程不会有该标记，正常启动零行为变化。
+if (process.env.POLO_AI_REAL_CONFIG_GUARD === '1') {
+  assertTestProcessConfigDir(process.env.POLO_AI_CONFIG_DIR || join(homedir(), '.polo-ai'));
+}
 
 // Allow override via environment variable for multi-instance dev
 // Falls back to default ~/.polo-ai/ for production and non-numbered dev folders

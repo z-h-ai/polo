@@ -24,15 +24,29 @@
  * 跟随配置目录（POO-551），仅凭据迁移的旧位置有意保留（secure-storage.ts
  * 的 DEFAULT_CREDENTIALS_DIR）。
  *
- * 不干预原则：测试代码或跑测试的人自己设了 `POLO_AI_CONFIG_DIR` 时不做任何事。
+ * 不干预原则：测试代码或跑测试的人自己设了 `POLO_AI_CONFIG_DIR` 时不做任何事
+ * ——但有一个例外（POO-579 U1 机器闸）：那个值指向真实默认配置目录
+ * `~/.polo-ai`（realpath 归一化，含其内部）时是硬失败——未放行则打印明确错误
+ * 并 `process.exit(1)`，拒绝跑测试；放行开关 `POLO_AI_ALLOW_REAL_CONFIG_DIR=1`
+ * 打开时向真实目录的 `logs/config-guard-bypass.log` 写一行留痕后放行。判定与
+ * 留痕实现在 packages/shared/src/config/real-config-guard.ts，本脚本薄封装。
  *
  * 生命周期：实测 `bun test` 结束时不发 `exit`/`beforeExit`，靠不住退出钩子清理；
  * 每个一次性目录带 `.owner`（pid），由后续测试单元启动时的清扫按「属主是否
  * 还活着」回收（属主死后有 60 秒宽限，另有 7 天硬上限兜底），没有属主且
  * 超过 24 小时的目录按时间兜底删除（见 sweepStaleIsolatedConfigDirs）。
  *
- * 本模块必须静默：不打印任何东西；任何异常都在顶层被吞掉并退回原状
- * （环境变量保持原样），绝不因入口自身的问题让测试进程跑不起来。
+ * 静默原则与例外：本模块平时不打印任何东西；除真实配置目录闸外的任何异常
+ * 都在顶层被吞掉并退回原状（环境变量保持原样），绝不因入口自身的问题让测试
+ * 进程跑不起来。真实配置目录闸是刻意安排的硬失败：命中即向 stderr 打印明确
+ * 错误（哪个进程、哪个目录、怎么放行）并退出——这不是入口自身的问题，
+ * 是闸该拦的事。
+ *
+ * 子进程标记：preload 顶层在 bootstrap 之后设置
+ * `POLO_AI_REAL_CONFIG_GUARD=1`（必须先于任何子进程创建；preload 先于一切
+ * 测试代码执行，天然满足）。fork/spawn 继承环境的测试子进程由此带上标记，
+ * paths.ts 的测试进程闸（「测试进程禁止解析到真实配置目录」）才能在
+ * 手写子进程环境、隔离变量被过滤掉的场合兜底生效（POO-579 漏洞 ②）。
  */
 import {
   copyFileSync,
@@ -47,6 +61,11 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import {
+  RealConfigDirGuardError,
+  enforceRealConfigDirGuard,
+  REAL_CONFIG_GUARD_ENV,
+} from '../../packages/shared/src/config/real-config-guard.ts'
 
 /** 一次性配置目录的前缀，也用于清扫识别。 */
 const ISOLATED_CONFIG_DIR_PREFIX = 'polo-test-config-'
@@ -82,6 +101,8 @@ export interface IsolateConfigDirOptions {
   configDefaultsSourcePath?: string
   /** mkdtemp 的父目录；默认 os.tmpdir()。 */
   parentDir?: string
+  /** 测试注入的替身「真实默认配置目录」；真实配置目录闸用它与 env 值比对，默认本机真实默认目录。 */
+  realConfigDirProbe?: string
 }
 
 /** 本文件在 scripts/test-support/ 下，仓库根是上两级。 */
@@ -111,7 +132,9 @@ function readOwnerPid(dir: string): number | null {
 
 /**
  * 给 env 设置一个一次性的测试配置目录，返回是否真的新建了目录。
- * - env.POLO_AI_CONFIG_DIR 已有非空值：什么都不做，返回 false；
+ * - env.POLO_AI_CONFIG_DIR 已有非空值：真实配置目录闸放行（未命中或
+ *   POLO_AI_ALLOW_REAL_CONFIG_DIR=1 放行留痕）后什么都不做返回 false；命中且
+ *   未放行时抛 RealConfigDirGuardError（preload 顶层据此打印并 exit(1)）；
  * - 否则 mkdtemp 一个 `polo-test-config-` 目录、写入 `.owner`（当前 pid）、
  *   拷入 `config-defaults.json`，再把 env 指过去，返回 true；
  * - 预置失败（源缺失或不可读）：删掉刚建的目录并返回 false，环境变量保持原样
@@ -120,6 +143,18 @@ function readOwnerPid(dir: string): number | null {
 export function isolateConfigDir(env: NodeJS.ProcessEnv, options: IsolateConfigDirOptions = {}): boolean {
   const existing = env.POLO_AI_CONFIG_DIR
   if (typeof existing === 'string' && existing.length > 0) {
+    // POO-579 U1：外部显式把 POLO_AI_CONFIG_DIR 指到真实默认目录（如
+    // boot01/boot04 那样的用法）时由机器闸拒绝；放行则写留痕后照旧不干预。
+    enforceRealConfigDirGuard(
+      existing,
+      'preload-explicit',
+      hit => new RealConfigDirGuardError(
+        `测试进程的 POLO_AI_CONFIG_DIR 指向真实配置目录：${hit}`
+        + `（进程 pid=${process.pid} argv0=${process.argv0 ?? ''}；`
+        + `放行方式：POLO_AI_ALLOW_REAL_CONFIG_DIR=1，放行会留痕）`,
+      ),
+      { realDir: options.realConfigDirProbe },
+    )
     return false
   }
 
@@ -237,8 +272,10 @@ export function sweepStaleIsolatedConfigDirsIfDue(now: number, listDir: string =
 }
 
 /**
- * preload 顶层入口：只有真的新建了目录才触发节流清扫；任何异常都吞掉，
- * 兜底后环境变量保持原样（退回「和原来一样」的行为）。
+ * preload 顶层入口：只有真的新建了目录才触发节流清扫；除真实配置目录闸外的
+ * 任何异常都吞掉，兜底后环境变量保持原样（退回「和原来一样」的行为）。
+ * 真实配置目录闸（RealConfigDirGuardError）是刻意安排的硬失败：打印明确错误
+ * 并退出，绝不退回「拿真实目录跑测试」的原状。
  */
 function bootstrap(): boolean {
   let created = false
@@ -247,11 +284,23 @@ function bootstrap(): boolean {
     if (created) {
       sweepStaleIsolatedConfigDirsIfDue(Date.now())
     }
-  } catch {
-    // 隔离失败：环境变量保持原样。
+  } catch (error) {
+    if (error instanceof RealConfigDirGuardError) {
+      // POO-579 U1：闸命中——说明哪个进程、哪个目录、怎么放行，然后拒绝跑。
+      console.error(`[real-config-guard] 拒绝启动测试：${(error as Error).message}`)
+      process.exit(1)
+    }
+    // 其余异常：隔离失败，环境变量保持原样。
   }
   return created
 }
 
 /** 仅当本模块顶层这次调用真的新建了一次性目录（即 preload 接线生效）时为 true。 */
 export const entryCreatedIsolatedDir: boolean = bootstrap()
+
+/**
+ * POO-579 U1：子进程守卫标记。设置在 preload 顶层（先于任何测试代码与子进程
+ * 创建），fork/spawn 继承环境的测试子进程由此带上标记，paths.ts 的测试进程
+ * 闸才能在「手写子进程环境、隔离变量被过滤掉」的场合兜底生效。
+ */
+process.env[REAL_CONFIG_GUARD_ENV] = '1'

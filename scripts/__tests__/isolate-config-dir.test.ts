@@ -15,6 +15,16 @@ import {
 } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join, sep } from 'node:path'
+import {
+  ALLOW_REAL_CONFIG_DIR_ENV,
+  RealConfigDirGuardError,
+  assertNotRealConfigDir,
+  assertTestProcessConfigDir,
+  guardEnabled,
+  isRealDefaultConfigDir,
+  recordBypass,
+  BYPASS_LOG_FILE_NAME,
+} from '../../packages/shared/src/config/real-config-guard.ts'
 
 // 先抓「本测试文件被加载时」的环境状态，再动态导入被测模块：静态导入会把模块
 // 求值提到一切语句之前——子目录裸跑（没有 preload）时模块会在导入瞬间自己建
@@ -287,5 +297,199 @@ describe('isolate-config-dir test entry', () => {
     expect(sweepStaleIsolatedConfigDirsIfDue(now, sandbox)).toBe(true)
     expect(existsSync(deadOwned)).toBe(false)
     expect(readFileSync(stampPath, 'utf8')).toBe(String(now))
+  })
+
+  it('preload 设置了子进程守卫标记 POLO_AI_REAL_CONFIG_GUARD=1（先于测试代码，继承环境的 fork/spawn 子进程会带上）', () => {
+    // POO-579 U1：paths.ts 的测试进程闸只认这个标记；preload 顶层在 bootstrap
+    // 之后、任何子进程创建之前设置。
+    expect(process.env.POLO_AI_REAL_CONFIG_GUARD).toBe('1')
+  })
+})
+
+/**
+ * POO-579 U1：真实配置目录守卫（real-config-guard.ts）单测。
+ * 一律用临时目录替身当「真实默认目录」（realDir 注入），绝不真的指向本机
+ * `~/.polo-ai`；放行开关用注入 env 或有界还原的 process.env 改写。
+ */
+describe('real-config-guard (POO-579 U1)', () => {
+  /** 替身「真实默认目录」：临时目录本身 + 其下的 .polo-ai 形态各测一次。 */
+  function makeFakeRealDir(): string {
+    const fake = mkdtempSync(join(tmpdir(), 'polo-real-config-guard-'))
+    cleanupPaths.push(fake)
+    return fake
+  }
+
+  it('isRealDefaultConfigDir：命中替身真实目录本身与其内部；无关目录、空值不命中', () => {
+    const fakeReal = makeFakeRealDir()
+
+    expect(isRealDefaultConfigDir(fakeReal, { realDir: fakeReal })).toBe(true)
+    expect(isRealDefaultConfigDir(join(fakeReal, 'workspaces', 'a'), { realDir: fakeReal })).toBe(true)
+    // 不存在也会被建出来的内部路径同样命中（判路径，不判存在）。
+    expect(isRealDefaultConfigDir(join(fakeReal, 'not-created-yet'), { realDir: fakeReal })).toBe(true)
+
+    const other = mkdtempSync(join(tmpdir(), 'polo-real-config-guard-other-'))
+    cleanupPaths.push(other)
+    expect(isRealDefaultConfigDir(other, { realDir: fakeReal })).toBe(false)
+    expect(isRealDefaultConfigDir(join(tmpdir(), 'polo-test-config-somewhere'), { realDir: fakeReal })).toBe(false)
+    expect(isRealDefaultConfigDir('', { realDir: fakeReal })).toBe(false)
+  })
+
+  it('isRealDefaultConfigDir：符号链接与 /var→/private/var 形态经 realpath 归一后仍命中', () => {
+    const fakeReal = mkdtempSync(join(tmpdir(), 'polo-real-config-guard-symlink-'))
+    cleanupPaths.push(fakeReal)
+    // 直接在尚不存在的路径上建目录符号链接（mkdtemp 出来的空目录再 rmSync
+    // 在 bun 上有 EFAULT 的坑，绕开）。
+    const linked = join(tmpdir(), `polo-real-config-guard-link-${crypto.randomUUID()}`)
+    symlinkSync(fakeReal, linked, 'dir')
+    cleanupPaths.push(linked)
+
+    expect(isRealDefaultConfigDir(linked, { realDir: fakeReal })).toBe(true)
+
+    // macOS 的 mkdtemp 返回 /var/... 而 realpath 解析成 /private/var/...：
+    // 两种形态必须判为同一目录（若本机 tmpdir 无符号链接、两种形态字面相等，
+    // 上面 linked 用例已覆盖等价归一，这里跳过形态差断言）。
+    const rawForm = mkdtempSync(join(tmpdir(), 'polo-real-config-guard-varform-'))
+    cleanupPaths.push(rawForm)
+    const realForm = realpathSync(rawForm)
+    if (rawForm !== realForm) {
+      expect(isRealDefaultConfigDir(rawForm, { realDir: realForm })).toBe(true)
+    }
+  })
+
+  it('guardEnabled：仅 POLO_AI_ALLOW_REAL_CONFIG_DIR=1 视为放行；默认读 process.env', () => {
+    expect(guardEnabled({})).toBe(false)
+    expect(guardEnabled({ [ALLOW_REAL_CONFIG_DIR_ENV]: '0' })).toBe(false)
+    expect(guardEnabled({ [ALLOW_REAL_CONFIG_DIR_ENV]: 'true' })).toBe(false)
+    expect(guardEnabled({ [ALLOW_REAL_CONFIG_DIR_ENV]: '1' })).toBe(true)
+
+    const previous = process.env[ALLOW_REAL_CONFIG_DIR_ENV]
+    try {
+      delete process.env[ALLOW_REAL_CONFIG_DIR_ENV]
+      expect(guardEnabled()).toBe(false)
+      process.env[ALLOW_REAL_CONFIG_DIR_ENV] = '1'
+      expect(guardEnabled()).toBe(true)
+    } finally {
+      if (previous === undefined) delete process.env[ALLOW_REAL_CONFIG_DIR_ENV]
+      else process.env[ALLOW_REAL_CONFIG_DIR_ENV] = previous
+    }
+  })
+
+  it('assertTestProcessConfigDir：命中且未放行即抛错，错误信息含目录与放行开关名', () => {
+    const fakeReal = makeFakeRealDir()
+    const candidate = join(fakeReal, 'workspaces')
+
+    expect(() => assertTestProcessConfigDir(candidate, { realDir: fakeReal, env: {} }))
+      .toThrow(RealConfigDirGuardError)
+    try {
+      assertTestProcessConfigDir(candidate, { realDir: fakeReal, env: {} })
+    } catch (error) {
+      const message = (error as Error).message
+      expect(message).toContain(candidate)
+      expect(message).toContain('测试进程禁止解析到真实配置目录')
+      expect(message).toContain(ALLOW_REAL_CONFIG_DIR_ENV)
+    }
+
+    // 未命中：不抛。
+    expect(() => assertTestProcessConfigDir(join(tmpdir(), 'elsewhere'), { realDir: fakeReal, env: {} }))
+      .not.toThrow()
+  })
+
+  it('assertTestProcessConfigDir：放行开关打开时不抛错，且 recordBypass 落到替身目录的 logs/', () => {
+    const fakeReal = makeFakeRealDir()
+    const bypassLog = join(fakeReal, 'logs', BYPASS_LOG_FILE_NAME)
+
+    assertTestProcessConfigDir(fakeReal, { realDir: fakeReal, env: { [ALLOW_REAL_CONFIG_DIR_ENV]: '1' } })
+
+    const lines = readFileSync(bypassLog, 'utf8').trim().split('\n')
+    expect(lines).toHaveLength(1)
+    const entry = JSON.parse(lines[0]!) as { reason: string; time: string; pid: number; argv0: string }
+    expect(entry.reason).toBe('paths:CONFIG_DIR')
+    expect(entry.pid).toBe(process.pid)
+    expect(Number.isNaN(Date.parse(entry.time))).toBe(false)
+    expect(typeof entry.argv0).toBe('string')
+  })
+
+  it('assertNotRealConfigDir：命中未放行抛错（含 where 与目录）；放行时留痕 reason=env:<where>', () => {
+    const fakeReal = makeFakeRealDir()
+
+    expect(() => assertNotRealConfigDir(fakeReal, 'unit-where', { realDir: fakeReal, env: {} }))
+      .toThrow(/unit-where/)
+    try {
+      assertNotRealConfigDir(fakeReal, 'unit-where', { realDir: fakeReal, env: {} })
+    } catch (error) {
+      expect((error as Error).message).toContain(fakeReal)
+    }
+
+    assertNotRealConfigDir(fakeReal, 'unit-where', {
+      realDir: fakeReal,
+      env: { [ALLOW_REAL_CONFIG_DIR_ENV]: '1' },
+      timestamp: new Date(0),
+      pid: 4242,
+      argv0: 'guard-test',
+    })
+    const lines = readFileSync(join(fakeReal, 'logs', BYPASS_LOG_FILE_NAME), 'utf8').trim().split('\n')
+    const entry = JSON.parse(lines[lines.length - 1]!) as { reason: string; time: string; pid: number; argv0: string }
+    expect(entry.reason).toBe('env:unit-where')
+    expect(entry.pid).toBe(4242)
+    expect(entry.argv0).toBe('guard-test')
+    expect(entry.time).toBe(new Date(0).toISOString())
+  })
+
+  it('recordBypass：多次放行各追加一行，不覆盖既有留痕', () => {
+    const fakeReal = makeFakeRealDir()
+    const bypassLog = join(fakeReal, 'logs', BYPASS_LOG_FILE_NAME)
+
+    recordBypass('first', { realDir: fakeReal, pid: 1, argv0: 'a' })
+    recordBypass('second', { realDir: fakeReal, pid: 2, argv0: 'b' })
+
+    const lines = readFileSync(bypassLog, 'utf8').trim().split('\n')
+    expect(lines).toHaveLength(2)
+    expect((JSON.parse(lines[0]!) as { reason: string }).reason).toBe('first')
+    expect((JSON.parse(lines[1]!) as { reason: string }).reason).toBe('second')
+  })
+
+  it('isolateConfigDir：外部把 POLO_AI_CONFIG_DIR 预设为（替身）真实默认目录 → RealConfigDirGuardError，env 保持原值', () => {
+    const fakeReal = makeFakeRealDir()
+    const presetDir = join(fakeReal, 'workspaces')
+    const sandbox = mkdtempSync(join(tmpdir(), 'polo-isolate-sandbox-'))
+    cleanupPaths.push(sandbox)
+    const fakeEnv: NodeJS.ProcessEnv = { POLO_AI_CONFIG_DIR: presetDir }
+    // 放行开关必须在关的状态下测拒绝路径（机器上若已显式放行，这里临时关掉）。
+    const previous = process.env[ALLOW_REAL_CONFIG_DIR_ENV]
+    try {
+      delete process.env[ALLOW_REAL_CONFIG_DIR_ENV]
+      expect(() => isolateConfigDir(fakeEnv, { parentDir: sandbox, realConfigDirProbe: fakeReal }))
+        .toThrow(RealConfigDirGuardError)
+    } finally {
+      if (previous === undefined) delete process.env[ALLOW_REAL_CONFIG_DIR_ENV]
+      else process.env[ALLOW_REAL_CONFIG_DIR_ENV] = previous
+    }
+    // 拒绝路径不动 env、不建任何目录。
+    expect(fakeEnv.POLO_AI_CONFIG_DIR).toBe(presetDir)
+    expect(readdirSync(sandbox)).toEqual([])
+    // 未放行：不留痕。
+    expect(existsSync(join(fakeReal, 'logs', BYPASS_LOG_FILE_NAME))).toBe(false)
+  })
+
+  it('isolateConfigDir：放行开关打开 → 放行（返回 false、env 不变）且 recordBypass 以 preload-explicit 落到替身目录', () => {
+    const fakeReal = makeFakeRealDir()
+    const sandbox = mkdtempSync(join(tmpdir(), 'polo-isolate-sandbox-'))
+    cleanupPaths.push(sandbox)
+    const fakeEnv: NodeJS.ProcessEnv = { POLO_AI_CONFIG_DIR: fakeReal }
+    const previous = process.env[ALLOW_REAL_CONFIG_DIR_ENV]
+    try {
+      process.env[ALLOW_REAL_CONFIG_DIR_ENV] = '1'
+      const created = isolateConfigDir(fakeEnv, { parentDir: sandbox, realConfigDirProbe: fakeReal })
+      expect(created).toBe(false)
+      expect(fakeEnv.POLO_AI_CONFIG_DIR).toBe(fakeReal)
+    } finally {
+      if (previous === undefined) delete process.env[ALLOW_REAL_CONFIG_DIR_ENV]
+      else process.env[ALLOW_REAL_CONFIG_DIR_ENV] = previous
+    }
+
+    const lines = readFileSync(join(fakeReal, 'logs', BYPASS_LOG_FILE_NAME), 'utf8').trim().split('\n')
+    expect(lines).toHaveLength(1)
+    expect((JSON.parse(lines[0]!) as { reason: string }).reason).toBe('preload-explicit')
+    expect(readdirSync(sandbox)).toEqual([])
   })
 })
