@@ -15,7 +15,6 @@ function flattenValues(obj: Record<string, unknown>): string[] {
 // regenerate after adding or renaming channels, rewrite this block from
 // `JSON.stringify(flattenValues(RPC_CHANNELS).sort(), null, 2)`.
 const EXPECTED_CHANNELS: string[] = [
-[
   "LLM_Connection:changed",
   "LLM_Connection:delete",
   "LLM_Connection:get",
