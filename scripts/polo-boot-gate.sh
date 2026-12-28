@@ -40,7 +40,9 @@ APP_BIN="$APP/Contents/MacOS/$(basename "$APP" | sed 's/\.app$//')"
 
 WINDOW_S="${POLO573_BOOT_WINDOW_S:-60}"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/poo573-boot-gate.XXXXXX")"
-trap 'pkill -9 -f "poo573-boot-gate-sentinel" 2>/dev/null' EXIT
+# POO-579 U1 复审条目 6：退出时清掉整个一次性工作目录（含所有 *-config 副本
+# 与日志），不给真实目录的副本留残骸；sentinel 进程照旧清。
+trap 'pkill -9 -f "poo573-boot-gate-sentinel" 2>/dev/null; rm -rf "$WORK"' EXIT
 INSTANCE=$(( (RANDOM % 700) + 200 ))
 PORT=$(( (RANDOM % 5000) + 30000 ))
 
@@ -72,14 +74,31 @@ boot_once() {
 
 # POO-579 U1: 测试与验收绝不直接对真实配置目录启动。真实目录存在时先整份
 # 拷贝到一次性工作目录再对副本启动；不存在则直接建一次性目录。
+# 复审条目 6：拷贝前用 `cd + pwd -P` 把源解析成真实路径——`~/.polo-ai` 是
+# 符号链接时 `cp -R` 会把链接本身拷过去、副本启动仍然落在链接本体（真实目录）
+# 上；解析后的源是链接指向的本体目录，拷出来的才是真副本。cp 失败时先删掉
+# 半成品副本再返回失败。
 copy_or_create_config_workdir() {
   local dst="$1"
+  local src
   if [ -d "$HOME/.polo-ai" ]; then
-    cp -R "$HOME/.polo-ai" "$dst" || { echo "BOOT gate ERROR: copy real config failed: $HOME/.polo-ai -> $dst" >&2; return 1; }
+    src="$(cd "$HOME/.polo-ai" && pwd -P)" || { echo "BOOT gate ERROR: resolve real config path failed: $HOME/.polo-ai" >&2; return 1; }
+    if ! cp -R "$src" "$dst"; then
+      echo "BOOT gate ERROR: copy real config failed: $src -> $dst" >&2
+      rm -rf "$dst"
+      return 1
+    fi
   else
     mkdir -p "$dst" || { echo "BOOT gate ERROR: mkdir failed: $dst" >&2; return 1; }
   fi
 }
+
+# 真实配置目录的真实路径（不存在则为空）；boot03 用它拒绝把真实目录当复现
+# 状态目录启动。
+REAL_CONFIG_REALPATH=""
+if [ -d "$HOME/.polo-ai" ]; then
+  REAL_CONFIG_REALPATH="$(cd "$HOME/.polo-ai" && pwd -P)"
+fi
 
 scenario_boot01() {
   local cfg="$WORK/boot01-config"
@@ -111,6 +130,14 @@ scenario_boot03() {
   if [ -z "$cfg" ] || [ ! -f "$cfg/credentials.enc" ]; then
     echo "BOOT boot03 SKIP POLO573_REPRO_CONFIG not set or has no credentials.enc"
     return 0
+  fi
+  # POO-579 U1 复审条目 6：复现状态目录也不许就是真实配置目录（或在其内部）
+  # ——boot01/boot04 已改为对副本启动，boot03 用外部目录，同样要拒真实路径。
+  local cfg_real
+  cfg_real="$(cd "$cfg" && pwd -P)" || cfg_real="$cfg"
+  if [ -n "$REAL_CONFIG_REALPATH" ] && { [ "$cfg_real" = "$REAL_CONFIG_REALPATH" ] || [ "${cfg_real#"$REAL_CONFIG_REALPATH"/}" != "$cfg_real" ]; }; then
+    echo "BOOT boot03 FAIL POLO573_REPRO_CONFIG 指向真实配置目录（或其内部），拒绝启动: $cfg"
+    return 1
   fi
   local out; out="$(boot_once "$cfg" boot03)"; local r; r="$(echo "$out" | awk '{print $1}')"
   if [[ "$r" == BOOT_OK* ]]; then

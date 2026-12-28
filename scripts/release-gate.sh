@@ -38,9 +38,13 @@
 # POO-579 U1 机器闸（macOS）：三步门禁整体跑在 sandbox-exec 沙箱里——拒绝
 # 读写真实配置目录（`$HOME/.polo-ai` 的 realpath），门禁跑完后用 `log show`
 # 审计沙箱 deny 条目，出现涉真实配置目录的访问即门禁失败（fail-closed）。
-# 非 macOS（CI 的 linux runner）保持原路径直跑（沙箱是 macOS 专属）。
-# `POLO_AI_ALLOW_REAL_CONFIG_DIR=1` 时守卫放行但门禁结论会醒目标出
-# 「本次放行了真实目录写入」。
+# 沙箱起跑前先用同一 profile 故意 deny 读一次真实目录（金丝雀）：读被拦才算
+# 沙箱真的在工作；审计时要求金丝雀的 deny 条目能在 log show 里找到，找不到
+# 即门禁失败——防「成功但看不见」的 fail-open。
+# 放行开关 POLO_AI_ALLOW_REAL_CONFIG_DIR 只在门禁之外生效：沙箱是更强的闸，
+# 本脚本不读它，沙箱内一律拒绝读写真实配置目录。
+# 非 macOS（CI 的 linux runner）保持原路径直跑（沙箱是 macOS 专属），结论行
+# 会标注「沙箱证明仅 macOS」。
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -56,14 +60,9 @@ if [ -d "$HOME/.polo-ai" ]; then
   REAL_CONFIG_DIR="$(cd "$HOME/.polo-ai" && pwd -P)"
 fi
 
-# 放行开关被设置时的醒目提示（list 与 run 模式都提示）。
-allow_real_config_dir_notice() {
-  if [ "${POLO_AI_ALLOW_REAL_CONFIG_DIR:-}" = "1" ]; then
-    echo "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!" >&2
-    echo "!! POLO_AI_ALLOW_REAL_CONFIG_DIR=1：本次放行了真实目录写入，" >&2
-    echo "!! 守卫被有意绕过（放行留痕在 ~/.polo-ai/logs/config-guard-bypass.log）" >&2
-    echo "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!" >&2
-  fi
+# 固定口径说明（list 与 run 模式都输出）：放行开关与沙箱的关系。
+allow_switch_note() {
+  echo "note (POO-579 U1): 放行开关 POLO_AI_ALLOW_REAL_CONFIG_DIR 只在门禁之外生效；门禁沙箱内一律拒绝读写真实配置目录"
 }
 
 step_command() {
@@ -98,7 +97,8 @@ while [ "$#" -gt 0 ]; do
       shift
       ;;
     -h|--help)
-      sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'
+      # 头部说明打印到 set 行为止（动态范围，段落加长不再被行数截断）。
+      sed -n '2,/^set -uo pipefail$/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -127,10 +127,11 @@ if [ "$mode" = "list" ]; then
   done
   if [ "$IS_MACOS" -eq 1 ]; then
     echo "sandbox (POO-579 U1): sandbox-exec，deny file-read*/file-write* $REAL_CONFIG_DIR"
+    echo "canary (POO-579 U1): 沙箱起跑前故意 deny 读一次真实目录，审计要求该条目在 log show 里可见"
   else
     echo "sandbox (POO-579 U1): 跳过（非 macOS，沙箱是 macOS 专属；CI linux runner 直跑）"
   fi
-  allow_real_config_dir_notice
+  allow_switch_note
   echo "release gate: list only (nothing executed)"
   exit 0
 fi
@@ -152,6 +153,28 @@ if [ "$IS_MACOS" -eq 1 ]; then
   esac
   SANDBOX_PROFILE="$(printf '(version 1)(allow default)(deny file-read* file-write* (subpath "%s"))(allow process-exec (with no-sandbox) (literal "/bin/ps"))' "$REAL_CONFIG_DIR")"
   echo "sandbox (POO-579 U1): sandbox-exec，deny file-read*/file-write* $REAL_CONFIG_DIR"
+
+  # 金丝雀（POO-579 U1 复审条目 7）：三步起跑前，用同一个 profile 故意读一次
+  # 真实配置目录——必须被沙箱拦下（exit ≠ 0）。拦不住说明沙箱没在工作，
+  # 直接 fail-closed；拦住了，这条 deny 就是审计的「可见性锚点」：审计阶段
+  # 要求它在 log show 里找得到，找不到同样门禁失败（防「成功但看不见」）。
+  # stderr 只用于诊断提示（EPERM 措辞随系统语言变化，不作硬判据）。
+  CANARY_START_TIME="$(date '+%Y-%m-%d %H:%M:%S')"
+  echo "── sandbox canary: 预期被拒的真实目录读取（deny 生效性证明）"
+  canary_stderr="$(sandbox-exec -p "$SANDBOX_PROFILE" /bin/ls "$REAL_CONFIG_DIR" 2>&1 >/dev/null)"
+  canary_rc=$?
+  if [ "$canary_rc" -eq 0 ]; then
+    echo "── sandbox canary → FAILED（沙箱没有拦住真实目录读取，fail-closed）" >&2
+    exit 2
+  fi
+  case "$canary_stderr" in
+    *'Operation not permitted'*|*'不允许的操作'*) canary_hint="EPERM confirmed" ;;
+    *) canary_hint="stderr: ${canary_stderr:-<empty>}（可见性以门禁后的 log show 审计为准）" ;;
+  esac
+  echo "── sandbox canary → denied as expected（rc=${canary_rc}，${canary_hint}）"
+  # 留 1 秒间隔：让金丝雀 deny 条目的时间戳严格落在门禁窗口之外，
+  # 「金丝雀窗口 / 门禁窗口」两段 log show 审计互不越界。
+  sleep 1
 fi
 
 GATE_START_TIME="$(date '+%Y-%m-%d %H:%M:%S')"
@@ -183,36 +206,63 @@ for step in "${steps[@]}"; do
   fi
 done
 
-# POO-579 U1：门禁跑完后审计沙箱 deny 日志——涉真实配置目录的访问（deny 且
-# 路径含 .polo-ai）即门禁失败。log show 本身失败按失败处理（fail-closed：机器
-# 闸不允许「无法核对」静默变绿）。非 macOS 无沙箱，跳过审计。
+# POO-579 U1：门禁跑完后审计沙箱 deny 日志——两段核对，都 fail-closed：
+# 1. 金丝雀可见性：起跑前那个「预期被拒」的读取必须能在 log show 里找到
+#    （deny 且涉 .polo-ai）。找不到说明「沙箱在拦」与「日志看得见」脱节，
+#    后面的零条目审计就没有证明力，按失败处理（复审条目 7）。
+# 2. 门禁窗口零条目：三步起跑之后的窗口内，涉真实配置目录的 deny 条目出现
+#    即门禁失败。log show 本身失败也按失败处理（机器闸不允许「无法核对」
+#    静默变绿）。非 macOS 无沙箱，跳过两段审计。
 if [ "$IS_MACOS" -eq 1 ]; then
+  CANARY_AUDIT_LOG="${TMPDIR:-/tmp}/release-gate-sandbox-canary.$$.log"
   SANDBOX_AUDIT_LOG="${TMPDIR:-/tmp}/release-gate-sandbox-deny.$$.log"
-  echo "── sandbox audit: log show（deny 且路径含 .polo-ai 的条目）"
+  echo "── sandbox audit: 金丝雀条目可见性（canary 窗口内必须有一条涉 .polo-ai 的 deny）"
+  if /usr/bin/log show --start "$CANARY_START_TIME" --end "$GATE_START_TIME" --style compact --predicate 'eventMessage CONTAINS "Sandbox:"' >"$CANARY_AUDIT_LOG" 2>&1; then
+    if grep -F 'deny(' "$CANARY_AUDIT_LOG" | grep -F '.polo-ai' >/dev/null; then
+      echo "── sandbox audit → canary visible（沙箱确实拦了，且 log show 看得见）"
+      rm -f "$CANARY_AUDIT_LOG"
+    else
+      echo "── sandbox audit → FAILED（金丝雀 deny 条目在 log show 里找不到：拦截与审计脱节，fail-closed；日志见 ${CANARY_AUDIT_LOG}）"
+      fail=1
+    fi
+  else
+    echo "── sandbox audit → FAILED（金丝雀窗口 log show 失败，无法核对可见性，日志见 ${CANARY_AUDIT_LOG}）"
+    fail=1
+  fi
+
+  echo "── sandbox audit: log show（门禁窗口内 deny 且路径含 .polo-ai 的条目）"
   if /usr/bin/log show --start "$GATE_START_TIME" --style compact --predicate 'eventMessage CONTAINS "Sandbox:"' >"$SANDBOX_AUDIT_LOG" 2>&1; then
     if grep -F 'deny(' "$SANDBOX_AUDIT_LOG" | grep -F '.polo-ai' >/dev/null; then
-      echo "── sandbox audit → FAILED（沙箱内发生了对真实配置目录的访问，deny 日志见 $SANDBOX_AUDIT_LOG）"
+      echo "── sandbox audit → FAILED（沙箱内发生了对真实配置目录的访问，deny 日志见 ${SANDBOX_AUDIT_LOG}）"
       fail=1
     else
       echo "── sandbox audit → ok（无涉真实配置目录的 deny 条目）"
       rm -f "$SANDBOX_AUDIT_LOG"
     fi
   else
-    echo "── sandbox audit → FAILED（log show 失败，无法核对沙箱 deny 条目，日志见 $SANDBOX_AUDIT_LOG）"
+    echo "── sandbox audit → FAILED（log show 失败，无法核对沙箱 deny 条目，日志见 ${SANDBOX_AUDIT_LOG}）"
     fail=1
   fi
 fi
 
 if [ "$fail" -ne 0 ]; then
   echo "release gate: FAILED（发版门禁未过，不要收尾发车）"
-  allow_real_config_dir_notice
   exit 1
 fi
 # POO-492 review P1-9: a --only rerun is a single-step debug run — it says
 # which step is green and never claims the gate itself.
+# 非 macOS 结论行加后缀（复审条目 8）：没有沙箱证明，只说明检查本身绿。
 if [ "$only_mode" -eq 1 ]; then
-  echo "release gate: ${steps[*]} green（单步复跑不算门禁过；门禁过只能由无参数全量绿得出）"
+  if [ "$IS_MACOS" -eq 1 ]; then
+    echo "release gate: ${steps[*]} green（单步复跑不算门禁过；门禁过只能由无参数全量绿得出）"
+  else
+    echo "release gate: ${steps[*]} green（单步复跑不算门禁过；门禁过只能由无参数全量绿得出）（沙箱证明仅 macOS）"
+  fi
 else
-  echo "release gate: all green（门禁过）"
+  if [ "$IS_MACOS" -eq 1 ]; then
+    echo "release gate: all green（门禁过）"
+  else
+    echo "release gate: all green（门禁过）（沙箱证明仅 macOS）"
+  fi
 fi
-allow_real_config_dir_notice
+allow_switch_note

@@ -9,13 +9,26 @@ import { describe, expect, it } from "bun:test";
 const scriptPath = join(import.meta.dir, "release-gate.sh");
 const script = readFileSync(scriptPath, "utf8");
 
+// 指向一次性目录的替身 HOME：被测脚本顶层会 `[ -d "$HOME/.polo-ai" ]` 解析
+// 真实配置目录——泳道沙箱 deny 真实目录时那是元数据触碰、会进 log show 审计
+// （POO-579 U1 复审条目 7）。--list/--dry-run/参数校验不依赖真实路径本身，
+// 用替身 HOME 让子脚本解析到替身目录，避免审计窗口内的触碰。
+const fakeHomeForGate = `${process.env.TMPDIR ?? "/tmp"}poo579-gate-fake-home`;
+
 function runGate(args: string[]): { status: number; stdout: string; stderr: string } {
   const result = spawnSync("bash", [scriptPath, ...args], {
     encoding: "utf8",
     cwd: join(import.meta.dir, ".."),
-    // POO-579 U1：密封 env 也要把隔离变量传下去（本测试在 bun test preload 下
-    // 跑时 POLO_AI_CONFIG_DIR 已是一次性目录，透传即可）。
-    env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", POLO_AI_CONFIG_DIR: process.env.POLO_AI_CONFIG_DIR ?? "" },
+    // POO-579 U1：密封 env 也要把隔离变量与守卫标记成对传下去（复审条目 10）：
+    // 本测试在 bun test preload 下跑时 POLO_AI_CONFIG_DIR 已是一次性目录，
+    // POLO_AI_REAL_CONFIG_GUARD=1 让子进程里的 paths.ts 测试进程闸保持同款
+    // 判定；两者都为空（无 preload 直跑）时子进程退回未标记状态，行为不变。
+    env: {
+      PATH: process.env.PATH ?? "",
+      HOME: fakeHomeForGate, // real-config-exempt: HOME 指向一次性替身目录，不碰真实配置目录
+      POLO_AI_CONFIG_DIR: process.env.POLO_AI_CONFIG_DIR ?? "",
+      POLO_AI_REAL_CONFIG_GUARD: process.env.POLO_AI_REAL_CONFIG_GUARD ?? "",
+    },
   });
   return { status: result.status ?? -1, stdout: result.stdout, stderr: result.stderr };
 }
@@ -59,6 +72,19 @@ describe("release-gate.sh step list", () => {
     // the full run; the --only path has its own single-step line.
     expect(script).toContain('release gate: ${steps[*]} green（单步复跑不算门禁过；门禁过只能由无参数全量绿得出）');
     expect(script).toContain('echo "release gate: all green（门禁过）"');
+  });
+
+  it("POO-579 U1 review: sandbox never reads the allow switch; canary and audit are pinned", () => {
+    // 复审条目 3：发版门禁不认放行开关——沙箱是更强的闸；口径说明必须出现。
+    expect(script).toContain("放行开关 POLO_AI_ALLOW_REAL_CONFIG_DIR 只在门禁之外生效");
+    expect(script).not.toContain("allow_real_config_dir_notice");
+    // 复审条目 7：金丝雀（预期被拒的真实目录读取）+ 审计要求金丝雀条目可见。
+    // 变量引用带花括号是刻意的：bash 3.2 会把紧邻的多字节标点首字节并进
+    // 变量名（$X，→ 查找 X\xef），审计路径此前从未真正执行过，这里钉住。
+    expect(script).toContain('sandbox-exec -p "$SANDBOX_PROFILE" /bin/ls "$REAL_CONFIG_DIR"');
+    expect(script).toContain("── sandbox audit → FAILED（金丝雀 deny 条目在 log show 里找不到：拦截与审计脱节，fail-closed；日志见 ${CANARY_AUDIT_LOG}）");
+    // 复审条目 8：非 macOS 结论行标注沙箱证明仅 macOS。
+    expect(script).toContain("（沙箱证明仅 macOS）");
   });
 
   it("rejects an unknown step with usage", () => {

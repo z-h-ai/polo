@@ -159,7 +159,9 @@ describe('release-lane-check CLI', () => {
         config,
         ...extraArgs,
       ],
-      { encoding: 'utf8', env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '', ...env } },
+      // POO-579 U1 复审条目 10：密封 env 成对透传隔离变量与守卫标记（都为空时
+      // 子进程退回未标记状态，行为不变）。
+      { encoding: 'utf8', env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '', POLO_AI_CONFIG_DIR: process.env.POLO_AI_CONFIG_DIR ?? '', POLO_AI_REAL_CONFIG_GUARD: process.env.POLO_AI_REAL_CONFIG_GUARD ?? '', ...env } },
     )
     return { status: result.status ?? -1, stdout: result.stdout, stderr: result.stderr }
   }
@@ -211,8 +213,8 @@ describe('release-lane-check CLI', () => {
         '--config',
         config,
       ],
-      // POO-579 U1：密封 env 也透传隔离变量（preload 已设的一次性配置目录）。
-      { encoding: 'utf8', env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '', POLO_AI_CONFIG_DIR: process.env.POLO_AI_CONFIG_DIR ?? '', GITHUB_ACTIONS: 'true' } },
+      // POO-579 U1：密封 env 也透传隔离变量（preload 已设的一次性配置目录）与守卫标记（复审条目 10）。
+      { encoding: 'utf8', env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '', POLO_AI_CONFIG_DIR: process.env.POLO_AI_CONFIG_DIR ?? '', POLO_AI_REAL_CONFIG_GUARD: process.env.POLO_AI_REAL_CONFIG_GUARD ?? '', GITHUB_ACTIONS: 'true' } },
     )
     expect(result.status).toBe(1)
     const lines = result.stdout.trim().split('\n')
@@ -228,8 +230,8 @@ describe('release-lane-check CLI', () => {
     expect(badCommit.stderr).toContain('下一步')
     const usage = spawnSync('bun', [script, 'nonsense'], {
       encoding: 'utf8',
-      // POO-579 U1：密封 env 也透传隔离变量（preload 已设的一次性配置目录）。
-      env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '', POLO_AI_CONFIG_DIR: process.env.POLO_AI_CONFIG_DIR ?? '' },
+      // POO-579 U1：密封 env 也透传隔离变量（preload 已设的一次性配置目录）与守卫标记（复审条目 10）。
+      env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '', POLO_AI_CONFIG_DIR: process.env.POLO_AI_CONFIG_DIR ?? '', POLO_AI_REAL_CONFIG_GUARD: process.env.POLO_AI_REAL_CONFIG_GUARD ?? '' },
     })
     expect(usage.status).toBe(1)
     expect(usage.stderr).toContain('Usage:')

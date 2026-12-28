@@ -64,6 +64,7 @@ import { join } from 'node:path'
 import {
   RealConfigDirGuardError,
   enforceRealConfigDirGuard,
+  setRejectLogDir,
   REAL_CONFIG_GUARD_ENV,
 } from '../../packages/shared/src/config/real-config-guard.ts'
 
@@ -283,6 +284,13 @@ function bootstrap(): boolean {
     created = isolateConfigDir(process.env)
     if (created) {
       sweepStaleIsolatedConfigDirsIfDue(Date.now())
+      // POO-579 U1 复审条目 4：一次性目录建好后注册为拒绝留痕目标——此后本
+      // 进程内任何真实目录拒绝（如测试中途的 assertNotRealConfigDir）除 stderr
+      // 前缀行外，同内容追加一份到该目录的 guard-rejects.log。
+      const dir = process.env.POLO_AI_CONFIG_DIR
+      if (typeof dir === 'string' && dir.length > 0) {
+        setRejectLogDir(dir)
+      }
     }
   } catch (error) {
     if (error instanceof RealConfigDirGuardError) {
