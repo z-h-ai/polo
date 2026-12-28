@@ -1034,7 +1034,6 @@
   "connector.fail.generic": "接続が完了しませんでした。しばらくしてからもう一度お試しください。",
   "connector.fail.retry": "もう一度試す",
   "connector.fail.spawnFailed": "接続プログラムを起動できませんでした。しばらくしてからもう一度お試しください。",
-  "connector.fail.userCancelled": "接続をキャンセルしました。",
   "connector.feishu.authorizeOpening": "Feishu の認証ページを開いています。Polo ウィンドウ内でスキャンして認証してください。",
   "connector.feishu.connectFailed": "Feishu への接続が完了しませんでした。しばらくしてからもう一度お試しください。",
   "connector.feishu.fail.messagingUnavailable": "Feishu のメッセージ権限を有効にできず、接続は完了しませんでした。もう一度接続できます。",

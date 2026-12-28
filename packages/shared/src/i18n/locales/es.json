@@ -1034,7 +1034,6 @@
   "connector.fail.generic": "La conexión no se completó. Inténtalo más tarde.",
   "connector.fail.retry": "Reintentar",
   "connector.fail.spawnFailed": "No se pudo iniciar el programa de conexión. Inténtalo más tarde.",
-  "connector.fail.userCancelled": "Conexión cancelada.",
   "connector.feishu.authorizeOpening": "Abriendo la página de autorización de Feishu: escanea y confirma en la ventana de Polo.",
   "connector.feishu.connectFailed": "La conexión con Feishu no se completó. Inténtalo de nuevo más tarde.",
   "connector.feishu.fail.messagingUnavailable": "No se pudo activar el permiso de mensajería de Feishu, así que la conexión no se completó. Puedes conectar de nuevo.",

@@ -48,7 +48,8 @@ const ACCOUNT_ID = 'account-u2'
 const SPACE_ID = 'space-u2'
 
 let store: ConnectionInstance[] = []
-let changedListener: ((update: { accountId: string; productSpaceId: string; instances: ConnectionInstance[] }) => void) | null = null
+type ChangedPush = { accountId: string; productSpaceId: string; instances: ConnectionInstance[]; lastConnectFailure?: { connectorId: string; reason: string; detail?: string } }
+let changedListener: ((update: ChangedPush) => void) | null = null
 const connectorsGet = jest.fn(async () => [...store])
 const connectorsConnect = jest.fn(async () => null)
 const connectorsDisconnect = jest.fn(async (connectorId: string) => {
@@ -61,11 +62,19 @@ function pushChanged(): void {
   changedListener?.({ accountId: ACCOUNT_ID, productSpaceId: SPACE_ID, instances: [...store] })
 }
 
+/** POO-577 U5: raise a connectors:changed push that carries a connect failure. */
+function pushFailure(failure: { connectorId: string; reason: string; detail?: string }): void {
+  changedListener?.({ accountId: ACCOUNT_ID, productSpaceId: SPACE_ID, instances: [...store], lastConnectFailure: failure })
+}
+
 mock.module('sonner', () => ({
   toast: { error: jest.fn(), success: jest.fn(), info: jest.fn() },
 }))
 
 const { act, cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react')
+// POO-577 U5: the mocked sonner handle (mock.module above registered it) —
+// the failure-toast tests assert on its calls.
+const { toast } = await import('sonner')
 const { ConnectorMarketView } = await import('../ConnectorMarketView')
 const { ConnectCard } = await import('../ConnectCard')
 import { CONNECTOR_PACKAGES } from '@polo-ai/shared/connectors'
@@ -427,5 +436,85 @@ describe('POO-516 V12 ConnectCard setup 态', () => {
     const badge = screen.getByTestId('connector-status-badge-feishu')
     expect(badge.className.split(' ')).toContain('group-hover:opacity-0')
     expect(screen.getByTestId('connector-card-disconnect-feishu')).toBeTruthy()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// POO-577 U5 — the failure toast: a「再试一次」action that re-issues the same
+// connect, an 8s stay, the detail bucket's sentence when the reason family
+// has none, a 3s same-cause dedupe — and a CANCEL surfaces nothing.
+// ---------------------------------------------------------------------------
+
+describe('POO-577 U5 失败提示', () => {
+  const toastError = (): jest.Mock => toast.error as unknown as jest.Mock
+
+  beforeEach(() => {
+    toastError().mockClear()
+  })
+
+  it('失败推送 → toast.error 带「再试一次」action；点击即重新发起同连接；停留 8 秒', async () => {
+    await renderMarket([])
+    expect(screen.getByTestId('connector-market-view')).toBeTruthy()
+    act(() => {
+      pushFailure({ connectorId: 'feishu', reason: 'cli_error', detail: 'tool_error' })
+    })
+    expect(toast.error).toHaveBeenCalledTimes(1)
+    const [message, options] = toastError().mock.calls[0] as [string, { action: { label: string; onClick: () => void }; duration: number }]
+    expect(message).toBe(i18n.t('connector.fail.cliError'))
+    expect(options.duration).toBe(8000)
+    expect(options.action.label).toBe(i18n.t('connector.fail.retry'))
+    expect(connectorsConnect).not.toHaveBeenCalled()
+    options.action.onClick()
+    // No credentials option — the retry rides the saved flow.
+    await waitFor(() => expect(connectorsConnect).toHaveBeenCalledWith('feishu', undefined))
+  })
+
+  it('原因族没有文案时按 detail 选人话：wecom timeout + qr_expired → 二维码过期句', async () => {
+    await renderMarket([])
+    act(() => {
+      pushFailure({ connectorId: 'wecom', reason: 'timeout', detail: 'qr_expired' })
+    })
+    expect(toast.error).toHaveBeenCalledTimes(1)
+    const [message, options] = toastError().mock.calls[0] as [string, { action: { label: string; onClick: () => void } }]
+    expect(message).toBe(i18n.t('connector.fail.detail.qrExpired'))
+    expect(options.action.label).toBe(i18n.t('connector.fail.retry'))
+  })
+
+  it('取消（user_cancelled）不弹任何提示', async () => {
+    await renderMarket([])
+    act(() => {
+      pushFailure({ connectorId: 'dingtalk', reason: 'user_cancelled' })
+    })
+    expect(toast.error).not.toHaveBeenCalled()
+  })
+
+  it('同因去重：同一 connector+reason(+detail) 3 秒内只弹一次', async () => {
+    await renderMarket([])
+    const before = toastError().mock.calls.length
+    act(() => {
+      pushFailure({ connectorId: 'dingtalk', reason: 'cli_error', detail: 'tool_error' })
+      pushFailure({ connectorId: 'dingtalk', reason: 'cli_error', detail: 'tool_error' })
+    })
+    expect(toastError().mock.calls.length).toBe(before + 1)
+    // A DIFFERENT cause still surfaces its own toast.
+    act(() => {
+      pushFailure({ connectorId: 'dingtalk', reason: 'spawn_failed' })
+    })
+    expect(toastError().mock.calls.length).toBe(before + 2)
+  })
+
+  it('卡片高度不变（既有用例回归）：失败推送后四卡 offsetHeight 仍相等', async () => {
+    await renderMarket([row('dingtalk', 'connecting')])
+    act(() => {
+      pushFailure({ connectorId: 'dingtalk', reason: 'cli_error' })
+      store = []
+      pushChanged()
+    })
+    await waitFor(() => expect(screen.getByTestId('connector-card-dingtalk').getAttribute('data-status')).toBe('idle'))
+    const grid = document.querySelector('[data-testid="connector-market-view"] .grid')
+    expect(grid?.className).toContain('auto-rows-fr')
+    const heights = ['feishu', 'wecom', 'wechat', 'dingtalk']
+      .map(id => screen.getByTestId(`connector-card-${id}`).offsetHeight)
+    expect(new Set(heights).size).toBe(1)
   })
 })

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
-import type { ConnectionInstance, ConnectorId } from '@polo-ai/shared/connectors'
+import type { ConnectionInstance, ConnectorFailureDetail, ConnectorId } from '@polo-ai/shared/connectors'
 import { useOptionalProductSpaceContext } from '@/context/ProductSpaceContext'
 
 /**
@@ -18,6 +18,12 @@ import { useOptionalProductSpaceContext } from '@/context/ProductSpaceContext'
  *
  * POO-486: a failed connect rides the push's `lastConnectFailure` and
  * surfaces ONE explanatory toast — the card itself just returns to「未连接」.
+ *
+ * POO-577 U5: the failure toast carries a「再试一次」action (one click
+ * re-issues the connect), stays 8 seconds, explains the coarse `detail`
+ * bucket when the reason family has no sentence of its own, dedupes the
+ * same connector+reason within 3 seconds — and a CANCEL surfaces nothing
+ * (the card quietly returns to「+」).
  */
 export interface ConnectorsApi {
   /** Non-idle instances of the CURRENT scope ('connecting'/'connected'). */
@@ -30,11 +36,12 @@ export interface ConnectorsApi {
 
 /**
  * POO-486 U3/U4: the failure-family → toast-key map (one honest sentence
- * per family). Unknown families degrade to the generic key — never a
- * fabricated success.
+ * per family). Unknown families fall through to the `detail` bucket's
+ * sentence, then the generic key — never a fabricated success.
+ * POO-577 U5: `user_cancelled` is GONE — a cancel is not a failure and
+ * surfaces no toast at all.
  */
 const FAILURE_TOAST_KEYS: Record<string, string> = {
-  user_cancelled: 'connector.fail.userCancelled',
   admin_pending: 'connector.dingtalk.fail.adminPending',
   cli_error: 'connector.fail.cliError',
   spawn_failed: 'connector.fail.spawnFailed',
@@ -48,6 +55,31 @@ const FAILURE_TOAST_KEYS: Record<string, string> = {
   kicked: 'connector.card.wecomKicked',
 
 }
+
+/**
+ * POO-577 U5: the shared `detail` bucket → the i18n key suffix (camelCase,
+ * U0's connector.fail.detail.* keys; same-name string mapping).
+ */
+const DETAIL_TOAST_KEY_SUFFIX: Record<ConnectorFailureDetail, string> = {
+  not_confirmed: 'notConfirmed',
+  network: 'network',
+  permission_missing: 'permissionMissing',
+  tool_error: 'toolError',
+  path_too_long: 'pathTooLong',
+  qr_expired: 'qrExpired',
+}
+
+/** POO-577 U5: the failure toast stays 8s (default 4s is too fast for a toast with an action). */
+const FAILURE_TOAST_DURATION_MS = 8_000
+/** POO-577 U5: the same connector+reason(+detail) toasts only once within this window. */
+const FAILURE_TOAST_DEDUPE_MS = 3_000
+
+/**
+ * POO-577 U5: module-level dedupe map (key → last toast timestamp). Module
+ * state on purpose: the hook re-mounts per view, the dedupe must not reset
+ * with it. Pruned on every push so it never grows unbounded.
+ */
+const recentFailureToasts = new Map<string, number>()
 
 /**
  * POO-486 U4: WeChat maps the SAME shared families to its own copy — the
@@ -112,27 +144,6 @@ export function useConnectors(): ConnectorsApi {
     }
   }, [accountId, productSpaceId, refresh])
 
-  // Live sync: only THIS scope's transitions are applied. A connect that
-  // failed surfaces one honest toast.
-  useEffect(() => {
-    const off = window.electronAPI?.onConnectorsChanged?.((update) => {
-      const scope = scopeRef.current
-      if (!scope) return
-      if (update.accountId !== scope.accountId || update.productSpaceId !== scope.productSpaceId) return
-      setInstances(Array.isArray(update.instances) ? update.instances : [])
-      const failure = update.lastConnectFailure
-      if (failure) {
-        // POO-486 U1/U3/U4: one honest toast per failure family — the card
-        // itself just returns to「未连接」. WeChat gets its own copy of the
-        // shared families (see WECHAT_FAILURE_TOAST_KEYS).
-        const keys = failure.connectorId === 'wechat' ? WECHAT_FAILURE_TOAST_KEYS : FAILURE_TOAST_KEYS
-        const key = keys[failure.reason] ?? 'connector.fail.generic'
-        toast.error(t(key))
-      }
-    })
-    return off
-  }, [t])
-
   const connect = useCallback(async (connectorId: ConnectorId, options?: { wecomCredentials?: { botId: string; secret: string; docMcpUrl?: string } }): Promise<void> => {
     if (!scopeRef.current) return
     // The transition itself arrives via connectors:changed (and the direct
@@ -146,6 +157,51 @@ export function useConnectors(): ConnectorsApi {
       })
     }
   }, [])
+
+  // Live sync: only THIS scope's transitions are applied. A connect that
+  // failed surfaces one honest toast with a「再试一次」action — declared
+  // AFTER `connect`, which the toast's action re-issues.
+  useEffect(() => {
+    const off = window.electronAPI?.onConnectorsChanged?.((update) => {
+      const scope = scopeRef.current
+      if (!scope) return
+      if (update.accountId !== scope.accountId || update.productSpaceId !== scope.productSpaceId) return
+      setInstances(Array.isArray(update.instances) ? update.instances : [])
+      const failure = update.lastConnectFailure
+      if (!failure) return
+      // POO-577 U5-3: a CANCEL is not a failure — no toast at all (the card
+      // quietly returns to「+」). Not in the key maps anymore either.
+      if (failure.reason === 'user_cancelled') return
+      // POO-577 U5-2: dedupe — the same connector+reason(+detail) toasts
+      // only once within 3s (double pushes of the same death stay one toast).
+      const now = Date.now()
+      for (const [key, at] of recentFailureToasts) {
+        if (now - at >= FAILURE_TOAST_DEDUPE_MS) recentFailureToasts.delete(key)
+      }
+      const dedupeKey = `${failure.connectorId}::${failure.reason}::${failure.detail ?? ''}`
+      const lastShownAt = recentFailureToasts.get(dedupeKey) ?? 0
+      if (now - lastShownAt < FAILURE_TOAST_DEDUPE_MS) return
+      recentFailureToasts.set(dedupeKey, now)
+      // Copy selection: the reason family's sentence first, then the detail
+      // bucket's, then the generic one. WeChat gets its own copy of the
+      // shared families (see WECHAT_FAILURE_TOAST_KEYS).
+      const keys = failure.connectorId === 'wechat' ? WECHAT_FAILURE_TOAST_KEYS : FAILURE_TOAST_KEYS
+      const detailSuffix = failure.detail ? DETAIL_TOAST_KEY_SUFFIX[failure.detail] : undefined
+      const detailKey = detailSuffix ? `connector.fail.detail.${detailSuffix}` : null
+      const key = keys[failure.reason] ?? detailKey ?? 'connector.fail.generic'
+      const name = t(`connector.bundle.${failure.connectorId}.name`)
+      // POO-577 U5-1: the「再试一次」action re-issues the SAME connect (no
+      // credentials option — the saved flow), and the toast stays 8s.
+      toast.error(t(key, { name }), {
+        action: {
+          label: t('connector.fail.retry'),
+          onClick: () => void connect(failure.connectorId),
+        },
+        duration: FAILURE_TOAST_DURATION_MS,
+      })
+    })
+    return off
+  }, [connect, t])
 
   const disconnect = useCallback(async (connectorId: ConnectorId): Promise<void> => {
     if (!scopeRef.current) return
