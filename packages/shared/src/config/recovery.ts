@@ -33,9 +33,11 @@
  *
  * Outcomes land in the diagnostic log as `config_recovered { source }`
  * (written by the caller in storage.ts; the whitelist entry came with U0)
- * and, for the desktop `created`-despite-data case, as a
- * `workspaces:recoveryNotice` push (main process) so the UI can say
- * 「工作区已重置」. Silent recoveries (`recovered_backup`, `claimed_*`)
+ * and, for the desktop `created`-despite-data case, as a「工作区已重置」
+ * notice the main process parks until the renderer PULLS it via the
+ * `workspaces:recoveryTake` invoke (review 2: push/retimer delivery raced
+ * slow renderer boots and lost the notice; pull is at-least-once by
+ * construction). Silent recoveries (`recovered_backup`, `claimed_*`)
  * never disturb the user.
  *
  * Dependency direction: this module is imported BY config/storage.ts, so it
@@ -54,6 +56,10 @@ import { extractWorkspaceSlugFromPath } from '../utils/workspace-slug.ts';
 import { debug } from '../utils/debug.ts';
 import type { Workspace } from '@polo-ai/core/types';
 import type { StoredConfig } from './storage.ts';
+// POO-579 review 8: the closed source vocabulary is OWNED by the protocol
+// (single wire-format source of truth); this module derives its type from it.
+// Type-only import — erased at runtime, so no config → protocol module cycle.
+import type { WorkspacesRecoveryNotice } from '../protocol/events.ts';
 
 /** Last-known-good copy of config.json, refreshed by every successful write. */
 export const CONFIG_LAST_GOOD_FILE = join(CONFIG_DIR, 'config.last-good.json');
@@ -70,17 +76,30 @@ export const WORKSPACES_DATA_DIR = join(CONFIG_DIR, 'workspaces');
  * getDefaultWorkspacesDir). It is workspace CONTENT, not identity data, so
  * the claim scan below must skip it. Computed here instead of importing
  * workspaces/storage (which already imports config/storage — no new cycle).
+ *
+ * POO-579 review 8: the folder-name literal is exported so the desktop
+ * startup chain (createInitialWindows) and this scan share ONE constant.
  */
-const DEFAULT_WORKSPACE_ROOT_PATH = join(WORKSPACES_DATA_DIR, 'my-workspace');
+export const DEFAULT_WORKSPACE_FOLDER_NAME = 'my-workspace';
+const DEFAULT_WORKSPACE_ROOT_PATH = join(WORKSPACES_DATA_DIR, DEFAULT_WORKSPACE_FOLDER_NAME);
 
-/** Name used when claiming an un-anchored legacy data directory (name unrecoverable). */
-const CLAIMED_DEFAULT_WORKSPACE_NAME = 'My Workspace';
+/**
+ * Name used when claiming an un-anchored legacy data directory (name
+ * unrecoverable) — and the name the desktop first-run default workspace is
+ * created with (review 8: one shared literal).
+ */
+export const DEFAULT_WORKSPACE_NAME = 'My Workspace';
 
-export type WorkspacesRecoverySource =
-  | 'recovered_backup'
-  | 'claimed_anchors'
-  | 'claimed_unique'
-  | 'created';
+/**
+ * POO-579 review 5: a workspace data-directory CANDIDATE is named after the
+ * global workspace id — the same 8-4-4-4-12 hex shape generateWorkspaceId
+ * mints. Anything else under `<CONFIG_DIR>/workspaces/` is not an identity
+ * data dir (the default workspace FOLDER `my-workspace`, user-created
+ * folders, stray files) and must never enter the claim scan.
+ */
+const WORKSPACE_ID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export type WorkspacesRecoverySource = WorkspacesRecoveryNotice['source'];
 
 /**
  * Identity anchor written by addWorkspace next to the workspace's data
@@ -153,7 +172,7 @@ function resetMarkerGuardsAllEvidence(): boolean {
     }
     if (existsSync(WORKSPACES_DATA_DIR)) {
       for (const dirent of readdirSync(WORKSPACES_DATA_DIR, { withFileTypes: true })) {
-        if (!dirent.isDirectory() || dirent.name === 'my-workspace') continue;
+        if (!dirent.isDirectory() || !WORKSPACE_ID_SHAPE.test(dirent.name)) continue;
         const identityPath = getWorkspaceIdentityPath(dirent.name);
         if (existsSync(identityPath)) {
           evidenceTimes.push(statSync(identityPath).mtimeMs);
@@ -183,22 +202,37 @@ function hydrateRecoveredConfig(config: StoredConfig): StoredConfig {
 
 /**
  * Step 1: restore the last-good copy. A copy that parses but carries an
- * incomplete structure still counts (恢复后由现有修复链处理); a copy that
- * does not PARSE is deleted so a corrupt copy can never block anchor
- * claiming on every subsequent boot.
+ * incomplete structure still counts (恢复后由现有修复链处理), except a
+ * parsed-but-EMPTY workspaces list — that is not a recoverable identity
+ * (review 7): returning it as `recovered_backup` would misreport a fresh
+ * start as a restore, so null flows on to anchor claiming / creation.
+ *
+ * POO-579 review 4: only a copy that fails to PARSE (SyntaxError) is deleted
+ * — a corrupt copy must not block anchor claiming forever. Transient read
+ * errors (EACCES / EBUSY / …) KEEP the copy: the next boot's self-rescue
+ * should get another chance at it instead of losing the evidence.
  */
 function recoverFromLastGoodCopy(): StoredConfig | null {
   if (!existsSync(CONFIG_LAST_GOOD_FILE)) return null;
   try {
     const backup = readJsonFileSync<StoredConfig>(CONFIG_LAST_GOOD_FILE);
-    if (backup && typeof backup === 'object' && Array.isArray(backup.workspaces)) {
-      debug('[config-recovery] recovered config from last-good copy');
-      return hydrateRecoveredConfig(backup);
+    if (!backup || typeof backup !== 'object' || !Array.isArray(backup.workspaces)) {
+      debug('[config-recovery] last-good copy has no workspaces array; ignoring it');
+      return null;
     }
-    debug('[config-recovery] last-good copy has no workspaces array; ignoring it');
-    return null;
+    if (backup.workspaces.length === 0) {
+      debug('[config-recovery] last-good copy carries no workspaces; not a recoverable identity');
+      return null;
+    }
+    debug('[config-recovery] recovered config from last-good copy');
+    return hydrateRecoveredConfig(backup);
   } catch (error) {
-    debug('[config-recovery] dropping unreadable last-good copy:', error instanceof Error ? error.message : error);
+    if (!(error instanceof SyntaxError)) {
+      // Transient read failure (permissions, EBUSY, …) — keep the evidence.
+      debug('[config-recovery] last-good copy unreadable (kept for a later boot):', error instanceof Error ? error.message : error);
+      return null;
+    }
+    debug('[config-recovery] dropping unparsable last-good copy:', error instanceof Error ? error.message : error);
     try {
       rmSync(CONFIG_LAST_GOOD_FILE, { force: true });
     } catch {
@@ -272,9 +306,18 @@ function claimFromWorkspaceDataDirs(): StoredConfigRecovery {
   const unanchoredDirNames: string[] = [];
   for (const dirent of dirents) {
     if (!dirent.isDirectory()) continue;
-    // The default workspace FOLDER lives inside the data dir but is
-    // workspace content (a rootPath), not an identity data directory.
-    if (dirent.name === 'my-workspace') continue;
+    // Review 5: only directories named after a generateWorkspaceId-shaped id
+    // (8-4-4-4-12 hex) are identity data directories at all. Everything else
+    // — the default workspace FOLDER (my-workspace), user-created folders,
+    // stray files — is workspace content, not a claim candidate.
+    if (!WORKSPACE_ID_SHAPE.test(dirent.name)) continue;
+    // Review 5: a directory that carries its own config.json is a user
+    // workspace ROOT FOLDER dropped under the data dir (folder configs live
+    // at <rootPath>/config.json), not an identity data directory — skip it.
+    if (existsSync(join(WORKSPACES_DATA_DIR, dirent.name, 'config.json'))) {
+      debug(`[config-recovery] skipping ${dirent.name}: carries its own config.json (workspace folder, not a data dir)`);
+      continue;
+    }
     const identity = readIdentityAnchor(dirent.name);
     if (identity) {
       anchored.push(identityToWorkspace(identity));
@@ -310,7 +353,7 @@ function claimFromWorkspaceDataDirs(): StoredConfigRecovery {
         workspaces: [
           {
             id,
-            name: CLAIMED_DEFAULT_WORKSPACE_NAME,
+            name: DEFAULT_WORKSPACE_NAME,
             slug: extractWorkspaceSlugFromPath(DEFAULT_WORKSPACE_ROOT_PATH, id),
             rootPath: DEFAULT_WORKSPACE_ROOT_PATH,
             createdAt: Date.now(),

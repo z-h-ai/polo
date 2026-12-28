@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync, statSync } from 'fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync, statSync } from 'fs'
 import { join } from 'path'
 import { tmpdir } from 'os'
 import { pathToFileURL } from 'url'
@@ -93,16 +93,23 @@ function saveIdentityConfig(configDir: string, workspaceId: string, workspaceRoo
 interface InitOutcome {
   initialized: boolean
   source?: string
+  hadPriorData?: boolean
   notes?: string | null
+  probeSource?: string
   config: { workspaces: Array<{ id: string; name: string; rootPath: string }>; activeWorkspaceId: string | null; activeSessionId: string | null; defaultLlmConnection?: string } | null
 }
 
-/** Probe the recovery source, then run the startup init, and report both. */
+/**
+ * Probe the recovery source, then run the startup init, and report both —
+ * POO-579 review round: `initializeStoredConfigIfMissing` now returns the
+ * full outcome (initialized / source / hadPriorData / notes); the probe
+ * source is kept alongside for the corrupt-copy cases.
+ */
 function runInit(configDir: string): RunResult<InitOutcome> {
   return runStorage(configDir, `(async () => {
   const probe = recoverStoredConfig();
-  const initialized = initializeStoredConfigIfMissing(initial);
-  return { initialized, source: probe.source, notes: probe.notes ?? null, config: loadStoredConfigReadonly() };
+  const outcome = initializeStoredConfigIfMissing(initial);
+  return { initialized: outcome.initialized, source: outcome.source, hadPriorData: outcome.hadPriorData, notes: outcome.notes ?? null, probeSource: probe.source, config: loadStoredConfigReadonly() };
 })()`)
 }
 
@@ -311,5 +318,119 @@ describe('config recovery (POO-579 U2)', () => {
     const newer = runInit(configDir)
     expect(newer.result.source).toBe('claimed_anchors')
     expect(newer.result.config?.workspaces.map(w => w.id)).toEqual([workspaceId])
+  })
+
+  // POO-579 review 6 (WSID-02, adjudicated): the REAL incident shape — the
+  // main file was overwritten with a ~126-byte empty config while the
+  // identity data stayed on disk. A readable-but-empty config self-heals via
+  // the anchor claim instead of trusting the emptied file.
+  it('WSID-02: a readable config emptied to workspaces:[] self-heals from the anchored data dir', () => {
+    const { configDir } = makeConfigDir()
+    const workspaceRoot = makeWorkspaceRoot(configDir, 'main')
+    const workspaceId = 'aaaaaaa9-0000-4000-8000-000000000009'
+    writeFileSync(join(makeDataDir(configDir, workspaceId), 'identity.json'), JSON.stringify({
+      id: workspaceId, name: 'Main', rootPath: workspaceRoot, slug: 'main', createdAt: 123,
+    }), 'utf-8')
+
+    // The incident's exact main-file shape (empty workspaces, null actives).
+    writeFileSync(join(configDir, 'config.json'), JSON.stringify({
+      workspaces: [],
+      activeWorkspaceId: null,
+      activeSessionId: null,
+      adminUrl: 'https://polo-admin.example/',
+    }), 'utf-8')
+
+    const { result } = runInit(configDir)
+    expect(result.initialized).toBe(true)
+    expect(result.source).toBe('claimed_anchors')
+    expect(result.hadPriorData).toBe(true)
+    expect(result.config?.workspaces.map(w => w.id)).toEqual([workspaceId])
+    expect(result.config?.workspaces[0]?.rootPath).toBe(workspaceRoot)
+    expect(result.config?.activeWorkspaceId).toBe(workspaceId)
+    // The healed config landed on disk with the identity.
+    expect(readJson(join(configDir, 'config.json')).workspaces[0]?.id).toBe(workspaceId)
+  })
+
+  it('WSID-02: a deliberately emptied config with no claimable traces stays empty', () => {
+    const { configDir } = makeConfigDir()
+    // Only the default workspace FOLDER remains (user deleted all
+    // workspaces) — no id-shaped data dir, nothing to claim.
+    mkdirSync(join(configDir, 'workspaces', 'my-workspace'), { recursive: true })
+
+    writeFileSync(join(configDir, 'config.json'), JSON.stringify({
+      workspaces: [],
+      activeWorkspaceId: null,
+      activeSessionId: null,
+    }), 'utf-8')
+
+    const { result } = runInit(configDir)
+    expect(result.initialized).toBe(false)
+    expect(result.config?.workspaces).toEqual([])
+  })
+
+  // POO-579 review 4: an unreadable last-good copy is a TRANSIENT failure —
+  // the copy must survive so the next boot can still self-rescue from it,
+  // and recovery must fall through to anchor claiming.
+  it('an unreadable (chmod 000) last-good copy is kept, not deleted; anchor claiming takes over', () => {
+    const { configDir } = makeConfigDir()
+    const workspaceRoot = makeWorkspaceRoot(configDir, 'proj')
+    const workspaceId = 'aaaaaa10-0000-4000-8000-000000000010'
+    const lastGoodPath = join(configDir, 'config.last-good.json')
+    writeFileSync(lastGoodPath, JSON.stringify({
+      workspaces: [{ id: workspaceId, name: 'Proj', slug: 'proj', rootPath: workspaceRoot, createdAt: 1 }],
+      activeWorkspaceId: workspaceId,
+      activeSessionId: null,
+    }), 'utf-8')
+    // A second, anchored identity proves the fall-through reached claiming.
+    const anchorId = 'aaaaaa11-0000-4000-8000-000000000011'
+    const anchorRoot = makeWorkspaceRoot(configDir, 'beta')
+    writeFileSync(join(makeDataDir(configDir, anchorId), 'identity.json'), JSON.stringify({
+      id: anchorId, name: 'Beta', rootPath: anchorRoot, slug: 'beta', createdAt: 2,
+    }), 'utf-8')
+
+    chmodSync(lastGoodPath, 0o000)
+    try {
+      const { result } = runInit(configDir)
+      expect(result.source).toBe('claimed_anchors')
+      expect(result.config?.workspaces.map(w => w.id)).toEqual([anchorId])
+      // The evidence was NOT destroyed — the next boot still gets a shot.
+      expect(existsSync(lastGoodPath)).toBe(true)
+    } finally {
+      chmodSync(lastGoodPath, 0o644)
+    }
+  })
+
+  // POO-579 review 5: only generateWorkspaceId-shaped directory names are
+  // identity data directories; a user workspace root FOLDER dropped under
+  // the data dir (its own config.json is the folder marker) is never a
+  // claim candidate.
+  it('root-folder-shaped directories (own config.json) are not claim candidates', () => {
+    const { configDir } = makeConfigDir()
+    // `workspaces/remote/` — a root-folder shape with its own folder config.
+    const remoteDir = join(configDir, 'workspaces', 'remote')
+    mkdirSync(remoteDir, { recursive: true })
+    writeFileSync(join(remoteDir, 'config.json'), JSON.stringify({ id: 'folder-local', name: 'remote' }), 'utf-8')
+
+    const { result } = runInit(configDir)
+    expect(result.source).toBe('created')
+    expect(result.config?.workspaces).toEqual([])
+    // The folder was left untouched.
+    expect(existsSync(join(remoteDir, 'config.json'))).toBe(true)
+  })
+
+  // POO-579 review 7: a parsed-but-EMPTY backup is not a recoverable
+  // identity — reporting `recovered_backup` for it would misrepresent a
+  // fresh start as a restore; it flows on to claiming/creation instead.
+  it('a last-good copy with an empty workspaces array does not count as recovered_backup', () => {
+    const { configDir } = makeConfigDir()
+    writeFileSync(join(configDir, 'config.last-good.json'), JSON.stringify({
+      workspaces: [],
+      activeWorkspaceId: null,
+      activeSessionId: null,
+    }), 'utf-8')
+
+    const { result } = runInit(configDir)
+    expect(result.source).toBe('created')
+    expect(result.config?.workspaces).toEqual([])
   })
 })
