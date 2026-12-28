@@ -4,6 +4,8 @@ import { join } from 'path'
 import { tmpdir } from 'os'
 import { pathToFileURL } from 'url'
 
+import { decideWorkspaceStartupAction } from '../recovery.ts'
+
 const STORAGE_MODULE_PATH = pathToFileURL(join(import.meta.dir, '..', 'storage.ts')).href
 
 // POO-579 U2 — workspace identity self-healing. Each case runs in a
@@ -382,6 +384,57 @@ describe('config recovery (POO-579 U2)', () => {
     expect(restart.result.config?.activeWorkspaceId).toBeNull()
     // A's identity never came back.
     expect(readJson(join(configDir, 'config.json')).workspaces).toEqual([])
+  })
+
+  // POO-579 review round 3: a `created` outcome under a readable reset
+  // marker is a deliberate reset EVEN when the machine holds NO id-shaped
+  // data directory at all (legacy upgrades, messaging never configured, no
+  // workspace ever created — only the default my-workspace FOLDER exists).
+  // Previously only a skipped candidate set notes:'reset-marker', so this
+  // shape had deliberateReset:false and the「工作区已重置」toast misfired.
+  it('review round 3: marker + only my-workspace + missing config → deliberate reset, no notice', () => {
+    const { configDir } = makeConfigDir()
+    // Only the default workspace FOLDER (content, not an identity data dir).
+    mkdirSync(join(configDir, 'workspaces', 'my-workspace'), { recursive: true })
+    // A logout stamped the marker; config.json is gone.
+    writeFileSync(join(configDir, '.config-reset-at'), `${new Date().toISOString()}\n`, 'utf-8')
+
+    const { result } = runInit(configDir)
+    expect(result.initialized).toBe(true)
+    expect(result.source).toBe('created')
+    expect(result.notes).toBe('reset-marker')
+    expect(result.deliberateReset).toBe(true)
+    expect(result.config?.workspaces).toEqual([])
+
+    // Composed (review round 2 item 1): that outcome must render as「create
+    // the default workspace, tell nobody」— never the reset toast.
+    expect(decideWorkspaceStartupAction(0, {
+      initialized: true,
+      source: 'created',
+      hadPriorData: true,
+      deliberateReset: true,
+    })).toEqual({ kind: 'create-default', notice: null })
+  })
+
+  // Review round 3: the per-evidence guard also covers ANCHOR-LESS legacy
+  // directories, judged by the directory's own mtime — an anchor-less dir
+  // predating the logout marker is not claimed (its messaging bindings would
+  // have ridden the claimed UUID back).
+  it('review round 3: an anchor-less directory predating the reset marker is not claimed', () => {
+    const { configDir } = makeConfigDir()
+    const legacyId = 'aaaaaa30-0000-4000-8000-000000000030'
+    makeDataDir(configDir, legacyId) // no identity.json — historical leftover
+    // Marker stamped AFTER the directory landed.
+    writeFileSync(join(configDir, '.config-reset-at'), `${new Date().toISOString()}\n`, 'utf-8')
+    const markerMs = statSync(join(configDir, '.config-reset-at')).mtimeMs
+    utimesSync(join(configDir, 'workspaces', legacyId), new Date(markerMs - 60_000), new Date(markerMs - 60_000))
+
+    const { result } = runInit(configDir)
+    expect(result.initialized).toBe(true)
+    expect(result.source).toBe('created')
+    expect(result.notes).toBe('reset-marker')
+    expect(result.deliberateReset).toBe(true)
+    expect(result.config?.workspaces).toEqual([])
   })
 
   // POO-579 review 6 (WSID-02, adjudicated): the REAL incident shape — the

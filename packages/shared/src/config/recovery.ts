@@ -26,10 +26,15 @@
  *
  * Deliberate resets (logout / reset-app) must not be undone by old data:
  * `clearAllConfig` stamps `<CONFIG_DIR>/.config-reset-at` and deletes the
- * last-good copy. When that marker is present and EVERY recovery evidence
- * (the copy, the identity anchors) predates it, recovery is skipped and the
- * outcome is `created` — the user asked for the reset, old remnants stay
- * unrevived.
+ * last-good copy. The marker is compared against each piece of recovery
+ * evidence INDIVIDUALLY (review round 2): a last-good copy or an anchor that
+ * predates the marker is skipped even when newer evidence recovers — the
+ * user asked for the reset, pre-reset remnants stay unrevived, and no newer
+ * anchor can drag an older account's identity into the next account's list
+ * on a shared machine. A `created` outcome under a readable marker is always
+ * a deliberate reset (notes:'reset-marker') — unless it came from genuinely
+ * ambiguous un-anchored directories, which is a refusal to guess, not a
+ * reset (review round 3).
  *
  * Outcomes land in the diagnostic log as `config_recovered { source }`
  * (written by the caller in storage.ts; the whitelist entry came with U0)
@@ -329,11 +334,22 @@ function claimFromWorkspaceDataDirs(resetMarker: number | null): StoredConfigRec
     // identity.json mtime; an un-anchored candidate by the directory's own
     // mtime (the same protection the previous all-or-nothing guard gave
     // anchor-less legacy directories after a logout).
+    // Review round 3: the two stat calls sit inside their own try/catch —
+    // an ENOENT race (dir removed between readdir and stat) or an EIO/EBUSY
+    // hiccup must not crash the startup chain's config init. On failure the
+    // timestamp is treated as unknown, which means "not provably pre-reset"
+    // → the candidate stays in the claim scan (conservatively widening the
+    // claim surface beats failing the boot).
     const identityPath = getWorkspaceIdentityPath(dirent.name);
-    const evidenceMs = existsSync(identityPath)
-      ? statSync(identityPath).mtimeMs
-      : statSync(join(WORKSPACES_DATA_DIR, dirent.name)).mtimeMs;
-    if (predatesResetMarker(evidenceMs, resetMarker)) {
+    let evidenceMs: number | null = null;
+    try {
+      evidenceMs = existsSync(identityPath)
+        ? statSync(identityPath).mtimeMs
+        : statSync(join(WORKSPACES_DATA_DIR, dirent.name)).mtimeMs;
+    } catch (error) {
+      debug(`[config-recovery] could not stat ${dirent.name} for the reset guard; keeping it as a candidate:`, error instanceof Error ? error.message : error);
+    }
+    if (evidenceMs !== null && predatesResetMarker(evidenceMs, resetMarker)) {
       debug(`[config-recovery] skipping ${dirent.name}: predates the deliberate-reset marker`);
       skippedByResetMarker++;
       continue;
@@ -412,6 +428,16 @@ function claimFromWorkspaceDataDirs(resetMarker: number | null): StoredConfigRec
  * compared against the marker individually, so evidence written after the
  * reset recovers while pre-reset remnants stay unrevived — no matter what
  * mix of old and new exists on a shared machine.
+ *
+ * POO-579 review round 3: ANY `created` outcome under a readable reset
+ * marker is a deliberate reset — stamped notes:'reset-marker' so
+ * `deliberateReset` (and the desktop notice gate) fire even on machines
+ * with NO id-shaped data directories at all (legacy upgrades, messaging
+ * never configured, no workspace ever created — previously only a skipped
+ * candidate set the note, so the「工作区已重置」toast misfired there). The
+ * one exception is genuinely ambiguous un-anchored directories, which is a
+ * refusal to guess rather than a reset; reset-marker outranks it whenever
+ * the scan also skipped pre-reset candidates.
  */
 export function recoverStoredConfig(): StoredConfigRecovery {
   const markerMs = resetMarkerMs();
@@ -421,7 +447,14 @@ export function recoverStoredConfig(): StoredConfigRecovery {
     return { config: fromBackup, source: 'recovered_backup' };
   }
 
-  return claimFromWorkspaceDataDirs(markerMs);
+  const claimed = claimFromWorkspaceDataDirs(markerMs);
+  if (claimed.config) {
+    return claimed;
+  }
+  if (markerMs !== null && claimed.notes !== 'ambiguous-unanchored-dirs') {
+    return { ...claimed, notes: 'reset-marker' };
+  }
+  return claimed;
 }
 
 // ---------------------------------------------------------------------------
