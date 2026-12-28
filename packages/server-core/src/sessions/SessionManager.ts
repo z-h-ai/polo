@@ -1272,6 +1272,16 @@ interface PersonalHistoryMigrationRunSummary {
 
 interface ManagedSession {
   id: string
+  /**
+   * POO-569 B2 (car-1 acceptance D1b): in-memory mirror of the approved-plan
+   * marker. WITHOUT this mirror the marker written by setApprovedPlan is
+   * erased ~0.2s later by persistSession's full-header rewrite from the
+   * in-memory snapshot (which did not carry the field). hydrated from disk
+   * like the other persistent fields; pickSessionFields persists it back.
+   */
+  approvedPlan?: { planPath: string; approvedAt: number }
+  /** D1b family: in-memory mirror of the pending-plan-execution marker (see approvedPlan). Shape mirrors StoredSession (executionDispatched optional). */
+  pendingPlanExecution?: { planPath: string; draftInputSnapshot?: string; awaitingCompaction: boolean; executionDispatched?: boolean }
   /** Host experience that owns this session (e.g. 'edit-popover' Edit Popover sessions). */
   origin?: import('@polo-ai/shared/protocol').SessionOrigin
   /**
@@ -7508,6 +7518,17 @@ export class SessionManager implements ISessionManager {
       if (managed.enabledSourceSlugs === undefined && !isPersonalContextStrippedSessionRecord(managed)) {
         managed.enabledSourceSlugs = stored.enabledSourceSlugs
       }
+      // D1b: the approved-plan marker must survive a cold persist — hydrate
+      // it like the other persistent fields or the header rewrite drops it.
+      if (managed.approvedPlan === undefined && stored.approvedPlan) {
+        managed.approvedPlan = { ...stored.approvedPlan }
+      }
+      if (managed.pendingPlanExecution === undefined && stored.pendingPlanExecution) {
+        managed.pendingPlanExecution = {
+          ...stored.pendingPlanExecution,
+          executionDispatched: stored.pendingPlanExecution.executionDispatched === true,
+        }
+      }
       if (managed.lastReadMessageId === undefined) managed.lastReadMessageId = stored.lastReadMessageId
       if (managed.hasUnread === undefined) managed.hasUnread = stored.hasUnread
       // POO-467: notification-center per-session state — only backfill fields
@@ -8260,6 +8281,13 @@ export class SessionManager implements ISessionManager {
       managed.enabledSourceSlugs = isPersonalContextStrippedSessionRecord(managed)
         ? undefined
         : storedSession.enabledSourceSlugs
+      // D1b: approved-plan marker hydration (see the cold-persist twin above).
+      managed.approvedPlan = storedSession.approvedPlan
+        ? { ...storedSession.approvedPlan }
+        : undefined
+      managed.pendingPlanExecution = storedSession.pendingPlanExecution
+        ? { ...storedSession.pendingPlanExecution, executionDispatched: storedSession.pendingPlanExecution.executionDispatched === true }
+        : undefined
       managed.sharedUrl = storedSession.sharedUrl
       managed.sharedId = storedSession.sharedId
       managed.sharedWriteToken = storedSession.sharedWriteToken
@@ -12699,12 +12727,20 @@ export class SessionManager implements ISessionManager {
     const managed = this.sessions.get(sessionId)
     if (managed) {
       await setStoredPendingPlanExecution(
-        managed.workspace.rootPath,
+        this.storeRootForManaged(managed),
         sessionId,
         planPath,
         draftInputSnapshot,
         this.sessionStorage,
       )
+      // D1b family: mirror into memory (see approvedPlan) — persistSession
+      // serializes the in-memory snapshot.
+      managed.pendingPlanExecution = {
+        planPath,
+        draftInputSnapshot,
+        awaitingCompaction: true,
+        executionDispatched: false,
+      }
       sessionLog.info(`Session ${sessionId}: set pending plan execution for ${planPath}`)
     }
   }
@@ -12717,7 +12753,10 @@ export class SessionManager implements ISessionManager {
   async markCompactionComplete(sessionId: string): Promise<void> {
     const managed = this.sessions.get(sessionId)
     if (managed) {
-      await markStoredCompactionComplete(managed.workspace.rootPath, sessionId, this.sessionStorage)
+      await markStoredCompactionComplete(this.storeRootForManaged(managed), sessionId, this.sessionStorage)
+      if (managed.pendingPlanExecution) {
+        managed.pendingPlanExecution.awaitingCompaction = false
+      }
       sessionLog.info(`Session ${sessionId}: compaction marked complete for pending plan`)
     }
   }
@@ -12730,7 +12769,10 @@ export class SessionManager implements ISessionManager {
   async markPendingPlanExecutionDispatched(sessionId: string): Promise<void> {
     const managed = this.sessions.get(sessionId)
     if (managed) {
-      await markStoredPendingPlanExecutionDispatched(managed.workspace.rootPath, sessionId, this.sessionStorage)
+      await markStoredPendingPlanExecutionDispatched(this.storeRootForManaged(managed), sessionId, this.sessionStorage)
+      if (managed.pendingPlanExecution) {
+        managed.pendingPlanExecution.executionDispatched = true
+      }
       sessionLog.info(`Session ${sessionId}: marked pending plan execution as dispatched`)
     }
   }
@@ -12743,7 +12785,8 @@ export class SessionManager implements ISessionManager {
   async clearPendingPlanExecution(sessionId: string): Promise<void> {
     const managed = this.sessions.get(sessionId)
     if (managed) {
-      await clearStoredPendingPlanExecution(managed.workspace.rootPath, sessionId, this.sessionStorage)
+      await clearStoredPendingPlanExecution(this.storeRootForManaged(managed), sessionId, this.sessionStorage)
+      delete managed.pendingPlanExecution
       sessionLog.info(`Session ${sessionId}: cleared pending plan execution`)
     }
   }
@@ -12770,12 +12813,19 @@ export class SessionManager implements ISessionManager {
   async setApprovedPlan(sessionId: string, planPath: string): Promise<void> {
     const managed = this.sessions.get(sessionId)
     if (managed) {
+      // Car-1 acceptance defect (LIN-04): the marker lives in the session's
+      // ACTUAL store root (POO-205 C5), not the legacy workspace root —
+      // project sessions had no session.jsonl there and the write was a
+      // silent no-op.
       await setStoredApprovedPlan(
-        managed.workspace.rootPath,
+        this.storeRootForManaged(managed),
         sessionId,
         planPath,
         this.sessionStorage,
       )
+      // D1b: mirror into memory — persistSession serializes the in-memory
+      // snapshot and would otherwise rewrite the header without the marker.
+      managed.approvedPlan = { planPath, approvedAt: Date.now() }
       sessionLog.info(`Session ${sessionId}: approved plan marker set for ${planPath}`)
     }
   }
@@ -12788,10 +12838,11 @@ export class SessionManager implements ISessionManager {
     const managed = this.sessions.get(sessionId)
     if (managed) {
       await clearStoredApprovedPlan(
-        managed.workspace.rootPath,
+        this.storeRootForManaged(managed),
         sessionId,
         this.sessionStorage,
       )
+      delete managed.approvedPlan
       sessionLog.info(`Session ${sessionId}: approved plan marker cleared`)
     }
   }
@@ -12802,7 +12853,8 @@ export class SessionManager implements ISessionManager {
   getApprovedPlan(sessionId: string): { planPath: string; approvedAt: number } | null {
     const managed = this.sessions.get(sessionId)
     if (!managed) return null
-    return getStoredApprovedPlan(managed.workspace.rootPath, sessionId, this.sessionStorage)
+    if (managed.approvedPlan) return { ...managed.approvedPlan }
+    return getStoredApprovedPlan(this.storeRootForManaged(managed), sessionId, this.sessionStorage)
   }
 
   /**
@@ -12812,7 +12864,7 @@ export class SessionManager implements ISessionManager {
    */
   private getMostRecentPlanFilePath(managed: ManagedSession): string | null {
     try {
-      return getMostRecentPlanFile(managed.workspace.rootPath, managed.id)?.path ?? null
+      return getMostRecentPlanFile(this.storeRootForManaged(managed), managed.id)?.path ?? null
     } catch {
       return null
     }
