@@ -232,8 +232,14 @@ function extractEventTimestamp(event: Record<string, unknown>): number {
 // Consumer lifecycle
 // ---------------------------------------------------------------------------
 
-/** How the consumer's child exited (classified from its final output). */
-export type ConsumerExitKind = 'revoked' | 'transient'
+/**
+ * How the consumer's child exited (classified from its final output).
+ * POO-576 U3 adds 'permanent': the official tool itself is broken on this
+ * machine (the event bus daemon could not start — the too-long HOME socket
+ * family) — retrying with backoff can never succeed, so a permanent exit
+ * does NOT schedule a restart.
+ */
+export type ConsumerExitKind = 'revoked' | 'transient' | 'permanent'
 
 export interface FeishuMessageConsumerOptions {
   ctx: FeishuChannelContext
@@ -241,7 +247,7 @@ export interface FeishuMessageConsumerOptions {
   onEvent: (event: FeishuInboundEvent) => void
   /** Channel health transitions (transient-exit backoff windows). */
   onState?: (state: 'ready' | 'unavailable') => void
-  /** Terminal exit (revoked = auth-shaped: the grant was pulled). */
+  /** Terminal exit (revoked = auth-shaped; permanent = the tool cannot start). */
   onExit?: (kind: ConsumerExitKind) => void
   /**
    * N2（修复轮 2）: the CLI's documented readiness line on stderr
@@ -268,6 +274,8 @@ export class FeishuMessageConsumer {
   private outputTail = ''
   private stopping = false
   private exitKind: ConsumerExitKind | null = null
+  /** The most recent classified exit (POO-576 U3: the driver/watch read it). */
+  private lastExitInfo: { kind: ConsumerExitKind; exitCode: number | null; tail: string } | null = null
   private restartTimer: ReturnType<typeof setTimeout> | null = null
   private restartRound = 0
 
@@ -279,6 +287,24 @@ export class FeishuMessageConsumer {
   /** Whether the exit was classified revoked (the grant was pulled). */
   get revoked(): boolean {
     return this.exitKind === 'revoked'
+  }
+
+  /**
+   * POO-576 U3: the most recent classified exit (kind + code + the output
+   * tail it was classified from). Null while the current process has never
+   * exited. The driver's readiness loop and the orchestrator's boot-restore
+   * watch use it for the permanent / consecutive-exit verdicts.
+   */
+  get lastExit(): { kind: ConsumerExitKind; exitCode: number | null; tail: string } | null {
+    return this.lastExitInfo
+  }
+
+  /**
+   * POO-576 U3: whether a consumer process is currently alive (false during
+   * restart backoff windows — the restore watch's「进程已死」verdict).
+   */
+  get running(): boolean {
+    return this.child !== null
   }
 
   /** Spawn the long-poll consumer. stdin STAYS OPEN for the whole life. */
@@ -363,8 +389,10 @@ export class FeishuMessageConsumer {
       this.child = null
       if (this.stopping) return
       // N3（修复轮 2）: the exit CODE rides the classification (3 = the
-      // CLI's auth contract).
+      // CLI's auth contract); POO-576 U3 adds the permanent shape (the
+      // event bus daemon cannot start on this machine).
       const kind = classifyConsumerExit(this.outputTail, code)
+      this.lastExitInfo = { kind, exitCode: code ?? null, tail: this.outputTail }
       this.log.warn('feishu message consumer exited', {
         event: 'feishu_consumer_exited',
         code,
@@ -373,6 +401,12 @@ export class FeishuMessageConsumer {
       if (kind === 'revoked') {
         this.exitKind = 'revoked'
         this.opts.onExit?.('revoked')
+        return
+      }
+      if (kind === 'permanent') {
+        // POO-576 U3: a broken tool never becomes ready by retrying — no
+        // restart, the caller decides (fast connect failure / boot reset).
+        this.opts.onExit?.('permanent')
         return
       }
       this.opts.onState?.('unavailable')
@@ -498,7 +532,14 @@ export class FeishuMessageConsumer {
 }
 
 /**
- * Exit classification (N3 修复轮 2). The REAL CLI contract:
+ * POO-576 U3: the official tool's own broken-on-this-machine signature — the
+ * event bus daemon cannot create its socket (the too-long-HOME family).
+ * Retrying with backoff cannot fix it, so it is PERMANENT.
+ */
+const PERMANENT_EXIT_TAIL_RE = /failed to start event bus daemon|bus did not become ready/i
+
+/**
+ * Exit classification (N3 修复轮 2 + POO-576 U3). The REAL CLI contract:
  *   - EXIT CODE 3 IS THE AUTH SIGNAL — revoked outright (the envelope may
  *     even be unparseable);
  *   - otherwise a structured error envelope (ok:false) revokes ONLY when
@@ -508,6 +549,9 @@ export class FeishuMessageConsumer {
  *     per-line scan never saw a pretty envelope. NO message/hint TEXT
  *     matching: a network error whose message names `app_access_token`, or
  *     whose hint mentions `auth status`, is TRANSIENT.
+ *   - POO-576 U3: an output that names the event-bus daemon startup failure
+ *     (`failed to start event bus daemon` / `bus did not become ready`) is
+ *     PERMANENT — no restart.
  * Everything else is transient (network, crash, restart) → backoff re-pull.
  */
 export function classifyConsumerExit(outputTail: string, exitCode: number | null = null): ConsumerExitKind {
@@ -517,6 +561,7 @@ export function classifyConsumerExit(outputTail: string, exitCode: number | null
     const type = typeof envelope.error?.type === 'string' ? envelope.error.type : ''
     if (/auth|token|revok|unauthor|permission/i.test(type)) return 'revoked'
   }
+  if (PERMANENT_EXIT_TAIL_RE.test(outputTail)) return 'permanent'
   return 'transient'
 }
 
@@ -772,10 +817,13 @@ export interface HealthProbeHandle {
  * interval is injectable for tests). `auth status --json` parsed
  * successfully AND not authorized → onRevoked() fires once and the probe
  * stops itself. Unknown shapes never fire (no false revokes).
+ * POO-576 U3: `onTick` fires on EVERY tick — the orchestrator refreshes the
+ * lark-cli home alias entry's access times with it (3-day temp cleaner).
  */
 export function startChannelHealthProbe(options: {
   ctx: FeishuChannelContext
   onRevoked: () => void
+  onTick?: () => void
   intervalMs?: number
   logger?: FeishuChannelLogger
 }): HealthProbeHandle {
@@ -786,7 +834,15 @@ export function startChannelHealthProbe(options: {
   let inFlight = false
 
   const tick = async (): Promise<void> => {
-    if (stopped || inFlight) return
+    if (stopped) return
+    // POO-576 U3: fired even when the previous probe is still in flight —
+    // the refresh is idempotent and must ride every cadence beat.
+    try {
+      options.onTick?.()
+    } catch {
+      // A broken tick callback must not kill the probe.
+    }
+    if (inFlight) return
     inFlight = true
     try {
       const verdict = await probeChannelAuthorization(options.ctx)

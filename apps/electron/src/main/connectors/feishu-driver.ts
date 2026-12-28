@@ -27,7 +27,13 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { existsSync, mkdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { CONFIG_DIR } from '@polo-ai/shared/config/paths'
-import { connectorInstanceKey } from '@polo-ai/shared/connectors'
+import { connectorInstanceKey, type ConnectorFailureDetail } from '@polo-ai/shared/connectors'
+import {
+  disposeLarkCliHome,
+  ensureLarkCliHome,
+  resolveLarkCliHome,
+  type LarkCliHomePlan,
+} from './lark-cli-home'
 import {
   FeishuMessageConsumer,
   classifyPreflight,
@@ -44,6 +50,17 @@ const CLI_RUN_TIMEOUT_MS = 60_000
 export const AUTH_POLL_INTERVAL_MS = 2_500
 /** Spec §5.1: the authorization session dies 45 minutes after it started. */
 export const CONNECT_HARD_DEADLINE_MS = 45 * 60 * 1_000
+/**
+ * POO-576 U3 (FROOT-07): the readiness wait declares the tool BROKEN after
+ * this many CONSECUTIVE rounds whose exit was non-revoked and non-network —
+ * a crash-looping binary never reaches readiness by retrying.
+ */
+const CONSECUTIVE_NOT_READY_EXIT_ROUNDS = 8
+/**
+ * POO-576 U3: exit signatures that mean the NETWORK, not the tool — they
+ * reset (and never feed) the consecutive-not-ready counter.
+ */
+const NETWORK_EXIT_TAIL_RE = /ECONNRESET|ENOTFOUND|ETIMEDOUT|EAI_AGAIN|socket hang up|fetch failed|timeout/i
 
 /** Every way a connect attempt can end without 'connected'. */
 export type FeishuConnectFailureReason =
@@ -81,7 +98,18 @@ export type FeishuConnectOutcome =
       channel?: { state: 'ready' | 'starting' | 'unavailable' }
     }
   | { outcome: 'cancelled'; reason: Extract<FeishuConnectFailureReason, 'user_cancelled'>; durationMs: number }
-  | { outcome: 'failed'; reason: Exclude<FeishuConnectFailureReason, 'user_cancelled'>; message?: string; durationMs: number }
+  | {
+      outcome: 'failed'
+      reason: Exclude<FeishuConnectFailureReason, 'user_cancelled'>
+      message?: string
+      /**
+       * POO-576 U3: the coarse explanatory bucket (renderer's five-bucket
+       * vocabulary). Driver-side type extension ONLY — the handler push
+       * wiring stays with U4.
+       */
+      detail?: ConnectorFailureDetail
+      durationMs: number
+    }
 
 export interface FeishuConnectHooks {
   /** Fired once, when `config init --new` surfaces the authorization URL. */
@@ -104,11 +132,13 @@ export interface FeishuConnectHooks {
   /**
    * POO-513 U7: invoked exactly once, right before the connected outcome —
    * ownership of the LIVE consumer transfers to the caller (the channel
-   * orchestrator keeps it running after the connect session ends). Without
-   * this hook the consumer is stopped when the session finishes (the U5
-   * default: nothing outside the session holds it).
+   * orchestrator keeps it running after the connect session ends). POO-576
+   * U3 hands over the lark-cli home plan WITH the consumer: the orchestrator
+   * refreshes (health-probe ticks) and later disposes the entry it now owns.
+   * Without this hook the consumer is stopped when the session finishes (the
+   * U5 default: nothing outside the session holds it).
    */
-  onChannelConsumer?: (consumer: FeishuMessageConsumer) => void
+  onChannelConsumer?: (consumer: FeishuMessageConsumer, homePlan: LarkCliHomePlan) => void
 }
 
 export interface FeishuConnectSession {
@@ -152,6 +182,14 @@ export interface FeishuDriverOptions {
    * three quarters of an hour. Default 60s.
    */
   messageReadinessTimeoutMs?: number
+  /**
+   * POO-576 U3: force the lark-cli home SHORT-ENTRY self-check even when the
+   * tool path is test-injected (cliPathOverride / POLO_TEST_LARK_CLI). The
+   * default (false) keeps every legacy fake-CLI test off the alias path —
+   * injected tools don't build bus sockets, so the entry would be dead
+   * weight; the dedicated FROOT tests opt in explicitly.
+   */
+  larkCliHomeCheck?: boolean
   now?: () => number
 }
 
@@ -260,7 +298,17 @@ export class FeishuConnectorDriver {
 
     const session = new FeishuConnectSessionImpl(() => this.activeSessions.delete(key))
     this.activeSessions.set(key, session)
-    void this.runConnectFlow(session, cliPath, accountId, productSpaceId, hooks)
+    // POO-576 U3: resolve the home entry BEFORE any spawn. An unavailable
+    // entry (FROOT-06) settles the session right here — startConnect returns
+    // an already-failed session and the flow body never runs.
+    session.larkCliHomePlan = this.larkCliHomePlanFor(session, accountId, productSpaceId)
+    session.onFinish(() => {
+      // The entry is disposed with the session — UNLESS the consumer (and
+      // the plan's ownership) was transferred to the orchestrator, which
+      // disposes it when its channel stops.
+      if (!session.consumerTransferred) disposeLarkCliHome(session.larkCliHomePlan)
+    })
+    if (!session.finished) void this.runConnectFlow(session, cliPath, accountId, productSpaceId, hooks)
     return session
   }
 
@@ -279,11 +327,65 @@ export class FeishuConnectorDriver {
     const key = connectorInstanceKey(accountId, productSpaceId, 'feishu')
     return this.activeSessions.get(key)?.lastVerificationUrl ?? null
   }
-
   /** Cancel any live session for the scope (no-op when none). */
   cancelActiveSession(accountId: string, productSpaceId: string): void {
     const key = connectorInstanceKey(accountId, productSpaceId, 'feishu')
     this.activeSessions.get(key)?.cancel()
+  }
+
+  /**
+   * POO-576 U3: the lark-cli home plan for one session. The real instance
+   * home stays in place; only when it cannot fit a socket path does the
+   * resolver build the temp short entry. Test-injected tools (fake CLIs)
+   * skip the whole mechanism unless the caller opts in with
+   * `larkCliHomeCheck` — a fake CLI never builds bus sockets.
+   * An unavailable entry (FROOT-06) settles the session immediately with
+   * `messaging_unavailable` + detail `path_too_long` — never a dead wait
+   * for a bus that cannot start.
+   */
+  private larkCliHomePlanFor(
+    session: FeishuConnectSessionImpl,
+    accountId: string,
+    productSpaceId: string,
+  ): LarkCliHomePlan {
+    const realHome = this.instanceHomeDir(accountId, productSpaceId)
+    const cliInjected = Boolean(this.options.cliPathOverride) || testInjectedLarkCliPath() !== null
+    if (cliInjected && !this.options.larkCliHomeCheck) {
+      return { home: realHome, usedAlias: false, realHome }
+    }
+    try {
+      return resolveLarkCliHome(realHome)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      console.error(`[feishu-driver] lark-cli home entry unavailable: ${message}`)
+      session.finish({
+        outcome: 'failed',
+        reason: 'messaging_unavailable',
+        detail: 'path_too_long',
+        message,
+        durationMs: 0,
+      })
+      return { home: realHome, usedAlias: false, realHome }
+    }
+  }
+
+  /**
+   * POO-576 U3: the spawn env for a session CLI call — the alias entry is
+   * refreshed (and rebuilt when the temp cleaner ate it) first. A refresh
+   * that cannot provide the entry degrades to the REAL home: the CLI then
+   * fails with its own (classified) error instead of a dangling HOME.
+   */
+  private cliEnv(session: FeishuConnectSessionImpl): NodeJS.ProcessEnv {
+    const plan = session.larkCliHomePlan
+    try {
+      ensureLarkCliHome(plan)
+    } catch (error) {
+      console.error(
+        `[feishu-driver] lark-cli home entry refresh failed; falling back to the real home: ${error instanceof Error ? error.message : String(error)}`,
+      )
+      return instanceCliEnv(plan.realHome)
+    }
+    return instanceCliEnv(plan.home)
   }
 
   /** Remove the instance config directory (disconnect = scorched earth). */
@@ -357,11 +459,18 @@ export class FeishuConnectorDriver {
     productSpaceId: string,
     hooks: FeishuConnectHooks,
   ): Promise<void> {
-    const home = this.instanceHomeDir(accountId, productSpaceId)
+    // POO-576 U3: the session's HOME plan was resolved in startConnect —
+    // every spawn below runs with plan.home (the alias link path when the
+    // real home is too deep for a bus socket path).
+    if (session.finished) return
+    const plan = session.larkCliHomePlan
+    const home = plan.home
     try {
       // HOME and XDG_CONFIG_HOME both point INTO the isolated home; the dirs
-      // must exist before the CLI writes its config.
-      mkdirSync(join(home, '.config'), { recursive: true, mode: 0o700 })
+      // must exist before the CLI writes its config. POO-576 U3: the chain
+      // is created through the REAL home — mkdir(2) cannot create
+      // directories THROUGH a (possibly dangling) alias symlink.
+      mkdirSync(join(plan.realHome, '.config'), { recursive: true, mode: 0o700 })
     } catch (error) {
       session.finish({
         outcome: 'failed',
@@ -424,7 +533,7 @@ export class FeishuConnectorDriver {
       // identity — the messaging half still has to come up before the row
       // may flip green.
       if (hooks.onChannelState) {
-        await this.runMessageStage(session, cliPath, accountId, productSpaceId, home, hooks, startedAt)
+        await this.runMessageStage(session, cliPath, accountId, productSpaceId, hooks, startedAt)
         return
       }
       session.finish({ outcome: 'connected', durationMs: 0 })
@@ -560,7 +669,7 @@ export class FeishuConnectorDriver {
         let l2: ChildProcess
         try {
           l2 = spawn(cliPath, ['auth', 'login', '--device-code', deviceCode], {
-            env: instanceCliEnv(home),
+            env: this.cliEnv(session),
             stdio: ['ignore', 'pipe', 'pipe'],
           })
         } catch {
@@ -579,7 +688,7 @@ export class FeishuConnectorDriver {
       let l1: ChildProcess
       try {
         l1 = spawn(cliPath, ['auth', 'login', '--domain', 'docs,drive,wiki', '--no-wait', '--json'], {
-          env: instanceCliEnv(home),
+          env: this.cliEnv(session),
           stdio: ['ignore', 'pipe', 'pipe'],
         })
       } catch {
@@ -623,7 +732,7 @@ export class FeishuConnectorDriver {
       let child: ChildProcess
       try {
         child = spawn(cliPath, ['config', 'init', '--new'], {
-          env: instanceCliEnv(home),
+          env: this.cliEnv(session),
           stdio: ['ignore', 'pipe', 'pipe'],
         })
       } catch (error) {
@@ -713,7 +822,7 @@ export class FeishuConnectorDriver {
         // flow continues into the messaging half; without it, byte-identical
         // legacy behavior.
         if (hooks.onChannelState) {
-          await this.runMessageStage(session, cliPath, accountId, productSpaceId, home, hooks, startedAt)
+          await this.runMessageStage(session, cliPath, accountId, productSpaceId, hooks, startedAt)
         } else {
           session.finish({ outcome: 'connected', durationMs: (this.options.now?.() ?? Date.now()) - startedAt })
         }
@@ -747,7 +856,6 @@ export class FeishuConnectorDriver {
     cliPath: string,
     accountId: string,
     productSpaceId: string,
-    home: string,
     hooks: FeishuConnectHooks,
     flowStartedAt: number,
   ): Promise<void> {
@@ -756,6 +864,10 @@ export class FeishuConnectorDriver {
     const onChannelState = hooks.onChannelState
     if (!onChannelState) return
     onChannelState('starting')
+    // POO-576 U3: the consumer runs under the session's home plan (the alias
+    // link path when the real home is too deep) — same env every spawn uses.
+    const plan = session.larkCliHomePlan
+    const home = plan.home
     let lastVerificationUrl: string | null = null
     const openGrantPage = (url: string | null): void => {
       if (!url || url === lastVerificationUrl) return
@@ -778,7 +890,7 @@ export class FeishuConnectorDriver {
     // fallback for CLIs that never print it.
     let consumerReadySignaled = false
     const consumer = new FeishuMessageConsumer({
-      ctx: { cliPath, home, env: instanceCliEnv(home) },
+      ctx: { cliPath, home, env: this.cliEnv(session) },
       onEvent: (event) => {
         try {
           hooks.onChannelEvent?.(event)
@@ -802,11 +914,12 @@ export class FeishuConnectorDriver {
     // the session settles — the handler burns the instance home on the
     // failed outcome, and a fire-and-forget stop used to race the burn
     // (the daemon stop then ran against a deleted home → orphan bus).
-    const failMessaging = async (message: string): Promise<void> => {
+    const failMessaging = async (message: string, detail?: ConnectorFailureDetail): Promise<void> => {
       await consumer.stop()
       session.finish({
         outcome: 'failed',
         reason: 'messaging_unavailable',
+        ...(detail ? { detail } : {}),
         message,
         durationMs: (this.options.now?.() ?? Date.now()) - flowStartedAt,
       })
@@ -861,6 +974,11 @@ export class FeishuConnectorDriver {
       return ids
     }
 
+    // POO-576 U3 (FROOT-07): consecutive readiness-loop rounds in which the
+    // consumer sat DEAD with a non-revoked, non-network exit signature —
+    // a crash-looping tool never reaches readiness by retrying.
+    let notReadyExitRounds = 0
+
     for (;;) {
       if (session.finished) return
       if ((this.options.now?.() ?? Date.now()) > readinessDeadlineAt) {
@@ -870,6 +988,24 @@ export class FeishuConnectorDriver {
       if (consumer.revoked) {
         await failMessaging('messaging consumer reported a revoked authorization during startup')
         return
+      }
+      // POO-576 U3 (FROOT-06 mechanics): the event bus daemon can never
+      // start on this machine — fail fast with the tool bucket, no restart
+      // spins, no dead wait for the readiness deadline.
+      const lastExit = consumer.lastExit
+      if (lastExit?.kind === 'permanent') {
+        await failMessaging('messaging consumer exited permanently (event bus daemon failed to start)', 'tool_error')
+        return
+      }
+      if (!consumer.running && lastExit && lastExit.kind !== 'revoked' && !NETWORK_EXIT_TAIL_RE.test(lastExit.tail)) {
+        notReadyExitRounds += 1
+        if (notReadyExitRounds >= CONSECUTIVE_NOT_READY_EXIT_ROUNDS) {
+          await failMessaging('messaging consumer keeps exiting without reaching readiness', 'tool_error')
+          return
+        }
+      } else {
+        // An alive process (or a network-shaped exit) breaks the streak.
+        notReadyExitRounds = 0
       }
       // PRIMARY: the CLI's documented stderr `[event] ready event_key=…`
       // line — second-level readiness without an `event status` roundtrip.
@@ -891,9 +1027,12 @@ export class FeishuConnectorDriver {
         // that ignores the hand-off must never leak a live channel).
         if (hooks.onChannelConsumer) {
           consumerTransferred = true
+          session.consumerTransferred = true
           stopListener()
           try {
-            hooks.onChannelConsumer(consumer)
+            // POO-576 U3: the home plan travels WITH the consumer — the
+            // orchestrator now owns the alias entry's refresh and disposal.
+            hooks.onChannelConsumer(consumer, plan)
           } catch {
             // A broken hand-off must not fail the connect itself.
           }
@@ -908,7 +1047,7 @@ export class FeishuConnectorDriver {
       }
       // Health sanity while waiting: an authorization pulled mid-stage is a
       // revoked outcome, not a readiness retry.
-      const health = await probeChannelAuthorization({ cliPath, home, env: instanceCliEnv(home) })
+      const health = await probeChannelAuthorization({ cliPath, home, env: this.cliEnv(session) })
       if (session.finished) return
       if (health === 'unauthorized') {
         await failMessaging('authorization was revoked while the message channel was starting')
@@ -955,7 +1094,10 @@ export class FeishuConnectorDriver {
     return new Promise((resolve) => {
       let child: ChildProcess
       try {
-        child = spawn(cliPath, args, { env: instanceCliEnv(home), stdio: ['ignore', 'pipe', 'pipe'] })
+        // POO-576 U3: session runs ride the (refreshed) home plan — the
+        // alias link path when the real home is too deep for a bus socket.
+        const env = session ? this.cliEnv(session) : instanceCliEnv(home)
+        child = spawn(cliPath, args, { env, stdio: ['ignore', 'pipe', 'pipe'] })
       } catch {
         resolve({ ok: false, stdout: '', stderr: '' })
         return
@@ -990,6 +1132,18 @@ export class FeishuConnectorDriver {
  * on every exit path (user cancel, deadline, app quit), idempotent cancel().
  */
 class FeishuConnectSessionImpl {
+  /**
+   * POO-576 U3: the lark-cli home plan (real home or temp short entry).
+   * Assigned by startConnect immediately after construction, before any
+   * spawn runs (hence the definite-assignment assertion).
+   */
+  larkCliHomePlan!: LarkCliHomePlan
+  /**
+   * POO-576 U3: set when the message stage hands the live consumer (and the
+   * plan's ownership) to the orchestrator — the session finish then leaves
+   * the alias entry alive (the orchestrator disposes it at channel stop).
+   */
+  consumerTransferred = false
   /** The long-running `config init --new` process — killed on every exit path. */
   private initChild: ChildProcess | null = null
   /** The latest one-shot poll child (short-lived; killing it is best-effort). */
