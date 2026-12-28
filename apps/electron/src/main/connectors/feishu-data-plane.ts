@@ -14,18 +14,26 @@
 
 import { readConnectorInstances } from '@polo-ai/shared/connectors/storage'
 import type { ConnectorToolsDataPlane } from '@polo-ai/server-core/project-context/connector-tools'
-import { FeishuConnectorDriver, type FeishuSearchHit } from './feishu-driver'
+import { FeishuConnectorDriver, type FeishuDriverOptions, type FeishuSearchHit } from './feishu-driver'
 
 let driverInstance: FeishuConnectorDriver | null = null
+/** POO-576 U3: options the next lazily-built singleton carries (tests only). */
+let driverOptionsForTests: FeishuDriverOptions | null = null
 
 /** The process-wide driver (connect handlers + data plane share it). */
 export function getFeishuConnectorDriver(): FeishuConnectorDriver {
-  if (!driverInstance) driverInstance = new FeishuConnectorDriver()
+  if (!driverInstance) driverInstance = new FeishuConnectorDriver(driverOptionsForTests ?? {})
   return driverInstance
 }
 
-/** Test seam: drop the shared instance so a test can inject a fake-CLI driver. */
-export function resetFeishuConnectorDriverForTests(): void {
+/**
+ * Test seam: drop the shared instance so a test can inject a fake-CLI
+ * driver. POO-576 U3: the optional options are stored and handed to the
+ * NEXT lazily-constructed singleton; a no-arg call keeps the previous
+ * behavior exactly (plain singleton drop).
+ */
+export function resetFeishuConnectorDriverForTests(options?: FeishuDriverOptions): void {
+  driverOptionsForTests = options ?? null
   driverInstance = null
 }
 
