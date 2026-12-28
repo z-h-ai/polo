@@ -23,14 +23,14 @@ import type { ConnectorIconId } from './catalog'
  * implementation in the main process (dispatched in handlers/connectors.ts):
  * 'lark-cli-device' = bundled lark-cli device authorization (POO-486 U2),
  * 'dws-device-admin' = bundled dws CLI + org admin approval (POO-486 U3),
- * 'wecom-qr-or-credentials' = WeCom robot QR or hand-filled credentials
+ * 'wecom-qr' = the WeCom robot QR pairing (the official「扫码接入智能机器人」channel; POO-578 U6 removed the hand-filled path)
  * (POO-486 U3), 'wechat-qr-gateway' = WeChat QR through the messaging
  * gateway (POO-486 U4).
  */
 export type ConnectorAuthFlow =
   | 'lark-cli-device'
   | 'dws-device-admin'
-  | 'wecom-qr-or-credentials'
+  | 'wecom-qr'
   | 'wechat-qr-gateway'
 
 /**

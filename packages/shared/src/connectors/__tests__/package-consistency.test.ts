@@ -53,7 +53,7 @@ describe('connector package consistency', () => {
     const DECLARED_FLOWS: ConnectorAuthFlow[] = [
       'lark-cli-device',
       'dws-device-admin',
-      'wecom-qr-or-credentials',
+      'wecom-qr',
       'wechat-qr-gateway',
     ]
     const used = CONNECTOR_PACKAGES.map(pkg => pkg.auth.flow)
@@ -74,7 +74,7 @@ describe('connector package consistency', () => {
     // POO-516 V11: wecom carries the messaging channel now (data + messaging).
     expect(BY_ID.get('wecom')).toMatchObject({
       capabilities: { data: true, messaging: true },
-      auth: { flow: 'wecom-qr-or-credentials', requiresAdmin: false },
+      auth: { flow: 'wecom-qr', requiresAdmin: false },
     })
     expect(BY_ID.get('wechat')).toMatchObject({
       capabilities: { data: false, messaging: true },

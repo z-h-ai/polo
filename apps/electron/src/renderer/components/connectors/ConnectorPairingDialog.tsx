@@ -5,12 +5,13 @@
  * shell, 360px): the「最后一步」title, the six-digit code in three-digit
  * groups (mono, tabular-nums — a copied number must stay aligned), the
  * primary「复制配对码」button (label flips to「已复制」for a brief
- * confirmation window), the「稍后再发」secondary, and the shell's own
- * top-right ×. No digits are EVER fabricated: while the code is unavailable
- * (null — failed/expired fetch) the dialog states that plainly instead.
- * The close/「稍后再发」only hides the dialog; the host's amber card button
- * is the way back. Copy rides navigator.clipboard — the file's content never
- * leaves the device.
+ * confirmation window, reset when the code rotates), the「稍后再发」secondary
+ * (shown in BOTH states — the unavailable one still needs a way out), and the
+ * shell's own top-right ×. No digits are EVER fabricated: while the code is
+ * unavailable (null — failed/expired fetch) the dialog states that plainly
+ * instead; the HOST re-fetches on its own cadence. The close/「稍后再发」only
+ * hides the dialog; the host's amber card button is the way back. Copy rides
+ * navigator.clipboard — the file's content never leaves the device.
  */
 
 import * as React from 'react'
@@ -35,11 +36,6 @@ interface ConnectorPairingDialogProps {
   connectorName: string
   /** The six-digit code; null while unavailable (the honest unavailable line shows). */
   code: string | null
-  /**
-   * ISO expiry of `code` — informational only: the HOST (useConnectorPairingPrompt)
-   * owns the expiry-driven refresh, the dialog paints no countdown (界面定案).
-   */
-  expiresAt?: string | null
 }
 
 /** Six digits, three per group (246810 → 246 810); longer codes still group. */
@@ -50,6 +46,12 @@ function groupDigits(code: string): string {
 export function ConnectorPairingDialog({ open, onOpenChange, connectorName, code }: ConnectorPairingDialogProps) {
   const { t } = useTranslation()
   const [copied, setCopied] = React.useState(false)
+
+  // The confirmation window restarts with the CODE — a rotation (expiry
+  // refresh) must not leave a stale「已复制」against digits nobody copied.
+  React.useEffect(() => {
+    setCopied(false)
+  }, [code])
 
   React.useEffect(() => {
     if (!copied) return
@@ -109,12 +111,24 @@ export function ConnectorPairingDialog({ open, onOpenChange, connectorName, code
             </div>
           </>
         ) : (
-          <p
-            data-testid="connector-pairing-unavailable"
-            className="m-0 text-[13px] leading-[1.5] text-muted-foreground"
-          >
-            {t('connector.pair.unavailable')}
-          </p>
+          <>
+            <p
+              data-testid="connector-pairing-unavailable"
+              className="m-0 py-[8px] text-center text-[13px] leading-[1.5] text-muted-foreground"
+            >
+              {t('connector.pair.unavailable')}
+            </p>
+            <div className="flex flex-col items-stretch">
+              <button
+                type="button"
+                data-testid="connector-pairing-later"
+                className="inline-flex items-center justify-center rounded-full border border-border bg-transparent px-[20px] py-[7px] text-[13px] font-medium leading-[1.4] text-foreground outline-none transition-colors duration-150 hover:border-accent hover:text-accent focus-visible:outline-[3px] focus-visible:outline-[color-mix(in_srgb,var(--accent)_24%,transparent)] focus-visible:outline-offset-[2px]"
+                onClick={() => onOpenChange(false)}
+              >
+                {t('connector.pair.later')}
+              </button>
+            </div>
+          </>
         )}
       </DialogContent>
     </Dialog>

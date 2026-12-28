@@ -864,14 +864,14 @@ export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHand
     // simply ignored (no dedicated error branch).
     // POO-486 U4: the WeChat channel runs in the workspace messaging
     // gateway — without it (headless/test hosts) the connect fails closed
-    // BEFORE the row flips, exactly like the WeCom credential gate.
+    // BEFORE the row flips.
     if (connectorId === 'wechat' && !deps.messagingRegistry) {
       throw new Error('CONNECTORS_WECHAT_UNAVAILABLE')
     }
     // P1-5: each branch creates its driver session FIRST — a synchronous
-    // driver failure (CLI missing / session whitelist / missing credentials)
-    // throws with the row untouched, so the RPC fails closed WITHOUT a stuck
-    // 'connecting' card. Only a successfully started flow flips the row.
+    // driver failure (CLI missing / session whitelist) throws with the row
+    // untouched, so the RPC fails closed WITHOUT a stuck 'connecting' card.
+    // Only a successfully started flow flips the row.
     // POO-513 U7: the four connect bodies route by the PACKAGE's declared
     // auth.flow (the packages own the per-bundle truth; the handler never
     // per-id branches at the ROUTING layer). Bodies unchanged.
@@ -1033,12 +1033,17 @@ export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHand
     return instances.find(row => row.connectorId === connectorId) ?? null
   })
 
-  // POO-513 U6 (FCHAT-04): the CLAIM CODE seat — a connected, messaging
-  // capable, UNCLAIMED instance gets a one-time 6-digit code the user sends
-  // to Polo from the platform chat. Already-claimed / not-connected /
-  // non-messaging → null (the card hides the block). Rate-limited creates
-  // answer with the STILL-LIVE code (peek) — the card's auto-refresh skips
-  // a beat instead of erroring.
+  // POO-513 U6 / POO-578 U7 (FCHAT-04): the pairing prompt's code — a
+  // connected, messaging capable, UNCLAIMED instance gets a one-time 6-digit
+  // code the user sends to Polo from the platform chat. Already-claimed /
+  // not-connected / non-messaging → null (the dialog states it plainly).
+  // POO-578 复审 P2: PEEK FIRST — an already-live code is returned VERBATIM,
+  // so the dialog's re-fetches (every instances push, the expiry refresh, the
+  // null-retry) are idempotent and never invalidate the code the user is
+  // about to send. A create only happens when nothing is live (never issued /
+  // expired / redeemed / voided by the wrong-attempt cap); the rate-limited
+  // create then falls back to the peek, answering null only when truly
+  // nothing is live.
   server.handle(RPC_CHANNELS.connectors.CLAIM_CODE, async (ctx, rawConnectorId: unknown) => {
     if (typeof rawConnectorId !== 'string' || !isConnectorId(rawConnectorId)) {
       throw new Error('CONNECTORS_ID_INVALID')
@@ -1055,19 +1060,21 @@ export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHand
       productSpaceId: triple.productSpaceId,
       connectorId: rawConnectorId,
     }
-    let issued
-    try {
-      issued = ownerClaimCodeStore.createFor(scope)
-    } catch (error) {
-      if (error instanceof Error && error.message === 'CLAIM_CODE_RATE_LIMITED') {
-        issued = ownerClaimCodeStore.peekFor(scope)
-        if (!issued) return null
-      } else {
-        throw error
+    let issued = ownerClaimCodeStore.peekFor(scope)
+    if (!issued) {
+      try {
+        issued = ownerClaimCodeStore.createFor(scope)
+      } catch (error) {
+        if (error instanceof Error && error.message === 'CLAIM_CODE_RATE_LIMITED') {
+          issued = ownerClaimCodeStore.peekFor(scope)
+          if (!issued) return null
+        } else {
+          throw error
+        }
       }
     }
-    // The wire shape matches the renderer's seat (U2): expiresAt is an ISO
-    // string the card parses for its refresh timer.
+    // The wire shape matches the pairing dialog's host hook: expiresAt is an
+    // ISO string the hook parses for its refresh timer.
     return {
       code: issued.code,
       expiresAt: new Date(issued.expiresAt).toISOString(),

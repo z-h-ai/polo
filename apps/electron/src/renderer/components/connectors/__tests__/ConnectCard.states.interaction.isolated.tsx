@@ -24,8 +24,9 @@ import { ProductSpaceProvider } from '@/context/ProductSpaceContext'
  * - auto-rows-fr rows keep the four cards equal-height.
  * - POO-578 U7: the claim-code seat is GONE from the card — an unclaimed
  *   messaging row shows the constant amber「还差一步，发送配对码」button
- *   (hover reveals the stacked disconnect to its left, PAIR-14); the pairing
- *   dialog itself is exercised by ConnectorPairingDialog.interaction.isolated.tsx.
+ *   (hover reveals the absolutely-positioned disconnect to its left, PAIR-14;
+ *   hidden it occupies nothing); the pairing dialog itself is exercised by
+ *   ConnectorPairingDialog.interaction.isolated.tsx.
  */
 
 // Bun does not execute Vite import.meta.glob in the theme loader.
@@ -340,21 +341,28 @@ describe('POO-578 U7 未认主卡：琥珀按钮（卡面无数字）', () => {
     expect(screen.getByTestId('connector-card-disconnect-wechat').className).toContain('opacity-0')
   })
 
-  it('PAIR-14: 未认主卡悬停露出「断开连接」（琥珀按钮左侧，同一叠格）', async () => {
+  it('PAIR-14: 未认主卡悬停露出「断开连接」（琥珀左侧绝对定位，静止不占位）', async () => {
     await renderMarket([row('wecom', 'connected')])
     const disconnect = screen.getByTestId('connector-card-disconnect-wecom')
-    // 默认隐藏（opacity-0 + pointer-events-none），悬停/聚焦浮现。
+    expect(disconnect.textContent).toContain(DISCONNECT_EN)
+    // 绝对定位在琥珀按钮左侧：静止时 opacity-0 且不占布局位（复审 P2：
+    // 隐藏按钮占格会挤压说明句——右侧槽宽 = 琥珀按钮自身）。
+    expect(disconnect.className).toContain('absolute')
+    expect(disconnect.className).toContain('right-full')
     expect(disconnect.className).toContain('opacity-0')
     expect(disconnect.className).toContain('pointer-events-none')
+    // 悬停 / 键盘聚焦浮现；琥珀按钮恒显（不动）。
     expect(disconnect.className).toContain('group-hover:pointer-events-auto')
     expect(disconnect.className).toContain('group-hover:opacity-100')
     expect(disconnect.className).toContain('focus-visible:opacity-100')
-    expect(disconnect.textContent).toContain(DISCONNECT_EN)
-    // 断开在琥珀按钮左侧（col-start-1 / col-start-2，同格堆叠模式）。
-    expect(disconnect.className).toContain('col-start-1')
-    expect(screen.getByTestId('connector-card-pair-wecom').className).toContain('col-start-2')
-    // 非消息包或已认主时不出现琥珀按钮（钉钉数据包 = 普通已连接结构）。
-    // （wecom/微信/飞书为 messaging 包；此断言由上一用例与既有已连接用例共同覆盖。）
+    const amber = screen.getByTestId('connector-card-pair-wecom')
+    expect(amber.className).not.toContain('opacity-0')
+    // 右侧槽不再按两列预留宽度；定稿图对照：悬停时断开在琥珀左侧、琥珀不动。
+    const slot = disconnect.parentElement as HTMLElement
+    expect(slot.className).toContain('relative')
+    expect(slot.className).not.toContain('grid-cols-[auto_auto]')
+    // 未悬停时说明句有完整宽度可用（结构上无隐藏占位）。
+    expect(screen.getByTestId('connector-card-wecom').textContent).toContain(HINT_EN)
   })
 
   it('点击琥珀按钮触发 onRequestPairing（卡片只问不弹）', () => {
@@ -417,6 +425,7 @@ describe('POO-516 V12 ConnectCard setup 态', () => {
       variant: 'setup',
       instance: status === 'idle' ? null : row(pkgId, status),
       onConnect: () => {},
+      onRequestPairing: () => {},
       onDisconnect: () => {},
       onDisconnectRequest: () => {},
     }))
@@ -452,6 +461,7 @@ describe('POO-516 V12 ConnectCard setup 态', () => {
         owner: { ids: ['ou-owner'], source: 'claim_code', claimedAt: '2026-12-25T00:00:00.000Z' },
       }),
       onConnect: () => {},
+      onRequestPairing: () => {},
       onDisconnect: () => {},
       onDisconnectRequest: () => {},
     })))

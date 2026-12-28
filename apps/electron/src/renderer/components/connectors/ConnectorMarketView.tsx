@@ -147,6 +147,7 @@ export function ConnectorMarketView() {
               onDisconnect={() => void handleDirectDisconnect(pkg.id, disconnect)}
               onDisconnectRequest={() => handleDisconnectRequest(pkg)}
             />
+
           ))}
         </div>
 
@@ -171,7 +172,6 @@ export function ConnectorMarketView() {
           ? t(CONNECTOR_PACKAGES.find(pkg => pkg.id === pairing.activeConnectorId)?.nameKey ?? '')
           : ''}
         code={pairing.code}
-        expiresAt={pairing.expiresAt}
       />
     </div>
   )

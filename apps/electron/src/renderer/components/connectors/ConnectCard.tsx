@@ -17,10 +17,12 @@
  * POO-578 U7 (定案): a connected-but-unclaimed MESSAGING package never shows
  * a number on the card. Instead of the old claim-code block, the action slot
  * becomes the constant amber「还差一步，发送配对码」button; hovering the card
- * reveals「断开连接」to its LEFT (same stacked-cell discipline). Clicking the
- * amber button only ASKS — onRequestPairing lets the HOST open the pairing
- * dialog. Once the owner is known the card is back to the plain connected
- * structure. No digits anywhere, in any state.
+ * reveals「断开连接」to its LEFT — absolutely positioned so the hidden state
+ * occupies NOTHING (the one-liner keeps its full width; 定稿图
+ * final-wecom-unpaired-hover-zoom). Clicking the amber button only ASKS —
+ * onRequestPairing lets the HOST open the pairing dialog. Once the owner is
+ * known the card is back to the plain connected structure. No digits
+ * anywhere, in any state.
  *
  * Messaging cards add one read-only declaration from the package:
  * - firstMessageHint (企微/微信): until the owner's first inbound message
@@ -33,7 +35,7 @@ import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import { Spinner } from '@polo-ai/ui'
 import type { ConnectionInstance } from '@polo-ai/shared/connectors'
-import type { ConnectorId, ConnectorPackage } from '@polo-ai/shared/connectors'
+import type { ConnectorPackage } from '@polo-ai/shared/connectors'
 import { ConnectorBrandIcon } from '@/components/connectors/ConnectorBrandIcon'
 import type { ConnectorBrand } from '@/components/connectors/ConnectorBrandIcon'
 
@@ -67,9 +69,9 @@ interface ConnectCardProps {
   /**
    * POO-578 U7: the unclaimed messaging card's amber button only ASKS — the
    * host (market view / first-run window) owns the pairing dialog and its
-   * claim-code fetch.
+   * claim-code fetch. Required: every host owns the dialog state machine.
    */
-  onRequestPairing?: () => void
+  onRequestPairing: () => void
   /**
    * POO-516 V12 (SETUP-02): 'market' (default) = the market tab card,
    * byte-identical to the pre-V12 render; 'setup' = the first-run window's
@@ -238,15 +240,18 @@ export function ConnectCard({ pkg, instance, onConnect, onDisconnect, onDisconne
         </span>
       )}
       {status === 'connected' && !isSetup && showPairPending && (
-        <span className="grid flex-none grid-cols-[auto_auto] items-center self-center">
-          {/* POO-578 U7 (PAIR-14): the amber button is CONSTANT; hovering the
-              card reveals the destructive disconnect to its LEFT (the same
-              stacked-cell discipline — hover / keyboard focus fades it in). */}
+        <span className="relative flex-none self-center">
+          {/* POO-578 U7 (PAIR-14, 复审 P2): the amber button is CONSTANT and
+              owns the slot's width — the destructive disconnect is ABSOLUTELY
+              positioned to its left and occupies NOTHING while hidden, so the
+              unclaimed card never squeezes the one-liner (定稿图
+              final-wecom-unpaired-hover-zoom: hover reveals 断开连接 beside
+              the amber button, which does not move). */}
           <button
             type="button"
             data-testid={`connector-card-disconnect-${pkg.id}`}
             aria-label={t('connector.card.disconnect')}
-            className="col-start-1 row-start-1 mr-[8px] inline-flex items-center rounded-md border border-destructive/40 bg-transparent px-[8px] py-[3px] text-[12px] font-medium leading-[1.4] text-destructive opacity-0 outline-none transition-opacity duration-[450ms] pointer-events-none hover:bg-destructive/10 focus-visible:bg-destructive/10 group-hover:pointer-events-auto group-hover:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100 focus-visible:outline-[3px] focus-visible:outline-[color-mix(in_srgb,var(--destructive)_24%,transparent)] focus-visible:outline-offset-[2px]"
+            className="absolute top-1/2 right-full mr-[8px] inline-flex -translate-y-1/2 items-center whitespace-nowrap rounded-md border border-destructive/40 bg-surface px-[8px] py-[3px] text-[12px] font-medium leading-[1.4] text-destructive opacity-0 outline-none transition-opacity duration-[450ms] pointer-events-none hover:bg-destructive/10 focus-visible:bg-destructive/10 group-hover:pointer-events-auto group-hover:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100 focus-visible:outline-[3px] focus-visible:outline-[color-mix(in_srgb,var(--destructive)_24%,transparent)] focus-visible:outline-offset-[2px]"
             onClick={onDisconnectRequest}
           >
             {t('connector.card.disconnect')}
@@ -254,7 +259,7 @@ export function ConnectCard({ pkg, instance, onConnect, onDisconnect, onDisconne
           <button
             type="button"
             data-testid={`connector-card-pair-${pkg.id}`}
-            className="col-start-2 row-start-1 inline-flex items-center whitespace-nowrap rounded-md border border-info/30 bg-info/10 px-[10px] py-[4px] text-[12px] font-semibold leading-[1.4] text-info-text"
+            className="inline-flex items-center whitespace-nowrap rounded-md border border-info/30 bg-info/10 px-[10px] py-[4px] text-[12px] font-semibold leading-[1.4] text-info-text"
             onClick={onRequestPairing}
           >
             {t('connector.card.pairPending')}

@@ -8,25 +8,31 @@ import { createProductSpaceContextKey } from '@/lib/product-space-storage'
 import { ProductSpaceProvider } from '@/context/ProductSpaceContext'
 
 /**
- * POO-578 U7 — the pairing-code dialog through its REAL hosts (the market
- * view + the useConnectorPairingPrompt state machine), isolated (mount recipe
- * mirrors ConnectCard.states.interaction.isolated.tsx):
+ * POO-578 U7 / 复审轮 — the pairing-code dialog through its REAL hosts (the
+ * market view, the first-run setup window and the shared
+ * useConnectorPairingPrompt state machine), isolated (mount recipe mirrors
+ * ConnectCard.states.interaction.isolated.tsx):
  *
- * - AUTO-RAISE once per instance key: a row OBSERVED crossing 非 connected →
+ * - AUTO-RAISE once per instance key (PAIR-08 any messaging package, PAIR-11
+ *   also from the first-run window): a row OBSERVED crossing 非 connected →
  *   connected (messaging package, no owner) opens the dialog and fetches the
  *   one-time code. A freshly mounted hook that only ever sees an
  *   already-connected row (restart / remount) never auto-raises.
+ * - DOUBLE-HOST: the connector tab AND the setup window run the hook
+ *   simultaneously — the module-level shared state lets exactly one host
+ *   open the dialog and exactly one paired toast fire.
  * - The dialog paints the six digits in three-digit groups; copy writes the
- *   clipboard and flips the label to「已复制」;「稍后再发」closes; an
- *   unavailable (null) code states it plainly instead of fabricating digits.
- * - expiresAt drives the code refresh (the old claim-code seat's discipline,
- *   migrated); the owner appearing closes the dialog with the paired toast.
+ *   clipboard and flips the label to「已复制」(reset when the code rotates);
+ *   稍后再发 / × close; an unavailable (null) code states it plainly, keeps
+ *   the way out, and retries on a bounded cadence instead of dead-ending.
+ * - expiresAt drives the code refresh; every instances rewrite re-requests —
+ *   the main-side peek keeps the LIVE code stable across those refetches.
  */
 
 // Bun does not execute Vite import.meta.glob in the theme loader.
 mock.module('@/context/ThemeContext', () => ({ useOptionalTheme: () => undefined }))
 
-// The WeChat connect modal reads the committed workspace from the app shell —
+// The connect modals read the committed workspace from the app shell —
 // mock it like ConnectCard.states does.
 mock.module('@/context/AppShellContext', () => ({
   useOptionalAppShellContext: () => ({ activeWorkspaceId: 'ws-pair', workspaces: [{ id: 'ws-pair' }] }),
@@ -54,6 +60,9 @@ const connectorsDisconnect = jest.fn(async (connectorId: string) => {
 })
 const connectorsClaimCode = jest.fn(async (_connectorId: string): Promise<{ code: string; expiresAt: string } | null> => null)
 const clipboardWriteText = jest.fn(async (_text: string): Promise<void> => {})
+const shouldShowFirstRunSetup = jest.fn(async (): Promise<boolean> => true)
+const dismissFirstRunSetup = jest.fn(async (): Promise<void> => {})
+const insightStart = jest.fn(async (): Promise<unknown> => ({}))
 
 function pushChanged(): void {
   changedListener?.({ accountId: ACCOUNT_ID, productSpaceId: SPACE_ID, instances: [...store] })
@@ -66,6 +75,8 @@ mock.module('sonner', () => ({
 const { act, cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react')
 const { toast } = await import('sonner')
 const { ConnectorMarketView } = await import('../ConnectorMarketView')
+const { FirstRunSetupDialog } = await import('@/components/home/FirstRunSetupDialog')
+const { __resetPairingPromptStateForTests, setPairingCodeRetryMsForTests } = await import('@/hooks/useConnectorPairingPrompt')
 
 function row(connectorId: string, status: 'connecting' | 'connected', extra: Partial<ConnectionInstance> = {}): ConnectionInstance {
   return { connectorId: connectorId as ConnectionInstance['connectorId'], status, ...extra }
@@ -100,21 +111,49 @@ function spaceValue() {
   }
 }
 
-function marketTree(): ReactElement {
+function tree(children: ReactElement): ReactElement {
   return createElement(ProductSpaceProvider, {
     value: spaceValue() as never,
-    children: createElement(I18nextProvider, { i18n }, createElement(ConnectorMarketView)),
+    children: createElement(I18nextProvider, { i18n }, children),
   }) as ReactElement
 }
 
 async function renderMarket(rows: ConnectionInstance[]): Promise<void> {
   store = rows
-  render(marketTree())
+  render(tree(createElement(ConnectorMarketView)))
   await waitFor(() => {
     expect(screen.getByTestId('connector-market-view')).toBeTruthy()
     expect(connectorsGet).toHaveBeenCalled()
   })
 }
+
+/** Both real hosts in one tree — the double-dialog regression harness. */
+async function renderBothHosts(rows: ConnectionInstance[]): Promise<void> {
+  store = rows
+  render(tree(createElement('div', null,
+    createElement(ConnectorMarketView),
+    createElement(FirstRunSetupDialog),
+  )))
+  await waitFor(() => {
+    expect(screen.getByTestId('connector-market-view')).toBeTruthy()
+    expect(connectorsGet).toHaveBeenCalled()
+  })
+  await waitFor(() => expect(screen.getByTestId('first-run-setup-dialog')).toBeTruthy())
+}
+
+/** Drive the observed 非 connected → connected transition through the push. */
+function transitionToConnected(connectorId: string, extra: Partial<ConnectionInstance> = {}): void {
+  act(() => {
+    store = [row(connectorId, 'connecting')]
+    pushChanged()
+  })
+  act(() => {
+    store = [row(connectorId, 'connected', extra)]
+    pushChanged()
+  })
+}
+
+const OWNER = { ids: ['wxid-owner'], source: 'claim_code' as const, claimedAt: '2026-12-25T00:00:00.000Z' }
 
 beforeEach(async () => {
   store = []
@@ -125,6 +164,12 @@ beforeEach(async () => {
   connectorsClaimCode.mockReset()
   connectorsClaimCode.mockImplementation(async () => null)
   clipboardWriteText.mockReset()
+  shouldShowFirstRunSetup.mockClear()
+  dismissFirstRunSetup.mockClear()
+  insightStart.mockClear()
+  // The pairing state is MODULE-level (the double-host fix) — a fresh app
+  // session per test, or one case's transition would pre-take another's key.
+  __resetPairingPromptStateForTests()
   Object.defineProperty(navigator, 'clipboard', {
     configurable: true,
     value: { writeText: (...args: unknown[]) => clipboardWriteText(...(args as [string])) },
@@ -140,82 +185,151 @@ beforeEach(async () => {
         changedListener = callback
         return () => { changedListener = null }
       },
+      shouldShowFirstRunSetup: (...args: unknown[]) => shouldShowFirstRunSetup(...(args as [])),
+      dismissFirstRunSetup: (...args: unknown[]) => dismissFirstRunSetup(...(args as [])),
+      insightStart: (...args: unknown[]) => insightStart(...(args as [])),
+      getSetupEntry: async () => ({}),
     },
   })
   await i18n.changeLanguage('en')
 })
 
-afterEach(cleanup)
+afterEach(() => {
+  cleanup()
+  setPairingCodeRetryMsForTests(null)
+})
 
 const PAIRED_EN = i18n.t('connector.pair.paired')
 const DESC_EN = i18n.t('connector.pair.description', { name: i18n.t('connector.bundle.wecom.name') })
+const CODE_TEXT_EN = i18n.t('connector.pair.copy')
+const COPIED_EN = i18n.t('connector.pair.copied')
 
 describe('POO-578 U7 配对码弹窗', () => {
-  it('自动触发一次：connecting → connected（无 owner）→ 弹窗开、取码、三位分组大字', async () => {
+  it('自动触发一次：connecting → connected（无 owner）→ 弹窗开、取码、三位分组大字；同键只弹一次，琥珀可再开', async () => {
     connectorsClaimCode.mockImplementation(async () => ({
       code: '246810',
       expiresAt: new Date(Date.now() + 60_000).toISOString(),
     }))
     await renderMarket([])
-    act(() => {
-      store = [row('wecom', 'connecting')]
-      pushChanged()
-    })
-    act(() => {
-      store = [row('wecom', 'connected')]
-      pushChanged()
-    })
+    transitionToConnected('wecom')
     const dialog = await screen.findByTestId('connector-pairing-dialog')
     expect(dialog.textContent).toContain(i18n.t('connector.pair.title'))
     expect(dialog.textContent).toContain(DESC_EN)
     expect(dialog.textContent).not.toContain(i18n.t('connector.bundle.wecom.tagline'))
-    // 六位数字按三位分组大字（246810 → 「246 810」）。
-    expect(screen.getByTestId('connector-pairing-code').textContent).toBe('246810'.replace(/(\d{3})(?=\d)/g, '$1 '))
+    // 六位数字按三位分组大字（写死的期望，不从实现推导）。
+    expect(screen.getByTestId('connector-pairing-code').textContent).toBe('246 810')
     expect(connectorsClaimCode.mock.calls[0]).toEqual(['wecom'])
 
-    // 关掉后再走一轮 连接→连上：同一实例键只自动弹一次。
+    // 关掉后再走一轮 连接→连上：同一实例键只自动弹一次（模块级集合）。
     fireEvent.click(screen.getByTestId('connector-pairing-later'))
     await waitFor(() => expect(screen.queryByTestId('connector-pairing-dialog')).toBeNull())
     act(() => {
       store = []
       pushChanged()
     })
-    act(() => {
-      store = [row('wecom', 'connecting')]
-      pushChanged()
-    })
-    act(() => {
-      store = [row('wecom', 'connected')]
-      pushChanged()
-    })
+    transitionToConnected('wecom')
     await waitFor(() => expect(screen.getByTestId('connector-card-pair-wecom')).toBeTruthy())
+    await new Promise((resolve) => setTimeout(resolve, 30))
     expect(screen.queryByTestId('connector-pairing-dialog')).toBeNull()
     // 手动打开（卡片琥珀按钮）仍然可以再开。
     fireEvent.click(screen.getByTestId('connector-card-pair-wecom'))
     expect(await screen.findByTestId('connector-pairing-dialog')).toBeTruthy()
   })
 
-  it('复制写剪贴板 + 按钮短暂变「已复制」；稍后再发关窗', async () => {
+  it('PAIR-08: 任意消息包无 owner 都弹——feishu 连上同样自动触发', async () => {
+    connectorsClaimCode.mockImplementation(async () => ({
+      code: '112233',
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    }))
+    await renderMarket([])
+    transitionToConnected('feishu')
+    await screen.findByTestId('connector-pairing-dialog')
+    expect(connectorsClaimCode.mock.calls[0]).toEqual(['feishu'])
+    expect(screen.getByTestId('connector-pairing-code').textContent).toBe('112 233')
+  })
+
+  it('PAIR-11: 首启小窗宿主同样自动弹（窗口开着时）', async () => {
+    connectorsClaimCode.mockImplementation(async () => ({
+      code: '445566',
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    }))
+    store = []
+    render(tree(createElement(FirstRunSetupDialog)))
+    await waitFor(() => expect(screen.getByTestId('first-run-setup-dialog')).toBeTruthy())
+    transitionToConnected('wecom')
+    await screen.findByTestId('connector-pairing-dialog')
+    expect(screen.getByTestId('connector-pairing-code').textContent).toBe('445 566')
+  })
+
+  it('双宿主（市场页签 + 首启窗）同一过渡只弹一个弹窗、paired toast 只一份', async () => {
+    const toastSuccess = (): jest.Mock => toast.success as unknown as jest.Mock
+    connectorsClaimCode.mockImplementation(async () => ({
+      code: '778899',
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    }))
+    await renderBothHosts([])
+    transitionToConnected('wecom')
+    await screen.findByTestId('connector-pairing-dialog')
+    // Radix 关闭态不渲染 content——恰好一个打开的弹窗。
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    expect(screen.getAllByTestId('connector-pairing-dialog')).toHaveLength(1)
+    // owner 出现 → 恰一份 paired toast，弹窗关闭。
+    toastSuccess().mockClear()
+    act(() => {
+      store = [row('wecom', 'connected', { owner: OWNER })]
+      pushChanged()
+    })
+    await waitFor(() => expect(screen.queryByTestId('connector-pairing-dialog')).toBeNull())
+    expect(toastSuccess()).toHaveBeenCalledTimes(1)
+    expect(toastSuccess()).toHaveBeenCalledWith(PAIRED_EN)
+  })
+
+  it('复制写剪贴板 + 按钮短暂变「已复制」；稍后再发 / 右上 × 都能关窗', async () => {
     connectorsClaimCode.mockImplementation(async () => ({
       code: '135790',
       expiresAt: new Date(Date.now() + 60_000).toISOString(),
     }))
     await renderMarket([])
-    act(() => {
-      store = [row('wecom', 'connecting')]
-      pushChanged()
-    })
+    transitionToConnected('wecom')
+    await screen.findByTestId('connector-pairing-dialog')
+    fireEvent.click(screen.getByTestId('connector-pairing-copy'))
+    await waitFor(() => expect(clipboardWriteText).toHaveBeenCalledWith('135790'))
+    await waitFor(() => expect(screen.getByTestId('connector-pairing-copy').textContent).toContain(COPIED_EN))
+    // 稍后再发 = onOpenChange(false) → 弹窗关。
+    fireEvent.click(screen.getByTestId('connector-pairing-later'))
+    await waitFor(() => expect(screen.queryByTestId('connector-pairing-dialog')).toBeNull())
+
+    // 再开 → 右上 ×（shell 的 DialogClose）同样关窗。
+    fireEvent.click(screen.getByTestId('connector-card-pair-wecom'))
+    await screen.findByTestId('connector-pairing-dialog')
+    fireEvent.click(screen.getByRole('button', { name: i18n.t('common.close') }))
+    await waitFor(() => expect(screen.queryByTestId('connector-pairing-dialog')).toBeNull())
+  })
+
+  it('N4 等价：行重写推送（内容相同的行也重推）→ 弹窗换新码，且「已复制」随码复位', async () => {
+    connectorsClaimCode.mockImplementation(async () => ({
+      code: '111111',
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    }))
+    await renderMarket([])
+    transitionToConnected('wecom')
+    await waitFor(() => expect(screen.getByTestId('connector-pairing-code').textContent).toBe('111 111'))
+    fireEvent.click(screen.getByTestId('connector-pairing-copy'))
+    await waitFor(() => expect(screen.getByTestId('connector-pairing-copy').textContent).toContain(COPIED_EN))
+
+    // 作废推送：同内容行、新数组 → 重取并渲染新码（主侧 peek 保证活码稳定，
+    // 这里 mock 直接模拟「旧码已失效、新码已签」的应答），「已复制」随之复位。
+    connectorsClaimCode.mockImplementation(async () => ({
+      code: '999999',
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    }))
     act(() => {
       store = [row('wecom', 'connected')]
       pushChanged()
     })
-    await screen.findByTestId('connector-pairing-dialog')
-    fireEvent.click(screen.getByTestId('connector-pairing-copy'))
-    await waitFor(() => expect(clipboardWriteText).toHaveBeenCalledWith('135790'))
-    await waitFor(() => expect(screen.getByTestId('connector-pairing-copy').textContent).toContain(i18n.t('connector.pair.copied')))
-    // 稍后再发 = onOpenChange(false) → 弹窗关。
-    fireEvent.click(screen.getByTestId('connector-pairing-later'))
-    await waitFor(() => expect(screen.queryByTestId('connector-pairing-dialog')).toBeNull())
+    await waitFor(() => expect(screen.getByTestId('connector-pairing-code').textContent).toBe('999 999'))
+    await waitFor(() => expect(screen.getByTestId('connector-pairing-copy').textContent).toContain(CODE_TEXT_EN))
+    expect(screen.getByTestId('connector-pairing-copy').textContent).not.toContain(COPIED_EN)
   })
 
   it('码过期自动换新（expiresAt 驱动重新拉取）', async () => {
@@ -230,72 +344,22 @@ describe('POO-578 U7 配对码弹窗', () => {
       return { code: '999999', expiresAt: new Date(Date.now() + 60_000).toISOString() }
     })
     await renderMarket([])
-    act(() => {
-      store = [row('wecom', 'connecting')]
-      pushChanged()
-    })
-    act(() => {
-      store = [row('wecom', 'connected')]
-      pushChanged()
-    })
+    transitionToConnected('wecom')
     // 到点 → 同弹窗内自动换新码（不关窗、不 fabricate；textContent 为分组形式）。
     await waitFor(() => expect(screen.getByTestId('connector-pairing-code').textContent).toContain('999 999'), { timeout: 3_000 })
     expect(connectorsClaimCode.mock.calls.length).toBeGreaterThanOrEqual(2)
   })
 
-  it('owner 出现 → 自动关窗 + paired toast；行消失（断开）静默关窗', async () => {
-    const toastSuccess = (): jest.Mock => toast.success as unknown as jest.Mock
-    connectorsClaimCode.mockImplementation(async () => ({
-      code: '246810',
-      expiresAt: new Date(Date.now() + 60_000).toISOString(),
-    }))
-    await renderMarket([])
-    act(() => {
-      store = [row('wecom', 'connecting')]
-      pushChanged()
+  it('code null → unavailable 句 + 保留「稍后再发」；接缝缩短后自动重取成功（有界重试非死端）', async () => {
+    // 接缝必须在弹窗打开前设置——null 应答当时就按当前节奏排重取 timer。
+    setPairingCodeRetryMsForTests(60)
+    let serving = 0
+    connectorsClaimCode.mockImplementation(async () => {
+      serving += 1
+      return serving === 1
+        ? null
+        : { code: '246810', expiresAt: new Date(Date.now() + 60_000).toISOString() }
     })
-    act(() => {
-      store = [row('wecom', 'connected')]
-      pushChanged()
-    })
-    await screen.findByTestId('connector-pairing-dialog')
-    toastSuccess().mockClear()
-    act(() => {
-      store = [row('wecom', 'connected', {
-        owner: { ids: ['wxid-owner'], source: 'claim_code', claimedAt: '2026-12-25T00:00:00.000Z' },
-      })]
-      pushChanged()
-    })
-    await waitFor(() => expect(screen.queryByTestId('connector-pairing-dialog')).toBeNull())
-    expect(toastSuccess()).toHaveBeenCalledWith(PAIRED_EN)
-
-    // 断开中途关窗：行消失 → 静默关（无 toast）。
-    act(() => {
-      store = []
-      pushChanged()
-    })
-    act(() => {
-      store = [row('wecom', 'connecting')]
-      pushChanged()
-    })
-    act(() => {
-      store = [row('wecom', 'connected')]
-      pushChanged()
-    })
-    await waitFor(() => expect(screen.getByTestId('connector-card-pair-wecom')).toBeTruthy())
-    // 第二轮被集合挡住 → 手动打开再断开。
-    fireEvent.click(screen.getByTestId('connector-card-pair-wecom'))
-    await screen.findByTestId('connector-pairing-dialog')
-    toastSuccess().mockClear()
-    act(() => {
-      store = []
-      pushChanged()
-    })
-    await waitFor(() => expect(screen.queryByTestId('connector-pairing-dialog')).toBeNull())
-    expect(toastSuccess()).not.toHaveBeenCalled()
-  })
-
-  it('code null → unavailable 句（不 fabricate 数字）', async () => {
     await renderMarket([])
     // 首见即已连（无过渡）→ 不自动弹；手动打开命中 null 取码。
     act(() => {
@@ -308,11 +372,18 @@ describe('POO-578 U7 配对码弹窗', () => {
     await screen.findByTestId('connector-pairing-dialog')
     expect(screen.getByTestId('connector-pairing-unavailable').textContent).toContain(i18n.t('connector.pair.unavailable'))
     expect(screen.queryByTestId('connector-pairing-code')).toBeNull()
+    // unavailable 态仍有出路：稍后再发按钮在。
+    expect(screen.getByTestId('connector-pairing-later')).toBeTruthy()
+
+    // null 不死端：重取（接缝已缩短）拿到码，弹窗自己恢复。
+    await waitFor(() => expect(screen.getByTestId('connector-pairing-code').textContent).toBe('246 810'), { timeout: 3_000 })
+    expect(screen.queryByTestId('connector-pairing-unavailable')).toBeNull()
+    expect(connectorsClaimCode.mock.calls.length).toBeGreaterThanOrEqual(2)
   })
 
   it('重启（hook 重挂）不自动弹：首见已连未认主行保持安静', async () => {
     store = [row('wecom', 'connected')]
-    render(marketTree())
+    render(tree(createElement(ConnectorMarketView)))
     await waitFor(() => expect(screen.getByTestId('connector-market-view')).toBeTruthy())
     await waitFor(() => expect(screen.getByTestId('connector-card-pair-wecom')).toBeTruthy())
     // 给钩子一个空转周期：无过渡就不弹。

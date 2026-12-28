@@ -121,7 +121,6 @@ export function FirstRunSetupDialog(): React.ReactNode {
         ? t(CONNECTOR_PACKAGES.find(pkg => pkg.id === pairing.activeConnectorId)?.nameKey ?? '')
         : ''}
       code={pairing.code}
-      expiresAt={pairing.expiresAt}
     />
   )
 
@@ -180,6 +179,7 @@ export function FirstRunSetupDialog(): React.ReactNode {
                   if (pkg.id === 'wechat') setWechatModalOpen(true)
                   else void handleConnect(pkg.id)
                 }}
+                onRequestPairing={() => pairing.openPairing(pkg.id)}
                 onDisconnect={() => void handleDirectDisconnect(pkg.id, disconnect)}
                 onDisconnectRequest={() => {
                   // The setup variant never reveals the disconnect button;

@@ -694,6 +694,48 @@ describe('POO-513 U6 (handlers)', () => {
     expect(await callClaim('dingtalk')).toBeNull()
   })
 
+  test('POO-578 复审 P2：CLAIM_CODE 先 peek 再 create——重取幂等；已用/作废后才换新', async () => {
+    const h = await freshHarness()
+    const callClaim = async (connectorId: string) =>
+      await h.call(RPC_CHANNELS.connectors.CLAIM_CODE, connectorId) as { code: string; expiresAt: string } | null
+
+    upsertConnectorInstance(ACCOUNT, SPACE, { connectorId: 'wecom', status: 'connected' })
+    ownerClaimCodeStore.clear()
+    const first = await callClaim('wecom')
+    expect(first?.code).toMatch(/^\d{6}$/)
+    // 同 TTL 内的重取（instances 推送 / 到点刷新驱动的再次请求）= 同码同过期，
+    // 幂等——重取绝不作废用户正要发出的码。
+    const second = await callClaim('wecom')
+    expect(second?.code).toBe(first!.code)
+    expect(second?.expiresAt).toBe(first!.expiresAt)
+
+    // 换新场景（已用 / 作废）的真实节奏都发生在 5 秒创建间隔之后——把商店
+    // 时钟拨到间隔之外，让 create 可达（单例无 now 接缝，走私有字段替换；
+    // 每个换新段之间再前推一次，跳过上一段 create 刚记下的间隔起点）。
+    const storeInternals = ownerClaimCodeStore as unknown as { now: () => number }
+    const realNow = storeInternals.now
+    let shiftedMs = 6_000
+    storeInternals.now = () => realNow() + shiftedMs
+    try {
+      // 已用（redeem 消耗，一次性）→ peek 落空 → 才 create 新码。
+      expect(ownerClaimCodeStore.redeem({ accountId: ACCOUNT, productSpaceId: SPACE, connectorId: 'wecom' }, 'wx-sender', first!.code)).toBe(true)
+      const third = await callClaim('wecom')
+      expect(third?.code).toMatch(/^\d{6}$/)
+      expect(third?.code).not.toBe(first!.code)
+
+      // 作废（同 sender 错满 5 次）→ 同样 peek 落空换新（N4 的 void 走同一条路）。
+      shiftedMs += 6_000
+      for (let i = 0; i < 5; i++) {
+        ownerClaimCodeStore.redeem({ accountId: ACCOUNT, productSpaceId: SPACE, connectorId: 'wecom' }, 'wx-brute', '000000')
+      }
+      const fourth = await callClaim('wecom')
+      expect(fourth?.code).toMatch(/^\d{6}$/)
+      expect(fourth?.code).not.toBe(third!.code)
+    } finally {
+      storeInternals.now = realNow
+    }
+  })
+
   test('N4: 认主码错满 5 次作废 → deps 推 CHANGED（卡片重取新码，无死锁）', async () => {
     const h = await freshHarness({ sessionManager: makeFakeSessionManager().double })
     upsertConnectorInstance(ACCOUNT, SPACE, { connectorId: 'wechat', status: 'connected' })
