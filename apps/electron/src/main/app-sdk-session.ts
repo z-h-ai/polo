@@ -1375,7 +1375,7 @@ export function createPiSandboxBackendFactory(
         cwd: args.projectRootDir,
         env: {
           PATH: process.env.PATH ?? '',
-          HOME: ephemeralSessionDir,
+          HOME: ephemeralSessionDir, // real-config-exempt: HOME 指向临时会话目录，子进程 homedir() 随之隔离，解析不到真实 ~/.polo-ai
           TMPDIR: ephemeralSessionDir,
           TMP: ephemeralSessionDir,
           TEMP: ephemeralSessionDir,

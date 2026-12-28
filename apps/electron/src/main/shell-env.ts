@@ -55,7 +55,7 @@ const shellEnvCommandOf = (shell: string): string =>
  */
 function shellChildEnv(shell: string): Record<string, string | undefined> {
   return {
-    HOME: process.env.HOME,
+    HOME: process.env.HOME, // real-config-exempt: 产品交互 shell 探测需要真实 HOME（POO-413 起的固定七项 env，不发测试进程）
     USER: process.env.USER,
     SHELL: shell,
     TERM: 'xterm-256color',
