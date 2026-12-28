@@ -101,9 +101,10 @@ function makeFakeCommands(): { handle: ReturnType<typeof mock> } {
   return { handle: mock(async () => {}) }
 }
 
-function makeRouter(sessionManagerOverride?: unknown, deps?: ConstructorParameters<typeof Router>[4]) {
+function makeRouter(sessionManagerOverride?: unknown, deps?: ConstructorParameters<typeof Router>[4], bindExtra: Array<{ sessionId: string; platform: 'telegram' | 'whatsapp' | 'lark' | 'wechat' | 'wecom'; channelId: string }> = []) {
   const store = new BindingStore(storeDir)
   store.bind('ws1', 'sess-A', 'telegram', 'chat-1')
+  for (const extra of bindExtra) store.bind('ws1', extra.sessionId, extra.platform, extra.channelId)
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const sessionManager: any = sessionManagerOverride ?? makeFakeSessionManager()
   const commands = makeFakeCommands()
@@ -132,6 +133,41 @@ describe('Router', () => {
     expect(args[0]).toBe('sess-A') // sessionId
     expect(args[1]).toBe('hi there') // message
     expect(args[2]).toBeUndefined() // fileAttachments
+    // POO-565 U5: messaging turns carry the invocation source marker…
+    expect(args[4]).toEqual(expect.objectContaining({ invocationSource: 'messaging' }))
+  })
+
+  // POO-565 review P1-1: the LEGACY binding route must carry the same
+  // planReviewCapable marker as the gateway's managed-platform path — a
+  // Telegram/Lark message routed here binds review-capable TRUE (the approval
+  // card renders there); WeChat & friends bind FALSE (unattended).
+  it('marks Telegram turns planReviewCapable (the approval card renders there)', async () => {
+    const { router, sessionManager } = makeRouter()
+    await router.route(makeFakeAdapter(), baseMsg({ text: 'hi' }))
+    const args = sessionManager.sendMessage.mock.calls[0]!
+    expect(args[4]).toEqual({ invocationSource: 'messaging', planReviewCapable: true })
+  })
+
+  it('marks Lark turns planReviewCapable', async () => {
+    const { router, sessionManager } = makeRouter(undefined, undefined, [
+      { sessionId: 'sess-lark', platform: 'lark', channelId: 'chat-lark' },
+    ])
+    await router.route(makeFakeAdapter(), baseMsg({ text: 'hi', platform: 'lark', channelId: 'chat-lark' }))
+    expect(sessionManager.sendMessage).toHaveBeenCalledTimes(1)
+    const args = sessionManager.sendMessage.mock.calls[0]!
+    expect(args[0]).toBe('sess-lark')
+    expect(args[4]).toEqual({ invocationSource: 'messaging', planReviewCapable: true })
+  })
+
+  it('leaves WeChat turns planReviewCapable=false (unattended — D17)', async () => {
+    const { router, sessionManager } = makeRouter(undefined, undefined, [
+      { sessionId: 'sess-wechat', platform: 'wechat', channelId: 'chat-wechat' },
+    ])
+    await router.route(makeFakeAdapter(), baseMsg({ text: 'hi', platform: 'wechat', channelId: 'chat-wechat' }))
+    expect(sessionManager.sendMessage).toHaveBeenCalledTimes(1)
+    const args = sessionManager.sendMessage.mock.calls[0]!
+    expect(args[0]).toBe('sess-wechat')
+    expect(args[4]).toEqual({ invocationSource: 'messaging', planReviewCapable: false })
   })
 
   it('materializes a localPath attachment into FileAttachment[]', async () => {

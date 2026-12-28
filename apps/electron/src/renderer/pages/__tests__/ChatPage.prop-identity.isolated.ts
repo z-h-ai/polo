@@ -159,6 +159,7 @@ const stableContextValue = {
   pendingPermissions: new Map(),
   pendingCredentials: new Map(),
   pendingQuestions: new Map(),
+  pendingPlanModeRequests: new Map(),
 } as unknown as import('@/context/AppShellContext').AppShellContextType
 
 afterEach(() => {

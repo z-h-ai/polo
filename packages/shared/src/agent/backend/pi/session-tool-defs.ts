@@ -69,6 +69,10 @@ export function getSessionToolProxyDefs(options?: SessionToolFilterOptions): Ses
     // false, fail closed — an unarmed turn's toolset is byte-for-byte
     // unchanged).
     allowChatFileSend: options?.allowChatFileSend,
+    // POO-566 D4: request_plan_mode rides its own per-turn gate (default
+    // false, fail closed — the Claude backend and every unattended entry
+    // never see the tool).
+    allowPlanModeRequest: options?.allowPlanModeRequest,
     // POO-104 model-side component index: default to the host runtime
     // registry (builtin catalog until third-party installs exist); an explicit
     // renderUiCatalog option wins.

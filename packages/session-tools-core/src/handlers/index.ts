@@ -9,6 +9,14 @@
 export { handleSubmitPlan } from './submit-plan.ts';
 export type { SubmitPlanArgs } from './submit-plan.ts';
 
+// POO-566 D4: the proactive plan-mode request
+export {
+  handleRequestPlanMode,
+  REQUEST_PLAN_MODE_TOOL_NAME,
+  RequestPlanModeArgsSchema,
+} from './request-plan-mode.ts';
+export type { RequestPlanModeArgs } from './request-plan-mode.ts';
+
 // Config Validate
 export { handleConfigValidate } from './config-validate.ts';
 export type { ConfigValidateArgs } from './config-validate.ts';

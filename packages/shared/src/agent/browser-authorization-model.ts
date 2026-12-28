@@ -106,8 +106,8 @@ export const ORDINARY_BROWSE_WORDS: readonly string[] = [
 export interface BrowserAuthSignal {
   /** 页面类型：external=真实网站（走本模型）；local=本机预览页（调用方走旧规则，spec §7）。 */
   pageType: 'external' | 'local';
-  /** 档位：allow-all=完全访问（黑名单制）；ask=询问档；safe=计划档（与询问档同待遇，POO-378）。 */
-  mode: 'allow-all' | 'ask' | 'safe';
+  /** 档位：allow-all=完全访问（黑名单制）；ask=询问档（POO-565：计划叠加开时调用方映射为 ask，与询问档同待遇）。 */
+  mode: 'allow-all' | 'ask';
   /** 动词（封闭枚举，P2-8）；运行时出现枚举外值时按两键卡兜底。 */
   verb: BrowserAuthVerb;
   /** 无障碍名（含按钮值/alt/SVG 标题，由调用方算全）；evaluate 时为空（页面级）。 */

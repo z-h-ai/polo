@@ -1,3 +1,4 @@
+import { READ_ONLY_PROBE } from '../mode-manager.ts';
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
 import { mkdtempSync, mkdirSync, rmSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
@@ -30,7 +31,7 @@ describe('mode-manager path containment for plans/data exceptions', () => {
     const result = shouldAllowToolInMode(
       'Write',
       { file_path: join(plansDir, 'ok.md') },
-      'safe',
+      READ_ONLY_PROBE,
       { plansFolderPath: plansDir, dataFolderPath: dataDir }
     );
     expect(result.allowed).toBe(true);
@@ -40,7 +41,7 @@ describe('mode-manager path containment for plans/data exceptions', () => {
     const result = shouldAllowToolInMode(
       'Write',
       { file_path: siblingPlans },
-      'safe',
+      READ_ONLY_PROBE,
       { plansFolderPath: plansDir, dataFolderPath: dataDir }
     );
     expect(result.allowed).toBe(false);
@@ -50,7 +51,7 @@ describe('mode-manager path containment for plans/data exceptions', () => {
     const result = shouldAllowToolInMode(
       'Bash',
       { command: `echo "x" > "${siblingData}"` },
-      'safe',
+      READ_ONLY_PROBE,
       { plansFolderPath: plansDir, dataFolderPath: dataDir }
     );
     expect(result.allowed).toBe(false);
@@ -60,7 +61,7 @@ describe('mode-manager path containment for plans/data exceptions', () => {
     const result = shouldAllowToolInMode(
       'Bash',
       { command: `echo "x" > "${join(dataDir, 'ok.json')}"` },
-      'safe',
+      READ_ONLY_PROBE,
       { plansFolderPath: plansDir, dataFolderPath: dataDir }
     );
     expect(result.allowed).toBe(true);
@@ -76,7 +77,7 @@ describe('mode-manager path containment for plans/data exceptions', () => {
     const result = shouldAllowToolInMode(
       'Write',
       { file_path: join(plansDir, 'escape-link', 'evil.md') },
-      'safe',
+      READ_ONLY_PROBE,
       { plansFolderPath: plansDir, dataFolderPath: dataDir }
     );
     expect(result.allowed).toBe(false);
@@ -92,7 +93,7 @@ describe('mode-manager path containment for plans/data exceptions', () => {
     const result = shouldAllowToolInMode(
       'Bash',
       { command: `echo "x" > "${join(dataDir, 'escape-link', 'evil.json')}"` },
-      'safe',
+      READ_ONLY_PROBE,
       { plansFolderPath: plansDir, dataFolderPath: dataDir }
     );
     expect(result.allowed).toBe(false);
@@ -108,7 +109,7 @@ describe('mode-manager path containment for plans/data exceptions', () => {
     const result = shouldAllowToolInMode(
       'Bash',
       { command },
-      'safe',
+      READ_ONLY_PROBE,
       { plansFolderPath: plansDir, dataFolderPath: dataDir }
     );
 

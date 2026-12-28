@@ -665,6 +665,11 @@ export class BrowserActionAuthorization {
         // perform() entry. A missing callback or undefined mode never frees an
         // action (fail-safe default; legacy hosts behave as before).
         permissionMode?: () => PermissionMode | undefined;
+        // POO-565: the session plan-mode overlay, read fresh on every
+        // perform() entry. While it is on the authorization layer never treats
+        // the session as allow-all (external actions follow 'ask' semantics;
+        // local actions are not freed). Undefined = legacy host, unchanged.
+        planMode?: () => boolean | undefined;
         // POO-378 rule 10: session-scoped grants for loopback origins, hosted
         // by the caller so they survive per-turn authorization rebuilds.
         sessionGrant?: { has(origin: string): boolean; add(origin: string): void };
@@ -802,6 +807,10 @@ export class BrowserActionAuthorization {
         // undefined mode never frees an action; for the external model below it
         // maps to the conservative 'ask' semantics (认不出就问).
         const mode = this.deps.permissionMode?.();
+        // POO-565: the plan overlay forces 'ask' semantics regardless of the
+        // base mode (the model only distinguishes allow-all vs not; the old
+        // 'safe' mode was equivalent to 'ask' here, behavior unchanged).
+        const planMode = this.deps.planMode?.() === true;
         const missingFacts = kind !== 'ordinary' && kind !== 'unknown' && kind !== 'local' && REQUIRED_FIELDS[kind].some(key => !facts.fields[key]);
         // Rule 2: the two hard refusals below (missing business facts, opaque
         // consequence) only remain for non-external pages. On an external page
@@ -895,7 +904,7 @@ export class BrowserActionAuthorization {
                 // 成立，由 wiring 用例钉住）。
                 const signalBase: Omit<BrowserAuthSignal, 'grant'> = {
                     pageType: 'external',
-                    mode: mode === 'allow-all' ? 'allow-all' : mode === 'safe' ? 'safe' : 'ask',
+                    mode: mode === 'allow-all' && !planMode ? 'allow-all' : 'ask',
                     verb: verb as BrowserAuthVerb,
                     // evaluate / body/html 页级目标不带元素文字（facts.name 是页面正文）。
                     targetText: pageLevelTarget ? '' : facts.display?.targetLabel || facts.name,
@@ -957,7 +966,9 @@ export class BrowserActionAuthorization {
         // INCLUDING dangerous-word targets (rule 2, same trust level as the
         // user's own shell). It never frees an external action here: the
         // external page follows the model above (spec §1 黑名单制).
-        const modeFree = kind === 'local' && mode === 'allow-all';
+        // POO-565: the plan overlay suspends the free path — read-only
+        // enforced sessions confirm local actions like the old 'safe' mode did.
+        const modeFree = kind === 'local' && mode === 'allow-all' && !planMode;
         // 'local' dispatches without re-asking only while the grant was created
         // under the same scope and the same original user message (same turn).
         // A loopback action whose target or typed content hits an admin-configured

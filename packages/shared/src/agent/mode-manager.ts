@@ -4,10 +4,10 @@
  * Manages agent permission modes for tool execution.
  * Each session has its own mode state - no global state contamination.
  *
- * Available Permission Modes:
- * - 'safe': Read-only exploration mode (blocks writes, never prompts)
- * - 'ask': Ask for permission on dangerous operations (default interactive behavior)
- * - 'allow-all': Skip all permission checks (everything allowed)
+ * Permission state (POO-565): a base mode ('ask' | 'allow-all') plus a
+ * session-level plan-mode overlay (`planMode`). When the overlay is on the
+ * session is read-only enforced (see `isReadOnlyEnforced`), regardless of the
+ * base mode. The legacy 'safe' spelling only exists at the storage boundary.
  */
 
 /// <reference path="../types/incr-regex-package.d.ts" />
@@ -42,17 +42,18 @@ import {
 } from './powershell-validator.ts';
 import {
   type PermissionMode,
+  type PermissionGate,
   type ModeConfig,
   type CompiledApiEndpointRule,
   type CompiledBashPattern,
   type CompiledBlockedCommandHint,
   type MismatchAnalysis,
-  PERMISSION_MODE_ORDER,
   PERMISSION_MODE_CONFIG,
   SAFE_MODE_CONFIG,
   DEFAULT_PERMISSION_MODE,
-  DEFAULT_CYCLABLE_PERMISSION_MODES,
   type PermissionModeCanonical,
+  isReadOnlyEnforced,
+  READ_ONLY_MODE_LABEL,
   toCanonicalPermissionMode,
   parsePermissionMode,
 } from './mode-types.ts';
@@ -64,20 +65,23 @@ import { IREGEX, DONE, MORE, FAILED } from 'incr-regex-package';
 // Re-export types and config from mode-types (single source of truth)
 export {
   type PermissionMode,
+  type PermissionGate,
   type PermissionModeCanonical,
   type ModeConfig,
   type CompiledApiEndpointRule,
   type CompiledBashPattern,
   type CompiledBlockedCommandHint,
   type MismatchAnalysis,
-  PERMISSION_MODE_ORDER,
   PERMISSION_MODE_CONFIG,
   SAFE_MODE_CONFIG,
   DEFAULT_PERMISSION_MODE,
   DEFAULT_CYCLABLE_PERMISSION_MODES,
+  isReadOnlyEnforced,
+  READ_ONLY_PROBE,
+  READ_ONLY_MODE_LABEL,
   toCanonicalPermissionMode,
   parsePermissionMode,
-};
+} from './mode-types.ts';
 
 // Re-export PowerShell validator types
 export {
@@ -97,6 +101,8 @@ export interface ModeState {
   sessionId: string;
   /** Current permission mode */
   permissionMode: PermissionMode;
+  /** POO-565: session-level plan-mode overlay (read-only enforced when true) */
+  planMode: boolean;
   /** Previous permission mode (if any mode transition has occurred) */
   previousPermissionMode?: PermissionMode;
   /** Monotonic version incremented each time the mode changes */
@@ -268,6 +274,7 @@ class ModeManager {
       state = {
         sessionId,
         permissionMode: DEFAULT_PERMISSION_MODE, // POO-363 规则 01: shared default until initialized
+        planMode: false, // POO-565: plan overlay defaults off
         modeVersion: 0,
         lastChangedAt: new Date().toISOString(),
         lastChangedBy: 'system',
@@ -275,6 +282,100 @@ class ModeManager {
       this.states.set(sessionId, state);
     }
     return state;
+  }
+
+  /**
+   * POO-565: restore a session's full permission state in ONE transition.
+   *
+   * Replaces the scattered "initialize mode + hydrate previous + (plan) …"
+   * restore sequences: callers pass the decoded runtime gate plus optional
+   * transition context. `changedBy` defaults to 'restore' so a restored state
+   * is never mistaken for a user signal. Returns true when any field changed.
+   */
+  restorePermissionState(
+    sessionId: string,
+    state: { permissionMode: PermissionMode; planMode?: boolean; previousPermissionMode?: PermissionMode },
+    metadata?: { changedBy?: PermissionModeChangedBy; changedAt?: string }
+  ): boolean {
+    const existing = this.getState(sessionId);
+    const nextMode = state.permissionMode;
+    const nextPlanMode = state.planMode ?? false;
+    const nextPrevious = state.previousPermissionMode;
+
+    const unchanged =
+      existing.permissionMode === nextMode &&
+      existing.planMode === nextPlanMode &&
+      existing.previousPermissionMode === nextPrevious;
+
+    if (unchanged) {
+      return false;
+    }
+
+    const changedAt = metadata?.changedAt ?? new Date().toISOString();
+    const changedBy = metadata?.changedBy ?? 'restore';
+
+    const newState: ModeState = {
+      ...existing,
+      previousPermissionMode: nextPrevious,
+      permissionMode: nextMode,
+      planMode: nextPlanMode,
+      modeVersion: existing.modeVersion + 1,
+      lastChangedAt: changedAt,
+      lastChangedBy: changedBy,
+    };
+    this.states.set(sessionId, newState);
+
+    debug(`[Mode] Restored permission state for session ${sessionId} (mode=${nextMode}, planMode=${nextPlanMode}, changedBy=${changedBy}, modeVersion=${newState.modeVersion})`);
+
+    const callbacks = this.callbacks.get(sessionId);
+    if (callbacks?.onStateChange) {
+      callbacks.onStateChange(newState);
+    }
+    this.subscribers.get(sessionId)?.forEach(cb => cb());
+    return true;
+  }
+
+  /**
+   * POO-565: set the plan-mode overlay for a session.
+   *
+   * Bookkeeping mirrors `setPermissionMode` (modeVersion + 1, lastChangedAt/By,
+   * callbacks and subscribers) but deliberately does NOT touch
+   * `previousPermissionMode` — the overlay is not a base-mode transition, so
+   * it must never participate in base-mode transition displays.
+   *
+   * @returns true when the overlay changed, false when it was unchanged
+   */
+  setPlanMode(
+    sessionId: string,
+    value: boolean,
+    metadata?: { changedBy?: PermissionModeChangedBy; changedAt?: string }
+  ): boolean {
+    const existing = this.getState(sessionId);
+
+    if (existing.planMode === value) {
+      return false;
+    }
+
+    const changedAt = metadata?.changedAt ?? new Date().toISOString();
+    const changedBy = metadata?.changedBy ?? 'unknown';
+
+    const newState: ModeState = {
+      ...existing,
+      planMode: value,
+      modeVersion: existing.modeVersion + 1,
+      lastChangedAt: changedAt,
+      lastChangedBy: changedBy,
+    };
+    this.states.set(sessionId, newState);
+
+    debug(`[Mode] Set plan mode to ${value} for session ${sessionId} (changedBy=${changedBy}, modeVersion=${newState.modeVersion})`);
+
+    const callbacks = this.callbacks.get(sessionId);
+    if (callbacks?.onStateChange) {
+      callbacks.onStateChange(newState);
+    }
+    this.subscribers.get(sessionId)?.forEach(cb => cb());
+    return true;
   }
 
   /**
@@ -397,6 +498,13 @@ export function getPermissionMode(sessionId: string): PermissionMode {
 }
 
 /**
+ * POO-565: get the session-level plan-mode overlay.
+ */
+export function getPlanMode(sessionId: string): boolean {
+  return modeManager.getState(sessionId).planMode;
+}
+
+/**
  * Set the permission mode for a session.
  * @returns true when state changed, false when mode was unchanged
  */
@@ -409,40 +517,45 @@ export function setPermissionMode(
 }
 
 /**
+ * POO-565: set the session-level plan-mode overlay.
+ * @returns true when state changed, false when it was unchanged
+ */
+export function setPlanMode(
+  sessionId: string,
+  value: boolean,
+  metadata?: { changedBy?: PermissionModeChangedBy; changedAt?: string }
+): boolean {
+  return modeManager.setPlanMode(sessionId, value, metadata);
+}
+
+/**
+ * POO-565: restore a session's full permission state in one transition.
+ * @returns true when any field changed
+ */
+export function restorePermissionState(
+  sessionId: string,
+  state: { permissionMode: PermissionMode; planMode?: boolean; previousPermissionMode?: PermissionMode },
+  metadata?: { changedBy?: PermissionModeChangedBy; changedAt?: string }
+): boolean {
+  return modeManager.restorePermissionState(sessionId, state, metadata);
+}
+
+/**
+ * POO-565: toggle the plan-mode overlay (SHIFT+TAB, changedBy 'user').
+ * @returns the new plan-mode value
+ */
+export function togglePlanMode(sessionId: string): boolean {
+  const current = modeManager.getState(sessionId).planMode;
+  const next = !current;
+  modeManager.setPlanMode(sessionId, next, { changedBy: 'user' });
+  return next;
+}
+
+/**
  * Consume one-turn user mode-change signal for the current modeVersion.
  */
 export function consumeUserModeSignal(sessionId: string): void {
   modeManager.consumeUserModeSignal(sessionId);
-}
-
-/**
- * Cycle to the next permission mode (for SHIFT+TAB)
- * @param sessionId - The session to cycle mode for
- * @param enabledModes - Optional list of enabled modes to cycle through (defaults to the two-mode default cycle)
- * Returns the new mode
- */
-export function cyclePermissionMode(
-  sessionId: string,
-  enabledModes?: PermissionMode[]
-): PermissionMode {
-  const currentMode = getPermissionMode(sessionId);
-  // POO-363 规则 01: with no explicit enabled list, cycle the two-mode default
-  // (计划模式 ↔ 完全访问), mirroring the bundled config-defaults.json.
-  const modes = enabledModes && enabledModes.length >= 2 ? enabledModes : DEFAULT_CYCLABLE_PERMISSION_MODES;
-  const currentIndex = modes.indexOf(currentMode);
-
-  // If current mode not in enabled list, jump to first enabled mode
-  if (currentIndex === -1) {
-    const nextMode = modes[0] ?? DEFAULT_PERMISSION_MODE;
-    setPermissionMode(sessionId, nextMode, { changedBy: 'user' });
-    return nextMode;
-  }
-
-  const nextIndex = (currentIndex + 1) % modes.length;
-  // Safe assertion: nextIndex is always valid due to modulo operation
-  const nextMode = modes[nextIndex] as PermissionMode;
-  setPermissionMode(sessionId, nextMode, { changedBy: 'user' });
-  return nextMode;
 }
 
 /**
@@ -472,6 +585,7 @@ export function hydratePreviousPermissionMode(sessionId: string, previousPermiss
  */
 export function getPermissionModeDiagnostics(sessionId: string): {
   permissionMode: PermissionMode;
+  planMode: boolean;
   previousPermissionMode?: PermissionMode;
   transitionDisplay?: string;
   modeVersion: number;
@@ -490,6 +604,7 @@ export function getPermissionModeDiagnostics(sessionId: string): {
 
   return {
     permissionMode: state.permissionMode,
+    planMode: state.planMode,
     previousPermissionMode: state.previousPermissionMode,
     transitionDisplay,
     modeVersion: state.modeVersion,
@@ -1125,7 +1240,7 @@ export function getBashRejectionReason(command: string, config: ToolCheckConfig)
   if (isWindows && looksLikeCmdBuiltin(trimmedCommand)) {
     return {
       type: 'parse_error',
-      error: 'Windows CMD syntax (if/for/set/copy/move) is not supported in Explore mode. Use PowerShell equivalents or bash commands instead.',
+      error: `Windows CMD syntax (if/for/set/copy/move) is not supported in ${READ_ONLY_MODE_LABEL} mode. Use PowerShell equivalents or bash commands instead.`,
     };
   }
 
@@ -1366,7 +1481,7 @@ function formatPermissionGuidance(config: ToolCheckConfig): string {
   // Only include guidance if permission paths are available
   if (config.permissionPaths) {
     lines.push('');
-    lines.push('To see what commands are allowed in Explore mode, read:');
+    lines.push(`To see what commands are allowed in ${READ_ONLY_MODE_LABEL} mode, read:`);
     lines.push(`  • ${config.permissionPaths.workspacePath}`);
     lines.push(`  • ${config.permissionPaths.appDefaultPath}`);
     lines.push('');
@@ -1394,7 +1509,9 @@ function isKnownBashParserTokenizerBug(error: string): boolean {
  * Includes actionable guidance on how to customize permissions.
  */
 export function formatBashRejectionMessage(reason: BashRejectionReason, config: ToolCheckConfig): string {
-  const modeSwitchHint = `Switch to Ask or Allow All mode (${config.shortcutHint}) to run it.`;
+  // D8 (POO-566): the production Bash rejection tail guides to SubmitPlan
+  // first, with the mode switch as the alternative.
+  const modeSwitchHint = `Submit your plan via SubmitPlan for approval, or turn off ${READ_ONLY_MODE_LABEL} mode (${config.shortcutHint}) to run it.`;
   const permissionGuidance = formatPermissionGuidance(config);
 
   switch (reason.type) {
@@ -1474,7 +1591,7 @@ export function formatBashRejectionMessage(reason: BashRejectionReason, config: 
     }
 
     case 'dangerous_operator':
-      return `Bash command blocked: contains "${reason.operator}" operator. This ${reason.explanation}. Run commands separately or switch to Ask mode.`;
+      return `Bash command blocked: contains "${reason.operator}" operator. This ${reason.explanation}. Run commands separately or turn off ${READ_ONLY_MODE_LABEL} mode.`;
 
     case 'dangerous_substitution':
       return `Bash command blocked: contains ${reason.pattern} syntax. ${reason.explanation}. ${modeSwitchHint}`;
@@ -1847,24 +1964,33 @@ export type ToolCheckResult =
   | { allowed: false; reason: string };
 
 /**
- * Centralized check: should a tool be allowed based on permission mode?
+ * Centralized check: should a tool be allowed based on the permission gate?
  *
  * This is the single source of truth for tool permissions.
- * Returns different results based on the permission mode:
- * - 'safe': Block writes entirely (no prompting)
- * - 'ask': Allow but may require permission for dangerous operations
- * - 'allow-all': Allow everything
+ * Returns different results based on the permission gate
+ * (POO-565: base mode + plan-mode overlay):
+ * - plan overlay ON (read-only enforced): block writes entirely (no prompting)
+ * - 'ask' (overlay off): allow but may require permission for dangerous operations
+ * - 'allow-all' (overlay off): allow everything
+ *
+ * A bare `PermissionMode` string is accepted for convenience and is equivalent
+ * to `{ permissionMode: mode, planMode: false }`.
  */
 export function shouldAllowToolInMode(
   toolName: string,
   toolInput: unknown,
-  mode: PermissionMode,
+  gateOrMode: PermissionGate | PermissionMode,
   options?: {
     plansFolderPath?: string;
     dataFolderPath?: string;
     permissionsContext?: PermissionsContext;
   }
 ): ToolCheckResult {
+  const gate: PermissionGate = typeof gateOrMode === 'string'
+    ? { permissionMode: gateOrMode, planMode: false }
+    : gateOrMode;
+  const mode = gate.permissionMode;
+
   // Get config: merged custom if context provided, otherwise defaults
   let config: ToolCheckConfig;
 
@@ -1876,17 +2002,22 @@ export function shouldAllowToolInMode(
     config = SAFE_MODE_CONFIG;
   }
 
-  // In 'allow-all' mode, all tools are allowed (no restrictions)
-  if (mode === 'allow-all') {
-    return { allowed: true };
+  // Read-only overlay decision (POO-565): when the plan-mode overlay is on,
+  // the read-only rules below apply REGARDLESS of the base mode; writes are
+  // rejected outright, never escalated to a confirmation card.
+  if (!isReadOnlyEnforced(gate)) {
+    // In 'allow-all' mode, all tools are allowed (no restrictions)
+    if (mode === 'allow-all') {
+      return { allowed: true };
+    }
+
+    // In 'ask' mode, all tools are allowed (user will be prompted for confirmation)
+    if (mode === 'ask') {
+      return { allowed: true };
+    }
   }
 
-  // In 'ask' mode, all tools are allowed (user will be prompted for confirmation)
-  if (mode === 'ask') {
-    return { allowed: true };
-  }
-
-  // Safe mode: check against read-only allowlist
+  // Read-only enforced (plan overlay): check against read-only allowlist
 
   // Always-allowed tools (read-only by nature)
   if (ALWAYS_ALLOWED_TOOLS.has(toolName)) {
@@ -1945,7 +2076,7 @@ export function shouldAllowToolInMode(
           debug(`[Mode] Write target "${targetPath}" is not in plans or data folder`);
           const pathHint = options?.plansFolderPath ? getPathHint(targetPath, options.plansFolderPath, options?.dataFolderPath) : null;
           const lines = [
-            `Write blocked (Explore mode) - target not in allowed folders:`,
+            `Write blocked (${READ_ONLY_MODE_LABEL} mode) - target not in allowed folders:`,
             ``,
             `  Target: ${targetPath}`,
           ];
@@ -1962,9 +2093,10 @@ export function shouldAllowToolInMode(
           const dataHint = options?.dataFolderPath ? `For data output, write to: ${options.dataFolderPath}` : null;
           lines.push(
             ``,
-            `Allowed paths in Explore mode:`,
+            `Allowed paths in ${READ_ONLY_MODE_LABEL} mode:`,
             ...[plansHint, dataHint].filter(Boolean).map(p => `• ${p}`),
-            `• Or ask the user to switch to Ask or Auto mode (${config.shortcutHint}) to enable writes anywhere`
+            `• Or write the changes into a plan and submit it via SubmitPlan for approval`,
+            `• Or ask the user to turn off ${READ_ONLY_MODE_LABEL} mode (${config.shortcutHint}) to enable writes anywhere`
           );
           return {
             allowed: false,
@@ -1982,7 +2114,7 @@ export function shouldAllowToolInMode(
     // No command provided - block with generic message
     return {
       allowed: false,
-      reason: `Bash command is missing or invalid. Switch to Ask or Allow All mode (${config.shortcutHint}) to run it.`,
+      reason: `Bash command is missing or invalid. Submit your plan via SubmitPlan for approval, or turn off ${READ_ONLY_MODE_LABEL} mode (${config.shortcutHint}) to run it.`,
     };
   }
 
@@ -2020,7 +2152,7 @@ export function shouldAllowToolInMode(
         debug(`[Mode] ${toolName} target "${filePath}" not in allowed folders or allowedWritePaths`);
         const pathHint = options?.plansFolderPath ? getPathHint(filePath, options.plansFolderPath, options?.dataFolderPath) : null;
         const lines = [
-          `${toolName} blocked (Explore mode) - target not in allowed folders:`,
+          `${toolName} blocked (${READ_ONLY_MODE_LABEL} mode) - target not in allowed folders:`,
           ``,
           `  Target: ${filePath}`,
         ];
@@ -2037,9 +2169,10 @@ export function shouldAllowToolInMode(
         const dataHint = options?.dataFolderPath ? `For data output, write to: ${options.dataFolderPath}` : null;
         lines.push(
           ``,
-          `Allowed paths in Explore mode:`,
+          `Allowed paths in ${READ_ONLY_MODE_LABEL} mode:`,
           ...[plansHint, dataHint].filter(Boolean).map(p => `• ${p}`),
-          `• Or ask the user to switch to Ask or Auto mode (${config.shortcutHint}) to enable writes anywhere`
+          `• Or write the changes into a plan and submit it via SubmitPlan for approval`,
+          `• Or ask the user to turn off ${READ_ONLY_MODE_LABEL} mode (${config.shortcutHint}) to enable writes anywhere`
         );
         return {
           allowed: false,
@@ -2085,7 +2218,7 @@ export function shouldAllowToolInMode(
           return { allowed: false, reason: unwrapped.message };
         }
         debug(`[Mode] use_tool dispatch → re-classifying inner tool ${unwrapped.bareName}`);
-        return shouldAllowToolInMode(`mcp__session__${unwrapped.bareName}`, unwrapped.args, mode, options);
+        return shouldAllowToolInMode(`mcp__session__${unwrapped.bareName}`, unwrapped.args, gate, options);
       }
 
       // SAFE-MODE CLASSIFICATION IS PERMISSION, NOT VISIBILITY: the lookup
@@ -2139,18 +2272,25 @@ export function shouldAllowToolInMode(
         // this declaration Explore mode would refuse an invoked delegate as
         // a session "configuration change", the exact opposite of PM-01.
         allowDelegate: true,
+        // POO-566 D4: request_plan_mode is safeMode 'allow' (it only asks) —
+        // classification is PERMISSION, not visibility. The tool must stay
+        // invocable under the plan overlay itself (a model asking to ENTER
+        // plan mode can never be a session "configuration change").
+        allowPlanModeRequest: true,
       });
 
       if (safeAllowedSessionTools.has(toolName)) {
         return { allowed: true };
       }
 
-      // Write/auth/admin session tools - blocked in Explore mode
+      // Write/auth/admin session tools - blocked while the plan overlay is on
+      // D8 (POO-566): the rejection guides the model to submit its plan for
+      // approval OR have the user turn the plan switch off.
       return {
         allowed: false,
         reason: localizedBlockReason(
           'mode.blockReason.sessionConfig',
-          'Session configuration changes are blocked in {{mode}} mode. Switch to Ask or Allow All mode ({{shortcut}}) to create, update, or delete sources and agents.',
+          'Session configuration changes are blocked in {{mode}} mode. Submit your plan via SubmitPlan for approval, or turn off {{mode}} mode ({{shortcut}}) to create, update, or delete sources and agents.',
           { mode: config.displayName, shortcut: config.shortcutHint },
         )
       };
@@ -2169,7 +2309,7 @@ export function shouldAllowToolInMode(
         allowed: false,
         reason: localizedBlockReason(
           'mode.blockReason.apiCall',
-          'API {{method}} {{path}} is blocked in {{mode}} mode. Switch to Ask or Allow All mode ({{shortcut}}) to make changes.',
+          'API {{method}} {{path}} is blocked in {{mode}} mode. Submit your plan via SubmitPlan for approval, or turn off {{mode}} mode ({{shortcut}}) to make changes.',
           { method, path: path ?? '', mode: config.displayName, shortcut: config.shortcutHint },
         )
       };
@@ -2182,7 +2322,7 @@ export function shouldAllowToolInMode(
       allowed: false,
       reason: localizedBlockReason(
         'mode.blockReason.mcpWrite',
-        'MCP write operations are blocked in {{mode}} mode. Switch to Ask or Allow All mode ({{shortcut}}) to make changes.',
+        'MCP write operations are blocked in {{mode}} mode. Submit your plan via SubmitPlan for approval, or turn off {{mode}} mode ({{shortcut}}) to make changes.',
         { mode: config.displayName, shortcut: config.shortcutHint },
       )
     };
@@ -2200,7 +2340,7 @@ export function shouldAllowToolInMode(
       allowed: false,
       reason: localizedBlockReason(
         'mode.blockReason.apiCall',
-        'API {{method}} {{path}} is blocked in {{mode}} mode. Switch to Ask or Allow All mode ({{shortcut}}) to make changes.',
+        'API {{method}} {{path}} is blocked in {{mode}} mode. Submit your plan via SubmitPlan for approval, or turn off {{mode}} mode ({{shortcut}}) to make changes.',
         { method, path: path ?? '', mode: config.displayName, shortcut: config.shortcutHint },
       )
     };
@@ -2220,11 +2360,30 @@ export function shouldAllowToolInMode(
  * template when i18n is unavailable (unit tests, CLI edge paths) so the
  * copy is never a bare i18n key. Interpolation params match the previous
  * inline templates: {{mode}} / {{shortcut}} / {{tool}} / {{method}} / {{path}}.
+ *
+ * POO-566 D8: the {{mode}} param in these reasons is ALWAYS the plan
+ * overlay's display name, and the locale-parity gate requires every pack to
+ * carry the {{mode}} placeholder — so the VALUE is localized per language
+ * through the `mode.planDisplayName` key (en/de/es/pl/hu: Plan, zh-Hans:
+ * 计划, ja: 計画) instead of rewriting the packs without the placeholder.
+ * zh-Hans therefore reads 计划模式下…关闭计划模式…, never the mixed-script
+ * 「关闭 Plan 模式」.
  */
 function localizedBlockReason(key: string, fallback: string, params: Record<string, unknown> = {}): string {
   let translated: unknown
   try {
-    translated = i18n.t(key, { defaultValue: fallback, ...params })
+    const localizedParams = { ...params }
+    // POO-566 review P2: the {{mode}} VALUE substitution is scoped to the plan
+    // overlay's display name (READ_ONLY_MODE_LABEL). Any other mode name must
+    // pass through untouched — mode.planDisplayName is not a generic mode-name
+    // dictionary.
+    if (localizedParams.mode === READ_ONLY_MODE_LABEL) {
+      const localizedMode = i18n.t('mode.planDisplayName', { defaultValue: localizedParams.mode })
+      if (typeof localizedMode === 'string' && localizedMode.trim() && localizedMode !== 'mode.planDisplayName') {
+        localizedParams.mode = localizedMode
+      }
+    }
+    translated = i18n.t(key, { defaultValue: fallback, ...localizedParams })
   } catch {
     // i18n not initialized in this process — use the English template.
     return interpolate(fallback, params)
@@ -2245,23 +2404,27 @@ function interpolate(template: string, params: Record<string, unknown>): string 
 
 /**
  * Get a user-friendly message explaining why a tool is blocked (using config)
+ *
+ * D8 (POO-566): these blocked-tool rejections — like the detailed Bash/Write
+ * plans/data write rejections above — guide the model to submit its plan via
+ * SubmitPlan for approval, or to have the user turn the Plan switch off.
  */
 function getBlockReasonWithConfig(toolName: string, config: ToolCheckConfig): string {
   const modeParams = { mode: config.displayName, shortcut: config.shortcutHint };
 
   if (toolName === 'Bash') {
-    return localizedBlockReason('mode.blockReason.bash', 'Bash commands are blocked in {{mode}} mode. Switch to Ask or Allow All mode ({{shortcut}}) to run commands.', modeParams);
+    return localizedBlockReason('mode.blockReason.bash', 'Bash commands are blocked in {{mode}} mode. Submit your plan via SubmitPlan for approval, or turn off {{mode}} mode ({{shortcut}}) to run commands.', modeParams);
   }
   if (toolName === 'Write' || toolName === 'Edit' || toolName === 'MultiEdit') {
-    return localizedBlockReason('mode.blockReason.fileEdit', 'File modifications are blocked in {{mode}} mode. Switch to Ask or Allow All mode ({{shortcut}}) to make changes.', modeParams);
+    return localizedBlockReason('mode.blockReason.fileEdit', 'File modifications are blocked in {{mode}} mode. Submit your plan via SubmitPlan for approval, or turn off {{mode}} mode ({{shortcut}}) to make changes.', modeParams);
   }
   if (toolName.startsWith('mcp__')) {
-    return localizedBlockReason('mode.blockReason.mcpWrite', 'MCP write operations are blocked in {{mode}} mode. Switch to Ask or Allow All mode ({{shortcut}}) to make changes.', modeParams);
+    return localizedBlockReason('mode.blockReason.mcpWrite', 'MCP write operations are blocked in {{mode}} mode. Submit your plan via SubmitPlan for approval, or turn off {{mode}} mode ({{shortcut}}) to make changes.', modeParams);
   }
   if (toolName.startsWith('api_')) {
-    return localizedBlockReason('mode.blockReason.apiMutation', 'API mutations are blocked in {{mode}} mode. Switch to Ask or Allow All mode ({{shortcut}}) to make changes.', modeParams);
+    return localizedBlockReason('mode.blockReason.apiMutation', 'API mutations are blocked in {{mode}} mode. Submit your plan via SubmitPlan for approval, or turn off {{mode}} mode ({{shortcut}}) to make changes.', modeParams);
   }
-  return localizedBlockReason('mode.blockReason.tool', '{{tool}} is blocked in {{mode}} mode. Switch to Ask or Allow All mode ({{shortcut}}) to use this tool.', { ...modeParams, tool: toolName });
+  return localizedBlockReason('mode.blockReason.tool', '{{tool}} is blocked in {{mode}} mode. Submit your plan via SubmitPlan for approval, or turn off {{mode}} mode ({{shortcut}}) to use this tool.', { ...modeParams, tool: toolName });
 }
 
 /**
@@ -2319,6 +2482,11 @@ export function formatSessionState(
 
   const transitionLabel = diagnostics.transitionDisplay ?? `Unknown -> ${PERMISSION_MODE_CONFIG[diagnostics.permissionMode].displayName}`;
   result += `\nmodeChangeSummary: Last mode change by ${diagnostics.lastChangedBy} at ${diagnostics.lastChangedAt} (${transitionLabel}, modeVersion=${diagnostics.modeVersion})`;
+
+  // POO-565: surface the plan overlay only when it is on (read-only enforced).
+  if (diagnostics.planMode) {
+    result += '\nplanMode: true';
+  }
 
   if (diagnostics.userModeSignalPending) {
     result += '\nmodeChangeUserSignal: The user changed mode manually. Apply this mode immediately for this turn.';

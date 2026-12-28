@@ -2,6 +2,8 @@ import { stat } from 'node:fs/promises'
 import { isAbsolute } from 'node:path'
 import { RPC_CHANNELS } from '@polo-ai/shared/protocol'
 import type { PermissionMode } from '@polo-ai/shared/agent/modes'
+import { decodePermissionState } from '@polo-ai/shared/sessions/permission-state-codec'
+import { PLAN_MODE_BACKEND_UNSUPPORTED } from '../../sessions/SessionManager'
 import type { RpcServer, RequestContext } from '../../transport'
 import type { HandlerDeps } from '../handler-deps'
 import type { CliExecutionAuthority } from '../../sessions/cli-execution-authority'
@@ -29,17 +31,34 @@ export function registerCliExecutionHandlers(server: RpcServer, deps: HandlerDep
   server.handle(RPC_CHANNELS.sessions.CREATE, async (ctx, workspaceId: string, options: Record<string, any> = {}) => {
     caller(ctx)
     if (workspaceId !== authority.bootstrap.workspace.id) throw new Error('CLI_EXECUTION_SCOPE_REQUIRED')
-    exactKeys(options, ['permissionMode', 'enabledSourceSlugs', 'workingDirectory', 'hidden', 'origin', 'model', 'llmConnection'])
+    exactKeys(options, ['permissionMode', 'planModePolicy', 'enabledSourceSlugs', 'workingDirectory', 'hidden', 'origin', 'model', 'llmConnection'])
     if (options.origin && options.origin !== authority.bootstrap.origin) throw new Error('CLI_RPC_ARGUMENT_REJECTED')
     if (!modes.has(options.permissionMode) || (options.enabledSourceSlugs !== undefined && (!Array.isArray(options.enabledSourceSlugs) || !options.enabledSourceSlugs.every((s: unknown) => typeof s === 'string')))) throw new Error('CLI_RPC_ARGUMENT_REJECTED')
+    // POO-565 U7 (Q21): the exec client's plan-state default requires the
+    // backend to actually support the overlay ('require' = fail loudly).
+    if (options.planModePolicy !== undefined && options.planModePolicy !== 'require') throw new Error('CLI_RPC_ARGUMENT_REJECTED')
     if (options.llmConnection !== authority.bootstrap.connection?.slug || (options.model != null && typeof options.model !== 'string')) throw new Error('CLI_EXECUTION_CONNECTION_REQUIRED')
     const workingDirectory = await directory(options.workingDirectory)
     caller(ctx)
     authority.assertModel(options.model)
     if (authority.desktopManaged && options.enabledSourceSlugs?.length) throw new Error('POLO_MANAGED_SOURCES_UNSUPPORTED')
     authority.beginCreate()
+    // POO-565 U7 (Q21): the exec client still speaks the legacy 'safe'
+    // spelling (its plan-state default, or an explicit --mode). Decode it into
+    // the runtime gate here — {ask, plan ON} for 'safe' — exactly like the
+    // setPermissionMode command below; the session is then born with the
+    // decoded gate, and planModePolicy 'require' fails the create loudly on a
+    // backend that cannot host the overlay.
+    const decodedMode = decodePermissionState({ permissionMode: options.permissionMode })
+    if (!decodedMode) throw new Error('CLI_RPC_ARGUMENT_REJECTED')
     const session = await sm.createSession(workspaceId, {
-      permissionMode: options.permissionMode, enabledSourceSlugs: options.enabledSourceSlugs,
+      permissionMode: decodedMode.permissionMode, planMode: decodedMode.planMode,
+      // Review round-2 P2: the require decision belongs on the server. An
+      // older client that does not send a policy would otherwise downgrade
+      // silently on a Claude backend when the decoded gate has the overlay
+      // on — the user explicitly asked for the plan default, so enforce it.
+      planModePolicy: decodedMode.planMode ? 'require' : options.planModePolicy,
+      enabledSourceSlugs: options.enabledSourceSlugs,
       workingDirectory, hidden: true, origin: authority.bootstrap.origin,
       model: options.model, llmConnection: options.llmConnection,
     })
@@ -78,7 +97,26 @@ export function registerCliExecutionHandlers(server: RpcServer, deps: HandlerDep
     if (command.type === 'setPermissionMode') {
       exactKeys(command, ['type', 'mode'])
       if (!modes.has(command.mode)) throw new Error('CLI_RPC_ARGUMENT_REJECTED')
-      return sm.setSessionPermissionMode(sessionId, command.mode as PermissionMode)
+      // POO-565: legacy 'safe' from an old client decodes to the ask base mode
+      // with the plan overlay ON (storage codec table) — both set together.
+      const decoded = decodePermissionState({ permissionMode: command.mode })
+      if (!decoded) throw new Error('CLI_RPC_ARGUMENT_REJECTED')
+      // POO-565 review P1-4: the resume path lands here — the gate must be
+      // SERVER-side and LOUD, and it must refuse BEFORE any state changes (a
+      // half-applied mode switch would leave base=ask with the overlay off).
+      // A plan-ON target on a backend that cannot host the overlay (Claude)
+      // throws the coded error instead of silently degrading; the CLI client
+      // maps it to the localized UsageError with the bypass parameter (same
+      // mapping as sessions:create).
+      if (decoded.planMode === true) {
+        const planGate = sm.setSessionPlanMode(sessionId, true)
+        if (planGate.ok === false && planGate.reason === 'backend_unsupported') {
+          throw new Error(PLAN_MODE_BACKEND_UNSUPPORTED)
+        }
+      }
+      sm.setSessionPermissionMode(sessionId, decoded.permissionMode)
+      sm.setSessionPlanMode(sessionId, decoded.planMode)
+      return undefined
     }
     if (command.type === 'updateWorkingDirectory') {
       exactKeys(command, ['type', 'dir'])

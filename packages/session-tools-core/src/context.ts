@@ -74,6 +74,46 @@ export type { ProjectContextFacade, ProjectContextSearchHit } from './project-co
 // ============================================================
 
 /**
+ * POO-565 U5 (D17): outcome of a plan submission. The host tells the
+ * SubmitPlan tool handler whether anyone can review the plan:
+ * - `awaiting_review`: the plan was surfaced to a reviewer; the turn stops and
+ *   waits for the accept/revise/discard decision.
+ * - `unattended`: nobody on this session can review or approve plans — the
+ *   handler returns the unattended notice as the tool result and the turn
+ *   CONTINUES within the current permission settings.
+ *
+ * Defined here (structurally identical to shared's `PlanSubmitOutcome`) so
+ * session-tools-core stays dependency-free — shared imports this package.
+ */
+export type PlanSubmitToolOutcome = { kind: 'awaiting_review' } | { kind: 'unattended' };
+
+/**
+ * POO-565 U8 (Q22): the payload the (POO-566) request-plan-mode tool hands to
+ * the host callback, and the outcome it gets back. The host owns the ENTIRE
+ * confirmation state machine — persistence, the 60s wait window, the
+ * resolve/timeout branches; the tool only reports the outcome to the model:
+ * - `entered`: the user chose 「先出计划再执行」 — plan mode is ON, the turn
+ *   continues read-only.
+ * - `declined`: the user chose 「直接执行」 (or the entry point is not
+ *   desktop-eligible) — continue under the current permission settings.
+ * - `feedback`: the user replied with a message instead — it rides the normal
+ *   send path and the model must treat it as the user's feedback.
+ * - `timeout`: nobody responded within the window — the host already
+ *   interrupted the turn for the handoff; the result never reaches the model.
+ *
+ * Defined here (structurally stable, dependency-free) — shared re-exports.
+ */
+export interface PlanModeRequestPayload {
+  requestId: string;
+  reason: string;
+}
+export type PlanModeRequestOutcome =
+  | { outcome: 'entered' }
+  | { outcome: 'declined' }
+  | { outcome: 'feedback' }
+  | { outcome: 'timeout' };
+
+/**
  * Callbacks for session tool operations. Claude resolves them through the
  * in-process callback registry; Pi resolves them through its host-side
  * SessionToolContext.
@@ -81,9 +121,22 @@ export type { ProjectContextFacade, ProjectContextSearchHit } from './project-co
 export interface SessionToolCallbacks {
   /**
    * Called when a plan is submitted.
-   * Claude: calls onPlanSubmitted callback
+   * Claude: calls onPlanSubmitted callback.
+   * POO-565 U5: MAY return the submission outcome (sync or async) —
+   * `{kind:'unattended'}` makes the handler answer with the unattended notice
+   * instead of the waiting text; void/absent = `awaiting_review`.
    */
-  onPlanSubmitted(planPath: string): void;
+  onPlanSubmitted(planPath: string): PlanSubmitToolOutcome | void | Promise<PlanSubmitToolOutcome | void>;
+
+  /**
+   * POO-565 U8 (Q22): called when the agent asks to enter plan mode
+   * (POO-566 registers the requesting tool; this card owns the host state
+   * machine behind the callback). The handler awaits the resolution — the
+   * 60s window, a user action, or a timeout — and the outcome decides the
+   * tool result. Optional — hosts without the confirmation state machine
+   * leave it undefined and the tool fails closed.
+   */
+  onPlanModeRequested?(request: PlanModeRequestPayload): PlanModeRequestOutcome | Promise<PlanModeRequestOutcome>;
 
   /**
    * Called when authentication is requested.

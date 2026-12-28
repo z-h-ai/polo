@@ -110,7 +110,7 @@ interface FacadeHarnessEvents {
   sidebar: Array<Record<string, unknown>>
 }
 
-function makeFacade(file: string, overrides: { projectFilesWritable?: boolean; permissionMode?: 'safe' | 'ask' | 'allow-all'; turnGeneration?: number } = {}) {
+function makeFacade(file: string, overrides: { projectFilesWritable?: boolean; permissionMode?: 'ask' | 'allow-all'; turnGeneration?: number } = {}) {
   const events: FacadeHarnessEvents = { fileEdit: [], sidebar: [] }
   // The session layer registers the grant from the send-time REALPATH — same
   // here (macOS /tmp → /private/tmp makes the resolved form the only one the
@@ -467,10 +467,12 @@ describe('deferred retry re-checks (POO-450 review P1-6)', () => {
     })
   }
 
+  // POO-565: the retry gate reads sessionPlanMode (the overlay), not the
+  // legacy 'safe' spelling — 'safe' here means {ask, plan ON} per the codec.
   function retryCtx(mode: 'safe' | 'ask' | 'allow-all' = 'allow-all'): Parameters<typeof runDeferredFileEditRetry>[0] extends infer T ? T : never {
     return {
       deps,
-      pipelineContext: { workspaceId: 'w1', sessionDir: '/tmp/x', sessionPermissionMode: mode, sessionId: 's-retry' },
+      pipelineContext: { workspaceId: 'w1', sessionDir: '/tmp/x', sessionPermissionMode: mode === 'safe' ? 'ask' : mode, sessionPlanMode: mode === 'safe' ? true : undefined, sessionId: 's-retry' },
       requestContext: { clientId: 'test', workspaceId: 'w1', webContentsId: null },
       projectFilesWritable: true,
       logger: { warn: () => {}, error: () => {} },
@@ -705,7 +707,7 @@ describe('<file_edit_target> reminder builder (POO-450 U6 interface C)', () => {
   });
 
   it('the plan-mode variant replaces rule 1 with the do-not-write instruction', () => {
-    const block = buildFileEditTargetReminder({ target, permissionMode: 'safe' })
+    const block = buildFileEditTargetReminder({ target, permissionMode: 'ask', planMode: true })
     expect(block).toContain('must NOT write files')
     expect(block).toContain('Do not call edit_file_at')
     expect(block).toContain('write it as text in your reply')

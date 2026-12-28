@@ -24,6 +24,7 @@ import { getDefaultStatusConfig, saveStatusConfig, ensureDefaultIconFiles } from
 import { getDefaultLabelConfig, saveLabelConfig } from '../labels/storage.ts';
 import { loadConfigDefaults, loadStoredConfigReadonly, recordMigrationApplied } from '../config/storage.ts';
 import { parsePermissionMode, DEFAULT_PERMISSION_MODE, DEFAULT_CYCLABLE_PERMISSION_MODES } from '../agent/mode-types.ts';
+import { decodePermissionState, encodePermissionState } from '../sessions/permission-state-codec.ts';
 import { debug } from '../utils/debug.ts';
 import { normalizeThinkingLevel } from '../agent/thinking-levels.ts';
 import type {
@@ -110,10 +111,17 @@ export function loadWorkspaceConfig(rootPath: string): WorkspaceConfig | null {
       config.defaults.workingDirectory = expandPath(config.defaults.workingDirectory);
     }
 
-    // Compatibility: accept canonical or legacy permission mode names on read
-    if (config.defaults?.permissionMode && typeof config.defaults.permissionMode === 'string') {
-      const parsed = parsePermissionMode(config.defaults.permissionMode);
-      config.defaults.permissionMode = parsed ?? undefined;
+    // Compatibility: accept canonical or legacy permission mode names on read.
+    // POO-565: a stored 'safe' decodes to the {ask, plan ON} gate.
+    if (config.defaults && 'permissionMode' in config.defaults) {
+      const decoded = decodePermissionState({ permissionMode: config.defaults.permissionMode });
+      if (decoded) {
+        config.defaults.permissionMode = decoded.permissionMode;
+        config.defaults.planMode = decoded.planMode;
+      } else {
+        delete config.defaults.permissionMode;
+        delete config.defaults.planMode;
+      }
     }
 
     if (Array.isArray(config.defaults?.cyclablePermissionModes)) {
@@ -169,6 +177,33 @@ export function saveWorkspaceConfig(
       ...storageConfig.defaults,
       workingDirectory: toPortablePath(storageConfig.defaults.workingDirectory),
     };
+  }
+
+  // POO-565 review fix (P1-2): write the permission gate back in the DISK
+  // encoding. loadWorkspaceConfig decodes a stored legacy 'safe' into the
+  // runtime gate {ask, plan ON} in memory — saving that raw would store
+  // permissionMode 'ask' (planMode dropped), and the NEXT load would decode
+  // plan OFF: any settings-page save silently lost the workspace's plan
+  // default. encodePermissionState maps ask+plan-ON back to the legacy
+  // 'safe' spelling (see the codec's encoding table).
+  if (storageConfig.defaults && 'permissionMode' in storageConfig.defaults) {
+    const runtimeMode = storageConfig.defaults.permissionMode;
+    if (runtimeMode) {
+      const encoded = encodePermissionState({
+        permissionMode: runtimeMode,
+        planMode: storageConfig.defaults.planMode === true,
+      });
+      const { planMode: _droppedPlanMode, ...restDefaults } = storageConfig.defaults;
+      // The codec's disk encoding re-enters the stored shape HERE — the legacy
+      // 'safe' spelling is legal on disk only (this is the write boundary the
+      // codec owns); the runtime WorkspaceDefaults type stays narrowed, hence
+      // the boundary cast.
+      storageConfig.defaults = {
+        ...restDefaults,
+        permissionMode: encoded.permissionMode,
+        ...(encoded.planMode === true ? { planMode: true } : {}),
+      } as typeof storageConfig.defaults;
+    }
   }
 
   // Use atomic write to prevent corruption on crash/interrupt

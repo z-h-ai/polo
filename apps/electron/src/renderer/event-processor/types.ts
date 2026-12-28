@@ -245,8 +245,10 @@ export interface InfoEvent {
   // POO-481 U7: the three plan info markers join — the appended info message
   // carries planRemaining (the note's second line) / planSummary (the
   // plan_completed fold) verbatim onto the stored Message.
+  // POO-567 review P1-3: 'plan_mode_declined' rides the info event to live
+  // sessions; POO-569 B4 adds 'compaction_loop_breaker'.
   statusType?: 'compaction_complete' | 'no_response' | 'turn_incomplete' | 'turn_stalled' | 'compaction_failed' | 'compaction_loop_breaker'
-    | 'plan_no_progress' | 'plan_paused' | 'plan_completed'
+    | 'plan_no_progress' | 'plan_paused' | 'plan_completed' | 'plan_mode_declined'
   level?: 'info' | 'warning' | 'error' | 'success'
   /** POO-481 U7: remaining (non-completed) step count at note time. */
   planRemaining?: number
@@ -340,6 +342,65 @@ export interface PermissionModeChangedEvent {
   modeVersion?: number
   changedAt?: string
   changedBy?: 'user' | 'system' | 'restore' | 'automation' | 'unknown'
+}
+
+/**
+ * POO-565: the session-level plan-mode overlay toggled (SHIFT+TAB / accept /
+ * discard / manual off). Mirrors PermissionModeChangedEvent's shape minus the
+ * base-mode fields.
+ */
+/**
+ * POO-565 U4: the pending plan review reached one of the three exits.
+ * `supersededMessageId` (revise only) pins the OLD plan message by id — the
+ * revise turn may resubmit the same planPath, so planPath matching would
+ * mislabel the NEW awaiting plan as superseded.
+ */
+export interface PlanReviewResolvedEvent {
+  type: 'plan_review_resolved'
+  sessionId: string
+  action: 'accept' | 'revise' | 'discard'
+  planPath: string
+  feedback?: string
+  supersededMessageId?: string
+}
+
+export interface PlanModeChangedEvent {
+  type: 'plan_mode_changed'
+  sessionId: string
+  planMode: boolean
+  modeVersion?: number
+  changedAt?: string
+  changedBy?: 'user' | 'system' | 'restore' | 'automation' | 'unknown'
+}
+
+/** POO-565 U7 (Q20): the plan overlay was refused — the backend cannot host it. */
+export interface PlanModeUnsupportedEvent {
+  type: 'plan_mode_unsupported'
+  sessionId: string
+  reason: 'backend_unsupported'
+}
+
+/**
+ * POO-567 (D4/Q7-C): the model proactively requested plan mode — the
+ * confirmation capsule data. At most one live request per session; the
+ * persisted record rides Session.pendingPlanModeRequest for restart recovery.
+ */
+export interface PlanModeRequestEvent {
+  type: 'plan_mode_request'
+  sessionId: string
+  request: { requestId: string; reason: string }
+}
+
+/**
+ * POO-567 (Q22): a plan-mode request reached an outcome. `enter`/`execute`
+ * are the capsule clicks; `feedback` = the user sent a message instead;
+ * `timeout` = the wait window closed (the record persists for restart).
+ */
+export interface PlanModeRequestResolvedEvent {
+  type: 'plan_mode_request_resolved'
+  sessionId: string
+  requestId: string
+  action: 'enter' | 'execute' | 'feedback' | 'timeout'
 }
 
 /**
@@ -585,6 +646,11 @@ export type AgentEvent =
   | WorkingDirectoryChangedEvent
   | WorkingDirectoryErrorEvent
   | PermissionModeChangedEvent
+  | PlanModeChangedEvent
+  | PlanModeUnsupportedEvent
+  | PlanModeRequestEvent
+  | PlanModeRequestResolvedEvent
+  | PlanReviewResolvedEvent
   | SessionModelChangedEvent
   | LLMConnectionChangedEvent
   | TaskBackgroundedEvent
@@ -615,6 +681,11 @@ export type Effect =
   | { type: 'question_resolved'; requestId: string; action: 'answer' | 'cancel' }
   | { type: 'generate_title'; sessionId: string; userMessage: string }
   | { type: 'permission_mode_changed'; sessionId: string; permissionMode: PermissionMode; previousPermissionMode?: PermissionMode; transitionDisplay?: string; modeVersion?: number; changedAt?: string; changedBy?: 'user' | 'system' | 'restore' | 'automation' | 'unknown' }
+  | { type: 'plan_mode_changed'; sessionId: string; planMode: boolean; modeVersion?: number; changedAt?: string; changedBy?: 'user' | 'system' | 'restore' | 'automation' | 'unknown' }
+  | { type: 'plan_review_resolved'; sessionId: string; action: 'accept' | 'revise' | 'discard'; planPath: string; feedback?: string }
+  | { type: 'plan_mode_unsupported'; sessionId: string; reason: 'backend_unsupported' }
+  | { type: 'plan_mode_request'; sessionId: string; request: { requestId: string; reason: string } }
+  | { type: 'plan_mode_request_resolved'; sessionId: string; requestId: string; action: 'enter' | 'execute' | 'feedback' | 'timeout' }
   | { type: 'restore_input'; text: string }
   | { type: 'toast_error'; message: string }
   | { type: 'goal_projection'; sessionId: string; projection: GoalProjection }

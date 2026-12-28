@@ -71,6 +71,7 @@ export {
   fetchBackendModels,
   validateStoredBackendConnection,
   providerTypeToAgentProvider,
+  connectionUsesClaudeBackend,
   // Capabilities and utilities
   BACKEND_CAPABILITIES,
   resolveModelForProvider,

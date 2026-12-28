@@ -73,7 +73,7 @@ export const SESSION_PERSISTENT_FIELDS = [
   // POO-467 notification center: latest fresh event + 等你处理 state
   'lastFresh', 'needsAttention', 'needsKind', 'needsSummary',
   // Config
-  'enabledSourceSlugs', 'permissionMode', 'previousPermissionMode', 'workingDirectory',
+  'enabledSourceSlugs', 'permissionMode', 'previousPermissionMode', 'planMode', 'pendingPlanReview', 'pendingPlanModeRequest', 'workingDirectory',
   // Model/Connection
   'model', 'llmConnection', 'connectionLocked', 'thinkingLevel',
   // POO-435 (review M1): the thinking level's origin, persisted so a hydrated
@@ -252,10 +252,18 @@ export interface SessionConfig {
   lastMessageAt?: number;
   /** Whether this session is flagged */
   isFlagged?: boolean;
-  /** Permission mode for this session ('safe', 'ask', 'allow-all') */
+  /** Permission mode for this session — runtime base mode ('ask' | 'allow-all'); the
+   *  legacy 'safe' spelling exists ONLY on disk and is decoded by
+   *  sessions/permission-state-codec.ts (POO-565). */
   permissionMode?: PermissionMode;
+  /** POO-565: the session-level plan-mode overlay (read-only enforced when true). */
+  planMode?: boolean;
   /** Previous permission mode (used to preserve modeTransition context across restarts) */
   previousPermissionMode?: PermissionMode;
+  /** POO-565 U4: a submitted plan awaiting review (accept / revise / discard). */
+  pendingPlanReview?: { planPath: string; planMessageId: string; submittedAt: number };
+  /** POO-565 U8 (Q22): a plan-mode confirmation request awaiting the user's capsule action. Persisted so the capsule revives after a restart (the timeout branch keeps it). */
+  pendingPlanModeRequest?: { requestId: string; reason: string; createdAt: number };
   /** User-controlled session status - determines inbox vs completed */
   sessionStatus?: SessionStatus;
   /** Labels applied to this session (bare IDs or "id::value" entries) */
@@ -477,10 +485,18 @@ export interface SessionHeader {
   lastMessageAt?: number;
   /** Whether this session is flagged */
   isFlagged?: boolean;
-  /** Permission mode for this session ('safe', 'ask', 'allow-all') */
+  /** Permission mode for this session — runtime base mode ('ask' | 'allow-all'); the
+   *  legacy 'safe' spelling exists ONLY on disk and is decoded by
+   *  sessions/permission-state-codec.ts (POO-565). */
   permissionMode?: PermissionMode;
+  /** POO-565: the session-level plan-mode overlay (read-only enforced when true). */
+  planMode?: boolean;
   /** Previous permission mode (used to preserve modeTransition context across restarts) */
   previousPermissionMode?: PermissionMode;
+  /** POO-565 U4: a submitted plan awaiting review (accept / revise / discard). */
+  pendingPlanReview?: { planPath: string; planMessageId: string; submittedAt: number };
+  /** POO-565 U8 (Q22): a plan-mode confirmation request awaiting the user's capsule action. Persisted so the capsule revives after a restart (the timeout branch keeps it). */
+  pendingPlanModeRequest?: { requestId: string; reason: string; createdAt: number };
   /** User-controlled session status - determines inbox vs completed */
   sessionStatus?: SessionStatus;
   /** Labels applied to this session (bare IDs or "id::value" entries) */
@@ -644,8 +660,14 @@ export interface SessionMetadata {
   labels?: string[];
   /** Permission mode for this session */
   permissionMode?: PermissionMode;
+  /** POO-565: the session-level plan-mode overlay (read-only enforced when true). */
+  planMode?: boolean;
   /** Previous permission mode (used to preserve modeTransition context across restarts) */
   previousPermissionMode?: PermissionMode;
+  /** POO-565 U4: a submitted plan awaiting review (accept / revise / discard). */
+  pendingPlanReview?: { planPath: string; planMessageId: string; submittedAt: number };
+  /** POO-565 U8 (Q22): a plan-mode confirmation request awaiting the user's capsule action. Persisted so the capsule revives after a restart (the timeout branch keeps it). */
+  pendingPlanModeRequest?: { requestId: string; reason: string; createdAt: number };
   /** Number of plan files for this session */
   planCount?: number;
   /** Shared viewer URL (if shared via viewer) */

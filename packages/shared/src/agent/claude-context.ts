@@ -78,7 +78,9 @@ export interface ClaudeContextOptions {
   sessionId: string;
   workspacePath: string;
   workspaceId: string;
-  onPlanSubmitted: (planPath: string) => void;
+  onPlanSubmitted: (planPath: string) => import('@polo-ai/session-tools-core').PlanSubmitToolOutcome | void | Promise<import('@polo-ai/session-tools-core').PlanSubmitToolOutcome | void>;
+  /** POO-565 U8 (Q22): the plan-mode confirmation callback (optional). */
+  onPlanModeRequested?: (request: import('@polo-ai/session-tools-core').PlanModeRequestPayload) => Promise<import('@polo-ai/session-tools-core').PlanModeRequestOutcome>;
   onAuthRequest: (request: unknown) => void;
   onQuestionRequested?: (questions: import('@polo-ai/session-tools-core').RequestUserInputQuestionArgs[], generationAtRequest: number) => void | Promise<void>;
   /**
@@ -159,7 +161,7 @@ export interface ClaudeContextOptions {
  * - Icon management
  */
 export function createClaudeContext(options: ClaudeContextOptions): SessionToolContext {
-  const { sessionId, workspacePath, workspaceId, onPlanSubmitted, onAuthRequest, onQuestionRequested, onAppDecisionRequested, onGoalUpdateReport, getTurnGeneration, getProjectContext, getFileEditAt, getConnectorTools, getProjectAutomations, onArgsRejected } = options;
+  const { sessionId, workspacePath, workspaceId, onPlanSubmitted, onPlanModeRequested, onAuthRequest, onQuestionRequested, onAppDecisionRequested, onGoalUpdateReport, getTurnGeneration, getProjectContext, getFileEditAt, getConnectorTools, getProjectAutomations, onArgsRejected } = options;
   const sessionStorage = options.sessionStorage ?? defaultWorkspaceSessionStorage;
 
   // File system implementation
@@ -182,6 +184,8 @@ export function createClaudeContext(options: ClaudeContextOptions): SessionToolC
   // Callbacks implementation
   const callbacks: SessionToolCallbacks = {
     onPlanSubmitted,
+    // POO-565 U8 (Q22): the plan-mode confirmation callback (optional).
+    onPlanModeRequested,
     onAuthRequest: (request) => onAuthRequest(request),
     ...(onQuestionRequested ? { onQuestionRequested } : {}),
     ...(onAppDecisionRequested ? { onAppDecisionRequested } : {}),

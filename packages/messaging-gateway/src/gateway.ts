@@ -1025,7 +1025,13 @@ export class MessagingGateway {
         msg.text,
         materialized.fileAttachments,
         materialized.storedAttachments,
-        { invocationSource: 'messaging' },
+        {
+          invocationSource: 'messaging',
+          // POO-565 U5 (D17): Telegram/Lark render the approval card; WeChat,
+          // WhatsApp and WeCom only get the plain ready notice, so their
+          // plans are UNATTENDED (the turn continues).
+          planReviewCapable: msg.platform === 'telegram' || msg.platform === 'lark',
+        },
       )
       if (materialized.storedAttachments?.length) {
         startBackgroundArchive({
@@ -1182,7 +1188,9 @@ export class MessagingGateway {
     // (the reviewer's repro 3). Only credential_request / auth_request /
     // plan_submitted count.
     if (event.type === 'credential_request' || event.type === 'auth_request'
-      || event.type === 'plan_submitted') {
+      || (event.type === 'plan_submitted' && event.review !== 'unattended')) {
+      // POO-565 U5: an UNATTENDED plan submission does NOT pause the turn —
+      // the model keeps working, so the route must not be pinned as paused.
       this.pausedTurnSessions.add(event.sessionId)
     }
 

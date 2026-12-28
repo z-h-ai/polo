@@ -6,14 +6,14 @@
  * read-only operation (secondary LLM call, no side effects).
  */
 import { describe, it, expect } from 'bun:test';
-import { shouldAllowToolInMode, type PermissionMode } from '../../agent/mode-manager.ts';
+import { shouldAllowToolInMode, READ_ONLY_PROBE, type PermissionMode } from '../../agent/mode-manager.ts';
 
 describe('call_llm permission mode handling', () => {
   const toolName = 'mcp__session__call_llm';
   const input = { prompt: 'Summarize this file', model: 'haiku' };
 
   it('is allowed in safe (Explore) mode', () => {
-    const result = shouldAllowToolInMode(toolName, input, 'safe');
+    const result = shouldAllowToolInMode(toolName, input, READ_ONLY_PROBE);
     expect(result.allowed).toBe(true);
   });
 

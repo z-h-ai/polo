@@ -143,6 +143,12 @@ export interface AppShellContextType {
   pendingCredentials: Map<string, CredentialRequest[]>
   /** Pending agent questions per session (request_user_input) — at most one per session */
   pendingQuestions: Map<string, QuestionRequest>
+  /**
+   * POO-567 (D4/Q7-C): the model's pending plan-mode confirmation capsule
+   * per session — at most one per session. Rendered as the non-modal pill
+   * above the composer; revives after refresh/restart via the Session DTO.
+   */
+  pendingPlanModeRequests: Map<string, { requestId: string; reason: string; createdAt: number }>
   /** Get draft input text for a session - reads from ref without triggering re-renders */
   getDraft: (sessionId: string) => string
   /** Get persisted attachment refs (path + name) for a session's draft - no file IO */
@@ -493,6 +499,15 @@ export function usePendingQuestion(sessionId: string): QuestionRequest | undefin
 }
 
 /**
+ * POO-567 (D4/Q7-C): the pending plan-mode confirmation capsule for a
+ * session (at most one per session).
+ */
+export function usePendingPlanModeRequest(sessionId: string): { requestId: string; reason: string; createdAt: number } | undefined {
+  const { pendingPlanModeRequests } = useAppShellContext()
+  return pendingPlanModeRequests.get(sessionId)
+}
+
+/**
  * Hook to get and update session options for a specific session.
  * This is the primary way components should access session options.
  *
@@ -505,7 +520,8 @@ export function useSessionOptionsFor(sessionId: string): {
   setOption: <K extends keyof SessionOptions>(key: K, value: SessionOptions[K]) => void
   setOptions: (updates: SessionOptionUpdates) => void
   setPermissionMode: (mode: PermissionMode) => void
-  isSafeModeActive: () => boolean
+  /** POO-565: whether the session's plan-mode overlay is on (read-only enforced). */
+  isPlanModeActive: () => boolean
 } {
   const { sessionOptions, onSessionOptionsChange } = useAppShellContext()
 
@@ -526,15 +542,16 @@ export function useSessionOptionsFor(sessionId: string): {
     setOption('permissionMode', mode)
   }, [setOption])
 
-  const isSafeModeActive = useCallback(() => {
-    return options.permissionMode === 'safe'
-  }, [options.permissionMode])
+  // POO-565: the plan overlay replaces the read-only 'safe' permission mode.
+  const isPlanModeActive = useCallback(() => {
+    return options.planMode === true
+  }, [options.planMode])
 
   return {
     options,
     setOption,
     setOptions,
     setPermissionMode,
-    isSafeModeActive,
+    isPlanModeActive,
   }
 }

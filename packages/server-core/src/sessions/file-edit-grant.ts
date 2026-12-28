@@ -140,8 +140,9 @@ export interface FileEditTargetReminderInput {
     text: string
     locate: { page?: number; sheet?: string; range?: string; shapeName?: string; line?: number; paragraph?: number }
   }>
-  /** `safe` = the plan-mode variant (propose, never write). */
   permissionMode: PermissionMode
+  /** POO-565: the plan overlay selects the plan-mode variant (propose, never write). */
+  planMode?: boolean
 }
 
 const FILE_EDIT_RULES = [
@@ -198,7 +199,8 @@ export function buildFileEditTargetReminder(input: FileEditTargetReminderInput):
     lines.push('selection: none — the instruction is about the whole file (rule edit)')
   }
   lines.push('rules:')
-  const rules = input.permissionMode === 'safe' ? FILE_EDIT_RULES_PLAN_MODE : FILE_EDIT_RULES
+  // POO-565: the overlay (not the base mode) selects the plan variant.
+  const rules = input.planMode === true ? FILE_EDIT_RULES_PLAN_MODE : FILE_EDIT_RULES
   for (const rule of rules) lines.push(rule)
   lines.push('</file_edit_target>')
   return lines.join('\n')
@@ -244,7 +246,11 @@ export async function runDeferredFileEditRetry(input: RunDeferredFileEditRetryIn
   const { entry } = input
 
   // ② the per-turn policy verdicts, re-checked NOW (review P1-6).
-  if (input.pipelineContext.sessionPermissionMode === 'safe') {
+  // POO-565: the plan overlay blocks the queued edit — a session that
+  // switched to plan mode must not land it. (The legacy 'safe' spelling never
+  // reaches this layer: both producers hand over the runtime PermissionMode,
+  // review P2-1 — the dead `=== 'safe'` arm is gone.)
+  if (input.pipelineContext.sessionPlanMode === true) {
     return { status: 'blocked', reason: 'policy_forbidden', detail: 'the session switched to plan mode before the queued edit could land' }
   }
   if (input.projectFilesWritable === false) {

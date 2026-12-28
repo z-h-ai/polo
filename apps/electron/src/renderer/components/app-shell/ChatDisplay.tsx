@@ -89,6 +89,7 @@ import type { ProjectAssetReference } from "@polo-ai/shared/protocol"
 import type { FileSelectionReference } from "@polo-ai/shared/protocol"
 import { useOptionalProductSpaceContext } from "@/context/ProductSpaceContext"
 import { ChatInputZone, type ChatInputStatusBanner, type StructuredInputState, type StructuredResponse, type PermissionResponse, type AdminApprovalResponse } from "./input"
+import { isPlanModeExecuteRemnantMessage } from './input/PlanModeRequestPill'
 import type { RichTextInputHandle } from "@/components/ui/rich-text-input"
 import { useBackgroundTasks } from "@/hooks/useBackgroundTasks"
 import { useTurnCardExpansion } from "@/hooks/useTurnCardExpansion"
@@ -272,6 +273,11 @@ interface ChatDisplayProps {
   /** Current permission mode */
   permissionMode?: PermissionMode
   onPermissionModeChange?: (mode: PermissionMode) => void
+  /** POO-565/POO-567: the session plan overlay — chip face + Q3-B placeholder. */
+  planMode?: boolean
+  onPlanModeChange?: (value: boolean) => void
+  /** POO-567 (Q7-C): the model's pending plan-mode confirmation capsule. */
+  pendingPlanModeRequest?: { requestId: string; reason: string; createdAt: number }
   /** Enabled permission modes for Shift+Tab cycling */
   enabledModes?: PermissionMode[]
   // Input value preservation (controlled from parent)
@@ -675,6 +681,9 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
   // POO-363 规则 01: default to the shared default mode, not a hardcoded one.
   permissionMode = DEFAULT_PERMISSION_MODE,
   onPermissionModeChange,
+  planMode = false,
+  onPlanModeChange,
+  pendingPlanModeRequest,
   enabledModes,
   // Input value preservation
   inputValue,
@@ -1834,9 +1843,150 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
   // (it only contributes the id here, which does not change during streaming),
   // and the remaining deps are individually stable across text deltas, so the
   // inputProps memo below holds through a pure streaming storm.
+  // ==========================================================================
+  // POO-567 (Q5-B/Q4-A): the plan card's 要改 / 不做了 exits.
+  //
+  // 要改 (Q5-B): the click ONLY focuses the main composer and prefills the
+  // revise lead-in (via the existing craft:insert-text channel). NO server
+  // call — the plan card stays awaiting and the prefill stays a draft
+  // (PUI-02 semantics). When the user actually SENDS, handleSubmit routes
+  // the text through `resolvePlanReview {action:'revise'}` (the revise exit
+  // marks the old plan superseded and the base's revise turn carries the
+  // marker). The routing is armed per click and validated at send time
+  // against the live transcript — if the plan was resolved in the meantime,
+  // the send falls through the NORMAL path so text is never lost.
+  // ==========================================================================
+  const planReviseTargetRef = React.useRef<{ planPath: string; messageId: string } | null>(null)
+
+  const handleRevisePlan = useCallback((planPath: string | undefined, messageId?: string) => {
+    const current = composerSessionRef.current
+    if (!current) return
+    // Resolve the target against the live transcript — the awaiting plan
+    // this card's button belonged to. POO-567 review P2-3 gap ①: when the
+    // click carries a messageId (a real plan card), THAT card must still be
+    // awaiting — a resolved card never arms (and never silently re-targets
+    // another awaiting plan); only the bare-planPath legacy path may fall
+    // back to the latest awaiting plan.
+    const clickedAwaiting = current.messages.find(m =>
+      m.role === 'plan'
+      && (messageId ? m.id === messageId : true)
+      && m.planReviewState === undefined
+      && (!planPath || m.planPath === planPath)
+    )
+    if (messageId && !clickedAwaiting) return
+    const planMessage = clickedAwaiting
+      ?? (messageId ? undefined : current.messages.findLast(m => m.role === 'plan' && m.planReviewState === undefined))
+    if (!planMessage?.planPath) return
+    planReviseTargetRef.current = { planPath: planMessage.planPath, messageId: planMessage.id }
+    // POO-567 review P1-4: the prefill rides mode 'if-empty' — a draft that
+    // already has content means the user is writing their feedback, so the
+    // insert only FOCUSES (never overwrites); an empty draft gets the
+    // lead-in (the full-replace default stays reserved for the file-editor
+    // handoff).
+    window.dispatchEvent(new CustomEvent('craft:insert-text', {
+      detail: { text: t('plan.revisePrefill'), sessionId: current.id, mode: 'if-empty' },
+    }))
+  }, [t])
+
+  // POO-567 (Q7-C): the capsule's two buttons ride the resolvePlanModeRequest
+  // session command — 'enter' flips the overlay (turn continues either way);
+  // 'execute' declines and keeps the record's remnant line server-side.
+  const handleResolvePlanModeRequest = useCallback((action: 'enter' | 'execute') => {
+    const current = composerSessionRef.current
+    const request = pendingPlanModeRequestRef.current
+    if (!current || !request) return
+    void window.electronAPI.sessionCommand(current.id, {
+      type: 'resolvePlanModeRequest',
+      requestId: request.requestId,
+      action,
+    }).catch((error) => {
+      toast.error(t('chat.unknownError'), {
+        description: error instanceof Error ? error.message : String(error),
+      })
+    })
+  }, [t])
+
+  // The prop mirror for the callback above (composerSessionRef covers the
+  // session; the request itself rides a ref so the callback stays stable).
+  const pendingPlanModeRequestRef = React.useRef(pendingPlanModeRequest)
+  pendingPlanModeRequestRef.current = pendingPlanModeRequest
+
+  const handleDiscardPlan = useCallback((planPath: string | undefined, messageId?: string) => {
+    const current = composerSessionRef.current
+    if (!current) return
+    const planMessage = current.messages.findLast(m =>
+      m.role === 'plan'
+      && m.planReviewState === undefined
+      && (messageId ? m.id === messageId : true)
+      && (!planPath || m.planPath === planPath)
+    )
+    const targetPath = planMessage?.planPath ?? planPath
+    if (!targetPath) return
+    void window.electronAPI.sessionCommand(current.id, {
+      type: 'resolvePlanReview',
+      action: 'discard',
+      planPath: targetPath,
+    }).catch((error) => {
+      toast.error(t('chat.unknownError'), {
+        description: error instanceof Error ? error.message : String(error),
+      })
+    })
+  }, [t])
+
   const handleSubmit = useCallback((message: string, attachments?: FileAttachment[], skillSlugs?: string[], elementReferences?: WebElementReference[], projectAssetRefs?: ProjectAssetMentionDraft[], fileSelectionReferences?: FileSelectionReference[]) => {
     const session = composerSessionRef.current
     const hasBaseMessage = message.trim().length > 0
+
+    // POO-567 (Q5-B): an armed revise target routes the send through the
+    // revise exit — the text becomes the feedback message (server-side send
+    // path), the old plan is marked superseded immediately. Guards: the
+    // plan must STILL be awaiting (validated live — another window may have
+    // resolved it), the draft must be text-only (the revise command carries
+    // no attachments; with attachments the normal send acts as the feedback
+    // instead), and skill mentions must be absent (the revise command
+    // carries none — a $skill send keeps the normal path, review P2-3 ③).
+    // The arm clears on every send either way — EXCEPT the lead-in-only
+    // guard below, which keeps it armed for the real feedback send.
+    const reviseTarget = planReviseTargetRef.current
+    planReviseTargetRef.current = null
+    if (session && reviseTarget && hasBaseMessage
+      && !attachments?.length && !elementReferences?.length
+      && !projectAssetRefs?.length && !fileSelectionReferences?.length
+      && !skillSlugs?.length) {
+      const stillAwaiting = session.messages.some(m =>
+        m.role === 'plan'
+        && m.id === reviseTarget.messageId
+        && m.planPath === reviseTarget.planPath
+        && m.planReviewState === undefined
+      )
+      // POO-567 review P2-3 gap ②: a draft that is ONLY the revise lead-in
+      // is not feedback — do not send it; focus the composer so the user
+      // completes their feedback. The arm stays alive for that send while
+      // the plan is still awaiting (a stale arm would die silently).
+      if (message.trim() === t('plan.revisePrefill').trim()) {
+        if (stillAwaiting) planReviseTargetRef.current = reviseTarget
+        window.dispatchEvent(new CustomEvent('craft:focus-input', { detail: { sessionId: session.id } }))
+        return
+      }
+      if (stillAwaiting) {
+        void window.electronAPI.sessionCommand(session.id, {
+          type: 'resolvePlanReview',
+          action: 'revise',
+          planPath: reviseTarget.planPath,
+          feedback: message.trim(),
+        }).catch((error) => {
+          toast.error(t('chat.unknownError'), {
+            description: error instanceof Error ? error.message : String(error),
+          })
+        })
+        isStickToBottomRef.current = true
+        requestAnimationFrame(() => {
+          if (!isStickToBottomRef.current) return
+          messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
+        })
+        return
+      }
+    }
     const followUpSection = formatFollowUpSection(pendingFollowUpAnnotations, {
       includeTopSeparator: hasBaseMessage,
     })
@@ -1895,7 +2045,7 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
       if (!isStickToBottomRef.current) return
       messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
     })
-  }, [onSendMessage, isProjectSession, projectPromptTemplates, pendingFollowUpAnnotations])
+  }, [onSendMessage, isProjectSession, projectPromptTemplates, pendingFollowUpAnnotations, t])
 
   // POO-416 review fix 2 (props audit): same frozen-closure hazard as the
   // branch handler — a completed card's follow-up「保存并发送」kept the send
@@ -2471,6 +2621,10 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
     textareaRef,
     currentModel,
     enabledModes,
+    // POO-567: the plan overlay rides the composer too — the compact chip
+    // face and the Q3-B placeholder.
+    planMode,
+    onPlanModeChange,
     structuredInput,
     onStructuredResponse: handleStructuredResponse,
     inputValue,
@@ -2546,6 +2700,8 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
     textareaRef,
     currentModel,
     enabledModes,
+    planMode,
+    onPlanModeChange,
     structuredInput,
     handleStructuredResponse,
     inputValue,
@@ -2760,6 +2916,29 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
                     // User turns - render with MemoizedMessageBubble
                     // Extra padding creates visual separation from AI responses
                     if (turn.type === 'user') {
+                      // POO-567 review P1-3: the RESTART-path declined
+                      // continuation is a USER message carrying the trail
+                      // statusType — render the same remnant divider as the
+                      // info-role record (thin rule + muted line), never a
+                      // chat bubble.
+                      if (isPlanModeExecuteRemnantMessage(turn.message)) {
+                        return (
+                          <div
+                            key={turnKey}
+                            ref={el => { if (el) turnRefs.current.set(turnKey, el); else turnRefs.current.delete(turnKey) }}
+                            tabIndex={-1}
+                            data-testid="plan-mode-request-remnant"
+                            className="my-2 flex items-center gap-3 select-none"
+                            aria-label={turn.message.content}
+                          >
+                            <div className="h-px flex-1 bg-border/60" />
+                            <span className="shrink-0 text-[12px] text-muted-foreground">
+                              {t('plan.request.executeRemnant')}
+                            </span>
+                            <div className="h-px flex-1 bg-border/60" />
+                          </div>
+                        )
+                      }
                       return (
                         <div
                           key={turnKey}
@@ -2794,6 +2973,33 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
 
                     // System turns (error, status, info, warning) - render with MemoizedMessageBubble
                     if (turn.type === 'system') {
+                      // POO-567 (Q8-A 更轻量留痕 → review P1-3): the server
+                      // records the 「直接执行」 choice as an info message
+                      // carrying statusType plan_mode_declined — classified
+                      // by the statusType (the realtime info event and the
+                      // reload both match; the old id-prefix rule could not
+                      // see live events). Rendered as the compaction-
+                      // separator language instead of a bubble: thin rule +
+                      // centered ~12px muted text, no fill, no border, no
+                      // card.
+                      if (isPlanModeExecuteRemnantMessage(turn.message)) {
+                        return (
+                          <div
+                            key={turnKey}
+                            ref={el => { if (el) turnRefs.current.set(turnKey, el); else turnRefs.current.delete(turnKey) }}
+                            tabIndex={-1}
+                            data-testid="plan-mode-request-remnant"
+                            className="my-2 flex items-center gap-3 select-none"
+                            aria-label={turn.message.content}
+                          >
+                            <div className="h-px flex-1 bg-border/60" />
+                            <span className="shrink-0 text-[12px] text-muted-foreground">
+                              {t('plan.request.executeRemnant')}
+                            </span>
+                            <div className="h-px flex-1 bg-border/60" />
+                          </div>
+                        )
+                      }
                       return (
                         <div
                           key={turnKey}
@@ -3022,6 +3228,12 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
                             },
                           }))
                         }}
+                        onRevisePlan={handleRevisePlan}
+                        onDiscardPlan={handleDiscardPlan}
+                        // POO-567 (Q6-A): approval returns to the pre-plan
+                        // base mode; the accept exit never touches the base
+                        // mode, so the session's CURRENT mode IS the original.
+                        planApprovedBaseMode={permissionMode}
                         onPopOut={(text) => {
                           // Open raw markdown source in code viewer
                           setOverlayState({
@@ -3148,6 +3360,10 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
             compactMode={compactMode}
             permissionMode={permissionMode}
             onPermissionModeChange={onPermissionModeChange}
+            planMode={planMode}
+            onPlanModeChange={onPlanModeChange}
+            pendingPlanModeRequest={pendingPlanModeRequest}
+            onResolvePlanModeRequest={handleResolvePlanModeRequest}
             tasks={backgroundTasks}
             sessionId={session.id}
             sessionFolderPath={sessionFolderPath}

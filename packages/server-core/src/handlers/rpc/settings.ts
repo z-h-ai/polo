@@ -223,6 +223,16 @@ export function registerSettingsHandlers(server: RpcServer, deps: HandlerDeps): 
       }
     }
 
+    // POO-565 review P2: only accepted spellings reach the workspace config.
+    // The stored value round-trips through decodePermissionState/encode on
+    // save, and 'safe'/'explore' are legacy aliases of "plan overlay on" —
+    // an unrecognized string would silently normalize to a bare 'ask' and
+    // lose the plan-on default, contradicting what a later load decodes.
+    if (key === 'permissionMode' && normalizedValue !== undefined && normalizedValue !== null
+      && !['ask', 'allow-all', 'safe', 'explore'].includes(String(normalizedValue))) {
+      throw new Error(`Invalid permissionMode: ${String(normalizedValue)}. Valid values: ask, allow-all (legacy: safe, explore)`)
+    }
+
     if (key === 'workingDirectory' && normalizedValue !== undefined && normalizedValue !== null) {
       const validation = isValidWorkingDirectory(String(normalizedValue))
       if (!validation.valid) {

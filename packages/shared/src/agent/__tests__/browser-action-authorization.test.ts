@@ -400,7 +400,7 @@ describe('permission mode frees loopback actions only',()=>{
 		expect(f.request).toBeUndefined();expect(f.effects).toBe(1)
 		expect(f.audits.some(e=>(e as any).result==='dispatching'&&(e as any).reason==='permission_mode')).toBe(true)
 	})
-	for(const mode of ['safe','ask'] as const)test(mode+' asks before the first local action of a turn',async()=>{
+	for(const mode of ['ask'] as const)test(mode+' asks before the first local action of a turn',async()=>{
 		const f=fixture();f.setMode(mode);makeLocal(f)
 		const run=f.auth.perform(['click','@e1'],f.dispatch)
 		const req=await pending(f);expect(f.effects).toBe(0)
@@ -449,8 +449,8 @@ describe('permission mode frees loopback actions only',()=>{
 			return {asked:f.request!==undefined,effects:f.effects,error}
 		}
 		for(const c of cases){
-			const underAllowAll=await probe('allow-all',c),underSafe=await probe('safe',c)
-			expect(`${c[0]} ${JSON.stringify(underAllowAll)}`).toBe(`${c[0]} ${JSON.stringify(underSafe)}`)
+			const underAllowAll=await probe('allow-all',c),underAsk=await probe('ask',c)
+			expect(`${c[0]} ${JSON.stringify(underAllowAll)}`).toBe(`${c[0]} ${JSON.stringify(underAsk)}`)
 			if(c[2].asksCard){expect(underAllowAll.asked).toBe(true);expect(underAllowAll.effects).toBe(0);expect(underAllowAll.error).toContain('denied or cancelled')}
 			if(c[2].error){expect(underAllowAll.asked).toBe(false);expect(underAllowAll.error).toContain(c[2].error)}
 			if(c[2].dispatches){expect(underAllowAll.asked).toBe(false);expect(underAllowAll.effects).toBe(1);expect(underAllowAll.error).toBe('none')}
@@ -464,7 +464,7 @@ describe('permission mode frees loopback actions only',()=>{
 			expect(await f.auth.perform([...parts],f.dispatch)).toBe(1)
 			expect(f.request).toBeUndefined();expect(f.effects).toBe(1)
 			expect((f.audits.find(e=>(e as any).result==='dispatching') as any)?.reason).toBe('model:other:allow-all')
-			const g=fixture();g.setMode('safe');unrecognizable(g)
+			const g=fixture();g.setMode('ask');unrecognizable(g)
 			const run=g.auth.perform([...parts],g.dispatch)
 			const req=await pending(g);expect(g.effects).toBe(0)
 			expect(req.browserAction.card?.variant).toBe('external')
@@ -479,7 +479,7 @@ describe('permission mode frees loopback actions only',()=>{
 			expect(await f.auth.perform(['click','@e1'],f.dispatch)).toBe(1)
 			expect(f.request).toBeUndefined();expect(f.effects).toBe(1)
 			expect((f.audits.find(e=>(e as any).result==='dispatching') as any)?.reason).toBe('model:other:allow-all')
-			const g=fixture();g.setMode('safe');saveArranger(g)
+			const g=fixture();g.setMode('ask');saveArranger(g)
 			const run=g.auth.perform(['click','@e1'],g.dispatch)
 			const req=await pending(g);expect(g.effects).toBe(0)
 			expect(req.browserAction.card?.variant).toBe('business')
@@ -500,7 +500,7 @@ describe('permission mode frees loopback actions only',()=>{
 		expect(f.request).toBeUndefined();expect(f.effects).toBe(1)
 		expect((f.audits.find(e=>(e as any).result==='dispatching') as any)?.reason).toBe('model:other:allow-all')
 		// same page under safe asks through the external card
-		const f2=fixture();f2.setMode('safe');f2.facts.frameUrl='http://localhost:5173/';f2.facts.name='计算';f2.facts.formText='';f2.facts.fields={};f2.facts.href=''
+		const f2=fixture();f2.setMode('ask');f2.facts.frameUrl='http://localhost:5173/';f2.facts.name='计算';f2.facts.formText='';f2.facts.fields={};f2.facts.href=''
 		const run2=f2.auth.perform(['click','@e1'],f2.dispatch)
 		const req2=await pending(f2);expect(f2.effects).toBe(0)
 		expect(req2.browserAction.card?.variant).toBe('external')
@@ -514,7 +514,7 @@ describe('permission mode frees loopback actions only',()=>{
 		await h.auth.perform(['click','@e1'],h.dispatch)
 		expect(h.request).toBeUndefined();expect(h.effects).toBe(1)
 		expect((h.audits.find(e=>(e as any).result==='dispatching') as any)?.reason).toBe('model:other:allow-all')
-		const h2=fixture();h2.setMode('safe');h2.facts.url='http://127.0.0.1.evil.com/';h2.facts.frameUrl='http://127.0.0.1:5173/';h2.facts.name='计算';h2.facts.formText='';h2.facts.fields={};h2.facts.href=''
+		const h2=fixture();h2.setMode('ask');h2.facts.url='http://127.0.0.1.evil.com/';h2.facts.frameUrl='http://127.0.0.1:5173/';h2.facts.name='计算';h2.facts.formText='';h2.facts.fields={};h2.facts.href=''
 		const runH2=h2.auth.perform(['click','@e1'],h2.dispatch)
 		const reqH2=await pending(h2);expect(h2.effects).toBe(0)
 		expect(reqH2.browserAction.card?.variant).toBe('external')
@@ -538,13 +538,13 @@ describe('permission mode frees loopback actions only',()=>{
 		const f=fixture();f.setMode('allow-all');makeLocal(f)
 		await f.auth.perform(['click','@e1'],f.dispatch);expect(f.effects).toBe(1)
 		// mode-free dispatches never write a turn grant: safe asks on the next action
-		f.setMode('safe')
+		f.setMode('ask')
 		const run=f.auth.perform(['click','@e2'],f.dispatch)
 		await pending(f);expect(f.effects).toBe(1)
 		f.abort.abort();await expect(run).rejects.toThrow('cancelled')
 	})
 	test('a pending card is not auto-resolved when the mode changes to allow-all',async()=>{
-		const f=fixture();f.setMode('safe');makeLocal(f)
+		const f=fixture();f.setMode('ask');makeLocal(f)
 		const run=f.auth.perform(['click','@e1'],f.dispatch)
 		const req=await pending(f)
 		f.setMode('allow-all')

@@ -16,22 +16,23 @@ import { z } from 'zod';
 /**
  * Available permission modes (internal storage keys).
  *
+ * POO-565: the plan-mode read-only gate is no longer a permission mode — it is
+ * a session-level toggle (`planMode`) layered ON TOP of a base mode. The
+ * runtime `PermissionMode` is therefore narrowed to the two base modes; the
+ * legacy `'safe'` spelling only exists at the storage boundary, encoded and
+ * decoded exclusively by `sessions/permission-state-codec.ts`. Any remaining
+ * `=== 'safe'` comparison against this type is a compile error by design.
+ *
  * UI-facing canonical names are:
- * - explore  -> safe
  * - ask      -> ask
  * - execute  -> allow-all
  */
-export type PermissionMode = 'safe' | 'ask' | 'allow-all';
+export type PermissionMode = 'ask' | 'allow-all';
 
 /**
  * Canonical mode names used in user-facing/session-state surfaces.
  */
-export type PermissionModeCanonical = 'explore' | 'ask' | 'execute';
-
-/**
- * Order of modes for cycling with SHIFT+TAB
- */
-export const PERMISSION_MODE_ORDER: PermissionMode[] = ['safe', 'ask', 'allow-all'];
+export type PermissionModeCanonical = 'ask' | 'execute';
 
 // ============================================================
 // POO-363: default permission-mode constants (single fallback source)
@@ -50,16 +51,18 @@ export const PERMISSION_MODE_ORDER: PermissionMode[] = ['safe', 'ask', 'allow-al
 export const DEFAULT_PERMISSION_MODE: PermissionMode = 'allow-all';
 
 /**
- * Default set of modes cycled with SHIFT+TAB when no user selection exists.
- * Order mirrors the bundled config-defaults.json: 计划模式 ↔ 完全访问.
+ * @deprecated POO-565: SHIFT+TAB no longer cycles permission modes — it
+ * toggles the session plan-mode overlay (see `togglePlanMode`). The "cyclable
+ * modes" concept survives only for the legacy settings-page selector until
+ * the UI card replaces it (Plan §2 裁决 B) and for config validation, which
+ * must keep accepting stored lists. Do not build new rotation logic on it.
  */
-export const DEFAULT_CYCLABLE_PERMISSION_MODES: PermissionMode[] = ['safe', 'allow-all'];
+export const DEFAULT_CYCLABLE_PERMISSION_MODES: PermissionMode[] = ['ask', 'allow-all'];
 
 /**
  * Internal -> canonical mapping.
  */
 export const PERMISSION_MODE_TO_CANONICAL: Record<PermissionMode, PermissionModeCanonical> = {
-  safe: 'explore',
   ask: 'ask',
   'allow-all': 'execute',
 };
@@ -68,7 +71,6 @@ export const PERMISSION_MODE_TO_CANONICAL: Record<PermissionMode, PermissionMode
  * Canonical -> internal mapping.
  */
 export const CANONICAL_TO_PERMISSION_MODE: Record<PermissionModeCanonical, PermissionMode> = {
-  explore: 'safe',
   ask: 'ask',
   execute: 'allow-all',
 };
@@ -83,22 +85,61 @@ export function toCanonicalPermissionMode(mode: PermissionMode): PermissionModeC
 /**
  * Parse user-facing mode names into internal mode keys.
  *
- * Accepts canonical values (explore/ask/execute) and legacy aliases
- * (safe/allow-all, ask-to-edit) for backward compatibility.
+ * Accepts canonical values (ask/execute) and legacy aliases (safe/explore/
+ * allow-all, ask-to-edit) for backward compatibility. POO-565: the legacy
+ * read-only spellings (`safe` / `explore`) map to the `ask` base mode — the
+ * plan-mode half of that legacy state is recovered ONLY by
+ * `sessions/permission-state-codec.ts` at the storage boundary, never here.
  */
 export function parsePermissionMode(mode: string): PermissionMode | null {
   const normalized = mode.trim().toLowerCase();
 
-  if (normalized === 'safe') return 'safe';
   if (normalized === 'ask') return 'ask';
   if (normalized === 'allow-all') return 'allow-all';
 
-  if (normalized === 'explore') return 'safe';
+  if (normalized === 'safe' || normalized === 'explore') return 'ask';
   if (normalized === 'execute') return 'allow-all';
   if (normalized === 'ask-to-edit' || normalized === 'ask_to_edit' || normalized === 'ask to edit') return 'ask';
 
   return null;
 }
+
+// ============================================================
+// POO-565: Plan-mode overlay gate (single read-only predicate)
+// ============================================================
+
+/**
+ * The full permission state a tool-gate decision consults: the base mode
+ * plus the session-level plan-mode overlay.
+ */
+export interface PermissionGate {
+  permissionMode: PermissionMode;
+  planMode: boolean;
+}
+
+/**
+ * The ONLY read-only predicate (D1). Plan mode enforced => every write tool,
+ * write Bash command and MCP write is rejected outright, regardless of the
+ * base mode. All "is the session currently read-only?" decisions must go
+ * through this function.
+ */
+export function isReadOnlyEnforced(gate: Pick<PermissionGate, 'planMode'>): boolean {
+  return gate.planMode === true;
+}
+
+/**
+ * Constant probe for pure classification predicates that must behave as if
+ * the session were read-only WITHOUT reading live session state (e.g. the
+ * ask-mode MCP mutation classifier in pre-tool-use). Never use it to gate a
+ * real tool call — those consult the session's actual gate.
+ */
+export const READ_ONLY_PROBE: PermissionGate = { permissionMode: 'ask', planMode: true };
+
+/**
+ * User-visible English label for the plan overlay (D8: internal storage keys
+ * are not migrated; prompts/rejection copy refer to the overlay as "Plan").
+ */
+export const READ_ONLY_MODE_LABEL = 'Plan';
 
 // ============================================================
 // Permissions Config Types (Browser-safe Zod schemas)
@@ -300,7 +341,9 @@ export const SAFE_MODE_CONFIG: ModeConfig = {
   blockedCommandHints: [],
   readOnlyMcpPatterns: [],
   allowedApiEndpoints: [],
-  displayName: 'Explore',
+  // POO-565 D8: the internal config key stays SAFE_MODE_CONFIG (storage keys
+  // are not migrated) but the read-only overlay is user-facing "Plan".
+  displayName: READ_ONLY_MODE_LABEL,
   shortcutHint: 'SHIFT+TAB',
 };
 
@@ -323,18 +366,6 @@ export const PERMISSION_MODE_CONFIG: Record<PermissionMode, {
     border: string;
   };
 }> = {
-  'safe': {
-    displayName: 'Explore',
-    shortName: 'Explore',
-    description: 'Read-only exploration. Blocks writes, never prompts.',
-    // Compass icon from Lucide
-    svgPath: 'M16.24 7.76l-1.804 5.411a2 2 0 0 1-1.265 1.265L7.76 16.24l1.804-5.411a2 2 0 0 1 1.265-1.265z M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20z',
-    colorClass: {
-      text: 'text-foreground/60',
-      bg: 'bg-foreground/60',
-      border: 'border-foreground/60',
-    },
-  },
   'ask': {
     displayName: 'Ask to Edit',
     shortName: 'Ask',

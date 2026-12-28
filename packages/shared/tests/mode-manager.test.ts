@@ -656,7 +656,8 @@ describe('SAFE_MODE_CONFIG', () => {
   });
 
   it('should have display properties', () => {
-    expect(SAFE_MODE_CONFIG.displayName).toBe('Explore');
+    // POO-565 D8: the read-only overlay is user-facing "Plan".
+      expect(SAFE_MODE_CONFIG.displayName).toBe('Plan');
     expect(SAFE_MODE_CONFIG.shortcutHint).toBe('SHIFT+TAB');
   });
 });

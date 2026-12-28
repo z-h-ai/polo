@@ -142,6 +142,13 @@ export interface ISessionManager {
   // ---------------------------------------------------------------------------
 
   setSessionPermissionMode(sessionId: string, mode: PermissionMode): void
+  /** POO-565: toggle the session-level plan-mode overlay. `{ok:false}` (with
+   *  the U7 `backend_unsupported` reason) when the backend cannot host it. */
+  setSessionPlanMode(sessionId: string, value: boolean): { ok: boolean; reason?: 'backend_unsupported' }
+  /** POO-565 U4: resolve the pending plan review (accept / revise / discard). */
+  resolvePlanReview(sessionId: string, action: { action: 'accept'; planPath: string } | { action: 'revise'; planPath: string; feedback: string } | { action: 'discard'; planPath: string }): Promise<void>
+  /** POO-565 U8 (Q22): resolve the pending plan-mode confirmation (capsule click). */
+  resolvePlanModeRequest(sessionId: string, requestId: string, action: 'enter' | 'execute'): Promise<void>
   setSessionThinkingLevel(sessionId: string, level: ThinkingLevel): void
   /**
    * POO-435: re-resolve the effective thinking level of sessions without a

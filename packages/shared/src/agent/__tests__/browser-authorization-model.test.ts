@@ -76,7 +76,8 @@ const ITEM_SIGNALS: Record<BlacklistItem, Partial<BrowserAuthSignal>> = {
 };
 const ALL_ITEMS: readonly BlacklistItem[] = [...ALWAYS_ASK_ITEMS, ...RECORDABLE_ITEMS];
 
-const MODES: readonly BrowserAuthSignal['mode'][] = ['allow-all', 'ask', 'safe'];
+// POO-565: the legacy 'safe' spelling behaved exactly like 'ask' in this model.
+const MODES: readonly BrowserAuthSignal['mode'][] = ['allow-all', 'ask'];
 const GRANTS: { session: boolean; forever: boolean }[] = [
   { session: false, forever: false },
   { session: true, forever: false },
@@ -335,8 +336,8 @@ describe('AUTHZ-CORE-02 黑名单 9 项 × 3 档位 × 记住授权矩阵', () =
     }
   });
 
-  it('ask/safe（现状）：只有 BROWSE 放行，九项黑名单与 OTHER 全部出卡', () => {
-    for (const mode of ['ask', 'safe'] as const) {
+  it('ask（现状，旧 safe 同待遇）：只有 BROWSE 放行，九项黑名单与 OTHER 全部出卡', () => {
+    for (const mode of ['ask'] as const) {
       for (const item of ALL_ITEMS) {
         const d = decide(base({ mode, ...ITEM_SIGNALS[item] }));
         expect(d.kind).toBe('card');
@@ -383,7 +384,7 @@ describe('AUTHZ-CORE-04 本机预览页等价', () => {
       { verb: 'drag' },
       { verb: 'click', targetText: '' },
       { mode: 'ask', verb: 'evaluate' },
-      { mode: 'safe', targetText: '转账' },
+      { mode: 'ask', targetText: '转账' },
     ];
     for (const partial of cases) {
       const d = decide(base({ pageType: 'local', ...partial }));
@@ -753,7 +754,7 @@ describe('P2-5 拒绝恒压 OTHER（allow-all 也不再放行）', () => {
 
 describe('P2-8 动词封闭枚举与未知动词兜底', () => {
   it('枚举外动词（强转 eval）→ ALWAYS_ASK 式两键卡，任何档位都问', () => {
-    for (const mode of ['allow-all', 'ask', 'safe'] as const) {
+    for (const mode of ['allow-all', 'ask'] as const) {
       const d = decide({ ...base({ mode }), verb: 'eval' } as unknown as BrowserAuthSignal);
       expect(d.kind).toBe('card');
       expect(d.blacklistItem).toBeNull();

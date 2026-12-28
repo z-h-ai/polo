@@ -23,7 +23,6 @@ export type {
 } from '../mode-types.ts';
 
 export {
-  PERMISSION_MODE_ORDER,
   PERMISSION_MODE_CONFIG,
   SAFE_MODE_CONFIG,
 } from '../mode-types.ts';

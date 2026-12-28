@@ -46,6 +46,8 @@ export interface SessionMeta {
   labels?: string[]
   /** Permission mode ('safe', 'ask', 'allow-all') — used by view expressions */
   permissionMode?: string
+  /** POO-565: the plan-mode overlay (view expressions use planMode == true). */
+  planMode?: boolean
   /** Session status for filtering */
   sessionStatus?: string
   /** Role/type of the last message (for badge display without loading messages) */

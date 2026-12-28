@@ -57,7 +57,7 @@ test('the evaluate command routes through the authorized dispatch; other command
 test('uppercase mutation names are normalized before Host and native inspection',async()=>{const seen:string[][]=[];const fns={authorizeCommand:async(parts:any,dispatch:any)=>{seen.push([...parts]);return dispatch({}as never,{}as never)},evaluate:async()=>({}),fill:async()=>{}}as unknown as BrowserPaneFns;await executeBrowserToolCommand({command:['FILL','@e1','value'],sessionId:'owned',fns});expect(seen).toEqual([['fill','@e1','value']])})
 
 test('an act-originated loopback action follows the permission mode',async()=>{
-	for(const mode of ['allow-all','safe'] as const){
+	for(const mode of ['allow-all','ask'] as const){
 		let effects=0,confirmations=0
 		const policy={productSpaceId:'11111111-1111-4111-8111-111111111111',configVersion:'1',policy:{...defaultBrowserPolicy(),autoAcceptEnabled:true},policyDigest:''};policy.policyDigest=browserActionDigest(policy.policy)
 		// The act path reaches the SAME authorization core through authorizeCommand:

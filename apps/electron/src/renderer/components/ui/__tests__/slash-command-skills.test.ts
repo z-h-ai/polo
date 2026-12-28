@@ -221,8 +221,8 @@ describe('/ 面板技能组 — 选中（规则 16）', () => {
 
   it('the prompt path is UNTOUCHED: Enter on a prompt row fires onSelectPrompt', () => {
     const { handlers } = renderPanel({ skills: TEN_SKILLS })
-    // Flat order: modes(3) + commands(1) + prompt(1) — ↓×4 lands on the prompt row.
-    for (let i = 0; i < 4; i++) fireEvent.keyDown(document, { key: 'ArrowDown' })
+    // Flat order: modes(2, POO-565) + commands(1) + prompt(1) — ↓×3 lands on the prompt row.
+    for (let i = 0; i < 3; i++) fireEvent.keyDown(document, { key: 'ArrowDown' })
     expect((document.querySelector('[data-selected="true"]') as HTMLElement).getAttribute('data-testid')).toBe('prompt-picker-row')
     fireEvent.keyDown(document, { key: 'Enter' })
     expect(handlers.prompts).toEqual(['整理本周周报'])

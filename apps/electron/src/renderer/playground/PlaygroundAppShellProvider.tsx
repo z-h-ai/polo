@@ -38,6 +38,7 @@ const playgroundValue: AppShellContextType = {
   pendingPermissions: new Map(),
   pendingCredentials: new Map(),
   pendingQuestions: new Map(),
+  pendingPlanModeRequests: new Map(),
   getDraft: () => '',
   getDraftAttachmentRefs: () => [],
   hydrateDraftAttachments: async () => [],

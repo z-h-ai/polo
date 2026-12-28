@@ -125,6 +125,9 @@ const shellValue = {
     pendingPermissions: new Map(),
     pendingCredentials: new Map(),
     pendingQuestions: new Map(),
+    // POO-567: the plan-mode request pill rides this context; the e2e host
+    // never renders one, but the ChatPage hook reads the map unconditionally.
+    pendingPlanModeRequests: new Map(),
     getDraft: () => '',
     getDraftAttachmentRefs: () => [],
     hydrateDraftAttachments: async () => [],
@@ -134,6 +137,11 @@ const shellValue = {
     sessionStatuses: [],
     enabledModes: ['safe', 'ask', 'allow-all'],
     sessionOptions: new Map(),
+    // POO-567 chip badge calls this unconditionally in the AppShell tree —
+    // the fixture must carry it or the host page crashes mid-run
+    // (acceptance POO-564 car2 H1b: onClearActiveViewingSession uncaught
+    // TypeError killed the renderer tree during UEE-14-I18N).
+    onClearActiveViewingSession: noop,
     onCreateSession: async () => sessionsById[SESSION_PROJECT],
     onCreateEditPopoverSession: async () => sessionsById[SESSION_PROJECT],
     onSendMessage: (sessionId: string, message: string, _a?: unknown, _b?: unknown, _c?: unknown, _d?: unknown, _e?: unknown, fileEditSend?: unknown) => {

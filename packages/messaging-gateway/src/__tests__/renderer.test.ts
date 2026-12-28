@@ -12,6 +12,7 @@
  */
 
 import { describe, expect, it, beforeEach } from 'bun:test'
+import { i18n, setupI18n } from '@polo-ai/shared/i18n'
 import { Renderer, type SessionEvent } from '../renderer'
 import {
   DEFAULT_BINDING_CONFIG,
@@ -161,6 +162,24 @@ describe('Renderer — progress mode (default)', () => {
   let renderer: Renderer
   beforeEach(() => {
     renderer = new Renderer()
+  })
+
+  // POO-565 review P2-8 (Plan §6 事件兼容): a NEWER main process may emit
+  // plan_* event types this gateway build does not know (U7/U8 additions).
+  // They must fall through every switch without throwing and without sending
+  // anything to the channel.
+  it('unknown plan_* events are swallowed: no throw, no sends, no state churn', async () => {
+    const adapter = makeAdapter()
+    const binding = makeBinding() // default = progress
+    const unknownEvents = [
+      { type: 'plan_mode_unsupported', sessionId: 'sess-1', reason: 'backend_unsupported' },
+      { type: 'plan_mode_request', sessionId: 'sess-1', request: { requestId: 'r1', reason: 'multi-step change' } },
+      { type: 'plan_mode_request_resolved', sessionId: 'sess-1', requestId: 'r1', action: 'enter' },
+    ]
+    for (const unknown of unknownEvents) {
+      await renderer.handle(unknown as unknown as SessionEvent, binding, adapter)
+    }
+    expect(adapter.calls).toHaveLength(0)
   })
 
   it('happy path: tool run → evolving bubble → final text edit', async () => {
@@ -545,6 +564,9 @@ describe('Renderer — WhatsApp desktop-only approvals', () => {
   })
 
   it('plan_submitted on WhatsApp sends an informational desktop-only message', async () => {
+    // POO-565 U5 (D17): the no-button platforms' notice is the localized
+    // readyNotice (replacing the old hardcoded desktop-app pointer).
+    setupI18n()
     const renderer = new Renderer()
     const adapter = makeAdapter({ inlineButtons: false, messageEditing: false, markdown: 'whatsapp' })
     ;(adapter as any).platform = 'whatsapp'
@@ -566,7 +588,7 @@ describe('Renderer — WhatsApp desktop-only approvals', () => {
 
     const sends = adapter.calls.filter((c) => c.kind === 'sendText')
     expect(sends).toHaveLength(1)
-    expect(sends[0]!.text).toContain('plan is ready')
-    expect(sends[0]!.text).toContain('desktop app')
+    expect(sends[0]!.text).toContain(i18n.t('plan.review.readyNotice'))
+    expect(adapter.calls.some((c) => c.kind === 'sendButtons')).toBe(false)
   })
 })

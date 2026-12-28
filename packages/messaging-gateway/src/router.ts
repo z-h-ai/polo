@@ -155,7 +155,15 @@ export class Router {
           msg.text,
           materialized.fileAttachments,
           materialized.storedAttachments, // storedAttachments (ingest successes)
-          { invocationSource: 'messaging' }, // messaging turns never ask structured questions
+          {
+            invocationSource: 'messaging', // messaging turns never ask structured questions
+            // POO-565 review P1-1: the legacy binding route MUST carry the same
+            // planReviewCapable marker as the gateway's managed-platform path —
+            // without it every routed turn binds review-capable=false and a
+            // Telegram/Lark plan submission degrades to unattended (D17/Q19
+            // regression: the turn keeps running while the approval card hangs).
+            planReviewCapable: msg.platform === 'telegram' || msg.platform === 'lark',
+          },
         )
         // POO-552 (U5/D1): the archive leg starts AFTER the reply path
         // resolved (易错清单 8) and runs detached — never awaited here.

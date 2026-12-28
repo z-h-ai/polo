@@ -6,8 +6,9 @@
 //        real-profile — 真实会话（第 1 次模型调用）：新会话问称呼，回答含「王工」；只发一次、失败不重试；
 //        conversation — 发送方式 Enter/⌘Enter、快捷键页两种显示（USET-17）、六开关与 config.json 对账（USET-06）、
 //                       高级折叠与工具图标表、真实会话 Enter 换行 / ⌘Enter 发送（第 2 次模型调用，USET-05）；
-//        permissions  — 「AI 能自己做什么」默认回显、三档勾选最少 2 个拦截（USET-08）、变更前确认 + Shift+Tab
-//                       循环读数（USET-07）、已记住的授权全部清除（USET-09）；
+//        permissions  — 「AI 能自己做什么」默认回显（两档 radio 卡）、计划模式静态说明行
+//                       （POO-567 裁决 B：可轮换勾选已退役，Shift+Tab 改切计划覆盖）、
+//                       变更前确认 + Shift+Tab 两态往返读数（USET-07）、已记住的授权全部清除（USET-09）；
 //        notifications— 桌面通知/通知声音两开关与 config.json 对账（USET-10）；不支持系统通知 → not_applicable；
 //        appearance   — 分组只有 语言/模式/颜色主题/字体/界面大小（USET-12）、四档界面大小与 uiZoomLevel 对账、
 //                       menuZoomIn/Reset 的自定义百分比（USET-11）；
@@ -170,12 +171,15 @@ export const UI_SIZE_PRESETS: Array<{ key: string; level: number; scale: number 
   { key: 'settings.appearance.uiSizeXlarge', level: 2.224, scale: 1.5 },
 ]
 
-/** 权限三档内部 id → locale 键（PermissionModeDefaultsSection 的 MODE_ORDER）。 */
+/** 基础档位内部 id → locale 键（PermissionModeDefaultsSection 的 MODE_ORDER）。
+ * POO-565/POO-567（裁决 B）：基础档只有两档，'safe'（Explore）已退役；
+ * 计划不再是档位——它是会话的 planMode 覆盖（Shift+Tab 切换）。 */
 export const PERMISSION_MODES: Array<{ id: string; labelKey: string }> = [
-  { id: 'safe', labelKey: 'mode.safe' },
   { id: 'ask', labelKey: 'mode.ask' },
   { id: 'allow-all', labelKey: 'mode.allow-all' },
 ]
+/** 计划覆盖的界面文案键（说明行 + 芯片计划面共用）。 */
+const PLAN_MODE_LABEL_KEY = 'mode.planDisplayName'
 
 // ------------------------------------------------------------------ i18n（从仓库 locale json 读文案）
 
@@ -800,18 +804,22 @@ function radioCheckedForLabel(radios: Array<{ text: string; checked: boolean }>,
   return radios.some((r) => r.text.startsWith(label) && r.checked)
 }
 
-/** 容器内读 role=checkbox 的选项读数（文字 + aria-checked；权限三档勾选）。 */
-async function readCheckboxOptions(main: CdpSession, containerSelector: string): Promise<Array<{ id: string; checked: boolean }>> {
-  return evaluate<Array<{ id: string; checked: boolean }>>(main, `(() => {
+/** 容器内是否还残留 role=checkbox 的可轮换勾选（POO-567 裁决 B：应为 0）。 */
+async function countPermissionCycleCheckboxes(main: CdpSession, containerSelector: string): Promise<number> {
+  return evaluate<number>(main, `(() => {
     const container = document.querySelector(${JSON.stringify(containerSelector)})
-    if (!container) return []
-    return Array.from(container.querySelectorAll('[data-testid^="permission-cycle-"]')).map((wrap) => {
-      const btn = wrap.querySelector('button[role="checkbox"]')
-      return {
-        id: (wrap.getAttribute('data-testid') || '').replace('permission-cycle-', ''),
-        checked: btn ? btn.getAttribute('aria-checked') === 'true' : false,
-      }
-    })
+    if (!container) return -1
+    return container.querySelectorAll('[data-testid^="permission-cycle-"] button[role="checkbox"]').length
+  })()`)
+}
+
+/** 容器内计划模式静态说明行是否可见（POO-567 裁决 B / PUI-04）。 */
+async function planModeNoteVisible(main: CdpSession, containerSelector: string): Promise<boolean> {
+  return evaluate<boolean>(main, `(() => {
+    const container = document.querySelector(${JSON.stringify(containerSelector)})
+    if (!container) return false
+    const note = container.querySelector('[data-testid="permission-plan-mode-note"]')
+    return Boolean(note) && (note.textContent || '').trim().length > 0
   })()`)
 }
 
@@ -1581,89 +1589,58 @@ async function runPermissions(ctx: RunContext): Promise<void> {
     const radios = await readRadioOptions(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="permission-mode-default"]')
     const allowAllLabel = requireKey(ctx.bundle, 'mode.allow-all')
     const defaultOk = radioCheckedForLabel(radios, allowAllLabel)
-    const cycles = await readCheckboxOptions(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="permission-mode-default"]')
-    const cycleIds = cycles.filter((c) => c.checked).map((c) => c.id).sort()
-    const cyclesDefaultOk = JSON.stringify(cycleIds) === JSON.stringify(['allow-all', 'safe'])
+    // POO-567 裁决 B / PUI-04：可轮换勾选退役——勾选数应为 0，且静态计划说明行可见。
+    const cycleCount = await countPermissionCycleCheckboxes(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="permission-mode-default"]')
+    const cyclesRetiredOk = cycleCount === 0
+    const noteVisible = await planModeNoteVisible(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="permission-mode-default"]')
     await shot(ctx, 'page-defaults', 'page')
-    const passed = sectionFirst && defaultOk && cyclesDefaultOk
+    const passed = sectionFirst && defaultOk && cyclesRetiredOk && noteVisible
     return {
       verdict: passed ? 'passed' : 'failed',
-      code: passed ? undefined : !sectionFirst ? 'SECTION_TITLE_MISSING' : !defaultOk ? 'DEFAULT_MODE_NOT_ALLOW_ALL' : 'CYCLE_DEFAULT_MISMATCH',
+      code: passed ? undefined : !sectionFirst ? 'SECTION_TITLE_MISSING' : !defaultOk ? 'DEFAULT_MODE_NOT_ALLOW_ALL' : !cyclesRetiredOk ? 'CYCLE_CHECKBOX_STILL_PRESENT' : 'PLAN_MODE_NOTE_MISSING',
       section_title_expected: sectionTitle,
       radios_observed: radios,
-      cycles_observed: cycles,
-      note: '「AI 能自己做什么」在最上方；默认回显「完全访问」；三档默认勾 计划模式 + 完全访问',
+      cycle_checkbox_count: cycleCount,
+      plan_mode_note_visible: noteVisible,
+      note: '「AI 能自己做什么」在最上方；默认回显「完全访问」；无轮换勾选残留 + 计划模式说明行可见（待真机验证）',
     }
   })
 
-  await runStep(ctx, 'cycle-min-guard', 'USET-08', async () => {
-    const cycles = await readCheckboxOptions(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="permission-mode-default"]')
-    const checked = cycles.filter((c) => c.checked)
-    if (checked.length !== 2) {
-      return { verdict: 'not_run', code: 'PRECONDITION_UNMET', cycles_observed: cycles, note: '默认不是恰好两档，本步前提不成立' }
-    }
-    const target = checked[0]
-    const rect = await evaluate<{ x: number; y: number } | null>(ctx.main, `(() => {
-      const wrap = document.querySelector('[data-testid="settings-tab-surface"] [data-testid="permission-cycle-${target.id}"] button[role="checkbox"]')
-      if (!wrap) return null
-      const r = wrap.getBoundingClientRect()
-      if (r.width <= 0 || r.height <= 0) return null
-      return { x: r.x + r.width / 2, y: r.y + r.height / 2 }
+  await runStep(ctx, 'plan-mode-note', 'USET-08', async () => {
+    // POO-567 裁决 B：最少两档拦截随勾选组一起退役——本步改为钉住替代面：
+    // 计划模式说明行存在，文案是语言包的 planModeRow（开关名 + Shift+Tab 说明）。
+    const container = '[data-testid="settings-tab-surface"] [data-testid="permission-mode-default"]'
+    const noteVisible = await planModeNoteVisible(ctx.main, container)
+    const planRowCopy = requireKey(ctx.bundle, 'settings.workspace.planModeRow')
+    const noteText = await evaluate<string | null>(ctx.main, `(() => {
+      const note = document.querySelector('[data-testid="settings-tab-surface"] [data-testid="permission-plan-mode-note"]')
+      return note ? ((note.textContent) || '').replace(/\\s+/g, ' ').trim() : null
     })()`)
-    if (!rect) return { verdict: 'failed', code: 'CYCLE_CHECKBOX_MISSING' }
-    await clickAt(ctx.main, rect.x, rect.y)
-    await sleep(800)
-    const errorVisible = await waitForVisible(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="permission-mode-min-error"]', 6_000)
-    const errorText = await evaluate<string | null>(ctx.main, `(() => {
-      const el = document.querySelector('[data-testid="settings-tab-surface"] [data-testid="permission-mode-min-error"]')
-      return el ? ((el.textContent) || '').trim() : null
-    })()`)
-    const atLeast2 = requireKey(ctx.bundle, 'settings.permissions.mode.atLeast2')
-    const cyclesAfter = await readCheckboxOptions(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="permission-mode-default"]')
-    const stillTwo = cyclesAfter.filter((c) => c.checked).length === 2
-    await shot(ctx, 'cycle-min-guard', 'min-error')
-    const passed = errorVisible && errorText === atLeast2 && stillTwo
+    await shot(ctx, 'plan-mode-note', 'note')
+    const passed = noteVisible && noteText !== null && noteText.includes(planRowCopy)
     return {
       verdict: passed ? 'passed' : 'failed',
-      code: passed ? undefined : !errorVisible ? 'MIN_ERROR_NOT_SHOWN' : errorText !== atLeast2 ? 'MIN_ERROR_TEXT_MISMATCH' : 'CYCLE_VALUE_CHANGED',
-      error_text_observed: errorText,
-      error_text_expected: atLeast2,
-      cycles_after: cyclesAfter,
-      note: '取消到只剩 1 个被拦住：提示文案对照语言包，勾选值没变（无写入）',
+      code: passed ? undefined : !noteVisible ? 'PLAN_MODE_NOTE_MISSING' : 'PLAN_MODE_NOTE_COPY_MISMATCH',
+      note_text_observed: noteText,
+      note_copy_expected: planRowCopy,
+      note: '计划模式说明行可见且文案对照语言包（旧 USET-08 最少两档拦截已随勾选组退役）（待真机验证）',
     }
   })
 
-  await runStep(ctx, 'set-ask-three-cycles', 'USET-07', async () => {
+  await runStep(ctx, 'set-ask-default', 'USET-07', async () => {
     const askLabel = requireKey(ctx.bundle, 'mode.ask')
     const askClicked = await clickButtonByText(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="permission-mode-default"]', askLabel, { prefix: true })
     if (!askClicked) return { verdict: 'failed', code: 'ASK_RADIO_MISSING' }
     await sleep(1_000)
-    // 勾满三档：把未勾的补上。
-    const cycles = await readCheckboxOptions(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="permission-mode-default"]')
-    for (const cycle of cycles.filter((c) => !c.checked)) {
-      const rect = await evaluate<{ x: number; y: number } | null>(ctx.main, `(() => {
-        const wrap = document.querySelector('[data-testid="settings-tab-surface"] [data-testid="permission-cycle-${cycle.id}"] button[role="checkbox"]')
-        if (!wrap) return null
-        const r = wrap.getBoundingClientRect()
-        if (r.width <= 0 || r.height <= 0) return null
-        return { x: r.x + r.width / 2, y: r.y + r.height / 2 }
-      })()`)
-      if (!rect) return { verdict: 'failed', code: 'CYCLE_CHECKBOX_MISSING' }
-      await clickAt(ctx.main, rect.x, rect.y)
-      await sleep(900)
-    }
-    const cyclesAfter = await readCheckboxOptions(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="permission-mode-default"]')
     const radiosAfter = await readRadioOptions(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="permission-mode-default"]')
-    const allThree = cyclesAfter.filter((c) => c.checked).length === 3
     const askChecked = radioCheckedForLabel(radiosAfter, askLabel)
-    await shot(ctx, 'set-ask-three-cycles', 'configured')
-    const passed = allThree && askChecked
+    await shot(ctx, 'set-ask-default', 'configured')
+    const passed = askChecked
     return {
       verdict: passed ? 'passed' : 'failed',
-      code: passed ? undefined : !askChecked ? 'ASK_NOT_SELECTED' : 'CYCLES_NOT_THREE',
+      code: passed ? undefined : 'ASK_NOT_SELECTED',
       radios_observed: radiosAfter,
-      cycles_observed: cyclesAfter,
-      note: '「变更前确认」为默认 + 三档全勾（USET-07 的设置面准备）',
+      note: '「变更前确认」设为新对话默认（两档 radio 卡，无可轮换勾选）（待真机验证）',
     }
   })
 
@@ -1672,10 +1649,10 @@ async function runPermissions(ctx: RunContext): Promise<void> {
     await runStep(ctx, 'project-badge-ask', 'USET-07', async () => ({
       verdict: 'not_run', code: 'PROJECT_ID_MISSING', note: '未提供 --project-id，模式标识步不跑',
     }))
-    await runStep(ctx, 'shift-tab-cycle', 'USET-07', async () => ({
+    await runStep(ctx, 'shift-tab-plan-toggle', 'USET-07', async () => ({
       verdict: 'not_run', code: 'PROJECT_ID_MISSING', note: '未提供 --project-id，模式标识步不跑',
     }))
-    await runStep(ctx, 'restore-default-two', 'USET-07', async () => ({
+    await runStep(ctx, 'restore-default', 'USET-07', async () => ({
       verdict: 'not_run', code: 'PROJECT_ID_MISSING', note: '未提供 --project-id，新会话恢复步不跑',
     }))
   } else {
@@ -1696,33 +1673,35 @@ async function runPermissions(ctx: RunContext): Promise<void> {
       }
     })
 
-    await runStep(ctx, 'shift-tab-cycle', 'USET-07', async (stepDir) => {
-      // 连按 Shift+Tab 三次，每次读模式标识；三读数应恰好走过三档（顺序 = cyclable 列表序，
-      // set-ask-three-cycles 勾满后列表序为 [计划模式, 变更前确认, 完全访问]，起点「变更前确认」）。
-      const pressThreeTimes = async (): Promise<Array<string | null>> => {
+    await runStep(ctx, 'shift-tab-plan-toggle', 'USET-07', async (stepDir) => {
+      // POO-565 U3 / POO-567：Shift+Tab 不再循环基础档——它是会话计划覆盖的
+      // 两态开关。按两次：第一次徽标落「计划」面，第二次回到起点（起点 = 按键前读数）。
+      const pressTwice = async (): Promise<Array<string | null>> => {
         const readings: Array<string | null> = []
         await clickSelector(ctx.main, SELECTORS.composer, 15_000).catch(() => undefined)
         readings.push(await readModeBadge(ctx.main))
         const shiftTab = { key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 }
-        for (let i = 0; i < 3; i++) {
+        for (let i = 0; i < 2; i++) {
           await pressKey(ctx.main, shiftTab, 8) // Shift（CDP 位 8；1 是 Alt——实测错位会让 Shift+Tab 变 Alt+Tab）
           readings.push(await readModeBadge(ctx.main))
         }
         return readings
       }
-      const labels = PERMISSION_MODES.map((m) => requireKey(ctx.bundle, m.labelKey))
-      const judge = (readings: Array<string | null>): { set_ok: boolean; cycles_back: boolean } => {
-        const visited = readings.slice(1).filter((r): r is string => r !== null)
-        const setOk = visited.length === 3 && labels.every((label) => visited.some((v) => v.startsWith(label)))
-        // 循环性：第 3 次按完回到起点（起点 = readings[0]，不预设是哪一档）。
+      const planLabel = requireKey(ctx.bundle, PLAN_MODE_LABEL_KEY)
+      const judge = (readings: Array<string | null>): { plan_on: boolean; toggles_back: boolean } => {
         const start = readings[0]
-        return { set_ok: setOk, cycles_back: start !== null && readings[3] !== null && readings[3].startsWith(start) }
+        const afterFirst = readings[1]
+        const afterSecond = readings[2]
+        return {
+          plan_on: afterFirst !== null && afterFirst.startsWith(planLabel),
+          toggles_back: start !== null && afterSecond !== null && afterSecond.startsWith(start),
+        }
       }
-      // ① 新建会话现场按三次。
-      const freshReadings = await pressThreeTimes()
+      // ① 新建会话现场按两次。
+      const freshReadings = await pressTwice()
       const freshJudge = judge(freshReadings)
-      await shot(ctx, 'shift-tab-cycle', 'fresh-session')
-      // ② 打开项目里已有真实会话（侧栏第一行）再按三次——两个现场都验机制。
+      await shot(ctx, 'shift-tab-plan-toggle', 'fresh-session')
+      // ② 打开项目里已有真实会话（侧栏第一行）再按两次——两个现场都验机制。
       const rowRect = await evaluate<{ x: number; y: number } | null>(ctx.main, `(() => {
         const rows = document.querySelectorAll('[data-testid="session-row"]')
         for (const row of rows) {
@@ -1733,55 +1712,39 @@ async function runPermissions(ctx: RunContext): Promise<void> {
         return null
       })()`)
       let sessionReadings: Array<string | null> | null = null
-      let sessionJudge: { set_ok: boolean; cycles_back: boolean } | null = null
+      let sessionJudge: { plan_on: boolean; toggles_back: boolean } | null = null
       if (rowRect) {
         await clickAt(ctx.main, rowRect.x, rowRect.y)
         await waitForVisible(ctx.main, SELECTORS.composer, 20_000)
         await sleep(1_200)
-        sessionReadings = await pressThreeTimes()
+        sessionReadings = await pressTwice()
         sessionJudge = judge(sessionReadings)
-        await shot(ctx, 'shift-tab-cycle', 'real-session')
+        await shot(ctx, 'shift-tab-plan-toggle', 'real-session')
       }
-      await shot(ctx, 'shift-tab-cycle', 'after-cycle')
-      const passed = freshJudge.set_ok && freshJudge.cycles_back
-        && sessionJudge !== null && sessionJudge.set_ok && sessionJudge.cycles_back
+      await shot(ctx, 'shift-tab-plan-toggle', 'after-toggle')
+      const passed = freshJudge.plan_on && freshJudge.toggles_back
+        && sessionJudge !== null && sessionJudge.plan_on && sessionJudge.toggles_back
       return {
         verdict: passed ? 'passed' : 'failed',
-        code: passed ? undefined : !freshJudge.set_ok ? 'CYCLE_DID_NOT_VISIT_THREE' : !freshJudge.cycles_back ? 'CYCLE_DID_NOT_RETURN' : 'REAL_SESSION_CYCLE_MISMATCH',
+        code: passed ? undefined : !freshJudge.plan_on ? 'PLAN_FACE_NOT_SHOWN' : !freshJudge.toggles_back ? 'TOGGLE_DID_NOT_RETURN' : 'REAL_SESSION_TOGGLE_MISMATCH',
         fresh_session_readings: freshReadings,
         fresh_session_judge: freshJudge,
         real_session_readings: sessionReadings,
         real_session_judge: sessionJudge,
         real_session_row_found: rowRect !== null,
-        labels_expected: labels,
-        note: '两个现场各按三次 Shift+Tab，每次读数落盘；三档走过且回到起点（起点 = 按键前读数）',
+        plan_label_expected: planLabel,
+        note: '两个现场各按两次 Shift+Tab，每次读数落盘；第一次落「计划」面、第二次回到起点（待真机验证）',
       }
     })
 
-    await runStep(ctx, 'restore-default-two', 'USET-07', async (stepDir) => {
-      // 改回「完全访问」+ 两档 → 再新建会话恢复「完全访问」。
+    await runStep(ctx, 'restore-default', 'USET-07', async (stepDir) => {
+      // 改回「完全访问」→ 再新建会话恢复「完全访问」（无轮换勾选可恢复）。
       await openSettingsPage(ctx, 'permission-grants')
       const allowAllLabel = requireKey(ctx.bundle, 'mode.allow-all')
       const clicked = await clickButtonByText(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="permission-mode-default"]', allowAllLabel, { prefix: true })
       if (!clicked) return { verdict: 'failed', code: 'ALLOW_ALL_RADIO_MISSING' }
       await sleep(1_000)
-      const cycles = await readCheckboxOptions(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="permission-mode-default"]')
-      // 两档默认 = 计划模式 + 完全访问：把「变更前确认」取消勾选（第三档在勾满后是 checked）。
-      const askId = 'ask'
-      const askCycle = cycles.find((c) => c.id === askId)
-      if (askCycle?.checked) {
-        const rect = await evaluate<{ x: number; y: number } | null>(ctx.main, `(() => {
-          const wrap = document.querySelector('[data-testid="settings-tab-surface"] [data-testid="permission-cycle-${askId}"] button[role="checkbox"]')
-          if (!wrap) return null
-          const r = wrap.getBoundingClientRect()
-          if (r.width <= 0 || r.height <= 0) return null
-          return { x: r.x + r.width / 2, y: r.y + r.height / 2 }
-        })()`)
-        if (!rect) return { verdict: 'failed', code: 'CYCLE_CHECKBOX_MISSING' }
-        await clickAt(ctx.main, rect.x, rect.y)
-        await sleep(900)
-      }
-      const cyclesAfter = await readCheckboxOptions(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="permission-mode-default"]')
+      const radiosAfter = await readRadioOptions(ctx.main, '[data-testid="settings-tab-surface"] [data-testid="permission-mode-default"]')
       // 持久化面：工作区设置文件（实例 config/workspaces/my-workspace/config.json 的 defaults）。
       const wsDefaults = await (async () => {
         try {
@@ -1795,23 +1758,20 @@ async function runPermissions(ctx: RunContext): Promise<void> {
       await startNewSession(ctx.main, 30_000)
       const badge = await waitModeBadge(ctx.main)
       const allowAll = requireKey(ctx.bundle, 'mode.allow-all')
-      await shot(ctx, 'restore-default-two', 'badge')
+      await shot(ctx, 'restore-default', 'badge')
       const persistedOk = wsDefaults['permissionMode'] === 'allow-all'
-        && Array.isArray(wsDefaults['cyclablePermissionModes'])
-        && (wsDefaults['cyclablePermissionModes'] as unknown[]).length === 2
       const badgeOk = badge !== null && badge.startsWith(allowAll)
-      const cyclesTwo = cyclesAfter.filter((c) => c.checked).length === 2
-      // 徽标不符也如实判 failed：工作区默认已持久化为「完全访问」+ 两档（文件证据落盘），
-      // 但「新建会话」落到的是不可见的空草稿对话（侧栏无行），它带着本段 shift-tab 步循环出的
-      // 旧模式——对用户而言点「新建会话」看到的是旧档，不符合卡片「新会话恢复完全访问」。
-      const passed = persistedOk && cyclesTwo && badgeOk
+      // 徽标不符也如实判 failed：工作区默认已持久化为「完全访问」（文件证据落盘），
+      // 但「新建会话」落到的是不可见的空草稿对话（侧栏无行），它带着本段 shift-tab 步切出的
+      // 旧状态——对用户而言点「新建会话」看到的是旧档，不符合卡片「新会话恢复完全访问」。
+      const passed = persistedOk && badgeOk
       return {
         verdict: passed ? 'passed' : 'failed',
-        code: passed ? undefined : !badgeOk ? 'NEW_SESSION_NOT_ALLOW_ALL' : !persistedOk ? 'PERSISTED_DEFAULT_MISMATCH' : 'CYCLES_NOT_TWO',
+        code: passed ? undefined : !badgeOk ? 'NEW_SESSION_NOT_ALLOW_ALL' : 'PERSISTED_DEFAULT_MISMATCH',
         badge_observed: badge,
-        cycles_observed: cyclesAfter,
+        radios_observed: radiosAfter,
         workspace_defaults_file: wsDefaults,
-        note: '改回「完全访问」+ 两档后新建会话：持久化正确（文件证据），但徽标落在不可见空草稿的旧模式上——详见报告产品缺陷条目',
+        note: '改回「完全访问」后新建会话：持久化正确（文件证据），但徽标落在不可见空草稿的旧模式上——详见报告产品缺陷条目（待真机验证）',
       }
     })
   }

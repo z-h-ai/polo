@@ -832,6 +832,9 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
     'rename',
     'setSessionStatus',
     'setPermissionMode',
+    'setPlanMode',
+    'resolvePlanReview',
+    'resolvePlanModeRequest',
     'setThinkingLevel',
     'updateWorkingDirectory',
     'setSources',
@@ -976,6 +979,35 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
         }
       case 'setPermissionMode':
         return sessionManager.setSessionPermissionMode(sessionId, command.mode)
+      case 'setPlanMode':
+        // POO-565: the SHIFT+TAB plan-overlay toggle.
+        return sessionManager.setSessionPlanMode(sessionId, command.value)
+      case 'resolvePlanReview':
+        // POO-565 U4: accept / revise / discard — the single transition owner
+        // (plan-review.ts via SessionManager.resolvePlanReview). An empty or
+        // missing revise feedback is rejected BEFORE any state changes: the
+        // revise exit already marks the old plan superseded and starts a turn,
+        // and an empty instruction turn after that would be a half-completed
+        // transition with no user-visible content.
+        if (command.action === 'revise' && !(typeof command.feedback === 'string' && command.feedback.trim())) {
+          throw new Error('Revise feedback must be a non-empty string')
+        }
+        return sessionManager.resolvePlanReview(
+          sessionId,
+          command.action === 'revise'
+            ? { action: 'revise', planPath: command.planPath, feedback: typeof command.feedback === 'string' ? command.feedback : '' }
+            : { action: command.action, planPath: command.planPath },
+        )
+      case 'resolvePlanModeRequest':
+        // POO-565 U8 (Q22): the capsule click — window-open settles in place,
+        // window-closed (restart recovery) starts the continuation turn.
+        // Review P2-6: the action is validated, not defaulted — an unknown
+        // action must be REJECTED, never silently treated as 'execute'
+        // (which would start a bare-execution turn from garbage input).
+        if (command.action !== 'enter' && command.action !== 'execute') {
+          throw new Error(`Invalid plan mode request action: ${String(command.action)}. Valid values: enter, execute`)
+        }
+        return sessionManager.resolvePlanModeRequest(sessionId, command.requestId, command.action)
       case 'setThinkingLevel':
         // Validate thinking level before passing to session manager
         if (!isValidThinkingLevel(command.level)) {

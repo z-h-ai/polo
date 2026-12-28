@@ -14,7 +14,6 @@
 import * as React from 'react'
 import { useState, useEffect, useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
-import { motion, AnimatePresence } from 'motion/react'
 import { PanelHeader } from '@/components/app-shell/PanelHeader'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { HeaderMenu } from '@/components/ui/HeaderMenu'
@@ -32,7 +31,8 @@ import type {
 } from '../../../shared/types'
 import { useDirectoryPicker } from '@/hooks/useDirectoryPicker'
 import { ServerDirectoryBrowser } from '@/components/ServerDirectoryBrowser'
-import { PERMISSION_MODE_CONFIG, DEFAULT_PERMISSION_MODE, DEFAULT_CYCLABLE_PERMISSION_MODES } from '@polo-ai/shared/agent/mode-types'
+import { PERMISSION_MODE_CONFIG, DEFAULT_PERMISSION_MODE } from '@polo-ai/shared/agent/mode-types'
+import { ListTodo } from 'lucide-react'
 import type { DetailsPageMeta } from '@/lib/navigation-registry'
 import { SourceAvatar } from '@/components/ui/source-avatar'
 import {
@@ -101,8 +101,6 @@ export default function WorkspaceSettingsPage() {
 
   // Mode cycling state
   // POO-363 规则 01: pre-settings state mirrors the shared two-mode default.
-  const [enabledModes, setEnabledModes] = useState<PermissionMode[]>([...DEFAULT_CYCLABLE_PERMISSION_MODES])
-  const [modeCyclingError, setModeCyclingError] = useState<string | null>(null)
 
   // Load workspace settings when active workspace changes
   useEffect(() => {
@@ -121,10 +119,9 @@ export default function WorkspaceSettingsPage() {
           setPermissionMode(settings.permissionMode || DEFAULT_PERMISSION_MODE)
           setWorkingDirectory(settings.workingDirectory || '')
           setLocalMcpEnabled(settings.localMcpEnabled ?? true)
-          // Load cyclable permission modes from workspace settings
-          if (settings.cyclablePermissionModes && settings.cyclablePermissionModes.length >= 2) {
-            setEnabledModes(settings.cyclablePermissionModes)
-          }
+          // POO-567: the cyclable-modes selector is retired (裁决 B) — the
+          // stored list stays for config compatibility but no longer feeds
+          // this page's UI.
 
           // Load default source slugs
           const savedSlugs = settings.enabledSourceSlugs ?? []
@@ -348,37 +345,6 @@ export default function WorkspaceSettingsPage() {
     [enabledSourceSlugs, updateWorkspaceSetting]
   )
 
-  const handleModeToggle = useCallback(
-    async (mode: PermissionMode, checked: boolean) => {
-      if (!window.electronAPI) return
-
-      // Calculate what the new modes would be
-      const newModes = checked
-        ? [...enabledModes, mode]
-        : enabledModes.filter((m) => m !== mode)
-
-      // Validate: at least 2 modes required
-      if (newModes.length < 2) {
-        setModeCyclingError(t('settings.workspace.atLeast2Modes'))
-        // Auto-dismiss after 2 seconds
-        setTimeout(() => {
-          setModeCyclingError(null)
-        }, 2000)
-        return
-      }
-
-      // Update state and persist
-      setEnabledModes(newModes)
-      setModeCyclingError(null)
-      try {
-        await updateWorkspaceSetting('cyclablePermissionModes', newModes)
-      } catch (error) {
-        console.error('Failed to save mode cycling settings:', error)
-      }
-    },
-    [enabledModes, updateWorkspaceSetting, t]
-  )
-
   // Journey #7: deleting creator-skill backups asks via the shared confirm
   // dialog; the delete itself runs as the dialog's onConfirm so a failure
   // keeps the dialog open (backup intact) with the error inline for a
@@ -535,8 +501,10 @@ export default function WorkspaceSettingsPage() {
                   description={t("settings.workspace.defaultModeDesc")}
                   value={permissionMode}
                   onValueChange={(v) => handlePermissionModeChange(v as PermissionMode)}
+                  // POO-565/POO-567 (PUI-04): the retired 'safe' (Explore)
+                  // read-only mode is gone — two base modes; the plan switch
+                  // is explained in the section below.
                   options={[
-                    { value: 'safe', label: t("mode.explore"), description: t("mode.exploreDesc") },
                     { value: 'ask', label: t("mode.ask"), description: t("mode.askDesc") },
                     { value: 'allow-all', label: t("mode.execute"), description: t("mode.executeDesc") },
                   ]}
@@ -544,43 +512,22 @@ export default function WorkspaceSettingsPage() {
               </SettingsCard>
             </SettingsSection>
 
-            {/* Mode Cycling */}
+            {/* POO-567 (裁决 B / PUI-04): the「可轮换档位」toggles are GONE —
+                Shift+Tab toggles the session plan overlay now (POO-565 U3),
+                so there is no base-mode rotation left to configure. The
+                static plan-switch explanation takes the slot. */}
             <SettingsSection
-              title={t("settings.workspace.modeCycling")}
-              description={t("settings.workspace.modeCyclingDesc")}
+              title={t("settings.workspace.planModeRow")}
+              description={t("settings.workspace.planModeRowDesc")}
             >
               <SettingsCard>
-                {(['safe', 'ask', 'allow-all'] as const).map((m) => {
-                  const modeTranslations: Record<string, { label: string; desc: string }> = {
-                    'safe': { label: t("mode.explore"), desc: t("mode.exploreFullDesc") },
-                    'ask': { label: t("mode.askToEdit"), desc: t("mode.askFullDesc") },
-                    'allow-all': { label: t("mode.execute"), desc: t("mode.executeFullDesc") },
-                  }
-                  const isEnabled = enabledModes.includes(m)
-                  return (
-                    <SettingsToggle
-                      key={m}
-                      label={modeTranslations[m].label}
-                      description={modeTranslations[m].desc}
-                      checked={isEnabled}
-                      onCheckedChange={(checked) => handleModeToggle(m, checked)}
-                    />
-                  )
-                })}
+                <div className="flex items-start gap-3 px-1 py-1">
+                  <ListTodo className="mt-0.5 size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+                  <div className="min-w-0 text-sm text-muted-foreground">
+                    {t("mode.planDisplayName")} · Shift+Tab
+                  </div>
+                </div>
               </SettingsCard>
-              <AnimatePresence>
-                {modeCyclingError && (
-                  <motion.p
-                    initial={{ opacity: 0, height: 0 }}
-                    animate={{ opacity: 1, height: 'auto' }}
-                    exit={{ opacity: 0, height: 0 }}
-                    transition={{ duration: 0.2, ease: [0.4, 0, 0.2, 1] }}
-                    className="text-xs text-destructive mt-1 overflow-hidden"
-                  >
-                    {modeCyclingError}
-                  </motion.p>
-                )}
-              </AnimatePresence>
             </SettingsSection>
 
             {/* Default Sources */}

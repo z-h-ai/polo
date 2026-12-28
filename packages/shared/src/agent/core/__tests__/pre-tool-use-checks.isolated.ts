@@ -12,7 +12,7 @@ import { homedir } from 'node:os';
 // ============================================================
 
 let mockShouldAllowToolInMode = mock(
-  (_toolName: string, _input: Record<string, unknown>, _mode: string, _opts?: any) =>
+  (_toolName: string, _input: Record<string, unknown>, _mode: unknown, _opts?: any) =>
     ({ allowed: true, reason: '' })
 );
 
@@ -24,7 +24,8 @@ let mockIsReadOnlyBashCommandWithConfig = mock(
   (_command: string, _config: any) => false
 );
 
-let mockEffectivePermissionMode: 'safe' | 'ask' | 'allow-all' = 'safe';
+let mockEffectivePermissionMode: 'ask' | 'allow-all' = 'ask';
+let mockPlanMode = false;
 
 // Paths resolve from THIS file's location (core/__tests__/)
 mock.module('../../mode-manager.ts', () => ({
@@ -33,10 +34,13 @@ mock.module('../../mode-manager.ts', () => ({
   isReadOnlyBashCommandWithConfig: (a: any, b: any) => mockIsReadOnlyBashCommandWithConfig(a, b),
   getPermissionModeDiagnostics: () => ({
     permissionMode: mockEffectivePermissionMode,
+    planMode: mockPlanMode,
     modeVersion: 7,
     lastChangedAt: '2026-02-28T18:00:00.000Z',
     lastChangedBy: 'user',
   }),
+  // POO-565: the pure classification probe the MCP mutation classifier uses.
+  READ_ONLY_PROBE: { permissionMode: 'ask', planMode: true },
 }));
 
 // Mock permissionsConfigCache for read-only bash pattern checks
@@ -220,7 +224,8 @@ function createInput(overrides?: Partial<PreToolUseInput>): PreToolUseInput {
 
 describe('runPreToolUseChecks', () => {
   beforeEach(() => {
-    mockEffectivePermissionMode = 'safe';
+    mockEffectivePermissionMode = 'allow-all';
+    mockPlanMode = false;
     mockShouldAllowToolInMode.mockReset();
     mockShouldAllowToolInMode.mockImplementation(() => ({ allowed: true, reason: '' }));
     mockIsApiEndpointAllowed.mockReset();
@@ -243,6 +248,7 @@ describe('runPreToolUseChecks', () => {
 
   describe('step 1: permission mode check', () => {
     it('blocks when shouldAllowToolInMode returns not allowed', () => {
+      mockEffectivePermissionMode = 'ask';
       mockShouldAllowToolInMode.mockImplementation(() => ({
         allowed: false,
         reason: 'Bash is not allowed in Explore mode',
@@ -251,13 +257,13 @@ describe('runPreToolUseChecks', () => {
       const result = runPreToolUseChecks(createInput({
         toolName: 'Bash',
         input: { command: 'rm -rf /' },
-        permissionMode: 'safe',
+        permissionMode: 'ask',
       }));
 
       expect(result.type).toBe('block');
       if (result.type === 'block') {
         expect(result.reason).toContain('Bash is not allowed in Explore mode');
-        expect(result.reason).toContain('Effective mode: Explore');
+        expect(result.reason).toContain('Effective mode: Ask to Edit');
         expect(result.reason).toContain('Last mode change: user at 2026-02-28T18:00:00.000Z (modeVersion=7)');
       }
     });
@@ -275,7 +281,7 @@ describe('runPreToolUseChecks', () => {
       runPreToolUseChecks(createInput({
         toolName: 'Bash',
         input: { command: 'ls' },
-        permissionMode: 'safe',
+        permissionMode: 'ask',
         plansFolderPath: '/test/plans',
         dataFolderPath: '/test/data',
         workspaceRootPath: '/test/workspace',
@@ -285,7 +291,7 @@ describe('runPreToolUseChecks', () => {
       expect(mockShouldAllowToolInMode).toHaveBeenCalledWith(
         'Bash',
         { command: 'ls' },
-        'safe',
+        { permissionMode: 'allow-all', planMode: false },
         {
           plansFolderPath: '/test/plans',
           dataFolderPath: '/test/data',
@@ -298,17 +304,18 @@ describe('runPreToolUseChecks', () => {
     });
 
     it('uses effective mode from mode-manager diagnostics when incoming mode is stale', () => {
+      mockEffectivePermissionMode = 'ask';
       runPreToolUseChecks(createInput({
         toolName: 'Bash',
         input: { command: 'ls' },
         permissionMode: 'allow-all', // stale incoming value
       }));
 
-      // Mocked diagnostics returns permissionMode='safe', which must be authoritative.
+      // Mocked diagnostics returns permissionMode='ask', which must be authoritative.
       expect(mockShouldAllowToolInMode).toHaveBeenCalledWith(
         'Bash',
         { command: 'ls' },
-        'safe',
+        { permissionMode: 'ask', planMode: false },
         expect.any(Object)
       );
     });
@@ -823,7 +830,7 @@ describe('runPreToolUseChecks', () => {
       const result = runPreToolUseChecks(createInput({
         toolName: 'Bash',
         input: { command: 'rm -rf /' },
-        permissionMode: 'safe',
+        permissionMode: 'ask',
       }));
 
       expect(result.type).toBe('block');
@@ -865,6 +872,7 @@ describe('runPreToolUseChecks', () => {
   describe('pipeline ordering', () => {
     it('permission check runs before source blocking', () => {
       // If tool is blocked by mode, source blocking should not run
+      mockEffectivePermissionMode = 'ask';
       mockShouldAllowToolInMode.mockImplementation(() => ({
         allowed: false,
         reason: 'Not allowed',
@@ -875,13 +883,13 @@ describe('runPreToolUseChecks', () => {
         input: {},
         activeSourceSlugs: [],
         allSourceSlugs: ['linear'],
-        permissionMode: 'safe',
+        permissionMode: 'ask',
       }));
 
       expect(result.type).toBe('block');
       if (result.type === 'block') {
         expect(result.reason).toContain('Not allowed');
-        expect(result.reason).toContain('Effective mode: Explore');
+        expect(result.reason).toContain('Effective mode: Ask to Edit');
       }
     });
 
@@ -949,6 +957,7 @@ describe('runPreToolUseChecks', () => {
 
   describe('debug callback', () => {
     it('calls onDebug when tool is blocked by mode', () => {
+      mockEffectivePermissionMode = 'ask';
       const debugMessages: string[] = [];
       mockShouldAllowToolInMode.mockImplementation(() => ({
         allowed: false,
@@ -958,12 +967,12 @@ describe('runPreToolUseChecks', () => {
       runPreToolUseChecks(createInput({
         toolName: 'Bash',
         input: { command: 'rm -rf /' },
-        permissionMode: 'safe',
+        permissionMode: 'ask',
         onDebug: (msg) => debugMessages.push(msg),
       }));
 
       expect(debugMessages.length).toBeGreaterThan(0);
-      expect(debugMessages[0]).toContain('safe');
+      expect(debugMessages[0]).toContain('ask');
       expect(debugMessages[0]).toContain('Bash');
     });
 
@@ -994,6 +1003,7 @@ describe('runPreToolUseChecks', () => {
 describe('POO-425 local access guard (step 1.5)', () => {
   beforeEach(() => {
     mockEffectivePermissionMode = 'allow-all';
+    mockPlanMode = false;
     mockShouldAllowToolInMode.mockReset();
     mockShouldAllowToolInMode.mockImplementation(() => ({ allowed: true, reason: '' }));
     mockIsReadOnlyBashCommandWithConfig.mockReset();
@@ -1050,12 +1060,15 @@ describe('POO-425 local access guard (step 1.5)', () => {
     expect(debugMessages.some(m => m.includes('Local access guard: confirming'))).toBe(false);
   });
 
-  it('safe + attended: Bash ls of a personal folder is allowed without a card', () => {
-    mockEffectivePermissionMode = 'safe';
+  it('plan overlay + attended: Bash ls of a personal folder is allowed without a card', () => {
+    // POO-565: the old 'safe' read-only flow is the plan overlay — read-only
+    // commands pass silently, no ask-mode change card.
+    mockEffectivePermissionMode = 'ask';
+    mockPlanMode = true;
     const result = runPreToolUseChecks(createInput({
       toolName: 'Bash',
       input: { command: 'ls ~/Downloads' },
-      permissionMode: 'safe',
+      permissionMode: 'ask',
       localAccess: scopeContext(),
     }));
 
@@ -1086,16 +1099,20 @@ describe('POO-425 local access guard (step 1.5)', () => {
     }));
     expect(allowAll.type).toBe('allow');
 
-    mockEffectivePermissionMode = 'safe';
-    const safe = runPreToolUseChecks(createInput({
+    // POO-565 review P2-7: the original 'safe'-mode half of this case — the
+    // plan overlay (ask + plan ON) restores that read-only coverage: read-only
+    // Glob still flows through without a card.
+    mockEffectivePermissionMode = 'ask';
+    mockPlanMode = true;
+    const planOn = runPreToolUseChecks(createInput({
       toolName: 'Glob',
       input: { pattern: '*', path: '/Volumes/Backup' },
-      permissionMode: 'safe',
+      permissionMode: 'ask',
       localAccess: scopeContext(),
     }));
     // Deterministic: the absolute volume path needs no ~ expansion, so the
     // call falls through to the plain allow result.
-    expect(safe.type).toBe('allow');
+    expect(planOn.type).toBe('allow');
   });
 
   it('no localAccess input: the catastrophic check still runs (L3), the scope guard does not', () => {
@@ -1542,7 +1559,7 @@ describe('POO-425 local access guard (step 1.5)', () => {
   });
 
   it('plan mode: rm -rf ~/Downloads is intercepted by the MODE check before the catastrophic card', () => {
-    mockEffectivePermissionMode = 'safe';
+    mockEffectivePermissionMode = 'ask';
     mockShouldAllowToolInMode.mockImplementation((toolName, input, mode) => ({
       allowed: false,
       reason: `${String(toolName)} is not in the read-only allowlist (${String(mode)})`,
@@ -1551,7 +1568,7 @@ describe('POO-425 local access guard (step 1.5)', () => {
     const result = runPreToolUseChecks(createInput({
       toolName: 'Bash',
       input: { command: 'rm -rf ~/Downloads' },
-      permissionMode: 'safe',
+      permissionMode: 'ask',
       localAccess: scopeContext(),
     }));
 
@@ -1580,7 +1597,7 @@ describe('POO-425 local access guard (step 1.5)', () => {
     const bitFalse = runPreToolUseChecks(createInput({
       toolName: 'Read',
       input: { file_path: '~/Documents/a.md' },
-      permissionMode: 'safe',
+      permissionMode: 'ask',
       localAccess: scopeContext({ allowAskingUser: false }),
     }));
     expect(bitFalse.type).toBe('prompt');
@@ -1620,7 +1637,7 @@ describe('POO-425 local access guard (step 1.5)', () => {
     const catastrophic = runPreToolUseChecks(createInput({
       toolName: 'Bash',
       input: { command: 'rm -rf ~' },
-      permissionMode: 'safe',
+      permissionMode: 'ask',
       localAccess: scopeContext({ allowAskingUser: false }),
     }));
     expect(catastrophic.type).toBe('prompt');
@@ -1706,8 +1723,10 @@ describe('POO-425 local access guard (step 1.5)', () => {
     // The MCP mutation probe must classify the tool as a mutation (blocked in
     // safe mode) or the pipeline never reaches the prompt at all.
     mockShouldAllowToolInMode.mockImplementation(
-      (_tool: string, _input: Record<string, unknown>, mode: string) =>
-        mode === 'safe' ? { allowed: false, reason: 'mutation' } : { allowed: true, reason: '' }
+      (_tool: string, _input: Record<string, unknown>, gate: unknown) =>
+        (gate as { planMode?: boolean } | undefined)?.planMode === true
+          ? { allowed: false, reason: 'mutation' }
+          : { allowed: true, reason: '' }
     );
     const result = runPreToolUseChecks(createInput({
       toolName: 'mcp__linear__createIssue',
@@ -1915,8 +1934,10 @@ describe('shouldPromptInAskMode', () => {
   describe('MCP mutations', () => {
     it('prompts for MCP mutations (blocked in safe mode)', () => {
       mockShouldAllowToolInMode.mockImplementation(
-        (_tool: string, _input: Record<string, unknown>, mode: string) =>
-          mode === 'safe' ? { allowed: false, reason: 'mutation' } : { allowed: true, reason: '' }
+        (_tool: string, _input: Record<string, unknown>, gate: unknown) =>
+          (gate as { planMode?: boolean } | undefined)?.planMode === true
+            ? { allowed: false, reason: 'mutation' }
+            : { allowed: true, reason: '' }
       );
 
       const result = shouldPromptInAskMode('mcp__linear__createIssue', { title: 'Bug' }, pm, {
@@ -1942,8 +1963,10 @@ describe('shouldPromptInAskMode', () => {
 
     it('auto-allows whitelisted MCP mutations', () => {
       mockShouldAllowToolInMode.mockImplementation(
-        (_tool: string, _input: Record<string, unknown>, mode: string) =>
-          mode === 'safe' ? { allowed: false, reason: 'mutation' } : { allowed: true, reason: '' }
+        (_tool: string, _input: Record<string, unknown>, gate: unknown) =>
+          (gate as { planMode?: boolean } | undefined)?.planMode === true
+            ? { allowed: false, reason: 'mutation' }
+            : { allowed: true, reason: '' }
       );
 
       pm = createMockPermissionManager({
@@ -2158,8 +2181,10 @@ describe('shouldPromptInAskMode', () => {
 
     it('mcp_mutation card offers the tool-level grant', () => {
       mockShouldAllowToolInMode.mockImplementation(
-        (_tool: string, _input: Record<string, unknown>, mode: string) =>
-          mode === 'safe' ? { allowed: false, reason: 'mutation' } : { allowed: true, reason: '' }
+        (_tool: string, _input: Record<string, unknown>, gate: unknown) =>
+          (gate as { planMode?: boolean } | undefined)?.planMode === true
+            ? { allowed: false, reason: 'mutation' }
+            : { allowed: true, reason: '' }
       );
       const result = shouldPromptInAskMode('mcp__linear__createIssue', { title: 'Bug' }, pm, {
         workspaceRootPath: '/test',
@@ -2235,8 +2260,10 @@ describe('shouldPromptInAskMode', () => {
         scopeKey: scopeKeyOf(scope), kind: 'mcp_tool', pattern: 'mcp__linear__createIssue', label: 'linear/createIssue',
       });
       mockShouldAllowToolInMode.mockImplementation(
-        (_tool: string, _input: Record<string, unknown>, mode: string) =>
-          mode === 'safe' ? { allowed: false, reason: 'mutation' } : { allowed: true, reason: '' }
+        (_tool: string, _input: Record<string, unknown>, gate: unknown) =>
+          (gate as { planMode?: boolean } | undefined)?.planMode === true
+            ? { allowed: false, reason: 'mutation' }
+            : { allowed: true, reason: '' }
       );
       const result = shouldPromptInAskMode(
         'mcp__linear__createIssue', { title: 'Bug' }, pm,

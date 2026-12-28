@@ -202,7 +202,8 @@ export function ProjectFileTabContent({ tab, sessionId, workspaceId, embedded }:
   // session's plan mode; any failure keeps the verdicts unset — the notice
   // simply never fires (degrade open, UEE-34 discipline).
   const sessionMetaMap = useAtomValue(sessionMetaMapAtom)
-  const planMode = sessionId ? sessionMetaMap.get(sessionId)?.permissionMode === 'safe' : false
+  // POO-565: the read-only gate is the session plan overlay (no longer the 'safe' mode).
+  const planMode = sessionId ? sessionMetaMap.get(sessionId)?.planMode === true : false
   const [assetVerdict, setAssetVerdict] = useState<{ status?: string; trashedAt?: string | null } | null>(null)
   const [policyVerdict, setPolicyVerdict] = useState<{ role?: 'owner' | 'manager' | 'member'; canShare?: boolean } | null>(null)
   const scopeKey = file && workspaceId && file.productSpaceId && file.projectId

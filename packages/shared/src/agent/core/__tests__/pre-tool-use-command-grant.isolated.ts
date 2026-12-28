@@ -19,10 +19,15 @@ let mockEffectivePermissionMode: 'safe' | 'ask' | 'allow-all' = 'ask';
 
 mock.module('../../mode-manager.ts', () => ({
   // Mutations (MCP write tools) are detected by the pipeline by re-running
-  // the check in 'safe' mode — mirror that: everything allows in ask /
-  // allow-all, nothing allows in safe.
-  shouldAllowToolInMode: (_toolName: string, _input: Record<string, unknown>, mode: string, _opts?: unknown) =>
-    mode === 'safe' ? { allowed: false, reason: 'mutation under safe mode' } : { allowed: true, reason: '' },
+  // the check against a read-only gate — POO-565 passes the READ_ONLY_PROBE
+  // object (planMode true) instead of the legacy 'safe' string. Mirror that:
+  // everything allows under ask / allow-all, nothing allows under the
+  // read-only gate.
+  shouldAllowToolInMode: (_toolName: string, _input: Record<string, unknown>, mode: string | { permissionMode?: string; planMode?: boolean }, _opts?: unknown) => {
+    const gate = typeof mode === 'string' ? { permissionMode: mode, planMode: false } : mode
+    const readOnly = gate.planMode === true || gate.permissionMode === 'safe'
+    return readOnly ? { allowed: false, reason: 'mutation under read-only gate' } : { allowed: true, reason: '' }
+  },
   isApiEndpointAllowed: () => false,
   isReadOnlyBashCommandWithConfig: () => false,
   getBashRejectionReason: () => null,
@@ -32,6 +37,7 @@ mock.module('../../mode-manager.ts', () => ({
   cyclePermissionMode: () => mockEffectivePermissionMode,
   getPermissionModeDiagnostics: () => ({
     permissionMode: mockEffectivePermissionMode,
+    planMode: false,
     modeVersion: 7,
     lastChangedAt: '2026-12-18T09:00:00.000Z',
     lastChangedBy: 'user',

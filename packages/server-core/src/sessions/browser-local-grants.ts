@@ -12,7 +12,7 @@
  * survives per-turn agent rebuilds, cleared with the session, never persisted.
  */
 
-import { getPermissionMode, type PermissionMode } from '@polo-ai/shared/agent/mode-manager'
+import { getPermissionMode, getPlanMode, type PermissionMode } from '@polo-ai/shared/agent/mode-manager'
 import type { BrowserActionSettleReason } from '@polo-ai/shared/agent/browser-action-authorization'
 import type { WebsiteGrantCategory } from '@polo-ai/shared/agent/core/remembered-grants'
 import type { RememberedGrantsStore } from '@polo-ai/shared/agent/core/remembered-grants-store'
@@ -251,6 +251,26 @@ export function resolveBrowserPermissionMode(
   if (managedMode !== undefined) return managedMode
   try {
     return readStoredMode(sessionId)
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * POO-565: the session plan-mode overlay, resolved fresh for every browser
+ * action — the managed in-memory mirror first, the shared mode store as the
+ * fallback. A missing mirror with a failing/absent store resolves to
+ * `undefined`, which the authorization layer treats as "overlay off" (legacy
+ * hosts unchanged; the overlay never loosens anything, only tightens).
+ */
+export function resolveBrowserPlanMode(
+  managedPlanMode: boolean | undefined,
+  sessionId: string,
+  readStoredPlanMode: (sessionId: string) => boolean = getPlanMode,
+): boolean | undefined {
+  if (managedPlanMode !== undefined) return managedPlanMode
+  try {
+    return readStoredPlanMode(sessionId)
   } catch {
     return undefined
   }

@@ -1586,16 +1586,11 @@ function AppShellContent({
 
   useAction('chat.cyclePermissionMode', () => {
     if (cyclePermissionTargetSessionId) {
+      // POO-565 (D5): SHIFT+TAB toggles the session-level plan overlay; the
+      // base permission mode is untouched (two states: 计划关 ↔ 计划开).
       const currentOptions = contextValue.sessionOptions.get(cyclePermissionTargetSessionId)
-      const currentMode = currentOptions?.permissionMode ?? DEFAULT_PERMISSION_MODE
-      // Cycle through enabled permission modes (POO-363 规则 01: fallback is
-      // the shared two-mode default cycle)
-      const modes = enabledModes.length >= 2 ? enabledModes : DEFAULT_CYCLABLE_PERMISSION_MODES
-      const currentIndex = modes.indexOf(currentMode)
-      // If current mode not in enabled list, jump to first enabled mode
-      const nextIndex = currentIndex === -1 ? 0 : (currentIndex + 1) % modes.length
-      const nextMode = modes[nextIndex]
-      contextValue.onSessionOptionsChange(cyclePermissionTargetSessionId, { permissionMode: nextMode })
+      const current = currentOptions?.planMode === true
+      contextValue.onSessionOptionsChange(cyclePermissionTargetSessionId, { planMode: !current })
     }
   }, { enabled: () => Boolean(cyclePermissionTargetSessionId) })
 

@@ -324,11 +324,12 @@ mock.module('@/context/AppShellContext', () => ({
     setOption: noop,
     setOptions: noop,
     setPermissionMode: noop,
-    isSafeModeActive: () => false,
+    isPlanModeActive: () => false,
   }),
   usePendingPermission: () => undefined,
   usePendingCredential: () => undefined,
   usePendingQuestion: () => undefined,
+  usePendingPlanModeRequest: () => undefined,
 }))
 
 // POO-269 UI-2b review: the pm member-line read counter — the personal

@@ -46,8 +46,11 @@ import {
   isReadOnlyBashCommandWithConfig,
   getPermissionModeDiagnostics,
   PERMISSION_MODE_CONFIG,
+  READ_ONLY_PROBE,
+  type PermissionGate,
   type PermissionMode,
 } from '../mode-manager.ts';
+import { isReadOnlyEnforced } from '../mode-types.ts';
 import { permissionsConfigCache, type PermissionsContext } from '../permissions-config.ts';
 import type { PrerequisiteCheckResult } from './prerequisite-manager.ts';
 import { rewriteBashWithRtk } from './rtk-rewrite.ts';
@@ -1421,10 +1424,17 @@ export function runPreToolUseChecks(ctx: PreToolUseInput): PreToolUseCheckResult
   // ============================================================
   // 1. PERMISSION MODE CHECK
   // ============================================================
+  // POO-565: the gate is the full runtime state — base mode + plan overlay —
+  // read from the modeManager session state (diagnostics), never from the
+  // stale incoming `permissionMode` argument.
+  const effectiveGate: PermissionGate = {
+    permissionMode: effectivePermissionMode,
+    planMode: diagnostics.planMode,
+  };
   const modeResult = shouldAllowToolInMode(
     toolName,
     input,
-    effectivePermissionMode,
+    effectiveGate,
     { plansFolderPath, dataFolderPath, permissionsContext }
   );
 
@@ -1599,7 +1609,11 @@ export function runPreToolUseChecks(ctx: PreToolUseInput): PreToolUseCheckResult
   // ============================================================
   // 6. ASK MODE PROMPT DECISION
   // ============================================================
-  if (effectivePermissionMode === 'ask') {
+  // POO-565: the ask-mode confirm card applies to the 'ask' BASE mode only.
+  // While the plan overlay is on, step 1 already rejected every write and the
+  // read-only allowlist passed everything else silently — plan mode never
+  // pops a change card.
+  if (effectivePermissionMode === 'ask' && !isReadOnlyEnforced(effectiveGate)) {
     // POO-425 (rules 05/06): attended sessions with a grant scope consult the
     // project-level remembered grants before the ordinary card fires; an
     // unattended session or a scope-less workspace reads none.
@@ -2001,9 +2015,12 @@ function shouldPromptBaseInAskMode(
 
   // --- MCP mutations ---
   if (toolName.startsWith('mcp__')) {
-    // Check if it would be blocked in safe mode (= it's a mutation)
+    // Check if it would be blocked under read-only enforcement (= it's a mutation).
+    // POO-565: this is a PURE classification probe (constant gate), never live
+    // session state — the ask-mode confirm flow must keep popping its card for
+    // MCP writes even when the session's base mode is 'ask'.
     const safeModeResult = shouldAllowToolInMode(
-      toolName, input, 'safe', { plansFolderPath }
+      toolName, input, READ_ONLY_PROBE, { plansFolderPath }
     );
     if (!safeModeResult.allowed) {
       // It's a mutation — check whitelist

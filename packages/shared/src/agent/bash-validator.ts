@@ -17,7 +17,7 @@
 /// <reference path="./bash-parser.d.ts" />
 import bashParser from 'bash-parser';
 import { debug } from '../utils/debug.ts';
-import type { CompiledBashPattern } from './mode-types.ts';
+import { READ_ONLY_MODE_LABEL, type CompiledBashPattern } from './mode-types.ts';
 
 // ============================================================
 // Types
@@ -238,7 +238,7 @@ function validateNode(
         allowed: false,
         reason: {
           type: 'parse_error',
-          error: `Unsupported shell construct: "${node.type}". Only simple commands, pipelines, logical expressions (&&/||), and subshells are supported in Explore mode`,
+          error: `Unsupported shell construct: "${node.type}". Only simple commands, pipelines, logical expressions (&&/||), and subshells are supported in ${READ_ONLY_MODE_LABEL} mode`,
         },
       };
   }

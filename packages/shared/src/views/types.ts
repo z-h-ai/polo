@@ -65,8 +65,10 @@ export interface ViewEvaluationContext {
   sessionStatus: string;
   /** @deprecated Use `sessionStatus` instead. Kept for backward compatibility with existing view expressions. */
   todoState: string;
-  /** Permission mode (canonical: 'explore'|'ask'|'execute'; internal: 'safe'|'ask'|'allow-all') */
+  /** Permission mode (canonical: 'ask'|'execute') */
   permissionMode: string;
+  /** POO-565: the plan-mode overlay is on (read-only enforced). */
+  planMode: boolean;
   /** Model override string */
   model: string;
   /** Role of last message ('user', 'assistant', 'plan', 'tool', 'error') */

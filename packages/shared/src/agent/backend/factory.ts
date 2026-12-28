@@ -272,6 +272,21 @@ export function providerTypeToAgentProvider(providerType: LlmProviderType): Agen
 }
 
 /**
+ * POO-565 U7 (Q20): whether this connection resolves to the Claude
+ * (user-owned Anthropic key) backend — the backend that does NOT support the
+ * plan-mode overlay this release. Same mapping the backend factory uses
+ * ({@link providerTypeToAgentProvider}); an absent connection falls back to
+ * 'anthropic' exactly like runtime backend selection. Managed Polo billing is
+ * forced onto the Pi backend at createBackend (`managedBilling`) and its
+ * connections carry a pi providerType, so it never hits this branch.
+ */
+export function connectionUsesClaudeBackend(
+  connection?: { providerType?: LlmProviderType } | null,
+): boolean {
+  return providerTypeToAgentProvider(connection?.providerType || 'anthropic') === 'anthropic';
+}
+
+/**
  * @deprecated Use providerTypeToAgentProvider instead.
  * Map legacy LLM connection type to agent provider.
  *

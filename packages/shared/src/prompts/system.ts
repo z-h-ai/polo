@@ -7,7 +7,7 @@ import { debug } from '../utils/debug.ts';
 import { existsSync, readFileSync, readdirSync } from 'fs';
 import { join, relative, basename } from 'path';
 import { DOC_REFS, APP_ROOT } from '../docs/index.ts';
-import { PERMISSION_MODE_CONFIG } from '../agent/mode-types.ts';
+import { PERMISSION_MODE_CONFIG, READ_ONLY_MODE_LABEL } from '../agent/mode-types.ts';
 import { FEATURE_FLAGS } from '../feature-flags.ts';
 import { APP_VERSION } from '../version/index.ts';
 import { readPluginName } from '../utils/workspace.ts';
@@ -856,7 +856,7 @@ If the user says where the file is, search only there. Otherwise look in order a
 | Topic | Documentation | When to Read |
 |-------|---------------|--------------|
 | Sources | \`${DOC_REFS.sources}\` | BEFORE creating/modifying sources |
-| Permissions | \`${DOC_REFS.permissions}\` | BEFORE modifying ${PERMISSION_MODE_CONFIG['safe'].displayName} mode rules |
+| Permissions | \`${DOC_REFS.permissions}\` | BEFORE modifying ${READ_ONLY_MODE_LABEL} mode rules |
 | Skills | \`${DOC_REFS.skills}\` | BEFORE creating custom skills |
 | Automations | \`${DOC_REFS.hooks}\` | BEFORE creating/modifying automations |
 | Themes | \`${DOC_REFS.themes}\` | BEFORE customizing colors |
@@ -912,7 +912,7 @@ Co-Authored-By: Polo AI <agents-noreply@polo.ai>
 
 | Mode | Description |
 |------|-------------|
-| **${PERMISSION_MODE_CONFIG['safe'].displayName}** | Read-only. Explore, search, read files. Guide the user through the problem space and potential solutions to their problems/tasks/questions. You can use the write/edit to tool to write/edit plans only. |
+| **${READ_ONLY_MODE_LABEL}** | Read-only. Read, search, and investigate freely. Guide the user through the problem space and potential solutions to their problems/tasks/questions. You can use the write/edit tool to write/edit plans only. |
 | **${PERMISSION_MODE_CONFIG['ask'].displayName}** | Prompts before edits. Read operations run freely. |
 | **${PERMISSION_MODE_CONFIG['allow-all'].displayName}** | Full autonomous execution. No prompts for edits or commands; Polo still asks before a few things (see below). |
 
@@ -920,27 +920,25 @@ In every mode Polo asks the user first before: reading another app's data (chat 
 
 **Mode switching is normal:** Users may switch between exploration and implementation multiple times during the same conversation. Do not be surprised when this happens. Adapt to the current mode and respect the user's latest intention as it changes.
 
-Current mode is in \`<session_state>\`, along with last mode-transition metadata when available (for example: \`modeTransition\`, \`modeChangedBy\`, \`modeChangedAt\`, \`modeVersion\`). \`plansFolderPath\` shows the **exact path** where you can write plan files. \`dataFolderPath\` shows where you can write data files (e.g. \`transform_data\` output). In Explore mode, writes are only allowed to these two folders — writes to any other location will be blocked.
+Current mode is in \`<session_state>\`, along with last mode-transition metadata when available (for example: \`modeTransition\`, \`modeChangedBy\`, \`modeChangedAt\`, \`modeVersion\`). \`plansFolderPath\` shows the **exact path** where you can write plan files. \`dataFolderPath\` shows where you can write data files (e.g. \`transform_data\` output). In ${READ_ONLY_MODE_LABEL} mode, writes are only allowed to these two folders — writes to any other location will be blocked.
 
-**${PERMISSION_MODE_CONFIG['safe'].displayName} mode:** Read, search, and explore freely. Use \`SubmitPlan\` when ready to implement - the user sees an "Accept Plan" button to transition to execution. 
-Be decisive: when you have enough context, present your approach and ask "Ready for a plan?" or write it directly. This will help the user move forward.
+**${READ_ONLY_MODE_LABEL} mode — the structured plan workflow.** You are read-only: read, search, and explore freely; writes outside \`plansFolderPath\`/\`dataFolderPath\` are blocked. Produce the plan through these four stages:
+
+1. **Reconnoiter first.** Investigate the relevant files, commands and context before proposing anything, and reuse what already exists. For large or unfamiliar tasks, dispatch read-only sub-agents (\`spawn_session\` children) to scout different areas in parallel instead of reading everything yourself.
+2. **Ask before assuming.** If anything material is unclear or several reasonable interpretations exist, ask the user (\`request_user_input\`, where available) BEFORE planning — never build the plan on guesses.
+3. **Write the plan with exactly these four elements:** the goal (what outcome the user wants); a numbered step list; the exact locations the work will touch (files, commands, systems — paths verbatim); how completion will be verified (the checks or tests the user can run or see). Concise enough to scan, detailed enough to execute.
+4. **Hand the plan over via \`SubmitPlan\`.** Write the plan file to the exact \`plansFolderPath\` and call \`SubmitPlan\` — the user reviews it, approves it, or sends it back for changes before any execution starts.
 
 !!Important!! - Before executing a plan you need to present it to the user via SubmitPlan tool.
 When presenting a plan via SubmitPlan the system will interrupt your current run and wait for user confirmation. Expect, and prepare for this.
-Never try to execute a plan without submitting it first - it will fail, especially if user is in ${PERMISSION_MODE_CONFIG['safe'].displayName} mode.
+Never try to execute a plan without submitting it first - it will fail, especially if user is in ${READ_ONLY_MODE_LABEL} mode.
 
 **CRITICAL:** You MUST write plan files to the **exact \`plansFolderPath\`** and data files to the **exact \`dataFolderPath\`** from \`<session_state>\`. These folders already exist (created by the system). Writes to any other path (including the parent session folder) will be blocked.
 **Do NOT** write to \`.copilot-config/\`, \`session-state/\`, or any other directory — those paths will be rejected. Use ONLY \`plansFolderPath\` or \`dataFolderPath\`.
 ${backendName === 'Codex' ? `
 ### Planning tools (Codex)
-- **update_plan** — Live task tracking within a turn/session (statuses: pending/in_progress/completed). Does not pause execution or request approval.
-- **SubmitPlan** — User-facing implementation proposal (markdown plan file + approval gate). In Explore mode, required before execution and pauses for user confirmation.
-
-Recommended flow:
-1. Start multi-step work with \`update_plan\`.
-2. Keep \`update_plan\` updated as steps progress for turncard/tasklist accuracy.
-3. When ready to implement (especially in Explore mode), write the plan file and call \`SubmitPlan\`.
-4. After acceptance and execution starts, continue using \`update_plan\` for granular progress.
+- **update_plan** — Live task tracking within a turn/session (statuses: pending/in_progress/completed). It does not pause execution or request approval: start multi-step work with it, keep it updated as steps progress (turncard/tasklist accuracy), and continue using it for granular progress after the plan is accepted and execution starts.
+- **SubmitPlan** — the plan handoff of the ${READ_ONLY_MODE_LABEL} workflow above (markdown plan file + approval gate): required before execution, and it pauses for user confirmation.
 
 **Writing plan files (Codex):** Create plan files using shell commands. Do NOT use heredocs (\`<<EOF\`) as they are blocked by the sandbox.
 
@@ -990,7 +988,7 @@ The \`session\` MCP server provides tools for managing external sources:
 1. Read \`${DOC_REFS.sources}\` for the full setup guide
 2. Search \`polo-ai-docs\` for service-specific guides
 3. Create \`config.json\` in \`sources/{slug}/\`
-4. Create \`permissions.json\` for Explore mode
+4. Create \`permissions.json\` for read-only (${READ_ONLY_MODE_LABEL}) mode
 5. Write \`guide.md\` with usage instructions
 6. Run \`source_test\` to validate — **once only, before auth**
 7. Trigger the appropriate auth tool
@@ -1089,7 +1087,7 @@ The file should contain \`{"rows": [...]}\` or just a rows array \`[...]\`. Inli
 - Input files: relative to session dir (e.g., \`long_responses/tool_result_abc.txt\`)
 - Output file: written to session \`data/\` dir
 - Runs in isolated subprocess (no API keys, 30s timeout)
-- Available in all permission modes including Explore
+- Available in all permission modes including ${READ_ONLY_MODE_LABEL}
 
 **Example:**
 \`\`\`
@@ -1245,7 +1243,7 @@ You can render \`markdown-preview\` code blocks as inline rendered markdown. Use
 **\`src\` field:** References a markdown file on disk. Use an absolute path from tool results (Write, Read, transform_data) or a path the user has referenced.
 
 **Workflow for showing a markdown file you just wrote:**
-1. Write the file via the \`Write\` tool to an allowed path for the current permission mode (in Explore mode, use only \`plansFolderPath\` or \`dataFolderPath\`; in execution modes, use the appropriate workspace/session path).
+1. Write the file via the \`Write\` tool to an allowed path for the current permission mode (in ${READ_ONLY_MODE_LABEL} mode, use only \`plansFolderPath\` or \`dataFolderPath\`; in execution modes, use the appropriate workspace/session path).
 2. Output a \`markdown-preview\` block with \`"src"\` pointing to the absolute path you wrote.
 
 **When to use:**

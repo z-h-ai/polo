@@ -38,6 +38,11 @@ import {
   handleAsyncOperation,
   handleWorkingDirectoryChanged,
   handlePermissionModeChanged,
+  handlePlanModeChanged,
+  handlePlanModeUnsupported,
+  handlePlanModeRequest,
+  handlePlanModeRequestResolved,
+  handlePlanReviewResolved,
   handleSessionModelChanged,
   handleConnectionChanged,
   handleUserMessage,
@@ -148,6 +153,26 @@ export function processEvent(
 
     case 'permission_mode_changed':
       return handlePermissionModeChanged(state, event)
+
+    case 'plan_mode_changed':
+      // POO-565: the plan overlay toggled.
+      return handlePlanModeChanged(state, event)
+
+    case 'plan_mode_unsupported':
+      // POO-565 U7 (Q20): the overlay was refused — backend unsupported.
+      return handlePlanModeUnsupported(state, event)
+
+    case 'plan_mode_request':
+      // POO-567 (D4/Q7-C): the model requested plan mode — capsule data.
+      return handlePlanModeRequest(state, event)
+
+    case 'plan_mode_request_resolved':
+      // POO-567 (Q22): the request reached an outcome — collapse the capsule.
+      return handlePlanModeRequestResolved(state, event)
+
+    case 'plan_review_resolved':
+      // POO-565 U4: the review reached one of the three exits.
+      return handlePlanReviewResolved(state, event)
 
     case 'session_model_changed':
       return handleSessionModelChanged(state, event)

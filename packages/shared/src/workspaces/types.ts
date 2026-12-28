@@ -43,8 +43,10 @@ export interface WorkspaceConfig {
     /** Default LLM connection for new sessions (slug). Overrides global default. */
     defaultLlmConnection?: string;
     enabledSourceSlugs?: string[]; // Sources to enable by default
-    permissionMode?: PermissionMode; // Default permission mode ('safe', 'ask', 'allow-all')
-    cyclablePermissionModes?: PermissionMode[]; // Which modes can be cycled with SHIFT+TAB (min 2, default: all 3)
+    permissionMode?: PermissionMode; // Default base permission mode ('ask' | 'allow-all'; legacy 'safe' decodes to ask + planMode on read)
+    /** POO-565: default plan-mode overlay for new sessions of this workspace. */
+    planMode?: boolean;
+    cyclablePermissionModes?: PermissionMode[]; // Legacy SHIFT+TAB cycle list — validated but no longer drives rotation
     workingDirectory?: string;
     /**
      * Workspace-level default thinking level for new sessions. Falls back to

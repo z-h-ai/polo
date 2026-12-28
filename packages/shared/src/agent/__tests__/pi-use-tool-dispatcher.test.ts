@@ -26,7 +26,7 @@ import {
   USE_TOOL_TOOL_NAME,
   USE_TOOL_TOOL_NAME_PREFIXED,
 } from '@polo-ai/session-tools-core';
-import { shouldAllowToolInMode, setPermissionMode } from '../mode-manager.ts';
+import { shouldAllowToolInMode, setPermissionMode, READ_ONLY_PROBE, setPlanMode, } from '../mode-manager.ts';
 import { PermissionManager } from '../core/permission-manager.ts';
 import { PiEventAdapter } from '../backend/pi/event-adapter.ts';
 import { toolMetadataStore } from '../../interceptor-common.ts';
@@ -118,21 +118,21 @@ function makePreToolUse(agent: PiAgentType) {
 
 describe('Layer 1: Explore-mode parity for use_tool (mode-manager)', () => {
   it('blocks use_tool dispatching an Explore-blocked session tool (set_session_labels)', () => {
-    const result = shouldAllowToolInMode(USE_TOOL, { name: 'set_session_labels', arguments: { labels: ['x'] } }, 'safe');
+    const result = shouldAllowToolInMode(USE_TOOL, { name: 'set_session_labels', arguments: { labels: ['x'] } }, READ_ONLY_PROBE);
     expect(result.allowed).toBe(false);
     if (!result.allowed) expect(result.reason).toContain('Session configuration changes are blocked');
   });
 
   it('allows use_tool dispatching an Explore-allowed session tool (get_session_info)', () => {
-    const result = shouldAllowToolInMode(USE_TOOL, { name: 'get_session_info' }, 'safe');
+    const result = shouldAllowToolInMode(USE_TOOL, { name: 'get_session_info' }, READ_ONLY_PROBE);
     expect(result.allowed).toBe(true);
   });
 
   it('parity holds tool-by-tool against the direct call (write blocked, read allowed, render_ui allowed)', () => {
     const viaDispatch = (name: string, args: Record<string, unknown>) =>
-      shouldAllowToolInMode(USE_TOOL, { name, arguments: args }, 'safe');
+      shouldAllowToolInMode(USE_TOOL, { name, arguments: args }, READ_ONLY_PROBE);
     const direct = (name: string, args: Record<string, unknown>) =>
-      shouldAllowToolInMode(`${PREFIX}${name}`, args, 'safe');
+      shouldAllowToolInMode(`${PREFIX}${name}`, args, READ_ONLY_PROBE);
 
     for (const [name, args] of [
       ['set_session_labels', { labels: ['x'] }],
@@ -150,21 +150,21 @@ describe('Layer 1: Explore-mode parity for use_tool (mode-manager)', () => {
 
   it('denies invalid unwraps: non-session inner names, stringified arguments, recursive dispatch', () => {
     // Native Pi tools are not dispatchable — Explore mode denies (fail closed).
-    const bash = shouldAllowToolInMode(USE_TOOL, { name: 'Bash', arguments: { command: 'ls' } }, 'safe');
+    const bash = shouldAllowToolInMode(USE_TOOL, { name: 'Bash', arguments: { command: 'ls' } }, READ_ONLY_PROBE);
     expect(bash.allowed).toBe(false);
 
-    const write = shouldAllowToolInMode(USE_TOOL, { name: 'Write', arguments: { file_path: '/tmp/x' } }, 'safe');
+    const write = shouldAllowToolInMode(USE_TOOL, { name: 'Write', arguments: { file_path: '/tmp/x' } }, READ_ONLY_PROBE);
     expect(write.allowed).toBe(false);
 
     // Stringified arguments are rejected, never JSON.parse'd.
-    const stringified = shouldAllowToolInMode(USE_TOOL, { name: 'get_session_info', arguments: '{}' }, 'safe');
+    const stringified = shouldAllowToolInMode(USE_TOOL, { name: 'get_session_info', arguments: '{}' }, READ_ONLY_PROBE);
     expect(stringified.allowed).toBe(false);
     if (!stringified.allowed) expect(stringified.reason).toContain('must be a JSON OBJECT');
 
     // Recursive dispatch (use_tool / load_tools) is rejected — and this is
     // what bounds the recursion: the inner name can never be use_tool again.
     for (const name of ['use_tool', 'load_tools', 'mcp__session__use_tool']) {
-      const recursive = shouldAllowToolInMode(USE_TOOL, { name }, 'safe');
+      const recursive = shouldAllowToolInMode(USE_TOOL, { name }, READ_ONLY_PROBE);
       expect(recursive.allowed).toBe(false);
       if (!recursive.allowed) expect(recursive.reason).toContain('Recursive dispatcher call rejected');
     }
@@ -210,7 +210,9 @@ describe('Layer 2: handlePreToolUseRequest unwraps the dispatch', () => {
 
   it('Explore mode blocks the dispatch through the full pipeline (inner tool classification)', async () => {
     const sessionId = 'poo356-explore-block';
-    setPermissionMode(sessionId, 'safe');
+    // POO-565: the old Explore read-only mode is the plan overlay.
+    setPermissionMode(sessionId, 'ask');
+    setPlanMode(sessionId, true);
     const agent = makeAgent(sessionId, true);
     const sent = sendLog(agent);
     (agent as unknown as { emitAutomationEvent: () => Promise<void> }).emitAutomationEvent = async () => {};
@@ -653,7 +655,9 @@ describe('use_tool security & boundary gates (POO-356 review)', () => {
 
   it('with the dispatcher active, a modify decision re-wraps the stripped inner input back into the use_tool envelope', async () => {
     const sessionId = 'poo356-pre-modify-rewrap';
-    setPermissionMode(sessionId, 'safe');
+    // POO-565: the old Explore read-only mode is the plan overlay.
+    setPermissionMode(sessionId, 'ask');
+    setPlanMode(sessionId, true);
     const agent = makeAgent(sessionId, true);
     const sent = sendLog(agent);
     (agent as unknown as { emitAutomationEvent: () => Promise<void> }).emitAutomationEvent = async () => {};

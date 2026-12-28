@@ -49,6 +49,8 @@ When spawning, the 'prompt' parameter is required.
 
 Optional overrides: model, llmConnection, permissionMode, thinkingLevel, enabledSourceSlugs, labels, workingDirectory. Omitted fields inherit from the spawning session or the workspace default.
 
+When the parent session's plan mode is ON, the child is forced read-only (plan mode stays on) and an explicitly looser permission mode than the parent's is rejected — pick the parent's mode or a tighter one.
+
 thinkingLevel is silently ignored on non-reasoning models (e.g. gpt-4o, gemini-2.5-flash) — the SDK drops the reasoning param rather than erroring.
 
 The spawned session appears in the session list and runs fire-and-forget.
@@ -66,8 +68,8 @@ Only use 'attachments' for existing file paths on disk — the tool reads them a
         .describe('Model ID override'),
       enabledSourceSlugs: z.array(z.string()).optional()
         .describe('Source slugs to enable in the new session'),
-      permissionMode: z.enum(['safe', 'ask', 'allow-all']).optional()
-        .describe('Permission mode for the new session'),
+      permissionMode: z.enum(['ask', 'allow-all']).optional()
+        .describe('Permission mode for the new session. When the parent session plan mode is ON, the child is forced read-only and its mode can never be looser than the parent\'s.'),
       thinkingLevel: z.enum(['off', 'low', 'medium', 'high', 'xhigh', 'max']).optional()
         .describe('Reasoning level for the new session. Silently ignored on non-reasoning models (e.g. gpt-4o, gemini-2.5-flash). Omit to inherit the workspace default.'),
       labels: z.array(z.string()).optional()

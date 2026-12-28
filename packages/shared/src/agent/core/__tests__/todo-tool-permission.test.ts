@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'bun:test';
-import { shouldAllowToolInMode } from '../../mode-manager.ts';
+import { shouldAllowToolInMode, READ_ONLY_PROBE,
+} from '../../mode-manager.ts';
 import { PI_TOOL_NAME_MAP } from '../../backend/pi/constants.ts';
 
 /**
@@ -19,7 +20,7 @@ describe('POO-481 — the todo tool rides the existing permission system (TodoWr
   });
 
   it('safe mode: TodoWrite is always allowed (the ALWAYS_ALLOWED_TOOLS set)', () => {
-    expect(shouldAllowToolInMode(PI_TOOL_NAME_MAP.todo!, INPUT, 'safe')).toEqual({ allowed: true });
+    expect(shouldAllowToolInMode(PI_TOOL_NAME_MAP.todo!, INPUT, READ_ONLY_PROBE)).toEqual({ allowed: true });
   });
 
   it('ask mode: allowed (the unknown-tool gate never opens a card for TodoWrite)', () => {
@@ -31,7 +32,7 @@ describe('POO-481 — the todo tool rides the existing permission system (TodoWr
   });
 
   it('contrast: a non-allowlisted tool still requires permission in safe mode', () => {
-    const result = shouldAllowToolInMode('Bash', { command: 'rm -rf /' }, 'safe');
+    const result = shouldAllowToolInMode('Bash', { command: 'rm -rf /' }, READ_ONLY_PROBE);
     expect(result.allowed).toBe(false);
   });
 });

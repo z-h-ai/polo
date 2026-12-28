@@ -34,7 +34,7 @@ import {
   clampFloatBottom,
 } from '@/components/ui/viewport-portal'
 import { resolveComposerFloatAnchor } from '@/components/ui/composer-float-anchor'
-import { PERMISSION_MODE_CONFIG, PERMISSION_MODE_ORDER, type PermissionMode } from '@polo-ai/shared/agent/modes'
+import { PERMISSION_MODE_CONFIG, type PermissionMode } from '@polo-ai/shared/agent/modes'
 import type { ProjectCallableSkill } from '@polo-ai/shared/protocol'
 import { composerSkillMentionItem } from '@/components/ui/skill-mention-menu'
 import { insertMentionText } from '@/components/ui/mention-menu'
@@ -145,7 +145,8 @@ function PermissionModeIcon({ mode, className }: PermissionModeIconProps) {
 const MENU_ICON_SIZE = 'h-3.5 w-3.5'
 
 // Generate permission mode commands from centralized config
-const permissionModeCommands: SlashCommand[] = PERMISSION_MODE_ORDER.map(mode => {
+// (POO-565: PERMISSION_MODE_ORDER is gone — the two base modes come from the config keys.)
+const permissionModeCommands: SlashCommand[] = (Object.keys(PERMISSION_MODE_CONFIG) as PermissionMode[]).map(mode => {
   const config = PERMISSION_MODE_CONFIG[mode]
   return {
     id: mode,

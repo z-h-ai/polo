@@ -280,6 +280,12 @@ export interface FreeFormInputProps {
   onPermissionModeChange?: (mode: PermissionMode) => void
   /** Enabled permission modes for Shift+Tab cycling (min 2 modes) */
   enabledModes?: PermissionMode[]
+  /**
+   * POO-565/POO-567: the session plan overlay. Drives the composer's gray
+   * 计划 chip face (compact) and the Q3-B plan placeholder.
+   */
+  planMode?: boolean
+  onPlanModeChange?: (value: boolean) => void
   // Controlled input value (for persisting across mode switches and conversation changes)
   /** Current input value - if provided, component becomes controlled */
   inputValue?: string
@@ -462,6 +468,8 @@ export function FreeFormInput({
   permissionMode = DEFAULT_PERMISSION_MODE,
   onPermissionModeChange,
   enabledModes = DEFAULT_CYCLABLE_PERMISSION_MODES,
+  planMode = false,
+  onPlanModeChange,
   inputValue,
   onInputChange,
   attachmentsValue,
@@ -584,7 +592,12 @@ export function FreeFormInput({
     return rows
   }, [compactMode, enabledModes.length, sendMessageKey, t])
 
-  const effectivePlaceholderProp = projectComposer
+  // POO-567 (Q3-B): with the plan overlay on, the placeholder switches to
+  // the plan-aware line — the single composer-level cue that the next send
+  // produces a plan first (workbench拍板：覆盖默认提示语).
+  const effectivePlaceholderProp = planMode
+    ? t('plan.composerPlaceholder')
+    : projectComposer
     // U13: the project composer never rotates the shortcut/# hints. The
     // single stable line follows the REAL sendMessageKey preference: Enter
     // senders see「输入问题，按回车发送」， ⌘/Ctrl+Enter senders see
@@ -869,11 +882,24 @@ export function FreeFormInput({
   const lastCaretPositionRef = React.useRef<number | null>(null)
 
   // Listen for craft:insert-text events (generic mechanism for inserting text into input)
-  // Used by components that want to pre-fill the input with text
+  // Used by components that want to pre-fill the input with text.
+  // POO-567 review P1-4: `mode: 'if-empty'` — the plan card's revise prefill.
+  // A draft that already has content means the user is WRITING their
+  // feedback, so the insert only FOCUSES (never overwrites); an empty draft
+  // gets the lead-in. The default stays full-replace (the file-editor
+  // handoff channel depends on it).
   React.useEffect(() => {
-    const handleInsertText = (e: CustomEvent<{ text: string; sessionId?: string }>) => {
+    const handleInsertText = (e: CustomEvent<{ text: string; sessionId?: string; mode?: 'replace' | 'if-empty' }>) => {
       const targetSessionId = e.detail?.sessionId
       if (!shouldHandleScopedInputEvent({ sessionId, isFocusedPanel, targetSessionId })) return
+
+      if (e.detail?.mode === 'if-empty' && inputRef.current.trim().length > 0) {
+        // Focus only — the user's in-progress feedback stays untouched.
+        setTimeout(() => {
+          richInputRef.current?.focus()
+        }, 0)
+        return
+      }
 
       const text = coerceInputText(e.detail?.text)
       setInput(text)
@@ -929,10 +955,17 @@ export function FreeFormInput({
         draftInput,
       })
 
-      // Switch to allow-all (Auto) mode if in Explore mode (allow execution without prompts)
-      // Only switch if currently in safe mode - if user is in 'ask' mode, respect their choice
-      if (permissionMode === 'safe') {
-        onPermissionModeChange?.('allow-all')
+      // POO-565 U4 (D2/D3): the accept exit runs FIRST — overlay OFF, base
+      // mode untouched, plan message marked accepted, event + persistence via
+      // the main process. The approval continuation message follows.
+      // Review P2-4: awaited like the approve-plan-with-compact handler below,
+      // so the resolution lands before the continuation message is sent.
+      if (sessionId && e.detail?.planPath) {
+        await window.electronAPI.sessionCommand(sessionId, {
+          type: 'resolvePlanReview',
+          action: 'accept',
+          planPath: e.detail.planPath,
+        })
       }
 
       // POO-569 B2: the approved-plan marker lands BEFORE the message goes out
@@ -960,7 +993,10 @@ export function FreeFormInput({
 
     window.addEventListener('craft:approve-plan', handleApprovePlan as unknown as EventListener)
     return () => window.removeEventListener('craft:approve-plan', handleApprovePlan as unknown as EventListener)
-  }, [sessionId, permissionMode, onPermissionModeChange, onSubmit, consumeInputDraftSnapshot])
+    // POO-565 review P2-4: permissionMode/onPermissionModeChange are no longer
+    // read in this handler (the accept exit no longer touches the base mode) —
+    // dropped from the deps.
+  }, [sessionId, onSubmit, consumeInputDraftSnapshot])
 
   // Listen for craft:approve-plan-with-compact events (Accept & Compact option)
   // This compacts the conversation first, then executes the plan.
@@ -976,9 +1012,15 @@ export function FreeFormInput({
       const shouldIncludeDraft = e.detail?.includeDraftInput !== false
       const draftInputSnapshot = shouldIncludeDraft ? consumeInputDraftSnapshot() : ''
 
-      // Switch to allow-all (Auto) mode if in Explore mode
-      if (permissionMode === 'safe') {
-        onPermissionModeChange?.('allow-all')
+      // POO-565 U4 (D2/D3): the accept exit closes the overlay AT CLICK TIME
+      // (and marks the plan accepted) — then the pending execution state and
+      // the compaction flow proceed in the existing order.
+      if (sessionId && planPath) {
+        await window.electronAPI.sessionCommand(sessionId, {
+          type: 'resolvePlanReview',
+          action: 'accept',
+          planPath,
+        })
       }
 
       // Persist the pending plan execution state BEFORE sending /compact.
@@ -1219,17 +1261,15 @@ export function FreeFormInput({
   // Build active commands list for slash command menu
   const activeCommands = React.useMemo(() => {
     const active: SlashCommandId[] = []
-    // Add the currently active permission mode
-    if (permissionMode === 'safe') active.push('safe')
-    else if (permissionMode === 'ask') active.push('ask')
+    // Add the currently active permission mode (POO-565: two base modes)
+    if (permissionMode === 'ask') active.push('ask')
     else if (permissionMode === 'allow-all') active.push('allow-all')
     return active
   }, [permissionMode])
 
   // Handle slash command selection (mode/feature commands)
   const handleSlashCommand = React.useCallback((commandId: SlashCommandId) => {
-    if (commandId === 'safe') onPermissionModeChange?.('safe')
-    else if (commandId === 'ask') onPermissionModeChange?.('ask')
+    if (commandId === 'ask') onPermissionModeChange?.('ask')
     else if (commandId === 'allow-all') onPermissionModeChange?.('allow-all')
     else if (commandId === 'compact' && !isProcessing) onSubmit('/compact', undefined)
   }, [onPermissionModeChange, isProcessing, onSubmit])
@@ -2715,6 +2755,8 @@ export function FreeFormInput({
             <CompactPermissionModeSelector
               permissionMode={permissionMode}
               onPermissionModeChange={onPermissionModeChange}
+              planMode={planMode}
+              onPlanModeChange={onPlanModeChange}
             />
           )}
           {/* POO-306 D1/D8: the compact toolbar's 「+」 entry — same menu in

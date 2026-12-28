@@ -68,7 +68,7 @@ function runMatcherSemanticValidations(
           path: `automations.${event}[${i}].permissionMode`,
           message: 'permissionMode "allow-all" bypasses all security checks — use with caution',
           severity: 'warning',
-          suggestion: 'Consider using "safe" or "ask" permission mode instead',
+          suggestion: 'Consider using the "ask" (confirm-before-change) permission mode instead',
         });
       }
 
