@@ -163,6 +163,15 @@ describe('compact variant: migrated sections', () => {
     }
   })
 
+  it('POO-592 GG-02: the compact render_ui pointer names the content moment and keeps the load_tools pointer', () => {
+    const compact = buildPrompt({ compact: true })
+    expect(compact).toContain(
+      'when the user should decide, choose, confirm or act on data, load `render_ui` with `load_tools({ tools: ["render_ui"] })`',
+    )
+    // The section gains no docs path and no second pointer line.
+    expect(sectionOf(compact, '## Interactive UI and Apps')).not.toContain('docs/')
+  })
+
   it('keeps the polo-create-app rule exactly once while the canvas track is on', () => {
     const compact = buildPrompt({ compact: true })
     expect(compact.split('polo-create-app').length - 1).toBeGreaterThanOrEqual(1)

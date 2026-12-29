@@ -52,6 +52,14 @@ beforeEach(() => {
 })
 
 describe('Interactive UI and Apps section of the system prompt', () => {
+  it('POO-592 GG-02: the cards paragraph names the content moment (decide / choose / confirm / act)', () => {
+    const prompt = buildPrompt()
+
+    expect(prompt).toContain(
+      'Use it instead of plain text when the user should decide, choose, confirm or act on data — the tool description carries the authoritative component catalog and rules.',
+    )
+  })
+
   it('with both tracks on, merges cards and apps into one section, points at polo-create-app, and keeps no Canvas Apps wording', () => {
     const prompt = buildPrompt()
 
