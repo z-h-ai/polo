@@ -132,7 +132,15 @@ if (process.env.POLO_AI_REQUIRE_BUNDLED_RUNTIME === '1' && !existsSync(bundledBu
 // before the build chain; this script is the independent in-chain gate).
 if (process.env.POLO_AI_REQUIRE_BUNDLED_RUNTIME === '1') {
   const platform = process.platform as Platform
-  const arch: Arch = process.arch === 'arm64' ? 'arm64' : 'x64'
+  // POO-565/v0.118 lesson: cross-builds run this gate on a host whose
+  // process.arch differs from the target (x64 mac built on an arm runner).
+  // The electron-dist chain hands the TARGET arch down via
+  // POLO_AI_TARGET_ARCH — validate the bundled connector runtime for that
+  // target, not for the host.
+  const targetArch = process.env.POLO_AI_TARGET_ARCH
+  const arch: Arch = targetArch === 'x64' || targetArch === 'arm64'
+    ? (targetArch as Arch)
+    : process.arch === 'arm64' ? 'arm64' : 'x64'
   const bundledConnectorArtifacts = [
     getBundledLarkCliPath(platform, arch, electronDir),
     getBundledDwsCliPath(platform, arch, electronDir),
