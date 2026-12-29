@@ -4241,6 +4241,25 @@ export class PiAgent extends BaseAgent {
   }
 
   /**
+   * POO-590 exposure — one event per tool that ACTUALLY appears in this
+   * turn's `<tool_catalog>` block (extracted for unit tests, like the other
+   * chatImpl assemblers). An empty block (no on-demand tools this turn)
+   * contributes nothing — "actually appears" is the counting criterion, not
+   * "flow is active". outcome is always 'ok': exposure has no failure
+   * concept. Called from chatImpl on EVERY send (replays and re-entries each
+   * count; native already-loaded tools stay exposed every turn).
+   */
+  private recordCatalogExposure(
+    catalogBlock: string,
+    catalogTools: ReadonlyArray<{ name: string }>,
+  ): void {
+    if (!catalogBlock) return;
+    for (const catalogTool of catalogTools) {
+      this.recordToolUsage({ kind: 'exposure', tool: catalogTool.name, outcome: 'ok' });
+    }
+  }
+
+  /**
    * The eligible session-tool defs of the CURRENT turn — the same source as
    * buildSessionToolDefs() (which also includes load_tools exactly when the
    * on-demand flow is active). Names are canonical (`mcp__session__<name>`).
@@ -4918,12 +4937,8 @@ export class PiAgent extends BaseAgent {
         // POO-590: exposure — once per send per tool that ACTUALLY appears in
         // this turn's catalog. Every chatImpl send counts (replays and re-
         // entries included; native already-loaded tools stay exposed every
-        // turn). outcome is always 'ok' — exposure has no failure concept.
-        if (onDemandCatalogBlock) {
-          for (const catalogTool of catalogTools) {
-            this.recordToolUsage({ kind: 'exposure', tool: catalogTool.name, outcome: 'ok' });
-          }
-        }
+        // turn).
+        this.recordCatalogExposure(onDemandCatalogBlock, catalogTools);
         onDemandDispatcherInstructionsBlock = this.isUseToolDispatcherActive()
           ? this.buildDispatcherInstructionsBlock(eligibleNameSet)
           : '';
