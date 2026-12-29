@@ -112,6 +112,18 @@ export interface FrontDeskRouteContext {
   pinnedSessionId?: string
   /** The quoted message resolved to this session via the outbound log. */
   quotedSessionId?: string
+  /**
+   * POO-578 真机缺口③ (2026-12-29 实证): the delivery-route race. The front
+   * desk dispatches the deferred/landed message INTO the session during the
+   * pick (sendMessage), so a fast turn's reply event can fire BEFORE the
+   * gateway registers the reply-delivery route from the returned decision
+   * (observed: reply event 09:25:53.949, route registered 09:25:53.953 — the
+   * reply hit zero targets and silently vanished). The gateway hands this
+   * callback in; the controller invokes it THE MOMENT a session is
+   * picked/created — before its first sendMessage — so the reply route
+   * always exists before the first reply event.
+   */
+  onLanded?: (sessionId: string) => void
 }
 
 /**

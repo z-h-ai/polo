@@ -196,6 +196,14 @@ export class MessagingGateway {
   /** R2 B2 (ROUTE-16): the in-flight reply-delivery routes (see fanOutTargets). */
   private readonly deliveryRoutes = new Map<string, DeliveryRoute>()
   /**
+   * POO-578 ①A: where each session's chat lives (recorded at delivery-route
+   * registration, TTL'd like the routes) — the unbound-reply guidance needs
+   * a destination when the route is gone but the conversation continues.
+   */
+  private readonly lastChatOrigins = new Map<string, { platform: PlatformType; channelId: string; threadId?: number; at: number }>()
+  /** Sessions already told how placement works — once each, never a nag. */
+  private readonly guidedUnboundSessions = new Set<string>()
+  /**
    * R3 P1: sessions whose last settlement was a PAUSE (计划送审/授权请求/
    * 结构化提问 — SessionManager emits `complete` for these too). The next
    * `complete` RESUMES the same turn, so it must not clear the delivery
@@ -640,6 +648,14 @@ export class MessagingGateway {
     // byte-identical (gateway-connector-channel.test.ts pins that).
     if (deps.routeWithFrontDesk) {
       const ctx: FrontDeskRouteContext = {}
+      // POO-578 真机缺口③: the route must exist before the FIRST reply —
+      // the controller dispatches into the session during the pick, so a
+      // fast turn's reply can outrun the decision-time registration. Sync
+      // pre-registration here; the pin-release / unpin-ack side effects stay
+      // with writeFrontDeskDeliveryBinding on the returned decision.
+      ctx.onLanded = (landedSessionId) => {
+        this.registerDeliveryRoute(landedSessionId, platform, msg.channelId, msg.threadId)
+      }
 
       // ② 引用命中（出站留档 message id 或 quotedText 前缀反查）→
       //    ctx.quotedSessionId。引用命中不再改绑（易错 #2）— the quoted
@@ -887,6 +903,16 @@ export class MessagingGateway {
       ...(threadId !== undefined ? { threadId } : {}),
       at: Date.now(),
     })
+    // POO-578 ①A: remember where this session's chat lives — when a later
+    // turn's output finds zero targets (route expired/cleared mid-conversation)
+    // the user gets the fixed placement guidance instead of silence.
+    this.lastChatOrigins.set(sessionId, {
+      platform,
+      channelId,
+      ...(threadId !== undefined ? { threadId } : {}),
+      at: Date.now(),
+    })
+    this.guidedUnboundSessions.delete(sessionId)
     this.log.info('front-desk landing delivery route registered', {
       event: 'front_desk_delivery_route',
       platform,
@@ -949,6 +975,50 @@ export class MessagingGateway {
    * delivery routes. A channel that appears in both is rendered ONCE (the
    * real binding wins — it carries the user's own config).
    */
+  /**
+   * POO-578 ①A (2026-12-29 用户裁决): a turn that finished with ZERO delivery
+   * targets used to vanish silently — the user saw their message answered
+   * nowhere (真机实证: the reply raced the route registration and hit this
+   * branch). When we know where that session's chat lives, say the one fixed
+   * guidance line instead of silence; never twice for the same session.
+   */
+  private maybeSendUnboundGuidance(event: SessionEvent): void {
+    if (event.type !== 'complete') return
+    const origin = this.lastChatOrigins.get(event.sessionId)
+    if (!origin) return
+    if (Date.now() - origin.at > DELIVERY_ROUTE_TTL_MS) {
+      this.lastChatOrigins.delete(event.sessionId)
+      return
+    }
+    if (this.guidedUnboundSessions.has(event.sessionId)) return
+    const adapter = this.adapters.get(origin.platform)
+    if (!adapter || !adapter.isConnected()) return
+    this.guidedUnboundSessions.add(event.sessionId)
+    void adapter
+      .sendText(
+        origin.channelId,
+        '这条回复还没落到具体会话。请先回复上面的数字选择放哪儿，再继续对话。',
+        origin.threadId !== undefined ? { threadId: origin.threadId } : {},
+      )
+      .then(() => {
+        this.log.info('unbound-reply guidance sent', {
+          event: 'unbound_reply_guidance',
+          sessionId: event.sessionId,
+          platform: origin.platform,
+          channelId: origin.channelId,
+        })
+      })
+      .catch((err) => {
+        this.log.warn('unbound-reply guidance send failed', {
+          event: 'unbound_reply_guidance_failed',
+          sessionId: event.sessionId,
+          platform: origin.platform,
+          channelId: origin.channelId,
+          error: err,
+        })
+      })
+  }
+
   private fanOutTargets(event: SessionEvent): Array<{ binding: ChannelBinding; adapter: PlatformAdapter }> {
     const targets: Array<{ binding: ChannelBinding; adapter: PlatformAdapter }> = []
     const seenChannels = new Set<string>()
@@ -1154,7 +1224,10 @@ export class MessagingGateway {
 
     // R2 B2: user bindings + ephemeral delivery routes (parallel tasks).
     const targets = this.fanOutTargets(event)
-    if (targets.length === 0) return
+    if (targets.length === 0) {
+      this.maybeSendUnboundGuidance(event)
+      return
+    }
 
     for (const { binding, adapter } of targets) {
       if (!adapter.isConnected()) {
