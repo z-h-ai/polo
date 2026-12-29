@@ -25,7 +25,9 @@ setupI18n()
 // import.meta.glob, which does not exist under bun test.
 mock.module('@/context/ThemeContext', () => ({ useOptionalTheme: () => undefined }))
 mock.module('@/atoms/sessions', () => ({ sessionMetaMapAtom: {} }))
-mock.module('jotai', () => ({ useAtomValue: () => new Map(), atom: () => ({}) }))
+// POO-586 review fix: the bar holds the jotai store for the badge restore
+// (never driven in this suite — a stub keeps the mount honest).
+mock.module('jotai', () => ({ useAtomValue: () => new Map(), atom: () => ({}), useStore: () => ({ get: () => [], set: () => undefined }) }))
 mock.module('@/context/AppShellContext', () => ({ useOptionalAppShellContext: () => null }))
 mock.module('@/context/ClientPageContext', () => ({ useOptionalClientPage: () => ({ isHeaderLineVisible: false }) }))
 mock.module('@/context/TabShellContext', () => ({ useTabShell: () => ({

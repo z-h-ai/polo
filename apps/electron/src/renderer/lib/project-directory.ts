@@ -330,6 +330,21 @@ export function sortProjectDirectory<T extends { id: string; name: string }>(
   })
 }
 
+/**
+ * POO-586 review fix (S6): the ONE case-insensitive name search over the
+ * project directory — moved here from HomePage so the home hub, the
+ * 全部项目 page and the archived-page filter pill all speak the same matcher
+ * instead of three inline copies. App-scoped search stays app-only; this one
+ * serves the project surfaces. Pure.
+ */
+export function projectDirectoryMatchesQuery(
+  entry: Pick<ProjectDirectoryEntry, 'name'>,
+  normalizedQuery: string,
+): boolean {
+  if (!normalizedQuery) return true
+  return entry.name.toLocaleLowerCase().includes(normalizedQuery)
+}
+
 // ── POO-430 U1 pin order ─────────────────────────────────────────────────────
 // Pins are a USER PREFERENCE that only reorders the home directory — per the
 // module header they are never an authorization, membership or activity fact.

@@ -29,7 +29,9 @@ function setWebUI(active: boolean) {
 setWebUI(false)
 mock.module('@/context/ThemeContext', () => ({ useOptionalTheme: () => ({ resolvedMode: themeMode, setMode: () => {} }) }))
 mock.module('@/atoms/sessions', () => ({ sessionMetaMapAtom: {} }))
-mock.module('jotai', () => ({ useAtomValue: () => new Map(), atom: () => ({}) }))
+// POO-586 review fix: the bar holds the jotai store for the badge restore
+// (never driven in this suite — a stub keeps the mount honest).
+mock.module('jotai', () => ({ useAtomValue: () => new Map(), atom: () => ({}), useStore: () => ({ get: () => [], set: () => undefined }) }))
 const selectLocalWorkspace = mock(() => {})
 // POO-259: the tab-flow seam — App now offers `openPaymentCenter` through
 // this context; the hook picks it whenever the bundle is the Electron
