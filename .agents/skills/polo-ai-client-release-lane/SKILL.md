@@ -117,6 +117,12 @@ description: polo 客户端仓库「发版」这一步的规定——取号发�
 - 发布被其他会话接管收尾后本卡不直接收官：用实际发布安装包真机补回归＋在实际发布提交源码树补跑全部门禁；接管前的 e2e 与他人套件结论不作数。
 - 守望/监控与多会话等待的纪律（完成三判据、四不得冻结、叫停收口、长流程通报）见编排技能「多会话与长任务」节。
 
+## GitHub 断链：本机备用发版链（POO-589）
+
+- GitHub 出问题（构建机器不够／连不上 GitHub）时，用本机把版本发出去；平时闲置不用，启用权在用户（构建连续被平台撤＋重试耗尽→报告→用户点头才切）。
+- 入口：`scripts/local-release-lane.ts`（self-check → build → validate → assemble → publish 甲/乙 → record，默认 dry-run）。**启用配方、一次性环境准备、坑账见 [references/local-backup-lane.md](references/local-backup-lane.md)**；定案与演练清单见卡 POO-589。
+- 硬边界：版本号仍由发号器分配；`--execute` 双保险；win/linux 交叉产物带「未真机验证」标注发布；乙模式远端发号核验记欠账、恢复后补验。
+
 ## 回退整条发号机制
 
 - 把 `.release-lane.json` 的 `enabled` 改成布尔值 `false`（不能写成字符串）并合入 dev 与 main。推送检查读的是工作区里的那份；发布前校验读的是那次流水线检出的那份（推送触发时是 tag 提交里的，恢复草稿时是分发分支上的），所以必须合入才对 CI 生效。回退需要本机有 node。
