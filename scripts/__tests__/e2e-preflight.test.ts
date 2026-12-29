@@ -30,6 +30,7 @@ import {
   runPreflight,
   validateStagingBaseUrl,
   defaultStagingQuery,
+  describeLoginStatus,
   type AcceptanceBrowserProbe,
   type CliRunner,
   type SyncRunner,
@@ -304,6 +305,78 @@ describe('POO-494 e2e-preflight', () => {
     expect(litReport.exitCode).toBe(0)
   })
 
+  it('PF-05b: 验收账号探针恒跑——不传 --require-model 也查账号；登不上 → blocked 带档案名与归因；--fake-admin 才跳过', async () => {
+    const root = tempRoot('pf05b')
+    const worktree = makeGreenWorktree(root)
+
+    // 两档都能登录 → pass，明细点名档案（旧 stub 不带 accounts 字段时按「未回报」放行，见 baseOptions）。
+    const okReport = await runPreflight({
+      ...baseOptions(root, worktree, root),
+      runner: stubRunner([], []),
+      requireModels: [],
+      queryStaging: async () => ({ lit: [], missing: [], accounts: { ok: true, checked: ['enterprise', 'personal'] } }),
+    })
+    const okItem = okReport.items.find((entry) => entry.id === 'staging-config')
+    expect(okItem?.status).toBe('pass')
+    expect(okItem?.detail).toContain('验收账号可登录（enterprise、personal）')
+    expect(okReport.exitCode).toBe(0)
+
+    // personal 登不上 → blocked，明细指名档案与状态码；模型点亮结果不翻案。
+    const badReport = await runPreflight({
+      ...baseOptions(root, worktree, root),
+      runner: stubRunner([], []),
+      requireModels: ['glm-4.7'],
+      queryStaging: async () => ({
+        lit: ['glm-4.7'],
+        missing: [],
+        accounts: { ok: false, checked: ['enterprise'] },
+        note: '验收账号 personal 登录失败：HTTP 401（账号、密码或账号状态不对（被停用 / 未开通））',
+      }),
+    })
+    const badItem = badReport.items.find((entry) => entry.id === 'staging-config')
+    expect(badItem?.status).toBe('blocked')
+    expect(badItem?.detail).toContain('验收账号登不上')
+    expect(badItem?.detail).toContain('personal')
+    expect(badItem?.detail).toContain('401')
+    expect(badItem?.detail).toContain('不要改用手填网页表单或另建账号绕过')
+    expect(badReport.exitCode).toBe(2)
+
+    // 缺账号档案文件同样在起跑前红（过去不传 --require-model 时整项空过）。
+    const missingReport = await runPreflight({
+      ...baseOptions(root, worktree, root),
+      runner: stubRunner([], []),
+      requireModels: [],
+      queryStaging: async () => ({
+        lit: [],
+        missing: [],
+        accounts: { ok: false, checked: [] },
+        note: '缺存档账号档案：/nope/accounts.json（SKILL.md §3）',
+      }),
+    })
+    const missingItem = missingReport.items.find((entry) => entry.id === 'staging-config')
+    expect(missingItem?.status).toBe('blocked')
+    expect(missingItem?.detail).toContain('缺存档账号档案')
+    expect(missingReport.exitCode).toBe(2)
+
+    // 假服务验收：不连 staging、不读账号档案。
+    let queries = 0
+    const fakeReport = await runPreflight({
+      ...baseOptions(root, worktree, root),
+      runner: stubRunner([], []),
+      requireModels: [],
+      fakeAdmin: true,
+      queryStaging: async () => {
+        queries += 1
+        return { lit: [], missing: [], accounts: { ok: false, checked: [] }, note: '不该被调用' }
+      },
+    })
+    const fakeItem = fakeReport.items.find((entry) => entry.id === 'staging-config')
+    expect(fakeItem?.status).toBe('pass')
+    expect(fakeItem?.detail).toContain('假服务验收')
+    expect(queries).toBe(0)
+    expect(fakeReport.exitCode).toBe(0)
+  })
+
   it('PF-06: 端口被真实监听进程占用 → blocked 含占用者 pid 与 cwd，退出码 2', async () => {
     const root = tempRoot('pf06')
     const worktree = makeGreenWorktree(root)
@@ -345,10 +418,11 @@ describe('POO-494 e2e-preflight', () => {
     mkdirSync(join(root, 'x'), { recursive: true })
     const instanceDir = realpathSync(join(root, 'x'))
     const script = join(import.meta.dir, '..', 'e2e-preflight.ts')
-    // 合成树没有真实生产产物；shape 断言用测试假命令放行（同 POO_LANE_TEST_BIN 惯例）
+    // 合成树没有真实生产产物；shape 断言用测试假命令放行（同 POO_LANE_TEST_BIN 惯例）。
+    // --fake-admin 让第 4 项跳过：账号探针恒跑后会真连 staging 并读真机账号档案，单测必须密闭。
     const proc = spawnSync(
       'bun',
-      [script, '--instance-root', instanceDir, '--worktree', realpathSync(worktree), '--log-dir', join(root, 'cache')],
+      [script, '--instance-root', instanceDir, '--worktree', realpathSync(worktree), '--log-dir', join(root, 'cache'), '--fake-admin'],
       {
         encoding: 'utf8',
         env: {
@@ -551,6 +625,8 @@ describe('POO-494 e2e-preflight', () => {
       loginBody?: unknown
       connHeaders?: Record<string, string>
       requests: number
+      /** /api/auth/login 被调用的次数（账号探针一档一次）。 */
+      logins?: number
     }
 
     function writeAccountsFile(root: string, content: string, mode: number): string {
@@ -573,6 +649,14 @@ describe('POO-494 e2e-preflight', () => {
     const VALID_ACCOUNTS = JSON.stringify({
       accounts: { enterprise: { identifier: 'acc-user', password: 'acc-pass-CORRECT' } },
     })
+    const TWO_PROFILE_ACCOUNTS = JSON.stringify({
+      accounts: {
+        enterprise: { identifier: 'acc-ent', password: 'acc-pass-ENT' },
+        personal: { identifier: 'acc-personal', password: 'acc-pass-PERSONAL' },
+        // 运营超管档：探针不为它登录。
+        operations: { identifier: 'ops-user', password: 'acc-pass-OPS' },
+      },
+    })
 
     function makeServer(mode: string, seen: SeenHeaders) {
       return Bun.serve({
@@ -587,7 +671,10 @@ describe('POO-494 e2e-preflight', () => {
           if (url.pathname === '/api/auth/login') {
             seen.loginHeaders = Object.fromEntries(req.headers)
             seen.loginBody = await req.json()
+            seen.logins = (seen.logins ?? 0) + 1
+            // 第二档（personal）登录被拒：企业档照常成功。
             if (mode === 'login-401') return new Response('no', { status: 401 })
+            if (mode === 'second-401' && seen.logins >= 2) return new Response('no', { status: 401 })
             if (mode === 'no-token') return Response.json({})
             return Response.json({ accessToken: 'tok-123' })
           }
@@ -629,6 +716,50 @@ describe('POO-494 e2e-preflight', () => {
       } finally {
         server.stop(true)
       }
+    })
+
+    it('账号探针（不传模型也跑）：enterprise、personal 各登录一次、运营档不登录；personal 被拒 → 指名档案与归因，到第一个失败即停', async () => {
+      const root = tempRoot('pf11-probe')
+      const file = writeAccountsFile(root, TWO_PROFILE_ACCOUNTS, 0o600)
+      const seen: SeenHeaders = { requests: 0 }
+      const server = makeServer('ok', seen)
+      try {
+        const res = await withEnv(file, () =>
+          defaultStagingQuery({ baseUrl: `http://127.0.0.1:${server.port}/`, models: [] }),
+        )
+        expect(res.note).toBeUndefined()
+        expect(res.accounts).toEqual({ ok: true, checked: ['enterprise', 'personal'] })
+        expect(res.lit).toEqual([])
+        expect(res.missing).toEqual([])
+        expect(seen.logins).toBe(2)
+        expect(seen.requests).toBe(2)
+      } finally {
+        server.stop(true)
+      }
+
+      const seen2: SeenHeaders = { requests: 0 }
+      const server2 = makeServer('second-401', seen2)
+      try {
+        const res2 = await withEnv(file, () =>
+          defaultStagingQuery({ baseUrl: `http://127.0.0.1:${server2.port}/`, spaceId: 's', models: ['glm-4.7'] }),
+        )
+        expect(res2.accounts).toEqual({ ok: false, checked: ['enterprise'] })
+        expect(res2.note).toContain('验收账号 personal 登录失败：HTTP 401')
+        expect(res2.missing).toEqual(['glm-4.7'])
+        expect(JSON.stringify(res2)).not.toContain('acc-pass')
+        // 企业档成功、个人档被拒即停：没有第三个请求（也没有模型查询）。
+        expect(seen2.requests).toBe(2)
+      } finally {
+        server2.stop(true)
+      }
+    })
+
+    it('describeLoginStatus：401/403 归凭据与账号状态、429 归限流、5xx 归服务端', () => {
+      expect(describeLoginStatus(401)).toContain('账号')
+      expect(describeLoginStatus(403)).toContain('账号')
+      expect(describeLoginStatus(429)).toContain('限流')
+      expect(describeLoginStatus(502)).toContain('staging 服务端')
+      expect(describeLoginStatus(418)).toBe('非预期状态')
     })
 
     it('登录失败 / 缺 accessToken → note 说明且不带凭据', async () => {
@@ -832,9 +963,10 @@ describe('POO-494 e2e-preflight', () => {
     const instanceDir = realpathSync(join(root, 'x'))
     const script = join(import.meta.dir, '..', 'e2e-preflight.ts')
     const fakeShape = 'echo pf14-shape-stub'
+    // --fake-admin 让第 4 项跳过：账号探针恒跑后会真连 staging 并读真机账号档案，单测必须密闭。
     const proc = spawnSync(
       'bun',
-      [script, '--instance-root', instanceDir, '--worktree', realpathSync(worktree), '--log-dir', join(root, 'cache')],
+      [script, '--instance-root', instanceDir, '--worktree', realpathSync(worktree), '--log-dir', join(root, 'cache'), '--fake-admin'],
       {
         encoding: 'utf8',
         env: {

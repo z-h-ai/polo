@@ -18,13 +18,13 @@ bun apps/electron/e2e/live-admin/launch.ts --admin-url https://staging.admin.z-h
 bun apps/electron/e2e/live-admin/launch.ts --fake-admin --instance 907 --evidence-dir <目录>
 ```
 
-浏览器授权登录（对已启动的实例；假服务自动批准，真实地址需人工在浏览器里确认。POO-401 起 login.ts 的命令行参数与结果形状不变，`--account` 仍记档案名）：
+浏览器授权登录（对已启动的实例）：假服务实例由决策端点自动批准；真实地址实例**缺省全自动**——走下面 `browser-login-real.ts` 的同一条链（密码预登录 + consent 批准），不需要人在浏览器里确认；显式 `--manual` 才等真人（缺省 5 分钟）。POO-401 起 login.ts 的命令行参数与结果形状不变，`--account` 仍记档案名。
 
 ```
 bun apps/electron/e2e/live-admin/login.ts --account enterprise --instance 907 --evidence-dir <目录>
 ```
 
-真链路浏览器登录（POO-430，对真实地址实例全自动：验收浏览器入口（`acceptance-browser.ts`，POO-547）起的 Chrome for Testing 先用账号档案的密码在同源页面 `POST /api/auth/login`（头 `x-client: organization-console`）拿到 `organization_session` cookie，再打开客户端「复制登录链接」给的 authorizeUrl 出 consent 卡并点批准/拒绝；不需要短信。证据目录的 `browser.json` 记本次浏览器（二进制/版本/bundle id/关闭方式与耗时；入口拒绝或启动失败时写 rejected 原因）。`--admin-origin` 必须与 launch 的 `--admin-url` 同源；账号读 `~/.polo-acceptance/accounts.json` 的 `--account-role` 档案，密码不进日志与结果 JSON。consent 卡账号标签默认「非空即放行」——displayName 与档案末四位不一致不再误报 `ACCOUNT_LABEL_MISMATCH`，结果 JSON 记 `account_label_check: accepted-non-matching` 与 `account_label`，stderr 有提示；`--strict-account-label` 恢复末四位严格断言。短信验证码模式（`--sms-bearer`）已预留未实现）：
+真链路浏览器登录（POO-430，对真实地址实例全自动；`login.ts` 的缺省路径就是它的 approve 场景）：验收浏览器入口（`acceptance-browser.ts`，POO-547）起的 Chrome for Testing 先用账号档案的密码在同源页面 `POST /api/auth/login`（头 `x-client: organization-console`）拿到 `organization_session` cookie，再打开客户端「复制登录链接」给的 authorizeUrl 出 consent 卡并点批准/拒绝；不需要短信。证据目录的 `browser.json` 记本次浏览器（二进制/版本/bundle id/关闭方式与耗时；入口拒绝或启动失败时写 rejected 原因）。`--admin-origin` 必须与 launch 的 `--admin-url` 同源；账号读 `~/.polo-acceptance/accounts.json` 的 `--account-role` 档案，密码不进日志与结果 JSON。consent 卡账号标签默认「非空即放行」——displayName 与档案末四位不一致不再误报 `ACCOUNT_LABEL_MISMATCH`，结果 JSON 记 `account_label_check: accepted-non-matching` 与 `account_label`，stderr 有提示；`--strict-account-label` 恢复末四位严格断言。短信验证码模式（`--sms-bearer`）已预留未实现）：
 
 ```
 bun apps/electron/e2e/live-admin/browser-login-real.ts --instance 907 --evidence-dir <目录> --admin-origin https://staging.admin.z-h-ai.com --scenario approve --account-role enterprise
@@ -56,7 +56,9 @@ stub 复用生产分享服务的路由实现（`apps/public-api`）加进程内�
 | 参数 | 说明 |
 |---|---|
 | `--admin-url <地址> \\| --fake-admin` | 二选一；地址只收 http/https；生产主机名会被硬检查拒绝（退出 2，`ADMIN_URL_IS_PRODUCTION`） |
-| `--account <档案>` | 账号档案名（`enterprise` / `personal`；假服务固定 `fake`）。launch 连真实地址时必填（缺了起不来）；login 缺省用会话里记的档案，假服务模式的实例两者都没有时用 `fake`。POO-401 起登录走浏览器授权，不再读档案里的账号密码，档案名只进结果 JSON |
+| `--account <档案>` | 账号档案名（`enterprise` / `personal`；假服务固定 `fake`）。launch 连真实地址时必填（缺了起不来）；login 缺省用会话里记的档案，假服务模式的实例两者都没有时用 `fake`。login 在真实地址实例上读该档案的账号密码做密码预登录（只在本进程内使用，不进日志与结果 JSON）；`--manual` 与假服务不读档案，档案名只进结果 JSON |
+| `login --manual` | 只对真实地址实例有意义：不走密码预登录，等真人在浏览器里确认（缺省 5 分钟，结果里 `LOGIN_TIMEOUT` 即没等到）。缺省是全自动，验收不要加这个参数 |
+| `login --accounts-file <文件>` | 覆盖账号档案文件路径（缺省读环境变量 `POLO_ACCEPTANCE_ACCOUNTS_FILE`，再缺省 `~/.polo-acceptance/accounts.json`；权限必须 0600） |
 | `--instance <N>` | 实例号 1..99999，缺省环境变量 `POLO_LIVE_ADMIN_INSTANCE`，再缺省 907 |
 | `--instance-root <目录>` | 实例根目录（launch/stop/login 都接受）：指定后实例目录是 `<目录>/instance-<N>`（`--instance` 的缺省逻辑不变；目录不存在则创建，mode 0700），不指定时仍在 tmpdir 下。不得指向 `/var`、`/tmp`、`/private` 开头的路径——macOS 上它们带软链祖先（`/var` → `/private/var`），产品侧 `validateFilePath` 按真实路径比对允许根，会把实例内文件一律判「允许范围外」（POO-330 按位置附件流程无法激活），报 `INSTANCE_ROOT_UNSAFE`（退出 2）；请指到真实目录，如 `/Users/<你>/polo-acceptance-907` |
 | `--repo-root <根>` | 缺省脚本目录往上四级；launch 必须是有 `apps/electron/dist/main.cjs` 的工作树（stop 不要求，产物清掉后也能收尾） |

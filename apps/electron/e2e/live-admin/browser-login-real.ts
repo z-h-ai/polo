@@ -21,6 +21,9 @@
 //   bun apps/electron/e2e/live-admin/browser-login-real.ts --instance 931 --evidence-dir <目录> \
 //     --admin-origin https://staging.admin.z-h-ai.com --scenario approve --account-role enterprise
 //
+// login.ts 对真实地址实例的缺省登录（runBrowserLoginRealJourney，scenario=approve）走的是
+// 同一条链：浏览器腿只有这一份实现，login.ts 不另起炉灶。
+//
 // consent 卡账号标签默认「非空即放行」：displayName 与档案 identifier 末四位不一致
 // 不再误报 ACCOUNT_LABEL_MISMATCH（结果 JSON 记 account_label_check=accepted-non-matching
 // 与 account_label，stderr 有提示）；--strict-account-label 恢复末四位严格断言。
@@ -600,12 +603,106 @@ export async function runBrowserLoginReal(
   }
 }
 
+// ------------------------------------------------------------------ 编排（CLI 与 login.ts 自动登录共用）
+
+export interface BrowserLoginRealJourneyOptions {
+  /** 实例目录（<root>/instance-<N>）：open-external 录制文件在它的 run/ 下。 */
+  instanceDir: string
+  scenario: BrowserLoginRealScenario
+  /** 与 session.admin_url 同源的 origin（已过 validateAdminUrl 生产检查）。 */
+  adminOrigin: string
+  evidenceDir: string
+  accountProfile: string
+  identifier: string
+  password: string
+  timeoutMs?: number
+  /** 缺省 false（consent 卡账号标签非空即放行）。 */
+  strictAccountLabel?: boolean
+  clientStderrPath?: string
+  /** 验收浏览器的固定调试端口；缺省 0（随机端口）。 */
+  chromeDebugPort?: number
+}
+
+/**
+ * 连客户端主窗口 → 经验收浏览器入口起 Chrome for Testing → 跑 journey → 关浏览器。
+ * browser.json（浏览器与版本、关闭方式与耗时；启动被拒时是拒绝回执）写进 evidenceDir；
+ * 结果 JSON 的文件名由调用方定（本文件 CLI 写 browser-login-real-<scenario>-result.json，
+ * login.ts 写 login-result.json）。调用方负责会话归属核对（marker/pid/命令行/调试端口）。
+ * 实例已登录时 journey 直接返回成功，浏览器照常起停（幂等入口）。
+ */
+export async function runBrowserLoginRealJourney(
+  session: SessionInfo,
+  options: BrowserLoginRealJourneyOptions,
+): Promise<BrowserLoginRealResult> {
+  const { evidenceDir, chromeDebugPort = 0 } = options
+  // open-external 录制文件（POO-544）：wrapper 把客户端的 shell.openExternal 拦成录制不真开，
+  // journey 据此断言用户日常浏览器零新页。
+  const openExternalLogPath = join(options.instanceDir, 'run', OPEN_EXTERNAL_LOG_BASENAME)
+  let startedBrowser: StartedBrowser | null = null
+  let chromeCdp: CdpClient | null = null
+
+  const cdp = await CdpClient.connect(session.cdp_ws_url)
+  try {
+    const mainSession = await attachMainWindow(cdp)
+
+    // 起验收浏览器（POO-547 统一入口：Chrome for Testing + 一次性身份目录 + 归属记录），
+    // 并附着它的 page。没有「指向任意浏览器」的选项——入口自己解析与校验。
+    // extraArgs 带回旧实现的 --disable-gpu（连同入口默认的 --window-size=1440,900，
+    // 视口与改前一致）；入口拒绝或启动失败也要留 browser.json（m8）。
+    console.error(`[live-admin] 经验收浏览器入口启动 Chrome for Testing（remote-debugging-port=${chromeDebugPort}）`)
+    try {
+      startedBrowser = await startAcceptanceBrowser(acceptanceBrowserStartOptions(chromeDebugPort))
+    } catch (error) {
+      const rejection = {
+        rejected: true,
+        code: error instanceof LiveAdminError ? error.code : 'START_FAILED',
+        message: error instanceof Error ? error.message : String(error),
+      }
+      writeFileSync(join(evidenceDir, 'browser.json'), `${JSON.stringify(rejection, null, 2)}\n`, { mode: 0o600 })
+      console.error(`[live-admin] 验收浏览器未能启动（已写 browser.json）：${rejection.message}`)
+      throw error
+    }
+    console.error(`[live-admin] 验收浏览器就绪（版本 ${startedBrowser.version}，pid ${startedBrowser.pid}，调试端口 ${startedBrowser.port}）`)
+    chromeCdp = await CdpClient.connect(startedBrowser.wsUrl)
+    const chromeSession = await attachChromePage(chromeCdp)
+
+    return await runBrowserLoginReal(mainSession, chromeSession, {
+      scenario: options.scenario,
+      adminOrigin: options.adminOrigin,
+      evidenceDir,
+      accountProfile: options.accountProfile,
+      identifier: options.identifier,
+      password: options.password,
+      ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+      strictAccountLabel: options.strictAccountLabel === true,
+      clientStderrPath: options.clientStderrPath,
+      openExternalLogPath,
+    })
+  } finally {
+    chromeCdp?.close()
+    // 入口正常关闭（Browser.close → SIGTERM → SIGKILL 升级）并删一次性身份目录与归属
+    // 记录；browser.json（浏览器与版本、关闭方式与耗时）写进证据目录。
+    if (startedBrowser) {
+      const receipt = await closeAcceptanceBrowser({
+        pid: startedBrowser.pid,
+        port: startedBrowser.port,
+        userDataDir: startedBrowser.userDataDir,
+        recordPath: startedBrowser.recordPath,
+        binary: startedBrowser.binary,
+        bundleId: startedBrowser.bundleId,
+      })
+      const evidence = buildBrowserEvidence(startedBrowser, receipt)
+      writeFileSync(join(evidenceDir, 'browser.json'), `${JSON.stringify(evidence, null, 2)}\n`, { mode: 0o600 })
+      console.error(`[live-admin] 验收浏览器已关闭（via=${receipt.via}，${receipt.elapsed_ms}ms，exited=${receipt.exited}）`)
+    }
+    cdp.close()
+  }
+}
+
 // ------------------------------------------------------------------ CLI 入口
 
 async function main(): Promise<void> {
   let clientStderrPath: string | null = null
-  let startedBrowser: StartedBrowser | null = null
-  let chromeCdp: CdpClient | null = null
   try {
     const argv = process.argv.slice(2)
     const getArg = (name: string): string | undefined => {
@@ -671,9 +768,6 @@ async function main(): Promise<void> {
     if (!session.marker || session.marker !== join(instanceDir, 'run', 'launch-wrapper.cjs')) {
       throw new LiveAdminError('SESSION_CORRUPT', `会话文件损坏：marker 不是本实例的包装入口路径：${sessionFile}`, 1)
     }
-    // open-external 录制文件（POO-544）：wrapper 把客户端的 shell.openExternal 拦成录制不真开，
-    // journey 据此断言用户日常浏览器零新页。
-    const openExternalLogPath = join(instanceDir, 'run', OPEN_EXTERNAL_LOG_BASENAME)
     const pidAlive = (() => { try { process.kill(session.pid, 0); return true } catch { return false } })()
     if (!pidAlive) throw new LiveAdminError('SESSION_NOT_RUNNING', `客户端进程不在了（pid ${session.pid}）`, 1)
     if (!commandLineOf(session.pid).includes(session.marker)) {
@@ -707,68 +801,24 @@ async function main(): Promise<void> {
       throw new LiveAdminError('USAGE_ERROR', `--chrome-debug-port 必须是 0..65535，收到：${chromeDebugPortRaw}`, 2)
     }
 
-    // 连客户端主窗口。
-    const cdp = await CdpClient.connect(session.cdp_ws_url)
-    try {
-      const mainSession = await attachMainWindow(cdp)
-
-      // 起验收浏览器（POO-547 统一入口：Chrome for Testing + 一次性身份目录 + 归属记录），
-      // 并附着它的 page。没有「指向任意浏览器」的选项——入口自己解析与校验。
-      // extraArgs 带回旧实现的 --disable-gpu（连同入口默认的 --window-size=1440,900，
-      // 视口与改前一致）；入口拒绝或启动失败也要留 browser.json（m8）。
-      console.error(`[live-admin] 经验收浏览器入口启动 Chrome for Testing（remote-debugging-port=${chromeDebugPort}）`)
-      try {
-        startedBrowser = await startAcceptanceBrowser(acceptanceBrowserStartOptions(chromeDebugPort))
-      } catch (error) {
-        const rejection = {
-          rejected: true,
-          code: error instanceof LiveAdminError ? error.code : 'START_FAILED',
-          message: error instanceof Error ? error.message : String(error),
-        }
-        writeFileSync(join(dir, 'browser.json'), `${JSON.stringify(rejection, null, 2)}\n`, { mode: 0o600 })
-        console.error(`[live-admin] 验收浏览器未能启动（已写 browser.json）：${rejection.message}`)
-        throw error
-      }
-      console.error(`[live-admin] 验收浏览器就绪（版本 ${startedBrowser.version}，pid ${startedBrowser.pid}，调试端口 ${startedBrowser.port}）`)
-      chromeCdp = await CdpClient.connect(startedBrowser.wsUrl)
-      const chromeSession = await attachChromePage(chromeCdp)
-
-      const result = await runBrowserLoginReal(mainSession, chromeSession, {
-        scenario,
-        adminOrigin,
-        evidenceDir: dir,
-        accountProfile: accountRole,
-        identifier: account.identifier,
-        password: account.password,
-        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-        strictAccountLabel,
-        clientStderrPath,
-        openExternalLogPath,
-      })
-      writeFileSync(join(dir, `browser-login-real-${scenario}-result.json`), `${JSON.stringify(result, null, 2)}\n`, { mode: 0o600 })
-      console.log(JSON.stringify(result, null, 2))
-      process.exitCode = result.ok ? 0 : 1
-    } finally {
-      chromeCdp?.close()
-      // 入口正常关闭（Browser.close → SIGTERM → SIGKILL 升级）并删一次性身份目录与归属
-      // 记录；browser.json（浏览器与版本、关闭方式与耗时）写进证据目录。
-      if (startedBrowser) {
-        const receipt = await closeAcceptanceBrowser({
-          pid: startedBrowser.pid,
-          port: startedBrowser.port,
-          userDataDir: startedBrowser.userDataDir,
-          recordPath: startedBrowser.recordPath,
-          binary: startedBrowser.binary,
-          bundleId: startedBrowser.bundleId,
-        })
-        const evidence = buildBrowserEvidence(startedBrowser, receipt)
-        writeFileSync(join(dir, 'browser.json'), `${JSON.stringify(evidence, null, 2)}\n`, { mode: 0o600 })
-        console.error(`[live-admin] 验收浏览器已关闭（via=${receipt.via}，${receipt.elapsed_ms}ms，exited=${receipt.exited}）`)
-      }
-      cdp.close()
-    }
+    const result = await runBrowserLoginRealJourney(session, {
+      instanceDir,
+      scenario,
+      adminOrigin,
+      evidenceDir: dir,
+      accountProfile: accountRole,
+      identifier: account.identifier,
+      password: account.password,
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      strictAccountLabel,
+      clientStderrPath,
+      chromeDebugPort,
+    })
+    writeFileSync(join(dir, `browser-login-real-${scenario}-result.json`), `${JSON.stringify(result, null, 2)}\n`, { mode: 0o600 })
+    console.log(JSON.stringify(result, null, 2))
+    process.exitCode = result.ok ? 0 : 1
   } catch (error) {
-    // Chrome 清理不进 catch（finally 已覆盖）；这里只兜 LiveAdminError 与意外异常。
+    // Chrome 清理不进 catch（runBrowserLoginRealJourney 的 finally 已覆盖）；这里只兜 LiveAdminError 与意外异常。
     const tail = error instanceof LiveAdminError && error.stderrTail !== undefined
       ? error.stderrTail
       : clientStderrPath

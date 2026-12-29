@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "repo": "polo",
-  "updated": "2026-12-26",
+  "updated": "2026-12-28",
   "environments": {
     "note": "客户端不直连固定地址：服务端地址来自隔离配置目录里 config.json 的 adminUrl，由启动命令的 --admin-url 写入",
     "staging_admin_url": "https://staging.admin.z-h-ai.com/"
@@ -18,8 +18,21 @@
     "format": "JSON：schema_version 恒为 1；accounts 下各档案含 identifier 与 password；文件权限 0600"
   },
   "required_processes": [],
+  "login": {
+    "client_modes": ["browser"],
+    "automated_command": "apps/electron/e2e/live-admin/login.ts --account <档案> --instance <N> --instance-root <根> --evidence-dir <目录>",
+    "real_admin_default": "全自动：内部走 browser-login-real 的 approve 场景（验收浏览器里密码预登录 + consent 批准），不需要人",
+    "manual_flag": "--manual（真实地址实例才等真人确认；验收不用）",
+    "journey": "apps/electron/e2e/live-admin/browser-login-real.ts --scenario approve|deny --account-role enterprise|personal --admin-origin <与 launch --admin-url 同源>",
+    "fake_admin": "launch --fake-admin：login.ts 由决策端点自动批准",
+    "preflight": "scripts/e2e-preflight.ts 第 4 项恒验档案里的 enterprise、personal 档能否登录 staging（登不上 → blocked）；--fake-admin 跳过"
+  },
   "journeys": {
-    "login": { "tier": "core", "entrypoints": ["admin:login"] },
+    "login": {
+      "tier": "core",
+      "entrypoints": ["admin:desktopLoginInit", "admin:desktopLoginPoll"],
+      "note": "客户端自 v0.73.0（POO-401）只有浏览器授权登录；admin:login 仅为旧服务端兼容保留，登录界面不再调用"
+    },
     "skill-import": { "tier": "core", "entrypoints": ["pskill:importFromLocal"] },
     "project-files": { "tier": "core", "entrypoints": ["pc:uploadFile"] },
     "apps-refactor": { "tier": "core", "entrypoints": ["genui:generate_app", "genui:render_ui"] },
@@ -74,6 +87,16 @@
       "item": "钥匙串 Safe Storage 条目是否按 POLO_AI_APP_NAME 隔离未核实",
       "blocks": [],
       "until": "专项核实后更新第 5 节"
+    },
+    {
+      "item": "打包版（安装包、已安装的测试构建）上没有仓内的自动登录配方：browser-login-real 依赖 launch.ts 的会话文件与 openExternal 护栏；过往各线靠 /tmp 里的临时脚本",
+      "blocks": ["packaged-app-login"],
+      "until": "立卡补打包版登录入口（同样走密码预登录 + 批准）"
+    },
+    {
+      "item": "连接器授权窗的飞书网页登录态不随身份夹具播种：登录态在实例 user-data 的 Partitions/connector-auth，launch 重建实例即清空，验「连接流程」本身时每次都要重新登录（有登录态时不需要扫码）",
+      "blocks": ["connector-connect-flow"],
+      "until": "立卡做 connector-auth 分区的夹具播种与回采（同 POO-546 身份夹具的做法）"
     }
   ]
 }
