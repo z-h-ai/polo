@@ -1143,7 +1143,9 @@ The user will see a secure input UI with appropriate fields based on the auth mo
 
   request_user_input: `Ask the user 1-3 structured questions with selectable options when their answer changes the outcome of your work.
 
-Use this ONLY for product-level decisions that affect the user's results or permissions — never for internal implementation details or issues you can resolve yourself.
+Use this whenever the user must decide between options — product-level decisions that affect their results or permissions, or a choice only they can make. Never for internal implementation details or issues you can resolve yourself.
+
+**Boundaries:** progress and coordination questions ("is this done?", "are you still working on it?") go in plain text, not this tool. When inline cards are turned off for this session (\`render_ui\` is in neither your tool list nor \`<tool_catalog>\`), list the options as plain text — this tool never stands in for a \`render_ui\` card.
 
 **Rules:**
 - 1 to 3 questions per call; each question has 2 to 4 preset options.
@@ -1225,7 +1227,7 @@ Use this tool when you need to transform large datasets (20+ rows) into structur
 
 **Security:** Runs in an isolated subprocess with no access to API keys or credentials. 30-second timeout.`,
 
-  render_ui: `Render 1-8 interactive UI cards inline in the chat with declarative JSON components.
+  render_ui: `Render 1-8 interactive UI cards inline in the chat with declarative JSON components, for moments when the user should decide, choose, confirm or act on data.
 
 Use this instead of plain text when the answer is actionable or data-dense. The component catalog below is the per-type guide — what each "type" is for and how it behaves.
 
