@@ -1010,11 +1010,10 @@ export function registerConnectorHandlers(server: RpcServer, deps: ConnectorHand
         // POO-577 U4-C-2: residual QR pairing behind a non-connecting card.
         settleResidualConnect(deps, `${triple.accountId}::${triple.productSpaceId}::wecom`, 'wecom')
       }
-      const saved = await readStoredWecomCredentials(triple.accountId, triple.productSpaceId)
-      if (saved) {
-        instances = await beginWecomConnect(server, triple.accountId, triple.productSpaceId, triple.workspaceId)
-        return instances.find(row => row.connectorId === connectorId) ?? null
-      }
+      // POO-578 跨线协调: the manual credentials path stays DELETED on
+      // forward dev (readStoredWecomCredentials was restored by a release
+      // sync that predated the POO-578 decision — re-removed here). WeCom
+      // always walks the QR pairing flow.
       const qrSession = wecomDriver.startQrPairing(triple.accountId, triple.productSpaceId, {
         onVerificationUrl: (url) => {
           const wm = deps.windowManager
