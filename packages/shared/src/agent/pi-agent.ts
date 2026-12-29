@@ -4319,7 +4319,19 @@ export class PiAgent extends BaseAgent {
    * `request_user_input` and burning query quota on it.
    */
   private getOnDemandCatalogTools(): Array<{ name: string; description: string }> {
-    return this.buildSessionToolDefs()
+    return PiAgent.catalogToolsFromEligibleDefs(this.buildSessionToolDefs());
+  }
+
+  /**
+   * POO-590 review P3-7 — the ONE resident-exclusion derivation every catalog
+   * consumer shares, so chatImpl derives the send-time catalog from the SAME
+   * eligibleDefs snapshot the header/mention scan use instead of rebuilding
+   * buildSessionToolDefs() a second time per turn.
+   */
+  private static catalogToolsFromEligibleDefs(
+    defs: ReadonlyArray<{ name: string; description: string }>,
+  ): Array<{ name: string; description: string }> {
+    return defs
       // POO-356 Step 3a: the FULL resident set (load_tools, request_user_input
       // AND the use_tool dispatcher entry) is never loadable — the dispatcher
       // itself must never appear in the catalog or be delivered by load_tools.
@@ -4670,8 +4682,14 @@ export class PiAgent extends BaseAgent {
         for (const bareName of bareNames) {
           // POO-590: load — dispatcher (inline-schema) delivery. The
           // load_tools handler calls this with exactly the `loaded` list it
-          // delivered, once per delivered tool; never for already-delivered
-          // names and never from any other path.
+          // delivered, once per delivered tool, and from no other path. The
+          // delivered list is NOT filtered against the already-delivered set
+          // (deliverable() only checks catalog eligibility), so a REPEATED
+          // load_tools delivery of the same name counts again — that is the
+          // plan's dispatcher counting rule ("以 loaded 列表为准"): each
+          // delivery is a fresh schema drop into the context, not an
+          // idempotent activation. The NATIVE path counts differently — one
+          // event per newlyActivated tool, alreadyActive repeats NOT counted.
           this.recordToolUsage({ kind: 'load', tool: bareName, outcome: 'ok' });
           const canonical = `${SESSION_TOOL_NAME_PREFIX}${bareName}`;
           if (!this._inlineSchemaDeliveredTools.includes(canonical)) {
@@ -4965,12 +4983,14 @@ export class PiAgent extends BaseAgent {
         //    beside it when the fixed-header dispatcher is active (both sit
         //    BEFORE the volatile contextParts below).
         // POO-590: the catalog source and the exposure counter share ONE tool
-        // set — getOnDemandCatalogTools() is exactly the eligible defs minus
-        // the resident core, the same filter buildToolCatalog applies
-        // internally, so what is counted is byte-identical to what actually
-        // appears in the system prompt's <tool_catalog> (the resident three —
-        // load_tools / use_tool / request_user_input — never appear here).
-        const catalogTools = this.getOnDemandCatalogTools();
+        // set — derived from the SAME eligibleDefs snapshot this turn already
+        // built (P3-7 review: no second buildSessionToolDefs() call), minus
+        // the resident core via the ONE shared derivation, the same filter
+        // buildToolCatalog applies internally, so what is counted is
+        // byte-identical to what actually appears in the system prompt's
+        // <tool_catalog> (the resident three — load_tools / use_tool /
+        // request_user_input — never appear here).
+        const catalogTools = PiAgent.catalogToolsFromEligibleDefs(eligibleDefs);
         onDemandCatalogBlock = buildToolCatalog(
           catalogTools,
           this.isUseToolDispatcherActive() ? { mode: 'dispatcher' } : undefined,

@@ -309,10 +309,15 @@ describe('TU-01: exposure counts what actually appears in the catalog', () => {
     agent.destroy();
   });
 
-  it('chatImpl wiring: the catalog block and the exposure counter share ONE getOnDemandCatalogTools() snapshot', () => {
+  it('chatImpl wiring: the catalog block and the exposure counter share ONE tool snapshot (P3-7: derived from the turn eligibleDefs, no second build)', () => {
     // The chatImpl-side wiring is a two-line hand-off; pin it at the source
     // (same convention as pi-on-demand-tools assembly-order assertions).
-    expect(PI_AGENT_SOURCE).toContain('const catalogTools = this.getOnDemandCatalogTools();');
+    // P3-7 (POO-590 review): the catalog is derived from the SAME
+    // eligibleDefs snapshot the header/mention scan already built — the old
+    // second this.buildSessionToolDefs() inside getOnDemandCatalogTools() is
+    // gone (defect shape asserted absent, not just the new line present).
+    expect(PI_AGENT_SOURCE).toContain('const catalogTools = PiAgent.catalogToolsFromEligibleDefs(eligibleDefs);');
+    expect(PI_AGENT_SOURCE).not.toContain('const catalogTools = this.getOnDemandCatalogTools();');
     expect(PI_AGENT_SOURCE).toContain('onDemandCatalogBlock = buildToolCatalog(\n          catalogTools,');
     expect(PI_AGENT_SOURCE).toContain('this.recordCatalogExposure(onDemandCatalogBlock, catalogTools);');
   });
@@ -645,6 +650,56 @@ describe('call outcome: error paths (P1-3)', () => {
     await execute('get_session_info', {});
     expect(recorder.events).toHaveLength(2);
     expect(recorder.events[1]).toMatchObject({ kind: 'call', tool: 'get_session_info', outcome: 'ok' });
+    agent.destroy();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Review round — P2-6: call attribution
+// ---------------------------------------------------------------------------
+
+describe('call attribution (P2-6)', () => {
+  it('a delegate proxy call is attributed to the proxy target BARE name', async () => {
+    const agent = makeAgent('poo590-p26-delegate', true, false);
+    const recorder = makeRecorder();
+    installSink(agent, recorder.sink);
+    (agent as unknown as { _sessionToolContext: unknown })._sessionToolContext = SESSION_INFO_CTX;
+
+    const result = await agent.executeDelegateProxyTool('get_session_info', { sessionId: 's1' });
+    expect(result.isError).toBe(false);
+    expect(recorder.events).toHaveLength(1);
+    expect(recorder.events[0]).toMatchObject({
+      kind: 'call',
+      tool: 'get_session_info',
+      outcome: 'ok',
+      onDemandMode: 'native',
+    });
+    // The funnel groups by bare name — never the prefixed registration name.
+    expect(recorder.events[0]!.tool.startsWith(PREFIX)).toBe(false);
+    agent.destroy();
+  });
+
+  it('an off session still records direct calls — onDemandMode off', async () => {
+    const agent = makeAgent('poo590-p26-off', false, false);
+    const recorder = makeRecorder();
+    installSink(agent, recorder.sink);
+    const sent = sendLog(agent);
+    (agent as unknown as { _sessionToolContext: unknown })._sessionToolContext = SESSION_INFO_CTX;
+
+    await makeExecute(agent)({ requestId: 'p26off', toolName: `${PREFIX}get_session_info`, args: { sessionId: 's1' } });
+
+    const msg = sent.find(m => m.requestId === 'p26off');
+    expect((msg!.result as { isError: boolean }).isError).toBe(false);
+    // Off sessions have no exposure (no catalog) but their CALLS still count,
+    // with the mode field explicitly 'off' so the funnel stays groupable.
+    expect(recorder.events).toHaveLength(1);
+    expect(recorder.events[0]).toMatchObject({
+      kind: 'call',
+      tool: 'get_session_info',
+      outcome: 'ok',
+      onDemandMode: 'off',
+      backend: 'pi',
+    });
     agent.destroy();
   });
 });
