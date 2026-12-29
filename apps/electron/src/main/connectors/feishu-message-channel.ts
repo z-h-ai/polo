@@ -32,6 +32,8 @@
  * the message channel can never touch a user-installed CLI login.
  */
 
+import { readdirSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { isAllowedFeishuAuthUrl, parseAuthStatusAuthorized } from './feishu-driver'
 
@@ -972,5 +974,145 @@ export function startChannelHealthProbe(options: {
         timer = null
       }
     },
+  }
+}
+
+/**
+ * POO-578 真机缺口① (2026-12-29 实证) — the bus websocket reconnect watch.
+ *
+ * The CLI event bus daemon's websocket can drop and reconnect (proxy resets,
+ * network blips — the acceptance instance saw a `connection reset by peer`
+ * bounce). AFTER such a reconnect the daemon kept receiving Feishu events
+ * (its bus.log logged every `Event received`) but DELIVERED NONE of them to
+ * the already-connected consumer — Polo saw nothing, with zero errors on
+ * either side, for the rest of the session. Upstream lark-cli 1.0.102 has no
+ * fix (its changelog carries no event-bus entries), so the channel watches
+ * the daemon's own bus.log for the disconnect→connected SEQUENCE past its
+ * baseline and fires `onReconnect` once per bounce — the orchestrator then
+ * tears down and respawns the whole chain (consumer + daemon: a fresh
+ * consumer alone would re-subscribe to the same broken daemon).
+ *
+ * A brand-new daemon's own startup never fires: its log begins with
+ * `Bus started` (no disconnect past the baseline), so only the
+ * disconnected-then-connected sequence counts. Missing logs (daemon not
+ * started yet), truncated logs (daemon restart wiped it), and every read
+ * error are absorbed — the watch can never be the thing that breaks a
+ * channel. `readLogs` is injectable for tests.
+ */
+export function startBusReconnectWatch(options: {
+  /** The channel's home entry — bus.log lives at <home>/.lark-cli/events/<appId>/bus.log. */
+  home: string
+  /** Fired once per detected reconnect (never re-fired until the next disconnect sequence). */
+  onReconnect: () => void | Promise<void>
+  /** Poll cadence; injectable for tests (default 60s). */
+  intervalMs?: number
+  /**
+   * Keep the cadence timer REF'D (default true = unref'd, the app must never
+   * be held open by the watch). bun test does not pump unref'd timers, so the
+   * tests pass false.
+   */
+  unrefTimer?: boolean
+  logger?: FeishuChannelLogger
+  /** Injectable log snapshotter (test seam): returns every bus.log's path and FULL current content. */
+  readLogs?: () => Array<{ path: string; content: string }>
+}): HealthProbeHandle {
+  const intervalMs = options.intervalMs ?? 60_000
+  const log = options.logger ?? NOOP_LOGGER
+  const readLogs = options.readLogs ?? defaultReadBusLogs(options.home)
+  let stopped = false
+  let inFlight = false
+  /** Byte offset already consumed per log path. */
+  const baselines = new Map<string, number>()
+  /** Paths that showed a disconnect past the baseline — armed for the reconnect line. */
+  const armed = new Set<string>()
+
+  // Baseline AT START: bus.log persists across daemon restarts (appends), so
+  // an old session's disconnect line is already in the file when the watch
+  // begins. Baseline to the current EOF so only genuinely-new lines scan —
+  // otherwise the first tick would re-arm on history and bounce a healthy
+  // channel. (A log that APPEARS later needs no baseline: a new daemon's log
+  // starts at "Bus started" with no disconnect, which never arms.)
+  try {
+    for (const entry of readLogs()) baselines.set(entry.path, entry.content.length)
+  } catch {
+    // Baseline-less start is safe: a fresh daemon's log never arms (see above).
+  }
+
+  const tick = async (): Promise<void> => {
+    if (stopped || inFlight) return
+    inFlight = true
+    try {
+      const logs = readLogs()
+      const live = new Set(logs.map(entry => entry.path))
+      // A log that vanished (daemon restart recreates the tree) resets its state.
+      for (const path of baselines.keys()) if (!live.has(path)) { baselines.delete(path); armed.delete(path) }
+      for (const entry of logs) {
+        const previous = baselines.get(entry.path) ?? 0
+        baselines.set(entry.path, entry.content.length)
+        if (entry.content.length < previous) {
+          // Truncated (recreated) — treat as a fresh log.
+          armed.delete(entry.path)
+          continue
+        }
+        const fresh = entry.content.slice(previous)
+        // Substring matches, NOT line-anchored: real bus.log lines carry a
+        // `YYYY/MM/DD HH:MM:SS ` timestamp prefix.
+        if (fresh.includes('[SDK] disconnected')) armed.add(entry.path)
+        if (armed.has(entry.path) && fresh.includes('[SDK] connected to wss://')) {
+          armed.delete(entry.path)
+          log.warn('feishu bus websocket reconnect detected; bouncing the channel', {
+            event: 'feishu_bus_reconnect_detected',
+            busLog: entry.path,
+          })
+          await options.onReconnect()
+          return
+        }
+      }
+    } catch {
+      // The watch must never be the thing that breaks a channel.
+    } finally {
+      inFlight = false
+    }
+  }
+
+  let timer: ReturnType<typeof setTimeout> | null = null
+  const schedule = (): void => {
+    if (stopped) return
+    timer = setTimeout(() => { void tick().finally(schedule) }, intervalMs)
+    if (options.unrefTimer !== false) timer.unref?.()
+  }
+  schedule()
+
+  return {
+    stop() {
+      stopped = true
+      if (timer) {
+        clearTimeout(timer)
+        timer = null
+      }
+    },
+  }
+}
+
+/** The real bus.log snapshotter: every `<home>/.lark-cli/events/<appId>/bus.log`. */
+function defaultReadBusLogs(home: string): () => Array<{ path: string; content: string }> {
+  return () => {
+    const eventsDir = join(home, '.lark-cli', 'events')
+    const out: Array<{ path: string; content: string }> = []
+    let appDirs: string[] = []
+    try {
+      appDirs = readdirSync(eventsDir)
+    } catch {
+      return out
+    }
+    for (const appId of appDirs) {
+      try {
+        const busLog = join(eventsDir, appId, 'bus.log')
+        out.push({ path: busLog, content: readFileSync(busLog, 'utf8') })
+      } catch {
+        // This app's log is absent right now — skip it.
+      }
+    }
+    return out
   }
 }

@@ -1682,24 +1682,40 @@ app.whenReady().then(async () => {
             logger: channelLogger,
           })
 
-          if (sweepAccountId && sweepSpaceId) {
+          // POO-578 FROOT-07 真机缺口（2026-12-29 实证）: the boot restore is
+          // GATED on the trusted identity, and that resolution can transiently
+          // fail at boot (offline admin refresh — NETWORK_ERROR kept the
+          // session offline in the acceptance instance). The old code skipped
+          // SILENTLY: the row kept reading connected+owned+'ready' while no
+          // consumer existed, and inbound Feishu messages died with zero logs.
+          // Say the skip loudly and retry on a bounded cadence — identity may
+          // still be resolving seconds after this line runs.
+          const restoreBootChannels = async (): Promise<boolean> => {
+            const { resolveTrustedProductSpaceAccountId: resolveBootAccount } = await import('@polo-ai/server-core/handlers/rpc/trusted-product-space-account')
+            const { getRuntimeActiveProductSpace: getBootActiveSpace } = await import('@polo-ai/server-core/runtime/product-space-executions')
+            const bootAccountId = await resolveBootAccount()
+            const bootSpaceId = getBootActiveSpace()
+            if (!bootAccountId || !bootSpaceId) {
+              mainLog.warn('[connectors] boot channel restore skipped: trusted identity unresolved', { hasAccount: !!bootAccountId, hasSpace: !!bootSpaceId })
+              return false
+            }
             // POO-513 U6 (FCHAT-08): fire-and-forget identity backfill for
             // connected-but-ownerless rows (pre-U5 rows). Never blocks boot.
-            void backfillConnectorOwners(sweepAccountId, instance.wsServer).catch((backfillErr) => {
+            void backfillConnectorOwners(bootAccountId, instance.wsServer).catch((backfillErr) => {
               mainLog.warn('[connectors] owner backfill failed:', backfillErr)
             })
             // N7-③（修复轮 2）: register EVERY local workspace, not just the
             // first — multi-workspace hosts restore all their channels.
             for (const workspaceId of localWorkspaceIds) {
               void getFeishuChannelOrchestrator()
-                .restoreChannelsForActiveSpace(workspaceId, { accountId: sweepAccountId, productSpaceId: sweepSpaceId })
+                .restoreChannelsForActiveSpace(workspaceId, { accountId: bootAccountId, productSpaceId: bootSpaceId })
                 .catch((restoreErr) => {
                   mainLog.warn('[connectors] feishu channel restore failed:', restoreErr)
                 })
               // POO-516 修复轮（P1-2）: the wecom boot restore — same fire-
               // and-forget discipline; credentials unreadable = the
               // orchestrator's 孤儿清理 removes the dead row.
-              const wecomScope = { accountId: sweepAccountId, productSpaceId: sweepSpaceId }
+              const wecomScope = { accountId: bootAccountId, productSpaceId: bootSpaceId }
               void readWecomCredentials(wecomScope)
                 .then((credentials) =>
                   getWecomChannelOrchestrator().restoreChannelsForActiveSpace(workspaceId, wecomScope, credentials))
@@ -1715,9 +1731,9 @@ app.whenReady().then(async () => {
             try {
               const { readConnectorInstances } = await import('@polo-ai/shared/connectors/storage')
               const { getSetupEntry, updateSetupEntry } = await import('@polo-ai/shared/config')
-              const key = createProductSpaceContextKey(sweepAccountId as never, sweepSpaceId as never)
+              const key = createProductSpaceContextKey(bootAccountId as never, bootSpaceId as never)
               if (getSetupEntry(key).connectedOnceAt === undefined
-                && readConnectorInstances(sweepAccountId, sweepSpaceId).some(row => row.status === 'connected')) {
+                && readConnectorInstances(bootAccountId, bootSpaceId).some(row => row.status === 'connected')) {
                 updateSetupEntry(key, { connectedOnceAt: Date.now() })
               }
               // POO-516 R3.5 裁决: 升级用户自动补跑一次认识（有已连数据来源
@@ -1727,16 +1743,38 @@ app.whenReady().then(async () => {
               void autoStartInsightForUpgradedScope({
                 server: instance.wsServer,
                 sessionManager: instance.sessionManager,
-                accountId: sweepAccountId,
-                productSpaceId: sweepSpaceId,
+                accountId: bootAccountId,
+                productSpaceId: bootSpaceId,
                 workspaceId: localWorkspaceIds[0],
               }).catch((autoRunErr) => {
                 mainLog.warn('[connectors] upgraded-scope insight auto-run failed:', autoRunErr)
               })
             } catch (backfillErr) {
               mainLog.warn('[connectors] SETUP-12 boot backfill failed:', backfillErr)
-
             }
+            return true
+          }
+          if (!(await restoreBootChannels())) {
+            // The bounded retry: 20s × 15 (≈5 min) — an offline admin refresh
+            // at this boot must not cost the row its channel for the WHOLE
+            // session. Each retry re-resolves the identity; a succeeded
+            // attempt stops the timer (the restore paths themselves are
+            // one-per-instance guarded inside the orchestrator).
+            const RESTORE_RETRY_INTERVAL_MS = 20_000
+            const RESTORE_RETRY_MAX_ATTEMPTS = 15
+            let restoreAttempts = 0
+            const restoreTimer = setInterval(() => {
+              restoreAttempts += 1
+              void restoreBootChannels().then((restored) => {
+                if (restored) {
+                  clearInterval(restoreTimer)
+                } else if (restoreAttempts >= RESTORE_RETRY_MAX_ATTEMPTS) {
+                  clearInterval(restoreTimer)
+                  mainLog.warn('[connectors] boot channel restore gave up: trusted identity never resolved', { attempts: restoreAttempts })
+                }
+              })
+            }, RESTORE_RETRY_INTERVAL_MS)
+            restoreTimer.unref?.()
           }
         } catch (err) {
           mainLog.warn('[connectors] wechat mapping re-seed failed:', err)
