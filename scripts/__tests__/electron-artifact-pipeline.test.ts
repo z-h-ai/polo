@@ -548,11 +548,18 @@ describe('Electron final artifact validation pipeline', () => {
     // arm runner this version — the upgrade-chain check and the full
     // (predecessor-fixture) validation are deferred with it. When the Intel
     // pool recovers, restore `runner: macos-15-intel` + `upgrade_chain_check:
-    // true` on the x64 entry and drop its `validation_mode: smoke` override.
+    // true` on the x64 entry and drop its `validation_mode: signing`
+    // override. The override itself is NOT smoke: smoke produces no signing
+    // audit records, so the unconditional "Require macOS Developer ID
+    // signing audit" step failed this leg on every cross-built release
+    // (v0.116-v0.119 never reached the update channel). `signing` is the
+    // arm64 leg's mode — all its checks inspect signatures, not
+    // architectures, and the CLI smoke already runs the x64 wrapper.
     expect(workflow).not.toContain('runner: macos-15-intel')
     expect(workflow).toContain('runner: macos-15')
     expect(workflow).toContain('upgrade_chain_check: false')
-    expect(workflow).toContain('validation_mode: smoke')
+    expect(workflow).toContain('validation_mode: signing')
+    expect(workflow).not.toContain('validation_mode: smoke')
     expect(workflow).toContain('runner: windows-latest')
     expect(workflow).toContain('runner: ubuntu-latest')
     const unixPreviousPreflight = read('scripts/preflight-previous-release.sh')

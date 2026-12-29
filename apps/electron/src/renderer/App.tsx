@@ -109,7 +109,7 @@ import { projectCallableSkillsAtomFamily, projectCallableSkillsScopeKey } from '
 import { composerSkillAsLoadedSkill } from '@/components/ui/skill-mention-menu'
 import { extractBadges } from '@/lib/mentions'
 import { stripFailedOptimisticMessage } from '@/lib/send-failure'
-import { applyEventBillingBlock, applySendBlockedByLatch, applySendFailure } from '@/lib/send-failure-apply'
+import { applyEventBillingBlock, applySendBlockedByLatch, applySendFailure, clearSessionSendFailure } from '@/lib/send-failure-apply'
 import { handleCodedProjectLoss } from '@/components/projects/reconcile'
 import type { getDefaultStore } from 'jotai'
 import {
@@ -3503,6 +3503,12 @@ export default function App() {
       })
       // The send was handed off: drop the composer's draft queue for this
       // session (FreeFormInput already cleared its copy).
+      // HOME5F-04 (POO-543): a send that reached the server makes any residual
+      // failure prompt for THIS session stale — clear it (billing-blocked
+      // variant included; the composer is disabled while latched, so no send
+      // can succeed through a live block). The billing latch itself (the
+      // bannerDecision layer) keeps its own lifecycle.
+      clearSessionSendFailure(store, sessionId)
       if (elementReferences && elementReferences.length > 0) {
         store.set(elementDraftRefsAtomFamily(sessionId), [])
       }
@@ -3854,6 +3860,14 @@ export default function App() {
     applySendBlockedByLatch(sessionId, draft, { store })
     updateSessionById(sessionId, (s) => ({ isProcessing: false }))
   }, [store, updateSessionById])
+
+  // HOME5F-04 (POO-543): the deep-link send paths own no store of their own —
+  // the SAME clear-on-success rides in as a callback, mirroring the failure
+  // pipeline injection above. A settled send makes any residual failure prompt
+  // for that session stale (billing-blocked included; see the composer path).
+  const clearDeepLinkSendFailure = useCallback((sessionId: string) => {
+    clearSessionSendFailure(store, sessionId)
+  }, [store])
 
   /**
    * Unified handler for all session option changes.
@@ -5267,6 +5281,7 @@ export default function App() {
                   onCaptureSendAttempt={captureSendAttempt}
                   isSendBlocked={isChatSendBlocked}
                   onApplySendBlocked={handleApplySendBlocked}
+                  onClearSendFailure={clearDeepLinkSendFailure}
                 >
                   <div data-testid="polo-app-root" className="flex h-full min-h-0 flex-col text-foreground">
                     {showTransportConnectionBanner && connectionState && (

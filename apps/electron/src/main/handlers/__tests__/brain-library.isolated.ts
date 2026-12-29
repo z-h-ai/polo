@@ -97,6 +97,7 @@ describe('brain-library management RPC (Main-derived window scope)', () => {
       },
       sessionManager: {
         getWorkspaces: () => [{ id: WORKSPACE_ID, rootPath: tempWorkspaceRoot }],
+
       },
     })
     setTrustedProductSpaceAccountProvider(async () => trustedAccount)

@@ -71,6 +71,7 @@ function installElectronApi(calls: ApiCalls) {
       throw new Error(`unexpected op ${request.op}`)
     },
     onSessionEvent: (_cb: unknown) => () => {},
+    takeWorkspacesRecoveryNotice: async () => null,
   }
   Object.defineProperty(window, 'electronAPI', { configurable: true, value: electronApi })
 }

@@ -25,6 +25,9 @@ const { act, cleanup, render } = await import('@testing-library/react')
 const { createElement } = await import('react')
 const { NavigationProvider } = await import('../NavigationContext')
 const { NAVIGATE_EVENT, navigate } = await import('@/lib/navigate')
+const { getDefaultStore } = await import('jotai')
+const { sendFailureAtomFamily } = await import('@/atoms/sessions')
+const { applySendFailure, clearSessionSendFailure } = await import('@/lib/send-failure-apply')
 
 function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void; reject: (error: unknown) => void } {
   let resolve!: (value: T) => void
@@ -48,6 +51,11 @@ interface Harness {
 function mountHarness(overrides: {
   isSendBlocked?: () => boolean
   captureAttempt?: (sessionId: string) => string | undefined
+  /** POO-543 HOME5F-04: the SAME injection shape App.tsx uses — a callback
+   * that runs the REAL `clearSessionSendFailure` against the default store
+   * the provider renders into (no jotai Provider → `useStore()` IS the
+   * default store), so the assertions below read the atom the wiring wrote. */
+  clearSendFailure?: (sessionId: string) => void
 } = {}): Harness {
   const harness: Harness = {
     events: [],
@@ -86,6 +94,7 @@ function mountHarness(overrides: {
       recorded('blocked', String(args[0]))
       harness.blocked.push(args)
     },
+    onClearSendFailure: overrides.clearSendFailure,
     isSendBlocked: overrides.isSendBlocked ?? (() => false),
     onCaptureSendAttempt: overrides.captureAttempt ?? ((sessionId: string) => {
       recorded('capture', sessionId)
@@ -205,6 +214,96 @@ describe('deep-link/action send attempt capture (POO-177)', () => {
       await flush()
     })
     expect(harness.failures).toEqual([['session-new', expect.any(Error), 'hello', 'attempt-1']])
+    cleanup()
+  })
+})
+
+// POO-543 HOME5F-04 — the WIRING of the clear-on-success, not just the unit
+// function. Both NavigationContext send points must run the clear ONLY on a
+// settled (fulfilled) send: moving the `.then` clear into `.catch`, or
+// widening it to `.finally`, must turn these red (the reject cases pin the
+// failure path as clear-free).
+describe('deep-link/action send success clears the residual failure prompt (POO-543 HOME5F-04 wiring)', () => {
+  /** The failure prompt rides the REAL pipeline into the REAL default store —
+   * exactly the shape the App-side failure injection leaves behind. */
+  function presetFailurePrompt(sessionId: string, draft: string) {
+    const store = getDefaultStore()
+    applySendFailure(
+      new Error('transport dropped'),
+      { sessionId, draft, hadGoalStartIntent: false },
+      { store, setBillingLatch: () => {} },
+    )
+    expect(store.get(sendFailureAtomFamily(sessionId))?.draft).toBe(draft)
+    return store
+  }
+
+  /** The SAME callback shape App injects (its `clearDeepLinkSendFailure`). */
+  function realClear(): (sessionId: string) => void {
+    const store = getDefaultStore()
+    return sessionId => clearSessionSendFailure(store, sessionId)
+  }
+
+  it('send-message action: a fulfilled send clears the banner', async () => {
+    const store = presetFailurePrompt('session-a', 'kept draft')
+    const harness = mountHarness({ clearSendFailure: realClear() })
+    await dispatchAction('action/send-message/session-a?input=hello&callbackId=cb-1')
+    await act(async () => {
+      harness.sendGate.current.get('session-a')!.resolve({ ok: true })
+      await flush()
+    })
+
+    expect(harness.failures).toEqual([])
+    expect(store.get(sendFailureAtomFamily('session-a'))).toBeNull()
+    cleanup()
+  })
+
+  it('send-message action: a rejected send leaves the banner alive — the clear never rides the failure path', async () => {
+    const store = presetFailurePrompt('session-a', 'kept draft')
+    const harness = mountHarness({ clearSendFailure: realClear() })
+    await dispatchAction('action/send-message/session-a?input=hello&callbackId=cb-1')
+    await act(async () => {
+      harness.sendGate.current.get('session-a')!.reject(new Error('boom'))
+      await flush()
+    })
+
+    expect(harness.failures).toHaveLength(1)
+    expect(store.get(sendFailureAtomFamily('session-a'))?.draft).toBe('kept draft')
+    cleanup()
+  })
+
+  it('new-session auto-send: a fulfilled send clears the banner (the .then runs on success)', async () => {
+    const store = presetFailurePrompt('session-new', 'kept draft')
+    const harness = mountHarness({ clearSendFailure: realClear() })
+    await dispatchAction('action/new-session?input=hello&send=true&callbackId=cb-1')
+    // The auto-send runs from a setTimeout inside the action handler.
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 150))
+    })
+    await act(async () => {
+      harness.sendGate.current.get('session-new')!.resolve({ ok: true })
+      await flush()
+    })
+
+    expect(harness.failures).toEqual([])
+    expect(store.get(sendFailureAtomFamily('session-new'))).toBeNull()
+    cleanup()
+  })
+
+  it('new-session auto-send: a rejected send leaves the banner alive (.then before .catch, never .finally)', async () => {
+    const store = presetFailurePrompt('session-new', 'kept draft')
+    const harness = mountHarness({ clearSendFailure: realClear() })
+    await dispatchAction('action/new-session?input=hello&send=true&callbackId=cb-1')
+    // The auto-send runs from a setTimeout inside the action handler.
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 150))
+    })
+    await act(async () => {
+      harness.sendGate.current.get('session-new')!.reject(new Error('boom'))
+      await flush()
+    })
+
+    expect(harness.failures).toHaveLength(1)
+    expect(store.get(sendFailureAtomFamily('session-new'))?.draft).toBe('kept draft')
     cleanup()
   })
 })

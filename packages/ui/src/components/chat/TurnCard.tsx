@@ -3894,6 +3894,7 @@ export const TurnCard = React.memo(function TurnCard({
           html={call.html}
           indexPath={call.indexPath}
           version={call.version}
+          icon={call.icon}
           sessionId={call.sessionId}
           className="mt-2"
         />

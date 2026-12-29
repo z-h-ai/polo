@@ -100,6 +100,7 @@ import {
   type ProjectFocusedSession,
 } from '@/components/projects/enter-project'
 import { closeProjectTabForLostProject, reconcileOpenProjectTabs } from '@/components/projects/reconcile'
+import { fetchArchivedProjects, type ArchivedProjectsRead } from '@/lib/project-archive'
 import type { PmListProjectsInputR2 } from '@polo-ai/shared/protocol'
 import { emptyDraftKey, projectEmptyPrefillAtom } from '@/atoms/project-entry'
 import { readRpcErrorCode } from '../../shared/rpc-error-bridge'
@@ -244,6 +245,12 @@ interface NavigationProviderProps {
   /** U4: apply a send that was stopped by the access latch (billing prompt
    * preserved, never auto-sent once the block clears). */
   onApplySendBlocked?: (sessionId: string, draft: string) => void
+  /** POO-543 HOME5F-04: clear the session-scoped send-failure prompt once a
+   * send from THIS entry point SETTLED successfully — a sent message makes
+   * any residual failure banner stale (the billing-blocked variant included:
+   * the composer is disabled while latched, so no send can succeed through a
+   * live block). The App-owned billing latch is untouched. */
+  onClearSendFailure?: (sessionId: string) => void
 }
 
 export function NavigationProvider({
@@ -262,6 +269,7 @@ export function NavigationProvider({
   onCaptureSendAttempt,
   isSendBlocked,
   onApplySendBlocked,
+  onClearSendFailure,
 }: NavigationProviderProps) {
   const { t } = useTranslation()
   const [, setSession] = useSession()
@@ -991,6 +999,27 @@ export function NavigationProvider({
       getActiveTab: () => store.get(activeTabAtom),
       getRecentProjectIds: () => readProjectVisitOrder(accountId).map(record => record.productSpaceId),
       listVisibleProjects: async () => {
+        // HOME5F-01 (POO-543, review follow-up): the ENTERPRISE archived
+        // partition read starts HERE, concurrently with the directory list
+        // below. Its rows feed only the reconcile side effect — they never
+        // decide the route — so its round-trip must not extend the ⌘N /
+        // new-session landing path. The local trys keep a broken bridge layer
+        // out of the catch below: a throw escaping there would stamp
+        // `directoryReadError` (the POO-433 rethrowReadFailures caller would
+        // answer `internal_error` for a read that actually succeeded) or abort
+        // this entry to Home.
+        let archivedReadPromise: Promise<ArchivedProjectsRead> | null = null
+        if (space.kind === 'enterprise') {
+          try {
+            archivedReadPromise = fetchArchivedProjects({
+              accountId,
+              productSpaceId: activeProductSpaceId,
+              organizationEnterpriseId: space.enterpriseId,
+            })
+          } catch {
+            archivedReadPromise = Promise.resolve({ kind: 'failed' })
+          }
+        }
         try {
           // POO-269 U7a: the R2 union read — the organization envelope for an
           // enterprise space; the personal scope drops the enterprise id.
@@ -1003,12 +1032,67 @@ export function NavigationProvider({
           // too — the same reconciliation the home load runs (a failed read
           // returns [] below and never reconciles). POO-562 S1 (复查): the
           // read's scope fences the last-active memory check as well.
-          reconcileOpenProjectTabs(store, {
-            visibleProjects: response.projects,
-            workspaceId,
-            accountId,
-            organizationProductSpaceId: activeProductSpaceId,
-          })
+          // HOME5F-01 (POO-543): an ENTERPRISE space reconciles against the
+          // archived partition too — someone else archiving a project I hold
+          // a tab on no longer closes it on entry; the tab survives with the
+          // 「已归档」badge. The read carries the SAME scope as the list above
+          // (an enterprise scope without the organization id would ride the
+          // pm R2 union as PERSONAL and the fence refuses it). The three-way
+          // gate is the home load's:
+          // - ok         → the archived rows ride the reconcile (badge flips,
+          //                an unlisted tab is truly gone and still closes);
+          // - not-served → the partition is provably EMPTY — exactly the
+          //                pre-POO-543 call, no keep;
+          // - failed     → the partition is UNKNOWN — an unlisted LIVE tab
+          //                must not close (keep-first; the badge waits for a
+          //                later successful read).
+          // A personal space keeps the plain reconcile: it has no archive
+          // slice, its default list IS the whole directory.
+          if (archivedReadPromise) {
+            // The concurrent read is awaited before the reconcile so the tabs
+            // still settle exactly once, after BOTH reads, in the same order
+            // as before (ok → rows / failed → keep / not-served → plain).
+            // `fetchArchivedProjects` never rejects (its own three-state
+            // contract); the local try is the belt-and-braces defense described
+            // at the promise creation above.
+            let archivedRead: ArchivedProjectsRead
+            try {
+              archivedRead = await archivedReadPromise
+            } catch {
+              archivedRead = { kind: 'failed' }
+            }
+            if (archivedRead.kind === 'ok') {
+              reconcileOpenProjectTabs(store, {
+                visibleProjects: response.projects,
+                archivedProjects: archivedRead.rows,
+                workspaceId,
+                accountId,
+                organizationProductSpaceId: activeProductSpaceId,
+              })
+            } else if (archivedRead.kind === 'failed') {
+              reconcileOpenProjectTabs(store, {
+                visibleProjects: response.projects,
+                workspaceId,
+                keepUnlistedProjectTabs: true,
+                accountId,
+                organizationProductSpaceId: activeProductSpaceId,
+              })
+            } else {
+              reconcileOpenProjectTabs(store, {
+                visibleProjects: response.projects,
+                workspaceId,
+                accountId,
+                organizationProductSpaceId: activeProductSpaceId,
+              })
+            }
+          } else {
+            reconcileOpenProjectTabs(store, {
+              visibleProjects: response.projects,
+              workspaceId,
+              accountId,
+              organizationProductSpaceId: activeProductSpaceId,
+            })
+          }
           // POO-269 D11/U7a: the wire rows of either contract normalize here —
           // a personal row enters the entry path without an enterprise id and
           // stamped with the committed personal space.
@@ -1301,24 +1385,29 @@ export function NavigationProvider({
                     undefined,
                     undefined,
                     badges ? { badges, invocationSource: 'desktop' } : { invocationSource: 'desktop' }
-                  ).catch(error => {
-                    // U4: same failure pipeline as the composer — billing
-                    // answers latch the banner, the draft stays recoverable.
-                    onApplySendFailure?.(session.id, error, parsed.params.input!, sendAttempt)
-                    if (callbackId) {
-                      if (classifyActionCode(error) === 'rate_limited') {
-                        reportActionError('rate_limited', error)
+                  )
+                    // POO-543 HOME5F-04: a settled send clears the session's
+                    // residual failure prompt — the `.catch` below keeps its
+                    // exact semantics (a rejection skips this handler).
+                    .then(() => { onClearSendFailure?.(session.id) })
+                    .catch(error => {
+                      // U4: same failure pipeline as the composer — billing
+                      // answers latch the banner, the draft stays recoverable.
+                      onApplySendFailure?.(session.id, error, parsed.params.input!, sendAttempt)
+                      if (callbackId) {
+                        if (classifyActionCode(error) === 'rate_limited') {
+                          reportActionError('rate_limited', error)
+                        } else {
+                          // POO-433 (review L-A): internal_error carries the
+                          // fixed wire copy — the raw error text only goes to
+                          // the log, never to the third-party page.
+                          console.error('[Navigation] initial deep-link send failed:', error)
+                          reportActionError('internal_error', undefined, INTERNAL_ERROR_MESSAGE)
+                        }
                       } else {
-                        // POO-433 (review L-A): internal_error carries the
-                        // fixed wire copy — the raw error text only goes to
-                        // the log, never to the third-party page.
-                        console.error('[Navigation] initial deep-link send failed:', error)
-                        reportActionError('internal_error', undefined, INTERNAL_ERROR_MESSAGE)
+                        console.warn('[Navigation] Failed to send initial deep-link message:', error)
                       }
-                    } else {
-                      console.warn('[Navigation] Failed to send initial deep-link message:', error)
-                    }
-                  })
+                    })
                 }, 100)
               } else if (onInputChange) {
                 setTimeout(() => {
@@ -1366,6 +1455,9 @@ export function NavigationProvider({
           const sendAttempt = onCaptureSendAttempt?.(parsed.id)
           try {
             await window.electronAPI.sendMessage(parsed.id, parsed.params.input, undefined, undefined, { invocationSource: 'desktop' })
+            // POO-543 HOME5F-04: the send settled — the session's residual
+            // failure prompt is stale, same clear the composer path runs.
+            onClearSendFailure?.(parsed.id)
             reportActionResult({ sessionId: parsed.id })
           } catch (error) {
             // U4: same failure pipeline as the composer — billing answers
@@ -1456,7 +1548,7 @@ export function NavigationProvider({
           console.warn('[Navigation] Unknown action:', parsed.name)
       }
     },
-    [workspaceId, onCreateSession, onInputChange, pushPanel, store, updateSessionMeta, t, onCaptureSendAttempt, onApplySendFailure, routeEnterpriseNewSession]
+    [workspaceId, onCreateSession, onInputChange, pushPanel, store, updateSessionMeta, t, isSendBlocked, onApplySendBlocked, onCaptureSendAttempt, onApplySendFailure, onClearSendFailure, routeEnterpriseNewSession]
   )
 
   // =========================================================================
